@@ -1,10 +1,9 @@
 ;;; Wave 12L: errno-policy and path-component cases, with expected values from Alien models of the pre-W12L
-;;; ladders and walker. The pure driver also runs the real retired oracle leaves. The errno ladders at the
-;;; end stay in C only for the adapter whitebox, which can't link that driver.
+;;; ladders and walker. The pure driver also runs the real retired oracle leaves.
 (module posix_fixtures.errno_path
   (import str :as s)
   (import posix_fixtures.common :as fixture)
-  (export l-err-cases l-comp-cases l-tables-raw l-bridge-a)
+  (export l-err-cases l-comp-cases l-tables-raw)
 
   ;; A one-byte string holding NUL (embedded-NUL comp_next probes).
   (def- w-nul () -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)))
@@ -235,51 +234,4 @@
   ;; The six stored errno tables, rows 0..5 for tables 0, 1, 7, 8, 9, 10, each with an extra 18th entry
   ;; (EIO) past the 17 slots. The driver gives each table its own allocation.
   (def l-tables-raw () -> (list (vec any))
-    (list (l-tbl-raw 0) (l-tbl-raw 1) (l-tbl-raw 7) (l-tbl-raw 8) (l-tbl-raw 9) (l-tbl-raw 10)))
-
-  ;; Whitebox-only errno ladders over a platform table t (slot order of the leaf), feeding the real
-  ;; adm_s_core_op_guard / adm_s_store_policy leaves exactly as adm_store_posix.c did before Wave 12L. The pure
-  ;; driver carries the same ladders in Alien; this copy stays only because the adapter whitebox shares a
-  ;; translation unit with the static adapter functions and can't link the driver.
-  (def l-bridge-a () -> str
-    (cat "#define LE(i) ((int64_t)t[i])\n"
-         "static int64_t ref_ec(const int32_t *t, int64_t e) {\n"
-         "  if (e == LE(0)) return 0;\n"
-         "  if (e == LE(1) || e == LE(2)) return 1;\n"
-         "  if (e == LE(3)) return 2;\n"
-         "  if (e == LE(4)) return 3;\n"
-         "  if (e == LE(5)) return 4;\n"
-         "  if (e == LE(6)) return 5;\n"
-         "  if (e == LE(7)) return 6;\n"
-         "  return (e == LE(8)) ? 7 : 8;\n}\n"
-         "static int64_t ref_open(int64_t site, int64_t e, const int32_t *t) {\n"
-         "  int64_t v[3] = { 0, 0, 0 };\n"
-         "  if (site == 9) {\n"
-         "    v[1] = (e == LE(10) || e == LE(9)) ? 0 : (e == LE(11) || e == LE(12) || e == LE(7)) ? 1 : 2;\n"
-         "    return adm_s_store_policy(6, v, NULL);\n"
-         "  }\n"
-         "  if (site <= 11) {\n"
-         "    v[0] = 1;\n"
-         "    v[1] = (e == LE(0)) ? 0 : (e == LE(3)) ? 1 : (e == LE(5)) ? 2 : (e == LE(1) || e == LE(2)) ? 3 : 4;\n"
-         "    v[2] = site - 10;\n"
-         "    return adm_s_store_policy(6, v, NULL);\n"
-         "  }\n"
-         "  v[0] = 2;\n"
-         "  v[1] = (e == LE(0)) ? 0 : (e == LE(3) || e == LE(4)) ? 1 : 2;\n"
-         "  v[2] = site - 12;\n"
-         "  return adm_s_store_policy(6, v, NULL);\n}\n"
-         "static int64_t ref_errno(int64_t site, int64_t e, const int32_t *t) {\n"
-         "  int64_t v[2] = { site, 0 };\n"
-         "  if (site >= 9 && site <= 13) return ref_open(site, e, t);\n"
-         "  if (site == 14 && (e == LE(3) || e == LE(5) || e == LE(13))) return -6;\n"
-         "  if (site <= 8 || site == 14) {\n"
-         "    v[0] = (site == 14) ? 3 : site;\n"
-         "    v[1] = ref_ec(t, e);\n"
-         "    return adm_s_core_op_guard(0, v, NULL);\n"
-         "  }\n"
-         "  if (site == 15) return (e == LE(0)) ? 0 : -7;\n"
-         "  if (site == 16) return (e == LE(0)) ? -3 : -7;\n"
-         "  if (site == 17) return (e == LE(0)) ? -3 : -16;\n"
-         "  if (site == 18) return (e == LE(5) || e == LE(14)) ? -6 : -16;\n"
-         "  return (e == LE(7) || e == LE(15) || e == LE(16)) ? 0 : -16;\n}\n"))
-)
+    (list (l-tbl-raw 0) (l-tbl-raw 1) (l-tbl-raw 7) (l-tbl-raw 8) (l-tbl-raw 9) (l-tbl-raw 10))))

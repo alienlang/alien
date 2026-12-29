@@ -3,16 +3,12 @@
 ;;; with the leaf and the retired oracle leaves, and keeps the typed C header bindings, which stay in C on
 ;;; purpose: generating them from the header under test would weaken the parity check to a tautology.
 (module posix_cases.leaf
-  (export w-cls-table check-header-parity hosted-programs a64-programs)
+  (export check-header-parity hosted-programs a64-programs)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
   (import san_probe :as sp)
-  (import posix_fixtures.leaf_rows :as rows)
   (import posix_cases.support :as support)
-
-  ;; Name class cases as a C table for the adapter whitebox, from the same generator the pure driver runs.
-  (def w-cls-table () -> str (rows/w-cls-table))
 
   ;; Compile one pure driver for a target. The cases are Alien models, so the driver generates them in process
   ;; rather than reading a generated table.

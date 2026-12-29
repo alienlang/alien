@@ -1,14 +1,20 @@
 ;;; tests/db_mobile/c_core/adm_abi.aln -- The C ABI facts that the native db_mobile suites rely on, as one table.
 ;;;
-;;; adm_abi_check.aln turns every row into C11 static assertions against ext/db_mobile/core/adm_core.h and the system headers,
-;;; so a row that no longer matches its header fails to compile. The suites also use some of these offsets as plain numbers.
-;;; The function rows hold C types. The macros below turn a row into the callback, the import or the call of a suite, so what
-;;; Alien passes is the signature that the C compiler has compared with the declaration.
+;;; The table is Alien data: a C name is a string, and everything else is a symbol, a number or a list. adm_abi_check.aln spells
+;;; every row as C11 static assertions against ext/db_mobile/core/adm_core.h, the two core sources and the system headers, so a
+;;; row that no longer matches its header fails to compile. The suites also use some of these offsets as plain numbers.
+;;; The macros below turn a function row into the callback, the import or the call of a suite, so what Alien passes is the
+;;; signature that the C compiler has compared with the declaration.
+;;;
+;;; A type is i32, u32, i64, u64, u8, char, int, bool or void, size (size_t), status (AdmStatus), (ptr T) or (ptr const T), where T
+;;; may also be the name of a struct, or (named "T") for a typedef of a function pointer.
+;;; A constant is a C name or one of (sizeof T), (sizeof "struct" "member"), (offsetof "struct" "member"), (ior "A" "B") and
+;;; (call "MACRO" number ...).
 ;;;
 ;;; A number is either the same on every host or a triple: Linux x86-64, Linux AArch64, macOS arm64 (nil: not used there).
 
 (module adm_abi
-  (export abi-table abi-off abi-width abi-get abi-set! abi-size abi-const abi-callback abi-extern abi-export abi-call)
+  (export abi-table abi-off abi-width abi-get abi-set! abi-size abi-const abi-callback abi-extern abi-export abi-call abi-is)
 
   ;; Rows (struct size (member offset size) ...).
   (def- struct-rows () -> (list any)
@@ -16,11 +22,18 @@
        ("override_mountinfo" 152 8) ("fail_op" 160 4) ("fail_match_name" 168 8) ("fail_errno" 176 4) ("fail_countdown" 180 4)
        ("fail_once" 184 1) ("step_hook" 192 8) ("step_hook_ctx" 200 8) ("flush_file_count" 208 8) ("flush_dir_count" 216 8)
        ("class_probe_count" 224 8))
-      ("AdmStore" (83192 83200 83216) ("ancestry_flushed_class" 2178 1) ("faults" (82952 82960 82976) 240))
-      ("AdmStoreHandle" 4736 ("enc_name" 129 241) ("ed_id" 370 17) ("heap_budget" 392 8) ("writable" 400 1) ("dur_degraded" 401 1) ("was_unstable" 402 1)
-       ("stable_valid" 403 1) ("poisoned" 417 1) ("dir_dirty" 418 1) ("ed_fd" 428 4) ("m0_fd" 432 4) ("m1_fd" 436 4)
-       ("active_log_fd" 440 4) ("active_log_seq" 448 8) ("ed_stat_valid" 456 1) ("cached_m0" 2552 8) ("cached_m0_len" 2560 8)
-       ("cached_m1" 2568 8) ("cached_m1_len" 2576 8) ("cached_eng_valid" 2586 1) ("cached_eng_cnt" 2592 8))
+      ("AdmStore" (83192 83200 83216) ("root_path" 0 1024) ("boot_known" 2048 1) ("ancestry_flushed_class" 2178 1)
+       ("slot_scratch_in_use" (82944 82952 82968) 1) ("faults" (82952 82960 82976) 240))
+      ("AdmStoreHandle" 4736 ("store" 0 8) ("enc_name" 129 241) ("ed_id" 370 17) ("dur_mode" 387 1) ("heap_budget" 392 8) ("writable" 400 1) ("dur_degraded" 401 1) ("was_unstable" 402 1)
+       ("stable_valid" 403 1) ("selected_manifest_gen" 408 8) ("mutation_prepared" 416 1) ("poisoned" 417 1) ("dir_dirty" 418 1) ("lock_held" 419 1)
+       ("ed_fd" 428 4) ("m0_fd" 432 4) ("m1_fd" 436 4)
+       ("active_log_fd" 440 4) ("active_log_seq" 448 8) ("ed_stat_valid" 456 1) ("ed_ino" 472 8)
+       ("cache" 480 1408) ("logs" 1912 640) ("cached_m0" 2552 8) ("cached_m0_len" 2560 8)
+       ("cached_m1" 2568 8) ("cached_m1_len" 2576 8) ("had_garbage_eds" 2585 1) ("cached_eng_valid" 2586 1)
+       ("cached_eng_cnt" 2592 8) ("cached_eng_files" 2600 2048) ("premmap_name" 4648 64) ("premmap_base" 4712 8)
+       ("premmap_len" 4720 8) ("premmap_adaptive_random" 4728 1))
+      ("AdmCacheSlot" 88 ("used" 0 1) ("fd" 4 4) ("name" 24 64))
+      ("AdmLogLedger" 40 ("active" 0 1) ("log_seq" 8 8) ("end_offset" 16 8) ("appended_lsn" 24 8) ("flushed_lsn" 32 8))
       ("AdmCreateFiles" 48 ("genesis" 0 8) ("genesis_len" 8 8) ("log1_hdr" 16 8) ("log1_hdr_len" 24 8) ("manifest0" 32 8)
        ("manifest0_len" 40 8))
       ("AdmStoreOpenOpts" 2 ("require_writable" 0 1) ("read_only_requested" 1 1))
@@ -28,7 +41,7 @@
       ("AdmDestroyRec" 260 ("mode" 0 1) ("cls" 1 1) ("ed_id" 2 17) ("enc_name" 19 241))
       ("AdmWriteFailedRec" 388 ("boot_known" 0 1) ("boot_id" 1 129) ("ed_id" 130 17) ("enc_name" 147 241))
       ("AdmSlotHeader" 24 ("generation" 0 8) ("dur_mode" 8 1) ("dur_class" 9 1) ("heap_budget" 16 8))
-      ("AdmEdClass" 944 ("state" 0 4) ("has_destroying" 21 1) ("evidence_of_use" 856 1))
+      ("AdmEdClass" 944 ("state" 0 4) ("has_destroying" 21 1) ("evidence_of_use" 856 1) ("slot0_valid" 857 1) ("slot1_valid" 888 1))
       ("AdmConfig" 32 ("root_dir" 0 8) ("container_dir" 8 8) ("process_budget_bytes" 16 8) ("max_open_slots" 24 4) ("reserved" 28 4))
       ("AdmSealKeyConfig" 64 ("db_id" 0 8) ("db_id_len" 8 8) ("dek_atrest" 16 8) ("dek_atrest_len" 24 8) ("group_id" 32 8)
        ("dek_sync" 40 8) ("dek_sync_len" 48 8) ("min_generation" 56 8))
@@ -40,8 +53,8 @@
       ("AdmSealOps" 152)
       ("struct timespec" 16 ("tv_sec" 0 8) ("tv_nsec" 8 8))
       ("struct pollfd" 8 ("fd" 0 4) ("events" 4 2) ("revents" 6 2))
-      ("struct stat" (144 128 144) ("st_dev" 0 (8 8 4)) ("st_mode" (24 16 4) (4 4 2)) ("st_nlink" (16 20 6) (8 4 2))
-       ("st_size" (48 48 96) 8))))
+      ("struct stat" (144 128 144) ("st_dev" 0 (8 8 4)) ("st_ino" 8 8) ("st_mode" (24 16 4) (4 4 2)) ("st_nlink" (16 20 6) (8 4 2))
+       ("st_size" (48 48 96) 8) ("st_mtim" (88 88 nil) (16 16 nil)))))
 
   ;; Rows of the structs that adm_core.c keeps private, for the suites that look into a shell or a database. They link the native
   ;; engine, which is built for x86-64 Linux only. adm_abi_check.aln compiles these rows against adm_core.c itself.
@@ -78,23 +91,42 @@
       ("ADM_OP_PERSIST_FAILED" 66) ("ADM_OP_WRITTEN" 67) ("ADM_OP_MANIFEST_PUBLISHED" 68) ("ADM_OP_MANIFEST_FAILED" 69)
       ("ADM_OP_MAINTAIN" 70)))
 
-  ;; Rows (C-expression value). In a row that ends in <= the expression may be smaller: it is the size of a part of a buffer.
+  ;; Rows of the structs that adm_store_posix.c keeps private, and of the system struct that only it uses, for the suite that
+  ;; calls its static functions. adm_abi_check.aln compiles these rows against that file.
+  (def- store-rows () -> (list any)
+    '(("EdFlow" 56 ("s" 0 8) ("name" 8 8) ("dir" 16 8) ("fd" 24 12) ("mode" 36 1) ("cls" 37 1) ("budget" 40 8) ("files" 48 8))
+      ("EdManPref" 104 ("fd" 0 8) ("idx_sfd" 8 4) ("m" 16 80))
+      ("AdmNameDirScope" 32 ("store" 0 8) ("enc_name" 8 8) ("root_fd" 16 4) ("name_fd" 20 4) ("lock_held" 24 1))
+      ("struct statvfs" (112 112 nil) ("f_frsize" 8 8) ("f_bavail" (32 32 nil) (8 8 nil)))))
+
+  ;; The constants among them.
+  (def- store-consts () -> (list any)
+    '(("IO_GET" 0) ("FLOW_INTENT" 1) ("FLOW_DESTROY" 3) ("FLOW_PREPARE" 4) ("READ_OK" 1) ("READ_UNREADABLE" 2)
+      ("ADM_HANDLE_CACHE_CAP" 16) ("ADM_FAULT_READDIR" 6) ("ADM_FAULT_DIR_FLUSH" 3) ("ADM_FAULT_BACKUP_EXCLUDE" 9)
+      ("ADM_ED_STABLE" 3) ("ADM_MMAP_FLAG_RANDOM" 512)
+      ("AT_SYMLINK_NOFOLLOW" (256 256 32)) ("O_NONBLOCK" (2048 2048 4)) ("PROT_NONE" 0)
+      ((ior "PROT_READ" "PROT_WRITE") 3) ((ior "MAP_PRIVATE" "MAP_ANONYMOUS") (34 34 4098))
+      ("EACCES" 13) ("EOVERFLOW" (75 75 84)) ("EDQUOT" (122 122 69)) ("ELOOP" (40 40 62)) ("ENOTDIR" 20) ("EISDIR" 21) ("ENXIO" 6)
+      ("EINVAL" 22) ("ENOMEM" 12) ("EOPNOTSUPP" (95 95 102)) ("ENOLCK" (37 37 77)) ("EEXIST" 17) ("ESPIPE" 29) ("EBADF" 9)
+      ("EROFS" 30) ((sizeof (named "k_errnos")) 68) ("_SC_PAGESIZE" (30 30 29)) ((sizeof "pthread_attr_t") (56 64 64))))
+
+  ;; Rows (constant value). In a row that ends in <= the expression may be smaller: it is the size of a part of a buffer.
   (def- const-rows () -> (list any)
     '(("O_RDONLY" 0) ("O_WRONLY" 1) ("O_RDWR" 2)
       ("O_CREAT" (64 64 512)) ("O_EXCL" (128 128 2048)) ("O_TRUNC" (512 512 1024)) ("O_APPEND" (1024 1024 8))
       ("O_CLOEXEC" (524288 524288 16777216)) ("O_NOFOLLOW" (131072 32768 256)) ("O_DIRECTORY" (65536 16384 1048576))
       ("AT_REMOVEDIR" (512 512 128)) ("AT_FDCWD" (-100 -100 -2)) ("F_OK" 0) ("F_GETFD" 1) ("F_FULLFSYNC" (nil nil 51))
-      ("LOCK_EX | LOCK_NB" 6) ("POLLIN" 1) ("CLOCK_REALTIME" 0) ("CLOCK_MONOTONIC" (1 1 6))
+      ((ior "LOCK_EX" "LOCK_NB") 6) ("POLLIN" 1) ("CLOCK_REALTIME" 0) ("CLOCK_MONOTONIC" (1 1 6))
       ("ENOENT" 2) ("EINTR" 4) ("EIO" 5) ("ENOSPC" 28) ("EAGAIN" (11 11 35)) ("EWOULDBLOCK" (11 11 35)) ("ENOSYS" (38 38 78)) ("SYS_getdents64" (217 61 nil)) ("SYS_openat" (257 56 nil)) ("SYS_fcntl" (72 25 nil)) ("SIGKILL" 9)
       ("S_IFMT" 61440) ("S_IFLNK" 40960) ("S_IFDIR" 16384) ("S_IFREG" 32768)
-      ("WIFSIGNALED(9) && WTERMSIG(9) == 9 && !WIFSIGNALED(256)" (1 1 nil))
-      ("WIFEXITED(256) && WEXITSTATUS(256) == 1 && !WIFEXITED(9)" (1 1 nil))
-      ("W_EXITCODE(1, 0)" 256) ("W_EXITCODE(0, 9)" 9)
-      ("offsetof(struct dirent, d_reclen)" 16) ("sizeof(((struct dirent *)0)->d_reclen)" 2) ("offsetof(struct dirent, d_name)" (19 19 21)) ("offsetof(struct utsname, sysname)" 0)
-      ("offsetof(struct utsname, machine)" (260 260 nil)) ("sizeof(struct utsname)" 2048 <=)
-      ("sizeof(pthread_mutex_t)" 64 <=) ("sizeof(pthread_cond_t)" 64 <=) ("sizeof(pthread_t)" 8)
-      ("sizeof(void *)" 8) ("sizeof(size_t)" 8) ("sizeof(ssize_t)" 8) ("sizeof(off_t)" 8) ("sizeof(int)" 4) ("sizeof(bool)" 1)
-      ("sizeof(pid_t)" 4) ("sizeof(AdmStatus)" 4)
+      ((call "WIFSIGNALED" 9) (1 1 nil)) ((call "WTERMSIG" 9) (9 9 nil)) ((call "WIFSIGNALED" 256) (0 0 nil))
+      ((call "WIFEXITED" 256) (1 1 nil)) ((call "WEXITSTATUS" 256) (1 1 nil)) ((call "WIFEXITED" 9) (0 0 nil))
+      ((call "W_EXITCODE" 1 0) 256) ((call "W_EXITCODE" 0 9) 9)
+      ((offsetof "struct dirent" "d_reclen") 16) ((sizeof "struct dirent" "d_reclen") 2) ((offsetof "struct dirent" "d_name") (19 19 21)) ((offsetof "struct utsname" "sysname") 0)
+      ((offsetof "struct utsname" "machine") (260 260 nil)) ((sizeof "struct utsname") 2048 <=)
+      ((sizeof "pthread_mutex_t") 64 <=) ((sizeof "pthread_cond_t") 64 <=) ((sizeof "pthread_t") 8)
+      ((sizeof (ptr void)) 8) ((sizeof size) 8) ((sizeof "ssize_t") 8) ((sizeof "off_t") 8) ((sizeof int) 4) ((sizeof bool) 1)
+      ((sizeof "pid_t") 4) ((sizeof status) 4)
       ("ADM_FAULT_NONE" 0) ("ADM_FAULT_FILE_WRITE" 1) ("ADM_FAULT_FILE_FLUSH" 2) ("ADM_DUR_CLASS_POWER" 2)
       ("ADM_ADMP_MIN_BYTES" 21) ("ADM_ADMR_MAX_BYTES" 4194304) ("ADM_OK" 0) ("ADM_ERR_BAD_RECORD" -2) ("ADM_ERR_CAPACITY_EXCEEDED" -11) ("ADM_ERR_UNKNOWN_OUTCOME" -14) ("ADM_SEG_KIND_ROWS" 2) ("ADM_SEG_KIND_REGISTERS" 3) ("ADM_ABI_ERR_NO_RESP" -5) ("ADM_ABI_ERR_RESP_PENDING" -6)
       ("ADM_CMD_OPEN" 1) ("ADM_CMD_EXEC" 2) ("ADM_CMD_READ" 3) ("ADM_CMD_CLOSE" 4) ("ADM_CMD_SHUTDOWN" 0)
@@ -120,80 +152,80 @@
   ;; Rows (function result parameters) of the public tables and hooks. A function is a member that points to one, a typedef of
   ;; such a pointer, or the name of a declared function.
   (def- fn-rows () -> (list any)
-    '(("AdmEngineOps.lib_init" "int32_t" ()) ("AdmEngineOps.thread_detach" "int32_t" ()) ("AdmEngineOps.lib_shutdown" "int32_t" ())
-      ("AdmEngineOps.last_error" "const char *" ()) ("AdmEngineOps.profile_level" "int64_t" ()) ("AdmEngineOps.serve_loop" "int64_t" ("void *"))
-      ("AdmSealOps.lib_init" "int32_t" ()) ("AdmSealOps.thread_detach" "int32_t" ()) ("AdmSealOps.lib_shutdown" "int32_t" ())
-      ("AdmSealOps.last_error" "const char *" ())
-      ("AdmSealOps.is_sealed_manifest" "int64_t" ("const void *" "int64_t")) ("AdmSealOps.is_sealed_magic" "int64_t" ("const void *" "int64_t"))
-      ("AdmSealOps.keyring_open" "int64_t" ("const void *" "int64_t" "const void *" "int64_t" "int64_t" "const void *" "int64_t"))
-      ("AdmSealOps.keyring_close" "int64_t" ("int64_t"))
-      ("AdmSealOps.manifest_seal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.manifest_select_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.segment_seal" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.segment_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.log_header_seal" "int64_t" ("int64_t" "int64_t" "int64_t" "const void *" "void *" "int64_t"))
-      ("AdmSealOps.log_header_open" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.log_frame_seal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.log_frame_open" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.log_unseal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.sync_seal" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmSealOps.sync_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("typedef AdmCkptTestHookFn" "void" ("AdmDbHandle *" "const char *" "void *"))
-      ("adm_test_set_ckpt_post_flush_hook" "void" ("AdmCkptTestHookFn" "void *"))
-      ("adm_store_handle_file_size" "AdmStatus" ("AdmStoreHandle *" "const char *" "uint64_t *"))
-      ("adm_store_handle_read_file" "AdmStatus" ("AdmStoreHandle *" "const char *" "uint64_t" "uint8_t *" "size_t" "size_t *"))
-      ("malloc" "void *" ("size_t")) ("free" "void" ("void *"))))
+    '(("AdmEngineOps.lib_init" i32 ()) ("AdmEngineOps.thread_detach" i32 ()) ("AdmEngineOps.lib_shutdown" i32 ())
+      ("AdmEngineOps.last_error" (ptr const char) ()) ("AdmEngineOps.profile_level" i64 ()) ("AdmEngineOps.serve_loop" i64 ((ptr void)))
+      ("AdmSealOps.lib_init" i32 ()) ("AdmSealOps.thread_detach" i32 ()) ("AdmSealOps.lib_shutdown" i32 ())
+      ("AdmSealOps.last_error" (ptr const char) ())
+      ("AdmSealOps.is_sealed_manifest" i64 ((ptr const void) i64)) ("AdmSealOps.is_sealed_magic" i64 ((ptr const void) i64))
+      ("AdmSealOps.keyring_open" i64 ((ptr const void) i64 (ptr const void) i64 i64 (ptr const void) i64))
+      ("AdmSealOps.keyring_close" i64 (i64))
+      ("AdmSealOps.manifest_seal" i64 (i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.manifest_select_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.segment_seal" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.segment_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.log_header_seal" i64 (i64 i64 i64 (ptr const void) (ptr void) i64))
+      ("AdmSealOps.log_header_open" i64 (i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.log_frame_seal" i64 (i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.log_frame_open" i64 (i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.log_unseal" i64 (i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.sync_seal" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmSealOps.sync_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
+      ((typedef "AdmCkptTestHookFn") void ((ptr "AdmDbHandle") (ptr const char) (ptr void)))
+      ("adm_test_set_ckpt_post_flush_hook" void ((named "AdmCkptTestHookFn") (ptr void)))
+      ("adm_store_handle_file_size" status ((ptr "AdmStoreHandle") (ptr const char) (ptr u64)))
+      ("adm_store_handle_read_file" status ((ptr "AdmStoreHandle") (ptr const char) u64 (ptr u8) size (ptr size)))
+      ("malloc" (ptr void) (size)) ("free" void ((ptr void)))))
 
   ;; The same of adm_core.c: the engine calls of a shell that a suite replaces, the static functions that objcopy makes global,
   ;; and the calls of the core that a suite redirects to its own exports. A function with a plain int, a uint8_t or an off_t
   ;; has no row, because the check cannot change such a type into a different one of the same size; its suite declares it.
   (def- private-fns () -> (list any)
-    '(("AdmShell.r1_load_ext" "int64_t" ("int64_t" "const void *" "int64_t" "int64_t" "void *" "int64_t"))
-      ("AdmShell.r1_ckpt_attach_ext" "int64_t" ("int64_t" "const void *" "int64_t" "int64_t" "void *" "int64_t"))
-      ("AdmShell.seal_ops.segment_open" "int64_t" ("int64_t" "int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("AdmShell.seal_ops.log_unseal" "int64_t" ("int64_t" "const void *" "int64_t" "void *" "int64_t"))
-      ("map_admr_status" "int32_t" ("uint32_t")) ("db_ensure_mapped_cap" "bool" ("AdmDbHandle *" "uint32_t"))
-      ("seal_open_segment_from_file" "int32_t"
-       ("AdmShell *" "AdmStoreHandle *" "int64_t" "int64_t" "const char *" "uint64_t" "bool" "uint8_t **" "size_t *"))
-      ("AdmShell.r1_exec_into" "int64_t" ("int64_t" "void *" "int64_t" "void *" "int64_t"))
-      ("AdmShell.r1_vec_reopen_ext" "int64_t" ("int64_t" "const void *" "int64_t" "int64_t" "void *" "int64_t"))
-      ("unmap_quarantine_is_edition_blocked" "bool" ("const char *" "const char *"))
-      ("ext_revoke" "int32_t" ("AdmDbHandle *" "ExtRevokeArg *")) ("ext_db_force_revoke_all" "int32_t" ("AdmDbHandle *"))
-      ("db_revoke_mapped_seg_by_name" "int32_t" ("AdmDbHandle *" "const uint8_t *" "size_t"))
-      ("ext_cb_vec_mmap" "int64_t" ("AdmShell *" "void *"))
-      ("vec_commit_locked" "int32_t" ("ExtVecArg *" "int64_t *" "int64_t *"))
-      ("open_phase_select" "int32_t" ("AdmOpenCtx *" "const AdmSealKeyConfig *")) ("open_drop_reply" "void" ("AdmOpenCtx *"))
-      ("alien_ext_bytes_va_reserve" "int32_t" ("uint64_t" "uint64_t *"))
-      ("alien_ext_bytes_register" "int64_t" ("const void *" "size_t" "uint64_t" "uint32_t" "uint64_t"))
-      ("alien_ext_bytes_unpin" "int32_t" ("int64_t")) ("alien_ext_bytes_revoke" "int32_t" ("int64_t"))
-      ("alien_ext_bytes_force_revoke_tag" "int32_t" ("uint64_t" "uint32_t"))
-      ("adm_store_vec_unlink_staged" "void" ("AdmStoreHandle *" "const char *"))
-      ("adm_store_is_unmap_quarantined" "bool" ("AdmStore *" "const char *" "const char *"))
-      ("adm_host_vec_consume_pending_bind" "int32_t" ("int64_t" "int64_t" "const void *" "int64_t"))
-      ("adm_hc_encode_vec_meta" "uint64_t"
-       ("uint8_t *" "uint64_t" "uint64_t" "int64_t" "int64_t" "uint64_t" "uint32_t" "const char *"))
-      ("adm_s_next_staged" "int64_t" ("const uint8_t *" "int64_t" "int64_t"))
-      ("adm_s_revoke_plan" "int64_t" ("int64_t" "int64_t" "int64_t"))
-      ("adm_s_vec_cstr_len" "int64_t" ("uint8_t *" "int64_t" "const uint8_t *"))
-      ("adm_s_vec_bind_check" "int64_t"
-       ("const int64_t *" "const uint8_t *" "int64_t" "int64_t" "int64_t" "const uint8_t *" "int64_t"))
-      ("adm_s_vec_parse_commit" "int64_t"
-       ("const uint8_t *" "int64_t" "int64_t" "const uint8_t *" "int64_t" "int64_t" "int64_t *"))
-      ("adm_s_vec_export_cap" "int64_t" ("const uint8_t *" "int64_t" "const uint8_t *" "int64_t" "int64_t"))
-      ("adm_s_mv_skip_one" "int64_t" ("const uint8_t *" "int64_t" "int64_t"))
-      ("adm_s_open_select_plan" "int64_t" ("const uint8_t *" "int64_t" "int64_t" "int64_t *"))
-      ("adm_s_open_select_index" "int64_t"
-       ("const uint8_t *" "int64_t" "uint8_t *" "int64_t" "uint32_t *" "const int64_t *" "int64_t *"))
-      ("adm_s_seal_lookup_seg_meta" "int64_t"
-       ("const uint8_t *" "int64_t" "const uint32_t *" "const uint8_t *" "int64_t" "int64_t *"))
-      ("adm_s_open_bind_reply" "int64_t" ("int64_t" "int64_t" "int64_t"))))
+    '(("AdmShell.r1_load_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
+      ("AdmShell.r1_ckpt_attach_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
+      ("AdmShell.seal_ops.segment_open" i64 (i64 i64 (ptr const void) i64 (ptr void) i64))
+      ("AdmShell.seal_ops.log_unseal" i64 (i64 (ptr const void) i64 (ptr void) i64))
+      ("map_admr_status" i32 (u32)) ("db_ensure_mapped_cap" bool ((ptr "AdmDbHandle") u32))
+      ("seal_open_segment_from_file" i32
+       ((ptr "AdmShell") (ptr "AdmStoreHandle") i64 i64 (ptr const char) u64 bool (ptr (ptr u8)) (ptr size)))
+      ("AdmShell.r1_exec_into" i64 (i64 (ptr void) i64 (ptr void) i64))
+      ("AdmShell.r1_vec_reopen_ext" i64 (i64 (ptr const void) i64 i64 (ptr void) i64))
+      ("unmap_quarantine_is_edition_blocked" bool ((ptr const char) (ptr const char)))
+      ("ext_revoke" i32 ((ptr "AdmDbHandle") (ptr "ExtRevokeArg"))) ("ext_db_force_revoke_all" i32 ((ptr "AdmDbHandle")))
+      ("db_revoke_mapped_seg_by_name" i32 ((ptr "AdmDbHandle") (ptr const u8) size))
+      ("ext_cb_vec_mmap" i64 ((ptr "AdmShell") (ptr void)))
+      ("vec_commit_locked" i32 ((ptr "ExtVecArg") (ptr i64) (ptr i64)))
+      ("open_phase_select" i32 ((ptr "AdmOpenCtx") (ptr const "AdmSealKeyConfig"))) ("open_drop_reply" void ((ptr "AdmOpenCtx")))
+      ("alien_ext_bytes_va_reserve" i32 (u64 (ptr u64)))
+      ("alien_ext_bytes_register" i64 ((ptr const void) size u64 u32 u64))
+      ("alien_ext_bytes_unpin" i32 (i64)) ("alien_ext_bytes_revoke" i32 (i64))
+      ("alien_ext_bytes_force_revoke_tag" i32 (u64 u32))
+      ("adm_store_vec_unlink_staged" void ((ptr "AdmStoreHandle") (ptr const char)))
+      ("adm_store_is_unmap_quarantined" bool ((ptr "AdmStore") (ptr const char) (ptr const char)))
+      ("adm_host_vec_consume_pending_bind" i32 (i64 i64 (ptr const void) i64))
+      ("adm_hc_encode_vec_meta" u64
+       ((ptr u8) u64 u64 i64 i64 u64 u32 (ptr const char)))
+      ("adm_s_next_staged" i64 ((ptr const u8) i64 i64))
+      ("adm_s_revoke_plan" i64 (i64 i64 i64))
+      ("adm_s_vec_cstr_len" i64 ((ptr u8) i64 (ptr const u8)))
+      ("adm_s_vec_bind_check" i64
+       ((ptr const i64) (ptr const u8) i64 i64 i64 (ptr const u8) i64))
+      ("adm_s_vec_parse_commit" i64
+       ((ptr const u8) i64 i64 (ptr const u8) i64 i64 (ptr i64)))
+      ("adm_s_vec_export_cap" i64 ((ptr const u8) i64 (ptr const u8) i64 i64))
+      ("adm_s_mv_skip_one" i64 ((ptr const u8) i64 i64))
+      ("adm_s_open_select_plan" i64 ((ptr const u8) i64 i64 (ptr i64)))
+      ("adm_s_open_select_index" i64
+       ((ptr const u8) i64 (ptr u8) i64 (ptr u32) (ptr const i64) (ptr i64)))
+      ("adm_s_seal_lookup_seg_meta" i64
+       ((ptr const u8) i64 (ptr const u32) (ptr const u8) i64 (ptr i64)))
+      ("adm_s_open_bind_reply" i64 (i64 i64 i64))))
 
   ;; The row of xs named n.
   (def- row ((n any) (xs (list any))) -> any
     (cond ((null xs) (error (cat "adm_abi: no row " (str n)))) ((equal (car (car xs)) n) (car xs)) (t (row n (cdr xs)))))
 
   ;; The row of struct s, public or private.
-  (def- struct-row ((s any)) -> any (row s (append (struct-rows) (private-rows))))
+  (def- struct-row ((s any)) -> any (row s (append (struct-rows) (append (private-rows) (store-rows)))))
 
   ;; The row of member m of struct s.
   (def- member-row ((s any) (m any)) -> any (row m (cddr (struct-row s))))
@@ -201,8 +233,10 @@
   ;; Code for table number v. A triple becomes a vector, out of which host-pick of adm_test_ffi.aln takes this host's number.
   (def- num ((v any)) -> any (if (pairp v) (cons 'vec v) v))
 
-  ;; (abi-table): the struct, constant and function rows of the headers, then those of adm_core.c, as quoted data.
-  (defmacro abi-table () `'((,(struct-rows) ,(const-rows) ,(fn-rows)) (,(private-rows) ,(private-consts) ,(private-fns))))
+  ;; (abi-table): the struct, constant and function rows of the headers, then those of adm_core.c and those of adm_store_posix.c,
+  ;; as quoted data.
+  (defmacro abi-table ()
+    `'((,(struct-rows) ,(const-rows) ,(fn-rows)) (,(private-rows) ,(private-consts) ,(private-fns)) (,(store-rows) ,(store-consts) nil)))
 
   ;; (abi-off "struct" "member"): the offset of the member.
   (defmacro abi-off (s m) (num (nth 1 (member-row s m))))
@@ -213,8 +247,19 @@
   ;; (abi-size "struct"): the size of the struct in bytes.
   (defmacro abi-size (s) (num (nth 1 (struct-row s))))
 
-  ;; (abi-const "C expression"): the value of the expression.
-  (defmacro abi-const (c) (num (nth 1 (row c (append (const-rows) (private-consts))))))
+  ;; (abi-const constant): the value of the constant.
+  (defmacro abi-const (c) (num (nth 1 (row c (append (const-rows) (append (private-consts) (store-consts)))))))
+
+  ;; (abi-is status call): true iff the call returned that status, where ok is ADM_OK and bad-arg is ADM_ERR_BAD_ARG. The status
+  ;; is an i32, so the row's number is all that the comparison needs.
+  (defmacro abi-is (status call)
+    (list 'fx= call (nth 1 (row (if (eq status 'ok) "ADM_OK" (cat "ADM_ERR_" (upper (str status) 0 (strbuf-new 32)))) (const-rows)))))
+
+  ;; Symbol text s as the part of a C constant's name after its prefix: upper case, with an underscore for each hyphen.
+  (def- upper ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let ((c (byte s i))) (upper s (fx+ i 1) (strbuf-push-byte! sb (cond ((fx= c 45) 95) ((fx>= c 97) (fx- c 32)) (t c)))))))
 
   ;; Builtin that reads or writes a member of sz bytes. Only 1-, 4- and 8-byte members have one.
   (def- io-op ((sz any) (b any) (w any) (q any)) -> any
@@ -229,11 +274,11 @@
   (defmacro abi-set! (s m p v)
     (let ((r (member-row s m))) (list (io-op (nth 2 r) 'ffi-write-u8 'ffi-write-i32 'ffi-write-u64) p (num (nth 1 r)) v)))
 
-  ;; The FFI type of C type c. An enum is an int, and what is not listed is a pointer.
+  ;; The FFI type of table type c. An enum is an int, and a list is a pointer.
   (def- ffi-type ((c any)) -> any
-    (let ((r (assoc c '(("void" . void) ("bool" . bool) ("int32_t" . i32) ("uint32_t" . u32) ("int64_t" . i64) ("uint64_t" . u64)
-                        ("size_t" . u64) ("AdmStatus" . i32) ("AdmCkptTestHookFn" . c-ptr)))))
-      (cond (r (cdr r)) ((equal (sub c (fx- (len c) 1) (len c)) "*") 'c-ptr) (t (error (cat "adm_abi: no FFI type for " c))))))
+    (cond ((pairp c) 'c-ptr)
+          ((member c '(void bool i32 u32 i64 u64)) c)
+          (t (let ((r (assoc c '((size . u64) (status . i32))))) (if r (cdr r) (error (cat "adm_abi: no FFI type for " (str c))))))))
 
   ;; The FFI types of the parameters cs.
   (def- ffi-types ((cs (list any))) -> (list any) (if (null cs) nil (cons (ffi-type (car cs)) (ffi-types (cdr cs)))))

@@ -1,0 +1,176 @@
+;;; tests/db_mobile/posix_cases/wb_paths.aln -- Adapter whitebox for errno policy, path walks, checked opens and barriers: every
+;;; errno at every site against the retired ladders, components without symlinks, file types behind each handle call, and the
+;;; edition barrier with a failing intent. Codes 130 to 137 and 142 to 169.
+
+(module posix_cases.wb_paths
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-const abi-is abi-off abi-set! abi-size))
+  (import posix_cases.wb_kit :as k)
+  (import posix_cases.wb_kit :only (expect steps with-blocks hget hset!))
+  (import posix_pure_drivers.bridge_l :as retired)
+  (export run-errnos run-walks run-opens run-barriers)
+
+  (extern-c paths-errno-status "errno_status" ((site i64) (e i32)) -> i32)
+  (extern-c paths-dup "dup" ((fd i32)) -> i32)
+  (extern-c paths-walk "walk_components_nofollow" ((fd i32) (rel c-str) (create bool) (out c-ptr)) -> i32)
+  (extern-c paths-file-size "adm_store_handle_file_size" ((h c-ptr) (nm c-str) (size c-ptr)) -> i32)
+  (extern-c paths-flush-log "adm_store_handle_flush_log" ((h c-ptr) (seq u64) (lsn c-ptr)) -> i32)
+  (extern-c paths-write-slot "adm_store_handle_write_manifest_slot" ((h c-ptr) (i i32) (p c-ptr) (n u64)) -> i32)
+  (extern-c paths-intent-quarantined? "adm_store_is_intent_quarantined" ((st c-ptr) (enc c-str) (id c-str)) -> bool)
+
+  ;; ---- Errno policy ----
+
+  ;; This host's errno values in the slot order of the adapter's table.
+  (def- named-errnos () -> (list any)
+    (list (abi-const "ENOENT") (abi-const "ENOSPC") (abi-const "EDQUOT") (abi-const "ELOOP") (abi-const "ENOTDIR") (abi-const "EISDIR")
+          (abi-const "ENXIO") (abi-const "EINVAL") (abi-const "ENOMEM") (abi-const "EAGAIN") (abi-const "EWOULDBLOCK")
+          (abi-const "EOPNOTSUPP") (abi-const "ENOLCK") (abi-const "EEXIST") (abi-const "ESPIPE") (abi-const "EBADF") (abi-const "EROFS")))
+  ;; Stores them as 32-bit values from slot i on.
+  (def- store-errnos! ((p int) (xs (list any)) (i i64)) -> int !ffi
+    (if (null xs) p
+      (progn (ffi-write-i32 p (fx* 4 i) (if (fixnump (car xs)) (car xs) (tf/host-pick (car xs)))) (store-errnos! p (cdr xs) (fx+ i 1)))))
+
+  ;; True iff no two of the 17 slots from (i, j) on are equal, except EAGAIN and EWOULDBLOCK in slots 9 and 10.
+  (def- distinct? ((p int) (i i64) (j i64)) -> bool !ffi
+    (cond ((fx= i 16) t)
+          ((fx= j 17) (distinct? p (fx+ i 1) (fx+ i 2)))
+          ((and (fx= (ffi-read-i32 p (fx* 4 i)) (ffi-read-i32 p (fx* 4 j))) (not (and (fx= i 9) (fx= j 10)))) nil)
+          (t (distinct? p i (fx+ j 1)))))
+
+  ;; errno_status against the retired ladders over table p for sites up to 20 and errno values up to 4095. Site -1 and 20 are invalid.
+  (def- check-sites ((p int) (site i64) (e i64)) -> i64 (!io !ffi)
+    (cond ((fx= e 4096) (check-sites p (fx+ site 1) -2))
+          ((fx= site 21) 0)
+          (t (let ((want (if (or (fx< site 0) (fx> site 19)) (abi-const "ADM_ERR_BAD_ARG") (retired/ref-errno site e p))) (got (paths-errno-status site e)))
+               (if (fx= got want) (check-sites p site (fx+ e 1))
+                 (progn (print (cat "[MISMATCH] posix_leaf_s whitebox errno_status site " (str site) " errno " (str e) " got " (str got)
+                                    " want " (str want)))
+                        132))))))
+
+  ;; The adapter's errno table names this host's values, and each site maps every errno as before.
+  (def run-errnos () -> i64 (!io !ffi)
+    (let ((n (abi-const (sizeof (named "k_errnos")))) (table (tf/c-symbol "k_errnos")))
+      (with-blocks ((p own (store-errnos! (k/dirty 68) (named-errnos) 0)))
+        (steps (expect (130 (fx= n 68) (not (= table 0)) (tf/mem-eq table p 68)) (131 (distinct? p 0 1)))
+               (check-sites p -1 -2)))))
+
+  ;; ---- Path walks ----
+
+  ;; Walks rel from a duplicate of dir, which the walk consumes, and wants status want.
+  (def- walk ((dir i64) (rel str) (create bool) (want i64) (code i64)) -> i64 (!io !ffi)
+    (let ((from (paths-dup dir)))
+      (if (fx< from 0) code
+        (with-blocks ((out 4))
+          (ffi-write-i32 out 0 -1)
+          (let ((got (paths-walk from rel create out)))
+            (k/close-fd (ffi-read-i32 out 0))
+            (if (fx= got want) 0
+              (progn (print (cat "walk " (sub rel 0 (if (fx< (len rel) 40) (len rel) 40)) ": st=" (str got) " want=" (str want))) code)))))))
+
+  ;; Rows (path create status); -1 is BAD_ARG, -3 NOT_FOUND and -6 CORRUPT. lnk is a symlink to a, and f a file.
+  (def- walk-rows () -> (list any)
+    '(("a/b/c" t 0) ("a//b/" nil 0) ("" nil 0) ("///" nil 0) ("a/./b" nil -1) ("a/../b" nil -1) (".." t -1) ("missing/x" nil -3)
+      ("made/y" t 0) ("lnk/b" nil -6) ("lnk/b" t -6) ("f/x" nil -6) ("f/x" t -6)))
+  (def- walk-all ((dir i64) (xs (list any))) -> i64 (!io !ffi)
+    (if (null xs) 0 (steps (walk dir (car (car xs)) (cadr (car xs)) (nth 2 (car xs)) 134) (walk-all dir (cdr xs)))))
+
+  ;; Walks in a fresh directory of the tree, the last two at the limit of 255 bytes for a component.
+  (def run-walks ((tree str)) -> i64 (!io !ffi)
+    (let* ((dir (k/make-dir tree "w12lw"))
+           (rc (steps (expect (133 (fx>= dir 0) (k/touch-at dir "f") (k/symlink-at "a" dir "lnk")))
+                      (walk-all dir (walk-rows))
+                      (expect (135 (k/dir? (k/stat-at dir "a/b/c")) (k/dir? (k/stat-at dir "made/y"))))
+                      (walk dir (tf/repeat-byte 76 255) t 0 136)
+                      (walk dir (tf/repeat-byte 77 256) t (abi-const "ADM_ERR_BAD_ARG") 137))))
+      (k/close-fd dir)
+      rc))
+
+  ;; ---- Checked opens ----
+
+  ;; True iff opening nm at site fails with status want. A descriptor it returns instead is closed.
+  (def- rejected? ((dir i64) (nm str) (fs (list any)) (site i64) (want i64)) -> bool !ffi
+    (let ((fd (k/open-reg dir nm fs site 0 0))) (k/close-fd fd) (fx= fd want)))
+
+  ;; Opens n for writing with O_CREAT, writes s unless it is "", and wants the size before that and the creation flag, which an open
+  ;; of an existing file leaves alone.
+  (def- creates? ((dir i64) (s str) (size i64) (created i64)) -> bool !ffi
+    (with-blocks ((sz 8) (cr 1))
+      (ffi-write-u8 cr 0 0)
+      (let* ((fd (k/open-reg dir "n" '(rdwr creat) 10 sz cr)) (ok (and (fx>= fd 0) (or (equal s "") (k/write-fd fd s)))))
+        (k/close-fd fd)
+        (and ok (fx= (ffi-read-u8 cr 0) created) (= (k/u64-at sz 0) size)))))
+
+  ;; Only a regular file opens, and each site reports a missing name, a directory and a symlink in its own way.
+  (def- check-opens ((dir i64)) -> i64 !ffi
+    (let ((corrupt (abi-const "ADM_ERR_CORRUPT")))
+      (expect (143 (rejected? dir "nope" '(rdwr) 16 (abi-const "ADM_ERR_NOT_FOUND")))
+              (144 (k/mkdir-at dir "d") (k/symlink-at "d" dir "l"))
+              (145 (rejected? dir "d" '(rdwr) 10 (abi-const "ADM_ERR_PERSIST_FAILED")))
+              (146 (rejected? dir "d" '(rdwr) 11 corrupt))
+              (147 (rejected? dir "d" '(rdonly) 10 corrupt))
+              (148 (rejected? dir "l" '(rdonly) 10 corrupt))
+              (149 (creates? dir "abc" 0 1))
+              (150 (creates? dir "" 3 0))
+              (151 (rejected? dir "n" '(creat excl rdwr) 14 corrupt)))))
+
+  ;; The same through the calls of a handle. A slot write creates manifest.1 but does not replace an empty manifest.0.
+  (def- check-handle ((h int) (dir i64)) -> i64 !ffi
+    (with-blocks ((buf 128) (size 8) (got 8) (slot own (k/zeros 65536)))
+      (let ((corrupt? (lambda ((nm str)) -> bool (abi-is corrupt (k/read-small h nm 128 buf 128 size got)))))
+        (expect (152 (abi-is not-found (paths-file-size h "seg-4-0.adms" size)))
+                (153 (abi-is not-found (paths-flush-log h 7 0)))
+                (154 (k/mkdir-at dir "log-8.adml") (abi-is persist-failed (paths-flush-log h 8 0)))
+                (155 (k/mkdir-at dir "seg-5-0.adms") (k/fifo-at dir "seg-6-0.adms"))
+                (156 (corrupt? "seg-5-0.adms"))
+                (157 (corrupt? "seg-6-0.adms"))
+                (158 (k/touch-at dir "manifest.0") (abi-is corrupt (paths-write-slot h 0 slot 65536)) (fx= (hget m0_fd h) -1) (fx= (hget dir_dirty h) 0))
+                (159 (abi-is ok (paths-write-slot h 1 slot 65536)) (fx>= (hget m1_fd h) 0) (fx= (hget dir_dirty h) 1))
+                (160 (= (k/size-at dir "manifest.1") 65536))))))
+
+  ;; Both in a fresh directory of the tree, whose descriptor the handle closes.
+  (def run-opens ((st int) (tree str)) -> i64 !ffi
+    (let ((dir (k/make-dir tree "w12lf")))
+      (if (fx< dir 0) 142
+        (with-blocks ((h own (k/new-handle st)))
+          (hset! ed_fd h dir) (hset! writable h 1)
+          (let ((rc (steps (check-opens dir) (check-handle h dir)))) (k/handle-close h) rc)))))
+
+  ;; ---- Barriers ----
+
+  ;; A preparation of mode NONE flushes nothing, and one of mode NORMAL fails without a .created file to flush.
+  (def- check-prepare ((st int) (dir i64)) -> i64 !ffi
+    (let ((dirs (k/dir-flushes st)) (files (k/file-flushes st))
+          (prepare (lambda ((mode i64) (cls i64)) -> i64
+                     (with-blocks ((f own (k/new-flow st "wbx" "ed-2222222222222222" (vec dir dir dir) mode cls 1)))
+                       (k/run-flow f (abi-const "FLOW_PREPARE") 2)))))
+      (expect (161 (abi-is ok (prepare (abi-const "ADM_DUR_MODE_NONE") (abi-const "ADM_DUR_CLASS_POWER")))
+                   (= (k/dir-flushes st) dirs) (= (k/file-flushes st) files))
+              (162 (abi-is persist-failed (prepare (abi-const "ADM_DUR_MODE_NORMAL") (abi-const "ADM_DUR_CLASS_TERM")))))))
+
+  ;; Runs a protocol on edition ed of name directory nfd.
+  (def- run-on ((st int) (nfd i64) (ed str) (kind i64)) -> i64 !ffi
+    (with-blocks ((f own (k/new-flow st "wbx" ed (vec -1 nfd nfd) (abi-const "ADM_DUR_MODE_NORMAL") (abi-const "ADM_DUR_CLASS_TERM") 0)))
+      (k/open-and-run f kind 0)))
+
+  ;; A destruction whose edition flush fails records the intent failure and keeps .destroying. Only a destruction accepts an edition
+  ;; that is already gone.
+  (def- check-intent ((st int) (nfd i64)) -> i64 !ffi
+    (let ((efd (if (k/mkdir-at nfd "ed-3333333333333333") (k/open-dir-at nfd "ed-3333333333333333") -1)))
+      (if (fx< efd 0) 163
+        (let ((rc (steps
+                    (expect (164 (k/touch-at efd ".destroying")))
+                    (let* ((_a (k/arm! st (abi-const "ADM_FAULT_DIR_FLUSH") "edition-dir" (abi-const "EIO") t))
+                           (got (run-on st nfd "ed-3333333333333333" (abi-const "FLOW_DESTROY"))))
+                      (k/reset-faults st)
+                      (expect (165 (abi-is persist-failed got)) (166 (paths-intent-quarantined? st "wbx" "3333333333333333"))
+                              (167 (fx= (k/count-entries efd) 2) (k/exists-at efd ".destroying")))))))
+          (k/close-fd efd)
+          (steps rc
+                 (expect (168 (abi-is ok (run-on st nfd "ed-3333333333333334" (abi-const "FLOW_DESTROY"))))
+                         (169 (abi-is persist-failed (run-on st nfd "ed-3333333333333334" (abi-const "FLOW_INTENT"))))))))))
+
+  ;; Both in a fresh name directory of the tree.
+  (def run-barriers ((st int) (tree str)) -> i64 !ffi
+    (let* ((nfd (k/make-dir tree "wbx")) (rc (if (fx< nfd 0) 161 (steps (check-prepare st nfd) (check-intent st nfd)))))
+      (k/close-fd nfd)
+      rc)))

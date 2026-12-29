@@ -34,11 +34,11 @@
 
   ;; Resolve libc's errno accessor and use the header-checked stat layout.
   (def file-abi () -> FileAbi !ffi
-    (b/with-buffers ((u (abi-const "sizeof(struct utsname)")))
+    (b/with-buffers ((u (abi-const (sizeof "struct utsname"))))
       (if (not (= (c-uname u) 0)) (error "uname failed") nil)
       (let* ((apple (equal (ffi-read-cstr u 256) "Darwin"))
              (i (cond (apple 2)
-                      ((equal (ffi-read-cstr (ffi-ptr-add u (at (abi-const "offsetof(struct utsname, machine)") 0)) 256)
+                      ((equal (ffi-read-cstr (ffi-ptr-add u (at (abi-const (offsetof "struct utsname" "machine")) 0)) 256)
                               "aarch64") 1)
                       (t 0)))
              (sym (c-dlsym (if apple 18446744073709551614 0) (if apple "__error" "__errno_location"))))

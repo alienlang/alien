@@ -3,7 +3,7 @@
 ;;; fed exactly as the adapter fed them before the migration.
 
 (module posix_pure_drivers.bridge_l
-  (export run-l errno-tables)
+  (export run-l errno-tables ref-errno)
   (import posix_pure_drivers.driver_support :as d)
   (import posix_fixtures.errno_path :as cases)
 
@@ -60,8 +60,8 @@
                       (fx- site 10))))
       (t (policy 6 (vec 2 (cond ((= e (le tb 0)) 0) ((or (= e (le tb 3)) (= e (le tb 4))) 1) (t 2)) (fx- site 12))))))
 
-  ;; The whole pre-W12L per-site outcome for a comparable case.
-  (def- ref-errno ((site i64) (e int) (tb int)) -> i64 (!io !ffi)
+  ;; The whole pre-W12L per-site outcome for a comparable case. The adapter whitebox compares the platform's table with it too.
+  (def ref-errno ((site i64) (e int) (tb int)) -> i64 (!io !ffi)
     (cond
       ((and (fx>= site 9) (fx<= site 13)) (ref-open site e tb))
       ((and (fx= site 14) (or (= e (le tb 3)) (= e (le tb 5)) (= e (le tb 13)))) -6)

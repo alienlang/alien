@@ -1,13 +1,13 @@
 ;;; Wave 12Z: the .intent-failed-* marker name table (every expectation from the real GC lib/db_mobile/store.aln
 ;;; intent-failed-filename at generation time) for the pure driver, the adm_store_posix.c whitebox
 ;;; (effective boot, marker records, manifest/log pins, vec ancestry, named flushes, cache eviction, log ledger, delete
-;;; batches), the slim whitebox driver main the C adapter mutant gate rebuilds per mutant, and both mutant lists.
+;;; batches), and both mutant lists.
 (module posix_fixtures.intent_name
   (import str :as s)
   (import db_mobile.store :as st)
   (import result :as res)
   (import posix_fixtures.common :as fixture)
-  (export z-cases z-overlap-cases z-wb z-main z-leaf-mutants z-c-mutants scan-mutants scan-c-mutants)
+  (export z-cases z-overlap-cases z-wb z-leaf-mutants z-c-mutants scan-mutants scan-c-mutants)
 
   ;; GC marker name for boot b (nil = boot unknown; a negative bl reads as an invalid boot), or nil on Err.
   (def- z-want ((b (? str)) (bl i64)) -> (? str)
@@ -481,32 +481,6 @@
          "  if (rc == 0) rc = wb_w12z_cache(st, tree);\n"
          "  if (rc == 0) rc = wb_w12z_log(st, tree);\n"
          "  return rc;\n}\n"))
-
-  ;; Slim whitebox for W12Z, W13C/H/S, W14F/S/W, W15D, W16E/K/R. Each C mutant gets a fresh store under argv[1];
-  ;; run the real destroy probe last and print exactly one verdict.
-  (def z-main () -> str
-    (cat "int main(int argc, char **argv) {\n"
-         "  if (argc < 2) return 2;\n"
-         "  char root[700];\n"
-         "  snprintf(root, sizeof(root), \"%s/zroot\", argv[1]);\n"
-         "  AdmStore st;\n"
-         "  if (mk(argv[1]) != 0 || mk(root) != 0 || adm_store_init(&st, root, argv[1]) != ADM_OK) return 4;\n"
-         "  int rc = wb_w12z(&st, argv[1]);\n"
-         "  if (rc == 0) rc = wb_w13c(&st, argv[1]);\n"
-         "  if (rc == 0) rc = wb_w13h(&st, argv[1]);\n"
-         "  if (rc == 0) rc = wb_w13s(&st, argv[1]);\n"
-         "  if (rc == 0) rc = wb_w16e(argv[1]);\n"
-         "  if (rc == 0) rc = wb_w16k(&st, argv[1]);\n"
-         "  if (rc == 0) rc = wb_w16r(argv[1]);\n"
-         "  if (rc == 0) rc = wb_w15d_destroy(&st);\n"
-         "  if (rc == 0 && q_trapped) rc = 490; /* an Alien runtime trap anywhere fails the run */\n"
-         "  adm_store_destroy(&st);\n"
-         "  if (rc != 0) {\n"
-         "    printf(\"[FAIL] posix_leaf_s w12z..w16x check %d\\n\", rc);\n"
-         "    return 1;\n"
-         "  }\n"
-         "  printf(\"[PASS] posix_leaf_s w12z..w16x whitebox\\n\");\n"
-         "  return 0;\n}\n"))
 
   ;; Wave 12Z leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
   ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).

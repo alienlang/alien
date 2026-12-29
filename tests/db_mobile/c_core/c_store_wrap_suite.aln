@@ -54,7 +54,7 @@
 (def- readdir-hits () -> i64 !ffi (tf/i64-of (ffi-read-i64 (hk) 56)))
 
 ;; Offset of the 2-byte length in a directory entry.
-(def- reclen-off () -> i64 (abi-const "offsetof(struct dirent, d_reclen)"))
+(def- reclen-off () -> i64 (abi-const (offsetof "struct dirent" "d_reclen")))
 
 ;; Hook of getdents64. On 64-bit Linux its entries are struct dirent. When the entry is among the n bytes at buf,
 ;; it becomes the only one there: a record of zeros with its length and the long name.

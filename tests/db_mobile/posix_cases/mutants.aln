@@ -5,7 +5,7 @@
   (import str :as s)
   (import posix_leaf_s_mutants :as pm)
   (import posix_leaf_s_fixtures :as plf)
-  (import posix_leaf_s_fixtures_b :as plb)
+  (import c_core.c_core_objs :as objs)
   (import posix_leaf_s_stat :as pst)
   (import host.posix_leaf_s_state :as ps)
   (import posix_cases.support :as support)
@@ -164,18 +164,27 @@
                       0)
                1))))))
 
-  ;; Plain -O0 build command of the slim W12Z whitebox driver wd/zwb.c into exe against the adm_store_posix.c found first
-  ;; on the include path (dir, then the real core dir), linked with the whitebox leaf objects and wd/zcore.o.
-  (def- z-argv ((root str) (wd str) (cc str) (dir str) (exe str)) -> (list str)
-    (append (list cc "-std=c11" "-O0" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" (cat "-I" dir)
-                  (cat "-I" (sh/path-join root "ext/db_mobile/core")) (sh/path-join wd "zwb.c"))
-            (list (sh/path-join wd "zcore.o") (sh/path-join wd "hc.o") (sh/path-join wd "cleaf.o")
-                  (sh/path-join wd "sleaf.o") (sh/path-join wd "pleaf_host.o") (sh/path-join wd "core_s.o")
-                  "-lpthread" "-lm" "-o" exe)))
+  ;; Plain -O0 compile command of the C fixtures wd/zwb.c to obj against the adm_store_posix.c found first in dir, then in the
+  ;; real core dir.
+  (def- z-argv ((root str) (wd str) (cc str) (dir str) (obj str)) -> (list str)
+    (whitebox/tu-argv wd (list cc "-std=c11" "-O0") (list dir (sh/path-join root "ext/db_mobile/core")) "wb_slim" (sh/path-join wd "zwb.c") obj))
 
-  ;; Run the z-argv build.
-  (def- z-build ((root str) (wd str) (cc str) (dir str) (exe str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (z-argv root wd cc dir exe) ""))
+  ;; The steps from adapter to program for the paths (obj . exe) in turn: compile, expose, link. Each step gets every path.
+  (def- z-build ((wd str) (cc str) (compiles (list (list str))) (paths (list (pair str str)))) -> (list any) (!io !fs-ro !exec !actors !try)
+    (let* ((cs (support/batch wd compiles)) (oc (or (objs/find-objcopy) "objcopy")) (hooks (whitebox/hook-flags wd))
+           (xs (support/batch wd (support/each (lambda ((p (pair str str))) -> (list str) (whitebox/expose-argv oc (car p))) paths)))
+           (ls (support/batch wd (support/each (lambda ((p (pair str str))) -> (list str) (whitebox/slim-link wd cc hooks (car p) (cdr p))) paths))))
+      (first-failures cs xs ls)))
+
+  ;; For each path the result of its first step that failed, or of its link.
+  (def- first-failures ((cs (list any)) (xs (list any)) (ls (list any))) -> (list any)
+    (if (null cs) nil
+      (cons (cond ((not (fx= (car (car cs)) 0)) (car cs)) ((not (fx= (car (car xs)) 0)) (car xs)) (t (car ls)))
+            (first-failures (cdr cs) (cdr xs) (cdr ls)))))
+
+  ;; Build the unmodified adapter with cc into exe; returns (status stdout stderr).
+  (def- z-build-base ((root str) (wd str) (cc str) (exe str)) -> any (!io !fs-ro !exec !actors !try)
+    (car (z-build wd cc (list (z-argv root wd cc (sh/path-join root "ext/db_mobile/core") (cat exe ".o"))) (list (cons (cat exe ".o") exe)))))
 
   ;; The first stdout line starting with "[FAIL] posix_leaf_s w12z" (untrimmed), or "" when there is none.
   (def- first-zfail ((out str)) -> str
@@ -221,21 +230,26 @@
            (exe (lambda ((i i64)) -> str (sh/path-join (zm-dir wd i) "zwb"))))
       (if (fx> bad 0)
         bad
-        (let ((rs (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str) (z-argv root wd cc (zm-dir wd i) (exe i))))))
-              (es (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str)
+        (let* ((rs (z-build wd cc (support/commands 0 n (lambda ((i i64)) -> (list str) (z-argv root wd cc (zm-dir wd i) (cat (exe i) ".o"))))
+                            (z-paths exe 0 n)))
+               (es (support/batch wd (support/commands 0 n (lambda ((i i64)) -> (list str)
                                             (list (exe i) (sh/path-join (zm-dir wd i) "tree")))))))
           (zmutant-verdicts xs rs es 0 0)))))
 
+  ;; (obj . exe) of each mutant in [i, n).
+  (def- z-paths ((exe (fn (i64) str)) (i i64) (n i64)) -> (list (pair str str))
+    (if (fx>= i n) nil (cons (cons (cat (exe i) ".o") (exe i)) (z-paths exe (fx+ i 1) n))))
+
   ;; Compiler for the C adapter mutants: Clang, whose -O0 build of the driver is about three times faster than GCC's,
   ;; when it is present and the unmutated driver passes under it; otherwise cc.
-  (def- zmutant-cc ((root str) (wd str) (cc str)) -> str (!io !fs !fs-ro !exec)
+  (def- zmutant-cc ((root str) (wd str) (cc str)) -> str (!io !fs !fs-ro !exec !actors !try)
     (let ((clang (sh/sys-which "clang")))
       (if (null clang)
         cc
         (let* ((exe (sh/path-join wd "zwb_clang"))
                (tree (sh/path-join wd "ztree_clang"))
-               (rb (z-build root wd clang (sh/path-join root "ext/db_mobile/core") exe))
-               (ex (if (fx= (at rb 0) 0) (sys-exec (list exe tree) "") (list -999 "" (at rb 2))))
+               (rb (z-build-base root wd clang exe))
+               (ex (if (fx= (car rb) 0) (sys-exec (list exe tree) "") (list -999 "" (nth 2 rb))))
                (_rm (sh/rm-rf tree)))
           (if (and (fx= (car ex) 0) (s/contains (cadr ex) "[PASS] posix_leaf_s w12z..w16x whitebox"))
             clang
@@ -246,22 +260,27 @@
   ;; Check (6): W12Z C adapter mutant-kill gate. wd/zcore.o (adm_core.c) and the whitebox leaf objects build once; the
   ;; slim driver over the unmodified adm_store_posix.c must exit raw 0 with its [PASS] line before any mutant counts.
   (def check-zmutants ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (if (null (objs/find-objcopy))
+      (progn (print "[SKIP] posix_leaf_s C adapter mutants: objcopy or llvm-objcopy not found") 0)
+      (run-zgate root wd cc tgt)))
+
+  ;; The gate itself, on a host with objcopy.
+  (def- run-zgate ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-           (err (if (sh/file-p (sh/path-join wd "hc.o")) nil (whitebox/build-wb-deps root wd tgt)))
-           (_w (write-file (sh/path-join wd "zwb.c") (cat (whitebox/whitebox-src) (plf/z-wb) (plf/q-wb) (plb/h-wb) (plb/n-wb)
-                                                           (pst/vec-stat-wb) (pst/reg-wb) (plf/z-main))))
+           (err (whitebox/build-slim-deps root wd tgt))
+           (_w (write-file (sh/path-join wd "zwb.c") (whitebox/fixture-source t)))
            (rc (if (null err)
                  (sh/exec-cmd (list cc "-std=c11" "-O0" "-c" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT"
                                     (cat "-I" core-dir) (sh/path-join core-dir "adm_core.c") "-o"
                                     (sh/path-join wd "zcore.o"))
                               "")
                  (list 1 "" err)))
-           (rb (if (fx= (at rc 0) 0) (z-build root wd cc core-dir (sh/path-join wd "zwb_base")) rc))
-           (ex (if (fx= (at rb 0) 0)
+           (rb (if (fx= (at rc 0) 0) (z-build-base root wd cc (sh/path-join wd "zwb_base")) (list (at rc 0) (at rc 1) (at rc 2))))
+           (ex (if (fx= (car rb) 0)
                  (sys-exec (list (sh/path-join wd "zwb_base") (sh/path-join wd "ztree")) "")
                  (list -999 "" ""))))
       (cond
-        ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim driver build: " (at rb 2))) 1))
+        ((not (fx= (car rb) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s W12Z slim driver build: " (nth 2 rb))) 1))
         ((not (and (fx= (car ex) 0)
                    (s/contains (cadr ex)
                                "[PASS] posix_leaf_s w12z..w16x whitebox")))

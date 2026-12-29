@@ -1,18 +1,14 @@
 ;;; Compatibility facade for the POSIX leaf suite's whitebox and mutant fixtures.
 ;;; The direct leaf cases and drivers live in posix_fixtures/ and posix_pure_drivers/, which the drivers
-;;; import directly. What remains here is the adapter whitebox, still in C because it calls static functions
-;;; inside adm_store_posix.c, plus the mutant lists and the shared generator helpers.
+;;; import directly. What remains here are the C fixtures that share a translation unit with adm_store_posix.c in the
+;;; adapter whitebox (posix_cases/whitebox.aln), plus the mutant lists and the shared generator helpers.
 (module posix_leaf_s_fixtures
   (import posix_fixtures.common :as fixture)
-  (import posix_fixtures.errno_path :as errno)
   (import posix_fixtures.boot_intent :as intent)
   (import posix_fixtures.intent_name :as marker)
   (import posix_fixtures.boot_take :as take)
-  (export l-bridge-a s-tables s-wb z-wb z-main z-leaf-mutants z-c-mutants q-trap-hooks q-wb q-leaf-mutants
+  (export s-tables s-wb z-wb z-leaf-mutants z-c-mutants q-trap-hooks q-wb q-leaf-mutants
           q-c-mutants w-lcg scan-mutants scan-c-mutants)
-
-  ;; Whitebox-only W12L errno ladders (the pure driver carries its own Alien copy).
-  (def l-bridge-a () -> str (errno/l-bridge-a))
 
   ;; Boot and marker cases as C tables for the whitebox GC check.
   (def s-tables () -> str (intent/s-tables))
@@ -22,9 +18,6 @@
 
   ;; Emit the W12Z adapter whitebox checks.
   (def z-wb () -> str (marker/z-wb))
-
-  ;; Emit the slim adapter mutant driver's entry point.
-  (def z-main () -> str (marker/z-main))
 
   ;; Provide the W12Z leaf mutant cases.
   (def z-leaf-mutants () -> (list (vec any)) (marker/z-leaf-mutants))

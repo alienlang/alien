@@ -1,620 +1,621 @@
-;;; POSIX fixtures B n wb.
+;;; tests/db_mobile/posix_fixtures_b/n_wb.aln -- Adapter whitebox for manifests, logs and recovery: the manifest plan against the
+;;; retired one, the slot pick, the log ledger, the nearest directory, positioned reads, delete batches, premapped segments,
+;;; recovery and markers, rotation, S7 selection, and failing descriptors. Codes 600 to 820; run-all runs every part in order.
+;;; posix_cases/wb_kit.aln has the shared helpers, and posix_cases/wb_hooks.als fails the adapter's own system calls.
 
 (module posix_fixtures_b.n_wb
-  (import posix_leaf_s_fixtures :as pf)
-  (export pick-hooks n-wb)
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-const abi-get abi-is abi-off abi-set! abi-size))
+  (import posix_cases.wb_kit :as k)
+  (import posix_cases.wb_kit :only (expect steps with-blocks hget hset! hook hook!))
+  (import posix_cases.wb_names :as names)
+  (export run-all)
 
-  ;; True iff xs is a proper list of exact length n.
-  (def- m-len-eq ((xs any) (n i64)) -> bool
-    (cond ((fx= n 0) (null xs)) ((pairp xs) (m-len-eq (cdr xs) (fx- n 1))) (t nil)))
+  (extern-c core-fast-slot-plan "adm_s_ed_fast_slot_plan" ((mode i64) (v c-ptr) (out c-ptr)) -> i64)
+  (extern-c core-store-policy "adm_s_store_policy" ((mode i64) (v c-ptr) (out c-ptr)) -> i64)
+  (extern-c core-man-plan "adm_sp_s_man_plan" ((rows c-ptr) (n i64)) -> i64)
+  (extern-c core-split-parent "adm_s_path_split_parent" ((p c-ptr) (n i64) (cap i64) (out c-ptr)) -> i64)
+  (extern-c core-nearest-dir "find_nearest_existing_dir" ((st c-ptr) (out c-ptr)) -> bool)
+  (extern-c core-parent-outside "vec_check_parent_outside_managed" ((h c-ptr) (fd i32)) -> i32)
+  (extern-c core-delete-contents "delete_edition_contents_except_depth" ((st c-ptr) (fd i32) (keep c-ptr) (staging bool)) -> i32)
+  (extern-c core-append "adm_store_handle_append_log" ((h c-ptr) (seq u64) (lsn u64) (p c-ptr) (n u64)) -> i32)
+  (extern-c core-flush-log "adm_store_handle_flush_log" ((h c-ptr) (seq u64) (lsn c-ptr)) -> i32)
+  (extern-c core-write-file "adm_store_handle_write_file" ((h c-ptr) (nm c-str) (off u64) (p c-ptr) (n u64) (create bool)) -> i32)
+  (extern-c core-delete-file "adm_store_handle_delete_file" ((h c-ptr) (nm c-str)) -> i32)
+  (extern-c core-free-space "adm_store_handle_free_space" ((h c-ptr)) -> u64)
+  (extern-c core-map-segment "adm_store_handle_mmap_segment" ((h c-ptr) (nm c-str) (n u64) (kind i32) (base c-ptr) (size c-ptr)) -> i32)
+  (extern-c core-take-premap "adm_store_handle_take_premmap"
+            ((h c-ptr) (nm c-str) (n u64) (kind i32) (base c-ptr) (size c-ptr) (random c-ptr)) -> i32)
+  (extern-c core-discard-premap "adm_store_handle_discard_premmap" ((h c-ptr)) -> void)
+  (extern-c core-open-edition "adm_store_open_edition" ((st c-ptr) (nm c-str) (opts c-ptr) (h c-ptr)) -> i32)
+  (extern-c core-mark-unmap "adm_store_mark_unmap_quarantine" ((st c-ptr) (enc c-str) (id c-str)) -> void)
+  (extern-c core-intent-quarantined? "adm_store_is_intent_quarantined" ((st c-ptr) (enc c-str) (id c-str)) -> bool)
+  (extern-c core-data-quarantined? "adm_store_is_data_quarantined" ((st c-ptr) (enc c-str) (id c-str)) -> bool)
+  (extern-c core-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+  (extern-c core-utimensat "utimensat" ((dir i32) (nm c-str) (ts c-ptr) (flags i32)) -> i32)
+  (extern-c core-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+  (extern-c core-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+  (extern-c core-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c core-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+  (extern-c core-mincore "mincore" ((p c-ptr) (n u64) (pages c-ptr)) -> i32)
 
-  ;; First n elements of proper list xs in order.
-  (def- m-take ((xs list) (n i64) (acc list)) -> list
-    (if (fx<= n 0) (reverse acc) (m-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; A block with the 64-bit words xs.
+  (def- words ((xs (list int))) -> int !ffi (store-words (k/dirty (fx* 8 (len xs))) xs 0))
+  (def- store-words ((p int) (xs (list int)) (i i64)) -> int !ffi
+    (if (null xs) p (progn (ffi-write-i64 p (fx* 8 i) (car xs)) (store-words p (cdr xs) (fx+ i 1)))))
+  ;; 1 for true, as C passes it.
+  (def- bit ((b bool)) -> int (if b 1 0))
+  ;; Name of manifest i, and the open flags of a descriptor that no other name or FIFO can divert.
+  (def- manifest ((i i64)) -> str (if (fx= i 0) "manifest.0" "manifest.1"))
+  (def- strictly ((mode any)) -> (list any) (list mode 'nofollow 'nonblock))
 
-  ;; Ordered (g0 g1 s0 s1 lnk rw flt) stimuli for the 10 distinct wb_w13s_pick scenarios.
-  (def- m-pick-stim () -> list
-    '((1 2 100 200 nil t nil) (1 2 300 200 nil t nil) (3 2 100 200 nil t nil)
-      (0 2 0 200 nil t nil) (1 0 100 0 nil t nil) (1 2 100 200 t t nil)
-      (1 2 100 200 nil nil nil) (255 2 100 200 nil t nil) (2 2 100 200 nil t nil)
-      (1 2 100 200 nil t t)))
+  ;; ---- Manifest plan ----
 
-  ;; Convert a boolean AST literal (t or nil) to a C boolean literal; reject any other value.
-  (def- m-bool-c ((x any)) -> str
-    (cond
-      ((eq x 't) "true")
-      ((null x) "false")
-      (t (error "pick-table: expected t or nil boolean"))))
+  ;; What the retired open learned of one manifest: descriptor, errno of a failed open, whether it is open for writing, and metadata.
+  (struct Seen (fd i64) (err i64) (rw bool) (st k/Meta))
 
-  ;; True iff x is a fixnum in [lo, hi].
-  (def- m-in-range ((x any) (lo i64) (hi i64)) -> bool
-    (and (fixnump x) (fx>= x lo) (fx<= x hi)))
+  ;; The retired open: for writing if asked, else or after EACCES or EROFS read-only.
+  (def- retired-open ((dir i64) (i i64) (want-rw bool)) -> Seen !ffi
+    (let* ((w (if want-rw (k/open-at dir (manifest i) (strictly 'rdwr)) -1)) (e (k/fd-errno))
+           (ro (and (fx< w 0) (or (not want-rw) (fx= e (abi-const "EACCES")) (fx= e (abi-const "EROFS")))))
+           (fd (if ro (k/open-at dir (manifest i) (strictly 'rdonly)) w)) (err (cond ((fx>= fd 0) 0) (ro (k/fd-errno)) (t e))))
+      (make-seen fd err (fx>= w 0) (k/stat-fd fd))))
 
-  ;; Format one NPick row after validating arity, integer bounds, unique note, and scenario order.
-  (def- m-pick-row ((row any) (stim list) (notes list)) -> (pair str list)
-    (let ((note (if (m-len-eq row 10) (nth 9 row) nil)))
-      (cond
-        ((not (and (stringp note) (fx> (len note) 0) (fx< (string-find note "*/" 0) 0)
-                   (m-in-range (nth 0 row) 0 255) (m-in-range (nth 1 row) 0 255)
-                   (fixnump (nth 2 row)) (fx>= (nth 2 row) 0) (fixnump (nth 3 row))
-                   (fx>= (nth 3 row) 0) (m-in-range (nth 7 row) 0 4294967295)
-                   (m-in-range (nth 8 row) 0 4294967295)))
-         (error "pick-table: expected (g0 g1 s0 s1 lnk rw flt want saw note)"))
-        ((or (member note notes) (not (equal (m-take row 7 nil) stim)))
-         (error "pick-table: duplicate or out-of-order scenario"))
-        (t (cons (cat "    { " (str (nth 0 row)) "u, " (str (nth 1 row)) "u, " (str (nth 2 row))
-                      ", " (str (nth 3 row)) ", " (m-bool-c (nth 4 row)) ", " (m-bool-c (nth 5 row))
-                      ", " (m-bool-c (nth 6 row)) ", " (str (nth 7 row)) "u, " (str (nth 8 row))
-                      "u }, /* " note " */\n")
-                 (cons note notes))))))
+  ;; adm_s_ed_fast_slot_plan or adm_s_store_policy of mode m over the words xs.
+  (def- fast-slot-plan ((m i64) (xs (list int))) -> i64 !ffi (with-blocks ((v own (words xs))) (core-fast-slot-plan m v 0)))
+  (def- store-policy ((m i64) (xs (list int))) -> i64 !ffi (with-blocks ((v own (words xs))) (core-store-policy m v 0)))
 
-  ;; Fold all 10 NPick rows against m-pick-stim; fail-closed on missing, extra, or dup rows.
-  (def- m-pick-rows ((rows any) (stims list) (notes list) (sb !strbuf)) -> str
-    (cond
-      ((and (null rows) (null stims)) (strbuf-to-str sb))
-      ((or (not (pairp rows)) (null stims))
-       (error "pick-table: expected exact 10 distinct scenarios in order"))
-      (t (let ((r (m-pick-row (car rows) (car stims) notes)))
-           (m-pick-rows (cdr rows) (cdr stims) (cdr r) (strbuf-push-str! sb (car r)))))))
+  ;; Facts of the retired plan about one manifest: whether it is absent, a slot of the right size, or fit to stay pinned.
+  (def- absent? ((s Seen)) -> bool (fx= (seen-err s) (abi-const "ENOENT")))
+  (def- slot? ((s Seen)) -> bool (and (k/reg? (seen-st s)) (= (k/meta-size (seen-st s)) (abi-const "ADM_ADMN_SLOT_BYTES"))))
+  (def- pinnable? ((s Seen)) -> bool !ffi
+    (let ((m (seen-st s)))
+      (not (fx= (store-policy 5 (list (seen-fd s) (bit (seen-rw s)) (bit (k/found? m)) (bit (k/reg? m)) (k/meta-nlink m))) 0))))
+  (def- mtime ((s Seen)) -> (list int) (list (k/meta-sec (seen-st s)) (k/meta-nsec (seen-st s))))
 
-  ;; Emit matched `k_npick` count and `static const NPick k[k_npick]` for wb_w13s_pick.
-  (defmacro pick-table (&rest rows)
-    (let ((body (m-pick-rows rows (m-pick-stim) nil (strbuf-new 1024)))
-          (n (str (len rows))))
-      (cat "  enum { k_npick = " n " };\n"
-           "  static const NPick k[k_npick] = {\n" body "  };\n")))
+  ;; The retired decisions as plan bits: 1 fast pair, 2 manifest.1 first, 4 and 8 the pins. -1 if its two rules for the winner differ.
+  (def- retired-plan ((a Seen) (b Seen) (want-rw bool)) -> i64 !ffi
+    (let* ((times (append (list (bit (k/found? (seen-st a))) (bit (k/found? (seen-st b)))) (append (mtime a) (mtime b))))
+           (newer (not (fx= (fast-slot-plan 0 times) 0)))
+           (g (fast-slot-plan 1 (list (bit (fx>= (seen-fd a) 0)) (bit (fx>= (seen-fd b) 0)) (bit (absent? a)) (bit (absent? b)) (bit (slot? a))
+                                      (bit (slot? b)) (bit newer))))
+           (win (and (fx>= (seen-fd b) 0) (or (fx< (seen-fd a) 0) newer))))
+      (if (and (fx>= g 0) (not (equal (not (fx= g 0)) win))) -1
+        (fx+ (fx+ (if (fx>= g 0) 1 0) (if win 2 0))
+             (fx+ (if (and want-rw (pinnable? a)) 4 0) (if (and want-rw (pinnable? b)) 8 0))))))
 
-  ;; W13S whitebox part 1: open_manifest_pref_fd + adm_sp_s_man_plan against a verbatim copy of the retired open facts
-  ;; and decision vectors over 6 x 6 slot kinds x 4 mtime orders x read-only / writable opens.
-  (def- n-wb-plan () -> str
-    (cat "typedef struct NOld { /* the retired EdManPref facts */\n"
-         "  int fd[2], e[2]; bool rw[2], st_ok[2]; struct stat st[2];\n} NOld;\n"
-         "/* The retired (Wave 13H) open_manifest_pref_fd, verbatim. */\n"
-         "static void n_old_open(int ed_fd, int k, bool want_rw, NOld *p) {\n"
-         "  const char *name = k ? \"manifest.1\" : \"manifest.0\";\n"
-         "  int fd = want_rw ? openat(ed_fd, name, O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;\n"
-         "  if (fd >= 0) p->rw[k] = true;\n"
-         "  else if (!want_rw || errno == EACCES || errno == EROFS) fd = open_ro_nf(ed_fd, name);\n"
-         "  p->e[k] = (fd < 0) ? errno : 0;\n"
-         "  if (fd >= 0 && fstat(fd, &p->st[k]) == 0) p->st_ok[k] = true;\n"
-         "  p->fd[k] = fd;\n}\n"
-         "/* The retired mtime, fast pair, and pin vectors as plan bits; -1 if the two win rules differ. */\n"
-         "static int64_t n_old_plan(const NOld *p, bool want_rw) {\n"
-         "  int64_t mv[6] = { p->st_ok[0], p->st_ok[1], (int64_t)p->st[0].st_mtim.tv_sec,\n"
-         "                    (int64_t)p->st[0].st_mtim.tv_nsec, (int64_t)p->st[1].st_mtim.tv_sec,\n"
-         "                    (int64_t)p->st[1].st_mtim.tv_nsec };\n"
-         "  bool m1n = adm_s_ed_fast_slot_plan(0, mv, NULL) != 0;\n"
-         "  int64_t fv[7] = { p->fd[0] >= 0, p->fd[1] >= 0, p->e[0] == ENOENT, p->e[1] == ENOENT, 0, 0, m1n };\n"
-         "  for (int k = 0; k < 2; k++)\n"
-         "    fv[4 + k] = p->st_ok[k] && S_ISREG(p->st[k].st_mode) && p->st[k].st_size == (off_t)ADM_ADMN_SLOT_BYTES;\n"
-         "  int64_t g = adm_s_ed_fast_slot_plan(1, fv, NULL);\n"
-         "  int64_t win = p->fd[1] >= 0 && (p->fd[0] < 0 || m1n);\n"
-         "  if (g >= 0 && (g != 0) != (win != 0)) return -1;\n"
-         "  int64_t m = ((g >= 0) ? 1 : 0) | ((win != 0) ? 2 : 0);\n"
-         "  for (int k = 0; k < 2; k++) {\n"
-         "    int64_t pv[5] = { p->fd[k], p->rw[k], p->st_ok[k], p->st_ok[k] && S_ISREG(p->st[k].st_mode),\n"
-         "                      p->st_ok[k] ? (int64_t)p->st[k].st_nlink : 0 };\n"
-         "    if (want_rw && adm_s_store_policy(5, pv, NULL) != 0) m |= 4 << k;\n"
-         "  }\n  return m;\n}\n"
-         "/* manifest.<k> as kind: 0 absent, 1 a 64 KiB file, 2 a 4-byte file, 3 a hard-linked 64 KiB file, 4 a dir,\n"
-         "   5 a symlink (ELOOP); its mtime is s seconds + ns. */\n"
-         "static int n_mkslot(int dfd, int k, int kind, int64_t s, long ns) {\n"
-         "  const char *n = k ? \"manifest.1\" : \"manifest.0\", *l = k ? \"l1\" : \"l0\";\n"
-         "  (void)unlinkat(dfd, n, 0); (void)unlinkat(dfd, n, AT_REMOVEDIR);\n"
-         "  (void)unlinkat(dfd, l, 0);\n"
-         "  if (kind == 0) return 0;\n"
-         "  int rc = (kind == 4) ? mkdirat(dfd, n, 0700) : (kind == 5) ? symlinkat(\"nowhere\", dfd, n) : 0;\n"
-         "  if (kind < 4) {\n"
-         "    int fd = openat(dfd, n, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);\n"
-         "    rc = (fd >= 0) ? ftruncate(fd, (kind == 2) ? 4 : 65536) : -1;\n"
-         "    if (fd >= 0) close(fd);\n  }\n"
-         "  if (rc == 0 && kind == 3) rc = linkat(dfd, n, dfd, l, 0);\n"
-         "  struct timespec ts[2] = { { (time_t)s, ns }, { (time_t)s, ns } };\n"
-         "  return !rc ? utimensat(dfd, n, ts, AT_SYMLINK_NOFOLLOW) : rc;\n}\n"
-         "static int n_plan_one(int dfd, bool want_rw) {\n"
-         "  NOld o; memset(&o, 0, sizeof(o));\n"
-         "  EdManPref p = { .fd = { -1, -1 }, .idx_sfd = -1, .m = { { 2 }, { 2 } } };\n"
-         "  for (int k = 0; k < 2; k++) {\n"
-         "    n_old_open(dfd, k, want_rw, &o); open_manifest_pref_fd(dfd, k, want_rw, &p);\n  }\n"
-         "  bool same = true;\n"
-         "  for (int k = 0; k < 2; k++) {\n"
-         "    int64_t fl = (o.fd[k] >= 0) ? 1 : (o.e[k] == ENOENT) ? 2 : 0;\n"
-         "    fl |= (o.rw[k] ? 4 : 0) | (o.st_ok[k] ? 8 : 0);\n"
-         "    if (o.st_ok[k] && S_ISREG(o.st[k].st_mode)) fl |= 16;\n"
-         "    same = same && (o.fd[k] >= 0) == (p.fd[k] >= 0) && p.m[k][0] == fl;\n  }\n"
-         "  int64_t want = n_old_plan(&o, want_rw);\n"
-         "  int64_t got = adm_sp_s_man_plan((const uint8_t *)p.m, (int64_t)sizeof(p.m));\n"
-         "  for (int k = 0; k < 2; k++) { close_fd_p(&o.fd[k]); close_fd_p(&p.fd[k]); }\n"
-         "  return (same && got == want) ? (int)got : -1;\n}\n"
-         "/* W13S part 1: code 602 + the manifest.0 kind on a mismatch; every bit must show up both set and clear. */\n"
-         "static int wb_w13s_plan(const char *tree) {\n"
-         "  static const int64_t sec[4] = { 100, 200, 300, 200 }; /* manifest.1 older, equal, newer, 1 ns newer */\n"
-         "  int dfd = z_dir(tree, \"w13sp\"); if (dfd < 0) return 600;\n"
-         "  int rc = 0, any = 0, all = 15;\n"
-         "  for (int i = 0; i < 288 && !rc; i++) {\n"
-         "    int o = (i / 2) % 4;\n"
-         "    if (n_mkslot(dfd, 0, i / 48, 200, 5) ||\n"
-         "        n_mkslot(dfd, 1, (i / 8) % 6, sec[o], (o == 3) ? 6 : 5)) rc = 601;\n"
-         "    int g = !rc ? n_plan_one(dfd, i % 2 != 0) : 0;\n"
-         "    if (g < 0) rc = 602 + i / 48;\n    any |= g; all &= g;\n  }\n"
-         "  close(dfd);\n  return (!rc && (any != 15 || all != 0)) ? 608 : rc;\n}\n"))
+  ;; The plan row flags of what was seen: 1 open, 2 absent, 4 for writing, 8 with metadata, 16 regular.
+  (def- seen-flags ((s Seen)) -> i64
+    (fx+ (cond ((fx>= (seen-fd s) 0) 1) ((absent? s) 2) (t 0))
+         (fx+ (if (seen-rw s) 4 0) (fx+ (if (k/found? (seen-st s)) 8 0) (if (k/reg? (seen-st s)) 16 0)))))
 
-  ;; W13S whitebox part 2: the open classifier's slot pick, pins, cached slots, and entries-seen mask.
-  (def- n-wb-pick () -> str
-    (cat "/* A valid ADMN slot payload of generation gen (mode NORMAL, class TERM, budget 1). */\n"
-         "static void n_slot(uint8_t *sl, uint8_t gen) {\n"
-         "  memset(sl, 0, 65536u); memcpy(sl, \"ADMN\", 4u); sl[4] = sl[20] = 1u; sl[8] = gen;\n"
-         "  sl[16] = ADM_DUR_MODE_NORMAL; sl[17] = ADM_DUR_CLASS_TERM;\n"
-         "  uint32_t crc = adm_crc32c(sl, 65532u);\n"
-         "  for (int i = 0; i < 4; i++) sl[65532 + i] = (uint8_t)(crc >> (8 * i));\n}\n"
-         "/* manifest.<k> of generation gen (0: absent, 255: 4 bytes) with mtime s. */\n"
-         "static int n_putman(int efd, int k, uint8_t gen, int64_t s) {\n"
-         "  static uint8_t sl[65536];\n"
-         "  const char *n = k ? \"manifest.1\" : \"manifest.0\";\n"
-         "  if (n_mkslot(efd, k, (gen == 0u) ? 0 : (gen == 255u) ? 2 : 1, s, 0) != 0) return -1;\n"
-         "  if (gen == 0u || gen == 255u) return 0;\n"
-         "  n_slot(sl, gen);\n"
-         "  int fd = openat(efd, n, O_WRONLY | O_CLOEXEC);\n"
-         "  int rc = (fd >= 0 && write(fd, sl, sizeof(sl)) == (ssize_t)sizeof(sl)) ? 0 : -1;\n"
-         "  if (fd >= 0) close(fd);\n"
-         "  struct timespec ts[2] = { { (time_t)s, 0 }, { (time_t)s, 0 } };\n"
-         "  return !rc ? utimensat(efd, n, ts, 0) : rc;\n}\n"
-         "/* One case: manifests (g0, s0) / (g1, s1), an extra manifest.0 link, want_rw, an armed unrelated fault;\n"
-         "   outcome bits: 1 / 2 slot valid, 4 / 8 slot cached, 16 / 32 fd pinned, 64 STABLE; the entries seen. */\n"
-         "typedef struct NPick { uint8_t g0, g1; int64_t s0, s1; bool lnk, rw, flt; uint32_t want, saw; } NPick;\n"
-         "static uint32_t n_pick(AdmStore *st, int nfd, const char *enc, const char *ed, const NPick *c,\n"
-         "                       uint32_t *saw) {\n"
-         "  AdmStoreHandle h; AdmEdClass k; int efd = -1; handle_init(&h, st);\n"
-         "  st->faults.fail_op = c->flt ? ADM_FAULT_BACKUP_EXCLUDE : ADM_FAULT_NONE;\n"
-         "  AdmStatus s = classify_edition_internal(st, nfd, enc, ed, &k, &efd, false, c->rw, &h, saw);\n"
-         "  st->faults.fail_op = ADM_FAULT_NONE;\n"
-         "  uint32_t r = (k.slot0_valid ? 1u : 0u) | (k.slot1_valid ? 2u : 0u) | (h.cached_m0 ? 4u : 0u) |\n"
-         "               (h.cached_m1 ? 8u : 0u) | (h.m0_fd >= 0 ? 16u : 0u) | (h.m1_fd >= 0 ? 32u : 0u) |\n"
-         "               ((k.state == ADM_ED_STABLE) ? 64u : 0u);\n"
-         "  if (s != ADM_OK || efd < 0) r = 0xFFFFu;\n"
-         "  close_fd_p(&efd); handle_drop_products(&h); return r;\n}\n"
-         "/* W13S part 2: code 621 + case on a mismatch. The fast pair read caches only the winner and pins what is\n"
-         "   pinnable; the slow path caches both slots and pins nothing. */\n"
-         "static int wb_w13s_pick(AdmStore *st) {\n"
-         (pick-table
-           (1 2 100 200 nil t nil 122 230 "manifest.1 newer and next")
-           (1 2 300 200 nil t nil 122 230 "guessed manifest.0, switched to manifest.1")
-           (3 2 100 200 nil t nil 117 230 "guessed manifest.1, switched to manifest.0")
-           (0 2 0 200 nil t nil 106 198 "manifest.1 alone")
-           (1 0 100 0 nil t nil 85 166 "manifest.0 alone")
-           (1 2 100 200 t t nil 106 230 "a hard-linked manifest.0 is never pinned")
-           (1 2 100 200 nil nil nil 74 230 "a read-only open pins nothing")
-           (255 2 100 200 nil t nil 78 230 "a short manifest.0: slow path")
-           (2 2 100 200 nil t nil 79 230 "equal generations: slow path")
-           (1 2 100 200 nil t t 79 255 "an armed fault: no scan, probe every entry"))
-         "  char eid[ADM_EDITION_ID_BYTES + 1], p[1400], enc[ADM_MAX_ENC_NAME_BYTES + 1];\n"
-         "  adm_store_reset_faults(st); st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
-         "  if (h_create(st, \"w13sm\", eid) != ADM_OK ||\n"
-         "      adm_encode_name(\"w13sm\", enc, sizeof(enc)) != ADM_OK ||\n"
-         "      !h_path(st, \"w13sm\", eid, NULL, p, sizeof(p))) return 610;\n"
-         "  int efd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC);\n"
-         "  int nfd = (efd >= 0) ? openat(efd, \"..\", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;\n"
-         "  int rc = (nfd >= 0) ? 0 : 611, fds0 = z_nfds();\n"
-         "  for (int i = 0; i < k_npick && !rc; i++) {\n"
-         "    uint32_t saw = 0u;\n"
-         "    if (n_putman(efd, 0, k[i].g0, k[i].s0) ||\n"
-         "        n_putman(efd, 1, k[i].g1, k[i].s1)) rc = 612;\n"
-         "    if (!rc && k[i].lnk && linkat(efd, \"manifest.0\", efd, \"l0\", 0)) rc = 612;\n"
-         "    uint32_t r = (!rc) ? n_pick(st, nfd, enc, strrchr(p, '/') + 1, &k[i], &saw) : 0u;\n"
-         "    if (!rc && (r != k[i].want || saw != k[i].saw)) {\n"
-         "      printf(\"wb_w13s_pick %d: got %u want %u saw %u\\n\", i, r, k[i].want, saw);\n"
-         "      rc = 621 + i;\n    }\n  }\n"
-         "  if (!rc && z_nfds() != fds0) rc = 613;\n"
-         "  adm_store_reset_faults(st); if (nfd >= 0) close(nfd); if (efd >= 0) close(efd);\n"
-         "  return (!rc && adm_store_destroy_name(st, \"w13sm\") != ADM_OK) ? 616 : rc;\n}\n"))
+  ;; Sets both times of nm in dir to s seconds and ns.
+  (def- set-times ((dir i64) (nm str) (s i64) (ns i64)) -> bool !ffi
+    (with-blocks ((ts own (words (list s ns s ns)))) (fx= (core-utimensat dir nm ts (tf/host-pick (abi-const "AT_SYMLINK_NOFOLLOW"))) 0)))
+  ;; Creates file nm of n zeros in dir.
+  (def- make-file ((dir i64) (nm str) (n i64)) -> bool !ffi
+    (let* ((fd (k/open-at dir nm '(wronly creat excl))) (ok (and (fx>= fd 0) (fx= (core-ftruncate fd n) 0)))) (k/close-fd fd) ok))
 
-  ;; W13S whitebox part 3: append_log / flush_log over the zero-GC ledger step: offsets, LSNs, the INT64_MAX guard, a
-  ;; full table, a failed fstat, and a failed flush.
-  (def- n-wb-log () -> str
-    (cat "static AdmLogLedger *n_led(AdmStoreHandle *h, uint64_t seq) {\n"
-         "  for (size_t i = 0; i < ADM_MAX_LOGS; i++)\n"
-         "    if (h->logs[i].active && h->logs[i].log_seq == seq) return &h->logs[i];\n"
-         "  return NULL;\n}\n"
-         "static int64_t n_fsize(int dfd, const char *n) {\n"
-         "  struct stat a;\n"
-         "  return (fstatat(dfd, n, &a, AT_SYMLINK_NOFOLLOW) == 0) ? (int64_t)a.st_size : -1;\n}\n"
-         "static int n_log_ok(AdmStore *st, AdmStoreHandle *h) {\n"
-         "  const uint8_t *f = (const uint8_t *)\"frame\"; n_stats = 0;\n"
-         "  if (adm_store_handle_append_log(h, 5u, 7u, f, 4u) != ADM_OK || !h->dir_dirty) return 641;\n"
-         "  if (n_stats != 1) return 648; /* validation also seeds the ledger */\n"
-         "  if (adm_store_handle_append_log(h, 5u, 3u, f, 2u) != ADM_OK || n_stats != 1) return 642;\n"
-         "  AdmLogLedger *g = n_led(h, 5u);\n"
-         "  if (!g || g->end_offset != 6u || g->appended_lsn != 7u ||\n"
-         "      g->flushed_lsn != 0u) return 643;\n"
-         "  if (n_fsize(h->ed_fd, \"log-5.adml\") != 6) return 644;\n"
-         "  uint64_t lsn = 99u; h->dur_mode = ADM_DUR_MODE_NORMAL;\n"
-         "  st->faults.fail_op = ADM_FAULT_FILE_FLUSH;\n"
-         "  AdmStatus s = adm_store_handle_flush_log(h, 5u, &lsn); adm_store_reset_faults(st);\n"
-         "  if (s != ADM_ERR_PERSIST_FAILED || !h->poisoned || lsn != 99u || g->flushed_lsn != 0u) return 645;\n"
-         "  h->poisoned = false;\n"
-         "  if (adm_store_handle_flush_log(h, 5u, &lsn) != ADM_OK || lsn != 7u || g->flushed_lsn != 7u) return 646;\n"
-         "  if (h->dir_dirty) return 646; /* the created entry was flushed too */\n"
-         "  g->end_offset = (uint64_t)INT64_MAX - 3u;\n"
-         "  if (adm_store_handle_append_log(h, 5u, 8u, f, 4u) != ADM_ERR_BAD_ARG || h->poisoned) return 647;\n"
-         "  if (g->end_offset != (uint64_t)INT64_MAX - 3u || g->appended_lsn != 7u) return 647;\n"
-         "  g->end_offset = 6u; return 0;\n}\n"
-         "/* A full table of unflushed ledgers refuses a new log without leaking its fd or unpinning the active\n"
-         "   one, and flush_log still flushes a log without a ledger (target 0). */\n"
-         "static int n_log_full(AdmStoreHandle *h) {\n"
-         "  int act = h->active_log_fd;\n"
-         "  for (size_t i = 0; i < ADM_MAX_LOGS; i++)\n"
-         "    h->logs[i] = (AdmLogLedger){ .active = true, .log_seq = 100u + i, .appended_lsn = 9u };\n"
-         "  int fds0 = z_nfds();\n"
-         "  AdmStatus s = adm_store_handle_append_log(h, 6u, 9u, (const uint8_t *)\"x\", 1u);\n"
-         "  if (s != ADM_ERR_CAPACITY_EXCEEDED || h->active_log_fd != act || h->active_log_seq != 5u) return 651;\n"
-         "  if (z_nfds() != fds0) return 652;\n"
-         "  if (!h->dir_dirty || n_fsize(h->ed_fd, \"log-6.adml\") != 0) return 653;\n"
-         "  uint64_t lsn = 99u; n_stats = 0;\n"
-         "  if (adm_store_handle_flush_log(h, 6u, &lsn) != ADM_OK || lsn != 0u || z_nfds() != fds0) return 654;\n"
-         "  return (n_stats != 1) ? 656 : 0;\n}\n"
-         "static int wb_w13s_log(AdmStore *st, const char *tree) {\n"
-         "  int efd = z_dir(tree, \"w13sl\"); if (efd < 0) return 640;\n"
-         "  AdmStoreHandle h; z_handle(&h, st, efd, ADM_DUR_MODE_NONE);\n"
-         "  int rc = n_log_ok(st, &h); if (!rc) rc = n_log_full(&h);\n"
-         "  close_fd_p(&h.active_log_fd); memset(h.logs, 0, sizeof(h.logs));\n"
-         "  h.active_log_fd = 1 << 24; /* never a valid fd: fstat fails with EBADF on every UID */\n"
-         "  h.active_log_seq = 5u;\n"
-         "  AdmStatus s = adm_store_handle_append_log(&h, 5u, 1u, (const uint8_t *)\"x\", 1u);\n"
-         "  if (!rc && (s != ADM_ERR_IO || n_led(&h, 5u) != NULL || h.poisoned)) rc = 655;\n"
-         "  h.active_log_fd = -1; adm_store_handle_close(&h); close(efd); return rc;\n}\n"))
+  ;; Replaces manifest i by kind: 0 nothing, 1 a 64 KiB file, 2 a 4-byte file, 3 a 64 KiB file with a second link, 4 a directory, 5 a
+  ;; symlink. Its times are s and ns.
+  (def- make-slot ((dir i64) (i i64) (kind i64) (s i64) (ns i64)) -> bool !ffi
+    (let ((nm (manifest i)) (other (if (fx= i 0) "l0" "l1")))
+      (k/unlink-at dir nm) (tf/unlinkat-p dir nm t) (k/unlink-at dir other)
+      (or (fx= kind 0)
+          (and (cond ((fx= kind 4) (k/mkdir-at dir nm))
+                     ((fx= kind 5) (k/symlink-at "nowhere" dir nm))
+                     (t (and (make-file dir nm (if (fx= kind 2) 4 65536)) (or (not (fx= kind 3)) (k/link-at dir nm other)))))
+               (set-times dir nm s ns)))))
 
-  ;; W13S whitebox part 4: find_nearest_existing_dir against its retired version, and the one read loop at an offset, at
-  ;; the descriptor's own offset, and past INT64_MAX.
-  (def- n-wb-near () -> str
-    (cat "/* The retired (Wave 13H) find_nearest_existing_dir, verbatim. */\n"
-         "static bool n_old_near(const char *path, char *out, size_t out_cap) {\n"
-         "  size_t n = strlen(path); if (n == 0u || n >= out_cap) return false;\n"
-         "  memcpy(out, path, n + 1u);\n"
-         "  for (;;) {\n"
-         "    struct stat st; if (stat(out, &st) == 0 && S_ISDIR(st.st_mode)) return true;\n"
-         "    int64_t nl = 0;\n"
-         "    if (adm_s_path_split_parent((const uint8_t *)out, (int64_t)n, 0, &nl) == 0) return false;\n"
-         "    n = (size_t)nl; out[n] = '\\0';\n"
-         "    if (n == 1u && out[0] == '/') return stat(out, &st) == 0 && S_ISDIR(st.st_mode);\n"
-         "  }\n}\n"
-         "/* W13S part 4a: { suffix, under tree, found }; the same verdict and dir as the retired walk. */\n"
-         "static int wb_w13s_near(const char *tree) {\n"
-         "  static const struct { const char *s; bool in, ok; } k[12] = {\n"
-         "    { \"\", true, true }, { \"/w13sn\", true, true }, { \"/w13sn/no\", true, true },\n"
-         "    { \"/w13sn/no/x/y\", true, true }, { \"/w13sn/f\", true, true }, { \"/w13sn/f/z\", true, true },\n"
-         "    { \"/\", false, true }, { \"/no-w13s\", false, true },\n"
-         "    { \"/no-w13s/x\", false, true }, { \"no-w13s/x\", false, false },\n"
-         "    { \"./no-w13s/x\", false, true }, { \"\", false, false } };\n"
-         "  static AdmStore s2; /* zeroed: only root_path is read */\n"
-         "  int dfd = z_dir(tree, \"w13sn\");\n"
-         "  int rc = (dfd >= 0 && !touch_at(dfd, \"f\")) ? 0 : 660; if (dfd >= 0) close(dfd);\n"
-         "  for (int i = 0; i < 12 && !rc; i++) {\n"
-         "    char a[1024] = \"\", b[1024] = \"\";\n"
-         "    snprintf(s2.root_path, sizeof(s2.root_path), \"%s%s\", k[i].in ? tree : \"\", k[i].s);\n"
-         "    bool oa = n_old_near(s2.root_path, a, sizeof(a));\n"
-         "    bool ob = find_nearest_existing_dir(&s2, b);\n"
-         "    if (oa != ob || ob != k[i].ok || (ob && strcmp(a, b))) rc = 661 + i;\n"
-         "  }\n  return rc;\n}\n"
-         "static int wb_w13s_read(const char *tree) {\n"
-         "  int dfd = z_dir(tree, \"w13sr\");\n"
-         "  int fd = (dfd >= 0) ? openat(dfd, \"r\", O_CREAT | O_RDWR | O_CLOEXEC, 0600) : -1;\n"
-         "  int rc = (fd >= 0 && write(fd, \"0123456789\", 10u) == 10 && lseek(fd, 0, SEEK_SET) == 0) ? 0 : 680;\n"
-         "  uint8_t b[8] = { 0 }; size_t n = 0u; int e = 0;\n"
-         "  if (!rc && (pread_all(fd, b, 4, k_off_cur, &n, NULL) || n != 4 ||\n"
-         "              memcmp(b, \"0123\", 4u))) rc = 681;\n"
-         "  if (!rc && (pread_all(fd, b, 4u, 1u, &n, &e) || memcmp(b, \"1234\", 4u))) rc = 682;\n"
-         "  if (!rc && (pread_all(fd, b, 4, k_off_cur, &n, NULL) ||\n"
-         "              memcmp(b, \"4567\", 4u))) rc = 683;\n"
-         "  if (!rc && (pread_all(fd, b, 4, k_off_cur, &n, NULL) != 1 || n != 2 ||\n"
-         "              memcmp(b, \"89\", 2u))) rc = 684;\n"
-         "  if (!rc && pread_all(fd, b, 1, k_off_cur, NULL, NULL) != 1) rc = 685; /* EOF */\n"
-         "  if (!rc && (pread_all(fd, b, 4u, (uint64_t)INT64_MAX, &n, &e) != -1 ||\n"
-         "              e != EOVERFLOW)) rc = 686;\n"
-         "  if (!rc && pread_all(dfd, b, 4, k_off_cur, &n, NULL) != -1) rc = 687; /* EISDIR */\n"
-         "  if (fd >= 0) close(fd);\n  if (dfd >= 0) close(dfd);\n  return rc;\n}\n"))
+  ;; The plan of the two manifests of dir, or -1 where the adapter's descriptors, row flags or plan differ from the retired ones.
+  (def- plan-both ((dir i64) (want-rw bool)) -> i64 !ffi
+    (with-blocks ((p own (names/new-pref 2)))
+      (let* ((a (retired-open dir 0 want-rw)) (_a (names/open-manifest! dir 0 want-rw p))
+             (b (retired-open dir 1 want-rw)) (_b (names/open-manifest! dir 1 want-rw p))
+             (rows (+ p (abi-off "EdManPref" "m")))
+             (same (lambda ((s Seen) (i i64)) -> bool
+                     (and (equal (fx>= (seen-fd s) 0) (fx>= (ffi-read-i32 p (fx* 4 i)) 0)) (= (ffi-read-i64 rows (fx* 40 i)) (seen-flags s)))))
+             (want (retired-plan a b want-rw)) (got (core-man-plan rows 80)) (ok (and (same a 0) (same b 1) (fx= got want))))
+        (k/close-fd (seen-fd a)) (k/close-fd (seen-fd b)) (k/close-fd (ffi-read-i32 p 0)) (k/close-fd (ffi-read-i32 p 4))
+        (if ok got -1))))
 
-  ;; W13S whitebox part 5: edition deletes at the 64-row batch edges through the shared listing visitor, and the
-  ;; premmap hand-out and discard.
-  (def- n-wb-del () -> str
-    (cat "/* n files plus .keep: the delete leaves exactly .keep, then (keep nothing) an empty dir. */\n"
-         "static int n_del_one(AdmStore *st, int efd, int n, int code) {\n"
-         "  char nm[16];\n"
-         "  for (int i = 0; i < n; i++) {\n"
-         "    snprintf(nm, sizeof(nm), (i % 5 == 0) ? \"seg-%d-0.adms\" : \"f%d\", i + 1);\n"
-         "    if (touch_at(efd, nm) != 0) return 690;\n  }\n"
-         "  if (touch_at(efd, \".keep\") != 0) return 690;\n"
-         "  if (delete_edition_contents_except_depth(st, efd, \".keep\", false) != ADM_OK) return code;\n"
-         "  if (count_entries(efd) != 1 || faccessat(efd, \".keep\", F_OK, 0) != 0) return code;\n"
-         "  if (delete_edition_contents_except_depth(st, efd, NULL, false) != ADM_OK) return code;\n"
-         "  return (count_entries(efd) == 0) ? 0 : code;\n}\n"
-         "static int wb_w13s_del(AdmStore *st, const char *tree) {\n"
-         "  static const int k[6] = { 0, 1, 63, 64, 65, 130 };\n"
-         "  int efd = z_dir(tree, \"w13sd\"); if (efd < 0) return 690;\n"
-         "  int fds0 = z_nfds(), rc = 0;\n"
-         "  for (int i = 0; i < 6 && !rc; i++) rc = n_del_one(st, efd, k[i], 691 + i);\n"
-         "  if (!rc && z_nfds() != fds0) rc = 697;\n"
-         "  int ffd = openat(efd, \"plain\", O_CREAT | O_RDONLY | O_CLOEXEC, 0600);\n"
-         "  AdmStatus s = delete_edition_contents_except_depth(st, ffd, NULL, false); /* ENOTDIR on every UID */\n"
-         "  if (!rc && (ffd < 0 || s != ADM_ERR_PERSIST_FAILED)) rc = 698;\n"
-         "  if (ffd >= 0) close(ffd);\n  close(efd);\n  return rc;\n}\n"
-         "static bool n_pm_arm(AdmStoreHandle *h) {\n"
-         "  void *b = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
-         "  if (b == MAP_FAILED) return false;\n"
-         "  h->premmap_base = b; h->premmap_len = 4096u; h->premmap_adaptive_random = true;\n"
-         "  snprintf(h->premmap_name, sizeof(h->premmap_name), \"%s\", \"seg-1-0.adms\");\n"
-         "  return true;\n}\n"
-         "static bool n_pm_clear(const AdmStoreHandle *h) {\n"
-         "  return !h->premmap_base && !h->premmap_len && !h->premmap_name[0] &&\n"
-         "         !h->premmap_adaptive_random;\n}\n"
-         "/* W13S part 5b: a taken premmap stays mapped and leaves the handle clear; a discarded one is unmapped. */\n"
-         "static int wb_w13s_premap(AdmStore *st) {\n"
-         "  AdmStoreHandle h; handle_init(&h, st); if (!n_pm_arm(&h)) return 700;\n"
-         "  void *want = h.premmap_base, *b = NULL; size_t n = 0u; bool ar = false;\n"
-         "  AdmStatus s = adm_store_handle_take_premmap(&h, \"seg-1-0.adms\", 4096u, 0, &b, &n, &ar);\n"
-         "  if (s != ADM_OK || b != want || n != 4096u || !ar || !n_pm_clear(&h)) return 701;\n"
-         "  if (msync(b, 4096u, MS_ASYNC) != 0) return 702; /* ENOMEM: unmapped */\n"
-         "  (void)munmap(b, 4096u);\n"
-         "  if (!n_pm_arm(&h)) return 700;\n"
-         "  b = h.premmap_base; adm_store_handle_discard_premmap(&h);\n"
-         "  if (!n_pm_clear(&h)) return 703;\n"
-         "  if (msync(b, 4096u, MS_ASYNC) == 0 || errno != ENOMEM) return 704;\n"
-         "  adm_store_handle_discard_premmap(NULL); return 0;\n}\n"))
+  ;; Case i of 288: 6 x 6 kinds of manifests, manifest.1 older, equal, newer or 1 ns newer, opened read-only or for writing. any and
+  ;; all are the union and the intersection of the plans so far; every bit must be both set and clear somewhere.
+  (def- plan-cases ((dir i64) (i i64) (any i64) (all i64)) -> i64 !ffi
+    (if (fx= i 288) (expect (608 (fx= any 15) (fx= all 0)))
+      (let ((order (fxmod (fx/ i 2) 4)))
+        (if (not (and (make-slot dir 0 (fx/ i 48) 200 5)
+                      (make-slot dir 1 (fxmod (fx/ i 8) 6) (at (vec 100 200 300 200) order) (if (fx= order 3) 6 5)))) 601
+          (let ((plan (plan-both dir (fx= (fxmod i 2) 1))))
+            (if (fx< plan 0) (fx+ 602 (fx/ i 48)) (plan-cases dir (fx+ i 1) (fxor any plan) (fxand all plan))))))))
+  (def- run-plan ((tree str)) -> i64 !ffi
+    (let* ((dir (k/make-dir tree "w13sp")) (rc (if (fx< dir 0) 600 (plan-cases dir 0 0 15)))) (k/close-fd dir) rc))
 
-  ;; Real S4 recovery must stop before deleting an inherited marker on a quarantined boot. S9 still checks
-  ;; unmap quarantine first. Compare marker and small-engine reads at each length around the probe threshold.
-  (def- f-wb () -> str
-    (cat "/* S4 recovery, including a blocked inherited intent, garbage removal and a live-edition refusal. */\n"
-         "static int f_recover(AdmStore *st) {\n"
-         "  const char *name = \"w14fr\", *id = \"fedcba9876543210\";\n"
-         "  char p[1400], eid[17], enc[241];\n"
-         "  adm_store_reset_faults(st); st->faults.override_class = ADM_DUR_CLASS_TERM;\n"
-         "  z_boot(st, 2, \"\");\n"
-         "  if (adm_encode_name(name, enc, sizeof(enc)) != ADM_OK) return 710;\n"
-         "  snprintf(p, sizeof(p), \"%s/%s\", st->root_path, enc);\n"
-         "  if (mk(p) || h_mk_destroying(st, name, id, true)) return 710;\n"
-         "  if (h_create(st, name, eid) != ADM_ERR_PERSIST_FAILED) return 711;\n"
-         "  if (!h_path(st, name, id, \".intent-failed-x\", p, sizeof(p)) || unlink(p)) return 712;\n"
-         "  if (!h_path(st, name, k_zid, NULL, p, sizeof(p)) || mk(p)) return 712;\n"
-         "  if (h_create(st, name, eid) != ADM_OK) return 713;\n"
-         "  if (h_size(st, name, id, NULL) >= 0 || h_size(st, name, k_zid, NULL) >= 0) return 714;\n"
-         "  if (h_create(st, name, eid) != ADM_ERR_EXISTS) return 715;\n"
-         "  if (h_size(st, name, eid, \".stable\") <= 0) return 716;\n"
-         "  adm_store_mark_unmap_quarantine(st, enc, eid);\n"
-         "  if (adm_store_destroy_name(st, name) != ADM_ERR_IO) return 717;\n"
-         "  if (h_size(st, name, eid, \".destroying\") >= 0) return 718;\n"
-         "  adm_store_reset_faults(st); return 0;\n}\n"
-         "/* Drive both callers with the same contents. Oversize markers give cap + 1, engine files give size. */\n"
-         "static int f_reads(AdmStore *st, int fd) {\n"
-         "  const char *file = \"seg-2-0.adms\"; uint8_t bytes[70], buf[70];\n"
-         "  AdmStoreHandle h; handle_init(&h, st); h.ed_fd = fd;\n"
-         "  for (size_t i = 0; i < sizeof(bytes); i++) bytes[i] = (uint8_t)(1 + i);\n"
-         "  for (size_t len = 0; len <= 68; len++) {\n"
-         "    int w = openat(fd, file, O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC, 0600);\n"
-         "    if (w < 0) return 720;\n"
-         "    ssize_t put = write(w, bytes, len); close(w); if (put != (ssize_t)len) return 720;\n"
-         "    for (size_t cap = 0; cap <= 68; cap++) {\n"
-         "      size_t got = 999; uint64_t size = 999; memset(buf, 0, sizeof(buf));\n"
-         "      if (read_file_bounded(st, fd, file, buf, cap, &got) != READ_OK) return 721;\n"
-         "      if (got != (len > cap ? cap + 1 : len) || buf[cap]) return 722;\n"
-         "      if (len <= cap && memcmp(buf, bytes, len)) return 723;\n"
-         "      memset(buf, 0, sizeof(buf));\n"
-         "      AdmStatus rc = adm_store_handle_read_small_ro(&h, file, 68, buf, cap, &size, &got);\n"
-         "      if (rc != (len > cap ? ADM_ERR_CAPACITY_EXCEEDED : ADM_OK)) return 724;\n"
-         "      if (size != len || got != (len > cap ? 0 : len) || buf[cap] || memcmp(bytes, buf, got)) return 725;\n"
-         "      if (len > 0 && adm_store_handle_read_small_ro(&h, file, len - 1, buf, cap, &size, &got)\n"
-         "          != ADM_ERR_CORRUPT) return 726;\n"
-         "      if (len && (size || got)) return 727;\n    }\n  }\n"
-         "  return 0;\n}\n"
-         "/* Replacement flush counts and quarantine routing for stabilization and fresh intent failures. */\n"
-         "static int f_markers(AdmStore *s, int fd) {\n"
-         "  const char *id = \"0123456789abcdef\", *name = \"w14fm\";\n"
-         "  EdFlow f = { s, name, \"ed-0123456789abcdef\", { fd, fd, fd }, 1, 1, 1, NULL };\n"
-         "  if (touch_at(fd, \".stable\") || touch_at(fd, \".destroying\")) return 730;\n"
-         "  adm_store_reset_faults(s); if (run_flow(&f, FLOW_PREPARE, 4)) return 731;\n"
-         "  if (s->faults.flush_dir_count != 2 || s->faults.flush_file_count != 1) return 732;\n"
-         "  s->faults.fail_op = ADM_FAULT_DIR_FLUSH;\n"
-         "  s->faults.fail_match_name = \"destroying-dir\";\n"
-         "  AdmStatus rc = run_flow(&f, FLOW_INTENT, 0);\n"
-         "  if (rc != ADM_ERR_PERSIST_FAILED || s->faults.flush_dir_count != 4) return 733;\n"
-         "  if (!adm_store_is_intent_quarantined(s, name, id) ||\n"
-         "      adm_store_is_data_quarantined(s, name, id)) return 734;\n"
-         "  s->faults.fail_op = ADM_FAULT_FILE_FLUSH; s->faults.fail_match_name = \".stable\";\n"
-         "  if (run_flow(&f, FLOW_PREPARE, 4) != ADM_ERR_PERSIST_FAILED ||\n"
-         "      !adm_store_is_data_quarantined(s, name, id)) return 735;\n"
-         "  static const char *const tag[2] = { \"unlink-torn-stable\", \"unlink-invalid-destroying\" };\n"
-         "  static const char *const leaf[2] = { \".stable\", \".destroying\" };\n"
-         "  for (int i = 0; i < 2; i++) {\n"
-         "    adm_store_reset_faults(s); if (touch_at(fd, leaf[i])) return 738;\n"
-         "    s->faults.fail_op = ADM_FAULT_DIR_FLUSH; s->faults.fail_match_name = tag[i];\n"
-         "    rc = i ? run_flow(&f, FLOW_INTENT, 0) : run_flow(&f, FLOW_PREPARE, 4);\n"
-         "    if (rc != ADM_ERR_PERSIST_FAILED || !faccessat(fd, leaf[i], F_OK, 0))\n"
-         "      return 736 + i;\n  }\n"
-         "  adm_store_reset_faults(s); return 0;\n}\n"
-         "/* S9 plans FULL and TERM for an edition with no valid slot; a failed barrier keeps that fresh intent. */\n"
-         "static int f_fresh(AdmStore *s) {\n"
-         "  const char *name = \"w14fi\"; char p[1400], eid[17], enc[241];\n"
-         "  uint8_t buf[512]; AdmDestroyRec r;\n"
-         "  adm_store_reset_faults(s); s->faults.override_class = ADM_DUR_CLASS_TERM;\n"
-         "  if (adm_encode_name(name, enc, sizeof(enc)) != ADM_OK || h_create(s, name, eid) != ADM_OK) return 745;\n"
-         "  s->faults.fail_op = ADM_FAULT_DIR_FLUSH; s->faults.fail_match_name = \"edition-dir\";\n"
-         "  if (adm_store_destroy_name(s, name) != ADM_ERR_PERSIST_FAILED) return 746;\n"
-         "  adm_store_reset_faults(s);\n"
-         "  if (!h_path(s, name, eid, \".destroying\", p, sizeof(p))) return 747;\n"
-         "  int fd = open(p, O_RDONLY | O_CLOEXEC);\n"
-         "  ssize_t n = (fd < 0) ? -1 : read(fd, buf, sizeof(buf)); if (fd >= 0) close(fd);\n"
-         "  if (n <= 0 || adm_admd_decode(buf, (size_t)n, eid, enc, &r) != ADM_OK) return 748;\n"
-         "  return (r.mode == ADM_DUR_MODE_FULL && r.cls == ADM_DUR_CLASS_TERM) ? 0 : 749;\n}\n"
-         "/* No descriptor leak across the retirement and bounded read paths. */\n"
-         "static int wb_w14f(AdmStore *s, const char *tree) {\n"
-         "  int before = z_nfds(), fd = z_dir(tree, \"w14f\");\n"
-         "  if (fd < 0 || before < 0) return 740;\n"
-         "  int rc = f_recover(s);\n"
-         "  if (!rc) rc = f_reads(s, fd);\n"
-         "  if (!rc) rc = f_markers(s, fd);\n  if (!rc) rc = f_fresh(s);\n"
-         "  close(fd); return rc ? rc : z_nfds() == before ? 0 : 741;\n}\n"))
+  ;; ---- Slot pick ----
 
-  ;; Rotation consumes the cached descriptor, not the ledger. A transient flush must leave the new pin intact.
-  (def- io-wb () -> str
-    (cat "static int io_rotate(AdmStoreHandle *h) {\n"
-         "  const uint8_t *p = (const uint8_t *)\"data\"; const char *first = \"log-1.adml\";\n"
-         "  h->mutation_prepared = true; int count = z_nfds();\n"
-         "  if (count < 0 || adm_store_handle_append_log(h, 1, 9, p, 4)) return 761;\n"
-         "  if (adm_store_handle_write_file(h, \"log-2.adml\", 0, p, 4, true)) return 762;\n"
-         "  if (adm_store_handle_append_log(h, 2, 7, p, 4) || h->active_log_seq != 2) return 763;\n"
-         "  int pin = h->active_log_fd;\n"
-         "  if (pin < 0 || z_nfds() != count + 1 || z_lend(h, 2) != 8) return 764;\n"
-         "  uint64_t target = 0;\n"
-         "  if (adm_store_handle_flush_log(h, 1, &target) || target != 9) return 765;\n"
-         "  if (h->active_log_fd != pin || z_nfds() != count + 1 || fcntl(pin, F_GETFD) < 0) return 766;\n"
-         "  if (adm_store_handle_delete_file(h, first) || n_led(h, 1) || n_fsize(h->ed_fd, first) != -1) return 767;\n"
-         "  if (adm_store_handle_delete_file(h, \"log-2.adml\") != ADM_ERR_BAD_ARG || !n_led(h, 2)) return 768;\n"
-         "  if (adm_store_handle_flush_log(h, 1, NULL) != ADM_ERR_NOT_FOUND) return 769;\n"
-         "  if (adm_store_handle_append_log(h, 2, 1, NULL, 4) != ADM_ERR_BAD_ARG) return 770;\n"
-         "  return 0;\n}\n"
-         "static int io_map(AdmStoreHandle *h) {\n"
-         "  const char *name = \"seg-1-0.adms\";\n"
-         "  if (adm_store_handle_write_file(h, name, 83, (const uint8_t *)\"m\", 1, true)) return 771;\n"
-         "  int count = z_nfds(); void *p = NULL; size_t n = 1;\n"
-         "  if (adm_store_handle_mmap_segment(h, name, 85, 0, &p, &n) != ADM_ERR_CORRUPT || p || n) return 772;\n"
-         "  if (adm_store_handle_mmap_segment(h, name, 84, ADM_MMAP_FLAG_RANDOM, &p, &n)) return 773;\n"
-         "  if (n != 84 || ((uint8_t *)p)[83] != 'm' || munmap(p, n) || z_nfds() != count) return 774;\n"
-         "  return 0;\n}\n"
-         "static int io_wb(AdmStore *st, const char *tree) {\n"
-         "  int fd = z_dir(tree, \"w14s\"); if (fd < 0) return 760;\n"
-         "  AdmStoreHandle h; z_handle(&h, st, fd, ADM_DUR_MODE_NORMAL);\n"
-         "  int rc = io_rotate(&h); if (!rc) rc = io_map(&h);\n"
-         "  adm_store_handle_close(&h);\n"
-         "  if (!rc) rc = io_faults(st, fd);\n  close(fd); return rc;\n}\n"))
+  ;; Makes manifest i of generation gen, 0 for none and 255 for a 4-byte file, with time s.
+  (def- put-manifest ((dir i64) (i i64) (gen i64) (s i64)) -> bool !ffi
+    (and (make-slot dir i (cond ((fx= gen 0) 0) ((fx= gen 255) 2) (t 1)) s 0)
+         (or (fx= gen 0) (fx= gen 255)
+             (with-blocks ((slot 65536))
+               (k/latch (tf/make-valid-slot slot gen (abi-const "ADM_DUR_MODE_NORMAL") (abi-const "ADM_DUR_CLASS_TERM") 1))
+               (let* ((fd (k/open-at dir (manifest i) '(wronly))) (ok (and (fx>= fd 0) (k/write-fd fd (ffi-read-str slot 65536)))))
+                 (k/close-fd fd)
+                 (and ok (set-times dir (manifest i) s 0)))))))
 
-  ;; Intercept only adapter calls. Counting EBADF as well as live fds catches a second close of the same number.
-  (def pick-hooks () -> str
-    (cat "#include <unistd.h>\n#include <errno.h>\n#include <sys/statvfs.h>\n"
-         "static unsigned n_stats, bad_closes;\n"
-         "static int fail_stat, fail_read, fail_close, space_calls, space_fail;\n"
-         "static ssize_t wb_pread(int fd, void *p, size_t n, off_t pos) {\n"
-         "  if (fail_read && !--fail_read) { errno = EIO; return -1; }\n"
-         "  return pread(fd, p, n, pos);\n}\n"
-         "static int wb_vfs(int fd, struct statvfs *v) {\n"
-         "  if (!space_fail) return fstatvfs(fd, v);\n"
-         "  if (++space_calls <= space_fail) { errno = EIO; return -1; }\n"
-         "  v->f_frsize = 512; v->f_bavail = 7; return 0;\n}\n"
-         "static ino_t pick_ino;\nstatic int pick_fault, pick_stats, negative_size;\n"
-         "static int wb_close(int fd) {\n"
-         "  int r = close(fd); if (r && errno == EBADF) bad_closes++;\n"
-         "  if (fail_close && !--fail_close) { errno = EIO; return -1; }\n  return r;\n}\n"
-         "static int wb_stat(int fd, struct stat *st) {\n"
-         "  n_stats++; if (fail_stat && !--fail_stat) { errno = EIO; return -1; }\n"
-         "  int r = fstat(fd, st); if (!r && negative_size) st->st_size = -2;\n"
-         "  if (!r && pick_fault && st->st_ino == pick_ino && ++pick_stats == 1 && pick_fault == 1) {\n"
-         "    errno = EIO; return -1;\n  }\n  return r;\n}\n"
-         "static int wb_statat(int fd, const char *nm, struct stat *st, int flags) {\n"
-         "  int r = fstatat(fd, nm, st, flags); if (!r && negative_size) st->st_size = -2;\n"
-         "  if (!r && pick_fault == 2 && st->st_ino == pick_ino) st->st_ino ^= 1;\n  return r;\n}\n"
-         "#define fstat wb_stat\n#define fstatat wb_statat\n#define close wb_close\n"
-         "#define pread wb_pread\n#define fstatvfs wb_vfs\n"))
+  ;; Rows (gen0 gen1 time0 time1 link want-rw fault outcome seen note). Outcome bits: 1 and 2 slot valid, 4 and 8 slot cached, 16 and
+  ;; 32 pinned, 64 STABLE; seen is the mask of entries that the scan saw. The fast pair read caches only the winner and pins what it
+  ;; may, and the slow path caches both slots and pins nothing.
+  (def- pick-rows () -> (list any)
+    '((1 2 100 200 nil t nil 122 230 "manifest.1 newer and next")
+      (1 2 300 200 nil t nil 122 230 "guessed manifest.0, switched to manifest.1")
+      (3 2 100 200 nil t nil 117 230 "guessed manifest.1, switched to manifest.0")
+      (0 2 0 200 nil t nil 106 198 "manifest.1 alone")
+      (1 0 100 0 nil t nil 85 166 "manifest.0 alone")
+      (1 2 100 200 t t nil 106 230 "a hard-linked manifest.0 is never pinned")
+      (1 2 100 200 nil nil nil 74 230 "a read-only open pins nothing")
+      (255 2 100 200 nil t nil 78 230 "a short manifest.0: slow path")
+      (2 2 100 200 nil t nil 79 230 "equal generations: slow path")
+      (1 2 100 200 nil t t 79 255 "an armed fault: no scan, probe every entry")))
 
-  ;; Fail writes and transient syncs separately so one poison latch cannot satisfy both tests.
-  (def- io-faults () -> str
-    (cat "static int io_faults(AdmStore *s, int fd) {\n"
-         "  const uint8_t byte = 42; int before = z_nfds();\n"
-         "  if (before < 0 || mkdirat(fd, \"not-regular\", 0700)) return 780;\n"
-         "  if (open_reg_in_ed(fd, \"not-regular\", O_RDONLY, 7, NULL, NULL) != ADM_ERR_CORRUPT) return 781;\n"
-         "  if (z_nfds() != before) return 782;\n"
-         "  AdmStoreHandle h; z_handle(&h, s, fd, ADM_DUR_MODE_NORMAL); h.writable = false;\n"
-         "  if (adm_store_handle_append_log(&h, 3, 1, &byte, 1) != ADM_ERR_DURABILITY_DEGRADED) return 783;\n"
-         "  if (n_fsize(fd, \"log-3.adml\") != -1 || h.active_log_fd >= 0) return 784;\n"
-         "  h.writable = true;\n"
-         "  s->faults.fail_op = ADM_FAULT_FILE_WRITE; s->faults.fail_errno = ENOSPC;\n"
-         "  AdmStatus rc = adm_store_handle_append_log(&h, 3, 1, &byte, 1);\n"
-         "  adm_store_reset_faults(s);\n"
-         "  if (rc != ADM_ERR_QUOTA_FULL || z_lend(&h, 3) != 0) return 785;\n"
-         "  if (adm_store_handle_append_log(&h, 3, 2, &byte, 1) != ADM_ERR_POISONED || !h.poisoned) return 786;\n"
-         "  adm_store_handle_close(&h); z_handle(&h, s, fd, ADM_DUR_MODE_NORMAL);\n"
-         "  strcpy(h.enc_name, \"w14wf\"); strcpy(h.ed_id, k_zid);\n"
-         "  if (adm_store_handle_append_log(&h, 4, 3, &byte, 1)) return 787;\n"
-         "  int pin = h.active_log_fd, count = z_nfds();\n"
-         "  unsigned bad = bad_closes; uint64_t lsn = 99;\n"
-         "  s->faults.fail_op = ADM_FAULT_FILE_FLUSH;\n"
-         "  rc = adm_store_handle_flush_log(&h, 3, &lsn); adm_store_reset_faults(s);\n"
-         "  if (rc != ADM_ERR_PERSIST_FAILED || lsn != 99 || !h.poisoned) return 788;\n"
-         "  if (count != before + 2 || z_nfds() != count || bad_closes != bad) return 789;\n"
-         "  if (h.active_log_fd != pin || fcntl(pin, F_GETFD) < 0) return 790;\n"
-         "  adm_store_handle_close(&h); return z_nfds() == before ? 0 : 791;\n}\n"))
+  ;; Classifies edition ed: (outcome . seen), or (65535 . seen) when that failed. fault arms a fault that no call meets.
+  (def- classify-pick ((st int) (nfd i64) (enc str) (ed str) (rw bool) (fault bool)) -> (pair i64 i64) !ffi
+    (with-blocks ((h own (k/new-handle st)) (c (abi-size "AdmEdClass")) (fd 4) (saw 4))
+      (if fault (k/arm! st (abi-const "ADM_FAULT_BACKUP_EXCLUDE") "" 0 nil) (k/disarm! st))
+      (let* ((rc (k/classify st nfd enc ed c fd rw h saw)) (efd (ffi-read-i32 fd 0)) (b (lambda ((ok bool) (v i64)) -> i64 (if ok v 0)))
+             (bits (fx+ (fx+ (fx+ (abi-get "AdmEdClass" "slot0_valid" c) (fx* 2 (abi-get "AdmEdClass" "slot1_valid" c)))
+                             (fx+ (b (not (= (hget cached_m0 h) 0)) 4) (b (not (= (hget cached_m1 h) 0)) 8)))
+                        (fx+ (fx+ (b (fx>= (hget m0_fd h) 0) 16) (b (fx>= (hget m1_fd h) 0) 32))
+                             (b (fx= (abi-get "AdmEdClass" "state" c) (abi-const "ADM_ED_STABLE")) 64)))))
+        (k/disarm! st) (k/close-fd efd) (k/drop-products h)
+        (cons (if (and (abi-is ok rc) (fx>= efd 0)) bits 65535) (ffi-read-u32 saw 0)))))
 
-  ;; Exercise S7 under a real name lock with a garbage sibling, missing identity and identity mismatch.
-  (def- pick-wb () -> str
-    (cat "static int pick_wb(AdmStore *s) {\n"
-         "  const char *name = \"w14wp\"; char id[17], path[1400];\n"
-         "  struct stat st; int before = z_nfds();\n"
-         "  s->faults.override_class = ADM_DUR_CLASS_TERM;\n"
-         "  if (h_create(s, name, id) || !h_path(s, name, id, NULL, path, sizeof(path))) return 800;\n"
-         "  int fd = open(path, O_RDONLY | O_DIRECTORY);\n"
-         "  if (fd < 0 || fstat(fd, &st) || unlinkat(fd, \"manifest.0\", 0) || n_putman(fd, 0, 1, 1)) return 801;\n"
-         "  pick_ino = st.st_ino;\n"
-         "  if (close(fd) || !h_path(s, name, k_zid, NULL, path, sizeof(path)) || mk(path)) return 802;\n"
-         "  for (int fault = 0; fault < 3; fault++) {\n"
-         "    AdmStoreHandle h; AdmStoreOpenOpts opts = {0}; pick_stats = 0; pick_fault = fault;\n"
-         "    AdmStatus rc = adm_store_open_edition(s, name, &opts, &h); pick_fault = 0;\n"
-         "    if (fault == 2) {\n"
-         "      if (rc != ADM_ERR_PERSIST_FAILED || h.ed_fd != -1 || h.lock_held) return 803;\n"
-         "    } else {\n"
-         "      if (rc || !h.had_garbage_eds || !h.ed_stat_valid || h.ed_ino != pick_ino) return 804;\n"
-         "      if (strcmp(h.ed_id, id) || !h.writable || h.m0_fd < 0 || h.selected_manifest_gen != 1) return 805;\n"
-         "      if (fault && (pick_stats < 2 || h.cached_m0 || h.cached_eng_valid)) return 806;\n"
-         "      if (!fault && !h.cached_m0) return 807;\n      adm_store_handle_close(&h);\n    }\n"
-         "    if (before < 0 || z_nfds() != before || s->slot_scratch_in_use) return 808;\n  }\n"
-         "  adm_store_reset_faults(s); return 0;\n}\n"))
+  ;; Checks the rows from number i on in edition ed, whose descriptor is efd, of name directory nfd.
+  (def- pick-cases ((st int) (efd i64) (nfd i64) (enc str) (ed str) (rows (list any)) (i i64)) -> i64 (!io !ffi)
+    (if (null rows) 0
+      (let ((r (car rows)))
+        (if (not (and (put-manifest efd 0 (nth 0 r) (nth 2 r)) (put-manifest efd 1 (nth 1 r) (nth 3 r))
+                      (or (null (nth 4 r)) (k/link-at efd "manifest.0" "l0")))) 612
+          (let ((got (classify-pick st nfd enc ed (not (null (nth 5 r))) (not (null (nth 6 r))))))
+            (if (and (fx= (car got) (nth 7 r)) (fx= (cdr got) (nth 8 r))) (pick-cases st efd nfd enc ed (cdr rows) (fx+ i 1))
+              (progn (print (cat "pick-cases " (str i) " (" (nth 9 r) "): got " (str (car got)) " want " (str (nth 7 r)) " saw " (str (cdr got))))
+                     (fx+ 621 i))))))))
 
-  ;; Fail the parent stat, a later ascent and each read, alone or with a reported close error.
-  (def- path-wb () -> str
-    (cat "static int path_wb(AdmStore *s, const char *tree) {\n"
-         "  int fd = z_dir(tree, \"walk-ed\"), parent = z_dir(tree, \"walk-out\");\n"
-         "  const char *name = \"seg-2-0.adms\";\n"
-         "  if (fd < 0 || parent < 0 || mkdirat(fd, \"vec_staging\", 0700) || z_put(fd, name, 64)) return 810;\n"
-         "  AdmStoreHandle h; handle_init(&h, s); h.ed_fd = fd;\n"
-         "  unsigned bad = bad_closes; int count = z_nfds(); if (count < 0) return 811;\n"
-         "  for (int k = 0; k < 2; k++) {\n"
-         "    for (int i = 1; i <= 4; i++) {\n"
-         "      fail_close = k && i > 2; fail_stat = i;\n"
-         "      if (vec_check_parent_outside_managed(&h, parent) != ADM_ERR_BAD_ARG) return 812;\n"
-         "      if (fail_stat || fail_close || fcntl(parent, F_GETFD) < 0 || z_nfds() != count)\n"
-         "        return 813;\n    }\n"
-         "    uint8_t buf[64]; size_t got; uint64_t size;\n"
-         "    for (int i = 1; i <= 3; i++) {\n"
-         "      fail_close = k; fail_read = i;\n"
-         "      if (read_file_bounded(s, fd, name, buf, 64, &got) != READ_UNREADABLE || got) return 814;\n"
-         "      if (fail_read || fail_close || z_nfds() != count) return 815;\n    }\n"
-         "    fail_close = k; fail_read = 2;\n"
-         "    if (adm_store_handle_read_small_ro(&h, name, 64, buf, 64, &size, &got) != ADM_ERR_IO ||\n"
-         "        got || size != 64 || fail_read || fail_close || z_nfds() != count) return 816;\n"
-         "    space_calls = 0; space_fail = k + 1;\n"
-         "    if (adm_store_handle_free_space(&h) != (k ? 0 : 3584) || space_calls != 2) return 817;\n"
-         "    space_fail = 0;\n"
-         "    if (fcntl(fd, F_GETFD) < 0 || z_nfds() != count || bad_closes != bad)\n"
-         "      return 818;\n  }\n"
-         "  int stage = open_dir_nf(fd, \"vec_staging\");\n"
-         "  h.ed_stat_valid = true; /* Deliberately distinct cached identity isolates the staging check. */\n"
-         "  if (stage < 0 || vec_check_parent_outside_managed(&h, stage) != ADM_ERR_BAD_ARG) return 819;\n"
-         "  close(stage); close(parent); close(fd);\n"
-         "  return z_nfds() == count - 2 && bad_closes == bad ? 0 : 820;\n}\n"))
+  (def- run-pick ((st int)) -> i64 (!io !ffi)
+    (k/class! st)
+    (with-blocks ((id 17))
+      (if (not (and (abi-is ok (k/create-edition st "w13sm" id)) (not (equal (k/encode-name "w13sm") "")))) 610
+        (let* ((ed (cat "ed-" (k/text id 17))) (efd (k/open-dir (k/edition-path st "w13sm" (k/text id 17) "")))
+               (nfd (if (fx< efd 0) -1 (k/open-dir-at efd ".."))) (open (k/nfds))
+               (rc (steps (expect (611 (fx>= nfd 0)))
+                          (pick-cases st efd nfd (k/encode-name "w13sm") ed (pick-rows) 0)
+                          (expect (613 (fx= (k/nfds) open))))))
+          (k/reset-faults st) (k/close-fd nfd) (k/close-fd efd)
+          (steps rc (expect (616 (abi-is ok (k/destroy-name st "w13sm")))))))))
 
-  ;; W13S through W15D whitebox C and their shared runner.
-  (def n-wb () -> str
-    (cat (n-wb-plan) (n-wb-pick) (n-wb-log) (n-wb-near) (n-wb-del) (f-wb) (io-faults) (io-wb) (pick-wb) (path-wb)
-         "/* Every W13S whitebox part, in order. */\n"
-         "static int wb_w13s(AdmStore *st, const char *tree) {\n"
-         "  int rc = wb_w13s_plan(tree);\n"
-         "  if (rc == 0) rc = wb_w13s_pick(st);\n"
-         "  if (rc == 0) rc = wb_w13s_log(st, tree);\n"
-         "  if (rc == 0) rc = wb_w13s_near(tree);\n"
-         "  if (rc == 0) rc = wb_w13s_read(tree);\n"
-         "  if (rc == 0) rc = wb_w13s_del(st, tree);\n"
-         "  if (rc == 0) rc = wb_w13s_premap(st);\n"
-         "  if (rc == 0) rc = wb_w14f(st, tree);\n"
-         "  if (rc == 0) rc = io_wb(st, tree);\n"
-         "  if (rc == 0) rc = pick_wb(st);\n"
-         "  if (rc == 0) rc = path_wb(st, tree);\n"
-         "  return rc;\n"
-         "}
-"))
-)
+  ;; ---- Log ledger ----
+
+  ;; Fields of the AdmLogLedger at g by their C names.
+  (defmacro lget (m g) (list 'abi-get "AdmLogLedger" (str m) g))
+  (defmacro lset! (m g v) (list 'abi-set! "AdmLogLedger" (str m) g v))
+  ;; Appends the n bytes at p to log seq with lsn, and flushes log seq, whose LSN goes to out unless that is 0.
+  (def- append-log ((h int) (seq i64) (lsn i64) (p int) (n i64)) -> i64 !ffi (core-append h seq lsn p n))
+  (def- flush-log ((h int) (seq i64) (out int)) -> i64 !ffi (core-flush-log h seq out))
+  ;; A block with LSN 99, which no log has.
+  (def- lsn-block () -> int !ffi (words (list 99)))
+
+  ;; Offsets and LSNs of two appends, one fstat for both, a flush that fails and poisons, one that succeeds, and an append that would
+  ;; pass the largest offset.
+  (def- ledger-steps ((st int) (h int) (p int) (lsn int)) -> i64 !ffi
+    (hook! n-stats 0)
+    (steps
+      (expect (641 (abi-is ok (append-log h 5 7 p 4)) (fx= (hget dir_dirty h) 1)) (648 (= (hook n-stats) 1))
+              (642 (abi-is ok (append-log h 5 3 p 2)) (= (hook n-stats) 1)))
+      (let ((g (k/ledger-of h 5)) (last 9223372036854775804))
+        (steps
+          (expect (643 (not (= g 0)) (= (lget end_offset g) 6) (= (lget appended_lsn g) 7) (= (lget flushed_lsn g) 0))
+                  (644 (= (k/size-at (hget ed_fd h) "log-5.adml") 6)))
+          (let ((rc (progn (hset! dur_mode h (abi-const "ADM_DUR_MODE_NORMAL")) (k/arm! st (abi-const "ADM_FAULT_FILE_FLUSH") "" 0 nil)
+                           (flush-log h 5 lsn))))
+            (k/reset-faults st)
+            (expect (645 (abi-is persist-failed rc) (fx= (hget poisoned h) 1) (= (k/u64-at lsn 0) 99) (= (lget flushed_lsn g) 0))))
+          (progn (hset! poisoned h 0)
+                 (expect (646 (abi-is ok (flush-log h 5 lsn)) (= (k/u64-at lsn 0) 7) (= (lget flushed_lsn g) 7) (fx= (hget dir_dirty h) 0))))
+          (progn (lset! end_offset g last)
+                 (expect (647 (abi-is bad-arg (append-log h 5 8 p 4)) (fx= (hget poisoned h) 0) (= (lget end_offset g) last)
+                              (= (lget appended_lsn g) 7))))
+          (progn (lset! end_offset g 6) 0)))))
+
+  ;; Fills every ledger from i on with an unflushed log.
+  (def- fill-ledgers! ((h int) (i i64)) -> i64 !ffi
+    (if (fx= i (abi-const "ADM_MAX_LOGS")) 0
+      (let ((g (k/ledger-at h i))) (lset! active g 1) (lset! log_seq g (fx+ 100 i)) (lset! appended_lsn g 9) (fill-ledgers! h (fx+ i 1)))))
+  ;; Clears every ledger.
+  (def- clear-ledgers! ((h int)) -> i64 !ffi (tf/mem-set (k/ledger-at h 0) 0 640))
+
+  ;; A full table of unflushed ledgers refuses a new log without leaking its descriptor or unpinning the active one. A log without a
+  ;; ledger can still be flushed.
+  (def- full-ledgers ((h int) (p int) (lsn int)) -> i64 !ffi
+    (clear-ledgers! h) (fill-ledgers! h 0)
+    (let ((pin (hget active_log_fd h)) (open (k/nfds)))
+      (steps
+        (expect (651 (abi-is capacity-exceeded (append-log h 6 9 p 1)) (fx= (hget active_log_fd h) pin) (= (hget active_log_seq h) 5))
+                (652 (fx= (k/nfds) open))
+                (653 (fx= (hget dir_dirty h) 1) (= (k/size-at (hget ed_fd h) "log-6.adml") 0)))
+        (progn (hook! n-stats 0) (ffi-write-u64 lsn 0 99)
+               (expect (654 (abi-is ok (flush-log h 6 lsn)) (= (k/u64-at lsn 0) 0) (fx= (k/nfds) open)) (656 (= (hook n-stats) 1)))))))
+
+  ;; An append whose pinned descriptor is not open fails without a ledger and without poisoning the handle.
+  (def- run-log ((st int) (tree str)) -> i64 !ffi
+    (let ((dir (k/make-dir tree "w13sl")))
+      (if (fx< dir 0) 640
+        (with-blocks ((h own (k/edition-handle st dir (abi-const "ADM_DUR_MODE_NONE"))) (p own (k/fresh-bytes "frame")) (lsn own (lsn-block)))
+          (let ((rc (steps (ledger-steps st h p lsn) (full-ledgers h p lsn))))
+            (k/close-fd (hget active_log_fd h)) (clear-ledgers! h)
+            (hset! active_log_fd h 16777216) (hset! active_log_seq h 5) ; far above every open descriptor
+            (let ((last (expect (655 (abi-is io (append-log h 5 1 p 1)) (= (k/ledger-of h 5) 0) (fx= (hget poisoned h) 0)))))
+              (hset! active_log_fd h -1) (k/handle-close h) (k/close-fd dir)
+              (steps rc last)))))))
+
+  ;; ---- Nearest directory and positioned reads ----
+
+  ;; The retired walk to the nearest existing directory at or above path, or nil.
+  (def- retired-nearest ((path str)) -> (? str) !ffi
+    (let ((n (len path)))
+      (cond ((or (fx= n 0) (fx>= n 1024)) nil)
+            ((k/dir? (k/stat-path path)) path)
+            (t (let ((parent (with-blocks ((p own (k/fresh-bytes path)) (out own (words (list 0))))
+                               (if (fx= (core-split-parent p n 0 out) 0) nil (sub path 0 (tf/i64-of (k/u64-at out 0)))))))
+                 (cond ((null parent) nil)
+                       ((equal parent "/") (if (k/dir? (k/stat-path "/")) "/" nil))
+                       (t (retired-nearest parent))))))))
+
+  ;; Rows (suffix under-the-tree found). w13sn is a directory with the file f, and no name with "no" exists.
+  (def- near-rows () -> (list any)
+    '(("" t t) ("/w13sn" t t) ("/w13sn/no" t t) ("/w13sn/no/x/y" t t) ("/w13sn/f" t t) ("/w13sn/f/z" t t) ("/" nil t) ("/no-w13s" nil t)
+      ("/no-w13s/x" nil t) ("no-w13s/x" nil nil) ("./no-w13s/x" nil t) ("" nil nil)))
+  ;; Both walks agree on the rows from number i on. The adapter reads only the root path of store st.
+  (def- near-cases ((st int) (tree str) (rows (list any)) (i i64)) -> i64 !ffi
+    (if (null rows) 0
+      (let* ((r (car rows)) (path (cat (if (cadr r) tree "") (car r))) (want (retired-nearest path))
+             (got (with-blocks ((out 1024)) (tf/write-cstr-at st 0 path) (if (core-nearest-dir st out) (k/text out 1024) nil))))
+        (if (and (equal got want) (equal (not (null got)) (not (null (nth 2 r))))) (near-cases st tree (cdr rows) (fx+ i 1)) (fx+ 661 i)))))
+  (def- run-near ((tree str)) -> i64 !ffi
+    (let* ((dir (k/make-dir tree "w13sn")) (made (and (fx>= dir 0) (k/touch-at dir "f"))))
+      (k/close-fd dir)
+      (if made (with-blocks ((st own (k/zeros (tf/sizeof-store)))) (near-cases st tree (near-rows) 0)) 660)))
+
+  ;; Offset that stands for the descriptor's own position.
+  (def- here () -> int 18446744073709551615)
+
+  ;; Reads at an offset leave the descriptor's position alone. Reads at it are whole, short at the end, and then empty. An offset past
+  ;; the largest one and a directory are errors.
+  (def- run-read ((tree str)) -> i64 !ffi
+    (let* ((dir (k/make-dir tree "w13sr")) (fd (if (fx< dir 0) -1 (k/open-at dir "r" '(rdwr creat)))))
+      (with-blocks ((b 8) (n 8) (e 4))
+        (let* ((reads (lambda ((off int) (len-want i64) (err int) (rc i64) (s str)) -> bool
+                        (and (fx= (k/pread-all fd b 4 off n err) rc) (= (k/u64-at n 0) len-want) (equal (ffi-read-str b len-want) s))))
+               (rc (expect (680 (fx>= fd 0) (k/write-fd fd "0123456789") (= (core-lseek fd 0 0) 0))
+                           (681 (reads (here) 4 0 0 "0123"))
+                           (682 (reads 1 4 e 0 "1234"))
+                           (683 (reads (here) 4 0 0 "4567"))
+                           (684 (reads (here) 2 0 1 "89"))
+                           (685 (fx= (k/pread-all fd b 1 (here) 0 0) 1))
+                           (686 (fx= (k/pread-all fd b 4 9223372036854775807 n e) -1) (fx= (ffi-read-i32 e 0) (tf/host-pick (abi-const "EOVERFLOW"))))
+                           (687 (fx= (k/pread-all dir b 4 (here) n 0) -1)))))
+          (k/close-fd fd) (k/close-fd dir)
+          rc))))
+
+  ;; ---- Delete batches and premapped segments ----
+
+  ;; Creates files i to n - 1, every fifth one a segment.
+  (def- make-files ((dir i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n)
+        (and (k/touch-at dir (if (fx= (fxmod i 5) 0) (cat "seg-" (str (fx+ i 1)) "-0.adms") (cat "f" (str (fx+ i 1))))) (make-files dir (fx+ i 1) n))))
+
+  ;; Deletes n files next to .keep, which stays until a delete that keeps nothing.
+  (def- delete-case ((st int) (dir i64) (n i64) (code i64)) -> i64 !ffi
+    (with-blocks ((keep own (tf/xalloc-cstr ".keep")))
+      (expect (690 (make-files dir 0 n) (k/touch-at dir ".keep"))
+              (code (abi-is ok (core-delete-contents st dir keep nil)) (fx= (k/count-entries dir) 1) (k/exists-at dir ".keep")
+                    (abi-is ok (core-delete-contents st dir 0 nil)) (fx= (k/count-entries dir) 0)))))
+
+  ;; File counts around the 64 rows of a batch, no descriptor leak, and a failure on a regular file.
+  (def- run-delete ((st int) (tree str)) -> i64 !ffi
+    (let ((dir (k/make-dir tree "w13sd")))
+      (if (fx< dir 0) 690
+        (let* ((open (k/nfds))
+               (rc (steps (delete-case st dir 0 691) (delete-case st dir 1 692) (delete-case st dir 63 693) (delete-case st dir 64 694)
+                          (delete-case st dir 65 695) (delete-case st dir 130 696) (expect (697 (fx= (k/nfds) open)))))
+               (fd (k/open-at dir "plain" '(creat rdonly))) (got (core-delete-contents st fd 0 nil)))
+          (k/close-fd fd) (k/close-fd dir)
+          (steps rc (expect (698 (fx>= fd 0) (abi-is persist-failed got))))))))
+
+  ;; Gives h a mapped page as its premapped segment seg-1-0.adms and returns its address, or 0.
+  (def- arm-premap ((h int)) -> int !ffi
+    (let ((p (core-mmap 0 4096 (abi-const (ior "PROT_READ" "PROT_WRITE")) (tf/host-pick (abi-const (ior "MAP_PRIVATE" "MAP_ANONYMOUS"))) -1 0)))
+      (if (= p 18446744073709551615) 0
+        (progn (hset! premmap_base h p) (hset! premmap_len h 4096) (hset! premmap_adaptive_random h 1)
+               (tf/write-cstr-at h (abi-off "AdmStoreHandle" "premmap_name") "seg-1-0.adms")
+               p))))
+  ;; True iff h has no premapped segment, and iff the page at p is still mapped. mincore(2) fails with ENOMEM for a page that is not.
+  (def- premap-clear? ((h int)) -> bool !ffi
+    (and (= (hget premmap_base h) 0) (= (hget premmap_len h) 0) (fx= (ffi-read-u8 h (abi-off "AdmStoreHandle" "premmap_name")) 0)
+         (fx= (hget premmap_adaptive_random h) 0)))
+  (def- mapped? ((p int)) -> bool !ffi (with-blocks ((pages 1)) (fx= (core-mincore p 4096 pages) 0)))
+
+  ;; Taking the premapped segment leaves it mapped and the handle clear. Discarding it unmaps it.
+  (def- run-premap ((st int)) -> i64 !ffi
+    (with-blocks ((h own (k/new-handle st)) (base 8) (n 8) (random 1))
+      (let ((p (arm-premap h)))
+        (steps
+          (expect (700 (not (= p 0)))
+                  (701 (abi-is ok (core-take-premap h "seg-1-0.adms" 4096 0 base n random)) (= (ffi-read-ptr base 0) p) (= (k/u64-at n 0) 4096)
+                       (fx= (ffi-read-u8 random 0) 1) (premap-clear? h))
+                  (702 (mapped? p)))
+          (progn (core-munmap p 4096) 0)
+          (let ((q (arm-premap h)))
+            (core-discard-premap h)
+            (expect (700 (not (= q 0))) (703 (premap-clear? h)) (704 (not (mapped? q)) (fx= (k/fd-errno) (abi-const "ENOMEM")))))
+          (progn (core-discard-premap 0) 0)))))
+
+  ;; ---- Recovery, small reads and markers ----
+
+  ;; S4 creation stops at an inherited intent that is quarantined for this boot, removes it and garbage once that is gone, and refuses
+  ;; a live edition. S9 checks the unmap quarantine before it writes an intent.
+  (def- run-recover ((st int)) -> i64 !ffi
+    (let* ((nm "w14fr") (id "fedcba9876543210") (enc (k/encode-name nm)) (root (k/root-of st)))
+      (k/class! st) (k/boot! st 2 "")
+      (with-blocks ((new 17))
+        (let ((create (lambda () -> i64 (k/create-edition st nm new))) (size (lambda ((ed str) (leaf str)) -> int (k/edition-size st nm ed leaf))))
+          (steps
+            (expect (710 (not (equal enc "")) (k/mk (cat root "/" enc)) (k/put-destroying st nm id))
+                    (711 (abi-is persist-failed (create)))
+                    (712 (tf/unlink-p (k/edition-path st nm id ".intent-failed-x")) (k/mk (k/edition-path st nm (k/zero-id) "")))
+                    (713 (abi-is ok (create)))
+                    (714 (< (size id "") 0) (< (size (k/zero-id) "") 0)))
+            (let ((ed (k/text new 17)))
+              (steps (expect (715 (abi-is exists (create))) (716 (> (size ed ".stable") 0)))
+                     (progn (core-mark-unmap st enc ed)
+                            (expect (717 (abi-is io (k/destroy-name st nm))) (718 (< (size ed ".destroying") 0))))))
+            (k/reset-faults st))))))
+
+  ;; Both bounded readers on a file of the first n bytes at bytes with capacity cap: no byte from cap on is written, a marker that is
+  ;; too long reports cap + 1, and an engine file its size. A limit below the size is CORRUPT and reports nothing.
+  (def- read-case ((st int) (h int) (dir i64) (bytes int) (n i64) (cap i64) (buf int) (size int) (got int)) -> i64 !ffi
+    (let ((nm "seg-2-0.adms") (fits (fx<= n cap)))
+      (tf/mem-set buf 90 70) (ffi-write-u64 got 0 999) (ffi-write-u64 size 0 999)
+      (steps
+        (expect (721 (fx= (k/read-bounded st dir nm buf cap got) (abi-const "READ_OK")))
+                (722 (= (k/u64-at got 0) (if fits n (fx+ cap 1))) (k/filled? buf cap 70 90))
+                (723 (or (not fits) (tf/mem-eq buf bytes n))))
+        (progn
+          (tf/mem-set buf 90 70)
+          (let ((rc (k/read-small h nm 68 buf cap size got)))
+            (expect (724 (if fits (abi-is ok rc) (abi-is capacity-exceeded rc)))
+                    (725 (= (k/u64-at size 0) n) (= (k/u64-at got 0) (if fits n 0)) (k/filled? buf cap 70 90)
+                         (or (not fits) (tf/mem-eq buf bytes n))))))
+        (if (fx= n 0) 0
+          (expect (726 (abi-is corrupt (k/read-small h nm (fx- n 1) buf cap size got))) (727 (= (k/u64-at size 0) 0) (= (k/u64-at got 0) 0)))))))
+  ;; Every pair of a length and a capacity of up to 68 bytes, around the length from which the readers probe first.
+  (def- read-cases ((st int) (h int) (dir i64) (bytes int) (n i64) (cap i64) (buf int) (size int) (got int)) -> i64 !ffi
+    (cond ((fx= n 69) 0)
+          ((fx= cap 69) (read-cases st h dir bytes (fx+ n 1) 0 buf size got))
+          ((and (fx= cap 0) (not (k/put-at dir "seg-2-0.adms" (ffi-read-str bytes n)))) 720)
+          (t (steps (read-case st h dir bytes n cap buf size got) (read-cases st h dir bytes n (fx+ cap 1) buf size got)))))
+  ;; The byte values i to 70.
+  (def- count-up ((i i64)) -> (list i64) (if (fx> i 70) nil (cons i (count-up (fx+ i 1)))))
+  (def- run-reads ((st int) (dir i64)) -> i64 !ffi
+    (with-blocks ((h own (k/new-handle st)) (bytes own (k/fresh-bytes (tf/bytes-of (count-up 1)))) (buf 70) (size 8) (got 8))
+      (hset! ed_fd h dir)
+      (read-cases st h dir bytes 0 0 buf size got)))
+
+  ;; Counts the flushes that replace both markers and the quarantine that each failing flush leaves: a fresh intent the intent one,
+  ;; and a stabilization the data one. A marker is gone when the flush after its removal fails.
+  (def- run-markers ((st int) (dir i64)) -> i64 !ffi
+    (let ((nm "w14fm") (id (k/zero-id)) (prepare (abi-const "FLOW_PREPARE")) (intent (abi-const "FLOW_INTENT")) (sync-dir (abi-const "ADM_FAULT_DIR_FLUSH")))
+      (with-blocks ((f own (k/new-flow st nm (cat "ed-" id) (vec dir dir dir) 1 1 1)))
+        (let ((fails (lambda ((op i64) (tag str) (kind i64)) -> bool
+                       (k/arm! st op tag 0 nil) (abi-is persist-failed (k/run-flow f kind (if (fx= kind prepare) 4 0))))))
+          (steps
+            (expect (730 (k/touch-at dir ".stable") (k/touch-at dir ".destroying")))
+            (progn (k/reset-faults st)
+                   (expect (731 (abi-is ok (k/run-flow f prepare 4))) (732 (= (k/dir-flushes st) 2) (= (k/file-flushes st) 1))
+                           (733 (fails sync-dir "destroying-dir" intent) (= (k/dir-flushes st) 4))
+                           (734 (core-intent-quarantined? st nm id) (not (core-data-quarantined? st nm id)))
+                           (735 (fails (abi-const "ADM_FAULT_FILE_FLUSH") ".stable" prepare) (core-data-quarantined? st nm id))))
+            (progn (k/reset-faults st)
+                   (expect (738 (k/touch-at dir ".stable"))
+                           (736 (fails sync-dir "unlink-torn-stable" prepare) (not (k/exists-at dir ".stable")))))
+            (progn (k/reset-faults st)
+                   (expect (738 (k/touch-at dir ".destroying"))
+                           (737 (fails sync-dir "unlink-invalid-destroying" intent) (not (k/exists-at dir ".destroying")))))
+            (k/reset-faults st))))))
+
+  ;; S9 plans mode FULL and class TERM for an edition without a valid slot, and a failed barrier keeps that fresh intent.
+  (def- run-fresh ((st int)) -> i64 !ffi
+    (let* ((nm "w14fi") (enc (k/encode-name nm)))
+      (k/class! st)
+      (with-blocks ((new 17) (buf 512))
+        (steps
+          (expect (745 (not (equal enc "")) (abi-is ok (k/create-edition st nm new))))
+          (let ((rc (progn (k/arm! st (abi-const "ADM_FAULT_DIR_FLUSH") "edition-dir" 0 nil) (k/destroy-name st nm))))
+            (k/reset-faults st)
+            (expect (746 (abi-is persist-failed rc))))
+          (let* ((id (k/text new 17)) (fd (k/open-path (k/edition-path st nm id ".destroying") '(rdonly)))
+                 (n (if (fx< fd 0) -1 (core-read fd buf 512))))
+            (k/close-fd fd)
+            (let ((rec (if (fx<= n 0) nil (k/decode-destroy (ffi-read-str buf n) id enc))))
+              (expect (748 (not (null rec)))
+                      (749 (fx= (car rec) (abi-const "ADM_DUR_MODE_FULL")) (fx= (cdr rec) (abi-const "ADM_DUR_CLASS_TERM"))))))))))
+
+  ;; The four parts, without a descriptor leak.
+  (def- run-recovery ((st int) (tree str)) -> i64 !ffi
+    (let* ((open (k/nfds)) (dir (k/make-dir tree "w14f")))
+      (if (or (fx< dir 0) (fx< open 0)) 740
+        (let ((rc (steps (run-recover st) (run-reads st dir) (run-markers st dir) (run-fresh st))))
+          (k/close-fd dir)
+          (steps rc (expect (741 (fx= (k/nfds) open))))))))
+
+  ;; ---- Rotation, segment maps and failing log calls ----
+
+  ;; Rotation gives up the pinned descriptor of a log but not its ledger. A flush of the old log leaves the new pin alone.
+  (def- rotate-logs ((h int) (p int) (lsn int)) -> i64 !ffi
+    (hset! mutation_prepared h 1)
+    (let ((open (k/nfds)) (old "log-1.adml"))
+      (steps
+        (expect (761 (fx>= open 0) (abi-is ok (append-log h 1 9 p 4))) (762 (abi-is ok (core-write-file h "log-2.adml" 0 p 4 t)))
+                (763 (abi-is ok (append-log h 2 7 p 4)) (= (hget active_log_seq h) 2)))
+        (let ((pin (hget active_log_fd h)))
+          (expect (764 (fx>= pin 0) (fx= (k/nfds) (fx+ open 1)) (= (lget end_offset (k/ledger-of h 2)) 8))
+                  (765 (abi-is ok (flush-log h 1 lsn)) (= (k/u64-at lsn 0) 9))
+                  (766 (fx= (hget active_log_fd h) pin) (fx= (k/nfds) (fx+ open 1)) (k/open? pin))
+                  (767 (abi-is ok (core-delete-file h old)) (= (k/ledger-of h 1) 0) (= (k/size-at (hget ed_fd h) old) -1))
+                  (768 (abi-is bad-arg (core-delete-file h "log-2.adml")) (not (= (k/ledger-of h 2) 0)))
+                  (769 (abi-is not-found (flush-log h 1 0)))
+                  (770 (abi-is bad-arg (append-log h 2 1 0 4))))))))
+
+  ;; A segment maps only at its exact length, and the map needs no descriptor.
+  (def- map-segments ((h int)) -> i64 !ffi
+    (with-blocks ((m own (k/fresh-bytes "m")) (base 8) (n 8))
+      (let ((nm "seg-1-0.adms"))
+        (steps
+          (expect (771 (abi-is ok (core-write-file h nm 83 m 1 t))))
+          (let ((open (k/nfds)))
+            (expect (772 (abi-is corrupt (core-map-segment h nm 85 0 base n)) (= (ffi-read-ptr base 0) 0) (= (k/u64-at n 0) 0))
+                    (773 (abi-is ok (core-map-segment h nm 84 (abi-const "ADM_MMAP_FLAG_RANDOM") base n)))
+                    (774 (= (k/u64-at n 0) 84) (fx= (ffi-read-u8 (ffi-read-ptr base 0) 83) 109) (fx= (core-munmap (ffi-read-ptr base 0) 84) 0)
+                         (fx= (k/nfds) open))))))))
+
+  ;; A handle that cannot write refuses an append without a file. A write that fails poisons it, so the next append is refused.
+  (def- fail-append ((st int) (dir i64) (p int)) -> i64 !ffi
+    (with-blocks ((h own (k/edition-handle st dir (abi-const "ADM_DUR_MODE_NORMAL"))))
+      (hset! writable h 0)
+      (let ((rc (steps
+                  (expect (783 (abi-is durability-degraded (append-log h 3 1 p 1)))
+                          (784 (= (k/size-at dir "log-3.adml") -1) (fx< (hget active_log_fd h) 0)))
+                  (let ((got (progn (hset! writable h 1) (k/arm! st (abi-const "ADM_FAULT_FILE_WRITE") "" (abi-const "ENOSPC") nil)
+                                    (append-log h 3 1 p 1))))
+                    (k/reset-faults st)
+                    (expect (785 (abi-is quota-full got) (not (= (k/ledger-of h 3) 0)) (= (lget end_offset (k/ledger-of h 3)) 0))
+                            (786 (abi-is poisoned (append-log h 3 2 p 1)) (fx= (hget poisoned h) 1)))))))
+        (k/handle-close h)
+        rc)))
+
+  ;; A failing flush of another log poisons the handle but neither leaks a descriptor, closes one twice, nor unpins the active log.
+  (def- fail-flush ((st int) (dir i64) (p int) (lsn int) (open i64)) -> i64 !ffi
+    (with-blocks ((h own (k/edition-handle st dir (abi-const "ADM_DUR_MODE_NORMAL"))))
+      (tf/write-cstr-at h (abi-off "AdmStoreHandle" "enc_name") "w14wf") (tf/write-cstr-at h (abi-off "AdmStoreHandle" "ed_id") (k/zero-id))
+      (let ((rc (steps
+                  (expect (787 (abi-is ok (append-log h 4 3 p 1))))
+                  (let* ((pin (hget active_log_fd h)) (count (k/nfds)) (bad (hook bad-closes))
+                         (_a (k/arm! st (abi-const "ADM_FAULT_FILE_FLUSH") "" 0 nil)) (got (flush-log h 3 lsn)))
+                    (k/reset-faults st)
+                    (expect (788 (abi-is persist-failed got) (= (k/u64-at lsn 0) 99) (fx= (hget poisoned h) 1))
+                            (789 (fx= count (fx+ open 2)) (fx= (k/nfds) count) (= (hook bad-closes) bad))
+                            (790 (fx= (hget active_log_fd h) pin) (k/open? pin)))))))
+        (k/handle-close h)
+        (steps rc (expect (791 (fx= (k/nfds) open)))))))
+
+  (def- run-io ((st int) (tree str)) -> i64 !ffi
+    (let ((dir (k/make-dir tree "w14s")))
+      (if (fx< dir 0) 760
+        (with-blocks ((h own (k/edition-handle st dir (abi-const "ADM_DUR_MODE_NORMAL"))) (p own (k/fresh-bytes "data")) (lsn 8) (kept own (lsn-block)))
+          (let* ((first (steps (rotate-logs h p lsn) (map-segments h))) (_c (k/handle-close h)) (open (k/nfds))
+                 (rc (steps first
+                            (expect (780 (fx>= open 0) (k/mkdir-at dir "not-regular"))
+                                    (781 (abi-is corrupt (k/open-reg dir "not-regular" '(rdonly) 7 0 0))) (782 (fx= (k/nfds) open)))
+                            (fail-append st dir p)
+                            (fail-flush st dir p kept open))))
+            (k/close-fd dir)
+            rc)))))
+
+  ;; ---- S7 selection ----
+
+  ;; Opens name nm while the identity of its edition is intact (0), fails to be read once (1) or changes (2). The change is refused
+  ;; and releases everything, and a failed read only drops what was cached.
+  (def- open-case ((st int) (nm str) (id str) (fault i64) (open i64)) -> i64 !ffi
+    (with-blocks ((h (abi-size "AdmStoreHandle")) (opts own (k/zeros (abi-size "AdmStoreOpenOpts"))))
+      (hook! pick-stats 0) (hook! pick-fault fault)
+      (let ((got (core-open-edition st nm opts h)))
+        (hook! pick-fault 0)
+        (steps
+          (if (fx= fault 2)
+            (expect (803 (abi-is persist-failed got) (fx= (hget ed_fd h) -1) (fx= (hget lock_held h) 0)))
+            (let ((rc (expect (804 (abi-is ok got) (fx= (hget had_garbage_eds h) 1) (fx= (hget ed_stat_valid h) 1) (= (hget ed_ino h) (hook pick-ino)))
+                              (805 (k/text-is (+ h (abi-off "AdmStoreHandle" "ed_id")) 17 id) (fx= (hget writable h) 1) (fx>= (hget m0_fd h) 0)
+                                   (= (hget selected_manifest_gen h) 1))
+                              (806 (or (fx= fault 0) (and (>= (hook pick-stats) 2) (= (hget cached_m0 h) 0) (fx= (hget cached_eng_valid h) 0))))
+                              (807 (or (fx= fault 1) (not (= (hget cached_m0 h) 0)))))))
+              (if (abi-is ok got) (k/handle-close h) nil)
+              rc))
+          (expect (808 (fx>= open 0) (fx= (k/nfds) open) (fx= (ffi-read-u8 st (tf/host-pick (abi-off "AdmStore" "slot_scratch_in_use"))) 0)))))))
+
+  (def- run-open ((st int)) -> i64 !ffi
+    (let ((nm "w14wp") (open (k/nfds)))
+      (tf/set-class! st (abi-const "ADM_DUR_CLASS_TERM"))
+      (with-blocks ((new 17))
+        (steps
+          (expect (800 (abi-is ok (k/create-edition st nm new)) (not (equal (k/encode-name nm) ""))))
+          (let* ((id (k/text new 17)) (fd (k/open-dir (k/edition-path st nm id ""))) (m (k/stat-fd fd))
+                 (made (and (fx>= fd 0) (k/found? m) (k/unlink-at fd "manifest.0") (put-manifest fd 0 1 1))))
+            (steps
+              (expect (801 made))
+              (progn (hook! pick-ino (k/meta-ino m)) (expect (802 (k/close-fd fd) (k/mk (k/edition-path st nm (k/zero-id) "")))))
+              (open-case st nm id 0 open) (open-case st nm id 1 open) (open-case st nm id 2 open)))
+          (k/reset-faults st)))))
+
+  ;; ---- Failing descriptors ----
+
+  ;; The ancestry check of an import parent fails closed when any of its four stats fails, in round 1 with failing closes too. The
+  ;; parent stays open and nothing leaks.
+  (def- fail-ancestry ((h int) (parent i64) (round i64) (i i64) (open i64)) -> i64 !ffi
+    (if (fx> i 4) 0
+      (progn
+        (hook! fail-close (if (and (fx= round 1) (fx> i 2)) 1 0)) (hook! fail-stat i)
+        (steps (expect (812 (abi-is bad-arg (core-parent-outside h parent)))
+                       (813 (= (hook fail-stat) 0) (= (hook fail-close) 0) (k/open? parent) (fx= (k/nfds) open)))
+               (fail-ancestry h parent round (fx+ i 1) open)))))
+
+  ;; A bounded read of 64 bytes is unreadable when any of its three reads fails.
+  (def- fail-bounded ((st int) (dir i64) (round i64) (i i64) (open i64) (buf int) (got int)) -> i64 !ffi
+    (if (fx> i 3) 0
+      (progn
+        (hook! fail-close round) (hook! fail-read i)
+        (steps (expect (814 (fx= (k/read-bounded st dir "seg-2-0.adms" buf 64 got) (abi-const "READ_UNREADABLE")) (= (k/u64-at got 0) 0))
+                       (815 (= (hook fail-read) 0) (= (hook fail-close) 0) (fx= (k/nfds) open)))
+               (fail-bounded st dir round (fx+ i 1) open buf got)))))
+
+  ;; Both, a small read whose second read fails, and the free space of the edition's or, after one more failure, of the root's file
+  ;; system, which is unknown when that fails too. No descriptor is closed twice.
+  (def- fail-round ((st int) (h int) (dir i64) (parent i64) (round i64) (open i64) (bad int)) -> i64 !ffi
+    (with-blocks ((buf 64) (got 8) (size 8))
+      (steps
+        (fail-ancestry h parent round 1 open)
+        (fail-bounded st dir round 1 open buf got)
+        (progn (hook! fail-close round) (hook! fail-read 2)
+               (expect (816 (abi-is io (k/read-small h "seg-2-0.adms" 64 buf 64 size got)) (= (k/u64-at got 0) 0) (= (k/u64-at size 0) 64)
+                            (= (hook fail-read) 0) (= (hook fail-close) 0) (fx= (k/nfds) open))))
+        (let ((space (progn (hook! space-calls 0) (hook! space-fail (fx+ round 1)) (core-free-space h))))
+          (hook! space-fail 0)
+          (expect (817 (= space (if (fx= round 0) 3584 0)) (= (hook space-calls) 2)) (818 (k/open? dir) (fx= (k/nfds) open) (= (hook bad-closes) bad)))))))
+
+  (def- run-failing ((st int) (tree str)) -> i64 !ffi
+    (let ((dir (k/make-dir tree "walk-ed")) (parent (k/make-dir tree "walk-out")))
+      (if (not (and (fx>= dir 0) (fx>= parent 0) (k/mkdir-at dir "vec_staging") (k/put-at dir "seg-2-0.adms" (tf/repeat-byte 0 64)))) 810
+        (with-blocks ((h own (k/new-handle st)))
+          (hset! ed_fd h dir)
+          (let ((bad (hook bad-closes)) (open (k/nfds)))
+            (steps
+              (expect (811 (fx>= open 0)))
+              (fail-round st h dir parent 0 open bad)
+              (fail-round st h dir parent 1 open bad)
+              (let ((stage (k/open-at dir "vec_staging" '(rdonly directory nofollow))))
+                (hset! ed_stat_valid h 1) ; the cached identity is another one, so only the staging check can refuse
+                (expect (819 (fx>= stage 0) (abi-is bad-arg (core-parent-outside h stage)))
+                        (820 (k/close-fd stage) (k/close-fd parent) (k/close-fd dir) (fx= (k/nfds) (fx- open 2)) (= (hook bad-closes) bad))))))))))
+
+  ;; Every part of this file in order over an initialized store and its tree.
+  (def run-all ((st int) (tree str)) -> i64 (!io !ffi)
+    (steps (run-plan tree) (run-pick st) (run-log st tree) (run-near tree) (run-read tree) (run-delete st tree) (run-premap st)
+           (run-recovery st tree) (run-io st tree) (run-open st) (run-failing st tree))))
