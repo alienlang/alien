@@ -1,7 +1,4 @@
-/* ext/touch/core/am_layout_v2.h -- C11 host API of the O(log N) Fenwick variable-height LazyList with scroll-anchor
- * stability. Flex-wrap and RTL mirroring live in Pure Alien lib/touch/layout_v2.aln. Freestanding: 0 malloc, 0 libc,
- * 0 static mutable globals, 0 AM_SLAB_WIDGET bytes. Callers own the Fenwick buffers. Typed Alien-S in
- * am_layout_leaf_s.als defines every function, so link its object. */
+/* Narrow C ABI for the native and Wasm hosts. Link am_layout_leaf_s.als; it documents the contracts. */
 #ifndef ALIEN_TOUCH_AM_LAYOUT_V2_H
 #define ALIEN_TOUCH_AM_LAYOUT_V2_H
 
@@ -48,52 +45,24 @@ _Static_assert(AM_LAZY_ITEM_H_MIN == 16 && AM_LAZY_ITEM_H_MAX == 65536 && AM_LAZ
 #endif
 
 #ifndef AM_LAYOUT_PINS /* The leaf's header has its own prototypes, with whole registers. */
-/* Clamps a row height to [AM_LAZY_ITEM_H_MIN, AM_LAZY_ITEM_H_MAX]. */
-int32_t am_varlist_clamp_height(int32_t h);
-
-/* Initializes AmVarList in O(N) over caller-owned heights[cap] and bit[cap + 1]. Heights are clamped to
- * [AM_LAZY_ITEM_H_MIN, AM_LAZY_ITEM_H_MAX]. If init_heights is NULL, every item starts at default_h_q4. */
-int am_varlist_init(AmVarList *vl, int32_t *heights_buf, int64_t *bit_buf, uint32_t cap, uint32_t count,
-                    const int32_t *init_heights, int32_t default_h_q4);
-
-/* Updates item idx height in O(log N). Returns AM_OK and writes signed delta to *out_delta if non-NULL. */
-int am_varlist_set_height(AmVarList *vl, uint32_t idx, int32_t new_h_q4, int64_t *out_delta);
-
-/* Prefix sum of heights[0..k) in O(log N). Clamps k to vl->count. */
-int64_t am_varlist_prefix(const AmVarList *vl, uint32_t k);
-
-/* Total content height in O(log N). */
-int64_t am_varlist_total_height(const AmVarList *vl);
-
-/* Fenwick binary-lifting lower bound in O(log N): largest idx in [0, count]
- * such that prefix(idx) <= y_q4 (returns 0 if y_q4 <= 0, count if y_q4 >= total). */
-uint32_t am_varlist_find_offset(const AmVarList *vl, int64_t y_q4);
-
-/* Computes the row window [first_idx, end_idx): every row intersecting the viewport is kept, and the
- * overscan spends only the row budget those rows leave under AM_MAX_LAZY_ROWS, top first (as
- * am_lazy_compute_window). Returns AM_ERR_VIEWPORT_ROWS, with an empty window, when the visible rows
- * alone exceed AM_MAX_LAZY_ROWS. */
-int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
-                      uint32_t overscan, AmVarListWindow *out);
-
 #define AM_VARLIST_MAX_ITEMS       65536U
 #define AM_VARLIST_COORD_MAX       (INT64_C(1) << 46)
 #define AM_PRIM_MAX_EXTENT_Q4      INT64_C(1000000000)
 
-/* Scroll-anchor preservation: keeps anchor item at identical screen offset (anchor_new_y - new_scroll == anchor_old_y -
- * old_scroll) clamped to [0, max_scroll]. Exact for magnitudes <= 2^61; any int64 input lands in [0, max_scroll]. */
+int32_t am_varlist_clamp_height(int32_t h);
+int am_varlist_init(AmVarList *vl, int32_t *heights_buf, int64_t *bit_buf, uint32_t cap, uint32_t count,
+                    const int32_t *init_heights, int32_t default_h_q4);
+int am_varlist_set_height(AmVarList *vl, uint32_t idx, int32_t new_h_q4, int64_t *out_delta);
+int64_t am_varlist_prefix(const AmVarList *vl, uint32_t k);
+int64_t am_varlist_total_height(const AmVarList *vl);
+uint32_t am_varlist_find_offset(const AmVarList *vl, int64_t y_q4);
+int am_varlist_window(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
+                      uint32_t overscan, AmVarListWindow *out);
 int64_t am_varlist_anchor_scroll(int64_t old_scroll_q4, int64_t anchor_old_y_q4, int64_t anchor_new_y_q4,
                                  int64_t total_h_q4, int64_t viewport_h_q4);
-
-/* Validate-before-mutate anchored height update (docs/designs/touch/touch-varlist-prim-design.md section 2.1).
- * anchor_idx == vl->count is the bottom-of-list / append anchor. Either output may be NULL; two non-NULL outputs must
- * not alias each other. On error, neither vl nor any non-NULL output pointer is modified. */
 int am_varlist_set_height_anchored(AmVarList *vl, uint32_t idx, int32_t new_h_q4, uint32_t anchor_idx,
                                    int64_t old_scroll_q4, int64_t viewport_h_q4, int64_t *out_delta,
                                    int64_t *out_new_scroll);
-
-/* Envelope-checked window query: validates viewport_h_q4 in (0, AM_VARLIST_COORD_MAX] and
- * scroll_y_q4 in [-AM_VARLIST_COORD_MAX, AM_VARLIST_COORD_MAX]; zeroes *out on any error. */
 int am_varlist_window_checked(const AmVarList *vl, int64_t scroll_y_q4, int64_t viewport_h_q4,
                               uint32_t overscan, AmVarListWindow *out);
 #endif
@@ -199,14 +168,6 @@ _Static_assert(sizeof(AmTNode) == 144 && L(key, 0) && U(parent, 12) && U(first_c
 #undef L
 #undef I
 #undef U
-#define I(f, o) AT(AmLayoutStyle, int32_t, f, o)
-#define B(f, o) AT(AmLayoutStyle, uint8_t, f, o)
-_Static_assert(sizeof(AmLayoutStyle) == 60 && I(w_q4, 0) && I(h_q4, 4) && I(min_w_q4, 8) && I(max_w_q4, 12) &&
-               I(min_h_q4, 16) && I(max_h_q4, 20) && I(pad_top_q4, 24) && I(pad_right_q4, 28) && I(pad_bot_q4, 32) &&
-               I(pad_left_q4, 36) && I(gap_q4, 40) && I(flex_grow, 44) && I(flex_shrink, 48) && I(flex_basis_q4, 52) &&
-               B(align_items, 56) && B(justify, 57) && B(align_self, 58) && B(layout_flags, 59), "AmLayoutStyle");
-#undef B
-#undef I
 #define U(T, f, o) AT(T, uint32_t, f, o)
 #define H(T, f, o) AT(T, uint16_t, f, o)
 #define I(T, f, o) AT(T, int32_t, f, o)
@@ -217,10 +178,8 @@ _Static_assert(sizeof(AmTreeHdr) == 64 && U(AmTreeHdr, magic, 0) && U(AmTreeHdr,
                I(AmTreeHdr, vp_safe_top, 44) && I(AmTreeHdr, vp_safe_bot, 48) && I(AmTreeHdr, display_scale, 52) &&
                U(AmTreeHdr, env_off, 56) && AM_TREE_MAGIC == 0x53544D41U, "AmTreeHdr");
 _Static_assert(sizeof(AmTProp) == 16 && H(AmTProp, prop_id, 0) && B(AmTProp, is_str, 2) && I(AmTProp, i32, 4) &&
-               U(AmTProp, str_off, 8) && U(AmTProp, str_len, 12) && sizeof(AmPropEntry) == 16 && H(AmPropEntry, prop_id, 0) &&
-               B(AmPropEntry, is_str, 2) && I(AmPropEntry, i32_val, 4) && AT(AmPropEntry, AmVal, str_val, 8) &&
-               sizeof(AmTBind) == 8 && sizeof(AmBindEntry) == 8 && B(AmTBind, ev_kind, 0) && B(AmBindEntry, ev_kind, 0) &&
-               U(AmTBind, handler_id, 4) && U(AmBindEntry, handler_id, 4), "properties and bindings");
+               U(AmTProp, str_off, 8) && U(AmTProp, str_len, 12) && sizeof(AmTBind) == 8 && B(AmTBind, ev_kind, 0) &&
+               U(AmTBind, handler_id, 4), "tree properties and bindings");
 _Static_assert(sizeof(AmTPresent) == 16 && U(AmTPresent, screen_id, 0) && U(AmTPresent, root, 4) && B(AmTPresent, pres_kind, 8) &&
                H(AmTPresent, title_len, 10) && U(AmTPresent, title_off, 12) && sizeof(AmWave3EnvBlock) == 16 &&
                I(AmWave3EnvBlock, safe_left, 0) && I(AmWave3EnvBlock, safe_right, 4) && I(AmWave3EnvBlock, keyboard_bot, 8),
@@ -238,24 +197,15 @@ _Static_assert(sizeof(AmAppStats) == 32 && U(AmAppStats, tree_bytes_copied, 4) &
 #undef U
 #undef AT
 
-/* The limits, codes and property ids that the leaf repeats. */
-_Static_assert(AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_FUEL == -5 && AM_ERR_OOM == -7 && AM_ERR_FRAME_LIMIT == -8 &&
-               AM_ERR_VIEWPORT_ROWS == -11 && AM_ERR_NO_ROW_RENDERER == -12 && AM_ERR_DUP_KEY == -13 &&
-               AM_ERR_MEASURE_LIMIT == -14 && AM_OK == 0 && AM_STATUS_MEASURE_PENDING == 1 && AM_TURN_MEASURE == 1 &&
+/* build_wasm.aln also runs AM_VM_PINS, which covers styles, node entries, property ids, tags and view kinds. */
+_Static_assert(AM_ERR_FRAME_LIMIT == -8 && AM_ERR_NO_ROW_RENDERER == -12 && AM_ERR_DUP_KEY == -13 &&
+               AM_ERR_MEASURE_LIMIT == -14 && AM_STATUS_MEASURE_PENDING == 1 && AM_TURN_MEASURE == 1 &&
                AM_MAX_TREE_DEPTH == 256U && AM_MAX_MEASURE_BATCH == 512U && AM_MAX_MEASURE_FRAME == 4096U &&
-               AM_MAX_PRESENT_DEPTH == 8U && AM_STR_MAX_BYTES == 65535U && AM_NATIVE_KIND_MAX_BYTES == 64U &&
-               AM_NATIVE_CONFIG_AGG_WIDGET == 8192U && AM_NATIVE_CONFIG_AGG_LARGE == 65536U && AM_AMMQ_HDR_SIZE == 24U &&
-               AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_SHEET_TOP_MARGIN_Q4 == 864 && AM_TOGGLE_W_Q4 == 816 &&
-               AM_TOGGLE_H_Q4 == 496 && AM_TN_GEN_BUMP == 2U && AM_TN_NEW_JUMP == 4U && AM_TN_ROW == 8U &&
-               AM_TN_HAS_STAGED == 16U && AM_PROFILE_WAVE3_V1 == 1 && AM_PROFILE_UI_V1 == 2 && AM_PRES_NAV == 1 &&
-               AM_PRES_SHEET == 2 && AM_PRES_ALERT == 3, "limits and codes");
-_Static_assert(AM_PROP_FG_RGBA == 2 && AM_PROP_FONT_SIZE_Q4 == 3 && AM_PROP_FONT_WEIGHT == 4 && AM_PROP_OPACITY_Q8 == 8 &&
-               AM_PROP_ENABLED == 11 && AM_PROP_TEXT_REV == 13 && AM_PROP_MAX_LINES == 14 && AM_PROP_FIELD_ID == 16 &&
-               AM_PROP_SCROLL_CONTENT_H == 17 && AM_PROP_NAV_TRANSITION == 21 && AM_PROP_SCALE_Q8 == 23 && AM_PROP_TEXT == 100 &&
-               AM_PROP_PLACEHOLDER == 101 && AM_PROP_NATIVE_KIND == 108 && AM_PROP_NATIVE_CONFIG == 109 &&
-               AM_TAG_STR == 2 && AM_TAG_VEC == 3 && AM_TAG_VNODE == 5 && AM_NIL == 1 && AM_VIEW_TEXT == 4 &&
-               AM_VIEW_BUTTON == 5 && AM_VIEW_TEXT_FIELD == 6 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 &&
-               AM_VIEW_TOGGLE == 10 && AM_VIEW_NATIVE == 12, "property ids, tags and view kinds");
+               AM_MAX_PRESENT_DEPTH == 8U && AM_NATIVE_CONFIG_AGG_WIDGET == 8192U && AM_NATIVE_CONFIG_AGG_LARGE == 65536U &&
+               AM_AMMQ_HDR_SIZE == 24U && AM_ROLLOVER_LIMIT == 0xFFFFFF00U && AM_SHEET_TOP_MARGIN_Q4 == 864 &&
+               AM_TOGGLE_W_Q4 == 816 && AM_TOGGLE_H_Q4 == 496 && AM_TN_GEN_BUMP == 2U && AM_TN_NEW_JUMP == 4U &&
+               AM_TN_ROW == 8U && AM_TN_HAS_STAGED == 16U && AM_PRES_NAV == 1 && AM_PRES_SHEET == 2 && AM_PRES_ALERT == 3,
+               "layout limits and codes");
 #endif /* AM_LAYOUT_PINS */
 
 #endif /* ALIEN_TOUCH_AM_LAYOUT_V2_H */

@@ -8,8 +8,8 @@
 ;;; A pass that misses a measurement still asks for all of its texts, and then waits for the reply.
 
 ;; The app and what it holds, field by field as am_runtime.h, am_arena.h and am_aot_rt.h declare them, on both pointer
-;; widths. am_layout_v2.h compares every size, offset and width with the C structs: test_layout_leaf_s.aln compiles it for
-;; x86-64, AArch64 and Wasm32, and build_wasm.aln for each Wasm module. Arrays of other structs are arrays of words here.
+;; widths. test_layout_leaf_s.aln checks the emitted records against the host on x86-64, AArch64 and Wasm32;
+;; build_wasm.aln also checks the Wasm32 host before linking. Arrays of other structs are arrays of words here.
 (struct-layout Word (bits usize))
 (struct-layout AmArena (base usize) (cap usize) (used usize) (arena_id u8))
 (struct-layout AmSlabConfig (frame_arena_bytes u32) (state_nursery_bytes u32) (old_gen_bytes u32) (layout_scratch_bytes u32)
@@ -859,7 +859,10 @@
 ;; own by id: TEXT_REV 1 (13) and, without another one, an empty TEXT (100) to a text field, and SCROLL_CONTENT_H (17) to a
 ;; scroll view. A view
 ;; that am_rt_mk_vnode never saw must still have at most 64 properties, and only a native one has a kind (108), 1 to 64
-;; bytes of a-z, 0-9, dot, dash and underscore, and a configuration (109).
+;; bytes of a-z, 0-9, dot, dash and underscore, and a configuration (109). The native config budget is 8 KiB on
+;; slabs below 1 MiB, 64 KiB otherwise. The first pass selects non-default properties and derives the node geometry
+;; and scratch style. The second writes the tree payload, records measured text inputs (last property of each id),
+;; and only measures the placeholder for an empty text field.
 (def- fill ((slab (slice u8 mut)) (job (ptr i64 mut)) (work (ptr i64 mut)) (i i64) (r i64)) -> i64
   (if (or (< (len slab) (sizeof AmApp)) (< r 0) (> r (- (len slab) 48))) (return -1))
   (slice-sub rec slab r 48)
@@ -886,7 +889,6 @@
       (if (and (= (sizeof Word) 8)
                (or (and (!= p end) (or (u> (- p base) (len slab)) (u> (- end base) (len slab))))
                    (and (!= binds 0) (u> (- (field-get AmVNodeObj binds vn 0) base) (- (len slab) binds))))) (return -1))
-      ;; Key and parent, kind and depth, field id, a list's id, total, height and overscan, and a jump.
       (put-u64! nd 0 (load-u64 vn 16))
       (put-u32! nd 12 (bit-and up 0xffffffff))
       (put-u32! nd 32 (bit-and (bit-or kind (shl (+ depth 1) 16)) 0xffffffff))
@@ -897,7 +899,6 @@
           (put-u32! nd 76 (load-u32 vn 40))))
       (put-u64! nd 128 (load-u64 vn 48))
       (put-u32! nd 136 (load-u32 vn 56))
-      ;; The style, and the default weight 400 and size 224.
       (put-u32! rec 0 (bit-and (+ v 64) 0xffffffff))
       (put-u32! rec 36 kind)
       (put-u64! rec 40 0xe001900000)
@@ -933,7 +934,6 @@
                     (progn
                       (if (!= kind 12) (return -1))
                       (if (and (= id 108) (> n 64)) (return -1))
-                      ;; All native configurations (109) of a tree share 8 KiB in a slab below 1 MiB, else 64 KiB.
                       (if (= id 109)
                         (progn
                           (ptr-put-i64! job 10 (+ (ptr-load-i64 job 10) n))
@@ -980,7 +980,6 @@
           (if (or (= (sizeof Word) 4) (> id 63) (!= (bit-and (shr 0x24018 (bit-and id 63)) 1) 0))
             (progn
               (if (and (= (load-u32 slab (+ r 12)) 0) (= id 17)) (put-u32! rec 12 (bit-and (- to tree) 0xffffffff)))
-              ;; The properties that a text measures: each the last of its id, before the first id above PLACEHOLDER.
               (if (> id 101) (set! more 0))
               (if (!= more 0)
                 (cond ((= id 3) (put-u32! rec 44 (shr a 32)))
@@ -1002,7 +1001,6 @@
       (if (u> (- kind 4) 2)
         (if (= (sizeof Word) 8) (put-u64! rec 24 (bit-or kids (shl count 32))))
         (progn
-          ;; Only an empty text field measures its placeholder. A key holds the low half of a length, like the AMMQ.
           (if (and (= text 0) (= kind 6)) (set! text hint))
           (put-u32! rec 24 (bit-and text 0xffffffff))
           (put-u16! rec 30 (bit-and (shr text 32) 65535))
@@ -1498,12 +1496,11 @@
                                                    (shl n 32)))))
     (return out)))
 
-;; Variable-height lists: the C API of am_layout_v2.h. A C int32_t, uint32_t, int or size_t crosses as usize or isize,
-;; which is one register on every target and i32 on Wasm32. The upper half of a narrow argument's register is
-;; undefined on 64-bit targets, so each entry masks or sign-extends what it reads. A caller owns n heights, clamped to
-;; [16, 65536], and the Fenwick tree `bit` of n + 1 words: word 0 is zero and word i sums the (i & -i) heights ending
-;; at item i - 1. Positive heights keep prefix sums strictly increasing.
-(struct-layout AmVarList (heights c-ptr) (bit c-ptr) (cap u32) (count u32))
+;; Variable-height lists expose a freestanding, allocation-free ABI. The narrow C ABI supplies int32_t, uint32_t,
+;; int or size_t in one register (i32 on Wasm32); each entry masks or sign-extends narrow inputs before use.
+;; The caller owns cap heights (active heights are in [16, 65536]) and a Fenwick tree of cap + 1 words: word 0
+;; is zero and word i sums the (i & -i) heights ending at item i - 1. Positive heights make prefix sums increasing.
+(struct-layout AmVarList (heights (ptr i32 mut)) (bit (ptr i64 mut)) (cap u32) (count u32))
 (struct-layout AmVarListWindow (first_idx u32) (end_idx u32) (window_origin_y_q4 i64) (content_h_q4 i64) (max_scroll_q4 i64)
   (clamped_scroll_q4 i64))
 
@@ -1590,11 +1587,11 @@
               (u> vh 0x400000000000) (u> dist 0x400000000000)) (return 0))
       (return (+ (shr size 32) 1)))))
 
+;; Clamp a row height to [AM_LAZY_ITEM_H_MIN, AM_LAZY_ITEM_H_MAX].
 (def am_varlist_clamp_height ((h usize)) -> isize (return (call-leaf clamp-row h)))
 
-;; Clamp each height and store its tree word, which adds the finished words below it: i - 1, i - 2, i - 4 and so on for
-;; each power of two under i's lowest set bit. That averages one per item. The unsigned loop bound proves the
-;; indexed accesses, and indices keep the width the checks already established.
+;; Initialize the Fenwick tree in O(N), using the default height when init is null. Each clamped row's tree word
+;; adds the finished words below it: i - 1, i - 2, i - 4, etc., averaging one per item.
 (def am_varlist_init ((vl (ptr u64 mut)) (heights (ptr u32 mut)) (bit (ptr i64 mut)) (cap usize) (count usize)
                       (init (ptr u32)) (default_h usize)) -> isize
   (if (ptr-null? vl) (return -1))
@@ -1618,6 +1615,7 @@
         (ptr-put-i64! bit (bit-and i 0x1ffffff) w))))
   (return 0))
 
+;; Update one row in O(log N) and report its signed change if out_delta is non-null.
 (def am_varlist_set_height ((vl (ptr u64)) (idx usize) (h usize) (out_delta (ptr i64 mut))) -> isize
   (if (ptr-null? vl) (return -1))
   (let ((n i64 (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32)) (i i64 (bit-and idx 0xffffffff)))
@@ -1626,30 +1624,35 @@
       (if (not (ptr-null? out_delta)) (ptr-put-i64! out_delta 0 d))))
   (return 0))
 
+;; Sum heights[0..k) in O(log N), clamping k to the active count.
 (def am_varlist_prefix ((vl (ptr u64)) (k usize)) -> i64
   (if (ptr-null? vl) (return 0))
   (let ((n i64 (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32)) (i i64 (bit-and k 0xffffffff)))
     (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
       (return (call-leaf bit-seek bit (if (< i n) i n) -1)))))
 
+;; Sum the entire list in O(log N).
 (def am_varlist_total_height ((vl (ptr u64))) -> i64 (return (call-leaf am_varlist_prefix vl 0xffffffff)))
 
+;; Find the largest index with prefix <= y in O(log N); nonpositive y maps to zero.
 (def am_varlist_find_offset ((vl (ptr u64)) (y i64)) -> usize
   (if (or (ptr-null? vl) (<= y 0)) (return 0))
   (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
     (return (call-leaf bit-seek bit (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32) y))))
 
+;; Preserve the anchor's screen offset exactly for magnitudes <= 2^61, subject to the scroll clamp.
 (def am_varlist_anchor_scroll ((scroll i64) (from i64) (to i64) (total i64) (viewport i64)) -> i64
   (return (call-leaf anchor-scroll scroll (- to from) total viewport)))
 
+;; Keep every visible row and budget overscan from the rows left. Return -11 with an empty window if visible rows alone exceed the budget.
 (def am_varlist_window ((vl (ptr u64)) (y i64) (vh i64) (over usize) (out (ptr i64 mut))) -> isize
   (if (or (ptr-null? vl) (ptr-null? out)) (return -1))
   (let-mv ((heights (ptr u32 mut)) (bit (ptr i64 mut))) (call-leaf list-arrays vl)
     (return (call-leaf fill-window bit (shr (ptr-load-u64 vl (/ (offsetof AmVarList cap) 8)) 32) y vh
                        (bit-and over 0xffffffff) out))))
 
-;; Validate every argument before the first store. The anchor's prefix sum moves by the change if it covers item idx.
-;; Outputs may alias the tree, so the new scroll is read before either is written.
+;; Validate before any store. anchor == count anchors the bottom. The outputs are optional and cannot alias each
+;; other; they may alias the tree, so read the new scroll before writing either.
 (def am_varlist_set_height_anchored ((vl (ptr u64)) (idx usize) (h usize) (anchor usize) (y i64) (vh i64)
                                      (out_delta (ptr i64 mut)) (out_y (ptr i64 mut))) -> isize
   (let ((ok i64 (call-leaf varlist-ok vl vh y)))
@@ -1662,7 +1665,7 @@
         (if (not (ptr-null? out_y)) (ptr-put-i64! out_y 0 next)))))
   (return 0)))
 
-;; Zero the window on any error, including too many visible rows.
+;; Require 0 < vh <= AM_VARLIST_COORD_MAX and abs(y) <= AM_VARLIST_COORD_MAX. Zero the window on any error.
 (def am_varlist_window_checked ((vl (ptr u64)) (y i64) (vh i64) (over usize) (out (ptr i64 mut))) -> isize
   (if (ptr-null? out) (return -1))
   (let ((rc i64 -1) (ok i64 (if (> vh 0) (call-leaf varlist-ok vl vh (if (< y 0) (neg y) y)) 0)))

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/leaf_s/test_layout_v2_leaf_s.aln -- the C API of am_layout_v2.h, which am_layout_leaf_s.als defines:
+;;; Variable-height list exports and generated C declarations of am_layout_leaf_s.als:
 ;;; goldens and seeded parity against digests of the replaced C11 (-O2 and -Os, ASan+UBSan, Valgrind, AArch64 via QEMU,
 ;;; Wasm32 via Node), arguments with garbage above their width (varlist_cases/registers.aln), exact-exit leaf mutants
 ;;; and ABI pin mutants. The programs under pure_drivers/layout_* are Alien on every target.
@@ -13,6 +13,7 @@
 (import layout_cases.support :only (need-run subdir build-output))
 (import layout_cases.support :as ls)
 (import pure_drivers.harness :as h)
+(import varlist_cases.compat :as compat)
 
 ;; Driver sources shared by the target legs.
 (def- drivers () -> str "tests/touch/leaf_s/pure_drivers/")
@@ -53,7 +54,7 @@
           #("(set! at (+ at ~(bit-and at (neg at))~))" 32 "1")
           #("      (ptr-put-u32! heights i (bit-and new 0x1ffff))\n" 11 "")
           #("(and ~(!= d 0)~ (u<= at n))" 38 "(<= -65536 d)" 33 "(> d 0)") #("(if (>~=~ i n) (return -7))" 8 "")
-          (vec (cat "~" (put-delta) "~))\n  (return 0))\n\n(def am_varlist_prefix") 35 "(ptr-put-i64! out_delta 0 d)")
+          (vec (cat "~" (put-delta) "~))\n  (return 0))") 35 "(ptr-put-i64! out_delta 0 d)")
           #("(if (< i n) i n)" 6 "i") #("(or (ptr-null? vl) (~<=~ y 0))" 25 "="))))
 
 ;; Scroll clamp and row-budget mutants.
@@ -125,7 +126,7 @@
     (print (cat "[PASS] layout_v2 leaf " opt ": garbage above every narrow argument is ignored"))
     drv))
 
-;; Canonical public C prototypes of all 10 am_varlist_* declarations in am_layout_v2.h.
+;; Keep the narrow compatibility prototypes pinned independently of the compiler's whole-register declarations.
 (def- varlist-c-abi () -> (list (tuple str str (list str)))
   (list (vec "am_varlist_clamp_height" "int32_t" '("int32_t"))
         (vec "am_varlist_init" "int"
@@ -223,31 +224,58 @@
         (error (cat label ": prototype drift for " (at w 0) "\n  want: " (str w) "\n  got:  " (str hit))))
       (check-proto-entries label got (cdr want)))))
 
-;; Parse and verify all 10 public declarations of am_layout_v2.h after real C11 preprocessing.
+;; Verify the independent narrow C compatibility surface after C11 preprocessing.
 (def- check-c-header-protos ((cc str)) -> bool (!io !exec)
-  (let* ((pp (need-run (list cc "-std=c11" "-E" "-P" "-Iext/touch/core" "ext/touch/core/am_layout_v2.h") 0))
-         (got (collect-varlist-protos (s/split-str pp ";") "am_layout_v2.h" nil)))
-    (check-proto-table "am_layout_v2.h" got (varlist-c-abi))
+  (let* ((label "layout_v2 compatibility header")
+         (got (collect-varlist-protos (s/split-str (compat/public-protos cc) ";") label nil)))
+    (check-proto-table label got (varlist-c-abi))
     (print "[PASS] layout_v2 C header prototypes: 10/10 exact (return, arity, width, signedness, const, ptr)")
     t))
 
-;; Parse and verify all 10 emitted prototypes inside an Alien-S --emit-header visibility block.
-(def- check-leaf-header-protos ((hdr-path str) (label str)) -> bool (!io !fs-ro)
+;; Verify the exact C field types and order emitted for the two host-visible layouts.
+(def- check-leaf-record ((txt str) (name str) (fields (list str))) -> bool
+  (let* ((starts (s/split-str txt (cat "typedef struct " name " {\n")))
+         (ends (if (= (len starts) 2) (s/split-str (cadr starts) (cat "} " name ";")) nil)))
+    (if (or (not (= (len ends) 2))
+            (not (equal (s/split-ws (car ends)) (s/split-ws (s/join-nonempty fields " ")))))
+      (error (cat "layout_v2 emitted record drift: " name)))
+    t))
+
+;; Compare the compiler's offsets and record sizes with the narrow ABI's layout on this pointer width.
+(def- check-leaf-offsets ((txt str) (record str) (pins (list (tuple str i64)))) -> bool
+  (or (null pins)
+      (let* ((pin (car pins)) (line (cat "\n#define " record "_" (at pin 0) " " (str (at pin 1)) "\n")))
+        (if (not (s/contains txt line)) (error (cat "layout_v2 emitted layout drift: " record "_" (at pin 0))))
+        (check-leaf-offsets txt record (cdr pins)))))
+
+;; Verify the emitted records and all 10 prototypes inside an Alien-S --emit-header visibility block.
+(def- check-leaf-header-protos ((hdr-path str) (label str) (target str)) -> bool (!io !fs-ro)
   (let* ((txt (read-file hdr-path))
          (a (string-find txt "#pragma GCC visibility push(hidden)" 0))
-         (b (string-find txt "#pragma GCC visibility pop" 0)))
+         (b (string-find txt "#pragma GCC visibility pop" 0))
+         (ptr-bytes (if (equal target "wasm32-none") 4 8))
+         (cap (* 2 ptr-bytes)))
     (if (or (< a 0) (< b a)) (error (cat label ": missing visibility block in " hdr-path)))
+    (check-leaf-record txt "amvarlist" '("int32_t *heights;" "int64_t *bit;" "uint32_t cap;" "uint32_t count;"))
+    (check-leaf-record txt "amvarlistwindow" '("uint32_t first_idx;" "uint32_t end_idx;" "int64_t window_origin_y_q4;"
+                                                 "int64_t content_h_q4;" "int64_t max_scroll_q4;" "int64_t clamped_scroll_q4;"))
+    (check-leaf-offsets txt "amvarlist"
+      (list (vec "SIZEOF" (+ cap 8)) (vec "OFF_heights" 0) (vec "OFF_bit" ptr-bytes)
+            (vec "OFF_cap" cap) (vec "OFF_count" (+ cap 4))))
+    (check-leaf-offsets txt "amvarlistwindow"
+      (list (vec "SIZEOF" 40) (vec "OFF_first_idx" 0) (vec "OFF_end_idx" 4) (vec "OFF_window_origin_y_q4" 8)
+            (vec "OFF_content_h_q4" 16) (vec "OFF_max_scroll_q4" 24) (vec "OFF_clamped_scroll_q4" 32)))
     (let ((got (collect-varlist-protos (s/split-str (sub txt a b) ";") label nil)))
       (check-proto-table label got (varlist-leaf-abi))
-      (print (cat "[PASS] " label ": 10/10 exact am_varlist_ prototypes"))
+      (print (cat "[PASS] " label ": 2 exact records and 10/10 exact am_varlist_ prototypes"))
       t)))
 
 ;; One optimization level natively: parity, sanitizer allocation tracking and Valgrind over Alien code.
 (def- native-opt ((od str) (cc str) (target str) (opt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((leaf (cat od "/leaf.o")) (hdr (cat od "/leaf.h")) (bin (cat od "/native")) (san (cat od "/san"))
          (vg (sh/which "valgrind")))
-    (h/leaf (ls/source) target opt leaf hdr nil)
-    (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " " opt))
+    (h/leaf (ls/source) target opt leaf hdr '("--emit-struct-defs"))
+    (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " " opt) target)
     (build-output (append (list cc) objs (list leaf)) bin)
     (build-output (append (list cc "-fsanitize=address,undefined" "-fno-sanitize-recover=all") objs (list leaf)) san)
     (registers cc target opt od)
@@ -277,49 +305,6 @@
                   (str (len (register-mutants))) " argument width")))
     skips))
 
-;; Spell repeated signedness and constant drifts once. Pin tuples are (old header, new header, added definitions).
-(def- signedness ((old str) (new str) (names (list str))) -> (list (tuple str str str))
-  (if (null names) nil (cons (vec (cat old (car names)) (cat new (car names)) "") (signedness old new (cdr names)))))
-
-;; Each entry in the flat name/value table changes one public constant after the header has been read.
-(def- constants ((undef bool) (xs (list str))) -> (list (tuple str str str))
-  (if (null xs) nil
-    (cons (vec "" "" (cat (if undef (cat "#undef " (car xs) "\n") "") "#define " (car xs) " " (cadr xs) "\n"))
-          (constants undef (cddr xs)))))
-
-;; Field and constant drifts. Each must break a static assertion in am_layout_v2.h.
-(def- pin-mutants () -> (list (tuple str str str))
-  (append (list (vec "int32_t *heights;" "uint32_t *heights;" "") (vec "int64_t *bit;" "uint64_t *bit;" "")
-                (vec "typedef struct {\n    int32_t *heights;" "typedef struct __attribute__((packed)) {\n    int32_t *heights;" ""))
-          (signedness "uint32_t " "int32_t " '("cap; " "count; " "first_idx;" "end_idx;"))
-          (signedness "int64_t  " "uint64_t " '("window_origin_y_q4;" "content_h_q4;" "max_scroll_q4;" "clamped_scroll_q4;"))
-          (list (vec "int64_t  content_h_q4;\n    int64_t  max_scroll_q4;" "int64_t max_scroll_q4;\n int64_t content_h_q4;" ""))
-          (constants t '("AM_LAZY_ITEM_H_MIN" "15" "AM_LAZY_ITEM_H_MAX" "65537" "AM_LAZY_OVERSCAN_MAX" "65U"
-                         "AM_MAX_LAZY_ROWS" "257U" "AM_MAX_LAZY_TOTAL" "16777217U"))
-          (constants nil '("AM_ERR_INVALID" "(-2)" "AM_ERR_OOM" "(-8)" "AM_ERR_VIEWPORT_ROWS" "(-12)" "AM_OK" "1"))))
-
-;; Exact same compile command on the unchanged header must exit 0, so a broken header cannot satisfy the 21 drifts.
-(def- run-pin-control ((cc str) (dir str)) -> bool (!io !exec !fs !fs-ro)
-  (let* ((d (subdir dir "pin-control")) (c (cat d "/pin.c")))
-    (write-file (cat d "/am_layout_v2.h") (read-file "ext/touch/core/am_layout_v2.h"))
-    (write-file c "#include \"am_runtime.h\"\n#include \"am_layout_v2.h\"\n")
-    (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
-      (if (not (= (at r 0) 0))
-        (error (cat "ABI pin control failed on unchanged am_layout_v2.h:\n" (at r 2)))))
-    t))
-
-;; Include a private copy of the header with one drift; only a static assertion may reject it.
-(def- run-pins ((cases (list (tuple str str str))) (cc str) (dir str) (done i64)) -> i64 (!io !exec !fs !fs-ro)
-  (if (null cases) done
-    (let* ((m (car cases)) (d (subdir dir (cat "pin-" (str done)))) (hdr (read-file "ext/touch/core/am_layout_v2.h"))
-           (drift (at m 0)) (c (cat d "/pin.c")))
-      (write-file (cat d "/am_layout_v2.h") (if (equal drift "") hdr (h/mutate hdr drift (at m 1))))
-      (write-file c (cat "#include \"am_runtime.h\"\n" (at m 2) "#include \"am_layout_v2.h\"\n"))
-      (let ((r (sh/exec-cmd (list cc "-std=c11" "-w" "-Iext/touch/core" "-fsyntax-only" c) "")))
-        (if (or (= (at r 0) 0) (not (s/contains (at r 2) "static assertion failed")))
-          (error (cat "ABI drift was not pinned: " (at m 0) (at m 2) "\n" (at r 2)))))
-      (run-pins (cdr cases) cc dir (+ done 1)))))
-
 ;; The calls that the Wasm32 driver leaves to JavaScript, in layout_host order; w marks a BigInt word. That import must
 ;; be the only one, so the leaf needs nothing from a host.
 (def- wasm-js () -> str
@@ -346,8 +331,8 @@
          (label (if wasm "Wasm32 via Node" "AArch64 via QEMU")) (target (h/cross-target wasm)))
     (if (not (and runner ld)) (skip (cat "leaf " label ": runner or " ld-name " not found"))
       (let* ((od (subdir dir target)) (hdr (cat od "/leaf.h"))
-             (leaf (h/leaf (ls/source) target "-Os" (cat od "/leaf.o") hdr nil)))
-        (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " -Os"))
+             (leaf (h/leaf (ls/source) target "-Os" (cat od "/leaf.o") hdr '("--emit-struct-defs"))))
+        (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " -Os") target)
         (h/cross-run od ld runner (list leaf (probe od target) (h/driver "layout_entry" target (cat od "/driver.o") "ffi,io"))
           (if wasm (wasm-js) "")
           (if wasm (cons "--fatal-warnings" (cons "--allow-undefined"
@@ -367,10 +352,7 @@
          (skips (if (null cc) (skip "leaf suite: clang not found")
                   (sh/with-temp-dir "touch-layout-v2-leaf"
                     (lambda (dir) -> i64
-                      (run-pin-control cc dir)
-                      (let ((pins (run-pins (pin-mutants) cc dir 0)))
-                        (if (not (= pins 21)) (error "layout_v2 ABI pin inventory drift"))
-                        (print (cat "[PASS] layout_v2 ABI pins: control exit 0, " (str pins) "/21 drifts rejected")))
+                      (compat/check-pins cc dir)
                       (check-c-header-protos cc)
                       (+ (native dir cc target) (cross dir cc nil) (cross dir cc t)))))))
     (h/summary "test_layout_v2_leaf_s" skips strict)))
