@@ -935,7 +935,8 @@ green `lean-provenance-gate` run finish on Step 1, and re-landing Step 2) in
 full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) + independent warm == cold Stage-0 toolchain
 provenance across every executable in `build/` lives in
 [`tools/ci/lean-verify.yml`](../tools/ci/lean-verify.yml) / `.github/workflows/lean-verify.yml` (triggered on
-a daily schedule on `main`, `v*` tags, proof-touching PRs, and `workflow_dispatch`) and is enforced fail-closed
+a daily schedule on `main`, `v*` tags and `workflow_dispatch`, but not by pull requests, which get only
+those of its checks that `Multi-Target CI` runs as well; the rest is tested on the `main` of the next daily run) and is enforced fail-closed
 alongside `Multi-Target CI` on the exact release SHA in
 [`.github/workflows/release.yml`](../.github/workflows/release.yml)).
 

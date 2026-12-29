@@ -12,7 +12,7 @@
 #     `main` run, `lean-provenance-gate` compares directly against the newest green `multi-target.yml` `push` ancestor on
 #     `main` (fail-closed once any green run exists).
 #   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) once a day
-#     on `main`, `v*` release tags, proof-touching PRs, and manual `workflow_dispatch`,
+#     on `main`, `v*` release tags, and manual `workflow_dispatch`,
 #     alongside an independent cold Stage-0 bootstrap (`cold-bootstrap-lean`). It pins one immutable ancestor
 #     base SHA per run in `bootstrap-lean-tools`, never cancels an in-progress `main`, tag, schedule, or
 #     dispatch run, and fails `lean-summary` closed unless `bootstrap-lean-tools`, `cold-bootstrap-lean`, all
@@ -20,6 +20,9 @@
 #     identity across every executable in `build/` all succeed.
 #   - The daily run is a matter of cost: a full run took 40 runner hours and outlasted the 4 hours between two runs. Go back
 #     to every 4 hours once a full run costs less than about 800 runner minutes.
+#   - Pull requests do not start it, because of that cost. What `Multi-Target CI` runs of the same checks, they still get; the
+#     rest tests the `main` at the next daily start, not each merge. A branch of this repository can be checked by hand:
+#     `gh workflow run lean-verify.yml --ref BRANCH`.
 #   - Release gate (enforced fail-closed by `.github/workflows/release.yml`): BOTH `Multi-Target CI` and
 #     `Lean Verification` (30/30 shards + warm == cold provenance) MUST be green on the exact release SHA
 #     before any release cut.
@@ -29,18 +32,6 @@ name: Lean Verification
 on:
   push:
     tags: ['v*']
-  pull_request:
-    branches: [main]
-    paths:
-      - '**/*.lean'
-      - 'bench/verify/**'
-      - 'tools/lean/**'
-      - 'tools/xa_lean.aln'
-      - '.github/workflows/lean-verify.yml'
-      - 'tools/ci/lean-verify.yml'
-      - 'tools/ci/plan_lean_shards.aln'
-      - 'tools/ci/lean_shard_costs.txt'
-      - 'lib/audit_mods/shard_plan.aln'
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
