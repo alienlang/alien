@@ -114,7 +114,7 @@
 ;; 2. Phases
 ;; ---------------------------------------------------------------------------
 
-;; Last phase: rules without a process.
+;; First phase: rules without a process, so that a broken rule is named here and not by a move that fails later.
 (def- rules-phase () -> bool !io
   (let* ((pk (lambda ((id i64)) -> i64 (dbt/dbrow-pk (mv/move-decision-row id 0 9 t)))) (top 36028797018963966))
     (and (check "only a recorded abort, or a commit that was never sent, thaws the source, and only a move that was sent can have committed"
@@ -207,6 +207,25 @@
   (let ((lp (net/acr-tcp-listen-opt 0)))
     (if (null lp) (error "listen")
       (let ((_ (spawn (lambda ((l i64) (d i64) (ps (list i64)) (y Trick)) -> i64 (proxy l d ps y)) (list (car lp) dst ports x)))) (cdr lp)))))
+
+;; What a session of the proxy below tells its owner: the message was lost.
+(data Loss (Lost))
+;; Port of a proxy to dst that serves its sessions side by side, as a shard does, and loses message op on the way there, once or every
+;; time. With the proxy above, the HEALTH of a recovery meets a busy port, waits 30 s and counts it as something left.
+(def- losing ((dst i64) (op i64) (once bool)) -> i64 (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "listen") (let ((_ (spawn (lambda ((l i64) (d i64) (o i64) (n bool)) -> i64 (losing-loop l d o n)) (list (car lp) dst op once)))) (cdr lp)))))
+;; Accept until nobody has connected for 5 s; one actor for each session. A session reports its loss before it hangs up, so the owner
+;; knows of it when the client comes back.
+(def- losing-loop ((l i64) (dst i64) (op i64) (once bool)) -> i64 (!io !actors)
+  (let ((c (net/acr-tcp-accept-opt l 5000)))
+    (if (null c) (progn (net/acr-tcp-close l) 0)
+      (let* ((o (if (and once (recv-match ((Lost) t) ((:after 0) nil))) 0 op)) (_ (spawn (lambda ((a i64) (b i64) (x i64) (up (pid Loss))) -> i64 (losing-one a b x up)) (list c dst o (self))))) (losing-loop l dst o once)))))
+;; One session, up to the first message op.
+(def- losing-one ((c i64) (dst i64) (op i64) (up (pid Loss))) -> i64 (!io !actors)
+  (let ((d (net/acr-tcp-connect-opt "127.0.0.1" dst 2000)))
+    (if (null d) (progn (net/acr-tcp-close c) 1)
+      (let* ((hit (relay c d (make-trick op nil -4 nil nil))) (_s (if hit (send up (Lost)) (Lost)))) (net/acr-tcp-close c) (net/acr-tcp-close d) 0))))
 
 ;; Phase 3: a message to the source (a) or the destination (b) meets a trick. A coordinator that can ask again finishes the
 ;; move; one that can't leaves it in doubt (want: start of its error), with one owner. fin: how many moves recovery then has
@@ -369,6 +388,17 @@
 (def- mute-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/mu") 1 1 1 0 nil 1048575))) (src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (_a (put! ps (K) 10)) (x (make-trick 73 t -4 nil nil)) (r0 (recover (list (proxied src ps x) dst))) (_s (steps src dst 990 7 -1)) (r1 (recover ps)))
     (and (check (cat "a lost answer about open moves is something left: " (str r0)) (fx> (at r0 2) 0)) (check "and with the answer nothing is" (is3 r1 0 0 0)) (check "mute cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+
+;; MIG_CLOSE gets lost in a recovery that otherwise settles the move of a coordinator that stopped after step n (2 undone, 6 finished).
+;; Lost once, it is sent again. Lost every time, the destination still has its record: the move counts as left, not as settled, and the
+;; next recovery closes it.
+(def- unclosed-case ((exe str) (base str) (n i64)) -> bool (!io !actors !try !exec)
+  (let* ((done (fx= n 6)) (tag (cat "MIG_CLOSE lost in a recovery after step " (str n) ": ")) (cl (must (da/dist-alnr-launch exe (cat base "/q" (str n)) 1 1 1 0 nil 1048575))) (src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (_a (put! ps (K) 10))
+         (all? (lambda ((r (tuple i64 i64 i64))) -> bool (is3 r (if done 1 0) (if done 0 1) 0))) (_s (steps src dst (fx+ 992 n) n -1)) (r1 (recover (list src (losing dst 74 nil)))) (o1 (role-at dst)))
+    (and (check (cat tag "with the record still open one move is left and none settled: " (str r1)) (and (fx= o1 2) (is3 r1 0 0 1)))
+         (check (cat tag "the next recovery closes it") (and (funcall all? (recover ps)) (fx= (role-at dst) 0) (is3 (recover ps) 0 0 0) (fx= (get-at src (K)) (if done 6 0)) (fx= (val ps (K)) 10)))
+         (check (cat tag "lost once, it is sent again before the move counts as settled") (let* ((_b (if done (must (match (split ps 1 0) ("ok" (res/Ok t)) (e (res/Err e)))) t)) (_t (steps src dst (fx+ 892 n) n -1)) (r2 (recover (list src (losing dst 74 t))))) (and (funcall all? r2) (fx= (role-at dst) 0) (is3 (recover ps) 0 0 0))))
+         (check (cat tag "clean shutdown") (fx= (da/dist-alnr-shutdown cl) 2)))))
 
 ;; No move is open anywhere, but not every shard can say so with a majority.
 (def- silent-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
@@ -658,10 +688,10 @@
 
 ;; Every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (and (stop-phase exe base 1) (lost-phase exe base) (early-phase exe base) (late-phase exe base) (beside-phase exe base)
+  (and (rules-phase) (stop-phase exe base 1) (lost-phase exe base) (early-phase exe base) (late-phase exe base) (beside-phase exe base)
        (majority-phase exe base) (left-case exe base 3) (left-case exe base 5) (left-case exe base 6) (down-case exe base 0 3 nil) (down-case exe base 0 3 t) (down-case exe base 0 5 t) (down-case exe base 1 3 nil) (down-case exe base 1 5 nil)
-       (down-case exe base 1 5 t) (mute-phase exe base) (silent-phase exe base) (fresh-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
-       (outside-phase exe base nil) (outside-phase exe base t) (outside-stop-phase exe base) (rules-phase)))
+       (down-case exe base 1 5 t) (mute-phase exe base) (unclosed-case exe base 2) (unclosed-case exe base 6) (silent-phase exe base) (fresh-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
+       (outside-phase exe base nil) (outside-phase exe base t) (outside-stop-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
