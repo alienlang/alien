@@ -4026,6 +4026,14 @@
         (and (fx= (at r 0) 2) (equal (at r 1) "") (s/contains (at r 2) (car (car lists)))
              (mt-ci-list-refused-p alien-run env-base (cdr lists))))))
 
+;; True when a process can lower the soft core limit of its parent from 4096 to 1 byte, as run-mt-ci does for itself. Not
+;; without prlimit or /proc, under a hard limit of 0, or where a sandbox refuses it.
+(def- core-limit-changes-p () -> bool !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+             (cat "/usr/bin/prlimit --core=4096: --pid $$ && grep -q '^Max core file size *4096 ' /proc/$$/limits && "
+                  "/bin/sh -c '/usr/bin/prlimit --core=1: --pid \"$PPID\"' && grep -q '^Max core file size *1 ' /proc/$$/limits")) "")))
+    (fx= (at r 0) 0)))
+
 ;; Verify that run-mt-ci with a list of suites runs exactly those, gives each its own limit and arguments, and still runs
 ;; and reports the others when one fails, is skipped or runs out of time.
 (def- run-mt-ci-list-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
@@ -4059,9 +4067,17 @@
          (one-file (equal (read-file distinct-a) (read-file distinct-b)))
          (r-distinct (mt-ci-list-run alien-run env-base (list distinct-a distinct-b)))
          (o-bad (at r-bad 1))
+         ;; The runner starts with another soft limit, so only the runner itself can have set the 1 that the suite prints.
+         (core (mt-ci-put-suite d "core_test.aln" "(def xa-cli-main () -> i64 (!io !exec) (progn (print (at (sys-exec (list \"/bin/sh\" \"-c\" \"grep '^Max core file size' /proc/self/limits | tr -s ' '\") \"\") 1)) 0))"))
+         (can-limit (core-limit-changes-p))
+         (r-core (if can-limit (sh/exec-env env-base (append (list "/usr/bin/prlimit" "--core=4096:" alien-run "--lib-dir" "lib" "tools/scripts/run-mt-ci.aln" "--" "--jobs" "3" "--verbose" "--") (list core)) "") nil))
+         (_ (if can-limit nil (print "[SKIP] run-mt-ci core dump limit: a process cannot change the core limit of its parent here")))
+         (f0 (if (null r-core) fail
+               (chk (and (fx= (at r-core 0) 0) (s/contains (at r-core 1) "Max core file size 1 "))
+                    "run-mt-ci gives its suites a core dump limit of 1 byte, which also stops dumps that go to a program" fail)))
          (f1 (chk (and (fx= (at r-ok 0) 0) (s/contains (at r-ok 1) "2/2 suites (jobs=3)") (s/contains (at r-ok 1) "ARGS=--one,--two;")
                        (s/contains (at r-ok 1) (cat "[PASS-WITH-SKIPS] " skip " ")) (s/contains (at r-ok 1) "PASS=2 FAIL=0 SUB-SKIP=1"))
-                  "run-mt-ci runs only the listed suites, each with its own arguments, and shows their skips" fail))
+                  "run-mt-ci runs only the listed suites, each with its own arguments, and shows their skips" f0))
          (f2 (chk (and (fx= (at r-bad 0) 1) (s/contains o-bad (cat "::group::[FAIL] " bad " (rc=3, ")) (s/contains o-bad "PLANTED_FAILURE")
                        (s/contains o-bad (cat "[PASS] " args " ")) (s/contains o-bad "ARGS=;") (s/contains o-bad "PASS=2 FAIL=1 SUB-SKIP=1"))
                   "run-mt-ci fails for one failed suite of a list and still runs and reports the others" f1))

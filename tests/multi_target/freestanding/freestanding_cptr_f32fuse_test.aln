@@ -898,7 +898,7 @@
                    "extern uint64_t ret_neg_u64(void*); extern void *ret_neg_cptr(void*); extern int64_t ret_u64_i64(uint64_t);"
                    "extern int32_t ret_i64_i32(int64_t); extern uint32_t ret_i64_u32(int64_t);"
                    "static int d=1; static int trp(void(*fn)(void)){ pid_t p=fork();"
-                   "  if(p==0){struct rlimit r={0,0};setrlimit(RLIMIT_CORE,&r);fn();_exit(99);}"
+                   "  if(p==0){struct rlimit r={1,1};setrlimit(RLIMIT_CORE,&r);fn();_exit(99);}"
                    "  int s=0; waitpid(p,&s,0); return (WIFSIGNALED(s)&&(WTERMSIG(s)==4||WTERMSIG(s)==5))?0:1; }"
                    "static void t1(void){(void)ret_f64_cptr(&d);} static void t2(void){(void)ret_nil_cptr(&d);}"
                    "static void t3(void){(void)ret_nil_i64(&d);} static void t4(void){(void)ret_neg_u64(&d);}"
