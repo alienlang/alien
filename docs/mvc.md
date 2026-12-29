@@ -223,11 +223,55 @@ System table IDs `1..9` are reserved (`1` `_mvc_migrations`, `2` `_mvc_seq`, `3`
 
 - **Macro-time SHA-256 checksums**: `defmigration` hashes `(version, schema-key, up-form)` at compile time.
   - `migrate-up!` runs directly on `DiskDb` at boot **before** spawning `MvcRepo` (zero closures cross actors) and fails closed on duplicate versions, out-of-order versions below the highest applied watermark, or checksum drift on an already-applied version.
-- **Torn-WAL rollover & recovery**: `DiskDb` persists `ADBM`/`ADBC`/`ADBW` v1 checkpoints and CRC-checked WAL frames with auto-checkpointing (`MVC-DEFAULT-CKPT-THRESH = 4 MiB`), truncating torn trailing frames cleanly on reopen and fencing on I/O errors.
+- **Torn-WAL rollover & recovery**: `DiskDb` persists `ADBM`/`ADBC`/`ADBW` v1 checkpoints and CRC-checked WAL frames with auto-checkpointing (`MVC-DEFAULT-CKPT-THRESH = 4 MiB`), discarding torn trailing frames on reopen and fencing on I/O errors. This works while all rows together take less than 64 MiB ([known problem](#known-problem-more-than-64-mib-of-rows-mvcmigrate)).
 - **Honest durability modes**:
   - `DurableTier2Sync`: `fdatasync` per commit (power-loss durable).
   - `DurableWalBuffered`: WAL writes buffered by OS (survives process crash, not power loss).
   - `DurableMemory`: volatile in-memory only (tests, ephemeral demos, and benchmarks).
+
+### Known problem: more than 64 MiB of rows (`mvc.migrate`)
+
+`mvc.migrate` has the same limit for checkpoints as
+[`db.storage`](db.md#known-problem-checkpoints-above-64-mib-dbstorage), with worse results. It concerns every app with a `db-dir`, in both durable modes, once all tables
+together, with the system tables, take more than 67,108,864 encoded bytes. No error is reported. Commits are still
+acknowledged, but no checkpoint is written any more, so the WAL grows without a limit. Then:
+- Every commit tries the whole checkpoint again. In a test with rows of 200 bytes, a commit of one row went from 4 ms to
+  240 ms just above the limit, and to 850 ms with 900,000 rows.
+- After a crash, a kill or a power failure in the middle of a WAL write, the server doesn't start: `range: checkpoint
+  encode failed: String length limit exceeded (limit 67108864 bytes)`.
+- **Once the WAL is above 256 MiB, the server doesn't start again, even after a clean stop:** `io: read failed:
+  <db-dir>/wal.<E>.adbw: File I/O error`.
+
+If the WAL is whole, or only its end is missing, every complete transaction before that end is still in the files. In
+`DurableWalBuffered` mode, a power failure or a crash of the system can cost more: acknowledged transactions at the end,
+or a block before the end. In the second case the way out below doesn't work.
+- **How many rows fit:** each row has a fixed part. In a model with an `id` and one text column it is 41 bytes with the
+  automatic `row-ver`; each further number takes 9 bytes, each further text 5 and its length. For that model:
+  - 26 bytes of text in each row: 1,000,000 rows, which is also the most that `mvc.app` allows
+  - 100 bytes: 475,000 rows
+  - 1,000 bytes: 64,000 rows
+  - 10,000 bytes: 6,600 rows
+- **How to notice it in time:** look at the files in `db-dir`. `ckpt.<E>.adbc` is the encoded size at the last
+  checkpoint: stay far below 64 MiB. `wal.<E>.adbw` stays below 4 MiB while checkpoints work, except between
+  migrations and the next commit. If it is larger and grows with each commit, checkpoints fail.
+- **If checkpoints fail and the server still runs:** don't stop it when the WAL is near or above 256 MiB. Delete rows
+  until `<E>` in the file names goes up and the WAL is small again. Then a restart is safe.
+- **If the server doesn't start:** keep the directory, and work on a copy of all its files, also the hidden ones. The
+  repair, which opens such directories as they are, is being worked on. If you can't wait, build a new directory:
+  - `(wal/wal-db-recover copy)` returns a snapshot with the rows and changes no file. This worked for both errors, also
+    together and with a WAL of 612 MiB. `corrupt-wal` means that the WAL is damaged. The transactions before the damage
+    can be read with `wal/wal-salvage`, see the [AlienDB guide](db.md#on-disk-format--offline-salvage). Don't cut the file.
+  - `(mig/disk-db-create new uuid mode max-rows)` with 16 new random bytes as `uuid`, the durable mode of your app
+    (`(mig/DurableTier2Sync)` if you set none) and `1000000`, as `mvc.app` passes it. The directory must not hold a
+    database yet: `disk-db-create` replaces one without a question.
+  - Create every table of the snapshot there, also `1` to `9`, and put their rows, in many small transactions: one
+    transaction can hold at most 64 MiB. Copy the rows of `1` to `9` in full. Without those of `_mvc_seq`, for
+    example, new ids start again and meet old ones.
+  - Leave out rows of your own tables that you don't need, enough of them that `(mig/disk-db-checkpoint db)` returns
+    `Ok`. With all rows it returns the error above; the server starts then too, but has the same problem again.
+  - Compare the tables and the newest rows with what you expect before you use the new directory, and keep the old one.
+  - Copy `.mvc_key_ids` and all `.mvc_nonce_epoch.*` from the old directory; without them the server doesn't start. All
+    users have to log in again, because the session keys depend on the `uuid`.
 
 ---
 
@@ -672,7 +716,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 - **Pure-Alien Offline-First Desktop Host ([`lib/mvc/shell_mods/desktop.aln`](../lib/mvc/shell_mods/desktop.aln) + [`lib/mvc/shell_mods/display.aln`](../lib/mvc/shell_mods/display.aln))**:
   - Runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`).
-  - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
+  - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes with checkpoint + fence + FD checks. The checkpoint fails above 64 MiB ([known problem](db.md#known-problem-checkpoints-above-64-mib-dbstorage)).
 - **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/host_mods/desktop_host.aln`](../lib/touch/host_mods/desktop_host.aln))**:
   - Zero-dependency pure Alien (`--caps none --strict-types`) host driving [`lib/touch/runtime_mods/app.aln`](../lib/touch/runtime_mods/app.aln) (`AM_PROFILE_UI_V1`) with the full 4-phase commit/recovery protocol (shadow validation, pre-reserved `AMEF` FIFO, pre-swap input quarantine gate, bounded recovery resets).
   - Includes a headless RGBA/PPM rasterizer fixture verified by [`tests/touch/unit/test_desktop_host.aln`](../tests/touch/unit/test_desktop_host.aln).
@@ -727,7 +771,7 @@ Before deploying an AlienMVC binary to production, verify every item below:
   - Configure `TrustedProxyCfg` explicitly; when socket `peer-addr` is empty or untrusted, `X-Forwarded-*` headers are ignored fail-closed.
 - [ ] **Durability & disk fencing**: use `DurableTier2Sync` for power-loss durability (and `readers = 2..4` to keep read latency isolated from `fdatasync`). Monitor `503` / `RepoErrFenced` alerts, since fenced `DiskDb` instances refuse writes until inspected and reopened.
 - [ ] **Clock & cache headers**: ensure system wall clock is valid (`web-wall-clock-offset-s > 0`; startup fails closed otherwise). Session responses automatically emit `Cache-Control: private, no-store`; configure reverse proxies/CDNs never to cache private HTML or `/mvc/stream*` responses.
-- [ ] **Graceful drain**: stop instances via `mvc-drain-stop` (`DrainCoord` returns `503` + `Connection: close` to new requests, drains in-flight finite requests, stops SSE streams and job supervisors, checkpoints `DiskDb`, and closes FDs).
+- [ ] **Graceful drain**: stop instances via `mvc-drain-stop` (`DrainCoord` returns `503` + `Connection: close` to new requests, drains in-flight finite requests, stops SSE streams and job supervisors, and closes `DiskDb` and FDs). It writes no checkpoint; the next start replays the WAL.
 
 ---
 

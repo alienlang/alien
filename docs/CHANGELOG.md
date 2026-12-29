@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The AlienMVC guide warns that an app with more than 64 MiB of rows gets no checkpoints any more and reports no error.
+  The server then doesn't start after a crash in the middle of a WAL write, or, once the WAL is above 256 MiB, even
+  after a clean stop. The rows are still in the files, and the guide shows how to get them out. It also said that a
+  graceful drain writes a checkpoint, which it doesn't.
 - `alien-render` applies explicit module exports to `def`, `def-`, `defun` and `defun-local` declarations across all
   nine foreign targets while annotations retain original source heads. Top-level visibility and source views stay
   unchanged. Visibility stays in immutable renderer scope state under a non-string key that cannot collide with
