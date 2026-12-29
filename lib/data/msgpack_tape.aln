@@ -144,11 +144,10 @@
     (let ((slen (len s)))
       (cond
         ((or (fx< n 0) (fx< p 0) (fx> p slen) (fx> n (fx- slen p))) nil)
-        ((fx= n 0) t)
-        (t (mp-utf8-long s p (fx+ p n))))))
+        (t (mp-utf8-fast s p n)))))
   ;; Validates RFC 3629 UTF-8 across a whole string, using inline SWAR for short strings and SIMD for longer ones.
   (def valid-utf8-str? ((s str)) -> bool
-    (let ((n (string-length s))) (if (fx<= n 16) (span-utf8? s 0 n) (scan/valid-utf8-p s))))
+    (let ((n (string-length s))) (if (fx<= n 48) (span-utf8? s 0 n) (scan/valid-utf8-p s))))
   ;; Selects the smallest integer format; positive values use the unsigned family.
   (def int-tag ((h i64) (l i64)) -> i64
     (cond
@@ -329,6 +328,14 @@
        (let* ((po (fxand p0 134217727)) (p6 (fxor (fxshl (bytes-u32be-at s po) 16) (bytes-u16be-at s (fx+ po 4)))) (c6 (fxshr cur 5)))
          (if (fx< p6 c6) -1 1)))
       (t (let ((po (fxand p0 134217727)) (pl (fxand (fxshr p0 27) 134217727))) (cmp-span s po pl off n)))))
+  ;; Checks a long or pair-map key and returns the next packed prev, or -1 on a duplicate or misordered key. In a pair map
+  ;; (prev bit 56 before key one, bit 55 before key two) either order is unique, so only equality fails.
+  (def- mp-key-next ((s str) (prev i64) (off i64) (n i64)) -> i64
+    (let ((cur (mp-pack-key s off n)))
+      (cond ((fx>= prev 72057594037927936) (fxor cur 36028797018963968))
+            ((fx>= prev 36028797018963968) (if (fx= (mp-key-ord s (fx- prev 36028797018963968) off n cur) 0) -1 cur))
+            ((fx>= (mp-key-ord s prev off n cur) 0) -1)
+            (t cur))))
   ;; Tail-called cold failure exit clearing sb so hot loops keep strbuf writability proofs intact.
   (def- mp-emit-fail ((sb !strbuf)) -> !strbuf (strbuf-clear! sb))
   ;; Non-inlined big-endian 32-bit append for cold paths so Wasm32 size stays lean.
@@ -366,7 +373,7 @@
          ,prev ,sdk1)))
   ;; Non-recursive cold emitter for multi-word/rare tape nodes (k=3,4,5,6,8,9,12,13) returning !strbuf (cleared on failure),
   ;; keeping mp-tape-emit 100% self-tail-recursive (O(1) stack under --wasm-no-tail-call).
-  (def- mp-emit-cold ((sb !strbuf) (src str) (tv i64-vec) (it i64) (lrem i64) (top i64) (prev i64) (w i64) (k i64)) -> !strbuf
+  (def- mp-emit-cold ((sb !strbuf) (src str) (tv i64-vec) (it i64) (lrem i64) (w i64) (k i64)) -> !strbuf
     (let ((i (fxand it 268435455))
           (tlen (fxshr it 28)))
       (case k
@@ -379,15 +386,9 @@
         (8
           (let* ((n (fxand (fxshr w 4) 268435455))
                  (off (fxshr w 32))
-                 (end (fx+ off n))
                  (cost (fx+ n (len-head n 32 t))))
-            (cond
-              ((fx< lrem cost) (mp-emit-fail sb))
-              ((fx= (fxand top 7) 3)
-               (let ((cur (mp-pack-key src off n)))
-                 (if (fx>= (mp-key-ord src prev off n cur) 0) (mp-emit-fail sb)
-                   (strbuf-push-slice! (emit-len n 32 160 217 218 219 sb) src off end))))
-              (t (strbuf-push-slice! (emit-len n 32 160 217 218 219 sb) src off end)))))
+            (if (fx< lrem cost) (mp-emit-fail sb)
+              (strbuf-push-slice! (emit-len n 32 160 217 218 219 sb) src off (fx+ off n)))))
         (9 (let* ((n (fxand (fxshr w 4) 268435455)) (off (fxshr w 32)) (end (fx+ off n)) (cost (fx+ n 5)))
              (if (fx< lrem cost) (mp-emit-fail sb)
                (strbuf-push-slice! (put32-cold (strbuf-push-byte! sb 198) n) src off end))))
@@ -417,14 +418,11 @@
   ;; Inline dispatch to non-recursive mp-emit-cold followed by self-tail-call into mp-tape-emit.
   (defmacro mp-emit-call-cold (sb stk src tv it lrem top prev sdk1 w k)
     `(let* ((__l0 (strbuf-len ,sb))
-            ((__sb1 !strbuf) (mp-emit-cold ,sb ,src ,tv ,it ,lrem ,top ,prev ,w ,k))
+            ((__sb1 !strbuf) (mp-emit-cold ,sb ,src ,tv ,it ,lrem ,w ,k))
             (__l1 (strbuf-len __sb1)))
        (if (fx<= __l1 __l0) __sb1
-         (let* ((__adv (cond ((or (fx= ,k 5) (fx= ,k 13)) 3) ((fx= ,k 12) 2) (t 1)))
-                (__key? (fx= (fxand ,top 7) 3))
-                (__nt (if __key? (fx- ,top 2) (mp-next-top ,top)))
-                (__pr1 (if __key? (mp-pack-key ,src (fxshr ,w 32) (fxand (fxshr ,w 4) 268435455)) ,prev)))
-           (mp-tape-emit __sb1 ,stk ,src ,tv (fx+ ,it __adv) (fx- ,lrem (fx- __l1 __l0)) __nt __pr1 ,sdk1)))))
+         (let ((__adv (cond ((or (fx= ,k 5) (fx= ,k 13)) 3) ((fx= ,k 12) 2) (t 1))))
+           (mp-tape-emit __sb1 ,stk ,src ,tv (fx+ ,it __adv) (fx- ,lrem (fx- __l1 __l0)) (mp-next-top ,top) ,prev ,sdk1)))))
   ;; Inline PWF-safe 7-byte u56 SWAR ASCII check for 7 <= n <= 35 (0 calls, preserves mp-tape-loop__pwf!).
   (defmacro mp-ascii-u56? (s a b n)
     `(cond
@@ -802,7 +800,11 @@
                  (cond
                    ((or (fx< off 0) (fx> end (string-length src))) (mp-emit-fail sb))
                    ((and utf8 (fx> n 0) (not (mp-utf8-fast src off n))) (mp-emit-fail sb))
-                   ((fx>= n 32) (mp-emit-call-cold sb stk src tv it lrem top prev sdk1 w k))
+                   ((or (fx>= n 32) (fx>= prev 36028797018963968))
+                    (let ((nxt (mp-key-next src prev off n)) (cost (fx+ n (len-head n 32 t))))
+                      (if (or (fx< nxt 0) (fx< lrem cost)) (mp-emit-fail sb)
+                        (mp-tape-emit (strbuf-push-slice! (emit-len n 32 160 217 218 219 sb) src off end)
+                                      stk src tv (fx+ it 1) (fx- lrem cost) (fx- top 2) nxt sdk1))))
                    (t (let ((cur (mp-pack-key src off n)))
                         (if (or (fx>= (mp-key-ord src prev off n cur) 0) (fx< lrem (fx+ n 1))) (mp-emit-fail sb)
                           (mp-tape-emit (if (fx= n 0) (strbuf-push-byte! sb 160)
@@ -850,12 +852,13 @@
                    (cond
                      ((or (fx< c 0) (fx> c 200000) (fx>= curd dcap) (fx< lrem hd)) (mp-emit-fail sb))
                      ((fx= c 0) (mp-emit-next (strbuf-push-byte! sb (if is-map 128 144)) stk src tv (fx+ it 1) (fx- lrem 1) top prev sdk1))
-                     (t (let* ((sp (fxand (fxshr sdk1 20) 1023)) (chk? (not (fx= (fxand (fxshr sdk1 46) 6) 0)))
+                     (t (let* ((sp (fxand (fxshr sdk1 20) 1023)) (chk (fxand (fxshr sdk1 46) 14))
                                ((sb1 !strbuf) (cond ((fx< c 16) (strbuf-push-byte! sb (fx+ (if is-map 128 144) c)))
                                                     ((fx< c 65536) (put16 (strbuf-push-byte! sb (if is-map 222 220)) c))
                                                     (t (put32-cold (strbuf-push-byte! sb (if is-map 223 221)) c))))
                                ((stk1 !i32-vec) (put (put (put stk sp top) (fx+ sp 1) (fxand prev 1073741823)) (fx+ sp 2) (fxshr prev 30))))
-                          (mp-tape-emit sb1 stk1 src tv (fx+ it 1) (fx- lrem hd) (fxor (fxshl c 3) (if is-map (if chk? 3 4) 0)) -1 (fx+ sdk1 1076887552)))))))
+                          (mp-tape-emit sb1 stk1 src tv (fx+ it 1) (fx- lrem hd) (fxor (fxshl c 3) (if is-map (if (fx= chk 0) 4 3) 0))
+                                        (if (and is-map (fx= c 2) (fx= chk 8)) 72057594037927936 -1) (fx+ sdk1 1076887552)))))))
                (7 (if (or (fx>= (fx+ i 1) tlen) (fx< lrem 9)) (mp-emit-fail sb)
                     (let ((h (fxshr w 4)) (l (i64-vec-ref tv (fx+ i 1))))
                       (if (and (fx>= h 0) (fx<= h 4294967295) (fx>= l 0) (fx<= l 4294967295))
@@ -866,9 +869,10 @@
                           (mp-emit-next (strbuf-push-byte! sb (if (fx= k 0) 192 (fx+ 193 k))) stk src tv (fx+ it 1) (fx- lrem 1) top prev sdk1)))
                (else (mp-emit-call-cold sb stk src tv it lrem top prev sdk1 w k)))))))))
   ;; Entry wrapper allocating the fixed i32 control stack only when general emitter is needed; fast-paths definite arrays when dcap >= 3.
+  ;; Flags: 1 checks UTF-8, 2 and 4 require strictly ascending keys, and 8 also accepts a two-entry map with descending keys.
   (def mp-tape-emit-top ((src str) (tv i64-vec) (tlen i64) (l0 i64) (bend i64) (flags i64) (dcap i64) (kc i64) (sb !strbuf)) -> !strbuf
     (if (or (fx< dcap 0) (fx> dcap 128) (fx< tlen 0) (fx> tlen (i64-vec-len tv)) (fx< l0 0) (fx< bend l0) (fx> bend 67108864)
-            (fx<= kc 0) (fx> kc 200001) (fx> kc (fx- bend l0)) (fx< flags 0) (fx> flags 7) (fx> (string-length src) 134217727))
+            (fx<= kc 0) (fx> kc 200001) (fx> kc (fx- bend l0)) (fx< flags 0) (fx> flags 15) (fx> (string-length src) 134217727))
       (strbuf-clear! sb)
       (let ((lrem (fx- bend l0)))
         (if (and (fx>= dcap 3) (not (fx= (fxand flags 6) 0)) (fx> tlen 1) (fx<= tlen 134217727) (fx= (fxand (i64-vec-ref tv 0) 15) 10)

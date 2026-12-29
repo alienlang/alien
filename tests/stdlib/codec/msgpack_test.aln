@@ -787,6 +787,260 @@
          (res/err-p (mp/mp-encode (vec mp-tag (list (cons one one) (cons (mp/mp-nil) child)) 2 5 5 2)))
          (res/err-p (mp/mp-encode (vec mp-tag (list (cons one one) (cons child one)) 2 5 5 2))))))
 
+;; Decodes through the stream reader, which always builds the tree form: an oracle for the >= 256-byte tape form.
+(def- tree-decode ((w str) (o mp/MpOpts)) -> (res/Result mp/MpVal str)
+  (match (mp/mp-decode-stream-opts w o)
+    ((res/Ok vs) (if (and (pairp vs) (null (cdr vs))) (res/Ok (car vs)) (res/Err "msgpack: trailing bytes")))
+    ((res/Err e) (res/Err e))))
+
+;; Compares every public observation of a tape value with its tree twin (children compare with their cached budgets).
+(def- same-view? ((a mp/MpVal) (b mp/MpVal) (o mp/MpOpts)) -> bool
+  (let ((canon (mp/mpopts-with-canonical? o t)) (strict (mp/mp-default-opts)))
+    (and (eq (mp/mp-kind a) (mp/mp-kind b))
+         (equal (mp/mp-items a) (mp/mp-items b))
+         (equal (mp/mp-entries a) (mp/mp-entries b))
+         (equal (mp/mp-encode-opts a o) (mp/mp-encode-opts b o))
+         (equal (mp/mp-encode-opts a canon) (mp/mp-encode-opts b canon))
+         (equal (mp/mp-encode-opts a strict) (mp/mp-encode-opts b strict))
+         (equal (mp/mp-to-json a) (mp/mp-to-json b))
+         (equal (mp/mp-encode-opts (val (mp/mp-array (list a (mp/mp-nil)))) o)
+                (mp/mp-encode-opts (val (mp/mp-array (list b (mp/mp-nil)))) o)))))
+
+;; Requires equal results, or equal error text, from the tape and tree decoders.
+(def- twins? ((w str) (o mp/MpOpts)) -> bool
+  (match (mp/mp-decode-opts w o)
+    ((res/Ok a) (match (tree-decode w o) ((res/Ok b) (same-view? a b o)) (_ nil)))
+    ((res/Err e) (match (tree-decode w o) ((res/Err f) (equal e f)) (_ nil)))))
+
+;; Truncates w at every length and overwrites every byte with 0xc1 and 0xdf, comparing both decoders each time.
+(def- hostile-twins? ((w str) (i i64) (o mp/MpOpts)) -> bool
+  (if (fx>= i (len w)) t
+    (let ((head (sub w 0 i)) (tail (sub w (fx+ i 1) (len w))))
+      (and (or (fx= i 0) (twins? head o))
+           (twins? (cat head (wire (list 193)) tail) o)
+           (twins? (cat head (wire (list 223)) tail) o)
+           (hostile-twins? w (fx+ i 1) o)))))
+
+;; Pads a wire array of n items to the tape threshold with one trailing 260-byte text.
+(def- padded ((n i64) (body str)) -> str
+  (cat (wire (list (fx+ 145 n))) body (wire (list 218 1 4)) (rep-wire "p" 260 (strbuf-new 260))))
+
+;; Lists one wire item of every format, including both sides of each integer and fixnum boundary.
+(def- format-items () -> (list str)
+  (list (wire (list 192 194 195 0 127 224 255)) (wire (list 204 128 204 1 205 0 7 205 1 0 206 0 0 0 9 206 255 255 255 255))
+        (wire (list 207 0 0 0 1 0 0 0 0 207 15 255 255 255 255 255 255 255 207 16 0 0 0 0 0 0 0))
+        (wire (list 207 255 255 255 255 255 255 255 255 208 223 208 5 209 128 0 209 0 200 210 128 0 0 0 207 0 0 0 0 0 0 0 200))
+        (wire (list 211 240 0 0 0 0 0 0 0 211 239 255 255 255 255 255 255 255 211 128 0 0 0 0 0 0 0 211 255 255 255 255 255 255 255 251))
+        (wire (list 202 63 192 0 0 203 64 9 33 251 84 68 45 24 203 128 0 0 0 0 0 0 0 203 0 0 0 0 0 0 0 1))
+        (wire (list 160 161 97 217 2 97 98 218 0 1 98 219 0 0 0 1 99 196 0 196 1 255 197 0 1 7 198 0 0 0 1 8))
+        (wire (list 199 0 5 199 3 9 1 2 3 200 0 1 9 1 201 0 0 0 2 128 1 2 212 1 1 213 1 1 2 214 2 1 2 3 4))
+        (wire (list 215 7 1 2 3 4 5 6 7 8 216 7 1 2 3 4 5 6 7 8 1 2 3 4 5 6 7 8))
+        (wire (list 214 255 0 0 0 1 215 255 0 0 0 4 0 0 0 1 199 12 255 0 0 0 1 255 255 255 255 255 255 255 255))
+        (wire (list 144 128 146 1 145 192 220 0 1 5 221 0 0 0 1 6 129 160 2 222 0 1 161 97 1 223 0 0 0 1 161 98 192))))
+
+;; Reports whether the tape decoder accepts w itself, so a parity check cannot pass by comparing two trees.
+(def- taped? ((w str)) -> bool
+  (res/ok-p (mt/mp-tape-decode-raw w (len w) (mt/make-mptapecfg 67108864 128 200000 t t))))
+
+;; Every format decodes, materializes and re-encodes alike in tape and tree form, whole and under every hostile edit.
+(def- tape-tree-twins? () -> bool
+  (let* ((o (mp/mp-default-opts))
+         (loose (mp/mpopts-with-strict-utf8? (mp/mpopts-with-reject-duplicate-keys? o nil) nil))
+         (all (cat (wire (list 220 0 68)) (bytes-concat (format-items)) (rep-wire (wire (list 9)) 8 (strbuf-new 8))))
+         (deep (lambda ((leaf i64)) (cat (rep-wire (wire (list 145)) 60 (strbuf-new 60)) (padded 1 (wire (list leaf))))))
+         (any-keys (padded 2 (wire (list 131 1 2 192 192 196 1 7 3 129 146 1 2 145 5))))
+         (maps (padded 4 (wire (list 131 161 97 1 161 98 146 1 2 161 99 129 161 122 195 130 162 98 98 1 162 97 97 2
+                                     131 161 120 1 161 97 2 161 109 3 130 1 2 162 97 98 163 195 169 122))))
+         (bad-text (padded 2 (wire (list 161 255 129 162 195 40 1))))
+         (dups (padded 2 (wire (list 130 161 97 1 161 97 2 131 162 98 98 1 162 97 97 2 162 98 98 3))))
+         (short (mp/mp-opts 2 40 (fx- (len maps) 1))))
+    (and (twins? all o) (taped? all) (twins? maps o) (res/ok-p (mp/mp-decode maps))
+         (twins? (deep 144) o) (taped? (deep 144)) (twins? (deep 128) o) (twins? (deep 7) o)
+         (twins? any-keys o) (twins? any-keys loose) (res/ok-p (mp/mp-decode any-keys))
+         (hostile-twins? all 0 o) (hostile-twins? maps 0 o) (hostile-twins? maps 0 loose)
+         (twins? maps short) (twins? maps (mp/mp-opts 1 200000 67108864)) (twins? maps (mp/mp-opts 128 12 67108864))
+         (twins? bad-text o) (twins? bad-text loose) (res/ok-p (mp/mp-decode-opts bad-text loose))
+         (twins? dups o) (twins? dups loose) (res/ok-p (mp/mp-decode-opts dups loose)))))
+
+;; Compares the direct tape-to-JSON result with the tree route and with a fixed value.
+(def- json-is? ((body str) (want str)) -> bool
+  (match (mp/mp-decode body)
+    ((res/Ok v)
+     (and (equal (mp/mp-to-json v) (mp/mp-to-json (val (tree-decode body (mp/mp-default-opts)))))
+          (match (mp/mp-to-json v) ((res/Ok j) (equal (json/stringify j) want)) ((res/Err e) (equal e want)))))
+    (_ nil)))
+
+;; Direct tape-to-JSON conversion: every scalar, nested containers, and the exact error for each unsupported value.
+(def- tape-json? () -> bool
+  (let* ((loose (mp/mpopts-with-strict-utf8? (mp/mpopts-with-reject-duplicate-keys? (mp/mp-default-opts) nil) nil))
+         (pad (cat ",\"" (rep-wire "p" 260 (strbuf-new 260)) "\"]"))
+         (bad (lambda ((b str)) (match (mp/mp-decode-opts (padded 1 b) loose) ((res/Ok v) (mp/mp-to-json v)) ((res/Err _) (res/Ok nil)))))
+         (no-equal "msgpack: binary, extension and Timestamp values have no JSON equivalent"))
+    (and (json-is? (padded 5 (wire (list 192 194 195 5 224))) (cat "[null,false,true,5,-32" pad))
+         (json-is? (padded 3 (wire (list 207 255 255 255 255 255 255 255 255 211 128 0 0 0 0 0 0 0 206 255 255 255 255)))
+                   (cat "[18446744073709551615,-9223372036854775808,4294967295" pad))
+         (json-is? (padded 3 (wire (list 202 63 192 0 0 203 63 224 0 0 0 0 0 0 203 192 4 0 0 0 0 0 0))) (cat "[1.5,0.5,-2.5" pad))
+         (json-is? (padded 3 (wire (list 144 128 146 145 1 129 161 97 130 162 98 98 160 162 97 97 192)))
+                   (cat "[[],{},[[1],{\"a\":{\"aa\":null,\"bb\":\"\"}}]" pad))
+         (json-is? (padded 1 (wire (list 196 1 1))) no-equal)
+         (json-is? (padded 1 (wire (list 212 1 1))) no-equal)
+         (json-is? (padded 1 (wire (list 214 255 0 0 0 1))) no-equal)
+         (json-is? (padded 1 (wire (list 129 1 1))) "msgpack: JSON object keys must be text")
+         (json-is? (padded 1 (wire (list 202 127 128 0 0))) "msgpack: non-finite float has no JSON equivalent")
+         (json-is? (padded 1 (wire (list 203 127 248 0 0 0 0 0 0))) "msgpack: non-finite float has no JSON equivalent")
+         (equal (bad (wire (list 162 195 40))) (res/Err "msgpack: invalid UTF-8 JSON string"))
+         (equal (bad (wire (list 129 162 195 40 1))) (res/Err "msgpack: invalid UTF-8 JSON object key"))
+         (equal (bad (wire (list 130 161 97 1 161 97 2))) (res/Err "msgpack: duplicate JSON object key")))))
+
+;; Direct conversion must report the first error in wire order, whatever follows it, unless the tape itself is malformed.
+(def- json-error-order? () -> bool
+  (let* ((o (mp/mpopts-with-strict-utf8? (mp/mpopts-with-reject-duplicate-keys? (mp/mp-default-opts) nil) nil))
+         (binary "msgpack: binary, extension and Timestamp values have no JSON equivalent")
+         (text "msgpack: invalid UTF-8 JSON string") (key "msgpack: invalid UTF-8 JSON object key")
+         (dup "msgpack: duplicate JSON object key") (kind "msgpack: JSON object keys must be text")
+         (inf "msgpack: non-finite float has no JSON equivalent")
+         (first? (lambda ((want str) (body (list i64)))
+                   (let ((w (cat (wire (list 146 217 254)) (rep-wire "p" 254 (strbuf-new 254)) (wire body))))
+                     (match (mp/mp-decode-opts w o)
+                       ((res/Ok v) (and (taped? (cat (sub w 0 257) (wire (list 1)))) (equal (mp/mp-to-json v) (res/Err want))
+                                        (equal (mp/mp-to-json (val (tree-decode w o))) (res/Err want))))
+                       (_ nil)))))
+         (tape (val (mp/mp-decode (padded 0 ""))))
+         (forged (lambda ((ws (list i64)) (sz i64) (kc i64))
+                   (mp/mp-to-json (as-mpval (vec (data-tag tape) "hi" (fill-mp-tv ws 0 (i64-vec-make (len ws) 0)) (len ws) sz kc 1 7)))))
+         (shape (res/Err "msgpack: invalid MessagePack value shape")))
+    (and (first? binary (list 147 196 0 202 127 128 0 0 161 255)) (first? inf (list 147 202 127 128 0 0 196 0 161 255))
+         (first? inf (list 146 203 127 248 0 0 0 0 0 0 196 0)) (first? text (list 147 161 255 196 0 202 127 128 0 0))
+         (first? text (list 129 161 97 161 255)) (first? text (list 129 161 97 145 161 255)) (first? text (list 145 145 161 255))
+         (first? key (list 129 161 255 196 0)) (first? key (list 145 130 161 97 1 161 255 196 0))
+         (first? kind (list 129 196 0 1)) (first? kind (list 129 145 161 255 1)) (first? kind (list 129 129 161 97 161 255 1)) (first? kind (list 129 1 196 0)) (first? kind (list 130 161 97 1 192 196 0))
+         (first? dup (list 130 161 97 1 161 97 196 0)) (first? dup (list 131 161 97 1 161 97 2 3 4)) (first? kind (list 131 3 4 161 97 1 161 97 2))
+         (first? dup (list 130 161 97 1 161 97 129 161 98 161 255)) (first? binary (list 130 161 97 196 0 161 97 1))
+         (first? dup (list 131 161 97 1 161 97 2 161 98 196 0)) (first? binary (list 146 129 161 97 145 196 0 130 161 97 1 161 97 2))
+         ;; Word 9 is an empty binary: a malformed word after it, or totals that miss the seal, outrank the JSON error.
+         (equal (forged (list 42 9 19) 4 3) (res/Err binary)) (equal (forged (list 42 9 14) 4 3) shape) (equal (forged (list 42 9 -13) 4 3) shape)
+         (equal (forged (list 42 9 19) 5 3) shape) (equal (forged (list 42 9 19) 4 4) shape) (equal (forged (list 42 9 26) 4 3) shape)
+         (equal (forged (list 42 9 19 19) 4 3) shape) (equal (forged (list 42 3 5) 4 3) shape) (equal (forged (list 42 3 5 0) 4 3) shape)
+         ;; Bad text directly under a root map, where no outer container renames its code.
+         (match (mp/mp-decode-opts (cat (wire (list 130 161 112 217 254)) (rep-wire "p" 254 (strbuf-new 254)) (wire (list 161 113 161 255))) o)
+           ((res/Ok v) (equal (mp/mp-to-json v) (res/Err text))) (_ nil)))))
+
+;; Appends one text key of n bytes that ends in byte c, using its shortest header.
+(def- key-wire ((n i64) (c i64)) -> str
+  (let ((body (if (fx= n 0) "" (cat (rep-wire "k" (fx- n 1) (strbuf-new 64)) (bytes-byte c)))))
+    (cat (cond ((fx< n 32) (wire (list (fx+ 160 n)))) ((fx< n 256) (wire (list 217 n))) (t (wire (list 218 1 (fx- n 256))))) body)))
+
+;; A decoded two-entry map with n- and m-byte descending keys re-emits straight from its tape, alone and nested.
+(def- pair-wire-ok? ((n i64) (m i64)) -> bool
+  (let* ((inner (cat (wire (list 130)) (key-wire n 122) (wire (list 1)) (key-wire m 97) (wire (list 2))))
+         (w (padded 3 (cat inner (wire (list 130 161 122)) inner (wire (list 161 97 145)) inner (wire (list 130 161 97 1 161 98 2)))))
+         ;; Keys of 32 bytes or more only get a tape when the decoder does not have to prove them unique.
+         (short (and (fx< n 32) (fx< m 32))) (cfg (mt/make-mptapecfg 67108864 128 200000 t short)))
+    (and (twins? w (mp/mp-default-opts))
+         (match (mp/mp-decode w) ((res/Ok v) (enc? v w)) (_ nil))
+         (match (mt/mp-tape-decode-raw w (len w) cfg)
+           ((res/Ok r)
+            (let ((emit (lambda ((flags i64) (cap i64))
+                          (strbuf-to-str (mt/mp-tape-emit-top w (mt/mptaperes-tv r) (mt/mptaperes-tlen r) 0 cap flags 128 (mt/mptaperes-items r)
+                                                              (strbuf-new (len w)))))))
+              (and (fx= (mt/mptaperes-flags r) (if short 3 1)) (equal (emit 9 (len w)) w) (equal (emit 9 (fx- (len w) 1)) "")
+                   (equal (emit 3 (len w)) "") (equal (emit 5 (len w)) "") (equal (emit 16 (len w)) ""))))
+           (_ nil)))))
+
+;; Descending pair keys: inline, tagged and long lengths, plus duplicates and wider maps that must still be refused.
+(def- pair-maps? () -> bool
+  (let* ((loose (mp/mpopts-with-reject-duplicate-keys? (mp/mp-default-opts) nil))
+         (cfg (mt/make-mptapecfg 67108864 128 200000 t nil))
+         (emit9 (lambda ((w str))
+                  (match (mt/mp-tape-decode-raw w (len w) cfg)
+                    ((res/Ok r) (strbuf-len (mt/mp-tape-emit-top w (mt/mptaperes-tv r) (mt/mptaperes-tlen r) 0 (len w) 9 128 (mt/mptaperes-items r)
+                                                                 (strbuf-new (len w)))))
+                    (_ -1))))
+         (dup? (lambda ((k str))
+                 (let ((w (padded 1 (cat (wire (list 130)) k (wire (list 1)) k (wire (list 2))))))
+                   (and (fx= (emit9 w) 0) (twins? w loose)
+                        (match (mp/mp-decode-opts w loose) ((res/Ok v) (equal (mp/mp-encode v) (res/Err "msgpack: duplicate map key"))) (_ nil))
+                        (equal (mp/mp-decode w) (res/Err "msgpack: duplicate map key"))))))
+         (three (padded 1 (wire (list 131 161 99 1 161 98 2 161 97 3))))
+         (long3 (lambda ((c i64)) (padded 1 (cat (wire (list 131)) (key-wire 32 97) (wire (list 1)) (key-wire 32 98) (wire (list 2))
+                                                 (key-wire 32 c) (wire (list 3))))))
+         (root (cat (wire (list 130 161 122)) (sub (padded 0 "") 1 264) (wire (list 161 97 1))))
+         (emit-root (lambda ((flags i64))
+                      (match (mt/mp-tape-decode-raw root (len root) cfg)
+                        ((res/Ok r) (strbuf-len (mt/mp-tape-emit-top root (mt/mptaperes-tv r) (mt/mptaperes-tlen r) 0 (len root) flags 128 5
+                                                                     (strbuf-new (len root)))))
+                        (_ -1)))))
+    (and (pair-wire-ok? 1 1) (pair-wire-ok? 2 2) (pair-wire-ok? 1 0) (pair-wire-ok? 6 6) (pair-wire-ok? 7 7) (pair-wire-ok? 7 5)
+         (pair-wire-ok? 6 9) (pair-wire-ok? 31 31) (pair-wire-ok? 32 32) (pair-wire-ok? 40 3) (pair-wire-ok? 2 300) (pair-wire-ok? 300 300)
+         (dup? (key-wire 0 0)) (dup? (key-wire 2 98)) (dup? (key-wire 6 98)) (dup? (key-wire 7 98)) (dup? (key-wire 32 98)) (dup? (key-wire 300 98))
+         (fx= (emit9 (long3 99)) (len (long3 99))) (fx= (emit9 (long3 98)) 0) (fx= (emit9 (long3 97)) 0)
+         (fx= (emit-root 9) (len root)) (fx= (emit-root 3) 0) (fx= (emit-root 5) 0) (fx= (emit-root 1) (len root))
+         (fx= (emit9 (padded 1 (wire (list 131 161 98 1 161 97 2 161 98 3)))) 0)
+         (fx= (emit9 three) 0) (twins? three (mp/mp-default-opts)))))
+
+;; Encodes both values n times, checking the exact bytes.
+(def- re-encodes? ((n i64) (v mp/MpVal) (w str) (outer mp/MpVal) (want str)) -> bool
+  (or (fx= n 0) (and (enc? v w) (enc? outer want) (re-encodes? (fx- n 1) v w outer want))))
+
+;; Re-encodes 1,000 decoded two-entry maps with descending keys 32 times, as the root tape and again inside a built array. Output
+;; is the same without the pair shortcut, so tests/run_pkg_test.aln runs this alone and bounds its ALLOC_BYTES.
+(def pair-map-allocs () -> str
+  (let* ((w (cat (wire (list 220 3 232)) (rep-wire (wire (list 130 164 110 97 109 101 161 120 162 105 100 7)) 1000 (strbuf-new 12000))))
+         (v (val (mp/mp-decode w))) (outer (val (mp/mp-array (list v)))) (want (cat (wire (list 145)) w)))
+    (if (re-encodes? 32 v w outer want) "PAIR_MAP_ALLOCS_OK" "FAIL pair map re-encoding")))
+
+;; Places one invalid byte, then one two-byte character, at index i of an n-byte text in both the small and tape decoders.
+(def- text-pos-ok? ((n i64) (i i64)) -> bool
+  (let* ((pre (rep-wire "a" i (strbuf-new 80)))
+         (item (lambda ((mid str)) (cat (if (fx< n 32) (wire (list (fx+ 160 n))) (wire (list 217 n)))
+                                        pre mid (rep-wire "b" (fx- (fx- n i) (len mid)) (strbuf-new 80)))))
+         (bad (item (wire (list 169)))) (good (if (fx< (fx+ i 1) n) (item (wire (list 195 169))) (item "z")))
+         (e (res/Err "msgpack: invalid UTF-8")) (body (mp/mp-str (sub bad (if (fx< n 32) 1 2) (len bad)))))
+    (and (equal (mp/mp-decode bad) e) (equal (mp/mp-decode (padded 1 bad)) e) (equal (mp/mp-encode (val body)) e)
+         (recode? good good) (recode? (padded 1 good) (padded 1 good)))))
+
+;; Covers every invalid-byte position for text lengths on both sides of each word-sized validation path.
+(def- text-positions? ((ns (list i64)) (i i64)) -> bool
+  (cond ((null ns) t) ((fx>= i (car ns)) (text-positions? (cdr ns) 0))
+        (t (and (text-pos-ok? (car ns) i) (text-positions? ns (fx+ i 1))))))
+
+;; Regression: a nested forged ext whose offset plus length wraps past 2^60 was materialized as a truncated payload.
+(def- nested-ext-wrap-regression? () -> bool
+  (let* ((tape (val (mp/mp-decode (padded 0 ""))))
+         (forge (lambda ((off i64) (n i64) (sz i64)) (as-mpval (vec (data-tag tape) "hello" (fill-mp-tv (list 26 (fxor 12 (fxor (fxshl 1 4) (fxshl n 12))) off) 0 (i64-vec-make 3 0)) 3 sz 2 1 7))))
+         (shape (res/Err "msgpack: invalid MessagePack value shape"))
+         (pair-of (lambda ((kc i64) (dc i64)) (as-mpval (vec (data-tag tape) "" (fill-mp-tv (list 42 3 3) 0 (i64-vec-make 3 0)) 3 3 kc dc 7))))
+         (refused? (lambda ((v mp/MpVal)) (and (res/none-p (mp/mp-items v)) (equal (mp/mp-encode v) shape) (equal (mp/mp-to-json v) shape)))))
+    (and (refused? (forge 1152921504606846975 100 104)) (refused? (forge 1152921504606846900 100 104)) (refused? (forge 6 100 104))
+         ;; An unsigned tape word with a negative payload is forged even though its size would add up.
+         (refused? (as-mpval (vec (data-tag tape) "" (fill-mp-tv (list 26 -77) 0 (i64-vec-make 2 0)) 2 2 2 1 7)))
+         ;; Two exts of -3 and 3 bytes add up to the sealed 4 bytes, so only the length sign gives the first one away.
+         (refused? (as-mpval (vec (data-tag tape) "hello" (fill-mp-tv (list 42 (fxor 28 (fxshl -3 12)) 3 (fxor 28 (fxshl 3 12)) 1) 0 (i64-vec-make 5 0)) 5 4 3 1 7)))
+         (res/some-p (mp/mp-items (pair-of 3 1))) (refused? (pair-of 4 1)) (res/none-p (mp/mp-items (pair-of 3 2)))
+         (refused? (forge 0 100 104)) (refused? (forge -1 3 7)) (refused? (forge 3 3 7)) (refused? (forge 1 3 8)) (refused? (forge 1 3 6))
+         (res/some-p (mp/mp-items (forge 1 3 7))) (res/ok-p (mp/mp-encode (forge 2 3 7))))))
+
+;; Checks n times that converting v to JSON reports a malformed value.
+(def- json-refused? ((n i64) (v mp/MpVal)) -> bool
+  (or (fx= n 0) (and (equal (mp/mp-to-json v) (res/Err "msgpack: invalid MessagePack value shape")) (json-refused? (fx- n 1) v))))
+
+;; Writes the tape word w at every second index of tv from i on.
+(def- every-other ((i i64) (w i64) (tv !i64-vec)) -> i64-vec
+  (if (fx>= i (len tv)) tv (every-other (fx+ i 2) w (i64-vec-set tv i w))))
+
+;; Forged tapes whose 20,000 texts are all the same 100,000 bytes of two-byte characters, far more than the sealed size: a flat
+;; array sealed at 10 bytes, and one array around each text with a seal that only the first fits. Converts each n times.
+(def- forged-texts? ((n i64)) -> bool
+  (let* ((tape (val (mp/mp-decode (padded 0 "")))) (src (rep-wire (wire (list 195 169)) 50000 (strbuf-new 100000)))
+         (text (fxor 8 (fxshl 100000 4))) (root (fxor 10 (fxshl 20000 4)))
+         (forge (lambda ((tv i64-vec) (sz i64) (depth i64)) (as-mpval (vec (data-tag tape) src tv (len tv) sz (len tv) depth 7)))))
+    (and (json-refused? n (forge (i64-vec-set (i64-vec-make 20001 text) 0 root) 10 1))
+         (json-refused? n (forge (i64-vec-set (every-other 1 26 (i64-vec-make 40001 text)) 0 root) 100010 2)))))
+
+;; Conversion must not scan the excess text of forged-texts? again for each item. The result is the same if it does, but takes
+;; seconds, so tests/run_pkg_test.aln runs these 100 conversions alone with a 5 second limit, 50 ms for each on average.
+(def forged-text-time () -> str (if (forged-texts? 50) "FORGED_TEXT_TIME_OK" "FAIL forged oversized text"))
+
 ;; Returns the success marker only after every pure conformance section passes.
 (def main () -> str
   (cond
@@ -815,4 +1069,12 @@
     ((not (scalar-caps?)) "FAIL exact scalar byte and item caps")
     ((not (short-utf8?)) "FAIL short UTF-8 boundaries")
     ((not (forged-child-count?)) "FAIL forged child item count")
+    ((not (tape-tree-twins?)) "FAIL tape and tree decoder parity")
+    ((not (tape-json?)) "FAIL direct tape to JSON")
+    ((not (json-error-order?)) "FAIL first JSON error of a tape")
+    ((not (pair-maps?)) "FAIL descending two-entry maps")
+    ((not (equal (pair-map-allocs) "PAIR_MAP_ALLOCS_OK")) "FAIL descending two-entry map re-encoding")
+    ((not (text-positions? (list 1 2 3 4 5 7 8 9 15 16 17 31 32 33 47 48 49 65) 0)) "FAIL UTF-8 positions")
+    ((not (nested-ext-wrap-regression?)) "FAIL nested ext tape wraparound")
+    ((not (forged-texts? 1)) "FAIL forged oversized text")
     (t "ALL_TESTS_PASSED")))
