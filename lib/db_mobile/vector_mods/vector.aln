@@ -53,10 +53,6 @@
   ;; Maximum allowed lane magnitude (2^30, guaranteeing finite f32 squared norms <= 2^72, section 8.2).
   (def VEC-MAX-LANE-MAG () -> f64 1073741824.0)
 
-  ;; Next f64 above the square of VEC-MAX-LANE-MAG. One `f64<` on a rounded square accepts |x| <= 2^30 and rejects NaN
-  ;; (the next f64 above 2^30 squares to 2^60 + 512).
-  (def- VEC-LANE-SQ-BOUND () -> f64 1152921504606847232.0)
-
   ;; Minimum f64 squared norm for cosine vectors (2^-100, else VecDegenerate, section 8.3).
   (def VEC-COSINE-MIN-NORM2 () -> f64 7.888609052210118e-31)
 
@@ -224,7 +220,7 @@
       (let* (((o1 !f64-vec) (f64-vec-set out i (vec-ref v i)))
              (x (f64-vec-ref o1 i))
              (sq (f64* x x)))
-        (if (f64< sq (VEC-LANE-SQ-BOUND))
+        (if (f64< sq (vsv/lane-sq-bound))
           (load-lanes v (fx+ i 1) dim (f64+ n2 sq) o1)
           (f64-vec-set o1 dim -1.0)))))
 
@@ -263,37 +259,38 @@
       ((not (fx= (vec-len raw) dim)) (res/Err (VecBadDim)))
       (t (canon-lanes metric dim (load-lanes raw 0 dim 0.0 (f64-vec-make (fx+ dim 1) 0.0))))))
 
-  ;; Zero-branch IEEE-754 bit-exact lane invalidity bit (bit 63 == 1 iff NaN, +-Inf, |x| > 2^30, or -0.0).
-  (defmacro lane-bad-bit63 (x)
-    `(let* ((__b (f64->bits ,x))
-            (__ab (u64-and __b 9223372036854775807)))
-       (u64-or (u64- 4742290407621132288 __ab) (u64-and __b (u64-not (u64- __b 1))))))
-
-  ;; Scalar tail for `check-canon-f32-loop`, checking accumulated bit-63 invalidity once at exit.
-  (def- check-canon-f32-tail ((fv f32-vec) (i i64) (dim i64) (n2 f64) (bad int)) -> (res/Result f64 VecErr)
+  ;; Scalar tail for `check-canon-f32-loop` using pure unboxed f64 bounds (no u64/bits boxing).
+  (def- check-canon-f32-tail ((fv f32-vec) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
     (if (fx>= i dim)
-      (if (u64= (u64-shr bad 63) 0) (res/Ok n2) (res/Err (VecBadLane)))
-      (let ((x (f32-vec-ref fv i)))
-        (check-canon-f32-tail fv (fx+ i 1) dim (f64+ n2 (f64* x x)) (u64-or bad (lane-bad-bit63 x))))))
+      (res/Ok n2)
+      (let* ((x (f32-vec-ref fv i))
+             (s (f64* x x)))
+        (if (or (not (f64< s (vsv/lane-sq-bound))) (and (f64= s 0.0) (vsv/nz-f64-p x)))
+          (res/Err (VecBadLane))
+          (check-canon-f32-tail fv (fx+ i 1) dim (f64+ n2 s))))))
 
-  ;; Validate an already-canonical `f32-vec` (4x-unrolled, zero branches inside loop, single backedge -> #505 BCE, exact order).
-  (def- check-canon-f32-loop ((fv f32-vec) (i i64) (dim i64) (n2 f64) (bad int)) -> (res/Result f64 VecErr)
+  ;; Validate canonical `f32-vec` (4x unrolled, pure unboxed f64 range + `-0.0` check, exact left-to-right `n2`).
+  ;; For every IEEE-754 binary32 lane, `x*x < vsv/lane-sq-bound` iff finite and `|x| <= 2^30`; `x*x == 0.0` iff `x == +-0.0`.
+  (def- check-canon-f32-loop ((fv f32-vec) (i i64) (dim i64) (n2 f64)) -> (res/Result f64 VecErr)
     (if (fx> (fx+ i 4) dim)
-      (check-canon-f32-tail fv i dim n2 bad)
+      (check-canon-f32-tail fv i dim n2)
       (let* ((x0 (f32-vec-ref fv i)) (x1 (f32-vec-ref fv (fx+ i 1)))
              (x2 (f32-vec-ref fv (fx+ i 2))) (x3 (f32-vec-ref fv (fx+ i 3)))
-             (b1 (u64-or (u64-or bad (lane-bad-bit63 x0)) (lane-bad-bit63 x1)))
-             (b2 (u64-or (u64-or b1 (lane-bad-bit63 x2)) (lane-bad-bit63 x3)))
-             (a0 (f64+ n2 (f64* x0 x0)))
-             (a1 (f64+ a0 (f64* x1 x1)))
-             (a2 (f64+ a1 (f64* x2 x2))))
-        (check-canon-f32-loop fv (fx+ i 4) dim (f64+ a2 (f64* x3 x3)) b2))))
+             (s0 (f64* x0 x0)) (s1 (f64* x1 x1)) (s2 (f64* x2 x2)) (s3 (f64* x3 x3)))
+        (cond
+          ((not (and (f64< s0 (vsv/lane-sq-bound)) (f64< s1 (vsv/lane-sq-bound))
+                     (f64< s2 (vsv/lane-sq-bound)) (f64< s3 (vsv/lane-sq-bound))))
+           (res/Err (VecBadLane)))
+          ((and (or (f64= s0 0.0) (f64= s1 0.0) (f64= s2 0.0) (f64= s3 0.0))
+                (or (vsv/nz-f64-p x0) (vsv/nz-f64-p x1) (vsv/nz-f64-p x2) (vsv/nz-f64-p x3)))
+           (res/Err (VecBadLane)))
+          (t (check-canon-f32-loop fv (fx+ i 4) dim (f64+ (f64+ (f64+ (f64+ n2 s0) s1) s2) s3)))))))
 
   ;; Validate canonical `f32-vec` against `(metric, dim)` without re-normalizing (for decode and recovery).
   (def vec-validate-canon-f32 ((metric VecMetric) (dim i64) (fv f32-vec)) -> (res/Result bool VecErr)
     (if (not (fx= (f32-vec-len fv) dim))
       (res/Err (VecBadDim))
-      (let-result ((n2 (check-canon-f32-loop fv 0 dim 0.0 0)))
+      (let-result ((n2 (check-canon-f32-loop fv 0 dim 0.0)))
         (match metric
           ((MetricCosine) (if (vsv/cosine-unit-p dim n2) (res/Ok t) (res/Err (VecDegenerate))))
           (_ (res/Ok t))))))
@@ -326,11 +323,10 @@
       ((MetricIP) (canon-zero (f64- 0.0 (slab-sum nil q slab base 0 dim 0.0))))
       ((MetricCosine) (canon-zero (f64- 1.0 (slab-sum nil q slab base 0 dim 0.0))))))
 
-  ;; Check public vector lengths before using the same fixed-order kernel as slab rescoring.
+  ;; Delegate standalone (base == 0) distance scoring to `vsv/vseg-scalar-dist` (zero branch per 4 lanes).
   (def vec-scalar-dist ((metric VecMetric) (dim i64) (a f32-vec) (b f32-vec)) -> f64
-    (if (or (fx< dim 0) (fx> dim (f32-vec-len a)) (fx> dim (f32-vec-len b)))
-      0.0
-      (vec-scalar-dist-slab metric dim a b 0)))
+    (let ((mc (match metric ((MetricL2) 0) ((MetricCosine) 1) ((MetricIP) 2))))
+      (vsv/vseg-scalar-dist mc dim a b)))
 
   ;; Copy `dim` canonical lanes from HNSW slab starting at `base` into affine `!f32-vec` (tail-rec).
   (def- copy-slab-row ((slab f32-vec) (base i64) (i i64) (dim i64) (out !f32-vec)) -> f32-vec
@@ -1160,7 +1156,7 @@
     (if (fx>= i dim)
       (f64-vec-set out dim n2)
       (let* ((x (bytes-f64-at raw (fx+ pos 1))) (sq (f64* x x)))
-        (if (and (fx= (at raw pos) 4) (f64< sq (VEC-LANE-SQ-BOUND)))
+        (if (and (fx= (at raw pos) 4) (f64< sq (vsv/lane-sq-bound)))
           (load-mv-lanes raw (fx+ pos 9) (fx+ i 1) dim (f64+ n2 sq) (f64-vec-set out i x))
           (f64-vec-set out dim -1.0)))))
 

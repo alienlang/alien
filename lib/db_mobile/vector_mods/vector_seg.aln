@@ -732,7 +732,7 @@
   (def- freeze-admh! ((out !u8-vec) (n i64)) -> str
     (bytes-from-tvec out 0 n))
 
-  ;; Widen the binary32 lanes into the unpadded binary64 row, four at a time.
+  ;; Widen binary32 lanes into the unpadded binary64 row, four at a time.
   ;; Grouped stores share the index and bounds work that a one-lane loop repeats.
   (def- write-admh-f64-row! ((slab f32-vec) (i i64) (end i64) (off i64) (out !u8-vec)) -> !u8-vec
     (cond
@@ -1067,46 +1067,38 @@
                   (not (fx= (bytes-u32-at raw 4) (ADMV-SNAP-VERSION))))
             (res/Err (vc/VecBadSegment))
             (let* ((tid (bytes-u32-at raw 8)) (cid (bytes-u32-at raw 12))
-                   (dim (bytes-u32-at raw 16)) (m (code->metric (bytes-u32-at raw 20)))
-                   (mp (bytes-u32-at raw 24)) (ef (bytes-u32-at raw 28))
-                   (ml (u32->i32 (bytes-u32-at raw 32))) (ep (u32->i32 (bytes-u32-at raw 36)))
-                   (n (bytes-u32-at raw 40)) (nlive (bytes-u32-at raw 44))
-                   (voff (bytes-u32-at raw 48)) (goff (bytes-u32-at raw 52))
-                   (poff (bytes-u32-at raw 56)) (toff (bytes-u32-at raw 60))
-                   (flags (bytes-u32-at raw 64)) (prng (bytes-u32-at raw 68))
-                   (utot (bytes-u32-at raw 72)) (resv (bytes-u32-at raw 76))
-                   (slab-lanes (cd/mul-u60 n (padded-rw dim))) (graph-lanes (checked-graph-lanes n mp utot)))
-              (cond
-                ((or (null m) (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM))
-                     (fx< mp 2) (fx> mp 255) (fx< ef 1) (fx> ef (ADMV-MAX-EF-CON))
-                     (and (not (fx= flags (ADMV-FLAG-F32))) (not (fx= flags (ADMV-FLAG-F64))))
-                     (not (fx= resv 0)) (fx< n 0) (fx< nlive 0) (fx> nlive n)
-                     (not (fx= voff (ADMV-HDR-BYTES))))
-                 (res/Err (vc/VecBadSegment)))
-                ((and (fx= n 0) (or (not (fx= ml -1)) (not (fx= ep -1)) (not (fx= utot 0))))
-                 (res/Err (vc/VecBadSegment)))
-                ((and (fx> n 0)
-                      (or (fx< ml 0) (fx> ml (ADMV-MAX-LEVEL)) (fx< ep 0) (fx>= ep n)
-                          (fx< utot 0) (fx> utot (cd/mul-u60 n ml))))
-                 (res/Err (vc/VecBadSegment)))
-                ((or (fx< slab-lanes 0) (fx> slab-lanes (ADMV-MAX-SLAB-LANES))
-                     (fx< graph-lanes 0))
-                 (res/Err (vc/VecBadSegment)))
-                (t (res/Ok (make-admvheader tid cid dim m mp ef ml ep n nlive
-                                            voff goff poff toff flags prng utot))))))))))
+                   (dim (bytes-u32-at raw 16)) (mc (bytes-u32-at raw 20))
+                   (m (code->metric mc)) (mp (bytes-u32-at raw 24))
+                   (ef (bytes-u32-at raw 28)) (ml (u32->i32 (bytes-u32-at raw 32)))
+                   (ep (u32->i32 (bytes-u32-at raw 36))) (n (bytes-u32-at raw 40))
+                   (nlive (bytes-u32-at raw 44)) (voff (bytes-u32-at raw 48))
+                   (goff (bytes-u32-at raw 52)) (poff (bytes-u32-at raw 56))
+                   (toff (bytes-u32-at raw 60)) (flags (bytes-u32-at raw 64))
+                   (prng (bytes-u32-at raw 68)) (utot (bytes-u32-at raw 72))
+                   (resv (bytes-u32-at raw 76)))
+              (if (or (null m) (not (vsv/validate-admh-hdr-fields dim mc mp ef ml ep n nlive voff flags utot resv)))
+                (res/Err (vc/VecBadSegment))
+                (res/Ok (make-admvheader tid cid dim m mp ef ml ep n nlive
+                                         voff goff poff toff flags prng utot)))))))))
 
-  ;; Compute exact canonical f64 squared norm over canonical f32 lanes `v[base..base+dim)` (for L2 norm lane).
-  (def- canon-f32-row-norm2 ((v f32-vec) (base i64) (j i64) (dim i64) (acc f64)) -> f64
-    (if (fx>= j dim)
-      acc
-      (let ((x (f32-vec-ref v (fx+ base j))))
-        (canon-f32-row-norm2 v base (fx+ j 1) dim (f64+ acc (f64* x x))))))
+  ;; Compute exact left-to-right f64 squared norm directly from raw f32 bytes (2x unrolled, zero temp copy).
+  (def- canon-f32-bytes-norm2 ((raw str) (pos i64) (end i64) (acc f64)) -> f64
+    (cond
+      ((fx<= (fx+ pos 8) end)
+       (let* ((x0 (bytes-f32-at raw pos)) (x1 (bytes-f32-at raw (fx+ pos 4))))
+         (canon-f32-bytes-norm2 raw (fx+ pos 8) end (f64+ (f64+ acc (f64* x0 x0)) (f64* x1 x1)))))
+      ((fx>= pos end) acc)
+      (t
+       (let ((x (bytes-f32-at raw pos)))
+         (canon-f32-bytes-norm2 raw (fx+ pos 4) end (f64+ acc (f64* x x)))))))
 
-  ;; Compute exact canonical f64 squared norms for L2 f32 rows `u..n-1` (tail-rec).
-  (def- fill-l2-norms ((vraw f32-vec) (u i64) (n i64) (dim i64) (norms !f64-vec)) -> f64-vec
+  ;; Compute exact canonical f64 squared norms for L2 f32 rows `u..n-1` directly from `raw` (zero temp slab alloc).
+  (def- fill-l2-norms ((raw str) (pos i64) (dim-bytes i64) (u i64) (n i64) (norms !f64-vec)) -> f64-vec
     (if (fx>= u n)
       norms
-      (fill-l2-norms vraw (fx+ u 1) n dim (f64-vec-set norms u (canon-f32-row-norm2 vraw (fx* u dim) 0 dim 0.0)))))
+      (let ((end (fx+ pos dim-bytes)))
+        (fill-l2-norms raw end dim-bytes (fx+ u 1) n
+                       (f64-vec-set norms u (canon-f32-bytes-norm2 raw pos end 0.0))))))
 
   ;; Assemble padded HNSW `flat` slab bytes from `raw` via zero-alloc `strbuf-push-slice!` + zero-pad (tail-rec).
   (def- pack-flat-f32-sb! ((raw str) (voff i64) (norms f64-vec) (u i64) (n i64) (dim-bytes i64)
@@ -1120,29 +1112,37 @@
                               (strbuf-push-str! sb1 pad-str))))
         (pack-flat-f32-sb! raw voff norms (fx+ u 1) n dim-bytes is-l2 pad-str pad-l2-str sb2))))
 
-  ;; Validate and demote raw f64 or f32 rows `u..n-1` directly from `raw` (`bytes-f64-at` / `bytes-f32-at`, no 64 MiB cap) into affine `flat` + `norms`.
-  (def- decode-raw-rows-to-flat ((raw str) (voff i64) (is-f64 bool) (u i64) (j i64) (n i64) (dim i64) (rw i64)
-                                 (is-l2 bool) (is-cos bool) (n2 f64) (flat !f32-vec) (norms !f64-vec))
+  ;; Inline IEEE-754 validation avoids four cross-module calls per lane on f64 snapshots:
+  ;; sq < vsv/lane-sq-bound accepts finite |x| <= 2^30 and rejects NaN/Inf; vsv/nz-f64-p guards 1.0/x
+  ;; so negative tiny subnormals are never misclassified as -0.0.
+  ;; Validate and demote raw f64 or f32 rows directly from `raw` (no 64 MiB cap) into affine `flat` + `norms`.
+  ;; Uses running byte/lane offsets (`src`, `dst`, `row-end`) so zero multiplies happen per lane, and stays 100% affine.
+  (def- decode-raw-rows-to-flat ((raw str) (src i64) (step i64) (is-f64 bool) (u i64) (dst i64) (row-end i64)
+                                 (n i64) (dim i64) (pad i64) (is-l2 bool) (is-cos bool) (n2 f64)
+                                 (flat !f32-vec) (norms !f64-vec))
       -> (res/Result (pair f32-vec f64-vec) vc/VecErr)
     (cond
       ((fx>= u n) (res/Ok (cons flat norms)))
-      ((fx>= j dim)
+      ((fx>= dst row-end)
        (if (and is-cos (not (vsv/cosine-unit-p dim n2)))
          (res/Err (vc/VecBadSegment))
-         (let* (((flat1 !f32-vec) (if is-l2 (f32-vec-set flat (fx+ (fx* u rw) dim) n2) flat))
-                ((norms1 !f64-vec) (if is-l2 (f64-vec-set norms u n2) norms)))
-           (decode-raw-rows-to-flat raw voff is-f64 (fx+ u 1) 0 n dim rw is-l2 is-cos 0.0 flat1 norms1))))
+         (let* (((flat1 !f32-vec) (if is-l2 (f32-vec-set flat dst n2) flat))
+                ((norms1 !f64-vec) (if is-l2 (f64-vec-set norms u n2) norms))
+                (next-dst (fx+ dst pad)))
+           (decode-raw-rows-to-flat raw src step is-f64 (fx+ u 1) next-dst (fx+ next-dst dim)
+                                    n dim pad is-l2 is-cos 0.0 flat1 norms1))))
       (t
-       (let* ((idx (fx+ (fx* u dim) j))
-              (x (if is-f64 (bytes-f64-at raw (fx+ voff (fxshl idx 3))) (bytes-f32-at raw (fx+ voff (fxshl idx 2))))))
-         (if (or (not (dbt/db-f64-finite-p x)) (vsv/neg-zero-p x) (f64> (vsv/f64-abs x) (vc/VEC-MAX-LANE-MAG)))
+       (let* ((x (if is-f64 (bytes-f64-at raw src) (bytes-f32-at raw src)))
+              (sq (f64* x x)))
+         (if (or (not (f64< sq (vsv/lane-sq-bound))) (vsv/nz-f64-p x))
            (res/Err (vc/VecBadSegment))
-           (let* ((dst (fx+ (fx* u rw) j))
-                  ((flat1 !f32-vec) (f32-vec-set flat dst x))
+           (let* (((flat1 !f32-vec) (f32-vec-set flat dst x))
                   (r (f32-vec-ref flat1 dst))
-                  ((flat2 !f32-vec) (if (f64= r 0.0) (f32-vec-set flat1 dst 0.0) flat1))
-                  (c (if (f64= r 0.0) 0.0 r)))
-             (decode-raw-rows-to-flat raw voff is-f64 u (fx+ j 1) n dim rw is-l2 is-cos (f64+ n2 (f64* c c)) flat2 norms)))))))
+                  (is-z (f64= r 0.0))
+                  ((flat2 !f32-vec) (if is-z (f32-vec-set flat1 dst 0.0) flat1))
+                  (c (if is-z 0.0 r)))
+             (decode-raw-rows-to-flat raw (fx+ src step) step is-f64 u (fx+ dst 1) row-end
+                                      n dim pad is-l2 is-cos (f64+ n2 (f64* c c)) flat2 norms)))))))
 
   ;; Decode and validate node levels + prefix sums `up-off` (tail-rec).
   (def- decode-levels ((raw str) (off i64) (u i64) (n i64) (ml i64) (sum i64) (max-seen i64)
@@ -1155,64 +1155,64 @@
           (decode-levels raw off (fx+ u 1) n ml (fx+ sum lv) (imax max-seen lv)
                          (i32-vec-set lvls u lv) (i32-vec-set uoff u sum))))))
 
-  ;; Single-pass O(V+E0) layer-0 CSR validation + in-place fill, tail-calling `fill-up-checked` on `!i32-vec` `seen`/`g`.
-  (def- fill-l0-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (j i64) (np i64) (dst i64) (cnt i64)
+  ;; Single-pass O(V+E0) layer-0 CSR validation + in-place fill (`np < end` inner loop, `gen` hoisted),
+  ;; tail-calling `fill-up-checked` on `!i32-vec` `seen`/`g`. `gen == 0` starts node `u`; `gen > 0` finishes it.
+  (def- fill-l0-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (np i64) (end i64) (dst i64) (gen i64)
                          (n i64) (m i64) (e0 i64) (b0 i64) (up-off-pos i64) (up-nbr-pos i64) (eu i64)
                          (up-base i64) (lvls i32-vec) (uoff i32-vec) (seen !i32-vec) (g !i32-vec))
       -> (values bool i32-vec)
     (cond
+      ((fx< np end)
+       (let ((v (bytes-u32-at raw np)))
+         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx= (i32-vec-ref seen v) gen))
+           (values nil g)
+           (fill-l0-checked raw off-pos nbr-pos u (fx+ np 4) end (fx+ dst 1) gen
+                            n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
+                            (i32-vec-set seen v gen) (i32-vec-set g dst v)))))
+      ((fx> gen 0)
+       (fill-l0-checked raw off-pos nbr-pos (fx+ u 1) 0 0 0 0 n m e0 b0 up-off-pos up-nbr-pos eu up-base
+                        lvls uoff seen g))
       ((fx>= u n)
-       (fill-up-checked raw up-off-pos up-nbr-pos 0 1 -1 0 0 0 n m eu up-base lvls uoff seen g))
-      ((fx< j 0)
+       (fill-up-checked raw up-off-pos up-nbr-pos 0 1 0 0 0 0 n m eu up-base lvls uoff seen g))
+      (t
        (let* ((lo (bytes-u32-at raw (fx+ off-pos (fxshl u 2))))
               (hi (bytes-u32-at raw (fx+ off-pos (fxshl (fx+ u 1) 2))))
               (c (fx- hi lo)))
          (if (or (fx< lo 0) (fx< c 0) (fx> c (fx* 2 m)) (fx> hi e0))
            (values nil g)
-           (let ((d0 (fx* u b0)))
-             (fill-l0-checked raw off-pos nbr-pos u 0 (fx+ nbr-pos (fxshl lo 2)) (fx+ d0 1) c
+           (let ((d0 (fx* u b0))
+                 (np0 (fx+ nbr-pos (fxshl lo 2))))
+             (fill-l0-checked raw off-pos nbr-pos u np0 (fx+ np0 (fxshl c 2)) (fx+ d0 1) (fx+ u 1)
                               n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
-                              seen (i32-vec-set g d0 c))))))
-      ((fx>= j cnt)
-       (fill-l0-checked raw off-pos nbr-pos (fx+ u 1) -1 0 0 0 n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
-                        seen g))
-      (t
-       (let ((v (bytes-u32-at raw np))
-             (gen (fx+ u 1)))
-         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx= (i32-vec-ref seen v) gen))
-           (values nil g)
-           (fill-l0-checked raw off-pos nbr-pos u (fx+ j 1) (fx+ np 4) (fx+ dst 1) cnt
-                            n m e0 b0 up-off-pos up-nbr-pos eu up-base lvls uoff
-                            (i32-vec-set seen v gen) (i32-vec-set g dst v)))))))
+                              seen (i32-vec-set g d0 c))))))))
 
-  ;; Single-pass O(V+Eu) upper-layer CSR validation + in-place fill into `!i32-vec` `g` (zero COW, tail-rec).
-  (def- fill-up-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (l i64) (j i64) (np i64) (dst i64) (cnt i64)
+  ;; Single-pass O(V+Eu) upper-layer CSR validation + in-place fill (`np < end` inner loop, `gen` hoisted, zero COW).
+  (def- fill-up-checked ((raw str) (off-pos i64) (nbr-pos i64) (u i64) (l i64) (np i64) (end i64) (dst i64) (gen i64)
                          (n i64) (m i64) (eu i64) (up-base i64) (lvls i32-vec) (uoff i32-vec)
                          (seen !i32-vec) (g !i32-vec)) -> (values bool i32-vec)
     (cond
+      ((fx< np end)
+       (let ((v (bytes-u32-at raw np)))
+         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx< (i32-vec-ref lvls v) l) (fx= (i32-vec-ref seen v) gen))
+           (values nil g)
+           (fill-up-checked raw off-pos nbr-pos u l (fx+ np 4) end (fx+ dst 1) gen
+                            n m eu up-base lvls uoff (i32-vec-set seen v gen) (i32-vec-set g dst v)))))
+      ((fx> gen 0)
+       (fill-up-checked raw off-pos nbr-pos u (fx+ l 1) 0 0 0 0 n m eu up-base lvls uoff seen g))
       ((fx>= u n) (values t g))
       ((fx> l (i32-vec-ref lvls u))
-       (fill-up-checked raw off-pos nbr-pos (fx+ u 1) 1 -1 0 0 0 n m eu up-base lvls uoff seen g))
-      ((fx< j 0)
+       (fill-up-checked raw off-pos nbr-pos (fx+ u 1) 1 0 0 0 0 n m eu up-base lvls uoff seen g))
+      (t
        (let* ((blk (fx+ (i32-vec-ref uoff u) (fx- l 1)))
               (lo (bytes-u32-at raw (fx+ off-pos (fxshl blk 2))))
               (hi (bytes-u32-at raw (fx+ off-pos (fxshl (fx+ blk 1) 2))))
               (c (fx- hi lo)))
          (if (or (fx< lo 0) (fx< c 0) (fx> c m) (fx> hi eu))
            (values nil g)
-           (let ((d0 (fx+ up-base (fx* blk (fx+ m 1)))))
-             (fill-up-checked raw off-pos nbr-pos u l 0 (fx+ nbr-pos (fxshl lo 2)) (fx+ d0 1) c
-                              n m eu up-base lvls uoff seen (i32-vec-set g d0 c))))))
-      ((fx>= j cnt)
-       (fill-up-checked raw off-pos nbr-pos u (fx+ l 1) -1 0 0 0 n m eu up-base lvls uoff seen g))
-      (t
-       (let* ((blk (fx+ (i32-vec-ref uoff u) (fx- l 1)))
-              (v (bytes-u32-at raw np))
-              (gen (fx+ (fx+ n 1) blk)))
-         (if (or (fx< v 0) (fx>= v n) (fx= v u) (fx< (i32-vec-ref lvls v) l) (fx= (i32-vec-ref seen v) gen))
-           (values nil g)
-           (fill-up-checked raw off-pos nbr-pos u l (fx+ j 1) (fx+ np 4) (fx+ dst 1) cnt n m eu up-base lvls uoff
-                            (i32-vec-set seen v gen) (i32-vec-set g dst v)))))))
+           (let ((d0 (fx+ up-base (fx* blk (fx+ m 1))))
+                 (np0 (fx+ nbr-pos (fxshl lo 2))))
+             (fill-up-checked raw off-pos nbr-pos u l np0 (fx+ np0 (fxshl c 2)) (fx+ d0 1)
+                              (fx+ (fx+ n 1) blk) n m eu up-base lvls uoff seen (i32-vec-set g d0 c))))))))
 
   ;; Decode and validate CSR multi-layer adjacency lists into HNSW `(levels . (up-off . graph))` in O(V+E).
   (def- decode-graph-section ((raw str) (hdr AdmvHeader))
@@ -1254,7 +1254,7 @@
                             (not (fx= (bytes-u32-at raw up-off-pos) 0)))
                       (res/Err (vc/VecBadSegment))
                       (bind (ok g2)
-                            (fill-l0-checked raw l0-off-pos l0-nbr-pos 0 -1 0 0 0 n m e0 b0
+                            (fill-l0-checked raw l0-off-pos l0-nbr-pos 0 0 0 0 0 n m e0 b0
                                              up-off-pos up-nbr-pos eu (fx* cap b0) lvls uoff
                                              (i32-vec-make (imax n 1) 0) (i32-vec-make (fx+ glen 520) 0))
                         (if (not ok)
@@ -1342,23 +1342,23 @@
            (voff (admvheader-vec-off hdr))
            (is-l2 (match (admvheader-metric hdr) ((vc/MetricL2) t) (_ nil)))
            (is-cos (match (admvheader-metric hdr) ((vc/MetricCosine) t) (_ nil)))
-           (tot-lanes (fx* n dim))
            (is-f64 (fx= (admvheader-flags hdr) (ADMV-FLAG-F64))))
       (cond
         ((or is-f64 (fx> (len raw) 67108864) (fx> (fx* cap rw) 16777216))
-         (decode-raw-rows-to-flat raw voff is-f64 0 0 n dim rw is-l2 is-cos 0.0
+         (decode-raw-rows-to-flat raw voff (if is-f64 8 4) is-f64 0 0 dim n dim (fx- rw dim) is-l2 is-cos 0.0
                                   (f32-vec-make (fx* cap rw) 0.0) (f64-vec-make cap 0.0)))
         ((not (ext-bytes-f32-certify-slab (ext-bytes-from-str raw) voff n dim (if is-cos 1 0)))
          (res/Err (vc/VecBadSegment)))
         (t
-         (let* ((norms (if is-l2
-                         (fill-l2-norms (bytes-to-f32-vec raw voff tot-lanes) 0 n dim (f64-vec-make cap 0.0))
+         (let* ((dim-bytes (fxshl dim 2))
+                (norms (if is-l2
+                         (fill-l2-norms raw voff dim-bytes 0 n (f64-vec-make cap 0.0))
                          (f64-vec-make cap 0.0)))
                 (pad-lanes (fx- rw dim))
                 (pad-str (strbuf-to-str (su/push-zeros! (strbuf-new (fx* pad-lanes 4)) (fx* pad-lanes 4))))
                 (pad-l2-str (strbuf-to-str (su/push-zeros! (strbuf-new (fx* (fx- pad-lanes 1) 4))
                                                            (fx* (fx- pad-lanes 1) 4))))
-                (slab-bytes (pack-flat-f32-sb! raw voff norms 0 n (fx* dim 4) is-l2 pad-str pad-l2-str
+                (slab-bytes (pack-flat-f32-sb! raw voff norms 0 n dim-bytes is-l2 pad-str pad-l2-str
                                                (strbuf-new (fx* (fx* cap rw) 4)))))
            (res/Ok (cons (bytes-to-f32-vec slab-bytes 0 (fx* cap rw)) norms)))))))
 
