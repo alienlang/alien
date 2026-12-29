@@ -69,7 +69,7 @@
   (def- FN-MK-VNODE () -> i64 21)
   (def- FN-MK-EFFECT () -> i64 22)
   (def- FN-FREEZE () -> i64 23)
-  ;; Stable pre-link helper IDs. The final linker keeps only reachable IDs.
+  ;; Stable pre-link helper IDs, literal because -O1 does not fold a chain of them.
   ;;   25: __w_trap(ctx:i32, err:i32, code:i32) -> i64
   ;;   26: __w_obj_ptr(ctx:i32, v:i64, tag:i32) -> i32 (provenance check across spaces[0..nspaces-1])
   ;;   27: __w_mk_pair(ctx:i32, err:i32, car:i64, cdr:i64) -> i64
@@ -104,30 +104,30 @@
   (def- FN-LOCAL-MK-EFFECT () -> i64 47)
   (def- FN-LOCAL-MK-VEC1 () -> i64 48)
   (def- FN-LOCAL-ADD () -> i64 52)
-  (def- FN-LOCAL-EQ-IMM () -> i64 (fx+ (FN-LOCAL-ADD) 19))
-  (def- FN-LOCAL-FREEZE () -> i64 (fx+ (FN-LOCAL-EQ-IMM) 1))
-  (def- FN-LOCAL-MK-VNODE2 () -> i64 (fx+ (FN-LOCAL-FREEZE) 1))
-  (def- FN-LOCAL-MK-VEC5 () -> i64 (fx+ (FN-LOCAL-MK-VNODE2) 6))
-  (def- FN-LOCAL-MK-STRUCT1 () -> i64 (fx+ (FN-LOCAL-MK-VEC5) 4))
-  (def- FN-LOCAL-ERR () -> i64 (fx+ (FN-LOCAL-MK-STRUCT1) 6))
-  (def- FN-LOCAL-LEAVE () -> i64 (fx+ (FN-LOCAL-ERR) 1))
-  (def- FN-LOCAL-STORE4 () -> i64 (fx+ (FN-LOCAL-LEAVE) 1))
-  (def- FN-LOCAL-STORE1 () -> i64 (fx+ (FN-LOCAL-STORE4) 1))
-  (def- FN-LOCAL-MK-PAIR-II () -> i64 (fx+ (FN-LOCAL-STORE1) 1))
-  (def- FN-LOCAL-MK-PAIR-I () -> i64 (fx+ (FN-LOCAL-MK-PAIR-II) 1))
-  (def- FN-LOCAL-MK-PAIR-ICSTR () -> i64 (fx+ (FN-LOCAL-MK-PAIR-I) 1))
-  (def- FN-LOCAL-MK-PAIR-CSTR () -> i64 (fx+ (FN-LOCAL-MK-PAIR-ICSTR) 1))
-  (def- FN-LOCAL-TAIL-FUEL () -> i64 (fx+ (FN-LOCAL-MK-PAIR-CSTR) 1))
-  (def- FN-LOCAL-CHK-FX2 () -> i64 (fx+ (FN-LOCAL-TAIL-FUEL) 1))
-  (def- FN-LOCAL-VEC-GET-I () -> i64 (fx+ (FN-LOCAL-CHK-FX2) 1))
-  (def- FN-LOCAL-EQ-I32 () -> i64 (fx+ (FN-LOCAL-VEC-GET-I) 1))
-  (def- FN-LOCAL-ADD-I () -> i64 (fx+ (FN-LOCAL-EQ-I32) 1))
-  (def- FN-LOCAL-MK-EFFECT-IC () -> i64 (fx+ (FN-LOCAL-ADD-I) 1))
-  (def- FN-LOCAL-STR-STARTS () -> i64 (fx+ (FN-LOCAL-MK-EFFECT-IC) 1))
-  (def- FN-LOCAL-STR-SLICE-FLOOR () -> i64 (fx+ (FN-LOCAL-STR-STARTS) 1))
-  (def- FN-LOCAL-STR-CAT-CSTR () -> i64 (fx+ (FN-LOCAL-STR-SLICE-FLOOR) 1))
-  (def- FN-LOCAL-STR-EQ-CSTR () -> i64 (fx+ (FN-LOCAL-STR-CAT-CSTR) 1))
-  (def- USER-FN-BASE () -> i64 (fx+ (FN-LOCAL-STR-EQ-CSTR) 1))
+  (def- FN-LOCAL-EQ-IMM () -> i64 71)
+  (def- FN-LOCAL-FREEZE () -> i64 72)
+  (def- FN-LOCAL-MK-VNODE2 () -> i64 73)
+  (def- FN-LOCAL-MK-VEC5 () -> i64 79)
+  (def- FN-LOCAL-MK-STRUCT1 () -> i64 83)
+  (def- FN-LOCAL-ERR () -> i64 89)
+  (def- FN-LOCAL-LEAVE () -> i64 90)
+  (def- FN-LOCAL-STORE4 () -> i64 91)
+  (def- FN-LOCAL-STORE1 () -> i64 92)
+  (def- FN-LOCAL-MK-PAIR-II () -> i64 93)
+  (def- FN-LOCAL-MK-PAIR-I () -> i64 94)
+  (def- FN-LOCAL-MK-PAIR-ICSTR () -> i64 95)
+  (def- FN-LOCAL-MK-PAIR-CSTR () -> i64 96)
+  (def- FN-LOCAL-TAIL-FUEL () -> i64 97)
+  (def- FN-LOCAL-CHK-FX2 () -> i64 98)
+  (def- FN-LOCAL-VEC-GET-I () -> i64 99)
+  (def- FN-LOCAL-EQ-I32 () -> i64 100)
+  (def- FN-LOCAL-ADD-I () -> i64 101)
+  (def- FN-LOCAL-MK-EFFECT-IC () -> i64 102)
+  (def- FN-LOCAL-STR-STARTS () -> i64 103)
+  (def- FN-LOCAL-STR-SLICE-FLOOR () -> i64 104)
+  (def- FN-LOCAL-STR-CAT-CSTR () -> i64 105)
+  (def- FN-LOCAL-STR-EQ-CSTR () -> i64 106)
+  (def- USER-FN-BASE () -> i64 107) ; test_aot_wasm32 pins the helper ids 25..106 below this base
 
   ;; Pool distinct string and aggregate data across the whole module.
   ;; Schema + 8B-aligned kvecs occupy [0 .. ro-off); contiguous cstr payloads follow at
@@ -142,10 +142,11 @@
     (cstr-lens-rev (list i64))
     (cstr-bytes-len i64)
     (cstr-arena-bytes i64)
-    (kvec-map (map str i64))) ; raw AmVal bytes -> 8B-aligned ro-off
+    (kvec-map (map str i64)) ; raw AmVal bytes -> 8B-aligned ro-off
+    (need-lo i64) (need-hi i64))
 
   (def- wpool-new ((schema-desc str)) -> WPool
-    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 (map)))
+    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 (map) 0 0))
 
   (def- wpool-intern-cstr ((wp WPool) (s str)) -> (pair WPool (pair i64 i64))
     (let ((hit (get (wpool-cstr-map wp) s)))
@@ -164,7 +165,7 @@
                             (cons n (wpool-cstr-lens-rev wp))
                             (fx+ rel n)
                             ab
-                            (wpool-kvec-map wp))
+                            (wpool-kvec-map wp) (wpool-need-lo wp) (wpool-need-hi wp))
                 info)))))
 
   (def- zero-bytes ((n i64) (acc str)) -> str
@@ -184,7 +185,7 @@
                             (wpool-cstr-map wp) (wpool-cstr-n wp)
                             (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp)
                             (wpool-cstr-bytes-len wp) (wpool-cstr-arena-bytes wp)
-                            (put (wpool-kvec-map wp) bs off))
+                            (put (wpool-kvec-map wp) bs off) (wpool-need-lo wp) (wpool-need-hi wp))
                 off)))))
 
   ;; Build the compact 2-byte-per-entry u16 offset table off[0..N] for contiguous cstr bytes.
@@ -238,10 +239,11 @@
   (def- emit-b1 ((st WFnSt) (op i64)) -> WFnSt
     (emit st (bytes-byte op)))
 
-  (def- emit-op-u ((st WFnSt) (op i64) (u i64)) -> WFnSt
-    (if (fx< u 128)
-      (emit st (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) op) u)))
-      (emit st (strbuf-to-str (we/sb-op-u32! (strbuf-new 6) op u)))))
+  (def- emit-op-u ((st0 WFnSt) (op i64) (u i64)) -> WFnSt
+    (let ((st (if (fx= op (we/OP-CALL)) (note-call st0 u) st0)))
+      (if (fx< u 128)
+        (emit st (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) op) u)))
+        (emit st (strbuf-to-str (we/sb-op-u32! (strbuf-new 6) op u))))))
 
   (def- emit-op-s ((st WFnSt) (op i64) (v i64)) -> WFnSt
     (if (and (fx>= v -64) (fx< v 64))
@@ -266,6 +268,62 @@
                 (wfnst-peak-loc st) (wfnst-max-slot st) (wfnst-bdepth st)
                 (wfnst-has-tail st) wp))
 
+  ;; Needed module-local helpers as two masks (ids 25..83 and 84 up, inside 61-bit fixnums).
+  (def- need? ((m (pair i64 i64)) (id i64)) -> bool
+    (if (fx< id 84) (not (fx= (fxand (car m) (fxshl 1 (fx- id 25))) 0))
+      (not (fx= (fxand (cdr m) (fxshl 1 (fx- id 84))) 0))))
+  (def- need+ ((m (pair i64 i64)) (id i64)) -> (pair i64 i64)
+    (if (fx< id 84) (cons (fxor (car m) (fxshl 1 (fx- id 25))) (cdr m))
+      (cons (car m) (fxor (cdr m) (fxshl 1 (fx- id 84))))))
+  (def- need-maybe ((m (pair i64 i64)) (id i64)) -> (pair i64 i64)
+    (if (or (fx< id 25) (fx>= id (USER-FN-BASE))) m (need+ m id)))
+  ;; Record a local helper call in the pool, once per helper; imports and user calls cost a check.
+  (def- note-call ((st WFnSt) (id i64)) -> WFnSt
+    (if (or (fx< id 25) (fx>= id (USER-FN-BASE))) st
+      (let* ((wp (wfnst-pool st)) (lo? (fx< id 84)) (b (fxshl 1 (fx- id (if lo? 25 84)))))
+        (if (not (fx= (fxand (if lo? (wpool-need-lo wp) (wpool-need-hi wp)) b) 0)) st
+          (with-pool st (make-wpool (wpool-ro-chunks-rev wp) (wpool-ro-off wp) (wpool-cstr-map wp) (wpool-cstr-n wp)
+                                    (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp) (wpool-cstr-bytes-len wp)
+                                    (wpool-cstr-arena-bytes wp) (wpool-kvec-map wp)
+                                    (if lo? (fxor (wpool-need-lo wp) b) (wpool-need-lo wp))
+                                    (if lo? (wpool-need-hi wp) (fxor (wpool-need-hi wp) b))))))))
+  ;; Add the local helpers one helper calls. Builders only call ids local-specs passes them,
+  ;; so this table mirrors those arguments; test_aot_wasm32 checks it against emitted calls.
+  (def- expand-id ((id i64) (m (pair i64 i64))) -> (pair i64 i64)
+    (cond
+      ((or (fx= id (FN-LOCAL-VEC-GET)) (fx= id (FN-LOCAL-VEC-SET)) (fx= id (FN-LOCAL-STR-FROM-INT))
+           (fx= id (FN-LOCAL-MK-EFFECT)) (fx= id (FN-LOCAL-EQ-IMM)) (fx= id (FN-LOCAL-TAIL-FUEL))
+           (fx= id (FN-LOCAL-CHK-FX2))) (need+ m (FN-LOCAL-TRAP)))
+      ((or (fx= id (FN-LOCAL-ENTER)) (fx= id (FN-LOCAL-ENTER-LEAF)))
+       (need+ (need+ m (FN-LOCAL-TRAP)) (FN-LOCAL-TAIL-FUEL)))
+      ((fx= id (FN-LOCAL-EQ)) (need+ (need+ (need+ m (FN-LOCAL-TRAP)) (FN-LOCAL-OBJ-PTR)) (FN-LOCAL-STR-EQ)))
+      ((fx= id (FN-LOCAL-STRUCT-PRED)) (need+ (need+ m (FN-LOCAL-STRUCT-TAG-OF)) (FN-LOCAL-EQ-IMM)))
+      ((or (and (fx>= id (FN-LOCAL-MK-VEC1)) (fx< id (FN-LOCAL-ADD)))
+           (and (fx>= id (FN-LOCAL-MK-VEC5)) (fx< id (FN-LOCAL-MK-STRUCT1)))) (need+ m (FN-LOCAL-MK-VEC)))
+      ((and (fx>= id (FN-LOCAL-ADD)) (fx< id (FN-LOCAL-EQ-IMM)))
+       (need+ (need+ m (FN-LOCAL-TRAP)) (FN-LOCAL-CHK-FX2)))
+      ((and (fx>= id (FN-LOCAL-MK-STRUCT1)) (fx< id (FN-LOCAL-ERR))) (need+ m (FN-LOCAL-MK-STRUCT)))
+      ((or (fx= id (FN-LOCAL-MK-PAIR-II)) (fx= id (FN-LOCAL-MK-PAIR-I))) (need+ m (FN-LOCAL-MK-PAIR)))
+      ((or (fx= id (FN-LOCAL-MK-PAIR-ICSTR)) (fx= id (FN-LOCAL-MK-PAIR-CSTR)))
+       (need+ (need+ m (FN-LOCAL-CONST-STR)) (FN-LOCAL-MK-PAIR)))
+      ((fx= id (FN-LOCAL-EQ-I32)) (need+ m (FN-LOCAL-EQ-IMM)))
+      ((fx= id (FN-LOCAL-ADD-I)) (need+ m (FN-LOCAL-ADD)))
+      ((fx= id (FN-LOCAL-MK-EFFECT-IC))
+       (need+ (need+ (need+ m (FN-LOCAL-CONST-STR)) (FN-LOCAL-MK-EFFECT)) (FN-LOCAL-ERR)))
+      ((fx= id (FN-LOCAL-STR-STARTS)) (need+ (need+ m (FN-LOCAL-TRAP)) (FN-LOCAL-OBJ-PTR)))
+      ((fx= id (FN-LOCAL-STR-SLICE-FLOOR)) (need+ (need+ m (FN-LOCAL-CHK-FX2)) (FN-LOCAL-OBJ-PTR)))
+      ((fx= id (FN-LOCAL-STR-CAT-CSTR))
+       (need+ (need+ (need+ m (FN-LOCAL-CONST-STR)) (FN-LOCAL-ERR)) (FN-LOCAL-STR-CAT)))
+      ((fx= id (FN-LOCAL-STR-EQ-CSTR))
+       (need+ (need+ (need+ m (FN-LOCAL-CONST-STR)) (FN-LOCAL-ERR)) (FN-LOCAL-STR-EQ)))
+      (t m)))
+  (def- expand-loop ((id i64) (m (pair i64 i64))) -> (pair i64 i64)
+    (if (fx>= id (USER-FN-BASE)) m (expand-loop (fx+ id 1) (if (need? m id) (expand-id id m) m))))
+  ;; Close a needed set under helper calls, repeating until a round adds nothing.
+  (def- expand-need ((m (pair i64 i64))) -> (pair i64 i64)
+    (let ((m1 (expand-loop 25 m)))
+      (if (and (fx= (car m) (car m1)) (fx= (cdr m) (cdr m1))) m1 (expand-need m1))))
+
   (def- push-depth ((st WFnSt) (d i64)) -> WFnSt
     (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st)
                 (wfnst-peak-loc st) (wfnst-max-slot st) (fx+ (wfnst-bdepth st) d)
@@ -285,8 +343,9 @@
 
   ;; Track whether the function must load the shared scratch base on entry.
   (def- note-slots ((st WFnSt) (n i64)) -> WFnSt
-    (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st) (wfnst-peak-loc st)
-                (if (> n (wfnst-max-slot st)) n (wfnst-max-slot st)) (wfnst-bdepth st) (wfnst-has-tail st) (wfnst-pool st)))
+    (if (fx<= n (wfnst-max-slot st)) st
+      (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st) (wfnst-peak-loc st)
+                  n (wfnst-bdepth st) (wfnst-has-tail st) (wfnst-pool st))))
 
   ;; Emit addr = l_sp + slot*8 (i32).
   (def- emit-slot-addr ((st WFnSt) (slot i64)) -> WFnSt
@@ -309,21 +368,17 @@
       (strbuf-to-str (we/sb-op-u32! s2 (we/OP-BR) br-depth))))
 
   (def- emit-trap ((st WFnSt) (code i64)) -> WFnSt
-    (emit st (emit-trap-bytes code (wfnst-bdepth st))))
+    (emit (note-call st (FN-LOCAL-TRAP)) (emit-trap-bytes code (wfnst-bdepth st))))
 
   (def- emit-err-check ((st WFnSt)) -> WFnSt
     ;; Compact 4B check in a single chunk: leaves i64 result on stack; branches to $exit if *cur_err != 0.
     (let* (((sb !strbuf) (we/sb-op-u32! (we/sb-op-u32! (strbuf-new 8) (we/OP-CALL) (FN-LOCAL-ERR))
                                        (we/OP-BR-IF) (wfnst-bdepth st))))
-      (emit st (strbuf-to-str sb))))
+      (emit (note-call st (FN-LOCAL-ERR)) (strbuf-to-str sb))))
 
   ;; In tail position, $exit's closing end is the immediate successor, so branching to $exit is a no-op.
   (def- emit-err-maybe ((st WFnSt) (in-tail bool)) -> WFnSt
     (if in-tail st (emit-err-check st)))
-
-  ;; Uniform error check: leaves i64 result on stack; if *err != 0 branches directly to $exit.
-  (def- emit-err-nil ((st WFnSt)) -> WFnSt
-    (emit-err-check st))
 
   ;; Convert i32 (0/1) on stack to AmVal bool (AM_FALSE=9 / AM_TRUE=17) in one chunk.
   (def- emit-bool-box ((st WFnSt)) -> WFnSt
@@ -340,33 +395,28 @@
            ((s3 !strbuf) (we/sb-s64! (strbuf-push-byte! s2 (we/OP-I64-CONST)) 9)))
       (emit st (strbuf-to-str (strbuf-push-byte! s3 (we/OP-I64-NE))))))
 
+  ;; Trap AM_ERR_INVALID unless the i64 on the stack has a zero tag, branching to $exit.
+  (def- sb-chk-fx! ((s0 !strbuf) (depth i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! (we/sb-s64! (strbuf-push-byte! s0 (we/OP-I64-CONST)) 7) (we/OP-I64-AND)))
+           ((s2 !strbuf) (strbuf-push-byte! (we/sb-s64! (strbuf-push-byte! s1 (we/OP-I64-CONST)) 0) (we/OP-I64-NE)))
+           ((s3 !strbuf) (we/sb-op-s32! (we/sb-op-u32! s2 (we/OP-IF) 64) (we/OP-I32-CONST) (p/AM-ERR-INVALID)))
+           ((s4 !strbuf) (we/sb-op-u32! (we/sb-op-u32! s3 (we/OP-CALL) (FN-LOCAL-TRAP)) (we/OP-BR) (fx+ depth 1))))
+      (strbuf-push-byte! s4 (we/OP-END))))
+
   ;; Verify i64 in local loc is a fixnum ((v & 7) == 0), else trap AM_ERR_INVALID.
   (def- emit-chk-fixnum ((st WFnSt) (loc i64)) -> WFnSt
-    (let* (((s0 !strbuf) (we/sb-op-u32! (strbuf-new 24) (we/OP-LOCAL-GET) loc))
-           ((s1 !strbuf) (we/sb-s64! (strbuf-push-byte! s0 (we/OP-I64-CONST)) 7))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (we/OP-I64-AND)))
-           ((s3 !strbuf) (we/sb-s64! (strbuf-push-byte! s2 (we/OP-I64-CONST)) 0))
-           ((s4 !strbuf) (we/sb-op-u32! (strbuf-push-byte! s3 (we/OP-I64-NE)) (we/OP-IF) 64))
-           ((s5 !strbuf) (we/sb-op-s32! s4 (we/OP-I32-CONST) (p/AM-ERR-INVALID)))
-           ((s6 !strbuf) (we/sb-op-u32! s5 (we/OP-CALL) (FN-LOCAL-TRAP)))
-           ((s7 !strbuf) (we/sb-op-u32! s6 (we/OP-BR) (fx+ (wfnst-bdepth st) 1))))
-      (emit st (strbuf-to-str (strbuf-push-byte! s7 (we/OP-END))))))
+    (let (((sb !strbuf) (sb-chk-fx! (we/sb-op-u32! (strbuf-new 24) (we/OP-LOCAL-GET) loc) (wfnst-bdepth st))))
+      (emit (note-call st (FN-LOCAL-TRAP)) (strbuf-to-str sb))))
 
   ;; Verify two i64 locals (a, b) are both fixnums: ((a | b) & 7) == 0.
   (def- emit-chk-fixnum2 ((st WFnSt) (la i64) (lb i64)) -> WFnSt
     (let* (((s0 !strbuf) (we/sb-op-u32! (strbuf-new 28) (we/OP-LOCAL-GET) la))
-           ((s1 !strbuf) (strbuf-push-byte! (we/sb-op-u32! s0 (we/OP-LOCAL-GET) lb) (we/OP-I64-OR)))
-           ((s2 !strbuf) (strbuf-push-byte! (we/sb-s64! (strbuf-push-byte! s1 (we/OP-I64-CONST)) 7) (we/OP-I64-AND)))
-           ((s3 !strbuf) (strbuf-push-byte! (we/sb-s64! (strbuf-push-byte! s2 (we/OP-I64-CONST)) 0) (we/OP-I64-NE)))
-           ((s4 !strbuf) (we/sb-op-u32! s3 (we/OP-IF) 64))
-           ((s5 !strbuf) (we/sb-op-s32! s4 (we/OP-I32-CONST) (p/AM-ERR-INVALID)))
-           ((s6 !strbuf) (we/sb-op-u32! s5 (we/OP-CALL) (FN-LOCAL-TRAP)))
-           ((s7 !strbuf) (we/sb-op-u32! s6 (we/OP-BR) (fx+ (wfnst-bdepth st) 1))))
-      (emit st (strbuf-to-str (strbuf-push-byte! s7 (we/OP-END))))))
+           ((sb !strbuf) (sb-chk-fx! (strbuf-push-byte! (we/sb-op-u32! s0 (we/OP-LOCAL-GET) lb) (we/OP-I64-OR))
+                                     (wfnst-bdepth st))))
+      (emit (note-call st (FN-LOCAL-TRAP)) (strbuf-to-str sb))))
 
   (def- lookup-var ((env (list (pair str i64))) (name str)) -> (res/Option i64)
-    (cond
-      ((null env) (res/None))
+    (cond ((null env) (res/None))
       ((equal (car (car env)) name) (res/Some (cdr (car env))))
       (t (lookup-var (cdr env) name))))
 
@@ -426,6 +476,16 @@
               (s2 (emit-op-u s1 (we/OP-CALL) (FN-LOCAL-STORE1))))
          (drain-stack-slots s2 (fx- r 1))))))
 
+  ;; Schedule up to three argument expressions directly; longer lists keep the O(1)-stack WtArgs task.
+  (def- args-into ((es (list fe/MirExpr)) (env (list (pair str i64))) (rest (list WTask))) -> (list WTask)
+    (cond ((null es) rest)
+          ((null (cdr es)) (cons (WtExpr (car es) env nil) rest))
+          ((null (cdr (cdr es))) (cons (WtExpr (car es) env nil) (cons (WtExpr (car (cdr es)) env nil) rest)))
+          ((null (cdr (cdr (cdr es))))
+           (cons (WtExpr (car es) env nil) (cons (WtExpr (car (cdr es)) env nil)
+                                                 (cons (WtExpr (car (cdr (cdr es))) env nil) rest))))
+          (t (cons (WtArgs es env) rest))))
+
   ;; Schedule evaluating all arguments into the contiguous scratch array before post-task k.
   (def- sched-into-slots ((es (list fe/MirExpr)) (env (list (pair str i64))) (st WFnSt)
                           (k WTask) (rest (list WTask))) -> (res/Result (pair WFnSt (list WTask)) (pair i64 str))
@@ -434,7 +494,7 @@
         ((> n 4095)
          (res/Err (cons (p/AM-ERR-VERIFY) "aot_wasm32: aggregate exceeds scratch capacity (4095 slots)")))
         ((<= n 64)
-         (res/Ok (cons (note-slots st n) (cons (WtArgs es env) (cons (WtDrain n) (cons k rest))))))
+         (res/Ok (cons (note-slots st n) (args-into es env (cons (WtDrain n) (cons k rest))))))
         (t
          (res/Ok (cons (note-slots st n) (cons (WtSlotPairs es env) (cons (WtStore n) (cons k rest)))))))))
 
@@ -457,8 +517,7 @@
       ((fe/MEPrim op _)
        (or (equal op "nilp") (equal op "pairp") (equal op "vecp")
            (equal op "strp") (equal op "intp") (equal op "structp")))
-      ((fe/MEAnd es) (and (> d 0) (not (null es)) (all-bool-val? es (fx- d 1))))
-      ((fe/MEOr es) (and (> d 0) (not (null es)) (all-bool-val? es (fx- d 1))))
+      ((or (fe/MEAnd es) (fe/MEOr es)) (and (> d 0) (not (null es)) (all-bool-val? es (fx- d 1))))
       ((fe/MEIf _ t-e e-e) (and (> d 0) (bool-val-expr-d? t-e (fx- d 1)) (bool-val-expr-d? e-e (fx- d 1))))
       ((fe/MELet _ body) (and (> d 0) (bool-val-expr-d? body (fx- d 1))))
       (_ nil)))
@@ -474,9 +533,6 @@
         (emit st (strbuf-to-str (strbuf-push-byte! s1 (we/OP-I64-EQ)))))
       (emit-is-truthy st)))
 
-  (def- emit-cond-test ((st WFnSt) (c fe/MirExpr)) -> WFnSt
-    (emit-cond-flag st (bool-val-expr? c)))
-
   ;; Emit n closing OP-END bytes, decrementing block depth by n (O(1) stack).
   (def- emit-n-ends ((st WFnSt) (n i64)) -> WFnSt
     (if (<= n 0) st (emit-n-ends (push-depth (emit-b1 st (we/OP-END)) -1) (fx- n 1))))
@@ -488,18 +544,14 @@
       (let* ((k (car ks))
              (s1 (emit-op-u st (we/OP-LOCAL-GET) sc-loc))
              (s2 (if (fits-i32? k)
-                   (emit-err-nil (emit-op-u (emit-op-s s1 (we/OP-I32-CONST) k) (we/OP-CALL) (FN-LOCAL-EQ-I32)))
-                   (emit-err-nil (emit-op-u (emit-fixnum s1 k) (we/OP-CALL) (FN-LOCAL-EQ-IMM)))))
+                   (emit-err-check (emit-op-u (emit-op-s s1 (we/OP-I32-CONST) k) (we/OP-CALL) (FN-LOCAL-EQ-I32)))
+                   (emit-err-check (emit-op-u (emit-fixnum s1 k) (we/OP-CALL) (FN-LOCAL-EQ-IMM)))))
              (s3 (emit-b1 (emit-i64 s2 17) (we/OP-I64-EQ))))
         (if (null (cdr ks))
           (emit-n-ends s3 opened)
           (let* ((s4 (push-depth (emit-op-u s3 (we/OP-IF) (we/VAL-I32)) 1))
                  (s5 (emit-b1 (emit-op-s s4 (we/OP-I32-CONST) 1) (we/OP-ELSE))))
             (emit-case-key-loop sc-loc (cdr ks) s5 (fx+ opened 1)))))))
-
-  ;; Keys are checked in order; only checks actually visited consume work.
-  (def- emit-case-key-cond ((sc-loc i64) (ks (list i64)) (st WFnSt)) -> WFnSt
-    (emit-case-key-loop sc-loc ks st 0))
 
   (def- bind-match-fields ((sc-loc i64) (bnds (list str)) (idx i64)
                            (env (list (pair str i64))) (st WFnSt))
@@ -544,7 +596,7 @@
   (def- sched-checked-call ((args (list fe/MirExpr)) (env (list (pair str i64)))
                             (st WFnSt) (fn i64) (in-tail bool) (rest (list WTask)))
       -> (res/Result (pair WFnSt (list WTask)) (pair i64 str))
-    (res/Ok (cons st (cons (WtArgs args env) (cons (WtTailOp 0 fn 0 "" in-tail) rest)))))
+    (res/Ok (cons st (args-into args env (cons (WtTailOp 0 fn 0 "" in-tail) rest)))))
 
   ;; Schedule checked math, comparisons, bitwise ops, and equality on the Wasm operand stack.
   (def- sched-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (env (list (pair str i64)))
@@ -586,7 +638,7 @@
               (_
                (if (or (wo/immediate-expr? lhs) (wo/immediate-expr? rhs))
                  (sched-checked-call (list lhs rhs) env st (FN-LOCAL-EQ-IMM) in-tail rest)
-                 (res/Ok (cons st (cons (WtArgs (list lhs rhs) env) (cons (WtTailOp 1 (FN-LOCAL-EQ) 0 "" in-tail) rest))))))))))
+                 (res/Ok (cons st (args-into (list lhs rhs) env (cons (WtTailOp 1 (FN-LOCAL-EQ) 0 "" in-tail) rest))))))))))
         (t (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_wasm32: unsupported binop " op)))))))
 
   ;; Schedule string op lowering on the explicit work stack, fusing cstr RHS forms.
@@ -612,8 +664,8 @@
                    (s1 (with-pool st (car ir))))
               (res/Ok (cons s1 (cons (WtExpr (car args) env nil)
                                      (cons (WtTailOp 16 (car (cdr ir)) 0 "" in-tail) rest))))))
-           (_ (res/Ok (cons st (cons (WtArgs args env) (cons (WtTailOp 3 0 0 "" in-tail) rest))))))
-         (res/Ok (cons st (cons (WtArgs args env) (cons (WtTailOp 3 0 0 "" in-tail) rest))))))
+           (_ (res/Ok (cons st (args-into args env (cons (WtTailOp 3 0 0 "" in-tail) rest))))))
+         (res/Ok (cons st (args-into args env (cons (WtTailOp 3 0 0 "" in-tail) rest))))))
       ((equal op "from-int") (sched-checked-call args env st (FN-LOCAL-STR-FROM-INT) in-tail rest))
       ((equal op "byte-len") (res/Ok (cons st (cons (WtExpr (car args) env nil) (cons (WtTailOp 4 0 0 "" in-tail) rest)))))
       ((equal op "codepoints")
@@ -632,9 +684,6 @@
                         (t 6)))
              (s1 (emit-b1 (emit-i64 st 7) (we/OP-I64-AND))))
         (emit-b1 (emit-i64 s1 tag) (we/OP-I64-EQ)))))
-
-  (def- emit-tag-pred ((st WFnSt) (op str)) -> WFnSt
-    (emit-bool-box (emit-tag-pred-i32 st op)))
 
   ;; True when integer k fits in signed 32-bit Wasm i32.const.
   (def- fits-i32? ((k i64)) -> bool
@@ -789,7 +838,7 @@
               (s8 (emit-b1 (emit-i64 (emit-op-u s7 (we/OP-LOCAL-GET) t2) 3) (we/OP-I64-SHR-S)))
               (s9 (emit-op-u s8 (we/OP-GLOBAL-GET) 4)))
          (WLowOk (emit-err-maybe (emit-op-u s9 (we/OP-CALL) (FN-STR-SLICE)) in-tail))))
-      ((7) (WLowOk (emit-tag-pred st op)))
+      ((7) (WLowOk (emit-bool-box (emit-tag-pred-i32 st op))))
       ((8) (WLowOk (emit-err-maybe (emit-b1 (emit-i64 (emit-op-u st (we/OP-CALL) (FN-LOCAL-VEC-LEN)) 3) (we/OP-I64-SHL)) in-tail)))
       ((9)
        (let* ((ir (wpool-intern-cstr (wfnst-pool st) op))
@@ -826,10 +875,12 @@
        (let ((s3 (emit-bool-box (emit-op-u (emit-op-s st (we/OP-I32-CONST) a) (we/OP-CALL) (FN-LOCAL-STR-EQ-CSTR)))))
          (WLowOk (emit-err-maybe s3 in-tail))))))
 
-  ;; Dispatch one MirExpr onto the explicit WTask stack, always scheduling WtRewind for local cleanup.
+  ;; Dispatch one MirExpr onto the WTask stack. Only forms that allocate locals themselves
+  ;; (let, case, match, and, or) schedule a rewind, since sub-expressions rewind their own.
   (def- step-wexpr ((e fe/MirExpr) (env (list (pair str i64))) (st WFnSt) (in-tail bool)
                      (rest0 (list WTask))) -> (res/Result (pair WFnSt (list WTask)) (pair i64 str))
-    (let ((rest (cons (WtRewind (wfnst-next-loc st)) rest0)))
+    (let ((rest (match e ((or (fe/MELet _ _) (fe/MECase _ _ _) (fe/MEMatch _ _) (fe/MEAnd _) (fe/MEOr _))
+                          (cons (WtRewind (wfnst-next-loc st)) rest0)) (_ rest0))))
       (match e
         ((fe/MENil) (res/Ok (cons (emit-i64 st 1) rest)))
         ((fe/MEBool v) (res/Ok (cons (emit-i64 st (if v 17 9)) rest)))
@@ -884,7 +935,7 @@
              (sched-into-slots exs env st (WtTailOp 15 n 0 "" in-tail) rest))))
         ((fe/MECall _ fn-idx args _ is-self-tail)
          (if (and is-self-tail in-tail (wfnst-has-tail st))
-           (res/Ok (cons st (cons (WtArgs args env) (cons (WtTailOp 11 (len args) 0 "" t) rest))))
+           (res/Ok (cons st (args-into args env (cons (WtTailOp 11 (len args) 0 "" t) rest))))
            (sched-checked-call args env st (fx+ (USER-FN-BASE) fn-idx) in-tail rest)))
         ((fe/METrap code) (res/Ok (cons (emit-trap st code) rest))))))
 
@@ -923,8 +974,8 @@
               (let* ((ir (wpool-intern-cstr (wfnst-pool st) s))
                      (s1 (with-pool st (car ir))))
                 (res/Ok (cons s1 (cons (WtExpr (car args) env nil) (cons (WtCondStrEqCstr (car (cdr ir))) rest))))))
-             (_ (res/Ok (cons st (cons (WtArgs args env) (cons (WtCondStrEq) rest))))))
-           (res/Ok (cons st (cons (WtArgs args env) (cons (WtCondStrEq) rest)))))
+             (_ (res/Ok (cons st (args-into args env (cons (WtCondStrEq) rest))))))
+           (res/Ok (cons st (args-into args env (cons (WtCondStrEq) rest)))))
          (res/Ok (cons st (cons (WtExpr e env nil) (cons (WtCondTest e) rest))))))
       (_ (res/Ok (cons st (cons (WtExpr e env nil) (cons (WtCondTest e) rest)))))))
 
@@ -933,7 +984,7 @@
     (match tk
       ((WtExpr e env in-tail) (step-wexpr e env st in-tail rest))
       ((WtCond e env) (step-wcond e env st rest))
-      ((WtCondTest c) (res/Ok (cons (emit-cond-test st c) rest)))
+      ((WtCondTest c) (res/Ok (cons (emit-cond-flag st (bool-val-expr? c)) rest)))
       ((WtCondTag op) (res/Ok (cons (emit-tag-pred-i32 st op) rest)))
       ((WtCondStrEq)
        (let* ((s1 (emit-b1 (emit-op-u st (we/OP-CALL) (FN-LOCAL-STR-EQ)) (we/OP-I64-EXTEND-I32-U)))
@@ -988,7 +1039,7 @@
        (if (null arms)
          (res/Ok (cons st (cons (WtExpr def-e env in-tail) rest)))
          (let* ((a (car arms))
-                (s2 (emit-case-key-cond sc-loc (fe/mircasearm-keys a) st))
+                (s2 (emit-case-key-loop sc-loc (fe/mircasearm-keys a) st 0))
                 (s3 (push-depth (emit-op-u s2 (we/OP-IF) (we/VAL-I64)) 1)))
            (res/Ok (cons s3 (cons (WtExpr (fe/mircasearm-body a) env in-tail)
                                   (cons (WtCaseElse sc-loc (cdr arms) def-e env in-tail) rest)))))))
@@ -1013,7 +1064,7 @@
                (res/Ok (cons st (cons (WtExpr (fe/mirmatcharm-body a) env1 in-tail) rest))))
              (let* ((want (opt/runtime-struct-tag tidx (fe/mirmatcharm-ctor-id a)))
                     (s1 (emit-op-u st (we/OP-LOCAL-GET) tag-loc))
-                    (eq (emit-err-nil (emit-op-u (emit-i64 s1 want) (we/OP-CALL) (FN-LOCAL-EQ-IMM))))
+                    (eq (emit-err-check (emit-op-u (emit-i64 s1 want) (we/OP-CALL) (FN-LOCAL-EQ-IMM))))
                     (s2 (emit-b1 (emit-i64 eq 17) (we/OP-I64-EQ)))
                     (s3 (push-depth (emit-op-u s2 (we/OP-IF) (we/VAL-I64)) 1))
                     (br (bind-match-fields sc-loc (fe/mirmatcharm-bind-vars a) 0 env s3)))
@@ -1068,19 +1119,13 @@
         ((res/Err ep) (WLowErr (car ep) (cdr ep)))
         ((res/Ok pr) (w-run-loop (car pr) (cdr pr))))))
 
-  ;; Lower one checked expression in O(1) call stack, leaving an i64 on the operand stack.
-  (def- lower-expr ((e fe/MirExpr) (env (list (pair str i64)))
-                    (st WFnSt) (in-tail bool)) -> WLowRes
-    (w-run-loop st (list (WtExpr e env in-tail))))
-
   ;; ---------------------------------------------------------------------------
   ;; Function Compilation, Exported Wrappers & Wasm 1.0 Module Assembly
   ;; ---------------------------------------------------------------------------
 
   (def- param-env ((ps (list fe/MirParam)) (i i64) (acc (list (pair str i64))))
       -> (list (pair str i64))
-    (if (null ps)
-      (reverse acc)
+    (if (null ps) (reverse acc)
       (param-env (cdr ps) (fx+ i 1) (cons (cons (fe/mirparam-name (car ps)) i) acc))))
 
   (def- concat-rev-sb ((xs (list str)) (sb !strbuf)) -> str
@@ -1131,10 +1176,8 @@
           ((fe/MEIf c t-e e-e) (expr-local-mask-work (cons c (cons t-e (cons e-e rest))) mask))
           ((fe/MECase sc arms def-e) (expr-local-mask-work (cons sc (cons def-e (push-callees-cas arms rest))) mask))
           ((fe/MEMatch sc arms) (expr-local-mask-work (cons sc (push-callees-mas arms rest)) mask))
-          ((fe/MEAnd es) (expr-local-mask-work (push-callees-es es rest) mask))
-          ((fe/MEOr es) (expr-local-mask-work (push-callees-es es rest) mask))
+          ((or (fe/MEAnd es) (fe/MEOr es) (fe/MEProgn es)) (expr-local-mask-work (push-callees-es es rest) mask))
           ((fe/MENot a) (expr-local-mask-work (cons a rest) mask))
-          ((fe/MEProgn es) (expr-local-mask-work (push-callees-es es rest) mask))
           ((fe/MEBinOp op l r)
            (let* ((k (arith-kind op))
                   (sh (match r ((fe/MEInt v) (opt/pow2-shift v)) (_ -1)))
@@ -1160,8 +1203,7 @@
           ((fe/MEMkStruct _ _ args)
            (let ((m1 (if (and (> (len args) 6) (not (opt/all-const-amvals? args))) (fxor mask 1) mask)))
              (expr-local-mask-work (push-callees-es args rest) m1)))
-          ((fe/MEStructGet obj _ _) (expr-local-mask-work (cons obj rest) mask))
-          ((fe/MEStructPred obj _ _) (expr-local-mask-work (cons obj rest) mask))
+          ((or (fe/MEStructGet obj _ _) (fe/MEStructPred obj _ _)) (expr-local-mask-work (cons obj rest) mask))
           ((fe/MEMkVNode k key pr b ch st ex)
            (let* ((exs (opt/trim-vnode-args k key pr b ch st ex))
                   (n (len exs))
@@ -1176,35 +1218,29 @@
       ((and (= n-i32 0) (= n-i64 0)) (we/u32-leb 0))
       ((= n-i32 0) (cat (we/u32-leb 1) (we/u32-leb n-i64) (bytes-byte (we/VAL-I64))))
       ((= n-i64 0) (cat (we/u32-leb 1) (we/u32-leb n-i32) (bytes-byte (we/VAL-I32))))
-      (t (cat (we/u32-leb 2)
-              (we/u32-leb n-i32) (bytes-byte (we/VAL-I32))
+      (t (cat (we/u32-leb 2) (we/u32-leb n-i32) (bytes-byte (we/VAL-I32))
               (we/u32-leb n-i64) (bytes-byte (we/VAL-I64))))))
 
   (def- compile-one-fn ((f fe/MirFn) (wp WPool)) -> (res/Result (pair str WPool) (pair i64 str))
-    (let* ((ps (fe/mirfn-params f))
-           (np (len ps))
-           (env (param-env ps 0 nil))
+    (let* ((ps (fe/mirfn-params f)) (np (len ps)) (env (param-env ps 0 nil))
            (body-opt (wo/fold-expr (fe/mirfn-body f)))
-           (has-tail (opt/expr-has-self-tail? body-opt))
-           (has-call (opt/expr-has-call? body-opt))
+           (has-tail (opt/expr-has-self-tail? body-opt)) (has-call (opt/expr-has-call? body-opt))
            (lmask (expr-local-mask-work (list body-opt) 0))
-           (has-sp (not (= (fxand lmask 1) 0)))
-           (sp-cnt (if has-sp 1 0))
-           (t-cnt (cond ((not (= (fxand lmask 4) 0)) 3)
-                        ((not (= (fxand lmask 2) 0)) 1)
-                        (t 0)))
-           (init-bd (if has-tail 1 0))
-           (base-i64 (fx+ np sp-cnt))
+           (has-sp (not (= (fxand lmask 1) 0))) (sp-cnt (if has-sp 1 0))
+           (t-cnt (cond ((not (= (fxand lmask 4) 0)) 3) ((not (= (fxand lmask 2) 0)) 1) (t 0)))
+           (init-bd (if has-tail 1 0)) (base-i64 (fx+ np sp-cnt))
            (st0 (make-wfnst nil np has-sp (fx+ base-i64 t-cnt) (fx+ base-i64 t-cnt) 0 init-bd has-tail wp)))
-      (match (lower-expr body-opt env st0 t)
+      (match (w-run-loop st0 (list (WtExpr body-opt env t)))
         ((WLowErr c m) (res/Err (cons c m)))
         ((WLowOk st1)
          (let* ((n-i64 (fx- (wfnst-peak-loc st1) base-i64))
                 (locs (encode-locals sp-cnt n-i64))
                 (pro (build-fn-prologue np (wfnst-max-slot st1) has-call has-tail))
                 (mid (concat-list (reverse (wfnst-code-rev st1))))
-                (epi (build-fn-epilogue has-call has-tail)))
-           (res/Ok (cons (wrap-code-body locs (cat pro (cat mid epi))) (wfnst-pool st1))))))))
+                (epi (build-fn-epilogue has-call has-tail))
+                (st2 (note-call (note-call st1 (if has-call (FN-LOCAL-ENTER) (FN-LOCAL-ENTER-LEAF)))
+                                (if has-call (FN-LOCAL-LEAVE) 0))))
+           (res/Ok (cons (wrap-code-body locs (cat pro (cat mid epi))) (wfnst-pool st2))))))))
 
   ;; Prepend elements of es onto work in reverse order (O(1) stack helper).
   (def- push-callees-es ((es (list fe/MirExpr)) (work (list fe/MirExpr))) -> (list fe/MirExpr)
@@ -1232,24 +1268,16 @@
           ((fe/MEIf c t-e e-e) (expr-callees-work (cons c (cons t-e (cons e-e rest))) acc))
           ((fe/MECase sc arms def-e) (expr-callees-work (cons sc (cons def-e (push-callees-cas arms rest))) acc))
           ((fe/MEMatch sc arms) (expr-callees-work (cons sc (push-callees-mas arms rest)) acc))
-          ((fe/MEAnd es) (expr-callees-work (push-callees-es es rest) acc))
-          ((fe/MEOr es) (expr-callees-work (push-callees-es es rest) acc))
+          ((or (fe/MEAnd es) (fe/MEOr es) (fe/MEProgn es)) (expr-callees-work (push-callees-es es rest) acc))
           ((fe/MENot a) (expr-callees-work (cons a rest) acc))
-          ((fe/MEProgn es) (expr-callees-work (push-callees-es es rest) acc))
           ((fe/MEBinOp _ l r) (expr-callees-work (cons l (cons r rest)) acc))
-          ((fe/MEStrOp _ args) (expr-callees-work (push-callees-es args rest) acc))
-          ((fe/MEPrim _ args) (expr-callees-work (push-callees-es args rest) acc))
-          ((fe/MEMkStruct _ _ args) (expr-callees-work (push-callees-es args rest) acc))
-          ((fe/MEStructGet obj _ _) (expr-callees-work (cons obj rest) acc))
-          ((fe/MEStructPred obj _ _) (expr-callees-work (cons obj rest) acc))
+          ((or (fe/MEStrOp _ args) (fe/MEPrim _ args) (fe/MEMkStruct _ _ args))
+           (expr-callees-work (push-callees-es args rest) acc))
+          ((or (fe/MEStructGet obj _ _) (fe/MEStructPred obj _ _)) (expr-callees-work (cons obj rest) acc))
           ((fe/MEMkVNode k key pr b ch st ex)
            (expr-callees-work (push-callees-es (opt/trim-vnode-args k key pr b ch st ex) rest) acc))
           ((fe/MECall _ fn-idx args _ _) (expr-callees-work (push-callees-es args rest) (cons fn-idx acc)))
           (_ (expr-callees-work rest acc))))))
-
-  ;; Collect user function indices directly called inside a MirExpr in O(1) call stack.
-  (def- expr-callees ((e fe/MirExpr) (acc (list i64))) -> (list i64)
-    (expr-callees-work (list e) acc))
 
   ;; Populate a dense flat vector of MirFn entries in O(N) for direct O(1) index lookup.
   (def- fill-mir-fns ((fns (list fe/MirFn)) (i i64) (v (!vec fe/MirFn))) -> (vec fe/MirFn)
@@ -1262,7 +1290,7 @@
       (let ((id (car todo)))
         (if (or (fx< id 0) (fx>= id (len fvec)) (not (fx= (u8-vec-ref seen id) 0)))
           (live-mir-dfs (cdr todo) fvec seen)
-          (live-mir-dfs (expr-callees (fe/mirfn-body (at fvec id)) (cdr todo))
+          (live-mir-dfs (expr-callees-work (list (fe/mirfn-body (at fvec id))) (cdr todo))
                         fvec (u8-vec-set seen id 1))))))
 
   ;; Compute the dense 0..N-1 reachability table for MirMod functions from all entry roots.
@@ -1277,18 +1305,13 @@
                (roots1 (if (= rrow 65535) roots (cons rrow roots))))
           (live-mir-dfs roots1 fvec (u8-vec-make n 0))))))
 
-  ;; Emit minimal stub body for unreachable functions before link-time stripping.
-  (def- dead-stub-body () -> str
-    (wrap-code-body (we/u32-leb 0)
-                    (cat (bytes-byte (we/OP-I64-CONST)) (we/s64-leb 1) (bytes-byte (we/OP-END)))))
-
-  ;; Lower each live MirFn to Wasm bytecode while substituting dead stubs for unreachable indices.
+  ;; Lower each live MirFn to Wasm bytecode while leaving unreachable indices empty for the linker.
   (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live u8-vec)
                          (wp WPool) (acc (list str))) -> (res/Result (pair (list str) WPool) (pair i64 str))
     (cond
       ((null fns) (res/Ok (cons (reverse acc) wp)))
       ((or (fx< idx 0) (fx>= idx (u8-vec-len live)) (fx= (u8-vec-ref live idx) 0))
-       (compile-all-fns (cdr fns) (fx+ idx 1) live wp (cons (dead-stub-body) acc)))
+       (compile-all-fns (cdr fns) (fx+ idx 1) live wp (cons "" acc)))
       (t
        (match (compile-one-fn (car fns) wp)
          ((res/Err e) (res/Err e))
@@ -1375,22 +1398,19 @@
            (s9 (emit-mem (emit-op-u (emit-op-u s8 (we/OP-IF) 64) (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 20)))
       (emit-b1 (emit-b1 (emit-op-u s9 (we/OP-GLOBAL-SET) 2) (we/OP-END)) (we/OP-END))))
 
+  ;; Open one meta arm: if which == k, with an i64 result.
+  (def- meta-if ((st WFnSt) (k i64)) -> WFnSt
+    (emit-op-u (emit-b1 (emit-op-s (emit-op-u st (we/OP-LOCAL-GET) 0) (we/OP-I32-CONST) k) (we/OP-I32-EQ))
+               (we/OP-IF) (we/VAL-I64)))
+
   ;; Exported meta(which: i32) -> i64:
   ;;   0=schema_off(0), 1=schema_len, 2=schema_hash(u64), 3=cap_mask, 4=has_rrow(0/1).
   (def- build-meta-fn ((schema-len i64) (hash-bytes str) (cap-mask i64) (has-rrow i64)) -> str
     (let* ((s0 (make-wfnst nil 0 nil 0 0 0 0 nil (wpool-new "")))
-           (s1 (emit-op-u (emit-b1 (emit-op-s (emit-op-u s0 (we/OP-LOCAL-GET) 0) (we/OP-I32-CONST) 1) (we/OP-I32-EQ))
-                          (we/OP-IF) (we/VAL-I64)))
-           (s2 (emit-b1 (emit-i64 s1 schema-len) (we/OP-ELSE)))
-           (s3 (emit-op-u (emit-b1 (emit-op-s (emit-op-u s2 (we/OP-LOCAL-GET) 0) (we/OP-I32-CONST) 2) (we/OP-I32-EQ))
-                          (we/OP-IF) (we/VAL-I64)))
-           (s4 (emit-b1 (emit s3 (cat (bytes-byte (we/OP-I64-CONST)) (we/u64-bytes-leb hash-bytes))) (we/OP-ELSE)))
-           (s5 (emit-op-u (emit-b1 (emit-op-s (emit-op-u s4 (we/OP-LOCAL-GET) 0) (we/OP-I32-CONST) 3) (we/OP-I32-EQ))
-                          (we/OP-IF) (we/VAL-I64)))
-           (s6 (emit-b1 (emit-i64 s5 cap-mask) (we/OP-ELSE)))
-           (s7 (emit-op-u (emit-b1 (emit-op-s (emit-op-u s6 (we/OP-LOCAL-GET) 0) (we/OP-I32-CONST) 4) (we/OP-I32-EQ))
-                          (we/OP-IF) (we/VAL-I64)))
-           (s8 (emit-b1 (emit-i64 s7 has-rrow) (we/OP-ELSE)))
+           (s2 (emit-b1 (emit-i64 (meta-if s0 1) schema-len) (we/OP-ELSE)))
+           (s4 (emit-b1 (emit (meta-if s2 2) (cat (bytes-byte (we/OP-I64-CONST)) (we/u64-bytes-leb hash-bytes))) (we/OP-ELSE)))
+           (s6 (emit-b1 (emit-i64 (meta-if s4 3) cap-mask) (we/OP-ELSE)))
+           (s8 (emit-b1 (emit-i64 (meta-if s6 4) has-rrow) (we/OP-ELSE)))
            (s9 (emit-b1 (emit-b1 (emit-b1 (emit-b1 (emit-b1 (emit-i64 s8 0) (we/OP-END))
                                           (we/OP-END)) (we/OP-END)) (we/OP-END)) (we/OP-END))))
       (wrap-code-body (we/u32-leb 0) (concat-list (reverse (wfnst-code-rev s9))))))
@@ -1401,8 +1421,7 @@
 
   ;; Write both type vectors into one signature buffer.
   (def- enc-sig ((ps (list i64)) (rs (list i64))) -> str
-    (let* ((np (len ps))
-           (nr (len rs))
+    (let* ((np (len ps)) (nr (len rs))
            ((sb !strbuf) (we/sb-op-u32! (strbuf-new (fx+ 8 (fx+ np nr))) 96 np))
            ((params !strbuf) (sb-types! ps sb)))
       (strbuf-to-str (sb-types! rs (we/sb-u32! params nr)))))
@@ -1410,10 +1429,7 @@
   (def- repeat-val ((n i64) (v i64) (acc (list i64))) -> (list i64)
     (if (<= n 0) acc (repeat-val (fx- n 1) v (cons v acc))))
 
-  (struct TPool
-    (tmap (map str i64))
-    (trev (list str))
-    (n i64))
+  (struct TPool (tmap (map str i64)) (trev (list str)) (n i64))
 
   (def- intern-type ((tp TPool) (sig str)) -> (pair TPool i64)
     (let ((hit (get (tpool-tmap tp) sig)))
@@ -1422,16 +1438,13 @@
         (let ((id (tpool-n tp)))
           (cons (make-tpool (put (tpool-tmap tp) sig id) (cons sig (tpool-trev tp)) (fx+ id 1)) id)))))
 
-  (def- imp-fn-entry ((name str) (tidx i64)) -> str
-    (cat (we/wasm-str "env") (we/wasm-str name) (bytes-byte 0) (we/u32-leb tidx)))
-
   (def- build-rt-imports ((specs (list (pair str str))) (tp TPool) (acc (list str)))
       -> (pair TPool (list str))
     (if (null specs)
       (cons tp (reverse acc))
       (let* ((sp (car specs))
              (ir (intern-type tp (cdr sp))))
-        (build-rt-imports (cdr specs) (car ir) (cons (imp-fn-entry (car sp) (cdr ir)) acc)))))
+        (build-rt-imports (cdr specs) (car ir) (cons (cat (we/wasm-str "env") (we/wasm-str (car sp)) (bytes-byte 0) (we/u32-leb (cdr ir))) acc)))))
 
   (def- rt-import-specs () -> (list (pair str str))
     (let* ((I (we/VAL-I32)) (J (we/VAL-I64))
@@ -1476,9 +1489,6 @@
              (ir (intern-type tp sig)))
         (intern-user-types (cdr fns) (car ir) (cons (we/u32-leb (cdr ir)) acc)))))
 
-  (def- export-fn-entry ((name str) (fidx i64)) -> str
-    (cat (we/wasm-str name) (bytes-byte 0) (we/u32-leb fidx)))
-
   ;; Fused helper: op(a, const_str(cidx)); returns fallback on error so caller sees sticky *cur_err.
   (def- build-str-bin-cstr ((fn-op i64) (ret-i32 bool)) -> str
     (let* (((s0 !strbuf) (we/sb-op-u32! (strbuf-new 48) (we/OP-LOCAL-GET) 1))
@@ -1495,102 +1505,88 @@
            (locs (cat (we/u32-leb 1) (we/u32-leb 1) (bytes-byte (we/VAL-I64)))))
       (wrap-code-body locs (strbuf-to-str s8))))
 
-  ;; Runtime-local helpers in function-index order, paired with their signatures.
-  ;; All local helpers read cur_ctx (global 3) and cur_err (global 4) directly.
-  (def- local-specs ((desc-off i64) (cache-off i64)) -> (list (pair str str))
-    (let* ((I (we/VAL-I32)) (J (we/VAL-I64)) (obj (FN-LOCAL-OBJ-PTR)) (trap (FN-LOCAL-TRAP))
-           (un-j (enc-sig (list J) (list J)))
-           (bin-j (enc-sig (list J J) (list J)))
-           (tri-j (enc-sig (list J J J) (list J)))
-           (vecsig (enc-sig (list I I) (list J)))
-           (sget-g (enc-sig (list J I) (list J)))
-           (enter-g (enc-sig nil (list I)))
-           (un-i (enc-sig (list I) (list J)))
-           (pred-jj (enc-sig (list J J) (list I)))
-           (ctor-1 (enc-sig (list I J) (list J)))
-           (ctor-2 (enc-sig (list I J J) (list J)))
-           (ctor-3 (enc-sig (list I J J J) (list J)))
-           (ctor-4 (enc-sig (list I J J J J) (list J)))
-           (ctor-5 (enc-sig (list I J J J J J) (list J)))
-           (ctor-6 (enc-sig (list I J J J J J J) (list J))))
-      (append
-        (list (cons un-i (ws/build-local-trap-fn))
-              (cons (enc-sig (list J I) (list I)) (ws/build-local-obj-ptr-fn))
-              (cons bin-j (ws/build-local-mk-pair-fn (FN-MK-PAIR)))
-              (cons vecsig (ws/build-local-mk-vec-fn (FN-MK-VEC)))
-              (cons un-j (ws/build-local-car-fn obj (FN-CAR)))
-              (cons un-j (ws/build-local-cdr-fn obj (FN-CDR)))
-              (cons bin-j (ws/build-local-vec-get-fn obj (FN-VEC-GET) trap))
-              (cons un-j (ws/build-local-vec-len-fn obj (FN-VEC-LEN)))
-              (cons sget-g (ws/build-local-struct-get-fn obj (FN-STRUCT-GET)))
-              (cons bin-j (ws/build-local-vec-push-fn obj (FN-VEC-PUSH)))
-              (cons tri-j (ws/build-local-vec-set-fn obj (FN-VEC-SET) trap))
-              (cons (enc-sig (list I I I) (list J)) (ws/build-local-mk-struct-fn (FN-MK-STRUCT)))
-              (cons (enc-sig (list J) (list I)) (ws/build-local-struct-tag-of-fn obj (FN-STRUCT-TAG-OF)))
-              (cons (enc-sig (list J I I) (list J))
-                    (ws/build-local-struct-pred-fn (FN-LOCAL-STRUCT-TAG-OF) (FN-LOCAL-EQ-IMM)))
-              (cons un-j (ws/build-local-str-byte-len-fn obj (FN-STR-BYTE-LEN)))
-              (cons pred-jj (ws/build-local-str-eq-fn obj (FN-STR-EQ)))
-              (cons bin-j (ws/build-local-str-cat-fn obj (FN-STR-CAT)))
-              (cons un-j (ws/build-local-str-from-int-fn (FN-STR-FROM-INT) trap))
-              (cons un-i (ws/build-local-const-str-fn (FN-CONST-STR) desc-off cache-off))
-              (cons enter-g (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) nil))
-              (cons enter-g (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) t))
-              (cons (enc-sig (list J J I) (list J)) (eqw/build-eq trap obj (FN-LOCAL-STR-EQ) (FN-LOCAL-EQ)))
-              (cons bin-j (ws/build-local-mk-effect-fn obj (FN-MK-EFFECT) trap))
-              (cons un-j (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 1 nil))
-              (cons bin-j (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 2 nil))
-              (cons tri-j (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 3 nil))
-              (cons (enc-sig (list J J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 4 nil)))
-        (append (arith-specs (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18) bin-j nil)
-                (list (cons bin-j (eqw/build-eq-immediate trap))
-                      (cons un-j (ws/build-local-freeze-fn (FN-FREEZE)))
-                      (cons ctor-1 (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) 2))
-                      (cons ctor-2 (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) 3))
-                      (cons ctor-3 (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) 4))
-                      (cons ctor-4 (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) 5))
-                      (cons ctor-5 (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) 6))
-                      (cons ctor-6 (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) 7))
-                      (cons (enc-sig (list J J J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 5 nil))
-                      (cons (enc-sig (list J J J J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 6 nil))
-                      (cons (enc-sig (list J J J J J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 7 nil))
-                      (cons (enc-sig (list J J J J J J J J) (list J)) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) 8 nil))
-                      (cons ctor-1 (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) 1))
-                      (cons ctor-2 (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) 2))
-                      (cons ctor-3 (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) 3))
-                      (cons ctor-4 (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) 4))
-                      (cons ctor-5 (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) 5))
-                      (cons ctor-6 (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) 6))
-                      (cons enter-g (ws/build-local-err-fn))
-                      (cons (enc-sig nil nil) (ws/build-local-leave-fn))
-                      (cons (enc-sig (list J J J J I) nil) (ws/build-local-store4-fn))
-                      (cons (enc-sig (list J I) nil) (ws/build-local-store1-fn))
-                      (cons vecsig (ws/build-local-mk-pair-ii-fn (FN-LOCAL-MK-PAIR)))
-                      (cons ctor-1 (ws/build-local-mk-pair-i-fn (FN-LOCAL-MK-PAIR)))
-                      (cons vecsig
-                            (ws/build-local-mk-pair-icstr-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-PAIR)))
-                      (cons sget-g
-                            (ws/build-local-mk-pair-cstr-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-PAIR)))
-                      (cons enter-g (ws/build-local-tail-fuel-fn trap))
-                      (cons pred-jj (ws/build-local-chk-fx2-fn trap))
-                      (cons sget-g (ws/build-local-vec-get-i-fn (FN-VEC-GET)))
-                      (cons sget-g (ws/build-local-eq-i32-fn (FN-LOCAL-EQ-IMM)))
-                      (cons sget-g (ws/build-local-add-i-fn (FN-LOCAL-ADD)))
-                      (cons vecsig
-                            (ws/build-local-mk-effect-ic-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-EFFECT) (FN-LOCAL-ERR)))
-                      (cons bin-j (eqw/build-str-starts trap obj))
-                      (cons tri-j (eqw/build-str-slice-floor (FN-LOCAL-CHK-FX2) obj (FN-STR-SLICE)))
-                      (cons sget-g (build-str-bin-cstr (FN-LOCAL-STR-CAT) nil))
-                      (cons (enc-sig (list J I) (list I)) (build-str-bin-cstr (FN-LOCAL-STR-EQ) t)))))))
+  ;; One helper family whose members differ only in arity (tag 0 mk-vec, 1 mk-vnode, 2 mk-struct).
+  ;; Unneeded members keep their signature (type order is byte-visible) but get no body.
+  (def- n-specs ((tag i64) (id i64) (n i64) (end i64) (m (pair i64 i64)) (rest (list (pair str str)))) -> (list (pair str str))
+    (if (fx> n end) rest
+      (cons (let ((I (we/VAL-I32)) (J (we/VAL-I64)))
+              (cons (enc-sig (if (fx= tag 0) (repeat-val n J nil)
+                               (cons I (repeat-val (if (fx= tag 1) (fx- n 1) n) J nil))) (list J))
+                    (if (need? m id)
+                      (cond ((fx= tag 0) (ws/build-local-mk-vec-n-fn (FN-LOCAL-MK-VEC) n nil))
+                            ((fx= tag 1) (ws/build-local-mk-vnode-n-fn (FN-MK-VNODE) n))
+                            (t (ws/build-local-mk-struct-n-fn (FN-LOCAL-MK-STRUCT) n))) "")))
+            (n-specs tag (fx+ id 1) (fx+ n 1) end m rest))))
 
-  ;; Generate the checked arithmetic family in arith-kind order.
-  (def- arith-specs ((ks (list i64)) (bin str) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null ks) (reverse acc)
-      (let* ((kind (car ks)) (J (we/VAL-I64))
-             (sig (cond ((= kind 8) (enc-sig (list J) (list J)))
-                        ((= kind 9) (enc-sig (list J J J) (list J))) (t bin)))
-             (body (ws/build-local-arith-fn2 (FN-LOCAL-TRAP) (FN-LOCAL-CHK-FX2) kind)))
-        (arith-specs (cdr ks) bin (cons (cons sig body) acc)))))
+  ;; Generate the checked arithmetic family in arith-kind order, empty where unneeded.
+  (def- arith-specs ((kind i64) (bin str) (m (pair i64 i64)) (rest (list (pair str str)))) -> (list (pair str str))
+    (if (fx> kind 18) rest
+      (cons (let ((J (we/VAL-I64)))
+              (cons (cond ((= kind 8) (enc-sig (list J) (list J)))
+                          ((= kind 9) (enc-sig (list J J J) (list J))) (t bin))
+                    (if (need? m (fx+ (FN-LOCAL-ADD) kind))
+                      (ws/build-local-arith-fn2 (FN-LOCAL-TRAP) (FN-LOCAL-CHK-FX2) kind) "")))
+            (arith-specs (fx+ kind 1) bin m rest))))
+
+  ;; Runtime-local helpers in function-index order, paired with their signatures.
+  ;; All local helpers read cur_ctx (global 3) and cur_err (global 4) directly. Only helpers in
+  ;; the closed needed set m get a body; signatures stay, as their order is byte-visible.
+  (def- local-specs ((desc-off i64) (cache-off i64) (m (pair i64 i64))) -> (list (pair str str))
+    (let* ((I (we/VAL-I32)) (J (we/VAL-I64)) (obj (FN-LOCAL-OBJ-PTR)) (trap (FN-LOCAL-TRAP))
+           (un-j (enc-sig (list J) (list J))) (bin-j (enc-sig (list J J) (list J)))
+           (tri-j (enc-sig (list J J J) (list J))) (vecsig (enc-sig (list I I) (list J)))
+           (sget-g (enc-sig (list J I) (list J))) (enter-g (enc-sig nil (list I)))
+           (un-i (enc-sig (list I) (list J))) (pred-jj (enc-sig (list J J) (list I)))
+           (ctor-1 (enc-sig (list I J) (list J))))
+      (append
+        (list (cons un-i (if (need? m trap) (ws/build-local-trap-fn) ""))
+              (cons (enc-sig (list J I) (list I)) (if (need? m obj) (ws/build-local-obj-ptr-fn) ""))
+              (cons bin-j (if (need? m (FN-LOCAL-MK-PAIR)) (ws/build-local-mk-pair-fn (FN-MK-PAIR)) ""))
+              (cons vecsig (if (need? m (FN-LOCAL-MK-VEC)) (ws/build-local-mk-vec-fn (FN-MK-VEC)) ""))
+              (cons un-j (if (need? m (FN-LOCAL-CAR)) (ws/build-local-car-fn obj (FN-CAR)) ""))
+              (cons un-j (if (need? m (FN-LOCAL-CDR)) (ws/build-local-cdr-fn obj (FN-CDR)) ""))
+              (cons bin-j (if (need? m (FN-LOCAL-VEC-GET)) (ws/build-local-vec-get-fn obj (FN-VEC-GET) trap) ""))
+              (cons un-j (if (need? m (FN-LOCAL-VEC-LEN)) (ws/build-local-vec-len-fn obj (FN-VEC-LEN)) ""))
+              (cons sget-g (if (need? m (FN-LOCAL-STRUCT-GET)) (ws/build-local-struct-get-fn obj (FN-STRUCT-GET)) ""))
+              (cons bin-j (if (need? m (FN-LOCAL-VEC-PUSH)) (ws/build-local-vec-push-fn obj (FN-VEC-PUSH)) ""))
+              (cons tri-j (if (need? m (FN-LOCAL-VEC-SET)) (ws/build-local-vec-set-fn obj (FN-VEC-SET) trap) ""))
+              (cons (enc-sig (list I I I) (list J)) (if (need? m (FN-LOCAL-MK-STRUCT)) (ws/build-local-mk-struct-fn (FN-MK-STRUCT)) ""))
+              (cons (enc-sig (list J) (list I)) (if (need? m (FN-LOCAL-STRUCT-TAG-OF)) (ws/build-local-struct-tag-of-fn obj (FN-STRUCT-TAG-OF)) ""))
+              (cons (enc-sig (list J I I) (list J)) (if (need? m (FN-LOCAL-STRUCT-PRED)) (ws/build-local-struct-pred-fn (FN-LOCAL-STRUCT-TAG-OF) (FN-LOCAL-EQ-IMM)) ""))
+              (cons un-j (if (need? m (FN-LOCAL-STR-BYTE-LEN)) (ws/build-local-str-byte-len-fn obj (FN-STR-BYTE-LEN)) ""))
+              (cons pred-jj (if (need? m (FN-LOCAL-STR-EQ)) (ws/build-local-str-eq-fn obj (FN-STR-EQ)) ""))
+              (cons bin-j (if (need? m (FN-LOCAL-STR-CAT)) (ws/build-local-str-cat-fn obj (FN-STR-CAT)) ""))
+              (cons un-j (if (need? m (FN-LOCAL-STR-FROM-INT)) (ws/build-local-str-from-int-fn (FN-STR-FROM-INT) trap) ""))
+              (cons un-i (if (need? m (FN-LOCAL-CONST-STR)) (ws/build-local-const-str-fn (FN-CONST-STR) desc-off cache-off) ""))
+              (cons enter-g (if (need? m (FN-LOCAL-ENTER)) (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) nil) ""))
+              (cons enter-g (if (need? m (FN-LOCAL-ENTER-LEAF)) (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) t) ""))
+              (cons (enc-sig (list J J I) (list J)) (if (need? m (FN-LOCAL-EQ)) (eqw/build-eq trap obj (FN-LOCAL-STR-EQ) (FN-LOCAL-EQ)) ""))
+              (cons bin-j (if (need? m (FN-LOCAL-MK-EFFECT)) (ws/build-local-mk-effect-fn obj (FN-MK-EFFECT) trap) "")))
+        (n-specs 0 (FN-LOCAL-MK-VEC1) 1 4 m
+        (arith-specs 0 bin-j m
+        (cons (cons bin-j (if (need? m (FN-LOCAL-EQ-IMM)) (eqw/build-eq-immediate trap) ""))
+        (cons (cons un-j (if (need? m (FN-LOCAL-FREEZE)) (ws/build-local-freeze-fn (FN-FREEZE)) ""))
+        (n-specs 1 (FN-LOCAL-MK-VNODE2) 2 7 m
+        (n-specs 0 (FN-LOCAL-MK-VEC5) 5 8 m
+        (n-specs 2 (FN-LOCAL-MK-STRUCT1) 1 6 m
+                (list (cons enter-g (if (need? m (FN-LOCAL-ERR)) (ws/build-local-err-fn) ""))
+                      (cons (enc-sig nil nil) (if (need? m (FN-LOCAL-LEAVE)) (ws/build-local-leave-fn) ""))
+                      (cons (enc-sig (list J J J J I) nil) (if (need? m (FN-LOCAL-STORE4)) (ws/build-local-store4-fn) ""))
+                      (cons (enc-sig (list J I) nil) (if (need? m (FN-LOCAL-STORE1)) (ws/build-local-store1-fn) ""))
+                      (cons vecsig (if (need? m (FN-LOCAL-MK-PAIR-II)) (ws/build-local-mk-pair-ii-fn (FN-LOCAL-MK-PAIR)) ""))
+                      (cons ctor-1 (if (need? m (FN-LOCAL-MK-PAIR-I)) (ws/build-local-mk-pair-i-fn (FN-LOCAL-MK-PAIR)) ""))
+                      (cons vecsig (if (need? m (FN-LOCAL-MK-PAIR-ICSTR)) (ws/build-local-mk-pair-icstr-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-PAIR)) ""))
+                      (cons sget-g (if (need? m (FN-LOCAL-MK-PAIR-CSTR)) (ws/build-local-mk-pair-cstr-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-PAIR)) ""))
+                      (cons enter-g (if (need? m (FN-LOCAL-TAIL-FUEL)) (ws/build-local-tail-fuel-fn trap) ""))
+                      (cons pred-jj (if (need? m (FN-LOCAL-CHK-FX2)) (ws/build-local-chk-fx2-fn trap) ""))
+                      (cons sget-g (if (need? m (FN-LOCAL-VEC-GET-I)) (ws/build-local-vec-get-i-fn (FN-VEC-GET)) ""))
+                      (cons sget-g (if (need? m (FN-LOCAL-EQ-I32)) (ws/build-local-eq-i32-fn (FN-LOCAL-EQ-IMM)) ""))
+                      (cons sget-g (if (need? m (FN-LOCAL-ADD-I)) (ws/build-local-add-i-fn (FN-LOCAL-ADD)) ""))
+                      (cons vecsig (if (need? m (FN-LOCAL-MK-EFFECT-IC)) (ws/build-local-mk-effect-ic-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-EFFECT) (FN-LOCAL-ERR)) ""))
+                      (cons bin-j (if (need? m (FN-LOCAL-STR-STARTS)) (eqw/build-str-starts trap obj) ""))
+                      (cons tri-j (if (need? m (FN-LOCAL-STR-SLICE-FLOOR)) (eqw/build-str-slice-floor (FN-LOCAL-CHK-FX2) obj (FN-STR-SLICE)) ""))
+                      (cons sget-g (if (need? m (FN-LOCAL-STR-CAT-CSTR)) (build-str-bin-cstr (FN-LOCAL-STR-CAT) nil) ""))
+                      (cons (enc-sig (list J I) (list I)) (if (need? m (FN-LOCAL-STR-EQ-CSTR)) (build-str-bin-cstr (FN-LOCAL-STR-EQ) t) "")))))))))))))
 
   ;; Intern defined helper/wrapper signatures in section order.
   (def- intern-local-types ((specs (list (pair str str))) (tp TPool) (acc (list str))) -> (pair TPool (list str))
@@ -1617,7 +1613,7 @@
   ;; Build the export names at the linker's dense indices.
   (def- export-entries ((names (list str)) (ids (list i64)) (acc (list str))) -> (list str)
     (if (null names) (reverse acc)
-      (export-entries (cdr names) (cdr ids) (cons (export-fn-entry (car names) (car ids)) acc))))
+      (export-entries (cdr names) (cdr ids) (cons (cat (we/wasm-str (car names)) (bytes-byte 0) (we/u32-leb (car ids))) acc))))
 
   ;; The three non-function imports keep their fixed indices throughout linking.
   (def- module-imports ((fns (list str))) -> (list str)
@@ -1698,17 +1694,21 @@
         (remap-fn-types (cdr ts) remap (cons (we/u32-leb nid) acc)))))
 
   ;; Link before serializing sections so dead helpers, user functions, and types cost no bytes.
+  ;; Entry targets join the needed set too, in case a hand-built module points one at a helper.
   (def- assemble-wasm ((m fe/MirMod) (bodies (list str)) (wp WPool)) -> str
     (let* ((fns (fe/mirmod-fns m))
            (desc-off (fx+ (wpool-ro-off wp) (wpool-cstr-bytes-len wp)))
            (cache-off (literal-cache-off wp))
-           (lspec (local-specs desc-off cache-off))
-           (wspec (wrapper-specs m wp cache-off))
-           (r0 (build-rt-imports (rt-import-specs) (make-tpool (map) nil 0) nil))
-           (r1 (intern-local-types lspec (car r0) nil))
-           (r2 (intern-user-types fns (car r1) nil))
-           (r3 (intern-local-types wspec (car r2) nil))
-           (wb (fx+ (USER-FN-BASE) (len fns)))
+           (lspec (local-specs desc-off cache-off
+                               (expand-need (need-maybe (need-maybe (need-maybe (need-maybe
+                                 (cons (wpool-need-lo wp) (wpool-need-hi wp))
+                                 (fx+ (USER-FN-BASE) (fe/mirmod-entry-init m)))
+                                 (fx+ (USER-FN-BASE) (fe/mirmod-entry-update m)))
+                                 (fx+ (USER-FN-BASE) (fe/mirmod-entry-view m)))
+                                 (fx+ (USER-FN-BASE) (fe/mirmod-entry-render-row m))))))
+           (wspec (wrapper-specs m wp cache-off)) (r0 (build-rt-imports (rt-import-specs) (make-tpool (map) nil 0) nil))
+           (r1 (intern-local-types lspec (car r0) nil)) (r2 (intern-user-types fns (car r1) nil))
+           (r3 (intern-local-types wspec (car r2) nil)) (wb (fx+ (USER-FN-BASE) (len fns)))
            (opt-bodies (wl/peephole-bodies bodies (FN-LOCAL-ERR)))
            (linked (wl/link-fns (cdr r0) (append (cdr r1) (append (cdr r2) (cdr r3)))
                                 (append (spec-bodies lspec nil) (append opt-bodies (spec-bodies wspec nil)))

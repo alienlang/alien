@@ -572,6 +572,160 @@
          (_ (assert-view-locals "vslice_needs_sp_t2" "" "(vec-slice (vec s s s) 0 1)" 1 3)))
     t))
 
+;; Bounded LEB128 read inside [i, end), returning (value . next) or (-1 . -1) when truncated.
+(def- w-leb ((bs str) (i i64) (end i64) (sh i64) (acc i64)) -> (pair i64 i64)
+  (if (or (fx< i 0) (fx>= i end) (fx>= sh 35)) (cons -1 -1)
+    (let* ((b (byte bs i)) (v (fxor acc (fxshl (fxand b 127) sh))))
+      (if (fx< b 128) (cons v (fx+ i 1)) (w-leb bs (fx+ i 1) end (fx+ sh 7) v)))))
+
+;; Skip a signed or unsigned LEB128 immediate inside [i, end), or -1 when it runs past end.
+(def- w-skip-leb ((bs str) (i i64) (end i64)) -> i64
+  (cond ((or (fx< i 0) (fx>= i end)) -1)
+        ((fx< (byte bs i) 128) (fx+ i 1))
+        (t (w-skip-leb bs (fx+ i 1) end))))
+
+;; Offset just past the local declaration groups of a body, or -1 when they do not fit inside it.
+(def- w-locals-end ((bs str) (i i64) (end i64) (left i64)) -> i64
+  (if (fx<= left 0) i
+    (let ((r (w-leb bs i end 0 0)))
+      (if (or (fx< (cdr r) 0) (fx>= (cdr r) end)) -1
+        (w-locals-end bs (fx+ (cdr r) 1) end (fx- left 1))))))
+
+;; Offset past one non-call instruction, mirroring the linker's emitter subset; -1 means the
+;; opcode is unknown or its immediates leave the body, so decoding never silently desyncs.
+(def- w-instr-end ((bs str) (i i64) (end i64) (op i64)) -> i64
+  (cond ((or (and (fx>= op 2) (fx<= op 4)) (fx= op 12) (fx= op 13)
+             (and (fx>= op 32) (fx<= op 36)) (fx= op 65) (fx= op 66))
+         (w-skip-leb bs (fx+ i 1) end))
+        ((and (fx>= op 40) (fx<= op 62))
+         (let ((j (w-skip-leb bs (fx+ i 1) end))) (if (fx< j 0) -1 (w-skip-leb bs j end))))
+        ((or (fx= op 0) (fx= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27)
+             (and (fx>= op 69) (fx<= op 90)) (and (fx>= op 106) (fx<= op 138))
+             (fx= op 167) (fx= op 172) (fx= op 173) (fx= op 174))
+         (fx+ i 1))
+        (t -1)))
+
+;; Decode instructions up to end, collecting direct call targets; (-1) marks a malformed stream.
+(def- w-calls-loop ((bs str) (i i64) (end i64) (acc (list i64))) -> (list i64)
+  (cond ((fx= i end) (reverse acc))
+        ((or (fx< i 0) (fx> i end)) (list -1))
+        ((fx= (byte bs i) (we/OP-CALL))
+         (let ((r (w-leb bs (fx+ i 1) end 0 0)))
+           (if (fx< (cdr r) 0) (list -1) (w-calls-loop bs (cdr r) end (cons (car r) acc)))))
+        (t (let ((j (w-instr-end bs i end (byte bs i))))
+             (if (fx<= j i) (list -1) (w-calls-loop bs j end acc))))))
+
+;; Direct call targets in one defined body, or (-1) when the body is empty, unterminated, or
+;; malformed. Empty matters most here, because that is what an unbuilt live helper looks like.
+(def- w-body-calls ((bs str) (b (pair i64 i64))) -> (list i64)
+  (if (or (fx<= (cdr b) (car b)) (fx> (cdr b) (len bs))
+          (not (fx= (byte bs (fx- (cdr b) 1)) (we/OP-END))))
+    (list -1)
+    (let* ((ng (w-leb bs (car b) (cdr b) 0 0))
+           (cs (if (fx< (cdr ng) 0) -1 (w-locals-end bs (cdr ng) (cdr b) (car ng)))))
+      (if (or (fx< cs 0) (fx>= cs (cdr b))) (list -1) (w-calls-loop bs cs (cdr b) nil)))))
+
+;; Split a module into its function-import count and defined body slices, or (-1 . nil).
+(def- w-parts ((bs str)) -> (pair i64 (list (pair i64 i64)))
+  (let* ((imp (w-find-sec bs (we/SEC-IMPORT) 8)) (code (w-find-sec bs (we/SEC-CODE) 8)))
+    (if (or (fx< (car imp) 0) (fx< (car code) 0)) (cons -1 nil)
+      (let* ((tsec (w-sec-hdr bs (w-find-sec bs (we/SEC-TYPE) 8)))
+             (isec (w-sec-hdr bs imp)) (csec (w-sec-hdr bs code)))
+        (cons (w-scan-imps bs (cdr isec) (car isec) (car tsec) 0)
+              (w-read-bodies bs (cdr csec) (car csec) nil))))))
+
+;; True when every call target names an import or a defined function of the module.
+(def- w-targets-ok? ((calls (list i64)) (nfn i64)) -> bool
+  (or (null calls) (and (fx>= (car calls) 0) (fx< (car calls) nfn) (w-targets-ok? (cdr calls) nfn))))
+
+;; True when every defined body is present and decodes to in-range direct calls.
+(def- w-bodies-closed? ((bs str) (bodies (list (pair i64 i64))) (nfn i64)) -> bool
+  (or (null bodies)
+      (and (w-targets-ok? (w-body-calls bs (car bodies)) nfn) (w-bodies-closed? bs (cdr bodies) nfn))))
+
+;; Closure check over actual emitted bytes: no live function may lack a body, and no call
+;; decoded from any body may name a function the module does not define or import.
+(def- w-closed? ((bs str)) -> bool
+  (let ((p (w-parts bs)))
+    (and (fx>= (car p) 0) (not (null (cdr p)))
+         (w-bodies-closed? bs (cdr p) (fx+ (car p) (len (cdr p)))))))
+
+;; Membership test for the short target lists that one helper body can produce.
+(def- w-has? ((xs (list i64)) (x i64)) -> bool
+  (and (not (null xs)) (or (fx= (car xs) x) (w-has? (cdr xs) x))))
+
+;; Count distinct defined-function targets, so repeated call sites count as one dependency edge.
+(def- w-edge-count ((calls (list i64)) (nimp i64) (seen (list i64))) -> i64
+  (cond ((null calls) (len seen))
+        ((or (fx< (car calls) nimp) (w-has? seen (car calls))) (w-edge-count (cdr calls) nimp seen))
+        (t (w-edge-count (cdr calls) nimp (cons (car calls) seen)))))
+
+;; Emit one module whose only seeded helper is id, carried as id - 107 in the entry targets
+;; because assembly adds USER-FN-BASE back, and return that helper's direct edge count.
+;; Entries join the needed set before the emitter closes it under its dependency table, and
+;; the wrappers call nothing else here, so the module holds exactly the reached helpers.
+;; A table missing an edge therefore trips the linker's live-empty-body error during the emit,
+;; and if that guard ever regresses it leaves a zero-length body that w-closed? rejects.
+(def- w-helper-edges ((id i64)) -> i64
+  (let* ((e (fx- id 107))
+         (m (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678" nil e e e 65535 65535)))
+    (match (wa/aot-wasm32-emit m)
+      ((wa/WasmAotErr _ msg)
+       (assert-true nil (cat "helper " (str id) " in isolation: emit error " msg)) 0)
+      ((wa/WasmAotOk bs)
+       (let* ((p (w-parts bs)) (nimp (car p)) (bodies (cdr p))
+              (esec (w-sec-hdr bs (w-find-sec bs (we/SEC-EXPORT) 8)))
+              (init (w-find-exp bs (cdr esec) (car esec) "init"))
+              (_ (assert-true (w-closed? bs)
+                              (cat "helper " (str id) ": emitted calls stay inside the built closure")))
+              (_ (assert-true (and (fx>= init nimp) (fx>= (len bodies) 6))
+                              (cat "helper " (str id) ": helper body plus five wrappers are linked")))
+              (seeded (w-body-calls bs (w-nth bodies (fx- init nimp))))
+              (_ (assert-true (fx= (len seeded) 1)
+                              (cat "helper " (str id) ": init wrapper calls only the seeded helper"))))
+         (w-edge-count (w-body-calls bs (w-nth bodies (fx- (car seeded) nimp))) nimp nil))))))
+
+;; Sum direct helper-to-helper edges over helper ids [id, 107), checking each closure on the way.
+(def- w-all-helper-edges ((id i64) (acc i64)) -> i64
+  (if (fx>= id 107) acc (w-all-helper-edges (fx+ id 1) (fx+ acc (w-helper-edges id)))))
+
+;; Hand-build a caller that calls target, beside a caller-supplied length-prefixed callee body.
+(def- w-synth ((callee str) (target i64)) -> str
+  (let* ((raw (cat (bytes-byte 0) (bytes-byte (we/OP-CALL)) (we/u32-leb target) (bytes-byte (we/OP-END))))
+         (caller (cat (we/u32-leb (len raw)) raw)))
+    (cat (we/wasm-header)
+         (we/wasm-sec (we/SEC-IMPORT) (we/wasm-vec nil))
+         (we/wasm-sec (we/SEC-CODE) (we/wasm-vec (list caller callee))))))
+
+;; The emitter builds only the helpers it seeds plus the closure of its hand-written dependency
+;; table, so check that table against reality for every helper in isolation. Imports take ids
+;; 0..24 and USER-FN-BASE is 107, which leaves 82 helpers; update this range with that base.
+;; The planted faults run the very same w-closed? on a dropped edge (the caller still calls a
+;; callee whose body was never built), an out-of-range call, and an unknown opcode.
+(def- test-helper-closure () -> bool !io
+  (let* ((real (cat (we/u32-leb 2) (bytes-byte 0) (bytes-byte (we/OP-END))))
+         (bad-op (cat (we/u32-leb 3) (bytes-byte 0) (bytes-byte 6) (bytes-byte (we/OP-END))))
+         (edges (w-all-helper-edges 25 0))
+         ;; An empty pool leaves __w_const_str (43) uncached, so seed it again beside a string
+         ;; literal: that is the one helper body whose shape depends on the module's pool.
+         (str-fn (fe/make-mirfn "init" 0 nil nil (fe/MTNil) (fe/MEStr "x")))
+         (cached (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678" (list str-fn)
+                                  0 (fx- 43 107) (fx- 43 107) 65535 65535))
+         (cbs (wa/wasm-aot-ok-bytes (wa/aot-wasm32-emit cached)))
+         (app-bs (wa/wasm-aot-ok-bytes (wa/aot-wasm32-compile-src (sample-touch-app)))))
+    (progn
+      (assert-true (w-closed? (w-synth real 1)) "closure check accepts a built callee")
+      (assert-true (not (w-closed? (w-synth (we/u32-leb 0) 1)))
+                   "closure check rejects a dropped dependency edge (live empty body)")
+      (assert-true (not (w-closed? (w-synth real 9))) "closure check rejects an out-of-range call")
+      (assert-true (not (w-closed? (w-synth bad-op 1))) "closure check rejects an unknown opcode")
+      (assert-true (and (fx> (len cbs) 0) (w-closed? cbs))
+                   "cached __w_const_str and its string-pool module stay closed")
+      (assert-true (and (fx> (len app-bs) 0) (w-closed? app-bs))
+                   "a realistic app's user and helper calls stay closed")
+      (assert-true (fx= edges 79)
+                   (cat "82 helpers carry the pinned direct edge count, got " (str edges))))))
+
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io
   (progn
@@ -586,5 +740,6 @@
     (test-linker-nop-and-bounds)
     (test-d219-wasm-contracts)
     (test-d219-bool-val-depth)
+    (test-helper-closure)
     (print "AOT_WASM32_TESTS_OK")
     0))
