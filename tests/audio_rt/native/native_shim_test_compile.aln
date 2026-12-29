@@ -1,6 +1,6 @@
 (module native.native_shim_test_compile
   (export build-objects)
-  (import audio_rt_host_helpers :only (ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-tool compile-aa-duplex-leaf))
+  (import audio_rt_host_helpers :only (aa-core-leaf-flags ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-tool compile-aa-duplex-leaf))
   (import sh :as sh)
   (import audio_rt_pool_helpers :only (Job all-passed pool-by-label))
   (import native.native_shim_test_support :only (fail run-out))
@@ -55,7 +55,7 @@
         (if glibc (list (driver "android/oboe_lazy_driver.aln" "oboe-lazy.o")) nil)
         (list
           (leaf "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list fp))
-          (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln" "adsp_aaudio_core_leaf_s" nil)
+          (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als" "adsp_aaudio_core_leaf_s" (aa-core-leaf-flags))
           (leaf "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
           (leaf "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
           (leaf "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln" "adsp_oboe_host_leaf_s" nil)

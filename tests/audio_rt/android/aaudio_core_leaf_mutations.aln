@@ -7,21 +7,65 @@
   ;; Unique replacements in the live leaf source, one fault per row.
   (def leaf-mutations () -> (list (list str))
     (list (list "output-only kernel loses its zero buffer" "(if (> ci 0) ci 1)" "ci")
-          (list "empty callback loses its gap" "(if (!= took_gap 0) 6 4)" "(if (!= took_gap 0) 4 4)")
-          (list "oversized counted as a bad buffer" "(if (= ve 1) (offsetof shim_stats callbacks_oversized)"
-                "(if (= ve 9) (offsetof shim_stats callbacks_oversized)")
-          (list "clean callback counted as a bad buffer" "(if (= ve 0) (return 0))" "")
           (list "output scratch sized for one channel" "(* h_max (field-get aa_ctx output_chans ctx 0))" "h_max")
           (list "scratch swap leaks the old buffer" "(return old)" "(return addr)")
           (list "manager layout swaps two slab words" "(slab_bytes u32) (slab_align u32)" "(slab_align u32) (slab_bytes u32)")
           (list "context layout loses its padding" "(scratch (array c-ptr 4)) (last_frame0_gap u32)"
                 "(last_frame0_gap u32) (scratch (array c-ptr 4))")
-          (list "direct routing inverted" "(= co speaker)" "(!= co speaker)")
-          (list "capture only needs two-byte alignment" "(= (bit-and in_addr 3) 0)" "(= (bit-and in_addr 1) 0)")
-          (list "chunk ignores the kernel limit" "(if (> rem max_frames) max_frames rem)" "(if (> rem max_frames) rem rem)")
+          (list "setup swaps the kernel's channel counts" "(call-leaf pack-u32 ci co)" "(call-leaf pack-u32 co ci)")
+          (list "setup ignores a refusal" "(if (= (call-leaf adsp_s_sh_core_cfg_ok ci co spk has rate) 0) (return 0))" "")
+          (list "unready callback goes uncounted" "(call-leaf count-one st (offsetof shim_stats callbacks_rejected_unready))" "")
+          (list "unready callback keeps the stream" "callbacks_rejected_unready)) (return 1)" "callbacks_rejected_unready)) (return 0)")
+          (list "held callback keeps the stream" "(return (if (= act 1) 1 0))" "(return 0)")
+          (list "closed callback stops the stream" "(return (if (= act 1) 1 0))" "(return 1)")
+          (list "oversized counted as a bad buffer" "(if (= ve 1) (offsetof shim_stats callbacks_oversized)"
+                "(if (= ve 9) (offsetof shim_stats callbacks_oversized)")
+          (list "invalid callback leaves no gap" "callbacks_bad_buffers)))\n        (call-leaf mark-gate-gap ctx)" "callbacks_bad_buffers)))")
+          (list "empty callback loses its gap" "(if (!= gap 0) (call-leaf mark-gate-gap ctx))" "")
+          (list "empty callback invents a gap" "(if (!= gap 0) (call-leaf mark-gate-gap ctx))" "(call-leaf mark-gate-gap ctx)")
+          (list "missing capture leaves no gap" "(if (= cap_ok 0) (call-leaf mark-gate-gap ctx))" "")
+          (list "gap doesn't reach the validity bus" "(shl gap 2)" "0")
+          (list "capture doesn't reach the validity bus" "(shl cap_ok 1)" "2")
+          (list "gap diagnostic lands in the next word" "(offsetof aa_ctx last_frame0_gap)))" "(+ (offsetof aa_ctx last_frame0_gap) 4)))")
+          (list "gap diagnostic needs a validity bus" "(field-put! aa_ctx last_frame0_gap ctx 0 gap)" "")
+          (list "gap count needs a validity bus" "(if (!= gap 0) (call-leaf count-one st (offsetof shim_stats gap_frames_marked)))" "")
+          (list "clean block counts a gap" "(if (!= gap 0) (call-leaf count-one st (offsetof shim_stats gap_frames_marked)))"
+                "(call-leaf count-one st (offsetof shim_stats gap_frames_marked))")
+          (list "closed gate silences one channel" "(shl spk 32)))))" "(shl 1 32)))))")
+          (list "admission routing inverted" "(if (= (field-get aa_ctx output_chans ctx 0) spk) 6 2)" "(if (= (field-get aa_ctx output_chans ctx 0) spk) 2 6)")
+          (list "admission ignores the validity bus" "(if (= has 0)\n" "(if (= 0 0)\n")
+          (list "admission takes misaligned capture" "(= (bit-and in 3) 0)" "(= (bit-and in 1) 0)")
+          (list "admission takes missing capture" "(and (!= in 0) (=" "(and (= 0 0) (=")
+          (list "chunk routing inverted" "(= (field-get aa_ctx output_chans ctx 0) spk))\n" "(!= (field-get aa_ctx output_chans ctx 0) spk))\n")
+          (list "chunk ignores the validity bus" "(and (= (field-get aa_ctx has_validity_bus ctx 0) 0)" "(and (= 0 0)")
+          (list "chunk takes misaligned capture" "(= (bit-and (ptr-addr in) 3) 0)" "(= (bit-and (ptr-addr in) 1) 0)")
+          (list "chunk takes missing capture" "(and (not (ptr-null? in)) (=" "(and (= 0 0) (=")
+          (list "chunk ignores the kernel limit" "(if (> rem limit) limit rem))\n         (spk i64 (field-get aa_ctx speaker_chans ctx 0)) (ci"
+                "rem)\n         (spk i64 (field-get aa_ctx speaker_chans ctx 0)) (ci")
           (list "direct input offset in halfwords" "(* (* off ci) 4)" "(* (* off ci) 2)")
-          (list "chunk error silences frames, not samples" "(* (- frames off) speaker)" "(- frames off)")
-          (list "wait error becomes a close error" "((!= rc 0) -13)" "((!= rc 0) -14)")
+          (list "output-only kernel gets an input" "((= ci 0) 0)" "((= ci 9) 0)")
+          (list "direct output stays at the first frame" "(+ audio (* (* off spk) 4))" "audio")
+          (list "planar chunk stays at the first frame" "(bit-or off (shl n 32))" "(shl n 32)")
+          (list "planar output lands at the first frame" "(bit-or n (shl off 32))" "n")
+          (list "planar output is lost with a validity bus" "(or (!= (field-get aa_ctx has_validity_bus ctx 0) 0)" "(or (= 0 1)")
+          (list "planar output is lost with extra channels" "(!= (field-get aa_ctx output_chans ctx 0) spk))\n" "(= 0 1))\n")
+          (list "chunk error goes uncounted" "(call-leaf count-one st (offsetof shim_stats chunk_errors))" "")
+          (list "chunk error silences frames, not samples" "(* rem spk)" "rem")
+          (list "chunk error silences the finished frames" "audio (* off spk)" "audio 0")
+          (list "chunk error leaves no gap" "(* rem spk))\n        (call-leaf mark-gate-gap ctx)" "(* rem spk))")
+          (list "chunk error renders on" "(call-leaf mark-gate-gap ctx)\n        (return 0)" "(call-leaf mark-gate-gap ctx)\n        (return 1)")
+          (list "rendered frames ignore the kernel limit" "(if (> rem limit) limit rem))\n         (spk i64 (field-get aa_ctx speaker_chans ctx 0)))"
+                "rem)\n         (spk i64 (field-get aa_ctx speaker_chans ctx 0)))")
+          (list "rendered frames go uncounted" "(atomic-xadd-u64! st (offsetof shim_stats frames_rendered) n :relaxed)" "(return 1)")
+          (list "disconnect fails the wait" "(= rc -899)" "(= rc -999)")
+          (list "wait error becomes a close error" "(if (!= rc 0) (return -13))" "(if (!= rc 0) (return -14))")
+          (list "stopped stream waits on" "(if (!= (call-leaf adsp_s_sh_aa_stop_step state 0 2) 0) (return 0))" "")
+          (list "wait gets a zero timeout" "(if (= rem 0) 1 rem)" "rem")
+          (list "fitting slab is replaced" "bytes align) 0) (return 0))" "bytes align) 9) (return 0))")
+          (list "failed open is ignored" "(or (!= open_rc 0) (=" "(or (= open_rc 9) (=")
+          (list "unusable parameters are accepted" "info spk h_max) 0)) (return 0))" "info spk h_max) 9)) (return 0))")
+          (list "fallback parameters are never written" "(= (field-get platform_ops open_stream mgr (offsetof aa_manager ops)) 0)" "(= 0 1)")
+          (list "context keeps the requested rate" "(field-put! aa_ctx sample_rate ctx 0 rate)" "")
           (list "retirement forgets the context" "(field-put! aa_manager retired_ctx mgr 0 (field-get aa_manager active_ctx mgr 0))"
                 "(field-put! aa_manager retired_ctx mgr 0 0)")
           (list "abort never resumes the producer"
@@ -30,23 +74,35 @@
           (list "slab replacement frees the preserved slab first" "(if (= preserve_old 0) 2 3)" "(if (= preserve_old 0) 2 2)")
           (list "restart counted backwards" "(if (!= had_active 0)" "(if (= had_active 0)")
           (list "close-only platform runs the wait path" "(offsetof aa_manager ops)) 0)) 2 1)" "(offsetof aa_manager ops)) 0)) 2 2)")
-          (list "stray word after a four-word output" "(if (ptr-null? out) (return 0))"
-                "(if (ptr-null? out) (return 0)) (if (= (len st) 0) (ptr-put-u32! out 4 1))" "guard after edge output at ")
-          (list "stray word after the full output" "(if (ptr-null? out) (return 0))"
-                "(if (ptr-null? out) (return 0)) (if (> (len st) 0) (ptr-put-u32! out 4096 1))" "guard after output at ")))
+          (list "stray word after the block" "(if (!= rc 0)\n      (progn" "(if (!= rc 0)\n      (progn (ptr-put-u32! audio 64 1)" "guard after audio at ")
+          (list "stray input after the table" "(ptr-put-u64! outs 0" "(ptr-put-u64! ins 32 0) (ptr-put-u64! outs 0" "guard after inputs at ")))
 
   ;; Unique replacements in the live C shell, checked through the real adapter.
   (def adapter-mutations () -> (list (list str))
-    (list (list "unready callback goes uncounted" "(void)adsp_s_aa_cb_unready(AA_ST);" "(void)0;")
-          (list "empty callback marks the wrong gap case" "if (plan & 2) adsp_gate_mark_gap" "if (plan & 1) adsp_gate_mark_gap")
-          (list "invalid callback keeps the stream" "return aa_cb_exit(ctx, plan & 1);" "return aa_cb_exit(ctx, 0);")
-          (list "rejected callback always continues" "return (plan & 1) ? aa_stop_with_teardown(ctx) : ADSP_AA_CONTINUE;"
-                "return ADSP_AA_CONTINUE;")
+    (list (list "unready callback enters the gate" "if (adsp_gate_is_ready(&ctx->gate)) gate" "gate")
+          (list "gate answer doesn't reach the leaf" "took_gap ? AA_AFTER_GAP : gate);" "0);")
+          (list "gap doesn't reach the leaf" "took_gap ? AA_AFTER_GAP : gate);" "gate);")
+          (list "capture doesn't reach the leaf" "AA_ST, (void *)in_inter_opt, audio_data" "AA_ST, NULL, audio_data")
+          (list "stop never asks for teardown" "if (plan & ADSP_AA_STOP) __atomic_store_n" "if (0) __atomic_store_n")
+          (list "stop always continues" "return plan & ADSP_AA_STOP;" "return ADSP_AA_CONTINUE;")
           (list "admit hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_AFTER_ADMIT);" "(void)0;")
-          (list "chunk error credits every frame" "(void)adsp_s_aa_cb_rendered(AA_ST, off);"
-                "(void)adsp_s_aa_cb_rendered(AA_ST, frames);")
+          (list "exit hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_BEFORE_EXIT);" "(void)0;")
+          (list "reject hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_AFTER_REJECT);" "(void)0;")
+          (list "unready callback runs the reject hook" "} else if (gate != AA_UNREADY) aa_hook" "} else aa_hook")
+          (list "admitted callback keeps the gate" "adsp_gate_exit(&ctx->gate);" "(void)0;")
+          (list "callback length isn't recorded" "if (frames) adsp_shim_stats_record_frames(ctx->stats, frames);" "(void)0;")
+          (list "planar kernel takes the interleaved call" "(plan & AA_DIRECT) ?" "(plan & AA_RENDER) ?")
+          (list "chunk error renders on" "frames)) break;" "frames)) {}")
           (list "stop wait path never runs" "if (begin == 2) {" "if (begin == 1) {")
-          (list "wait loop breaks on the first answer" "if (wr) break;" "if (!wr) break;")
+          (list "stop error is ignored" "if (step < 0) return (int)step;" "(void)0;")
+          (list "invalid state isn't read again" "if (sr == ADSP_AA_ERR_INVALID_STATE)" "if (0)")
+          (list "wait result is lost" "        wr = ops->wait_for_state_change" "        (void)ops->wait_for_state_change")
+          (list "close error is lost" "!= ADSP_AA_OK ? -14 : 0;" "!= ADSP_AA_OK ? 0 : 0;")
+          (list "timed-out stop frees the callback's context" "return aa_fail(mgr, -10);" "(void)aa_fail(mgr, -10);")
+          (list "timed-out stop isn't noticed" "if (!adsp_gate_close_and_wait(&old_ctx->gate, mgr->quiesce_timeout_ns)) return"
+                "if (!adsp_gate_close_and_wait(&old_ctx->gate, mgr->quiesce_timeout_ns) && 0) return")
+          (list "destruction frees a slab still in use" "if (adsp_s_aa_can_free_slab(AA_SL(mgr))) aa_slab_release(mgr);"
+                "aa_slab_release(mgr);")
           (list "unstarted stream isn't closed"
                 "if (plan == 1) crc = mgr->ops.close_stream(mgr->ops.user, stream);"
                 "if (plan == 0) crc = mgr->ops.close_stream(mgr->ops.user, stream);")
@@ -62,7 +118,7 @@
   (def stray-mutations () -> (list (list str))
     (append (stray-writes "struct adsp_aa_ctx *ctx = (struct adsp_aa_ctx *)calloc("
               (list (vec "kernel a" "vt" 144) (vec "slab" "slab" 8192)))
-      (append (stray-writes "if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);"
+      (append (stray-writes "if (frames) adsp_shim_stats_record_frames(ctx->stats, frames);"
                 (list (vec "stats" "ctx->stats" 96) (vec "output" "audio_data" 512) (vec "input" "in_inter_opt" 512)))
               (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
                 (list (vec "platform table" "ops" 64) (vec "manager" "mgr" 288))))))

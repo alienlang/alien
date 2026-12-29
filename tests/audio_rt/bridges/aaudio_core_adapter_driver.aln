@@ -342,8 +342,10 @@
   (let* ((in (input-p g)) (out (output-p g)) (vt (kernel-a g)) (slab (slab-p g)) (st (stats-p g))
          (c (ctx-create vt slab 48000 64 2 0 st)))
     (and (chk "unready context" (not (= c 0)))
+         (progn (ffi-write-ptr c 248 (ffi-callback on-hook ((c c-ptr) (u c-ptr) (s u32)) -> void)) (put g 256 0))
          (chk "unready callback stops" (= (data-callback-ex c in out 4) 1))
          (chk "unready callback requests teardown" (and (= (stat g 8) 1) (= (teardown-requested c) 1)))
+         (chk "unready callback runs no hook" (= (i32-at g 256) 0))
          (progn (gate-ready c) (chk "late gate opens" (= (gate-open c) 1)))
          (progn (store-rel c (fxor (load-acq c) 1))
                 (chk "held gate stops" (and (= (data-callback-ex c in out 4) 1) (= (stat g 24) 1))))
@@ -425,6 +427,23 @@
          (chk "failed manager won't stop again" (= (mgr-stop m) -1))
          (close-ctx (ffi-read-ptr m 224)))))
 
+;; A stop that times out leaves its callback running. Destruction then frees neither the context, the slab nor
+;; the stream, so that callback and any later one stay safe while the manager's own memory lasts.
+(def- timed-out-stop? ((g int)) -> bool (!ffi !io)
+  (reset-k g 2 2 16) (reset-o g)
+  (let ((m (fresh-mgr g (full-ops g) 1000000)) (o (+ g 384)) (out (output-p g)))
+    (and (chk "start before a timed-out stop" (= (start-a g 48000) 0))
+         (let ((c (ffi-read-ptr m 208)) (slab (ffi-read-ptr m 232)))
+           (store-rel c (fxor (load-acq c) 1))
+           (and (chk "timed-out stop latches" (and (= (mgr-stop m) -10) (= (i32-at m 280) 1) (not (set-at? m 208))))
+                (chk "failed manager won't restart" (= (start-a g 48000) -1))
+                (close-mgr g)
+                (chk "destruction keeps the callback's memory" (and (= (ffi-read-ptr m 224) c) (= (ffi-read-ptr m 232) slab)))
+                (chk "destruction keeps the stream" (and (= (i32-at o 100) 0) (= (i32-at o 108) 0)))
+                (progn (store-rel c (fxand (load-acq c) 4294967294))
+                       (chk "late callback is rejected" (and (= (data-callback c out 4) 0) (= (ffi-read-i64 m 88) 1))))
+                (close-ctx c))))))
+
 ;; Start failures, and how much of the stream each one has to unwind.
 (def- start-failures? ((g int)) -> bool (!ffi !io)
   (reset-o g)
@@ -471,7 +490,8 @@
   (slot-set g) (arm-guards g (spans)) (build-kernels g) (build-ops g) (ramp (input-p g) 0)
   (and (chk "guard words notice every change" (guards-watch? g (spans)))
        (direct-callbacks? g) (chunk-error? g) (validity? g) (refusals? g)
-       (no-platform? g) (full-platform? g) (stop-results? g) (start-failures? g) (close-paths? g)))
+       (no-platform? g) (full-platform? g) (stop-results? g) (timed-out-stop? g)
+       (start-failures? g) (close-paths? g)))
 
 ;; Status 1 means a failed check. Allocation failure exits 2, so it can't pass for a caught fault.
 (def main () -> i64 (!ffi !io)
