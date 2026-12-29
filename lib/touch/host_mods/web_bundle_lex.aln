@@ -3,14 +3,16 @@
 ;;; (100% pure --caps none, --strict-types).
 
 (module touch.web_bundle_lex
-  (export ident-byte? digit-byte? scan-ident-end scan-ident-escape-end scan-num-end first-ident
+  (export BYTES cls ident-run name-id long-id full-id esc-id ident-st
+          ident-byte? digit-byte? scan-ident-end scan-ident-escape-end scan-num-end first-ident
           ctrl-paren-kw? can-start-regex? unicode-ws-len nl-next-prev nl-keep-kw
           cstack-push-open cstack-degrade-for next-lex-kw
           expr-brace-open? efn-drop-async clear-efn next-expr-fn
           skip-ws-nl-cmt safe-scan-regex-end asi-prev-continues? asi-prev-kw-continues? asi-next-continues-at?
           scan-regex-end scan-quoted-end scan-template-end
           skip-line-cmt skip-blk-cmt skip-blk-cmt-info skip-hws lit-end cmt-end
-          scan-backticks line-brace-delta line-brace-step collect-decl-idents collect-bare-idents
+          scan-backticks line-brace-delta line-brace-step collect-decl-idents collect-bare-idents collect-bare-names
+          name-bit name-filter maybe-name?
           js-global-name? single-top-item? hoist-add-names list-to-id-map
           minify-glue-js minify-css rewrite-core-imports
           byte-class lex-id word-id kw-code kw-member kw-regex? kw-ctrl? lex-regex? lex-nl lex-kw lex-brace lex-paren cstack-pop saved-list asi-kw-continues?
@@ -26,7 +28,7 @@
   ;; so its class is 64 or more. Entry 128+p holds the traits of previous byte or sentinel p, over a base of 64: 1 regex
   ;; may follow, 2 value brace may follow, 2 or 4 cannot end a statement, 8 absorbs spaces, 16 absorbs a newline, 32
   ;; absorbs a space before any token.
-  (def- BYTES () -> str
+  (def BYTES () -> str
     "*********+-,,-******************+*.*(**.67*2*230))))))))))5:*1*4*((((((((((((((((((((((((((6;7*(/((((((((((((((((((((((((((8*9**Q@Pe@@@@@@Y@@@@@@@@@@@@@@@@@@@@@@K@@@kk@{hkK{KDC@@@@@@@@@@myKkk{@@@@@@@@@@@@@@@@@@@@@@@@@@@{@hk@@@@@@@@@@@@@@@@@@@@@@@@@@@@}kik@")
   ;; Lexical class of source byte c (0..255), as listed at BYTES.
   (def byte-class ((c i64)) -> i64 (byte (BYTES) c))
@@ -62,13 +64,13 @@
          (let ((m (if (fx< w 7) (fx- (fxshl 1 (fxshl w 3)) 1) 72057594037927935)))
            (key-code (fxor (fxand (bytes-u56-at src i) m) (fxxor 9042521604759584 (fxand 9042521604759584 m))) src i w))))))
   ;; High bit of each byte of the 7-byte word w that is not an ASCII identifier byte.
-  (def- non-ident-mask ((w i64)) -> i64
-    (let* ((v (fxand w 35887507618889599)) (u (fxor v 9042521604759584)))
-      (fxand 36170086419038336
-             (fxor w (fxand (fxor (fxxor (fx+ u 8759942804610847) 36170086419038336) (fx+ u 1412894000743685))
-                            (fxand (fxor (fxxor (fx+ v 22606304011898960) 36170086419038336) (fx+ v 19780516010411590))
-                                   (fxand (fx+ (fxxor v 26844986014130015) 35887507618889599)
-                                          (fx+ (fxxor v 10172836805354532) 35887507618889599))))))))
+  (defmacro non-ident-mask (w)
+    `(let* ((v# (fxand ,w 35887507618889599)) (u# (fxor v# 9042521604759584)))
+       (fxand 36170086419038336
+              (fxor ,w (fxand (fxor (fxxor (fx+ u# 8759942804610847) 36170086419038336) (fx+ u# 1412894000743685))
+                              (fxand (fxor (fxxor (fx+ v# 22606304011898960) 36170086419038336) (fx+ v# 19780516010411590))
+                                     (fxand (fx+ (fxxor v# 26844986014130015) 35887507618889599)
+                                            (fx+ (fxxor v# 10172836805354532) 35887507618889599))))))))
   ;; Space-padded 7-byte keyword key of src[i..e), built from byte k down for a name too close to the end of src to load.
   (def- late-key ((src str) (i i64) (e i64) (k i64) (acc i64)) -> i64
     (if (fx< k 0) acc
@@ -76,20 +78,31 @@
   ;; word-id for a name that starts less than 7 bytes before n.
   (def- late-id ((src str) (i i64) (n i64)) -> i64
     (let ((e (ident-run src i n))) (fxor (fxshl e 6) (key-code (late-key src i e 6 0) src i (fx- e i)))))
-  ;; End and keyword code of the run of ASCII identifier bytes at i, packed as end << 6 | code. src[i] must be one.
-  ;; One word test finds the end of a name shorter than 7 bytes and masks its keyword key.
-  (def word-id ((src str) (i i64) (n i64)) -> i64
+  ;; word-id without the one-byte shortcut of name-id. One word test finds the end of a name shorter than 7 bytes and
+  ;; masks its keyword key.
+  (def long-id ((src str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 7) n) (late-id src i n)
       (let* ((w (bytes-u56-at src i)) (m (non-ident-mask w)))
         (if (fx= m 0)
           (let ((e (ident-run src (fx+ i 7) n))) (fxor (fxshl e 6) (key-code w src i (fx- e i))))
           (let* ((keep (fx- (fxshr (fxand m (fx- 0 m)) 7) 1)) (l (fxand (fxshr (fx* (fxand keep 282578800148737) 282578800148737) 48) 255)))
             (fxor (fxshl (fx+ i l) 6) (key-code (fxor (fxand w keep) (fxand 9042521604759584 (fxxor keep -1))) src i l)))))))
+  ;; Inline word-id for the lexer loops. A one-byte name is no keyword and needs no call.
+  (defmacro name-id (src i n)
+    `(if (and (fx< (fx+ ,i 1) ,n) (fx> (cls (byte ,src (fx+ ,i 1))) 41)) (fxshl (fx+ ,i 1) 6) (long-id ,src ,i ,n)))
+  ;; End and keyword code of the run of ASCII identifier bytes at i, packed as end << 6 | code. src[i] must be one.
+  (def word-id ((src str) (i i64) (n i64)) -> i64 (name-id src i n))
   ;; word-id for a full JS identifier. An escape or non-ASCII byte in the name rules out a keyword.
   (def lex-id ((src str) (i i64) (n i64)) -> i64
     (let* ((r (word-id src i n)) (e (fxshr r 6)))
       (if (or (fx>= e n) (fx< (cls (byte src e)) 59)) r
         (let ((e1 (scan-esc-ident-tail src e n))) (if (fx= e1 e) r (fxshl e1 6))))))
+  ;; Inline lex-id, for the loops here.
+  (defmacro full-id (src i n)
+    `(let* ((r# (name-id ,src ,i ,n)) (e# (fxshr r# 6))) (if (or (fx>= e# ,n) (fx< (cls (byte ,src e#)) 59)) r# (esc-id ,src r# e# ,n))))
+  ;; word-id result r for a name whose ASCII run ends at e, extended over any escaped or non-ASCII rest.
+  (def esc-id ((src str) (r i64) (e i64) (n i64)) -> i64
+    (let ((e1 (scan-esc-ident-tail src e n))) (if (fx= e1 e) r (fxshl e1 6))))
   ;; Keyword code of a whole token string, with ":" as 24.
   (def- kw-of ((kw str)) -> i64
     (cond ((fx= (len kw) 0) 0) ((equal kw ":") 24) (t (kw-code kw 0 (len kw)))))
@@ -139,6 +152,8 @@
     (let ((k (st-kw st)))
       (if (and (fx= kc 0) (not (fx= k 21)) (not (fx= k 22))) 97
         (fxor 97 (fxshl (kw-next kc (fxand st 511) k cs) 9)))))
+  ;; lex-ident without a call for a name that is no keyword, unless it is a break or continue label.
+  (defmacro ident-st (st kc cs) `(if (and (fx= ,kc 0) (fx< ,st 10752)) 97 (lex-ident ,st ,kc ,cs)))
   ;; True when "{" in state st opens a value (object literal); colon says whether ":" introduces a value.
   (def- lex-value-brace? ((st i64) (colon bool)) -> bool
     (let ((k (fxshr st 9)))
@@ -195,7 +210,7 @@
   ;; another 32 or 64 byte-wise tests, so short and dense bodies stay byte-wise.
   (defmacro stretch (i n r) `(if (fx< (fx+ ,i ,r) ,n) (fx+ ,i ,r) ,n))
   ;; End of the run of ASCII identifier bytes in src[i..n).
-  (def- ident-run ((src str) (i i64) (n i64)) -> i64
+  (def ident-run ((src str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx<= (cls (byte src i)) 41)) (ident-run src (fx+ i 1) n) i))
   ;; End of the identifier whose first byte is ASCII and at i. Escapes and non-ASCII bytes take the general scanner.
   (def- ident-end ((src str) (i i64) (n i64)) -> i64
@@ -392,7 +407,7 @@
        (let* ((n (len src)) (c (byte src i)) (k (cls c)) (i1 (fx+ i 1)))
          (case k
            (40
-            (let* ((id (lex-id src i n)) (e (fxshr id 6)) (kc (fxand id 63)) (nst (lex-ident st kc cs))
+            (let* ((id (full-id src i n)) (e (fxshr id 6)) (kc (fxand id 63)) (nst (ident-st st kc cs))
                    (ncs (if (fx= nst 5217) (cstack-degrade-for cs) cs)) (nimp (if (fx= mode 2) (imp-ident src e n kc imp (null fs) st) 0))
                    (nefn (ident-efn kc lv efn st fs))
                    (c1 (if (fx< (fx+ e 1) n) (byte src e) 0)) (c2 (if (fx= c1 0) 0 (byte src (fx+ e 1)))))
@@ -740,7 +755,8 @@
     (if (fx>= i n)
       (if (fx= from 0) src (strbuf-to-str (push-run! sb src from n)))
       (let* ((c (byte src i)) (i1 (fx+ i 1)))
-        (case c
+        (if (and (fx<= (cls c) 42) (not (fx= (fxor c 32) 117))) (minify-css-loop src n i1 from c sb)
+         (case c
           ((32 9 13 10)
            (let* ((j (hws-run src i1 n))
                   (j2 (if (and (fx< j n) (fx= (cls (byte src j)) 45)) (fx+ j 1) j))
@@ -767,7 +783,7 @@
                  (minify-css-loop src n j j 32 (strbuf-push-byte! s1 32))
                  (minify-css-loop src n j j prev-c s1)))
              (minify-css-loop src n i1 from c sb)))
-          (else (minify-css-loop src n i1 from c sb))))))
+          (else (minify-css-loop src n i1 from c sb)))))))
   ;; Minify CSS source preserving escapes, strings, url(...), and calc() spaces.
   (def minify-css ((src str)) -> str
     (cat (minify-css-loop src (len src) 0 0 0 (strbuf-new (len src))) "\n"))
@@ -856,11 +872,47 @@
   ;; True when a line scanned in strict mode m ends in a state that the next line continues.
   (def- brace-open-end? ((st i64) (m i64)) -> bool
     (and (fx> m 0) (or (ctrl-code? (st-kw st)) (fx= (fxand st 511) 46))))
+  ;; line-brace-step-lex without lexer state, packed as depth << 2 | code: 0 done, 1 failed closed, 2 needs the full lexer.
+  ;; Only "/" needs that state, and in strict mode a last token that brace-last-code flags.
+  (def- brace-scan ((ln str) (n i64) (i i64) (d i64) (m i64)) -> i64
+    (if (fx>= i n) (fxor (fxshl d 2) (brace-last-code ln i m))
+      (let* ((c (byte ln i)) (k (cls c)))
+        (cond
+          ((or (fx< k 46) (fx> k 57)) (brace-scan ln n (fx+ i 1) d m))
+          ((fx= k 56) (brace-scan ln n (fx+ i 1) (fx+ d 1) m))
+          ((fx= k 57)
+           (if (and (fx= m 2) (fx= d 1)) (brace-tail ln n (fx+ i 1)) (brace-scan ln n (fx+ i 1) (fx- d 1) m)))
+          ((fx= k 46)
+           (let* ((i1 (fx+ i 1)) (j (quoted-end ln i1 n c)))
+             (if (and (fx> m 0) (or (fx<= j i1) (not (fx= (byte ln (fx- j 1)) c)))) (fxor (fxshl d 2) 1) (brace-scan ln n j d m))))
+          ((fx= k 47)
+           (let ((j (scan-template-end-strict ln (fx+ i 1))))
+             (if (fx< j 0) (fxor (fxshl d 2) (if (fx> m 0) 1 0)) (brace-scan ln n j d m))))
+          ((fx= k 48) (fxor (fxshl d 2) (if (and (fx< (fx+ i 1) n) (fx= (byte ln (fx+ i 1)) 47)) (brace-last-code ln i m) 2)))
+          (t (brace-scan ln n (fx+ i 1) d m))))))
+  ;; brace-scan result for the rest of a line whose depth dropped to 0: only blanks, ";" or a line comment may follow.
+  (def- brace-tail ((ln str) (n i64) (i i64)) -> i64
+    (if (fx>= i n) 0
+      (let ((k (cls (byte ln i))))
+        (cond ((or (fx= k 43) (fx= k 58)) (brace-tail ln n (fx+ i 1))) ((fx= k 48) 2) (t 1)))))
+  ;; Code of brace-scan for a line whose last token ends before e: 2 when it may be ".", if, while, for, with or the await
+  ;; of `for await`, else 0.
+  (def- brace-last-code ((ln str) (e i64) (m i64)) -> i64
+    (if (or (fx= m 0) (fx= e 0)) 0
+      (let ((b (byte ln (fx- e 1))))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (brace-last-code ln (fx- e 1) m))
+          ((or (fx= b 46) (fx= b 101) (fx= b 102) (fx= b 104) (fx= b 114) (fx= b 116)) 2)
+          (t 0)))))
   ;; Net brace-depth delta across one line outside strings, templates, regexes, and comments.
   (def line-brace-delta ((ln str)) -> i64
-    (if (and (fx< (bytes-find-byte ln 0 123) 0) (fx< (bytes-find-byte ln 0 125) 0)) 0 (car (line-brace-step-lex ln (len ln) 0 0 0 nil 0))))
+    (if (and (fx< (bytes-find-byte ln 0 123) 0) (fx< (bytes-find-byte ln 0 125) 0)) 0
+      (let ((r (brace-scan ln (len ln) 0 0 0)))
+        (if (fx= (fxand r 3) 2) (car (line-brace-step-lex ln (len ln) 0 0 0 nil 0)) (fxshr r 2)))))
   ;; Strict brace-depth step from initial depth d0 -> (final-depth . fail-closed?).
-  (def line-brace-step ((ln str) (d0 i64)) -> (pair i64 bool) (line-brace-step-lex ln (len ln) 0 d0 0 nil (if (> d0 0) 2 1)))
+  (def line-brace-step ((ln str) (d0 i64)) -> (pair i64 bool)
+    (let* ((m (if (fx> d0 0) 2 1)) (r (brace-scan ln (len ln) 0 d0 m)) (k (fxand r 3)))
+      (if (fx= k 2) (line-brace-step-lex ln (len ln) 0 d0 0 nil m) (cons (fxshr r 2) (fx= k 1)))))
   ;; Split comma-separated declarators at bracket/quote/regex depth 0; returns nil if any declarator is non-identifier or ambiguous.
   (def- collect-decl-idents-lex ((s0 str) (i i64) (cs (list i64)) (prev-c i64) (kw i64) (ac bool)
                                  (expect-id bool) (acc (list str))) -> (list str)
@@ -899,70 +951,92 @@
             (t (collect-decl-idents-lex s0 (fx+ i 1) cs c 0 nil nil acc)))))))
   ;; Extract plain identifier declarator names from a single-line const/let/var tail, or nil if ambiguous.
   (def collect-decl-idents ((s0 str)) -> (list str) (collect-decl-idents-lex s0 0 nil 0 0 nil t nil))
+  ;; Bit index of a name of w bytes, from a to b, in a name filter.
+  (defmacro name-bit (a b w) `(fxand (fx+ (fx+ (fx* ,a 7) (fx* ,b 29)) (fx* ,w 61)) 511))
+  ;; Bits 32k..32k+31 of the filter of names, ored into acc.
+  (def- filter-word ((names (list str)) (k i64) (acc i64)) -> i64
+    (if (null names) acc
+      (let* ((nm (car names)) (w (len nm)) (h (if (fx= w 0) -1 (name-bit (byte nm 0) (byte nm (fx- w 1)) w))))
+        (filter-word (cdr names) k (if (fx= (fxshr h 5) k) (fxor acc (fxshl 1 (fxand h 31))) acc)))))
+  ;; Append the filter words from k up to 16 as little-endian bytes.
+  (def- filter-loop ((names (list str)) (k i64) (sb !strbuf)) -> str
+    (if (fx= k 16) (strbuf-to-str sb)
+      (let* ((w (filter-word names k 0))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (fxand w 255)) (fxand (fxshr w 8) 255))))
+        (filter-loop names (fx+ k 1) (strbuf-push-byte! (strbuf-push-byte! s1 (fxand (fxshr w 16) 255)) (fxshr w 24))))))
+  ;; 512-bit Bloom filter of the names in names, so that most other names are ruled out without a copy and a map lookup.
+  (def name-filter ((names (list str))) -> str (filter-loop names 0 (strbuf-new 64)))
+  ;; True when src[i..j), which must not be empty, may be a name of filter filt. Never false for one that is.
+  (defmacro maybe-name? (filt src i j)
+    `(let ((h# (name-bit (byte ,src ,i) (byte ,src (fx- ,j 1)) (fx- ,j ,i)))) (fx= (fxand (fxshr (byte ,filt (fxshr h# 3)) (fxand h# 7)) 1) 1)))
   ;; Collect all bare (non-property, non-private) identifier tokens in src, scanning inside template ${...} expressions.
-  ;; Records sentinel "*" if ambiguous `}/`, unterminated regex, or unicode-escaped identifier is seen (fail-closed for hoisting).
+  ;; With names, whose name-filter is filt, only those are recorded. Records sentinel "*" if ambiguous `}/`, unterminated
+  ;; regex, or unicode-escaped identifier is seen (fail-closed for hoisting).
   (def- collect-bare-loop ((src str) (n i64) (i i64) (in-tmpl bool) (st i64) (cs (list i64))
-                            (tstack (list i64)) (acc (map str bool))) -> (map str bool)
+                            (tstack (list i64)) (names (? (map str bool))) (filt str) (acc (map str bool))) -> (map str bool)
     (cond
       ((fx>= i n) acc)
       (in-tmpl
        (let ((k (tmpl-text-end src i n)))
          (cond
            ((fx>= k n) acc)
-           ((fx= (byte src k) 96) (collect-bare-loop src n (fx+ k 1) nil 96 cs tstack acc))
-           (t (collect-bare-loop src n (fx+ k 2) nil 123 (cons 0 cs) (cons 0 tstack) acc)))))
+           ((fx= (byte src k) 96) (collect-bare-loop src n (fx+ k 1) nil 96 cs tstack names filt acc))
+           (t (collect-bare-loop src n (fx+ k 2) nil 123 (cons 0 cs) (cons 0 tstack) names filt acc)))))
       (t
        (let* ((c (byte src i)) (i1 (fx+ i 1)) (nxt (if (fx< i1 n) (byte src i1) 0)))
          (case (cls c)
            (40
-            (let* ((id (word-id src i n)) (e (fxshr id 6))
+            (let* ((id (name-id src i n)) (e (fxshr id 6))
                    (j (if (or (fx>= e n) (fx< (cls (byte src e)) 59)) e (scan-esc-ident-tail src e n)))
-                   (nst (lex-ident st (if (fx= j e) (fxand id 63) 0) cs)) (p (fxand st 511))
+                   (kc (if (fx= j e) (fxand id 63) 0)) (nst (ident-st st kc cs)) (p (fxand st 511))
                    (b (if (fx> j e) (bytes-find-byte src e 92) -1)) (a1 (if (and (fx>= b 0) (fx< b j)) (put acc "*" t) acc)))
-              (collect-bare-loop src n j nil nst (if (fx= nst 5217) (cstack-degrade-for cs) cs) tstack
-                                 (if (or (fx= p 46) (fx= p 35)) a1
-                                   (let ((id (sub src i j))) (if (has a1 id) a1 (put a1 id t)))))))
-           (41 (collect-bare-loop src n (num-end src i n) nil 48 cs tstack acc))
-           ((43 44) (collect-bare-loop src n i1 nil st cs tstack acc))
-           (45 (collect-bare-loop src n i1 nil (lex-nl st) cs tstack acc))
-           (46 (collect-bare-loop src n (scan-quoted-end src i1 c) nil c cs tstack acc))
-           (47 (collect-bare-loop src n i1 t 96 cs tstack acc))
+              (collect-bare-loop src n j nil nst (if (fx= nst 5217) (cstack-degrade-for cs) cs) tstack names filt
+                                 (if (or (fx= p 46) (fx= p 35) (not (or (null names) (maybe-name? filt src i j)))) a1
+                                   (let ((id (sub src i j))) (if (or (has a1 id) (not (or (null names) (has names id)))) a1 (put a1 id t)))))))
+           (41 (collect-bare-loop src n (num-end src i n) nil 48 cs tstack names filt acc))
+           ((43 44) (collect-bare-loop src n i1 nil st cs tstack names filt acc))
+           (45 (collect-bare-loop src n i1 nil (lex-nl st) cs tstack names filt acc))
+           (46 (collect-bare-loop src n (scan-quoted-end src i1 c) nil c cs tstack names filt acc))
+           (47 (collect-bare-loop src n i1 t 96 cs tstack names filt acc))
            (48
             (cond
-              ((fx= nxt 47) (collect-bare-loop src n (skip-line-cmt src (fx+ i 2)) nil st cs tstack acc))
-              ((fx= nxt 42) (collect-bare-loop src n (skip-blk-cmt src (fx+ i 2)) nil st cs tstack acc))
+              ((fx= nxt 47) (collect-bare-loop src n (skip-line-cmt src (fx+ i 2)) nil st cs tstack names filt acc))
+              ((fx= nxt 42) (collect-bare-loop src n (skip-blk-cmt src (fx+ i 2)) nil st cs tstack names filt acc))
               (t
                (let ((rj (cond ((fx= (fxand st 511) 125) -1) ((lex-regex? st) (safe-scan-regex-end src i1 n)) (t 0))))
                  (cond
-                   ((fx= rj 0) (collect-bare-loop src n i1 nil 47 cs tstack acc))
-                   ((fx< rj 0) (collect-bare-loop src n i1 nil 47 cs tstack (put acc "*" t)))
-                   (t (collect-bare-loop src n rj nil 4 cs tstack acc)))))))
-           (49 (collect-bare-loop src n (if (fx= nxt 62) (fx+ i 2) i1) nil (if (fx= nxt 62) 3 61) cs tstack acc))
-           (50 (collect-bare-loop src n (if (fx= nxt c) (fx+ i 2) i1) nil (if (fx= nxt c) (lex-update c st) c) cs tstack acc))
+                   ((fx= rj 0) (collect-bare-loop src n i1 nil 47 cs tstack names filt acc))
+                   ((fx< rj 0) (collect-bare-loop src n i1 nil 47 cs tstack names filt (put acc "*" t)))
+                   (t (collect-bare-loop src n rj nil 4 cs tstack names filt acc)))))))
+           (49 (collect-bare-loop src n (if (fx= nxt 62) (fx+ i 2) i1) nil (if (fx= nxt 62) 3 61) cs tstack names filt acc))
+           (50 (collect-bare-loop src n (if (fx= nxt c) (fx+ i 2) i1) nil (if (fx= nxt c) (lex-update c st) c) cs tstack names filt acc))
            (51
             (cond
-              ((and (fx= nxt 46) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 46)) (collect-bare-loop src n (fx+ i 3) nil 44 cs tstack acc))
-              ((digit-byte? nxt) (collect-bare-loop src n (num-end src i n) nil 48 cs tstack acc))
-              (t (collect-bare-loop src n i1 nil 46 cs tstack acc))))
+              ((and (fx= nxt 46) (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 46)) (collect-bare-loop src n (fx+ i 3) nil 44 cs tstack names filt acc))
+              ((digit-byte? nxt) (collect-bare-loop src n (num-end src i n) nil 48 cs tstack names filt acc))
+              (t (collect-bare-loop src n i1 nil 46 cs tstack names filt acc))))
            (52
             (if (and (fx= nxt 46) (not (and (fx< (fx+ i 2) n) (digit-byte? (byte src (fx+ i 2))))))
-              (collect-bare-loop src n (fx+ i 2) nil 46 cs tstack acc)
-              (collect-bare-loop src n i1 nil 63 cs tstack acc)))
-           (54 (collect-bare-loop src n i1 nil c (paren-push c (st-kw st) cs) tstack acc))
-           (55 (collect-bare-loop src n i1 nil (lex-close c cs) (cstack-pop cs) tstack acc))
-           (56 (collect-bare-loop src n i1 nil 123 (cons 0 cs) (if (null tstack) nil (cons (fx+ (car tstack) 1) (cdr tstack))) acc))
+              (collect-bare-loop src n (fx+ i 2) nil 46 cs tstack names filt acc)
+              (collect-bare-loop src n i1 nil 63 cs tstack names filt acc)))
+           (54 (collect-bare-loop src n i1 nil c (paren-push c (st-kw st) cs) tstack names filt acc))
+           (55 (collect-bare-loop src n i1 nil (lex-close c cs) (cstack-pop cs) tstack names filt acc))
+           (56 (collect-bare-loop src n i1 nil 123 (cons 0 cs) (if (null tstack) nil (cons (fx+ (car tstack) 1) (cdr tstack))) names filt acc))
            (57
             (let ((ncs (cstack-pop cs)))
               (cond
-                ((null tstack) (collect-bare-loop src n i1 nil 125 ncs nil acc))
-                ((fx= (car tstack) 0) (collect-bare-loop src n i1 t 125 ncs (cdr tstack) acc))
-                (t (collect-bare-loop src n i1 nil 125 ncs (cons (fx- (car tstack) 1) (cdr tstack)) acc)))))
-           (59 (collect-bare-loop src n (scan-ident-escape-end src i n) nil 97 cs tstack (put acc "*" t)))
-           (42 (collect-bare-loop src n i1 nil c cs tstack acc))
+                ((null tstack) (collect-bare-loop src n i1 nil 125 ncs nil names filt acc))
+                ((fx= (car tstack) 0) (collect-bare-loop src n i1 t 125 ncs (cdr tstack) names filt acc))
+                (t (collect-bare-loop src n i1 nil 125 ncs (cons (fx- (car tstack) 1) (cdr tstack)) names filt acc)))))
+           (59 (collect-bare-loop src n (scan-ident-escape-end src i n) nil 97 cs tstack names filt (put acc "*" t)))
+           (42 (collect-bare-loop src n i1 nil c cs tstack names filt acc))
            ;; ';' and non-ASCII bytes.
-           (else (collect-bare-loop src n i1 nil (if (fx> c 127) 97 c) cs tstack acc)))))))
+           (else (collect-bare-loop src n i1 nil (if (fx> c 127) 97 c) cs tstack names filt acc)))))))
   ;; Collect all bare identifier tokens in src (plus sentinel "*" on fail-closed lexical ambiguities).
-  (def collect-bare-idents ((src str)) -> (map str bool) (collect-bare-loop src (len src) 0 nil 0 nil nil (map)))
+  (def collect-bare-idents ((src str)) -> (map str bool) (collect-bare-loop src (len src) 0 nil 0 nil nil nil "" (map)))
+  ;; collect-bare-idents limited to the keys of names, whose name-filter is filt.
+  (def collect-bare-names ((src str) (names (map str bool)) (filt str)) -> (map str bool)
+    (collect-bare-loop src (len src) 0 nil 0 nil nil names filt (map)))
   ;; True when id matches a JS/Web global or builtin name that must not be shadowed across scope-hoisted modules.
   (def js-global-name? ((nm str)) -> bool
     (fx>= (string-find " AM Object Array Map Set WeakMap WeakSet Math Number String Boolean Error TypeError RangeError RegExp Promise Symbol BigInt Uint8Array Uint16Array Uint32Array Int32Array Float32Array Float64Array BigInt64Array BigUint64Array DataView ArrayBuffer TextEncoder TextDecoder AbortController Intl JSON Reflect Proxy URL Headers Request Response Blob File Event CustomEvent HTMLElement Element Node Document Window Worker MessageChannel BroadcastChannel globalThis window document navigator location history localStorage sessionStorage performance console setTimeout clearTimeout queueMicrotask requestAnimationFrame WebAssembly Infinity NaN undefined fetch crypto caches self parseInt parseFloat isNaN isFinite encodeURIComponent decodeURIComponent atob btoa structuredClone eval arguments Date Function Image setInterval clearInterval ResizeObserver getComputedStyle matchMedia " (cat " " nm " ") 0) 0))
