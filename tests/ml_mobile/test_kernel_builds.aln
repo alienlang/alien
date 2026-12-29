@@ -70,8 +70,43 @@
 (def- sum-results ((rs (list i64)) (total i64)) -> i64
   (if (null rs) total (sum-results (cdr rs) (tc/add-results total (car rs)))))
 
-;; Run every audit; report skips independently of failures.
+;; Exercise actual malformed subprocess calls, not a second copy of the CLI parser.
+;; Empty working directories and TMPDIRs keep every scratch side effect local and observable.
+(def- cli-cases () -> (list (list str))
+  (list (list "") (list "-x") (list "-j") (list "-jobs") (list "--bogus")
+        (list "--full" "--fast") (list "first" "second")
+        (list "--jobs") (list "--jobs" "0")))
+
+;; The running binary is already compiled, so no alien-run cache files can contaminate the probe.
+;; Each child must return usage status 2, print usage and leave its fresh cwd/TMPDIR completely empty.
+(def- cli-cases-loop ((cases (list (list str)))) -> bool (!io !exec !fs-ro !actors !try)
+  (if (null cases) t
+    (let ((ok (sh/with-temp-dir "kernel-cli-canary"
+                (lambda ((dir str)) -> bool
+                  (let* ((spec (vec "cli" (cons (car (sys-argv)) (car cases)) (list (cons "TMPDIR" dir)) dir 10))
+                         (results (sh/run-parallel 1 (list spec)))
+                         (r (if (pairp results) (car results) (vec "cli" 127 "" "no child result")))
+                         (empty (null (sys-readdir dir)))
+                         (err (s/trim (at r 3)))
+                         (passed (and (fx= (len results) 1) (fx= (at r 1) 2) empty
+                                      (or (s/starts-with err "usage: test_kernel_builds.aln ")
+                                          (s/contains err "--jobs")))))
+                    (if (not passed)
+                      (print-err (cat "[FAIL] kernel CLI canary " (str (car cases)) ": rc=" (str (at r 1))
+                                      ", empty=" (str empty) "\n" (at r 3))))
+                    passed)))))
+      (and ok (cli-cases-loop (cdr cases))))))
+
+;; Fail closed on either regression canary group before running the build audits.
 (def- run-cli ((full bool) (dir0 str) (jobs i64)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (cond
+    ((not (cli-cases-loop (cli-cases))) 1)
+    ((not (fx= (fp/header-canaries) 0)) 1)
+    (t (print "[PASS] kernel CLI canaries: 9 malformed calls, usage exit 2, zero scratch entries")
+       (run-build-audits full dir0 jobs))))
+
+;; Run every audit; report skips independently of failures.
+(def- run-build-audits ((full bool) (dir0 str) (jobs i64)) -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (_ (if (sh/mkdir-p dir) t (error (cat "cannot create build scratch: " dir))))
          (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2" "-O3")))

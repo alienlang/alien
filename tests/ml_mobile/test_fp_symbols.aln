@@ -15,7 +15,7 @@
 ;; runs) until manually removed -- see parallel-rest-inner.
 ;; Usage: audit [--jobs N] DIR, or MLM_TEST_JOBS=N; N must be 1..8, default 4, clamped to the core count.
 (module test_fp_symbols
-  (export audit worker)
+  (export audit worker header-canaries header-worker)
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
@@ -138,16 +138,110 @@
     (or (null objs)
         (and (globals nm (sh/path-join dir (car objs)) apple nil) (check-objs nm dir (cdr objs) apple))))
 
-  ;; Audit each FP leaf object for 0 UND, ampk_ globals, allowlisted relocs, and hidden vis / 0 memory.grow.
+  ;; Little-endian binary readers for direct ELF64 / Mach-O 64 / Wasm32 header verification.
+  ;; The callers bound-check len first; u16-le / u32-le read bytes p..p+1 / p..p+3 as unsigned.
+  (def- u16-le ((b str) (p i64)) -> i64
+    (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+
+  (def- u32-le ((b str) (p i64)) -> i64
+    (fxor (u16-le b p) (fxshl (u16-le b (fx+ p 2)) 16)))
+
+  ;; Verify ELF64 ET_REL header plus target e_machine (EM_X86_64 62 / EM_AARCH64 183).
+  ;; Swapping an x86-64 object into an aarch64 slot (or vice versa) must fail even with no relocations.
+  (def- elf-machine-ok ((b str) (kind str)) -> bool
+    (and (fx>= (len b) 20)
+         (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+         (fx= (byte b 4) 2) (fx= (byte b 5) 1)
+         (fx= (u16-le b 16) 1)
+         (fx= (u16-le b 18) (if (equal kind "elf-x64") 62 183))))
+
+  ;; Verify Mach-O 64 header (MH_MAGIC_64, CPU_TYPE_ARM64, MH_OBJECT) for macOS/iOS leaves.
+  (def- macho-arch-ok ((b str)) -> bool
+    (and (fx>= (len b) 32)
+         (fx= (u32-le b 0) 4277009103)
+         (fx= (u32-le b 4) 16777228)
+         (fx= (u32-le b 12) 1)))
+
+  ;; Verify Wasm32 magic plus version (00 61 73 6d 01 00 00 00).
+  (def- wasm-magic-ok ((b str)) -> bool
+    (and (fx>= (len b) 8)
+         (fx= (byte b 0) 0) (fx= (byte b 1) 97) (fx= (byte b 2) 115) (fx= (byte b 3) 109)
+         (fx= (byte b 4) 1) (fx= (byte b 5) 0) (fx= (byte b 6) 0) (fx= (byte b 7) 0)))
+
+  ;; Verify the object file header matches its audited target kind; prints the mismatch on failure.
+  (def- arch-ok ((path str) (kind str)) -> bool (!io !fs-ro)
+    (let* ((b (read-file path))
+           (ok (cond
+                 ((or (equal kind "elf-x64") (equal kind "elf-a64")) (elf-machine-ok b kind))
+                 ((equal kind "macho") (macho-arch-ok b))
+                 ((equal kind "wasm") (wasm-magic-ok b))
+                 (t nil))))
+      (if (not ok) (print-err (cat "[FAIL] architecture mismatch in FP leaf (" kind "): " path)))
+      ok))
+
+  ;; Audit each FP leaf object for architecture, 0 UND, ampk_ globals, allowlisted relocs, and hidden vis / 0 memory.grow.
   (def- audit-fp-objs ((nm str) (od str) (objs (list str)) (kind str)) -> bool (!io !fs-ro !exec)
     (if (null objs) t
       (let* ((p (car objs)) (apple (equal kind "macho")) (wasm (equal kind "wasm"))
-             (ok (and (zero-und nm p)
+             (ok (and (arch-ok p kind)
+                      (zero-und nm p)
                       (globals nm p apple nil)
                       (check-relocs od p kind)
                       (check-hidden od p apple)
                       (or (not wasm) (fx= (tc/wasm-mem-grow-count (read-file p)) 0)))))
         (and ok (audit-fp-objs nm od (cdr objs) kind)))))
+
+  ;; A subprocess entry point for synthetic headers. ELF/Mach-O traverse the real object audit;
+  ;; Wasm isolates its header gate because the independent instruction decoder also checks magic.
+  ;; The test tool deliberately accepts all other checks, so removing arch-ok cannot hide behind llvm.
+  (def header-worker ((path str) (kind str) (tool str)) -> i64 (!io !fs-ro !exec)
+    (if (if (equal kind "wasm") (arch-ok path kind) (audit-fp-objs tool tool (list path) kind)) 0 1))
+
+  ;; Header fixtures vary exactly one field; good controls prove the synthetic tool and driver work.
+  (def- header-cases () -> (list (vec any))
+    (list (vec "good-x64" "elf-x64" "7f454c4602010000000000000000000001003e00" 0)
+          (vec "good-a64" "elf-a64" "7f454c460201000000000000000000000100b700" 0)
+          (vec "good-macho" "macho" "cffaedfe0c000001000000000100000000000000000000000000000000000000" 0)
+          (vec "good-wasm" "wasm" "0061736d01000000" 0)
+          (vec "x64-in-a64" "elf-a64" "7f454c4602010000000000000000000001003e00" 1)
+          (vec "a64-in-x64" "elf-x64" "7f454c460201000000000000000000000100b700" 1)
+          (vec "bad-elf-type" "elf-x64" "7f454c4602010000000000000000000002003e00" 1)
+          (vec "bad-macho-cpu" "macho" "cffaedfe07000001000000000100000000000000000000000000000000000000" 1)
+          (vec "bad-wasm-magic" "wasm" "0161736d01000000" 1)))
+
+  ;; Execute every fixture, requiring exact refusal status and the architecture diagnostic for negatives.
+  ;; Expected child failures stay captured, never leaking [FAIL] into a successful parent suite's output.
+  (def- header-cases-loop ((cases (list (vec any))) (dir str) (bin str) (tool str)) -> bool (!io !fs !fs-ro !exec)
+    (if (null cases) t
+      (let* ((c (car cases)) (path (cat dir "/" (at c 0) ".o"))
+             (_ (write-file path (s/hex-to-bytes (at c 2))))
+             (r (sh/exec-timeout 10 nil (list bin path (at c 1) tool) ""))
+             (ok (and (fx= (at r 0) (at c 3))
+                      (if (fx= (at c 3) 0) (equal (s/trim (at r 2)) "")
+                        (s/contains (at r 2) "architecture mismatch in FP leaf")))))
+        (if (not ok) (print-err (cat "[FAIL] FP header canary: " (at c 0) " rc=" (str (at r 0)) "\n" (at r 2))))
+        (and ok (header-cases-loop (cdr cases) dir bin tool)))))
+
+  ;; Use one compiled driver and a deliberately architecture-blind nm/objdump test double.
+  ;; Every fixture is regenerated under a private cleaned-up tree, independent of shipped objects.
+  (def- header-canaries-in ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((driver (cat dir "/header-worker.aln")) (tool (cat dir "/header-tool"))
+           (_ (write-file driver (cat "(import test_fp_symbols :as fp)\n"
+                  "(def xa-cli-main () -> i64 (!io !fs-ro !exec)\n"
+                  "  (let ((a (cdr (sys-argv)))) (fp/header-worker (car a) (cadr a) (nth 2 a))))\n")))
+           (_ (write-file tool (cat "#!/bin/sh\ncase \"$*\" in *macho*) p=_ampk_;; *) p=ampk_;; esac\n"
+                  "case \"$1\" in -u|-r) exit 0;; -gj) printf '%scanary\\n' \"$p\";;"
+                  " -t) printf '0000000000000000 g F .text 00000001 .hidden %scanary\\n' \"$p\";; *) exit 1;; esac\n")))
+           (_ (sh/chmod "700" tool))
+           (built (sh/exec-cmd (append (list "build/alien-run" "--build-only") (cdr (runner-argv driver))) ""))
+           (bin (s/trim (at built 1))))
+      (if (and (fx= (at built 0) 0) (not (equal bin "")) (header-cases-loop (header-cases) dir bin tool))
+        (progn (print "[PASS] FP header canaries: 4 valid controls, 5 malformed objects refused") 0)
+        (progn (print-err (cat "[FAIL] FP header canaries\n" (at built 2))) 1))))
+
+  ;; The build suite exercises header refusals before doing any expensive kernel builds.
+  (def header-canaries () -> i64 (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "fp-header-canaries" (lambda ((dir str)) -> i64 (header-canaries-in dir))))
 
   ;; Build and audit the full set of FP leaves for one non-Apple target (ELF x86-64, ELF AArch64, Wasm32).
   (def- target-check ((dir str) (nm str) (od str) (tgt str) (pfx str) (kind str)) -> bool (!io !fs-ro !exec)
@@ -278,8 +372,12 @@
   (def- fp-spec ((_dir str) (driver str) (jobs-dir str) (id str)) -> (vec any) (!io !fs !fs-ro)
     (let* ((scratch (cat jobs-dir (cat "/" id)))
            (_ (sh/mkdir-p scratch))
-           (argv (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" driver scratch id)))
+           (argv (append (runner-argv driver) (list scratch id))))
       (vec id argv (list (cons "TMPDIR" scratch)) nil 1800)))
+
+  ;; Both audit workers and the header canary driver use the same modeled module search roots.
+  (def- runner-argv ((driver str)) -> (list str)
+    (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml_mobile" driver))
 
   ;; Collect specs for every requested task in submission order.
   (def- fp-specs ((dir str) (driver str) (jobs-dir str) (tasks (list str))) -> (list (vec any)) (!io !fs !fs-ro)
@@ -350,17 +448,20 @@
                (or af (and failed (apple-task-p id)))
                (or bad (and failed (not (or (target-task-p id) (apple-task-p id)))))))))))
 
-  ;; Remove the per-run fp-jobs.* scratch tree (driver plus per-task TMPDIR dirs).
+  ;; Mode label for cleanup failures: "serial" with --jobs 1, otherwise "parallel".
+  (def- mode-label ((jobs i64)) -> str (if (fx= jobs 1) "serial" "parallel"))
+
+  ;; Remove the per-run fp-jobs.* scratch tree (driver plus per-task TMPDIR dirs) under mode label.
   ;; Returns t exactly when the tree is gone; any rm failure or surviving path is an error.
   ;; sys-stat raises on EACCES, so the existence probe runs under xa-try and a stat failure
   ;; counts as still-present (fail closed) instead of escaping as a throw.
-  (def- remove-jobs-dir ((p str)) -> bool (!io !fs-ro !exec !try)
+  (def- remove-jobs-dir ((p str) (label str)) -> bool (!io !fs-ro !exec !try)
     (let* ((r (sh/exec-cmd (list "rm" "-rf" "--" p) ""))
            (still (if (not (fx= (at r 0) 0)) t
                     (let ((s (xa-try (lambda () -> bool (sh/exists-p p)))))
                       (if (eq (at s 0) 'ok) (at s 1) t)))))
       (if still
-        (progn (print-err (cat "[FAIL] FP audit parallel: failed to remove " p
+        (progn (print-err (cat "[FAIL] FP audit " label ": failed to remove " p
                                (if (fx= (at r 0) 0) "" (cat ": " (s/trim (at r 2))))
                                "\n")) nil)
         t)))
@@ -402,15 +503,16 @@
   ;; an unreadable or non-removable scratch tree reports its own failure without hiding the
   ;; original audit error; a surviving tree fails closed.
   (def- parallel-rest ((dir str) (nm str) (od str) (ar (? str)) (ld (? str)) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((jobs-dir (jobs-directory dir))
+    (let* ((label (mode-label jobs))
+           (jobs-dir (jobs-directory dir))
            (r (xa-try (lambda () -> i64 (parallel-rest-inner dir nm od ar ld jobs jobs-dir))))
-           (c (xa-try (lambda () -> bool (remove-jobs-dir jobs-dir))))
+           (c (xa-try (lambda () -> bool (remove-jobs-dir jobs-dir label))))
            (cleaned (if (eq (at c 0) 'ok) (at c 1)
-                      (progn (print-err (cat "[FAIL] FP audit parallel: failed to remove " jobs-dir ": "
+                      (progn (print-err (cat "[FAIL] FP audit " label ": failed to remove " jobs-dir ": "
                                              (s/trim (str (at c 1))) "\n")) nil))))
       (cond
         ((not (eq (at r 0) 'ok))
-         (progn (print-err (cat "[FAIL] FP audit parallel: " (s/trim (str (at r 1))) "\n")) 1))
+         (progn (print-err (cat "[FAIL] FP audit " label ": " (s/trim (str (at r 1))) "\n")) 1))
         ((not cleaned) 1)
         (t (at r 1)))))
 
@@ -444,7 +546,7 @@
   (def- serial-rest ((dir str) (nm str) (od str) (ar (? str)) (ld (? str))) -> i64 (!io !fs !fs-ro !exec !try)
     (let* ((run-dir (serial-directory dir))
            (r (xa-try (lambda () -> i64 (serial-rest-inner run-dir nm od ar ld))))
-           (c (xa-try (lambda () -> bool (remove-jobs-dir run-dir))))
+           (c (xa-try (lambda () -> bool (remove-jobs-dir run-dir "serial"))))
            (cleaned (if (eq (at c 0) 'ok) (at c 1)
                       (progn (print-err (cat "[FAIL] FP audit serial: failed to remove " run-dir ": "
                                              (s/trim (str (at c 1))) "\n")) nil))))
