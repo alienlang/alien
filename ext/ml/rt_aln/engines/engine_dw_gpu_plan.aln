@@ -97,8 +97,9 @@
   (def- pow2-from ((x i64) (p i64)) -> i64 (if (fx>= p x) p (pow2-from x (fx* p 2))))
   ;; Smallest power of two that is not below x (at least 1).
   (def dw-next-pow2 ((x i64)) -> i64 (pow2-from x 1))
-  ;; Bytes of a bitmap over n rows in whole 32-bit words.
-  (def dw-words32 ((n i64)) -> int (* (fx/ (fx+ n 31) 32) 4))
+  ;; Bytes of a bitmap over n rows in whole 32-bit words. Counting whole words and a remainder word
+  ;; keeps the exact size at the top of the fixnum range, where rounding n up first would wrap it.
+  (def dw-words32 ((n i64)) -> int (* (fx+ (fxshr n 5) (if (fx= (fxand n 31) 0) 0 1)) 4))
   ;; Bitmap bytes with the 64-byte tail that kernels may read past the end.
   (def dw-bitmap-bytes ((n i64)) -> int (+ (dw-words32 n) 64))
   ;; True for a 0 or 1 flag.

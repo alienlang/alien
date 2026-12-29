@@ -115,10 +115,11 @@
   ;; Local state of a stack frame.
   (def- frame-state ((f i64)) -> i64 (fxand f 65535))
 
-  ;; u64 words a mask over v tokens needs.
-  (def fsm-mask-words-u64 ((v i64)) -> i64 (fxshr (fx+ v 63) 6))
-  ;; u32 words a mask over v tokens needs.
-  (def fsm-mask-words-u32 ((v i64)) -> i64 (fxshr (fx+ v 31) 5))
+  ;; u64 words a mask over v tokens needs. Counting whole words and a remainder word keeps the answer
+  ;; exact at the top of the fixnum range, where rounding v up first would wrap it negative.
+  (def fsm-mask-words-u64 ((v i64)) -> i64 (fx+ (fxshr v 6) (if (fx= (fxand v 63) 0) 0 1)))
+  ;; u32 words a mask over v tokens needs, counted the same wrap-free way.
+  (def fsm-mask-words-u32 ((v i64)) -> i64 (fx+ (fxshr v 5) (if (fx= (fxand v 31) 0) 0 1)))
   ;; n rounded up to eight bytes.
   (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
   ;; n rounded up to sixty-four bytes.

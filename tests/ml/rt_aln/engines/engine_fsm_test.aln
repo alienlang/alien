@@ -88,6 +88,15 @@
       (same "mask words 262144" (e/fsm-mask-words-u64 262144) 4096)
       (same "65 token word counts" (list (e/fsm-mask-words-u64 65) (e/fsm-mask-words-u32 65)) '(2 3))
       (same "127 token word counts" (list (e/fsm-mask-words-u64 127) (e/fsm-mask-words-u32 127)) '(2 4))
+      ;; 2^60 - 1 is the largest i64. One token below each wrap point the old round-up still worked;
+      ;; at and past it the counts went negative, so pin both sides and the exact top.
+      (same "mask words at the fixnum top"
+            (list (e/fsm-mask-words-u64 0) (e/fsm-mask-words-u64 1152921504606846912)
+                  (e/fsm-mask-words-u64 1152921504606846913) (e/fsm-mask-words-u64 1152921504606846975)
+                  (e/fsm-mask-words-u32 0) (e/fsm-mask-words-u32 1152921504606846944)
+                  (e/fsm-mask-words-u32 1152921504606846945) (e/fsm-mask-words-u32 1152921504606846975))
+            '(0 18014398509481983 18014398509481984 18014398509481984
+                0 36028797018963967 36028797018963968 36028797018963968))
       (same "vocab size bad v" (e/fsm-vocab-size-bytes 0 0) -1)
       (same "vocab size bad total" (e/fsm-vocab-size-bytes 8 268435456) -1)
       ;; Exact C arena sizes from fsm_layout.aln, including trie token and tree frame storage.

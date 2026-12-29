@@ -1297,6 +1297,13 @@
        (same "next pow2"
              (list (p/dw-next-pow2 0) (p/dw-next-pow2 1) (p/dw-next-pow2 2) (p/dw-next-pow2 3) (p/dw-next-pow2 16))
              (list 1 1 2 4 16))
+       ;; 2^60 - 1 is the largest i64, and the exact bitmap size still fits the int answer. Rounding
+       ;; the row count up first wrapped it negative one row past 1152921504606846944.
+       (same "bitmap bytes at the fixnum top"
+             (list (p/dw-words32 0) (p/dw-words32 32) (p/dw-words32 33) (p/dw-words32 1152921504606846944)
+                   (p/dw-words32 1152921504606846945) (p/dw-words32 1152921504606846975)
+                   (p/dw-bitmap-bytes 1152921504606846975))
+             (list 0 4 8 144115188075855868 144115188075855872 144115188075855872 144115188075855936))
        (same "tail mask" (p/dw-mask-tail (u32-vec (list 4294967295 4294967295)) 33) (u32-vec (list 4294967295 1)))
        (same "whole words" (p/dw-mask-tail (u32-vec (list 4294967295)) 32) (u32-vec (list 4294967295)))
        (chk "scale limits"
