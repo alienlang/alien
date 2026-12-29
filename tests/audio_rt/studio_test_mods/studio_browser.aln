@@ -1,0 +1,132 @@
+;;; tests/audio_rt/studio_test_mods/studio_browser.aln -- Node 19-module harness and live Chromium checks for studio_test.aln.
+
+(module studio_test_mods.studio_browser
+  (export test-studio-node-and-browser)
+  (import sh :as sh)
+  (import str :as s)
+  (import studio_test_mods.studio_common :only (assert-true run-script checked-output run-node-check))
+
+  ;; Load all 19 built Studio modules through the real adsp_main/adsp_processor/studio_app.
+  (def- studio-node-harness-src () -> str
+    (cat
+      "const [, sdir, shim] = process.argv;\n"
+      "const { FakeCtx } = await import(pathToFileURL(shim).href);\n"
+      "const load = (name) => import(pathToFileURL(path.join(sdir, name)).href);\n"
+      "const adspMain = await load('adsp_main.mjs');\n"
+      "const adspRing = await load('adsp_ring.mjs');\n"
+      "const studioApp = await load('studio_app.mjs');\n"
+      "const fakeCtx = new FakeCtx(48000, 128);\n"
+      "const sm = JSON.parse(fs.readFileSync(path.join(sdir, 'studio_manifest.json'), 'utf8'));\n"
+      "const keys = studioApp.STUDIO_MODULE_KEYS;\n"
+      "assert(keys.length === 19 && new Set(keys).size === 19, 'expected 19 distinct STUDIO_MODULE_KEYS');\n"
+      "const paramUpdates = new Map([\n"
+      "  ['synth64', [[0, 440 / 48000], [64, 0.8]]], ['chorus', [[0, 1.2], [1, 4], [4, 0.5]]],\n"
+      "  ['pitch_shift', [[0, 1.25]]], ['binaural_hrtf', [[0, 6]]], ['multiband_comp3', [[0, 0.4], [1, 3], [4, 1.2]]],\n"
+      "  ['freeverb', [[0, 0.8], [1, 0.3], [2, 0.4]]], ['ns_48k', [[0, 2]]], ['vad_48k', [[0, 2]]],\n"
+      "]);\n"
+      "for (const k of keys) {\n"
+      "  const ent = sm.modules[k];\n"
+      "  assert(ent, 'missing manifest entry ' + k);\n"
+      "  const man = JSON.parse(fs.readFileSync(path.join(sdir, ent.manifest), 'utf8'));\n"
+      "  const wS = new Uint8Array(fs.readFileSync(path.join(sdir, ent.shared)));\n"
+      "  const wU = new Uint8Array(fs.readFileSync(path.join(sdir, ent.unshared)));\n"
+      "  const pU = adspMain.detectVariant(wS, wU, { crossOriginIsolated: false });\n"
+      "  const pS = adspMain.detectVariant(wS, wU, { crossOriginIsolated: true });\n"
+      "  assert(pU && pU.variant === 'unshared', k + ' detectVariant unshared');\n"
+      "  assert(pS && pS.variant === 'shared', k + ' detectVariant shared');\n"
+      "  for (const mode of ['unshared', 'shared']) {\n"
+      "    let proc = null;\n"
+      "    const setup = studioApp.buildModuleSetupOptions(k, man, 48000, { activeIr: 'hall', elevDeg: 15 });\n"
+      "    const h = await adspMain.createAdspWorklet(fakeCtx, man, { wasmShared: wS, wasmUnshared: wU }, {\n"
+      "      crossOriginIsolated: mode === 'shared',\n"
+      "      processorName: 'adsp-audio-worklet',\n"
+      "      ...setup,\n"
+      "      createWorkletNode: (_ctx, _nm, opts) => {\n"
+      "        const node = fakeCtx.createWorkletNode(_nm, opts);\n"
+      "        proc = node.processor;\n"
+      "        return node;\n"
+      "      },\n"
+      "    });\n"
+      "    assert(h.variant === mode, k + ' variant==' + mode);\n"
+      "    if (k === 'biquad8') {\n"
+      "      const freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 14000];\n"
+      "      for (let b = 0; b < 8; b++) {\n"
+      "        const c = studioApp.peakingCoeffs(freqs[b], 48000, b % 2 === 0 ? 12.0 : -12.0);\n"
+      "        const rc = studioApp.sendBankBandUpdate(h, 0, b, c);\n"
+      "        assert(rc === adspRing.ADSP_OK, 'biquad8 band ' + b + ' rc=' + rc);\n"
+      "      }\n"
+      "    }\n"
+      "    const updates = paramUpdates.get(k);\n"
+      "    if (updates) {\n"
+      "      const rc = studioApp.sendParamUpdates(h, updates.map(([id, value]) => ({ id, value })));\n"
+      "      assert(rc === adspRing.ADSP_OK, k + ' sendParamUpdates rc=' + rc);\n"
+      "    }\n"
+      "    await new Promise((r) => setTimeout(r, 0));\n"
+      "    const inBuses = man.buses.inputs.map((b) => Array.from({ length: b.width }, () => {\n"
+      "      const a = new Float32Array(128); for (let i = 0; i < 128; i++) a[i] = 0.25 * Math.sin(i * 0.1);\n"
+      "      return a;\n"
+      "    }));\n"
+      "    const outBuses = man.buses.outputs.map((b) => Array.from({ length: b.width }, () => new Float32Array(128)));\n"
+      "    for (let q = 0; q < 6; q++) {\n"
+      "      const keep = proc.process(inBuses, outBuses, {});\n"
+      "      assert(keep === true, k + ' process returned true');\n"
+      "      fakeCtx.currentFrame += 128;\n"
+      "      for (const ob of outBuses) for (const ch of ob) for (let i = 0; i < 128; i++) {\n"
+      "        assert(Number.isFinite(ch[i]), k + ' finite sample');\n"
+      "      }\n"
+      "    }\n"
+      "    assert(proc.kernelErrors === 0 && proc.shapeErrors === 0 && proc.rejectedAnswers === 0,\n"
+      "      k + ' (' + mode + ') zero proc errors');\n"
+      "    const ret = await h.retire();\n"
+      "    assert(ret.ok && ret.acked, k + ' (' + mode + ') retire ok');\n"
+      "  }\n"
+      "}\n"
+      "// Verify Hall, Plate, Chamber KTable IR generation lengths match convolver_1s manifest\n"
+      "for (const kind of ['hall', 'plate', 'chamber']) {\n"
+      "  const ts = studioApp.buildConvolverTables(kind, 48000, 375);\n"
+      "  assert(ts.length === 4 && ts.every((t) => t.values.length === 49500), 'IR tables ' + kind);\n"
+      "}\n"
+      "// Verify non-finite NaN/Inf sanitization in studio_app.mjs helpers\n"
+      "for (const bad of [studioApp.peakingCoeffs(1000, 48000, NaN), studioApp.peakingCoeffs(1000, 0, 6),\n"
+      "                   studioApp.peakingCoeffs(200, 48000, Infinity), studioApp.peakingCoeffs(1000, 48000, 6, 0)]) {\n"
+      "  assert(bad.length === 5 && bad.every(Number.isFinite) && studioApp.biquadSectionAdmissible(bad), 'sanitized peakingCoeffs');\n"
+      "}\n"
+      "const sanP = studioApp.buildParamEvents([{ id: 0, value: NaN }, { id: 1, value: Infinity }], 'unshared', 0);\n"
+      "assert(sanP.every((e) => Number.isFinite(e.value) && e.value === 0), 'sanitized buildParamEvents');\n"
+      "const sanB = studioApp.buildBankBandEvents(0, 0, [NaN, 0, 0, 2.0, -2.0], 'unshared', 0);\n"
+      "assert(sanB.length === 6 && sanB[1].value === 1 && sanB.slice(2).every((e) => e.value === 0), 'sanitized buildBankBandEvents');\n"
+      "assert(Number.isFinite(studioApp.computeRms(new Float32Array([NaN, Infinity, 0.5]))), 'sanitized computeRms');\n"
+      "assert(studioApp.computeDbReduction(NaN, 0.1) === 0 && studioApp.computeDbReduction(0.5, NaN) >= 0, 'sanitized computeDbReduction');\n"
+      "// Verify studio_worker.mjs input validation and serialized message handling\n"
+      "const workerReplies = [];\n"
+      "globalThis.self = { postMessage(m) { workerReplies.push(m); }, onmessage: null };\n"
+      "await load('studio_worker.mjs');\n"
+      "assert(typeof globalThis.self.onmessage === 'function', 'studio_worker registers onmessage');\n"
+      "const sendBad = (msg) => { globalThis.self.onmessage({ data: msg }); };\n"
+      "sendBad({ id: 1, cmd: 'unknown_cmd' });\n"
+      "sendBad({ id: 2, cmd: 'opus_audition', channels: 9, bitrate: 64000, pcmBuffer: new ArrayBuffer(16) });\n"
+      "sendBad({ id: 3, cmd: 'opus_audition', channels: 2, bitrate: 9999999, pcmBuffer: new ArrayBuffer(16) });\n"
+      "sendBad({ id: 4, cmd: 'opus_audition', channels: 2, bitrate: 64000, pcmBuffer: null });\n"
+      "sendBad({ id: 5, cmd: 'export_audio', format: 'wav', channels: 2, sampleRate: 48000, pcmBuffer: new ArrayBuffer(3) });\n"
+      "sendBad({ id: 6, cmd: 'export_audio', format: 'flac', channels: 2, sampleRate: 100, pcmBuffer: new ArrayBuffer(16) });\n"
+      "await new Promise((r) => setTimeout(r, 40));\n"
+      "assert(workerReplies.length === 6 && workerReplies.every((m, idx) => m.id === idx + 1 && m.ok === false),\n"
+      "       'studio_worker must fail closed in order on all invalid inputs: ' + JSON.stringify(workerReplies));\n"
+      "console.log('[OK] studio_node_harness: all 19 built Studio wasm32 modules verified in shared & unshared modes');\n"))
+
+  ;; Exercise the built Studio on loopback and require both transports when Chromium is available.
+  (def test-studio-node-and-browser ((node str) (root str) (sdir str)) -> i64 (!io !fs-ro !exec !try)
+    (let* ((shim (sh/path-join root "tests/audio_rt/web_worklet_shim.mjs"))
+           (node-out (run-node-check node "studio_node_harness" (list sdir shim) (studio-node-harness-src)))
+           (br "tests/audio_rt/web_worklet_browser.aln"))
+      (assert-true (s/contains node-out "all 19 built Studio wasm32 modules verified")
+                   "studio_node_harness missing pass marker")
+      (checked-output "web_worklet_browser --studio-dir --self-check"
+                      (run-script root br (list "--studio-dir" sdir "--self-check")))
+      (let ((out (checked-output "web_worklet_browser --studio-dir live Chromium"
+                                 (run-script root br (list "--studio-dir" sdir "--browser" "chromium")))))
+        (if (s/starts-with out "[SKIP] [BROWSER] ")
+          0
+          (assert-true (and (s/contains out ":studio-unshared] studio 19/19 (MessagePort")
+                            (s/contains out ":studio-shared] studio 19/19 (SharedArrayBuffer)"))
+                       "live Chromium must report Studio 19/19 with both transports"))))))

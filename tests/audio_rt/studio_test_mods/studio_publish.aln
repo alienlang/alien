@@ -1,0 +1,156 @@
+;;; tests/audio_rt/studio_test_mods/studio_publish.aln -- build_studio, publish_pages and adversarial HTML5/CSP controls for studio_test.aln.
+
+(module studio_test_mods.studio_publish
+  (export test-studio-build-and-publish test-studio-adversarial-controls)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.manifest :as mf)
+  (import audio_rt_pool_helpers :only (SubJob Out job-in pool-check))
+  (import bridges.leaf_suite_helpers :only (plant! each))
+  (import studio_test_mods.studio_common :only (assert-true run-script expect-rc))
+
+  ;; Replace an anchor that must occur exactly once, so a mutation can't drift to another site.
+  (def- replace-once ((hay str) (old str) (rep str)) -> str
+    (plant! (cat "studio_test: replace-once target must occur once: " old) hay old rep))
+
+  ;; Re-pin an asset in the manifest so negative controls test policy, not just the hash.
+  (def- repin-asset-manifest ((sdir str) (fname str) (old-raw str) (new-raw str)) -> i64 (!fs !fs-ro)
+    (let* ((mp (sh/path-join sdir "studio_manifest.json"))
+           (m0 (read-file mp))
+           (ent (lambda ((raw str)) -> str
+                  (cat "\"" fname "\":{\"bytes\":" (str (len raw)) ",\"sha256\":\"" (mf/sha256-hex raw) "\"}"))))
+      (write-file mp (replace-once m0 (ent old-raw) (ent new-raw)))
+      0))
+
+  ;; Copy a built Studio directory into a fresh temp copy `dst` for mutating negative tests.
+  (def- clone-dir ((src str) (dst str)) -> i64 (!fs !fs-ro !exec)
+    (assert-true (sh/copy-tree src dst) (cat "copy-tree failed: " src " -> " dst)))
+
+  ;; Assert that `publish_pages.aln --check-only --out-dir dir` fails (rc != 0) with stderr containing `needle`.
+  (def- expect-publish-fail ((root str) (dir str) (needle str) (label str)) -> i64 (!fs-ro !exec !try)
+    (let* ((r (run-script root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" dir)))
+           (rc (at r 0))
+           (comb (cat (at r 1) "\n" (at r 2))))
+      (assert-true (not (fx= rc 0)) (cat label ": expected publish_pages failure, got rc=0"))
+      (assert-true (s/contains comb needle) (cat label ": expected diagnostic '" needle "', got:\n" comb))
+      0))
+
+  ;; Mutate and re-pin a copied page so the publish check exercises the HTML policy.
+  (def- prepare-html-mutation ((tdir str) (sdir str) (name str) (old str) (new str)) -> i64 (!fs !fs-ro !exec !try)
+    (let* ((dir (sh/path-join tdir name))
+           (_copy (clone-dir sdir dir))
+           (page (sh/path-join dir "index.html"))
+           (before (read-file page))
+           (after (replace-once before old new)))
+      (write-file page after)
+      (repin-asset-manifest dir "index.html" before after)
+      0))
+
+  ;; Retain individual adversarial calls alongside the independent batch rows.
+  (def- check-html-mutation ((root str) (tdir str) (sdir str) (name str)
+                             (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec !try)
+    (prepare-html-mutation tdir sdir name old new)
+    (expect-publish-fail root (sh/path-join tdir name) needle label))
+
+  ;; Every HTML mutation row as (name old new needle label).
+  (def- check-html-mutations ((root str) (tdir str) (sdir str) (rows (list (vec str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    ;; Each negative page has its own cloned, re-pinned manifest before any publish check starts.
+    (each (lambda ((d (vec str))) -> bool
+            (progn (prepare-html-mutation tdir sdir (at d 0) (at d 1) (at d 2)) t)) rows)
+    (pool-check
+      (lambda ((d (vec str))) -> SubJob
+        (job-in (at d 0) root
+          (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                (sh/path-join root "examples/audio_rt/studio/publish_pages.aln")
+                "--check-only" "--out-dir" (sh/path-join tdir (at d 0)))))
+      (lambda ((d (vec str)) (r Out)) -> i64
+        (let ((comb (cat (at r 1) "\n" (at r 2))))
+          (assert-true (not (fx= (at r 0) 0)) (cat (at d 4) ": expected publish_pages failure, got rc=0"))
+          (assert-true (s/contains comb (at d 3))
+                       (cat (at d 4) ": expected diagnostic '" (at d 3) "', got:\n" comb)))) rows)
+    t)
+
+  ;; The positive build and publish gates, then the security and CLI negative controls.
+  (def test-studio-build-and-publish ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (expect-rc root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sdir) 0 "build_studio")
+    (expect-rc root "examples/audio_rt/studio/publish_pages.aln" (list "--check-only" "--out-dir" sdir) 0
+               "publish_pages --check-only")
+    (expect-rc root "examples/audio_rt/studio/publish_pages.aln"
+               (list "--check-only" "--out-dir" sdir "--expected-manifest-sha"
+                     (mf/sha256-hex (read-file (sh/path-join sdir "studio_manifest.json")))) 0
+               "publish_pages --expected-manifest-sha")
+    (each (lambda ((d (vec str))) -> bool
+            (progn (expect-rc root (at d 0) (list (at d 1)) 2 (at d 2)) t))
+          (list (vec "examples/audio_rt/studio/build_studio.aln" "--bogus" "build_studio --bogus")
+                (vec "examples/audio_rt/studio/build_studio.aln" "--out-dir" "build_studio dangling --out-dir")
+                (vec "examples/audio_rt/studio/publish_pages.aln" "--bogus" "publish_pages --bogus")
+                (vec "examples/audio_rt/studio/publish_pages.aln" "--out-dir" "publish_pages dangling --out-dir")))
+    (let ((sym-out (sh/path-join tdir "sym_studio_out")))
+      (sh/exec-cmd (list "ln" "-s" sdir sym-out) "")
+      (expect-rc root "examples/audio_rt/studio/build_studio.aln" (list "--out-dir" sym-out) 1
+                 "build_studio must refuse symlinked --out-dir, so it"))
+    (let* ((strong "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' data:; worker-src 'self'; base-uri 'none'; form-action 'none'\">")
+           (weak (cat "<!-- " strong " -->\n  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self' 'unsafe-inline'\">")))
+      (check-html-mutation root tdir sdir "neg_csp" strong weak "unsafe-inline" "commented-out CSP bypass"))
+    (let* ((d2 (sh/path-join tdir "neg_stray"))
+           (_c (clone-dir sdir d2)))
+      (write-file (sh/path-join d2 "stray.txt") "unexpected")
+      (expect-publish-fail root d2 "inventory mismatch" "stray file in output dir"))
+    (let* ((d3 (sh/path-join tdir "neg_sym"))
+           (_c (clone-dir sdir d3))
+           (css-p (sh/path-join d3 "studio.css"))
+           (ext-p (sh/path-join tdir "ext_studio.css")))
+      (write-file ext-p (read-file css-p))
+      (sys-unlink css-p)
+      (sh/exec-cmd (list "ln" "-s" ext-p css-p) "")
+      (expect-publish-fail root d3 "symlink" "symlinked asset"))
+    (let* ((d4 (sh/path-join tdir "neg_wasm"))
+           (_c (clone-dir sdir d4))
+           (wp (sh/path-join d4 "chorus.unshared.wasm"))
+           (w0 (read-file wp)))
+      (write-file wp (cat w0 "X"))
+      (expect-publish-fail root d4 "byte mismatch" "tampered wasm binary"))
+    (check-html-mutations
+      root tdir sdir
+      (list (vec "neg_fa" "form-action 'none'" "form-action 'none'; frame-ancestors 'none'" "frame-ancestors"
+                 "forbidden frame-ancestors in meta CSP")
+            (vec "neg_on" "id=\"btn-start\"" "id=\"btn-start\" onclick=\"x()\"" "event handler" "forbidden onclick= handler")
+            (vec "neg_sc" "</body>" "<script src=\"./studio_app.mjs\">alert(1)</script></body>" "inline <script>"
+                 "forbidden inline script body")))
+    (print "[OK] studio_test: build_studio + publish_pages positive & 11 negative controls PASSED")
+    0)
+
+  ;; Adversarial HTML5, CSP and CLI controls for publish_pages.aln and emit_kernel.aln.
+  (def test-studio-adversarial-controls ((root str) (tdir str) (sdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (check-html-mutations
+      root tdir sdir
+      (list (vec "neg_slash_on" "id=\"btn-start\"" "id=\"btn-start\" / onclick=\"x()\"" "event handler"
+                 "HTML5 slash-separated onclick= bypass")
+            (vec "neg_style_tag" "</head>" "<style>body{background:red}</style></head>" "forbidden <style>"
+                 "inline <style> tag bypass")
+            (vec "neg_proto_rel" "</body>" "<script src=\"//evil.com/pwn.js\"></script></body>" "protocol-relative"
+                 "protocol-relative script URL bypass")
+            (vec "neg_extra_csp" "form-action 'none'" "form-action 'none'; script-src-elem data: blob:"
+                 "exact 8 allowed directives" "extra CSP directive injection")
+            (vec "neg_dup_csp" "script-src 'self' 'wasm-unsafe-eval'" "script-src 'self' 'self'" "CSP script-src"
+                 "duplicate CSP token bypass")))
+    (expect-rc root "examples/audio_rt/studio/publish_pages.aln"
+               (list "--check-only" "--out-dir" sdir "--expected-manifest-sha"
+                     "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") 2 "non-hex --expected-manifest-sha")
+    (let* ((d14 (sh/path-join tdir "neg_ek_dir_dest"))
+           (r0 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11")))
+           (_0 (assert-true (fx= (at r0 0) 0) "setup gain_mix bundle for torn-write test"))
+           (c-path (sh/path-join d14 "adsp_w1_gain_mix.c"))
+           (cert-path (sh/path-join d14 "adsp_w1_gain_mix.cert.lean")))
+      (write-file c-path "SENTINEL_UNTOUCHED\n")
+      (sys-unlink cert-path)
+      (assert-true (sys-mkdir cert-path) "create obstructing directory at .cert.lean")
+      (let ((r1 (run-script root "examples/audio_rt/emit_kernel.aln" (list "gain_mix" d14 "c11"))))
+        (assert-true (not (fx= (at r1 0) 0)) "emit_kernel must fail when destination path is a directory")
+        (assert-true (equal (read-file c-path) "SENTINEL_UNTOUCHED\n")
+                     "emit_kernel must NOT partially overwrite .c before refusing directory destination")))
+    (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "" "--out" (sh/path-join tdir "ek_empty")) 2
+               "emit_kernel --kernel ''")
+    (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--kernel" "gain_mix" "--out" "") 2 "emit_kernel --out ''")
+    (print "[OK] studio_test: 8 additional HTML5/CSP/atomic-publish adversarial controls PASSED")
+    0))

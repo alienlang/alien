@@ -1,0 +1,64 @@
+;;; tests/audio_rt/studio_test_mods/studio_common.aln -- Shared assertion, subprocess, Node harness and Wasm-size helpers for studio_test.aln.
+
+(module studio_test_mods.studio_common
+  (export assert-true run-script expect-rc checked-output run-node-check check-wasm-size)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (need!))
+
+  ;; Fail loudly when `ok` is false.
+  (def assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] studio_test: " msg)))
+
+  ;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
+  (def run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec !try)
+    ;; Browser subprocesses may leave sibling scratch directories; keep all child scratch under a cleaned owner.
+    (sh/with-temp-dir "studio-child"
+      (lambda ((tmp str)) -> (tuple i64 str str)
+        (sh/exec-in-dir root (list (cons "TMPDIR" tmp))
+          (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                        (sh/path-join root script-rel)) args) ""))))
+
+  ;; One script invocation with its exact expected exit code.
+  (def expect-rc ((root str) (script str) (args (list str)) (rc i64) (label str)) -> (tuple i64 str str) (!fs-ro !exec !try)
+    (let ((r (run-script root script args)))
+      (assert-true (fx= (at r 0) rc) (cat label " must exit " (str rc) ", got " (str (at r 0)) ":\n" (at r 1) (at r 2)))
+      r))
+
+  ;; Require a successful child process and surface its output and failure diagnostics.
+  (def checked-output ((label str) (r (tuple i64 str str))) -> str !io
+    (let ((out (s/trim (at r 1))))
+      (assert-true (fx= (at r 0) 0) (cat label " failed:\n" (at r 2) "\n" out))
+      (if (not (equal out "")) (print out) nil)
+      out))
+
+  ;; Run ES module code in Node with input paths passed as arguments.
+  (def run-node-check ((node str) (label str) (args (list str)) (body str)) -> str (!io !exec)
+    (let* ((marker "STUDIO_NODE_ASSERTION: ")
+           (src (cat "import assert from 'node:assert/strict';\n"
+                     "import fs from 'node:fs';\n"
+                     "import path from 'node:path';\n"
+                     "import { pathToFileURL } from 'node:url';\n"
+                     "process.on('uncaughtExceptionMonitor', (err) => {\n"
+                     "  if (err?.code === 'ERR_ASSERTION') console.error('" marker "' + err.message);\n"
+                     "});\n"
+                     "const wasm = (bytes) => {\n"
+                     "  const mod = new WebAssembly.Module(bytes);\n"
+                     "  assert(WebAssembly.Module.imports(mod).length === 0, 'Wasm must have 0 imports');\n"
+                     "  return new WebAssembly.Instance(mod, {}).exports;\n"
+                     "};\n"
+                     body))
+           (r (sh/exec-cmd (append (list node "--input-type=module" "-e" src "--") args) ""))
+           (err (at r 2))
+           (idx (string-find err marker 0)))
+      ;; Put the assertion ahead of prior stderr and keep Node's stack trace.
+      (checked-output label
+                      (if (fx< idx 0)
+                        r
+                        (vec (at r 0) (at r 1) (cat (sub err (fx+ idx (len marker)) (len err)) (sub err 0 idx)))))))
+
+  ;; Check the on-disk Wasm byte budget before handing the artifact to Node.
+  (def check-wasm-size ((path str) (min-bytes i64) (max-bytes i64)) -> i64 !fs-ro
+    (let ((n (len (read-file path))))
+      (assert-true (and (fx>= n min-bytes) (fx<= n max-bytes))
+                   (cat (sh/basename path) " byte budget: got " (str n) ", expected "
+                        (str min-bytes) ".." (str max-bytes))))))
