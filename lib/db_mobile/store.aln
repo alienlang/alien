@@ -490,13 +490,8 @@
   ;; Strengthen two (mode, cls) pairs under `none (0) < term-safe (1) < power-safe (2)` (taking max class and,
   ;; on equal class, stronger mode `none < normal < full`).
   (def- strengthen-gate ((a GateSpec) (b GateSpec)) -> GateSpec
-    (let ((ca (gatespec-cls a)) (cb (gatespec-cls b))
-          (ma (gatespec-mode a)) (mb (gatespec-mode b)))
-      (cond
-        ((fx> cb ca) b)
-        ((fx> ca cb) a)
-        ((fx> mb ma) b)
-        (t a))))
+    (let ((ca (gatespec-cls a)) (cb (gatespec-cls b)))
+      (if (or (fx> cb ca) (and (fx= ca cb) (fx> (gatespec-mode b) (gatespec-mode a)))) b a)))
 
   ;; Fold an optional GateSpec into an accumulator (? GateSpec) via strengthen-gate.
   (def- fold-gate ((acc (? GateSpec)) (cand (? GateSpec))) -> (? GateSpec)
@@ -529,14 +524,13 @@
                             (cre-rv ReadVal) (stb-rv ReadVal) (slot0-rv ReadVal) (slot1-rv ReadVal))
       -> (res/Result GateSpec StoreErr)
     (let* ((rec-g (fold-gate (creation-gate cre-rv nil ed nm) (creation-gate stb-rv t ed nm)))
-           (s0-g (slot-gate slot0-rv)) (s1-g (slot-gate slot1-rv))
-           (unreadable (or (read-unreadable-p slot0-rv) (read-unreadable-p slot1-rv)))
-           (gate (fold-gate (fold-gate rec-g s0-g) s1-g)))
+           (slot-g (fold-gate (slot-gate slot0-rv) (slot-gate slot1-rv))))
       (res/Ok
         (cond
-          (unreadable (or gate (make-gatespec (sg/DUR-MODE-FULL) strongest-cls)))
-          ((or (not (null s0-g)) (not (null s1-g)) (and (not (null rec-g)) (fx= (gatespec-mode rec-g) (sg/DUR-MODE-NONE))))
-           (or gate (make-gatespec (sg/DUR-MODE-FULL) adapter-cls)))
+          ((not (null slot-g)) (if (null rec-g) slot-g (strengthen-gate rec-g slot-g)))
+          ((or (read-unreadable-p slot0-rv) (read-unreadable-p slot1-rv))
+           (or rec-g (make-gatespec (sg/DUR-MODE-FULL) strongest-cls)))
+          ((and (not (null rec-g)) (fx= (gatespec-mode rec-g) (sg/DUR-MODE-NONE))) rec-g)
           (t (make-gatespec (sg/DUR-MODE-FULL) adapter-cls))))))
 
   ;; Bounded 64-Entry Quarantine Registry (section 6.4) & 16-Handle / 448-Entry Early-Flush Cache (section 3.3)
@@ -848,25 +842,42 @@
   ;; Total durability-class probe count observed on fs.
   (def sim-probes ((fs SimFs)) -> i64 (simfs-probes fs))
 
-  ;; Collect unique valid IDs in reverse discovery order, retaining the seen set across both maps.
-  (def- collect-ed-ids ((ks (list str)) (pref str) (plen i64) (seen (map str bool)) (acc (list str)))
-      -> (pair (map str bool) (list str))
+  ;; Sorted file keys group each edition together; validate and copy its ID once.
+  (def- collect-ed-ids ((ks (list str)) (pref str) (plen i64) (end i64) (prev str) (acc (list str)))
+      -> (list str)
     (if (null ks)
-      (cons seen acc)
-      (let* ((k (car ks))
-             (ed (if (and (fx> (len k) (fx+ plen 17)) (string-eq-at k 0 pref)
-                          (fx= (char-code-at k (fx+ plen 16)) 47))
-                   (sub k plen (fx+ plen 16)) "")))
-        (if (and (edition-id-valid-p ed) (not (has seen ed)))
-          (collect-ed-ids (cdr ks) pref plen (put seen ed t) (cons ed acc))
-          (collect-ed-ids (cdr ks) pref plen seen acc)))))
+      acc
+      (let ((k (car ks)) (rest (cdr ks)))
+        (if (and (fx> (len k) (fx+ end 1)) (string-eq-at k 0 pref) (fx= (byte k end) 47)
+                 (not (string-eq-at k plen prev)) (hex-range-p k plen end))
+          (let ((ed (sub k plen end)))
+            (collect-ed-ids rest pref plen end ed (cons ed acc)))
+          (collect-ed-ids rest pref plen end prev acc)))))
+
+  ;; Compare two validated 16-byte IDs in four-byte lexicographic chunks.
+  (def- compare-ed-ids ((a str) (b str) (off i64)) -> i64
+    (if (fx= off 16)
+      0
+      (let ((delta (fx- (bytes-u32be-at a off) (bytes-u32be-at b off))))
+        (if (fx= delta 0) (compare-ed-ids a b (fx+ off 4)) delta))))
+
+  ;; Walk the two descending ID lists and prepend only unreadable-only editions.
+  (def- unreadable-only-ids ((pending (list str)) (unreadable (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null unreadable) acc)
+      ((null pending) (sl/dbm-rev-append unreadable acc))
+      (t (let ((order (compare-ed-ids (car pending) (car unreadable) 0)))
+           (cond
+             ((fx> order 0) (unreadable-only-ids (cdr pending) unreadable acc))
+             ((fx= order 0) (unreadable-only-ids (cdr pending) (cdr unreadable) acc))
+             (t (unreadable-only-ids pending (cdr unreadable) (cons (car unreadable) acc))))))))
 
   ;; Return distinct valid edition IDs, ordered by discovery in pending and then unreadable.
   (def sim-editions-for-name ((fs SimFs) (nm str)) -> (list str)
-    (let* ((pref (cat nm "/"))
-           (plen (len pref))
-           (pend (collect-ed-ids (map-keys (simfs-pending fs)) pref plen (map) nil)))
-      (reverse (cdr (collect-ed-ids (map-keys (simfs-unreadable fs)) pref plen (car pend) (cdr pend))))))
+    (let* ((pref (cat nm "/")) (plen (len pref)) (end (fx+ plen 16))
+           (pending (collect-ed-ids (map-keys (simfs-pending fs)) pref plen end "................" nil))
+           (unreadable (collect-ed-ids (map-keys (simfs-unreadable fs)) pref plen end "................" nil)))
+      (sl/dbm-rev-append pending (unreadable-only-ids pending unreadable nil))))
 
   ;; Simulate a crash: power-loss=t discards all unflushed pending changes (reverts to durable, clearing lost);
   ;; power-loss=nil (process termination) retains pending page-cache state AND lost-writeback marks. Registries clear.
@@ -943,14 +954,15 @@
         (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed)))
         (res/Ok (sim-set-crash-after (sim-unlink fs nm ed fnm) (advance-fault ca))))))
 
-  ;; Crash-steppable bulk unlink of every file in files except `keep-fn`.
-  (def- sim-unlink-except-step ((fs SimFs) (nm str) (ed str) (files (list str)) (keep-fn str))
+  ;; Delete ordinary files after the creation record, leaving the destruction intent in place.
+  (def- sim-unlink-except-step ((fs SimFs) (nm str) (ed str) (files (list str)))
       -> (res/Result SimFs (pair SimFs StoreErr))
     (cond
       ((null files) (res/Ok fs))
-      ((equal (car files) keep-fn) (sim-unlink-except-step fs nm ed (cdr files) keep-fn))
+      ((or (equal (car files) ".destroying") (equal (car files) ".created"))
+       (sim-unlink-except-step fs nm ed (cdr files)))
       (t (with-ok f1 (sim-unlink-step fs nm ed (car files))
-           (sim-unlink-except-step f1 nm ed (cdr files) keep-fn)))))
+           (sim-unlink-except-step f1 nm ed (cdr files))))))
 
   ;; Apply this edition's changed files and tombstones. Independent keys can be visited in any order.
   (def- flush-pref ((pref str) (pend (map str str)) (lost (map str bool)) (dur (map str str)))
@@ -1076,9 +1088,16 @@
 
   ;; Finish the evidence check only for classes that a post-creation engine file can change.
   (def- sim-classify-files ((fs SimFs) (nm str) (ed str) (state EdState)) -> EdState
-    (let ((pref (ed-pref nm ed)))
-      (if (any-post-create-file-p
-            (collect-ed-files (map-keys (simfs-pending fs)) pref (len pref) nil))
+    (let* ((pref (ed-pref nm ed))
+           (plen (len pref)))
+      (if (map-fold
+            (lambda ((used bool) (key str) (_ str)) -> bool
+              (or used
+                  (and (edition-key-p key pref plen)
+                       (let ((first (byte key plen)))
+                         (and (or (fx= first 108) (fx= first 115))
+                              (post-create-engine-file-p (sub key plen (len key))))))))
+            nil (simfs-pending fs))
         (EdCorrupt)
         state)))
 
@@ -1391,10 +1410,10 @@
   ;; (storage design section 5: `.created` is deleted first while `.destroying` stands).
   (def- unlink-dest-files-step ((fs SimFs) (nm str) (ed str) (files (list str)))
       -> (res/Result SimFs (pair SimFs StoreErr))
-    (if (list-mem-p files ".created")
+    (if (has (simfs-pending fs) (sim-key nm ed ".created"))
       (with-ok f1 (sim-unlink-step fs nm ed ".created")
-        (sim-unlink-except-step f1 nm ed (list-rm files ".created") ".destroying"))
-      (sim-unlink-except-step fs nm ed files ".destroying")))
+        (sim-unlink-except-step f1 nm ed files))
+      (sim-unlink-except-step fs nm ed files)))
 
   ;; Step 4: finish destruction of every planned edition (inherited destruction barrier -> crash-steppable unlink of
   ;; `.created` then remaining files except `.destroying` -> flush edition dir BEFORE unlinking `.destroying` ->
