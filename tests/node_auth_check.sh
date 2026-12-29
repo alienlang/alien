@@ -54,16 +54,16 @@ AL
 "$COMP" --call "$COMP_CALL" --aln-file-arg "$ROOT/tests/node_auth_mac.aln" --out-elf "$W/mac" >/dev/null
 GOOD=0123456789abcdef0123456789abcdef
 BAD=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-PORT=$(( 20000 + (RANDOM % 20000) ))
-# Wait for this server's post-listen marker, not a fixed delay or a probe of a possibly occupied port.
-exec 4< <(export ALIEN_NODE_COOKIE=$GOOD ALIEN_NODE_BIND=127.0.0.1; exec "${RUN_ARR[@]}" "$W/srv" --call main --args "($PORT)" 2>"$W/srv.log")
-SPID=$!
-trap 'kill "$SPID" 2>/dev/null || true; wait "$SPID" 2>/dev/null || true' EXIT
-if ! IFS= read -r -t 10 ready <&4 || [ "$ready" != LISTENING ]; then
-  echo "FAIL: node-auth listener did not start on port $PORT" >&2
-  cat "$W/srv.log" >&2
-  exit 1
-fi
+# The port can be taken: a server that ends without its post-listen marker gets another one, up to five times.
+for try in 1 2 3 4 5; do
+  PORT=$(( 20000 + (RANDOM % 20000) ))
+  exec 4< <(export ALIEN_NODE_COOKIE=$GOOD ALIEN_NODE_BIND=127.0.0.1; exec "${RUN_ARR[@]}" "$W/srv" --call main --args "($PORT)" 2>"$W/srv.log")
+  SPID=$!; trap 'kill "$SPID" 2>/dev/null || true; wait "$SPID" 2>/dev/null || true' EXIT
+  rc=0; ready=; IFS= read -r -t 10 ready <&4 || rc=$?; [ "$ready" != LISTENING ] || break
+  echo "node-auth listener did not start on port $PORT (try $try, read status $rc)" >&2; cat "$W/srv.log" >&2
+  # Status 1 is the end of its output. A server that hangs or says something else is an error at once.
+  if [ "$try" = 5 ] || [ "$rc" != 1 ] || [ -n "$ready" ]; then echo "FAIL: node-auth listener did not start" >&2; exit 1; fi
+done
 fail=0
 # attempt NAME COOKIE FLIP EXPECT(ok|rejected)
 attempt() {
