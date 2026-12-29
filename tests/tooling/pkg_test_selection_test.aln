@@ -187,7 +187,7 @@
 ;; The suites that the copy starts with args, one entry for each start, and what it printed.
 (def- started ((dir str) (copy str) (args (list str))) -> (tuple i64 str str) (!fs !fs-ro !exec)
   (let* ((log (sh/path-join dir "log")) (_ (write-file log "")) (_ (write-file (sh/path-join dir "left-out") ""))
-         (r (sh/exec-timeout 120 nil (append (list "build/alien-run" "--lib-dir" "lib" copy "--jobs" "8") args) "")))
+         (r (sh/exec-timeout 120 nil (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" copy "--jobs" "8") args) "")))
     (vec (at r 0) (read-file log) (cat (at r 1) (at r 2)))))
 
 ;; The shards k to n-1 of a run with the options opts: each starts exactly the sections that --list-sections names for it, and
@@ -231,7 +231,7 @@
                     "eleven DW sections and audio_rt are in all" dw))
          (f1b (sh/with-temp-dir "pkg_selection"
                 (lambda ((dir str)) -> i64
-                  (let* ((copy (stub-runner dir)) (table (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" copy "--list-sections" "all") ""))
+                  (let* ((copy (stub-runner dir)) (table (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" copy "--list-sections" "all") ""))
                          (built (sections table)) (rows (all-rows built)) (odd (row-problem rows names)) (lost (lost-row (known-rows) built)) (twin (twin-row (s/sort-strings built)))
                          (ft (fx+ (check (and (fx= (at table 0) 0) (equal lost "")) (cat "the runner builds every known row of its " (str (len built)) " rows") (vec (at table 0) lost (at table 2)))
                            (fx+ (check (equal twin "") "no row is built twice" (vec 0 twin ""))

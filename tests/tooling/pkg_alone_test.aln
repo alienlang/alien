@@ -41,7 +41,7 @@
          (_ (write-file c (worker-out "tests/stdlib/net/cidr_scale_test.aln" "cidr timing" mode cidr "")))
          (_ (write-file d (worker-out "tests/stdlib/text/datetime_cron_time.aln" "datetime timing" "o2" datetime "")))
          (_ (write-file copy (fake-pool src c d)))
-         (r (sh/exec-timeout 120 nil (list "build/alien-run" "--lib-dir" "lib" copy "--jobs" "2" "cidr" "datetime") "")))
+         (r (sh/exec-timeout 120 nil (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests" copy "--jobs" "2" "cidr" "datetime") "")))
     (vec (at r 0) (cat (at r 1) (at r 2)) (read-file (sh/path-join dir "log")))))
 
 ;; run-case-in with the listed mode of cidr.

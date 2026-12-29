@@ -10633,7 +10633,7 @@
       (if (not planted)
         (progn (print (cat "[FAIL] startup check: cannot plant a fault at " from)) (cons (car tally) (fx+ (cdr tally) 1)))
         (run-startup-fault-list repo tmp (cdr faults)
-          (run-startup-modes (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib") copy)
+          (run-startup-modes (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib") "--lib-dir" (sh/path-join repo "tests") copy)
             '(("--jobs" "2" "all" "no-such-suite") ("--inner" "no-such-suite") ("--inner-chunk" "3" "no-such-suite"))
             (nth 2 (car faults)) tally))))))
 
