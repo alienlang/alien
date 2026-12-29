@@ -305,6 +305,9 @@
            (_ (msl/dispatch-op (mc/k-disp-div-canary) slab slab slab oa 1 1 32))
            (ok4 (not (fx= (msl/divergences) bdiv)))
            (_ (msl/reset-divergences))
+           (_ (msl/dispatch-op (mc/k-disp-simd-canary) slab slab slab oa 1 1 64))
+           (ok4s (fx= (msl/divergences) 1))
+           (_ (msl/reset-divergences))
            (_ (fill-f32-const aslab 256 10.0 0 64))
            (_ (fill-h1-kv aslab 0 0))
            (_ (mc/zero-op-args oa))
@@ -331,7 +334,7 @@
       (mc/c-free din)
       (mc/c-free pout)
       (mc/c-free aslab)
-      (if (and ok1 ok2 ok3 ok4 ok5)
+      (if (and ok1 ok2 ok3 ok4 ok4s ok5)
         0
         (progn (print-err "[FAIL] argmax/fault/divergence/H1 check failed") 1)))))
 

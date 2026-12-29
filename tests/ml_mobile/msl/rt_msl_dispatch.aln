@@ -96,6 +96,7 @@
                     (gx i64) (gy i64) (width i64)) -> i64 !ffi
     (cond
       ((fx= kind (mc/k-disp-div-canary)) (run-grid kind slab wb aux args 1 1 32))
+      ((fx= kind (mc/k-disp-simd-canary)) (run-grid kind slab wb aux args 1 1 64))
       ((and (fx>= kind 0) (fx<= kind (mc/k-disp-mm-prefill)))
        (run-grid kind slab wb aux args gx (if (fx< kind (mc/k-disp-mm-decode)) 1 gy) width))
       (t 0)))
