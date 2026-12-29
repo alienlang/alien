@@ -1,0 +1,28 @@
+;;; Static variables of the runtime that the W3D host drivers set, by address. header_drivers/build.aln makes the functions
+;;; header_data_i for them, in the order of data, and gives fail-safe errors for a name that the runtime does not have.
+
+(module cuda_leaves.w19_pure_drivers.w3d_globals
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (export nccl peers groups graphs exchange experts sampling-teardown clear!)
+
+  ;; g_nccl, g_nccl_p2p, g_dist_groups, g_dg, g_fx and g_ep8t, and the function rt_cuda_sampling_teardown.
+  (extern-c g-nccl "header_data_0" () -> c-ptr)
+  (extern-c g-peers "header_data_1" () -> c-ptr)
+  (extern-c g-groups "header_data_2" () -> c-ptr)
+  (extern-c g-graphs "header_data_3" () -> c-ptr)
+  (extern-c g-exchange "header_data_4" () -> c-ptr)
+  (extern-c g-experts "header_data_5" () -> c-ptr)
+  (extern-c g-teardown "header_data_6" () -> c-ptr)
+  (def nccl () -> int !ffi (g-nccl))
+  (def peers () -> int !ffi (g-peers))
+  (def groups () -> int !ffi (g-groups))
+  (def graphs () -> int !ffi (g-graphs))
+  (def exchange () -> int !ffi (g-exchange))
+  (def experts () -> int !ffi (g-experts))
+  (def sampling-teardown () -> int !ffi (g-teardown))
+
+  ;; Zeroes the tables of the peer copies and of expert parallelism.
+  (def clear! () -> int !ffi
+    (k/fill-byte! (peers) 0 (c/size "RtNcclP2pApi"))
+    (k/fill-byte! (experts) 0 (c/size "RtEp8tState"))))

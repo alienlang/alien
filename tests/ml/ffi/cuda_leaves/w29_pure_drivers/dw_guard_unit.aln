@@ -1,0 +1,51 @@
+;;; Compiles ext/ml/dw_gpu/dw_guards.h alone, with a table through which dw_guard_calls.aln finds its static inline functions,
+;;; and no C for either. Needs --lib-dir tests/ml/ffi.
+
+(module w29_pure_drivers.dw_guard_unit
+  (import sh :as sh)
+  (import w36_pure_drivers.driver_build :as db)
+  (export guard-flags guard-objects! check-pins!)
+
+  ;; The functions of the header by index, as dw_guard_calls.aln numbers them.
+  (def- functions () -> (list str)
+    '("dw_compute_plan_inline" "dw_arena_plan_equal_inline" "dw_validate_dense_hint_i64" "dw_validate_dense_hint_u64"
+      "dw_mask_valid_tail"
+      "dw_validate_sort_flags" "dw_validate_join_dicts" "dw_validate_bf16_bits" "dw_validate_fp16_bits"
+      "dw_validate_fp8_e4m3_bits"
+      "dw_validate_scale_f32" "dw_validate_config"))
+
+  ;; Alien-S text of their addresses, and of the test of index i for each.
+  (def- addresses ((names (list str)) (i i64)) -> str
+    (if (null names) "" (cat "(extern-data f" (str i) " \"c_" (car names) "\")\n" (addresses (cdr names) (fx+ i 1)))))
+  (def- choices ((names (list str)) (i i64)) -> str
+    (if (null names) "" (cat "  (if (= (bit-and i 4294967295) " (str i) ") (return (extern-addr f" (str i) ")))\n"
+                             (choices (cdr names) (fx+ i 1)))))
+  ;; Function dw_test_fn, which gives the address of function i or 0.
+  (def- table () -> str
+    (cat (addresses (functions) 0) "(def dw_test_fn ((i i64)) -> i64\n" (choices (functions) 0) "  (return 0))\n"))
+
+  ;; What guard-objects! passes to cc, for these flags. The suite asks once for each compiler and then compiles the header with
+  ;; every planted fault.
+  (def guard-flags ((cc str) (flags (list str))) -> (list str) !exec
+    (let ((all (append flags (list "-Wall" "-Wextra" "-Werror" "-Iext/ml/dw_gpu"))))
+      (append all (db/keep-flags (list cc) all))))
+
+  ;; Compiles the header in directory hdr with the flags from guard-flags, and the table. Returns both objects, stem.header.o
+  ;; and stem.table.o.
+  (def guard-objects! ((alien str) (cc str) (flags (list str)) (hdr str) (stem str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((src (cat stem ".table.als")) (obj (cat stem ".table.o")))
+      (write-file src (table))
+      (db/must-run! "compile the table of dw_guards.h"
+        (list alien "--target" (db/host-target) "-O2" "--allow-extern-c" "--file" src "--out-obj" obj))
+      (list (db/header-object-with! (list cc) (cons (cat "-I" hdr) flags) (list "dw_guards.h") (functions) (cat stem ".header.o"))
+            obj)))
+
+  ;; Checks the constants of the header that the drivers repeat.
+  (def check-pins! ((alien-run str) (cc str) (flags (list str)) (dir str)) -> str (!fs !exec)
+    (let ((rows (sh/path-join dir "guard_pins.rows")))
+      (write-file rows "DW_ERR_POISONED == 10\nDW_ERR_CUDA == 11\nDW_TYPE_U32 == 2\n")
+      (db/must-run! "check the constants of dw_guards.h"
+        (append (list alien-run "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/w31_pure_drivers/c_unit.aln"
+                      "facts" "-"
+                      "DwConfig" rows (sh/path-join dir "guard_pins.out") cc "--")
+                flags (list "-Iext/ml/dw_gpu" "-include" "dw_guards.h" "-x" "c" "/dev/null"))))))

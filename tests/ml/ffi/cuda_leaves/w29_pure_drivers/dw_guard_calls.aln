@@ -1,8 +1,9 @@
 ;;; tests/ml/ffi/cuda_leaves/w29_pure_drivers/dw_guard_calls.aln -- Calls the static inline functions of
 ;;; ext/ml/dw_gpu/dw_guards.h from Alien.
 ;;;
-;;; dw_host_whitebox_test.aln compiles the header into a C table, and dw_test_fn returns its i-th function. The indices here
-;;; follow that table. dw_host_whitebox_cabi.aln and c9d_oracle_driver.aln share these calls, so both test the header itself.
+;;; dw_test_fn returns the i-th function of the table that dw_guard_unit.aln builds from the header, and
+;;; dw_host_whitebox_test.aln for its own run. The indices here follow those tables. dw_host_whitebox_cabi.aln and
+;;; c9d_oracle_driver.aln share these calls, so both test the header itself.
 
 (module w29_pure_drivers.dw_guard_calls
   (export plan! plan-equal hint-i64 hint-u64 mask-tail! sort-flags join-dicts bf16-ok fp16-ok fp8-ok scale-ok validate)

@@ -1,0 +1,42 @@
+;;; What the BD15 host drivers use of the runtime: structs, constants, functions, and the functions whose callers get a fake.
+
+(module cuda_leaves.w19_pure_drivers.bd15_host_names
+  (export structs constants functions fakes)
+
+  ;; Structs that the drivers read or write by member name.
+  (def structs () -> (list str)
+    '("RtState" "RtSlot" "RtCudaGraph" "RtMlaState" "RtDsState" "RtSm90WgmmaState" "RtFp8LtEngine" "RtFp8GemmDesc" "FfiCtxSlot"
+      "RtFfiWgmmaJaggedAttnDesc" "RtFfiWgmmaGroupedGemmDesc" "RtFfiFp8LtGemmDesc"))
+
+  ;; Enumerators and integer macros.
+  (def constants () -> (list str)
+    '("DT_F32" "DT_I32" "DT_U32" "DT_BF16" "DT_U8" "RT_VLM_FN_COUNT" "RT_VLM_D80_SMEM_BM64" "RT_VLM_D80_SMEM_BM128"
+      "RT_MX_FN_COUNT" "RT_MX_FN_PREP8" "RT_MX_FN_ATTN16" "RT_MX_FN_ATTN8" "RT_MX_FN_GATHER" "RT_MX_FN_PF_ATTN" "RT_MX_FN_MOE_GU"
+      "RT_MX_FN_MOE_DN" "RT_MX_FN_MOE_GROUP" "RT_MX_FN_MOE_REDUCE" "RT_MX_FN_TC_ATTN" "RT_MX_TC_SMEM" "RT_DS_FN_COUNT"
+      "RT_DS_FN_COMBINE"
+      "RT_FFI_OK" "RT_FFI_E_INVAL" "RT_FFI_E_DTYPE" "RT_FFI_E_UNSUPPORTED" "RT_FFI_E_POISONED" "RT_FFI_E_CUDA" "RT_FFI_E_OOM"
+      "RT_FFI_F32" "RT_FFI_I32" "RT_FFI_BF16" "RT_FFI_U8"
+      "RT_FFI_WGMMA_ATTN_HSTU_CAUSAL" "RT_FFI_WGMMA_EP_RELU" "RT_FFI_WGMMA_EP_SILU" "RT_FFI_WGMMA_EP_GELU"
+      "RT_FFI_FP8_DT_E4M3" "RT_FFI_FP8_DT_E5M2" "RT_FFI_FP8_DT_BF16" "RT_FFI_FP8_DT_F32" "RT_FFI_FP8_EPI_NONE"
+      "RT_FFI_FP8_EPI_RELU"
+      "RT_FFI_FP8_EPI_SILU" "RT_FFI_FP8_EPI_GELU_BIAS" "RT_FFI_FP8_SCALE_NONE" "RT_FFI_FP8_SCALE_TENSOR"
+      "RT_FFI_FP8_SCALE_ROWWISE"
+      "RT_FP8_DT_E4M3" "RT_FP8_DT_E5M2" "RT_FP8_DT_BF16" "RT_FP8_DT_F32" "RT_FP8_EPI_GELU_BIAS" "RT_FP8_SCALE_TENSOR"))
+
+  ;; Functions of the runtime.
+  (def functions () -> (list str)
+    '("rt_make_handle" "rt_dtype_size" "rt_mx_state" "rt_cuda_vlm_try_dispatch" "rt_cuda_mla_try_dispatch" "ffi_find_slot"
+      "rt_cuda_capture_state" "ffi_join_async_if_pending"
+      "ffi_swish_ln_invalidate_writes" "ffi_wgmma_cleanup_session" "alien_ml_ffi_create" "alien_ml_ffi_destroy"
+      "alien_ml_ffi_last_error"
+      "alien_ml_ffi_upload" "alien_ml_ffi_download" "alien_ml_ffi_wgmma_prepare" "alien_ml_ffi_wgmma_jagged_attn_fwd"
+      "alien_ml_ffi_wgmma_grouped_gemm" "alien_ml_ffi_fp8_lt_prepare" "alien_ml_ffi_fp8_lt_gemm_ex"))
+
+  ;; Functions of the runtime and the fakes that every caller gets instead.
+  (def fakes () -> (list str)
+    '("rt_dist_graph_capture_allreduce_ptr=bd15_on_reduce" "rt_cuda_capture_state=bd15_on_capture_state"
+      "ffi_join_async_if_pending=bd15_on_join" "rt_cuda_sm90a_wgmma_init=bd15_on_wgmma_init"
+      "rt_cuda_sm90a_wgmma_free=bd15_on_wgmma_free"
+      "rt_fp8_lt_engine_init=bd15_on_engine_init" "rt_fp8_lt_engine_warmup_stream=bd15_on_engine_warm"
+      "rt_fp8_lt_gemm_ex_cap=bd15_on_engine_gemm" "rt_fp8_lt_engine_free=bd15_on_engine_free"
+      "rt_fp8_lt_engine_abandon_host=bd15_on_engine_abandon" "ffi_swish_ln_invalidate_writes=bd15_on_invalidate")))

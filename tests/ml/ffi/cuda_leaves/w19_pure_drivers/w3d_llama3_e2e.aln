@@ -1,0 +1,525 @@
+;;; A whole Llama-3 session of rank 1 of 4 in the real runtime: initialization from a fixture, a checkpoint and options,
+;;; reset, a run of two steps, graph captures, Hugging Face weights, the agreement between ranks, and the end. The CUDA and
+;;; NCCL libraries are fakes on host memory. A device address is a host address with the tag of the session, so the second
+;;; round also proves that the runtime never reads through one.
+
+(module cuda_leaves.w19_pure_drivers.w3d_llama3_e2e
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w51_pure_drivers.leaf_calls :only (leaves span signed))
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.w3d_host)
+  (import cuda_leaves.w19_pure_drivers.w3d_globals :as g)
+  (import w50_c :as rt)
+  (export check-session!)
+
+  (leaves "l3tp_as_" (shard-dims b i b) (matrix-layout i i i b) (agree-meta3 i i) (fmt-path i b i b))
+  (leaves "w8d_l3_" (weight-table b b b))
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (extern-c c-cos "cos" ((x f64)) -> f64)
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+
+  ;; ---- Memory ----
+
+  ;; Host address of a device address.
+  (def- host ((p int)) -> int !ffi (k/hook-chk! "a device address" (>= p (+ (ref tag) 4096))) (- p (ref tag)))
+  ;; cuMemAlloc_v2: zeroed memory. Cell memory counts the blocks in use.
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi (callback
+    (let ((size (if (< n 16) 16 n)))
+      (k/hook-chk! "memory" (fx= (c-memalign out 64 size) 0))
+      (count! memory)
+      (k/fill-byte! (ffi-read-u64 out 0) 0 (small size))
+      (ffi-write-u64 out 0 (+ (ref tag) (ffi-read-u64 out 0)))
+      0)))
+  (def- on-free ((p int)) -> i64 !ffi (callback (set! memory (- (ref memory) 1)) (k/take-back! (host p)) 0))
+  ;; A block of n bytes on the device, for the tests themselves.
+  (def- device-block ((n i64)) -> int !ffi (let ((cell (k/buf 8))) (on-alloc cell n) (ffi-read-u64 cell 0)))
+
+  ;; Copies. The last one to the device that is as long as a message between ranks is kept as one.
+  (def- on-upload ((to int) (from int) (n int)) -> i64 !ffi (callback
+    (k/copy! (host to) from (small n))
+    (if (= n (c/size "DistPreflight")) (progn (k/copy! (ref preflight) from (small n)) (count! preflights)) nil)
+    0))
+  (def- on-upload-later ((to int) (from int) (n int) (_s int)) -> i64 !ffi (callback (on-upload to from n)))
+  (def- on-download ((to int) (from int) (n int)) -> i64 !ffi (callback (k/copy! to (host from) (small n)) 0))
+  (def- on-download-later ((to int) (from int) (n int) (_s int)) -> i64 !ffi (callback (on-download to from n)))
+  (def- on-move ((to int) (from int) (n int) (_s int)) -> i64 !ffi (callback
+    (k/copy! (host to) (host from) (small n))
+    (count! moves)
+    (set! moved-bytes (+ (ref moved-bytes) n))
+    0))
+  ;; Fills with bytes, and with 16-bit and 32-bit words. The first word is stored, and then doubled lengths of what is there.
+  (def- on-set8 ((to int) (v i64) (n int) (_s int)) -> i64 !ffi (callback (k/fill-byte! (host to) (k/low8 v) (small n)) 0))
+  (def- on-set16 ((to int) (v i64) (n int) (_s int)) -> i64 !ffi (callback
+    (if (= n 0) nil (progn (ffi-write-u16 (host to) 0 (fxand v 65535)) (repeat! (host to) 2 (fx* 2 (small n)))))
+    0))
+  (def- on-set32 ((to int) (v i64) (n int) (_s int)) -> i64 !ffi (callback
+    (if (= n 0) nil (progn (ffi-write-i32 (host to) 0 v) (repeat! (host to) 4 (fx* 4 (small n)))))
+    0))
+  (def- repeat! ((p int) (done i64) (n i64)) -> bool !ffi
+    (or (fx>= done n) (let ((more (if (fx< (fx* 2 done) n) done (fx- n done)))) (k/copy! (+ p done) p more)
+                        (repeat! p (fx+ done more) n))))
+
+  ;; ---- Streams, events and graphs ----
+
+  ;; Each event and graph is a handle of its own. Cell counts has how many are in use.
+  (def- new-handle! ((out int)) -> i64 !ffi (count! counts) (ffi-write-u64 out 0 (+ (dev "90000") (fx* 16 (count! seed)))) 0)
+  (def- drop-handle! ((h int)) -> i64 !ffi (callback
+    (k/hook-chk! "a handle that was given out" (and (>= h (dev "90000")) (< h (+ (dev "90000") (* 16 (ref seed))))))
+    (set! counts (- (ref counts) 1))
+    0))
+  (def- on-event ((out int) (_flags i64)) -> i64 !ffi (callback (new-handle! out)))
+  (def- on-idle ((_s int)) -> i64 !ffi (callback 0))
+  (def- on-record ((_e int) (_s int)) -> i64 !ffi (callback 0))
+  (def- on-record-flags ((_e int) (_s int) (_flags i64)) -> i64 !ffi (callback 0))
+  (def- on-elapsed ((ms int) (_a int) (_b int)) -> i64 !ffi (callback (ffi-write-f32 ms 0 1.25) 0))
+  (def- on-memory ((free int) (total int)) -> i64 !ffi (callback (k/w! free 0 42949672960) (k/w! total 0 85899345920) 0))
+  (def- on-capture ((_s int) (_mode i64)) -> i64 !ffi (callback (set! recording 1) 0))
+  (def- on-capture-end ((_s int) (out int)) -> i64 !ffi (callback (set! recording 0) (new-handle! out)))
+  (def- on-capturing ((_s int) (out int)) -> i64 !ffi (callback (ffi-write-i32 out 0 (small (ref recording))) 0))
+  (def- on-instantiate ((out int) (_g int) (_flags int)) -> i64 !ffi (callback (new-handle! out)))
+  (def- on-replay ((_g int) (_s int)) -> i64 !ffi (callback 0))
+
+  ;; ---- Kernels ----
+
+  ;; Kernels of the session. Handle number i, from 1 on, is that of the i-th name. Those that begin with alien are looked up
+  ;; by name in the module, and all others in it are gemv.
+  (def- kernels () -> (list any)
+    '("alien_llama3_fill_words" "alien_llama3_embed" "alien_llama3_transpose_logits" "alien_llama3_metadata"
+      "alien_llama3_metadata_dev"
+      "alien_llama3_add_rmsnorm" "alien_llama3_qkv_split" "alien_llama3_fold_gain_bf16" "alien_llama3_spec_unpack" "pack" "gemv"
+      "product"
+      "rope" "swiglu" "norm" "cache-write" "decode" "reduce" "argmax" "clear" "quantize" "convert"))
+  (def- number-of ((name str) (names (list any)) (i i64)) -> i64
+    (cond ((null names) 11) ((equal (car names) name) i) (t (number-of name (cdr names) (fx+ i 1)))))
+  ;; (id "name"): its number. (fn "name"): its handle.
+  (defmacro id (name) (if (member name (kernels)) (number-of name (kernels) 1) (error (cat "no kernel " name))))
+  (defmacro fn (name) `(tagged (fx+ 1024 (id ,name))))
+
+  (def- on-load ((out int) (image int) (_n i64) (_o int) (_v int)) -> i64 !ffi (callback
+    (k/hook-chk! "text of the module" (fx>= (string-find (ffi-read-str image 1024) ".version" 0) 0))
+    (ffi-write-u64 out 0 (dev "9001"))
+    0))
+  (def- on-unload ((m int)) -> i64 !ffi (callback
+                                          (k/hook-chk! "a module that is loaded" (not (null (member m
+                                                                                      (devs "9001" "8004" "8005"))))) 0))
+  (def- on-lookup ((out int) (m int) (name int)) -> i64 !ffi (callback
+    (k/hook-chk! (cat "the module of the model, not " (str (- m (ref tag))) " " (k/cstr-at name 64)) (= m (dev "9001")))
+    (ffi-write-u64 out 0 (tagged (fx+ 1024 (number-of (k/cstr-at name 64) (kernels) 1))))
+    0))
+
+  ;; 32-bit parameters that the tests look at.
+  (def- wanted ((i i64)) -> (list i64)
+    (cond ((fx= i (id "alien_llama3_fill_words")) '(2 4)) ((fx= i (id "alien_llama3_embed")) '(4 5 6))
+          ((fx= i (id "alien_llama3_transpose_logits")) '(2)) ((fx= i (id "swiglu")) '(3 4)) (t nil)))
+  ;; cuLaunchKernel. It counts the launches of each kernel and keeps the grid and wanted parameters of the last one in a row
+  ;; of 8 words. Seeds of fills are combined, and the sampler answers with the tokens 17 and 29.
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_s int) (params int)
+                   (_extra int)) -> i64 !ffi (callback
+    (let* ((i (small (- f (tagged 1024)))) (row (+ (ref scalars) (fx* 64 i)))
+           (vs (append (list gx gy gz)
+                       (k/listing (lambda ((j i64)) -> any (ffi-read-u32 (ffi-read-u64 params (fx* 8 (nth j (wanted i)))) 0))
+                                  (len (wanted i))))))
+      (k/hook-chk! (cat "a kernel that exists, not " (str i)) (and (fx> i 0) (fx<= i (len (kernels)))))
+      (k/w! row 7 (+ (k/w row 7) 1))
+      (k/times (j 0 (len vs)) (k/w! row j (nth j vs)))
+      (cond ((fx= i (id "alien_llama3_fill_words")) (set! sums (u64-xor (ref sums) (nth 4 vs))))
+            ((fx= i (id "argmax")) (let ((out (host (ffi-read-u64 (ffi-read-u64 params 8) 0)))) (ffi-write-i32 out 0 17)
+                                     (ffi-write-i32 out 4 29)))
+            (t nil))
+      0)))
+  ;; Launches of kernel i since clear-counts!, and the grid and wanted parameters of the last one.
+  (def- ran ((i i64)) -> int !ffi (k/w (ref scalars) (fx+ (fx* 8 i) 7)))
+  (def- grid ((i i64)) -> (list int) !ffi (k/listing (lambda ((j i64)) -> any (k/w (ref scalars) (fx+ (fx* 8 i) j))) 3))
+  (def- params-of ((i i64)) -> (list int) !ffi
+    (k/listing (lambda ((j i64)) -> any (k/w (ref scalars) (fx+ (fx* 8 i) (fx+ 3 j)))) (len (wanted i))))
+  (def- clear-counts! () -> int !ffi (k/fill-byte! (ref scalars) 0 1536)
+    (set! sums 0 gathers 0 uploads 0 preflights 0 moves 0 moved-bytes 0))
+
+  ;; ---- NCCL ----
+
+  ;; Bytes of n elements of an NCCL type.
+  (def- bytes-of-type ((dt i64) (n int)) -> i64
+    (fx* (small n) (cond ((or (fx= dt (c/enum "ncclInt8")) (fx= dt (c/enum "ncclUint8"))) 1)
+                         ((or (fx= dt (c/enum "ncclFloat16")) (fx= dt (c/enum "ncclBfloat16"))) 2)
+                         ((or (fx= dt (c/enum "ncclInt64")) (fx= dt (c/enum "ncclUint64")) (fx= dt (c/enum "ncclFloat64"))) 8)
+                         (t 4))))
+  ;; All ranks have the same data: a gather gives four copies, and a reduction the input.
+  (def- on-gather ((from int) (to int) (n int) (dt i64) (comm int) (_s int)) -> i64 !ffi (callback
+    (k/hook-chk! "the communicator" (= comm (dev "1234")))
+    (let ((size (bytes-of-type dt n)))
+      (k/times (i 0 4) (let ((at (+ (host to) (fx* i size)))) (if (= at (host from)) nil (k/copy! at (host from) size)))))
+    (count! gathers)
+    0))
+  (def- on-reduce ((from int) (to int) (n int) (dt i64) (_op i64) (comm int) (_s int)) -> i64 !ffi (callback
+    (k/hook-chk! "the communicator" (= comm (dev "1234")))
+    (if (= from to) nil (k/copy! (host to) (host from) (bytes-of-type dt n)))
+    (count! uploads)
+    0))
+  (def- on-async-error ((_comm int) (out int)) -> i64 !ffi (callback (ffi-write-i32 out 0 0) 0))
+  (def- on-abort ((_comm int)) -> i64 !ffi (callback 0))
+
+  ;; ---- Session ----
+
+  ;; A CUDA session with all other modules loaded, and process group 0 with 4 ranks, of which this is rank 1.
+  (def- new-session () -> int !ffi
+    (set! scalars (k/zbuf 1536) preflight (k/zbuf (c/size "DistPreflight")) memory 0 counts 0 seed 0 recording 0)
+    (clear-counts!)
+    (let ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.w4t_mod" (dev "8001") "cu.fn_w4t_pack" (fn "pack")
+                     "cu.l3_mod" (dev "8002") "cu.xform_mod" (dev "8003") "cu.sampling_teardown" (g/sampling-teardown)))
+          (sampling (c/fill! (k/given (c/size "RtCudaSamplingCtx")) "RtCudaSamplingCtx" "mod" (dev "8004")
+                             "fn[0]" (fn "clear") "fn[1]" (fn "argmax") "fn[2]" (fn "argmax"))))
+      (k/copy! (c/at st "RtState.sm_arch") (k/cstr "sm_90") 6)
+      (c/put! st "RtState.cu.sampling" sampling)
+      (k/times (i 0 3) (c/put-at! st "RtState.cu.fn_w4t_gemv" i (fn "gemv")))
+      (k/times (i 0 16) (c/put-at! st "RtState.cu.l3_fn" i (fn "product")))
+      (c/put-at! st "RtState.cu.xform_fn" (c/enum "XF_FN_ROPE") (fn "rope"))
+      (c/put-at! st "RtState.cu.xform_fn" (c/enum "XF_FN_SWIGLU_FWD") (fn "swiglu"))
+      (c/put-at! st "RtState.cu.xform_fn" (c/enum "XF_FN_NORM_FWD") (fn "norm"))
+      (install! st)
+      (new-group!)
+      st))
+  (def- install! ((st int)) -> int !ffi
+    (c/hooks! st "RtState" "cu.cuMemAlloc_v2" on-alloc "cu.cuMemFree_v2" on-free "cu.cuMemcpyHtoD_v2" on-upload
+              "cu.cuMemcpyHtoDAsync_v2" on-upload-later "cu.cuMemcpyDtoH_v2" on-download
+              "cu.cuMemcpyDtoHAsync_v2" on-download-later "cu.cuMemcpyDtoDAsync_v2" on-move "cu.cuMemsetD32Async" on-set32
+              "cu.cuStreamSynchronize" on-idle "cu.cuEventCreate" on-event "cu.cuEventDestroy_v2" drop-handle!
+              "cu.cuEventRecord" on-record "cu.cuEventElapsedTime" on-elapsed "cu.cuMemGetInfo_v2" on-memory
+              "cu.cuLaunchKernel" on-launch "cu.cuModuleLoadDataEx" on-load "cu.cuModuleGetFunction" on-lookup
+              "cu.cuModuleUnload" on-unload "cu.cuStreamBeginCapture_v2" on-capture "cu.cuStreamEndCapture" on-capture-end
+              "cu.cuStreamIsCapturing" on-capturing "cu.cuGraphInstantiateWithFlags" on-instantiate
+              "cu.cuGraphDestroy" drop-handle! "cu.cuGraphExecDestroy" drop-handle! "cu.cuGraphLaunch" on-replay)
+    ;; Callbacks have no parameters of 8 or 16 bits.
+    (c/put! st "RtState.cu.cuMemsetD8Async" (ffi-callback on-set8 ((p u64) (v u32) (n u64) (s c-ptr)) -> i32))
+    (c/put! st "RtState.cu.cuMemsetD16Async" (ffi-callback on-set16 ((p u64) (v u32) (n u64) (s c-ptr)) -> i32))
+    st)
+  (def- new-group! () -> int !ffi
+    (k/fill-byte! (g/nccl) 0 (c/size "RtNcclApi"))
+    (c/put! (g/nccl) "RtNcclApi.loaded" 1)
+    (c/hooks! (g/nccl) "RtNcclApi" "ncclAllGather" on-gather "ncclAllReduce" on-reduce "ncclCommGetAsyncError" on-async-error
+              "ncclCommAbort" on-abort)
+    (k/fill-byte! (g/peers) 0 (c/size "RtNcclP2pApi"))
+    (c/fill! (g/peers) "RtNcclP2pApi" "tried" 1 "cu_tried" 1)
+    (c/hooks! (g/peers) "RtNcclP2pApi" "cuStreamQuery" on-idle "ncclCommGetAsyncError" on-async-error "ncclCommAbort" on-abort)
+    (k/fill-byte! (g/groups) 0 (c/size "RtDistGroup"))
+    (c/fill! (g/groups) "RtDistGroup" "active" 1 "is_nccl" 1 "rank" 1 "world_size" 4 "timeout_ms" 5000 "nccl_comm" (dev "1234")))
+
+  ;; State of the paged attention, which the model frees.
+  (def- attach-cache! ((m int)) -> int !ffi
+    (let ((pa (c/fill! (k/given (c/size "RtPagedAttnState")) "RtPagedAttnState" "base_mod" (dev "8005")
+                       "fn_kv_write" (fn "cache-write") "fn_reduce_f32" (fn "reduce") "fn_reduce_bf16" (fn "reduce")
+                       "num_sms" 80)))
+      (k/times (i 0 (c/enum "RT_PA_NVAR")) (c/put-at! pa "RtPagedAttnState.dec_fn" i (fn "decode")))
+      (c/put! m "RtLlama3Model.paged_state" pa)
+      m))
+
+  ;; Words of a request to initialize, with this number of graphs and source of weights, and the model it makes.
+  (def- init-words ((shape str) (batch str) (graphs str) (source str)) -> (list str) (list shape "0" batch "64" graphs source))
+  (def- init! ((st int) (source str)) -> int !ffi (llama-ok! st "LLAMA3_INIT" (init-words "scaled" "2" "0" source))
+    (c/get st "RtState.llama3_model"))
+  (def- close! ((st int)) -> bool !ffi (llama-ok! st "LLAMA3_CLOSE" nil) (x/want! ((c/get st "RtState.llama3_model") 0)))
+
+  ;; (model-is? m "member" value ...): checks members of the model in variable m.
+  (defmacro model-is? (m &rest xs) (cons 'x/want! (member-rows m "RtLlama3Model." xs)))
+  (def- member-rows ((p any) (type str) (xs (list any))) -> (list any)
+    (if (null xs) nil (cons (list (list 'c/get p (cat type (car xs))) (cadr xs)) (member-rows p type (cddr xs)))))
+  ;; The last message between ranks.
+  (defmacro message-is? (&rest xs) `(let ((message (ref preflight))) (x/want! ,@(member-rows 'message "DistPreflight." xs))))
+
+  ;; ---- Initialization ----
+
+  ;; Exclusive or of the seeds of all weights: 101 for the embedding, 102 for the head, and 1000 + 7 i + j for matrix j of
+  ;; layer i.
+  (def- all-seeds () -> int (seeds-from 0 (u64-xor 101 102)))
+  (def- seeds-from ((i i64) (acc int)) -> int (if (fx= i 28) acc (seeds-from (fx+ i 1) (u64-xor acc (fx+ 1000 i)))))
+  ;; Bytes of n rows of k 4-bit weights and a float for each 128.
+  (def- matrix-bytes ((n int) (k int)) -> int (* n (+ (/ k 2) (* 4 (/ k 128)))))
+
+  ;; The shape called scaled, with a fused matrix for queries, keys and values and one for both gates. A fill for each of the
+  ;; 4 * 7 matrices, embedding and head, and then packing without the embedding. Fusing copies words and scales of 3 and of 2
+  ;; matrices.
+  (def- check-init! ((st int)) -> int !ffi
+    (let ((m (init! st "fixture")) (layer (lambda ((m int)) -> int (c/at m "RtLlama3Model.layer" 0)))
+          (device-u32 (lambda ((p int)) -> i64 (ffi-read-u32 (host p) 0))))
+      (k/chk! "a model" (not (= m 0)))
+      (model-is? m "shape.layers" 4 "shape.dim" 1024 "shape.heads" 16 "shape.kv" 4 "shape.ffn" 2816 "shape.vocab" 1024)
+      (model-is? m "world" 4 "rank" 1 "batch" 2 "capacity" 64 "blocks" 4 "fuse_qkv" 1 "fuse_gu" 1 "fast_norm" 1 "use_l3" 1
+                 "mode" (c/enum "L3_MODE_EAGER"))
+      (k/chk! "weights have a size" (> (c/get m "RtLlama3Model.weight_bytes") 0))
+      (x/want! ((ran (id "alien_llama3_fill_words")) 30) ((ref sums) (all-seeds))
+               ((params-of (id "alien_llama3_fill_words")) '(256 102))
+               ((device-u32 (c/get m "RtLlama3Model.embed.scales")) (hex "3c800000"))
+               ((device-u32 (c/get m "RtLlama3Model.head.scales")) (hex "3a800000"))
+               ((ran (id "pack")) 29) ((ref moves) 40)
+               ((ref moved-bytes) (* 4 (+ (matrix-bytes (c/get (layer m) "RtLlama3Layer.qkv.n")
+                                                        (c/get (layer m) "RtLlama3Layer.qkv.k"))
+                                          (matrix-bytes (c/get (layer m) "RtLlama3Layer.gu.n")
+                                                        (c/get (layer m) "RtLlama3Layer.gu.k"))))))
+      (k/times (i 0 8) (x/same! "block table" (k/i32-at (host (c/get m "RtLlama3Model.block_table.dev_ptr")) i) i))
+      (check-rotary! m)
+      m))
+  ;; The rotary tables start with the angles 0 of position 0. Position 1 starts with the angle 1.
+  (def- check-rotary! ((m int)) -> bool !ffi
+    (let* ((float (lambda ((p int) (i int)) -> f64 (ffi-read-f32 (host p) (fx* 4 (small i)))))
+           (half (/ (c/get m "RtLlama3Model.shape.dh") 2))
+           (cosines (c/get m "RtLlama3Model.cos")) (sines (c/get m "RtLlama3Model.sin")))
+      (k/chk! "angle 0" (and (x/near? (float cosines 0) 1.0 0.000001) (x/near? (float sines 0) 0.0 0.000001)))
+      (k/chk! "angle 1" (and (x/near? (float cosines half) (x/single (c-cos 1.0)) 0.00001)
+                             (x/near? (float sines half) (x/single (c-sin 1.0)) 0.00001)))))
+
+  ;; Two matrices become one, words behind words and scales behind scales, and lose their own memory.
+  (def- check-concat! ((st int)) -> bool !ffi
+    (let* ((n (c/size "RtLlama3Matrix")) (parts (k/zbuf (fx* 2 n))) (whole (c/new "RtLlama3Matrix"))
+           (filled-block (lambda ((v i64) (n i64)) -> int (let ((p (device-block n))) (k/fill-byte! (host p) v n) p)))
+           (all? (lambda ((p int) (from i64) (n i64) (v i64)) -> bool (k/filled? (+ (host p) from) v 0 n))))
+      (c/fill! parts "RtLlama3Matrix" "words" (filled-block 17 1024) "scales" (filled-block 34 64) "n" 16 "k" 128)
+      (c/fill! (+ parts n) "RtLlama3Matrix" "words" (filled-block 51 1024) "scales" (filled-block 68 64) "n" 16 "k" 128)
+      (call-ok! "concatenation" st (lambda ((c int)) -> any (rt/rt_llama3_concat c whole parts 2)))
+      (x/want! ((c/get whole "RtLlama3Matrix.n") 32) ((c/get whole "RtLlama3Matrix.k") 128))
+      (k/chk! "words" (and (all? (c/get whole "RtLlama3Matrix.words") 0 1024 17)
+                           (all? (c/get whole "RtLlama3Matrix.words") 1024 1024 51)))
+      (k/chk! "scales" (and (all? (c/get whole "RtLlama3Matrix.scales") 0 64 34)
+                            (all? (c/get whole "RtLlama3Matrix.scales") 64 64 68)))
+      (k/each (p (list parts (+ parts n))) (x/want! ((c/get p "RtLlama3Matrix.words") 0) ((c/get p "RtLlama3Matrix.scales") 0)))
+      (rt/rt_llama3_free_matrix st whole)
+      t))
+
+  ;; ---- Runs ----
+
+  ;; Checks that the model is ready at step 0 with these tokens, on the host and the device.
+  (def- tokens? ((m int) (a i64) (b i64)) -> bool !ffi
+    (let ((device (host (c/get m "RtLlama3Model.tokens.dev_ptr"))))
+      (x/want! ((c/get m "RtLlama3Model.input_tokens" 0) a) ((c/get m "RtLlama3Model.input_tokens" 1) b)
+               ((k/i32-at device 0) a) ((k/i32-at device 1) b))))
+  ;; Writes -1 where the device keeps the tokens.
+  (def- forget-tokens! ((m int)) -> int !ffi (k/fill-byte! (host (c/get m "RtLlama3Model.tokens.dev_ptr")) 255 8))
+
+  ;; Tokens of a batch of two, then of one, then a run of two steps on 4 layers.
+  (def- check-run! ((st int) (m int)) -> bool !ffi
+    (forget-tokens! m)
+    (llama-ok! st "LLAMA3_RESET" '("0" "42" "99"))
+    (model-is? m "ready" 1 "step" 0)
+    (tokens? m 42 99)
+    (c/put! m "RtLlama3Model.batch" 1)
+    (forget-tokens! m)
+    (llama-ok! st "LLAMA3_INPUT" '("7"))
+    (x/want! ((k/i32-at (host (c/get m "RtLlama3Model.tokens.dev_ptr")) 0) 7) ((c/get m "RtLlama3Model.input_tokens" 0) 7))
+    (c/put! m "RtLlama3Model.batch" 2)
+    (llama-ok! st "LLAMA3_RESET" '("0" "42" "99"))
+    (clear-counts!)
+    (llama-ok! st "LLAMA3_RUN" '("2"))
+    (model-is? m "step" 2 "next_run" 1 "have_logits" 1)
+    (x/want! ((c/get m "RtLlama3Model.input_tokens" 0) 17) ((c/get m "RtLlama3Model.input_tokens" 1) 29))
+    (k/chk! "the ranks agreed" (>= (ref preflights) 1))
+    (message-is? "op_code" 70 "meta2" 2 "meta3" 0)
+    ;; In each step: metadata, embedding, two norms for each layer and one at the end, one split, rotation, cache write,
+    ;; decode and activation for each layer, three products for each layer and the head, and one gemv for each layer.
+    (x/want! ((ran (id "alien_llama3_metadata")) 2) ((ran (id "alien_llama3_embed")) 2)
+             ((nth 1 (grid (id "alien_llama3_embed"))) 2) ((params-of (id "alien_llama3_embed")) '(1024 256 256))
+             ((ran (id "alien_llama3_add_rmsnorm")) 18) ((ran (id "alien_llama3_qkv_split")) 8) ((ran (id "rope")) 8)
+             ((ran (id "cache-write")) 8) ((ran (id "decode")) 8) ((ran (id "swiglu")) 8) ((params-of (id "swiglu")) '(2 704))
+             ((ran (id "product")) 26) ((ran (id "gemv")) 8) ((ran (id "argmax")) 2)
+             ((ran (id "alien_llama3_transpose_logits")) 2) ((cdr (grid (id "alien_llama3_transpose_logits"))) '(2 4))
+             ((params-of (id "alien_llama3_transpose_logits")) '(256)))
+    ;; Reductions after the embedding, attention and feed-forward parts, and a gather of the logits.
+    (x/want! ((ref uploads) 18))
+    (k/chk! "gathers" (>= (ref gathers) 2))
+    (k/chk! "times" (and (f64> (c/get m "RtLlama3Model.allreduce_ms") 0.0) (f64> (c/get m "RtLlama3Model.other_nccl_ms") 0.0)
+                         (f64> (c/get m "RtLlama3Model.gpu_ms") 0.0))))
+
+  ;; Graphs of the control step and of one layer. A run needs a ready model, the same process group, and in step mode the step
+  ;; graph, without which this rank votes against the run.
+  (def- check-graphs! ((st int) (m int)) -> bool !ffi
+    (let ((control (c/at m "RtLlama3Model.control")) (compute (c/at (c/at m "RtLlama3Model.layer" 0) "RtLlama3Layer.compute" 0)))
+      (call-ok! "warm-up" st (lambda ((c int)) -> any (rt/rt_llama3_warmup c m)))
+      (call-ok! "capture of the control step" st (lambda ((c int)) -> any (rt/rt_llama3_capture_local c m t 0 0 control)))
+      (call-ok! "capture of the attention of layer 0" st
+                (lambda ((c int)) -> any (rt/rt_llama3_capture_local c m nil 0 (c/enum "L3_ATTN") compute)))
+      (k/chk! "both graphs exist" (not (or (= (ffi-read-u64 control 0) 0) (= (ffi-read-u64 compute 0) 0)))))
+    (c/put! m "RtLlama3Model.ready" 0)
+    (llama-fails! st "LLAMA3_RUN" '("2") "ERR_INVALID_ARG" "not ready")
+    (c/put! m "RtLlama3Model.ready" 1)
+    (c/put! (g/groups) "RtDistGroup.rank" 2)
+    (llama-fails! st "LLAMA3_RUN" '("2") "ERR_INVALID_ARG" "process group changed")
+    (c/put! (g/groups) "RtDistGroup.rank" 1)
+    (c/fill! m "RtLlama3Model" "mode" (c/enum "L3_MODE_STEP") "step_graph" 0 "ready" 1)
+    (forget-message!)
+    (llama-fails! st "LLAMA3_RUN" '("2") "ERR_INTERNAL" "step graph unusable")
+    (voted-against!)
+    (c/put! m "RtLlama3Model.mode" (c/enum "L3_MODE_EAGER"))
+    t)
+  (def- forget-message! () -> int !ffi (set! preflights 0) (k/fill-byte! (ref preflight) 0 (c/size "DistPreflight")))
+  (def- voted-against! () -> bool !ffi (k/chk! "the ranks were told" (>= (ref preflights) 1)) (message-is? "op_code" -1))
+
+  ;; ---- Weights ----
+
+  ;; A file with 1024 floats 1.5 behind a header of 64 bytes, as an open shard of an open checkpoint with a BF16 embedding of
+  ;; 80 by 128, a norm of those floats and a BF16 matrix of 64 by 128. The descriptor of the file is fd, and its contents are
+  ;; mapped.
+  (def- checkpoint ((fd i64) (bytes int)) -> int !ffi
+    (let* ((n (c/size "RtStTensor")) (ts (k/zbuf (fx* 3 n)))
+           (shard (c/new "RtStShard" "fd" fd "map" bytes "map_len" 65536 "data_off" 64 "data_len" 65472)))
+      (c/fill! ts "RtStTensor" "name" (k/cstr "m.emb") "name_len" 5 "dtype" 8 "rank" 2 "shape[0]" 80 "shape[1]" 128
+               "numel" 10240 "begin" 8192 "end" 28672)
+      (c/fill! (+ ts n) "RtStTensor" "name" (k/cstr "m.nrm") "name_len" 5 "dtype" 11 "rank" 1 "shape[0]" 1024 "numel" 1024
+               "end" 4096)
+      (c/fill! (+ ts (fx* 2 n)) "RtStTensor" "name" (k/cstr "m.w") "name_len" 3 "dtype" 8 "rank" 2 "shape[0]" 64
+               "shape[1]" 128 "numel" 8192 "begin" 8192 "end" 24576)
+      (c/new "RtStFile" "in_use" 1 "shards" shard "nshards" 1 "tensors" ts "n" 3 "by_name" (k/u32s '(0 1 2)))))
+
+  ;; Flag of fd-open to read a file, and not through a symbolic link.
+  (def- read-only () -> i64 64)
+  ;; A norm is converted to BF16. A matrix of this rank's 16 rows takes one packing launch, a gain is folded in on request, and an
+  ;; embedding of 20 rows, which is no multiple of a group, loads too.
+  (def- check-hf-weights! ((st int) (m int) (dir str)) -> bool (!ffi !fs)
+    (let* ((sts (rt/rt_st_state st)) (path (cat dir "/w3d_weights.bin")) (bytes (k/zbuf 65536)) (cell (k/dirty 8 165))
+           (w (c/new "RtLlama3Matrix"))
+           (raw (device-block 65536)) (codes (device-block 65536)) (errors (device-block 16)) (gain (device-block 256)))
+      (k/times (i 16 1040) (k/f32! bytes i 1.5))
+      (write-file path (ffi-read-str bytes 65536))
+      (let* ((fd (fd-open path (read-only) 0)) (file (checkpoint fd bytes))
+             (load! (lambda ((name str) (rows i64) (embedding bool) (gain int)) -> bool
+                            (call-ok! (cat "matrix " name) st
+                              (lambda ((c int)) -> any (rt/rt_llama3_hf_matrix c m sts file (k/cstr name) w rows 128 t embedding
+                                                                               gain raw 65536 codes errors)))
+                            (x/want! ((c/get w "RtLlama3Matrix.n") rows) ((c/get w "RtLlama3Matrix.k") 128)))))
+        (k/chk! "state and file" (and (not (= sts 0)) (fx>= fd 0)))
+        (c/fill! sts "RtStState" "mod" (dev "8006") "pinned_tried" 1 "fn_quant" (fn "quantize") "fn_convert" (fn "convert"))
+        (call-ok! "norm" st (lambda ((c int)) -> any (rt/rt_llama3_hf_norm c m sts file (k/cstr "m.nrm") cell)))
+        (x/want! ((ffi-read-u16 (host (word cell 0)) 0) (hex "3fc0")))
+        (on-free (word cell 0))
+        (load! "m.w" 16 nil 0)
+        (x/want! ((car (grid (id "pack"))) 1))
+        (rt/rt_llama3_free_matrix st w)
+        (let ((before (ran (id "alien_llama3_fold_gain_bf16"))))
+          (load! "m.w" 16 nil gain)
+          (x/want! ((ran (id "alien_llama3_fold_gain_bf16")) (+ before 1))))
+        (rt/rt_llama3_free_matrix st w)
+        (load! "m.emb" 20 t 0)
+        (rt/rt_llama3_free_matrix st w)
+        (k/each (p (list raw codes errors gain)) (on-free p))
+        (k/chk! "the file closes" (fx= (fd-close fd) 0))
+        (sys-unlink path)
+        t)))
+
+  ;; ---- Agreement ----
+
+  ;; What the ranks agree to send in one shot with a variable, and why: that variable, or whether NCCL may use shared memory.
+  (def- agree! ((st int) (m int) (name str) (value str) (bytes i64) (reason str)) -> bool !ffi
+    (env! name value)
+    (call-ok! (cat "agreement with " name) st (lambda ((c int)) -> any (rt/rt_llama3_agree c m (g/groups) 1 t t (k/zbuf 1))))
+    (env! name nil)
+    (x/want! ((c/get m "RtLlama3Model.oneshot_req") bytes))
+    (k/chk! (cat "reason " reason) (s/contains (k/cstr-at (c/at m "RtLlama3Model.oneshot_reason") 128) reason)))
+  (def- check-oneshot! ((st int) (m int)) -> bool !ffi
+    (agree! st m "ALIEN_ML_LLAMA3_ONESHOT_BYTES" "524288" 524288 "ALIEN_ML_LLAMA3_ONESHOT_BYTES")
+    (agree! st m "NCCL_SHM_DISABLE" "1" 1048576 "twoshot_1mib,tp4,nccl_shm_off(env)")
+    (agree! st m "NCCL_SHM_DISABLE" "0" 1048576 "nccl_shm_on(env)"))
+
+  ;; The value of a key in an NCCL configuration file, whose lines may end like those of DOS.
+  (def- check-configuration! ((dir str)) -> bool (!ffi !fs)
+    (let ((path (cat dir "/w3d_nccl.conf")) (value (k/dirty 32 165)))
+      (write-file path "# comment\nNCCL_SHM_DISABLE=0x1\r\n")
+      (k/chk! "key found" (rt/rt_llama3_conf_value (k/cstr path) (k/cstr "NCCL_SHM_DISABLE") value 32))
+      (x/want! ((text value) "0x1"))
+      (sys-unlink path)
+      t))
+
+  ;; Graphs are unsupported here, but the other ranks learn how many were wanted. A request that is malformed must not decide
+  ;; about the distributed graph mode, which reads its variable once.
+  (def- check-refused-init! ((st int)) -> bool !ffi
+    (forget-message!)
+    (llama-fails! st "LLAMA3_INIT" (init-words "scaled" "2" "1" "fixture") "ERR_UNSUPPORTED" "")
+    (x/want! ((c/get st "RtState.llama3_model") 0))
+    (voted-against!)
+    (message-is? "meta3" (agree-meta3 0 1))
+    (let ((exchange (c/get (g/exchange) "RtFxState.enabled")))
+      (k/fill-byte! (g/graphs) 0 (c/size "RtDistGraphState"))
+      (c/hooks! (g/graphs) "RtDistGraphState" "cuEventRecordWithFlags" on-record-flags)
+      (c/put! (g/exchange) "RtFxState.enabled" -1)
+      (env! "ALIEN_ML_DIST_FAST_EXCHANGE" "1")
+      (env! "ALIEN_ML_DIST_REJECT_TOGETHER" "0")
+      (env! "ALIEN_ML_DIST_GRAPH" "0")
+      (llama-fails! st "LLAMA3_INIT" (init-words "badshape" "0" "1" "fixture") "ERR_INVALID_ARG" "")
+      (x/want! ((c/get st "RtState.llama3_model") 0) ((c/get (g/graphs) "RtDistGraphState.tried") 0)
+               ((c/get (g/graphs) "RtDistGraphState.env") 0) ((c/get (g/exchange) "RtFxState.enabled") -1))
+      (env! "ALIEN_ML_DIST_GRAPH" "1")
+      (x/want! ((rt/rt_dist_graph_req st (g/groups)) 1) ((c/get (g/graphs) "RtDistGraphState.tried") 1)
+               ((c/get (g/graphs) "RtDistGraphState.env") 1))
+      (env! "ALIEN_ML_DIST_REJECT_TOGETHER" nil)
+      (env! "ALIEN_ML_DIST_GRAPH" nil)
+      (env! "ALIEN_ML_DIST_FAST_EXCHANGE" "0")
+      (c/put! (g/exchange) "RtFxState.enabled" exchange)
+      (k/fill-byte! (g/graphs) 0 (c/size "RtDistGraphState"))
+      t))
+
+  ;; ---- Checkpoint ----
+
+  ;; Bytes of a matrix of n by k in a checkpoint. An embedding is not padded.
+  (def- stored ((n int) (k int) (embedding i64)) -> int !ffi
+    (let ((ml (k/dirty (c/size "RtL3tpMatLayout") 165)))
+      (k/chk! "matrix layout" (not (= (matrix-layout n k embedding ml) 0)))
+      (+ (c/get ml "RtL3tpMatLayout.raw_bytes") (* 4 (c/get ml "RtL3tpMatLayout.scales")))))
+  ;; A checkpoint for rank 1 has the header that the weight table expects, and then the embedding, two norms and 7 matrices
+  ;; for each layer, the last norm and the head, here all zero.
+  (def- check-checkpoint! ((st int) (dir str)) -> bool (!ffi !fs)
+    (let* ((shape (c/new "RtLlama3Model" "shape.layers" 4 "shape.dim" 1024 "shape.heads" 16 "shape.kv" 4 "shape.dh" 64
+                         "shape.ffn" 2816 "shape.vocab" 1024 "world" 4 "rank" 1 "batch" 2 "capacity" 64 "blocks" 4))
+           (lo (k/dirty (c/size "RtL3tpLayout") 165)) (table (k/dirty (c/size "RtW8dL3WtTbl") 165))
+           (model (whole shape "RtLlama3Model")))
+      (x/want! ((shard-dims model (c/enum "L3_MODEL_LAYOUT") lo) 1))
+      (k/chk! "weight table" (>= (weight-table model (part lo "RtL3tpLayout.shard") table) 0))
+      (let* ((vocab (c/get lo "RtL3tpLayout.shard.local_vocab")) (name (k/dirty 560 165))
+             (layer (+ 4096 (sum (k/listing (lambda ((i i64)) -> any
+                                              (stored (c/get table "RtW8dL3WtTbl.n" i) (c/get table "RtW8dL3WtTbl.k" i) 0))
+                                              7))))
+             (size (+ (stored vocab 1024 1) (* 4 layer) 2048 (stored vocab 1024 0))) (prefix (cat dir "/w3d_ckpt")))
+        (k/chk! "path of the shard" (> (fmt-path 2 prefix 1 name) 0))
+        (let ((file (text name)))
+          (write-file file (cat (ffi-read-str (c/at table "RtW8dL3WtTbl.expect_hdr") 40)
+                                (ffi-read-str (k/zbuf (small size)) size)))
+          (let ((m (init! st prefix)))
+            (sys-unlink file)
+            (model-is? m "fixture" 0)
+            (close! st))))))
+  (def- sum ((xs (list int))) -> int (if (null xs) 0 (+ (car xs) (sum (cdr xs)))))
+
+  ;; Without fusing, no matrix is fused. A list of splits must be well formed.
+  (def- check-options! ((st int)) -> bool !ffi
+    (env! "ALIEN_ML_LLAMA3_FUSE" "0")
+    (env! "ALIEN_ML_LLAMA3_ONESHOT_BYTES" "524288")
+    (env! "ALIEN_ML_LLAMA3_L3_SPLITS" "bad")
+    (llama-fails! st "LLAMA3_INIT" (init-words "scaled" "2" "0" "fixture") "ERR_INVALID_ARG" "L3_SPLITS")
+    (env! "ALIEN_ML_LLAMA3_L3_SPLITS" nil)
+    (let ((m (init! st "fixture"))) (model-is? m "fuse_qkv" 0 "fuse_gu" 0))
+    (close! st)
+    (env! "ALIEN_ML_LLAMA3_FUSE" nil)
+    (env! "ALIEN_ML_LLAMA3_ONESHOT_BYTES" nil))
+
+  ;; ---- All ----
+
+  ;; The whole session, with files in dir. At its end the runtime has given back every event and graph, and all memory but its
+  ;; pool.
+  (def check-session! ((dir str)) -> bool (!ffi !fs)
+    (env! "ALIEN_ML_DIST_FAST_EXCHANGE" "0")
+    (k/scope
+      (let* ((st (new-session)) (m (check-init! st)))
+        (check-concat! st)
+        (attach-cache! m)
+        (check-run! st m)
+        (check-graphs! st m)
+        (check-hf-weights! st m dir)
+        (check-oneshot! st m)
+        (check-configuration! dir)
+        (close! st)
+        (check-refused-init! st)
+        (check-checkpoint! st dir)
+        (check-options! st)
+        (call-c-fn (c-fn (c-ptr) -> void) (c/get st "RtState.cu.sampling_teardown") st)
+        (k/times (i 0 (small (c/get st "RtState.cu_pool_len")))
+          (on-free (c/get (c/at st "RtState.cu_pool" i) "CudaPoolEntry.dev_ptr")))
+        (k/take-back! (rt/rt_st_side_take st))
+        (x/want! ((ref counts) 0) ((ref memory) 0))))
+    (env! "ALIEN_ML_DIST_FAST_EXCHANGE" nil)))

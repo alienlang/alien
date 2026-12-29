@@ -1,0 +1,194 @@
+;;; The 12 MLA verbs of ext/ml/rt_cuda_mla_fp8.h on the fake CUDA session: which kernels each one launches, with which grid and
+;;; parameters, what it copies or reduces, what it keeps alive for a graph, and what it refuses.
+
+(module cuda_leaves.w19_pure_drivers.bd15_mla
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.bd15_session)
+  (export check-mla!)
+
+  ;; Number of a kernel of the module.
+  (defmacro kernel (name) `(mla-kernel (c/enum ,(cat "RT_MX_FN_" name))))
+  ;; Bits of 0.125 divided by the natural logarithm of 2, the scale that attention kernels get.
+  (def- scale-bits () -> i64 (x/bits32 (f64* 0.125 1.4426950408889634)))
+
+  ;; Verbs that are not MLA ones, unknown ones, and those that launch nothing.
+  (def- check-verbs! ((st int)) -> bool !ffi
+    (ignores! st "OTHER")
+    (refuses! st "MLA_BOGUS" nil "ERR_PARSE" "unknown MLA_ verb")
+    (accepts! st "MLA_PREPARE" nil "")
+    (refuses! st "MLA_PREPARE" '(1) "ERR_PARSE" "takes no arguments")
+    (accepts! st "MLA_TILED_COUNT" nil "0")
+    (c/put! st "RtState.is_cuda" 0)
+    (refuses! st "MLA_PREPARE" nil "ERR_UNSUPPORTED" "")
+    (c/put! st "RtState.is_cuda" 1))
+
+  ;; Three tokens of rank 16 with 32 positions, written to an FP8 cache of 48 slots. A graph holds all nine tensors. Epsilon must
+  ;; be between 0 and 1.
+  (def- check-cache-write! ((st int)) -> bool !ffi
+    (let* ((h (tensors! st 50 ("DT_BF16" 1776 "500000") ("DT_BF16" 16 "510000") ("DT_BF16" 512 "520000") ("DT_F32" 1024 "530000")
+                              ("DT_F32" 1024 "540000") ("DT_I32" 3 "550000") ("DT_I32" 3 "560000") ("DT_BF16" 48 "570000")
+                              ("DT_U8" 30912 "580000")))
+           (args (lambda ((eps str)) -> (list any) (append h (list 3 16 32 eps)))))
+      (capture! st 1)
+      (runs! st "MLA_FP8_KV_WRITE" (args "1e-5")
+        (list (launch (kernel "PREP8") '(3 1 1 256 1 1) 0
+                      (append (devs "500000" "510000" "520000" "530000" "540000" "550000" "560000" "570000" "580000")
+                              (list 16 32 48 (x/bits32 0.00001))))))
+      (captured! st h)
+      (capture! st 0)
+      (refuses! st "MLA_FP8_KV_WRITE" (args "1.0") "ERR_INVALID_ARG" "bad args")
+      (refuses! st "MLA_FP8_KV_WRITE" (args "0.0") "ERR_INVALID_ARG" "")))
+
+  ;; ---- Decode attention ----
+
+  ;; Tensors of 3 tokens with up to 32 heads: queries, two rotary tables, an FP8 cache of 48 slots, the block table of 2 sequences
+  ;; with 5 blocks each, lengths, positions, partial results and their weights, the output, and a BF16 cache of 20 slots.
+  (def- decode-tensors ((st int)) -> (list int) !ffi
+    (tensors! st 59 ("DT_BF16" 49152 "2000000") ("DT_BF16" 18432 "2100000") ("DT_F32" 2048 "2200000") ("DT_F32" 2048 "2300000")
+                    ("DT_U8" 30912 "2400000") ("DT_I32" 10 "2500000") ("DT_I32" 3 "2600000") ("DT_I32" 3 "2700000")
+                    ("DT_F32" 196608 "2800000") ("DT_F32" 768 "2900000") ("DT_BF16" 49152 "2a00000") ("DT_BF16" 11520 "2b00000")))
+  ;; The arguments of a decode with that many heads, positions in a part, parts and scale. parts says whether the tensors for
+  ;; partial results are given, and fp8 selects the cache.
+  (def- decode ((h (list int)) (fp8 bool) (parts bool) (heads i64) (chunk i64) (split i64) (scale str)) -> (list any)
+    (append (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth (if fp8 4 11) h) (nth 5 h) (nth 6 h) (nth 7 h))
+            (if parts (list (nth 8 h) (nth 9 h)) '(0 0)) (list (nth 10 h) 3 heads 5 2 64 chunk split scale)))
+  ;; The launch of an attention kernel for them: gx parts and gz groups of heads.
+  (def- attention ((f int) (gx i64) (gz i64) (shared int) (fp8 bool) (parts bool) (heads i64) (chunk i64)) -> (list int) !ffi
+    (launch f (list gx 3 gz 256 1 1) shared
+            (append (devs "2000000" "2100000" "2200000" "2300000") (if fp8 (devs "2400000") (devs "2b00000"))
+                    (devs "2500000" "2600000" "2700000") (if parts (devs "2800000" "2900000") '(0 0)) (devs "2a00000")
+                    (list heads 5 2 (if fp8 48 20) 64 chunk (scale-bits) (if fp8 1 0)))))
+  ;; The launch that adds up the parts.
+  (def- combined ((split i64)) -> (list int) !ffi
+    (launch (combine) '(3 32 1 128 1 1) 0 (append (devs "2800000" "2900000" "2a00000") (list 32 split))))
+
+  ;; With tensor cores, on both kinds of cache. Two or more parts take a second launch. The scale must be positive.
+  (def- check-decode! ((st int) (h (list int))) -> bool !ffi
+    (let* ((mx (c/get st "RtState.mx_state")) (tc (kernel "TC_ATTN")) (shared (c/enum "RT_MX_TC_SMEM"))
+           (fp8 "MLA_FP8_ATTN_DECODE") (bf16 "MLA_ATTN_DECODE_TC") (before (c/get st "RtState.cuda_launches")))
+      (runs! st fp8 (decode h t t 32 128 4 "0.125") (list (attention tc 4 2 shared t t 32 128) (combined 4)))
+      (runs! st fp8 (decode h t nil 32 96 1 "0.125") (list (attention tc 1 2 shared t nil 32 96)))
+      (c/put! mx "RtMlaState.tc_ok" 0)
+      (refuses! st fp8 (decode h t t 32 128 4 "0.125") "ERR_UNSUPPORTED" "")
+      (refuses! st bf16 (decode h nil t 32 128 4 "0.125") "ERR_UNSUPPORTED" "")
+      (c/put! mx "RtMlaState.tc_ok" 1)
+      (runs! st bf16 (decode h nil t 32 128 4 "0.125") (list (attention tc 4 2 shared nil t 32 128) (combined 4)))
+      (runs! st bf16 (decode h nil nil 32 96 1 "0.125") (list (attention tc 1 2 shared nil nil 32 96)))
+      (x/want! ((c/get st "RtState.cuda_launches") (+ before 6)))
+      (runs! st fp8 (decode h t t 32 128 2 "0.125") (list (attention tc 2 2 shared t t 32 128) (combined 2)))
+      (x/want! ((c/get st "RtState.cuda_launches") (+ before 8)))
+      (refuses! st fp8 (decode h t t 32 128 4 "0.0") "ERR_INVALID_ARG" "")
+      (refuses! st fp8 (decode h t t 32 128 4 "-0.125") "ERR_INVALID_ARG" "")))
+
+  ;; Without tensor cores. One kernel handles up to 8 heads and the other one 16 at a time, 9 heads included.
+  (def- check-decode-simt! ((st int) (h (list int))) -> bool !ffi
+    (let ((verb "MLA_FP8_ATTN_DECODE_SIMT") (k16 (kernel "ATTN16")))
+      (runs! st verb (decode h t t 32 128 4 "0.125") (list (attention k16 4 2 0 t t 32 128) (combined 4)))
+      (runs! st verb (decode h t nil 8 96 1 "0.125") (list (attention (kernel "ATTN8") 1 1 0 t nil 8 96)))
+      (runs! st verb (decode h t nil 9 96 1 "0.125") (list (attention k16 1 1 0 t nil 9 96)))
+      (runs! st verb (decode h t nil 32 96 1 "0.125") (list (attention k16 1 2 0 t nil 32 96)))))
+
+  ;; Four entries gathered from each kind of cache.
+  (def- check-gather! ((st int) (h (list int))) -> bool !ffi
+    (let* ((out (tensors! st 71 ("DT_BF16" 2048 "2c00000") ("DT_BF16" 256 "2d00000")))
+           (args (lambda ((cache int) (fp8 i64)) -> (list any) (append (list cache fp8 (nth 5 h) 5 4) out)))
+           (want (lambda ((cache int) (fp8 i64) (slots i64)) -> (list any)
+                         (list (launch (kernel "GATHER") '(4 1 1 64 1 1) 0
+                                       (append (list cache fp8) (devs "2500000") (list 5 slots) (devs "2c00000" "2d00000")))))))
+      (runs! st "MLA_KV_GATHER" (args (nth 4 h) 1) (want (dev "2400000") 1 48))
+      (runs! st "MLA_KV_GATHER" (args (nth 11 h) 0) (want (dev "2b00000") 0 20))))
+
+  ;; Prefill attention of 4 queries and 8 keys with 2 heads.
+  (def- check-prefill! ((st int)) -> bool !ffi
+    (runs! st "MLA_PREFILL_ATTN"
+      (append (tensors! st 73 ("DT_BF16" 1536 "3000000") ("DT_BF16" 2048 "3100000") ("DT_BF16" 2048 "3200000")
+                        ("DT_BF16" 512 "3300000")
+                          ("DT_F32" 512 "3400000") ("DT_F32" 512 "3500000") ("DT_BF16" 1024 "3600000")) '(4 2 8 3 16 "0.125"))
+      (list (launch (kernel "PF_ATTN") '(1 2 1 128 1 1) 0
+                    (append (devs "3000000" "3100000" "3200000" "3300000" "3400000" "3500000" "3600000")
+                            (list 4 2 8 3 16 (scale-bits)))))))
+
+  ;; ---- Mixture of experts ----
+
+  ;; Three tokens that go to 2 of 8 experts each. The way up groups the 6 routes and then multiplies, with 64 channels inside and
+  ;; 128 outside. The way down multiplies, here the other way round, and adds up what each token gets.
+  (def- check-experts! ((st int)) -> bool !ffi
+    (runs! st "MLA_MOE_GU_MMA"
+      (append (tensors! st 80 ("DT_BF16" 384 "4000000") ("DT_U32" 16384 "4100000") ("DT_F32" 1024 "4200000")
+                        ("DT_I32" 6 "4300000")
+                          ("DT_I32" 9 "4400000") ("DT_I32" 6 "4500000") ("DT_BF16" 384 "4600000")) '(3 64 128 8 2))
+      (list (launch (kernel "MOE_GROUP") '(1 1 1 512 1 1) 0 (append (devs "4300000" "4400000" "4500000") '(6 8)))
+            (launch (kernel "MOE_GU") '(2 8 1 128 1 1) 0
+                    (append (devs "4000000" "4100000" "4200000" "4400000" "4500000" "4600000") '(3 64 128 8 2)))))
+    (let ((verb "MLA_MOE_DN_MMA") (mx (c/get st "RtState.mx_state"))
+          (args (append (tensors! st 87 ("DT_BF16" 768 "4700000") ("DT_U32" 8192 "4800000") ("DT_F32" 512 "4900000")
+                                  ("DT_I32" 6 "4a00000")
+                                    ("DT_F32" 6 "4b00000") ("DT_I32" 9 "4c00000") ("DT_I32" 6 "4d00000") ("DT_F32" 384 "4e00000")
+                                    ("DT_BF16" 192 "4f00000")) '(3 64 128 8 2))))
+      (runs! st verb args
+        (list (launch (kernel "MOE_DN") '(1 8 1 128 1 1) 0
+                      (append (devs "4700000" "4800000" "4900000" "4b00000" "4c00000" "4d00000" "4e00000") '(3 64 128 8 2)))
+              (launch (kernel "MOE_REDUCE") '(1 3 1 256 1 1) 0 (append (devs "4e00000" "4f00000") '(3 64 2)))))
+      ;; The second launch fails, and then there is no module.
+      (set! launches 0 fail-at 1)
+      (refuses! st verb args "ERR_CUDA" "")
+      (set! fail-at (never))
+      (x/want! ((ref launches) 1))
+      (c/put! mx "RtMlaState.mod" 0)
+      (refuses! st verb args "ERR_NO_CUDA" "")
+      (c/put! mx "RtMlaState.mod" (dev "3333"))
+      t))
+
+  ;; ---- Reductions and copies ----
+
+  ;; A reduction in tiles needs a capture. Each tile has its own sequence number, 4096 for each one of the request, and the last
+  ;; tile may be short. BF16 elements have 2 bytes and floats 4. The number of the request must be from 0 to 2^40.
+  (def- check-reductions! ((st int)) -> bool !ffi
+    (let* ((h (tensors! st 96 ("DT_BF16" 104 "960000") ("DT_BF16" 104 "970000") ("DT_F32" 40 "980000") ("DT_F32" 40 "990000")))
+           (verb "MLA_AR_TILED") (pair (list (nth 0 h) (nth 1 h)))
+           (args (lambda ((seq any)) -> (list any) (append (list 3 seq) pair '(104 64)))))
+      (refuses! st verb (args 5) "ERR_CAPTURE" "")
+      (capture! st 1)
+      (reductions)
+      (accepts! st verb (args 5) "")
+      (captured! st pair)
+      (x/want! ((reductions) (list (list 3 20480 (dev "960000") (dev "970000") 64 (c/enum "DT_BF16"))
+                                   (list 3 20481 (dev "960080") (dev "970080") 40 (c/enum "DT_BF16")))))
+      (accepts! st verb (list 1 2 (nth 2 h) (nth 3 h) 40 32) "")
+      (x/want! ((reductions) (list (list 1 8192 (dev "980000") (dev "990000") 32 (c/enum "DT_F32"))
+                                   (list 1 8193 (dev "980080") (dev "990080") 8 (c/enum "DT_F32")))))
+      (refuses! st verb (args -1) "ERR_INVALID_ARG" "expects pg seq")
+      (refuses! st verb (args 1099511627777) "ERR_INVALID_ARG" "expects pg seq")
+      (capture! st 0)
+      (accepts! st "MLA_TILED_COUNT" nil "4")))
+
+  ;; A copy of 6 numbers from element 2 to element 4, an empty one, a failed one, and one without the driver function.
+  (def- check-copies! ((st int)) -> bool !ffi
+    (let* ((h (tensors! st 100 ("DT_I32" 16 "a00000") ("DT_I32" 16 "a10000"))) (verb "MLA_COPY_I32")
+           (args (lambda ((n i64)) -> (list any) (list (nth 0 h) 2 (nth 1 h) 4 n))))
+      (set! moves 0)
+      (accepts! st verb (args 6) "")
+      (x/want! ((ref moves) 1) ((ref move-from) (dev "a00008")) ((ref move-to) (dev "a10010")) ((ref move-bytes) 24))
+      (accepts! st verb (args 0) "")
+      (x/want! ((ref moves) 1))
+      (set! move-fails 1)
+      (refuses! st verb (args 4) "ERR_CUDA" "")
+      (set! move-fails 0)
+      (c/put! st "RtState.cu.cuMemcpyDtoDAsync_v2" 0)
+      (refuses! st verb (args 4) "ERR_UNSUPPORTED" "")))
+
+  ;; Every check of this file.
+  (def check-mla! ((st int)) -> bool !ffi
+    (check-verbs! st)
+    (check-cache-write! st)
+    (let ((h (decode-tensors st)))
+      (check-decode! st h)
+      (check-decode-simt! st h)
+      (check-gather! st h))
+    (check-prefill! st)
+    (check-experts! st)
+    (check-reductions! st)
+    (check-copies! st)))

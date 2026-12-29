@@ -4,7 +4,7 @@
 ;;;
 ;;;   dw_host_whitebox_test.aln LEAF_O         strict C11, ASan + UBSan and TSan builds with $CC (default cc) and $ALIEN
 ;;;   dw_host_whitebox_test.aln --harness DIR [TARGET]
-;;;                                            only writes DIR/dw_whitebox_table.c and DIR/dw_whitebox_cabi.o, for
+;;;                                            only writes DIR/dw_whitebox_cabi.o, for
 ;;;                                            m18_c9d_dw_arena_guards_fs_test.aln (default: this host's target)
 ;;;
 ;;; Run from the repository root (make -C ext/ml/dw_gpu host-test does).
@@ -16,7 +16,7 @@
 (def- chk! ((msg str) (ok bool)) -> bool (if ok t (error (cat "dw_host_whitebox_test: " msg))))
 
 ;; C translation unit that hands the headers' static inline functions to Alien by index, in the order of
-;; w29_pure_drivers/dw_guard_calls.aln. It also holds main, unless a program with its own main defines DW_TABLE_ONLY.
+;; w29_pure_drivers/dw_guard_calls.aln, and holds main.
 (def- table-src () -> str
   (string-join
     (list "#include \"dw_guards.h\"" "typedef void (*dw_fn)(void);"
@@ -36,21 +36,20 @@
           "        (dw_fn)dw_validate_scale_f32,"
           "        (dw_fn)dw_validate_config};"
           "    return fns[i];" "}"
-          "#ifndef DW_TABLE_ONLY" "int main(void) { return dw_host_whitebox_main(); }" "#endif" "")
+          "int main(void) { return dw_host_whitebox_main(); }" "")
     "\n"))
 
-;; Writes the C table and the host program compiled for target into dir and returns both link inputs. The drain model calls
-;; Alien from plain pthreads, which on x86-64 Linux needs r15 as the thread context register instead of %gs.
-(def- harness! ((dir str) (target str)) -> (list str) (!fs !exec !try)
-  (let* ((tab (sh/path-join dir "dw_whitebox_table.c")) (obj (sh/path-join dir "dw_whitebox_cabi.o"))
-         (_w (write-file tab (table-src)))
+;; Compiles the host program for target into dir. The drain model calls Alien from plain pthreads, which on x86-64 Linux needs
+;; r15 as the thread context register instead of %gs.
+(def- harness! ((dir str) (target str)) -> str (!fs-ro !exec !try)
+  (let* ((obj (sh/path-join dir "dw_whitebox_cabi.o"))
          (r (sh/exec-cmd (append (list (or (ch/find-tool "ALIEN" "build/alien" "alien") "build/alien") "--target" target "--lib")
                                  (append (if (equal target "x86-64-linux") (list "--lib-tc=r15") nil)
                                          (list "-O2" "--lib-dir" "lib" "--file" "tests/ml/ffi/cuda_leaves/dw_host_whitebox_cabi.aln"
                                                "--out-obj" obj)))
                          "")))
     (chk! (cat "build dw_whitebox_cabi.o: " (at r 1) (at r 2)) (fx= (at r 0) 0))
-    (list tab obj)))
+    obj))
 
 ;; True when cc links a program with flag.
 (def- links? ((cc (list str)) (dir str) (flag str)) -> bool (!fs !exec)
@@ -91,7 +90,9 @@
 (def- host-test! ((leaf-o str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "dw_whitebox"
     (lambda (dir)
-      (let ((cc (compiler)) (inputs (append (harness! dir (ch/host-target)) (list leaf-o))))
+      (let* ((cc (compiler)) (table (sh/path-join dir "dw_whitebox_table.c"))
+             (inputs (list table (harness! dir (ch/host-target)) leaf-o)))
+        (write-file table (table-src))
         (run! cc dir inputs nil)
         (sanitize! cc dir inputs "ASan+UBSan" (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
         (sanitize! cc dir inputs "TSan" (list "-fsanitize=thread"))

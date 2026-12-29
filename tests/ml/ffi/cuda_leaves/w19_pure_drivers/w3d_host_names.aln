@@ -1,0 +1,39 @@
+;;; What the W3D host drivers use of the runtime: structs, constants, functions, static variables, and the function whose callers
+;;; get the same one compiled with its PTX.
+
+(module cuda_leaves.w19_pure_drivers.w3d_host_names
+  (export structs constants functions data calls)
+
+  ;; Structs that the drivers read or write by member name.
+  (def structs () -> (list str)
+    '("RtState" "CudaPoolEntry" "DistPreflight" "RtCudaGraph" "RtCudaSamplingCtx" "RtDistGraphState" "RtDistGroup" "RtEp8Exec"
+      "RtEp8MoePlan" "RtEp8PlanCfg" "RtEp8SlotDesc" "RtEp8Stage" "RtEp8StageReq" "RtEp8StepOp" "RtEp8tPlan" "RtEp8tState"
+      "RtFxState" "RtL3tpConcatPlan" "RtL3tpHfPlan" "RtL3tpLayout" "RtL3tpMatLayout" "RtL3tpPlanOut" "RtL3tpShapeDesc"
+      "RtL3tpSplitItem" "RtLlama3Call" "RtLlama3Layer" "RtLlama3Matrix" "RtLlama3Model" "RtNcclApi" "RtNcclP2pApi"
+      "RtPagedAttnState" "RtSkGraphBuf" "RtSkKmKey" "RtSkKmajor" "RtSkPlan" "RtSkPlanKey" "RtSkPrefillReq" "RtSkRecipe"
+      "RtSkStreamBuf" "RtSkinnyCtx" "RtSlot" "RtStFile" "RtStShard" "RtStState" "RtStTensor" "RtW8dL3WtTbl"
+      "struct RtCublasLt"))
+
+  ;; Enumerators and integer macros.
+  (def constants () -> (list str)
+    '("CUDA_R_16BF" "CUDA_R_32F" "DT_BF16" "DT_F32" "DT_I32" "L3_ATTN" "L3_MODEL_LAYOUT" "L3_MODE_EAGER" "L3_MODE_STEP" "L3_Q"
+      "RT_CUDA_ERROR_NOT_READY" "RT_CUDA_ERROR_OUT_OF_MEMORY" "RT_MAX_SLOTS" "RT_PA_NVAR" "SK_FLUSH_BYTES" "SK_LT_CANDIDATES"
+      "SK_PLAN_DEFER" "SK_PLAN_KMAJOR" "SK_PLAN_KM_COL" "SK_PLAN_KM_ROW" "SK_PLAN_LT_COL" "SK_SPARES" "XF_FN_NORM_FWD"
+      "XF_FN_ROPE"
+      "XF_FN_SWIGLU_FWD" "ncclBfloat16" "ncclFloat16" "ncclFloat64" "ncclInt64" "ncclInt8" "ncclUint64" "ncclUint8"))
+
+  ;; Functions of the runtime.
+  (def functions () -> (list str)
+    '("rt_alloc_slot" "rt_dist_graph_req" "rt_ep8t_do_cleanup" "rt_ep8t_fwd_route_and_plan" "rt_ep8t_run_ops" "rt_ep8t_simple_k"
+      "rt_free_slot_idx" "rt_handle_slot" "rt_llama3_agree" "rt_llama3_capture_local" "rt_llama3_concat" "rt_llama3_conf_value"
+      "rt_llama3_free_matrix" "rt_llama3_hf_matrix" "rt_llama3_hf_norm" "rt_llama3_mode_name" "rt_llama3_norm"
+      "rt_llama3_try_dispatch" "rt_llama3_warmup" "rt_llama3_wmat" "rt_lt_monotonic_ns" "rt_make_handle" "rt_sk_cgraph_validate"
+      "rt_sk_km_sweep" "rt_sk_prefill" "rt_sk_scratch" "rt_sk_set_static_weights" "rt_sk_teardown" "rt_sk_tune" "rt_st_side_take"
+      "rt_st_state" "rt_streams_capture_count"))
+
+  ;; Variables and one function whose addresses w3d_globals.aln gives, in its order.
+  (def data () -> (list str)
+    '("g_nccl" "g_nccl_p2p" "g_dist_groups" "g_dg" "g_fx" "g_ep8t" "rt_cuda_sampling_teardown"))
+
+  ;; The runtime is built without PTX, but the tests need the module of the Llama-3 kernels.
+  (def calls () -> (list str) '("rt_llama3_kernels_init=w3d_rt_llama3_kernels_init")))

@@ -3,7 +3,8 @@
 ;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/w31_pure_drivers/c_unit.aln MODE ...
 ;;;
 ;;;   object <object> <prefix> <names> COMMAND       compiles, and gives each static NAME a second name <prefix>NAME that other
-;;;                                                  objects of the same program or library can link to
+;;;                                                  objects of the same program or library can link to. NAME=OTHER
+;;;                                                  makes every call of NAME one of OTHER, a function of another object
 ;;;   facts <image> <type> <rows> <output> COMMAND   checks the rows and writes the numbers that they ask for
 ;;;
 ;;; Names are separated by commas. COMMAND is <compiler>... -- <option>... <C file>; for headers alone, the options have an
@@ -21,11 +22,62 @@
 (import c_macros :as m)
 (import c_types :as c)
 
+;; Whether a has one of the suffixes xs.
+(def- has-suffix? ((a str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (s/ends-with a (car xs)) (has-suffix? a (cdr xs)))))
+
+;; Whether a is a C or object input rather than an option's value.
+(def- input? ((a str) (typed bool)) -> bool
+  (or typed (equal a "-") (equal a "/dev/null")
+      (has-suffix? a '(".c" ".i" ".h" ".cc" ".cpp" ".cxx" ".C" ".ii" ".m" ".mm" ".s" ".S" ".o" ".a" ".so" ".dylib"))))
+
+;; Whether option a takes the next argument as its value.
+(def- paired-flag? ((a str)) -> bool
+  (or (and (s/starts-with a "-X") (not (s/contains a "=")))
+      (not (null (member a '("-arch" "-target" "-isysroot" "--sysroot" "-I" "-isystem" "-iquote" "-idirafter" "-iprefix"
+                             "-iwithprefix" "-iwithprefixbefore" "-iwithsysroot" "-iframework" "-imultiarch" "-imultilib"
+                             "-B" "-D" "-F" "-G" "-L" "-T" "-U" "-b" "-z" "-MF" "-MJ" "-MQ" "-MT" "-mllvm" "-mmlir"
+                             "-meabi" "-mthread-model" "--param" "-aux-info" "-dumpbase" "-dumpdir" "-working-directory"))))))
+
+;; Single walk over argv: paired options consume their value first so values named "-o", "-c" or "-S" are preserved.
+;; Always drops -c, -S and -o (each step sets its own mode and output); when drop-inputs is t, also drops C/object inputs.
+(def- walk-args ((argv (list str)) (drop-inputs bool) (typed bool)) -> (list str)
+  (cond
+    ((null argv) nil)
+    ((not (null (member (car argv) '("-include" "-imacros" "-include-pch"))))
+     (let ((rest (walk-args (if (cdr argv) (cddr argv) nil) drop-inputs typed)))
+       (cond
+         (drop-inputs rest)
+         ((cdr argv) (cons (car argv) (cons (cadr argv) rest)))
+         (t (cons (car argv) rest)))))
+    ((equal (car argv) "-x")
+     (let ((rest (if (cdr argv) (walk-args (cddr argv) drop-inputs (not (equal (cadr argv) "none"))) nil)))
+       (cond
+         (drop-inputs rest)
+         ((cdr argv) (cons (car argv) (cons (cadr argv) rest)))
+         (t (cons (car argv) rest)))))
+    ((and (s/starts-with (car argv) "-x") (not (s/starts-with (car argv) "-xray")))
+     (let ((rest (walk-args (cdr argv) drop-inputs (not (equal (car argv) "-xnone")))))
+       (if drop-inputs rest (cons (car argv) rest))))
+    ((and (cdr argv) (paired-flag? (car argv)))
+     (cons (car argv) (cons (cadr argv) (walk-args (cddr argv) drop-inputs typed))))
+    ((equal (car argv) "-o") (walk-args (if (cdr argv) (cddr argv) nil) drop-inputs typed))
+    ((or (equal (car argv) "-c") (equal (car argv) "-S")
+         (and (s/starts-with (car argv) "-o") (not (s/starts-with (car argv) "-object-file-name"))))
+     (walk-args (cdr argv) drop-inputs typed))
+    ((or (not drop-inputs) (and (s/starts-with (car argv) "-") (not (equal (car argv) "-")))
+         (not (input? (car argv) typed)))
+     (cons (car argv) (walk-args (cdr argv) drop-inputs typed)))
+    (t (walk-args (cdr argv) drop-inputs typed))))
+
+;; Options and inputs without -c, -S or -o, which each step sets itself.
+(def- without-output ((argv (list str))) -> (list str) (walk-args argv nil nil))
+
 ;; A compiler and what it compiles.
 (struct Cmd (cc (list str)) (args (list str)))
 (def- command ((argv (list str)) (cc (list str))) -> Cmd
   (cond ((null argv) (error "c_unit: no -- after the compiler"))
-        ((equal (car argv) "--") (make-cmd (reverse cc) (cdr argv)))
+        ((equal (car argv) "--") (make-cmd (reverse cc) (without-output (cdr argv))))
         (t (command (cdr argv) (cons (car argv) cc)))))
 
 ;; Runs argv and returns its output, or raises with it.
@@ -40,37 +92,56 @@
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "cat >> \"$1\"" "sh" path) text)))
     (if (fx= (at r 0) 0) 0 (error (cat "c_unit: cannot append to " path ": " (at r 2))))))
 
-;; Those of the compiler options that still matter for LLVM IR: code generation, debug info and the target.
-(def- code-flags ((argv (list str))) -> (list str)
-  (cond ((null argv) nil)
-        ((not (null (member (car argv) (list "-arch" "-target" "-isysroot"))))
-         (cons (car argv) (cons (cadr argv) (code-flags (cddr argv)))))
-        ((or (s/starts-with (car argv) "-O") (s/starts-with (car argv) "-f") (s/starts-with (car argv) "-m")
-             (s/starts-with (car argv) "--target"))
-         (cons (car argv) (code-flags (cdr argv))))
-        (t (code-flags (cdr argv)))))
+;; Everything behind -- except inputs and -c, -S or -o.
+(def- code-flags ((argv (list str))) -> (list str) (walk-args argv t nil))
 
 ;; Text that f makes for every name.
 (def- each-name ((f (fn (str) str)) (names (list str))) -> str
   (if (null names) "" (cat (funcall f (car names)) (each-name f (cdr names)))))
 
-;; Clang drops static functions and changes how they are called when it optimizes, so the second names go into its unoptimized IR.
-(def- clang-object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> str !exec
-  (let ((ir (cat obj ".ll")) (all (cdr (ch/clang-emit-all-decls-flags (cmd-cc c) nil))))
+;; Those of names that are "NAME=OTHER" with on t, or the plain ones.
+(def- redirects ((names (list str)) (on bool)) -> (list str)
+  (cond ((null names) nil)
+        ((eq (s/contains (car names) "=") on) (cons (car names) (redirects (cdr names) on)))
+        (t (redirects (cdr names) on))))
+
+;; Assembles asm to obj after each of moves, "NAME=OTHER", has changed the target of all calls of NAME. One that nothing calls
+;; is an error, so a call that was inlined can't go unnoticed.
+(def- assemble! ((asm str) (obj str) (moves (list str)) (clang bool) (c Cmd)) -> str !exec
+  (if (null moves)
+    (must-run! "assemble"
+      (append (cmd-cc c) (code-flags (cmd-args c)) (if clang (list "-Wno-unused-command-line-argument") nil)
+              (list "-x" "assembler" "-c" asm "-o" obj)))
+    (let* ((names (s/split-str (car moves) "=")) (tmp (cat asm ".moved"))
+           (calls (lambda ((n str)) -> str (cat "^([[:space:]]+(call[lq]?|jmp[lq]?|bl?)[[:space:]]+_?)" n "$"))))
+      (must-run! (cat "find calls of " (car names)) (list "grep" "-Eqm1" (calls (car names)) asm))
+      (must-run! (cat "redirect " (car moves))
+        (list "/bin/sh" "-c" "sed -E \"$1\" \"$2\" > \"$3\" && mv \"$3\" \"$2\"" "sh"
+              (cat "s/" (calls (car names)) "/\\1" (cadr names) "/") asm tmp))
+      (assemble! asm obj (cdr moves) clang c))))
+
+;; Clang drops static functions and changes how they are called when it optimizes, so the second names go into its unoptimized
+;; IR. It also passes no value for a parameter that the function does not use, so code whose calls move to another one is not
+;; optimized.
+(def- clang-object! ((obj str) (pre str) (names (list str)) (moves (list str)) (c Cmd)) -> str (!fs !fs-ro !exec)
+  (let ((ir (cat obj ".ll")) (asm (cat obj ".s")) (all (cdr (ch/clang-emit-all-decls-flags (cmd-cc c) (code-flags (cmd-args c))))))
     (must-run! "compile" (append (cmd-cc c) (cmd-args c) all (common-flags)
                                  (list "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm" "-S" "-o" ir)))
     (append! ir (each-name (lambda ((n str)) -> str (cat "@" pre n " = hidden alias i8, ptr @" n "\n")) names))
-    (must-run! "optimize" (append (cmd-cc c) (code-flags (cmd-args c)) (list "-x" "ir" "-c" ir "-o" obj)))
+    (must-run! "optimize" (append (cmd-cc c) (code-flags (append (cmd-args c) (common-flags)))
+                                  (list "-Wno-unused-command-line-argument")
+                                  (if (null moves) (list "-x" "ir" "-c" ir "-o" obj) (list "-O0" "-x" "ir" "-S" ir "-o" asm))))
+    (if (null moves) nil (progn (assemble! asm obj moves t c) (sh/rm-rf asm)))
     ir))
 
 ;; GCC keeps static functions and data on request, with the calling convention of the C ABI. The assembler gives them second names.
-(def- gcc-object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> str !exec
+(def- gcc-object! ((obj str) (pre str) (names (list str)) (moves (list str)) (c Cmd)) -> str !exec
   (let ((asm (cat obj ".s")))
     (must-run! "compile" (append (cmd-cc c) (cmd-args c) (common-flags)
                                  (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-ipa-sra"
                                        "-fno-ipa-cp" "-fno-ipa-ra" "-fno-ipa-icf" "-S" "-o" asm)))
     (append! asm (each-name (lambda ((n str)) -> str (cat "\t.globl " pre n "\n\t.hidden " pre n "\n\t.set " pre n ", " n "\n")) names))
-    (must-run! "assemble" (append (cmd-cc c) (list "-c" asm "-o" obj)))
+    (assemble! asm obj moves nil c)
     asm))
 
 ;; What both compilers need for debug info that dwarf_reader.aln can read, and for unused functions to be dropped by the linker.
@@ -78,9 +149,10 @@
   (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-ffunction-sections" "-fdata-sections"))
 
 ;; Mode object.
-(def- object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> i64 (!fs !exec)
-  (let ((clang (s/contains (must-run! "compiler version" (append (cmd-cc c) (list "--version"))) "clang")))
-    (sh/rm-rf (if clang (clang-object! obj pre names c) (gcc-object! obj pre names c))))
+(def- object! ((obj str) (pre str) (names (list str)) (c Cmd)) -> i64 (!fs !fs-ro !exec)
+  (let ((clang (s/contains (must-run! "compiler version" (append (cmd-cc c) (list "--version"))) "clang"))
+        (statics (redirects names nil)) (moves (redirects names t)))
+    (sh/rm-rf (if clang (clang-object! obj pre statics moves c) (gcc-object! obj pre statics moves c))))
   0)
 
 ;; ---- Facts ----

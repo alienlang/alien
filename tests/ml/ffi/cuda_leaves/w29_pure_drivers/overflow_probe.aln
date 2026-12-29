@@ -1,0 +1,15 @@
+;;; Calls the header's tail-mask wrapper. The existing overflow fault must trap in that wrapper, not in this Alien caller.
+(extern-c mask-tail "c_dw_mask_valid_tail" ((words c-ptr) (rows u64)) -> void)
+(extern-c alloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+
+;; The clean control writes exactly the one valid tail bit from a poisoned word.
+(def main () -> i64 (!io !ffi)
+  (let ((words (alloc 4)))
+    (if (= words 0) (error "overflow probe allocation") nil)
+    (ffi-memset words 165 4)
+    (mask-tail words 1)
+    (if (fx= (ffi-read-u32 words 0) 1) nil (error "overflow probe clean tail"))
+    (release words))
+  (print "C9D_OVERFLOW_CONTROL_OK")
+  0)

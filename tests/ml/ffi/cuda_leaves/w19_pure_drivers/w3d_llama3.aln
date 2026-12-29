@@ -1,0 +1,201 @@
+;;; Tensor-parallel Llama-3 of ext/ml/rt_cuda_llama3_tp4.h: requests to a model that the test fills in itself, one kernel
+;;; launch, and the leaves that plan shapes, weights, runs and texts, on the structs of the runtime.
+
+(module cuda_leaves.w19_pure_drivers.w3d_llama3
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w51_pure_drivers.leaf_calls :only (leaves span signed))
+  (import cuda_leaves.w19_pure_drivers.cells)
+  (import cuda_leaves.w19_pure_drivers.w3d_host)
+  (import w50_c :as rt)
+  (export check-llama3!)
+
+  (leaves "l3tp_as_" (norm-plan b i i b) (shard-dims b i b) (concat-matrices b i b) (weight-mat-desc b b b i i b)
+          (hf-mat-prep b b b b)
+    (oneshot-fmt i i i i b i b) (run-prep b b i i b) (rope-params b b) (shape-select b b) (shape-fits b i) (init-plan b b b i b b)
+    (init-decide i i) (plan-l3 b b b) (fill-page-table b i i i))
+  (leaves "stm_as_" (dedup-streams b b i))
+
+  ;; ---- Requests ----
+
+  ;; Without a model. The rank group must exist, and no graph may be captured. That is refused even when the group number has more
+  ;; leading zeros than any buffer.
+  (def- check-without-model! ((st int)) -> bool !ffi
+    (let ((init (lambda ((group str)) -> (list str) (list "scaled" group "1" "64" "0" "fixture"))))
+      (x/want! ((k/cstr-at (rt/rt_llama3_mode_name st) 16) "none") ((car (llama st "OTHER_VERB" nil)) 0)
+               ((llama-ok! st "LLAMA3_AUX_SWAP" nil) "0 0"))
+      (llama-fails! st "LLAMA3_LOGITS" nil "ERR_INVALID_ARG" "")
+      (llama-fails! st "LLAMA3_INIT" (init "999") "ERR_INVALID_ARG" "Llama-3 rank group")
+      (c/put! st "RtState.cu.is_capturing" 1)
+      (llama-fails! st "LLAMA3_INIT" (init "0") "ERR_INVALID_ARG" "outer capture")
+      (llama-fails! st "LLAMA3_INIT" (init (zeros 1101)) "ERR_INVALID_ARG" "outer capture")
+      (c/put! st "RtState.cu.is_capturing" 0)
+      t))
+  (def- zeros ((n i64)) -> str (if (fx= n 0) "" (cat "0" (zeros (fx- n 1)))))
+
+  ;; A model of 2 layers with 8 query and 4 key heads, for rank 1 of 4, whose logits are in slot 5.
+  (def- new-model ((st int)) -> int !ffi
+    (c/fill! (c/at st "RtState.slots" 5) "RtSlot" "in_use" 1 "gen" 7 "is_cuda" 1 "dtype" (c/enum "DT_BF16") "numel" 8192
+             "dev_ptr" (dev "50000"))
+    (c/new "RtLlama3Model" "shape.layers" 2 "shape.dim" 512 "shape.heads" 8 "shape.kv" 4 "shape.dh" 64 "shape.ffn" 1024
+           "shape.vocab" 4096 "world" 4 "rank" 1 "batch" 2 "capacity" 128 "blocks" 8 "mode" (c/enum "L3_MODE_STEP")
+           "weight_bytes" 123456 "cache_bytes" 65432 "graph_count" 3 "gpu_ms" 12.5 "allreduce_ms" 3.0 "other_nccl_ms" 1.5
+           "logits_handle" (rt/rt_make_handle 5 7)))
+
+  ;; Logits exist only after a run. A profile is in microseconds, with the time that is no communication last. A model that
+  ;; lends its weights to a parked twin cannot be closed. Swapping changes which of both is active.
+  (def- check-model! ((st int) (m int)) -> bool !ffi
+    (c/put! st "RtState.llama3_model" m)
+    (x/want! ((k/cstr-at (rt/rt_llama3_mode_name st) 16) "step"))
+    (llama-fails! st "LLAMA3_LOGITS" nil "ERR_INVALID_ARG" "")
+    (c/put! m "RtLlama3Model.have_logits" 1)
+    (x/want! ((llama-ok! st "LLAMA3_LOGITS" nil) (str (c/get m "RtLlama3Model.logits_handle")))
+             ((llama-ok! st "LLAMA3_PROFILE" nil) "12500 3000 1500 8000"))
+    (k/chk! "sizes in the info" (fx>= (string-find (llama-ok! st "LLAMA3_INFO" nil) "123456 65432 3" 0) 0))
+    (c/put! st "RtState.llama3_aux" (c/new "RtLlama3Model" "shared" 1 "lender" m))
+    (llama-fails! st "LLAMA3_CLOSE" nil "ERR_INVALID_ARG" "parked share twin")
+    (c/put! st "RtState.llama3_aux" 0)
+    (x/want! ((llama-ok! st "LLAMA3_AUX_SWAP" nil) "0 1") ((c/get st "RtState.llama3_aux") m)
+             ((llama-ok! st "LLAMA3_AUX_SWAP" nil) "1 0") ((c/get st "RtState.llama3_model") m)))
+
+  ;; ---- Norm and warm-up ----
+
+  ;; cuLaunchKernel: the kernel, and the batch size, width, epsilon and type that it gets. Kernel 0x301 also adds, and 0x302 only
+  ;; normalizes, with the numbers in other places.
+  (def- on-launch ((f int) (gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_s int) (params int)
+                   (_extra int)) -> i64 !ffi (callback
+    (let ((param (lambda ((i i64)) -> i64 (ffi-read-u32 (ffi-read-u64 params (fx* 8 i)) 0))) (adds (= f (dev "301"))))
+      (k/hook-chk! "a norm kernel" (or adds (= f (dev "302"))))
+      (count! launches)
+      (set! kernel f batch (if adds gx (param 8)) width (param (if adds 6 9)) eps (param (if adds 7 10))
+            dtype (if adds 0 (param 11)))
+      0)))
+  ;; cuMemsetD16Async, which fails when cell set-status says so.
+  (def- on-set ((_p int) (_v i64) (_n int) (_s int)) -> i64 !ffi (callback (small (ref set-status))))
+
+  ;; A norm with a residual and an output for the sum.
+  (def- norm ((c int) (m int)) -> bool !ffi (rt/rt_llama3_norm c m (dev "1000") (dev "7000") (dev "9000") (dev "8000")))
+  ;; Word 0 of a norm plan has the bits of epsilon, by default 1e-5, then come the batch, the width and the type. The plan
+  ;; says whether the kernel that adds can run, which needs a residual and a fast model.
+  (def- check-norm! ((st int) (m int)) -> bool !ffi
+    (let ((plan (unset 4)) (model (whole m "RtLlama3Model")))
+      (c/hooks! st "RtState" "cu.cuLaunchKernel" on-launch)
+      (c/put! st "RtState.cu.cuMemsetD16Async" (ffi-callback on-set ((p u64) (v u32) (n u64) (s c-ptr)) -> i32))
+      (c/fill! st "RtState" "is_cuda" 1 "cu.loaded" 1)
+      (c/put-at! st "RtState.cu.xform_fn" (c/enum "XF_FN_NORM_FWD") (dev "302"))
+      (c/fill! m "RtLlama3Model" "kernels.add_rmsnorm" (dev "301") "fast_norm" 1 "rms_eps" 0.0 "normed" (dev "99000"))
+      (x/want! ((norm-plan model (dev "7000") (dev "8000") plan) 1))
+      (words? "norm plan" plan '(0 925353388 1 2 2 512 3 107))
+      (x/want! ((norm-plan model 0 (dev "8000") plan) 0))
+      (set! launches 0 set-status 0)
+      (call-ok! "norm that adds" st (lambda ((c int)) -> any (norm c m)))
+      (x/want! ((ref launches) 1) ((ref kernel) (dev "301")) ((ref batch) 2) ((ref width) 512) ((ref eps) (x/bits32 0.00001)))
+      (c/fill! m "RtLlama3Model" "fast_norm" 0 "rms_eps" 0.000001)
+      (x/want! ((norm-plan model (dev "7000") (dev "8000") plan) 0) ((k/low32 (word plan 0)) (x/bits32 0.000001)))
+      (set! launches 0)
+      (call-ok! "plain norm" st (lambda ((c int)) -> any (norm c m)))
+      (x/want! ((ref launches) 1) ((ref kernel) (dev "302")) ((ref batch) 2) ((ref width) 512) ((ref eps) (x/bits32 0.000001))
+               ((ref dtype) 107))
+      (c/put! m "RtLlama3Model.shape.dim" 16384)
+      (call-fails! "norm of a wide model" st "ERR_INVALID_ARG" "RMSNorm shape unsupported"
+        (lambda ((c int)) -> any (rt/rt_llama3_norm c m (dev "1000") 0 (dev "9000") 0)))
+      (c/put! m "RtLlama3Model.shape.dim" 512)
+      (set! set-status 1)
+      (call-fails! "warm-up that cannot clear memory" st "ERR_CUDA" "activation initialization"
+                   (lambda ((c int)) -> any (rt/rt_llama3_warmup c m)))
+      (set! set-status 0)
+      t))
+
+  ;; ---- Leaves on real structs ----
+
+  ;; Shards, two matrices one after the other, and one weight. Weight 99 does not exist.
+  (def- check-weights! ((st int) (m int)) -> bool !ffi
+    (let* ((lo (k/dirty (c/size "RtL3tpLayout") 165)) (shard (c/at lo "RtL3tpLayout.shard")) (model (whole m "RtLlama3Model"))
+           (_s (x/want! ((shard-dims model (c/enum "L3_MODEL_LAYOUT") lo) 1))) (heads (c/get lo "RtL3tpLayout.shard.hq"))
+           (table (c/new "RtW8dL3WtTbl" "n[0]" heads "k[0]" 512 "rs[0]" 1)) (plan (k/dirty (c/size "RtL3tpConcatPlan") 165))
+           (out (unset 8))
+           (pair (k/zbuf (fx* 2 (c/size "RtLlama3Matrix")))))
+      (call-fails! "weight 99" st "ERR_INVALID_ARG" "weight descriptor"
+        (lambda ((c int)) -> any (rt/rt_llama3_wmat c m shard table (c/at m "RtLlama3Model.embed") 0 99 0 -1 0)))
+      (c/fill! pair "RtLlama3Matrix" "words" (dev "1000") "scales" (dev "2000") "n" 64 "k" 512)
+      (c/fill! (+ pair (c/size "RtLlama3Matrix")) "RtLlama3Matrix" "words" (dev "3000") "scales" (dev "4000") "n" 64 "k" 512)
+      (x/want! ((concat-matrices pair 2 plan) 1) ((c/get plan "RtL3tpConcatPlan.n") 128)
+               ((c/get plan "RtL3tpConcatPlan.k") 512) ((c/get plan "RtL3tpConcatPlan.tot_wb") 32768))
+      (x/want! ((weight-mat-desc model (part lo "RtL3tpLayout.shard") table 0 (c/enum "L3_Q") out) 0))
+      (words? "weight of the queries" out (list 0 heads 1 512 4 1000))))
+
+  ;; Loading a Hugging Face matrix: by rows, an embedding, and by columns. Each row is a request, words of the copy, and
+  ;; members of the plan.
+  (def- check-hf-plans! ((m int)) -> bool !ffi
+    (let ((run! (lambda ((what str) (request (list int)) (copy (list int)) (plan (list int))) -> bool
+                  (let ((hp (k/dirty (c/size "RtL3tpHfPlan") 165)) (creq (k/dirty 96 165)))
+                    (x/same! what (hf-mat-prep (whole m "RtLlama3Model") (words request) hp creq) 0)
+                    (words? what creq copy)
+                    (words? what hp plan)))))
+      ;; Words 0, 1, 3, 4, 5, 6 and 7 of the plan: padded width, words, bytes of a row and rows of a chunk, source row,
+      ;; column, error.
+      (run! "matrix by rows" '(256 512 1 0 2 1024 512 1 2 65536 0 0) '(0 1 1 256) '(0 512 4 64 7 64))
+      (run! "embedding" '(20 128 1 1 2 80 128 1 2 65536 64 512) '(7 64 8 512) '(1 320 7 2))
+      (run! "matrix by columns" '(256 128 0 0 2 256 512 1 2 65536 64 512) '(9 1024 10 256 11 256) '(5 1024 3 256 6 256))))
+
+  ;; Why an all-reduce takes one or two shots, as text.
+  (def- check-reasons! () -> bool !ffi
+    (let ((text-of (lambda ((kind i64) (bytes i64) (world i64) (shared i64) (agreed i64)) -> any
+                           (let* ((p (k/dirty 128 165)) (rc (oneshot-fmt kind bytes world shared "env" agreed p)))
+                             (list rc (text p))))))
+      (x/want! ((text-of 1 0 4 0 1) (list 1 "ALIEN_ML_LLAMA3_ONESHOT_BYTES"))
+               ((text-of 2 1048576 8 1 0) (list 2 "twoshot_1mib,tp8,nccl_shm_off(env),group_configured_or_channel_exists")))))
+
+  ;; A run needs a ready model and no more steps than the context has room for. Word 1 is what the ranks agree on, 70 for a
+  ;; run, and word 3 covers the inputs, here one token without a signature.
+  (def- check-runs! ((m int)) -> bool !ffi
+    (let* ((group (words '(1 1 4))) (out (unset 8))
+           (run (lambda ((steps i64)) -> int (run-prep (whole m "RtLlama3Model") group steps 1 out))))
+      (x/want! ((run 1) -2) ((k/w out 1) -1))
+      (c/put! m "RtLlama3Model.ready" 1)
+      (x/want! ((run 1) 1) ((k/w out 1) 70) ((k/w out 6) 4))
+      (let ((batch (c/get m "RtLlama3Model.batch")) (signature (c/get m "RtLlama3Model.input_signature"))
+            (token (c/get m "RtLlama3Model.input_tokens" 0)))
+        (c/fill! m "RtLlama3Model" "batch" 1 "input_signature" 0 "input_tokens[0]" 7)
+        (x/want! ((run 1) 1) ((k/w out 3) (hex "70000000be5")))
+        (c/fill! m "RtLlama3Model" "batch" batch "input_signature" signature "input_tokens[0]" token))
+      (c/put! m "RtLlama3Model.step" 127)
+      (x/want! ((run 1) 1) ((k/w out 1) 70) ((run 2) -2) ((k/w out 1) -1))
+      (c/put! m "RtLlama3Model.step" 0)
+      t))
+
+  ;; Rotary parameters, the shape called scaled8, a request for the shape scaled, two decisions, and splits of one weight.
+  (def- check-shapes! ((m int)) -> bool !ffi
+    (let ((rope (unset 5)) (shape (unset 7)) (config (unset 8)) (splits (k/dirty (c/size "RtL3tpPlanOut") 165))
+          (items (k/zbuf (fx* 10 (c/size "RtL3tpSplitItem")))))
+      (x/want! ((rope-params (words '(2 4 64 16 0 64)) rope) 0))
+      (words? "rotary parameters" rope '(0 1 1 4 2 1024 3 64 4 8))
+      (x/want! ((shape-select "scaled8" shape) 1) ((shape-fits shape 8) 1))
+      (words? "shape scaled8" shape '(0 4 1 1024 2 16 3 8 4 3072 5 1024 6 64))
+      (x/want! ((init-plan "scaled" "fixture" (words '(0 1 4 2 64 1 0 1)) 6 (unset 7) config) 0) ((k/w config 5) 1)
+               ((init-decide 1 13) 3) ((init-decide 1 29) 1))
+      (c/fill! items "RtL3tpSplitItem" "present" 1 "n" 256 "k" 512 "default_sp" 2)
+      (c/put! m "RtLlama3Model.use_l3" 1)
+      (x/want! ((plan-l3 (whole m "RtLlama3Model") items splits) 0) ((c/get splits "RtL3tpPlanOut.split" 0) 2)
+               ((c/get splits "RtL3tpPlanOut.ws_elems") 1024))))
+
+  ;; Products that overflow: the page table of 2^32 pages of 2^31 bytes, and 65 streams, which do not fit a stream set.
+  (def- check-overflow! () -> bool !ffi
+    (x/want! ((fill-page-table (k/buf 256) 4294967296 2147483648 0) -1) ((dedup-streams (k/zbuf 520) (k/buf 256) 0) -1)))
+
+  ;; Every check of this file.
+  (def check-llama3! () -> bool !ffi
+    (k/scope
+      (let ((st (c/new "RtState")))
+        (k/chk! "no value without a file" (not (rt/rt_llama3_conf_value 0 (k/cstr "NCCL_SHM_DISABLE") (k/dirty 32 165) 32)))
+        (check-without-model! st)
+        (let ((m (new-model st)))
+          (check-model! st m)
+          (check-norm! st m)
+          (check-weights! st m)
+          (check-hf-plans! m)
+          (check-reasons!)
+          (check-runs! m)
+          (check-shapes! m))
+        (check-overflow!)))))

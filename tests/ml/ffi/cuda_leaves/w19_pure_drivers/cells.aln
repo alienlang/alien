@@ -1,0 +1,57 @@
+;;; Named state of the fake CUDA sessions of this directory, in the tallies of driver_state.als so that callbacks reach it,
+;;; and the handles that they give out. All words are unsigned. A session runs with ordinary handles and device addresses and
+;;; once more with ones that have the ARM64 tag 0xb4 in their top byte, so code that reads one as signed or as a host pointer
+;;; fails.
+
+(module cuda_leaves.w19_pure_drivers.cells
+  (import w18_pure_drivers.driver_kit :as k)
+  (export ref set! count! callback hooks-finished! never small tag! tagged dev devs hex text untouched)
+
+  ;; Number of a named tally.
+  (def- slot-of ((name any)) -> i64
+    (index name '(tag entered left faking launches fail-at records copies copy-rows copy-fails moves move-to move-from
+                  move-bytes move-fails n-reductions reduction-rows capture joined attention-inits init-fails frees init-text
+                  warm-text gemm-code gemm-poisons gemms gemm-captures gemm-desc writes write-mask classic-a lt-a first-pref
+                  freed-buffers eps batch width dtype kernel set-status clock-end memory seed counts gathers sums moved-bytes
+                  preflight preflights recording scalars sends receives uploads transfers products synced stores)
+           0))
+  ;; Position of name in xs.
+  (def- index ((name any) (xs (list any)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "cells: no cell " (str name)))) ((eq (car xs) name) i) (t (index name (cdr xs) (fx+ i 1)))))
+
+  ;; (ref name): the value of a cell.
+  (defmacro ref (name) `(k/address ,(slot-of name)))
+  ;; (set! name v ...): stores values.
+  (defmacro set! (&rest xs) (cons 'progn (stores xs)))
+  (def- stores ((xs (list any))) -> (list any)
+    (if (null xs) nil (cons (list 'k/tally! (slot-of (car xs)) (nth 1 xs)) (stores (cdr (cdr xs))))))
+  ;; (count! name): adds one and returns the number before.
+  (defmacro count! (name) `(let ((n# (ref ,name))) (set! ,name (+ n# 1)) (small n#)))
+  ;; (callback body ...): the body of a function that C calls. An error in one would only become the result 0 there, so
+  ;; hooks-finished! checks that all that were entered also reached their end.
+  (defmacro callback (&rest body) `(progn (count! entered) (let ((status# (progn ,@body))) (count! left) status#)))
+  (def hooks-finished! () -> bool !ffi (k/chk! "every callback finished" (= (ref entered) (ref left))))
+  ;; A number that no counter reaches, for a call that must not fail.
+  (def never () -> i64 1000000)
+  ;; v as a small number, which it must be.
+  (def small ((v int)) -> i64 (if (fixnump v) v (error (cat "cells: not a small number: " (str v)))))
+
+  ;; Sets the top byte of the handles from now on.
+  (def tag! ((top i64)) -> int !ffi (set! tag (u64-shl top 56)))
+  ;; Handle or device address number n.
+  (def tagged ((n int)) -> int !ffi (+ (ref tag) n))
+  ;; (hex "7fc0"): that number. (dev "10000"): the device address with these digits. (devs "10000" "20000"): a list of them.
+  (defmacro hex (digits) (value digits 0 0))
+  (defmacro dev (digits) `(tagged ,(value digits 0 0)))
+  (defmacro devs (&rest xs) (cons 'list (map-dev xs)))
+  (def- map-dev ((xs (list any))) -> (list any) (if (null xs) nil (cons (list 'dev (car xs)) (map-dev (cdr xs)))))
+  (def- value ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s)) acc (let ((c (byte s i))) (value s (fx+ i 1) (+ (* acc 16) (fx- c (if (fx< c 58) 48 87)))))))
+
+  ;; What text gives for a block that nobody wrote.
+  (def untouched () -> str "(untouched)")
+  ;; The text in block p, which was full of 0xa5 before. It must end inside the block.
+  (def text ((p int)) -> str !ffi
+    (let ((n (small (k/size p))))
+      (if (k/filled? p 165 0 n) (untouched)
+        (let ((e (ffi-find-byte p 0 n 0))) (k/chk! "a text ends inside its buffer" (fx>= e 0)) (k/cstr-at p n))))))

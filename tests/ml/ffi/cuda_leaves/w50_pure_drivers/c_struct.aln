@@ -73,11 +73,13 @@
             (t (error (cat "c_struct: cannot load " (str kind)))))
           p off))
 
-  ;; Code that stores v in a scalar of this kind. A 32-bit store takes signed and unsigned values.
+  ;; Code that stores v in a scalar of this kind. A store of 32 or 64 bits takes signed and unsigned values.
   (def- store-form ((p any) (off any) (kind any) (v any)) -> any
+    (if (eq kind 'i64) (list 'k/w! (list '+ p off) 0 v) (scalar-store p off kind v)))
+  (def- scalar-store ((p any) (off any) (kind any) (v any)) -> any
     (list (cond
             ((not (null (member kind '(u8 i8 bool)))) 'ffi-write-u8) ((not (null (member kind '(u16 i16)))) 'ffi-write-u16)
-            ((not (null (member kind '(u32 i32)))) 'ffi-write-i32) ((eq kind 'i64) 'ffi-write-i64)
+            ((not (null (member kind '(u32 i32)))) 'ffi-write-i32)
             ((eq kind 'f32) 'ffi-write-f32) ((eq kind 'f64) 'ffi-write-f64)
             ((or (eq kind 'u64) (eq kind 'ptr) (and (pairp kind) (eq (car kind) 'fn))) 'ffi-write-u64)
             (t (error (cat "c_struct: cannot store " (str kind)))))

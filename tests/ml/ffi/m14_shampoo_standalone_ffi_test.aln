@@ -41,7 +41,8 @@
     (list "sizeof rt_adam_clippy_options_t == 40" "rt_adam_clippy_options_t.step == 32" "sizeof rt_adam_clippy_v3_options_t == 48"
           "rt_adam_clippy_v3_options_t.base == 0" "rt_adam_clippy_v3_options_t.base.step == 32" "rt_adam_clippy_v3_options_t.flags == 40"
           "rt_adam_clippy_v3_options_t.reserved == 44" "sizeof rt_shampoo_options_t == 28" "rt_shampoo_options_t.graft == 20"
-          "rt_shampoo_options_t.root_iterations == 24")))
+          "rt_shampoo_options_t.root_iterations == 24")
+    nil))
 
 ;; Integer arguments, result and floating-point arguments of the C functions that header_drivers/shampoo_bits.als imports.
 (def- bits-contracts () -> str "fmaf:0:fp:3,sqrtf:0:fp:1,w50_rt_shampoo_narrow:1:gpr:1,w50_rt_shampoo_read:3:fp:0")
