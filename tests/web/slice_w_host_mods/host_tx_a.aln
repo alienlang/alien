@@ -1,0 +1,108 @@
+;;; tests/web/slice_w_host_mods/host_tx_a.aln -- Host 4-phase transaction checks part A for slice_w_host_test.aln.
+(module slice_w_host_mods.host_tx_a
+  (export run-host-tx-a)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+  (import slice_w_host_mods.common :only (verify-boot-snap el-of))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Section 3: Host 4-phase transaction, breaker, Phase 2 ACK, poisoning (21 tests)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run Section 3A (first 11 host 4-phase transaction tests) and return dynamic pass count.
+  (def run-host-tx-a ((node-bin str)) -> i64 !exec
+    (let* ((bt1 (w/base-tree 1 nil))
+           (bt2 (w/base-tree 2 nil))
+           (inv1 (w/ambp 0 1 2 (list (w/op-i32 99 8 1))))
+           (inv-first (w/ambp 1 1 1 (list (w/op-create 1 12) (w/op-root 1))))
+           (p-x (w/ambp 0 1 2 (list (w/op-str 3 100 "x"))))
+           (r (w/run-shim node-bin
+                (list
+                  "{\"op\":\"missing_exps\"}"
+                  ;; 2. boot -> VIEWPORT -> FULL_RESET publish
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}") "{\"op\":\"h_snap\"}"
+                  ;; 3. AMMQ round
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"measure\":" (j/encode (w/ammq 1 4 10000 "abcde")) ",\"envGen\":1,\"thenPatch\":" (j/encode bt1) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 4. stale AMMQ envGen aborts + re-queues VIEWPORT
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"measure\":" (j/encode (w/ammq 9 -1 0 "")) ",\"envGen\":9},{\"patch\":" (j/encode bt1) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 5. Phase 1 invalid on first tree -> FAULTED without recovery
+                  "{\"op\":\"h_new\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv-first) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"start\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 6. Phase 1 invalid -> recovery rebuild
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "}],\"recovery\":[{\"patch\":" (j/encode bt2) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8,\"arg1\":1,\"arg3\":1}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 7. 2-attempt recovery bound -> FAULTED
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "}],\"recovery\":[{\"patch\":" (j/encode (w/ambp 0 2 1 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 3 1 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/base-tree 4 nil)) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8,\"arg3\":1}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 8. 3-in-10s breaker trips
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "},{\"patch\":" (j/encode (w/ambp 0 10 2 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 11 2 (list (w/op-i32 99 8 1)))) "}],\"recovery\":[{\"patch\":" (j/encode (w/base-tree 10 nil)) "},{\"patch\":" (j/encode (w/base-tree 11 nil)) "},{\"patch\":" (j/encode (w/base-tree 12 nil)) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":1000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":1000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 9. aborts spaced >10s never trip breaker
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode inv1) "},{\"patch\":" (j/encode (w/ambp 0 20 2 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 21 2 (list (w/op-i32 99 8 1)))) "},{\"patch\":" (j/encode (w/ambp 0 22 2 (list (w/op-i32 99 8 1)))) "}],\"recovery\":[{\"patch\":" (j/encode (w/base-tree 20 nil)) "},{\"patch\":" (j/encode (w/base-tree 21 nil)) "},{\"patch\":" (j/encode (w/base-tree 22 nil)) "},{\"patch\":" (j/encode (w/base-tree 23 nil)) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":6000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":6000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"adv\",\"ms\":6000},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 10. Phase 2 known-uncommitted -> abort(2) -> recovery
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-x) "}],\"commitScript\":[{\"rc\":-7}],\"recovery\":[{\"patch\":" (j/encode bt2) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; 11. Phase 2 rc<0 with IDLE_READY -> FAULTED
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode bt1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-x) "}],\"commitScript\":[{\"rc\":-1,\"state\":2}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+           (s2 (at r 2))
+           (s3 (at r 6))
+           (s4 (at r 10))
+           (s5 (at r 14))
+           (s6 (at r 18))
+           (s7 (at r 22))
+           (s8a (at r 26))
+           (s8b (at r 28))
+           (s8c (at r 30))
+           (s9 (at r 34))
+           (s10 (at r 38))
+           (s11 (at r 42)))
+      (w/t-sum
+        (list
+          (progn (w/chk (and (fx= (j/jget-int (at r 0) "n" 0) 18) (fx= (len (j/jget-vec (at r 0) "bad" (vec))) 0)) "18 exports checked") 1)
+          (progn (verify-boot-snap s2) 1)
+          (let* ((ammrs (j/jget-vec s3 "ammrs" (vec))) (mr (w/hex-to-bytes (str (at ammrs 0)))))
+            (w/chk (and (equal (j/jget-str s3 "state" "") "READY") (fx= (len ammrs) 1)) "AMMQ->AMMR count")
+            (w/chk-eq-s (sub mr 0 4) "AMMR" "AMMR magic")
+            (w/chk-eq-i (w/rd32 mr 16) 1 "AMMR envGen == 1")
+            (w/chk-eq-i (w/rd32 mr 24) 4 "AMMR node id == 4")
+            (w/chk-eq-i (w/rd32 mr 28) 640 "AMMR w == 640 Q4")
+            (w/chk-eq-i (w/rd32 mr 32) 280 "AMMR h == 280 Q4") 1)
+          (progn (w/chk (and (equal (j/jget-str s4 "state" "") "READY") (fx= (len (j/jget-vec s4 "batches" (vec))) 2)) "stale AMMQ re-queues") 1)
+          (progn (w/chk (and (equal (j/jget-str s5 "state" "") "FAULTED") (fx= (j/jget-int s5 "recoveries" -1) 0)
+                             (fx= (j/jget-int s5 "destroyed" 0) 1) (equal (j/jget-str s5 "alertRole" "") "alert")) "first-tree fault")
+                 (h/chk-ivec (j/jget-vec s5 "aborts" (vec)) (list 1) 0 "s5 abort reasons") 1)
+          (progn (w/chk (and (equal (j/jget-str s6 "state" "") "READY") (fx= (j/jget-int s6 "recoveries" 0) 1)
+                             (fx= (at (j/jget-vec s6 "applied" (vec)) 0) 2)) "Phase 1 recovery")
+                 (w/chk-eq-s (j/jget-str (el-of s6 "2") "text" "")
+                             (cat "hello\n" (cat (w/bytes-of (list 226 128 139)) "\nworld")) "s6 recovered text ZWSP")
+                 (h/chk-ivec (j/jget-vec s6 "aborts" (vec)) (list 1) 0 "s6 abort reasons") 1)
+          (progn (w/chk (and (equal (j/jget-str s7 "state" "") "FAULTED") (fx= (j/jget-int s7 "recoveries" 0) 2)
+                             (fx= (j/jget-int s7 "destroyed" 0) 1)) "2-attempt recovery bound")
+                 (h/chk-ivec (j/jget-vec s7 "aborts" (vec)) (list 1 1 1) 0 "s7 abort reasons") 1)
+          (progn (w/chk (and (equal (j/jget-str s8a "state" "") "READY") (equal (j/jget-str s8b "state" "") "READY")
+                             (equal (j/jget-str s8c "state" "") "FAULTED") (fx= (j/jget-int s8c "recoveries" 0) 2)
+                             (fx= (j/jget-int s8c "destroyed" 0) 1)) "3-in-10s breaker")
+                 (h/chk-ivec (j/jget-vec s8c "aborts" (vec)) (list 1 1 1) 0 "s8c abort reasons") 1)
+          (progn (w/chk (and (equal (j/jget-str s9 "state" "") "READY") (fx= (j/jget-int s9 "recoveries" 0) 4)) "spaced aborts safe") 1)
+          (progn (w/chk (and (equal (j/jget-str s10 "state" "") "READY") (fx= (at (j/jget-vec s10 "aborts" (vec)) 0) 2)) "Phase 2 uncommitted recovery") 1)
+          (progn (w/chk (and (equal (j/jget-str s11 "state" "") "FAULTED") (fx= (j/jget-int s11 "recoveries" -1) 0)
+                             (fx= (j/jget-int s11 "destroyed" 0) 1)) "Phase 2 IDLE_READY fault") 1))
+        0)))
+
+)

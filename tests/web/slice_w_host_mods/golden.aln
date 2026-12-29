@@ -1,0 +1,182 @@
+;;; tests/web/slice_w_host_mods/golden.aln -- All 87 golden_ui_v1_vectors.json checks for slice_w_host_test.aln.
+(module slice_w_host_mods.golden
+  (export run-golden-tests)
+  (import slice_w_host_wire :as w)
+  (import ml.math_pure :as mp)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Section 1: All 87 golden_ui_v1_vectors.json checks (9 tests)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count matching key->int pairs between expected JSON map and shim am_ids result map.
+  (def- check-id-map ((ks (list str)) (want (map str any)) (got (map str any)) (n i64)) -> i64
+    (if (null ks)
+      n
+      (let ((k (car ks)))
+        (w/chk-eq-i (j/jget-int got k -999999) (j/jget-int want k -888888) (cat "golden id " k))
+        (check-id-map (cdr ks) want got (fx+ n 1)))))
+
+  ;; Collect all keys across all frozen_ids groups into one flat list.
+  (def- collect-group-keys ((gnames (list str)) (fg (map str any)) (acc (list str))) -> (list str)
+    (if (null gnames)
+      acc
+      (collect-group-keys (cdr gnames) fg (append (map-keys (j/jget-map fg (car gnames) (map))) acc))))
+
+  ;; Verify all frozen_ids groups against shim am_ids map.
+  (def- check-frozen-groups ((gnames (list str)) (fg (map str any)) (got (map str any)) (n i64)) -> i64
+    (if (null gnames)
+      n
+      (let ((grp (j/jget-map fg (car gnames) (map))))
+        (check-frozen-groups (cdr gnames) fg got (check-id-map (map-keys grp) grp got n)))))
+
+  ;; Build JSON commands to verify all rgba_signed_i32 vectors through booted FakeCore.
+  (def- rgba-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs))
+      (reverse acc)
+      (let* ((c (at xs i))
+             (tree (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-root 1)
+                                       (w/op-i32 1 1 (j/jget-int c "expected_i32" 0))
+                                       (w/op-frame 1 0 0 16 16)))))
+        (rgba-cmds xs (fx+ i 1)
+          (cons "{\"op\":\"h_snap\"}" (cons (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode tree) "}") acc))))))
+
+  ;; Assert each rgba_signed_i32 CSS backgroundColor matches expected rgba(r, g, b, a/255).
+  (def- check-rgba-res ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+    (if (fx>= i (len xs))
+      n
+      (let* ((c (at xs i))
+             (sn (at res (fx+ base (fx+ (fx* i 2) 1))))
+             (bg (j/jget-str (j/jget-map (j/jget-map (j/jget-map sn "els" (map)) "1" (map)) "style" (map)) "backgroundColor" ""))
+             (r (j/jget-int c "r" 0)) (g (j/jget-int c "g" 0)) (b (j/jget-int c "b" 0)) (a (j/jget-int c "a" 0))
+             (want-p (cat "rgba(" (str r) ", " (str g) ", " (str b) ", ")))
+        (w/chk (and (s/starts-with bg want-p) (or (not (fx= a 255)) (equal bg (cat want-p "1)"))))
+               (cat "rgba bg mismatch: " bg " want prefix " want-p))
+        (check-rgba-res xs res (fx+ i 1) base (fx+ n 1)))))
+
+  ;; Build JSON commands for 10 AMEV wire vectors.
+  (def- amev-vec-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs))
+      (reverse acc)
+      (let* ((v (at xs i))
+             (u1 (if (has v "arg1_u") (cat ",\"arg1_u\":" (str (j/jget-int v "arg1_u" 0))) ""))
+             (vx (if (has v "expected_vx") (cat ",\"vx\":" (str (j/jget-int v "expected_vx" 0)) ",\"vy\":" (str (j/jget-int v "expected_vy" 0))) "")))
+        (amev-vec-cmds xs (fx+ i 1)
+          (cons (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str v "hex" ""))
+                     ",\"prof\":" (str (j/jget-int v "profile" 0)) u1 vx "}") acc)))))
+
+  ;; Assert all 10 AMEV wire vector results.
+  (def- check-amev-res ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+    (if (fx>= i (len xs))
+      n
+      (let* ((v (at xs i))
+             (r (at res (fx+ base i)))
+             (nm (j/jget-str v "name" ""))
+             (hx (j/jget-str v "hex" "")))
+        (w/chk-eq-i (j/jget-int r "status" -999) (j/jget-int v "expect_status" -998) nm)
+        (if (not (j/json-null-p (get r "rec")))
+          (let ((rec (j/jget-map r "rec" (map))))
+            (if (has v "kind") (w/chk-eq-i (j/jget-int rec "kind" -1) (j/jget-int v "kind" -2) (cat nm ".kind")) t)
+            (if (has v "arg0") (w/chk-eq-i (j/jget-int rec "arg0" -1) (j/jget-int v "arg0" -2) (cat nm ".arg0")) t)
+            (if (has v "arg1_u") (w/chk-eq-i (j/jget-int rec "arg1" -1) (j/jget-int v "arg1_u" -2) (cat nm ".arg1_u")) t)
+            (if (has v "expected_pinch_fx") (w/chk-eq-i (j/jget-int r "pfx" -1) (j/jget-int v "expected_pinch_fx" -2) nm) t)
+            (if (has v "expected_vx")
+              (progn
+                (w/chk-eq-i (j/jget-int r "pvx" -1) (j/jget-int v "expected_vx" -2) nm)
+                (w/chk-eq-i (j/jget-int r "pvy" -1) (j/jget-int v "expected_vy" -2) nm)
+                (w/chk-eq-i (j/jget-int r "packed" -1) (j/jget-int v "arg1_u" -2) nm))
+              t)
+            (if (has v "text") (w/chk-eq-s (j/jget-str rec "str" "") (j/jget-str v "text" "") nm) t)
+            (w/chk-eq-s (j/jget-str r "reenc" "") hx (cat nm " re-encode"))
+            (w/chk-eq-s (j/jget-str r "reencU" "") hx (cat nm " re-encode u")))
+          t)
+        (check-amev-res xs res (fx+ i 1) base (fx+ n 1)))))
+
+  ;; Build JSON commands for 8 native framing + 8 JSON service vectors + 15 https URL vectors.
+  (def- extra-golden-cmds ((nat-v (vec any)) (svc-v (vec any)) (url-v (vec any))) -> (list str)
+    (append (nat-vec-cmds nat-v 0 nil) (append (svc-vec-cmds svc-v 0 nil) (list (cat "{\"op\":\"https\",\"urls\":" (j/encode (extract-url-vec url-v 0 (vec))) "}")))))
+
+  ;; Build parse_nat commands.
+  (def- nat-vec-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs)) (reverse acc) (nat-vec-cmds xs (fx+ i 1) (cons (cat "{\"op\":\"parse_nat\",\"pl\":" (j/encode (j/jget-str (at xs i) "payload" "")) "}") acc))))
+
+  ;; Build svc_vec commands.
+  (def- svc-vec-cmds ((xs (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs)) (reverse acc)
+      (let ((v (at xs i))) (svc-vec-cmds xs (fx+ i 1) (cons (cat "{\"op\":\"svc_vec\",\"svc\":" (j/encode (j/jget-str v "service" "")) ",\"body\":" (j/encode (j/jget-str v "body" "")) "}") acc)))))
+
+  ;; Extract url strings from https_url_vectors.
+  (def- extract-url-vec ((xs (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len xs)) acc (extract-url-vec xs (fx+ i 1) (vec-push acc (j/jget-str (at xs i) "url" "")))))
+
+  ;; Verify 8 native framing, 8 JSON service, and 15 https URL vector results.
+  (def- check-extra-golden ((nat-v (vec any)) (svc-v (vec any)) (url-v (vec any)) (res (vec any)) (base i64) (n i64)) -> i64
+    (->> n
+      (check-nat-loop nat-v res 0 base)
+      (check-svc-loop svc-v res 0 (fx+ base (len nat-v)))
+      (check-url-loop url-v (at res (fx+ base (fx+ (len nat-v) (len svc-v)))) 0)))
+
+  ;; Check 8 AM_EFF_NATIVE framing vectors.
+  (def- check-nat-loop ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+    (if (fx>= i (len xs)) n
+      (progn (w/chk-eq-i (j/jget-int (at res (fx+ base i)) "status" -999) (j/jget-int (at xs i) "expect_status" -998) (j/jget-str (at xs i) "name" ""))
+             (check-nat-loop xs res (fx+ i 1) base (fx+ n 1)))))
+
+  ;; Check 8 flat JSON service vectors (validator + live dispatch + 0 side effects on reject).
+  (def- check-svc-loop ((xs (vec any)) (res (vec any)) (i i64) (base i64) (n i64)) -> i64
+    (if (fx>= i (len xs)) n
+      (let ((v (at xs i)) (r (at res (fx+ base i))) (exp (j/jget-int (at xs i) "expect_status" -998)))
+        (w/chk-eq-i (j/jget-int r "val" -999) exp (j/jget-str v "name" ""))
+        (w/chk-eq-i (j/jget-int r "disp" -999) exp (cat (j/jget-str v "name" "") " dispatch"))
+        (w/chk-eq-i (j/jget-int r "calls" -1) (if (fx= exp 0) 1 0) (cat (j/jget-str v "name" "") " side effects"))
+        (check-svc-loop xs res (fx+ i 1) base (fx+ n 1)))))
+
+  ;; Check 15 https_url accept/reject vectors.
+  (def- check-url-loop ((xs (vec any)) (ures (vec any)) (i i64) (n i64)) -> i64
+    (if (fx>= i (len xs)) n
+      (progn (w/chk (eq (eq (at ures i) (j/json-true)) (j/jget-bool (at xs i) "accept" nil)) (cat "https_url " (j/jget-str (at xs i) "url" "")))
+             (check-url-loop xs ures (fx+ i 1) (fx+ n 1)))))
+
+  ;; Run Section 1 (all 9 golden tests / 87 vectors) and return (dynamic-passed . golden-count).
+  (def run-golden-tests ((node-bin str) (root str)) -> (pair i64 i64) (!fs-ro !exec)
+    (let* ((gpath (sh/path-join root "tests/touch/fixtures/golden_ui_v1_vectors.json"))
+           (_ (w/chk (sh/file-p gpath) "golden_ui_v1_vectors.json not found"))
+           (dec (j/decode (read-file gpath))) (_ (w/chk (eq (car dec) 'ok) "golden JSON parse"))
+           (gv (cdr dec)) (_ (w/chk-eq-s (j/jget-str gv "contract_version" "") "1.0" "contract 1.0"))
+           (profs (j/jget-map gv "profiles" (map))) (fids (j/jget-map gv "frozen_ids" (map)))
+           (all-id-ks (append (map-keys profs) (collect-group-keys (map-keys fids) fids nil)))
+           (trs (j/jget-map gv "trs_golden_point" (map))) (rgbas (j/jget-vec gv "rgba_signed_i32" (vec)))
+           (amevs (j/jget-vec gv "amev_wire_vectors" (vec))) (nats (j/jget-vec gv "eff_native_framing_vectors" (vec)))
+           (svcs (j/jget-vec gv "json_service_validation_vectors" (vec))) (urls (j/jget-vec gv "https_url_vectors" (vec)))
+           (fw (j/jget-f64 trs "frame_w_pt" 0.0)) (fh (j/jget-f64 trs "frame_h_pt" 0.0))
+           (tx (j/jget-f64 trs "tx_q4" 0.0)) (ty (j/jget-f64 trs "ty_q4" 0.0))
+           (rot (j/jget-f64 trs "rot_q4" 0.0)) (sc (j/jget-f64 trs "scale_q8" 0.0))
+           (lx (j/jget-f64 trs "local_x_pt" 0.0)) (ly (j/jget-f64 trs "local_y_pt" 0.0))
+           (rad (f64/ (f64* (f64/ rot 16.0) 3.141592653589793) 180.0)) (s-f (f64/ sc 256.0))
+           (dx (f64* (f64- lx (f64/ fw 2.0)) s-f)) (dy (f64* (f64- ly (f64/ fh 2.0)) s-f))
+           (gx (f64+ (f64+ (f64/ fw 2.0) (f64/ tx 16.0)) (f64- (f64* dx (mp/cos rad)) (f64* dy (mp/sin rad)))))
+           (gy (f64+ (f64+ (f64/ fh 2.0) (f64/ ty 16.0)) (f64+ (f64* dx (mp/sin rad)) (f64* dy (mp/cos rad)))))
+           (cmds (append (list (cat "{\"op\":\"am_ids\",\"ks\":" (j/encode (h/slist-to-vec all-id-ks (vec))) "}")
+                               (cat "{\"op\":\"trs\",\"invArgs\":" (j/encode (vec fw fh tx ty rot sc gx gy)) ",\"cssArgs\":" (j/encode (vec tx ty rot sc)) "}"))
+                         (append (rgba-cmds rgbas 0 nil) (append (amev-vec-cmds amevs 0 nil) (extra-golden-cmds nats svcs urls)))))
+           (res (w/run-shim node-bin cmds)) (id-map (at res 0))
+           (g1 (check-id-map (map-keys profs) profs id-map 0)) (g2 (check-frozen-groups (map-keys fids) fids id-map g1))
+           (trs-r (at res 1)) (inv (j/jget-vec trs-r "inv" (vec))) (du (f64- (at inv 0) lx)) (dv (f64- (at inv 1) ly))
+           (ok-trs (and (w/chk (and (f64< (if (f64< du 0.0) (f64- 0.0 du) du) 1.0e-9) (f64< (if (f64< dv 0.0) (f64- 0.0 dv) dv) 1.0e-9)) "TRS inverse")
+                        (w/chk-eq-s (j/jget-str trs-r "css" "") "translate3d(30px, -20px, 0) rotate(30deg) scale(2)" "CSS order")))
+           (g3 (fx+ g2 1))
+           (g4 (check-rgba-res rgbas res 0 2 g3))
+           (base-ev (fx+ 2 (fx* (len rgbas) 2)))
+           (_ (w/chk-eq-i (len amevs) 10 "10 AMEV wire vectors"))
+           (g5 (check-amev-res amevs res 0 base-ev g4))
+           (g6 (check-extra-golden nats svcs urls res (fx+ base-ev (len amevs)) g5))
+           (np (w/t-sum (list (if (fx> g1 0) 1 0) (if (fx> g2 g1) 1 0) (if ok-trs 1 0)
+                              (if (fx> g4 g3) 1 0) (if (fx> g5 g4) 1 0)
+                              (if (fx> (len nats) 0) 1 0) (if (fx> (len svcs) 0) 1 0)
+                              (if (fx> (len urls) 0) 1 0) (if (fx> g6 g5) 1 0)) 0)))
+      (cons np g6)))
+
+)

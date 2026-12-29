@@ -1,0 +1,77 @@
+;;; tests/web/slice_w_host_mods/protocol.aln -- Protocol codec checks for slice_w_host_test.aln.
+(module slice_w_host_mods.protocol
+  (export run-protocol-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Section 2: Protocol codecs (4 tests)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build PRESENT_STACK op with n entries.
+  (def- mk-pres-entries ((n i64) (i i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (fx>= i n) (reverse acc) (mk-pres-entries n (fx+ i 1) (cons (vec (fx+ i 1) (fx+ i 1) 1 "") acc))))
+
+  ;; Run all 4 protocol codec tests and return dynamic pass count.
+  (def run-protocol-tests ((node-bin str)) -> i64 !exec
+    (let* ((bt (w/base-tree 3 nil))
+           (bad-trunc (w/ambp 0 1 2 (list (w/op-create 1 0))))
+           (bad-trail (cat (w/ambp 0 1 1 (list (w/op-root 0))) "00"))
+           (r (w/run-shim node-bin
+                (list
+                  "{\"op\":\"proto\",\"qs\":[[\"evAdmitted\",[2,10]],[\"evBindable\",[2,10]],[\"evAdmitted\",[1,14]],[\"evAdmitted\",[0,14]],[\"evAdmitted\",[2,18]],[\"evAdmitted\",[1,18]],[\"viewCount\",[1]],[\"viewCount\",[2]],[\"capMask\",[1]],[\"capMask\",[2]],[\"effAdmitted\",[2,6]],[\"effAdmitted\",[1,6]],[\"propValid\",[2,23,16]],[\"propValid\",[2,23,15]],[\"propValid\",[2,26,-5760]],[\"propValid\",[2,26,5761]],[\"propValid\",[2,30,4]],[\"propValid\",[1,30,0]],[\"propIsStr\",[2,109]],[\"propIsStr\",[1,108]],[\"AM.amProfileEventAdmitted\",[2,19]],[\"AM.amProfileEventAdmitted\",[1,19]],[\"AM.amPropI32Default\",[\"constructor\"]],[\"AM.amPropI32Default\",[23]]]}"
+                  "{\"op\":\"encode_ev_batch\",\"flags\":1,\"ep\":5,\"seq\":9,\"recs\":[{\"kind\":2,\"target\":3,\"handler\":4,\"arg3\":5},{\"kind\":4,\"target\":1,\"handler\":2,\"str\":\"h\\u00e9\"}]}"
+                  "{\"op\":\"amev_vec\",\"hex\":\"0201000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"prof\":2}"
+                  "{\"op\":\"encode_ev\",\"rec\":{\"kind\":18,\"target\":1,\"handler\":1,\"str\":\"a\\u0000b\"}}"
+                  "{\"op\":\"encode_ev\",\"rec\":{\"kind\":17,\"target\":1,\"handler\":1,\"arg1\":1}}"
+                  "{\"op\":\"encode_ev\",\"rec\":{\"kind\":16,\"target\":1,\"handler\":1,\"aux\":1}}"
+                  "{\"op\":\"encode_ev\",\"rec\":{\"kind\":15,\"target\":0,\"handler\":1,\"arg0\":256}}"
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode bt) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-create 1 12)))) ",\"prof\":1}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-bind 1 18 1)))) ",\"prof\":1}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-bind 1 10 1)))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-i32 1 23 256)))) ",\"prof\":0}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 2 1 1 nil)) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-create 0 0)))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/bytes-of (list 16))))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (sub bad-trunc 0 48)) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode bad-trail) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-frame 1 0 0 536870912 16)))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/bytes-of (list 3 9))))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-present (mk-pres-entries 9 0 nil))))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-present (mk-pres-entries 8 0 nil))))) ",\"prof\":2}")
+                  (cat "{\"op\":\"ambp\",\"hex\":" (j/encode (w/ambp 0 1 1 (list (w/op-root 0)))) ",\"prof\":2}")
+                  (cat "{\"op\":\"amef\",\"hex\":" (j/encode (w/amef 4 (list (vec 9 6 "native.share\n{}")))) "}")
+                  (cat "{\"op\":\"ammq\",\"hex\":" (j/encode (w/ammq 3 5 800 "hi")) "}"))))
+           (pm (at r 0)) (b-hex (j/jget-str (at r 1) "hex" ""))
+           (r2 (w/run-shim node-bin
+                 (list (cat "{\"op\":\"decode_batch\",\"hex\":" (j/encode b-hex) "}")
+                       (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 3) "hex" "")) ",\"prof\":2}")
+                       (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 4) "hex" "")) ",\"prof\":2}")
+                       (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 5) "hex" "")) ",\"prof\":2}")
+                       (cat "{\"op\":\"amev_vec\",\"hex\":" (j/encode (j/jget-str (at r 6) "hex" "")) ",\"prof\":2}")))))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk (and (not (j/jget-bool pm "evAdmitted" t)) (fx= (j/jget-int pm "viewCount" 0) 13)
+                        (fx= (j/jget-int pm "capMask" 0) 63) (fx= (j/jget-int pm "AM.amPropI32Default" 0) 256)) "proto matrix") 1)
+          (progn
+            (w/chk (and (fx= (j/jget-int (at r2 0) "flags" 0) 1) (fx= (j/jget-int (at r2 0) "epoch" 0) 5)
+                        (fx= (j/jget-int (at r 2) "status" 0) -1) (fx= (j/jget-int (at r2 1) "status" 0) -1)
+                        (fx= (j/jget-int (at r2 2) "status" 0) -1) (fx= (j/jget-int (at r2 3) "status" 0) -1)
+                        (fx= (j/jget-int (at r2 4) "status" 0) -1)) "AMEV batch + malformed") 1)
+          (progn
+            (w/chk (and (j/jget-bool (at r 7) "ok" nil) (fx= (j/jget-int (at r 7) "n" 0) 12) (j/jget-bool (at r 7) "reset" nil)
+                        (not (j/jget-bool (at r 8) "ok" t)) (not (j/jget-bool (at r 9) "ok" t))
+                        (not (j/jget-bool (at r 10) "ok" t)) (not (j/jget-bool (at r 11) "ok" t))
+                        (not (j/jget-bool (at r 12) "ok" t)) (not (j/jget-bool (at r 13) "ok" t))
+                        (not (j/jget-bool (at r 14) "ok" t)) (not (j/jget-bool (at r 15) "ok" t))
+                        (not (j/jget-bool (at r 16) "ok" t)) (not (j/jget-bool (at r 17) "ok" t))
+                        (equal (j/jget-str (at r 18) "msg" "") "pr") (not (j/jget-bool (at r 19) "ok" t))
+                        (j/jget-bool (at r 20) "ok" nil) (j/jget-bool (at r 21) "ok" nil)) "AMBP decode & rejects") 1)
+          (progn
+            (w/chk (and (fx= (j/jget-int (at r 22) "ce" 0) 4)
+                        (equal (j/jget-str (at r 23) "t0" "") "hi") (fx= (j/jget-int (at r 23) "rLen" 0) 36)) "AMEF/AMMQ/AMMR") 1))
+        0)))
+
+)

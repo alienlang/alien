@@ -283,7 +283,7 @@
            (hyg-paths (append (prefix-dir web all nil)
                               (prefix-dir (sh/path-join root "tests/web")
                                 (list "slice_w_host_shim.mjs" "web_test_helpers.aln"
-                                      "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_dev_sw_mods/modal_scroll.aln" "slice_w_host_dev_sw_mods/dev_core.aln" "slice_w_host_dev_sw_mods/dev_recovery_a.aln" "slice_w_host_dev_sw_mods/dev_recovery_b.aln" "slice_w_host_dev_sw_mods/sw.aln" "slice_w_host_test.aln") nil)
+                                      "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_dev_sw_mods/modal_scroll.aln" "slice_w_host_dev_sw_mods/dev_core.aln" "slice_w_host_dev_sw_mods/dev_recovery_a.aln" "slice_w_host_dev_sw_mods/dev_recovery_b.aln" "slice_w_host_dev_sw_mods/sw.aln" "slice_w_host_test.aln" "slice_w_host_mods/common.aln" "slice_w_host_mods/golden.aln" "slice_w_host_mods/protocol.aln" "slice_w_host_mods/host_tx_a.aln" "slice_w_host_mods/host_tx_b.aln" "slice_w_host_mods/phase3.aln" "slice_w_host_mods/gesture_tap.aln" "slice_w_host_mods/gesture_pinch.aln" "slice_w_host_mods/text_unbind.aln" "slice_w_host_mods/text_revision.aln" "slice_w_host_mods/native.aln" "slice_w_host_mods/waves.aln" "slice_w_host_mods/scroll_polish.aln" "slice_w_host_mods/measure.aln" "slice_w_host_mods/reuse_tab.aln") nil)
                               (host-wire-paths root)))
            (sz-paths (append (prefix-dir web core nil) (prefix-dir web shell-fs nil)))
            (sz-r (at (run-shim node-bin (list (cat "{\"op\":\"gz_sizes\",\"paths\":" (j/encode (h/slist-to-vec sz-paths (vec))) "}"))) 0))

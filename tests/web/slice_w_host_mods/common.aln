@@ -1,0 +1,135 @@
+;;; tests/web/slice_w_host_mods/common.aln -- Shared snapshot, batch-record and text-field helpers for slice_w_host_test.aln.
+(module slice_w_host_mods.common
+  (export find-rec-kind el-of el-st flat-recs count-rec-kind filter-rec-kind find-rec-kind-arg1 pan-vx-s16 repeat-str chk-ledger-eq chk-batch-seq chk-all-am-invalid verify-boot-snap val-of ro-of rev-of chk-text-revs tx-join)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+
+  ;; Find first record with matching kind in flat record vector rs, or empty map.
+  (def find-rec-kind ((rs (vec any)) (k i64) (i i64)) -> any
+    (cond ((fx>= i (len rs)) (map)) ((fx= (j/jget-int (at rs i) "kind" -1) k) (at rs i)) (t (find-rec-kind rs k (fx+ i 1)))))
+
+  ;; Return element snapshot map for node id from host snapshot s.
+  (def el-of ((s any) (id str)) -> any (j/jget-map (j/jget-map s "els" (map)) id (map)))
+
+  ;; Return style map for node id from host snapshot s.
+  (def el-st ((s any) (id str)) -> any (j/jget-map (el-of s id) "style" (map)))
+
+  ;; Flatten all batch record lists into one vector for easy event-kind assertions.
+  (def flat-recs ((bs (vec any)) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len bs))
+      acc
+      (flat-recs bs (fx+ i 1) (append-jvec acc (j/jget-vec (at bs i) "recs" (vec)) 0))))
+
+  ;; Append elements of src into dst.
+  (def- append-jvec ((dst (vec any)) (src (vec any)) (i i64)) -> (vec any)
+    (if (fx>= i (len src)) dst (append-jvec (vec-push dst (at src i)) src (fx+ i 1))))
+
+  ;; Count records in flat vec with matching kind.
+  (def count-rec-kind ((rs (vec any)) (k i64) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len rs)) acc
+      (count-rec-kind rs k (fx+ i 1) (if (fx= (j/jget-int (at rs i) "kind" -1) k) (fx+ acc 1) acc))))
+
+  ;; Filter records in rs with matching kind into a new vector.
+  (def filter-rec-kind ((rs (vec any)) (k i64) (i i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i (len rs)) acc
+      (let ((r (at rs i)))
+        (filter-rec-kind rs k (fx+ i 1) (if (fx= (j/jget-int r "kind" -1) k) (vec-push acc r) acc)))))
+
+  ;; Find first record in rs matching both kind and arg1, or empty map.
+  (def find-rec-kind-arg1 ((rs (vec any)) (k i64) (a1 i64) (i i64)) -> (map str any)
+    (cond
+      ((fx>= i (len rs)) (map))
+      ((and (fx= (j/jget-int (at rs i) "kind" -1) k) (fx= (j/jget-int (at rs i) "arg1" -999999) a1)) (at rs i))
+      (t (find-rec-kind-arg1 rs k a1 (fx+ i 1)))))
+
+  ;; Unpack signed 16-bit panVx from packed uint32 arg1 (high 16 bits).
+  (def pan-vx-s16 ((a1 i64)) -> i64
+    (let ((u (fxand (fxshr a1 16) 65535))) (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Build string repeating s n times using O(log n) doubling.
+  (def repeat-str ((s str) (n i64) (acc str)) -> str
+    (cond
+      ((fx<= n 0) acc)
+      ((fx= (fxand n 1) 1) (repeat-str (cat s s) (fxshr n 1) (cat acc s)))
+      (t (repeat-str (cat s s) (fxshr n 1) acc))))
+
+  ;; Assert ledger vector equals expected list of (id . kind) pairs.
+  (def chk-ledger-eq ((led (vec any)) (wants (list (pair i64 i64))) (i i64) (label str)) -> bool
+    (cond
+      ((null wants) (w/chk-eq-i i (len led) (cat label " len")))
+      ((fx>= i (len led)) (w/chk nil (cat label " short")))
+      (t (let ((row (at led i)) (w (car wants)))
+           (w/chk-eq-i (at row 0) (car w) (cat label "[" (str i) "].id"))
+           (w/chk-eq-i (at row 1) (cdr w) (cat label "[" (str i) "].kind"))
+           (chk-ledger-eq led (cdr wants) (fx+ i 1) label)))))
+
+  ;; Format one batch's records as comma-joined "<kind>:<field>" strings (mode 0: kind:kind==16?arg4:arg1, mode 1: kind:arg4, mode 2: kind).
+  (def- fmt-batch-recs ((rs (vec any)) (mode i64) (i i64) (acc str)) -> str
+    (if (fx>= i (len rs))
+      acc
+      (let* ((r (at rs i))
+             (k (j/jget-int r "kind" -1))
+             (tok (cond
+                    ((fx= mode 0) (cat (str k) ":" (str (if (fx= k 16) (j/jget-int r "arg4" -1) (j/jget-int r "arg1" -1)))))
+                    ((fx= mode 1) (cat (str k) ":" (str (j/jget-int r "arg4" -1))))
+                    (t (str k)))))
+        (fmt-batch-recs rs mode (fx+ i 1) (if (fx= i 0) tok (cat acc "," tok))))))
+
+  ;; Assert batches[from..] formatted with mode match exact string list wants.
+  (def chk-batch-seq ((bs (vec any)) (from i64) (mode i64) (wants (list str)) (label str)) -> bool
+    (cond
+      ((null wants) (w/chk-eq-i from (len bs) (cat label " batch len")))
+      ((fx>= from (len bs)) (w/chk nil (cat label " short at " (str from))))
+      (t (w/chk-eq-s (fmt-batch-recs (j/jget-vec (at bs from) "recs" (vec)) mode 0 "") (car wants) (cat label "[" (str from) "]"))
+         (chk-batch-seq bs (fx+ from 1) mode (cdr wants) label))))
+
+  ;; Assert every element of rets[i..] has ok == false and inv == true (AmInvalid).
+  (def chk-all-am-invalid ((rets (vec any)) (i i64) (label str)) -> bool
+    (if (fx>= i (len rets))
+      t
+      (let ((it (at rets i)))
+        (w/chk (and (not (j/jget-bool it "ok" t)) (j/jget-bool it "inv" nil)) (cat label "[" (str i) "] AmInvalid"))
+        (chk-all-am-invalid rets (fx+ i 1) label))))
+
+  ;; Assert full boot snapshot (prof, VIEWPORT record, element 2 layout/text styles, applied, hasTree).
+  (def verify-boot-snap ((s2 any)) -> bool
+    (let* ((el2 (el-of s2 "2")) (st2 (el-st s2 "2"))
+           (vp (at (j/jget-vec (at (j/jget-vec s2 "batches" (vec)) 0) "recs" (vec)) 0)))
+      (h/chk-ivec (j/jget-vec s2 "prof" (vec)) (list 2 63 1) 0 "boot prof")
+      (h/chk-ints vp (list (cons "kind" 1) (cons "arg0" 32) (cons "arg1" 6400) (cons "arg2" 12800) (cons "aux" 1)) "boot vp")
+      (h/chk-strs st2 (list (cons "left" "10px") (cons "top" "20px") (cons "width" "200px")
+                            (cons "whiteSpace" "pre") (cons "overflow" "hidden") (cons "lineHeight" "17.5px")) "boot st2")
+      (w/chk-eq-s (j/jget-str st2 "transform" "x") "" "boot transform empty")
+      (w/chk-eq-s (j/jget-str el2 "text" "") (cat "hello\n" (w/bytes-of (list 226 128 139)) "\nworld") "boot ZWSP")
+      (w/chk-eq-i (at (j/jget-vec s2 "applied" (vec)) 0) 1 "boot applied[0]")
+      (w/chk (j/jget-bool s2 "hasTree" nil) "boot hasTree")
+      (w/chk-eq-i (j/jget-int s2 "main0Id" 0) 1 "boot main0Id")))
+
+  ;; Assert TEXT_CHANGE records match exact (arg1 . str) pairs with target 4, handler 88, and non-zero even revisions.
+  (def chk-text-revs ((rs (vec any)) (wants (list (pair i64 str))) (i i64)) -> bool
+    (cond
+      ((null wants) (w/chk-eq-i i (len rs) "TEXT_CHANGE count"))
+      ((fx>= i (len rs)) (w/chk nil (cat "TEXT_CHANGE short at " (str i))))
+      (t (let* ((r (at rs i)) (w (car wants)) (a1 (j/jget-int r "arg1" -1)))
+           (w/chk-eq-i (j/jget-int r "target" -1) 4 (cat "TEXT_CHANGE[" (str i) "].target"))
+           (w/chk-eq-i (j/jget-int r "handler" -1) 88 (cat "TEXT_CHANGE[" (str i) "].handler"))
+           (w/chk (and (fx> a1 0) (fx= (fxand a1 1) 0)) (cat "TEXT_CHANGE[" (str i) "] non-zero even"))
+           (w/chk-eq-i a1 (car w) (cat "TEXT_CHANGE[" (str i) "].arg1"))
+           (w/chk-eq-s (j/jget-str r "str" "") (cdr w) (cat "TEXT_CHANGE[" (str i) "].str"))
+           (chk-text-revs rs (cdr wants) (fx+ i 1))))))
+
+  ;; Extract the DOM value of fake element id from a host snapshot ("?" when never written).
+  (def val-of ((s any) (id str)) -> str (j/jget-str (el-of s id) "val" "?"))
+
+  ;; Read-only flag of fake element id (dflt when the host never set it).
+  (def ro-of ((s any) (id str) (dflt bool)) -> bool (j/jget-bool (el-of s id) "ro" dflt))
+
+  ;; Last applied or typed TEXT_REV of fake element id (-1 when unset).
+  (def rev-of ((s any) (id str)) -> i64 (j/jget-int (el-of s id) "rev" -1))
+
+  ;; Concatenate shim command groups in order.
+  (def tx-join ((groups (list (list str)))) -> (list str)
+    (if (null groups) nil (append (car groups) (tx-join (cdr groups)))))
+
+)

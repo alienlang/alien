@@ -1,0 +1,162 @@
+;;; tests/web/slice_w_host_mods/waves.aln -- Reconciler and wave regression checks for slice_w_host_test.aln.
+(module slice_w_host_mods.waves
+  (export run-reconciler-and-wave-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+  (import slice_w_host_mods.scroll_polish :only (run-scroll-polish-a run-scroll-polish-b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Reconciler AM_P_CONTENT_MODE + Wave 16B/22B/24B/25C/26D + Scroll/Gesture Polish (8 tests)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Assert all raw Wave 22B/24B/25C JS-runtime values in Pure Alien and return dynamic pass count.
+  (def- verify-waves-extra ((we any) (az any) (mhd any) (w25r (vec any)) (w25s any)) -> i64
+    (let ((ho (j/jget-map we "handoff" (map))) (st (j/jget-map we "stale" (map)))
+          (pa (j/jget-map we "paste" (map))) (lp (j/jget-vec we "lp" (vec)))
+          (dr (j/jget-map we "drop" (map))) (inv0 (j/jget-vec we "inv0" (vec)))
+          (wm (j/jget-vec we "wMax" (vec))))
+      (w/t-sum
+        (list
+          (progn
+            (w/chk-eq-i (j/jget-int we "destN" 0) 1 "native destroy-on-throw")
+            (w/chk-eq-i (j/jget-int we "rafN" 0) 1 "strict rAF receiver")
+            (w/chk-eq-i (j/jget-int we "nanCount" -1) 0 "wheel after pan no NaN")
+            (w/chk (and (fx= (j/jget-int ho "tm" -1) 0) (not (j/jget-bool ho "has15" t))
+                        (j/jget-bool ho "has16" nil) (fx> (j/jget-int ho "end15" 0) 0)) "wheel->pan handoff")
+            (w/chk (and (fx= (j/jget-int st "kind8" 0) 16) (j/jget-bool st "has16" nil)
+                        (fx= (j/jget-int we "ledSize" -1) 0)) "stale wheel timer safe")
+            (w/chk (and (fx= (j/jget-int pa "n" 0) 1) (fx<= (j/jget-int pa "utf8" 99999) 65535)
+                        (fx= (j/jget-int pa "len" 0) 65534)) "UTF-8 paste cap at 65534") 1)
+          (progn
+            (h/chk-ivec lp (list 1 1 0) 0 "single long-press timer")
+            (w/chk (and (fx= (j/jget-int we "amGClr" -1) 0) (fx= (j/jget-int we "panKind" 0) 16)
+                        (fx= (j/jget-int we "dupFired" -1) 0) (fx= (j/jget-int we "dupSize" 0) 1)
+                        (fx= (j/jget-int we "p3Kind" 0) 15) (fx= (j/jget-int we "p3Size" 0) 2)) "touch reset/dup/3-finger")
+            (w/chk (and (not (j/jget-bool we "has13" t)) (fx= (at wm 0) 4096) (fx< (j/jget-int we "recMaxArg0" 9999) 4096)
+                        (fx= (j/jget-int we "wMin" 0) 16) (fx> (j/jget-int we "recMinArg0" 0) 16)) "wheel NaN/clamp bounds") 1)
+          (progn
+            (h/chk-all-bool (j/jget-vec we "badTypesHits" (vec)) nil 0 "w24b bad-types all rejected")
+            (w/chk (and (j/jget-bool we "writeRet" nil) (fx= (j/jget-int we "writeByte3" 0) 4)) "host.write survives mem.grow")
+            (w/chk (and (fx= (j/jget-int dr "tSent" -1) 0) (fx= (j/jget-int dr "clr" 0) 2) (fx= (j/jget-int dr "lOff" 0) 1)
+                        (not (j/jget-bool dr "hasTap9" t)) (not (j/jget-bool dr "hasSess9" t))
+                        (fx= (j/jget-int dr "amG2" -1) 0) (not (j/jget-bool dr "hasEl2" t))) "Reconciler.drop clears timers/ledger")
+            (w/chk (and (j/jget-bool we "liveT" nil) (not (j/jget-bool we "liveF" t))
+                        (fx= (len (j/jget-vec we "doneC" (vec))) 2)) "Host live epoch & dispatch errors")
+            (w/chk (and (fx= (at inv0 0) 50) (fx= (at inv0 1) 40) (fx= (j/jget-int we "packNaN" -1) 0)
+                        (fx= (j/jget-int we "evInfLen" 0) 44) (j/jget-bool we "pinvFin" nil)
+                        (fx<= (j/jget-int we "pinvAbs" 999999999) (j/jget-int we "q4Max" 0))
+                        (fx= (j/jget-int we "elPSize" 0) 1) (not (j/jget-bool we "elPHas2" t))) "R357 bounds & pointer cap")
+            (w/chk (and (equal (j/jget-str az "msg" "") "id")
+                        (not (j/jget-bool (j/jget-map mhd "state" (map)) "amModal" t))
+                        (equal (j/jget-str (at w25r 0) "msg" "") "0")
+                        (not (has (j/jget-map w25s "els" (map)) "2"))) "AMEF id=0 + dispose + unreachable") 1))
+        0)))
+
+  ;; Run Wave 26D (props 30..32, event 19, amPropI32Default, form props + IME guard, AM_EV_LIFECYCLE singleton) and return pass count.
+  (def- run-wave26d-tests ((node-bin str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin
+                (list
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,30,0]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,30,4]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,30,5]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[1,30,0]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,31,0]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,31,4]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,31,5]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[1,31,0]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,32,0]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,32,1]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[2,32,2]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"propValid\",[1,32,0]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"AM.amProfileEventAdmitted\",[2,19]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"AM.amProfileEventAdmitted\",[1,19]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"AM.amProfileEventAdmitted\",[2,20]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"AM.amPropI32Default\",[\"constructor\"]]]}"
+                  "{\"op\":\"proto\",\"qs\":[[\"AM.amPropI32Default\",[23]]]}"
+                  ;; Form props + IME composition guard + AM_EV_LIFECYCLE singleton batches
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"wave26d_form\"},{\"k\":\"lifecycle\",\"v\":-1},{\"k\":\"lifecycle\",\"v\":5},{\"k\":\"lifecycle\",\"v\":1.5},{\"k\":\"busy\",\"v\":true},{\"k\":\"lifecycle\",\"v\":1},{\"k\":\"busy\",\"v\":false},{\"k\":\"lifecycle\",\"v\":4},{\"k\":\"tick\"}]}"
+                  "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"destroy\"},{\"k\":\"lifecycle\",\"v\":0}]}")))
+           (rets (j/jget-vec (at r 18) "rets" (vec)))
+           (fm (at rets 0))
+           (s1 (j/jget-map fm "s1" (map))) (s2 (j/jget-map fm "s2" (map))) (s3 (j/jget-map fm "s3" (map)))
+           (bs (j/jget-vec (at r 19) "batches" (vec)))
+           (b1 (j/jget-vec (at bs 1) "recs" (vec))) (b2 (j/jget-vec (at bs 2) "recs" (vec)))
+           (drets (j/jget-vec (at r 20) "rets" (vec))))
+      (w/chk (and (j/jget-bool (at r 0) "propValid" nil) (j/jget-bool (at r 1) "propValid" nil)
+                  (not (j/jget-bool (at r 2) "propValid" t)) (not (j/jget-bool (at r 3) "propValid" t))
+                  (j/jget-bool (at r 4) "propValid" nil) (j/jget-bool (at r 5) "propValid" nil)
+                  (not (j/jget-bool (at r 6) "propValid" t)) (not (j/jget-bool (at r 7) "propValid" t))
+                  (j/jget-bool (at r 8) "propValid" nil) (j/jget-bool (at r 9) "propValid" nil)
+                  (not (j/jget-bool (at r 10) "propValid" t)) (not (j/jget-bool (at r 11) "propValid" t))
+                  (j/jget-bool (at r 12) "AM.amProfileEventAdmitted" nil)
+                  (not (j/jget-bool (at r 13) "AM.amProfileEventAdmitted" t))
+                  (not (j/jget-bool (at r 14) "AM.amProfileEventAdmitted" t))
+                  (fx= (j/jget-int (at r 15) "AM.amPropI32Default" -1) 0)
+                  (fx= (j/jget-int (at r 16) "AM.amPropI32Default" -1) 256)) "w26d protocol gates + defaults")
+      (w/chk (and (equal (j/jget-str s1 "type" "") "password") (equal (j/jget-str s1 "ekh" "") "send")
+                  (equal (j/jget-str s1 "val" "") "init")
+                  (equal (j/jget-str s2 "type" "") "text") (equal (j/jget-str s2 "im" "") "numeric")
+                  (fx= (j/jget-int s2 "bn" 0) 1) (fx= (j/jget-int s3 "fn" 0) 1)
+                  (fx= (j/jget-int fm "nMid" -1) 0) (equal (j/jget-str fm "vMid" "") "nihon")
+                  (fx= (j/jget-int fm "nEnd" 0) 1) (equal (j/jget-str fm "sEnd" "") (w/bytes-of (list 230 151 165 230 156 172)))
+                  (equal (j/jget-str fm "tEmail" "") "email") (fx= (j/jget-int fm "nRes" 0) 2)) "w26d form + IME guard")
+      (w/chk (and (eq (at rets 1) (j/json-false)) (eq (at rets 2) (j/json-false)) (eq (at rets 3) (j/json-false))
+                  (eq (at rets 4) (j/json-true)) (eq (at rets 5) (j/json-true))
+                  (fx>= (len bs) 3) (fx= (len b1) 1) (fx= (j/jget-int (at b1 0) "kind" 0) 19) (fx= (j/jget-int (at b1 0) "arg0" 0) 1)
+                  (fx= (len b2) 1) (fx= (j/jget-int (at b2 0) "kind" 0) 19) (fx= (j/jget-int (at b2 0) "arg0" 0) 4)
+                  (eq (at drets 1) (j/json-false))) "w26d AM_EV_LIFECYCLE singleton batches")
+      1))
+
+  ;; Run Reconciler AM_P_CONTENT_MODE + Wave 16B/22B/24B/25C/26D + scroll/gesture polish and return dynamic pass count.
+  (def run-reconciler-and-wave-tests ((node-bin str)) -> i64 !exec
+    (let* ((mk-img (lambda ((m i64))
+                     (w/ambp 1 1 1 (append (list (w/op-create 1 0) (w/op-create 2 7) (w/op-create 3 0) (w/op-root 1)
+                                                 (w/op-insert 1 2 0) (w/op-insert 1 3 1)
+                                                 (w/op-frame 1 0 0 1600 1600) (w/op-frame 2 0 0 800 800) (w/op-frame 3 0 0 800 800)
+                                                 (w/op-i32 3 18 1))
+                                           (if (fx< m -10) nil (list (w/op-i32 2 18 m)))))))
+           (img1 (w/ambp 1 1 1 (list (w/op-create 1 7) (w/op-root 1) (w/op-frame 1 0 0 800 800))))
+           (amef-zero (w/amef 1 (list (vec 0 3 ""))))
+           (amef2 (w/amef 7 (list (vec 1 1 "") (vec 2 3 ""))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; AM_P_CONTENT_MODE 0/1/2/99 + updates
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (funcall mk-img 1)) "}") "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (funcall mk-img 2)) "}") "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (funcall mk-img 99)) "}") "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode img1) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-i32 1 18 1)))) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-i32 1 18 2)))) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; Wave 16B: same-patch create+delete, delete+recreate, destroy+ac+viewport
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":true,\"viewEpoch\":1,\"frameSeq\":1,\"ops\":[{\"op\":1,\"id\":1,\"kind\":1},{\"op\":2,\"id\":1},{\"op\":1,\"id\":99,\"kind\":1},{\"op\":5,\"id\":99}]}},{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":false,\"viewEpoch\":2,\"frameSeq\":2,\"ops\":[{\"op\":1,\"id\":2,\"kind\":1},{\"op\":7,\"parent\":1,\"child\":2,\"index\":0}]}},{\"k\":\"prep_pub\",\"patch\":{\"reset\":false,\"viewEpoch\":3,\"frameSeq\":3,\"ops\":[{\"op\":4,\"parent\":1,\"child\":2},{\"op\":5,\"id\":2},{\"op\":1,\"id\":2,\"kind\":1}]}},{\"k\":\"destroy\",\"ac\":true},{\"k\":\"vp\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; Wave 22B + 24B + 25C extra JS runtime checks + unreachable node + zero-id AMEF + ModalHistory.dispose
+                  (cat "{\"op\":\"misc\",\"kind\":\"waves_extra\",\"amef2Hex\":" (j/encode amef2) "}")
+                  (cat "{\"op\":\"amef\",\"hex\":" (j/encode amef-zero) "}")
+                  "{\"op\":\"mh_new\",\"hostId\":\"h25\",\"active\":1,\"entries\":[{\"amModal\":true,\"amBase\":false,\"hostId\":\"h25\",\"markerSeq\":1}]}"
+                  "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"dispose\"}]}"
+                  ;; Wave 25C unreachable node + Wave 22B scroll_to + destroy
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"prep_pub\",\"empty\":true,\"patch\":{\"reset\":true,\"viewEpoch\":1,\"frameSeq\":1,\"ops\":[{\"op\":1,\"id\":1,\"kind\":1},{\"op\":1,\"id\":2,\"kind\":4},{\"op\":2,\"id\":1}]}},{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":true,\"viewEpoch\":1,\"frameSeq\":1,\"ops\":[{\"op\":1,\"id\":1,\"kind\":1},{\"op\":2,\"id\":1},{\"op\":12,\"id\":1,\"x\":0,\"y\":0,\"w\":100,\"h\":100},{\"op\":1,\"id\":2,\"kind\":8},{\"op\":7,\"parent\":1,\"child\":2,\"index\":0},{\"op\":12,\"id\":2,\"x\":0,\"y\":0,\"w\":100,\"h\":100}]}},{\"k\":\"prep_pub\",\"pub\":true,\"patch\":{\"reset\":false,\"viewEpoch\":2,\"frameSeq\":2,\"ops\":[{\"op\":14,\"id\":2,\"target\":40,\"jump\":1},{\"op\":4,\"parent\":1,\"child\":2},{\"op\":5,\"id\":2}]}}]}" "{\"op\":\"h_snap\"}"))))
+      (let ((im1 (at r 1)) (im2 (at r 3)) (im99 (at r 5)) (imu (at r 9))
+            (w16r (j/jget-vec (at r 11) "rets" (vec))) (w16s (at r 12))
+            (we (at r 13)) (az (at r 14)) (mhd (at r 16))
+            (w25r (j/jget-vec (at r 18) "rets" (vec))) (w25s (at r 19)))
+        (w/t-sum
+          (list
+            (progn
+              (w/chk (and (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map im1 "els" (map)) "2" (map)) "style" (map)) "objectFit" "") "cover")
+                          (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map im2 "els" (map)) "2" (map)) "style" (map)) "objectFit" "") "fill")
+                          (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map im99 "els" (map)) "2" (map)) "style" (map)) "objectFit" "") "contain")) "AM_P_CONTENT_MODE init") 1)
+            (progn (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map imu "els" (map)) "1" (map)) "style" (map)) "objectFit" "") "fill" "AM_P_CONTENT_MODE update") 1)
+            (progn (w/chk (and (j/jget-bool (at w16r 0) "ok" nil) (not (j/jget-bool (at w16r 2) "ok" t))
+                               (j/jget-bool (at w16r 3) "acAb" nil) (not (has (j/jget-map w16s "els" (map)) "99"))) "wave16b red-team") 1)
+            (verify-waves-extra we az mhd w25r w25s)
+            (run-wave26d-tests node-bin)
+            (progn (run-scroll-polish-a node-bin) (run-scroll-polish-b node-bin)))
+          0))))
+
+)

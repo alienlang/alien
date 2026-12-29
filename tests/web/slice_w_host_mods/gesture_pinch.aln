@@ -1,0 +1,107 @@
+;;; tests/web/slice_w_host_mods/gesture_pinch.aln -- Gesture PINCH, PAN and permit checks for slice_w_host_test.aln.
+(module slice_w_host_mods.gesture_pinch
+  (export run-gesture-pinch-pan-permit-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import web_test_helpers :as h)
+  (import slice_w_host_mods.common :only (flat-recs filter-rec-kind find-rec-kind-arg1 chk-ledger-eq chk-batch-seq chk-text-revs pan-vx-s16))
+
+  ;; Run Section 5B (PINCH, PAN, direct-flush order, trusted/scripted permits, rAF effects, unbind PAN, amRev) and return pass count.
+  (def run-gesture-pinch-pan-permit-tests ((node-bin str)) -> i64 !exec
+    (let* ((p-pinch (w/base-tree 1 (list (w/op-bind 2 15 50))))
+           (p-pan (w/base-tree 1 (list (w/op-bind 2 16 51) (w/op-i32 1 23 512))))
+           (p-pan1 (w/base-tree 1 (list (w/op-bind 2 16 51))))
+           (p-unb-pan (w/ambp 0 1 2 (list (w/op-bind 2 16 0))))
+           (p-unb-tap (w/ambp 0 1 2 (list (w/op-bind 3 2 0))))
+           (p-ti (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 4 6) (w/op-root 1) (w/op-insert 1 4 0)
+                                     (w/op-bind 4 4 88) (w/op-frame 1 0 0 6400 12800) (w/op-frame 4 0 2400 3200 640))))
+           (ef-2sh (w/amef 1 (list (vec 11 6 "native.share\n{\"text\":\"hi\"}") (vec 12 6 "native.share\n{\"text\":\"hi\"}"))))
+           (ef-1sh (w/amef 1 (list (vec 13 6 "native.share\n{\"text\":\"hi\"}"))))
+           (ef-raf (w/amef 1 (list (vec 1 2 "a") (vec 2 6 "native.share\n{\"text\":\"hi\"}") (vec 3 2 "b"))))
+           (r (w/run-shim node-bin
+                (list
+                  ;; PINCH-only + ledger during & after + exact [[0,256],[1,512],[2,512]] + ctrl+wheel
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pinch) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"touchmove\",\"ev\":{\"touches\":[{\"clientX\":1,\"clientY\":1}]}},{\"k\":\"disp\",\"id\":2,\"t\":\"touchstart\",\"ev\":{\"touches\":[{\"clientX\":0,\"clientY\":0},{\"clientX\":100,\"clientY\":0}]}},{\"k\":\"disp\",\"id\":2,\"t\":\"touchmove\",\"ev\":{\"touches\":[{\"clientX\":0,\"clientY\":0},{\"clientX\":200,\"clientY\":0}]}}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"touchend\",\"ev\":{\"touches\":[]}},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"wheel\",\"ev\":{\"ctrlKey\":false,\"deltaY\":5}},{\"k\":\"disp\",\"id\":2,\"t\":\"wheel\",\"ev\":{\"ctrlKey\":true,\"deltaY\":-10,\"clientX\":5,\"clientY\":5}}]}"
+                  ;; PAN-bound: touchAction none, captured==1, [[0,0,0],[1,160,0],[3,0,0]], panVx==100
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pan) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":2,\"t\":\"pointerdown\",\"ev\":{\"pointerId\":1,\"clientX\":10,\"clientY\":10}}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"adv\",\"ms\":100},{\"k\":\"disp\",\"id\":2,\"t\":\"pointermove\",\"ev\":{\"pointerId\":1,\"clientX\":30,\"clientY\":10}},{\"k\":\"disp\",\"id\":2,\"t\":\"pointercancel\",\"ev\":{\"pointerId\":1}},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; Direct flushes rAF first ["15","2"] then revalidates & drops TAP ([1])
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pinch) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"rc\":0},{\"rc\":0},{\"patch\":" (j/encode p-unb-tap) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"direct\",\"ev\":{\"kind\":2,\"target\":3,\"handler\":77,\"arg3\":1},\"domEv\":{\"isTrusted\":true,\"type\":\"click\",\"eventPhase\":2}}]}" "{\"op\":\"h_snap\"}"
+                  ;; Trusted click permit [[11,0],[12,-31]] + scripted click [13,-31]
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 nil)) ",\"effects\":" (j/encode ef-2sh) "},{\"patch\":" (j/encode (w/ambp 0 1 3 nil)) ",\"effects\":" (j/encode ef-1sh) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":false}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; Flushed rAF turn effects run FIFO ["a","b"] with permit=null (arg1=2 -> -31)
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"logEff\":true,\"tree\":" (j/encode p-pinch) "}")
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 nil)) ",\"effects\":" (j/encode ef-raf) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  ;; Unbind PAN -> no touch action + TEXT_CHANGE amRev rollover (all 6 inputs)
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pan1) "}") "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-unb-pan) "}]}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                  (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-ti) "}")
+                  "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":4,\"val\":\"a\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"val\":\"ab\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"val\":\"abc\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"amRev\":3,\"val\":\"odd-healed\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"amRev\":4294967294,\"val\":\"roll-even\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"set_el\",\"id\":4,\"amRev\":4294967295,\"val\":\"roll-odd\"},{\"k\":\"disp\",\"id\":4,\"t\":\"input\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+           (r-pi1 (at r 1)) (s-pi1 (at r 2)) (s-pi2 (at r 4)) (r-pi3 (at r 5))
+           (s-pa1 (at r 8)) (s-pa2 (at r 10))
+           (s-fl1 (at r 14)) (s-fl2 (at r 16))
+           (s-sh1 (at r 20)) (s-sh2 (at r 22))
+           (s-rf (at r 26)) (s-ub0 (at r 28)) (s-ub (at r 31)) (s-ti (at r 34)))
+      (w/t-sum
+        (list
+          (let* ((bs (j/jget-vec s-pi2 "batches" (vec)))
+                 (prs (filter-rec-kind (j/jget-vec (at bs (fx- (len bs) 1)) "recs" (vec)) 15 0 (vec))))
+            (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map s-pi1 "els" (map)) "2" (map)) "style" (map)) "touchAction" "") "pan-y" "PINCH pan-y")
+            (w/chk (and (not (j/jget-bool (at (j/jget-vec r-pi1 "rets" (vec)) 0) "dp" t))
+                        (j/jget-bool (at (j/jget-vec r-pi1 "rets" (vec)) 2) "dp" nil)
+                        (not (j/jget-bool (at (j/jget-vec r-pi3 "rets" (vec)) 0) "dp" t))
+                        (j/jget-bool (at (j/jget-vec r-pi3 "rets" (vec)) 1) "dp" nil)) "PINCH touchmove & wheel preventDefault")
+            (chk-ledger-eq (j/jget-vec s-pi1 "ledger" (vec)) (list (cons 2 15)) 0 "PINCH active ledger")
+            (w/chk-eq-i (len (j/jget-vec s-pi2 "ledger" (vec))) 0 "PINCH ledger cleared")
+            (w/chk (and (fx= (len prs) 3)
+                        (fx= (j/jget-int (at prs 0) "arg4" -1) 0) (fx= (j/jget-int (at prs 0) "arg0" -1) 256)
+                        (fx= (j/jget-int (at prs 1) "arg4" -1) 1) (fx= (j/jget-int (at prs 1) "arg0" -1) 512)
+                        (fx= (j/jget-int (at prs 2) "arg4" -1) 2) (fx= (j/jget-int (at prs 2) "arg0" -1) 512)) "PINCH exact [[0,256],[1,512],[2,512]]") 1)
+          (let* ((e2 (j/jget-map (j/jget-map s-pa1 "els" (map)) "2" (map)))
+                 (bs (j/jget-vec s-pa2 "batches" (vec)))
+                 (prs (j/jget-vec (at bs (fx- (len bs) 1)) "recs" (vec))))
+            (w/chk-eq-s (j/jget-str (j/jget-map e2 "style" (map)) "touchAction" "") "none" "PAN touchAction none")
+            (w/chk-eq-i (j/jget-int e2 "cap" 0) 1 "PAN captured == 1")
+            (w/chk (and (fx= (len prs) 3)
+                        (fx= (j/jget-int (at prs 0) "arg4" -1) 0) (fx= (j/jget-int (at prs 0) "arg0" -1) 0) (fx= (j/jget-int (at prs 0) "arg2" -1) 0)
+                        (fx= (j/jget-int (at prs 1) "arg4" -1) 1) (fx= (j/jget-int (at prs 1) "arg0" -1) 160) (fx= (j/jget-int (at prs 1) "arg2" -1) 0)
+                        (fx= (j/jget-int (at prs 2) "arg4" -1) 3) (fx= (j/jget-int (at prs 2) "arg0" -1) 0) (fx= (j/jget-int (at prs 2) "arg2" -1) 0)
+                        (fx= (pan-vx-s16 (j/jget-int (at prs 1) "arg1" 0)) 100)) "PAN exact deltas + panVx 100") 1)
+          (progn
+            (chk-batch-seq (j/jget-vec s-fl1 "batches" (vec)) 1 2 (list "15" "2") "direct-flush order [15,2]")
+            (let ((b2 (j/jget-vec s-fl2 "batches" (vec))))
+              (w/chk (and (fx= (len b2) 4) (fx= (len (j/jget-vec (at b2 3) "recs" (vec))) 1)) "direct-flush revalidates [1]")) 1)
+          (let* ((rs1 (flat-recs (j/jget-vec s-sh1 "batches" (vec)) 0 (vec)))
+                 (rs2 (flat-recs (j/jget-vec s-sh2 "batches" (vec)) 0 (vec))))
+            (w/chk (and (fx= (j/jget-int s-sh1 "shared" 0) 1) (fx= (j/jget-int s-sh2 "shared" 0) 1)
+                        (fx= (j/jget-int (find-rec-kind-arg1 rs1 9 11 0) "arg2" -99) 0)
+                        (fx= (j/jget-int (find-rec-kind-arg1 rs1 9 12 0) "arg2" -99) -31)
+                        (fx= (j/jget-int (find-rec-kind-arg1 rs2 9 13 0) "arg2" -99) -31))
+                   "trusted click [[11,0],[12,-31]] + scripted [13,-31]") 1)
+          (let ((rsf (flat-recs (j/jget-vec s-rf "batches" (vec)) 0 (vec))))
+            (h/chk-svec (j/jget-vec s-rf "logs" (vec)) (list "a" "b") 0 "rAF effects FIFO order")
+            (w/chk (and (fx= (j/jget-int s-rf "shared" -1) 0)
+                        (fx= (j/jget-int (find-rec-kind-arg1 rsf 9 2 0) "arg2" -99) -31)) "rAF effect arg1=2 -> -31") 1)
+          (let ((ub0e2 (j/jget-map (j/jget-map s-ub0 "els" (map)) "2" (map)))
+                (ube2 (j/jget-map (j/jget-map s-ub "els" (map)) "2" (map))))
+            (w/chk-eq-s (j/jget-str (j/jget-map ub0e2 "style" (map)) "touchAction" "") "none" "PAN initial touchAction none")
+            (w/chk-eq-s (j/jget-str (j/jget-map ube2 "style" (map)) "touchAction" "x") "" "unbind PAN leaves no touch action")
+            (w/chk-eq-i (len (j/jget-vec ube2 "bKeys" (vec))) 0 "unbind PAN clears committed binding") 1)
+          (progn
+            (chk-text-revs (filter-rec-kind (flat-recs (j/jget-vec s-ti "batches" (vec)) 1 (vec)) 4 0 (vec))
+              (list (cons 2 "a") (cons 4 "ab") (cons 6 "abc") (cons 4 "odd-healed") (cons 2 "roll-even") (cons 2 "roll-odd")) 0) 1))
+        0)))
+
+)
