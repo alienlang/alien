@@ -6,10 +6,14 @@
 ;;; Pure (--caps none --strict-types); prints 0 on pass.
 ;;; Implementation lives by topic under tests/audio_rt/a64_audit_mods/; this file keeps the original entry point.
 
+(import audio_rt.sched :as sc)
 (import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.a64_enc :as enc)
 (import audio_rt.obj_macho :as om)
-(import audio_rt_test_helpers :only (first-fail))
-(import a64_audit_mods.a64_common :only (must-elf must-macho))
+(import audio_rt.a64_audit :as au)
+(import audio_rt_test_helpers :only (first-fail u32-at))
+(import compiler.check_helpers :only (bool-cases))
+(import a64_audit_mods.a64_common :only (must-elf must-macho neg-elf neg-macho patch-u32))
 (import a64_audit_mods.a64_programs :only (synth-feature-prog t-positive t-decoder-closed))
 (import a64_audit_mods.s65_s66 :only (t-neg-s65 t-neg-s66-a t-neg-s66-b))
 (import a64_audit_mods.bundle_redteam :only (t-a64-bundle t-neg-redteam-flow t-neg-w32-views))
@@ -17,7 +21,7 @@
 (import a64_audit_mods.h1_3llm :only (t-neg-h1-ro-const-ranges t-3llm-audit-fixes))
 (import a64_audit_mods.r2 :only (t-r2-3llm-fixes))
 (import a64_audit_mods.bomb :only (t-a64-obj-dec-bomb-guards t-link-elf-nobits-guards t-a64-cfg-chk-dom-linear))
-(import a64_audit_mods.far_object :only (t-neg-far-loop-exit t-checked-profile t-neg-object-rules t-neg-c11-rules t-neg-entry-roles))
+(import a64_audit_mods.far_object :only (fn-swap t-neg-far-loop-exit t-checked-profile t-neg-object-rules t-neg-c11-rules t-neg-entry-roles))
 (import a64_audit_mods.cfg_flow :only (t-neg-cfg-rules t-neg-flow-rules))
 (import a64_audit_mods.access_table :only (t-neg-access-rules t-neg-table-rules))
 

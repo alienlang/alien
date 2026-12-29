@@ -4,6 +4,13 @@
 ;;; Pure (--caps none --strict-types); prints 0 on pass.
 ;;; Implementation lives by topic under tests/audio_rt/x64_audit_mods/; this file keeps the original entry point.
 
+(import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.x64_obj_dec :as od)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt_test_helpers :only (u32-at))
+(import compiler.check_helpers :only (bool-cases))
+(import x64_audit_mods.x64_common :only (sym-of le32))
+(import x64_audit_mods.patch :only (with-elf neg-elf patch-rodata must-accept))
 (import x64_audit_mods.positive_core :only (t-positive-audits t-mutants-core))
 (import x64_audit_mods.mxcsr_c11 :only (t-mutants-mxcsr-flow t-mutants-c11-disp))
 (import x64_audit_mods.h1_h5 :only (t-mutants-h1-h2 t-mutants-h5-m1-m2-m3-m5))
