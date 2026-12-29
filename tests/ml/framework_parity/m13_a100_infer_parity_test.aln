@@ -1279,68 +1279,21 @@
                    (and (eq (car sw0) 'ok) (err-code-p sw1 "ERR_UNSUPPORTED")))
             'pass))))))
 
-;; Returns C11 source for a minimal 2-rank shared-memory IPC NCCL mock used by test-dist-2rank-preflight!.
-(def- mock-ipc-nccl-src () -> str
-  (cat "#define _GNU_SOURCE\n"
-       "#include <fcntl.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "#include <sys/mman.h>\n#include <time.h>\n#include <unistd.h>\n#include \"rt_device_abi.h\"\n"
-       "#define MAX_CHUNK 16384u\n"
-       "typedef struct { uint32_t seq[2]; uint32_t ack[2]; uint8_t buf[2][MAX_CHUNK]; } IpcShm;\n"
-       "typedef struct { int rank, nranks; uint32_t step; IpcShm *shm; } IpcComm;\n"
-       "static int wait_u32(uint32_t *slot, uint32_t want) {\n"
-       "  struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);\n"
-       "  while (__atomic_load_n(slot, __ATOMIC_ACQUIRE) < want) {\n"
-       "    clock_gettime(CLOCK_MONOTONIC, &t1);\n"
-       "    if ((t1.tv_sec - t0.tv_sec) >= 10) return 0;\n"
-       "    struct timespec sl = {0, 200000}; nanosleep(&sl, NULL);\n"
-       "  }\n  return 1;\n}\n"
-       "ncclResult_t ncclGetVersion(int *v) {\n  if (v) *v = 22105;\n  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclGetUniqueId(ncclUniqueId *u) {\n"
-       "  if (u) { memset(u, 0, sizeof(*u)); memcpy(u->internal, \"MOCK_IPC_2R\", 11); }\n"
-       "  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclCommInitRank(ncclComm_t *c, int nranks, ncclUniqueId u, int rank) {\n"
-       "  (void)u; const char *p = getenv(\"ALIEN_ML_MOCK_IPC_FILE\");\n"
-       "  if (!p || nranks != 2 || rank < 0 || rank >= 2) return 4;\n"
-       "  int fd = open(p, O_RDWR); if (fd < 0) return 1;\n"
-       "  IpcShm *s = (IpcShm *)mmap(NULL, sizeof(IpcShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);\n"
-       "  close(fd); if (s == MAP_FAILED) return 1;\n"
-       "  IpcComm *mc = (IpcComm *)calloc(1, sizeof(*mc));\n"
-       "  if (!mc) { munmap(s, sizeof(IpcShm)); return 1; }\n"
-       "  mc->rank = rank; mc->nranks = nranks; mc->shm = s;\n"
-       "  if (c) *c = (ncclComm_t)mc;\n  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclCommDestroy(ncclComm_t c) {\n"
-       "  IpcComm *mc = (IpcComm *)c;\n"
-       "  if (mc) { if (mc->shm) munmap(mc->shm, sizeof(IpcShm)); free(mc); }\n"
-       "  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclCommAbort(ncclComm_t c) { return ncclCommDestroy(c); }\n"
-       "ncclResult_t ncclCommGetAsyncError(ncclComm_t c, ncclResult_t *e) {\n"
-       "  (void)c;\n  if (e) *e = ncclSuccess;\n  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclGroupStart(void) { return ncclSuccess; }\n"
-       "ncclResult_t ncclGroupEnd(void) { return ncclSuccess; }\n"
-       "ncclResult_t ncclAllGather(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclComm_t c, CUstream st) {\n"
-       "  (void)st; IpcComm *mc = (IpcComm *)c; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
-       "  size_t nb = n * es; if (!mc || !mc->shm || nb > MAX_CHUNK) return 4;\n"
-       "  int r = mc->rank, peer = 1 - r; uint32_t s = ++mc->step;\n"
-       "  memcpy(mc->shm->buf[r], sb, nb);\n"
-       "  __atomic_store_n(&mc->shm->seq[r], s, __ATOMIC_RELEASE);\n"
-       "  if (!wait_u32(&mc->shm->seq[peer], s)) return 1;\n"
-       "  memcpy((uint8_t *)rb + (size_t)r * nb, mc->shm->buf[r], nb);\n"
-       "  memcpy((uint8_t *)rb + (size_t)peer * nb, mc->shm->buf[peer], nb);\n"
-       "  __atomic_store_n(&mc->shm->ack[r], s, __ATOMIC_RELEASE);\n"
-       "  if (!wait_u32(&mc->shm->ack[peer], s)) return 1;\n"
-       "  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclAllReduce(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t c, CUstream st) {\n"
-       "  (void)op; (void)c; (void)st; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
-       "  if (sb && rb && sb != rb && n > 0) memmove(rb, sb, n * es);\n"
-       "  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclReduceScatter(const void *sb, void *rb, size_t n, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t c, CUstream st) {\n"
-       "  (void)op; (void)c; (void)st; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
-       "  if (sb && rb && sb != rb && n > 0) memmove(rb, sb, n * es);\n"
-       "  return ncclSuccess;\n}\n"
-       "ncclResult_t ncclBroadcast(const void *sb, void *rb, size_t n, ncclDataType_t dt, int root, ncclComm_t c, CUstream st) {\n"
-       "  (void)root; (void)c; (void)st; size_t es = (dt <= 1) ? 1u : (dt == 6 || dt == 9) ? 2u : 4u;\n"
-       "  if (sb && rb && sb != rb && n > 0) memmove(rb, sb, n * es);\n"
-       "  return ncclSuccess;\n}\n"))
+;; Compiles dist_mocks/name.als for this host into dir and returns what the C compiler needs to link it.
+(def- mock-objects! ((dir str) (name str)) -> (list str) (!io !exec)
+  (let ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/ml/w31_pure_drivers/als_object.aln"
+                              (cat "tests/ml/framework_parity/dist_mocks/" name ".als") (sh/path-join dir (cat name ".o"))) "")))
+    (check (cat "build 2rank " name ".o: " (at r 2)) (fx= (at r 0) 0))
+    (s/split-lines (s/trim (at r 1)))))
+
+;; Linker flag that gives the C name ncclCommInitRank to the function of nccl_ipc.als with this host's calling convention.
+(def- join-alias! () -> str !exec
+  (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond
+      ((equal host "Linux x86_64") "-Wl,--defsym=ncclCommInitRank=ipc_join_x64")
+      ((equal host "Linux aarch64") "-Wl,--defsym=ncclCommInitRank=ipc_join_a64")
+      ((equal host "Darwin arm64") "-Wl,-alias,_ipc_join_a64,_ncclCommInitRank")
+      (t (error (cat "M13 FAIL: no 2-rank NCCL mock for host " host))))))
 
 ;; Runs one rank of the real 2-rank asymmetric distributed-graph preflight regression:
 ;;   Case A: rank 0 frees a captured handle, rank 1 stays valid -> ERR_STALE_HANDLE / ERR_DIST_PEER_REJECTED.
@@ -1392,7 +1345,7 @@
            (and ok-a ok-b ok-c (fx= rep-a 0) (fx= rep-b 0) (fx= rep-c 0) (fx= ah 0)))
     0))
 
-;; Builds mock libcuda.so.1 (with cuEventRecordWithFlags) + 2-rank IPC mock_ipc_nccl.so and spawns
+;; Builds mock libcuda.so.1 (with cuEventRecordWithFlags) + 2-rank IPC mock_ipc_nccl.so from dist_mocks/ and spawns
 ;; two concurrent alien-ml-rt daemons to verify asymmetric distributed-graph preflight rejection.
 (def- test-dist-2rank-preflight! ((self str) (rt-bin str)) -> sym (!io !fs !fs-ro !net !exec !try)
   (let ((cc (sh/which "cc")))
@@ -1404,28 +1357,20 @@
         (lambda ((td str))
           (let* ((cu-dir (sh/path-join td "cu"))
                  (_mk (sh/exec-cmd (list "mkdir" "-p" cu-dir) ""))
-                 (ev-c (sh/path-join td "mock_cu_ev.c"))
-                 (nc-c (sh/path-join td "mock_ipc_nccl.c"))
                  (cu-so (sh/path-join cu-dir "libcuda.so.1"))
                  (nc-so (sh/path-join td "mock_ipc_nccl.so"))
                  (shm-f (sh/path-join td "ipc.bin"))
                  (wrap (sh/path-join td "ipc_rt.sh"))
-                 (_we (sh/write-atomic ev-c
-                        (cat "#include \"rt_device_abi.h\"\n"
-                             "CUresult cuEventRecord(CUevent hEvent, CUstream hStream);\n"
-                             "CUresult cuEventRecordWithFlags(CUevent e, CUstream s, unsigned int fl) {\n"
-                             "  (void)fl; return cuEventRecord(e, s);\n}\n")
-                        420))
-                 (_wn (sh/write-atomic nc-c (mock-ipc-nccl-src) 420))
+                 (ev-o (mock-objects! td "cu_event_flags"))
+                 (nc-o (mock-objects! td "nccl_ipc"))
                  (_zf (sh/exec-cmd (list "dd" "if=/dev/zero" (cat "of=" shm-f) "bs=4096" "count=16") ""))
                  (c0 (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
                                         "--out-dir" td "--leaf" "mock_libcuda_fs") ""))
                  (_ck0 (check (cat "build 2rank mock_libcuda_fs.o: " (at c0 2)) (fx= (at c0 0) 0)))
-                 (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                        "-o" cu-so "ext/ml/mock_libcuda.c" (sh/path-join td "mock_libcuda_fs.o") ev-c) ""))
+                 (c1 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                                "-o" cu-so "ext/ml/mock_libcuda.c" (sh/path-join td "mock_libcuda_fs.o")) ev-o) ""))
                  (_ck1 (check (cat "build 2rank libcuda.so.1: " (at c1 2)) (fx= (at c1 0) 0)))
-                 (c2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
-                                        "-Iext/ml" "-o" nc-so nc-c) ""))
+                 (c2 (sh/exec-cmd (append (list cc "-shared" "-o" nc-so (join-alias!)) nc-o) ""))
                  (_ck2 (check (cat "build 2rank mock_ipc_nccl.so: " (at c2 2)) (fx= (at c2 0) 0)))
                  (_wr (sh/write-atomic wrap
                         (cat "#!/bin/sh\nexport LD_LIBRARY_PATH=\"" cu-dir "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n"

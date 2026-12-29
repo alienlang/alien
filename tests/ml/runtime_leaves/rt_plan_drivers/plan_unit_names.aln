@@ -1,0 +1,29 @@
+;;; What plan_unit_driver.aln uses of ext/ml/alien_ml_rt.c. The build looks each name up in the runtime's debug information.
+
+(module rt_plan_drivers.plan_unit_names
+  (export structs constants functions narrow-functions uncalled-functions allocators)
+
+  ;; Structs, each with those inside it. The first one tells which compilation unit has the functions.
+  (def structs () -> (list str) '("RtState" "RtSlot" "RtCompiledPlan" "RtPlanOp" "RtPlanRef" "RtPlanScratch" "RtCgPatch"))
+
+  ;; Enumerators and integer macros.
+  (def constants () -> (list str)
+    '("DT_F32" "DT_U8" "DT_BF16" "RT_MAX_SLOTS" "RT_MAX_PLANS" "RT_MAX_SLOT_BYTES" "RT_HANDLE_SLOT_BITS" "RT_HANDLE_GEN_MASK"
+      "POP_PAGED_ATTN_APPEND" "REF_INPUT" "REF_HANDLE" "RT_LT_NONE" "RT_LT_BIAS" "RT_LT_BGRADB"))
+
+  ;; Static functions.
+  (def functions () -> (list str)
+    '("rt_alloc_slot" "rt_free_slot_idx" "rt_handle_slot" "rt_make_handle" "rt_advance_gen" "rt_host_pool_drain"
+      "rt_plan_ensure_scratch" "rt_plan_kv_preflight" "rt_plan_ref_handles_live" "rt_plan_lt_gemm_cpu" "rt_plan_cg_reserve_quarantine"
+      "rt_plan_cg_set_exec" "rt_plan_cg_destroy" "rt_cublas_stuck_chunk_alloc" "rt_cublas_stuck_handle_count"
+      "rt_cublas_stuck_handle_dropped" "rt_cublas_stuck_handle_at" "rt_plan_create_buf" "rt_plan_lookup" "rt_plan_free_with_cg"
+      "rt_plan_free_struct" "rt_session_scratch_free"))
+
+  ;; Static functions with 16-bit results, for which there is no FFI type. The driver declares them itself.
+  (def narrow-functions () -> (list str) '("rt_f32_to_bf16"))
+
+  ;; Those of functions that the runtime itself never calls, so that a compiler would leave them out.
+  (def uncalled-functions () -> (list str) '("rt_cublas_stuck_handle_dropped" "rt_cublas_stuck_handle_at"))
+
+  ;; C library functions that alloc_count.als stands in for, as plan_NAME.
+  (def allocators () -> (list str) '("malloc" "calloc" "realloc")))

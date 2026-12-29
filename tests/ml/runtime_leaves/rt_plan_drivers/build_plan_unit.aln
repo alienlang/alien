@@ -1,0 +1,82 @@
+;;; Links plan_unit_driver.aln with the unmodified runtime source ext/ml/alien_ml_rt.c and prints the path of the program.
+;;;
+;;; The driver calls static functions of the runtime and pokes its structs. objcopy gives those functions global names, and
+;;; module w50_c, which this writes, binds them and has every struct offset, from the DWARF of the same object. A name that
+;;; the runtime no longer has is an error. Without optimization every static function keeps the C calling convention.
+;;; On a host without objcopy it builds nothing and prints a [SKIP] line instead of the path.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers --lib-dir tests/ml/runtime_leaves
+;;;        build_plan_unit.aln <directory> <C compiler> <alien-run> <runtime flag or leaf object>...
+
+(import sh :as sh)
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+(import ml.cabi_harness :as ch)
+(import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+(import cuda_leaves.w50_pure_drivers.driver_build :as db)
+(import rt_plan_drivers.plan_unit_names :as names)
+
+;; Runs argv and returns its output. Any status but 0 is an error.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The strings of xs that start with -, or the others.
+(def- flags ((xs (list str)) (dash bool)) -> (list str)
+  (cond ((null xs) nil) ((equal (s/starts-with (car xs) "-") dash) (cons (car xs) (flags (cdr xs) dash))) (t (flags (cdr xs) dash))))
+
+;; One objcopy option for each name: before, the name, and unless mid is nil, mid and the name again.
+(def- each-name ((before str) (xs (list str)) (mid (? str))) -> (list str)
+  (if (null xs) nil (cons (cat before (car xs) (if (null mid) "" (cat mid (car xs)))) (each-name before (cdr xs) mid))))
+
+;; Compiler flags that keep functions which nothing calls: each name becomes a macro that puts an attribute into its definition.
+(def- kept-flags ((fns (list str))) -> (list str)
+  (if (null fns) nil (cons (cat "-D" (car fns) "(...)=__attribute__((used)) " (car fns) "(__VA_ARGS__)") (kept-flags (cdr fns)))))
+
+;; The objcopy command: OBJCOPY, or the first one on PATH, or nil.
+(def- objcopy () -> (list str) (!fs-ro !exec !try) (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy")))
+
+;; Makes the static functions of the runtime object obj global as w50_NAME, and its allocations calls of plan_NAME. Mach-O puts
+;; an underscore before every C name. Two runs, because GNU objcopy globalizes by the new name and llvm-objcopy by the old one.
+(def- expose! ((obj str) (us str)) -> str (!fs-ro !exec !try)
+  (let ((tool (objcopy))
+        (renamed (cat obj ".renamed.o")) (out (cat obj ".exposed.o")) (from (cat "--redefine-sym=" us))
+        (fns (append (names/functions) (names/narrow-functions))))
+    (must-run! "rename runtime symbols"
+      (append tool (append (each-name from fns (cat "=" us "w50_"))
+                           (append (each-name from (names/allocators) (cat "=" us "plan_")) (list obj renamed)))))
+    (must-run! "globalize runtime symbols"
+      (append tool (append (each-name (cat "--globalize-symbol=" us "w50_") fns nil) (list renamed out))))
+    out))
+
+;; A file with the final DWARF of obj: on ELF a linked program, which never runs, and on Mach-O obj itself.
+(def- debug-image! ((cc str) (obj str) (leaves (list str)) (darwin bool)) -> str !exec
+  (let ((image (cat obj ".linked")))
+    (if darwin obj
+      (progn (must-run! "link for debug information"
+                (append (list cc obj) (append leaves (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image))))
+             image))))
+
+;; Builds everything in dir.
+(def- build! ((av (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (nth 0 av)) (cc (nth 1 av)) (link (cdr (cddr av)))
+         (leaves (flags link nil)) (target (db/target!)) (darwin (s/contains target "darwin"))
+         (obj (sh/path-join dir "plan_unit_rt.o")) (macros (sh/path-join dir "plan_unit_rt.h"))
+         (argv (lambda ((step (list str)) (out str)) -> (list str)
+                 (db/runtime-argv "ext/ml/alien_ml_rt.c" (list cc)
+                                  (append (list "-O0" "-gdwarf-4" "-fno-eliminate-unused-debug-types") (kept-flags (names/uncalled-functions)))
+                                  (flags link t) step out))))
+    (db/compile-all! (list (argv (list "-c") obj) (argv (list "-E" "-dM") macros)))
+    (write-file (sh/path-join dir "w50_c.aln")
+      (b/runtime-source (d/dwarf-new (d/load-image (debug-image! cc obj leaves darwin)))
+                        (m/read-macros (s/split-lines (read-file macros)) (map))
+                        target (names/structs) (names/constants) (names/functions)))
+    (let ((count (s/split-lines (s/trim (must-run! "alloc_count.als"
+                   (list (nth 2 av) "--lib-dir" "lib" "tests/ml/w31_pure_drivers/als_object.aln"
+                         "tests/ml/runtime_leaves/rt_plan_drivers/alloc_count.als" (sh/path-join dir "alloc_count.o")))))))
+      (print (car (db/build-driver! dir (list cc) "tests/ml/runtime_leaves/rt_plan_drivers/plan_unit_driver.aln" nil
+                    (cons (expose! obj (if darwin "_" "")) (append count leaves)) (list (list "run"))))))
+    0))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (null (objcopy)) (progn (print "[SKIP] Gate 3 live runtime unit driver: objcopy not found") 0) (build! (cdr (sys-argv)))))

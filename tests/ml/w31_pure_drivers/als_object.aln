@@ -1,0 +1,43 @@
+;;; tests/ml/w31_pure_drivers/als_object.aln
+;;; Compiles a Typed Alien-S file of a test for this host, with exact C names (link-name) allowed, and prints what the C compiler
+;;; needs to link it, one argument per line: the object, and something that defines its signature symbols. An object has such a
+;;; symbol for every function that it calls outside, and only an Alien-S module could define it. On ELF that is a linker script,
+;;; which keeps the symbols out of the dynamic symbol table of a shared library.
+;;; Usage: alien-run --lib-dir lib tests/ml/w31_pure_drivers/als_object.aln <source.als> <object>
+
+(import sh :as sh)
+(import str :as s)
+
+;; Runs argv and returns its output. Any status but 0 is an error.
+(def- must-run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (string-join argv " ") " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compile target of this host. Any other host is an error.
+(def- target! () -> str !exec
+  (let* ((host (s/trim (must-run! (list "uname" "-sm"))))
+         (row (assoc host
+                         '(("Linux x86_64" . "x86-64-linux") ("Linux aarch64" . "aarch64-linux")
+                           ("Darwin arm64" . "aarch64-apple-darwin")))))
+    (if (null row) (error (cat "als_object: no compile target for host " host)) (cdr row))))
+
+;; The signature symbols among the lines of nm -u.
+(def- signatures ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((sym (car (reverse (cons "" (s/split-ws (car lines)))))) (rest (signatures (cdr lines))))
+      (if (s/contains sym "xa_leafsig_") (cons sym rest) rest))))
+
+;; pre and post around each of xs.
+(def- around ((pre str) (xs (list str)) (post str)) -> str (if (null xs) "" (cat pre (car xs) post (around pre (cdr xs) post))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((av (cdr (sys-argv))) (src (nth 0 av)) (obj (nth 1 av)) (target (target!)) (script (cat obj ".ld")))
+    (must-run! (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--target" target "-O2" "--allow-static-mut" "--allow-extern-c"
+                      "--file" src "--out-obj" obj))
+    (print obj)
+    (let ((syms (signatures (s/split-lines (must-run! (list "nm" "-u" obj))))))
+      (cond ((null syms) nil)
+            ((s/contains target "darwin") (print (s/trim (around "-Wl,-U," syms "\n"))))
+            (t (write-file script (around "HIDDEN(" syms " = 0);\n")) (print script))))
+    0))

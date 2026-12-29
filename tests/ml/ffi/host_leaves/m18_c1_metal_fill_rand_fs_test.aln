@@ -5,8 +5,8 @@
 ;;;     ext/ml/rt_metal_ops.m): Pure-Alien ELF64 / Mach-O64 census of the native object plus x86-64 ELF64, AArch64
 ;;;     ELF64 and AArch64 Mach-O64 cross builds (0 UND, 16/16 STV_HIDDEN / N_PEXT), Pure-Alien binary-magic export
 ;;;     auditor (ELF64 .dynsym/.symtab + Mach-O64 dyld export trie/LC_SYMTAB with positive symbol controls, 0 leaked
-;;;     mtl_as_*/vml_as_* exports, and unconditional synthetic ELF64 + Mach-O64 controls), GCC + trapping-UBSan Clang
-;;;     C-ABI probes including base error-code precedence;
+;;;     mtl_as_*/vml_as_* exports, and unconditional synthetic ELF64 + Mach-O64 controls), and a pure Alien C-ABI driver
+;;;     (metal_leaf_drivers/) including base error-code precedence, linked by GCC and Clang and run under Memcheck;
 ;;;   - the C1 Metal leaf cache of lib/ml/runtime_build.aln: one resolved toolchain is both hashed and executed (a
 ;;;     symlinked build/alien plus a broken local verifier), planted symlink/FIFO refusal, corrupt-object rebuilds;
 ;;;   - non-regular destination refusal of build_fs_leaf_obj.aln, rb/build-c1-leaf-objs and the Makefile Metal leaf rule;
@@ -23,6 +23,7 @@
 (import elf :as elf)
 (import macho :as mo)
 (import result :as r)
+(import cuda_leaves.w50_pure_drivers.driver_build :as db)
 
 ;; Fails closed with label when cond is false.
 (def- check! ((lbl str) (ok bool)) -> i64 !io
@@ -940,25 +941,7 @@
 ;; its exports via the Pure-Alien binary-magic dispatcher (positive control c1_audit_entry, 0 mtl_as_*/vml_as_*),
 ;; plus real negative controls verifying missing positive control and leaked mtl_as_* both fail closed.
 (def- audit-fresh-dso! ((dir str) (cc str) (objs (list str)) (darwin bool)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((stub-c (sh/path-join dir "dso_stub.c"))
-         (leak-c (sh/path-join dir "dso_leak.c"))
-         (dso (sh/path-join dir (if darwin "libfresh_c1_audit.dylib" "libfresh_c1_audit.so")))
-         (leak-dso (sh/path-join dir (if darwin "libfresh_c1_leak.dylib" "libfresh_c1_leak.so")))
-         (_w (write-file stub-c
-               (cat "extern long long mtl_as_make_handle(long long, long long);\n"
-                    "extern long long vml_as_udiv32(long long, long long);\n"
-                    "__attribute__((visibility(\"default\"))) long long c1_audit_entry(long long x) {\n"
-                    "  return mtl_as_make_handle(x & 7, 2) + vml_as_udiv32(100, 7);\n}\n")))
-         (_wl (write-file leak-c
-                (cat "__attribute__((visibility(\"default\"))) long long c1_audit_entry(long long x) { return x; }\n"
-                     "__attribute__((visibility(\"default\"))) long long mtl_as_fake_leak(long long x) { return x; }\n")))
-         (br (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" (if darwin "-dynamiclib" "-shared")
-                                        "-fvisibility=hidden" stub-c)
-                                  objs (list "-o" dso)) ""))
-         (_bc (check! (cat "link fresh audit library: " (at br 2)) (fx= (at br 0) 0)))
-         (bl (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" (if darwin "-dynamiclib" "-shared")
-                                "-fvisibility=hidden" leak-c "-o" leak-dso) ""))
-         (_blc (check! (cat "link fresh leak-control library: " (at bl 2)) (fx= (at bl 0) 0))))
+  (let ((dso (link-fresh-dso! dir cc "audit_entry" objs darwin)) (leak-dso (link-fresh-dso! dir cc "audit_leak" nil darwin)))
     (check! (cat "Pure-Alien export audit on fresh " (if darwin ".dylib" ".so"))
             (audit-binary-exports! dso (list "c1_audit_entry") t))
     (expect-audit-reject! "fresh native library missing positive control" dso (list "nonexistent_c1_posctl") "positive symbol control missing")
@@ -966,6 +949,17 @@
     (print (cat "[PASS] Pure-Alien export audit on freshly linked " (if darwin ".dylib (Mach-O64 dyld export trie)" ".so (ELF64 .dynsym)")
                 ": positive control c1_audit_entry present, 0 leaked C1 Metal leaf symbols (+ native negative controls)"))
     0))
+
+;; Links the Typed Alien-S file name.als of metal_leaf_drivers with objs as a shared library in dir and returns its path.
+(def- link-fresh-dso! ((dir str) (cc str) (name str) (objs (list str)) (darwin bool)) -> str (!io !fs-ro !exec)
+  (let* ((dso (sh/path-join dir (cat "libfresh_" name (if darwin ".dylib" ".so"))))
+         (ar (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib" "tests/ml/w31_pure_drivers/als_object.aln"
+                                (cat "tests/ml/ffi/host_leaves/metal_leaf_drivers/" name ".als") (sh/path-join dir (cat name ".o"))) ""))
+         (_ca (check! (cat "compile " name ".als: " (at ar 1) (at ar 2)) (fx= (at ar 0) 0)))
+         (br (sh/exec-cmd (append (list cc (if darwin "-dynamiclib" "-shared"))
+                                   (append (s/split-lines (s/trim (at ar 1))) (append objs (list "-o" dso)))) "")))
+    (check! (cat "link fresh audit library " name ": " (at br 2)) (fx= (at br 0) 0))
+    dso))
 
 ;; Modification time of path in seconds, or 0 when it does not exist.
 (def- path-mtime ((path str)) -> i64 !fs-ro
@@ -1012,103 +1006,17 @@
     (audit-runtime-exports!)
     0))
 
-;; Returns the C11 probe: extern declarations of the live Metal leaf ABI, the planner / slot / pool checks, and main.
-(def- probe-c-src () -> str
-  (cat
-    "#include <stdint.h>\n#include <stddef.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-    "extern int64_t vml_as_mul_ovf(int64_t a, int64_t b);\n"
-    "extern int64_t vml_as_udiv32(int64_t a, int64_t b);\n"
-    "extern int64_t vml_as_divides32(int64_t a, int64_t b);\n"
-    "extern int64_t mtl_as_resolve_slot(int64_t h, const uint8_t *s, int64_t l, int64_t pk);\n"
-    "extern int64_t mtl_as_alloc_slot(const uint8_t *s, int64_t l, int64_t st, int64_t off);\n"
-    "extern int64_t mtl_as_make_handle(int64_t idx, int64_t gen);\n"
-    "extern int64_t mtl_as_round_alloc(int64_t nbytes);\n"
-    "extern int64_t mtl_as_dim_ok(int64_t v);\n"
-    "extern int64_t mtl_as_pool_can_admit(int64_t alloc_bytes, int64_t pool_len, int64_t cached_bytes);\n"
-    "extern int64_t mtl_as_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);\n"
-    "static int g_fail = 0;\n"
-    "#define CHK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s\\n\", __LINE__, #c); g_fail++; } } while (0)\n"
-    "static void test_metal_leaves(void) {\n"
-    "  CHK(vml_as_mul_ovf(1LL << 40, 1LL << 30) == 1 && vml_as_mul_ovf(1024, 2048) == 0);\n"
-    "  CHK(vml_as_udiv32(100, 16) == 6 && vml_as_divides32(64, 16) == 1 && vml_as_divides32(65, 16) == 0);\n"
-    "  CHK(mtl_as_make_handle(5, 3) == ((4LL << 12) | 5LL));\n"
-    "  uint8_t vslots[128]; memset(vslots, 0, sizeof(vslots));\n"
-    "  uint64_t vh = (uint64_t)mtl_as_make_handle(1, 0);\n"
-    "  uint64_t vgen = (vh >> 12) & ((UINT64_C(1) << 48) - 1u), vbuf = 0x1234;\n"
-    "  vslots[64 + 0] = 1; memcpy(vslots + 64 + 8, &vgen, 8); memcpy(vslots + 64 + 16, &vbuf, 8);\n"
-    "  int64_t vpk = 64 | (0LL << 16) | (8LL << 24) | (16LL << 32);\n"
-    "  CHK(mtl_as_resolve_slot((int64_t)vh, vslots, sizeof(vslots), vpk) == 1);\n"
-    "  CHK(mtl_as_resolve_slot((int64_t)(vh | (UINT64_C(1) << 60)), vslots, sizeof(vslots), vpk) == -1);\n"
-    "  CHK(mtl_as_resolve_slot((int64_t)vh, vslots, sizeof(vslots), 16 | (0LL << 16) | (12LL << 24) | (16LL << 32)) == -1);\n"
-    "  vslots[64 + 0] = 0; CHK(mtl_as_resolve_slot((int64_t)vh, vslots, sizeof(vslots), vpk) == -1);\n"
-    "  CHK(mtl_as_alloc_slot(vslots, sizeof(vslots), 64, 0) == 0);\n"
-    "  CHK(mtl_as_round_alloc(1) == 16 && mtl_as_round_alloc(300) == 512 && mtl_as_round_alloc(5000) == 8192);\n"
-    "  CHK(mtl_as_dim_ok(16) == 1 && mtl_as_dim_ok(4294966783LL) == 1 && mtl_as_dim_ok(4294966784LL) == 0);\n"
-    "  const int64_t M64 = 67108864LL, M256 = 268435456LL;\n"
-    "  CHK(mtl_as_pool_can_admit(M64, 0, 0) == 1 && mtl_as_pool_can_admit(M64 + 1, 0, 0) == 0);\n"
-    "  CHK(mtl_as_pool_can_admit(4096, 127, 0) == 1 && mtl_as_pool_can_admit(4096, 128, 0) == 0 && mtl_as_pool_can_admit(4096, -1, 0) == 0);\n"
-    "  CHK(mtl_as_pool_can_admit(4096, 1, M256 - 4096) == 1 && mtl_as_pool_can_admit(4096, 1, M256 - 4095) == 0);\n"
-    "  CHK(mtl_as_pool_can_admit(4096, 1, (int64_t)(UINT64_MAX - 100u)) == 0);\n"
-    "  uint64_t req[24]; uint8_t out[80]; uint64_t zb = 0;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, 100, out, 80) == -2 && mtl_as_plan_op((const uint8_t *)req, 192, out, 40) == -2);\n"
-    "  for (int k = 0; k <= 14; ++k) {\n"
-    "    memset(req, 0, sizeof(req)); memset(out, 0, sizeof(out));\n"
-    "    req[0] = (uint64_t)k; req[1] = 10; req[2] = 20; req[3] = 30; req[4] = 40;\n"
-    "    req[5] = 4096; req[6] = 4096; req[7] = 4096; req[8] = 4096;\n"
-    "    if (k == 0 || k == 1) { req[12] = 4; req[13] = 4; req[14] = 4; }\n"
-    "    else if (k == 2 || k == 3 || k == 4) { req[12] = 4; req[13] = 4; }\n"
-    "    else if (k == 5) { req[12] = 4; req[13] = 32; req[14] = 32; }\n"
-    "    else if (k == 6 || k == 8) { req[12] = 4; req[13] = 8; }\n"
-    "    else if (k == 7) { req[12] = 2; req[13] = 4; req[14] = 8; req[15] = 1; }\n"
-    "    else if (k == 9) { req[12] = 1; req[13] = 4; req[14] = 2; req[15] = 2; req[16] = 4; req[17] = 4; req[18] = 4; }\n"
-    "    else if (k == 10 || k == 11 || k == 13 || k == 14) { req[12] = 16; }\n"
-    "    else if (k == 12) { req[12] = 2; req[13] = 4; req[14] = 8; req[15] = 1; }\n"
-    "    CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == 0);\n"
-    "    req[5] = 0;\n"
-    "    CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  }\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 0; req[5] = req[6] = req[7] = 64; req[12] = 4; req[13] = 4; req[14] = 0;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == 2);\n"
-    "  memcpy(&zb, out + 64, 8); CHK(zb == 64);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 5; req[12] = 4; req[13] = 1ULL << 40; req[14] = 32;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -7);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 7; req[12] = 2; req[13] = 4; req[14] = UINT64_MAX; req[15] = 0;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 7; req[12] = 2; req[13] = 4000000000ULL; req[14] = 8; req[15] = 4000000000ULL;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -7);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 9; req[12]=1; req[13]=4; req[14]=2; req[15]=2; req[16]=8; req[17]=4; req[18]=4;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 9; req[12]=1; req[13]=1ULL<<40; req[14]=2; req[15]=2; req[16]=4; req[17]=4; req[18]=4;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -7);\n"
-    "  /* Base precedence: INVALID_ARG shape checks (K % gs, H % H_kv, Sk > Sk_cap) win over OVERFLOW dims. */\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 5; req[12] = 1; req[13] = 4294967295ULL; req[14] = 2;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 5; req[12] = 4294967295ULL; req[13] = 6; req[14] = 4;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 9; req[12]=1; req[13]=3; req[14]=2; req[15]=4294967295ULL; req[16]=4; req[17]=4; req[18]=4;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 9; req[12]=1; req[13]=4; req[14]=2; req[15]=2; req[16]=4294967295ULL; req[17]=4; req[18]=4;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "  memset(req, 0, sizeof(req)); req[0] = 13; req[1]=10; req[2]=10; req[5]=64; req[6]=64; req[12]=4;\n"
-    "  CHK(mtl_as_plan_op((const uint8_t *)req, sizeof(req), out, sizeof(out)) == -2);\n"
-    "}\n"
-    "int main(void) {\n"
-    "  test_metal_leaves();\n"
-    "  if (g_fail) { fprintf(stderr, \"[FAIL] m18_c1_probe fail=%d\\n\", g_fail); return 1; }\n"
-    "  printf(\"[PASS] m18_c1_probe\\n\"); return 0;\n"
-    "}\n"))
-
-;; Compiles and runs the C11 direct-ABI probe under cc with extra flags.
-(def- run-probe! ((lbl str) (cc str) (flags (list str)) (src str) (objs (list str)) (out str)) -> i64 (!io !exec)
-  (let* ((argv (append (cons cc (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror") flags))
-                       (append (cons src objs) (list "-o" out "-lm"))))
-         (br (sh/exec-cmd argv "")))
-    (check! (cat lbl " compile: " (at br 2)) (fx= (at br 0) 0))
-    (let ((rr (sh/exec-cmd (list out) "")))
-      (check! (cat lbl " run (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
-        (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] m18_c1_probe")))
-      (print (cat "[PASS] " lbl))
-      0)))
+;; Links the direct-ABI driver of the Metal leaves (metal_leaf_drivers/metal_leaf_driver.aln) with the C compiler cc and runs it,
+;; also under Memcheck. The leaves and the driver have no C code, so the compiler only links and UBSan has nothing to instrument.
+(def- run-leaf-driver! ((lbl str) (cc str) (dir str) (tag str) (objs (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((exe (car (db/build-driver! dir (list cc)
+                                    "tests/ml/ffi/host_leaves/metal_leaf_drivers/metal_leaf_driver.aln" nil objs (list (list tag)))))
+        (want "C1_METAL_LEAVES_OK checks=69"))
+    (db/run-driver! exe want)
+    (print (cat "[PASS] " lbl))
+    (print (if (db/memcheck-driver! dir exe want) (cat "[PASS] " lbl " under Valgrind Memcheck (0 errors, 0 leaks)")
+             (cat "[SKIP] " lbl " under Valgrind Memcheck: valgrind not found")))
+    0))
 
 ;; ---------------------------------------------------------------------------
 ;; Non-regular destination refusal (symlink, FIFO, directory) for every C1 Metal leaf publisher
@@ -1462,7 +1370,7 @@
     (print "[PASS] CPU FILL_RAND: f32 / bf16 / u32 live daemon readbacks are bit-exact against the fmix32 reference")
     0))
 
-;; Entrypoint: builds and audits the C1 Metal leaf object, runs GCC + Clang UBSan probes, the cache / refusal checks and the
+;; Entrypoint: builds and audits the C1 Metal leaf object, runs its GCC- and Clang-linked driver, the cache / refusal checks and the
 ;; live FILL_RAND bit-exactness checks.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !net !try)
   (sh/with-temp-dir "m18-c1-fs"
@@ -1471,19 +1379,15 @@
       (let* ((dir (or (sh/realpath raw-dir) raw-dir))
              (objs (build-c1-objects! dir))
              (_aud (audit-leaf-objs! dir objs))
-             (src (sh/path-join dir "probe.c"))
-             (_w (write-file src (probe-c-src)))
              (full (make-full-sandbox! dir "full_repo"))
              (gcc (sh/which "gcc"))
              (clang (sh/which "clang")))
         (if (null gcc)
-          (print "[SKIP] gcc direct-ABI probe: gcc not found")
-          (run-probe! "gcc -O2 C1 Metal leaf direct-ABI + boundary probe" (str gcc) nil src objs (sh/path-join dir "probe_gcc")))
+          (print "[SKIP] gcc-linked direct-ABI driver: gcc not found")
+          (run-leaf-driver! "gcc-linked C1 Metal leaf direct-ABI + boundary driver" (str gcc) dir "gcc" objs))
         (if (null clang)
-          (print "[SKIP] clang trapping UBSan probe: clang not found")
-          (run-probe! "clang -O2 trapping UBSan C1 Metal leaf probe" (str clang)
-            (list "-fsanitize=undefined,float-divide-by-zero" "-fsanitize-trap=undefined,float-divide-by-zero")
-            src objs (sh/path-join dir "probe_clang_ubsan")))
+          (print "[SKIP] clang-linked direct-ABI driver: clang not found")
+          (run-leaf-driver! "clang-linked C1 Metal leaf direct-ABI + boundary driver" (str clang) dir "clang" objs))
         (test-c1-flags! dir full)
         (test-c1-cache-hardening! dir)
         (test-c1-symlinked-toolchain! dir)

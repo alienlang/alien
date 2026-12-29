@@ -1,0 +1,116 @@
+;;; Checks parts of ext/ml/alien_ml_rt.c that no request reaches: donation sets and paged pools, operand types of the CPU
+;;; product, the teardown of a plan whose device is lost, and the reuse of a freed plan. m18_w6_rt_plan_fs_test.aln pins the
+;;; number of checks. build_plan_unit.aln links it.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import w50_c :as rt)
+(import rt_plan_drivers.plan_unit_kit :as u)
+(import rt_plan_drivers.plan_unit_slots :only (check-slots))
+
+(extern-c alloc-calls "plan_alloc_calls" () -> i64)
+
+;; Address of buffer i of a lost plan.
+(def- buffer ((base int) (i i64)) -> int (+ base (fx+ 10485760 (fx* 64 i))))
+
+;; A session that lost its device keeps every handle of a plan in a list and frees nothing: the template graph, its executable
+;; form, an event and 300 buffers. It must not allocate for that, since the list was reserved before. The handles start at
+;; base and are never followed.
+(def- check-lost-device ((base int)) -> bool !ffi
+  (k/scope
+    (let* ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.capture_stuck" 1 "poisoned" 1)) (pl (c/new "RtCompiledPlan")) (buffers 300)
+           (graph (+ base 9437185)) (exec (+ base 9437186)) (event (+ base 9437187)))
+      (k/chk! "reserved list" (rt/rt_plan_cg_reserve_quarantine pl (fx+ buffers 4)))
+      (let ((patch-list (rt/rt_cublas_stuck_chunk_alloc 1)))
+        (k/chk! "list of the template" (not (= patch-list 0)))
+        ;; The teardown frees the patch.
+        (c/put! pl "RtCompiledPlan.cg_patch" (c/fill! (k/given (c/size "RtCgPatch")) "RtCgPatch" "graph" graph "qchunk" patch-list)))
+      (rt/rt_plan_cg_set_exec st pl exec)
+      (c/fill! pl "RtCompiledPlan" "cg_async_ev" event "cg_n_scratch" buffers)
+      (k/times (i 0 buffers)
+        (let ((row (+ (c/at pl "RtCompiledPlan.cg_scratch_bufs") (fx* i (c/size "RtCompiledPlan.cg_scratch_bufs[0]")))))
+          (ffi-write-u64 row (c/off "RtPlanCgBuf.dev_ptr") (buffer base i))
+          (ffi-write-u64 row (c/off "RtPlanCgBuf.alloc_bytes") 64)))
+      (let* ((before (rt/rt_cublas_stuck_handle_count)) (dropped (rt/rt_cublas_stuck_handle_dropped)) (calls (alloc-calls))
+             (clean (rt/rt_plan_cg_destroy st pl)) (after-calls (alloc-calls))
+             (kept (lambda ((i i64)) -> int (rt/rt_cublas_stuck_handle_at (+ before i)))))
+        (k/chk! "the runtime's allocations are counted" (fx> calls 0))
+        (k/chk! "teardown without an allocation" (fx= after-calls calls))
+        (k/chk! "teardown of a lost device is not clean" (not clean))
+        (k/chk! "nothing left in the plan"
+          (and (= (c/get st "RtState.live_plan_cgraph_count") 0) (= (c/get pl "RtCompiledPlan.cg_qchunk") 0)
+               (= (c/get pl "RtCompiledPlan.cg_patch") 0)))
+        (k/chk! "303 handles kept" (= (rt/rt_cublas_stuck_handle_count) (+ before (fx+ buffers 3))))
+        (k/chk! "no handle dropped" (= (rt/rt_cublas_stuck_handle_dropped) dropped))
+        (k/chk! "template graph" (= (kept 0) graph))
+        (k/chk! "executable graph" (= (kept 1) exec))
+        (k/chk! "event" (= (kept 2) event))
+        (k/times (i 0 buffers) (k/chk! "buffer" (= (rt/rt_cublas_stuck_handle_at (+ before (fx+ 3 i))) (buffer base i)))))
+      ;; With the device back, a teardown frees the list.
+      (c/fill! st "RtState" "cu.capture_stuck" 0 "poisoned" 0)
+      (k/chk! "clean teardown" (and (rt/rt_plan_cg_reserve_quarantine pl 32) (rt/rt_plan_cg_destroy st pl)
+                                    (= (c/get pl "RtCompiledPlan.cg_qchunk") 0))))))
+
+;; Compiles the one-operation plan op and returns its number, or nil when the runtime refuses it with a reason.
+(def- create ((st int) (op str)) -> (? i64) !ffi
+  (let* ((text (cat "INPUTS 1\nOUTPUTS 1 0\nNOPS 1\n" op " p:0\n")) (r (u/report!)) (id (u/number-cell)) (at (u/number-cell)))
+    (if (rt/rt_plan_create_buf st (k/bytes-of text) (len text) id at (u/report-code r) (u/report-message r) 256) (ffi-read-i32 id 0)
+      (progn (k/chk! "reason for the refusal" (and (fx> (len (u/code-of r)) 0) (fx> (len (u/text-of r)) 0))) nil))))
+
+;; Creates a plan that must work and returns its address.
+(def- create! ((st int) (op str)) -> (pair i64 int) !ffi
+  (let ((id (create st op)))
+    (k/chk! (cat "plan " op) (not (null id)))
+    (let ((pl (rt/rt_plan_lookup st (or id 0))))
+      (k/chk! "plan from a mapping" (and (not (= pl 0)) (fx= (c/get pl "RtCompiledPlan.is_mmap") 1)))
+      (cons (or id 0) pl))))
+
+;; Takes a plan out of the session's table and frees it.
+(def- free-plan! ((st int) (plan (pair i64 int))) -> bool !ffi
+  (c/put-at! st "RtState.plans" (fxmod (car plan) (c/enum "RT_MAX_PLANS")) 0)
+  (k/chk! "plan freed" (rt/rt_plan_free_with_cg st (cdr plan))))
+
+;; The spare plan of the session is spare, or 0 for none.
+(def- spare-is! ((what str) (st int) (spare int)) -> bool !ffi (k/chk! what (= (c/get st "RtState.plan_spare") spare)))
+
+;; A freed plan stays mapped as the spare for the next one, also when that one fails. A second one is unmapped, and one that was
+;; never mapped goes back to malloc.
+(def- check-spare-plan () -> bool !ffi
+  (k/scope
+    (let* ((st (u/session!)) (first (create! st "EW_UNARY neg")) (pl (cdr first)))
+      (k/chk! "tables of the plan" (and (not (= (c/get pl "RtCompiledPlan.out_regs") 0)) (not (= (c/get pl "RtCompiledPlan.ops") 0))))
+      (free-plan! st first)
+      (spare-is! "spare plan" st pl)
+      (k/chk! "size of the spare plan" (= (c/get st "RtState.plan_spare_bytes") (c/size "RtCompiledPlan")))
+      (k/chk! "spare plan is cleared" (and (fx= (c/get pl "RtCompiledPlan.is_mmap") 1) (= (c/get pl "RtCompiledPlan.out_regs") 0)
+                                           (= (c/get pl "RtCompiledPlan.ops") 0)))
+      ;; Stale tables in the spare plan would be freed twice here.
+      (k/chk! "unknown operation" (null (create st "BOGUS_OP")))
+      (spare-is! "spare plan after a failure" st pl)
+      (k/chk! "spare plan stays mapped" (fx= (c/get pl "RtCompiledPlan.is_mmap") 1))
+      (let ((second (create! st "EW_UNARY abs")))
+        (k/chk! "spare plan used again" (and (= (cdr second) pl) (fx= (c/get pl "RtCompiledPlan.has_paged_append") 0)))
+        (spare-is! "no spare plan" st 0)
+        (let ((third (create! st "EW_UNARY neg")))
+          (k/chk! "plan of its own" (not (= (cdr third) pl)))
+          (free-plan! st second)
+          (free-plan! st third)
+          (spare-is! "one spare plan" st pl)))
+      (let ((heap (k/given (c/size "RtCompiledPlan"))))
+        (k/chk! "plan that is not mapped" (fx= (c/get heap "RtCompiledPlan.is_mmap") 0))
+        (rt/rt_plan_free_struct st heap)
+        (spare-is! "spare plan after that" st pl))
+      (rt/rt_session_scratch_free st)
+      (spare-is! "no spare plan at the end" st 0)
+      (k/chk! "size of no plan" (= (c/get st "RtState.plan_spare_bytes") 0))
+      (rt/rt_host_pool_drain st)
+      t)))
+
+;; Runs every group. Handles of a lost device can have a tag in their top byte.
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-slots))
+  (check-lost-device 0)
+  (check-lost-device 12970366926827028480)
+  (check-spare-plan)
+  (print (cat "W6_RT_UNIT_OK checks=" (str (k/checks))))
+  0)

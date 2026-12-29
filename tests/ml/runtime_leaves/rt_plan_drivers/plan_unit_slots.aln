@@ -1,0 +1,195 @@
+;;; Slots, handles, donation sets, paged pools and the CPU product of ext/ml/alien_ml_rt.c, on a session without a device.
+
+(module rt_plan_drivers.plan_unit_slots
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w50_c :as rt)
+  (import rt_plan_drivers.plan_unit_kit :as u)
+  (export check-slots)
+
+  (extern-c resolve-donation "w6v_resolve_don_bits" ((hs c-ptr) (n i64) (slots c-ptr) (size i64) (bits c-ptr) (m i64)) -> i64)
+  (extern-c outputs-free "w6v_donate_check_outputs" ((slots c-ptr) (n i64) (bits c-ptr) (m i64) (outs i64)) -> i64)
+
+  (extern-c to-bf16 "w50_rt_f32_to_bf16" ((x f32)) -> u32)
+
+  ;; Offers bytes at p for the next allocation.
+  (def- bind-arena! ((st int) (p int) (bytes i64)) -> int !ffi (c/fill! st "RtState" "arena_bind_ptr" p "arena_bind_nbytes" bytes))
+
+  ;; An allocation takes the bound arena only when the size is exactly the same, and unbinds it in any case. Returns a slot
+  ;; whose size did not match.
+  (def- check-arena! ((st int)) -> (pair i64 int) !ffi
+    (let ((arena (k/f32s (list 1.0 2.0 3.0 4.0))) (f32 (c/enum "DT_F32")))
+      (bind-arena! st arena 16)
+      (u/no-alloc! st -1 "negative")
+      (u/no-alloc! st (k/imax) "overflow")
+      (u/no-alloc! st (fx+ (fx/ (c/enum "RT_MAX_SLOT_BYTES") 4) 1) "limit")
+      (let* ((exact (u/alloc! st f32 4)) (slot (u/slot-at st (car exact))))
+        (k/chk! "slot in the arena" (and (= (c/get slot "RtSlot.host_ptr") arena) (fx= (c/get slot "RtSlot.arena_owned") 1)))
+        (k/chk! "arena cleared and unbound" (and (f64= (ffi-read-f32 arena 12) 0.0) (= (c/get st "RtState.arena_bind_ptr") 0)))
+        (rt/rt_free_slot_idx st (car exact)))
+      (bind-arena! st arena 16)
+      (let* ((empty (u/alloc! st f32 0)) (slot (u/slot-at st (car empty))))
+        (k/chk! "empty slot" (and (fx= (c/get slot "RtSlot.arena_owned") 0) (= (c/get slot "RtSlot.nbytes") 0)
+                                  (= (c/get st "RtState.arena_bind_ptr") 0)))
+        (rt/rt_free_slot_idx st (car empty)))
+      (bind-arena! st arena 8)
+      (let ((other (u/alloc! st f32 4)))
+        (k/chk! "slot outside a smaller arena" (and (fx= (c/get (u/slot-at st (car other)) "RtSlot.arena_owned") 0)
+                                                    (= (c/get st "RtState.arena_bind_ptr") 0)))
+        other)))
+
+  ;; A handle is a generation above the bits of a slot index. The next generation after the last one is 1.
+  (def- check-handles! ((live (list int))) -> bool !ffi
+    (let ((slots (c/enum "RT_MAX_SLOTS")) (mask (c/enum "RT_HANDLE_GEN_MASK")))
+      (k/each ((h int) (append live (list 0 1 (fx- slots 1) slots mask (k/imax) (k/u64max) 12970366926827094016)))
+        (let ((next (u64-and (mod (+ h 1) 18446744073709551616) mask)) (slot (rt/rt_handle_slot h)))
+          (k/chk! "next generation" (= (rt/rt_advance_gen h) (if (= next 0) 1 next)))
+          (k/chk! "slot of a handle" (= slot (u64-and h (fx- slots 1))))
+          (k/chk! "handle of its parts" (= (rt/rt_make_handle slot (u64-shr h (c/enum "RT_HANDLE_SLOT_BITS"))) h))))))
+
+  ;; Result of the donation of the handles hs, whose slots go into the set at bits.
+  (def- donate ((st int) (hs (list int)) (bits int)) -> i64 !ffi
+    (k/scope (resolve-donation (k/i64s hs) (fx* 8 (len hs)) (c/at st "RtState.slots") (c/size "RtState.slots") bits 8192)))
+
+  ;; Checks that the set at bits has exactly the slots in.
+  (def- set-is! ((what str) (bits int) (in (list i64))) -> bool !ffi
+    (k/scope
+      (let ((cell (k/buf 4)))
+        (k/times (i 1 (c/enum "RT_MAX_SLOTS"))
+          (ffi-write-i32 cell 0 i)
+          (k/chk! what (fx= (outputs-free cell 4 bits 4096 1) (if (null (member i in)) 1 0)))))))
+
+  ;; Makes slot i a paged pool of one block with 4 values.
+  (def- pool! ((st int) (i i64)) -> int !ffi
+    (c/fill! (u/slot-at st i) "RtSlot" "is_kv_pool" 1
+             "kv_meta.num_blocks" 1 "kv_meta.n_kv_heads" 1 "kv_meta.block_size" 1 "kv_meta.head_dim" 4))
+
+  ;; An append to the paged pools of parameters 3 and 4 of the operation at op.
+  (def- append-op! ((op int)) -> int !ffi
+    (c/fill! op "RtPlanOp" "kind" (c/enum "POP_PAGED_ATTN_APPEND") "dims[1]" 1 "dims[3]" 1 "dims[4]" 4))
+  ;; Points parameter i of op to plan input n.
+  (def- input-ref! ((op int) (i i64) (n i64)) -> int !ffi
+    (c/fill! (c/at op "RtPlanOp.refs" i) "RtPlanRef" "kind" (c/enum "REF_INPUT") "idx" n))
+  ;; Points parameter i of op to handle h.
+  (def- handle-ref! ((op int) (i i64) (h int)) -> int !ffi
+    (c/fill! (c/at op "RtPlanOp.refs" i) "RtPlanRef" "kind" (c/enum "REF_HANDLE") "handle" h))
+
+  ;; Preflight of the plan pl. Returns whether it passed and the number of the operation that it blames.
+  (def- preflight ((st int) (pl int) (inputs int) (scratch int)) -> (pair bool i64) !ffi
+    (let* ((r (u/report!)) (at (u/number-cell))
+           (ok (rt/rt_plan_kv_preflight st pl inputs scratch at (u/report-code r) (u/report-message r) 256)))
+      (if ok nil (k/chk! "reason for the refusal" (and (fx> (len (u/code-of r)) 0) (fx> (len (u/text-of r)) 0))))
+      (cons ok (ffi-read-i32 at 0))))
+
+  ;; A plan that appends to the slots a and b as inputs. A paged pool cannot be donated, and donation writes no further than
+  ;; its set.
+  (def- check-pools! ((st int) (scratch int) (a (pair i64 int)) (b (pair i64 int)) (free (pair i64 int))) -> bool !ffi
+    (let* ((op (append-op! (c/new "RtPlanOp"))) (pl (c/new "RtCompiledPlan" "has_paged_append" 1 "ops" op "n_ops" 1 "n_inputs" 2))
+           (inputs (k/i64s (list (u/slot-at st (car a)) (u/slot-at st (car b))))) (bits (c/at scratch "RtPlanScratch.out_buf")))
+      (input-ref! op 3 0) (input-ref! op 4 1)
+      (pool! st (car a)) (pool! st (car b))
+      (k/fill-byte! bits 255 (c/size "RtPlanScratch.out_buf"))
+      (k/chk! "two pools pass" (car (preflight st pl inputs scratch)))
+      (k/chk! "a pool is no donation" (fx= (donate st (list (cdr a)) bits) -2))
+      (k/fill-byte! bits 255 4096)
+      (k/chk! "another slot is one" (fx= (donate st (list (cdr free)) bits) 1))
+      (set-is! "only the donated slot is in the set" bits (list (car free)))
+      (k/chk! "bytes behind the sets" (and (fx= (ffi-read-u8 bits 4095) 255) (fx= (ffi-read-u8 bits 8200) 255)))
+      ;; 14 handles still fit the short form. The 15th switches both sets to bitmaps.
+      (k/times (n 13 18) (k/scope (check-many-pools! st scratch inputs (cdr free) n)))
+      (handle-ref! op 7 (u64-xor (cdr a) (u64-shl 1 (c/enum "RT_HANDLE_SLOT_BITS"))))
+      (k/chk! "stale handle in the last parameter" (not (rt/rt_plan_ref_handles_live st pl)))
+      (k/each ((x (pair i64 int)) (list a b)) (c/put! (u/slot-at st (car x)) "RtSlot.is_kv_pool" 0))
+      (k/take-back! (c/get pl "RtCompiledPlan.kv_undo"))
+      t))
+
+  ;; Donates n slots at once, and then runs a plan whose operations append to pairs of them.
+  (def- check-many-pools! ((st int) (scratch int) (inputs int) (free int) (n i64)) -> bool !ffi
+    (let* ((slots (k/listing (lambda ((_i i64)) -> any (u/alloc! st (c/enum "DT_F32") 4)) n))
+           (ids (map-first slots)) (hs (map-second slots))
+           (bits (c/at scratch "RtPlanScratch.out_buf")) (ops (fx/ n 2)) (used (fx* 2 ops)) (block (k/zbuf (fx* 9 (c/size "RtPlanOp"))))
+           (pl (c/new "RtCompiledPlan" "has_paged_append" 1 "ops" block "n_ops" ops)))
+      (k/fill-byte! bits 255 4096)
+      (k/fill-byte! (+ bits 4096) 0 4096)
+      (k/chk! "many donations" (fx= (donate st hs bits) 1))
+      (set-is! "the donated slots are the set" bits ids)
+      (k/chk! "one handle twice" (fx= (donate st (append (first-of hs (fx- n 1)) (list (car hs))) bits) -3))
+      (k/times (i 0 used)
+        (pool! st (nth i ids))
+        (append-op! (op-at block (fx/ i 2)))
+        (handle-ref! (op-at block (fx/ i 2)) (fx+ 3 (fxmod i 2))
+                     (rt/rt_make_handle (nth i ids) (c/get (u/slot-at st (nth i ids)) "RtSlot.gen"))))
+      (k/fill-byte! bits 255 (c/size "RtPlanScratch.out_buf"))
+      (k/chk! "many pools pass" (car (preflight st pl inputs scratch)))
+      (k/times (i 0 used)
+        (k/chk! "every pool is refused"
+          (fx= (donate st (list (rt/rt_make_handle (nth i ids) (c/get (u/slot-at st (nth i ids)) "RtSlot.gen"))) bits) -2)))
+      (k/chk! "other slots stay donatable" (fx= (donate st (list free) bits) 1))
+      (handle-ref! (op-at block (fx- ops 1)) 4 (c/get block "RtPlanOp.refs[3].handle"))
+      (k/take-back! (c/get pl "RtCompiledPlan.kv_undo"))
+      (c/put! pl "RtCompiledPlan.kv_undo" 0)
+      (let ((r (preflight st pl inputs scratch))) (k/chk! "one pool for two operations" (and (not (car r)) (fx= (cdr r) (fx- ops 1)))))
+      (k/each ((i i64) ids) (c/put! (u/slot-at st i) "RtSlot.is_kv_pool" 0) (rt/rt_free_slot_idx st i))
+      (k/take-back! (c/get pl "RtCompiledPlan.kv_undo"))
+      t))
+  ;; Operation i of the plan operations at block.
+  (def- op-at ((block int) (i i64)) -> int (+ block (fx* i (c/size "RtPlanOp"))))
+  ;; The first parts of pairs.
+  (def- map-first ((xs (list (pair i64 int)))) -> (list i64) (if (null xs) nil (cons (car (car xs)) (map-first (cdr xs)))))
+  ;; The second parts.
+  (def- map-second ((xs (list (pair i64 int)))) -> (list int) (if (null xs) nil (cons (cdr (car xs)) (map-second (cdr xs)))))
+  ;; The first n of xs.
+  (def- first-of ((xs (list int)) (n i64)) -> (list int) (if (fx= n 0) nil (cons (car xs) (first-of (cdr xs) (fx- n 1)))))
+
+  ;; The product of the 2x2 slots a and b with a bias or an accumulator, or 0 for none. Returns whether it worked, the handle
+  ;; of the result and the report.
+  (def- product ((st int) (epilogue i64) (a int) (b int) (bias int) (acc int)) -> (list any) !ffi
+    (let* ((r (u/report!)) (h (k/dirty 8 90)))
+      (list (rt/rt_plan_lt_gemm_cpu st epilogue a b bias acc 0 (c/enum "DT_F32") 2 2 2 nil nil h (u/report-code r) (u/report-message r) 256)
+            (ffi-read-u64 h 0) r)))
+
+  ;; A product must not read a bias or an accumulator of another type, or one that has no host memory.
+  (def- check-operands! ((st int) (a int) (b int) (bytes2 int) (bytes4 int)) -> bool !ffi
+    (let ((device (c/new "RtSlot" "in_use" 1 "is_cuda" 1 "dtype" (c/enum "DT_F32") "numel" 4 "dev_ptr" 65536)))
+      (k/each ((x (list any)) (list (list "u8 bias of the gradient" (c/enum "RT_LT_BGRADB") bytes2 0)
+                                    (list "u8 bias" (c/enum "RT_LT_BIAS") bytes2 0)
+                                    (list "u8 accumulator" (c/enum "RT_LT_NONE") 0 bytes4)
+                                    (list "device bias" (c/enum "RT_LT_BIAS") device 0)
+                                    (list "device accumulator" (c/enum "RT_LT_NONE") 0 device)))
+        (let ((r (product st (nth 1 x) a b (nth 2 x) (nth 3 x))))
+          (k/chk! (nth 0 x) (and (not (nth 0 r)) (equal (u/code-of (nth 2 r)) "BAD_DTYPE")))))))
+
+  ;; A BF16 product with an F32 result and the F32 gradient of its bias.
+  (def- check-gradient! ((st int) (av (list f64)) (bv (list f64))) -> bool !ffi
+    (let* ((ids (map-first (list (u/alloc! st (c/enum "DT_BF16") 4) (u/alloc! st (c/enum "DT_BF16") 4) (u/alloc! st (c/enum "DT_F32") 2))))
+           (a (u/slot-at st (nth 0 ids))) (b (u/slot-at st (nth 1 ids))) (bias (u/slot-at st (nth 2 ids))))
+      (k/times (i 0 4)
+        (ffi-write-u16 (c/get a "RtSlot.host_ptr") (fx* 2 i) (fxand (to-bf16 (nth i av)) 65535))
+        (ffi-write-u16 (c/get b "RtSlot.host_ptr") (fx* 2 i) (fxand (to-bf16 (nth i bv)) 65535)))
+      (let* ((r (product st (c/enum "RT_LT_BGRADB") a b bias 0)) (slot (rt/rt_handle_slot (nth 1 r))))
+        (k/chk! "BF16 product with a gradient" (nth 0 r))
+        (k/chk! "product" (k/same-words? (c/get (u/slot-at st slot) "RtSlot.host_ptr") (words-of (list 2.0 6.0 6.0 12.0))))
+        (k/chk! "gradient of the bias" (k/same-words? (c/get bias "RtSlot.host_ptr") (words-of (list 2.0 3.0))))
+        (free-slots! st (cons slot ids)))))
+  ;; Frees the slots ids.
+  (def- free-slots! ((st int) (ids (list i64))) -> bool !ffi (k/each ((i i64) ids) (rt/rt_free_slot_idx st i)))
+  ;; The 64-bit words of an even number of floats.
+  (def- words-of ((xs (list f64))) -> (list int)
+    (if (null xs) nil (cons (+ (f64->f32-bits (car xs)) (* 4294967296 (f64->f32-bits (cadr xs)))) (words-of (cddr xs)))))
+
+  ;; Runs every group on one session.
+  (def check-slots () -> bool !ffi
+    (let* ((st (u/session!)) (a (check-arena! st)) (more (lambda ((type i64) (n i64)) -> (pair i64 int) (u/alloc! st type n)))
+           (b (more (c/enum "DT_F32") 4)) (bytes2 (more (c/enum "DT_U8") 2)) (bytes4 (more (c/enum "DT_U8") 4))
+           (pair (more (c/enum "DT_F32") 2))
+           (av (list 1.0 2.0 3.0 4.0)) (bv (list 2.0 0.0 0.0 3.0)) (scratch (rt/rt_plan_ensure_scratch st)))
+      (k/chk! "plan scratch" (not (= scratch 0)))
+      (check-handles! (list (cdr a) (cdr b)))
+      (check-pools! st scratch a b pair)
+      (k/copy! (c/get (u/slot-at st (car a)) "RtSlot.host_ptr") (k/f32s av) 16)
+      (k/copy! (c/get (u/slot-at st (car b)) "RtSlot.host_ptr") (k/f32s bv) 16)
+      (check-operands! st (u/slot-at st (car a)) (u/slot-at st (car b)) (u/slot-at st (car bytes2)) (u/slot-at st (car bytes4)))
+      (check-gradient! st av bv)
+      (free-slots! st (map-first (list a b bytes2 bytes4 pair)))
+      (u/end-session! st))))
