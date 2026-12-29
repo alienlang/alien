@@ -7,7 +7,7 @@
 
 (module cuda_attn_ops
   (import cuda_attn_ctx :as c)
-  (export xform-verb-names xform-dispatch xform-norm-fwd xform-rmsnorm-bwd xform-swiglu-bwd)
+  (export xform-verb-names xform-dispatch)
 
   ;; ------------------------------------------------------------------
   ;; Shared request helpers
@@ -1218,9 +1218,6 @@
     (list (nth (if hot (+ 25 idx) idx) (xf-fn-names)) g specs))
   ;; Derived plan value i.
   (def- oo ((pl Xp) (i i64)) -> any (at (xp-o pl) i))
-  ;; Grid fields of a plan with a chosen block.
-  (def- plan-grid ((pl Xp) (gx any) (gy any) (bx any) (by any) (smem any)) -> (list any)
-    (list gx gy 1 bx by smem))
 
   ;; The fast multiplexed kernel shared by GEMV, residual norm and SwiGLU.
   (def- (xf-fast! w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (ps (list any)) (a any) (b any) (cc any)
@@ -1770,20 +1767,4 @@
   ;; Answers an XFORM or CUDA_ alias verb, or 'unhandled.
   (def (xform-dispatch w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (verb str) (args (list any))) -> any !e
     (let ((vid (xform-vid verb)))
-      (if (= vid 0) 'unhandled (xf-dispatch-vid st vid verb args))))
-
-  ;; Direct norm entry point other subsystems call by kind.
-  (def (xform-norm-fwd w !e :where (c/AttnDriver w !e))
-      ((st (c/RtState w)) (kind i64) (args (list any))) -> (pair sym any) !e
-    (if (or (< kind 0) (> kind 2))
-      (c/err "ERR_INVALID_ARG" "XFORM_NORM_FWD: invalid kind")
-      (xf-dispatch-vid st (+ 2 kind)
-                       (nth kind (list "XFORM_RMSNORM_FWD" "XFORM_RES_RMSNORM_FWD"
-                                       "XFORM_LAYERNORM_FWD"))
-                       args)))
-  ;; Direct RMSNorm backward entry point.
-  (def (xform-rmsnorm-bwd w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> (pair sym any) !e
-    (xf-dispatch-vid st 5 "XFORM_RMSNORM_BWD" args))
-  ;; Direct SwiGLU backward entry point.
-  (def (xform-swiglu-bwd w !e :where (c/AttnDriver w !e)) ((st (c/RtState w)) (args (list any))) -> (pair sym any) !e
-    (xf-dispatch-vid st 14 "XFORM_SWIGLU_BWD" args)))
+      (if (= vid 0) 'unhandled (xf-dispatch-vid st vid verb args)))))

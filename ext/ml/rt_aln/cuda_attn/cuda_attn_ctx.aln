@@ -55,8 +55,7 @@
     RtState make-rtstate rtstate-drv rtstate-is-cuda rtstate-sm-arch rtstate-sm-count rtstate-max-smem rtstate-cc-major
     rtstate-cc-minor rtstate-mock rtstate-deterministic rtstate-tf32 rt-state-new rtstate-with-is-cuda rtstate-with-sm-arch
     rtstate-with-sm-count rtstate-with-max-smem rtstate-with-cc-major rtstate-with-cc-minor rtstate-with-mock
-    rtstate-with-deterministic rtstate-with-tf32
-    DT-F32 DT-I32 DT-U32 DT-I64 DT-F16 DT-BF16 DT-U8 dtype-size
+    rtstate-with-deterministic rtstate-with-tf32 dtype-size
     ok err errf ok-p result-val must fail-if bail
     rt-poisoned? rt-capturing? rt-tensor rt-env rt-state-get rt-state-put! rt-loaded? rt-load! rt-unload! rt-launch! rt-memset! rt-copy!
     rt-workspace! rt-workspace-stats rt-poison! rt-graph-failed! rt-graph-capture! rt-accel rt-blas-caps rt-blas-packed!
@@ -89,15 +88,6 @@
 
   ;; A session on an sm_80 device with 108 stream processors.
   (def (rt-state-new w) ((drv w)) -> (RtState w) (make-rtstate drv t "sm_80" 108 166912 8 0 nil nil nil))
-
-  ;; Dtype codes of the wire protocol that attention verbs accept.
-  (def DT-F32 () -> i64 0)
-  (def DT-I32 () -> i64 2)
-  (def DT-U32 () -> i64 3)
-  (def DT-I64 () -> i64 4)
-  (def DT-F16 () -> i64 7)
-  (def DT-BF16 () -> i64 8)
-  (def DT-U8 () -> i64 9)
 
   ;; Bytes per element of a dtype code (f32 f64 i32 u32 i64 u64 bool f16 bf16 u8), or 0 for an unknown code.
   (def dtype-size ((dt i64)) -> i64

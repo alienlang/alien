@@ -326,6 +326,7 @@
        (check! "bind-short" (not (fit 7 4096 4095 1024 0))) (check! "bind-null" (not (fit 7 0 4096 1024 0)))
        (check! "bind-dtype" (not (fit 7 4096 4096 1 10))) (check! "bind-handle-null" (not (fit 0 4096 4096 1024 0)))
        (check! "bind-handle-top" (fit (- top 1) 4096 4096 1024 0))
+       (check! "bind-negative-count" (not (fit 7 4096 0 -1 0)))
        (check! "bind-host" (not (null (d/bind-tensor s 7 0 4096 1024 0 nil))))
        (check! "open-null-stream" (null (d/open-session 'cuda 0))) (check! "open-cpu" (not (null (d/open-session 'cpu 0))))
        (check! "stream-null" (null (d/use-stream s 0))) (check! "stream-bit-63" (not (null (d/use-stream s (- top 1)))))
@@ -527,6 +528,12 @@
        (fails! "half-module-blocks" h2 "ERR_CUDA" "CUDA unload-module failed: 2" 2) (same! "half-module-once" (list (calls h2) (left h2)) (list (+ 1 (calls h1)) (left h1)))
        (ok! "half-module-retried" h3) (same! "half-module-leaks" (list (live-count h3) (left h3)) '(1 nil)))))
 
+;; A live graph that is older than every user of a retired buffer doesn't keep the buffer.
+(def- older-graph! () -> int
+  (let* ((big (lambda (x) (bwd! x 520 4096))) (small (lambda (x) (bwd! x 64 8))) (g3 (recorded! (small (start (quiet))) 3 add!))
+         (held (big (recorded! g3 5 small))) (gone (bce! (freed held 5))))
+    (+ (same! "graph-5-holds-its-buffer" (len (left held)) 1) (same! "older-graph-holds-nothing" (left gone) nil))))
+
 ;; Graph i holds the workspace of stream i, which is destroyed. From the 32nd on each new stream evicts one of them,
 ;; so two buffers per graph pile up until the graveyard is full.
 (def- pile-up! ((r (d/Reply mk/Mock)) (i int) (n int)) -> (d/Reply mk/Mock)
@@ -635,7 +642,7 @@
   (let ((args (cdr (sys-argv))))
     (if (and (not (null args)) (equal (car args) "dump"))
       (let () (print (dump (nth 1 args) (count-arg (nth 2 args)) (if (null (cdr (cdr (cdr args)))) 0 (count-arg (nth 3 args))))) 0)
-      (let ((n (+ (parity!) (handles!) (routing!) (captures!) (graphs!) (lies!) (closing!) (streams!) (evict!) (recycled!) (live-graphs!) (dead-sessions!) (stuck-releases!) (graveyard!)
+      (let ((n (+ (parity!) (handles!) (routing!) (captures!) (graphs!) (lies!) (closing!) (streams!) (evict!) (recycled!) (live-graphs!) (dead-sessions!) (stuck-releases!) (older-graph!) (graveyard!)
                   (signatures!) (effects!) (matrix!))))
         (print (cat "[PASS] cuda_dcn_prod: " (str n) " checks"))
         0))))

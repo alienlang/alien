@@ -370,6 +370,22 @@
         (same! "experts of 4194304 x 4194304 make no driver call"
                (refusal sym (lambda ((r (d/Rt mk/Mock))) -> (d/Step mk/Mock) (l/load-experts! r (l/find-file (d/rt-s r) "1") '(0 1 0 4194304 0 4194304 4194304) (expert-slots 4194304 4194304)))) '("SYMGPTQ: qweight slice size/grid overflow" 0))))))
 
+;; Zero arguments of the given sizes.
+(def blank-args ((sizes (list any))) -> (list any)
+  (if (null sizes) nil (cons (m/le-bytes 0 (car sizes)) (blank-args (cdr sizes)))))
+;; Error text and number of driver calls of a launch of the first kernel with a grid and its own block and argument sizes.
+(def launch-try ((grid (list int))) -> (list any)
+  (let* ((r (mk/world-rt (settled "verb AWQ_PREPARE"))) (sig (car (mk/mock-sigs (d/rt-drv r)))))
+    (refusal r (lambda ((r (d/Rt mk/Mock))) -> (d/Step mk/Mock) (d/launch! r 0 "k" grid (car sig) (blank-args (cdr sig)))))))
+;; The gate of a launch with loaded kernels, and an implicit capture, which refuses scratch but leaves the session usable.
+(def gate-checks () -> i64
+  (let* ((gemm (nth 1 (matrix-cases))) (w (mk/run-lines (quiet (settled (nth 1 gemm)) '(("cap" 1 906))) (list (nth 2 gemm)))) (bad '("k: launch grid, function or argument out of range" 0)))
+    (fx+ (same! "launch grids end at 2^31 - 1 by 65535 by 65535"
+                (list (launch-try '(2147483647 65535 65535)) (launch-try '(2147483648 1 1)) (launch-try '(1 65536 1)) (launch-try '(1 1 65536)) (launch-try '(0 1 1)))
+                (list '("ok" 1) bad bad bad bad))
+      (same! "an implicit capture refuses scratch without poison" (list (reply-of w) (d/session-poison (session-of w)) (d/session-status (session-of w)))
+             '("err ERR_CAPTURE AWQ_W4_GEMM: scratch is unavailable during this stream capture" nil 0)))))
+
 ;; ---- an effectful driver ----
 
 ;; Driver that prints nothing but may, so its methods have the effect !io. It proves that the runtime compiles for a driver
@@ -424,7 +440,7 @@
   (let* ((gold (golden-checks (gold/golden-cases) 0)) (tables (table-checks)) (matrix (matrix-checks (matrix-cases) (map) 0))
          (prep (prepare-checks '(("load" 1) ("fn" 1) ("fn" 13) ("peer" 2)) 0))
          (rules (fx+ (range-checks) (fx+ (lie-checks) (fx+ (orphan-checks) (fx+ (close-checks) (fx+ (read-checks) (fx+ (header-checks) (fx+ (token-checks) (module-checks)))))))))
-         (limits (fx+ (plan-limit-checks) (fx+ (load-limit-checks) (fx+ (grid-limit-checks) (refusal-checks)))))
+         (limits (fx+ (gate-checks) (fx+ (plan-limit-checks) (fx+ (load-limit-checks) (fx+ (grid-limit-checks) (refusal-checks))))))
          (effects (effect-checks (matrix-cases) 0)) (total (fx+ gold (fx+ tables (fx+ matrix (fx+ prep (fx+ rules (fx+ limits effects))))))))
     (print (cat "cuda_awq_gptq: goldens " (str gold) ", tables " (str tables) ", fault matrix " (str (fx+ matrix prep)) ", contracts " (str rules) ", limits " (str limits) ", effectful driver " (str effects)))
     (print (cat "[PASS] cuda_awq_gptq_test: " (str total) " checks passed"))
