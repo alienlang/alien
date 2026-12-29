@@ -12,6 +12,7 @@
 (import step_cases.fast_paths :as fast)
 (import step_cases.live_queries :as live)
 (import step_cases.changed_rows :as changed)
+(import step_cases.state_updates :as state)
 
 ;; Expand the ordered groups inline so a trap still reports main as its caller.
 (defmacro run-groups (code group &rest remaining)
@@ -22,7 +23,7 @@
          ,(if (null remaining) 0 `(run-groups ,(fx+ code 1) ,@remaining))
          ,code))))
 
-;; Run the 37 Wave 2A step and FFI-slot test groups.
+;; Run the 38 Wave 2A step and FFI-slot test groups.
 (def main () -> i64
   (run-groups 1 profiles/test-ffi-slot profiles/test-core-crud-query-live recovery/test-checkpoint-and-reopen
               sync/test-two-peer-sync profiles/test-profile-gates-and-poison profiles/test-search-profile
@@ -38,4 +39,5 @@
               changed/test-partial-publish changed/test-quarantine-gates
               fast/test-packed-range-size-limit recovery/test-read-only-degraded
               sync/test-group-confirm-replay sync/test-sync-capacity-refusal profiles/test-core-write-item-guards
-              profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes fast/test-local-write-metadata))
+              profiles/test-vector-step-clears-meta profiles/test-vector-reply-bytes
+              fast/test-local-write-metadata state/test-state-updates))
