@@ -23,6 +23,8 @@
 (import db.store :as st)
 (import db.aql :as aq)
 (import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
+(import db.acr_alnr_srv :as rpc)
 (import db.acr_dist_aql_alnr :as daq)
 (import db.acr_dist_aql_push :as pq)
 (import db.acr_dist_aql_join :as dj)
@@ -519,11 +521,18 @@
 ;; Pipelined-session regression: after a transfer the session owes the secondary participant's COMMIT reply; once
 ;; that node was SIGKILLed and restarted on its port, the session's next PUT to it must reconnect and succeed instead
 ;; of reporting LOST for a request no node received. The kill comes only when the COMMIT has arrived: it is not acknowledged to
-;; the session, and a node that dies before has only the prepare. end: no question
-;; is asked after it, by the monotonic clock; one that gets no answer takes 30 s by itself.
+;; the session, and a node that dies before has only the prepare. All of it, the
+;; questions and their answers, has to be over at end, by the monotonic clock.
+(def- ms-until ((end i64)) -> i64 !io (fx/ (fx- end (net/acr-monotonic-ns)) 1000000))
 (def- intents-gone ((port i64) (end i64)) -> bool (!io !actors)
-  (let ((h (da/dist-alnr-health port)))
-    (cond ((and (not (null h)) (fx= (da/danhealth-intents h) 0)) t) ((fx>= (net/acr-monotonic-ns) end) nil) (t (recv-match ((:after 10) (intents-gone port end)))))))
+  (let* ((ms (ms-until end)) (n (if (fx<= ms 0) -1 (open-intents port ms))))
+    (cond ((fx<= (ms-until end) 0) nil) ((fx= n 0) t) (t (recv-match ((:after 10) (intents-gone port end)))))))
+;; Prepares that the node at port has open, by its HEALTH; -1 without an answer in ms.
+(def- open-intents ((port i64) (ms i64)) -> i64 !io
+  (let* ((end (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))) (fd (net/acr-tcp-connect-opt "127.0.0.1" port ms)))
+    (if (null fd) -1
+      (let* ((w (net/acr-tcp-write-opt fd (rpc/alnr-frame 56 1 "") ms)) (r (if (null w) nil (rpc/alnr-read-frame fd (ms-until end)))) (_c (net/acr-tcp-close fd)))
+        (if (or (null r) (not (fx= (len r) 87)) (not (fx= (byte r 13) 0))) -1 (dn/dan-rd-i61 r 71))))))
 (def- piped-check ((cl da/DanCluster) (s da/DanSess)) -> (pair da/DanCluster da/DanSess) (!io !actors !exec !try)
   (let* ((a (da/dist-alnr-put s 11 1000))
          (b (da/dist-alnr-put (car a) 600013 1000))

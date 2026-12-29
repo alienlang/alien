@@ -1443,42 +1443,28 @@
          (h (idle (list (cat p "/g0r10") (cat p "/g0r2/wal")))) (h2 (idle (list (cat "--dirs=" p "/g0r35," p "/g0r3") "x"))) (_u (list (proc-read-line h) (proc-read-line h2)))
          (ns (list (da/dist-alnr-lingering p) (da/dist-alnr-lingering (cat p "/g0r10")) (da/dist-alnr-lingering (cat p "/g0r1")) (da/dist-alnr-lingering (cat p "/g0r2")) (da/dist-alnr-lingering (cat p "/g0r3")) (da/dist-alnr-lingering (cat base "/a.b+c [x")) (da/dist-alnr-lingering (cat base "/aXb+c [x]")) (da/dist-alnr-lingering (cat base "/a.b"))
                 (da/dist-alnr-lingering (cat p "/")) (da/dist-alnr-lingering (cat p "//")) (da/dist-alnr-lingering (cat p "/g0r2/")) (da/dist-alnr-lingering (cat p "/g0r1/")) (da/dist-alnr-lingering ""))) (tail (sub p (string-find p "/" 1) (len p)))
-         (h3 (idle (list (cat "-I" p "/i") (cat "a:" p "/j") (cat "/other" p "/k")))) (_u3 (proc-read-line h3)) (left (list (da/dist-alnr-lingering (cat p "/i")) (da/dist-alnr-lingering (cat p "/j")) (da/dist-alnr-lingering (cat p "/k")) (da/dist-alnr-lingering (cat "/other" p)) (da/dist-alnr-lingering tail))) (_w3 (proc-wait h3))
+         (h3 (idle (list (cat "-I" p "/i") (cat "a:" p "/j") (cat "/other" p "/k") (cat "x=" p "/l:" p "/m,v") "/o/zq77x/zq77" "kzq78/d" "zq79/d/w"))) (_u3 (proc-read-line h3)) (left (list (da/dist-alnr-lingering (cat p "/i")) (da/dist-alnr-lingering (cat p "/j")) (da/dist-alnr-lingering (cat p "/k")) (da/dist-alnr-lingering (cat "/other" p)) (da/dist-alnr-lingering tail) (da/dist-alnr-lingering (cat p "/l")) (da/dist-alnr-lingering (cat p "/m")) (da/dist-alnr-lingering (sub p 1 (len p))) (da/dist-alnr-lingering "/zq77") (da/dist-alnr-lingering "zq78/d") (da/dist-alnr-lingering "zq79/d"))) (_w3 (proc-wait h3))
          (root (da/dist-alnr-lingering "/"))
          (_w (list (proc-wait h) (proc-wait h2))) (after (da/dist-alnr-lingering p)))
-    (check (cat "lingering processes are found by their path, taken literally: " (str ns) " " (str left) ", then " (str after)) (and (equal ns (list 2 1 0 1 1 0 0 0 2 2 1 0 -1)) (equal left (list 1 1 0 1 0)) (fx>= root 2) (fx= after 0)))))
+    (check (cat "lingering processes are found by their path, taken literally: " (str ns) " " (str left) ", then " (str after)) (and (equal ns (list 2 1 0 1 1 0 0 0 2 2 1 0 -1)) (equal left (list 1 1 0 1 0 1 1 0 0 0 1)) (fx>= root 2) (fx= after 0)))))
 
-;; Without /proc the number of processes is not known: -1, not 0. A child asks in a namespace where an empty folder covers /proc.
+;; What /proc can show, in a namespace where a folder of our own covers it: nothing (-1); then three processes, one with /x/y/z, one with other
+;; arguments and one that ended after it was listed (1); then also one whose command line can't be read (-1, not 1).
 (def- no-proc-phase ((exe str)) -> bool (!io !exec !try)
-  (let ((r (res/from-try (xa-try (lambda () -> (pair i64 str) (sh-run (list "unshare" "-rm" "/bin/sh" "-c" "mount -t tmpfs none /proc && echo MOUNTED && exec \"$1\" --call main -- --lingering /x/y" "sh" exe)))))))
+  (let ((r (res/from-try (xa-try (lambda () -> (pair i64 str)
+             (sh-run (list "unshare" "-rm" "/bin/sh" "-c" "ask() { \"$1\" --call main -- --lingering /x/y; }; mount -t tmpfs none /proc && echo MOUNTED && ask \"$1\" && mkdir /proc/self /proc/7 /proc/8 /proc/9 && printf 'a\\0/x/y/z\\0' > /proc/7/cmdline && printf 'a\\0/x/yy\\0' > /proc/8/cmdline && ask \"$1\" && mkdir -p /proc/6/cmdline && ask \"$1\"" "sh" exe)))))))
     (match r
-      ((res/Ok p) (if (fx>= (string-find (cdr p) "MOUNTED" 0) 0) (check (cat "without /proc the answer is not 0: " (cdr p)) (fx>= (string-find (cdr p) "lingering -1" 0) 0)) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: no user namespace") t)))
+      ((res/Ok p) (if (fx>= (string-find (cdr p) "MOUNTED" 0) 0) (check (cat "processes that /proc doesn't show are not 0: " (cdr p)) (equal (cdr p) "MOUNTED\nlingering -1\n0\nlingering 1\n0\nlingering -1\n0\n")) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: no user namespace") t)))
       ((res/Err _) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, lingering without /proc: unshare not found") t)))))
-;; After dist-alnr-kill9 the node is gone, not only on its way. A node that has ended by itself: its pid is nobody's or another one's, and
-;; the wrapper still gives the status.
-;; A process that gets the free pid, with the data directory of the node among its arguments, as the next node of the replica has it. Only in a
-;; namespace whose highest pid is small (kill9-as-init), where the numbers soon begin again. Prints its pid; ends with its stdin.
-(def- stranger ((pid str) (dir str)) -> i64 !exec
-  (proc-spawn (list "/bin/sh" "-c" "exec 3<&0; read m < /proc/sys/kernel/pid_max; [ \"$m\" -le 6400 ] || exit 0; i=0; while [ $i -lt $m ]; do /bin/sh -c 'read x' sh \"$2\" <&3 & q=$!; i=$((i+1))
-if [ $q -eq $1 ]; then echo $q; wait; exit; fi; kill -9 $q; wait $q; done 2>/dev/null" "sh" pid dir)))
+;; A node that has ended by itself: its wrapper still gives the status. An old view of the cluster can't kill the next node of a replica.
 (def- kill9-phase ((exe str) (base str)) -> bool (!io !fs-ro !exec !try !actors)
-  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/k9") 2 0 1 0 nil 1048575))) (a (da/danproc-pid (must-proc (da/dist-alnr-proc cl 0 0)))) (b (da/danproc-pid (must-proc (da/dist-alnr-proc cl 1 0))))
-         (k (da/dist-alnr-kill9 cl 0 0)) (gone (null (sys-lstat (cat "/proc/" a)))) (_s (sh-run (list "/bin/kill" "-9" b))) (_n (nap 300)) (h (stranger b (cat base "/k9/g1r0"))) (sp (let ((l (proc-read-line h))) (if (null l) "" l))) (k2 (da/dist-alnr-kill9 (car k) 1 0)) (spared (and (equal sp b) (pid-alive-p sp))) (_w (proc-wait h)) (k3 (da/dist-alnr-kill9 (car k2) 1 0))
-         (old (must-proc (da/dist-alnr-proc cl 0 0))) (c2 (must (da/dist-alnr-restart (car k3) old))) (new (da/danproc-pid (must-proc (da/dist-alnr-proc c2 0 0)))) (k4 (da/dist-alnr-kill9 cl 0 0)) (up (pid-alive-p new)) (k5 (da/dist-alnr-kill9 c2 0 0))
-         (_a (check (cat "an old view of the cluster can't kill the next node of a replica: " (str (list (cdr k4) up (cdr k5)))) (and (fx= (cdr k4) -1) up (fx= (cdr k5) 137)))))
-    (print (cat "reused pid " b ": " (if (equal sp b) (if spared "spared" "KILLED") "not possible here")))
-    (check (cat "kill -9 leaves no process, not even a dead one, and works for a node that has ended: " (str (list (cdr k) gone (cdr k2) (cdr k3))))
-      (and (fx= (cdr k) 137) gone (or spared (not (equal sp b))) (fx= (cdr k2) 137) (fx= (cdr k3) -1) (fx= (da/dist-alnr-lingering (cat base "/k9")) 0)))))
-;; The same as process 1 of a namespace: it gets every orphan and reaps none, so a node that its wrapper did not reap stays as a dead process.
-;; From Linux 6.14 on it has a highest pid of its own, at least 8 for each CPU, and the first 300 are used up, because the numbers begin again at 300.
-(def- kill9-as-init ((exe str) (base str)) -> bool (!io !exec !try)
-  (match (res/from-try (xa-try (lambda () -> (pair i64 str) (sh-run (list "unshare" "-rpf" "--mount-proc" "/bin/sh" "-c" "echo INIT; for m in 700 1600 3200 6400; do { echo $m > /proc/sys/kernel/pid_max; } 2>/dev/null && break; done; i=0; while [ $i -lt 310 ]; do /bin/true & wait; i=$((i+1)); done; exec \"$1\" --call main -- --kill9 \"$2\"" "sh" exe (cat base "/init"))))))
-    ((res/Ok p) (if (fx>= (string-find (cdr p) "INIT" 0) 0) (check (cat "also where nobody reaps orphans: " (cdr p)) (and (fx>= (string-find (cdr p) "[PASS] kill -9 leaves" 0) 0) (fx< (string-find (cdr p) "KILLED" 0) 0))) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, kill -9 as process 1: no pid namespace") t)))
-    ((res/Err _) (progn (print "[SKIP] w11_dist_alnr_jepsen_test, kill -9 as process 1: unshare not found") t))))
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/k9") 2 0 1 0 nil 1048575))) (old (must-proc (da/dist-alnr-proc cl 0 0))) (k (da/dist-alnr-kill9 cl 0 0)) (c2 (must (da/dist-alnr-restart (car k) old))) (new (da/danproc-pid (must-proc (da/dist-alnr-proc c2 0 0))))
+         (k2 (da/dist-alnr-kill9 cl 0 0)) (up (pid-alive-p new)) (k3 (da/dist-alnr-kill9 c2 0 0)) (_s (sh-run (list "/bin/kill" "-9" (da/danproc-pid (must-proc (da/dist-alnr-proc cl 1 0)))))) (k4 (da/dist-alnr-kill9 (car k3) 1 0)) (k5 (da/dist-alnr-kill9 (car k4) 1 0)) (out (list (cdr k) (cdr k2) up (cdr k3) (cdr k4) (cdr k5))))
+    (check (cat "kill -9 of a node, by an old view, of the next node, of one that has ended, of none: " (str out)) (equal out (list 137 -1 t 137 137 -1)))))
 
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
-         (lp (and (lingering-phase base) (no-proc-phase exe) (kill9-phase exe base) (kill9-as-init exe base)))
+         (lp (and (lingering-phase base) (no-proc-phase exe) (kill9-phase exe base)))
          (dm (dir-mode-phase exe base))
          (ca (cluster-a exe base))
          (cb (cluster-b exe base))
@@ -1543,6 +1529,5 @@ if [ $q -eq $1 ]; then echo $q; wait; exit; fi; kill -9 $q; wait $q; done 2>/dev
            (chattr-dash-child (sys-readlink "/proc/self/exe")))
           ((and (fx= (len args) 3) (equal (car args) "--hg-launch"))
            (hg-launch-child (nth 1 args) (nth 2 args)))
-          ((and (fx= (len args) 2) (equal (car args) "--kill9")) (if (kill9-phase (sys-readlink "/proc/self/exe") (nth 1 args)) 0 1))
           ((and (fx= (len args) 2) (equal (car args) "--lingering")) (progn (print (cat "lingering " (str (da/dist-alnr-lingering (nth 1 args))))) 0))
           (t (run-suite)))))

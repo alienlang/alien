@@ -58,8 +58,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; One live replica process: group id, replica index, TCP port, OS pid, proc handle, launch args, role and the port
-  ;; of its opt-in mTLS front end (0 when the node runs plaintext only). born: the start time of the process, see born-of.
-  (struct DanProc (gid i64) (rep i64) (port i64) (pid str) (handle i64) (args (list str)) (primary bool) (tport i64) (born str))
+  ;; of its opt-in mTLS front end (0 when the node runs plaintext only).
+  (struct DanProc (gid i64) (rep i64) (port i64) (pid str) (handle i64) (args (list str)) (primary bool) (tport i64))
 
   ;; Cluster processes plus the launch parameters shared by every node.
   (struct DanCluster (exe str) (base str) (mode i64) (hash bool) (rf i64) (groups i64) (procs (list DanProc)))
@@ -204,7 +204,7 @@ mk \"$2\" 1")
                              (_c (xa-try (lambda () (sys-exec (list "chattr" "+C" "--" cd) "")))))
                         (res/Ok t))))))))))
 
-  ;; Kill the process group of a spawned handle (covering its timeout wrapper and node) and reap it.
+  ;; Kill the process group of a spawned handle (covering its timeout wrapper and node) and reap the wrapper; see dist-alnr-kill9 for the node.
   (def- kill-and-reap-handle ((h i64)) -> bool (!exec !try)
     (let* ((_k (xa-try (lambda () (proc-kill-pgrp h))))
            (_w (xa-try (lambda () -> i64 (proc-wait h)))))
@@ -216,7 +216,7 @@ mk \"$2\" 1")
       (let ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle (car ps)))))))
         (kill-all-handles (cdr ps)))))
 
-  ;; Reap every started handle in ps.
+  ;; Reap the wrapper of every started handle in ps.
   (def- wait-all-handles ((ps (list DanProc))) -> bool (!exec !try)
     (if (null ps) t
       (let ((_w (xa-try (lambda () -> i64 (proc-wait (danproc-handle (car ps)))))))
@@ -226,27 +226,15 @@ mk \"$2\" 1")
   (def- kill-and-reap-all ((ps (list DanProc))) -> bool (!exec !try)
     (let ((_k (kill-all-handles ps))) (wait-all-handles ps)))
 
-  ;; Start of a shell script: the fields of /proc/$1/stat from the third on (the name before them can have blanks) are $3, $4, ..
-  (def- stat-script () -> str "l=$(cat \"/proc/$1/stat\" 2>/dev/null) && l=${l##*) } && set -- \"$1\" \"$2\" $l && ")
-  ;; When the process pid started, in clock ticks since the boot of the system: with its number, that is no other process. "" when the
-  ;; system doesn't tell.
-  (def- born-of ((pid str)) -> str (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> str (nth 1 (sys-exec (list "/bin/sh" "-c" (cat (stat-script) "printf %s \"${22}\"") "sh" pid "") "")))))
-      ((res/Ok s) s) ((res/Err _) "")))
-  ;; SIGKILL to the process pid if it is the one that started at born, by one shell right after its look; nil when it isn't.
-  (def- kill-born ((pid str) (born str)) -> bool (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (car (sys-exec (list "/bin/sh" "-c" (cat (stat-script) "[ -n \"$2\" ] && [ \"${22}\" = \"$2\" ] && kill -9 \"$1\"") "sh" pid born) "")))))
-      ((res/Ok rc) (fx= rc 0)) ((res/Err _) nil)))
-
   ;; Parse and validate "READY <pid> <port> [tport]" (decimal pid 2..4194304, ports 1..65535); nil when malformed.
-  (def- parse-ready ((ws (list str)) (gid i64) (rep i64) (h i64) (args (list str)) (primary bool)) -> (? DanProc) (!exec !try)
+  (def- parse-ready ((ws (list str)) (gid i64) (rep i64) (h i64) (args (list str)) (primary bool)) -> (? DanProc)
     (if (and (or (fx= (len ws) 3) (fx= (len ws) 4)) (equal (car ws) "READY"))
       (let* ((pid-n (parse-dec (nth 1 ws) 7))
              (port-n (parse-dec (nth 2 ws) 5))
              (tport-n (if (fx= (len ws) 4) (parse-dec (nth 3 ws) 5) 0))
              (tport-ok (if (fx= (len ws) 4) (and (fx>= tport-n 1) (fx<= tport-n 65535)) t)))
         (if (and (fx>= pid-n 2) (fx<= pid-n 4194304) (fx>= port-n 1) (fx<= port-n 65535) tport-ok)
-          (make-danproc gid rep port-n (str pid-n) h (put-port args port-n) primary tport-n (born-of (str pid-n)))
+          (make-danproc gid rep port-n (str pid-n) h (put-port args port-n) primary tport-n)
           nil))
       nil))
 
@@ -387,15 +375,15 @@ mk \"$2\" 1")
           ((and (fx= (danproc-gid (car ps)) gid) (fx= (danproc-rep (car ps)) rep)) (drop-proc (cdr ps) gid rep acc))
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
-  ;; SIGKILL one replica process and reap it; returns the cluster without it and the exit status (137 expected). The node is killed, and
-  ;; its timeout wrapper reaps it and ends with that status, so that the node is gone when this returns. Its pid can belong to
-  ;; another process once the node has ended, also to the next node of this replica: only the process with the start time of this node is hit.
-  ;; When that can't be told, the process group of the handle is killed, which nobody else has before the wait.
-  ;; What a session has sent without waiting for the answer can be lost with the node.
+  ;; SIGKILL one replica process; returns the cluster without it and the exit status (137 expected). The kill goes to the process group of the
+  ;; timeout wrapper, our own child: until the wait here nobody else can get its number, so nobody else can be hit. The node that the group kill
+  ;; leaves without a parent is reaped by the first process of the system or container, or by a subreaper. After the wait the handle
+  ;; is dead: a second call with an old cluster kills nothing and returns -1.
+  ;; The kill is there at once: what a session has sent without waiting for the answer can be lost with the node.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
       (if (null p) (cons cl -1)
-        (let* ((_k (or (kill-born (danproc-pid p) (danproc-born p)) (xa-try (lambda () (proc-kill-pgrp (danproc-handle p))))))
+        (let* ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle p)))))
                (rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle p)))))))
           (cons (dancluster-with-procs cl (drop-proc (dancluster-procs cl) gid rep nil))
             (match rc ((res/Ok n) n) ((res/Err _) -1)))))))
@@ -416,32 +404,35 @@ mk \"$2\" 1")
       (let ((rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle (car ps))))))))
         (reap (cdr ps) (match rc ((res/Ok 0) (fx+ ok 1)) (_ ok))))))
 
-  ;; Number of processes with base in their command line, as a path of its own or the beginning of one (0 after a clean shutdown).
-  ;; base is taken literally: /a/g0r1 is not in /a/g0r10. A "/" at its end doesn't matter. -1 when the
-  ;; system doesn't show its processes in /proc, or for an empty base.
+  ;; Number of processes with the path base, or one below it, in their command line (0 after a clean shutdown). base is taken literally:
+  ;; /a/g0r1 is not in /a/g0r10, nor /tmp/x in /var/tmp/x. A "/" at its end doesn't matter. -1 when that isn't known: the system doesn't
+  ;; show its processes in /proc, one of them doesn't show its command line, or base is empty.
   (def dist-alnr-lingering ((base str)) -> i64 (!fs-ro !try)
-    (let ((x (sys-readdir-result "/proc"))) (if (or (fixnump x) (null (sys-lstat "/proc/self")) (equal base "")) -1 (count-in x (no-slash base) 0))))
-  ;; path without "/" at its end; "" for the root.
-  (def- no-slash ((path str)) -> str (let ((n (fx- (len path) 1))) (if (and (fx>= n 0) (fx= (byte path n) 47)) (no-slash (sub path 0 n)) path)))
+    (let ((x (sys-readdir-result "/proc"))) (if (or (fixnump x) (null (sys-lstat "/proc/self")) (equal base "")) -1 (count-in x (sub base 0 (path-end base (len base))) 0))))
+  ;; End of path without the "/" behind it; 0 for the root.
+  (def- path-end ((path str) (n i64)) -> i64 (if (and (fx> n 0) (fx= (byte path (fx- n 1)) 47)) (path-end path (fx- n 1)) n))
   (def- count-in ((names (list str)) (base str) (n i64)) -> i64 (!fs-ro !try)
     (if (null names) n
-      (let ((x (car names)))
-        (count-in (cdr names) base
-          (if (or (fx< (byte x 0) 48) (fx> (byte x 0) 57)) n
-            ;; A process that has ended meanwhile can't be read, and is not there.
-            (match (res/from-try (xa-try (lambda () -> str (read-file (cat "/proc/" x "/cmdline"))))) ((res/Err _) n) ((res/Ok c) (if (has-path? c base 0) (fx+ n 1) n))))))))
-  ;; True when s, from i on, has path where a path begins, followed by "/", by the end of its argument (a zero byte) or by the end of s.
-  ;; path "" is the root: a "/" is enough.
-  (def- has-path? ((s str) (path str) (i i64)) -> bool
-    (let* ((j (string-find s path i)) (e (fx+ j (len path))))
-      (and (fx>= j 0) (fx< i (len s))
-        (or (and (path-start? s (fx- j 1)) (or (and (fx> (len path) 0) (or (fx= e (len s)) (fx= (byte s e) 0))) (and (fx< e (len s)) (fx= (byte s e) 47))))
-            (has-path? s path (fx+ j 1))))))
-  ;; False when what ends at byte i of s is a part of a longer path: a "/" comes before a sign that separates paths. So /var/tmp/x doesn't
-  ;; have /tmp/x, but --dir=/tmp/x, -I/tmp/x and a:/tmp/x do. In doubt, as with a blank in a name, the process counts.
-  (def- path-start? ((s str) (i i64)) -> bool
-    (if (fx< i 0) t
-      (let ((c (byte s i))) (cond ((or (fx<= c 32) (fx= c 58) (fx= c 44) (fx= c 59) (fx= c 61) (fx= c 34) (fx= c 39)) t) ((fx= c 47) nil) (t (path-start? s (fx- i 1)))))))
+      (let ((c (if (digit? (byte (car names) 0)) (command-line (cat "/proc/" (car names) "/cmdline")) "")))
+        (if (null c) -1 (count-in (cdr names) base (if (has-path? c base 0 nil) (fx+ n 1) n))))))
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; Arguments of a process, each with a zero byte behind it: "" when it has ended meanwhile, nil when they can't be read.
+  (def- command-line ((file str)) -> (? str) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (read-file file)))) ((res/Ok c) c) ((res/Err _) (if (null (sys-lstat file)) "" nil))))
+  ;; True when s has path from i on, and not only as a part of a longer path or name. Both edges follow one rule: a sign that separates (blank,
+  ;; zero byte, quotes, "," ":" ";" "="), an end of s, or behind path a "/". Before a path that begins with "/" other signs are fine
+  ;; too, as in -I/tmp/x, but no "/" since the last separator (deep). path "" is the root: any "/" will do.
+  (def- has-path? ((s str) (path str) (i i64) (deep bool)) -> bool
+    (let* ((j (string-find s (if (equal path "") "/" path) i)) (e (fx+ j (len path))))
+      (and (fx>= j 0)
+        (or (equal path "")
+          (let ((d (deep-at s i j deep)))
+            (or (and (not d) (or (fx= j 0) (fx= (byte path 0) 47) (separates? (byte s (fx- j 1)))) (or (fx= e (len s)) (fx= (byte s e) 47) (separates? (byte s e))))
+                (has-path? s path (fx+ j 1) (deep-at s j (fx+ j 1) d))))))))
+  (def- separates? ((c i64)) -> bool (or (fx<= c 32) (fx= c 34) (fx= c 39) (fx= c 44) (fx= c 58) (fx= c 59) (fx= c 61)))
+  ;; Whether a "/" came since the last separator before e, when deep says so for i.
+  (def- deep-at ((s str) (i i64) (e i64) (deep bool)) -> bool
+    (if (fx>= i e) deep (let ((c (byte s i))) (deep-at s (fx+ i 1) e (cond ((fx= c 47) t) ((separates? c) nil) (t deep))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Sessions, Health & Routing
