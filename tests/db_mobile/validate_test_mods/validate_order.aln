@@ -1,0 +1,201 @@
+;;; Validate migration, column-order and check-order checks.
+
+(module validate_test_mods.validate_order
+  (import db.types :as dbt)
+  (import db_mobile.validate :as v)
+  (import validate_test_mods.validate_shared :only (all-of code= col err-code err= id-col local-tables mk-cids mk-cols no-limit no-limits plain-local plain-table rep-byte row-tbl))
+  (export g-limits-mig g-col-order g-order g-fields)
+
+  ;; True iff (id, a:ta) may migrate to (id, a:tb, n:str).
+  (def- mig-type-ok-p ((ta sym) (tb sym)) -> bool
+    (v/mig-cols-extend-ok-p (list (id-col) (col "a" ta t)) (list (id-col) (col "a" tb t) (col "n" 'str t))
+                            (v/col-limit-bytes 8)))
+
+  ;; True iff extending the columns (id, a) by n of type ty and limit lim is accepted exactly when want, both for the
+  ;; column lists and for whole tables.
+  (def- mig-add= ((ty sym) (nullable bool) (lim v/ColLimit) (want bool)) -> bool
+    (let* ((old (list (id-col) (col "a" 'i64 nil))) (new (append old (list (col "n" ty nullable)))))
+      (and (equal (v/mig-cols-extend-ok-p old new lim) want)
+           (equal (v/mig-table-ok-p (plain-local "t" old (vec 1 2) (vec (no-limit) (no-limit)))
+                                    (plain-local "t" new (vec 1 2 3) (vec (no-limit) (no-limit) lim)) 1) want))))
+
+  ;; Group 15: max-bytes boundaries, migration column types and limits, and table equality on invalid tables.
+  (def g-limits-mig () -> bool
+    (let* ((none (no-limit)) (cap (v/col-limit-bytes 4)) (ok (row-tbl 'str (no-limits))) (bad (row-tbl 'json (no-limits)))
+           ;; equal to ok in every compared field, but its schema sync-mode does not match its granularity
+           (odd (plain-table "t" (dbt/tableschema-cols (v/mobiletable-schema ok)) 'row (vec 1 2 3 4) (no-limits)
+                             (v/SyncLocal))))
+      (and ;; max-bytes on the text and on the bytes column: exact fit and one byte over
+           (all-of (list (vec none cap none none) (vec none none none cap))
+             (lambda (limits)
+               (all-of (list (cons "aaaa" 0) (cons "aaaaa" 27))
+                 (lambda (row)
+                   (code= (v/validate-row-checked (row-tbl 'text limits) 0
+                           (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbText (car row)) (dbt/DbNull)
+                                                  (dbt/DbBytes (car row))))) (cdr row))))))
+           ;; type names of one kind are equal, others and unsupported ones are not
+           (all-of (list (cons 'i64 'i64) (cons 'i64 'int) (cons 'real 'f64) (cons 'text 'str) (cons 'bytes 'bytes))
+             (lambda (row) (mig-type-ok-p (car row) (cdr row))))
+           (all-of (list (cons 'i64 'f64) (cons 'str 'bytes) (cons 'bool 'json) (cons 'json 'json))
+             (lambda (row) (not (mig-type-ok-p (car row) (cdr row)))))
+           ;; the same added column is accepted when nullable and refused when not
+           (mig-add= 'i64 t none t) (mig-add= 'i64 nil none nil) (mig-add= 'str t cap t) (mig-add= 'str nil cap nil)
+           ;; one added column is the limit
+           (not (v/mig-cols-extend-ok-p (list (id-col)) (list (id-col) (col "n" 'i64 t) (col "m" 'i64 t)) none))
+           ;; an added str column needs max-bytes, an i64 column does not, and json is never allowed
+           (v/mig-col-limit-ok-p (col "s" 'str t) cap) (v/mig-col-limit-ok-p (col "s" 'i64 t) none)
+           (not (v/mig-col-limit-ok-p (col "s" 'str t) none)) (not (v/mig-col-limit-ok-p (col "s" 'json t) cap))
+           ;; equal tables must both be valid
+           (v/mt-exact-eq-p ok ok)
+           (all-of (list (cons bad bad) (cons ok bad) (cons bad ok) (cons ok odd) (cons odd ok))
+             (lambda (row) (not (v/mt-exact-eq-p (car row) (cdr row))))))))
+
+  ;; First nonzero code in codes, or 0.
+  (def- first-code ((codes (list i64))) -> i64
+    (cond ((null codes) 0) ((fx= (car codes) 0) (first-code (cdr codes))) (t (car codes))))
+
+  ;; Error code of a cell-synced table (id, a, and the given third column, with column ids 1, 2, and cid).
+  (def- third-col-code ((c dbt/ColDef) (cid i64) (lim v/ColLimit) (pk str)) -> i64
+    (err-code (v/validate-table
+                (v/make-mobiletable (dbt/make-tableschema 1 "t" 1 pk (list (id-col) (col "a" 'i64 nil) c) nil 'cell)
+                  (vec 1 2 cid) (vec (no-limit) (no-limit) lim) (v/SyncCell) nil 0))))
+
+  ;; True iff a nullable third column reports the first of codes, or of codes and then 16 when it is itself the primary
+  ;; key or the primary key names no column.
+  (def- col-code-ok-p ((nm str) (cid i64) (ast str) (ty sym) (lim v/ColLimit) (codes (list i64))) -> bool
+    (let ((c (dbt/make-coldef nm ty t ast)))
+      (and (fx= (third-col-code c cid lim "id") (first-code codes))
+           (all-of (list nm "none")
+             (lambda ((pk str)) (fx= (third-col-code c cid lim pk) (first-code (append codes (list 16)))))))))
+
+  ;; Group 16: a column with any combination of faults reports the first one in the order name (2 or 10), id (12 or 11),
+  ;; check-ast (14), type (13), limit (15, then 17), primary key (16). A duplicate of an invalid name or id cannot
+  ;; occur, because the earlier column fails first.
+  (def g-col-order () -> bool
+    (let ((none (no-limit)) (range (v/col-limit-int-range 0 1)) (bytes (v/col-limit-bytes 8)))
+      (and ;; a duplicate name (10) hides an id out of range (12), which hides a CHECK and an unsupported type
+           (fx= (third-col-code (col "a" 'i64 nil) 0 none "id") 10)
+           (fx= (third-col-code (dbt/make-coldef "a" 'json nil "x") 0 none "id") 10)
+           (fx= (third-col-code (dbt/make-coldef "c" 'json nil "x") 0 none "id") 12)
+           ;; all 240 combinations, each with three choices of the primary key
+           (all-of (list (cons "c" 0) (cons "c/d" 2) (cons "a" 10))
+             (lambda ((nm (pair str i64)))
+               (all-of (list (cons 3 0) (cons 0 12) (cons 2147483648 12) (cons 1 11) (cons 2 11))
+                 (lambda ((id (pair i64 i64)))
+                   (all-of (list (cons "" 0) (cons "x" 14))
+                     (lambda ((ast (pair str i64)))
+                       (all-of (list (cons 'i64 (cons none 0)) (cons 'json (cons none 13)) (cons 'json (cons range 13))
+                                     (cons 'i64 (cons bytes 15)) (cons 'f64 (cons range 15)) (cons 'str (cons range 15))
+                                     (cons 'str (cons none 17)) (cons 'bytes (cons none 17)))
+                         (lambda ((ty (pair sym (pair v/ColLimit i64))))
+                           (col-code-ok-p (car nm) (car id) (car ast) (car ty) (car (cdr ty))
+                                          (list (cdr nm) (cdr id) (cdr ast) (cdr (cdr ty)))))))))))))))
+
+  ;; True iff (code-of k) is the k-th of codes. Rung k passes its first k checks and fails every later one, so the
+  ;; ladder fixes the order of every pair of checks.
+  (def- ladder-p ((code-of (fn (i64) i64)) (k i64) (codes (list i64))) -> bool
+    (or (null codes) (and (fx= (code-of k) (car codes)) (ladder-p code-of (fx+ k 1) (cdr codes)))))
+
+  ;; Rung k of the table checks. Rungs 4 and 5 have no columns and 257 columns.
+  (def- table-rung ((k i64)) -> i64
+    (let* ((d (dbt/make-indexdef "ix" "body" t)) (body (dbt/make-coldef "body" 'str t (if (fx> k 10) "" "x")))
+           (cols (cond ((fx<= k 4) nil) ((fx= k 5) (mk-cols 1 257 nil)) (t (list (id-col) body))))
+           (sc (dbt/make-tableschema (if (fx> k 0) 1 0) (if (fx> k 1) "t" "t/") (if (fx> k 2) 1 0) "id" cols
+                                     (if (fx> k 9) (list d) nil) (if (fx> k 3) 'row 'cell)))
+           (body-lim (v/col-limit-bytes (if (fx> k 12) 9 1048576))))
+      (err-code (v/validate-table
+                  (v/make-mobiletable sc (if (fx> k 6) (vec 1 2) (vec 1))
+                    (if (fx> k 7) (vec (no-limit) body-lim) (vec (no-limit))) (v/SyncRow)
+                    (list (v/make-mobileindex d (fx<= k 11) 1)) (if (fx> k 8) 0 65))))))
+
+  ;; Rung k of the index checks, on a cell-synced table (id, r:f64).
+  (def- index-rung ((k i64)) -> i64
+    (let ((d (dbt/make-indexdef (if (fx> k 0) "ix" "i/x") (if (fx> k 2) "r" "none") (fx> k 5))))
+      (err-code (v/validate-table
+                  (v/make-mobiletable
+                    (dbt/make-tableschema 1 "t" 1 "id" (list (id-col) (col "r" 'f64 t))
+                      (list (if (fx> k 3) d (dbt/make-indexdef "other" "r" t))) 'cell)
+                    (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell)
+                    (list (v/make-mobileindex d (fx<= k 4) (if (fx> k 1) 1 0))) 0)))))
+
+  ;; Rung k of the schema checks: the last table after 256 others (rung 0) or after one.
+  (def- schema-rung ((k i64)) -> i64
+    (let* ((sc (dbt/make-tableschema (if (fx> k 1) 300 1) (if (fx> k 2) "u" "t_1") 1 "id" (list (id-col)) nil
+                                     (if (fx> k 4) 'local 'row)))
+           (last (v/make-mobiletable sc (vec 1) (vec (no-limit)) (v/SyncLocal) nil (if (fx> k 3) 0 65))))
+      (err-code (v/validate-schema (reverse (cons last (reverse (local-tables (if (fx= k 0) 256 1)))))))))
+
+  ;; Error code of row (pk 7) with one value v in a primary-key column of type ty with limit lim.
+  (def- pk-val-code ((ty sym) (lim v/ColLimit) (v dbt/DbVal)) -> i64
+    (err-code (v/validate-row-checked (plain-local "t" (list (col "id" ty nil)) (vec 1) (vec lim)) 0
+                                      (dbt/make-dbrow 7 (vec v)))))
+
+  ;; Rung k of the row checks: key position, limit count, value count, key column name, then the values.
+  (def- row-rung ((k i64)) -> i64
+    (let ((tbl (v/make-mobiletable
+                 (dbt/make-tableschema 1 "t" 1 (if (fx> k 3) "id" "none") (list (id-col) (col "b" 'str nil)) nil 'local)
+                 (vec 1 2) (if (fx> k 1) (vec (no-limit) (no-limit)) (vec (no-limit))) (v/SyncLocal) nil 0))
+          (key (dbt/DbInt (if (fx> k 4) 7 8))) (b (if (fx> k 5) (dbt/DbText "x") (dbt/DbNull))))
+      (err-code (v/validate-row-checked tbl (if (fx> k 0) 0 -1)
+                                        (dbt/make-dbrow 7 (if (fx> k 2) (vec key b) (vec key)))))))
+
+  ;; Group 17: the order of every pair of table, index, schema, and row checks, and of faults in two columns or tables.
+  (def g-order () -> bool
+    (let ((none (no-limit)) (range (v/col-limit-int-range 10 20)) (one (v/col-limit-bytes 1)))
+      (and (ladder-p table-rung 0 (list 6 2 7 23 8 9 12 15 22 21 14 19 18 0))
+           (ladder-p index-rung 0 (list 21 7 21 21 19 20 0))
+           (ladder-p schema-rung 0 (list 3 4 5 22 23 0))
+           (ladder-p row-rung 0 (list 16 15 24 16 28 25 0))
+           ;; the first faulty column decides, whatever the rank of the fault in the next one
+           (code= (v/validate-table (plain-local "t" (list (id-col) (col "x" 'i64 nil) (col "x" 'i64 nil)) (vec 1 0 2)
+                                                (vec none none none))) 12)
+           (code= (v/validate-table (plain-local "t" (list (id-col) (col "x" 'json nil) (col "x/" 'i64 nil)) (vec 1 2 3)
+                                                (vec none none none))) 13)
+           (code= (v/validate-schema (list (plain-local "t" nil (vec) (vec)) (plain-local "t" nil (vec) (vec)))) 8)
+           ;; a null key is refused even if its column is nullable, which no valid table allows
+           (err= (v/validate-row-checked (plain-local "t" (list (col "id" 'i64 t)) (vec 1) (vec none)) 0
+                                         (dbt/make-dbrow 7 (vec (dbt/DbNull)))) 25)
+           ;; one value: unsupported type, null, type or UTF-8, key mismatch, limit
+           (all-of (list (cons 'json (cons range (cons (dbt/DbInt 5) 13))) (cons 'json (cons none (cons (dbt/DbNull) 13)))
+                         (cons 'str (cons range (cons (dbt/DbInt 5) 26))) (cons 'i64 (cons range (cons (dbt/DbInt 5) 28)))
+                         (cons 'i64 (cons range (cons (dbt/DbInt 7) 27))) (cons 'i64 (cons range (cons (dbt/DbNull) 25)))
+                         (cons 'text (cons one (cons (dbt/DbText (rep-byte 200 2)) 26)))
+                         (cons 'text (cons one (cons (dbt/DbBytes "ab") 26)))
+                         (cons 'bytes (cons one (cons (dbt/DbText "ab") 26)))
+                         (cons 'json (cons one (cons (dbt/DbBytes "ab") 13)))
+                         ;; the type outranks even a limit that no valid table can have
+                         (cons 'text (cons (v/col-limit-bytes -9) (cons (dbt/DbBytes "ab") 26))))
+             (lambda (row) (fx= (pk-val-code (car row) (car (cdr row)) (car (cdr (cdr row)))) (cdr (cdr (cdr row)))))))))
+
+  ;; Table (id, n, s) with one index, changed in field k (0 is unchanged): 1 table id, 2 name, 3 version, 4 key, 5 sync
+  ;; granularity, 6 local structures, 7 index, 8 column id, 9 column name, 10 type, 11 nullable, 12 max-bytes flag,
+  ;; 13 range flag, 14 max-bytes, 15 minimum, 16 maximum, 17 one more column, 18 bounds whose flags are off. more? appends
+  ;; a nullable column.
+  (def- field-tbl ((k i64) (more? bool)) -> v/MobileTable
+    (let* ((at-k (lambda ((j i64)) (fx= k j))) (d (dbt/make-indexdef "ix" "n" t)) (z (col "z" 'i64 t))
+           (s-col (col (if (at-k 9) "u" "s") (if (at-k 10) 'bytes 'str) (not (at-k 11))))
+           (tail (append (if (at-k 17) (list (col "y" 'i64 t)) nil) (if more? (list z) nil)))
+           (cols (append (list (id-col) (col "n" 'i64 nil) s-col) tail)) (n (len cols))
+           (ids (mk-cids 0 n (vec-make n 0)))
+           (id-lim (if (at-k 18) (v/make-collimit nil 5 nil 1 2) (no-limit)))
+           (n-lim (v/make-collimit nil 0 (not (at-k 13)) (if (at-k 15) 1 0) (if (at-k 16) 8 9)))
+           (s-lim (v/make-collimit (not (at-k 12)) (if (at-k 14) 9 8) nil 0 0)))
+      (v/make-mobiletable
+        (dbt/make-tableschema (if (at-k 1) 2 1) (if (at-k 2) "b" "a") (if (at-k 3) 2 1) (if (at-k 4) "n" "id") cols
+          (list d) (if (at-k 5) 'row 'local))
+        (if (at-k 8) (vec-set ids 2 9) ids) (vec-set (vec-set (vec-set (vec-make n (no-limit)) 0 id-lim) 1 n-lim) 2 s-lim)
+        (if (at-k 5) (v/SyncRow) (v/SyncLocal)) (list (v/make-mobileindex d (at-k 7) 1)) (if (at-k 6) 1 0))))
+
+  ;; True iff for every field from k on, equality and migration accept a table changed in that field exactly when they
+  ;; should: equality ignores only unused bounds, and migration ignores only the table id.
+  (def- fields-ok-p ((k i64)) -> bool
+    (or (fx> k 18)
+        (let ((a (field-tbl 0 nil)) (b (field-tbl k nil)) (c (field-tbl k t)))
+          (and (fx= (err-code (v/validate-table b)) 0) (fx= (err-code (v/validate-table c)) 0)
+               (equal (v/mt-exact-eq-p a b) (or (fx= k 0) (fx= k 18))) (equal (v/mt-exact-eq-p b a) (v/mt-exact-eq-p a b))
+               (equal (v/mig-table-ok-p a c 1) (fx<= k 1)) (fields-ok-p (fx+ k 1))))))
+
+  ;; Group 18: table equality and migration notice a change in every field that they compare.
+  (def g-fields () -> bool (fields-ok-p 0))
+
+)

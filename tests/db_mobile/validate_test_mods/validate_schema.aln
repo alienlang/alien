@@ -1,0 +1,130 @@
+;;; Validate schema name, error-code and rejection checks.
+
+(module validate_test_mods.validate_schema
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as v)
+  (import validate_test_mods.validate_shared :only (all-of bare-table check-cases col err= id-col indexed-local local-pair local-tables local-tbl mk-cids mk-cols mk-lim-t no-limit ok-with ok= plain-local plain-table rep-byte sync-tbl))
+  (export g-names g-errors g-schema-valid g-schema-reject)
+
+  ;; Pin the error code and require nonempty diagnostic text.
+  (def- error-entry-p ((err v/ValErr) (code i64)) -> bool
+    (and (fx= (v/val-err-code err) code) (fx> (len (v/val-err-msg err)) 5)))
+
+  ;; Group 1: database names, bridge subset, identifiers, and case-safe encoding.
+  (def g-names () -> bool
+    (let ((n120 (rep-byte 65 120)) (n121 (rep-byte 65 121)) (n64 (rep-byte 97 64)) (n65 (rep-byte 97 65)))
+      (and (v/db-name-valid-p "a") (v/db-name-valid-p "App_DB-01") (v/db-name-valid-p n120)
+           (all-of (list "" n121 "a/b" "a.b" "a+b" "a b") (lambda (row) (not (v/db-name-valid-p row))))
+           (v/bridge-db-name-valid-p n64) (not (v/bridge-db-name-valid-p n65)) (v/ident-valid-p n64)
+           (not (v/ident-valid-p n65)) (not (v/ident-valid-p "")) (ok= (v/encode-db-name "Foo_Bar-9") "+foo_+bar-9")
+           (ok-with (v/encode-db-name "db") a (ok-with (v/encode-db-name "DB") b (not (equal a b))))
+           (ok-with (v/encode-db-name n120) s (fx= (len s) 240))
+           (ok= (v/encode-db-name (cat (rep-byte 97 118) "Zb")) (cat (rep-byte 97 118) "+zb"))
+           ;; the only capital is the last byte, also of a one-byte name
+           (ok= (v/encode-db-name "abcZ") "abc+z") (ok= (v/encode-db-name "Z") "+z")
+           (err= (v/encode-db-name "bad/name") 1))))
+
+  ;; Group 2: pin all ValErr codes and the accepted ColKind aliases.
+  (def g-errors () -> bool
+    (and (check-cases :code error-entry-p
+           (v/ValBadDbName 1) (v/ValBadIdent 2) (v/ValTooManyTables 3) (v/ValDupTableId 4)
+           (v/ValDupTableName 5) (v/ValBadTableId 6) (v/ValBadVersion 7) (v/ValNoColumns 8)
+           (v/ValTooManyColumns 9) (v/ValDupColName 10) (v/ValDupColId 11) (v/ValBadColId 12)
+           (v/ValBadColType 13) (v/ValCheckAstUnsupported 14) (v/ValBadColLimit 15) (v/ValBadPk 16)
+           (v/ValSyncLimitRequired 17) (v/ValSyncRowTooWide 18) (v/ValSyncUniqueForbidden 19) (v/ValHashIndexOnReal 20)
+           (v/ValBadIndex 21) (v/ValTooManyLocalStructs 22) (v/ValSyncModeMismatch 23) (v/ValRowColCount 24)
+           (v/ValRowNull 25) (v/ValRowType 26) (v/ValRowLimit 27) (v/ValRowPkMismatch 28))
+         (all-of (list 'i64 'int 'f64 'real 'bool 'str 'text 'bytes) (lambda (row) (not (null (v/col-kind-of row)))))
+         (null (v/col-kind-of 'json))))
+
+  ;; Group 3: valid local/synced tables, indexes, and exact worst-case row byte math.
+  (def g-schema-valid () -> bool
+    (let* ((d1 (dbt/make-indexdef "idx_name" "name" nil)) (d2 (dbt/make-indexdef "idx_score" "score" t))
+           (m1 (v/make-mobileindex d1 t 1)) (m2 (v/make-mobileindex d2 nil 2))
+           (lt (local-tbl 1 "notes" (list m1 m2) (list d1 d2) 2))
+           (sc (sync-tbl 2 "items" (v/SyncCell) 'cell "id" 100)) (sr (sync-tbl 3 "docs" (v/SyncRow) 'row "id" 100)))
+      ;; Both have 161 bytes at their worst case. SyncCell adds two 16-byte register headers.
+      (and (all-of (list lt sc sr) (lambda (row) (ok= (v/validate-table row) 0)))
+           (ok= (v/table-worst-row-bytes sc) 193) (ok= (v/table-worst-row-bytes sr) 161)
+           (ok= (v/validate-schema (list lt sc sr)) 3))))
+
+  ;; Build a local table with n integer columns.
+  (def- tbl-with-ncols ((n i64)) -> v/MobileTable
+    (let ((sc (dbt/make-tableschema 1 "wide" 1 "id" (mk-cols 1 n nil) nil 'local)))
+      (v/make-mobiletable sc (mk-cids 0 n (vec-make n 1)) (vec-make n (no-limit)) (v/SyncLocal) nil 0)))
+
+  ;; Local id-only schema for the column id bounds.
+  (def- local-id-table ((name str) (cid i64)) -> v/MobileTable
+    (plain-local name (list (id-col)) (vec cid) (vec (no-limit))))
+
+  ;; Group 4: every schema rejection path (triggers every schema ValErr code + boundaries & wraparound).
+  (def g-schema-reject () -> bool
+    (let* ((id-table (lambda ((ver i64) (pk str)) -> v/MobileTable
+                       (v/make-mobiletable (dbt/make-tableschema 1 "t" ver pk (list (id-col)) nil 'local)
+                         (vec 1) (vec (no-limit)) (v/SyncLocal) nil 0)))
+           (cell (lambda ((name str) (limit i64)) -> v/MobileTable (sync-tbl 1 name (v/SyncCell) 'cell "id" limit)))
+           (row (lambda ((name str) (limit i64)) -> v/MobileTable (sync-tbl 1 name (v/SyncRow) 'row "id" limit)))
+           (d-ok (dbt/make-indexdef "ix" "name" nil)) (d-su (dbt/make-indexdef "iu" "alt" t))
+           (t-wrap-st (indexed-local "wrap" d-ok 1 1152921504606846975)))
+      ;; Build single-use fixtures only at their check; keep every fixture argument and rejection in order.
+      (and (ok= (v/validate-table (id-table 4294967295 "id")) 0)
+           (err= (v/validate-table (id-table 4294967296 "id")) 7)
+           (ok= (v/validate-table (id-table 1 "id")) 0)
+           (err= (v/validate-table (id-table -1 "id")) 7)
+           (ok= (v/validate-table (bare-table 1 "t" 0)) 0)
+           (err= (v/validate-table (bare-table -1 "t" 0)) 6)
+           (err= (v/validate-table (bare-table 1 "t" -1)) 22)
+           (check-cases :result v/validate-table
+             ((bare-table 1 "bad/name" 0) 2) ((bare-table 0 "t" 0) 6) ((bare-table 2147483648 "t" 0) 6)
+             ((plain-local "t" nil (vec) (vec)) 8) ((local-pair "bt" (col "j" 'json t) (vec 1 2)) 13)
+             ((plain-local "t" (list (dbt/make-coldef "id" 'i64 nil "(> id 0)")) (vec 1) (vec (no-limit))) 14)
+             ((plain-local "bl" (list (id-col)) (vec 1) (vec (v/col-limit-int-range 10 5))) 15)
+             ((plain-local "t" (list (id-col) (col "x" 'i64 nil)) (vec 1 2) (vec (no-limit))) 15)
+             ((plain-table "t" (list (id-col) (col "s" 'str t)) 'cell (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell)) 17)
+             ((plain-table "t" (list (id-col) (col "b" 'bytes t)) 'row (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncRow)) 17)
+             ;; Exact 1 MiB boundaries: SyncCell 1048483; SyncRow 1048515, each followed by one byte over.
+             ((cell "ok1m" 1048483) :ok) ((cell "over1m" 1048484) 18)
+             ((row "ok1mr" 1048515) :ok) ((row "over1mr" 1048516) 18)
+             ((indexed-local "ok64i" d-ok 1 63) :ok) ((indexed-local "over65i" d-ok 1 64) 22)
+             ;; Fixnum wraparound: 1 index + extra = DB-I61-MAX (2^60 - 1) must fail with code 22.
+             ((bare-table 1 "s1" 65) 22) (t-wrap-st 22) ((sync-tbl 1 "mm" (v/SyncCell) 'row "id" 10) 23)
+             ((id-table 0 "id") 7) ((indexed-local "t" d-ok 4294967296 0) 7)
+             ((tbl-with-ncols 256) :ok) ((tbl-with-ncols 257) 9)
+             ((plain-local "dc" (list (id-col) (id-col)) (vec 1 2) (vec (no-limit) (no-limit))) 10)
+             ((local-pair "dc" (col "b" 'bool nil) (vec 5 5)) 11)
+             ((local-id-table "bc" 1) :ok) ((local-id-table "bc" 0) 12) ((local-id-table "bc" -1) 12)
+             ((local-id-table "t" 2147483647) :ok) ((local-id-table "t" 2147483648) 12)
+             ((local-pair "t" (col "x" 'i64 nil) (vec 1)) 12))
+           (let ((cols (list (id-col))) (lim (no-limit)))
+             (and (ok= (v/validate-table (plain-local "t" cols (vec 1) (vec lim))) 0)
+                  (err= (v/validate-table (plain-local "t" cols (vec 1 2) (vec lim))) 12)
+                  (err= (v/validate-table (plain-local "t" cols (vec 1) (vec lim lim))) 15)))
+           (check-cases :result v/validate-table
+             ((mk-lim-t 'i64 (v/col-limit-bytes 8)) 15) ((mk-lim-t 'f64 (v/col-limit-bytes 8)) 15)
+             ((mk-lim-t 'bool (v/col-limit-bytes 8)) 15) ((mk-lim-t 'str (v/col-limit-bytes -1)) 15)
+             ((mk-lim-t 'str (v/col-limit-bytes 1048576)) :ok) ((mk-lim-t 'str (v/col-limit-bytes 1048577)) 15))
+           (all-of (list 'str 'f64 'bool)
+             (lambda (ty) (err= (v/validate-table (mk-lim-t ty (v/col-limit-int-range 0 1))) 15)))
+           (check-cases :result v/validate-table
+             ((plain-local "t" (list (col "id" 'i64 t)) (vec 1) (vec (no-limit))) 16)
+             ((plain-local "t" (list (col "id" 'str nil)) (vec 1) (vec (v/col-limit-bytes 32))) 16)
+             ((id-table 1 "missing") 16)
+             ((v/make-mobiletable
+                (dbt/make-tableschema 1 "su" 1 "id" (list (id-col) (col "alt" 'i64 nil)) (list d-su) 'cell)
+                (vec 1 2) (vec (no-limit) (no-limit)) (v/SyncCell) (list (v/make-mobileindex d-su t 1)) 0) 19)
+             ((indexed-local "th" (dbt/make-indexdef "ih" "score" nil) 1 0) 20)
+             ((indexed-local "t" (dbt/make-indexdef "ix" "nope" nil) 1 0) 21)
+             ((local-tbl 1 "t" (list (v/make-mobileindex d-ok nil 1)) nil 0) 21)
+             ((local-tbl 1 "t" nil (list d-ok) 0) 21)
+             ((local-tbl 1 "t" (list (v/make-mobileindex d-ok nil 1) (v/make-mobileindex d-ok nil 2)) (list d-ok d-ok) 0) 21)
+             ((bare-table 1 "ok64" 64) :ok))
+           (check-cases :result v/validate-schema
+             ((list t-wrap-st) 22) ((list (bare-table 1 "a" 40) (bare-table 2 "b" 25)) 22)
+             ((list (bare-table 1 "a" 30) (bare-table 2 "b" 30) (bare-table 3 "c" 5)) 22)
+             ((list (bare-table 1 "a" 30) (bare-table 2 "b" 30) (bare-table 3 "c" 4)) :ok)
+             ((list (bare-table 7 "a" 0) (bare-table 7 "b" 0)) 4)
+             ((list (bare-table 7 "a" 0) (bare-table 8 "a" 0)) 5)
+             ((local-tables 257) 3)))))
+
+)

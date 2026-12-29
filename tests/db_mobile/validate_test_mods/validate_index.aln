@@ -1,0 +1,151 @@
+;;; Validate index, limit-precedence, name and duplicate checks.
+
+(module validate_test_mods.validate_index
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as v)
+  (import validate_test_mods.validate_shared :only (all-of bare-table code= col err-code err= id-col indexed-local local-tbl mk-cids mk-lim-t no-limit ok= plain-local sync-tbl))
+  (export g-limit-and-index-precedence g-index-order g-index-and-bytes-bounds g-dups g-index-eq g-hash-index-types)
+
+  ;; Group 8: inactive bounds count in migration prefixes, and index validation precedes the synced width check.
+  (def g-limit-and-index-precedence () -> bool
+    (let* ((a (mk-lim-t 'i64 (no-limit)))
+           (b (mk-lim-t 'i64 (v/make-collimit nil 7 nil -3 5)))
+           (ids (v/mobiletable-col-ids a))
+           (wide (sync-tbl 1 "wide" (v/SyncRow) 'row "id" 1048576))
+           (sc (v/mobiletable-schema wide))
+           (idx (dbt/make-indexdef "bad" "absent" t))
+           (bad (v/make-mobiletable
+                  (dbt/make-tableschema 1 "wide" 1 "id" (dbt/tableschema-cols sc) (list idx) 'row)
+                  (v/mobiletable-col-ids wide) (v/mobiletable-limits wide) (v/SyncRow)
+                  (list (v/make-mobileindex idx nil 1)) 0)))
+      (and (not (v/mig-prefix-vecs-ok-p ids ids (v/mobiletable-limits a) (v/mobiletable-limits b) 0 2))
+           (v/mt-exact-eq-p a b)
+           (err= (v/validate-table wide) 18)
+           (err= (v/table-worst-row-bytes bad) 21))))
+
+  ;; Group 9: the raw and mobile definitions of an index must agree on its order, in the schema and between tables.
+  (def g-index-order () -> bool
+    (let* ((idx (lambda ((ordered? bool)) -> dbt/IndexDef (dbt/make-indexdef "ix" "id" ordered?)))
+           (tbl (lambda ((mobile? bool) (raw? bool)) -> v/MobileTable
+                  (local-tbl 1 "tbl" (list (v/make-mobileindex (idx mobile?) nil 1)) (list (idx raw?)) 0))))
+      (and (res/ok-p (v/validate-table (tbl t t))) (res/ok-p (v/validate-table (tbl nil nil)))
+           (err= (v/validate-table (tbl t nil)) 21) (err= (v/validate-table (tbl nil t)) 21)
+           (v/mt-exact-eq-p (tbl t t) (tbl t t)) (not (v/mt-exact-eq-p (tbl t t) (tbl nil nil))))))
+
+  ;; Group 10: index version endpoints, index names, and bytes-only limits have exact paired controls.
+  (def g-index-and-bytes-bounds () -> bool
+    (let* ((idx (dbt/make-indexdef "ix" "name" nil))
+           (bad-name (dbt/make-indexdef "bad/name" "name" nil)))
+      (and (ok= (v/validate-table (indexed-local "bounds" idx 1 0)) 0)
+           (err= (v/validate-table (indexed-local "bounds" idx 0 0)) 7)
+           (err= (v/validate-table (indexed-local "bounds" idx -1 0)) 7)
+           (ok= (v/validate-table (indexed-local "bounds" idx 4294967295 0)) 0)
+           (err= (v/validate-table (indexed-local "bounds" idx 4294967296 0)) 7)
+           (ok= (v/validate-table (indexed-local "bounds" idx 1 0)) 0)
+           (err= (v/validate-table (indexed-local "bounds" bad-name 1 0)) 21)
+           (ok= (v/validate-table (mk-lim-t 'bytes (v/col-limit-bytes 0))) 0)
+           (err= (v/validate-table (mk-lim-t 'bytes (v/col-limit-bytes -2))) 15)
+           (ok= (v/validate-table (mk-lim-t 'bytes (v/col-limit-bytes 8))) 0)
+           (err= (v/validate-table (mk-lim-t 'bytes (v/make-collimit t 8 t 0 1))) 15))))
+
+  ;; Reference alphabet for database names and identifiers.
+  (def- name-alphabet () -> str "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+  ;; True iff byte b occurs in s[i..].
+  (def- byte-in-p ((b i64) (s str) (i i64)) -> bool
+    (and (fx< i (len s)) (or (fx= b (at s i)) (byte-in-p b s (fx+ i 1)))))
+
+  ;; True iff every byte b..255 is accepted at the start, middle, and end of a name exactly when it is in the alphabet,
+  ;; and encode-db-name maps it to itself, or to `+` and its lowercase letter.
+  (def- name-bytes-exact-p ((b i64)) -> bool
+    (or (fx> b 255)
+        (let* ((c (bytes-byte b)) (ok (byte-in-p b (name-alphabet) 0)) (mid (cat "a" (cat c "b"))) (end (cat "ab" c))
+               (enc (if (and (fx>= b 65) (fx<= b 90)) (cat "+" (bytes-byte (fx+ b 32))) c)))
+          (and (all-of (list c (cat c "ab") mid end) (lambda ((name str)) (equal ok (v/ident-valid-p name))))
+               (equal ok (v/db-name-valid-p end))
+               (if ok
+                 (and (ok= (v/encode-db-name mid) (cat "a" (cat enc "b"))) (ok= (v/encode-db-name end) (cat "ab" enc)))
+                 (code= (v/encode-db-name mid) 1))
+               (name-bytes-exact-p (fx+ b 1))))))
+
+  ;; Prepend a non-null i64 column for each name to acc, keeping the order of names.
+  (def- i64-cols ((names (list str)) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+    (if (null names) (reverse acc) (i64-cols (cdr names) (cons (col (car names) 'i64 nil) acc))))
+
+  ;; True iff validating a local table of i64 columns with the given names and ids gives exactly code (0 is valid).
+  (def- cols-err= ((names (list str)) (ids (vec i64)) (code i64)) -> bool
+    (code= (v/validate-table (plain-local "t" (i64-cols names nil) ids (vec-make (len names) (no-limit)))) code))
+
+  ;; Group 11: exact name bytes; duplicate column names (adjacent, distant, and after a filter collision); a column or
+  ;; table id equal to the largest, the first, or an inner earlier id.
+  (def g-dups () -> bool
+    (and (name-bytes-exact-p 0)
+         ;; Distinct names with equal length, middle, and last bytes; then duplicates that are adjacent, distant, and
+         ;; after a filter collision:
+         (all-of (list (cons (list "id" "xab" "yab" "zab" "ab" "b") 0) (cons (list "id" "xab" "xab") 10)
+                       (cons (list "id" "a" "b" "c" "d" "id") 10) (cons (list "id" "xab" "yab" "xab") 10)
+                       ;; ab and ba have equal byte sums: they are distinct, but a second ab after both is a duplicate
+                       (cons (list "id" "ab" "ba") 0) (cons (list "id" "ab" "ba" "ab") 10)
+                       (cons (list "id" "ab" "ba" "ba") 10))
+           (lambda (row) (let ((n (len (car row)))) (cols-err= (car row) (mk-cids 0 n (vec-make n 1)) (cdr row)))))
+         ;; Distinct ids out of order; then an id equal to the largest, the first, and an inner one:
+         (all-of (list (cons (vec 9 7 5 3) 0) (cons (vec 5 9 1 7) 0) (cons (vec 5 9 1 9) 11) (cons (vec 5 9 1 5) 11)
+                       (cons (vec 5 9 1 1) 11))
+           (lambda (row) (cols-err= (list "id" "a" "b" "c") (car row) (cdr row))))
+         (all-of (list (vec 3 9 3 4) (vec 9 3 9 4) (vec 9 3 5 0))
+           (lambda (row)
+             (code= (v/validate-schema (list (bare-table (at row 0) "a" 0) (bare-table (at row 1) "b" 0)
+                                            (bare-table (at row 2) "c" 0))) (at row 3))))))
+
+  ;; One-index list with every compared field given.
+  (def- idx1 ((name str) (column str) (ordered bool) (unique bool) (ver i64)) -> (list v/MobileIndex)
+    (list (v/make-mobileindex (dbt/make-indexdef name column ordered) unique ver)))
+
+  ;; Error code of a local table (id, a, b) with the given mobile index list and schema index list.
+  (def- raw-idx-code ((midxs (list v/MobileIndex)) (raws (list dbt/IndexDef))) -> i64
+    (err-code (v/validate-table
+                (v/make-mobiletable
+                  (dbt/make-tableschema 1 "t" 1 "id" (list (id-col) (col "a" 'i64 nil) (col "b" 'i64 nil)) raws 'local)
+                  (vec 1 2 3) (vec (no-limit) (no-limit) (no-limit)) (v/SyncLocal) midxs 0))))
+
+  ;; Group 19: a mobile index must match a schema index in name, column, and ordered flag; mobile index lists are equal
+  ;; exactly when they have the same length and agree in every field.
+  (def g-index-eq () -> bool
+    (let* ((raw (lambda ((name str) (column str) (ordered bool)) -> dbt/IndexDef (dbt/make-indexdef name column ordered)))
+           (one (idx1 "ix" "a" t nil 1)) (two (append one (idx1 "iy" "b" nil nil 1))) (none (cdr one)))
+      (and (fx= (raw-idx-code one (list (raw "ix" "a" t))) 0)
+           ;; same name, but another valid column or the other ordered flag, in both directions
+           (all-of (list (raw "ix" "b" t) (raw "ix" "a" nil) (raw "iz" "a" t))
+             (lambda (row) (fx= (raw-idx-code one (list row)) 21)))
+           (fx= (raw-idx-code (idx1 "ix" "a" nil nil 1) (list (raw "ix" "a" t))) 21)
+           ;; the matching schema index may come later, and every mobile index needs one
+           (fx= (raw-idx-code two (list (raw "iy" "b" nil) (raw "ix" "a" t))) 0)
+           (fx= (raw-idx-code two (list (raw "ix" "a" t) (raw "iy" "a" nil))) 21)
+           (fx= (raw-idx-code two (list (raw "ix" "a" t) (raw "iy" "b" t))) 21)
+           ;; empty lists, and lists of different length
+           (v/mobile-idxs-eq-p none none) (v/mobile-idxs-eq-p one (idx1 "ix" "a" t nil 1)) (v/mobile-idxs-eq-p two two)
+           (all-of (list (cons none one) (cons one none) (cons one two) (cons two one))
+             (lambda (row) (not (v/mobile-idxs-eq-p (car row) (cdr row)))))
+           ;; name, column, ordered, unique, and def-version, in the first and in the last index
+           (all-of (list (idx1 "iz" "a" t nil 1) (idx1 "ix" "b" t nil 1) (idx1 "ix" "a" nil nil 1) (idx1 "ix" "a" t t 1)
+                         (idx1 "ix" "a" t nil 2))
+             (lambda (row)
+               (and (not (v/mobile-idxs-eq-p one row)) (not (v/mobile-idxs-eq-p row one))
+                    (not (v/mobile-idxs-eq-p (append two one) (append two row)))))))))
+
+  ;; Group 21: both names of the float type refuse a hash index and accept an ordered one. Every other
+  ;; type accepts both.
+  (def g-hash-index-types () -> bool
+    (let ((code (lambda ((ty sym) (ordered bool)) -> i64
+                  (let* ((d (dbt/make-indexdef "ix" "x" ordered))
+                         (cols (list (id-col) (col "x" ty t)))
+                         (sc (dbt/make-tableschema 1 "t" 1 "id" cols (list d) 'local)))
+                    (err-code (v/validate-table
+                                (v/make-mobiletable sc (vec 1 2) (vec-make 2 (no-limit)) (v/SyncLocal)
+                                  (list (v/make-mobileindex d nil 1)) 0)))))))
+      (and (all-of (list 'f64 'real) (lambda (ty) (and (fx= (code ty nil) 20) (fx= (code ty t) 0))))
+           (all-of (list 'i64 'int 'bool 'str 'text 'bytes)
+             (lambda (ty) (and (fx= (code ty nil) 0) (fx= (code ty t) 0)))))))
+
+)

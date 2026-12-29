@@ -1,0 +1,157 @@
+;;; Validate row validation, width and exactness checks.
+
+(module validate_test_mods.validate_rows
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as v)
+  (import validate_test_mods.validate_shared :only (all-of bare-table check-cases code= col err= id-col local-pair no-limit no-limits ok-with ok= plain-local rep-byte row-tbl sync-tbl))
+  (export g-row-valid g-row-reject g-width g-row-exact g-row-limits-and-shape)
+
+  ;; A five-column row for the standard local table.
+  (def- notes-row ((pk i64) (a dbt/DbVal) (b dbt/DbVal) (c dbt/DbVal) (d dbt/DbVal) (e dbt/DbVal)) -> dbt/DbRow
+    (dbt/make-dbrow pk (vec a b c d e)))
+
+  ;; High 32-bit IEEE-754 word of f64 x (0 for +0.0, 2147483648 for -0.0).
+  (def- f64-hi32 ((x f64)) -> i64 (bytes-u32-at (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)) 4))
+
+  ;; Group 5: row validation, -0.0 -> +0.0 canonicalization, and exact binary row size.
+  (def g-row-valid () -> bool
+    (let* ((lt (bare-table 1 "notes" 0)) (sc (sync-tbl 2 "items" (v/SyncCell) 'cell "id" 100))
+           (r-neg0 (notes-row 42 (dbt/DbInt 42) (dbt/DbText "hi") (dbt/DbReal -0.0) (dbt/DbBool t) (dbt/DbBytes "ab")))
+           (r-null (notes-row 42 (dbt/DbInt 42) (dbt/DbText "ok") (dbt/DbNull) (dbt/DbBool nil) (dbt/DbNull)))
+           (r-sync (dbt/make-dbrow 5 (vec (dbt/DbInt 5) (dbt/DbInt 9) (dbt/DbText "abc")))))
+      (and (fx= (f64-hi32 -0.0) 2147483648) (fx= (f64-hi32 (v/canonicalize-f64 -0.0)) 0)
+           (ok-with (v/validate-row lt r-neg0) cr
+             (match (vec-ref (dbt/dbrow-vals cr) 2) ((dbt/DbReal rv) (fx= (f64-hi32 rv) 0)) (_ nil)))
+           (res/ok-p (v/validate-row lt r-null))
+           ;; Local: 14 hdr + 9 int + (5+2) str + 9 real + 2 bool + (5+2) bytes = 48 B
+           (fx= (v/row-encoded-size lt r-neg0) 48)
+           ;; SyncCell: 14 hdr + 24 sync + 2*16 reg + 9 + 9 + (5+3) = 96 B
+           (fx= (v/row-encoded-size sc r-sync) 96) (res/ok-p (v/validate-row sc r-sync)))))
+
+  ;; Group 6: shape and type errors, nonfinite floats, RFC 3629 edges and 1 MiB row limits.
+  (def g-row-reject () -> bool
+    (let* ((lt (bare-table 1 "notes" 0))
+           (big-tbl (local-pair "big" (col "b" 'bytes nil) (vec 1 2)))
+           (big-str-tbl (local-pair "bigs" (col "s" 'str nil) (vec 1 2)))
+           (bad-utf8 (list (cat (bytes-byte 195) (bytes-byte 40))
+                           (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 128))
+                           (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))
+                           (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))))
+           (ok-utf8 (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)
+                         (bytes-byte 128)))
+           (id (dbt/DbInt 1)) (name (dbt/DbText "a")) (none (dbt/DbNull)) (flag (dbt/DbBool t))
+           (validate (lambda ((row dbt/DbRow)) -> (res/Result dbt/DbRow v/ValErr) (v/validate-row lt row))))
+      (and (check-cases :result validate
+             ((dbt/make-dbrow 1 (vec id)) 24)
+             ((notes-row 1 id none none flag none) 25) ((notes-row 1 none name none flag none) 25)
+             ((notes-row 1 (dbt/DbInt 2) name none flag none) 28)
+             ((notes-row 0 (dbt/DbInt 0) name none flag none) 27)
+             ((notes-row 1 (dbt/DbText "1") name none flag none) 26)
+             ((notes-row 1 id (dbt/DbInt 9) none flag none) 26)
+             ((notes-row 1 id name (dbt/DbInt 1) flag none) 26)
+             ((notes-row 1 id name none (dbt/DbInt 1) none) 26))
+           (all-of (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0))
+             (lambda (x) (err= (validate (notes-row 1 id name (dbt/DbReal x) flag none)) 26)))
+           (res/ok-p (validate (notes-row 1 id (dbt/DbText ok-utf8) none flag none)))
+           (all-of bad-utf8 (lambda (raw) (err= (validate (notes-row 1 id (dbt/DbText raw) none flag none)) 26)))
+           (check-cases :result validate
+             ((notes-row 1 id (dbt/DbText (rep-byte 97 257)) none flag none) 27)
+             ((notes-row 1 id name none flag (dbt/DbBytes (rep-byte 65 1025))) 27)
+             ((notes-row 1 id (dbt/DbBytes "abc") none flag none) 26)
+             ((notes-row 1 (dbt/DbReal 1.0) name none flag none) 26))
+           ;; Exact 1 MiB rows, 1 MiB + 1, and invalid cached primary-key indices.
+           (let ((good (dbt/make-dbrow 1 (vec id (dbt/DbText (rep-byte 97 1048548)))))
+                 (at-limit (dbt/make-dbrow 1 (vec id (dbt/DbBytes (rep-byte 65 1048548)))))
+                 (over (dbt/make-dbrow 1 (vec id (dbt/DbBytes (rep-byte 65 1048549)))))
+                 (bad-limits (v/make-mobiletable (v/mobiletable-schema big-str-tbl) (vec 1 2) (vec (no-limit))
+                               (v/SyncLocal) nil 0)))
+             (and (res/ok-p (v/validate-row big-tbl at-limit)) (err= (v/validate-row big-tbl over) 27)
+                  (res/ok-p (v/validate-row-checked big-str-tbl 0 good))
+                  (all-of (list -1 2 1) (lambda (idx) (err= (v/validate-row-checked big-str-tbl idx good) 16)))
+                  (err= (v/validate-row-checked bad-limits 0 good) 15))))))
+
+  ;; Table with id plus one text column of max-bytes mb and one index on it.
+  (def- wide-tbl ((g v/SyncGran) (mode sym) (mb i64) (unique bool)) -> v/MobileTable
+    (let ((d (dbt/make-indexdef "ix" "body" nil)))
+      (v/make-mobiletable (dbt/make-tableschema 1 "t" 1 "id" (list (id-col) (col "body" 'text t)) (list d) mode)
+        (vec 1 2) (vec (no-limit) (v/col-limit-bytes mb)) g (list (v/make-mobileindex d unique 1)) 0)))
+
+  ;; Group 12: exact worst-case width at the 1 MiB cap, and an index error reported before a too wide row.
+  (def g-width () -> bool
+    ;; 1048576 - 14 - 24 - 9 - 5, and - 16 more for the cell register
+    (let ((row-max 1048524) (cell-max 1048508) (hi (v/make-collimit nil 1152921504606846975 nil 0 0)))
+      (and (ok= (v/table-worst-row-bytes (wide-tbl (v/SyncRow) 'row row-max nil)) 1048576)
+           (ok= (v/table-worst-row-bytes (wide-tbl (v/SyncCell) 'cell cell-max nil)) 1048576)
+           (code= (v/table-worst-row-bytes (wide-tbl (v/SyncRow) 'row (fx+ row-max 1) nil)) 18)
+           (code= (v/validate-table (wide-tbl (v/SyncRow) 'row (fx+ row-max 1) nil)) 18)
+           (code= (v/validate-table (wide-tbl (v/SyncCell) 'cell (fx+ cell-max 1) nil)) 18)
+           ;; an index error outranks a too wide row
+           (code= (v/validate-table (wide-tbl (v/SyncRow) 'row (fx+ row-max 1) t)) 19)
+           ;; a local table has no worst case, even with a huge max-bytes value whose flag is off
+           (ok= (v/table-worst-row-bytes (wide-tbl (v/SyncLocal) 'local 1048576 nil)) 0)
+           (ok= (v/table-worst-row-bytes (row-tbl 'str (vec (no-limit) hi (no-limit) hi))) 0))))
+
+  ;; Validate row (7, a, b, c) under row-tbl ty without limits.
+  (def- check-abc ((ty sym) (a dbt/DbVal) (b dbt/DbVal) (c dbt/DbVal)) -> (res/Result dbt/DbRow v/ValErr)
+    (v/validate-row-checked (row-tbl ty (no-limits)) 0 (dbt/make-dbrow 7 (vec (dbt/DbInt 7) a b c))))
+
+  ;; True iff value i of row is a real whose high IEEE word is hi.
+  (def- hi-is ((row dbt/DbRow) (i i64) (hi i64)) -> bool
+    (match (vec-ref (dbt/dbrow-vals row) i) ((dbt/DbReal x) (fx= (f64-hi32 x) hi)) (_ nil)))
+
+  ;; Group 13: value kinds against every type name, -0.0 in any column, exact row cap, and an unchanged input row.
+  (def g-row-exact () -> bool
+    (let* ((neg0 (dbt/DbReal -0.0)) (none (dbt/DbNull)) (one (dbt/DbReal 1.0))
+           (neg (dbt/make-dbrow 7 (vec (dbt/DbInt 7) neg0 neg0 (dbt/DbBytes "k"))))
+           ;; 14 header + 9 id + 9 a + 9 b + 5 + n = 1048576
+           (fit (dbt/DbBytes (rep-byte 200 1048530))) (over (dbt/DbBytes (rep-byte 200 1048531))))
+      (and ;; each value kind fits exactly the type names of its own kind (4 is bytes); json (9) is unsupported
+           (all-of (list (cons 'i64 0) (cons 'int 0) (cons 'f64 1) (cons 'real 1) (cons 'bool 2) (cons 'str 3)
+                         (cons 'text 3) (cons 'bytes 4) (cons 'json 9))
+             (lambda (row)
+               (all-of (list (cons (dbt/DbInt 1) 0) (cons (dbt/DbReal 1.5) 1) (cons (dbt/DbBool t) 2)
+                             (cons (dbt/DbText "x") 3) (cons (dbt/DbBytes "x") 4))
+                 (lambda (val)
+                   (code= (check-abc (car row) (car val) none none)
+                         (cond ((fx= (cdr row) 9) 13) ((fx= (cdr row) (cdr val)) 0) (t 26)))))))
+           (code= (check-abc 'json none none none) 13)
+           ;; every -0.0 becomes +0.0, the other values stay, and the caller's row keeps its -0.0
+           (ok-with (v/validate-row-checked (row-tbl 'f64 (no-limits)) 0 neg) r
+             (and (hi-is r 1 0) (hi-is r 2 0) (fx= (dbt/dbrow-pk r) 7)
+                  (equal (vec-ref (dbt/dbrow-vals r) 0) (dbt/DbInt 7))
+                  (equal (vec-ref (dbt/dbrow-vals r) 3) (dbt/DbBytes "k"))))
+           (hi-is neg 1 2147483648) (hi-is neg 2 2147483648)
+           (all-of (list one neg0)
+             (lambda (x) (and (code= (check-abc 'f64 x x fit) 0) (code= (check-abc 'f64 x x over) 27))))
+           ;; an error after a -0.0 is still reported
+           (code= (check-abc 'f64 neg0 (dbt/DbText "x") none) 26))))
+
+  ;; Group 20: the upper integer bound, exact row shape, and propagation of table validation errors.
+  (def g-row-limits-and-shape () -> bool
+    (let* ((notes (bare-table 1 "notes" 0))
+           (at-pk (lambda ((pk i64)) -> dbt/DbRow
+                    (notes-row pk (dbt/DbInt pk) (dbt/DbText "a") (dbt/DbNull)
+                               (dbt/DbBool nil) (dbt/DbNull))))
+           (fit (at-pk 1000000))
+           (cols (list (id-col)))
+           (lim (no-limit))
+           (tbl (plain-local "t" cols (vec 1) (vec lim)))
+           (extra-limit (plain-local "t" cols (vec 1) (vec lim lim)))
+           (bad-version (v/make-mobiletable (dbt/make-tableschema 1 "t" 0 "id" cols nil 'local)
+                          (vec 1) (vec lim) (v/SyncLocal) nil 0))
+           (row (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))
+           (extra-value (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbNull)))))
+      (and (ok= (v/validate-row notes fit) fit)
+           (err= (v/validate-row notes (at-pk 1000001)) 27)
+           (ok= (v/validate-row-checked tbl 0 row) row)
+           (err= (v/validate-row-checked tbl -2 row) 16)
+           (err= (v/validate-row-checked tbl 0 extra-value) 24)
+           (err= (v/validate-row-checked extra-limit 0 row) 15)
+           (err= (v/validate-row extra-limit row) 15)
+           ;; The checked path only validates row data and cached key position.
+           (ok= (v/validate-row-checked bad-version 0 row) row)
+           (ok= (v/validate-row tbl row) row)
+           (err= (v/validate-row bad-version row) 7))))
+
+)

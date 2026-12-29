@@ -1,0 +1,145 @@
+;;; Validate schema fingerprint and replicated-bytes checks.
+
+(module validate_test_mods.validate_fingerprint
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as v)
+  (import validate_test_mods.validate_shared :only (all-of bare-table check-cases col err= id-col many-tables no-limit ok= sync-tbl))
+  (export g-fingerprint g-rep-bytes)
+
+  ;; The replicated-schema fingerprint of one table.
+  (def- fp-of ((t v/MobileTable)) -> str (res/result-unwrap-or (v/schema-fingerprint (list t)) ""))
+
+  ;; Two-column cell table for one-field-at-a-time fingerprint checks.
+  (def- fp-tbl ((tid i64) (cid2 i64) (ty2 sym) (nul2 bool) (lim2 v/ColLimit) (swap bool)) -> v/MobileTable
+    (let* ((c1 (id-col)) (c2 (col "val" ty2 nul2)) (cols (if swap (list c2 c1) (list c1 c2)))
+           (cids (if swap (vec cid2 1) (vec 1 cid2))) (lims (if swap (vec lim2 (no-limit)) (vec (no-limit) lim2)))
+           (sc (dbt/make-tableschema tid "t" 1 "id" cols nil 'cell)))
+      (v/make-mobiletable sc cids lims (v/SyncCell) nil 0)))
+
+  ;; Fingerprint an independent set of column attributes on the two-column default table.
+  (def- column-fp ((kind sym) (nullable bool) (limit v/ColLimit)) -> str
+    (fp-of (fp-tbl 10 2 kind nullable limit nil)))
+
+  ;; Group 7: fingerprint invariants, single-field sensitivity, byte goldens and sort order.
+  (def g-fingerprint () -> bool
+    (let* ((s1 (sync-tbl 10 "a" (v/SyncCell) 'cell "id" 100)) (s2 (sync-tbl 20 "b" (v/SyncRow) 'row "id" 50))
+           (loc (bare-table 30 "loc" 3)) (d-idx (dbt/make-indexdef "ix_alt" "alt_ren" t))
+           (s1-locidx (v/make-mobiletable
+                        (dbt/make-tableschema 10 "renamed" 9 "id"
+                          (list (col "id" 'int nil) (col "alt_ren" 'int nil) (col "body_ren" 'text t)) (list d-idx)
+                          'cell) (vec 10 20 30) (vec (no-limit) (no-limit) (v/col-limit-bytes 100)) (v/SyncCell)
+                        (list (v/make-mobileindex d-idx nil 1)) 2))
+           (s1-pk2 (sync-tbl 10 "a" (v/SyncCell) 'cell "alt" 100)) (s1-row (sync-tbl 10 "a" (v/SyncRow) 'row "id" 100))
+           (s1-lim (sync-tbl 10 "a" (v/SyncCell) 'cell "id" 101))
+           (fp-base (res/result-unwrap-or (v/schema-fingerprint (list s1 s2)) ""))
+           ;; One-field-at-a-time sensitivity on fp-tbl:
+           (b0 (column-fp 'i64 nil (v/col-limit-int-range -5 100)))
+           (changed (list (fp-of (fp-tbl 11 2 'i64 nil (v/col-limit-int-range -5 100) nil))
+                          (fp-of (fp-tbl 10 3 'i64 nil (v/col-limit-int-range -5 100) nil))
+                          (column-fp 'f64 nil (no-limit)) (column-fp 'i64 t (v/col-limit-int-range -5 100))
+                          (column-fp 'i64 nil (v/col-limit-int-range -6 100))
+                          (column-fp 'i64 nil (v/col-limit-int-range -5 101))
+                          (fp-of (fp-tbl 10 2 'i64 nil (v/col-limit-int-range -5 100) t))))
+           ;; Isolated single-field sensitivity (kind alone with identical limits, has-int-range, has-max-bytes, +col):
+           (k-i64 (column-fp 'i64 nil (no-limit))) (k-f64 (column-fp 'f64 nil (no-limit)))
+           (k-bool (column-fp 'bool nil (no-limit))) (k-str (column-fp 'str nil (v/col-limit-bytes 32)))
+           (k-byt (column-fp 'bytes nil (v/col-limit-bytes 32)))
+           (k-i64-r0 (column-fp 'i64 nil (v/col-limit-int-range 0 0))) (k-str-0 (column-fp 'str nil (v/col-limit-bytes 0)))
+           (t-addcol (v/make-mobiletable
+                       (dbt/make-tableschema 10 "t" 1 "id" (list (id-col) (col "val" 'i64 nil) (col "extra" 'i64 t)) nil
+                         'cell) (vec 1 2 3) (vec (no-limit) (no-limit) (no-limit)) (v/SyncCell) nil 0))
+           (fp-addcol (fp-of t-addcol))
+           ;; Literal canonical-byte check of raw-min (every header/table/col/flag/i61 field) & ascending 2-table order:
+           (t-min (fp-tbl 10 2 'i64 nil (v/col-limit-int-range (dbt/DB-I61-MIN) -5) nil))
+           (raw-min (res/result-unwrap-or (v/replicated-schema-bytes (list t-min)) ""))
+           (raw-2 (res/result-unwrap-or (v/replicated-schema-bytes (list s2 s1)) ""))
+           ;; The same 256 synced tables in descending, ascending, alternating low and high, and scattered id order.
+           (synced (lambda ((id i64)) -> v/MobileTable (sync-tbl id (cat "s_" (str id)) (v/SyncCell) 'cell "id" 32)))
+           (ms-desc (many-tables 1 256 synced nil))
+           (ms-alt (many-tables 0 256 (lambda (i) (let ((h (fxshr i 1)))
+                                                    (synced (if (fx= (fxand i 1) 0) (fx- 128 h) (fx+ 129 h))))) nil))
+           (ms-scat (many-tables 1 256 (lambda (i) (synced (fxmod (fx* i 97) 257))) nil))
+           (ms-asc (reverse ms-desc))
+           (fp-256-desc (res/result-unwrap-or (v/schema-fingerprint ms-desc) "")) (fp-256-asc (res/result-unwrap-or (v/schema-fingerprint ms-asc) "")))
+      (and (all-of (list fp-base k-i64 k-f64 k-bool k-str k-byt k-i64-r0 k-str-0 fp-addcol fp-256-desc fp-256-asc)
+             (lambda (row) (fx= (len row) 32)))
+           (all-of (list ms-desc ms-alt ms-scat)
+             (lambda (row) (equal fp-256-asc (res/result-unwrap-or (v/schema-fingerprint row) ""))))
+           (all-of (list (list s2 s1) (list s1 s2 loc) (list s1-locidx s2))
+             (lambda (row) (equal fp-base (res/result-unwrap-or (v/schema-fingerprint row) ""))))
+           (all-of (list s1-pk2 s1-row s1-lim)
+             (lambda (row) (not (equal fp-base (res/result-unwrap-or (v/schema-fingerprint (list row s2)) "")))))
+           (all-of (list (cons k-i64 k-f64) (cons k-i64 k-bool) (cons k-f64 k-bool) (cons k-str k-byt)
+                         (cons k-i64 k-i64-r0) (cons k-str k-str-0) (cons k-i64 fp-addcol))
+             (lambda (row) (not (equal (car row) (cdr row)))))
+           (all-of changed (lambda (other) (not (equal b0 other))))
+           ;; Offsets in raw-min: magic(0..8) ntbl(8..12) | tid(12..16)=10 gran(16)=1 pkcid(17..21)=1 ncols(21..25)=2 |
+           ;; col1(25..53): cid=1 kind=1 nul=0 hb=0 mb=0 hr=0 | col2(53..81): cid=2 kind=1 nul=0 hb=0 mb=0 hr=1 lo/hi
+           (fx= (len raw-min) 81) (string-eq-at raw-min 0 "ADMSCH01")
+           (check-cases :value (lambda ((i i64)) -> i64 (bytes-u32-at raw-min i))
+             (8 1) (12 10) (17 1) (21 2) (53 2) (65 0) (69 4026531840) (73 4294967291) (77 4294967295))
+           (check-cases :value (lambda ((i i64)) -> i64 (char-code-at raw-min i))
+             (16 1) (29 1) (31 0) (36 0) (57 1) (59 0) (64 1))
+           ;; 2-table ascending order & has-max-bytes=1 pinned: ntbl=2, tid=10, body hb @ 87 = 1, tid=20 @ 109:
+           (fx= (bytes-u32-at raw-2 8) 2) (fx= (bytes-u32-at raw-2 12) 10) (fx= (char-code-at raw-2 87) 1)
+           (fx= (bytes-u32-at raw-2 109) 20) (err= (v/schema-fingerprint (list s1 s1)) 4))))
+
+  ;; Reference encoding of one column, one field at a time (hi is never negative).
+  (def- ref-col! ((sb !strbuf) (cid i64) (kind i64) (nul i64) (hb i64) (mb i64) (hr i64) (lo i64) (hi i64)) -> !strbuf
+    (let* (((a !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! sb cid) kind) nul))
+           ((b !strbuf) (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! a hb) mb) hr))
+           ((c !strbuf) (strbuf-push-u32! (strbuf-push-u32! b (fxand lo 4294967295)) (if (fx< lo 0) 4294967295 0))))
+      (strbuf-push-u32! (strbuf-push-u32! c hi) 0)))
+
+  ;; Synced table tid with one column of each kind and boundary limits.
+  (def- kinds-tbl ((tid i64)) -> v/MobileTable
+    (v/make-mobiletable
+      (dbt/make-tableschema tid (cat "t" (str tid)) 1 "id"
+        (list (col "id" 'int nil) (col "n" 'i64 t) (col "r" 'real t) (col "b" 'bool nil) (col "s" 'text t)
+              (col "y" 'bytes nil)) nil 'row) (vec 2147483647 2 3 4 5 6)
+      (vec (no-limit) (v/col-limit-int-range -7 9) (no-limit) (no-limit) (v/col-limit-bytes 1048000)
+           (v/col-limit-bytes 0)) (v/SyncRow) nil 0))
+
+  ;; Reference encoding of kinds-tbl tid.
+  (def- ref-kinds! ((sb !strbuf) (tid i64)) -> !strbuf
+    (let* (((g !strbuf) (strbuf-push-byte! (strbuf-push-u32! sb tid) 2))
+           ((h !strbuf) (strbuf-push-u32! (strbuf-push-u32! g 2147483647) 6))
+           ((c1 !strbuf) (ref-col! h 2147483647 1 0 0 0 0 0 0)) ((c2 !strbuf) (ref-col! c1 2 1 1 0 0 1 -7 9))
+           ((c3 !strbuf) (ref-col! c2 3 2 1 0 0 0 0 0)) ((c4 !strbuf) (ref-col! c3 4 3 0 0 0 0 0 0))
+           ((c5 !strbuf) (ref-col! c4 5 4 1 1 1048000 0 0 0)))
+      (ref-col! c5 6 5 0 1 0 0 0 0)))
+
+  ;; Reference header of the replicated bytes of n synced tables.
+  (def- ref-header! ((n i64)) -> !strbuf (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "ADMSCH01") n))
+
+  ;; Reference encoding of kinds-tbl for the ids i..n except the multiples of 5.
+  (def- ref-many! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+    (cond ((fx> i n) sb)
+          ((fx= (fxmod i 5) 0) (ref-many! sb (fx+ i 1) n))
+          (t (ref-many! (ref-kinds! sb i) (fx+ i 1) n))))
+
+  ;; True iff tables 1..n in the order step, 2*step, ... modulo n+1 (coprime to step) encode as the reference, where
+  ;; every fifth id is a local table.
+  (def- rep-many-ok-p ((n i64) (step i64)) -> bool
+    (let ((tables (many-tables 1 n (lambda (i) (let ((id (fxmod (fx* i step) (fx+ n 1))))
+                                                (if (fx= (fxmod id 5) 0) (bare-table id (cat "t" (str id)) 0)
+                                                  (kinds-tbl id)))) nil)))
+      (ok= (v/replicated-schema-bytes tables) (strbuf-to-str (ref-many! (ref-header! (fx- n (fx/ n 5))) 1 n)))))
+
+  ;; Group 14: replicated bytes equal the field-by-field reference for every order of three synced tables and a local
+  ;; one, and for table counts around multiples of 16 in ascending, descending, and scattered order.
+  (def g-rep-bytes () -> bool
+    (let* ((a (kinds-tbl 3)) (b (kinds-tbl 8)) (c (kinds-tbl 2147483647)) (l (bare-table 5 "loc" 0))
+           (want (strbuf-to-str (ref-kinds! (ref-kinds! (ref-kinds! (ref-header! 3) 3) 8) 2147483647))))
+      (and (all-of (list (list a b c) (list a c b) (list b a c) (list b c a) (list c a b) (list c b a) (list l a b c)
+                         (list c l a b) (list b a l c) (list b c a l))
+             (lambda (row) (ok= (v/replicated-schema-bytes row) want)))
+           (all-of (list 1 2 15 16 17 31 32 33 48 65)
+             (lambda ((n i64)) (all-of (list 1 n (if (fx= (fxmod (fx+ n 1) 7) 0) 5 7))
+                                 (lambda ((step i64)) (rep-many-ok-p n step)))))
+           ;; 14 header + 24 sync + 9 id + 9 n + 9 r + 2 b + (5 + 1048000) s + 5 y
+           (ok= (v/table-worst-row-bytes a) 1048077)
+           (ok= (v/replicated-schema-bytes (list l)) (strbuf-to-str (ref-header! 0))))))
+
+)

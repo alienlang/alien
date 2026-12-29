@@ -1,0 +1,91 @@
+;;; Shared fixtures and predicates for segment checks.
+
+(module segment_test_mods.segment_shared
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (export err-code all-of err= ok= ok-with genesis-entry log-at std-manifest admn picks ok-str flip set-byte zero8 reseal fp32 base-manifest mk-structs mk-segs mk-logs)
+
+  ;; Extract SegErr code (0 when Ok).
+  (def (err-code a) ((r (res/Result a sg/SegErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+  ;; True iff check passes for every row of a test table, in order.
+  (def (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+    (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
+
+  ;; True iff a result failed with exactly the given error code (0 means it succeeded).
+  (def (err= a) ((r (res/Result a sg/SegErr)) (code i64)) -> bool (fx= (err-code r) code))
+
+  ;; True iff a result succeeded with exactly the expected value.
+  (def (ok= a e) ((r (res/Result a e)) (want a)) -> bool (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
+
+  ;; Check a successful result's value, or nil when it failed.
+  (def (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+    (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
+
+  ;; The standard genesis segment and log entries most manifest fixtures share.
+  (def genesis-entry () -> sg/SegEntry (sg/make-segentry 1 "genesis.adms" 100 1 0 0 0))
+
+  ;; A conventionally named log entry: log-<seq>.adml with salt SALT000<seq>.
+  (def log-at ((seq i64) (first i64) (end i64)) -> sg/LogEntry
+    (sg/make-logentry seq (cat "log-" (str seq) ".adml") (cat "SALT000" (str seq)) first end))
+
+  ;; An otherwise-standard generation-1 full/power manifest over the given cut, frontier, active log and entries.
+  (def std-manifest
+    ((cut i64) (frontier i64) (active i64) (structs (list sg/StructEntry)) (segs (list sg/SegEntry))
+     (logs (list sg/LogEntry))) -> sg/Manifest
+    (sg/make-manifest 1 2 2 1000 (fp32) 1 cut frontier active structs segs logs))
+
+  ;; The encoded 64 KiB ADMN slot for a manifest.
+  (def admn ((m sg/Manifest)) -> str (ok-str (sg/admn-encode m)))
+
+  ;; True iff admn-select picks exactly this slot at exactly this generation.
+  (def picks ((a str) (b str) (slot i64) (gen i64)) -> bool
+    (ok-with (sg/admn-select a b)
+      (lambda (p) (and (fx= (sg/slotpick-slot p) slot) (fx= (sg/manifest-generation (sg/slotpick-manifest p)) gen)))))
+
+  ;; Unwrap Ok string or "".
+  (def ok-str ((r (res/Result str sg/SegErr))) -> str (match r ((res/Ok s) s) ((res/Err _) "")))
+
+  ;; Flip bit 0 of byte i in raw.
+  (def flip ((raw str) (i i64)) -> str
+    (cat (sub raw 0 i) (bytes-byte (fxxor (at raw i) 1)) (sub raw (fx+ i 1) (len raw))))
+
+  ;; Replace byte i of raw with b.
+  (def set-byte ((raw str) (i i64) (b i64)) -> str (cat (sub raw 0 i) (bytes-byte b) (sub raw (fx+ i 1) (len raw))))
+
+  ;; Replace 8 bytes starting at off with 8 zero bytes.
+  (def zero8 ((raw str) (off i64)) -> str
+    (cat (sub raw 0 off) (bytes-u32 0) (bytes-u32 0) (sub raw (fx+ off 8) (len raw))))
+
+  ;; Recompute trailing CRC32C of raw[0..n-4).
+  (def reseal ((raw str)) -> str
+    (let ((n (len raw))) (cat (sub raw 0 (fx- n 4)) (bytes-u32 (bytes-crc32c raw 0 (fx- n 4))))))
+
+  ;; 32-byte deterministic schema fingerprint fixture.
+  (def fp32 () -> str "0123456789abcdef0123456789abcdef")
+
+  ;; Minimal valid genesis Manifest.
+  (def base-manifest ((gen i64) (mode i64) (cls i64)) -> sg/Manifest
+    (sg/make-manifest gen mode cls 16777216 (fp32) 1 0 0 1 nil
+      (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0)) (list (log-at 1 1 0))))
+
+  ;; Build n StructEntry records with IDs 1..n.
+  (def mk-structs ((i i64) (n i64) (acc (list sg/StructEntry))) -> (list sg/StructEntry)
+    (if (fx> i n) (reverse acc)
+      (mk-structs (fx+ i 1) n (cons (sg/make-structentry i (fx+ i 1) (fx+ (fxmod i 3) 1) (fx= (fxand i 1) 0)) acc))))
+
+  ;; Build n SegEntry records (1 genesis + n-1 data/search segs).
+  (def mk-segs ((i i64) (n i64) (acc (list sg/SegEntry))) -> (list sg/SegEntry)
+    (if (fx>= i n) (reverse acc)
+      (let ((e (if (fx= i 0) (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 111 0 0 0)
+                 (sg/make-segentry (sg/SEG-KIND-ROWS) (cat "seg-1-" (str i) ".adms") 256 (fx+ 1000 i) 10 0 0))))
+        (mk-segs (fx+ i 1) n (cons e acc)))))
+
+  ;; Build n LogEntry records with seqs 1..n.
+  (def mk-logs ((i i64) (n i64) (acc (list sg/LogEntry))) -> (list sg/LogEntry)
+    (if (fx> i n) (reverse acc)
+      (mk-logs (fx+ i 1) n
+               (cons (sg/make-logentry i (cat "log-" (str i) ".adml") "SALT1234" (fx+ 1 (fx* (fx- i 1) 10))
+                       (if (fx= i n) 0 (fx* i 10))) acc))))
+
+)
