@@ -156,7 +156,7 @@
     (if (fx< i 0) todo (queue-vector v (fx- i 1) (cons (at v i) todo))))
 
   ;; Duplicate the current scope across each vector element.
-  (def- queue-scopes ((n i64) (scopes (list bool)) (scope bool)) -> (list bool)
+  (def- queue-scopes ((n i64) (scopes (list i64)) (scope i64)) -> (list i64)
     (if (fx< n 0) scopes (queue-scopes (fx- n 1) (cons scope scopes) scope)))
 
   ;; Refuse C-like source, response file or language flag literals in the strict builder file.
@@ -303,23 +303,28 @@
   (def- bad-not-form? ((form any)) -> bool
     (and (pairp form) (sym-named? (car form) "not") (not (leaf-denylist-form? form))))
 
-  ;; Accumulate the rule bits across the parsed source, scoping bad not to its subtree.
-  (def- ast-flags ((todo (list any)) (scopes (list bool)) (flags i64) (allow-shared bool) (allow-kernel i64)) -> i64
+  ;; Check each list spine once on entry, so improper parents cannot grant an exception.
+  (def- proper-source-list? ((v any)) -> bool
+    (cond ((null v) t) ((pairp v) (proper-source-list? (cdr v))) (t nil)))
+
+  ;; Scope bit 1 marks bad not forms; bit 2 blocks every exception in vectors and dotted lists.
+  ;; Exceptions match only list elements, never a remaining argument tail that resembles an allowed form.
+  (def- ast-flags ((todo (list any)) (scopes (list i64)) (flags i64) (allow-shared bool) (allow-kernel i64)) -> i64
     (if (null todo)
       flags
-      (let* ((v (car todo)) (rest (cdr todo)) (in-bad-not (car scopes)) (rest-scopes (cdr scopes)))
+      (let* ((v (car todo)) (rest (cdr todo)) (scope (car scopes)) (rest-scopes (cdr scopes))
+             (item (if (pairp v) (car v) nil)) (open (and (pairp v) (fx= (fxand scope 2) 0))))
         (cond
-          ((and allow-shared (pairp v) (leaf-denylist-form? v) (not in-bad-not))
-           (ast-flags rest rest-scopes flags allow-shared allow-kernel))
-          ((and allow-shared (pairp v) (builder-shared-append? v))
-           (ast-flags rest rest-scopes flags allow-shared allow-kernel))
-          ((and (= allow-kernel 1) (pairp v) (kernel-shared-call? (car v)))
-           (ast-flags (cons (cdr v) rest) (cons in-bad-not rest-scopes) flags allow-shared 2))
+          ((and allow-shared open (or (builder-shared-append? item) (and (fx= scope 0) (leaf-denylist-form? item))))
+           (ast-flags (cons (cdr v) rest) (cons scope rest-scopes) flags allow-shared allow-kernel))
+          ((and (= allow-kernel 1) open (kernel-shared-call? item))
+           (ast-flags (cons (cdr v) rest) (cons scope rest-scopes) flags allow-shared 2))
           ((pairp v)
-           (let* ((item (car v)) (next (or in-bad-not (bad-not-form? v))))
-             (ast-flags (cons item (cons (cdr v) rest)) (cons next (cons next rest-scopes))
+           (let* ((next (fxor scope (if (bad-not-form? v) 1 0)))
+                  (item-scope (fxor next (if (and (pairp item) (not (proper-source-list? item))) 2 0))))
+             (ast-flags (cons item (cons (cdr v) rest)) (cons item-scope (cons next rest-scopes))
                (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags) allow-shared allow-kernel)))
-          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) (queue-scopes (fx- (len v) 1) rest-scopes in-bad-not)
+          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) (queue-scopes (fx- (len v) 1) rest-scopes (fxor scope 2))
                         (if (vec-shared? v 0) (fxor flags 4) flags) allow-shared allow-kernel))
           (t (ast-flags rest rest-scopes (fxor flags (atom-flags v (or allow-shared (> allow-kernel 0)))) allow-shared allow-kernel))))))
 
@@ -450,7 +455,7 @@
         (let* ((forms (at (at r 1) 1))
                (allow-shared (equal path "ext/ml/rt_aln/builder/runtime_build_pure.aln"))
                (allow-kernel (if (equal path "ext/ml/rt_aln/submods/submods_kernel_load_host.aln") 1 0))
-               (flags (ast-flags (list forms) (list nil) 0 allow-shared allow-kernel))
+               (flags (ast-flags (list forms) (list 0) 0 allow-shared allow-kernel))
                (next (flag-issues path flags '("leaf-reference" "leaf-builder" "c-emitter") 1 issues))
                (info (dependency-info forms path)) (names (car info))
                (issue (or (cdr info) (and (not (null names))

@@ -214,6 +214,26 @@
       (sys-unlink path)
       (check-banned-exts root rel (cdr exts) (fx+ n 1)))))
 
+;; The exact builder call is allowed only as an element of a proper list outside vectors.
+(def- check-builder-tail-rules ((root str) (rel str)) -> i64 (!fs !fs-ro !try)
+  (let* ((path (cat root "/" rel))
+         (form "(append (list cc \"-shared\" \"-Wl,-z,nodelete\" \"-Wl,-z,defs\" \"-Wl,-soname,libalien_ml_rt.so\" \"-Wl,--undefined-version\" \"-Xlinker\" \"--version-script\" \"-Xlinker\" exports obj) (alias-flags (dw-aliases (dw-export-suffixes) nil) nil) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\"))")
+         (tail (sub form 1 (fx- (len form) 1)))
+         (prefix "(def link-argv (cc obj tmp extra exports) ")
+         (negatives (list
+           (list "c-emitter" rel (cat prefix "(unexpected " tail "))\n"))
+           (list "c-emitter" rel (cat prefix "(unexpected . " form "))\n"))
+           (list "c-emitter" rel (cat prefix "#(" form "))\n"))
+           (list "c-emitter" rel (cat prefix "(unexpected " form " . tail))\n"))
+           (list "c-emitter" rel (cat prefix "#((unexpected " form ")))\n"))
+           (list "leaf-reference" rel "(def bad (name) (unexpected not (s/ends-with name \"_leaves.aln\")))\n")
+           (list "leaf-reference" rel "(def bad (name) #((not (s/ends-with name \"_leaves.aln\"))))\n"))))
+    (write-file path (cat prefix "(run! \"link shared library\" " form "))\n"))
+    (expect-clean root 9)
+    (sys-unlink path)
+    (fx+ 1 (check-fixtures root negatives 0))))
+
+;; Check exact-path exceptions and refuse every nearby link or leaf guard shape.
 (def- check-builder-rules ((root str) (rt str)) -> i64 (!fs !fs-ro !try)
   (let* ((rel (cat rt "/builder/runtime_build_pure.aln"))
          (path (cat root "/" rel))
@@ -284,7 +304,7 @@
       (write-file path "(def bad (name) (not (s/ends-with build_fs_leaf_obj \"_leaves.aln\")))\n")
       (expect-refused-with root "leaf-builder" rel)
       (sys-unlink path)
-      (fx+ (fx+ n 1) (check-banned-exts root rel
+      (fx+ (fx+ n (fx+ 1 (check-builder-tail-rules root rel))) (check-banned-exts root rel
         '(".c" ".i" ".ii" ".cc" ".cp" ".cxx" ".cpp" ".c++" ".h" ".hh" ".hp" ".hxx" ".hpp" ".h++" ".tcc"
           ".m" ".mi" ".mm" ".mii" ".cl" ".clcpp" ".cu" ".cui" ".hip" ".s" ".sx" ".ll" ".bc") 0)))))
 
@@ -319,6 +339,8 @@
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (link-with (list \"b.o\") run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (append (cadr (list run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l)) (list \"b.o\")))\n")
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) #((run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l)))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) #((list (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (list (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l) . link-with))\n")
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) 60 rcf-l))\n")
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining out))\n")
              (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l (list \"b.o\")))\n")
