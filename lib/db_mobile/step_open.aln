@@ -101,12 +101,12 @@
                                  (sc/logs-to-mv (sg/manifest-logs m0))))))
         (ss/core-ok-out st1 resp))))
 
-  ;; Multiply reflected CRC32C remainders and add the residue. Keep this pure for the Wasm32 open path.
+  ;; Multiply reflected 32-bit CRC32C remainders and add the residue.
   (def- crc32c-mul ((a i64) (b i64) (p i64)) -> i64
-    (let ((u (fxand a 4294967295)))
-      (if (fx= u 0) p
-        (crc32c-mul (fxshl u 1) (fxxor (fxshr b 1) (if (fx= (fxand b 1) 0) 0 2197175160))
-                    (if (fx< u 2147483648) p (fxxor p b))))))
+    (if (fx= a 0) p
+      (crc32c-mul (fxand (fxshl a 1) 4294967295)
+                  (fxxor (fxshr b 1) (fxand (fx- 0 (fxand b 1)) 2197175160))
+                  (fxxor p (fxand (fx- 0 (fxshr a 31)) b)))))
 
   ;; Shift the head CRC over 64 KiB, plus the five-byte empty slot for slot 0. Constants match ffi_lib.
   (defmacro select-frame-crc (head slot)
@@ -119,11 +119,10 @@
     (if (or (not (fx= (bytes-u32-at raw 22) 65536)) (not (fx= (char-code-at raw 65562) 6))
             (not (fx= (bytes-u32-at raw 65563) 65536)))
       nil
-      ;; Each full slot uses the no-suffix shift. Hash the second slot header between them.
-      (let* ((head (bytes-crc32c raw 0 26))
-             (slot0-crc (select-frame-crc head 1))
-             (slot1-head (crc32c-str slot0-crc raw 65562 5)))
-        (if (not (fx= (bytes-u32-at raw 131103) (select-frame-crc slot1-head 1)))
+      ;; Multiply by the shift for two 64 KiB slots plus the five-byte second header.
+      ;; The affine constant combines the two fixed, verified slot residues and that header.
+      (let ((frame-crc (crc32c-mul (bytes-crc32c raw 0 26) 4033501646 897029579)))
+        (if (not (fx= (bytes-u32-at raw 131103) frame-crc))
           nil
           (match (sg/admn-decode-at raw 26)
             ((res/Err _) nil)
@@ -168,7 +167,7 @@
   (def (fast-step-open-select-prefix r m) ((st (ss/CoreState r m)) (sl i64) (prefix str) (budget i64))
       -> (? (ss/StepOut (ss/CoreState r m)))
     (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-UNINIT))) (fx< budget 66560)
-            (and (not (fx= sl 0)) (not (fx= sl 1))))
+            (not (fx= (fxand sl -2) 0)))
       nil
       (match (sg/admn-decode-prefix prefix)
         ((res/Ok m0) (finish-open-select st sl m0))
@@ -327,12 +326,10 @@
   ;; OP-LOAD (Manifest-Bounded, Budget-Charged) & OP-OPEN-END (Reserve + Fence + Finishing Gate)
   ;; ---------------------------------------------------------------------------
 
-  ;; Locate a listed LogEntry by name.
-  (def- find-log-entry ((logs (list sg/LogEntry)) (nm str)) -> (? sg/LogEntry)
-    (cond
-      ((null logs) nil)
-      ((equal (sg/logentry-name (car logs)) nm) (car logs))
-      (t (find-log-entry (cdr logs) nm))))
+  ;; Test whether a log name belongs to the selected manifest.
+  (def- listed-log-p ((logs (list sg/LogEntry)) (nm str)) -> bool
+    (and (not (null logs))
+         (or (equal (sg/logentry-name (car logs)) nm) (listed-log-p (cdr logs) nm))))
 
   ;; Apply all row segments listed in manifest to an open-phase engine (1x CRC!) and prune row segs from smap
   ;; so detached heap-backed RowSegViews drop all GC roots during replay.
@@ -702,7 +699,7 @@
                       (fx< off 0) (fx< tot 1) (fx= (len ch) 0) (fx> (len ch) 1048576))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((se (rc/find-seg-by-name (sg/manifest-segs m0) nm))
-                       (is-log (and (null se) (fx= sealed 0) (not (null (find-log-entry (sg/manifest-logs m0) nm)))))
+                       (is-log (and (null se) (fx= sealed 0) (listed-log-p (sg/manifest-logs m0) nm)))
                        (v2-rows (and (not (null se)) (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0))
                                      (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))))
                        (max-sz (cond (is-log 16777216) ((fx= sealed 1) 67371192) (v2-rows (sg/ADMS-V2-MAX-FILE-BYTES)) (t (sg/ADMS-MAX-FILE-BYTES))))
@@ -805,7 +802,7 @@
                  ((or (null fk) (null nm0) (null bs) (fx< fin 0) (and (not (fx= fk 0)) (not (fx= fk 1)))
                       (and (not named) (not (fx= fin 1)))
                       (and seg? (or (null se) (not (null ls)) (has (ss/corestate-loaded-segs st) nm)))
-                      (and log? (or (null (find-log-entry (sg/manifest-logs m0) nm)) (has (ss/corestate-loaded-logs st) nm)
+                      (and log? (or (not (listed-log-p (sg/manifest-logs m0) nm)) (has (ss/corestate-loaded-logs st) nm)
                                     (and (not (null ls)) (has (car (cdr ls)) (rc/parse-log-seq nm))))))
                   (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                  ((and log? (next-stream-log-p m0 (ss/corestate-loaded-segs st) ls nm))
