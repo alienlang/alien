@@ -1,0 +1,32 @@
+(module parity_buffers
+  (import str :as s)
+  (export bytes byte-image meta-image flag)
+
+  ;; Copy the raw bytes of a string into the checked APIs' input representation.
+  (def- copy-bytes ((out !u8-vec) (text str) (i i64)) -> !u8-vec
+    (if (fx>= i (len text)) out
+      (copy-bytes (u8-vec-set out i (byte text i)) text (fx+ i 1))))
+
+  ;; Preserve embedded NUL and non-ASCII bytes.
+  (def bytes ((text str)) -> !u8-vec
+    (copy-bytes (u8-vec-make (len text) 0) text 0))
+
+  ;; Serialize the entire buffer, including bytes before and after the write.
+  (def- byte-image-loop ((buf &u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (u8-vec-len buf)) (s/bytes-to-hex (strbuf-to-str out))
+      (byte-image-loop buf (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref buf i)))))
+
+  ;; Use printable bytes for binary output differences.
+  (def byte-image ((buf &u8-vec)) -> str
+    (byte-image-loop buf 0 (strbuf-new (u8-vec-len buf))))
+
+  ;; Read from the back to accumulate metadata in slot order.
+  (def- meta-cells ((meta &i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (meta-cells meta (fx- i 1) (cons (str (i64-vec-ref meta i)) acc))))
+
+  ;; Keep the owned slots and trailing sentinels in the transcript.
+  (def meta-image ((meta &i64-vec)) -> str
+    (s/join-nonempty (meta-cells meta (fx- (i64-vec-len meta) 1) nil) ","))
+
+  ;; Give boolean results a fixed byte representation.
+  (def flag ((ok bool)) -> str (if ok "1" "0")))
