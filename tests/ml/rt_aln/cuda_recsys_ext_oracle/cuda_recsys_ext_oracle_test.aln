@@ -148,8 +148,29 @@
       (check "[A] smem ready zero" (= (c/launchplan-smem rq) 0))
       (check "[A] grid limit refused" (equal (code-of (c/submit-step! stra (c/make-launchplan "recsys_quant" "rq_bias_act_bf16" 2147483648 1 1 256 1 1 0 nil))) "ERR_INVALID_ARG")))))
 
+;; [C] Every launch of rt_cuda_colred_sum for one [1, 16648, 64] sum, recorded through a stub cuLaunchKernel.
+;; A row is the kernel, the grid and the eight arguments; the last one is the mode.
+(def- arg-values ((as list)) -> list (if (null as) nil (cons (nth 1 (car as)) (arg-values (cdr as)))))
+(def- launch-rows ((ps list)) -> list
+  (if (null ps)
+    nil
+    (let ((p (car ps)))
+      (cons (append (list (c/launchplan-fn-name p) (c/launchplan-gx p) (c/launchplan-gy p) (c/launchplan-gz p)) (arg-values (c/launchplan-args p)))
+            (launch-rows (cdr ps))))))
+(def- colred-launches ((tag i64)) -> list (launch-rows (cdr (x/colred-sum-plan tag 4096 8192 12288 1 16648 64))))
+(def- colred-want ((partial str) (final str) (m1 int) (m2 int)) -> list
+  (list (list partial 2 130 1 4096 12288 16648 64 129 4096 16648 m1) (list final 2 1 1 12288 8192 130 64 130 4096 16648 m2)))
+(def- test-colred-launches () -> bool !io
+  (and
+    (check "[C] colred axis f32 launches" (equal (colred-launches 9) (colred-want "alien_colred_w32p" "alien_colred_w32f" 0 1)))
+    (check "[C] colred axis f64 launches" (equal (colred-launches 5) (colred-want "alien_colred_f64" "alien_colred_f64" 0 1)))
+    (check "[C] colred warp f32 launches (fixed)" (equal (colred-launches 2) (colred-want "alien_colred_f32" "alien_colred_f32" 8 10)))
+    (check "[C] colred warp f64 launches (fixed)" (equal (colred-launches 6) (colred-want "alien_colred_f64" "alien_colred_f64" 8 10)))
+    (check "[C] colred block f32 launches (fixed)" (equal (colred-launches 3) (colred-want "alien_colred_f32" "alien_colred_f32" 8 12)))
+    (check "[C] colred block f64 launches (fixed)" (equal (colred-launches 7) (colred-want "alien_colred_f64" "alien_colred_f64" 8 11)))))
+
 (def- code-of ((r (pair sym any))) -> str (if (c/rt-err-p r) (c/rterr-code (cdr r)) "ok"))
 
 (def xa-cli-main () -> i64 !io
-  (if (and (test-int) (test-float) (test-wire) (test-f32) (test-colred) (test-rv2) (test-precedence) (test-launch))
+  (if (and (test-int) (test-float) (test-wire) (test-f32) (test-colred) (test-rv2) (test-precedence) (test-launch) (test-colred-launches))
     (progn (print "[PASS] cuda_recsys_ext_oracle C parity") 0) 1))

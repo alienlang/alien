@@ -143,9 +143,11 @@
            (> in-ptr 0) (> out-ptr 0) (not (= in-ptr out-ptr)))))
 
   ;; Plans one tiled sum: a single launch, or a partial pass plus a finishing
-  ;; pass whose non-finite fixup reads the original tensor. Scratch is the
-  ;; caller's partial buffer, because its lifetime rules differ between
-  ;; eager work, plan-owned captures, and caller captures.
+  ;; pass whose non-finite fixup reads the original tensor. The partial pass
+  ;; keeps only the -0 identity bit of the mode, so a column of -0 stays -0 in
+  ;; the warp and block families. Scratch is the caller's partial buffer,
+  ;; because its lifetime rules differ between eager work, plan-owned
+  ;; captures, and caller captures.
   (def colred-sum-plan ((tag i64) (in-ptr int) (out-ptr int) (scratch int)
                         (outer int) (alen int) (inner int)) -> (pair sym any)
     (let ((g (colred-geom outer alen inner)))
@@ -171,7 +173,7 @@
              (c/rt-ok (if (= (nth 4 g) 0)
                       (list (mk base in-ptr out-ptr alen (nth 3 g) 1 mode))
                       (list (mk (if acc64 "alien_colred_w32p" base) in-ptr
-                                scratch alen (nth 3 g) (nth 1 g) 0)
+                                scratch alen (nth 3 g) (nth 1 g) (fxand mode 8))
                             (mk (if acc64 "alien_colred_w32f" base) scratch
                                 out-ptr (nth 1 g) (nth 1 g) 1 mode)))))))))
 
