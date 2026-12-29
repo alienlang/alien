@@ -8,7 +8,7 @@ This appendix covers the module inventory, Lean 4 and ChaosDisk verification, an
 
 ## 2. Module Map
 
-The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`43,819 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`43,828 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `1,996 LOC` and `acr_raft_tcp.aln` at `1,913 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build and format gate:** targets all 65 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
@@ -19,7 +19,7 @@ The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level
 
 AlienDB splits its 65 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (28 modules, 18,090 LOC)
+- **Core / lite** (28 modules, 18,099 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `log_tail`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
@@ -50,7 +50,7 @@ AlienDB splits its 65 modules into two strict profiles so nothing outside the co
 - **[`db.log_tail`](../../lib/db/log_mods/log_tail.aln)** (`!fs !fs-ro !try`)
   - Keeps the bytes that an open cuts off a log in a synced file beside it (`<log>.cut-<offset>`), cuts only after that, and builds the text for the caller. It knows nothing of the format of a log, so any open of a log can use it. No open calls it yet.
   - The first line of the file is `ADBX1 <log> <offset> <bytes> <crc32c>`, filled up with blanks; the bytes follow. With a sync (`TailSynced`, `TailPowerSafe`) that line is written last, when the bytes and the name of the file are on the disk; with `TailUnsynced` nothing orders them there. A copy is whole only when the line has exactly this form, fits the name of the file and the number of bytes behind it, and has their checksum.
-  - Each call writes a new file with mode 0600 under the next free name. Nothing here reads, uses or removes a file that is there. After 1,000 of them for one place the open only reads, until somebody removes some, under the lock of the store. An open that is killed after the cut has told nobody, so each open of a store also reports the copies that lie there, of all its logs (`tail-copies`).
+  - Each call writes a new file with mode 0600 under the next free name. On a file system that doesn't set the mode, the copy must not be more open to the group and others than the log is, or nothing is kept. Nothing here reads, uses or removes a file that is there. After 1,000 of them for one place the open only reads, until somebody removes some, under the lock of the store. An open that is killed after the cut has told nobody, so each open of a store also reports the copies that lie there, of all its logs (`tail-copies`).
   - It is for the stores of this library: the header of the module lists what a caller has to hold, first of all the exclusive lock of its store from before it read the log. The folder has to be on the file system of the log; a copy in another mount than the log is refused, or on another device where the system doesn't tell the mounts.
   - All this is for storage where a successful `fsync` means written, which no program can see: not an overlay mounted `volatile`, not a drive whose write cache loses its content with the power. On macOS and iOS `fsync` leaves data in the cache of the drive. There a copy that the caller asked for with `TailSynced` is safe when the process or the system ends, not when the power fails, and `TailPowerSafe` is refused.
 - **[`db.wal_fast`](../../lib/db/wal_fast.aln)** (`!fs !fs-ro !try`)
@@ -240,7 +240,7 @@ AlienDB splits its 65 modules into two strict profiles so nothing outside the co
   - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
-- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `75` suites):**
+- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `82` suites):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
   - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
@@ -282,7 +282,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** checks the 65 `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `75` suites.
+- **Strict build gate:** checks the 65 `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `82` suites.
 - **Chaos testing:** `12,100+` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>
