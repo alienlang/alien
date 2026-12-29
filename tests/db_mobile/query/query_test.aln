@@ -322,6 +322,35 @@
            (with-ok ((control (scan (cdr sorts))) (r (scan sorts)))
              (and (pks-are control (list 3 2 4 1)) (pks-are r (list 2 4 3 1))))))))
 
+;; NULLs lead a descending sort by default and trail it only on request.
+(def- null-desc-order-p ((snap en/DbSnap)) -> bool
+  (let ((scan (lambda ((nulls-last bool)) -> (res/Result qr/QryResult qr/QryErr)
+                (qr/qry-exec snap (qr/make-snapid 99 1) 1 (qr/AccScan) (qr/QPredTrue)
+                             (list (qr/make-sortkey 2 t nulls-last)) nil (qr/PageAll 0)
+                             (generous)))))
+    (with-ok ((control (scan t)) (r (scan nil)))
+      (and (pks-are control (list 6 2 3 4 1 5)) (pks-are r (list 5 6 2 3 4 1))))))
+
+;; A negative key is a real cursor on both access paths, and a page limit starts at one.
+(def- negative-page-p () -> bool
+  (let ((snap (items-snap (list (item -3 "a" 1 nil nil) (item -2 "a" 2 nil nil)
+                               (item -1 "a" 3 nil nil) (item 1 "a" 4 nil nil))))
+        (sid (qr/make-snapid 99 1)))
+    (and (not (null snap))
+         (all-cases-p (list (qr/AccScan) (qr/AccPkRange -3 1))
+           (lambda ((acc qr/AccessPath)) -> bool
+             (let ((run (lambda ((page qr/PageSpec)) -> (res/Result qr/QryResult qr/QryErr)
+                          (qr/qry-exec snap sid 1 acc (qr/QPredTrue) nil nil page (generous)))))
+               (and (with-ok ((first (run (qr/PagePkCursor nil 0 2)))
+                              (next (run (qr/PagePkCursor t -2 2)))
+                              (one (run (qr/PageOffset sid 1 1))))
+                      (and (pks-are first (list -3 -2)) (pks-are next (list -1 1))
+                           (pks-are one (list -2))))
+                    (chk-codes ((run (qr/PagePkCursor nil 0 1)) 0)
+                               ((run (qr/PagePkCursor nil 0 -1)) 1)
+                               ((run (qr/PageOffset sid 0 1)) 0)
+                               ((run (qr/PageOffset sid 0 -1)) 1)))))))))
+
 ;; Verify each ordered group key and its integer sum in the second output column.
 (def- group-sums-p ((gs (list qr/GroupRow)) (want (list (pair dbt/DbVal i64)))) -> bool
   (if (null want) (null gs)
@@ -518,6 +547,8 @@
       ((not (and (literal-range-codes-p snap 2 1 1) (literal-range-codes-p snap 1 2 5))) 5)
       ((not (g-sort-proj-page snap)) 2)
       ((not (null-sort-ties-p)) 12)
+      ((not (null-desc-order-p snap)) 13)
+      ((not (negative-page-p)) 14)
       ((not (g-aggregates-oracle-and-budgets snap)) 3)
       ((not (all-cases-p (list 1 20635 65536) (lambda ((w i64)) -> bool (range-width-ok w)))) 4)
       (t 0))))

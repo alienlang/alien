@@ -366,6 +366,10 @@
       ((ft/FpEmpty) (occupied-slots ch (fx+ d 1)))
       (_ (cons d (occupied-slots ch (fx+ d 1)))))))
 
+;; Set the last bit of an aligned key, below every digit that an inner node uses.
+(def- plus-one ((k rg/MixedKey)) -> rg/MixedKey
+  (mk (rg/mixedkey-hi31 k) (fx+ (rg/mixedkey-lo30 k) 1)))
+
 ;; Pin independent count, XOR, exact-prefix and admission-node-count checks, not just valid trees.
 (def- damaged-trees () -> bool
   (let* ((leaf (two-key-tree (mk0) (mk0))) (inner (both-tree (change (none) (pks 1 65) 1))))
@@ -391,6 +395,11 @@
                 (invariant-pair "inner XOR" inner
                   (corrupt-tree inner (ft/FpInner p c (rg/digest-xor x (rg/make-rowdigest 1 0)) ch)
                                 (ft/fptree-node-count inner)))
+                (invariant-pair "unaligned inner prefix" inner
+                  (corrupt-tree inner
+                    (ft/FpInner (ft/make-prefix (ft/prefix-depth p) (plus-one (ft/prefix-key p)))
+                                c x ch)
+                    (ft/fptree-node-count inner)))
                 (invariant-pair "extra empty child slot" inner
                   (corrupt-tree inner (ft/FpInner p c x (vec-push ch (ft/FpEmpty)))
                                 (ft/fptree-node-count inner)))
@@ -434,11 +443,49 @@
          (invariant-pair "unmerged siblings at 32 rows" tr (corrupt-tree tr unmerged 3))))
       (_ (error "FAIL: expected inner node above merge cap")))))
 
+;; Forge a three-entry leaf in ways that keep its endpoints, order, prefix and XOR. The count omits
+;; the last entry, or the middle key (1, 0) becomes (0, 2^30), whose low half is out of range but
+;; packs to the same leading digits.
+(def- damaged-leaf-fields () -> bool
+  (let ((even (both-tree (change-mks (none) (mk-spaced 0 0 3 2 nil) 1)))
+        (wide (both-tree (change-mks (none) (list (mk0) (mk 1 0) (mk 1 1)) 1))))
+    (and
+      (match (ft/fptree-root even)
+        ((ft/FpLeaf p c x es)
+         (invariant-pair "leaf count 1 too small" even
+           (corrupt-tree even (ft/FpLeaf p (fx- c 1) x es) 1)))
+        (_ (error "FAIL: expected leaf with even keys")))
+      (match (ft/fptree-root wide)
+        ((ft/FpLeaf p c x es)
+         (let* ((e (vec-ref es 1))
+                (bad (ft/make-leafentry (mk 0 1073741824) (ft/leafentry-pk e)
+                                        (ft/leafentry-digest e))))
+           (invariant-pair "leaf key out of range" wide
+             (corrupt-tree wide (ft/FpLeaf p c x (vec-set es 1 bad)) 1))))
+        (_ (error "FAIL: expected leaf across both halves"))))))
+
+;; Put the leaf of sub into slot 0 of the root of tr, and update the count and XOR of the root.
+(def- replace-first ((tr ft/FpTree) (sub ft/FpTree)) -> ft/FpTree
+  (match (ft/fptree-root tr)
+    ((ft/FpInner p c x ch)
+     (match (vec-ref ch 0)
+       ((ft/FpLeaf _ c0 x0 _)
+        (let* ((s (ft/fpt-root-summary sub)) (c1 (fx+ (fx- c c0) (ft/fpsummary-count s)))
+               (x1 (rg/digest-xor x (rg/digest-xor x0 (ft/fpsummary-xor s)))))
+          (corrupt-tree tr (ft/FpInner p c1 x1 (vec-set ch 0 (ft/fptree-root sub)))
+                        (ft/fptree-node-count tr))))
+       (_ (error "FAIL: expected leaf in slot 0"))))
+    (_ (error "FAIL: expected inner node with slot 0"))))
+
 ;; Pair malformed shapes with real trees at both leaf and inner size boundaries.
 (def- damaged-tree-boundaries () -> bool
   (let* ((b64 (change (none) (pks-at 0 0 63) 1))
          (b65 (change b64 (pks-at 0 64 64) 1)))
-    (and (damaged-full-leaf (both-tree b64)) (damaged-merge-boundary b65))))
+    (and (damaged-full-leaf (both-tree b64)) (damaged-merge-boundary b65) (damaged-leaf-fields)
+         ;; Keys 0 and 2 fit slot 0. Keys 0 and 512 have a shallower common prefix.
+         (invariant-pair "child prefix shallower than its slot"
+           (replace-first (both-tree b65) (two-key-tree (mk0) (mk 0 2)))
+           (replace-first (both-tree b65) (two-key-tree (mk0) (mk 0 512)))))))
 
 ;; Invalid prefixes take precedence over page errors, and inactive cursors are ignored.
 (def- cursor-arguments () -> bool
@@ -451,6 +498,10 @@
                  (code (ft/fpt-range-after tr unaligned nil (mk0) 1)))
          (f/want "invalid prefix takes precedence over invalid limit" 1
                  (code (ft/fpt-range-after tr unaligned nil (mk0) -1)))
+         (f/want "invalid prefix takes precedence over invalid cursor" 1
+                 (code (ft/fpt-range-after tr unaligned t invalid 1)))
+         (f/want "invalid prefix takes precedence over invalid limit and cursor" 1
+                 (code (ft/fpt-range-after tr unaligned t invalid -1)))
          (f/chk "inactive invalid cursor returns the complete page"
                 (equal (ft/fpt-range-after tr q nil invalid 1) (res/Ok want)))
          (f/want "active invalid cursor" 2 (code (ft/fpt-range-after tr q t invalid 1))))))

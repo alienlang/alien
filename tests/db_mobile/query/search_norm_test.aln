@@ -76,8 +76,12 @@
     (and (fx= (sn/FOLD-VERSION) 1) (fx= (sn/norm-err-code (sn/NormBadUtf8)) 1)
          (fx= (sn/norm-err-code (sn/NormBadArg)) 2) (fx> (len (sn/norm-err-msg (sn/NormBadUtf8))) 5)
          (check-fold-table 65 90 exp-ascii 0 (len exp-ascii))
-         ;; The inverted question mark is before the Latin fold table.
-         (bind (b1 b2) (sn/fold-v1-cp 191) (and (fx= b1 0) (fx= b2 0)))
+         ;; The code points just outside A..Z and the Latin fold table (U+00C0..U+017F) do not fold.
+         (all-cases-p (lambda ((cp i64)) -> bool
+                        (bind (b1 b2) (sn/fold-v1-cp cp) (and (fx= b1 0) (fx= b2 0))))
+                      (list 64 91 191 384))
+         (single-token-p (iu/utf8-cp 383) "s" 1)
+         (single-token-p (iu/utf8-cp 384) (iu/utf8-cp 384) 1)
          (check-fold-table 192 255 exp-lat1 0 (len exp-lat1))
          (check-fold-table 256 319 exp-ea1 0 (len exp-ea1))
          (check-fold-table 320 383 exp-ea2 0 (len exp-ea2))
@@ -181,7 +185,7 @@
   (and (check-all-norms 0 -1)
        (cases :integer sn/norm-encode 2 (-5 0) (-1 0) (0 0) (127 127) (128 128) (143 128) (144 129)
          (255 135) (256 136) (257 136) (287 136) (288 137) (7864320 255) (100000000 255))
-       (cases :integer sn/norm-decode 2 (-5 0) (0 0) (127 127) (128 128) (129 144)
+       (cases :integer sn/norm-decode 2 (-5 0) (-1 0) (0 0) (127 127) (128 128) (129 144)
          (137 288) (255 7864320) (300 7864320))))
 
 ;; Group 3: bit-exact IEEE-754 goldens for BM25 and rejection of out-of-range arguments.
