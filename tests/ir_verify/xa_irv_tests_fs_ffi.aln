@@ -226,6 +226,58 @@
                     (append (append (funcall row "stack-word" dead "root:7:gpr:0" nil) (funcall row "register-used" used "root:0:gpr:0" nil))
                             (append (funcall row "moved" moved "root:2:gpr:0" nil) (funcall row "moved-undeclared" moved "root:0:gpr:0" nil)))))))
 
+;;; ---- Declared arity of an external leaf on AArch64 ----
+
+;; `f` leaves the address of a read-only constant dead in `xN` across `bl tgt`. Only the declared
+;; argument registers are checked, as on x86-64 since `7e1394177`: a dead address in `x6`/`x7` for a
+;; 6-argument leaf passes, while one in `x5` for 6 arguments, in `x6` for 7, or anywhere for an
+;; unknown-arity leaf still fails closed. `bl` is instruction 12 (7 zeroed registers after the frame).
+(def- xav-a64-ext-arity-body ((ro i64) (tgt str)) -> list
+  (append (list '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 64))
+    (append (xav-zero-args nil ro)
+      (list (list 'adr-lbl ro "xbx_dr_0") (list 'bl tgt) (list 'movz ro 0 0) '(movz 0 0 0)
+        '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+
+;; Single-leaf dump calling `tgt` with a dead constant address in `xN`.
+(def- xav-a64-ext-arity-dump ((ro i64) (tgt str)) -> list
+  (xav-raw-a64 (list (xav-raw-af "f" (xav-a64-ext-arity-body ro tgt) (list (list 12 (list 'call tgt) 1)) 80 nil))))
+
+;; `one` forwards its incoming `x6` untouched to the 6-argument external leaf `el`: it zeroes every
+;; other argument register and keeps a no-op in place of the address load so `bl` stays instruction
+;; 12. The caller's dead `x6` is therefore live at the `el` call, and `one`'s summary carries `x6`
+;; only when the rule wrongly reads all eight registers.
+(def- xav-a64-ext-arity-fwd-one-body () -> list
+  (append (list '(stp-pre 29 30 31 -2) '(mov-rr 29 31) '(sub-i 31 31 64))
+    (append (xav-zero-args nil 6)
+      (list '(mov-rr 0 0) (list 'bl "el") '(movz 6 0 0) '(movz 0 0 0)
+        '(mov-rr 31 29) '(ldp-post 29 30 31 2) '(ret)))))
+
+;; `f` leaves the dead address in `x6` and calls local `one`, which forwards that same `x6` to the
+;; 6-argument external leaf `el`: the summary of `one` must not carry the non-argument register,
+;; mirroring the x86-64 `7e1394177` escape-seed shape. `one` never writes `x6` before the call, so
+;; an always-all-eight rule fails this row at the caller-to-`one` boundary while the declared-arity
+;; rule passes it.
+(def- xav-a64-ext-arity-fwd-dump () -> list
+  (xav-raw-a64 (list (xav-raw-af "one" (xav-a64-ext-arity-fwd-one-body) (list (list 12 (list 'call "el") 1)) 80 nil)
+                     (xav-raw-af "f" (xav-a64-ext-arity-body 6 "one") (list (list 12 (list 'call "one") 1)) 80 nil))))
+
+;; Dead non-argument registers pass for a known fixed arity; declared, extra-arg, and
+;; unknown-arity positions still fail closed, with and without `--allow-extern-c`.
+(def- xav-a64-ext-arity-rows () -> list
+  (let* ((msg (lambda ((ro i64)) -> str
+                 (cat "forbidden static code/data label address passed in x" (str ro)
+                   " to el: read-only .rodata address in writing/escaping param")))
+         (row (lambda ((nm str) (d list) (spec str) (ok bool) (msg str)) -> list
+                (let ((rt (xav-fwd-rt-el (xav-make-rt-tables-opts t) spec)))
+                  (list (list (cat "a64-ext-arity-" nm) "a64" d rt ok msg)
+                    (list (cat "a64-ext-arity-" nm "-extern-c") "a64" d (xav-rt-with-allow-extern-c rt) ok msg))))))
+    (append (append (funcall row "x6-el6" (xav-a64-ext-arity-dump 6 "el") "el:6:gpr:0" t "")
+              (funcall row "x7-el6" (xav-a64-ext-arity-dump 7 "el") "el:6:gpr:0" t ""))
+      (append (append (funcall row "x5-el6" (xav-a64-ext-arity-dump 5 "el") "el:6:gpr:0" nil (funcall msg 5))
+                (funcall row "x6-el7" (xav-a64-ext-arity-dump 6 "el") "el:7:gpr:0" nil (funcall msg 6)))
+        (append (funcall row "x6-elunk" (xav-a64-ext-arity-dump 6 "el") "el" nil (funcall msg 6))
+          (funcall row "fwd-x6-el6" (xav-a64-ext-arity-fwd-dump) "el:6:gpr:0" t ""))))))
+
 ;;; ---- `(ext-cb-sig (IDX SIG) ...)` claims of a dump against the callback signatures of the command line ----
 
 ;; Dump entry `fe` whose evidence claims the signatures `sigs` for its callback calls, in order.
@@ -877,5 +929,5 @@
               (xav-cb-claim-sweep) (xav-cp-parse-err) (xav-cp-params-err) (xav-cp-step-err) (xav-cp-call-err) (xav-cp-origin-err))))
     (if (stringp e) (list (list (cat "ffi-unit " e) "x64" nil (xav-make-rt-tables-opts t) t ""))
       (append (append (append (xav-cb-claim-rows) (xav-cb-param-rows)) (append (xav-own-rows) (xav-own-alias-rows))) (append (xav-sw-flow-rows) (append (xav-may-write-rows) (append (xav-no-arg-rows) (append (xav-r0-argument-rows)
-        (append (append (xav-ext-arity-rows) (xav-r0-leaf-rows))
+        (append (append (xav-ext-arity-rows) (append (xav-a64-ext-arity-rows) (xav-r0-leaf-rows)))
           (xav-list-fold (lambda ((acc list) k) -> list (append (xav-r0-direct-rows k) (append (xav-r0-wrapper-rows k) acc))) nil (xav-r0-no-result)))))))))))
