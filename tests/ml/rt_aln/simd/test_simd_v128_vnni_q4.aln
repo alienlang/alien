@@ -1,0 +1,781 @@
+;;; Native Linux x86-64 / AArch64 tests for the portable Q4_0 and Q8_0 leaf, using only Alien source.
+;;; The kernel build selects its matching address policy with --quoted-def; AArch64 tests include TBI tags.
+;;; Build from the repository root with build/alien --lib-dir lib --file <this> -Os --link-exe <exe> --link-lib dl --link-lib m.
+;;; ALIEN_NO_SIMD=1 requests the leaf's caller-owned scalar mode. ALIEN_V128_VNNI_Q4_FAULTS=1 builds isolated
+;;; numerical mutants. ALIEN_V128_VNNI_Q4_BENCH=1 times the two modes against each other and checks each result.
+
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (flags i32)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (x u64) (y u64) (z u64) (w u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fedisable "fedisableexcept" ((mask i32)) -> i32)
+(extern-c c-feclear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetest "fetestexcept" ((mask i32)) -> i32)
+
+;; Stop at the first difference; numerical mismatches have a separate label for the mutation gate.
+(def- must ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "v128 VNNI: " label))))
+
+;; Visit a finite index range without allocating a list of indices.
+(def- (each-index !e) ((i i64) (end i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i end) 0 (progn (f i) (each-index (fx+ i 1) end f))))
+
+;; Visit a finite case list.
+(def- (each-case !e) ((xs (list any)) (f (fn (any) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each-case (cdr xs) f))))
+
+;; Run the body for i in [0,n).
+(defmacro times (binding &rest body)
+  `(each-index 0 ,(cadr binding) (lambda ((,(car binding) i64)) -> i64 (progn ,@body 0))))
+
+;; Bind each element of a case list in turn.
+(defmacro dolist (binding &rest body)
+  `(each-case ,(cadr binding) (lambda (,(car binding)) -> i64 (progn ,@body 0))))
+
+;; Public scratch size and accessible mapping size (a multiple of the native page size).
+(def- WS-BYTES () -> i64 72)
+(def- REGION-BYTES () -> i64 2097152)
+
+;; Nonzero allocations simplify FFI assertions and cleanup.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc n))) (must (not (= p 0)) "malloc") p))
+
+;; Linux _SC_PAGESIZE is 30.
+(def- page () -> i64 !ffi
+  (let ((p (c-sysconf 30))) (must (and (fx> p 0) (fx= (fxmod (REGION-BYTES) p) 0)) "page size") p))
+
+;; Reserve PROT_NONE, then enable only the interior. MAP_FAILED is the full unsigned pointer value, not a fixnum.
+(def- region () -> i64 !ffi
+  (let* ((sz (page)) (p (c-mmap 0 (fx+ (REGION-BYTES) (fx* 2 sz)) 0 34 -1 0)))
+    (must (and (not (= p 18446744073709551615)) (not (= p 0))) "mmap")
+    (let ((r (fx+ p sz)))
+      (must (fx= (c-mprotect r (REGION-BYTES) 3) 0) "mprotect interior")
+      r)))
+
+;; Release an interior and its two guard pages together.
+(def- unmap! ((r i64)) -> i64 !ffi
+  (let ((sz (page))) (must (fx= (c-munmap (fx- r sz) (fx+ (REGION-BYTES) (fx* 2 sz))) 0) "munmap")))
+
+;; Choose which guard touches the exact-size operand.
+(def- place ((r i64) (n i64) (low bool)) -> i64
+  (if low r (fx+ r (fx- (REGION-BYTES) n))))
+
+;; Mappings for the two operands, output and scratch, respectively.
+(struct Mem (a i64) (w i64) (c i64) (ws i64))
+
+;; Distinct entry points for the default ABI, explicit mode, and standalone overlap check.
+(struct Api (g4 i64) (g8 i64) (v4 i64) (v8 i64) (gm i64) (vm i64) (overlap i64) (pair i64) (mode i64))
+
+;; One call: GEMV uses a for x and c for y. Lengths count bytes, ldc counts floats.
+(struct Call (gemv bool) (q4 bool) (m i64) (n i64) (k i64) (a i64) (al i64) (w i64) (wl i64) (wide i64)
+  (c i64) (cl i64) (ldc i64) (ws i64) (sl i64))
+
+;; Resolve every export, including the legacy active query and the stateless mode initializer.
+(def- load-api ((h i64) (disabled bool)) -> Api (!ffi !dyn)
+  (let* ((entry (lambda ((name str)) -> i64 (let ((f (c-dlsym h name))) (must (not (= f 0)) (cat "missing " name)) f)))
+         (call0 (lambda ((name str)) -> i64 (call-c-fn (c-fn () -> i64) (entry name))))
+         (init (entry "v128_vnni_init")) (mode (call-c-fn (c-fn (i64) -> i64) init (if disabled 1 0))))
+    (must (fx= mode (if disabled 0 1)) "init mode")
+    (must (fx= (call-c-fn (c-fn (i64) -> i64) init (if disabled 0 -1)) (if disabled 1 0)) "independent caller mode")
+    (must (fx= (call0 "v128_vnni_active") 1) "default active mode")
+    (must (fx= (call0 "v128_vnni_has_simd") 1) "baseline SIMD available")
+    (must (fx= (call0 "v128_vnni_ws_bytes") (WS-BYTES)) "workspace size")
+    (make-api (entry "v128_q4_0_gemm_q8a") (entry "v128_q8_0_gemm_q8a") (entry "v128_q4_0_gemv_f32")
+              (entry "v128_q8_0_gemv_f32") (entry "v128_vnni_gemm_q8a_mode") (entry "v128_vnni_gemv_f32_mode")
+              (entry "v128_vnni_check_overlap") (entry "v128_vnni_overlap") (if disabled 0 -1))))
+
+;; The list admits full unsigned addresses and signed-64 invalid dimensions, beyond the usual fixnum range.
+(def- fields () -> (list sym) '(m n k a al w wl wide c cl ldc ws sl))
+(def- args ((x Call)) -> (list int)
+  (list (call-m x) (call-n x) (call-k x) (call-a x) (call-al x) (call-w x) (call-wl x) (call-wide x)
+        (call-c x) (call-cl x) (call-ldc x) (call-ws x) (call-sl x)))
+
+;; Mode -1 exercises the matching legacy export; 0 and 1 explicitly select scalar and SIMD, respectively.
+(def- invoke ((p Api) (gemv bool) (q4 bool) (mode i64) (xs (list int))) -> i64 !ffi
+  (let ((m (nth 0 xs)) (n (nth 1 xs)) (k (nth 2 xs)) (a (nth 3 xs)) (al (nth 4 xs)) (w (nth 5 xs)) (wl (nth 6 xs))
+        (wide (nth 7 xs)) (c (nth 8 xs)) (cl (nth 9 xs)) (ldc (nth 10 xs)) (ws (nth 11 xs)) (sl (nth 12 xs))
+        (q (if q4 1 0)))
+    (cond
+      ((and gemv (fx= mode -1))
+       (call-c-fn (c-fn (i64 i64 c-ptr i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+         (if q4 (api-v4 p) (api-v8 p)) n k w wl wide a al c cl ws sl))
+      (gemv
+       (call-c-fn (c-fn (i64 i64 c-ptr i64 i64 i64 c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64)
+         (api-vm p) n k w wl q wide a al c cl ws sl mode))
+      ((fx= mode -1)
+       (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+         (if q4 (api-g4 p) (api-g8 p)) m n k a al w wl wide c cl ldc ws sl))
+      (t
+       (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 i64 i64 c-ptr i64 i64 c-ptr i64 i64) -> i64)
+         (api-gm p) m n k a al w wl q wide c cl ldc ws sl mode)))))
+
+;; Invoke a well-formed fixture in the chosen mode.
+(def- run ((p Api) (x Call) (mode i64)) -> i64 !ffi
+  (invoke p (call-gemv x) (call-q4 x) mode (args x)))
+
+;; ---- Independent scalar model and fixtures ----
+
+;; Block geometry follows the format, including a full storage block for a partial depth.
+(def- blocks ((k i64)) -> i64 (fx/ (fx+ k 31) 32))
+(def- bb ((q4 bool) (wide i64)) -> i64 (fx+ (if q4 18 34) (fx* wide 2)))
+(def- ww ((x Call)) -> i64 (fxmod (call-wide x) 2))
+(def- aw ((x Call)) -> i64 (fx/ (call-wide x) 2))
+
+;; f32 storage helpers; write raw bits for NaNs so an sNaN is never quieted by the harness.
+(def- read-f ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+(def- read-bits ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+(def- write-f! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+(def- write-bits! ((p i64) (bits i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p 0 (fxmod bits 65536)) (ffi-write-u16 p 2 (fx/ bits 65536)) 0))
+
+;; Decode the scale using the host Alien binary16 converter, not the leaf's integer normalization.
+(def- scale ((p i64) (wide i64)) -> f64 !ffi
+  (if (fx= wide 1) (read-f p 0) (f16-bits->f32 (ffi-read-u16 p 0))))
+
+;; Decode one byte or nibble, independently of the vector unpack.
+(def- quant ((p i64) (q4 bool) (i i64)) -> i64 !ffi
+  (if q4
+    (let ((u (ffi-read-u8 p (fxmod i 16)))) (fx- (if (fx< i 16) (fxmod u 16) (fx/ u 16)) 8))
+    (let ((u (ffi-read-u8 p i))) (if (fx<= u 127) u (fx- u 256)))))
+
+;; Scalar integer dot of the active depths in one block.
+(def- int-dot ((a i64) (w i64) (q4 bool) (keep i64) (i i64) (d i64)) -> i64 !ffi
+  (if (fx= i keep) d (int-dot a w q4 keep (fx+ i 1) (fx+ d (fx* (quant a nil i) (quant w q4 i))))))
+
+;; The format specifies this multiply order and one final rounding for each GEMM cell.
+(def- int-model ((a i64) (av i64) (w i64) (wv i64) (q4 bool) (left i64) (sum f64)) -> f64 !ffi
+  (if (fx<= left 0) sum
+    (let* ((i (fx+ 2 (fx* 2 av))) (j (fx+ 2 (fx* 2 wv)))
+           (d (int-dot (fx+ a i) (fx+ w j) q4 (if (fx< left 32) left 32) 0 0)))
+      (int-model (fx+ a (bb nil av)) av (fx+ w (bb q4 wv)) wv q4 (fx- left 32)
+                 (if (fx= d 0) sum (f64+ sum (f64* (f64* (f64 d) (scale a av)) (scale w wv))))))))
+
+;; The dot (or sum of absolute terms) in f64, visiting only live depths in order.
+(def- vec-dot ((a i64) (w i64) (q4 bool) (keep i64) (i i64) (d f64) (mag bool)) -> f64 !ffi
+  (if (fx= i keep) d
+    (let ((v (f64* (read-f a i) (f64 (quant w q4 i)))))
+      (vec-dot a w q4 keep (fx+ i 1) (f64+ d (if (and mag (f64< v 0.0)) (f64- 0.0 v) v)) mag))))
+
+;; f64 GEMV oracle. When mag is true, compute a magnitude bound for ordinary finite inputs.
+(def- vec-model ((a i64) (w i64) (wv i64) (q4 bool) (left i64) (sum f64) (mag bool)) -> f64 !ffi
+  (if (fx<= left 0) sum
+    (let* ((d (vec-dot a (fx+ w (fx+ 2 (fx* 2 wv))) q4 (if (fx< left 32) left 32) 0 0.0 mag))
+           (term (if (f64= d 0.0) 0.0 (f64* d (scale w wv)))))
+      (vec-model (fx+ a 128) (fx+ w (bb q4 wv)) wv q4 (fx- left 32)
+                 (f64+ sum (if (and mag (f64< term 0.0)) (f64- 0.0 term) term)) mag))))
+
+;; Quiet NaN 0x7fc0cafe; missing stores cannot pass the NaN check.
+(def- CANARY () -> i64 2143341310)
+
+;; Reset every output cell and stride gap, including before each benchmark arm.
+(def- reset! ((x Call)) -> i64 !ffi
+  (progn (times (i (fx/ (call-cl x) 4)) (write-bits! (fx+ (call-c x) (fx* i 4)) (CANARY))) 0))
+
+;; Deterministic signed data, independent per row, nibble, and block.
+(def- rng ((p i64)) -> i64 (fxand (fx+ (fx* p 1664525) 1013904223) 4294967295))
+
+;; Use both mixed mantissas and subnormal half scales. Seed data beyond k, too, to detect accidental tail terms.
+(def- fill-q! ((p i64) (q4 bool) (width i64) (nb i64) (seed i64)) -> i64 !ffi
+  (let ((step (bb q4 width)) (head (fx+ 2 (fx* width 2))))
+    (times (b nb)
+      (let* ((at (fx+ p (fx* b step))) (salt (rng (fx+ b seed))))
+        (if (fx= width 0)
+          (ffi-write-u16 at 0 (fx+ (fxand (fxshr salt 7) 32768) (fxmod (fxshr salt 12) 15873)))
+          (write-f! at 0 (f64/ (f64 (fx- (fxand (fxshr salt 8) 65535) 32768)) 23863.0)))
+        (times (i (fx- step head))
+          (ffi-write-u8 at (fx+ i head) (fxand (fxshr (rng (fxxor salt (fx* i 26927))) 17) 255)))))
+    0))
+
+;; Construct exact-size fixtures. The low-end placement can also be based at an intentionally odd address.
+(def- fixture ((g Mem) (gemv bool) (q4 bool) (width i64) (m i64) (n i64) (k i64) (low bool)) -> Call !ffi
+  (let* ((ldc (if gemv n (fx+ n 3))) (nb (blocks k)) (w-width (fxmod width 2)) (a-width (fx/ width 2))
+         (al (if gemv (fx* k 4) (fx* (fx* m nb) (bb nil a-width)))) (wl (fx* (fx* n nb) (bb q4 w-width)))
+         (cl (fx* (fx+ (fx* (fx- m 1) ldc) n) 4)) (a (place (mem-a g) al low)) (w (place (mem-w g) wl low))
+         (c (place (mem-c g) cl low)) (ws (place (mem-ws g) (WS-BYTES) low))
+         (call (make-call gemv q4 m n k a al w wl width c cl ldc ws (WS-BYTES))))
+    (must (and (fx<= al (REGION-BYTES)) (fx<= wl (REGION-BYTES)) (fx<= cl (REGION-BYTES))) "fixture fits its accessible region")
+    (fill-q! w q4 w-width (fx* n nb) 11719)
+    (if gemv
+      (times (i k) (write-f! a i (f64/ (f64 (fx- (fxand (fxshr (rng (fx* (fx+ i 9) 17713)) 12) 65535) 32768)) 21847.0)))
+      (fill-q! a nil a-width (fx* m nb) 50311))
+    (ffi-memset ws 255 (WS-BYTES))
+    (reset! call)
+    call))
+
+;; Keep all shape and mode diagnostics tied to the failed operation.
+(def- label ((x Call)) -> str
+  (cat (if (call-gemv x) "GEMV " "GEMM ") (if (call-q4 x) "Q4_0 " "Q8_0 ")
+       (str (call-m x)) "x" (str (call-n x)) "x" (str (call-k x)) " wide=" (str (call-wide x))))
+
+;; A NaN payload is not contractual; signed infinity, signed zero and all finite bit tests are.
+(def- nan? ((v i64)) -> bool (fx> (fxand v 2147483647) 2139095040))
+(def- same-bits? ((a i64) (b i64)) -> bool
+  (and (not (fx= a (CANARY))) (or (fx= a b) (and (nan? a) (nan? b)))))
+
+;; Check one oracle result, optionally allowing 2^-21 times the absolute-term sum for ordinary GEMV.
+(def- number! ((x Call) (i i64) (want f64) (tol f64)) -> i64 !ffi
+  (let* ((bits (f64->f32-bits want)) (got (read-bits (call-c x) i)))
+    (if (or (same-bits? got bits)
+            (and (f64> tol 0.0) (fx< (fxand got 2147483647) 2139095040) (fx< (fxand bits 2147483647) 2139095040)
+                 (let ((d (f64- (read-f (call-c x) i) want)))
+                   (not (or (f64> d tol) (f64< d (f64- 0.0 tol)))))))
+      0 (must nil (cat "numerical mismatch: " (label x) " cell " (str i) ", got bits " (str got) ", want " (str bits))))))
+
+;; Save f64 expectations and tolerances once for cases whose inputs do not change between arms.
+(def- reference! ((x Call) (cache i64) (approx bool)) -> i64 !ffi
+  (let* ((k (call-k x)) (q4 (call-q4 x)) (av (aw x)) (wv (ww x)) (nb (blocks k))
+         (ar (fx* nb (bb nil av))) (wr (fx* nb (bb q4 wv))))
+    (times (i (call-m x))
+      (times (j (call-n x))
+        (let* ((a (fx+ (call-a x) (fx* i ar))) (w (fx+ (call-w x) (fx* j wr))) (off (fx* 16 (fx+ (fx* i (call-ldc x)) j)))
+               (want (if (call-gemv x) (vec-model a w wv q4 k 0.0 nil) (int-model a av w wv q4 k 0.0)))
+               (tol (if (and approx (call-gemv x)) (f64* 0.000000476837158203125 (vec-model a w wv q4 k 0.0 t)) 0.0)))
+          (ffi-write-f64 cache off want) (ffi-write-f64 cache (fx+ off 8) tol))))
+    0))
+
+;; Compare every logical output and verify the row stride gaps are untouched.
+(def- compare! ((x Call) (cache i64)) -> i64 !ffi
+  (progn
+    (times (i (fx/ (call-cl x) 4))
+      (if (fx>= (fxmod i (call-ldc x)) (call-n x))
+        (must (fx= (read-bits (call-c x) i) (CANARY)) "wrote row padding")
+        (number! x i (ffi-read-f64 cache (fx* i 16)) (ffi-read-f64 cache (fx+ (fx* i 16) 8)))))
+    0))
+
+;; Execute and compare a fixture from fresh canaries.
+(def- checked! ((p Api) (x Call) (approx bool)) -> i64 !ffi
+  (let ((cache (alloc (fx* (call-cl x) 4))))
+    (reset! x)
+    (reference! x cache approx)
+    (must (fx= (run p x (api-mode p)) 0) (cat (label x) " valid status"))
+    (compare! x cache)
+    (c-free cache)
+    0))
+
+;; Odd/tail rows and depths, both guard ends independently, plus genuinely unaligned operands.
+(def- shapes! ((p Api) (g Mem)) -> i64 (!ffi !dyn)
+  (let ((odd (make-mem (fx+ (mem-a g) 1) (fx+ (mem-w g) 3) (fx+ (mem-c g) 5) (fx+ (mem-ws g) 7))))
+    (dolist (q4 (list t nil))
+      (dolist (k '(1 3 4 5 15 16 17 29 31 32 33 35 63 64 65 95 97 129 257 4097))
+        (times (width 4)
+          (dolist (low (list t nil))
+            (checked! p (fixture g nil q4 width (+ 1 (fxmod k 5)) (+ 1 (fxmod k 9)) k low) t)
+            (if (fx< width 2) (checked! p (fixture g t q4 width 1 5 k low) t) 0))))
+      (times (width 4)
+        (checked! p (fixture odd nil q4 width 5 7 67 t) t)
+        (if (fx< width 2) (checked! p (fixture odd t q4 width 1 7 67 t) t) 0)))
+    0))
+
+;; Fill entire blocks with the same quant and a raw scale. The datum is a packed byte for Q4_0.
+(def- uniform! ((p i64) (q4 bool) (width i64) (nb i64) (bits i64) (datum i64)) -> i64 !ffi
+  (let ((step (bb q4 width)))
+    (times (b nb)
+      (let ((at (fx+ p (fx* b step))))
+        (ffi-memset at datum step)
+        (if (fx= width 1) (write-bits! at bits) (ffi-write-u16 at 0 bits))))
+    0))
+
+;; Use identity operands to read every Q4 nibble and signed Q8 value out of both products. Also exercise the largest
+;; integer dot, where a pair of -128 * -128 products would overflow a signed 16-bit intermediate.
+(def- decode! ((p Api) (g Mem)) -> i64 (!ffi !dyn)
+  (dolist (q4 (list t nil))
+    (let* ((m (fixture g nil q4 0 32 16 32 nil)) (v (fixture g t q4 0 1 16 32 t))
+           (mw (call-w m)) (vw (call-w v)) (step (bb q4 0)))
+      (uniform! (call-a m) nil 0 32 (one 0) 0)
+      (uniform! mw q4 0 16 (one 0) 0)
+      (times (r 32) (ffi-write-u8 (call-a m) (fx+ (fx* r 34) (fx+ 2 r)) 1))
+      (times (r 16)
+        (times (d (if q4 16 32))
+          (ffi-write-u8 mw (fx+ (fx* r step) (fx+ 2 d)) (fxmod (fx+ (fx* r 16) d) 256))))
+      (ffi-memcpy vw mw (call-wl m))
+      (checked! p m nil)
+      (times (i 32)
+        (ffi-memset (call-a v) 0 (call-al v)) (write-f! (call-a v) i 1.0)
+        (checked! p v nil))
+      (uniform! (call-a m) nil 0 32 (one 0) 128)
+      (uniform! mw q4 0 16 (one 0) (if q4 0 128))
+      (checked! p m nil)))
+  0)
+
+;; A one-scale pattern in either width. Binary16 and binary32 exercise exact, normal, subnormal and nonfinite scales.
+(def- one ((w i64)) -> i64 (if (fx= w 1) 1065353216 15360))
+(def- special-bits ((w i64)) -> (list i64)
+  (if (fx= w 1) '(2143289345 2139095040 4286578688 1 2147483649 2147483648 8388607 8388608 2139095039)
+    '(32257 31744 64512 1 32769 32768 1023 1024 31743)))
+
+;; Sweep each lane of ordinary and tail depth groups, and each lane of a four-row weight/activation group.
+;; Nonfinite inputs use exact IEEE classification; every comparison checks all output cells, not just the one changed.
+(def- special! ((p Api) (g Mem)) -> i64 (!ffi !dyn)
+  (dolist (q4 (list t nil))
+    (times (width 4)
+      (let* ((av (fx/ width 2)) (wv (fxmod width 2)) (step (bb q4 wv))
+             (m (fixture g nil q4 width 5 5 97 nil)) (a (call-a m)) (w (call-w m)))
+        (times (lane 4)
+          (dolist (bits (special-bits av))
+            (uniform! a nil av 20 (one av) 1)
+            (uniform! w q4 wv 20 (one wv) (if q4 153 1))
+            (uniform! (fx+ a (fx* (bb nil av) (fx* 5 lane))) nil av 1 bits 1)
+            (checked! p m nil))
+          (dolist (bits (special-bits wv))
+            (uniform! a nil av 20 (one av) 1)
+            (uniform! w q4 wv 20 (one wv) (if q4 153 1))
+            (uniform! (fx+ w (fx* step (fx* 5 lane))) q4 wv 1 bits (if q4 153 1))
+            (checked! p m nil)))))
+    (times (width 2)
+      (let* ((v (fixture g t q4 width 1 5 39 nil)) (a (call-a v)) (w (call-w v)) (step (bb q4 width)))
+        (times (lane 4)
+          (dolist (base '(0 12 16 28 32))
+            (dolist (bits (special-bits 1))
+              (uniform! w q4 width 10 (one width) (if q4 255 7))
+              (ffi-memset a 0 (call-al v))
+              (write-bits! (fx+ a (fx* 4 (fx+ base lane))) bits)
+              (checked! p v nil)))
+          (dolist (bits (special-bits width))
+            (uniform! w q4 width 10 (one width) (if q4 153 1))
+            (uniform! (fx+ w (fx* lane (fx* 2 step))) q4 width 1 bits (if q4 153 1))
+            (times (i 39) (write-f! a i 1.0))
+            (checked! p v nil))))))
+  0)
+
+;; The rounded f64 scale products must cancel. Fusing the second product with the sum would leave a residue.
+(def- cancel-gemm! ((p Api) (g Mem) (q4 bool)) -> i64 !ffi
+  (let* ((x (fixture g nil q4 3 3 5 64 nil)) (step (bb q4 1)))
+    (uniform! (call-a x) nil 1 6 1073741823 127)
+    (times (j 5)
+      (let ((w (fx+ (call-w x) (fx* (fx* 2 j) step))))
+        (uniform! w q4 1 1 1073741821 (if q4 153 1))
+        (uniform! (fx+ w step) q4 1 1 1073741821 (if q4 119 255))))
+    (checked! p x nil)
+    (times (j 5) (must (fx= (read-bits (call-c x) j) 0) "rounded GEMM terms cancel to +0"))
+    0))
+
+;; Small terms in later blocks must survive a large leading term followed by its opposite in the tail.
+(def- small-terms! ((p Api) (g Mem) (q4 bool)) -> i64 !ffi
+  (let* ((k 4097) (x (fixture g t q4 0 1 3 k nil)) (a (call-a x)))
+    (uniform! (call-w x) q4 0 (fx* 3 (blocks k)) (one 0) (if q4 153 1))
+    (ffi-memset a 0 (call-al x))
+    (times (j 127) (write-f! a (fx* (fx+ j 1) 32) 0.000000000931322574615478515625))
+    (write-f! a 0 1.0) (write-f! a 4096 -1.0)
+    (checked! p x nil)
+    (times (j 3) (must (fx= (read-bits (call-c x) j) 872284160) "small terms survive block accumulation"))
+    0))
+
+;; Scales that would overflow, vanish, or double-round if combined in f32, plus recoverable GEMV products.
+(def- range! ((p Api) (g Mem)) -> i64 (!ffi !dyn)
+  (dolist (q4 (list t nil))
+    (cancel-gemm! p g q4)
+    (small-terms! p g q4)
+    (let ((m (fixture g nil q4 3 3 5 65 nil)) (v (fixture g t q4 1 1 5 65 t)))
+      (dolist (sc '((394264576 394264576) (1 1904214016) (1904214016 1) (1065355264 1065355264) (2147483648 2139095039)))
+        (uniform! (call-a m) nil 1 9 (car sc) 128)
+        (uniform! (call-w m) q4 1 15 (cadr sc) (if q4 0 128))
+        (checked! p m nil))
+      (dolist (sc '((2122317824 864026624) (1040187392 1) (1 1904214016) (2147483648 2139095040)))
+        (uniform! (call-w v) q4 1 15 (cadr sc) (if q4 255 7))
+        (times (i 65) (write-bits! (fx+ (call-a v) (fx* i 4)) (car sc)))
+        (checked! p v nil))))
+  0)
+
+;; ---- Preflight and trap coverage ----
+
+;; Replace selected arguments without narrowing signed/unsigned 64-bit test values.
+(def- edits ((xs (list int)) (names (list sym)) (edit (list any))) -> (list int)
+  (if (null xs) nil
+    (let ((key (car names)))
+      (cons (if (eq key (car edit)) (cadr edit) (car xs)) (edits (cdr xs) (cdr names) edit)))))
+(def- patch ((xs (list int)) (es (list any))) -> (list int)
+  (if (null es) xs (patch (edits xs (fields) es) (cddr es))))
+
+;; Require refusal (or a valid empty product) without modifying C or even its workspace.
+(def- status! ((p Api) (x Call) (es (list any)) (want i64)) -> i64 !ffi
+  (progn
+    (reset! x) (ffi-memset (call-ws x) 165 (WS-BYTES))
+    (must (fx= (invoke p (call-gemv x) (call-q4 x) (api-mode p) (patch (args x) es)) want)
+          (cat (label x) " status for " (str es) " expected " (str want)))
+    (times (i (fx/ (call-cl x) 4)) (must (fx= (read-bits (call-c x) i) (CANARY)) "refusal/empty wrote output"))
+    (times (i (WS-BYTES)) (must (fx= (ffi-read-u8 (call-ws x) i) 165) "refusal/empty wrote workspace"))
+    0))
+
+;; Run overlap checks with unmapped pointer values. Both end-wraps and sign-bit crossing are unsigned operations.
+(def- overlap! ((p Api) (want i64) (v (list int))) -> i64 !ffi
+  (must (fx= want (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (api-overlap p)
+                   (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v) (nth 7 v)))
+        (cat "declared range check " (str v))))
+
+;; Query a pair without touching its memory; preserve all 64 pointer bits through the FFI.
+(def- pair! ((p Api) (a int) (al i64) (b int) (bl i64) (want i64)) -> i64 !ffi
+  (must (fx= (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) (api-pair p) a al b bl) want) "pair overlap status"))
+
+;; Cover writable overlap, adjacency and empty ranges on both targets; x86-64 also checks its full unsigned word.
+(def- overlap-cases! ((p Api) (tbi bool)) -> i64 (!ffi !dyn !io)
+  (dolist (v '((0 0 0 0 0 0 0 0) (4096 32 4096 32 4128 32 4160 72))) (overlap! p 0 v))
+  (dolist (v '((4096 32 8192 32 4127 1 16384 72) (4096 32 8192 32 8223 1 16384 72)
+               (4096 32 8192 32 12288 32 12319 72) (4096 32 8192 32 12288 32 4127 72)
+               (4096 32 8192 32 12288 32 8223 72) (4096 -1 8192 32 12288 32 16384 72))) (overlap! p -1 v))
+  (pair! p 4096 32 4096 32 1) (pair! p 4096 32 4128 1 0) (pair! p 4096 0 4096 32 0)
+  (pair! p 4096 -1 8192 1 -1)
+  (if tbi 0
+    (progn
+      (dolist (v '((4096 32 8192 32 18446744073709551614 1 18446744073709551615 0)
+                   (9223372036854775807 2 4096 1 9223372036854775809 1 16384 72))) (overlap! p 0 v))
+      (dolist (v '((18446744073709551615 1 8192 32 12288 32 16384 72)
+                   (4096 32 18446744073709551584 33 12288 32 16384 72)
+                   (4096 32 8192 32 18446744073709551614 2 16384 72)
+                   (4096 32 8192 32 12288 32 18446744073709551544 72))) (overlap! p -1 v))
+      (pair! p 9223372036854775807 2 9223372036854775808 1 1)
+      (pair! p 18446744073709551615 0 4096 1 0)
+      (pair! p 18446744073709551615 1 4096 1 -1)
+      (pair! p 12970366926827032576 32 13042424520864960512 32 0)
+      (pair! p 12970366926827032576 32 4096 32 0)
+      (print "[PASS] x86-64 full-64-bit null, range and overlap checks")))
+  0)
+
+;; Add a top-byte tag with general integer arithmetic, not the runtime's narrower fixnum operations.
+(def- tagged ((addr int) (tag i64)) -> int (+ addr (* tag 72057594037927936)))
+
+;; AArch64 compares physical spans before any empty return, but retains tags on actual memory accesses.
+(def- tbi-cases! ((p Api) (g Mem)) -> i64 (!ffi !dyn !io)
+  (dolist (q4 (list t nil))
+    (dolist (gemv (list t nil))
+      (let* ((x (fixture g gemv q4 1 (if gemv 1 3) 5 37 t)) (a (call-a x)) (w (call-w x))
+             (c (call-c x)) (ws (call-ws x)) (empty (if gemv '(n 0) '(m 0))))
+        (dolist (other '(181 0))
+          (pair! p (tagged a 180) (call-al x) (tagged a other) (call-al x) 1)
+          (dolist (es (list (list 'a (tagged a 180) 'c (tagged a other))
+                           (list 'w (tagged w 180) 'c (tagged w other))
+                           (list 'ws (tagged ws 180) 'c (tagged ws other))
+                           (list 'a (tagged a 180) 'ws (tagged a other))
+                           (list 'w (tagged w 180) 'ws (tagged w other))))
+            (status! p x es -1) (status! p x (append empty es) -1)))
+        (dolist (field '(a w c ws))
+          (status! p x (list field (tagged 0 180)) -1)
+          (status! p x (append empty (list field (tagged 0 180))) -1))
+        (dolist (es (list (list 'a (tagged 72057594037927920 180) 'al 17)
+                         (list 'w (tagged 72057594037927920 180) 'wl 17)
+                         (list 'c (tagged 72057594037927920 180) 'cl 17)
+                         (list 'ws (tagged 72057594037927864 180) 'sl 73)))
+          (status! p x es -1) (status! p x (append empty es) -1) (status! p x (append '(k 0) es) -1))
+        (pair! p (tagged 72057594037927920 180) 16 4096 1 0)
+        (pair! p (tagged 72057594037927920 180) 17 4096 1 -1)
+        (let ((cache (alloc (fx* (call-cl x) 4))))
+          (reference! x cache t) (reset! x)
+          (must (fx= (invoke p gemv q4 (api-mode p)
+                            (patch (args x) (list 'a (tagged a 180) 'w (tagged w 181)
+                                                 'c (tagged c 182) 'ws (tagged ws 183)))) 0) "TBI tagged access status")
+          (compare! x cache) (c-free cache)))))
+  (print "[PASS] AArch64 TBI tag aliases, tagged null, 2^56 endpoint and tagged memory accesses")
+  0)
+
+;; Invalid full-length declarations must fail even when the true data ranges are nonoverlapping or empty.
+(def- refusals! ((p Api) (g Mem) (gemv bool) (q4 bool)) -> i64 (!ffi !dyn !exec)
+  (let* ((x (fixture g gemv q4 1 (if gemv 1 3) 5 37 t))
+         (empty (if gemv '(n 0) '(m 0))) (a (call-a x)) (w (call-w x)) (c (call-c x)) (ws (call-ws x)))
+    (dolist (es '((k -1) (n -1) (k 1073741825) (n 4611686018427387904) (k 9223372036854775807) (wide -1) (wide 4)
+                  (a 0) (w 0) (c 0) (ws 0) (al -1) (wl -1) (cl -1) (sl 71) (sl -1)))
+      (status! p x es -1) (status! p x (append empty es) -1))
+    (dolist (es (list (list 'al (fx- (call-al x) 1)) (list 'wl (fx- (call-wl x) 1)) (list 'cl (fx- (call-cl x) 1))
+                     (list 'c a) (list 'c w) (list 'c ws) (list 'ws (fx+ a (fx- (call-al x) 1)))
+                     (list 'ws (fx+ w (fx- (call-wl x) 1))) (list 'ws (fx+ c (fx- (call-cl x) 1)))
+                     (list 'a ws 'ws (fx+ ws 1024) 'al 1025) (list 'w ws 'ws (fx+ ws 1024) 'wl 1025)
+                     (list 'c ws 'ws (fx+ ws 1024) 'cl 1025) (list 'ws a 'c (fx+ a 1024) 'sl 1025)))
+      (status! p x es -1))
+    (dolist (es '((a 18446744073709551600 al 256) (w 18446744073709551600 wl 256)
+                  (c 18446744073709551600 cl 256) (ws 18446744073709551544 sl 73)))
+      (status! p x es -1) (status! p x (append empty es) -1) (status! p x (append '(k 0) es) -1))
+    (dolist (es (list (list 'a ws 'ws (fx+ ws 1024) 'al 1025) (list 'w ws 'ws (fx+ ws 1024) 'wl 1025)
+                     (list 'c ws 'ws (fx+ ws 1024) 'cl 1025) (list 'ws a 'c (fx+ a 1024) 'sl 1025)))
+      (status! p x (append '(m 0 n 0 k 0) es) -1))
+    (if gemv
+      (progn (status! p x '(wide 2) -1) (status! p x '(n 0 wide 3) -1))
+      (dolist (es '((m -1) (ldc -1) (ldc 4) (m 0 ldc 4) (m 1152921504606846976 k 0) (ldc 2305843009213693952 k 0)))
+        (status! p x es -1)))
+    (must (fx= (run p x 2) -1) "invalid explicit mode")
+    (status! p x empty 0)
+    (status! p x '(n 0) 0)
+    (status! p x '(m 0 n 0 k 0 al 0 wl 0 cl 0) 0)
+    (if (equal (native-target) "x86-64-linux")
+      (dolist (field '(a w c ws))
+        (status! p x (append '(m 0 n 0 k 0 al 0 wl 0 cl 0) (list field 12970366926827028480)) 0)) 0)
+    (if gemv
+      (status! p x '(n 0 k 1073741824 a 17179869184 al 4294967296 w 34359738368 wl 0 c 68719476736 cl 0 ws 4096) 0)
+      (status! p x '(m 0 n 1073741824 ldc 1073741824 k 0 al 0 wl 0 cl 0) 0))
+    ;; For k=0 the non-null input pointers can lie directly in inaccessible pages.
+    (checked! p (make-call gemv q4 (call-m x) (call-n x) 0 (fx+ a (REGION-BYTES)) 0 (fx+ w (REGION-BYTES)) 0 1 c (call-cl x)
+                           (call-ldc x) ws (WS-BYTES)) nil)))
+
+;; A and W may legally be the same stored Q8_0 matrix, not just adjacent fake ranges.
+(def- shared-input! ((p Api) (g Mem)) -> i64 !ffi
+  (let* ((x (fixture g nil nil 3 5 5 63 nil)) (a (call-a x)))
+    (checked! p (make-call nil nil 5 5 63 a (call-al x) a (call-al x) 3 (call-c x) (call-cl x)
+                           (call-ldc x) (call-ws x) (call-sl x)) nil)))
+
+;; Disable core capture before any negative control, including on systems with a piped core handler.
+(def- disable-dumps! () -> i64 !ffi
+  (let ((lim (alloc 16)))
+    (ffi-memset lim 0 16)
+    (must (fx= (c-setrlimit 4 lim) 0) "setrlimit(RLIMIT_CORE=0)")
+    (must (fx= (c-prctl 4 0 0 0 0) 0) "prctl(PR_SET_DUMPABLE, 0)")
+    (c-free lim)
+    0))
+
+;; A child is required to exit or report the actual signal in wait status, never just an exit code matching SIGFPE.
+(def- child! ((fn (fn () i64 !ffi)) (expected i64) (label str)) -> i64 (!ffi !dyn)
+  (let* ((wait-status (alloc 4)) (pid (c-fork)))
+    (must (not (fx= pid -1)) "fork failed")
+    (if (fx= pid 0)
+      (progn (c-exit (fn)) 0)
+      (progn
+        (must (fx= (c-waitpid pid wait-status 0) pid) "waitpid must return the forked PID")
+        (let ((got (ffi-read-u32 wait-status 0)))
+          (c-free wait-status)
+          (must (fx= got expected) (cat label " wait status " (str got) " expected " (str expected))))))))
+
+;; Arm Linux FE_INVALID | FE_OVERFLOW (9 on x86-64, 5 on AArch64) and check bits plus cleared exception flags.
+(def- fp-child! ((p Api) (x Call) (want i64) (signal i64) (name str)) -> i64 (!ffi !dyn !exec)
+  (let ((mask (if (equal (native-target) "aarch64-linux") 5 9)))
+    (child! (lambda () -> i64
+              (if (or (not (fx= (c-feclear 61) 0)) (fx< (c-feenable mask) 0)) 91
+                (let* ((status (run p x (api-mode p))) (flags (c-fetest mask)) (off (c-fedisable mask)))
+                  (if (and (fx= status 0) (fx= flags 0) (fx>= off 0) (fx= (read-bits (call-c x) 0) want)) 0 92))))
+            signal name)))
+
+;; A binary32 signaling NaN: 0x7F800001 (the quiet bit is clear and the payload is nonzero).
+(def- SNAN-F32 () -> i64 2139095041)
+
+;; Probes whether the host supports optional FP exception trapping without mutating parent FP state.
+(def- fp-traps-supported? () -> bool (!ffi !dyn !exec)
+  (let* ((mask (if (equal (native-target) "aarch64-linux") 5 9)) (wait-status (alloc 4)) (pid (c-fork)))
+    (must (not (fx= pid -1)) "fork failed")
+    (if (fx= pid 0)
+      (progn (c-exit (if (or (not (fx= (c-feclear 61) 0)) (fx< (c-feenable mask) 0)) 91 0)) nil)
+      (progn
+        (must (fx= (c-waitpid pid wait-status 0) pid) "waitpid must return the forked PID")
+        (let ((got (ffi-read-u32 wait-status 0)))
+          (c-free wait-status)
+          (fx= got 0))))))
+
+;; Native signal controls for both exception classes and both guard ends. VEX/Memcheck does not emulate unmasked
+;; SSE traps, and the intentional bad reads would be Memcheck errors.
+(def- live! ((p Api) (g Mem)) -> i64 (!ffi !dyn !io !fs-ro !exec)
+  (if (s/contains (read-file "/proc/self/maps") "vgpreload_memcheck")
+    (progn (print "[SKIP] live signal controls under Memcheck; both guard mappings are still exercised") 0)
+    (progn
+      (child! (lambda () -> i64 (ffi-read-u8 (fx- (mem-a g) 1) 0)) 11 "lower PROT_NONE guard")
+      (child! (lambda () -> i64 (ffi-read-u8 (fx+ (mem-a g) (REGION-BYTES)) 0)) 11 "upper PROT_NONE guard")
+      (if (not (fp-traps-supported?))
+        (progn (print "[SKIP] live FP trap controls: host does not support feenableexcept") 0)
+        (progn
+          (dolist (q4 (list t nil))
+        (let* ((v (fixture g t q4 1 1 1 33 nil)) (a (call-a v)) (w (call-w v)))
+          (uniform! w q4 1 2 (SNAN-F32) (if q4 153 1))
+          (ffi-memset a 0 (call-al v))
+          ;; f64 cancels exactly; a fast f32 dot would lose the first 2^-25 term and touch the sNaN.
+          (write-f! a 0 1.0) (write-f! a 4 0.0000000298023223876953125)
+          (write-f! a 8 -1.0) (write-f! a 16 -0.0000000298023223876953125)
+          (fp-child! p v 0 0 "GEMV zero block dots ignore a real signaling NaN scale")
+          (write-f! a 8 0.0)
+          (fp-child! p v 0 8 "GEMV active scale 0x7F800001 signals FE_INVALID")
+          (uniform! w q4 1 2 (one 1) (if q4 255 7))
+          (write-bits! a (SNAN-F32))
+          (fp-child! p v 0 8 "GEMV active input 0x7F800001 signals FE_INVALID")
+          ;; 2^127 * 7 * 2^-24 = 7 * 2^103, with the unscaled dot outside binary32 range.
+          (uniform! w q4 1 2 864026624 (if q4 255 7))
+          (ffi-memset a 0 (call-al v)) (write-bits! a 2130706432)
+          (fp-child! p v 1952448512 0 "GEMV finite answer despite a would-be f32 intermediate overflow")
+          (uniform! w q4 1 2 (one 1) (if q4 255 7))
+          (fp-child! p v 0 8 "GEMV unrepresentable final answer signals FE_OVERFLOW"))
+        (let* ((m (fixture g nil q4 3 1 1 33 nil)) (a (call-a m)) (w (call-w m)))
+          (uniform! a nil 1 2 (SNAN-F32) 0)
+          (uniform! w q4 1 2 (SNAN-F32) (if q4 153 1))
+          (fp-child! p m 0 0 "GEMM zero dot ignores signaling activation and weight scales")
+          (ffi-write-u8 a 4 1)
+          (fp-child! p m 0 8 "GEMM nonzero dot uses signaling scales")))
+      (print "[PASS] both guards signal SIGSEGV; live FE_INVALID and FE_OVERFLOW controls signal SIGFPE")
+      0)))))
+
+;; ---- Optional comparison at two sizes per format and operation ----
+
+;; Clock only the call. Both arms are reset and checked against the independent oracle on every repetition.
+(def- timed! ((p Api) (x Call) (cache i64) (mode i64)) -> i64 (!ffi !io)
+  (progn
+    (reset! x)
+    (let* ((start (sys-time-ns)) (rc (run p x mode)) (ns (fx- (sys-time-ns) start)))
+      (must (and (fx= rc 0) (fx> ns 0)) "benchmark call and clock")
+      (compare! x cache)
+      ns)))
+
+;; Alternate which mode runs first and keep each arm's best of seven. No speed assertion on an unpinned host.
+(def- best! ((p Api) (x Call) (cache i64) (left i64) (v i64) (sc i64)) -> (pair i64 i64) (!ffi !io)
+  (if (fx= left 0) (cons v sc)
+    (let* ((first (fxmod left 2)) (a (timed! p x cache first)) (b (timed! p x cache (fx- 1 first)))
+           (simd (if (fx= first 1) a b)) (scalar (if (fx= first 0) a b)))
+      (best! p x cache (fx- left 1) (if (fx< simd v) simd v) (if (fx< scalar sc) scalar sc)))))
+
+;; Report scalar time / SIMD time for identical memory layout, operands, flags and compiler tier.
+(def- bench! ((p Api) (g Mem) (gemv bool) (q4 bool) (m i64) (n i64) (k i64)) -> i64 (!ffi !io)
+  (let* ((x (fixture g gemv q4 0 m n k nil)) (cache (alloc (fx* (call-cl x) 4))))
+    (reference! x cache t)
+    (let* ((times (best! p x cache 7 1000000000000 1000000000000)) (v (car times)) (sc (cdr times))
+           (r (f64->int (f64+ (f64* 100.0 (f64/ (f64 sc) (f64 v))) 0.5))) (frac (fxmod r 100)))
+      (print (cat "[BENCH] " (label x) ": " (str (fx/ r 100)) "." (if (fx< frac 10) "0" "") (str frac)
+                  "x (SIMD " (str v) " ns, scalar " (str sc) " ns)")))
+    (c-free cache)
+    0))
+
+;; ---- Build and mutation gates ----
+
+;; One source of truth for the kernel and each isolated mutant.
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_vnni_q4.als")
+
+;; Fail on an unsuccessful tool rather than counting it as a numerical kill.
+(def- step! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must (fx= (at r 0) 0) (cat (str argv) " failed: " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Select the native Linux target once per build, with no runtime ISA probes in the leaf.
+(def- native-target () -> str !exec
+  (if (equal (s/rstrip-nl (step! (list "uname" "-m"))) "aarch64") "aarch64-linux" "x86-64-linux"))
+
+;; Verify and link only Alien-S code. The host test uses FFI but emits no generated oracle or shim.
+(def- link! ((alien str) (src str) (dir str) (stem str)) -> str !exec
+  (let* ((o (cat dir "/" stem ".o")) (mir (cat dir "/" stem ".mir")) (so (cat dir "/" stem ".so")) (target (native-target))
+         (forms (cat "v128-vnni-q4-kernels," (if (equal target "aarch64-linux") "v128-vnni-q4-a64" "v128-vnni-q4-x64"))))
+    (step! (list alien "--file" src "--target" target "--quoted-def" forms "-Os" "--allow-fp-simd" "--verify-ir" "--emit-mir" mir "--out-obj" o))
+    (step! (list "build/alien-ir-verify" "--target" target "--allow-fp-simd" "--strict-unpriv" "--air-file" mir "--obj-file" o))
+    (must (equal (step! (list "nm" "-u" o)) "") "kernel object has undefined symbols")
+    (step! (list "ld" "-shared" "-z" "defs" "-o" so o))
+    so))
+
+;; Scoped textual edit in a single leaf, exercised in the indicated mode.
+(struct Fault (name str) (leaf str) (old str) (new str) (scalar bool))
+
+;; Deliberate numerical defects cover nibble order, signed and scaled dots, SIMD lane and fallback paths.
+(def- faults () -> (list Fault)
+  (list
+    (make-fault "half sign" "half_bits" "(bit-and bits 0x8000)" "(bit-and bits 0)" nil)
+    (make-fault "half subnormal" "half_bits" "(set! e 1)" "(set! e 2)" nil)
+    (make-fault "Q4 nibble bias" "dot_int_full" "(bias v128 (v128-splat-u8 8))" "(bias v128 (v128-splat-u8 7))" nil)
+    (make-fault "Q8 SIMD high segment" "dot_int_full" "(load-v128 a 16) hi" "(load-v128 a 0) hi" nil)
+    (make-fault "GEMM tail" "dot_int_scalar" "(< i keep)" "(< i (- keep 1))" nil)
+    (make-fault "scalar Q8 sign" "weight_at" "(bit-xor (load-u8 p i) 128)" "(load-u8 p i)" t)
+    (make-fault "GEMM scale order source" "gemm_cell" "(call-leaf scale_bits wp ww)" "(call-leaf scale_bits ap aw)" nil)
+    (make-fault "GEMV SIMD lane" "dot_vec_full" "(v128-extract-f32 sum 3)" "(v128-extract-f32 sum 2)" nil)
+    (make-fault "GEMV scalar precision" "dot_vec_exact" "(f32->f64 (load-f32 x (+ p i)))" "(f32->f64 (f32* 0.5 (load-f32 x (+ p i))))" t)
+    (make-fault "GEMV block scale" "gemv_row" "(f64* dot (f32->f64 (bits->f32 s)))" "(f64* dot 1.0)" nil)))
+
+;; Exactly one matched edit, contained entirely in the named function.
+(def- plant ((src str) (f Fault)) -> str
+  (let* ((name (fault-leaf f)) (lo (string-find src (cat "\n(def- " name " (") 0))
+         (end (if (fx< lo 0) -1 (string-find src "\n(def" (fx+ lo 1)))) (hi (if (fx< end 0) (length src) end))
+         (old (fault-old f)) (pos (if (fx< lo 0) -1 (string-find src old lo)))
+         (dup (if (fx< pos 0) -1 (string-find src old (fx+ pos 1)))))
+    (must (and (fx>= lo 0) (fx>= pos lo) (fx<= (fx+ pos (length old)) hi) (or (fx< dup 0) (fx>= dup hi)))
+          (cat "nonunique mutation inside " name ": " old))
+    (cat (sub src 0 pos) (fault-new f) (sub src (fx+ pos (length old)) (length src)))))
+
+;; Compare actual instructions, not file names or ELF metadata.
+(def- code! ((so str)) -> str !exec
+  (let ((f (cat so ".text"))) (step! (list "objcopy" "-O" "binary" "--only-section=.text" so f)) f))
+
+;; A fresh process loads only the requested library, and never recurses into the driver or benchmarks.
+(def- rerun ((exe str) (so str) (scalar bool)) -> (vec any) !exec
+  (sh/exec-cmd (list "env" (cat "ALIEN_V128_VNNI_Q4_SO=" so) "ALIEN_V128_VNNI_Q4_FAULTS=0" "ALIEN_V128_VNNI_Q4_BENCH=0"
+                    (if scalar "ALIEN_NO_SIMD=1" "ALIEN_NO_SIMD=0") exe) ""))
+
+;; Every mutant must compile, be unique in machine code, and fail the same independent numerical oracle.
+(def- mutants! ((alien str) (dir str) (exe str) (src str) (known (list str)) (xs (list Fault)) (i i64)) -> i64 (!fs !exec !io)
+  (if (null xs) i
+    (let* ((f (car xs)) (stem (cat "fault-" (str i))) (file (cat dir "/" stem ".als")))
+      (write-file file (plant src f))
+      (let* ((so (link! alien file dir stem)) (text (code! so)))
+        (dolist (prev known)
+          (must (fx= (at (sh/exec-cmd (list "cmp" "-s" text prev) "") 0) 1) (cat "not byte distinct: " (fault-name f))))
+        (let* ((run (rerun exe so (fault-scalar f))) (output (cat (at run 1) (at run 2))))
+          (must (and (fx= (at run 0) 1) (s/contains output "v128 VNNI: numerical mismatch:"))
+                (cat "not caught by the numerical oracle: " (fault-name f) "\n" output)))
+        (print (cat "[CAUGHT] " (fault-name f)))
+        (mutants! alien dir exe src (cons text known) (cdr xs) (fx+ i 1))))))
+
+;; The comment-only control must preserve bytes and pass the exact same executable as the mutants.
+(def- mutations! ((alien str) (dir str) (clean str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((exe (cat dir "/suite")) (src (read-file (source))) (noop (cat dir "/noop.als")) (base (code! clean)) (xs (faults)))
+    (step! (list alien "--lib-dir" "lib" "--file" "tests/ml/rt_aln/simd/test_simd_v128_vnni_q4.aln"
+                 "-Os" "--link-exe" exe "--link-lib" "dl" "--link-lib" "m"))
+    (write-file noop (cat src "\n;; Comment-only mutation control.\n"))
+    (let* ((so (link! alien noop dir "noop")) (run (rerun exe so nil)))
+      (step! (list "cmp" "-s" (code! so) base))
+      (must (and (fx= (at run 0) 0) (s/contains (at run 1) "SIMD_V128_VNNI_Q4_ALL_PASSED")) (cat "no-op must survive: " (at run 2))))
+    (let ((n (mutants! alien dir exe src (list base) xs 0)))
+      (must (fx= n (length xs)) "fault count")
+      (print (cat "[PASS] " (str n) "/" (str (length xs)) " byte-distinct numerical faults caught; no-op survives")))
+    0))
+
+;; Load the chosen library and exercise it with the environment policy owned by the caller.
+(def- suite! ((so str)) -> i64 (!ffi !dyn !fs-ro !io !exec)
+  (let* ((h (c-dlopen so 2))
+         (disabled (equal (sh/getenv-or "ALIEN_NO_SIMD" "0") "1"))
+         (tbi (equal (native-target) "aarch64-linux")))
+    (must (not (= h 0)) (cat "dlopen failed: " so))
+    (disable-dumps!)
+    (let ((p (load-api h disabled))
+          (g (make-mem (region) (region) (region) (region))))
+      (print
+        (cond
+          (disabled "[MODE] caller-selected scalar")
+          (tbi "[MODE] default NEON")
+          (t "[MODE] default SSE2")))
+      (if tbi (must (fx= (c-prctl 55 1 0 0 0) 0) "enable Linux tagged-address ABI") 0)
+      (decode! p g)
+      (shapes! p g)
+      (special! p g)
+      (range! p g)
+      (print "[PASS] scalar oracle, odd shapes, both guard ends, four-lane special values and extreme scales")
+      (overlap-cases! p tbi)
+      (if tbi (tbi-cases! p g) 0)
+      (shared-input! p g)
+      (dolist (q4 (list t nil)) (refusals! p g t q4) (refusals! p g nil q4))
+      (print "[PASS] full declared-range validation before empty returns")
+      (live! p g)
+      (if (and (not disabled) (equal (sh/getenv-or "ALIEN_V128_VNNI_Q4_BENCH" "0") "1"))
+        (progn
+          (print "[BENCH] unpinned, one thread, best of seven alternating calls; scalar/SIMD")
+          (dolist (q4 (list t nil))
+            (bench! p g t q4 1 9 65) (bench! p g t q4 1 513 1025)
+            (bench! p g nil q4 5 9 65) (bench! p g nil q4 20 45 513))) 0)
+      (unmap! (mem-a g))
+      (unmap! (mem-w g))
+      (unmap! (mem-c g))
+      (unmap! (mem-ws g)))
+    (must (fx= (c-dlclose h) 0) "dlclose")
+    (print "SIMD_V128_VNNI_Q4_ALL_PASSED")
+    0))
+
+;; Standalone test runner, or library-only mode for the clean/mutant children and external tooling.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !exec !try)
+  (let ((so (sh/getenv "ALIEN_V128_VNNI_Q4_SO")) (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
+    (cond
+      ((let ((host (s/rstrip-nl (step! (list "uname" "-sm")))))
+         (not (or (equal host "Linux x86_64") (equal host "Linux aarch64"))))
+       (print "[SKIP-SUITE] v128 VNNI native harness requires Linux x86-64 or AArch64") 0)
+      (so (suite! so))
+      (t
+       (sh/with-temp-dir "v128vnni"
+         (lambda ((dir str)) -> i64
+           (let ((clean (link! alien (source) dir "clean")))
+             (suite! clean)
+             (if (equal (sh/getenv-or "ALIEN_V128_VNNI_Q4_FAULTS" "0") "1") (mutations! alien dir clean) 0))))))))
