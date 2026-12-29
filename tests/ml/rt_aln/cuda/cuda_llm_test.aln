@@ -844,6 +844,32 @@
       (closed "launch"
               (bad-l (start (w-fail w 'cuLaunchKernel 1 9)) "SAMPLE_ARGMAX 3 4 1 10" "ERR_CUDA"
                      "SAMPLE_ARGMAX launch failed: 9")))))
+;; Exact valid/invalid edges of singly-enforced sampling limits: B 1..65535, V >= 1,
+;; history H >= 0 and SwiGLU M >= 1. Each side pins its guard so a one-step
+;; looser or stricter limit fails loudly. For top_k with outputs, two lines enforce 1..128, so
+;; row 128 catches a stricter limit in either one; a looser one shows only when both move.
+(def- t-sampling-bounds ((sigs map)) -> bool
+  (let* ((w (smp-world sigs)) (inv "ERR_INVALID_ARG")
+         (dims "need 1 <= B <= 65535 and 1 <= V <= 2^31 - 2^23")
+         (hist "history must be a CUDA i32 slot with numel >= B*H")
+         (swm "SWIGLU_SPLIT: gate_up [M,2H], out/dout same CUDA f32|bf16 dtype, layout 0|1")
+         (wbig (w-ten w 20 2 70000))
+         (c0 (start w))
+         (w2 (w-tens (world0 sigs) '((3 8 4096) (4 8 2048) (5 0 800) (6 0 400))))
+         (d0 (start w2)))
+    (progn
+      (same "B 65535 accepted" (car (rq (quiet (start wbig)) "SAMPLE_ARGMAX 3 20 65535 1")) (cons 'ok ""))
+      (bad-l (start wbig) "SAMPLE_ARGMAX 3 20 65536 1" inv dims)
+      (same "V 1 accepted" (car (rq (quiet c0) "SAMPLE_ARGMAX 3 4 1 1")) (cons 'ok ""))
+      (bad-l c0 "SAMPLE_ARGMAX 3 4 1 0" inv dims)
+      (same "H 0 accepted" (car (rq (quiet c0) "SAMPLE_REP_PENALTY 3 9 2 10000 0 1.2 0 0.5")) (cons 'ok ""))
+      (bad-l c0 "SAMPLE_REP_PENALTY 3 9 2 10000 -1 1.2 0 0.5" inv hist)
+      (same "swiglu M 1 accepted" (car (rq (quiet d0) "SWIGLU_SPLIT_FWD 5 6 1 399 1")) (cons 'ok ""))
+      (bad-l d0 "SWIGLU_SPLIT_FWD 5 6 0 399 1" inv swm)
+      (same "top_k 128 with outputs accepted" (car (rq (quiet c0) "SAMPLE_TOPK_TOPP 3 4 5 1 1000 128 1 1 1 1 7 8")) (cons 'ok ""))
+      (bad-l c0 "SAMPLE_TOPK_TOPP 3 4 5 1 1000 129 1 1 1 1 7 8" inv
+             "probs/ids outputs need 1 <= top_k <= 128 or top-p-only sampling")
+      (closed "sampling bounds" (cdr (rq (start wbig) "SAMPLE_ARGMAX 3 20 65535 1"))))))
 ;; Workspaces under CUDA Graph capture: growth is refused, use is recorded, and a pinned buffer outlives the graph only.
 (def- t-sampling-graphs ((sigs map)) -> bool
   (let* ((c1 (cdr (rq (start (smp-world sigs)) "SAMPLE_ARGMAX 3 4 1 10")))
@@ -2692,6 +2718,7 @@
     (t-numbers)
     (t-long-numbers)
     (t-sampling-errors sigs)
+    (t-sampling-bounds sigs)
     (t-argmax-overlap sigs)
     (t-sampling-graphs sigs)
     (t-null-handles sigs)

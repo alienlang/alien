@@ -215,6 +215,8 @@
   (feat! m rs "cross-2" "HASHED_CROSS" '("13" "251" "r:0" "r:3"))
   (feat! m rs "cross-3" "HASHED_CROSS" '("13" "251" "r:0" "r:3" "r:0"))
   (feat! m rs "bad-seed-before-bucket" "HASH_BUCKET" '("murmur128" "4294967296" "0" "r:0"))
+  (check! m "seed-u32-max" (r/succeeded? (f/feature-exec m t rs "HASH_BUCKET" '("murmur32" "4294967295" "155" "r:0"))) t)
+  (check! m "seed-u32-over" (diagnostic (f/feature-exec m t rs "HASH_BUCKET" '("murmur32" "4294967296" "155" "r:0"))) "ERR_PARSE:invalid hash arguments or seed")
   (feat! m rs "bad-bucket-before-handle" "HASH_BUCKET" '("murmur32" "1" "18446744073709551615" "h:2"))
   (feat! m rs "bad-reg" "HASH_IDS" '("xxh64" "0" "r:7"))
   (feat! m rs "bad-handle" "HASH_IDS" '("xxh64" "0" "h:2")))
@@ -238,6 +240,11 @@
     (check! m "dense-overflow-rollback" (reverse (ask m 'field 'tape)) (list (list 'host-alloc h 0 6 nil) (list 'host-free h))))
   (feat! m rs "dense-config-first" "DENSE_TRANSFORM" '("r:13" "r:4" "h:2")))
 
+;; Lower-case hex of n bytes that count up modulo 251, so a dropped or moved block changes the text.
+(def- hex-ramp ((i i64) (n i64) (out !strbuf)) -> str
+  (if (= i n) (hex-loop (strbuf-to-str out) 0 (strbuf-new (* n 2)))
+    (hex-ramp (+ i 1) n (strbuf-push-byte! out (mod i 251)))))
+
 ;; Checked host input staging and byte-for-byte legacy results.
 (def- cpu-cases! ((m Mock)) -> any (!actors !net)
   (ask m 'reset (cpu-inputs))
@@ -250,6 +257,13 @@
       (check! m "load-byte-rollback" (reverse (ask m 'field 'tape)) (list (list 'host-alloc h 9 1 nil) (list 'host-free h))))
     (feat! m base "load-len" "LOAD_FEATURE" '("i64" "1" "00"))
     (feat! m base "load-too-large" "LOAD_FEATURE" '("i64" "513" "00"))
+    (let* ((hex (hex-ramp 0 4096 (strbuf-new 4096)))
+           (full (f/feature-exec m t base "LOAD_FEATURE" (list "i64" "512" hex))))
+      (check! m "load-4096-accepted" (r/succeeded? full) t)
+      (check! m "load-4096-bytes" (hex-buffer (r/rec-host-read m (ask m 'slot (r/value full))) 0 (strbuf-new 8192)) hex)
+      (check! m "load-4097-refused"
+        (diagnostic (f/feature-exec m t base "LOAD_FEATURE" (list "u8" "4097" (hex-ramp 0 4097 (strbuf-new 4097)))))
+        "ERR_PARSE:invalid batch feature payload header"))
     (cpu-result! m "load-no-batch" (f/feature-exec m nil (vec) "LOAD_FEATURE" '("u8" "0")))
     (cpu-hashes! m base)
     (let* ((h (feat! m base "vocab-build" "VOCAB_BUILD" '("r:0" "r:3" "3")))

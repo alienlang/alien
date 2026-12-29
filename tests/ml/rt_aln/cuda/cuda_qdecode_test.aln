@@ -755,10 +755,23 @@
     (check! c "job pack" (d/job-name (d/Pack (d/make-packjob 0 0 0 0 0 0 0 0 0 nil))) "rt_qd_pack_worker")
     (check! c "job quantize" (d/job-name (d/Quantize (d/make-quantizejob 0 0 0 0 0 0))) "rt_qd_quantize_worker")))
 
+;; Valid and refused edges of the path bytes, the slot size limit and the source row order.
+(def- bounds! ((c Ctx)) -> nil (!actors !net)
+  (let ()
+    (check! c "path space accepted" (p/valid-path? "a b") t)
+    (check! c "path byte 31 refused" (p/valid-path? (bytes-byte 31)) nil)
+    (check! c "path byte 32 accepted" (p/valid-path? (bytes-byte 32)) t)
+    (check! c "path byte 126 accepted" (p/valid-path? (bytes-byte 126)) t)
+    (check! c "path del refused" (p/valid-path? (bytes-byte 127)) nil)
+    (check! c "path empty refused" (p/valid-path? "") nil)
+    (check! c "slot byte limit" (p/slot-byte-limit) 68719476736)
+    (check! c "source row identity" (list (p/source-row 0 40 0) (p/source-row 17 40 0)) '(0 17))
+    (check! c "source row permuted" (list (p/source-row 0 8 2) (p/source-row 1 8 2) (p/source-row 2 8 2) (p/source-row 3 8 2)) '(0 2 1 3))))
+
 ;; Runs every check and prints how many passed.
 (def xa-cli-main () -> i64 (!io !actors !net !try)
   (let* ((c (make-ctx (k/new-mock) (spawn tally-loop (list 0)))) (fb (noise 1048576 41)))
-    (oracle! c) (pures! c) (contexts! c) (ranges! c (g/range-goldens)) (packs! c) (quantizes! c) (gemms! c) (gathers! c) (files! c fb) (pack-files! c fb) (pack-file-bads! c)
+    (oracle! c) (pures! c) (bounds! c) (contexts! c) (ranges! c (g/range-goldens)) (packs! c) (quantizes! c) (gemms! c) (gathers! c) (files! c fb) (pack-files! c fb) (pack-file-bads! c)
     (scratches! c) (tiers! c (g/tier-goldens)) (guards! c) (first-product! c) (edges! c fb)
     (send (ctx-tally c) (self))
     (let ((n (recv)))
