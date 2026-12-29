@@ -222,7 +222,14 @@
       (list "254 tokens" (okbatch (cat "PING" (s/repeat " x" 253))) '(t "" "" 1 1))
       (list "255 tokens" (okbatch (cat "PING" (s/repeat " x" 254)))
             '(nil "ERR_PARSE" "EXT_MULTI op 0: too many tokens (max 254)" 0 0))
-      (list "ffi 4097th op refused" (okffi over) '(-1 0 "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)"))) 0)))
+      (list "ffi 4097th op refused" (okffi over) '(-1 0 "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)"))
+      ;; Refusing DEL is this module's own rule: in an argument C refuses only NUL, CR and LF. A verb that starts outside
+      ;; A to Z is malformed in C too.
+      (list "tilde argument runs" (okbatch "PING ~") '(t "" "" 1 1))
+      (list "DEL argument refused" (batch (cat "PING " (bytes-byte 127)))
+            '("ERR_PARSE" "control byte not allowed in EXT_MULTI" 0))
+      (list "Z is a verb" (batch "Z") '("ERR_PARSE" "EXT_MULTI op 0 (Z): not an extension verb" 1))
+      (list "the byte after Z isn't" (batch "[") '("ERR_PARSE" "EXT_MULTI op 0 ([): malformed or overlong verb" 0))) 0)))
 
 ;; CPU slots are owned by the landed runtime; blobs and module-local state belong to the fixture actor.
 (def- slot ((st rt/RtState) (h i64)) -> any !ffi
@@ -516,7 +523,11 @@
                 (list "refused counts allocate nothing" (fx- na1 na) 0)
                 (list "65536-byte text frame bytes" (dl st (int h)) data)
                 (list "65537-byte text frame" over '("ERR_INVALID_ARG" "bulk text frame exceeds 64 KiB"))
-                (list "refused text allocates nothing" (fx- na3 na2) 0)) 1)))
+                (list "refused text allocates nothing" (fx- na3 na2) 0)
+                (list "eight-byte upload looks for its blob" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI" '("8")))
+                      '("ERR_IO" "missing, truncated or invalid bulk upload blob"))
+                (list "seven-byte upload isn't a frame" (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI" '("7")))
+                      '("ERR_PARSE" "invalid bulk upload size or ticket"))) 1)))
       (core-call p 'close nil)
       n)))
 
@@ -766,17 +777,75 @@
                                (list "poisoned plan can release" (plan/plan-release! x live) 0)) pn)))
           (cons (fx+ g4 (same "no relaunch after poison; release destroys both handles" (rd p 0) 123456)) p2))))))
 
-;; A plan may name a 64 GiB buffer, because registration records its shape without touching it. One
-;; byte more is too large, and the accepted plan still releases cleanly.
+;; n copies of one plan buffer.
+(def- plan-bufs ((b plan/PlanBuf) (n i64) (acc (list plan/PlanBuf))) -> (list plan/PlanBuf)
+  (if (fx= n 0) acc (plan-bufs b (fx- n 1) (cons b acc))))
+
+;; n copies of one launch.
+(def- plan-ops ((o plan/PlanOp) (n i64) (acc (list plan/PlanOp))) -> (list plan/PlanOp)
+  (if (fx= n 0) acc (plan-ops o (fx- n 1) (cons o acc))))
+
+;; n copies of one kernel parameter.
+(def- plan-args ((a plan/PlanArg) (n i64) (acc (list plan/PlanArg))) -> (list plan/PlanArg)
+  (if (fx= n 0) acc (plan-args a (fx- n 1) (cons a acc))))
+
+;; Registration ceilings, each at the last value accepted by its limit check and the first value refused.
+;; A plan may name a 64 GiB buffer because registration records its shape without touching it. The parameter
+;; rows cannot register because the fixture kernel has two pointer parameters, so a launch the limits accept
+;; stops later as a layout mismatch while the next value up is malformed here. The grid-dimension ceiling
+;; (2147483647), parameter-count cap (1024), and parameter-byte cap (32768) are this module's own; C's plan
+;; parser accepts launch dimensions through 4294967295 and C registers at most 48 parameters per launch.
+;; Every accepted plan release and closing the extra context are asserted below.
 (def- plan-limits ((x plan/PlanCtx) (p i64)) -> i64 !ffi
-  (let* ((op (list (plan/make-planop p 1 1 1 1 1 1 0 (list (plan/PaIn 0 0) (plan/PaOut 0 0)))))
-         (id (plan/plan-register! x (list (plan/make-planbuf 9 68719476736)) (list (plan/make-planbuf 3 1)) op)))
+  (let* ((buf (plan/make-planbuf 3 1))
+         (op (plan/make-planop p 1 1 1 1 1 1 0 (list (plan/PaIn 0 0) (plan/PaOut 0 0))))
+         (id (plan/plan-register! x (list (plan/make-planbuf 9 68719476736)) (list buf) (list op)))
+         (wide (plan/plan-register! x (plan-bufs buf 4096 nil) (list buf) (list op)))
+         (long (plan/plan-register! x (list buf) (list buf) (plan-ops op 16384 nil)))
+         (grid (plan/plan-register! x (list buf) (list buf)
+                 (list (plan/make-planop p 2147483647 1 1 1 1 1 0 (list (plan/PaIn 0 0) (plan/PaOut 0 0))))))
+         (far (plan/plan-ctx-open-with driver 2147483647)))
     (same "64 GiB plan buffer registers" (> id 0) t)
-    (rows (list
-      (list "64 GiB and one byte plan buffer"
-            (plan-result x (plan/plan-register! x (list (plan/make-planbuf 9 68719476737)) (list (plan/make-planbuf 3 1)) op))
-            '(-1 too-large . 0))
-      (list "largest buffer plan releases" (plan/plan-release! x id) 0)) 1)))
+    (let ((n (rows (list
+               (list "64 GiB and one byte plan buffer"
+                     (plan-result x (plan/plan-register! x (list (plan/make-planbuf 9 68719476737)) (list buf) (list op)))
+                     '(-1 too-large . 0))
+               (list "largest buffer plan releases" (plan/plan-release! x id) 0)
+               (list "4096 inputs register" (> wide 0) t)
+               (list "4097 inputs refused" (plan-result x (plan/plan-register! x (plan-bufs buf 4097 nil) (list buf) (list op)))
+                     '(-1 io-count . -1))
+               (list "16384 launches register" (> long 0) t)
+               (list "16385 launches refused" (plan-result x (plan/plan-register! x (list buf) (list buf) (plan-ops op 16385 nil)))
+                     '(-1 bad-op . -1))
+               (list "1024 parameters reach the layout check"
+                     (plan-result x (plan/plan-register! x (list buf) (list buf)
+                                      (list (plan/make-planop p 1 1 1 1 1 1 0 (plan-args (plan/PaBytes "x") 1024 nil)))))
+                     '(-1 param-layout . 0))
+               (list "1025 parameters are malformed"
+                     (plan-result x (plan/plan-register! x (list buf) (list buf)
+                                      (list (plan/make-planop p 1 1 1 1 1 1 0 (plan-args (plan/PaBytes "x") 1025 nil)))))
+                     '(-1 bad-op . 0))
+               (list "32768 parameter bytes reach the layout check"
+                     (plan-result x (plan/plan-register! x (list buf) (list buf)
+                                      (list (plan/make-planop p 1 1 1 1 1 1 0 (list (plan/PaBytes (s/repeat "x" 32768)))))))
+                     '(-1 param-layout . 0))
+               (list "32769 parameter bytes are malformed"
+                     (plan-result x (plan/plan-register! x (list buf) (list buf)
+                                      (list (plan/make-planop p 1 1 1 1 1 1 0 (list (plan/PaBytes (s/repeat "x" 32769)))))))
+                     '(-1 bad-op . 0))
+               (list "largest grid dimension registers" (> grid 0) t)
+               (list "grid dimension past i32 refused"
+                     (plan-result x (plan/plan-register! x (list buf) (list buf)
+                                      (list (plan/make-planop p 2147483648 1 1 1 1 1 0 (list (plan/PaIn 0 0) (plan/PaOut 0 0))))))
+                     '(-1 bad-op . 0))
+               (list "largest device ordinal opens" (plan/planctx-p far) t)
+               (list "device ordinal past i32 refused" (plan/plan-ctx-open-with driver 2147483648)
+                     "device ordinal is out of range")) 1)))
+      (rows (list
+              (list "extra context closes" (if (plan/planctx-p far) (plan/plan-ctx-close! far) -1) 0)
+              (list "4096-input plan releases" (plan/plan-release! x wide) 0)
+              (list "16384-launch plan releases" (plan/plan-release! x long) 0)
+              (list "largest-grid plan releases" (plan/plan-release! x grid) 0)) n))))
 
 ;; Runs both lifecycle groups over one caller-owned context and releases all foreign memory.
 (def- plans-and-graphs () -> (pair i64 i64) !ffi

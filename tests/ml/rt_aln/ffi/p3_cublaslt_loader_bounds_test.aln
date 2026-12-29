@@ -3,8 +3,8 @@
 ;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
 ;;;     --file tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln --link-exe BIN --link-lib dl --link-lib pthread \
 ;;;     --link-lib m && BIN
-;;; Each check puts a value on a limit and the next value past it through the same public wrapper, which is the part
-;;; the fixture suites in tests/ml/rt_aln/p1_ffi_cublaslt_test.aln and p1_ffi_dl_test.aln leave open. A null API proves
+;;; Each boundary check exercises adjacent values through the same public wrapper; most extend the fixture suites,
+;;; while the zero-byte allocation pair repeats existing p1_ffi_dl_test.aln coverage. A null API proves
 ;;; that an accepted value reached dispatch, because it answers ERR_NO_SYMBOL there and ERR_INVALID_ARG before it.
 ;;; Where a wrapper looks for its function first, Alien callbacks stand in for the vendor exports. No GPU is needed.
 
@@ -84,7 +84,13 @@
               (invalid? (lt/cublaslt-pref-set-u32! api pref 3 4294967296))))
        (check "u64 preference takes a zero budget and refuses -1"
          (and (dispatched? (lt/cublaslt-pref-set-u64! api pref 1 0))
-              (invalid? (lt/cublaslt-pref-set-u64! api pref 1 -1)))))))
+              (invalid? (lt/cublaslt-pref-set-u64! api pref 1 -1))))
+       (check "i32 attribute takes the smallest i32 and refuses one less"
+         (and (dispatched? (lt/cublaslt-matmul-desc-set-i32! api desc 3 -2147483648))
+              (invalid? (lt/cublaslt-matmul-desc-set-i32! api desc 3 -2147483649))))
+       (check "u32 preference takes a zero mask and refuses -1"
+         (and (dispatched? (lt/cublaslt-pref-set-u32! api pref 3 0))
+              (invalid? (lt/cublaslt-pref-set-u32! api pref 3 -1)))))))
 
 ;; ---- The typed GEMM convenience path ----
 
@@ -92,6 +98,14 @@
 ;; unless the caller says otherwise, so its stored rows are k, and C has m rows.
 (def- gemm ((m i64) (trans-a i64) (lda i64) (ldc i64) (beta f64) (c int)) -> (pair sym any) !ffi
   (lt/cublaslt-gemm-f32! (lt/cublaslt-null-api) 501 m 5 7 trans-a 0 1.25 101 lda 201 10 beta c ldc 401 12 4096 512 601))
+
+;; One f32 GEMM that varies only n, with every leading dimension already tight enough for m of 3 and k of 7.
+(def- gemm-n ((n i64)) -> (pair sym any) !ffi
+  (lt/cublaslt-gemm-f32! (lt/cublaslt-null-api) 501 3 n 7 1 0 1.25 101 7 201 7 -0.5 301 3 401 3 4096 512 601))
+
+;; The same GEMM with no workspace pointer, varying only the budget that goes with it.
+(def- gemm-ws ((bytes i64)) -> (pair sym any) !ffi
+  (lt/cublaslt-gemm-f32! (lt/cublaslt-null-api) 501 3 5 7 1 0 1.25 101 9 201 10 -0.5 301 11 401 12 0 bytes 601))
 
 ;; Geometry that is exactly tight enough, and the first value that isn't.
 (def- check-gemm () -> i64 (!ffi !io)
@@ -105,7 +119,11 @@
        (and (dispatched? (gemm 3 1 9 11 -0.5 301))
             (invalid? (gemm 3 (lt/CUBLAS_OP_C) 9 11 -0.5 301))))
      (check "a null C needs a zero beta"
-       (and (dispatched? (gemm 3 1 9 11 0.0 0)) (invalid? (gemm 3 1 9 11 -0.5 0))))))
+       (and (dispatched? (gemm 3 1 9 11 0.0 0)) (invalid? (gemm 3 1 9 11 -0.5 0))))
+     (check "n of one works and n of zero doesn't"
+       (and (dispatched? (gemm-n 1)) (invalid? (gemm-n 0))))
+     (check "a GEMM takes no workspace at all and refuses a negative budget"
+       (and (dispatched? (gemm-ws 0)) (invalid? (gemm-ws -1))))))
 
 ;; ---- Raw wrappers behind vendor stand-ins ----
 
@@ -128,13 +146,28 @@
                  (and (equal (lt/cublaslt-matmul api 501 701 101 102 103 104 105 106 107 108 109 110 0 4096
                                18446744073709551615 0) '(ok))
                       (invalid? (lt/cublaslt-matmul api 501 701 101 102 103 104 105 106 107 108 109 110 0 4096
-                                  18446744073709551616 0)))))))
+                                  18446744073709551616 0))))
+               ;; Handle 998 reports no candidates, so the accepted side doesn't depend on the output bytes.
+               (check "heuristic capacity of one works and capacity of zero doesn't"
+                 (and (equal (lt/cublaslt-algo-get-heuristic api 998 701 901 902 903 904 801 1 buf 96) '(ok . 0))
+                      (invalid? (lt/cublaslt-algo-get-heuristic api 998 701 901 902 903 904 801 0 buf 96))))
+               (check "a layout of zero columns works and a negative column count doesn't"
+                 (and (equal (lt/cublaslt-layout-create api 0 5 0 5) '(ok . 901))
+                      (invalid? (lt/cublaslt-layout-create api 0 5 -1 5))))
+               (check "matmul takes no workspace at all and refuses a negative size"
+                 (and (equal (lt/cublaslt-matmul api 501 701 101 102 103 104 105 106 107 108 109 110 0 0 0 0) '(ok))
+                      (invalid? (lt/cublaslt-matmul api 501 701 101 102 103 104 105 106 107 108 109 110 0 0 -1 0)))))))
     (dl/c-free buf)
     n))
 
 ;; ---- The dynamic loader ----
 
-;; Loader flags at both ends of a nonnegative C int, and the top of an int32_t cell. A missing library
+;; True when a zero-sized allocation is a real block the caller can free, which is what C doesn't promise.
+(def- freeable? ((p i64)) -> bool !ffi
+  (let ((ok (not (fx= p 0)))) (dl/c-free p) ok))
+
+;; Loader flags at both ends of a nonnegative C int, the shortest library name, zero-sized allocations whose
+;; other dimension would otherwise hide a negative one, and the top of an int32_t cell. A missing library
 ;; separates the two answers, because accepted flags reach dlopen and refused ones never do.
 (def- check-loader () -> i64 (!ffi !io !try)
   (let* ((missing (list "libalien-missing-bounds.so.0"))
@@ -149,7 +182,18 @@
                  (and (not (raises "out of range" (dl/c-write-i32! p 0 2147483647)))
                       (fx= (dl/c-read-i32 p 0) 2147483647)
                       (raises "out of range" (dl/c-write-i32! p 0 2147483648))
-                      (fx= (dl/c-read-i32 p 0) 2147483647))))))
+                      (fx= (dl/c-read-i32 p 0) 2147483647)))
+               ;; One byte names a library dlopen can't find, while an empty name would open the main program.
+               (check "a one-byte library name reaches dlopen and an empty one doesn't"
+                 (and (code? (dl/dl-open-first (list "x") 1) "ERR_NOT_FOUND")
+                      (invalid? (dl/dl-open-first (list "") 1))))
+               ;; A zero size takes the unique-pointer path, so it can't be what refuses the negative count.
+               (check "calloc of no elements works and a negative count doesn't"
+                 (and (freeable? (dl/c-calloc 0 8)) (fx= (dl/c-calloc -1 0) 0)))
+               (check "calloc of zero-sized elements works and a negative size doesn't"
+                 (and (freeable? (dl/c-calloc 8 0)) (fx= (dl/c-calloc 0 -1) 0)))
+               (check "a zero-byte allocation works and a negative size doesn't"
+                 (and (freeable? (dl/c-alloc 0)) (fx= (dl/c-alloc -1) 0))))))
     (dl/c-free p)
     n))
 
