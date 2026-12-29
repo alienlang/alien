@@ -1,0 +1,674 @@
+;;; Tests for lib/checked_mods/spdx_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - valid expressions in all ten slots, with exact budgets and with each budget one short
+;;; - every error code with its exact absolute offset at zero and nonzero `start`, in a span cut out of a longer
+;;;   buffer whose neighbors are `(`, `)`, `+`, `:`, a space, a letter or `-`
+;;; - flags, bad caller arguments up to the integer limits, short and reused meta buffers, 20,000 parentheses
+;;; - the emitter at zero and nonzero write offsets: exact fit, one byte short, canaries, and canonical fixed points
+;;; - a second parser that is recursive and builds a tree, against code, offset, counters and canonical text of
+;;;   153,361 enumerated texts, 40,000 random expressions, 80,000 one-byte edits of them, every spelling of the
+;;;   operators, and every byte value
+;;; - an allocation probe that calls every public function except `spdx-meta-new`
+(import spdx_checked :as x)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of `s` appended to `sb`.
+(def- rep-loop ((n i64) (s str) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (fx- n 1) s (strbuf-push-str! sb s))))
+
+;; `n` copies of `s`.
+(def- rep ((n i64) (s str)) -> str
+  (rep-loop n s (strbuf-new (fx+ 1 (fx* n (len s))))))
+
+;; One-byte string.
+(def- chr ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (rep n (chr 170)))
+
+;; Neighbor byte `i` as a string: each one could join or end a token of the text beside it.
+(def- neighbor ((i i64)) -> str
+  (let ((j (mod i 7))) (sub "()+:A -" j (fx+ j 1))))
+
+;; Meta buffer with three spare slots, full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 13 7777))
+
+;; `xs` without its first `n` elements.
+(def- drop ((n i64) (xs (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+
+;; Check slots `i..` of `w` against `want`.
+(def- slots! ((name str) (w &i64-vec) (i i64) (want (list i64))) -> i64
+  (if (null want) 0
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) (car want)) (slots! name w (fx+ i 1) (cdr want)))))
+
+;; Check that `w` reports error `rc` at `off`, nothing else, and still has its junk in the spare slots.
+(def- failed! ((name str) (w &i64-vec) (rc i64) (off i64)) -> i64
+  (progn (slots! name w 0 (list -1 -1 -1 -1 -1 -1 -1 -1 rc off 7777 7777 7777))
+         (eq! (cat name " meta-rc") (x/spdx-meta-rc w) rc)))
+
+;; Expect the emitter to report `rc` and to leave a buffer of `n` canaries as it is, writing at `wp`.
+(def- unwritten! ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (depth i64) (terms i64) (flags i64)
+                  (n i64) (wp i64) (rc i64)) -> i64
+  (progn
+    (eq! (cat name " emit-check") (x/spdx-emit-check n wp v start end max-len depth terms flags) rc)
+    (str! (cat name " emit") (str-of (x/spdx-emit-canonical-into (vec-of (pad n)) wp v start end max-len depth terms flags)) (pad n))))
+
+;; Expect error `rc` at text offset `off` from every entry point, with `pre` before the text and `post` after it.
+(def- bad-at ((name str) (pre str) (text str) (post str) (max-len i64) (depth i64) (terms i64) (flags i64)
+              (rc i64) (off i64)) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (end (fx+ start (len text)))
+         ((w !i64-vec) (x/spdx-validate-into v start end max-len depth terms flags (dirty))))
+    (progn
+      (failed! name w rc (fx+ start off))
+      (eq! (cat name " validate") (x/spdx-validate v start end max-len depth terms flags) rc)
+      (ok! (cat name " valid?") (not (x/spdx-valid? v start end max-len depth terms flags)))
+      (eq! (cat name " size") (x/spdx-canonical-size v start end max-len depth terms flags) rc)
+      (unwritten! name v start end max-len depth terms flags 90 0 rc)
+      (unwritten! name v start end max-len depth terms flags 90 5 rc))))
+
+;; `bad-at` at starts 0, 1 and 6 beside each neighbor from `i` on, then before text that would continue the token.
+(def- bad-with ((name str) (text str) (max-len i64) (depth i64) (terms i64) (flags i64) (rc i64) (off i64) (i i64)) -> i64
+  (if (fx>= i 7)
+    (progn (bad-at (cat name " tail") "MIT OR " text " AND MIT)" max-len depth terms flags rc off)
+           (bad-at (cat name " glue") "(LicenseRef-" text "D-LicenseRef-a" max-len depth terms flags rc off))
+    (let* ((c (neighbor i)) (nm (cat name " beside '" c "'")))
+      (progn (bad-at nm "" text (rep 3 c) max-len depth terms flags rc off)
+             (bad-at (cat nm " +1") c text c max-len depth terms flags rc off)
+             (bad-at (cat nm " +6") (rep 6 c) text (rep 2 c) max-len depth terms flags rc off)
+             (bad-with name text max-len depth terms flags rc off (fx+ i 1))))))
+
+;; `bad-with` under roomy budgets.
+(def- bad-flags ((text str) (flags i64) (rc i64) (off i64)) -> i64
+  (bad-with (cat "[" text "]") text (len text) 9 99 flags rc off 0))
+
+;; `bad-flags` without flags.
+(def- bad! ((text str) (rc i64) (off i64)) -> i64
+  (bad-flags text 0 rc off))
+
+;; Expect the valid text at `v[start..end)` to be written as `canon` at `wp`: exact fit, roomy, one byte short.
+(def- emit-at ((name str) (v &u8-vec) (start i64) (end i64) (depth i64) (terms i64) (flags i64) (canon str) (wp i64)) -> i64
+  (let* ((n (fx- end start)) (k (len canon)) (exact (fx+ wp k)) (nm (cat name " wp " (str wp))))
+    (progn
+      (eq! (cat nm " emit-check") (x/spdx-emit-check exact wp v start end n depth terms flags) k)
+      (str! (cat nm " exact") (str-of (x/spdx-emit-canonical-into (vec-of (pad exact)) wp v start end n depth terms flags)) (cat (pad wp) canon))
+      (str! (cat nm " roomy") (str-of (x/spdx-emit-canonical-into (vec-of (pad (fx+ exact 4))) wp v start end n depth terms flags))
+            (cat (pad wp) canon (pad 4)))
+      (unwritten! (cat nm " short") v start end n depth terms flags (fx- exact 1) wp -18))))
+
+;; Expect `text` between `pre` and `post` to be valid with exactly the budgets it needs and refused with any one
+;; less. `counts` lists slots 0..6: licenses, WITH, AND, OR, depth, LicenseRef, plus.
+(def- good-at ((name str) (pre str) (text str) (post str) (flags i64) (canon str) (counts (list i64))) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (n (len text)) (end (fx+ start n))
+         (terms (car counts)) (depth (nth 4 counts))
+         ((w !i64-vec) (x/spdx-validate-into v start end n depth terms flags (dirty))))
+    (progn
+      (slots! name w 0 (append counts (list flags 0 -1 7777 7777 7777)))
+      (eq! (cat name " meta-rc") (x/spdx-meta-rc w) 0)
+      (eq! (cat name " validate") (x/spdx-validate v start end n depth terms flags) 0)
+      (ok! (cat name " valid?") (x/spdx-valid? v start end n depth terms flags))
+      (eq! (cat name " size") (x/spdx-canonical-size v start end n depth terms flags) (len canon))
+      (emit-at name v start end depth terms flags canon 0)
+      (emit-at name v start end depth terms flags canon 5)
+      (unwritten! (cat name " wp -1") v start end n depth terms flags 90 -1 -1)
+      (eq! (cat name " terms-1") (x/spdx-validate v start end n depth (fx- terms 1) flags) -17)
+      (eq! (cat name " depth-1") (x/spdx-validate v start end n (fx- depth 1) terms flags) (if (= depth 0) -1 -16))
+      (let (((w2 !i64-vec) (x/spdx-validate-into v start end (fx- n 1) depth terms flags w)))
+        (failed! (cat name " max-len-1") w2 -2 (fx- end 1))))))
+
+;; `good-at` at starts 0 and 3 beside each neighbor from `i` on.
+(def- good-with ((name str) (text str) (flags i64) (canon str) (counts (list i64)) (i i64)) -> i64
+  (if (fx>= i 7) 0
+    (let ((c (neighbor i)))
+      (progn (good-at name "" text (rep 2 c) flags canon counts)
+             (good-at (cat name " +3") (rep 3 c) text c flags canon counts)
+             (good-with name text flags canon counts (fx+ i 1))))))
+
+;; Expect `text` to be valid under `flags`, and its canonical text to be canonical with only the reference flag.
+(def- good! ((text str) (flags i64) (canon str) (counts (list i64))) -> i64
+  (progn (good-with (cat "[" text "]") text flags canon counts 0)
+         (good-with (cat "canonical [" canon "]") canon (mod flags 2) canon counts 0)))
+
+;; ============================================================================
+;; Fixed cases
+;; ============================================================================
+
+;; Valid texts. Counts: licenses, WITH, AND, OR, depth, LicenseRef, plus.
+(def test-valid () -> i64
+  (progn
+    (good! "MIT" 0 "MIT" (list 1 0 0 0 0 0 0))
+    (good! "a" 0 "a" (list 1 0 0 0 0 0 0)) (good! "-" 0 "-" (list 1 0 0 0 0 0 0)) (good! "." 0 "." (list 1 0 0 0 0 0 0))
+    (good! "0BSD" 0 "0BSD" (list 1 0 0 0 0 0 0)) (good! "azAZ09-." 0 "azAZ09-." (list 1 0 0 0 0 0 0))
+    (good! "GPL-2.0+" 0 "GPL-2.0+" (list 1 0 0 0 0 0 1))
+    (good! "GPL-2.0-only WITH Classpath-exception-2.0" 0 "GPL-2.0-only WITH Classpath-exception-2.0" (list 1 1 0 0 0 0 0))
+    (good! "GPL-2.0+ WITH Bison-exception-2.2" 0 "GPL-2.0+ WITH Bison-exception-2.2" (list 1 1 0 0 0 0 1))
+    (good! "MIT AND ISC" 0 "MIT AND ISC" (list 2 0 1 0 0 0 0)) (good! "MIT OR ISC" 0 "MIT OR ISC" (list 2 0 0 1 0 0 0))
+    (good! "LGPL-2.1-only OR MIT AND BSD-3-Clause" 0 "LGPL-2.1-only OR MIT AND BSD-3-Clause" (list 3 0 1 1 0 0 0))
+    (good! "(MIT AND (LGPL-2.1-or-later OR BSD-3-Clause))" 0 "(MIT AND (LGPL-2.1-or-later OR BSD-3-Clause))" (list 3 0 1 1 2 0 0))
+    (good! "LicenseRef-MIT-Style-2" 0 "LicenseRef-MIT-Style-2" (list 1 0 0 0 0 1 0))
+    (good! "LicenseRef--" 0 "LicenseRef--" (list 1 0 0 0 0 1 0)) (good! "LicenseRef-a WITH b" 0 "LicenseRef-a WITH b" (list 1 1 0 0 0 1 0))
+    (good! "DocumentRef-spdx-tool-1.2:LicenseRef-MIT-Style-2" 1 "DocumentRef-spdx-tool-1.2:LicenseRef-MIT-Style-2" (list 1 0 0 0 0 1 0))
+    (good! "DocumentRef-and:LicenseRef-or WITH x AND DocumentRef-.:LicenseRef-." 1
+           "DocumentRef-and:LicenseRef-or WITH x AND DocumentRef-.:LicenseRef-." (list 2 1 1 0 0 2 0))
+    ;; White space and parentheses.
+    (good! "  MIT  " 0 "MIT" (list 1 0 0 0 0 0 0)) (good! "( MIT )" 0 "(MIT)" (list 1 0 0 0 1 0 0))
+    (good! "((MIT))" 0 "((MIT))" (list 1 0 0 0 2 0 0)) (good! " ( ( a ) )  OR  b " 0 "((a)) OR b" (list 2 0 0 1 2 0 0))
+    (good! "(MIT)AND(ISC)" 0 "(MIT) AND (ISC)" (list 2 0 1 0 1 0 0))
+    (good! "(a)OR(b AND(c))AND d" 0 "(a) OR (b AND (c)) AND d" (list 4 0 2 1 2 0 0))
+    (good! "(a+)OR b" 0 "(a+) OR b" (list 2 0 0 1 1 0 1))))
+
+;; Near misses of reserved words and prefixes are ordinary identifiers, and flags widen what is accepted.
+(def test-valid-flags () -> i64
+  (progn
+    (good! "Android AND ORacle OR withal WITH ANDY" 0 "Android AND ORacle OR withal WITH ANDY" (list 3 1 1 1 0 0 0))
+    (good! "AND-1 AND OR.2 OR WITH-3" 0 "AND-1 AND OR.2 OR WITH-3" (list 3 0 1 1 0 0 0))
+    (good! "an OR o OR wit OR a OR AN OR WIT" 0 "an OR o OR wit OR a OR AN OR WIT" (list 6 0 0 5 0 0 0))
+    (good! "LicenseRef OR licenseref-x+ OR LicenseRe-f OR xLicenseRef-" 0 "LicenseRef OR licenseref-x+ OR LicenseRe-f OR xLicenseRef-"
+           (list 4 0 0 3 0 0 1))
+    (good! "DocumentRef AND documentref-x AND DocumentRe-f" 0 "DocumentRef AND documentref-x AND DocumentRe-f" (list 3 0 2 0 0 0 0))
+    (good! "MIT WITH LicenseRef AND a WITH DocumentRef AND b WITH licenseref-x" 0
+           "MIT WITH LicenseRef AND a WITH DocumentRef AND b WITH licenseref-x" (list 3 3 2 0 0 0 0))
+    (good! "Mit and iSc or a with B" 2 "Mit AND iSc OR a WITH B" (list 3 1 1 1 0 0 0))
+    (good! "a AND b or c WITH d and e OR f with g" 2 "a AND b OR c WITH d AND e OR f WITH g" (list 5 2 2 2 0 0 0))
+    (good! "(a)and(b)or(c)" 2 "(a) AND (b) OR (c)" (list 3 0 1 1 1 0 0))
+    (good! "\tMIT\t \tAND (\tISC\t)" 4 "MIT AND (ISC)" (list 2 0 1 0 1 0 0))
+    (good! "\t(\tDocumentRef-A:LicenseRef-B\twith\tC\t)or(D+) " 7 "(DocumentRef-A:LicenseRef-B WITH C) OR (D+)" (list 2 1 0 1 1 1 1))
+    (good! "MIT" 7 "MIT" (list 1 0 0 0 0 0 0))))
+
+;; End of text, bad bytes, reserved words and missing operators.
+(def test-tokens () -> i64
+  (progn
+    (bad! "" -3 0) (bad! " " -3 1) (bad! "    " -3 4) (bad! "MIT AND" -3 7) (bad! "MIT OR  " -3 8) (bad! "MIT WITH" -3 8)
+    (bad! "(" -3 1) (bad! "(MIT AND (" -3 10) (bad! "((MIT) OR " -3 10) (bad! "(MIT WITH " -3 10)
+    (bad! "_" -4 0) (bad! "MIT_" -4 3) (bad! "M_IT" -4 1) (bad! "MIT/ISC" -4 3) (bad! "/MIT" -4 0) (bad! "MIT, ISC" -4 3)
+    (bad! ":" -4 0) (bad! "MIT:" -4 3) (bad! "MIT:LicenseRef-a" -4 3) (bad! "LicenseRef-a:b" -4 12) (bad! "a WITH b:c" -4 8)
+    (bad! "\tMIT" -4 0) (bad! "MIT\t" -4 3) (bad! "MIT AND\tISC" -4 7) (bad-flags "MIT\t" 3 -4 3)
+    (bad-flags "MIT\nOR ISC" 7 -4 3) (bad-flags "MIT\r\n" 7 -4 3) (bad-flags (cat "MIT" (chr 0)) 7 -4 3) (bad-flags (cat (chr 0) "MIT") 7 -4 0)
+    (bad-flags (cat "MIT" (chr 11)) 7 -4 3) (bad-flags (cat "MIT AND " (chr 194) (chr 160) "a") 7 -4 8)
+    (bad! (cat "caf" (chr 195) (chr 169)) -4 3) (bad! "MIT AND_x" -4 7) (bad! "MIT AND ISC;" -4 11) (bad! "(MIT)_" -4 5)
+    (bad! "AND" -5 0) (bad! "OR" -5 0) (bad! "WITH" -5 0) (bad! "and" -5 0) (bad! "Or" -5 0) (bad! "wItH" -5 0) (bad-flags "and" 7 -5 0)
+    (bad! "AND MIT" -5 0) (bad! "OR MIT" -5 0) (bad! "WITH MIT" -5 0) (bad! "MIT AND OR BSD-2-Clause" -5 8) (bad! "MIT AND AND ISC" -5 8)
+    (bad! "MIT OR WITH a" -5 7) (bad! "MIT WITH AND" -5 9) (bad! "MIT WITH WITH a" -5 9) (bad! "MIT WITH or" -5 9) (bad! "(OR MIT)" -5 1)
+    (bad! "AND+" -5 0) (bad! "MIT OR AND+" -5 7) (bad! "( AND" -5 2)
+    (bad! "MIT ISC" -6 4) (bad! "MIT Apache-2.0 OR ISC" -6 4) (bad! "MIT (Apache-2.0)" -6 4) (bad! "MIT(ISC)" -6 3)
+    (bad! "(MIT)(Apache-2.0)" -6 5) (bad! "(MIT) (ISC)" -6 6) (bad! "(MIT) ISC" -6 6) (bad! "(MIT)ISC" -6 5) (bad! "a WITH b c" -6 9)
+    (bad! "a WITH b(c)" -6 8) (bad! "MIT AND-x" -6 4) (bad! "MIT .AND ISC" -6 4) (bad! "MIT LicenseRef-" -6 4) (bad! "LicenseRef-a DocumentRef-" -6 13)))
+
+;; Operator spelling, `+`, references, WITH and parentheses.
+(def test-structure () -> i64
+  (progn
+    (bad! "MIT and ISC" -7 4) (bad! "MIT or ISC" -7 4) (bad! "MIT with a" -7 4) (bad! "(MIT)or(ISC)" -7 5) (bad! "MIT with a with b" -7 4)
+    (bad! "MIT And ISC" -7 4) (bad-flags "MIT And ISC" 7 -7 4) (bad-flags "MIT aND ISC" 2 -7 4) (bad-flags "MIT oR ISC" 2 -7 4)
+    (bad-flags "MIT Or ISC" 2 -7 4) (bad-flags "MIT WITh a" 2 -7 4) (bad-flags "MIT witH a" 2 -7 4) (bad-flags "MIT and ISC" 5 -7 4)
+    (bad! "(MIT) with a" -7 6)
+    (bad! "+" -8 0) (bad! "+MIT" -8 0) (bad! "MIT +" -8 4) (bad! "MIT++" -8 4) (bad! "MIT+ISC" -8 4) (bad! "MIT+-" -8 4) (bad! "MIT+ +" -8 5)
+    (bad! "MIT+AND ISC" -8 4) (bad! "LicenseRef-MIT+" -8 14) (bad! "(MIT)+" -8 5) (bad! "MIT AND +" -8 8) (bad! "MIT AND+ ISC" -8 7)
+    (bad! "MIT WITH a+" -8 10) (bad! "MIT WITH +" -8 9) (bad-flags "DocumentRef-a:LicenseRef-b+" 1 -8 26)
+    (bad! "LicenseRef-" -9 11) (bad! "LicenseRef-+" -9 11) (bad! "LicenseRef- a" -9 11) (bad! "LicenseRef-_a" -9 11) (bad! "MIT OR LicenseRef-" -9 18)
+    (bad-flags "DocumentRef-" 1 -9 12) (bad-flags "DocumentRef-:LicenseRef-a" 1 -9 12) (bad-flags "DocumentRef-a" 1 -9 13)
+    (bad-flags "DocumentRef-a LicenseRef-b" 1 -9 13) (bad-flags "DocumentRef-a+" 1 -9 13) (bad-flags "DocumentRef-a:" 1 -9 14)
+    (bad-flags "DocumentRef-a:MIT" 1 -9 14) (bad-flags "DocumentRef-a: LicenseRef-b" 1 -9 14) (bad-flags "DocumentRef-a::LicenseRef-b" 1 -9 14)
+    (bad-flags "DocumentRef-a:licenseRef-b" 1 -9 14) (bad-flags "DocumentRef-a:LicenseRef-" 1 -9 25) (bad-flags "DocumentRef-a:LicenseRef" 1 -9 14)
+    (bad-flags "DocumentRef-a:DocumentRef-b:LicenseRef-c" 1 -9 14) (bad-flags "DocumentRef-a:LicenseRef-b:LicenseRef-c" 1 -4 26)
+    (bad! "DocumentRef-a:LicenseRef-b" -10 0) (bad! "DocumentRef-" -10 0) (bad-flags "MIT OR DocumentRef-a:LicenseRef-b" 6 -10 7)
+    (bad! "(MIT OR Apache-2.0) WITH a" -11 20) (bad! "(MIT)WITH a" -11 5) (bad! "A WITH B WITH C" -11 9) (bad-flags "(a)with b" 2 -11 3)
+    (bad! "(A WITH B) WITH C" -11 11)
+    (bad! "MIT WITH LicenseRef-a" -12 9) (bad! "MIT WITH LicenseRef-" -12 9) (bad! "MIT WITH (a)" -12 9) (bad! "MIT WITH(a)" -12 8)
+    (bad-flags "MIT WITH DocumentRef-a:LicenseRef-b" 1 -12 9) (bad! "MIT WITH DocumentRef-a" -12 9)
+    (bad! "()" -13 1) (bad! "( )" -13 2) (bad! "MIT AND ()" -13 9) (bad! "(MIT AND)" -13 8) (bad! "(MIT WITH )" -13 10) (bad! "(())" -13 2)
+    (bad! ")" -14 0) (bad! "MIT)" -14 3) (bad! "MIT )" -14 4) (bad! "(MIT))" -14 5) (bad! "MIT AND )" -14 8) (bad! "MIT WITH )" -14 9)
+    (bad! "a WITH b)" -14 8) (bad! ")(" -14 0)
+    (bad! "(MIT" -15 4) (bad! "(MIT " -15 5) (bad! "((MIT)" -15 6) (bad! "(a WITH b" -15 9) (bad! "(a+" -15 3) (bad! "(a OR (b)" -15 9)))
+
+;; Budgets: the offset of the token that exceeds one, and which error wins when several apply.
+(def test-budgets () -> i64
+  (progn
+    (bad-with "depth 0" "a OR (b)" 8 0 9 0 -16 5 0) (bad-with "depth 1" "(a) OR ((b))" 12 1 9 0 -16 8 0)
+    (bad-with "depth 2" "(((" 3 2 9 0 -16 2 0) (bad-with "depth before terms" "(a" 2 0 0 0 -16 0 0)
+    (bad-with "terms 0" "a" 1 0 0 0 -17 0 0) (bad-with "terms 1" "a AND b" 7 0 1 0 -17 6 0) (bad-with "terms 2" "(a OR b) OR c_" 14 1 2 0 -17 12 0)
+    (bad-with "terms before text" "a OR LicenseRef-" 16 0 1 0 -17 5 0) (bad-with "terms before reference flag" "DocumentRef-a" 13 0 0 0 -17 0 0)
+    (bad-with "reserved before terms" "AND" 3 0 0 0 -5 0 0) (bad-with "missing operator before terms" "a b" 3 0 1 0 -6 2 0)
+    (bad-with "blank before terms" " " 1 0 0 0 -3 1 0)
+    (bad-with "max-len 0" "a" 0 0 1 0 -2 0 0) (bad-with "max-len valid" "MIT AND ISC" 10 9 9 0 -2 10 0)
+    (bad-with "max-len invalid" "_____" 3 9 9 0 -2 3 0) (bad-with "max-len blank" "   " 2 9 9 0 -2 2 0) (bad-with "max-len other budgets" "(a)" 2 0 0 0 -2 2 0)
+    (bad-with "max-len 0 empty" "" 0 0 0 0 -3 0 0)
+    (eq! "spare budgets" (x/spdx-validate (vec-of "(a)") 0 3 1152921504606846975 1152921504606846975 1152921504606846975 0) 0)))
+
+;; ============================================================================
+;; Caller arguments, buffers and size
+;; ============================================================================
+
+;; Expect -1 with offset -1 from every entry point for these arguments over a 7-byte valid text.
+(def- args! ((name str) (start i64) (end i64) (max-len i64) (depth i64) (terms i64) (flags i64)) -> i64
+  (let* ((v (vec-of "a AND b")) ((w !i64-vec) (x/spdx-validate-into v start end max-len depth terms flags (dirty))))
+    (progn
+      (failed! name w -1 -1)
+      (eq! (cat name " validate") (x/spdx-validate v start end max-len depth terms flags) -1)
+      (ok! (cat name " valid?") (not (x/spdx-valid? v start end max-len depth terms flags)))
+      (eq! (cat name " size") (x/spdx-canonical-size v start end max-len depth terms flags) -1)
+      (unwritten! name v start end max-len depth terms flags 20 0 -1)
+      (unwritten! name v start end max-len depth terms flags 20 5 -1))))
+
+;; Expect a meta buffer of `n` slots, too short to use, to come back as it was.
+(def- short-metas ((n i64)) -> i64
+  (if (fx>= n 10) 0
+    (let (((w !i64-vec) (x/spdx-validate-into (vec-of "MIT") 0 3 3 0 1 0 (i64-vec-make n 5))))
+      (progn (eq! "short meta length" (i64-vec-len w) n) (slots! "short meta" w 0 (drop (fx- 10 n) (list 5 5 5 5 5 5 5 5 5 5)))
+             (eq! "short meta rc" (x/spdx-meta-rc w) -1) (short-metas (fx+ n 1))))))
+
+;; `spdx-meta-rc` of a buffer whose code slot holds `v`.
+(def- rc-with ((v i64)) -> i64
+  (x/spdx-meta-rc (i64-vec-set (i64-vec-make 10 0) 8 v)))
+
+;; One buffer through success, failure and success again; each call rewrites all ten slots.
+(def test-reuse () -> i64
+  (let* ((v (vec-of "((a+ WITH b) AND LicenseRef-c) OR d OR e OR f"))
+         ((w1 !i64-vec) (x/spdx-validate-into v 0 45 45 2 5 0 (dirty)))
+         (_ (slots! "reuse 1" w1 0 (list 5 1 1 3 2 1 1 0 0 -1 7777 7777 7777)))
+         ((w2 !i64-vec) (x/spdx-validate-into v 0 45 45 2 4 0 w1)) (_ (failed! "reuse 2" w2 -17 44))
+         ((w3 !i64-vec) (x/spdx-validate-into v 2 3 1 0 1 4 w2))
+         (_ (slots! "reuse 3" w3 0 (list 1 0 0 0 0 0 0 4 0 -1 7777 7777 7777)))
+         ((w4 !i64-vec) (x/spdx-validate-into v 2 1 1 0 1 4 w3)) (_ (failed! "reuse 4" w4 -1 -1))
+         ((w5 !i64-vec) (x/spdx-validate-into v 0 45 44 2 5 0 w4)) (_ (failed! "reuse 5" w5 -2 44))
+         ((w6 !i64-vec) (x/spdx-validate-into v 0 45 45 2 5 0 w5)))
+    (slots! "reuse 6" w6 0 (list 5 1 1 3 2 1 1 0 0 -1 7777 7777 7777))))
+
+;; Bad spans, budgets, flags and meta buffers, up to the limits of i64.
+(def test-arguments () -> i64
+  (let ((imax 1152921504606846975) (imin -1152921504606846976))
+    (progn
+      (args! "start -1" -1 7 9 9 9 0) (args! "start imin" imin 7 9 9 9 0) (args! "end 8" 0 8 9 9 9 0) (args! "end imax" 0 imax imax 9 9 0)
+      (args! "start > end" 2 1 9 9 9 0) (args! "start > len" 8 8 9 9 9 0) (args! "start imax" imax 7 9 9 9 0) (args! "end -1" 0 -1 9 9 9 0)
+      (args! "imin..imax" imin imax imax 9 9 0) (args! "imax..imin" imax imin 9 9 9 0) (args! "both -1" -1 -1 9 9 9 0)
+      (args! "max-len -1" 0 7 -1 9 9 0) (args! "max-len imin" 0 7 imin 9 9 0) (args! "depth -1" 0 7 9 -1 9 0) (args! "depth imin" 0 7 9 imin 9 0)
+      (args! "terms -1" 0 7 9 9 -1 0) (args! "terms imin" 0 7 9 9 imin 0) (args! "flags -1" 0 7 9 9 9 -1) (args! "flags 8" 0 7 9 9 9 8)
+      (args! "flags 9" 0 7 9 9 9 9) (args! "flags 16" 0 7 9 9 9 16) (args! "flags imax" 0 7 9 9 9 imax) (args! "flags imin" 0 7 9 9 9 imin)
+      (args! "arguments before max-len" 0 7 0 9 9 8)
+      (eq! "flag 1" (x/FLAG-ALLOW-DOCUMENT-REF) 1) (eq! "flag 2" (x/FLAG-CASE-INSENSITIVE-OPS) 2) (eq! "flag 4" (x/FLAG-ALLOW-TABS) 4)
+      (short-metas 0)
+      (eq! "rc 0" (rc-with 0) 0) (eq! "rc -1" (rc-with -1) -1) (eq! "rc -17" (rc-with -17) -17) (eq! "rc -18" (rc-with -18) -1)
+      (eq! "rc 1" (rc-with 1) -1) (eq! "rc short" (x/spdx-meta-rc (i64-vec-make 9 0)) -1)
+      (let ((m (x/spdx-meta-new)))
+        (progn (eq! "new length" (i64-vec-len m) 10) (slots! "new" m 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)) (eq! "new rc" (x/spdx-meta-rc m) -1)))
+      ;; The exact ten slots suffice.
+      (slots! "ten slots" (x/spdx-validate-into (vec-of "MIT") 0 3 3 0 1 0 (i64-vec-make 10 9)) 0 (list 1 0 0 0 0 0 0 0 0 -1)))))
+
+;; Write offsets: a bad one is reported before the text is read, a full buffer only after it.
+(def test-write-offsets () -> i64
+  (let ((v (vec-of "((MIT or ISC")) (imax 1152921504606846975) (imin -1152921504606846976))
+    (progn
+      (unwritten! "wp -1, bad text" v 0 3 3 9 9 0 20 -1 -1) (unwritten! "wp -1, long text" v 0 12 3 9 9 0 20 -1 -1)
+      (unwritten! "wp imin" v 0 3 3 9 9 0 20 imin -1) (unwritten! "wp past end, bad text" v 0 3 3 9 9 0 20 21 -1)
+      (unwritten! "wp imax" v 2 5 3 9 9 0 20 imax -1) (unwritten! "wp at end" v 2 5 3 9 9 0 20 20 -18)
+      (unwritten! "wp at end, bad text" v 0 3 3 9 9 0 20 20 -15) (unwritten! "wp at end, long text" v 0 12 3 9 9 0 20 20 -2)
+      (unwritten! "empty output" v 2 5 3 9 9 0 0 0 -18) (unwritten! "wp 18 of 20" v 2 5 3 9 9 0 20 18 -18)
+      (eq! "wp 17 of 20" (x/spdx-emit-check 20 17 v 2 5 3 9 9 0) 3) (eq! "negative output" (x/spdx-emit-check -5 0 v 2 5 3 9 9 0) -1)
+      ;; The canonical text may be longer than the input and its `max-len`.
+      (emit-at "growing" (vec-of "xx(a)or(b)xx") 2 10 1 2 2 "(a) OR (b)" 3))))
+
+;; Expect a text of 20,000 parentheses, licenses or bytes to pass with exact budgets and to fail one below them.
+(def test-large () -> i64
+  (let* ((n 20000) (deep (cat (rep n "(") "a" (rep n ")"))) (size (len deep)) (v (vec-of deep)) (half (vec-of (rep n "( ")))
+         (chain (vec-of (cat (rep n "a or ") "b"))) (chars (fx+ 1 (fx* 5 n))) (word (vec-of (rep n "x"))))
+    (progn
+      (slots! "deep" (x/spdx-validate-into v 0 size size n 1 0 (dirty)) 0 (list 1 0 0 0 n 0 0 0 0 -1))
+      (failed! "too deep" (x/spdx-validate-into v 0 size size (fx- n 1) 1 0 (dirty)) -16 (fx- n 1))
+      (failed! "one unclosed" (x/spdx-validate-into v 0 (fx- size 1) size n 1 0 (dirty)) -15 (fx- size 1))
+      (failed! "all unclosed" (x/spdx-validate-into half 0 (fx* 2 n) size n 1 0 (dirty)) -3 (fx* 2 n))
+      (slots! "chain" (x/spdx-validate-into chain 0 chars chars 0 (fx+ n 1) 2 (dirty)) 0 (list (fx+ n 1) 0 0 n 0 0 0 2 0 -1))
+      (failed! "chain budget" (x/spdx-validate-into chain 0 chars chars 0 n 2 (dirty)) -17 (fx* 5 n))
+      (str! "chain text" (str-of (x/spdx-emit-canonical-into (vec-of (pad chars)) 0 chain 0 chars chars 0 (fx+ n 1) 2)) (cat (rep n "a OR ") "b"))
+      (eq! "long word" (x/spdx-canonical-size word 0 n n 0 1 0) n))))
+
+;; Expect `spdx-err-msg` to give `want` for the codes `-i`, `-i-1` and so on, and one common text past the last code.
+(def- messages! ((i i64) (want (list str))) -> i64
+  (if (null want)
+    (progn (str! "message past the end" (x/spdx-err-msg (fx- 0 i)) "unknown spdx_checked error")
+           (str! "message 1" (x/spdx-err-msg 1) "unknown spdx_checked error"))
+    (progn (str! (cat "message " (str i)) (x/spdx-err-msg (fx- 0 i)) (car want)) (messages! (fx+ i 1) (cdr want)))))
+
+;; Text of every result code.
+(def test-messages () -> i64
+  (messages! 0
+    (list "ok" "bad bounds, budgets, flags, write offset or meta buffer" "longer than max-len"
+          "text ends where a license or an exception is due" "byte not allowed here"
+          "operator where a license or an exception is due" "operator missing before this license or group"
+          "operator in a refused letter case" "misplaced +" "malformed LicenseRef or DocumentRef"
+          "DocumentRef refused by flags" "WITH must follow a single license" "WITH needs a plain exception identifier"
+          "closing parenthesis where a license is due" "closing parenthesis without an opening one"
+          "parenthesis never closed" "nested deeper than max-depth" "more than max-terms licenses" "canonical text does not fit")))
+
+;; ============================================================================
+;; Reference: tokens, then a recursive parser that builds a tree. It shares no code or method with the scanner.
+;; ============================================================================
+
+;; A token: a word, one other byte, or "" for the end of the text.
+(struct Tok (text str) (off i64))
+
+;; Syntax tree of an expression.
+(data Ast
+  (Name (text str))
+  (Ref (text str))
+  (With (base Ast) (exc str))
+  (Join (op str) (left Ast) (right Ast))
+  (Group (body Ast)))
+
+;; A parsed prefix, the tokens after it and the licenses so far, or an error.
+(data Res
+  (Got (node Ast) (rest (list Tok)) (terms i64))
+  (Bad (code i64) (off i64)))
+
+;; Flags, `max-depth` and `max-terms`.
+(type Cfg (tuple i64 i64 i64))
+
+;; True iff the one-byte string `c` may appear in a word.
+(def- wordy? ((c str)) -> bool
+  (fx>= (string-find "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-." c 0) 0))
+
+;; First index from `i` on that is not in a word.
+(def- skip-word ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (wordy? (sub s i (fx+ i 1)))) (skip-word s (fx+ i 1)) i))
+
+;; Tokens of `s` from index `i` on.
+(def- tokens ((s str) (i i64) (flags i64)) -> (list Tok)
+  (if (fx>= i (len s)) (list (make-tok "" i))
+    (let ((c (sub s i (fx+ i 1))))
+      (cond
+        ((or (equal c " ") (and (equal c "\t") (fx>= flags 4))) (tokens s (fx+ i 1) flags))
+        ((wordy? c) (let ((j (skip-word s i))) (cons (make-tok (sub s i j) i) (tokens s j flags))))
+        (t (cons (make-tok c i) (tokens s (fx+ i 1) flags)))))))
+
+;; True iff token text `s` is a word.
+(def- word? ((s str)) -> bool
+  (and (fx> (len s) 0) (wordy? (sub s 0 1))))
+
+;; Upper case operator that `s` spells under `flags` ("" for none), or "?" when only its letter case is wrong.
+(def- op-of ((s str) (flags i64)) -> str
+  (cond
+    ((member s (list "AND" "OR" "WITH")) s)
+    ((member s (list "and" "or" "with"))
+     (if (member flags (list 2 3 6 7)) (cond ((equal s "and") "AND") ((equal s "or") "OR") (t "WITH")) "?"))
+    ((member s (list "And" "aNd" "anD" "ANd" "AnD" "aND" "Or" "oR" "With" "wIth" "wiTh" "witH" "WIth" "WiTh" "WitH"
+                     "wITh" "wItH" "wiTH" "WITh" "WItH" "WiTH" "wITH"))
+     "?")
+    (t "")))
+
+;; True iff `s` starts with `p`.
+(def- prefix? ((s str) (p str)) -> bool
+  (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+;; Error for token `k`, which cannot start a license or (after WITH) an exception, or 0 for a usable word or `(`.
+(def- due-code ((k Tok) (depth i64)) -> i64
+  (let ((s (tok-text k)))
+    (cond
+      ((equal s "") -3) ((equal s "(") 0) ((equal s ")") (if (fx= depth 0) -14 -13)) ((equal s "+") -8)
+      ((not (word? s)) -4) ((not (equal (op-of s 0) "")) -5) (t 0))))
+
+;; Error for token `k` after a complete operand, where only `)`, AND, OR or the end could follow.
+(def- stop-code ((k Tok) (depth i64) (flags i64)) -> i64
+  (let* ((s (tok-text k)) (op (op-of s flags)))
+    (cond
+      ((equal s "") -15) ((equal s ")") -14) ((equal s "(") -6) ((equal s "+") -8) ((not (word? s)) -4)
+      ((equal op "WITH") -11) ((equal op "?") -7) (t -6))))
+
+;; Optional exception after `node`.
+(def- parse-with ((node Ast) (ts (list Tok)) (depth i64) (terms i64) (cfg Cfg)) -> Res
+  (if (not (equal (op-of (tok-text (car ts)) (at cfg 0)) "WITH")) (Got node ts terms)
+    (let* ((k (nth 1 ts)) (s (tok-text k)) (e (due-code k depth)))
+      (cond
+        ((fx< e 0) (Bad e (tok-off k)))
+        ((or (equal s "(") (prefix? s "LicenseRef-") (prefix? s "DocumentRef-")) (Bad -12 (tok-off k)))
+        (t (Got (With node s) (cdr (cdr ts)) terms))))))
+
+;; Reference after a `DocumentRef-` word `k`.
+(def- parse-document ((k Tok) (ts (list Tok)) (depth i64) (terms i64) (cfg Cfg)) -> Res
+  (let* ((s (tok-text k)) (e (fx+ (tok-off k) (len s))) (c (car ts)))
+    (if (or (equal s "DocumentRef-") (not (equal (tok-text c) ":")) (fx> (tok-off c) e)) (Bad -9 e)
+      (let* ((r (nth 1 ts)) (u (tok-text r)))
+        (cond
+          ((or (fx> (tok-off r) (fx+ e 1)) (not (prefix? u "LicenseRef-"))) (Bad -9 (fx+ e 1)))
+          ((equal u "LicenseRef-") (Bad -9 (fx+ (tok-off r) 11)))
+          (t (parse-with (Ref (cat s ":" u)) (cdr (cdr ts)) depth terms cfg)))))))
+
+;; License that starts with word `k`; `ts` are the tokens after it.
+(def- parse-license ((k Tok) (ts (list Tok)) (depth i64) (terms i64) (cfg Cfg)) -> Res
+  (let* ((s (tok-text k)) (e (fx+ (tok-off k) (len s))) (p (car ts)))
+    (cond
+      ((prefix? s "DocumentRef-") (if (fx= (mod (at cfg 0) 2) 0) (Bad -10 (tok-off k)) (parse-document k ts depth terms cfg)))
+      ((equal s "LicenseRef-") (Bad -9 e))
+      ((prefix? s "LicenseRef-") (parse-with (Ref s) ts depth terms cfg))
+      ((and (equal (tok-text p) "+") (fx= (tok-off p) e))
+       (let ((n (nth 1 ts)))
+         (if (and (fx= (tok-off n) (fx+ e 1)) (or (word? (tok-text n)) (equal (tok-text n) "+"))) (Bad -8 (tok-off n))
+           (parse-with (Name (cat s "+")) (cdr ts) depth terms cfg))))
+      (t (parse-with (Name s) ts depth terms cfg)))))
+
+;; Operand: a group or a license.
+(def- parse-operand ((ts (list Tok)) (depth i64) (terms i64) (cfg Cfg)) -> Res
+  (let* ((k (car ts)) (e (due-code k depth)))
+    (cond
+      ((fx< e 0) (Bad e (tok-off k)))
+      ((equal (tok-text k) "(")
+       (if (fx>= depth (at cfg 1)) (Bad -16 (tok-off k))
+         (match (parse-expr (cdr ts) (fx+ depth 1) terms cfg)
+           ((Bad c o) (Bad c o))
+           ((Got node rest n)
+            (if (equal (tok-text (car rest)) ")") (Got (Group node) (cdr rest) n)
+              (Bad (stop-code (car rest) (fx+ depth 1) (at cfg 0)) (tok-off (car rest))))))))
+      ((fx>= terms (at cfg 2)) (Bad -17 (tok-off k)))
+      (t (parse-license k (cdr ts) depth (fx+ terms 1) cfg)))))
+
+;; Operators and operands after `left`.
+(def- parse-more ((left Ast) (ts (list Tok)) (depth i64) (terms i64) (cfg Cfg)) -> Res
+  (let ((op (op-of (tok-text (car ts)) (at cfg 0))))
+    (if (not (or (equal op "AND") (equal op "OR"))) (Got left ts terms)
+      (match (parse-operand (cdr ts) depth terms cfg)
+        ((Bad c o) (Bad c o))
+        ((Got right rest n) (parse-more (Join op left right) rest depth n cfg))))))
+
+;; Expression up to the first token that cannot continue it.
+(def- parse-expr ((ts (list Tok)) (depth i64) (terms i64) (cfg Cfg)) -> Res
+  (match (parse-operand ts depth terms cfg)
+    ((Bad c o) (Bad c o))
+    ((Got left rest n) (parse-more left rest depth n cfg))))
+
+;; Whole text.
+(def- parse-text ((s str) (cfg Cfg)) -> Res
+  (match (parse-expr (tokens s 0 (at cfg 0)) 0 0 cfg)
+    ((Bad c o) (Bad c o))
+    ((Got node rest n)
+     (if (equal (tok-text (car rest)) "") (Got node nil n) (Bad (stop-code (car rest) 0 (at cfg 0)) (tok-off (car rest)))))))
+
+;; Canonical text of a tree.
+(def- show ((a Ast)) -> str
+  (match a
+    ((Name s) s) ((Ref s) s) ((With b e) (cat (show b) " WITH " e)) ((Join op l r) (cat (show l) " " op " " (show r)))
+    ((Group b) (cat "(" (show b) ")"))))
+
+;; Larger of two numbers.
+(def- larger ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+;; Value of meta slot `slot` (0..6) for a tree.
+(def- count-of ((a Ast) (slot i64)) -> i64
+  (match a
+    ((Name s) (cond ((fx= slot 0) 1) ((fx= slot 6) (if (fx= (byte s (fx- (len s) 1)) 43) 1 0)) (t 0)))
+    ((Ref _) (if (or (fx= slot 0) (fx= slot 5)) 1 0))
+    ((With b _) (fx+ (count-of b slot) (if (fx= slot 1) 1 0)))
+    ((Join op l r)
+     (let ((x1 (count-of l slot)) (x2 (count-of r slot)))
+       (if (fx= slot 4) (larger x1 x2) (fx+ (fx+ x1 x2) (if (fx= slot (if (equal op "AND") 2 3)) 1 0)))))
+    ((Group b) (fx+ (count-of b slot) (if (fx= slot 4) 1 0)))))
+
+;; Compare every entry point with the reference for `s`, placed beside neighbors that depend on `i`.
+(def- compare! ((s str) (flags i64) (depth i64) (terms i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (let* ((c (neighbor i)) (start (mod i 4)) (n (len s)) (end (fx+ start n)) (v (vec-of (cat (rep start c) s (neighbor (/ i 7)) c)))
+         (name (cat "reference [" s "] flags " (str flags)))
+         ((w1 !i64-vec) (x/spdx-validate-into v start end n depth terms flags w)))
+    (match (parse-text s (vec flags depth terms))
+      ((Bad code off)
+       (progn (failed! name w1 code (fx+ start off)) (eq! (cat name " size") (x/spdx-canonical-size v start end n depth terms flags) code) w1))
+      ((Got a _ n)
+       (let ((want (show a)))
+         (progn
+           (slots! name w1 0 (list (count-of a 0) (count-of a 1) (count-of a 2) (count-of a 3) (count-of a 4) (count-of a 5) (count-of a 6)
+                                   flags 0 -1 7777 7777 7777))
+           (eq! (cat name " terms") n (count-of a 0))
+           (eq! (cat name " size") (x/spdx-canonical-size v start end (len s) depth terms flags) (len want))
+           (str! (cat name " text") (str-of (x/spdx-emit-canonical-into (vec-of (pad (fx+ start (len want)))) start v start end (len s) depth terms flags))
+                 (cat (pad start) want))
+           w1))))))
+
+;; Compare every text of up to `depth` more pieces after `s`.
+(def- every-text ((s str) (pieces (list str)) (all (list str)) (depth i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (if (or (null pieces) (fx= depth 0)) w
+    (let* ((y (cat s (car pieces))) ((w1 !i64-vec) (compare! y (mod i 8) 2 3 i w))
+           ((w2 !i64-vec) (every-text y all all (fx- depth 1) (fx+ (fx* i 11) 5) w1)))
+      (every-text s (cdr pieces) all depth (fx+ i 1) w2))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Number in `0..n-1` from the high bits of state `x`.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 4096) n))
+
+;; Member of `xs` chosen by state `x`.
+(def- choose ((x i64) (xs (list str))) -> str
+  (nth (pick x (len xs)) xs))
+
+;; Random license, sometimes a malformed one.
+(def- random-name ((x i64)) -> str
+  (choose x (list "MIT" "Apache-2.0" "GPL-2.0-only" "0BSD" "a" "-" "." "LicenseRef-x" "LicenseRef-MIT.1" "DocumentRef-d:LicenseRef-y"
+                  "Android" "ORacle" "withal" "LicenseRef" "DocumentRef-and:LicenseRef-or" "AND-1" "GPL-2.0+" "a+" "MIT" "ISC" "Zlib" "X11"
+                  "LicenseRef-" "DocumentRef-q" "and" "a++" "LicenseRef-a+" "licenseref-z")))
+
+;; Random white space of at least `n` bytes for `n` = 0 or 1, now and then a tab.
+(def- gap ((x i64) (n i64)) -> str
+  (choose x (if (fx= n 1) (list " " " " " " "  " "   " " \t " "\t" " ") (list "" "" "" "" " " "  " "" "\t"))))
+
+;; Random expression with at most `depth` levels.
+(def- random-text ((x i64) (depth i64)) -> str
+  (let ((k (pick x (if (fx<= depth 0) 3 7))) (y (next x)) (z (next (fx+ x 977))))
+    (cond
+      ((fx< k 2) (random-name y))
+      ((fx= k 2) (cat (random-name y) (gap z 1) (choose (next y) (list "WITH" "WITH" "WITH" "with")) (gap y 1)
+                      (choose (next z) (list "Classpath-exception-2.0" "e" "LLVM-exception" "LicenseRef-e" "OR"))))
+      ((fx= k 3) (cat "(" (gap y 0) (random-text z (fx- depth 1)) (gap (next y) 0) ")"))
+      (t (cat (random-text y (fx- depth 1)) (gap z 1) (choose (next z) (list "AND" "OR" "AND" "OR" "AND" "OR" "and" "or" "And")) (gap (next y) 1)
+              (random-text (next (next z)) (fx- depth 1)))))))
+
+;; `s` with `x` in place of byte `i`.
+(def- replace ((s str) (i i64) (x str)) -> str
+  (cat (sub s 0 i) x (sub s (fx+ i 1) (len s))))
+
+;; `n` random expressions under all flags and small budgets, each also with one byte replaced and with one removed.
+(def- random-loop ((n i64) (x i64) (w !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((s (random-text x 4)) (y (next (fx+ x n))) (flags (pick y 8)) (depth (fx+ 1 (pick (next y) 4))) (terms (fx+ 1 (pick (next (next y)) 12)))
+           (i (pick (fx+ y 13) (len s))) (c (if (fx= (mod n 2) 0) (choose y (list "(" ")" "+" ":" " " "\t" "-" "A" "_" "R")) (chr (pick y 256))))
+           ((w1 !i64-vec) (compare! s flags depth terms n w)) ((w2 !i64-vec) (compare! (replace s i c) flags depth terms (fx+ n 1) w1)))
+      (random-loop (fx- n 1) (next y) (compare! (replace s (pick (next (fx+ y 5)) (len s)) "") flags depth terms (fx+ n 2) w2)))))
+
+;; Every byte value from `b` on, before, inside and after tokens.
+(def- every-byte ((b i64) (w !i64-vec)) -> !i64-vec
+  (if (fx>= b 256) w
+    (let* ((c (chr b)) (f (if (fx= (mod b 2) 0) 0 7))
+           ((w1 !i64-vec) (compare! (cat c "MIT") 0 2 3 b (compare! (cat c "MIT") 7 2 3 b w)))
+           ((w2 !i64-vec) (compare! (cat "MIT" c) 0 2 3 b (compare! (cat "MIT" c) 7 2 3 b w1)))
+           ((w3 !i64-vec) (compare! (cat "M" c "T") 0 2 3 b (compare! (cat "a+" c) 7 2 3 b w2)))
+           ((w4 !i64-vec) (compare! (cat "a OR" c "b") 0 2 3 b (compare! (cat "a OR" c "b") 7 2 3 b w3)))
+           ((w5 !i64-vec) (compare! (cat "LicenseRef-" c) f 2 3 b (compare! (cat "LicenseRef-a" c) f 2 3 b w4)))
+           ((w6 !i64-vec) (compare! (cat "DocumentRef-a" c "LicenseRef-a") 1 2 3 b (compare! (cat "DocumentRef-" c ":LicenseRef-a") 1 2 3 b w5)))
+           ((w7 !i64-vec) (compare! (cat "a WITH " c) f 2 3 b (compare! (cat "a WITH b" c) f 2 3 b (compare! (cat "(a)" c "b") f 2 3 b w6)))))
+      (every-byte (fx+ b 1) w7))))
+
+;; Every spelling of the operators, alone, between licenses and after WITH, under every flag word.
+(def- spellings ((ops (list str)) (f i64) (w !i64-vec)) -> !i64-vec
+  (cond
+    ((null ops) w)
+    ((fx>= f 8) (spellings (cdr ops) 0 w))
+    (t (let* ((o (car ops)) ((w1 !i64-vec) (compare! (cat "a " o " b") f 2 3 f (compare! o f 2 3 f w)))
+              ((w2 !i64-vec) (compare! (cat "(a)" o "(b)") f 2 3 f (compare! (cat "a WITH " o) f 2 3 f w1))))
+         (spellings ops (fx+ f 1) (compare! (cat "a WITH b " o " c") f 2 3 f w2))))))
+
+;; All reference comparisons, through one reused meta buffer.
+(def test-reference () -> i64
+  (let* ((all (list " " "(" ")" "+" ":" "a" "AND" "or" "WITH" "LicenseRef-" "DocumentRef-"))
+         (few (list " " "(" ")" "a" " AND " "WITH " "+"))
+         ((w1 !i64-vec) (every-text "" all all 4 0 (compare! "" 0 2 3 0 (dirty))))
+         ((w2 !i64-vec) (every-text "" few few 6 3 w1))
+         ((w3 !i64-vec) (spellings (list "and" "And" "aNd" "anD" "ANd" "AnD" "aND" "AND" "or" "Or" "oR" "OR" "with" "With" "wIth" "wiTh" "witH"
+                                         "WIth" "WiTh" "WitH" "wITh" "wItH" "wiTH" "WITh" "WItH" "WiTH" "wITH" "WITH" "ands" "xor" "wit") 0 w2))
+         ((w4 !i64-vec) (random-loop 40000 20240507 (every-byte 0 w3))))
+    (eq! "reference" (i64-vec-ref w4 10) 7777)))
+
+;; ============================================================================
+;; Allocation probe and entry point
+;; ============================================================================
+
+;; One round over every public function that must not allocate, `n` times; returns how many rounds went wrong.
+(def- spin ((n i64) (v &u8-vec) (end i64) (out !u8-vec) (w !i64-vec) (wrong i64)) -> i64
+  (if (fx<= n 0) wrong
+    (let* ((flags (fx+ (x/FLAG-ALLOW-DOCUMENT-REF) (fx+ (x/FLAG-CASE-INSENSITIVE-OPS) (x/FLAG-ALLOW-TABS))))
+           ((w1 !i64-vec) (x/spdx-validate-into v 2 (fx- end 1) 99 4 9 flags w)) (r1 (x/spdx-meta-rc w1))
+           ((w2 !i64-vec) (x/spdx-validate-into v 2 end 99 4 9 flags w1)) (r2 (x/spdx-meta-rc w2))
+           (r3 (x/spdx-validate v 2 end 99 1 9 flags)) (ok1 (x/spdx-valid? v 2 end 99 4 9 flags)) (size (x/spdx-canonical-size v 2 end 99 4 9 flags))
+           (r4 (x/spdx-emit-check 60 1 v 2 end 99 4 9 flags)) ((o1 !u8-vec) (x/spdx-emit-canonical-into out 3 v 2 end 99 4 9 flags))
+           ((o2 !u8-vec) (x/spdx-emit-canonical-into o1 0 v 0 end 99 4 9 flags)) (msg (x/spdx-err-msg r3))
+           (ok2 (and (fx= r1 -15) (fx= r2 0) (fx= r3 -16) (fx= (x/spdx-validate v 2 end 99 4 9 flags) 0) ok1 (fx= size r4) (fx= (u8-vec-ref o2 3) 40) (fx= (byte msg 0) 110))))
+      (spin (fx- n 1) v end o2 w2 (if ok2 wrong (fx+ wrong 1))))))
+
+;; `n` rounds over a text that uses every token kind; the bytes before it make `start` 0 invalid.
+(def- gc-probe ((n i64)) -> i64
+  (let ((s "))(( a+ with b )or\tDocumentRef-c:LicenseRef-d and e)"))
+    (spin n (vec-of s) (len s) (u8-vec-make 64 0) (x/spdx-meta-new) 0)))
+
+;; Setup alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (if (fx= (gc-probe 0) 0) "SPDX_CHECKED_ALLOC_OK" "SPDX_CHECKED_ALLOC_BAD"))
+
+;; The same setup plus 10,000 rounds; the runner requires exactly the same allocation.
+(def gc-probe-10000 () -> str
+  (if (fx= (gc-probe 10000) 0) "SPDX_CHECKED_ALLOC_OK" "SPDX_CHECKED_ALLOC_BAD"))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-valid) (test-valid-flags) (test-tokens) (test-structure) (test-budgets) (test-reuse) (test-arguments) (test-write-offsets) (test-large)
+    (test-messages) (test-reference) (eq! "reuse probe" (gc-probe 100) 0)
+    "SPDX_CHECKED_OK ALL_TESTS_PASSED"))
