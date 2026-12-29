@@ -1,0 +1,151 @@
+;;; Glyph atlas parity cases: LUT, span runs, pattern tables, theme palettes, and guarded blitters.
+;;; Answers come from an independent Python oracle (table replication and pixel simulation), which
+;;; shares no code with these modules and is not needed to run this suite. Every case prints the
+;;; value the library computed under its own LABEL=VALUE key; a wrong case prints WRONG and the
+;;; program still finishes. No file I/O, no networking, pure Alien only.
+(import browser.glyph_atlas :as ga)
+(import browser.limits :as lim)
+(import raster_scan :as r)
+(import show :as w)
+
+;; One-pass summary of a guarded buffer: guard flag for the last 16 bytes plus body sum.
+;; Position-sensitive rolling hash (base 131 mod 2147483647) over all bytes plus trailing 0x5a guard check.
+(def- summarize ((v u8-vec) (body i64) (n i64) (i i64) (h i64) (ok bool)) -> str
+  (if (fx>= i n) (cat (w/flag ok) ":" (str h))
+    (summarize v body n (fx+ i 1) (fxmod (fx+ (fx* h 131) (u8-vec-ref v i)) 2147483647)
+      (and ok (or (fx< i body) (fx= (u8-vec-ref v i) 90))))))
+
+;; Fast 3x5 blitter summary for one character at the origin.
+(def- fast-sum ((txt str) (sc i64) (rgba i64)) -> str
+  (let* (((out !u8-vec) (ga/draw-text-fast-buf! (w/make-guarded 1040) 16 16 (r/clip-rect 0 0 16 16) (ga/make-glyph3x5-lut) txt 0 0 sc rgba)))
+    (summarize out 1024 1040 0 0 t)))
+
+;; Spans blitter summary with prebuilt spans.
+(def- spans-sum ((txt str) (sc i64) (rgba i64)) -> str
+  (let* ((sps (ga/make-text-spans sc rgba))
+         ((out !u8-vec) (ga/draw-text-fast-spans-buf! (w/make-guarded 1040) 16 16 (r/clip-rect 0 0 16 16) (ga/make-glyph3x5-lut) txt 0 0 sc rgba (at sps 0) (at sps 1) (at sps 2))))
+    (summarize out 1024 1040 0 0 t)))
+
+;; XY blitter summary.
+(def- xy-sum ((txt str) (sc i64) (rgba i64)) -> str
+  (let* (((out !u8-vec) (ga/draw-text-fast-xy! (w/make-guarded 1040) 16 16 0 0 16 16 txt 0 0 sc rgba)))
+    (summarize out 1024 1040 0 0 t)))
+
+;; Pattern-8 sc=2 blitter summary.
+(def- pat8-sum ((txt str) (fg i64) (bg i64)) -> str
+  (let* (((out !u8-vec) (ga/draw-text-pat8-sc2! (w/make-guarded 2064) 32 (ga/make-glyph3x5-lut) (ga/make-text-pat8-sc2 fg bg) txt 0 0)))
+    (summarize out 2048 2064 0 0 t)))
+
+;; Pattern-8 range blitter summary for [i0, i1).
+(def- pat8-range-sum ((txt str) (i0 i64) (i1 i64) (fg i64) (bg i64)) -> str
+  (let* (((out !u8-vec) (ga/draw-text-pat8-sc2-range! (w/make-guarded 2064) 32 (ga/make-glyph3x5-lut) (ga/make-text-pat8-sc2 fg bg) txt i0 i1 0 0)))
+    (summarize out 2048 2064 0 0 t)))
+
+;; Pattern-64 sc=2 blitter summary.
+(def- pat64-sum ((txt str) (fg i64) (bg i64)) -> str
+  (let* (((out !u8-vec) (ga/draw-text-pat64-sc2! (w/make-guarded 2064) 32 (ga/make-glyph3x5-lut) (ga/make-text-pat64-sc2 fg bg) txt 0 0)))
+    (summarize out 2048 2064 0 0 t)))
+
+;; Pattern-64 range blitter summary for [i0, i1).
+(def- pat64-range-sum ((txt str) (i0 i64) (i1 i64) (fg i64) (bg i64)) -> str
+  (let* (((out !u8-vec) (ga/draw-text-pat64-sc2-range! (w/make-guarded 2064) 32 (ga/make-glyph3x5-lut) (ga/make-text-pat64-sc2 fg bg) txt i0 i1 0 0)))
+    (summarize out 2048 2064 0 0 t)))
+
+
+;; First k entries of a string vector (used to build the 71-entry pat64 refusal input).
+(def- take-vec-go ((src (vec str)) (i i64) (k i64) (acc (list str))) -> (vec str)
+  (if (fx>= i k) (lim/lim-rev->vec acc) (take-vec-go src (fx+ i 1) k (cons (at src i) acc))))
+
+;; Spans blitter with an 11-byte third span (first refused length below 12 at sc=1): must leave the buffer untouched.
+(def- spans-wrong-sum () -> str
+  (let* ((sps (ga/make-text-spans 1 4278190335))
+         ((out !u8-vec) (ga/draw-text-fast-spans-buf! (w/make-guarded 1040) 16 16 (r/clip-rect 0 0 16 16) (ga/make-glyph3x5-lut) "A" 0 0 1 4278190335 (at sps 0) (at sps 1) "0123456789A")))
+    (summarize out 1024 1040 0 0 t)))
+
+;; Pattern-8 blitter with only 7 entries: must leave the buffer untouched.
+(def- pat8-wrong-sum () -> str
+  (let* ((p (ga/make-text-pat8-sc2 4278190335 0))
+         ((out !u8-vec) (ga/draw-text-pat8-sc2! (w/make-guarded 2064) 32 (ga/make-glyph3x5-lut) (vec (at p 0) (at p 1) (at p 2) (at p 3) (at p 4) (at p 5) (at p 6)) "A" 0 0)))
+    (summarize out 2048 2064 0 0 t)))
+
+;; Pattern-64 blitter with the 8-entry table: must leave the buffer untouched.
+(def- pat64-wrong-sum () -> str
+  (let* ((p71 (take-vec-go (ga/make-text-pat64-sc2 4278190335 0) 0 71 nil))
+         ((out !u8-vec) (ga/draw-text-pat64-sc2! (w/make-guarded 2064) 32 (ga/make-glyph3x5-lut) p71 "AB" 0 0)))
+    (summarize out 2048 2064 0 0 t)))
+
+;; Fast blitter with transparent alpha: must leave the buffer untouched.
+(def- alpha0-sum () -> str
+  (let* (((out !u8-vec) (ga/draw-text-fast-buf! (w/make-guarded 1040) 16 16 (r/clip-rect 0 0 16 16) (ga/make-glyph3x5-lut) "A" 0 0 1 0)))
+    (summarize out 1024 1040 0 0 t)))
+
+(def- rows () -> str !try
+  (cat
+    (w/check "theme.dark.bg" (str (ga/themepalette-bg (ga/theme-dark))) "236000767")
+    (w/check "theme.dark.surface" (str (ga/themepalette-surface (ga/theme-dark))) "370877183")
+    (w/check "theme.dark.fg" (str (ga/themepalette-fg (ga/theme-dark))) "3874354175")
+    (w/check "theme.dark.accent" (str (ga/themepalette-accent (ga/theme-dark))) "1484259327")
+    (w/check "theme.dark.border" (str (ga/themepalette-border (ga/theme-dark))) "808861183")
+    (w/check "theme.dark.selection" (str (ga/themepalette-selection (ga/theme-dark))) "1484259168")
+    (w/check "theme.dark.focus" (str (ga/themepalette-focus (ga/theme-dark))) "1484259327")
+    (w/check "theme.light.bg" (str (ga/themepalette-bg (ga/theme-light))) "4294967295")
+    (w/check "theme.light.surface" (str (ga/themepalette-surface (ga/theme-light))) "4143381759")
+    (w/check "theme.light.fg" (str (ga/themepalette-fg (ga/theme-light))) "522394367")
+    (w/check "theme.light.accent" (str (ga/themepalette-accent (ga/theme-light))) "164716543")
+    (w/check "theme.light.border" (str (ga/themepalette-border (ga/theme-light))) "3487344639")
+    (w/check "theme.light.selection" (str (ga/themepalette-selection (ga/theme-light))) "164716368")
+    (w/check "theme.light.focus" (str (ga/themepalette-focus (ga/theme-light))) "164716543")
+    (w/check "lut.len" (str (i64-vec-len (ga/make-glyph3x5-lut))) "128")
+    (w/check "lut.0" (str (i64-vec-ref (ga/make-glyph3x5-lut) 0)) "11114")
+    (w/check "lut.31" (str (i64-vec-ref (ga/make-glyph3x5-lut) 31)) "11114")
+    (w/check "lut.space" (str (i64-vec-ref (ga/make-glyph3x5-lut) 32)) "0")
+    (w/check "lut.A" (str (i64-vec-ref (ga/make-glyph3x5-lut) 65)) "11117")
+    (w/check "lut.Z" (str (i64-vec-ref (ga/make-glyph3x5-lut) 90)) "29351")
+    (w/check "lut.zero" (str (i64-vec-ref (ga/make-glyph3x5-lut) 48)) "11114")
+    (w/check "lut.nine" (str (i64-vec-ref (ga/make-glyph3x5-lut) 57)) "11150")
+    (w/check "lut.a" (str (i64-vec-ref (ga/make-glyph3x5-lut) 97)) "11117")
+    (w/check "lut.z" (str (i64-vec-ref (ga/make-glyph3x5-lut) 122)) "29351")
+    (w/check "lut.del" (str (i64-vec-ref (ga/make-glyph3x5-lut) 127)) "11114")
+    (w/check "lut.tilde" (str (i64-vec-ref (ga/make-glyph3x5-lut) 126)) "11114")
+    (w/check "spans.len" (str (len (ga/make-text-spans 2 4278190335))) "3")
+    (w/check "spans.sc0" (str (len (at (ga/make-text-spans 0 4278190335) 0))) "0")
+    (w/check "spans.sc1" (str (len (at (ga/make-text-spans 1 4278190335) 0))) "4")
+    (w/check "spans.sc2.sp1" (str (len (at (ga/make-text-spans 2 4278190335) 0))) "8")
+    (w/check "spans.sc2.sp2" (str (len (at (ga/make-text-spans 2 4278190335) 1))) "16")
+    (w/check "spans.sc2.sp3" (str (len (at (ga/make-text-spans 2 4278190335) 2))) "24")
+    (w/check "spans.sc2.hex" (w/hex (at (ga/make-text-spans 2 4278190335) 0)) "ff0000ffff0000ff")
+    (w/check "spans.sc2.hex2" (w/hex (at (ga/make-text-spans 2 4278190335) 1)) "ff0000ffff0000ffff0000ffff0000ff")
+    (w/check "spans.sc64" (str (len (at (ga/make-text-spans 64 4278190335) 0))) "256")
+    (w/check "spans.sc65" (str (len (at (ga/make-text-spans 65 4278190335) 0))) "256")
+    (w/check "spans.neg" (str (len (at (ga/make-text-spans -5 4278190335) 0))) "0")
+    (w/check "pat8.len" (str (len (ga/make-text-pat8-sc2 4278190335 0))) "8")
+    (w/check "pat8.0.len" (str (len (at (ga/make-text-pat8-sc2 4278190335 0) 0))) "0")
+    (w/check "pat8.1.len" (str (len (at (ga/make-text-pat8-sc2 4278190335 0) 1))) "24")
+    (w/check "pat64.len" (str (len (ga/make-text-pat64-sc2 4278190335 0))) "72")
+    (w/check "pat64.0.len" (str (len (at (ga/make-text-pat64-sc2 4278190335 0) 0))) "0")
+    (w/check "pat64.1.len" (str (len (at (ga/make-text-pat64-sc2 4278190335 0) 1))) "56")
+    (w/check "atlas.count" (str (ga/glyphatlas-count (ga/glyph-atlas-new))) "0")
+    (w/check "atlas.lookup.empty" (w/flag (null (ga/glyph-atlas-lookup (ga/glyph-atlas-new) 65 12))) "yes")
+    (w/check "atlas.lookup.low" (w/flag (null (ga/glyph-atlas-lookup (ga/glyph-atlas-new) 65 5))) "yes")
+    (w/check "atlas.lookup.hi" (w/flag (null (ga/glyph-atlas-lookup (ga/glyph-atlas-new) 65 97))) "yes")
+    (w/check "draw.fast.ok" (fast-sum "A" 1 4278190335) "yes:1022138640")
+    (w/check "draw.fast.asym" (fast-sum "A" 1 305420031) "yes:1292305902")
+    (w/check "draw.fast.two" (fast-sum "AB" 1 4278190335) "yes:1522539398")
+    (w/check "draw.fast.sc2" (fast-sum "A" 2 4278190335) "yes:132551822")
+    (w/check "draw.fast.sc0" (fast-sum "A" 0 4278190335) "yes:1289262998")
+    (w/check "draw.fast.sc65" (fast-sum "F" 65 4278190335) "yes:1289262998")
+    (w/check "draw.fast.sc64" (fast-sum "F" 64 4278190335) "yes:1901702967")
+    (w/check "draw.fast.empty" (fast-sum "" 1 4278190335) "yes:1289262998")
+    (w/check "draw.spans.ok" (spans-sum "A" 1 4278190335) "yes:1022138640")
+    (w/check "draw.xy.ok" (xy-sum "A" 1 4278190335) "yes:1022138640")
+    (w/check "draw.pat8.ok" (pat8-sum "A" 4278190335 0) "yes:770588852")
+    (w/check "draw.pat8.range" (pat8-range-sum "AB" 1 2 4278190335 0) "yes:1859016419")
+    (w/check "draw.pat64.ok" (pat64-sum "AB" 4278190335 0) "yes:1134837098")
+    (w/check "draw.pat64.range" (pat64-range-sum "AB" 0 1 4278190335 0) "yes:770588852")
+    (w/check "draw.spans.wrong" (spans-wrong-sum) "yes:1289262998")
+    (w/check "draw.pat8.wronglen" (pat8-wrong-sum) "yes:1782023603")
+    (w/check "draw.pat64.wronglen" (pat64-wrong-sum) "yes:1782023603")
+    (w/check "draw.alpha0" (alpha0-sum) "yes:1289262998")
+    ))
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (rows)))

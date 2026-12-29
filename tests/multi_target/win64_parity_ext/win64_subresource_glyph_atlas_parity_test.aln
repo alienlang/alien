@@ -1,0 +1,238 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux bit-for-bit parity for two uncovered pure-Alien modules:
+;;;   1. browser.subresource (lib/browser/subresource.aln)
+;;;   2. browser.glyph_atlas (lib/browser/glyph_atlas.aln)
+;;; Each fixture prints the value the library computed under its own LABEL=VALUE key and pins every
+;;; byte to an independent Python oracle (hashlib SHA-256 with base64, and pixel simulation for the
+;;; 3x5 blitters); the suite re-checks the Linux -O1 transcript against the expected tables here.
+;;; Covered: browser.subresource (74 rows) -- 3 kind constants, 6 SRI hash rows (empty, short, and
+;;; pattern inputs), 15 token-validity rows (valid base64/hex/upper-hex, empty, short, too-long
+;;; base64/hex, missing pad, bad char, bad pad bits, short/bad hex, bad prefix, sha384), 14 SRI
+;;; verify rows (base64/hex/upper-hex hits, first-of-two and second-of-two multi-token, tail-byte
+;;; mismatch, invalid, stronger sha384 and sha512 AFTER a valid sha256 token to prove downgrade
+;;; refusal, tab/CR/LF whitespace, empty, and 16 vs 17 token limit), 14 stylesheet verify rows
+;;; (empty, at/over cap 10, whitespace skip, match, mismatch, invalid, stronger sha384 after valid
+;;; sha256, cap 0 empty/one, 524288 at/over and clamped cap), 18 HTML plan rows (empty, text, css,
+;;; img, both, non-adjacent /a.png /b.png /a.png dedup, CAP_NET false, CAP_IMG false with both css
+;;; and img so css passes while img blocks, bad base, cap 0, clamp 99, 8/9 css cap, 24/25 img cap),
+;;; and 4 plan-urls rows (empty, one, 64 at cap, 65 over). browser.glyph_atlas (65 rows) -- 14 theme
+;;; rows, 12 LUT rows, 11 span rows, 6 pattern table rows, 4 empty-atlas smoke rows (count 0 plus
+;;; empty-atlas lookup misses at 12, 5, and 97), and 18 guarded draw rows summarized with a
+;;; position-sensitive rolling hash (base 131 mod 2^31-1) so byte/channel swaps fail immediately
+;;; (fast sc=1 red and asymmetric 0x123456ff, two chars, sc=2, sc=64 'F', sc=65 'F' unchanged, sc=0,
+;;; empty, spans, xy, pat8 full/range, pat64 pair/tail, 11-byte third span refusal, 7-entry pat8
+;;; refusal, 71-entry pat64 refusal, and alpha=0 unchanged).
+;;; Not covered: browser.subresource -- subresource-ingest-image and subresource-ingest-image-sri
+;;; (need a live BrowserSession and image decoder), caller caps between 1 and the maximum and custom
+;;; BrowserLimits in subresource-plan-urls, subresource-plan-urls query/fragment/allowlist matrix
+;;; beyond same-origin count checks, HTML foreign content/comments/CDATA/raw-text/template/candidate
+;;; caps (256), and the 16 MiB scan budget. browser.glyph_atlas -- populated glyph-atlas-lookup hits
+;;; and 6..96 px lookup range boundaries, glyph-atlas-warm-ascii, glyph-atlas-warm-text,
+;;; glyph-atlas-warm-metrics, glyph-atlas-ensure-text, glyph-atlas-covers-text?,
+;;; glyph-atlas-draw-text!, glyph-atlas-draw-text-fallback!, glyph-atlas-measure-q4, and
+;;; glyph-atlas-draw-xy! (populating an atlas requires a real TrueType font), pattern width and
+;;; text-length caps (16384), and non-opaque/non-transparent alpha blend sums.
+;;; This Not covered list names known gaps and may not be exhaustive. lib/ is untouched
+;;; (git diff lib/ = 0 lines).
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_subresource_glyph_atlas_parity_test.aln [--no-skip]
+;;; Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and the number of LABEL=VALUE lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "subresource" 74) (cons "glyph_atlas" 65)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Label of one transcript line, the text before its first `=`.
+(def- first-word ((line str)) -> str
+  (let ((eq (string-find line "=" 0)))
+    (if (fx< eq 0) line (sub line 0 eq))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Split text on newline, dropping one trailing empty element from the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Parse expected rows into a (label -> value) map for fast lookup.
+(def- want-map ((rows (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null rows) acc (want-map (cdr rows) (put acc (car (car rows)) (cdr (car rows))))))
+
+;; Strictly validate every LABEL=VALUE line: no duplicates, no unknown, no wrong value, no missing.
+(def- check-rows-loop ((lines (list str)) (want (map str str)) (seen (map str bool)) (count i64)) -> str
+  (if (null lines)
+    (if (fx= count (map-len want)) ""
+      (cat "missing rows: got " (str count) " expected " (str (map-len want))))
+    (let* ((line (car lines))
+           (eq (string-find line "=" 0)))
+      (if (fx<= eq 0)
+        (cat "malformed row: " line)
+        (let* ((k (sub line 0 eq))
+               (v (sub line (fx+ eq 1) (len line))))
+          (cond
+            ((has seen k) (cat "duplicate row: " k))
+            ((not (has want k)) (cat "unknown row: " k))
+            ((not (equal (get-or want k "") v))
+             (cat "wrong value for " k ": got=" v " want=" (get-or want k "")))
+            (t (check-rows-loop (cdr lines) want (put seen k t) (fx+ count 1)))))))))
+
+;; Strict row checker entry: returns "" when valid, or an explicit failure message.
+(def- check-rows ((text str) (want-rows (list (pair str str)))) -> str
+  (if (not (s/ends-with text "\ncomplete\n"))
+    "missing trailing complete line"
+    (let ((lines (split-lines (sub text 0 (fx- (len text) 9)))))
+      (check-rows-loop lines (want-map want-rows (map)) (map) 0))))
+
+;; Negative control proving the strict row checker rejects duplicate, missing, unknown, and wrong rows.
+(def- row-checker-self-test? () -> bool
+  (let* ((want (list (cons "a" "1") (cons "b" "2")))
+         (good "a=1\nb=2\ncomplete\n")
+         (dup "a=1\na=1\nb=2\ncomplete\n")
+         (miss "a=1\ncomplete\n")
+         (unk "a=1\nb=2\nc=3\ncomplete\n")
+         (wrong "a=1\nb=9\ncomplete\n"))
+    (and (equal (check-rows good want) "")
+         (s/starts-with (check-rows dup want) "duplicate row:")
+         (s/starts-with (check-rows miss want) "missing rows:")
+         (s/starts-with (check-rows unk want) "unknown row:")
+         (s/starts-with (check-rows wrong want) "wrong value for b:"))))
+
+;; Expected LABEL=VALUE tables kept in this file (not imported by the fixtures).
+(def- expected-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "subresource") (list (cons "const.image" "0") (cons "const.style" "1") (cons "const.font" "2") (cons "sri.empty" "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=") (cons "sri.a" "sha256-ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs=") (cons "sri.abc" "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=") (cons "sri.hello" "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=") (cons "sri.rep100" "sha256-Cey268i878cz9vLsRPeRq+7WqZ7fDMMVGWN4mK69Utg=") (cons "sri.pat100" "sha256-vOCv8Zz1qmp0aaMNYdBOQ3bku/Y4EFLunn8zklyVTVI=") (cons "tok.b64.valid" "yes") (cons "tok.b64.alt" "yes") (cons "tok.hex.valid" "yes") (cons "tok.empty" "no") (cons "tok.short" "no") (cons "tok.nopad" "no") (cons "tok.badchar" "no") (cons "tok.badpad" "no") (cons "tok.hex.short" "no") (cons "tok.hex.bad" "no") (cons "tok.prefix" "no") (cons "tok.sha384" "no") (cons "tok.hex.upper" "yes") (cons "tok.b64.long" "no") (cons "tok.hex.long" "no") (cons "ver.ok.b64" "ok yes") (cons "ver.ok.hex" "ok yes") (cons "ver.ok.multi" "ok yes") (cons "ver.mismatch" "err ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute") (cons "ver.invalid" "err ERR_SRI_INVALID: no supported sha256 integrity token") (cons "ver.stronger" "err ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade") (cons "ver.stronger512" "err ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade") (cons "ver.ws" "ok yes") (cons "ver.ok.first" "ok yes") (cons "ver.ok.hex.upper" "ok yes") (cons "ver.mismatch.tail" "err ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute") (cons "ver.empty" "err ERR_SRI_INVALID: no supported sha256 integrity token") (cons "ver.limit16" "ok yes") (cons "ver.limit17" "err ERR_SRI_LIMIT: too many integrity tokens") (cons "css.empty" "ok empty") (cons "css.at-cap" "ok 30313233343536373839") (cons "css.over" "err ERR_LIMIT: stylesheet exceeds max CSS bytes") (cons "css.skip-ws" "ok 616263") (cons "css.match" "ok 616263") (cons "css.mismatch" "err ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute") (cons "css.invalid" "err ERR_SRI_INVALID: no supported sha256 integrity token") (cons "css.stronger" "err ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade") (cons "css.cap0.empty" "ok empty") (cons "css.cap0.one" "err ERR_LIMIT: stylesheet exceeds max CSS bytes") (cons "css.hi.at" "ok 524288:ec8bb338811bbf800a8b5e507d06e08a1d9d05bde74294f6f7388f3bbfba82e5") (cons "css.hi.over" "err ERR_LIMIT: stylesheet exceeds max CSS bytes") (cons "css.hi-clamp" "ok 524288:ec8bb338811bbf800a8b5e507d06e08a1d9d05bde74294f6f7388f3bbfba82e5") (cons "css.hi-clamp-over" "err ERR_LIMIT: stylesheet exceeds max CSS bytes") (cons "html.empty" "0:0:||") (cons "html.text" "0:0:||") (cons "html.css1" "1:0:https://app.example/a.css||") (cons "html.img1" "1:0:https://app.example/i.png||") (cons "html.both" "2:0:https://app.example/a.css https://app.example/i.png||") (cons "html.dedup" "2:0:https://app.example/a.png https://app.example/b.png||") (cons "html.capnet-false" "0:2:||/a.css|ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability /i.png|ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability") (cons "html.capimg-false" "1:1:https://app.example/a.css||/i.png|ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability") (cons "html.badbase" "0:1:||notaurl|ERR_URL: scheme") (cons "html.css-cap0" "0:1:||/a.css|ERR_LIMIT: max stylesheets exceeded") (cons "html.img-cap0" "0:1:||/i.png|ERR_LIMIT: max images exceeded") (cons "html.css-cap-clamp" "1:0:https://app.example/a.css||") (cons "html.css-cap-at" "8:0:https://app.example/c0.css https://app.example/c1.css https://app.example/c2.css https://app.example/c3.css https://app.example/c4.css https://app.example/c5.css https://app.example/c6.css https://app.example/c7.css||") (cons "html.css-cap-over" "8:1:https://app.example/c0.css https://app.example/c1.css https://app.example/c2.css https://app.example/c3.css https://app.example/c4.css https://app.example/c5.css https://app.example/c6.css https://app.example/c7.css||/c8.css|ERR_LIMIT: max stylesheets exceeded") (cons "html.img-cap-at" "24:0:https://app.example/i0.png https://app.example/i1.png https://app.example/i2.png https://app.example/i3.png https://app.example/i4.png https://app.example/i5.png https://app.example/i6.png https://app.example/i7.png https://app.example/i8.png https://app.example/i9.png https://app.example/i10.png https://app.example/i11.png https://app.example/i12.png https://app.example/i13.png https://app.example/i14.png https://app.example/i15.png https://app.example/i16.png https://app.example/i17.png https://app.example/i18.png https://app.example/i19.png https://app.example/i20.png https://app.example/i21.png https://app.example/i22.png https://app.example/i23.png||") (cons "html.img-cap-over" "24:1:https://app.example/i0.png https://app.example/i1.png https://app.example/i2.png https://app.example/i3.png https://app.example/i4.png https://app.example/i5.png https://app.example/i6.png https://app.example/i7.png https://app.example/i8.png https://app.example/i9.png https://app.example/i10.png https://app.example/i11.png https://app.example/i12.png https://app.example/i13.png https://app.example/i14.png https://app.example/i15.png https://app.example/i16.png https://app.example/i17.png https://app.example/i18.png https://app.example/i19.png https://app.example/i20.png https://app.example/i21.png https://app.example/i22.png https://app.example/i23.png||/i24.png|ERR_LIMIT: max images exceeded") (cons "html.css-clamp9" "8:1:https://app.example/c0.css https://app.example/c1.css https://app.example/c2.css https://app.example/c3.css https://app.example/c4.css https://app.example/c5.css https://app.example/c6.css https://app.example/c7.css||/c8.css|ERR_LIMIT: max stylesheets exceeded") (cons "html.img-clamp25" "24:1:https://app.example/i0.png https://app.example/i1.png https://app.example/i2.png https://app.example/i3.png https://app.example/i4.png https://app.example/i5.png https://app.example/i6.png https://app.example/i7.png https://app.example/i8.png https://app.example/i9.png https://app.example/i10.png https://app.example/i11.png https://app.example/i12.png https://app.example/i13.png https://app.example/i14.png https://app.example/i15.png https://app.example/i16.png https://app.example/i17.png https://app.example/i18.png https://app.example/i19.png https://app.example/i20.png https://app.example/i21.png https://app.example/i22.png https://app.example/i23.png||/i24.png|ERR_LIMIT: max images exceeded") (cons "urls.empty" "0:0:||") (cons "urls.one" "1:0:https://app.example/i0.png||") (cons "urls.at64" "64:0") (cons "urls.over65" "64:1:ERR_LIMIT: max_subresources exceeded")))
+    ((equal name "glyph_atlas") (list (cons "theme.dark.bg" "236000767") (cons "theme.dark.surface" "370877183") (cons "theme.dark.fg" "3874354175") (cons "theme.dark.accent" "1484259327") (cons "theme.dark.border" "808861183") (cons "theme.dark.selection" "1484259168") (cons "theme.dark.focus" "1484259327") (cons "theme.light.bg" "4294967295") (cons "theme.light.surface" "4143381759") (cons "theme.light.fg" "522394367") (cons "theme.light.accent" "164716543") (cons "theme.light.border" "3487344639") (cons "theme.light.selection" "164716368") (cons "theme.light.focus" "164716543") (cons "lut.len" "128") (cons "lut.0" "11114") (cons "lut.31" "11114") (cons "lut.space" "0") (cons "lut.A" "11117") (cons "lut.Z" "29351") (cons "lut.zero" "11114") (cons "lut.nine" "11150") (cons "lut.a" "11117") (cons "lut.z" "29351") (cons "lut.del" "11114") (cons "lut.tilde" "11114") (cons "spans.len" "3") (cons "spans.sc0" "0") (cons "spans.sc1" "4") (cons "spans.sc2.sp1" "8") (cons "spans.sc2.sp2" "16") (cons "spans.sc2.sp3" "24") (cons "spans.sc2.hex" "ff0000ffff0000ff") (cons "spans.sc2.hex2" "ff0000ffff0000ffff0000ffff0000ff") (cons "spans.sc64" "256") (cons "spans.sc65" "256") (cons "spans.neg" "0") (cons "pat8.len" "8") (cons "pat8.0.len" "0") (cons "pat8.1.len" "24") (cons "pat64.len" "72") (cons "pat64.0.len" "0") (cons "pat64.1.len" "56") (cons "atlas.count" "0") (cons "atlas.lookup.empty" "yes") (cons "atlas.lookup.low" "yes") (cons "atlas.lookup.hi" "yes") (cons "draw.fast.ok" "yes:1022138640") (cons "draw.fast.asym" "yes:1292305902") (cons "draw.fast.two" "yes:1522539398") (cons "draw.fast.sc2" "yes:132551822") (cons "draw.fast.sc0" "yes:1289262998") (cons "draw.fast.sc65" "yes:1289262998") (cons "draw.fast.sc64" "yes:1901702967") (cons "draw.fast.empty" "yes:1289262998") (cons "draw.spans.ok" "yes:1022138640") (cons "draw.xy.ok" "yes:1022138640") (cons "draw.pat8.ok" "yes:770588852") (cons "draw.pat8.range" "yes:1859016419") (cons "draw.pat64.ok" "yes:1134837098") (cons "draw.pat64.range" "yes:770588852") (cons "draw.spans.wrong" "yes:1289262998") (cons "draw.pat8.wronglen" "yes:1782023603") (cons "draw.pat64.wronglen" "yes:1782023603") (cons "draw.alpha0" "yes:1289262998")))
+    (t nil)))
+
+;; Labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "subresource") (s/sort-strings (list "const.font" "const.image" "const.style" "css.at-cap" "css.cap0.empty" "css.cap0.one" "css.empty" "css.hi-clamp" "css.hi-clamp-over" "css.hi.at" "css.hi.over" "css.invalid" "css.match" "css.mismatch" "css.over" "css.skip-ws" "css.stronger" "html.badbase" "html.both" "html.capimg-false" "html.capnet-false" "html.css-cap-at" "html.css-cap-clamp" "html.css-cap-over" "html.css-cap0" "html.css-clamp9" "html.css1" "html.dedup" "html.empty" "html.img-cap-at" "html.img-cap-over" "html.img-cap0" "html.img-clamp25" "html.img1" "html.text" "sri.a" "sri.abc" "sri.empty" "sri.hello" "sri.pat100" "sri.rep100" "tok.b64.alt" "tok.b64.long" "tok.b64.valid" "tok.badchar" "tok.badpad" "tok.empty" "tok.hex.bad" "tok.hex.long" "tok.hex.short" "tok.hex.upper" "tok.hex.valid" "tok.nopad" "tok.prefix" "tok.sha384" "tok.short" "urls.at64" "urls.empty" "urls.one" "urls.over65" "ver.empty" "ver.invalid" "ver.limit16" "ver.limit17" "ver.mismatch" "ver.mismatch.tail" "ver.ok.b64" "ver.ok.first" "ver.ok.hex" "ver.ok.hex.upper" "ver.ok.multi" "ver.stronger" "ver.stronger512" "ver.ws")))
+    ((equal name "glyph_atlas") (s/sort-strings (list "atlas.count" "atlas.lookup.empty" "atlas.lookup.hi" "atlas.lookup.low" "draw.alpha0" "draw.fast.asym" "draw.fast.empty" "draw.fast.ok" "draw.fast.sc0" "draw.fast.sc2" "draw.fast.sc64" "draw.fast.sc65" "draw.fast.two" "draw.pat64.ok" "draw.pat64.range" "draw.pat64.wronglen" "draw.pat8.ok" "draw.pat8.range" "draw.pat8.wronglen" "draw.spans.ok" "draw.spans.wrong" "draw.xy.ok" "lut.0" "lut.31" "lut.A" "lut.Z" "lut.a" "lut.del" "lut.len" "lut.nine" "lut.space" "lut.tilde" "lut.z" "lut.zero" "pat64.0.len" "pat64.1.len" "pat64.len" "pat8.0.len" "pat8.1.len" "pat8.len" "spans.len" "spans.neg" "spans.sc0" "spans.sc1" "spans.sc2.hex" "spans.sc2.hex2" "spans.sc2.sp1" "spans.sc2.sp2" "spans.sc2.sp3" "spans.sc64" "spans.sc65" "theme.dark.accent" "theme.dark.bg" "theme.dark.border" "theme.dark.fg" "theme.dark.focus" "theme.dark.selection" "theme.dark.surface" "theme.light.accent" "theme.light.bg" "theme.light.border" "theme.light.fg" "theme.light.focus" "theme.light.selection" "theme.light.surface")))
+    (t nil)))
+
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; One run validated against the strict row checker, the reference, and tampering controls.
+(def- check-one ((st (list i64)) (b h/Build) (r h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (clean-output b r))
+         (row-err (check-rows got (expected-for (h/title b))))
+         (rows-ok (and (not (equal got "")) (equal row-err "")))
+         (same-ok (and rows-ok (h/same? want got)))
+         (s1 (tally3-check st (cat tag " matches all expected rows strictly") rows-ok))
+         (s2 (tally3-check s1 (cat tag claim) same-ok)))
+    (if (not (equal row-err "")) (print (cat "    row error: " row-err)) nil)
+    (tally3-check s2 (cat tag " rejects all transcript tampering")
+      (and same-ok (h/tampering-refused? got) (not (h/same? got (cat got "x")))))))
+
+;; Keep the Linux -O1 transcripts whose rows all pass, by title. An empty output is never stored.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (out (clean-output b r))
+           (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines")
+                 (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (s2 (references-st st s1 b r out refs)))
+      (references s2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Validate the reference run with check-one against its own transcript.
+(def- references-st ((st (list i64)) (s1 (list i64)) (b h/Build) (r h/Run) (out str) (refs (map str str))) -> (list i64) !io
+  (if (equal out "") s1 (check-one s1 b r out " gives complete known answers")))
+
+;; Every other build must print the bytes of its reference.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (check-one st b (vec 0 out "") (get refs key) " prints the same bytes")
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference (row checks included).
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds and run Linux -O1, -O2, then Windows -O1/-O2 against it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((s0 (tally3-check (list 0 0 0) "strict row checker rejects dup/missing/unknown/wrong rows" (row-checker-self-test?)))
+         (names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_subresource_glyph_atlas_parity")
+         (built (h/check-compiled s0 env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_subresource_glyph_atlas_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_subresource_glyph_atlas_parity: unset WINEPREFIX for private Wine cleanup") 1)))

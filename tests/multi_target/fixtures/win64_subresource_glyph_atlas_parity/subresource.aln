@@ -1,0 +1,135 @@
+;;; Subresource parity cases: SRI hashes, token rules, stylesheet verification caps, and HTML plan admission.
+;;; Answers come from an independent Python oracle (hashlib SHA-256 and base64), which shares no code
+;;; with these modules and is not needed to run this suite. Every case prints the value the library
+;;; computed under its own LABEL=VALUE key; a wrong case prints WRONG and the program still finishes.
+;;; No file I/O, no networking, pure Alien only.
+(import browser.subresource :as sr)
+(import browser.sec_url :as u)
+(import browser.limits :as lim)
+(import result :as res)
+(import show :as w)
+
+;; Canonical URLs of allowed plans in document order, space separated.
+(def- cans ((xs (list sr/SubPlan)) (acc str)) -> str
+  (if (null xs) acc (cans (cdr xs) (cat acc (if (equal acc "") "" " ") (u/safeurl-canonical (sr/subplan-url (car xs)))))))
+
+;; Blocked entries as raw reason pairs, space separated.
+(def- blks ((xs (list (pair str str))) (acc str)) -> str
+  (if (null xs) acc (blks (cdr xs) (cat acc (if (equal acc "") "" " ") (car (car xs)) "|" (cdr (car xs))))))
+
+;; One plan report as allowed blocked counts plus canonical URLs and blocked reasons.
+(def- plan-text ((r sr/SubReport)) -> str
+  (cat (str (len (sr/subreport-allowed r))) ":" (str (len (sr/subreport-blocked r))) ":"
+       (cans (sr/subreport-allowed r) "") "||" (blks (sr/subreport-blocked r) "")))
+
+;; One token repeated n times, space separated.
+(def- rep-tok ((tok str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep-tok tok (fx- n 1) (if (equal acc "") tok (cat acc " " tok)))))
+
+;; Text of a bool Result: ok true, ok false, or the exact error text.
+(def- bool-outcome ((r (res/Result bool str))) -> str
+  (match r ((res/Ok b) (cat "ok " (w/flag b))) ((res/Err e) (cat "err " e))))
+
+;; Text of a stylesheet Result with len and sha256 for the 512 KiB cap cases.
+(def- big-outcome ((r (res/Result str str))) -> str
+  (match r ((res/Ok b) (cat "ok " (str (len b)) ":" (w/hex (sha256 b)))) ((res/Err e) (cat "err " e))))
+
+;; Plan-urls report for absolute image URLs on the app origin under default policy.
+(def- urls-text ((items (list (pair i64 str)))) -> str
+  (match (u/sec-url-parse "https://app.example/" (u/url-default-policy))
+    ((res/Err e) (cat "parse-err " e))
+    ((res/Ok base) (plan-text (sr/subresource-plan-urls items base (lim/CAP-NET-SAME-ORIGIN) nil (u/url-default-policy) (lim/browser-default-limits))))))
+
+;; Plan-urls counts plus the first blocked reason, for the 64 versus 65 limit checks.
+(def- urls-counts ((items (list (pair i64 str)))) -> str
+  (match (u/sec-url-parse "https://app.example/" (u/url-default-policy))
+    ((res/Err e) (cat "parse-err " e))
+    ((res/Ok base)
+     (let ((r (sr/subresource-plan-urls items base (lim/CAP-NET-SAME-ORIGIN) nil (u/url-default-policy) (lim/browser-default-limits))))
+       (cat (str (len (sr/subreport-allowed r))) ":" (str (len (sr/subreport-blocked r)))
+            (if (null (sr/subreport-blocked r)) "" (cat ":" (cdr (car (sr/subreport-blocked r))))))))))
+
+;; Items list of n same-origin image URL pairs for plan-urls limit checks.
+(def- items-go ((n i64) (i i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx>= i n) acc
+    (items-go n (fx+ i 1) (cons (cons (sr/SUB-IMAGE) (cat "https://app.example/i" (str i) ".png")) acc))))
+
+(def- rows () -> str !try
+  (cat
+    (w/check "const.image" (str (sr/SUB-IMAGE)) "0")
+    (w/check "const.style" (str (sr/SUB-STYLE)) "1")
+    (w/check "const.font" (str (sr/SUB-FONT)) "2")
+    (w/check "sri.empty" (sr/sri-sha256-b64 "") "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")
+    (w/check "sri.a" (sr/sri-sha256-b64 "a") "sha256-ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs=")
+    (w/check "sri.abc" (sr/sri-sha256-b64 "abc") "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")
+    (w/check "sri.hello" (sr/sri-sha256-b64 "hello") "sha256-LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    (w/check "sri.rep100" (sr/sri-sha256-b64 (w/rep 100)) "sha256-Cey268i878cz9vLsRPeRq+7WqZ7fDMMVGWN4mK69Utg=")
+    (w/check "sri.pat100" (sr/sri-sha256-b64 (w/pat 100)) "sha256-vOCv8Zz1qmp0aaMNYdBOQ3bku/Y4EFLunn8zklyVTVI=")
+    (w/check "tok.b64.valid" (w/flag (sr/sri-token-valid? "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")) "yes")
+    (w/check "tok.b64.alt" (w/flag (sr/sri-token-valid? "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=")) "yes")
+    (w/check "tok.hex.valid" (w/flag (sr/sri-token-valid? "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")) "yes")
+    (w/check "tok.empty" (w/flag (sr/sri-token-valid? "")) "no")
+    (w/check "tok.short" (w/flag (sr/sri-token-valid? "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0")) "no")
+    (w/check "tok.nopad" (w/flag (sr/sri-token-valid? "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0A")) "no")
+    (w/check "tok.badchar" (w/flag (sr/sri-token-valid? "sha256-ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")) "no")
+    (w/check "tok.badpad" (w/flag (sr/sri-token-valid? "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=")) "no")
+    (w/check "tok.hex.short" (w/flag (sr/sri-token-valid? "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015a")) "no")
+    (w/check "tok.hex.bad" (w/flag (sr/sri-token-valid? "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ag")) "no")
+    (w/check "tok.prefix" (w/flag (sr/sri-token-valid? "SHA256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")) "no")
+    (w/check "tok.sha384" (w/flag (sr/sri-token-valid? "sha384-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=")) "no")
+    (w/check "tok.hex.upper" (w/flag (sr/sri-token-valid? "sha256-BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")) "yes")
+    (w/check "tok.b64.long" (w/flag (sr/sri-token-valid? "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=A")) "no")
+    (w/check "tok.hex.long" (w/flag (sr/sri-token-valid? "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad0")) "no")
+    (w/check "ver.ok.b64" (bool-outcome (sr/sri-verify-bytes "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" "abc")) "ok yes")
+    (w/check "ver.ok.hex" (bool-outcome (sr/sri-verify-bytes "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" "abc")) "ok yes")
+    (w/check "ver.ok.multi" (bool-outcome (sr/sri-verify-bytes "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" "abc")) "ok yes")
+    (w/check "ver.mismatch" (bool-outcome (sr/sri-verify-bytes "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" "abc")) "err ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute")
+    (w/check "ver.invalid" (bool-outcome (sr/sri-verify-bytes "bogus" "abc")) "err ERR_SRI_INVALID: no supported sha256 integrity token")
+    (w/check "ver.stronger" (bool-outcome (sr/sri-verify-bytes "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0= sha384-AAAA" "abc")) "err ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade")
+    (w/check "ver.stronger512" (bool-outcome (sr/sri-verify-bytes "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0= SHA512-AAAA" "abc")) "err ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade")
+    (w/check "ver.ws" (bool-outcome (sr/sri-verify-bytes "  \t\r\nsha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=\n\t " "abc")) "ok yes")
+    (w/check "ver.ok.first" (bool-outcome (sr/sri-verify-bytes "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0= sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" "abc")) "ok yes")
+    (w/check "ver.ok.hex.upper" (bool-outcome (sr/sri-verify-bytes "sha256-BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD" "abc")) "ok yes")
+    (w/check "ver.mismatch.tail" (bool-outcome (sr/sri-verify-bytes "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ac" "abc")) "err ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute")
+    (w/check "ver.empty" (bool-outcome (sr/sri-verify-bytes "" "abc")) "err ERR_SRI_INVALID: no supported sha256 integrity token")
+    (w/check "ver.limit16" (bool-outcome (sr/sri-verify-bytes (rep-tok "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" 16 "") "abc")) "ok yes")
+    (w/check "ver.limit17" (bool-outcome (sr/sri-verify-bytes (rep-tok "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" 17 "") "abc")) "err ERR_SRI_LIMIT: too many integrity tokens")
+    (w/check "css.empty" (w/outcome (sr/subresource-verify-css-sri "" "" 0)) "ok empty")
+    (w/check "css.at-cap" (w/outcome (sr/subresource-verify-css-sri "0123456789" "" 10)) "ok 30313233343536373839")
+    (w/check "css.over" (w/outcome (sr/subresource-verify-css-sri "0123456789A" "" 10)) "err ERR_LIMIT: stylesheet exceeds max CSS bytes")
+    (w/check "css.skip-ws" (w/outcome (sr/subresource-verify-css-sri "abc" "   " 10)) "ok 616263")
+    (w/check "css.match" (w/outcome (sr/subresource-verify-css-sri "abc" "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" 10)) "ok 616263")
+    (w/check "css.mismatch" (w/outcome (sr/subresource-verify-css-sri "abc" "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=" 10)) "err ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute")
+    (w/check "css.invalid" (w/outcome (sr/subresource-verify-css-sri "abc" "bogus" 10)) "err ERR_SRI_INVALID: no supported sha256 integrity token")
+    (w/check "css.stronger" (w/outcome (sr/subresource-verify-css-sri "abc" "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0= sha384-AAAA" 10)) "err ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade")
+    (w/check "css.cap0.empty" (w/outcome (sr/subresource-verify-css-sri "" "" -5)) "ok empty")
+    (w/check "css.cap0.one" (w/outcome (sr/subresource-verify-css-sri "x" "" -5)) "err ERR_LIMIT: stylesheet exceeds max CSS bytes")
+    (w/check "css.hi.at" (big-outcome (sr/subresource-verify-css-sri (w/rep 524288) "" 524288)) "ok 524288:ec8bb338811bbf800a8b5e507d06e08a1d9d05bde74294f6f7388f3bbfba82e5")
+    (w/check "css.hi.over" (big-outcome (sr/subresource-verify-css-sri (w/rep 524289) "" 524288)) "err ERR_LIMIT: stylesheet exceeds max CSS bytes")
+    (w/check "css.hi-clamp" (big-outcome (sr/subresource-verify-css-sri (w/rep 524288) "" 999999)) "ok 524288:ec8bb338811bbf800a8b5e507d06e08a1d9d05bde74294f6f7388f3bbfba82e5")
+    (w/check "css.hi-clamp-over" (big-outcome (sr/subresource-verify-css-sri (w/rep 524289) "" 999999)) "err ERR_LIMIT: stylesheet exceeds max CSS bytes")
+    (w/check "html.empty" (plan-text (sr/subresource-plan-html "https://app.example/" "" (u/url-default-policy) t t 8 24)) "0:0:||")
+    (w/check "html.text" (plan-text (sr/subresource-plan-html "https://app.example/" "<p>hi</p>" (u/url-default-policy) t t 8 24)) "0:0:||")
+    (w/check "html.css1" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/a.css\">" (u/url-default-policy) t t 8 24)) "1:0:https://app.example/a.css||")
+    (w/check "html.img1" (plan-text (sr/subresource-plan-html "https://app.example/" "<img src=\"/i.png\">" (u/url-default-policy) t t 8 24)) "1:0:https://app.example/i.png||")
+    (w/check "html.both" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/a.css\"><img src=\"/i.png\">" (u/url-default-policy) t t 8 24)) "2:0:https://app.example/a.css https://app.example/i.png||")
+    (w/check "html.dedup" (plan-text (sr/subresource-plan-html "https://app.example/" "<img src=\"/a.png\"><img src=\"/b.png\"><img src=\"/a.png\">" (u/url-default-policy) t t 8 24)) "2:0:https://app.example/a.png https://app.example/b.png||")
+    (w/check "html.capnet-false" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/a.css\"><img src=\"/i.png\">" (u/url-default-policy) nil t 8 24)) "0:2:||/a.css|ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability /i.png|ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability")
+    (w/check "html.capimg-false" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/a.css\"><img src=\"/i.png\">" (u/url-default-policy) t nil 8 24)) "1:1:https://app.example/a.css||/i.png|ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability")
+    (w/check "html.badbase" (plan-text (sr/subresource-plan-html "notaurl" "<p>x</p>" (u/url-default-policy) t t 8 24)) "0:1:||notaurl|ERR_URL: scheme")
+    (w/check "html.css-cap0" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/a.css\">" (u/url-default-policy) t t 0 24)) "0:1:||/a.css|ERR_LIMIT: max stylesheets exceeded")
+    (w/check "html.img-cap0" (plan-text (sr/subresource-plan-html "https://app.example/" "<img src=\"/i.png\">" (u/url-default-policy) t t 8 0)) "0:1:||/i.png|ERR_LIMIT: max images exceeded")
+    (w/check "html.css-cap-clamp" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/a.css\">" (u/url-default-policy) t t 99 99)) "1:0:https://app.example/a.css||")
+    (w/check "html.css-cap-at" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/c0.css\"><link rel=\"stylesheet\" href=\"/c1.css\"><link rel=\"stylesheet\" href=\"/c2.css\"><link rel=\"stylesheet\" href=\"/c3.css\"><link rel=\"stylesheet\" href=\"/c4.css\"><link rel=\"stylesheet\" href=\"/c5.css\"><link rel=\"stylesheet\" href=\"/c6.css\"><link rel=\"stylesheet\" href=\"/c7.css\">" (u/url-default-policy) t t 8 24)) "8:0:https://app.example/c0.css https://app.example/c1.css https://app.example/c2.css https://app.example/c3.css https://app.example/c4.css https://app.example/c5.css https://app.example/c6.css https://app.example/c7.css||")
+    (w/check "html.css-cap-over" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/c0.css\"><link rel=\"stylesheet\" href=\"/c1.css\"><link rel=\"stylesheet\" href=\"/c2.css\"><link rel=\"stylesheet\" href=\"/c3.css\"><link rel=\"stylesheet\" href=\"/c4.css\"><link rel=\"stylesheet\" href=\"/c5.css\"><link rel=\"stylesheet\" href=\"/c6.css\"><link rel=\"stylesheet\" href=\"/c7.css\"><link rel=\"stylesheet\" href=\"/c8.css\">" (u/url-default-policy) t t 8 24)) "8:1:https://app.example/c0.css https://app.example/c1.css https://app.example/c2.css https://app.example/c3.css https://app.example/c4.css https://app.example/c5.css https://app.example/c6.css https://app.example/c7.css||/c8.css|ERR_LIMIT: max stylesheets exceeded")
+    (w/check "html.img-cap-at" (plan-text (sr/subresource-plan-html "https://app.example/" "<img src=\"/i0.png\"><img src=\"/i1.png\"><img src=\"/i2.png\"><img src=\"/i3.png\"><img src=\"/i4.png\"><img src=\"/i5.png\"><img src=\"/i6.png\"><img src=\"/i7.png\"><img src=\"/i8.png\"><img src=\"/i9.png\"><img src=\"/i10.png\"><img src=\"/i11.png\"><img src=\"/i12.png\"><img src=\"/i13.png\"><img src=\"/i14.png\"><img src=\"/i15.png\"><img src=\"/i16.png\"><img src=\"/i17.png\"><img src=\"/i18.png\"><img src=\"/i19.png\"><img src=\"/i20.png\"><img src=\"/i21.png\"><img src=\"/i22.png\"><img src=\"/i23.png\">" (u/url-default-policy) t t 8 24)) "24:0:https://app.example/i0.png https://app.example/i1.png https://app.example/i2.png https://app.example/i3.png https://app.example/i4.png https://app.example/i5.png https://app.example/i6.png https://app.example/i7.png https://app.example/i8.png https://app.example/i9.png https://app.example/i10.png https://app.example/i11.png https://app.example/i12.png https://app.example/i13.png https://app.example/i14.png https://app.example/i15.png https://app.example/i16.png https://app.example/i17.png https://app.example/i18.png https://app.example/i19.png https://app.example/i20.png https://app.example/i21.png https://app.example/i22.png https://app.example/i23.png||")
+    (w/check "html.img-cap-over" (plan-text (sr/subresource-plan-html "https://app.example/" "<img src=\"/i0.png\"><img src=\"/i1.png\"><img src=\"/i2.png\"><img src=\"/i3.png\"><img src=\"/i4.png\"><img src=\"/i5.png\"><img src=\"/i6.png\"><img src=\"/i7.png\"><img src=\"/i8.png\"><img src=\"/i9.png\"><img src=\"/i10.png\"><img src=\"/i11.png\"><img src=\"/i12.png\"><img src=\"/i13.png\"><img src=\"/i14.png\"><img src=\"/i15.png\"><img src=\"/i16.png\"><img src=\"/i17.png\"><img src=\"/i18.png\"><img src=\"/i19.png\"><img src=\"/i20.png\"><img src=\"/i21.png\"><img src=\"/i22.png\"><img src=\"/i23.png\"><img src=\"/i24.png\">" (u/url-default-policy) t t 8 24)) "24:1:https://app.example/i0.png https://app.example/i1.png https://app.example/i2.png https://app.example/i3.png https://app.example/i4.png https://app.example/i5.png https://app.example/i6.png https://app.example/i7.png https://app.example/i8.png https://app.example/i9.png https://app.example/i10.png https://app.example/i11.png https://app.example/i12.png https://app.example/i13.png https://app.example/i14.png https://app.example/i15.png https://app.example/i16.png https://app.example/i17.png https://app.example/i18.png https://app.example/i19.png https://app.example/i20.png https://app.example/i21.png https://app.example/i22.png https://app.example/i23.png||/i24.png|ERR_LIMIT: max images exceeded")
+    (w/check "html.css-clamp9" (plan-text (sr/subresource-plan-html "https://app.example/" "<link rel=\"stylesheet\" href=\"/c0.css\"><link rel=\"stylesheet\" href=\"/c1.css\"><link rel=\"stylesheet\" href=\"/c2.css\"><link rel=\"stylesheet\" href=\"/c3.css\"><link rel=\"stylesheet\" href=\"/c4.css\"><link rel=\"stylesheet\" href=\"/c5.css\"><link rel=\"stylesheet\" href=\"/c6.css\"><link rel=\"stylesheet\" href=\"/c7.css\"><link rel=\"stylesheet\" href=\"/c8.css\">" (u/url-default-policy) t t 99 99)) "8:1:https://app.example/c0.css https://app.example/c1.css https://app.example/c2.css https://app.example/c3.css https://app.example/c4.css https://app.example/c5.css https://app.example/c6.css https://app.example/c7.css||/c8.css|ERR_LIMIT: max stylesheets exceeded")
+    (w/check "html.img-clamp25" (plan-text (sr/subresource-plan-html "https://app.example/" "<img src=\"/i0.png\"><img src=\"/i1.png\"><img src=\"/i2.png\"><img src=\"/i3.png\"><img src=\"/i4.png\"><img src=\"/i5.png\"><img src=\"/i6.png\"><img src=\"/i7.png\"><img src=\"/i8.png\"><img src=\"/i9.png\"><img src=\"/i10.png\"><img src=\"/i11.png\"><img src=\"/i12.png\"><img src=\"/i13.png\"><img src=\"/i14.png\"><img src=\"/i15.png\"><img src=\"/i16.png\"><img src=\"/i17.png\"><img src=\"/i18.png\"><img src=\"/i19.png\"><img src=\"/i20.png\"><img src=\"/i21.png\"><img src=\"/i22.png\"><img src=\"/i23.png\"><img src=\"/i24.png\">" (u/url-default-policy) t t 99 99)) "24:1:https://app.example/i0.png https://app.example/i1.png https://app.example/i2.png https://app.example/i3.png https://app.example/i4.png https://app.example/i5.png https://app.example/i6.png https://app.example/i7.png https://app.example/i8.png https://app.example/i9.png https://app.example/i10.png https://app.example/i11.png https://app.example/i12.png https://app.example/i13.png https://app.example/i14.png https://app.example/i15.png https://app.example/i16.png https://app.example/i17.png https://app.example/i18.png https://app.example/i19.png https://app.example/i20.png https://app.example/i21.png https://app.example/i22.png https://app.example/i23.png||/i24.png|ERR_LIMIT: max images exceeded")
+    (w/check "urls.empty" (urls-text nil) "0:0:||")
+    (w/check "urls.one" (urls-text (list (cons (sr/SUB-IMAGE) "https://app.example/i0.png"))) "1:0:https://app.example/i0.png||")
+    (w/check "urls.at64" (urls-counts (items-go 64 0 nil)) "64:0")
+    (w/check "urls.over65" (urls-counts (items-go 65 0 nil)) "64:1:ERR_LIMIT: max_subresources exceeded")
+    ))
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (rows)))
