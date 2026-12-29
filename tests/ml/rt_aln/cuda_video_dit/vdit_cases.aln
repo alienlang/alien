@@ -1,0 +1,283 @@
+;;; tests/ml/rt_aln/cuda_video_dit/vdit_cases.aln -- Calls of the VD_ parity test, in named groups.
+;;;
+;;; A group is (name . lines). A line is a call with tensor names, or a command that starts with !. Each group starts from !new,
+;;; a device that has loaded nothing. The C oracle reads the same lines; the test prints them with the argument --cases.
+;;;   !cap 0|1  graph capture    !narrow 0|1  ALIEN_VD_CONV_NARROW    !arch name    !cuda, !loaded, !mock, !lt 0|1
+;;;   !stat n   variant of the comparison statistics    !fail op k:code  fails call number k from now on    !ok  no failures
+;;;   !large 0|1  tensors of 2^33 elements
+;;;   !high 0|1  tensors at addresses with bit 63 set
+;;;   !offers state:bytes:algorithm,...    !times ms,...    !down  ends the session
+
+(module vdit_cases
+  (import str :as s)
+  (export groups)
+
+  ;; Every verb with one letter for the kind of each argument, and calls that succeed. Kinds: e epilogue, t tensor, i integer, s
+  ;; integer of a host verb whose work grows with it, f float, p path.
+  (def- verbs () -> (list any)
+    '(("VD_GEMM" "etitittiiiii" ("bias b0 64 b1 128 b3 b2 128 32 128 64 1" "none b0 64 b1 128 0 f2 128 32 128 64 0" "none f0 64 f1 64 0 f2 128 32 128 64 1" "gelu_bias b0 128 b1 128 b3 b2 128 32 128 64 0" "bias f0 64 f1 64 f3 f2 40 32 40 64 1"))
+      ("VD_LN_MOD" "titiittitttttiiif" ("b0 128 b1 128 2 0 b2 2 f0 b3 f1 b4 b5 128 16 128 1e-6" "b0 128 b1 128 1 f0 b3 1 f1 b4 f2 b5 b2 128 16 128 1e-6" "b0 128 b1 128 2 0 b2 0 0 0 0 0 0 0 16 48 1e-6" "b0 136 0 0 0 0 0 2 f0 b3 f1 b4 b5 128 16 128 0"))
+      ("VD_QKNORM_ROPE" "tiiiitttttttiiif" ("b0 9216 0 3072 6144 b1 b2 f0 f1 b3 b4 b5 128 64 24 1e-6" "b0 3072 0 -1 -1 b1 0 0 0 b3 0 0 128 64 24 1e-6" "b0 768 -1 0 256 0 b2 f0 f1 0 b4 b5 128 128 2 0"))
+      ("VD_BHSD_TO_TOK" "ttiiii" ("b0 b1 384 3 4 2" "b0 b1 400 3 5 1"))
+      ("VD_EW" "itttii" ("0 b0 b1 b2 1024 0" "1 b0 b1 b2 4096 128" "2 b0 b0 b0 2056 0" "0 b0 0 b2 1024 0"))
+      ("VD_EW32" "ittti" ("0 f0 f1 0 1024" "1 f0 0 b1 1000" "2 f0 f0 0 257"))
+      ("VD_PATCHIFY" "ttiiiii" ("f0 b1 48 2 16 16 2" "f0 b1 2 1 2 2 1"))
+      ("VD_UNIPC" "tittttttiiiiifiif" ("b0 192 f1 f2 f3 f4 f5 b1 48 2 16 16 2 5.0 50 3 5.0" "b0 200 f1 f2 f3 f4 f5 b1 48 1 4 6 1 -1.5 20 0 3.0"))
+      ("VD_VAE_PREP" "ttttii" ("f0 f1 f2 b3 48 1024" "f0 f1 f2 b3 1 1"))
+      ("VD_TO_PADDED" "tttiiiii" ("b0 b1 b3 1 48 16 64 64" "b0 0 b3 3 4 5 8 32"))
+      ("VD_RMSN" "tttiiiiii" ("b0 b1 b2 1 16 16 64 0 1" "b0 b1 b2 2 7 9 24 1 0"))
+      ("VD_CONV" "tttttiiiiiiiii" ("b0 b1 b2 b3 b4 1 16 256 64 64 96 0 1 128" "b0 b1 b2 0 b4 0 4 16 16 32 32 0 0 0" "b0 b1 b2 0 b4 2 5 16 16 64 48 32 0 0" "b0 b1 b2 b4 b4 3 4 16 16 64 64 0 0 0" "b0 b1 b2 b3 b4 5 3 32 32 64 256 0 2 512" "b0 b1 b2 0 b4 0 3 120 208 64 256 64 0 0" "b0 b1 b2 0 b4 1 3 120 208 128 256 64 0 0"))
+      ("VD_UPSAMPLE" "tttiiiiii" ("b0 b1 b2 3 16 16 64 1 2" "b0 0 b2 1 16 16 64 1 2" "b0 0 b2 4 8 6 32 0 1"))
+      ("VD_DUPUP" "ttiiiiii" ("b0 b1 2 16 16 64 64 2" "b0 b1 3 4 6 32 8 1"))
+      ("VD_SOFTMAX" "ttiif" ("f0 b1 48 16 0.125" "f0 b1 1 4 -3"))
+      ("VD_UNPATCH_RGB" "tttiiii" ("b0 u1 0 4 8 16 4096" "b0 u1 f2 2 6 10 16"))
+      ("VD_WREORDER" "ttiiiii" ("b0 b1 64 64 3 9216 384" "b0 b1 7 5 27 5 0"))
+      ("VD_WPHASE" "ttiii" ("b0 b1 64 64 64" "b0 b1 3 5 96"))
+      ("VD_COMPARE" "tti" ("b0 f1 1000000" "u0 u0 7"))
+      ("VD_TPROJ" "tiif" ("f0 128 80 5.0" "f0 1 0 1"))
+      ("VD_SCHED" "sf" ("50 5.0" "1 1.0" "200 0.3"))
+      ("VD_ROPE_TABLE" "ttsss" ("f0 f1 2 3 4" "f0 f1 1 1 1"))
+      ("VD_SAVE_PNG" "tssp" ("u0 5 7 out1.png" "u0 2 300 out2.png"))
+      ("VD_SAVE_GIF" "tssssp" ("u0 3 6 9 8 out3.gif" "u1 1 1 1 24 out4.gif"))
+      ("VD_FILMSTRIP" "ttsssssp" ("u0 u1 5 6 8 3 2 out5.png" "u0 0 4 6 9 4 3 out6.png" "u0 0 1 4 4 1 4 out7.png"))))
+
+  ;; Integers around every limit of the planners, and tokens that are not integers.
+  (def- edges () -> (list str)
+    '("0" "1" "-1" "2" "3" "4" "5" "7" "8" "9" "12" "16" "24" "25" "31" "32" "33" "64" "128" "256" "1000" "1001" "1024" "1032" "4096" "8192" "8193" "8200" "32768" "32769" "32776" "65536" "65537" "65538" "65544" "16777216" "16777220"
+      "67108864" "67108872" "134217728" "2147483392" "2147483640" "2147483647" "2147483648" "2147483656" "4294967296" "4294967304" "1152921504606846975" "1152921504606846976" "2305843009213693944" "2305843009213693952" "9223372036854775800"
+      "9223372036854775807" "9223372036854775808" "-9223372036854775808" "-9223372036854775809" "18446744073709551616" "" "x" "+8" "8.0" " 8" "08" "-0"))
+  ;; Integers for host verbs: small sizes, and values behind every limit.
+  (def- small-edges () -> (list str)
+    '("0" "1" "-1" "2" "3" "4" "5" "6" "8" "9" "12" "16" "17" "100" "101" "201" "1025" "4097" "16385" "2147483648" "4294967297" "9223372036854775807" "-9223372036854775808" "9223372036854775808" "" "x" "+2" "02"))
+  ;; Floats: signs of zero, tiny and huge values, forms that strtod reads and forms that it does not.
+  (def- floats () -> (list str)
+    '("0" "-0.0" "1" "-1" "1e-6" "1e-45" "1e-46" "-1e-300" "4.9e-324" "1e38" "3.4028235677973366e38" "1e39" "1e308" "1e309" "-1e309" "nan" "inf" "-inf" "infinity" "0x1p-3" "0x.8" "0x1.8p1" "0x" "1e" "1e+" ".5" "5." "." "" " 2" "2 " "+2" "2x" "0.1"
+      "1.00000005960464477539062" "0.99" "1.01" "7.3" "1000" "1e10"))
+  ;; Tensor tokens for an argument that was tok: absent, wrong dtypes, offsets inside and behind the tensor, bad handles.
+  (def- tokens () -> (list str)
+    '("0" "0+0" "0+8" "b9" "f9" "u9" "h9" "i9" "l9" "w9" "b9+8" "b9+4" "b9+7" "f9+4" "f9+2" "f9+1" "u9+1" "u9+16" "b9+67108864" "b9+67108865" "f9+67108856" "u9+67108864" "b9+67107840" "b9+18446744073709551615" "b9+18446744073709551616"
+      "b9+" "b9++8" "b9+x" "+8" "77" "x" "" "-1" "18446744073709551615" "18446744073709551616" "000000000000000000000000000000000000000000000000000000000000000" "0000000000000000000000000000000000000000000000000000000000000000"))
+
+  ;; Line of verb v with the arguments ws.
+  (def- line-of ((v str) (ws (list str))) -> str (string-join (cons v ws) " "))
+  ;; ws with element i replaced by x.
+  (def- replaced ((ws (list str)) (i i64) (x str)) -> (list str) (if (fx= i 0) (cons x (cdr ws)) (cons (car ws) (replaced (cdr ws) (fx- i 1) x))))
+
+  ;; Integers next to the present value, when it is one.
+  (def- near ((w str)) -> (list str)
+    (let ((n (s/parse-int-strict w))) (if (fixnump n) (list (str (- n 1)) (str (+ n 1)) (str (- n 4)) (str (+ n 4)) (str (- n 8)) (str (+ n 8)) (str (* n 2)) (str (/ n 2)) (str (+ n 32)) (str (- 0 n))) nil)))
+  ;; Tokens to try at an argument of kind k with value w in a call with the arguments ws.
+  (def- tries ((k str) (w str) (ws (list str))) -> (list str)
+    (cond
+      ((equal k "e") '("none" "bias" "gelu_bias" "relu" "" "NONE" "bias2" "0"))
+      ((equal k "t") (append (tokens) (aliases ws)))
+      ((equal k "i") (append (near w) (edges)))
+      ((equal k "s") (small-edges))
+      ((equal k "f") (floats))
+      (t nil)))
+  ;; The tensors of the call, also a little further on, so that every pair of operands meets fully and in part.
+  (def- aliases ((ws (list str))) -> (list str)
+    (cond ((null ws) nil) ((tensor? (car ws)) (cons (car ws) (cons (cat (car ws) "+8") (cons (cat (car ws) "+4096") (aliases (cdr ws)))))) (t (aliases (cdr ws)))))
+  (def- tensor? ((w str)) -> bool (and (fx= (len w) 2) (fx>= (byte w 0) 97) (fx<= (byte w 1) 57) (fx>= (byte w 1) 48)))
+
+  ;; Calls that differ from ws in argument i.
+  (def- with-each ((v str) (ws (list str)) (i i64) (xs (list str)) (acc (list str))) -> (list str) (if (null xs) acc (with-each v ws i (cdr xs) (cons (line-of v (replaced ws i (car xs))) acc))))
+  ;; Calls that differ from ws in one argument, for the arguments i and after.
+  (def- vary ((v str) (kinds str) (ws (list str)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len kinds)) acc (vary v kinds ws (fx+ i 1) (with-each v ws i (tries (sub kinds i (fx+ i 1)) (nth i ws) ws) acc))))
+
+  ;; Mixes a number: the choices below look random and never change.
+  (def- mix ((h i64)) -> i64 (let ((a (fxmod (fx+ (fx* h 48271) 11) 2147483647))) (fxxor a (fxshr a 7))))
+  ;; Integers that make sensible sizes together.
+  (def- sizes () -> (list str) '("1" "2" "3" "4" "5" "8" "12" "16" "24" "32" "48" "64" "96" "128" "256" "512" "1024"))
+  (def- modes () -> (list str) '("0" "1" "2" "3" "4" "5" "6" "7"))
+  ;; ws with three integers changed to sizes chosen by h.
+  (def- shuffled ((kinds str) (ws (list str)) (h i64) (n i64)) -> (list str)
+    (if (fx= n 0)
+      ws
+      (let* ((i (fxmod h (len kinds))) (g (mix h)) (xs (if (fx= (fxmod g 3) 0) (modes) (sizes)))) (shuffled kinds (if (equal (sub kinds i (fx+ i 1)) "i") (replaced ws i (nth (fxmod (fxshr g 3) (length xs)) xs)) ws) (mix g) (fx- n 1)))))
+  (def- shuffles ((v str) (kinds str) (ws (list str)) (h i64) (n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (shuffles v kinds ws (mix h) (fx- n 1) (cons (line-of v (shuffled kinds ws h 6)) acc))))
+
+  ;; Call b of verb v, all its variations, calls with an argument too few and too many, and random sizes for device verbs.
+  (def- around ((v str) (kinds str) (b str)) -> (list str)
+    (let ((ws (s/split-str b " ")))
+      (append (list (cat v " " b) (cat v " " b " 1") (line-of v (cdr ws))) (append (reverse (vary v kinds ws 0 nil)) (if (fx>= (string-find kinds "i" 0) 0) (reverse (shuffles v kinds ws (fx+ 17 (len b)) 150 nil)) nil)))))
+  ;; One group per verb and good call.
+  (def- verb-groups ((vs (list any))) -> (list any)
+    (if (null vs) nil (append (base-groups (nth 0 (car vs)) (nth 1 (car vs)) (nth 2 (car vs)) 1) (verb-groups (cdr vs)))))
+  (def- base-groups ((v str) (kinds str) (bs (list str)) (i i64)) -> (list any)
+    (if (null bs) nil (cons (cons (cat v "/" (str i)) (cons "!new" (around v kinds (car bs)))) (base-groups v kinds (cdr bs) (fx+ i 1)))))
+
+  ;; First good call of every verb.
+  (def- firsts ((vs (list any))) -> (list str) (if (null vs) nil (cons (cat (car (car vs)) " " (car (nth 2 (car vs)))) (firsts (cdr vs)))))
+  ;; Every call after a new device and the commands cs.
+  (def- fresh-each ((cs (list str)) (ls (list str))) -> (list str) (if (null ls) nil (append (cons "!new" (append cs (list (car ls)))) (fresh-each cs (cdr ls)))))
+  ;; The command and the call for every call of ls, then !ok.
+  (def- faulty ((c str) (ls (list str))) -> (list str) (if (null ls) nil (cons "!ok" (cons c (cons (car ls) (faulty c (cdr ls)))))))
+  ;; Text f of every k from a to b - 1.
+  (def- each-k ((f (fn (i64) str)) (a i64) (b i64)) -> (list str) (if (fx>= a b) nil (cons (f a) (each-k f (fx+ a 1) b))))
+  ;; Product number k of the cache groups: shapes that differ in one dimension.
+  (def- product ((k i64)) -> str (cat "VD_GEMM none b0 512 b1 512 0 b2 512 " (str (fx+ k 8)) " 512 64 1"))
+
+  ;; Loading the module: each step fails once, and the calls before and after.
+  (def- load-group () -> (list str)
+    (append '("!new" "VD_PREPARE" "VD_PREPARE" "!down" "!new" "!down" "!new" "VD_NOPE_X" "VD_PREPARE 1" "!new" "!cap 1" "VD_PREPARE" "VD_SCHED 3 2.0" "!cap 0" "VD_PREPARE" "!cap 1" "VD_PREPARE" "!new" "!arch sm_75" "VD_PREPARE" "!arch sm_80"
+              "VD_PREPARE" "!new" "!arch sm_100" "VD_PREPARE" "!new" "!arch gfx90" "VD_PREPARE" "!new" "!cuda 0" "VD_PREPARE" "!new" "!loaded 0" "VD_PREPARE" "!new" "!mock 1" "VD_PREPARE" "!new" "!fail load 0:218" "VD_PREPARE" "VD_PREPARE" "!down")
+      (append (load-faults "fn" 0 22 "500") (load-faults "attr" 0 8 "1"))))
+  (def- load-faults ((op str) (k i64) (n i64) (code str)) -> (list str) (if (fx>= k n) nil (append (list "!new" (cat "!fail " op " " (str k) ":" code) "VD_PREPARE" "!ok" "VD_EW 0 b0 b1 b2 1024 0" "!down") (load-faults op (fx+ k 1) n code))))
+
+  ;; Graph capture: every first call cold, then warm, and the scratch buffer.
+  (def- capture-group () -> (list str)
+    (append (fresh-each '("!cap 1") (firsts (verbs)))
+      (append (cons "!new" (append (firsts (verbs)) (cons "!cap 1" (append (firsts (verbs)) '("!cap 0" "!down")))))
+        '("!new" "VD_PREPARE" "!cap 1" "VD_COMPARE b0 b1 8" "VD_GEMM none b0 64 b1 64 0 b2 128 32 128 64 1" "VD_EW 0 b0 b0 b0 8 0" "VD_CONV b0 b1 b2 b4 b4 3 4 16 16 64 64 0 0 0" "!cap 0" "VD_COMPARE b0 b1 8" "VD_COMPARE b0 b1 8" "!down"))))
+
+  ;; Driver failures in every verb: launch, copy in, copy out and allocation, then the same call again.
+  (def- fault-group () -> (list str)
+    (let ((ls (firsts (verbs))))
+      (append (cons "!new" (append ls (append (faulty "!fail launch 0:400" ls) (append (faulty "!fail upload 0:1" ls) (append (faulty "!fail upload 1:1" ls) (append (faulty "!fail download 0:1" ls) (cons "!ok" (append ls '("!down")))))))))
+        '("!new" "!fail alloc 0:2" "VD_COMPARE b0 b1 8" "VD_COMPARE b0 b1 8" "!down" "!new" "!fail download 1:1" "VD_FILMSTRIP u0 u1 5 6 8 3 2 out5.png" "VD_FILMSTRIP u0 u1 5 6 8 3 2 out5.png"))))
+
+  ;; Products: setup failures, choice among candidates, timing, and the epilogues with a changed bias.
+  (def- product-group () -> (list str)
+    (let ((big "VD_GEMM bias b0 512 b1 512 b3 b2 512 512 512 512 1") (small "VD_GEMM bias b0 64 b1 64 b3 b2 64 64 64 64 1"))
+      (append (list "!new" "!lt 0" small "!lt 1" small "VD_GEMM bias b0 64 b1 64 b4 b2 64 64 64 64 1" "VD_GEMM bias b0 64 b1 64 f3 f2 64 64 64 64 1" "VD_GEMM none b0 64 b1 64 0 f2 64 64 64 64 1" "VD_GEMM gelu_bias f0 64 f1 64 f3 f2 64 64 64 64 1" "VD_GEMM bias b0+64 64 b1+8 64 b4+64 b2+128 64 64 64 64 1" "!down" "!new" "!fail lt-create 0:3" small small "!down")
+        (append (list "!new" "!fail lt-candidates 0:7" small small "!down" "!new" "!fail bind 0:7" small small "!down" "!new" "!fail lt-matmul 0:7" small small "!down" "!new" "!offers 0:33554433:5" small "!offers 7:0:5" small "!offers x" small
+                      "!offers 7:0:1,0:33554433:2,0:33554432:3,0:0:4" small "!down")
+          (append (list "!new" "!offers 0:0:1,0:4096:2,7:0:3,0:0:4,0:0:5" "!times 3.5,2.5,9,2.5" big big "!down" "!new" "!offers 0:0:1,0:4096:2,0:0:3" "!times 1,1,1" big "!down" "!new" "!offers 0:0:1,0:4096:2,0:0:3" "!times 5,4,3" big "!down"
+                        "!new" "!times 5,4,3" "!fail timer-start 0:1" big "!down" "!new" "!times 5,4,3" "!fail timer-start 0:1" "!fail timer-start 1:1" big "!down" "!new" "!times 5,4" "!fail timer-stop 1:1" big "!down" "!new")
+            (append (list "!times 5,4" "!fail lt-matmul 0:7" big "!down" "!new" "!times 5,4" "!fail lt-matmul 2:7" big "!down" "!new" "!times 5,4" "!fail lt-matmul 6:7" big "!down" "!new" "!times 5,4" "!fail lt-matmul 8:7" big big "!down")
+              '("!new" "VD_GEMM none b0 500 b1 500 0 b2 500 500 400 500 1" "VD_GEMM none b0 500 b1 500 0 b2 500 500 399 500 1" "VD_GEMM none b0 500 b1 500 0 b2 500 500 401 500 1" "!down")))))))
+
+  ;; The plan cache: 96 plans stay, the oldest used one goes, and capture shows which ones are there.
+  (def- cache-group () -> (list str)
+    (append (cons "!new" (each-k product 0 96))
+      (append (list (product 0) (product 5) (product 96) (product 97) "!cap 1")
+        (append (each-k product 0 98)
+          (append '("!cap 0" "VD_GEMM none b0 512 b1 512 0 f2 512 8 512 64 1" "VD_GEMM none f0 512 f1 512 0 f2 512 8 512 64 1" "VD_GEMM none b0 520 b1 512 0 b2 512 8 512 64 1" "VD_GEMM none b0 512 b1 520 0 b2 512 8 512 64 1"
+                    "VD_GEMM none b0 512 b1 512 0 b2 520 8 512 64 1" "VD_GEMM none b0 512 b1 512 0 b2 512 8 512 64 0" "VD_GEMM bias b0 512 b1 512 b3 b2 512 8 512 64 1" "VD_GEMM gelu_bias b0 512 b1 512 b3 b2 512 8 512 64 1" "!cap 1")
+            (append (each-k product 0 98) '("!cap 0" "!down")))))))
+
+  ;; Comparison summaries for every variant of the statistics.
+  (def- stat-group () -> (list str) (cons "!new" (stat-lines 0)))
+  (def- stat-lines ((k i64)) -> (list str) (if (fx>= k 10) nil (append (list (cat "!stat " (str k)) "VD_COMPARE b0 f1 1000000" "VD_COMPARE u0 b1 3" "VD_COMPARE f0 u1 67108864") (stat-lines (fx+ k 1)))))
+
+  ;; Schedules and solver coefficients over many step counts and shifts.
+  (def- solver-group () -> (list str) (cons "!new" (append (each-k solver 0 400) (each-k schedule 0 60))))
+  (def- shifts () -> (list str) '("5.0" "3.0" "1.0" "8" "0.01" "0.9" "12" "2.5" "1e-3" "100" "1e10" "7.77"))
+  (def- solver ((k i64)) -> str
+    (let* ((h (mix (fx+ k 1000))) (n (fx+ 1 (fxmod h (if (fx< (fxmod k 4) 3) 60 1000)))) (i (fxmod (fxshr (mix h) 3) n)))
+      (cat "VD_UNIPC b0 8 f1 f2 f3 f4 f5 b1 2 1 2 2 " (str (fx+ 1 (fxmod k 2))) " " (nth (fxmod k 5) '("5.0" "1" "-0.0" "7.1" "1e-7")) " " (str n) " " (str i) " " (nth (fxmod k 12) (shifts)))))
+  (def- schedule ((k i64)) -> str (if (fx< (fxmod k 2) 1) (cat "VD_SCHED " (str (fx+ 1 (fxmod (mix (fx+ k 7)) 200))) " " (nth (fxmod (fxshr k 1) 12) (shifts))) (cat "VD_TPROJ f0 " (str (fx+ 100 k)) " " (str k) " " (nth (fxmod (fxshr k 1) 12) (shifts)))))
+
+  ;; Narrow convolutions by request, both sides of the limit for wide kernels, and all modes with a residual.
+  (def- conv-group () -> (list str)
+    (append (append '("!new") (append (conv-lines 0 nil) '("!narrow 1"))) (append (conv-lines 0 nil) '("!narrow 0" "VD_CONV b0 b1 b2 0 b4 1 4 106 126 64 256 0 0 0" "VD_CONV b0 b1 b2 0 b4 1 1 126 429 64 256 0 0 0" "VD_CONV b0 b1 b2 b4 b4 1 5 64 64 64 64 0 1 256" "VD_CONV b0 b1 b2 b3 b4 1 5 64 64 64 64 0 1 256"))))
+  (def- conv-lines ((m i64) (acc (list str))) -> (list str)
+    (if (fx>= m 8)
+      (reverse acc)
+      (let ((q (str m)))
+        (conv-lines (fx+ m 1)
+          (append (list (cat "VD_CONV b0 b1 b2 b3 b4 " q " 5 64 64 64 256 32 1 64") (cat "VD_CONV b0 b1 b2 b3 b4 " q " 5 64 64 64 256 0 2 512") (cat "VD_CONV b0 b1 b2 0 b4 " q " 4 62 62 32 40 0 0 0") (cat "VD_CONV b0 b1 b2 0 b4 " q " 4 62 62 64 32 32 0 0")
+                        (cat "VD_CONV b0 b1 b2 0 b4 " q " 14 60 62 64 256 0 0 0") (cat "VD_CONV b0 b1 b2 0 b4 " q " 9 64 94 64 512 0 0 0") (cat "VD_CONV b0 b1 b2 0 b4 " q " 5 6 7 32 8 0 0 0") (cat "VD_CONV b0 b1 b2 b4+16 b4 " q " 5 6 7 32 8 0 0 0"))
+                  acc)))))
+
+  ;; Images: tall and wide files, long GIFs with many colors, and strips with one and two rows.
+  (def- image-group () -> (list str)
+    '("!new" "VD_SAVE_PNG u0 1 1 out1.png" "VD_SAVE_PNG u3 90 250 out2.png" "VD_SAVE_PNG u4 1 16384 out3.png" "VD_SAVE_PNG u4+3 300 2 out4.png" "VD_SAVE_GIF u0 12 20 31 24 out5.gif" "VD_SAVE_GIF u2 2 64 65 100 out6.gif"
+      "VD_SAVE_GIF u6 4 3 200 1 out7.gif" "VD_SAVE_GIF u7 1 100 100 67 out8.gif" "VD_SAVE_GIF u7 40 5 5 15 out9.gif" "VD_FILMSTRIP u0 u1 16 12 12 16 1 out10.png" "VD_FILMSTRIP u0 u1 9 12 24 4 3 out11.png" "VD_FILMSTRIP u5 0 33 8 12 7 4 out12.png"
+      "VD_FILMSTRIP u5 u5 2 8 12 2 2 out13.png" "VD_FILMSTRIP u5 u6 7 8 8 1 1 out14.png" "VD_ROPE_TABLE f0 f1 9 10 11" "VD_ROPE_TABLE f0 f1 1 1 60" "VD_ROPE_TABLE f0+128 f1+8 3 1 2" "!down"))
+
+  ;; Good calls with (argument offset step) entries: the largest offset that leaves the C runtime enough elements, and the step to the next one
+  ;; with the same alignment.
+  (def- extents () -> (list any)
+    '(
+      ("VD_GEMM bias b0 64 b1 128 b3 b2 128 32 128 64 1" (1 67106816 8) (3 67092544 8) (5 67108736 8) (6 67104768 8))
+      ("VD_GEMM none b0 64 b1 128 0 f2 128 32 128 64 0" (1 67106816 8) (3 67100672 8) (6 67104768 4))
+      ("VD_GEMM none f0 64 f1 64 0 f2 128 32 128 64 1" (1 67106816 4) (3 67100672 4) (6 67104768 4))
+      ("VD_GEMM gelu_bias b0 128 b1 128 b3 b2 128 32 128 64 0" (1 67104832 8) (3 67100672 8) (5 67108736 8) (6 67104768 8))
+      ("VD_GEMM bias f0 64 f1 64 f3 f2 40 32 40 64 1" (1 67106816 4) (3 67106304 4) (5 67108824 4) (6 67107584 4))
+      ("VD_LN_MOD b0 128 b1 128 2 0 b2 2 f0 b3 f1 b4 b5 128 16 128 1e-6" (0 67106816 8) (2 67106816 8) (6 67108736 8) (8 67108736 4) (9 67108736 8) (10 67108736 4) (11 67108736 8) (12 67106816 8))
+      ("VD_LN_MOD b0 128 b1 128 1 f0 b3 1 f1 b4 f2 b5 b2 128 16 128 1e-6" (0 67106816 8) (2 67106816 8) (5 67108736 4) (6 67108736 8) (8 67108736 4) (9 67108736 8) (10 67108736 4) (11 67108736 8) (12 67106816 8))
+      ("VD_LN_MOD b0 128 b1 128 2 0 b2 0 0 0 0 0 0 0 16 48 1e-6" (0 67106896 8) (2 67106896 8) (6 67108816 8))
+      ("VD_LN_MOD b0 136 0 0 0 0 0 2 f0 b3 f1 b4 b5 128 16 128 0" (0 67106696 8) (8 67108736 4) (9 67108736 8) (10 67108736 4) (11 67108736 8) (12 67106816 8))
+      ("VD_QKNORM_ROPE b0 9216 0 3072 6144 b1 b2 f0 f1 b3 b4 b5 128 64 24 1e-6" (0 65929216 8) (5 67105792 8) (6 67105792 8) (7 67100672 4) (8 67100672 4) (9 66715648 8) (10 66715648 8) (11 66715648 8))
+      ("VD_QKNORM_ROPE b0 3072 0 -1 -1 b1 0 0 0 b3 0 0 128 64 24 1e-6" (0 66715648 8) (5 67105792 8) (9 66715648 8))
+      ("VD_QKNORM_ROPE b0 768 -1 0 256 0 b2 f0 f1 0 b4 b5 128 128 2 0" (0 67010560 8) (6 67108608 8) (7 67092480 4) (8 67092480 4) (10 67076096 8) (11 67076096 8))
+      ("VD_BHSD_TO_TOK b0 b1 384 3 4 2" (0 67105792 8) (1 67105792 8))
+      ("VD_BHSD_TO_TOK b0 b1 400 3 5 1" (0 67106944 8) (1 67106880 8))
+      ("VD_EW 0 b0 b1 b2 1024 0" (1 67107840 8) (2 67107840 8) (3 67107840 8))
+      ("VD_EW 1 b0 b1 b2 4096 128" (1 67104768 8) (2 67108736 8) (3 67104768 8))
+      ("VD_EW 0 b0 0 b2 1024 0" (1 67107840 8) (3 67107840 8))
+      ("VD_EW32 0 f0 f1 0 1024" (1 67107840 4) (2 67107840 4))
+      ("VD_EW32 1 f0 0 b1 1000" (1 67107864 4) (3 67107864 8))
+      ("VD_PATCHIFY f0 b1 48 2 16 16 2" (0 67084288 4) (1 67059712 8))
+      ("VD_PATCHIFY f0 b1 2 1 2 2 1" (0 67108856 4) (1 67108856 8))
+      ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b1 48 2 16 16 2 5.0 50 3 5.0" (0 67059712 8) (2 67084288 4) (3 67084288 4) (4 67084288 4) (5 67084288 4) (6 67084288 4) (7 67084288 8))
+      ("VD_UNIPC b0 200 f1 f2 f3 f4 f5 b1 48 1 4 6 1 -1.5 20 0 3.0" (0 67107672 8) (2 67107712 4) (3 67107712 4) (4 67107712 4) (5 67107712 4) (6 67107712 4) (7 67107712 8))
+      ("VD_VAE_PREP f0 f1 f2 b3 48 1024" (0 67059712 4) (1 67108816 4) (2 67108816 4) (3 67059712 8))
+      ("VD_VAE_PREP f0 f1 f2 b3 1 1" (0 67108860 4) (1 67108860 4) (2 67108860 4) (3 67108856 8))
+      ("VD_TO_PADDED b0 b1 b3 1 48 16 64 64" (0 67059712 8) (1 67108800 8) (2 67051264 8))
+      ("VD_TO_PADDED b0 0 b3 3 4 5 8 32" (0 67108384 8) (2 67104832 8))
+      ("VD_RMSN b0 b1 b2 1 16 16 64 0 1" (0 67092480 8) (1 67108800 8) (2 67092480 8))
+      ("VD_RMSN b0 b1 b2 2 7 9 24 1 0" (0 67105840 8) (1 67108840 8) (2 67104112 8))
+      ("VD_CONV b0 b1 b2 b3 b4 1 16 256 64 64 96 0 1 128" (0 49672192 8) (1 67053568 8) (2 67108768 8) (3 58720256 8) (4 41943040 8))
+      ("VD_CONV b0 b1 b2 0 b4 0 4 16 16 32 32 0 0 0" (0 67067392 8) (1 67081216 8) (2 67108832 8) (4 67076096 8))
+      ("VD_CONV b0 b1 b2 0 b4 2 5 16 16 64 48 32 0 0" (0 67026944 8) (1 67099648 8) (2 67108816 8) (4 67059712 8))
+      ("VD_CONV b0 b1 b2 b4 b4 3 4 16 16 64 64 0 0 0" (0 67043328 8) (1 67104768 8) (2 67108800 8))
+      ("VD_CONV b0 b1 b2 b3 b4 5 3 32 32 64 256 0 2 512" (0 66886912 8) (1 67043328 8) (2 67108608 8) (3 66060288 8) (4 63963136 8))
+      ("VD_CONV b0 b1 b2 0 b4 0 3 120 208 64 256 64 0 0" (0 62189824 8) (1 66666496 8) (2 67108608 8) (4 47939584 8))
+      ("VD_CONV b0 b1 b2 0 b4 1 3 120 208 128 256 64 0 0" (0 57270784 8) (1 66813952 8) (2 67108608 8) (4 47939584 8))
+      ("VD_UPSAMPLE b0 b1 b2 3 16 16 64 1 2" (0 67092480 8) (1 67043328 8) (2 66738944 8))
+      ("VD_UPSAMPLE b0 0 b2 1 16 16 64 1 2" (0 67092480 8) (2 67034880 8))
+      ("VD_UPSAMPLE b0 0 b2 4 8 6 32 0 1" (0 67102720 8) (2 67098624 8))
+      ("VD_DUPUP b0 b1 2 16 16 64 64 2" (0 67076096 8) (1 66912256 8))
+      ("VD_DUPUP b0 b1 3 4 6 32 8 1" (0 67106560 8) (1 67106560 8))
+      ("VD_SOFTMAX f0 b1 48 16 0.125" (0 67108096 4) (1 67108096 8))
+      ("VD_SOFTMAX f0 b1 1 4 -3" (0 67108860 4) (1 67108856 8))
+      ("VD_UNPATCH_RGB b0 u1 0 4 8 16 4096" (0 65011712 8) (1 67102720 1))
+      ("VD_UNPATCH_RGB b0 u1 f2 2 6 10 16" (0 67106944 8) (1 67107424 1) (2 67107424 4))
+      ("VD_WREORDER b0 b1 64 64 3 9216 384" (0 67096576 8) (1 65339392 8))
+      ("VD_WREORDER b0 b1 7 5 27 5 0" (0 67107912 8) (1 67107912 8))
+      ("VD_WPHASE b0 b1 64 64 64" (0 67072000 8) (1 67043328 8))
+      ("VD_WPHASE b0 b1 3 5 96" (0 67108728 8) (1 67104256 8))
+      ("VD_COMPARE b0 f1 1000000" (0 66108864 8) (1 66108864 4))
+      ("VD_COMPARE u0 u0 7" (0 67108857 1) (1 67108857 1))
+      ("VD_TPROJ f0 128 80 5.0" (0 67108608 4))
+      ("VD_TPROJ f0 1 0 1" (0 67108608 4))
+      ("VD_ROPE_TABLE f0 f1 2 3 4" (0 67105792 4) (1 67105792 4))
+      ("VD_ROPE_TABLE f0 f1 1 1 1" (0 67108736 4) (1 67108736 4))
+      ("VD_SAVE_PNG u0 5 7 out1.png" (0 67108759 1))
+      ("VD_SAVE_PNG u0 2 300 out2.png" (0 67107064 1))
+      ("VD_SAVE_GIF u0 3 6 9 8 out3.gif" (0 67108378 1))
+      ("VD_SAVE_GIF u1 1 1 1 24 out4.gif" (0 67108861 1))
+      ("VD_FILMSTRIP u0 u1 5 6 8 3 2 out5.png" (0 67108144 1) (1 67108144 1))
+      ("VD_FILMSTRIP u0 0 4 6 9 4 3 out6.png" (0 67108216 1))
+      ("VD_FILMSTRIP u0 0 1 4 4 1 4 out7.png" (0 67108816 1))))
+  ;; Every tensor at its last good offset and one step behind it.
+  (def- extent-group () -> (list str) (cons "!new" (extent-lines (extents))))
+  (def- extent-lines ((rs (list any))) -> (list str) (if (null rs) nil (append (moved (s/split-str (car (car rs)) " ") (cdr (car rs))) (extent-lines (cdr rs)))))
+  (def- moved ((ws (list str)) (es (list any))) -> (list str)
+    (match es
+      ((cons (list i o d) more) (let ((at-off (lambda (q) (string-join (replaced ws (fx+ i 1) (cat (nth (fx+ i 1) ws) "+" (str q))) " ")))) (cons (at-off o) (cons (at-off (+ o d)) (moved ws more)))))
+      (_ nil)))
+
+  ;; Every integer of the device verbs around the limits, with tensors of 2^33 elements that no size exceeds first.
+  (def- large-group () -> (list str) (append '("!new" "!large 1") (append (limit-lines) (large-lines (verbs)))))
+  (def- large-lines ((vs (list any))) -> (list str)
+    (cond ((null vs) nil) ((fx< (string-find (nth 1 (car vs)) "i" 0) 0) (large-lines (cdr vs))) ((equal (car (car vs)) "VD_TPROJ") (large-lines (cdr vs)))
+          (t (append (reverse (vary (nth 0 (car vs)) (only-integers (nth 1 (car vs))) (s/split-str (car (nth 2 (car vs))) " ") 0 nil)) (large-lines (cdr vs))))))
+  ;; Kinds with a dash for everything but integers.
+  (def- only-integers ((kinds str)) -> str (string-join (dashed kinds 0) ""))
+  (def- dashed ((kinds str) (i i64)) -> (list str) (if (fx>= i (len kinds)) nil (let ((k (sub kinds i (fx+ i 1)))) (cons (if (equal k "i") k "-") (dashed kinds (fx+ i 1))))))
+  ;; A long convolution, and rows at the limit of a normalization.
+  (def- limit-lines () -> (list str)
+    '("VD_CONV b0 b1 b2 0 b4 3 127 1 65536 32 8 0 0 0" "VD_LN_MOD b0 8 0 0 0 0 0 1 f0 b3 f1 b4 b5 8 16777216 8 0" "VD_LN_MOD b0 8 0 0 0 0 0 1 f0 b3 f1 b4 b5 8 16777217 8 0"))
+
+  ;; Every first call with all tensors in the upper half of the 64-bit address space.
+  (def- high-group () -> (list str) (append '("!new" "!high 1") (append (firsts (verbs)) (append '("!cap 1") (append (firsts (verbs)) '("!cap 0" "!down"))))))
+
+  ;; All groups.
+  (def groups () -> (list any)
+    (append (verb-groups (verbs))
+      (list (cons "loading" (load-group)) (cons "capture" (capture-group)) (cons "faults" (fault-group)) (cons "products" (product-group)) (cons "cache" (cache-group)) (cons "statistics" (stat-group)) (cons "solver" (solver-group)) (cons "convolution" (conv-group)) (cons "images" (image-group)) (cons "high addresses" (high-group)) (cons "extents" (extent-group)) (cons "large tensors" (large-group))))))

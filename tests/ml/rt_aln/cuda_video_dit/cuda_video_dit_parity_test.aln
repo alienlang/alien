@@ -1,0 +1,173 @@
+;;; tests/ml/rt_aln/cuda_video_dit/cuda_video_dit_parity_test.aln -- The VD_ verbs against the C runtime, call by call.
+;;;
+;;; cuda_core_vision owns the 26 verbs of the video diffusion family that ext/ml/rt_cuda_video_dit.h serves in the C runtime. This
+;;; test runs about 51000 calls through it: every argument of good calls set to values around every limit, random sizes, and
+;;; sessions with failing drivers, graph capture, a full plan cache and timed products. vdit_cases.aln makes the calls and
+;;; vdit_mock.aln plays the driver. The replies and the log of driver calls must be those of the C header, which ran the same calls
+;;; against a driver with the same rules. The rows below hold, for each group, the number of calls, how many of them succeed, and a
+;;; hash of all replies and logs of the C runtime. No GPU is needed or used.
+;;;
+;;; Arguments: --cases prints the calls and commands, --results the reply and log of each call, to compare with another runtime.
+;;;
+;;; Regenerating the rows without this port: the VD_UNIPC rows come from the shipped C solver (rt_vd_sched, rt_vd_lam,
+;;; rt_vd_coeffs and rt_vd_unipc_params in ext/ml/rt_cuda_video_dit.h, plus vd_as_unipc_order from
+;;; ext/ml/kernels/rt_cuda_mods/rt_video_dit_leaves.aln) compiled as a small driver that reads steps k g shift nb on stdin:
+;;; cc -O2 -ffp-contract=off -o unipc_oracle unipc_oracle.c -lm. The canonical-NaN rule for the 64-byte struct maps every
+;;; f32 NaN pattern in its first twelve words to 0x7fc00000 (the last four words are the switches and are never mapped), and
+;;; the digest and roll of the test then hold for the C runtime directly: VD_UNIPC/2 is 1231 348 960583632 265135367.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda tests/ml/rt_aln/cuda_video_dit/cuda_video_dit_parity_test.aln
+
+(import vdit_mock :as m)
+(import vdit_cases :as k)
+(import cuda_core_vision_ctx :as x)
+
+;; What a group has shown so far: calls, successes and two hashes.
+(struct Sum (calls i64) (oks i64) (h1 i64) (h2 i64))
+
+;; Polynomial hashes of the bytes of t0 and a line end.
+(def- roll ((t0 str) (i i64) (h i64) (f i64)) -> i64 (if (fx>= i (len t0)) (fxmod (fx+ (fx* h f) 10) 2147483647) (roll t0 (fx+ i 1) (fxmod (fx+ (fx* h f) (byte t0 i)) 2147483647) f)))
+
+;; True when s0 starts with t0.
+(def- starts? ((s0 str) (t0 str)) -> bool (string-eq-at s0 0 t0))
+
+;; Result of the C runtime where this one differs on purpose, else got:
+;;   a captured graph also keeps the tensors of VD_WREORDER and VD_WPHASE, which the C runtime forgets;
+;;   an unknown name has no owner here, so that the caller words the error.
+(def- as-in-c ((line str) (got str)) -> str
+  (cond
+    ((and (equal line "VD_NOPE_X") (equal got "NONE")) "ERR ERR_PARSE unknown VD verb")
+    ((or (starts? line "VD_WREORDER ") (starts? line "VD_WPHASE ")) (let ((i (string-find got " ; J " 0))) (if (fx< i 0) got (sub got 0 i))))
+    (t got)))
+
+;; Adds one result to the sum.
+(def- tally ((s0 Sum) (line str) (got str)) -> Sum
+  (let ((r (as-in-c line got)))
+    (make-sum (fx+ (sum-calls s0) 1) (fx+ (sum-oks s0) (if (starts? r "OK") 1 0)) (roll r 0 (sum-h1 s0) 16777619) (roll r 0 (sum-h2 s0) 69069))))
+
+;; Runs the lines of a group in one session and hands every result to f.
+(def- (play a !e) ((c (x/Ctx m/Sim)) (ls (list str)) (acc a) (f (fn (a str str) a !e))) -> a (!e !try)
+  (cond
+    ((null ls) acc)
+    ((equal (car ls) "!down") (bind (r c2) (m/down c) (play c2 (cdr ls) (f acc (car ls) r) f)))
+    ((starts? (car ls) "!") (play (m/command c (car ls)) (cdr ls) acc f))
+    (t (bind (r c2) (m/run-line c (car ls)) (play c2 (cdr ls) (f acc (car ls) r) f)))))
+
+;; Compares group g with its row: 1 for a difference, else 0.
+(def- judge ((g any) (want any)) -> i64 (!io !try)
+  (let* ((s0 (play (m/start) (cdr g) (make-sum 0 0 7 7) tally)) (got (list (car g) (sum-calls s0) (sum-oks s0) (sum-h1 s0) (sum-h2 s0))))
+    (progn
+      (if (equal got want)
+        (progn (print (cat "[OK] " (car g) ": " (str (sum-calls s0)) " calls, " (str (sum-oks s0)) " succeed")) 0)
+        (progn (print (cat "[FAIL] " (car g) ": got " (format-sexp got) ", the C runtime gives " (format-sexp want))) 1)))))
+;; Compares all groups with their rows; returns the number of differences.
+(def- judge-all ((gs (list any)) (rows (list any)) (bad i64)) -> i64 (!io !try)
+  (cond
+    ((and (null gs) (null rows)) bad)
+    ((or (null gs) (null rows)) (progn (print "[FAIL] groups and rows do not pair up") (fx+ bad 1)))
+    (t (judge-all (cdr gs) (cdr rows) (fx+ bad (judge (car gs) (car rows)))))))
+
+;; A captured graph keeps the operands of the two weight verbs, which the rows cannot show: 1 when one is forgotten, else 0.
+(def- judge-weights () -> i64 (!io !try)
+  (let* ((ls '("!new" "VD_PREPARE" "!cap 1" "VD_WREORDER b0 b1 64 64 3 9216 384" "VD_WPHASE b0 b1 64 64 64")) (kept (play (m/start) ls 0 held)))
+    (if (fx= kept 2) (progn (print "[OK] captured weights: both verbs keep their operands") 0) (progn (print "[FAIL] captured weights: a graph forgets an operand") 1))))
+(def- held ((n i64) (_line str) (r str)) -> i64 (if (fx>= (string-find r " ; J b0 b1" 0) 0) (fx+ n 1) n))
+
+;; Prints lines, or the result of every call.
+(def- print-all ((ls (list str))) -> any !io (if (null ls) nil (progn (print (car ls)) (print-all (cdr ls)))))
+(def- print-cases ((gs (list any))) -> any !io (if (null gs) nil (progn (print (cat "# " (car (car gs)))) (print-all (cdr (car gs))) (print-cases (cdr gs)))))
+(def- show ((_acc any) (_line str) (r str)) -> any !io (progn (print r) nil))
+(def- print-results ((gs (list any))) -> any (!io !try)
+  (if (null gs) nil (progn (print (cat "# " (car (car gs)))) (play (m/start) (cdr (car gs)) nil show) (print-results (cdr gs)))))
+
+;; Runs the test, or prints what an argument asks for.
+(def main () -> i64 (!io !try)
+  (let ((a (cdr (sys-argv))))
+    (cond
+      ((member "--cases" a) (progn (print-cases (k/groups)) 0))
+      ((member "--results" a) (progn (print-results (k/groups)) 0))
+      (t (let ((bad (fx+ (judge-all (k/groups) (rows) 0) (judge-weights)))) (progn (print (if (fx= bad 0) "PASS cuda_video_dit_parity: all groups equal the C runtime" (cat "FAIL cuda_video_dit_parity: " (str bad) " groups differ"))) (if (fx= bad 0) 0 1)))))))
+(def xa-cli-main () -> i64 (!io !try) (main))
+
+;; Group, calls, successes and two hashes of the C runtime's results.
+(def- rows () -> (list any)
+  '(
+    ("VD_GEMM/1" 875 220 1406273704 2062807094)
+    ("VD_GEMM/2" 863 210 2007420020 425684926)
+    ("VD_GEMM/3" 863 195 1056034923 2102840699)
+    ("VD_GEMM/4" 875 255 1389007331 1962799705)
+    ("VD_GEMM/5" 875 216 345629782 857115794)
+    ("VD_LN_MOD/1" 1260 245 1120954974 2129970140)
+    ("VD_LN_MOD/2" 1287 266 515527795 1653180390)
+    ("VD_LN_MOD/3" 1125 242 701538774 60603018)
+    ("VD_LN_MOD/4" 1206 288 1933471390 1844602407)
+    ("VD_QKNORM_ROPE/1" 1199 209 995380206 1167184695)
+    ("VD_QKNORM_ROPE/2" 1079 129 1668072530 1954896569)
+    ("VD_QKNORM_ROPE/3" 1151 166 639178532 1066743970)
+    ("VD_BHSD_TO_TOK/1" 535 132 2032779115 822753224)
+    ("VD_BHSD_TO_TOK/2" 535 132 783213789 979042847)
+    ("VD_EW/1" 513 124 343734101 674942219)
+    ("VD_EW/2" 513 111 572308869 1635554326)
+    ("VD_EW/3" 513 68 1182197684 1746995646)
+    ("VD_EW/4" 504 122 1276252260 976401747)
+    ("VD_EW32/1" 430 101 978982956 74037703)
+    ("VD_EW32/2" 430 111 882500109 2072445741)
+    ("VD_EW32/3" 430 119 2013975631 1002560170)
+    ("VD_PATCHIFY/1" 609 167 1392529494 732812414)
+    ("VD_PATCHIFY/2" 609 160 1381957554 90613258)
+    ("VD_UNIPC/1" 1231 320 1678464864 428767530)
+    ("VD_UNIPC/2" 1231 348 960583632 265135367)
+    ("VD_VAE_PREP/1" 497 280 2046017519 2008123424)
+    ("VD_VAE_PREP/2" 497 284 49706213 1616018687)
+    ("VD_TO_PADDED/1" 661 188 1226340834 21361944)
+    ("VD_TO_PADDED/2" 652 217 660020623 2042336567)
+    ("VD_RMSN/1" 735 185 1599064647 559525829)
+    ("VD_RMSN/2" 735 193 1640220680 731375662)
+    ("VD_CONV/1" 1079 167 831101025 392086277)
+    ("VD_CONV/2" 1064 267 149288719 31637866)
+    ("VD_CONV/3" 1064 286 1409049218 1712029367)
+    ("VD_CONV/4" 1079 289 238647836 32570753)
+    ("VD_CONV/5" 1079 197 1411642980 221194751)
+    ("VD_CONV/6" 1064 218 2096087810 1776237652)
+    ("VD_CONV/7" 1064 207 2007329745 1445894536)
+    ("VD_UPSAMPLE/1" 735 154 1857444978 1576144537)
+    ("VD_UPSAMPLE/2" 726 127 855771655 1994850735)
+    ("VD_UPSAMPLE/3" 726 180 1450492340 211949415)
+    ("VD_DUPUP/1" 683 193 645042408 1375981184)
+    ("VD_DUPUP/2" 683 185 931140896 999269167)
+    ("VD_SOFTMAX/1" 427 215 1368144346 247899469)
+    ("VD_SOFTMAX/2" 427 215 1210622731 1280825464)
+    ("VD_UNPATCH_RGB/1" 578 203 1538818136 1236512179)
+    ("VD_UNPATCH_RGB/2" 587 220 147920238 658689126)
+    ("VD_WREORDER/1" 609 137 699698245 2105205811)
+    ("VD_WREORDER/2" 609 128 852952263 332563229)
+    ("VD_WPHASE/1" 461 175 1699095573 1858823841)
+    ("VD_WPHASE/2" 461 201 604086426 1780097818)
+    ("VD_COMPARE/1" 313 225 580526721 1179590068)
+    ("VD_COMPARE/2" 313 226 293186894 1029261049)
+    ("VD_TPROJ/1" 381 114 2095534645 1812702172)
+    ("VD_TPROJ/2" 381 142 1553044802 842642893)
+    ("VD_SCHED/1" 71 37 1019324321 1700494783)
+    ("VD_SCHED/2" 71 37 1581197937 1941704886)
+    ("VD_SCHED/3" 71 37 1022306415 1805239354)
+    ("VD_ROPE_TABLE/1" 173 60 2134321897 1895776754)
+    ("VD_ROPE_TABLE/2" 173 60 98238549 782679833)
+    ("VD_SAVE_PNG/1" 99 41 1707613436 1920221897)
+    ("VD_SAVE_PNG/2" 99 41 749353360 1733416174)
+    ("VD_SAVE_GIF/1" 155 68 1359154223 1067918091)
+    ("VD_SAVE_GIF/2" 155 68 1757659514 1187363547)
+    ("VD_FILMSTRIP/1" 229 59 711522711 558848321)
+    ("VD_FILMSTRIP/2" 223 44 1287189008 724102139)
+    ("VD_FILMSTRIP/3" 223 46 1750792813 1506803355)
+    ("loading" 110 42 1403198214 1216366671)
+    ("capture" 84 50 1679006909 431478380)
+    ("faults" 156 127 327423293 21296391)
+    ("products" 51 23 1925342417 1587796581)
+    ("cache" 305 292 1144207231 1280980833)
+    ("statistics" 30 30 250550266 1384155761)
+    ("solver" 460 460 917389515 1924180647)
+    ("convolution" 132 105 514485920 1826974052)
+    ("images" 18 17 1958372469 1345735396)
+    ("high addresses" 51 44 619176442 131433081)
+    ("extents" 378 189 159870900 1819627016)
+    ("large tensors" 6811 2175 132620247 921086766)))

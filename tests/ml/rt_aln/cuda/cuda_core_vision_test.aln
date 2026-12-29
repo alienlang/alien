@@ -65,13 +65,26 @@
 (def- roll ((s str) (i i64) (h i64)) -> i64 (if (fx>= i (len s)) h (roll s (fx+ i 1) (fxmod (fx+ (fx* h 16777619) (byte s i)) 2147483647))))
 (def- digest ((s str)) -> str (let ((x (hex (roll s 0 7)))) (cat (sub "00000000" (len x) 8) x)))
 
+;; Canonical f32 bits for hashing: every NaN maps to 0x7fc00000, safe across x86-64 and ARM64.
+(def- canon ((b i64)) -> i64
+  (if (and (fx= (fxand b 2139095040) 2139095040) (not (fx= (fxand b 8388607) 0))) 2143289344 b))
+
+;; Little-endian 32-bit word i of a byte string.
+(def- word-at ((s str) (i i64)) -> i64 (let ((o (fx* 4 i))) (fx+ (fx+ (byte s o) (fxshl (byte s (fx+ o 1)) 8)) (fx+ (fxshl (byte s (fx+ o 2)) 16) (fxshl (byte s (fx+ o 3)) 24)))))
+;; The 64-byte by-value solver struct of VD_UNIPC: twelve f32 fields, then cfg, corr and the two orders, each at most 2.
+(def- uni-struct? ((s str)) -> bool (and (fx= (len s) 64) (fx< (word-at s 12) 3) (fx< (word-at s 13) 3) (fx< (word-at s 14) 3) (fx< (word-at s 15) 3)))
+;; The solver struct with each NaN f32 field mapped to 0x7fc00000, so both machines hash the struct the same way.
+(def- canon-uni-fields ((s str) (i i64) (acc str)) -> str
+  (if (fx>= i 16) acc (canon-uni-fields s (fx+ i 1) (cat acc (bytes-u32 (if (fx< i 12) (canon (word-at s i)) (word-at s i)))))))
+(def- canon-uni ((s str)) -> str (canon-uni-fields s 0 ""))
+
 ;; Text of a launch parameter: 64-bit values as place, 32-bit integers after u, floats after f, structs as size and hash.
 (def- cell ((u Host) (c any)) -> str
   (case (car c)
     ((p q) (place u (cdr c)))
     (u (cat "u" (hex (cdr c))))
     (f (cat "f" (hex (mod (cdr c) 4294967296))))
-    (else (cat "b" (str (len (cdr c))) ":" (digest (cdr c))))))
+    (else (if (uni-struct? (cdr c)) (cat "b64:" (digest (canon-uni (cdr c)))) (cat "b" (str (len (cdr c))) ":" (digest (cdr c)))))))
 
 ;; Texts of xs by f, each after a blank.
 (def- texts ((f (fn (any) str)) (xs (list any))) -> str (if (null xs) "" (cat " " (f (car xs)) (texts f (cdr xs)))))
@@ -658,7 +671,7 @@
 ;; logf and expm1f of the solver at ends of their ranges, and where the correctly rounded value is another one.
 (def- check-libm () -> any
   (let ((bits (lambda (x) (f64->f32-bits x))) (x (lambda (b) (f32-bits->f64 b))))
-    (append (expect "logf" (equal (each (lambda (b) (hex (bits (p/c-logf (x b))))) '(1 8388607 8388608 1060334119 1064505883 1065183929 1059946448 1048576000 1065353216 1069547520 2139095039)) '("c2ce8ed0" "c2aeac50" "c2aeac50" "beb60130" "bd544673" "bc2628b8" "bec72b8b" "bfb17218" "0" "3ecf991f" "42b17218")) nil) (expect "expm1f" (equal (each (lambda (b) (hex (bits (p/c-expm1f (x b))))) '(2147483648 2989214839 3188757492 3183682832 3202468576 3198242352 3199300120 3213170066 3223322624 3240099840 3247812116 3247817359 4286578688 1050253722 1063675494 1084227584 1099694080 1114636288 1118922342 2139095040 3179053034 3192676982 995263905)) '("80000000" "b22bcc77" "be06d5da" "bdba22cc" "beb69550" "be8a5ddc" "be95f61a" "bf257d86" "bf6afc7a" "bf7ffd06" "bf800000" "bf800000" "bf800000" "3eb320b2" "3fbad446" "431369c5" "4c17eb64" "6abcede5" "7f7a37fc" "7f800000" "bd74dfdb" "be394791" "3b52dc49")) nil))))
+    (append (expect "logf" (equal (each (lambda (b) (hex (bits (p/c-logf (x b))))) '(1 8388607 8388608 1060334119 1064505883 1065183929 1059946448 1048576000 1065353216 1069547520 2139095039)) '("c2ce8ed0" "c2aeac50" "c2aeac50" "beb60130" "bd544673" "bc2628b8" "bec72b8b" "bfb17218" "0" "3ecf991f" "42b17218")) nil) (expect "expm1f" (equal (each (lambda (b) (hex (bits (p/c-expm1f (x b))))) '(2147483648 2989214839 3188757492 3183682832 3202468576 3198242352 3199300120 3213170066 3223322624 3240099840 3247812116 3247817359 4286578688 1050253722 1063675494 1084227584 1099694080 1114636288 1118922342 2139095040 3179053034 3192676982 995263905)) '("80000000" "b22bcc77" "be06d5da" "bdba22cc" "beb69550" "be8a5ddc" "be95f61a" "bf257d86" "bf6afc7a" "bf7ffd06" "bf800000" "bf800000" "bf800000" "3eb320b2" "3fbad446" "431369c5" "4c17eb64" "6abcede5" "7f7a37fc" "7f800000" "bd74dfdb" "be394791" "3b52dc49")) nil) (expect "logf NaN keeps + sign" (fx= (bits (p/c-logf (x 2143289344))) 2143289344) nil) (expect "logf NaN keeps - sign" (fx= (bits (p/c-logf (x 4290772992))) 4290772992) nil) (expect "logf negative is positive quiet NaN" (fx= (bits (p/c-logf -1.0)) 2143289344) nil) (expect "logf negative zero is -inf" (fx= (bits (p/c-logf -0.0)) 4286578688) nil) (expect "logf negative inf is positive quiet NaN" (fx= (bits (p/c-logf (x 4286578688))) 2143289344) nil) (expect "logf signaling NaN is quiet NaN" (fx= (bits (p/c-logf (x 2139095041))) 2143289344) nil) (expect "logf zero is -inf" (fx= (bits (p/c-logf 0.0)) 4286578688) nil) (expect "logf +inf is +inf" (fx= (bits (p/c-logf (x 2139095040))) 2139095040) nil) (expect "logf one is +0" (fx= (bits (p/c-logf 1.0)) 0) nil))))
 
 ;; A plan that prefers the classic library still lends its library algorithm to a neighbouring shape.
 (def- check-nearest () -> any
@@ -3215,9 +3228,9 @@
      ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 200 150 0.01" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:30a0b22b @f1 @f2 @f3 @f4 @f5 @b5")
      ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 1 0 5.0" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:3f584e5f @f1 @f2 @f3 @f4 @f5 @b5")
      ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 2 1 5.0" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:394ba0c3 @f1 @f2 @f3 @f4 @f5 @b5")
-     ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 50 3 1e10" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:4b903a5b @f1 @f2 @f3 @f4 @f5 @b5")
+     ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 50 3 1e10" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:05ee308c @f1 @f2 @f3 @f4 @f5 @b5")
      ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 50 3 1e-45" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:37c063d6 @f1 @f2 @f3 @f4 @f5 @b5")
-     ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 7 2 1e30" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:4b903a5b @f1 @f2 @f3 @f4 @f5 @b5")))
+     ("VD_UNIPC b0 192 f1 f2 f3 f4 f5 b5 48 2 16 16 2 5.0 7 2 1e30" "OK" "L vd_unipc 96 1 1 256 1 1 0 @b0 uc0 u30 u2 u10 u10 b64:05ee308c @f1 @f2 @f3 @f4 @f5 @b5")))
 
 ;; Searches: (settings (call reply products hash) ...).
 (def- search-rows () -> (list any)
