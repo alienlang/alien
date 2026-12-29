@@ -156,7 +156,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - A program that catches out of memory can see a request succeed that used to fail.
   - One `AlienMediaWasm` object now decodes 12 MP pictures one after another in the same instance. Before, each one after
     the first started a new instance.
-  - Modules with the copying collector grow by about 1.2 KB. Embedded and heap-free modules do not change.
+  - The collector now shares one copy loop between minor and major collections and drops checks that can never fail on
+    Wasm32. Modules with it are about 2 KB smaller than with the first version of the in-place fallback, and about 1 KB
+    smaller than before the fallback. Heap-free modules do not change.
   - The Wasm suite runner also turns off V8 fast API calls, because Node 22 can crash inside its own `fd_write` when that
     call collects the V8 heap. That host crash looked like a Wasm heap failure in list-building loops.
 - **`fork()` in a process that uses an Alien `--lib` library:** A child could hang at 100% CPU when another thread was
