@@ -1,0 +1,236 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux bit-for-bit parity for the remainder of two pure-Alien modules:
+;;;   1. web.cache_core (lib/web/cache_mods/cache_core.aln)
+;;;   2. os.keystore_tpm_wire (lib/os/keystore_mods/keystore_tpm_wire.aln)
+;;; The broad S3-FIFO, framing, KDFa and session-MAC surfaces of both modules are already pinned by other
+;;; suites; this suite pins the remainder here, noting where wires.aln already pins some validator
+;;; refusals and rd bounds, so a regression cannot hide behind coverage that was never there. Each fixture
+;;; prints the value the library computed under its own LABEL=VALUE key and pins every byte to an
+;;; independent Python oracle (hashlib big-endian re-derivation); the suite re-checks the Linux -O1
+;;; transcript against the expected tables in this file.
+;;; Covered (remainder scope): web.cache_core -- 12 constants, cachekey-p/cachecfg-p,
+;;; make-cachestats plus all 14 accessors, cache-cfg accessor, 12-row decode matrix with
+;;; unequal tenant/namespace/key dimensions, encode/ns-prefix, at-bound key/value/TTL/clock
+;;; rows, CachePutBusy via stale-slot pressure (54 puts, 53 stale slots, 2173 retained bytes),
+;;; the exhaustive 38-row cache-cfg-validate matrix (every bound below/at/above; single-rule
+;;; except me-below and mt-below, which also trip ghost and default bounds),
+;;; and get/del at-bound plus freq-cap/potential including main-queue freq-cap rows and
+;;; distinct default/max TTL clamp rows. os.keystore_tpm_wire -- 100 constants,
+;;; u8/u16/u32/2b boundary matrix with wrap, rd-u16/u32/2b truncation bounds including
+;;; 3-byte u32 and 1-byte header plus 1-byte-short 2b rows, both
+;;; rc predicates over 10 values, TpmRsp/TpmSessRsp constructors and all 9 accessors,
+;;; both object templates, check-obj-public kind 0/1/2 with single-rule negatives,
+;;; tpm-inv-nv-public for all 20 handles plus MARKER/195 and CREATION/179 and bad sizes,
+;;; 25 command encoders as exact frames, and creation-data/ticket/certify/null-ticket
+;;; validators with single-rule negatives.
+;;; Not covered (already pinned by other suites, not duplicated here): the S3-FIFO
+;;; eviction/ghost/sweep/reclaim/purge traces of web.cache_core (win64_ds_sketches_fsm)
+;;; and the KDFa/session-MAC/parse/split-session/pinned-name paths of
+;;; os.keystore_tpm_wire (win64_crypto_mac_kdf_parity). Validator sub-rules pinned by
+;;; wires.aln rather than here: creation-data selection, name algorithm and outsideInfo;
+;;; certify object name, creation hash, signer, extraData, inner tail and tail; null-ticket
+;;; tag, digest and length. Encoders not covered here: StartAuthSession, NV_DefineSpace and PolicySecret.
+;;; This Not covered list names known gaps and may not be exhaustive. lib/ is untouched
+;;; (git diff lib/ = 0 lines).
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_cache_core_tpm_wire_parity_test.aln [--no-skip]
+;;; Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and the number of LABEL=VALUE lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "cache_fix" 125) (cons "tpm_fix" 242)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Label of one transcript line, the text before its first `=`.
+(def- first-word ((line str)) -> str
+  (let ((eq (string-find line "=" 0)))
+    (if (fx< eq 0) line (sub line 0 eq))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Split text on newline, dropping one trailing empty element from the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Parse expected rows into a (label -> value) map for fast lookup.
+(def- want-map ((rows (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null rows) acc (want-map (cdr rows) (put acc (car (car rows)) (cdr (car rows))))))
+
+;; Strictly validate every LABEL=VALUE line: no duplicates, no unknown, no wrong value, no missing.
+(def- check-rows-loop ((lines (list str)) (want (map str str)) (seen (map str bool)) (count i64)) -> str
+  (if (null lines)
+    (if (fx= count (map-len want)) ""
+      (cat "missing rows: got " (str count) " expected " (str (map-len want))))
+    (let* ((line (car lines))
+           (eq (string-find line "=" 0)))
+      (if (fx<= eq 0)
+        (cat "malformed row: " line)
+        (let* ((k (sub line 0 eq))
+               (v (sub line (fx+ eq 1) (len line))))
+          (cond
+            ((has seen k) (cat "duplicate row: " k))
+            ((not (has want k)) (cat "unknown row: " k))
+            ((not (equal (get-or want k "") v))
+             (cat "wrong value for " k ": got=" v " want=" (get-or want k "")))
+            (t (check-rows-loop (cdr lines) want (put seen k t) (fx+ count 1)))))))))
+
+;; Strict row checker entry: returns "" when valid, or an explicit failure message.
+(def- check-rows ((text str) (want-rows (list (pair str str)))) -> str
+  (if (not (s/ends-with text "\ncomplete\n"))
+    "missing trailing complete line"
+    (let ((lines (split-lines (sub text 0 (fx- (len text) 9)))))
+      (check-rows-loop lines (want-map want-rows (map)) (map) 0))))
+
+;; Negative control proving the strict row checker rejects duplicate, missing, unknown, and wrong rows.
+(def- row-checker-self-test? () -> bool
+  (let* ((want (list (cons "a" "1") (cons "b" "2")))
+         (good "a=1\nb=2\ncomplete\n")
+         (dup "a=1\na=1\nb=2\ncomplete\n")
+         (miss "a=1\ncomplete\n")
+         (unk "a=1\nb=2\nc=3\ncomplete\n")
+         (wrong "a=1\nb=9\ncomplete\n"))
+    (and (equal (check-rows good want) "")
+         (s/starts-with (check-rows dup want) "duplicate row:")
+         (s/starts-with (check-rows miss want) "missing rows:")
+         (s/starts-with (check-rows unk want) "unknown row:")
+         (s/starts-with (check-rows wrong want) "wrong value for b:"))))
+
+;; Expected LABEL=VALUE tables kept in this file (not imported by the fixtures).
+(def- expected-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "cache_fix") (list (cons "const.max-now-ns" "576460752303423488") (cons "const.entry-oh" "64") (cons "const.ghost-oh" "48") (cons "const.slot-oh" "32") (cons "const.ns-oh" "48") (cons "const.max-ttl" "2592000000") (cons "const.max-entries" "1048576") (cons "const.min-bytes" "4096") (cons "const.max-bytes" "1073741824") (cons "const.max-val" "16777216") (cons "const.max-key" "4096") (cons "const.max-evict" "65536") (cons "pred.key.yes" "yes") (cons "pred.key.no" "no") (cons "pred.cfg.yes" "yes") (cons "pred.cfg.no" "no") (cons "stat.entries" "11") (cons "stat.live-bytes" "22") (cons "stat.small-bytes" "33") (cons "stat.ghost-entries" "44") (cons "stat.ghost-bytes" "55") (cons "stat.stale-slots" "66") (cons "stat.stale-bytes" "77") (cons "stat.ns-records" "88") (cons "stat.ns-bytes" "99") (cons "stat.retained-bytes" "111") (cons "stat.hits" "122") (cons "stat.misses" "133") (cons "stat.evictions" "144") (cons "stat.purges" "155") (cons "cfgacc.max-entries" "11") (cons "cfgacc.max-bytes" "8192") (cons "cfgacc.max-value-bytes" "300") (cons "cfgacc.max-key-bytes" "64") (cons "cfgacc.small-pct" "20") (cons "cfgacc.ghost-entries" "5") (cons "cfgacc.default-ttl-ms" "7000") (cons "cfgacc.max-ttl-ms" "8000") (cons "cfgacc.evict-budget" "32") (cons "decode.tenlong" "ok 31303a30313233343536373839313a6e313a78") (cons "decode.nslong" "ok 313a7431303a30313233343536373839313a78") (cons "decode.keylong" "ok 313a74313a6e31303a30313233343536373839") (cons "decode.empty-mid" "ok 333a74656e303a313a6b") (cons "decode.ref-no-colon" "nil") (cons "decode.ref-short-tenant" "nil") (cons "decode.ref-trailing" "nil") (cons "decode.ref-zero" "nil") (cons "decode.ref-huge" "nil") (cons "decode.ref-bad-digit" "nil") (cons "decode.ref-empty" "nil") (cons "decode.ref-trunc" "nil") (cons "enc.empty" "303a303a303a") (cons "enc.unequal-ten" "31303a30313233343536373839313a6e313a78") (cons "enc.unequal-key" "313a74313a6e31303a30313233343536373839") (cons "enc.colon" "333a613a62333a633a64333a653a66") (cons "prefix.unequal" "333a74656e323a6e73") (cons "prefix.unequal2" "303a323a6e73") (cons "op.clock0" "ok") (cons "op.clock-max1" "ok") (cons "op.clock-max" "bad-clock") (cons "op.clock-neg" "bad-clock") (cons "op.key-at" "ok") (cons "op.key-over" "bad-key") (cons "op.aget-miss-over" "miss") (cons "op.val-at" "ok") (cons "op.val-over" "too-large") (cons "op.ttl-at" "ok") (cons "op.ttl-over-ok" "ok") (cons "op.ttl1" "ok") (cons "op.hit" "hit 6869") (cons "busy.build" "oooooooooooooooooooooooooooooooooooooooooooooooooooooo") (cons "busy.big" "busy") (cons "busy.fresh-big" "ok") (cons "busy.entries" "0") (cons "busy.stale-slots" "53") (cons "busy.stale-bytes" "2173") (cons "busy.retained" "2173") (cons "busy.evictions" "0") (cons "cfg.me-below" "cache_core: max-entries out of range 1..1048576") (cons "cfg.me-min" "ok") (cons "cfg.me-max" "ok") (cons "cfg.me-over" "cache_core: max-entries out of range 1..1048576") (cons "cfg.mb-below" "cache_core: max-bytes out of range 4096..1073741824") (cons "cfg.mb-min" "ok") (cons "cfg.mb-max" "ok") (cons "cfg.mb-over" "cache_core: max-bytes out of range 4096..1073741824") (cons "cfg.mv-below" "cache_core: max-value-bytes out of range 1..16777216") (cons "cfg.mv-min" "ok") (cons "cfg.mv-max" "ok") (cons "cfg.mv-over" "cache_core: max-value-bytes out of range 1..16777216") (cons "cfg.mk-below" "cache_core: max-key-bytes out of range 1..4096") (cons "cfg.mk-min" "ok") (cons "cfg.mk-max" "ok") (cons "cfg.mk-over" "cache_core: max-key-bytes out of range 1..4096") (cons "cfg.sp-below" "cache_core: small-pct out of range 1..50") (cons "cfg.sp-min" "ok") (cons "cfg.sp-max" "ok") (cons "cfg.sp-over" "cache_core: small-pct out of range 1..50") (cons "cfg.ge-neg" "cache_core: ghost-entries out of range 0..max-entries") (cons "cfg.ge-zero" "ok") (cons "cfg.ge-at" "ok") (cons "cfg.ge-over" "cache_core: ghost-entries out of range 0..max-entries") (cons "cfg.mt-below" "cache_core: max-ttl-ms out of range 1..2592000000") (cons "cfg.mt-min" "ok") (cons "cfg.mt-max" "ok") (cons "cfg.mt-over" "cache_core: max-ttl-ms out of range 1..2592000000") (cons "cfg.dt-below" "cache_core: default-ttl-ms out of range 1..max-ttl-ms") (cons "cfg.dt-min" "ok") (cons "cfg.dt-at" "ok") (cons "cfg.dt-over" "cache_core: default-ttl-ms out of range 1..max-ttl-ms") (cons "cfg.eb-below" "cache_core: evict-budget out of range 1..65536") (cons "cfg.eb-min" "ok") (cons "cfg.eb-max" "ok") (cons "cfg.eb-over" "cache_core: evict-budget out of range 1..65536") (cons "cfg.fit-at" "ok") (cons "cfg.fit-over" "cache_core: maximal entry + namespace record exceeds max-bytes - ghost-reserve") (cons "op.freq-potential" "2") (cons "op.hits4" "4") (cons "op.get-atbound" "hit 76") (cons "op.del-atbound" "0") (cons "op.potential-fresh" "1") (cons "op.freq-main4" "5") (cons "op.freq-main5" "5") (cons "op.ttl-clamp-before" "hit 76") (cons "op.ttl-clamp-at" "miss")))
+    ((equal name "tpm_fix") (list (cons "const.st.no-session" "32769") (cons "const.st.session" "32770") (cons "const.st.creation" "32801") (cons "const.st.auth-secret" "32803") (cons "const.alg.sha256" "11") (cons "const.alg.keyedhash" "8") (cons "const.alg.null" "16") (cons "const.alg.ecc" "35") (cons "const.alg.aes" "6") (cons "const.alg.cfb" "67") (cons "const.alg.p256" "3") (cons "const.se.hmac" "0") (cons "const.se.policy" "1") (cons "const.rh.owner" "1073741825") (cons "const.rh.null" "1073741831") (cons "const.rs.pw" "1073741833") (cons "const.rh.lockout" "1073741834") (cons "const.rh.endorsement" "1073741835") (cons "const.rh.platform" "1073741836") (cons "const.cap.handles" "1") (cons "const.cap.props" "6") (cons "const.cap.auth" "9") (cons "const.ht.loaded" "33554432") (cons "const.ht.saved" "50331648") (cons "const.pt.permanent" "512") (cons "const.pt.startup" "513") (cons "const.pt.maxfail" "527") (cons "const.pt.interval" "528") (cons "const.pt.recovery" "529") (cons "const.rc.success" "0") (cons "const.rc.hierarchy" "133") (cons "const.rc.handle" "139") (cons "const.rc.handle1" "395") (cons "const.rc.handlep1" "459") (cons "const.rc.nvrate" "2336") (cons "const.rc.retry" "2338") (cons "const.ev.sha256" "163") (cons "const.ev.sha384" "179") (cons "const.ev.sha512" "195") (cons "const.cc.evict" "288") (cons "const.cc.hctl" "289") (cons "const.cc.nvund" "290") (cons "const.cc.hcauth" "297") (cons "const.cc.nvdef" "298") (cons "const.cc.cp" "305") (cons "const.cc.nvinc" "308") (cons "const.cc.nvwr" "311") (cons "const.cc.nvwl" "312") (cons "const.cc.da" "314") (cons "const.cc.cert" "330") (cons "const.cc.nvread" "334") (cons "const.cc.ps" "337") (cons "const.cc.create" "339") (cons "const.cc.load" "343") (cons "const.cc.unseal" "350") (cons "const.cc.flush" "357") (cons "const.cc.nvreadpub" "361") (cons "const.cc.pav" "363") (cons "const.cc.pcc" "364") (cons "const.cc.por" "369") (cons "const.cc.sas" "374") (cons "const.cc.getcap" "378") (cons "const.cc.getrand" "379") (cons "const.cc.pcrr" "382") (cons "const.cc.pcrp" "383") (cons "const.cc.pcrex" "386") (cons "const.cc.rpub" "371") (cons "const.h.ceremony" "27373568") (cons "const.h.vendor" "27373569") (cons "const.h.bidx" "27373570") (cons "const.h.lineage" "27373571") (cons "const.h.dev" "27373572") (cons "const.h.pin" "27373573") (cons "const.h.cre" "27373574") (cons "const.h.base" "27373575") (cons "const.h.mark" "27373576") (cons "const.h.anchor" "27373577") (cons "const.h.mode" "27373578") (cons "const.h.rint" "27373579") (cons "const.h.rprog" "27373580") (cons "const.h.wipe" "27373581") (cons "const.h.svn" "27373582") (cons "const.h.recsvn" "27373583") (cons "const.h.trust" "27373584") (cons "const.h.wipee" "27373585") (cons "const.h.boot" "27373586") (cons "const.h.fresh" "27373587") (cons "const.h.srk" "2164367792") (cons "const.h.seed" "2164367793") (cons "const.at.ow" "2") (cons "const.at.aw" "4") (cons "const.at.pw" "8") (cons "const.at.nt0" "0") (cons "const.at.nt1" "16") (cons "const.at.wl" "2048") (cons "const.at.wd" "8192") (cons "const.at.ar" "262144") (cons "const.at.pr" "524288") (cons "const.at.noda" "33554432") (cons "const.at.wr" "536870912") (cons "prim.u8.0" "00") (cons "prim.u8.255" "ff") (cons "prim.u8.256wrap" "00") (cons "prim.u16.0" "0000") (cons "prim.u16.255" "00ff") (cons "prim.u16.256" "0100") (cons "prim.u16.65535" "ffff") (cons "prim.u16.65536wrap" "0000") (cons "prim.u32.0" "00000000") (cons "prim.u32.1" "00000001") (cons "prim.u32.16777215" "00ffffff") (cons "prim.u32.16777216" "01000000") (cons "prim.u32.4294967295" "ffffffff") (cons "prim.u32.4294967296wrap" "00000000") (cons "prim.2b.empty" "0000") (cons "prim.2b.a" "000141") (cons "prim.2b.32" "00204c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c") (cons "prim.2b.33" "00214c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c") (cons "rd.u16.ok" "258") (cons "rd.u16.neg" "-1") (cons "rd.u16.over" "-1") (cons "rd.u32.ok" "16909060") (cons "rd.u32.neg" "-1") (cons "rd.u32.over" "-1") (cons "rd.2b.ok" "414243:5") (cons "rd.2b.trunc" "empty:-1") (cons "rd.u32.trunc3" "-1") (cons "rd.2b.hdr1" "empty:-1") (cons "rd.2b.short1" "empty:-1") (cons "rc.handle-absent.0" "no") (cons "rc.flush-absent.0" "no") (cons "rc.handle-absent.133" "no") (cons "rc.flush-absent.133" "no") (cons "rc.handle-absent.139" "yes") (cons "rc.flush-absent.139" "yes") (cons "rc.handle-absent.395" "yes") (cons "rc.flush-absent.395" "yes") (cons "rc.handle-absent.459" "no") (cons "rc.flush-absent.459" "yes") (cons "rc.handle-absent.2336" "no") (cons "rc.flush-absent.2336" "no") (cons "rc.handle-absent.2338" "no") (cons "rc.flush-absent.2338" "no") (cons "rc.handle-absent.138" "no") (cons "rc.flush-absent.138" "no") (cons "rc.handle-absent.140" "no") (cons "rc.flush-absent.140" "no") (cons "rc.handle-absent.460" "no") (cons "rc.flush-absent.460" "no") (cons "rsp.make.tag" "32769") (cons "rsp.make.size" "42") (cons "rsp.make.rc" "139") (cons "rsp.make.body" "616263") (cons "sess.make.handles" "01020304") (cons "sess.make.params" "050607") (cons "sess.make.nonce" "080809") (cons "sess.make.attrs" "77") (cons "sess.make.hmac" "0a") (cons "tpl.srk" "0023000b00030472000000060080004300100003001000000000") (cons "tpl.seed" "0008000b0000049200204c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c00100000") (cons "obj.srk.ok" "yes") (cons "obj.srk.on-seed" "no") (cons "obj.seed.kind1" "yes") (cons "obj.seed.kind1.wrong" "no") (cons "obj.seed.kind2" "yes") (cons "obj.seed.kind2.short" "no") (cons "inv.ceremony" "01a1b000000b2204200400000001") (cons "inv.vendor" "01a1b001000b2204200400000001") (cons "inv.bidx" "01a1b002000b2204200400000001") (cons "inv.lineage" "01a1b003000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af0040") (cons "inv.dev" "01a1b004000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af0020") (cons "inv.pin" "01a1b005000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af0048") (cons "inv.cre" "01a1b006000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af00a3") (cons "inv.base" "01a1b007000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af0028") (cons "inv.mark" "01a1b008000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af0027") (cons "inv.anchor" "01a1b009000b22040008002076e03b3ae81dc1187594e83f8ecb6e84c6415a5b2d9e0b4dffb5a6b22f9eee060044") (cons "inv.mode" "01a1b00a000b22040008002076e03b3ae81dc1187594e83f8ecb6e84c6415a5b2d9e0b4dffb5a6b22f9eee060001") (cons "inv.rint" "01a1b00b000b22040008002076e03b3ae81dc1187594e83f8ecb6e84c6415a5b2d9e0b4dffb5a6b22f9eee06000d") (cons "inv.rprog" "01a1b00c000b22040008002039d489c51ba09b6af8619f1c828df087c3f90a024295b25b26e1987caf17a0ef0005") (cons "inv.wipe" "01a1b00d000b220800080020e553b4cfa22f69a4b044654d55b9fb9caa3cc737f97989ea56984c59757fbeb90024") (cons "inv.svn" "01a1b00e000b22040018002015aa5d7f3b867ca126f0dc930dd255723662b1211917ed04fad930b13435b25a0008") (cons "inv.recsvn" "01a1b00f000b22040018002015aa5d7f3b867ca126f0dc930dd255723662b1211917ed04fad930b13435b25a0008") (cons "inv.trust" "01a1b010000b2204001800203d92d86794d7756f80d3f96f0910311646244a4aa8b3b760b90dab42f26754ba0008") (cons "inv.wipee" "01a1b011000b2204001800203d92d86794d7756f80d3f96f0910311646244a4aa8b3b760b90dab42f26754ba0008") (cons "inv.boot" "01a1b012000b2204001800203d92d86794d7756f80d3f96f0910311646244a4aa8b3b760b90dab42f26754ba0008") (cons "inv.fresh" "01a1b013000b22040008002039d489c51ba09b6af8619f1c828df087c3f90a024295b25b26e1987caf17a0ef0048") (cons "inv.mark.195" "01a1b008000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af0027") (cons "inv.cre.179" "01a1b006000b220420080020e597155142d2795cf76a6ba47aa0624d9bf69414a3b789ddd7149251047476af00b3") (cons "inv.unknown" "empty") (cons "inv.bad-ev.162" "empty") (cons "inv.bad-ev.196" "empty") (cons "cmd.flush" "80010000000e0000016501a1b013") (cons "cmd.getcap" "8001000000160000017a000000010000000000000003") (cons "cmd.getrand" "80010000000c0000017b0020") (cons "cmd.pcrr" "8001000000140000017e00000001000b03941000") (cons "cmd.pcrex" "80020000004100000182000000070000000940000009000000000000000001000b000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") (cons "cmd.rpub" "80010000000e000001738101a1b0") (cons "cmd.nvreadpub" "80010000000e0000016901a1b006") (cons "cmd.nvund" "80020000001f000001224000000101a1b00000000009400000090000000000") (cons "cmd.nvwr" "8002000000250000013701a1b00801a1b00800000009400000090000000000000241420000") (cons "cmd.nvwl" "80020000001f0000013801a1b00801a1b00800000009400000090000000000") (cons "cmd.nvinc" "80020000001f0000013401a1b00e01a1b00e00000009400000090000000000") (cons "cmd.nvread" "8002000000230000014e01a1b00601a1b0060000000940000009000000000000400000") (cons "cmd.pav" "80010000000e0000016b02000005") (cons "cmd.pcc" "8001000000120000016c020000050000015e") (cons "cmd.por" "8001000000560000017102000005000000020020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00204c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c") (cons "cmd.pcrp" "80010000003a0000017f020000050020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000001000b03941000") (cons "cmd.unseal" "80020000001b0000015e8101a1b100000009400000090000000000") (cons "cmd.cp" "800200000043000001314000000100000009400000090000000000000400000000001a0023000b00030472000000060080004300100003001000000000000000000000") (cons "cmd.create" "80020000007d000001538101a1b000000009400000090000000000002400000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f002e0008000b0000049200204c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c00100000000000000001000b03941000") (cons "cmd.load" "800200000043000001578101a1b0000000094000000900000000000010000102030405060708090a0b0c0d0e0f00146161616161616161616161616161616161616161") (cons "cmd.evict" "800200000023000001204000000101a1b0070000000940000009000000000001a1b00e") (cons "cmd.cert" "80020000006d0000014a400000078101a1b10000000940000009000000000000000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00108021400000010020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f") (cons "cmd.hcauth" "80020000003d00000129400000010000000940000009000000000000207171717171717171717171717171717171717171717171717171717171717171") (cons "cmd.da" "8002000000270000013a4000000a00000009400000090000000000000000200000025800015180") (cons "cmd.hctl" "800200000020000001214000000c000000094000000900000000004000000c00") (cons "val.cd-ok" "yes") (cons "val.cd-bad-loc" "no") (cons "val.tk-ok" "yes") (cons "val.tk-bad-len" "no") (cons "val.cert-ok" "yes") (cons "val.cert-bad" "no") (cons "val.null-tk-ok" "yes") (cons "val.null-tk-bad" "no") (cons "val.obj0-trunc" "no") (cons "val.obj1-baduniq" "no") (cons "val.obj2-badalg" "no") (cons "val.rd2b-empty" "empty:2") (cons "val.cert-badalg" "no") (cons "val.cert-badst" "no") (cons "val.cert-short" "no") (cons "val.cd-short" "no") (cons "val.cd-bad-parent" "no") (cons "val.cd-bad-qualified" "no") (cons "val.cd-bad-dig" "no") (cons "val.cd-trunc" "no") (cons "val.tk-48" "yes") (cons "val.tk-64" "yes") (cons "val.tk-badtag" "no") (cons "val.tk-badhier" "no") (cons "val.tk-short" "no") (cons "val.tk-trail" "no")))
+    (t nil)))
+
+;; Labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "cache_fix") (s/sort-strings (list "busy.big" "busy.build" "busy.entries" "busy.evictions" "busy.fresh-big" "busy.retained" "busy.stale-bytes" "busy.stale-slots" "cfg.dt-at" "cfg.dt-below" "cfg.dt-min" "cfg.dt-over" "cfg.eb-below" "cfg.eb-max" "cfg.eb-min" "cfg.eb-over" "cfg.fit-at" "cfg.fit-over" "cfg.ge-at" "cfg.ge-neg" "cfg.ge-over" "cfg.ge-zero" "cfg.mb-below" "cfg.mb-max" "cfg.mb-min" "cfg.mb-over" "cfg.me-below" "cfg.me-max" "cfg.me-min" "cfg.me-over" "cfg.mk-below" "cfg.mk-max" "cfg.mk-min" "cfg.mk-over" "cfg.mt-below" "cfg.mt-max" "cfg.mt-min" "cfg.mt-over" "cfg.mv-below" "cfg.mv-max" "cfg.mv-min" "cfg.mv-over" "cfg.sp-below" "cfg.sp-max" "cfg.sp-min" "cfg.sp-over" "cfgacc.default-ttl-ms" "cfgacc.evict-budget" "cfgacc.ghost-entries" "cfgacc.max-bytes" "cfgacc.max-entries" "cfgacc.max-key-bytes" "cfgacc.max-ttl-ms" "cfgacc.max-value-bytes" "cfgacc.small-pct" "const.entry-oh" "const.ghost-oh" "const.max-bytes" "const.max-entries" "const.max-evict" "const.max-key" "const.max-now-ns" "const.max-ttl" "const.max-val" "const.min-bytes" "const.ns-oh" "const.slot-oh" "decode.empty-mid" "decode.keylong" "decode.nslong" "decode.ref-bad-digit" "decode.ref-empty" "decode.ref-huge" "decode.ref-no-colon" "decode.ref-short-tenant" "decode.ref-trailing" "decode.ref-trunc" "decode.ref-zero" "decode.tenlong" "enc.colon" "enc.empty" "enc.unequal-key" "enc.unequal-ten" "op.aget-miss-over" "op.clock-max" "op.clock-max1" "op.clock-neg" "op.clock0" "op.del-atbound" "op.freq-main4" "op.freq-main5" "op.freq-potential" "op.get-atbound" "op.hit" "op.hits4" "op.key-at" "op.key-over" "op.potential-fresh" "op.ttl-at" "op.ttl-clamp-at" "op.ttl-clamp-before" "op.ttl-over-ok" "op.ttl1" "op.val-at" "op.val-over" "pred.cfg.no" "pred.cfg.yes" "pred.key.no" "pred.key.yes" "prefix.unequal" "prefix.unequal2" "stat.entries" "stat.evictions" "stat.ghost-bytes" "stat.ghost-entries" "stat.hits" "stat.live-bytes" "stat.misses" "stat.ns-bytes" "stat.ns-records" "stat.purges" "stat.retained-bytes" "stat.small-bytes" "stat.stale-bytes" "stat.stale-slots")))
+    ((equal name "tpm_fix") (s/sort-strings (list "cmd.cert" "cmd.cp" "cmd.create" "cmd.da" "cmd.evict" "cmd.flush" "cmd.getcap" "cmd.getrand" "cmd.hcauth" "cmd.hctl" "cmd.load" "cmd.nvinc" "cmd.nvread" "cmd.nvreadpub" "cmd.nvund" "cmd.nvwl" "cmd.nvwr" "cmd.pav" "cmd.pcc" "cmd.pcrex" "cmd.pcrp" "cmd.pcrr" "cmd.por" "cmd.rpub" "cmd.unseal" "const.alg.aes" "const.alg.cfb" "const.alg.ecc" "const.alg.keyedhash" "const.alg.null" "const.alg.p256" "const.alg.sha256" "const.at.ar" "const.at.aw" "const.at.noda" "const.at.nt0" "const.at.nt1" "const.at.ow" "const.at.pr" "const.at.pw" "const.at.wd" "const.at.wl" "const.at.wr" "const.cap.auth" "const.cap.handles" "const.cap.props" "const.cc.cert" "const.cc.cp" "const.cc.create" "const.cc.da" "const.cc.evict" "const.cc.flush" "const.cc.getcap" "const.cc.getrand" "const.cc.hcauth" "const.cc.hctl" "const.cc.load" "const.cc.nvdef" "const.cc.nvinc" "const.cc.nvread" "const.cc.nvreadpub" "const.cc.nvund" "const.cc.nvwl" "const.cc.nvwr" "const.cc.pav" "const.cc.pcc" "const.cc.pcrex" "const.cc.pcrp" "const.cc.pcrr" "const.cc.por" "const.cc.ps" "const.cc.rpub" "const.cc.sas" "const.cc.unseal" "const.ev.sha256" "const.ev.sha384" "const.ev.sha512" "const.h.anchor" "const.h.base" "const.h.bidx" "const.h.boot" "const.h.ceremony" "const.h.cre" "const.h.dev" "const.h.fresh" "const.h.lineage" "const.h.mark" "const.h.mode" "const.h.pin" "const.h.recsvn" "const.h.rint" "const.h.rprog" "const.h.seed" "const.h.srk" "const.h.svn" "const.h.trust" "const.h.vendor" "const.h.wipe" "const.h.wipee" "const.ht.loaded" "const.ht.saved" "const.pt.interval" "const.pt.maxfail" "const.pt.permanent" "const.pt.recovery" "const.pt.startup" "const.rc.handle" "const.rc.handle1" "const.rc.handlep1" "const.rc.hierarchy" "const.rc.nvrate" "const.rc.retry" "const.rc.success" "const.rh.endorsement" "const.rh.lockout" "const.rh.null" "const.rh.owner" "const.rh.platform" "const.rs.pw" "const.se.hmac" "const.se.policy" "const.st.auth-secret" "const.st.creation" "const.st.no-session" "const.st.session" "inv.anchor" "inv.bad-ev.162" "inv.bad-ev.196" "inv.base" "inv.bidx" "inv.boot" "inv.ceremony" "inv.cre" "inv.cre.179" "inv.dev" "inv.fresh" "inv.lineage" "inv.mark" "inv.mark.195" "inv.mode" "inv.pin" "inv.recsvn" "inv.rint" "inv.rprog" "inv.svn" "inv.trust" "inv.unknown" "inv.vendor" "inv.wipe" "inv.wipee" "obj.seed.kind1" "obj.seed.kind1.wrong" "obj.seed.kind2" "obj.seed.kind2.short" "obj.srk.ok" "obj.srk.on-seed" "prim.2b.32" "prim.2b.33" "prim.2b.a" "prim.2b.empty" "prim.u16.0" "prim.u16.255" "prim.u16.256" "prim.u16.65535" "prim.u16.65536wrap" "prim.u32.0" "prim.u32.1" "prim.u32.16777215" "prim.u32.16777216" "prim.u32.4294967295" "prim.u32.4294967296wrap" "prim.u8.0" "prim.u8.255" "prim.u8.256wrap" "rc.flush-absent.0" "rc.flush-absent.133" "rc.flush-absent.138" "rc.flush-absent.139" "rc.flush-absent.140" "rc.flush-absent.2336" "rc.flush-absent.2338" "rc.flush-absent.395" "rc.flush-absent.459" "rc.flush-absent.460" "rc.handle-absent.0" "rc.handle-absent.133" "rc.handle-absent.138" "rc.handle-absent.139" "rc.handle-absent.140" "rc.handle-absent.2336" "rc.handle-absent.2338" "rc.handle-absent.395" "rc.handle-absent.459" "rc.handle-absent.460" "rd.2b.hdr1" "rd.2b.ok" "rd.2b.short1" "rd.2b.trunc" "rd.u16.neg" "rd.u16.ok" "rd.u16.over" "rd.u32.neg" "rd.u32.ok" "rd.u32.over" "rd.u32.trunc3" "rsp.make.body" "rsp.make.rc" "rsp.make.size" "rsp.make.tag" "sess.make.attrs" "sess.make.handles" "sess.make.hmac" "sess.make.nonce" "sess.make.params" "tpl.seed" "tpl.srk" "val.cd-bad-dig" "val.cd-bad-loc" "val.cd-bad-parent" "val.cd-bad-qualified" "val.cd-ok" "val.cd-short" "val.cd-trunc" "val.cert-bad" "val.cert-badalg" "val.cert-badst" "val.cert-ok" "val.cert-short" "val.null-tk-bad" "val.null-tk-ok" "val.obj0-trunc" "val.obj1-baduniq" "val.obj2-badalg" "val.rd2b-empty" "val.tk-48" "val.tk-64" "val.tk-bad-len" "val.tk-badhier" "val.tk-badtag" "val.tk-ok" "val.tk-short" "val.tk-trail")))
+    (t nil)))
+
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; One run validated against the strict row checker, the reference, and tampering controls.
+(def- check-one ((st (list i64)) (b h/Build) (r h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (clean-output b r))
+         (row-err (check-rows got (expected-for (h/title b))))
+         (rows-ok (and (not (equal got "")) (equal row-err "")))
+         (same-ok (and rows-ok (h/same? want got)))
+         (s1 (tally3-check st (cat tag " matches all expected rows strictly") rows-ok))
+         (s2 (tally3-check s1 (cat tag claim) same-ok)))
+    (if (not (equal row-err "")) (print (cat "    row error: " row-err)) nil)
+    (tally3-check s2 (cat tag " rejects all transcript tampering")
+      (and same-ok (h/tampering-refused? got) (not (h/same? got (cat got "x")))))))
+
+;; Keep the Linux -O1 transcripts whose rows all pass, by title. An empty output is never stored.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (out (clean-output b r))
+           (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines")
+                 (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (s2 (references-st st s1 b r out refs)))
+      (references s2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Validate the reference run with check-one against its own transcript.
+(def- references-st ((st (list i64)) (s1 (list i64)) (b h/Build) (r h/Run) (out str) (refs (map str str))) -> (list i64) !io
+  (if (equal out "") s1 (check-one s1 b r out " gives complete known answers")))
+
+;; Every other build must print the bytes of its reference.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (check-one st b (vec 0 out "") (get refs key) " prints the same bytes")
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference (row checks included).
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds and run Linux -O1, -O2, then Windows -O1/-O2 against it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((s0 (tally3-check (list 0 0 0) "strict row checker rejects dup/missing/unknown/wrong rows" (row-checker-self-test?)))
+         (names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_cache_core_tpm_wire_parity")
+         (built (h/check-compiled s0 env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_cache_core_tpm_wire_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_cache_core_tpm_wire_parity: unset WINEPREFIX for private Wine cleanup") 1)))
