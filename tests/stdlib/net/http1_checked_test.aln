@@ -7,6 +7,7 @@
 
 (import result :as res)
 (import http1_checked :as h1)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from behind rep same-bytes? slots?))
 
 (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
@@ -244,6 +245,115 @@
          (fx= (h1/http1-chunk-size 0) 5) (fx= (h1/http1-chunk-size (fx- lim 19)) lim)
          (fx= (h1/http1-chunk-size (fx- lim 18)) -1) (fx= (h1/http1-chunk-size lim) -1))))
 
+;; Limits and edges. The answers come from RFC 9110 and RFC 9112 and, where a row says so, from the module's own rules. The
+;; limits are arguments.
+
+;; Responses.
+(def- edge-responses () -> str
+  (wrong-row
+    (list
+      (vec "a short response" (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10) 19)
+      (vec "the module reads major version 1 only"
+        (list 72 84 84 80 47 50 46 49 32 50 48 48 32 79 75 13 10 13 10)
+        -4))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (h1/http1-validate-response b s (fx- (u8-vec-len b) s) 0 64 4096 1048576)))))
+
+;; Chunked bodies.
+(def- edge-chunked-bodies () -> str
+  (wrong-row
+    (list
+      (vec "a chunk extension with a value" (list 49 59 101 61 118 13 10 120 13 10 48 13 10 13 10) 15)
+      (vec "a chunk extension without its value" (list 49 59 101 61 13 10 120 13 10 48 13 10 13 10) -14))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (h1/http1-validate-chunked b s (u8-vec-len b) 0 65536 1048576 16)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "the HTTP/1.0 flag is 1" (fx= (h1/http1-flag-allow-http10) 1))
+      (cons "an error clears the result buffer"
+        (let (((m !i64-vec) (h1/http1-validate-chunked-into (u8-of nil) 0 0 4 16 16 16 (i64-vec-make 8 7))))
+          (and (fx= (i64-vec-ref m 0) -1) (slots? m 1 0))))
+      (cons "a short result buffer has no result"
+        (let (((m !i64-vec) (i64-vec-make 7 5))) (fx= (h1/http1-meta-rc m) -1)))
+      (cons "the module refuses a target limit of 0"
+        (fx=
+          (h1/http1-validate-request
+            (u8-of (list 71 69 84 32 47 117 32 72 84 84 80 47 49 46 49 13 10 72 111 115 116 58 32 97 13 10 13 10)) 0
+            28 0 0 64 4096 1048576) -1))
+      (cons "a target may be as long as its limit"
+        (let ((b
+                (u8-of
+                  (list 71 69 84 32 47 117 32 72 84 84 80 47 49 46 49 13 10 72 111 115 116 58 32 97 13 10 13 10))))
+          (and (fx= (h1/http1-validate-request b 0 28 0 2 64 4096 1048576) 28)
+               (fx< (h1/http1-validate-request b 0 28 0 1 64 4096 1048576) 0))))
+      (cons "a target of one byte with a limit of 1"
+        (fx=
+          (h1/http1-validate-request
+            (u8-of (list 71 69 84 32 47 32 72 84 84 80 47 49 46 49 13 10 72 111 115 116 58 32 97 13 10 13 10)) 0 27
+            0 1 64 4096 1048576) 27))
+      (cons "no header fields with a limit of 0"
+        (fx=
+          (h1/http1-validate-response (u8-of (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10)) 0 19 0
+            0 4096 1048576) 19))
+      (cons "no chunks with limits of 0"
+        (fx= (h1/http1-validate-chunked (u8-of (list 48 13 10 13 10)) 0 5 0 0 0 0) 5))
+      (cons "an error is no result"
+        (res/err-p
+          (h1/http1-validate-response-checked
+            (u8-of (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10)) 0 19 0 -1 4096 1048576)))
+      (cons "status 599 without a reason"
+        (same-bytes? (h1/http1-encode-status-line-into 599 (u8-of nil) 0 (u8-vec-make 15 170) 0)
+          (list 72 84 84 80 47 49 46 49 32 53 57 57 32 13 10) 0))
+      (cons "the module refuses a negative header limit"
+        (fx=
+          (h1/http1-validate-response (u8-of (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10)) 0 19 0
+            -1 4096 1048576) -1))
+      (cons "the module refuses a negative chunk limit" (fx= (h1/http1-validate-chunked (u8-of nil) 0 0 0 -1 16 16) -1))
+      (cons "a line break across the head limit is over the limit"
+        (fx=
+          (h1/http1-validate-response (u8-of (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10)) 0 19 0
+            64 16 1048576) -13))
+      (cons "a response shorter than 100 bytes is a result"
+        (res/ok-p
+          (h1/http1-validate-response-checked
+            (u8-of (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10)) 0 19 0 64 4096 1048576)))
+      (cons "status 600 writes nothing"
+        (same-bytes? (h1/http1-encode-status-line-into 600 (u8-of nil) 0 (u8-vec-make 32 170) 0) (rep 170 32 nil)
+          0))
+      (cons "a chunked body starts at its offset"
+        (let (((m !i64-vec)
+               (h1/http1-validate-chunked-into (u8-of (list 88 48 13 10 13 10)) 1 6 0 16 16 16 (i64-vec-make 8 7))))
+          (and (fx= (i64-vec-ref m 0) 6) (fx= (i64-vec-ref m 7) 1)))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (let* ((get (behind 10 (list 71 69 84 32 47 32 72 84 84 80 47 49 46 49 13 10 72 111 115 116 58 32 97 13 10 13 10)))
+         (res (behind 10 (list 72 84 84 80 47 49 46 49 32 50 48 48 32 79 75 13 10 13 10)))
+         (chunks (behind 10 (list 48 13 10 13 10)))
+         ((m !i64-vec) (h1/http1-validate-response-into res 10 19 0 64 4096 1048576 (i64-vec-make 8 7))))
+    (wrong-check
+      (list
+        (cons "a request starts at its offset"
+          (and (fx= (h1/http1-validate-request get 10 27 0 64 64 4096 1048576) 37)
+               (res/ok-p (h1/http1-validate-request-checked get 10 27 0 64 64 4096 1048576))))
+        (cons "a response starts at its offset"
+          (and (fx= (h1/http1-meta-rc m) 29) (res/ok-p (h1/http1-validate-response-checked res 10 19 0 64 4096 1048576))))
+        (cons "a chunked body starts at its offset, as a result, too"
+          (res/ok-p (h1/http1-validate-chunked-checked chunks 10 15 0 16 16 16)))
+        (cons "a request line is written at its offset"
+          (same-bytes? (h1/http1-encode-request-line-into (u8-str "GET") (u8-str "/") (u8-vec-make 18 170) 2)
+            (list 170 170 71 69 84 32 47 32 72 84 84 80 47 49 46 49 13 10) 0))
+        (cons "a status line is written at its offset"
+          (same-bytes? (h1/http1-encode-status-line-into 599 (u8-of nil) 0 (u8-vec-make 17 170) 2)
+            (list 170 170 72 84 84 80 47 49 46 49 32 53 57 57 32 13 10) 0))
+        (cons "the data of a chunk is read at its offset"
+          (same-bytes? (h1/http1-encode-chunk-into (u8-of (list 9 120)) 1 1 (u8-vec-make 6 170) 0) (list 49 13 10 120 13 10) 0))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-responses) (edge-chunked-bodies) (edge-checks) (edge-offsets))))
+
 ;; 5. Status-line reason-phrase (CTL/DEL/obs-text) and nonzero tens-digit/boundary codes.
 (def- test-status-line-reason-and-codes () -> bool
   (let* ((ctl-mid (u8-cat (u8-str "HTTP/1.1 200 O") (u8-of (list 1 75 13 10 13 10))))
@@ -297,4 +407,5 @@
     ((not (test-encoders-overflow-and-into)) (error "http1_checked_test: encoders/overflow/into failed"))
     ((not (test-status-line-reason-and-codes))
      (error "http1_checked_test: status-line reason/codes failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "http1_checked_test: " (wrong-edge))))
     (t "HTTP1_CHECKED_OK ALL_TESTS_PASSED")))

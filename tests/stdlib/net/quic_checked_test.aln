@@ -5,6 +5,7 @@
 
 (import quic_checked :as qc)
 (import result :as res)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts behind rep same-bytes? yes))
 
 ;; Build `u8-vec` from a list of byte integers.
 (def- u8-fill ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
@@ -159,6 +160,81 @@
        (qc/quic-valid-frames? (bv (list 1)) 0 0 16 nil nil t)
        (fx= (qc/quic-validate-frames (bv (list 1 1 1)) 0 3 2 t nil t) -15)))
 
+;; Limits and edges. The answers come from RFC 9000 and RFC 3629.
+
+;; Long headers.
+(def- edge-long-headers () -> str
+  (wrong-row
+    (list
+      (vec "a source connection id of 20 bytes" (append (list 192 0 0 0 1 0 20) (rep 0 21 (list 2 0 0))) 1)
+      (vec "a source connection id of 21 bytes is too long"
+        (append (list 192 0 0 0 1 0 21) (rep 0 22 (list 2 0 0)))
+        0)
+      (vec "a destination connection id of 20 bytes" (append (list 192 0 0 0 1 20) (rep 0 20 (list 0 0 2 0 0))) 1)
+      (vec "a destination connection id of 21 bytes is too long"
+        (append (list 192 0 0 0 1 21) (rep 0 21 (list 0 0 2 0 0)))
+        0)
+      (vec "one offered version" (append (list 128) (rep 0 9 (list 1))) 1)
+      (vec "versions have 4 bytes each" (append (list 128) (rep 0 9 (list 1 0))) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (fx= (qc/quiclonghdrres-err (qc/quic-validate-long-hdr b s (u8-vec-len b))) 0)))))
+
+;; UTF-8.
+(def- edge-utf-8 () -> str
+  (wrong-row
+    (list
+      (vec "U+D7FF" (list 237 159 191) 1)
+      (vec "U+D800 is a surrogate" (list 237 160 128) 0)
+      (vec "U+DFFF is a surrogate" (list 237 191 191) 0)
+      (vec "U+10FFFF" (list 244 143 191 191) 1)
+      (vec "above U+10FFFF" (list 244 144 128 128) 0)
+      (vec "U+0800" (list 224 160 128) 1)
+      (vec "U+07FF in 3 bytes is overlong" (list 224 159 191) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (qc/quic-utf8-valid? b s (fx- (u8-vec-len b) s))))))
+
+;; ACK ranges.
+(def- edge-ack-ranges () -> str
+  (wrong-row
+    (list
+      (vec "the second range may end at packet 0" (list 2 192 0 0 1 0 0 0 0 0 1 0 0 192 0 0 0 255 255 255 254) 1)
+      (vec "a second range that is packet 0 alone" (list 2 5 0 1 1 2 0) 1)
+      (vec "a second range that would start below packet 0" (list 2 5 0 1 1 3 0) 0)
+      (vec "a range below packet 0" (list 2 192 0 0 1 0 0 0 0 0 1 0 0 192 0 0 0 255 255 255 255) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (qc/quic-valid? b s (fx- (u8-vec-len b) s) 16)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "an empty varint is cut off" (fx= (qc/quicvarintres-err (qc/quic-scan-varint (bv nil) 0 0 nil)) -2))
+      (cons "text outside the buffer is not valid" (not (qc/quic-utf8-valid? (bv nil) 65 0)))
+      (cons "a varint takes its size"
+        (match (qc/quic-encode-varint-u62-checked 8 257) ((res/Ok b) (same-bytes? b (list 192 0 0 8 0 0 1 1) 0))
+          ((res/Err _) nil)))
+      (cons "a CRYPTO header takes its size"
+        (match (qc/quic-encode-crypto-hdr-checked 0 0 0 1) ((res/Ok b) (same-bytes? b (list 6 0 1) 0))
+          ((res/Err _) nil)))
+      (cons "a STREAM header takes its size"
+        (match (qc/quic-encode-stream-hdr-checked t nil t 0 0 0 0 0 1) ((res/Ok b) (same-bytes? b (list 11 0 1) 0))
+          ((res/Err _) nil)))
+      (cons "the parts of a long header are found behind its offset"
+        (let* ((b (behind 10 (list 192 0 0 0 1 1 7 1 8 1 9 2 0 0))) (r (qc/quic-validate-long-hdr b 10 24)))
+          (and (fx= (qc/quiclonghdrres-dcid-pos r) 16) (fx= (qc/quiclonghdrres-scid-pos r) 18)
+               (fx= (qc/quiclonghdrres-token-pos r) 20) (fx= (qc/quiclonghdrres-payload-pos r) 22)
+               (fx= (qc/quiclonghdrres-next r) 24) (fx= (qc/quiclonghdrres-err r) 0))))
+      (cons "a short header starts at its offset"
+        (fx= (qc/quic-validate-short-hdr (behind 10 (list 64 1 2)) 10 3 1) 12))
+      (cons "a CRYPTO header is written at its offset"
+        (same-bytes? (qc/quic-encode-crypto-hdr (u8-vec-make 5 170) 2 0 0 0 1) (list 170 170 6 0 1) 0))
+      (cons "a STREAM header is written at its offset"
+        (same-bytes? (qc/quic-encode-stream-hdr (u8-vec-make 5 170) 2 t nil t 0 0 0 0 0 1) (list 170 170 11 0 1) 0))
+      (cons "PING is frame type 1"
+        (let ((b (qc/quic-encode-ping (u8-vec-make 2 9) 0)))
+          (and (fx= (u8-vec-ref b 0) 1) (fx= (u8-vec-ref b 1) 9)))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-long-headers) (edge-utf-8) (edge-ack-ranges) (edge-checks))))
+
 ;; Test 4: Fail-closed API negative-bounds, canonical frame encoders, and checked Result wrappers.
 (def- test-failclosed-and-encoders () -> bool
   (let* ((p (bv (list 1)))
@@ -202,4 +278,5 @@
     ((not (test-headers)) (error "quic_checked_test: headers failed"))
     ((not (test-frames)) (error "quic_checked_test: frames failed"))
     ((not (test-failclosed-and-encoders)) (error "quic_checked_test: failclosed/encoders failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "quic_checked_test: " (wrong-edge))))
     (t "QUIC_CHECKED_OK ALL_TESTS_PASSED")))

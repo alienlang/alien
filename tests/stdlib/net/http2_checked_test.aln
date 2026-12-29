@@ -6,6 +6,7 @@
 
 (import result :as res)
 (import http2_checked :as h2)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from rep same-bytes?))
 
 ;; Build `u8-vec` from a list of byte integers (tail-recursive).
 (def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
@@ -182,6 +183,63 @@
 (def- fill-acks ((out !u8-vec) (i i64) (cnt i64) (ack u8-vec)) -> !u8-vec
   (if (fx>= i cnt) out (fill-acks (copy-u8-loop out (fx* i 9) ack 0 9) (fx+ i 1) cnt ack)))
 
+;; Limits and edges. The answers come from RFC 9113 and, where a row says so, from the module's own rules. The largest frame
+;; is an argument; the streams here do not start with SETTINGS, which the module leaves to its caller.
+
+;; One frame of a stream: -2 is FRAME_SIZE_ERROR.
+(def- edge-one-frame-of-a-stream () -> str
+  (wrong-row
+    (list
+      (vec "PRIORITY has 5 bytes" (list 0 0 5 2 0 0 0 0 3 0 0 0 1 0) 14)
+      (vec "PRIORITY with 6 bytes" (list 0 0 6 2 0 0 0 0 3 0 0 0 1 0 0) -2)
+      (vec "RST_STREAM has 4 bytes" (list 0 0 4 3 0 0 0 0 7 0 0 0 8) 13)
+      (vec "RST_STREAM with 5 bytes" (list 0 0 5 3 0 0 0 0 7 0 0 0 8 0) -2)
+      (vec "PING has 8 bytes" (append (list 0 0 8 6) (rep 0 13 nil)) 17)
+      (vec "PING with 9 bytes" (append (list 0 0 9 6) (rep 0 14 nil)) -2)
+      (vec "WINDOW_UPDATE has 4 bytes" (list 0 0 4 8 0 0 0 0 3 0 0 0 1) 13)
+      (vec "WINDOW_UPDATE with 5 bytes" (list 0 0 5 8 0 0 0 0 3 0 0 0 1 0) -2)
+      (vec "SETTINGS come in groups of 6 bytes" (list 0 0 2 4 0 0 0 0 0 0 0) -2)
+      (vec "a frame over the size limit" (list 0 64 1 0 0 0 0 0 1) -2))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (h2/http2-validate-stream b s (fx- (u8-vec-len b) s) 16384 10 t)))))
+
+;; One frame on its own.
+(def- edge-one-frame-on-its-own () -> str
+  (wrong-row
+    (list
+      (vec "a PING frame ends behind its 8 bytes" (append (list 0 0 8 6) (rep 0 13 nil)) 17)
+      (vec "a frame over the size limit" (list 0 64 1 0 0 0 0 0 1) -2)
+      (vec "a frame header has 9 bytes" (rep 0 8 nil) -1))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (h2/http2-validate-frame b s (u8-vec-len b) 16384 0 t)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "the connection preface"
+        (same-bytes? (h2/http2-encode-preface)
+          (list 80 82 73 32 42 32 72 84 84 80 47 50 46 48 13 10 13 10 83 77 13 10 13 10) 0))
+      (cons "settings outside the buffer" (fx= (h2/http2-validate-settings-payload (u8-of nil) 0 6) -1))
+      (cons "a span does not start before the buffer" (not (h2/http2-valid? (u8-of nil) -1 0 16384 10 nil)))
+      (cons "a PING payload has 8 bytes"
+        (and (res/ok-p (h2/http2-encode-ping-checked (u8-vec-make 8 0) t))
+             (res/err-p (h2/http2-encode-ping-checked (u8-vec-make 9 0) t))))
+      (cons "SETTINGS_MAX_FRAME_SIZE is 2^14 to 2^24 - 1"
+        (and (fx= (h2/http2-setting-err 5 16384) 0) (fx= (h2/http2-setting-err 5 16777215) 0)
+             (fx< (h2/http2-setting-err 5 16383) 0) (fx< (h2/http2-setting-err 5 16777216) 0)))
+      (cons "unknown settings are ignored" (fx= (h2/http2-setting-err 100 4) 0))
+      (cons "the module refuses a negative frame budget"
+        (and (fx= (h2/http2-validate-stream (u8-of nil) 0 0 16384 -1 t) -1)
+             (fx= (h2/http2-validate-stream (u8-of nil) 0 0 16384 0 t) 0)))
+      (cons "empty SETTINGS" (fx= (h2/http2-validate-settings-payload (u8-of nil) 0 0) 0))
+      (cons "a frame header has 24 bits of length"
+        (same-bytes? (h2/http2-write-frame-hdr (u8-vec-make 9 170) 0 66051 4 5 9) (list 1 2 3 4 5 0 0 0 9) 0))
+      (cons "a header that does not fit writes nothing"
+        (same-bytes? (h2/http2-write-frame-hdr (u8-vec-make 10 170) 7 0 4 1 0) (rep 170 10 nil) 0)))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-one-frame-of-a-stream) (edge-one-frame-on-its-own) (edge-checks))))
+
 (def- test-encoders-and-scale () -> bool
   (let* ((eh (h2/http2-encode-frame-hdr-checked 0 4 1 0))
          (ew (h2/http2-encode-window-update-checked 3 65535))
@@ -239,4 +297,5 @@
     ((not (test-settings)) (error "http2_checked_test: settings failed"))
     ((not (test-headers-push-cont)) (error "http2_checked_test: headers/push/cont failed"))
     ((not (test-encoders-and-scale)) (error "http2_checked_test: encoders/scale failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "http2_checked_test: " (wrong-edge))))
     (t "HTTP2_CHECKED_OK ALL_TESTS_PASSED")))
