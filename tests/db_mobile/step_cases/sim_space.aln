@@ -9,11 +9,14 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.sim :as sm)
+  (import db_mobile.log :as lg)
   (import step_cases.sim_kit :only (steps chk err= fails poisoned-p fresh create-full new put-with put-txt rotate
       ckpt reopen-with reopen reopen-any crash lost seed drop absent-p space= db-space= txt= degraded-p replay-code
-      reject-reopen-p destroying))
+      reject-reopen-p destroying
+      exists-p))
   (export check-open-and-checkpoint-faults check-reopen-space-accounting g-create-space-boundary
-      g-create-negative-free g-crash-credit-overflow)
+      g-create-negative-free g-crash-credit-overflow
+      g-rotate-space-boundary)
 
   ;; Seed obsolete segment files seg-i-0.adms .. seg-n-0.adms into SimFs (100% tail-recursive).
   (def- seed-obs-files ((fs st/SimFs) (nm str) (ed str) (i i64) (n i64)) -> st/SimFs
@@ -147,4 +150,20 @@
                                                  t 2 "SALT0002" 0 t nil)))
       (and (fx= (sm/simdb-free-bytes overflow) (fx- cap 1))
            (equal (sm/simdb-fs overflow) (sm/simdb-fs good))
-           (en/engine-read-only (sm/simdb-engine overflow))))))
+           (en/engine-read-only (sm/simdb-engine overflow)))))
+
+  ;; Group 11: a rotation fits in exactly the space that its two files need. One byte less refuses
+  ;; the manifest, keeps the byte count and poisons the engine.
+  (def g-rotate-space-boundary () -> bool
+    (steps ((:let ed "0000000000000095")
+            (d0 (new (fresh "room") "room" ed 8388608))
+            (roomy (rotate d0 2 "SALT0002"))
+            (:let needed (fx- (sm/simdb-free-bytes d0) (sm/simdb-free-bytes roomy)))
+            (exact (rotate (sm/sim-db-with-free d0 needed) 2 "SALT0002"))
+            (:check (fx= (sm/simdb-free-bytes exact) 0))
+            (:check (equal (sm/simdb-fs exact) (sm/simdb-fs roomy)))
+            (sf (fails (rotate (sm/sim-db-with-free d0 (fx- needed 1)) 2 "SALT0002") 110))
+            (:let left (sm/simfail-fs sf)))
+      (and (poisoned-p sf) (exists-p left "room" ed "log-2.adml")
+           (absent-p left "room" ed "manifest.1")
+           (fx= (sm/simfail-free-bytes sf) (fx- (fx- needed 1) (lg/ADML-HEADER-BYTES)))))))

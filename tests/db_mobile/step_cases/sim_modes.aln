@@ -7,7 +7,8 @@
   (import db_mobile.sim :as sm)
   (import step_cases.sim_kit :only (steps chk err= fails fresh create new put-op commit put-with put-txt rotate ckpt
       reopen-with crash absent-p none-durable-p txt= no-row-p))
-  (export g-modes-and-ro g-reopen-conflicting-options)
+  (export g-modes-and-ro g-reopen-conflicting-options
+      g-torn-at-zero)
 
   ;; Group 1: Full/normal/none modes, lost writeback, read-only non-confirmation of unflushed tail, do-append=nil,
   ;; torn frame, exact log sizes, and zero durable-layer/flush activity in DUR-MODE-NONE.
@@ -76,4 +77,18 @@
                          (absent-p (sm/simdb-fs good) "options" "0000000000000093" "log-2.adml")))
             (sf (fails (reopen-with fs "options" free 2 "SALT0002" 0 t t) 1)))
       (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
-           (fx= (sm/simfail-free-bytes sf) free)))))
+           (fx= (sm/simfail-free-bytes sf) free))))
+
+  ;; Group 14: an append torn at byte 0 writes nothing. The whole append survives a process crash.
+  (def g-torn-at-zero () -> bool
+    (steps ((d0 (new (fresh "torn") "torn" "0000000000000098" 8388608))
+            (d1 (put-txt d0 1 "kept"))
+            (whole (put-with d1 2 "next" t nil -1))
+            (good (crash whole nil 2 "SALT0002"))
+            (:check (txt= good 2 "next"))
+            (torn (put-with d1 2 "next" t nil 0))
+            (:check (equal (sm/simdb-fs torn) (sm/simdb-fs d1)))
+            (:check (fx= (sm/simdb-free-bytes torn) (sm/simdb-free-bytes d1)))
+            (after (crash torn nil 2 "SALT0002")))
+      (and (fx= (en/engine-published-lsn (sm/simdb-engine after)) 1) (txt= after 1 "kept")
+           (no-row-p after 2)))))

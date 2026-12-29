@@ -3,9 +3,13 @@
 (module step_cases.sim_faults
   (import db_mobile.store :as st)
   (import db_mobile.sim :as sm)
+  (import db_mobile.log :as lg)
+  (import db_mobile.engine :as en)
   (import step_cases.sim_kit :only (steps chk err= fails poisoned-p fresh new put-txt reopen-with reopen reopen-any
-      lost drop exists-p absent-p txt= degraded-p reject-reopen-p))
-  (export g-faults-recovery-crashes-and-guards)
+      lost drop exists-p absent-p txt= degraded-p reject-reopen-p
+      seed all-absent-p ckpt space=))
+  (export g-faults-recovery-crashes-and-guards
+      g-second-higher-log g-unreadable-log g-segment-flush-fault)
 
   ;; Crash recovery at each step in the inclusive interval: it fails with 107, and a second recovery after power loss
   ;; from the exact intermediate SimFs recovers row pk=1 cleanly.
@@ -52,4 +56,49 @@
                    (:let fs-un (drop (lost d0) "dbf" "0000000000000030" ".stable"))
                    (:check (err= (reopen-with fs-un "dbf" 8388608 2 "SALT0002" 0 t nil) 108))
                    (dst (reopen fs-un "dbf" 2 "SALT0002")))
-                  (exists-p (sm/simdb-fs dst) "dbf" "0000000000000030" ".stable")))))))
+                  (exists-p (sm/simdb-fs dst) "dbf" "0000000000000030" ".stable"))))))
+
+  ;; Group 12: every unlisted higher log is checked. Two empty ones are deleted, but a valid frame
+  ;; in the second one refuses the open and changes nothing.
+  (def g-second-higher-log () -> bool
+    (steps ((:let ed "0000000000000096")
+            (d0 (new (fresh "higher") "higher" ed 8388608))
+            (d1 (put-txt d0 1 "kept"))
+            (:let fs8 (seed (lost d1) "higher" ed "log-8.adml" ""))
+            (good (reopen (seed fs8 "higher" ed "log-9.adml" "") "higher" 10 "SALT0010"))
+            (:check (txt= good 1 "kept"))
+            (:check (all-absent-p (sm/simdb-fs good) "higher" ed (list "log-8.adml" "log-9.adml")))
+            (head (lg/adml-header-encode 9 "SALT0009" 2))
+            (frame (lg/adml-frame-encode "SALT0009" (lg/ADML-OP-WRITE) 2 "x"))
+            (:let bad (seed fs8 "higher" ed "log-9.adml" (cat head frame)))
+            (sf (fails (reopen bad "higher" 10 "SALT0010") 206)))
+      (equal (sm/simfail-fs sf) bad)))
+
+  ;; Group 13: a commit that can't read the active log fails, poisons the engine and leaves the log
+  ;; alone. It must not take the log for an empty one and write over the committed rows.
+  (def g-unreadable-log () -> bool
+    (steps ((:let ed "0000000000000097")
+            (d0 (new (fresh "log") "log" ed 8388608))
+            (d1 (put-txt d0 1 "kept"))
+            (good (put-txt d1 2 "next"))
+            (:check (and (txt= good 1 "kept") (txt= good 2 "next")))
+            (:let bad (st/sim-set-unreadable (sm/simdb-fs d1) "log" ed "log-1.adml" t))
+            (sf (fails (put-txt (sm/sim-db-with-fs d1 bad) 2 "next") 107)))
+      (and (poisoned-p sf) (equal (sm/simfail-fs sf) bad)
+           (fx= (sm/simfail-free-bytes sf) (sm/simdb-free-bytes d1)))))
+
+  ;; Group 16: a failed flush of the checkpoint segment poisons the engine and quarantines the
+  ;; edition before any manifest is written.
+  (def g-segment-flush-fault () -> bool
+    (steps ((:let ed "00000000000000a0")
+            (d0 (new (fresh "segf") "segf" ed 8388608))
+            (d1 (put-txt d0 1 "kept"))
+            (good (ckpt d1 1))
+            (:check (fx= (en/engine-cut-lsn (sm/simdb-engine good)) 1))
+            (:check (not (en/engine-poisoned (sm/simdb-engine good))))
+            (:let bad (sm/sim-db-with-fs d1 (st/sim-set-fail-flush (sm/simdb-fs d1) 1)))
+            (sf (fails (ckpt bad 1) 107))
+            (:let left (sm/simfail-fs sf)))
+      (and (poisoned-p sf) (absent-p left "segf" ed "manifest.1")
+           (exists-p left "segf" ed ".write-failed")
+           (space= left "segf" ed (sm/simfail-free-bytes sf))))))
