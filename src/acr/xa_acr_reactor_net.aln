@@ -87,6 +87,24 @@
 (def- xa-acr-rn-net-wait-dl (ev on-fail)
   (xa-air-rt-tmpl-s1 '(let ((wdl i64 -1)) ($@ $__0)) '$__0 (xa-acr-rn-net-wait-dl-body ev on-fail)))
 
+;; Sample fd's readiness epoch into tok before a nonblocking receive, as accept does before
+;; accept4. A linked peer can consume the edge and take only one of several datagrams, so a
+;; receive that saw EAGAIN first must retry instead of parking on a socket that stays readable
+;; and never raises another edge. No table yet means epoch zero, not an opt-out.
+(def- xa-acr-rn-epoch-tok ()
+  '(let ((epp i64 (if (== tmo_ms 0) 0 (call "rt_acr_reactor_fdep_ptr" fd))))
+     (set! tok (if (u< fd 1048576)
+                 (+ (if (== epp 0) 0 (zext i64 (load-acq i32 (i64->ptr epp) 0))) 1) 0))))
+
+;; Emit a deadline+reactor EAGAIN wait that rechecks tok under the shard lock, so dispatch
+;; that advanced the epoch since the sample returns ready at once and the caller retries.
+(def- xa-acr-rn-net-wait-tok (ev on-fail)
+  (xa-air-rt-tmpl-s2 '(let ((wdl i64 -1))
+     (if (> tmo_ms 0)
+       (let-mv ((d2 i64) (w2 i64)) (call "rt_acr_net_wait_dl" deadline tmo_ms) (set! deadline d2) (set! wdl w2)))
+     (if (and (> tmo_ms 0) (< wdl 0)) $__0)
+     (if (<= (call "rt_acr_reactor_wait_fd_tok" fd $__1 wdl (+ th 1) tok) 0) $__0)) '($__0 $__1) on-fail ev))
+
 ;; Emit IPv4 or IPv6 TCP listen routine (with optional SO_REUSEPORT).
 (def- xa-acr-rn-tcp-listen-routine (name v6 reuseport)
   (let* ((af (if v6 10 2))
@@ -1370,7 +1388,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
             (if (< fd 0) (ret (nil)))
             (let ((sbuf i64 (ptr->i64 (alloca 4096))) (sa_i i64 (ptr->i64 (alloca 128)))
                   (alen_i i64 (ptr->i64 (alloca 8))) (buf i64 0) (mcap i64 0)
-                  (deadline i64 -1) (rc i64 -1))
+                  (deadline i64 -1) (rc i64 -1) (tok i64 0))
               (memset (i64->ptr sa_i) 0 128)
               (if (<= max_b 4096)
                 (set! buf sbuf)
@@ -1380,7 +1398,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
               (let-mv ((nr i64) (dl i64)) (call "rt_acr_udp_mshot_one" th fd buf sa_i max_b tmo_ms)
                 (set! rc nr) (set! deadline dl))
               (while (== rc -1000)
-                (memset (i64->ptr sa_i) 0 128)
+                (memset (i64->ptr sa_i) 0 128) $__7
                 (store i32 (i64->ptr alen_i) 0 (trunc i32 128)) (set! rc (sys recvfrom fd buf max_b 64 sa_i alen_i))
                 (if (== rc -4) (progn (set! rc -1000) (continue)))
                 (if (!= rc -11) (break))
@@ -1401,7 +1419,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                        (l1 val (call "rt_b_cons" peer_ip l2)))
                   (tailcall "rt_b_cons" payload l1))))))))
                   ;; Remove owned UDP handle from table, wake reactor waiters, and close it.
-                  (routine "rt_acr_udp_close" ((fd_val val)) -> (val) (tailcall "rt_acr_tcp_close" fd_val))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-parse-udp-sa '(ret (nil)) nil) (xa-acr-rn-net-wait-dl 4 '(break)) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-peer-ip 'sa_i))))
+                  (routine "rt_acr_udp_close" ((fd_val val)) -> (val) (tailcall "rt_acr_tcp_close" fd_val))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6 $__7) (list (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (nil))) (xa-acr-rn-parse-udp-sa '(ret (nil)) nil) (xa-acr-rn-net-wait-dl 4 '(break)) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-net-wait-tok 1 '(break)) (xa-acr-rn-peer-ip 'sa_i) (xa-acr-rn-epoch-tok))))
 
 ;; Emit batched UDP receive routine using Linux recvmmsg(2) with non-blocking recvfrom fallback.
 (def- xa-acr-reactor-v6-udp-recv-batch-routine ()
@@ -1431,7 +1449,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                                 (sas i64 (+ (+ slab mvec_sz) iov_sz))
                                 (bufs i64 (+ (+ (+ slab mvec_sz) iov_sz) sa_sz))
                                 (bstride i64 (if (> stride 0) stride 8)) (alen_i i64 (ptr->i64 (alloca 8)))
-                                (deadline i64 -1) (rc i64 -1) (i i64 0) (try_mshot i64 1))
+                                (deadline i64 -1) (rc i64 -1) (i i64 0) (try_mshot i64 1) (tok i64 0))
                               (while (== 1 1) (memset (i64->ptr mvec) 0 mvec_sz)
                                 (memset (i64->ptr sas) 0 sa_sz) (set! i 0)
                                 (while (< i cnt)
@@ -1444,7 +1462,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                                     (let-mv ((nr i64) (dl i64)) (call "rt_acr_udp_mshot_recv" th fd mvec cnt max_b tmo_ms)
                         (set! rc nr) (set! deadline dl))
                                     (if (!= rc -1000) (break))))
-                                (set! rc (call "rt_acr_sys_recvmmsg" fd mvec cnt 64 0))
+                                $__7 (set! rc (call "rt_acr_sys_recvmmsg" fd mvec cnt 64 0))
                                 (if (== rc -38)
                                   (let ((k i64 0)) (set! rc 0)
                                     (while (< k cnt) (store i32 (i64->ptr alen_i) 0 (trunc i32 32))
@@ -1471,7 +1489,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                            (item val (call "rt_b_cons" payload l1)))
                       (set! acc (call "rt_b_cons" item acc)))
                     (set! j (- j 1)))
-                                $__6 (ret acc))))))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-chk-tag '(fw mw cw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mp '(+ sas (shl i 5)) 32 'ip) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-udp-slab-release 'cap 's nil) (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-udp-slab-release 'cap 's nil))))
+                                $__6 (ret acc))))))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6 $__7) (list (xa-acr-rn-chk-tag '(fw mw cw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mp '(+ sas (shl i 5)) 32 'ip) (xa-acr-rn-net-wait-tok 1 '(break)) (xa-acr-rn-udp-slab-release 'cap 's nil) (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-udp-slab-release 'cap 's nil) (xa-acr-rn-epoch-tok))))
 
 ;; Emit batched UDP send routine using Linux sendmmsg(2) with non-blocking sendto fallback.
 (def- xa-acr-reactor-v6-udp-send-batch-routine ()
@@ -1617,12 +1635,12 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                             (let
                               ((mh i64 slab) (iov i64 (+ slab 64)) (sa i64 (+ slab 80))
                     (cmsg i64 (+ slab 112)) (buf i64 (+ slab 256))
-                    (alen_i i64 (ptr->i64 (alloca 8))) (deadline i64 -1) (rc i64 -1))
+                    (alen_i i64 (ptr->i64 (alloca 8))) (deadline i64 -1) (rc i64 -1) (tok i64 0))
                               (while (== 1 1) (memset (i64->ptr mh) 0 56) (memset (i64->ptr sa) 0 32)
                                 (memset (i64->ptr cmsg) 0 128) (store i64 (i64->ptr iov) 0 buf)
                                 (store i64 (i64->ptr iov) 8 max_b) ($@ $__3)
                                 (store i64 (i64->ptr mh) 32 cmsg) (store i64 (i64->ptr mh) 40 128)
-                                (set! rc (call "rt_acr_sys_recvmsg" fd mh 64))
+                                $__6 (set! rc (call "rt_acr_sys_recvmsg" fd mh 64))
                                 (if (== rc -38)
                     (progn
                       (store i32 (i64->ptr alen_i) 0 (trunc i32 32)) (store i64 (i64->ptr mh) 40 0)
@@ -1646,7 +1664,7 @@ head 63)69632))))(p ptr(i64->ptr(+ mvec(shl i 6)))))(call-void\"rt_acr_udp_copy_
                           (set! pos (+ pos (and (+ cl 7) -8)))))
                       (if (!= (and mflags 32) 0) (set! eff_rc (if (> gso 0) (* (sdiv rc gso) gso) 0)))
                       (if (> eff_rc 0) (set! res (call "rt_acr_udp_gro_split" buf eff_rc gso sa)))))
-                                $__5 (ret res))))))))) '($__0 $__1 $__2 $__3 $__4 $__5) (list (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mh 'sa 32 'iov) (xa-acr-rn-net-wait-dl 1 '(break)) (xa-acr-rn-udp-slab-release 69632 'k t))))
+                                $__5 (ret res))))))))) '($__0 $__1 $__2 $__3 $__4 $__5 $__6) (list (xa-acr-rn-peer-ip 'sa) (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil))) (xa-acr-rn-udp-slab-pop-loop) (xa-acr-rn-mhdr-stores 'mh 'sa 32 'iov) (xa-acr-rn-net-wait-tok 1 '(break)) (xa-acr-rn-udp-slab-release 69632 'k t) (xa-acr-rn-epoch-tok))))
 
 ;; Return Alien-S v2 routines for IPv6 parsing/formatting, IPv6 TCP, and non-blocking UDP.
 (def xa-acr-reactor-v6-udp-routines ()
