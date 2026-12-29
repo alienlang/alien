@@ -6,7 +6,7 @@
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.mutant_table :as mt)
   (import reconcile_cases.abi :only (layouts drift))
-  (import reconcile_cases.support :only (source records engine gc-flag object-paths skip))
+  (import reconcile_cases.support :only (source stream-source run records stream-pins engine gc-flag object-paths skip))
   (export fixtures mutants faults)
 
   ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
@@ -84,6 +84,43 @@
           (t (error (cat "mutant " (at (car ms) 1) " => " (at (car ms) 2) ": expected " (str (at (car ms) 0)) ", got "
                          (str (at (car rs) 1)) "\n" (at (car rs) 2) (at (car rs) 3))))))
 
+  ;; Translate existing AMBS fault anchors to the same operations in the exact pointer ABI module.
+  (def- replacements ((text str) (xs (list (pair str str)))) -> str
+    (if (null xs) text (replacements (s/replace-all text (car (car xs)) (cdr (car xs))) (cdr xs))))
+  ;; Keep each retained fault pointed at the same record or wire operation after the move.
+  (def- stream-text ((text str)) -> str
+    (cond
+      ((equal text "(or (slice-null? g) (< (len g) (sizeof AmbsGate)) (and")
+       "(or (ptr-null? g) (and (= op 0)")
+      ((equal text "(or (slice-null? g) (<= (len g) (sizeof AmbsGate)) (and")
+       "(or (ptr-null? g) (not (ptr-null? g)) (and (= op 0)")
+      (t (replacements text
+      (list (cons "(slice-null? s)" "(ptr-null? s)") (cons "(slice-null? g)" "(ptr-null? g)")
+            (cons "(< (len g) (sizeof AmbsGate)) " "")
+            ;; The old slice-extent rejection becomes a non-null record rejection in the pointer ABI.
+            (cons "(<= (len g) (sizeof AmbsGate))" "(not (ptr-null? g))")
+            (cons "(len c)" "n") (cons "(len s)" "size")
+            (cons "(field-get AmbsGate dst s 0)" "(call-leaf word s (offsetof AmbsGate dst) (offsetof AmbsReader dst_cap))")
+            (cons "(field-get AmbsReader dst s 0)" "(call-leaf word s 0 (offsetof AmbsReader dst_cap))")
+            (cons "(field-get AmbsGate dst_cap s 0)" "(call-leaf word s (offsetof AmbsGate dst_cap) 4)")
+            (cons "(field-get AmbsReader dst_cap s 0)" "(call-leaf word s (offsetof AmbsReader dst_cap) 4)")
+            (cons "(field-put! AmbsReader dst s 0 " "(call-leaf store s 0 (offsetof AmbsReader dst_cap) ")
+            (cons "(field-put! AmbsReader dst_cap s 0 " "(call-leaf store s (offsetof AmbsReader dst_cap) 4 ")
+            (cons "(at s " "(ptr-load-u8 s ") (cons "(at g " "(ptr-load-u8 g ") (cons "(at c " "(ptr-load-u8 c ")
+            (cons "(put! s " "(ptr-put-u8! s ") (cons "(put! g " "(ptr-put-u8! g ")
+            (cons "(load-u32 c 16)" "chunks") (cons "(load-u32 c 20)" "chunk-ops") (cons "(load-u32 c 24)" "payload")
+            (cons "(load-u16 s " "(call-leaf get2 s ") (cons "(load-u32 s " "(call-leaf get4 s ")
+            (cons "(load-u64 s " "(call-leaf get8 s ") (cons "(load-u16 c " "(call-leaf get2 c ")
+            (cons "(load-u32 c " "(call-leaf get4 c ") (cons "(load-u64 c " "(call-leaf get8 c ")
+            (cons "(put-u16! s " "(call-leaf put2 s ") (cons "(put-u32! s " "(call-leaf put4 s ")
+            (cons "(put-u64! s " "(call-leaf put8 s ") (cons "(put-u16! g " "(call-leaf put2 g ")
+            (cons "(put-u32! g " "(call-leaf put4 g ") (cons "(put-u64! g " "(call-leaf put8 g "))))))
+  ;; Preserve the original expected status and translate both sides of every AMBS fault.
+  (def- stream-mutants ((ms (list (tuple i64 str str)))) -> (list (tuple i64 str str))
+    (if (null ms) nil
+      (cons (vec (at (car ms) 0) (stream-text (at (car ms) 1)) (stream-text (at (car ms) 2)))
+            (stream-mutants (cdr ms)))))
+
   ;; Kill every mutant with the -O2 objects left in `dir`: those of the reconciler with run_cases, the rest with the
   ;; AMBS fixtures, which exist only with Clang.
   (def mutants ((cc (list str)) (clang (list str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
@@ -91,14 +128,17 @@
       ((null cc) (skip "reconcile mutants" "host C compiler"))
       ((equal target "") (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)"))
       (t
-       (let* ((runs (mt/run-mutants)) (ambs (if clang (append (mt/ambs-feed-mutants) (mt/ambs-gate-mutants)) nil))
+       (let* ((runs (mt/run-mutants))
+              (ambs (if clang (append (stream-mutants (append (mt/ambs-feed-mutants) (mt/ambs-gate-mutants)))
+                                      (mt/ambs-header-mutants)) nil))
               (src (read-file (source))) (c (s/join-nonempty cc " "))
               (a (jobs c target (cat dir "/run") src runs 0 (cat dir "/run_cases.o")))
-              (b (jobs (cat c " " (gc-flag target)) target (cat dir "/ambs") src ambs 0
+              (b (jobs (cat c " " (gc-flag target)) target (cat dir "/ambs")
+                       (read-file (stream-source)) ambs 0
                        (s/join-nonempty (cons (cat dir "/driver-" target ".o") (object-paths dir (engine))) " ")))
               (n (killed (sh/run-parallel 8 (append a b)) (append runs ambs) 0)))
-         (if (not (= n (if clang 289 194))) (error (cat "mutant count: " (str n))))
-         (print (if clang "[PASS] reconcile exact-exit mutants: 289/289 (194 reconciler + 95 AMBS)"
+         (if (not (= n (if clang 295 194))) (error (cat "mutant count: " (str n))))
+         (print (if clang "[PASS] reconcile exact-exit mutants: 295/295 (194 reconciler + 95 AMBS + 6 AMBP header guards)"
                   "[PASS] reconcile exact-exit mutants: 194/194 reconciler"))
          (if clang 0 (skip "reconcile AMBS mutants" "clang"))))))
 
@@ -116,7 +156,7 @@
                  (cat (if (not leaf) ""
                         (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
                              " --file " d "/" file " --out-obj " d "/leaf.o || exit 90; "))
-                      (s/join-nonempty (records clang tgt (if leaf core d) h) " ")
+                      (s/join-nonempty (records clang tgt (if leaf core d) h (stream-header dir tgt)) " ")
                       " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }"))
            nil (or (sh/cwd) ".") 30)))
 
@@ -135,7 +175,8 @@
     (or (null fs)
         (let* ((r (car rs)) (f (car fs)) (d (cat dir "/fault-" tgt "-" (str idx)))
                (_ (if (= (at r 1) 0) 0 (error (cat "record fault failed (" (str (at r 1)) "): " (at f 3) "\n" (at r 2) (at r 3)))))
-               (found (drift (layouts (read-file (cat d "/layouts"))) (read-file (fault-header dir tgt f idx)) tgt)))
+               (hdr (cat (read-file (fault-header dir tgt f idx)) (read-file (stream-header dir tgt))))
+               (found (drift (layouts (read-file (cat d "/layouts"))) hdr tgt)))
           (if (member (at f 3) found) (all-found (cdr rs) dir tgt (cdr fs) (+ idx 1))
             (error (cat "record fault missed on " tgt ": " (at f 3) ", got " (s/join-nonempty found ", ")))))))
 
@@ -144,10 +185,31 @@
   (def- plant ((clang (list str)) (dir str) (tgt str) (fs (list (tuple str str str str)))) -> bool
         (!io !exec !fs !fs-ro !actors !try)
     (all-found (sh/run-parallel 8 (fault-jobs clang dir tgt fs 0)) dir tgt fs 0))
+  ;; The stream header is unchanged by the C-side and reconciliation-leaf faults above.
+  (def- stream-header ((dir str) (tgt str)) -> str (cat dir "/am_ambp_stream_" tgt ".h"))
+
+  ;; Plant each layout fault on the production stream source, then demand a named static assertion failure.
+  (def- plant-stream ((clang (list str)) (dir str) (tgt str) (src str) (fs (list (tuple str str str)))) -> i64
+        (!io !exec !fs !fs-ro)
+    (if (null fs) 0
+      (let* ((f (car fs)) (stem (cat dir "/stream-fault-" tgt "-" (str (len fs)))) (h (cat stem ".h")))
+        (if (not (= (len (s/split-str src (at f 0))) 2)) (error (cat "stream fault anchor: " (at f 0))))
+        (write-file (cat stem ".als") (s/replace-all src (at f 0) (at f 1)))
+        (run (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--emit-struct-defs"
+                   "--emit-header" h "--file" (cat stem ".als") "--out-obj" (cat stem ".o")) 0)
+        (let ((r (sh/exec-cmd (stream-pins clang tgt h) "")))
+          (if (not (and (= (at r 0) 1) (s/contains (at r 2) "static assertion failed") (s/contains (at r 2) (at f 2))))
+            (error (cat "stream layout fault not rejected on " tgt ": " (at f 0) "\n" (at r 2)))))
+        (print (cat "[PASS] AM_LAYOUT_PINS " tgt " rejected " (at f 2)))
+        (plant-stream clang dir tgt src (cdr fs)))))
+
+  ;; Retain the existing record faults and exercise the stream's own header on both native widths and Wasm32.
   (def faults ((clang (list str)) (dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
     (if (null clang) (skip "reconcile record faults" "clang")
-      (let ((fs (mt/record-faults)))
+      (let ((fs (mt/record-faults)) (stream-fs (mt/stream-layout-faults)) (src (read-file (stream-source))))
         (plant clang dir "x86-64-linux" fs)
         (plant clang dir "wasm32-none" fs)
-        (print (cat "[PASS] reconcile record faults: " (str (len fs)) " in the leaf or in C only, each found on x86-64 and Wasm32"))
-        0))))
+        (print (cat "[PASS] reconcile record faults: " (str (len fs)) " each found on x86-64 and Wasm32"))
+        (plant-stream clang dir "x86-64-linux" src stream-fs)
+        (plant-stream clang dir "aarch64-linux" src stream-fs)
+        (plant-stream clang dir "wasm32-none" src stream-fs)))))

@@ -113,8 +113,7 @@
         (progn (print "[SKIP] test_ios_leaf_s (publish wrapper): -Wl,--wrap requires GNU/ELF linker") 1)
         (let* ((ios (sh/path-join root "ext/touch/ios"))
                (core (sh/path-join wd "ios_wrapper_core.o"))
-               (srcs (prefix-paths root (list "ext/touch/core/am_ambp_stream.c"
-                                              "ext/touch/core/am_codec.c"
+               (srcs (prefix-paths root (list "ext/touch/core/am_codec.c"
                                               "ext/touch/core/am_reload.c"
                                               "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
                (inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" ios)))

@@ -1082,7 +1082,7 @@
 ;; digest code, model package checks, preloaded libraries, the ABI core, generators and build files, and tests of the ABI, bounds and compiler.
 (def- tier1-held-files () -> (list str)
   (list "ext/touch/core/am_vm.c" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_runtime_leaf_s.als"
-        "ext/touch/core/am_arena.h" "ext/touch/core/am_mem.h" "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_reconcile_leaf_s.als"
+        "ext/touch/core/am_arena.h" "ext/touch/core/am_mem.h" "ext/touch/core/am_ambp_stream.als" "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_reconcile_leaf_s.als"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_runtime.h" "ext/touch/core/am_reload.c" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_codec.c"
         "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_native_service_val.h" "ext/touch/web/am_wasm_memory_s.als" "ext/touch/web/am_wasm_exports.c"
         "ext/touch/web/am_wasm_aot_exports.c" "ext/touch/web/am_wasm_exports_s.als" "ext/touch/android/am_jni_bridge.c" "ext/touch/android/am_jni_v2_prim.h"

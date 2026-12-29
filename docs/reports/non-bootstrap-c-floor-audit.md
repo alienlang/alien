@@ -105,7 +105,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      188 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_swap_rack.h | signals=[none]
      188 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_metal_msl.h | signals=[none]
      188 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_validate.c | signals=[none]
-     183 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_ambp_stream.c | signals=[none]
+     183 LOC | Mobile   | ext_touch_ch           | AMBS stream (historical C entry, now Typed Alien-S) | signals=[none]
      180 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_arena.h | signals=[none]
      171 LOC | Core     | ext_game_ch            | ext/game/android/jni/alien_game_gles3.c | signals=[none]
      171 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_tier_scalar.c | signals=[none]

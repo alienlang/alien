@@ -51,6 +51,24 @@
                       (progn (chunk f 0 1 2 1 2 0 8) (and (reads f -7) (reads f -1)))))
     )))
 
+;; Test both overlap directions, exact alias and disjoint spans for each word-tail length.
+(def- copy-row ((r i64) (p i64) (wire i64) (shift i64) (n i64)) -> bool !ffi
+  (let ((src (fx+ p 28)) (dst (fx+ (fx+ p 28) shift)))
+    (scrub p 128 165)
+    (copy-bytes p wire 0 (fx+ 28 n))
+    (let ((lo (ffi-read-u8 (fx- dst 1) 0)) (hi (ffi-read-u8 dst n)))
+      (and (fx= (reader-init r dst n) 0) (fx= (reader-feed r p (fx+ 28 n)) 0)
+           (fx= (reader-complete r) 1) (same-bytes dst (fx+ wire 28) n)
+           (fx= (ffi-read-u8 (fx- dst 1) 0) lo) (fx= (ffi-read-u8 dst n) hi)))))
+
+;; Compare an overlapping copy with the original payload, never with the now-overwritten source.
+(def- check-copy ((f i64) (n i64)) -> bool !ffi
+  (if (fx= n 40) t
+    (let ((r (buf f (f-rd-a))) (p (buf f (f-body-a))) (wire (buf f (f-wire))))
+      (chunk f 0 1 1 0 1 0 n)
+      (and (copy-row r p wire -1 n) (copy-row r p wire 0 n) (copy-row r p wire 1 n)
+           (copy-row r p wire 48 n) (check-copy f (fx+ n 1))))))
+
 ;; Nulls and optional out-parameters, including a valid call with no output slots.
 (def- initial-gate ((f i64) (a i64) (wire i64)) -> bool !ffi
   (and (fx= (gate-init 0 (buf f (f-body-a)) 1) -1) (fx= (gate-init a 0 1) -1) (new-gate f 64)
@@ -87,6 +105,56 @@
                          (if (fx= k 4) (ffi-write-u8 wire 28 0))
                          (and (feeds f -1) (fx= (ffi-read-u8 a (gate-has_inflight)) 0))))
       (:status (inconsistent-patches f a wire (fx+ k 1))))))
+
+;; Compare valid and malformed headers through the public gate; invalid inputs must leave outputs untouched.
+(def- direct-header ((g i64) (p i64) (o i64) (n i64) (version i64) (flags i64) (ops i64) (want i64)) -> bool !ffi
+  (patch p flags 7 11)
+  (ffi-write-u16 p 4 version) (ffi-write-i32 p 16 ops)
+  (ffi-write-i32 o 0 31) (ffi-write-i32 o 4 63)
+  (and (fx= (gate-admit g p n o (fx+ o 4)) want)
+       (fx= (ffi-read-u32 o 0) (if (fx= want 0) 7 31))
+       (fx= (ffi-read-u32 o 4) (if (fx= want 0) 11 63))))
+
+;; Bind each AMBP header to a one-chunk AMBS envelope; malformed completion must clear inflight state.
+(def- stream-header ((g i64) (p i64) (dst i64) (n i64) (version i64) (flags i64) (ops i64) (want i64)) -> bool !ffi
+  (ffi-write-i32 p 0 1396854081) (ffi-write-u16 p 4 2) (ffi-write-u16 p 6 flags)
+  (ffi-write-i32 p 8 7) (ffi-write-i32 p 12 11) (ffi-write-u16 p 16 0) (ffi-write-u16 p 18 1)
+  ;; Keep the outer operation count valid so even ops=65537 reaches the AMBP parser.
+  (ffi-write-i32 p 20 0) (ffi-write-i32 p 24 n)
+  (patch (fx+ p 28) flags 7 11)
+  (ffi-write-u16 p 32 version) (ffi-write-i32 p 44 ops)
+  ;; Reserved AMBP flags are independent of the valid outer envelope's flags.
+  (ffi-write-u16 p 6 (fxand flags 1))
+  (and (fx= (gate-init g dst n) 0) (fx= (gate-feed g p (fx+ n 28) 0 0 0 0) want)
+       (fx= (ffi-read-u8 g (gate-has_inflight)) (if (fx= want 0) 1 0))))
+
+;; Supply live backing even for oversized reassembly and the short-header mutant's deliberate extra read.
+(def- check-headers ((f i64)) -> i64 !ffi
+  (let* ((p (alloc 4194333))
+         (dst (alloc 4194305))
+         (_ (scrub p 4194333 0))
+         (g (buf f (f-gate-a)))
+         (o (buf f (f-out)))
+         (rc (check-stages
+               (121 (new-gate f 64))
+               (114 (direct-header g p o 19 1 0 0 -1))
+               (115 (direct-header g p o 4194305 1 0 0 -1))
+               (116 (direct-header g p o 20 2 0 0 -1))
+               (117 (direct-header g p o 20 1 2 0 -1))
+               (118 (direct-header g p o 131094 1 0 65537 -1))
+               (119 (direct-header g p o 21 1 0 1 -1))
+               (120 (and (direct-header g p o 20 1 0 0 0) (direct-header g p o 4194304 1 1 65536 0)
+                         (direct-header g p o 22 1 0 1 0) (same-gate f)))
+               (122 (stream-header g p dst 19 1 0 0 -1))
+               (123 (stream-header g p dst 4194305 1 0 0 -1))
+               (124 (stream-header g p dst 20 2 0 0 -1))
+               (125 (stream-header g p dst 20 1 2 0 -1))
+               (126 (stream-header g p dst 131094 1 0 65537 -1))
+               (127 (stream-header g p dst 21 1 0 1 -1))
+               (128 (and (stream-header g p dst 20 1 0 0 0) (stream-header g p dst 4194304 1 1 65536 0)
+                         (stream-header g p dst 22 1 0 1 0))))))
+    (release dst) (release p)
+    rc))
 
 ;; These added directed cases must not change what the seeded walk draws.
 (def- rebind-and-alias ((f i64) (rng i64)) -> i64 !ffi

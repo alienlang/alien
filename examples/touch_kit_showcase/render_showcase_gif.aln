@@ -77,11 +77,11 @@
 
 ;; Single canonical manifest of compiled C11 core runtime sources under ext/touch/core/ (shared by cc build & freshness hash).
 (def- core-c-sources () -> (list str)
-  (list "am_ambp_stream.c" "am_codec.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
+  (list "am_codec.c" "am_reload.c" "am_runtime.c" "am_vm.c"))
 
 ;; Remaining C/H headers and companion files under ext/touch/core/ hashed into the freshness signature.
 (def- core-extra-files () -> (list str)
-  (list "am_ambp_stream.h" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
+  (list "am_ambp_stream.h" "am_ambp_stream.als" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
         "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
         "am_layout_v2.h" "am_mem.h"
         "am_primitives.h" "am_protocol.h" "am_runtime_leaf_s.als"
@@ -896,6 +896,11 @@
                                       "-O2" "--verify-ir" "--file" (cat root "/ext/touch/core/am_vm_leaf_s.als")
                                       "--out-obj" vm-o) ""))
              (_vfok (need (= (at vf-r 0) 0) (cat "am_vm_leaf_s compile failed:\n" (at vf-r 2))))
+             (stream-o (cat tmp "/am_ambp_stream.o"))
+             (stream-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
+                                         "-Os" "--verify-ir" "--file" (cat core "/am_ambp_stream.als")
+                                         "--out-obj" stream-o) ""))
+             (_stream (need (= (at stream-r 0) 0) (cat "AMBS module compile failed:\n" (at stream-r 2))))
              (codec-o (cat tmp "/am_codec_leaf_s.o"))
              (cf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
                                       "-Os" "--verify-ir" "--file" (cat core "/am_codec_leaf_s.als")
@@ -908,7 +913,7 @@
              (_tfok (need (= (at tf-r 0) 0) (cat "am_runtime_leaf_s compile failed:\n" (at tf-r 2))))
              (cc-argv (append (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" core) c-p)
                               (append (prefix-dir-paths core (core-c-sources) nil)
-                                      (list core-o aot-o rl-o layout-o rec-o delta-o codec-o runtime-o vm-o "-o" bin-p))))
+                                      (list core-o aot-o rl-o layout-o rec-o delta-o codec-o runtime-o vm-o stream-o "-o" bin-p))))
              (cc-r (sh/exec-cmd cc-argv ""))
              (_ccok (need (= (at cc-r 0) 0) (cat "C11 live runner compile failed:\n" (at cc-r 2))))
              (run-r (sh/exec-cmd (list bin-p bc-p dp-p dump-p) ""))

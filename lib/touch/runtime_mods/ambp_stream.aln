@@ -1,7 +1,7 @@
 ;;; lib/touch/ambp_stream.aln -- Wave 12C Pure-Alien Mirror:
 ;;;   1. Fail-Closed Multi-Chunk AMBP Streaming Envelope (AMBS v2, CONTINUES)
 ;;;   2. Compact Read-Only AOT Source-Location Line Map
-;;; 100% pure (--caps none), --strict-types, 0 !dyn, bit-exact with ext/touch/core/am_ambp_stream.c.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn, bit-exact with ext/touch/core/am_ambp_stream.als.
 
 (module touch.ambp_stream
   (export AM-MAGIC-AMBS AM-AMBS-VERSION AM-AMBS-HDR-SIZE AM-AMBS-MAX-CHUNKS

@@ -850,9 +850,8 @@
         (prebuilt-leaf-objs wd (cdr ks)
           (cons (prebuilt-arg wd (cat "ALIEN_TOUCH_" (car k) "_LEAF_OBJ") (cat "am_" (cdr k) "_leaf_s.o")) acc)))))
 
-  ;; Prebuilt-only CMake configure: every leaf and the bridge must configure without ALIEN_COMPILER.
-  ;; Dropping the bridge must fail closed naming the prebuilt object option, and dropping only the runtime leaf
-  ;; must ask for the compiler that would build it.
+  ;; Prebuilt-only CMake must configure without ALIEN_COMPILER and name any missing stream or JNI object.
+  ;; Dropping only the runtime leaf must still ask for the compiler that would build it.
   (def check-cmake-prebuilt ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cm (alh/find-tool "cmake")))
       (if (null cm) (log-skip "(prebuilt-only CMake configure): cmake not found")
@@ -866,16 +865,19 @@
                                    (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien")))
                              (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
                                                 (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")))))
+               (stream (prebuilt-arg pd "ALIEN_TOUCH_AMBS_STREAM_OBJ" "am_ambp_stream.o"))
                (bridge (prebuilt-arg pd "ALIEN_TOUCH_JNI_BRIDGE_OBJ" "am_touch_jni_bridge.o"))
-               (ok (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-ok") bridge)) ""))
-               (full (append base (list bridge))) (tc (android-toolchain wd))
+               (full (append base (list stream bridge)))
+               (ok (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-ok"))) ""))
+               (tc (android-toolchain wd))
                (arm (sh/path-join wd "cmake-arm64")) (ra (cmake-abi full "arm64-v8a" arm ""))
                (x86 (sh/path-join wd "cmake-x86")) (rx (cmake-abi full "x86_64" x86 ""))
                (barm (sh/path-join wd "cmake-builtin-arm64"))
                (rb (if (equal tc "") ra (cmake-abi full "arm64-v8a" barm tc)))
                (bx86 (sh/path-join wd "cmake-builtin-x86"))
                (rbx (if (equal tc "") rx (cmake-abi full "x86_64" bx86 tc)))
-               (no (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-no"))) ""))
+               (no (sh/exec-cmd (append base (list stream "-B" (sh/path-join wd "cmake-no"))) ""))
+               (no-stream (sh/exec-cmd (append base (list bridge "-B" (sh/path-join wd "cmake-no-stream"))) ""))
                (mixed (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-mixed") "-DALIEN_TOUCH_RUNTIME_LEAF_OBJ=")) ""))
                (old (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-old") "-DALIEN_TOUCH_ANIM_LEAF_OBJ=retired.o")) "")))
           (cond
@@ -885,6 +887,8 @@
              (log-fail (cat "test_android_leaf_s CMake without the JNI object must fail closed:\n" (at no 1) (at no 2))))
             ((or (= (at mixed 0) 0) (not (s/contains (cat (at mixed 1) (at mixed 2)) "ALIEN_COMPILER not found")))
              (log-fail (cat "test_android_leaf_s CMake with every leaf but the runtime one must need ALIEN_COMPILER:\n" (at mixed 1) (at mixed 2))))
+            ((or (= (at no-stream 0) 0) (not (s/contains (cat (at no-stream 1) (at no-stream 2)) "ALIEN_TOUCH_AMBS_STREAM_OBJ")))
+             (log-fail (cat "test_android_leaf_s CMake without the AMBS object must fail closed:\n" (at no-stream 1) (at no-stream 2))))
             ((or (= (at old 0) 0) (not (s/contains (at old 2) "ALIEN_TOUCH_ANIM_LEAF_OBJ is retired")))
              (log-fail (cat "test_android_leaf_s CMake must refuse the retired animation object:\n" (at old 1) (at old 2))))
             ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (= (at rx 0) 0)
@@ -897,7 +901,7 @@
              (log-fail (cat "test_android_leaf_s SDK CMake built-in Android ABI:\n"
                             (at rb 1) (at rb 2) (at rbx 1) (at rbx 2))))
             (t (chain-ok!
-                 (log-ok* (cat "prebuilt-only CMake configure: no ALIEN_COMPILER, "
+                 (log-ok* (cat "prebuilt-only CMake configure: no ALIEN_COMPILER, missing JNI and AMBS objects rejected, "
                               "-mno-outline-atomics on Android arm64 only, by ANDROID_ABI and CMAKE_ANDROID_ARCH_ABI"))
                  (check-sdk-lld root wd cm))))))))
 

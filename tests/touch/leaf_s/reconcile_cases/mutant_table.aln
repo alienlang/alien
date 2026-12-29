@@ -1,7 +1,7 @@
 ;;; Production mutants of the reconcile leaf for test_reconcile_leaf_s.aln: the exact exit status, the text to
 ;;; replace, which occurs once, and its replacement.
 (module reconcile_cases.mutant_table
-  (export run-mutants ambs-feed-mutants ambs-gate-mutants record-faults)
+  (export run-mutants ambs-feed-mutants ambs-gate-mutants ambs-header-mutants stream-layout-faults record-faults)
 
   ;; Production substitutions carry the exact first failing check, not just an arbitrary nonzero exit.
   (def- mu ((code i64) (before str) (after str)) -> (tuple i64 str str) (vec code before after))
@@ -16,10 +16,6 @@
             (vec leaf "(link u32))" "(link u16))" "AmTNode.match is not node.link")
             (vec leaf "(at u8) (end u8)" "(end u8) (at u8)" "AmRec.end is not rec.end")
             (vec leaf "(sink u8))" "(sink u16))" "AmRec.sink is not rec.sink")
-            (vec leaf "(aborted u8)\n  (full_reset u8)" "(full_reset u8)\n  (aborted u8)"
-                 "AmAmbpStreamReader.aborted is not ambsreader.aborted")
-            (vec leaf "(applied_epoch u32)\n  (applied_seq u32)" "(applied_seq u32)\n  (applied_epoch u32)"
-                 "AmAmbsHostGate.applied_seq is not ambsgate.applied_seq")
             (vec h "vp_safe_top, vp_safe_bot" "vp_safe_bot, vp_safe_top" "AmTreeHdr.vp_safe_bot is not tree.safe_bot")
             (vec h "uint16_t base_ov;\n    uint16_t max_ov;" "uint16_t max_ov;\n    uint16_t base_ov;"
                  "AmTNode.max_ov is not node.over")
@@ -31,6 +27,21 @@
             (vec ambs "applied_epoch;\n    uint32_t           applied_seq;"
                  "applied_seq;\n    uint32_t           applied_epoch;"
                  "AmAmbsHostGate.applied_epoch is not ambsgate.applied_epoch"))))
+
+  ;; Exercise field offsets, signedness, and field count independently, including unused LP64 tail padding.
+  (def stream-layout-faults () -> (list (tuple str str str))
+    (list (vec "(aborted u8) (full_reset u8)" "(full_reset u8) (aborted u8)" "AmAmbpStreamReader.aborted")
+          (vec "(applied_seq u32)" "(applied_seq i32)" "AmAmbsHostGate.applied_seq")
+          (vec "(full_reset u8))" "(full_reset u8) (extra u8))" "AMBS leaf field lacks a pin")))
+
+  ;; Each malformed AMBP input violates just one check; exact exit codes identify the missing guard.
+  (def ambs-header-mutants () -> (list (tuple i64 str str))
+    (list (mu 114 "(< n 20)" "(< n 19)")
+          (mu 115 "(u> n 4194304)" "(u> n 4194305)")
+          (mu 116 "(!= (call-leaf get2 bp 4) 1)" "(= 0 1)")
+          (mu 117 "(!= (bit-and flags 0xfffe) 0)" "(= 0 1)")
+          (mu 118 "(> ops 65536)" "(> ops 65537)")
+          (mu 119 "(> ops (/ (- n 20) 2))" "(> ops (+ (/ (- n 20) 2) 1))")))
 
   ;; Plans of moves, comparison, matching, traversal, settling, ops, order and budgets of am_rec_s_run. The status is
   ;; the check of run_cases.aln that fails.
@@ -429,7 +440,7 @@
           (mu 13 "(> (+ (* n 4) (shr extra 3)) 65536)"
             "(> (+ (* n 4) (shr extra 3)) 99999)")))
 
-  ;; Header, admission, reader and abort rules of am_rec_s_ambs_feed.
+  ;; Header, admission, reader and abort rules of the stream's admit-chunk leaf.
   (def ambs-feed-mutants () -> (list (tuple i64 str str))
     (list (mu 50 "(if (slice-null? s) (return -1))" "(if (slice-null? s) (return 0))")
           (mu 51 "(>= (len c) 28)" "(>= (len c) 29)")
@@ -507,7 +518,7 @@
           (mu 71 "(put-u16! s (offsetof AmbsReader complete) 256)" "(put! s (offsetof AmbsReader aborted) 1)")
           (mu 54 "(put-u16! s (offsetof AmbsReader complete) 256)" "(put! s (offsetof AmbsReader complete) 0)")))
 
-  ;; Frame ordering, then the five operations of am_rec_s_ambs_gate.
+  ;; Frame ordering, then the five operations of the stream's gate-transition leaf.
   (def ambs-gate-mutants () -> (list (tuple i64 str str))
     (list (mu 83 "(if (= set 0) (return 2))" "(if (= set 0) (return 1))")
           (mu 81 "(if (= set 0) (return 2))" "(if (= set 0) (return 0))")

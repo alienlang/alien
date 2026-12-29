@@ -1892,7 +1892,7 @@
              ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
              (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
-                                     "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c")
+                                     "ext/touch/core/am_vm.c")
                                (append (core-leaf-objs dir) (ios-adapter dir))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))
              (compile (if (= f0 0)

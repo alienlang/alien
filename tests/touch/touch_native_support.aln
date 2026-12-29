@@ -11,8 +11,7 @@
 
   ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
   (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_ambp_stream.c"
-          "ext/touch/core/am_codec.c"
+    (list "ext/touch/core/am_codec.c"
           "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c"
           "ext/touch/core/am_vm.c"))
@@ -225,7 +224,7 @@
   (def core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
     (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o"))
           (lo (cat dir "/am_layout_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o"))
-          (co (cat dir "/am_codec_leaf_s.o")) (rt (cat dir "/am_runtime_leaf_s.o")))
+          (co (cat dir "/am_codec_leaf_s.o")) (rt (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o")))
       (if (sh/file-p o) nil
         (run "Compile core Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
@@ -248,7 +247,11 @@
         (run "Compile runtime Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
                 "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" rt)))
-      (list o ao lo rec co rt)))
+      (if (sh/file-p stream) nil
+        (run "Compile AMBS exact C ABI Typed Alien-S module"
+          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
+                "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream)))
+      (list o ao lo rec co rt stream)))
 
   ;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
   (def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -376,8 +379,7 @@
   ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
   ;; through its compile-only shim so no JDK is needed).
   (def- warning-units () -> (list (list str))
-    (list (list "ext/touch/core/am_ambp_stream.c")
-          (list "ext/touch/core/am_codec.c")
+    (list (list "ext/touch/core/am_codec.c")
           (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
           (list "ext/touch/core/am_vm.c")

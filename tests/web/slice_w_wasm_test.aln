@@ -1010,6 +1010,7 @@
          (es (find-section bytes 7))
          (wrong-sig (cat (sub bytes (at es 1) (at ce 1)) (cat (enc-uleb step-id) (sub bytes (at ce 2) (at es 2))))))
     (check-mixed-columns tmp bytes)
+    (check-narrow-restore node-bin tmp bytes)
     (expect-audit-rejection node-bin tmp (drop-codec-depth-guard bytes) "changed linked recursion witness: conf_val")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id (self-call out-id 0)) "unaudited recursive edge: am_wasm_out_ptr")
     (expect-audit-rejection node-bin tmp (replace-body bytes conf (self-call conf (function-arity bytes conf))) "changed linked recursion witness: conf_val")
@@ -1022,6 +1023,31 @@
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id early-ret) "stack restore bypassed by early exit")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id fall-th) "control or side effect after stack restore")
     (expect-audit-rejection node-bin tmp (replace-section bytes 7 wrong-sig) "wrong export signature: am_wasm_commit")))
+
+;; Every valid restored tail must pass validation and publish a module.
+(def- narrow-restores ((node-bin str) (tmp str) (bytes str) (id i64) (frame str) (tails (list str))) -> bool (!fs !fs-ro !exec)
+  (if (null tails) t
+    (let ((r (mapped-build node-bin tmp "--release" (replace-body bytes id (cat frame (car tails)))
+                          (aot-map (aot-core-row)) "narrow return or terminal trap")))
+      (chk (= (at r 0) 0) (cat "narrow return/trap audit refused: " (at r 2)))
+      (chk (sh/file-p (cat tmp "/reject-output/alien_touch_vm.wasm")) "accepted audit must publish")
+      (narrow-restores node-bin tmp bytes id frame (cdr tails)))))
+
+;; Exact narrow integer results and terminal traps are valid after restore, but no new side effect is.
+(def- check-narrow-restore ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
+  (let* ((id (at (export-entry bytes "am_wasm_out_ptr") 0))
+         (frame (bytes-of (list 1 1 127 35 0 65 16 107 34 0 36 0 32 0 65 16 106 36 0)))
+         (ends (list (bytes-of (list 66 1 167 15 11))
+                     (bytes-of (list 65 1 172 167 15 11))
+                     (bytes-of (list 65 1 173 167 15 11))
+                     (bytes-of (list 0 11)))))
+    (narrow-restores node-bin tmp bytes id frame ends)
+    (expect-audit-rejection node-bin tmp
+      (replace-body bytes id (cat frame (bytes-of (list 65 0 65 1 54 2 0 65 1 11))))
+      "control or side effect after stack restore")
+    (expect-audit-rejection node-bin tmp
+      (replace-body bytes id (cat frame (bytes-of (list 0 65 1 11)))) "code after return/branch")
+    t))
 
 ;; Runtime calls that the AOT core must export, listed apart from the table that build_wasm.aln links and checks.
 (def- aot-rt-names () -> (list str)

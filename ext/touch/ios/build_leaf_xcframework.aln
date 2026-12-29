@@ -6,7 +6,7 @@
 ;;; Its single staged header is standalone, with no core header dependency.
 ;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
-;;; (AMDP validation), am_vm_s_* (am_vm.c) and the am_codec.c AMEV admission and byte-grammar leaves
+;;; (AMDP validation), am_ambs_* (stream admission), am_vm_s_* (am_vm.c) and the am_codec.c AMEV admission and byte-grammar leaves
 ;;; (am_codec_s_*).
 ;;; Prints [SKIP] and exits 0 when run off macOS or when Xcode tools are absent.
 
@@ -57,12 +57,12 @@
           (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2)))
                  1))))))
 
-;; Concatenate generated prototypes, except the animation ABI whose typed host header is am_anim.h.
+;; Concatenate generated prototypes, except animation and stream APIs declared in their public C headers.
 (def- collect-emitted-hdrs ((alien-bin str) (xs (list str)) (tmp-dir str) (idx i64) (body str)) -> (? str)
   (!exec !fs-ro !io)
   (cond
     ((null xs) body)
-    ((s/ends-with (car xs) "/am_anim_abi.als") (collect-emitted-hdrs alien-bin (cdr xs) tmp-dir idx body))
+    ((or (s/ends-with (car xs) "/am_anim_abi.als") (s/ends-with (car xs) "/am_ambp_stream.als")) (collect-emitted-hdrs alien-bin (cdr xs) tmp-dir idx body))
     (t (let* ((src (car xs))
            (o (cat tmp-dir "/hdr_probe_" (str idx) ".o"))
            (h (cat tmp-dir "/hdr_probe_" (str idx) ".h"))
@@ -112,7 +112,7 @@
         "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
         "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_layout_leaf_s.als"
         "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_codec_leaf_s.als"
-        "ext/touch/core/am_runtime_leaf_s.als"))
+        "ext/touch/core/am_runtime_leaf_s.als" "ext/touch/core/am_ambp_stream.als"))
 
 ;; Packaging requires Xcode; --headers-only OUTPUT uses the same generator on any host.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
