@@ -1,0 +1,42 @@
+;;; tests/ml/recsys/regressions/bp21_capture_check.aln -- Pure-Alien capture checks against the live header helpers.
+;;; Offsets come from the DWARF layout reader at runtime; no offset is written down.
+(import str :as s)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c bp21-pure-fn "bp21_pure_fn" ((kind i64)) -> i64)
+
+(def- capture ((st int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (bp21-pure-fn 0) st))
+
+(def- sync ((st int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (bp21-pure-fn 1) st))
+
+(def- put-u8! ((p int) (off i64) (v i64)) -> nil !ffi
+  (ffi-write-u8 p off v))
+
+(def- get-u8 ((p int) (off i64)) -> i64 !ffi (ffi-read-u8 p off))
+
+(def main () -> i64 (!io !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (not (= (len av) 5))
+      (progn (print "[FAIL] bp21 capture: expected size and 4 offsets") 1)
+      (let* ((size (fx/ (s/parse-int-strict (at av 0)) 16))
+             (is-cuda-off (fx/ (s/parse-int-strict (at av 1)) 16))
+             (is-cap-off (fx/ (s/parse-int-strict (at av 2)) 16))
+             (poison-off (fx/ (s/parse-int-strict (at av 3)) 16))
+             (stream-off (fx/ (s/parse-int-strict (at av 4)) 16))
+             (st (c-calloc size 1)))
+        (cond
+          ((= st 0) (progn (print "[FAIL] bp21 capture: calloc failed") 1))
+          (t
+           (put-u8! st is-cap-off 1)
+           (cond
+             ((not (= (capture st) 0)) (progn (print "[FAIL] bp21 capture: non-cuda captures") (c-free st) 1))
+             (t
+              (put-u8! st is-cuda-off 1)
+              (ffi-write-ptr st stream-off 0)
+              (cond
+                ((not (= (capture st) 1)) (progn (print "[FAIL] bp21 capture: capturing state") (c-free st) 1))
+                ((or (not (= (sync st) 900)) (not (= (get-u8 st poison-off) 0)))
+                 (progn (print "[FAIL] bp21 capture: sync unsupported") (c-free st) 1))
+                (t (progn (c-free st) 0)))))))))))

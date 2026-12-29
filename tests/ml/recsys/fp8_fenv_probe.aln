@@ -1,0 +1,28 @@
+;;; tests/ml/recsys/fp8_fenv_probe.aln -- Prints the FE_* rounding modes the C compiler defines.
+;;; Pure Alien: the values come from `cc -E -dM -include fenv.h`, parsed with c_macros, never written down.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/recsys/fp8_fenv_probe.aln <cc>
+;;; Prints "FE_UPWARD FE_DOWNWARD FE_TOWARDZERO FE_TONEAREST" as decimal integers.
+(import sh :as sh)
+(import str :as s)
+(import c_macros :as m)
+
+;; One FE_* value, or an error when the compiler does not define it.
+(def- fe-value ((ms (map str str)) (name str)) -> int (!try)
+  (let ((v (m/macro-int ms (lambda ((n str)) -> (? int) nil) name)))
+    (if (null v) (error (cat "fenv probe: missing " name)) v)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((av (cdr (sys-argv))))
+    (if (or (null av) (equal (car av) ""))
+      (error "usage: fp8_fenv_probe.aln <cc>")
+      nil)
+    (let* ((cc (car av))
+           (r (sh/exec-cmd (list cc "-E" "-dM" "-include" "fenv.h" "-x" "c" "/dev/null") ""))
+           (_ok (if (= (at r 0) 0) t (error (cat "fenv probe: " (at r 2)))))
+           (ms (m/read-macros (s/split-lines (at r 1)) (map)))
+           (up (fe-value ms "FE_UPWARD"))
+           (down (fe-value ms "FE_DOWNWARD"))
+           (tz (fe-value ms "FE_TOWARDZERO"))
+           (ne (fe-value ms "FE_TONEAREST")))
+      (print (string-join (list (str up) (str down) (str tz) (str ne)) " "))
+      0)))

@@ -1,0 +1,175 @@
+;;; tests/ml/recsys/fp8_codec_pure.aln -- Pure-Alien E4M3FN codec checks against the live header helpers.
+;;; Links against the compiled ext/ml/rt_fp8.h helpers and the Alien FP8 encode leaf; no C client is synthesized.
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-ldexp "ldexp" ((x f64) (exp i32)) -> f64)
+(extern-c c-nextafter "nextafter" ((x f64) (y f64)) -> f64)
+(extern-c c-fesetround "fesetround" ((m i32)) -> i32)
+(extern-c fp8-pure-fn "fp8_pure_fn" ((kind i64)) -> i64)
+(extern-c fp8-encode-hilo "fp8pure_encode_hilo" ((hi u32) (lo u32)) -> i64)
+
+(def- assert! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "FP8_CODEC FAIL: " msg)) (error msg))))
+
+(def- qnan () -> f64 (f64/ 0.0 0.0))
+
+(def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+
+(def- pos-inf () -> f64 (f64/ 1.0 0.0))
+
+(def- neg-inf () -> f64 !ffi (f64- 0.0 (pos-inf)))
+
+(def- decode ((code i64)) -> f64 !ffi
+  (call-c-fn (c-fn (u8) -> f32) (fp8-pure-fn 0) code))
+
+(def- decode-bits ((code i64)) -> i64 !ffi
+  (let* ((f (decode code))
+         (scr (c-calloc 4 1)))
+    (ffi-write-f32 scr 0 f)
+    (let ((u (ffi-read-u32 scr 0)))
+      (c-free scr)
+      u)))
+
+(def- encode ((v f64)) -> i64 !ffi
+  (let ((scr (c-calloc 8 1)))
+    (ffi-write-f64 scr 0 v)
+    (let ((lo (ffi-read-u32 scr 0))
+          (hi (ffi-read-u32 scr 4)))
+      (c-free scr)
+      (fp8-encode-hilo hi lo))))
+
+(def- pack-row! ((src int) (cols i64) (dst int) (scale int)) -> nil !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr c-ptr) -> void) (fp8-pure-fn 1) src cols dst scale)
+  nil)
+
+(def- native-ok ((env int) (arch i64) (cap i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32 i32) -> i32) (fp8-pure-fn 2) env arch cap))
+
+(def- reference ((code i64)) -> f64 !ffi
+  (let* ((exp (fxand (fxshr code 3) 15))
+         (mant (fxand code 7))
+         (v (cond
+              ((fx= (fxand code 127) 127) (qnan))
+              ((fx= exp 0) (c-ldexp (f64 mant) -9))
+              (t (c-ldexp (f64 (fx+ 8 mant)) (fx- exp 10))))))
+    (if (not (fx= (fxand code 128) 0)) (f64- 0.0 v) v)))
+
+(def- check-all-256 ((i i64)) -> bool (!io !ffi)
+  (if (fx>= i 256)
+    t
+    (let* ((want (reference i))
+           (got (decode i))
+           (bits (decode-bits i))
+           (neg-bit (not (fx= (fxand bits 2147483648) 0)))
+           (enc (encode got)))
+      (assert! (if (nan? want) (nan? got) (f64= got want)) (cat "decode value code=" (str i)))
+      (assert! (eq neg-bit (fx>= i 128)) (cat "decode signbit code=" (str i)))
+      (assert! (fx= enc i) (cat "roundtrip encode code=" (str i) " got=" (str enc)))
+      (check-all-256 (fx+ i 1)))))
+
+(def- check-midpoints ((i i64)) -> bool (!io !ffi)
+  (if (fx>= i 126)
+    t
+    (let* ((mid (f64* (f64+ (reference i) (reference (fx+ i 1))) 0.5))
+           (even-code (fx+ i (fxand i 1)))
+           (inf (pos-inf)))
+      (assert! (fx= (encode mid) even-code) (cat "mid + tie i=" (str i)))
+      (assert! (fx= (encode (f64- 0.0 mid)) (fx+ 128 even-code)) (cat "mid - tie i=" (str i)))
+      (assert! (fx= (encode (c-nextafter mid 0.0)) i) (cat "mid below i=" (str i)))
+      (assert! (fx= (encode (c-nextafter mid inf)) (fx+ i 1)) (cat "mid above i=" (str i)))
+      (check-midpoints (fx+ i 1)))))
+
+(def- check-codec! () -> bool (!io !ffi)
+  (check-all-256 0)
+  (check-midpoints 0)
+  (assert! (and (fx= (encode 449.0) 126) (fx= (encode -449.0) 254)) "saturate +-449")
+  (assert! (and (fx= (encode (pos-inf)) 126) (fx= (encode (neg-inf)) 254)) "saturate +-Inf")
+  t)
+
+(def- wr-u32! ((p int) (off i64) (u i64)) -> nil !ffi
+  (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+
+(def- check-scale! () -> bool (!io !ffi)
+  (let ((buf (c-calloc 64 1)))
+    (assert! (not (= buf 0)) "calloc buf")
+    (let ((edge buf) (q (+ buf 24)) (sc (+ buf 32)) (tiny (+ buf 40)))
+      (wr-u32! edge 0 2139095039)
+      (wr-u32! edge 4 4286578687)
+      (wr-u32! edge 8 2143289344)
+      (wr-u32! edge 12 4286578688)
+      (wr-u32! edge 16 2147483648)
+      (pack-row! edge 5 q sc)
+      (let* ((s (ffi-read-f32 sc 0))
+             (q0 (ffi-read-u8 q 0))
+             (q1 (ffi-read-u8 q 1))
+             (q2 (ffi-read-u8 q 2))
+             (q3 (ffi-read-u8 q 3))
+             (q4 (ffi-read-u8 q 4)))
+        (assert! (and (finite? s) (finite? (f64* (decode q0) s))) "edge scale finite")
+        (assert! (and (fx= q0 126) (fx= q1 254) (fx= q2 127) (fx= q3 254) (fx= q4 128)) "edge packed bytes"))
+      (wr-u32! tiny 0 0)
+      (wr-u32! tiny 4 1)
+      (wr-u32! tiny 8 2147483649)
+      (pack-row! tiny 3 q sc)
+      (let ((sbits (ffi-read-u32 sc 0))
+            (q0 (ffi-read-u8 q 0))
+            (q1 (ffi-read-u8 q 1))
+            (q2 (ffi-read-u8 q 2)))
+        (assert! (and (fx= sbits 1) (fx= q0 0) (fx= q1 56) (fx= q2 184)) "tiny subnormal scale"))
+      (c-free buf)
+      t)))
+
+(def- mk-cstr! ((s str)) -> int (!io !ffi)
+  (let* ((n (len s))
+         (p (c-calloc (fx+ n 1) 1)))
+    (assert! (not (= p 0)) "calloc cstr")
+    (if (fx> n 0) (ffi-write-bytes p n s) nil)
+    p))
+
+(def- check-native-arch! ((arch i64) (s0 int) (s01 int) (s1 int)) -> bool (!io !ffi)
+  (assert! (fx= (native-ok 0 arch 0) 0) "NULL env disallowed")
+  (assert! (fx= (native-ok s0 arch 0) 0) "0 disallowed")
+  (assert! (fx= (native-ok s01 arch 0) 0) "01 disallowed")
+  (assert! (fx= (native-ok s1 arch 0) 1) "1 allowed on sm_89+")
+  (assert! (fx= (native-ok s1 arch 1) 0) "1 disallowed when capturing")
+  t)
+
+(def- check-native-policy! () -> bool (!io !ffi)
+  (let ((s0 (mk-cstr! "0"))
+        (s01 (mk-cstr! "01"))
+        (s1 (mk-cstr! "1")))
+    (check-native-arch! 89 s0 s01 s1)
+    (check-native-arch! 90 s0 s01 s1)
+    (check-native-arch! 100 s0 s01 s1)
+    (assert! (fx= (native-ok s1 80 0) 0) "sm_80 disallowed")
+    (assert! (fx= (native-ok s1 86 0) 0) "sm_86 disallowed")
+    (c-free s0)
+    (c-free s01)
+    (c-free s1)
+    t))
+
+(def main () -> i64 (!io !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (not (= (len av) 4))
+      (progn (print-err "FP8_CODEC FAIL: expected 4 rounding mode values (FE_UPWARD FE_DOWNWARD FE_TOWARDZERO FE_TONEAREST)") 1)
+      (let ((up (s/parse-int-strict (at av 0)))
+            (down (s/parse-int-strict (at av 1)))
+            (tz (s/parse-int-strict (at av 2)))
+            (ne (s/parse-int-strict (at av 3))))
+        (check-codec!)
+        (assert! (fx= (c-fesetround up) 0) "FE_UPWARD")
+        (check-codec!)
+        (assert! (fx= (c-fesetround down) 0) "FE_DOWNWARD")
+        (check-codec!)
+        (assert! (fx= (c-fesetround tz) 0) "FE_TOWARDZERO")
+        (check-codec!)
+        (assert! (fx= (c-fesetround ne) 0) "FE_TONEAREST")
+        (check-codec!)
+        (check-scale!)
+        (check-native-policy!)
+        0))))
