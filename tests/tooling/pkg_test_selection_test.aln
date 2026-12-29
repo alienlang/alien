@@ -18,27 +18,134 @@
     (progn (print (cat "[PASS] " label)) 0)
     (progn (print-err (cat "[FAIL] " label " (rc=" (str (at result 0)) ")\n" (at result 1) (at result 2))) 1)))
 
-;; Keep every sixth entry at offset k, preserving the original shard assignment.
-(def- every-sixth ((xs (list str)) (k i64)) -> (list str)
-  (cond ((null xs) nil)
-        ((fx= k 0) (cons (car xs) (every-sixth (cdr xs) 5)))
-        (t (every-sixth (cdr xs) (fx- k 1)))))
-
 ;; Retain the section names whose rows were not all excluded.
 (def- without ((xs (list str)) (drop (list str))) -> (list str)
   (cond ((null xs) nil)
         ((member (car xs) drop) (without (cdr xs) drop))
         (t (cons (car xs) (without (cdr xs) drop)))))
 
-;; Each shard keeps its original order, with both excluded suites' sections assigned to the dedicated targets.
-(def- check-shards ((k i64) (all (list str)) (drop (list str)) (fails i64)) -> i64 (!io !exec)
-  (if (fx= k 6)
+;; The entries of xs that are in ys, in the order of xs.
+(def- common ((xs (list str)) (ys (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((member (car xs) ys) (cons (car xs) (common (cdr xs) ys)))
+        (t (common (cdr xs) ys))))
+
+;; The sections of the shards k to n-1 of args, one list for each shard. A shard that fails has the one section "failed".
+(def- shards ((args (list str)) (k i64) (n i64)) -> (list (list str)) !exec
+  (if (fx= k n) nil
+    (let ((one (plan (append (list "--shard" (str k) (str n)) args))))
+      (cons (if (fx= (at one 0) 0) (sections one) (list "failed")) (shards args (fx+ k 1) n)))))
+
+;; Rows of the section table, each as its names with a bar between them; `only:` marks a row that is not part of `all`. Rows
+;; that share their names have a file of theirs after an @, so that one can't stand in for the other. The runner must
+;; build at least these. A new row passes without an entry, but only an entry guards it. When a row goes away or gets
+;; another name on purpose, its entry has to change.
+(def- known-rows () -> (list str)
+  (s/split-char
+    (string-join '(
+       "eccqr pkg fs pure os fastpaths lsp mcp prop regex deflate|deflate_a deflate|deflate_b only:gzip_checked crypto|crypto_core"
+       "crypto|crypto_pqc crypto|crypto_guard_o1 crypto|crypto_guard_o1gc wasm wasm_checked archive sql webauth toml graph graph_comm diff"
+       "datetime markdown semver semver_checked http1 base64 csv template glob cbor xml cidr jsonpath yaml uri msgpack protobuf dns"
+       "graphql asn1 quic sketch mime zstd|zstd_a zstd|zstd_b only:zstd_checked lz4 only:lz4_checked bzip2xz only:bzip2_checked"
+       "only:xz_checked cron ml unicode thrift snappy only:snappy_checked parquet dw|dw_core|dw_core_a@dw_zone_prune_boundary_test.aln dw|dw_hot|dw_hot_a"
+       "dw|dw_hot|dw_hot_b dw|dw_suite dw|dw_core|dw_core_a@dw_q4_lut_stress_test.aln dw|dw_core|dw_core_b dw|dw_regress"
+       "dw|dw_lake|dw_lake_a dw|dw_lake|dw_lake_b"
+       "dw|dw_gpu|dw_gpu_a dw|dw_gpu|dw_gpu_b dw|dw_codec png only:png_checked jpeg jpeg|jpeg_checked image sqlite only:sqlite_checked"
+       "sexp_checked css_color_checked git flatbuffers arrow pdf fft linalg autodiff ann stats textidx trees binfmt stack_depth bpe audio"
+       "only:wav_checked only:flac_checked tsdb search xlsx raster only:ttf_checked x509 gif only:gif_checked only:webp_checked|webp"
+       "automata raft cryptoproto ropecrdt tls13 http2 jwt link_header_checked url_checked range_header_checked sip_uri_checked"
+       "data_uri_checked ssh_checked elf_checked elf_checked_edges pe_checked macho_checked ogg_checked mp4_checked pcap_checked"
+       "net_pkt_checked pgwire_checked rtp_rtcp_checked brotli|brotli_checked tiff_checked mqtt_checked parquet_checked resp_checked"
+       "mysql_checked ebml_checked pdf_checked arrow_ipc_checked yaml_checked toml_checked csv_checked xml_checked flatbuffers_checked"
+       "graphql_checked json_checked ini_checked baggage_checked sri_checked host_header_checked basic_auth_checked duration_checked"
+       "dns_name_checked retry_after_checked hsts_checked x_forwarded_for_checked x509_dn_checked via_header_checked semver_range_checked"
+       "content_range_checked iban_checked cookie_checked content_disp_checked http_date_checked traceparent_checked etag_checked"
+       "punycode_checked bencode_checked dotenv_checked base58_checked logfmt_checked spdx_checked netstring_checked urn_checked"
+       "email_checked accept_lang_checked hex_checked mime_checked ulid_checked glob_checked uuid_checked cidr_checked utf8_checked"
+       "json_pointer_checked base64_checked peg scicomp vision pathfind cas dsp html5 jsonschema datalog vector audio_rt cose_checked"
+       "multipart_checked tar_checked zip_checked bmp_checked media|media_suites_a media|media_wasm_a media|media_suites_b"
+       "media|media_wasm_b media|media_sdk os_svc os_ui diag_json proc_group image_qa rfc3339_checked"
+       "permissions_policy_checked sdp_checked bech32_checked") " ") " "))
+
+;; True when a row of built, printed as its names, a tab and its contents, has the names and the file of a known entry.
+(def- built-p ((want (list str)) (built (list str))) -> bool
+  (cond ((null built) nil)
+        ((and (s/starts-with (car built) (cat (car want) "\t")) (or (null (cdr want)) (s/contains (car built) (cadr want)))) t)
+        (t (built-p want (cdr built)))))
+
+;; The first known row that built lacks, or "".
+(def- lost-row ((known (list str)) (built (list str))) -> str
+  (cond ((null known) "")
+        ((built-p (s/split-char (car known) "@") built) (lost-row (cdr known) built))
+        (t (car known))))
+
+;; The first of the sorted rows xs that is there twice, or "".
+(def- twin-row ((xs (list str))) -> str
+  (cond ((or (null xs) (null (cdr xs))) "")
+        ((equal (car xs) (cadr xs)) (car xs))
+        (t (twin-row (cdr xs)))))
+
+;; The names of each row in xs that `all` runs.
+(def- all-rows ((xs (list str))) -> (list (list str))
+  (cond ((null xs) nil)
+        ((s/starts-with (car xs) "only:") (all-rows (cdr xs)))
+        (t (cons (s/split-char (car (s/split-char (car xs) "\t")) "|") (all-rows (cdr xs))))))
+
+;; The first row that not exactly one of the listed sections runs, or "".
+(def- row-problem ((rows (list (list str))) (listed (list str))) -> str
+  (cond ((null rows) "")
+        ((fx= (len (common (car rows) listed)) 1) (row-problem (cdr rows) listed))
+        (t (string-join (car rows) "|"))))
+
+;; The table of the measured times in the source forms: (name . seconds) for each entry.
+(def- times-in (x) -> (list (pair str i64))
+  (cond ((not (pairp x)) nil)
+        ((and (eq (car x) 'def-) (pairp (cdr x)) (eq (cadr x) 'suite-seconds)) (cadr (nth 5 x)))
+        (t (let ((a (times-in (car x)))) (if (null a) (times-in (cdr x)) a)))))
+
+;; The seconds of the sections xs that have a time.
+(def- load-of ((xs (list str)) (times (list (pair str i64)))) -> i64
+  (cond ((null times) 0)
+        ((member (car (car times)) xs) (fx+ (cdr (car times)) (load-of xs (cdr times))))
+        (t (load-of xs (cdr times)))))
+(def- loads ((parts (list (list str))) (times (list (pair str i64)))) -> (list i64)
+  (if (null parts) nil (cons (load-of (car parts) times) (loads (cdr parts) times))))
+(def- most ((xs (list i64)) (m i64)) -> i64 (if (null xs) m (most (cdr xs) (if (fx> (car xs) m) (car xs) m))))
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; The longest of six shards has at most max percent of the average measured time. The packing leaves under 2 percent now.
+(def- check-balance ((label str) (args (list str)) (times (list (pair str i64))) (max i64)) -> i64 (!io !exec)
+  (let* ((ls (loads (shards args 0 6) times)) (ok (and (fx> (total ls) 0) (fx<= (fx* (most ls 0) 600) (fx* (total ls) max)))))
+    (check ok (cat label ": the longest of six shards has at most " (str max) " percent of the average time") (vec 0 (str ls) ""))))
+(def- joined ((xs (list (list str)))) -> (list str) (if (null xs) nil (append (car xs) (joined (cdr xs)))))
+
+;; Each shard of six keeps its sections, whatever else is selected: without audio_rt and dw, which have targets of their own
+;; in CI, and in a selection of a few suites with and without a time in the table.
+(def- check-shards ((k i64) (parts (list (list str))) (drop (list str)) (few (list str)) (fails i64)) -> i64 (!io !exec)
+  (if (null parts)
     fails
     (let* ((result (plan (list "--shard" (str k) "6" "--exclude" "audio_rt" "--exclude" "dw")))
-           (expected (without (every-sixth all k) drop))
-           (f (check (and (fx= (at result 0) 0) (equal (sections result) expected))
-                     (cat "shard " (str k) "/6 preserves assignment after audio_rt and dw exclusions") result)))
-      (check-shards (fx+ k 1) all drop (fx+ fails f)))))
+           (f (check (and (fx= (at result 0) 0) (equal (sections result) (without (car parts) drop)))
+                     (cat "shard " (str k) "/6 preserves assignment after audio_rt and dw exclusions") result))
+           (want (common few (car parts))) (small (plan (append (list "--shard" (str k) "6") few)))
+           (g (check (if (null want) (fx= (at small 0) 2) (and (fx= (at small 0) 0) (equal (sections small) want)))
+                     (cat "shard " (str k) "/6 has the same suites in a small selection") small)))
+      (check-shards (fx+ k 1) (cdr parts) drop few (fx+ fails (fx+ f g))))))
+
+;; Each row is (sections-to-start left-out arguments...): run in parallel and serially, the workers start exactly these
+;; sections, and each is told to leave out left-out ("" for nothing).
+(def- check-runs ((dir str) (copy str) (rows (list (list str))) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null rows)
+    fails
+    (let* ((row (car rows)) (want (s/sort-strings (s/split-char (car row) " "))) (out (cadr row)) (args (cddr row))
+           (r8 (started dir copy args)) (l8 (sections (vec 0 (read-file (sh/path-join dir "left-out")) "")))
+           (r1 (started dir copy (append (list "--jobs" "1") args))) (l1 (sections (vec 0 (read-file (sh/path-join dir "left-out")) "")))
+           (told (lambda ((seen (list str)) (n i64)) -> bool (if (equal out "") (equal (string-join seen "") "") (and (fx= (len seen) n) (equal (s/uniq-sorted seen) (list out))))))
+           (label (string-join args " ")))
+      (check-runs dir copy (cdr rows)
+        (fx+ fails
+          (fx+ (check (and (fx= (at r8 0) 0) (equal (s/sort-strings (sections r8)) want) (told l8 (len want))) (cat "parallel run of " label) r8)
+               (check (and (fx= (at r1 0) 0) (equal (s/sort-strings (sections r1)) want) (told l1 1)) (cat "serial run of " label) r1)))))))
 
 ;; Check exact output and diagnostics for aliases, empty and invalid selections, and repeat exclusions.
 (def- check-cases ((cases (list (list str))) (rc i64) (fails i64)) -> i64 (!io !exec)
@@ -52,27 +159,118 @@
            (f (check (and (fx= (at result 0) rc) match) (car row) result)))
       (check-cases (cdr cases) rc (fx+ fails f)))))
 
-;; Check selection without executing any of the library suites.
-(def xa-cli-main () -> i64 (!io !exec)
+;; Replaces the only occurrence of from in src, or raises: a stub that misses must not pass as a case.
+(def- swap ((src str) (from str) (to str)) -> str
+  (let ((i (s/index-of src from)))
+    (if (or (fx< i 0) (fx>= (s/index-of (sub src (fx+ i 1) (len src)) from) 0))
+      (error (cat "pkg_test_selection_test: not exactly one occurrence of " from))
+      (cat (sub src 0 i) to (sub src (fx+ i (len from)) (len src))))))
+
+;; A copy of the runner in dir whose workers are a small script: it writes the suites it was started for to the file log and
+;; reports one passed check. It writes the names it was told to leave out to the file left-out. So a run of everything shows in a moment which suites it starts, and how often. Timing files
+;; are left out, because no worker queues them. With --list-sections it prints the rows of its table instead, names and contents,
+;; from the table that the runner builds and runs, so a row that is only in the source doesn't count.
+(def- stub-runner ((dir str)) -> str (!fs !fs-ro !exec)
+  (let* ((worker (sh/path-join dir "worker")) (copy (sh/path-join dir "runner.aln"))
+         (src (swap (swap (swap (read-file "tests/run_pkg_test.aln") "(build-par-jobs (car (sys-argv)) env" (cat "(build-par-jobs \"" worker "\" env"))
+                          "(cons (car (sys-argv)) inner-args)" (cat "(cons \"" worker "\" inner-args)"))
+                    "(missing (alone-missing (alone-files) sections fast queue 0))" "(missing 0)"))
+         (src (swap (swap src "(listing (progn (print (string-join secs \"\\n\")) 0))" "(listing (progn (print-rows (section-table)) 0))")
+                    "(def- run-selected (" "(def- print-rows (rows) !io (if (null rows) nil (progn (print (cat (if (at (car rows) 1) \"\" \"only:\") (string-join (at (car rows) 0) \"|\") \"\\t\" (format-sexp (car rows)))) (print-rows (cdr rows)))))\n(def- run-selected (")))
+    (if (and (write-file worker (cat "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    --watch-section) shift 5 ;;\n    --inner-chunk) shift 2 ;;\n    --exclude) echo \"$2\" >> " dir "/left-out; shift 2 ;;\n"
+                                    "    --inner) shift ;;\n    *) echo \"$1\" >> " dir "/log; shift ;;\n  esac\ndone\n"
+                                    "echo '=== Test Summary: 1 passed, 0 failed ==='\n"))
+             (sh/chmod "0755" worker) (write-file copy src))
+      copy
+      (error "pkg_test_selection_test: cannot write the stub"))))
+
+;; The suites that the copy starts with args, one entry for each start, and what it printed.
+(def- started ((dir str) (copy str) (args (list str))) -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (let* ((log (sh/path-join dir "log")) (_ (write-file log "")) (_ (write-file (sh/path-join dir "left-out") ""))
+         (r (sh/exec-timeout 120 nil (append (list "build/alien-run" "--lib-dir" "lib" copy "--jobs" "8") args) "")))
+    (vec (at r 0) (read-file log) (cat (at r 1) (at r 2)))))
+
+;; The shards k to n-1 of a run with the options opts: each starts exactly the sections that --list-sections names for it, and
+;; reports as many when it has a worker for each. Returns their starts in one list, or nil after a failure.
+(def- shard-starts ((dir str) (copy str) (opts (list str)) (k i64) (n i64) (acc (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (if (fx= k n)
+    acc
+    (let* ((args (append (list "--shard" (str k) (str n)) (append opts (list "all")))) (listed (sections (plan args)))
+           (r (started dir copy args)) (got (sections r)) (label (cat (string-join opts " ") " shard " (str k) "/" (str n))))
+      (if (and (fx= (at r 0) 0) (equal (s/sort-strings got) (s/sort-strings listed))
+               (or (member "1" opts) (s/contains (at r 2) (cat "Parallel Summary: " (str (len listed)) " passed, 0 failed"))))
+        (shard-starts dir copy opts (fx+ k 1) n (append got acc))
+        (progn (check nil (cat label " starts other suites than it lists") r) nil)))))
+
+;; One check for each row (options, number of shards, sections left out): all shards together start every other section once.
+(def- check-starts ((dir str) (copy str) (all (list str)) (rows (list (tuple (list str) i64 (list str)))) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null rows)
+    fails
+    (let* ((row (car rows)) (got (shard-starts dir copy (at row 0) 0 (at row 1) nil))
+           (ok (equal (s/sort-strings got) (s/sort-strings (without all (at row 2))))))
+      (check-starts dir copy all (cdr rows)
+        (fx+ fails (check ok (cat "the workers of " (str (at row 1)) " shard(s) with " (string-join (at row 0) " ") " start every section exactly once")
+                          (vec 0 (string-join got " ") "")))))))
+
+;; Check selection and starts without executing any of the library suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((all (plan (list "all")))
          (dw (plan (list "dw")))
          (names (sections all))
          (drop (cons "audio_rt" (sections dw)))
+         (src (parse-lisp (read-file "tests/run_pkg_test.aln")))
+         (times (times-in src))
+         (ci (list "--exclude" "audio_rt" "--exclude" "dw"))
+         (fr (fx+ (check-balance "without audio_rt and dw" (append ci (list "all")) times 102) (check-balance "with them" (list "all") times 104)))
+         (fx (check (equal (sections (plan (list "--exclude" "audio_rt" "all"))) (without names (list "audio_rt"))) "an exclusion of audio_rt alone keeps the dw sections" all))
          (f0 (check (and (fx= (at all 0) 0) (fx= (len (s/uniq-sorted (s/sort-strings names))) (len names))
                          (equal (at all 1) (cat (string-join names "\n") "\n")))
                     "all lists each expanded section exactly once" all))
          (f1 (check (and (fx= (at dw 0) 0) (fx= (len (sections dw)) 11)
                          (fx= (len (without names drop)) (fx- (len names) 12)))
                     "eleven DW sections and audio_rt are in all" dw))
-         (f2 (check-shards 0 names drop (fx+ f0 f1)))
+         (f1b (sh/with-temp-dir "pkg_selection"
+                (lambda ((dir str)) -> i64
+                  (let* ((copy (stub-runner dir)) (table (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" copy "--list-sections" "all") ""))
+                         (built (sections table)) (rows (all-rows built)) (odd (row-problem rows names)) (lost (lost-row (known-rows) built)) (twin (twin-row (s/sort-strings built)))
+                         (ft (fx+ (check (and (fx= (at table 0) 0) (equal lost "")) (cat "the runner builds every known row of its " (str (len built)) " rows") (vec (at table 0) lost (at table 2)))
+                           (fx+ (check (equal twin "") "no row is built twice" (vec 0 twin ""))
+                                  (check (and (pairp rows) (equal odd "")) (cat "each of the " (str (len rows)) " rows of `all` is run by exactly one of its " (str (len names)) " sections") (vec 0 odd ""))))))
+                    (check-starts dir copy names
+                      (list (vec (list "--full") 1 nil) (vec (list "--fast") 1 nil) (vec (cons "--full" ci) 6 drop) (vec (cons "--fast" ci) 6 drop)
+                            (vec (list "--full") 9 nil) (vec (list "--fast") 64 nil) (vec (list "--jobs" "1") 2 nil))
+                      (check-runs dir copy
+                        '(("semver" "" "semver" "semver") ("zstd_a zstd_b" "" "zstd" "zstd_a") ("zstd_a zstd_b" "" "zstd_a" "zstd")
+                          ("zstd_b" "zstd_a" "--exclude" "zstd_a" "zstd") ("jpeg semver" "jpeg_checked" "--exclude" "jpeg_checked" "jpeg" "semver")
+                          ("crypto_core crypto_guard_o1 crypto_guard_o1gc crypto_pqc semver" "" "crypto_core" "crypto" "semver")
+                          ("html5" "zstd_a" "--shard" "0" "2" "--exclude" "zstd_a" "zstd" "base64" "html5")
+                          ("semver" "" "--shard" "0" "3" "semver" "semver" "base64"))
+                        ft))))))
+         (f2 (check-shards 0 (shards (list "all") 0 6) drop (list "semver" "html5" "base64" "os" "yaml_checked" "zstd_a")
+                           (fx+ (fx+ fr fx) (fx+ f1b (fx+ f0 f1)))))
          (f3 (check-cases
                '(("serial selectors stay in order" "semver\nbase64\n" "semver" "base64")
                  ("brotli removes the brotli_checked row" "semver\n" "--exclude" "brotli" "brotli_checked" "semver")
                  ("jpeg keeps its unexcluded row" "jpeg\n" "--jobs" "4" "--exclude" "jpeg_checked" "jpeg")
                  ("media removes the five umbrella sections" "semver\n" "--exclude" "media" "media" "semver")
+                 ("a section named twice runs once" "semver\n" "semver" "semver")
+                 ("a suite and its part run each part once" "zstd_a\nzstd_b\n" "zstd" "zstd_a")
+                 ("a part and its suite run each part once" "zstd_b\nzstd_a\n" "zstd_b" "zstd")
+                 ("one part of a suite can be excluded" "zstd_b\n" "--exclude" "zstd_a" "zstd")
+                 ("a section after crypto stays" "crypto_core\ncrypto_pqc\ncrypto_guard_o1\ncrypto_guard_o1gc\nsemver\n" "crypto" "semver")
+                 ("a part before crypto runs once" "crypto_pqc\ncrypto_core\ncrypto_guard_o1\ncrypto_guard_o1gc\n" "crypto_pqc" "crypto")
                  ("an exclusion on another shard leaves this shard intact" "base64\n"
-                  "--shard" "1" "2" "--exclude" "semver" "semver" "base64"))
+                  "--shard" "1" "2" "--exclude" "semver" "semver" "base64")
+                 ("an excluded part stays out of a shard" "html5\n" "--shard" "0" "2" "--exclude" "zstd_a" "zstd" "base64" "html5")
+                 ("a section named twice runs once in its shard" "semver\n" "--shard" "0" "3" "semver" "semver" "base64"))
                0 f2))
+         (tail (list "semver" "webp"))
+         (f4 (fx+ (check (equal (sections (plan (cons "all" tail))) (append names (list "webp"))) "a section after all stays" all)
+             (fx+ (check (equal (sections (plan (cons "dw" tail))) (append (sections dw) tail)) "sections after dw stay" dw)
+             (fx+ (check (equal (s/sort-strings (sections (plan (list "dw_hot_a" "dw")))) (s/sort-strings (sections dw))) "a part before dw runs once" dw)
+             (fx+ (check (equal (s/sort-strings (sections (plan (list "media_sdk" "media")))) (s/sort-strings (sections (plan (list "media"))))) "a part before media runs once" dw)
+                  (check (equal (s/sort-strings (joined (shards (list "zstd" "zstd_a" "zstd_b" "dw" "dw_hot_a") 0 3))) (s/sort-strings (append (list "zstd_a" "zstd_b") (sections dw))))
+                         "three shards of suites and their parts run each part once" dw))))))
          (fails (check-cases
                   '(("missing exclusion" "missing section argument" "--exclude")
                     ("unknown exclusion" "doesn't exist" "--exclude" "nosuch_section" "semver")
@@ -87,5 +285,5 @@
                     ("all is a valid selector that empties the selection" "removed every selected section" "--exclude" "all" "all")
                     ("exclude the last section" "removed every selected section" "--exclude" "semver" "semver")
                     ("empty shard" "selected 0 sections" "--shard" "1" "2" "semver"))
-                  2 f3)))
+                  2 (fx+ f3 f4))))
     (if (fx= fails 0) (progn (print "PKG_TEST_SELECTION_OK") 0) 1)))

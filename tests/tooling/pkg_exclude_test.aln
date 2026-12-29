@@ -37,6 +37,12 @@
          (or (s/parse-uint (sub line (len prefix) (fx- (len line) (len suffix)))) 0))
         (else 0)))))
 
+;; The shard k of n that runs section x of the selection sel, as the runner lists it, or n when none does.
+(def- shard-with ((x str) (sel (list str)) (k i64) (n i64)) -> i64 (!fs-ro !exec)
+  (cond ((fx= k n) n)
+        ((member x (s/split-lines (cdr (runner (append (list "--list-sections" "--shard" (str k) (str n)) sel))))) k)
+        (t (shard-with x sel (fx+ k 1) n))))
+
 ;; Alias, umbrella, sharding and error cases, each against the real section table.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let* ((sel (list "brotli_checked" "diag_json" "image_qa"))
@@ -44,8 +50,8 @@
          (j2 (runner (append (list "--jobs" "2" "--exclude" "brotli") sel)))
          (all (runner (list "--exclude" "all" "all" "brotli")))
          (media (runner (list "--exclude" "media" "media" "diag_json")))
-         (shard (runner (list "--jobs" "2" "--shard" "1" "4" "--exclude" "audio_rt"
-                              "audio_rt" "diag_json" "proc_group" "image_qa")))
+         (some (list "audio_rt" "diag_json" "proc_group" "image_qa"))
+         (shard (runner (append (list "--jobs" "2" "--shard" (str (shard-with "diag_json" some 0 4)) "4" "--exclude" "audio_rt") some)))
          (bad (runner (list "--exclude" "nosuch_section" "diag_json")))
          (jpg1 (runner (list "--jobs" "1" "--exclude" "jpeg_checked" "jpeg")))
          (jpeg-passed (jpeg-pass-count (reverse (s/split-lines (cdr jpg1)))))
