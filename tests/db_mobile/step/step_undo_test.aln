@@ -1,6 +1,7 @@
 ;;; A step whose result does not fit in a response changes nothing: the host gets a protocol error and never sees the
 ;;; frame, id or change that the new state would count on. Every operation that can have such a result, in every profile,
-;;; and that the next normal step works.
+;;; and that the next normal step works. Shared step-state guards that no importing pure
+;;; suite noticed when they changed are pinned beside that rule as well.
 ;;; Pure (--caps none --strict-types). Prints 0 when every check passes.
 
 (import result :as res)
@@ -176,6 +177,37 @@
 ;; Table ids lo to hi.
 (def- val-tids ((lo i64) (hi i64) (acc (list i64))) -> (list i64) (if (fx> lo hi) acc (val-tids (fx+ lo 1) hi (cons lo acc))))
 
+
+;; A core state holding search structures 1 through n.
+(def- mut-structs ((st (ss/CoreState i64 i64)) (i i64) (n i64)) -> (ss/CoreState i64 i64)
+  (if (fx> i n) st
+    (match (ss/core-state-register-struct st (sg/make-structentry i 1 (sg/STRUCT-KIND-SEARCH) t))
+      ((res/Ok st1) (mut-structs st1 (fx+ i 1) n))
+      ((res/Err _) (error "FAIL: register struct")))))
+
+;; The decode-budget floor, the structure cap, and dropping by exact kind.
+(def- step-state-cases () -> bool
+  (let* ((s64 (mut-structs (ss/core-state-new (sc/PROFILE-CORE) 64 0 0) 1 64))
+         (search64 (sg/make-structentry 64 2 (sg/STRUCT-KIND-SEARCH) t)))
+    (and (chk "a decode budget of exactly one value charge stays as given"
+              (and (fx= (ss/corestate-decode-budget s64) 64)
+                   (fx= (ss/corestate-decode-budget (ss/core-state-new (sc/PROFILE-CORE) 63 0 0))
+                        (pr/ADMP-MAX-HEAP-BYTES))))
+         (chk "the 65th structure is refused, but one already held still updates"
+              (and (match (ss/core-state-register-struct s64
+                             (sg/make-structentry 65 1 (sg/STRUCT-KIND-SEARCH) t))
+                     ((res/Ok _) nil) ((res/Err e) (fx= e 901)))
+                   (match (ss/core-state-register-struct s64 search64)
+                     ((res/Ok st1)
+                      (and (fx= (len (ss/corestate-active-structs st1)) 64)
+                           (fx= (sg/structentry-def-version
+                                  (car (ss/corestate-active-structs st1))) 2)))
+                     ((res/Err _) nil))))
+         (chk "dropping a vector id leaves the search structure with that id alone"
+              (and (eq (ss/core-state-drop-struct s64 (sg/STRUCT-KIND-VECTOR) 64) s64)
+                   (fx= (len (ss/corestate-active-structs
+                               (ss/core-state-drop-struct s64 (sg/STRUCT-KIND-SEARCH) 64))) 63))))))
+
 ;; Decode a wire request for decoded entry points, and build raw/decoded profiles.
 (def- request-msg ((raw str)) -> pr/Msg
   (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok msg) msg) ((res/Err _) (error "request decode"))))
@@ -191,7 +223,7 @@
 (def- p-full ((d bool)) -> (Prof full/FullState) (mk-prof "full" d (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES)) full/full-step-raw full/full-step-msg full/fullstepout-state full/fullstepout-resp))
 
 (def main () -> i64
-  (if (and (rule-cases) (read-cases (p-core))
+  (if (and (rule-cases) (step-state-cases) (read-cases (p-core))
            (read-cases (p-local nil)) (read-cases (p-search nil)) (read-cases (p-full nil))
            (read-cases (p-local t)) (read-cases (p-search t)) (read-cases (p-full t))
            (sync-cases (p-core)))
