@@ -1,8 +1,9 @@
 ;;; Differential host driver for the media gate, with a sequential Alien model of its public contract.
-;;; The model shares only the permit reader and deterministic callbacks with the C/Alien-S implementation.
+;;; The model shares only the deterministic callbacks with the C/Alien-S implementation.
 
 (import bridges.core_guard_words :only (arm-guards guards-watch?))
 (import studio.os_media_gate_parity_fixture :only (World-base check guards new-world))
+(import studio.os_media_gate_parity_api :only (api-cases))
 (import studio.os_media_gate_parity_execution :only (make-scenario explicit-cases frame-cases fuzz null-cases time-cases))
 
 ;; Declare the C ABI once at the entry, where the model and driver modules share it.
@@ -16,6 +17,9 @@
 (extern-c permit-valid "adsp_os_media_permit_read_valid" ((shm c-ptr) (tuple c-ptr) (now u64) (block u64) (snap c-ptr)) -> i32)
 (extern-c ring-init "adsp_os_media_ring_init" ((ring c-ptr) (shm c-ptr)) -> i32)
 (extern-c produce "adsp_os_media_ring_produce_ex" ((ring c-ptr) (tuple c-ptr) (src c-ptr) (n u32) (now u64) (blk u64) (hook c-ptr) (ctx c-ptr)) -> i32)
+(extern-c produce-plain "adsp_os_media_ring_produce" ((ring c-ptr) (tuple c-ptr) (src c-ptr) (n u32) (now u64) (blk u64)) -> i32)
+(extern-c occupancy "adsp_os_media_ring_occupancy" ((ring c-ptr)) -> u64)
+(extern-c dropped "adsp_os_media_ring_dropped" ((ring c-ptr)) -> u64)
 (extern-c consume "adsp_os_media_ring_consume" ((ring c-ptr) (tuple c-ptr) (now u64) (blk u64) (out c-ptr) (n c-ptr) (valid c-ptr)) -> i32)
 (extern-c process "adsp_os_media_consume_and_process" ((ring c-ptr) (tuple c-ptr) (now u64) (blk u64) (far c-ptr) (cap u32)
   (spk c-ptr) (snd c-ptr) (n c-ptr) (kern c-ptr) (slab c-ptr) (hook c-ptr) (ctx c-ptr)) -> i32)
@@ -27,9 +31,10 @@
     (arm-guards (World-base a) (guards)) (arm-guards (World-base b) (guards))
     (check (and (guards-watch? (World-base a) (guards)) (guards-watch? (World-base b) (guards))) "guard self-test" 0)
     (ffi-write-u64 counter 8 81985529216486895)
+    (print (cat "GATE_API_OK checks=" (str (api-cases a b))))
     (explicit-cases sc) (null-cases sc 1 0) (frame-cases sc 0 0) (time-cases sc 0 0) (fuzz sc 0)
     (let ((n (ffi-read-u32 counter 0)))
-      (check (= n 8768) "fixture case count" n)
+      (check (= n 8778) "fixture case count" n)
       (release counter) (release (World-base a)) (release (World-base b))
       (print (cat "GATE_PARITY_OK cases=" (str n)))
       0)))

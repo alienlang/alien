@@ -1,11 +1,11 @@
-;;; Differential parity and mutation suite for the Typed Alien-S media gate steps.
-;;; Cross-pillar tests still own concurrency, symbol and disassembly coverage.
+;;; Differential parity, ABI, visibility and mutation suite for the Typed Alien-S media gate and its C callback file.
+;;; Cross-pillar tests still own concurrency.
 
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (repo-root compile-driver-object host-alien-target find-tool))
 (import bridges.c_header_layout :as abi)
-(import bridges.leaf_suite_helpers :only (each cmd-must alien-s-cmd c-cmd plant! kill-count need!))
+(import bridges.leaf_suite_helpers :only (each map-l cmd-must alien-s-cmd c-cmd minos plant! kill-count need!))
 
 ;; Stop the suite with a useful message when a check fails.
 (def- need ((ok bool) (msg str)) -> i64 (need! ok (cat "os_media_gate_leaf_s_test: " msg)))
@@ -14,26 +14,56 @@
 (def- must ((label str) (cmd (list str))) -> str !exec
   (cmd-must (cat "os_media_gate_leaf_s_test: " label " failed:\n") cmd))
 
-;; The seven leaves a gate step may call, which is the whole --verify-ir trust boundary.
-(def- allow-list () -> str
-  (cat "adsp_s_omg_prod_begin:3:gpr,adsp_s_omg_prod_copy:4:gpr,adsp_s_omg_prod_commit:6:gpr,"
-       "adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,adsp_s_omg_u32_op:4:gpr,"
-       "adsp_os_media_permit_read_valid:5:gpr"))
+;; Compile the leaf source for one target with the strict unprivileged verifier.
+(def- compile-leaf ((root str) (tgt str) (src str) (obj str) (tail (list str))) -> str !exec
+  (must (cat "compile " src " for " tgt)
+        (alien-s-cmd root (append (list "-O2" "--verify-ir" "--hidden" "--allow-fp-simd") (minos tgt)) tgt src obj tail)))
 
-;; Compile one leaf module with the strict unprivileged verifier.
-(def- compile-leaf ((root str) (tgt str) (src str) (obj str) (extra (list str))) -> str !exec
-  (must (cat "compile " src " for " tgt) (alien-s-cmd root (append (list "-O2" "--verify-ir") extra) tgt src obj nil)))
+;; The production leaf source and C callback file.
+(def- leaf-src ((root str)) -> str (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.als"))
+(def- shell-src ((root str)) -> str (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c"))
 
-;; Compile the state, block, and gate modules for one target and return the gate object path.
-(def- compile-target ((root str) (tmp str) (tgt str) (tag str)) -> str !exec
-  (let ((src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln")) (leaf-o (cat tmp "/gate_leaf_" tag ".o")))
-    (compile-leaf root tgt src (cat tmp "/state_" tag ".o") (list "--quoted-def" "media-state" "--emit-leaf-sigs"))
-    (compile-leaf root tgt src (cat tmp "/gate_s_" tag ".o")
-                  (list "--quoted-def" "media-blocks" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs"))
-    (compile-leaf root tgt src leaf-o
-                  (list "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)
-                        "--emit-header" (cat tmp "/adsp_os_media_gate_leaf_s.h")))
-    leaf-o))
+;; Compile and verify every target, each as one object. All of them emit the same C header.
+(def- compile-targets ((root str) (tmp str)) -> bool !exec
+  (each (lambda ((tgt str)) -> bool
+          (compile-leaf root tgt (leaf-src root) (cat tmp "/leaf_" tgt ".o")
+                        (list "--emit-header" (cat tmp "/adsp_os_media_gate_leaf_s.h")))
+          t)
+        (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios")))
+
+;; The public API that the leaf object exports. adsp_os_media_gate.c defines the other two functions.
+(def- public-syms () -> (list str)
+  (list "adsp_os_media_permit_init" "adsp_os_media_permit_publish" "adsp_os_media_permit_read_snapshot"
+        "adsp_os_media_permit_read_valid" "adsp_os_media_ring_consume" "adsp_os_media_ring_dropped"
+        "adsp_os_media_ring_init" "adsp_os_media_ring_occupancy" "adsp_os_media_ring_produce"))
+
+;; The steps that only adsp_os_media_gate.c calls.
+(def- step-syms () -> (list str)
+  (list "adsp_s_omg_gate_proc_begin" "adsp_s_omg_gate_proc_finish" "adsp_s_omg_gate_proc_prepare"
+        "adsp_s_omg_gate_prod_post" "adsp_s_omg_gate_prod_pre"))
+
+;; Names of the defined global symbols with visibility vis in readelf rows, sorted by the shell.
+(def- vis-syms ((readelf str) (obj str) (vis str)) -> (list str) !exec
+  (s/split-ws (must "list global symbols"
+    (list "sh" "-c" "\"$1\" -sW \"$2\" | awk -v v=\"$3\" '($5==\"GLOBAL\"||$5==\"WEAK\") && $6==v && $7!=\"UND\" {print $8}' | LC_ALL=C sort"
+          "_" readelf obj vis))))
+
+;; True when an object exports exactly the public API and hides exactly the steps.
+(def- visibility-ok ((readelf str) (obj str)) -> bool !exec
+  (and (equal (vis-syms readelf obj "DEFAULT") (public-syms)) (equal (vis-syms readelf obj "HIDDEN") (step-syms))
+       (null (vis-syms readelf obj "PROTECTED"))))
+
+;; Barriers and ordered accesses in each AArch64 function, in address order. Relaxed accesses don't show.
+(def- order-rows ((objdump str) (obj str)) -> str !exec
+  (must "list ordered instructions"
+    (list "sh" "-c" "\"$1\" -d --no-show-raw-insn \"$2\" | awk '/^[0-9a-f]+ </{f=$2; sub(/^</,\"\",f); sub(/>:$/,\"\",f)} $2==\"ldar\"||$2==\"stlr\"{o[f]=o[f] \" \" $2} $2==\"dmb\"{o[f]=o[f] \" \" $3} END{for(k in o) print k o[k]}' | LC_ALL=C sort"
+          "_" objdump obj)))
+
+;; The memory orders of the seqlock and the ring. A weaker or a dropped one changes a row.
+(def- expected-orders () -> str
+  (cat "adsp_os_media_permit_init osh\nadsp_os_media_permit_publish osh stlr\nadsp_os_media_ring_dropped ldar\n"
+       "adsp_os_media_ring_init osh\nadsp_os_media_ring_occupancy ldar ldar\ncommit-slot stlr\n"
+       "consume-core ldar stlr\npermit-read ldar oshld\nproduce-begin ldar stlr\n"))
 
 ;; Check fixed-size records and the exact offsets and C types of fields used by the driver.
 (def- record-pins ((obj any) (name str) (bytes i64) (fields (list any))) -> bool
@@ -91,53 +121,232 @@
         ("consume_and_process" . "int (struct adsp_os_media_ring *, const struct adsp_permit_tuple *, unsigned long, unsigned long, const float *, unsigned int, float *, float *, unsigned int *, int (*)(void *, const float *const *, float *const *, unsigned int), void *, void (*)(void *), void *)")))
     0))
 
-;; Link the Alien driver against one gate object and run it.
-(def- run-harness ((cc str) (tmp str) (leaf-o str) (bin str)) -> (vec any) !exec
-  (must "link Alien driver" (list cc (cat tmp "/driver.o") (cat tmp "/gate.o") leaf-o
-                                (cat tmp "/gate_s_x64.o") (cat tmp "/state_x64.o") "-o" bin))
+;; Link the Alien driver against one leaf object and one C callback object, and run it.
+(def- run-harness ((cc str) (tmp str) (leaf-o str) (gate-o str) (bin str)) -> (vec any) !exec
+  (must "link Alien driver" (list cc (cat tmp "/driver.o") gate-o leaf-o "-o" bin))
   (let ((r (sh/exec-cmd (list bin) ""))) (vec (at r 0) (cat (at r 1) (at r 2)))))
 
-;; Plant one fault for each original decision and a write beyond the caller's output extent.
-(def- mutants () -> (list (vec str))
+;; A fault as its name, the unique text it replaces, and the replacement.
+(type Mutant (tuple str str str))
+
+;; One fault for each decision, copy, scrub and counter of the ring leaves and the callback steps.
+(def- gate-mutants () -> (list Mutant)
   (list
-    (vec "post-copy generation" "(!= (ptr-load-u64 snap (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) gen0)" "(= 1 0)")
-    (vec "slot validity" "(= validity 1)" "(= 1 1)")
+    (vec "zero-frame produce" "(ptr-null? src) (= frames 0)" "(ptr-null? src)")
+    (vec "largest block" "(= frames 0) (> frames (" "(= frames 0) (>= frames (")
+    (vec "detached produce" "(if (= (field-get adsp_os_media_ring permit_shm ring) 0) (return (values -1 0)))\n  (let-mv ((r (ptr u64 mut)) (_n (ptr u64 mut))) (call-leaf as-words (ptr-addr ring) 0)\n    (let* ((h i64 (atomic-load-u64 r (shr (offsetof adsp_os_media_ring head) 3) :relaxed))"
+         "(let-mv ((r (ptr u64 mut)) (_n (ptr u64 mut))) (call-leaf as-words (ptr-addr ring) 0)\n    (let* ((h i64 (atomic-load-u64 r (shr (offsetof adsp_os_media_ring head) 3) :relaxed))")
+    (vec "full ring" "(if (u>= (- h tl)" "(if (u> (- h tl)")
+    (vec "drop count" "(+ d 1)" "(+ d 2)")
+    (vec "denied status" "(return (values 1 0))" "(return (values 2 0))")
+    (vec "denied commit" "(call-leaf commit-slot ring frames now_ms 0 0)\n            (return (values 1 0))" "(return (values 1 0))")
+    (vec "block tail" "(call-leaf clear-pcm pcm i)" "")
+    (vec "stored vector" "(put-v128-f32! pcm (+ i 12) (ptr-load-v128-f32 src (+ i 12)))" "(put-v128-f32! pcm (+ i 12) (ptr-load-v128-f32 src (+ i 8)))")
+    (vec "stored sample" "(put-f32! pcm i (ptr-load-f32 src i))" "(put-f32! pcm i (ptr-load-f32 src 0))")
+    (vec "post-copy generation" "(or (= ok 0) (!= gen gen0))" "(= ok 0)")
+    (vec "post-copy permit" "(or (= ok 0) (!= gen gen0))" "(!= gen gen0)")
+    (vec "post-copy status" "(return 2)" "(return 1)")
+    (vec "denied scrub" "(if (= ok 0) (call-leaf scrub-pcm slots off))" "")
+    (vec "capture time" "capture_ms slots off now_ms" "capture_ms slots off 0")
+    (vec "denied validity" "validity slots off (if (= ok 0) 0 1)" "validity slots off 1")
+    (vec "head step" "(+ h 1) :release" "(+ h 2) :release")
+    (vec "slot index" "(- (call-leaf ring-slots) 1)" "(- (call-leaf ring-slots) 2)")
+    (vec "empty ring" "(if (= tl h) (return (values 4 0)))" "")
+    (vec "slot validity" "(= validity 1)" "(!= validity 0)")
     (vec "zero-frame slot" "(and (> n 0) (= validity 1)" "(and (= validity 1)")
-    (vec "slot generation" "(= (ptr-load-u64 scratch (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) slot_gen)" "(= 1 1)")
-    (vec "frame cap" "(if (> n0 frames_cap) frames_cap n0)" "n0")
-    (vec "validity fill" "1065353216" "0")
+    (vec "consumer permit" "(!= ok 0) (= gen slot_gen)" "(= gen slot_gen)")
+    (vec "slot generation" "(!= ok 0) (= gen slot_gen)" "(!= ok 0)")
+    (vec "loaded vector" "(ptr-put-v128-f32! dst (+ i 8) (load-v128-f32 pcm (+ i 8)))" "(ptr-put-v128-f32! dst (+ i 8) (load-v128-f32 pcm i))")
+    (vec "muted capture" "(call-leaf fill-pcm out_cap n 0)" "(call-leaf fill-pcm out_cap 0 0)")
+    (vec "consumed scrub" "(call-leaf scrub-pcm slots off)\n            (field-put!" "(field-put!")
+    (vec "consumed validity" "(field-put! adsp_os_media_block validity slots off 0)" "")
+    (vec "consumed generation" "(field-put! adsp_os_media_block rev_gen slots off 0)" "")
+    (vec "consumed frames" "(field-put! adsp_os_media_block frames slots off 0)" "")
+    (vec "tail step" "(+ tl 1) :release" "(+ tl 2) :release")
+    (vec "consumed count" "(ptr-put-u32! out_frames 0 n)" "(ptr-put-u32! out_frames 0 0)")
+    (vec "reported validity" "(ptr-put-u32! out_validity 0 (if (= rc 0) 1 0))" "(ptr-put-u32! out_validity 0 1)")
+    (vec "zero capacity" "(= frames_cap 0) (> frames_cap" "(> frames_cap")
+    (vec "largest capacity" "(= frames_cap 0) (> frames_cap" "(= frames_cap 0) (>= frames_cap")
     (vec "slab check" "(and (!= has_process 0) (= has_slab 0))" "(= 1 0)")
-    (vec "kernel error scrub" "(call-leaf fill-f32 out_speaker n 0)" "")
+    (vec "slab without a kernel" "(and (!= has_process 0) (= has_slab 0))" "(= has_slab 0)")
+    (vec "frame cap" "(if (> n0 frames_cap) frames_cap n0)" "n0")
+    (vec "validity fill" "(if (= step 0) 1065353216 0)" "0")
+    (vec "muted kernel validity" "(if (= step 0) 1065353216 0)" "1065353216")
     (vec "muted empty kernel" "(and (!= has_process 0) (> n 0))" "(!= has_process 0)")
-    (vec "fallback send" "(call-leaf adsp_s_omg_u32_op out_send cap_buf n 0)"
-         "(call-leaf adsp_s_omg_u32_op out_send far_end n 0)")
-    (vec "speaker overrun" "(call-leaf fill-f32 out_speaker n 0)"
-         "(call-leaf fill-f32 out_speaker 1025 0)")))
+    (vec "fallback speaker" "(call-leaf copy-pcm out_speaker far_end n)" "")
+    (vec "fallback send" "(call-leaf copy-pcm out_send cap_buf n)" "(call-leaf copy-pcm out_send far_end n)")
+    (vec "copied vector" "(ptr-put-v128-f32! dst (+ i 4) (ptr-load-v128-f32 src (+ i 4)))" "")
+    (vec "fallback status" "(return step))\n\n;; Settle" "(return 0))\n\n;; Settle")
+    (vec "empty ring status" "(return step))\n\n;; Settle" "(return (bit-and step 1)))\n\n;; Settle")
+    (vec "kernel error" "(and (= step 10) (= process_rc 0))" "(= step 10)")
+    (vec "muted kernel success" "(and (= step 10) (= process_rc 0))" "(= process_rc 0)")
+    (vec "kernel error speaker" "(if (= step 10) (call-leaf fill-pcm out_speaker n 0))" "")
+    (vec "muted kernel speaker" "(if (= step 10) (call-leaf fill-pcm out_speaker n 0))" "(call-leaf fill-pcm out_speaker n 0)")
+    (vec "silenced send" "(call-leaf fill-pcm out_send n 0)" "")
+    (vec "settled status" "(return (if (= step 10) -1 1))" "(return 1)")
+    (vec "speaker overrun" "(call-leaf fill-pcm out_speaker n 0)" "(call-leaf fill-pcm out_speaker 1025 0)")))
+
+;; One fault for each field and rule of the permit calls and for each effect of ring setup.
+(def- permit-mutants () -> (list Mutant)
+  (append
+    (map-l (lambda ((f str)) -> Mutant
+             (vec (cat "permit " f) (cat "(!= " f " (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple " f ") 3)))") "(= 1 0)"))
+           (list "boot_id" "sensor" "sess_id" "sess_epoch" "power_epoch" "display_epoch"))
+    (append
+      (map-l (lambda ((f str)) -> Mutant
+               (vec (cat "publish " f) (cat "(field-get adsp_permit_tuple " f " tuple)") "0"))
+             (list "boot_id" "sensor" "sess_id" "sess_epoch" "power_epoch" "display_epoch"))
+      (list
+        (vec "permit valid word" "(!= valid 1)" "(= valid 0)")
+        (vec "permit rail word" "(!= rail 1)" "(= rail 0)")
+        (vec "permit empty block" "(= expires_ms 0) (= block_ms 0)" "(= expires_ms 0)")
+        (vec "permit overflow" "(if (u> block_ms (- -1 now_ms)) (return (values 0 0)))" "")
+        (vec "permit expiry" "(u> (+ now_ms block_ms) expires_ms)" "(= 1 0)")
+        (vec "permit expiry edge" "(u> (+ now_ms block_ms) expires_ms)" "(u>= (+ now_ms block_ms) expires_ms)")
+        (vec "odd sequence" "(if (= (bit-and s1 1) 0)" "(if (= (bit-and s1 1) (bit-and s1 1))")
+        (vec "snapshot sequence" "(shr (offsetof adsp_permit_snapshot seq) 3) s1)" "(shr (offsetof adsp_permit_snapshot seq) 3) 0)")
+        (vec "snapshot generation" "revocation_gen) 3) gen)" "revocation_gen) 3) expires_ms)")
+        (vec "snapshot rail" "rail_ok) 3) rail)" "rail_ok) 3) valid)")
+        (vec "publish sequence" "(+ s 2) :release" "(+ s 4) :release")
+        (vec "publish rail" "rail_ok) 3) rail_ok :relaxed" "rail_ok) 3) valid :relaxed")
+        (vec "init word" "(shr (offsetof adsp_permit_shm display_epoch) 3) 0 :relaxed" "(shr (offsetof adsp_permit_shm display_epoch) 3) 1 :relaxed")
+        (vec "ring permit" "permit_shm ring (ptr-addr permit_shm)" "permit_shm ring 0")
+        (vec "ring slots" "(put-u64! slots i 0)" "")
+        (vec "occupancy cap" "(if (u> occ (call-leaf ring-slots)) (call-leaf ring-slots) occ)" "occ")))))
+
+;; One fault for each thing the C callback file still decides.
+(def- shell-mutants () -> (list Mutant)
+  (list
+    (vec "mid-copy hook" "  if (mid_copy_hook) mid_copy_hook(hook_ctx);\n" "  (void)mid_copy_hook; (void)hook_ctx;\n")
+    (vec "final produce step" "if (step != 0) return step;" "if (step < 0) return step;")
+    (vec "producer generation" "block_ms, gen);" "block_ms, 0);")
+    (vec "post-authorization hook" "if (step == 0 && post_auth_hook) post_auth_hook(hook_ctx);" "(void)post_auth_hook; (void)hook_ctx;")
+    (vec "hook on muted audio" "step == 0 && post_auth_hook" "post_auth_hook")
+    (vec "slab flag" "slab != NULL, cap_buf" "1, cap_buf")
+    (vec "kernel flag" "process_fn != NULL, slab" "1, slab")
+    (vec "kernel inputs" "{ cap_buf, far_end, val_buf }" "{ far_end, cap_buf, val_buf }")
+    (vec "kernel validity" "{ cap_buf, far_end, val_buf }" "{ cap_buf, far_end, cap_buf }")
+    (vec "kernel outputs" "{ out_speaker, out_send }" "{ out_send, out_speaker }")
+    (vec "kernel frames" "process_fn(slab, ins, outs, n)" "process_fn(slab, ins, outs, frames_cap)")
+    (vec "kernel slab" "process_fn(slab, ins" "process_fn(hook_ctx, ins")
+    (vec "settled step" "proc_finish(step, process_fn" "proc_finish(OMG_CALL_KERNEL, process_fn")))
+
+;; One fault for each ordered access and fence that the AArch64 rows show.
+(def- order-mutants () -> (list Mutant)
+  (let ((ring "(offsetof adsp_os_media_ring "))
+    (list
+      (vec "seqlock acquire" "seq) 3) :acquire" "seq) 3) :relaxed")
+      (vec "seqlock read fence" "(fence-acq)" "")
+      (vec "permit init fence" "(fence-rel))\n\n;; Publish" ")\n\n;; Publish")
+      (vec "publish fence" "(+ s 1) :relaxed)\n      (fence-rel)" "(+ s 1) :relaxed)")
+      (vec "publish release" "(+ s 2) :release" "(+ s 2) :relaxed")
+      (vec "ring init fence" "(fence-rel)\n  (return 0)" "(return 0)")
+      (vec "occupancy tail" (cat "(tail i64 (atomic-load-u64 r (shr " ring "tail) 3) :acquire))") (cat "(tail i64 (atomic-load-u64 r (shr " ring "tail) 3) :relaxed))"))
+      (vec "occupancy head" (cat "(head i64 (atomic-load-u64 r (shr " ring "head) 3) :acquire))") (cat "(head i64 (atomic-load-u64 r (shr " ring "head) 3) :relaxed))"))
+      (vec "dropped acquire" (cat "(return (atomic-load-u64 r (shr " ring "dropped_blocks) 3) :acquire))") (cat "(return (atomic-load-u64 r (shr " ring "dropped_blocks) 3) :relaxed))"))
+      (vec "producer tail" (cat "(tl i64 (atomic-load-u64 r (shr " ring "tail) 3) :acquire))") (cat "(tl i64 (atomic-load-u64 r (shr " ring "tail) 3) :relaxed))"))
+      (vec "dropped release" "(+ d 1) :release" "(+ d 1) :relaxed")
+      (vec "head release" "(+ h 1) :release" "(+ h 1) :relaxed")
+      (vec "consumer head" (cat "(h i64 (atomic-load-u64 r (shr " ring "head) 3) :acquire))") (cat "(h i64 (atomic-load-u64 r (shr " ring "head) 3) :relaxed))"))
+      (vec "tail release" "(+ tl 1) :release" "(+ tl 1) :relaxed"))))
+
+;; Faults that only the symbol table shows.
+(def- visibility-mutants () -> (list Mutant)
+  (let ((consume "(out_validity (ptr u32 mut))) -> i32\n  (attrs (visibility default))"))
+    (list
+      (vec "hidden public leaf" consume "(out_validity (ptr u32 mut))) -> i32\n  (attrs (visibility hidden))")
+      (vec "public leaf without the attribute" consume "(out_validity (ptr u32 mut))) -> i32")
+      (vec "exported step" "(block_ms u64) (gen u64)) -> i32" "(block_ms u64) (gen u64)) -> i32\n  (attrs (visibility default))"))))
+
+;; Faults that must stop the C callback file from compiling against the generated header.
+(def- contract-mutants () -> (list Mutant)
+  (list
+    (vec "ring layout" "(tail u64 :align 128)" "(tail u64 :align 64)")
+    (vec "slot count" "(array u8 15456)" "(array u8 11592)")
+    (vec "producer signature" "(frames u32) (now_ms u64) (block_ms u64)) -> i32\n  (attrs" "(frames u64) (now_ms u64) (block_ms u64)) -> i32\n  (attrs")
+    (vec "occupancy result" "(def adsp_os_media_ring_occupancy ((ring (ptr adsp_os_media_ring))) -> u64" "(def adsp_os_media_ring_occupancy ((ring (ptr adsp_os_media_ring))) -> u32")))
+
+;; Write one fault into a copy of src.
+(def- plant-file ((src str) (path str) (m Mutant)) -> str !fs
+  (progn (write-file path (plant! (cat "os_media_gate_leaf_s_test: mutant site drifted: " (at m 0)) src (at m 1) (at m 2))) path))
+
+;; Kill every mutant of one class with killed?, which builds and judges the planted file.
+(def- kill-all ((class str) (src str) (path str) (ms (list Mutant)) (killed? (fn (Mutant str) bool (!io !fs !fs-ro !exec)))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((n (kill-count (lambda ((m Mutant)) -> bool
+                         (need (killed? m (plant-file src path m)) (cat class " mutant survived: " (at m 0))) t) ms)))
+    (print (cat "  [OK] " (str n) " " class " mutants killed"))
+    n))
 
 ;; Require a parity assertion, not a compiler error, signal, or unsuccessful launch, to kill a mutant.
-(def- run-mutants ((cc str) (root str) (tmp str) (src str)) -> i64 (!io !fs !exec)
-  (kill-count
-    (lambda ((m (vec str))) -> bool
-      (let ((mpath (cat tmp "/mutant.aln")))
-        (write-file mpath (plant! (cat "os_media_gate_leaf_s_test: mutant site drifted: " (at m 0)) src (at m 1) (at m 2)))
-        (compile-leaf root "x86-64-linux" mpath (cat tmp "/mutant.o")
-                      (list "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)))
-        (let* ((r (run-harness cc tmp (cat tmp "/mutant.o") (cat tmp "/mutant_bin")))
-               (marker (if (equal (at m 0) "speaker overrun") "GATE_PARITY_FAIL guard after speaker/capture" "GATE_PARITY_FAIL")))
-          (need (and (not (fx= (at r 0) 0)) (s/contains (at r 1) marker)) (cat "mutant not caught by parity: " (at m 0) "\n" (at r 1)))
-          (print (cat "  [OK] mutant killed: " (at m 0)))
-          t))) (mutants)))
+(def- parity-killed ((cc str) (tmp str) (m Mutant) (leaf-o str) (gate-o str)) -> bool !exec
+  (let ((r (run-harness cc tmp leaf-o gate-o (cat tmp "/mutant_bin")))
+        (marker (if (equal (at m 0) "speaker overrun") "GATE_PARITY_FAIL guard after speaker/capture" "GATE_PARITY_FAIL")))
+    (and (not (fx= (at r 0) 0)) (s/contains (at r 1) marker))))
 
-;; Link the AArch64 C wrapper with the leaves, since the link enforces their signatures.
+;; Kill the leaf and C faults with the parity driver.
+(def- run-parity-mutants ((cc str) (root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((leaf-o (cat tmp "/leaf_x86-64-linux.o")) (gate-o (cat tmp "/gate.o")) (mo (cat tmp "/mutant.o")))
+    (fx+ (kill-all "leaf" (read-file (leaf-src root)) (cat tmp "/mutant.als") (append (gate-mutants) (permit-mutants))
+           (lambda ((m Mutant) (path str)) -> bool
+             (compile-leaf root "x86-64-linux" path mo nil)
+             (parity-killed cc tmp m mo gate-o)))
+         (kill-all "C callback" (read-file (shell-src root)) (cat tmp "/mutant.c") (shell-mutants)
+           (lambda ((m Mutant) (path str)) -> bool
+             (must (cat "compile C mutant " (at m 0))
+                   (list cc "-std=c11" "-O2" "-I" tmp "-I" (sh/path-join root "ext/audio_rt/native") "-c" path "-o" mo))
+             (parity-killed cc tmp m leaf-o mo))))))
+
+;; Check each ELF object's exported and hidden names, and that a changed attribute shows up there.
+(def- check-visibility ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (readelf (find-tool "readelf"))
+    (progn
+      (each (lambda ((tgt str)) -> bool
+              (need (visibility-ok readelf (cat tmp "/leaf_" tgt ".o")) (cat tgt " exports or hides the wrong symbols")) t)
+            (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android"))
+      (print "  [OK] 9 public leaves have default visibility and 5 steps are hidden")
+      (kill-all "visibility" (read-file (leaf-src root)) (cat tmp "/mutant.als") (visibility-mutants)
+        (lambda ((_m Mutant) (path str)) -> bool
+          (compile-leaf root "x86-64-linux" path (cat tmp "/mutant.o") nil)
+          (not (visibility-ok readelf (cat tmp "/mutant.o")))))
+      0)
+    (progn (print "[SKIP] os_media_gate_leaf_s_test symbol visibility: readelf not found") 1)))
+
+;; Check the AArch64 memory orders, and that every weakened one changes them.
+(def- check-orders ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (objdump (sh/which "aarch64-linux-gnu-objdump"))
+    (let ((rows (order-rows objdump (cat tmp "/leaf_aarch64-linux.o"))))
+      (need (equal rows (expected-orders)) (cat "AArch64 memory orders changed:\n" rows))
+      (kill-all "memory order" (read-file (leaf-src root)) (cat tmp "/mutant.als") (order-mutants)
+        (lambda ((_m Mutant) (path str)) -> bool
+          (compile-leaf root "aarch64-linux" path (cat tmp "/mutant.o") nil)
+          (not (equal (order-rows objdump (cat tmp "/mutant.o")) (expected-orders)))))
+      0)
+    (progn (print "[SKIP] os_media_gate_leaf_s_test memory orders: aarch64-linux-gnu-objdump not found") 1)))
+
+;; Require a C diagnostic for each leaf layout or signature that no longer matches the public header.
+(def- check-contract ((cc str) (root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((dir (cat tmp "/contract")))
+    (sh/mkdir-p dir)
+    (kill-all "header contract" (read-file (leaf-src root)) (cat tmp "/mutant.als") (contract-mutants)
+      (lambda ((_m Mutant) (path str)) -> bool
+        ;; Without --verify-ir, since only the C compiler judges these.
+        (must "compile contract mutant"
+              (alien-s-cmd root (list "-O2" "--hidden" "--allow-fp-simd") "x86-64-linux" path (cat tmp "/mutant.o")
+                           (list "--emit-header" (cat dir "/adsp_os_media_gate_leaf_s.h"))))
+        (let ((r (sh/exec-cmd (c-cmd cc (list "-I" dir "-I" (sh/path-join root "ext/audio_rt/native") "-fsyntax-only" (shell-src root))) "")))
+          (and (not (fx= (at r 0) 0))
+               (or (s/contains (at r 2) "ABI layout/constant mismatch") (s/contains (at r 2) "conflicting types"))))))))
+
+;; Link the AArch64 C callback file with the leaf object, which must leave nothing undefined.
 (def- check-a64-link ((root str) (tmp str)) -> i64 (!io !exec)
   (if-some (cc (sh/which "aarch64-linux-gnu-gcc"))
     (let* ((_1 (must "compile AArch64 C wrapper"
                      (c-cmd cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-O2" "-I" tmp
-                                     "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c")
+                                     "-c" (shell-src root)
                                      "-o" (cat tmp "/gate_a64.o")))))
            (_2 (must "link AArch64 gate"
-                     (list cc "-r" "-nostdlib" (cat tmp "/gate_a64.o") (cat tmp "/gate_leaf_a64.o")
-                           (cat tmp "/gate_s_a64.o") (cat tmp "/state_a64.o") "-o" (cat tmp "/gate_all_a64.o")))))
+                     (list cc "-r" "-nostdlib" (cat tmp "/gate_a64.o") (cat tmp "/leaf_aarch64-linux.o")
+                           "-o" (cat tmp "/gate_all_a64.o")))))
       (if-some (nm (sh/which "aarch64-linux-gnu-nm"))
         (let* ((und (must "nm AArch64 gate" (list nm "-u" (cat tmp "/gate_all_a64.o"))))
                (_3 (need (equal (s/trim und) "") (cat "AArch64 gate has undefined symbols:\n" und))))
@@ -145,18 +354,18 @@
         (progn (print "[SKIP] os_media_gate_leaf_s_test AArch64 undefined symbols: aarch64-linux-gnu-nm not found") 1)))
     (progn (print "[SKIP] os_media_gate_leaf_s_test AArch64 link: aarch64-linux-gnu-gcc not found") 1)))
 
-;; Compile the real wrapper with strict warnings, then relink each independently compiled mutant.
-(def- run-parity ((cc str) (root str) (tmp str) (leaf-o str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (abi/compile-object cc (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") (cat tmp "/gate.o") flags)
+;; Compile the C callback file with strict warnings, run the driver, then relink each mutant.
+(def- run-parity ((cc str) (root str) (tmp str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (abi/compile-object cc (shell-src root) (cat tmp "/gate.o") flags)
   (need (not (null (compile-driver-object root (sh/path-join root "tests/audio_rt/studio/os_media_gate_parity_driver.aln") ""
                                 (cat tmp "/driver.o") (list "--lib-dir" (sh/path-join root "tests/audio_rt"))))) "compile Alien driver")
-  (let ((r (run-harness cc tmp leaf-o (cat tmp "/harness"))))
-    (need (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "GATE_PARITY_OK cases=8768")) (cat "parity failed:\n" (at r 1)))
-    (print (cat "  [OK] " (s/trim (at r 1))))
-    (run-mutants cc root tmp (read-file (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln")))))
+  (let ((r (run-harness cc tmp (cat tmp "/leaf_x86-64-linux.o") (cat tmp "/gate.o") (cat tmp "/harness"))))
+    (need (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "GATE_API_OK checks=702\nGATE_PARITY_OK cases=8778")) (cat "parity failed:\n" (at r 1)))
+    (print "  [OK] 702 permit reads and 8778 ring and callback cases match the model")
+    (run-parity-mutants cc root tmp)))
 
 ;; Always check the host header; ELF DWARF and the x86-64 Linux parity binary have separate prerequisites.
-(def- run-host ((cc str) (root str) (tmp str) (leaf-o str) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-host ((cc str) (root str) (tmp str) (skips i64)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((host (host-alien-target))
          (header (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.h"))
          (flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-I" tmp)))
@@ -169,18 +378,18 @@
                             (print "  [OK] media gate DWARF signatures and layout") 0))))
       (if (not (equal host "x86-64-linux"))
         (print "[SKIP] os_media_gate_leaf_s_test parity and mutants: requires an x86-64 Linux host")
-        (let ((killed (run-parity cc root tmp leaf-o flags)))
+        (let ((killed (run-parity cc root tmp flags)))
           (print (cat (if (fx= (+ skips abi-skip) 0) "[PASS]" "[PASS-WITH-SKIPS]")
-                      " os_media_gate_leaf_s_test (parity, " (str killed) " mutants killed, both targets verified)")))))
+                      " os_media_gate_leaf_s_test (parity, " (str killed) " parity mutants killed, 5 targets verified)")))))
     0))
 
-;; Verify both targets, then run the checks that the host supports.
+;; Verify every target, then run the checks that the host supports.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "os-media-gate-leaf"
     (lambda ((tmp str)) -> i64
-      (let* ((root (repo-root)) (leaf-o (compile-target root tmp "x86-64-linux" "x64"))
-             (_a (compile-target root tmp "aarch64-linux" "a64")) (cc (or (sh/which "cc") (sh/which "clang"))))
-        (print "  [OK] gate steps verify for x86-64-linux and aarch64-linux")
-        (let ((skips (check-a64-link root tmp)))
+      (let* ((root (repo-root)) (cc (or (sh/which "cc") (sh/which "clang"))))
+        (compile-targets root tmp)
+        (print "  [OK] the leaf object verifies for x86-64 and AArch64 Linux, Android, macOS and iOS")
+        (let ((skips (fx+ (check-a64-link root tmp) (fx+ (check-visibility root tmp) (check-orders root tmp)))))
           (if (null cc) (progn (print "[SKIP] os_media_gate_leaf_s_test host checks: cc not found") 0)
-            (run-host cc root tmp leaf-o skips)))))))
+            (progn (check-contract cc root tmp) (run-host cc root tmp skips))))))))

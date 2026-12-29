@@ -1,13 +1,12 @@
-/* C callback adapter for the wait-free media ring. Build adsp_os_media_gate_leaf_s.aln
- * for the native target with --alien-s -O2 --verify-ir and --quoted-def for each entry:
- * media-state: --emit-leaf-sigs
- * media-blocks: --hidden --allow-fp-simd --emit-leaf-sigs
- * media-gate: --hidden --allow-fp-simd --emit-header adsp_os_media_gate_leaf_s.h and
- * --allow-extern-leaf adsp_s_omg_prod_begin:3:gpr,adsp_s_omg_prod_copy:4:gpr,
- * adsp_s_omg_prod_commit:6:gpr,adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,
- * adsp_s_omg_u32_op:4:gpr,adsp_os_media_permit_read_valid:5:gpr (one argument). */
+/* The two media gate calls that run embedder callbacks, which Typed Alien-S can't call yet.
+ * Everything else, including the rest of the public API, is in adsp_os_media_gate_leaf_s.als. Build that with
+ * --alien-s -O2 --verify-ir --hidden --allow-fp-simd --emit-header adsp_os_media_gate_leaf_s.h.
+ * Including both headers makes the compiler check the leaf signatures against the public ones. */
 #include "adsp_os_media_gate.h"
+/* adsp_os_media_ring_init stores permit_shm, so its leaf takes a word pointer. Drop that one prototype. */
+#define adsp_os_media_ring_init adsp_s_omg_ring_init_words
 #include "adsp_os_media_gate_leaf_s.h"
+#undef adsp_os_media_ring_init
 
 /* A proc_prepare step >= this value runs the kernel; smaller ones are final. */
 #define OMG_CALL_KERNEL 10
@@ -38,34 +37,14 @@ _Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ABI_SIZE(permit_tupl
   ABI_VAL(OK, 0) && ABI_VAL(MUTED_PRE, 1) && ABI_VAL(MUTED_POST, 2) && ABI_VAL(DROPPED_FULL, 3) && ABI_VAL(EMPTY, 4),
   "adsp_os_media_gate ABI layout/constant mismatch");
 
-typedef uint64_t permit_scratch[adsp_permit_snapshot_SIZEOF / sizeof(uint64_t)];
-
 int adsp_os_media_ring_produce_ex(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
                                   const float *src_pcm, uint32_t frames, uint64_t now_ms, uint64_t block_ms,
                                   adsp_os_media_hook_fn mid_copy_hook, void *hook_ctx) {
-  permit_scratch snap;
-  int64_t step = adsp_s_omg_gate_prod_pre((uint8_t *)ring, sizeof(*ring),
-                                          (const uint64_t *)expected, src_pcm, frames,
-                                          (int64_t)now_ms, (int64_t)block_ms, snap);
-  if (step != 0) return (int)step;
+  uint64_t gen;
+  int step = adsp_s_omg_gate_prod_pre(ring, expected, src_pcm, frames, now_ms, block_ms, &gen);
+  if (step != 0) return step;
   if (mid_copy_hook) mid_copy_hook(hook_ctx);
-  return (int)adsp_s_omg_gate_prod_post((uint8_t *)ring, sizeof(*ring),
-                                        (const uint64_t *)expected, frames,
-                                        (int64_t)now_ms, (int64_t)block_ms, snap);
-}
-
-int adsp_os_media_ring_produce(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
-                               const float *src_pcm, uint32_t frames, uint64_t now_ms, uint64_t block_ms) {
-  return adsp_os_media_ring_produce_ex(ring, expected, src_pcm, frames, now_ms, block_ms, NULL, NULL);
-}
-
-int adsp_os_media_ring_consume(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
-                               uint64_t now_ms, uint64_t block_ms, float *out_capture,
-                               uint32_t *out_frames, uint32_t *out_validity) {
-  permit_scratch scratch;
-  return (int)adsp_s_omg_gate_consume((uint8_t *)ring, sizeof(*ring),
-                                      (const uint64_t *)expected, (int64_t)now_ms, (int64_t)block_ms,
-                                      out_capture, out_frames, out_validity, scratch);
+  return adsp_s_omg_gate_prod_post(ring, expected, frames, now_ms, block_ms, gen);
 }
 
 int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
@@ -74,21 +53,14 @@ int adsp_os_media_consume_and_process(struct adsp_os_media_ring *ring, const str
                                       adsp_os_media_process_fn process_fn, void *slab,
                                       adsp_os_media_hook_fn post_auth_hook, void *hook_ctx) {
   float cap_buf[ADSP_OS_MEDIA_MAX_FRAMES], val_buf[ADSP_OS_MEDIA_MAX_FRAMES];
-  permit_scratch scratch;
-  uint32_t n = 0;
-  /* The leaf caps a local count and rejects a null out_frames, so publish it below. */
-  int64_t step = adsp_s_omg_gate_proc_begin(
-      (uint8_t *)ring, sizeof(*ring), (const uint64_t *)expected, (int64_t)now_ms, (int64_t)block_ms,
-      far_end, frames_cap, out_speaker, out_send, out_frames ? &n : NULL,
-      process_fn != NULL, slab != NULL, cap_buf, scratch);
-  if (step < 0) return (int)step;
-  *out_frames = n;
-  if (step == ADSP_OS_MEDIA_EMPTY) return (int)step;
+  int step = adsp_s_omg_gate_proc_begin(ring, expected, now_ms, block_ms, far_end, frames_cap, out_speaker, out_send,
+                                        out_frames, process_fn != NULL, slab != NULL, cap_buf);
+  if (step < 0) return step;
+  const uint32_t n = *out_frames;
   if (step == 0 && post_auth_hook) post_auth_hook(hook_ctx);
-  step = adsp_s_omg_gate_proc_prepare(step, cap_buf, val_buf, far_end, out_speaker, out_send,
-                                      n, process_fn != NULL);
-  if (step < OMG_CALL_KERNEL) return (int)step;
+  step = adsp_s_omg_gate_proc_prepare(step, cap_buf, val_buf, far_end, out_speaker, out_send, n, process_fn != NULL);
+  if (step < OMG_CALL_KERNEL) return step;
   const float *ins[] = { cap_buf, far_end, val_buf };
   float *outs[] = { out_speaker, out_send };
-  return (int)adsp_s_omg_gate_proc_finish(step, process_fn(slab, ins, outs, n), out_speaker, out_send, n);
+  return adsp_s_omg_gate_proc_finish(step, process_fn(slab, ins, outs, n), out_speaker, out_send, n);
 }

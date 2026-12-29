@@ -1,8 +1,20 @@
-;;; Independent sequential producer, consumer, and processing model for the media gate.
+;;; Independent sequential permit reader, producer, consumer, and processing model for the media gate.
 (module studio.os_media_gate_parity_model
-  (export model-consume model-process model-produce slot)
+  (export model-consume model-permit model-process model-produce slot)
   (import studio.os_media_gate_parity_fixture :only (World World-audio World-ctx World-snap World-tables
     World-trace World-validity fill-words kernel pcm-frames pcm-size run-hook))
+
+  ;; Whether a quiet permit page grants tuple e for blk milliseconds from now.
+  (def- grants ((shm int) (e int) (now int) (blk int)) -> bool !ffi
+    (let ((until (+ now blk)))
+      (and (= (compare-bytes (+ shm 8) e 48) 0) (= (ffi-read-u64 shm 72) 1) (= (ffi-read-u64 shm 80) 1)
+           (> blk 0) (< until 18446744073709551616) (<= until (ffi-read-u64 shm 56)))))
+
+  ;; Independent sequential permit reader: an odd sequence fails, and only a success writes the snapshot.
+  ;; A null tuple e asks for the snapshot alone.
+  (def model-permit ((shm int) (e int) (now int) (blk int) (snap int)) -> i64 !ffi
+    (if (or (= (mod (ffi-read-u64 shm 0) 2) 1) (and (not (= e 0)) (not (grants shm e now blk)))) 0
+      (progn (if (not (= snap 0)) (ffi-memcpy snap shm 88)) 1)))
 
   ;; Find a slot by its wrapping ticket, using the public ring layout.
   (def slot ((r int) (ticket int)) -> int (+ r 272 (* 3864 (mod ticket 4))))
@@ -24,12 +36,12 @@
              (dst (slot r h)) (snap (World-snap w)))
         (cond ((>= (mod (- h tail) 18446744073709551616) 4)
                (ffi-write-u64 r 256 (mod (+ (ffi-read-u64 r 256) 1) 18446744073709551616)) 3)
-              ((= (permit-valid shm e now blk snap) 0) (commit r dst h n now 0 nil) 1)
+              ((= (model-permit shm e now blk snap) 0) (commit r dst h n now 0 nil) 1)
               (t (let ((gen (ffi-read-u64 snap 64)))
                    (ffi-memcpy (+ dst 24) src (* n 4))
                    (ffi-memset (+ dst 24 (* n 4)) 0 (* (- (pcm-frames) n) 4))
                    (if (>= action 0) (run-hook (World-ctx w)))
-                   (let ((allowed (and (= (permit-valid shm e now blk snap) 1) (= (ffi-read-u64 snap 64) gen))))
+                   (let ((allowed (and (= (model-permit shm e now blk snap) 1) (= (ffi-read-u64 snap 64) gen))))
                      (commit r dst h n now gen allowed)
                      (if allowed 0 2))))))))
 
@@ -42,7 +54,7 @@
       ((or (= r 0) (= e 0) (= out 0) (= nf 0) (= ov 0) (= (ffi-read-ptr r 264) 0)) -1)
       ((= (ffi-read-u64 r 128) (ffi-read-u64 r 0)) (ffi-write-i32 nf 0 0) (ffi-write-i32 ov 0 0) 4)
       (t (let* ((tail (ffi-read-u64 r 128)) (src (slot r tail)) (n (capped (ffi-read-u32 src 16) (pcm-frames)))
-                (ok (= (permit-valid (ffi-read-ptr r 264) e now blk snap) 1))
+                (ok (= (model-permit (ffi-read-ptr r 264) e now blk snap) 1))
                 (auth (and (> n 0) (= (ffi-read-u32 src 20) 1) ok (= (ffi-read-u64 snap 64) (ffi-read-u64 src 0)))))
            (if auth (ffi-memcpy out (+ src 24) (* n 4)) (ffi-memset out 0 (* n 4)))
            (ffi-memset (+ src 24) 0 (pcm-size))
