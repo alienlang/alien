@@ -51,13 +51,15 @@
   (return @AM_ERR_INVALID@))
 
 ;; Return a tier's page count after busy/profile/tier validation. Packed page counts for the
-;; widget, compact, and feed tiers are [23, 59, 116] (dev), [22, 57, 110] (release), [22, 46, 94] (AOT).
+;; widget, compact, and feed tiers are [23, 59, 121] (dev), [22, 57, 110] (release), [22, 46, 94] (AOT).
+;; The dev feed tier carries five extra pages so the event buffer can hold a base bytecode
+;; plus its patch of at least 512 KiB.
 (def am_wasm_s_tier ((a (ptr u32)) (profile i64) (tier i64) (mode i64)) -> i64
   (if (not (ptr-null? a)) (return @AM_ERR_BUSY@))
   (if (or (u> profile @AM_PROFILE_MAX@) (u> tier 2)) (return @AM_ERR_INVALID@))
   (let ((pages i64 6172182))
     (if (= mode 1) (set! pages 7223574))
-    (if (= mode 0) (set! pages 7617303))
+    (if (= mode 0) (set! pages 7944983))
     (return (bit-and (shr pages (shl tier 3)) 255))))
 
 ;; Set the first pending-token epoch above the 32-bit boundary, and fold the host's random number into the seed of the text

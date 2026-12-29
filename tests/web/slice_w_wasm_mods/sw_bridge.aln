@@ -17,7 +17,7 @@
                            (dev bool)) -> bool (!fs !exec)
     (let* ((mode (if dev "dev" "release")) (p30 (cat tmp "/cap30_" mode ".wasm")) (p-large (cat tmp "/cap_" mode ".wasm"))
            (_ (write-file p30 (limit-memory bytes 30)))
-           (_ (write-file p-large (limit-memory bytes (if dev 116 110))))
+           (_ (write-file p-large (limit-memory bytes (if dev 121 110))))
            (plan (run-table node-bin "buffer plan"
                    (list (cons (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}") "")
                          (cons (c-call "init" (vec 0 0 0) nil) "rc:0") (cons "{\"op\":\"state\"}" "out:0"))))

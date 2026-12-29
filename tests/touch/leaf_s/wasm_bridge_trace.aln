@@ -464,10 +464,12 @@
         (progn (print "[OK] Wasm text hash: a seed for each random number") 0)
         42)))
 
-  ;; These digests were recorded from the pre-migration Wasm builds with the same input sequences.
+  ;; Release and AOT digests come from the pre-migration Wasm builds; the dev digest was
+  ;; recorded again when the feed tier went to 121 pages. From the C bridge builds only
+  ;; memory size and capacity rows differ.
   (def- expected ((mode str)) -> str
     (cond ((equal mode "release") "d7500bb99f2b27b4faaf7beeace3125486b695cddf84dc077138e0aee06504a4")
-          ((equal mode "dev") "2f0cc2840fcff27d4649aa3347eb07335625306637a71ee93853568642145e17")
+          ((equal mode "dev") "b8f522951b4161219cd5777c9634da57261b6220bc7d5198105260f729733ec0")
           (t "b5d37f49e2bba59f16f8ffc10e0c901dc553d6a5dbffeea43d607e99fc1630e6")))
 
   ;; Return 42 only for observed semantic divergence, so build or transport failure never kills a mutation.
