@@ -719,7 +719,7 @@
 
 ;; A tail branch to `tgt` returns what a call of it leaves: "" or why `x0` is no valid result of `fn-name`.
 (def xav-a64-tail-r0-err (tgt (st vec) (ctx vec) (fn-name str) (idx i64)) -> str
-  (let ((re (xav-a64-rmv-tail-err tgt (at ctx 1) (at ctx 6) fn-name idx)) (k (if (stringp tgt) (xav-a64-r0 (list 'bl tgt) ctx fn-name idx) 0)))
+  (let ((re (if (and (at ctx 16) (fx<= (at ctx 6) 1)) "" (xav-a64-rmv-tail-err tgt (at ctx 1) (at ctx 6) fn-name idx))) (k (if (stringp tgt) (xav-a64-r0 (list 'bl tgt) ctx fn-name idx) 0)))
     (if (or (not (equal re "")) (fx= (fxand k 2) 0)) re
       (let* ((xb (xav-a64-r0-exit-bits ctx fn-name)) (rm (fxor (fxand (at ctx 6) 255) xb)) (e (xav-a64-exit-ptr-err st "ret" rm (at ctx 16))))
         (cond ((not (equal e "")) (cat fn-name "@" (str idx) ": " e " through the tail branch to " tgt))

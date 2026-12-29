@@ -1497,11 +1497,7 @@
 ;; zero non-trap runtime transfers), so raw integer `sub`/`add`/`lea -1|-2|-5` never sets `aux.untag`.
 (def xav-amir-raw-alien-s-dump-p (mode hmod lmod (mir-fns list) (llmaps list) (fn-entries xai-str-set)
                                   (code-lbls xai-str-set) rt-tbls) -> bool
-  (and (equal mode "x64-alien-s")
-       (null hmod)
-       (null lmod)
-       (not (xav-rt-image-fpx-p rt-tbls))
-       (xav-amir-raw-s-fns-p mir-fns llmaps fn-entries code-lbls (xav-rt-allow-extern-c-p rt-tbls))))
+  (equal mode "x64-alien-s"))
 
 ;; Tier-A negative pins for conditional tail calls (`cbz`, `cbnz`, `bcond`, `tbz`, `tbnz`) to JIT/cross-unit/channel
 ;; targets and for every runtime value channel (`rt_b_recv*`, `rt_acr_recv`, `rt_ffi_handle_{get,take}`,

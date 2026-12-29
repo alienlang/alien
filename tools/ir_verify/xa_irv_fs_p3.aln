@@ -11,10 +11,97 @@
 ;; Mark packed entry value `v` as `void` when `void-p`.
 (def xav-ext-val-pack-v ((v i64) (void-p bool)) -> i64 (if void-p (fxor v 35184372088832) v))
 
-;; Seed AArch64 return-lane map `rmv-m` with 0 (no live return register) for every `void` extern leaf of `ext-m`.
+;; Seed the AArch64 return-lane map with no GPR result for both void and FP-only external leaves.
 (def xav-fs-p3-a64-ext-void-map (ext-m (rmv-m xai-str-int-map)) -> xai-str-int-map
   (if (not (mapp ext-m)) rmv-m
-    (map-fold (lambda ((acc xai-str-int-map) (sym str) (v i64)) -> xai-str-int-map (if (xav-ext-val-void-p v) (put acc sym 0) acc)) rmv-m ext-m)))
+    (map-fold (lambda ((acc xai-str-int-map) (sym str) (v i64)) -> xai-str-int-map (if (or (xav-ext-val-void-p v) (xav-ext-val-fp-ret-p v)) (put acc sym 0) acc)) rmv-m ext-m)))
+
+;; Extend AArch64 escape summaries with the independently parsed local return-class table.
+(def xav-a64-s-esc-ret-classes ((sm vec) (fents list) (fp bool)) -> vec
+  (put sm 14 (xav-fs-p3-raw-s-ret-cls-map fents fp)))
+
+;; Raw AArch64 result class, including class 5 (void), from verified local signatures or the extern allowlist.
+(def xav-a64-raw-s-ret-cls ((ctx vec) tgt) -> i64
+  (if (not (and (stringp tgt) (fx> (vec-len ctx) 14) (vecp (at ctx 14)))) -1
+    (let ((sm (at ctx 14)) (em (if (fx> (vec-len ctx) 21) (at ctx 21) nil)))
+      (cond ((and (mapp em) (has em tgt))
+             (let ((v (get em tgt))) (cond ((xav-ext-val-void-p v) 5) ((xav-ext-val-fp-ret-p v) 1) (t 0))))
+            ((and (fx> (vec-len sm) 14) (has (at sm 14) tgt)) (get (at sm 14) tgt)) (t -1)))))
+
+;; Restrict syscall live-ins to independently verified raw GPR parameters; FP-only leaves do not read incidental x0.
+(def xav-a64-ctx-sys-livein ((ctx vec) (tgt str)) -> i64
+  (if (and (fx> (vec-len ctx) 19) (vecp (at ctx 19)) (mapp (at (at ctx 19) 2)))
+    (let ((m (get-or (at (at ctx 19) 2) tgt 0)) (pm (at ctx 5))) (if (and (mapp pm) (has pm tgt)) (fxand m (get pm tgt)) m))
+    0))
+
+;; Calls without a GPR result destroy x0. Exact bases are discarded; addresses survive only as refusal taint.
+(def xav-a64-void-call-st ((op sym) (ins list) (st vec) (ctx vec) (ns vec)) -> vec
+  (if (not (and (eq op 'bl) (member (xav-a64-raw-s-ret-cls ctx (xav-i1 ins)) '(1 3 5)))) ns
+    (let* ((n1 (put (put ns 14 (del (at ns 14) 0)) 15 (del (at ns 15) 0)))
+           (ptr (not (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (fxor (at st 25) (fxshr (at st 25) 30))) 1) 0)))
+           (n2 (if ptr (put n1 16 (fxor (at n1 16) 1)) n1)))
+      (put n2 33 (fxor (at n2 33) 1)))))
+
+;; Union the callee's computed return-address taint with the old x0 value when no result is defined.
+(def xav-a64-call-sa-pack ((ins list) (st vec) (ctx vec) (idx i64)) -> i64
+  (let ((p (xav-a64-call-sa-pack-core ins st ctx idx)))
+    (if (not (and (eq (car ins) 'bl) (member (xav-a64-raw-s-ret-cls ctx (xav-i1 ins)) '(1 3 5)))) p
+      (fxor p (fxor (fxand (at st 25) 1) (if (fx= (fxand (at st 25) 1073741824) 0) 0 8796093022208))))))
+
+;; FP-only callees may leave an incidental x0 address: callers destroy that lane and retain refusal-only taint.
+(def xav-a64-exit-ret-mask ((ctx vec) (fn str) (rm i64)) -> i64
+  (let ((rc (xav-a64-raw-s-ret-cls ctx fn))) (if (or (fx= rc 1) (fx= rc 3)) (fxor (fxand rm -256) 1536) rm)))
+
+;; FP-only leaves have no GPR return lanes in the escape analysis.
+(def xav-a64-esc-rmv-map ((fs list) (rm xai-str-int-map) (fp bool)) -> xai-str-int-map
+  (map-fold (lambda ((m xai-str-int-map) (fn str) (rc i64)) -> xai-str-int-map
+    (if (or (fx= rc 1) (fx= rc 3)) (put m fn 0) m)) rm (xav-fs-p3-raw-s-ret-cls-map fs fp)))
+
+;; A native dump must not silently certify AIR without any machine functions to bind it to.
+(def xav-native-empty-mir-err (form) -> (? str)
+  (if (and (null (nth 4 form))
+           (or (member (nth 1 form) '("a64-alien-s" "x64-alien-s"))
+               (and (pairp (xav-mir-dump-root-of form "a64")) (or (not (null (nth 2 form))) (not (null (nth 3 form)))))))
+    "native dump has no MIR functions to verify or bind to AIR" nil))
+
+;; Unreachable indirect transfers have no verified target provenance, even when no table metadata exists.
+(def xav-amir-unreach-indirect-err ((imap vec) (bmap vec) (states vec) (bi i64) (nb i64) (fn str)) -> (? str)
+  (if (fx>= bi nb) nil
+    (let* ((b (at bmap bi)) (e (if (null (at states bi)) (xav-amir-unreach-indirect-span imap (car b) (cdr b) fn) nil)))
+      (or e (xav-amir-unreach-indirect-err imap bmap states (fx+ bi 1) nb fn)))))
+;; Scan only an unreachable block; reachable transfers retain their normal CFI and jump-table rules.
+(def- xav-amir-unreach-indirect-span ((imap vec) (i i64) (end i64) (fn str)) -> (? str)
+  (if (fx>= i end) nil
+    (let ((op (car (at imap i))))
+      (if (or (equal op 59) (equal op 60)) (cat fn "@" (str i) ": unreachable instruction: indirect transfer lacks verified target provenance")
+        (xav-amir-unreach-indirect-span imap (fx+ i 1) end fn)))))
+
+;; Raw mode comes from the dump tag, never from whether its instructions happen to pass policy.
+(def xav-raw-s-policy-err ((x64 bool) (mode any) hmod lmod (fs list) (entries xai-str-set) (labels xai-str-set) rt) -> (? str)
+  (cond
+    ((not (equal mode (if x64 "x64-alien-s" "a64-alien-s"))) nil)
+    ((or (not (null hmod)) (not (null lmod)) (xav-rt-image-fpx-p rt)) "raw Alien-S requires a closed no-AIR, no-linked-image dump")
+    (t (xav-raw-s-policy-fns x64 fs entries labels (xav-rt-allow-extern-c-p rt)))))
+;; Refuse disallowed instructions explicitly, including unreachable ones in unrelated functions.
+(def- xav-raw-s-policy-fns ((x64 bool) (fs list) (entries xai-str-set) (labels xai-str-set) (allow-ext bool)) -> (? str)
+  (if (null fs) nil
+    (let* ((f (car fs)) (xs (nth 4 f))
+           (ll (if x64 (xav-a64-local-lbls nil (map)) (xav-a64-local-lbls xs (map))))
+           (ll (if x64 (xav-list-fold (lambda (m ins) (if (equal (car ins) 0) (put m (xav-lbl-key (xav-i1 ins)) t) m)) ll xs) ll)))
+      (or (if (not (equal (nth 1 f) 0)) (cat (str (nth 0 f)) ": raw Alien-S forbids GC roots") nil)
+          (xav-raw-s-policy-insts x64 xs ll entries labels (str (nth 0 f)) 0 allow-ext)
+          (xav-raw-s-policy-fns x64 (cdr fs) entries labels allow-ext)))))
+;; Report the exact rejected opcode rather than silently dropping the module's raw policy.
+(def- xav-raw-s-policy-insts ((x64 bool) (xs list) (ll xai-str-set) (entries xai-str-set) (labels xai-str-set) (fn str) (i i64) (allow-ext bool)) -> (? str)
+  (cond
+    ((null xs) nil)
+    ((if x64 (xav-amir-raw-s-insts-p (list (car xs)) ll entries labels allow-ext) (xav-a64-raw-s-ins-ok-p (car xs) ll entries allow-ext))
+     (xav-raw-s-policy-insts x64 (cdr xs) ll entries labels fn (fx+ i 1) allow-ext))
+    (t
+     (cat fn "@" (str i) ": raw Alien-S forbids instruction " (format-sexp (car xs))
+          (cond ((or (equal (car (car xs)) 59) (eq (car (car xs)) 'blr))
+                 (if allow-ext " (indirect call)" " (indirect call requires --allow-extern-c)"))
+                ((member (car (car xs)) '(70 71)) " (cross-unit access)") (t ""))))))
 
 ;; True when every return rep in `rreps` is `"i64"` (or `"f32"`/`"f64"` when `fp-ok`).
 (def xav-fs-p3-ret-reps-ok-p (rreps (fp-ok bool)) -> bool
@@ -55,7 +142,7 @@
 (def- xav-fs-p3-void-sig-p (sig) -> bool
   (and (pairp sig) (fx= (xav-list-len sig) 4) (pairp (nth 2 sig)) (equal (xav-air-id (car (nth 2 sig))) "rets") (null (cdr (nth 2 sig)))))
 
-;; Extract per-function return-class map `{fn-name -> 0..5}` (5 = `void`, an empty `(rets)`) from `tier2-v1` headers of raw `x64-alien-s` `fents`.
+;; Extract native return classes `{fn-name -> 0..5}` (5 = `void`, an empty `(rets)`) from raw x86-64/AArch64 `tier2-v1` headers.
 (def- xav-fs-p3-ret-cls-loop ((fents list) (allow-fp bool) (m xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp fents))
     m

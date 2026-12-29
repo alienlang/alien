@@ -1049,7 +1049,7 @@
         (ipra-call-p
          (let ((xc (cond ((or (fx= raw-rc 1) (fx= raw-rc 4)) 1) ((fx= raw-rc 3) 3)
                          ((fx= raw-rc -1) (xav-rt-raw-s-fp-def rt-tbls tgt)) (t 0))))
-           (values (fxand (fxand w-ipra 4039) (fxxor ipra-clr 65535)) ipra-clr
+           (values (fxor (if (fx= raw-rc 5) 1 0) (fxand (fxand w-ipra 4039) (fxxor ipra-clr 65535))) ipra-clr
              (if (fx= (fxand w-ipra 65536) 0) 0 (fxand 65535 (fxxor xc 65535))) xc)))
         ((and (xav-rt-raw-s-p rt-tbls) (fx= (car ins) 9) (stringp tgt) (not (string-eq-at tgt 0 "rt_")))
          (xav-amir-raw-s-call-clob tgt rt-tbls))
@@ -1124,7 +1124,7 @@
              (nfpm0 (if (xav-fpm-bare-p fpm)
                       fpm
                       (xav-amir-llbl-clr
-                        (if is-pres (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm wcall)))
+                        (if is-pres (xav-fpm-del-mask fpm wcall) (xav-fpm-catch-changed (xav-fpm-del-mask fpm (if (fx= raw-rc 5) (fxand wcall -2) wcall))))
                         (cond (is-pres wcall) ((equal tgt "rt_tail_guard_chk") 0) (r0-keep (fxand gclr -2)) (t gclr)))))
              (nfpm1 (xav-amir-pkv-step-call (if is-pres keep 49160) tgt (xav-rt-tbl rt-tbls 28 nil) fpm
                       (xav-amir-t2-step-call (if is-pres keep 49160) tgt
@@ -2180,10 +2180,13 @@
                        (need i64) (bcache (!vec any)))
   (cond
     ((null wl)
-     (if has-jtbl-meta
-       (let ((uerr (xav-amir-check-unreached-jtbls (map-keys jtbl-map) seen-jtbls fn-name)))
-         (if (null uerr) (values t "OK") (values nil uerr)))
-       (values t "OK")))
+     (let ((ie (xav-amir-unreach-indirect-err imap bmap in-states 0 nb fn-name)))
+       (cond
+         (ie (values nil (str ie)))
+         (has-jtbl-meta
+          (let ((uerr (xav-amir-check-unreached-jtbls (map-keys jtbl-map) seen-jtbls fn-name)))
+            (if (null uerr) (values t "OK") (values nil uerr))))
+         (t (values t "OK")))))
     ((fx<= steps 0) (values nil (cat fn-name ": AIR MIR CFG verifier exceeded iteration bound")))
     (t
      (let* ((b (car wl))
@@ -2547,6 +2550,8 @@
           (not (xav-dump-syscall-abi-elem-p (nth 5 form)))
           (not (xav-fs-elf-manifest-elem-p (nth 5 form))) (not (xav-mir-extc-elem-p (nth 5 form))))
      (values nil "rt-air-v1 requires linked-image verification with --image" 0 0 0))
+    ((and (pairp (xav-mir-dump-root-of form "x64")) (xav-native-empty-mir-err form))
+     (values nil (str (xav-native-empty-mir-err form)) 0 0 0))
     ((pairp (xav-mir-dump-root-of form "x64"))
      (bind (hw-err form hw-set fx-callees) (xav-amir-prep-hw-isr-form form rt-tbls)
        (if (not (null hw-err))
@@ -2592,7 +2597,8 @@
                             (xav-mir-parse-extc form "x64" mode hmod lmod fn-entries rt-tbls)
                             (let* ((bopts (if (or (fx> (map-len extc-set) 0) (not (null ext-m))) (cons bopts0 (cons extc-set ext-m)) bopts0))
                                    (extc-res (xav-extc-check-mod-fns-ex "x64" mir-fns (nth 4 form) extc-set (xav-rt-allow-fp-simd-p rt-tbls) allow-ext-s v2-p rt-tbls))
-                                   (d4a-err (or (if (not ec-ok) ec-err nil)
+                                   (d4a-err (or (xav-raw-s-policy-err t mode hmod lmod mir-fns fn-entries code-lbls rt-tbls)
+                                                 (if (not ec-ok) ec-err nil)
                                                 (if (and (not v2-p) (mapp ext-m) (fx> (map-len ext-m) 0))
                                                   "-v1 xa-air-mir-dump root is disallowed with --allow-extern-leaf (use xa-air-mir-dump-v2)" nil)
                                                 (if (and (not strict-p) (or (not (null hmod)) (not (null lmod)))) (xav-amir-check-unpriv-d4a-fns mir-fns) nil)

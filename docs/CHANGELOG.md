@@ -144,6 +144,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   are also faster, because they no longer walk the list of those writers.
 - The Wasm32 leaf body and leaf inline tests also check Homebrew's `llvm@18` and `lld` kegs for `wasm-ld` on macOS, matching `wasm32_leaf_size_test.aln`.
 - The Wasm32 SIMD loop test now checks the same Homebrew LLVM and LLD kegs, including `llvm@18`, for `wasm-ld` on macOS.
+- `alien-ir-verify` destroys undefined integer results after local and external `void` and FP-only calls, while
+  permitting harmless unused integer lanes in FP-only callees and retaining caller address refusal taint.
+  Native checks cover raw-mode routing, narrow address-register cases, empty dumps and unreachable indirect
+  branches. Broader global, mask, memory and FP taint detours remain a separate soundness issue.
 - Added `lib/checked_mods/flatbuffers_checked.aln`, a pure, allocation-free FlatBuffers validator and emitter. It checks
   roots, vtables, fields, vectors and strings, and walks nested tables described by a small schema under depth and work
   limits, so deep chains and shared subtrees cannot run away. The suite compares it with `data.flatbuffers` on truncated

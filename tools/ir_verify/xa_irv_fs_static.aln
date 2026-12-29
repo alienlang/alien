@@ -2740,7 +2740,9 @@
           (xav-sd-summarize (cdr order) fm x64 rows
             (put sums nm (vec (xav-sd-livein insts x64 sums fm) (xav-sd-clobber insts x64 sums fm lm 0)
                               (at a 3) (at a 4) (equal (str (nth 3 fe)) "isr")
-                              (xav-sd-must-clob insts x64 (put sums "\ncli-sigs" (vec (get-or rows "\ncli-sigs" nil) nm)) fm)))
+                              ;; Void supplies no fresh scalar result, even when the body writes register 0.
+                              (fxand (xav-sd-must-clob insts x64 (put sums "\ncli-sigs" (vec (get-or rows "\ncli-sigs" nil) nm)) fm)
+                                (if (fx= (get-or (xav-fs-p3-raw-s-ret-cls-map (list fe) t) nm -1) 5) -2 -1))))
             (at a 2) ext-m))))))
 
 ;;; ---- Label binding, ISR/TLS exclusivity, and Tier-B rewrite ----

@@ -386,7 +386,7 @@
 ;; Build the default 2-leaf AArch64 freestanding MIR dump (with or without an unreachable dead tail in `helper`).
 (def- xav-sip-a64-fs-dump ((dead-p bool) (tgt str) (al i64) (rb str) (tsz i64) (hsz i64) (ksz i64) (koff i64)) -> list
   (xav-sip-a64-fs-dump-h
-    (if dead-p '((lbl "helper") (add-i 0 0 1) (ret) (lbl 99) (str-x 0 28 0) (ret))
+    (if dead-p '((lbl "helper") (add-i 0 0 1) (ret) (lbl 99) (str-x 0 1 0) (ret))
       '((lbl "helper") (add-i 0 0 1) (ret)))
     nil tgt al rb tsz 0 hsz ksz koff nil (list (list "xbx_dr_fs_u_0" 0 (len rb)))))
 
@@ -460,15 +460,15 @@
   (let* ((ro1 (list (list "xbx_dr_fs_u_0" 0 (len rb))))
          (d-pt-st (xav-sip-a64-fs-dump-h
                     '((lbl "helper") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 11) (bl "rt_prim_oob")
-                      (str-x 0 28 0) (lbl 11) (ldp-post 29 30 31 2) (ret))
+                      (str-x 0 1 0) (lbl 11) (ldp-post 29 30 31 2) (ret))
                     '((4 (rt trap) 0)) "aarch64-none" 32 rb 96 0 28 64 32 0 ro1))
          (d-pt-br (xav-sip-a64-fs-dump-h
                     '((lbl "helper") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 11) (bl "rt_prim_oob")
-                      (b 99) (lbl 99) (str-x 0 28 0) (lbl 11) (ldp-post 29 30 31 2) (ret))
+                      (b 99) (lbl 99) (str-x 0 1 0) (lbl 11) (ldp-post 29 30 31 2) (ret))
                     '((4 (rt trap) 0)) "aarch64-none" 32 rb 96 0 32 64 32 0 ro1))
          (d-cpr (xav-sip-a64-fs-dump-h
                   '((lbl "helper") (movz 1 0 0) (movz 2 1 0) (cmp-r 1 2) (bcond "eq" 99)
-                    (add-i 0 0 1) (ret) (lbl 99) (str-x 0 28 0) (ret))
+                    (add-i 0 0 1) (ret) (lbl 99) (str-x 0 1 0) (ret))
                   nil "aarch64-none" 32 rb 96 0 32 64 32 nil ro1))
          (h-ok '((lbl "helper") (cbz 0 11) (bl "rt_prim_oob") (brk 0) (lbl 11) (add-i 0 0 1) (ret)))
          (d-tok0 (xav-sip-a64-fs-dump-h h-ok '((2 (rt trap) 0)) "aarch64-none" 32 rb 128 0 20 64 32 96 ro1)))
@@ -529,12 +529,27 @@
                             (xav-sip-a64-shdr 29 3 0 0 sto (len strtab) 0 0 1 0)
                             (xav-sip-a64-shdr 37 3 0 0 shso (len shstr) 0 0 1 0)))))))
 
+;; Preserve the same binding negatives with ordinary MIR and with an explicit AIR-L module.
+(def- xav-sip-a64-nonraw ((d list) (air bool)) -> list
+  (let* ((m (nth 5 d)) (rows (nth 6 m)) (h (nth 0 rows)) (k (nth 1 rows)))
+    (list (nth 0 d) "a64" nil
+      (if air '(air-module m
+        (func "xfn_helper" ((x i64)) -> (i64) (block entry ((x i64)) (ret x)))
+        (func "xfn_kmain" ((x i64)) -> (i64) (block entry ((x i64)) (ret x)))) nil)
+      (xav-sip-a64-nonraw-names (nth 4 d))
+      (list (nth 0 m) (nth 1 m) (nth 2 m) "xfn_kmain" (nth 4 m) (nth 5 m)
+        (list (cons "xfn_helper" (cdr h)) (cons "xfn_kmain" (cdr k))) (nth 7 m) (nth 8 m)))))
+;; Ordinary AArch64 function labels use the user-code namespace, unlike raw exported leaf names.
+(def- xav-sip-a64-nonraw-names (x) -> any
+  (cond ((equal x "helper") "xfn_helper") ((equal x "kmain") "xfn_kmain")
+    ((pairp x) (cons (xav-sip-a64-nonraw-names (car x)) (xav-sip-a64-nonraw-names (cdr x)))) (t x)))
+
 ;; R3 seal tests: unvisited label-only vs real dead ops, MIR jump-table rejection, 3-seg RW .rodata rejection,
 ;; `.symtab`/`.strtab` header invariants, and 7-element AArch64 dump `(a64-target ...)` enforcement.
 (def- xav-sip-test-a64-r3-seal ((comp str) (td str) (rb str) (tb1 str) (elf str) (d-ok list) (rt list)) -> str (!fs !exec)
   (let* ((ro1 (list (list "xbx_dr_fs_u_0" 0 (len rb))))
          (d-lbl-ok (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret) (lbl 99)) nil "aarch64-none" 32 rb 96 0 8 64 32 nil ro1))
-         (d-lbl-bad (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret) (lbl 50) (str-x 0 28 0) (ret)) nil "aarch64-none" 32 rb 96 0 16 64 32 nil ro1))
+         (d-lbl-bad (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret) (lbl 50) (str-x 0 1 0) (ret)) nil "aarch64-none" 32 rb 96 0 16 64 32 nil ro1))
          (man-ok (nth 5 d-ok))
          (d7-ok (list (nth 0 d-ok) (nth 1 d-ok) (nth 2 d-ok) (nth 3 d-ok) (nth 4 d-ok) '(a64-target "aarch64-none" "") man-ok))
          (d7-app (list (nth 0 d-ok) (nth 1 d-ok) (nth 2 d-ok) (nth 3 d-ok) (nth 4 d-ok) '(a64-target "aarch64-apple-none" "") man-ok))
@@ -564,6 +579,12 @@
                    (list "lbl-then-store-neg" elf d-lbl-bad "unreachable AArch64 instruction")
                    (list "jtbl-mir-neg" elf (funcall mk-jt '(".La0" ".La1")) "unauthenticated MIR jump tables")
                    (list "jtbl-swapped-neg" elf (funcall mk-jt '(".La1" ".La0")) "unauthenticated MIR jump tables")
+                   (list "lbl-then-store-nonraw" elf (xav-sip-a64-nonraw d-lbl-bad nil) "unreachable AArch64 instruction")
+                   (list "lbl-then-store-air" elf (xav-sip-a64-nonraw d-lbl-bad t) "unreachable AArch64 instruction")
+                   (list "jtbl-mir-nonraw" elf (xav-sip-a64-nonraw (funcall mk-jt '(".La0" ".La1")) nil) "unauthenticated MIR jump tables")
+                   (list "jtbl-mir-air" elf (xav-sip-a64-nonraw (funcall mk-jt '(".La0" ".La1")) t) "unauthenticated MIR jump tables")
+                   (list "jtbl-swapped-nonraw" elf (xav-sip-a64-nonraw (funcall mk-jt '(".La1" ".La0")) nil) "unauthenticated MIR jump tables")
+                   (list "jtbl-swapped-air" elf (xav-sip-a64-nonraw (funcall mk-jt '(".La1" ".La0")) t) "unauthenticated MIR jump tables")
                    (list "rodata-rw-3seg-neg" elf-3seg d-3seg "PF_R PT_LOAD segment")
                    (list "rodata-off-oob-neg" elf d-ro-oob "outside hashed R .rodata bounds")
                    (list "dup-symtab-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 4 1107296256 0 2) d-ok "duplicate SHT_SYMTAB")
