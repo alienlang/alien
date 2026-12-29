@@ -1,0 +1,140 @@
+(import base64_checked :as b64)
+
+;; Print a named result on one ASCII line.
+(def- row ((name str) (value str)) -> unit !io
+  (print (cat name "=" value)))
+
+;; Copy raw bytes into a vector, preserving values above ASCII.
+(def- copy-bytes ((s str) (i i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i (len s)) out
+    (copy-bytes s (fx+ i 1) (u8-vec-set out i (byte s i)))))
+
+;; Put a payload between different, nonzero input sentinels.
+(def- framed ((payload str)) -> u8-vec
+  (let ((s (cat "<!:" payload ":?>")))
+    (copy-bytes s 0 (u8-vec-make (len s) 0))))
+
+;; Generate a repeatable long input crossing many quantum boundaries.
+(def- sample ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (sample (fx+ i 1) n (strbuf-push-byte! out (fxand (fx+ (fx* i 73) 29) 255)))))
+
+;; Give each destination position a distinct initial byte within a short period.
+(def- fill ((i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i (u8-vec-len out)) out
+    (fill (fx+ i 1) (u8-vec-set out i (fx+ 160 (fxand i 31))))))
+
+;; Serialize the entire destination, including the bytes before and after the write.
+(def- hex ((out u8-vec) (i i64) (s !strbuf)) -> str
+  (if (fx>= i (u8-vec-len out)) (strbuf-to-str s)
+    (let ((b (u8-vec-ref out i)) (digits "0123456789abcdef"))
+      (hex out (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! s (byte digits (fxshr b 4)))
+          (byte digits (fxand b 15)))))))
+
+;; Render every metadata slot, including two sentinel slots after the documented span.
+(def- metadata ((m i64-vec) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (i64-vec-len m)) (strbuf-to-str out)
+    (metadata m (fx+ i 1)
+      (strbuf-push-str! out (cat (if (fx= i 0) "" ",") (str (i64-vec-ref m i)))))))
+
+;; Exercise each flag byte and the immediate values outside the flag range.
+(def- flags-rows ((flags i64)) -> i64 !io
+  (if (fx> flags 33) 0
+    (progn
+      (row (cat "flags-" (str flags))
+        (cat (if (b64/b64-flags-valid? flags) "1" "0") ":"
+             (if (b64/b32-flags-valid? flags) "1" "0")))
+      (flags-rows (fx+ flags 1)))))
+
+;; Test size arithmetic at the span limit without allocating a span that big.
+(def- size-rows () -> unit !io
+  (let ((cap (fxshl 1 50)))
+    (progn
+      (row "size-b64-below" (str (b64/b64-encoded-size (fx- cap 1) 18)))
+      (row "size-b64-at" (str (b64/b64-encoded-size cap 18)))
+      (row "size-b64-above" (str (b64/b64-encoded-size (fx+ cap 1) 18)))
+      (row "size-b32-below" (str (b64/b32-encoded-size (fx- cap 1) 24)))
+      (row "size-b32-at" (str (b64/b32-encoded-size cap 24)))
+      (row "size-b32-above" (str (b64/b32-encoded-size (fx+ cap 1) 24)))
+      (row "size-negative" (str (b64/b64-encoded-size -1 19)))
+      (row "size-zero" (str (b64/b64-encoded-size 0 19))))))
+
+;; Print the encoder's requested size and its complete destination buffer.
+(def- encode-row ((name str) (base32 bool) (payload str) (flags i64)
+                  (wp i64) (size i64)) -> unit !io
+  (let* ((src (framed payload)) (start (len "<!:")) (n (len payload))
+         (expected-size (if base32 (b64/b32-encoded-size n flags) (b64/b64-encoded-size n flags)))
+         ((out !u8-vec) (fill 0 (u8-vec-make size 0)))
+         (result (if base32 (b64/b32-encode-into out wp src start n flags)
+                   (b64/b64-encode-into out wp src start n flags))))
+    (row name (cat (str expected-size) ":" (hex result 0 (strbuf-new (fx* size 2)))))))
+
+;; Exercise alphabet choice, tail widths, and a destination one byte too short.
+(def- encode-rows () -> unit !io
+  (let ((high (cat (bytes-byte 251) (bytes-byte 255) (bytes-byte 239) "_!")))
+    (progn
+      (encode-row "enc64-standard" nil high 16 2 15)
+      (encode-row "enc64-url" nil high 17 2 15)
+      (encode-row "enc64-unpadded" nil high 19 2 15)
+      (encode-row "enc64-empty" nil "" 16 2 7)
+      (encode-row "enc64-room-at" nil "ab" 16 2 6)
+      (encode-row "enc64-room-below" nil "ab" 16 2 5)
+      (encode-row "enc64-left-neighbour" nil "ab" 16 0 9)
+      (encode-row "enc64-left-refused" nil "ab" 16 -1 9)
+      (encode-row "enc32-tail-one" t "f" 16 2 13)
+      (encode-row "enc32-tail-two" t "fo" 16 2 13)
+      (encode-row "enc32-tail-three" t "foo" 16 2 13)
+      (encode-row "enc32-tail-four" t "foob" 16 2 13)
+      (encode-row "enc32-full" t "fooba" 16 2 13)
+      (encode-row "enc32-unpadded" t high 18 2 13)
+      (encode-row "enc32-refused-url" t high 19 2 13)
+      (encode-row "enc64-long" nil (sample 0 193 (strbuf-new 193)) 19 2 262))))
+
+;; Print the scanner metadata and the decoder's full destination for the same input span.
+(def- decode-row ((name str) (base32 bool) (text str) (flags i64) (size i64) (meta-size i64)) -> unit !io
+  (let* ((src (framed text)) (start (len "<!:")) (n (len text)) (end (fx+ start n))
+         ((m !i64-vec) (i64-vec-make meta-size 99))
+         (meta (if base32 (b64/b32-validate-into src start end flags m)
+                 (b64/b64-validate-into src start end flags m)))
+         ((out !u8-vec) (fill 0 (u8-vec-make size 0)))
+         (result (if base32 (b64/b32-decode-into out 2 src start n flags)
+                   (b64/b64-decode-into out 2 src start n flags))))
+    (row name (cat (metadata meta 0 (strbuf-new 48)) ":" (hex result 0 (strbuf-new (fx* size 2)))))))
+
+;; Exercise one-factor refusal neighbours and the corresponding complete buffers.
+(def- decode-rows () -> unit !io
+  (progn
+    (decode-row "dec64-canonical" nil "Zg==" 16 8 12)
+    (decode-row "dec64-unused-bits" nil "Zh==" 16 8 12)
+    (decode-row "dec64-lax-bits" nil "Zh==" 0 8 12)
+    (decode-row "dec64-required-pad" nil "Zg" 16 8 12)
+    (decode-row "dec64-optional-pad" nil "Zg" 20 8 12)
+    (decode-row "dec64-pad-cut" nil "Zg=" 16 8 12)
+    (decode-row "dec64-pad-extra" nil "Zg===" 16 8 12)
+    (decode-row "dec64-pad-forbidden" nil "Zg==" 18 8 12)
+    (decode-row "dec64-bad-tail" nil "Z" 18 8 12)
+    (decode-row "dec64-no-symbol-before-pad" nil "=" 16 8 12)
+    (decode-row "dec64-ws" nil "Zg= \t\r\n=" 24 8 12)
+    (decode-row "dec64-ws-refused" nil "Zg= \t\r\n=" 16 8 12)
+    (decode-row "dec64-url" nil "-_8=" 17 8 12)
+    (decode-row "dec64-url-refused" nil "-_8=" 16 8 12)
+    (decode-row "dec64-standard" nil "+/8=" 16 8 12)
+    (decode-row "dec64-standard-refused" nil "+/8=" 17 8 12)
+    (decode-row "dec64-room-at" nil "Zm9v" 16 5 12)
+    (decode-row "dec64-room-below" nil "Zm9v" 16 4 12)
+    (decode-row "dec64-meta-at" nil "Zg==" 16 8 10)
+    (decode-row "dec64-meta-below" nil "Zg==" 16 8 9)
+    (decode-row "dec64-meta-above" nil "Zg==" 16 8 11)
+    (decode-row "dec32-pad" t "MZXW6YQ=" 16 11 12)
+    (decode-row "dec32-pad-bits" t "MZXW6YR=" 16 11 12)
+    (decode-row "dec32-unpadded" t "MZXW6YQ" 18 11 12)
+    (decode-row "dec32-unpadded-required" t "MZXW6YQ" 16 11 12)
+    (decode-row "dec32-bad-tail" t "MZX" 18 11 12)
+    (decode-row "dec32-lowercase" t "mZXW6YQ=" 16 11 12)
+    (decode-row "dec32-url-refused" t "MZXW6YQ=" 17 11 12)
+    (decode-row "dec32-empty" t "" 16 11 12)))
+
+;; Emit the rows in golden transcript order.
+(def xa-cli-main () -> i64 !io
+  (progn (flags-rows -2) (size-rows) (encode-rows) (decode-rows) (print "complete") 0))
