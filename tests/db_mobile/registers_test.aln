@@ -124,7 +124,8 @@
     (and (fx= (rg/reg-err-code (rg/RegBadArg)) 1) (fx= (rg/reg-err-code (rg/RegBadStamp)) 2)
          (fx= (rg/reg-err-code (rg/RegClockExhausted)) 3) (fx= (rg/reg-err-code (rg/RegSchemaErr)) 4)
          (fx= (rg/reg-err-code (rg/RegInvalidRow)) 5) (fx> (len (rg/reg-err-msg (rg/RegClockExhausted))) 5)
-         ;; Pinned on purpose: the other tests take the skew limit from the constant and would follow a change.
+         ;; Pinned on purpose, the end of the clock and the skew limit: the other tests take both from the constants and
+         ;; would follow a change.
          (fx= (rg/HLC-CEILING-MS) 17523466567680) (fx= skew 86400000)
          (all-of (list (vec 2 1 1) (vec 1 2 -1) (vec 1 1 0))
            (lambda (row)
