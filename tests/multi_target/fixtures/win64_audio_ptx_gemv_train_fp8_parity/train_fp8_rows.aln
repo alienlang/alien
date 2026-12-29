@@ -1,0 +1,8 @@
+(import observe :as o)
+(import train_ptx_fp8 :as fp8)
+
+;; Print the rows of the training kernels with numbers of 8 bits.
+(def xa-cli-main () -> i64 !io
+  (o/report (string-join (fp8/emit-train-fp8-kernels) "\n")
+    (list "parameter" "argument" "shared" "label" "branch" "test" "load" "store" "exchange"
+      "round" "clamp" "constant" "number" "address" "fault" "snapshot")))

@@ -1,0 +1,8 @@
+(import audio_gpu_ptx_decode_gemv :as gemv)
+(import observe :as o)
+
+;; Print the rows of the decoder kernels.
+(def xa-cli-main () -> i64 !io
+  (o/report (string-join (gemv/emit-decode-gemv-kernels) "\n")
+    (list "parameter" "argument" "shared" "label" "branch" "test" "load" "store" "exchange"
+      "halves" "product" "constant" "number" "fault" "snapshot")))
