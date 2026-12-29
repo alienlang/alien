@@ -308,6 +308,25 @@ not read ALNNMB1 or Parquet files directly.
 
 ---
 
+### Known problem: durable HTAP tables can miss changes (`dw.db_cdc_actor`)
+
+This concerns tables on disk: `dw-htap-durable-start`, and `mvc-dw-durable-start` on top of it. AlienDB itself keeps
+every change.
+- **An update or a delete can fail to reach the files.** The table is stored in chunks of 2,048 rows. When a change makes
+  a chunk shorter and another chunk follows it in the same stripe, the flush fails with `non-canonical chunk grid`. A
+  stripe that is stored as one chunk isn't affected, nor are changes that only append.
+- **Later answers can hide it.** Depending on `flush-every`, a later push or flush returns `ok`, or even a new version,
+  without the failed change. So neither an `ok` nor a higher version proves that the table is complete: a push or a flush
+  that has returned an error counts.
+- **AlienMVC:** once a flush has moved the transaction number of the files above 0, `mvc-dw-durable-start` in the same
+  directory is refused as "behind". A change to another table of the database is enough for that. While the number is
+  still 0, the start succeeds but writes nothing, so a change that failed before is still missing.
+
+**What to do after an error:** start the table from the current snapshot of the database in a new, empty directory, and
+let the readers use that one. This wrote all rows in every case that was tried. A start in the old directory can succeed
+and write nothing, because it takes an equal transaction number for equal rows. To check a directory, read a changed row from it: the version
+and the transaction number can be the same in a complete and an incomplete one.
+
 ## 6. Further Reading
 
 - **[AlienDW Design Specification](designs/db/alien-dw-design.md)**:
