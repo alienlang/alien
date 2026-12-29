@@ -1275,6 +1275,95 @@
     (free! r b)
     (free! r sentinel)))
 
+;; Fail an exact-limit case under its own short name, even when the
+;; wire line itself carries thousands of entries.
+(def- limit-check ((label str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL: " label))))
+
+;; Run the accepted side of a limit, naming the case rather than the line.
+(def- limit-send ((r Rig) (label str) (line str)) -> any (!ffi !dyn)
+  (let ((res (send r line)))
+    (if (eq (car res) 'ok) (cdr res)
+      (error (cat "FAIL: " label ": " (rt/rterr-code (cdr res)) ": " (rt/rterr-msg (cdr res)))))))
+
+;; Refuse the far side of a limit with its exact code, and leave no tensor behind.
+(def- limit-err ((r Rig) (label str) (line str) (code str) (msg str)) -> i64 (!ffi !dyn)
+  (let* ((before (live r)) (res (send r line)))
+    (if (eq (car res) 'ok) (error (cat "FAIL: " label ": expected " code ", got ok")) 0)
+    (limit-check (cat label ": expected " code ": " msg ", got " (rt/rterr-code (cdr res)) ": " (rt/rterr-msg (cdr res))) (equal (rt/rterr-code (cdr res)) code))
+    (limit-check (cat label ": expected " code ": " msg ", got " (rt/rterr-code (cdr res)) ": " (rt/rterr-msg (cdr res))) (equal (rt/rterr-msg (cdr res)) msg))
+    (limit-check (cat label " leaves no tensor") (fx= before (live r)))))
+
+;; Exact limits in parsing, splitting, clamping and indexing. The
+;; broader cases sit well inside or well outside these bounds, so
+;; each pair below runs the limit itself and then one step past it.
+(def- test-exact-limits ((r Rig)) -> i64 (!ffi !dyn)
+  (let* ((x (tensor r 2 '(2 3) '(1 2 3 4 5 6)))
+         (f (tensor r 0 '(3) '(-5.0 0.25 7.0)))
+         (flat (tensor r 0 '(6) '(1.0 2.0 3.0 4.0 5.0 6.0)))
+         (idx (tensor r 2 '(1) '(0))))
+    ;; A list at the cap still parses. PERMUTE then rejects it for
+    ;; the repeated axis, which is how the cap stays observable
+    ;; without building a tensor with thousands of axes.
+    (limit-err r "integer list of 4096 entries parses"
+               (cat "PERMUTE " x " " (string-join (repeat 4096 "0") ","))
+               "BAD_ARG" "repeated dim 0")
+    (limit-err r "integer list of 4097 entries"
+               (cat "PERMUTE " x " " (string-join (repeat 4097 "0") ","))
+               "ERR_PARSE" "too many entries in dims")
+    ;; Seven singleton axes plus a pair of elements fill rank 8.
+    (let* ((h (str (limit-send r "copy_strided rank 8"
+                               (cat "COPY_STRIDED " flat " 8 0 1,1,1,1,1,1,1,2 0,0,0,0,0,0,0,1 2 0 0,0,0,0,0,0,0,1"))))
+           (out (slot r h)))
+      (limit-check "copy_strided rank 8 shape" (equal (rt/tensorslot-shape out) '(2)))
+      (limit-check "copy_strided rank 8 values"
+                   (equal (peek-all 0 (rt/tensorslot-host-ptr out) 2 nil) '(1.0 2.0))))
+    (limit-err r "copy_strided rank 9"
+               (cat "COPY_STRIDED " flat " 9 0 1,1,1,1,1,1,1,1,2 0,0,0,0,0,0,0,0,1 2 0 0,0,0,0,0,0,0,0,1")
+               "ERR_PARSE" "copy_strided needs rank 1 to 8 and matching lists")
+    ;; Empty rows keep a full-size split cheap while the piece count,
+    ;; the reply length and the end pieces all stay real.
+    (let* ((wide (str (limit-send r "split fixture" "ZEROS f32 0,4096")))
+           (pieces (limit-send r "split into 4096 pieces" (cat "SPLIT " wide " 1 1"))))
+      (limit-check "split returns 4096 pieces" (fx= (length pieces) 4096))
+      (limit-check "first split piece" (equal (rt/tensorslot-shape (slot r (str (car pieces)))) '(0 1)))
+      (limit-check "last split piece"
+                   (equal (rt/tensorslot-shape (slot r (str (nth 4095 pieces)))) '(0 1))))
+    (limit-err r "split into 4097 pieces"
+               (cat "SPLIT " (str (limit-send r "wide split fixture" "ZEROS f32 0,4097")) " 1 1")
+               "ERR_OOM" "split makes more than 4096 pieces")
+    ;; The low clamp bound already has a NaN case. The high bound
+    ;; needs its own, since one check covers both only by accident.
+    (let ((out (slot r (str (limit-send r "clamp with a finite high bound" (cat "CLAMP " f " -1 1"))))))
+      (limit-check "clamp finite bounds"
+                   (equal (peek-all 0 (rt/tensorslot-host-ptr out) 3 nil) '(-1.0 0.25 1.0))))
+    (limit-err r "clamp with a NaN high bound" (cat "CLAMP " f " -1 nan")
+               "BAD_ARG" "clamp bounds must not be NaN")
+    (let ((out (slot r (str (limit-send r "i32 scalar at its maximum" "FULL i32 2 2147483647")))))
+      (limit-check "i32 maximum stored"
+                   (equal (peek-all 2 (rt/tensorslot-host-ptr out) 2 nil) '(2147483647 2147483647))))
+    (limit-err r "i32 scalar one past its maximum" "FULL i32 1 2147483648"
+               "ERR_PARSE" "invalid i32 scalar for value: 2147483648")
+    ;; Asking for row 0 only keeps the far side safe to describe:
+    ;; the claim itself is one element larger than the table.
+    (let ((out (slot r (str (limit-send r "gather table of exactly its numel"
+                                        (cat "GATHER " flat " " idx " 6 1"))))))
+      (limit-check "gather exact table shape" (equal (rt/tensorslot-shape out) '(1 1)))
+      (limit-check "gather exact table value"
+                   (equal (peek-all 0 (rt/tensorslot-host-ptr out) 1 nil) '(1.0))))
+    (limit-err r "gather table one element past its numel"
+               (cat "GATHER " flat " " idx " 7 1")
+               "BAD_ARG" "gather table is smaller than rows x cols")
+    ;; A reduction that's one element short would still run happily
+    ;; over a prefix. Equality, not just an upper bound, is the rule.
+    (let ((out (slot r (str (limit-send r "reduce_axis over exactly its numel"
+                                        (cat "REDUCE_AXIS sum " flat " 1 6 1"))))))
+      (limit-check "reduce_axis exact sum"
+                   (equal (peek-all 0 (rt/tensorslot-host-ptr out) 1 nil) '(21.0))))
+    (limit-err r "reduce_axis one element short"
+               (cat "REDUCE_AXIS sum " flat " 1 5 1")
+               "SHAPE_MISMATCH" "reduce_axis numel mismatch")))
+
 ;; Verbs shared by the whole registry: names, arity, and refusal of states no CPU verb may touch.
 (def- test-state ((r Rig)) -> i64 (!ffi !dyn)
   (let ((raw (rt/rtstate-raw (rig-st r))) (x (tensor r 0 '(2) '(1.0 2.0))))
@@ -1368,6 +1457,7 @@
     (group reg test-copy-strided)
     (group reg test-gather)
     (group reg test-scatter)
+    (group reg test-exact-limits)
     (group reg test-state)
     (print "CPU_OPS_ALL_PASSED")
     0))

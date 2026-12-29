@@ -550,6 +550,96 @@
     (ffi-write-i64 (rt/rtstate-raw (fixture-st f)) 32 0)
     (expected x 0 (list 1.0 2.0 3.0) (value-tol f) "rejections leave inputs untouched")))
 
+;; Refuse one side of an exact fused limit with its stable code and diagnostic.
+(def- limit-rejects ((f Fixture) (label str) (name str) (args (list str)) (code str) (msg str)) -> i64 (!ffi !dyn)
+  (let ((r (rt/verb-dispatch (fixture-reg f) (fixture-st f) name args)))
+    (if (eq (car r) 'err)
+      (check (and (equal (rt/rterr-code (cdr r)) code) (equal (rt/rterr-msg (cdr r)) msg))
+             (cat label ": expected " code ": " msg ", got " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))
+      (error (cat "[FAIL] " label ": expected " code ", got ok")))))
+
+;; Build a chain of identical steps without spelling the limit out by hand.
+(def- neg-steps ((n i64)) -> (list str)
+  (if (fx<= n 0) nil (cons "neg" (neg-steps (fx- n 1)))))
+
+;; Pin fused limits that broader shape and error cases don't reach exactly.
+;; Each pair runs the accepted limit itself, then asks for one step past it.
+(def- test-exact-limits ((f Fixture)) -> i64 (!ffi !dyn)
+  (let* ((y (tensor f (list 2) (list 1.0 -2.0)))
+         (one (tensor f (list 1) (list 1.0)))
+         (zero (tensor f (list 1) (list 0.0)))
+         (empty (tensor f (list 0) nil))
+         (tol (value-tol f)))
+    ;; Zero rows are fine, but a row still needs a width to normalize.
+    ;; The empty batch keeps this about the guard, not the kernel.
+    (let ((batch (tensor f (list 0 1) nil)))
+      (check (equal (rt/tensorslot-shape
+                      (call f "CPU_RMSNORM_FWD" (list (h batch) (h one) "0" "1" "0.0625")))
+                    (list 0 1))
+             "RMSNorm width 1 with no rows"))
+    (limit-rejects f "RMSNorm width 0" "CPU_RMSNORM_FWD"
+                   (list (h empty) (h empty) "0" "0" "0.0625")
+                   "ERR_INVALID_ARG" "invalid normalization dimensions or epsilon")
+    ;; An even number of negations is the identity. That makes the
+    ;; sixteen-step chain easy to check without a reference kernel.
+    (expected (call f "CPU_ELEMWISE_CHAIN" (append (list (h y) "16") (neg-steps 16)))
+              0 (list 1.0 -2.0) tol "chain with 16 steps")
+    (limit-rejects f "chain with 17 steps" "CPU_ELEMWISE_CHAIN"
+                   (append (list (h y) "17") (neg-steps 17))
+                   "ERR_PARSE" "expected 3..18 arguments")
+    ;; The packed LayerNorm gradient holds dx, dw and db at has_bias=1.
+    (let* ((nx (tensor f (list 1 3) (list 1.0 2.0 4.0)))
+           (dy (tensor f (list 1 3) (list 0.5 -0.25 1.0)))
+           (w (tensor f (list 3) (list 1.0 1.0 1.0)))
+           (args (list (h dy) (h nx) (h w) "1" "3" "0.0625")))
+      (check (fx= (rt/tensorslot-numel (call f "CPU_LAYERNORM_BWD" (append args (list "1")))) 9)
+             "LayerNorm has_bias 1 packs 9 gradients")
+      (limit-rejects f "LayerNorm has_bias 2" "CPU_LAYERNORM_BWD" (append args (list "2"))
+                     "ERR_INVALID_ARG" "has_bias must be 0 or 1"))
+    ;; The largest signed i64 is a usable ignore marker, and uniform
+    ;; logits over three classes still have loss log(3).
+    (let* ((logits (tensor f (list 1 3) (list 0.0 0.0 0.0))) (tg (labels f (list 1))))
+      (near (at-float (call f "CPU_CROSS_ENTROPY_FWD"
+                            (list (h logits) (h tg) "1" "3" "9223372036854775807")) 0)
+            1.0986122886681098 (f64* tol 4.0) "CE ignore_index at i64 max")
+      (limit-rejects f "CE ignore_index one past i64 max" "CPU_CROSS_ENTROPY_FWD"
+                     (list (h logits) (h tg) "1" "3" "9223372036854775808")
+                     "ERR_INVALID_ARG" "ignore_index is outside signed i64"))
+    ;; A zero gradient leaves the AdamW parameter alone just below beta2=1.
+    (let ((args (list (h one) (h zero) (h zero) (h zero) "0.1" "0.9")))
+      (expected (call f "CPU_ADAMW_STEP" (append args (list "0.999999" "1e-8" "0" "1")))
+                0 (list 1.0 0.0 0.0) tol "AdamW beta2 just below 1")
+      (limit-rejects f "AdamW beta2 of 1" "CPU_ADAMW_STEP"
+                     (append args (list "1" "1e-8" "0" "1"))
+                     "ERR_INVALID_ARG" "invalid AdamW hyperparameters"))
+    ;; One key at head width 1 copies V. A zero head width has no
+    ;; attention row to normalize, even though every buffer is empty.
+    (let ((v (tensor f (list 1) (list 3.0))))
+      (expected (call f "CPU_SDPA_FWD" (list (h one) (h one) (h v) "1" "1" "1" "1" "0" "1"))
+                0 (list 3.0) tol "SDPA head dim 1"))
+    (limit-rejects f "SDPA head dim 0" "CPU_SDPA_FWD"
+                   (list (h empty) (h empty) (h empty) "1" "1" "1" "0" "0" "1")
+                   "ERR_INVALID_ARG" "invalid attention dimensions, scale, or causal flag")
+    ;; An empty sequence isolates the position bound: seq=0 lets
+    ;; pos reach 2^53 itself, where f64 positions stop being exact.
+    (let* ((bx (tensor f (list 0 4) nil)) (norm (tensor f (list 4) (list 1.0 1.0 1.0 1.0)))
+           (square (tensor f (list 4 4) (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0
+                                              0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0)))
+           (kv (tensor f (list 2 4) (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (mlp (tensor f (list 3 4) (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (down (tensor f (list 4 3) (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (weights (list (h bx) (h norm) (h square) (h kv) (h kv) (h square)
+                          (h norm) (h mlp) (h mlp) (h down)))
+           (geom (list "0" "4" "2" "1" "3")))
+      (check (equal (rt/tensorslot-shape
+                      (call f "CPU_LLAMA_BLOCK_FWD"
+                            (append weights (append geom (list "9007199254740992" "0.015" "10000")))))
+                    (list 0 4))
+             "Llama position at 2^53 with an empty sequence")
+      (limit-rejects f "Llama position one past 2^53" "CPU_LLAMA_BLOCK_FWD"
+                     (append weights (append geom (list "9007199254740993" "0.015" "10000")))
+                     "ERR_INVALID_ARG" "invalid Llama block geometry or constants"))))
+
 ;; Report a dtype PASS only after all groups finish, then destroy every fixture allocation.
 (def- suite ((reg rt/VerbRegistry) (dt i64)) -> i64 (!ffi !dyn !io)
   (let* ((st (rt/rt-state-new 1)) (f (make-fixture st reg dt)))
@@ -566,6 +656,7 @@
     (test-llama f)
     (test-llama-groups f)
     (test-stability f)
+    (test-exact-limits f)
     (test-errors f)
     (rt/rt-state-destroy! st)
     (print (cat "[PASS] fused CPU " (rt/dtype-to-str dt) ": forward, gradients, optimizer, Llama, and errors"))

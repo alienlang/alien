@@ -1063,6 +1063,68 @@
            (same-bytes (ptr env packed) (ptr env plain) 0
                        (rt/tensorslot-nbytes (slot env plain))))))
 
+;; True when a verb fails with exactly the expected code and diagnostic.
+(def- err-exact ((env Env) (verb str) (args (list str)) (code str) (msg str)) -> bool (!ffi !dyn)
+  (let ((r (call env verb args)))
+    (if (eq (car r) 'err)
+      (and (equal (rt/rterr-code (cdr r)) code) (equal (rt/rterr-msg (cdr r)) msg))
+      nil)))
+
+;; Buffer limits one element at a time. The broader error cases use
+;; buffers that are far too small, so they can't tell an exact size
+;; check from one that quietly lets the last element go missing. Ones
+;; make every accepted product equal K. The short calls also use
+;; alpha 0 where the verb takes one, which keeps the refusal about
+;; the size check rather than about anything the kernel might read.
+(def- test-exact-limits ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc-const env 0 (list 3 4) 1.0)) (b (alloc-const env 0 (list 4 5) 1.0))
+         (c (alloc-const env 0 (list 3 5) 2.0)) (dims (list "3" "5" "4" "0" "0")))
+    (check "GEMM a of exactly M*K multiplies"
+           (let ((o (ok-h env "GEMM" (cons (s a) (cons (s b) dims)))))
+             (and (equal (shape-of env o) (list 3 5))
+                  (f64= (elem 0 (ptr env o) 0) 4.0) (f64= (elem 0 (ptr env o) 14) 4.0))))
+    (check "GEMM a one element short refuses"
+           (err-exact env "GEMM" (append (cons (s (alloc-const env 0 (list 11) 1.0)) (cons (s b) dims)) (list "0"))
+                      "SHAPE_MISMATCH" "gemm shape mismatch"))
+    (check "GEMM b one element short refuses"
+           (err-exact env "GEMM" (append (cons (s a) (cons (s (alloc-const env 0 (list 19) 1.0)) dims)) (list "0"))
+                      "SHAPE_MISMATCH" "gemm shape mismatch"))
+    (check "GEMM c of exactly M*N joins the epilogue"
+           (let ((o (ok-h env "GEMM" (append (cons (s a) (cons (s b) dims)) (list "1" "1" (s c))))))
+             (and (f64= (elem 0 (ptr env o) 0) 6.0) (f64= (elem 0 (ptr env o) 14) 6.0))))
+    (check "GEMM c one element short refuses"
+           (err-exact env "GEMM"
+                      (append (cons (s a) (cons (s b) dims))
+                              (list "0" "0" (s (alloc-const env 0 (list 14) 2.0))))
+                      "SHAPE_MISMATCH" "c is smaller than the output")))
+  (let* ((a4 (alloc-const env 0 (list 1 2 3 4) 1.0)) (b (alloc-const env 0 (list 2 4 5) 1.0))
+         (dims (list "3" "5" "4" "0" "0")))
+    (check "BMM auto accepts a rank-4 a"
+           (let ((o (ok-h env "BMM" (cons (s a4) (cons (s b) (cons "auto" dims))))))
+             (and (equal (shape-of env o) (list 1 2 3 5))
+                  (f64= (elem 0 (ptr env o) 0) 4.0) (f64= (elem 0 (ptr env o) 29) 4.0))))
+    (check "BMM auto refuses a rank-5 a"
+           (err-exact env "BMM"
+                      (cons (s (alloc-const env 0 (list 1 1 2 3 4) 1.0)) (cons (s b) (cons "auto" dims)))
+                      "SHAPE_MISMATCH" "BMM auto requires 3D or 4D operands"))
+    ;; The wider b still holds enough elements for the kernel. Only
+    ;; the stated trailing shape can tell the call apart.
+    (check "BMM auto refuses b one column wider than N"
+           (err-exact env "BMM"
+                      (cons (s (alloc-const env 0 (list 2 3 4) 1.0))
+                            (cons (s (alloc-const env 0 (list 2 4 6) 1.0)) (cons "auto" dims)))
+                      "SHAPE_MISMATCH" "b does not hold the stated matrix shape")))
+  (let* ((a (alloc-const env 0 (list 24) 1.0)) (b (alloc-const env 0 (list 40) 1.0))
+         (dims (list "2" "3" "5" "4" "0" "0")))
+    (check "flat BMM a of exactly batch*M*K multiplies"
+           (let ((o (ok-h env "BMM" (cons (s a) (cons (s b) dims)))))
+             (and (equal (shape-of env o) (list 2 3 5))
+                  (f64= (elem 0 (ptr env o) 0) 4.0) (f64= (elem 0 (ptr env o) 29) 4.0))))
+    (check "flat BMM a one element short refuses"
+           (err-exact env "BMM"
+                      (append (cons (s (alloc-const env 0 (list 23) 1.0)) (cons (s b) dims)) (list "0"))
+                      "SHAPE_MISMATCH" "bmm shape mismatch"))))
+
 ;; A poisoned session refuses every GEMM verb at dispatch. The exact
 ;; SHUTDOWN is the one exception, and it is unknown in this registry rather
 ;; than poisoned, which is how the test tells the two gates apart.
@@ -1126,6 +1188,7 @@
     (test-borrowed-empty env)
     (test-scalar-overflow env)
     (test-packed-tail env)
+    (test-exact-limits env)
     (test-poisoned env)
     (rt/rt-state-destroy! st)
     (print "[PASS] TEST_CPU_GEMM_OK ALL_TESTS_PASSED")
