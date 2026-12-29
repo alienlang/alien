@@ -1,0 +1,1226 @@
+;;; ext/ml/rt_aln/cuda/cuda_driver_guard.aln -- Shared CUDA driver-boundary safety guard.
+;;;
+;;; The Pure-Alien CUDA runtime lanes kept re-deriving the same boundary rules, so this
+;;; module owns them once: fatal-error poisoning, per-stream drains before any free or
+;;; unload, CUDA Graph capture and pin tracking, guarded launches and replays, full-width
+;;; operand and overlap checks, checked shape and grid arithmetic, and O(n) single-round
+;;; wire number parsers. The effect-polymorphic GuardDriver trait is the only driver seam,
+;;; and no effectful closure ever sits in a struct or map here.
+;;;
+;;; Every operation that could release memory takes the capture ledger, and the ledger is
+;;; the authorization: a buffer frees only after ledger-request-free, only when no live
+;;; graph pins it, and never during a capture. The ledger and session constructors stay
+;;; private, so a caller can't forge an unpinned entry or rebuild a poisoned session as a
+;;; live one. Both are plain values, so callers must thread the newest ones onward.
+;;;
+;;; The C runtime poisons on any failed synchronization, graph launch, or graph destroy,
+;;; whatever the code, and so does this module. cuda-fatal-error-p covers the other calls,
+;;; such as kernel launches and frees, where the C code only reported the error.
+;;;
+;;; Addresses, byte counts, handles, and wire integers are exact int values from end
+;;; to end. Nothing here narrows one to a 61-bit fixnum, so addresses at or above 2^62
+;;; and byte ranges ending at 2^64 behave the same as small ones.
+
+(module cuda_driver_guard
+  (export GuardErr make-GuardErr GuardErr-p GuardErr-code GuardErr-cu GuardErr-detail
+          GuardSession GuardSession-p GuardSession-poisoned GuardSession-poison-cu
+          guard-session-new guard-poison cuda-fatal-error-p
+          GuardStreams make-GuardStreams GuardStreams-p GuardStreams-comm GuardStreams-selected
+          GuardStreams-saved GuardStreams-async-dma GuardStreams-aux GuardStreams-forked
+          GuardLaunch make-GuardLaunch GuardLaunch-p GuardLaunch-fn GuardLaunch-stream
+          GuardLaunch-gx GuardLaunch-gy GuardLaunch-gz GuardLaunch-bx GuardLaunch-by
+          GuardLaunch-bz GuardLaunch-smem GuardLaunch-smem-limit GuardLaunch-params
+          GuardDriver guard-drv-streams! guard-drv-capture-status! guard-drv-stream-sync!
+          guard-drv-mem-free! guard-drv-module-unload! guard-drv-launch!
+          guard-drv-graph-launch! guard-drv-capture-end! guard-drv-graph-destroy!
+          guard-require-live! guard-check-cu! guard-check-sync!
+          GuardModule make-GuardModule GuardModule-p GuardModule-handle GuardModule-owned
+          GuardOutcome GuardOutcome-p GuardOutcome-session GuardOutcome-ledger
+          GuardOutcome-driver GuardOutcome-err
+          guard-drain! guard-drain-and-free! guard-drain-and-free-all! guard-drain-and-unload!
+          guard-destroy-graph! guard-abort-capture! guard-launch! guard-graph-replay!
+          GuardOperand make-GuardOperand GuardOperand-p GuardOperand-backend
+          GuardOperand-dtype GuardOperand-handle GuardOperand-ptr GuardOperand-nbytes
+          guard-dtype-bytes guard-check-operand guard-ranges-overlap-p guard-check-no-overlap
+          guard-mul-u64 guard-add-u64 guard-mul-i64 guard-add-i64 guard-checked-numel
+          guard-checked-grid guard-parse-u64 guard-parse-i64 guard-parse-f64 guard-parse-f32
+          guard-parse-float-wire
+          LedgerEntry LedgerEntry-p LedgerEntry-ptr LedgerEntry-nbytes LedgerEntry-kind
+          LedgerEntry-pins LedgerEntry-deferred LedgerEntry-id LedgerEntry-quarantined
+          CaptureLedger CaptureLedger-p CaptureLedger-graphs CaptureLedger-capturing
+          CaptureLedger-aborting CaptureLedger-entries CaptureLedger-next-id CaptureLedger-epoch
+          LedgerDecision LedgerDecision-ledger LedgerDecision-action LedgerDecision-err
+          ledger-new ledger-begin-capture ledger-end-capture ledger-fail-capture
+          ledger-note-use ledger-note-view ledger-note-alloc ledger-request-free
+          ledger-confirm-freed ledger-range-height check-ledger-epoch!)
+
+  ;; One boundary failure: the wire error code, the driver code behind it (0 when the
+  ;; guard refused the call itself), and a short detail for the caller's message.
+  (struct GuardErr (code str) (cu i64) (detail str))
+  ;; The poison state of one session, remembering the first code that poisoned it.
+  (struct GuardSession (poisoned bool) (poison-cu i64))
+  ;; Every stream that can still hold queued work, by role, so an adapter has to answer
+  ;; for each one. comm is the collective streams, saved is any stream a borrowed or
+  ;; auxiliary one displaced, and forked is the user streams. Handle 0 is a real stream.
+  (struct GuardStreams
+    (comm (list int)) (selected int) (saved (list int)) (async-dma (list int))
+    (aux (list int)) (forked (list int)))
+  ;; One kernel launch: grid and block extents, dynamic shared memory against the limit
+  ;; probed from the device, and the argument array address the adapter passes through.
+  (struct GuardLaunch
+    (fn int) (stream int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int)
+    (smem int) (smem-limit int) (params int))
+  ;; One loaded module and whether this session owns its unload.
+  (struct GuardModule (handle int) (owned bool))
+  ;; One tensor operand as the driver would see it, in full-width exact integers.
+  (struct GuardOperand
+    (backend sym) (dtype i64) (handle int) (ptr int) (nbytes int))
+  ;; One allocation the ledger tracks: the live graphs that pin it, whether its
+  ;; owner already asked to free it, its monotonic id, and whether a poisoned
+  ;; request quarantined it for every session. The id is never reused, so a stale
+  ;; free naming an old id can never free a newer allocation that reuses the same
+  ;; address.
+  (struct LedgerEntry
+    (ptr int) (nbytes int) (kind sym) (pins (map int bool)) (deferred bool) (id int)
+    (quarantined bool))
+  ;; One node of the tracked-range treap: [lo, hi), a heap priority, and two subtrees.
+  (struct Range (lo int) (hi int) (pri i64) (left (? Range)) (right (? Range)))
+  ;; The capture ledger: live graphs with the addresses each one pins, the graph being
+  ;; captured (0 for none) and whether that capture already failed, the entries by
+  ;; address, the same entries as disjoint ranges for overlap queries, and the next
+  ;; allocation id to hand out. The id only ever increases, so freed ids stay freed.
+  ;; The epoch is drawn from the process-wide counter at creation; allocation ids
+  ;; embed it so ids from different ledgers never collide in one process.
+  (struct CaptureLedger
+    (graphs (map int (list int))) (capturing int) (aborting bool)
+    (entries (map int LedgerEntry)) (ranges (? Range)) (next-id int) (epoch int))
+  ;; What the ledger decided about a free request: 'free-now, 'deferred,
+  ;; 'already-pending, or 'quarantined.
+  (struct LedgerDecision (ledger CaptureLedger) (action sym) (err (? GuardErr)))
+  ;; The state after a guarded driver operation. The operation fully succeeded exactly
+  ;; when err is nil.
+  (struct (GuardOutcome d)
+    (session GuardSession) (ledger CaptureLedger) (driver d) (err (? GuardErr)))
+
+  ;; The driver calls the guard sequences, each threading the driver value and returning
+  ;; its CUresult. A real adapter binds !e to !ffi, and a test mock stays pure. Capture
+  ;; status answers (CUresult . status) from cuStreamIsCapturing. capture-end! rejoins
+  ;; forked streams and ends the capture on its origin stream. graph-destroy! destroys
+  ;; whatever driver objects the graph has, partial graph included, or answers 0 for none.
+  (trait (GuardDriver d !e)
+    (guard-drv-streams! ((x d)) -> (pair d GuardStreams) !e)
+    (guard-drv-capture-status! ((x d) (stream int)) -> (pair d (pair i64 i64)) !e)
+    (guard-drv-stream-sync! ((x d) (stream int)) -> (pair d i64) !e)
+    (guard-drv-mem-free! ((x d) (ptr int)) -> (pair d i64) !e)
+    (guard-drv-module-unload! ((x d) (handle int)) -> (pair d i64) !e)
+    (guard-drv-launch! ((x d) (k GuardLaunch)) -> (pair d i64) !e)
+    (guard-drv-graph-launch! ((x d) (gid int)) -> (pair d i64) !e)
+    (guard-drv-capture-end! ((x d) (gid int)) -> (pair d i64) !e)
+    (guard-drv-graph-destroy! ((x d) (gid int)) -> (pair d i64) !e))
+
+  ;; The largest unsigned 64-bit value, exact.
+  (def- u64-max () -> int 18446744073709551615)
+  ;; The largest signed 64-bit value, exact.
+  (def- i64-max () -> int 9223372036854775807)
+  ;; The smallest signed 64-bit value, exact.
+  (def- i64-min () -> int -9223372036854775808)
+  ;; Builds an invalid-argument failure the guard detected without a driver call.
+  (def- err-invalid ((detail str)) -> GuardErr (make-GuardErr "ERR_INVALID_ARG" 0 detail))
+  ;; Builds the poisoned-session failure, carrying the code that poisoned the session.
+  (def- err-poisoned ((cu i64)) -> GuardErr
+    (make-GuardErr "ERR_SESSION_POISONED" cu "CUDA session is poisoned"))
+  ;; Builds a recoverable driver failure.
+  (def- err-cuda ((cu i64) (detail str)) -> GuardErr (make-GuardErr "ERR_CUDA" cu detail))
+  ;; Builds the refusal for work that a capture in flight forbids. 900 is the code the C
+  ;; runtime answers with instead of synchronizing a capturing stream.
+  (def- err-capture ((detail str)) -> GuardErr (make-GuardErr "ERR_CAPTURE" 900 detail))
+  ;; True when x fits an unsigned 64-bit driver field.
+  (def- u64-p ((x int)) -> bool (and (>= x 0) (<= x (u64-max))))
+  ;; True when x could be a driver object handle or device address, which is never zero.
+  (def- handle-p ((x int)) -> bool (and (> x 0) (u64-p x)))
+
+  ;; ---- 1. Fatal errors and the poison boundary ----
+
+  ;; Starts a live session.
+  (def guard-session-new () -> GuardSession (make-GuardSession nil 0))
+
+  ;; True when a CUresult means nothing after it can be trusted. These are the codes whose
+  ;; cuda.h text says the process or context is lost (226, 700, 702, 709, 710, 714-719,
+  ;; 721, 810, 911), plus an unusable driver (3, 4, 803), device (46), or context (201),
+  ;; uncorrectable ECC or NVLink damage (214, 220), unknown (999), and any negative code.
+  ;; The gaps are deliberate: 701, 703, 720, and 800 refuse a call that never ran, 704 and
+  ;; 705 only say peer access was already on or off, and 708 says a primary context
+  ;; already exists.
+  (def cuda-fatal-error-p ((rc i64)) -> bool
+    (or (fx< rc 0)
+        (fx= rc 3) (fx= rc 4) (fx= rc 46)
+        (fx= rc 201) (fx= rc 214) (fx= rc 220) (fx= rc 226)
+        (fx= rc 700) (fx= rc 702) (fx= rc 709) (fx= rc 710)
+        (and (fx>= rc 714) (fx<= rc 719)) (fx= rc 721)
+        (fx= rc 803) (fx= rc 810) (fx= rc 911) (fx= rc 999)))
+
+  ;; Poisons a session, keeping the first code when it's already poisoned. A zero code
+  ;; becomes 999, since a manual poison still needs a cause on record.
+  (def guard-poison ((s GuardSession) (rc i64)) -> GuardSession
+    (if (GuardSession-poisoned s)
+      s
+      (make-GuardSession t (if (fx= rc 0) 999 rc))))
+
+  ;; Refuses a driver operation on a poisoned session. Every guarded operation asks this
+  ;; before it looks at arguments, so poison can't be masked by a different error.
+  (def guard-require-live! ((s GuardSession)) -> (? GuardErr)
+    (if (GuardSession-poisoned s) (err-poisoned (GuardSession-poison-cu s)) nil))
+
+  ;; Records the result of an ordinary driver call. A fatal code poisons the session;
+  ;; a recoverable one reports ERR_CUDA and leaves the session live.
+  (def guard-check-cu! ((s GuardSession) (rc i64) (what str))
+      -> (pair GuardSession (? GuardErr))
+    (if (or (GuardSession-poisoned s) (fx= rc 0) (cuda-fatal-error-p rc))
+      (guard-check-sync! s rc what)
+      (cons s (err-cuda rc what))))
+
+  ;; Records the result of a call where the C runtime poisons on every nonzero code.
+  ;; Queued work may still be touching memory, so nothing may continue.
+  (def guard-check-sync! ((s GuardSession) (rc i64) (what str))
+      -> (pair GuardSession (? GuardErr))
+    (cond
+      ((GuardSession-poisoned s) (cons s (guard-require-live! s)))
+      ((fx= rc 0) (cons s nil))
+      (t (cons (guard-poison s rc) (make-GuardErr "ERR_SESSION_POISONED" rc what)))))
+
+  ;; ---- 2. The capture retention ledger ----
+
+  ;; Narrows an unsigned 64-bit word masked to 60 bits into a fixnum priority.
+  (def- pri-fx ((x int)) -> i64
+    (let ((v (u64-and x 1152921504606846975))) (if (fixnump v) (fx+ v 0) 0)))
+  ;; A treap priority from the full 64-bit address by SplitMix64 mixing: add
+  ;; 0x9e3779b97f4a7c15, xor-shift by 30, multiply by 0xbf58476d1ce4e5b9,
+  ;; xor-shift by 27, multiply by 0x94d049bb133111eb, then xor-shift by 31.
+  ;; Natural CUDA allocator patterns feed the mixer distinct priorities, so the
+  ;; treap stays shallow for them. Adversarially chosen addresses are not
+  ;; guaranteed shallow: the priority is a hash, not a balancing tree.
+  (def- mix-address ((lo int)) -> i64
+    (let* ((z0 (u64+ (u64+ lo 0) 11400714819323198485))
+           (a (u64* (u64-xor z0 (u64-shr z0 30)) 13787848793156543929))
+           (b (u64* (u64-xor a (u64-shr a 27)) 10723151780598845931))
+           (c (u64-xor b (u64-shr b 31))))
+      (pri-fx c)))
+  ;; Splits a treap into the ranges that start below k and the rest.
+  (def- range-split ((r (? Range)) (k int)) -> (pair (? Range) (? Range))
+    (cond
+      ((null r) (cons nil nil))
+      ((< (Range-lo r) k)
+       (let ((p (range-split (Range-right r) k))) (cons (Range-with-right r (car p)) (cdr p))))
+      (t (let ((p (range-split (Range-left r) k))) (cons (car p) (Range-with-left r (cdr p)))))))
+  ;; Joins two treaps when every range in a starts below every range in b.
+  (def- range-join ((a (? Range)) (b (? Range))) -> (? Range)
+    (cond
+      ((null a) b)
+      ((null b) a)
+      ((fx> (Range-pri a) (Range-pri b)) (Range-with-right a (range-join (Range-right a) b)))
+      (t (Range-with-left b (range-join a (Range-left b))))))
+  ;; The end of the last range that starts below k, or best when none does. Tracked
+  ;; ranges are disjoint, so no earlier range can reach further.
+  (def- range-end-below ((r (? Range)) (k int) (best int)) -> int
+    (cond
+      ((null r) best)
+      ((< (Range-lo r) k) (range-end-below (Range-right r) k (Range-hi r)))
+      (t (range-end-below (Range-left r) k best))))
+
+  ;; The height of a tracked-range treap, 0 for empty. A balanced treap stays at
+  ;; about twice the binary logarithm of its size, while a degenerate one grows
+  ;; with its size, so this is the number the adversarial keys must keep small.
+  (def- range-height ((r (? Range))) -> i64
+    (if (null r)
+      0
+      (let* ((a (range-height (Range-left r))) (b (range-height (Range-right r))))
+        (fx+ 1 (if (fx> a b) a b)))))
+  ;; The height of the ledger's tracked-range treap, for scaling checks.
+  (def ledger-range-height ((l CaptureLedger)) -> i64 (range-height (CaptureLedger-ranges l)))
+
+  ;; Process-wide unique ledger epoch drawn from the runtime's atomic FFI handle
+  ;; generation counter (identical to ext/ml/rt_aln/io/safetensors.aln:666-681).
+  ;; Taking and immediately freeing a temporary handle never touches the shared
+  ;; application ffi-state cell, works from standard OS threads / spawned actors,
+  ;; and never repeats a generation in a process. If no handle slot is free (h = 0)
+  ;; or generation is outside [1, 2^35 - 1], refuses with an error instead of
+  ;; repeating an epoch.
+  ;; Returns gen unchanged when it lies in [1, 2^35 - 1], else refuses an epoch
+  ;; that would collide or overflow the id block.
+  (def check-ledger-epoch! ((gen i64)) -> i64
+    (if (or (fx< gen 1) (fx> gen 34359738367))
+      (error "cuda_driver_guard: ledger epoch out of [1, 2^35-1] range")
+      gen))
+  (def- next-epoch! () -> int !ffi
+    (let* ((h (ffi-handle-new 0))
+           (gen (fxshr h 8)))
+      (progn
+        (if (not (fx= h 0)) (ffi-handle-free h) nil)
+        (if (fx= h 0)
+          (error "cuda_driver_guard: no free ffi-handle for fresh ledger epoch")
+          (check-ledger-epoch! gen)))))
+  ;; An empty ledger with no graphs and no capture. The epoch comes from the
+  ;; process-wide counter, so every ledger gets a fresh identity automatically;
+  ;; allocation ids embed it, so a stale free naming another ledger's id is
+  ;; refused by id equality. No caller stamp is accepted: a caller-supplied stamp
+  ;; could repeat one another ledger already has.
+  (def ledger-new () -> CaptureLedger !ffi
+    (make-CaptureLedger (map) 0 nil (map) nil 1 (next-epoch!)))
+  ;; The ledger count stride between epochs: 2^40. One ledger that hands out
+  ;; more than this many ids would spill into the next epoch, which no real
+  ;; graph lifecycle approaches.
+  (def- id-stride () -> int 1099511627776)
+  ;; True when an allocation description could go to the driver: a real address, a
+  ;; non-empty range that doesn't wrap, and a known kind.
+  (def- ledger-alloc-p ((ptr int) (nbytes int) (kind sym)) -> bool
+    (and (> ptr 0) (> nbytes 0) (range-valid-p ptr nbytes)
+         (or (eq kind 'buffer) (eq kind 'scratch) (eq kind 'tensor))))
+  ;; True when a description contradicts what the ledger tracks: another size or kind at
+  ;; the same address, or bytes that belong to a different entry. The second case is a
+  ;; view passed as an allocation, or a base whose view is already pinned.
+  (def- ledger-conflict-p ((l CaptureLedger) (old (? LedgerEntry)) (ptr int) (nbytes int)
+                            (kind sym)) -> bool
+    (if old
+      (not (and (= (LedgerEntry-nbytes old) nbytes) (eq (LedgerEntry-kind old) kind)))
+      (> (range-end-below (CaptureLedger-ranges l) (+ ptr nbytes) 0) ptr)))
+
+  ;; Stores e, tracking its byte range the first time the ledger sees the address.
+  ;; A first store hands out the next monotonic id and advances it, so a later
+  ;; allocation at the same address can never reuse an earlier id. The id embeds
+  ;; the ledger epoch, so ids from different ledgers never collide. A store over
+  ;; an address already tracked keeps the id the entry already carries.
+  (def- ledger-store ((l CaptureLedger) (e LedgerEntry)) -> CaptureLedger
+    (let* ((ptr (LedgerEntry-ptr e))
+           (es (CaptureLedger-entries l))
+           (fresh (not (map-has es ptr)))
+           (e1 (if fresh (LedgerEntry-with-id e
+                       (+ (* (CaptureLedger-epoch l) (id-stride)) (CaptureLedger-next-id l))) e))
+           (l1 (CaptureLedger-with-entries l (map-put es ptr e1)))
+           (l2 (if fresh (CaptureLedger-with-next-id l1 (+ (CaptureLedger-next-id l) 1)) l1)))
+      (if (not fresh)
+        l2
+        (let ((p (range-split (CaptureLedger-ranges l2) ptr))
+              (node (make-Range ptr (+ ptr (LedgerEntry-nbytes e1)) (mix-address ptr) nil nil)))
+          (CaptureLedger-with-ranges l2 (range-join (range-join (car p) node) (cdr p)))))))
+  ;; Forgets the entry at ptr along with its byte range.
+  (def- ledger-forget ((l CaptureLedger) (ptr int)) -> CaptureLedger
+    (let ((p (range-split (CaptureLedger-ranges l) ptr)))
+      (CaptureLedger-with-ranges
+        (CaptureLedger-with-entries l (map-del (CaptureLedger-entries l) ptr))
+        (range-join (car p) (cdr (range-split (cdr p) (+ ptr 1)))))))
+  ;; Stores e pinned to graph gid, listing the address under the graph exactly once.
+  (def- ledger-pin ((l CaptureLedger) (e LedgerEntry) (gid int)) -> CaptureLedger
+    (let ((pins (LedgerEntry-pins e)) (gs (CaptureLedger-graphs l)))
+      (if (map-has pins gid)
+        (ledger-store l e)
+        (CaptureLedger-with-graphs
+          (ledger-store l (LedgerEntry-with-pins e (map-put pins gid t)))
+          (map-put gs gid (cons (LedgerEntry-ptr e) (map-get gs gid)))))))
+
+  ;; Begins capturing a fresh graph. A capture already in flight, a graph that's
+  ;; already live, and a bad id all answer nil, since the ledger couldn't say which
+  ;; graph a later use belonged to. Begin here before the driver starts recording.
+  (def ledger-begin-capture ((l CaptureLedger) (gid int)) -> (? CaptureLedger)
+    (if (or (not (handle-p gid)) (not (= (CaptureLedger-capturing l) 0))
+            (map-has (CaptureLedger-graphs l) gid))
+      nil
+      (CaptureLedger-with-capturing
+        (CaptureLedger-with-graphs l (map-put (CaptureLedger-graphs l) gid nil)) gid)))
+
+  ;; True when gid is the capture in flight.
+  (def- capturing-p ((l CaptureLedger) (gid int)) -> bool
+    (and (not (= gid 0)) (= (CaptureLedger-capturing l) gid)))
+  ;; Ends the capture of gid, which stays live and keeps pinning everything it used. A
+  ;; capture that failed partway answers nil, because its graph would replay a program
+  ;; with missing work; only guard-abort-capture! can leave that state.
+  (def ledger-end-capture ((l CaptureLedger) (gid int)) -> (? CaptureLedger)
+    (if (and (capturing-p l gid) (not (CaptureLedger-aborting l)))
+      (CaptureLedger-with-capturing l 0)
+      nil))
+  ;; Marks the capture of gid as failed, so it can only be aborted from here on. The
+  ;; pins it already took stay in place until the driver confirms the abort.
+  (def ledger-fail-capture ((l CaptureLedger) (gid int)) -> (? CaptureLedger)
+    (if (capturing-p l gid) (CaptureLedger-with-aborting l t) nil))
+
+  ;; Pins an allocation to the graph being captured, by its base address and full size.
+  ;; Outside a capture this does nothing, like rt_cgraph_note_use. A failed capture, a bad
+  ;; description, one that conflicts with a tracked allocation, or a buffer quarantined
+  ;; for every session answers nil, and the caller should abort the capture then.
+  (def ledger-note-use ((l CaptureLedger) (ptr int) (nbytes int) (kind sym))
+      -> (? CaptureLedger)
+    (let ((gid (CaptureLedger-capturing l))
+          (old (map-get (CaptureLedger-entries l) ptr)))
+      (cond
+        ((not (ledger-alloc-p ptr nbytes kind)) nil)
+        ((= gid 0) l)
+        ((and old (LedgerEntry-quarantined old)) nil)
+        ((or (CaptureLedger-aborting l) (ledger-conflict-p l old ptr nbytes kind)) nil)
+        (t (ledger-pin l (or old (make-LedgerEntry ptr nbytes kind (map) nil 0 nil)) gid)))))
+
+  ;; Pins the allocation behind a view, so freeing the base has to wait for the graph.
+  ;; A view that leaves its base answers nil.
+  (def ledger-note-view ((l CaptureLedger) (ptr int) (nbytes int) (base int)
+                          (base-nbytes int) (kind sym)) -> (? CaptureLedger)
+    (if (and (>= ptr base) (>= nbytes 0) (<= (+ ptr nbytes) (+ base base-nbytes)))
+      (ledger-note-use l base base-nbytes kind)
+      nil))
+
+  ;; Registers a fresh driver allocation with the ledger and hands out its rising
+  ;; alloc id. The owner calls this when the driver allocates, so every later free
+  ;; names the exact id. An address the ledger already tracks, a bad description,
+  ;; and bytes that belong to another entry all answer nil.
+  (def ledger-note-alloc ((l CaptureLedger) (ptr int) (nbytes int) (kind sym))
+      -> (? CaptureLedger)
+    (if (or (not (ledger-alloc-p ptr nbytes kind))
+            (not (null (map-get (CaptureLedger-entries l) ptr)))
+            (ledger-conflict-p l nil ptr nbytes kind))
+      nil
+      (ledger-store l (make-LedgerEntry ptr nbytes kind (map) nil 0 nil))))
+
+  ;; Records a free request, pinning the entry to the capturing graph when there is
+  ;; one. A poisoned request also marks the entry quarantined for every session.
+  (def- ledger-defer ((l CaptureLedger) (old (? LedgerEntry)) (ptr int) (nbytes int)
+                       (kind sym) (quar bool)) -> CaptureLedger
+    (let ((e (LedgerEntry-with-quarantined
+               (LedgerEntry-with-deferred
+                 (or old (make-LedgerEntry ptr nbytes kind (map) nil 0 nil)) t) quar))
+          (gid (CaptureLedger-capturing l)))
+      (if (= gid 0) (ledger-store l e) (ledger-pin l e gid))))
+
+  ;; True when a free request does not name the live allocation. The id belongs to
+  ;; the allocation, which the owner registers with ledger-note-alloc or by pinning
+  ;; it in a capture, so zero is never valid here: any id on an untracked address
+  ;; names a freed allocation, and a tracked entry needs its exact rising id.
+  (def- id-err ((old (? LedgerEntry)) (id int)) -> (? GuardErr)
+    (cond
+      ((null old) (err-invalid "free request names a freed allocation"))
+      ((not (= (LedgerEntry-id old) id)) (err-invalid "free request names a reallocated address"))
+      (t nil)))
+
+  ;; Decides a free request. A poisoned session quarantines everything, a capture in
+  ;; flight defers everything, and an allocation a live graph pins waits for that graph.
+  ;; Only an unpinned allocation frees now, and only the first request says so: a repeat
+  ;; answers 'already-pending, which keeps two owners from both freeing it. The entry
+  ;; stays tracked until the free really succeeds. The id must name the live entry,
+  ;; so a double-free after reuse is quarantined instead of freeing the wrong
+  ;; allocation, and a quarantined entry stays refused for every session.
+  (def ledger-request-free ((l CaptureLedger) (s GuardSession) (ptr int) (nbytes int)
+                             (kind sym) (id int))
+      -> LedgerDecision
+    (let* ((old (map-get (CaptureLedger-entries l) ptr))
+           (poison (guard-require-live! s))
+           (bad (cond
+                  ((not (ledger-alloc-p ptr nbytes kind))
+                   (err-invalid "free request describes no allocation"))
+                  ((not (null (id-err old id))) (id-err old id))
+                  ((ledger-conflict-p l old ptr nbytes kind)
+                   (err-invalid "free request conflicts with a tracked allocation"))
+                  ((and old (LedgerEntry-quarantined old))
+                   (err-invalid "buffer is quarantined"))
+                  (t nil))))
+      (cond
+        (poison
+         (make-LedgerDecision (if bad l (ledger-defer l old ptr nbytes kind t)) 'quarantined poison))
+        (bad (make-LedgerDecision l 'quarantined bad))
+        ((and old (LedgerEntry-deferred old)) (make-LedgerDecision l 'already-pending nil))
+        (t (make-LedgerDecision (ledger-defer l old ptr nbytes kind nil)
+             (if (or (not (= (CaptureLedger-capturing l) 0))
+                     (and old (fx> (len (LedgerEntry-pins old)) 0))) 'deferred 'free-now) nil)))))
+
+  ;; The refusal while any capture is in flight, failed or not.
+  (def- capture-err ((l CaptureLedger)) -> (? GuardErr)
+    (if (= (CaptureLedger-capturing l) 0) nil (err-capture "a CUDA Graph capture is in flight")))
+  ;; The failure that keeps ptr from being freed, or nil when the ledger authorizes it.
+  ;; The caller must name the exact alloc id, an entry nobody asked to free never
+  ;; authorizes a free, and a quarantined entry authorizes one for no session.
+  (def- free-err ((l CaptureLedger) (ptr int) (id int)) -> (? GuardErr)
+    (let ((e (map-get (CaptureLedger-entries l) ptr)))
+      (cond
+        ((null e) (err-invalid "no free was requested for this address"))
+        ((not (= (LedgerEntry-id e) id)) (err-invalid "free request names a reallocated address"))
+        ((LedgerEntry-quarantined e) (err-invalid "buffer is quarantined"))
+        ((not (LedgerEntry-deferred e)) (err-invalid "no free was requested for this address"))
+        ((fx> (len (LedgerEntry-pins e)) 0) (err-invalid "a live CUDA Graph still pins this buffer"))
+        (t nil))))
+
+  ;; Forgets an allocation whose free another owner performed and confirmed. The ledger
+  ;; refuses while a graph pins it or a capture is in flight, while the session is
+  ;; poisoned, or when the id names a different allocation than the live entry, so a
+  ;; caller can't confirm a free the ledger never authorized and a poisoned session
+  ;; can never clear a quarantined entry. The guarded frees below confirm their own.
+  (def ledger-confirm-freed ((l CaptureLedger) (s GuardSession) (ptr int) (id int)) -> (? CaptureLedger)
+    (if (or (guard-require-live! s) (capture-err l) (free-err l ptr id))
+      nil
+      (ledger-forget l ptr)))
+
+  ;; Drops gid's pin from each address in ptrs. An entry that loses its last pin stays
+  ;; tracked with its alloc id so the owner can still free it later, and joins the
+  ;; releasable list only when a free was requested and the entry is not quarantined:
+  ;; a quarantined entry stays tracked but never authorizes a free, in any batch.
+  ;; Every listed address has an entry, because a pinned entry can't be forgotten.
+  (def- release-pins ((l CaptureLedger) (gid int) (ptrs (list int)) (out (list LedgerEntry)))
+      -> (pair CaptureLedger (list LedgerEntry))
+    (let ((e (if (null ptrs) nil (map-get (CaptureLedger-entries l) (car ptrs)))))
+      (if (null e)
+        (cons l out)
+        (let* ((e1 (LedgerEntry-with-pins e (map-del (LedgerEntry-pins e) gid)))
+               (free (fx= (len (LedgerEntry-pins e1)) 0)))
+          (release-pins (ledger-store l e1) gid (cdr ptrs)
+            (if (and free (LedgerEntry-deferred e1)
+                     (not (LedgerEntry-quarantined e1))) (cons e1 out) out))))))
+  ;; Retires gid, live or capturing, and reports the pending frees it unlocked in the
+  ;; order the graph pinned them. This stays private: only a confirmed driver destroy may
+  ;; release pins. The cost follows the graph's own pins, not the size of the ledger.
+  (def- ledger-release-graph ((l CaptureLedger) (gid int))
+      -> (pair CaptureLedger (list LedgerEntry))
+    (let ((gs (CaptureLedger-graphs l)))
+      (release-pins
+        (CaptureLedger-with-graphs
+          (CaptureLedger-with-aborting (CaptureLedger-with-capturing l 0) nil) (map-del gs gid))
+        gid (map-get gs gid) nil)))
+
+  ;; ---- 3. Guarded driver operations ----
+
+  ;; Flattens the stream roles in drain order. Collective streams come first, because
+  ;; local work may be waiting on a peer, and a handle in two roles is kept once.
+  (def- stream-handles ((gs GuardStreams)) -> (list int)
+    (unique-ints
+      (append (GuardStreams-comm gs) (list (GuardStreams-selected gs)) (GuardStreams-saved gs)
+        (GuardStreams-async-dma gs) (GuardStreams-aux gs) (GuardStreams-forked gs))
+      (map) nil))
+  ;; Keeps the first occurrence of each integer, in order.
+  (def- unique-ints ((xs (list int)) (seen (map int bool)) (acc (list int))) -> (list int)
+    (cond
+      ((null xs) (reverse acc))
+      ((map-has seen (car xs)) (unique-ints (cdr xs) seen acc))
+      (t (unique-ints (cdr xs) (map-put seen (car xs) t) (cons (car xs) acc)))))
+
+  ;; Asks each stream whether it's being captured, stopping at the first answer that
+  ;; isn't a clean no. That's 906 for a capturing stream, the driver's own code for a
+  ;; failed query, or 400 for a handle no driver could have issued.
+  (def- (probe-streams! d !e :where (GuardDriver d !e)) ((x d) (hs (list int)))
+      -> (pair d i64) !e
+    (cond
+      ((null hs) (cons x 0))
+      ((not (u64-p (car hs))) (cons x 400))
+      (t
+       (let* ((r (guard-drv-capture-status! x (car hs)))
+              (rc (car (cdr r))))
+         (cond
+           ((not (fx= rc 0)) (cons (car r) rc))
+           ((not (fx= (cdr (cdr r)) 0)) (cons (car r) 906))
+           (t (probe-streams! (car r) (cdr hs))))))))
+
+  ;; Synchronizes one stream at a time. The first failure poisons and stops, since work
+  ;; on that stream may still be running and no later answer could change that.
+  (def- (sync-streams! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (hs (list int))) -> (GuardOutcome d) !e
+    (if (null hs)
+      (make-GuardOutcome s l x nil)
+      (let* ((r (guard-drv-stream-sync! x (car hs)))
+             (chk (guard-check-sync! s (cdr r) "stream synchronization failed")))
+        (if (cdr chk)
+          (make-GuardOutcome (car chk) l (car r) (cdr chk))
+          (sync-streams! s l (car r) (cdr hs))))))
+
+  ;; Drains every live stream of the session. A capture the ledger knows about refuses
+  ;; before any driver call. Then every stream is asked before any is synchronized, so a
+  ;; capture the caller opened on its own refuses too, instead of being invalidated and
+  ;; poisoning the session with 906.
+  (def (guard-drain! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d)) -> (GuardOutcome d) !e
+    (let ((bad (or (guard-require-live! s) (capture-err l))))
+      (if bad
+        (make-GuardOutcome s l x bad)
+        (let* ((r (guard-drv-streams! x))
+               (hs (stream-handles (cdr r)))
+               (p (probe-streams! (car r) hs)))
+          (if (fx= (cdr p) 906)
+            (make-GuardOutcome s l (car p) (err-capture "a live stream is being captured"))
+            (let ((chk (guard-check-sync! s (cdr p) "stream capture query failed")))
+              (if (cdr chk)
+                (make-GuardOutcome (car chk) l (car p) (cdr chk))
+                (sync-streams! s l (car p) hs))))))))
+
+  ;; The first failure that keeps any of ptrs from being freed. Each ptr needs its
+  ;; exact alloc id beside it in ids. The caller checks the lengths once; this
+  ;; walk stays linear instead of recounting both lists at every step.
+  (def- free-all-err ((l CaptureLedger) (ptrs (list int)) (ids (list int))) -> (? GuardErr)
+    (cond
+      ((null ptrs) nil)
+      (t (or (free-err l (car ptrs) (car ids)) (free-all-err l (cdr ptrs) (cdr ids))))))
+  ;; Frees drained buffers in order, forgetting each one as its free succeeds. It checks
+  ;; the ledger again per buffer, so an address listed twice frees once.
+  (def- (free-loop! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (ptrs (list int)) (ids (list int)))
+      -> (GuardOutcome d) !e
+    (let ((bad (if (null ptrs) nil (free-err l (car ptrs) (car ids)))))
+      (if (or (null ptrs) bad)
+        (make-GuardOutcome s l x bad)
+        (let* ((r (guard-drv-mem-free! x (car ptrs)))
+               (chk (guard-check-cu! s (cdr r) "cuMemFree failed")))
+          (if (cdr chk)
+            (make-GuardOutcome (car chk) l (car r) (cdr chk))
+            (free-loop! s (ledger-forget l (car ptrs)) (car r) (cdr ptrs) (cdr ids)))))))
+
+  ;; Drains once, then frees every buffer in ptrs with its exact alloc id in ids. One
+  ;; buffer the ledger doesn't authorize refuses the whole batch before any driver
+  ;; call. A failed drain frees nothing. A failed free stops there, and it and
+  ;; everything after stay tracked, so a session that's still live can try them again.
+  ;; The two lists are length-checked once here, so the batch stays linear.
+  (def (guard-drain-and-free-all! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (ptrs (list int)) (ids (list int)))
+      -> (GuardOutcome d) !e
+    (let ((bad (or (guard-require-live! s) (capture-err l)
+                   (if (not (= (len ptrs) (len ids)))
+                     (err-invalid "free list and id list differ in length")
+                     (free-all-err l ptrs ids)))))
+      (if (or bad (null ptrs))
+        (make-GuardOutcome s l x bad)
+        (let ((o (guard-drain! s l x)))
+          (if (GuardOutcome-err o) o (free-loop! s l (GuardOutcome-driver o) ptrs ids))))))
+  ;; Drains, then frees one buffer that ledger-request-free already accepted, named
+  ;; by its exact alloc id.
+  (def (guard-drain-and-free! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (ptr int) (id int)) -> (GuardOutcome d) !e
+    (guard-drain-and-free-all! s l x (list ptr) (list id)))
+
+  ;; The first validation failure in a module list: a handle that isn't a device
+  ;; pointer, or any repeated handle, owned or shared. A repeat could double-unload.
+  (def- modules-err ((mods (list GuardModule)) (seen (map int bool))) -> (? GuardErr)
+    (if (null mods)
+      nil
+      (let ((h (GuardModule-handle (car mods))))
+        (cond
+          ((not (handle-p h)) (err-invalid "module handle is not a device pointer"))
+          ((map-has seen h) (err-invalid "module handle appears twice"))
+          (t (modules-err (cdr mods) (map-put seen h t)))))))
+  ;; True when at least one module in mods is owned by this session.
+  (def- any-owned-p ((mods (list GuardModule))) -> bool
+    (cond
+      ((null mods) nil)
+      ((GuardModule-owned (car mods)) t)
+      (t (any-owned-p (cdr mods)))))
+
+  ;; Unloads owned modules one at a time and collects the shared ones it passes. The
+  ;; first failure stops the pass, so the failed handle and everything after it stay in
+  ;; the remaining list and no further driver call happens.
+  (def- (unload-loop! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (todo (list GuardModule))
+       (kept (list GuardModule)))
+      -> (pair (GuardOutcome d) (list GuardModule)) !e
+    (cond
+      ((null todo) (cons (make-GuardOutcome s l x nil) (reverse kept)))
+      ((not (GuardModule-owned (car todo)))
+       (unload-loop! s l x (cdr todo) (cons (car todo) kept)))
+      (t
+       (let* ((r (guard-drv-module-unload! x (GuardModule-handle (car todo))))
+              (chk (guard-check-cu! s (cdr r) "cuModuleUnload failed")))
+         (if (cdr chk)
+           (cons (make-GuardOutcome (car chk) l (car r) (cdr chk)) (append (reverse kept) todo))
+           (unload-loop! s l (car r) (cdr todo) kept))))))
+
+  ;; Drains, then unloads the owned modules in mods, answering with the modules that
+  ;; remain loaded. Any live graph refuses the unload before a driver call, because its
+  ;; nodes may name kernels in these modules. A list with no owned module does nothing.
+  (def (guard-drain-and-unload! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (mods (list GuardModule)))
+      -> (pair (GuardOutcome d) (list GuardModule)) !e
+    (let ((bad (or (guard-require-live! s) (modules-err mods (map))
+                   (if (any-owned-p mods) (capture-err l) nil)
+                   (if (and (any-owned-p mods) (fx> (len (CaptureLedger-graphs l)) 0))
+                     (err-invalid "a live CUDA Graph may still use these modules")
+                     nil))))
+      (if (or bad (not (any-owned-p mods)))
+        (cons (make-GuardOutcome s l x bad) mods)
+        (let ((o (guard-drain! s l x)))
+          (if (GuardOutcome-err o)
+            (cons o mods)
+            (unload-loop! s l (GuardOutcome-driver o) mods nil))))))
+
+  ;; Destroys gid's driver objects and only then releases its pins. Any failure poisons
+  ;; and keeps every pin, as in rt_cgraph_discard: a graph that may still exist may still
+  ;; launch.
+  (def- (destroy-and-release! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (gid int))
+      -> (pair (GuardOutcome d) (list LedgerEntry)) !e
+    (let* ((r (guard-drv-graph-destroy! x gid))
+           (chk (guard-check-sync! s (cdr r) "CUDA Graph destroy failed")))
+      (if (cdr chk)
+        (cons (make-GuardOutcome (car chk) l (car r) (cdr chk)) nil)
+        (let ((rel (ledger-release-graph l gid)))
+          (cons (make-GuardOutcome s (car rel) (car r) nil) (cdr rel))))))
+
+  ;; Drains, destroys a live graph, and answers with the pending frees that unlocked.
+  ;; Those entries stay tracked, so the caller passes them to guard-drain-and-free-all!
+  ;; and loses nothing when that fails.
+  (def (guard-destroy-graph! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (gid int))
+      -> (pair (GuardOutcome d) (list LedgerEntry)) !e
+    (let ((bad (or (guard-require-live! s) (graph-err l gid))))
+      (if bad
+        (cons (make-GuardOutcome s l x bad) nil)
+        (let ((o (guard-drain! s l x)))
+          (if (GuardOutcome-err o)
+            (cons o nil)
+            (destroy-and-release! s l (GuardOutcome-driver o) gid))))))
+  ;; The failure for a graph id the ledger doesn't have.
+  (def- graph-err ((l CaptureLedger) (gid int)) -> (? GuardErr)
+    (if (map-has (CaptureLedger-graphs l) gid) nil (err-invalid "graph is not live")))
+
+  ;; Makes sure no stream is still capturing, as (driver . code). The code is 0 once
+  ;; every stream answers no. A capture the driver never opened, or already closed, needs
+  ;; no end call. An end that reports 901 (invalidated) or 904 (unjoined) still counts
+  ;; when the streams confirm it, as in rt_cgraph_confirm_capture_ended.
+  (def- (end-capture! d !e :where (GuardDriver d !e)) ((x d) (gid int)) -> (pair d i64) !e
+    (let* ((r (guard-drv-streams! x))
+           (p (probe-streams! (car r) (stream-handles (cdr r)))))
+      (if (not (fx= (cdr p) 906))
+        p
+        (let* ((e (guard-drv-capture-end! (car p) gid))
+               (rc (cdr e)))
+          (if (or (fx= rc 0) (fx= rc 901) (fx= rc 904))
+            (let ((r1 (guard-drv-streams! (car e))))
+              (probe-streams! (car r1) (stream-handles (cdr r1))))
+            e)))))
+
+  ;; Abandons the capture of gid after any failure: a begin that never started, a launch
+  ;; or note that failed partway, or an end or instantiation that produced no graph. The
+  ;; driver confirms that the capture ended and the partial graph is gone before the pins
+  ;; release. A capture that won't end poisons the session and keeps every pin.
+  (def (guard-abort-capture! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (gid int))
+      -> (pair (GuardOutcome d) (list LedgerEntry)) !e
+    (let* ((l1 (ledger-fail-capture l gid))
+           (bad (or (guard-require-live! s)
+                    (if l1 nil (err-invalid "graph is not being captured")))))
+      (if (or bad (null l1))
+        (cons (make-GuardOutcome s l x bad) nil)
+        (let* ((p (end-capture! x gid))
+               (chk (guard-check-sync! s (cdr p) "CUDA Graph capture did not end")))
+          (if (cdr chk)
+            (cons (make-GuardOutcome (car chk) l1 (car p) (cdr chk)) nil)
+            (destroy-and-release! s l1 (car p) gid))))))
+
+  ;; Marks an open capture failed after an error, so it can no longer end as a
+  ;; live graph. A ledger with no capture in flight answers unchanged.
+  (def- fail-open-capture ((l CaptureLedger) (err (? GuardErr))) -> CaptureLedger
+    (if (and err (not (= (CaptureLedger-capturing l) 0)))
+      (or (ledger-fail-capture l (CaptureLedger-capturing l)) l)
+      l))
+  ;; True when a launch argument array address could be a driver pointer: null
+  ;; for no argument array, or a full-width unsigned 64-bit address in the exact
+  ;; sense. The range test uses exact arithmetic throughout, so an address at
+  ;; or above 2^63 is never rejected as negative and a sum past 2^64 never wraps.
+  (def- launch-params-p ((p int)) -> bool (u64-p p))
+
+  ;; Launches one kernel after checking its handles, extents, and argument array.
+  ;; Any failure inside a capture marks that capture failed, whether the driver
+  ;; refused the launch or the guard itself refused it, because the graph would
+  ;; miss this launch and could no longer replay correctly.
+  (def (guard-launch! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (k GuardLaunch)) -> (GuardOutcome d) !e
+    (let ((bad (or (guard-require-live! s)
+                   (if (CaptureLedger-aborting l) (err-capture "the capture failed; abort it") nil)
+                   (if (handle-p (GuardLaunch-fn k)) nil (err-invalid "kernel handle is out of range"))
+                   (if (u64-p (GuardLaunch-stream k)) nil (err-invalid "stream handle is out of range"))
+                   (if (launch-params-p (GuardLaunch-params k)) nil (err-invalid "launch params address is out of range"))
+                   (guard-checked-grid (GuardLaunch-gx k) (GuardLaunch-gy k) (GuardLaunch-gz k)
+                     (GuardLaunch-bx k) (GuardLaunch-by k) (GuardLaunch-bz k)
+                     (GuardLaunch-smem k) (GuardLaunch-smem-limit k)))))
+      (if bad
+        (make-GuardOutcome s (fail-open-capture l bad) x bad)
+        (let* ((r (guard-drv-launch! x k))
+               (chk (guard-check-cu! s (cdr r) "cuLaunchKernel failed"))
+               (l1 (if (cdr chk) (ledger-fail-capture l (CaptureLedger-capturing l)) nil)))
+          (make-GuardOutcome (car chk) (or l1 l) (car r) (cdr chk))))))
+
+  ;; Replays a live graph repeat times, answering with the passes that launched. Any
+  ;; failed pass poisons, the first one included, as in rt_cgraph_run: earlier passes
+  ;; already changed the tensors, so the host can't describe or repeat the result.
+  (def (guard-graph-replay! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (gid int) (repeat i64))
+      -> (pair (GuardOutcome d) i64) !e
+    (let ((bad (or (guard-require-live! s) (capture-err l) (graph-err l gid)
+                   (if (fx< repeat 1) (err-invalid "replay count must be positive") nil))))
+      (if bad
+        (cons (make-GuardOutcome s l x bad) 0)
+        (replay-loop! s l x gid repeat 0))))
+  ;; Launches the remaining passes, stopping at the first failure.
+  (def- (replay-loop! d !e :where (GuardDriver d !e))
+      ((s GuardSession) (l CaptureLedger) (x d) (gid int) (repeat i64) (done i64))
+      -> (pair (GuardOutcome d) i64) !e
+    (if (fx>= done repeat)
+      (cons (make-GuardOutcome s l x nil) done)
+      (let* ((r (guard-drv-graph-launch! x gid))
+             (chk (guard-check-sync! s (cdr r) "cuGraphLaunch failed")))
+        (if (cdr chk)
+          (cons (make-GuardOutcome (car chk) l (car r) (cdr chk)) done)
+          (replay-loop! s l (car r) gid repeat (fx+ done 1))))))
+
+  ;; ---- 4. Operands and byte-range overlap ----
+
+  ;; Element bytes for the runtime dtype codes 0-9 (f32 f64 i32 u32 i64 u64 bool f16
+  ;; bf16 u8), matching cmn_as_dtype_size, or 0 for a code that doesn't exist.
+  (def guard-dtype-bytes ((dt i64)) -> i64
+    (cond
+      ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+      ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+      ((or (fx= dt 7) (fx= dt 8)) 2)
+      ((or (fx= dt 6) (fx= dt 9)) 1)
+      (t 0)))
+
+  ;; True when [a, a+n) is a byte range the driver could address: both fields fit 64
+  ;; bits and the end doesn't wrap past 2^64. An empty range at the top is still valid.
+  (def- range-valid-p ((a int) (n int)) -> bool
+    (and (u64-p a) (u64-p n) (<= (+ a n) (+ (u64-max) 1))))
+
+  ;; Validates one CUDA operand against the dtype, element count, and alignment a
+  ;; kernel needs. The alignment test uses exact mod rather than a fixnum remainder,
+  ;; and the byte requirement goes through the checked multiplication, so a wide
+  ;; address or a huge shape can't wrap into looking valid. The requested alignment
+  ;; must at least cover the element size, because a caller that asks for less has
+  ;; almost certainly described the wrong operand. The address must also be naturally
+  ;; aligned for its element, since a request such as 5 for f32 covers the size without
+  ;; implying it, and a misaligned load is the sticky fault 716.
+  (def guard-check-operand ((o GuardOperand) (want-dtype i64) (needed-elems int) (align int))
+      -> (? GuardErr)
+    (let* ((eb (guard-dtype-bytes (GuardOperand-dtype o)))
+           (ptr (GuardOperand-ptr o))
+           (nbytes (GuardOperand-nbytes o))
+           (need (guard-mul-u64 needed-elems eb)))
+      (cond
+        ((not (eq (GuardOperand-backend o) 'cuda)) (err-invalid "operand is not on the CUDA backend"))
+        ((fx= eb 0) (err-invalid "unknown dtype code"))
+        ((not (fx= (GuardOperand-dtype o) want-dtype)) (err-invalid "operand dtype does not match"))
+        ((or (= (GuardOperand-handle o) 0) (not (u64-p (GuardOperand-handle o))))
+         (err-invalid "operand handle is zero or out of range"))
+        ((< needed-elems 0) (err-invalid "needed element count is negative"))
+        ((or (< align eb) (not (u64-p align))) (err-invalid "alignment does not cover the element size"))
+        ((not (u64-p nbytes)) (err-invalid "operand byte size is out of range"))
+        ((not (u64-p ptr)) (err-invalid "operand address is out of range"))
+        ((and (> nbytes 0) (= ptr 0)) (err-invalid "non-empty operand has a null address"))
+        ((or (not (= (mod ptr align) 0)) (not (= (mod ptr eb) 0)))
+         (err-invalid "operand address is misaligned"))
+        ((not (range-valid-p ptr nbytes)) (err-invalid "operand byte range wraps past 2^64"))
+        ((null need) (err-invalid "operand byte requirement overflows 64 bits"))
+        ((< nbytes need) (err-invalid "operand is smaller than the kernel needs"))
+        (t nil))))
+
+  ;; True when two half-open byte ranges share a byte, in exact arithmetic. Empty and
+  ;; adjacent ranges never overlap. An invalid range answers true, since a caller
+  ;; asking whether it's safe to alias should hear no.
+  (def guard-ranges-overlap-p ((a int) (na int) (b int) (nb int)) -> bool
+    (cond
+      ((not (and (range-valid-p a na) (range-valid-p b nb))) t)
+      ((or (= na 0) (= nb 0)) nil)
+      (t (and (< a (+ b nb)) (< b (+ a na))))))
+
+  ;; The failure form of the overlap test, telling an invalid range apart from a real
+  ;; overlap so the caller's message doesn't blame aliasing for a bad address.
+  (def guard-check-no-overlap ((a int) (na int) (b int) (nb int)) -> (? GuardErr)
+    (cond
+      ((not (and (range-valid-p a na) (range-valid-p b nb)))
+       (err-invalid "byte range is out of range or wraps past 2^64"))
+      ((guard-ranges-overlap-p a na b nb) (err-invalid "byte ranges overlap"))
+      (t nil)))
+
+  ;; ---- 5. Checked shape, size, and grid arithmetic ----
+
+  ;; Multiplies two unsigned 64-bit values exactly, or nil when either input or the
+  ;; product leaves the range. Checking the inputs first keeps the exact product small.
+  (def guard-mul-u64 ((a int) (b int)) -> (? int)
+    (if (and (u64-p a) (u64-p b) (<= (* a b) (u64-max))) (* a b) nil))
+  ;; Adds two unsigned 64-bit values exactly, or nil on any range failure.
+  (def guard-add-u64 ((a int) (b int)) -> (? int)
+    (if (and (u64-p a) (u64-p b) (<= (+ a b) (u64-max))) (+ a b) nil))
+  ;; True when x fits a signed 64-bit field.
+  (def- i64-p ((x int)) -> bool (and (>= x (i64-min)) (<= x (i64-max))))
+  ;; Multiplies two signed 64-bit values exactly, or nil on any range failure.
+  (def guard-mul-i64 ((a int) (b int)) -> (? int)
+    (if (and (i64-p a) (i64-p b) (i64-p (* a b))) (* a b) nil))
+  ;; Adds two signed 64-bit values exactly, or nil on any range failure.
+  (def guard-add-i64 ((a int) (b int)) -> (? int)
+    (if (and (i64-p a) (i64-p b) (i64-p (+ a b))) (+ a b) nil))
+
+  ;; Folds shape dimensions into an element count, refusing a negative or out-of-range
+  ;; dimension even when an earlier zero would hide it. Nil means the shape is unusable.
+  (def- numel-loop ((dims (list int)) (acc int) (zero bool)) -> (? int)
+    (if (null dims)
+      (if zero 0 acc)
+      (let ((d (car dims)))
+        (cond
+          ((or (< d 0) (not (i64-p d))) nil)
+          ((= d 0) (numel-loop (cdr dims) acc t))
+          (zero (numel-loop (cdr dims) acc t))
+          (t (let ((v (guard-mul-i64 acc d)))
+               (if (null v) nil (numel-loop (cdr dims) v nil))))))))
+
+  ;; The element count of a shape, where no dimensions means a scalar and any zero
+  ;; dimension means an empty tensor. The C runtime stores numel in int64, so that's
+  ;; the bound here rather than the wider byte bound.
+  (def guard-checked-numel ((dims (list int))) -> (? int) (numel-loop dims 1 nil))
+
+  ;; True when x is a launch extent between one and limit, inclusive.
+  (def- extent-p ((x int) (limit int)) -> bool (and (>= x 1) (<= x limit)))
+
+  ;; Validates a kernel launch shape against the driver's own limits before the launch:
+  ;; grid x up to 2^31-1, grid y and z up to 65535, block x and y up to 1024 with z up
+  ;; to 64 and at most 1024 threads in total, and dynamic shared memory within the
+  ;; limit the caller probed from the device. Zero and negative extents never pass.
+  (def guard-checked-grid ((gx int) (gy int) (gz int) (bx int) (by int) (bz int)
+                            (smem int) (smem-limit int))
+      -> (? GuardErr)
+    (cond
+      ((not (extent-p gx 2147483647)) (err-invalid "grid x extent is out of range"))
+      ((not (extent-p gy 65535)) (err-invalid "grid y extent is out of range"))
+      ((not (extent-p gz 65535)) (err-invalid "grid z extent is out of range"))
+      ((not (extent-p bx 1024)) (err-invalid "block x extent is out of range"))
+      ((not (extent-p by 1024)) (err-invalid "block y extent is out of range"))
+      ((not (extent-p bz 64)) (err-invalid "block z extent is out of range"))
+      ((> (* bx (* by bz)) 1024) (err-invalid "block has more than 1024 threads"))
+      ((or (< smem-limit 0) (> smem-limit 2147483647)) (err-invalid "shared memory limit is out of range"))
+      ((or (< smem 0) (> smem smem-limit)) (err-invalid "dynamic shared memory exceeds the device limit"))
+      (t nil)))
+
+  ;; ---- 6. Wire number parsers ----
+
+  ;; The decimal value of byte c, or -1 when it isn't a digit.
+  (def- dec-digit ((c i64)) -> i64
+    (if (and (fx>= c 48) (fx<= c 57)) (fx- c 48) -1))
+  ;; The hexadecimal value of byte c in either case, or -1 when it isn't a hex digit.
+  (def- hex-digit ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Scans decimal digits into an exact value no larger than limit. The scan stops at
+  ;; the first digit that would overflow, so a 400,000-digit token costs about twenty
+  ;; steps rather than growing a bignum through the whole input. Overflow and trailing
+  ;; junk are both nil, so stopping early can't change the answer.
+  (def- parse-digits-limit ((s str) (i i64) (n i64) (limit int) (acc int) (any bool))
+      -> (? int)
+    (if (fx>= i n)
+      (if any acc nil)
+      (let ((d (dec-digit (byte s i))))
+        (cond
+          ((fx< d 0) nil)
+          ((> acc (/ (- limit d) 10)) nil)
+          (t (parse-digits-limit s (fx+ i 1) n limit (+ (* acc 10) d) t))))))
+
+  ;; Parses the protocol's unsigned integer: ASCII digits only, with no sign, spaces,
+  ;; separators, or plus, exactly as cmn_as_parse_u64 accepts them.
+  (def guard-parse-u64 ((s str)) -> (? int)
+    (parse-digits-limit s 0 (len s) (u64-max) 0 nil))
+
+  ;; Parses the protocol's signed integer, where a leading minus is the only sign and
+  ;; INT64_MIN parses without overflow. A lone minus isn't a number.
+  (def guard-parse-i64 ((s str)) -> (? int)
+    (let* ((n (len s))
+           (neg (and (fx> n 0) (fx= (byte s 0) 45)))
+           (v (parse-digits-limit s (if neg 1 0) n
+                (if neg (+ (i64-max) 1) (i64-max)) 0 nil)))
+      (cond
+        ((null v) nil)
+        (neg (- 0 v))
+        (t v))))
+
+  ;; Raises an exact base to a non-negative fixnum power by squaring.
+  (def- pow-int ((base int) (e i64)) -> int
+    (cond
+      ((fx<= e 0) 1)
+      ((fx= (fxand e 1) 0) (let ((h (pow-int base (fxshr e 1)))) (* h h)))
+      (t (* base (pow-int base (fx- e 1))))))
+
+  ;; The bit length of a positive exact integer, peeling 64 bits at a time and then one.
+  (def- bitlen-loop ((x int) (acc i64)) -> i64
+    (cond
+      ((>= x 18446744073709551616) (bitlen-loop (/ x 18446744073709551616) (fx+ acc 64)))
+      ((> x 0) (bitlen-loop (/ x 2) (fx+ acc 1)))
+      (t acc)))
+  ;; The bit length of x, where zero and negatives have none.
+  (def- bitlen ((x int)) -> i64 (if (> x 0) (bitlen-loop x 0) 0))
+
+  ;; The floor of log2(num/den) for positive exact integers, from their bit lengths and
+  ;; one comparison. No float ever approximates the exponent.
+  (def- floor-log2-ratio ((num int) (den int)) -> i64
+    (let ((k (fx- (bitlen num) (bitlen den))))
+      (if (if (fx>= k 0)
+            (>= num (* den (pow-int 2 k)))
+            (>= (* num (pow-int 2 (fx- 0 k))) den))
+        k
+        (fx- k 1))))
+
+  ;; Rounds num/den divided by 2^quantum to an integer, ties to even. This is the one
+  ;; rounding either float format gets, so f32 never rounds through f64 first.
+  (def- round-ratio ((num int) (den int) (quantum i64)) -> int
+    (let* ((nn (if (fx< quantum 0) (* num (pow-int 2 (fx- 0 quantum))) num))
+           (dd (if (fx> quantum 0) (* den (pow-int 2 quantum)) den))
+           (q (/ nn dd))
+           (r2 (* (mod nn dd) 2)))
+      (cond
+        ((> r2 dd) (+ q 1))
+        ((< r2 dd) q)
+        ((= (mod q 2) 1) (+ q 1))
+        (t q))))
+
+  ;; Assembles IEEE bits from a sign, a biased exponent field, and a mantissa field.
+  (def- float-bits ((neg bool) (prec i64) (total i64) (field int) (mant int)) -> int
+    (+ (if neg (pow-int 2 (fx- total 1)) 0)
+       (+ (* field (pow-int 2 (fx- prec 1))) mant)))
+
+  ;; Converts a positive exact ratio to binary64 or binary32 bits in one rounding, or
+  ;; nil when a nonzero value would land on infinity or zero. The C scalar parser
+  ;; rejects exactly those range errors while accepting subnormals and literal infinity.
+  (def- ratio-to-bits ((num int) (den int) (neg bool) (prec i64) (emin i64)
+                        (emax i64) (total i64))
+      -> (? int)
+    (let* ((e (floor-log2-ratio num den))
+           (bias emax))
+      (if (fx> e emax)
+        nil
+        (let* ((normal (fx>= e emin))
+               (quantum (if normal (fx- e (fx- prec 1)) (fx- emin (fx- prec 1))))
+               (m0 (round-ratio num den quantum))
+               (carry (and normal (= m0 (pow-int 2 prec))))
+               (m (if carry (/ m0 2) m0))
+               (e1 (if carry (fx+ e 1) e)))
+          (cond
+            ((= m0 0) nil)
+            ((and normal (fx> e1 emax)) nil)
+            ((or normal (>= m0 (pow-int 2 (fx- prec 1))))
+             (float-bits neg prec total
+               (+ (if normal e1 emin) bias)
+               (- m (pow-int 2 (fx- prec 1)))))
+            (t (float-bits neg prec total 0 m0)))))))
+
+  ;; The end of the decimal or hexadecimal digit run starting at i.
+  (def- digits-end ((s str) (i i64) (n i64) (hex bool)) -> i64
+    (if (and (fx< i n) (fx>= (if hex (hex-digit (byte s i)) (dec-digit (byte s i))) 0))
+      (digits-end s (fx+ i 1) n hex)
+      i))
+
+  ;; A saturated exponent magnitude from a digit run. Saturating just past anything the
+  ;; token length could offset keeps a 400,000-digit exponent a linear scan with a small
+  ;; accumulator, and the range decision afterwards is still exact.
+  (def- exponent-value ((s str) (i i64) (n i64) (cap i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (exponent-value s (fx+ i 1) n cap
+        (if (fx> acc cap) acc (fx+ (fx* acc 10) (dec-digit (byte s i)))))))
+
+  ;; Parses an optional signed exponent whose letter sits at i, returning its value and
+  ;; the index after it, or nil when the letter isn't followed by digits.
+  (def- parse-exponent ((s str) (i i64) (n i64) (cap i64)) -> (? (pair i64 i64))
+    (let* ((c (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
+           (neg (fx= c 45))
+           (d0 (if (or neg (fx= c 43)) (fx+ i 2) (fx+ i 1)))
+           (d1 (digits-end s d0 n nil)))
+      (if (fx= d1 d0)
+        nil
+        (let ((v (exponent-value s d0 d1 cap 0)))
+          (cons (if neg (fx- 0 v) v) d1)))))
+
+  ;; The index of the first byte at or after i that isn't ASCII zero.
+  (def- skip-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (skip-zeros s (fx+ i 1) n) i))
+  ;; True when any byte in [i, n) isn't ASCII zero, which makes it a sticky tail.
+  (def- any-nonzero-digit-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((not (fx= (byte s i) 48)) t)
+      (t (any-nonzero-digit-p s (fx+ i 1) n))))
+
+  ;; Converts validated decimal digits and a decimal exponent to float bits. Only the
+  ;; first 800 significant digits plus one sticky digit reach the exact arithmetic,
+  ;; which is more digits than the longest binary64 rounding midpoint needs, so the
+  ;; single rounding can't tell the truncation happened. The scan itself stays O(n).
+  (def- decimal-to-bits ((digits str) (frac i64) (exp i64) (neg bool) (prec i64)
+                          (emin i64) (emax i64) (total i64))
+      -> (? int)
+    (let* ((n (len digits))
+           (z (skip-zeros digits 0 n))
+           (sig (fx- n z)))
+      (if (fx= sig 0)
+        (float-bits neg prec total 0 0)
+        (let ((mag (fx+ (fx- sig 1) (fx- exp frac))))
+          (if (or (fx> mag 400) (fx< mag -400))
+            nil
+            (let* ((kept (if (fx> sig 800) 801 sig))
+                   (d (int (if (fx> sig 800)
+                             (cat (sub digits z (fx+ z 800))
+                                  (if (any-nonzero-digit-p digits (fx+ z 800) n) "1" "0"))
+                             (sub digits z n))))
+                   (e10 (fx+ (fx- exp frac) (fx- sig kept))))
+              (if (fx>= e10 0)
+                (ratio-to-bits (* d (pow-int 10 e10)) 1 neg prec emin emax total)
+                (ratio-to-bits d (pow-int 10 (fx- 0 e10)) neg prec emin emax total))))))))
+
+  ;; Folds hexadecimal digits in [i, n) into an exact integer.
+  (def- hex-fold ((s str) (i i64) (n i64) (acc int)) -> int
+    (if (fx>= i n)
+      acc
+      (hex-fold s (fx+ i 1) n (+ (* acc 16) (hex-digit (byte s i))))))
+
+  ;; Converts validated hex digits and a binary exponent to float bits. The first 64
+  ;; significant hex digits carry 256 bits, far past either significand, and one sticky
+  ;; digit records whether anything nonzero followed them.
+  (def- hex-to-bits ((digits str) (frac i64) (pexp i64) (neg bool) (prec i64)
+                      (emin i64) (emax i64) (total i64)) -> (? int)
+    (let* ((n (len digits))
+           (z (skip-zeros digits 0 n))
+           (sig (fx- n z)))
+      (if (fx= sig 0)
+        (float-bits neg prec total 0 0)
+        (let* ((kept (if (fx> sig 64) 65 sig))
+               (d (if (fx> sig 64)
+                    (+ (* (hex-fold digits z (fx+ z 64) 0) 16)
+                       (if (any-nonzero-digit-p digits (fx+ z 64) n) 1 0))
+                    (hex-fold digits z n 0)))
+               (shift (fx+ (fx- pexp (fx* 4 frac)) (fx* 4 (fx- sig kept))))
+               (top (fx+ shift (fx- (bitlen d) 1))))
+          (cond
+            ((or (fx> top 1100) (fx< top -1100)) nil)
+            ((fx>= shift 0)
+             (ratio-to-bits (* d (pow-int 2 shift)) 1 neg prec emin emax total))
+            (t
+             (ratio-to-bits d (pow-int 2 (fx- 0 shift)) neg prec emin emax total)))))))
+
+  ;; Scans a decimal or hex mantissa and optional exponent, then converts it. The whole
+  ;; token must be consumed, because the C callers all require the end pointer to land
+  ;; on the terminator, and an exponent letter without digits is an error here rather
+  ;; than the partial parse libc would report.
+  (def- parse-numeric-float ((s str) (i i64) (neg bool) (hex bool) (prec i64)
+                              (emin i64) (emax i64) (total i64))
+      -> (? int)
+    (let* ((n (len s))
+           (i1 (digits-end s i n hex))
+           (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
+           (f0 (if dot (fx+ i1 1) i1))
+           (f1 (if dot (digits-end s f0 n hex) i1))
+           (ec (if hex 112 101))
+           (has-exp (and (fx< f1 n) (or (fx= (lower-byte (byte s f1)) ec))))
+           (exp (if has-exp
+                  (parse-exponent s f1 n (fx+ (fx* 4 n) 2000))
+                  (cons 0 f1))))
+      (cond
+        ((and (fx= i1 i) (fx= f1 f0)) nil)
+        ((null exp) nil)
+        ((not (fx= (cdr exp) n)) nil)
+        (hex (hex-to-bits (cat (sub s i i1) (sub s f0 f1)) (fx- f1 f0) (car exp)
+               neg prec emin emax total))
+        (t (decimal-to-bits (cat (sub s i i1) (sub s f0 f1)) (fx- f1 f0) (car exp)
+             neg prec emin emax total)))))
+
+  ;; ASCII lowercase for one byte.
+  (def- lower-byte ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; True when s[i..] starts with the lowercase word, comparing without case.
+  (def- word-at-p ((s str) (i i64) (word str) (j i64)) -> bool
+    (cond
+      ((fx>= j (len word)) t)
+      ((fx>= (fx+ i j) (len s)) nil)
+      ((not (fx= (lower-byte (byte s (fx+ i j))) (byte word j))) nil)
+      (t (word-at-p s i word (fx+ j 1)))))
+
+  ;; Folds a nan payload in one base, saturating at the unsigned 64-bit maximum the way
+  ;; libc's strtoull does, or nil when a character isn't a digit of that base.
+  (def- payload-loop ((s str) (i i64) (n i64) (base i64) (acc int)) -> (? int)
+    (if (fx>= i n)
+      acc
+      (let ((d (hex-digit (byte s i))))
+        (if (or (fx< d 0) (fx>= d base))
+          nil
+          (payload-loop s (fx+ i 1) n base
+            (if (> acc (/ (- (u64-max) d) base)) (u64-max) (+ (* acc base) d)))))))
+
+  ;; The payload libc takes from nan(...): a base-zero integer, so 0x is hexadecimal, a
+  ;; leading zero is octal, and anything else is decimal. A payload that isn't a clean
+  ;; integer of its base contributes zero, and so does an empty one.
+  (def- nan-payload ((s str) (i i64) (n i64)) -> int
+    (let ((v (cond
+               ((fx= i n) 0)
+               ((and (fx>= (fx- n i) 3) (fx= (byte s i) 48)
+                     (fx= (lower-byte (byte s (fx+ i 1))) 120))
+                (payload-loop s (fx+ i 2) n 16 0))
+               ((and (fx> (fx- n i) 1) (fx= (byte s i) 48)) (payload-loop s i n 8 0))
+               (t (payload-loop s i n 10 0)))))
+      (if (null v) 0 v)))
+
+  ;; True when every byte in [i, n) may appear in a nan payload: letters, digits, or
+  ;; an underscore.
+  (def- payload-chars-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
+                 (and (fx>= c 97) (fx<= c 122)) (fx= c 95))
+             (payload-chars-p s (fx+ i 1) n)))))
+
+  ;; Parses nan or nan(payload) once the word itself matched, setting the quiet bit and
+  ;; masking the payload into the mantissa exactly as glibc does.
+  (def- parse-nan ((s str) (i i64) (neg bool) (prec i64) (emax i64) (total i64)) -> (? int)
+    (let* ((n (len s))
+           (mant-bits (fx- prec 1))
+           (quiet (pow-int 2 (fx- mant-bits 1)))
+           (field (+ (* emax 2) 1)))
+      (cond
+        ((fx= i n) (float-bits neg prec total field quiet))
+        ((and (fx< i n) (fx= (byte s i) 40) (fx> n (fx+ i 1))
+              (fx= (byte s (fx- n 1)) 41)
+              (payload-chars-p s (fx+ i 1) (fx- n 1)))
+         ;; The quiet bit is the top mantissa bit, so setting it is one comparison.
+         (let ((m (mod (nan-payload s (fx+ i 1) (fx- n 1)) (pow-int 2 mant-bits))))
+           (float-bits neg prec total field (if (>= m quiet) m (+ m quiet)))))
+        (t nil))))
+
+  ;; The shared strict float scanner: an optional sign, then inf, infinity, nan with an
+  ;; optional payload, a 0x hex float, or a decimal float. Leading or trailing space
+  ;; fails, because the C callers reject space up front and require full consumption.
+  (def- parse-float ((s str) (prec i64) (emin i64) (emax i64) (total i64)) -> (? int)
+    (let* ((n (len s))
+           (c0 (if (fx> n 0) (byte s 0) 0))
+           (neg (fx= c0 45))
+           (i (if (or neg (fx= c0 43)) 1 0))
+           (rest (fx- n i)))
+      (cond
+        ((fx<= rest 0) nil)
+        ((and (word-at-p s i "inf" 0) (or (fx= rest 3) (and (fx= rest 8) (word-at-p s i "infinity" 0))))
+         (float-bits neg prec total (+ (* emax 2) 1) 0))
+        ((word-at-p s i "nan" 0) (parse-nan s (fx+ i 3) neg prec emax total))
+        ((and (fx>= rest 3) (fx= (byte s i) 48) (fx= (lower-byte (byte s (fx+ i 1))) 120))
+         (parse-numeric-float s (fx+ i 2) neg t prec emin emax total))
+        ((and (fx= rest 2) (fx= (byte s i) 48) (fx= (lower-byte (byte s (fx+ i 1))) 120)) nil)
+        (t (parse-numeric-float s i neg nil prec emin emax total)))))
+
+  ;; Parses a strict wire token to raw binary64 bits, matching libc strtod bit for bit
+  ;; on every token it accepts. A nonzero value that would overflow to infinity or
+  ;; underflow to zero is nil, which is the C scalar parser's range rule.
+  (def guard-parse-f64 ((s str)) -> (? int) (parse-float s 53 -1022 1023 64))
+  ;; Parses a strict wire token to raw binary32 bits in one rounding, matching libc
+  ;; strtof rather than rounding a decimal through binary64 on the way.
+  (def guard-parse-f32 ((s str)) -> (? int) (parse-float s 24 -126 127 32))
+
+  ;; Parses a float scalar exactly as rt_parse_scalar_val does for dtype 0 (f32) or 1
+  ;; (f64): a fixed-width 0x token of 10 or 18 characters is raw IEEE bits, NaN and
+  ;; infinity included, and everything else goes through the strict float parser. The
+  ;; fixed width matters, so callers that probe arbitrary tokens should use the parsers
+  ;; above instead.
+  (def guard-parse-float-wire ((dtype i64) (s str)) -> (? int)
+    (let* ((n (len s))
+           (want
+             (cond
+               ((fx= dtype 1) 18)
+               ((fx= dtype 0) 10)
+               (t 0)))
+           (bits (and (fx= n want) (fx> want 0) (fx= (byte s 0) 48)
+                      (fx= (lower-byte (byte s 1)) 120)
+                      (fx= (digits-end s 2 n t) n))))
+      (cond
+        ((fx= want 0) nil)
+        (bits (hex-fold s 2 n 0))
+        ((fx= dtype 1) (guard-parse-f64 s))
+        (t (guard-parse-f32 s))))))

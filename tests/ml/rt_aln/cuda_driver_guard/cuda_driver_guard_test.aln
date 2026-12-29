@@ -1,0 +1,1788 @@
+;;; tests/ml/rt_aln/cuda_driver_guard/cuda_driver_guard_test.aln -- CUDA driver guard checks.
+;;; Runner: alien-run
+;;;
+;;; A pure mock driver records every call, so the tests can prove a negative: after a
+;;; fatal error, or while a graph pins a buffer, the log stays empty. A random walk then
+;;; compares the ledger with a naive list-scanning model after every step. The float
+;;; section pins tokens taken from libc strtod and strtof, then generates exact decimal
+;;; rounding midpoints and values a hair either side of them, which is where a double
+;;; rounding or a dropped sticky digit would show up. The effects are !ffi for the
+;;; process-wide ledger epoch counter (including its 16,000-buffer lifecycle
+;;; checks), !actors for spawned epoch-isolation workers, and !try for boundary
+;;; refusal checks. cuda_driver_guard_scaling_test.aln times the individual
+;;; ledger phases separately, without mock log allocations, and asserts scaling.
+
+(import cuda_driver_guard :as g)
+(import str :as s)
+
+;; Fails the suite with a named message, or counts one check.
+(def- ck ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "cuda_driver_guard_test: " name))))
+;; Counts one check that a fallible guard call produced no error.
+(def- ok-ck ((name str) (e (? g/GuardErr))) -> i64 (ck name (null e)))
+;; Counts one check that a refusal explains itself with exactly this detail.
+(def- why-ck ((name str) (e (? g/GuardErr)) (detail str)) -> i64
+  (ck name (and e (equal (g/GuardErr-detail e) detail))))
+;; Counts one check that a guard call failed with exactly this code.
+(def- err-ck ((name str) (e (? g/GuardErr)) (code str)) -> i64
+  (ck name (and e (equal (g/GuardErr-code e) code))))
+;; The driver code an error carries, or 0 without an error.
+(def- err-cu ((e (? g/GuardErr))) -> i64 (if e (g/GuardErr-cu e) 0))
+;; Sums a list of check counts.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+
+;; A pure driver whose log shows the exact call sequence, newest first. The maps script
+;; one stream's answers, each list scripts successive calls and then answers zero, and
+;; end-clears says whether ending the capture really ends it.
+(struct Mock
+  (log (list str)) (streams g/GuardStreams) (caps (map int (pair i64 i64)))
+  (syncs (map int i64)) (frees (list i64)) (unloads (list i64)) (launches (list i64))
+  (replays (list i64)) (end-rc i64) (end-clears bool) (destroy-rc i64))
+;; Logs one call.
+(def- logged ((x Mock) (what str) (n int)) -> Mock
+  (Mock-with-log x (cons (cat what ":" (str n)) (Mock-log x))))
+;; The next scripted code, or zero once the script runs out.
+(def- next-rc ((rcs (list i64))) -> i64 (if (null rcs) 0 (car rcs)))
+;; The rest of a script.
+(def- rest-rcs ((rcs (list i64))) -> (list i64) (if (null rcs) nil (cdr rcs)))
+(impl (g/GuardDriver Mock)
+  (def guard-drv-streams! ((x Mock)) -> (pair Mock g/GuardStreams)
+    (cons (Mock-with-log x (cons "streams" (Mock-log x))) (Mock-streams x)))
+  (def guard-drv-capture-status! ((x Mock) (stream int)) -> (pair Mock (pair i64 i64))
+    (cons (logged x "status" stream) (map-get-or (Mock-caps x) stream (cons 0 0))))
+  (def guard-drv-stream-sync! ((x Mock) (stream int)) -> (pair Mock i64)
+    (cons (logged x "sync" stream) (map-get-or (Mock-syncs x) stream 0)))
+  (def guard-drv-mem-free! ((x Mock) (ptr int)) -> (pair Mock i64)
+    (cons (Mock-with-frees (logged x "free" ptr) (rest-rcs (Mock-frees x))) (next-rc (Mock-frees x))))
+  (def guard-drv-module-unload! ((x Mock) (handle int)) -> (pair Mock i64)
+    (cons (Mock-with-unloads (logged x "unload" handle) (rest-rcs (Mock-unloads x)))
+          (next-rc (Mock-unloads x))))
+  (def guard-drv-launch! ((x Mock) (k g/GuardLaunch)) -> (pair Mock i64)
+    (cons (Mock-with-launches (logged x "launch" (g/GuardLaunch-fn k)) (rest-rcs (Mock-launches x)))
+          (next-rc (Mock-launches x))))
+  (def guard-drv-graph-launch! ((x Mock) (gid int)) -> (pair Mock i64)
+    (cons (Mock-with-replays (logged x "replay" gid) (rest-rcs (Mock-replays x)))
+          (next-rc (Mock-replays x))))
+  (def guard-drv-capture-end! ((x Mock) (gid int)) -> (pair Mock i64)
+    (let ((y (logged x "end" gid)))
+      (cons (if (Mock-end-clears x) (Mock-with-caps y (map)) y) (Mock-end-rc x))))
+  (def guard-drv-graph-destroy! ((x Mock) (gid int)) -> (pair Mock i64)
+    (cons (logged x "destroy" gid) (Mock-destroy-rc x))))
+
+;; A mock with one selected stream that succeeds at everything.
+(def- mock () -> Mock
+  (make-Mock nil (g/make-GuardStreams nil 7 nil nil nil nil) (map) (map) nil nil nil nil 0 t 0))
+;; A mock with a stream in every role. Handle 0 is real, and 21 has two roles.
+(def- busy-mock () -> Mock
+  (Mock-with-streams (mock)
+    (g/make-GuardStreams (list 11 12) 0 (list 21) (list 31) (list 41 21) (list 51 52))))
+;; The streams of busy-mock in drain order.
+(def- busy-streams () -> (list int) (list 11 12 0 21 31 41 51 52))
+;; The mock's calls in the order they happened.
+(def- calls ((x Mock)) -> (list str) (reverse (Mock-log x)))
+;; The calls recorded in an outcome's driver.
+(def- ran ((o (g/GuardOutcome Mock))) -> (list str) (calls (g/GuardOutcome-driver o)))
+;; True when an outcome left its session poisoned.
+(def- dead-p ((o (g/GuardOutcome Mock))) -> bool
+  (g/GuardSession-poisoned (g/GuardOutcome-session o)))
+;; True when an outcome carries any error.
+(def- erred-p ((o (g/GuardOutcome Mock))) -> bool (not (null (g/GuardOutcome-err o))))
+;; The driver code behind an outcome's error, or 0.
+(def- cu-of ((o (g/GuardOutcome Mock))) -> i64 (err-cu (g/GuardOutcome-err o)))
+;; True when no call in xs starts with word.
+(def- never-p ((xs (list str)) (word str)) -> bool
+  (cond ((null xs) t) ((s/starts-with (car xs) word) nil) (t (never-p (cdr xs) word))))
+;; The calls a clean one-stream drain makes, followed by more.
+(def- after-drain ((more (list str))) -> (list str)
+  (append (list "streams" "status:7" "sync:7") more))
+
+;; Unwraps a ledger step the test expects to succeed.
+(def- must ((l (? g/CaptureLedger))) -> g/CaptureLedger
+  (if l l (error "cuda_driver_guard_test: ledger step refused")))
+;; The live allocation id at ptr, or zero when the ledger tracks nothing there.
+(def- id-of ((l g/CaptureLedger) (ptr int)) -> int
+  (let ((e (map-get (g/CaptureLedger-entries l) ptr)))
+    (if e (g/LedgerEntry-id e) 0)))
+;; The exact alloc ids of ptrs, in order.
+(def- ids-of ((l g/CaptureLedger) (ptrs (list int)) (acc (list int))) -> (list int)
+  (if (null ptrs) (reverse acc) (ids-of l (cdr ptrs) (cons (id-of l (car ptrs)) acc))))
+;; The ledger after asking to free one 64-byte buffer. Fresh buffers register first.
+(def- asked ((l g/CaptureLedger) (ptr int)) -> g/CaptureLedger
+  (let* ((l1 (if (map-has (g/CaptureLedger-entries l) ptr) l
+                 (must (g/ledger-note-alloc l ptr 64 'buffer)))))
+    (g/LedgerDecision-ledger
+     (g/ledger-request-free l1 (g/guard-session-new) ptr 64 'buffer (id-of l1 ptr)))))
+;; The ledger after each address in ptrs has a free request.
+(def- asked-all ((l g/CaptureLedger) (ptrs (list int))) -> g/CaptureLedger
+  (if (null ptrs) l (asked-all (asked l (car ptrs)) (cdr ptrs))))
+;; Pins each 64-byte buffer in ptrs to the capture in flight.
+(def- note-all ((l g/CaptureLedger) (ptrs (list int))) -> g/CaptureLedger
+  (if (null ptrs) l (note-all (must (g/ledger-note-use l (car ptrs) 64 'buffer)) (cdr ptrs))))
+;; Captures graph gid over ptrs, leaving the capture open.
+(def- capturing ((l g/CaptureLedger) (gid int) (ptrs (list int))) -> g/CaptureLedger
+  (note-all (must (g/ledger-begin-capture l gid)) ptrs))
+;; Captures graph gid over ptrs and ends the capture, so the graph is live.
+(def- graphed ((l g/CaptureLedger) (gid int) (ptrs (list int))) -> g/CaptureLedger
+  (must (g/ledger-end-capture (capturing l gid ptrs) gid)))
+;; True when the ledger tracks ptr.
+(def- tracked-p ((l g/CaptureLedger) (ptr int)) -> bool
+  (map-has (g/CaptureLedger-entries l) ptr))
+;; How many allocations the ledger tracks.
+(def- tracked-count ((l g/CaptureLedger)) -> i64 (len (g/CaptureLedger-entries l)))
+;; The addresses in a list of entries.
+(def- entry-ptrs ((es (list g/LedgerEntry)) (acc (list int))) -> (list int)
+  (if (null es) (reverse acc) (entry-ptrs (cdr es) (cons (g/LedgerEntry-ptr (car es)) acc))))
+;; The exact alloc ids in a list of entries.
+(def- entry-ids ((es (list g/LedgerEntry)) (acc (list int))) -> (list int)
+  (if (null es) (reverse acc) (entry-ids (cdr es) (cons (g/LedgerEntry-id (car es)) acc))))
+
+;; ---- Fatal codes and poison ----
+
+;; What the sibling lanes treat as sticky: the diffusion, vision-language, and audio
+;; driver modules' lists, transcribed from those files.
+(def- sibling-fatal () -> (list i64)
+  (append (list 3 4 201 214 700 702 709 710 714 715 716 717 718 719)
+          (list 3 4 201 214 700 702 710 714 715 716 717 718 719 999)
+          (list 700 702 710 714 715 716 717 718 719 3 4 803 709 214 46)))
+;; Codes whose cuda.h text says the process is left in an inconsistent state or must be
+;; relaunched, or that the context is destroyed: CONTAINED, ILLEGAL_ADDRESS,
+;; LAUNCH_TIMEOUT, CONTEXT_IS_DESTROYED, ASSERT, HARDWARE_STACK_ERROR,
+;; ILLEGAL_INSTRUCTION, MISALIGNED_ADDRESS, INVALID_ADDRESS_SPACE, INVALID_PC,
+;; LAUNCH_FAILED, TENSOR_MEMORY_LEAK, MPS_CLIENT_TERMINATED, and EXTERNAL_DEVICE. The
+;; first is NVLINK_UNCORRECTABLE, the link's counterpart of the ECC code 214.
+(def- header-fatal () -> (list i64)
+  (list 220 226 700 702 709 710 714 715 716 717 718 719 721 810 911))
+;; Codes that name a refused call, a missing resource, or a state that already holds,
+;; which must never poison: OUT_OF_MEMORY, NO_DEVICE, INVALID_IMAGE, INVALID_PTX,
+;; ILLEGAL_STATE, NOT_READY, LAUNCH_OUT_OF_RESOURCES, LAUNCH_INCOMPATIBLE_TEXTURING,
+;; PEER_ACCESS_ALREADY_ENABLED, PEER_ACCESS_NOT_ENABLED, PRIMARY_CONTEXT_ACTIVE,
+;; TOO_MANY_PEERS, HOST_MEMORY_ALREADY_REGISTERED, HOST_MEMORY_NOT_REGISTERED,
+;; COOPERATIVE_LAUNCH_TOO_LARGE, NOT_PERMITTED, NOT_SUPPORTED, SYSTEM_NOT_READY, the
+;; stream capture family, and the runtime's own timeout code.
+(def- header-recoverable () -> (list i64)
+  (list 1 2 100 200 218 401 600 701 703 704 705 708 711 712 713 720 800 801 802 900 901 902
+        903 904 905 906 907 908 909 910 2147418135))
+;; True when rc is in xs.
+(def- in-p ((xs (list i64)) (rc i64)) -> bool
+  (cond ((null xs) nil) ((fx= (car xs) rc) t) (t (in-p (cdr xs) rc))))
+;; Sweeps every plausible driver code against the two independent lists.
+(def- fatal-sweep ((rc i64) (want (list i64)) (acc i64)) -> i64
+  (if (fx> rc 1100)
+    acc
+    (fatal-sweep (fx+ rc 1) want
+      (fx+ acc (ck (cat "fatal classification " (str rc))
+                 (eq (g/cuda-fatal-error-p rc) (or (fx< rc 0) (in-p want rc))))))))
+;; Recoverable codes report ERR_CUDA and leave the session usable.
+(def- recoverable ((codes (list i64)) (acc i64)) -> i64
+  (if (null codes)
+    acc
+    (let ((r (g/guard-check-cu! (g/guard-session-new) (car codes) "call")))
+      (recoverable (cdr codes)
+        (fx+ acc (total (list
+          (ck "recoverable stays live" (not (g/GuardSession-poisoned (car r))))
+          (ck "recoverable keeps its code" (fx= (err-cu (cdr r)) (car codes)))
+          (err-ck "recoverable is ERR_CUDA" (cdr r) "ERR_CUDA")) 0))))))
+
+;; A launch that every limit allows.
+(def- kernel ((fn int) (stream int) (gx int)) -> g/GuardLaunch
+  (g/make-GuardLaunch fn stream gx 1 1 256 1 1 0 1024 0))
+;; Every guarded operation, given one session and ledger. Each runs once with arguments
+;; that would work on a live session, so only the poison can stop it, and once with wrong
+;; ones, so a poisoned session has another error it could wrongly report.
+(def- every-op ((s1 g/GuardSession) (l g/CaptureLedger)) -> (list (g/GuardOutcome Mock))
+  (let ((x (mock)))
+    (list (g/guard-drain! s1 l x)
+          (g/guard-drain-and-free! s1 l x 4096 (id-of l 4096))
+          (g/guard-drain-and-free! s1 l x 0 0)
+          (g/guard-drain-and-free-all! s1 l x nil nil)
+          (car (g/guard-drain-and-unload! s1 l x (list (g/make-GuardModule 16 t))))
+          (car (g/guard-drain-and-unload! s1 l x
+                 (list (g/make-GuardModule 16 t) (g/make-GuardModule 16 t))))
+          (car (g/guard-drain-and-unload! s1 l x nil))
+          (car (g/guard-destroy-graph! s1 l x 1))
+          (car (g/guard-destroy-graph! s1 l x 9))
+          (car (g/guard-abort-capture! s1 l x 1))
+          (car (g/guard-abort-capture! s1 l x 9))
+          (g/guard-launch! s1 l x (kernel 77 0 1))
+          (g/guard-launch! s1 l x (kernel 0 -1 0))
+          (car (g/guard-graph-replay! s1 l x 1 1))
+          (car (g/guard-graph-replay! s1 l x 9 0)))))
+;; Each operation on a poisoned session answers with the original cause and no calls.
+(def- all-refused ((os (list (g/GuardOutcome Mock))) (rc i64) (acc i64)) -> i64
+  (if (null os)
+    acc
+    (all-refused (cdr os) rc
+      (fx+ acc (total (list
+        (err-ck "poison refuses every operation" (g/GuardOutcome-err (car os)) "ERR_SESSION_POISONED")
+        (ck "poison reports its first cause" (fx= (cu-of (car os)) rc))
+        (ck "poison makes no call" (null (ran (car os))))
+        (ck "poison stays" (dead-p (car os)))) 0)))))
+;; After any fatal code, nothing reaches the driver, whether the ledger is idle, has a
+;; live graph, or is capturing.
+(def- zero-continuation ((codes (list i64)) (acc i64)) -> i64 !ffi
+  (if (null codes)
+    acc
+    (let* ((rc (car codes))
+           (r (g/guard-check-cu! (g/guard-session-new) rc "launch"))
+           (s1 (car r))
+           (cu0 (g/guard-check-cu! s1 0 "later success"))
+           (cu1 (g/guard-check-cu! s1 1 "later failure"))
+           (sync0 (g/guard-check-sync! s1 0 "later success")))
+      (zero-continuation (cdr codes)
+        (fx+ acc (total (list
+          (ck "fatal poisons" (g/GuardSession-poisoned s1))
+          (err-ck "the fatal call itself reports poison" (cdr r) "ERR_SESSION_POISONED")
+          (ck "first cause kept" (fx= (g/GuardSession-poison-cu s1) rc))
+          (err-ck "require-live refuses" (g/guard-require-live! s1) "ERR_SESSION_POISONED")
+          (ck "a later zero can't revive" (g/GuardSession-poisoned (car cu0)))
+          (err-ck "a later zero still errs" (cdr cu0) "ERR_SESSION_POISONED")
+          (err-ck "a later soft failure is still poison" (cdr cu1) "ERR_SESSION_POISONED")
+          (err-ck "a later clean sync still errs" (cdr sync0) "ERR_SESSION_POISONED")
+          (all-refused (every-op s1 (asked (g/ledger-new) 4096)) rc 0)
+          (all-refused (every-op s1 (graphed (g/ledger-new) 1 (list 8192))) rc 0)
+          (all-refused (every-op s1 (capturing (g/ledger-new) 1 (list 4096))) rc 0)) 0))))))
+
+;; The classification table, the poison boundary, and the manual poison.
+(def- test-poison () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (want (append (sibling-fatal) (header-fatal)))
+         (soft (g/guard-check-sync! live 600 "sync"))
+         (manual (g/guard-poison live 0)))
+    (total (list
+      (fatal-sweep -5 want 0)
+      (recoverable (header-recoverable) 0)
+      (zero-continuation want 0)
+      (ck "a new session has no cause" (and (not (g/GuardSession-poisoned live))
+                                            (fx= (g/GuardSession-poison-cu live) 0)))
+      (ok-ck "live session" (g/guard-require-live! live))
+      (ok-ck "clean call" (cdr (g/guard-check-cu! live 0 "call")))
+      (ok-ck "clean sync" (cdr (g/guard-check-sync! live 0 "sync")))
+      (ck "sync poisons on not-ready too" (g/GuardSession-poisoned (car soft)))
+      (err-ck "failed sync reports poison" (cdr soft) "ERR_SESSION_POISONED")
+      (ck "failed sync keeps its code"
+        (and (fx= (err-cu (cdr soft)) 600) (fx= (g/GuardSession-poison-cu (car soft)) 600)))
+      (ck "manual poison records unknown"
+        (and (g/GuardSession-poisoned manual) (fx= (g/GuardSession-poison-cu manual) 999)))
+      (ck "second poison keeps first cause"
+        (fx= (g/GuardSession-poison-cu (g/guard-poison manual 700)) 999))) 0)))
+
+;; ---- Per-stream drains, frees, and unloads ----
+
+;; Prefixes each stream handle with a call name.
+(def- each-call ((word str) (hs (list int)) (acc (list str))) -> (list str)
+  (if (null hs) (reverse acc) (each-call word (cdr hs) (cons (cat word ":" (str (car hs))) acc))))
+;; The streams up to and including h.
+(def- through ((hs (list int)) (h int) (acc (list int))) -> (list int)
+  (if (or (null hs) (= (car hs) h)) (reverse (cons h acc)) (through (cdr hs) h (cons (car hs) acc))))
+
+;; One stream, wherever it sits in the order, fails its synchronization with rc. The
+;; free and the unload must both stop there with a poisoned session.
+(def- stream-fault ((h int) (rc i64)) -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (x (Mock-with-syncs (busy-mock) (map h rc)))
+         (mods (list (g/make-GuardModule 16 t)))
+         (fl (asked (g/ledger-new) 4096))
+         (f (g/guard-drain-and-free! live fl x 4096 (id-of fl 4096)))
+         (u (g/guard-drain-and-unload! live (g/ledger-new) x mods))
+         (gd (g/guard-destroy-graph! live (graphed (g/ledger-new) 1 (list 4096)) x 1))
+         (want (append (list "streams") (each-call "status" (busy-streams) nil)
+                 (each-call "sync" (through (busy-streams) h nil) nil))))
+    (total (list
+      (ck "a failed stream stops the free" (equal (ran f) want))
+      (ck "a failed stream stops the unload" (equal (ran (car u)) want))
+      (ck "a failed stream stops the destroy" (equal (ran (car gd)) want))
+      (ck "a failed stream poisons the free" (and (dead-p f) (fx= (cu-of f) rc)))
+      (ck "a failed stream poisons the unload" (and (dead-p (car u)) (fx= (cu-of (car u)) rc)))
+      (ck "a failed stream poisons the destroy" (dead-p (car gd)))
+      (err-ck "a failed stream reports poison" (g/GuardOutcome-err f) "ERR_SESSION_POISONED")
+      (ck "the undrained buffer stays tracked" (tracked-p (g/GuardOutcome-ledger f) 4096))
+      (ck "the undrained module stays loaded" (equal (cdr u) mods))
+      (ck "the undrained graph keeps its pins"
+        (and (null (cdr gd)) (map-has (g/CaptureLedger-graphs (g/GuardOutcome-ledger (car gd))) 1)
+             (tracked-p (g/GuardOutcome-ledger (car gd)) 4096)))) 0)))
+;; Every stream position against each kind of failure code.
+(def- stream-faults ((hs (list int)) (rcs (list i64)) (all (list i64)) (acc i64)) -> i64 !ffi
+  (cond
+    ((null hs) acc)
+    ((null rcs) (stream-faults (cdr hs) all all acc))
+    (t (stream-faults hs (cdr rcs) all (fx+ acc (stream-fault (car hs) (car rcs)))))))
+
+;; A capture the ledger never heard about, on any stream, refuses without synchronizing
+;; anything and without poisoning. A failed query is a fault instead.
+(def- foreign-capture ((hs (list int)) (acc i64)) -> i64 !ffi
+  (if (null hs)
+    acc
+    (let* ((h (car hs))
+           (live (g/guard-session-new))
+           (l (asked (g/ledger-new) 4096))
+           (run (lambda ((c (pair i64 i64))) -> (g/GuardOutcome Mock)
+                  (g/guard-drain-and-free! live l (Mock-with-caps (busy-mock) (map h c)) 4096 (id-of l 4096))))
+           (active (funcall run (cons 0 1)))
+           (invalid (funcall run (cons 0 2)))
+           (implicit (funcall run (cons 906 0)))
+           (fault (funcall run (cons 1 0)))
+           (want (cons "streams" (each-call "status" (through (busy-streams) h nil) nil))))
+      (foreign-capture (cdr hs)
+        (fx+ acc (total (list
+          (err-ck "caller capture refuses" (g/GuardOutcome-err active) "ERR_CAPTURE")
+          (err-ck "invalidated capture refuses" (g/GuardOutcome-err invalid) "ERR_CAPTURE")
+          (err-ck "implicit capture refuses" (g/GuardOutcome-err implicit) "ERR_CAPTURE")
+          (ck "a capture never poisons" (not (or (dead-p active) (dead-p invalid) (dead-p implicit))))
+          (ck "a capture is never synchronized" (and (equal (ran active) want)
+                                                  (equal (ran invalid) want)
+                                                  (equal (ran implicit) want)))
+          (ck "a failed query poisons without a sync"
+            (and (dead-p fault) (fx= (cu-of fault) 1) (equal (ran fault) want)))) 0))))))
+
+;; Drain order, stream roles, bad handles, and refusals during a known capture.
+(def- test-drain () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (asked (g/ledger-new) 4096))
+         (good (g/guard-drain! live l (busy-mock)))
+         (bad (lambda ((h int)) -> (g/GuardOutcome Mock)
+                (g/guard-drain! live l (Mock-with-streams (mock)
+                                         (g/make-GuardStreams nil 7 nil nil nil (list h))))))
+         (neg (funcall bad -1))
+         (wide (funcall bad 18446744073709551616))
+         (top (funcall bad 18446744073709551615))
+         (cap (g/guard-drain! live (capturing (g/ledger-new) 1 nil) (busy-mock))))
+    (total (list
+      (ck "every stream is asked, then every stream is synchronized once"
+        (equal (ran good) (append (list "streams") (each-call "status" (busy-streams) nil)
+                            (each-call "sync" (busy-streams) nil))))
+      (ck "a clean drain stays live" (and (null (g/GuardOutcome-err good)) (not (dead-p good))
+                                          (equal (g/GuardOutcome-ledger good) l)))
+      (ck "an impossible stream handle poisons unsynchronized"
+        (and (dead-p neg) (dead-p wide) (fx= (cu-of neg) 400)
+             (equal (ran neg) (list "streams" "status:7")) (equal (ran wide) (ran neg))))
+      (ck "the widest stream handle works" (null (g/GuardOutcome-err top)))
+      (err-ck "a capture refuses the drain" (g/GuardOutcome-err cap) "ERR_CAPTURE")
+      (ck "a capture refuses before any call" (and (null (ran cap)) (not (dead-p cap))
+                                                   (fx= (cu-of cap) 900)))
+      (stream-faults (busy-streams) (list 600 1 719 906) (list 600 1 719 906) 0)
+      (foreign-capture (busy-streams) 0)) 0)))
+
+;; Frees: authorization, batches, failures partway, and what stays tracked.
+(def- test-free () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (asked-all (g/ledger-new) (list 4096 8192 12288)))
+         (all (list 4096 8192 12288))
+         (wide-ptr 18446744073709551488)
+         (wide-l (asked (g/ledger-new) wide-ptr))
+         (wide (g/guard-drain-and-free! live wide-l (mock) wide-ptr (id-of wide-l wide-ptr)))
+         (one (g/guard-drain-and-free! live l (mock) 8192 (id-of l 8192)))
+         (again-l (g/GuardOutcome-ledger one))
+         (again (g/guard-drain-and-free! live again-l (mock) 8192 (id-of l 8192)))
+         (batch (g/guard-drain-and-free-all! live l (mock) all (ids-of l all nil)))
+         (twice (g/guard-drain-and-free-all! live l (mock) (list 4096 4096)
+                 (list (id-of l 4096) (id-of l 4096))))
+         (mixed (g/guard-drain-and-free-all! live l (mock) (list 4096 8192 16384)
+                 (list (id-of l 4096) (id-of l 8192) 0)))
+         (soft (g/guard-drain-and-free-all! live l (Mock-with-frees (mock) (list 0 1))
+                 all (ids-of l all nil)))
+         (soft-l (g/GuardOutcome-ledger soft))
+         (retry (g/guard-drain-and-free! live soft-l (mock) 8192 (id-of soft-l 8192)))
+         (hard (g/guard-drain-and-free-all! live l (Mock-with-frees (mock) (list 0 700))
+                 all (ids-of l all nil)))
+         (pinned (asked (graphed (g/ledger-new) 1 (list 4096)) 4096))
+         (held (g/guard-drain-and-free! live pinned (mock) 4096 (id-of pinned 4096)))
+         (cap (capturing l 2 nil))
+         (in-cap (g/guard-drain-and-free! live cap (mock) 4096 (id-of cap 4096)))
+         (in-cap-unknown (g/guard-drain-and-free! live cap (mock) 99999 0))
+         (late-l (graphed l 3 (list 4096)))
+         (late (g/guard-drain-and-free! live late-l (mock) 4096 (id-of late-l 4096)))
+         (none (g/guard-drain-and-free-all! live l (mock) nil nil)))
+    (total (list
+      (ck "a free drains first" (equal (ran one) (after-drain (list "free:8192"))))
+      (ck "a confirmed free leaves the ledger"
+        (and (null (g/GuardOutcome-err one)) (not (tracked-p (g/GuardOutcome-ledger one) 8192))
+             (fx= (tracked-count (g/GuardOutcome-ledger one)) 2)))
+      (ck "a wide address frees exactly"
+        (equal (ran wide) (after-drain (list "free:18446744073709551488"))))
+      (err-ck "a second free is refused" (g/GuardOutcome-err again) "ERR_INVALID_ARG")
+      (ck "a second free makes no call" (and (null (ran again)) (fx= (cu-of again) 0)))
+      (ck "a batch drains once"
+        (equal (ran batch) (after-drain (list "free:4096" "free:8192" "free:12288"))))
+      (ck "a batch empties the ledger" (and (null (g/GuardOutcome-err batch))
+                                            (fx= (tracked-count (g/GuardOutcome-ledger batch)) 0)))
+      (ck "a repeated address frees once" (equal (ran twice) (after-drain (list "free:4096"))))
+      (err-ck "a repeated address reports it" (g/GuardOutcome-err twice) "ERR_INVALID_ARG")
+      (err-ck "one unknown address refuses the batch" (g/GuardOutcome-err mixed) "ERR_INVALID_ARG")
+      (ck "a refused batch makes no call" (null (ran mixed)))
+      (ck "a failed free stops the batch"
+        (equal (ran soft) (after-drain (list "free:4096" "free:8192"))))
+      (err-ck "a soft free failure is recoverable" (g/GuardOutcome-err soft) "ERR_CUDA")
+      (ck "a soft free failure stays live" (not (dead-p soft)))
+      (ck "unconfirmed buffers stay tracked"
+        (and (not (tracked-p (g/GuardOutcome-ledger soft) 4096))
+             (tracked-p (g/GuardOutcome-ledger soft) 8192)
+             (tracked-p (g/GuardOutcome-ledger soft) 12288)))
+      (ck "a soft failure can be retried" (null (g/GuardOutcome-err retry)))
+      (ck "a fatal free poisons and keeps the buffer"
+        (and (dead-p hard) (fx= (cu-of hard) 700) (tracked-p (g/GuardOutcome-ledger hard) 8192)
+             (equal (ran hard) (after-drain (list "free:4096" "free:8192")))))
+      (err-ck "a pinned buffer is refused" (g/GuardOutcome-err held) "ERR_INVALID_ARG")
+      (ck "a pinned buffer makes no call" (and (null (ran held)) (not (dead-p held))
+                                               (equal (g/GuardOutcome-ledger held) pinned)))
+      (err-ck "a capture refuses a free" (g/GuardOutcome-err in-cap) "ERR_CAPTURE")
+      (err-ck "a capture is reported before the address" (g/GuardOutcome-err in-cap-unknown)
+        "ERR_CAPTURE")
+      (ck "a capture free makes no call" (and (null (ran in-cap)) (not (dead-p in-cap))))
+      (ck "a later pin revokes the free" (and (erred-p late) (null (ran late))))
+      (ck "an empty batch does nothing" (and (null (g/GuardOutcome-err none)) (null (ran none))))) 0)))
+
+;; Unloads: shared handles, order, failures partway, live graphs, and captures.
+(def- test-unload () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (g/ledger-new))
+         (mod (lambda ((h int) (owned bool)) -> g/GuardModule (g/make-GuardModule h owned)))
+         (mods (list (mod 11 t) (mod 22 nil) (mod 33 t) (mod 44 t)))
+         (shared (list (mod 22 nil) (mod 55 nil)))
+         (late (list (mod 22 nil) (mod 55 nil) (mod 11 t) (mod 66 nil) (mod 33 t)))
+         (run (lambda ((l1 g/CaptureLedger) (rcs (list i64)) (ms (list g/GuardModule)))
+                -> (pair (g/GuardOutcome Mock) (list g/GuardModule))
+                (g/guard-drain-and-unload! live l1 (Mock-with-unloads (mock) rcs) ms)))
+         (good (run l nil mods))
+         (stop (run l (list 0 1 0) mods))
+         (fatal (run l (list 700) mods))
+         (graph (run (graphed l 1 nil) nil mods))
+         (cap (run (capturing l 1 nil) nil mods))
+         (idle (run (graphed l 1 nil) nil shared))
+         (idle-cap (run (capturing l 1 nil) nil shared))
+         (late-ok (run l nil late))
+         (late-stop (run l (list 0 1) late))
+         (dup (run l nil (list (mod 11 t) (mod 11 nil))))
+         (zero (run l nil (list (mod 0 t))))
+         (wide (run l nil (list (mod 18446744073709551616 t)))))
+    (total (list
+      (ck "unload skips shared modules"
+        (equal (ran (car good)) (after-drain (list "unload:11" "unload:33" "unload:44"))))
+      (ck "shared modules remain" (and (null (g/GuardOutcome-err (car good)))
+                                       (equal (cdr good) (list (mod 22 nil)))))
+      (ck "unload stops at a failure"
+        (equal (ran (car stop)) (after-drain (list "unload:11" "unload:33"))))
+      (ck "failed and later modules remain in order"
+        (equal (cdr stop) (list (mod 22 nil) (mod 33 t) (mod 44 t))))
+      (err-ck "a soft unload failure is recoverable" (g/GuardOutcome-err (car stop)) "ERR_CUDA")
+      (ck "a soft unload failure stays live" (not (dead-p (car stop))))
+      (ck "a fatal unload poisons and stops"
+        (and (dead-p (car fatal)) (equal (cdr fatal) mods)
+             (equal (ran (car fatal)) (after-drain (list "unload:11")))))
+      (err-ck "a live graph refuses the unload" (g/GuardOutcome-err (car graph)) "ERR_INVALID_ARG")
+      (ck "a live graph keeps every module without a call"
+        (and (null (ran (car graph))) (equal (cdr graph) mods) (not (dead-p (car graph)))))
+      (err-ck "a capture refuses the unload" (g/GuardOutcome-err (car cap)) "ERR_CAPTURE")
+      (ck "a capture keeps every module without a call"
+        (and (null (ran (car cap))) (equal (cdr cap) mods)))
+      (ck "nothing owned does nothing" (and (null (g/GuardOutcome-err (car idle)))
+                                            (null (ran (car idle))) (equal (cdr idle) shared)))
+      (ck "nothing owned does nothing during a capture either"
+        (and (null (g/GuardOutcome-err (car idle-cap))) (null (ran (car idle-cap)))))
+      (ck "an owned module after shared ones unloads"
+        (and (equal (ran (car late-ok)) (after-drain (list "unload:11" "unload:33")))
+             (equal (cdr late-ok) (list (mod 22 nil) (mod 55 nil) (mod 66 nil)))
+             (equal (ran (car (run l nil (list (mod 22 nil) (mod 11 t)))))
+                    (after-drain (list "unload:11")))))
+      (ck "a failure keeps shared modules in order"
+        (equal (cdr late-stop) (list (mod 22 nil) (mod 55 nil) (mod 66 nil) (mod 33 t))))
+      (err-ck "duplicate handles refuse" (g/GuardOutcome-err (car dup)) "ERR_INVALID_ARG")
+      (ck "duplicate handles make no call" (null (ran (car dup))))
+      (ck "bad handles make no call"
+        (and (erred-p (car zero)) (erred-p (car wide))
+             (null (ran (car zero))) (null (ran (car wide)))))) 0)))
+
+;; ---- Graph lifetime ----
+
+;; Destroying graphs: pins release only after the driver confirms, and only frees that
+;; someone asked for come back.
+(def- test-destroy () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (asked (graphed (graphed (g/ledger-new) 1 (list 4096 8192 12288)) 2 (list 8192)) 8192))
+         (l1 (asked l 12288))
+         (d1 (g/guard-destroy-graph! live l1 (mock) 1))
+         (after1 (g/GuardOutcome-ledger (car d1)))
+         (d2 (g/guard-destroy-graph! live after1 (mock) 2))
+         (after2 (g/GuardOutcome-ledger (car d2)))
+         (freed-ptrs (list 12288 8192))
+         (freed-ids (ids-of after2 freed-ptrs nil))
+         (freed (g/guard-drain-and-free-all! live after2 (mock) freed-ptrs freed-ids))
+         (fail (g/guard-destroy-graph! live l1 (Mock-with-destroy-rc (mock) 1) 1))
+         (unknown (g/guard-destroy-graph! live l1 (mock) 9))
+         (cap (g/guard-destroy-graph! live (capturing l1 3 nil) (mock) 1))
+         (many (g/guard-destroy-graph! live
+                 (asked-all (graphed (g/ledger-new) 1 (list 4096 8192 12288)) (list 12288 4096 8192))
+                 (mock) 1)))
+    (total (list
+      (ck "destroy drains first" (equal (ran (car d1)) (after-drain (list "destroy:1"))))
+      (ck "only an unpinned, requested buffer is released" (equal (entry-ptrs (cdr d1) nil) (list 12288)))
+      (ck "a buffer nobody asked to free keeps its id" (tracked-p after1 4096))
+      (ck "a shared buffer waits for its last graph"
+        (and (tracked-p after1 8192)
+             (erred-p (g/guard-drain-and-free! live after1 (mock) 8192 (id-of after1 8192)))))
+      (ck "the last graph releases it" (equal (entry-ptrs (cdr d2) nil) (list 8192)))
+      (ck "released buffers stay tracked" (fx= (tracked-count after2) 3))
+      (ck "a released buffer has no pins left"
+        (fx= (len (g/LedgerEntry-pins (car (cdr d2)))) 0))
+      (ck "destroyed graphs are gone" (fx= (len (g/CaptureLedger-graphs after2)) 0))
+      (ck "released buffers free" (and (null (g/GuardOutcome-err freed))
+                                       (fx= (tracked-count (g/GuardOutcome-ledger freed)) 1)))
+      (ck "an unconfirmed destroy poisons" (and (dead-p (car fail)) (fx= (cu-of (car fail)) 1)))
+      (ck "an unconfirmed destroy releases nothing"
+        (and (null (cdr fail)) (equal (g/GuardOutcome-ledger (car fail)) l1)))
+      (err-ck "an unknown graph is refused" (g/GuardOutcome-err (car unknown)) "ERR_INVALID_ARG")
+      (ck "an unknown graph makes no call" (null (ran (car unknown))))
+      (err-ck "a capture refuses a destroy" (g/GuardOutcome-err (car cap)) "ERR_CAPTURE")
+      (ck "a capture destroy makes no call" (and (null (ran (car cap))) (null (cdr cap))))
+      (ck "releases follow pin order" (equal (entry-ptrs (cdr many) nil) (list 4096 8192 12288)))) 0)))
+
+;; A mock whose selected stream is capturing, with this end code.
+(def- cap-mock ((end-rc i64) (clears bool)) -> Mock
+  (Mock-with-end-clears (Mock-with-end-rc (Mock-with-caps (mock) (map 7 (cons 0 1))) end-rc) clears))
+;; Aborting a capture: the clean paths, the codes C accepts, and a stuck capture.
+(def- test-abort () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (asked (capturing (g/ledger-new) 5 (list 4096 8192)) 8192))
+         (run (lambda ((x Mock)) -> (pair (g/GuardOutcome Mock) (list g/LedgerEntry))
+                (g/guard-abort-capture! live l x 5)))
+         (good (run (cap-mock 0 t)))
+         (good-l (g/GuardOutcome-ledger (car good)))
+         (inval (run (cap-mock 901 t)))
+         (unjoined (run (cap-mock 904 t)))
+         (never (run (mock)))
+         (stuck (run (cap-mock 0 nil)))
+         (failed (run (cap-mock 1 t)))
+         (no-destroy (run (Mock-with-destroy-rc (cap-mock 0 t) 1)))
+         (query (run (Mock-with-caps (mock) (map 7 (cons 719 0)))))
+         (wrong (g/guard-abort-capture! live l (mock) 6))
+         (idle (g/guard-abort-capture! live (graphed (g/ledger-new) 5 nil) (mock) 5))
+         (zero (g/guard-abort-capture! live (g/ledger-new) (mock) 0))
+         (marked (must (g/ledger-fail-capture l 5)))
+         (end-calls (list "streams" "status:7" "end:5" "streams" "status:7"))
+         (stuck-l (g/GuardOutcome-ledger (car stuck))))
+    (total (list
+      (ck "abort ends, confirms, then destroys"
+        (equal (ran (car good)) (append end-calls (list "destroy:5"))))
+      (ck "abort leaves an idle live ledger"
+        (and (null (g/GuardOutcome-err (car good))) (= (g/CaptureLedger-capturing good-l) 0)
+             (not (g/CaptureLedger-aborting good-l)) (fx= (len (g/CaptureLedger-graphs good-l)) 0)))
+      (ck "abort releases only the requested buffer"
+        (and (equal (entry-ptrs (cdr good) nil) (list 8192)) (fx= (tracked-count good-l) 2)))
+      (ck "a new capture works after an abort"
+        (not (null (g/ledger-end-capture (capturing good-l 5 (list 4096)) 5))))
+      (ck "an invalidated capture aborts cleanly" (null (g/GuardOutcome-err (car inval))))
+      (ck "an unjoined capture aborts cleanly" (null (g/GuardOutcome-err (car unjoined))))
+      (ck "a capture the driver never opened needs no end"
+        (and (null (g/GuardOutcome-err (car never)))
+             (equal (ran (car never)) (list "streams" "status:7" "destroy:5"))))
+      (ck "a stuck capture poisons" (and (dead-p (car stuck)) (fx= (cu-of (car stuck)) 906)
+                                         (equal (ran (car stuck)) end-calls)))
+      (ck "a stuck capture keeps its pins and stays failed"
+        (and (null (cdr stuck)) (= (g/CaptureLedger-capturing stuck-l) 5)
+             (g/CaptureLedger-aborting stuck-l) (fx= (tracked-count stuck-l) 2)))
+      (ck "a failed end poisons before anything else"
+        (and (dead-p (car failed)) (fx= (cu-of (car failed)) 1)
+             (equal (ran (car failed)) (list "streams" "status:7" "end:5"))))
+      (ck "an unconfirmed partial destroy keeps the pins"
+        (and (dead-p (car no-destroy)) (null (cdr no-destroy))
+             (g/CaptureLedger-aborting (g/GuardOutcome-ledger (car no-destroy)))
+             (fx= (tracked-count (g/GuardOutcome-ledger (car no-destroy))) 2)))
+      (ck "a failed query poisons the abort"
+        (and (dead-p (car query)) (fx= (cu-of (car query)) 719)
+             (equal (ran (car query)) (list "streams" "status:7"))))
+      (ck "only the capture in flight aborts"
+        (and (erred-p (car wrong)) (erred-p (car idle))
+             (erred-p (car zero)) (null (ran (car wrong))) (null (ran (car idle)))
+             (null (ran (car zero))) (equal (g/GuardOutcome-ledger (car wrong)) l)))
+      (ck "a failed capture can't end" (null (g/ledger-end-capture marked 5)))
+      (ck "a failed capture takes no more pins" (null (g/ledger-note-use marked 4096 64 'buffer)))
+      (ck "a failed capture still defers frees"
+        (let ((m-reg (must (g/ledger-note-alloc marked 12288 64 'buffer))))
+          (eq (g/LedgerDecision-action
+                (g/ledger-request-free m-reg live 12288 64 'buffer (id-of m-reg 12288)))
+              'deferred)))
+      (ck "only the capture in flight can fail"
+        (and (null (g/ledger-fail-capture l 6)) (null (g/ledger-fail-capture (g/ledger-new) 0))))) 0)))
+
+;; Guarded launches and replays.
+(def- test-launch () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (g/ledger-new))
+         (go (lambda ((l1 g/CaptureLedger) (rcs (list i64)) (k g/GuardLaunch)) -> (g/GuardOutcome Mock)
+               (g/guard-launch! live l1 (Mock-with-launches (mock) rcs) k)))
+         (k (kernel 77 0 1))
+         (good (go l nil k))
+         (soft (go l (list 701) k))
+         (hard (go l (list 719) k))
+         (cap (capturing l 1 nil))
+         (cap-good (go cap nil k))
+         (cap-soft (go cap (list 701) k))
+         (blocked (go (g/GuardOutcome-ledger cap-soft) nil k))
+         (lg (graphed l 1 (list 4096)))
+         (rep (lambda ((l1 g/CaptureLedger) (rcs (list i64)) (gid int) (n i64))
+                -> (pair (g/GuardOutcome Mock) i64)
+                (g/guard-graph-replay! live l1 (Mock-with-replays (mock) rcs) gid n)))
+         (r1 (rep lg nil 1 1))
+         (r3 (rep lg nil 1 3))
+         (first (rep lg (list 1) 1 3))
+         (later (rep lg (list 0 600) 1 3)))
+    (total (list
+      (ck "a launch reaches the driver" (and (null (g/GuardOutcome-err good))
+                                             (equal (ran good) (list "launch:77"))))
+      (err-ck "a refused launch is recoverable" (g/GuardOutcome-err soft) "ERR_CUDA")
+      (ck "a refused launch stays live" (and (not (dead-p soft)) (equal (g/GuardOutcome-ledger soft) l)))
+      (ck "a fatal launch poisons" (and (dead-p hard) (fx= (cu-of hard) 719)))
+      (ck "bad launches make no call"
+        (and (erred-p (go l nil (kernel 0 0 1))) (null (ran (go l nil (kernel 0 0 1))))
+             (null (ran (go l nil (kernel 18446744073709551616 0 1))))
+             (null (ran (go l nil (kernel 77 -1 1)))) (null (ran (go l nil (kernel 77 0 0))))))
+      (err-ck "a bad stream is refused" (g/GuardOutcome-err (go l nil (kernel 77 -1 1))) "ERR_INVALID_ARG")
+      (err-ck "a bad grid is refused" (g/GuardOutcome-err (go l nil (kernel 77 0 0))) "ERR_INVALID_ARG")
+      (ck "each launch extent is checked"
+        (and (null (ran (go l nil (g/make-GuardLaunch 77 0 1 65536 1 1 1 1 0 0 0))))
+             (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 65536 1 1 1 0 0 0))))
+             (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1025 1 1 0 0 0))))
+             (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1 1025 1 0 0 0))))
+             (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1 1 65 0 0 0))))
+             (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1 1 1 9 8 0))))))
+      (ck "a launch in a capture keeps it open"
+        (and (null (g/GuardOutcome-err cap-good)) (equal (g/GuardOutcome-ledger cap-good) cap)))
+      (ck "a failed launch fails its capture"
+        (and (g/CaptureLedger-aborting (g/GuardOutcome-ledger cap-soft))
+             (null (g/ledger-end-capture (g/GuardOutcome-ledger cap-soft) 1))))
+      (err-ck "a failed capture takes no more launches" (g/GuardOutcome-err blocked) "ERR_CAPTURE")
+      (ck "a failed capture makes no launch call" (null (ran blocked)))
+      (ck "replay launches every pass"
+        (and (null (g/GuardOutcome-err (car r3))) (fx= (cdr r3) 3)
+             (equal (ran (car r3)) (list "replay:1" "replay:1" "replay:1"))))
+      (ck "one pass is enough" (and (null (g/GuardOutcome-err (car r1))) (fx= (cdr r1) 1)))
+      (ck "a failed first pass poisons" (and (dead-p (car first)) (fx= (cdr first) 0)
+                                             (equal (ran (car first)) (list "replay:1"))))
+      (ck "a failed later pass poisons and stops"
+        (and (dead-p (car later)) (fx= (cdr later) 1) (fx= (cu-of (car later)) 600)
+             (equal (ran (car later)) (list "replay:1" "replay:1"))))
+      (err-ck "an unknown graph can't replay" (g/GuardOutcome-err (car (rep lg nil 2 1))) "ERR_INVALID_ARG")
+      (err-ck "a replay needs a pass" (g/GuardOutcome-err (car (rep lg nil 1 0))) "ERR_INVALID_ARG")
+      (err-ck "a capture refuses a replay" (g/GuardOutcome-err (car (rep (capturing lg 2 nil) nil 1 1)))
+        "ERR_CAPTURE")
+      (ck "refused replays make no call"
+        (and (null (ran (car (rep lg nil 2 1)))) (fx= (cdr (rep lg nil 2 1)) 0) (null (ran (car (rep lg nil 1 0))))
+             (null (ran (car (rep (capturing lg 2 nil) nil 1 1))))))) 0)))
+
+;; A launch that varies only the argument array address.
+(def- kernel-p ((fn int) (stream int) (gx int) (p int)) -> g/GuardLaunch
+  (g/make-GuardLaunch fn stream gx 1 1 256 1 1 0 1024 p))
+
+;; Guard-refused launches and full-width argument addresses. A refusal while a
+;; capture is open must fail that capture, and an argument address at or above
+;; 2^63 must be checked exactly as an unsigned 64-bit value.
+(def- test-launch-guards () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (g/ledger-new))
+         (go (lambda ((l1 g/CaptureLedger) (k g/GuardLaunch)) -> (g/GuardOutcome Mock)
+               (g/guard-launch! live l1 (mock) k)))
+         (cap (capturing l 1 nil))
+         (refused (go cap (g/make-GuardLaunch 77 0 0 1 1 256 1 1 0 1024 0)))
+         (refused-p (go cap (kernel-p 77 0 1 -1)))
+         (refused-f (go cap (kernel-p 0 0 1 0)))
+         (refused-l (g/GuardOutcome-ledger refused))
+         (abort (car (g/guard-abort-capture! live refused-l (mock) 1)))
+         (outside (go l (g/make-GuardLaunch 77 0 0 1 1 256 1 1 0 1024 0)))
+         (small (go l (kernel-p 77 0 1 4096)))
+         (bit63 (go l (kernel-p 77 0 1 9223372036854775808)))
+         (top (go l (kernel-p 77 0 1 18446744073709551600)))
+         (u64max (go l (kernel-p 77 0 1 18446744073709551615)))
+         (neg (go l (kernel-p 77 0 1 -1)))
+         (over (go l (kernel-p 77 0 1 18446744073709551616))))
+    (total (list
+      (ck "guard-refused launch fails its capture"
+        (and (g/CaptureLedger-aborting refused-l)
+             (null (g/ledger-end-capture refused-l 1))))
+      (ck "guard-refused makes no launch call" (null (ran refused)))
+      (err-ck "guard-refused is invalid" (g/GuardOutcome-err refused) "ERR_INVALID_ARG")
+      (ck "guard-refused params fail the capture"
+        (and (g/CaptureLedger-aborting (g/GuardOutcome-ledger refused-p))
+             (null (g/ledger-end-capture (g/GuardOutcome-ledger refused-p) 1))
+             (null (ran refused-p))))
+      (ck "guard-refused handle fails the capture"
+        (and (g/CaptureLedger-aborting (g/GuardOutcome-ledger refused-f))
+             (null (g/ledger-end-capture (g/GuardOutcome-ledger refused-f) 1))
+             (null (ran refused-f))))
+      (ck "guard-refused capture aborts cleanly"
+        (and (null (g/GuardOutcome-err abort))
+             (= (g/CaptureLedger-capturing (g/GuardOutcome-ledger abort)) 0)))
+      (ck "refused outside a capture leaves the ledger"
+        (and (equal (g/GuardOutcome-ledger outside) l)
+             (not (g/CaptureLedger-aborting (g/GuardOutcome-ledger outside)))
+             (null (ran outside))))
+      (ck "null params launch"
+        (and (null (g/GuardOutcome-err (go l (kernel-p 77 0 1 0))))
+             (equal (ran (go l (kernel-p 77 0 1 0))) (list "launch:77"))))
+      (ck "small params launch"
+        (and (null (g/GuardOutcome-err small)) (equal (ran small) (list "launch:77"))))
+      (ck "bit-63 params launch"
+        (and (null (g/GuardOutcome-err bit63)) (equal (ran bit63) (list "launch:77"))))
+      (ck "top params launch"
+        (and (null (g/GuardOutcome-err top)) (equal (ran top) (list "launch:77"))))
+      (ck "u64-max params launch"
+        (and (null (g/GuardOutcome-err u64max)) (equal (ran u64max) (list "launch:77"))))
+      (ck "negative params refused" (and (erred-p neg) (null (ran neg))))
+      (err-ck "negative params is invalid" (g/GuardOutcome-err neg) "ERR_INVALID_ARG")
+      (ck "over-range params refused" (and (erred-p over) (null (ran over))))
+      (err-ck "over-range params is invalid" (g/GuardOutcome-err over) "ERR_INVALID_ARG")) 0)))
+
+;; Monotonic allocation ids, double-free after reuse, and poisoned confirms.
+(def- test-alloc-ids () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (dead (g/guard-poison live 700))
+         (reg1 (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (id1 (id-of reg1 4096))
+         (first (g/ledger-request-free reg1 live 4096 64 'buffer id1))
+         (l1 (g/LedgerDecision-ledger first))
+         (l2 (must (g/ledger-confirm-freed l1 live 4096 id1)))
+         (stale (g/ledger-request-free l2 live 4096 64 'buffer id1))
+         (reg2 (must (g/ledger-note-alloc l2 4096 64 'buffer)))
+         (id2 (id-of reg2 4096))
+         (second (g/ledger-request-free reg2 live 4096 64 'buffer id2))
+         (l3 (g/LedgerDecision-ledger second))
+         (wrong (g/ledger-request-free l3 live 4096 64 'buffer 999))
+         (again-stale (g/ledger-request-free l3 live 4096 64 'buffer id1))
+         (double (g/ledger-request-free (must (g/ledger-confirm-freed l3 live 4096 id2)) live 4096 64 'buffer id2))
+         (next-a-reg (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (next-a (g/ledger-request-free next-a-reg live 4096 64 'buffer (id-of next-a-reg 4096)))
+         (next-l (g/LedgerDecision-ledger next-a))
+         (next-b-reg (must (g/ledger-note-alloc next-l 8192 64 'buffer)))
+         (next-b (g/ledger-request-free next-b-reg live 8192 64 'buffer (id-of next-b-reg 8192)))
+         (q-reg (must (g/ledger-note-alloc (g/ledger-new) 8192 64 'buffer)))
+         (q (g/ledger-request-free q-reg dead 8192 64 'buffer (id-of q-reg 8192)))
+         (q-l (g/LedgerDecision-ledger q))
+         (q-id (id-of q-l 8192))
+         (q-dead (g/ledger-confirm-freed q-l dead 8192 q-id))
+         (q-live (g/ledger-confirm-freed q-l live 8192 q-id))
+         (q-fresh (g/ledger-confirm-freed q-l (g/guard-session-new) 8192 q-id))
+         (q-ask (g/ledger-request-free q-l live 8192 64 'buffer q-id))
+         (q-drain (g/guard-drain-and-free! live q-l (mock) 8192 q-id)))
+    (total (list
+      (ck "first allocation frees now" (eq (g/LedgerDecision-action first) 'free-now))
+      (ck "first id is positive" (> id1 0))
+      (ck "confirmed allocation leaves the ledger" (not (tracked-p l2 4096)))
+      (ck "freed id cannot free again"
+        (and (eq (g/LedgerDecision-action stale) 'quarantined)
+             (not (null (g/LedgerDecision-err stale)))
+             (equal (g/LedgerDecision-ledger stale) l2)))
+      (ck "reused address can be used again" (eq (g/LedgerDecision-action second) 'free-now))
+      (ck "reused address gets a fresh id" (> id2 id1))
+      (ck "stale confirm cannot free the reuse"
+        (and (null (g/ledger-confirm-freed l3 live 4096 id1)) (tracked-p l3 4096)))
+      (ck "wrong id request quarantines"
+        (and (eq (g/LedgerDecision-action wrong) 'quarantined)
+             (equal (g/LedgerDecision-ledger wrong) l3)))
+      (ck "stale id request cannot free the reuse"
+        (and (eq (g/LedgerDecision-action again-stale) 'quarantined)
+             (equal (g/LedgerDecision-ledger again-stale) l3)))
+      (ck "second free needs its own id"
+        (eq (g/LedgerDecision-action double) 'quarantined))
+      (ck "ids increase across addresses"
+        (> (id-of (g/LedgerDecision-ledger next-b) 8192) (id-of next-l 4096)))
+      (ck "poison quarantines the request" (eq (g/LedgerDecision-action q) 'quarantined))
+      (ck "poisoned confirm keeps the quarantine"
+        (and (null q-dead) (tracked-p q-l 8192)
+             (g/LedgerEntry-deferred (map-get (g/CaptureLedger-entries q-l) 8192))))
+      (ck "live confirm keeps the quarantine"
+        (and (null q-live) (tracked-p q-l 8192)))
+      (ck "a quarantined entry stays refused for every session"
+        (and (null q-fresh) (eq (g/LedgerDecision-action q-ask) 'quarantined)
+             (g/LedgerEntry-quarantined (map-get (g/CaptureLedger-entries q-l) 8192))
+             (erred-p q-drain) (null (ran q-drain)) (tracked-p q-l 8192)))) 0)))
+
+;; The alloc id lives from registration until the free confirms: a double free,
+;; a destroy that keeps the id, and a refused wrong-id free that never drains.
+(def- test-id-lifetime () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (reg (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (id (id-of reg 4096))
+         (asked1 (g/LedgerDecision-ledger (g/ledger-request-free reg live 4096 64 'buffer id)))
+         (freed1 (g/guard-drain-and-free! live asked1 (mock) 4096 id))
+         (empty (g/GuardOutcome-ledger freed1))
+         (again (g/ledger-request-free empty live 4096 64 'buffer id))
+         (again-drain (g/guard-drain-and-free!
+                        live (g/LedgerDecision-ledger again) (mock) 4096 id))
+         (pinned (must (g/ledger-end-capture
+                         (note-all (must (g/ledger-begin-capture (g/ledger-new) 1)) (list 4096)) 1)))
+         (pid (id-of pinned 4096))
+         (dest (g/guard-destroy-graph! live pinned (mock) 1))
+         (kept (g/GuardOutcome-ledger (car dest)))
+         (after-free (g/LedgerDecision-ledger
+                       (g/ledger-request-free kept live 4096 64 'buffer pid)))
+         (after-drain-o (g/guard-drain-and-free! live after-free (mock) 4096 pid))
+         (wrong-reg (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (wid (id-of wrong-reg 4096))
+         (wrong (g/ledger-request-free wrong-reg live 4096 64 'buffer 999))
+         (wrong-l (g/LedgerDecision-ledger wrong))
+         (wrong-drain (g/guard-drain-and-free! live wrong-l (mock) 4096 wid))
+         (wrong-id-drain (g/guard-drain-and-free! live wrong-l (mock) 4096 999)))
+    (total (list
+      (ck "H1a first free succeeds" (and (null (g/GuardOutcome-err freed1))
+                                         (equal (ran freed1) (after-drain (list "free:4096")))))
+      (ck "H1a double free is refused"
+        (and (eq (g/LedgerDecision-action again) 'quarantined)
+             (erred-p again-drain) (null (ran again-drain))
+             (not (tracked-p empty 4096))))
+      (ck "H1b a destroyed pin keeps its id"
+        (and (tracked-p kept 4096) (= (id-of kept 4096) pid)))
+      (ck "H1b free after destroy succeeds with the original id"
+        (and (null (g/GuardOutcome-err after-drain-o))
+             (equal (ran after-drain-o) (after-drain (list "free:4096")))
+             (not (tracked-p (g/GuardOutcome-ledger after-drain-o) 4096))))
+      (ck "H1c a refused wrong-id free leaves the buffer tracked"
+        (and (eq (g/LedgerDecision-action wrong) 'quarantined)
+             (equal wrong-l wrong-reg)))
+      (ck "H1c a refused wrong-id free cannot drain"
+        (and (erred-p wrong-drain) (null (ran wrong-drain))
+             (erred-p wrong-id-drain) (null (ran wrong-id-drain))
+             (tracked-p wrong-l 4096)))) 0)))
+
+;; The round-4 replay across ledgers: free 4096 under one ledger, open another
+;; ledger at the same address, then replay the old free. Its id embeds the first
+;; ledger's epoch, so the new ledger must refuse it at the ledger and at the
+;; drain, and only its own id may free. Neither ledger takes a stamp: the two
+;; plain ledger-new calls draw consecutive epochs from the process counter.
+(def- test-cross-ledger () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (reg1 (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (old-id (id-of reg1 4096))
+         (asked1 (g/LedgerDecision-ledger (g/ledger-request-free reg1 live 4096 64 'buffer old-id)))
+         (freed1 (g/guard-drain-and-free! live asked1 (mock) 4096 old-id))
+         (reg2 (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (new-id (id-of reg2 4096))
+         (stale (g/ledger-request-free reg2 live 4096 64 'buffer old-id))
+         (stale-drain (g/guard-drain-and-free! live reg2 (mock) 4096 old-id))
+         (stale-confirm (g/ledger-confirm-freed reg2 live 4096 old-id))
+         (asked2 (g/LedgerDecision-ledger (g/ledger-request-free reg2 live 4096 64 'buffer new-id)))
+         (freed2 (g/guard-drain-and-free! live asked2 (mock) 4096 new-id)))
+    (total (list
+      (ck "the first ledger frees 4096"
+        (and (null (g/GuardOutcome-err freed1))
+             (equal (ran freed1) (after-drain (list "free:4096")))
+             (not (tracked-p (g/GuardOutcome-ledger freed1) 4096))))
+      (ck "each ledger-new hands out a fresh epoch"
+        (and (< (g/CaptureLedger-epoch reg1) (g/CaptureLedger-epoch reg2))
+             (not (= old-id new-id)) (> new-id old-id)
+             (= old-id (+ (* (g/CaptureLedger-epoch reg1) 1099511627776) 1))
+             (= new-id (+ (* (g/CaptureLedger-epoch reg2) 1099511627776) 1))))
+      (ck "a replayed free is quarantined"
+        (and (eq (g/LedgerDecision-action stale) 'quarantined)
+             (not (null (g/LedgerDecision-err stale)))
+             (equal (g/LedgerDecision-ledger stale) reg2)))
+      (ck "a replayed drain makes no call"
+        (and (erred-p stale-drain) (null (ran stale-drain)) (not (dead-p stale-drain))
+             (equal (g/GuardOutcome-ledger stale-drain) reg2) (tracked-p reg2 4096)))
+      (ck "a replayed confirm is refused" (null stale-confirm))
+      (ck "the new id frees the new buffer"
+        (and (null (g/GuardOutcome-err freed2))
+             (equal (ran freed2) (after-drain (list "free:4096")))
+             (not (tracked-p (g/GuardOutcome-ledger freed2) 4096))))) 0)))
+
+;; A quarantined buffer must never leak its releasable neighbour: it stays tracked,
+;; but out of the list both a graph destroy and a capture abort return. The batch
+;; over that list frees the neighbour instead of refusing the whole batch.
+(def- test-release-quarantine () -> i64 !ffi
+  (let* ((live (g/guard-session-new)) (dead (g/guard-poison live 700))
+         (graph (graphed (g/ledger-new) 1 (list 4096 8192)))
+         (quar (g/ledger-request-free graph dead 4096 64 'buffer (id-of graph 4096)))
+         (q-l (g/LedgerDecision-ledger quar))
+         (ask8 (g/ledger-request-free q-l live 8192 64 'buffer (id-of q-l 8192)))
+         (a-l (g/LedgerDecision-ledger ask8))
+         (d1 (g/guard-destroy-graph! live a-l (mock) 1))
+         (b1 (g/guard-drain-and-free-all! live (g/GuardOutcome-ledger (car d1)) (mock)
+                (entry-ptrs (cdr d1) nil) (entry-ids (cdr d1) nil)))
+         (held1 (g/guard-drain-and-free! live (g/GuardOutcome-ledger (car d1)) (mock)
+                4096 (id-of (g/GuardOutcome-ledger (car d1)) 4096)))
+         (cap (capturing (g/ledger-new) 5 (list 4096 8192)))
+         (cq (g/ledger-request-free cap dead 4096 64 'buffer (id-of cap 4096)))
+         (cq-l (g/LedgerDecision-ledger cq))
+         (ca (g/ledger-request-free cq-l live 8192 64 'buffer (id-of cq-l 8192)))
+         (ca-l (g/LedgerDecision-ledger ca))
+         (a2 (g/guard-abort-capture! live ca-l (cap-mock 0 t) 5))
+         (b2 (g/guard-drain-and-free-all! live (g/GuardOutcome-ledger (car a2)) (mock)
+                (entry-ptrs (cdr a2) nil) (entry-ids (cdr a2) nil))))
+    (total (list
+      (ck "a pinned quarantined request quarantines"
+        (and (eq (g/LedgerDecision-action quar) 'quarantined)
+             (g/LedgerEntry-quarantined (map-get (g/CaptureLedger-entries q-l) 4096))
+             (eq (g/LedgerDecision-action ask8) 'deferred)))
+      (ck "a destroy releases only the live neighbour"
+        (and (null (g/GuardOutcome-err (car d1)))
+             (equal (entry-ptrs (cdr d1) nil) (list 8192))
+             (fx= (tracked-count (g/GuardOutcome-ledger (car d1))) 2)
+             (g/LedgerEntry-quarantined
+               (map-get (g/CaptureLedger-entries (g/GuardOutcome-ledger (car d1))) 4096))))
+      (ck "the released neighbour frees"
+        (and (null (g/GuardOutcome-err b1))
+             (equal (ran b1) (after-drain (list "free:8192")))
+             (fx= (tracked-count (g/GuardOutcome-ledger b1)) 1)
+             (tracked-p (g/GuardOutcome-ledger b1) 4096)))
+      (ck "the quarantined buffer still cannot drain"
+        (and (erred-p held1) (null (ran held1)) (not (dead-p held1))
+             (tracked-p (g/GuardOutcome-ledger held1) 4096)))
+      (ck "an abort releases only the live neighbour"
+        (and (null (g/GuardOutcome-err (car a2)))
+             (equal (entry-ptrs (cdr a2) nil) (list 8192))
+             (fx= (tracked-count (g/GuardOutcome-ledger (car a2))) 2)
+             (g/LedgerEntry-quarantined
+               (map-get (g/CaptureLedger-entries (g/GuardOutcome-ledger (car a2))) 4096))))
+      (ck "the aborted neighbour frees"
+        (and (null (g/GuardOutcome-err b2))
+             (equal (ran b2) (after-drain (list "free:8192")))
+             (fx= (tracked-count (g/GuardOutcome-ledger b2)) 1)
+             (tracked-p (g/GuardOutcome-ledger b2) 4096)))) 0)))
+
+;; Mismatched batch lengths and a wrong id on an entry that already asked to free.
+;; Both refuse before any driver call and leave the ledger alone.
+(def- test-batch-guards () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l (asked-all (g/ledger-new) (list 4096 8192)))
+         (short (g/guard-drain-and-free-all! live l (mock) (list 4096 8192) (list (id-of l 4096))))
+         (long (g/guard-drain-and-free-all! live l (mock) (list 4096) (list (id-of l 4096) 0)))
+         (wrong (g/ledger-request-free l live 4096 64 'buffer 999))
+         (wrong-drain (g/guard-drain-and-free! live l (mock) 4096 999))
+         (pinned (asked (graphed (g/ledger-new) 1 (list 4096)) 4096))
+         (pinned-wrong (g/ledger-request-free pinned live 4096 64 'buffer 999))
+         (pinned-wrong-drain (g/guard-drain-and-free! live pinned (mock) 4096 999)))
+    (total (list
+      (ck "a short id list refuses the batch"
+        (and (erred-p short) (null (ran short))
+             (equal (g/GuardOutcome-ledger short) l)))
+      (why-ck "a short id list is named" (g/GuardOutcome-err short)
+        "free list and id list differ in length")
+      (ck "a long id list refuses the batch"
+        (and (erred-p long) (null (ran long))
+             (equal (g/GuardOutcome-ledger long) l)))
+      (why-ck "a long id list is named" (g/GuardOutcome-err long)
+        "free list and id list differ in length")
+      (ck "a wrong id on an asked entry quarantines"
+        (and (eq (g/LedgerDecision-action wrong) 'quarantined)
+             (equal (g/LedgerDecision-ledger wrong) l)))
+      (ck "a wrong id drain makes no call"
+        (and (erred-p wrong-drain) (null (ran wrong-drain)) (not (dead-p wrong-drain))
+             (equal (g/GuardOutcome-ledger wrong-drain) l) (tracked-p l 4096)))
+      (ck "a wrong id on a pinned entry quarantines"
+        (and (eq (g/LedgerDecision-action pinned-wrong) 'quarantined)
+             (equal (g/LedgerDecision-ledger pinned-wrong) pinned)))
+      (ck "a pinned wrong id drain makes no call"
+        (and (erred-p pinned-wrong-drain) (null (ran pinned-wrong-drain))
+             (equal (g/GuardOutcome-ledger pinned-wrong-drain) pinned)))) 0)))
+
+;; A quarantined buffer can't be pinned into a fresh capture, by use or view.
+(def- test-quarantined-pins () -> i64 !ffi
+  (let* ((live (g/guard-session-new)) (dead (g/guard-poison live 700))
+         (reg (must (g/ledger-note-alloc (g/ledger-new) 4096 64 'buffer)))
+         (q (g/ledger-request-free reg dead 4096 64 'buffer (id-of reg 4096)))
+         (q-l (g/LedgerDecision-ledger q))
+         (cap (must (g/ledger-begin-capture q-l 1)))
+         (fresh (must (g/ledger-begin-capture (must (g/ledger-note-alloc (g/ledger-new) 8192 64 'buffer)) 1)))
+         (ok (g/ledger-note-use fresh 8192 64 'buffer))
+         (asked (asked-all (g/ledger-new) (list 4096)))
+         (cap2 (must (g/ledger-begin-capture asked 2)))
+         (repinned (g/ledger-note-use cap2 4096 64 'buffer)))
+    (total (list
+      (ck "poison quarantines" (eq (g/LedgerDecision-action q) 'quarantined))
+      (ck "a quarantined buffer takes no new pin" (null (g/ledger-note-use cap 4096 64 'buffer)))
+      (ck "a view of a quarantined buffer takes no pin"
+        (null (g/ledger-note-view cap 4096 32 4096 64 'buffer)))
+      (ck "a refused pin leaves the ledger" (equal (g/ledger-note-use cap 4096 64 'buffer) nil))
+      (ck "a fresh buffer still pins" (not (null ok)))
+      (ck "a non-quarantined asked buffer still pins" (not (null repinned)))) 0)))
+
+;; ---- Operands, arithmetic, and parsers ----
+
+;; An operand that's valid unless a field says otherwise.
+(def- op ((backend sym) (dt i64) (h int) (p int) (n int)) -> g/GuardOperand
+  (g/make-GuardOperand backend dt h p n))
+
+;; Exhaustive small overlap cases against a reference written with max and min, which
+;; shares no formula with the module's half-open test.
+(def- overlap-sweep ((a i64) (na i64) (b i64) (nb i64) (acc i64)) -> i64
+  (cond
+    ((fx> a 6) acc)
+    ((fx> na 5) (overlap-sweep (fx+ a 1) 0 0 0 acc))
+    ((fx> b 6) (overlap-sweep a (fx+ na 1) 0 0 acc))
+    ((fx> nb 5) (overlap-sweep a na (fx+ b 1) 0 acc))
+    (t
+     (let* ((lo (if (fx> a b) a b))
+            (hi (if (fx< (fx+ a na) (fx+ b nb)) (fx+ a na) (fx+ b nb))))
+       (overlap-sweep a na b (fx+ nb 1)
+         (fx+ acc (ck "small overlap" (eq (g/guard-ranges-overlap-p a na b nb)
+                                          (fx< lo hi)))))))))
+
+;; Operands, overlap, checked arithmetic, shapes, and grids.
+(def- test-ranges () -> i64
+  (let ((top 18446744073709551599)
+        (wide 9223372036854776064))
+    (total (list
+      (overlap-sweep 0 0 0 0 0)
+      (ck "dtype bytes" (equal (list (g/guard-dtype-bytes 0) (g/guard-dtype-bytes 1)
+                                      (g/guard-dtype-bytes 2) (g/guard-dtype-bytes 3)
+                                      (g/guard-dtype-bytes 4) (g/guard-dtype-bytes 5)
+                                      (g/guard-dtype-bytes 6) (g/guard-dtype-bytes 7)
+                                      (g/guard-dtype-bytes 8) (g/guard-dtype-bytes 9)
+                                      (g/guard-dtype-bytes 10) (g/guard-dtype-bytes -1))
+                                (list 4 8 4 4 8 8 1 2 2 1 0 0)))
+      (ok-ck "wide operand" (g/guard-check-operand (op 'cuda 0 7 wide 4096) 0 1024 256))
+      (ok-ck "operand ending at 2^64"
+        (g/guard-check-operand (op 'cuda 9 7 18446744073709551600 16) 9 16 16))
+      (ok-ck "empty operand may be null" (g/guard-check-operand (op 'cuda 0 7 0 0) 0 0 4))
+      (ok-ck "exact size" (g/guard-check-operand (op 'cuda 1 7 4096 64) 1 8 8))
+      (ok-ck "bool byte alignment" (g/guard-check-operand (op 'cuda 6 7 4097 3) 6 3 1))
+      (err-ck "cpu operand" (g/guard-check-operand (op 'cpu 0 7 4096 64) 0 1 4) "ERR_INVALID_ARG")
+      (err-ck "dtype mismatch" (g/guard-check-operand (op 'cuda 0 7 4096 64) 1 1 8) "ERR_INVALID_ARG")
+      (err-ck "unknown dtype" (g/guard-check-operand (op 'cuda 10 7 4096 64) 10 1 8) "ERR_INVALID_ARG")
+      (err-ck "zero handle" (g/guard-check-operand (op 'cuda 0 0 4096 64) 0 1 4) "ERR_INVALID_ARG")
+      (err-ck "negative handle" (g/guard-check-operand (op 'cuda 0 -7 4096 64) 0 1 4) "ERR_INVALID_ARG")
+      (err-ck "handle past 64" (g/guard-check-operand (op 'cuda 0 18446744073709551616 4096 64) 0 1 4) "ERR_INVALID_ARG")
+      (err-ck "null non-empty" (g/guard-check-operand (op 'cuda 0 7 0 64) 0 1 4) "ERR_INVALID_ARG")
+      (err-ck "wide misalignment"
+        (g/guard-check-operand (op 'cuda 0 7 4611686018427387908 64) 0 1 16) "ERR_INVALID_ARG")
+      (err-ck "one byte needs an address" (g/guard-check-operand (op 'cuda 9 7 0 1) 9 1 1) "ERR_INVALID_ARG")
+      (err-ck "alignment past 64" (g/guard-check-operand (op 'cuda 9 7 0 0) 9 0 18446744073709551616)
+        "ERR_INVALID_ARG")
+      (why-ck "unknown dtype is named" (g/guard-check-operand (op 'cuda 10 7 4096 64) 0 1 8)
+        "unknown dtype code")
+      (why-ck "negative elements are named" (g/guard-check-operand (op 'cuda 0 7 4096 64) 0 -1 4)
+        "needed element count is negative")
+      (why-ck "a wide size is named"
+        (g/guard-check-operand (op 'cuda 0 7 4096 18446744073709551616) 0 1 4)
+        "operand byte size is out of range")
+      (why-ck "a wide address is named"
+        (g/guard-check-operand (op 'cuda 0 7 18446744073709551616 64) 0 1 4)
+        "operand address is out of range")
+      (err-ck "requested alignment can't hide an unnatural f32 address"
+        (g/guard-check-operand (op 'cuda 0 7 4105 64) 0 1 5) "ERR_INVALID_ARG")
+      (err-ck "requested alignment can't hide an unnatural f64 address"
+        (g/guard-check-operand (op 'cuda 1 7 4100 64) 1 1 10) "ERR_INVALID_ARG")
+      (ok-ck "odd alignment works at a natural address"
+        (g/guard-check-operand (op 'cuda 0 7 4100 64) 0 1 5))
+      (err-ck "alignment below element" (g/guard-check-operand (op 'cuda 0 7 4096 64) 0 1 1) "ERR_INVALID_ARG")
+      (err-ck "zero alignment" (g/guard-check-operand (op 'cuda 9 7 4096 64) 9 1 0) "ERR_INVALID_ARG")
+      (err-ck "range wraps"
+        (g/guard-check-operand (op 'cuda 9 7 18446744073709551600 17) 9 1 16) "ERR_INVALID_ARG")
+      (err-ck "too small by one" (g/guard-check-operand (op 'cuda 1 7 4096 63) 1 8 8) "ERR_INVALID_ARG")
+      (err-ck "requirement overflows"
+        (g/guard-check-operand (op 'cuda 1 7 4096 64) 1 4611686018427387904 8) "ERR_INVALID_ARG")
+      (err-ck "negative elements" (g/guard-check-operand (op 'cuda 0 7 4096 64) 0 -1 4) "ERR_INVALID_ARG")
+      (err-ck "size past 64"
+        (g/guard-check-operand (op 'cuda 0 7 4096 18446744073709551616) 0 1 4) "ERR_INVALID_ARG")
+      (ck "adjacent at the top" (not (g/guard-ranges-overlap-p 18446744073709551584 16
+                                          18446744073709551600 16)))
+      (ck "one byte shared at the top" (g/guard-ranges-overlap-p 18446744073709551584 17
+                                            18446744073709551600 16))
+      (ck "empty never overlaps" (and (not (g/guard-ranges-overlap-p top 0 top 16))
+                                      (not (g/guard-ranges-overlap-p top 16 top 0))))
+      (ck "invalid reads as overlap" (and (g/guard-ranges-overlap-p -1 8 0 8)
+                                          (g/guard-ranges-overlap-p 0 -8 0 8)
+                                          (g/guard-ranges-overlap-p 18446744073709551600 17 0 8)))
+      (ok-ck "adjacent check" (g/guard-check-no-overlap 4096 16 4112 16))
+      (err-ck "overlap check" (g/guard-check-no-overlap 4096 17 4112 16) "ERR_INVALID_ARG")
+      (ck "u64 multiply edge" (equal (list (g/guard-mul-u64 18446744073709551615 1)
+                                           (g/guard-mul-u64 18446744073709551615 2)
+                                           (g/guard-mul-u64 4294967296 4294967295)
+                                           (g/guard-mul-u64 4294967296 4294967296)
+                                           (g/guard-mul-u64 -1 2) (g/guard-mul-u64 0 5))
+                                     (list 18446744073709551615 nil 18446744069414584320 nil nil 0)))
+      (ck "u64 add edge" (equal (list (g/guard-add-u64 18446744073709551615 0)
+                                      (g/guard-add-u64 18446744073709551615 1)
+                                      (g/guard-add-u64 -1 1))
+                                (list 18446744073709551615 nil nil)))
+      (ck "i64 multiply edge" (equal (list (g/guard-mul-i64 -9223372036854775808 1)
+                                           (g/guard-mul-i64 -9223372036854775808 -1)
+                                           (g/guard-mul-i64 3037000499 3037000499)
+                                           (g/guard-mul-i64 3037000500 3037000500))
+                                     (list -9223372036854775808 nil 9223372030926249001 nil)))
+      (ck "i64 add edge" (equal (list (g/guard-add-i64 9223372036854775807 0)
+                                      (g/guard-add-i64 9223372036854775807 1)
+                                      (g/guard-add-i64 -9223372036854775808 -1))
+                                (list 9223372036854775807 nil nil)))
+      (ck "numel shapes" (equal (list (g/guard-checked-numel nil)
+                                      (g/guard-checked-numel (list 2 3 4))
+                                      (g/guard-checked-numel (list 2 0 4))
+                                      (g/guard-checked-numel (list 0 -1))
+                                      (g/guard-checked-numel (list -1 0))
+                                      (g/guard-checked-numel (list 9223372036854775807 2))
+                                      (g/guard-checked-numel (list 9223372036854775808)))
+                                (list 1 24 0 nil nil nil nil)))
+      (ok-ck "largest grid" (g/guard-checked-grid 2147483647 65535 65535 1024 1 1 232448 232448))
+      (ok-ck "block z limit" (g/guard-checked-grid 1 1 1 16 1 64 0 0))
+      (err-ck "grid x too large" (g/guard-checked-grid 2147483648 1 1 1 1 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "grid y too large" (g/guard-checked-grid 1 65536 1 1 1 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "grid z too large" (g/guard-checked-grid 1 1 65536 1 1 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "block x too large" (g/guard-checked-grid 1 1 1 1025 1 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "block y too large" (g/guard-checked-grid 1 1 1 1 1025 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "block z too large" (g/guard-checked-grid 1 1 1 1 1 65 0 0) "ERR_INVALID_ARG")
+      (err-ck "too many threads" (g/guard-checked-grid 1 1 1 32 33 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "zero grid" (g/guard-checked-grid 0 1 1 1 1 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "zero block" (g/guard-checked-grid 1 1 1 1 0 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "negative extent" (g/guard-checked-grid 1 1 -1 1 1 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "shared memory over" (g/guard-checked-grid 1 1 1 1 1 1 1025 1024) "ERR_INVALID_ARG")
+      (err-ck "shared memory negative" (g/guard-checked-grid 1 1 1 1 1 1 -1 1024) "ERR_INVALID_ARG")) 0)))
+
+;; Tokens pinned from glibc strtod and strtof under the C scalar range rule, as
+;; (token binary64-bits binary32-bits) with nil where the wire parser refuses.
+(def- libc-vectors () -> (list (list any))
+  (list
+    (list "0" 0 0)
+    (list "-0" 9223372036854775808 2147483648)
+    (list "+0.0" 0 0)
+    (list "1" 4607182418800017408 1065353216)
+    (list "-1" 13830554455654793216 3212836864)
+    (list "1.5" 4609434218613702656 1069547520)
+    (list ".5" 4602678819172646912 1056964608)
+    (list "5." 4617315517961601024 1084227584)
+    (list "0.1" 4591870180066957722 1036831949)
+    (list "1e22" 4936209963552724370 1678214776)
+    (list "1e23" 4950912855330343670 1705601046)
+    (list "3.141592653589793238462643383279" 4614256656552045848 1078530011)
+    (list "2.2250738585072014e-308" 4503599627370496 nil)
+    (list "2.225073858507201e-308" 4503599627370495 nil)
+    (list "1.7976931348623157e308" 9218868437227405311 nil)
+    (list "1.7976931348623158e308" 9218868437227405311 nil)
+    (list "1.7976931348623159e308" nil nil)
+    (list "4.9406564584124654e-324" 1 nil)
+    (list "2.4703282292062327e-324" nil nil)
+    (list "2.4703282292062328e-324" 1 nil)
+    (list "5e-324" 1 nil)
+    (list "1e-323" 2 nil)
+    (list "3.4028235e38" 5183643170655547384 2139095039)
+    (list "3.4028236e38" 5183643170920245180 nil)
+    (list "1.17549435e-38" 4039728865745034152 8388608)
+    (list "1.1754942e-38" 4039728864595662497 8388607)
+    (list "1.4e-45" 3936137728114922858 1)
+    (list "7e-46" 3931634128487552362 nil)
+    (list "8e-46" 3932281076808701281 1)
+    (list "1e309" nil nil)
+    (list "-1e309" nil nil)
+    (list "1e-400" nil nil)
+    (list "1e39" 5190260616003865117 nil)
+    (list "1e-46" 3918770277926589793 nil)
+    (list "0e999999999999999999" 0 0)
+    (list "0.0e-99999999999999" 0 0)
+    (list "inf" 9218868437227405312 2139095040)
+    (list "-inf" 18442240474082181120 4286578688)
+    (list "+INF" 9218868437227405312 2139095040)
+    (list "infinity" 9218868437227405312 2139095040)
+    (list "InFiNiTy" 9218868437227405312 2139095040)
+    (list "nan" 9221120237041090560 2143289344)
+    (list "-nan" 18444492273895866368 4290772992)
+    (list "nan()" 9221120237041090560 2143289344)
+    (list "nan(1)" 9221120237041090561 2143289345)
+    (list "nan(010)" 9221120237041090568 2143289352)
+    (list "nan(08)" 9221120237041090560 2143289344)
+    (list "nan(0x1)" 9221120237041090561 2143289345)
+    (list "nan(0Xf)" 9221120237041090575 2143289359)
+    (list "nan(abc)" 9221120237041090560 2143289344)
+    (list "nan(_)" 9221120237041090560 2143289344)
+    (list "nan(1_2)" 9221120237041090560 2143289344)
+    (list "nan(0x7ffffffffffff)" 9223372036854775807 2147483647)
+    (list "nan(99999999999999999999)" 9223372036854775807 2147483647)
+    (list "nan(4503599627370496)" 9221120237041090560 2143289344)
+    (list "nan(8388608)" 9221120237049479168 2143289344)
+    (list "0x10" 4625196817309499392 1098907648)
+    (list "0x1.8" 4609434218613702656 1069547520)
+    (list "0x1p4" 4625196817309499392 1098907648)
+    (list "0x.8p1" 4607182418800017408 1065353216)
+    (list "0x1." 4607182418800017408 1065353216)
+    (list "0x1p1023" 9214364837600034816 nil)
+    (list "0x1p1024" nil nil)
+    (list "0x1.fffffffffffffp1023" 9218868437227405311 nil)
+    (list "0x1.fffffffffffff8p1023" nil nil)
+    (list "0x1p-1022" 4503599627370496 nil)
+    (list "0x1p-1074" 1 nil)
+    (list "0x1p-1075" nil nil)
+    (list "0x3p-1075" 2 nil)
+    (list "0x1p127" 5179139571476070400 2130706432)
+    (list "0x1p128" 5183643171103440896 nil)
+    (list "0x1p-126" 4039728865751334912 8388608)
+    (list "0x1p-149" 3936146074321813504 1)
+    (list "0x1p-150" 3931642474694443008 nil)
+    (list "0x3p-150" 3938397874135498752 2)
+    (list "0x0p999999999" 0 0)
+    (list "0x1p999999999999" nil nil)
+    (list "0x1p-999999999999" nil nil)
+    (list "1e9999999999999999" nil nil)
+    (list "1e-9999999999999999" nil nil)
+    (list "9007199254740993" 4845873199050653696 1509949440)
+    (list "9007199254740995" 4845873199050653698 1509949440)
+    (list "16777217" 4715268810125344768 1266679808)
+    (list "16777219" 4715268810662215680 1266679810)
+    (list "0.30000000000000004" 4599075939470750516 1050253722)
+    (list "123456789.123456789" 4728057454355442549 1290500515)
+    (list "1.2345678901234567e100" 6104228904772170115 nil)
+    (list "9.999999999999999e-100" 3125919792542303037 nil)
+    ))
+
+;; Checks each pinned libc token in both formats.
+(def- vector-checks ((vs (list (list any))) (acc i64)) -> i64
+  (if (null vs)
+    acc
+    (let ((v (car vs)))
+      (vector-checks (cdr vs)
+        (fx+ acc (total (list
+          (ck (cat "libc f64 " (nth 0 v)) (equal (g/guard-parse-f64 (nth 0 v)) (nth 1 v)))
+          (ck (cat "libc f32 " (nth 0 v)) (equal (g/guard-parse-f32 (nth 0 v)) (nth 2 v)))) 0))))))
+
+;; An exact base raised to a non-negative power, for building test values.
+(def- tpow ((base int) (e i64)) -> int
+  (cond
+    ((fx<= e 0) 1)
+    ((fx= (fxand e 1) 0) (let ((h (tpow base (fxshr e 1)))) (* h h)))
+    (t (* base (tpow base (fx- e 1))))))
+
+;; The exact decimal token for num * 2^k, which is how the test writes a binary
+;; rounding midpoint without approximating it.
+(def- dec-token ((num int) (k i64)) -> str
+  (if (fx>= k 0)
+    (str (* num (tpow 2 k)))
+    (cat (str (* num (tpow 5 (fx- 0 k)))) "e" (str k))))
+
+;; Normal IEEE bits for significand m at exponent e in a prec-bit format.
+(def- normal-bits ((prec i64) (emax i64) (m int) (e i64)) -> int
+  (+ (* (+ e emax) (tpow 2 (fx- prec 1))) (- m (tpow 2 (fx- prec 1)))))
+
+;; One midpoint family: the exact midpoint between m and m+1, then values just above
+;; and below it. Ties go to the even significand, and the neighbours must not.
+(def- midpoint-checks ((prec i64) (emax i64) (m int) (e i64)) -> i64
+  (let* ((parse (if (fx= prec 53) g/guard-parse-f64 g/guard-parse-f32))
+         (mid (+ (* m 2) 1))
+         (k (fx- e prec))
+         (tie (if (= (mod m 2) 0) m (+ m 1))))
+    (total (list
+      (ck "decimal midpoint tie" (equal (parse (dec-token mid k))
+                                         (normal-bits prec emax tie e)))
+      (ck "above midpoint" (equal (parse (dec-token (+ (* mid (tpow 2 30)) 1) (fx- k 30)))
+                                  (normal-bits prec emax (+ m 1) e)))
+      (ck "below midpoint" (equal (parse (dec-token (- (* mid (tpow 2 30)) 1) (fx- k 30)))
+                                  (normal-bits prec emax m e)))) 0)))
+
+;; A spread of significands and exponents in both formats, subnormal quantum included
+;; through the exponent list's low end for the normal cases.
+(def- midpoint-sweep ((i i64) (acc i64)) -> i64
+  (if (fx>= i 140)
+    acc
+    (let* ((f64p (fx= (fxand i 1) 0))
+           (prec (if f64p 53 24))
+           (emax (if f64p 1023 127))
+           (base (tpow 2 (fx- prec 1)))
+           (m (+ base (mod (* (+ i 1) 2654435761) (- base 4))))
+           (e (if f64p (fx- (fx* (fxmod i 41) 49) 1000) (fx- (fx* (fxmod i 23) 11) 120))))
+      (midpoint-sweep (fx+ i 1) (fx+ acc (midpoint-checks prec emax m e))))))
+
+;; Subnormal midpoints in both formats, including the tie that reaches the smallest
+;; normal and the one below the smallest subnormal, which the wire rule refuses.
+(def- subnormal-checks ((ms (list int)) (prec i64) (emin i64) (acc i64)) -> i64
+  (if (null ms)
+    acc
+    (let* ((m (car ms))
+           (parse (if (fx= prec 53) g/guard-parse-f64 g/guard-parse-f32))
+           (q (fx- emin (fx- prec 1)))
+           (tie (if (= (mod m 2) 0) m (+ m 1))))
+      (subnormal-checks (cdr ms) prec emin
+        (fx+ acc (total (list
+          (ck "subnormal tie" (equal (parse (dec-token (+ (* m 2) 1) (fx- q 1)))
+                                     (if (= tie 0) nil tie)))
+          (ck "subnormal above" (equal (parse (dec-token (+ (* (+ (* m 2) 1) 4) 1) (fx- q 3)))
+                                       (+ m 1)))) 0))))))
+
+;; Every power of two either format can hold, written as a hex float, plus the first
+;; power past each end.
+(def- power-sweep ((e i64) (acc i64)) -> i64
+  (cond
+    ((fx> e 1024) acc)
+    ((fx< e -1075) (power-sweep -1075 acc))
+    (t
+     (let* ((tok (cat "0x1p" (str e)))
+            (want (cond
+                    ((fx> e 1023) nil)
+                    ((fx>= e -1022) (* (+ e 1023) (tpow 2 52)))
+                    ((fx>= e -1074) (tpow 2 (fx+ e 1074)))
+                    (t nil))))
+       (power-sweep (fx+ e 7)
+         (fx+ acc (ck (cat "hex power " tok) (equal (g/guard-parse-f64 tok) want))))))))
+
+;; Tokens no strict wire parser may accept.
+(def- invalid-tokens () -> (list str)
+  (list "" " " " 1" "1 " "+" "-" "." "+." "1e" "1e+" "1e-" "e1" "1.2.3" "1a" "a" "0x"
+        "0xg" "0x1p" "0x1p+" "0x.p1" "0x1.2.3" "infinit" "infinityy" "infi" "nan("
+        "nan)" "nan(1 )" "nan(-1)" "nan(1" "nana" "--1" "++1" "1,5" "1_000.5" "0b1"
+        "1e1.5" ".e5" "0x1e5p" "1p4" "nan(1).." "INF0"))
+
+;; Every invalid token must fail in both formats.
+(def- invalid-checks ((xs (list str)) (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (invalid-checks (cdr xs)
+      (fx+ acc (ck (cat "invalid token [" (car xs) "]")
+                   (and (null (g/guard-parse-f64 (car xs)))
+                        (null (g/guard-parse-f32 (car xs)))))))))
+
+;; Integers, floats, fixed-width wire bits, and very long tokens.
+(def- test-parsers () -> i64
+  (let* ((zeros (s/repeat "0" 400000))
+         (nines (s/repeat "9" 400000))
+         (mid (dec-token (+ (* (+ (tpow 2 52) 12344) 2) 1) -53))
+         (mid-mant (str (* (+ (* (+ (tpow 2 52) 12344) 2) 1) (tpow 5 53))))
+         (mid-long (cat mid-mant (s/repeat "0" 300000) "e-300053"))
+         (mid-sticky (cat mid-mant (s/repeat "0" 300000) "1e-300054")))
+    (total (list
+      (vector-checks (libc-vectors) 0)
+      (midpoint-sweep 0 0)
+      (subnormal-checks (list 0 1 2 3 7 100 12345 2251799813685248 4503599627370494
+                              4503599627370495) 53 -1022 0)
+      (subnormal-checks (list 0 1 2 3 7 100 12345 4194304 8388606 8388607) 24 -126 0)
+      (power-sweep -1075 0)
+      (invalid-checks (invalid-tokens) 0)
+      (ck "u64 edges" (equal (list (g/guard-parse-u64 "0") (g/guard-parse-u64 "00012")
+                                   (g/guard-parse-u64 "18446744073709551615")
+                                   (g/guard-parse-u64 "18446744073709551616")
+                                   (g/guard-parse-u64 "+1") (g/guard-parse-u64 "-1")
+                                   (g/guard-parse-u64 "") (g/guard-parse-u64 "1 ")
+                                   (g/guard-parse-u64 "0x1"))
+                             (list 0 12 18446744073709551615 nil nil nil nil nil nil)))
+      (ck "i64 edges" (equal (list (g/guard-parse-i64 "9223372036854775807")
+                                   (g/guard-parse-i64 "9223372036854775808")
+                                   (g/guard-parse-i64 "-9223372036854775808")
+                                   (g/guard-parse-i64 "-9223372036854775809")
+                                   (g/guard-parse-i64 "-0") (g/guard-parse-i64 "-")
+                                   (g/guard-parse-i64 "+1"))
+                             (list 9223372036854775807 nil -9223372036854775808 nil 0 nil nil)))
+      (ck "huge integer overflow stops" (and (null (g/guard-parse-u64 nines))
+                                              (null (g/guard-parse-i64 (cat "-" nines)))))
+      (ck "huge leading zeros" (equal (g/guard-parse-u64 (cat zeros "42")) 42))
+      (ck "400k decimal digits" (equal (g/guard-parse-f64 (cat "9" nines "e-400000"))
+                                        (g/guard-parse-f64 "9.99999999999999999999")))
+      (ck "400k zeros then one" (equal (g/guard-parse-f64 (cat "1." zeros "1"))
+                                        4607182418800017408))
+      (ck "400k exponent digits" (and (null (g/guard-parse-f64 (cat "1e" nines)))
+                                       (null (g/guard-parse-f64 (cat "1e-" nines)))
+                                       (equal (g/guard-parse-f64 (cat "0e" nines)) 0)))
+      (ck "400k hex digits" (equal (g/guard-parse-f64 (cat "0x1" zeros "p-1600000"))
+                                    4607182418800017408))
+      (ck "400k hex sticky" (equal (g/guard-parse-f64 (cat "0x1." zeros "1p0"))
+                                    4607182418800017408))
+      (ck "long midpoint keeps tie" (equal (g/guard-parse-f64 mid-long)
+                                             (g/guard-parse-f64 mid)))
+      (ck "far sticky breaks tie" (not (equal (g/guard-parse-f64 mid-sticky)
+                                                (g/guard-parse-f64 mid))))
+      (ck "wire f64 bits" (equal (list (g/guard-parse-float-wire 1 "0x3ff0000000000000")
+                                       (g/guard-parse-float-wire 1 "0x7ff8000000000001")
+                                       (g/guard-parse-float-wire 1 "0x7ff0000000000000")
+                                       (g/guard-parse-float-wire 1 "1.5"))
+                                 (list 4607182418800017408 9221120237041090561
+                                       9218868437227405312 4609434218613702656)))
+      (ck "wire f32 bits" (equal (list (g/guard-parse-float-wire 0 "0x3f800000")
+                                       (g/guard-parse-float-wire 0 "0xffc00001")
+                                       (g/guard-parse-float-wire 0 "0.1")
+                                       (g/guard-parse-float-wire 2 "1.5"))
+                                 (list 1065353216 4290772993 1036831949 nil)))
+      (ck "wire bits accept an uppercase prefix"
+        (equal (list (g/guard-parse-float-wire 1 "0X3FF0000000000000")
+                     (g/guard-parse-float-wire 1 "0X7ff8000000000001")
+                     (g/guard-parse-float-wire 0 "0X3F800000")
+                     (g/guard-parse-float-wire 0 "0Xffc00001"))
+               (list 4607182418800017408 9221120237041090561 1065353216 4290772993)))
+      (ck "a token of the fixed width that isn't bits is a value"
+        (equal (list (g/guard-parse-float-wire 0 "0x1.800000") (g/guard-parse-float-wire 0 "0000000001")
+                     (g/guard-parse-float-wire 0 "1x3f800000") (g/guard-parse-float-wire 0 "0y3f800000")
+                     (g/guard-parse-float-wire 0 "0xg0000000") (g/guard-parse-float-wire 2 ""))
+               (list 1069547520 1065353216 nil nil nil nil)))
+      (ck "hex midpoint tie and far sticky"
+        (and (equal (g/guard-parse-f64 "0x1.00000000000008p0") 4607182418800017408)
+             (equal (g/guard-parse-f64 (cat "0x1.00000000000008" (s/repeat "0" 100000) "1p0"))
+                    4607182418800017409)))
+      (ck "short hex is a value" (equal (g/guard-parse-float-wire 1 "0x10")
+                                         (g/guard-parse-f64 "16")))) 0)))
+
+;; ---- The capture ledger ----
+
+;; Capture bookkeeping, pins, free decisions, views, and confirmations.
+(def- test-ledger () -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (dead (g/guard-poison live 700))
+         (l1 (must (g/ledger-begin-capture (g/ledger-new) 1)))
+         (l2 (must (g/ledger-note-use l1 4096 64 'tensor)))
+         (l3 (must (g/ledger-end-capture (must (g/ledger-note-use l2 8192 256 'scratch)) 1)))
+         (ask (lambda ((l g/CaptureLedger) (p int) (n int) (k sym)) -> g/LedgerDecision
+                (let ((l1 (if (map-has (g/CaptureLedger-entries l) p) l
+                                (or (g/ledger-note-alloc l p n k) l))))
+                  (g/ledger-request-free l1 live p n k (id-of l1 p)))))
+         (quar (lambda ((l g/CaptureLedger) (p int) (n int)) -> g/LedgerDecision
+                 (let ((l1 (if (map-has (g/CaptureLedger-entries l) p) l
+                                 (or (g/ledger-note-alloc l p n 'tensor) l))))
+                   (g/ledger-request-free l1 dead p n 'tensor (id-of l1 p)))))
+         (act (lambda ((d g/LedgerDecision)) -> sym (g/LedgerDecision-action d)))
+         (now (ask (g/ledger-new) 4096 64 'buffer))
+         (now-l (g/LedgerDecision-ledger now))
+         (again (ask now-l 4096 64 'buffer))
+         (held (ask l3 4096 64 'tensor))
+         (held2 (ask (g/LedgerDecision-ledger held) 4096 64 'tensor))
+         (in-cap (ask l1 12288 32 'buffer))
+         (cap-end (must (g/ledger-end-capture (g/LedgerDecision-ledger in-cap) 1)))
+         (view (g/ledger-end-capture (must (g/ledger-note-view l1 4160 64 4096 256 'tensor)) 1))
+         (view-free (ask (must view) 4096 256 'tensor))
+         (bare (must (g/ledger-end-capture (must (g/ledger-note-use l1 4160 64 'tensor)) 1)))
+         (q-new (quar (g/ledger-new) 4096 64))
+         (q-pin (quar l3 4096 64)))
+    (total
+      (list
+        (ck "use outside a capture pins nothing"
+          (let ((fresh (g/ledger-new)))
+            (equal (g/ledger-note-use fresh 4096 64 'tensor) fresh)))
+        (ck "nested capture refused" (null (g/ledger-begin-capture l1 2)))
+        (ck "live graph can't recapture" (null (g/ledger-begin-capture l3 1)))
+        (ck "bad graph ids" (and (null (g/ledger-begin-capture (g/ledger-new) 0))
+                                 (null (g/ledger-begin-capture (g/ledger-new) -1))
+                                 (null (g/ledger-begin-capture (g/ledger-new) 18446744073709551616))))
+        (ck "wrong graph can't end" (and (null (g/ledger-end-capture l1 2))
+                                         (null (g/ledger-end-capture (g/ledger-new) 0))
+                                         (null (g/ledger-end-capture l3 1))))
+        (ck "repeated use changes nothing" (equal (g/ledger-note-use l2 4096 64 'tensor) l2))
+        (ck "conflicting uses refused"
+          (and (null (g/ledger-note-use l2 4096 128 'tensor)) (null (g/ledger-note-use l2 4096 32 'tensor))
+               (null (g/ledger-note-use l2 4096 64 'scratch))))
+        (ck "overlapping uses refused"
+          (and (null (g/ledger-note-use l2 4159 64 'tensor)) (null (g/ledger-note-use l2 4032 65 'tensor))
+               (null (g/ledger-note-use l2 4000 4096 'tensor)) (null (g/ledger-note-use l2 4100 4 'tensor))))
+        (ck "adjacent uses allowed" (not (or (null (g/ledger-note-use l2 4160 64 'tensor))
+                                             (null (g/ledger-note-use l2 4032 64 'tensor)))))
+        (ck "the smallest allocation is fine" (not (null (g/ledger-note-use l1 1 1 'tensor))))
+        (ck "forgetting one byte keeps its neighbour"
+          (let* ((tmp (g/LedgerDecision-ledger
+                       (ask (g/LedgerDecision-ledger (ask (g/ledger-new) 4096 1 'buffer)) 4097 1 'buffer)))
+                 (l (must (g/ledger-confirm-freed tmp live 4096 (id-of tmp 4096)))))
+            (eq (funcall act (ask l 4090 16 'buffer)) 'quarantined)))
+        (ck "bad allocations refused" (and (null (g/ledger-note-use l1 0 64 'tensor))
+                                            (null (g/ledger-note-use l1 4096 0 'tensor))
+                                            (null (g/ledger-note-use l1 4096 64 'host))
+                                            (null (g/ledger-note-use (g/ledger-new) 4096 64 'host))
+                                            (null (g/ledger-note-use l1 18446744073709551600 17 'tensor))))
+        (ck "an unpinned buffer frees now" (and (eq (funcall act now) 'free-now)
+                                                (null (g/LedgerDecision-err now))))
+        (ck "a free-now buffer stays tracked until confirmed"
+          (and (tracked-p now-l 4096)
+               (not (tracked-p (must (g/ledger-confirm-freed now-l live 4096 (id-of now-l 4096))) 4096))))
+        (ck "a second request is already pending"
+          (and (eq (funcall act again) 'already-pending) (null (g/LedgerDecision-err again))
+               (equal (g/LedgerDecision-ledger again) now-l)))
+        (ck "a pinned buffer defers" (eq (funcall act held) 'deferred))
+        (ck "a second deferred request is already pending" (eq (funcall act held2) 'already-pending))
+        (ck "an unknown buffer defers during a capture" (eq (funcall act in-cap) 'deferred))
+        (ck "a free during a capture is pinned by it"
+          (null (g/ledger-confirm-freed cap-end live 12288 (id-of cap-end 12288))))
+        (ck "bad free requests quarantine"
+          (let* ((fresh (g/ledger-new))
+                 (d (ask fresh 4096 0 'tensor)))
+            (and (eq (funcall act d) 'quarantined) (not (null (g/LedgerDecision-err d)))
+                 (equal (g/LedgerDecision-ledger d) fresh))))
+        (ck "a conflicting free quarantines"
+          (let ((d (ask l3 4096 128 'tensor)))
+            (and (eq (funcall act d) 'quarantined) (not (null (g/LedgerDecision-err d)))
+                 (equal (g/LedgerDecision-ledger d) l3))))
+        (ck "a view pins its base" (and (eq (funcall act view-free) 'deferred)
+                                        (null (tracked-p (must view) 4160))))
+        (ck "a view must fit its base"
+          (and (null (g/ledger-note-view l1 4095 8 4096 256 'tensor))
+               (null (g/ledger-note-view l1 4160 193 4096 256 'tensor))
+               (null (g/ledger-note-view l1 4160 -1 4096 256 'tensor))
+               (not (null (g/ledger-note-view l1 4160 192 4096 256 'tensor)))
+               (not (null (g/ledger-note-view l1 4096 0 4096 256 'tensor)))))
+        (ck "a base never frees under a bare pinned view"
+          (and (eq (funcall act (ask bare 4096 256 'tensor)) 'quarantined)
+               (eq (funcall act (ask bare 4096 64 'tensor)) 'free-now)))
+        (ck "a view's own address never frees its base"
+          (eq (funcall act (ask (must view) 4160 64 'tensor)) 'quarantined))
+        (ck "poison quarantines with its cause"
+          (and (eq (funcall act q-new) 'quarantined) (eq (funcall act q-pin) 'quarantined)
+               (fx= (err-cu (g/LedgerDecision-err q-new)) 700)))
+        (ck "a quarantined buffer stays tracked"
+          (and (tracked-p (g/LedgerDecision-ledger q-new) 4096)
+               (g/LedgerEntry-deferred (map-get (g/CaptureLedger-entries (g/LedgerDecision-ledger q-new)) 4096))
+               (fx= (tracked-count (g/LedgerDecision-ledger q-pin)) 2)))
+        (err-ck "poison outranks a bad description" (g/LedgerDecision-err (quar l3 4096 128))
+          "ERR_SESSION_POISONED")
+        (ck "poison can't corrupt the ledger"
+          (and (equal (g/LedgerDecision-ledger (quar l3 4096 128)) l3)
+               (equal (g/LedgerDecision-ledger (quar l3 0 64)) l3)))
+        (ck "confirm refuses pinned and unknown buffers"
+          (and (null (g/ledger-confirm-freed l3 live 4096 (id-of l3 4096)))
+               (null (g/ledger-confirm-freed l3 live 9999 1))))
+        (ck "confirm refuses during a capture"
+          (null (g/ledger-confirm-freed (must (g/ledger-begin-capture now-l 2)) live 4096 (id-of now-l 4096)))))
+      0)))
+
+;; ---- A naive reference model ----
+
+;; One allocation in the reference ledger, which keeps plain lists and scans them.
+(struct Ref (ptr i64) (nbytes i64) (kind sym) (pins (list i64)) (asked bool))
+;; The reference ledger: allocations, live graphs, and the capture state.
+(struct Model (refs (list Ref)) (graphs (list i64)) (cap i64) (failed bool))
+;; The reference allocation at ptr.
+(def- ref-at ((rs (list Ref)) (ptr i64)) -> (? Ref)
+  (cond ((null rs) nil) ((fx= (Ref-ptr (car rs)) ptr) (car rs)) (t (ref-at (cdr rs) ptr))))
+;; True when [p, p+n) shares a byte with any other reference allocation.
+(def- ref-hit-p ((rs (list Ref)) (p i64) (n i64)) -> bool
+  (cond
+    ((null rs) nil)
+    ((let ((r (car rs)))
+       (and (fx< (if (fx> p (Ref-ptr r)) p (Ref-ptr r))
+              (if (fx< (fx+ p n) (fx+ (Ref-ptr r) (Ref-nbytes r)))
+                (fx+ p n)
+                (fx+ (Ref-ptr r) (Ref-nbytes r)))))) t)
+    (t (ref-hit-p (cdr rs) p n))))
+;; Everything except the allocation at ptr.
+(def- ref-drop ((rs (list Ref)) (ptr i64)) -> (list Ref)
+  (cond ((null rs) nil) ((fx= (Ref-ptr (car rs)) ptr) (cdr rs)) (t (cons (car rs) (ref-drop (cdr rs) ptr)))))
+;; Everything in xs except x.
+(def- without ((xs (list i64)) (x i64)) -> (list i64)
+  (cond ((null xs) nil) ((fx= (car xs) x) (without (cdr xs) x)) (t (cons (car xs) (without (cdr xs) x)))))
+;; The model after its capture pins the allocation, or nil when it should refuse.
+(def- model-note ((m Model) (p i64) (n i64) (k sym)) -> (? Model)
+  (let ((r (ref-at (Model-refs m) p)))
+    (cond
+      ((fx= (Model-cap m) 0) m)
+      ((Model-failed m) nil)
+      ((if r (not (and (fx= (Ref-nbytes r) n) (eq (Ref-kind r) k))) (ref-hit-p (Model-refs m) p n)) nil)
+      (t (Model-with-refs m
+           (cons (make-Ref p n k (cons (Model-cap m) (without (if r (Ref-pins r) nil) (Model-cap m)))
+                   (if r (Ref-asked r) nil))
+                 (ref-drop (Model-refs m) p)))))))
+;; The model's free decision and the model after it. The walk never registers
+;; fresh buffers, so only an already tracked allocation can ask to free.
+(def- model-ask ((m Model) (p i64) (n i64) (k sym)) -> (pair sym Model)
+  (let* ((r (ref-at (Model-refs m) p))
+         (cap (Model-cap m))
+         (pins (if r (Ref-pins r) nil))
+         (pins1 (if (fx= cap 0) pins (cons cap (without pins cap)))))
+    (cond
+      ((if r (not (and (fx= (Ref-nbytes r) n) (eq (Ref-kind r) k))) (ref-hit-p (Model-refs m) p n))
+       (cons 'quarantined m))
+      ((null r) (cons 'quarantined m))
+      ((Ref-asked r) (cons 'already-pending m))
+      (t (cons (if pins1 'deferred 'free-now)
+           (Model-with-refs m (cons (make-Ref p n k pins1 t) (ref-drop (Model-refs m) p))))))))
+;; The reference allocations after graph gid lets go of them. Every allocation
+;; stays tracked with its identity until a free confirms it.
+(def- model-release ((rs (list Ref)) (gid i64)) -> (list Ref)
+  (if (null rs)
+    nil
+    (let* ((r (car rs)) (pins (without (Ref-pins r) gid)) (rest (model-release (cdr rs) gid)))
+      (cons (Ref-with-pins r pins) rest))))
+;; The model without graph gid.
+(def- model-retire ((m Model) (gid i64)) -> Model
+  (make-Model (model-release (Model-refs m) gid) (without (Model-graphs m) gid) 0 nil))
+
+;; True when every reference allocation matches the ledger's entry field by field.
+(def- same-refs-p ((l g/CaptureLedger) (rs (list Ref))) -> bool
+  (if (null rs)
+    t
+    (let* ((r (car rs)) (e (map-get (g/CaptureLedger-entries l) (Ref-ptr r))))
+      (and e (= (g/LedgerEntry-nbytes e) (Ref-nbytes r)) (eq (g/LedgerEntry-kind e) (Ref-kind r))
+           (eq (g/LedgerEntry-deferred e) (Ref-asked r))
+           (fx= (len (g/LedgerEntry-pins e)) (len (Ref-pins r)))
+           (same-refs-p l (cdr rs))))))
+;; Counts one check that the ledger and the model describe the same state.
+(def- same-ck ((l g/CaptureLedger) (m Model)) -> i64
+  (ck "ledger matches the model"
+    (and (fx= (tracked-count l) (len (Model-refs m))) (same-refs-p l (Model-refs m))
+         (= (g/CaptureLedger-capturing l) (Model-cap m))
+         (eq (g/CaptureLedger-aborting l) (Model-failed m))
+         (fx= (len (g/CaptureLedger-graphs l)) (len (Model-graphs m))))))
+;; The next state of a small linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+;; A number below n from the generator's better high bits.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 9) n))
+
+;; One random operation on both ledgers. Addresses crowd into 40 slots of 16 bytes, so
+;; reuse, overlap, and adjacency all come up constantly.
+(def- walk-step ((x i64) (l g/CaptureLedger) (m Model)) -> (pair g/CaptureLedger Model)
+  (let* ((live (g/guard-session-new)) (r2 (lcg x)) (r3 (lcg r2)) (op (pick x 16))
+         (p (fx* 16 (fx+ 1 (pick r2 40)))) (n (fx* 16 (fx+ 1 (pick r3 3))))
+         (k (if (fx= (pick (lcg r3) 8) 0) 'scratch 'buffer)) (gid (fx+ 1 (pick r2 5)))
+         (cap (Model-cap m)) (gone (lambda ((o (g/GuardOutcome Mock)) (m1 Model)) -> (pair g/CaptureLedger Model)
+                                     (cons (g/GuardOutcome-ledger o) m1))))
+    (cond
+      ((fx< op 6)
+       (let ((a (if (fx< op 5) (g/ledger-note-use l p n k) (g/ledger-note-view l (fx+ p 8) 8 p n k)))
+             (b (model-note m p n k)))
+         (progn (ck "note agrees" (eq (null a) (null b))) (if (and a b) (cons a b) (cons l m)))))
+      ((fx< op 10)
+       (let ((d (g/ledger-request-free l live p n k (id-of l p))) (b (model-ask m p n k)))
+         (progn (ck "free decision agrees" (eq (g/LedgerDecision-action d) (car b)))
+           (cons (g/LedgerDecision-ledger d) (cdr b)))))
+      ((and (fx< op 12) (fx= cap 0))
+       (let ((a (g/ledger-begin-capture l gid)) (old (in-p (Model-graphs m) gid)))
+         (progn (ck "begin agrees" (eq (null a) old))
+           (if a (cons a (make-Model (Model-refs m) (cons gid (Model-graphs m)) gid nil)) (cons l m)))))
+      ((fx= op 10)
+       (let ((a (g/ledger-end-capture l cap)))
+         (progn (ck "end agrees" (eq (null a) (Model-failed m)))
+           (cons (or a l) (if a (Model-with-cap m 0) m)))))
+      ((and (fx= op 11) (fx= (pick r3 4) 0))
+       (cons (must (g/ledger-fail-capture l cap)) (Model-with-failed m t)))
+      ((and (fx= op 12) (not (fx= cap 0)))
+       (gone (car (g/guard-abort-capture! live l (mock) cap)) (model-retire m cap)))
+      ((fx= op 12)
+       (let ((o (car (g/guard-destroy-graph! live l (mock) gid))) (has (in-p (Model-graphs m) gid)))
+         (progn (ck "destroy agrees" (eq (null (g/GuardOutcome-err o)) has))
+           (gone o (if has (model-retire m gid) m)))))
+      (t
+       (let* ((r (ref-at (Model-refs m) p)) (may (and r (Ref-asked r) (null (Ref-pins r)) (fx= cap 0)))
+              (o (g/guard-drain-and-free! live l (mock) p (id-of l p))))
+         (progn (ck "a buffer frees exactly when the model allows it"
+                  (and (eq (null (g/GuardOutcome-err o)) (if may t nil)) (eq (never-p (ran o) "free") (not may))))
+           (gone o (if may (Model-with-refs m (ref-drop (Model-refs m) p)) m))))))))
+;; Walks both ledgers through n random operations, comparing them after each one.
+(def- walk ((x i64) (n i64) (l g/CaptureLedger) (m Model) (acc i64)) -> i64
+  (if (fx= n 0)
+    acc
+    (let ((next (walk-step x l m)))
+      (walk (lcg (lcg (lcg (lcg x)))) (fx- n 1) (car next) (cdr next)
+        (fx+ acc (same-ck (car next) (cdr next)))))))
+
+;; ---- Scaling ----
+
+;; Up to n realistic allocation addresses, 2 MiB apart.
+(def scale-ptrs ((n i64) (acc (list int))) -> (list int)
+  (if (fx= n 0) acc (scale-ptrs (fx- n 1) (cons (+ 140000000000000 (* n 2097152)) acc))))
+;; How many free requests over ptrs answer with action, and the ledger after them.
+;; Fresh addresses register first, so reuse after a confirmed free registers again.
+(def- ask-count ((l g/CaptureLedger) (ptrs (list int)) (action sym) (hits i64))
+    -> (pair g/CaptureLedger i64)
+  (if (null ptrs)
+    (cons l hits)
+    (let* ((l1 (if (map-has (g/CaptureLedger-entries l) (car ptrs)) l
+                   (must (g/ledger-note-alloc l (car ptrs) 64 'buffer))))
+           (d (g/ledger-request-free l1 (g/guard-session-new) (car ptrs) 64 'buffer
+                (id-of l1 (car ptrs)))))
+      (ask-count (g/LedgerDecision-ledger d) (cdr ptrs) action
+        (if (eq (g/LedgerDecision-action d) action) (fx+ hits 1) hits)))))
+;; Confirms each address through the ledger alone.
+(def- confirm-all ((l g/CaptureLedger) (ptrs (list int))) -> g/CaptureLedger
+  (if (null ptrs)
+    l
+    (confirm-all (must (g/ledger-confirm-freed l (g/guard-session-new) (car ptrs) (id-of l (car ptrs))))
+                 (cdr ptrs))))
+;; A full life for a graph with n buffers: pin them twice, ask to free them twice,
+;; destroy the graph, and free them all, then the same buffers again without a graph.
+(def scale-round ((ptrs (list int)) (n i64)) -> i64 !ffi
+  (let* ((live (g/guard-session-new))
+         (l1 (must (g/ledger-end-capture (note-all (capturing (g/ledger-new) 1 ptrs) ptrs) 1)))
+         (a1 (ask-count l1 ptrs 'deferred 0))
+         (a2 (ask-count (car a1) ptrs 'already-pending 0))
+         (d (g/guard-destroy-graph! live (car a2) (mock) 1))
+         (release-ptrs (entry-ptrs (cdr d) nil))
+         (f (g/guard-drain-and-free-all! live (g/GuardOutcome-ledger (car d)) (mock)
+              release-ptrs (entry-ids (cdr d) nil)))
+         (a3 (ask-count (g/GuardOutcome-ledger f) ptrs 'free-now 0))
+         (end (confirm-all (car a3) ptrs)))
+    (total (list
+      (ck "every buffer defers, then repeats" (and (fx= (cdr a1) n) (fx= (cdr a2) n)))
+      (ck "every buffer is released in order" (equal (entry-ptrs (cdr d) nil) ptrs))
+      (ck "every buffer frees once"
+        (and (null (g/GuardOutcome-err f)) (fx= (len (ran f)) (fx+ n 3))))
+      (ck "every freed address can be used again" (fx= (cdr a3) n))
+      (ck "nothing is left behind"
+        (and (fx= (tracked-count end) 0) (fx= (len (g/CaptureLedger-graphs end)) 0)
+             (= (g/CaptureLedger-capturing end) 0) (not (g/CaptureLedger-aborting end))
+             (fx= (g/ledger-range-height end) 0)))) 0)))
+;; Unloads n modules, which needs every handle checked against the ones before it.
+(def- scale-mods ((n i64) (acc (list g/GuardModule))) -> (list g/GuardModule)
+  (if (fx= n 0) acc (scale-mods (fx- n 1) (cons (g/make-GuardModule n t) acc))))
+;; A large unload finishes, and a repeat at the far end is still found.
+(def- test-scale () -> i64 !ffi
+  (let* ((live (g/guard-session-new)) (mods (scale-mods 16000 nil))
+         (u (g/guard-drain-and-unload! live (g/ledger-new) (mock) mods))
+         (dup (g/guard-drain-and-unload! live (g/ledger-new) (mock)
+                (append mods (list (g/make-GuardModule 1 nil))))))
+    (total (list
+      (scale-round (scale-ptrs 16000 nil) 16000)
+      (ck "16,000 modules unload" (and (null (g/GuardOutcome-err (car u))) (null (cdr u))
+                                        (fx= (len (ran (car u))) 16003)))
+      (ck "a distant duplicate is found" (and (erred-p (car dup)) (null (ran (car dup)))))) 0)))
+
+;; Actor worker that opens a fresh ledger on a non-main thread and reports its epoch.
+(def- actor-ledger-worker ((reply-to pid) (tag i64)) -> i64 (!ffi !actors)
+  (let ((l (g/ledger-new)))
+    (send reply-to (cons tag (g/CaptureLedger-epoch l)))
+    0))
+;; Fills all free ffi-handle slots so the next ledger-new must refuse instead of repeating.
+(def- fill-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (ffi-handle-new 0)))
+    (if (fx= h 0) acc (fill-handles (cons h acc)))))
+;; Releases every handle collected by fill-handles.
+(def- release-handles ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-handle-free (car xs)) (release-handles (cdr xs)))))
+;; R7 H1 checks: foreign ffi-state value stays untouched, two actors get distinct epochs
+;; without trapping on non-main threads, and an exhausted handle table refuses rather than
+;; repeating an epoch.
+(def- test-epoch-isolation () -> i64 (!ffi !actors !try)
+  (let* ((saved (ffi-state-get))
+         (_set (ffi-state-set 1099511627776))
+         (l0 (g/ledger-new))
+         (after-state (ffi-state-get))
+         (_rest (ffi-state-set saved))
+         (me (self))
+         (_a1 (spawn actor-ledger-worker (list me 1)))
+         (_a2 (spawn actor-ledger-worker (list me 2)))
+         (r1 (recv))
+         (r2 (recv))
+         (e1 (cdr r1))
+         (e2 (cdr r2))
+         (held (fill-handles nil))
+         (ex (xa-try (lambda () (progn (g/ledger-new) nil))))
+         (exhausted (and (not (eq (at ex 0) 'ok)) (s/contains (str (at ex 1)) "no free ffi-handle")))
+         (_freed (release-handles held))
+         (l-after (g/ledger-new)))
+    (total (list
+      (ck "ledger-new leaves foreign ffi-state untouched"
+        (and (equal after-state 1099511627776) (> (g/CaptureLedger-epoch l0) 0)))
+      (ck "two actors draw distinct positive epochs"
+        (and (> e1 0) (> e2 0) (not (= e1 e2))
+             (not (= e1 (g/CaptureLedger-epoch l0)))
+             (not (= e2 (g/CaptureLedger-epoch l0)))))
+      (ck "exhausted handle table refuses instead of repeating"
+        (and (not (null held)) exhausted (> (g/CaptureLedger-epoch l-after) e1)
+             (> (g/CaptureLedger-epoch l-after) e2)))) 0)))
+
+;; Direct [1, 2^35 - 1] boundary checks for the ledger epoch helper: the endpoints
+;; are accepted, while 0, -1, 2^35, and 2^48 - 1 are each refused via xa-try.
+(def- test-ledger-epoch-bounds () -> i64 (!try)
+  (let* ((lo (xa-try (lambda () (g/check-ledger-epoch! 1))))
+         (hi (xa-try (lambda () (g/check-ledger-epoch! 34359738367))))
+         (zero (xa-try (lambda () (g/check-ledger-epoch! 0))))
+         (neg (xa-try (lambda () (g/check-ledger-epoch! -1))))
+         (over (xa-try (lambda () (g/check-ledger-epoch! 34359738368))))
+         (far (xa-try (lambda () (g/check-ledger-epoch! 281474976710655)))))
+    (total (list
+      (ck "epoch 1 accepted" (and (eq (at lo 0) 'ok) (= (at lo 1) 1)))
+      (ck "epoch 2^35-1 accepted" (and (eq (at hi 0) 'ok) (= (at hi 1) 34359738367)))
+      (ck "epoch 0 refused" (eq (at zero 0) 'err))
+      (ck "epoch -1 refused" (eq (at neg 0) 'err))
+      (ck "epoch 2^35 refused" (eq (at over 0) 'err))
+      (ck "epoch 2^48-1 refused" (eq (at far 0) 'err))) 0)))
+
+;; Runs every check section and returns the check count.
+(def run-checks () -> i64 (!ffi !actors !try)
+  (total (list (test-poison) (test-drain) (test-free) (test-unload) (test-destroy) (test-abort)
+               (test-launch) (test-launch-guards) (test-alloc-ids) (test-id-lifetime)
+               (test-cross-ledger) (test-epoch-isolation) (test-ledger-epoch-bounds)
+               (test-release-quarantine) (test-batch-guards)
+               (test-quarantined-pins)
+               (test-ranges) (test-parsers) (test-ledger)
+               (walk 20260101 6000 (g/ledger-new) (make-Model nil nil 0 nil) 0) (test-scale)) 0))
+
+;; The JIT runner prints the returned marker without giving the tests IO access.
+(def main () -> str (!ffi !actors !try)
+  (cat "cuda_driver_guard checks=" (str (run-checks)) " CUDA_DRIVER_GUARD_TEST_PASS"))
+;; alien-run uses this integer as its exit code. A failed check raises a named error.
+(def xa-cli-main () -> i64 (!io !ffi !actors !try)
+  (let ((n (run-checks)))
+    (print (cat "cuda_driver_guard checks=" (str n) " CUDA_DRIVER_GUARD_TEST_PASS"))
+    (if (fx> n 0) 0 1)))
