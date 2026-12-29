@@ -631,10 +631,10 @@ verification test and AArch64 lowering check:
   - Runs on `ubuntu-24.04` (x86-64), `ubuntu-24.04-arm` (native Linux ARM64), and `macos-15`
     (native Apple Silicon ARM64) in `.github/workflows/multi-target.yml`.
   - **Linux ARM64 (`ubuntu-24.04-arm`) execution contract (settled by W1 spike):**
-    `bootstrap-and-crossbuild` cross-builds the native `stage1_a64` toolchain (mirroring
+    `arm-host-crossbuild` cross-builds the native `stage1_a64` toolchain (mirroring
     `stage1_macos.o` for `macos-15`) so `ubuntu-24.04-arm` runs `make test-multicore` natively;
     if `stage1_a64` exceeds CI budget, fallback is cross-building the Tier A static ELF test
-    binaries in `bootstrap-and-crossbuild`, uploading them in `multi-target-artifacts`, and
+    binaries in `arm-host-crossbuild`, uploading them in `multi-target-artifacts`, and
     running them natively on `ubuntu-24.04-arm` via a pure-Alien driver.
   - 100% deterministic, fixed `ALIEN_MC_SEED`, zero flaky wall-clock or probabilistic weak-twin
     assertions. Optional `MULTICORE_ARGS=--scaling-check` runs local CPU-bound scaling sanity
