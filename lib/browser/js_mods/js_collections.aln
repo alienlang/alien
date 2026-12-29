@@ -1,0 +1,677 @@
+;;; lib/browser/js_mods/js_collections.aln -- Pure ES Symbol, Map, Set, WeakMap, WeakSet
+;;; Provides monotonic Symbols (with Symbol.for/keyFor and well-known symbols),
+;;; SameValueZero Map/Set with O(log32 N) lookup/insert/delete plus key hashing and insertion-order
+;;; preservation via amortized tombstone compaction, and object-handle-keyed WeakMap/WeakSet with
+;;; GC-epoch / live-set pruning that visits each slot once (reusing Alien HAMT, pvec, and SwissMapI64).
+;;; Symbols: a VM owns exactly one JsSymRegistry, shared by all its realms like the ECMA-262
+;;; GlobalSymbolRegistry, and must keep using the registry each mint returns. IDs are unique only within
+;;; that one line of values: a second registry, or an older value used again, mints the same IDs again.
+;;; Weak keys are object handles only: no Symbol is accepted as a weak key.
+;;; Pure (--caps none --strict-types), zero !dyn, zero browser.js_vm import (leaf DAG node).
+
+(module browser.js_collections
+  (export
+    COLL-DEFAULT-MAX-ENTRIES COLL-HARD-MAX-ENTRIES
+    SYM-DEFAULT-MAX SYM-MAX-DESC-BYTES KEY-MAX-STR-BYTES COMPACT-MIN-DEAD
+    JsSym sym-id sym-desc sym-eq? sym-well-known? sym-to-str
+    SYM-ITERATOR SYM-TO-STRING-TAG SYM-HAS-INSTANCE SYM-TO-PRIMITIVE SYM-ASYNC-ITERATOR
+    JsSymRegistry sym-reg-new sym-reg-with-cap sym-reg-count
+    sym-new sym-for sym-key-for
+    JsKey KUndef KNull KBool KNum KStr KSym KObj
+    js-key-normalize same-value-zero? js-key-encode
+    JsMap map-new map-with-cap map-size map-slot-count map-dead-count
+    map-set map-get map-has? map-delete map-clear
+    map-keys map-values map-entries
+    JsSet set-new set-with-cap set-size set-slot-count set-dead-count
+    set-add set-has? set-delete set-clear set-values
+    JsWeakMap weak-map-new weak-map-with-cap weak-map-size
+    weak-map-set weak-map-get weak-map-has? weak-map-delete weak-map-clear
+    weak-sweep-live weak-map-sweep-swiss weak-map-sweep-epoch
+    JsWeakSet weak-set-new weak-set-with-cap weak-set-size
+    weak-set-add weak-set-has? weak-set-delete weak-set-clear
+    weak-set-sweep-live weak-set-sweep-swiss weak-set-sweep-epoch
+    weak-live-set-from-vec)
+
+  (import result :as res)
+  (import swiss_map :as sm)
+
+  ;; Default maximum entry count for Map, Set, WeakMap, and WeakSet.
+  (def COLL-DEFAULT-MAX-ENTRIES () -> i64 65536)
+  ;; Hard ceiling on configurable entry count caps to bound arena/HAMT memory.
+  (def COLL-HARD-MAX-ENTRIES () -> i64 1048576)
+  ;; Default maximum symbols allocated per JsSymRegistry (excluding reserved well-known IDs 1..5).
+  (def SYM-DEFAULT-MAX () -> i64 65536)
+  ;; Maximum byte length allowed for Symbol descriptions and global Symbol.for keys.
+  (def SYM-MAX-DESC-BYTES () -> i64 65536)
+  ;; Maximum byte length allowed for string keys encoded in Map and Set.
+  (def KEY-MAX-STR-BYTES () -> i64 65536)
+  ;; Minimum tombstone count before compaction triggers (when dead >= live).
+  (def COMPACT-MIN-DEAD () -> i64 16)
+
+  ;; ---- 1. Symbols and Global Symbol Registry ----
+
+  ;; Reserved IDs 1..5 are well-known symbols; user symbols start at 6.
+  (def- SYM-FIRST-USER-ID () -> i64 6)
+  ;; Monotonic Symbol value, compared by ID (constructor intentionally unexported).
+  (struct JsSym (id i64) (desc (res/Option str)))
+  ;; Global registry tracking monotonic symbol IDs and bidirectional Symbol.for/keyFor tables.
+  (struct JsSymRegistry (next-id i64) (max-syms i64) (by-key (map str JsSym)) (by-id (map i64 str)))
+
+  ;; Well-known Symbol.iterator constant (reserved ID 1, absent from global registry).
+  (def SYM-ITERATOR () -> JsSym (make-jssym 1 (res/Some "Symbol.iterator")))
+  ;; Well-known Symbol.toStringTag constant (reserved ID 2, absent from global registry).
+  (def SYM-TO-STRING-TAG () -> JsSym (make-jssym 2 (res/Some "Symbol.toStringTag")))
+  ;; Well-known Symbol.hasInstance constant (reserved ID 3, absent from global registry).
+  (def SYM-HAS-INSTANCE () -> JsSym (make-jssym 3 (res/Some "Symbol.hasInstance")))
+  ;; Well-known Symbol.toPrimitive constant (reserved ID 4, absent from global registry).
+  (def SYM-TO-PRIMITIVE () -> JsSym (make-jssym 4 (res/Some "Symbol.toPrimitive")))
+  ;; Well-known Symbol.asyncIterator constant (reserved ID 5, absent from global registry).
+  (def SYM-ASYNC-ITERATOR () -> JsSym (make-jssym 5 (res/Some "Symbol.asyncIterator")))
+
+  ;; Return the monotonic integer ID of symbol s.
+  (def sym-id ((s JsSym)) -> i64 (jssym-id s))
+
+  ;; Return the optional description string attached to symbol s.
+  (def sym-desc ((s JsSym)) -> (res/Option str) (jssym-desc s))
+
+  ;; Compare two Symbols strictly by monotonic identity, ignoring description text.
+  (def sym-eq? ((a JsSym) (b JsSym)) -> bool (fx= (jssym-id a) (jssym-id b)))
+
+  ;; Return true iff s is one of the five reserved well-known symbols (IDs 1..5).
+  (def sym-well-known? ((s JsSym)) -> bool
+    (let ((id (jssym-id s))) (and (fx>= id 1) (fx<= id 5))))
+
+  ;; Format a Symbol for diagnostics as "Symbol()" or "Symbol(<desc>)".
+  (def sym-to-str ((s JsSym)) -> str
+    (match (jssym-desc s)
+      ((res/None) "Symbol()")
+      ((res/Some d) (cat "Symbol(" d ")"))))
+
+  ;; Create the one JsSymRegistry of a VM with SYM-DEFAULT-MAX capacity.
+  (def sym-reg-new () -> JsSymRegistry
+    (make-jssymregistry (SYM-FIRST-USER-ID) (SYM-DEFAULT-MAX) (map) (map)))
+
+  ;; Create an empty JsSymRegistry with an explicit bounded capacity in [1, COLL-HARD-MAX-ENTRIES].
+  (def sym-reg-with-cap ((cap i64)) -> (res/Result JsSymRegistry str)
+    (if (or (fx< cap 1) (fx> cap (COLL-HARD-MAX-ENTRIES)))
+      (res/Err "RangeError: invalid Symbol registry capacity")
+      (res/Ok (make-jssymregistry (SYM-FIRST-USER-ID) cap (map) (map)))))
+
+  ;; Return the count of user symbols minted by reg (excluding well-known symbols).
+  (def sym-reg-count ((reg JsSymRegistry)) -> i64
+    (fx- (jssymregistry-next-id reg) (SYM-FIRST-USER-ID)))
+
+  ;; Allocate a Symbol that is unique within reg, without a Symbol.for key. Continue with the returned registry.
+  (def sym-new ((reg JsSymRegistry) (desc (res/Option str))) -> (res/Result (pair JsSym JsSymRegistry) str)
+    (let* ((nid (jssymregistry-next-id reg))
+           (used (fx- nid (SYM-FIRST-USER-ID)))
+           (dlen (match desc ((res/None) 0) ((res/Some s) (len s)))))
+      (cond
+        ((fx> dlen (SYM-MAX-DESC-BYTES)) (res/Err "RangeError: Symbol description exceeds maximum length"))
+        ((or (fx>= used (jssymregistry-max-syms reg)) (fx>= nid 1152921504606846975))
+         (res/Err "ERR_LIMIT: Symbol registry capacity exceeded"))
+        (t
+         (let ((sym (make-jssym nid desc)))
+           (res/Ok (cons sym (make-jssymregistry (fx+ nid 1) (jssymregistry-max-syms reg)
+                                                 (jssymregistry-by-key reg) (jssymregistry-by-id reg)))))))))
+
+  ;; Look up or mint a global symbol by key (ECMA-262 Symbol.for).
+  (def sym-for ((reg JsSymRegistry) (key str)) -> (res/Result (pair JsSym JsSymRegistry) str)
+    (if (fx> (len key) (SYM-MAX-DESC-BYTES))
+      (res/Err "RangeError: Symbol.for key exceeds maximum length")
+      (let* ((bk (jssymregistry-by-key reg))
+             (existing (get bk key)))
+        (if (not (null existing))
+          (res/Ok (cons existing reg))
+          (let* ((nid (jssymregistry-next-id reg))
+                 (used (fx- nid (SYM-FIRST-USER-ID))))
+            (if (or (fx>= used (jssymregistry-max-syms reg)) (fx>= nid 1152921504606846975))
+              (res/Err "ERR_LIMIT: Symbol registry capacity exceeded")
+              (let ((sym (make-jssym nid (res/Some key))))
+                (res/Ok (cons sym (make-jssymregistry (fx+ nid 1) (jssymregistry-max-syms reg)
+                                                      (put bk key sym)
+                                                      (put (jssymregistry-by-id reg) nid key)))))))))))
+
+  ;; Return the global key string for sym if registered via sym-for, else None.
+  (def sym-key-for ((reg JsSymRegistry) (s JsSym)) -> (res/Option str)
+    (res/map-get-opt (jssymregistry-by-id reg) (jssym-id s)))
+
+  ;; ---- 2. Canonical SameValueZero Keys ----
+
+  ;; Tagged JS collection key domain independent of browser.js_vm.
+  (data JsKey
+    (KUndef)
+    (KNull)
+    (KBool (v bool))
+    (KNum (v f64))
+    (KStr (v str))
+    (KSym (v JsSym))
+    (KObj (handle i64)))
+
+  ;; Normalize -0.0 to +0.0 per ECMA-262 CanonicalizeKeyedCollectionKey.
+  (def js-key-normalize ((k JsKey)) -> JsKey
+    (match k
+      ((KNum x) (if (f64= x 0.0) (KNum 0.0) k))
+      (_ k)))
+
+  ;; Compare two JsKey values using ECMA-262 SameValueZero (NaN == NaN, -0.0 == +0.0).
+  (def same-value-zero? ((a JsKey) (b JsKey)) -> bool
+    (match a
+      ((KUndef) (match b ((KUndef) t) (_ nil)))
+      ((KNull) (match b ((KNull) t) (_ nil)))
+      ((KBool ba) (match b ((KBool bb) (equal ba bb)) (_ nil)))
+      ((KNum xa) (match b ((KNum xb) (or (f64= xa xb) (and (not (f64= xa xa)) (not (f64= xb xb))))) (_ nil)))
+      ((KStr sa) (match b ((KStr sb) (equal sa sb)) (_ nil)))
+      ((KSym ya) (match b ((KSym yb) (sym-eq? ya yb)) (_ nil)))
+      ((KObj ha) (match b ((KObj hb) (fx= ha hb)) (_ nil)))))
+
+  ;; Pack a 1-byte type tag and 64-bit integer word into a fixed 9-byte canonical key string.
+  (def- encode-tag-u64 ((tag i64) (w int)) -> str
+    (let* (((b0 !strbuf) (strbuf-new 9))
+           ((b1 !strbuf) (strbuf-push-byte! b0 tag))
+           ((b2 !strbuf) (strbuf-push-u64! b1 w)))
+      (strbuf-to-str b2)))
+
+  ;; Encode a JsKey into an injective tag-prefixed string implementing SameValueZero.
+  ;; Tag bytes are pairwise disjoint across all variants: u, z, T, F, n, s, S, o.
+  (def js-key-encode ((k JsKey)) -> (res/Result str str)
+    (match k
+      ((KUndef) (res/Ok "u"))
+      ((KNull) (res/Ok "z"))
+      ((KBool b) (res/Ok (if b "T" "F")))
+      ((KNum x)
+       (cond
+         ((not (f64= x x)) (res/Ok "nN"))
+         ((f64= x 0.0) (res/Ok "n0"))
+         (t (res/Ok (encode-tag-u64 110 (f64->bits x))))))
+      ((KStr s)
+       (if (fx> (len s) (KEY-MAX-STR-BYTES))
+         (res/Err "RangeError: collection string key exceeds maximum length")
+         (res/Ok (cat "s" s))))
+      ((KSym sy) (res/Ok (encode-tag-u64 83 (sym-id sy))))
+      ((KObj h) (res/Ok (encode-tag-u64 111 h)))))
+
+  ;; ---- 3. Persistent O(1) Insertion-Ordered Map (HAMT index + pvec order + compaction) ----
+
+  ;; Stored entry pairing normalized key, cached canonical key, and mapped value.
+  (struct (MapEntry v) (key JsKey) (ckey str) (val v))
+  ;; Insertion-ordered map with O(log32 N) lookup/insert/delete and amortized O(1) compaction.
+  (struct (JsMap v)
+    (index (map str i64))
+    (order (pvec (? (MapEntry v))))
+    (live i64)
+    (dead i64)
+    (max-entries i64))
+
+  ;; Validate requested collection entry cap against [1, COLL-HARD-MAX-ENTRIES].
+  (def- valid-cap? ((cap i64)) -> bool
+    (and (fx>= cap 1) (fx<= cap (COLL-HARD-MAX-ENTRIES))))
+
+  ;; Construct an empty JsMap with COLL-DEFAULT-MAX-ENTRIES capacity.
+  (def (map-new v) () -> (JsMap v)
+    (make-jsmap (map) (pvec-empty) 0 0 (COLL-DEFAULT-MAX-ENTRIES)))
+
+  ;; Construct an empty JsMap with an explicit cap in [1, COLL-HARD-MAX-ENTRIES].
+  (def (map-with-cap v) ((cap i64)) -> (res/Result (JsMap v) str)
+    (if (not (valid-cap? cap))
+      (res/Err "RangeError: invalid Map capacity")
+      (res/Ok (make-jsmap (map) (pvec-empty) 0 0 cap))))
+
+  ;; Return the count of live entries in m.
+  (def (map-size v) ((m (JsMap v))) -> i64 (jsmap-live m))
+
+  ;; Return the total slot count (live + tombstones) in m's insertion-order log.
+  (def (map-slot-count v) ((m (JsMap v))) -> i64 (pvec-len (jsmap-order m)))
+
+  ;; Return the current tombstone count awaiting amortized compaction.
+  (def (map-dead-count v) ((m (JsMap v))) -> i64 (jsmap-dead m))
+
+  ;; True when tombstones dominate live entries past the minimum threshold.
+  (def- should-compact? ((live i64) (dead i64)) -> bool
+    (and (fx>= dead (COMPACT-MIN-DEAD)) (fx>= dead live)))
+
+  ;; Rebuild index and order log retaining only live entries in exact insertion order.
+  (def- (compact-map-go v) ((src (pvec (? (MapEntry v)))) (i i64) (n i64)
+                            (idx (!map str i64)) (ord (pvec (? (MapEntry v)))) (pos i64) (cap i64))
+      -> (JsMap v)
+    (if (fx>= i n)
+      (make-jsmap idx ord pos 0 cap)
+      (let ((e (pvec-ref src i)))
+        (if (null e)
+          (compact-map-go src (fx+ i 1) n idx ord pos cap)
+          (compact-map-go src (fx+ i 1) n (put idx (mapentry-ckey e) pos) (pvec-push ord e) (fx+ pos 1) cap)))))
+
+  ;; Compact tombstones out of m in O(live + dead) while preserving insertion order.
+  (def- (compact-map v) ((m (JsMap v))) -> (JsMap v)
+    (let ((ord (jsmap-order m)))
+      (compact-map-go ord 0 (pvec-len ord) (map) (pvec-empty) 0 (jsmap-max-entries m))))
+
+  ;; Insert or update (k -> val) in m using SameValueZero semantics while preserving insertion order.
+  (def (map-set v) ((m (JsMap v)) (k JsKey) (val v)) -> (res/Result (JsMap v) str)
+    (match (js-key-encode k)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ck)
+        (let* ((idx (jsmap-index m))
+               (ord (jsmap-order m))
+               (live (jsmap-live m))
+               (dead (jsmap-dead m))
+               (cap (jsmap-max-entries m))
+               (nk (js-key-normalize k))
+               (slot (get idx ck)))
+          (cond
+            ((not (null slot))
+             ;; An update keeps the key stored first, as ECMA-262 does.
+             (let* ((old (pvec-ref ord slot))
+                    (entry (make-mapentry (if (null old) nk (mapentry-key old)) ck val)))
+               (res/Ok (make-jsmap idx (pvec-set ord slot entry) live dead cap))))
+            ((fx>= live cap) (res/Err "ERR_LIMIT: Map capacity exceeded"))
+            (t
+             (let* ((m0 (if (should-compact? live dead) (compact-map m) m))
+                    (ord0 (jsmap-order m0))
+                    (nslot (pvec-len ord0))
+                    (entry (make-mapentry nk ck val)))
+               (res/Ok (make-jsmap (put (jsmap-index m0) ck nslot)
+                                   (pvec-push ord0 entry)
+                                   (fx+ live 1) (jsmap-dead m0) cap)))))))))
+
+  ;; Look up k in m under SameValueZero, returning Some(val) even when val is nil, or None.
+  (def (map-get v) ((m (JsMap v)) (k JsKey)) -> (res/Option v)
+    (match (js-key-encode k)
+      ((res/Err _) (res/None))
+      ((res/Ok ck)
+       (let ((slot (get (jsmap-index m) ck)))
+         (if (null slot)
+           (res/None)
+           (let ((e (pvec-ref (jsmap-order m) slot)))
+             (if (null e) (res/None) (res/Some (mapentry-val e)))))))))
+
+  ;; Return true iff m contains an entry matching k under SameValueZero.
+  (def (map-has? v) ((m (JsMap v)) (k JsKey)) -> bool
+    (match (js-key-encode k)
+      ((res/Err _) nil)
+      ((res/Ok ck) (not (null (get (jsmap-index m) ck))))))
+
+  ;; Remove k from m, returning (deleted? . updated-map); compacts tombstones amortized O(1).
+  (def (map-delete v) ((m (JsMap v)) (k JsKey)) -> (pair bool (JsMap v))
+    (match (js-key-encode k)
+      ((res/Err _) (cons nil m))
+      ((res/Ok ck)
+       (let* ((idx (jsmap-index m))
+              (slot (get idx ck)))
+         (if (null slot)
+           (cons nil m)
+           (let* ((live1 (fx- (jsmap-live m) 1))
+                  (cap (jsmap-max-entries m)))
+             (if (fx<= live1 0)
+               (cons t (make-jsmap (map) (pvec-empty) 0 0 cap))
+               (let* ((dead1 (fx+ (jsmap-dead m) 1))
+                      (m1 (make-jsmap (del idx ck) (pvec-set (jsmap-order m) slot nil) live1 dead1 cap)))
+                 (cons t (if (should-compact? live1 dead1) (compact-map m1) m1))))))))))
+
+  ;; Remove all entries from m in O(1) while preserving its configured capacity.
+  (def (map-clear v) ((m (JsMap v))) -> (JsMap v)
+    (make-jsmap (map) (pvec-empty) 0 0 (jsmap-max-entries m)))
+
+  ;; Collect live keys in exact insertion order (single forward scan + reverse).
+  (def- (collect-keys-go v) ((ord (pvec (? (MapEntry v)))) (i i64) (n i64) (acc (list JsKey))) -> (list JsKey)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((e (pvec-ref ord i)))
+        (collect-keys-go ord (fx+ i 1) n (if (null e) acc (cons (mapentry-key e) acc))))))
+
+  ;; Return all live keys of m in insertion order.
+  (def (map-keys v) ((m (JsMap v))) -> (list JsKey)
+    (let ((ord (jsmap-order m)))
+      (collect-keys-go ord 0 (pvec-len ord) nil)))
+
+  ;; Collect live values in exact insertion order (single forward scan + reverse).
+  (def- (collect-vals-go v) ((ord (pvec (? (MapEntry v)))) (i i64) (n i64) (acc (list v))) -> (list v)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((e (pvec-ref ord i)))
+        (collect-vals-go ord (fx+ i 1) n (if (null e) acc (cons (mapentry-val e) acc))))))
+
+  ;; Return all live values of m in insertion order.
+  (def (map-values v) ((m (JsMap v))) -> (list v)
+    (let ((ord (jsmap-order m)))
+      (collect-vals-go ord 0 (pvec-len ord) nil)))
+
+  ;; Collect live (key . value) pairs in exact insertion order (single forward scan + reverse).
+  (def- (collect-ents-go v) ((ord (pvec (? (MapEntry v)))) (i i64) (n i64) (acc (list (pair JsKey v))))
+      -> (list (pair JsKey v))
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((e (pvec-ref ord i)))
+        (collect-ents-go ord (fx+ i 1) n
+                         (if (null e) acc (cons (cons (mapentry-key e) (mapentry-val e)) acc))))))
+
+  ;; Return all live (key . value) entries of m in insertion order.
+  (def (map-entries v) ((m (JsMap v))) -> (list (pair JsKey v))
+    (let ((ord (jsmap-order m)))
+      (collect-ents-go ord 0 (pvec-len ord) nil)))
+
+  ;; ---- 4. Persistent O(1) Insertion-Ordered Set (thin wrapper over JsMap bool) ----
+
+  ;; Insertion-ordered SameValueZero Set backed directly by JsMap bool to avoid logic drift.
+  (struct JsSet (inner (JsMap bool)))
+
+  ;; Construct an empty JsSet with COLL-DEFAULT-MAX-ENTRIES capacity.
+  (def set-new () -> JsSet (make-jsset (map-new)))
+
+  ;; Construct an empty JsSet with an explicit cap in [1, COLL-HARD-MAX-ENTRIES].
+  (def set-with-cap ((cap i64)) -> (res/Result JsSet str)
+    (match (map-with-cap cap)
+      ((res/Err _) (res/Err "RangeError: invalid Set capacity"))
+      ((res/Ok m) (res/Ok (make-jsset m)))))
+
+  ;; Return the count of live elements in s.
+  (def set-size ((s JsSet)) -> i64 (map-size (jsset-inner s)))
+
+  ;; Return the total slot count (live + tombstones) in s's insertion-order log.
+  (def set-slot-count ((s JsSet)) -> i64 (map-slot-count (jsset-inner s)))
+
+  ;; Return the current tombstone count in s.
+  (def set-dead-count ((s JsSet)) -> i64 (map-dead-count (jsset-inner s)))
+
+  ;; Insert k into s under SameValueZero semantics, preserving first-insertion order.
+  (def set-add ((s JsSet) (k JsKey)) -> (res/Result JsSet str)
+    (match (map-set (jsset-inner s) k t)
+      ((res/Err e)
+       (if (equal e "ERR_LIMIT: Map capacity exceeded")
+         (res/Err "ERR_LIMIT: Set capacity exceeded")
+         (res/Err e)))
+      ((res/Ok m1) (res/Ok (make-jsset m1)))))
+
+  ;; Return true iff s contains k under SameValueZero semantics.
+  (def set-has? ((s JsSet) (k JsKey)) -> bool (map-has? (jsset-inner s) k))
+
+  ;; Remove k from s, returning (deleted? . updated-set).
+  (def set-delete ((s JsSet) (k JsKey)) -> (pair bool JsSet)
+    (let ((r (map-delete (jsset-inner s) k)))
+      (cons (car r) (make-jsset (cdr r)))))
+
+  ;; Remove all elements from s in O(1) while preserving its configured capacity.
+  (def set-clear ((s JsSet)) -> JsSet (make-jsset (map-clear (jsset-inner s))))
+
+  ;; Return all live elements of s in insertion order.
+  (def set-values ((s JsSet)) -> (list JsKey) (map-keys (jsset-inner s)))
+
+  ;; ---- 5. Object-Handle WeakMap and WeakSet with O(active) GC-Epoch Pruning ----
+
+  ;; WeakMap keyed strictly by non-negative integer object handles (primitives/symbols rejected).
+  ;; keys[slot] == -1 marks a tombstone (vals[slot] cleared to None immediately to release values).
+  (struct (JsWeakMap v)
+    (index (map i64 i64))
+    (keys (pvec i64))
+    (vals (pvec (res/Option v)))
+    (live i64)
+    (dead i64)
+    (max-entries i64))
+  ;; WeakSet keyed strictly by non-negative integer object handles, backed by JsWeakMap bool.
+  (struct JsWeakSet (inner (JsWeakMap bool)))
+
+  ;; Extract and validate a non-negative object handle from k, rejecting primitives and symbols.
+  (def- require-obj-handle ((k JsKey) (kind str)) -> (res/Result i64 str)
+    (match k
+      ((KObj h)
+       (if (fx< h 0)
+         (res/Err (cat "TypeError: negative " kind " object handle"))
+         (res/Ok h)))
+      (_ (res/Err (cat "TypeError: Invalid value used as " kind " key")))))
+
+  ;; Construct an empty JsWeakMap with COLL-DEFAULT-MAX-ENTRIES capacity.
+  (def (weak-map-new v) () -> (JsWeakMap v)
+    (make-jsweakmap (map) (pvec-empty) (pvec-empty) 0 0 (COLL-DEFAULT-MAX-ENTRIES)))
+
+  ;; Construct an empty JsWeakMap with an explicit cap in [1, COLL-HARD-MAX-ENTRIES].
+  (def (weak-map-with-cap v) ((cap i64)) -> (res/Result (JsWeakMap v) str)
+    (if (not (valid-cap? cap))
+      (res/Err "RangeError: invalid WeakMap capacity")
+      (res/Ok (make-jsweakmap (map) (pvec-empty) (pvec-empty) 0 0 cap))))
+
+  ;; Return the count of currently stored live entries in wm (before any subsequent sweep).
+  (def (weak-map-size v) ((wm (JsWeakMap v))) -> i64 (jsweakmap-live wm))
+
+  ;; Rebuild dense index/keys/vals keeping only live handles (keys[i] >= 0).
+  (def- (compact-wm-go v) ((ks (pvec i64)) (vs (pvec (res/Option v))) (i i64) (n i64)
+                           (idx (!map i64 i64)) (nks (pvec i64)) (nvs (pvec (res/Option v)))
+                           (pos i64) (cap i64)) -> (JsWeakMap v)
+    (if (fx>= i n)
+      (make-jsweakmap idx nks nvs pos 0 cap)
+      (let ((h (pvec-ref ks i)))
+        (if (fx< h 0)
+          (compact-wm-go ks vs (fx+ i 1) n idx nks nvs pos cap)
+          (compact-wm-go ks vs (fx+ i 1) n (put idx h pos)
+                         (pvec-push nks h) (pvec-push nvs (pvec-ref vs i))
+                         (fx+ pos 1) cap)))))
+
+  ;; Compact tombstones out of wm in O(live + dead) without retaining deleted values.
+  (def- (compact-wm v) ((wm (JsWeakMap v))) -> (JsWeakMap v)
+    (let ((ks (jsweakmap-keys wm)))
+      (compact-wm-go ks (jsweakmap-vals wm) 0 (pvec-len ks) (map) (pvec-empty) (pvec-empty) 0
+                     (jsweakmap-max-entries wm))))
+
+  ;; Insert or update an object-handle entry in wm, failing closed on invalid keys or cap overflow.
+  (def (weak-map-set v) ((wm (JsWeakMap v)) (k JsKey) (val v)) -> (res/Result (JsWeakMap v) str)
+    (match (require-obj-handle k "weak map")
+      ((res/Err e) (res/Err e))
+      ((res/Ok h)
+        (let* ((idx (jsweakmap-index wm))
+               (ks (jsweakmap-keys wm))
+               (vs (jsweakmap-vals wm))
+               (live (jsweakmap-live wm))
+               (dead (jsweakmap-dead wm))
+               (cap (jsweakmap-max-entries wm))
+               (slot (get idx h)))
+          (cond
+            ((not (null slot))
+             (res/Ok (make-jsweakmap idx ks (pvec-set vs slot (res/Some val)) live dead cap)))
+            ((fx>= live cap) (res/Err "ERR_LIMIT: WeakMap capacity exceeded"))
+            (t
+             (let* ((w0 (if (should-compact? live dead) (compact-wm wm) wm))
+                    (ks0 (jsweakmap-keys w0))
+                    (nslot (pvec-len ks0)))
+               (res/Ok (make-jsweakmap (put (jsweakmap-index w0) h nslot)
+                                       (pvec-push ks0 h)
+                                       (pvec-push (jsweakmap-vals w0) (res/Some val))
+                                       (fx+ live 1) (jsweakmap-dead w0) cap)))))))))
+
+  ;; Look up k in wm. A key that cannot be held weakly is absent, not an error (ECMA-262 WeakMap.prototype.get).
+  (def (weak-map-get v) ((wm (JsWeakMap v)) (k JsKey)) -> (res/Result (res/Option v) str)
+    (match k
+      ((KObj h)
+       (let ((slot (get (jsweakmap-index wm) h)))
+         (if (null slot)
+           (res/Ok (res/None))
+           (res/Ok (pvec-ref (jsweakmap-vals wm) slot)))))
+      (_ (res/Ok (res/None)))))
+
+  ;; Check whether k is present in wm. A key that cannot be held weakly gives false, not an error.
+  (def (weak-map-has? v) ((wm (JsWeakMap v)) (k JsKey)) -> (res/Result bool str)
+    (match k
+      ((KObj h) (res/Ok (not (null (get (jsweakmap-index wm) h)))))
+      (_ (res/Ok nil))))
+
+  ;; Remove k from wm. A key that cannot be held weakly gives false and the same wm, not an error.
+  (def (weak-map-delete v) ((wm (JsWeakMap v)) (k JsKey)) -> (res/Result (pair bool (JsWeakMap v)) str)
+    (match k
+      ((KObj h)
+       (let* ((idx (jsweakmap-index wm))
+              (slot (get idx h)))
+         (if (null slot)
+           (res/Ok (cons nil wm))
+           (let* ((live1 (fx- (jsweakmap-live wm) 1))
+                  (cap (jsweakmap-max-entries wm)))
+             (if (fx<= live1 0)
+               (res/Ok (cons t (make-jsweakmap (map) (pvec-empty) (pvec-empty) 0 0 cap)))
+               (let* ((dead1 (fx+ (jsweakmap-dead wm) 1))
+                      (w1 (make-jsweakmap (del idx h)
+                                          (pvec-set (jsweakmap-keys wm) slot -1)
+                                          (pvec-set (jsweakmap-vals wm) slot (res/None))
+                                          live1 dead1 cap)))
+                 (res/Ok (cons t (if (should-compact? live1 dead1) (compact-wm w1) w1)))))))))
+      (_ (res/Ok (cons nil wm)))))
+
+  ;; Remove all entries from wm in O(1) while preserving its configured capacity.
+  (def (weak-map-clear v) ((wm (JsWeakMap v))) -> (JsWeakMap v)
+    (make-jsweakmap (map) (pvec-empty) (pvec-empty) 0 0 (jsweakmap-max-entries wm)))
+
+  ;; Construct an empty JsWeakSet with COLL-DEFAULT-MAX-ENTRIES capacity.
+  (def weak-set-new () -> JsWeakSet (make-jsweakset (weak-map-new)))
+
+  ;; Construct an empty JsWeakSet with an explicit cap in [1, COLL-HARD-MAX-ENTRIES].
+  (def weak-set-with-cap ((cap i64)) -> (res/Result JsWeakSet str)
+    (match (weak-map-with-cap cap)
+      ((res/Err _) (res/Err "RangeError: invalid WeakSet capacity"))
+      ((res/Ok wm) (res/Ok (make-jsweakset wm)))))
+
+  ;; Return the count of currently stored live handles in ws (before any subsequent sweep).
+  (def weak-set-size ((ws JsWeakSet)) -> i64 (weak-map-size (jsweakset-inner ws)))
+
+  ;; Insert an object handle into ws, rejecting primitives/symbols and cap overflow.
+  (def weak-set-add ((ws JsWeakSet) (k JsKey)) -> (res/Result JsWeakSet str)
+    (match (require-obj-handle k "weak set")
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (weak-map-set (jsweakset-inner ws) k t)
+         ((res/Err e)
+          (if (equal e "ERR_LIMIT: WeakMap capacity exceeded")
+            (res/Err "ERR_LIMIT: WeakSet capacity exceeded")
+            (res/Err e)))
+         ((res/Ok w1) (res/Ok (make-jsweakset w1)))))))
+
+  ;; Check whether k is present in ws. A key that cannot be held weakly gives false, not an error.
+  (def weak-set-has? ((ws JsWeakSet) (k JsKey)) -> (res/Result bool str)
+    (weak-map-has? (jsweakset-inner ws) k))
+
+  ;; Remove k from ws. A key that cannot be held weakly gives false and the same ws, not an error.
+  (def weak-set-delete ((ws JsWeakSet) (k JsKey)) -> (res/Result (pair bool JsWeakSet) str)
+    (match (weak-map-delete (jsweakset-inner ws) k)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r) (res/Ok (cons (car r) (make-jsweakset (cdr r)))))))
+
+  ;; Remove all handles from ws in O(1) while preserving its configured capacity.
+  (def weak-set-clear ((ws JsWeakSet)) -> JsWeakSet
+    (make-jsweakset (weak-map-clear (jsweakset-inner ws))))
+
+  ;; Return index of first dead live-slot against live-map, or -1 if all active handles survive.
+  (def- wm-first-dead-map ((ks (pvec i64)) (i i64) (n i64) (live (map i64 bool))) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((h (pvec-ref ks i)))
+        (if (and (fx>= h 0) (not (get live h))) i (wm-first-dead-map ks (fx+ i 1) n live)))))
+
+  ;; Rebuild dense WeakMap retaining only handles present in live-map in O(active) time.
+  (def- (wm-sweep-map-go v) ((ks (pvec i64)) (vs (pvec (res/Option v))) (i i64) (n i64) (live (map i64 bool))
+                             (idx (!map i64 i64)) (nks (pvec i64)) (nvs (pvec (res/Option v)))
+                             (pos i64) (cap i64)) -> (JsWeakMap v)
+    (if (fx>= i n)
+      (make-jsweakmap idx nks nvs pos 0 cap)
+      (let ((h (pvec-ref ks i)))
+        (if (or (fx< h 0) (not (get live h)))
+          (wm-sweep-map-go ks vs (fx+ i 1) n live idx nks nvs pos cap)
+          (wm-sweep-map-go ks vs (fx+ i 1) n live (put idx h pos)
+                           (pvec-push nks h) (pvec-push nvs (pvec-ref vs i))
+                           (fx+ pos 1) cap)))))
+
+  ;; Reclaim dead handles from wm against a liveness map in O(active) time. A handle is dead when it is missing
+  ;; from live or maps to nil. Zero dead entries returns wm untouched without rebuilding.
+  (def (weak-sweep-live v) ((wm (JsWeakMap v)) (live (map i64 bool))) -> (JsWeakMap v)
+    (let* ((ks (jsweakmap-keys wm))
+           (n (pvec-len ks)))
+      (if (fx< (wm-first-dead-map ks 0 n live) 0)
+        wm
+        (wm-sweep-map-go ks (jsweakmap-vals wm) 0 n live (map) (pvec-empty) (pvec-empty) 0
+                         (jsweakmap-max-entries wm)))))
+
+  ;; Reclaim dead handles from ws against a live-handle HAMT set in O(active) time.
+  (def weak-set-sweep-live ((ws JsWeakSet) (live (map i64 bool))) -> JsWeakSet
+    (make-jsweakset (weak-sweep-live (jsweakset-inner ws) live)))
+
+  ;; Helper building a SIMD16 SwissMapI64 live-handle set from ids[i..n).
+  (def- fill-live-swiss ((m sm/SwissMapI64) (ids (vec i64)) (i i64) (n i64)) -> sm/SwissMapI64
+    (if (fx>= i n)
+      m
+      (fill-live-swiss (sm/put! m (at ids i) 1) ids (fx+ i 1) n)))
+
+  ;; Build a reusable SIMD16 SwissMapI64 live-handle set once for multi-table GC sweeps.
+  ;; Raises above COLL-HARD-MAX-ENTRIES ids; a larger live set has to use weak-sweep-live.
+  (def weak-live-set-from-vec ((ids (vec i64))) -> sm/SwissMapI64
+    (let ((n (len ids)))
+      (if (fx> n (COLL-HARD-MAX-ENTRIES))
+        (error "ERR_LIMIT: live handle vector exceeds maximum capacity")
+        (fill-live-swiss (sm/with-capacity (if (fx< n 1) 1 n)) ids 0 n))))
+
+  ;; Return index of first dead live-slot against borrowed SwissMapI64, or -1 if all survive.
+  (def- wm-first-dead-swiss ((ks (pvec i64)) (i i64) (n i64) (live &sm/SwissMapI64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((h (pvec-ref ks i)))
+        (if (and (fx>= h 0) (not (sm/has? live h))) i (wm-first-dead-swiss ks (fx+ i 1) n live)))))
+
+  ;; Rebuild dense WeakMap retaining only handles present in borrowed SwissMapI64 in O(active) time.
+  (def- (wm-sweep-swiss-go v) ((ks (pvec i64)) (vs (pvec (res/Option v))) (i i64) (n i64) (live &sm/SwissMapI64)
+                               (idx (!map i64 i64)) (nks (pvec i64)) (nvs (pvec (res/Option v)))
+                               (pos i64) (cap i64)) -> (JsWeakMap v)
+    (if (fx>= i n)
+      (make-jsweakmap idx nks nvs pos 0 cap)
+      (let ((h (pvec-ref ks i)))
+        (if (or (fx< h 0) (not (sm/has? live h)))
+          (wm-sweep-swiss-go ks vs (fx+ i 1) n live idx nks nvs pos cap)
+          (wm-sweep-swiss-go ks vs (fx+ i 1) n live (put idx h pos)
+                             (pvec-push nks h) (pvec-push nvs (pvec-ref vs i))
+                             (fx+ pos 1) cap)))))
+
+  ;; Reclaim dead handles from wm against a borrowed SIMD16 SwissMapI64 live set in O(active) time.
+  (def (weak-map-sweep-swiss v) ((wm (JsWeakMap v)) (live &sm/SwissMapI64)) -> (JsWeakMap v)
+    (let* ((ks (jsweakmap-keys wm))
+           (n (pvec-len ks)))
+      (if (fx< (wm-first-dead-swiss ks 0 n live) 0)
+        wm
+        (wm-sweep-swiss-go ks (jsweakmap-vals wm) 0 n live (map) (pvec-empty) (pvec-empty) 0
+                           (jsweakmap-max-entries wm)))))
+
+  ;; Reclaim dead handles from ws against a borrowed SIMD16 SwissMapI64 live set in O(active) time.
+  (def weak-set-sweep-swiss ((ws JsWeakSet) (live &sm/SwissMapI64)) -> JsWeakSet
+    (make-jsweakset (weak-map-sweep-swiss (jsweakset-inner ws) live)))
+
+  ;; True when handle h is present in epochs with recorded epoch >= min-epoch.
+  (def- epoch-live? ((epochs (map i64 i64)) (min-epoch i64) (h i64)) -> bool
+    (let ((ep (get epochs h)))
+      (and (not (null ep)) (fx>= ep min-epoch))))
+
+  ;; Return index of first dead live-slot against GC epoch map, or -1 if all survive.
+  (def- wm-first-dead-epoch ((ks (pvec i64)) (i i64) (n i64) (epochs (map i64 i64)) (min-epoch i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((h (pvec-ref ks i)))
+        (if (and (fx>= h 0) (not (epoch-live? epochs min-epoch h)))
+          i
+          (wm-first-dead-epoch ks (fx+ i 1) n epochs min-epoch)))))
+
+  ;; Rebuild dense WeakMap retaining only handles with epoch >= min-epoch in O(active) time.
+  (def- (wm-sweep-epoch-go v) ((ks (pvec i64)) (vs (pvec (res/Option v))) (i i64) (n i64)
+                               (epochs (map i64 i64)) (min-epoch i64)
+                               (idx (!map i64 i64)) (nks (pvec i64)) (nvs (pvec (res/Option v)))
+                               (pos i64) (cap i64)) -> (JsWeakMap v)
+    (if (fx>= i n)
+      (make-jsweakmap idx nks nvs pos 0 cap)
+      (let ((h (pvec-ref ks i)))
+        (if (or (fx< h 0) (not (epoch-live? epochs min-epoch h)))
+          (wm-sweep-epoch-go ks vs (fx+ i 1) n epochs min-epoch idx nks nvs pos cap)
+          (wm-sweep-epoch-go ks vs (fx+ i 1) n epochs min-epoch (put idx h pos)
+                             (pvec-push nks h) (pvec-push nvs (pvec-ref vs i))
+                             (fx+ pos 1) cap)))))
+
+  ;; Reclaim handles from wm whose recorded GC epoch is absent or below min-epoch in O(active).
+  (def (weak-map-sweep-epoch v) ((wm (JsWeakMap v)) (epochs (map i64 i64)) (min-epoch i64)) -> (JsWeakMap v)
+    (let* ((ks (jsweakmap-keys wm))
+           (n (pvec-len ks)))
+      (if (fx< (wm-first-dead-epoch ks 0 n epochs min-epoch) 0)
+        wm
+        (wm-sweep-epoch-go ks (jsweakmap-vals wm) 0 n epochs min-epoch (map) (pvec-empty) (pvec-empty) 0
+                           (jsweakmap-max-entries wm)))))
+
+  ;; Reclaim handles from ws whose recorded GC epoch is absent or below min-epoch in O(active).
+  (def weak-set-sweep-epoch ((ws JsWeakSet) (epochs (map i64 i64)) (min-epoch i64)) -> JsWeakSet
+    (make-jsweakset (weak-map-sweep-epoch (jsweakset-inner ws) epochs min-epoch))))

@@ -1,0 +1,467 @@
+;;; Run: ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/js/test_js_collections.aln --run xa-cli-main
+;;; Tests for browser.js_collections: Symbol registry, SameValueZero keys, Map/Set
+;;; insertion order and tombstone compaction, WeakMap/WeakSet rejection and O(active) sweeps.
+
+(import result :as res)
+(import browser.js_collections :as jc)
+
+;; Raise immediately with msg when cond is false.
+(def- assert-true ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "FAIL: " msg))))
+
+;; Assert two i64 values are equal.
+(def- assert-i64 ((got i64) (want i64) (msg str)) -> i64
+  (if (fx= got want) 1 (error (cat "FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+;; Assert two strings are equal.
+(def- assert-str ((got str) (want str) (msg str)) -> i64
+  (if (equal got want) 1 (error (cat "FAIL: " msg " got=" got " want=" want))))
+
+;; Assert Result is Ok and return its payload.
+(def- (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "FAIL: unexpected Err in " msg ": " e)))))
+
+;; Assert Result is Err and its error message starts with prefix.
+(def- (assert-err-prefix a) ((r (res/Result a str)) (prefix str) (msg str)) -> i64
+  (match r
+    ((res/Ok _) (error (cat "FAIL: expected Err in " msg)))
+    ((res/Err e)
+     (if (and (fx>= (len e) (len prefix)) (equal (sub e 0 (len prefix)) prefix))
+       1
+       (error (cat "FAIL: " msg " err=" e " want-prefix=" prefix))))))
+
+;; Assert Option is None.
+(def- (assert-none a) ((o (res/Option a)) (msg str)) -> i64
+  (match o
+    ((res/None) 1)
+    ((res/Some _) (error (cat "FAIL: expected None in " msg)))))
+
+;; Assert Option str equals want.
+(def- assert-some-str ((o (res/Option str)) (want str) (msg str)) -> i64
+  (match o
+    ((res/None) (error (cat "FAIL: expected Some in " msg)))
+    ((res/Some v) (assert-str v want msg))))
+
+;; Assert Option i64 equals want.
+(def- assert-some-i64 ((o (res/Option i64)) (want i64) (msg str)) -> i64
+  (match o
+    ((res/None) (error (cat "FAIL: expected Some in " msg)))
+    ((res/Some v) (assert-i64 v want msg))))
+
+;; Format a list of JsKey values deterministically for insertion-order assertions.
+(def- keys-sig ((ks (list jc/JsKey)) (acc str)) -> str
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (s (match k
+                ((jc/KUndef) "U")
+                ((jc/KNull) "Z")
+                ((jc/KBool b) (if b "T" "F"))
+                ((jc/KNum x) (if (f64= x 0.0) (cat "N:" (str (f64->bits x))) (cat "N:" (str x))))
+                ((jc/KStr st) (cat "s:" st))
+                ((jc/KSym sy) (cat "S:" (str (jc/sym-id sy))))
+                ((jc/KObj h) (cat "o:" (str h))))))
+      (keys-sig (cdr ks) (if (fx= (len acc) 0) s (cat acc "," s))))))
+
+;; Build a string of exact byte length n filled with 'a'.
+(def- make-long-str ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (make-long-str (fx- n 1) (strbuf-push-byte! sb 97))))
+
+;; Test well-known symbols, local symbols, global Symbol.for/keyFor, and limits.
+(def- test-symbols () -> i64
+  (let* ((w0 (jc/SYM-ITERATOR))
+         (w1 (jc/SYM-TO-STRING-TAG))
+         (w2 (jc/SYM-HAS-INSTANCE))
+         (w3 (jc/SYM-TO-PRIMITIVE))
+         (w4 (jc/SYM-ASYNC-ITERATOR))
+         (reg0 (jc/sym-reg-new))
+         (c0 (assert-true (and (jc/sym-well-known? w0) (jc/sym-well-known? w4)) "well-known flags"))
+         (c1 (assert-true (and (not (jc/sym-eq? w0 w1)) (not (jc/sym-eq? w1 w2))
+                               (not (jc/sym-eq? w2 w3)) (not (jc/sym-eq? w3 w4))) "well-known distinct"))
+         (c2 (assert-none (jc/sym-key-for reg0 w0) "well-known absent from global registry"))
+         (p1 (unwrap-ok (jc/sym-new reg0 (res/Some "dup")) "sym-new 1"))
+         (s1 (car p1)) (reg1 (cdr p1))
+         (p2 (unwrap-ok (jc/sym-new reg1 (res/Some "dup")) "sym-new 2"))
+         (s2 (car p2)) (reg2 (cdr p2))
+         (p3 (unwrap-ok (jc/sym-new reg2 (res/None)) "sym-new none"))
+         (s3 (car p3)) (reg3 (cdr p3))
+         (c3 (assert-true (not (jc/sym-eq? s1 s2)) "fresh symbols with same desc differ"))
+         (c4 (assert-true (not (jc/sym-well-known? s1)) "user sym not well-known"))
+         (c5 (assert-str (jc/sym-to-str s1) "Symbol(dup)" "sym-to-str with desc"))
+         (c6 (assert-str (jc/sym-to-str s3) "Symbol()" "sym-to-str empty"))
+         (c7 (assert-none (jc/sym-key-for reg3 s1) "local sym not in keyFor"))
+         (p4 (unwrap-ok (jc/sym-for reg3 "dup") "sym-for dup 1"))
+         (g1 (car p4)) (reg4 (cdr p4))
+         (p5 (unwrap-ok (jc/sym-for reg4 "dup") "sym-for dup 2"))
+         (g2 (car p5)) (reg5 (cdr p5))
+         (p6 (unwrap-ok (jc/sym-for reg5 "") "sym-for empty"))
+         (g0 (car p6)) (reg6 (cdr p6))
+         (c8 (assert-true (jc/sym-eq? g1 g2) "sym-for idempotent"))
+         (c9 (assert-true (not (jc/sym-eq? g1 s1)) "sym-for distinct from sym-new"))
+         (c10 (assert-some-str (jc/sym-key-for reg6 g1) "dup" "sym-key-for dup"))
+         (c11 (assert-some-str (jc/sym-key-for reg6 g0) "" "sym-key-for empty"))
+         (c12 (assert-i64 (jc/sym-reg-count reg6) 5 "sym-reg-count"))
+         (c13 (assert-err-prefix (jc/sym-reg-with-cap 0) "RangeError:" "sym cap 0"))
+         (c14 (assert-err-prefix (jc/sym-reg-with-cap (fx+ (jc/COLL-HARD-MAX-ENTRIES) 1)) "RangeError:" "sym cap high"))
+         (capr0 (unwrap-ok (jc/sym-reg-with-cap 2) "sym cap 2"))
+         (capr1 (cdr (unwrap-ok (jc/sym-for capr0 "a") "cap a")))
+         (capr2 (cdr (unwrap-ok (jc/sym-new capr1 (res/Some "b")) "cap b")))
+         (c15 (assert-err-prefix (jc/sym-new capr2 (res/Some "c")) "ERR_LIMIT:" "sym cap full"))
+         (c16 (assert-err-prefix (jc/sym-for capr2 "c") "ERR_LIMIT:" "sym-for cap full"))
+         (big (make-long-str (fx+ (jc/SYM-MAX-DESC-BYTES) 1) (strbuf-new 65540)))
+         (c17 (assert-err-prefix (jc/sym-new reg6 (res/Some big)) "RangeError:" "sym desc too big"))
+         (c18 (assert-err-prefix (jc/sym-for reg6 big) "RangeError:" "sym-for key too big")))
+    (fx+ (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 c7)))
+         (fx+ (fx+ (fx+ c8 c9) (fx+ c10 c11)) (fx+ (fx+ c12 c13) (fx+ (fx+ c14 c15) (fx+ c16 (fx+ c17 c18))))))))
+
+;; Assert two keys encode identically iff SameValueZero matches.
+(def- assert-svz-pair ((a jc/JsKey) (b jc/JsKey) (want bool) (msg str)) -> i64
+  (let* ((eq0 (jc/same-value-zero? a b))
+         (ea (unwrap-ok (jc/js-key-encode a) (cat msg " enc-a")))
+         (eb (unwrap-ok (jc/js-key-encode b) (cat msg " enc-b")))
+         (eq1 (equal ea eb)))
+    (assert-true (and (equal eq0 want) (equal eq1 want)) msg)))
+
+;; Test SameValueZero equality, NaN/-0/+0 canonicalization, and cross-tag non-collision.
+(def- test-same-value-zero () -> i64
+  (let* ((nan1 (f64/ 0.0 0.0))
+         (nan2 (bits->f64 18444492273895866368))
+         (nan3 (bits->f64 9221120237041090561))
+         (neg0 (bits->f64 9223372036854775808))
+         (pos0 0.0)
+         (sub1 (bits->f64 1))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (sy (jc/SYM-ITERATOR))
+         (raw-sym-bytes (unwrap-ok (jc/js-key-encode (jc/KSym sy)) "enc sym"))
+         (c0 (assert-svz-pair (jc/KNum nan1) (jc/KNum nan2) t "NaN == -NaN"))
+         (c1 (assert-svz-pair (jc/KNum nan1) (jc/KNum nan3) t "NaN == payload NaN"))
+         (c2 (assert-svz-pair (jc/KNum neg0) (jc/KNum pos0) t "-0.0 == +0.0"))
+         (c3 (assert-svz-pair (jc/KNum sub1) (jc/KNum pos0) nil "subnormal != 0"))
+         (c4 (assert-svz-pair (jc/KNum pinf) (jc/KNum ninf) nil "+Inf != -Inf"))
+         (c5 (assert-svz-pair (jc/KNum 1.0) (jc/KNum 1.0000000000000002) nil "adjacent f64"))
+         (c6 (assert-svz-pair (jc/KNum -2.5) (jc/KNum -2.5) t "negative f64"))
+         (c7 (assert-svz-pair (jc/KNum 1.0) (jc/KStr "1") nil "num 1 != str 1"))
+         (c8 (assert-svz-pair (jc/KSym sy) (jc/KStr "Symbol.iterator") nil "sym != desc str"))
+         (c9 (assert-svz-pair (jc/KSym sy) (jc/KStr raw-sym-bytes) nil "sym != raw enc str"))
+         (c10 (assert-svz-pair (jc/KSym sy) (jc/KObj 1) nil "sym id 1 != obj 1"))
+         (c11 (assert-svz-pair (jc/KSym sy) (jc/KNum 1.0) nil "sym id 1 != num 1"))
+         (c12 (assert-svz-pair (jc/KUndef) (jc/KNull) nil "undef != null"))
+         (c13 (assert-svz-pair (jc/KBool t) (jc/KStr "T") nil "bool true != str T"))
+         (c14 (assert-svz-pair (jc/KNum pos0) (jc/KStr "n0") nil "0 != str n0"))
+         (c15 (assert-svz-pair (jc/KNum nan1) (jc/KStr "nN") nil "NaN != str nN"))
+         (m0 (jc/map-new))
+         (m1 (unwrap-ok (jc/map-set m0 (jc/KNum neg0) 10) "set -0"))
+         (m2 (unwrap-ok (jc/map-set m1 (jc/KNum nan1) 20) "set nan1"))
+         (m3 (unwrap-ok (jc/map-set m2 (jc/KNum nan3) 21) "overwrite nan3"))
+         (m4 (unwrap-ok (jc/map-set m3 (jc/KSym sy) 30) "set sym"))
+         (m5 (unwrap-ok (jc/map-set m4 (jc/KStr "1") 40) "set str 1"))
+         (m6 (unwrap-ok (jc/map-set m5 (jc/KStr "__proto__") 50) "set __proto__"))
+         (m7 (unwrap-ok (jc/map-set m6 (jc/KStr " __internal") 60) "set internal"))
+         (c16 (assert-i64 (jc/map-size m7) 6 "map size after SVZ dedup"))
+         (c17 (assert-some-i64 (jc/map-get m7 (jc/KNum pos0)) 10 "get +0 hits -0"))
+         (c18 (assert-some-i64 (jc/map-get m7 (jc/KNum nan2)) 21 "get -NaN hits nan3"))
+         (c19 (assert-some-i64 (jc/map-get m7 (jc/KSym sy)) 30 "get sym"))
+         (c20 (assert-some-i64 (jc/map-get m7 (jc/KStr "1")) 40 "get str 1"))
+         (c21 (assert-some-i64 (jc/map-get m7 (jc/KStr "__proto__")) 50 "get __proto__"))
+         (c22 (assert-str (keys-sig (jc/map-keys m7) "")
+                          "N:0,N:nan,S:1,s:1,s:__proto__,s: __internal" "-0 normalized to +0"))
+         (big (make-long-str (fx+ (jc/KEY-MAX-STR-BYTES) 1) (strbuf-new 65540)))
+         (c23 (assert-err-prefix (jc/js-key-encode (jc/KStr big)) "RangeError:" "oversized key")))
+    (fx+ (fx+ (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 c7)))
+              (fx+ (fx+ (fx+ c8 c9) (fx+ c10 c11)) (fx+ (fx+ c12 c13) (fx+ c14 c15))))
+         (fx+ (fx+ (fx+ c16 c17) (fx+ c18 c19)) (fx+ (fx+ c20 c21) (fx+ c22 c23))))))
+
+;; Run n insert+delete cycles at live=1 to verify amortized tombstone compaction bounds.
+(def- churn-map ((m (jc/JsMap i64)) (i i64) (n i64)) -> (jc/JsMap i64)
+  (if (fx>= i n)
+    m
+    (let* ((k (jc/KStr (cat "k" (str i))))
+           (m1 (unwrap-ok (jc/map-set m k i) "churn set"))
+           (d (jc/map-delete m1 k)))
+      (if (not (car d))
+        (error "FAIL: churn delete returned false")
+        (churn-map (cdr d) (fx+ i 1) n)))))
+
+;; Insert keys [i, n) into Map.
+(def- fill-map ((m (jc/JsMap i64)) (i i64) (n i64)) -> (jc/JsMap i64)
+  (if (fx>= i n) m (fill-map (unwrap-ok (jc/map-set m (jc/KNum (f64 i)) i) "fill-map") (fx+ i 1) n)))
+
+;; Delete even keys in [i, n) from Map.
+(def- del-evens-map ((m (jc/JsMap i64)) (i i64) (n i64)) -> (jc/JsMap i64)
+  (if (fx>= i n) m (del-evens-map (cdr (jc/map-delete m (jc/KNum (f64 i)))) (fx+ i 2) n)))
+
+;; Verify surviving keys equal odd integers [expect, n) step 2 in exact insertion order.
+(def- check-odd-keys ((ks (list jc/JsKey)) (expect i64) (n i64)) -> i64
+  (cond
+    ((fx>= expect n) (assert-true (null ks) "odd keys end"))
+    ((null ks) (error "FAIL: odd keys ended early"))
+    (t (if (jc/same-value-zero? (car ks) (jc/KNum (f64 expect)))
+         (check-odd-keys (cdr ks) (fx+ expect 2) n)
+         (error (cat "FAIL: odd key mismatch at " (str expect)))))))
+
+;; Test insertion order after update, delete+reinsert, nil values, compaction, Set, and caps.
+(def- test-map-set-order-compaction () -> i64
+  (let* ((m0 (unwrap-ok (jc/map-with-cap 3) "map cap 3"))
+         (m1 (unwrap-ok (jc/map-set m0 (jc/KStr "a") 1) "set a"))
+         (m2 (unwrap-ok (jc/map-set m1 (jc/KStr "b") 2) "set b"))
+         (m3 (unwrap-ok (jc/map-set m2 (jc/KStr "c") 3) "set c"))
+         (m3u (unwrap-ok (jc/map-set m3 (jc/KStr "b") 22) "update b at cap"))
+         (c0 (assert-err-prefix (jc/map-set m3u (jc/KStr "d") 4) "ERR_LIMIT:" "map cap exceeded"))
+         (c1 (assert-str (keys-sig (jc/map-keys m3u) "") "s:a,s:b,s:c" "update preserves order"))
+         (d-miss (jc/map-delete m3u (jc/KStr "nope")))
+         (c2 (assert-true (not (car d-miss)) "delete absent returns false"))
+         (d-b (jc/map-delete m3u (jc/KStr "b")))
+         (c3 (assert-true (car d-b) "delete b returns true"))
+         (m4 (unwrap-ok (jc/map-set (cdr d-b) (jc/KStr "b") 99) "reinsert b"))
+         (c4 (assert-str (keys-sig (jc/map-keys m4) "") "s:a,s:c,s:b" "reinsert appends at end"))
+         (c5 (assert-i64 (jc/map-size m4) 3 "size after reinsert"))
+         (mc (jc/map-clear m4))
+         (c6 (assert-true (and (fx= (jc/map-size mc) 0) (fx= (jc/map-slot-count mc) 0)
+                               (fx= (jc/map-dead-count mc) 0)) "clear resets counters"))
+         (mn0 (jc/map-new))
+         (mn1 (unwrap-ok (jc/map-set mn0 (jc/KStr "nilv") nil) "set nil val"))
+         (c7 (match (jc/map-get mn1 (jc/KStr "nilv"))
+               ((res/None) (error "FAIL: nil value treated as absent"))
+               ((res/Some v) (assert-true (null v) "Some nil preserved"))))
+         (c8 (assert-none (jc/map-get mn1 (jc/KStr "absent")) "absent key is None"))
+         (ch0 (unwrap-ok (jc/map-set (jc/map-new) (jc/KStr "keep") 777) "seed keep"))
+         (ch1 (churn-map ch0 0 200))
+         (c9 (assert-true (and (fx= (jc/map-size ch1) 1) (fx<= (jc/map-slot-count ch1) 17)
+                               (fx< (jc/map-dead-count ch1) (jc/COMPACT-MIN-DEAD))) "churn stays compacted"))
+         (c10 (assert-some-i64 (jc/map-get ch1 (jc/KStr "keep")) 777 "churn preserved keep"))
+         (bulk0 (fill-map (jc/map-new) 0 200))
+         (bulk1 (del-evens-map bulk0 0 200))
+         (c11 (assert-true (and (fx= (jc/map-size bulk1) 100) (fx= (jc/map-slot-count bulk1) 100)
+                                (fx= (jc/map-dead-count bulk1) 0)) "bulk compaction exact"))
+         (c12 (check-odd-keys (jc/map-keys bulk1) 1 200))
+         (c13 (assert-err-prefix (jc/map-with-cap 0) "RangeError:" "map cap 0"))
+         (c14 (assert-err-prefix (jc/map-with-cap (fx+ (jc/COLL-HARD-MAX-ENTRIES) 1)) "RangeError:" "map cap high"))
+         (s0 (unwrap-ok (jc/set-with-cap 2) "set cap 2"))
+         (s1 (unwrap-ok (jc/set-add s0 (jc/KNum (bits->f64 9223372036854775808))) "set add -0"))
+         (s2 (unwrap-ok (jc/set-add s1 (jc/KNum (f64/ 0.0 0.0))) "set add NaN"))
+         (s3 (unwrap-ok (jc/set-add s2 (jc/KNum 0.0)) "set add +0 at cap"))
+         (c15 (assert-true (and (fx= (jc/set-size s3) 2) (jc/set-has? s3 (jc/KNum 0.0))
+                                (jc/set-has? s3 (jc/KNum (f64/ 0.0 0.0)))) "set SVZ dedup"))
+         (c16 (assert-err-prefix (jc/set-add s3 (jc/KStr "x")) "ERR_LIMIT:" "set cap exceeded"))
+         (c17 (assert-str (keys-sig (jc/set-values s3) "") "N:0,N:nan" "set order and +0 norm"))
+         (sd (jc/set-delete s3 (jc/KNum 0.0)))
+         (c18 (assert-true (and (car sd) (fx= (jc/set-size (cdr sd)) 1)) "set delete"))
+         (sc (jc/set-clear (cdr sd)))
+         (c19 (assert-i64 (jc/set-size sc) 0 "set clear"))
+         (c20 (assert-true (and (not (car (jc/set-delete s3 (jc/KStr "missing"))))
+                                (jc/map-has? m4 (jc/KStr "a"))
+                                (not (jc/map-has? m4 (jc/KStr "nope")))
+                                (fx= (len (jc/map-values m4)) 3)
+                                (fx= (len (jc/map-entries m4)) 3)
+                                (equal (keys-sig (list (car (car (cdr (jc/map-entries m4))))) "") "s:c")
+                                (fx= (car (cdr (jc/map-values m4))) 3))
+                           "map/set accessors")))
+    (fx+ (fx+ (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 c7)))
+              (fx+ (fx+ (fx+ c8 c9) (fx+ c10 c11)) (fx+ (fx+ c12 c13) (fx+ c14 c15))))
+         (fx+ (fx+ (fx+ c16 c17) (fx+ c18 c19)) c20))))
+
+;; Populate WeakMap with handles [i, n).
+(def- fill-wm ((wm (jc/JsWeakMap i64)) (i i64) (n i64)) -> (jc/JsWeakMap i64)
+  (if (fx>= i n) wm (fill-wm (unwrap-ok (jc/weak-map-set wm (jc/KObj i) (fx* i 10)) "fill-wm") (fx+ i 1) n)))
+
+;; Populate WeakSet with handles [i, n).
+(def- fill-ws ((ws jc/JsWeakSet) (i i64) (n i64)) -> jc/JsWeakSet
+  (if (fx>= i n) ws (fill-ws (unwrap-ok (jc/weak-set-add ws (jc/KObj i)) "fill-ws") (fx+ i 1) n)))
+
+;; Build live HAMT set containing handles matching i mod step == 0 in [i, n).
+(def- build-live-map ((i i64) (n i64) (step i64) (acc (map i64 bool))) -> (map i64 bool)
+  (if (fx>= i n) acc (build-live-map (fx+ i step) n step (put acc i t))))
+
+;; Build live i64 vector containing handles matching i mod step == 0 in [0, n).
+(def- build-live-vec ((i i64) (n i64) (step i64) (acc (!vec i64))) -> (vec i64)
+  (let ((cnt (fx/ (fx+ n (fx- step 1)) step)))
+    (if (fx>= i cnt) acc (build-live-vec (fx+ i 1) n step (vec-set acc i (fx* i step))))))
+
+;; Build epoch map assigning epoch = 1 to evens and epoch = 5 to odds in [i, n).
+(def- build-epochs ((i i64) (n i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i n) acc (build-epochs (fx+ i 1) n (put acc i (if (fx= (fxmod i 2) 0) 1 5)))))
+
+;; Verify WeakMap and WeakSet reject primitives/symbols, enforce caps, and sweep in O(active).
+(def- test-weak-collections () -> i64
+  (let* ((wm0 (jc/weak-map-new))
+         (ws0 (jc/weak-set-new))
+         (c0 (assert-true (and (match (jc/weak-map-set wm0 (jc/KUndef) 1) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-map-set wm0 (jc/KBool t) 1) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-map-set wm0 (jc/KStr "x") 1) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-map-set wm0 (jc/KSym (jc/SYM-ITERATOR)) 1) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-map-set wm0 (jc/KObj -1) 1) ((res/Err _) t) (_ nil)))
+                          "weak-map-set rejects primitives, symbols, negative handles"))
+         (c1 (assert-true (and (match (jc/weak-set-add ws0 (jc/KUndef)) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-set-add ws0 (jc/KBool nil)) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-set-add ws0 (jc/KSym (jc/SYM-TO-PRIMITIVE))) ((res/Err _) t) (_ nil))
+                               (match (jc/weak-set-add ws0 (jc/KObj -5)) ((res/Err _) t) (_ nil)))
+                          "weak-set-add rejects primitives, symbols, negative handles"))
+         (wc0 (unwrap-ok (jc/weak-map-with-cap 2) "wm cap 2"))
+         (wc1 (unwrap-ok (jc/weak-map-set wc0 (jc/KObj 0) 100) "wm set 0"))
+         (wc2 (unwrap-ok (jc/weak-map-set wc1 (jc/KObj 1) 200) "wm set 1"))
+         (wc2u (unwrap-ok (jc/weak-map-set wc2 (jc/KObj 0) 101) "wm update 0 at cap"))
+         (c2 (assert-err-prefix (jc/weak-map-set wc2u (jc/KObj 2) 300) "ERR_LIMIT:" "wm cap full"))
+         (c3 (assert-some-i64 (unwrap-ok (jc/weak-map-get wc2u (jc/KObj 0)) "wm get 0") 101 "wm get 0"))
+         (wn0 (unwrap-ok (jc/weak-map-set (jc/weak-map-new) (jc/KObj 7) nil) "wm set nil"))
+         (c4 (match (unwrap-ok (jc/weak-map-get wn0 (jc/KObj 7)) "wm get nil")
+               ((res/None) (error "FAIL: weak-map nil val dropped"))
+               ((res/Some v) (assert-true (null v) "wm Some nil preserved"))))
+         (wm1 (fill-wm (jc/weak-map-new) 0 100))
+         (ws1 (fill-ws (jc/weak-set-new) 0 100))
+         (all-live (build-live-map 0 100 1 (map)))
+         (wm-noop (jc/weak-sweep-live wm1 all-live))
+         (c5 (assert-i64 (jc/weak-map-size wm-noop) 100 "sweep all live no-op"))
+         (evens (build-live-map 0 100 2 (map)))
+         (wm-ev (jc/weak-sweep-live wm1 evens))
+         (ws-ev (jc/weak-set-sweep-live ws1 evens))
+         (c6 (assert-true (and (fx= (jc/weak-map-size wm-ev) 50) (fx= (jc/weak-set-size ws-ev) 50)
+                               (unwrap-ok (jc/weak-map-has? wm-ev (jc/KObj 4)) "live 4")
+                               (not (unwrap-ok (jc/weak-map-has? wm-ev (jc/KObj 5)) "dead 5"))) "sweep evens"))
+         (tenth-cnt (fx/ (fx+ 100 9) 10))
+         (lvec (build-live-vec 0 100 10 (vec-make tenth-cnt 0)))
+         (sw (jc/weak-live-set-from-vec lvec))
+         (wm-sw (jc/weak-map-sweep-swiss wm1 sw))
+         (ws-sw (jc/weak-set-sweep-swiss ws1 sw))
+         (c7 (assert-true (and (fx= (jc/weak-map-size wm-sw) 10) (fx= (jc/weak-set-size ws-sw) 10)
+                               (unwrap-ok (jc/weak-set-has? ws-sw (jc/KObj 20)) "swiss live 20")
+                               (not (unwrap-ok (jc/weak-set-has? ws-sw (jc/KObj 21)) "swiss dead 21"))) "swiss sweep"))
+         (c8 (assert-some-i64 (unwrap-ok (jc/weak-map-get wm-sw (jc/KObj 30)) "swiss val 30") 300 "swiss val 30"))
+         (wm-empty (jc/weak-sweep-live wm1 (map)))
+         (c9 (assert-i64 (jc/weak-map-size wm-empty) 0 "sweep all dead"))
+         (eps (build-epochs 0 50 (map)))
+         (wm-ep (jc/weak-map-sweep-epoch wm1 eps 5))
+         (ws-ep (jc/weak-set-sweep-epoch ws1 eps 5))
+         (c10 (assert-true (and (fx= (jc/weak-map-size wm-ep) 25) (fx= (jc/weak-set-size ws-ep) 25)
+                                (unwrap-ok (jc/weak-map-has? wm-ep (jc/KObj 3)) "epoch live 3")
+                                (not (unwrap-ok (jc/weak-map-has? wm-ep (jc/KObj 2)) "epoch stale 2"))
+                                (not (unwrap-ok (jc/weak-map-has? wm-ep (jc/KObj 75)) "epoch absent 75"))) "epoch sweep"))
+         (c11 (assert-i64 (jc/weak-map-size (jc/weak-map-clear wm1)) 0 "wm clear"))
+         (c12 (assert-i64 (jc/weak-set-size (jc/weak-set-clear ws1)) 0 "ws clear"))
+         (c13 (assert-true (and (match (jc/weak-map-with-cap 0) ((res/Err _) t) (_ nil))
+                                (match (jc/weak-set-with-cap 0) ((res/Err _) t) (_ nil))
+                                (car (unwrap-ok (jc/weak-set-delete ws1 (jc/KObj 10)) "ws del 10"))
+                                (fx= (jc/weak-map-size (jc/weak-map-sweep-swiss wm1 (jc/weak-live-set-from-vec (vec)))) 0))
+                           "weak caps, delete, empty swiss sweep")))
+    (fx+ (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 c7)))
+         (fx+ (fx+ c8 c9) (fx+ c10 (fx+ c11 (fx+ c12 c13)))))))
+
+;; Keys that a WeakMap or WeakSet can never hold: every primitive kind, a symbol and a negative handle.
+(def- weak-ineligible-keys () -> (list jc/JsKey)
+  (list (jc/KUndef) (jc/KNull) (jc/KBool t) (jc/KNum 1.0) (jc/KStr "x") (jc/KSym (jc/SYM-ITERATOR)) (jc/KObj -1)))
+
+;; Check that get, has and delete report each key of ks as absent and leave the collection sizes alone.
+(def- weak-absent? ((wm (jc/JsWeakMap i64)) (ws jc/JsWeakSet) (ks (list jc/JsKey))) -> bool
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (md (unwrap-ok (jc/weak-map-delete wm k) "wm delete ineligible"))
+           (sd (unwrap-ok (jc/weak-set-delete ws k) "ws delete ineligible")))
+      (and (match (unwrap-ok (jc/weak-map-get wm k) "wm get ineligible") ((res/None) t) (_ nil))
+           (not (unwrap-ok (jc/weak-map-has? wm k) "wm has ineligible"))
+           (not (unwrap-ok (jc/weak-set-has? ws k) "ws has ineligible"))
+           (not (car md)) (fx= (jc/weak-map-size (cdr md)) (jc/weak-map-size wm))
+           (not (car sd)) (fx= (jc/weak-set-size (cdr sd)) (jc/weak-set-size ws))
+           (weak-absent? wm ws (cdr ks))))))
+
+;; Delete even handles in [i, n) from a WeakMap, failing unless each was present.
+(def- del-evens-wm ((wm (jc/JsWeakMap i64)) (i i64) (n i64)) -> (jc/JsWeakMap i64)
+  (if (fx>= i n)
+    wm
+    (let ((r (unwrap-ok (jc/weak-map-delete wm (jc/KObj i)) "wm delete even")))
+      (if (car r) (del-evens-wm (cdr r) (fx+ i 2) n) (error (cat "FAIL: wm delete missed " (str i)))))))
+
+;; Delete even handles in [i, n) from a WeakSet, failing unless each was present.
+(def- del-evens-ws ((ws jc/JsWeakSet) (i i64) (n i64)) -> jc/JsWeakSet
+  (if (fx>= i n)
+    ws
+    (let ((r (unwrap-ok (jc/weak-set-delete ws (jc/KObj i)) "ws delete even")))
+      (if (car r) (del-evens-ws (cdr r) (fx+ i 2) n) (error (cat "FAIL: ws delete missed " (str i)))))))
+
+;; Check that [i, n) holds exactly the odd handles, each with its own value.
+(def- weak-odds-only? ((wm (jc/JsWeakMap i64)) (ws jc/JsWeakSet) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((odd (fx= (fxmod i 2) 1)))
+      (and (equal (unwrap-ok (jc/weak-map-has? wm (jc/KObj i)) "wm odd has") odd)
+           (equal (unwrap-ok (jc/weak-set-has? ws (jc/KObj i)) "ws odd has") odd)
+           (match (unwrap-ok (jc/weak-map-get wm (jc/KObj i)) "wm odd get")
+             ((res/Some v) (and odd (fx= v (fx* i 10))))
+             ((res/None) (not odd)))
+           (weak-odds-only? wm ws (fx+ i 1) n)))))
+
+;; Test weak lookups of keys that cannot be held weakly, weak delete and compaction, and nil liveness entries.
+(def- test-weak-delete-and-absence () -> i64
+  (let* ((wm (fill-wm (jc/weak-map-new) 0 40))
+         (ws (fill-ws (jc/weak-set-new) 0 40))
+         (c0 (assert-true (weak-absent? wm ws (weak-ineligible-keys)) "ineligible weak keys are absent"))
+         (wd (del-evens-wm wm 0 40))
+         (sd (del-evens-ws ws 0 40))
+         (c1 (assert-true (and (fx= (jc/weak-map-size wd) 20) (fx= (jc/weak-set-size sd) 20)
+                               (weak-odds-only? wd sd 0 40)) "weak delete keeps odds across compaction"))
+         (c2 (assert-true (and (fx= (jc/weak-map-size wm) 40) (unwrap-ok (jc/weak-map-has? wm (jc/KObj 0)) "old wm 0")
+                               (unwrap-ok (jc/weak-set-has? ws (jc/KObj 0)) "old ws 0")) "weak delete leaves old value alone"))
+         (wr (unwrap-ok (jc/weak-map-set wd (jc/KObj 0) 7) "wm reinsert 0"))
+         (c3 (assert-some-i64 (unwrap-ok (jc/weak-map-get wr (jc/KObj 0)) "wm get reinserted") 7 "wm reinsert after compaction"))
+         (one (fill-wm (jc/weak-map-new) 3 4))
+         (gone (unwrap-ok (jc/weak-map-delete one (jc/KObj 3)) "wm delete last"))
+         (c4 (assert-true (and (car gone) (fx= (jc/weak-map-size (cdr gone)) 0)
+                               (not (unwrap-ok (jc/weak-map-has? (cdr gone) (jc/KObj 3)) "wm last gone"))) "wm delete last entry"))
+         (marks (put (put (put (map) 0 t) 1 nil) 2 t))
+         (few (fill-wm (jc/weak-map-new) 0 3))
+         (swept (jc/weak-sweep-live few marks))
+         (c5 (assert-true (and (fx= (jc/weak-map-size swept) 2)
+                               (not (unwrap-ok (jc/weak-map-has? swept (jc/KObj 1)) "nil mark"))) "nil liveness entry is dead"))
+         (full (unwrap-ok (jc/weak-set-add (unwrap-ok (jc/weak-set-with-cap 1) "ws cap 1") (jc/KObj 1)) "ws fill"))
+         (c6 (assert-err-prefix (jc/weak-set-add full (jc/KObj 2)) "ERR_LIMIT: WeakSet" "ws cap exceeded"))
+         (c7 (assert-err-prefix (jc/weak-set-add full (jc/KNull)) "TypeError: Invalid value used as weak set key" "ws key error text"))
+         (c8 (assert-true (and (match (jc/set-with-cap 0) ((res/Err e) (equal e "RangeError: invalid Set capacity")) (_ nil))
+                               (match (jc/weak-set-with-cap 0) ((res/Err e) (equal e "RangeError: invalid WeakSet capacity")) (_ nil)))
+                          "capacity errors name the collection")))
+    (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 (fx+ c7 c8))))))
+
+;; IEEE-754 bits of the first key of m, which must be a number.
+(def- first-num-key-bits ((m (jc/JsMap i64))) -> int
+  (match (car (jc/map-keys m)) ((jc/KNum x) (f64->bits x)) (_ (error "FAIL: first key is not a number"))))
+
+;; Test every key kind in a Map, deleting the last entry, and that an update keeps the key stored first.
+(def- test-map-key-kinds () -> i64
+  (let* ((m1 (unwrap-ok (jc/map-set (jc/map-new) (jc/KUndef) 1) "kind undef"))
+         (m2 (unwrap-ok (jc/map-set m1 (jc/KNull) 2) "kind null"))
+         (m3 (unwrap-ok (jc/map-set m2 (jc/KBool t) 3) "kind true"))
+         (m4 (unwrap-ok (jc/map-set m3 (jc/KBool nil) 4) "kind false"))
+         (m5 (unwrap-ok (jc/map-set m4 (jc/KObj 9) 5) "kind obj"))
+         (c0 (assert-str (keys-sig (jc/map-keys m5) "") "U,Z,T,F,o:9" "all key kinds stay distinct"))
+         (c1 (assert-some-i64 (jc/map-get m5 (jc/KBool nil)) 4 "get false key"))
+         (c2 (assert-some-i64 (jc/map-get m5 (jc/KObj 9)) 5 "get object key"))
+         (d1 (jc/map-delete m1 (jc/KUndef)))
+         (c3 (assert-true (and (car d1) (fx= (jc/map-size (cdr d1)) 0) (fx= (jc/map-slot-count (cdr d1)) 0)) "delete last map entry"))
+         (nan-a (bits->f64 9221120237041090561))
+         (nan-b (bits->f64 9221120237041090562))
+         (n1 (unwrap-ok (jc/map-set (jc/map-new) (jc/KNum nan-a) 1) "nan first"))
+         (n2 (unwrap-ok (jc/map-set n1 (jc/KNum nan-b) 2) "nan update"))
+         (c4 (assert-true (and (fx= (jc/map-size n2) 1) (= (first-num-key-bits n2) (first-num-key-bits n1))) "update keeps first key"))
+         (c5 (assert-some-i64 (jc/map-get n2 (jc/KNum nan-a)) 2 "update changes value"))
+         (reg (unwrap-ok (jc/sym-reg-with-cap 1) "sym cap 1"))
+         (g (unwrap-ok (jc/sym-for reg "k") "sym-for fills cap"))
+         (g2 (unwrap-ok (jc/sym-for (cdr g) "k") "sym-for hit at cap"))
+         (c6 (assert-true (jc/sym-eq? (car g) (car g2)) "sym-for hit at full capacity"))
+         (c7 (assert-err-prefix (jc/sym-for (cdr g) "other") "ERR_LIMIT:" "sym-for miss at full capacity")))
+    (fx+ (fx+ (fx+ c0 c1) (fx+ c2 c3)) (fx+ (fx+ c4 c5) (fx+ c6 c7)))))
+
+;; Execute all browser.js_collections test suites and report assertion count.
+(def main () -> i64 !io
+  (let* ((a (test-symbols))
+         (b (test-same-value-zero))
+         (c (test-map-set-order-compaction))
+         (d (test-weak-collections))
+         (e (test-weak-delete-and-absence))
+         (f (test-map-key-kinds))
+         (tot (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ e f))))
+    (print (cat "PASS browser.js_collections assertions=" (str tot)))
+    0))
+
+;; Entry point for a direct run of the built suite.
+(def xa-cli-main () -> i64 !io (main))
