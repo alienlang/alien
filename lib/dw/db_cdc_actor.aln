@@ -199,8 +199,22 @@
                         (htapdurablest-incarnation dst) (htapdurablest-manifest-ver dst) (htapdurablest-pending-txs dst) (htapdurablest-flush-every dst)
                         (htapdurablest-total-flushes dst) (htapdurablest-last-ingest-ns dst) (make-htaprefused tx why) (htapdurablest-row-keys dst)))
 
-  ;; Process one HtapPushTx command. While a transaction is refused, only that one is taken, or one that is already applied.
+  ;; What f gives, or when it raises, dst and the raised error. No message may end the actor: everybody who asks it would wait for ever.
+  (def- guarded ((dst HtapDurableSt) (f (fn () (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)))) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
+    (match (res/from-try (xa-try f))
+      ((res/Ok p) p)
+      ((res/Err m) (cons dst (HtapErrMsg (cat "htap durable actor: " m))))))
+
+  ;; Process one HtapPushTx command. A new transaction that raises is refused like any other that fails.
   (def- handle-push-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
+    (match (res/from-try (xa-try (lambda () -> (pair HtapDurableSt DwHtapReply) (push-if-due dst tx))))
+      ((res/Ok p) p)
+      ((res/Err m)
+       (cons (if (and (null (htapdurablest-refused dst)) (fx> (dwb/dwcdctx-tx-id tx) (dbdw/htapview-last-tx-id (htapdurablest-view dst)))) (with-refused dst tx m) dst)
+             (HtapErrMsg (cat "htap durable actor: " m))))))
+
+  ;; While a transaction is refused, take only that one, or one that is already applied.
+  (def- push-if-due ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
     (let ((r (htapdurablest-refused dst)))
       (if (or (null r) (same-tx-p tx (htaprefused-tx r)) (fx<= (dwb/dwcdctx-tx-id tx) (dbdw/htapview-last-tx-id (htapdurablest-view dst))))
         (push-tx dst tx)
@@ -215,10 +229,10 @@
     (if (null events) (make-rowkeys ok nil)
       (match (dwb/dwcdcevent-op (car events))
         ((dwb/CdcPutRow k r)
-         (let ((same (match (pvec-ref r c) ((s/DwValI64 x) (= x k)) (_ nil))))
+         (let ((same (and (fx< c (pvec-len r)) (match (pvec-ref r c) ((s/DwValI64 x) (= x k)) (_ nil)))))
            (if (and ok (not same) (not empty))
              (make-rowkeys ok (cat "the row with row key " (str k) " has the key value " (s/dw-val-to-str (pvec-ref r c)) ", while all rows so far have their row key there"))
-             (tx-row-keys (cdr events) c (and ok same) nil))))
+             (tx-row-keys (cdr events) c (and ok same) empty))))
         ((dwb/CdcDelRow k)
          (if ok (tx-row-keys (cdr events) c ok empty)
            (make-rowkeys ok (cat "delete of the row with row key " (str k) ", but the key column doesn't hold the row key in every row"))))
@@ -234,16 +248,18 @@
         ;; A number that is already applied can't be missing, and it must not replace the refused transaction that is.
         ((res/Err e) (cons (if (fx> (dwb/dwcdctx-tx-id tx) prev-tx) (with-refused dst tx (err-str e)) dst) (HtapErrMsg (err-str e))))
         ((res/Ok v1)
-         (let* ((new-tx (dbdw/htapview-last-tx-id v1)) (sc (c/dwtable-schema (dbdw/htapview-dw-table v1)))
-                (keys (tx-row-keys (dwb/dwcdctx-events tx) (pvec-ref (s/dwschema-pk-cols sc) 0) (htapdurablest-row-keys dst)
-                                   (and (fx= (c/dwtable-total-rows (dbdw/htapview-dw-table v1)) 0) (null (dbdw/htapview-pending-cdc-rows (htapdurablest-view dst)))))))
-           (cond
-             ;; Idempotent duplicate/already-applied tx: do NOT bump pending-txs or trigger spurious flush!
-             ((fx= new-tx prev-tx) (cons dst (HtapOkTx new-tx)))
-             ((not (null (rowkeys-why keys)))
-              (let ((why (cat "table " (s/dwschema-name sc) ": " (or (rowkeys-why keys) "") ", so the files can't follow")))
-                (cons (with-refused dst tx why) (HtapErrMsg why))))
-             (t (let* ((dt (fx- (sys-time-ns) t0))
+         ;; Idempotent duplicate/already-applied tx: do NOT bump pending-txs or trigger spurious flush! Nobody checked its rows.
+         (if (fx= (dbdw/htapview-last-tx-id v1) prev-tx) (cons dst (HtapOkTx prev-tx)) (take-tx dst tx v1 t0))))))
+
+  ;; Go on with v1, the view of dst after the new transaction tx, whose rows are checked.
+  (def- take-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx) (v1 dbdw/HtapView) (t0 i64)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
+    (let* ((new-tx (dbdw/htapview-last-tx-id v1)) (sc (c/dwtable-schema (dbdw/htapview-dw-table v1)))
+           (keys (tx-row-keys (dwb/dwcdctx-events tx) (pvec-ref (s/dwschema-pk-cols sc) 0) (htapdurablest-row-keys dst)
+                              (and (fx= (c/dwtable-total-rows (dbdw/htapview-dw-table v1)) 0) (null (dbdw/htapview-pending-cdc-rows (htapdurablest-view dst)))))))
+      (if (not (null (rowkeys-why keys)))
+        (let ((why (cat "table " (s/dwschema-name sc) ": " (or (rowkeys-why keys) "") ", so the files can't follow")))
+          (cons (with-refused dst tx why) (HtapErrMsg why)))
+        (let* ((dt (fx- (sys-time-ns) t0))
                     (pt (fx+ (htapdurablest-pending-txs dst) 1))
                     (dst1 (make-htapdurablest
                             (htapdurablest-warehouse-dir dst)
@@ -264,16 +280,20 @@
                     (cons (with-refused dst tx msg) (HtapErrMsg msg)))
                    ((res/Ok dst2)
                     (cons dst2 (HtapOkTx (dbdw/htapview-last-tx-id (htapdurablest-view dst2))))))
-                 (cons dst1 (HtapOkTx new-tx)))))))))))
+                 (cons dst1 (HtapOkTx new-tx)))))))
 
   ;; Process one HtapFlushNow command, returning updated actor state and manifest version reply.
   (def- handle-flush-now ((dst HtapDurableSt)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
-    (match (if (null (htapdurablest-refused dst)) (flush-durable-m2 dst) (res/Err (or (refusal dst) "")))
-      ((res/Err msg) (cons dst (HtapErrMsg msg)))
-      ((res/Ok dst2) (cons dst2 (HtapOkVer (htapdurablest-manifest-ver dst2))))))
+    (guarded dst
+      (lambda () -> (pair HtapDurableSt DwHtapReply)
+        (match (if (null (htapdurablest-refused dst)) (flush-durable-m2 dst) (res/Err (or (refusal dst) "")))
+          ((res/Err msg) (cons dst (HtapErrMsg msg)))
+          ((res/Ok dst2) (cons dst2 (HtapOkVer (htapdurablest-manifest-ver dst2))))))))
 
   ;; Execute one merge-on-read GROUP BY SUM query against the live HtapView.
-  (def- handle-query-agg ((dst HtapDurableSt) (gcol i64) (vcol i64)) -> DwHtapReply
+  (def- handle-query-agg ((dst HtapDurableSt) (gcol i64) (vcol i64)) -> DwHtapReply (!fs !fs-ro !io !try)
+    (cdr (guarded dst (lambda () -> (pair HtapDurableSt DwHtapReply) (cons dst (query-agg dst gcol vcol))))))
+  (def- query-agg ((dst HtapDurableSt) (gcol i64) (vcol i64)) -> DwHtapReply
     (let ((no (refusal dst)))
       (if (not (null no)) (HtapErrMsg no)
         (match (dbdw/htap-query-sum-by-group (htapdurablest-view dst) gcol vcol)
@@ -281,7 +301,9 @@
           ((res/Ok rows) (HtapOkAgg rows))))))
 
   ;; Execute one merge-on-read filtered COUNT query against the live HtapView.
-  (def- handle-query-count ((dst HtapDurableSt) (fcol i64) (lo i64) (hi i64)) -> DwHtapReply
+  (def- handle-query-count ((dst HtapDurableSt) (fcol i64) (lo i64) (hi i64)) -> DwHtapReply (!fs !fs-ro !io !try)
+    (cdr (guarded dst (lambda () -> (pair HtapDurableSt DwHtapReply) (cons dst (query-count dst fcol lo hi))))))
+  (def- query-count ((dst HtapDurableSt) (fcol i64) (lo i64) (hi i64)) -> DwHtapReply
     (let ((no (refusal dst)))
       (if (not (null no)) (HtapErrMsg no)
         (match (dbdw/htap-query-count-where (htapdurablest-view dst) fcol lo hi)

@@ -312,12 +312,68 @@
     (chk "a snapshot with a column segment writes the key column, not the row keys" (and (equal (all w) (all plain)) (equal (all w) (rv/dw-table->rows (br/htapview-dw-table (ok-view (br/htap-open-grid x 1))))) (fx= (row-id (car (all w))) 99999)))))
 (def- row-id ((r (pvec sc/DwVal))) -> i64 (match (pvec-ref r 1) ((sc/DwValI64 k) k) (_ 0)))
 
+;; The table was flushed and starts again from a snapshot with a column segment on each column. One more row, and a changed one, still reach the files.
+(def- segment-append ((w str) (every i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/" (str every))) (_m (sys-mkdir d)) (x (base 2050)) (y (next-db x (list (cons (key 2051) 3)))) (seg (ok-snap (st/db-ensure-col-segment (ok-snap (st/db-ensure-col-segment y 1 1)) 1 0))) (cs (list (list (cons (key 2052) 4)) (list (cons (key 1) 5)) (list (cons (key 2053) 6)))) (z (next-db (next-db (next-db y (list (cons (key 2052) 4))) (list (cons (key 1) 5))) (list (cons (key 2053) 6))))
+         (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 0))) (p (push-all a x (list (list (cons (key 2051) 3))) "")) (f (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a)) (v (version d))
+         (b (th/ok-or-err (cdc/dw-htap-durable-start d "t" seg 1 7 1 every))) (v2 (version d)) (q (push-all b seg cs "")) (g (cdc/dw-htap-durable-flush b)) (_s2 (cdc/dw-htap-durable-stop b)))
+    (chk (cat "a start from a snapshot with column segments, and three commits with flush-every " (str every)) (and (equal (cdr p) "") (res/ok-p f) (fx= v v2) (equal (cdr q) "") (res/ok-p g) (equal (on-disk d) (on-disk-of d z))))))
+(def- segment-appends ((w str)) -> bool (!io !fs !fs-ro !try !actors) (all-ok (list (segment-append w 0) (segment-append w 1) (segment-append w 3))))
+
 ;; Two actors write the same number. With other rows the second one gets a conflict; with the same rows its work is done already.
 (def- two-writers ((w str)) -> bool (!io !fs !fs-ro !try !actors)
   (let* ((x (base 100)) (go (lambda ((d str)) -> (pid cdc/DwHtapCmd) (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 0)))) (one (tx-of 11 (list (cons 900001 3)))) (two (tx-of 11 (list (cons 900001 4))))
          (e (cat w "/e")) (_e (sys-mkdir e)) (a (go w)) (b (go w)) (_p (cdc/dw-htap-durable-push-tx a one)) (_q (cdc/dw-htap-durable-push-tx b two)) (fb (cdc/dw-htap-durable-flush b)) (fa (cdc/dw-htap-durable-flush a)) (_sa (cdc/dw-htap-durable-stop a)) (_sb (cdc/dw-htap-durable-stop b))
          (c (go e)) (d (go e)) (_r (cdc/dw-htap-durable-push-tx c one)) (_t (cdc/dw-htap-durable-push-tx d one)) (fd (cdc/dw-htap-durable-flush d)) (fc (cdc/dw-htap-durable-flush c)) (_sc (cdc/dw-htap-durable-stop c)) (_sd (cdc/dw-htap-durable-stop d)))
     (chk "two actors with the same number: other rows are a conflict, the same rows are not" (and (res/ok-p fb) (refuses-p fa (list "conflict")) (equal (on-disk w) (on-disk-of w (next-db x (list (cons 900001 4))))) (res/ok-p fd) (match fc ((res/Ok 2) t) (_ nil))))))
+
+;; == Any event == Rows without columns, with too few and with too many, in transactions that are new, applied already, or sent again after a refusal.
+;; The actor always answers, names what it refuses, and goes on.
+(def- cut-row ((n i64)) -> (pvec sc/DwVal) (cut-loop (dbt/dbrow-vals (row (key 7) 9)) n 0 (pvec-empty)))
+(def- cut-loop ((vs (vec dbt/DbVal)) (n i64) (i i64) (acc (pvec sc/DwVal))) -> (pvec sc/DwVal)
+  (if (fx>= i n) acc (cut-loop vs n (fx+ i 1) (pvec-push acc (if (fx>= i (len vs)) (sc/DwValI64 1) (match (at vs i) ((dbt/DbInt x) (sc/DwValI64 x)) ((dbt/DbReal x) (sc/DwValF64 x)) ((dbt/DbText x) (sc/DwValStr x)) ((dbt/DbBool x) (sc/DwValBool x)) ((dbt/DbBytes x) (sc/DwValBytes x)) (_ (sc/DwValNull))))))))
+(def- bad-tx ((prev i64) (op dwb/DwCdcOp)) -> dwb/DwCdcTx (dwb/make-dwcdctx prev (fx+ prev 1) (list (dwb/make-dwcdcevent (fx+ prev 1) 1 op))))
+(def- timed-out-p ((r (res/Result i64 str))) -> bool (refuses-p r (list "request timeout")))
+(def- bad-row ((w str) (n i64) (keyed bool)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/" (str n) (if keyed "k" "p"))) (_m (sys-mkdir d)) (x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 1))) (r (cut-row n)) (op (if keyed (dwb/CdcPutRow (key 7) r) (dwb/CdcPut r))) (one (tx-of 11 (list (cons 900001 3)))) (push (lambda ((t1 dwb/DwCdcTx)) -> (res/Result i64 str) (cdc/dw-htap-durable-push-tx-timeout a t1 5000)))
+         (ok1 (push one)) (old (push (bad-tx 11 op))) (old0 (push (bad-tx 10 op))) (_b (block d)) (two (tx-of 12 (list (cons 900002 4)))) (r1 (push two)) (old2 (push (bad-tx 11 op))) (other (push (bad-tx 12 op))) (_u (unblock d)) (good (push two))
+         (new (push (bad-tx 13 op))) (again (push (bad-tx 13 op))) (st1 (cdc/dw-htap-durable-stats a)) (_s (cdc/dw-htap-durable-stop a)))
+    (chk (cat "a row of " (str n) " columns" (if keyed " with a row key" "") ": always an answer, and refused by name when it is new")
+         (and (res/ok-p ok1) (match old ((res/Ok 12) t) (_ nil)) (match old0 ((res/Ok 12) t) (_ nil)) (refuses-p r1 (list "lock")) (match old2 ((res/Ok 12) t) (_ nil)) (refuses-p other (list "transaction 13 was refused")) (res/ok-p good)
+              (refuses-p new (list "column count")) (refuses-p again (list "column count")) (refuses-p st1 (list "transaction 14 was refused"))))))
+
+;; Random events of any shape. Whatever comes, no call may wait in vain, and a new start from the database finds a sound table.
+(def- wild-val ((s i64)) -> sc/DwVal
+  (let ((k (fxmod (fx/ s 8) 9)) (v (fx- (fxmod (fx/ s 64) 400) 100)))
+    (cond ((fx= k 0) (sc/DwValNull)) ((fx= k 1) (sc/DwValStr (str v))) ((fx= k 2) (sc/DwValF64 (f64 v))) ((fx= k 3) (sc/DwValBool (fx> v 0))) ((fx= k 4) (sc/DwValBytes "x")) ((fx= k 5) (sc/DwValI32 v)) ((fx= k 6) (sc/DwValDec64 v 2)) (t (sc/DwValI64 v)))))
+(def- wild-row ((s i64) (n i64) (good bool) (acc (pvec sc/DwVal))) -> (pvec sc/DwVal)
+  (cond (good (cut-loop (dbt/dbrow-vals (row (fxmod (fx/ s 16) 300) (fx+ 1 (fxmod (fx/ s 32) 50)))) 7 0 (pvec-empty))) ((fx<= n 0) acc) (t (wild-row (rnd s) (fx- n 1) nil (pvec-push acc (wild-val s))))))
+(def- wild-op ((s i64)) -> dwb/DwCdcOp
+  (let* ((k (fxmod (fx/ s 8) 6)) (r (wild-row (rnd s) (fxmod (fx/ s 64) 10) (fx< (fxmod (fx/ s 512) 3) 1) (pvec-empty))) (i (fx- (fxmod (fx/ s 128) 300) 50)))
+    (cond ((fx= k 0) (dwb/CdcDelRow i)) ((fx= k 1) (dwb/CdcDel (sub "\u0001\u0000abcdefghijkl" 0 (fxmod (fx/ s 64) 13)))) ((fx= k 2) (dwb/CdcPut r)) (t (dwb/CdcPutRow i r)))))
+(def- wild-events ((s i64) (tx i64) (n i64) (sq i64)) -> (list dwb/DwCdcEvent)
+  (if (fx<= n 0) nil (cons (dwb/make-dwcdcevent (if (fx= (fxmod (fx/ s 8) 40) 0) (fx- tx 1) tx) (if (fx= (fxmod (fx/ s 16) 40) 0) 0 sq) (wild-op (rnd s))) (wild-events (rnd (fx+ s 3)) tx (fx- n 1) (fx+ sq 1)))))
+;; Send k messages, or stop at the first one without an answer and return how many got none. last is the number that the actor says it has.
+(def- wild-loop ((a (pid cdc/DwHtapCmd)) (s i64) (k i64) (last i64) (lost i64)) -> i64 (!io !fs-ro !actors)
+  (if (or (fx<= k 0) (fx> lost 0)) lost
+    (let* ((tx (fx+ last (fx- (fxmod (fx/ s 8) 5) 2))) (r (cdc/dw-htap-durable-push-tx-timeout a (dwb/make-dwcdctx (fx- tx (fxmod (fx/ s 64) 2)) tx (wild-events s tx (fxmod (fx/ s 32) 4) 1)) 5000)) (c (fxmod (fx/ s 256) 9)))
+      (wild-loop a (rnd (fx+ s 11)) (fx- k 1) (match r ((res/Ok n) n) (_ last))
+                 (fx+ lost (fx+ (if (timed-out-p r) 1 0) (if (or (timed-out-p (cdc/dw-htap-durable-flush-timeout a 5000)) (timed-out-p (cdc/dw-htap-durable-query-count-timeout a (fx- c 1) 0 10 5000)) (refuses-p (cdc/dw-htap-durable-query-agg-timeout a c (fx- 7 c) 5000) (list "request timeout"))) 1 0)))))))
+(def- wild ((w str) (ty sym) (s i64) (n i64)) -> i64 (!io !fs !fs-ro !try !actors)
+  (if (fx<= n 0) 0
+    (let* ((d (cat w "/" (str ty) (str n))) (_m (sys-mkdir d)) (x (if (eq ty 'i64) (base (fxmod n 3)) (key-base ty 50))) (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 (fxmod n 3)))) (lost (wild-loop a (rnd s) 25 11 0)) (_s (cdc/dw-htap-durable-stop a)))
+      (if (or (fx> lost 0) (not (res/ok-p (ds/dw-verify-table! (cat d "/t"))))) 1 (wild w ty (rnd (fx+ s n)) (fx- n 1))))))
+(def- any-event ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (all-ok (list (bad-row w 0 t) (bad-row w 0 nil) (bad-row w 1 t) (bad-row w 6 t) (bad-row w 6 nil) (bad-row w 8 t) (chk "600 random messages, each with an answer" (fx= 0 (fx+ (wild w 'i64 5 12) (wild w 'text 6 12)))))))
+
+;; The first transaction into an empty table decides what it is: with a single row key that is not the key value, deletes are refused from then on.
+(def- first-tx ((w str) (name str) (rows (list (pair i64 i64))) (safe bool)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/" name)) (_m (sys-mkdir d)) (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" (base 0) 1 7 1 0))) (r (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 11 12 1 (first-puts rows)))) (del (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 12 13 1 (list (st/TxnDel 1 1))))) (_s (cdc/dw-htap-durable-stop a)))
+    (chk (cat "an empty table, " name) (and (res/ok-p r) (equal (res/ok-p del) safe)))))
+(def- first-puts ((rows (list (pair i64 i64)))) -> (list st/TxnOp)
+  (if (null rows) nil (cons (st/TxnPut 1 (car (car rows)) (dbt/make-dbrow (car (car rows)) (dbt/dbrow-vals (row (cdr (car rows)) 3)))) (first-puts (cdr rows)))))
+(def- first-txs ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (all-ok (list (first-tx w "equal keys" (list (cons 1 1) (cons 2 2)) t) (first-tx w "equal then other" (list (cons 1 1) (cons 2 502)) nil) (first-tx w "other then equal" (list (cons 2 502) (cons 1 1)) nil))))
 
 ;; A flush that fails with its changes in memory: nothing is lost, and the next one writes them.
 (def- failed-flush ((w str)) -> bool (!io !fs !fs-ro !try !actors)
@@ -363,5 +419,5 @@
          (e (all-ok (list (random 1 60 40) (random 2 2060 20) (random 3 6200 12) (random 4 65600 3))))
          (g (in-dir "durable" (lambda ((w str)) -> bool
               (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1))))))
-         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "old nonsense" old-nonsense) (in-dir "text actor" text-actor) (in-dir "deletes" lost-deletes) (in-dir "odd insert" odd-insert) (in-dir "unfit keys" unfit-keys) (in-dir "segment keys" segment-keys) (in-dir "two writers" two-writers) (in-dir "NaN" (lambda ((w str)) -> bool (progn (sys-mkdir (cat w "/z")) (nan-retry w)))) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
+         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "old nonsense" old-nonsense) (in-dir "text actor" text-actor) (in-dir "any event" any-event) (in-dir "first transaction" first-txs) (in-dir "deletes" lost-deletes) (in-dir "odd insert" odd-insert) (in-dir "unfit keys" unfit-keys) (in-dir "segment keys" segment-keys) (in-dir "segment append" segment-appends) (in-dir "two writers" two-writers) (in-dir "NaN" (lambda ((w str)) -> bool (progn (sys-mkdir (cat w "/z")) (nan-retry w)))) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
     (if (and a b d e g h) (progn (print "DW_HTAP_FLUSH_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_FLUSH FAILED") 1))))
