@@ -1,6 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; W7B regression: v.cmpgt (x86-64 SSE2 pcmpgtb + AArch64), RIP-relative .data v.bcast, and rt_fatal_str nogc.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
@@ -163,28 +164,29 @@
   (export-c \"w7b_call_checked\" w7b-call-checked ((x i64)) -> i64)
   (export-c \"w7b_find_js\" w7b-find-js ((a i64) (b i64)) -> i64)")
 
-;; Build the C host driving `w7b_call_checked` (normal + trap recovery + post-trap call) and `w7b_find_js`.
+;; Build the C host driving `w7b_call_checked` (normal + trap recovery + post-trap call), `w7b_find_js` and shutdown.
 (def- w7b-c-host () -> str
   "#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 extern int32_t alien_lib_init(void);
+extern int32_t alien_lib_thread_detach(void);
 extern int32_t alien_lib_shutdown(void);
 extern const char *alien_last_error(void);
 extern int64_t w7b_call_checked(int64_t x);
 extern int64_t w7b_find_js(int64_t a, int64_t b);
+#define W7B_CHECK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)
 int main(void) {
-  if (alien_lib_init() != 0) { fprintf(stderr, \"init failed\\n\"); return 1; }
-  if (w7b_call_checked(40) != 42) { fprintf(stderr, \"fast path failed\\n\"); return 2; }
+  W7B_CHECK(alien_lib_init() == 0);
+  W7B_CHECK(w7b_call_checked(40) == 42);
   (void)w7b_call_checked(-5);
   const char *err = alien_last_error();
-  if (!err || !strstr(err, \"negative\")) {
-    fprintf(stderr, \"expected negative error, got: %s\\n\", err ? err : \"(null)\");
-    return 3;
-  }
-  if (w7b_call_checked(98) != 100) { fprintf(stderr, \"post-trap call failed\\n\"); return 4; }
-  if (w7b_find_js(0, 21) != 16) { fprintf(stderr, \"find_js failed\\n\"); return 5; }
-  (void)alien_lib_shutdown();
+  W7B_CHECK(err != NULL);
+  W7B_CHECK(strstr(err, \"negative\") != NULL);
+  W7B_CHECK(w7b_call_checked(98) == 100);
+  W7B_CHECK(w7b_find_js(0, 21) == 16);
+  W7B_CHECK(alien_lib_thread_detach() == 0);
+  W7B_CHECK(alien_lib_shutdown() == 0);
   printf(\"W7B_C_OK\\n\");
   return 0;
 }")
@@ -233,7 +235,7 @@ int main(void) {
     t))
 
 ;; Verify `rt_fatal_str` nogc frame elision via AIR-L fixture disassembly and live C ABI trap recovery.
-(def- w7b-check-nogc ((dir str) (od (? str)) (cc (? str)) (lib-obj str)) -> bool (!io !fs !exec)
+(def- w7b-check-nogc ((dir str) (od (? str)) (cc (list str)) (lib-obj str)) -> bool (!io !fs !exec)
   (let ((air (cat dir "/nogc.air"))
         (obj (cat dir "/nogc.o")))
     (write-file air (w7b-nogc-air))
@@ -249,12 +251,12 @@ int main(void) {
         (if (or (counted-push-p l2) (root-init-p l2))
           (error (cat "caller_nogc unexpectedly counted:\n" d2)))
         (print "[PASS] disasm-rt_fatal_str-nogc-noncounted")))
-    (if (null cc)
+    (if (not (pairp cc))
       (print "[SKIP] nogc-c-trap: cc not found")
       (let ((c-src (cat dir "/host.c"))
             (exe (cat dir "/host")))
         (write-file c-src (w7b-c-host))
-        (w7b-run (list cc "-std=c11" "-O2" "-o" exe c-src lib-obj "-lm" "-pthread"))
+        (w7b-run (append cc (list "-std=c11" "-O2" "-o" exe c-src lib-obj "-lm" "-pthread")))
         (if (equal (s/trim (w7b-run (list exe))) "W7B_C_OK")
           (print "[PASS] live-c-export-c-trap-recovery")
           (error "unexpected C host output"))))
@@ -287,20 +289,20 @@ int main(void) {
     t))
 
 ;; Entry point: run all W7B v.cmpgt, .data v.bcast disassembly, JSON parity, and rt_fatal_str nogc checks.
-(def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((dir (sh/mktemp-dir "w7b_"))
-         (od (sh/which "objdump"))
-         (cc (sh/which "cc"))
-         (qemu (sh/find-qemu-aarch64))
-         (lib-aln (cat dir "/lib.aln"))
-         (lib-obj (cat dir "/lib.o")))
-    (w7b-check-vgt dir qemu)
-    (write-file lib-aln (w7b-lib-src))
-    (w7b-run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--out-obj" lib-obj "--file" lib-aln))
-    (if (null od)
-      (print "[SKIP] simd-disasm: objdump not found")
-      (w7b-check-simd-disasm od lib-obj))
-    (w7b-check-nogc dir od cc lib-obj)
-    (w7b-check-json-parity dir qemu)
-    (sh/rm-rf dir)
-    0))
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "w7b_"
+    (lambda ((dir str)) -> i64
+      (let* ((od (sh/which "objdump"))
+             (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
+             (qemu (sh/find-qemu-aarch64))
+             (lib-aln (cat dir "/lib.aln"))
+             (lib-obj (cat dir "/lib.o")))
+        (w7b-check-vgt dir qemu)
+        (write-file lib-aln (w7b-lib-src))
+        (w7b-run (list "build/alien" "--target" "x86-64-linux" "-O2" "--lib" "--out-obj" lib-obj "--file" lib-aln))
+        (if (null od)
+          (print "[SKIP] simd-disasm: objdump not found")
+          (w7b-check-simd-disasm od lib-obj))
+        (w7b-check-nogc dir od cc lib-obj)
+        (w7b-check-json-parity dir qemu)
+        0))))

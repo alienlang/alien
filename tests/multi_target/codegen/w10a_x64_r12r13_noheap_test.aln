@@ -11,6 +11,7 @@
 ;;;   7) a scanner which leaves r12/r13 untouched on some paths returns with both intact (-O1, -O2, -Os, AArch64), and
 ;;;      alien-ir-verify accepts it and lib/os/display_mods/display_commit.aln (every return restores the callee-saved registers).
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import runner_fixtures :only (count-substr-from))
 
@@ -261,31 +262,42 @@
                                                             "    (if ok 0 1)))\n")))))))))))))))))))))))))))))
 
 ;; C harness exercising a 0x5A5A5A23 trap return address and forged rt_err_arity_clo / rt_err_vsz / rt_err_expects inputs.
+;; Forged pointers are volatile stack locals so the traps are exercised with stack addresses.
 (def- w10a-sec-c () -> str
-  (cat "#include <stdint.h>\n#include <string.h>\n#include <sys/mman.h>\n"
-    (cat "extern void rt_div_zero(void);\nextern void rt_err_arity_clo(int64_t clo, int64_t got);\n"
-      (cat "extern void rt_err_vsz(int64_t mx);\nextern void rt_err_expects(int64_t pfx, int64_t w);\n"
-        (cat "int64_t c_trap_probe(int64_t mode) {\n"
-          (cat "  if (mode == 1) {\n"
-            (cat "    void *pg = mmap((void *)0x5A5A5000ULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|0x100000, -1, 0);\n"
-              (cat "    if (pg == MAP_FAILED) rt_div_zero();\n"
-                (cat "    uint8_t *p = (uint8_t *)0x5A5A5A10ULL; int i = 0;\n"
-                  (cat "    p[i++]=0x55; p[i++]=0x48; p[i++]=0x89; p[i++]=0xe5;\n"
-                    (cat "    p[i++]=0x49; p[i++]=0xbb; uint64_t t=(uint64_t)(uintptr_t)&rt_div_zero; memcpy(p+i,&t,8); i+=8;\n"
-                      (cat "    p[i++]=0x90; p[i++]=0x90; p[i++]=0x41; p[i++]=0xff; p[i++]=0xd3; p[i++]=0x0f; p[i++]=0x0b;\n"
-                        (cat "    mprotect(pg, 4096, PROT_READ|PROT_EXEC);\n"
-                          (cat "    return ((int64_t (*)(void))0x5A5A5A10ULL)();\n  }\n"
-                            (cat "  if (mode == 2) { volatile int64_t s = 0x00123456789ABCDEULL; rt_err_arity_clo(((int64_t)&s) - 12, 0); }\n"
-                              (cat "  if (mode == 3) { volatile int64_t b[4] = {0, 0, 0x000ABCDEF0123456ULL, 0}; rt_err_arity_clo(((int64_t)&b[0]) | 4, (int64_t)&b[0]); }\n"
-                                (cat "  if (mode == 4) { volatile int64_t v = 0; rt_err_vsz((int64_t)&v); }\n"
-                                  (cat "  if (mode == 5) { rt_err_expects(0x12345678LL, 0); }\n"
-                                    "  return 0;\n}\n"))))))))))))))))))
+  (cat
+    "#include <stdint.h>\n"
+    "#include <sys/mman.h>\n"
+    "extern void rt_div_zero(void);\n"
+    "extern void rt_err_arity_clo(int64_t clo, int64_t got);\n"
+    "extern void rt_err_vsz(int64_t mx);\n"
+    "extern void rt_err_expects(int64_t pfx, int64_t w);\n"
+    "int64_t c_trap_probe(int64_t mode) {\n"
+    "  volatile int64_t w10_fs = 0x00123456789ABCDELL;\n"
+    "  volatile int64_t w10_fb[4] = {0, 0, 0x000ABCDEF0123456LL, 0};\n"
+    "  volatile int64_t w10_fv = 0;\n"
+    "  if (mode == 1) {\n"
+    "    void *pg = mmap((void *)0x5A5A5000ULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|0x100000, -1, 0);\n"
+    "    if (pg == MAP_FAILED) rt_div_zero();\n"
+    "    uint8_t *p = (uint8_t *)0x5A5A5A10ULL;\n"
+    "    uint8_t stub[26] = {0x55, 0x48, 0x89, 0xe5, 0x49, 0xbb, 0, 0, 0, 0, 0, 0, 0, 0, 0x90, 0x90, 0x41, 0xff, 0xd3, 0x0f, 0x0b, 0, 0, 0, 0, 0};\n"
+    "    __builtin_memcpy(p, stub, 26);\n"
+    "    uint64_t t = (uint64_t)(uintptr_t)&rt_div_zero;\n"
+    "    __builtin_memcpy(p + 6, &t, 8);\n"
+    "    mprotect(pg, 4096, PROT_READ|PROT_EXEC);\n"
+    "    return ((int64_t (*)(void))0x5A5A5A10ULL)();\n"
+    "  }\n"
+    "  if (mode == 2) rt_err_arity_clo(((int64_t)&w10_fs) - 12, 0);\n"
+    "  if (mode == 3) rt_err_arity_clo(((int64_t)&w10_fb[0]) | 4, (int64_t)&w10_fb[0]);\n"
+    "  if (mode == 4) rt_err_vsz((int64_t)&w10_fv);\n"
+    "  if (mode == 5) rt_err_expects(0x12345678LL, 0);\n"
+    "  return 0;\n"
+    "}\n"))
 
 ;; Verify rt_restore_heap_regs skips 0x5A5A5A23 trap return addresses and error traps reject forged stack pointers.
-(def- w10a-run-trap-hardening ((tmp str)) -> bool (!io !fs-ro !fs-rw !exec)
-  (let ((cc-bin (sh/which "cc"))
+(def- w10a-run-trap-hardening ((tmp str)) -> bool (!io !fs-ro !fs-rw !exec !try)
+  (let ((cc-bin (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
         (oc-bin (sh/which "objcopy")))
-    (if (or (null cc-bin) (null oc-bin))
+    (if (or (not (pairp cc-bin)) (null oc-bin))
       (progn (print "[SKIP] trap-hardening (cc or objcopy not found)") t)
       (let* ((asrc (cat tmp "/sec.aln"))
              (csrc (cat tmp "/sec.c"))
@@ -301,7 +313,7 @@
                      "")
                    r1))
              (r3 (if (= (at r2 0) 0)
-                   (sh/exec-cmd (list cc-bin "-O0" "-fno-omit-frame-pointer" "-no-pie" csrc obj1 "-lpthread" "-lm" "-o" bin) "")
+                   (sh/exec-cmd (append cc-bin (list "-O0" "-fno-omit-frame-pointer" "-no-pie" csrc obj1 "-lpthread" "-lm" "-o" bin)) "")
                    r2)))
         (if (not (= (at r3 0) 0))
           (progn (print (cat "[FAIL] trap-hardening build: " (at r3 2))) nil)
@@ -312,25 +324,25 @@
               (progn (print (cat "[FAIL] trap-hardening rc=" (cat (str (at rr 0)) (cat " got=" got)))) nil))))))))
 
 ;; Entry point: verify ir-verify, objdump, x86-64 O1/O2/GC64K, unwind, sandbox, trap hardening, AArch64 parity and exits.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec)
-  (let* ((tmp (sh/mktemp-dir "w10a_noheap_"))
-         (src (cat tmp "/e2e.aln"))
-         (_ (write-file src (w10a-e2e-prog)))
-         (ok-dis (w10a-check-disasm tmp))
-         (jit-r (sh/exec-cmd (list "./build/alien" "--jit-aln" src) ""))
-         (expected (at jit-r 1))
-         (ok-jit (and (= (at jit-r 0) 0) (> (len expected) 0)))
-         (_ (if ok-jit (print (cat "[PASS] jit-aln baseline: " expected))
-              (print (cat "[FAIL] jit-aln: " (at jit-r 2)))))
-         (ok-o1 (w10a-run-lane src (cat tmp "/bin_o1") "-O1" nil expected "x86-64-linux -O1"))
-         (ok-o2 (w10a-run-lane src (cat tmp "/bin_o2") "-O2" nil expected "x86-64-linux -O2"))
-         (ok-gc (w10a-run-lane src (cat tmp "/bin_o2") "-O2" (list "--gc-size" "65536") expected "x86-64-linux -O2 gc64k"))
-         (ok-sb (w10a-run-sandbox tmp))
-         (ok-sec (w10a-run-trap-hardening tmp))
-         (ok-a64 (w10a-run-aarch64 src tmp expected))
-         (ok-ex (w10a-run-exits tmp))
-         (_ (sh/rm-rf tmp))
-         (all-ok (and ok-dis ok-jit ok-o1 ok-o2 ok-gc ok-sb ok-sec ok-a64 ok-ex)))
-    (if all-ok
-      (progn (print "W10A r12/r13 noheap: all passed") 0)
-      (progn (print "W10A r12/r13 noheap: FAILED") 1))))
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "w10a_noheap_"
+    (lambda ((tmp str)) -> i64
+      (let* ((src (cat tmp "/e2e.aln"))
+             (_ (write-file src (w10a-e2e-prog)))
+             (ok-dis (w10a-check-disasm tmp))
+             (jit-r (sh/exec-cmd (list "./build/alien" "--jit-aln" src) ""))
+             (expected (at jit-r 1))
+             (ok-jit (and (= (at jit-r 0) 0) (> (len expected) 0)))
+             (_ (if ok-jit (print (cat "[PASS] jit-aln baseline: " expected))
+                  (print (cat "[FAIL] jit-aln: " (at jit-r 2)))))
+             (ok-o1 (w10a-run-lane src (cat tmp "/bin_o1") "-O1" nil expected "x86-64-linux -O1"))
+             (ok-o2 (w10a-run-lane src (cat tmp "/bin_o2") "-O2" nil expected "x86-64-linux -O2"))
+             (ok-gc (w10a-run-lane src (cat tmp "/bin_o2") "-O2" (list "--gc-size" "65536") expected "x86-64-linux -O2 gc64k"))
+             (ok-sb (w10a-run-sandbox tmp))
+             (ok-sec (w10a-run-trap-hardening tmp))
+             (ok-a64 (w10a-run-aarch64 src tmp expected))
+             (ok-ex (w10a-run-exits tmp))
+             (all-ok (and ok-dis ok-jit ok-o1 ok-o2 ok-gc ok-sb ok-sec ok-a64 ok-ex)))
+        (if all-ok
+          (progn (print "W10A r12/r13 noheap: all passed") 0)
+          (progn (print "W10A r12/r13 noheap: FAILED") 1))))))
