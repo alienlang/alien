@@ -522,7 +522,7 @@ timings are development measurements of a test tool.
   ```bash
   core_externs=adsp_s_sh_core_cfg_ok:5:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0,adsp_s_sh_ca_cb_gate:5:gpr:0
   core_externs=$core_externs,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_core_val_prep:8:gpr:0
-  core_externs=$core_externs,adsp_s_sh_ca_chunk_ptrs:9:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0
+  core_externs=$core_externs,adsp_s_sh_ca_chunk_ptrs:9:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0,adsp_s_sh_ca_ctx_init:10:gpr:0
   build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target aarch64-apple-darwin --minos 14.0 \
     --allow-extern-leaf "$core_externs" --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als \
     --out-obj <out>/adsp_coreaudio_core_leaf_s.o --emit-header <out>/adsp_coreaudio_core_leaf_s.h
@@ -534,8 +534,9 @@ timings are development measurements of a test tool.
   before each kernel call and a last one that ends the loop. With a kernel that does nothing, a callback of 64
   to 512 frames takes between 7 ns less and 3 ns more (-1.7% to +4.1%) than in the earlier C shell on x86-64.
   It took 9 to 33 ns more (+6.5% to +18.7%) while its usual path called small private leaves, which the
-  compiler doesn't inline here. The shell and leaf have 6,797 bytes of code with GCC, down from 6,861, and
-  6,638 with Clang, down from 6,670.
+  compiler doesn't inline here. The shell and leaf have 6,925 bytes of code with GCC, up from 6,797, and
+  with Clang the leaf and C shell together grow by 112 bytes in every version: Clang 17 from 6,670 to 6,782,
+  Clang 21 from 6,686 to 6,798, and Clang 23 from 6,638 to 6,750.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and

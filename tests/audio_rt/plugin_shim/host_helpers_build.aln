@@ -48,7 +48,7 @@
           (s/join-nonempty
             (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_cb_gate:5:gpr:0"
                   "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_ca_chunk_ptrs:9:gpr:0"
-                  "adsp_s_sh_slab_reusable:5:gpr:0") ",")))
+                  "adsp_s_sh_slab_reusable:5:gpr:0" "adsp_s_sh_ca_ctx_init:10:gpr:0") ",")))
 
   ;; Extra compile flags of adsp_aaudio_core_leaf_s.als, which calls the shared shim leaves.
   (def aa-core-leaf-flags () -> (list str)

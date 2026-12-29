@@ -55,10 +55,9 @@ struct adsp_ca_ctx *adsp_ca_ctx_create(const struct adsp_kernel_vtable *vt, void
   int64_t bytes = adsp_s_cac_ctx_bytes(ci, co, speaker_chans, has_validity_bus, sample_rate, h_max);
   struct adsp_ca_ctx *ctx = bytes ? (struct adsp_ca_ctx *)calloc(1u, (size_t)bytes) : NULL;
   if (!ctx) return NULL;
-  (void)adsp_s_sh_ca_ctx_init((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),
+  adsp_s_cac_ctx_post((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),
         adsp_pack_u32(h_max, speaker_chans), adsp_pack_u32(ci, co), adsp_pack_u32(has_validity_bus, sample_rate),
         (int64_t)(uintptr_t)slab, vt->max_frames(), (int64_t)(uintptr_t)stats);
-  adsp_s_cac_ctx_bufs((uint8_t *)ctx, sizeof(*ctx));
   return ctx;
 }
 void adsp_ca_ctx_destroy(struct adsp_ca_ctx *ctx) { free(ctx); }
