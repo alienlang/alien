@@ -1,11 +1,12 @@
 ;;; tests/web/server/h3_server_test.aln -- AlienWeb HTTP/3 server (lib/web/h3_server.aln) regressions
-;;; Compile with: build/alien --acr --strict-types -O1|-O2 --lib-dir lib --file tests/web/server/h3_server_test.aln ...
+;;; Run with:
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --lib-dir tests/web --file tests/web/server/h3_server_test.aln --run xa-cli-main
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --lib-dir tests/web --file tests/web/server/h3_server_test.aln --run xa-cli-main
 ;;; Pure units: Alt-Svc formatting and bounds, RFC 8470 early-data gate (425), RFC 9114 field validation,
 ;;; final-status fail-closed mapping, host allowlist, admission order and response finalization.
 ;;; Live QUIC + HTTP/3 over UDP loopback: routed JSON, SafeHtml SSR with security headers and Alt-Svc,
 ;;; 24 concurrent multiplexed streams on one connection with a crashing sibling, 413/404/405/421/425/500,
 ;;; stats accounting, clean h3-server-stop and released UDP sockets, plus the in-flight admission bound (503).
-;;; Topic modules additionally require --lib-dir tests/web.
 
 (import result :as res)
 (import acr_quic :as q)
