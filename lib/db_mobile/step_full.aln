@@ -32,7 +32,7 @@
   ;; Bind the success value of expr as name, or fail on state with its vector error. The macro tests
   ;; one constructor and leaves the error to one shared function, which keeps each site small.
   (defmacro with-vector (name state expr body)
-    `(let ((r# ,expr)) (match r# ((res/Ok ,name) ,body) (_ (vec-fail ,state r#)))))
+    `(let ((r# ,expr)) (match r# ((res/Ok ,name) ,body) ((res/Err e#) (vec-fail ,state e#)))))
 
   ;; Maximum encoded vector snapshot bytes fitting inside inline ADMQ action 25 ADMR response (`4 MiB - 30 B`).
   (def- ACTION25-MAX-BYTES () -> i64 4194274)
@@ -84,18 +84,15 @@
         (t (res/Ok (make-fullstate (fullstate-search st) (fullstate-vectors st) (fullstate-vec-tids st)
                                    (fullstate-inc-seq st) inc-id))))))
 
-  ;; Attach response resp to st with the poisoned flag of its phase.
-  (defmacro step-out (st resp)
-    `(make-fullstepout ,st ,resp (fx= (core/corestate-phase (sstep/searchstate-core (fullstate-search ,st)))
-                                      (core/PHASE-POISONED))))
-
-  ;; Build an error FullStepOut.
+  ;; Build an error and retain the poisoned flag of the handle's current phase.
   (def- fail-out ((st FullState) (code i64) (msg str)) -> FullStepOut
-    (step-out st (sc/mv-err-resp code msg)))
+    (make-fullstepout st (sc/mv-err-resp code msg)
+                      (fx= (core/corestate-phase (sstep/searchstate-core (fullstate-search st)))
+                           (core/PHASE-POISONED))))
 
-  ;; Build a success FullStepOut.
+  ;; Successful vector maintenance runs only on a readable handle.
   (def- ok-out ((st FullState) (body pr/Mv)) -> FullStepOut
-    (step-out st (sc/mv-ok-resp body)))
+    (make-fullstepout st (sc/mv-ok-resp body) nil))
 
   ;; Copy the f64 numbers xs[i..n) into out, or return nil at the first other item.
   (def- dec-f64-vec-loop ((xs (vec pr/Mv)) (i i64) (n i64) (out (!vec f64))) -> (? (vec f64))
@@ -138,10 +135,9 @@
   ;; Vector Maintenance Actions (20..27) & OP-VECTOR-SEARCH
   ;; ---------------------------------------------------------------------------
 
-  ;; Fail on st with the vector error that r carries.
-  (def- (vec-fail a) ((st FullState) (r (res/Result a vc/VecErr))) -> FullStepOut
-    (let ((ve (match r ((res/Err e) e) (_ (vc/VecBadArg)))))
-      (fail-out st (sc/status-from-vec (vc/vec-err-code ve)) (vc/vec-err-msg ve))))
+  ;; Report a vector error using the shared wire status and diagnostic.
+  (def- vec-fail ((st FullState) (e vc/VecErr)) -> FullStepOut
+    (fail-out st (sc/status-from-vec (vc/vec-err-code e)) (vc/vec-err-msg e)))
 
   ;; Encode search hits, whose scores are finite, as the OK response [[[pk, score], ...]]: "ADMR", version 1, length,
   ;; status 0, the list headers 7 1 0 0 0 and 7 nh, the hits and the CRC. Only a readable handle, which is never
@@ -183,6 +179,11 @@
                  body))
         ((res/Err e) (fail-out st e "adms: struct id collision or too many local structures")))))
 
+  ;; Encode the two counts in the caller's wire order, optionally followed by the retired import ID.
+  (def- count-reply ((first i64) (second i64) (ret (? str))) -> pr/Mv
+    (let ((a (pr/MvInt first)) (b (pr/MvInt second)))
+      (pr/MvList (if (null ret) (vec a b) (vec a b (pr/MvStr ret))))))
+
   ;; Attach the reopened sidecar in r, whose bytes and those of a sidecar it replaces must fit in mb,
   ;; and reply [live, shards], or [live, shards, ret] unless ret is nil.
   (def- reopened-out ((st FullState) (sid i64) (tid i64) (r (res/Result vc/VecSidecar vc/VecErr)) (mb i64)
@@ -190,46 +191,38 @@
     (with-vector vs st r
       (let* ((old (get-or (fullstate-vectors st) sid nil)) (new-b (vc/vec-sidecar-est-bytes vs))
              (old-b (if (null old) 0 (vc/vec-sidecar-est-bytes old)))
-             (peak (if (or (fx< new-b 0) (fx< old-b 0)) -1 (cd/add-u60 old-b new-b)))
-             (live (pr/MvInt (vc/vec-sidecar-live-count vs)))
-             (shards (pr/MvInt (vc/vec-sidecar-shard-count vs))))
+             (peak (if (or (fx< new-b 0) (fx< old-b 0)) -1 (cd/add-u60 old-b new-b))))
         (if (or (fx< peak 0) (fx> peak mb))
-          (vec-fail st (res/Err (vc/VecCapacityExceeded)))
+          (vec-fail st (vc/VecCapacityExceeded))
           (attach-out st sid tid vs ro
-                      (pr/MvList (if (null ret) (vec live shards) (vec live shards (pr/MvStr ret)))))))))
+                      (count-reply (vc/vec-sidecar-live-count vs) (vc/vec-sidecar-shard-count vs) ret))))))
 
   ;; Store the promoted or rebuilt sidecar vs, invalidate live queries on it and reply
   ;; [shards, live], or [shards, live, ret] unless ret is nil.
   (def- resharded-out ((st FullState) (sid i64) (vs vc/VecSidecar) (ret (? str))) -> FullStepOut
     (let* ((ss0 (fullstate-search st))
            (c1 (core/core-state-invalidate-struct (sstep/searchstate-core ss0) sid))
-           (st1 (put-sidecar st (sstep/search-state-with-core ss0 c1) sid vs (fullstate-inc-seq st)))
-           (live (pr/MvInt (vc/vec-sidecar-live-count vs)))
-           (shards (pr/MvInt (vc/vec-sidecar-shard-count vs))))
-      (ok-out st1 (pr/MvList (if (null ret) (vec shards live) (vec shards live (pr/MvStr ret)))))))
+           (st1 (put-sidecar st (sstep/search-state-with-core ss0 c1) sid vs (fullstate-inc-seq st))))
+      (ok-out st1 (count-reply (vc/vec-sidecar-shard-count vs) (vc/vec-sidecar-live-count vs) ret))))
 
-  ;; True iff any sidecar in `ks` holds `imp-id` as its active `ShardMapped` import-id (tail-rec).
+  ;; Check the mapped import ID of each attached sidecar, stopping at the first match.
   (def- vecs-has-import-id-loop ((ks (list i64)) (vecs (map i64 vc/VecSidecar)) (imp-id str)) -> bool
-    (if (null ks)
-      nil
-      (let ((cur-id (vc/vec-sidecar-mapped-import-id (get vecs (car ks)))))
-        (if (and (not (null cur-id)) (equal cur-id imp-id))
-          t
-          (vecs-has-import-id-loop (cdr ks) vecs imp-id)))))
+    (and (not (null ks))
+         (or (equal (vc/vec-sidecar-mapped-import-id (get vecs (car ks))) imp-id)
+             (vecs-has-import-id-loop (cdr ks) vecs imp-id))))
 
-  ;; True iff `imp-id` (non-empty) is already held by any active vector sidecar in `FullState`.
+  ;; An empty ID denotes an untracked import and never claims a slot.
   (def full-state-has-import-id-p ((st FullState) (imp-id str)) -> bool
-    (if (equal imp-id "")
-      nil
-      (let ((vecs (fullstate-vectors st)))
-        (vecs-has-import-id-loop (map-keys vecs) vecs imp-id))))
+    (and (fx> (len imp-id) 0)
+         (let ((vecs (fullstate-vectors st)))
+           (vecs-has-import-id-loop (map-keys vecs) vecs imp-id))))
 
   ;; Status of an export over its size limit.
   (defmacro too-large () `(sc/status-from-proto (pr/ProtoTooLarge)))
   ;; Status of a damaged vector segment.
   (defmacro bad-segment () `(sc/status-from-vec (vc/vec-err-code (vc/VecBadSegment))))
 
-  ;; Export `vs0` as certified `ADMH v1` (or `ADMV` fallback when `allow-admv` is true and single-shard ADMH is ineligible),
+  ;; Export `vs0` as certified `ADMH v1`, or fall back to `ADMV` if allowed and a single shard is ineligible.
   ;; preflighting exact `ADMV` and minimum `ADMH` + padded-slab limits BEFORE collecting rows or building a graph,
   ;; enforcing the inline shard cap BEFORE clean `ADMH` passthrough, and caching `lanes-certified = t` on `ShardMapped`.
   (def- export-vec-sidecar ((vs0 vc/VecSidecar) (tid i64) (sid i64) (max-bytes i64) (allow-admv bool))
@@ -239,14 +232,16 @@
            (nlive (vc/vec-sidecar-live-count vs0))
            (dim (vc/vec-sidecar-dim vs0))
            (metric (vc/vec-sidecar-metric vs0))
-           (id-u32 (and (fx>= tid 0) (fx<= tid (ADMH-MAX-U32)) (fx>= sid 0) (fx<= sid (ADMH-MAX-U32))))
-           (cap-ok (or (not allow-admv) (fx<= nlive (vc/vec-shard-cap-for-dim dim))))
-           (sh0 (if (and (fx= (len shs0) 1) (fx= dlive 0)) (car shs0) nil)))
+           ;; Both IDs fit in u32 when neither has a bit set above bit 31.
+           (id-u32 (fx= (fxshr (fxor tid sid) 32) 0))
+           (fits-shard (fx<= nlive (vc/vec-shard-cap-for-dim dim)))
+           (single (and id-u32 (or (not allow-admv) fits-shard)))
+           (sh0 (if (and single (fx= dlive 0) (not (null shs0)) (null (cdr shs0))) (car shs0) nil)))
       (cond
         ((and (not allow-admv) (not id-u32))
          (res/Err (sc/STATUS-BAD-REQUEST)))
-        ;; Clean single ShardMapped: enforce inline cap-ok first, certify full CSR + all rows, cache `lanes-certified = t`.
-        ((and id-u32 cap-ok (not (null sh0)) (vc/vec-shard-mapped-p sh0) (fx= (vc/vec-shard-ov-count sh0) 0))
+        ;; Certify the CSR and rows of a clean mapped shard and cache the certificate.
+        ((and (not (null sh0)) (vc/vec-shard-mapped-p sh0) (fx= (vc/vec-shard-ov-count sh0) 0))
          (let ((vw0 (vc/vec-shard-view sh0)))
            (cond
              ((null vw0) (res/Err (bad-segment)))
@@ -261,9 +256,9 @@
         (t
          ;; ADMH from a clean single ShardHeap or from collected rows (native export, or a live count that
          ;; fits one shard), else ADMV. Each checks its size before it encodes and again on the encoded bytes.
-         (let* ((heap (if (and id-u32 cap-ok (not (null sh0)) (not (vc/vec-shard-mapped-p sh0))) sh0 nil))
+         (let* ((heap (if (and (not (null sh0)) (not (vc/vec-shard-mapped-p sh0))) sh0 nil))
                 (admh (or (not (null heap)) (not allow-admv)
-                          (and id-u32 (fx> nlive 0) (fx<= nlive (vc/vec-shard-cap-for-dim dim)))))
+                          (and id-u32 fits-shard (fx> nlive 0))))
                 (exact-admv (if admh 0 (cd/add-u60 16 (cd/mul-u60 nlive (fx+ 24 (fx* dim 4)))))))
            (if (or (fx< exact-admv 0) (fx> exact-admv max-bytes)
                    (and admh (not (vseg/admv-preflight-admh-p nlive dim max-bytes))))
@@ -280,11 +275,11 @@
                ((res/Err e) (res/Err (sc/status-from-vec (vc/vec-err-code e)))))))))))
 
   ;; Engine of a handle that native vector entrypoints may change: READY and outside a checkpoint, or nil.
-  (defmacro ready-eng (c)
-    `(if (and (fx= (core/corestate-phase ,c) (core/PHASE-READY))
-              (not (ss/r2extstate-ckpt-active (core/corestate-r2 ,c))))
-       (core/corestate-eng ,c)
-       nil))
+  (def- ready-eng ((c core/CoreState)) -> (? en/Engine)
+    (if (and (fx= (core/corestate-phase c) (core/PHASE-READY))
+             (not (ss/r2extstate-ckpt-active (core/corestate-r2 c))))
+      (core/corestate-eng c)
+      nil))
 
   ;; Fail a native vector entrypoint for which ready-eng is nil, with msg for a handle that is not ready.
   (def- not-ready-out ((st FullState) (c core/CoreState) (msg str)) -> FullStepOut
@@ -296,9 +291,9 @@
       (t (fail-out st (sc/STATUS-NOT-OPEN) msg))))
 
   ;; Import id of the mapped sidecar under sid that a reopen or drop retires, or "".
-  (defmacro retired-id (st sid)
-    `(let ((vs# (get-or (fullstate-vectors ,st) ,sid nil)))
-       (if (null vs#) "" (or (vc/vec-sidecar-mapped-import-id vs#) ""))))
+  (def- retired-id ((st FullState) (sid i64)) -> str
+    (let ((vs (get-or (fullstate-vectors st) sid nil)))
+      (if (null vs) "" (or (vc/vec-sidecar-mapped-import-id vs) ""))))
 
   ;; Fail on st because its engine is in the wrong state for the operation msg describes.
   (defmacro state-fail (st msg) `(fail-out ,st (sc/status-from-eng (en/EngInvalidState)) ,msg))
@@ -331,7 +326,7 @@
                 (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen resolved tid must be >= 1")
                 (reopened-out st sid tid (vc/vec-sidecar-from-mapped-view vw mb) mb
                               (en/engine-read-only eng) (retired-id st sid)))))
-           (_ (vec-fail st (res/Err (vc/VecBadSegment)))))))))
+           (_ (vec-fail st (vc/VecBadSegment))))))))
 
   ;; Native R1 vector rebuild entrypoint (`adm_vec_rebuild_r1`): materializes `ShardMapped` or runs bounded heap
   ;; rebuild, returning `[shard_count, live_count, retired_import_id_or_empty]`.
@@ -374,13 +369,13 @@
   ;; paired with certified `ADMH v1`-only bytes up to 64 MiB or negative ABI error code.
   (def full-vec-export-admh-with-state ((st FullState) (sid i64)) -> (pair (? FullState) (res/Result str i64))
     (let* ((c (sstep/searchstate-core (fullstate-search st)))
-           (eng (core/corestate-eng c))
+           (ph (core/corestate-phase c))
            (vecs (fullstate-vectors st))
            (vtids (fullstate-vec-tids st)))
       (cond
-        ((fx= (core/corestate-phase c) (core/PHASE-POISONED)) (cons nil (res/Err -7)))
+        ((fx= ph (core/PHASE-POISONED)) (cons nil (res/Err -7)))
         ((ss/r2extstate-ckpt-active (core/corestate-r2 c)) (cons nil (res/Err -8)))
-        ((or (not (ss/phase-readable-p (core/corestate-phase c))) (null eng)) (cons nil (res/Err -11)))
+        ((or (not (ss/phase-readable-p ph)) (null (core/corestate-eng c))) (cons nil (res/Err -11)))
         ((or (fx< sid 1) (fx> sid (ADMH-MAX-U32))) (cons nil (res/Err -1)))
         ((not (has vecs sid)) (cons nil (res/Err -10)))
         (t
@@ -433,10 +428,10 @@
                     ;; Verify owning row exists in tid threading VerifiedCache & latching quarantine!
                     (vr (en/eng-get-row-vcache eng tid pk
                                                (ss/r2extstate-verified-blocks (core/corestate-r2 c))))
-                    (ss1 (sstep/search-state-with-core
-                           ss0 (core/core-state-commit-vcache c (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr)
-                                                              (vv/vblkresult-corrupt-id vr))))
-                    (st1 (full-state-with-search st ss1)) (dim (vec-len fv)))
+                    (c1 (core/core-state-commit-vcache c (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr)
+                                                      (vv/vblkresult-corrupt-id vr)))
+                    (ss1 (if (eq c1 c) ss0 (sstep/search-state-with-core ss0 c1)))
+                    (st1 (if (eq ss1 ss0) st (full-state-with-search st ss1))) (dim (vec-len fv)))
                (match (vv/vblkresult-val vr)
                  ((res/Err ee) (fail-out st1 (sc/status-from-eng ee) (en/eng-err-msg ee)))
                  ((res/Ok row)
@@ -506,7 +501,7 @@
                    (if (or (fx< htid 1) (and (fx= n 5) (not (fx= tid htid))))
                      (fail-out st (sc/STATUS-BAD-REQUEST) "adms: vec-reopen tid mismatches ADMH header")
                      (reopened-out st sid htid (vc/vec-sidecar-from-mapped-view vw mb) mb nil nil))))
-                (_ (vec-fail st (res/Err (vc/VecBadSegment))))))
+                (_ (vec-fail st (vc/VecBadSegment)))))
              (t
               (with-vector dec st (vc/vec-seg-decode raw)
                 (let ((rest (cdr dec)))
@@ -543,11 +538,11 @@
              ((or (fx< n (vc/VEC-MIN-DIM)) (fx> n (vc/VEC-MAX-DIM)))
               (fail-out st (sc/STATUS-BAD-REQUEST) "adms: query vector dimension invalid"))
              (t
-              (let ((q (dec-f64-vec-loop qv 0 n (vec-make n 0.0))) (all (sc/mv-null-p (vec-ref xs 5)))
-                    (pks (sc/mv-to-i64-list (vec-ref xs 5))))
+              (let* ((q (dec-f64-vec-loop qv 0 n (vec-make n 0.0)))
+                     (allowed (vec-ref xs 5)) (all (sc/mv-null-p allowed)))
                 (if (null q)
                   (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid query vector lane")
-                  (match (if all (res/Ok nil) pks)
+                  (match (if all (res/Ok nil) (sc/mv-to-i64-list allowed))
                     ((res/Ok alw)
                      (with-vector hs st (vc/vec-search vs q k ef (fx= ex 1) (if all nil (pks-to-map alw (map))))
                        (if (sc/mv-null-p (vec-ref xs 6))
@@ -559,58 +554,62 @@
                            (_ (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid hybrid bm25 pk list"))))))
                     (_ (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid allowed pk list"))))))))))))
 
-  ;; Wrap SearchStepOut, dropping vectors ONLY for incarnation-ending published rows (never re-applying stale ops!).
-  (def- wrap-search-out ((st FullState) (so sstep/SearchStepOut)) -> FullStepOut
-    (let* ((ss1 (sstep/searchstepout-state so))
-           (drops (core/corestate-last-dropped-pks (sstep/searchstate-core ss1)))
-           (vecs1 (if (or (null drops)
-                          (ss/step-undone-p (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so)))
-                    (fullstate-vectors st)
-                    (let* ((vecs (fullstate-vectors st)) (sids (map-keys vecs)))
-                      (sync-dropped-vecs sids drops sids (fullstate-vec-tids st) vecs)))))
-      (make-fullstepout (make-fullstate ss1 vecs1 (fullstate-vec-tids st) (fullstate-inc-seq st)
-                                        (fullstate-owner-inc-id st))
-                        (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
-
-  ;; Delegate ordinary operations to the search layer, which clears the core metadata itself.
-  (def- run-msg ((st FullState) (msg pr/Msg)) -> FullStepOut
-    (let* ((ss0 (fullstate-search st)) (c (sstep/searchstate-core ss0)) (op (pr/msg-code msg))
-           (body (pr/msg-body msg))
-           (xs (if (fx= op (pr/OP-MAINTAIN)) (sc/mv-as-list body) nil))
-           (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-int-at xs 0) nil)))
-      (cond
-        ((and (fx= (core/corestate-phase c) (core/PHASE-POISONED))
-              (not (fx= op (pr/OP-STATS))) (not (fx= op (pr/OP-POLL))))
-         (fail-out (cleared-step st) (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
-        ((and (ss/r2extstate-ckpt-active (core/corestate-r2 c))
-              (not (core/core-op-allowed-during-ckpt-p op body)))
-         (fail-out (cleared-step st) (sc/STATUS-BUSY) "adms: checkpoint in progress"))
-        ((fx= op (pr/OP-VECTOR-SEARCH)) (handle-vector-search (cleared-step st) body))
-        ((and (not (null xs)) (not (null act)) (fx>= act 20) (fx<= act 27))
-         (handle-vec-maintain (cleared-step st) act xs))
-        (t (wrap-search-out st (sstep/search-step-msg ss0 msg))))))
-
-  ;; Restore the previous state if the response could not be encoded.
+  ;; Undo a Full-only step if the caller could not receive its result.
   (def- out-or-undo ((st FullState) (out FullStepOut)) -> FullStepOut
     (let ((resp (fullstepout-resp out)))
       (if (ss/step-undone-p resp (fullstepout-poisoned out))
         (make-fullstepout st resp nil)
         out)))
 
-  ;; Execute a decoded request, restoring the previous state if its result does not fit.
+  ;; Search already restores its input on response overflow. Its original state can carry stale
+  ;; drops, so apply drops only when adopting a new SearchState.
+  (def- wrap-search-out ((st FullState) (so sstep/SearchStepOut)) -> FullStepOut
+    (let* ((ss1 (sstep/searchstepout-state so))
+           (st1 (if (eq ss1 (fullstate-search st))
+                  st
+                  (let ((drops (core/corestate-last-dropped-pks (sstep/searchstate-core ss1))))
+                    (if (null drops)
+                      (full-state-with-search st ss1)
+                      (let* ((vecs (fullstate-vectors st)) (sids (map-keys vecs)))
+                        (make-fullstate ss1 (sync-dropped-vecs sids drops sids (fullstate-vec-tids st) vecs)
+                                        (fullstate-vec-tids st) (fullstate-inc-seq st)
+                                        (fullstate-owner-inc-id st))))))))
+      (make-fullstepout st1 (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
+
+  ;; Validate Full-only operations before dispatching them on state with fresh step metadata.
+  (def- run-vector-msg ((st FullState) (body pr/Mv) (act i64) (xs (? (vec pr/Mv)))) -> FullStepOut
+    (let* ((c (sstep/searchstate-core (fullstate-search st))) (st1 (cleared-step st)))
+      (out-or-undo st
+        (cond
+          ((fx= (core/corestate-phase c) (core/PHASE-POISONED))
+           (fail-out st1 (sc/STATUS-HANDLE-POISONED) "adms: database handle is poisoned"))
+          ((null xs) (handle-vector-search st1 body))
+          ((ss/r2extstate-ckpt-active (core/corestate-r2 c))
+           (fail-out st1 (sc/STATUS-BUSY) "adms: checkpoint in progress"))
+          (t (handle-vec-maintain st1 act xs))))))
+
+  ;; The search layer owns phase checks, metadata and rollback for operations it handles.
   (def full-step-msg ((st FullState) (msg pr/Msg)) -> FullStepOut
-    (out-or-undo st (run-msg st msg)))
+    (let* ((op (pr/msg-code msg)) (body (pr/msg-body msg))
+           (xs (if (fx= op (pr/OP-MAINTAIN)) (sc/mv-as-list body) nil))
+           (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-int-at xs 0) nil)))
+      (cond
+        ((fx= op (pr/OP-VECTOR-SEARCH)) (run-vector-msg st body 0 nil))
+        ((and (not (null act)) (fx>= act 20) (fx<= act 27))
+         (run-vector-msg st body act xs))
+        (t (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg))))))
 
   ;; Fast-path OP-VECTOR-SEARCH (`op = 21`) bypass for unfiltered non-hybrid ADMQ frames: verifies header/CRC32C,
-  ;; extracts `[sid, MvList(dim MvReal), k, ef, exact, MvNull, MvNull, MvReal(rrfk)]` with zero intermediate Mv/vec allocs,
+  ;; extracts `[sid, MvList(dim MvReal), k, ef, exact, MvNull, MvNull, MvReal(rrfk)]` without intermediate values,
   ;; and returns `nil` on any non-matching or error frame so `pr/admq-decode` preserves exact error parity.
   (def- fast-step-vector-search ((st0 FullState) (raw str) (budget i64)) -> (? FullStepOut)
-    (let* ((n (len raw)) (c0 (sstep/searchstate-core (fullstate-search st0))))
-      (if (or (fx< n 68) (fx> n (pr/ADMQ-MAX-BYTES)) (fx> n budget)
-              (not (fx= (bytes-u32-at raw 12) (pr/OP-VECTOR-SEARCH)))
-              (not (ss/phase-readable-p (core/corestate-phase c0)))
-              (null (core/corestate-eng c0))
-              (ss/r2extstate-ckpt-active (core/corestate-r2 c0))
+    (let ((n (len raw)))
+      ;; The dimension cap and exact frame length bound the wire size. The heap charge bounds the byte budget.
+      (if (or (fx< n 68)
+              (let ((c0 (sstep/searchstate-core (fullstate-search st0))))
+                (or (not (ss/phase-readable-p (core/corestate-phase c0)))
+                    (null (core/corestate-eng c0))
+                    (ss/r2extstate-ckpt-active (core/corestate-r2 c0))))
               ;; "ADMQ" in little-endian byte order.
               (not (fx= (bytes-u32-at raw 0) 1364018241))
               (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
@@ -642,36 +641,41 @@
                       nil
                       (match (vc/vec-search-mv-reals vs raw 35 qdim k ef
                                                      (fx= (char-code-at raw (fx+ tail-pos 18)) 2))
-                        ((res/Ok hs) (vec-hits-ok (cleared-step st0) hs))
+                        ((res/Ok hs) (out-or-undo st0 (vec-hits-ok (cleared-step st0) hs)))
                         (_ nil))))))))))))
 
-  ;; Adopt the core state of step out, which neither indexes nor vectors can see. A read that changes nothing keeps st.
+  ;; Adopt a changed core state only when its encoded response was accepted.
   (def- core-out ((st FullState) (out core/StepOut)) -> FullStepOut
-    (let* ((ss0 (fullstate-search st)) (c (core/stepout-state out)))
-      (make-fullstepout (if (eq c (sstep/searchstate-core ss0)) st
+    (let* ((ss0 (fullstate-search st)) (c (core/stepout-state out))
+           (resp (core/stepout-resp out)) (poisoned (core/stepout-poisoned out)))
+      (make-fullstepout (if (or (eq c (sstep/searchstate-core ss0)) (ss/step-undone-p resp poisoned))
+                          st
                           (full-state-with-search st (sstep/search-state-with-core ss0 c)))
-                        (core/stepout-resp out) (core/stepout-poisoned out))))
+                        resp poisoned)))
 
-  ;; Run one raw ADMQ request: the fast paths first, then the full decoder. A point read needs no search or
-  ;; vector state.
-  (def- run-raw ((st FullState) (raw str) (budget i64)) -> FullStepOut
-    (let* ((ss0 (fullstate-search st)) (c (sstep/searchstate-core ss0)) (get (loc/fast-step-get c raw budget)))
-      (if (not (null get))
-        (core-out st get)
-        (let ((fast (fast-step-vector-search st raw budget)))
-          (if (not (null fast))
-            fast
-            (let ((fo (core/core-fast-step-open-select c raw budget)))
-              (if (not (null fo))
-                (core-out st fo)
-                (match (pr/admq-decode raw budget)
-                  ((res/Ok msg) (run-msg st msg))
-                  ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))))))))))
+  ;; Serve canonical point gets first. Other frames only try a parser for their opcode.
+  (def- fast-step ((st FullState) (raw str) (budget i64)) -> (? FullStepOut)
+    (let* ((c (sstep/searchstate-core (fullstate-search st))) (get (loc/fast-step-get c raw budget)))
+      (cond
+        ((not (null get)) (core-out st get))
+        ((fx< (len raw) 16) nil)
+        (t
+         (let ((op (bytes-u32-at raw 12)))
+           (cond
+             ((fx= op (pr/OP-VECTOR-SEARCH)) (fast-step-vector-search st raw budget))
+             ((fx= op (pr/OP-OPEN-SELECT))
+              (let ((out (core/core-fast-step-open-select c raw budget)))
+                (if (null out) nil (core-out st out))))
+             (t nil)))))))
 
-  ;; Execute one raw ADMQ binary request under an explicit heap budget. A step whose result does not fit in a response
-  ;; changes nothing, here or in the indexes and vectors.
+  ;; Fall back to the full decoder for other operations and frames rejected by a fast parser.
   (def full-step-raw-budget ((st FullState) (raw str) (budget i64)) -> FullStepOut
-    (out-or-undo st (run-raw st raw budget)))
+    (let ((fast (fast-step st raw budget)))
+      (if (null fast)
+        (match (pr/admq-decode raw budget)
+          ((res/Ok msg) (full-step-msg st msg))
+          ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe))))
+        fast)))
 
   ;; Decode one raw ADMQ binary request and execute it under FullState.
   (def full-step-raw ((st FullState) (raw str)) -> FullStepOut
