@@ -1722,7 +1722,8 @@
     (check main "shared memory needs the attribute"
            (= (c/launch-rc ctx f 1 1 1 64 49153 s nil) 400))
     (check main "mock recorded each refusal"
-           (= (len (ask ctx "test-get" (list "violations"))) 3))))
+           (= (len (ask ctx "test-get" (list "violations"))) 3))
+    (check main "dtype names round-trip" (equal (list (c/dtype-to-str 0) (c/dtype-to-str 9) (c/dtype-to-str 10) (c/dtype-to-str -1)) '("f32" "u8" "?" "?")))))
 
 ;; C1: a failed growth of the bucket staging buffer.
 (def- test-flat-oom (main) (!io !dyn !ffi !actors)

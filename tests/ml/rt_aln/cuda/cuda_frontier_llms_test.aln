@@ -2018,8 +2018,8 @@
 ;; The codes that poison a session, and their neighbours that do not.
 (def- test-fatal-codes () -> bool
   (check-eq "fatal codes" '(3 4 201 214 700 702 709 710 714 715 716 717 718 719 999)
-            (fatal-codes (append '(-1 0 1 2 3 4 5 200 201 202 213 214 215 700 701 702 703 708 709 710 711 713 714 715)
-                                 (list 716 717 718 719 720 998 999 1000 (c/dist-timeout))))))
+            (fatal-codes (append '(-1 0 1 2 3 4 5 46 200 201 202 213 214 215 700 701 702 703 708 709 710 711 713 714 715)
+                                 (list 716 717 718 719 720 803 911 998 999 1000 (c/dist-timeout))))))
 
 ;; The fatal ones of some codes.
 (def- fatal-codes ((xs (list int))) -> (list int)
