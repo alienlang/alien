@@ -122,6 +122,51 @@
     (and (= (wk/call-bound k0 t1 128) 130)
          (= (wk/call-bound k1 t1 1152921504606846975) (+ (* 1152921504606846975 3) 4)))))
 
+;; A small kernel with steps sts, event budget e, and a ceiling far above its bound.
+(def- kern2 ((e i64) (sts (list ir/Step))) -> ir/Kernel
+  (ir/make-kernel "s" 16 1 1 (list 48000) 6 e 4 t 1000000000 nil sts))
+
+;; Group 8: index expressions are charged inside index values and block reads; loops below one iteration are found
+;; in either arm, in nested loops, and in any step; every template cost, the budget, and every period are checked.
+(def- t-inputs () -> bool
+  (let* ((c (ir/XFCmp (ir/FLt) (f32) (x) (ir/XF32 0)))
+         (z (ir/SFor "z" 0 nil))
+         (nt (lambda ((s ir/Stmt)) -> i64 (len (wk/trips-violations (list s)))))
+         (fr (lambda ((b (list ir/Stmt))) -> ir/Step (ir/make-step "n" (ir/SKFrame) 0 0 b)))
+         (bad (lambda ((e i64) (sts (list ir/Step)) (m wk/Template)) -> bool
+                (fx= (len (wk/ceiling-violations (kern2 e sts) m)) 1))))
+    (and (fx= (wk/expr-cost (ir/XIdx (idx))) 3)
+         (fx= (wk/expr-cost (ir/XBlockIn 0 (idx))) 3)
+         (fx= (funcall nt (ir/SIf c (list z) nil)) 1)
+         (fx= (funcall nt (ir/SIf c nil (list z))) 1)
+         (fx= (funcall nt (ir/SFor "i" 2 (list z))) 1)
+         (fx= (funcall nt (ir/SLoopExit "i" 2 c (list z))) 1)
+         (fx= (funcall nt (ir/SLoopExit "i" 1 c (list (ir/SFor "j" 1 nil)))) 0)
+         (null (wk/ceiling-violations (kern2 0 nil) (wk/make-template 0 0 0 0)))
+         (null (wk/ceiling-violations (kern1 nil 1000000) (tm)))
+         (null (wk/ceiling-violations (kern2 4 (list (funcall fr nil) (step-of (ir/SKControl 1) 1))) (tm)))
+         (funcall bad 4 (list (funcall fr nil) (funcall fr (list z))) (tm))
+         (funcall bad 4 (list (funcall fr nil) (step-of (ir/SKControl 0) 1)) (tm))
+         (funcall bad -1 nil (tm))
+         (funcall bad 4 nil (wk/make-template 0 -1 0 0))
+         (funcall bad 4 nil (wk/make-template 0 0 -1 0))
+         (funcall bad 4 nil (wk/make-template 0 0 0 -1)))))
+
+;; Group 9: each crossfade length adds its own segment ends, the ceiling is checked against the bound that includes
+;; them, and every length must be positive.
+(def- t-xfade-segments () -> bool
+  (let ((k (kern 10 1000000))
+        ;; Ten frames, no steps, 3 per segment: 1 segment (bound 3) without crossfades, 5 (bound 15) with a length of 4.
+        (over (lambda ((ceil i64)) -> i64
+                (len (wk/ceiling-violations-with-xf (ir/make-kernel "xf" 10 1 1 (list 48000) 6 0 4 t ceil nil nil)
+                                                    (wk/make-template 0 3 0 0) (list 4))))))
+    (and (fx= (funcall over 3) 1) (fx= (funcall over 14) 1) (fx= (funcall over 15) 0)
+         (= (wk/call-bound-with-xf k (tm) (list 4 8) 10) (+ (wk/call-bound k (tm) 10) 21))
+         (null (wk/ceiling-violations-with-xf k (tm) (list 4 8)))
+         (fx= (len (wk/ceiling-violations-with-xf k (tm) (list 0))) 1)
+         (fx= (len (wk/ceiling-violations-with-xf k (tm) (list 4 -8))) 1))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact) (t-deep-o1-stack) (t-runs-guards)) 1))
+  (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact) (t-deep-o1-stack) (t-runs-guards) (t-inputs)
+                    (t-xfade-segments)) 1))
