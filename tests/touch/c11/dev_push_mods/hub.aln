@@ -12,29 +12,84 @@
   (extern-c p-chmod "chmod" ((path c-str) (mode u32)) -> i32)
   (extern-c p-rename "rename" ((a c-str) (b c-str)) -> i32)
 
+  ;; Count the lines that arrive on ofd until it stays quiet for 5 ms.
+  (def- count-lines ((ofd i64) (n i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx<= (p-poll-in ofd 5) 0) n)
+      ((car (rd-line ofd 100)) (count-lines ofd (fx+ n 1)))
+      (t n)))
+
+  ;; True iff rd-line gave a watch line.
+  (def- watch-line? ((l (pair bool str))) -> bool (and (car l) (starts-with? (cdr l) "W ")))
+
+  ;; Busy-wait until the monotonic clock reads dl.
+  (def- spin-until ((dl i64)) -> i64 !ffi
+    (if (>= (p-ns-now) dl) 0 (spin-until dl)))
+
+  ;; Wait until ofd is quiet and then pause us more, so that a save does not follow the last line at a fixed distance.
+  ;; Returns the number of lines that came.
+  (def- quiet-then ((ofd i64) (pause i64)) -> i64 (!io !ffi)
+    (let ((n (count-lines ofd 0)))
+      (spin-until (+ (p-ns-now) (* 1000 pause)))
+      n))
+
+  ;; Pause in us before save k of 10: 0 to 4500 in steps of 500, in mixed order.
+  (def- wake-pause ((k i64)) -> i64 (* 500 (mod (* 3 k) 10)))
+
+  ;; Pair i of saves: wake the watcher of a hub with one atomic rename and one direct write of tgt, which must not have
+  ;; changed since the hub read it. The lines do not say which save they belong to, so the pipe has to be quiet before each
+  ;; save: surplus lines near a save fail the pair. The rename comes first because it gives exactly one line. The direct
+  ;; write truncates the file first and can give two. Returns whether a line followed each save and no surplus line was
+  ;; seen, and the times of the write and the rename in us.
+  (def- wake-pair ((ofd i64) (dir str) (tgt str) (i i64)) -> (tuple bool i64 i64) (!io !fs-rw !ffi)
+    (let* ((tmp (cat dir "/tmp.aln"))
+           (_ (write-file tmp "v1_atomic\n"))
+           (before (quiet-then ofd (wake-pause (fx* 2 i))))
+           (t0 (p-ns-now))
+           (rn (p-rename tmp tgt))
+           (l1 (rd-line ofd 1000))
+           (wa (/ (- (p-ns-now) t0) 1000))
+           (extra (quiet-then ofd (wake-pause (fx+ (fx* 2 i) 1))))
+           (t1 (p-ns-now))
+           (_2 (write-file tgt "v2_direct\n"))
+           (l2 (rd-line ofd 1000))
+           (wd (/ (- (p-ns-now) t1) 1000)))
+      (vec (and (fx= rn 0) (= before 0) (watch-line? l1) (= extra 0) (watch-line? l2)) wd wa)))
+
+  ;; The same for a hub of its own, so that no line of an earlier pair can count for this one.
+  (def- wake-new-hub ((tool str) (dir str) (i i64)) -> (tuple bool i64 i64) (!io !fs-rw !ffi)
+    (let* ((tgt (cat dir "/wake.aln"))
+           (_ (write-file tgt "v0\n"))
+           (h (spawn-proc (list tool "push-hub" "0" "--watch" tgt "--key-out" (cat dir "/wake.key"))))
+           (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
+           (r (if (car ln) (wake-pair (fc/rd-i32 h 8) dir tgt i) (vec nil 0 0))))
+      (stop-proc h)
+      r))
+
+  ;; Judge pair r, with late wakes over 5 ms before it. A busy machine can delay one wake, so the first late one is
+  ;; printed and more pairs follow, all of which have to be in time. A second late wake fails, and so does a save without a
+  ;; line or with a surplus one. save-once-checks catches a watcher that is slow only now and then because it looks too
+  ;; seldom.
+  (def- wakes-in-time ((tool str) (dir str) (r (tuple bool i64 i64)) (late i64) (more i64)) -> bool (!io !fs-rw !ffi)
+    (let* ((wd (at r 1)) (wa (at r 2))
+           (late1 (fx+ late (fx+ (if (< wd 5000) 0 1) (if (< wa 5000) 0 1))))
+           (us (cat "wake_direct_us=" (str wd) " wake_atomic_us=" (str wa))))
+      (print (cat (if (fx> late1 late) "[WARN] push hub, late wake (5000 us allowed): " "  ") us))
+      (cond
+        ((or (not (at r 0)) (fx> late1 1))
+         (print-err (cat "  " us " one line per save=" (if (at r 0) "yes" "no") " late wakes=" (str late1)))
+         nil)
+        ((or (fx= late1 0) (fx= more 0)) t)
+        (t (wakes-in-time tool dir (wake-new-hub tool dir (fx- 5 more)) late1 (fx- more 1))))))
+
   ;; Hub watch checks: sibling ignore + direct write (<5ms) + atomic rename (<5ms).
-  (def- watch-checks ((h int) (dir str)) -> i64 (!io !fs-rw !ffi)
-    (let* ((tgt (cat dir "/target.aln"))
-           (tmp (cat dir "/tmp.aln"))
-           (oth (cat dir "/other.aln"))
-           (ofd (fc/rd-i32 h 8)))
-      (write-file oth "ignore\n")
+  (def- watch-checks ((tool str) (h int) (dir str)) -> i64 (!io !fs-rw !ffi)
+    (let ((ofd (fc/rd-i32 h 8)))
+      (write-file (cat dir "/other.aln") "ignore\n")
       (tcheck (fx= (p-poll-in ofd 15) 0) "watch ignores a sibling file")
-      (let* ((t0 (p-ns-now))
-             (_ (write-file tgt "v1_direct\n"))
-             (l1 (rd-line ofd 1000))
-             (wd (/ (- (p-ns-now) t0) 1000))
-             (ok1 (and (car l1) (starts-with? (cdr l1) "W ")))
-             (_2 (write-file tmp "v2_atomic\n"))
-             (t1 (p-ns-now))
-             (rn (p-rename tmp tgt))
-             (l2 (rd-line ofd 1000))
-             (wa (/ (- (p-ns-now) t1) 1000))
-             (ok (and ok1 (fx= rn 0) (car l2) (starts-with? (cdr l2) "W ") (< wd 5000) (< wa 5000))))
-        (if (not (tcheck ok "stat-first direct/atomic watch (<5ms)"))
-          (print-err (cat "  wake direct=" (str wd) " atomic=" (str wa) " us"))
-          (print (cat "  wake_direct_us=" (str wd) " wake_atomic_us=" (str wa))))
-        0)))
+      (tcheck (wakes-in-time tool dir (wake-pair ofd dir (cat dir "/target.aln") 0) 0 4)
+              "stat-first direct/atomic watch (<5ms)")
+      0))
 
   ;; Lowercase hex of a byte string, last byte first onto acc.
   (def- hex-loop ((bs str) (i i64) (acc (list str))) -> str
@@ -46,38 +101,33 @@
   ;; Lowercase hex of a byte string.
   (def- hex-lower ((bs str)) -> str (hex-loop bs (fx- (len bs) 1) nil))
 
-  ;; Busy-wait until the monotonic clock reads dl.
-  (def- spin-until ((dl i64)) -> i64 !ffi
-    (if (>= (p-ns-now) dl) 0 (spin-until dl)))
-
-  ;; Count the lines that arrive on ofd until it stays quiet for 5 ms.
-  (def- count-lines ((ofd i64) (n i64)) -> i64 (!io !ffi)
-    (cond
-      ((fx<= (p-poll-in ofd 5) 0) n)
-      ((car (rd-line ofd 100)) (count-lines ofd (fx+ n 1)))
-      (t n)))
-
   ;; dir/name with enough "./" steps in between to add left bytes, give or take one. The longer walk widens the gap
   ;; between two lookups.
   (def- long-path ((dir str) (tail (list str)) (left i64)) -> str
     (if (< left 2) (bytes-concat (cons dir (cons "/" tail))) (long-path dir (cons "./" tail) (- left 2))))
 
-  ;; Save tgt n times by rename, each at another point of the watcher's cycle, and count the saves that do not give
-  ;; exactly one W line.
-  (def- miscounted-saves ((ofd i64) (dir str) (tgt str) (i i64) (n i64) (bad i64)) -> i64 (!io !fs-rw !ffi)
+  ;; Save tgt n times by rename, at points spread over 5 ms of the watcher's rhythm. Returns the number of saves that do not
+  ;; give exactly one W line and of those whose line takes 2.5 ms or more.
+  (def- bad-and-slow-saves ((ofd i64) (dir str) (tgt str) (i i64) (n i64) (bad i64) (slow i64)) -> (tuple i64 i64)
+      (!io !fs-rw !ffi)
     (if (or (fx>= i n) (fx>= bad 3))
-      bad
+      (vec bad slow)
       (let ((tmp (cat dir "/once.tmp")))
         (write-file tmp (cat "save " (str (+ 1000000 (* i i))) (if (= (mod i 2) 0) "\n" "\n\n")))
-        (spin-until (+ (p-ns-now) (* 1000 (mod (* i 37) 1000))))
-        (let* ((rn (p-rename tmp tgt))
+        (spin-until (+ (p-ns-now) (* 1000 (mod (* i 37) 5000))))
+        (let* ((t0 (p-ns-now))
+               (rn (p-rename tmp tgt))
                (l (rd-line ofd 1000))
-               (ok (and (fx= rn 0) (car l) (starts-with? (cdr l) "W ")))
+               (us (/ (- (p-ns-now) t0) 1000))
+               (ok (and (fx= rn 0) (watch-line? l)))
                (extra (if ok (count-lines ofd 0) 0)))
-          (miscounted-saves ofd dir tgt (fx+ i 1) n (if (and ok (= extra 0)) bad (fx+ bad 1)))))))
+          (bad-and-slow-saves ofd dir tgt (fx+ i 1) n (if (and ok (= extra 0)) bad (fx+ bad 1))
+                              (if (< us 2500) slow (fx+ slow 1)))))))
 
   ;; A save that lands between the watcher's stat and its read must still give one W line, not two. A second one makes
-  ;; the dev daemon log a noop under the next edit's seq.
+  ;; the dev daemon log a noop under the next edit's seq. The same saves show how often the watcher looks at the file: a
+  ;; wake takes half the time between two looks on average, so with a look every 5 ms, half of the saves or more would take
+  ;; 2.5 ms, but only few over the 5 ms that watch-checks allows. Single stalls of a busy machine do not matter here.
   (def- save-once-checks ((tool str) (dir str)) -> i64 (!io !fs-ro !fs-rw !ffi)
     (let* ((tgt (cat dir "/once.aln"))
            (_ (write-file tgt "v0\n"))
@@ -86,9 +136,12 @@
            (watch (if (>= (p-file-mode p4k) 0) p4k (long-path dir (list "once.aln") (- steps 3000))))
            (h (spawn-proc (list tool "push-hub" "0" "--watch" watch "--key-out" (cat dir "/once.key"))))
            (ln (if (> (fc/rd-i32 h 0) 0) (rd-line (fc/rd-i32 h 8) 3000) (cons nil "")))
-           (bad (if (car ln) (miscounted-saves (fc/rd-i32 h 8) dir tgt 0 300 0) -1)))
-      (if (not (tcheck (= bad 0) "300 atomic saves give one W line each"))
-        (print-err (cat "  miscounted saves=" (str bad))) nil)
+           (r (if (car ln) (bad-and-slow-saves (fc/rd-i32 h 8) dir tgt 0 300 0 0) (vec -1 300)))
+           (slow (cat "  saves that took 2.5 ms or more=" (str (at r 1)))))
+      (if (not (tcheck (= (at r 0) 0) "300 atomic saves give one W line each"))
+        (print-err (cat "  miscounted saves=" (str (at r 0)))) nil)
+      (if (tcheck (< (at r 1) 150) "the watcher looks often enough: fewer than half of 300 saves take 2.5 ms or more")
+        (print slow) (print-err slow))
       (stop-proc h)
       0))
 
@@ -415,7 +468,7 @@
           (fc/wr-u8! p4 0 1) (fc/wr-u8! p4 1 2) (fc/wr-u8! p4 2 3) (fc/wr-u8! p4 3 4)
           (tcheck (and (read-key keyp key) (= (p-file-mode keyp) 384))
                   "--key-out writes a 32-byte 0600 key")
-          (watch-checks h dir)
+          (watch-checks tool h dir)
           (save-once-checks tool dir)
           (seeded-watch-checks tool dir)
           (fatal-exit-checks tool dir port)

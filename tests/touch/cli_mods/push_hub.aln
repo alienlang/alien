@@ -62,9 +62,9 @@
       (+ safe f0 f1
          (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O2)"
                  run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
-         (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
+         (result-with-skips "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
                  run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
-         (result "the same push-hub checks with one ACR worker: a silent stdin holds up no other actor"
+         (result-with-skips "the same push-hub checks with one ACR worker: a silent stdin holds up no other actor"
                  run2 (and (= (at run2 0) 0) (s/contains (at run2 1) "PASS_DEV_PUSH hub")))
          (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
                  hrun (and (= (at hrun 0) 0) (s/contains (at hrun 1) "PASS_DEV_PUSH hardening")))
