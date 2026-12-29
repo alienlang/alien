@@ -258,18 +258,15 @@
   ;; Lexicographic unsigned byte compare of a and b.
   (def- bytes-cmp ((a str) (b str)) -> i64 (bytes-cmp-loop a b 0 (len a) (len b)))
 
-  ;; True iff finite f64 r is negative zero (-0.0, IEEE-754 sign bit set and all other bits zero).
-  (def- is-neg-zero-p ((r f64)) -> bool (sl/dbm-neg-zero-p r))
-
   ;; Canonicalize a DbVal (converts -0.0 to +0.0 per section 6.1).
   (def- canon-dbval ((v dbt/DbVal)) -> dbt/DbVal
-    (match v ((dbt/DbReal r) (if (is-neg-zero-p r) (dbt/DbReal 0.0) v)) (_ v)))
+    (match v ((dbt/DbReal r) (if (sl/dbm-neg-zero-p r) (dbt/DbReal 0.0) v)) (_ v)))
 
   ;; Canonicalize a CellReg (converts DbReal(-0.0) to +0.0).
   (def- canon-cellreg ((r CellReg)) -> CellReg
     (match (cellreg-val r)
       ((CellValVal (dbt/DbReal x))
-       (if (is-neg-zero-p x) (make-cellreg (cellreg-ver r) (CellValVal (dbt/DbReal 0.0))) r))
+       (if (sl/dbm-neg-zero-p x) (make-cellreg (cellreg-ver r) (CellValVal (dbt/DbReal 0.0))) r))
       (_ r)))
 
   ;; Compute length of vals after stripping trailing DbNull entries (section 9.6 canonical tuple rule, tail-rec).
@@ -295,6 +292,7 @@
 
   ;; Commutative, associative, idempotent join on CellReg by `(ver, delete-dominant rank, canonical value)` (Proof P1).
   ;; Always returns canonicalized DbReal (+0.0, never -0.0) so equal-version signed-zero ties are strictly commutative.
+  ;; Structurally equal values share identical canonical bytes, so the equal fast path skips both encodings.
   (def cell-reg-join ((a CellReg) (b CellReg)) -> CellReg
     (let ((vc (regver-cmp (cellreg-ver a) (cellreg-ver b))))
       (canon-cellreg
@@ -303,7 +301,7 @@
                      (match (cellreg-val a)
                        ((CellValVal va)
                         (match (cellreg-val b)
-                          ((CellValVal vb) (fx>= (bytes-cmp (canon-dbval-bytes va) (canon-dbval-bytes vb)) 0))
+                          ((CellValVal vb) (or (equal va vb) (fx>= (bytes-cmp (canon-dbval-bytes va) (canon-dbval-bytes vb)) 0)))
                           (_ nil)))
                        (_ t))))
           a
@@ -329,7 +327,7 @@
                      (del cols cid)
                      (match (cellreg-val r)
                        ((CellValVal (dbt/DbReal x))
-                        (if (is-neg-zero-p x) (put cols cid (canon-cellreg r)) cols))
+                        (if (sl/dbm-neg-zero-p x) (put cols cid (canon-cellreg r)) cols))
                        (_ cols)))))
         (canonical-cols (cdr ks) next))))
 
@@ -395,7 +393,7 @@
               (or (not (val/collimit-has-int-range lim))
                   (and (fx>= n (val/collimit-min-int lim)) (fx<= n (val/collimit-max-int lim))))))
         ((dbt/DbReal r)
-         (and (or (eq ty 'f64) (eq ty 'real)) (sl/dbm-f64-finite-p r) (not (is-neg-zero-p r))))
+         (and (or (eq ty 'f64) (eq ty 'real)) (sl/dbm-f64-finite-p r) (not (sl/dbm-neg-zero-p r))))
         ((dbt/DbBool _) (eq ty 'bool))
         ((dbt/DbText s)
          (and (or (eq ty 'str) (eq ty 'text)) (sl/dbm-utf8-valid-p s) (len-fits-p lim (len s))))
@@ -495,6 +493,7 @@
 
   ;; Commutative, associative, idempotent join of two RowGranRows sharing pk (Proof P1/P2). Always returns
   ;; canonicalized DbReal (+0.0, never -0.0) so equal-version signed-zero ties are strictly commutative.
+  ;; Structurally equal tuples share identical canonical bytes, so the equal fast path skips both encodings.
   (def row-gran-join ((a RowGranRow) (b RowGranRow)) -> RowGranRow
     (let ((vc (regver-cmp (rowgranrow-ver a) (rowgranrow-ver b))))
       (canon-rowgran
@@ -503,7 +502,7 @@
                      (match (rowgranrow-val a)
                        ((RowRegAlive va)
                         (match (rowgranrow-val b)
-                          ((RowRegAlive vb) (fx>= (bytes-cmp (canon-row-tuple-bytes va) (canon-row-tuple-bytes vb)) 0))
+                          ((RowRegAlive vb) (or (equal va vb) (fx>= (bytes-cmp (canon-row-tuple-bytes va) (canon-row-tuple-bytes vb)) 0)))
                           (_ nil)))
                        (_ t))))
           a
@@ -524,7 +523,7 @@
   ;; True iff no element of vs[i..n) is non-canonical DbReal(-0.0) (100% tail-recursive).
   (def- vals-no-neg-zero-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
     (or (fx>= i n)
-        (and (match (vec-ref vs i) ((dbt/DbReal r) (not (is-neg-zero-p r))) (_ t))
+        (and (match (vec-ref vs i) ((dbt/DbReal r) (not (sl/dbm-neg-zero-p r))) (_ t))
              (vals-no-neg-zero-p vs (fx+ i 1) n))))
 
   ;; Read visible DbRow from a validated RowGranRow using pre-validated pk-idx (avoids per-row schema re-check).
