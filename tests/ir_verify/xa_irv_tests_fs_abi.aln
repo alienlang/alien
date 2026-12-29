@@ -717,6 +717,11 @@
                 (list (cat "a64-lane-" nm) "a64" form rt (equal want "") want)))))
     (list
       (funcall f "apart-pos" "" read "")
+      ;; The buffer itself may travel in `x6` or `x7`, and the audit still checks what those registers hold.
+      (funcall f "buffer-in-x6-pos" "(mov-rr 6 24)" read "")
+      (funcall f "buffer-in-x7-pos" "(mov-rr 7 24)" read "")
+      (funcall f "frame-in-x6" "(mov-rr 6 29)" read "non-alloca frame/stack pointer passed in x6 to extern-c c")
+      (funcall f "frame-in-x7" "(mov-rr 7 29)" read "non-alloca frame/stack pointer passed in x7 to extern-c c")
       ;; C owns both argument words, so none may be read back, whatever it held.
       (funcall f "clean-argument" "(stp-off 31 31 31 0)" "(ldr-x 0 31 0) (add-i 31 31 16)" own)
       (funcall f "argument-itself" "" "(ldr-x 0 31 0) (add-i 31 31 16)" own)

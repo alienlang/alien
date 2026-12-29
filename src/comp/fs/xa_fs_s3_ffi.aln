@@ -45,6 +45,14 @@
   (let ((w (if (null env) nil (xa-sb-get-val "xa-s-ptr-w" env))))
     (if (and (numberp w) (fx= w 4)) 4 8)))
 
+;; Integer argument registers of the target in `env`: 8 on AArch64 (`x0..x7`), else 6 (SysV `rdi..r9`; Wasm32, Win64
+;; and a target-free expansion keep the conservative 6). A stack object keeps its word index below this count.
+(def xa-fs-p3-nregs (env)
+  (let ((sctx (if (null env) nil (xa-sb-get-val "xa-s-sctx" env))))
+    (if (and (vecp sctx) (fx> (vec-len sctx) 7) (equal (vec-ref sctx 7) "aarch64")) 8 6)))
+;; Refuse a stack object in a stack-spilled argument slot; `msg` ends with `>= ` and the target's register count closes it.
+(def xa-fs-p3-slot-err (msg env) (error (cat msg (cat (str (xa-fs-p3-nregs env)) ")"))))
+
 ;; Fail closed if `ty` is a non-escaping `stack-ptr` or `stack-ptr-table` attempting to escape in `ctx`.
 (def- xa-fs-p3-check-no-escape (ty ctx)
   (cond
@@ -811,8 +819,8 @@
                    (error "Alien-S: local-buf cannot be passed to non-:borrowed call-fn-ptr parameter"))
                   ((and (not allow-sptr) (xa-fs-s3-bor-root-p sl))
                    (error "Alien-S: :borrowed slice cannot be passed to non-:borrowed call-fn-ptr parameter"))
-                  ((and (xa-fs-p3-is-lbuf-p sl) (fx>= widx 6))
-                   (error "Alien-S: local-buf cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= 6)"))
+                  ((and (xa-fs-p3-is-lbuf-p sl) (fx>= widx (xa-fs-p3-nregs env)))
+                   (xa-fs-p3-slot-err "Alien-S: local-buf cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= " env))
                   (t t)))
               (snm (cond ((and (fx>= (xa-list-len sl) 6) (stringp (nth 5 sl))) (nth 5 sl))
                          ((and (fx>= (xa-list-len sl) 5) (stringp (nth 4 sl))) (nth 4 sl))
@@ -841,8 +849,8 @@
                (error "Alien-S: stack-ptr-table cannot be passed to non-:borrowed call-fn-ptr parameter"))
               ((not (eq el 'c-ptr))
                (error "Alien-S: stack-ptr-table may only pass to (ptr c-ptr [mut]) extern-c/callback parameter (not c-ptr / (ptr void))"))
-              ((fx>= widx 6)
-               (error "Alien-S: stack-ptr-table cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= 6)"))
+              ((fx>= widx (xa-fs-p3-nregs env))
+               (xa-fs-p3-slot-err "Alien-S: stack-ptr-table cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= " env))
               (t (cons (cdr pt) seen1))))
            ((xa-fs-p3-sptr-ty-p aty)
             (cond
@@ -857,8 +865,8 @@
                            (format-sexp k) ", got " (format-sexp aty))))
               ((and (>= (xa-fs-p3-sptr-bsz aty) 0) (< (xa-fs-p3-sptr-bsz aty) (xa-fs-p3-sptr-need-bytes el env)))
                (error "Alien-S: bounded stack-ptr has insufficient remaining byte extent for :borrowed/extern-c parameter"))
-              ((fx>= widx 6)
-               (error "Alien-S: stack-ptr cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= 6)"))
+              ((fx>= widx (xa-fs-p3-nregs env))
+               (xa-fs-p3-slot-err "Alien-S: stack-ptr cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= " env))
               (t (cons (cdr pt) seen1))))
            ((and (xa-air-rt-s-ptr-ast-p aty) (eq el 'void) (xa-air-rt-s-elem-has-ptr-p (nth 1 aty) stbl))
             (error "Alien-S: cannot pass pointer-bearing struct to c-ptr / (ptr void) extern-c/callback parameter"))
@@ -899,8 +907,8 @@
                          (error "Alien-S: local-buf cannot be passed to non-:borrowed call-fn-ptr slice parameter"))
                         ((and is-cfp (xa-fs-s3-bor-root-p sl))
                          (error "Alien-S: :borrowed slice cannot be passed to non-:borrowed call-fn-ptr slice parameter"))
-                        ((and (xa-fs-p3-is-lbuf-p sl) (fx>= widx 6))
-                         (error "Alien-S: local-buf cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= 6)"))
+                        ((and (xa-fs-p3-is-lbuf-p sl) (fx>= widx (xa-fs-p3-nregs env)))
+                         (xa-fs-p3-slot-err "Alien-S: local-buf cannot be passed in a stack-spilled extern-c/callback argument slot (word index >= " env))
                         (t t)))
                  (snm (cond ((and (fx>= (xa-list-len sl) 6) (stringp (nth 5 sl))) (nth 5 sl))
                             ((and (fx>= (xa-list-len sl) 5) (stringp (nth 4 sl))) (nth 4 sl))

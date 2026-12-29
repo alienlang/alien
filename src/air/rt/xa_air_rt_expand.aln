@@ -2568,8 +2568,8 @@
                (cond
                  ((not (eq el 'c-ptr))
                   (error "Alien-S: call-leaf :borrowed stack-ptr-table requires (ptr c-ptr [mut]) parameter (not c-ptr / (ptr void))"))
-                 ((fx>= widx 6)
-                  (error "Alien-S: stack-ptr-table cannot be passed in a stack-spilled call-leaf argument slot (word index >= 6)"))
+                 ((fx>= widx (xa-fs-p3-nregs env))
+                  (xa-fs-p3-slot-err "Alien-S: stack-ptr-table cannot be passed in a stack-spilled call-leaf argument slot (word index >= " env))
                  (t (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (fx+ widx 1) (cons (cdr pt) acc) ext-p))))
               ((not (xa-fs-p3-any-ptr-ty-p aty))
                (error "Alien-S: call-leaf :borrowed parameter requires a ptr or stack-ptr argument"))
@@ -2585,8 +2585,8 @@
               ;; A `:borrowed` parameter of this leaf is no stack address here: only a module with `--allow-extern-c` can pass one.
               ((and (xa-fs-p3-sptr-ty-p aty) (not own-p) (not (xa-sb-get-val "xa-s-allow-ext" env)))
                (error "Alien-S: passing stack-ptr to raw :borrowed (ptr ...) parameter requires --allow-extern-c"))
-              ((and (xa-fs-p3-sptr-ty-p aty) (fx>= widx 6) (xa-sb-get-val "xa-s-allow-ext" env))
-               (error "Alien-S: stack-ptr cannot be passed in a stack-spilled call-leaf argument slot (word index >= 6)"))
+              ((and (xa-fs-p3-sptr-ty-p aty) (fx>= widx (xa-fs-p3-nregs env)) (xa-sb-get-val "xa-s-allow-ext" env))
+               (xa-fs-p3-slot-err "Alien-S: stack-ptr cannot be passed in a stack-spilled call-leaf argument slot (word index >= " env))
               (t (xa-air-rt-s-call-args (cdr args) (cdr kinds) env fs seen1 (fx+ widx 1) (cons (cdr pt) acc) ext-p)))))
          ((or (xa-air-rt-s-ptr-ast-p k) (xa-air-rt-s-cfn-ty-p k))
           (let* ((ptr-p (xa-air-rt-s-ptr-ast-p k))
