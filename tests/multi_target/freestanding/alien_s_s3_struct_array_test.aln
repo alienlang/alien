@@ -890,9 +890,10 @@
   (test-s6-cneg alien d "eo-bad-size" "(extern-object g u64 :count 2 mut)\n(def f () -> i64 (return (load-u64 g 0)))\n" (list "--allow-extern-object" "g:8:8:mut") "size 16 !=")
   (test-s6-cneg alien d "eo-no-mut" "(extern-object g u64 mut)\n(def f () -> i64 (return (load-u64 g 0)))\n" (list "--allow-extern-object" "g:8:8") "requires :mut")
   (test-s6-cneg alien d "static-trans-nonbor" "(static-buf sb 16)\n(extern-leaf ext_f ((s (slice u8))) -> i64)\n(def- mid ((s (slice u8))) -> i64 (return (call-leaf ext_f s)))\n(def f () -> i64 (return (call-leaf mid sb)))\n" (list "--allow-static-mut" "--allow-extern-leaf" "ext_f") "reaches non-:borrowed")
-  ;; const-ptr-table rejected on wasm32-none
+  ;; const-ptr-table lowers on wasm32-none (reloc.DATA + Elem + imported indirect table): the same
+  ;; program that used to be rejected as non-wasm32 now assembles to a valid wasm32-none object.
   (write-file (cat d "/s6_w32_pt.aln") "(def g () -> i64 (return 0))\n(const-ptr-table ptbl ((leaf-addr g)))\n(def f () -> i64 (return (table-ref ptbl 0)))\n")
-  (s8a-fail "s6 cneg: const-ptr-table on wasm32-none" "not wasm32-none"
+  (s8a-ok "s6 cneg: const-ptr-table lowers on wasm32-none"
     (list alien "--target" "wasm32-none" "--file" (cat d "/s6_w32_pt.aln") "--out-obj" (cat d "/s6_w32_pt.o")))
   t)
 

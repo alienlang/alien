@@ -1071,7 +1071,7 @@
 (def xa-be-wasm-p3-enc-tbl-sym (has-tbl tbl-si st-acc smap)
   (if (not has-tbl)
     (cons st-acc smap)
-    (cons (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 16 (cons 5 st-acc)))
+    (cons (xa-obj-wasm-uleb 0 (xa-obj-wasm-uleb 144 (cons 5 st-acc)))
           (put smap tbl-si "__indirect_function_table"))))
 
 ;; Map one `extern-c` scalar/pointer/c-fn type into `(cons wasm-vt ptr-p)` (Clang Wasm32 C ABI).

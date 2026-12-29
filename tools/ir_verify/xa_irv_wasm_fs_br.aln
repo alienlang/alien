@@ -142,7 +142,7 @@
 (def xwf-br-check-frame-sp ((iv vec) (sc any) (f i64) (np i64) (m any) (pol any) (fnm str) (pr any)) -> vec
   (let ((gg (get sc "gget")) (gs (get sc "gset")) (ss (get sc "spr-set")) (smut (get pol "smut")))
     (cond
-      ((and (null gs) (has (get m "exp-fns") f) (xwf-br-sp-wrap-p iv np m))
+      ((and (null gs) (or (has (get m "exp-fns") f) (has (get m "addr-fns") f)) (xwf-br-sp-wrap-p iv np m))
        (vec 0 3 pr nil nil))
       ((null gg)
        (let* ((zu (xwf-br-zero-unwinds iv gs m fnm (map) (map)))
@@ -701,14 +701,16 @@
            (traps1 (if (at a 12) (put traps u t) traps)))
       (xwf-br-scan-aud (cdr aud) wraps1 coms1 ua1 gaps1 traps1 m))))
 
-;; Enforce `sp-unwind` wrapper exclusivity: never in `addr-fns` (table/elem/reloc), never directly called, never `ref.func`'d.
-(def- xwf-br-check-wraps ((aud list) (wraps map) (m any)) -> i64
+;; Enforce `sp-unwind` wrapper exclusivity: never in `addr-fns` (table/elem/reloc), never directly called, never `ref.func`'d,
+;; except as designated const-ptr-table dispatch targets (`pt-fns`: Elem/reloc.DATA of a `(const-ptr-table ...)`).
+(def- xwf-br-check-wraps ((aud list) (wraps map) (m any) (pol any)) -> i64
   (if (fx= (map-len wraps) 0)
     0
-    (let ((nfi (xwf-mget m "nfimp")) (af (get m "addr-fns")))
+    ;; L1: the const-ptr-table dispatch exemption applies only under `--allow-const-ptr-table`.
+    (let ((nfi (xwf-mget m "nfimp")) (af (get m "addr-fns")) (pf (if (and (get pol "cpt") (mapp (get m "pt-fns"))) (get m "pt-fns") (map))))
       (map-fold (lambda (_acc u _v)
-                  (if (has af (fx+ u nfi))
-                    (xwf-die (cat (xwf-fname m (fx+ u nfi)) ": sp-unwind wrapper must not appear in a table or ref.func"))
+                  (if (and (has af (fx+ u nfi)) (not (has pf (fx+ u nfi))))
+                    (xwf-die (cat (xwf-fname m (fx+ u nfi)) ": sp-unwind wrapper must not appear in a table or ref.func (outside a const-ptr-table)"))
                     0))
         0 wraps)
       (xwf-br-check-wrap-refs aud wraps nfi m))))
@@ -754,11 +756,13 @@
 (def- xwf-br-seed-callees ((coms list) (adj vec) (wl list)) -> list
   (if (null coms) wl (xwf-br-seed-callees (cdr coms) adj (xwf-br-push-edges (at adj (car coms)) wl (map)))))
 
-;; Build reverse adjacency vector `radj` in O(V + E).
-(def- xwf-br-rev-adj ((u i64) (nd i64) (adj vec) (radj !vec)) -> vec
+;; Build reverse adjacency vector `radj` in O(V + E). Edges out of an `sp-unwind` wrapper are dropped:
+;; the wrapper is a whole-entry unwind boundary, so its callers do not "reach" code behind it for the
+;; externally-callable check below (calling the wrapper IS the entry path).
+(def- xwf-br-rev-adj ((u i64) (nd i64) (adj vec) (radj !vec) (wraps map)) -> vec
   (if (fx>= u nd)
     radj
-    (xwf-br-rev-adj (fx+ u 1) nd adj (xwf-br-rev-edges u (at adj u) radj))))
+    (xwf-br-rev-adj (fx+ u 1) nd adj (if (has wraps u) radj (xwf-br-rev-edges u (at adj u) radj)) wraps)))
 
 (def- xwf-br-rev-edges ((u i64) (es list) (radj !vec)) -> !vec
   (if (null es) radj (xwf-br-rev-edges u (cdr es) (vec-set radj (car es) (cons u (at radj (car es)))))))
@@ -782,13 +786,14 @@
     (if (null anc-traps)
       0
       (let* ((nd (vec-len adj))
-             (radj (xwf-br-rev-adj 0 nd adj (vec-make nd nil)))
-             (can-reach (xwf-br-reach-dfs anc-traps radj (map)))
+             (radj (xwf-br-rev-adj 0 nd adj (vec-make nd nil) wraps))
+             (can-reach (xwf-br-reach-dfs anc-traps radj (map))) 
              (exp-fns (get m "exp-fns")))
         (map-fold (lambda (_acc u _v)
-                    (if (and (has exp-fns (fx+ u nfi)) (not (has wraps u)))
+                    (if (and (or (has exp-fns (fx+ u nfi)) (has (get m "addr-fns") (fx+ u nfi)))
+                             (not (has wraps u)))
                       (xwf-die (cat (xwf-fname m (fx+ u nfi))
-                                    ": exported function reaching trapping callee under committed-frame ancestor must be an sp-unwind wrapper"))
+                                    ": externally callable function (exported or table-addressed) reaching trapping callee under committed-frame ancestor must be an sp-unwind wrapper"))
                       0))
           0 can-reach)))))
 
@@ -870,7 +875,7 @@
 (def xwf-br-verify-mod ((aud list) (order list) (adj vec) (opm any) (m any) (pol any)) -> map
   (let* ((allow-br (not (null (get pol "br"))))
          (sa (xwf-br-scan-aud aud (map) nil nil (map) (map) m))
-         (_w (xwf-br-check-wraps aud (at sa 0) m))
+         (_w (xwf-br-check-wraps aud (at sa 0) m pol))
          (_at (if allow-br
                 (xwf-br-check-anc-traps (at sa 1) (at sa 0) (at sa 2) (at sa 3) (at sa 4) adj m)
                 0))
@@ -1201,3 +1206,120 @@
      (xav-a64-vbit (xav-i2 ins)))
     (v-eor (xav-a64-vbit (if (fx= (xav-list-len ins) 4) (xav-i1 ins) (xav-i2 ins))))
     (else 0)))
+;;; ============================================================================
+;;; Section 4b: Const Pointer-Table (`.rodata.ptrs.*` / `reloc.DATA`) Agreement
+;;; ============================================================================
+;;; (moved from `xa_irv_wasm_fs.aln` to keep that file under the 3000-line cap; referenced from
+;;; `xwf-check-relocs` there).
+
+;; Collect the function indices targeted by `n` `reloc.DATA` `R_WASM_TABLE_INDEX_I32` entries, in file order.
+(def- xwf-data-fns ((b u8-vec) (p i64) (e i64) (n i64) (m any) (acc list)) -> list
+  (if (fx<= n 0)
+    (reverse acc)
+    (let* ((ty (xwf-byte b p e))
+           (orr (xwf-u32 b (fx+ p 1) e))
+           (xr (xwf-u32 b (cdr orr) e))
+           (ar (if (or (fx= ty 3) (fx= ty 4) (fx= ty 5)) (xwf-s32 b (cdr xr) e) (cons 0 (cdr xr))))
+           (tf (if (fx= ty 2) (xwf-reloc-sym m 2 (car xr)) nil)))
+      (xwf-data-fns b (cdr ar) e (fx- n 1) m (if (vecp tf) (cons (at tf 3) acc) acc)))))
+
+;; Set-map of indexes in list `xs` added onto `m`.
+(def- xwf-fns-map ((xs list) (m any)) -> any (if (null xs) m (xwf-fns-map (cdr xs) (put m (car xs) t))))
+
+;; `xs` deduplicated in first-use order (duplicate slots bind to one canonical Elem entry).
+(def- xwf-fns-dedup ((xs list) (m any) (acc list)) -> list
+  (cond ((null xs) (reverse acc)) ((has m (car xs)) (xwf-fns-dedup (cdr xs) m acc))
+    (t (xwf-fns-dedup (cdr xs) (put m (car xs) t) (cons (car xs) acc)))))
+
+;; True when any `WASM_SEGMENT_INFO` name in `si` is a const pointer-table (`.rodata.ptrs.*`) segment.
+(def- xwf-seginfo-pt-p ((si any) (i i64)) -> bool
+  (cond ((null si) nil) ((fx>= i (vec-len si)) nil) ((xwf-str-prefix-p (at si i) ".rodata.ptrs.") t)
+    (t (xwf-seginfo-pt-p si (fx+ i 1)))))
+
+;; True when list `xs` mentions every index of list `ys` (each at most once across `ys`).
+(def- xwf-fns-cover-p ((xs list) (ys list)) -> bool
+  (cond ((null ys) t) ((null xs) nil) ((fx= (car xs) (car ys)) (xwf-fns-cover-p (cdr xs) (cdr ys)))
+    (t (xwf-fns-cover-p (cdr xs) ys))))
+
+;; Length of list `xs`.
+(def- xwf-lst-len ((xs list) (n i64)) -> i64 (if (null xs) n (xwf-lst-len (cdr xs) (fx+ n 1))))
+
+;; `reloc.DATA` section record in stored `rs`, or nil when absent.
+(def- xwf-find-data-reloc ((rs list)) -> any
+  (cond ((null rs) nil) ((equal (at (car rs) 0) "reloc.DATA") (car rs)) (t (xwf-find-data-reloc (cdr rs)))))
+
+;; End-of-relocs const pointer-table invariants (fail closed), run under `--allow-const-ptr-table` on any
+;; module with a table import or Elem segment plus a DATA segment carrying `reloc.DATA` candidates, so forged
+;; tables are refused regardless of the `.rodata.ptrs.*` segment name (a renamed
+;; `.rodata.fake.*` cannot bypass them). A passive/declarative Elem beside the single active segment, a
+;; second Elem segment at any offset including -1, and a table import with no Elem/`reloc.DATA` at all are
+;; refused; so are a missing `reloc.DATA`, a missing Elem, an offset other than 1, and a function-list
+;; mismatch. The Elem offset and total item count are checked for EVERY single-segment Elem (empty and
+;; `ref.null`-only segments included), and an imported table with no Elem segment needs a type-2
+;; `R_WASM_TABLE_INDEX_I32` entry in `reloc.DATA`, not merely any `reloc.DATA` entry. The whole agreement
+;; runs only under `--allow-const-ptr-table`: without the flag every object verifies exactly as on main
+;; (ordinary C callbacks with a table import plus data stay accepted; C tables keep the legacy slot rules
+;; in `xwf-data-reloc`). The table-minimum check is pure-Alien only (1+items; Clang tables use min 2 for
+;; 2 items). With the flag, mixing C extern imports is refused as pure-Alien-only.
+(def- xwf-check-pt-agree ((m any) (pol any) (b u8-vec)) -> any
+  (cond
+    ;; Pure-Alien only: `--allow-const-ptr-table` must not be mixed with C extern imports.
+    ((and (get pol "cpt") (not (null (get pol "extc"))))
+     (xwf-die "--allow-const-ptr-table is for pure Alien modules only (it cannot be combined with --allow-extern-c C objects; verify each object class separately)"))
+    ;; H1: without the flag, accept exactly what main accepts (no new audit on C objects).
+    ((not (get pol "cpt")) m)
+    ;; No indirect-table setup at all: nothing to check.
+    ((and (fx= (xwf-mget m "ntab") 0) (fx= (xwf-mget m "elem-cnt") 0)) m)
+    ;; Table import/Elem without any DATA segment (code-only C indirect calls): not a const table.
+    ((or (null (get m "datas")) (fx= (vec-len (get m "datas")) 0)) m)
+    (t
+     (let* ((ef (get m "elem-fns")) (r (xwf-find-data-reloc (get m "relocs")))
+            (tf (if (null r) nil
+              (let* ((sr (xwf-u32 b (at r 1) (at r 2))) (cr (xwf-count b (cdr sr) (at r 2) (at r 0))))
+                (xwf-data-fns b (cdr cr) (at r 2) (car cr) m nil))))
+            (tfu (xwf-fns-dedup tf (map) nil)))
+       (cond
+         ((not (null (get m "elem-passive")))
+          (xwf-die (cat "passive or declarative element segment (flags " (str (get m "elem-passive")) ") is forbidden under --allow-const-ptr-table: only the single active segment at offset 1 may feed the indirect table")))
+         ((fx>= (xwf-mget m "elem-cnt") 2)
+          (xwf-die (cat "second element segment (segment count " (str (xwf-mget m "elem-cnt")) ") conflicts with the single const pointer-table initialization at offset 1: only one active element segment is permitted")))
+         ((and (fx>= (xwf-mget m "elem-cnt") 1) (not (fx= (get m "elem-off") 1)))
+          (xwf-die (cat "element segment offset " (str (get m "elem-off")) " must be 1 (slot 0 is null)")))
+         ;; L5: once counts match, one covering direction implies the other; the minimum check is pure-Alien only.
+         ((and (get pol "cpt") (fx>= (xwf-mget m "elem-cnt") 1) (fx< (get m "tabmin") (fx+ 1 (xwf-mget m "elem-items"))))
+          (xwf-die (cat "env.__indirect_function_table minimum " (str (get m "tabmin")) " is below 1 + element item count " (str (xwf-mget m "elem-items")) " (ref.null items occupy table slots)")))
+         ((and (fx>= (xwf-mget m "ntab") 1) (fx= (xwf-mget m "elem-cnt") 0) (null r))
+          (xwf-die "env.__indirect_function_table import without any element segment or reloc.DATA const pointer-table entries"))
+         ((and (fx>= (xwf-mget m "ntab") 1) (fx= (xwf-mget m "elem-cnt") 0) (null tfu))
+          (xwf-die "env.__indirect_function_table import without an element segment requires R_WASM_TABLE_INDEX_I32 entries in reloc.DATA"))
+         ((and (fx= (xwf-mget m "elem-cnt") 0) (pairp tfu))
+          (xwf-die "missing Elem section for const pointer-table reloc.DATA table-index entries"))
+         ((and (pairp ef) (null r)) (xwf-die "missing reloc.DATA for const pointer-table element entries"))
+         ((null r) m)
+         (t (cond
+           ((not (fx= (xwf-lst-len tfu 0) (xwf-lst-len ef 0))) (xwf-die (cat "element function count " (str (xwf-lst-len ef 0)) " disagrees with reloc.DATA table-index function count " (str (xwf-lst-len tfu 0)))))
+           ((not (xwf-fns-cover-p tfu ef)) (xwf-die "element function list disagrees with reloc.DATA table-index targets"))
+           (t (put m "pt-fns" (xwf-fns-map tfu (xwf-fns-map ef (map))))))))))))
+
+;; Linked-module const pointer-table policy (M1/M2): exactly the object rules, minus `reloc.DATA` (linked
+;; tables are final). Mixed `--allow-const-ptr-table` + `--allow-extern-c` is refused with the same diagnostic
+;; as objects; without the flag linked modules verify exactly as on main. Under the flag alone, a table needs
+;; the single active Elem segment at offset 1 (no passive/declarative segment, no second segment, and a table
+;; minimum covering 1 + every item); tableless linked modules pass through untouched.
+(def- xwf-check-linked-pt ((m any) (pol any)) -> any
+  (cond
+    ((and (get pol "cpt") (not (null (get pol "extc"))))
+     (xwf-die "--allow-const-ptr-table is for pure Alien modules only (it cannot be combined with --allow-extern-c C objects; verify each object class separately)"))
+    ((not (get pol "cpt")) m)
+    ((and (fx= (xwf-mget m "ntab") 0) (fx= (xwf-mget m "elem-cnt") 0)) m)
+    ((not (null (get m "elem-passive")))
+     (xwf-die (cat "passive or declarative element segment (flags " (str (get m "elem-passive")) ") is forbidden under --allow-const-ptr-table: only the single active segment at offset 1 may feed the indirect table")))
+    ((fx>= (xwf-mget m "elem-cnt") 2)
+     (xwf-die (cat "second element segment (segment count " (str (xwf-mget m "elem-cnt")) ") conflicts with the single const pointer-table initialization at offset 1: only one active element segment is permitted")))
+    ((and (fx>= (xwf-mget m "elem-cnt") 1) (not (fx= (get m "elem-off") 1)))
+     (xwf-die (cat "element segment offset " (str (get m "elem-off")) " must be 1 (slot 0 is null)")))
+    ((and (fx>= (xwf-mget m "elem-cnt") 1) (fx< (xwf-mget m "tabmin") (fx+ 1 (xwf-mget m "elem-items"))))
+     (xwf-die (cat "env.__indirect_function_table minimum " (str (get m "tabmin")) " is below 1 + element item count " (str (xwf-mget m "elem-items")) " (ref.null items occupy table slots)")))
+    ((and (fx>= (xwf-mget m "ntab") 1) (fx= (xwf-mget m "elem-cnt") 0))
+     (xwf-die "env.__indirect_function_table without any element segment is not a verifiable const pointer-table (linked table needs the single active Elem segment at offset 1)"))
+    (t (put m "pt-fns" (xwf-fns-map (get m "elem-fns") (map))))))

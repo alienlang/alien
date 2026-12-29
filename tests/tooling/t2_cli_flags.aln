@@ -4136,6 +4136,7 @@
         (vec "tests/multi_target/wasm32/wasm32_wave4uc_opt_test.aln" 120 nil)
         (vec "tests/multi_target/wasm32/wasm32_leaf_body_test.aln" 120 nil)
         (vec "tests/multi_target/wasm32/wasm32_simd_loop_speed_test.aln" 120 nil)
+        (vec "tests/multi_target/wasm32/wasm32_const_ptr_table_test.aln" 120 nil)
         (vec "tests/multi_target/wasm32/wasm32_wave4ub_opt_test.aln" 120 nil)
         (vec "tests/multi_target/wasm32/wasm_embedded_example_test.aln" 120 nil)
         (vec "tests/multi_target/wasm32/wasm32_unwind_protect_mv_gc_test.aln" 120 nil)

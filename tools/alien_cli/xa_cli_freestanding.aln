@@ -1533,8 +1533,12 @@
       ((and (stringp tm) (xac-starts-with-p tm "sym:")) (sub tm 4 (len tm)))
       (t nil))))
 
-;; Independent alien-ir-verify argv: `--verify-wasm-fs` over the staged `.o` on wasm32-none (with the static-storage and
-;; memory.grow opt-ins), else the MIR dump plus, for `--out-obj`, the staged relocatable object via `--obj-file`.
+;; Independent alien-ir-verify argv: `--verify-wasm-fs` over the staged `.o` on wasm32-none (with the static-storage
+;; and memory.grow opt-ins), else the MIR dump plus, for `--out-obj`, the staged relocatable object via `--obj-file`.
+;; The narrow `--allow-const-ptr-table` opt-in is NOT added here: `xac-fs-run-ir-verify` passes it only when the
+;; source declares a `(const-ptr-table ...)` and no `--allow-extern-c` is active, so modules without a pointer
+;; table verify exactly as strictly as before (`call_indirect`, `table.get`, `ref.func`, funcref/externref, and
+;; reserved symbols stay refused).
 (def- xac-fs-ir-verify-argv0 ((opts xac-Opts) (irv-bin str) (path str) (obj-path any)) -> xac-StrList
   (if (xac-fs-wasm-p opts)
     (xac-push-opt-flag
@@ -1625,6 +1629,24 @@
          (ents (if (car pr) (xac-fs-wasm-extc-scan (cdr pr) (map) nil) nil)))
     (if (null ents) "none" (xac-fs-join-comma ents nil))))
 
+;; M1: True when any parsed top-level form declares a `(const-ptr-table ...)` table. Decided from the
+;; parsed S-expression heads (never raw text), so `( const-ptr-table ...)` and `(\nconst-ptr-table ...)`
+;; match while comments and string literals never do.
+(def- xac-fs-has-cpt-form ((forms any)) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'const-ptr-table)) t)
+    (t (xac-fs-has-cpt-form (cdr forms)))))
+
+;; H2: True when the staged wasm32-none module needs `--allow-const-ptr-table` verification: the source
+;; declares a `(const-ptr-table ...)` and no `--allow-extern-c` C interop is active (mixed modules are
+;; refused at compile time; modules without a table verify exactly as on main, so `--verify-ir` with
+;; `--allow-extern-c` keeps passing). Decided from the parsed `forms` (whitespace-tolerant), never raw text.
+(def- xac-fs-needs-cpt-p ((opts xac-Opts) (forms any)) -> bool
+  (and (xac-fs-wasm-p opts)
+       (null (get opts "allow-extern-c"))
+       (xac-fs-has-cpt-form forms)))
+
 ;; Run independent Tier-B alien-ir-verify over the staged MIR dump (or staged wasm32-none `.o`) using the caller-authorized
 ;; extern-leaf allowlist (never auto-granted from source) and the scalar `extern-c` returns of source `forms` before publishing.
 (def- xac-fs-run-ir-verify ((opts xac-Opts) (irv-bin str) (mir-path str) (obj-path any) (ext-arg any) (src-bytes str) (forms any) (t0 i64)) -> (xac-Result i64) (!io !fs !exec !try)
@@ -1654,7 +1676,8 @@
                             (r5f (xac-fs-push-extc-scalars forms is-a64 apple-a64 (map) r5e)))
                        (xac-fs-push-cb-fp-args forms is-a64 pfx cbctx r5f))
                      r5e))))
-           (r7 (xac-push-opt-kv r6 "--allow-extern-leaf" ext-arg))
+           (r6c (xac-push-opt-flag r6 "--allow-const-ptr-table" (xac-fs-needs-cpt-p opts forms)))
+           (r7 (xac-push-opt-kv r6c "--allow-extern-leaf" ext-arg))
            (r8 (xac-fs-push-rep r7 "--allow-extern-object" (reverse (map-get-or opts "allow-extern-object-rev" nil))))
            (ex (sys-exec (reverse r8) ""))
            (rc (nth 0 ex))
