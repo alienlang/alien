@@ -1,0 +1,144 @@
+(import hsts_checked :as hsts)
+(import parity_buffers :as b)
+
+;; Validate a nonzero slice and compare scalar, metadata, canonical size, and writer checks.
+(def- val-span ((name str) (text str) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> any !io
+  (let* ((src (b/bytes (cat "#?!" text "z9")))
+         (meta (hsts/hsts-validate-into src start end flags ml md (i64-vec-make 13 77))))
+    (print (cat name "=" (b/meta-image meta) ":" (str (hsts/hsts-meta-rc meta))
+             ":" (str (hsts/hsts-check src start end flags ml md))
+             ":" (str (hsts/hsts-validate src start end flags ml md))
+             ":" (b/flag (hsts/hsts-valid? src start end flags ml md))
+             ":" (str (hsts/hsts-canonical-size src start end flags ml md))
+             ":" (str (hsts/hsts-meta-preload-eligible meta))))))
+
+;; Wrap text with fixed prefix "#?!" (3 bytes) and suffix "z9" (2 bytes).
+(def- val-row ((name str) (text str) (flags i64) (ml i64) (md i64)) -> any !io
+  (val-span name text 3 (fx+ 3 (len text)) flags ml md))
+
+;; Build n distinct extension directives "e0=1; e1=2; ...; " for extension-cap checks.
+(def- ext-prefix ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (ext-prefix (fx+ i 1) n (cat acc "e" (str i) "=" (str (fx+ i 1)) "; "))))
+
+;; Emit canonical header into a sentinel-filled buffer and inspect every byte.
+(def- emit-row ((name str) (text str) (flags i64) (ml i64) (md i64) (dlen i64) (wp i64)) -> any !io
+  (let* ((src (b/bytes (cat "#?!" text "z9")))
+         (chk (hsts/hsts-emit-canonical-check src 3 (fx+ 3 (len text)) flags ml md dlen wp))
+         (dst (hsts/hsts-emit-canonical-into src 3 (fx+ 3 (len text)) flags ml md (u8-vec-make dlen 165) wp)))
+    (print (cat name "=" (str chk) ":" (b/byte-image dst)))))
+
+;; Exercise hsts-fields-size and hsts-emit-from-fields-{check,into}.
+(def- fields-row ((name str) (age i64) (inc bool) (pre bool) (dlen i64) (wp i64)) -> any !io
+  (let* ((sz (hsts/hsts-fields-size age inc pre))
+         (chk (hsts/hsts-emit-from-fields-check age inc pre dlen wp))
+         (dst (hsts/hsts-emit-from-fields-into age inc pre (u8-vec-make dlen 170) wp)))
+    (print (cat name "=" (str sz) ":" (str chk) ":" (b/byte-image dst)))))
+
+;; Step through directives with the reusable 8-slot iterator workspace.
+(def- iter-loop ((src &u8-vec) (start i64) (end i64) (cur i64) (flags i64) (ml i64) (acc str)) -> str
+  (let* ((m (hsts/hsts-next-directive-into src start end cur flags ml (i64-vec-make 9 55)))
+         (rc (i64-vec-ref m 0))
+         (nxt (i64-vec-ref m 1))
+         (step (cat "[" (b/meta-image m) "]"))
+         (out (if (equal acc "") step (cat acc ";" step))))
+    (if (fx<= rc 0) out (iter-loop src start end nxt flags ml out))))
+
+;; Format one iterator trace over a nonzero slice.
+(def- iter-row ((name str) (text str) (flags i64) (ml i64)) -> any !io
+  (let ((src (b/bytes (cat "#?!" text "z9"))))
+    (print (cat name "=" (iter-loop src 3 (fx+ 3 (len text)) 3 flags ml "")))))
+
+;; Check flags boundary values -1, 0, 15, 16 on both predicate and validator.
+(def- flags-row ((flags i64)) -> any !io
+  (let ((src (b/bytes "#?!max-age=60z9")))
+    (print (cat "flags-" (str flags) "=" (b/flag (hsts/hsts-flags-valid? flags))
+             ":" (str (hsts/hsts-check src 3 13 flags 100 10))))))
+
+;; Run hsts_checked parity rows across validation, fields, emit, iterator, and errors.
+(def xa-cli-main () -> i64 !io
+  (flags-row -1)
+  (flags-row 0)
+  (flags-row 15)
+  (flags-row 16)
+  (val-row "basic-age-0" "max-age=0" 0 100 10)
+  (val-row "basic-age-1" "max-age=1" 4 100 10)
+  (val-row "forbid-zero" "max-age=0" 4 100 10)
+  (val-row "age-max" "max-age=999999999999" 0 100 10)
+  (val-row "age-overflow" "max-age=1000000000000" 0 100 10)
+  (val-row "age-quoted" "max-age=\"31536000\"" 0 100 10)
+  (val-row "age-quoted-empty" "max-age=\"\"" 0 100 10)
+  (val-row "age-quoted-unclosed" "max-age=\"60" 0 100 10)
+  (val-row "age-missing-val" "max-age" 0 100 10)
+  (val-row "age-empty-val" "max-age=" 0 100 10)
+  (val-row "age-non-digit" "max-age=6a0" 0 100 10)
+  (val-row "age-missing" "includeSubDomains; preload" 0 100 10)
+  (val-row "age-dup" "max-age=10; MAX-AGE=20" 0 100 10)
+  (val-row "inc-valued" "max-age=10; includeSubDomains=1" 0 100 10)
+  (val-row "preload-valued" "max-age=10; preload=1" 0 100 10)
+  (val-row "inc-dup" "max-age=10; includeSubDomains; includesubdomains" 0 100 10)
+  (val-row "preload-dup" "max-age=10; preload; PRELOAD" 0 100 10)
+  (val-row "preload-req-below" "max-age=31535999; includeSubDomains; preload" 8 100 10)
+  (val-row "preload-req-exact" "max-age=31536000; includeSubDomains; preload" 8 100 10)
+  (val-row "preload-req-above" "max-age=31536001; includeSubDomains; preload" 8 100 10)
+  (val-row "preload-req-no-pre" "max-age=31536000; includeSubDomains" 8 100 10)
+  (val-row "preload-req-no-inc" "max-age=31536000; preload" 8 100 10)
+  (val-row "preload-opt-below" "max-age=31535999; includeSubDomains; preload" 0 100 10)
+  (val-row "preload-opt-exact" "max-age=31536000; includeSubDomains; preload" 0 100 10)
+  (val-row "preload-opt-no-pre" "max-age=31536000; includeSubDomains" 0 100 10)
+  (val-row "preload-opt-no-inc" "max-age=31536000; preload" 0 100 10)
+  (val-row "preload-mixed-case" "  PRELOAD ;\tIncludeSubDomains ; Max-Age = 31536000  " 8 100 10)
+  (val-row "trail-semi-off" "max-age=60;" 0 100 10)
+  (val-row "trail-semi-on" "max-age=60;" 2 100 10)
+  (val-row "trail-semi-ws" "max-age=60; \t " 2 100 10)
+  (val-row "empty-dir" "max-age=60;;preload" 2 100 10)
+  (val-row "leading-semi" ";max-age=60" 2 100 10)
+  (val-row "bad-sep" "max-age=60 preload" 0 100 10)
+  (val-row "bad-name" "@max=60" 1 100 10)
+  (val-row "ext-off" "max-age=60; foo=bar" 0 100 10)
+  (val-row "ext-on-token" "max-age=60; foo=bar" 1 100 10)
+  (val-row "ext-on-bare" "max-age=60; foo" 1 100 10)
+  (val-row "ext-on-quoted" "foo=\"a;b\\\"c\\\\d\"; max-age=60" 1 100 10)
+  (val-row "ext-dup-ci" "foo=1; max-age=60; FOO=2" 1 100 10)
+  (val-row "ext-dup-after-quoted" "foo=\"x;bar=1\"; BAR=2; max-age=60" 1 100 10)
+  (val-row "ext-cap-15" (cat (ext-prefix 0 15 "") "max-age=60") 1 200 20)
+  (val-row "ext-cap-16" (cat (ext-prefix 0 16 "") "max-age=60") 1 200 20)
+  (val-row "ext-cap-17" (cat (ext-prefix 0 17 "") "max-age=60") 1 200 20)
+  (val-row "max-len-exact" "max-age=60" 0 10 10)
+  (val-row "max-len-short" "max-age=60" 0 9 10)
+  (val-row "max-dir-exact" "max-age=60; preload" 0 100 2)
+  (val-row "max-dir-short" "max-age=60; preload" 0 100 1)
+  (val-row "empty-input" "" 0 100 10)
+  (val-span "bad-span" "max-age=60" 5 4 0 100 10)
+  (val-span "bad-ml" "max-age=60" 3 13 0 -1 10)
+  (val-span "bad-md" "max-age=60" 3 13 0 100 -1)
+  (fields-row "fields-neg1" -1 nil nil 20 2)
+  (fields-row "fields-0" 0 nil nil 15 3)
+  (fields-row "fields-9" 9 nil nil 15 3)
+  (fields-row "fields-10" 10 nil nil 15 3)
+  (fields-row "fields-99" 99 nil nil 15 3)
+  (fields-row "fields-100" 100 nil nil 15 3)
+  (fields-row "fields-999" 999 t nil 35 2)
+  (fields-row "fields-1000" 1000 t nil 35 2)
+  (fields-row "fields-max" 999999999999 t t 55 2)
+  (fields-row "fields-over" 1000000000000 t t 55 2)
+  (fields-row "fields-short" 0 nil nil 11 3)
+  (fields-row "fields-exact" 0 nil nil 12 3)
+  (emit-row "emit-min-short" "max-age=0" 0 100 10 11 3)
+  (emit-row "emit-min-exact" "max-age=0" 0 100 10 12 3)
+  (emit-row "emit-min-extra" "max-age=0" 0 100 10 14 3)
+  (emit-row "emit-full-short" "preload; Max-Age=\"31536000\"; includeSubDomains; x=1" 1 100 10 46 3)
+  (emit-row "emit-full-exact" "preload; Max-Age=\"31536000\"; includeSubDomains; x=1" 1 100 10 47 3)
+  (emit-row "emit-full-extra" "preload; Max-Age=\"31536000\"; includeSubDomains; x=1" 1 100 10 50 3)
+  (emit-row "emit-invalid" "max-age=0" 4 100 10 20 3)
+  (emit-row "emit-min-guard-8" "" 0 100 10 11 3)
+  (emit-row "emit-min-guard-9" "" 0 100 10 12 3)
+  (iter-row "iter-basic" "max-age=\"60\"; includeSubDomains; preload" 0 100)
+  (iter-row "iter-ext" "max-age=60; x=\"a;b\";" 3 100)
+  (iter-row "iter-err-semi" "max-age=60;" 0 100)
+  (iter-row "iter-err-ext" "max-age=60; foo=bar" 0 100)
+  (print (cat "err-msgs=" (hsts/hsts-err-msg 0) "|" (hsts/hsts-err-msg -1) "|"
+           (hsts/hsts-err-msg -12) "|" (hsts/hsts-err-msg -13) "|"
+           (hsts/hsts-err-msg -14) "|" (hsts/hsts-err-msg -15)))
+  (print "complete")
+  0)
