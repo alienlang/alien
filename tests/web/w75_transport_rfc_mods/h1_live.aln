@@ -1,0 +1,136 @@
+;;; tests/web/w75_transport_rfc_mods/h1_live.aln -- Live HTTP/1.1 HEAD framing, keep-alive and 103 Early Hints for w75_transport_rfc_test.aln.
+
+(module w75_transport_rfc_mods.h1_live
+  (export test-h1-head test-h1-hints test-h1-expect-100 req1 contains head-only)
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.server :as srv)
+  (import w75_transport_rfc_mods.fixture :only (chk need))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Live HTTP/1.1 (web.server): HEAD framing, pipelined keep-alive and 103 Early Hints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read until EOF, bounding memory.
+  (def- read-all ((fd i64) (acc str)) -> str !io
+    (if (fx> (len acc) 65536) (error "oversized test response")
+      (let ((chunk (net/acr-tcp-read-opt fd 4096 3000)))
+        (if (or (null chunk) (equal chunk "")) acc (read-all fd (cat acc chunk))))))
+
+  ;; Send raw request bytes on a fresh connection and read the full reply.
+  (def- h1 ((port i64) (wire str)) -> str !io
+    (let ((fd (need "h1 connect" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+      (net/acr-tcp-write-opt fd wire 2000)
+      (let ((out (read-all fd ""))) (net/acr-tcp-close fd) out)))
+
+  ;; One HTTP/1.1 request line + Host, optionally closing the connection.
+  (def req1 ((method str) (path str) (close bool)) -> str
+    (cat method " " path " HTTP/1.1\r\nHost: localhost\r\n" (if close "Connection: close\r\n" "") "\r\n"))
+
+  ;; True iff wire contains s.
+  (def contains ((wire str) (s str)) -> bool (fx>= (string-find wire s 0) 0))
+
+  ;; H1 HEAD lengths, omission with a pipelined follow-up, and RespHeadLen misuse on GET.
+  (def test-h1-head ((port i64)) -> bool !io
+    (let* ((len-w (h1 port (req1 "HEAD" "/len" t)))
+           (pipe (h1 port (cat (req1 "HEAD" "/omit" nil) (req1 "GET" "/plain" t))))
+           (cut (string-find pipe "\r\n\r\n" 0))
+           (second (if (fx< cut 0) "" (sub pipe (fx+ cut 4) (len pipe))))
+           (get-w (h1 port (req1 "GET" "/len" t))))
+      (and (chk "H1 HEAD exact GET length" (and (string-eq-at len-w 0 "HTTP/1.1 200 OK\r\n") (contains len-w "\r\ncontent-length: 1234\r\n")
+                                                (string-eq-at len-w (fx- (len len-w) 4) "\r\n\r\n")))
+           (chk "H1 HEAD omitted length, zero body bytes, keep-alive stays in sync"
+             (and (string-eq-at pipe 0 "HTTP/1.1 200 OK\r\n") (fx> cut 0) (fx< (string-find (sub pipe 0 cut) "content-length" 0) 0)
+                  (string-eq-at second 0 "HTTP/1.1 200 OK\r\n") (string-eq-at second (fx- (len second) 5) "hello")))
+           (chk "H1 RespHeadLen on GET -> 500" (string-eq-at get-w 0 "HTTP/1.1 500 "))
+           (h1-statuses port (list 101 103 150 199 600 619)) (h1-bodies port (list 200 201 404 500)))))
+
+  ;; A live server answers 500 to each of the statuses sts that is not final, whatever the kind of body.
+  (def- h1-statuses ((port i64) (sts (list i64))) -> bool !io
+    (or (null sts)
+        (let ((p (cat "/st/" (str (car sts)) "/")))
+          (chk (cat "H1 status that is not final " (str (car sts)))
+            (and (string-eq-at (h1 port (req1 "GET" (cat p "b") t)) 0 "HTTP/1.1 500 ")
+                 (string-eq-at (h1 port (req1 "GET" (cat p "p") t)) 0 "HTTP/1.1 500 ")
+                 (string-eq-at (h1 port (req1 "HEAD" (cat p "l") t)) 0 "HTTP/1.1 500 ")))
+          (h1-statuses port (cdr sts)))))
+
+  ;; True when w is an answer to HEAD with status st: it ends behind the fields and gives the length n of GET.
+  (def head-only ((w str) (st i64) (n i64)) -> bool
+    (and (string-eq-at w 0 (cat "HTTP/1.1 " (str st) " ")) (contains w (cat "\r\ncontent-length: " (str n) "\r\n"))
+         (fx= (string-find w "\r\n\r\n" 0) (fx- (len w) 4))))
+
+  ;; HEAD for text and for a page ends behind the fields, with each final status of sts, and gives the length of GET.
+  (def- h1-bodies ((port i64) (sts (list i64))) -> bool !io
+    (or (null sts)
+        (let* ((p (cat "/st/" (str (car sts)) "/")) (b (h1 port (req1 "HEAD" (cat p "b") t)))
+               (g (h1 port (req1 "HEAD" (cat p "p") t))))
+          (chk (cat "H1 HEAD of an answer with a body and status " (str (car sts)))
+            (and (head-only b (car sts) 5) (head-only g (car sts) 8)))
+          (h1-bodies port (cdr sts)))))
+
+  ;; H1 103 Early Hints: keep-alive reuse, HTTP/1.0 suppression, 304/404 suppression, injection fail-closed.
+  (def test-h1-hints ((port i64)) -> bool !io
+    (let* ((block (cat "HTTP/1.1 103 Early Hints\r\nlink: </app.css>; rel=preload; as=style\r\n"
+                       "link: </app.js>; rel=preload; as=script\r\n\r\n"))
+           (ka (h1 port (cat (req1 "GET" "/hints" nil) (req1 "GET" "/plain" t))))
+           (after (sub ka (len block) (len ka)))
+           (h10 (h1 port "GET /hints HTTP/1.0\r\n\r\n"))
+           (h10-head (h1 port "HEAD /hints-head HTTP/1.0\r\n\r\n"))
+           (asset (h1 port (req1 "HEAD" "/hints-asset" t)))
+           (h10-asset (h1 port "HEAD /hints-asset HTTP/1.0\r\n\r\n"))
+           (hd (h1 port (req1 "HEAD" "/hints-head" t)))
+           (nf (h1 port (req1 "GET" "/hints-404" t)))
+           (nm (h1 port (req1 "GET" "/hints-304" t)))
+           (crlf (h1 port (req1 "GET" "/hints-crlf" t)))
+           (sp (h1 port (req1 "GET" "/hints-sp" t)))
+           (many (h1 port (req1 "GET" "/hints-many" t))))
+      (and (chk "H1 103 then final 200 on one keep-alive socket"
+             (and (string-eq-at ka 0 block) (string-eq-at after 0 "HTTP/1.1 200 OK\r\n")
+                  (contains after "\r\n\r\nhintedHTTP/1.1 200 OK\r\n") (string-eq-at after (fx- (len after) 5) "hello")
+                  (not (contains after "early-hint")) (not (contains after "\r\nlink:"))))
+           (chk "H1 103 before a RespHeadLen HEAD" (and (string-eq-at hd 0 block) (contains hd "\r\ncontent-length: 6\r\n")))
+           (chk "H1 HTTP/1.0 never gets 103" (and (string-eq-at h10 0 "HTTP/1.1 200 OK\r\n") (not (contains h10 " 103 "))))
+           (chk "nor does it before a declared length" (and (string-eq-at h10-head 0 "HTTP/1.1 200 OK\r\n")
+                                                            (not (contains h10-head " 103 "))))
+           (chk "H1 103 before a stored file" (and (string-eq-at asset 0 block)
+                                                   (contains asset "\r\ncontent-length: 7\r\n")))
+           (chk "but not with HTTP/1.0" (and (string-eq-at h10-asset 0 "HTTP/1.1 200 OK\r\n")
+                                             (not (contains h10-asset " 103 "))))
+           (chk "H1 404 never gets 103" (string-eq-at nf 0 "HTTP/1.1 404 "))
+           (chk "H1 304 never gets 103" (string-eq-at nm 0 "HTTP/1.1 304 "))
+           (chk "H1 CRLF early hint fails closed" (and (string-eq-at crlf 0 "HTTP/1.1 500 ") (not (contains crlf "x-injected"))))
+           (chk "H1 17 early hints fail closed" (string-eq-at many 0 "HTTP/1.1 500 "))
+           (chk "H1 trailing-SP early hint fails closed" (and (string-eq-at sp 0 "HTTP/1.1 500 ") (not (contains sp " 103 ")))))))
+
+  ;; RFC 9110 §10.1.1: never send 100 Continue to an HTTP/1.0 client, while HTTP/1.1 still emits 100 Continue.
+  (def test-h1-expect-100 ((port i64)) -> bool (!io !actors)
+    (let* ((raw10 "POST /plain HTTP/1.0\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+           (raw11 "POST /plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+           (raw417 "POST /plain HTTP/1.0\r\nContent-Length: 5\r\nExpect: unsupported\r\n\r\n")
+           (p10 (srv/web-parse-h1-request raw10 (fx- (len raw10) 4)))
+           (p11 (srv/web-parse-h1-request raw11 (fx- (len raw11) 4)))
+           (p417 (srv/web-parse-h1-request raw417 (fx- (len raw417) 4)))
+           (fd10 (need "h10 expect connect" (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+           (_ (net/acr-tcp-write-opt fd10 raw10 2000))
+           (_ (recv-match ((:after 40) t)))
+           (_ (net/acr-tcp-write-opt fd10 "hello" 2000))
+           (out10 (read-all fd10 ""))
+           (_ (net/acr-tcp-close fd10))
+           (fd11 (need "h11 expect connect" (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+           (_ (net/acr-tcp-write-opt fd11 raw11 2000))
+           (pre11 (let ((c (net/acr-tcp-read-opt fd11 256 2000))) (if (null c) "" c)))
+           (_ (net/acr-tcp-write-opt fd11 "hello" 2000))
+           (out11 (cat pre11 (read-all fd11 "")))
+           (_ (net/acr-tcp-close fd11)))
+      (and (chk "H1 parse HTTP/1.0 Expect: 100-continue suppresses expect-100"
+             (match p10 ((res/Ok h) (not (srv/h1head-expect-100 h))) (_ nil)))
+           (chk "H1 parse HTTP/1.1 Expect: 100-continue sets expect-100"
+             (match p11 ((res/Ok h) (srv/h1head-expect-100 h)) (_ nil)))
+           (chk "H1 parse HTTP/1.0 unsupported Expect returns 417" (equal p417 (res/Err 417)))
+           (chk "H1 live HTTP/1.0 Expect: 100-continue never emits 100 Continue"
+             (and (string-eq-at out10 0 "HTTP/1.1 200 OK\r\n") (not (contains out10 " 100 "))))
+           (chk "H1 live HTTP/1.1 Expect: 100-continue emits 100 Continue then 200 OK"
+             (and (string-eq-at out11 0 "HTTP/1.1 100 Continue\r\n\r\n")
+                  (contains out11 "HTTP/1.1 200 OK\r\n"))))))
+)

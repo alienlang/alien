@@ -1,0 +1,88 @@
+;;; tests/web/w75_transport_rfc_mods/pure_head.aln -- Pure hint, HEAD-body and H1 serialization units for w75_transport_rfc_test.aln.
+
+(module w75_transport_rfc_mods.pure_head
+  (export test-hint-units test-head-body-units test-h1-serialize-units)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.server :as srv)
+  (import w75_transport_rfc_mods.fixture :only (chk hints head-len))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure units: hint validation, HEAD body mapping, H1 serialization, Range parity
+  ;; ---------------------------------------------------------------------------
+
+  ;; Early hint values are Link values only: no CR/LF/NUL/CTL, non-empty, at most 2048 bytes and 16 per response.
+  (def test-hint-units () -> bool
+    (and (chk "valid link" (res/ok-p (wt/early-hint-link "</app.css>; rel=preload; as=style")))
+         (chk "CRLF rejected" (res/err-p (wt/early-hint-link "</a.css>\r\nset-cookie: x=1")))
+         (chk "bare LF rejected" (res/err-p (wt/early-hint-link "</a.css>\nx")))
+         (chk "NUL rejected" (res/err-p (wt/early-hint-link (cat "</a.css>" (bytes-byte 0)))))
+         (chk "HTAB rejected" (res/err-p (wt/early-hint-link "</a.css>;\trel=preload")))
+         (chk "empty rejected" (res/err-p (wt/early-hint-link "")))
+         (chk "non-Link value rejected" (res/err-p (wt/early-hint-link "rel=preload")))
+         (chk "empty uri rejected" (res/err-p (wt/early-hint-link "<>; rel=preload")))
+         (chk "trailing SP rejected" (res/err-p (wt/early-hint-link "</app.js>; rel=preload ")))
+         (chk "trailing SP after uri rejected" (res/err-p (wt/early-hint-link "</app.js> ")))
+         (chk "list with one trailing SP rejected"
+           (res/err-p (wt/early-hints-validate (list "</app.css>; rel=preload" "</app.js>; rel=preload "))))
+         (chk "interior SP allowed" (res/ok-p (wt/early-hint-link "</app.js>; rel=preload; as=script")))
+         (chk "raw trailing-SP hint field fails response validation"
+           (res/err-p (wt/validate-resp-headers (wt/resp-add-header (wt/resp-text 200 "x") ":early-hint" "</a.css> "))))
+         (chk "oversized rejected" (res/err-p (wt/early-hint-link (cat "</" (bytes-repeat "a" 2048) ">"))))
+         (chk "16 hints allowed" (res/ok-p (wt/early-hints-validate (bytes-list-of "</a.css>" 16 nil))))
+         (chk "17 hints rejected" (res/err-p (wt/early-hints-validate (bytes-list-of "</a.css>" 17 nil))))
+         (chk "eligible statuses" (and (wt/early-hints-status-p 200) (wt/early-hints-status-p 302)
+                                       (not (wt/early-hints-status-p 304)) (not (wt/early-hints-status-p 404))
+                                       (not (wt/early-hints-status-p 500))))))
+
+  ;; n copies of s.
+  (def- bytes-list-of ((s str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (bytes-list-of s (fx- n 1) (cons s acc))))
+
+  ;; s repeated n times.
+  (def- bytes-repeat ((s str) (n i64)) -> str
+    (strbuf-to-str (repeat-into s n (strbuf-new 4096))))
+
+  ;; Append s to sb n times.
+  (def- repeat-into ((s str) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= n 0) sb (repeat-into s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; resp-head-body keeps the GET length (exact bytes, -1 for an unknown deferred page) and never invents 0.
+  (def test-head-body-units () -> bool
+    (and (chk "bytes -> exact" (fx= (wt/resp-head-len (wt/resp-head-body (wt/RespBytes "hello"))) 5))
+         (chk "empty -> 0" (fx= (wt/resp-head-len (wt/resp-head-body (wt/RespEmpty))) 0))
+         (chk "head-len preserved" (fx= (wt/resp-head-len (wt/resp-head-body (wt/RespHeadLen 77))) 77))
+         (chk "negative normalized to omitted" (fx= (wt/resp-head-len (wt/RespHeadLen -9)) -1))
+         (chk "non-head body sentinel" (fx= (wt/resp-head-len (wt/RespBytes "x")) -2))))
+
+  ;; Standalone H1 serializers frame RespHeadLen only for HEAD and emit 103 blocks only for eligible statuses.
+  (def test-h1-serialize-units () -> bool
+    (let ((ok-len (srv/web-serialize-h1-response (head-len 1234) t t))
+          (ok-omit (srv/web-serialize-h1-response (head-len -1) t nil))
+          (bad-get (srv/web-serialize-h1-response (head-len 5) nil t))
+          (parts (srv/web-serialize-h1-parts (head-len 9) t t))
+          (bad-parts (srv/web-serialize-h1-parts (head-len 9) nil t))
+          (asset-resp (wt/resp-with-header (wt/resp-asset-id 200 "logo.png") "cache-control" "public, max-age=31536000, immutable"))
+          (eh (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-text 200 "x") (hints)))))
+      (and (chk "serialize HEAD length" (match ok-len ((res/Ok w) (and (fx>= (string-find w "\r\ncontent-length: 1234\r\n" 0) 0)
+                                                                       (string-eq-at w (fx- (len w) 4) "\r\n\r\n")))
+                                           (_ nil)))
+           (chk "serialize HEAD omitted length" (match ok-omit ((res/Ok w) (fx< (string-find w "content-length" 0) 0)) (_ nil)))
+           (chk "serialize RespHeadLen on GET fails closed" (res/err-p bad-get))
+           (chk "parts HEAD length, no body part" (match parts ((res/Ok p) (and (fx>= (string-find (car p) "content-length: 9\r\n" 0) 0)
+                                                                                (equal (cdr p) "")))
+                                                    (_ nil)))
+           (chk "parts RespHeadLen on GET fails closed" (res/err-p bad-parts))
+           (chk "serialize RespAssetId on GET/HEAD fails closed"
+             (and (res/err-p (srv/web-serialize-h1-response asset-resp nil t))
+                  (res/err-p (srv/web-serialize-h1-response asset-resp t nil))
+                  (res/err-p (srv/web-serialize-h1-parts asset-resp nil t))
+                  (res/err-p (srv/web-serialize-h1-parts asset-resp t nil))))
+           (chk "103 block" (equal eh (cat "HTTP/1.1 103 Early Hints\r\nlink: </app.css>; rel=preload; as=style\r\n"
+                                           "link: </app.js>; rel=preload; as=script\r\n\r\n")))
+           (chk "no 103 for 404" (equal (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-text 404 "x") (hints))) ""))
+           (chk "no 103 for 304" (equal (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-empty 304) (hints))) ""))
+           (chk "hint field never framed as a header"
+             (match (srv/web-serialize-h1-response (wt/resp-with-early-hints (wt/resp-text 200 "x") (hints)) nil t)
+               ((res/Ok w) (fx< (string-find w "early-hint" 0) 0)) (_ nil))))))
+)
