@@ -368,19 +368,24 @@
     (cond ((t-have w) w) ((not (t-have lld)) "")
       (t (let* ((p (cat d "/ld64.lld")) (_l (sys-exec (list "ln" "-sf" lld p) "")) (r (sys-exec (list p "--help") "")))
            (if (and (fx= (at r 0) 0) (s/contains (cat (at r 1) (at r 2)) "platform_version")) p ""))))))
-;; iOS archive cross-link: matching members link, and a wrong signature does not.
+;; iOS archive cross-link: matching members link, and a wrong signature does not. GNU `ar` without Mach-O support writes an
+;; archive without a symbol index. Then LLD 18 finds no member at all, so every link fails with undefined symbols. The compile
+;; steps and `sig-suite` need neither tool.
 (def- ios-link-suite ((al str) (lld str) (ar str) (d str)) -> i64 (!io !fs !exec)
-  (let ((ld (find-ld64 lld d)))
-    (if (not (and (t-have ld) (t-have ar))) (t-skip "iOS archive link" "ld64.lld or ar")
-      (let ((link (lambda ((obj str)) -> (list str) (list ld "-arch" "arm64" "-platform_version" "ios" "16.0" "16.0" "-dylib" obj (cat d "/libi.a") "-o" (cat d "/x.dylib"))))
-            (ios (list "--minos" "16.0")))
-        (t-ok "iOS importee" (t-build al "aarch64-apple-ios" "-O2" (cat d "/i.aln") (cat d "/i.o") (append '("--emit-leaf-sigs") ios)))
-        (t-ok "iOS module" (t-build al "aarch64-apple-ios" "-O2" (cat d "/m.aln") (cat d "/m.o") (append ios (allow-main t nil))))
-        (t-ok "iOS module with a wrong extern type" (t-build al "aarch64-apple-ios" "-O2" (cat d "/w.aln") (cat d "/w.o") (append ios '("--allow-extern-leaf" "imp_neg:1:gpr"))))
+  (let ((ld (find-ld64 lld d)) (ios (list "--minos" "16.0")))
+    (t-ok "iOS importee" (t-build al "aarch64-apple-ios" "-O2" (cat d "/i.aln") (cat d "/i.o") (append '("--emit-leaf-sigs") ios)))
+    (t-ok "iOS module" (t-build al "aarch64-apple-ios" "-O2" (cat d "/m.aln") (cat d "/m.o") (append ios (allow-main t nil))))
+    (t-ok "iOS module with a wrong extern type" (t-build al "aarch64-apple-ios" "-O2" (cat d "/w.aln") (cat d "/w.o") (append ios '("--allow-extern-leaf" "imp_neg:1:gpr"))))
+    (sig-suite al (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify") d '("xa_leafsig_victim_0123456789abcdef" "xa_dsig_victim_0123456789abcdef"))
+    (if (not (and (t-have ld) (t-have ar))) (t-skip "iOS archive link" "ld64.lld or llvm-ar")
+      (let ((link (lambda ((obj str)) -> (list str) (list ld "-arch" "arm64" "-platform_version" "ios" "16.0" "16.0" "-dylib" obj (cat d "/libi.a") "-o" (cat d "/x.dylib")))))
         (t-ok "iOS archive" (list ar "rcs" (cat d "/libi.a") (cat d "/i.o")))
+        (t-check "iOS archive has a symbol index" (s/contains (read-file (cat d "/libi.a")) "__.SYMDEF"))
         (t-ok "iOS archive cross-link" (funcall link (cat d "/m.o")))
-        (t-fail "iOS wrong signature fails to link" "undefined" (funcall link (cat d "/w.o")))
-        (sig-suite al (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify") d '("xa_leafsig_victim_0123456789abcdef" "xa_dsig_victim_0123456789abcdef"))
+        ;; Only the companion is missing. An undefined `_imp_neg` would mean that the archive was not searched.
+        (let* ((r (sys-exec (funcall link (cat d "/w.o")) "")) (out (cat (at r 1) (at r 2)))
+               (ok (and (not (fx= (at r 0) 0)) (s/contains out "undefined symbol: _xa_leafsig_imp_neg_") (not (s/contains out "undefined symbol: _imp_neg")))))
+          (t-check (cat "iOS wrong signature fails to link on the companion alone" (if ok "" (cat ":\n" out))) ok))
         0))))
 ;; Mach-O: a leaf whose own symbol is renamed to each companion name `ns` must not pass as an empty companion.
 (def- sig-suite ((al str) (irv str) (d str) (ns (list str))) -> bool (!io !fs !exec)
@@ -826,7 +831,7 @@
   (sh/with-temp-dir "alien-s-s3-1b"
     (lambda ((d str)) -> i64
       (let* ((al (t-bin "ALIEN" "build/alien")) (irv (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify")) (opts '("-O1" "-O2" "-Os"))
-             (cc (t-tool '("gcc" "cc" "clang"))) (clang (t-tool '("clang"))) (lld (t-tool '("ld.lld"))) (wld (t-tool '("wasm-ld"))) (node (t-tool '("node"))) (qemu (t-tool '("qemu-aarch64"))) (ar (t-tool '("ar" "llvm-ar"))))
+             (cc (t-tool '("gcc" "cc" "clang"))) (clang (t-tool '("clang"))) (lld (t-tool '("ld.lld"))) (wld (t-tool '("wasm-ld"))) (node (t-tool '("node"))) (qemu (t-tool '("qemu-aarch64"))) (ar (t-tool '("llvm-ar" "llvm-ar-18"))))
         (write-sources d) (rdflags-suite al d opts)
         (let* ((s1 (x64-suite al cc d opts)) (s2 (a64-suite al clang lld qemu d opts)) (s3 (elf-suite al irv lld d '("x86-64-none" "aarch64-none")))
                (s4 (macho-suite al clang lld qemu d opts)) (s5 (ios-link-suite al lld ar d)) (_w (win-suite al d opts)) (s6 (wasm-suite al wld node d opts)))

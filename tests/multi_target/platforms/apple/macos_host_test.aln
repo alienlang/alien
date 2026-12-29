@@ -955,6 +955,8 @@
        "t twice 'lanes_open; trap \"kill -TERM $$; lanes_stop\" EXIT; lanes_start x sh -c \"$hang\" \"$1\"; until [ -s \"$1\" ]; do sleep 0.1; done; kill -TERM \"$$\"; lanes_wait'; "
        ;; No process list: the lane still ends, through its group.
        "t no-ps \"PATH=$d/bin:\\$PATH; \"'lanes_open; lanes_start x sh -c \"$hang; :\" \"$1\"; until [ -s \"$1\" ]; do sleep 0.1; done; kill -TERM \"$$\"; lanes_wait'; "
+       ;; No job control either, as in dash without a terminal: the lane still leads a group.
+       "t no-jobs \"PATH=$d/bin:\\$PATH; \"'lanes_jobs() { return 1; }; lanes_open; lanes_start x sh -c \"$hang; :\" \"$1\"; until [ -s \"$1\" ]; do sleep 0.1; done; kill -TERM \"$$\"; lanes_wait'; "
        "export GITHUB_ACTIONS=true; t no-newline 'lanes_open; lanes_start x printf end; lanes_wait'"))
 
 ;; The expected output of mh-lane-helper-shell: a signal loses no lane and no log, prints none twice, and leaves nothing.
@@ -964,6 +966,7 @@
        "printing: rc=1 files=0\n=== x (exit 0) ===\ndone\n=== y (stopped, log so far) ===\npartial\nended\n"
        "twice: rc=1 files=0\n=== x (stopped, log so far) ===\npartial\nended\n"
        "no-ps: rc=1 files=0\n=== x (stopped, log so far) ===\npartial\nended\n"
+       "no-jobs: rc=1 files=0\n=== x (stopped, log so far) ===\npartial\nended\n"
        "no-newline: rc=0 files=0\n::group::x (exit 0)\nend\n::endgroup::\n"))
 
 ;; Runs the Darwin bootstrap recipe with stand-ins, in the empty directory $1 beside links to the checkout $2. An object is

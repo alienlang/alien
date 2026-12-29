@@ -675,17 +675,17 @@
       (cond ((equal mn "bl") 'bl) ((equal mn "b") 'br) ((member mn '("ret" "br" "blr")) 'use)
             ((or (s/starts-with mn "b.") (member mn '("cbz" "cbnz" "tbz" "tbnz"))) (if (p2b-r0-p ops 0) 'use 'cbr))
             ((not (p2b-r0-p ops 0)) 'neutral)
-            ((not (member mn '("mov" "movz" "movn" "adr" "adrp" "ldr" "ldur" "ldrb" "ldurb" "ldrh" "ldurh" "ldrsw" "ldursw" "ldrsh" "ldursh" "ldrsb" "ldursb" "cset" "csetm" "fmov"))) 'use)
+            ((not (member mn '("mov" "add" "movz" "movn" "adr" "adrp" "ldr" "ldur" "ldrb" "ldurb" "ldrh" "ldurh" "ldrsw" "ldursw" "ldrsh" "ldursh" "ldrsb" "ldursb" "cset" "csetm" "fmov"))) 'use)
             (t (let ((cm (s/index-of ops ",")))
                  (if (fx< cm 0) 'use
                    (let ((d (s/trim (substring ops 0 cm))))
                      (if (and (or (equal d "x0") (equal d "w0")) (not (p2b-r0-p (substring ops (fx+ cm 1) (len ops)) 0))) 'dead 'use)))))))))
 
-;; Build O(1) PC -> raw-list-tail index map once per disassembly; extract last `0x...` target PC from branch `ops`.
+;; Build O(1) PC -> raw-list-tail index map once per disassembly; extract last `0x...` target PC from branch `ops`, not from `<sym+0x..>`.
 (def- p2b-pc-index ((xs (list str)) (m any)) -> any
   (if (null xs) m (let ((pc (p2b-ins-pc (car xs)))) (p2b-pc-index (cdr xs) (if (and (fx> (len pc) 0) (null (get m pc))) (put m pc xs) m)))))
-(def- p2b-tgt-pc ((ops str)) -> str
-  (let ((p (s/index-of ops "0x")))
+(def- p2b-tgt-pc ((raw-ops str)) -> str
+  (let* ((q (s/index-of raw-ops " <")) (ops (if (fx< q 0) raw-ops (substring raw-ops 0 q))) (p (s/index-of ops "0x")))
     (if (fx< p 0) "" (let* ((s1 (substring ops (fx+ p 2) (len ops))) (p2 (s/index-of s1 "0x")) (raw (if (fx>= p2 0) (substring s1 (fx+ p2 2) (len s1)) s1)) (sp (s/index-of raw " "))) (p2b-norm-hex (if (fx>= sp 0) (substring raw 0 sp) raw))))))
 
 ;; Check `x0`/`w0` is overwritten before any read along `ins` (raw lines with relocs; follows `b`, both sides of cond branches, and `bl ___error` in O(1) via `idx`).
@@ -713,31 +713,37 @@
                    ((not (eq (nth 2 e) 'neutral)) nil)
                    (t (p2b-sxtw-any-p (cdr after) idx (fx- k 1))))))))
 
-;; First k lines of ls.
-(def p2b-take ((ls (list str)) (k i64) (acc (list str))) -> (list str)
-  (if (or (null ls) (fx<= k 0)) (reverse acc) (p2b-take (cdr ls) (fx- k 1) (cons (car ls) acc))))
-
-;; Loop for `p2b-sxtw-count` over raw relocated disassembly `ls` using prebuilt O(1) PC index `idx`.
-(def- p2b-sxtw-go ((xs (list str)) (idx any) (pr str) (sym str) (c i64) (e i64)) -> (list i64)
+;; Loop for `p2b-sxtw-count` over raw relocated disassembly `ls` using prebuilt O(1) PC index `idx`: a `bl sym` site passes when
+;; its result is sign-extended. `dw` maps the labels of the Darwin --lib object to DWARF names and is nil for any other object.
+;; In rt_pal_futex_table_fork of that object (`in`), one `bl` for each of three symbols passes when its own `x0` is dead.
+(def- p2b-sxtw-go ((xs (list str)) (idx any) (pr str) (sym str) (c i64) (e i64) (dw any) (in bool)) -> (list i64)
   (if (null xs) (list c e)
-    (let ((l (car xs)))
-      (if (and (s/ends-with (s/trim-right l) (cat "BRANCH26\t" sym)) (has-substr-p pr "\tbl\t"))
-        (p2b-sxtw-go (cdr xs) idx l sym (fx+ c 1) (if (p2b-sxtw-any-p (cdr xs) idx 2) (fx+ e 1) e))
-        (p2b-sxtw-go (cdr xs) idx l sym c e)))))
-
-;; (calls sign-extended) over every `bl sym` site in relocated disassembly `ls` (O(N) via `p2b-pc-index`).
-(def p2b-sxtw-count ((ls (list str)) (prev str) (sym str) (calls i64) (ext i64)) -> (list i64)
-  (p2b-sxtw-go ls (p2b-pc-index ls (map)) prev sym calls ext))
-
-;; True when every call site of every listed int-returning symbol is sign-extended and at least min-calls sites exist.
-(def- p2b-sxtw-all-go ((ls (list str)) (idx any) (syms (list str)) (seen i64) (min-calls i64)) -> bool !io
+    (let* ((l (car xs)) (lab (if (null dw) "" (p2b-header-label l))) (in2 (if (equal lab "") in (equal (get dw lab) "rt_pal_futex_table_fork"))))
+      (cond ((not (and (s/ends-with (s/trim-right l) (cat "BRANCH26\t" sym)) (has-substr-p pr "\tbl\t"))) (p2b-sxtw-go (cdr xs) idx l sym c e dw in2))
+            ((p2b-sxtw-any-p (cdr xs) idx 2) (p2b-sxtw-go (cdr xs) idx l sym (fx+ c 1) (fx+ e 1) dw in2))
+            ((and in (pairp (member sym '("_pthread_mutex_lock" "_pthread_mutex_init" "_pthread_cond_init"))) (p2b-x0-dead-p (cdr xs) idx 12 3))
+             (p2b-sxtw-go (cdr xs) idx l sym (fx+ c 1) (fx+ e 1) nil nil))
+            (t (p2b-sxtw-go (cdr xs) idx l sym (fx+ c 1) e dw in2))))))
+;; (calls passed) over every `bl sym` site in relocated disassembly `ls` (O(N) via `p2b-pc-index`), with `dw` as above.
+(def p2b-sxtw-count ((ls (list str)) (sym str) (dw any)) -> (list i64) (p2b-sxtw-go ls (p2b-pc-index ls (map)) "" sym 0 0 dw nil))
+;; True when every site of every listed int-returning symbol passes and at least min-calls sites exist.
+(def- p2b-sxtw-all-go ((ls (list str)) (idx any) (syms (list str)) (seen i64) (min-calls i64) (dw any)) -> bool !io
   (if (null syms) (fx>= seen min-calls)
-    (let ((c (p2b-sxtw-go ls idx "" (car syms) 0 0)))
-      (if (not (fx= (nth 0 c) (nth 1 c)))
+    (let ((c (p2b-sxtw-go ls idx "" (car syms) 0 0 dw nil))) (if (not (fx= (nth 0 c) (nth 1 c)))
         (progn (print-err (cat "  [M1] " (car syms) ": " (str (nth 1 c)) "/" (str (nth 0 c)) " call sites sign-extended")) nil)
-        (p2b-sxtw-all-go ls idx (cdr syms) (fx+ seen (nth 0 c)) min-calls)))))
-(def p2b-sxtw-all-p ((ls (list str)) (syms (list str)) (seen i64) (min-calls i64)) -> bool !io
-  (p2b-sxtw-all-go ls (p2b-pc-index ls (map)) syms seen min-calls))
+        (p2b-sxtw-all-go ls idx (cdr syms) (fx+ seen (nth 0 c)) min-calls dw)))))
+(def p2b-sxtw-all-p ((dis str) (dw any)) -> bool !io (let ((ls (s/split-lines dis))) (p2b-sxtw-all-go ls (p2b-pc-index ls (map)) (p2b-int-syms) 0 10 dw)))
+;; Self-test of the discard rule on calls to `sym` in the function `l_f` = rt_pal_futex_table_fork, then in `l_g` or in another object.
+(def- p2b-m1-discard-ok-p () -> bool
+  (let* ((dw (put (put (map) "l_f" "rt_pal_futex_table_fork") "l_g" "rt_other")) (lock "_pthread_mutex_lock") (dead "   1c:\tmov\tx0, #0x1")
+         (call (lambda ((op str) (pc str) (sym str)) -> str (cat "   " pc ":\t" op "\t0x0\n\t\t00000000000000" pc ":  ARM64_RELOC_BRANCH26\t" sym "\n")))
+         (ok (lambda ((m any) (fn str) (sym str) (body str)) -> bool (let ((c (p2b-sxtw-count (s/split-lines (cat "0000000000000010 <" fn ">:\n" body)) sym m))) (and (fx> (nth 0 c) 0) (fx= (nth 0 c) (nth 1 c))))))
+         (bl (funcall call "bl" "18" lock)) (tail (cat (funcall call "b" "10" lock) "   14:\tmov\tx0, #0x1\n")) (bl0 (cat (funcall call "bl" "10" lock) "   14:\tmov\tx0, #0x1\n")))
+    (and (funcall ok dw "l_f" lock (cat bl dead)) (funcall ok dw "l_f" lock (cat tail bl dead)) (funcall ok dw "l_f" lock (cat bl "   1c:\tcbnz\tx3, 0x24 <l+0x8>\n   20:\tadd\tx0, x25, #0x40\n   24:\tadd\tx0, x25, #0x40"))
+         ;; Neither a tail call nor another `bl` with a dead `x0` excuses a tested result. A second discard, a read of `x0` and other symbols fail too.
+         (not (funcall ok dw "l_f" lock (cat tail bl "   1c:\tcbnz\tw0, 0x20"))) (not (funcall ok dw "l_f" lock (cat bl0 bl "   1c:\tcbnz\tw0, 0x20")))
+         (not (funcall ok dw "l_f" lock (cat bl0 bl dead))) (not (funcall ok dw "l_f" lock (cat bl "   1c:\tadd\tx0, x25, x0"))) (not (funcall ok dw "l_f" "_fcntl" (cat (funcall call "bl" "18" "_fcntl") dead)))
+         (not (funcall ok dw "l_g" lock (cat bl dead))) (not (funcall ok dw "l_f" lock (cat "0000000000000018 <l_g>:\n" bl dead))) (not (funcall ok nil "l_f" lock (cat bl dead))))))
 
 ;; libSystem / pthread functions returning C int whose results the PAL and the ACR reactor consume (M1).
 (def p2b-int-syms () -> (list str)
@@ -2395,12 +2401,13 @@
           ("audit C4: darwin ACR sys-readdir imports opendir/readdir/closedir (no getdents64 -ENOSYS)"
            (and b-rdacr (p2b-all-p n-rdacr (list "_opendir\n" "_readdir\n" "_closedir\n"))))
           ;; H1: Apple pool growth spawns libSystem pthreads; nothing reaches the -1 rt_clone_thread placeholder.
+          (:bind dw-dlib (if (file-exists-p dd) (p2b-build-lbl-dw dd dlib d-dlib) nil))
           (:skip-if (not (file-exists-p dd))
             "audit H1: Apple par-let/pool objects never branch to the stripped -1 rt_clone_thread stub"
             "llvm-dwarfdump"
             (and b-ilib b-dlib (p2b-h1-neg-ok-p)
                  (p2b-unref-p c-ilib (p2b-stub-labels-loop c-ilib t nil) (p2b-build-lbl-dw dd ilib d-ilib))
-                 (p2b-unref-p c-dlib (p2b-stub-labels-loop c-dlib t nil) (p2b-build-lbl-dw dd dlib d-dlib))))
+                 (p2b-unref-p c-dlib (p2b-stub-labels-loop c-dlib t nil) dw-dlib)))
           ;; H5: dirfd-relative openat/unlinkat with translated O_EXCL and AT_REMOVEDIR; pipe2 applies its flags.
           (:bind oat (p2b-chunk-with c-dlib (list "BRANCH26\t_openat")))
           (:bind uat (p2b-chunk-with c-dlib (list "BRANCH26\t_unlinkat")))
@@ -2421,15 +2428,16 @@
            (p2b-audit-acr-fd-ok b-rdacr n-rdacr c-rdacr))
           ;; M1: every int-returning libSystem call is sign-extended before its result is tested.
           ("audit M1: every int-returning libSystem / pthread call site is sign-extended (sxtw xN, w0) or dead-x0 tbz/tbnz w0, #0x1f"
-           (let ((neg (lambda ((xs (list str))) -> bool (equal (p2b-sxtw-count (cons "   10:\tbl\t0x0" (cons "\t\t0000000000000010:  ARM64_RELOC_BRANCH26\t_fcntl" xs)) "" "_fcntl" 0 0) '(1 0)))))
-             (and b-ilib b-dlib b-racr b-rdacr
-                  (p2b-sxtw-all-p (s/split-lines d-ilib) (p2b-int-syms) 0 10) (p2b-sxtw-all-p (s/split-lines d-dlib) (p2b-int-syms) 0 10)
-                  (p2b-sxtw-all-p (s/split-lines d-racr) (p2b-int-syms) 0 10) (p2b-sxtw-all-p (s/split-lines d-rdacr) (p2b-int-syms) 0 10)
+           (let ((neg (lambda ((xs (list str))) -> bool (equal (p2b-sxtw-count (cons "   10:\tbl\t0x0" (cons "\t\t0000000000000010:  ARM64_RELOC_BRANCH26\t_fcntl" xs)) "_fcntl" nil) '(1 0)))))
+             (and b-ilib b-racr b-rdacr (p2b-m1-discard-ok-p) (p2b-sxtw-all-p d-ilib nil) (p2b-sxtw-all-p d-racr nil) (p2b-sxtw-all-p d-rdacr nil)
                   (funcall neg '("   14:\tldr\tw0, [x19]" "   18:\ttbnz\tw0, #0x1f, 0x20" "   1c:\tmov\tx0, #0x0" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tadd\tx1, x0, x2" "   20:\tmov\tx0, #0x1"))
                   (funcall neg '("   14:\tmov\tx19, x0" "   18:\ttbnz\tw0, #0x1f, 0x20" "   1c:\tmov\tx0, #0x0" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tmov\tx0, #0x0" "   20:\tadd\tx1, x0, x2"))
                   (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tbl\t0x0" "\t\t0000000000000018:  ARM64_RELOC_BRANCH26\t_foo" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tblr\tx0" "   20:\tmov\tx0, #0x1"))
                   (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tmovk\tx0, #0x1" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x24" "   18:\tb.eq\t0x20" "   1c:\tmov\tx0, #0x0" "   20:\tret" "   24:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tbr\tx16" "   20:\tmov\tx0, #0x1")) (funcall neg '("   14:\ttbnz\tw0, #0x1f, 0x20" "   18:\tbl\t0x30" "   20:\tmov\tx0, #0x1" "   30:\tadd\tx1, x0, x2"))
-                  (equal (p2b-sxtw-count '("   10:\tbl\t0x0" "\t\t0000000000000010:  ARM64_RELOC_BRANCH26\t_fcntl" "   14:\tadd\tsp, sp, #0x10" "   18:\ttbnz\tw0, #0x1f, 0x24" "   1c:\tmov\tx0, #0x0" "   20:\tret" "   24:\tbl\t0x0" "\t\t0000000000000024:  ARM64_RELOC_BRANCH26\t___error") "" "_fcntl" 0 0) '(1 1)))))
+                  (equal (p2b-sxtw-count '("   10:\tbl\t0x0" "\t\t0000000000000010:  ARM64_RELOC_BRANCH26\t_fcntl" "   14:\tadd\tsp, sp, #0x10" "   18:\ttbnz\tw0, #0x1f, 0x24" "   1c:\tmov\tx0, #0x0" "   20:\tret" "   24:\tbl\t0x0" "\t\t0000000000000024:  ARM64_RELOC_BRANCH26\t___error") "_fcntl" nil) '(1 1)))))
+          ;; Only this object has the fork function. Without its DWARF names the discard is refused, as in any other function.
+          (:skip-if (not (file-exists-p dd)) "audit M1: Darwin --lib discards int results only in rt_pal_futex_table_fork" "llvm-dwarfdump"
+            (and b-dlib (p2b-sxtw-all-p d-dlib dw-dlib) (let ((c (p2b-sxtw-count (s/split-lines d-dlib) "_pthread_mutex_init" nil))) (fx= (fx- (nth 0 c) (nth 1 c)) 1))))
           (:into p2b-audit-tail b-racr d-racr c-racr b-dlib d-dlib c-dlib b-gacr d-gacr b-mvacr c-mvacr pwait))))))
 
 ;; Check strict typing is enforced through the public ACR object route, then audit the signal and peer imports.
