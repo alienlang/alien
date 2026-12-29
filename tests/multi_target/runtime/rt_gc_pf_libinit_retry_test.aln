@@ -806,7 +806,8 @@
          "  if (rt_perm_ptr - (rt_perm_chunk_head + 16) != 128) return 18;\n"
          "  return " pfx "_alien_lib_thread_detach() != 0 ? 19 : 0;\n}\n"))
 
-;; Shared-RT C host part 3b: intra-slab, multi-slab, and flake-free 1 MiB headroom concurrent perm-heap reclaim.
+;; Shared-RT C host part 3b: intra-slab, multi-slab, and concurrent perm-heap reclaim. Prime the larger chunk before
+;; sampling the worker's baseline so setup cannot move the bump pointer or spend the worker's 4 KiB quota.
 (def- host-shared-rt-c-reclaim () -> str
   (sjoin "static int oom_init(void) {\n"
          "  g_mt_arm = 1; int32_t rc = mt_alien_lib_init(); setrlimit(RLIMIT_AS, &g_mt_sv);\n"
@@ -827,10 +828,6 @@
          "static void *srt_conc_ma_thr(void *p) {\n"
          "  (void)p;\n"
          "  if (ma_work(50) != 1280 || ma_sym(0) != 1) __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELEASE);\n"
-         "  /* Fill the first 64 KiB chunk, so that the baseline lies in an 8 MiB one with room for every later slab. An\n"
-         "     attached thread takes its first 4 KiB straight from the chunk; past that it moves rt_perm_ptr by 32 KiB. */\n"
-         "  for (int i = 0; i < 2048 && rt_perm_end - rt_perm_ptr < 131072; i++)\n"
-         "    if (ma_sym(5000 + i) != 1) __atomic_add_fetch(&g_conc_bad, 1, __ATOMIC_RELEASE);\n"
          "  g_conc_hd0 = rt_perm_chunk_head; g_conc_pp0 = rt_perm_ptr;\n"
          "  pthread_barrier_wait(&g_conc_bar);\n"
          "  int64_t k = 0, max_k = 0;\n"
@@ -893,6 +890,10 @@
          "  if (p == 0) {\n"
          "    if (ma_alien_lib_init() != 0) _exit(1);\n"
          "    if (rt_perm_end - rt_perm_ptr <= 0 || rt_perm_end - rt_perm_ptr >= 65536) _exit(2);\n"
+         "    /* Move from the 64 KiB chunk to the 8 MiB chunk before starting the worker. */\n"
+         "    for (int i = 0; i < 2048 && rt_perm_end - rt_perm_ptr < 131072; i++)\n"
+         "      if (ma_sym(5000 + i) != 1) _exit(2);\n"
+         "    if (rt_perm_end - rt_perm_ptr < 131072 || ma_alien_lib_thread_detach() != 0) _exit(2);\n"
          "    g_conc_stop = 0; g_conc_bad = 0; g_conc_k = 0; g_conc_iters = 0; g_conc_hd0 = 0; g_conc_pp0 = 0;\n"
          "    pthread_barrier_init(&g_conc_bar, NULL, 2);\n"
          "    int64_t base = rt_perm_ptr;\n"
