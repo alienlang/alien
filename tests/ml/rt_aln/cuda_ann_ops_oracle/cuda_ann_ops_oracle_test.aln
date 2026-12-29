@@ -1,0 +1,212 @@
+;;; Runner: alien-run
+;;; Independent C oracle differential for cuda_ann_ops against rt_cuda_ann and rt_ann_ops.
+;;; C rows mirror shipped C leaves; mock rows mark deliberate Alien driver contracts.
+
+(import ann_cpu_contract :as c)
+(import ann_gpu_plan :as gp)
+(import ann_gpu_launch :as gl)
+(import ann_gpu_runtime :as gpu)
+(import sh :as sh)
+(import str :as s)
+
+(def- check ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "oracle assertion failed: " name))))
+
+(def- ptr ((i i64)) -> int (+ -9223372036854775808 (fx* (fx+ i 1) 1048576)))
+
+(def- slot ((dt i64) (esz i64) (num int) (pi i64) (span int) (off int)) -> gp/Slot
+  (gp/make-slot dt esz num (ptr pi) span off 1000))
+
+(def- plan-fields ((op i64) (slots (map i64 gp/Slot)) (p0 int) (p1 int) (p2 int)
+                      (p3 int) (p4 int) (f0 i64)) -> any
+  (let* ((r (gp/ann-gpu-plan (gp/make-request op slots (vec p0 p1 p2 p3 p4) f0 0)))
+         (p (cdr r)))
+    (if (null p)
+      (list -1 0 0 0 0 0 0 0 0 0 0)
+      (list (gp/plan-mode p) (gp/plan-slices p) (gp/plan-chunks p)
+        (gp/plan-gx p) (gp/plan-gy p) (gp/plan-bx p) (gp/plan-shared p)
+        (gp/plan-a0 p) (gp/plan-a1 p) (gp/plan-a2 p) (gp/plan-parts p)
+        (gp/plan-view p)))))
+
+(def- plan-code ((op i64) (slots (map i64 gp/Slot)) (ps (list int)) (f0 i64)) -> i64
+  (let* ((p0 (nth 0 ps)) (p1 (nth 1 ps)) (p2 (nth 2 ps)) (p3 (nth 3 ps)) (p4 (nth 4 ps))
+         (r (gp/ann-gpu-plan (gp/make-request op slots (vec p0 p1 p2 p3 p4) f0 0))))
+    (car r)))
+
+;; Record every launch argument in a private tape file so no launch is dropped.
+(struct Mock (slots (map i64 gp/Slot)) (file str))
+
+;; Append one driver line before returning success, failing loudly on I/O error.
+(def- event! ((m Mock) (line str)) -> i64 !fs
+  (if (append-file (mock-file m) (cat line "\n")) 0
+    (error "oracle assertion failed: cannot append driver tape")))
+
+;; Encode exact argument bytes with per-argument boundaries as in the CUDA oracle.
+(def- hex-args ((xs (list str)) (first bool)) -> str
+  (if (null xs) "" (cat (if first "" ",") (s/bytes-to-hex (car xs)) (hex-args (cdr xs) nil))))
+
+(impl (gpu/CudaAnnDriver Mock !fs)
+  (def gpu-slot ((m Mock) (h i64)) -> (? gp/Slot) !fs (map-get (mock-slots m) h))
+  (def gpu-alloc ((m Mock) (bytes int)) -> (pair i64 int) !fs (cons 0 1))
+  (def gpu-free ((m Mock) (ptr int)) -> i64 !fs 0)
+  (def gpu-copy ((m Mock) (dst int) (src int) (bytes int) (stream int)) -> i64 !fs 0)
+  (def gpu-set32 ((m Mock) (dst int) (w i64) (words int) (stream int)) -> i64 !fs 0)
+  (def gpu-launch ((m Mock) (k int) (call gl/GpuCall) (stream int)) -> i64 !fs
+    (match call
+      ((gl/GpuLaunch n gx gy gz bx by bz sm raw)
+       (event! m (cat "L|" n "|" (str gx) "," (str gy) "," (str gz) "|" (str bx) "," (str by) "," (str bz)
+                 "|" (str sm) "|" (str stream) "|" (hex-args raw t))))
+      (_ (error "oracle assertion failed: nonlaunch in CUDA launch driver"))))
+  (def gpu-stream-sync ((m Mock) (s int)) -> i64 !fs 0)
+  (def gpu-context-sync ((m Mock)) -> i64 !fs 0)
+  (def gpu-capture-state ((m Mock) (s int)) -> i64 !fs 0)
+  (def gpu-load ((m Mock) (ptx str)) -> (pair i64 int) !fs (cons 0 1))
+  (def gpu-bind ((m Mock) (mod int) (name str)) -> (pair i64 int) !fs (cons 0 1))
+  (def gpu-unload ((m Mock) (mod int)) -> i64 !fs 0))
+
+(def- pool-slots () -> (map i64 gp/Slot)
+  (map 16385 (gp/make-slot 8 2 65536 (ptr 0) 16 0 16385)
+       16386 (gp/make-slot 2 4 65536 (ptr 1) 16 0 16386)
+       16387 (gp/make-slot 0 4 65536 (ptr 2) 16 0 16387)))
+
+;; Clear the private tape before one pool dispatch so the recorded launch is isolated.
+(def- reset-tape! ((file str)) -> bool !fs
+  (or (write-file file "") (error "oracle assertion failed: cannot reset driver tape")))
+
+;; Dispatch one epsilon token and return (wire result tape); the tape holds the launch.
+(def- pool-eps-bits ((file str) (eps str)) -> any !fs
+  (if (not (reset-tape! file)) (error "oracle assertion failed: reset prevented submission")
+    (let* ((r (gpu/ann-gpu-dispatch (make-mock (pool-slots) file) (gpu/ann-gpu-state t 23)
+             "ANN_POOL_L2NORM_BF16" (list "16385" "16386" "16387" "0" "3" "8" "32" eps)))
+           (tape (read-file file)))
+      (list (gpu/gpureply-result r) tape))))
+
+;; Decode the exact binary32 bits in the float argument of the recorded launch. The pool
+;; kernel stores epsilon last, so its last argument is the float word; -1 means no launch.
+(def- launch-f0 ((tape str)) -> i64
+  (let ((t (s/trim-right tape)))
+    (if (fx= (len t) 0) -1
+      (let ((args (s/split-char t ",")))
+        (if (null args) -1
+          (let ((raw (s/hex-to-bytes (nth (- (len args) 1) args))))
+            (if (and raw (fx= (len raw) 4)) (bytes-u32-at raw 0) -1)))))))
+
+;; One accepted epsilon row: wire success with those exact C float bits in the launch.
+(def- bits-ok ((file str) (name str) (tok str) (bits i64)) -> i64 !fs
+  (let ((r (pool-eps-bits file tok)))
+    (check name (and (eq (car (car r)) 'ok) (fx= (launch-f0 (cadr r)) bits)))))
+
+;; One refused epsilon row: that wire error and no launch recorded at all.
+(def- bits-err ((file str) (name str) (tok str) (code str) (text str)) -> i64 !fs
+  (let ((r (pool-eps-bits file tok)))
+    (check name (and (equal (car r) (c/ann-err code text)) (fx= (len (cadr r)) 0)))))
+
+(def- cpu-checks () -> i64
+  (+ (check "c-uint-max" (equal (c/ann-uint "18446744073709551615") 18446744073709551615))
+     (check "c-uint-over" (null (c/ann-uint "18446744073709551616")))
+     (check "c-uint-plus" (null (c/ann-uint "+1")))
+     (check "c-uint-space" (null (c/ann-uint " 1")))
+     (check "c-uint-empty" (null (c/ann-uint "")))
+     (check "c-uint-zeropad" (= (c/ann-uint "00000000000000000000000000001") 1))
+     (check "c-sint-min" (= (c/ann-sint "-9223372036854775808") -9223372036854775808))
+     (check "c-sint-under" (null (c/ann-sint "-9223372036854775809")))
+     (check "c-sint-max" (= (c/ann-sint "9223372036854775807") 9223372036854775807))
+     (check "c-sint-plus" (null (c/ann-sint "+1")))
+     (check "c-sint-negzero" (= (c/ann-sint "-0") 0))
+     (check "c-create-dmax" (eq (car (c/ann-create-cfg '("flat" "l2" "65536"))) 'ok))
+     (check "c-create-dover" (eq (car (c/ann-create-cfg '("flat" "l2" "65537"))) 'err))
+     (check "c-create-nlist-max" (eq (car (c/ann-create-cfg '("ivf_flat" "l2" "2" "nlist=1048576"))) 'ok))
+     (check "c-create-nlist-over" (eq (car (c/ann-create-cfg '("ivf_flat" "l2" "2" "nlist=1048577"))) 'err))
+     (check "c-create-nbits" (eq (car (c/ann-create-cfg '("ivf_pq" "l2" "2" "m=2" "nbits=8"))) 'ok))
+     (check "c-create-nbits-bad" (eq (car (c/ann-create-cfg '("ivf_pq" "l2" "2" "m=2" "nbits=7"))) 'err))
+     (check "c-create-metric-cosine" (eq (car (c/ann-create-cfg '("flat" "cosine" "2"))) 'err))
+     (check "c-handle-slot0" (null (c/ann-lookup-slot 64)))
+     (check "c-handle-first" (= (c/ann-lookup-slot 65) 1))
+     (check "c-handle-max" (= (c/ann-lookup-slot 1152921504606846975) 63))
+     (check "c-handle-over" (null (c/ann-lookup-slot 1152921504606846976)))
+     (check "c-shape-k0" (eq (car (c/ann-search-shape 1 0 t 10 2)) 'err))
+     (check "c-shape-kmax" (eq (car (c/ann-search-shape 1 65536 t 65536 2)) 'ok))
+     (check "c-shape-kover" (eq (car (c/ann-search-shape 1 65537 t 65536 2)) 'err))))
+
+(def- plan-checks () -> i64
+  (+ (check "plan-ivf-31" (equal (plan-fields 12 (map) 31 8 3 8 0 0) '(0 2 0 0 0 0 0 0 0 0 1488 0)))
+     (check "plan-ivf-32" (equal (plan-fields 12 (map) 32 8 2 8 0 0) '(1 1 0 0 0 0 0 0 0 0 512 0)))
+     (check "plan-topk-k0" (fx= (plan-code 6 (map) '(1 8 0 0 0) 0) -1))
+     (check "plan-topk-kover" (fx= (plan-code 6 (map) '(1 8 65537 0 0) 0) -1))
+     (check "plan-topk-nq0" (fx= (plan-code 6 (map) '(0 8 2 0 0) 0) -1))
+     (check "plan-ivf-bad" (fx= (plan-code 12 (map) '(0 8 2 8 0) 0) -1))))
+
+(def- hex-checks ((file str)) -> i64 !fs
+  (let ((long256 (cat "0x1." (s/repeat "0" 256)))
+        (long25001 (cat "0x0." (s/repeat "0" 25001) "1p100010"))
+        (long100k (cat "0x1" (s/repeat "0" 99999) "p-400000")))
+    (+ (bits-ok file "hex-1p3-ok" "0x1p3" 1090519040)
+       (bits-ok file "hex-1p3-frac-ok" "0x1.8p1" 1077936128)
+       (bits-ok file "hex-1-nop" "0x1" 1065353216)
+       (bits-ok file "hex-upper" "0X1P3" 1090519040)
+       (bits-ok file "hex-plus" "+0x1p3" 1090519040)
+       (bits-err file "hex-neg-plan" "-0x1p3" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid args")
+       (bits-ok file "hex-pneg" "0x1p-2" 1048576000)
+       (bits-ok file "hex-lead-ws" " 0x1p3" 1090519040)
+       (bits-err file "hex-trail-ws" "0x1p3 " "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-bare" "0x" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-pbare" "0x1p" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-ok file "hex-p-plus" "0x1p+1" 1073741824)
+       (bits-ok file "hex-dot8" "0x.8" 1056964608)
+       (bits-ok file "hex-1dot" "0x1." 1065353216)
+       (bits-err file "hex-inf-float" "inf" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-nan-float" "nan" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-big-plan" "0x1p130" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid args")
+       (bits-ok file "dec-025" "0.25" 1048576000)
+       (bits-err file "dec-neg-plan" "-0.125" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid args")
+       (bits-err file "hex-overflow" "0x1p1024" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-dot-only" "0x." "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-dot-p" "0x.p1" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-err file "hex-two-dots" "0x1.2.3" "ERR_INVALID_ARG" "ANN_POOL_L2NORM_BF16: invalid float argument")
+       (bits-ok file "hex-a-upper" "0xA" 1092616192)
+       (bits-ok file "hex-a-lower" "0xa" 1092616192)
+       (bits-ok file "hex-halfway-even" "0x1.000001p0" 1065353216)
+       (bits-ok file "hex-halfway-even-up" "0x1.000003p0" 1065353218)
+       (bits-ok file "hex-long256" long256 1065353216)
+       (bits-ok file "hex-long25001" long25001 1082130432)
+       (bits-ok file "hex-long100k" long100k 1031798784))))
+
+(def- dispatch-checks ((file str)) -> i64 !fs
+  (+ (check "dispatch-arity-first"
+         (equal (gpu/gpureply-result
+           (gpu/ann-gpu-dispatch (make-mock (pool-slots) file) (gpu/ann-gpu-state t 23)
+             "ANN_TOPK_PLAN" (list "4" "8192")))
+           (c/ann-err "ERR_PARSE" "ANN_TOPK_PLAN expects 3 arguments")))
+     (check "dispatch-supported"
+         (equal (gpu/gpureply-result
+           (gpu/ann-gpu-dispatch (make-mock (pool-slots) file) (gpu/ann-gpu-state nil 23)
+             "ANN_TOPK_PLAN" (list "4" "8192" "8")))
+           (c/ann-err "ERR_UNSUPPORTED" "ANN kernels require an sm_80+ NVIDIA CUDA device")))
+     (check "dispatch-seed-first"
+         (equal (gpu/gpureply-result
+           (gpu/ann-gpu-dispatch (make-mock (pool-slots) file) (gpu/ann-gpu-state t 23)
+             "ANN_GEN_CLUSTERED_BF16" (list "bad" "16386" "16387" "11" "4" "8" "32" "0.125" "oops")))
+           (c/ann-err "ERR_INVALID_ARG" "ANN_GEN_CLUSTERED_BF16: invalid seed")))
+     (check "dispatch-h-prefix"
+         (equal (gpu/gpureply-result
+           (gpu/ann-gpu-dispatch (make-mock (pool-slots) file) (gpu/ann-gpu-state t 23)
+             "ANN_TOPK_F32" (list "h:16385" "16386" "16387" "0" "0" "4" "8192" "8")))
+           (c/ann-err "ERR_INVALID_ARG" "ANN_TOPK_F32: invalid slot argument")))
+     (check "dispatch-unknown"
+         (eq (car (gpu/gpureply-result
+           (gpu/ann-gpu-dispatch (make-mock (pool-slots) file) (gpu/ann-gpu-state t 23)
+             "ANN_NOPE" (list "1")))) 'unhandled))
+     (check "fatal-700" (gpu/gpu-fatal? 700))
+     (check "fatal-999" (gpu/gpu-fatal? 999))
+     (check "fatal-715" (gpu/gpu-fatal? 715))
+     (check "fatal-ok2" (not (gpu/gpu-fatal? 2)))
+     (check "fatal-720-ok" (not (gpu/gpu-fatal? 720)))))
+
+;; Run the file-recording checks inside a private temp dir, then report the count.
+(def- oracle-run ((dir str)) -> i64 (!io !fs !fs-ro)
+  (let* ((file (cat dir "/tape"))
+         (n (+ (cpu-checks) (plan-checks) (hex-checks file) (dispatch-checks file))))
+    (progn (print (cat "PASS ANN ORACLE: " (str n) " checks")) 0)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "ann-oracle-tape" oracle-run))

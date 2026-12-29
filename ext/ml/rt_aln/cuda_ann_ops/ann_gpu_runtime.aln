@@ -1,13 +1,19 @@
 ;;; Pure-Alien CUDA ANN/IVF/RAG core for Phase-3 router/native driver wiring.
 ;;; ext/ml/rt_ann_ops.h remains in service for CPU until the daemon switches routers.
 ;;; CUDA ANN caller-provided scratch stays caller-owned; internal leases are explicitly stream-owned.
+;;;
+;;; Float tokens reuse cuda_kv_float exactly as strtod does, so single precision
+;;; rounding is the C double rounding chain (float)strtod. Direct commands need
+;;; --lib-dir lib --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda_ann_ops
+;;; --lib-dir ext/ml/rt_aln/cuda_kv --lib-dir ext/ml/kernels
+;;; --lib-dir ext/ml/kernels/emit_core_mods; run_ml_tests.aln supplies both the
+;;; cuda_ann_ops and cuda_kv lib dirs automatically for rt_aln suites.
 
 (module ann_gpu_runtime
   (import ann_cpu_contract :as c)
   (import ann_gpu_plan :as p)
   (import ann_gpu_launch :as l)
-  (import raster_math :as m)
-  (import str :as s)
+  (import cuda_kv.cuda_kv_float :as fl)
   (export CudaAnnDriver gpu-slot gpu-alloc gpu-free gpu-copy gpu-set32 gpu-launch
           gpu-stream-sync gpu-context-sync gpu-capture-state gpu-load gpu-bind gpu-unload
           GpuState ann-gpu-state gpustate-poison gpustate-module gpustate-stream
@@ -97,10 +103,14 @@
     (let ((n (c/ann-sint token))) (if (and (fixnump n) (fx>= n -2147483648) (fx<= n 2147483647)) n nil)))
 
   ;; Parse epsilon or sigma before rounding to its exact wire binary32 bits.
+  ;; Reuses cuda_kv_float so hex, decimal, signs and white space take the same
+  ;; linear strictly rounded path as strtod; the binary32 result rounds once more
+  ;; because C computes (float)strtod. Finiteness is the integer bit mask below,
+  ;; which never executes a floating point operation and so cannot trap.
   (def- float32 ((tok str)) -> (? i64)
-    (let ((x (s/trim-left tok)))
-      (bind (ok v end) (m/parse-f64-scan x 0 (len x))
-        (if (and ok (fx= end (len x)) (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312)) (f64->f32-bits v) nil))))
+    (let ((v (fl/parse-f64 tok)))
+      (if (and v (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312))
+        (f64->f32-bits v) nil)))
 
   ;; A tensor reference may have an offset only for the two view-aware operations.
   (def- (parse-slot a !e :where (CudaAnnDriver a !e)) ((drv a) (kind i64) (token str)) -> (pair i64 (? p/Slot)) !e
