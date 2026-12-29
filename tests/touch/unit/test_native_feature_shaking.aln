@@ -1,0 +1,123 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/unit/test_native_feature_shaking.aln -- Which presentation hosts the SwiftUI and Compose emitters keep.
+;;; It compares emitted source text, so it needs no swiftc or kotlinc. The examples must drop the hosts of kinds that no
+;;; page can have, and small apps check that a kind is kept whenever a page could have it.
+
+(import touch.aot_kotlin :as kt)
+(import touch.aot_native_common :as nc)
+(import touch.aot_native_features :as nf)
+(import touch.aot_swift :as sw)
+(import touch.fe :as fe)
+(import str :as s)
+
+;; Fail immediately with message msg when condition ok is false.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (progn (error (cat "FAIL: " msg)) 1)))
+
+;; Return the content of the generated Kotlin file named want, or fail so that an empty output can't pass a check.
+(def- kt-content ((fs (list kt/KotlinFile)) (want str)) -> str
+  (cond ((null fs) (error (cat "FAIL: no " want)))
+    ((equal (kt/kotlinfile-path (car fs)) want) (kt/kotlinfile-content (car fs)))
+    (t (kt-content (cdr fs) want))))
+
+;; Compile src for both platforms and return the pair (Kotlin UI . Swift).
+(def- emit-ui ((src str) (app str)) -> (pair str str)
+  (let ((ks (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts app "com.shake.t" t nil 2 63))))
+        (ss (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/make-swiftemitopts app t nil 2 63)))))
+    (progn (check (s/contains ss "import SwiftUI") (cat app ": no Swift output"))
+      (cons (kt-content ks (cat app "Ui.kt")) ss))))
+
+;; Check that each string of subs is in out exactly when want is true.
+(def- check-subs ((out str) (label str) (want bool) (subs (list str))) -> i64
+  (if (null subs) 0
+    (progn (check (eq (s/contains out (car subs)) want) (cat label (if want " lost " " still has ") (car subs)))
+      (check-subs out label want (cdr subs)))))
+
+;; Check the presentation hosts of an emitted app against mask, the sum of NAV=2, SHEET=4 and ALERT=8.
+(def- check-hosts ((ui (pair str str)) (app str) (mask i64)) -> i64
+  (let ((k (car ui)) (w (cdr ui)) (nav (not (fx= (fxand mask 2) 0))) (sheet (not (fx= (fxand mask 4) 0)))
+        (alert (not (fx= (fxand mask 8) 0))) (kl (cat app " Kotlin")) (sl (cat app " Swift")))
+    (progn (check-subs k kl nav (list (cat app "NavStackHost(")))
+      (check-subs k kl sheet (list "ModalBottomSheet(" "import androidx.compose.material3.ModalBottomSheet\n"))
+      (check-subs k kl alert
+        (list "AlertDialog(" "TextButton(" "import androidx.compose.material3.AlertDialog\n"
+              "import androidx.compose.material3.TextButton\n"))
+      (check-subs w sl sheet (list "topSheet = ")) (check-subs w sl alert (list "topAlert = " "\"alert:")))))
+
+;; Check the hosts and widgets that the three example apps keep and drop on both platforms.
+(def- check-examples () -> i64 !fs-ro
+  (let* ((pf (emit-ui (read-file "examples/touch/pulse_feed.aln") "PulseFeed"))
+         (ap (emit-ui (read-file "examples/touch/alienpic.aln") "AlienPic"))
+         (full (emit-ui (read-file "examples/alienpic/alienpic.aln") "AlienPicFull")))
+    (progn (check-hosts pf "PulseFeed" 0)
+      (check-subs (car pf) "PulseFeed Kotlin" nil
+        (list "OutlinedTextField(" "PullToRefreshBox(" "PulseFeedSlidePaneHost(" "PulseFeedFlowBox("))
+      (check-subs (car ap) "AlienPic Kotlin" nil (list "OutlinedTextField(" "ModalBottomSheet(" "PullToRefreshBox("))
+      (check-hosts full "AlienPicFull" 6)
+      (check-subs (car full) "AlienPicFull Kotlin" t (list "OutlinedTextField(" "PullToRefreshBox("))
+      (check-subs (car full) "AlienPicFull Kotlin" nil (list "AlienPicFullRenderDoubleTapButton(" "snapshotFlow")))))
+
+;; One app whose definitions defs, including view, can have exactly the presentation kinds of mask.
+(struct Probe (name str) (mask i64) (defs str))
+
+;; Source of a whole app with an i64 State field x, the page builders page-nav, page-sheet and page-alert, and defs.
+(def- probe-src ((defs str)) -> str
+  (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+    "(def update ((s State) (ev Event)) (cons (make-State (+ (State-x s) 1)) nil))\n"
+    "(def root () (v-text 1 (default-style) \"r\"))\n(def body () (v-text 2 (default-style) \"b\"))\n"
+    "(def page-nav () (make-present 1 1 \"N\" (body)))\n(def page-sheet () (make-present 2 2 \"S\" (body)))\n"
+    "(def page-alert () (make-present 3 3 \"A\" (body)))\n" defs))
+
+;; Apps with pages from helpers: the mask is exact when every kind is a constant.
+(def- exact-probes () -> (list Probe)
+  (list
+    (make-probe "HelperAlert" 8 "(def view ((s State)) (view-tree (root) (page-alert)))")
+    ;; page-nav and page-alert are in this app too, but no page of the view comes from them.
+    (make-probe "HelperSheet" 4 "(def view ((s State)) (view-tree (root) (page-sheet)))")
+    (make-probe "HelperStack" 10 "(def view ((s State)) (view-tree (root) (page-nav) (page-alert)))")
+    (make-probe "HelperMixed" 12 "(def view ((s State)) (view-tree (root) (make-present 9 2 \"I\" (body)) (page-alert)))")
+    (make-probe "HelperTree" 8
+      "(def tree () (view-tree (root) (page-alert)))\n(def view ((s State)) (if (> (State-x s) 0) (tree) (root)))")
+    (make-probe "HelperBranch" 10
+      (cat "(def pick ((x i64)) (if (> x 0) (page-nav) (case x (0 (page-nav)) (t (page-alert)))))\n"
+        "(def view ((s State)) (view-tree (root) (pick (State-x s))))"))
+    (make-probe "ItemBranch" 12 "(def view ((s State)) (view-tree (root) (if (> (State-x s) 0) (page-sheet) (page-alert))))")
+    ;; The callee that comes later in the file, and a cycle, both need the fixed point.
+    (make-probe "HelperCycle" 12
+      (cat "(def pa ((n i64)) (if (= n 0) (page-sheet) (pb (- n 1))))\n(def view ((s State)) (view-tree (root) (pa (State-x s))))\n"
+        "(def pb ((n i64)) (if (= n 0) (page-alert) (pa (- n 1))))"))
+    (make-probe "ShadowAlert" 8
+      "(def sh () (let* ((p (page-alert)) (saved p) (p (page-sheet))) saved))\n(def view ((s State)) (view-tree (root) (sh)))")
+    (make-probe "ShadowInner" 8
+      "(def sh () (let ((p (page-alert))) (let ((q p) (p (page-nav))) q)))\n(def view ((s State)) (view-tree (root) (sh)))")
+    (make-probe "ShadowSheet" 4
+      "(def sh () (let* ((p (page-alert)) (p (page-sheet))) p))\n(def view ((s State)) (view-tree (root) (sh)))")))
+
+;; Apps with a page whose kind can't be known, which must keep every kind.
+(def- unknown-probes () -> (list Probe)
+  (list
+    (make-probe "KindState" 14
+      "(def pg ((s State)) (make-present 4 (State-x s) \"D\" (body)))\n(def view ((s State)) (view-tree (root) (pg s)))")
+    (make-probe "KindParam" 14 "(def pg ((k i64)) (make-present 4 k \"D\" (body)))\n(def view ((s State)) (view-tree (root) (pg 3)))")
+    (make-probe "KindSum" 14 "(def pg () (make-present 4 (+ 1 2) \"D\" (body)))\n(def view ((s State)) (view-tree (root) (pg)))")
+    (make-probe "KindInline" 14 "(def view ((s State)) (view-tree (root) (make-present 4 (State-x s) \"D\" (body))))")
+    (make-probe "PageParam" 14 "(def same (p) p)\n(def view ((s State)) (view-tree (root) (same (page-alert))))")
+    ;; q is the page passed in, although a later binding gives its name p to a sheet.
+    (make-probe "PageParamShadow" 14
+      (cat "(def same (p) (let* ((q p) (p (page-sheet))) q))\n"
+        "(def view ((s State)) (view-tree (root) (same (page-alert))))"))
+    (make-probe "PageLocal" 14
+      "(def view ((s State)) (let* ((p (page-alert)) (q p) (p (page-sheet))) (view-tree (root) q)))")))
+
+;; Compile each probe, and check its presentation mask and the hosts in both outputs.
+(def- check-probes ((ps (list Probe))) -> i64
+  (if (null ps) 0
+    (let* ((p (car ps)) (nm (probe-name p)) (mask (probe-mask p)) (src (probe-src (probe-defs p)))
+           (got (nf/mirfeatures-pres-mask (nf/analyze-mir-features (fe/fe-ok-mir (fe/fe-compile src))))))
+      (progn (check (fx= got mask) (cat nm ": presentation mask " (str got) ", want " (str mask)))
+        (check-hosts (emit-ui src nm) nm mask) (check-probes (cdr ps))))))
+
+;; Run every check, and stop at the first one that fails.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (progn (check-examples) (check-probes (exact-probes)) (check-probes (unknown-probes))
+    (print "[PASS] native feature shaking: presentation hosts of the examples, pages from helpers and unknown kinds") 0))
