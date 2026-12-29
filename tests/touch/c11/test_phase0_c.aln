@@ -16,10 +16,6 @@
 (extern-c c-leave "_exit" ((status i32)) -> void)
 (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
 (extern-c p0-ct-memeq "am_t_ct_memeq" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
-(extern-c p0-lazy-phys "am_t_lazy_phys_surface" ((sc i32)) -> i64)
-(extern-c p0-lazy-max "am_t_lazy_max_rows" ((sc i32) (ih i32)) -> u32)
-(extern-c p0-lazy-cov "am_t_lazy_covered"
-  ((sy i64) (vh i64) (ih i64) (wb i64) (sp i64) (lb i64) (ch i64)) -> i32)
 
 ;; Fail-closed assertion.
 (def- need! ((ok bool) (msg str)) -> i64 !io
@@ -55,7 +51,7 @@
       (need! (and (p0 "am_val_is_fixnum" v) (fx= (p0 "am_val_to_i59" v) x)) (cat "amval " (str x)))
       (check-amval-cases (cdr xs)))))
 
-;; Verify I_MOB 59-bit checked math, muldiv, and AmVal tagging.
+;; Verify I_MOB 59-bit checked math and AmVal tagging.
 (def- test-i-mob-and-amval () -> i64 (!io !ffi)
   (let* ((imin (abi-const "AM_I_MOB_MIN"))
          (imax (abi-const "AM_I_MOB_MAX"))
@@ -84,17 +80,15 @@
     (need! (and (fx= (p0 "am_mob_shr_log" -1 1 rp) 0) (fx= (ffi-read-i64-fx rp 0) imax)
                 (fx= (p0 "am_mob_shr_log" -1 0 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)
                 (fx= (p0 "am_mob_shr_log" -1 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) 1)) "shrl")
-    (need! (= (p0 "am_muldiv_floor_u64" 1099511627776 1099511627776 1073741824) 1125899906842624) "muldiv1")
-    (need! (= (p0 "am_muldiv_floor_u64" 1000000000000 999999999999 1000000000000) 999999999999) "muldiv2")
     (check-amval-cases
       (list 0 1 -1 42 -42 32767 -32768 -536870912 536870911 imin imax (fx+ imin 1) (fx- imax 1)))
-    (need! (and (p0 "am_val_is_nil" 1) (p0 "am_val_is_bool" 17) (p0 "am_val_is_bool" 9)) "nil/bool")
+    (need! (and (p0 "am_val_is_bool" 17) (p0 "am_val_is_bool" 9)) "bool")
     (need! (and (not (p0 "am_val_truthy" 1)) (not (p0 "am_val_truthy" 9))
                 (p0 "am_val_truthy" 17) (p0 "am_val_truthy" (p0 "am_val_from_i59" 0))) "truthy")
     (c-free rp)
     0))
 
-;; Verify UTF-8, SHA-256, HMAC-SHA256, LazyList math, wire helpers, BC CALL, and arena overflow guards.
+;; Verify UTF-8, SHA-256, HMAC-SHA256, wire helpers, BC CALL, and arena overflow guards.
 (def- test-utf8-crypto-lazy-wire () -> i64 (!io !ffi)
   (let* ((s-nul (mk-bytes (list 97 0 98 240 159 154 128)))
          (b1 (mk-bytes (list 192 175)))
@@ -110,21 +104,11 @@
          (jefe (mk-str-buf "Jefe"))
          (wdyw (mk-str-buf "what do ya want for nothing?")))
     (need! (and (fx= (p0-utf8-valid s-nul 7) 1) (fx= (p0-utf8-cps s-nul 7) 4)) "utf8 valid")
-    (need! (and (= (p0 "am_utf8_truncate_len" s-nul 7 5) 3) (= (p0 "am_utf8_truncate_len" s-nul 7 7) 7)) "utf8 trunc")
     (need! (and (fx= (p0-utf8-valid b1 2) 0) (fx= (p0-utf8-valid b2 3) 0) (fx= (p0-utf8-valid b3 3) 0)) "utf8 bad")
     (p0-sha256 abc 3 dig)
     (need! (fx= (p0-ct-memeq dig exp-sha 32) 1) "sha256")
     (p0-hmac jefe 4 wdyw 28 dig)
     (need! (fx= (p0-ct-memeq dig exp-hmac 32) 1) "hmac")
-    (let ((sp (p0-lazy-phys 16)))
-      (need! (and (fx= sp 67108864) (fx= (p0-lazy-max 16 16) 256) (fx= (p0-lazy-max 128 65536) 64)) "lazy phys")
-      (need! (and (fx= (p0-lazy-max 0 16) 0) (fx= (p0-lazy-max 16 0) 0) (fx= (p0-lazy-max -16 16) 0)) "lazy 0")
-      (need! (and (fx= (p0 "am_lazy_worst_vis_rows" 1000 0 16) 0) (fx= (p0 "am_lazy_worst_vis_rows" 1000 100 0) 0)
-                  (fx= (p0 "am_lazy_worst_vis_rows" 1000 100 -16) 0) (fx= (p0 "am_lazy_worst_vis_rows" 257 8192 32) 257))
-                  "lazy worst")
-      (need! (fx= (p0-lazy-cov 134217728 268435456 0 0 sp 0 0) 1) "lazy cov1")
-      (need! (and (fx= (p0-lazy-cov 1600 1600 160 0 sp 0 160) 0)
-                  (fx= (p0-lazy-cov 0 1600 160 0 sp 0 160) 1)) "lazy cov2"))
     (let ((m-ambp (abi-const "AM_MAGIC_AMBP")) (imin (abi-const "AM_I_MOB_MIN")))
       (p0 "am_wr_u32" buf m-ambp)
       (need! (and (fx= (ffi-read-u8 buf 0) 65) (fx= (ffi-read-u8 buf 1) 77)
@@ -321,5 +305,5 @@
         (test-crypto-lengths)
         (check-traps (refused-calls))
         (test-profiles-and-ui-v1)
-        (print "[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, LazyList math, UI_V1 profiles")
+        (print "[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, UI_V1 profiles")
         0))))

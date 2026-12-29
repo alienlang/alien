@@ -1434,7 +1434,7 @@
             (return 0)))))))
 
 ;; Physical base of a list window: content that fits the largest physical surface starts at 0, longer content centres the
-;; window. The surface is twice the largest window span (am_lazy_logical_base_q4 of am_protocol.h).
+;; window. The surface is twice the largest window span (am-lazy-logical-base-q4 of proto_ids.aln).
 (def- ios_list_base ((op (ptr u32)) (scale i64)) -> i64
   (let* ((phys i64 (* 2 (/ 536870912 scale))) (content i64 (call-leaf ios_w64 op 22))
          (span i64 (* (bit-and (- (ptr-load-u32 op 18) (ptr-load-u32 op 17)) 4294967295) (sar (shl (ptr-load-u32 op 21) 32) 32))))

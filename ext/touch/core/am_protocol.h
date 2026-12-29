@@ -1,9 +1,9 @@
 /*
  * ext/touch/core/am_protocol.h -- Phase 0 Frozen Wire Protocol Contract
  * for AlienTouch (touch): AMBP v1, AMEV v1, AMEF v1, AMMQ/AMMR v1,
- * AMST v1, property registry, status codes, and shared LazyList geometry math.
+ * AMST v1, property registry and status codes.
  *
- * Mirrored 1-to-1 by lib/touch/proto_ids.aln.
+ * Mirrored 1-to-1 by lib/touch/proto_ids.aln, which also has the LazyList geometry math.
  */
 #ifndef ALIEN_TOUCH_PROTOCOL_H
 #define ALIEN_TOUCH_PROTOCOL_H
@@ -521,82 +521,6 @@ bool am_prop_i32_valid(uint16_t prop_id, int32_t val) {
     };
     if (prop_id == 0U || prop_id >= 33U) return false;
     return val >= k_rng[prop_id][0] && val <= k_rng[prop_id][1];
-}
-#endif
-
-/* ========================================================================= */
-/* Shared Normative LazyList Scale, Budget & Coverage Math (TOUCH §4.2) */
-/* ========================================================================= */
-
-static inline int64_t am_lazy_max_window_span_q4(int64_t display_scale_q4) {
-    if (display_scale_q4 <= 0) {
-        return 0;
-    }
-    return (AM_WINDOW_SPAN_MAX_PX * INT64_C(256)) / display_scale_q4;
-}
-
-static inline int64_t am_lazy_phys_surface_q4(int64_t display_scale_q4) {
-    return 2 * am_lazy_max_window_span_q4(display_scale_q4);
-}
-
-static inline uint32_t am_lazy_max_rows(int64_t display_scale_q4, int32_t item_h_q4) {
-    if (display_scale_q4 <= 0 || item_h_q4 <= 0) {
-        return 0U;
-    }
-    int64_t span = am_lazy_max_window_span_q4(display_scale_q4);
-    int64_t by_span = span / (int64_t)item_h_q4;
-    if (by_span > (int64_t)AM_MAX_LAZY_ROWS) {
-        return AM_MAX_LAZY_ROWS;
-    }
-    return (by_span < 0) ? 0U : (uint32_t)by_span;
-}
-
-/* Offset-independent worst-case visible row count (proven >= vis_count for all scroll). */
-static inline uint32_t am_lazy_worst_vis_rows(uint32_t total, int32_t viewport_h_q4,
-                                              int32_t item_h_q4) {
-    if (total == 0U || viewport_h_q4 <= 0 || item_h_q4 <= 0) {
-        return 0U;
-    }
-    int64_t w = (((int64_t)viewport_h_q4 - 1) / (int64_t)item_h_q4) + 2;
-    if (w > (int64_t)total) {
-        return total;
-    }
-    return (uint32_t)w;
-}
-
-#if defined(AM_COLD_OUTLINE)
-int64_t am_lazy_logical_base_q4(int64_t window_origin_y_q4, int64_t window_span_q4,
-                                int64_t content_h_q4, int64_t display_scale_q4);
-bool am_lazy_is_viewport_covered(int64_t y, int64_t content_h_q4, int64_t list_frame_h_q4,
-                                 int64_t logical_base_y_q4, int64_t s_phys,
-                                 int64_t window_origin_y_q4, int64_t window_span_q4);
-#endif
-#if !defined(AM_COLD_OUTLINE) || defined(AM_NATIVE_OUTLINE_IMPL)
-AM_COLD_LINK int64_t am_lazy_logical_base_q4(int64_t window_origin_y_q4, int64_t window_span_q4,
-                                             int64_t content_h_q4, int64_t display_scale_q4) {
-    int64_t s_phys = am_lazy_phys_surface_q4(display_scale_q4);
-    if (content_h_q4 <= s_phys) return 0;
-    int64_t max_base = am_sat_sub_i64(content_h_q4, s_phys);
-    int64_t ideal = am_sat_sub_i64(window_origin_y_q4,
-                                   am_sat_sub_i64(s_phys, window_span_q4) / 2);
-    return am_clamp_i64(ideal, 0, max_base);
-}
-
-AM_COLD_LINK bool am_lazy_is_viewport_covered(int64_t y, int64_t content_h_q4, int64_t list_frame_h_q4,
-                                              int64_t logical_base_y_q4, int64_t s_phys,
-                                              int64_t window_origin_y_q4, int64_t window_span_q4) {
-    int64_t max_scroll = am_sat_sub_i64(content_h_q4, list_frame_h_q4);
-    if (max_scroll < 0) max_scroll = 0;
-    if (y < 0 || y > max_scroll) return false;
-    int64_t y_end = am_sat_add_i64(y, list_frame_h_q4);
-    int64_t need_start = am_clamp_i64(y, 0, content_h_q4);
-    int64_t need_end = am_clamp_i64(y_end, 0, content_h_q4);
-    if (need_start >= need_end) return true;
-    bool surface_ok = (content_h_q4 <= s_phys) ||
-                      (y >= logical_base_y_q4 && y_end <= am_sat_add_i64(logical_base_y_q4, s_phys));
-    bool window_ok = (need_start >= window_origin_y_q4 &&
-                      need_end <= am_sat_add_i64(window_origin_y_q4, window_span_q4));
-    return surface_ok && window_ok;
 }
 #endif
 

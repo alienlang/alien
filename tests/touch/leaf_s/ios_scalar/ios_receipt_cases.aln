@@ -8,7 +8,6 @@
 
   (extern-c c-exit "exit" ((code i32)) -> void)
   (extern-c prop-default "am_prop_i32_default" ((prop u32)) -> i32)
-  (extern-c surface "am_lazy_phys_surface_q4" ((scale i64)) -> i64)
 
   ;; The receipt checks share the original unit-check diagnostic and exit codes.
   (def- ck ((id i64) (ok bool)) -> i64 (!io !ffi)
@@ -16,7 +15,7 @@
 
   ;; Try timer and result delivery under success, failure, epoch rollover and quarantine failure.
   (def run () -> i64 (!io !ffi)
-    (ck 193 (= (prop-default 17) 0)) (ck 44 (= (surface 16) 67108864))
+    (ck 193 (= (prop-default 17) 0))
     (let ((rmem (fc/xalloc 312)) (h (fc/alloc-bytes-from-str "x")))
       (p/for-range mode 0 4
         (p/for-range kind 8 10

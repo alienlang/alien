@@ -622,7 +622,7 @@
                (ideal (- window-origin-y-q4 (/ (- s-phys window-span-q4) 2))))
           (am-clamp-i64 ideal 0 max-base)))))
 
-  ;; Shared coverage predicate matching am_lazy_is_viewport_covered in am_protocol.h.
+  ;; Shared coverage predicate: the surface and the window both hold every visible row (TOUCH 4.2).
   (def am-lazy-is-viewport-covered ((y i64) (content-h-q4 i64) (list-frame-h-q4 i64)
                                     (logical-base-y-q4 i64) (s-phys i64)
                                     (window-origin-y-q4 i64) (window-span-q4 i64)) -> bool

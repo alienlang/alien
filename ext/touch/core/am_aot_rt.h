@@ -42,7 +42,6 @@ static inline AmValTag am_val_tag(AmVal v) {
 
 static inline bool am_val_is_fixnum(AmVal v) { return am_val_tag(v) == AM_TAG_FIXNUM; }
 static inline bool am_val_is_ptr(AmVal v)    { return am_val_tag(v) >= AM_TAG_STR && am_val_tag(v) <= AM_TAG_PAIR; }
-static inline bool am_val_is_nil(AmVal v)    { return v == AM_NIL; }
 static inline bool am_val_is_bool(AmVal v)   { return v == AM_FALSE || v == AM_TRUE; }
 static inline bool am_val_truthy(AmVal v)    { return v != AM_NIL && v != AM_FALSE; }
 
