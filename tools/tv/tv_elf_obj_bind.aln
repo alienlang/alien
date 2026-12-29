@@ -306,8 +306,19 @@
                         (ivs1 (if (and (fx> idx 0) (not (fx= ty 8)) (fx> sz 0)) (cons (cons fo (fx+ fo sz)) ivs) ivs)))
                    (validate-sections-loop bs (cdr shs) st-off st-sz strict-p seen1 ivs1 (cons sec acc))))))))))
 
+  ;; True when a `--lib` may import `nm` as a weak symbol: what registers its fork() handlers (`xa-obj-got-import`).
+  (def- weak-import-p ((nm str)) -> bool
+    (or (equal nm "__register_atfork") (equal nm "pthread_atfork") (equal nm "__dso_handle") (equal nm "malloc")
+        (equal nm "free")))
+
+  ;; A weak import may resolve to address 0, so code may only load its address from the GOT. The AArch64 GOT
+  ;; relocations are used for nothing else. Synchronized with `elf64WeakGotOk` in `TvElfObj.lean`!
+  (def- weak-got-ok-p ((bind i64) (r-type i64)) -> bool
+    (if (fx= bind 2) (or (fx= r-type 9) (fx= r-type 311) (fx= r-type 312))
+      (not (or (fx= r-type 311) (fx= r-type 312)))))
+
   ;; Parse all 24-byte `Elf64_Sym` entries from `.symtab`, validating null sym 0, `st_other == 0`,
-  ;; `STB_LOCAL`/`STB_GLOBAL` only (no `STB_WEAK`), `symType <= 3` (no `STT_GNU_IFUNC`/`STT_FILE`),
+  ;; `STB_LOCAL`/`STB_GLOBAL` only (`STB_WEAK` only on an undefined runtime import), `symType <= 3` (no `STT_GNU_IFUNC`/`STT_FILE`),
   ;; `STT_SECTION` `st_value == 0`, zero duplicate names across ALL local+global symbols, and exact bounds.
   (def- parse-symtab-loop ((bs str) (off i64) (i i64) (n i64) (sh-info i64) (strict-p bool)
                            (st-off i64) (st-sz i64) (st-nv any) (st-cache (map i64 str)) (st-tot i64) (st-cap i64)
@@ -329,7 +340,7 @@
            (cons nil (cat "ELF64 .symtab entry " (str i) " value/size out of bounds")))
           ((and (fx> i 0) (fx< i sh-info) (not (fx= bind 0)))
            (cons nil (cat "non-local symbol before sh_info at symtab index " (str i))))
-          ((and (fx>= i sh-info) (not (fx= bind 1)))
+          ((and (fx>= i sh-info) (not (fx= bind 1)) (not (and (fx= bind 2) (fx= shndx 0))))
            (cons nil (cat "non-STB_GLOBAL (e.g. STB_WEAK/local) symbol at/after sh_info index " (str i))))
           ((and (fx> i 0) strict-p (fx> sty 3))
            (cons nil (cat "forbidden ELF64 symbol type (e.g. STT_GNU_IFUNC/STT_FILE) sty=" (str sty) " at idx " (str i))))
@@ -345,6 +356,8 @@
                     (cons nil (cat "invalid STT_SECTION symbol at symtab index " (str i))))
                    ((and (fx> i 0) (not (fx= sty 3)) (not abs-file-p) (equal nm ""))
                     (cons nil (cat "unnamed non-section symbol at symtab index " (str i))))
+                   ((and (fx= bind 2) (not (weak-import-p nm)))
+                    (cons nil (cat "STB_WEAK import is not a runtime fork import: " nm)))
                    ((and (not (equal nm "")) strict-p (has seen-nm nm))
                     (cons nil (cat "duplicate ELF64 symbol name: " nm)))
                    (t
@@ -363,7 +376,7 @@
                         (t
                          (let* ((sym (vec i nm sec-nm shndx bind sty val sz))
                                 (seen1 (if (equal nm "") seen-nm (put seen-nm nm t)))
-                                (globs1 (if (fx= bind 1) (cons sym globs) globs))
+                                (globs1 (if (fx> bind 0) (cons sym globs) globs))
                                 (undefs1 (if (and (fx> i 0) (fx= shndx 0)) (cons sym undefs) undefs))
                                 (def-m1 (if (and (fx> shndx 0) (not (equal nm "")) (or (fx= bind 1) (not (has def-m nm))))
                                           (put def-m nm sym) def-m)))
@@ -385,7 +398,8 @@
          (is-data (if (fx= r-type 257) 8 -1))
          ((or (fx= r-type 274) (fx= r-type 275) (fx= r-type 277) (fx= r-type 278)
               (fx= r-type 279) (fx= r-type 280) (fx= r-type 282) (fx= r-type 283)
-              (fx= r-type 284) (fx= r-type 285) (fx= r-type 286) (fx= r-type 299)) 4)
+              (fx= r-type 284) (fx= r-type 285) (fx= r-type 286) (fx= r-type 299)
+              (fx= r-type 311) (fx= r-type 312)) 4)
          (t -1)))
       (t -1)))
 
@@ -418,11 +432,14 @@
                                     (if pc-rel-p
                                       (or (< base -8) (> (+ base 4) bss-sz))
                                       (or (< base 0) (> base bss-sz)))))))
-               (if bss-bad
-                 (cons nil (cat "ELF64 relocation into .bss out of bounds at offset " (str roff)))
-                 (let ((rel (vec roff snm ssec rtype radd rsym sval sty sbind)))
-                   (parse-rela-loop bs off (fx+ i 1) n e-mach is-data tgt-sz bss-sz syms-v n-syms
-                     (cons (cons roff (fx+ roff pw)) ivs) (cons rel acc))))))))))
+               (cond
+                 (bss-bad (cons nil (cat "ELF64 relocation into .bss out of bounds at offset " (str roff))))
+                 ((not (weak-got-ok-p sbind rtype))
+                  (cons nil (cat "weak import reached outside the GOT, or GOT relocation of a strong symbol: " snm " at offset " (str roff))))
+                 (t
+                  (let ((rel (vec roff snm ssec rtype radd rsym sval sty sbind)))
+                    (parse-rela-loop bs off (fx+ i 1) n e-mach is-data tgt-sz bss-sz syms-v n-syms
+                      (cons (cons roff (fx+ roff pw)) ivs) (cons rel acc)))))))))))
 
   ;; Validate all SHT_RELA sections (only `.rela.text` and `.rela.data` permitted) and parse their entries.
   (def- parse-all-relas ((bs str) (secs (list any)) (e-mach i64) (symtab-idx i64)
@@ -608,11 +625,11 @@
               ((fx<= sz 0) (cons nil (cat "export-c symbol has zero st_size: " cs)))
               (t (check-exports-present (cdr exps) def-m))))))))
 
-  ;; Verify every `SHN_UNDEF` symbol is in the pure `--caps none` PAL allowlist.
+  ;; Verify every `SHN_UNDEF` symbol is in the pure `--caps none` PAL allowlist, or one of the weak fork imports.
   (def- check-undefs-allowed ((undefs (list any)) (ext-m (map str bool))) -> any
     (if (null undefs) (cons t "ok")
       (let ((nm (at (car undefs) 1)))
-        (if (not (has ext-m nm))
+        (if (not (or (has ext-m nm) (fx= (at (car undefs) 4) 2)))
           (cons nil (cat "disallowed external SHN_UNDEF symbol under --caps none: " nm))
           (check-undefs-allowed (cdr undefs) ext-m)))))
 
@@ -620,7 +637,7 @@
   (def- check-reloc-externs ((rels (list any)) (syms-v any) (ext-m (map str bool))) -> any
     (if (null rels) (cons t "ok")
       (let* ((r (car rels)) (sym (at syms-v (at r 5))) (shndx (at sym 3)) (nm (at sym 1)))
-        (if (and (fx= shndx 0) (not (has ext-m nm)))
+        (if (and (fx= shndx 0) (not (has ext-m nm)) (not (fx= (at sym 4) 2)))
           (cons nil (cat "relocation references disallowed external symbol: " nm))
           (check-reloc-externs (cdr rels) syms-v ext-m)))))
 
@@ -1531,7 +1548,7 @@
     (let ((gs (arch/validate-gas-safe-text (read-file gas-path))))
       (if (not (car gs)) (cons 'reject (cat tag " unsafe GAS input: " (cdr gs)))
         (let* ((obj-p (sh/path-join snap-dir (cat "gas_" tag ".o")))
-               (r-as (nb/exec-with-timeout timeout-sec (list p-as "--64" "-o" obj-p gas-path))))
+               (r-as (nb/exec-with-timeout timeout-sec (list p-as "--64" "-mrelax-relocations=no" "-o" obj-p gas-path))))
           (cond
             ((fx= (at r-as 0) 124) (cons 'infra (cat "GNU as timed out on " tag)))
             ((not (fx= (at r-as 0) 0)) (cons 'reject (cat "GNU as --64 failed on " tag ": " (at r-as 2))))

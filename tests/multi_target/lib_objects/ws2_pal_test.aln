@@ -161,7 +161,7 @@
 (def ws2-park-bypassers (fns acc)
   (cond
     ((null fns) acc)
-    ((and (not (xa-set-has (xa-air-fn-name (car fns)) " rt_pal_futex_probe rt_pal_futex_backend rt_pal_futex_wait rt_pal_futex_wait_os rt_pal_futex_wake rt_pal_futex_wake_os rt_pal_futex_table_init rt_pal_futex_table_destroy "))
+    ((and (not (xa-set-has (xa-air-fn-name (car fns)) " rt_pal_futex_probe rt_pal_futex_backend rt_pal_futex_wait rt_pal_futex_wait_os rt_pal_futex_wake rt_pal_futex_wake_os rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_table_fork "))
           (ws2-fn-inst-any-p (car fns) ws2-inst-parks-directly-p))
      (ws2-park-bypassers (cdr fns) (cons (xa-air-fn-name (car fns)) acc)))
     (t (ws2-park-bypassers (cdr fns) acc))))

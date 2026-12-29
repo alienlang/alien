@@ -20,7 +20,7 @@
   - 100% byte-for-byte commitment of `.text`, `.data`, and `.rodata` via O(leaves) GMP-chunked
     `checkBtSliceEqTrusted`.
   - Strict `.symtab` validation: null entry 0, `sh_info` local/global split, `STB_LOCAL`/`STB_GLOBAL`
-    only (zero `STB_WEAK`), `STT_NOTYPE`/`OBJECT`/`FUNC`/`SECTION` only (zero `STT_GNU_IFUNC`,
+    only (`STB_WEAK` only on an undefined import that is reached through the GOT), `STT_NOTYPE`/`OBJECT`/`FUNC`/`SECTION` only (zero `STT_GNU_IFUNC`,
     zero `STT_FILE`), `st_other == 0` (`STV_DEFAULT`) or explicitly enabled `2` (`STV_HIDDEN`) for
     defined globals in freestanding leaves, zero `SHN_COMMON`/`SHN_ABS`/
     `SHN_XINDEX`, `st_value == 0` on every `STT_SECTION` symbol, section-relative bounds, NUL-terminated
@@ -51,7 +51,7 @@ namespace AlienTV
 structure Elf64SymExpect where
   name : String
   secName : String -- ".text", ".data", ".rodata", ".bss", "" (SHN_UNDEF)
-  symBind : Nat    -- 0=LOCAL, 1=GLOBAL (STB_WEAK=2 forbidden)
+  symBind : Nat    -- 0=LOCAL, 1=GLOBAL (2=STB_WEAK only on undefined imports)
   symType : Nat    -- 0=NOTYPE, 1=OBJECT, 2=FUNC, 3=SECTION (STT_GNU_IFUNC forbidden)
   value : Nat
   size : Nat
@@ -64,7 +64,7 @@ structure Elf64RelaExpect where
   symSecName : String -- target symbol's section name (".text", ".data", ".rodata", ".bss", "" for UND)
   symValue : Nat      -- target symbol's st_value (0 for STT_SECTION and SHN_UNDEF)
   symType : Nat       -- target symbol's STT_* (0..3)
-  symBind : Nat       -- target symbol's STB_* (0 or 1)
+  symBind : Nat       -- target symbol's STB_* (0, 1, or 2 on undefined imports)
   rType : Nat
   rAddend : Int
   deriving Repr, BEq, DecidableEq
@@ -528,9 +528,16 @@ def elf64RelocWidth? (eMachine : Nat) (isData : Bool) (rType : Nat) : Option Nat
     else
       if Nat.beq rType 274 || Nat.beq rType 275 || Nat.beq rType 277 || Nat.beq rType 278 ||
          Nat.beq rType 279 || Nat.beq rType 280 || Nat.beq rType 282 || Nat.beq rType 283 ||
-         Nat.beq rType 284 || Nat.beq rType 285 || Nat.beq rType 286 || Nat.beq rType 299 then some 4
+         Nat.beq rType 284 || Nat.beq rType 285 || Nat.beq rType 286 || Nat.beq rType 299 ||
+         Nat.beq rType 311 || Nat.beq rType 312 then some 4
       else none
   else none
+
+/-- A weak import may resolve to address 0, so code may only load its address from the GOT; the AArch64 GOT relocations
+    are used for nothing else. -/
+def elf64WeakGotOk (symBind rType : Nat) : Bool :=
+  if Nat.beq symBind 2 then Nat.beq rType 9 || Nat.beq rType 311 || Nat.beq rType 312
+  else !(Nat.beq rType 311 || Nat.beq rType 312)
 
 /-- Precomputed little-endian packed `Nat` constants for the strict 12-section positive allowlist. -/
 def secPkText : Nat := 0x747865742e                                 -- ".text" (5)
@@ -705,7 +712,7 @@ def checkSymVisibility (allowHidden : Bool) (stOther : Nat) : Bool :=
 /-- Decode and validate all `.symtab` entries in strict worst-case O(|strtab| + B_names * log S * log |strtab|) time:
     - Uses single-pass `NulBst` so overlapping `.strtab` suffixes are NEVER rescanned (`O(log |strtab|)` per symbol)
     - Every non-null symbol satisfies `checkSymVisibility`; the null symbol is all zeros
-    - `symBind ∈ {0, 1}` (no `STB_WEAK`), `symType ∈ {0, 1, 2, 3}` (no `STT_GNU_IFUNC`, no `STT_FILE`)
+    - `symBind ∈ {0, 1}`, or `STB_WEAK` (2) on an undefined symbol, `symType ∈ {0, 1, 2, 3}` (no `STT_GNU_IFUNC`, no `STT_FILE`)
     - `STT_SECTION` requires local bind, `stName == 0`, `stValue == 0`, `stSize == 0`, valid section
     - zero duplicate non-empty names across ALL local AND global symbols via zero-BigNat byte-span merge-sort
     - defined global symbols MUST be `STT_FUNC` in `.text` with `size > 0`. -/
@@ -737,7 +744,7 @@ def decodeSymtabAux (allowHidden : Bool) (strBT : ByteTree) (strNuls : NulBst) (
               decodeSymtabAux allowHidden strBT strNuls strSize shnum shInfo textIdx secMap (Nat.add idx 1) stream'
                 (s0 :: allAcc) textAcc namesAcc globAcc rem
           else
-            let isLoc := !Nat.ble shInfo idx; let bindOk := if isLoc then Nat.beq bind 0 else Nat.beq bind 1
+            let isLoc := !Nat.ble shInfo idx; let bindOk := if isLoc then Nat.beq bind 0 else Nat.beq bind 1 || (Nat.beq bind 2 && Nat.beq stShndx 0)
             let typeOk := Nat.ble symType 3
             -- Only defined globals have their visibility pinned by the exact symbol commitment.
             let hiddenOk := allowHidden && !isLoc && !Nat.beq stShndx 0
@@ -824,7 +831,7 @@ def decodeRelaEntriesAux (eMachine : Nat) (isData : Bool) (tsecSize dataSize rod
                             decide (-8 ≤ rAddend) && decide (0 ≤ base + 4) && decide (base + 4 ≤ Int.ofNat secSz)
                           else
                             decide (0 ≤ base) && decide (base ≤ Int.ofNat secSz)
-                    if !targetBoundsOk then none
+                    if !targetBoundsOk || !elf64WeakGotOk sym.symBind rType then none
                     else
                       let entry : Elf64RawRela :=
                         { rOffset := rOffset, symStName := sym.stName, symNameLen := sym.nameLen,

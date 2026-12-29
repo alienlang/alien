@@ -1674,7 +1674,7 @@
             (xa-gas-alu-line (cat "  " (xa-gas-alu-op op)) (xa-reg-name (nth 1 ins)) (str (nth 2 ins))))
     (14 (xa-gas-learm (nth 1 ins) (nth 2 ins) (nth 3 ins)))
     (15 (xa-cat5 "  lea " (xa-reg-name (nth 1 ins)) ", [rip + " (xa-gas-lbl (nth 2 ins)) "]\n"))
-    (16 (xa-cat5 "  mov " (xa-reg-name (nth 1 ins)) ", qword ptr [rip + " (xa-gas-lbl (nth 2 ins)) "]\n"))
+    (16 (xa-cat5 "  mov " (xa-reg-name (nth 1 ins)) ", qword ptr [rip + " (xa-gas-load-lbl (nth 2 ins)) "]\n"))
     (17 (xa-cat5 "  mov qword ptr [rip + " (xa-gas-lbl (nth 1 ins)) "], " (xa-reg-name (nth 2 ins)) "\n"))
     (18 (xa-cat3 "  push " (xa-reg-name (nth 1 ins)) "\n")) (19 (xa-cat3 "  pop " (xa-reg-name (nth 1 ins)) "\n"))
     (20 (xa-cat3 "  push " (str (nth 1 ins)) "\n")) (21 "  ret\n")

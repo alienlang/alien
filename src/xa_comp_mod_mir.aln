@@ -1558,15 +1558,16 @@
 ;; never reference them, and the 8 KiB Darwin futex table is never needed on Linux.
 (def xa-air-m4b-rt-data-pal ()
   '((50)
-    (0 "rt_perm_chunk_head") (46 0) (0 "rt_lib_lifecycle_lock") (46 0) (0 "rt_lib_init_state") (46 0)
-    (0 "rt_lib_err_active") (46 0) (0 "rt_lib_init_owner") (46 0) (0 "rt_lib_tc_count") (46 0)
+    (0 "rt_perm_chunk_head") (46 0) (0 "rt_lib_lifecycle_lock") (46 0) (0 "rt_lib_init_state") (46 0) (46 0)
+    (0 "rt_lib_err_active") (46 0) (0 "rt_lib_tc_count") (46 0)
     (0 "rt_lib_tc_key") (46 0) (0 "rt_lib_thr_live") (46 0) (0 "rt_lib_stopping") (46 0)
     (0 "rt_pool_stop") (46 0) (0 "rt_lib_orphan_msgs") (46 0)
     (0 "rt_lib_mod_list") (46 0) (0 "rt_lib_root_mod_list") (46 0)
     (0 "rt_lib_init_active_desc") (46 0) (0 "rt_lib_init_wait_key") (46 0)
     (0 "rt_lib_mod_init_owner") (46 0) (0 "rt_lib_mod_init_depth") (46 0)
     (0 "rt_lib_key_readers") (46 0) (0 "rt_has_fsgsbase") (46 0)
-    (0 "rt_lib_pool_thr") (49 128) (0 "rt_lib_init_errbuf") (49 256) (0 "rt_lib_leaf_gate") (49 16)))
+    (0 "rt_lib_pool_thr") (49 128) (0 "rt_lib_init_errbuf") (49 256) (0 "rt_lib_leaf_gate") (49 16)
+    (0 "rt_lib_fork_state") (49 32)))
 
 ;; PAL-only `.data` globals of a relocatable x86-64 object for target descriptor td: xa-air-m4b-rt-data-pal plus, on
 ;; Windows, the 8 KiB rt_pal_futex_table that holds all Win32 PAL state (SRW locks, condition variables, fd table).

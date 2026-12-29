@@ -455,3 +455,43 @@
       (470 (cat "  vcvtneps2bf16 " (xa-ymm-name (nth 1 ins)) ", " (funcall z 2) "\n"))
       (else (cat (case (car ins) (468 "  vpdpbusd ") (469 "  vdpbf16ps ") (else "  vcvtne2ps2bf16 "))
                  (funcall z 1) ", " (funcall z 2) ", " (funcall z 3) "\n")))))
+
+;;; ---------------------------------------------------------------------------
+;;; Weak GOT imports of relocatable ELF64 objects
+;;; ---------------------------------------------------------------------------
+
+;; Map the runtime's own weak GOT imports to their C symbols, or nil: the environment vector (`__environ@GOT` on Linux,
+;; `environ@GOT` on Android) and what a `--lib` needs to register its fork handlers (`rt_lib_atfork_reg`). No C name
+;; contains `@`.
+(def xa-obj-got-import (sym)
+  (let ((n (if (stringp sym) (len sym) 0)))
+    (cond
+      ((or (fx< n 5) (not (fx= (at sym (fx- n 4)) 64))) nil)
+      ((equal sym "__environ@GOT") "__environ")
+      ((equal sym "environ@GOT") "environ")
+      ((equal sym "__register_atfork@GOT") "__register_atfork")
+      ((equal sym "pthread_atfork@GOT") "pthread_atfork")
+      ((equal sym "__dso_handle@GOT") "__dso_handle")
+      ((equal sym "malloc@GOT") "malloc")
+      ((equal sym "free@GOT") "free")
+      (t nil))))
+
+;; Format the source of a 64-bit load: GAS spells the GOT slot of a weak import `sym@GOT` as `sym@GOTPCREL`.
+(def xa-gas-load-lbl (lbl)
+  (let ((s (xa-gas-lbl lbl)) (n (len (xa-gas-lbl lbl))))
+    (if (and (fx> n 4) (fx= (at s (fx- n 4)) 64)) (cat s "PCREL") s)))
+
+;; C symbol that a weak import may share with an `extern-c` declaration, or "" (never a key of the symbol index).
+(def xa-obj-got-shared-name (sym)
+  (let ((nm (xa-obj-got-import sym)))
+    (if (or (null nm) (equal nm "__environ") (equal nm "environ")) "" nm)))
+
+;; Fail closed when user code declares the environment vector as an `extern-c` function, in either symbol order. `om` maps
+;; the names defined or seen so far, `ext-idx-m` the imports.
+(def xa-obj-got-check-environ (sym om ext-idx-m)
+  (cond
+    ((or (and (equal sym "environ@GOT") (has om "environ")) (and (equal sym "environ") (has ext-idx-m "environ@GOT")))
+     (error "Android target cannot declare extern-c 'environ' (conflicts with Bionic environ@GOT)"))
+    ((or (and (equal sym "__environ@GOT") (has om "__environ")) (and (equal sym "__environ") (has ext-idx-m "__environ@GOT")))
+     (error "Linux target cannot declare extern-c '__environ' (conflicts with libc __environ@GOT)"))
+    (t nil)))

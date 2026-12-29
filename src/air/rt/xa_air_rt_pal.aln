@@ -53,8 +53,8 @@
 (def xa-air-rt-pal-data ()
   (let* ((a0 (xa-rev-prepend
                '((data "rt_perm_chunk_head" "raw" 0) (data "rt_lib_lifecycle_lock" "raw" 0)
-                 (data "rt_lib_init_state" "raw" 0) (data "rt_lib_err_active" "raw" 0)
-                 (data "rt_lib_init_owner" "raw" 0) (data "rt_lib_tc_count" "raw" 0)
+                 (data "rt_lib_init_state" "raw" (0 0)) (data "rt_lib_err_active" "raw" 0)
+                 (data "rt_lib_tc_count" "raw" 0)
                  (data "rt_mut_bytes_gen" "raw" 0) (data "rt_lib_tc_key" "raw" 0)
                  (data "rt_lib_thr_live" "raw" 0) (data "rt_lib_stopping" "raw" 0)
                  (data "rt_pool_stop" "raw" 0) (data "rt_lib_orphan_msgs" "raw" 0)
@@ -67,6 +67,7 @@
                (list (list 'data "rt_lib_pool_thr" "bytes" (xa-air-rt-pal-zeros 128 nil))
                      (list 'data "rt_lib_init_errbuf" "bytes" (xa-air-rt-pal-zeros 256 nil))
                      (list 'data "rt_lib_leaf_gate" "bytes" (xa-air-rt-pal-zeros 16 nil))
+                     (list 'data "rt_lib_fork_state" "bytes" (xa-air-rt-pal-zeros 32 nil))
                      (list 'data "rt_pal_futex_table" "bytes" (xa-air-rt-pal-zeros 8192 nil))
                      (list 'data "rt_d_ffi_slab_state" "raw" (xa-air-rt-pal-zeros 120 nil)))
                a0))
@@ -721,20 +722,24 @@
             (if (>= (sext i64 (trunc i32 rc)) 0) (ret 0))
             (let ((e i64 (call "rt_pal_neg_errno_raw"))) (ret (if (== e -2) 0 e)))))
         (portable (ret -38))))
-    (parse-s "rt_pal_futex_table_init" () (i64) (attrs noguard no-tc)
-      "(routine \"rt_pal_futex_table_init\" () -> (i64) (attrs noguard no-tc) (impl (apple ($x14 (== (call
-        \"rt_pal_futex_backend\") 1) 0) ($x9 (base
-        (sym-addr \"rt_pal_futex_table\") i 0) (while (< i 64) ($x8 (b (+ base (shl i 7)) rc1 (sext i64
-        (trunc i32 (call-ext-raw \"pthread_mutex_init\" 0 b 0)))) ($x12 rc1 (progn ($x9 (j (- i 1)) (while
-        (>= j 0) ($x9 (bj (+ base (shl j 7))) (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ bj 64))
-        (call-ext-raw-void \"pthread_mutex_destroy\" 0 bj) (store i64 (i64->ptr (+ bj 112)) 0 0)) (set! j (-
-        j 1)))) (ret (- 0 (call \"rt_pal_map_os_errno\" rc1))))) ($x9 (rc2 (sext i64 (trunc i32
-        (call-ext-raw \"pthread_cond_init\" 0 (+ b 64) 0)))) ($x12 rc2 (progn (call-ext-raw-void
-        \"pthread_mutex_destroy\" 0 b) ($x9 (j (- i 1)) (while (>= j 0) ($x9 (bj (+ base (shl j 7)))
-        (call-ext-raw-void \"pthread_cond_destroy\" 0 (+ bj 64)) (call-ext-raw-void \"pthread_mutex_destroy\"
-        0 bj) (store i64 (i64->ptr (+ bj 112)) 0 0)) (set! j (- j 1)))) (ret (- 0 (call
-        \"rt_pal_map_os_errno\" rc2)))))) (store i64 (i64->ptr (+ b 112)) 0 1)) (set! i (+ i 1))) (ret 0)))
-        (portable (ret 0))))")
+    ;; Create the buckets. The word at +112 is set once a bucket's mutex exists. A failed init leaves its buckets to the
+    ;; caller: --lib destroys them under the lifecycle lock, so that a concurrent fork() never locks a destroyed mutex.
+    (routine "rt_pal_futex_table_init" () -> (i64) (attrs noguard no-tc)
+      (impl
+        (apple
+          ($x14 (== (call "rt_pal_futex_backend") 1) 0)
+          ($x8 (b (sym-addr "rt_pal_futex_table") e (+ b 8192))
+            (while (u< b e)
+              ($x9 (rc (sext i64 (trunc i32 (call-ext-raw "pthread_mutex_init" 0 b 0))))
+                ($x13 rc
+                  (progn
+                    (set! rc (sext i64 (trunc i32 (call-ext-raw "pthread_cond_init" 0 (+ b 64) 0))))
+                    ($x12 rc (call-ext-raw-void "pthread_mutex_destroy" 0 b))))
+                ($x12 rc (ret (- 0 (call "rt_pal_map_os_errno" rc)))))
+              ($x48 b 112 1)
+              ($x23 b 128)))
+          (ret 0))
+        (portable (ret 0))))
     (parse-s "rt_pal_futex_table_destroy" () () (attrs noguard no-tc)
       "(routine \"rt_pal_futex_table_destroy\" () -> () (attrs noguard no-tc) (impl (apple ($x9 (base
         (sym-addr \"rt_pal_futex_table\") i 0) (while (< i 64) ($x9 (b (+ base (shl i 7))) ($x12 ($x6 (+ b

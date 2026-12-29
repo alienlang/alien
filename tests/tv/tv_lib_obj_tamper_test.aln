@@ -2,7 +2,7 @@
 ;;; tests/tv/tv_lib_obj_tamper_test.aln -- Adversarial `.o` Tamper-Mutant, Fresh Re-Cert Exploit & CLI Negative Suite
 ;;; Certifies `oss_pure_leaf_lib.aln` (x86-64 & AArch64) and `oss_bitset_codec_lib.aln` (x86-64 hybrid `.o`),
 ;;; parses their ELF64 section headers, `.symtab`, `.strtab`, `.rela.text`, and `.rela.data` directly
-;;; in pure Alien, injects 30 binary tamper mutants (incl. STT_GNU_IFUNC, STB_WEAK, STV_HIDDEN, missing
+;;; in pure Alien, injects 31 binary tamper mutants (incl. STT_GNU_IFUNC, STB_WEAK, STV_HIDDEN, missing
 ;;; .note.GNU-stack, SHF_MERGE .rodata, .bss shrink, rogue .jcr, AArch64 .o) + 2 forged cert-bundle mutants
 ;;; (M24a refreshed-manifest ByteTree mismatch & M24b comment-smuggled/forged proof rejected by Lean replay),
 ;;; and proves BOTH `--check-obj-cert` (exact exit 1) AND Lean 4.36.0 `Tactic \`decide\` failed` rejection!
@@ -444,7 +444,7 @@
           (patch-slice (patch-slice bs (fx+ shst-off (rd-u32 bs leaf-ho)) ".jcr\0") (fx+ leaf-ho 4) (enc-u32 1)) t)
         0))))
 
-;; Run all 8 hybrid `.o` tamper mutants -- EVERY SINGLE ONE verified by BOTH `--check-obj-cert` (rc=1) AND Lean 4.36.0!
+;; Run all 9 hybrid `.o` tamper mutants -- EVERY SINGLE ONE verified by BOTH `--check-obj-cert` (rc=1) AND Lean 4.36.0!
 (def- run-hybrid-mutants ((root str) (td str) (lean str) (lp str) (bc-o str) (cert-bc str)) -> i64 (!io !fs !exec !try)
   (let* ((bs (read-file bc-o))
          (cert-txt (read-file (sh/path-join cert-bc "TvCert.lean")))
@@ -495,6 +495,9 @@
         ;; 21. Shrink `.bss` sh_size to 0 on hybrid `.o` (kills Panel A H2!)
         (check-tamper-mutant root td lean lp cert-bc cert-txt "M21_bc_bss_shrink_zero"
           (patch-slice bs (fx+ bss-ho 32) (enc-u64 0)) t)
+        ;; 25. STB_WEAK on an import that code calls directly: a weak import may be 0, so only GOT loads may reach one
+        (check-tamper-mutant root td lean lp cert-bc cert-txt "M25_bc_weak_called_import"
+          (set-byte-at bs (fx+ (nth 6 (must-sym-exact syms "pthread_self" "bc.o")) 4) 32) t)
         0))))
 
 ;; Run AArch64 tamper mutants (M23a `.text`, M23b `.rela.text`) + forged-manifest bundle exploit (M24)!
@@ -1043,7 +1046,7 @@
     0))
 
 ;; Run baseline certifications (x64 leaf, x64 hybrid, a64 leaf), 3 positive controls (incl. default Lean replay!),
-;; 30 binary tamper mutants + 2 forged-cert bundle mutants (M24a/M24b), 31 live fresh re-cert exploits, and 8 CLI negatives.
+;; 31 binary tamper mutants + 2 forged-cert bundle mutants (M24a/M24b), 31 live fresh re-cert exploits, and 8 CLI negatives.
 (def- run-all-tamper-tests ((root str) (td str) (lean str)) -> i64 (!io !fs !exec !try)
   (let* ((alien (sh/path-join root "build/alien"))
          (alien-tv (sh/path-join root "build/alien-tv"))
@@ -1074,7 +1077,7 @@
     (run-a64-and-bundle-mutants root td lean lp a64-o cert-a64 leaf-o cert-leaf)
     (run-fresh-recert-exploits root td)
     (run-cli-negatives root td lean leaf-o cert-leaf)
-    (print "[PASS] tv_lib_obj_tamper_test: 30/30 Lean decide-false binary mutants + 2/2 forged cert mutants (M24a/M24b) + 57/57 fresh re-cert exploits + 8/8 CLI rejections verified!")
+    (print "[PASS] tv_lib_obj_tamper_test: 31/31 Lean decide-false binary mutants + 2/2 forged cert mutants (M24a/M24b) + 57/57 fresh re-cert exploits + 8/8 CLI rejections verified!")
     0))
 
 ;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.

@@ -620,6 +620,35 @@
        (cons '("rt_w2p_sym_ensure" . "rt_lib_stop_threads_nopar")
          (cons '("rt_w2p_sym_drain_find" . "rt_lib_stop_threads_nopar") a2c))))))
 
+;; True when a library can use a handle table that `rt_lib_fork_tabs` brackets across fork(): Unix sockets, shared memory,
+;; processes, line reads, file mappings, io_uring or secret slots. Only these builtins reach the table locks.
+(def- xa-air-rt-refs-use-fork-tabs-p (refs)
+  (cond
+    ((null refs) nil)
+    ((let ((nm (car refs)))
+       (and (stringp nm)
+            (or (string-eq-at nm 0 "rt_acr_") (string-eq-at nm 0 "rt_w1u_") (xa-air-rt-diet-has-sub-p nm "_unix_")
+                (xa-air-rt-diet-has-sub-p nm "_shm_") (xa-air-rt-diet-has-sub-p nm "_proc_")
+                (xa-air-rt-diet-has-sub-p nm "read_line") (xa-air-rt-diet-has-sub-p nm "_fd_mmap")
+                (xa-air-rt-diet-has-sub-p nm "_fd_munmap") (xa-air-rt-diet-has-sub-p nm "_uring_")
+                (xa-air-rt-diet-has-sub-p nm "_secret_slot_") (xa-air-rt-diet-has-sub-p nm "_sslot_"))))
+     t)
+    (t (xa-air-rt-refs-use-fork-tabs-p (cdr refs)))))
+
+;; Drop the fork lock groups of features that a library cannot use. `rt_lib_fork_ext` calls the four groups; when at most
+;; one of the ext-bytes and FFI slab groups is left, it becomes that group itself, or nothing.
+(def- xa-air-rt-fork-alts (par-p tabs-p eb-p slab-p acc)
+  (let* ((none "rt_lib_actor_detach_nopar")
+         (a (if par-p acc (cons (cons "rt_lib_fork_par" none) acc)))
+         (b (if tabs-p a (cons (cons "rt_lib_fork_tabs" none) a)))
+         (c (if eb-p b (cons (cons "rt_lib_fork_eb" none) b)))
+         (d (if slab-p c (cons (cons "rt_lib_fork_ffi" none) c))))
+    (cond
+      ((or par-p tabs-p (and eb-p slab-p)) d)
+      (eb-p (cons '("rt_lib_fork_ext" . "rt_lib_fork_eb") acc))
+      (slab-p (cons '("rt_lib_fork_ext" . "rt_lib_fork_ffi") acc))
+      (t (cons (cons "rt_lib_fork_ext" none) acc)))))
+
 ;; Build closed-world compact aliases for relocatable `.o`/Mach-O/Win64 `.obj` objects with module & BTBL context.
 (def xa-air-rt-compact-obj-alts-ext-btbl (u-refs extra-roots lib-p has-ffi all-val-p ffi-flt-p cmod btbl-p)
   (let* ((par-p (or (xa-air-rt-refs-use-par-p u-refs) (xa-air-rt-refs-use-par-p extra-roots)))
@@ -728,7 +757,13 @@
                 (lib-p (cons '("rt_freeze_const_globals" . "rt_freeze_noop") a2d))
                 (t (cons '("rt_freeze_const_globals" . "rt_freeze_soft_init") a2d))))
          (eb-p (or (xa-air-rt-refs-use-eb-p u-refs) (xa-air-rt-refs-use-eb-p extra-roots)))
-         (a2f (if (and lib-p (not eb-p)) (cons '("rt_lib_eb_revoke_slot" . "rt_lib_stop_threads_nopar") a2e) a2e)))
+         (a2e1 (if lib-p
+                 (xa-air-rt-fork-alts par-p
+                   (or (xa-air-rt-refs-use-fork-tabs-p u-refs) (xa-air-rt-refs-use-fork-tabs-p extra-roots)) eb-p
+                   (not (xa-air-rt-alts-has-target-p a1b "rt_ffi_slab_free_none")) a2e)
+                 a2e))
+         (a2f (if (and lib-p (not eb-p)) (cons '("rt_lib_eb_revoke_slot" . "rt_lib_stop_threads_nopar")
+                                                 (cons '("rt_lib_eb_reclaim_private" . "rt_lib_stop_threads_nopar") a2e1)) a2e1)))
     (if (not (fx= (fxand bits 16384) 0))
       a2f
       (let* ((a3 (if (fx= (fxand bits 2) 0) (xa-append-fast (xa-air-rt-no-fut-elf-alts) a2f) a2f)))

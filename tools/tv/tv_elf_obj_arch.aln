@@ -181,11 +181,11 @@
     (cond
       ((equal nm "core") "0728a7d5e40af46df214f34037b0859c823946a613e15fb6b9ab6cf375732738")
       ((equal nm "num")  "ec4db50355586b8938c3c2b403d0c3bbb1d07d2b1dcbefcfc295d07e8b740a0c")
-      ((equal nm "data") "e2ddfdc3c6990e938ddd450d4e789d7534783037ddf4d294b3f667a5ed9891a2")
+      ((equal nm "data") "b576a9f5a3082a366a0e61ec4a128129192442ea480d33e6248c86be568c0b00")
       ((equal nm "sys")  "2abae9b7d655b6436ddc00231eb932c511f9cef9b0d28a34c80f60d5b2990024")
       ((equal nm "sb")   "3598429833b42c72a4cd2ba790efd2dcf818f3fe48a788a7547e11fde9f441a1")
       ((equal nm "par")  "3dd418e27fbd3aed6446c554313da481935e59bb704d1b271a3d606c1d474afc")
-      ((equal nm "pal")  "97bb8ae34c62ff484b612b25d24e38f6e043226a856fcbf0411b218f036a7a53")
+      ((equal nm "pal")  "259be65c057318b04f098e140c6547ff029b5736fc07ccf46ba090da4c20815d")
       (t "")))
 
   (def tmpl-shards-pinned-sha256 () -> str
@@ -654,7 +654,7 @@
               (and (fx>= tgt rt-base) (fx< tgt text-sz) (has rt-va-set tgt))))
            (t nil))))
 
-  ;; Exact 35-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS/static-vs-lib `(impl ...)` layout
+  ;; Exact 51-name positive allowlist of `--lib` `ncode` overrides whose ABI/TLS/static-vs-lib `(impl ...)` layout
   ;; differs from standalone template shards (ZERO prefix wildcards; strictly enforced as non-empty range inside
   ;; `[0, ncode-sz)` when `rt-base < text-sz`!).
   (def- ncode-lib-override-sym-p ((nm str)) -> bool
@@ -670,7 +670,12 @@
         (equal nm "rt_lib_release_globals") (equal nm "rt_lib_init_rollback") (equal nm "rt_lib_do_init")
         (equal nm "rt_lib_ensure_init") (equal nm "rt_lib_attach_tc_slow") (equal nm "rt_lib_attach_tc")
         (equal nm "rt_lib_thread_detach") (equal nm "rt_lib_eb_pagesz") (equal nm "rt_lib_eb_peek_tc")
-        (equal nm "rt_lib_eb_get_tc") (equal nm "rt_lib_shutdown") (equal nm "rt_lib_last_error")))
+        (equal nm "rt_lib_eb_get_tc") (equal nm "rt_lib_shutdown") (equal nm "rt_lib_last_error")
+        (equal nm "rt_lib_tc_cur") (equal nm "rt_lib_tc_count_upd") (equal nm "rt_lib_fork_import") (equal nm "rt_lib_atfork_reg") (equal nm "rt_lib_fork_lock")
+        (equal nm "rt_lib_fork_prepare") (equal nm "rt_lib_fork_step") (equal nm "rt_lib_fork_parent")
+        (equal nm "rt_lib_fork_child") (equal nm "rt_lib_fork_ext") (equal nm "rt_lib_fork_par")
+        (equal nm "rt_lib_fork_tabs") (equal nm "rt_lib_fork_eb") (equal nm "rt_lib_fork_ffi")
+        (equal nm "rt_lib_fork_mods") (equal nm "rt_lib_fork_drop_acr")))
 
   (def- check-no-tmpl-sym-below-rt-base ((syms (list any)) (tx-bs str) (ncode-sz i64) (rt-base i64) (text-sz i64)
                                          (rt-va-set (map i64 bool)) (rel-m (map i64 any))
@@ -1089,18 +1094,22 @@
         ((or (equal op "adr-lbl") (equal op "adr-lbl-add") (equal op "adr-ldr-x") (equal op "adr-str-x"))
          (let* ((w0 (rd-u32-le tx-bs pc)) (w1 (rd-u32-le tx-bs (fx+ pc 4)))
                 (rd (if (equal op "adr-str-x") a2 a1))
-                (want-lbl (a64-lbl-key (if (equal op "adr-str-x") a3 a2)))
+                (want-lbl0 (a64-lbl-key (if (equal op "adr-str-x") a3 a2)))
                 (opt-off (if (and (equal op "adr-lbl-add") (numberp a3)) a3 0))
                 (want-w0 (a64-u32 (fxor 2415919104 rd)))
                 (want-w1 (cond
                            ((or (equal op "adr-lbl") (equal op "adr-lbl-add")) (a64-imm12 2432696320 rd rd 0))
                            ((equal op "adr-ldr-x") (a64-imm12 4181721088 a1 a1 0))
                            (t (a64-imm12 4177526784 a1 a2 0))))
-                (want-rt1 (if (or (equal op "adr-lbl") (equal op "adr-lbl-add")) 277 286)))
+                ;; Compiler name of a weak import `sym@GOT`: only a fused load, with the GOT relocations and symbol `sym`.
+                (got-p (and (equal op "adr-ldr-x") (fx> (len want-lbl0) 4) (equal (sub want-lbl0 (fx- (len want-lbl0) 4) (len want-lbl0)) "@GOT")))
+                (want-lbl (if got-p (sub want-lbl0 0 (fx- (len want-lbl0) 4)) want-lbl0))
+                (want-rt0 (if got-p 311 275))
+                (want-rt1 (cond (got-p 312) ((or (equal op "adr-lbl") (equal op "adr-lbl-add")) 277) (t 286))))
            (if (and (fx= w0 want-w0) (fx= w1 want-w1)
                     (has rel-m pc) (has rel-m (fx+ pc 4))
                     (let ((rl0 (get rel-m pc)) (rl1 (get rel-m (fx+ pc 4))))
-                      (and (a64-adr-reloc-matches-p rl0 275 want-lbl opt-off lm all-sym-m)
+                      (and (a64-adr-reloc-matches-p rl0 want-rt0 want-lbl opt-off lm all-sym-m)
                            (a64-adr-reloc-matches-p rl1 want-rt1 want-lbl opt-off lm all-sym-m)
                            (equal (nth 2 rl0) (nth 2 rl1)) (equal (nth 3 rl0) (nth 3 rl1))
                            (= (nth 4 rl0) (nth 4 rl1)) (= (nth 5 rl0) (nth 5 rl1)))))
