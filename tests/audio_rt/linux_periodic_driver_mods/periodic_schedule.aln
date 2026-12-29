@@ -1,0 +1,48 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_schedule.aln -- timespec, period offset, and deadline oracles.
+
+(module linux_periodic_driver_mods.periodic_schedule
+  (export check-time check-offset check-schedule)
+  (import linux_periodic_driver_mods.periodic_ffi)
+  (import linux_periodic_driver_mods.periodic_oracle :only (ns-per-second u64-modulus u64-max expect floor-div greater))
+
+  ;; Compare the split words to a division/modulo oracle and then rejoin them.
+  (def check-time ((ns int) (buf int)) -> i64 !ffi
+    (expect (= (c-timespec ns buf 16) 0) "timespec status")
+    (let ((sec (ffi-read-u64 buf 0)) (nsec (ffi-read-u64 buf 8)))
+      (expect (and (= sec (floor-div ns (ns-per-second))) (= nsec (mod ns (ns-per-second)))) "timespec words")
+      (expect (= (c-to-ns sec nsec) ns) "nanoseconds"))
+    0)
+
+  ;; The numerator can exceed 64 bits by many orders of magnitude.
+  (def- exact-offset ((rate int) (frames int) (override int) (index int)) -> int
+    (if (> override 0) (* override index) (floor-div (* frames (ns-per-second) index) rate)))
+
+  ;; Reject overflowing offsets without changing the caller's output word.
+  (def check-offset ((rate int) (frames int) (override int) (index int) (buf int)) -> i64 !ffi
+    (let ((want (if (or (> override 0) (> rate 0)) (exact-offset rate frames override index) (u64-modulus))))
+      (ffi-write-u64 buf 0 57)
+      (let ((rc (c-offset rate frames override index buf)))
+        (if (> want (u64-max))
+          (expect (and (= rc -1) (= (ffi-read-u64 buf 0) 57)) "offset rejection")
+          (expect (and (= rc 0) (= want (ffi-read-u64 buf 0))) "cumulative offset")))))
+
+  ;; Compare each release and deadline to a fresh division of cumulative frames.
+  (def- check-step ((sched int) (rate int) (frames int) (override int) (base int) (n i64) (i i64)) -> i64 !ffi
+    (if (= i n)
+      0
+      (let ((release (ffi-read-u64 sched 0)) (deadline (c-step sched)) (next (+ i 1)))
+        (expect (and (= release (+ base (exact-offset rate frames override i)))
+                     (= deadline (+ base (exact-offset rate frames override next))))
+                "schedule step")
+        (check-step sched rate frames override base n next))))
+
+  ;; Check the historical extra-period overflow margin before stepping any accepted schedule.
+  (def check-schedule ((rate int) (frames int) (override int) (n i64) (now int) (sched int)) -> i64 !ffi
+    (let* ((first (greater 1 (exact-offset rate frames override 1)))
+           (base (+ now first))
+           (end (+ base (exact-offset rate frames override (+ n 1))))
+           (rc (c-base rate frames n override now sched)))
+      (if (> end (u64-max))
+        (expect (= rc -21) "schedule overflow")
+        (progn (expect (= rc 0) "schedule initial status")
+               (check-step sched rate frames override base n 0))))))

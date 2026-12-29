@@ -1,0 +1,47 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_finish.aln -- final report field and status checks.
+
+(module linux_periodic_driver_mods.periodic_finish
+  (export check-finish)
+  (import driver_common :only (call-cases bytes-are? fields-match? write-fields!))
+  (import linux_periodic_driver_mods.periodic_ffi)
+  (import linux_periodic_driver_mods.periodic_oracle :only (u32-max expect put32))
+
+  ;; Every report field takes a distinct value, so a swapped copy can't hide. The
+  ;; interposer flag, producer counters, and padding stay put, as does a final
+  ;; position the kernel wouldn't confirm.
+  (def- check-finish-one ((buf int) (tag int) (thread i64) (pos-ok i64) (pos int)
+                          (prod-errors int) (missed int) (cb int) (want i64)) -> i64 !ffi
+    (let ((sum (ffi-ptr-add buf 256)) (audio (ffi-ptr-add buf 384)))
+      (ffi-memset buf 165 128)
+      (write-fields! put32 buf (12 (+ 700 tag)) (28 (+ 800 tag)) (32 (+ 900 tag)) (36 prod-errors)
+        (40 424242))
+      (write-fields! ffi-write-u64 sum (0 (+ 1001 tag)) (8 (+ 2002 tag)) (16 (+ 3003 tag))
+        (24 (+ 4004 tag)) (32 (+ 5005 tag)) (40 (+ 6006 tag)) (48 missed) (56 cb))
+      (ffi-memset audio 165 48)
+      (write-fields! ffi-write-i32 audio (0 thread) (4 1) (8 (+ 40 tag)))
+      (put32 audio 12 (+ 500 tag))
+      (ffi-write-i64 audio 16 (- -123 tag))
+      (ffi-write-i64 audio 24 (+ 456 tag))
+      (put32 audio 32 (+ 3000000000 tag))
+      (ffi-write-u64 audio 40 (+ 12297829382473034410 tag))
+      (expect (= (c-finish buf sum audio pos-ok pos) want) "finished report")
+      (expect (and (fields-match? = ffi-read-i32 buf (0 want) (4 1) (8 (+ 40 tag))) (= (ffi-read-u32 buf 12) (+ 700 tag))
+                   (= (ffi-read-u32 buf 16) (+ 500 tag)) (= (ffi-read-u32 buf 20) cb)
+                   (= (ffi-read-u32 buf 24) missed) (= (ffi-read-u32 buf 28) (+ 800 tag))
+                   (= (ffi-read-u32 buf 32) (+ 900 tag)) (= (ffi-read-u32 buf 36) prod-errors)
+                   (= (ffi-read-u32 buf 40) (if (= pos-ok 0) 424242 pos))
+                   (fields-match? = ffi-read-u64 buf (48 (+ 1001 tag)) (56 (+ 2002 tag)) (64 (+ 3003 tag))
+                     (72 (+ 4004 tag)) (80 (+ 5005 tag)) (88 (+ 6006 tag)))
+                   (= (ffi-read-i64 buf 96) (- -123 tag)) (= (ffi-read-i64 buf 104) (+ 456 tag))
+                   (= (ffi-read-u32 buf 112) (+ 3000000000 tag))
+                   (= (ffi-read-u64 buf 120) (+ 12297829382473034410 tag))
+                   (= (ffi-read-u64 sum 0) (+ 1001 tag)) (bytes-are? audio 36 40 165)
+                   (bytes-are? buf 44 48 165) (bytes-are? buf 116 120 165))
+              "finished report")))
+
+  ;; Each failure in turn, with the ones below it also present where they can be.
+  (def check-finish ((buf int)) -> i64 !ffi
+    (call-cases check-finish-one (buf)
+      (0 0 1 12345 0 70 0 0) (10 -23 0 999 2 80 3 -23) (20 0 0 999 2 90 3 -15) (30 0 1 0 2 100 3 -16)
+      (40 0 7 (u32-max) 0 110 3 -17) (50 0 1 77 0 (u32-max) (u32-max) -17) (60 0 1 77 (u32-max) 0 0 -16)
+      (70 -20 1 88 0 120 0 -20))))

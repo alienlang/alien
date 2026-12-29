@@ -1,0 +1,44 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_next.aln -- release, wake time, and carry oracles for one period step.
+
+(module linux_periodic_driver_mods.periodic_next
+  (export check-next)
+  (import driver_common :only (call-cases fields-match? write-fields!))
+  (import linux_periodic_driver_mods.periodic_ffi)
+  (import linux_periodic_driver_mods.periodic_oracle :only (ns-per-second u64-modulus u64-max expect floor-div next-seed))
+
+  ;; One release, computed from schedule words alone: a carry lands exactly when the
+  ;; wrapped remainder reaches the denominator, and the wake time splits the old release.
+  (def- check-next-one ((buf int) (release int) (q int) (r int) (d int) (rem int)) -> i64 !ffi
+    (let ((target (ffi-ptr-add buf 64)) (pair (ffi-ptr-add buf 96))
+          (sum (mod (+ rem r) (u64-modulus))))
+      (write-fields! ffi-write-u64 buf (0 release) (8 q) (16 r) (24 d) (32 rem))
+      (ffi-memset target 165 16)
+      (ffi-memset pair 165 16)
+      (let* ((carry (if (>= sum d) 1 0))
+             (deadline (mod (+ release q carry) (u64-modulus))))
+        (expect (= (c-next buf target 16 pair) 0) "next period")
+        (expect (and (= (ffi-read-u64 pair 0) release) (= (ffi-read-u64 pair 8) deadline)
+                     (fields-match? = ffi-read-u64 buf (0 deadline) (8 q) (16 r) (24 d)
+                       (32 (if (= carry 1) (- sum d) sum)))
+                     (= (ffi-read-u64 target 0) (floor-div release (ns-per-second)))
+                     (= (ffi-read-u64 target 8) (mod release (ns-per-second))))
+                "next period"))))
+
+  ;; Seeded schedules mix full-width releases with ordinary periods and live remainders.
+  (def- check-next-fuzz ((buf int) (i i64) (seed int)) -> i64 !ffi
+    (if (= i 512)
+      0
+      (let* ((x (next-seed seed))
+             (d (+ 1 (mod x 100000))))
+        (check-next-one buf (if (= (mod i 4) 0) x (mod x 10000000000))
+                        (mod (floor-div x 1024) 10000000) (mod (floor-div x 1048576) d) d
+                        (mod (floor-div x 1073741824) d))
+        (check-next-fuzz buf (+ i 1) x))))
+
+  ;; Carry equality, unsigned wrap of every word, and release times a caller would sleep on.
+  (def check-next ((buf int)) -> i64 !ffi
+    (call-cases check-next-one (buf)
+      (0 0 0 1 0) (999999999 1 0 1 0) (1000000000 250 1 2 1) (5 10 2 5 2) (5 10 3 5 2) (5 10 4 5 2)
+      ((u64-max) 1 0 1 0) ((- (u64-max) 4) 4 1 2 1) (10 5 (u64-max) 10 5)
+      (12345678901234567890 48000 1 9223372036854775808 9223372036854775807))
+    (check-next-fuzz buf 0 7)))

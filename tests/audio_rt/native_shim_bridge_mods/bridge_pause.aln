@@ -1,0 +1,67 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_pause.aln -- callbacks that park after gate admission.
+
+(module native_shim_bridge_mods.bridge_pause
+  (import driver_common :only
+    (start-thread join-thread stop-owned-thread def-c-fixture))
+  (import native_shim_bridge_mods.bridge_ffi)
+  (import native_shim_bridge_mods.bridge_worker_common :only (fixture-pause memcheck-run? ca-outs))
+
+  ;; Keep the gate held until the controller releases it. Only Memcheck's synthetic
+  ;; hook can block; the native hook must stay syscall-free inside the RT scope.
+  (def- wait-rel ((h int) (memcheck bool)) -> i64 !ffi
+    (if (fx= (ab-ld32-acq (+ h 4)) 0)
+      (progn (if memcheck (fixture-pause) 0) (wait-rel h memcheck))
+      0))
+
+  ;; Pause hook for either platform: publish the admit, then park.
+  (def- pause-hook ((c int) (h int) (stage i64)) -> i64 !ffi
+    (if (fx= stage 1) (progn (ab-st32-rel h 1) (wait-rel h (fx= (ffi-read-i32 h 112) 1))) 0))
+
+  ;; Pause worker: one AAudio data callback or one CoreAudio render, then publish
+  ;; the exit. Handle layout: entered 0, release 4, exited 8, is-aa 12, frames 16,
+  ;; result 20, ctx 24, buffers 32 and 40, thread 48, CoreAudio scratch 56, Memcheck flag 112.
+  (def- pause-worker ((h int)) -> int !ffi
+    (let ((f (ffi-read-i32 h 16)))
+      (ffi-write-i32 h 20
+        (if (not (fx= (ffi-read-i32 h 12) 0))
+          (c-aa-cb (ffi-read-ptr h 24) (ffi-read-ptr h 32) f)
+          (c-ca-render (ffi-read-ptr h 24) (+ h 56) 0 (fxand f 4294967295) 0
+                       (ca-outs (+ h 56) (ffi-read-ptr h 32) (ffi-read-ptr h 40)
+                                (fxand (fx* (fxand f 4294967295) 4) 4294967295)))))
+      (ab-st32-rel (+ h 8) 1)
+      0))
+
+  ;; Wait for the pause worker to enter the hook or finish without it.
+  (def- wait-entered ((h int)) -> i64 !ffi
+    (if (and (fx= (ab-ld32-acq h) 0) (fx= (ab-ld32-acq (+ h 8)) 0))
+      (progn (fixture-pause) (wait-entered h))
+      0))
+
+  ;; Test-hook offset for the platform, pinned by the header probe.
+  (def- hook-off ((is-aa i64)) -> i64
+    (if (fx= is-aa 0) 264 248))
+
+  ;; Start a callback that parks after gate admission. A worker that never parks
+  ;; gets joined and reported as NULL, which keeps the race tests honest.
+  (def-c-fixture ns-pause-start "ns_pause_start" ((is-aa i32) (c c-ptr) (b0 c-ptr) (b1 c-ptr) (f i32)) c-ptr !ffi
+    (if (= c 0)
+      0
+      (let ((h (c-calloc 1 116)))
+        (if (= h 0)
+          0
+          (progn
+            (ffi-write-i32 h 12 is-aa) (ffi-write-i32 h 16 f) (ffi-write-i32 h 20 -99)
+            (ffi-write-i32 h 112 (if (memcheck-run?) 1 0))
+            (ffi-write-ptr h 24 c) (ffi-write-ptr h 32 b0) (ffi-write-ptr h 40 b1)
+            (ffi-write-ptr c (hook-off is-aa) (ffi-callback pause-hook ((x c-ptr) (u c-ptr) (s u32)) -> void))
+            (ffi-write-ptr c (fx+ (hook-off is-aa) 8) h)
+            (let ((rc (start-thread c-create h 48 pause-worker)))
+              (if (fx= rc 0) (wait-entered h))
+              (ffi-write-ptr c (hook-off is-aa) 0) (ffi-write-ptr c (fx+ (hook-off is-aa) 8) 0)
+              (if (or (not (fx= rc 0)) (fx= (ab-ld32-acq h) 0))
+                (progn (if (fx= rc 0) (join-thread c-join h 48)) (c-free h) 0)
+                h)))))))
+
+  ;; Release a parked callback, join it, and free the handle.
+  (def-c-fixture ns-pause-release "ns_pause_release" ((h c-ptr)) void !ffi
+    (stop-owned-thread c-join c-free ab-st32-rel h 4 48)))

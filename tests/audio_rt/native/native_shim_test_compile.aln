@@ -40,7 +40,8 @@
         (list
           (driver "bridges/native_shim_driver.aln" "native_shim_driver.o")
           (alien-job root tmp target "tests/audio_rt/bridges/native_shim_bridge.aln" "nsb_bridge.o"
-                     (list "--lib-dir" (sh/path-join root "lib") "--strict-types" "--lib" "--lib-prefix" "nsb_" "--caps" "ffi"))
+                     (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                           "--strict-types" "--lib" "--lib-prefix" "nsb_" "--caps" "ffi"))
           (driver "bridges/native_mobile_leaf_driver.aln" "mobile_leaf_driver.o"))
         (if cxx (list (driver "android/oboe_comparator_driver.aln" "oboe_driver.o")) nil)
         (list

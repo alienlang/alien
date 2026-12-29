@@ -28,7 +28,7 @@
   ;; Argv that compiles the differential oracle test driver to `obj`.
   (def driver-compile-argv ((root str) (target str) (obj str)) -> (list str)
     (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
-          "--lib-dir" (sh/path-join root "lib") "--file"
+          "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt") "--file"
           (sh/path-join root "tests/audio_rt/bridges/linux_periodic_leaf_driver.aln") "--out-obj" obj))
 
   ;; Pool job that compiles one leaf (or driver) build of a tagged (tag, argv) spec.

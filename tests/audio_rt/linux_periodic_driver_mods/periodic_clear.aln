@@ -1,0 +1,48 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_clear.aln -- output silencing checks over guarded channels.
+
+(module linux_periodic_driver_mods.periodic_clear
+  (export check-clear)
+  (import driver_common :only (call-cases bytes-are? write-fields!))
+  (import linux_periodic_driver_mods.periodic_ffi)
+  (import linux_periodic_driver_mods.periodic_oracle :only (expect floor-div next-seed put32))
+
+  ;; Fill one channel with recognizable words, guards past the frame count included.
+  (def- fill-words ((p int) (i i64) (n i64) (base int)) -> i64 !ffi
+    (if (= i n) 0 (progn (put32 p (* i 4) (+ base i)) (fill-words p (+ i 1) n base))))
+
+  ;; A channel is silent for exactly the cleared frames and intact after them.
+  (def- channel-ok ((p int) (i i64) (frames i64) (n i64) (base int)) -> bool !ffi
+    (or (= i n)
+        (and (= (ffi-read-u32 p (* i 4)) (if (< i frames) 0 (+ base i)))
+             (channel-ok p (+ i 1) frames n base))))
+
+  ;; Three filled channels around a null one. The table length picks the channels,
+  ;; with a partial trailing entry ignored, and the table itself stays as written.
+  (def- check-clear-one ((buf int) (bytes i64) (frames i64)) -> i64 !ffi
+    (let ((a (ffi-ptr-add buf 128)) (b (ffi-ptr-add buf 256)) (c (ffi-ptr-add buf 384)))
+      (ffi-memset buf 165 512)
+      (fill-words a 0 20 1000)
+      (fill-words b 0 20 3000000000)
+      (fill-words c 0 20 7000)
+      (write-fields! ffi-write-ptr buf (0 a) (8 (ffi-null-ptr)) (16 b) (24 c))
+      (expect (= (c-clear buf bytes frames) 0) "cleared outputs")
+      (expect (and (channel-ok a 0 (if (>= bytes 8) frames 0) 20 1000)
+                   (channel-ok b 0 (if (>= bytes 24) frames 0) 20 3000000000)
+                   (channel-ok c 0 (if (>= bytes 32) frames 0) 20 7000)
+                   (= (ffi-read-ptr buf 0) a) (= (ffi-read-ptr buf 16) b)
+                   (bytes-are? a 80 128 165) (bytes-are? c 80 128 165))
+              "cleared outputs")))
+
+  ;; Seeded table lengths and frame counts over the same guarded channels.
+  (def- check-clear-fuzz ((buf int) (i i64) (seed int)) -> i64 !ffi
+    (if (= i 128)
+      0
+      (let ((x (next-seed seed)))
+        (check-clear-one buf (+ (* (mod x 5) 8) (mod (floor-div x 256) 8)) (mod (floor-div x 65536) 21))
+        (check-clear-fuzz buf (+ i 1) x))))
+
+  ;; Empty tables, zero frames, single frames, and frames that reach the guard words.
+  (def check-clear ((buf int)) -> i64 !ffi
+    (call-cases check-clear-one (buf)
+      (32 0) (32 1) (32 5) (32 20) (0 5) (7 5) (8 5) (39 5) (32 -5))
+    (check-clear-fuzz buf 0 13)))

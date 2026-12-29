@@ -1,0 +1,159 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_hash.aln -- output hash and peak oracles, with pinned, edge, chained, and seeded blocks.
+
+(module linux_periodic_driver_mods.periodic_hash
+  (export check-hash)
+  (import driver_common :only (call-cases))
+  (import linux_periodic_driver_mods.periodic_ffi)
+  (import linux_periodic_driver_mods.periodic_oracle :only (u64-max expect next-seed put32))
+
+  (defmacro fnv-prime () 1099511628211)
+  (defmacro fnv-modulus () 18446744073709551616)
+  (defmacro fnv-seed () 14695981039346656037)
+
+  ;; Exact FNV-1a state after folding the low byte `b` into 64-bit `h`, with arbitrary precision.
+  (def- fnv-byte ((h int) (b i64)) -> int
+    (let* ((lo (mod h 256))
+           (x (if (fixnump lo) (fxxor lo (fxand b 255)) 0)))
+      (mod (* (+ (- h lo) x) (fnv-prime)) (fnv-modulus))))
+
+  ;; Fold the four little-endian bytes of one f32 word into `h`.
+  (def- fnv-word ((h int) (w i64)) -> int
+    (fnv-byte (fnv-byte (fnv-byte (fnv-byte h (fxand w 255)) (fxand (fxshr w 8) 255))
+                        (fxand (fxshr w 16) 255))
+              (fxand (fxshr w 24) 255)))
+
+  ;; Reference `output_fnv1a` after `n` words at `buf` from seed `h`, never calling the leaf.
+  (def- ref-hash-words ((buf int) (i i64) (n i64) (h int)) -> int !ffi
+    (if (= i n) h (ref-hash-words buf (+ i 1) n (fnv-word h (ffi-read-u32 buf (* i 4))))))
+
+  ;; True when `w` is a NaN by IEEE-754 exponent and mantissa, not by the leaf's magnitude cut.
+  (def- nan-bits-p ((w i64)) -> bool
+    (and (fx= (fxand w 2139095040) 2139095040) (not (fx= (fxand w 8388607) 0))))
+
+  ;; Reference peak after one word: the last NaN word wins, a carried NaN sticks, a carried
+  ;; negative nonzero non-NaN peak (finite or -Inf, with its sign bit set and magnitude 2139095040)
+  ;; yields to the next word's magnitude, else the larger magnitude stands.
+  (def- ref-peak-step ((w i64) (pk i64)) -> i64
+    (let* ((ab (fxand w 2147483647)) (pk-ab (fxand pk 2147483647)))
+      (cond
+        ((nan-bits-p w) w)
+        ((nan-bits-p pk) pk)
+        ((and (not (fx= (fxand pk 2147483648) 0)) (not (fx= pk-ab 0))) ab)
+        ((> ab pk-ab) ab)
+        (t pk))))
+
+  ;; Reference `peak_bits` after `n` words at `buf` from the carried peak `pk`.
+  (def- ref-peak-words ((buf int) (i i64) (n i64) (pk i64)) -> i64 !ffi
+    (if (= i n) pk (ref-peak-words buf (+ i 1) n (ref-peak-step (ffi-read-u32 buf (* i 4)) pk))))
+
+  ;; Write the first `n` slots of `words` at `buf`.
+  (def- fill-hash-words ((buf int) (i i64) (n i64) (words (vec i64))) -> i64 !ffi
+    (if (= i n) 0 (progn (put32 buf (* i 4) (at words i)) (fill-hash-words buf (+ i 1) n words))))
+
+  ;; Hash and peak-track one block of `n` words from the carried state, requiring exact state words.
+  (def- check-hash-block ((buf int) (hp int) (pp int) (words (vec i64)) (n i64) (seed int) (pk0 i64)) -> i64 !ffi
+    (fill-hash-words buf 0 n words)
+    (put32 buf (* n 4) 3735928559)
+    (ffi-write-u64 hp 0 seed)
+    (put32 pp 0 pk0)
+    (expect (= (c-hash hp buf n pp) 0) "hash status")
+    (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 n seed)) "output hash")
+    (expect (= (ffi-read-u32 pp 0) (ref-peak-words buf 0 n pk0)) "peak bits"))
+
+  ;; Fill `n` words at `buf` from the seeded stream, with magnitude edges every third word.
+  (def- hash-fill ((buf int) (j i64) (n i64) (seed int)) -> int !ffi
+    (if (= j n)
+      seed
+      (let* ((x (next-seed seed))
+             (w (cond ((= (mod j 8) 3) 2143289344)
+                      ((= (mod j 8) 4) 3212836864)
+                      ((= (mod j 8) 5) 2147483648)
+                      ((= (mod j 8) 6) 4286578688)
+                      ((= (mod j 8) 0) 2139095039)
+                      (t (mod x 4294967296)))))
+        (put32 buf (* j 4) w)
+        (hash-fill buf (+ j 1) n x))))
+
+  ;; Seeded blocks over uniform bits, edges and carried states, each checked byte for byte.
+  (def- hash-fuzz ((buf int) (hp int) (pp int) (i i64) (seed int)) -> i64 !ffi
+    (if (= i 256)
+      0
+      (let* ((x (next-seed seed))
+             (n (+ 1 (mod x 16)))
+             (s2 (hash-fill buf 0 n x))
+             (_ (put32 buf (* n 4) 3735928559))
+             (h0 (mod (next-seed s2) (fnv-modulus)))
+             (pk0 (mod (next-seed (next-seed s2)) 4294967296)))
+        (ffi-write-u64 hp 0 h0)
+        (put32 pp 0 pk0)
+        (expect (= (c-hash hp buf n pp) 0) "hash status")
+        (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 n h0)) "output hash")
+        (expect (= (ffi-read-u32 pp 0) (ref-peak-words buf 0 n pk0)) "peak bits")
+        (hash-fuzz buf hp pp (+ i 1) s2))))
+
+  ;; Two hashes in sequence match one hash over the whole block, with the hash and peak carried between them.
+  (def- check-hash-chain ((buf int) (hp int) (pp int)) -> i64 !ffi
+    (fill-hash-words buf 0 4 (vec 1065353216 2143289344 1073741824 1048576000))
+    (put32 buf 16 3735928559)
+    (ffi-write-u64 hp 0 (fnv-seed))
+    (put32 pp 0 0)
+    (expect (= (c-hash hp buf 2 pp) 0) "hash status")
+    (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 2 (fnv-seed))) "output hash")
+    (expect (= (c-hash hp (ffi-ptr-add buf 8) 2 pp) 0) "hash status")
+    (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 4 (fnv-seed))) "output hash")
+    (expect (= (ffi-read-u32 pp 0) (ref-peak-words buf 0 4 0)) "peak bits"))
+
+  ;; Null or empty hash inputs change no state and return -1.
+  (def- check-hash-nulls ((buf int) (hp int) (pp int)) -> i64 !ffi
+    (put32 buf 0 1065353216)
+    (ffi-write-u64 hp 0 (fnv-seed))
+    (put32 pp 0 1065353216)
+    (expect (and (= (c-hash (ffi-null-ptr) buf 1 pp) -1) (= (c-hash hp (ffi-null-ptr) 1 pp) -1)
+                 (= (c-hash hp buf 1 (ffi-null-ptr)) -1) (= (c-hash hp buf 0 pp) -1)
+                 (= (c-hash hp buf -1 pp) -1)
+                 (= (ffi-read-u64 hp 0) (fnv-seed)) (= (ffi-read-u32 pp 0) 1065353216))
+            "hash guards"))
+
+  ;; The pinned vector anchors the bytewise oracle to a value computed outside this driver.
+  (def- check-hash-pinned ((buf int) (hp int) (pp int)) -> i64 !ffi
+    (fill-hash-words buf 0 3 (vec 2147483648 1048576000 3208642560))
+    (ffi-write-u64 hp 0 (fnv-seed))
+    (put32 pp 0 0)
+    (expect (= (c-hash hp buf 3 pp) 0) "hash status")
+    (expect (= (ffi-read-u64 hp 0) 11769147475545551010) "output hash")
+    (expect (= (ffi-read-u64 hp 0) (ref-hash-words buf 0 3 (fnv-seed))) "output hash")
+    (expect (= (ffi-read-u32 pp 0) 1061158912) "peak bits"))
+
+  ;; Edge words, distinct seeds and carried peaks over the hash and peak leaves.
+  (def- check-hash-edges ((buf int) (hp int) (pp int)) -> i64 !ffi
+    (call-cases check-hash-block (buf hp pp)
+      ((vec 1065353216 2143289344 1073741824) 3 (fnv-seed) 0)
+      ((vec 2139095040 1065353216) 2 (fnv-seed) 0)
+      ((vec 4286578688) 1 (fnv-seed) 0)
+      ((vec 2139095039 2139095040) 2 (fnv-seed) 0)
+      ((vec 2139095040 2143289344) 2 (fnv-seed) 0)
+      ((vec 2143289344 2139095040) 2 (fnv-seed) 0)
+      ((vec 2143289344 4290772992) 2 (fnv-seed) 0)
+      ((vec 1) 1 (fnv-seed) 0)
+      ((vec 2147483648) 1 (fnv-seed) 0)
+      ((vec 3212836864 1065353216) 2 (fnv-seed) 0)
+      ((vec 3208642560 1048576000) 2 (fnv-seed) 0)
+      ((vec 1065353216) 1 (fnv-seed) 2143289344)
+      ((vec 1048576000) 1 (fnv-seed) 3212836864)
+      ((vec 0) 1 (fnv-seed) 2147483648)
+      ((vec 1048576000) 1 (fnv-seed) 2147483648)
+      ((vec 1065353216) 1 (fnv-seed) 2139095040)
+      ((vec 1048576000) 1 (fnv-seed) 4286578688)
+      ((vec 1065353216) 1 1 0)
+      ((vec 1065353216 1073741824) 2 0 0)
+      ((vec 1065353216 1073741824) 2 (u64-max) 0)))
+
+  ;; The hash, its chained state and its null guards, in one workspace region of `buf`.
+  (def check-hash ((buf int)) -> i64 !ffi
+    (let ((hp (ffi-ptr-add buf 256)) (pp (ffi-ptr-add buf 264)))
+      (check-hash-pinned buf hp pp)
+      (check-hash-edges buf hp pp)
+      (check-hash-chain buf hp pp)
+      (check-hash-nulls buf hp pp)
+      (hash-fuzz buf hp pp 0 9)
+      0)))

@@ -1,0 +1,30 @@
+;;; tests/audio_rt/linux_periodic_driver_mods/periodic_oracle.aln -- shared exact arithmetic, seeds, and assertions for the periodic oracles.
+
+(module linux_periodic_driver_mods.periodic_oracle
+  (export ns-per-second u32-max u64-modulus u64-max expect floor-div greater next-seed put32)
+
+  (defmacro ns-per-second () 1000000000)
+  (defmacro u32-max () 4294967295)
+  (defmacro u64-modulus () 18446744073709551616)
+  (defmacro u64-max () 18446744073709551615)
+
+  ;; A recognizable assertion failure distinguishes a semantic mutant kill from a crash.
+  (def expect ((ok bool) (label str)) -> i64
+    (if ok 0 (error (cat "[MISMATCH] " label))))
+
+  ;; Floor division for nonnegative arbitrary-precision integers.
+  (def floor-div ((a int) (b int)) -> int
+    (/ (- a (mod a b)) b))
+
+  ;; Preserve arbitrary precision when clamping or comparing reference magnitudes.
+  (def greater ((a int) (b int)) -> int
+    (if (> a b) a b))
+
+  ;; Fixed full-width generator shared by independent schedule and timing inputs.
+  (def next-seed ((seed int)) -> int
+    (mod (+ (* seed 6364136223846793005) 1442695040888963407) (u64-modulus)))
+
+  ;; Write one u32 field through the signed FFI store, high bit included.
+  (def put32 ((p int) (off i64) (v int)) -> i64 !ffi
+    (ffi-write-i32 p off (if (>= v 2147483648) (- v 4294967296) v))
+    0))

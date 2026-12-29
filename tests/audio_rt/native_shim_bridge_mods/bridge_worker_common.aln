@@ -1,0 +1,35 @@
+;;; tests/audio_rt/native_shim_bridge_mods/bridge_worker_common.aln -- pacing and CoreAudio render inputs shared by the worker threads.
+
+(module native_shim_bridge_mods.bridge_worker_common
+  (export fixture-pause memcheck-run? fixture-next ca-outs)
+  (import driver_common :only (ca-buffer! ca-buffer-list!))
+  (import native_shim_bridge_mods.bridge_ffi)
+  (import native_shim_bridge_mods.bridge_context :only (ctx))
+
+  ;; Block instead of yielding the CPU and immediately reacquiring Valgrind's scheduler lock.
+  (def fixture-pause () -> i64 !ffi
+    (let ((c (ctx)))
+      (if (not (= c 0)) (c-nanosleep (+ c 4816) 0) 0)))
+
+  ;; native_shim_test.aln sets ADSP_SHIM_UNTIMED=1 for Memcheck and clears it
+  ;; with env -u for the native, RT interposer, and sanitizer legs.
+  (def memcheck-run? () -> bool !ffi
+    (let ((v (c-getenv "ADSP_SHIM_UNTIMED")))
+      (and (not (= v 0)) (fx= (c-strcmp v "1") 0))))
+
+  ;; Between batches of 32 operations in Memcheck only, block outside the callback
+  ;; and producer gate so a hot worker cannot starve the other workers or controller.
+  (def fixture-next ((memcheck bool) (i i64)) -> i64 !ffi
+    (cond
+      ((not memcheck) 0)
+      ((fx= i 31) (fixture-pause) 0)
+      (t (fx+ i 1))))
+
+  ;; Two one-channel CoreAudio buffers and their list, at scratch offsets
+  ;; flags 0, buffers 8, list 40. Returns the list.
+  (def ca-outs ((b int) (b0 int) (b1 int) (bytes i64)) -> int !ffi
+    (ffi-write-i32 b 0 0)
+    (ca-buffer! (+ b 8) b0 bytes)
+    (ca-buffer! (+ b 24) b1 bytes)
+    (ca-buffer-list! (+ b 40) (+ b 8) 2)
+    (+ b 40)))
