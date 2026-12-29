@@ -5,7 +5,8 @@
 ;;; bombs must stop at max-steps in under 1 s (best of 3 after a warm-up run). Queries whose length used to multiply the
 ;;; work without being charged must finish in under 1 s too: a filter of 10,000 terms over 20,000 small arrays was
 ;;; compiled again at each of them (about 5 s), and 30,000 segments after an empty nodelist were walked for each of
-;;; 20,000 elements (about 14 s). Run with `--strict-types --caps io`.
+;;; 20,000 elements (about 14 s). A 4 MB member name of the first row must not be looked up in each of the 20,000 rows after
+;;; it (about 13 s). Run with `--strict-types --caps io`.
 
 (import jtools.jsonpath :as jp)
 (import result :as res)
@@ -59,6 +60,10 @@
   (if (fx>= i 62)
     (jp/JObj (put (put m (cat pfx "a") (jp/JArr (vec))) (cat pfx "b") (jp/JArr (vec))))
     (wide-pfx-obj (fx+ i 1) (put m (cat "k" (str i)) (jp/JInt i)) pfx)))
+
+;; An object with one member named k that holds [1]. Rows of these after one with a 4 MB name must not hash that name again.
+(def- one-list ((k str)) -> jp/JVal
+  (jp/JObj (map k (jp/JArr (vec (jp/JInt 1))))))
 
 ;; True when a compiled query over doc fails with an error mentioning needle.
 (def- compiled-rejects? ((q jp/JPath) (doc jp/JVal) (needle str)) -> bool
@@ -121,6 +126,7 @@
          (bigs (jp/jval-array (copies (jp/JBig (cat "1" (rep "7" 3999))) 2000 nil)))
          (pfx4m (wide-pfx-obj 0 (map) (rep "a" 4194304)))
          (pfxdoc (jp/jval-array (copies pfx4m 4 nil)))
+         (named (jp/jval-array (cons (one-list (rep "a" 4194304)) (copies (one-list "b") 20000 nil))))
          (ones (jp/jval-array (copies (jp/JArr (vec (jp/JInt 1))) 20000 nil)))
          (r (->> (cons "" "")
               (check "desc3" 0 "$..*..*..*" doc "max-nodes" 10000)
@@ -133,6 +139,9 @@
               (check "equality" 0 "$[?@ == $[0]]" eqdoc "max-steps" 1000000)
               (check "jbig" 0 "$[?@ == $[0]]" bigs "max-steps" 1000000)
               (check "hintkey4m" 2 "$..x" pfxdoc "max-steps" 50000)
+              (check "rowname4m" 3 "$..*.x" named "" 1000000)
+              (check "rowname4mfilter" 3 "$..[?@.x]" named "" 1000000)
               (check "filterterms" 3 (cat "$..[?@.a" (rep "&&@.a" 10000) "]") ones "" 1000000)
-              (check "deadsegments" 3 (cat "$[?@..a" (rep ".b" 30000) "]") ones "" 1000000))))
+              (check "deadsegments" 3 (cat "$[?@..a" (rep ".b" 30000) "]") ones "" 1000000)
+              (check "deaddescendants" 3 (cat "$[?@..['a','b']" (rep "..[0,1]" 9000) "]") ones "" 1000000))))
     (if (equal (cdr r) "") (cat "JPATH_DOS_OK best_us:" (car r)) (cdr r))))

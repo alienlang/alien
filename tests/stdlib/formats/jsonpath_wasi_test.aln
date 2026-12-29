@@ -285,6 +285,200 @@
            ((r/Ok p) (match (jpt/json-merge-patch (shell 1000 t one) p) ((r/Ok v) (jp/jval-identical? v (shell 1000 t two))) (_ nil)))
            (_ nil)))))
 
+;; Rows that mostly share member names: equal rows, one with as many but other names, one with a name more, one with a name less,
+;; rows whose nested values change type or names, an empty row, a scalar and an array.
+(def- mk-rows () -> str
+  (let ((r "{\"a\":1,\"b\":{\"c\":[2,{\"a\":3}],\"d\":4},\"e\":[5]}"))
+    (cat "[" r "," r "," r ",{\"a\":6,\"b\":{\"c\":7,\"d\":{\"a\":8}},\"f\":[9]},{\"a\":10,\"b\":{\"c\":[11],\"d\":12},\"e\":[13],\"g\":{\"a\":14}},"
+         "{\"a\":15,\"b\":[16]}," r ",{},17,[18,{\"b\":19}],{\"a\":{\"b\":20},\"b\":21,\"e\":{\"a\":22}}," r "," r "]")))
+
+;; An array whose members have names of 63, 64 and 130 bytes, twice, so that name bytes cost steps.
+(def- mk-long () -> str
+  (let ((r (cat "{\"" (rep "k" 63) "\":1,\"" (rep "m" 64) "\":[2],\"" (rep "n" 130) "\":{\"a\":3}}")))
+    (cat "[" r "," r ",{\"" (rep "p" 200) "\":4}]")))
+
+;; A document nested 17 levels deep whose levels hold scalars before, between and after their containers.
+(def- mk-levels ((d i64)) -> str
+  (if (fx<= d 0) "[{\"a\":[],\"b\":{}},1]"
+    (let ((in (mk-levels (fx- d 1))))
+      (if (fx= (fxand d 1) 0) (cat "[1," in ",2,[3],4]") (cat "{\"a\":" (str d) ",\"b\":" in ",\"c\":5,\"d\":{\"a\":6},\"e\":7}")))))
+
+;; Outcome of q on d under the caps: the values and normalized paths as text, or the first letter after "max-" of the exceeded cap.
+(def- capped ((q str) (d jp/JVal) (steps i64) (nodes i64) (depth i64)) -> str
+  (match (jp/jpath-opts 65536 depth nodes steps)
+    ((r/Err e) e)
+    ((r/Ok o)
+     (match (jp/jpath-query-opts q d o)
+       ((r/Err e) (match (jp/jpath-query-paths-opts q d o)
+                    ((r/Err e2) (if (equal e e2) (let ((i (string-find e "max-" 0))) (if (fx< i 0) e (sub e (fx+ i 4) (fx+ i 5)))) (cat e " / " e2)))
+                    ((r/Ok _) (cat e " / paths"))))
+       ((r/Ok vs)
+        (match (jp/jpath-query-paths-opts q d o)
+          ((r/Err e) (cat "values / " e))
+          ((r/Ok ps)
+           (match (jp/jval-stringify (jp/JArr (vec (jp/jval-array vs) (jp/jval-array (path-vals ps nil)))))
+             ((r/Ok s) (cat s (path-text ps ""))) ((r/Err e) e)))))))))
+
+;; The values of path pairs, and their paths joined, in order.
+(def- path-vals ((ps (list (pair str jp/JVal))) (acc (list jp/JVal))) -> (list jp/JVal)
+  (if (null ps) (reverse acc) (path-vals (cdr ps) (cons (cdr (car ps)) acc))))
+(def- path-text ((ps (list (pair str jp/JVal))) (acc str)) -> str
+  (if (null ps) acc (path-text (cdr ps) (cat acc (car (car ps))))))
+
+;; The least cap in (lo, hi] under which q still selects: kind 0 steps, 1 nodes, 2 depth.
+(def- least ((kind i64) (q str) (d jp/JVal) (lo i64) (hi i64)) -> i64
+  (if (fx<= (fx- hi lo) 1) hi
+    (let* ((mid (fxshr (fx+ lo hi) 1))
+           (s (capped q d (if (fx= kind 0) mid 1000000) (if (fx= kind 1) mid 100000) (if (fx= kind 2) mid 256))))
+      (if (fx= (len s) 1) (least kind q d mid hi) (least kind q d lo mid)))))
+
+;; 48-bit digest of a text.
+(def- digest ((s str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len s)) h (digest s (fx+ i 1) (fxand (fx+ (fx* h 131) (byte s i)) 281474976710655))))
+
+;; Number of step caps in [k, s) under which q reports the step cap while it may select nodes entries.
+(def- step-errors ((q str) (d jp/JVal) (nodes i64) (k i64) (s i64) (acc i64)) -> i64
+  (if (fx>= k s) acc (step-errors q d nodes (fx+ k 1) s (if (equal (capped q d k nodes 256) "s") (fx+ acc 1) acc))))
+
+;; Sums up q on d as "steps nodes depth order errors errors digest": the least caps that still select, the cap reported when every pair of them,
+;; all three, and the nodes alone are one too low, how many lower step caps (up to 128) report steps, alone and with the nodes one too low,
+;; and a digest of the values and paths.
+(def- profile ((q str) (d jp/JVal)) -> str
+  (let* ((s (least 0 q d 0 4096)) (n (least 1 q d 0 4096)) (dp (least 2 q d 0 64)) (s1 (fx- s 1)) (n1 (fx- n 1)) (d1 (fx- dp 1)))
+    (cat (str s) " " (str n) " " (str dp) " " (capped q d s1 n1 256) (capped q d s1 100000 d1) (capped q d 1000000 n1 d1) (capped q d s1 n1 d1) (capped q d s n1 256)
+         " " (str (step-errors q d 100000 1 (if (fx> s 128) 128 s) 0)) " " (str (step-errors q d n1 1 (if (fx> s 128) 128 s) 0)) " " (str (digest (capped q d 1000000 100000 256) 0 7)))))
+
+;; Checks (query expected-profile) rows on d, returning the first difference.
+(def- profiles ((d jp/JVal) (rows (list (pair str str)))) -> str
+  (if (null rows) ""
+    (let ((got (profile (car (car rows)) d)))
+      (if (equal got (cdr (car rows))) (profiles d (cdr rows)) (cat (car (car rows)) ": got " got ", want " (cdr (car rows)))))))
+(def- profile-json ((json str) (rows (list (pair str str)))) -> str
+  (match (jp/jval-parse json) ((r/Err e) e) ((r/Ok d) (profiles d rows))))
+
+;; Pins the exact step, node and depth cost, the error order, the values and the paths of wildcard, slice, index, union, filter and
+;; descendant segments whose loops reuse the member names of the previous row, charge scalars in runs and pass on bare values.
+(def- test-profiles () -> str
+  (let* ((a (profile-json (mk-rows) (list (cons "$[*]" "14 13 1 ndddn 13 12 193527269745446")
+           (cons "$[*].*" "59 32 2 ndddn 58 57 67938115964645")
+           (cons "$[*].*.*" "120 32 3 ndnnn 119 57 49944344166671")
+           (cons "$[*].b.*" "64 17 3 ndddn 63 62 232134851744240")
+           (cons "$[*].b.c" "55 13 3 ndnnn 54 12 261407605630914")
+           (cons "$[*].a" "37 13 2 ndnnn 36 12 144232440635016")
+           (cons "$[*].b.c[1].a" "81 13 5 ndnnn 80 12 81674379559067")
+           (cons "$[*].e[0]" "50 13 3 ndnnn 49 12 236093959434492")
+           (cons "$[*]..a" "221 19 5 ndddn 127 127 42510326552049")
+           (cons "$[*]..*" "283 81 5 ndddn 127 127 66926002903580")
+           (cons "$[*].b..*" "168 37 5 ndddn 127 127 188240884737835")
+           (cons "$..*" "284 94 5 ndddn 127 127 234020243232811")
+           (cons "$..*.a" "397 94 5 ndddn 127 127 81765101526581")
+           (cons "$..*..a" "825 94 5 ndddn 127 127 61728671427390")
+           (cons "$.*.*" "59 32 2 ndddn 58 57 67938115964645")
+           (cons "$..[?@.a]" "491 19 5 ndddn 127 127 87916760322006")
+           (cons "$..[?@.a>5]" "478 6 5 ndddn 127 127 26134154242421")
+           (cons "$..[?@.d]" "480 8 5 ndddn 127 127 60047915004952")
+           (cons "$..[0]" "208 18 5 ndddn 127 127 170464125165318")
+           (cons "$..['a','e']" "312 27 5 ndddn 127 127 201832685166186")
+           (cons "$..[*,0]" "397 112 5 ndddn 127 127 32773503268694")
+           (cons "$[*]['a','b']" "60 20 2 ndddn 59 58 199330762389041")
+           (cons "$[*]['b','a'].c" "88 20 3 ndnnn 87 58 261407605630914")
+           (cons "$[*][0,1]" "42 13 2 ndnnn 41 12 158292845560646")
+           (cons "$[*][*,0]" "73 33 2 ndddn 72 70 82475837773390")
+           (cons "$[?@.a==1].b" "68 6 2 ndnnn 67 54 280933433354511")
+           (cons "$[?@.b.d].b.*" "98 16 3 ndddn 97 96 13101357065603")
+           (cons "$[?count(@.*)==3].e" "108 8 2 ndddn 107 91 178905906131725")
+           (cons "$[?count(@..*)>5]" "304 9 5 ndddn 127 28 15126933542832")
+           (cons "$[?length(@.b)==2].b.c" "89 8 3 ndnnn 88 55 261407605630914")
+           (cons "$[?@.x.y || @.a==6].f" "79 1 2 ndnnn 78 0 58058447683940")
+           (cons "$[7].*" "3 1 1 ndnnn 2 0 31333091184265")
+           (cons "$[8].*" "3 1 1 ndnnn 2 0 31333091184265")
+           (cons "$[8][0,'a']" "4 1 1 ndnnn 3 0 31333091184265")
+           (cons "$[*].zz..*" "27 13 1 ndddn 26 12 31333091184265")
+           (cons "$[*].zz[*].a" "27 13 1 ndddn 26 12 31333091184265")
+           (cons "$[3]..*" "25 7 4 ndddn 24 21 266504306003101")
+           (cons "$[?@.*]" "83 11 2 ndddn 82 81 254579606380711")
+           (cons "$[?!@.b[0]].a" "83 12 2 ndnnn 82 60 130000571583734")
+           (cons "$[?value(@..g.a)==14].a" "222 1 5 ndnnn 127 0 140494367088394")
+           (cons "$[*].b.c[?@>1]" "96 13 4 ndnnn 95 12 197140369956316"))))
+         (b (profile-json (mk-long) (list (cons "$[*].*" "25 7 2 ndddn 24 23 272813585410388")
+           (cons "$..*" "66 14 3 ndddn 65 59 97248623586293")
+           (cons "$[*]..*" "65 11 3 ndddn 64 58 78669581013096")
+           (cons "$..[?@.a]" "96 2 3 ndddn 95 61 40354002906040")
+           (cons "$..[0]" "44 3 3 ndddn 43 29 53197398535226")
+           (cons "$..[?@ == 1]" "96 2 3 ndddn 95 55 160185919893338")
+           (cons "$[*]['mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm','kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk']" "17 4 2 ndddn 16 12 266066308473547")
+           (cons "$[*]['mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm']" "12 3 2 ndnnn 11 2 26792196131240")
+           (cons "$[*]['mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm'][0]" "16 3 3 ndnnn 15 2 33731648765994"))))
+         (c (profile-json (mk-levels 17) (list (cons "$..*" "320 106 19 ndddn 127 127 11161468057337")
+           (cons "$..a" "233 19 19 ndddn 127 127 145564262411590")
+           (cons "$..[0]" "231 17 19 ndddn 127 127 35406385755437")
+           (cons "$..[?@.a]" "550 18 19 ndnnn 127 127 61635550420069")
+           (cons "$..*.a" "444 106 19 ndddn 127 127 7306311014653")
+           (cons "$.b..*" "304 100 19 ndddn 127 127 38106761596915")
+           (cons "$.*..*" "319 101 19 ndddn 127 127 26551453598510")
+           (cons "$.b[1].b[1].b[1].b[1].b[1].b[1]..*" "128 34 19 ndddn 127 122 215160942090829")
+           (cons "$[*]..*" "319 101 19 ndddn 127 127 26551453598510"))))
+         (e (profile-json "[[1,2,3,4,5],[6,7],[],8,{\"a\":9}]" (list (cons "$[*][*]" "19 8 2 ndddn 18 17 105239550430841")
+           (cons "$[*][:]" "18 7 2 ndddn 17 13 91498615139444")
+           (cons "$[*][::2]" "15 5 2 ndnnn 14 4 141277250844674")
+           (cons "$[*][::-1]" "18 7 2 ndddn 17 13 219354999471538")
+           (cons "$[*][::-2]" "15 5 2 ndnnn 14 4 53767274292415")
+           (cons "$[*][1:4:2]" "14 5 2 ndnnn 13 4 77828577818527")
+           (cons "$[*][-2:]" "15 5 2 ndnnn 14 4 223244665080435")
+           (cons "$[*][3:1:-1]" "13 5 2 ndnnn 12 4 88474578849784")
+           (cons "$[*][::0]" "11 5 1 ndddn 10 4 31333091184265")
+           (cons "$[*][1]" "13 5 2 ndnnn 12 4 57331076286872")
+           (cons "$[*][-1]" "13 5 2 ndnnn 12 4 274681506584057")
+           (cons "$[*][5:]" "11 5 1 ndddn 10 4 31333091184265")
+           (cons "$[*][0,1]" "20 5 2 ndnnn 19 4 54923630354459")
+           (cons "$[*][*,::-1]" "31 15 2 ndddn 30 28 84500678532552")
+           (cons "$[*][?@>2]" "33 6 2 ndddn 32 31 116794747223200")
+           (cons "$[*][*][*]" "27 8 2 ndddn 26 17 31333091184265")
+           (cons "$..[::2]" "35 7 2 ndddn 34 21 71950204763922")
+           (cons "$..[1,0]" "48 6 2 ndddn 47 28 25602203507154")
+           (cons "$[*][3:1:0]" "11 5 1 ndddn 10 4 31333091184265")
+           (cons "$[*][4:2]" "11 5 1 ndddn 10 4 31333091184265")
+           (cons "$[*][3:1:2]" "11 5 1 ndddn 10 4 31333091184265")
+           (cons "$[*][1:3:-1]" "11 5 1 ndddn 10 4 31333091184265")
+           (cons "$[*][4:0:-3]" "14 5 2 ndnnn 13 4 176724130036436"))))
+         (f (profile-json "[{\"a\":1},{}]" (list (cons "$[*].*" "6 2 2 ndnnn 5 1 153794465615064")
+           (cons "$[*].a" "6 2 2 ndnnn 5 1 153794465615064")
+           (cons "$..*" "11 3 2 ndddn 10 5 278659587791143")
+           (cons "$[*][*,'a']" "9 2 2 ndnnn 8 1 11504424002553"))))
+         (g (profile-json (cat (rep "[" 14) "[[1],2,3]" (rep "]" 14)) (list (cons "$..*" "56 18 16 ndddn 55 48 2031769434134")
+           (cons "$..[0]" "54 16 16 ndddn 53 46 150582634357273")
+           (cons "$[*]..*" "55 17 16 ndddn 54 47 43665500949362"))))
+         ;; The matches come before the scalars c to f in document order, so with two entries allowed the nodelist cap is passed first.
+         (h (profile-json "[{\"b\":[{\"a\":1},{\"a\":2},{\"a\":3}],\"c\":1,\"d\":1,\"e\":1,\"f\":1},0]" (list (cons "$[*]..a" "32 3 4 ndddn 31 18 176103062443019")
+           (cons "$..a" "31 3 4 ndddn 30 25 176103062443019")
+           (cons "$[*]..*" "40 11 4 ndddn 39 26 213952153739434")
+           (cons "$[*]..[?@.a]" "65 3 4 ndnnn 64 32 241298311156328")))))
+    (cat a (cat b (cat c (cat e (cat f (cat g h))))))))
+
+;; Runs long selector lists and long chains of segments, whose loops must not grow the stack.
+(def- test-long-queries () -> bool
+  (let ((row (jp/JArr (vec (jp/JInt 1)))) (deep (match (jp/jval-parse (cat (rep "[" 100) "1" (rep "]" 100))) ((r/Ok v) v) ((r/Err _) (jp/JNull)))))
+    (and (selects? (cat "$[0" (rep (rep ",0" 100) 50) "]") row 5001) (selects? (cat "$..[0" (rep (rep ",0" 100) 50) "]") row 5001)
+         (selects? (cat "$[*][0" (rep (rep ",0" 100) 50) "]") (jp/JArr (vec row row (jp/JInt 1))) 10002) (selects? (cat "$" (rep "[0]" 100)) deep 1)
+         (selects? (cat "$" (rep (rep "[*]" 100) 50)) deep 0) (selects? (cat "$[*]" (rep "[?@]" 99)) deep 1)
+         ;; Past the call-stack bound, a sub-query whose nodelist runs empty before its last segment counts no node.
+         (selects? (cat "$[?" (rep "(@ && " 20) "count(@['a','b']..[0,1]) == 0" (rep ")" 20) "]") row 1)
+         (selects? (cat "$[?" (rep "(@ && " 20) "count(@['a','b']..[0,1]) == 1" (rep ")" 20) "]") row 0))))
+
+;; Name bytes cost one step for every 64: a wildcard over the only member of the only row costs two visits and two nodes, so a name of
+;; 63 bytes fits 4 steps and one of 64 bytes needs 5.
+(def- test-name-cost () -> bool
+  (let* ((k (rep "a" 63)) (d (jp/JArr (vec (jp/JObj (map k (jp/JInt 1)))))) (d64 (jp/JArr (vec (jp/JObj (map (cat k "a") (jp/JInt 1)))))))
+    (and (equal (capped "$[*].*" d 4 100000 256) (cat "[[1],[1]]$[0]['" k "']")) (equal (capped "$[*].*" d 3 100000 256) "s")
+         (equal (capped "$[*].*" d64 5 100000 256) (cat "[[1],[1]]$[0]['" k "a']")) (equal (capped "$[*].*" d64 4 100000 256) "s"))))
+
+;; A descent in a filter past the call-stack bound keeps the depth of its nodes: of 40 nested arrays around 1 the innermost is at depth 39
+;; and the 1 at depth 40, so [0] under the element of the root selects 39 nodes with a depth cap of 40 and fails with one of 39 or 32.
+(def- test-filtered-descent-depth () -> bool
+  (let* ((d (mk-deep-jarr 40 (jp/JInt 1))) (in (cat (rep "[" 40) "1" (rep "]" 40))) (q (cat "$[?" (rep "(@ && " 20) "count(@..[0]) == 39" (rep ")" 20) "]")))
+    (and (equal (capped q d 1000000 100000 40) (cat "[" in "," in "]$[0]"))
+         (equal (capped q d 1000000 100000 39) "d") (equal (capped q d 1000000 100000 32) "d"))))
+
 ;; Runs all JSONPath Wasm32 & fast-path regression checks, returning ALL_TESTS_PASSED on success.
 (def main () -> str
   (cond
@@ -293,4 +487,7 @@
     ((not (test-mutant-killers)) "FAIL: mutant-killing utf8/kcache/deep-preorder/multifilt regressions")
     ((not (test-nested-logic)) "FAIL: filter logic nested past the call-stack bound")
     ((not (test-pointer-and-diff-loops)) "FAIL: pointer walk, diff loop and merge diff at depth")
-    (t "ALL_TESTS_PASSED")))
+    ((not (test-long-queries)) "FAIL: long selector lists and segment chains")
+    ((not (test-name-cost)) "FAIL: cost of member names at the step limit")
+    ((not (test-filtered-descent-depth)) "FAIL: depth of a descent in a nested filter")
+    (t (let ((s (test-profiles))) (if (equal s "") "ALL_TESTS_PASSED" (cat "FAIL: query profile " s))))))
