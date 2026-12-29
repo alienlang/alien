@@ -94,7 +94,7 @@
   ;; Check the toolchain. A standalone or CI run must also be on the one host that can run every part.
   (def- preflight ((ctx Ctx)) (!fs-ro !exec)
     (need ctx '("Makefile" "build/xa_compiler_all.aln" "build/xa_opt_all.aln" "build/alien-opt" "build/alien-compiler"
-                "build/alien" "bench/verify/core_diff_pins.sexp"))
+                "build/alien" "bench/verify/core_diff/core_diff_pins.sexp"))
     (cond
       ((not (sh/exec-p (Ctx-lean ctx))) (error (cat "Core differential cannot run Lean at " (Ctx-lean ctx))))
       ((not (vm/exact-lean-version? (checked ctx (list (Ctx-lean ctx) "--version")) "4.36.0"))
@@ -428,7 +428,7 @@
   ;; keeps a copy.
   (def- unlinked ((ctx Ctx) (bin str)) (!fs-ro !exec !try)
     (let* ((root (Ctx-root ctx))
-           (sec (runtime-section (pins/manifest (pins/source root "bench/verify/core_diff_pins.sexp")))))
+           (sec (runtime-section (pins/manifest (pins/source root "bench/verify/core_diff/core_diff_pins.sexp")))))
       (call ctx bin "xa-diff-unlinked" (list (pins/routines sec (pins/source root (nth 1 sec)))))))
   ;; The section of the pin file with the runtime routines.
   (def- runtime-section (secs) (if (eq (car (car secs)) 'runtime) (car secs) (runtime-section (cdr secs))))
@@ -743,7 +743,7 @@
 
   ;; Report changed definitions early, because a comparison that fails later is the better explanation.
   (def changed-pins ((root str)) (!io !fs-ro !try)
-    (let* ((pinned (pins/manifest (pins/source root "bench/verify/core_diff_pins.sexp")))
+    (let* ((pinned (pins/manifest (pins/source root "bench/verify/core_diff/core_diff_pins.sexp")))
            (moved (append (pins/changed root pinned) (pins/gaps root pinned))))
       (print (if moved (cat "  [FAIL] changed pinned definitions, as file, definition and new digest or problem:\n    "
                          (string-join moved "\n    "))
@@ -755,7 +755,7 @@
   (def- settle (moved unplanted)
     (cond
       (moved (error (cat "The clean comparisons passed, but review these changed definitions and update"
-                      " bench/verify/core_diff_pins.sexp:\n  " (string-join moved "\n  "))))
+                      " bench/verify/core_diff/core_diff_pins.sexp:\n  " (string-join moved "\n  "))))
       (unplanted (error (cat "INVALID: the clean comparisons passed, but these planted faults no longer apply:\n  "
                           (string-join unplanted "\n  "))))
       (t t)))

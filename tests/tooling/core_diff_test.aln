@@ -82,7 +82,7 @@
 
 ;; Pin tests for the four models, two production files and one embedded program.
 (def- pin-tests (root) (!io !fs-ro !try)
-  (let ((ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp")))))
+  (let ((ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff/core_diff_pins.sexp")))))
         (v "bench/verify/alien_"))
     (fx+ (fx+ (fx+ (pin-cases root ps (cat v "security_invariants.lean") "abbrev SECCOMP_RET_ALLOW        : Nat :="
                      "abbrev SECCOMP_RET_ALLOW -- same\n    : Nat /- same -/ :="
@@ -112,7 +112,7 @@
 
 ;; A pin file that checks less than the reviewed inventory is an error.
 (def- manifest-tests (root) (!io !fs-ro !try)
-  (let* ((text (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp")))
+  (let* ((text (read-file (sh/path-join root "bench/verify/core_diff/core_diff_pins.sexp")))
          (i (string-find text "    (\"FX_HALF\"" 0)) (row (sub text i (fx+ (string-find text "\n" i) 1)))
          (k (string-find text "  (production \"tools/opt/xa_opt_core.aln\"" 0)) (head (sub text 0 k))
          (l (string-find text "  (production \"tools/opt/xa_opt_egraph.aln\"" 0)))
@@ -308,7 +308,7 @@
 
 ;; Pinned code and this harness may name a helper only if that helper is pinned or listed.
 (def- gap-tests (root) (!io !fs !exec !try)
-  (let ((ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
+  (let ((ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff/core_diff_pins.sexp"))))))
     (fx+ (fx+ (fx+ (namespace-tests root ps)
                    (check "every helper that pinned code names is pinned or listed" (null (pins/gaps root ps))))
               (fx+ (check "an undisclosed helper is reported" (gap-p root ps "xao-branch-class" ": named by"))
@@ -335,7 +335,7 @@
 ;; A string inside a pinned definition counts, down to one token of the embedded walker.
 (def- string-test (root) (!io !fs-ro !try)
   (let* ((path "src/xa_comp_mod_macro.aln")
-         (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
+         (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff/core_diff_pins.sexp"))))))
     (check "the fallback walker's (+ mid 1) is pinned inside its string"
       (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(fx+ step 1)(+ mid 1)(cons"
                                               "(fx+ step 1)mid(cons"))
@@ -345,7 +345,7 @@
 ;; helper, so the helper itself is pinned: listing it as not pinned would let the formula change unseen.
 (def- fuel-pin-test (root) (!io !fs-ro !try)
   (let* ((path "src/xa_comp_mod_macro.aln")
-         (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
+         (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff/core_diff_pins.sexp"))))))
     (fx+ (check "the wave-scaled step cap is pinned with its caller"
            (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(/ n 512)" "(/ n 513)"))
                   "xa-umac-fast-wave-fuel:"))

@@ -851,7 +851,7 @@ planted by exact text. If the clean comparisons and the pins pass, a comment or 
 names the fault: update its text in
 `opt-faults` or `host-faults`.
 
-[`core_diff_pins.sexp`](../bench/verify/core_diff_pins.sexp) pins the definitions that decide these results, chosen from a
+[`core_diff_pins.sexp`](../bench/verify/core_diff/core_diff_pins.sexp) pins the definitions that decide these results, chosen from a
 trace of the production functions that the probes run. Comments on lines of their own do not affect
 a pin. Other changes to the layout of a Lean model may.
 

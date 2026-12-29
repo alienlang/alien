@@ -72,7 +72,7 @@ and uses its original linker at a changed mapping. No address-stability assumpti
 `bench/verify/alien_macro_proofs.lean` is a design model, not an extraction of this runtime adapter. Its batch
 isolation, adaptive OOM splitting, determinism, fuel and hygiene statements still describe the unchanged walker
 and scheduler. `xa-umac-run-batch`, `xa-umac-fast-exec-wave` and `xa-umac-run-pass-core-gm-ords` are unchanged;
-`xa-umac-build-bundle`, `xa-umac-bundle-forms` and `xa-umac-exec-batches` update their production pins in `bench/verify/core_diff_pins.sexp`
+`xa-umac-build-bundle`, `xa-umac-bundle-forms` and `xa-umac-exec-batches` update their production pins in `bench/verify/core_diff/core_diff_pins.sexp`
 (with `xa-umac-cache-bundle` and `xa-umac-bundle-advance` listed in `bench/verify/core_diff_pins.aln`). This change
 does not claim that the model proves machine-code relocation or the host cache channel.
 
