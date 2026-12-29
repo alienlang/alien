@@ -1,0 +1,34 @@
+;;; tests/ml/gpu/plan/mock_cuda_launcher.aln -- Runs the ML daemon on the mock CUDA driver.
+;;;
+;;; The runtime client starts a daemon by path only, so each setting has a launcher path of its own. PATH.conf has three lines:
+;;; the daemon, the mock driver library and the value of ALIEN_ML_PLAN_CGRAPH. The daemon replaces this process and gets the same
+;;; arguments.
+
+(import str :as s)
+
+(extern-c c-setenv "setenv" ((name c-str) (v c-str) (overwrite i32)) -> i32)
+(extern-c c-strdup "strdup" ((s c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+
+;; Stores a C copy of each of words at p, eight bytes apart.
+(def- put-words! ((p int) (words (list str))) -> bool !ffi
+  (if (null words) t (progn (ffi-write-u64 p 0 (c-strdup (car words))) (put-words! (+ p 8) (cdr words)))))
+
+;; Frees the n copies at p.
+(def- free-words! ((p int) (n i64)) -> bool !ffi
+  (if (fx= n 0) t (progn (c-free (ffi-read-ptr p 0)) (free-words! (+ p 8) (fx- n 1)))))
+
+;; Sets the environment and becomes the daemon. The status is 127 when that is impossible.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (conf (s/split-lines (read-file (cat (car av) ".conf")))) (daemon (nth 0 conf))
+         (argv (c-calloc (fx+ (length av) 1) 8)))
+    (put-words! argv (cons daemon (cdr av)))
+    (if (and (fx= (c-setenv "ALIEN_ML_ALLOW_MOCK" "1" 1) 0) (fx= (c-setenv "ALIEN_ML_CUDA_LIB" (nth 1 conf) 1) 0)
+             (fx= (c-setenv "ALIEN_ML_PLAN_CGRAPH" (nth 2 conf) 1) 0))
+      (c-execv daemon argv)
+      nil)
+    (free-words! argv (length av))
+    (c-free argv)
+    127))
