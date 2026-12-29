@@ -1,10 +1,11 @@
 ;;; tests/audio_rt/compiler/x64_coff_test.aln -- fail-closed Phase 3 section 4.1 Windows x64 COFF backend,
 ;;; independent COFF decoder, `audit-x64-coff` negative mutants, independent software Win64 unwind-table
-;;; walker (`RtlVirtualUnwind` model), and optional `lld-link` cross-link check.
+;;; walker (`RtlVirtualUnwind` model), writer and decoder limits, and optional `lld-link` cross-link check.
 ;;; Strict-typed; prints 0 on pass (`[SKIP]` when optional `lld-link` is absent).
 
 (import result :as res)
 (import sh :as sh)
+(import common_util :as cu)
 (import audio_rt.ir :as ir)
 (import audio_rt.sched :as sc)
 (import audio_rt.kernels_w1 :as kw1)
@@ -680,6 +681,157 @@
   (and (store-disp-ok? 0 16 256) (store-disp-ok? 1 16 272) (store-disp-ok? 2 16 288)
        (store-disp-ok? 0 32 256) (store-disp-ok? 1 32 288) (store-disp-ok? 2 32 320)))
 
+;; ---- 5. Writer Limits, Checked Against the PE/COFF and x64 Exception Handling Specifications ----
+
+;; Bytes of the lowercase hexadecimal text `h` from character `i` on, appended to `sb`.
+(def- unhex ((h str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len h)) (strbuf-to-str sb)
+    (unhex h (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl (cu/hex-val (byte h i)) 4) (cu/hex-val (byte h (fx+ i 1))))))))
+
+;; Object, or refusal text, for one 256-byte function `fn` with a `fsz`-byte frame, which also saves xmm6..xmm15 when `fp`.
+(def- frame-obj ((fsz i64) (fp bool)) -> (res/Result str str)
+  (oc/emit-x64-coff-reloc (code nil 256) "" 16 (list (oe/make-objsym "fn" 1 0 256 t)) nil
+                          (list (oc/make-coffunwind "fn" 0 256 fsz fp))))
+
+;; Refusal text of a writer result, or "" when it is an object.
+(def- refusal ((r (res/Result str str))) -> str (match r ((res/Ok _) "") ((res/Err m) m)))
+
+;; True when a `fsz`-byte frame is refused for its size.
+(def- frame-refused? ((fsz i64) (fp bool)) -> bool
+  (equal (refusal (frame-obj fsz fp)) (cat "x64_obj_coff: invalid Win64 frame size " (str fsz) " for fn")))
+
+;; True when the `.xdata` of a `fsz`-byte frame without xmm saves is exactly the bytes `want`, given as hexadecimal text.
+(def- xdata-is? ((fsz i64) (want str)) -> bool
+  (match (frame-obj fsz nil)
+    ((res/Ok bs)
+      (if-some (o (decode-coff bs))
+        (equal (cd/coffdecobj-xdata o) (unhex want 0 (strbuf-new 64)))
+        nil))
+    ((res/Err _) nil)))
+
+;; UNWIND_INFO of `push rbp; sub rsp, N; mov [rsp], rbx; mov [rsp + 8 * k], reg` for rdi, rsi and r12..r15. The push has 1
+;; byte, the sub 4 bytes up to N = 127 (imm8) and 7 above, the first save 4 and each later one 5. A code is (end offset,
+;; info << 4 | op). UWOP_ALLOC_SMALL (2) stores (N - 8) / 8 and ends at 128 bytes. UWOP_ALLOC_LARGE (1) then stores N / 8
+;; in a second slot, and an odd slot count gets one zero slot of padding.
+(def- unwind-bytes-checks () -> (list (pair str bool))
+  (list
+    (cons "frame 112: imm8 sub, small allocation"
+          (xdata-is? 112 "0127100027f4060022e405001dd4040018c40300136402000e7401000934000005d20150"))
+    (cons "frame 128: imm32 sub, largest small allocation"
+          (xdata-is? 128 "012a10002af4060025e4050020d404001bc4030016640200117401000c34000008f20150"))
+    (cons "frame 144: large allocation"
+          (xdata-is? 144 "012a11002af4060025e4050020d404001bc4030016640200117401000c3400000801120001500000"))))
+
+;; Frames hold 7 GPR slots of 8 bytes (56, so 64 when aligned to 16), plus 10 xmm slots of 16 (224), and stay below one
+;; 4096-byte page, so that no prologue needs a stack probe.
+(def- frame-limit-checks () -> (list (pair str bool))
+  (let ((ok (lambda ((fsz i64) (fp bool)) -> bool (equal (refusal (frame-obj fsz fp)) ""))))
+    (list (cons "GPR frame 64 accepted" (ok 64 nil)) (cons "GPR frame 48 refused" (frame-refused? 48 nil))
+          (cons "FP frame 224 accepted" (ok 224 t)) (cons "FP frame 208 refused" (frame-refused? 208 t))
+          (cons "frame 4080 accepted" (ok 4080 nil)) (cons "frame 4096 refused" (frame-refused? 4096 nil))
+          (cons "frame 72 refused, not a multiple of 16" (frame-refused? 72 nil)))))
+
+;; Object, or refusal text, for 12 NOPs and one zero disp32 field, with a REL32 relocation to the constant `k` at `site`.
+(def- site-obj ((site i64)) -> (res/Result str str)
+  (oc/emit-x64-coff-reloc (cat (code nil 12) (bytes-u32 0)) (code nil 16) 16 (list (oe/make-objsym "k" 2 0 16 nil))
+                          (list (oe/make-objreloc site "k" 0 -4)) nil))
+
+;; Object, or refusal text, with 16 constant bytes at `.rdata` alignment `al` and functions with 8 and 9 character names.
+(def- names-obj ((al i64)) -> (res/Result str str)
+  (oc/emit-x64-coff-reloc (code nil 32) (code nil 16) al
+                          (list (oe/make-objsym "eight_ch" 1 0 16 t) (oe/make-objsym "nine_char" 1 16 16 t)) nil nil))
+
+;; A disp32 field may fill the last 4 bytes of `.text`. `.rdata` alignment 4096 is IMAGE_SCN_ALIGN_4096BYTES (0x00D00000);
+;; 8192 has a COFF flag, but this writer refuses it. A symbol name of up to 8 bytes is stored in its record, and a longer
+;; one as 4 zero bytes and its offset in the string table, whose first 4 bytes hold its own size. The two functions follow
+;; the four section symbols.
+(def- writer-layout-checks () -> (list (pair str bool))
+  (list
+    (cons "relocation in the last 4 bytes"
+          (match (site-obj 12)
+            ((res/Ok bs) (if-some ((o (decode-coff bs)) (r (find-rel-type (cd/coffdecobj-text-rels o) 4)))
+                           (fx= (cd/coffdecrel-vaddr r) 12) nil))
+            ((res/Err _) nil)))
+    (cons "relocation past the last 4 bytes"
+          (equal (refusal (site-obj 13)) "x64_obj_coff: .text relocation out of bounds at 13"))
+    (cons ".rdata alignment 4096 and symbol names"
+          (match (names-obj 4096)
+            ((res/Ok bs)
+             (let* ((syms (u32-at bs 8)) (strtab (fx+ syms 108)))
+               (and (fx= (u32-at bs 96) 1087373376) ;; 0x40D00040
+                    (fx= (u32-at bs 12) 6)
+                    (equal (sub bs (fx+ syms 72) (fx+ syms 80)) "eight_ch")
+                    (equal (sub bs (fx+ syms 90) (fx+ syms 98)) (cat (bytes-u32 0) (bytes-u32 4)))
+                    (equal (sub bs strtab (len bs)) (cat (bytes-u32 14) "nine_char" (code (list 0) 1))))))
+            ((res/Err _) nil)))
+    (cons ".rdata alignment 8192"
+          (equal (refusal (names-obj 8192)) "x64_obj_coff: unsupported .rdata alignment 8192"))))
+
+;; ---- 6. Decoder Limits ----
+
+;; One 18-byte COFF symbol record of type 0. `nm` has at most 8 characters.
+(def- sym-rec ((nm str) (val i64) (sec i64) (cls i64) (aux i64)) -> str
+  (cat nm (sub (cat (bytes-u32 0) (bytes-u32 0)) (len nm) 8) (bytes-u32 val) (code (list (fxand sec 255) (fxand (fxshr sec 8) 255) 0 0 cls aux) 6)))
+
+;; `mk-coff` without extra sections, whose symbol table at 184 is replaced by the `n` records `recs`.
+(def- with-syms ((recs str) (n i64)) -> str
+  (cat (patch-bytes (sub (mk-coff nil "") 0 184) 12 (bytes-u32 n)) recs (bytes-u32 4)))
+
+;; Row "index name value section section-name aux-count" of one decoded symbol.
+(def- sym-row ((s cd/CoffDecSym)) -> str
+  (cat (str (cd/coffdecsym-idx s)) " " (cd/coffdecsym-name s) " " (str (cd/coffdecsym-val s)) " "
+       (str (cd/coffdecsym-sec-num s)) " " (cd/coffdecsym-sec-name s) " " (str (cd/coffdecsym-aux s))))
+
+;; Rows of `syms`, one per line.
+(def- sym-rows ((syms (list cd/CoffDecSym))) -> str
+  (if (null syms) "" (cat (sym-row (car syms)) "\n" (sym-rows (cdr syms)))))
+
+;; Symbol rows of the `n` records `recs`, or the refusal text.
+(def- syms-read ((recs str) (n i64)) -> str
+  (match (cd/decode-x64-coff (with-syms recs n)) ((res/Ok o) (sym-rows (cd/coffdecobj-syms o))) ((res/Err m) m)))
+
+;; NumberOfAuxSymbols records follow a symbol and count as table entries, so they take up indices but are no symbols.
+;; SectionNumber is signed: IMAGE_SYM_DEBUG is -2 and IMAGE_SYM_ABSOLUTE is -1. The auxiliary record of `.file` would
+;; itself read as a symbol `x.c`. The last auxiliary record may be the last table entry, but not come after it.
+(def- symbol-checks () -> (list (pair str bool))
+  (let ((file (cat (sym-rec ".file" 0 -2 103 1) (sym-rec "x.c" 0 0 0 0)))
+        (pair (cat (sym-rec "foo" 0 1 2 0) (sym-rec "bar" 2 1 3 1))))
+    (list (cons "auxiliary and special symbols"
+                (equal (syms-read (cat file (sym-rec "abs" 7 -1 3 0) (sym-rec "foo" 1 1 2 0)) 4)
+                       "0 .file 0 -2 <special> 1\n2 abs 7 -1 <special> 0\n3 foo 1 1 .text 0\n"))
+          (cons "auxiliary record at the end" (equal (syms-read (cat pair (sym-rec "aux" 0 0 0 0)) 3) "0 foo 0 1 .text 0\n1 bar 2 1 .text 1\n"))
+          (cons "auxiliary record past the end"
+                (equal (syms-read pair 2) "x64_obj_coff_dec: auxiliary symbol count overflows symtab at sym 1")))))
+
+;; One "code-offset opcode info value" row per decoded unwind operation.
+(def- op-rows ((ops (list cd/CoffUnwindOp))) -> str
+  (if (null ops) ""
+    (let ((u (car ops)))
+      (cat (str (cd/coffunwindop-code-off u)) " " (str (cd/coffunwindop-op u)) " " (str (cd/coffunwindop-info u)) " "
+           (str (cd/coffunwindop-val u)) "\n" (op-rows (cdr ops))))))
+
+;; UNWIND_INFO that llvm-mc writes for these prologue directives, in this order: push rbp, frame register rbp at offset
+;; 240, allocations of 524280 and 524288, rsi saved at 524280, rdi at 524288, xmm6 at 1048560 and xmm7 at 1048576. The
+;; scaled 16-bit slot ends at 65535 * 8 = 524280, and the larger allocation and rdi use an unscaled 32-bit offset, as do
+;; both xmm saves. The codes are stored last to first.
+(def- far-unwind-checks () -> (list (pair str bool))
+  (list
+    (cons "scaled and unscaled unwind operands"
+          (match (cd/decode-unwind-info
+                   (unhex "013312f53379000010002b69f0ff0f002375000008001b64ffff1311000008000c01ffff05030150" 0 (strbuf-new 40)) 0)
+            ((res/Err _) nil)
+            ((res/Ok ui)
+             (and (fx= (cd/coffunwindinfo-prolog-sz ui) 51) (fx= (cd/coffunwindinfo-code-cnt ui) 18)
+                  (fx= (cd/coffunwindinfo-frame-reg ui) 5) (fx= (cd/coffunwindinfo-frame-off ui) 15)
+                  (equal (op-rows (cd/coffunwindinfo-ops ui))
+                         (cat "51 9 7 1048576\n43 9 6 1048560\n35 5 7 524288\n27 4 6 524280\n"
+                              "19 1 1 524288\n12 1 0 524280\n5 3 0 0\n1 0 5 0\n"))))))))
+
+;; First failed writer or decoder limit, or "".
+(def- failed-limit () -> str
+  (first-failed (append (unwind-bytes-checks) (append (frame-limit-checks) (append (writer-layout-checks)
+                                                                                   (append (symbol-checks) (far-unwind-checks)))))))
+
 ;; Return 0 when `ok`, else report `what` and return 1.
 (def- check ((what str) (ok bool)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] x64_coff_test: " what)) 1)))
@@ -699,4 +851,5 @@
      (check "xenc and COFF constant pins" (t-xenc-const-pins))
      (check "COFF header and unwind pins" (t-coff-header-pins))
      (check "store-slot stack offsets" (t-store-slot-offsets))
+     (let ((bad (failed-limit))) (check (cat "COFF limit: " bad) (equal bad "")))
      (t-optional-lld-link)))

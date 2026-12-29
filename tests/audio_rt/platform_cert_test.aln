@@ -7,6 +7,8 @@
 ;;; Android API-29 NDK, it also links the driver to the SDKs (macOS run + FP backtrace, iOS link,
 ;;; iOS Simulator link/run, and Android 0 TEXTREL, non-exec GNU_STACK and 16 KiB PT_LOAD).
 ;;; Every run's dumped `TAG_k` block lines are compared 0-ULP against the `audio_rt.sched` golden refs.
+;;; The Mach-O kernels and machine boundaries must name their platform and its lowest supported OS version,
+;;; and the Mach-O decoder must refuse planted header and relocation faults.
 ;;; The smoke driver's record offsets are checked against the generated leaf header and Clang's layout
 ;;; of the C shim headers, and the decoded Mach-O boundary against the ELF one.
 ;;; The Apple objects get Mach-O symbol closure checks without Xcode. QEMU executes the Apple paths
@@ -537,6 +539,74 @@
           ((not (equal missed "")) (print-err (cat "[FAIL] boundary audit, planted " missed)) 1)
           ((null (cdr paths)) (print "[OK] platform_cert_test (Mach-O smoke boundary: decobj-dysym-ok, symbol order, ELF parity, frame records)") 0)
           (t (check-macho-boundaries elf (cdr paths))))))
+
+;; What the Mach-O decoder reads from the header and load commands of `obj`, or its refusal text.
+(def- macho-facts ((obj str)) -> str
+  (match (od/decode-macho64-reloc obj)
+    ((res/Err m) m)
+    ((res/Ok d)
+     (cat "platform " (str (od/decobj-platform d)) " minos " (str (od/decobj-minos d)) " ntools " (str (od/decobj-ntools d))
+          " flags " (str (od/decobj-flags d)) " commands " (str (od/decobj-lcmds d))
+          (if (od/decobj-dysym-ok d) "" " bad LC_DYSYMTAB")))))
+
+;; The facts of a good object: no build tools, MH_SUBSECTIONS_VIA_SYMBOLS (0x2000), and LC_SEGMENT_64,
+;; LC_BUILD_VERSION, LC_SYMTAB and LC_DYSYMTAB.
+(def- good-facts ((plat i64) (minos i64)) -> str
+  (cat "platform " (str plat) " minos " (str minos) " ntools 0 flags 8192 commands (25 50 2 11)"))
+
+;; One row per object in `paths`, which must have the facts `want`.
+(def- facts-rows ((paths (list str)) (want str)) -> (list (vec str)) !fs-ro
+  (if (null paths) nil
+    (cons (vec (car paths) (macho-facts (read-file (car paths))) want) (facts-rows (cdr paths) want))))
+
+;; Facts, or refusal text, of an object with one `ret` for `plat` and packed OS version `minos`.
+(def- minos-facts ((plat i64) (minos i64)) -> str
+  (match (om/emit-macho64-reloc-minos plat minos (word-bytes (list (enc/enc-ret 30)) (strbuf-new 4)) "" 16
+                                      (list (oe/make-objsym "f" (oe/SEC-TEXT) 0 4 t)) nil)
+    ((res/Ok obj) (macho-facts obj))
+    ((res/Err m) m)))
+
+;; The lowest OS version that the writer accepts for each platform, and the highest packed one (32 bits), each next
+;; to the first version that it refuses.
+(def- minos-rows () -> (list (vec str))
+  (let ((refused (lambda ((plat i64) (minos i64)) -> (vec str)
+                   (vec (cat "platform " (str plat) " minos " (str minos)) (minos-facts plat minos)
+                        (cat "obj_macho: Mach-O minos below platform floor or out of range: " (str minos)))))
+        (accepted (lambda ((plat i64) (minos i64)) -> (vec str)
+                    (vec (cat "platform " (str plat) " minos " (str minos)) (minos-facts plat minos) (good-facts plat minos)))))
+    (list (accepted 1 720896) (refused 1 720895) (accepted 2 786432) (refused 2 786431) (accepted 7 917504) (refused 7 917503)
+          (accepted 1 4294967295) (refused 1 4294967296))))
+
+;; Planted faults in the macOS object `obj` that the decoder must refuse or report. The mach_header_64 has the CPU
+;; subtype at 8 and the file type at 12, LC_BUILD_VERSION its tool count at 284, and LC_DYSYMTAB its six range words
+;; from 320 on: (0 0 0 6 6 74) in this object. Each planted range breaks only one of its four rules: locals start at 0,
+;; defined externals follow them, undefined ones follow those, and the three ranges cover the symbol table.
+(def- macho-decoder-faults ((obj str)) -> (list (vec str))
+  (let* ((row (lambda ((label str) (off i64) (word i64) (want str)) -> (vec str)
+                (vec label (macho-facts (set-words obj off (list word))) want)))
+         (range (lambda ((label str) (off i64) (word i64)) -> (vec str)
+                  (row label off word (cat (good-facts 1 720896) " bad LC_DYSYMTAB"))))
+         (first (oc/read-u32-le obj 160)))
+    (list (range "ilocalsym 1" 320 1) (range "nlocalsym 1" 324 1) (range "nextdefsym 5" 332 5) (range "nundefsym 73" 340 73)
+          (row "CPU_SUBTYPE_ARM64E" 8 2 "macho: requires CPU_SUBTYPE_ARM64_ALL (arm64e forbidden)")
+          (row "MH_DYLIB" 12 6 "macho: requires MH_OBJECT")
+          (row "tool count without a tool record" 284 1 "macho: LC_BUILD_VERSION cmdsize/ntools mismatch")
+          ;; R_SCATTERED is the top bit of r_address.
+          (row "scattered relocation" first (fx+ (oc/read-u32-le obj first) 2147483648)
+               "macho: scattered relocation forbidden in __TEXT,__text"))))
+
+;; Check the platform and OS version of the kernels and the machine boundary for each Apple platform, then the
+;; limits and planted faults. Packed as major << 16, the versions are macOS 11.0 (0x000B0000), iOS 12.0 (0x000C0000)
+;; and iOS Simulator 14.0 (0x000E0000). Clang raises older arm64 macOS and Simulator targets to 11.0 and 14.0, and
+;; writes LC_VERSION_MIN_IPHONEOS instead of LC_BUILD_VERSION below iOS 12.
+(def- check-macho-facts ((dir str)) -> i64 (!io !fs-ro)
+  (let* ((rows (lambda ((tag str) (plat i64) (minos i64)) -> (list (vec str))
+                 (facts-rows (cons (boundary-path dir tag) (suffixed dir (kernel-names) (cat "_" tag ".o"))) (good-facts plat minos))))
+         (missed (first-missed-fault (append (append (rows "macos" 1 720896) (append (rows "ios" 2 786432) (rows "iossim" 7 917504)))
+                                             (append (minos-rows) (macho-decoder-faults (read-file (boundary-path dir "macos"))))))))
+    (if (equal missed "")
+      (progn (print "[OK] platform_cert_test (Mach-O platforms, OS version limits, and decoder refusals)") 0)
+      (progn (print-err (cat "[FAIL] Mach-O build facts, " missed)) 1))))
 
 ;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
 (def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -1365,10 +1435,11 @@
                                   (audit "adsp_native_core_leaf_s" (core-leaf-expected-syms)))))
              (r-ndk (check-android-ndk-link root work re))
              (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))
+             (r-facts (if (fx= r-emit 0) (check-macho-facts work) 0))
              (r-stub (check-apple-stub-apart root work))
              (r-host (check-host-android-smoke root work))
              (r-apl (check-apple-sdk root work))
-             (fails (total (list r-emit r-elf r-leaf r-ndk r-par r-stub r-host r-apl))))
+             (fails (total (list r-emit r-elf r-leaf r-ndk r-par r-facts r-stub r-host r-apl))))
         (progn
           (if (not is-export) (sh/rm-rf work) 0)
           (if (fx= fails 0)
