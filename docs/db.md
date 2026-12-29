@@ -530,8 +530,9 @@ Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push
 ### Known problems: acknowledged writes can be lost
 
 **Don't use the `ALNR` cluster or TCP Raft for data that you can't restore from elsewhere.** The faults below were shown
-with live processes and aren't repaired yet. Where another sentence in this guide promises more, this list counts. Advice
-is given only where a test has shown that it works. For the other cases there is no safe way yet.
+with live processes, except where it says something else, and aren't repaired yet. Where another sentence in this guide
+promises more, this list counts. Advice is given only where a test has shown that it works. For the other cases there is
+no safe way yet.
 
 `ALNR` cluster with replicas (`db.acr_dist_alnr`). Status `4` means "uncertain", not "refused without effect":
 - **An old primary comes back:** a primary keeps a write that it answered with `4`. If it is restarted with
@@ -560,6 +561,13 @@ is given only where a test has shown that it works. For the other cases there is
   still be in force on the primary.
 - **Reads without a majority:** a primary without a majority also shows writes that it answered with `4`. This holds for
   `GET`, `RANGE`, `AGG`, `HEALTH`, AQL and search.
+- **Power failure on the `async` tier** (mode `1` of `da/dist-alnr-launch`): a replica confirms a write before the write is
+  on its disk. A power failure or a crash of the operating system on a single server can therefore lose a write that a
+  majority has acknowledged, if a second failure follows: the server has forgotten the write, and when all others that have
+  it are down, the rest of the group can be promoted without it. `kill -9` alone doesn't make a server forget a write; the
+  other problems of this list remain. Mode `0` waits for `fdatasync` before it confirms. A database that ran in mode `1`
+  isn't made durable by opening it in mode `0`. This was found by reading the code and with a run in Lean, not yet with
+  live processes.
 - **Change streams:** a stream can skip acknowledged writes without an error, if it was opened while the primary had
   no majority or while an old primary was running. `ds/dist-stream-resume` takes the same start for a shard without a
   saved position. After an old primary has taken over, a stream doesn't report that earlier events no longer hold.
