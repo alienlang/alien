@@ -1,0 +1,1592 @@
+;;; tests/ml/rt_aln/ffi/p3_engine_cu_driver_contract_test.aln -- Engine symbol contract for the shared driver object.
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone, also with -O1 and with
+;;; -O1 --gc-size 65536:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/rt_aln/ffi/p3_engine_cu_driver_contract_test.aln --run xa-cli-main
+;;; One canonical signature table lists every driver function as (name, build group, param types, return type) in
+;;; canonical Alien C-ABI types. Every engine extern-c in the fixed table is read with try-parse-lisp and checked
+;;; for an exact name, parameter count, ordered types, and return type. Every .aln file under ext/ml is also
+;;; scanned with the same parser for extern-c names starting with h100_; any such binding outside the fixed
+;;; table fails, naming the file. Two driver sources can back the contract: the C file
+;;; ext/ml/hopper/h100_cu_driver.c in drv, batch1, and batch2 modes, and the Alien shim
+;;; ext/ml/rt_aln/ffi/cu_driver_shim.aln in drv mode only (export-c caps at 16 parameters, so the 17 to 21
+;;; parameter Hopper batch trampolines stay in the C file). The C driver is compiled with -g and its DWARF
+;;; subprogram and formal parameter types are read with readelf (or llvm-readelf fallback) --debug-dump=info, so
+;;; parameter and return types are checked on the driver side with zero generated C. Variadic functions are
+;;; rejected via DW_TAG_unspecified_parameters on the driver side. The shim drv object is checked via nm
+;;; symbol presence and exactness (not DWARF), so a quoted or missing export fails. Engine build modes come
+;;; from the fixed table below (hopper batch1/batch2, all other engines drv) with explicit binding files, and
+;;; the C driver is compiled directly in each mode. One pinned-text guard collects every Makefile/*.mk line
+;;; under ext/ml containing h100_cu_driver.c, HOPPER_DRV, or ALIEN_H100_ (backslash-continued lines joined)
+;;; and compares the exact sorted relpath-plus-line list against the pinned expected list below.
+(import sh :as sh)
+(import str :as s)
+
+;; One failed check stops the suite with its label.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error label)))
+
+;; The same for an expected and a got value.
+(def- same ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat label ": wanted " (format-sexp want) " but got " (format-sexp got)))))
+
+;; Authoritative driver signatures as (c-name build-group (param types) return-type), in canonical C-ABI types.
+;; Base symbols live in every build mode; drv, batch1, and batch2 follow the C #ifdef sections. Pointers from
+;; float, int, or void C arguments are all c-ptr; C float scalars are f32; C int is i32.
+(def- canonical-table () -> (list any)
+  (list
+    (list "h100_cu_check_sm90a" 'base (list 'c-ptr) 'i32)
+    (list "h100_cu_pin_mod" 'base (list 'i32 'c-str 'c-ptr) 'i64)
+    (list "h100_cu_unpin_mod" 'base (list 'i64) 'i32)
+    (list "h100_cu_launch" 'base (list 'i64 'c-str 'u32 'u32 'u32 'u32 'u32 'u32 'u32 'c-ptr 'c-ptr) 'i32)
+    (list "h100_cu_set_attr" 'base (list 'i64 'c-str 'i32 'i32 'c-ptr) 'i32)
+    (list "h100_cu_alloc_async" 'base (list 'u64 'c-ptr) 'u64)
+    (list "h100_cu_free_async" 'base (list 'u64 'c-ptr 'i64) 'i32)
+    (list "h100_cu_memset_d8_async" 'base (list 'u64 'u32 'u64 'c-ptr) 'i32)
+    (list "h100_cu_tma_encode_2d_u8" 'base (list 'c-ptr 'u64 'u64 'u64 'u32 'u32 'c-ptr) 'i32)
+    (list "h100_cu_reg_mu" 'base nil 'c-ptr)
+    (list "h100_cu_reg_cv" 'base nil 'c-ptr)
+    (list "h100_cu_reg_buf" 'base nil 'c-ptr)
+    (list "h100_cu_cancel_off" 'base nil 'i32)
+    (list "h100_cu_cancel_on" 'base (list 'i32) 'void)
+    (list "h100_cu_graph_launch_pair" 'drv (list 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr) 'i32)
+    (list "alien_h100_flash_decode" 'batch1
+      (list 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'i32 'i32 'i32 'i32 'i32 'i32 'i32 'i32 'f32 'i32 'i32 'c-ptr) 'i32)
+    (list "alien_h100_qkv_rope_fwd" 'batch1
+      (list 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'i32 'i32 'i32 'i32 'i32 'i32 'c-ptr) 'i32)
+    (list "alien_h100_qkv_rope_bwd" 'batch1
+      (list 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'i64 'i32 'i32 'i32 'i32 'i32 'c-ptr) 'i32)
+    (list "alien_h100_kvq_decode" 'batch1
+      (list 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'i32 'i32 'i32 'i32 'i32 'i32 'f32 'i32 'c-ptr) 'i32)
+    (list "alien_h100_embed_varlen_fa_bf16" 'batch2
+      (list 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'c-ptr 'i32 'i32 'i32 'i32 'i32 'i32 'i64 'i64 'i64 'f32 'i32 'c-ptr) 'i32)))
+
+;; Table row for one C name, or nil when the table has no such driver function.
+(def- table-row ((table (list any)) (sym str)) -> any
+  (cond
+    ((null table) nil)
+    ((equal (nth 0 (car table)) sym) (car table))
+    (t (table-row (cdr table) sym))))
+
+;; True when the symbol names a table driver function.
+(def- table-has-p ((table (list any)) (sym str)) -> bool
+  (not (null (table-row table sym))))
+
+;; Distinct symbol count for duplicate table definitions.
+(def- table-distinct ((table (list any)) (acc (list str))) -> (list str)
+  (if (null table) acc
+    (let ((sym (nth 0 (car table))))
+      (table-distinct (cdr table) (if (member sym acc) acc (cons sym acc))))))
+
+;; Fails when the canonical table itself drops or repeats a driver function.
+(def- check-table ((table (list any))) -> bool
+  (progn
+    (check "table is nonempty" (fx> (len table) 0))
+    (same "table has no duplicate driver definitions" (len table) (len (table-distinct table nil)))
+    t))
+
+;; Relative path of the shared C driver within one root.
+(def- c-driver-rel () -> str
+  "ext/ml/hopper/h100_cu_driver.c")
+
+;; Relative path of the Alien shim within one root.
+(def- shim-rel () -> str
+  "ext/ml/rt_aln/ffi/cu_driver_shim.aln")
+
+;; True when the Alien shim source is the active drv driver for this root.
+(def- shim-present-p ((root str)) -> bool !fs-ro
+  (sh/file-p (cat root "/" (shim-rel))))
+
+;; Alien binary from ALIEN_BIN with a repo-relative default.
+(def- alien-bin () -> str !exec
+  (let ((v (sh/getenv "ALIEN_BIN")))
+    (if (null v) "build/alien" v)))
+
+;; Runs one argv command, failing with stderr when the exit code is nonzero.
+(def- exec-or-die ((argv (list str)) (where str)) -> str !exec
+  (let ((res (sh/exec-cmd argv "")))
+    (if (fx= (at res 0) 0) (at res 1)
+      (error (cat where ": rc=" (str (at res 0)) " stderr=" (at res 2) " stdout=" (at res 1))))))
+
+;; Driver object path for one mode inside the workspace directory.
+(def- mode-obj ((ws str) (mode str)) -> str
+  (cat ws "/" mode ".o"))
+
+;; Source path of the active C driver inside one root.
+(def- c-driver-path ((root str)) -> str
+  (cat root "/" (c-driver-rel)))
+
+;; Include directory holding the batch headers for one root.
+(def- hopper-abs ((root str)) -> str
+  (cat root "/ext/ml/hopper"))
+
+;; cc argument list for one build mode, without the driver path and output path.
+;; -g carries the DWARF that proves driver-side parameter and return types.
+(def- cc-flags-for ((mode str)) -> (list str)
+  (cond
+    ((equal mode "batch1") (list "cc" "-std=c11" "-O2" "-g" "-gdwarf-4" "-pthread" "-fPIC" "-c" "-DALIEN_H100_BATCH1" "-include" "alien_h100_batch1.h"))
+    ((equal mode "batch2") (list "cc" "-std=c11" "-O2" "-g" "-gdwarf-4" "-pthread" "-fPIC" "-c" "-include" "alien_h100_batch2.h"))
+    (t (list "cc" "-std=c11" "-O2" "-g" "-gdwarf-4" "-pthread" "-fPIC" "-c" "-DALIEN_H100_DRV_ONLY"))))
+
+;; Compiles the C driver for one mode and returns the object path.
+(def- compile-c-mode ((root str) (mode str) (ws str)) -> str !exec
+  (let* ((out (mode-obj ws mode))
+         (argv (append (append (cc-flags-for mode) (list "-I" (hopper-abs root) (c-driver-path root) "-o" out)) nil)))
+    (exec-or-die argv (cat "cc failed for mode " mode))
+    out))
+
+;; Shim object path inside the workspace directory.
+(def- shim-obj ((ws str)) -> str
+  (cat ws "/shim.o"))
+
+;; Compiles the Alien shim source and returns the object path.
+(def- compile-shim-obj ((root str) (ws str)) -> str !exec
+  (let* ((out (shim-obj ws))
+         (src (cat root "/" (shim-rel)))
+         (argv (list (alien-bin) "--lib" "-O2" "--strict-c-abi" "--lib-dir" "lib" "--out-obj" out "--file" src)))
+    (exec-or-die argv "alien --lib failed for shim")
+    out))
+
+;; Unsigned decimal parse of a short digit string.
+(def- dec-of ((s str)) -> i64
+  (dec-in s 0 (len s) 0))
+
+;; Keeps folding digits into the accumulator.
+(def- dec-in ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (dec-in s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; (depth offset tag) for one readelf DIE head line, or nil when the line is no DIE.
+(def- die-head ((line str)) -> any
+  (if (not (s/contains line "Abbrev Number:")) nil
+    (let* ((lt1 (string-find line "<" 0))
+           (gt1 (if (fx< lt1 0) -1 (string-find line ">" lt1)))
+           (lt2 (if (fx< gt1 0) -1 (string-find line "<" gt1)))
+           (gt (if (fx< lt2 0) -1 (string-find line ">" lt2)))
+           (po (if (fx< gt 0) -1 (string-find line "(" gt)))
+           (pc (if (fx< po 0) -1 (string-find line ")" (fx+ po 1)))))
+      (if (or (fx< lt1 0) (fx< lt2 0) (fx< gt 0) (fx< pc 0)) nil
+        (list (dec-of (sub line (fx+ lt1 1) gt1)) (sub line (fx+ lt2 1) gt) (sub line (fx+ po 1) pc))))))
+
+;; Attribute value text after the ": " that follows the marker in one readelf line.
+(def- attr-val ((line str) (marker str)) -> str
+  (let ((at (string-find line marker 0)))
+    (if (fx< at 0) ""
+      (let ((colon (string-find line ": " (fx+ at (len marker)))))
+        (if (fx< colon 0) "" (sub line (fx+ colon 2) (len line)))))))
+
+;; DIE name with the readelf indirect-string prefix removed.
+(def- dwarf-name-val ((v str)) -> str
+  (if (s/starts-with v "(indirect ")
+    (let ((i (string-find v "): " 0)))
+      (if (fx< i 0) v (sub v (fx+ i 3) (len v))))
+    v))
+
+;; DIE type reference digits after the "0x" in one readelf reference value.
+(def- dwarf-ref-val ((v str)) -> str
+  (let ((lo (string-find v "0x" 0)))
+    (if (fx< lo 0) ""
+      (let ((hi (string-find v ">" lo)))
+        (if (fx< hi 0) "" (sub v (fx+ lo 2) hi))))))
+
+;; Records one DW_AT_name attribute for the current DIE.
+(def- dwarf-name-attr ((line str) (cur str) (names (map str str))) -> (map str str)
+  (if (or (equal cur "") (not (s/contains line "DW_AT_name"))) names
+    (put names cur (dwarf-name-val (attr-val line "DW_AT_name")))))
+
+;; Records one DW_AT_type attribute for the current DIE.
+(def- dwarf-type-attr ((line str) (cur str) (refs (map str str))) -> (map str str)
+  (if (or (equal cur "") (not (s/contains line "DW_AT_type"))) refs
+    (put refs cur (dwarf-ref-val (attr-val line "DW_AT_type")))))
+
+;; One pass over the readelf lines: (recs names refs tags) in readelf order.
+(def- dwarf-scan ((lines (list str)) (recs (list any)) (names (map str str)) (refs (map str str))
+                  (tags (map str str)) (cur str)) -> (list any)
+  (if (null lines)
+    (list (reverse recs) names refs tags)
+    (let* ((line (car lines))
+           (head (die-head line)))
+      (if (not (null head))
+        (dwarf-scan (cdr lines) (cons head recs) names refs (put tags (nth 1 head) (nth 2 head)) (nth 1 head))
+        (dwarf-scan (cdr lines) recs (dwarf-name-attr line cur names) (dwarf-type-attr line cur refs) tags cur)))))
+
+;; Canonical C-ABI symbol for one DWARF base type name.
+(def- dwarf-base ((name str)) -> any
+  (cond
+    ((equal name "int") 'i32)
+    ((equal name "long int") 'i64)
+    ((equal name "long") 'i64)
+    ((equal name "unsigned int") 'u32)
+    ((equal name "long unsigned int") 'u64)
+    ((equal name "unsigned long") 'u64)
+    ((equal name "float") 'f32)
+    ((equal name "void") 'void)
+    (t nil)))
+
+;; Base type name behind one pointer target chain (typedefs, qualifiers, and array elements skipped).
+;; Non-scalar pointees (arrays, structs) and void pointees resolve to the marker "other".
+(def- dwarf-pointee-base ((off any) (tags (map str str)) (names (map str str)) (refs (map str str))) -> str
+  (if (null off) "other"
+    (let ((tag (get tags off)))
+      (cond
+        ((equal tag "DW_TAG_base_type")
+         (let ((name (get names off)))
+           (if (null name) "other" name)))
+        ((or (equal tag "DW_TAG_typedef") (equal tag "DW_TAG_const_type") (equal tag "DW_TAG_restrict_type")
+             (equal tag "DW_TAG_array_type"))
+         (dwarf-pointee-base (get refs off) tags names refs))
+        (t "other")))))
+
+;; Canonical C-ABI symbol for one DWARF type DIE offset.
+(def- dwarf-type-of ((off any) (tags (map str str)) (names (map str str)) (refs (map str str))) -> any
+  (if (null off)
+    (error "DWARF unknown or missing type offset")
+    (let ((tag (get tags off)))
+      (cond
+        ((null tag) (error "DWARF unknown or missing type offset"))
+        ((equal tag "DW_TAG_base_type")
+         (let ((base (dwarf-base (get names off))))
+           (if (null base)
+             (if (null (get names off)) (error "DWARF unknown base type") (error (cat "DWARF unknown base type: " (get names off))))
+             base)))
+        ((or (equal tag "DW_TAG_typedef") (equal tag "DW_TAG_const_type") (equal tag "DW_TAG_restrict_type"))
+         (dwarf-type-of (get refs off) tags names refs))
+        ((equal tag "DW_TAG_pointer_type")
+         (if (equal (dwarf-pointee-base (get refs off) tags names refs) "char") 'c-str 'c-ptr))
+        (t (error (cat "DWARF unexpected type DIE: " tag)))))))
+
+;; Ordered canonical parameter types of the formal_parameter children that follow one DIE of depth d.
+(def- dwarf-formals ((recs (list any)) (d i64) (tags (map str str)) (names (map str str))
+                     (refs (map str str)) (acc (list any))) -> (list any)
+  (if (null recs) acc
+    (let ((rec (car recs)))
+      (cond
+        ((fx<= (nth 0 rec) d) acc)
+        ((and (fx= (nth 0 rec) (fx+ d 1)) (equal (nth 2 rec) "DW_TAG_formal_parameter"))
+         (dwarf-formals (cdr recs) d tags names refs
+           (cons (dwarf-type-of (get refs (nth 1 rec)) tags names refs) acc)))
+        (t (dwarf-formals (cdr recs) d tags names refs acc))))))
+
+;; (params return) of one DWARF subprogram record from its following records; no DW_AT_type means void.
+(def- dwarf-sig ((rec (list any)) (rest (list any)) (names (map str str)) (refs (map str str))
+                 (tags (map str str))) -> any
+  (let* ((off (nth 1 rec)) (tref (get refs off)))
+    (list (reverse (dwarf-formals rest (nth 0 rec) tags names refs nil))
+          (if (null tref) 'void (dwarf-type-of tref tags names refs)))))
+
+;; Accumulates the driver subprogram signatures of one object dump.
+(def- dwarf-collect ((recs (list any)) (names (map str str)) (refs (map str str)) (tags (map str str))
+                     (table (list any)) (acc (map str any))) -> (map str any)
+  (if (null recs) acc
+    (let ((rec (car recs))
+          (nm (get names (nth 1 (car recs)))))
+      (if (and (equal (nth 2 rec) "DW_TAG_subprogram") (stringp nm) (table-has-p table nm))
+        (dwarf-collect (cdr recs) names refs tags table (put acc nm (dwarf-sig rec (cdr recs) names refs tags)))
+        (dwarf-collect (cdr recs) names refs tags table acc)))))
+
+;; Raw DWARF text of one object via readelf, falling back to llvm-readelf.
+(def- dwarf-text-of-obj ((obj str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "readelf" "--debug-dump=info" obj) "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (let ((r2 (sh/exec-cmd (list "llvm-readelf" "--debug-dump=info" obj) "")))
+        (if (fx= (at r2 0) 0) (at r2 1)
+          (error (cat "readelf and llvm-readelf both failed for " obj ": readelf rc=" (str (at r 0)) " llvm rc=" (str (at r2 0)))))))))
+
+;; Driver subprogram signatures of one object from its readelf DWARF, as name to (params return).
+(def- dwarf-types-of-obj ((obj str) (table (list any))) -> (map str any) !exec
+  (let* ((text (dwarf-text-of-obj obj))
+         (scan (dwarf-scan (s/split-lines text) nil (map) (map) (map) ""))
+         (recs (nth 0 scan)) (names (nth 1 scan)) (refs (nth 2 scan)) (tags (nth 3 scan)))
+    (dwarf-collect recs names refs tags table (map))))
+
+;; Children tag list of the DIE at one offset: (tags) of following DIEs at depth+1.
+(def- conv-children ((recs (list any)) (d i64) (acc (list str))) -> (list str)
+  (if (null recs) (reverse acc)
+    (let ((rec (car recs)))
+      (cond
+        ((fx<= (nth 0 rec) d) (reverse acc))
+        ((fx= (nth 0 rec) (fx+ d 1)) (conv-children (cdr recs) d (cons (nth 2 rec) acc)))
+        (t (conv-children (cdr recs) d acc))))))
+
+;; True when the child tag list holds a variadic marker.
+(def- variadic-p ((tags (list str))) -> bool
+  (member "DW_TAG_unspecified_parameters" tags))
+
+;; Fails when one driver subprogram is variadic.
+(def- conv-check-one ((rec (list any)) (rest (list any)) (names (map str str)) (mode str)) -> bool
+  (let ((nm (get names (nth 1 rec))))
+    (if (or (not (stringp nm)) (equal nm "")) t
+      (check (cat "variadic ... not allowed for " nm " in mode " mode " object")
+        (not (variadic-p (conv-children rest (nth 0 rec) nil)))))))
+
+;; Keeps checking the driver subprograms of one object dump for variadic parameters.
+(def- conv-collect ((recs (list any)) (names (map str str)) (table (list any)) (mode str)) -> bool
+  (if (null recs) t
+    (let* ((rec (car recs)) (nm (get names (nth 1 rec))))
+      (progn
+        (if (and (equal (nth 2 rec) "DW_TAG_subprogram") (stringp nm) (table-has-p table nm))
+          (conv-check-one rec (cdr recs) names mode) t)
+        (conv-collect (cdr recs) names table mode)))))
+
+;; Fails when one C driver object uses variadic parameters.
+(def- check-conv-obj ((obj str) (mode str) (table (list any))) -> bool !exec
+  (let* ((info (dwarf-text-of-obj obj))
+         (scan (dwarf-scan (s/split-lines info) nil (map) (map) (map) ""))
+         (recs (nth 0 scan)) (names (nth 1 scan)))
+    (conv-collect recs names table mode)))
+
+;; Defined symbol name of one nm line, or the empty string when it defines none.
+(def- nm-name-of-line ((line str)) -> str
+  (let ((toks (s/split-ws line)))
+    (if (fx< (len toks) 2) ""
+      (let ((ty (at toks (fx- (len toks) 2))) (nm (at toks (fx- (len toks) 1))))
+        (if (and (fx= (len ty) 1) (fx>= (byte ty 0) 65) (fx<= (byte ty 0) 90)
+                 (not (s/contains nm "@")))
+          nm
+          "")))))
+
+;; Defined symbols from one nm output text, in output order (every global type, not only T).
+(def- nm-parse-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((nm (nm-name-of-line (car lines))))
+      (if (equal nm "")
+        (nm-parse-lines (cdr lines) acc)
+        (nm-parse-lines (cdr lines) (cons nm acc))))))
+
+;; True when the name appears twice in the collected symbols.
+(def- has-dupe ((syms (list str)) (sym str)) -> bool
+  (member sym syms))
+
+;; Keeps collecting symbols until one repeats.
+(def- append-check-dupes ((syms (list str)) (rest (list str)) (obj str)) -> (list str)
+  (if (null rest) syms
+    (let ((sym (car rest)))
+      (check (cat "duplicate driver definition: " sym " in " obj) (not (has-dupe syms sym)))
+      (append-check-dupes (cons sym syms) (cdr rest) obj))))
+
+;; Sorted distinct defined symbols of one object, failing on duplicates.
+(def- nm-symbols ((obj str)) -> (list str) !exec
+  (let* ((out (exec-or-die (list "nm" "-g" "--defined-only" obj) (cat "nm failed for " obj)))
+         (syms (nm-parse-lines (s/split-lines out) nil)))
+    (s/sort-strings (append-check-dupes nil (reverse syms) obj))))
+
+;; True when a table build-group is expected in the given mode.
+(def- group-in-mode ((group sym) (mode str)) -> bool
+  (cond
+    ((eq group 'base) t)
+    ((eq group 'drv) (equal mode "drv"))
+    ((eq group 'batch1) (or (equal mode "batch1") (equal mode "batch12")))
+    ((eq group 'batch2) (or (equal mode "batch2") (equal mode "batch12")))
+    (t nil)))
+
+;; Union of two symbol lists without repeats.
+(def- union-syms ((a (list str)) (b (list str))) -> (list str)
+  (union-into a b))
+
+;; Merges one list into the accumulator without repeats.
+(def- union-into ((acc (list str)) (rest (list str))) -> (list str)
+  (if (null rest) acc
+    (union-into (if (member (car rest) acc) acc (cons (car rest) acc)) (cdr rest))))
+
+;; Intersection of batch1 and batch2 symbol sets for files in both lists.
+(def- batch12-set ((b1 (list str)) (b2 (list str))) -> (list str)
+  (intersect-into b1 b2 nil))
+
+;; Keeps the symbols present in both lists.
+(def- intersect-into ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (null a) (reverse acc)
+    (intersect-into (cdr a) b (if (member (car a) b) (cons (car a) acc) acc))))
+
+;; Checks one table row for one mode object, failing when a required symbol is absent.
+(def- check-row-in-set ((row (list any)) (mode str) (syms (list str))) -> bool
+  (progn
+    (check (cat "missing in driver object for mode " mode ": " (nth 0 row)) (member (nth 0 row) syms))
+    t))
+
+;; Checks every table row for one mode object against the required subset.
+(def- check-rows-in-set ((table (list any)) (mode str) (syms (list str))) -> bool
+  (if (null table) t
+    (progn
+      (if (group-in-mode (nth 1 (car table)) mode) (check-row-in-set (car table) mode syms) t)
+      (check-rows-in-set (cdr table) mode syms))))
+
+;; Canonical driver names for one build mode.
+(def- canonical-names ((table (list any)) (mode str)) -> (list str)
+  (canonical-names-in table mode nil))
+
+;; Keeps the names of one mode.
+(def- canonical-names-in ((table (list any)) (mode str) (acc (list str))) -> (list str)
+  (if (null table) (reverse acc)
+    (canonical-names-in (cdr table) mode
+      (if (group-in-mode (nth 1 (car table)) mode) (cons (nth 0 (car table)) acc) acc))))
+
+;; Fails on every defined symbol outside the canonical rows of one mode object.
+;; The driver objects export only driver symbols (all other globals in the driver
+;; source are static), so any extra global is a new driver function, with or
+;; without the known prefixes. Detecting its absence would miss it.
+(def- check-set-exact ((table (list any)) (mode str) (syms (list str))) -> bool
+  (check-set-exact-in (canonical-names table mode) syms mode))
+
+;; Keeps checking the defined symbols of one mode object.
+(def- check-set-exact-in ((want (list str)) (got (list str)) (mode str)) -> bool
+  (if (null got) t
+    (progn
+      (check (cat "unexpected driver symbol: " (car got) " in " mode " object") (member (car got) want))
+      (check-set-exact-in want (cdr got) mode))))
+
+;; True when one shim-object symbol belongs to the driver contract.
+(def- shim-sym-p ((sym str)) -> bool
+  (or (s/starts-with sym "h100_") (s/starts-with sym "alien_h100_")))
+
+;; Driver symbols of one shim object, ignoring Alien runtime symbols.
+(def- shim-driver-syms ((syms (list str))) -> (list str)
+  (shim-driver-syms-in syms nil))
+
+;; Keeps the driver symbols.
+(def- shim-driver-syms-in ((syms (list str)) (acc (list str))) -> (list str)
+  (if (null syms) (reverse acc)
+    (shim-driver-syms-in (cdr syms) (if (shim-sym-p (car syms)) (cons (car syms) acc) acc))))
+
+;; Checks every scoped row of one mode for symbol presence in that mode object.
+(def- check-driver-symbols ((table (list any)) (sets (map str (list str)))) -> bool
+  (progn
+    (check-rows-in-set table "drv" (get sets "drv"))
+    (check-rows-in-set table "batch1" (get sets "batch1"))
+    (check-rows-in-set table "batch2" (get sets "batch2"))
+    (check-set-exact table "drv" (get sets "drv"))
+    (check-set-exact table "batch1" (get sets "batch1"))
+    (check-set-exact table "batch2" (get sets "batch2"))
+    (if (has sets "shim-drv")
+      (progn
+        (check-rows-in-set table "drv" (get sets "shim-drv"))
+        (check-set-exact table "drv" (shim-driver-syms (get sets "shim-drv"))))
+      t)
+    t))
+
+;; Checks one table row against the driver-side type map of one mode.
+(def- check-row-types ((row (list any)) (mode str) (tm (map str any))) -> bool
+  (let ((sym (nth 0 row)) (sig (get tm (nth 0 row))))
+    (if (null sig)
+      (error (cat "driver types missing for " sym " in mode " mode " object"))
+      (progn
+        (check (cat "driver param types mismatch for " sym " in mode " mode " object: want " (format-sexp (nth 2 row)) " got " (format-sexp (nth 0 sig)))
+          (equal (nth 2 row) (nth 0 sig)))
+        (check (cat "driver return type mismatch for " sym " in mode " mode " object: want " (format-sexp (nth 3 row)) " got " (format-sexp (nth 1 sig)))
+          (equal (nth 3 row) (nth 1 sig)))
+        t))))
+
+;; Checks every scoped row of one mode for exact driver-side types.
+(def- check-types-in-mode ((table (list any)) (mode str) (tm (map str any))) -> bool
+  (if (null table) t
+    (progn
+      (if (group-in-mode (nth 1 (car table)) mode) (check-row-types (car table) mode tm) t)
+      (check-types-in-mode (cdr table) mode tm))))
+
+;; Checks driver-side types in every mode that owns a separate object.
+(def- check-driver-types ((table (list any)) (tmaps (map str (map str any)))) -> bool
+  (progn
+    (check-types-in-mode table "drv" (get tmaps "drv"))
+    (check-types-in-mode table "batch1" (get tmaps "batch1"))
+    (check-types-in-mode table "batch2" (get tmaps "batch2"))
+    (if (has tmaps "shim-drv") (check-types-in-mode table "drv" (get tmaps "shim-drv")) t)
+    t))
+
+;; Driver objects keyed by mode; the Alien shim adds a shim-drv object when present.
+(def- build-objs ((root str) (ws str)) -> (map str str) (!fs-ro !exec)
+  (let ((base (put (put (put (map) "drv" (compile-c-mode root "drv" ws))
+                    "batch1" (compile-c-mode root "batch1" ws))
+               "batch2" (compile-c-mode root "batch2" ws))))
+    (if (shim-present-p root) (put base "shim-drv" (compile-shim-obj root ws)) base)))
+
+;; Symbol sets for every mode key, with batch12 and union derived.
+(def- build-sets ((objs (map str str))) -> (map str (list str)) !exec
+  (let* ((drv-syms (nm-symbols (get objs "drv")))
+         (b1-syms (nm-symbols (get objs "batch1")))
+         (b2-syms (nm-symbols (get objs "batch2")))
+         (b12-syms (batch12-set b1-syms b2-syms))
+         (base (put (put (put (put (map) "drv" drv-syms) "batch1" b1-syms) "batch2" b2-syms) "batch12" b12-syms))
+         (all-syms (union-syms drv-syms (union-syms b1-syms (union-syms b2-syms b12-syms))))
+         (with-union (put base "union" all-syms)))
+    (if (has objs "shim-drv") (put with-union "shim-drv" (nm-symbols (get objs "shim-drv"))) with-union)))
+
+;; Merges one type map into another (names are disjoint across modes).
+(def- merge-types ((a (map str any)) (b (map str any))) -> (map str any)
+  (merge-types-in b (keys-of a) a))
+
+;; Type map keys as a list.
+(def- keys-of ((m (map str any))) -> (list str)
+  (map-keys m))
+
+;; Keeps merging the first type map into the second.
+(def- merge-types-in ((dst (map str any)) (keys (list str)) (src (map str any))) -> (map str any)
+  (if (null keys) dst
+    (merge-types-in (put dst (car keys) (get src (car keys))) (cdr keys) src)))
+
+;; Type map of the names present in both maps.
+(def- intersect-types ((a (map str any)) (b (map str any))) -> (map str any)
+  (intersect-types-in (keys-of a) b (map)))
+
+;; Keeps the shared type entries.
+(def- intersect-types-in ((keys (list str)) (b (map str any)) (acc (map str any))) -> (map str any)
+  (if (null keys) acc
+    (intersect-types-in (cdr keys) b (if (has b (car keys)) (put acc (car keys) (get b (car keys))) acc))))
+
+;; Driver-side type maps for every mode key, with batch12 and union derived.
+(def- build-tmaps ((root str) (objs (map str str)) (table (list any))) -> (map str (map str any)) (!fs-ro !exec !try)
+  (let* ((drv-t (dwarf-types-of-obj (get objs "drv") table))
+         (b1-t (dwarf-types-of-obj (get objs "batch1") table))
+         (b2-t (dwarf-types-of-obj (get objs "batch2") table))
+         (b12-t (intersect-types b1-t b2-t))
+         (base (put (put (put (put (map) "drv" drv-t) "batch1" b1-t) "batch2" b2-t) "batch12" b12-t))
+         (all-t (merge-types drv-t (merge-types b1-t b2-t)))
+         (with-union (put base "union" all-t)))
+    (if (shim-present-p root) (put with-union "shim-drv" (shim-exports root table)) with-union)))
+
+;; Fixed engine table: (engine mode (repo-relative binding files)).
+;; Hopper has batch1 and batch2 entries with the B1/B2 host files; every other engine is drv.
+(def- fixed-table () -> (list any)
+  (list
+    (list "hopper" "batch1" (list "ext/ml/hopper/h100_b1_host_launch.aln"))
+    (list "hopper" "batch2" (list "ext/ml/hopper/h100_b2_host.aln"))
+    (list "vlm" "drv" (list "ext/ml/vlm/vlm_cuda_ffi.aln"))
+    (list "serve" "drv" (list "ext/ml/serve/as_cuda_ffi.aln"))
+    (list "moe" "drv" (list "ext/ml/moe/amoe_cuda_ffi.aln"))
+    (list "train" "drv" (list "ext/ml/train/at_cuda_ffi.aln"))
+    (list "diffusion" "drv" (list "ext/ml/diffusion/ad_cuda_ffi.aln"))
+    (list "embed" "drv" (list "ext/ml/embed/ae_cuda_ffi.aln"))
+    (list "dw_gpu" "drv" (list "ext/ml/dw_gpu/dw_cuda_ffi.aln"))
+    (list "fsm" "drv" (list "ext/ml/fsm/fsm_cuda.aln"))))
+
+;; Engines in the fixed table, in table order without repeats.
+(def- fixed-engines-of ((fix (list any))) -> (list str)
+  (fixed-engines-in fix nil))
+
+;; Keeps the engines.
+(def- fixed-engines-in ((fix (list any)) (acc (list str))) -> (list str)
+  (if (null fix) (reverse acc)
+    (let ((eng (nth 0 (car fix))))
+      (fixed-engines-in (cdr fix) (if (member eng acc) acc (cons eng acc))))))
+
+;; Modes for one engine from the fixed table.
+(def- fixed-modes-of ((fix (list any)) (eng str) (acc (list str))) -> (list str)
+  (if (null fix) (reverse acc)
+    (fixed-modes-of (cdr fix) eng
+      (if (equal (nth 0 (car fix)) eng) (cons (nth 1 (car fix)) acc) acc))))
+
+;; All repo-relative binding files of the fixed table, in table order.
+(def- fixed-files-of ((fix (list any))) -> (list str)
+  (fixed-files-in fix nil))
+
+;; Keeps collecting the files.
+(def- fixed-files-in ((fix (list any)) (acc (list str))) -> (list str)
+  (if (null fix) (reverse acc)
+    (fixed-files-in (cdr fix) (append (nth 2 (car fix)) acc))))
+
+;; Mode of one repo-relative binding file from the fixed table, or a loud failure.
+(def- fixed-mode-of-file ((fix (list any)) (rel str)) -> str !fs-ro
+  (cond
+    ((null fix) (error (cat "binding file is not in the fixed table: " rel)))
+    ((member rel (nth 2 (car fix))) (nth 1 (car fix)))
+    (t (fixed-mode-of-file (cdr fix) rel))))
+
+;; Engine of one repo-relative binding file from the fixed table.
+(def- fixed-engine-of-file ((fix (list any)) (rel str)) -> str
+  (cond
+    ((null fix) "")
+    ((member rel (nth 2 (car fix))) (nth 0 (car fix)))
+    (t (fixed-engine-of-file (cdr fix) rel))))
+
+;; Fails when the fixed table itself drops an engine or repeats a file.
+(def- check-fixed-table ((fix (list any))) -> bool
+  (progn
+    (same "fixed table has the 9 engines" 9 (len (fixed-engines-of fix)))
+    (same "fixed table has 10 entries" 10 (len fix))
+    (check-fixed-files (fixed-files-of fix))
+    t))
+
+;; Keeps checking the fixed files for repeats.
+(def- check-fixed-files ((files (list str))) -> bool
+  (if (null files) t
+    (progn
+      (same "fixed table has no repeated binding file" (len files) (len (distinct-strs files nil)))
+      t)))
+
+;; Sorted distinct strings.
+(def- distinct-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc
+    (distinct-strs (cdr xs) (if (member (car xs) acc) acc (cons (car xs) acc)))))
+
+;; True when the name denotes a Makefile or .mk file.
+(def- mk-name-p ((name str)) -> bool
+  (or (equal name "Makefile") (s/ends-with name ".mk")))
+
+;; Recursively collects Makefile/.mk paths under one directory.
+(def- collect-mk-tree ((dir str) (acc (list str))) -> (list str) !fs-ro
+  (let ((names (sys-readdir dir)))
+    (if (null names) acc
+      (collect-mk-tree-rest dir names acc))))
+
+;; Keeps sweeping one directory listing into the accumulator.
+(def- collect-mk-tree-rest ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) acc
+    (let ((child (sh/path-join dir (car names))))
+      (cond
+        ((sh/dir-p child) (collect-mk-tree-rest dir (cdr names) (collect-mk-tree child acc)))
+        ((mk-name-p (car names)) (collect-mk-tree-rest dir (cdr names) (cons child acc)))
+        (t (collect-mk-tree-rest dir (cdr names) acc))))))
+
+;; Every Makefile/.mk under ext/ml in one root, sorted.
+(def- all-mk-files ((root str)) -> (list str) !fs-ro
+  (s/sort-strings (collect-mk-tree (cat root "/ext/ml") nil)))
+
+;; True when one joined Makefile line mentions the shared driver build.
+(def- mk-hit-p ((line str)) -> bool
+  (or (s/contains line "h100_cu_driver.c") (s/contains line "HOPPER_DRV") (s/contains line "ALIEN_H100_")))
+
+;; True when one line ends with a Makefile continuation backslash.
+(def- mk-cont-p ((line str)) -> bool
+  (and (fx> (len line) 0) (fx= (byte line (fx- (len line) 1)) 92)))
+
+;; Joined logical lines for one physical line list, with backslash continuations merged.
+(def- mk-logical ((lines (list str)) (cur str) (acc (list str))) -> (list str)
+  (if (null lines)
+    (if (equal cur "") (reverse acc) (reverse (cons cur acc)))
+    (let ((joined (cat cur (car lines))))
+      (if (mk-cont-p joined)
+        (mk-logical (cdr lines) (sub joined 0 (fx- (len joined) 1)) acc)
+        (mk-logical (cdr lines) "" (cons joined acc))))))
+
+;; Joined hitting entries for one set of logical lines, as relpath-qualified text.
+(def- mk-entries-of-lines ((rel str) (lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (mk-entries-of-lines rel (cdr lines)
+      (if (mk-hit-p (car lines)) (cons (cat rel ": " (car lines)) acc) acc))))
+
+;; Hitting entries for one Makefile file, with backslash-continued lines joined.
+(def- mk-entries-of-file ((root str) (path str)) -> (list str) !fs-ro
+  (let* ((rel (if (s/starts-with path (cat root "/")) (sub path (fx+ (len root) 1) (len path)) path))
+         (lines (s/split-lines (read-file path))))
+    (mk-entries-of-lines rel (mk-logical lines "" nil) nil)))
+
+;; Keeps collecting hitting entries from every Makefile file.
+(def- mk-entries-of-files ((root str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null files) (reverse acc)
+    (mk-entries-of-files root (cdr files) (append (mk-entries-of-file root (car files)) acc))))
+
+;; Sorted hitting entries for the whole ext/ml Makefile tree.
+(def- mk-entries-of-tree ((root str)) -> (list str) !fs-ro
+  (s/sort-strings (mk-entries-of-files root (all-mk-files root) nil)))
+
+;; Pinned expected Makefile lines: every Makefile/*.mk line under ext/ml containing
+;; h100_cu_driver.c, HOPPER_DRV, or ALIEN_H100_, backslash-continued lines joined, sorted.
+;; Any change to a driver build line (including a comment line) mismatches this list.
+(def- expected-mk-lines () -> (list str)
+  (list
+    "ext/ml/diffusion/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o \"$@\""
+    "ext/ml/diffusion/Makefile: # Pure-Alien GPU Engine (CUDA Driver API + PTX only; reuses shared ../hopper/h100_cu_driver.c)"
+    "ext/ml/diffusion/Makefile: $(BUILD_DIR)/ad_cu_drv.o: ../hopper/h100_cu_driver.c | $(BUILD_DIR)"
+    "ext/ml/dw_gpu/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o \"$@\""
+    "ext/ml/dw_gpu/Makefile: build/dw_cu_drv.o: ../hopper/h100_cu_driver.c Makefile"
+    "ext/ml/embed/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o $@"
+    "ext/ml/embed/Makefile: ae_cu_drv.o: ../hopper/h100_cu_driver.c"
+    "ext/ml/fsm/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o $(BUILD_ABS)/fsm_cu_drv.o"
+    "ext/ml/fsm/Makefile: $(BUILD_ABS)/libalien_fsm_cuda.so: fsm_cuda.aln fsm_cuda_exports.map ../hopper/h100_cu_driver.c $(ALIEN_LIB)/ml/cuda_attn_mods/cuda_fsm_mask.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln | $(BUILD_ABS)"
+    "ext/ml/hopper/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_BATCH1 -include alien_h100_batch1.h -c h100_cu_driver.c \t  -o $(HOST_BUILD_DIR)/h100_b1_cu_driver.o"
+    "ext/ml/hopper/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -include alien_h100_batch2.h -c h100_cu_driver.c -o $(HOST_BUILD_DIR)/h100_cu_driver.o"
+    "ext/ml/hopper/Makefile: $(B1_SO): $(B1_ALN_SRCS) h100_cu_driver.c h100_b1_exports.map alien_h100_batch1.h     ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln"
+    "ext/ml/hopper/Makefile: $(B2_SO): $(B2_ALN_SRCS) h100_cu_driver.c h100_b2_exports.map alien_h100_batch2.h     ../../../lib/common_util.aln ../../../lib/ml/cuda_ptx_util.aln ../../../lib/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln"
+    "ext/ml/moe/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c \"$(HOPPER_DRV)\" -o \"$@\""
+    "ext/ml/moe/Makefile: HOPPER_DRV      ?= ../hopper/h100_cu_driver.c"
+    "ext/ml/moe/Makefile: amoe_cu_drv.o: $(HOPPER_DRV)"
+    "ext/ml/serve/Makefile: \t@set -eu; if [ -L \"$@\" ]; then echo \"ERROR: symlinked output refused: $@\" >&2; exit 1; fi; \ttmp=$$(mktemp \"$(BUILD_DIR)/.as_cu_drv.o.XXXXXX\"); \tif $(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o \"$$tmp\"; then mv -f \"$$tmp\" \"$@\"; else rm -f \"$$tmp\"; exit 1; fi"
+    "ext/ml/serve/Makefile: # are built from ext/ml/serve/*.aln, ../rt_aln/engines/engine_serve_{plan,fsm}.als and the shared ext/ml/hopper/h100_cu_driver.c CUDA Driver API shim (libcuda only)."
+    "ext/ml/serve/Makefile: $(BUILD_DIR)/as_cu_drv.o: ../hopper/h100_cu_driver.c | $(BUILD_DIR)"
+    "ext/ml/train/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o \"$@\""
+    "ext/ml/train/Makefile: at_cu_drv.o: ../hopper/h100_cu_driver.c"
+    "ext/ml/vlm/Makefile: \t$(CC) -std=c11 -O2 -pthread -fPIC -fvisibility=hidden -Wall -Wextra -Werror \t  -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o \"$@\""
+    "ext/ml/vlm/Makefile: vlm_cu_drv.o: ../hopper/h100_cu_driver.c"))
+
+;; Fails when the Makefile driver lines differ from the pinned expected list, showing file and line.
+(def- check-drift-guard ((root str)) -> bool !fs-ro
+  (same "makefile driver lines mismatch" (expected-mk-lines) (mk-entries-of-tree root)))
+
+;; Parses one source text or fails with the file path and reader message.
+(def- forms-or-die ((text str) (path str)) -> (list any) !try
+  (let ((r (try-parse-lisp text)))
+    (if (eq (vec-ref r 0) 'ok) (vec-ref r 1)
+      (error (cat "parse failure in " path ": " (vec-ref r 1))))))
+
+;; Ordered parameter types for one extern-c or export-c tail position, or a malformed failure.
+(def- param-types-of ((params any) (path str) (sym str)) -> (list any)
+  (cond
+    ((null params) nil)
+    ((not (pairp params))
+     (error (cat "malformed params for " sym " in " path)))
+    (t (types-in params path sym nil))))
+
+;; Keeps collecting parameter types from one parameter list.
+(def- types-in ((params (list any)) (path str) (sym str) (acc (list any))) -> (list any)
+  (if (null params) (reverse acc)
+    (let ((one (car params)))
+      (if (or (not (pairp one)) (not (fx= (len one) 2)))
+        (error (cat "malformed params for " sym " in " path))
+        (types-in (cdr params) path sym (cons (nth 1 one) acc))))))
+
+;; Walks one parsed form for extern-c rows (quoted content is data, never a binding).
+(def- walk-one ((form any) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
+  (if (pairp form) (walk-pair form rel mode table acc) acc))
+
+;; Walks one list form: records extern-c rows, otherwise recurses into its parts.
+(def- walk-pair ((form (list any)) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
+  (cond
+    ((eq (car form) 'quote) acc)
+    ((eq (car form) 'extern-c) (extern-row form rel mode table acc))
+    (t (walk-one (cdr form) rel mode table (walk-one (car form) rel mode table acc)))))
+
+;; Validates and records one extern-c form (filtering happens at audit time).
+(def- extern-row ((form (list any)) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
+  (progn
+    (check (cat "malformed extern-c in " rel) (fx= (len form) 6))
+    (check (cat "malformed extern-c in " rel) (eq (nth 4 form) '->))
+    (check (cat "malformed extern-c in " rel) (stringp (nth 2 form)))
+    (let ((sym (nth 2 form)))
+      (cons (list rel mode sym (param-types-of (nth 3 form) rel sym) (nth 5 form)) acc))))
+
+;; Rows for one binding file in the fixed table.
+(def- file-rows ((root str) (rel str) (fix (list any)) (table (list any))) -> (list any) (!fs-ro !try)
+  (let ((mode (fixed-mode-of-file fix rel)))
+    (walk-forms (forms-or-die (read-file (cat root "/" rel)) rel) rel mode table nil)))
+
+;; Keeps walking top-level forms of one source file.
+(def- walk-forms ((forms (list any)) (rel str) (mode str) (table (list any)) (acc (list any))) -> (list any)
+  (if (null forms) acc (walk-forms (cdr forms) rel mode table (walk-one (car forms) rel mode table acc))))
+
+;; Rows for every file in the fixed table.
+(def- rows-for-fixed ((fix (list any)) (root str) (table (list any)) (acc (list any))) -> (list any) (!fs-ro !try)
+  (rows-for-fixed-list (fixed-files-of fix) fix root table acc))
+
+;; Keeps collecting rows for the listed files.
+(def- rows-for-fixed-list ((files (list str)) (fix (list any)) (root str) (table (list any)) (acc (list any))) -> (list any) (!fs-ro !try)
+  (if (null files) acc
+    (rows-for-fixed-list (cdr files) fix root table
+      (append (file-rows root (car files) fix table) acc))))
+
+;; True when the name denotes an Alien source file.
+(def- aln-name-p ((name str)) -> bool
+  (s/ends-with name ".aln"))
+
+;; Recursively collects .aln paths under one directory.
+(def- collect-aln-tree ((dir str) (acc (list str))) -> (list str) !fs-ro
+  (let ((names (sys-readdir dir)))
+    (if (null names) acc
+      (collect-aln-tree-rest dir names acc))))
+
+;; Keeps sweeping one directory listing into the accumulator.
+(def- collect-aln-tree-rest ((dir str) (names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) acc
+    (let ((child (sh/path-join dir (car names))))
+      (cond
+        ((sh/dir-p child) (collect-aln-tree-rest dir (cdr names) (collect-aln-tree child acc)))
+        ((aln-name-p (car names)) (collect-aln-tree-rest dir (cdr names) (cons child acc)))
+        (t (collect-aln-tree-rest dir (cdr names) acc))))))
+
+;; Every .aln under ext/ml in one root, sorted.
+(def- all-aln-files ((root str)) -> (list str) !fs-ro
+  (s/sort-strings (collect-aln-tree (cat root "/ext/ml") nil)))
+
+;; True when the extern-c name starts with h100_.
+(def- h100-binding-p ((sym str)) -> bool
+  (s/starts-with sym "h100_"))
+
+;; True for the sanity trampolines defined by the Hopper sanity C trampolines, not the driver.
+(def- sanity-tramp-p ((sym str)) -> bool
+  (or (s/starts-with sym "h100_b1_san_") (s/starts-with sym "h100_san_")))
+
+;; Rows for one .aln file scanned for binding coverage, with the same extern-c parser.
+(def- scan-file-rows ((root str) (rel str)) -> (list any) (!fs-ro !try)
+  (walk-forms (forms-or-die (read-file (cat root "/" rel)) rel) rel "" nil nil))
+
+;; Fails when one binding row names h100_ outside the fixed table.
+(def- check-aln-row ((row (list any)) (rel str) (fix (list any))) -> bool
+  (let ((sym (nth 2 row)))
+    (if (and (h100-binding-p sym) (not (sanity-tramp-p sym)) (not (member rel (fixed-files-of fix))))
+      (error (cat "h100 binding " sym " in " rel ": add it to fixed-table"))
+      t)))
+
+;; Keeps checking the binding rows of one scanned file.
+(def- check-aln-rows ((rows (list any)) (rel str) (fix (list any))) -> bool
+  (if (null rows) t
+    (progn
+      (check-aln-row (car rows) rel fix)
+      (check-aln-rows (cdr rows) rel fix))))
+
+;; Fails when one .aln file binds h100_ outside the fixed table.
+(def- check-aln-file ((root str) (path str) (fix (list any))) -> bool (!fs-ro !try)
+  (let ((rel (if (s/starts-with path (cat root "/")) (sub path (fx+ (len root) 1) (len path)) path)))
+    (check-aln-rows (scan-file-rows root rel) rel fix)))
+
+;; Keeps checking every .aln file of the tree.
+(def- check-aln-files ((root str) (fix (list any)) (files (list str))) -> bool (!fs-ro !try)
+  (if (null files) t
+    (progn
+      (check-aln-file root (car files) fix)
+      (check-aln-files root fix (cdr files)))))
+
+;; Fails when any .aln under ext/ml binds h100_ outside the fixed table.
+(def- check-binding-files ((root str) (fix (list any))) -> bool (!fs-ro !try)
+  (check-aln-files root fix (all-aln-files root)))
+
+;; True when an unknown name could still be a driver function. Host-implemented
+;; alien_h100 helpers and h100 sanity trampolines outside the 20 driver rows
+;; stay skipped: only h100_c names (which catches misspellings like h100_cv_)
+;; and names defined in a driver object are driver-like.
+(def- driver-like-p ((sym str) (sets (map str (list str)))) -> bool
+  (or (s/starts-with sym "h100_c")
+      (member sym (get sets "union"))
+      (and (has sets "shim-drv") (member sym (get sets "shim-drv")))))
+
+;; Audits one row against the table and its fixed mode object.
+(def- audit-one ((row (list any)) (table (list any)) (sets (map str (list str)))) -> bool
+  (let* ((rel (nth 0 row)) (mode (nth 1 row)) (sym (nth 2 row))
+         (types (nth 3 row)) (ret (nth 4 row)) (spec (table-row table sym)))
+    (if (null spec)
+      (progn
+        (check (cat "unknown driver symbol: " sym " in " rel) (not (driver-like-p sym sets)))
+        t)
+      (let ((syms (get sets mode)))
+        (check (cat "param types mismatch for " sym " in " rel ": want " (format-sexp (nth 2 spec)) " got " (format-sexp types))
+          (equal types (nth 2 spec)))
+        (check (cat "return type mismatch for " sym " in " rel ": want " (format-sexp (nth 3 spec)) " got " (format-sexp ret))
+          (equal ret (nth 3 spec)))
+        (check (cat "missing in driver object for mode " mode ": " sym " in " rel)
+          (member sym syms))
+        t))))
+
+;; Audits every extern row against the table and its fixed mode object.
+(def- audit-rows ((rows (list any)) (table (list any)) (sets (map str (list str)))) -> i64
+  (if (null rows) 0
+    (let ((row (car rows)))
+      (audit-one row table sets)
+      (audit-rows (cdr rows) table sets))))
+
+;; Shim rows of the canonical table (every base and drv function the shim must export).
+(def- shim-rows ((table (list any))) -> (list any)
+  (shim-rows-in table nil))
+
+;; Keeps the base and drv rows of the table.
+(def- shim-rows-in ((table (list any)) (acc (list any))) -> (list any)
+  (if (null table) (reverse acc)
+    (shim-rows-in (cdr table)
+      (if (or (eq (nth 1 (car table)) 'base) (eq (nth 1 (car table)) 'drv)) (cons (car table) acc) acc))))
+
+;; True when a table row is one of the shim rows.
+(def- shim-row-p ((row (list any))) -> bool
+  (or (eq (nth 1 row) 'base) (eq (nth 1 row) 'drv)))
+
+;; Rows for driver export-c forms found anywhere inside one parsed form.
+(def- walk-one-exp ((form any) (path str) (table (list any)) (acc (map str any))) -> (map str any)
+  (if (pairp form) (walk-pair-exp form path table acc) acc))
+
+;; Walks one list form: records shim export-c rows, otherwise recurses into its parts (quotes ignored).
+(def- walk-pair-exp ((form (list any)) (path str) (table (list any)) (acc (map str any))) -> (map str any)
+  (cond
+    ((eq (car form) 'quote) acc)
+    ((eq (car form) 'export-c) (export-row form path table acc))
+    (t (walk-one-exp (cdr form) path table (walk-one-exp (car form) path table acc)))))
+
+;; Validates one shim export-c form against the canonical table and records it.
+(def- export-row ((form (list any)) (path str) (table (list any)) (acc (map str any))) -> (map str any)
+  (progn
+    (check (cat "malformed export-c in " path) (fx= (len form) 6))
+    (check (cat "malformed export-c in " path) (eq (nth 4 form) '->))
+    (check (cat "malformed export-c in " path) (stringp (nth 1 form)))
+    (let* ((sym (nth 1 form)) (spec (table-row table sym)))
+      (check (cat "unknown shim export: " sym " in " path) (and (not (null spec)) (shim-row-p spec)))
+      (let ((types (param-types-of (nth 3 form) path sym)) (ret (nth 5 form)))
+        (check (cat "shim export-c param types mismatch for " sym " in " path ": want " (format-sexp (nth 2 spec)) " got " (format-sexp types))
+          (equal types (nth 2 spec)))
+        (check (cat "shim export-c return type mismatch for " sym " in " path ": want " (format-sexp (nth 3 spec)) " got " (format-sexp ret))
+          (equal ret (nth 3 spec)))
+        (put acc sym (list types ret))))))
+
+;; Keeps walking top-level forms of the shim source.
+(def- walk-forms-exp ((forms (list any)) (path str) (table (list any)) (acc (map str any))) -> (map str any)
+  (if (null forms) acc (walk-forms-exp (cdr forms) path table (walk-one-exp (car forms) path table acc))))
+
+;; Fails when the shim exports nothing like a table row or skips a required export.
+(def- check-shim-complete ((rows (list any)) (exports (map str any))) -> bool
+  (if (null rows) t
+    (progn
+      (check (cat "missing shim export-c for " (nth 0 (car rows))) (has exports (nth 0 (car rows))))
+      (check-shim-complete (cdr rows) exports))))
+
+;; Shim export-c signatures of one root as name to (params return), checked against the table.
+(def- shim-exports ((root str) (table (list any))) -> (map str any) (!fs-ro !try)
+  (let ((exports (walk-forms-exp (forms-or-die (read-file (cat root "/" (shim-rel))) (shim-rel)) (shim-rel) table (map))))
+    (check-shim-complete (shim-rows table) exports)
+    exports))
+
+;; Full live audit over one root, returning engines, extern rows, sets, type maps, and shim flag.
+(def- live-audit ((root str) (ws str)) -> (list any) (!fs-ro !exec !try)
+  (let* ((table (canonical-table)) (fix (fixed-table)))
+    (progn
+      (check-fixed-table fix)
+      (check-drift-guard root)
+      (check-binding-files root fix)
+      (check-table table)
+      (let* ((objs (build-objs root ws))
+             (sets (build-sets objs))
+             (tmaps (build-tmaps root objs table))
+             (rows (rows-for-fixed fix root table nil)))
+        (progn
+          (check-driver-symbols table sets)
+          (check-driver-types table tmaps)
+          (check-conv-obj (get objs "drv") "drv" table)
+          (check-conv-obj (get objs "batch1") "batch1" table)
+          (check-conv-obj (get objs "batch2") "batch2" table)
+          (audit-rows rows table sets)
+          (list (fixed-engines-of fix) rows sets tmaps (shim-present-p root)))))))
+
+;; Refusal text of the audit, or the empty string when it passed.
+(def- audit-refusal ((dir str) (ws str)) -> str (!fs-ro !exec !io !try)
+  (let ((r (xa-try (lambda () -> any (live-audit dir ws)))))
+    (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+
+;; Creates parent dirs for a scratch file path.
+(def- ensure-parent ((path str)) -> bool !fs
+  (sh/mkdir-p (sh/dirname path)))
+
+;; Writes scratch text at path, after parents.
+(def- scratch-write ((path str) (text str)) -> bool (!fs !fs-ro)
+  (ensure-parent path)
+  (write-file path text)
+  t)
+
+;; Copies one live file into the scratch tree.
+(def- scratch-copy ((live-root str) (rel str) (dir str)) -> bool (!fs !fs-ro)
+  (scratch-write (cat dir "/" rel) (read-file (cat live-root "/" rel))))
+
+;; Keeps copying every Makefile file from the live tree into a scratch tree.
+(def- scratch-mk-list ((files (list str)) (root str) (dir str)) -> bool (!fs !fs-ro)
+  (if (null files) t
+    (progn
+      (scratch-copy root (sub (car files) (fx+ (len root) 1) (len (car files))) dir)
+      (scratch-mk-list (cdr files) root dir))))
+
+;; Copies every Makefile/*.mk from the live tree into a scratch tree for the pinned guard.
+(def- scratch-makefiles ((root str) (dir str)) -> bool (!fs !fs-ro)
+  (scratch-mk-list (all-mk-files root) root dir))
+
+;; Copies the active driver sources and their headers from the live tree into a scratch root.
+(def- scratch-driver ((root str) (dir str)) -> bool (!fs !fs-ro)
+  (progn
+    (scratch-copy root "ext/ml/hopper/alien_h100_batch1.h" dir)
+    (scratch-copy root "ext/ml/hopper/alien_h100_batch2.h" dir)
+    (scratch-copy root (c-driver-rel) dir)
+    (scratch-makefiles root dir)
+    (if (shim-present-p root) (scratch-copy root (shim-rel) dir) t)))
+
+;; Copies the C driver into a scratch tree with one textual fault injected.
+(def- scratch-driver-mutated ((root str) (dir str) (old str) (new str)) -> bool (!fs !fs-ro)
+  (progn
+    (scratch-copy root "ext/ml/hopper/alien_h100_batch1.h" dir)
+    (scratch-copy root "ext/ml/hopper/alien_h100_batch2.h" dir)
+    (scratch-makefiles root dir)
+    (let ((src (read-file (cat root "/" (c-driver-rel)))))
+      (check "fault injection target found" (s/contains src old))
+      (scratch-write (cat dir "/" (c-driver-rel)) (s/replace-all src old new)))
+    t))
+
+;; Copies the C driver into a scratch tree with extra text appended.
+(def- scratch-driver-appended ((root str) (dir str) (extra str)) -> bool (!fs !fs-ro)
+  (progn
+    (scratch-copy root "ext/ml/hopper/alien_h100_batch1.h" dir)
+    (scratch-copy root "ext/ml/hopper/alien_h100_batch2.h" dir)
+    (scratch-makefiles root dir)
+    (scratch-write (cat dir "/" (c-driver-rel))
+      (cat (read-file (cat root "/" (c-driver-rel))) extra))
+    t))
+
+;; Copies every fixed-table binding file from the live tree into a scratch tree.
+(def- scratch-fixed-files ((root str) (dir str)) -> bool (!fs !fs-ro)
+  (scratch-fixed-list (fixed-files-of (fixed-table)) root dir))
+
+;; Keeps copying the fixed files.
+(def- scratch-fixed-list ((files (list str)) (root str) (dir str)) -> bool (!fs !fs-ro)
+  (if (null files) t
+    (progn
+      (scratch-copy root (car files) dir)
+      (scratch-fixed-list (cdr files) root dir))))
+
+;; Writes one fixed-table binding file in a scratch tree.
+(def- put-rel-binding ((dir str) (rel str) (text str)) -> bool (!fs !fs-ro)
+  (scratch-write (cat dir "/" rel) text))
+
+;; One valid pin binding text.
+(def- valid-pin () -> str
+  "(module f (extern-c a \"h100_cu_pin_mod\" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i64))\n")
+
+;; One valid launch binding text.
+(def- valid-launch () -> str
+  "(module f (extern-c a \"h100_cu_launch\" ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (st c-ptr) (pp c-ptr)) -> i32))\n")
+
+;; One valid registry binding text.
+(def- valid-reg () -> str
+  "(module f (extern-c a \"h100_cu_reg_mu\" () -> c-ptr))\n")
+
+;; Valid pin binding with the declaration split across lines.
+(def- multiline-pin () -> str
+  "(module f (extern-c a \"h100_cu_pin_mod\"\n ((mod-id i32) (ptx c-str)\n (st c-ptr)) -> i64))\n")
+
+;; Valid pin binding with an invalid declaration commented out.
+(def- commented-pin () -> str
+  "(module f (extern-c a \"h100_cu_pin_mod\" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i64)\n ;; (extern-c b \"h100_cu_pin_mod\" ((x i32)) -> i32)\n)\n")
+
+;; Valid batch1 flash decode binding text.
+(def- valid-flash () -> str
+  "(module f (extern-c a \"alien_h100_flash_decode\" ((q c-ptr) (k c-ptr) (v c-ptr) (bt c-ptr) (o c-ptr) (po c-ptr) (pl c-ptr) (b i32) (hq i32) (hkv i32) (tkv i32) (s i32) (ps i32) (mp i32) (np i32) (sc f32) (f16 i32) (pg i32) (st c-ptr)) -> i32))\n")
+
+;; Valid batch2 embed binding text.
+(def- valid-embed () -> str
+  "(module f (extern-c a \"alien_h100_embed_varlen_fa_bf16\" ((q c-ptr) (k c-ptr) (v c-ptr) (cu c-ptr) (o c-ptr) (b i32) (hq i32) (hkv i32) (d i32) (tt i32) (msl i32) (qs i64) (ks i64) (vs i64) (sc f32) (c i32) (st c-ptr)) -> i32))\n")
+
+;; Valid graph binding text.
+(def- valid-graph () -> str
+  "(module f (extern-c a \"h100_cu_graph_launch_pair\" ((c0 c-ptr) (g0 c-ptr) (s0 c-ptr) (c1 c-ptr) (g1 c-ptr) (s1 c-ptr)) -> i32))\n")
+
+;; Alien def parameter type for one FFI type in a generated shim.
+(def- def-param-of ((t any)) -> any
+  (cond ((eq t 'c-str) 'str) ((eq t 'f32) 'f64) (t 'int)))
+
+;; Parameter declaration segment for one generated shim row.
+(def- shim-params ((types (list any))) -> str
+  (shim-params-in types 1 ""))
+
+;; Keeps building the parameter segment.
+(def- shim-params-in ((types (list any)) (n i64) (acc str)) -> str
+  (if (null types) acc
+    (shim-params-in (cdr types) (fx+ n 1)
+      (cat acc " (p" (str n) " " (format-sexp (def-param-of (car types))) ")"))))
+
+;; FFI parameter segment for one generated shim row.
+(def- shim-fparams ((types (list any))) -> str
+  (shim-fparams-in types 1 ""))
+
+;; Keeps building the FFI parameter segment.
+(def- shim-fparams-in ((types (list any)) (n i64) (acc str)) -> str
+  (if (null types) acc
+    (shim-fparams-in (cdr types) (fx+ n 1)
+      (cat acc " (p" (str n) " " (format-sexp (car types)) ")"))))
+
+;; One valid shim def plus export for a row, with one optional wrong return.
+(def- shim-pair ((row (list any)) (ctx any)) -> str
+  (let* ((idx (nth 0 ctx)) (wrong-sym (nth 1 ctx)) (wrong-ret (nth 2 ctx)) (drop-syms (nth 3 ctx))
+         (sym (nth 0 row)) (an (cat "shim-" (str idx)))
+         (ret (if (equal sym wrong-sym) wrong-ret (nth 3 row))))
+    (if (member sym drop-syms) ""
+      (cat "(def " an " (" (shim-params (nth 2 row)) ") -> int (!ffi) 0)\n"
+           "(export-c \"" sym "\" " an " (" (shim-fparams (nth 2 row)) ") -> " (format-sexp ret) ")\n"))))
+
+;; Keeps emitting shim pairs for the shim rows.
+(def- shim-pairs ((rows (list any)) (idx i64) (ctx any) (acc str)) -> str
+  (if (null rows) acc
+    (shim-pairs (cdr rows) (fx+ idx 1) ctx (cat acc (shim-pair (car rows) (list idx (nth 1 ctx) (nth 2 ctx) (nth 3 ctx)))))))
+
+;; Scratch shim text: the 15 shim rows, minus dropped names, one with a wrong return.
+(def- shim-text ((drop (list str)) (wrong-sym str) (wrong-ret any)) -> str
+  (shim-pairs (shim-rows (canonical-table)) 0 (list 0 wrong-sym wrong-ret drop) ""))
+
+;; Writes a scratch shim at the shim path of one tree.
+(def- put-shim ((dir str) (text str)) -> bool (!fs !fs-ro)
+  (scratch-write (cat dir "/" (shim-rel)) text))
+
+;; Unknown driver symbol scratch case must mention the bad name.
+(def- missing-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" "(module f (extern-c a \"h100_cu_nonexistent\" ((x i32)) -> i32))\n")
+    (same "missing symbol reports unknown driver symbol" t
+      (s/contains (audit-refusal dir ws) "unknown driver symbol: h100_cu_nonexistent"))
+    t))
+
+;; Wrong return type on pin_mod must name return type mismatch.
+(def- return-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" "(module f (extern-c a \"h100_cu_pin_mod\" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i32))\n")
+    (same "return mismatch reports return type mismatch" t
+      (s/contains (audit-refusal dir ws) "return type mismatch for h100_cu_pin_mod"))
+    t))
+
+;; Swapped stream and token types on free_async must name param types mismatch.
+(def- swapped-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" "(module f (extern-c a \"h100_cu_free_async\" ((d u64) (tok i64) (st c-ptr)) -> i32))\n")
+    (same "swapped params report param types mismatch" t
+      (s/contains (audit-refusal dir ws) "param types mismatch for h100_cu_free_async"))
+    t))
+
+;; Widened launch size type must name param types mismatch.
+(def- launch-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln"
+      "(module f (extern-c a \"h100_cu_launch\" ((tok i64) (fn c-str) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm i64) (st c-ptr) (pp c-ptr)) -> i32))\n")
+    (same "launch size reports param types mismatch" t
+      (s/contains (audit-refusal dir ws) "param types mismatch for h100_cu_launch"))
+    t))
+
+;; A drv-only symbol bound from batch1 must name the missing object symbol.
+(def- mode-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/hopper/h100_b1_host_launch.aln" (valid-graph))
+    (same "mode miss reports missing in driver object" t
+      (s/contains (audit-refusal dir ws) "missing in driver object"))
+    t))
+
+;; Disagreeing declarations of one symbol must name param types mismatch.
+(def- disagree-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln"
+      "(module f (extern-c a \"h100_cu_pin_mod\" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i64) (extern-c b \"h100_cu_pin_mod\" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i32))\n")
+    (same "disagreement reports mismatch" t
+      (s/contains (audit-refusal dir ws) "mismatch for h100_cu_pin_mod"))
+    t))
+
+;; Multiline and commented cases must pass with the one live row counted.
+(def- valid-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (cat (multiline-pin) (commented-pin)))
+    (same "multiline and commented still pass" "" (audit-refusal dir ws))
+    t))
+
+;; An extra valid declaration must pass and raise the counted total.
+(def- extra-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (cat (valid-pin) (valid-reg)))
+    (same "extra valid declaration passes" "" (audit-refusal dir ws))
+    t))
+
+;; A batch2 file must not call a batch1-only symbol; a batch1 file passes first.
+(def- hop-mode-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/hopper/h100_b1_host_launch.aln" (valid-flash))
+    (same "batch1 file passes on the batch1 object" "" (audit-refusal dir ws))
+    (put-rel-binding dir "ext/ml/hopper/h100_b2_host.aln" (valid-flash))
+    (let ((ref (audit-refusal dir ws)))
+      (check "batch2 file calling batch1-only symbol fails" (s/contains ref "missing in driver object"))
+      (check "batch2 fault names the batch1 symbol" (s/contains ref "alien_h100_flash_decode")))
+    t))
+
+;; A C driver returning i32 from pin_mod must fail the driver-side type check.
+(def- c-pin-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-mutated root dir "int64_t h100_cu_pin_mod(" "int32_t h100_cu_pin_mod(")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (let ((ref (audit-refusal dir ws)))
+      (check "driver return mismatch names the symbol" (s/contains ref "driver return type mismatch for h100_cu_pin_mod"))
+      (check "driver return mismatch names the mode" (s/contains ref "in mode drv object")))
+    t))
+
+;; A C driver with swapped free_async arguments must fail the driver-side type check.
+(def- c-swap-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-mutated root dir "h100_cu_free_async(uint64_t d, void *st, int64_t tok)" "h100_cu_free_async(uint64_t d, int64_t tok, void *st)")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" "(module f (extern-c a \"h100_cu_free_async\" ((d u64) (st c-ptr) (tok i64)) -> i32))\n")
+    (same "swapped driver args report driver param types mismatch" t
+      (s/contains (audit-refusal dir ws) "driver param types mismatch for h100_cu_free_async"))
+    t))
+
+;; A shim with one wrong export-c return must fail the shim-side type check.
+(def- shim-wrong-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-shim dir (shim-text nil "h100_cu_pin_mod" 'i32))
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (let ((ref (audit-refusal dir ws)))
+      (check "wrong shim export reports shim export-c return type mismatch" (s/contains ref "shim export-c return type mismatch"))
+      (check "wrong shim export names the symbol" (s/contains ref "h100_cu_pin_mod")))
+    t))
+
+;; A shim missing one export must fail with the missing symbol named.
+(def- shim-missing-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-shim dir (shim-text (list "h100_cu_reg_buf") "" nil))
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (let ((ref (audit-refusal dir ws)))
+      (check "missing shim export names the symbol" (s/contains ref "h100_cu_reg_buf"))
+      (check "missing shim export reports a missing export" (s/contains ref "missing shim export-c")))
+    t))
+
+;; A new h100_cu symbol in the C driver must fail exact set equality.
+(def- brand-h100-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-appended root dir "\nH100_HIDDEN int32_t h100_cu_brand_new(void) { return 0; }\n")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "new h100_cu symbol reports unexpected driver symbol" t
+      (s/contains (audit-refusal dir ws) "unexpected driver symbol: h100_cu_brand_new"))
+    t))
+
+;; A new alien_h100 symbol in the C driver must fail exact set equality.
+(def- brand-alien-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-appended root dir "\nH100_EXPORT int alien_h100_brand_new(void) { return 0; }\n")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "new alien_h100 symbol reports unexpected driver symbol" t
+      (s/contains (audit-refusal dir ws) "unexpected driver symbol: alien_h100_brand_new"))
+    t))
+
+;; A complete valid shim plus the C driver must pass.
+(def- shim-valid-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-shim dir (shim-text nil "" nil))
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "valid shim plus C driver passes" "" (audit-refusal dir ws))
+    t))
+
+;; A mutated C graph launch signature must fail even with a valid shim.
+(def- shim-both-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-shim dir (shim-text nil "" nil))
+    (scratch-write (cat dir "/" (c-driver-rel))
+      (s/replace-all (read-file (cat root "/" (c-driver-rel)))
+        "H100_HIDDEN int32_t h100_cu_graph_launch_pair("
+        "H100_HIDDEN int64_t h100_cu_graph_launch_pair("))
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (let ((ref (audit-refusal dir ws)))
+      (check "mutated C driver fails with the shim present" (s/contains ref "driver return type mismatch for h100_cu_graph_launch_pair"))
+      (check "mutated C driver names the mode" (s/contains ref "in mode drv object")))
+    t))
+
+;; A quoted shim export must not satisfy the real export.
+(def- m5-quoted-shim-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-shim dir (cat (shim-text (list "h100_cu_reg_buf") "" nil)
+                       "'(export-c \"h100_cu_reg_buf\" shim-99 () -> c-ptr)\n"))
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (let ((ref (audit-refusal dir ws)))
+      (check "quoted shim export still fails missing" (s/contains ref "h100_cu_reg_buf"))
+      (check "quoted shim export reports missing" (s/contains ref "missing shim export-c")))
+    t))
+
+;; A real weak symbol in the C driver must fail exact equality.
+(def- l1-weak-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-appended root dir "\n__attribute__((weak)) int32_t h100_cu_weak_new(void) { return 0; }\n")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "weak h100 symbol reports unexpected" t
+      (s/contains (audit-refusal dir ws) "unexpected driver symbol: h100_cu_weak_new"))
+    t))
+
+;; A data global without a prefix must fail exact equality.
+(def- l1-data-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-appended root dir "\nH100_EXPORT int my_data_new = 0;\n")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "data symbol reports unexpected" t
+      (s/contains (audit-refusal dir ws) "unexpected driver symbol: my_data_new"))
+    t))
+
+;; A new function without a known prefix must fail.
+(def- l2-noprefix-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-appended root dir "\nH100_EXPORT int32_t my_new_driver_fn(void) { return 0; }\n")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "prefix-less new symbol reports unexpected" t
+      (s/contains (audit-refusal dir ws) "unexpected driver symbol: my_new_driver_fn"))
+    t))
+
+;; A binding to a prefix-less driver symbol must fail.
+(def- l2-noprefix-bind-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-appended root dir "\nH100_EXPORT int32_t my_new_driver_fn(void) { return 0; }\n")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" "(module f (extern-c a \"my_new_driver_fn\" () -> i32))\n")
+    (same "prefix-less binding reports the new symbol" t
+      (s/contains (audit-refusal dir ws) "my_new_driver_fn"))
+    t))
+
+;; A misspelled driver name must fail.
+(def- l5-misspell-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" "(module f (extern-c a \"h100_cv_reg_mu\" () -> c-ptr))\n")
+    (same "misspelled name reports unknown driver" t
+      (s/contains (audit-refusal dir ws) "unknown driver symbol: h100_cv_reg_mu"))
+    t))
+
+;; A quoted extern-c must not count as a binding.
+(def- l6-quote-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln"
+      (cat "(module f (extern-c a \"h100_cu_pin_mod\" ((mod-id i32) (ptx c-str) (st c-ptr)) -> i64)\n"
+           "'(extern-c b \"h100_cu_pin_mod\" ((x i32)) -> i32))\n"))
+    (same "quoted extern-c is ignored" "" (audit-refusal dir ws))
+    t))
+
+;; A batch1 symbol bound from a drv engine must name the missing object symbol.
+(def- moe-flash-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/moe/amoe_cuda_ffi.aln" (valid-flash))
+    (let ((ref (audit-refusal dir ws)))
+      (check "moe flash decode fails on the drv object" (s/contains ref "missing in driver object"))
+      (check "moe fault names the batch1 symbol" (s/contains ref "alien_h100_flash_decode")))
+    t))
+
+;; A valid batch2 embed binding in a batch2 file passes.
+(def- embed-mode-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/hopper/h100_b2_host.aln" (valid-embed))
+    (same "batch2 embed passes on the batch2 object" "" (audit-refusal dir ws))
+    t))
+
+;; An unlisted Makefile driver line must fail loudly with the file and line.
+(def- drift-unlisted-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/badnew/Makefile")
+      "CC ?= cc\nall: drv.o\ndrv.o: ../hopper/h100_cu_driver.c\n\t$(CC) -DALIEN_H100_DRV_ONLY -c ../hopper/h100_cu_driver.c -o \"$@\"\n")
+    (let ((ref (audit-refusal dir ws)))
+      (check "unlisted engine fails" (s/contains ref "makefile driver lines mismatch"))
+      (check "unlisted names the file" (s/contains ref "badnew")))
+    t))
+
+;; A Makefile driver line with a wrong mode must fail loudly.
+(def- drift-mode-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/vlm/Makefile")
+      (s/replace-all (read-file (cat root "/ext/ml/vlm/Makefile"))
+        "-DALIEN_H100_DRV_ONLY" "-DALIEN_H100_BATCH1"))
+    (let ((ref (audit-refusal dir ws)))
+      (check "wrong mode fails" (s/contains ref "makefile driver lines mismatch"))
+      (check "wrong mode names the file" (s/contains ref "ext/ml/vlm/Makefile")))
+    t))
+
+;; A harmless Makefile comment without driver text must still pass the pinned guard.
+(def- drift-comment-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/vlm/Makefile")
+      (cat (read-file (cat root "/ext/ml/vlm/Makefile")) "# plain comment\n"))
+    (same "harmless comment still passes" "" (audit-refusal dir ws))
+    t))
+
+;; A Makefile comment mentioning the driver must fail: comments are pinned too.
+(def- drift-comment-driver-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/vlm/Makefile")
+      (cat (read-file (cat root "/ext/ml/vlm/Makefile")) "# builds ../hopper/h100_cu_driver.c\n"))
+    (let ((ref (audit-refusal dir ws)))
+      (check "driver comment fails" (s/contains ref "makefile driver lines mismatch"))
+      (check "driver comment names the file" (s/contains ref "ext/ml/vlm/Makefile")))
+    t))
+
+;; Changing the moe HOPPER_DRV build line must fail the pinned guard.
+(def- drift-moe-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/moe/Makefile")
+      (s/replace-all (read-file (cat root "/ext/ml/moe/Makefile"))
+        "amoe_cu_drv.o: $(HOPPER_DRV)" "amoe_cu_drv.o: $(HOPPER_DRVXX)"))
+    (let ((ref (audit-refusal dir ws)))
+      (check "moe HOPPER_DRV change fails" (s/contains ref "makefile driver lines mismatch"))
+      (check "moe change names the file" (s/contains ref "ext/ml/moe/Makefile")))
+    t))
+
+;; Mistyping a driver define in serve must fail the pinned guard.
+(def- drift-serve-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/serve/Makefile")
+      (s/replace-all (read-file (cat root "/ext/ml/serve/Makefile"))
+        "-DALIEN_H100_DRV_ONLY" "-DALIEN_H100_DRV_ONYL"))
+    (let ((ref (audit-refusal dir ws)))
+      (check "serve define typo fails" (s/contains ref "makefile driver lines mismatch"))
+      (check "serve typo names the file" (s/contains ref "ext/ml/serve/Makefile")))
+    t))
+
+;; Removing the driver define from vlm must fail the pinned guard.
+(def- drift-vlm-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/vlm/Makefile")
+      (s/replace-all (read-file (cat root "/ext/ml/vlm/Makefile"))
+        "-DALIEN_H100_DRV_ONLY " ""))
+    (let ((ref (audit-refusal dir ws)))
+      (check "vlm define removal fails" (s/contains ref "makefile driver lines mismatch"))
+      (check "vlm removal names the file" (s/contains ref "ext/ml/vlm/Makefile")))
+    t))
+
+;; A backslash-continued Makefile driver line must be compared joined, not split.
+(def- drift-continued-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (scratch-write (cat dir "/ext/ml/vlm/Makefile")
+      (cat (read-file (cat root "/ext/ml/vlm/Makefile")) "new_o: ../hopper/h100_cu_driver.c \\n second_part\n"))
+    (let ((ref (audit-refusal dir ws)))
+      (check "continued driver line fails joined" (s/contains ref "makefile driver lines mismatch"))
+      (check "continued line names the joined text" (s/contains ref "second_part")))
+    t))
+
+;; A variadic C driver function must fail the DWARF variadic check.
+(def- variadic-c-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver-mutated root dir "int64_t h100_cu_pin_mod(int32_t m, const char *p, void *st)" "int64_t h100_cu_pin_mod(int32_t m, const char *p, void *st, ...)")
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (same "variadic C driver reports variadic" t
+      (s/contains (audit-refusal dir ws) "variadic"))
+    t))
+
+;; An h100 binding outside the fixed table in serve host engine must fail loudly.
+(def- bind-serve-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/serve/as_host_engine.aln" (valid-launch))
+    (let ((ref (audit-refusal dir ws)))
+      (check "non-table serve binding fails" (s/contains ref "add it to fixed-table"))
+      (check "non-table serve binding names the file" (s/contains ref "as_host_engine.aln")))
+    t))
+
+;; An extra h100 binding in the hopper batch1 host must fail loudly.
+(def- bind-hopper-case ((root str) (ws str) (dir str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (scratch-driver root dir)
+    (scratch-fixed-files root dir)
+    (put-rel-binding dir "ext/ml/vlm/vlm_cuda_ffi.aln" (valid-pin))
+    (put-rel-binding dir "ext/ml/hopper/h100_b1_host.aln" (valid-launch))
+    (let ((ref (audit-refusal dir ws)))
+      (check "non-table hopper binding fails" (s/contains ref "add it to fixed-table"))
+      (check "non-table hopper binding names the file" (s/contains ref "h100_b1_host.aln")))
+    t))
+
+;; Runs every scratch case, each in its own temp tree and workspace.
+(def- scratch-cases ((root str)) -> bool (!fs !fs-ro !exec !io !try)
+  (progn
+    (check "scratch missing" (sh/with-temp-dir "p3_missing" (lambda ((dir str)) -> bool (missing-case root dir dir))))
+    (check "scratch return" (sh/with-temp-dir "p3_return" (lambda ((dir str)) -> bool (return-case root dir dir))))
+    (check "scratch swapped" (sh/with-temp-dir "p3_swapped" (lambda ((dir str)) -> bool (swapped-case root dir dir))))
+    (check "scratch launch" (sh/with-temp-dir "p3_launch" (lambda ((dir str)) -> bool (launch-case root dir dir))))
+    (check "scratch mode" (sh/with-temp-dir "p3_mode" (lambda ((dir str)) -> bool (mode-case root dir dir))))
+    (check "scratch disagree" (sh/with-temp-dir "p3_disagree" (lambda ((dir str)) -> bool (disagree-case root dir dir))))
+    (check "scratch valid" (sh/with-temp-dir "p3_valid" (lambda ((dir str)) -> bool (valid-case root dir dir))))
+    (check "scratch extra" (sh/with-temp-dir "p3_extra" (lambda ((dir str)) -> bool (extra-case root dir dir))))
+    (check "scratch hop mode" (sh/with-temp-dir "p3_hopmode" (lambda ((dir str)) -> bool (hop-mode-case root dir dir))))
+    (check "scratch c pin" (sh/with-temp-dir "p3_cpin" (lambda ((dir str)) -> bool (c-pin-case root dir dir))))
+    (check "scratch c swap" (sh/with-temp-dir "p3_cswap" (lambda ((dir str)) -> bool (c-swap-case root dir dir))))
+    (check "scratch shim wrong" (sh/with-temp-dir "p3_shimwrong" (lambda ((dir str)) -> bool (shim-wrong-case root dir dir))))
+    (check "scratch shim missing" (sh/with-temp-dir "p3_shimmissing" (lambda ((dir str)) -> bool (shim-missing-case root dir dir))))
+    (check "scratch moe flash" (sh/with-temp-dir "p3_moeflash" (lambda ((dir str)) -> bool (moe-flash-case root dir dir))))
+    (check "scratch embed mode" (sh/with-temp-dir "p3_embedmode" (lambda ((dir str)) -> bool (embed-mode-case root dir dir))))
+    (check "scratch brand h100" (sh/with-temp-dir "p3_brandh100" (lambda ((dir str)) -> bool (brand-h100-case root dir dir))))
+    (check "scratch brand alien" (sh/with-temp-dir "p3_bbrandalien" (lambda ((dir str)) -> bool (brand-alien-case root dir dir))))
+    (check "scratch shim valid" (sh/with-temp-dir "p3_shimvalid" (lambda ((dir str)) -> bool (shim-valid-case root dir dir))))
+    (check "scratch shim both" (sh/with-temp-dir "p3_shimboth" (lambda ((dir str)) -> bool (shim-both-case root dir dir))))
+    (check "scratch m5 quoted shim" (sh/with-temp-dir "p3_m5quoted" (lambda ((dir str)) -> bool (m5-quoted-shim-case root dir dir))))
+    (check "scratch l1 weak" (sh/with-temp-dir "p3_l1weak" (lambda ((dir str)) -> bool (l1-weak-case root dir dir))))
+    (check "scratch l1 data" (sh/with-temp-dir "p3_l1data" (lambda ((dir str)) -> bool (l1-data-case root dir dir))))
+    (check "scratch l2 noprefix" (sh/with-temp-dir "p3_l2noprefix" (lambda ((dir str)) -> bool (l2-noprefix-case root dir dir))))
+    (check "scratch l2 bind" (sh/with-temp-dir "p3_l2bind" (lambda ((dir str)) -> bool (l2-noprefix-bind-case root dir dir))))
+    (check "scratch l5 misspell" (sh/with-temp-dir "p3_l5misspell" (lambda ((dir str)) -> bool (l5-misspell-case root dir dir))))
+    (check "scratch l6 quote" (sh/with-temp-dir "p3_l6quote" (lambda ((dir str)) -> bool (l6-quote-case root dir dir))))
+    (check "scratch drift unlisted" (sh/with-temp-dir "p3_driftunlisted" (lambda ((dir str)) -> bool (drift-unlisted-case root dir dir))))
+    (check "scratch drift mode" (sh/with-temp-dir "p3_driftmode" (lambda ((dir str)) -> bool (drift-mode-case root dir dir))))
+    (check "scratch drift comment" (sh/with-temp-dir "p3_driftcomment" (lambda ((dir str)) -> bool (drift-comment-case root dir dir))))
+    (check "scratch drift comment driver" (sh/with-temp-dir "p3_driftcommentd" (lambda ((dir str)) -> bool (drift-comment-driver-case root dir dir))))
+    (check "scratch drift moe" (sh/with-temp-dir "p3_driftmoe" (lambda ((dir str)) -> bool (drift-moe-case root dir dir))))
+    (check "scratch drift serve" (sh/with-temp-dir "p3_driftserve" (lambda ((dir str)) -> bool (drift-serve-case root dir dir))))
+    (check "scratch drift vlm" (sh/with-temp-dir "p3_driftvlm" (lambda ((dir str)) -> bool (drift-vlm-case root dir dir))))
+    (check "scratch drift continued" (sh/with-temp-dir "p3_driftcont" (lambda ((dir str)) -> bool (drift-continued-case root dir dir))))
+    (check "scratch variadic c" (sh/with-temp-dir "p3_variadicc" (lambda ((dir str)) -> bool (variadic-c-case root dir dir))))
+    (check "scratch bind serve" (sh/with-temp-dir "p3_bindserve" (lambda ((dir str)) -> bool (bind-serve-case root dir dir))))
+    (check "scratch bind hopper" (sh/with-temp-dir "p3_bindhopper" (lambda ((dir str)) -> bool (bind-hopper-case root dir dir))))
+    t))
+
+;; Prints one per engine summary line from the live counted rows.
+(def- print-engines ((engines (list str)) (rows (list any))) -> bool !io
+  (if (null engines) t
+    (progn
+      (print (cat "engine " (car engines) " externs " (str (count-for rows (car engines) 0))))
+      (print-engines (cdr engines) rows))))
+
+;; Occurrences for rows of one engine.
+(def- count-for ((rows (list any)) (eng str) (acc i64)) -> i64
+  (if (null rows) acc
+    (count-for (cdr rows) eng (if (equal (fixed-engine-of-file (fixed-table) (nth 0 (car rows))) eng) (fx+ acc 1) acc))))
+
+;; Live checks over the repository tree with dynamically counted results.
+(def- live-cases ((root str) (ws str)) -> bool (!fs-ro !exec !io !try)
+  (let* ((live (live-audit root ws)) (engines (nth 0 live)) (rows (nth 1 live))
+         (sets (nth 2 live)) (tmaps (nth 3 live)) (is-shim (nth 4 live)))
+    (check "engines are discovered" (fx> (len engines) 0))
+    (check "extern rows are counted" (fx> (len rows) 0))
+    (print (cat "driver shim=" (if is-shim "alien" "c") " objects drv=" (str (len (get sets "drv"))) " batch1=" (str (len (get sets "batch1"))) " batch2=" (str (len (get sets "batch2"))) " types drv=" (str (len (get tmaps "drv"))) " batch1=" (str (len (get tmaps "batch1"))) " batch2=" (str (len (get tmaps "batch2"))) " externs=" (str (len rows))))
+    (if (has sets "shim-drv") (print (cat "shim-drv objects=" (str (len (get sets "shim-drv"))) " types=" (str (len (get tmaps "shim-drv"))))) t)
+    (print-engines engines rows)
+    t))
+
+;; Suite entry point for compiled and script runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root "."))
+    (progn
+      (check "live" (sh/with-temp-dir "p3_live" (lambda ((dir str)) -> bool (live-cases root dir))))
+      (scratch-cases root)
+      (print "p3_engine_cu_driver_contract_test: PASS")
+      0)))
