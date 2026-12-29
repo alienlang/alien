@@ -107,6 +107,23 @@
   (unwind-protect (progn (send parent 'in) (forever 1))
     (progn (send parent 'cleanup) (sys-fd-read-bytes fd 4096) (send parent 'read))))
 
+;; Read a descriptor in a cleanup that no kill started.
+(def- v-read-first ((parent (pid sym)) (fd i64)) -> i64 (!io !fs !actors)
+  (unwind-protect 0
+    (progn (send parent 'cleanup) (sys-fd-read-bytes fd 4096) (send parent 'read))))
+
+;; Kill an actor while the read of its cleanup waits on a worker of the file pool. The cleanup keeps its bound: input
+;; that comes within it is read, and without input the actor ends.
+(def- test-read-first ((fd i64) (input bool)) -> bool (!io !fs !actors)
+  (let* ((p (spawn v-read-first (list (self) fd))) (_m (monitor p))
+         (_c (assert-ok "read before the kill: started" (recv-match ('cleanup t) ((:after 5000) nil))))
+         (_w (recv-match ('never t) ((:after 30) nil))) (t0 (sys-time-ns)))
+    (sup/exit-actor p 'kill)
+    (if input (fd-write-append fd "x") 0)
+    (let ((why (recv-match ((list 'down q r) :when (equal q p) r) ((:after 20000) 'hung))) (ms (ms-since t0)) (n (count-tag 'read 0)))
+      (assert-ok (cat "read before the kill, input=" (str input) ": " (str why) " after " (str ms) " ms, reads=" (str n))
+        (and (not (eq why 'hung)) (fx< ms (late-ms)) (if input (or (fx= n 1) (fx>= ms 100)) (fx= n 0)))))))
+
 ;; s repeated n times.
 (def- cat-times ((s str) (n i64)) -> str
   (if (fx<= n 1) s
@@ -156,6 +173,8 @@
       (fd-write-append rw "x")
       (sys-fd-read-bytes rw 4096)
       (blocked "empty FIFO" (spawn v-read (list (self) rw)) echo 'read)
+      (test-read-first rw t)
+      (test-read-first rw nil)
       (blocked "full FIFO" (spawn v-write (list (self) rw 262144)) echo 'wrote)
       (fd-close rw))
     (test-value path echo 2 "empty FIFO, sys-fd-read-bytes value")

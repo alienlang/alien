@@ -41,7 +41,7 @@ ret 0)))"))
         (if (< widx 0) (ret))
         (let ((warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0)))
           (if (== warr 0) (ret))
-          ($x9 (mlk (+ target 64) w 0 need_wake 0 pushed 0 hint 0)
+          ($x9 (mlk (+ target 64) w 0 need_wake 0 pushed 0 hint 0 intr 0)
             (call-void "rt_spin_lock" mlk)
             ($x12 (load-acq i64 (i64->ptr target) 88)
               (progn
@@ -56,7 +56,13 @@ ret 0)))"))
                             (if (or (> child_pid 1) (< child_pid -1)) (sys-void kill child_pid 9))
                             ;; A file wait in a cleanup (TC+73992) must now watch the bound of the cleanups: wake it.
                             (impl (acr-cleanup (if (> (load i64 (i64->ptr (+ tc 73992)) 0) 0) (set! hint (shl 1 61))))
-                              (portable (progn)))))))))
+                              (portable (progn)))
+                            ;; Op 26 is a raw descriptor read, which nothing but a signal can end.
+                            (impl (acr-no-fd-read (progn))
+                              (portable
+                                (if (== ($x6 job 16) 26)
+                                  (progn (set! intr (ptr->i64 (alloca 16))) ($x45 intr 0 0)
+                                    (call-void "rt_acr_dio_fd_intr" job intr)))))))))))
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)
                   (while (== 1 1)
@@ -84,7 +90,8 @@ ret 0)))"))
             ;; A future waiter unlinks itself from its cell once woken (rt_acr_force). A file waiter parks again.
             (if (!= (and hint 2305843009213693952) 0) (call-void "rt_acr_wake_from_io" target))
             (if (!= (and hint 4611686018427387904) 0)
-              (call-void "rt_acr_reactor_cancel_actor" target hint))))))))
+              (call-void "rt_acr_reactor_cancel_actor" target hint))
+            (impl (acr-no-fd-read (progn)) (portable (if (!= intr 0) (call-void "rt_acr_dio_fd_left" intr))))))))))
 ;; Collect the detached exit message helper.
 (def- xa-acr-links-exit-delivery ()
   (xa-std-parse-lisp

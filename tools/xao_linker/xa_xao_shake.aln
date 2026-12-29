@@ -770,8 +770,8 @@
     (fxor (if (xal-sub-any-p n '("f32_vec" "f32v" "beam_" "rng_")) 2 0)
       (fxor (if (or (xal-sub-any-p n '("i64_vec" "i64v" "ecc_" "pq_" "pqmul")) (equal n "rt_b_i32_vec_hist")) 4 0)
         (fxor (if (or (xal-sub-any-p n '("i32_vec" "i32v" "beam_")) (equal n "rt_b_f64_vec_filter_sel")) 8 0)
-          (if (or (xal-sub-any-p n '("u8_vec" "u8v" "u8_copy" "u8_fill" "u8_set" "beam_" "code_rows" "pread_u8" "mmap_read_u8"))
-                  (fx>= (string-find " rt_b_f64_vec_mask_filter rt_b_i32_vec_mask_range rt_b_i64_vec_count_distinct_sel rt_b_i64_vec_hash_sum rt_b_sys_fd_read_bytes rt_ffi_read_bytes rt_b_r4_nv12_row rt_fbip_r4_nv12_row " (cat " " n " ") 0) 0)
+          (if (or (xal-sub-any-p n '("u8_vec" "u8v" "u8_copy" "u8_fill" "u8_set" "beam_" "code_rows" "pread_u8" "mmap_read_u8" "sys_fd_read_bytes"))
+                  (fx>= (string-find " rt_b_f64_vec_mask_filter rt_b_i32_vec_mask_range rt_b_i64_vec_count_distinct_sel rt_b_i64_vec_hash_sum rt_ffi_read_bytes rt_b_r4_nv12_row rt_fbip_r4_nv12_row " (cat " " n " ") 0) 0)
                   (string-eq-at n 0 "rt_b_r5_") (string-eq-at n 0 "rt_fbip_r5_"))
             16 0))))))
 

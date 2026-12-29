@@ -317,7 +317,7 @@
       (lib-steps "4" 90 nil (list "t14_kill_during_io" "t15_acr_par_future") quiet)
       (lib-steps "4" 90 nil (list "t_pmap_adopted_capture") skip)
       (lib-steps "2" 90 nil (list "t16_acr_http" "t17_acr_net_udp_dns_v6") quiet)
-      (lib-steps "1" 90 nil (list "t18_acr_proc_readline") quiet)
+      (lib-steps "1" 90 nil (list "t18_acr_proc_readline" "t19_acr_fd_read_dirtyio" "t19_acr_fd_read_kill" "t19_acr_fd_read_shadow") quiet)
       (lib-steps "2" 90 nil (list "t19_acr_bugs_regress") quiet)
       (lib-steps "4" 90 nil (list "t_bug_m4_acr_concurrency") quiet)
       (lib-steps "2" 120 nil (list "t20_acr_hardening_regress") quiet)

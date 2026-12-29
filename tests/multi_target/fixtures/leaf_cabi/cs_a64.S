@@ -743,10 +743,10 @@ CS_SYM(lh_fn):
 #ifndef __APPLE__
         .irp f, alien_lib_init, alien_lib_thread_detach, alien_lib_shutdown, rb_server, rb_connect, rb_pump, gl_twice, \
              gl_fan, alien_android_compute, and_par, and_fold, and_fut, alien_android_stat_ok, alien_android_bridge, \
-             alien_android_sum16, gl_parked, bz_start, bz_stop, Java_com_example_AlienBridge_compute, \
-             Java_com_example_AlienBridge_sum16
+             alien_android_sum16, gl_parked, bz_start, bz_stop, fs_read, fs_start, fs_kill, \
+             Java_com_example_AlienBridge_compute, Java_com_example_AlienBridge_sum16
         .globl lh_addr_\f
-        .weak \f                /* each host links only the functions it calls */
+        .weak \f                /* may be absent */
 lh_addr_\f:
         adrp x0, :got:\f
         ldr x0, [x0, :got_lo12:\f]

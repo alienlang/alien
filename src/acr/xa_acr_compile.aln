@@ -1117,8 +1117,8 @@ $x48(sym-addr\"acr_cap_free\")0 0)($x48(sym-addr\"acr_cap_cnt\")0 0)($x48(sym-ad
 (def- xa-acr-lib-shutdown-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_lib_teardown\"()->(i64)(attrs noguard no-tc)($x12(call\"rt_acr_lib_precheck\")(ret -1)
-)($x12(call\"rt_acr_lib_stop_threads\")(ret -1))($x12(call\"rt_lib_stop_threads\")(ret -1))(call-void
-\"rt_acr_lib_free_reactor\")(call-void\"rt_acr_lib_free_sched\")(ret 0))(routine\"rt_acr_lib_live_p\"()->(
+)($x12(call\"rt_acr_lib_stop_threads\")(ret -1))($x12(call\"rt_lib_stop_threads\")(ret -1))(impl(acr-no-fd-read(progn))(portable(call-void
+\"rt_acr_dio_fd_sig_drop\")))(call-void\"rt_acr_lib_free_reactor\")(call-void\"rt_acr_lib_free_sched\")(ret 0))(routine\"rt_acr_lib_live_p\"()->(
 i64)(attrs noguard no-tc)($x9(bk(sym-addr\"rt_peer_buckets\")b 0)($x12(load-acq i64(i64->ptr(sym-addr
 \"acr_lib_thr_n\"))0)(ret 1))($x12(load-acq i64(i64->ptr(sym-addr\"acr_inited\"))0)(ret 1))($x14(!=(
 load-acq i64(i64->ptr(sym-addr\"acr_reactor_inited\"))0)0)1)($x14(!=(load-acq i64(i64->ptr(sym-addr

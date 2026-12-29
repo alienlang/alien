@@ -1,0 +1,29 @@
+;;; tests/multi_target/acr_lib_mobile/fdsig_lib.aln -- --acr --lib fixture behind fdsig_host.aln: green actors read a
+;;; descriptor of the host with sys-fd-read-bytes, and the host kills them while they wait.
+
+(import acr_supervisor :as sup)
+
+;; Tell parent how many bytes one read gave.
+(def- fs-reader ((parent pid) (fd i64)) (!io !fs-ro !actors)
+  (send parent (list 'got (u8-vec-len (sys-fd-read-bytes fd 16)))))
+
+;; Read fd in an actor; returns the byte count, or -1 after 5 s.
+(def fs-read ((fd i64)) -> i64 (!io !fs-ro !actors)
+  (spawn fs-reader (list (self) fd))
+  (recv-match ((list 'got n) n) ((:after 5000) -1)))
+
+;; Start a reader of fd and leave its pid in the host thread's mailbox for fs-kill. Returns 1.
+(def fs-start ((fd i64)) -> i64 (!io !fs-ro !actors)
+  (send (self) (list 'reader (spawn fs-reader (list (self) fd))))
+  1)
+
+;; Kill the oldest reader from fs-start; returns the milliseconds until its exit is seen, or -1 after 3 s.
+(def fs-kill () -> i64 (!io !actors)
+  (let ((p (recv-match ((list 'reader p) p) ((:after 1000) (error "no reader")))) (t0 (sys-time-ns)))
+    (monitor p)
+    (sup/exit-actor p 'kill)
+    (if (recv-match ((list 'down who _) :when (equal who p) t) ((:after 3000) nil)) (/ (- (sys-time-ns) t0) 1000000) -1)))
+
+(export-c "fs_read" fs-read ((fd i64)) -> i64)
+(export-c "fs_start" fs-start ((fd i64)) -> i64)
+(export-c "fs_kill" fs-kill () -> i64)
