@@ -1,0 +1,105 @@
+;;; Compare the C ABI with the layouts and declarations in the Typed Alien-S and mock COM driver sources.
+
+(module windows.wasapi_abi
+  (export compile-abi check-driver-abi driver-signatures)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (clang-header-type))
+  (import bridges.leaf_suite_helpers :only (map-l))
+
+  ;; Read the declarations of one kind in the order they appear in the source.
+  (def- forms-of ((items (list any)) (tag sym)) -> (list any)
+    (cond ((null items) nil)
+          ((and (pairp (car items)) (eq (car (car items)) tag))
+           (cons (car items) (forms-of (cdr items) tag)))
+          (t (forms-of (cdr items) tag))))
+
+  ;; The reader folds the spelling of this COM convention to lowercase.
+  (def- c-field ((name str)) -> str (if (equal name "lpvtbl") "lpVtbl" name))
+
+  ;; Size in C spelling for scalar WASAPI fields and nested records.
+  (def- c-type ((ty sym)) -> str
+    (case ty
+      (i32 "int32_t") (u32 "uint32_t") (i64 "int64_t") (u64 "uint64_t")
+      (void "void") (c-ptr "void *")
+      (t (cat "struct " (str ty)))))
+
+  ;; Derive the size and offset assertions from the same field declarations as the emitted header.
+  (def- record-checks ((form any)) -> str
+    (let ((name (str (nth 1 form))))
+      (cat "_Static_assert(sizeof(struct " name ") == " name "_SIZEOF, \"WASAPI size " name "\");\n"
+           (apply cat
+             (map-l (lambda ((f any)) -> str
+                      (let* ((field (str (car f))) (member (c-field field))
+                             (access (cat "((struct " name " *)0)->" member)) (ty (nth 1 f))
+                             (type-check (if (eq ty 'c-ptr)
+                                           (cat "__builtin_classify_type(" access ") == 5")
+                                           (cat "_Generic(" access ", " (c-type ty) ": 1, default: 0)"))))
+                        (cat "_Static_assert(offsetof(struct " name ", " member ") == " name "_OFF_" field
+                             " && sizeof(" access ") == sizeof(" (c-type ty) ") && " type-check ", \"WASAPI field "
+                             name "." member "\");\n"
+                             (if (and (pairp (cddr f)) (eq (nth 2 f) ':align))
+                               (cat "_Static_assert(_Alignof(struct " name ") >= " (str (nth 3 f)) ", \"WASAPI alignment "
+                                    name "." member "\");\n")
+                               ""))))
+                    (cddr form))))))
+
+  ;; A borrowed byte slice passes as pointer and signed byte count. Scalar arguments pass separately.
+  (def- c-arg ((p any)) -> (list str)
+    (let ((ty (nth 1 p)))
+      (if (pairp ty)
+        (if (and (eq (car ty) 'slice) (eq (nth 1 ty) 'u8))
+          (list (if (eq (car (cddr ty)) 'mut) "uint8_t *" "const uint8_t *") "int64_t")
+          (error (cat "unsupported WASAPI leaf argument " (str ty))))
+        (list (c-type ty)))))
+
+  ;; Independently lower each leaf signature to C, including constness and the two words of a slice.
+  (def- leaf-check ((form any)) -> str
+    (let ((name (str (nth 1 form))) (args (apply append (map-l c-arg (nth 2 form)))))
+      (cat "_Static_assert(_Generic(&" name ", " (c-type (nth 4 form)) " (*)("
+           (if (null args) "void" (string-join args ", ")) "): 1, default: 0), \"WASAPI leaf prototype "
+           name "\");\n")))
+
+  ;; Compile assertions against the actual public header and the header emitted by the Alien-S compiler.
+  (def compile-abi ((root str) (dir str) (cc (list str)) (source str)) -> (tuple i64 str str) !exec
+    (let ((records (forms-of (parse-lisp source) 'struct-layout)) (leaves (forms-of (parse-lisp source) 'def)))
+      (if (or (null records) (null leaves)) (error "missing WASAPI layouts or prototypes") nil)
+      (sh/exec-cmd (append cc (list "-std=c11" "-Werror" "-fsyntax-only" "-x" "c"
+                                    (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir) "-"))
+        (cat "#include \"windows/adsp_wasapi.h\"\n#include \"adsp_wasapi_leaf_s.h\"\n"
+             (apply cat (map-l record-checks records))
+             (apply cat (map-l leaf-check leaves))))))
+
+  ;; The mock COM driver binds every C entry point. Its declarations intentionally erase pointer pointee types.
+  (def driver-signatures ((root str)) -> str !fs-ro
+    (read-file (sh/path-join root "tests/audio_rt/bridges/wasapi_leaf_driver.aln")))
+
+  ;; Compare the C argument or return ABI class to the type used by Alien's FFI.
+  (def- abi-class ((ty str)) -> str
+    (let ((name (s/trim ty)))
+      (cond ((s/ends-with name "*") "c-ptr")
+            ((or (equal name "int") (equal name "int32_t")) "i32")
+            ((equal name "uint32_t") "u32")
+            ((equal name "uint64_t") "u64")
+            (t name))))
+
+  ;; Read the live C prototype through Clang, then compare the result and parameter sequence to the FFI form.
+  (def- driver-check ((ast (list str)) (form any)) -> str
+    (let* ((name (nth 2 form))
+           (prototype (clang-header-type ast "FunctionDecl " name))
+           (parts (s/split-char prototype "("))
+           (args (if (fx= (len parts) 2) (nth 1 parts) ")"))
+           (actual (cons (abi-class (car parts))
+                         (map-l abi-class (s/split-char (sub args 0 (fx- (len args) 1)) ","))))
+           (expected (cons (str (nth 5 form)) (map-l (lambda ((p any)) -> str (str (nth 1 p))) (nth 3 form)))))
+      (if (equal actual expected) "" (cat "WASAPI driver prototype " name " has " (str actual) ", expected " (str expected) "\n"))))
+
+  ;; Inspect the real C header under the selected target. Return the first-order ABI mismatches, if any.
+  (def check-driver-abi ((root str) (clang (list str)) (driver str)) -> str !exec
+    (let* ((r (sh/exec-cmd
+                (append clang (list "-std=c11" "-fsyntax-only" "-Xclang" "-ast-dump" "-x" "c"
+                                    (cat "-I" (sh/path-join root "ext/audio_rt")) "-"))
+                "#include \"windows/adsp_wasapi.h\"\n"))
+           (bindings (forms-of (parse-lisp driver) 'extern-c)))
+      (if (or (not (fx= (at r 0) 0)) (null bindings)) (error (cat "WASAPI public ABI AST: " (at r 2))) nil)
+      (apply cat (map-l (lambda ((f any)) -> str (driver-check (s/split-lines (at r 1)) f)) bindings)))))

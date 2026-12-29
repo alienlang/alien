@@ -1,10 +1,7 @@
-;;; ext/audio_rt/windows/adsp_wasapi_leaf_s.als -- Typed Alien-S state and decisions of the WASAPI shim (zero GC,
-;;; zero libc, zero undefined symbols). `adsp_wasapi.c` keeps what the dialect cannot express: COM and kernel
-;;; calls through function pointers, the allocation calls, and the FIFO and render copies that race detectors watch.
-;;; The layouts below mirror the public structs of the same name, and the C file pins every field used here against
-;;; the offsets in the generated header. `tests/audio_rt/windows/wasapi_leaf_s_test.aln` drives the real C ABI on top
-;;; of this object. Build with `--hidden` on ELF, or `--target x86-64-windows` for COFF. A default `_WIN32` build
-;;; uses the C copies at the end of `adsp_wasapi.h` until the native Windows gate passes.
+;;; Typed Alien-S lifecycle and buffer policy for the WASAPI shim (zero GC, libc or imports).
+;;; The C shim owns COM and kernel calls, allocation, FIFO transfers, and gate waits.
+;;; Build with --hidden on ELF or --target x86-64-windows for COFF.
+;;; Windows builds without the COFF object use the inline fallback in adsp_wasapi.h.
 
 ;; The gate word holds BUSY (1), CLOSED (2) and GAP (4).
 (struct-layout adsp_gate (word u32) (ready u32) (ever_opened u32))
@@ -29,12 +26,25 @@
   (cap_fifo adsp_spsc_fifo) (cap_fifo_mem c-ptr) (in_chunk_buf c-ptr) (out_chunk_buf c-ptr) (cap_pack_buf c-ptr)
   (last_discontinuity_frames u32) (last_clean_frames u32) (retired_next c-ptr))
 
-;; Stream manager: 18 kernel entry points, then the four COM clients.
+;; Kernel ABI vtable storage is copied by C. Its callbacks are invoked by the shim.
+(struct-layout adsp_kernel_vtable
+  (abi_version c-ptr) (layout_hash c-ptr) (slab_bytes c-ptr) (slab_align c-ptr)
+  (max_frames c-ptr) (channels_in c-ptr) (channels_out c-ptr) (latency_frames c-ptr)
+  (ring_capacity c-ptr) (init c-ptr) (param_set c-ptr) (table_set c-ptr)
+  (bank_set c-ptr) (prefault c-ptr) (position c-ptr) (ring_push_n c-ptr)
+  (process c-ptr) (process_interleaved c-ptr))
+
+;; Stream manager: kernel vtable and four COM clients.
 (struct-layout adsp_wasapi_shim
-  (vt (array c-ptr 18))
+  (vt adsp_kernel_vtable)
   (render_client_ctl c-ptr) (render_client c-ptr) (capture_client_ctl c-ptr) (capture_client c-ptr)
   (share_mode u32) (has_validity_ch u32) (quiesce_timeout_ns u64)
   (stats adsp_shim_stats) (active_ctx c-ptr) (retired_list c-ptr))
+
+;; Each COM facade starts with the address of its vtable.
+(struct-layout adsp_wasapi_audio_client (lpVtbl c-ptr))
+(struct-layout adsp_wasapi_render_client (lpVtbl c-ptr))
+(struct-layout adsp_wasapi_capture_client (lpVtbl c-ptr))
 
 ;; Method slots of the three COM facades, all pointer sized.
 (struct-layout adsp_wasapi_audio_client_vtbl
@@ -66,7 +76,7 @@
 
 ;; Whether a proposed shim can run: render needs its buffer methods (and padding in shared mode), capture is
 ;; all or nothing and needs its client, channels stay in 1..32 out and 0..32 in, and validity needs an input.
-(def adsp_s_wasapi_init_ok ((sh (slice u8)) (ci i64) (co i64)) -> i64
+(def adsp_s_wasapi_init_ok ((sh (slice u8 mut)) (ci i64) (co i64)) -> i64
   (let* ((mode i64 (field-get adsp_wasapi_shim share_mode sh 0))
          (rc i64 (call-leaf com-vtbl (field-get adsp_wasapi_shim render_client_ctl sh 0)))
          (rr i64 (call-leaf com-vtbl (field-get adsp_wasapi_shim render_client sh 0)))
@@ -85,7 +95,12 @@
         (if (= (call-leaf has-method cv (offsetof adsp_wasapi_capture_client_vtbl get_buffer)) 0) (return 0))
         (if (= (call-leaf has-method cv (offsetof adsp_wasapi_capture_client_vtbl release_buffer)) 0) (return 0))))
     (if (or (< ci 0) (> ci 32) (<= co 0) (> co 32)) (return 0))
-    (return (if (and (!= (field-get adsp_wasapi_shim has_validity_ch sh 0) 0) (= ci 0)) 0 1))))
+    (let ((hv i64 (field-get adsp_wasapi_shim has_validity_ch sh 0)))
+      (if (and (!= hv 0) (= ci 0)) (return 0))
+      (field-put! adsp_wasapi_shim has_validity_ch sh 0 (if (= hv 0) 0 1)))
+    (if (= (field-get adsp_wasapi_shim quiesce_timeout_ns sh 0) 0)
+      (field-put! adsp_wasapi_shim quiesce_timeout_ns sh 0 500000000))
+    (return 1)))
 
 ;; Capture ring frames for a render buffer of 1..16384 frames: the next power of two at or above four
 ;; buffers, and at least 256.
@@ -117,6 +132,48 @@
           (field-put! adsp_spsc_fifo chans ctx fifo ci)
           (field-put! adsp_spsc_fifo mask ctx fifo (- cap 1))))
       (return (+ ring_at (shl (* cap ci) 2))))))
+
+;; Record the results of the host queries in a fresh context, then size its sample buffers.
+(def adsp_s_wasapi_setup ((sh (slice u8)) (ctx (slice u8 mut)) (rate u32) (frames u32)
+                              (slab_bytes u32) (max_frames u32) (ci u32) (co u32)) -> i64
+  (field-put! adsp_wasapi_active_ctx slab_bytes ctx 0 slab_bytes)
+  (field-put! adsp_wasapi_active_ctx max_frames ctx 0 max_frames)
+  (field-put! adsp_wasapi_active_ctx channels_in ctx 0 ci)
+  (field-put! adsp_wasapi_active_ctx channels_out ctx 0 co)
+  (field-put! adsp_wasapi_active_ctx sample_rate ctx 0 rate)
+  (field-put! adsp_wasapi_active_ctx buffer_frames ctx 0 frames)
+  (field-put! adsp_wasapi_active_ctx share_mode ctx 0 (field-get adsp_wasapi_shim share_mode sh 0))
+  (field-put! adsp_wasapi_active_ctx has_validity_ch ctx 0 (field-get adsp_wasapi_shim has_validity_ch sh 0))
+  (return (call-leaf adsp_s_wasapi_buffers ctx)))
+
+;; Acquire the published context for the pump. Its struct stays live through retirement.
+(def adsp_s_wasapi_acquire ((sh (slice u8))) -> c-ptr
+  (return (atomic-load-u64 sh (offsetof adsp_wasapi_shim active_ctx) :acquire)))
+
+;; Publish a fully prepared context before either client can start pumping.
+(def adsp_s_wasapi_publish ((sh (slice u8 mut)) (ctx c-ptr)) -> i64
+  (atomic-store-u64! sh (offsetof adsp_wasapi_shim active_ctx) ctx :release)
+  (return 0))
+
+;; Detach before stopping the clients so that subsequent pumps see no active context.
+(def adsp_s_wasapi_detach ((sh (slice u8 mut))) -> c-ptr
+  (return (atomic-xchg-u64! sh (offsetof adsp_wasapi_shim active_ctx) 0 :acq-rel)))
+
+;; Retain the detached struct until the owner joins the pump thread and destroys the shim.
+(def adsp_s_wasapi_retire ((sh (slice u8 mut)) (ctx (slice u8 mut))) -> i64
+  (field-put! adsp_wasapi_active_ctx retired_next ctx 0 (field-get adsp_wasapi_shim retired_list sh 0))
+  (field-put! adsp_wasapi_shim retired_list sh 0 (slice-addr ctx))
+  (return 0))
+
+;; Remaining render frames after unsigned shared-mode padding. Exclusive mode passes zero padding.
+(def adsp_s_wasapi_available ((ctx (slice u8)) (padding u32)) -> u32
+  (let ((frames i64 (field-get adsp_wasapi_active_ctx buffer_frames ctx 0)))
+    (return (if (< padding frames) (- frames padding) 0))))
+
+;; Limit each capture or render step to the installed kernel's block size.
+(def adsp_s_wasapi_chunk ((ctx (slice u8)) (remaining u32)) -> u32
+  (let ((limit i64 (field-get adsp_wasapi_active_ctx max_frames ctx 0)))
+    (return (if (< remaining limit) remaining limit))))
 
 ;; Admit one period: returns the gap mark it consumed (0 or 1), or -1 after counting why it was refused. The ready
 ;; word is read first, with acquire, and the swap to BUSY acquires. A busy gate gets a gap mark for its owner. Every
@@ -158,6 +215,17 @@
     (bit-and (+ (field-get adsp_wasapi_active_ctx last_discontinuity_frames ctx 0) n) 4294967295))
   (return 0))
 
+;; Account for an acquired packet and return the flags to use for packing it.
+(def adsp_s_wasapi_packet ((sh (slice u8 mut)) (ctx (slice u8 mut)) (raw c-ptr) (frames u32) (flags u32)) -> u32
+  (let ((normalized i64 (if (= raw 0) 2 (bit-and flags 7))))
+    (call-leaf adsp_s_wasapi_tally sh ctx frames normalized)
+    (return normalized)))
+
+;; Preserve a gap when some of the planned chunk did not fit in the capture FIFO.
+(def adsp_s_wasapi_capture_loss ((sh (slice u8 mut)) (ctx (slice u8 mut)) (chunk u32) (written u32)) -> i64
+  (if (< written chunk) (call-leaf adsp_s_wasapi_tally sh ctx (- chunk written) 8))
+  (return 0))
+
 ;; Pack packet frames [off, off + frames) (`span` = off | frames << 32) into interleaved FIFO order, adding the
 ;; section 8.5 validity channel when the stream has one. SILENT, or a packet shorter than its frame count,
 ;; writes zeros, and any flag clears validity. Returns `frames`, or 0 without writing when `dst` cannot hold them.
@@ -194,6 +262,21 @@
       (progn (put-u32! in_buf (shl (- ci 1) 2) 0) (set! marked (+ marked 1))))
     (if (> marked 0) (call-leaf count sh (offsetof adsp_shim_stats gap_frames_marked) marked))
     (return marked)))
+
+;; Copy a completed kernel chunk into the acquired render span. On kernel failure count the error and
+;; clear the rest of the period before releasing the COM buffer.
+(def adsp_s_wasapi_output ((sh (slice u8 mut)) (ctx (slice u8)) (out (slice u8 mut))
+                            (off u32) (chunk u32) (kernel_status i32)) -> i32
+  (let* ((stride i64 (shl (field-get adsp_wasapi_active_ctx channels_out ctx 0) 2))
+         (start i64 (* off stride)) (bytes i64 (* chunk stride)))
+    (if (!= kernel_status 0)
+      (progn
+        (call-leaf count sh (offsetof adsp_shim_stats chunk_errors) 1)
+        (slice-memset! out start 0 (- (len out) start))
+        (return -2147467259)))
+    (let ((src (slice u8) (slice-from-addr (field-get adsp_wasapi_active_ctx out_chunk_buf ctx 0) bytes)))
+      (slice-memcpy! out start src 0 bytes))
+    (return 0)))
 
 ;; Close an admitted period and return its status. Success counts the rendered frames. A failure marks a gap, and an
 ;; empty period (S_EMPTY) hands back the gap it consumed. The release of BUSY comes last.

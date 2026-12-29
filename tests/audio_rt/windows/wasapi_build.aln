@@ -3,9 +3,10 @@
 (module windows.wasapi_build
   (import sh :as sh)
   (import str :as s)
+  (import windows.wasapi_abi :as abi)
   (import audio_rt_host_helpers :only (find-tool))
-  (import bridges.leaf_suite_helpers :only (each cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd in-dir))
-  (export leaf-src must compile-leaf u16 u32 coff-und check-und build-target compile-shim trace first-diff golden check-trace dll-command build-leaves check-windows-link build-host)
+  (import bridges.leaf_suite_helpers :only (each cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd in-dir plant!))
+  (export leaf-src must compile-leaf u16 u32 coff-und check-und check-a64-atomics build-target compile-shim trace first-diff golden check-trace dll-command build-leaves check-windows-link build-host)
 
   ;; Where the leaves live, relative to the checkout.
   (def leaf-src () -> str "ext/audio_rt/windows/adsp_wasapi_leaf_s.als")
@@ -43,16 +44,48 @@
         (or (equal (s/trim (must "nm" (list tool "-u" obj))) "") (error (cat "[FAIL] wasapi_leaf_s_test: undefined symbols in " obj)))
         (progn (print (cat "[SKIP] wasapi_leaf_s_test (0 UND " tgt "): nm not found")) t))))
 
+  ;; Read exact mnemonics from address-prefixed instruction lines with the raw bytes hidden.
+  (def- atomic-opcodes ((lines (list str))) -> (list str)
+    (if (null lines)
+      nil
+      (let* ((words (s/split-ws (car lines)))
+             (op (if (and (pairp words) (s/ends-with (car words) ":") (pairp (cdr words))) (cadr words) "")))
+        (if (member op (list "stlr" "ldar" "ldaxr" "stlxr" "ldxr" "stxr"))
+          (cons op (atomic-opcodes (cdr lines)))
+          (atomic-opcodes (cdr lines))))))
+
+  ;; Check the publication protocol in each symbol. A single-threaded trace cannot distinguish relaxed loads and stores.
+  (def check-a64-atomics ((obj str) (what str) (prefix str) (tool str) (symbol-flag str)) -> bool !exec
+    (each (lambda ((row (list str))) -> bool
+            (let* ((name (cat prefix (car row)))
+                   (disasm (must (cat "disassemble " name) (list tool "-d" "--no-show-raw-insn" (cat symbol-flag name) obj)))
+                   (got (atomic-opcodes (s/split-lines disasm))))
+              (or (equal got (cdr row))
+                  (error (cat "[FAIL] wasapi_leaf_s_test (AArch64 " what " " name "): expected "
+                              (str (cdr row)) ", got " (str got) "\n" disasm)))))
+          (list (list "publish" "stlr") (list "acquire" "ldar") (list "detach" "ldaxr" "stlxr"))))
+
   ;; Build and verify the leaves for one target at every optimization level.
   (def build-target ((root str) (dir str) (tgt str) (nm (? str))) -> bool (!io !fs-ro !exec)
-    (each (lambda ((opt str)) -> bool
-            (let ((out (sh/path-join dir (cat tgt opt))))
-              (compile-leaf root (sh/path-join root (leaf-src)) tgt opt out (sh/path-join dir (cat tgt ".h")))
-              (must (cat "verify " tgt " " opt) (verify-obj-cmd root nil tgt (cat out ".mir") (cat out ".o") nil))
-              (check-und (cat out ".o") tgt nm)))
-          (list "-O1" "-O2" "-Os"))
-    (print (cat "[OK] wasapi_leaf_s_test (" tgt " -O1/-O2/-Os: verified MIR and object, 0 UND)"))
-    t)
+    (let* ((a64 (equal tgt "aarch64-linux"))
+           (llvm (if a64 (find-tool "llvm-objdump") nil))
+           (objdump (or llvm (if a64 (find-tool "aarch64-linux-gnu-objdump") nil))))
+      (each (lambda ((opt str)) -> bool
+              (let* ((out (sh/path-join dir (cat tgt opt))) (obj (cat out ".o")))
+                (compile-leaf root (sh/path-join root (leaf-src)) tgt opt out (sh/path-join dir (cat tgt ".h")))
+                (must (cat "verify " tgt " " opt) (verify-obj-cmd root nil tgt (cat out ".mir") obj nil))
+                (check-und obj tgt nm)
+                (if-some (tool objdump)
+                  (check-a64-atomics obj opt "adsp_s_wasapi_" tool (if llvm "--disassemble-symbols=" "--disassemble="))
+                  t)))
+            (list "-O1" "-O2" "-Os"))
+      (print (cat "[OK] wasapi_leaf_s_test (" tgt " -O1/-O2/-Os: verified MIR and object, 0 UND)"))
+      (if a64
+        (if objdump
+          (print "[OK] wasapi_leaf_s_test (AArch64 -O1/-O2/-Os: publish stlr, acquire ldar, detach ldaxr/stlxr)")
+          (print "[SKIP] wasapi_leaf_s_test (AArch64 atomics): llvm-objdump or aarch64-linux-gnu-objdump not found"))
+        nil)
+      t))
 
   ;; Compile the C shim to `obj`. `shim` may be a private copy, whose own folder supplies its header.
   (def compile-shim ((root str) (dir str) (cc str) (shim str) (obj str) (flags (list str))) -> str !exec
@@ -106,13 +139,36 @@
                 (vec "ext/audio_rt/native/adsp_native_core_leaf_s.als" "core" "adsp_native_core_leaf_s.h")
                 (vec (leaf-src) "wasapi" "adsp_wasapi_leaf_s.h"))))
 
-  ;; Real PE links with COFF leaves and with the C copies, where omitting the WASAPI object must fail.
-  (def check-windows-link ((root str) (dir str)) -> bool (!io !fs !exec)
+  ;; Clang parses the public C header on the same target as the C shim.
+  (def- check-public-abi ((root str) (clang (list str))) -> bool (!io !fs-ro !exec)
+    (let* ((src (abi/driver-signatures root)) (drift (abi/check-driver-abi root clang src))
+           (fault (plant! "[FAIL] WASAPI driver prototype fault anchor" src "(sr u32)) -> i32" "(sr i32)) -> i32")))
+      (if (not (equal drift "")) (error (cat "[FAIL] WASAPI public ABI: " drift)) nil)
+      (if (not (s/contains (abi/check-driver-abi root clang fault) "WASAPI driver prototype adsp_wasapi_start"))
+        (error "[FAIL] WASAPI ABI: a public prototype drift went unnoticed") nil)
+      (print "[OK] WASAPI public C prototypes match the Alien driver (1 prototype fault killed)")
+      t))
+
+  ;; Real PE links with COFF leaves and C copies, plus a Clang Win64 compile against the same ABI.
+  (def check-windows-link ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
     (if-some (cc (find-tool "x86_64-w64-mingw32-gcc"))
       (let* ((w (sh/path-join dir "win"))
              (link (lambda ((extra (list str)) (dll str)) -> (list str) (dll-command root cc w extra dll))))
         (sh/mkdir-p w)
         (build-leaves root w "x86-64-windows")
+        (let ((r (abi/compile-abi root w (list cc) (read-file (sh/path-join root (leaf-src))))))
+          (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] WASAPI MinGW ABI: " (at r 2))) nil))
+        (if-some (clang (find-tool "clang"))
+          (let* ((target "--target=x86_64-w64-windows-gnu") (shim (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c"))
+                 (obj (sh/path-join w "clang-shim.obj"))
+                 (r (abi/compile-abi root w (list clang target) (read-file (sh/path-join root (leaf-src))))))
+            (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] WASAPI Clang Win64 ABI: " (at r 2))) nil)
+            (check-public-abi root (list clang target))
+            (compile-shim root w clang shim obj (list target "-DADSP_USE_WIN64_COFF_OBJ"))
+            (if (not (fx= (u16 (read-file obj) 0) 34404)) (error "[FAIL] Clang shim is not x86-64 COFF") nil)
+            (compile-shim root w clang shim obj (list target))
+            (print "[OK] WASAPI Clang Win64 compiles the COFF-leaf adapter and the standalone C path"))
+          (print "[SKIP] WASAPI Clang Win64 compile: clang not found"))
         (let* ((some (list "-DADSP_USE_WIN64_COFF_OBJ" (sh/path-join w "native.o") (sh/path-join w "core.o")))
                (miss (sh/exec-cmd (link some "missing.dll") "")))
           (must "link Windows DLL with COFF leaves" (link (append some (list (sh/path-join w "wasapi.o"))) "leaves.dll"))

@@ -3,9 +3,11 @@
 (module windows.wasapi_faults
   (import sh :as sh)
   (import str :as s)
+  (import windows.wasapi_abi :as abi)
+  (import audio_rt_pool_helpers :only (SubJob Out job pool-check))
   (import windows.wasapi_build :only (must compile-leaf compile-shim trace first-diff golden check-trace))
-  (import bridges.leaf_suite_helpers :only (each plant! in-dir))
-  (export leaf-faults copy-faults shim-faults plant check-killed kill-leaf-faults layout-faults check-shim-syntax check-layout-pins kill-copy-faults private-tree check-asan)
+  (import bridges.leaf_suite_helpers :only (each plant! in-dir alien-s-cmd))
+  (export leaf-faults copy-faults shim-faults plant check-killed kill-leaf-faults layout-faults check-layout-pins kill-copy-faults private-tree check-asan)
 
   ;; Leaf faults: name, unique source text, replacement.
   (def leaf-faults () -> (list (vec str))
@@ -14,7 +16,16 @@
       (vec "padding method" "adsp_wasapi_audio_client_vtbl get_current_padding)" "adsp_wasapi_audio_client_vtbl get_buffer_size)")
       (vec "capture control" "(if (or (= cap_ctl 0) (= cv 0))" "(if (or (= cv 0))")
       (vec "channel limit" "(> ci 32) (<= co 0)" "(> ci 33) (<= co 0)")
-      (vec "validity needs input" "(= ci 0)) 0 1)" "(= ci 0)) 1 1)")
+      (vec "validity needs input" "(and (!= hv 0) (= ci 0))" "(and (!= hv 0) (< ci 0))")
+      (vec "default timeout" "quiesce_timeout_ns sh 0 500000000" "quiesce_timeout_ns sh 0 5000000")
+      (vec "sample rate" "sample_rate ctx 0 rate" "sample_rate ctx 0 0")
+      (vec "unsigned padding" "(if (< padding frames) (- frames padding) 0)" "(if (u> padding 2147483647) frames (if (< padding frames) (- frames padding) 0))")
+      (vec "chunk limit" "(if (< remaining limit) remaining limit)" "(if (< remaining limit) remaining (if (> limit 1) (- limit 1) 1))")
+      (vec "packet flags" "(if (= raw 0) 2 (bit-and flags 7))" "(if (= raw 0) 2 (bit-and flags 3))")
+      (vec "overrun count" "ctx (- chunk written) 8" "ctx chunk 8")
+      (vec "output offset" "(slice-memcpy! out start src 0 bytes)" "(slice-memcpy! out 0 src 0 bytes)")
+      (vec "failed output tail" "(slice-memset! out start 0" "(slice-memset! out start 1")
+      (vec "retired chain" "retired_next ctx 0 (field-get adsp_wasapi_shim retired_list sh 0)" "retired_next ctx 0 0")
       (vec "FIFO limit" "(u> (- buf_frames 1) 16383)" "(u> (- buf_frames 1) 16382)")
       (vec "FIFO rounding" "(- (shl buf_frames 2) 1)" "(shl buf_frames 2)")
       (vec "FIFO minimum" "(if (< cap 256) 256 cap)" "(if (< cap 512) 512 cap)")
@@ -50,7 +61,7 @@
   (def copy-faults () -> (list (vec str))
     (list
       (vec "C validity needs input" "(!sh->has_validity_ch || ci > 0)" "(!sh->has_validity_ch || ci >= 0)")
-      (vec "C capture methods" "!cr->lpVtbl->get_next_packet_size || " "")
+      (vec "C capture methods" "!cr->lpVtbl->get_next_packet_size ||" "")
       (vec "C FIFO minimum" "cap = 256u;" "cap = 512u;")
       (vec "C input dimension" "ci > 32u" "ci > 33u")
       (vec "C scratch overlap" "x->in_chunk_buf + in;" "x->in_chunk_buf;")
@@ -61,12 +72,15 @@
       (vec "C gap frame" "if (gap && popped > 0)" "if (gap || popped > 0)")
       (vec "C empty gap" "(status > 0 && gap)" "(status > 0 && !gap)")))
 
-  ;; Faults in what stays in the C file. Read as signed, a padding of 2^32 - 1 would ask for a frame too many.
+  ;; Faults in the C shim, including COM calls and context reclamation.
   (def shim-faults () -> (list (vec str))
     (list
-      (vec "signed padding" "pad < ctx->buffer_frames ?" "(int32_t)pad < (int32_t)ctx->buffer_frames ?")
-      (vec "packet flags" "flags & 7u" "flags & 3u")
-      (vec "overrun count" "lost, 8" "chunk, 8")))
+      (vec "exclusive padding" "ctx->share_mode == ADSP_WASAPI_SHARE_SHARED" "ctx->share_mode == ADSP_WASAPI_SHARE_EXCLUSIVE")
+      (vec "capture budget" "pkt < 16u" "pkt < 15u")
+      (vec "render release" "release_buffer(rc, avail, 0u)" "release_buffer(rc, avail, 1u)")
+      (vec "clear buffer alias" "ctx->cap_pack_buf = " "")
+      (vec "reclaim busy context"
+           "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }" "")))
 
   ;; Plant one fault in `text`, which must hold the pattern exactly once.
   (def plant ((text str) (f (vec str))) -> str
@@ -77,13 +91,32 @@
     (or (not (equal (first-diff (golden) (s/split-lines (s/trim out))) "")) (error (cat "[FAIL] wasapi_leaf_s_test: survived fault: " (at f 0)))))
 
   ;; Every leaf fault must build, run cleanly and change the trace.
-  (def kill-leaf-faults ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!fs !exec)
-    (each (lambda ((f (vec str))) -> bool
-            (let ((src (sh/path-join dir "fault.als")) (out (sh/path-join dir "fault")))
-              (write-file src (plant text f))
-              (compile-leaf root src tgt "-O2" out (cat out ".h"))
-              (check-killed f (trace dir cc (sh/path-join dir "shim.o") (cat out ".o") (sh/path-join dir "fault.bin")))))
-          (leaf-faults)))
+  (def kill-leaf-faults ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!fs !fs-ro !exec !io !actors !try)
+    (let ((rows (leaf-faults))
+          (stem (lambda ((f (vec str))) -> str (sh/path-join dir (cat "fault-" (at f 0))))))
+      ;; Every mutant owns its source, MIR, header, object and executable in the enclosing temp directory.
+      (each (lambda ((f (vec str))) -> bool (progn (write-file (cat (stem f) ".als") (plant text f)) t)) rows)
+      (pool-check
+        (lambda ((f (vec str))) -> SubJob
+          (job (at f 0) (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir") tgt
+                                    (cat (stem f) ".als") (cat (stem f) ".o")
+                                    (append (list "--emit-mir" (cat (stem f) ".mir") "--emit-header" (cat (stem f) ".h"))
+                                            (if (equal tgt "x86-64-windows") nil (list "--hidden")))) nil))
+        (lambda ((f (vec str)) (r Out)) -> i64
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] wasapi_leaf_s_test (compile " (sh/basename (cat (stem f) ".als"))
+                                           " for " tgt " -O2):\n" (at r 1) (at r 2))))) rows)
+      (pool-check
+        (lambda ((f (vec str))) -> SubJob
+          (job (at f 0) (append (list cc) (in-dir dir (list "driver.o" "gate.o" "fifo.o" "native.o" "core.o"))
+                               (list (sh/path-join dir "shim.o") (cat (stem f) ".o") "-lm" "-o" (cat (stem f) ".bin"))) nil))
+        (lambda ((f (vec str)) (r Out)) -> i64
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] wasapi_leaf_s_test (link " (stem f) ".bin):\n" (at r 1) (at r 2))))) rows)
+      (pool-check
+        (lambda ((f (vec str))) -> SubJob (job (at f 0) (list (cat (stem f) ".bin")) nil))
+        (lambda ((f (vec str)) (r Out)) -> i64
+          (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] wasapi_leaf_s_test (run " (stem f) ".bin):\n" (at r 1) (at r 2))) 0)
+          (check-killed f (at r 1)) 0) rows)
+      t))
 
   ;; Layout faults that move the gate, every COM slot the leaves read, and fields throughout the context.
   (def layout-faults () -> (list (vec str))
@@ -92,6 +125,8 @@
       (vec "gate offset" "(gate adsp_gate) (slab c-ptr)" "(slab c-ptr) (gate adsp_gate)")
       (vec "gate words" "(word u32) (ready u32)" "(ready u32) (word u32)")
       (vec "stats" "(ts_discontinuities u64)\n  (gap_frames_marked u64)" "(gap_frames_marked u64)\n  (ts_discontinuities u64)")
+      (vec "active and retired contexts" "(active_ctx c-ptr) (retired_list c-ptr)" "(retired_list c-ptr) (active_ctx c-ptr)")
+      (vec "slab lock signedness" "(slab_mlocked i32)" "(slab_mlocked u32)")
       (vec "shim clients" "(render_client_ctl c-ptr) (render_client c-ptr)" "(render_client c-ptr) (render_client_ctl c-ptr)")
       (vec "audio client slots" "(get_buffer_size c-ptr) (get_current_padding c-ptr)" "(get_current_padding c-ptr) (get_buffer_size c-ptr)")
       (vec "render client slots" "adsp_wasapi_render_client_vtbl (get_buffer c-ptr) (release_buffer c-ptr)" "adsp_wasapi_render_client_vtbl (release_buffer c-ptr) (get_buffer c-ptr)")
@@ -100,22 +135,38 @@
       (vec "sample buffers" "(in_chunk_buf c-ptr) (out_chunk_buf c-ptr)" "(out_chunk_buf c-ptr) (in_chunk_buf c-ptr)")))
 
   ;; Syntax-check the C shim against the leaf header in `d`.
-  (def check-shim-syntax ((root str) (cc str) (d str)) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" (cat "-I" d) (cat "-I" (sh/path-join root "ext/audio_rt"))
-                       (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")) ""))
+  (def- shim-syntax-command ((root str) (cc str) (d str)) -> (list str)
+    (list cc "-std=c11" "-fsyntax-only" (cat "-I" d) (cat "-I" (sh/path-join root "ext/audio_rt"))
+          (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c")))
 
-  ;; Swapping two fields in the .als layout has to stop the C shim from compiling against the new header.
-  (def check-layout-pins ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!io !fs !exec)
-    (let ((d (sh/path-join dir "pin")) (src (sh/path-join dir "pin.als")))
+  ;; Mutants must fail the source-derived layout or prototype assertions, with the baseline accepted first.
+  (def check-layout-pins ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((d (sh/path-join dir "pin")) (src (sh/path-join dir "pin.als"))
+           (hdr (sh/path-join d "adsp_wasapi_leaf_s.h")) (flags (list cc)))
       (sh/mkdir-p d)
+      (must "compile baseline C layout pins" (shim-syntax-command root cc dir))
+      (let ((r (abi/compile-abi root dir flags text)))
+        (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] WASAPI source-derived ABI: " (at r 2))) nil))
       (each (lambda ((f (vec str))) -> bool
-              (write-file src (plant text f))
-              (compile-leaf root src tgt "-O2" (sh/path-join d "pin") (sh/path-join d "adsp_wasapi_leaf_s.h"))
-              (let ((r (check-shim-syntax root cc d)))
-                (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "adsp_wasapi_leaf_s.als layout mismatch"))
-                    (error (cat "[FAIL] wasapi_leaf_s_test: a moved .als field went unnoticed (" (at f 0) "):\n" (at r 2))))))
+              (let ((mutant (plant text f)))
+                (write-file src mutant)
+                (compile-leaf root src tgt "-O2" (sh/path-join d "pin") hdr)
+                (if (equal (at f 0) "slab lock signedness") nil
+                  (let ((r (sh/exec-cmd (shim-syntax-command root cc d) "")))
+                    (if (or (fx= (at r 0) 0) (not (s/contains (at r 2) "static assertion failed")))
+                      (error (cat "[FAIL] WASAPI C layout pin: " (at f 0) "\n" (at r 2))) nil)))
+                (let ((r (abi/compile-abi root d flags mutant)))
+                  (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "static assertion failed")
+                           (s/contains (at r 2) "WASAPI "))
+                      (error (cat "[FAIL] WASAPI ABI: a moved .als field went unnoticed (" (at f 0) "):\n" (at r 2)))))))
             (layout-faults))
-      (print (cat "[OK] wasapi_leaf_s_test (" (str (len (layout-faults))) " moved .als fields and COM slots stop the C build)"))
+      (write-file hdr (plant (read-file (sh/path-join dir "adsp_wasapi_leaf_s.h"))
+                        (vec "leaf prototype" "adsp_s_wasapi_acquire(const uint8_t *sh_base, int64_t"
+                             "adsp_s_wasapi_acquire(const uint8_t *sh_base, uint64_t")))
+      (let ((r (abi/compile-abi root d flags text)))
+        (if (or (fx= (at r 0) 0) (not (s/contains (at r 2) "WASAPI leaf prototype adsp_s_wasapi_acquire")))
+          (error (cat "[FAIL] WASAPI ABI: a leaf prototype drift went unnoticed:\n" (at r 2))) nil))
+      (print (cat "[OK] WASAPI source-derived layouts and leaf prototypes (" (str (len (layout-faults))) " layout faults, 1 prototype fault killed)"))
       t))
 
   ;; Plant faults in the private copy of one C file, then restore it.
@@ -134,25 +185,35 @@
           (list "sh" "-c" "mkdir -p \"$2/rt/windows\" && ln -s \"$1/native\" \"$1/adsp_abi.h\" \"$2/rt/\" && cp \"$1/windows/adsp_wasapi.c\" \"$1/windows/adsp_wasapi.h\" \"$2/rt/windows/\""
                 "sh" (sh/path-join root "ext/audio_rt") dir)))
 
-  ;; Trace with AddressSanitizer in the C files, which must also report a layout one ring too short.
-  (def check-asan ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!io !fs !exec)
+  ;; Check sample transfers and timed-out stop cleanup under AddressSanitizer, including their planted faults.
+  (def check-asan ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!io !fs !fs-ro !exec)
     (let* ((bin (sh/path-join dir "asan")) (src (sh/path-join dir "short.als")) (short (sh/path-join dir "short"))
-           (rt (sh/path-join root "ext/audio_rt"))
-           (link (lambda ((leaf str)) -> (list str)
-                   (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address" (cat "-I" dir) (cat "-I" rt))
-                           (in-dir rt (list "windows/adsp_wasapi.c" "native/adsp_fifo.c" "native/adsp_gate.c"))
-                           (in-dir dir (list "driver.o" "native.o" "core.o")) (list leaf "-lm" "-o" bin))))
+           (rt (sh/path-join root "ext/audio_rt")) (shim (sh/path-join rt "windows/adsp_wasapi.c"))
+           (leaf (sh/path-join dir "wasapi.o")) (run (list "env" "ASAN_OPTIONS=detect_leaks=1" bin))
+           (link (lambda ((c-src str) (obj str)) -> (list str)
+                   (append (list cc "-std=c11" "-O1" "-g" "-fsanitize=address" (cat "-I" dir) (cat "-I" rt) c-src)
+                           (in-dir rt (list "native/adsp_fifo.c" "native/adsp_gate.c"))
+                           (in-dir dir (list "driver.o" "native.o" "core.o")) (list obj "-lm" "-o" bin))))
            (probe (sh/path-join dir "probe.c")))
       (write-file probe "int main(void) { return 0; }\n")
       (if (not (fx= (at (sh/exec-cmd (list cc "-fsanitize=address" probe "-o" bin) "") 0) 0))
         (progn (print "[SKIP] wasapi_leaf_s_test (AddressSanitizer): runtime not found") t)
         (progn
-          (must "link AddressSanitizer trace" (link (sh/path-join dir "wasapi.o")))
-          (check-trace "AddressSanitizer" (must "AddressSanitizer trace" (list bin)))
+          (must "link AddressSanitizer trace" (link shim leaf))
+          (check-trace "AddressSanitizer" (must "AddressSanitizer trace" run))
           (write-file src (plant text (vec "short block" "(return (+ ring_at (shl (* cap ci) 2)))" "(return (if (= ci 0) ring_at (+ ring_at 128)))")))
           (compile-leaf root src tgt "-O2" short (cat short ".h"))
-          (must "link short block" (link (cat short ".o")))
-          (let ((r (sh/exec-cmd (list bin) "")))
-            (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "AddressSanitizer: heap-buffer-overflow")
-                   (progn (print "[OK] wasapi_leaf_s_test (AddressSanitizer: short block heap-buffer-overflow)") t))
-                (error (cat "[FAIL] wasapi_leaf_s_test: short sample memory went unnoticed:\n" (at r 2))))))))))
+          (must "link short block" (link shim (cat short ".o")))
+          (let ((r (sh/exec-cmd run "")))
+            (if (or (fx= (at r 0) 0) (not (s/contains (at r 2) "heap-buffer-overflow")))
+              (error (cat "[FAIL] wasapi_leaf_s_test: short sample memory went unnoticed:\n" (at r 2))) nil))
+          (let ((copy (sh/path-join dir "rt/windows/adsp_wasapi.c")))
+            (write-file copy
+              (plant (read-file shim)
+                (vec "leaked retired buffers" "wasapi_free_ctx_bufs(r); " "")))
+            (must "link leaked retired buffers" (link copy leaf))
+            (let ((r (sh/exec-cmd run "")))
+              (if (or (fx= (at r 0) 0) (not (s/contains (at r 2) "LeakSanitizer: detected memory leaks")))
+                (error (cat "[FAIL] wasapi_leaf_s_test: leaked retired buffers went unnoticed:\n" (at r 2))) nil)))
+          (print "[OK] WASAPI sanitizers caught the short sample block and leaked retired buffers")
+          t)))))

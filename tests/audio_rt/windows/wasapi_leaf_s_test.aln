@@ -1,18 +1,19 @@
 ;;; tests/audio_rt/windows/wasapi_leaf_s_test.aln -- the WASAPI shim's C ABI on `adsp_wasapi_leaf_s.als`.
 ;;; The leaves compile and verify for both Linux architectures and Windows COFF at three optimization
 ;;; levels, the real C shim must reproduce the C-only trace over each host object and the default C copies,
-;;; and layout swaps, planted faults, AddressSanitizer and MinGW DLL links cover what traces can't see.
+;;; and AArch64 disassembly checks the memory orders of both the leaves and the C fallbacks.
+;;; Layout swaps, planted faults, AddressSanitizer and MinGW DLL links cover the remaining ABI checks.
 ;;; Prints [SKIP] for a missing tool and 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 (import bridges.leaf_suite_helpers :only (each host-target))
-(import windows.wasapi_build :only (leaf-src build-target check-trace trace build-host check-windows-link))
+(import windows.wasapi_build :only (leaf-src must check-a64-atomics build-target check-trace trace build-host check-windows-link))
 (import windows.wasapi_faults :only (leaf-faults copy-faults shim-faults check-layout-pins kill-leaf-faults private-tree kill-copy-faults check-asan))
 
 ;; Trace the shim over the leaf object of each optimization level, then over the C copies, and plant the faults.
-(def- run-host ((root str) (dir str) (cc str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-host ((root str) (dir str) (cc str) (tgt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((bin (sh/path-join dir "trace")) (inc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.h")))
     (build-host root dir cc tgt)
     (each (lambda ((opt str)) -> bool
@@ -29,13 +30,43 @@
                 (str (len (shim-faults))) " C shim faults killed)"))
     t))
 
+;; Cross-compile the standalone Windows C path to baseline AArch64 so detach uses inline LL/SC.
+(def- check-c-atomics ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((clang (find-tool "clang")) (llvm (find-tool "llvm-objdump"))
+         (objdump (or llvm (find-tool "aarch64-linux-gnu-objdump")))
+         (probe (sh/path-join dir "c-atomics")) (src (sh/path-join probe "probe.c")) (obj (sh/path-join probe "probe.o")))
+    (cond ((null clang) (print "[SKIP] wasapi_leaf_s_test (AArch64 C fallbacks): clang not found") t)
+          ((null objdump) (print "[SKIP] wasapi_leaf_s_test (AArch64 C fallbacks): llvm-objdump or aarch64-linux-gnu-objdump not found") t)
+          (t
+           (sh/mkdir-p probe)
+           ;; The other header inlines only need these declarations, so no target libc or SDK is needed.
+           (write-file (sh/path-join probe "string.h")
+             "#include <stddef.h>\nvoid *memcpy(void *, const void *, size_t);\nvoid *memset(void *, int, size_t);\n")
+           (write-file src
+             (cat "#include \"windows/adsp_wasapi.h\"\n"
+                  "void wasapi_c_publish(struct adsp_wasapi_shim *sh, struct adsp_wasapi_active_ctx *ctx) {\n"
+                  "  adsp_s_wasapi_publish(sh, ctx);\n}\n"
+                  "struct adsp_wasapi_active_ctx *wasapi_c_acquire(struct adsp_wasapi_shim *sh) {\n"
+                  "  return adsp_s_wasapi_acquire(sh);\n}\n"
+                  "struct adsp_wasapi_active_ctx *wasapi_c_detach(struct adsp_wasapi_shim *sh) {\n"
+                  "  return adsp_s_wasapi_detach(sh);\n}\n"))
+           (must "compile AArch64 C fallbacks"
+                 (list clang "--target=aarch64-linux-gnu" "-march=armv8-a" "-mno-outline-atomics" "-O2"
+                       "-std=c11" "-Wall" "-Werror" "-ffreestanding" "-nostdlibinc"
+                       "-D_WIN32" "-DADSP_WIN32_INLINE_LEAVES" "-UADSP_USE_WIN64_COFF_OBJ"
+                       "-I" probe "-I" (sh/path-join root "ext/audio_rt") "-c" src "-o" obj))
+           (check-a64-atomics obj "C fallback" "wasapi_c_" objdump (if llvm "--disassemble-symbols=" "--disassemble="))
+           (print "[OK] wasapi_leaf_s_test (AArch64 C fallbacks: publish stlr, acquire ldar, detach ldaxr/stlxr)")
+           t))))
+
 ;; Audit every target first, then trace and plant faults where the host and compiler allow.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (repo-root)) (tgt (host-target nil)) (cc (or (find-tool "clang") (find-tool "gcc"))))
     (sh/with-temp-dir "adsp-wasapi-leaf"
       (lambda ((tmp str)) -> i64
         (let ((dir (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp))) (nm (find-tool "nm")))
           (each (lambda ((t0 str)) -> bool (build-target root dir t0 nm)) (list "x86-64-linux" "aarch64-linux" "x86-64-windows"))
+          (check-c-atomics root dir)
           (check-windows-link root dir)
           (cond ((equal tgt "") (print "[SKIP] wasapi_leaf_s_test (C ABI trace): needs a Linux x86-64 or AArch64 host"))
                 ((null cc) (print "[SKIP] wasapi_leaf_s_test (C ABI trace): clang or gcc not found"))
