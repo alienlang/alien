@@ -1,0 +1,1425 @@
+;;; ext/ml/rt_aln/core/c_abi_gate.aln -- The one ingress gate for the in-process C ABI of the pure Alien ML runtime.
+;;;
+;;; The C library (ext/ml/alien_ml_rt_lib.c) has no such gate, and that is exactly the problem this module fixes.
+;;; Its ffi_enter_ex (lines 644-669) finds the slot, refuses a shut-down session for most callers and binds CUDA,
+;;; but it never looks at poison. Every export then remembers, or forgets, its own ffi_check_poison call, sometimes
+;;; three helpers deep. Reading all 66 declarations in ext/ml/rt_ffi_api.h and following each one to its helpers
+;;; gives the admission rules encoded below, and they aren't the five-operation list one might guess:
+;;;
+;;;   - Seventy-two exports take a session handle. Seven don't (abi_version, last_error, create, gpu_create,
+;;;     dlpack_abi_version, scratch_cas and alien_ml_ffi_dlpack_stats), so no session exists for them to be
+;;;     poisoned and they never come through here. Sixty come from rt_ffi_api.h and twelve from rt_dlpack.h.
+;;;   - Three exports need two operation kinds each, because the C admits one argument and refuses another.
+;;;     rpc and exec_cmd both run SHUTDOWN on a poisoned session, since they share ffi_rpc_locked and handle_line
+;;;     exempts that verb. pinned_free frees a host buffer (or NULL) but refuses a CUDA host buffer, which it
+;;;     couldn't drain safely. That makes 75 operation kinds for 72 exports.
+;;;   - Twelve kinds run on a poisoned session: the eight FFI kinds (session_id, stats, gpu_is_cuda, destroy,
+;;;     dw_close, rpc-shutdown, exec-cmd-shutdown and pinned-free-host) plus four DLPack kinds that never checked
+;;;     poison (dlpack-get-stream, dlpack-plan-stats, ctx-pool-stats and dlpack-plan-patch-stats). dw_close says so
+;;;     in its own comment ("Permit cleanup after SHUTDOWN or poisoning"), and dropping it would strand a
+;;;     stream's lease with no way to retry its cleanup.
+;;;   - Nine kinds also run after SHUTDOWN: the five FFI kinds plus the same four DLPack kinds, which entered
+;;;     with allow_closed true. Everything else gets RT_FFI_E_CLOSED, and closed beats poisoned, because
+;;;     ffi_enter ran before any poison check.
+;;;
+;;; Two things stay with the export layer, deliberately. Argument validation that the C does before or beside its
+;;; poison check keeps its own precedence there, so the gate answers one question well: may this operation run on
+;;; this session at all? Likewise rpc and exec_cmd translate a refusal into the wire's "ERR ... ERR_SESSION_POISONED"
+;;; line with an OK status, as the header promises, rather than leaking the gate's -10 to a protocol client. The
+;;; CUDA context bind also stays there, between the gate's two steps: cabi-enter-locked finds the slot and checks
+;;; closed while holding the lock, the adapter binds CUDA (failing with -11 on error), and only then does
+;;; cabi-check-poison refuse a poisoned session with -10 while keeping the lock held, so the caller can restore
+;;; its context and leave through a defer. That order matches ffi_enter_ex, whose bind ran before any poison
+;;; check, so a poisoned session whose context fails to bind answers -11, not -10.
+;;;
+;;; SHUTDOWN with a too-small reply buffer still closes the session in the C: ffi_rpc_locked reports overflow
+;;; (-4) for the caller yet sets slot closed when the verb was SHUTDOWN. cabi-shutdown! models exactly that: it
+;;; closes unconditionally once the SHUTDOWN verb was acknowledged, even when the reply that carried the
+;;; acknowledgement itself overflowed. A later upload then answers closed, never the earlier overflow.
+;;;
+;;; The table lives in one C block, like the tensor table and for a sharper reason: Alien's per-thread ffi-handle
+;;; table holds only 62 entries, so it couldn't represent the 64 contexts RT_FFI_MAX_CONTEXTS allows. A handle is
+;;; an odd token below 2^60 carrying its slot and a salted generation, so it fits a fixnum, never looks like an
+;;; aligned pointer, and a recycled slot can't be driven through an old token. Session ids are separate, monotonic
+;;; and stop where the C stops them.
+;;;
+;;; cabi-enter holds the table lock when it succeeds, as ffi_enter held g_ffi_mu, and the caller runs the export
+;;; and then calls cabi-leave with the same entry, through a defer if the body can raise. Every successful enter
+;;; issues a unique monotonic token recorded with its owning thread and requested operation in the slot, so leave,
+;;; release, poison, shutdown and record-error verify the exact token, generation, session and owner: a stale entry
+;;; from before a leave and re-enter can neither close nor unlock its replacement, and a poison check for another
+;;; operation is refused. The entered-only calls (poison, shutdown, release, record-error) expect that lock, while
+;;; creation and the error queries take it themselves and so must not run inside an entered call.
+;;;
+;;; Creation registers a payload the caller built, which keeps CUDA initialization and session directories out of
+;;; here; the export layer must still sync poison back with cabi-poison! before leaving a call that poisoned its
+;;; RtState, since this table can't see inside the payload. Destroy releases the slot to DESTROYING and clears its
+;;; payload before the caller frees that payload, then leaves; the caller must not free before that detach.
+;;;
+;;; Fork handling combines the owning pid with a MADV_WIPEONFORK epoch word in its own mmaped page (Linux advice 18).
+;;; That page is a separate page-sized mmap, never part of the header mapping, so a 16 KiB or 64 KiB kernel page
+;;; can never alias the header. The OS page size comes from getpagesize, the portable POSIX call that returns the
+;;; same answer on Linux glibc, Android Bionic and macOS Darwin, so no sysconf number is baked in. The mmap flags
+;;; and the wipe advice are picked by sysname: MAP_PRIVATE | MAP_ANONYMOUS is 0x22 on Linux and Android and 0x1002
+;;; on Darwin, and MADV_WIPEONFORK (18) exists only on Linux, where it is armed fail-closed, while Darwin skips
+;;; the advice and falls back to the pid word alone: a changed owner pid always triggers a full reset even when
+;;; the epoch word was never wiped, because the pid word alone proves a fork on those hosts. The first gate call
+;;; in a child abandons every inherited context: inherited handles answer RT_FFI_E_CLOSED, nothing is freed or
+;;; unlinked, and the child may create its own contexts in the same slots at the next generation. The epoch word
+;;; is zeroed by the kernel in the child even when the child reuses the parent pid (a new PID namespace where
+;;; both are 1), so fork is always detected. The fork reset claims the pid word with a compare and swap and then
+;;; re-checks the epoch before reconciling, so two first callers in a forked child with a reused pid can never
+;;; both reset and clobber the first caller's new session or held lock. A fork taken while the lock was held
+;;; leaves the table unusable for creation, and an inherited Vulkan context does the same, both as in the C.
+;;; Abandoned payloads stay available through cabi-take-abandoned! until their slots are reused, so the caller can
+;;; reclaim CPU heap without touching a driver. A slot mid-creation is never published as live until its payload
+;;; is complete, so a fork in that window never hands a child a null-payload slot to clean up. Destroy detaches
+;;; payloads to a DESTROYING state before they are freed, so a fork after the free never hands them back. The
+;;; error slots described below are cleared on reconcile, so a child never inherits a parent thread's error.
+;;;
+;;; The table header and the epoch page are one page each, kept per live table and pooled on destroy below.
+;;; Destroy marks the header DESTROYED atomically, drains every counted reader to zero, and then parks the
+;;; header, its epoch page and its slot payload on a bounded process-global free list (up to 16 tables), so
+;;; repeated create and destroy cycles reuse the same mappings and stay constant in address space and map count
+;;; instead of leaking two pages per cycle. Darwin has no table pool: each create and destroy keeps two pages,
+;;; because the pool needs MADV_WIPEONFORK on Linux and Darwin refuses it. A thread waiting on the header lock
+;;; or a later call through an old
+;;; table handle therefore only ever touches mapped memory and answers -1 cleanly instead of faulting, while the
+;;; payload is reclaimed once no reader remains. Readers use acquire-then-validate: validate the header, then
+;;; fetch_add the reader count, then re-check generation and live state with acquire ordering, undoing the
+;;; increment on mismatch. Reuse never stores zero to the reader count, so a late decrement from a stale reader
+;;; can only bring the count back to zero, never negative. Reuse bumps the header generation and the table
+;;; handle carries
+;;; it, so a stale handle from before a destroy can never drive the table that recycled the header. Past the
+;;; pool bound, destroy falls back to unmapping only the payload and keeping the header mapped, exactly as
+;;; before, so stale use stays safe in every case.
+;;;
+;;; Errors live per thread, as in the C's _Thread_local buffer, through a true pthread_key_t with the glibc
+;;; free destructor: a standalone malloc(536) block {table_ptr, table_gen, code, len, msg[512]} is allocated only
+;;; on error and only for the calling thread, so a reused header never shares a slot. Successful enter (except
+;;; session-id) and creation free the calling thread's block, so a success takes zero slots; every refusal and
+;;; record-error stores there; last-error queries read it back only when both the table identity and the
+;;; generation still match. Two threads failing concurrently keep distinct blocks, a dead thread's block is freed
+;;; by glibc so a recycled thread sees nothing, and table teardown never touches a live thread block. Stale
+;;; entries record to thread-local storage only. The TLS metadata sits at 181795028992 on Linux and at
+;;; 1099520016384 on Darwin, outside the macOS arm64 GPU carveout. iOS devices are not covered, and this Darwin
+;;; layout was not run on macOS.
+;;;
+;;; fork_guard owns the session and pin fork contract and the pthread_atfork handlers, while this module is the
+;;; C ABI export layer the export functions call. The export layer keeps its own table lock and fork
+;;; reconciliation through c_abi_gate; fork_guard stamps sessions and pins at fork time. The two never share a
+;;; lock, and c_abi_gate does not import fork_guard.
+;;;
+;;; The module imports nothing and keeps the few result and error values it returns locally, with the wire codes
+;;; clients already match, so it doesn't wait on a shared core module. The operation registry and its allowlist
+;;; predicates carry no effects of their own, but the module isn't a --caps none one: its atomics, pid, random
+;;; handle salt and mmap are exactly what make a handle safe across threads and forks. The process-global header
+;;; pool is a process-wide fixed-address mapping, the one piece of shared state the pure language cannot hold.
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app \
+;;;          --link-lib pthread --link-lib m
+
+(module core.c_abi_gate
+  (export RtErr make-RtErr RtErr-p RtErr-code RtErr-msg ERR-OOM rt-ok rt-err rt-ok? rt-err-code rt-err-msg
+          CabiTable make-cabitable cabitable-p cabitable-ptr cabitable-gen CabiEntry cabientry-p cabientry-status cabientry-slot cabientry-generation
+          cabientry-session-id cabientry-handle cabientry-payload cabientry-backend cabientry-singleton
+          cabientry-closed cabientry-poisoned cabientry-token cabientry-op
+          RT-FFI-ABI-VERSION RT-FFI-MAX-CONTEXTS RT-FFI-ERROR-BYTES RT-FFI-OK RT-FFI-SHUTDOWN RT-FFI-E-INVAL
+          RT-FFI-E-BUSY RT-FFI-E-CLOSED RT-FFI-E-OVERFLOW RT-FFI-E-RPC RT-FFI-E-OOM RT-FFI-E-STALE RT-FFI-E-DTYPE
+          RT-FFI-E-UNSUPPORTED RT-FFI-E-POISONED RT-FFI-E-CUDA RT-FFI-E-INIT
+          cabi-ops cabi-op-known? cabi-op-poison-allowed? cabi-op-closed-allowed?
+          cabi-table-new cabi-table-destroy! cabi-live-count cabi-take-abandoned!
+          cabi-create! cabi-enter cabi-enter-locked cabi-check-poison cabi-leave cabi-poison! cabi-shutdown!
+          cabi-release! cabi-copy-error! cabi-record-error! cabi-bind-fail! cabi-reply!
+          cabi-last-error cabi-table-last-error cabi-mmap-failed? cabi-fixed-flags-for cabi-wipe-advice-for cabi-tls-addr-for)
+
+  ;; Owning process id for fork reconciliation.
+  (extern-c c-getpid "getpid" () -> i32)
+  ;; Yield so contending threads do not spin hot.
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+  ;; Anonymous mappings for the header, the epoch page and the slot payload.
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  ;; Unmap of the slot payload once readers drain; the header and epoch stay mapped.
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  ;; Wipe advice for the epoch page; Linux only, skipped on Darwin.
+  (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (adv i32)) -> i32)
+  ;; Portable POSIX page size, identical on Linux glibc, Android Bionic and macOS Darwin.
+  (extern-c c-getpagesize "getpagesize" () -> i32)
+  ;; System name used to pick mmap flags and the wipe advice by operating system.
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  ;; Owning thread bits for entry tokens, compared to reject foreign-thread leaves, and the error-slot thread id.
+  (extern-c c-self "pthread_self" () -> i64)
+  ;; Probes the process-global header-pool tag as a path, so a thread that lost the creation race waits
+  ;; instead of reading a mapping nobody has published yet. A failure is an error, never a crash.
+  (extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+  ;; Per-thread error blocks, allocated only on error. The destructor for the pthread key is dlsym free.
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+  ;; pthread_key_t is unsigned int on Linux x86_64 and aarch64; the key itself lives in the metadata page.
+  (extern-c c-key-create "pthread_key_create" ((k c-ptr) (destr c-ptr)) -> i32)
+  (extern-c c-key-get "pthread_getspecific" ((k u32)) -> c-ptr)
+  (extern-c c-key-set "pthread_setspecific" ((k u32) (v c-ptr)) -> i32)
+
+  ;; Runtime error: a stable wire code for programs and a message for people. Table creation is this module's
+  ;; only fallible call in that shape, and it returns (ok . value) or (err . RtErr) like the rest of the runtime.
+  (struct RtErr (code str) (msg str))
+
+  ;; Host memory ran out.
+  (def ERR-OOM () -> str "ERR_OOM")
+
+  ;; Wraps a success value as (ok . v).
+  (def rt-ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Builds the failure (err . RtErr) from a wire code and a message.
+  (def rt-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-RtErr code msg)))
+
+  ;; True for a success result.
+  (def rt-ok? ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Returns the wire code of an error, or "" for a success result.
+  (def rt-err-code ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-code (cdr r))))
+
+  ;; Returns the message of an error, or "" for a success result.
+  (def rt-err-msg ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-msg (cdr r))))
+
+  ;; A context table: the address of its header page and the generation that header was on when this handle
+  ;; was issued. The runtime owns one and threads it through every export. Reuse bumps the header generation,
+  ;; so a stale handle from before a destroy fails the generation check instead of driving the new table.
+  (struct CabiTable (ptr int) (gen i64))
+
+  ;; What create or enter hands back. A failure carries only its status, with slot -1 and no payload, so a caller
+  ;; can't run work through a refusal by ignoring the status. Token is the entry's unique lock token, nonzero
+  ;; exactly while the lock is held for that entry, and op is the requested operation it entered with.
+  (struct CabiEntry
+    (status i64) (slot i64) (generation i64) (session-id i64) (handle i64) (payload int) (backend sym)
+    (singleton bool) (closed bool) (poisoned bool) (token i64) (op sym))
+
+  ;; Status codes, straight from ext/ml/rt_ffi_api.h. Clients already match on these numbers.
+
+  ;; The loaded library's ABI version.
+  (def RT-FFI-ABI-VERSION () -> i64 1)
+
+  ;; Live contexts the table holds at once.
+  (def RT-FFI-MAX-CONTEXTS () -> i64 64)
+
+  ;; Bytes in a stored error, terminator included, as in the C thread-local buffer.
+  (def RT-FFI-ERROR-BYTES () -> i64 512)
+
+  ;; Success.
+  (def RT-FFI-OK () -> i64 0)
+
+  ;; rpc acknowledged SHUTDOWN.
+  (def RT-FFI-SHUTDOWN () -> i64 1)
+
+  ;; A null or out-of-range argument, or a malformed request.
+  (def RT-FFI-E-INVAL () -> i64 -1)
+
+  ;; Another runtime, or the full 64, is already live.
+  (def RT-FFI-E-BUSY () -> i64 -2)
+
+  ;; The handle isn't a live runtime here, or SHUTDOWN was processed.
+  (def RT-FFI-E-CLOSED () -> i64 -3)
+
+  ;; A response or tensor doesn't fit the caller's buffer.
+  (def RT-FFI-E-OVERFLOW () -> i64 -4)
+
+  ;; The runtime answered ERR.
+  (def RT-FFI-E-RPC () -> i64 -5)
+
+  ;; An allocation failed.
+  (def RT-FFI-E-OOM () -> i64 -6)
+
+  ;; A stale or unknown tensor handle.
+  (def RT-FFI-E-STALE () -> i64 -7)
+
+  ;; A dtype mismatch or an unknown dtype code.
+  (def RT-FFI-E-DTYPE () -> i64 -8)
+
+  ;; Not available in-process, or not on this backend.
+  (def RT-FFI-E-UNSUPPORTED () -> i64 -9)
+
+  ;; A failure poisoned the session, so only cleanup and inspection remain.
+  (def RT-FFI-E-POISONED () -> i64 -10)
+
+  ;; A CUDA copy failed.
+  (def RT-FFI-E-CUDA () -> i64 -11)
+
+  ;; Backend, cache directory or session initialization failed.
+  (def RT-FFI-E-INIT () -> i64 -12)
+
+  ;; Operation kinds
+
+  ;; Every kind cabi-enter admits, in header order with each split export beside itself. The test keeps its own
+  ;; copy of this list, so adding an export without classifying it here fails there rather than passing quietly.
+  (def cabi-ops () -> (list sym)
+    (list 'session-id 'destroy 'rpc 'rpc-shutdown 'upload 'upload-f32 'upload-f32-from-f64 'write 'download
+          'download-f32 'download-f32-as-f64 'tensor-view 'tensor-ptr 'dlpack-export 'free 'stats 'plan-run
+          'paged-attn-step 'qgemm-step 'gpu-is-cuda 'exec-cmd 'exec-cmd-shutdown 'cuda-sync 'cgraph-begin 'cgraph-end
+          'cgraph-launch-fast 'cgraph-launch-ex 'cgraph-free 'upload-direct 'upload-async 'download-async
+          'upload-multi 'upload-multi-into 'download-multi 'ext-multi 'plan-run-handles 'plan-run-repeat
+          'pinned-alloc 'pinned-free-host 'pinned-free-cuda 'plan-sync-io 'dw-open 'dw-next-batch 'dw-close
+          'adam-clippy-step 'adam-clippy-v3-step 'shampoo-create 'shampoo-step 'shampoo-destroy
+          'rowwise-adagrad-step 'quant-matmul 'nccl-alltoall 'nccl-alltoallv 'nccl-comm-wait 'nccl-comm-sync
+          'swish-ln-prepare 'swish-ln-fwd 'swish-ln-bwd 'wgmma-prepare 'wgmma-jagged-attn-fwd 'wgmma-grouped-gemm
+          'fp8-lt-prepare 'fp8-lt-gemm-ex 'dlpack-set-stream 'dlpack-get-stream 'dlpack-wrap-cuda 'dlpack-rebind-cuda
+          'dlpack-from-dlpack 'dlpack-plan-run-ptrs 'dlpack-plan-stats 'ctx-set-pool-cap-mb 'ctx-trim-pool
+          'ctx-pool-stats 'dlpack-plan-patch-stats 'dlpack-load-ptx))
+
+  ;; True when op is a kind this gate knows. An unknown kind is a bug in the export layer, and it fails closed.
+  (def cabi-op-known? ((op sym)) -> bool
+    (not (null (member op (cabi-ops)))))
+
+  ;; True when op may run after SHUTDOWN. These are the C callers that passed allow_closed, plus session_id, which
+  ;; only looked the slot up and never asked whether it was open. The four DLPack kinds below entered the same
+  ;; way (ffi_enter_ex true, or the read-only plan path), so they run on closed sessions too.
+  (def cabi-op-closed-allowed? ((op sym)) -> bool
+    (not (null (member op (list 'session-id 'stats 'gpu-is-cuda 'destroy 'dw-close 'dlpack-get-stream
+                                'dlpack-plan-stats 'ctx-pool-stats 'dlpack-plan-patch-stats)))))
+
+  ;; True when op may run on a poisoned session: the closed nine, the two SHUTDOWN paths, and freeing a host
+  ;; buffer. The same four DLPack kinds never checked poison at all, so they run on poisoned sessions as well.
+  (def cabi-op-poison-allowed? ((op sym)) -> bool
+    (or (cabi-op-closed-allowed? op)
+        (not (null (member op (list 'rpc-shutdown 'exec-cmd-shutdown 'pinned-free-host))))))
+
+  ;; Position of op in the registry, or -1. The active entry keeps this in its slot so a poison check for
+  ;; another operation cannot borrow this entry's lock.
+  (def- op-index-at ((ops (list sym)) (op sym) (i i64)) -> i64
+    (cond ((null ops) -1) ((eq (car ops) op) i) (t (op-index-at (cdr ops) op (fx+ i 1)))))
+
+  ;; Index of op in the registry, or -1 when unknown.
+  (def- op-index ((op sym)) -> i64
+    (op-index-at (cabi-ops) op 0))
+
+  ;; Operation at registry index i, or none when out of range.
+  (def- index-op ((i i64)) -> sym
+    (if (or (fx< i 0) (fx>= i (len (cabi-ops)))) 'none (nth i (cabi-ops))))
+
+  ;; Table layout
+  ;; Header (one OS page, pooled on destroy): +0 magic, +8 lock u32, +16 owning pid, +24 fork state, +32 live
+  ;; count, +40 singleton live, +48 next session id, +56 handle salt, +64 table generation, +72 next entry
+  ;; token, +88 destroyed flag, +96 epoch page address, +104 page size, +112 payload address, +120 payload
+  ;; bytes, +128 reader count, +136 error sequence counter, +144 pool free-list link. The epoch page is a
+  ;; separate mmap of one OS page, so MADV_WIPEONFORK zeroes just that word and can never alias the header on
+  ;; a 16 KiB or 64 KiB page kernel.
+  ;; Payload (40960 B of context slots, pooled with the header): context slot i at payload + i*640: +0 state,
+  ;; +8 singleton, +16 closed, +24 poisoned, +32 generation, +40 session id, +48 handle, +56 payload, +64
+  ;; backend, +72 active token, +80 owning thread bits, +88 active operation index. The pool page holds: +0
+  ;; magic, +16 owner pid, +24 free-list head, +32 free count, +64 tag, with its lock at +65536 (mutex) and
+  ;; fork flag at +65600. The pool mapping is 128 KiB for every page size, so only one page is touched on each
+  ;; half and the rest costs virtual space alone. Errors are not in this payload: each thread owns one
+  ;; malloc(536) block {table_ptr u64, table_gen u64, code i32, len u32, msg[512]} behind a pthread key, with
+  ;; both identity words required for a report or clear, whose value lives in the metadata page at +24 (u32), with state at +8 and owner pid at +16.
+
+  ;; Tag in the header, so a stale or foreign pointer isn't treated as a table.
+  (def- cabi-magic () -> i64 1128481601)
+
+  ;; Byte offset of slot i inside the payload mapping.
+  (def- slot-off ((i i64)) -> i64
+    (fx* i 640))
+
+  ;; Slot states. An abandoned slot keeps its payload for the caller to reclaim, but no handle reaches it.
+  ;; A destroying slot had its payload detached before the caller freed it, so a fork there hands nothing back.
+  (def- st-free () -> i64 0)
+  (def- st-live () -> i64 1)
+  (def- st-abandoned () -> i64 2)
+  (def- st-creating () -> i64 3)
+  ;; Slot whose payload was detached by cabi-release!; the lock is still held until cabi-leave.
+  (def- st-destroying () -> i64 4)
+
+  ;; Bytes of the 64-slot payload: 40960 of context slots, with no error region left in the payload.
+  (def- payload-bytes () -> i64 40960)
+
+  ;; Bounded pool: at most this many destroyed tables stay mapped for reuse. Past the bound, destroy unmaps
+  ;; the payload and keeps only the header page, exactly as before.
+  (def- pool-max () -> i64 16)
+
+  ;; Tag in the pool page, distinct from the table magic.
+  (def- pool-magic () -> i64 1128481602)
+
+  ;; Fixed address of the process-wide header pool: eight MiB past the path-guard table at 181778251776
+  ;; (core/path_guard.aln), and sixteen MiB past the cpu registry at 181769863168 (cpu/rt_iface.aln), so the
+  ;; three mappings can never collide. Like those two, it sits outside the ranges the kernel picks from.
+  (def- pool-addr () -> int 181786640384)
+
+  ;; Lock half of the pool mapping, 64 KiB further (the largest page size). The kernel zeroes this half in
+  ;; every forked child; see pool-lock!.
+  (def- pool-lock () -> int (+ (pool-addr) 65536))
+
+  ;; Bytes of the pool mapping: two 64 KiB halves, data then lock.
+  (def- pool-bytes () -> i64 131072)
+
+  ;; Probe tag whose first byte is '/', so access() can read it as a path. Distinct from both registry tags,
+  ;; it lives in the pool page at offset 64 beside the magic and the free list; see pool-wait.
+  (def- pool-tag () -> i64 362023888289839)
+
+  ;; Fork states, numbered as the C numbers them.
+  (def- fork-abandoned () -> i64 1)
+  (def- fork-unusable () -> i64 2)
+  (def- fork-vulkan () -> i64 3)
+
+  ;; Largest generation a slot issues. Seven low bits carry the slot and the odd bit, so 53 bits of generation
+  ;; keep every handle below 2^60.
+  (def- gen-max () -> i64 9007199254740991)
+
+  ;; Largest session id, which leaves an id and its handle both inside a fixnum.
+  (def- sid-max () -> i64 576460752303423487)
+
+  ;; Reads the i64 at offset off.
+  (def- get ((p int) (off i64)) -> i64 !ffi
+    (ffi-read-i64-fx p off))
+
+  ;; Writes the i64 at offset off.
+  (def- put! ((p int) (off i64) (v i64)) -> nil !ffi
+    (ffi-write-i64 p off v))
+
+  ;; Address of the slot payload mapping, read from the header so the header itself stays safe after destroy.
+  (def- payload-base ((p int)) -> int !ffi
+    (ffi-read-ptr p 112))
+
+  ;; Reads field f of slot i, where f is a byte offset inside the slot.
+  (def- sget ((p int) (i i64) (f i64)) -> i64 !ffi
+    (ffi-read-i64-fx (payload-base p) (fx+ (slot-off i) f)))
+
+  ;; Writes field f of slot i.
+  (def- sput! ((p int) (i i64) (f i64) (v i64)) -> nil !ffi
+    (ffi-write-i64 (payload-base p) (fx+ (slot-off i) f) v))
+
+  ;; True when tbl points at a header this module made, on the generation this handle was issued for. A
+  ;; destroyed header fails on its magic; a recycled header fails on its bumped generation. Both words are
+  ;; re-read with acquire ordering after the caller has already incremented the reader count.
+  (def- table-ok? ((tbl CabiTable)) -> bool !ffi
+    (and (not (= (cabitable-ptr tbl) 0)) (= (ffi-atomic-load-acq-i64 (cabitable-ptr tbl) 0) (cabi-magic))
+         (= (ffi-atomic-load-acq-i64 (cabitable-ptr tbl) 64) (cabitable-gen tbl))))
+
+  ;; True when the header no longer names a live table. The header stays mapped, so this never faults. The
+  ;; dead flag is also an acquire read, so a reader that validates after incrementing sees a destroy.
+  (def- table-dead? ((p int)) -> bool !ffi
+    (or (not (= (ffi-atomic-load-acq-i64 p 0) (cabi-magic))) (not (= (ffi-atomic-load-acq-i64 p 88) 0))))
+
+  ;; Current number of counted readers draining the payload, held in 32 bits so the counter stays fixnum sized.
+  (def- readers-get ((p int)) -> i64 !ffi
+    (ffi-atomic-load-acq-u32 p 128))
+
+  ;; Registers this thread as a payload reader by atomic fetch_add, pinning the payload for destroy. The
+  ;; caller already validated the header and must re-validate generation and live state after this increment,
+  ;; undoing it on mismatch. Nothing ever stores directly to the count except fork reconciliation in a
+  ;; child where no other thread can hold a reader, so the count can only move by balanced pairs.
+  (def- readers-inc! ((p int)) -> nil !ffi
+    (progn (ffi-atomic-xadd-u32! p 128 1) nil))
+
+  ;; Unregisters this thread as a payload reader by atomic fetch_sub (the wrapped-around increment). A late
+  ;; reader that validated after a destroy undoes its own increment, bringing the count back to zero.
+  (def- readers-dec! ((p int)) -> nil !ffi
+    (progn (ffi-atomic-xadd-u32! p 128 4294967295) nil))
+
+  ;; Yields until every counted reader has drained, then the payload may be pooled or unmapped. Only a zero
+  ;; count lets destroy park the header; because stale readers undo their own increment, the count never
+  ;; wraps negative and never races a later reuse.
+  (def- drain-readers! ((p int)) -> nil !ffi
+    (if (fx= (readers-get p) 0)
+      nil
+      (progn (c-sched-yield) (drain-readers! p))))
+
+  ;; Backend code for a symbol, or -1. Only Vulkan changes fork behaviour, but the entry reports all three.
+  (def- backend-code ((backend sym)) -> i64
+    (cond ((eq backend 'cpu) 0) ((eq backend 'cuda) 1) ((eq backend 'vulkan) 2) (t -1)))
+
+  ;; Symbol for a stored backend code.
+  (def- code-backend ((code i64)) -> sym
+    (cond ((fx= code 1) 'cuda) ((fx= code 2) 'vulkan) (t 'cpu)))
+
+  ;; The dual error channel
+
+  ;; The text a C buffer would hold for msg: everything before its first NUL, cut to 511 bytes. The C formatted
+  ;; into char err[512] with vsnprintf, and a caller buffer can't recover bytes that never survived that.
+  (def- error-text ((msg str)) -> str
+    (let* ((nul (bytes-find-byte msg 0 0))
+           (end (if (fx< nul 0) (len msg) nul)))
+      (sub msg 0 (if (fx> end 511) 511 end))))
+
+  ;; Copies msg into buf[0..cap) as a NUL-terminated C string and returns status, which is the whole contract in
+  ;; one call: a number programs match on, and text people read. A null buffer or a cap below 1 writes nothing,
+  ;; a cap of 1 writes only the terminator, and anything longer truncates with its terminator inside the cap.
+  (def cabi-copy-error! ((status i64) (msg str) (buf int) (cap i64)) -> i64 !ffi
+    (let* ((text (error-text msg))
+           (room (if (fx<= cap 0) 0 (fx- cap 1)))
+           (n (if (fx> (len text) room) room (len text))))
+      (if (or (<= buf 0) (fx<= cap 0))
+        status
+        (progn
+          (if (fx> n 0) (ffi-write-bytes buf n (sub text 0 n)) nil)
+          (ffi-write-u8 buf n 0)
+          status))))
+
+  ;; Tag in the metadata page, distinct from the table and pool magics.
+  (def- tls-magic () -> i64 1128481603)
+
+  ;; Fixed address of the process-wide error metadata: eight MiB past the header pool at 181786640384, so
+  ;; neither the pool nor the earlier tables can collide with it. One mapping serves every thread and table.
+  (def- tls-addr () -> int 181795028992)
+
+  ;; Bytes of the metadata mapping: two 64 KiB halves, data then fork epoch, as with the pool.
+  (def- tls-bytes () -> i64 131072)
+
+  ;; Probe tag whose first byte is '/', so access() can read it as a path. Distinct from the pool tag.
+  (def- tls-tag () -> i64 362023888355375)
+
+  ;; True on macOS and iOS, where mmap flags and RTLD_DEFAULT differ from Linux.
+  (def- darwin-host? () -> bool !ffi
+    (equal (host-sysname) "Darwin"))
+
+  ;; Fixed-address mmap flags for a system name: Linux MAP_PRIVATE|MAP_ANON|MAP_FIXED_NOREPLACE (1048610),
+  ;; Darwin MAP_PRIVATE|MAP_ANON as a hint only (4098). Darwin never passes MAP_FIXED (4114): a fixed map
+  ;; overwrote the existing page on every call, wiping stored errors and leaking pthread keys, while the
+  ;; hint lets an occupied address map elsewhere, unmap the miss and wait for the tag. The Linux value is
+  ;; byte-identical to the old constant, so Linux behaviour is unchanged.
+  (def cabi-fixed-flags-for ((sys str)) -> i64
+    (if (equal sys "Darwin") 4098 1048610))
+
+  ;; Wipe advice for a system name: Linux MADV_WIPEONFORK (18), Darwin -1 meaning skip the madvise call.
+  ;; Darwin refuses advice 18, so the caller must not invoke it there and relies on the owner pid word alone
+  ;; to detect a fork. The Linux value is identical to the old constant.
+  (def cabi-wipe-advice-for ((sys str)) -> i64
+    (if (equal sys "Darwin") -1 18))
+
+  ;; Fixed TLS metadata address for a system name: Linux keeps 181795028992 byte-for-byte unchanged, Darwin
+  ;; uses 1099520016384 just above 1 TiB, outside the macOS arm64 64 to 448 GiB GPU carveout. iOS devices are
+  ;; not covered, and this Darwin layout was not run on macOS. The fast path never calls this with the host
+  ;; name; it probes both fixed addresses directly.
+  (def cabi-tls-addr-for ((sys str)) -> int
+    (if (equal sys "Darwin") 1099520016384 181795028992))
+
+  ;; Fixed-address mmap flags for this host. Matches mmap-extent base flags with the fixed bit per host.
+  (def- fixed-flags () -> i64 !ffi
+    (cabi-fixed-flags-for (host-sysname)))
+
+  ;; RTLD_DEFAULT for dlsym: -2 on Darwin, 0 on Linux and Android. The free destructor resolves here.
+  (def- rtld-default () -> int !ffi
+    (if (darwin-host?) 18446744073709551614 0))
+
+  ;; Bytes of one thread error block: table pointer u64, table generation u64, code i32, len u32, msg[512].
+  (def- block-bytes () -> i64 536)
+
+  ;; Waits briefly for the thread that mapped the metadata page to tag it, as pool-wait does for the pool.
+  ;; A failure is an error, never a crash, and error storage degrades to nothing while unmapped. Both fixed
+  ;; addresses are probed without uname, so a Linux hit still costs one access exactly as before.
+  (def- tls-wait ((tries i64)) -> int !ffi
+    (cond
+      ((and (fx= (c-access (+ (tls-addr) 64) 0) 0)
+            (= (ffi-atomic-load-acq-i64 (tls-addr) 64) (tls-tag)))
+       (tls-addr))
+      ((and (fx= (c-access (+ (cabi-tls-addr-for "Darwin") 64) 0) 0)
+            (= (ffi-atomic-load-acq-i64 (cabi-tls-addr-for "Darwin") 64) (tls-tag)))
+       (cabi-tls-addr-for "Darwin"))
+      ((fx= tries 0) 0)
+      (t (c-sched-yield) (tls-wait (fx- tries 1)))))
+
+  ;; Maps the metadata page for this process at its fixed address with per-host fixed flags, so exactly one
+  ;; thread creates it and no mapping is ever replaced. The fork epoch half is armed with MADV_WIPEONFORK
+  ;; on Linux and skipped on Darwin (Darwin refuses 18), with fork detection falling back to the owner pid
+  ;; alone there. The wipe result is ignored here: storage still works when the advice is unavailable. A
+  ;; later call finds no address and waits for the tag.
+  (def- tls-reg! () -> int !ffi
+    (let* ((target (cabi-tls-addr-for (host-sysname)))
+           (q (c-mmap target (tls-bytes) 3 (fixed-flags) -1 0)))
+      (cond
+        ((= q target)
+         (progn (if (fx= (cabi-wipe-advice-for (host-sysname)) 18) (c-madvise (+ target 65536) 65536 18) nil)
+                (put! q 0 (tls-magic))
+                (ffi-atomic-store-rel-i64! q 8 0)
+                (ffi-atomic-store-rel-i64! q 16 (c-getpid))
+                (ffi-atomic-store-rel-i64! (+ q 65536) 0 0)
+                (ffi-atomic-store-rel-i64! q 64 (tls-tag))
+                target))
+        (t (if (or (= q -1) (u64= q 18446744073709551615) (= q 0)) 0 (c-munmap q (tls-bytes)))
+           (tls-wait 100)))))
+
+  ;; The metadata page, creating it on first use. It stays mapped for the life of the process. The fast path
+  ;; probes the tag first, so a mapped page costs one access and one tagged read with no mmap and no uname.
+  ;; A miss falls through to the cold path that maps with per-host flags.
+  (def- tls-ensure () -> int !ffi
+    (let ((q (tls-wait 0)))
+      (if (= q 0) (tls-reg!) q)))
+
+  ;; Drops one thread block: clears the specific value first, then frees, so thread exit cannot free twice.
+  (def- tls-drop! ((key i64) (blk int)) -> nil !ffi
+    (if (= blk 0) nil (progn (c-key-set key 0) (c-free blk) nil)))
+
+  ;; Clears this thread's inherited error after a fork. The epoch word in the wiped half is zero in a child
+  ;; and 1 in the creator; the compare-and-swap winner clears its own specific value and records the child
+  ;; pid. A changed owner pid (Darwin skips the wipe) clears the same way without the epoch race. A fork
+  ;; during key creation leaves state 99 from a dead thread; the winner resets it to 0 and re-initializes.
+  ;; A child that inherits state 0 (no key yet) with a changed pid records the child pid and returns, so it
+  ;; never spins waiting for a wipe that Darwin never delivers. Either way the forking thread reads back an
+  ;; empty error in the child, and the parent is untouched.
+  (def- tls-fork-reset! ((q int)) -> nil !ffi
+    (let* ((epoch (ffi-atomic-load-acq-i64 (+ q 65536) 0))
+           (pid (c-getpid))
+           (stored (ffi-atomic-load-acq-i64 q 16))
+           (state (ffi-atomic-load-acq-i64 q 8)))
+      (cond
+        ((and (= epoch 1) (= stored pid)) nil)
+        ((and (= epoch 1) (= state 2))
+         (let ((blk (c-key-get (ffi-read-u32 q 24))))
+           (progn (tls-drop! (ffi-read-u32 q 24) blk)
+                  (ffi-atomic-store-rel-i64! q 16 pid) nil)))
+        ((and (= epoch 1) (= state 99))
+         (progn (ffi-atomic-cas-i64! q 8 99 0)
+                (ffi-atomic-store-rel-i64! q 16 pid) nil))
+        ((and (= epoch 1) (= state 0))
+         (progn (ffi-atomic-store-rel-i64! q 16 pid) nil))
+        ((= (ffi-atomic-cas-i64! (+ q 65536) 0 0 1) 0)
+         (progn
+           (if (= state 2) (tls-drop! (ffi-read-u32 q 24) (c-key-get (ffi-read-u32 q 24))) nil)
+           (if (= state 99) (ffi-atomic-cas-i64! q 8 99 0) nil)
+           (ffi-atomic-store-rel-i64! q 16 pid) nil))
+        (t (progn (c-sched-yield) (tls-fork-reset! q))))))
+
+  ;; The pthread key for this process, creating it once with the per-host RTLD_DEFAULT free destructor.
+  ;; State 0 is uninitialized, 99 is creating, and 2 is ready; exactly one thread wins the 0-to-99 compare and
+  ;; swap and stores the key as u32, while the rest spin until 2. A failed create retries on the next call, and
+  ;; an unmapped page answers -1 so error storage degrades to nothing instead of crashing.
+  (def- tls-key-inner ((q int)) -> i64 !ffi
+    (let ((state (ffi-atomic-load-acq-i64 q 8)))
+      (cond
+        ((= state 2) (ffi-read-u32 q 24))
+        ((= state 99) (progn (c-sched-yield) (tls-key-inner q)))
+        ((= (ffi-atomic-cas-i64! q 8 0 99) 0)
+         (let ((rc (c-key-create (+ q 24) (c-dlsym (rtld-default) "free"))))
+           (if (fx= rc 0)
+             (progn (ffi-atomic-store-rel-i64! q 8 2) (ffi-read-u32 q 24))
+             (progn (ffi-atomic-store-rel-i64! q 8 0) -1))))
+        (t (progn (c-sched-yield) (tls-key-inner q))))))
+
+  ;; The pthread key for this process, or -1 when the metadata page cannot be mapped.
+  (def- tls-key () -> i64 !ffi
+    (let ((q (tls-ensure)))
+      (if (= q 0) -1 (progn (tls-fork-reset! q) (tls-key-inner q)))))
+
+  ;; Stores status and msg as this thread's last error for table tbl-ptr at generation gen, in a standalone
+  ;; malloc(536) block owned by this thread alone. The header word is passed by the caller, never read here,
+  ;; so a stale entry records here while holding no lock and a live lock holder can never lose its error to
+  ;; it. The block tags both identity words; reads and clears require both to match. An allocation failure
+  ;; stores nothing; the caller buffer still carries the refusal.
+  (def- tls-store! ((tbl-ptr int) (gen i64) (status i64) (msg str)) -> nil !ffi
+    (let ((key (tls-key)))
+      (if (fx= key -1)
+        nil
+        (let ((old (c-key-get key)))
+          (progn (tls-drop! key old)
+                 (let ((blk (c-malloc (block-bytes))))
+                   (if (= blk 0)
+                     nil
+                     (let ((text (error-text msg)))
+                       (progn (ffi-write-ptr blk 0 tbl-ptr)
+                              (ffi-write-i64 blk 8 gen)
+                              (ffi-write-i32 blk 16 status)
+                              (ffi-write-i32 blk 20 (len text))
+                              (ffi-memset (ffi-ptr-add blk 24) 0 512)
+                              (if (fx> (len text) 0) (ffi-write-bytes (ffi-ptr-add blk 24) (len text) text) nil)
+                              (c-key-set key blk) nil)))))))))
+
+  ;; Frees this thread's block when it belongs to tbl-ptr at gen, as ffi_enter cleared it except for
+  ;; session-id, which never touches it. A success takes zero slots: when no block exists nothing is
+  ;; allocated, and another table at the same generation is left for its own queries. When no key exists
+  ;; there is nothing to clear.
+  (def- tls-clear! ((tbl-ptr int) (gen i64)) -> nil !ffi
+    (let ((key (tls-key)))
+      (if (fx= key -1)
+        nil
+        (let ((blk (c-key-get key)))
+          (if (or (= blk 0) (not (= (ffi-read-ptr blk 0) tbl-ptr)) (not (fx= (ffi-read-i64 blk 8) gen)))
+            nil
+            (tls-drop! key blk))))))
+
+  ;; Copies this thread's stored error for tbl-ptr at gen out and returns its status. A missing block,
+  ;; another table, another generation, or no key answers 0 and "". No table memory is read, so teardown of
+  ;; that table never frees or disturbs a live thread block.
+  (def- tls-read ((tbl-ptr int) (gen i64) (buf int) (cap i64)) -> i64 !ffi
+    (let ((key (tls-key)))
+      (if (fx= key -1)
+        (cabi-copy-error! 0 "" buf cap)
+        (let ((blk (c-key-get key)))
+          (if (or (= blk 0) (not (= (ffi-read-ptr blk 0) tbl-ptr)) (not (fx= (ffi-read-i64 blk 8) gen)))
+            (cabi-copy-error! 0 "" buf cap)
+            (let ((text (ffi-read-cstr (ffi-ptr-add blk 24) 512)))
+              (cabi-copy-error! (ffi-read-i32 blk 16) (if (stringp text) text "") buf cap)))))))
+
+  ;; Exact C texts, because clients and logs already read these strings.
+  (def- msg-not-live () -> str "ERR_CLOSED not a live in-process runtime")
+  (def- msg-shut-down () -> str "ERR_CLOSED session was shut down")
+  (def- msg-poisoned () -> str "ERR_SESSION_POISONED session is poisoned")
+
+  ;; A refusal, with nothing in it a caller could use by mistake.
+  (def- entry-fail ((status i64)) -> CabiEntry
+    (make-cabientry status -1 0 0 0 0 'none nil nil nil 0 'none))
+
+  ;; Fork reconciliation and the lock
+
+  ;; True when some slot in i.. is in state, optionally only counting Vulkan slots.
+  (def- any-slot? ((p int) (i i64) (state i64) (vulkan bool)) -> bool !ffi
+    (cond
+      ((fx>= i 64) nil)
+      ((and (fx= (sget p i 0) state) (or (not vulkan) (fx= (sget p i 64) 2))) t)
+      (t (any-slot? p (fx+ i 1) state vulkan))))
+
+  ;; Abandons every live slot from i on for a forked child. A live slot with a null payload was never published,
+  ;; so it becomes free instead of abandoned. A mid-creation slot was never complete, so it becomes free too.
+  ;; A destroying slot already detached its payload, so it also becomes free and hands nothing back. Payloads,
+  ;; generations and session ids stay put, since the parent still owns what they name.
+  (def- abandon-slots! ((p int) (i i64)) -> nil !ffi
+    (if (fx>= i 64)
+      nil
+      (progn
+        (let ((state (sget p i 0)) (payload (ffi-read-ptr (payload-base p) (fx+ (slot-off i) 56))))
+          (cond
+            ((and (fx= state (st-live)) (not (= payload 0)))
+             (progn (sput! p i 0 (st-abandoned)) (sput! p i 16 0) (sput! p i 24 0)
+                    (sput! p i 72 0) (sput! p i 80 0) (sput! p i 88 -1)))
+            ((or (fx= state (st-live)) (fx= state (st-creating)) (fx= state (st-destroying)))
+             (progn (sput! p i 0 (st-free)) (sput! p i 16 0) (sput! p i 24 0)
+                    (sput! p i 72 0) (sput! p i 80 0) (sput! p i 88 -1) (sput! p i 48 0)
+                    (ffi-write-ptr (payload-base p) (fx+ (slot-off i) 56) 0)))
+            (t nil)))
+        (abandon-slots! p (fx+ i 1)))))
+
+  ;; Address of this table's wipe epoch word, in its own dedicated page mapping.
+  (def- epoch-ptr ((p int)) -> int !ffi
+    (ffi-read-ptr p 96))
+
+  ;; The wipe epoch: nonzero in the creating process, zeroed by the kernel in a forked child.
+  (def- epoch-get ((p int)) -> i64 !ffi
+    (get (epoch-ptr p) 0))
+
+  ;; Arms the wipe epoch for the owning process. A later fork zeroes it again and is still detected.
+  (def- epoch-set! ((p int) (v i64)) -> nil !ffi
+    (put! (epoch-ptr p) 0 v))
+
+  ;; Brings an inherited table into this process. A held lock means another thread was inside a call when the
+  ;; fork happened, so the registries behind the payloads may be half-updated and creation stays refused. The
+  ;; wipe epoch is re-armed here, so a later fork zeroes it again and is still detected. The reader count and the
+  ;; lock are zeroed too, since the other threads that held them do not exist in the child.
+  (def- reconcile-fork! ((p int)) -> nil !ffi
+    (let* ((held (not (fx= (ffi-atomic-load-acq-u32 p 8) 0)))
+           (was (get p 24))
+           (live (any-slot? p 0 (st-live) nil))
+           (vulkan (any-slot? p 0 (st-live) t)))
+      (abandon-slots! p 0)
+      (put! p 32 0)
+      (put! p 40 0)
+      ;; Only a child may store directly to the reader count: its other threads do not exist, and the pid
+      ;; compare-and-swap winner runs before any reader increments, so no increment can be skipped.
+      (ffi-atomic-store-rel-u32! p 128 0)
+      (epoch-set! p 1)
+      (put! p 24 (cond ((or held (fx= was (fork-unusable))) (fork-unusable))
+                       ((or vulkan (fx= was (fork-vulkan))) (fork-vulkan))
+                       (live (fork-abandoned))
+                       (t was)))
+      (ffi-atomic-store-rel-u32! p 8 0)))
+
+  ;; Reconciles the table when this process didn't own it last. The pid word carries the negated pid while one
+  ;; thread reconciles, so threads that arrive during that window wait instead of reading a half-abandoned table.
+  ;; A zeroed wipe epoch means the kernel forked us even though the pid still matches (PID 1 in a new PID
+  ;; namespace), so that case reconciles as well. A changed owner pid always reconciles, even when the epoch
+  ;; word was never wiped (Darwin skips the wipe advice), because the pid change alone proves a fork. Only a
+  ;; reused pid defers to the epoch, and the swap winner re-checks it before reconciling: with a reused pid
+  ;; the winner's first read of a zero epoch can be stale, and a second winner whose own read predates the
+  ;; first reset would otherwise reconcile again and clobber the first caller's new session or held lock.
+  (def- ensure-pid! ((p int)) -> nil !ffi
+    (let* ((pid (c-getpid))
+           (cur (ffi-atomic-load-acq-i64 p 16))
+           (wipe (epoch-get p)))
+      (cond
+        ((and (= cur pid) (not (fx= wipe 0))) nil)
+        ((= cur (- 0 pid)) (progn (c-sched-yield) (ensure-pid! p)))
+        ((= (ffi-atomic-cas-i64! p 16 cur (- 0 pid)) cur)
+         (if (or (not (= cur pid)) (fx= (epoch-get p) 0))
+           (progn (reconcile-fork! p) (ffi-atomic-store-rel-i64! p 16 pid) nil)
+           (progn (ffi-atomic-store-rel-i64! p 16 pid) nil)))
+        (t (ensure-pid! p)))))
+
+  ;; Takes the lock, yielding while another thread runs an export. Exports can be long, so this doesn't spin hot.
+  ;; Returns true when held and the table is alive on this handle's generation, false when the table was
+  ;; destroyed or its header recycled under this handle (lock released if held). The generation and dead flag
+  ;; are re-read with acquire ordering on every spin, because each waiter already incremented the reader
+  ;; count: a waiter racing destroy and reuse exits instead of locking the new table. Destroy waits for every
+  ;; waiter to drain before the payload is pooled.
+  (def- lock-spin! ((tbl CabiTable) (p int)) -> bool !ffi
+    (cond
+      ((not (table-ok? tbl)) nil)
+      ((table-dead? p) nil)
+      ((fx= (ffi-atomic-cas-u32! p 8 0 1) 0)
+       (if (and (table-ok? tbl) (not (table-dead? p)))
+         t
+         (progn (ffi-atomic-store-rel-u32! p 8 0) nil)))
+      (t (progn (c-sched-yield) (lock-spin! tbl p)))))
+
+  ;; Reconciles any fork, registers as a reader, then takes the lock. True means held and alive for the caller
+  ;; to use and unlock; false means the table was destroyed and the registration is already undone. The fork
+  ;; check runs before the registration so a child reset cannot clobber this thread's own count, and the
+  ;; spin re-validates generation and state with acquire ordering after the increment.
+  (def- lock! ((tbl CabiTable) (p int)) -> bool !ffi
+    (progn (ensure-pid! p) (readers-inc! p)
+           (if (lock-spin! tbl p) t (progn (readers-dec! p) nil))))
+
+  ;; Releases the lock with release ordering, publishing everything the call edited, then unregisters.
+  (def- unlock! ((p int)) -> nil !ffi
+    (ffi-atomic-store-rel-u32! p 8 0)
+    (readers-dec! p)
+    nil)
+
+  ;; Creation
+
+  ;; Folds random bytes into an integer, for the handle salt.
+  (def- bytes-int ((b str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len b)) acc (bytes-int b (fx+ i 1) (fx+ (fx* acc 256) (byte b i)))))
+
+  ;; OS page size from getpagesize, or 0 when it is not a plausible power of two.
+  (def- page-size () -> i64 !ffi
+    (let ((ps (c-getpagesize)))
+      (if (or (fx< ps 1024) (fx> ps 1048576) (not (fx= (fxand ps (fx- ps 1)) 0))) 0 ps)))
+
+  ;; System name from uname, or "" when the call fails. Picks mmap flags and wipe behavior by host. The buffer
+  ;; holds 2048 bytes because Darwin's struct utsname is 1280 bytes and a 512-byte buffer would truncate names.
+  (def- host-sysname () -> str !ffi
+    (let ((b (ffi-alloc-buf 2048)))
+      (if (fx= (c-uname b) 0)
+        (let ((txt (ffi-read-cstr b 2048)))
+          (progn (ffi-free-buf b 2048) (if (stringp txt) txt "")))
+        (progn (ffi-free-buf b 2048) ""))))
+
+  ;; Maps one anonymous extent. MAP_PRIVATE | MAP_ANONYMOUS is 0x1002 on Darwin and 0x22 on Linux and Android.
+  (def- mmap-extent ((n i64)) -> int !ffi
+    (if (equal (host-sysname) "Darwin") (c-mmap 0 n 3 4098 -1 0) (c-mmap 0 n 3 34 -1 0)))
+
+  ;; True when the epoch page is wiped on fork after this call. Linux arms MADV_WIPEONFORK (18); Darwin skips it.
+  (def- wipe-armed! ((epoch int) (pagesz i64)) -> bool !ffi
+    (if (equal (host-sysname) "Darwin") t (fx= (c-madvise epoch pagesz 18) 0)))
+
+  ;; True when an mmap result is failure: MAP_FAILED as text, as the unsigned max word, or null. Exported
+  ;; because the unsigned-word arm is a host diagnostic worth testing directly.
+  (def cabi-mmap-failed? ((p int)) -> bool
+    (or (= p -1) (u64= p 18446744073709551615) (= p 0)))
+
+  ;; Frees the payload mapping of a partially built table. The header and epoch are never unmapped here.
+  (def- unmap-payload! ((payload int) (bytes i64)) -> nil !ffi
+    (progn (c-munmap payload bytes) nil))
+
+  ;; The bounded process-global header pool. Same shape as the cpu registry (cpu/rt_iface.aln) and the
+  ;; path-guard table (core/path_guard.aln): a process-wide fixed-address mapping, a '/'-tagged probe, and
+  ;; a lock half the kernel wipes on fork. Exactly one thread creates it, and the pool never splits.
+
+  ;; Wait briefly for the thread that mapped the pool to tag it. access() reads the tag as a path, so
+  ;; memory of someone else that cannot be read is an error and not a crash.
+  (def- pool-wait ((tries i64)) -> int !ffi
+    (cond
+      ((and (fx= (c-access (+ (pool-addr) 64) 0) 0)
+            (= (ffi-atomic-load-acq-i64 (pool-addr) 64) (pool-tag)))
+       (pool-addr))
+      ((fx= tries 0) 0)
+      (t (c-sched-yield) (pool-wait (fx- tries 1)))))
+
+  ;; The pool page for this process, or 0 when the process cannot have one; then nothing is kept, exactly
+  ;; as when the cpu registry cannot be mapped. Alien has no static data that every thread can reach, so
+  ;; it is a mapping at a fixed address outside the ranges the kernel picks from. Per-host fixed flags let
+  ;; exactly one thread create it and never replace a mapping. It stays for the life of the process: +64
+  ;; tag, +24 first parked header, and the lock half at pool-lock. Without MADV_WIPEONFORK (18, Linux 4.14)
+  ;; for that half it is never tagged, so nothing is kept. Darwin has no table pool: each create and destroy
+  ;; keeps two pages and nothing is kept there, without invoking the unsupported advice.
+  (def- pool-reg! () -> int !ffi
+    (if (fx= (cabi-wipe-advice-for (host-sysname)) -1)
+      0
+      (let ((q (c-mmap (pool-addr) (pool-bytes) 3 (fixed-flags) -1 0)))
+        (cond
+          ((= q (pool-addr))
+           (if (fx= (c-madvise (pool-lock) 65536 18) 0)
+             (progn (put! q 0 (pool-magic))
+                    (ffi-atomic-store-rel-i64! q 16 (c-getpid))
+                    (put! q 24 0)
+                    (put! q 32 0)
+                    (ffi-atomic-store-rel-i64! q 64 (pool-tag))
+                    (pool-addr))
+             0))
+          ;; A kernel older than 4.17 takes the address as a hint and maps another page.
+          (t (if (cabi-mmap-failed? q) 0 (c-munmap q (pool-bytes)))
+             (pool-wait 100))))))
+
+  ;; The pool page, creating it on first use. A forked child still sees the parent's mapping because
+  ;; mmap mappings survive fork; pool-lock! resets it there. The fast path probes the tag first, so a
+  ;; mapped pool needs no mmap and no uname.
+  (def- pool-ensure () -> int !ffi
+    (let ((q (pool-wait 0)))
+      (if (= q 0) (pool-reg!) q)))
+
+  ;; Lock the pool. A child forked while another thread held the mutex must not wait for that thread,
+  ;; which it does not have. Its mutex is zeroed, so unlocked, and the first lock in the child empties the
+  ;; inherited list, which that thread may have left half written. Before any fork there is no list yet
+  ;; and the first lock changes nothing.
+  (def- pool-lock! ((q int)) -> nil !ffi
+    (if (fx= (ffi-atomic-cas-u32! q 65536 0 1) 0)
+      (progn
+        (if (fx= (get q 65600) 0)
+          (progn (put! q 24 0) (put! q 32 0) (put! q 16 (c-getpid)) (put! q 65600 1))
+          nil)
+        nil)
+      (progn (c-sched-yield) (pool-lock! q))))
+
+  ;; Releases the pool lock with release ordering.
+  (def- pool-unlock! ((q int)) -> nil !ffi
+    (progn (ffi-atomic-store-rel-u32! q 65536 0) nil))
+
+  ;; Pops a previously destroyed header off the pool, or 0 when the pool is empty or unavailable.
+  (def- pool-take! () -> int !ffi
+    (let ((q (pool-ensure)))
+      (if (= q 0)
+        0
+        (progn
+          (pool-lock! q)
+          (let ((h (ffi-read-ptr q 24)))
+            (if (= h 0)
+              (progn (pool-unlock! q) 0)
+              (progn (ffi-write-ptr q 24 (ffi-read-ptr h 144))
+                     (put! q 32 (fx- (get q 32) 1))
+                     (pool-unlock! q)
+                     h)))))))
+
+  ;; Parks a destroyed header on the pool so the next table reuses its mappings. False when the pool is full
+  ;; or unavailable, in which case the caller unmaps the payload and keeps the header mapped.
+  (def- pool-give! ((p int)) -> bool !ffi
+    (let ((q (pool-ensure)))
+      (if (= q 0)
+        nil
+        (progn
+          (pool-lock! q)
+          (if (fx< (get q 32) (pool-max))
+            (progn (ffi-write-ptr p 144 (ffi-read-ptr q 24))
+                   (ffi-write-ptr q 24 p)
+                   (put! q 32 (fx+ (get q 32) 1))
+                   (pool-unlock! q)
+                   t)
+            (progn (pool-unlock! q) nil))))))
+
+  ;; Initializes a pooled header as a fresh table on its next generation. The payload is cleared, the wipe
+  ;; epoch re-armed, and the magic restored last with release ordering, so a stale handle racing the reuse can
+  ;; only fail its generation check and a stale reader can never see the new magic with the old generation.
+  ;; The reader count is never stored here: drain left it at zero and stale readers that
+  ;; increment late undo their own pair, so a store could only skip an increment still in flight.
+  (def- table-reuse! ((p int) (pagesz i64) (salt i64) (gen i64)) -> (pair sym any) !ffi
+    (progn
+      (put! p 88 1)
+      (put! p 64 gen)
+      (ffi-atomic-store-rel-u32! p 8 0)
+      (put! p 16 (c-getpid))
+      (put! p 24 0)
+      (put! p 32 0)
+      (put! p 40 0)
+      (put! p 48 0)
+      (put! p 56 salt)
+      (put! p 72 0)
+      (put! p 136 0)
+      (ffi-memset (payload-base p) 0 (get p 120))
+      (epoch-set! p 1)
+      (put! p 88 0)
+      (ffi-atomic-store-rel-i64! p 0 (cabi-magic))
+      (rt-ok (make-cabitable p gen))))
+
+  ;; Mmaps a new table: header page, wipe epoch page and slot payload, each one mapping of the real OS page
+  ;; size (plus the payload extent), so a large-page kernel can never alias them. The mmap check treats the
+  ;; unsigned max word as MAP_FAILED, and a madvise failure refuses creation fail-closed instead of admitting
+  ;; a child it cannot detect. An unsupported page size or a refused madvise keeps its own error text.
+  (def- table-fresh ((pagesz i64) (salt i64)) -> (pair sym any) !ffi
+    (let ((epoch (mmap-extent pagesz)))
+      (if (cabi-mmap-failed? epoch)
+        (rt-err (ERR-OOM) "c_abi_gate: out of host memory")
+        (let ((p (mmap-extent pagesz)))
+          (if (cabi-mmap-failed? p)
+            (progn (c-munmap epoch pagesz) (rt-err (ERR-OOM) "c_abi_gate: out of host memory"))
+            (let ((payload (mmap-extent (payload-bytes))))
+              (if (cabi-mmap-failed? payload)
+                (progn (c-munmap p pagesz) (c-munmap epoch pagesz)
+                       (rt-err (ERR-OOM) "c_abi_gate: out of host memory"))
+                (progn
+                  (put! p 64 1)
+                  (ffi-atomic-store-rel-i64! p 0 (cabi-magic))
+                  (ffi-atomic-store-rel-i64! p 16 (c-getpid))
+                  (put! p 56 salt)
+                  (put! p 24 0)
+                  (put! p 32 0)
+                  (put! p 40 0)
+                  (put! p 48 0)
+                  (put! p 72 0)
+                  (put! p 88 0)
+                  (ffi-write-ptr p 96 epoch)
+                  (put! p 104 pagesz)
+                  (ffi-write-ptr p 112 payload)
+                  (put! p 120 (payload-bytes))
+                  (ffi-atomic-store-rel-u32! p 128 0)
+                  (put! p 136 0)
+                  (if (wipe-armed! epoch pagesz)
+                    (progn (epoch-set! p 1) (rt-ok (make-cabitable p 1)))
+                    (progn (unmap-payload! payload (payload-bytes))
+                           (c-munmap p pagesz) (c-munmap epoch pagesz)
+                           (rt-err (ERR-OOM) "c_abi_gate: madvise(MADV_WIPEONFORK) refused on this host")))))))))))
+
+  ;; An empty table owned by this process: (ok . CabiTable). The salt is random, so handles aren't guessable
+  ;; from a slot and a generation, and two tables don't issue the same tokens. A destroyed header waiting on
+  ;; the pool is reused on its next generation instead of mapping three fresh pages, which keeps create and
+  ;; destroy cycles constant in mappings and address space.
+  (def cabi-table-new () -> (pair sym any) (!ffi !fs-ro)
+    (let* ((salt (fxand (bytes-int (sys-random-bytes 7) 0 0) (gen-max)))
+           (pagesz (page-size)))
+      (if (fx= pagesz 0)
+        (rt-err (ERR-OOM) "c_abi_gate: unsupported page size from getpagesize")
+        (let ((p (pool-take!)))
+          (if (not (= p 0))
+            (table-reuse! p pagesz salt (fx+ (get p 64) 1))
+            (table-fresh pagesz salt))))))
+
+  ;; Frees a table with nothing live and nothing abandoned: marks the header DESTROYED, drains readers to
+  ;; zero, then parks the header, epoch page and payload on the bounded pool for reuse. Past the pool bound
+  ;; it unmaps only the payload and keeps the header mapped. Stale calls after destroy therefore answer -1
+  ;; from the mapped header instead of faulting, and a later reuse never serves a stale generation. Anything
+  ;; else is refused, because outstanding handles and unclaimed payloads point into it.
+  (def cabi-table-destroy! ((tbl CabiTable)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      (RT-FFI-E-INVAL)
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          (RT-FFI-E-INVAL)
+          (let ((busy (or (fx> (get p 32) 0) (any-slot? p 0 (st-abandoned) nil))))
+            (if busy
+              (progn (unlock! p) (RT-FFI-E-BUSY))
+              (let* ((payload (payload-base p))
+                     (bytes (get p 120)))
+                (put! p 88 1)
+                (put! p 0 0)
+                (unlock! p)
+                (drain-readers! p)
+                (if (pool-give! p)
+                  (RT-FFI-OK)
+                  (progn (unmap-payload! payload bytes)
+                         (ffi-write-ptr p 112 0)
+                         (RT-FFI-OK))))))))))
+
+  ;; How many contexts are live in this process.
+  (def cabi-live-count ((tbl CabiTable)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      -1
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          -1
+          (let ((n (get p 32)))
+            (unlock! p)
+            n)))))
+
+  ;; Payloads of abandoned slots from i on, freeing those slots as it goes. Null payloads are never handed out.
+  (def- take-abandoned-from! ((p int) (i i64) (acc (list int))) -> (list int) !ffi
+    (cond
+      ((fx>= i 64) (reverse acc))
+      ((fx= (sget p i 0) (st-abandoned))
+       (let ((payload (ffi-read-ptr (payload-base p) (fx+ (slot-off i) 56))))
+         (sput! p i 0 (st-free))
+         (sput! p i 72 0)
+         (sput! p i 80 0)
+         (ffi-write-ptr (payload-base p) (fx+ (slot-off i) 56) 0)
+         (take-abandoned-from! p (fx+ i 1) (if (= payload 0) acc (cons payload acc)))))
+      (t (take-abandoned-from! p (fx+ i 1) acc))))
+
+  ;; Hands back the payloads a fork left behind, in slot order, and frees their slots. Call it before creating in
+  ;; a child when the CPU heap behind those payloads is worth reclaiming; never run driver teardown on them.
+  (def cabi-take-abandoned! ((tbl CabiTable)) -> (list int) !ffi
+    (if (not (table-ok? tbl))
+      nil
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          nil
+          (let ((payloads (take-abandoned-from! p 0 nil)))
+            (unlock! p)
+            payloads)))))
+
+  ;; First slot a context can take, which is the first free or abandoned one still with generations. Creating
+  ;; slots are never free: their payload isn't published yet.
+  (def- free-slot ((p int) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i 64) -1)
+      ((and (or (fx= (sget p i 0) (st-free)) (fx= (sget p i 0) (st-abandoned)))
+            (fx< (sget p i 32) (gen-max))) i)
+      (t (free-slot p (fx+ i 1)))))
+
+  ;; The token for a generation of a slot: salted generation, then the slot, then the odd bit.
+  (def- handle-for ((p int) (i i64) (gen i64)) -> i64 !ffi
+    (fx+ (fxshl (fxxor gen (get p 56)) 7) (fx+ (fxshl i 1) 1)))
+
+  ;; The entry a live slot describes, with status.
+  (def- slot-entry ((p int) (i i64) (status i64)) -> CabiEntry !ffi
+    (make-cabientry status i (sget p i 32) (sget p i 40) (sget p i 48)
+                    (ffi-read-ptr (payload-base p) (fx+ (slot-off i) 56)) (code-backend (sget p i 64))
+                    (not (fx= (sget p i 8) 0)) (not (fx= (sget p i 16) 0)) (not (fx= (sget p i 24) 0))
+                    (sget p i 72) (index-op (sget p i 88))))
+
+  ;; Records a creation refusal on this thread, copies it out and unlocks.
+  (def- create-fail! ((p int) (status i64) (msg str) (buf int) (cap i64)) -> CabiEntry !ffi
+    (tls-store! p (get p 64) status msg)
+    (cabi-copy-error! status msg buf cap)
+    (unlock! p)
+    (entry-fail status))
+
+  ;; Installs payload in slot i at that slot's next generation and the next session id. The slot is marked
+  ;; creating first and live only last, so a fork mid-install never publishes a half-initialized slot.
+  (def- install! ((p int) (i i64) (singleton bool) (backend sym) (payload int) (buf int) (cap i64))
+      -> CabiEntry !ffi
+    (let* ((gen (fx+ (sget p i 32) 1))
+           (sid (fx+ (get p 48) 1)))
+      (put! p 48 sid)
+      (put! p 32 (fx+ (get p 32) 1))
+      (if singleton (put! p 40 1))
+      (sput! p i 0 (st-creating))
+      (sput! p i 8 (if singleton 1 0))
+      (sput! p i 16 0)
+      (sput! p i 24 0)
+      (sput! p i 32 gen)
+      (sput! p i 40 sid)
+      (sput! p i 48 (handle-for p i gen))
+      (ffi-write-ptr (payload-base p) (fx+ (slot-off i) 56) payload)
+      (sput! p i 64 (backend-code backend))
+      (sput! p i 72 0)
+      (sput! p i 80 0)
+      (sput! p i 88 -1)
+      (cabi-copy-error! 0 "" buf cap)
+      (sput! p i 0 (st-live))
+      (let ((entry (slot-entry p i 0)))
+        (unlock! p)
+        entry)))
+
+  ;; Records a create refusal made before the lock was taken. Still stores this thread's error when a table exists.
+  (def- create-refused! ((tbl CabiTable) (status i64) (msg str) (buf int) (cap i64)) -> CabiEntry !ffi
+    (if (not (table-ok? tbl))
+      (progn (cabi-copy-error! status msg buf cap) (entry-fail status))
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          (progn (cabi-copy-error! status msg buf cap) (entry-fail status))
+          (let ((entry (create-fail! p status msg buf cap)))
+            entry)))))
+
+  ;; Registers a context the caller built: an entry with its handle, or a refusal in the C's own precedence. A
+  ;; singleton is the alien_ml_ffi_create compatibility slot, and only one lives at a time, while gpu_create
+  ;; contexts sit beside it up to 64 in all. Payload stays the caller's on every refusal.
+  (def cabi-create! ((tbl CabiTable) (singleton bool) (backend sym) (payload int) (buf int) (cap i64))
+      -> CabiEntry !ffi
+    (cond
+      ((not (table-ok? tbl))
+       (create-refused! tbl -1 "ERR_INVALID_ARG not a live context table" buf cap))
+      ((fx< (backend-code backend) 0)
+       (create-refused! tbl -1 (cat "ERR_INVALID_ARG invalid backend: " (str backend)) buf cap))
+      ((or (<= payload 0) (>= payload 18446744073709551616))
+       (create-refused! tbl -1 "ERR_INVALID_ARG NULL context payload" buf cap))
+      (t (let ((p (cabitable-ptr tbl)))
+           (if (not (lock! tbl p))
+             (create-refused! tbl -1 "ERR_INVALID_ARG not a live context table" buf cap)
+             (progn
+               (tls-clear! p (get p 64))
+               (let ((i (free-slot p 0)))
+                 (cond
+                   ((and singleton (not (fx= (get p 40) 0)))
+                    (create-fail! p -2 "ERR_BUSY an in-process runtime is already live in this process" buf cap))
+                   ((fx>= (get p 32) 64)
+                    (create-fail! p -2 "ERR_BUSY maximum in-process contexts (64) already live" buf cap))
+                   ((fx< i 0)
+                    (create-fail! p -12 "ERR_INIT in-process context generations are exhausted in this process"
+                                  buf cap))
+                   ((fx>= (get p 48) (sid-max))
+                    (create-fail! p -12 "ERR_INIT in-process session ids are exhausted in this process" buf cap))
+                   ((fx= (get p 24) (fork-unusable))
+                    (create-fail! p -12
+                                  (cat "ERR_INIT this process was forked while another thread was inside an "
+                                       "alien_ml_ffi_* call or a concurrent fork(); create the runtime in a "
+                                       "freshly started process")
+                                  buf cap))
+                   ((fx= (get p 24) (fork-vulkan))
+                    (create-fail! p -12 "ERR_INIT Vulkan runtime inherited across fork; exec before creating a session"
+                                  buf cap))
+                   (t (install! p i singleton backend payload buf cap))))))))))
+
+  ;; The gate itself
+
+  ;; Slot a handle names, or -1 when the token isn't one this table could have issued.
+  (def- handle-slot ((p int) (handle i64)) -> i64 !ffi
+    (if (or (fx<= handle 0) (fx= (fxand handle 1) 0))
+      -1
+      (let* ((i (fxand (fxshr handle 1) 63))
+             (gen (fxxor (fxshr handle 7) (get p 56))))
+        (if (and (fx= (sget p i 0) (st-live)) (fx= (sget p i 32) gen) (fx= (sget p i 48) handle)) i -1))))
+
+  ;; Records a refusal where it belongs, copies it out, unlocks and returns it. Slot -1 means no context owns
+  ;; the failure, which covers stale tokens: the gate never writes a stale failure into whoever recycled the
+  ;; slot. Errors go to the calling thread, never to a shared slot or table cell. session-id never touches
+  ;; the stored error, live or stale, as the C does.
+  (def- enter-fail! ((p int) (status i64) (msg str) (op sym) (buf int) (cap i64)) -> CabiEntry !ffi
+    (if (eq op 'session-id) nil (tls-store! p (get p 64) status msg))
+    (cabi-copy-error! status msg buf cap)
+    (unlock! p)
+    (entry-fail status))
+
+  ;; Issues the next monotonic token to slot i and records the owner and operation. Returns the token.
+  (def- issue-token! ((p int) (i i64) (op sym)) -> i64 !ffi
+    (let ((token (fx+ (get p 72) 1)))
+      (put! p 72 token)
+      (sput! p i 72 token)
+      (sput! p i 80 (c-self))
+      (sput! p i 88 (op-index op))
+      token))
+
+  ;; Finds the slot and checks closed, holding the lock on success. Poison is not checked here, so an adapter
+  ;; can bind its CUDA context before the poison refusal. The issued entry carries its lock token and
+  ;; operation for the poison check and for leave.
+  (def cabi-enter-locked ((tbl CabiTable) (handle i64) (op sym) (buf int) (cap i64)) -> CabiEntry !ffi
+    (if (not (table-ok? tbl))
+      (progn (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap) (entry-fail -1))
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          (progn (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap) (entry-fail -1))
+          (let ((i (handle-slot p handle)))
+            (cond
+              ((not (cabi-op-known? op))
+               (enter-fail! p -1 (cat "ERR_INVALID_ARG unknown C-ABI operation: " (str op)) op buf cap))
+              ((fx< i 0) (enter-fail! p -3 (msg-not-live) op buf cap))
+              ((and (not (fx= (sget p i 16) 0)) (not (cabi-op-closed-allowed? op)))
+               (enter-fail! p -3 (msg-shut-down) op buf cap))
+              (t (progn
+                   (if (eq op 'session-id) nil (tls-clear! p (get p 64)))
+                   (cabi-copy-error! 0 "" buf cap)
+                   (issue-token! p i op)
+                   (slot-entry p i 0)))))))))
+
+  ;; Refuses a poisoned session under an entered lock, or admits it when allowed. Both refusals store this
+  ;; thread's error and keep the lock held, so the caller can restore its CUDA context and leave through a
+  ;; defer; only a matching operation on an unpoisoned or allowed session admits. A poison check for another
+  ;; operation than the entry's is refused as invalid, also with the lock held. A stale entry never touches
+  ;; table memory or another thread's state: it copies the refusal to the caller buffer and records it in
+  ;; this thread's own block only.
+  (def cabi-check-poison ((tbl CabiTable) (entry CabiEntry) (op sym) (buf int) (cap i64)) -> i64 !ffi
+    (let ((i (entered-slot tbl entry)))
+      (if (fx< i 0)
+        (progn
+          (cabi-copy-error! -3 (msg-not-live) buf cap)
+          ;; Stale or destroyed: record to thread-local storage only, with no table memory touched.
+          (if (not (eq op 'session-id))
+            (tls-store! (cabitable-ptr tbl) (cabitable-gen tbl) -3 (msg-not-live))
+            nil)
+          -3)
+        (let ((p (cabitable-ptr tbl)))
+          (cond
+            ((not (eq op (cabientry-op entry)))
+             (progn
+               (if (eq op 'session-id) nil (tls-store! p (get p 64) -1 (cat "ERR_INVALID_ARG operation mismatch: " (str op))))
+               (cabi-copy-error! -1 (cat "ERR_INVALID_ARG operation mismatch: " (str op)) buf cap)
+               -1))
+            ((and (not (fx= (sget p i 24) 0)) (not (cabi-op-poison-allowed? op)))
+             (progn
+               (tls-store! p (get p 64) -10 (msg-poisoned))
+               (cabi-copy-error! -10 (msg-poisoned) buf cap)
+               -10))
+            (t 0))))))
+
+  ;; Admits one operation, or refuses it with both channels filled. On success the lock stays held and the entry
+  ;; names the payload to run; the caller must call cabi-leave with that entry. Success clears the calling
+  ;; thread's error, as ffi_enter cleared it, except for session-id, which never touched it. A poison refusal
+  ;; arrives with the lock held and is left here, so callers never inherit it.
+  (def cabi-enter ((tbl CabiTable) (handle i64) (op sym) (buf int) (cap i64)) -> CabiEntry !ffi
+    (let ((entry (cabi-enter-locked tbl handle op buf cap)))
+      (if (not (fx= (cabientry-status entry) 0))
+        entry
+        (let ((rc (cabi-check-poison tbl entry op buf cap)))
+          (if (fx= rc 0)
+            entry
+            (progn (cabi-leave tbl entry) (entry-fail rc)))))))
+
+  ;; Calls under an entered lock
+
+  ;; Slot an entry still owns, or -1. The entered-only calls check the exact token and owning thread rather
+  ;; than trusting a saved entry, so a stale entry from before a leave and re-enter is already dead. No fork
+  ;; reconciliation happens here: that check already ran before the reader increment in entered-slot, and a
+  ;; second check after the increment could store zero over this thread's own count in a forked child.
+  (def- entered-slot-checked ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      -1
+      (let ((p (cabitable-ptr tbl)))
+        (if (fx= (ffi-atomic-load-acq-u32 p 8) 0)
+          -1
+          (let ((i (handle-slot p (cabientry-handle entry))))
+            (if (and (fx>= i 0) (fx= i (cabientry-slot entry))
+                     (fx= (sget p i 32) (cabientry-generation entry))
+                     (not (fx= (cabientry-token entry) 0))
+                     (fx= (sget p i 72) (cabientry-token entry))
+                     (fx= (sget p i 80) (c-self)))
+              i
+              -1))))))
+
+  ;; Slot an entry still owns, or -1, counted as a payload reader for the duration of the check. The caller
+  ;; validates the header, reconciles any fork, then increments; the checked read below re-validates
+  ;; generation and live state with acquire ordering, and a mismatch undoes the increment before returning.
+  (def- entered-slot ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      -1
+      (let ((p (cabitable-ptr tbl)))
+        (progn (ensure-pid! p) (readers-inc! p)
+               (let ((i (entered-slot-checked tbl entry)))
+                 (progn (readers-dec! p) i))))))
+
+  ;; Slot leave may release, or -1. A released slot is destroying yet its lock is still held, so leave verifies
+  ;; token, owner, generation, session and handle by slot index without requiring the slot to still be live.
+  ;; No fork reconciliation happens here for the same reason as entered-slot-checked.
+  (def- leave-slot-checked ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      -1
+      (let ((p (cabitable-ptr tbl)))
+        (if (fx= (ffi-atomic-load-acq-u32 p 8) 0)
+          -1
+          (let ((i (cabientry-slot entry)))
+            (if (and (fx>= i 0) (fx< i 64)
+                     (or (fx= (sget p i 0) (st-live)) (fx= (sget p i 0) (st-destroying)))
+                     (not (fx= (cabientry-token entry) 0))
+                     (fx= (sget p i 72) (cabientry-token entry))
+                     (fx= (sget p i 80) (c-self))
+                     (fx= (sget p i 32) (cabientry-generation entry))
+                     (fx= (sget p i 40) (cabientry-session-id entry))
+                     (fx= (sget p i 48) (cabientry-handle entry)))
+              i
+              -1))))))
+
+  ;; Slot leave may release, or -1, counted as a payload reader for the duration of the check.
+  (def- leave-slot ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      -1
+      (let ((p (cabitable-ptr tbl)))
+        (progn (ensure-pid! p) (readers-inc! p)
+               (let ((i (leave-slot-checked tbl entry)))
+                 (progn (readers-dec! p) i))))))
+
+  ;; Ends a successful cabi-enter. A stale token, a foreign thread, or a table nobody entered gives -1 and
+  ;; never releases another entry's lock. The token is cleared so the same entry can never leave twice, and a
+  ;; destroying slot becomes free here.
+  (def cabi-leave ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (let ((i (leave-slot tbl entry)))
+      (if (fx< i 0)
+        -1
+        (let ((p (cabitable-ptr tbl)))
+          (if (fx= (sget p i 0) (st-destroying))
+            (progn
+              (sput! p i 0 (st-free))
+              (sput! p i 8 0)
+              (sput! p i 16 0)
+              (sput! p i 24 0)
+              (sput! p i 40 0)
+              (sput! p i 48 0)
+              (ffi-write-ptr (payload-base p) (fx+ (slot-off i) 56) 0))
+            nil)
+          (sput! p i 72 0)
+          (sput! p i 80 0)
+          (sput! p i 88 -1)
+          (unlock! p)
+          0))))
+
+  ;; Marks the entered session poisoned. Poison only ever sets, because nothing un-poisons a session whose device
+  ;; memory may be undefined. Record the specific failure with cabi-record-error! beside this.
+  (def cabi-poison! ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (let ((i (entered-slot tbl entry)))
+      (if (fx< i 0) -3 (progn (sput! (cabitable-ptr tbl) i 24 1) 0))))
+
+  ;; Marks the entered session shut down, after a SHUTDOWN the dispatcher acknowledged. Even a reply that
+  ;; overflowed the caller's buffer still closes, exactly as ffi_rpc_locked closes after reporting overflow.
+  (def cabi-shutdown! ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (let ((i (entered-slot tbl entry)))
+      (if (fx< i 0) -3 (progn (sput! (cabitable-ptr tbl) i 16 1) 0))))
+
+  ;; Releases the entered slot to DESTROYING and detaches its payload, so the caller frees that payload only
+  ;; after this call and a fork in between never hands it back. The entry keeps the payload address for the
+  ;; caller to free, and cabi-leave with the same entry then makes the slot free. A stale token is refused
+  ;; without freeing the replacement. Token and handle stay until leave clears them, so leave still verifies
+  ;; the exact entry.
+  (def cabi-release! ((tbl CabiTable) (entry CabiEntry)) -> i64 !ffi
+    (let ((i (entered-slot tbl entry)))
+      (if (fx< i 0)
+        -3
+        (let ((p (cabitable-ptr tbl)))
+          (if (not (fx= (sget p i 8) 0)) (put! p 40 0))
+          (put! p 32 (fx- (get p 32) 1))
+          (sput! p i 0 (st-destroying))
+          (ffi-write-ptr (payload-base p) (fx+ (slot-off i) 56) 0)
+          0))))
+
+  ;; Records a failure of the entered call on this thread and copies it to the caller, returning the status. This
+  ;; is ffi_fail with the context named, instead of whichever thread happened to run the call.
+  (def cabi-record-error! ((tbl CabiTable) (entry CabiEntry) (status i64) (msg str) (buf int) (cap i64))
+      -> i64 !ffi
+    (let ((i (entered-slot tbl entry)))
+      (if (fx< i 0)
+        (cabi-copy-error! -3 (msg-not-live) buf cap)
+        (let ((p (cabitable-ptr tbl)))
+          (tls-store! p (get p 64) status msg)
+          (cabi-copy-error! status msg buf cap)))))
+
+  ;; The adapter's CUDA bind failure: records -11 with msg under the entered lock, copies it out and leaves,
+  ;; exactly as ffi_enter_ex left through its defer after a failed bind. The export layer calls this between
+  ;; cabi-enter-locked and cabi-check-poison, so a poisoned session whose context fails to bind answers -11.
+  (def cabi-bind-fail! ((tbl CabiTable) (entry CabiEntry) (msg str) (buf int) (cap i64)) -> i64 !ffi
+    (let ((rc (cabi-record-error! tbl entry (RT-FFI-E-CUDA) msg buf cap)))
+      (cabi-leave tbl entry)
+      rc))
+
+  ;; The adapter's bounded reply: fills the caller buffer with the reply itself on success, or records -4
+  ;; when it does not fit. An exact fit succeeds with every byte, as the C capture does; only a reply longer
+  ;; than the cap overflows, and it then fails with the C text "ERR_INTERNAL response exceeds out_cap". The
+  ;; lock stays held either way, so a SHUTDOWN whose reply overflowed still closes through cabi-shutdown!
+  ;; and leaves through cabi-leave. A stale entry answers -3 without touching table memory.
+  (def cabi-reply! ((tbl CabiTable) (entry CabiEntry) (reply str) (buf int) (cap i64)) -> i64 !ffi
+    (let ((i (entered-slot tbl entry)))
+      (cond
+        ((fx< i 0)
+         (progn (cabi-copy-error! -3 (msg-not-live) buf cap) -3))
+        ((fx> (len reply) cap)
+         (cabi-record-error! tbl entry (RT-FFI-E-OVERFLOW) "ERR_INTERNAL response exceeds out_cap" buf cap))
+        (t (progn
+             (if (and (> buf 0) (> cap 0))
+               (progn (ffi-write-bytes buf (len reply) reply)
+                      (if (fx< (len reply) cap) (ffi-write-u8 buf (len reply) 0) nil))
+               nil)
+             0)))))
+
+  ;; Error queries
+
+  ;; The last failure of this thread for the table, as a status plus NUL-terminated text. Closed and poisoned
+  ;; contexts still answer, which is when a caller most wants the message; a stale or inherited handle gets
+  ;; RT_FFI_E_CLOSED without overwriting this thread's stored error.
+  (def cabi-last-error ((tbl CabiTable) (handle i64) (buf int) (cap i64)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap)
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap)
+          (let ((i (handle-slot p handle)))
+            (if (fx< i 0)
+              (progn
+                (cabi-copy-error! -3 (msg-not-live) buf cap)
+                (unlock! p)
+                -3)
+              (let ((status (tls-read (cabitable-ptr tbl) (cabitable-gen tbl) buf cap)))
+                (unlock! p)
+                status)))))))
+
+  ;; The last failure of this thread, such as a refused creation, or the most recent one overall.
+  (def cabi-table-last-error ((tbl CabiTable) (buf int) (cap i64)) -> i64 !ffi
+    (if (not (table-ok? tbl))
+      (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap)
+      (let ((p (cabitable-ptr tbl)))
+        (if (not (lock! tbl p))
+          (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap)
+          (let ((status (tls-read (cabitable-ptr tbl) (cabitable-gen tbl) buf cap)))
+            (unlock! p)
+            status))))))
