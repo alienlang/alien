@@ -9,6 +9,8 @@
 ;;;    during recovery at steps 1..5, load-before-mutation zero-write guarantee, low-storage reserve (RO fallback vs
 ;;;    storage-full), and EdUnstable stabilization.
 ;;; 5. 40-step mixed differential fuzz oracle verifying every single step with real live deletes & multi-log replay.
+;;; 6. Slots, space, torn appends, half-done rotations, open-time fences and fallbacks at their
+;;;    exact edges.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 ;;; The groups live in step_cases/sim_*.aln.
 
@@ -20,6 +22,7 @@
     g-second-higher-log g-unreadable-log g-segment-flush-fault))
 (import step_cases.sim_fuzz :only (g-fuzz-oracle))
 (import step_cases.sim_fence :only (g-r2-regressions))
+(import step_cases.sim_edges :only (g-rotation-edges g-half-done-writes g-open-edges))
 (import step_cases.sim_space :only (g-create-space-boundary g-create-negative-free
     g-crash-credit-overflow g-rotate-space-boundary))
 
@@ -34,4 +37,5 @@
                     g-create-space-boundary g-create-negative-free g-reopen-conflicting-options
                     g-crash-credit-overflow g-rotate-space-boundary g-second-higher-log
                     g-unreadable-log g-torn-at-zero g-finish-open-fence g-segment-flush-fault
-                    g-interrupted-rotation) 1))
+                    g-interrupted-rotation g-rotation-edges g-half-done-writes g-open-edges)
+              1))

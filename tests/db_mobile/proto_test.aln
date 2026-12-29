@@ -390,8 +390,48 @@
          (fx= (p/mv-heap-charge n9 1152921504606846974) 1152921504606846975)
          (fx= (p/mv-heap-charge n9 1152921504606846975) -1))))
 
-;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
+;; Group 18: the last bytes of a full response may be an empty list but not malformed text, and a
+;; body that cannot be encoded has a code of its own. The largest list has a finite charge, and the
+;; size of a body stops at 8 levels.
+(def- g-encoder-edges () -> bool
+  (let* ((room (fx- (p/ADMR-MAX-BYTES) 25))
+         (nan (f64/ 0.0 0.0))
+         (code (lambda ((v p/Mv)) -> i64
+                 (match (p/admr-encode 0 v) ((res/Ok _) 0) ((res/Err e) (p/proto-err-code e)))))
+         ;; One large payload serves every case below, which keeps the wasm32 heap down.
+         (blob (xs (fx- room 10)))
+         (tail (lambda ((n i64)) -> p/Mv
+                 (p/MvList (vec (p/MvBytes (if (fx= n (len blob)) blob (cat blob (xs (fx- n (len blob))))))
+                                (p/MvList (vec))))))
+         (text (lambda ((last str)) -> p/Mv (p/MvStr (cat blob "xxxxxxxxx" last))))
+         (charge (lambda ((n i64)) -> i64
+                   (p/mv-heap-charge (p/MvList (vec-make n (p/MvNull))) (big))))
+         (size (lambda ((n i64)) -> i64 (p/mv-encoded-size (nest n (p/MvInt 1)))))
+         ;; The full response itself, decoded: its last value must still be an empty list. An
+         ;; encoder that wrote an empty text there would keep the same length and code.
+         (full-tail (lambda () -> bool
+                      (match (p/admr-decode (ok-raw (p/admr-encode 0 (tail (fx- room 10)))) (big))
+                        ((res/Ok m)
+                         (match (p/msg-body m)
+                           ((p/MvList xs)
+                            (and (fx= (p/msg-code m) 0) (fx= (vec-len xs) 2)
+                                 (match (vec-ref xs 0)
+                                   ((p/MvBytes b) (equal b blob)) (_ nil))
+                                 (match (vec-ref xs 1)
+                                   ((p/MvList ys) (fx= (vec-len ys) 0)) (_ nil))))
+                           (_ nil)))
+                        ((res/Err _) nil)))))
+    (and (full-tail) (fx= (code (tail (fx- room 10))) 0) (fx= (code (tail (fx- room 9))) 1)
+         (fx= (code (text "x")) 0) (fx= (code (text (bytes-byte 255))) 16)
+         (fx= (code (p/MvReal 1.5)) 0) (fx= (code (p/MvReal nan)) 16)
+         (fx= (charge 65536) 4194400) (fx= (charge 65537) (fx+ (big) 1))
+         (fx= (size 7) 44) (fx= (size 8) -3))))
+
+;; Run every group; return 0 when all pass, else the 1-based index of the first failing group. Group
+;; 18 runs first all the same, because its full response doesn't fit the wasm32 heap beside the
+;; 16 MiB fixtures of groups 7 and 11, even after those groups drop them.
 (def main () -> i64
-  (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
-                    g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60
-                    g-mutation-gaps g-ascii-scaling g-l435-mutation-gaps) 1))
+  (if (not (g-encoder-edges)) 18
+    (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
+                      g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60
+                      g-mutation-gaps g-ascii-scaling g-l435-mutation-gaps) 1)))

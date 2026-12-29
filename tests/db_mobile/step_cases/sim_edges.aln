@@ -1,0 +1,220 @@
+;;; Groups 18 to 20: manifest slots and exact space of a rotation, torn and half-done writes, and
+;;; the edges of an open. Every refusal or fallback has a neighboring case that succeeds beside it.
+
+(module step_cases.sim_edges
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.log :as lg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.store :as st)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (DbRes steps chk err= fails fresh new put-with put-txt rotate
+      ckpt reopen-with reopen reopen-any crash lost seed absent-p db-space= txt= no-row-p
+      degraded-p))
+  (export g-rotation-edges g-half-done-writes g-open-edges)
+
+  ;; The one edition of database "edge" that every case uses, and its pending bytes of one file.
+  (def- ed () -> str "0000000000000095")
+  (def- pending ((d sm/SimDb) (file str)) -> str
+    (st/sim-get-pending (sm/simdb-fs d) "edge" (ed) file))
+
+  ;; A new edition on an 8 MiB device.
+  (def- created () -> DbRes (new (fresh "edge") "edge" (ed) 8388608))
+
+  ;; 128 KiB, twice the size of a manifest slot.
+  (def- junk () -> str
+    (strbuf-to-str (strbuf-push-backref! (strbuf-push-byte! (strbuf-new 131072) 120) 1 131071)))
+
+  ;; Rotate to log 2 with this much free space, and with this file system.
+  (def- rotate-free ((d sm/SimDb) (free i64)) -> DbRes
+    (rotate (sm/sim-db-with-free d free) 2 "SALT0002"))
+  (def- rotate-fs ((d sm/SimDb) (fs st/SimFs) (free i64)) -> DbRes
+    (rotate-free (sm/sim-db-with-fs d fs) free))
+
+  ;; Group 18: a publish leaves the current manifest slot alone, a rotation needs exactly its own
+  ;; bytes, and space neither goes below 0 nor past the largest counter.
+  (def g-rotation-edges () -> bool
+    (steps
+      ((d0 (created))
+       (d1 (put-txt d0 1 "one"))
+       (:let fs1 (sm/simdb-fs d1))
+       (:let slot0 (pending d1 "manifest.0"))
+       (d2 (rotate d1 2 "SALT0002"))
+       (:let slot1 (pending d2 "manifest.1"))
+       (:let need (fx+ (lg/ADML-HEADER-BYTES) (len slot1))))
+      (and (chk "rotation and checkpoint write the other slot"
+                (steps ((d3 (ckpt d2 1)))
+                  (and (equal (pending d2 "manifest.0") slot0) (fx> (len slot1) 0)
+                       (equal (pending d3 "manifest.1") slot1)
+                       (not (equal (pending d3 "manifest.0") slot0)))))
+           (chk "a rotation with exactly its bytes free, and with one byte less"
+                (steps ((exact (rotate-free d1 need))
+                        (sf (fails (rotate-free d1 (fx- need 1)) 110)))
+                  (and (fx= (sm/simdb-free-bytes exact) 0)
+                       (equal (sm/simdb-fs exact) (sm/simdb-fs d2))
+                       (absent-p (sm/simfail-fs sf) "edge" (ed) "manifest.1")
+                       (fx= (sm/simfail-free-bytes sf) (fx- (len slot1) 1)))))
+           (chk "the marker of a failed flush takes the last bytes and not more"
+                (steps ((:let bad (st/sim-set-fail-flush fs1 1))
+                        (sf (fails (rotate-fs d1 bad (lg/ADML-HEADER-BYTES)) 107)))
+                  (fx= (sm/simfail-free-bytes sf) 0)))
+           (chk "the marker of a failed flush clamps one spare byte at 0"
+                (steps ((:let bad (st/sim-set-fail-flush fs1 1))
+                        (sf (fails (rotate-fs d1 bad (fx+ (lg/ADML-HEADER-BYTES) 1)) 107)))
+                  (and (fx= (sm/simfail-free-bytes sf) 0)
+                       (fx> (len (st/sim-get-pending (sm/simfail-fs sf) "edge" (ed) ".write-failed")) 1))))
+           (chk "a smaller manifest gives its space back, unless the counter is full"
+                (steps ((:let cap (dbt/DB-U60-MAX))
+                        (:let large (seed fs1 "edge" (ed) "manifest.1" (junk)))
+                        (:let free (fx- (sm/simdb-free-bytes d1) (len (junk))))
+                        (good (rotate-fs d1 large free))
+                        (full (rotate-fs d1 large cap)))
+                  (and (db-space= good "edge" (ed)) (equal (pending good "manifest.1") slot1)
+                       (fx= (sm/simdb-free-bytes full) (fx- cap (lg/ADML-HEADER-BYTES)))))))))
+
+  ;; Bytes that an unflushed commit of row 2 with this torn length adds to log 1, or -1 when it
+  ;; acknowledges its row or loses row 1.
+  (def- torn-growth ((d sm/SimDb) (torn i64)) -> i64
+    (match (put-with d 2 "two" t nil torn)
+      ((res/Ok d1)
+       (if (and (no-row-p d1 2) (txt= d1 1 "one"))
+         (fx- (len (pending d1 "log-1.adml")) (len (pending d "log-1.adml")))
+         -1))
+      ((res/Err _) -1)))
+
+  ;; The whole log 1 after an unflushed commit of row 2 torn at this length, or "" when it fails.
+  (def- torn-log ((d sm/SimDb) (torn i64)) -> str
+    (match (put-with d 2 "two" t nil torn)
+      ((res/Ok d1) (pending d1 "log-1.adml"))
+      ((res/Err _) "")))
+
+  ;; Group 19: a torn append leaves exactly its prefix and no row, a rotation can stop before its
+  ;; manifest, and a migration gets its fence checkpoint before the open phase ends.
+  (def g-half-done-writes () -> bool
+    (steps
+      ((d0 (created))
+       (d1 (put-txt d0 1 "one"))
+       (d2 (put-txt d1 2 "two"))
+       (:let whole (fx- (len (pending d2 "log-1.adml")) (len (pending d1 "log-1.adml")))))
+      (and (chk "a whole append, then torn ones"
+                (and (txt= d2 2 "two") (fx> whole 20) (fx= (torn-growth d1 20) 20)
+                     (fx= (torn-growth d1 0) 0)
+                     ;; Exact bytes, not just length: the first 20 bytes of the append, so its last
+                     ;; 20 bytes in their place would fail here.
+                     (equal (torn-log d1 20)
+                            (sub (pending d2 "log-1.adml") 0 (fx+ (len (pending d1 "log-1.adml")) 20)))
+                     (equal (torn-log d1 0) (pending d1 "log-1.adml"))))
+           (chk "a rotation that stops leaves a durable log and no manifest"
+                (steps ((half (sm/sim-db-rotate d1 2 "SALT0002" t))
+                        (:let fs (sm/simdb-fs half))
+                        (:let log2 (st/sim-get-durable fs "edge" (ed) "log-2.adml"))
+                        (dr (crash half t 3 "SALT0003")))
+                  (and (absent-p fs "edge" (ed) "manifest.1") (txt= dr 1 "one")
+                       (fx= (len log2) (lg/ADML-HEADER-BYTES)))))
+           (chk "the end of an open checkpoints a pending migration, and only that"
+                (steps ((dr (crash d1 t 2 "SALT0002"))
+                        (plain (sm/sim-db-finish-open dr))
+                        (:let col (dbt/make-coldef "tag" 'str t ""))
+                        (dm (sm/sim-db-migrate-add-col dr 1 col 3 (val/col-limit-bytes 32)))
+                        (done (sm/sim-db-finish-open dm))
+                        (:let e (sm/simdb-engine done)))
+                  (and (fx= (en/engine-last-ckpt-id (sm/simdb-engine plain)) 0)
+                       (en/engine-rebuild-fence-pending (sm/simdb-engine dm))
+                       (not (en/engine-rebuild-fence-pending e))
+                       (fx= (en/engine-last-ckpt-id e) 1) (fx= (en/engine-cut-lsn e) 2))))
+           (chk "the end of a read-only open writes no fence checkpoint"
+                (steps ((dr (crash d1 t 2 "SALT0002"))
+                        (:let col (dbt/make-coldef "tag" 'str t ""))
+                        (dm (sm/sim-db-migrate-add-col dr 1 col 3 (val/col-limit-bytes 32)))
+                        (dro (reopen-with (lost dm) "edge" 8388608 3 "SALT0003" 0 t nil))
+                        (:check (and (en/engine-read-only (sm/simdb-engine dro))
+                                     (en/engine-rebuild-fence-pending (sm/simdb-engine dro))))
+                        (done (sm/sim-db-finish-open dro))
+                        (:let e (sm/simdb-engine done)))
+                  (and (en/engine-read-only e) (en/engine-rebuild-fence-pending e)
+                       (fx= (en/engine-last-ckpt-id e) 0) (fx= (en/engine-cut-lsn e) 0)
+                       (absent-p (sm/simdb-fs done) "edge" (ed) "seg-1-0.adms")
+                       (equal (sm/simdb-fs done) (sm/simdb-fs dro))
+                       (fx= (sm/simdb-free-bytes done) (sm/simdb-free-bytes dro))))))))
+
+  ;; Durable frontier of an open database.
+  (def- frontier ((d sm/SimDb)) -> i64 (en/engine-durable-frontier (sm/simdb-engine d)))
+
+  ;; The file system with n obsolete segments of one byte, seg-10-0.adms and up.
+  (def- with-obsolete ((fs st/SimFs) (n i64)) -> st/SimFs
+    (if (fx= n 0) fs
+      (let ((file (cat "seg-" (cd/u60-to-dec (fx+ n 9)) "-0.adms")))
+        (with-obsolete (seed fs "edge" (ed) file "x") (fx- n 1)))))
+
+  ;; True iff the engine knows of obsolete files that this open left behind.
+  (def- more-obsolete-p ((d sm/SimDb)) -> bool
+    (ad/storageledger-has-more-obsolete (en/engine-storage-ledger (sm/simdb-engine d))))
+
+  ;; Reopen onto log 2 with this much free space, for writing or if possible.
+  (def- open-free ((fs st/SimFs) (free i64) (rw bool)) -> DbRes
+    (reopen-with fs "edge" free 2 "SALT0002" 0 nil rw))
+
+  ;; A file system whose cleanup fails: an open for writing gives 107, any other one is read-only.
+  (def- cleanup-fails-p ((fs st/SimFs)) -> bool
+    (steps ((_ (fails (reopen fs "edge" 2 "SALT0002") 107))
+            (d (reopen-any fs "edge" 2 "SALT0002")))
+      (degraded-p d)))
+
+  ;; Name of the obsolete segment numbered n in with-obsolete, and whether a listing holds it.
+  (def- obsolete-name ((n i64)) -> str (cat "seg-" (cd/u60-to-dec (fx+ n 9)) "-0.adms"))
+  (def- listed-p ((files (list str)) (name str)) -> bool
+    (and (not (null files)) (or (equal (car files) name) (listed-p (cdr files) name))))
+
+  ;; How many of the first n obsolete segments a listing of this edition still holds, or -1 when the
+  ;; edition cannot be listed at all.
+  (def- obsolete-left ((d sm/SimDb) (n i64)) -> i64
+    (match (st/sim-list (sm/simdb-fs d) "edge" (ed))
+      ((st/ListUnreadable) -1)
+      ((st/ListOk files) (obsolete-listed files n 0))))
+
+  ;; Count of the first k obsolete segments in files, on top of acc.
+  (def- obsolete-listed ((files (list str)) (k i64) (acc i64)) -> i64
+    (if (fx= k 0) acc
+      (obsolete-listed files (fx- k 1) (if (listed-p files (obsolete-name k)) (fx+ acc 1) acc))))
+
+  ;; Group 20: free space at and below 0, what a read-only fallback may confirm, a cleanup that
+  ;; fails, and the cap and space credit of the obsolete files.
+  (def g-open-edges () -> bool
+    (steps
+      ((d0 (created))
+       (d1 (put-txt d0 1 "one"))
+       (:let fs (lost d1))
+       (:let one (with-obsolete fs 1))
+       (good (reopen one "edge" 2 "SALT0002"))
+       (:check (and (fx= (frontier good) 1) (not (degraded-p good)))))
+      (and (chk "an open without space is read-only, a create fails, and -1 is an argument error"
+                (steps ((low (open-free fs 0 nil)))
+                  (and (degraded-p low) (fx= (frontier low) 0)
+                       (err= (new (fresh "edge") "edge" (ed) 0) 110)
+                       (err= (open-free fs -1 nil) 1))))
+           (chk "a failed first flush confirms nothing beyond the manifest"
+                (steps ((dro (reopen-any (st/sim-set-fail-flush fs 1) "edge" 2 "SALT0002")))
+                  (and (degraded-p dro) (fx= (frontier dro) 0) (txt= dro 1 "one"))))
+           (chk "a failed second flush confirms the row the first flush made durable"
+                (steps ((dro (reopen-any (st/sim-set-fail-flush fs 2) "edge" 2 "SALT0002")))
+                  (and (degraded-p dro) (fx= (frontier dro) 1) (txt= dro 1 "one"))))
+           (chk "a failed cleanup fails the open only when it has to write"
+                (and (cleanup-fails-p (st/sim-set-crash-after one 6))
+                     (cleanup-fails-p (st/sim-set-fail-flush one 4))))
+           (chk "one open deletes 256 obsolete files and reports a 257th"
+                (steps ((all (reopen (with-obsolete fs 256) "edge" 2 "SALT0002"))
+                        (some (reopen (with-obsolete fs 257) "edge" 2 "SALT0002")))
+                  (and (not (more-obsolete-p all)) (more-obsolete-p some)
+                       (fx= (obsolete-left all 256) 0) (fx= (obsolete-left some 257) 1))))
+           (chk "a deletion that would overflow the free space leaves it alone"
+                (steps ((:let cap (dbt/DB-U60-MAX))
+                        (:let big (seed fs "edge" (ed) "seg-9-0.adms" (junk)))
+                        (:let slot1 (pending good "manifest.1"))
+                        (:let used (fx+ (lg/ADML-HEADER-BYTES) (len slot1)))
+                        (small (open-free big (fx- (sm/simdb-free-bytes d1) (len (junk))) t))
+                        (full (open-free big cap t)))
+                  (and (db-space= small "edge" (ed))
+                       (fx= (sm/simdb-free-bytes full) (fx- cap used)))))))))
