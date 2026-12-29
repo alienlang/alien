@@ -68,8 +68,13 @@
 
 ;; Check what SwiftUI draws in its own way unless the generated code says otherwise.
 (def- check-controls () -> i64 !fs-ro
-  (let ((ap (cdr (emit-ui (read-file "examples/alienpic/alienpic.aln") "AlienPicFull"))))
+  (let ((ap (cdr (emit-ui (read-file "examples/alienpic/alienpic.aln") "AlienPicFull")))
+        (wg (cdr (emit-ui (read-file "examples/touch/widget_gallery.aln") "Gallery"))))
     (progn
+      ;; An empty label is hidden, since it keeps 8 points before the switch, which then leaves its frame. A title shows.
+      (check-subs wg "Gallery switch" t
+        (list "let tgTitle = Self.strProp(vn, 100)\n      let tg = Toggle(tgTitle, isOn: Binding("
+              "      ))\n      Group { if tgTitle.isEmpty { tg.labelsHidden() } else { tg } }\n      .disabled(!tgEnabled)\n"))
       ;; A text field has the text color and font of its node, and its hint the same color, not the grey of the system.
       (check-subs ap "AlienPicFull text field" t
         (list "TextFieldView(ph: ph, fg: Self.rgbaColor(Self.i32Prop(vn, 2)), "
@@ -303,7 +308,7 @@
       (cat "[PASS] native feature shaking: examples, helper pages, both hosts; eight fallback arms: "
         "non-vec, depth >12, nil, tuple length !=4, constant kind outside 1..3, view vec length <2, vnode page, other expression"))
     (print "[PASS] native feature shaking: presentation hosts of the examples, pages from helpers and unknown kinds")
-    (print "[PASS] SwiftUI controls: text field colors and font")
+    (print "[PASS] SwiftUI controls: text field colors and font, switches without a label")
     (sh/with-temp-dir "kotlin-rt-shadow" (lambda ((dir str)) (check-shadowed dir (shadow-defs))))
     (print "[PASS] Kotlin runtime core in programs that define cat, list, cons, append and bytes-concat again")
     (check-reserved) (sh/with-temp-dir "reserved-names" (lambda ((dir str)) (check-hidden dir (hiding-defs))))
