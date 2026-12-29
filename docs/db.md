@@ -471,6 +471,14 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **After a power failure or a crash of the system without sync mode,** check a table that was being written to: read every
   row, also through each index, take a `nil` for a lost row, and compare with what you expect.
 
+### Damaged Meta Pages (`db.pager`)
+
+- **Two meta pages**: pages 0 and 1 of `pager.db` name the root of the tree. Each checkpoint writes the other one, so one good page is left if the power fails during that write. Every open and every close writes a checkpoint.
+- **One bad page**: `pager-open` uses the other one with the WAL, and takes the row count and page count from the data pages. It reads the whole file for this; an open with two good pages does not.
+- **Refused**: if the good page is the older one, the WAL doesn't lead to the newer data pages and the root was split since, the open fails with `PG-ERR-CRC` and changes neither file. Under the old root most keys would be missing without an error. The value register (`pager-ix-val`) names the bad page: `1` for page 0, `2` for page 1, `3` for both.
+- **What to do**: restore a backup. `pager.db` still holds the rows: the leaves form a chain by their right siblings, starting at page 2 or, if that is an internal page, at the first leaf below it.
+- **Tests**: covered by [`tests/db/storage/pager_meta_test.aln`](../tests/db/storage/pager_meta_test.aln).
+
 ### Opt-In `mmap` Read Path (`db.pager_mmap`)
 
 - **Open**: `pager-mmap-open` is `pager-open` plus a read-only mapping of `pager.db`; `pschema-open-mmap` also maps `heap.dat`. The default `pager-open` keeps the bounded pool.

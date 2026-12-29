@@ -385,6 +385,9 @@
          ((a0 !i64-vec) (pmm/pager-mmap-open (funcall dir "s1") 64 0)) (handle (i64-vec-ref a0 (pmm/pager-ix-mmap-handle))) (_a (pmm/pager-mmap-crash-close a0))
          ((v0 !i64-vec) (pv/pager-vacuum-stats (pg/pager-open (funcall dir "s1") 64 0)))
          (found (i64-vec-ref v0 (pg/pager-ix-found))) (why (i64-vec-ref v0 (pg/pager-ix-val))) (_v (pg/pager-crash-close v0))
+         ;; One more checkpoint, so that the older meta slot knows the present root too: with a root from before the first
+         ;; split the open is refused (pager_meta_test).
+         (_o (pg/pager-close (pg/pager-open (funcall dir "s3") 64 0)))
          (_f (file-flip d3 (fx+ (fx* (newest-slot d3) 4096) 24) 1))
          ((r0 !i64-vec) (pg/pager-open (funcall dir "s3") 64 0)) (rows (i64-vec-ref r0 (pg/pager-ix-rows))) (rerr (err-of r0)) (_r (pg/pager-crash-close r0)))
     (and (chk "forged-layout-setup" (and made forged (fx> n 0) (fx< n 2000) (fx> mapped 0) (fx= warm 1)))

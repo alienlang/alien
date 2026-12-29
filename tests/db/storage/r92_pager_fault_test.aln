@@ -221,7 +221,7 @@
                                  ""))
                   1)))
     (if (not (= probe 0))
-      (progn (print "[SKIP] r92_pager_fault_test cases 4, 10 and 11: strace not found or cannot trace") t)
+      (progn (print "[SKIP] r92_pager_fault_test cases 4, 10, 11 and 19: strace not found or cannot trace") t)
       (let* ((dm (cat root "/cmeta"))
              (rcm (r92-make dm 64 5000))
              (dw (cat root "/cwal"))
@@ -233,8 +233,9 @@
                       (r92-run-child self "inject=fdatasync:error=EIO:when=1" "format" (cat root "/cfmt"))
                       (r92-run-child self "inject=io_uring_enter:error=EIO:when=1" "ring" (cat root "/cring"))))
              (c10 (r94-strace self root))
-             (c11 (r96-strace self root)))
-        (and c4 c10 c11)))))
+             (c11 (r96-strace self root))
+             (c19 (stale-root-reads self root)))
+        (and c4 c10 c11 c19)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Round 94: cases 5-10
@@ -681,6 +682,30 @@
          (_p (print (cat "  fallback strace: kind 3 " (str (cdr p3)) " pread64 calls, kind 4 first scan read " (str k1)
                          " of " (str n4) ", code masks " (str m3) " " (str m4)))))
     (and ok (r94-saw-io "fallback-stale" m3) (r94-saw-io "fallback-grow" m4))))
+
+;; Case 19: every pread64 of an open whose newest meta slot is damaged while the older one names a root that was split
+;; since, fails with EIO or comes up short in turn. Such an open is refused without a fault (PG-ERR-CRC) and must stay
+;; refused with one (or PG-ERR-IO), with pager.db and pager.wal as they were: it never opens under the old root.
+(def- stale-root-reads ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((t (cat root "/t5")) ((s0 !i64-vec) (pg/pager-checkpoint (r96-put (pg/pager-open t 64 0) 0 200 0)))
+         ((s1 !i64-vec) (pg/pager-checkpoint (r96-put s0 200 3000 0))) (newest (i64-vec-ref s1 25))
+         (e (pg/pager-crash-close s1)) (f (r94-flip (cat t "/pager.db") (fx+ (fx* newest 4096) 200) 1))
+         (n (cdr (r96-preads self t (cat root "/x5") "64")))
+         (ok (r92-chk (cat "stale root: setup, " (str n) " reads") (and (fx= e 0) (fx= f 1) (fx>= n 4))))
+         (m (if ok (stale-root-points self t (r96-injs (r96-range 1 n nil) nil) 0) 1048576)))
+    (and ok (r94-saw-io "stale-root" m))))
+
+;; Runs one child per injection of injs on t itself, which no open may change: the bitmask of their error codes, plus
+;; 2^20 when one opened the file or a file changed.
+(def- stale-root-points ((self str) (t str) (injs (list str)) (mask i64)) -> i64 (!io !fs !fs-ro !try !exec)
+  (if (null injs) mask
+    (let* ((file (lambda ((nm str)) -> str (let* ((p (cat t nm)) (fd (fd-open p 0 0)) (s (fd-pread fd (fd-size fd) 0)) (_c (fd-close fd))) s)))
+           (b0 (file "/pager.db")) (w0 (file "/pager.wal"))
+           (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" (car injs) self "--r96-open" t "64") ""))
+           (e (r94-child-code (cat (nth 1 r) (nth 2 r)) 0)) (same (and (equal b0 (file "/pager.db")) (equal w0 (file "/pager.wal"))))
+           (ok (r92-chk (cat "stale root, " (car injs) ": child error " (str e) (if same "" ", a file changed"))
+                        (and same (or (fx= e (pg/PG-ERR-IO)) (fx= e (pg/PG-ERR-CRC)))))))
+      (stale-root-points self t (cdr injs) (fxor mask (if ok (fxshl 1 e) 1048576))))))
 
 ;; Rewrites meta slot slot of the pager.db at db with page count np and a fresh CRC32C (a crafted but valid slot);
 ;; returns the bytes written (4,096).
