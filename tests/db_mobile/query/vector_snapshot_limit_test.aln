@@ -1,10 +1,12 @@
 ;;; Exercise the large ADMV fallback in its own process so the snapshot fits in the Wasm32 heap.
-;;; Also check the largest row count and the largest finished graph that fit the ADMH lane limit.
+;;; Also check the largest row count and the largest finished graph that fit the ADMH lane limit, and the small
+;;; ADMH boundaries around those limits: section framing, certified graph degrees, lookups and builder inputs.
 
 (import result :as res)
 (import db.vector :as dv)
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vs)
+(import db_mobile.vector_seg_view :as vsv)
 
 ;; Bind successful results in order, failing the current check on the first error.
 (defmacro with-ok (bindings body)
@@ -95,7 +97,200 @@
          (over-capacity-p (encode-tall-shard 63493 graph))
          (over-capacity-p (encode-tall-shard 576460752303423488 graph)))))
 
-;; Return zero only when both graph limits hold and the over-limit snapshot has the expected wire bytes.
+;; Append the CRC32C trailer to a snapshot body.
+(def- seal ((body str)) -> str (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))
+
+;; Replace one u32 word and repair the trailer, so only the patched field can be at fault.
+(def- patch-word ((raw str) (off i64) (word i64)) -> str
+  (seal (bytes-patch-u32 (sub raw 0 (fx- (len raw) 4)) off word)))
+
+;; Replace one byte and repair the trailer in the same way.
+(def- patch-byte ((raw str) (off i64) (byte i64)) -> str
+  (let ((body (sub raw 0 (fx- (len raw) 4))))
+    (seal (cat (sub body 0 off) (bytes-byte byte) (sub body (fx+ off 1) (len body))))))
+
+;; Match a numeric error exactly, without letting an unexpected success pass.
+(def- (int-err-p a) ((r (res/Result a i64)) (want i64)) -> bool
+  (match r ((res/Err e) (fx= e want)) ((res/Ok _) nil)))
+
+;; Match an exact VecErr code on the error path.
+(def- (vec-err-p a) ((r (res/Result a vc/VecErr)) (want i64)) -> bool
+  (match r ((res/Err e) (fx= (vc/vec-err-code e) want)) ((res/Ok _) nil)))
+
+;; Open snapshot bytes as a view, with full lane and graph certification only when asked.
+(def- open-view ((raw str) (cert bool)) -> (res/Result vsv/VectorSegView i64)
+  (vsv/admh-open-view-ext (ext-bytes-from-str raw) nil cert ""))
+
+;; Pin the header, key and token of the one-row control that the framing checks damage.
+(def- one-view-p ((raw str)) -> bool
+  (with-ok ((vw (open-view raw nil)) (pk (vsv/vseg-read-node-pk vw 0)) (tok (vsv/vseg-read-token vw 0)))
+    (let ((h (vsv/vectorsegview-hdr vw)))
+      (and (fx= (len raw) 157) (fx= (vsv/vsegheader-tid h) 7) (fx= (vsv/vsegheader-col-id h) 9)
+           (fx= (vsv/vsegheader-dim h) 1) (fx= (vsv/vsegheader-n-nodes h) 1)
+           (fx= (vsv/vsegheader-n-live h) 1) (fx= (vsv/vsegheader-graph-off h) 88)
+           (fx= (vsv/vsegheader-pk-off h) 112) (fx= (vsv/vsegheader-tomb-off h) 152)
+           (fx= pk 10) (equal tok (cons 3 4))))))
+
+;; Section framing of a one-row view. The graph ends at 108 and the key tables at 148, so each
+;; section leaves four padding bytes. The upper offsets start at 100, after the empty layer 0.
+(def- view-framing-p () -> bool
+  (with-ok ((ix (vs/admv-index-build 7 9 (vc/MetricL2) 1 4 16 (vec 10) (vec (vec 1.0))
+                   (vec (vc/make-vectoken 3 4)))))
+    (let ((raw (vs/admv-encode ix)))
+      (and (one-view-p raw) (int-err-p (open-view (patch-word raw 48 84) nil) 6)
+           (one-view-p raw) (int-err-p (open-view (patch-byte raw 148 1) nil) 6)
+           (one-view-p raw) (int-err-p (open-view (patch-byte raw 108 1) nil) 6)
+           (one-view-p raw) (int-err-p (open-view (patch-word raw 100 1) nil) 6)))))
+
+;; A lane of exactly 2^30 reads back unchanged, while the next binary32 value above it doesn't
+;; become canonical just because nobody certified the view up front.
+(def- view-lane-ceiling-p () -> bool
+  (with-ok ((ix (vs/admv-index-build 7 9 (vc/MetricL2) 1 4 16 (vec 10) (vec (vec 1.0))
+                   (vec (vc/make-vectoken 3 4)))))
+    (let* ((raw (vs/admv-encode ix)) (ceiling (patch-word raw 80 1317011456)))
+      (and (with-ok ((vw (open-view ceiling nil)) (row (vsv/vseg-read-row-checked vw 0)))
+             (and (fx= (f32-vec-len row) 1) (f64= (f32-vec-ref row 0) 1073741824.0)))
+           (with-ok ((vw (open-view (patch-word raw 80 1317011457) nil)))
+             (int-err-p (vsv/vseg-read-row-checked vw 0) 6))))))
+
+;; Pin the certified empty control whose entry point and second graph word the next checks damage.
+(def- empty-view-p ((raw str)) -> bool
+  (with-ok ((vw (open-view raw nil)))
+    (and (fx= (len raw) 92) (fx= (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw)) 0)
+         (fx= (vsv/vsegheader-entry-point (vsv/vectorsegview-hdr vw)) -1)
+         (vsv/vectorsegview-lanes-certified vw))))
+
+;; An empty graph has no entry point, and both of its graph words stay zero.
+(def- view-empty-p () -> bool
+  (with-ok ((ix (vs/admv-index-new 7 9 (vc/MetricL2) 4 16 100)))
+    (let ((raw (vs/admv-encode ix)))
+      (and (empty-view-p raw) (int-err-p (open-view (patch-word raw 36 0) nil) 6)
+           (empty-view-p raw) (int-err-p (open-view (patch-word raw 84 1) nil) 6)))))
+
+;; Append u32 words in wire order.
+(def- push-words! ((sb !strbuf) (words (list i64))) -> !strbuf
+  (if (null words) sb (push-words! (strbuf-push-u32! sb (car words)) (cdr words))))
+
+;; Append bytes in wire order.
+(def- push-bytes! ((sb !strbuf) (bytes (list i64))) -> !strbuf
+  (if (null bytes) sb (push-bytes! (strbuf-push-byte! sb (car bytes)) (cdr bytes))))
+
+;; Append n zero bytes of section padding.
+(def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+;; Write the node key and token records for keys 10, 20, and so on.
+(def- push-nodes! ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 6) sb
+    (let ((pk (fx* (fx+ i 1) 10)))
+      (push-nodes! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb pk) pk) 1) (fx+ i 1)))))
+
+;; Write the sorted key table, which follows ordinal order in this fixture.
+(def- push-sorted! ((sb !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 6) sb (push-sorted! (strbuf-push-u32! (strbuf-push-u64! sb (fx* (fx+ i 1) 10)) i) (fx+ i 1))))
+
+;; Hand-write six one-lane L2 rows with M of 2, so layer 0 allows four neighbors and an upper
+;; layer allows two. The first four rows sit on level 1 and row 0 is the entry point. The caller
+;; supplies each CSR section as its offset table followed by its neighbors.
+(def- graph-snapshot ((lower (list i64)) (upper (list i64))) -> str
+  (let* ((goff 104) (graph-end (fx+ goff (fx+ 8 (fx* 4 (fx+ (len lower) (len upper))))))
+         (poff (fxand (fx+ graph-end 7) -8)) (toff (fxand (fx+ (fx+ poff 216) 7) -8))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ toff 8)) "ADMH")))
+    (seal (strbuf-to-str
+            (push-bytes!
+              (push-zeros!
+                (push-sorted!
+                  (push-nodes!
+                    (push-zeros!
+                      (push-words!
+                        (push-words!
+                          (push-bytes!
+                            (push-words!
+                              (push-words! sb (list 1 7 9 1 0 2 16 1 0 6 6 80 goff poff toff 0 42 4 0))
+                              (list 1065353216 1065353216 1065353216 1065353216 1065353216 1065353216))
+                            (list 1 1 1 1 0 0 0 0))
+                          lower)
+                        upper)
+                      (fx- poff graph-end))
+                    0)
+                  0)
+                (fx- toff (fx+ poff 216)))
+              (list 0))))))
+
+;; Pin all six rows of a crafted control after full view certification.
+(def- graph-view-p ((raw str)) -> bool
+  (with-ok ((vw (open-view raw t)) (pk (vsv/vseg-read-node-pk vw 5)))
+    (and (fx= (vsv/vsegheader-n-nodes (vsv/vectorsegview-hdr vw)) 6)
+         (fx= (vsv/vsegheader-n-live (vsv/vectorsegview-hdr vw)) 6) (fx= pk 60)
+         (vsv/vectorsegview-lanes-certified vw))))
+
+;; Pin all six rows of the same kind of control through the heap decoder.
+(def- graph-eager-p ((raw str)) -> bool
+  (with-ok ((ix (vs/admv-decode-eager raw)))
+    (and (fx= (vs/admv-index-n-nodes ix) 6) (fx= (vs/admv-index-live-count ix) 6)
+         (not (null (vs/admv-index-get ix 60))))))
+
+;; Certification bounds each degree on its own. Five distinct layer-0 neighbors are one too
+;; many, a falling offset table gives row 1 a negative degree, and row 1 can't name row 0 twice
+;; on level 1. The heap decoder separately refuses three distinct upper neighbors.
+(def- graph-degrees-p () -> bool
+  (let* ((four (list 0 4 4 4 4 4 4 1 2 3 4)) (two-up (list 0 2 2 2 2 1 2))
+         (flat (list 0 2 2 2 2 2 2 1 3)) (row1-up (list 0 0 2 2 2 0 2)))
+    (and (graph-view-p (graph-snapshot four two-up))
+         (int-err-p (open-view (graph-snapshot (list 0 5 5 5 5 5 5 1 2 3 4 5) two-up) t) 6)
+         (graph-view-p (graph-snapshot flat two-up))
+         (int-err-p (open-view (graph-snapshot (list 0 2 1 2 2 2 2 1 3) two-up) t) 6)
+         (graph-view-p (graph-snapshot four row1-up))
+         (int-err-p (open-view (graph-snapshot four (list 0 0 2 2 2 0 0)) t) 6)
+         (graph-eager-p (graph-snapshot four two-up))
+         (vec-err-p (vs/admv-decode-eager (graph-snapshot four (list 0 3 3 3 3 1 2 3))) 6))))
+
+;; A missing key reports no ordinal and no token, beside the exact hit for a neighboring key.
+;; Deleting every live row through the overlay is a valid empty search, although the base still
+;; has three nodes, so one more claimed overlay delete can't be honored.
+(def- lookup-search-p () -> bool
+  (with-ok ((ix (vs/admv-index-build 7 9 (vc/MetricL2) 2 4 16 (vec 30 10 20)
+                   (vec (vec 3.0 0.0) (vec 1.0 0.0) (vec 2.0 0.0))
+                   (vec (vc/make-vectoken 30 3) (vc/make-vectoken 10 1) (vc/make-vectoken 20 2))))
+            (vw (open-view (vs/admv-encode (vs/admv-delete ix 10)) nil)))
+    (let ((q (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
+      (and (bind (found ord ta tb) (vsv/vseg-find-pk vw 20)
+             (and found (fx= ord 2) (fx= ta 20) (fx= tb 2)))
+           (bind (found ord ta tb) (vsv/vseg-find-pk vw 15)
+             (and (not found) (fx= ord -1) (fx= ta 0) (fx= tb 0)))
+           (with-ok ((hits (vsv/vseg-search vw (u8-vec-make 1 0) 2 q 2 4 t nil))) (null hits))
+           (int-err-p (vsv/vseg-search vw (u8-vec-make 1 0) 3 q 2 4 t nil) 1)))))
+
+;; Seal a level-zero header whose padded slab is the only limit in question. Dim 4088 pads to
+;; 4096 lanes, while M of 2 keeps the graph far below its own limit.
+(def- slab-header ((n i64)) -> str
+  (seal-words (list 1 1 1 4088 0 2 16 0 0 n n 80 0 0 0 0 0 0 0)
+              (strbuf-push-str! (strbuf-new 84) (vs/ADMH-MAGIC))))
+
+;; Builders take exactly one row and one token per key, rather than quietly ignoring extras.
+;; The slab limit admits its exact row count and no more, a negative row count isn't a small
+;; export, and canonical entries keep their table ID inside u32.
+(def- builder-inputs-p () -> bool
+  (let* ((pks (vec 10)) (rows (vec (vec 1.0))) (toks (vec (vc/make-vectoken 3 4)))
+         (build (lambda ((rs (vec (vec f64))) (ts (vec vc/VecToken)))
+                  (vs/admv-index-build 7 9 (vc/MetricL2) 1 4 16 pks rs ts)))
+         (entry (list (cons 10 (cons (vc/make-vectoken 3 4) (f32-vec-make 1 1.0))))))
+    (and (with-ok ((ix (build rows toks))) (fx= (vs/admv-index-live-count ix) 1))
+         (vec-err-p (build (vec (vec 1.0) (vec 2.0)) toks) 1)
+         (with-ok ((ix (build rows toks))) (fx= (vs/admv-index-live-count ix) 1))
+         (vec-err-p (build rows (vec (vc/make-vectoken 3 4) (vc/make-vectoken 5 6))) 1)
+         (with-ok ((hdr (vs/admv-peek-header (slab-header 4096))))
+           (fx= (vs/admvheader-n-nodes hdr) 4096))
+         (vec-err-p (vs/admv-peek-header (slab-header 4097)) 6)
+         (vs/admv-preflight-admh-p 0 1 92) (not (vs/admv-preflight-admh-p -1 1 92))
+         (with-ok ((raw (vs/admv-encode-canon-entries 4294967295 9 (vc/MetricL2) 1 entry))
+                   (hdr (vs/admv-peek-header raw)))
+           (fx= (vs/admvheader-tid hdr) 4294967295))
+         (vec-err-p (vs/admv-encode-canon-entries 4294967296 9 (vc/MetricL2) 1 entry) 1))))
+
+;; Return zero only when the small boundaries, both graph limits and the over-limit wire bytes hold.
 (def main () -> i64
-  (cond ((not (admh-graph-lane-boundary-p)) 2) ((not (finished-graph-boundary-p)) 3)
+  (cond ((not (view-framing-p)) 4) ((not (view-lane-ceiling-p)) 5) ((not (view-empty-p)) 6)
+        ((not (graph-degrees-p)) 7) ((not (lookup-search-p)) 8) ((not (builder-inputs-p)) 9)
+        ((not (admh-graph-lane-boundary-p)) 2) ((not (finished-graph-boundary-p)) 3)
         ((admv-export-size-boundary-p) 0) (t 1)))
