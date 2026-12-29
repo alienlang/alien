@@ -295,7 +295,7 @@
                r1))
          (r2b (if (fx= r2 0)
                 (run-step "compile adm_core_leaf_s"
-                  (list alien-bin "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" api
+                  (list alien-bin "--alien-s" "--hidden" "--allow-extern-c" "--target" "aarch64-linux-android" "--android-api" api
                         "-O2" "--file" leaf-aln "--out-obj" leaf-obj))
                 r2))
          (r2c (if (fx= r2b 0)

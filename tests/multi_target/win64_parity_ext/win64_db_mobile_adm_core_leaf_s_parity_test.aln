@@ -1,9 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/win64_parity_ext/win64_db_mobile_adm_core_leaf_s_parity_test.aln -- Typed Alien-S leaf parity on Linux and Windows x64.
-;;; The programs in fixtures/win64_db_mobile_adm_core_leaf_s_parity call the 94 exports of db_mobile.adm_core_leaf_s directly through
+;;; The programs in fixtures/win64_db_mobile_adm_core_leaf_s_parity call the 94 pure exports of db_mobile.adm_core_leaf_s directly through
 ;;; extern-c entry points. The leaf is compiled separately with --alien-s --out-obj at each level and target, the driver is compiled
 ;;; as pure Alien --out-obj, and the two objects are linked beside each other. Linux links with cc, Windows with the harness linker
-;;; and its import libraries. No other Win64 suite imports db_mobile.adm_core_leaf_s.
+;;; and its import libraries. No other Win64 suite imports db_mobile.adm_core_leaf_s. Section 11 of the leaf holds the host helpers of the
+;;; POSIX C core, which call malloc, free and memcpy through extern-c. Windows COFF doesn't support extern-c and the C core doesn't run
+;;; there, so the Windows builds compile the leaf without that section and the Linux builds keep it whole.
 ;;; All 94 exports are called at least once. Constant replacement decides 61 of them (see Decided below); the other 33 are named as Not covered.
 ;;; Driver file lists (names only; decided status is below):
 ;;; scalars: adm_s_cstr_eq, adm_s_copy_cstr, adm_s_check_io_span, adm_s_rotate_err_is_fatal, adm_s_admq_write_hdr, adm_s_p32, adm_s_p64,
@@ -193,13 +195,26 @@
   (let ((cc (or (sh/which "cc") "")) (gcc (or (sh/which "gcc") "")) (clang (or (sh/which "clang") "")))
     (cond ((not (equal cc "")) cc) ((not (equal gcc "")) gcc) (t clang))))
 
+;; The leaf source for one level: whole on Linux, and without the POSIX host section on Windows. A missing
+;; section marker gives back the whole source, so the Windows compile then fails instead of quietly shrinking.
+(def- leaf-source ((dir str) (win bool)) -> str (!fs !fs-ro)
+  (if (not win)
+    "lib/db_mobile/adm_core_leaf_s.aln"
+    (let* ((src (read-file "lib/db_mobile/adm_core_leaf_s.aln"))
+           (mark (string-find src "\n;; Section 11:" 0))
+           (path (cat dir "/adm_core_leaf_s_pure.aln")))
+      (write-file path (if (fx< mark 0) src (sub src 0 mark)))
+      path)))
+
 ;; Compile the leaf once per level (4 leaf builds for 4 levels) into one shared object.
-(def- build-leaf ((st (list i64)) (env h/Env) (opt str) (win bool)) -> (pair (list i64) str) (!io !fs-ro !exec !try)
+(def- build-leaf ((st (list i64)) (env h/Env) (opt str) (win bool)) -> (pair (list i64) str) (!io !fs !fs-ro !exec !try)
   (let* ((tag (cat "leaf" opt (if win "-win" "-linux")))
          (dir (h/env-dir env))
          (leaf-obj (cat dir "/" tag ".obj"))
          (tgt (if win "win64" "x86-64-linux"))
-         (leaf-cmd (list "build/alien" "--alien-s" "--target" tgt opt "--file" "lib/db_mobile/adm_core_leaf_s.aln" "--out-obj" leaf-obj))
+         (leaf-cmd (append (list "build/alien" "--alien-s" "--target" tgt opt)
+                           (append (if win nil (list "--allow-extern-c"))
+                                   (list "--file" (leaf-source dir win) "--out-obj" leaf-obj))))
          (r1 (h/run-file env nil 60 (cat dir "/" tag) leaf-cmd))
          (st1 (h/check-run st (cat "leaf " tag " compiles") r1)))
     (cons st1 (if (fx> (nth 1 st1) 0) "" leaf-obj))))
@@ -262,13 +277,13 @@
       (references-and-more (car all) env tools (cdr all)))))
 
 ;; Build every program of the four levels, collecting exe paths by title and level.
-(def- build-all ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str))) -> (pair (list i64) (list any)) (!io !fs-ro !exec !try)
+(def- build-all ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str))) -> (pair (list i64) (list any)) (!io !fs !fs-ro !exec !try)
   (let* ((b1 (build-level st env tools cc names "-O1" nil)) (b2 (build-level (car b1) env tools cc names "-O2" nil))
          (b3 (build-level (car b2) env tools cc names "-O1" t)) (b4 (build-level (car b3) env tools cc names "-O2" t)))
     (cons (car b4) (list (cdr b1) (cdr b2) (cdr b3) (cdr b4)))))
 
 ;; Build one level of the named programs, sharing the one leaf object of the level.
-(def- build-level ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str)) (opt str) (win bool)) -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+(def- build-level ((st (list i64)) (env h/Env) (tools h/Tools) (cc str) (names (list str)) (opt str) (win bool)) -> (pair (list i64) (map str str)) (!io !fs !fs-ro !exec !try)
   (let* ((lr (build-leaf st env opt win)) (st1 (car lr)) (leaf-obj (cdr lr)))
     (if (equal leaf-obj "") (cons st1 (map))
       (build-level-rest st1 env tools cc names opt win leaf-obj))))

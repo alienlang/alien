@@ -134,8 +134,9 @@
 
   ;; Argv that compiles one Alien-S leaf source (repo-relative src) into wd/obj.
   (def- alien-s-leaf-argv ((alien-bin str) (root str) (wd str) (src str) (obj str)) -> (list str)
-    (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
-          "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd obj)))
+    (append (list alien-bin "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2"
+                  "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd obj))
+            (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))
 
   ;; Argv list building the shared native ADM objects in wd: host codec (adm_hc_ prefix) plus 4 Alien-S leaves.
   (def adm-leaf-argvs ((alien-bin str) (root str) (wd str)) -> (list (list str))

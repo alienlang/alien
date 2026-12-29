@@ -194,8 +194,9 @@
 ;; Compile job for one hidden Typed Alien-S leaf object (-O2, --verify-ir) from src into out.
 (def- alien-s-leaf-job ((label str) (src str) (out str)) -> any !exec
   (vec label
-       (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) (layout-build/opt-flag src) "--verify-ir"
-             "--file" src "--out-obj" out))
+       (layout-build/args "." (append (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) (layout-build/opt-flag src) "--verify-ir"
+                                            "--file" src "--out-obj" out)
+                                      (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))
        nil nil 300))
 
 ;; Compile job for the allocation-event counters of the ml_mobile harnesses, which keep module-level state.

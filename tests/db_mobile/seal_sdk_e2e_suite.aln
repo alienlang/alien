@@ -89,7 +89,9 @@
        (ensure-seal-objs c)
        (all-of '("lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln"
                  "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln")
-         (lambda ((src str)) -> bool (aobj c src '("--alien-s" "--hidden" "-O2"))))))
+         (lambda ((src str)) -> bool
+           (aobj c src (append '("--alien-s" "--hidden" "-O2")
+                               (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))))))
 ;; The strict C11 compiler command of every native program here.
 (def- cc-cmd ((c Ctx)) -> (list str)
   (list (Ctx-cc c) "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-DADM_HAS_SEAL"

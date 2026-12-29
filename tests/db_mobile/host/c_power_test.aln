@@ -45,7 +45,7 @@
   (append (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" (sh/path-join root "lib")) more))
 (def- leaf-objs ((root str) (wd str) (xs (list str))) -> (list Job)
   (if (null xs) nil
-    (cons (alien-obj root wd (car xs) (cat (sh/basename (car xs)) ".o") (list "--alien-s" "--hidden" "-O2")) (leaf-objs root wd (cdr xs)))))
+    (cons (alien-obj root wd (car xs) (cat (sh/basename (car xs)) ".o") (append (list "--alien-s" "--hidden" "-O2") (if (s/contains (car xs) "adm_core_leaf_s") (list "--allow-extern-c") nil))) (leaf-objs root wd (cdr xs)))))
 ;; Compile a C source of the core with the renamed calls.
 (def- c-obj ((root str) (wd str) (cc str) (src str)) -> Job
   (job (cat src " compile")

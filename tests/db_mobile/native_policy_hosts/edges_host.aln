@@ -1,6 +1,6 @@
 ;;; tests/db_mobile/native_policy_hosts/edges_host.aln -- Limits of the core leaves and of three calls of adm_core.c.
 ;;;
-;;; The runner compiles the unmodified core at -O0 and makes deliver_pump_resp global with objcopy. The leaves, the locks
+;;; The runner compiles the unmodified core at -O0, and the pump delivery leaf is the one it links. The leaves, the locks
 ;;; and the owner checks are the real ones, and each check keeps the number the runner pins. A check asks for a valid
 ;;; answer at a limit and then changes one condition, so a refusal has that condition as its only cause.
 ;;;
@@ -22,7 +22,7 @@
 (abi-extern c-set-mmap "adm_shell_set_mmap_enabled")
 (abi-extern c-mmap-on "adm_shell_mmap_enabled")
 (abi-extern c-generation "adm_db_manifest_generation")
-(abi-extern c-deliver "deliver_pump_resp")
+(abi-extern c-deliver "adm_s_deliver_pump")
 (abi-extern c-read-reply "adm_db_read_response")
 
 ;; Stores the 64-bit words xs from offset off of p on, and returns p.
@@ -236,11 +236,12 @@
     (pc/mu-destroy (op-mu db))
     (if ok 0 100)))
 
-;; Delivers the 21-byte reply src into the room bytes at dst, and its length into the word at n.
+;; Delivers the 21-byte reply src into the room bytes at dst, and its length into the word at n. The leaf
+;; takes the pending fields of db by their own address, as the core passes them.
 (def- ask-deliver ((db int) (src int) (dst int) (room i64) (n int)) -> i64 !ffi
   (blank! dst 21)
   (words! n 0 '(0))
-  (c-deliver db src 21 dst room n))
+  (c-deliver (ffi-ptr-add db (tf/host-pick (abi-off "AdmDbHandle" "pending_pump_resp"))) src 21 dst room n))
 
 ;; Reads the reply that db keeps, in the same way.
 (def- ask-kept ((db int) (dst int) (n int)) -> i64 !ffi

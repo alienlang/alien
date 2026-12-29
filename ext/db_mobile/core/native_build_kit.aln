@@ -92,7 +92,7 @@
               ;; An Apple framework may re-export the codec, which adm_types.h declares.
               (step k "adm_codec_s" (append (if apple nil (list "--hidden")) (list "--allow-static-mut" "--allow-crc32" "--verify-ir"))
                     (cat core "adm_codec_s.als"))
-              (step k "adm_core_leaf_s" leaf (cat lib "adm_core_leaf_s.aln"))
+              (step k "adm_core_leaf_s" (append leaf (list "--allow-extern-c")) (cat lib "adm_core_leaf_s.aln"))
               (step k "adm_store_leaf_s" leaf (cat lib "adm_store_leaf_s.aln"))
               ;; The Apple hooks call a function of this leaf and check its signature mark at link time.
               (step k "adm_store_posix_leaf_s" (if apple (append leaf (list "--emit-leaf-sigs")) leaf) (cat core "adm_store_posix_leaf_s.aln")))

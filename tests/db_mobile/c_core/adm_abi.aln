@@ -222,7 +222,7 @@
       ("adm_s_seal_lookup_seg_meta" i64
        ((ptr const u8) i64 (ptr const u32) (ptr const u8) i64 (ptr i64)))
       ("adm_s_open_bind_reply" i64 (i64 i64 i64))
-      ("deliver_pump_resp" i32 ((ptr "AdmDbHandle") (ptr const u8) size (ptr u8) size (ptr size)))
+      ("adm_s_deliver_pump" i32 ((ptr u8) (ptr const u8) i64 (ptr u8) size (ptr size)))
       ("adm_s_extract_admn_log_seqs" i64 ((ptr const u8) i64 (ptr u64)))
       ("adm_s_seal_build_man_salts" i64 ((ptr const u8) i64 (ptr const u64) (ptr const i64) (ptr u8) i64))
       ("adm_s_seal_pack_frame_req" i64 ((ptr const u8) i64 (ptr const i64) (ptr u8) i64))

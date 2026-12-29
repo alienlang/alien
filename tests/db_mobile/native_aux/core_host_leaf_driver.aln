@@ -1,0 +1,236 @@
+;;; tests/db_mobile/native_aux/core_host_leaf_driver.aln -- Exact answers of the host helpers in section 11 of
+;;; lib/db_mobile/adm_core_leaf_s.aln, which used to be whole C functions of adm_core.c. The runner in
+;;; core_host_leaf_test.aln links this driver with the leaf after sending the leaf's malloc and free to the
+;;; hooks below, so a check can watch a block get wiped and can make one allocation fail. The program prints
+;;; "host N", where N is the first check that failed, or 0 when every answer was exact.
+;;;
+;;; The ADMR bytes are known answers computed outside this code, guards sit behind every output the driver
+;;; owns, and the handle of the poison check is a zeroed block of 6000 bytes, the handle's Linux size.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-word "wb_word" ((i i64)) -> u64)
+(extern-c c-set-word "wb_set_word" ((i i64) (v u64)) -> i64)
+(extern-c c-read-rc "adm_s_db_read_rc" ((got i64) (bias i64) (cut i64) (cap u64) (minlen i64) (len c-ptr)) -> i32)
+(extern-c c-deliver "adm_s_deliver_pump" ((pend c-ptr) (src c-ptr) (n i64) (dst c-ptr) (cap u64) (out c-ptr)) -> i32)
+(extern-c c-admr "adm_s_deliver_admr" ((pend c-ptr) (status u32) (dst c-ptr) (cap u64) (out c-ptr)) -> i32)
+(extern-c c-active "adm_s_active_log_check" ((wr i64) (sealed i64) (off u64) (known i64) (size u64)) -> i64)
+(extern-c c-drop "adm_s_ckpt_heap_drop" ((slot c-ptr) (cap c-ptr) (fill c-ptr)) -> void)
+(extern-c c-poison "adm_s_poison_handle" ((h c-ptr)) -> i32)
+
+;; Words the hooks share with the checks: 0 fails the next allocation, 1 and 2 are the watched block and its
+;; length, 3 says it was freed, 4 that it was all zeros, 5 is the byte just behind the watched length, and 6 says that byte is safe to read.
+(def- w ((i i64)) -> int !ffi (c-word i))
+(def- w! ((i i64) (v int)) -> i64 !ffi (c-set-word i v) 0)
+(def- i64-of ((v int)) -> i64 (if (fixnump v) v -1))
+
+;; malloc of the leaf, with one planned failure.
+(def- on-malloc ((n int)) -> int !ffi
+  (if (= (w 0) 0) (c-malloc n) (progn (w! 0 0) 0)))
+
+;; True iff the n bytes at p are all zeros.
+(def- zeros-p ((p int) (n i64)) -> bool !ffi
+  (or (fx<= n 0) (and (fx= (ffi-read-u8 p 0) 0) (fx= (c-memcmp p (ffi-ptr-add p 1) (fx- n 1)) 0))))
+
+;; free of the leaf: note how the watched block looked when it arrived, then really free it.
+(def- on-free ((p int)) -> i64 !ffi
+  (if (and (not (= p 0)) (= p (w 1)))
+    (let ((n (i64-of (w 2))))
+      (w! 3 1)
+      (w! 4 (if (zeros-p p n) 1 0))
+      (w! 5 (if (= (w 6) 0) 0 (ffi-read-u8 p n)))
+      (w! 1 0))
+    0)
+  (c-free p)
+  0)
+
+(export-c "adm_host_malloc" on-malloc ((n u64)) -> c-ptr)
+(export-c "adm_host_free" on-free ((p c-ptr)) -> void)
+
+;; A zeroed block of n bytes. The driver keeps its blocks until the process ends.
+(def- block ((n i64)) -> int !ffi (c-calloc 1 (if (fx> n 0) n 1)))
+
+;; An output of n bytes with 32 guard bytes of CCh behind it, itself filled with CCh too.
+(def- out-new ((n i64)) -> int !ffi
+  (let ((p (block (fx+ n 32)))) (c-memset p 204 (fx+ n 32)) p))
+
+;; True iff the guards behind the n-byte output at p still hold CCh.
+(def- guarded-p ((p int) (n i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 p n) 204) (fx= (c-memcmp (ffi-ptr-add p n) (ffi-ptr-add p (fx+ n 1)) 31) 0)))
+
+;; True iff the n bytes at p are xs.
+(def- bytes-p ((p int) (xs (list i64)) (i i64)) -> bool !ffi
+  (or (null xs) (and (fx= (ffi-read-u8 p i) (car xs)) (bytes-p p (cdr xs) (fx+ i 1)))))
+
+;; Stores the bytes of s at p and returns p.
+(def- put-str ((p int) (s str)) -> int !ffi (ffi-write-bytes p (len s) s) p)
+
+;; One read result: the status and the length word, which starts at before, must both be exact.
+(def- read-case ((got i64) (bias i64) (cut i64) (cap int) (minlen i64) (before int) (st i64) (n int)) -> bool !ffi
+  (let ((out (block 8)))
+    (ffi-write-u64 out 0 before)
+    (and (fx= (c-read-rc got bias cut cap minlen out) st) (= (ffi-read-u64 out 0) n))))
+
+;; Replies that fit, at the shortest length, at the room itself, unframed and empty, as check 1. A missing
+;; length word is an I/O error here, where the C wrapper would have dereferenced it.
+(def- check-read-ok () -> i64 !ffi
+  (if (and (read-case 16 0 -20 100 16 77 0 16)
+           (read-case 100 64 -64 100 16 77 0 100)
+           (read-case 0 64 -64 100 0 77 0 0)
+           (read-case 7 64 -64 100 0 77 0 7)
+           (read-case 101 64 -64 100 0 77 0 101)
+           (fx= (c-read-rc 16 0 -20 100 16 0) -16))
+    0
+    1))
+
+;; Bad lengths keep the caller's word, and a short count reports the room it needed, as check 2. The room
+;; runs from 1 to a whole reply; one byte past either end reports zero instead.
+(def- check-read-short () -> i64 !ffi
+  (if (and (read-case 15 0 -20 100 16 77 -2 77)
+           (read-case 101 0 -20 100 16 77 -2 77)
+           (read-case -21 0 -20 100 16 77 -11 21)
+           (read-case -65 64 -64 100 16 77 -11 1)
+           (read-case -4194368 64 -64 100 16 77 -11 4194304)
+           (read-case -4194369 64 -64 100 16 77 -11 0)
+           (read-case -4194305 0 -20 100 16 77 -11 0)
+           (read-case -64 64 -64 100 16 77 -16 77))
+    0
+    2))
+
+;; Every ABI code the engine can return at or above the cut, with the length word kept, as check 3. The
+;; codes run -1 to -15 and then one that no table names.
+(def- check-read-codes () -> i64 !ffi
+  (let ((want '(-1 -1 -16 -1 -2 -5 -13 -5 -11 -3 -13 -11 -11 -6 -16 -16)))
+    (if (codes-p want -1) 0 3)))
+
+;; True iff the codes from c on map to the statuses of xs. The cut sits far below, so no code is a short count.
+(def- codes-p ((xs (list i64)) (c i64)) -> bool !ffi
+  (or (null xs)
+      (and (read-case (if (fx= c -16) -100 c) 64 -1000 100 16 77 (car xs) 77) (codes-p (cdr xs) (fx- c 1)))))
+
+;; Fresh pending fields: no kept reply, with the scratch cap at 8 left marked so a leaf that writes there shows.
+(def- pend-new ((sensitive i64)) -> int !ffi
+  (let ((p (block 64)))
+    (ffi-write-u64 p 8 12345)
+    (ffi-write-u8 p 25 sensitive)
+    p))
+
+;; A reply that just fits, an empty one, and one with nowhere to copy to, as check 4.
+(def- check-deliver-fit () -> i64 !ffi
+  (let* ((pend (pend-new 0)) (src (put-str (block 21) "a reply of 21 bytes..")) (dst (out-new 21)) (n (block 8))
+         (ok (and (fx= (c-deliver pend src 21 dst 21 n) 0) (= (ffi-read-u64 n 0) 21)
+                  (fx= (c-memcmp dst src 21) 0) (guarded-p dst 21)
+                  (= (ffi-read-u64 pend 0) 0) (= (ffi-read-u64 pend 8) 12345) (= (ffi-read-u64 pend 16) 0)
+                  (fx= (c-deliver pend src 7 dst 21 n) 0) (= (ffi-read-u64 n 0) 7)
+                  (fx= (c-deliver pend src 0 dst 0 n) 0) (= (ffi-read-u64 n 0) 0)
+                  (fx= (c-deliver pend src 21 0 21 n) 0) (= (ffi-read-u64 n 0) 21) (= (ffi-read-u64 pend 0) 0))))
+    (if ok 0 4)))
+
+;; Watch block p of n bytes until the leaf frees it. peek says a byte behind n is the driver's to read.
+(def- watch ((p int) (n int) (peek int)) -> i64 !ffi
+  (w! 3 0) (w! 4 0) (w! 5 0) (w! 6 peek) (w! 2 n) (w! 1 p) 0)
+
+;; One byte too little room keeps the reply, a later reply that fits drops it, and a sensitive scratch gets
+;; its kept reply wiped before the free, as check 5. A plain scratch keeps its bytes, which pins the byte
+;; the leaf reads for sensitivity.
+(def- check-deliver-keep () -> i64 !ffi
+  (let* ((pend (pend-new 0)) (src (put-str (block 21) "a reply of 21 bytes.."))
+         (new (put-str (block 21) "the reply behind it..")) (dst (out-new 21)) (n (block 8))
+         (kept (progn (fx= (c-deliver pend src 21 dst 20 n) -11)))
+         (ok1 (and kept (= (ffi-read-u64 n 0) 21) (not (= (ffi-read-u64 pend 0) 0))
+                   (= (ffi-read-u64 pend 16) 21) (fx= (c-memcmp (ffi-read-ptr pend 0) src 21) 0)
+                   (fx= (ffi-read-u8 dst 0) 204) (guarded-p dst 21))))
+    (watch (ffi-read-ptr pend 0) 21 0)
+    (let* ((pend2 (pend-new 1)) (dst2 (out-new 21))
+           (ok (and ok1 (fx= (c-deliver pend new 21 dst 21 n) 0) (fx= (c-memcmp dst new 21) 0)
+                    (= (ffi-read-u64 pend 0) 0) (= (ffi-read-u64 pend 16) 0) (= (w 3) 1) (= (w 4) 0)
+                    (fx= (c-deliver pend2 src 21 dst2 20 n) -11))))
+      (watch (ffi-read-ptr pend2 0) 21 0)
+      (if (and ok (fx= (c-deliver pend2 new 21 dst2 21 n) 0) (= (w 3) 1) (= (w 4) 1)
+               (= (ffi-read-u64 pend2 0) 0) (= (ffi-read-u64 pend2 8) 12345))
+        0
+        5))))
+
+;; An allocation that fails keeps nothing and still reports the room, as check 6.
+(def- check-deliver-oom () -> i64 !ffi
+  (let* ((pend (pend-new 0)) (src (put-str (block 21) "a reply of 21 bytes..")) (dst (out-new 21)) (n (block 8)))
+    (w! 0 1)
+    (if (and (fx= (c-deliver pend src 21 dst 20 n) -11) (= (ffi-read-u64 n 0) 21)
+             (= (ffi-read-u64 pend 0) 0) (= (ffi-read-u64 pend 16) 0) (fx= (ffi-read-u8 dst 0) 204))
+      0
+      6)))
+
+;; The exact 21 bytes of three error replies, and one kept for a later read, as check 7.
+(def- check-admr () -> i64 !ffi
+  (let ((pend (pend-new 0)) (dst (out-new 21)) (n (block 8)))
+    (if (and (fx= (c-admr pend 914 dst 21 n) 0) (= (ffi-read-u64 n 0) 21)
+             (bytes-p dst '(65 68 77 82 1 0 0 0 21 0 0 0 146 3 0 0 0 51 54 204 215) 0) (guarded-p dst 21)
+             (fx= (c-admr pend 110 dst 21 n) 0)
+             (bytes-p dst '(65 68 77 82 1 0 0 0 21 0 0 0 110 0 0 0 0 93 97 181 93) 0)
+             (fx= (c-admr pend 4294967295 dst 21 n) 0)
+             (bytes-p dst '(65 68 77 82 1 0 0 0 21 0 0 0 255 255 255 255 0 23 93 193 158) 0)
+             (fx= (c-admr pend 914 dst 20 n) -11) (= (ffi-read-u64 pend 16) 21)
+             (bytes-p (ffi-read-ptr pend 0) '(65 68 77 82 1 0 0 0 21 0 0 0 146 3 0 0 0 51 54 204 215) 0))
+      0
+      7)))
+
+;; The rotation tri-state at both thresholds, as check 8. A sealed log short of the threshold by its own
+;; offset still needs the file, and a read-only handle never rotates.
+(def- check-active () -> i64 !ffi
+  (if (and (fx= (c-active 0 1 99999999 1 99999999) 0)
+           (fx= (c-active 1 1 8388608 0 0) 1)
+           (fx= (c-active 1 1 8388607 0 0) -1)
+           (fx= (c-active 1 0 99999999 0 0) -1)
+           (fx= (c-active 1 0 0 1 8388608) 1)
+           (fx= (c-active 1 0 0 1 8388607) 0)
+           (fx= (c-active 1 1 8388607 1 8388608) 1)
+           (fx= (c-active 1 0 0 1 18446744073709551615) 1))
+    0
+    8))
+
+;; Checkpoint plaintext gets exactly its initialized bytes wiped, then freed, with every slot zeroed, as
+;; check 9. Dropping nothing is quiet.
+(def- check-drop () -> i64 !ffi
+  (let* ((p (block 16)) (slot (block 24)))
+    (c-memset p 165 16)
+    (ffi-write-ptr slot 0 p) (ffi-write-u64 slot 8 16) (ffi-write-u64 slot 16 9)
+    (watch p 9 1)
+    (c-drop slot (ffi-ptr-add slot 8) (ffi-ptr-add slot 16))
+    (let ((ok (and (= (w 3) 1) (= (w 4) 1) (= (w 5) 165)
+                   (= (ffi-read-u64 slot 0) 0) (= (ffi-read-u64 slot 8) 0) (= (ffi-read-u64 slot 16) 0))))
+      (c-drop slot (ffi-ptr-add slot 8) (ffi-ptr-add slot 16))
+      (if (and ok (= (ffi-read-u64 slot 0) 0)) 0 9))))
+
+;; Poisoning writes the store byte and the atomic state, and nothing beside them, as check 10.
+(def- check-poison () -> i64 !ffi
+  (let ((h (block 6000)))
+    (ffi-write-u8 h 424 7) (ffi-write-u8 h 426 9)
+    (ffi-write-u64 h 4756 12345) (ffi-write-u64 h 4768 6789)
+    (if (and (fx= (c-poison h) -14) (fx= (ffi-read-u8 h 425) 1)
+             (fx= (ffi-read-u8 h 424) 7) (fx= (ffi-read-u8 h 426) 9)
+             (= (ffi-read-u32 h 4764) 5) (= (ffi-read-u64 h 4756) 12345) (= (ffi-read-u64 h 4768) 6789))
+      0
+      10)))
+
+;; The first failure among xs, where each check has already run only when the ones before it passed.
+(def- first-failure () -> i64 !ffi
+  (let ((a (check-read-ok)))
+    (cond ((not (fx= a 0)) a)
+          ((not (fx= (check-read-short) 0)) 2)
+          ((not (fx= (check-read-codes) 0)) 3)
+          ((not (fx= (check-deliver-fit) 0)) 4)
+          ((not (fx= (check-deliver-keep) 0)) 5)
+          ((not (fx= (check-deliver-oom) 0)) 6)
+          ((not (fx= (check-admr) 0)) 7)
+          ((not (fx= (check-active) 0)) 8)
+          ((not (fx= (check-drop) 0)) 9)
+          (t (check-poison)))))
+
+;; Entry point: print the verdict the runner pins.
+(def main () -> i64 (!io !ffi)
+  (let ((n (first-failure)))
+    (print (cat "host " (str n)))
+    (if (fx= n 0) 0 1)))
