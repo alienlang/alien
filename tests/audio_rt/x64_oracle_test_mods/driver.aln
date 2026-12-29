@@ -1,0 +1,184 @@
+;;; tests/audio_rt/x64_oracle_test_mods/driver.aln -- driver checks for x64_oracle_test.aln.
+
+(module x64_oracle_test_mods.driver
+  (export x64-ops-program x64-bif-program run-ref fmt-region-hex write-x64-obj)
+  (import result :as res)
+  (import str :as s)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt_test_helpers :only (hex32 hex64))
+  (import compiler.oracle_helpers :as oh)
+  (import x64_oracle_test_mods.expr :only (add-f32 as-i32 f32b f64c i32-bin i32c i64c mul-f32 output-wires safe-bits store-op32 x64-m5-regress-stmts))
+
+  ;; Build `adsp_x64_ops`: exercises every corner case in section 2.4 (`FPmin`/`FPmax` NaN/`+/-0`, `CvtFI32`,
+  ;; `CvtU(2^64-1)`, `IAddSatS`/`ISubSatS` across `TI32`/`TI32x4`/`TI16x8`, `IMulhi`/`IMul64`, `IDivS`/`IRemS`,
+  ;; `IClz`, shift-by-33, `XHadd` on all 4 non-mask vectors including `TI16x8` all `-1 -> -8`, `TMask8`,
+  ;; mixed-width `XSelect TF64 (XFCmp LT TF32 ...)`, `BitsFI`/`BitsIF`, NaN `SIf` branches) storing exact
+  ;; bit results into persistent state regions (`out_i32[27]`, `out_i64[4]`, `d0..d3`).
+  (def x64-ops-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64))
+           (f32x4 (ir/TF32x4)) (f64x2 (ir/TF64x2)) (i32x4 (ir/TI32x4)) (i16x8 (ir/TI16x8))
+           (m8 (ir/TMask8))
+           (qnan (f32b 2143289344))      ;; 0x7FC00000
+           (snan (f32b 2143289345))      ;; 0x7FC00001
+           (p0 (f32b 0))                 ;; +0.0f
+           (m0 (f32b 2147483648))        ;; -0.0f
+           (pinf (f32b 2139095040))      ;; +Inf
+           (minf (f32b 4286578688))      ;; -Inf
+           (regs (oh/regions16 (ir/KState) "n0" (list (vec "o32" (ir/EI32) 26) (vec "o64" (ir/EI64) 4) (vec "d0" (ir/EI64) 1)
+                                   (vec "d1" (ir/EI64) 1) (vec "d2" (ir/EI64) 1) (vec "d3" (ir/EI64) 1)
+                                   (vec "b_snan" (ir/EI32) 1) (vec "b_nanop" (ir/EI32) 1))))
+           (b64 (lambda ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/BitsFI) f64 i64 (ir/XFUn (ir/FCanon) f64 e))))
+           (s1
+             (list
+               ;; FPmin/FPmax NaN and +-0 matrix on TF32 -> SOut 0..5 (exact raw f32 bits including -0.0!)
+               (ir/SLet "x" f32 (ir/XIn 0))
+               (ir/SOut 0 (ir/XFBin (ir/FPmin) f32 qnan (f32b 1065353216)))
+               (ir/SOut 1 (ir/XFBin (ir/FPmin) f32 (f32b 1065353216) qnan))
+               (ir/SOut 2 (ir/XFBin (ir/FPmin) f32 p0 m0))
+               (ir/SOut 3 (ir/XFBin (ir/FPmin) f32 m0 p0))
+               (ir/SOut 4 (ir/XFBin (ir/FPmax) f32 p0 m0))
+               (ir/SOut 5 (ir/XFBin (ir/FPmax) f32 m0 p0))
+               ;; CvtU(2^64-1)->f32 on SOut 6, XHadd(TF32x4) on SOut 7
+               (ir/SOut 6 (ir/XCvt (ir/CvtU) i64 f32 (i64c -1)))
+               (ir/SLet "f4" f32x4 (ir/XInsert f32x4 2 (ir/XSplat f32x4 (f32b 1065353216)) (f32b 1077936128)))
+               (ir/SOut 7 (ir/XHadd f32x4 (ir/XVar "f4")))
+               ;; CvtFI32 saturation: NaN->0, +Inf->INT32_MAX, -Inf->INT32_MIN, 2147483647.999->MAX
+               (store-op32 0 (as-i32 snan))
+               (store-op32 1 (as-i32 pinf))
+               (store-op32 2 (as-i32 minf))
+               (store-op32 3 (ir/XCvt (ir/CvtFI32) f64 i32 (f64c 2147483647.999)))
+               ;; CvtU(2^64-1)->f64, Mixed-width `XSelect TF64 (XFCmp LT TF32 ...)`, `FPmax TF64 +-0`, `XHadd(TF64x2)`
+               (ir/SStore i64 "d0" (ir/IConst 0) (funcall b64 (ir/XCvt (ir/CvtU) i64 f64 (i64c -1))))
+               (ir/SLet "m_lt" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (ir/XVar "x") (f32b 1065353216)))
+               (ir/SStore i64 "d1" (ir/IConst 0) (funcall b64 (ir/XSelect f64 (ir/XVar "m_lt") (f64c 123.5) (f64c -456.25))))
+               (ir/SStore i64 "d2" (ir/IConst 0)
+                          (funcall b64 (ir/XFBin (ir/FPmax) f64 (ir/XCvt (ir/CvtF32F64) f32 f64 p0)
+                                                 (ir/XCvt (ir/CvtF32F64) f32 f64 m0))))
+               (ir/SLet "d2v" f64x2 (ir/XInsert f64x2 1 (ir/XSplat f64x2 (f64c 1.25)) (f64c 2.5)))
+               (ir/SStore i64 "d3" (ir/IConst 0) (funcall b64 (ir/XHadd f64x2 (ir/XVar "d2v"))))))
+           (s2
+             (list
+               ;; `IAddSatS`/`ISubSatS` on `TI32` and `TI32x4`
+               (store-op32 4 (ir/XIBin (ir/IAddSatS) i32 (i32c 2147483640) (i32c 100)))
+               (store-op32 5 (ir/XIBin (ir/ISubSatS) i32 (i32c -2147483640) (i32c 100)))
+               (ir/SLet "v4a" i32x4 (ir/XInsert i32x4 1 (ir/XSplat i32x4 (i32c 2147483640)) (i32c -2147483640)))
+               (ir/SLet "v4b" i32x4 (ir/XInsert i32x4 1 (ir/XSplat i32x4 (i32c 100)) (i32c -100)))
+               (ir/SLet "v4s" i32x4 (ir/XIBin (ir/IAddSatS) i32x4 (ir/XVar "v4a") (ir/XVar "v4b")))
+               (store-op32 6 (ir/XExtract i32x4 0 (ir/XVar "v4s")))
+               (store-op32 7 (ir/XExtract i32x4 1 (ir/XVar "v4s")))
+               ;; `XHadd(TI16x8)` all -1 -> -8, AND all -32768 -> -262144 (no 16-bit wrap!)
+               (store-op32 8 (ir/XHadd i16x8 (ir/XSplat i16x8 (i32c -1))))
+               (store-op32 9 (ir/XHadd i16x8 (ir/XSplat i16x8 (i32c -32768))))
+               ;; `TMask8` splat/insert/extract/select on `TI16x8`
+               (ir/SLet "mk8" m8 (ir/XInsert m8 3 (ir/XSplat m8 (ir/XICmp (ir/IEqI) i32 (i32c 0) (i32c 1)))
+                                             (ir/XICmp (ir/IEqI) i32 (i32c 1) (i32c 1))))
+               (ir/SLet "sel16" i16x8 (ir/XSelect i16x8 (ir/XVar "mk8") (ir/XSplat i16x8 (i32c 77)) (ir/XSplat i16x8 (i32c -5))))
+               (store-op32 10 (ir/XExtract i16x8 3 (ir/XVar "sel16")))
+               (store-op32 11 (ir/XExtract i16x8 2 (ir/XVar "sel16")))
+               ;; Guard div0 and MIN/-1; cover mulhi, clz and shift-by-33 in the neighboring slots.
+               (store-op32 12 (i32-bin (ir/IDivS) 42 0))
+               (store-op32 13 (i32-bin (ir/IDivS) -2147483648 -1))
+               (store-op32 14 (i32-bin (ir/IRemS) -2147483648 -1))
+               (store-op32 15 (i32-bin (ir/IMulhiS) -1000000 1000000))
+               (store-op32 16 (i32-bin (ir/IMulhiU) -1 -1))
+               (store-op32 17 (ir/XIUn (ir/IClz) i32 (i32c 0)))
+               (store-op32 18 (ir/XIUn (ir/IClz) i32 (i32c 16)))
+               (store-op32 19 (i32-bin (ir/IShl) 1 33))
+               (ir/SStore i64 "o64" (ir/IConst 0) (ir/XIBin (ir/IMul64S) i32 (i32c -1000000) (i32c 1000000)))
+               (ir/SStore i64 "o64" (ir/IConst 1) (ir/XIBin (ir/IMul64U) i32 (i32c -1) (i32c -1)))
+               (ir/SStore i64 "o64" (ir/IConst 2) (ir/XIUn (ir/IClz) i64 (i64c 0)))
+               ;; `BitsFI` (after `FCanon`) -> 1-element non-cyclic `b_snan` & `b_nanop`
+               (ir/SStore i32 "b_snan" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 snan)))
+               ;; NaN-safe `SIf` branches (`<`, `<=`, `==` with NaN MUST take `else` -> `nb == 0`!)
+               (ir/SLet "nb" i32 (i32c 0))
+               (ir/SIf (ir/XFCmp (ir/FLt) f32 qnan (f32b 1065353216)) (list (ir/SSet "nb" (i32c 1))) nil)
+               (ir/SIf (ir/XFCmp (ir/FLe) f32 qnan (f32b 1065353216)) (list (ir/SSet "nb" (i32c 2))) nil)
+               (ir/SIf (ir/XFCmp (ir/FEq) f32 qnan qnan) (list (ir/SSet "nb" (i32c 4))) nil)
+               (store-op32 19 (ir/XIBin (ir/IAddW) i32 (ir/XVar "nb") (ir/XIBin (ir/IShl) i32 (i32c 1) (i32c 33))))
+               ;; Regression for `eval-bin-ops-for` `t1`-clobber when `t0-safe-rhs-p` LHS (`reg op leaf`) pairs with complex RHS!
+               (ir/SLet "x10" f32 (add-f32 (ir/XVar "x") (f32b 1092616192)))
+               (ir/SLet "cl_f" f32
+                        (ir/XFBin (ir/FAdd) f32
+                                  (mul-f32 (ir/XVar "x10") (f32b 1073741824))
+                                  (ir/XFBin (ir/FAdd) f32
+                                            (mul-f32 (ir/XIn 0) (f32b 1077936128))
+                                            (mul-f32 (ir/XIn 0) (f32b 1084227584)))))
+               (store-op32 20 (safe-bits (ir/XVar "cl_f")))
+               (ir/SLet "ix10" i32 (as-i32 (ir/XVar "x10")))
+               (ir/SLet "cl_i" i32
+                        (ir/XIBin (ir/IAddW) i32
+                                  (ir/XIBin (ir/IMulW) i32 (ir/XVar "ix10") (i32c 3))
+                                  (ir/XIBin (ir/IAddW) i32
+                                            (ir/XIBin (ir/IMulW) i32 (as-i32 (ir/XVar "x10")) (i32c 5))
+                                            (ir/XIBin (ir/IMulW) i32 (as-i32 (ir/XVar "x10")) (i32c 7)))))
+               (store-op32 21 (ir/XVar "cl_i"))
+               (ir/SLet "ix64" i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 1000)))
+               (ir/SLet "cl_64" i64
+                        (ir/XIBin (ir/IAddW) i64
+                                  (ir/XIBin (ir/IAddW) i64 (ir/XVar "ix64") (i64c 3))
+                                  (ir/XIBin (ir/IAddW) i64
+                                            (ir/XIBin (ir/IAddW) i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 5)) (i64c 11))
+                                            (ir/XIBin (ir/IAddW) i64 (ir/XIBin (ir/IMul64S) i32 (ir/XVar "ix10") (i32c 7)) (i64c 13)))))
+               (ir/SStore i64 "o64" (ir/IConst 3) (ir/XVar "cl_64"))
+               ;; Trigger runtime FP invalid (`0.0f / 0.0f`) inside kernel to verify hardware `#XM` trap masking!
+               (ir/SLet "nan_op" f32 (ir/XFBin (ir/FDiv) f32 p0 p0))
+               (ir/SStore i32 "b_nanop" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "nan_op"))))))
+           (step (ir/make-step "n0" (ir/SKFrame) 1 8 (append s1 (append s2 (x64-m5-regress-stmts)))))
+           (k (ir/make-kernel "adsp_x64_ops" 64 1 8 (list 48000) 5 8 4 t 32768 regs (list step))))
+      (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)))
+                        (output-wires 8 nil nil)
+                        nil nil nil)))
+
+  ;; Build `adsp_x64_bif`: dedicated `BitsIF` (`i32 -> f32` and `i64 -> f64`) raw bit-cast verification kernel.
+  (def x64-bif-program () -> sc/Program
+    (let* ((f32 (ir/TF32)) (f64 (ir/TF64)) (i32 (ir/TI32)) (i64 (ir/TI64))
+           (body (list (ir/SLet "a" f32 (ir/XCvt (ir/BitsIF) i32 f32 (i32c -2147483648)))
+                       (ir/SLet "b" f64 (ir/XCvt (ir/BitsIF) i64 f64 (i64c 4607182418800017408)))
+                       (ir/SOut 0 (ir/XVar "a"))
+                       (ir/SOut 1 (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XVar "b")))))
+           (step (ir/make-step "n0" (ir/SKFrame) 0 2 body))
+           (k (ir/make-kernel "adsp_x64_bif" 16 0 2 (list 48000) 4 4 4 t 4096 nil (list step))))
+      (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0) (sc/WireOut 0 1)) nil nil nil)))
+
+  ;; ---- Reference `audio_rt.sched` Golden Vector Generation ----
+
+  ;; Run `p` on `nframes` of planar `ins` via `audio_rt.sched`, returning `(final-state . outputs-per-ch)`.
+  (def run-ref ((p sc/Program) (sr i64) (ins (list (list f64))) (nframes i64)) -> (pair sc/SchedState (list (list f64)))
+    (let* ((st0 (oh/boot p sr "ref-init"))
+           (pr (sc/sched-process p st0 ins nframes)))
+      (if (fx= (sc/schedout-status pr) (sc/ADSP-OK))
+        (cons (sc/schedout-state pr) (sc/schedout-outs pr))
+        (error (cat "ref-process failed rc=" (str (sc/schedout-status pr)))))))
+
+  ;; Extract persistent region values from `SchedState` slab as hex strings (`f32`/`i32` 8-hex or `f64`/`i64` 16-hex).
+  (def fmt-region-hex ((p sc/Program) (st sc/SchedState) (rn str) (n i64)) -> str
+    (let* ((r (ir/kernel-find-region (sc/program-kernel p) rn))
+           (el (if (null r) (ir/EI32) (ir/region-elem r)))
+           (vs (ev/slab-get (sc/schedstate-slab st) rn)))
+      (if (null vs) (cat "REG_" rn)
+        (s/join-nonempty (cons (cat "REG_" rn) (fmt-vals el vs 0 n nil)) " "))))
+
+  ;; Format first `n` `ev/Val` items from vector `vs` according to `Elem`.
+  (def- fmt-vals ((el ir/Elem) (vs (vec ev/Val)) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (or (fx>= i n) (fx>= i (vec-len vs))) (reverse acc)
+      (let* ((v (vec-ref vs i))
+             (h (match el
+                  ((ir/EF32) (hex32 (fe/f32-bits (match v ((ev/VF x) x) (_ 0.0)))))
+                  ((ir/EF64) (hex64 (fe/f64-bits-u (match v ((ev/VF x) x) (_ 0.0)))))
+                  ((ir/EI32) (hex32 (fxand (match v ((ev/VI k) (oh/to-fx k)) (_ 0)) 4294967295)))
+                  ((ir/EI64) (hex64 (mod (match v ((ev/VI k) k) (_ 0)) 18446744073709551616)))
+                  (_ (hex32 (fxand (match v ((ev/VI k) (oh/to-fx k)) (_ 0)) 65535))))))
+        (fmt-vals el vs (fx+ i 1) n (cons h acc)))))
+
+  ;; Emit ELF64 `.o` file for `p` into `dir/<name>.o`.
+  (def write-x64-obj ((p sc/Program) (dir str)) -> str (!fs)
+    (let* ((nm (ir/kernel-name (sc/program-kernel p)))
+           (path (cat dir "/" nm ".o")))
+      (match (ex64/emit-x64-elf p)
+        ((res/Err m) (error (cat "emit-x64-elf failed for " nm ": " m)))
+        ((res/Ok bs) (write-file path bs) path))))
+)

@@ -1,0 +1,190 @@
+;;; tests/audio_rt/opus_test_mods/group6_enc_a.aln -- group6_enc_a checks for opus_test.aln.
+
+(module opus_test_mods.group6_enc_a
+  (export fill-const-f64 check-enc-nonfinite check-extreme-finite-no-poison check-rc-hardening check-silk-mb10-and-plc check-silk-rt-case check-silk-exact-edges check-silk-round-err-i-edges fill-sine-440 silk-fit-follow-up)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_rc :as rc)
+  (import audio_rt.opus_silk_enc :as senc)
+  (import audio_rt.opus_silk_exact :as sx)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (finite-energy-p ok-let test-pcm))
+
+  ;; ===========================================================================
+  ;; Group 6: Hostile Opus Packet, Non-Finite PCM, Range-Coder & Ogg Regressions
+  ;; ===========================================================================
+
+  ;; Fill an `!f64-vec` of length `n` with constant float `x`.
+  (def fill-const-f64 ((v !f64-vec) (i i64) (n i64) (x f64)) -> f64-vec
+    (if (fx>= i n) v (fill-const-f64 (f64-vec-set v i x) (fx+ i 1) n x)))
+
+  ;; Verify encoder rejects non-finite PCM (`NaN`, `+Inf`, `-Inf`) and safely clamps extreme finite PCM.
+  (def check-enc-nonfinite ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (nsam i64)) -> bool
+    (ok-let ((enc (opus/opus-encoder-new ch mode bw 64000)))
+      (let* ((tot (fx* nsam ch))
+             (nan-v (f64/ 0.0 0.0))
+             (inf-v (f64/ 1.0 0.0))
+             (ninf-v (f64/ -1.0 0.0))
+             (p-nan (fill-const-f64 (f64-vec-make tot 0.0) 0 tot nan-v))
+             (p-inf (fill-const-f64 (f64-vec-make tot 0.0) 0 tot inf-v))
+             (p-ninf (fill-const-f64 (f64-vec-make tot 0.0) 0 tot ninf-v))
+             (p-huge (fill-const-f64 (f64-vec-make tot 0.0) 0 tot 1e20)))
+        (and (res/err-p (opus/opus-encode-packet enc p-nan nsam))
+             (res/err-p (opus/opus-encode-packet enc p-inf nsam))
+             (res/err-p (opus/opus-encode-packet enc p-ninf nsam))
+             (res/ok-p (opus/opus-encode-packet enc p-huge nsam))))))
+
+  ;; Verify extreme finite PCM (`+/-1e300`) encodes cleanly without overflowing or poisoning follow-up frames.
+  (def check-extreme-finite-no-poison ((mode toc/OpusMode) (bw toc/OpusBw) (val f64)) -> bool
+    (ok-let ((e0 (opus/opus-encoder-new 2 mode bw 64000))
+             (d0 (opus/opus-decoder-new 2)))
+      (let* ((bad-pcm (f64-vec-set (f64-vec-make 1920 0.0) 10 val))
+             (good-pcm (test-pcm 960 2)))
+        (ok-let ((ep1 (opus/opus-encode-packet e0 bad-pcm 960))
+                 (dp1 (opus/opus-decode-packet d0 (opus/opusencodedpacket-bytes ep1)))
+                 (ep2 (opus/opus-encode-packet (opus/opusencodedpacket-encoder ep1) good-pcm 960))
+                 (dp2 (opus/opus-decode-packet (opus/opusdecodedpacket-decoder dp1)
+                                               (opus/opusencodedpacket-bytes ep2))))
+          (and (finite-energy-p (opus/opusdecodedpacket-samples dp1) 0 1920 0.0 -1.0)
+               (finite-energy-p (opus/opusdecodedpacket-samples dp2) 0 1920 0.0 1.0))))))
+
+  ;; Verify range-coder OOB slice error flags, shrink upper-bound clamp, bits > 25, ec-encode div0, and Laplace clamp.
+  (def check-rc-hardening () -> bool
+    (let* ((d-oob1 (rc/ec-dec-init-slice "abcd" -2 10))
+           (d-oob2 (rc/ec-dec-init-slice "abcd" 99 10))
+           (d-oob3 (rc/ec-dec-init-slice "abcd" 2 10))
+           (d-ok (rc/ec-dec-init-slice "abcd" 0 4))
+           (d-sh (rc/ec-dec-shrink d-ok 99))
+           (e0 (rc/ec-enc-init 8))
+           (e-bad (rc/ec-encode e0 0 1 0)))
+      (bind (_s1 d-b26) (rc/ec-dec-bits d-ok 26)
+        (bind (_c1 e-lap1) (rc/ec-laplace-encode e0 -1000000000 10000 8192)
+          (bind (_c2 e-lap2) (rc/ec-laplace-encode e-lap1 1000000000 10000 8192)
+            (and (rc/ecdec-error d-oob1)
+                 (rc/ecdec-error d-oob2)
+                 (rc/ecdec-error d-oob3)
+                 (fx= (rc/ecdec-storage d-oob3) 2)
+                 (rc/ecdec-error d-sh)
+                 (fx= (rc/ecdec-storage d-sh) 4)
+                 (rc/ecdec-error d-b26)
+                 (rc/ecenc-error e-bad)
+                 (not (rc/ecenc-error e-lap2))))))))
+
+  ;; Verify 10 ms Medium-Band SILK (flen=120, plen=128) encode/decode, SILK silence shrink, and PLC mode dispatch.
+  (def check-silk-mb10-and-plc () -> bool
+    (let* ((mb10-ok
+             (ok-let ((e0 (opus/opus-encoder-new 1 (toc/ModeSilk) (toc/BwMb) 16000))
+                      (ep (opus/opus-encode-packet e0 (test-pcm 480 1) 480))
+                      (d0 (opus/opus-decoder-new 1))
+                      (dp (opus/opus-decode-packet d0 (opus/opusencodedpacket-bytes ep))))
+               (and (fx= (opus/opusdecodedpacket-frames dp) 480)
+                    (finite-energy-p (opus/opusdecodedpacket-samples dp) 0 480 0.0 0.0))))
+           (silk-plc-ok
+             (ok-let ((e0 (opus/opus-encoder-new 1 (toc/ModeSilk) (toc/BwWb) 32000))
+                      (ep (opus/opus-encode-packet e0 (f64-vec-make 960 0.0) 960))
+                      (d0 (opus/opus-decoder-new 1))
+                      (dp (opus/opus-decode-packet d0 (opus/opusencodedpacket-bytes ep))))
+               (let* ((d1 (opus/opusdecodedpacket-decoder dp))
+                      (z-ok (f64= (f64-vec-ref (opus/opusdecodedpacket-samples dp) 0) 0.0)))
+                 (and z-ok
+                      (fx= (opus/opusdecoder-last-mode d1) 1)
+                      (ok-let ((p40 (opus/opus-decode-plc d1 1920)))
+                        (and (fx= (opus/opusdecodedpacket-frames p40) 1920)
+                             (fx= (opus/opusdecoder-last-mode (opus/opusdecodedpacket-decoder p40)) 1)))))))
+           (celt-plc-ok
+             (ok-let ((e0 (opus/opus-encoder-new 1 (toc/ModeCelt) (toc/BwFb) 64000))
+                      (ep (opus/opus-encode-packet e0 (f64-vec-make 960 0.1) 960))
+                      (d0 (opus/opus-decoder-new 1))
+                      (dp (opus/opus-decode-packet d0 (opus/opusencodedpacket-bytes ep))))
+               (let ((d1 (opus/opusdecodedpacket-decoder dp)))
+                 (ok-let ((pc (opus/opus-decode-plc d1 960)))
+                   (fx= (opus/opusdecoder-last-mode (opus/opusdecodedpacket-decoder pc)) 3))))))
+      (and mb10-ok silk-plc-ok celt-plc-ok)))
+
+  ;; Verify SILK round-trip for `(ch, bw, br, nsam)` over `nf` frames returns finite non-zero energy.
+  (def check-silk-rt-case ((ch i64) (bw toc/OpusBw) (br i64) (nsam i64) (nf i64) (dc-p bool)) -> bool
+    (ok-let ((e0 (opus/opus-encoder-new ch (toc/ModeSilk) bw br))
+             (d0 (opus/opus-decoder-new ch)))
+      (check-silk-rt-loop 0 nf ch nsam dc-p e0 d0)))
+
+  ;; Run `nf` frames of SILK encode + decode and check final frame has finite positive energy.
+  (def- check-silk-rt-loop ((f i64) (nf i64) (ch i64) (nsam i64) (dc-p bool)
+                            (enc opus/OpusEncoder) (dec opus/OpusDecoder)) -> bool
+    (let* ((tot (fx* nsam ch))
+           (pcm (if dc-p
+                  (fill-const-f64 (f64-vec-make tot 0.0) 0 tot 0.3)
+                  (test-pcm nsam ch))))
+      (ok-let ((ep (opus/opus-encode-packet enc pcm nsam))
+               (dp (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))))
+        (if (fx>= (fx+ f 1) nf)
+          (and (fx= (opus/opusdecodedpacket-frames dp) nsam)
+               (finite-energy-p (opus/opusdecodedpacket-samples dp) 0 tot 0.0 0.5))
+          (check-silk-rt-loop (fx+ f 1) nf ch nsam dc-p
+                              (opus/opusencodedpacket-encoder ep)
+                              (opus/opusdecodedpacket-decoder dp))))))
+
+  ;; Verify bit-exact `opus_silk_exact` edge cases: hostile `0`/`INT32_MIN`/`2^32`, negative truncating div,
+  ;; and `silk_LSHIFT_SAT32` even-mask saturation (`2147483646` at `sh=1`).
+  (def check-silk-exact-edges () -> bool
+    (and (fx= (sx/silk-div32-varq-exact 12345 0 16) 0)
+         (fx= (sx/silk-div32-varq-exact 0 -2147483648 16) 0)
+         (fx= (sx/silk-div32-varq-exact 12345 4294967296 16) 0)
+         (fx= (sx/silk-inv32-varq-exact 0 30) 0)
+         (fx= (sx/silk-inv32-varq-exact 4294967296 30) 0)
+         ;; Hostile INT32_MIN must not crash.
+         (fx>= (sx/silk-div32-varq-exact -2147483648 -2147483648 16) -2147483648)
+         (fx>= (sx/silk-inv32-varq-exact -2147483648 30) -2147483648)
+         ;; Saturating left shift by 2 matches `silk_LSHIFT_SAT32` (`2147483647 >> 2 << 2 = 2147483644`).
+         (fx= (sx/silk-div32-varq-exact 2100000 1 10) 2147483644)
+         ;; Negative operand truncating division matches C `silk_DIV32_varQ(-1000, 3, 10) = -341334`.
+         (fx= (sx/silk-div32-varq-exact -1000 3 10) -341334)))
+
+  ;; Check signaling NaN payloads `p..15` all map to 0 in `silk-round-err-i`.
+  (def- check-snan-err-i ((p i64)) -> bool
+    (if (fx> p 15) t
+      (and (fx= (senc/silk-round-err-i (bits->f64 (u64+ 9218868437227405312 p))) 0)
+           (fx= (senc/silk-round-err-i (bits->f64 (u64+ (u64-or (u64-shl 1 63) 9218868437227405312) p))) 0)
+           (check-snan-err-i (fx+ p 1)))))
+
+  ;; Verify `senc/silk-round-err-i` exact rounding, signed saturation, +/-Inf, and quiet/signaling NaN handling.
+  (def check-silk-round-err-i-edges () -> bool
+    (let ((pinf (bits->f64 9218868437227405312))
+          (ninf (bits->f64 (u64-or (u64-shl 1 63) 9218868437227405312)))
+          (qnan (bits->f64 9221120237041090560))
+          (nz (bits->f64 (u64-shl 1 63))))
+      (and (fx= (senc/silk-round-err-i 0.0) 0)
+           (fx= (senc/silk-round-err-i nz) 0)
+           (fx= (senc/silk-round-err-i 0.4999999999999999) 0)
+           (fx= (senc/silk-round-err-i -0.4999999999999999) 0)
+           (fx= (senc/silk-round-err-i 0.49999999999999994) 1)
+           (fx= (senc/silk-round-err-i -0.49999999999999994) -1)
+           (fx= (senc/silk-round-err-i 0.5) 1)
+           (fx= (senc/silk-round-err-i -0.5) -1)
+           (fx= (senc/silk-round-err-i 1.0) 1)
+           (fx= (senc/silk-round-err-i -1.0) -1)
+           (fx= (senc/silk-round-err-i 1.5) 2)
+           (fx= (senc/silk-round-err-i -1.5) -2)
+           (fx= (senc/silk-round-err-i -100.0) -100)
+           (fx= (senc/silk-round-err-i 2147483646.5) 2147483647)
+           (fx= (senc/silk-round-err-i 2147483647.0) 2147483647)
+           (fx= (senc/silk-round-err-i 2147483647.5) 2147483647)
+           (fx= (senc/silk-round-err-i -2147483647.5) -2147483648)
+           (fx= (senc/silk-round-err-i -2147483648.0) -2147483648)
+           (fx= (senc/silk-round-err-i pinf) 2147483647)
+           (fx= (senc/silk-round-err-i ninf) -2147483648)
+           (fx= (senc/silk-round-err-i qnan) 0)
+           (check-snan-err-i 1))))
+
+  ;; Fill 960-sample 440 Hz sine wave at `amp` for pinned SILK digest checks.
+  (def fill-sine-440 ((v !f64-vec) (i i64) (n i64) (amp f64)) -> f64-vec
+    (if (fx>= i n) v
+      (fill-sine-440 (f64-vec-set v i (f64* amp (mp/sin (f64* (f64 i) 0.05759586531581287)))) (fx+ i 1) n amp)))
+
+  ;; Collect follow-up frames that span the 259-sample lookahead and subsequent frames.
+  (def silk-fit-follow-up ((st senc/SilkEncState) (pcm f64-vec) (frames i64)) -> (list str)
+    (if (fx= frames 0)
+      nil
+      (bind (bytes next) (senc/silk-encode-frame st pcm 20 8)
+        (if (fx= (len bytes) 0) nil (cons bytes (silk-fit-follow-up next pcm (fx- frames 1)))))))
+)

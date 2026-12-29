@@ -1,0 +1,102 @@
+;;; tests/audio_rt/opus_test_mods/support.aln -- support checks for opus_test.aln.
+
+(module opus_test_mods.support
+  (export ok-let mk-bytes rep-list err-is-p test-pcm finite-energy-p must-str iabs-diff noise-at check-silk-digest check-opus-digest max-abs-f64 near-f64)
+  (import result :as res)
+  (import crypto :as cr)
+  (import ml.math_pure :as mp)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_silk_enc :as senc)
+  (import audio_rt.opus :as opus)
+
+  ;; Bind each `(name result)` in order and evaluate `body`, or return nil at the first `res/Err`.
+  (defmacro ok-let (bnds body)
+    (if (null bnds)
+      body
+      (list 'match (nth 1 (car bnds))
+            (list (list 'res/Err '_) nil)
+            (list (list 'res/Ok (car (car bnds))) (list 'ok-let (cdr bnds) body)))))
+
+  ;; Build a deterministic byte string of length `n` filled with byte `b`.
+  (def mk-bytes ((n i64) (b i64)) -> str
+    (mk-bytes-loop (strbuf-new n) n b))
+
+  ;; Loop pushing `n` copies of byte `b` into `sb`.
+  (def- mk-bytes-loop ((sb !strbuf) (n i64) (b i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (mk-bytes-loop (strbuf-push-byte! sb b) (fx- n 1) b)))
+
+  ;; Prepend `n` copies of `v` to `acc`.
+  (def (rep-list a) ((n i64) (v a) (acc (list a))) -> (list a)
+    (if (fx<= n 0) acc (rep-list (fx- n 1) v (cons v acc))))
+
+  ;; True when `r` is `res/Err` with exactly the message `want`.
+  (def (err-is-p a) ((r (res/Result a str)) (want str)) -> bool
+    (match r ((res/Err e) (equal e want)) (_ nil)))
+
+  ;; ===========================================================================
+  ;; Group 3: Pure CELT Mathops, CWRS, MDCT<->IMDCT, and Full Codec Round-Trips
+  ;; ===========================================================================
+
+  ;; Generate deterministic 48 kHz mono or stereo test PCM frame of length `n`.
+  (def- gen-pcm ((n i64) (ch i64) (i i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((t (f64/ (f64 i) 48000.0))
+             (l (f64+ (f64* 0.35 (mp/sin (f64* 2764.601535159018 t)))
+                      (f64* 0.2 (mp/sin (f64* 6911.503837897545 t)))))
+             (r (f64+ (f64* 0.3 (mp/sin (f64* 3482.589894391994 t)))
+                      (f64* 0.15 (mp/sin (f64* 9424.77796076938 t))))))
+        (if (fx= ch 2)
+          (gen-pcm n ch (fx+ i 1) (f64-vec-set (f64-vec-set dst (fxshl i 1) l) (fx+ (fxshl i 1) 1) r))
+          (gen-pcm n ch (fx+ i 1) (f64-vec-set dst i l))))))
+
+  ;; `gen-pcm` into a new buffer.
+  (def test-pcm ((n i64) (ch i64)) -> f64-vec
+    (gen-pcm n ch 0 (f64-vec-make (fx* n ch) 0.0)))
+
+  ;; Verify `a` and `b` are finite and non-zero with L2 energy > `min-e`.
+  (def finite-energy-p ((v f64-vec) (i i64) (n i64) (acc f64) (min-e f64)) -> bool
+    (if (fx>= i n)
+      (f64> acc min-e)
+      (let ((x (f64-vec-ref v i)))
+        (and (f64= (f64- x x) 0.0)
+             (finite-energy-p v (fx+ i 1) n (f64+ acc (f64* x x)) min-e)))))
+
+  ;; Unwrap `res/Ok str` helper for test fixture building.
+  (def must-str ((r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err e) (error e))))
+
+  ;; `|a - b|`.
+  (def iabs-diff ((a i64) (b i64)) -> i64 (if (fx< a b) (fx- b a) (fx- a b)))
+
+  ;; Sample `k` of the deterministic noise that `fill-halves` uses.
+  (def noise-at ((k i64)) -> f64
+    (f64- (f64* 0.002 (f64 (fxmod (fx* (fx* k k) 7919) 1009))) 1.0))
+
+  ;; Check 3 consecutive `silk-encode-frame` outputs match pinned SHA-256 `want`.
+  (def check-silk-digest ((fs i64) (pcm f64-vec) (br i64) (want str)) -> bool
+    (bind (b1 st1) (senc/silk-encode-frame (senc/silk-enc-new 1 fs) pcm 20 br)
+      (bind (b2 st2) (senc/silk-encode-frame st1 pcm 20 br)
+        (bind (b3 _st3) (senc/silk-encode-frame st2 pcm 20 br)
+          (equal (cr/sha256-hex (cat b1 (cat b2 b3))) want)))))
+
+  ;; Check 2 consecutive `opus-encode-packet` outputs for `ch` channels match pinned SHA-256 `want`.
+  (def check-opus-digest ((ch i64) (mode toc/OpusMode) (bw toc/OpusBw) (br i64) (pcm f64-vec) (want str)) -> bool
+    (ok-let ((e0 (opus/opus-encoder-new ch mode bw br))
+             (p1 (opus/opus-encode-packet e0 pcm 960))
+             (p2 (opus/opus-encode-packet (opus/opusencodedpacket-encoder p1) pcm 960)))
+      (equal (cr/sha256-hex (cat (opus/opusencodedpacket-bytes p1) (opus/opusencodedpacket-bytes p2))) want)))
+
+  ;; Return the maximum absolute sample value in `v[i..n)`.
+  (def max-abs-f64 ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let* ((x (f64-vec-ref v i))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (max-abs-f64 v (fx+ i 1) n (if (f64> ax acc) ax acc)))))
+
+  ;; True when `|a - b| < tol`.
+  (def near-f64 ((a f64) (b f64) (tol f64)) -> bool
+    (let ((d (f64- a b)))
+      (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+)

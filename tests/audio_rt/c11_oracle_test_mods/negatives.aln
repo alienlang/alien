@@ -1,0 +1,141 @@
+;;; tests/audio_rt/c11_oracle_test_mods/negatives.aln -- negatives checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.negatives
+  (export find-root-up run-audit-suite)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
+  (import c11_oracle_test_mods.oracle_support :only (first-error))
+  (import c11_oracle_test_mods.audits_a :only (build-freestanding freestanding-argv oracle-kernels))
+  (import c11_oracle_test_mods.audits_b :only (audit-kernels audit-object AuditTgt audittgt-tag audittgt-triple audittgt-extra audittgt-is-elf audittgt-is-a64 find-tool-ok make-audittgt make-tools Tools tools-nm tools-od-elf tools-od-macho tools-readelf))
+
+  ;; Walk parent directories looking for `ext/audio_rt/adsp_abi.h`.
+  (def find-root-up ((d str)) -> str !fs-ro
+    (cond ((or (equal d "") (equal d "/")) "")
+          ((sh/file-p (sh/path-join d "ext/audio_rt/adsp_abi.h")) d)
+          (t (find-root-up (sh/dirname d)))))
+
+  ;; Generate the exact 18-symbol Clang fixture for the single-mutation audits.
+  (def- stub18-c ((extra-decls str) (process-vis str) (process-body str) (alias-entry bool)) -> str
+    (cat "#include <stdint.h>\n" extra-decls
+         "#define H __attribute__((visibility(\"hidden\")))\n"
+         "H uint32_t neg_abi_version(void) { return 1u; }\n"
+         "H uint64_t neg_layout_hash(void) { return 1ull; }\n"
+         "H uint32_t neg_slab_bytes(void) { return 512u; }\n"
+         "H uint32_t neg_slab_align(void) { return 128u; }\n"
+         "H uint32_t neg_max_frames(void) { return 64u; }\n"
+         "H uint32_t neg_channels_in(void) { return 1u; }\n"
+         "H uint32_t neg_channels_out(void) { return 1u; }\n"
+         "H uint32_t neg_latency_frames(void) { return 0u; }\n"
+         "H uint32_t neg_ring_capacity(void) { return 16u; }\n"
+         "H int32_t neg_init(void *s, uint32_t r) { (void)s; (void)r; return 0; }\n"
+         "H int32_t neg_param_set(void *s, uint32_t i, double v) { (void)s; (void)i; (void)v; return 0; }\n"
+         "H int32_t neg_table_set(void *s, uint32_t i, const float *d, uint32_t n) { (void)s; (void)i; (void)d; (void)n; return 0; }\n"
+         "H int32_t neg_bank_set(void *s, uint32_t i, const double *c, uint32_t n) { (void)s; (void)i; (void)c; (void)n; return 0; }\n"
+         "H int32_t neg_prefault(const void *s) { (void)s; return 0; }\n"
+         "H int32_t neg_position(const void *s, uint32_t *p) { (void)s; (void)p; return 0; }\n"
+         "H int32_t neg_ring_push_n(void *s, const void *e, uint32_t n) { (void)s; (void)e; (void)n; return 0; }\n"
+         (if alias-entry
+           (cat "#pragma clang diagnostic push\n"
+                "#pragma clang diagnostic ignored \"-Wunknown-warning-option\"\n"
+                "#pragma clang diagnostic ignored \"-Wattribute-alias\"\n"
+                "H int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) __attribute__((alias(\"neg_process_interleaved\")));\n"
+                "#pragma clang diagnostic pop\n")
+           (cat process-vis " int32_t neg_process(void *s, const float *const *i, float *const *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; " process-body " }\n"))
+         "H int32_t neg_process_interleaved(void *s, const float *i, float *o, uint32_t f) { (void)s; (void)i; (void)o; (void)f; return 0; }\n"))
+
+  ;; One mutation, its build target and the independent diagnostic required to kill it.
+  (struct Negative (file str) (target AuditTgt) (check bool) (want str))
+
+  ;; One pooled build spec for one mutation: id is file/tag, argv is the exact serial argv.
+  (def- negative-build-spec ((clang str) (dir str) (n Negative)) -> SubJob !exec
+    (let* ((target (negative-target n)) (tag (audittgt-tag target))
+           (obj (sh/path-join dir (cat (negative-file n) "_" tag ".o"))))
+      (vec (cat (negative-file n) "/" tag)
+           (freestanding-argv clang (audittgt-triple target) (audittgt-extra target)
+                                      (sh/path-join dir (cat (negative-file n) ".c")) obj)
+           nil nil nil)))
+
+  ;; Pool specs for every mutation, ids in order.
+  (def- negative-build-specs ((clang str) (dir str) (ns (list Negative))) -> (list SubJob) !exec
+    (if (null ns) nil
+        (cons (negative-build-spec clang dir (car ns)) (negative-build-specs clang dir (cdr ns)))))
+
+  ;; Compile-error string for one pooled build, exactly as the serial build reported it.
+  (def- build-error-of ((n Negative) (r SubRes)) -> str
+    (if (fx= (at r 1) 0) "" (cat "clang failed for " (audittgt-triple (negative-target n)) ": " (at r 3))))
+
+  ;; Audit exactly one mutation given the error its pooled build gave; the frame-size control is rejected at compile time.
+  (def- audit-negative ((dir str) (tls Tools) (n Negative) (build str)) -> str (!fs-ro !exec)
+    (let* ((target (negative-target n)) (tag (audittgt-tag target))
+           (obj (sh/path-join dir (cat (negative-file n) "_" tag ".o")))
+           (want (negative-want n)))
+      (cond
+        ((equal want "frame-larger-than")
+         (if (s/contains build want) "" (cat "negative control 9 wrong reason: " build)))
+        ((not (equal build "")) (cat (negative-file n) "/" tag " build failed: " build))
+        (t
+         (let ((e (audit-object obj "neg" (audittgt-is-elf target) (audittgt-is-a64 target) tls)))
+           (if (or (not (negative-check n)) (s/contains e want)) ""
+             (cat (negative-file n) "/" tag " wrong reason: " e)))))))
+
+  ;; Check every fixture against its pooled build until one fails, reporting its particular target and diagnostic.
+  (def- check-negatives ((dir str) (tls Tools) (ns (list Negative)) (rs (list SubRes))) -> str (!fs-ro !exec)
+    (if (null ns) ""
+      (first-error (audit-negative dir tls (car ns) (build-error-of (car ns) (car rs)))
+                   (check-negatives dir tls (cdr ns) (cdr rs)))))
+
+  ;; The seven sources yield nine independent mutations, including both two-format controls.
+  (def- run-audit-negatives ((clang str) (dir str) (tls Tools)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((x64 (make-audittgt "x64" "x86_64-linux-gnu" nil t nil))
+           (a64 (make-audittgt "a64" "aarch64-linux-gnu" '("-ffixed-x18") t t))
+           (macho (make-audittgt "ios" "arm64-apple-ios17.0" '("-ffixed-x18") nil nil))
+           (elf-syms (not (equal (tools-readelf tls) "")))
+           (elf-insns (not (equal (tools-od-elf tls) "")))
+           (forbidden "forbidden AArch64 instruction"))
+      (write-file (sh/path-join dir "neg1_def.c") (stub18-c "" "__attribute__((visibility(\"default\")))" "return 0;" nil))
+      (write-file (sh/path-join dir "neg2_und.c") (stub18-c "extern int32_t missing_ext(void);\n" "H" "return missing_ext();" nil))
+      (write-file (sh/path-join dir "neg3_brk.c") (stub18-c "" "H" "__asm__ volatile(\"brk #0\"); return 0;" nil))
+      (write-file (sh/path-join dir "neg4_var.c") (stub18-c "" "H" "uint8_t b = 0; uint32_t r = 0; __asm__ volatile(\"ldaxrb %w0, [%1]\" : \"=r\"(r) : \"r\"(&b)); return (int32_t)r;" nil))
+      (write-file (sh/path-join dir "neg5_stk.c") (stub18-c "__asm__(\".section .note.GNU-stack,\\\"x\\\",@progbits\\n.text\\n\");\n" "H" "return 0;" nil))
+      (write-file (sh/path-join dir "neg6_ali.c") (stub18-c "" "H" "return 0;" t))
+      (write-file (sh/path-join dir "neg7_frm.c") (stub18-c "" "H" "uint8_t big[4400]; big[0] = 1; big[4399] = 2; __asm__ volatile(\"\" : \"+m\"(big) : \"r\"(big)); return (int32_t)big[0] + (int32_t)big[4399];" nil))
+      (let* ((ns (list (make-negative "neg1_def" x64 elf-syms "GLOBAL DEFAULT")
+                       (make-negative "neg1_def" macho t "bare external")
+                       (make-negative "neg2_und" x64 (not (equal (tools-nm tls) "")) "undefined")
+                       (make-negative "neg3_brk" a64 elf-insns forbidden)
+                       (make-negative "neg3_brk" macho (not (equal (tools-od-macho tls) "")) forbidden)
+                       (make-negative "neg4_var" a64 elf-insns forbidden)
+                       (make-negative "neg5_stk" x64 elf-syms "executable .note.GNU-stack")
+                       (make-negative "neg6_ali" x64 elf-syms "entry binding")
+                       (make-negative "neg7_frm" x64 t "frame-larger-than")))
+             (rs (pool-results (negative-build-specs clang dir ns))))
+        (if (null rs) "clang pool failed for negative controls" (check-negatives dir tls ns rs)))))
+
+  ;; Preflight nm/readelf/objdump, build & audit all 8 kernels across all 7 targets, and run all 9 negative controls.
+  (def run-audit-suite ((clang str) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((targets (list (make-audittgt "x64_sw" "x86_64-linux-gnu" (list "-mno-fma") t nil)
+                          (make-audittgt "x64_hw" "x86_64-linux-gnu" (list "-mfma") t nil)
+                          (make-audittgt "a64_gnu" "aarch64-linux-gnu" (list "-ffixed-x18") t t)
+                          (make-audittgt "a64_and" "aarch64-linux-android29" (list "-ffixed-x18") t t)
+                          (make-audittgt "ios" "arm64-apple-ios17.0" (list "-ffixed-x18") nil t)
+                          (make-audittgt "iossim" "arm64-apple-ios17.0-simulator" (list "-ffixed-x18") nil t)
+                          (make-audittgt "macos" "arm64-apple-macos14.0" (list "-ffixed-x18") nil t)))
+           (src (sh/path-join dir "adsp_gm_f.c"))
+           (p-elf (sh/path-join dir "probe_elf.o")) (p-mac (sh/path-join dir "probe_mac.o"))
+           (b0 (build-freestanding clang "aarch64-linux-gnu" '("-ffixed-x18") src p-elf))
+           (b1 (build-freestanding clang "arm64-apple-ios17.0" '("-ffixed-x18") src p-mac)))
+      (first-error b0 b1
+        (let* ((nm-b (find-tool-ok (list "nm" "llvm-nm") (list "-u" p-elf)))
+                (re-b (find-tool-ok (list "readelf" "llvm-readelf") (list "-SW" p-elf)))
+                (od-e (find-tool-ok (list "/usr/local/bin/objdump" "llvm-objdump" "aarch64-linux-gnu-objdump" "objdump")
+                                    (list "-d" p-elf)))
+                (od-m (find-tool-ok (list "/usr/local/bin/objdump" "llvm-objdump" "objdump") (list "-d" p-mac)))
+                (_s1 (if (equal nm-b "") (print "[SKIP] ELF undefined-symbol audit: nm/llvm-nm not found") nil))
+                (_s2 (if (equal re-b "") (print "[SKIP] ELF section/scope audit: readelf/llvm-readelf not found") nil))
+                (_s3 (if (equal od-e "") (print "[SKIP] AArch64 ELF instruction audit: no AArch64 objdump found") nil))
+                (_s4 (if (equal od-m "") (print "[SKIP] Mach-O arm64 instruction audit: no Mach-O objdump found") nil))
+                (tls (make-tools nm-b re-b od-e od-m)))
+           (first-error (audit-kernels clang dir (oracle-kernels) targets tls)
+                        (run-audit-negatives clang dir tls))))))
+)

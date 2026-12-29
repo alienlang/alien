@@ -1,0 +1,146 @@
+;;; tests/audio_rt/c11_oracle_test_mods/programs.aln -- programs checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.programs
+  (export make-t256 hex-f32 hex-f64 hex-i32 hex-i64 hex-i16 core-chain-program xf-fb-program start stereo stereo-split persistent-regions compute-w1-expected run-gain-case)
+  (import result :as res)
+  (import audio_rt_host_helpers :only (fmt-f32-line))
+  (import audio_rt_test_helpers :only (hex32 hex64))
+  (import audio_rt_ref_helpers :only (section-events))
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import compiler.oracle_helpers :as oh)
+
+  ;; Build 256-sample ramp table `[i * 0.00390625]`.
+  (def make-t256 ((i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i 256) (reverse acc) (make-t256 (fx+ i 1) (cons (fe/f32-round (f64* (f64 i) 0.00390625)) acc))))
+
+  ;; Match the driver's word widths, using canonical values for persistent floating-point state.
+  (def hex-f32 ((v ev/Val)) -> str (hex32 (fe/f32-bits (fe/canon32 (match v ((ev/VF x) x) (_ 0.0))))))
+
+  (def hex-f64 ((v ev/Val)) -> str (hex64 (fe/f64-bits-u (fe/canon64 (match v ((ev/VF x) x) (_ 0.0))))))
+
+  (def hex-i32 ((v ev/Val)) -> str (hex32 (oh/to-fx (mod (match v ((ev/VI i) i) (_ 0)) 4294967296))))
+
+  (def hex-i64 ((v ev/Val)) -> str (hex64 (mod (match v ((ev/VI i) i) (_ 0)) 18446744073709551616)))
+
+  (def hex-i16 ((v ev/Val)) -> str (sub (hex-i32 v) 4 8))
+
+  ;; Format elements 0..n-1 of a slab region with a formatter function.
+  (def- fmt-reg ((sl ev/Slab) (rn str) (n i64) (i i64) (fmt (fn (ev/Val) str)) (acc str)) -> str
+    (if (fx>= i n) acc
+      (let ((v (ev/slab-get sl rn)))
+        (fmt-reg sl rn n (fx+ i 1) fmt (cat acc " " (if (null v) "ERR" (funcall fmt (vec-ref v i))))))))
+
+  ;; Build a 5-node lowered graph exercising the remaining core-node C11 paths:
+  ;; NPan -> NDcBlock -> scalar NSvf (BP & HP) -> NDelayInt, plus NSmooth mixed into ch 1!
+  (def core-chain-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "pan" -1.0 1.0 -0.25 0.0)
+                     (gr/make-gparam 1 "dc_r" 0.0 0.99 0.95 1.0)
+                     (gr/make-gparam 2 "svf_g" 0.01 1.5 0.25 0.0)
+                     (gr/make-gparam 3 "svf_k" 0.1 2.0 1.0 0.0)
+                     (gr/make-gparam 4 "dly_i" 1.0 7.0 3.0 0.0)
+                     (gr/make-gparam 5 "dly_fb" -0.9 0.9 0.4 1.0)
+                     (gr/make-gparam 6 "sm_tgt" 0.0 2.0 0.5 0.0)))
+           (n0 (gr/make-gnode 0 "pan" (gr/NPan 0) (list (gr/GIn 0))))
+           (n1 (gr/make-gnode 1 "dc" (gr/NDcBlock 2 1) (list (gr/GNodePort 0 0) (gr/GNodePort 0 1))))
+           (n2 (gr/make-gnode 2 "svbp" (gr/NSvf 1 2 3 (gr/SvfBP) (list 1.0)) (list (gr/GNodePort 1 0))))
+           (n3 (gr/make-gnode 3 "svhp" (gr/NSvf 1 2 3 (gr/SvfHP) (list 1.0)) (list (gr/GNodePort 1 1))))
+           (n4 (gr/make-gnode 4 "dlyi" (gr/NDelayInt 1 8 4 5) (list (gr/GNodePort 2 0))))
+           (n5 (gr/make-gnode 5 "sm" (gr/NSmooth 6 0.25) nil))
+           (n6 (gr/make-gnode 6 "mx" (gr/NMix 2 1) (list (gr/GNodePort 3 0) (gr/GNodePort 5 0))))
+           (g (gr/make-graph "adsp_core_chain" 64 1 2 (list 48000) 4 8 4 t 65536 ps nil
+                             (list n0 n1 n2 n3 n4 n5 n6) (list (gr/GNodePort 4 0) (gr/GNodePort 6 0)))))
+      (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error m)))))
+
+  ;; Build `adsp_xf_fb`: crossfaded biquad (`L=8, H_w=8`) inside a graph-level `NDelayInt` feedback loop (`fb=0.25`).
+  (def xf-fb-program () -> sc/Program
+    (let* ((ps (list (gr/make-gparam 0 "d" 1.0 16.0 4.0 0.0)
+                     (gr/make-gparam 1 "fb" -0.9 0.9 0.25 1.0)))
+           (bk (gr/make-gbank 0 "fbq" 1 t 100.0 0.001 (list 0.5 0.0 0.0 0.0 0.0) 8 8))
+           (g (gr/make-graph "adsp_xf_fb" 64 1 1 (list 48000) 6 32 8 t 131072 ps (list bk)
+                             (list (gr/make-gnode 0 "dl" (gr/NDelayInt 1 16 0 1) (list (gr/GNodePort 2 0)))
+                                   (gr/make-gnode 1 "bq" (gr/NBiquad 1 1 0) (list (gr/GNodePort 0 0)))
+                                   (gr/make-gnode 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (gr/GNodePort 1 0))))
+                             (list (gr/GNodePort 2 0)))))
+      (match (lw/lower-graph g) ((res/Ok p) p) ((res/Err m) (error (cat "xf_fb lower: " m))))))
+
+  ;; Build a clean deterministic `n`-sample f32 signal `(i % 8 - 3.5) * 0.2`.
+  (def- xf-sig ((i i64) (n i64) (seed i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (let ((v (fe/f32-round (f64* (f64- (f64 (fxmod (fx+ i seed) 8)) 3.5) 0.2))))
+        (xf-sig (fx+ i 1) n seed (cons v acc)))))
+
+  ;; Start the C11 reference scheduler at the driver's fixed sample rate.
+  (def start ((p sc/Program)) -> sc/SchedState (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+
+  ;; Format selected output channels in the same interleaved order printed by the driver.
+  (def stereo ((tag str) (out sc/SchedOut)) -> str
+    (let ((xs (sc/schedout-outs out))) (fmt-f32-line tag (oh/interleave2 (car xs) (nth 1 xs) nil))))
+
+  ;; Format one mono output channel, or concatenate the interleaved stereo traces from split calls.
+  (def- mono ((tag str) (out sc/SchedOut)) -> str (fmt-f32-line tag (car (sc/schedout-outs out))))
+
+  (def stereo-split ((tag str) (a sc/SchedOut) (b sc/SchedOut)) -> str
+    (cat (stereo tag a) " " (stereo "" b)))
+
+  ;; Read the named persistent regions using their original word widths.
+  (def persistent-regions ((sl ev/Slab) (rows (list (tuple str i64 (fn (ev/Val) str))))) -> str
+    (if (null rows) ""
+      (let ((r (car rows)))
+        (cat (fmt-reg sl (at r 0) (at r 1) 0 (at r 2) "") (persistent-regions sl (cdr rows))))))
+
+  ;; Compute expected reference lines for the 4 certified Wave 1 kernels + adsp_core_chain + W1_BQ8_XF + W2_XF_FB.
+  (def compute-w1-expected () -> (list str)
+    (let* ((s0 (list 1.0 (fe/f32-of-bits 2139095040) (fe/f32-of-bits 2141192193) (fe/f32-of-bits 2147483648)
+                     (fe/f32-of-bits 1) 0.5 -0.75 0.25 0.125 -0.5 0.875 -0.25 0.375 -0.125 0.625 -0.375))
+           (s1 (list -0.5 0.25 1.0 -0.25 0.75 -0.125 0.5 -0.75 -0.25 0.625 -0.375 0.125 -0.5 0.25 -0.125 0.5))
+           (pgm (kw1/w1-gain-mix t))
+           (sgm0 (start pgm))
+           (sgm1 (cdr (sc/sched-param-set pgm (cdr (sc/sched-param-set pgm sgm0 0 1.25)) 1 0.75)))
+           (rgm (sc/sched-process pgm sgm1 (list s0 s1 s1 s0) 16))
+           (pbq (kw1/w1-biquad8 t))
+           (bq-ev (section-events 0 0 8 (list 0.25 0.5 0.25 0.0 0.0)))
+           (sbq1 (cdr (sc/sched-ring-push-n pbq (start pbq) bq-ev)))
+           (rbq (sc/sched-process pbq sbq1 (list s0 s1) 16))
+           ;; W1_BQ8_XF: 140-frame full crossfade + pending + BOTH retirements (compare ALL 140 frames!).
+           (xf-s0a (xf-sig 0 128 0 nil)) (xf-s1a (xf-sig 0 128 3 nil))
+           (xf-s0b (xf-sig 0 12 2 nil)) (xf-s1b (xf-sig 0 12 5 nil))
+           (bg1 (section-events 0 0 4 (list 0.6 0.1 0.05 -0.25 0.1)))
+           (bg2 (section-events 0 1 12 (list 0.4 0.0 0.0 -0.3 0.1)))
+           (sxf0 (start pbq))
+           (sxf1 (cdr (sc/sched-ring-push-n pbq (cdr (sc/sched-ring-push-n pbq sxf0 bg1)) bg2)))
+           (rxf1 (sc/sched-process pbq sxf1 (list xf-s0a xf-s1a) 128))
+           (rxf2 (sc/sched-process pbq (sc/schedout-state rxf1) (list xf-s0b xf-s1b) 12))
+           ;; W2_XF_FB: crossfaded biquad inside feedback delay loop (`fb=0.25`, 32 frames, 2 bank swaps)!
+           (pfb (xf-fb-program))
+           (fb-in (xf-sig 0 32 1 nil))
+           (fb1 (section-events 0 0 4 (list 0.7 0.05 0.0 -0.2 0.05)))
+           (fb2 (section-events 0 0 7 (list 0.35 0.0 0.0 -0.1 0.0)))
+           (sfb0 (start pfb))
+           (sfb1 (cdr (sc/sched-ring-push-n pfb (cdr (sc/sched-ring-push-n pfb sfb0 fb1)) fb2)))
+           (rfb (sc/sched-process pfb sfb1 (list fb-in) 32))
+           (psv (kw1/w2-svf16 t))
+           (rsv (sc/sched-process psv (start psv) (list s0) 16))
+           (pdl (kw1/w1-delay t))
+           (sdl1 (cdr (sc/sched-param-set pdl (start pdl) 0 3.5)))
+           (sdl2 (cdr (sc/sched-ring-push-n pdl sdl1 (list (sc/make-event 1 0 0 6 0 4.5)))))
+           (rdl (sc/sched-process pdl sdl2 (list s0 s1) 16))
+           (pcc (core-chain-program))
+           (rcc (sc/sched-process pcc (start pcc) (list s0) 16)))
+      (list (stereo "W1_GM" rgm)
+            (stereo "W1_BQ8" rbq)
+            (stereo-split "W1_BQ8_XF" rxf1 rxf2)
+            (mono "W2_XF_FB" rfb) (mono "W2_SVF16" rsv)
+            (stereo "W1_DLY" rdl)
+            (stereo "CORE_CH" rcc))))
+
+  ;; Apply the same two gains before comparing fused and unfused results.
+  (def run-gain-case ((p sc/Program) (in (list (list f64)))) -> sc/SchedOut
+    (let* ((s0 (cdr (sc/sched-param-set p (start p) 0 1.5)))
+           (s1 (cdr (sc/sched-param-set p s0 1 1.0))))
+      (sc/sched-process p s1 in 4)))
+)

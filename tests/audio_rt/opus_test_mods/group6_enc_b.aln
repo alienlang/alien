@@ -1,0 +1,17 @@
+;;; tests/audio_rt/opus_test_mods/group6_enc_b.aln -- group6_enc_b checks for opus_test.aln.
+
+(module opus_test_mods.group6_enc_b
+  (export check-silk-fit-rollback)
+  (import audio_rt.opus_silk_enc :as senc)
+  (import opus_test_mods.support :only (test-pcm))
+  (import opus_test_mods.group6_enc_a :only (silk-fit-follow-up))
+
+  ;; A rejected standalone SILK frame leaves even the lookahead and stereo history intact.
+  (def check-silk-fit-rollback () -> bool
+    (let ((z (f64-vec-make 960 0.0))
+          (pcm (test-pcm 480 2)))
+      (bind (_warm st) (senc/silk-encode-frame (senc/silk-enc-new 2 16) z 20 8)
+        (let ((want (silk-fit-follow-up st z 3)))
+          (bind (bad after) (senc/silk-encode-frame st pcm 20 3)
+            (and (equal bad "") (fx= (len want) 3) (equal want (silk-fit-follow-up after z 3))))))))
+)

@@ -1,0 +1,149 @@
+;;; tests/audio_rt/opus_test_mods/group7_align.aln -- group7_align checks for opus_test.aln.
+
+(module opus_test_mods.group7_align
+  (export test-group-7-ogg-align)
+  (import ml.math_pure :as mp)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_ogg :as ogg)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (ok-let))
+  (import opus_test_mods.group6_enc_a :only (fill-const-f64))
+
+  ;; ===========================================================================
+  ;; Group 7: Ogg Opus Source Alignment
+  ;; ===========================================================================
+
+  ;; Write an `n`-frame sin^2-windowed sweep from `f0` to `f1` Hz at frame `at` (right channel at -0.7 gain); `n = 1` at 0 Hz is a click.
+  (def- put-burst ((v !f64-vec) (cc i64) (at i64) (n i64) (f0 f64) (f1 f64) (i i64)) -> !f64-vec
+    (if (fx>= i n)
+      v
+      (let* ((x (f64/ (f64+ (f64 i) 0.5) (f64 n)))
+             (w (mp/sin (f64* 3.141592653589793 x)))
+             (f (f64+ f0 (f64* 0.5 (f64* x (f64- f1 f0)))))
+             (y (f64* (f64* 0.8 (f64* w w)) (mp/cos (f64* (f64* 6.283185307179586 f) (f64/ (f64 i) 48000.0)))))
+             (j (fx* (fx+ at i) cc))
+             ((v1 !f64-vec) (f64-vec-set v j y)))
+        (put-burst (if (fx= cc 2) (f64-vec-set v1 (fx+ j 1) (f64* -0.7 y)) v1) cc at n f0 f1 (fx+ i 1)))))
+
+  ;; Write one burst centred on each frame of `mids`.
+  (def- put-bursts ((v !f64-vec) (cc i64) (mids (list i64)) (n i64) (f0 f64) (f1 f64)) -> f64-vec
+    (if (null mids) v (put-bursts (put-burst v cc (fx- (car mids) (fx/ n 2)) n f0 f1 0) cc (cdr mids) n f0 f1)))
+
+  ;; Correlate samples `[j..end)` of `src` (step `cc`) with `dec` shifted by `d` samples; anything outside `dec` counts as silence.
+  (def- lag-dot ((src f64-vec) (dec f64-vec) (cc i64) (d i64) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end)
+      acc
+      (let* ((k (fx+ j d))
+             (y (if (and (fx>= k 0) (fx< k (f64-vec-len dec))) (f64-vec-ref dec k) 0.0)))
+        (lag-dot src dec cc d (fx+ j cc) end (f64+ acc (f64* (f64-vec-ref src j) y))))))
+
+  ;; Return the lag in `[lag..400]` frames whose correlation is the largest above `top`, or `best` when none is.
+  (def- best-lag ((src f64-vec) (dec f64-vec) (cc i64) (j i64) (end i64) (lag i64) (best i64) (top f64)) -> i64
+    (if (fx> lag 400)
+      best
+      (let ((r (lag-dot src dec cc (fx* lag cc) j end 0.0)))
+        (if (f64> r top)
+          (best-lag src dec cc j end (fx+ lag 1) lag r)
+          (best-lag src dec cc j end (fx+ lag 1) best top)))))
+
+  ;; Prepend, for each burst and then each channel, how many frames late it decodes (`9999` when under a quarter of it is left).
+  (def- burst-lags ((src f64-vec) (dec f64-vec) (cc i64) (mids (list i64)) (n i64) (c i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null mids) acc)
+      ((fx>= c cc) (burst-lags src dec cc (cdr mids) n 0 acc))
+      (t
+       (let* ((j (fx+ (fx* (fx- (car mids) (fx/ n 2)) cc) c))
+              (end (fx+ j (fx* n cc)))
+              (energy (lag-dot src src cc 0 j end 0.0)))
+         (burst-lags src dec cc mids n (fx+ c 1)
+                     (cons (best-lag src dec cc j end -400 9999 (f64* 0.25 energy)) acc))))))
+
+  ;; Encode bursts centred on `mids` in a `tot`-frame file, decode it, and return their lags (nil on an error or a wrong length).
+  (def- ogg-lags ((cc i64) (mode toc/OpusMode) (bw toc/OpusBw) (br i64) (tot i64) (mids (list i64)) (n i64) (f0 f64) (f1 f64))
+    -> (list i64)
+    (let ((src (put-bursts (f64-vec-make (fx* tot cc) 0.0) cc mids n f0 f1)))
+      (ok-let ((enc (opus/opus-encoder-new cc mode bw br))
+               (raw (opus/opus-encode-ogg enc src tot 1 "v"))
+               (out (opus/opus-decode-ogg raw)))
+        (if (fx= (opus/opusoggaudio-frames out) tot)
+          (burst-lags src (opus/opusoggaudio-samples out) cc mids n 0 nil)
+          nil))))
+
+  ;; True when `xs` holds exactly `cnt` lags, all in `[lo..hi]`.
+  (def- lags-in-p ((xs (list i64)) (cnt i64) (lo i64) (hi i64)) -> bool
+    (if (null xs)
+      (fx= cnt 0)
+      (and (fx>= (car xs) lo) (fx<= (car xs) hi) (lags-in-p (cdr xs) (fx- cnt 1) lo hi))))
+
+  ;; True when `xs` holds exactly `cnt` lags, each at most `tol` frames early or late.
+  (def- lags-near-p ((xs (list i64)) (cnt i64) (tol i64)) -> bool
+    (lags-in-p xs cnt (fx- 0 tol) tol))
+
+  ;; Check a burst near the start, one in the middle and one 50 frames before the end of a `tot`-frame file, mono and stereo.
+  ;; CELT clicks land on the same frame. SILK gets 1 frame: its delay measures 312.2 to 312.8 against a pre-skip of 312, so the peak rounds to 0 or 1.
+  (def- ogg-align-ok ((tot i64)) -> bool
+    (let ((mids (list 100 (fx/ tot 2) (fx- tot 50))))
+      (and (lags-near-p (ogg-lags 1 (toc/ModeCelt) (toc/BwFb) 128000 tot mids 1 0.0 0.0) 3 0)
+           (lags-near-p (ogg-lags 2 (toc/ModeCelt) (toc/BwFb) 128000 tot mids 1 0.0 0.0) 6 0)
+           (lags-near-p (ogg-lags 1 (toc/ModeSilk) (toc/BwWb) 24000 tot mids 96 500.0 4000.0) 3 1)
+           (lags-near-p (ogg-lags 2 (toc/ModeSilk) (toc/BwWb) 24000 tot mids 96 500.0 4000.0) 6 1))))
+
+  ;; Check that a Hybrid burst below 8 kHz, in the middle of a mono file, lands on the same frame.
+  (def- ogg-hybrid-align-ok () -> bool
+    (lags-near-p (ogg-lags 1 (toc/ModeHybrid) (toc/BwFb) 64000 4800 (list 2400) 240 500.0 5000.0) 1 0))
+
+  ;; Check narrowband voice below 2 kHz (within 1 frame, like the other voice bands) and Hybrid sound above 8 kHz (on the same frame).
+  (def- ogg-band-align-ok () -> bool
+    (let ((mids (list 1000 2400 3900)))
+      (and (lags-near-p (ogg-lags 1 (toc/ModeSilk) (toc/BwNb) 24000 4800 mids 480 500.0 2000.0) 3 1)
+           (lags-near-p (ogg-lags 2 (toc/ModeSilk) (toc/BwNb) 32000 4800 mids 480 500.0 2000.0) 6 1)
+           (lags-near-p (ogg-lags 1 (toc/ModeHybrid) (toc/BwFb) 96000 4800 mids 480 9000.0 16000.0) 3 0)
+           (lags-near-p (ogg-lags 2 (toc/ModeHybrid) (toc/BwFb) 128000 4800 mids 480 9000.0 16000.0) 6 0))))
+
+  ;; Fill `dst[i..)` from `src[pos+i..)`.
+  (def- vec-window ((src f64-vec) (pos i64) (dst !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (f64-vec-len dst)) dst (vec-window src pos (f64-vec-set dst i (f64-vec-ref src (fx+ pos i))) (fx+ i 1))))
+
+  ;; Encode `src` in whole 960-frame packets, starting at sample `pos`.
+  (def- encode-blocks ((enc opus/OpusEncoder) (src f64-vec) (cc i64) (pos i64) (acc (list str))) -> (list str)
+    (if (fx>= pos (f64-vec-len src))
+      (reverse acc)
+      (ok-let ((ep (opus/opus-encode-packet enc (vec-window src pos (f64-vec-make (fx* 960 cc) 0.0) 0) 960)))
+        (encode-blocks (opus/opusencodedpacket-encoder ep) src cc (fx+ pos (fx* 960 cc))
+                       (cons (opus/opusencodedpacket-bytes ep) acc)))))
+
+  ;; Compare a `tot`-frame file with one built from `npkt` packets of a source that already holds the trailing silence.
+  ;; The writer's buffer goes on with loud samples after `tot`, which must not reach the file, and the file decodes to `tot` frames.
+  (def- ogg-tail-ok ((cc i64) (mode toc/OpusMode) (bw toc/OpusBw) (br i64) (ps i64) (tot i64) (npkt i64)) -> bool
+    (ok-let ((enc (opus/opus-encoder-new cc mode bw br)))
+      (let* ((n (fx* (fx* npkt 960) cc))
+             (padded (fill-const-f64 (f64-vec-make n 0.0) 0 (fx* tot cc) 0.5))
+             (loud (fill-const-f64 (f64-vec-make n 0.5) (fx* tot cc) n -0.9)))
+        (ok-let ((want (ogg/ogg-mux-opus cc ps 48000 0 1 "v" (encode-blocks enc padded cc 0 nil) tot))
+                 (raw (opus/opus-encode-ogg enc loud tot 1 "v"))
+                 (out (opus/opus-decode-ogg raw)))
+          (and (equal raw want)
+               (fx= (opus/opusoggaudio-frames out) tot)
+               (fx= (f64-vec-len (opus/opusoggaudio-samples out)) (fx* tot cc)))))))
+
+  ;; Check ends at and near a packet border, mono and stereo. `n700`, `n900` and `n1900` are the packet counts at those lengths.
+  ;; When the pre-skip crosses the border the last packet starts at or after the end of the audio and holds only silence.
+  ;; `960 - ps` (840 for CELT and Hybrid, 648 for SILK, 653 for narrowband SILK) ends exactly on the border with the pre-skip added, so no packet may follow.
+  (def- ogg-tails-ok ((mode toc/OpusMode) (bw toc/OpusBw) (br i64) (ps i64) (n700 i64) (n900 i64) (n1900 i64) (cc i64)) -> bool
+    (or (fx> cc 2)
+        (and (ogg-tail-ok cc mode bw br ps 1 1)
+             (ogg-tail-ok cc mode bw br ps 700 n700)
+             (ogg-tail-ok cc mode bw br ps 900 n900)
+             (ogg-tail-ok cc mode bw br ps (fx- 960 ps) 1)
+             (ogg-tail-ok cc mode bw br ps 960 2)
+             (ogg-tail-ok cc mode bw br ps 1900 n1900)
+             (ogg-tails-ok mode bw br ps n700 n900 n1900 (fx+ cc 1)))))
+
+  ;; Verify opus-encode-ogg keeps audio in place: 4800 frames is a whole number of 960-frame packets, 4837 is not.
+  (def test-group-7-ogg-align () -> bool
+    (and (ogg-align-ok 4800) (ogg-align-ok 4837) (ogg-hybrid-align-ok) (ogg-band-align-ok)
+         (ogg-tails-ok (toc/ModeCelt) (toc/BwFb) 64000 120 1 2 3 1)
+         (ogg-tails-ok (toc/ModeSilk) (toc/BwWb) 24000 312 2 2 3 1)
+         (ogg-tails-ok (toc/ModeSilk) (toc/BwNb) 16000 307 2 2 3 1)
+         (ogg-tails-ok (toc/ModeHybrid) (toc/BwFb) 64000 120 1 2 3 1)))
+)

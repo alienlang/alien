@@ -1,0 +1,189 @@
+;;; tests/audio_rt/c11_oracle_test_mods/audits_a.aln -- audits_a checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.audits_a
+  (export freestanding-argv build-freestanding oracle-kernels disasm-of audit-a64-disasm check-abi-symbols audit-macho-with audit-macho-object audit-elf-sections)
+  (import sh :as sh)
+  (import str :as s)
+  (import compiler.oracle_helpers :only (rd64-u cstr-at abi-suffixes abi-sym-list))
+  (import c11_oracle_test_mods.oracle_support :only (first-error))
+
+  ;; Argv of one freestanding C11 object build with the exact section 7.2 flags plus -Wframe-larger-than=4096.
+  (def freestanding-argv ((clang str) (triple str) (extra (list str)) (src str) (obj str)) -> (list str)
+    (append (list clang (cat "--target=" triple) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                  "-Wframe-larger-than=4096" "-ffreestanding" "-fno-builtin" "-fno-math-errno"
+                  "-fno-fast-math" "-ffp-contract=off" "-fno-strict-aliasing" "-fno-unwind-tables"
+                  "-fno-asynchronous-unwind-tables" "-fno-stack-protector" "-fvisibility=hidden")
+            (append extra (list "-c" src "-o" obj))))
+
+  ;; Build a freestanding C11 object with the exact section 7.2 flags plus -Wframe-larger-than=4096 (section 6.1/6.5).
+  (def build-freestanding ((clang str) (triple str) (extra (list str)) (src str) (obj str)) -> str !exec
+    (let ((r (sh/exec-cmd (freestanding-argv clang triple extra src obj) "")))
+      (if (fx= (at r 0) 0) "" (cat "clang failed for " triple ": " (at r 2)))))
+
+  ;; The nine kernels both oracles run, in the drivers' kernel index order.
+  (def oracle-kernels () -> (list str)
+    (list "adsp_gm_f" "adsp_gm_u" "adsp_ops" "adsp_w1_gain_mix" "adsp_w1_biquad8" "adsp_w2_svf16"
+          "adsp_w1_delay" "adsp_core_chain" "adsp_xf_fb"))
+
+  ;; True when every symbol in `want` occurs in `got`.
+  (def- all-syms-present ((want (list str)) (got (list str))) -> str
+    (cond ((null want) "")
+          ((null (member (car want) got)) (cat "missing required ABI symbol " (car want)))
+          (t (all-syms-present (cdr want) got))))
+
+  ;; True when `xs` has any duplicate element.
+  (def- has-dup-str ((xs (list str)) (seen (list str))) -> bool
+    (cond ((null xs) nil)
+          ((not (null (member (car xs) seen))) t)
+          (t (has-dup-str (cdr xs) (cons (car xs) seen)))))
+
+  ;; AArch64 forbidden mnemonic prefixes (catches width/ordering variants like ldaxrb, casal, swpal, fminv, etc.).
+  (def- forbidden-a64-prefixes () -> (list str)
+    (list "svc" "hvc" "smc" "brk" "udf" "mrs" "msr" "fmin" "fmax" "frecpe" "frsqrte"
+          "ldxr" "stxr" "ldaxr" "stlxr" "ldxp" "stxp" "ldaxp" "stlxp" "cas" "swp"
+          "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin"
+          "stadd" "stclr" "steor" "stset"))
+
+  ;; True when byte `b` is a word character.
+  (def- word-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+  ;; True when `tok` occurs as a whole word in `ln`.
+  (def- word-in-str ((ln str) (tok str) (from i64)) -> bool
+    (let ((i (string-find ln tok from)))
+      (if (fx< i 0) nil
+        (let* ((j (fx+ i (len tok)))
+               (ok-l (or (fx= i 0) (not (word-byte-p (byte ln (fx- i 1))))))
+               (ok-r (or (fx>= j (len ln)) (not (word-byte-p (byte ln j))))))
+          (if (and ok-l ok-r) t (word-in-str ln tok (fx+ i 1)))))))
+
+  ;; True when mnemonic `mn` starts with any forbidden prefix in `ps`.
+  (def- matches-prefix-p ((mn str) (ps (list str))) -> str
+    (cond ((null ps) "")
+          ((s/starts-with mn (car ps)) (car ps))
+          (t (matches-prefix-p mn (cdr ps)))))
+
+  ;; Inspect AArch64 objdump disassembly lines for forbidden mnemonics or `x18`/`w18` usage.
+  (def- scan-a64-disasm ((lines (list str)) (prefs (list str))) -> str
+    (if (null lines) ""
+      (let ((ln (car lines)))
+        (if (not (s/contains ln "\t"))
+          (scan-a64-disasm (cdr lines) prefs)
+          (let* ((toks (s/split-ws ln))
+                 ;; Instruction line: "<addr>: <hex> <mnemonic> [operands...]".
+                 (mn (if (fx>= (len toks) 3) (nth 2 toks) ""))
+                 (hit-mn (matches-prefix-p mn prefs))
+                 (hit-reg (cond ((word-in-str ln "x18" 0) "x18") ((word-in-str ln "w18" 0) "w18") (t ""))))
+            (cond ((not (equal hit-mn "")) (cat hit-mn " in: " (s/trim ln)))
+                  ((not (equal hit-reg "")) (cat hit-reg " in: " (s/trim ln)))
+                  (t (scan-a64-disasm (cdr lines) prefs))))))))
+
+  ;; Report a tool failure before inspecting the disassembly, or the scan hit, or "".
+  (def disasm-of ((obj str) (r (tuple i64 str str))) -> str
+    (if (not (fx= (at r 0) 0)) (cat "objdump failed on " obj)
+      (let ((hit (scan-a64-disasm (s/split-lines (at r 1)) (forbidden-a64-prefixes))))
+        (if (equal hit "") "" (cat "forbidden AArch64 instruction in " obj ": " hit)))))
+
+  ;; Disassemble an AArch64 object (ELF or Mach-O) with `objdump` and run the forbidden-instruction scan.
+  (def audit-a64-disasm ((obj str) (objdump str)) -> str !exec
+    (if (equal objdump "") "" (disasm-of obj (sh/exec-cmd (list objdump "-d" obj) ""))))
+
+  ;; Walk `section_64` entries (80 bytes each) inside Mach-O `LC_SEGMENT_64`: reject executable `__DATA*` and `__eh_frame`.
+  (def- audit-macho-sects ((raw str) (obj str) (off i64) (rem i64)) -> str
+    (if (fx<= rem 0) ""
+      (let* ((sectnm (cstr-at (sub raw off (fx+ off 16)) 0))
+             (segnm (cstr-at (sub raw (fx+ off 16) (fx+ off 32)) 0))
+             (flags (bytes-u32-at raw (fx+ off 64)))
+             (has-ins (or (not (fx= (fxand flags 2147483648) 0)) (not (fx= (fxand flags 1024) 0)))))
+        (cond
+          ((equal sectnm "__eh_frame") (cat "unexpected __eh_frame section in " obj))
+          ((and (s/starts-with segnm "__DATA") has-ins) (cat "executable data section in " obj ": " sectnm))
+          (t (audit-macho-sects raw obj (fx+ off 80) (fx- rem 1)))))))
+
+  ;; Both formats must contain exactly the designated ABI entries at distinct addresses.
+  (def check-abi-symbols ((obj str) (prefix str) (kind str) (names (list str)) (addrs (list str))) -> str
+    (let ((missing (all-syms-present (abi-sym-list (cat prefix "_") (abi-suffixes) nil) names)))
+      (cond
+        ((not (fx= (len names) 18)) (cat "expected 18 " kind " symbols in " obj ", got " (str (len names))))
+        ((not (equal missing "")) (cat missing " in " obj))
+        ((has-dup-str addrs nil) (cat "entry binding violation: aliased entry addresses in " obj))
+        (t ""))))
+
+  ;; Reject undefined or bare external symbols and require 18 distinct private-extern entries.
+  (def- audit-macho-syms ((raw str) (obj str) (prefix str) (off i64) (n i64) (i i64) (strtab str)
+                          (n-und i64) (n-ext i64) (pexts (list str)) (addrs (list str))) -> str
+    (if (fx>= i n)
+      (cond ((fx> n-und 0) (cat "Mach-O undefined symbols in " obj " (" (str n-und) ")"))
+            ((fx> n-ext 0) (cat "Mach-O bare external symbols in " obj " (" (str n-ext) ")"))
+            (t (check-abi-symbols obj (cat "_" prefix) "Mach-O private-extern" pexts addrs)))
+      (let* ((p (fx+ off (fx* i 16)))
+             (strx (bytes-u32-at raw p))
+             (nt (byte raw (fx+ p 4)))
+             (stab (not (fx= (fxand nt 224) 0)))
+             (ty (fxand nt 14))
+             (is-ext (not (fx= (fxand nt 1) 0)))
+             (is-pext (not (fx= (fxand nt 16) 0)))
+             (val (str (rd64-u raw (fx+ p 8))))
+             (nm (if (and (not stab) (fx< strx (len strtab))) (cstr-at strtab strx) "")))
+        (if stab
+          (audit-macho-syms raw obj prefix off n (fx+ i 1) strtab n-und n-ext pexts addrs)
+          (audit-macho-syms raw obj prefix off n (fx+ i 1) strtab
+                            (if (fx= ty 0) (fx+ n-und 1) n-und)
+                            (if (and is-ext (not is-pext)) (fx+ n-ext 1) n-ext)
+                            (if (and is-ext is-pext) (cons nm pexts) pexts)
+                            (if (and is-ext is-pext) (cons val addrs) addrs))))))
+
+  ;; Walk Mach-O load commands.
+  (def- audit-macho-cmds ((raw str) (obj str) (prefix str) (off i64) (rem i64) (saw-sym bool)) -> str
+    (if (fx<= rem 0)
+      (if saw-sym "" (cat "missing LC_SYMTAB in " obj))
+      (let* ((cmd (bytes-u32-at raw off)) (size (bytes-u32-at raw (fx+ off 4)))
+             (err (cond
+                    ((fx= cmd 25) (audit-macho-sects raw obj (fx+ off 72) (bytes-u32-at raw (fx+ off 64))))
+                    ((fx= cmd 2) (audit-macho-symtab raw obj prefix off))
+                    (t ""))))
+        (first-error err (audit-macho-cmds raw obj prefix (fx+ off size) (fx- rem 1) (or saw-sym (fx= cmd 2)))))))
+
+  ;; Decode the symbol and string table fields of LC_SYMTAB.
+  (def- audit-macho-symtab ((raw str) (obj str) (prefix str) (off i64)) -> str
+    (let* ((symoff (bytes-u32-at raw (fx+ off 8))) (nsyms (bytes-u32-at raw (fx+ off 12)))
+           (stroff (bytes-u32-at raw (fx+ off 16))) (strsz (bytes-u32-at raw (fx+ off 20))))
+      (audit-macho-syms raw obj prefix symoff nsyms 0 (sub raw stroff (fx+ stroff strsz)) 0 0 nil nil)))
+
+  ;; Audit a Mach-O arm64 object natively with a precomputed disassembly verdict.
+  (def audit-macho-with ((obj str) (prefix str) (disasm str)) -> str !fs-ro
+    (let ((raw (read-file obj)))
+      (cond
+        ((fx< (len raw) 32) (cat "Mach-O too short: " obj))
+        ((not (fx= (bytes-u32-at raw 0) 4277009103)) (cat "bad Mach-O magic in " obj))
+        ((not (fx= (bytes-u32-at raw 4) 16777228)) (cat "expected ARM64 cputype in " obj))
+        (t (let ((ce (audit-macho-cmds raw obj prefix 32 (bytes-u32-at raw 16) nil)))
+             (if (not (equal ce "")) ce disasm))))))
+
+  ;; Audit a Mach-O arm64 object natively (plus AArch64 disassembly when objdump handles Mach-O).
+  (def audit-macho-object ((obj str) (prefix str) (objdump str)) -> str (!fs-ro !exec)
+    (audit-macho-with obj prefix (audit-a64-disasm obj objdump)))
+
+  ;; Reject writable executable sections and unwind tables, and require non-executable GNU-stack.
+  (def audit-elf-sections ((lines (list str)) (obj str) (saw-gnustk bool)) -> str
+    (if (null lines)
+      (if saw-gnustk "" (cat "missing .note.GNU-stack in " obj))
+      (let* ((ln (car lines)) (bi (string-find ln "]" 0)))
+        (if (fx< bi 0)
+          (audit-elf-sections (cdr lines) obj saw-gnustk)
+          (let* ((toks (s/split-ws (sub ln (fx+ bi 1) (len ln))))
+                 (nm (if (fx>= (len toks) 1) (nth 0 toks) ""))
+                 ;; Standard readelf -SW columns after ']': Name Type Addr Off Size ES [Flg] Lk Inf Al (9 or 10 cols).
+                 (flg (if (fx>= (len toks) 10) (nth 6 toks) "")))
+            (cond
+              ((or (equal nm ".eh_frame") (equal nm ".eh_frame_hdr"))
+               (cat "unexpected " nm " section in " obj))
+              ((and (s/contains flg "W") (s/contains flg "X"))
+               (cat "writable executable section " nm " (" flg ") in " obj))
+              ((equal nm ".note.GNU-stack")
+               (if (s/contains flg "X")
+                 (cat "executable .note.GNU-stack (" flg ") in " obj)
+                 (audit-elf-sections (cdr lines) obj t)))
+              (t (audit-elf-sections (cdr lines) obj saw-gnustk))))))))
+)

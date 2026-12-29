@@ -1,0 +1,167 @@
+;;; tests/audio_rt/x64_oracle_test_mods/expr.aln -- expr checks for x64_oracle_test.aln.
+
+(module x64_oracle_test_mods.expr
+  (export gen-sig f32b f64c i32c i64c kf pack4 lut-lanes r1c-indices lut-eighths output-wires iadd add-f32 mul-f32 as-i32 as-f32 load-f32 i32-bin store-op32 safe-bits x64-m5-regress-stmts m64-x64-regress-stmts ir-splats)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import compiler.oracle_helpers :as oh)
+
+  ;; Deterministic rational signal matching `xv-fill-sig-at` in the Alien driver.
+  (def gen-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc)
+      (let* ((m (fx- (fx* 2 (mod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15))
+             (v (fe/f32-round (* (fe/int-to-f64 m) 0.05))))
+        (gen-sig n off (fx+ i 1) (cons v acc)))))
+
+  ;; ---- Exhaustive Op-Torture Kernel (`adsp_x64_ops`) ----
+
+  ;; Helper: f32 constant expression from exact bits.
+  (def f32b ((bits i64)) -> ir/Expr (ir/XF32 bits))
+
+  ;; Helper: f64 constant expression.
+  (def f64c ((v f64)) -> ir/Expr (ir/XF64 v))
+
+  ;; Helper: i32 constant expression.
+  (def i32c ((v int)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; Helper: i64 constant expression.
+  (def i64c ((v int)) -> ir/Expr (ir/XInt (ir/TI64) v))
+
+  ;; Build a scalar binary32 literal without changing the encoded bits.
+  (def kf ((v f64)) -> ir/Expr (ir/XF32 (fe/f32-bits v)))
+
+  ;; Insert each lane into a zero splat in the same order as the original stores.
+  (def pack4 ((a ir/Expr) (b ir/Expr) (c ir/Expr) (d ir/Expr)) -> ir/Expr
+    (let ((v4 (ir/TF32x4)))
+      (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (f32b 0)) a) b) c) d)))
+
+  ;; Extract and convert each lane, then look up all the converted indices.
+  (def lut-lanes ((input str) (table str) (mask i64) (lanes (list i64))) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4)))
+      (append
+        (oh/list-map (lambda ((i i64)) -> ir/Stmt
+          (ir/SLet (cat "i" (str i)) i32 (as-i32 (ir/XExtract v4 i (ir/XVar input))))) lanes)
+        (oh/list-map (lambda ((i i64)) -> ir/Stmt
+          (ir/SLet (cat "t" (str i)) f32 (load-f32 table (ir/IMask mask (ir/IVar (cat "i" (str i))))))) lanes))))
+
+  ;; Read the selected index slots before the regression statements touch their derived values.
+  (def r1c-indices ((names (list str)) (slots (list i64))) -> (list ir/Stmt)
+    (if (null names) nil
+      (let ((i32 (ir/TI32)))
+        (cons (ir/SLet (car names) i32 (ir/XLoad i32 "r1c_idx" (ir/IConst (car slots))))
+              (r1c-indices (cdr names) (cdr slots))))))
+
+  ;; Build a ramp of positive binary32 constants at eighth-sample intervals.
+  (def lut-eighths ((n i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx= n 0) acc (lut-eighths (fx- n 1) (cons (ev/VF (f64* (f64 n) 0.125)) acc))))
+
+  ;; Build consecutive output wires, varying the step or the channel as requested.
+  (def output-wires ((n i64) (by-step bool) (acc (list sc/Wire))) -> (list sc/Wire)
+    (if (fx= n 0) acc
+      (let ((i (fx- n 1)))
+        (output-wires i by-step (cons (if by-step (sc/WireOut i 0) (sc/WireOut 0 i)) acc)))))
+
+  ;; Use the identical expression tree for the paired eviction cases' integer updates.
+  (def iadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XIBin (ir/IAddW) (ir/TI32) a b))
+
+  ;; Form typed f32 and i32 operations without obscuring which IR operation they test.
+  (def add-f32 ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+
+  (def mul-f32 ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FMul) (ir/TF32) a b))
+
+  (def as-i32 ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) e))
+
+  (def as-f32 ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) e))
+
+  (def load-f32 ((r str) (i ir/IExpr)) -> ir/Expr (ir/XLoad (ir/TF32) r i))
+
+  ;; Construct a binary integer operation with two i32 literal operands.
+  (def i32-bin ((op ir/IBin) (a i64) (b i64)) -> ir/Expr (ir/XIBin op (ir/TI32) (i32c a) (i32c b)))
+
+  ;; Store an integer observation in the ops fixture's output slab.
+  (def store-op32 ((i i64) (v ir/Expr)) -> ir/Stmt (ir/SStore (ir/TI32) "o32" (ir/IConst i) v))
+
+  ;; Reassign a select's true operand in place, for a true and a false predicate.
+  (def- in-place-select ((tag str) (c i64) (k i64) (out i64)) -> (list ir/Stmt)
+    (let ((dst (cat "c_" tag)) (test (cat "k_" tag)) (i32 (ir/TI32)))
+      (list (ir/SLet dst i32 (i32c c)) (ir/SLet test i32 (i32c k))
+            (ir/SSet dst (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar test) (i32c 10)) (ir/XVar dst) (i32c 0)))
+            (store-op32 out (ir/XVar dst)))))
+
+  ;; Store the raw f32 observation after the same guard, flush and canonicalization.
+  (def safe-bits ((v ir/Expr)) -> ir/Expr
+    (let ((f32 (ir/TF32)))
+      (ir/XCvt (ir/BitsFI) f32 (ir/TI32) (ir/XFUn (ir/FCanon) f32 (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 v (f32b 0)))))))
+
+  ;; Update the negated destination in each of the two possible FMA operand positions.
+  (def- in-place-fma ((dst str) (initial i64) (neg-first bool) (out i64)) -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (g (ir/XVar "g_h2")) (neg (ir/XFUn (ir/FNeg) (ir/TF32) (ir/XVar dst))))
+      (list (ir/SLet dst f32 (f32b initial))
+            (ir/SSet dst (ir/XFma f32 (if neg-first neg g) (if neg-first g neg) (mul-f32 (ir/XVar "x") (f32b 1056964608))))
+            (store-op32 out (safe-bits (ir/XVar dst))))))
+
+  ;; Cover both in-place select outcomes and both negated FMA operand positions.
+  (def x64-m5-regress-stmts () -> (list ir/Stmt)
+    (append (in-place-select "t" 77 3 22) (in-place-select "f" 99 12 23)
+            (list (ir/SLet "g_h2" (ir/TF32) (f32b 1077936128)))
+            (in-place-fma "s_h2a" 1073741824 t 24) (in-place-fma "s_h2b" 1084227584 nil 25)))
+
+  ;; Build the six-statement correlation loop with matched or cross-paired accumulators.
+  (def- xcorr-loop ((idx str) (a str) (b str) (last-a str) (last-b str)) -> ir/Stmt
+    (let* ((v4 (ir/TF32x4)) (lo (ir/IMulc 8 (ir/IVar idx))) (hi (ir/IAdd lo (ir/IConst 4)))
+           (update (lambda ((acc str) (src str) (reg str) (index ir/IExpr)) -> ir/Stmt
+                     (ir/SSet acc (ir/XFma v4 (ir/XVar src) (ir/XLoad v4 reg index) (ir/XVar acc))))))
+      (ir/SFor idx 2
+        (list (ir/SLet a v4 (ir/XLoad v4 "y_in" lo)) (ir/SLet b v4 (ir/XLoad v4 "y_in" hi))
+              (funcall update "xc_a" a "y_in" lo) (funcall update "xc_b" a "m4_buf" lo)
+              (funcall update last-a b "y_in" hi) (funcall update last-b b "m4_buf" hi)))))
+
+  ;; Cover invalidated index bounds, lane extraction, vfnmadd, loop folding and odd-tail copying.
+  (def m64-x64-regress-stmts () -> (list ir/Stmt)
+    (let ((f32 (ir/TF32)) (f32x4 (ir/TF32x4)) (i32 (ir/TI32)))
+      (list
+        (ir/SFor "mi" 16 (list (ir/SStore f32 "m4_buf" (ir/IVar "mi") (f32b 1056964608))))
+        ;; CRIT 1a: `SLet j_c = x_c & 7` followed by `SSet j_c = 99` MUST keep `IClamp 0 7` (writes m4_buf[7]=3.0).
+        (ir/SLet "x_c" i32 (i32c 99))
+        (ir/SLet "j_c" i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "x_c") (i32c 7)))
+        (ir/SSet "j_c" (ir/XVar "x_c"))
+        (ir/SStore f32 "m4_buf" (ir/IClamp 0 7 (ir/IVar "j_c")) (f32b 1077936128))
+        ;; CRIT 1b: `SFor` body mutating `j_l` via `SSet` MUST invalidate pre-loop `IAnd` bounds & loop CSE across back-edge.
+        (ir/SLet "j_l" i32 (ir/XIBin (ir/IAnd) i32 (i32c 1) (i32c 3)))
+        (ir/SFor "k" 3
+          (list (ir/SLet "ixv" f32 (load-f32 "m4_buf" (ir/IClamp 0 7 (ir/IAdd (ir/IVar "j_l") (ir/IVar "k")))))
+                (ir/SStore f32 "m4_buf" (ir/IAdd (ir/IVar "k") (ir/IConst 8)) (ir/XVar "ixv"))
+                (ir/SSet "j_l" (i32c 50))))
+        ;; HIGH: lane-0 `XExtract` from `MSSib` `XLoad` + `vfnmadd` with `MSSib` operand.
+        (ir/SLet "ex_acc" f32 (f32b 1065353216))
+        (ir/SFor "ei" 4
+          (list (ir/SLet "ex0" f32 (ir/XExtract f32x4 0 (ir/XLoad f32x4 "y_in" (ir/IMulc 4 (ir/IVar "ei")))))
+                (ir/SSet "ex_acc"
+                         (ir/XFma f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "ex0"))
+                                  (load-f32 "m4_buf" (ir/IAdd (ir/IVar "ei") (ir/IConst 8)))
+                                  (ir/XVar "ex_acc")))))
+        ;; `n==1` `SFor` fold (`i_one = 0`, writes `m4_buf[12]=5.0`).
+        (ir/SFor "i_one" 1 (list (ir/SStore f32 "m4_buf" (ir/IAdd (ir/IVar "i_one") (ir/IConst 12)) (f32b 1084227584))))
+        ;; Non-multiple-of-8 bulk copy (`n=11`, exercises 8-wide YMM + 3-element scalar tail).
+        (ir/SFor "ci" 11 (list (ir/SStore f32 "m4_cp" (ir/IVar "ci") (load-f32 "m4_buf" (ir/IAdd (ir/IVar "ci") (ir/IConst 2))))))
+        ;; M6-6 HIGH regression: 6-stmt xcorr with same acc (`ca==ca`) AND cross-paired (`ca,cb` vs `cb,ca`) MUST NOT miscompile!
+        (ir/SLet "xc_a" f32x4 (ir/XSplat f32x4 (f32b 1065353216)))
+        (ir/SLet "xc_b" f32x4 (ir/XSplat f32x4 (f32b 1073741824)))
+        (xcorr-loop "xj" "x0" "x1" "xc_a" "xc_b")
+        (xcorr-loop "xk" "z0" "z1" "xc_b" "xc_a")
+        (ir/SLet "m4_sum" f32
+          (ir/XFBin (ir/FAdd) f32
+            (ir/XFBin (ir/FAdd) f32
+              (add-f32 (load-f32 "m4_cp" (ir/IConst 5)) (load-f32 "m4_cp" (ir/IConst 7)))
+              (add-f32 (load-f32 "m4_cp" (ir/IConst 10)) (ir/XVar "ex_acc")))
+            (ir/XHadd f32x4 (ir/XFBin (ir/FAdd) f32x4 (ir/XVar "xc_a") (ir/XVar "xc_b"))))))))
+
+  ;; Hold each vector splat live in its own register across the widened block.
+  (def ir-splats ((bits (list i64)) (i i64)) -> (list ir/Stmt)
+    (if (null bits) nil
+      (let ((v4 (ir/TF32x4)))
+        (cons (ir/SLet (cat "p" (str i)) v4 (ir/XSplat v4 (f32b (car bits))))
+              (ir-splats (cdr bits) (fx+ i 1))))))
+)

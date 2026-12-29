@@ -1,0 +1,69 @@
+;;; tests/audio_rt/opus_test_mods/group3_codec.aln -- group3_codec checks for opus_test.aln.
+
+(module opus_test_mods.group3_codec
+  (export test-group-3-codec)
+  (import audio_rt.opus_toc :as toc)
+  (import audio_rt.opus_rc :as rc)
+  (import audio_rt.opus_celt_tables :as ct)
+  (import audio_rt.opus :as opus)
+  (import opus_test_mods.support :only (finite-energy-p near-f64 ok-let test-pcm))
+
+  ;; Verify CELT MDCT -> IMDCT exact TDAC reconstruction across all 4 block sizes `{120, 240, 480, 960}`.
+  (def- check-mdct-rt ((blk i64)) -> bool
+    (let* ((win (ct/celt-window120))
+           (sig (test-pcm (fx+ (fxshl blk 1) 240) 1))
+           (f0 (ct/celt-mdct-forward sig 0 (f64-vec-make blk 0.0) 0 win blk 1))
+           (f1 (ct/celt-mdct-forward sig blk (f64-vec-make blk 0.0) 0 win blk 1))
+           ((o0 !f64-vec) (ct/celt-mdct-backward f0 0 (f64-vec-make (fx+ (fxshl blk 1) 120) 0.0) 0 win blk 1))
+           (o1 (ct/celt-mdct-backward f1 0 o0 blk win blk 1)))
+      (mdct-err-ok sig o1 blk blk 0 blk)))
+
+  ;; Verify max abs error between `a[a-off+i]` and `b[b-off+i]` is `< 1e-10`.
+  (def- mdct-err-ok ((a f64-vec) (b f64-vec) (ao i64) (bo i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (and (near-f64 (f64-vec-ref a (fx+ ao i)) (f64-vec-ref b (fx+ bo i)) 1e-10)
+           (mdct-err-ok a b ao bo (fx+ i 1) n))))
+
+  ;; Check encode -> decode round-trip for `(ch, mode, bw, bitrate, frame-samples)`.
+  (def- check-codec-rt ((ch i64) (mode toc/OpusMode) (bw toc/OpusBw) (br i64) (nsam i64)) -> bool
+    (let ((pcm (test-pcm nsam ch)))
+      (ok-let ((e0 (opus/opus-encoder-new ch mode bw br))
+               (d0 (opus/opus-decoder-new ch))
+               (ep1 (opus/opus-encode-packet e0 pcm nsam))
+               (dp1 (opus/opus-decode-packet d0 (opus/opusencodedpacket-bytes ep1)))
+               (ep2 (opus/opus-encode-packet (opus/opusencodedpacket-encoder ep1) pcm nsam))
+               (dp2 (opus/opus-decode-packet (opus/opusdecodedpacket-decoder dp1) (opus/opusencodedpacket-bytes ep2))))
+        (and (fx= (opus/opusdecodedpacket-frames dp2) nsam)
+             (finite-energy-p (opus/opusdecodedpacket-samples dp2) 0 (fx* nsam ch) 0.0 1.0)))))
+
+  ;; Test CELT mathops, CWRS, MDCT<->IMDCT (all 4 sizes), CELT/SILK/Hybrid encode-decode, and PLC.
+  (def test-group-3-codec () -> bool
+    (let* ((pv (i64-vec-from-list (list 2 -1 0 3 -2 1 0 0)))
+           (pe0 (ct/celt-encode-pulses pv 8 9 (rc/ec-enc-init 16))))
+      (bind (pbytes _pef) (rc/ec-enc-done pe0)
+        (bind (pv-dec yy _pd) (ct/celt-decode-pulses 8 9 (rc/ec-dec-init pbytes))
+          (let ((cwrs-ok (and (fx= yy 19)
+                              (fx= (i64-vec-ref pv-dec 0) 2) (fx= (i64-vec-ref pv-dec 1) -1)
+                              (fx= (i64-vec-ref pv-dec 3) 3) (fx= (i64-vec-ref pv-dec 4) -2)))
+                (plc-ok (ok-let ((d0 (opus/opus-decoder-new 2))
+                                 (dp (opus/opus-decode-plc d0 960)))
+                          (fx= (opus/opusdecodedpacket-frames dp) 960))))
+            (and cwrs-ok plc-ok
+                 ;; Exact `libopus` `test_unit_mathops.c` bitexact vectors.
+                 (fx= (ct/celt-bitexact-cos 64) 32767)
+                 (fx= (ct/celt-bitexact-cos 8192) 23171)
+                 (fx= (ct/celt-bitexact-cos 16320) 200)
+                 (fx= (ct/celt-bitexact-log2tan 32767 200) 15059)
+                 (fx= (ct/celt-bitexact-log2tan 30274 12540) 2611)
+                 (fx= (ct/celt-bitexact-log2tan 23171 23171) 0)
+                 (check-mdct-rt 120) (check-mdct-rt 240) (check-mdct-rt 480) (check-mdct-rt 960)
+                 (check-codec-rt 1 (toc/ModeCelt) (toc/BwFb) 64000 960)
+                 (check-codec-rt 2 (toc/ModeCelt) (toc/BwFb) 128000 960)
+                 (check-codec-rt 1 (toc/ModeCelt) (toc/BwFb) 48000 120)
+                 (check-codec-rt 1 (toc/ModeSilk) (toc/BwNb) 12000 960)
+                 (check-codec-rt 1 (toc/ModeSilk) (toc/BwWb) 16000 960)
+                 (check-codec-rt 2 (toc/ModeSilk) (toc/BwWb) 24000 960)
+                 (check-codec-rt 1 (toc/ModeHybrid) (toc/BwFb) 48000 960)
+                 (check-codec-rt 2 (toc/ModeHybrid) (toc/BwSwb) 64000 960)))))))
+)

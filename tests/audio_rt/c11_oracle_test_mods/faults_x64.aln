@@ -1,0 +1,144 @@
+;;; tests/audio_rt/c11_oracle_test_mods/faults_x64.aln -- faults_x64 checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.faults_x64
+  (export x64-faults run-x64-sanitized clang-asan-ok-p run-valgrind-check)
+  (import sh :as sh)
+  (import valgrind_support :as vgs)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-results))
+  (import compiler.oracle_helpers :as oh)
+  (import c11_oracle_test_mods.oracle_support :only (first-error))
+  (import c11_oracle_test_mods.audits_a :only (oracle-kernels))
+  (import c11_oracle_test_mods.st_launcher :only (check-oracle-lines))
+  (import c11_oracle_test_mods.headers_x64 :only (link-run-x64))
+
+  ;; Require one planted fault to fail with `want` in its output, rather than passing or failing elsewhere.
+  (def- expect-fault ((label str) (rr (tuple i64 str str)) (want str)) -> str
+    (if (and (not (fx= (at rr 0) 0)) (s/contains (cat (at rr 1) (at rr 2)) want))
+      ""
+      (cat "planted fault " label " wasn't killed as " want " (exit " (str (at rr 0)) "): "
+           (at rr 1) (at rr 2))))
+
+  ;; Pool each mutated driver with its own generated offsets module and object location.
+  (def- fault-specs ((root str) (dir str) (cases (list (vec any)))) -> (list SubJob)
+    (oh/list-map (lambda ((c (vec any))) -> SubJob
+      (let* ((tag (at c 0)) (libdir (sh/path-join dir tag)))
+        (job tag (oh/x64-driver-argv root libdir (sh/path-join libdir "driver.o")) nil))) cases))
+
+  ;; Write the mutated offsets module of one fault case (done before its compile joins the pool).
+  (def- prep-fault ((dir str) (c (vec any))) -> str !fs
+    (let* ((libdir (sh/path-join dir (at c 0))))
+      (progn (sh/mkdir-p libdir)
+             (write-file (sh/path-join libdir "oracle_x64_offsets.aln") (oh/offsets-module (at c 1) (at c 2) 0)) libdir)))
+
+  ;; Write every fault case's offsets module, in order.
+  (def- prep-faults ((dir str) (cases (list (vec any)))) -> str !fs
+    (if (null cases) "" (progn (prep-fault dir (car cases)) (prep-faults dir (cdr cases)))))
+
+  ;; Check one compiled fault driver reports the designated failure.
+  (def- run-fault-case ((clang str) (dir str) (c (vec any)) (r SubRes)) -> str (!fs !fs-ro !exec)
+    (if (not (fx= (at r 1) 0))
+      (cat "compile oracle_x64_driver.aln failed: " (at r 2) (at r 3))
+      (expect-fault (at c 0)
+                    (link-run-x64 clang dir (at c 0) (sh/path-join (sh/path-join dir (at c 0)) "driver.o") "plain" "_x64_sw.o" nil)
+                    (at c 3))))
+
+  ;; Check every compiled fault in order, stopping at the first failure.
+  (def- check-fault-cases ((clang str) (dir str) (cases (list (vec any))) (rs (list SubRes))) -> str (!fs !fs-ro !exec)
+    (if (null cases) ""
+      (first-error (run-fault-case clang dir (car cases) (car rs))
+                   (check-fault-cases clang dir (cdr cases) (cdr rs)))))
+
+  ;; Reject changed MXCSR sticky and control bits and a layout hash the kernels never had.
+  (def x64-faults ((clang str) (root str) (dir str) (vals (list i64))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((mxcsr "ORACLE_FAIL: gm hostile reject invariance")
+           (cases (list (vec "bad_mxcsr" vals 32 mxcsr)
+                        (vec "bad_mxcsr_control" vals 64 mxcsr)
+                        (vec "bad_hash" (cons (fx+ (car vals) 1) (cdr vals)) 0 "ORACLE_FAIL: gm_f meta")))
+           (_p (prep-faults dir cases))
+           (rs (pool-results (fault-specs root dir cases))))
+      (if (null rs) "compile oracle_x64_driver.aln failed: build pool failed" (check-fault-cases clang dir cases rs))))
+
+  ;; One pooled spec for one sanitized kernel compile (exact serial argv), id is the kernel name.
+  (def- san-kernel-spec ((clang str) (root str) (dir str) (tag str) (flags (list str)) (k str) (i i64)) -> SubJob !exec
+    (vec k
+         (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math"
+                       "-fno-math-errno" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
+                 (append flags (list "-c" (sh/path-join dir (cat k ".c")) "-o"
+                                     (sh/path-join dir (cat tag "_k" (str i) ".o")))))
+         nil nil nil))
+
+  ;; Pool specs for every kernel in `ks`, ids in order.
+  (def- san-kernel-specs ((clang str) (root str) (dir str) (tag str) (flags (list str)) (ks (list str)) (i i64)) -> (list SubJob) !exec
+    (if (null ks) nil
+      (cons (san-kernel-spec clang root dir tag flags (car ks) i)
+            (san-kernel-specs clang root dir tag flags (cdr ks) (fx+ i 1)))))
+
+  ;; Objects of the pooled sanitized kernel compiles, in kernel order.
+  (def- san-objs ((dir str) (tag str) (ks (list str)) (i i64)) -> (list str)
+    (if (null ks) nil
+      (cons (sh/path-join dir (cat tag "_k" (str i) ".o")) (san-objs dir tag (cdr ks) (fx+ i 1)))))
+
+  ;; The first failing pooled compile's serial link-failure diagnostic, or "" when every compile passed.
+  (def- first-failed-link-err ((rs (list SubRes))) -> str
+    (cond ((null rs) "")
+          ((fx= (at (car rs) 1) 0) (first-failed-link-err (cdr rs)))
+          (t (cat "x64 oracle link failed: " (at (car rs) 3)))))
+
+  ;; Link the sanitized kernel objects and run with the exact serial argv apart from the split.
+  (def- link-run-sanitized ((clang str) (dir str) (tag str) (driver str) (wrapper str)
+                            (extra (list str)) (kobjs (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+    (let* ((bin (sh/path-join dir (cat "oracle_x64_" tag)))
+           (br (sh/exec-cmd
+                 (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math")
+                         (append extra (list driver (sh/path-join dir "oracle_x64_vt.o")
+                                             (sh/path-join dir (cat "oracle_x64_fp_" wrapper ".o")))
+                                 kobjs (list "-lpthread" "-lm" "-o" bin))) "")))
+      (if (fx= (at br 0) 0) (sh/exec-timeout 60 nil (list bin) "")
+        (vec -1 "" (cat "x64 oracle link failed: " (at br 2))))))
+
+  ;; Build a separate sanitized artifact from C sources and check its complete bit-exact trace.
+  (def run-x64-sanitized ((clang str) (root str) (dir str) (tag str) (flags (list str)) (expected (list str)))
+      -> str (!io !fs-ro !exec !actors !try)
+    (let* ((extra (append (list "-fno-math-errno" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)) flags))
+           (ks (oracle-kernels))
+           (wobj (sh/path-join dir (cat "oracle_x64_fp_" tag ".o")))
+           (rs (pool-results (cons (job "wrapper" (oh/x64-wrapper-argv clang root wobj flags) nil)
+                                   (san-kernel-specs clang root dir tag flags ks 0))))
+           (kerr (first-failed-link-err (cdr rs))))
+      (cond
+        ((null rs) (cat "compile adsp_oracle_x64.h (" tag ") failed: build pool failed"))
+        ((not (fx= (at (car rs) 1) 0)) (cat "compile adsp_oracle_x64.h (" tag ") failed: " (at (car rs) 3)))
+        ((not (equal kerr "")) (cat "x64 sanitized oracle (" tag ") exited -1: " kerr))
+        (t (let ((rr (link-run-sanitized clang dir tag (sh/path-join dir "oracle_x64_driver.o") tag extra (san-objs dir tag ks 0))))
+             (if (fx= (at rr 0) 0) (check-oracle-lines (cat "x64-" tag) (at rr 1) expected)
+               (cat "x64 sanitized oracle (" tag ") exited " (str (at rr 0)) ": " (at rr 2))))))))
+
+  ;; Probe the sanitizer runtime with an independent executable so oracle failures stay fatal.
+  (def clang-asan-ok-p ((clang str) (root str) (dir str)) -> str (!fs !fs-ro !exec)
+    (let* ((src (sh/path-join dir "asan_probe.aln")) (obj (sh/path-join dir "asan_probe.o"))
+           (bin (sh/path-join dir "asan_probe"))
+           (_w (write-file src ";; Tiny independent sanitizer runtime probe.\n(def main () -> i64 0)\n"))
+           (cr (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                  "-O2" "--strict-types" "--verify-ir" "--caps" "none"
+                                  "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")))
+      (if (not (fx= (at cr 0) 0))
+        (error (cat "compile asan_probe.aln failed: " (at cr 1) (at cr 2)))
+        (let ((br (sh/exec-cmd (list clang "-std=c11" "-fsanitize=address,undefined"
+                                     "-fno-sanitize-recover=undefined" obj "-lpthread" "-lm" "-o" bin) "")))
+          (if (not (fx= (at br 0) 0))
+            (cat "probe link exited " (str (at br 0)) ": " (s/trim (at br 2)))
+            (let ((rr (sh/exec-timeout 30 nil (list bin) "")))
+              (if (fx= (at rr 0) 0) ""
+                (cat "probe exited " (str (at rr 0)) ": " (s/trim (at rr 2))))))))))
+
+  ;; Run Valgrind on the audited SW-FMA oracle binary when Valgrind is installed.
+  (def run-valgrind-check ((dir str)) -> str (!io !fs-ro !exec)
+    (let ((vg (or (sh/which "valgrind") "")))
+      (if (equal vg "")
+        (progn (print "[SKIP] valgrind memory check: valgrind not found") "")
+        (let ((r (sh/exec-timeout 120 nil (vgs/valgrind-argv vg dir
+                                            (list "--quiet" "--error-exitcode=99"
+                                                  (sh/path-join dir "oracle_x64_swfma") "--valgrind")) "")))
+          (if (fx= (at r 0) 0) "" (cat "valgrind failed (exit " (str (at r 0)) "): " (at r 2)))))))
+)

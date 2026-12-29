@@ -1,0 +1,173 @@
+;;; tests/audio_rt/x64_oracle_test_mods/r1_steps_a.aln -- r1_steps_a checks for x64_oracle_test.aln.
+
+(module x64_oracle_test_mods.r1_steps_a
+  (export r1b-sec-c1-step r1b-sec-c2-step r1b-sec-c3-steps r1c-rdi-step r1c-sloop-clamp-step r1c-lut-neg-steps r1c-key-tok-step r1c-sfor-ns-step)
+  (import audio_rt.ir :as ir)
+  (import x64_oracle_test_mods.expr :only (add-f32 as-f32 as-i32 i32c kf load-f32 lut-lanes pack4 r1c-indices))
+
+  ;; Reuse the same scalar accumulator tree without changing its variable or operand order.
+  (def- accumulate-f32 ((name str) (rhs ir/Expr)) -> ir/Stmt (ir/SSet name (add-f32 (ir/XVar name) rhs)))
+
+  ;; Accumulate from a clamped sum of two loop indices. The sum must remain visible to the optimizer.
+  (def- clamped-load ((table str) (max i64) (a str) (b str)) -> ir/Expr
+    (load-f32 table (ir/IClamp 0 max (ir/IAdd (ir/IVar a) (ir/IVar b)))))
+
+  ;; Bind an index derived from a clamped IR variable, keeping it distinct from the raw binding.
+  (def- bind-clamped ((name str) (raw str) (hi i64)) -> ir/Stmt
+    (ir/SLet name (ir/TI32) (ir/XIdx (ir/IClamp 0 hi (ir/IVar raw)))))
+
+  ;; 32 - kv, in i32 arithmetic rather than compile-time arithmetic on the fixture.
+  (def- loop-limit ((n i64) (var str)) -> ir/Expr (ir/XIBin (ir/ISubW) (ir/TI32) (i32c n) (ir/XVar var)))
+
+  ;; C1 checks both a never-exiting and a provably bounded loop with identical loads.
+  (def r1b-sec-c1-step () -> ir/Step
+    (let ((i32 (ir/TI32)) (f32 (ir/TF32)))
+      (ir/make-step "c1" (ir/SKFrame) 0 1
+        (list (ir/SLet "kv_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 0))) (bind-clamped "kv" "kv_r" 40)
+              (ir/SLet "kv2_r" i32 (ir/XLoad i32 "sec_kv" (ir/IConst 1))) (bind-clamped "kv2" "kv2_r" 32)
+              (ir/SLet "s0" f32 (kf 0.0))
+              ;; kv=40, so j+kv reaches 103 and the load must remain clamped.
+              (ir/SLoopExit "j" 64 (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "j")) (loop-limit 32 "kv"))
+                (list (accumulate-f32 "s0" (clamped-load "sec_lut" 31 "j" "kv"))))
+              ;; kv2=10, so j2+kv2 stops at 31 and the load is already in bounds.
+              (ir/SLoopExit "j2" 64 (ir/XICmp (ir/ILeS) i32 (loop-limit 32 "kv2") (ir/XIdx (ir/IVar "j2")))
+                (list (accumulate-f32 "s0" (clamped-load "sec_lut" 31 "j2" "kv2"))))
+              (ir/SOut 0 (ir/XVar "s0"))))))
+
+  ;; Build a two-iteration LUT frame with the same accumulator, optional initialization and single output.
+  (def- lut-frame ((name str) (pre (list ir/Stmt)) (body (list ir/Stmt))) -> ir/Step
+    (ir/make-step name (ir/SKFrame) 0 1
+      (append pre (list (ir/SLet "acc" (ir/TF32) (kf 0.0)) (ir/SFor "vg" 2 body) (ir/SOut 0 (ir/XVar "acc"))))))
+
+  ;; C2 reads the loop-carried phase inside a scalar load before incrementing it.
+  (def r1b-sec-c2-step () -> ir/Step
+    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (l0 (ir/XVar "l0")))
+      (lut-frame "c2" (list (ir/SLet "ph" f32 (kf 0.0)))
+        (list (ir/SLet "pi" (ir/TI32) (as-i32 (ir/XVar "ph")))
+              (ir/SLet "l0" f32 (load-f32 "sec_lut" (ir/IMask 5 (ir/IVar "pi"))))
+              (ir/SLet "pk" v4 (pack4 l0 l0 l0 l0))
+              (accumulate-f32 "acc" (ir/XHadd v4 (ir/XVar "pk")))
+              (accumulate-f32 "ph" (kf 1.0))))))
+
+  ;; C3 tests a multi-flush scalar chain and a loop-local scalar captured by a splat.
+  (def r1b-sec-c3-steps () -> (list ir/Step)
+    (let* ((v4 (ir/TF32x4))
+           (vin (ir/SLet "vin" v4 (ir/XLoad v4 "sec_st" (ir/IMulc 4 (ir/IVar "vg")))))
+           (t0 (ir/XVar "t0")) (t1 (ir/XVar "t1")) (t2 (ir/XVar "t2")) (t3 (ir/XVar "t3")))
+      (list
+        (lut-frame "c3a" nil
+          (append (list vin) (lut-lanes "vin" "sec_lut" 5 '(0 1 2 3))
+            (list (ir/SLet "pk0" v4 (pack4 t0 t1 t2 t3))
+                  (ir/SLet "u0" (ir/TF32) (add-f32 t0 t0))
+                  (ir/SLet "pk1" v4 (pack4 (ir/XVar "u0") t1 t2 t3))
+                  (ir/SLet "fm" v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "pk0") (ir/XVar "pk1")))
+                  (accumulate-f32 "acc" (add-f32 (ir/XHadd v4 (ir/XVar "fm")) t0)))))
+        (lut-frame "c3c" nil
+          (append (list vin) (lut-lanes "vin" "sec_lut" 5 '(0))
+            (list (ir/SLet "vs" v4 (ir/XSplat v4 t0)) (accumulate-f32 "acc" (ir/XHadd v4 (ir/XVar "vs")))))))))
+
+  ;; Step 0 checks that a large clamped load cannot steal RDI from a pending small-region access.
+  (def r1c-rdi-step () -> ir/Step
+    (let ((f32 (ir/TF32))
+          (small (clamped-load "r1c_sm" 3 "i" "j"))
+          (big (clamped-load "r1c_big" 63 "p" "q")))
+      (ir/make-step "r1c_rdi" (ir/SKFrame) 0 1
+        (append (r1c-indices '("i_r" "j_r" "p_r" "q_r") '(0 1 2 3))
+          (list (bind-clamped "i" "i_r" 3) (bind-clamped "j" "j_r" 3)
+                (bind-clamped "p" "p_r" 31) (bind-clamped "q" "q_r" 31)
+                ;; Clobber before SStore, before folding the RHS, and before folding FMA operand 3.
+                (ir/SLet "s0" f32 small)
+                (ir/SStore f32 "r1c_sm" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "j")))
+                  (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (add-f32 big (ir/XVar "s0")) (kf 0.0))))
+                (ir/SLet "s1" f32 small) (ir/SLet "fb" f32 (add-f32 big small))
+                (ir/SLet "s2" f32 small) (ir/SLet "fm" f32 (ir/XFma f32 big (kf 2.0) small))
+                (ir/SOut 0 (add-f32 (add-f32 (ir/XVar "s1") (ir/XVar "fb"))
+                                    (add-f32 (ir/XVar "s2") (ir/XVar "fm")))))))))
+
+  ;; Step 1 checks bounds after a loop-local mutation and distinct keys for i+k+p with different names.
+  (def r1c-sloop-clamp-step () -> ir/Step
+    (let ((i32 (ir/TI32)))
+      (ir/make-step "r1c_sloop" (ir/SKFrame) 0 1
+        (append (r1c-indices '("i_r" "p_r" "q_r") '(0 2 3))
+          (list (bind-clamped "kv" "i_r" 31) (bind-clamped "k+p" "i_r" 3)
+                (bind-clamped "i+k" "p_r" 63) (bind-clamped "p" "q_r" 63)
+                (ir/SLet "acc" (ir/TF32) (kf 0.0))
+                (ir/SLoopExit "j" 4 (ir/XICmp (ir/ILeS) i32 (loop-limit 32 "kv") (ir/XIdx (ir/IVar "j")))
+                  (list (ir/SSet "kv" (i32c 100)) (accumulate-f32 "acc" (clamped-load "r1c_big" 31 "j" "kv"))))
+                (ir/SLoopExit "i" 4 (ir/XICmp (ir/ILeS) i32 (loop-limit 4 "k+p") (ir/XIdx (ir/IVar "i")))
+                  (list (accumulate-f32 "acc" (clamped-load "r1c_big" 3 "i+k" "p"))))
+                (ir/SOut 0 (ir/XVar "acc")))))))
+
+  ;; Build the same two-iteration frame around each LUT widener guard.
+  (def- lut-guard-step ((name str) (prefix (list ir/Stmt)) (init ir/Expr) (loop (list ir/Stmt)) (out ir/Expr)) -> ir/Step
+    (ir/make-step name (ir/SKFrame) 0 1
+      (append prefix (list (ir/SLet "acc" (ir/TF32) init) (ir/SFor "vg" 2 loop) (ir/SOut 0 out)))))
+
+  ;; Check all five negative LUT-widener guards on XMM.
+  (def r1c-lut-neg-steps () -> (list ir/Step)
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           (acc (ir/XVar "acc")) (q (ir/XVar "q")) (zero (kf 0.0))
+           (tail4 (ir/XLoad v4 "r1c_tail4" (ir/IConst 0)))
+           (load-q (ir/SLet "q" f32 (load-f32 "r1c_big" (ir/IMask 4 (ir/IVar "vg")))))
+           (pack-q (pack4 q q q q))
+           (base-loop (list (ir/SLet "v_in" v4 (ir/XLoad v4 "r1c_st" (ir/IMulc 4 (ir/IVar "vg"))))
+                            load-q (ir/SLet "pk" v4 pack-q)
+                            (ir/SSet "acc" (add-f32 acc (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "v_in") (ir/XVar "pk")))))))
+           (varying (ir/XSplat v4 (as-f32 (ir/XIdx (ir/IVar "vg")))))
+           (guarded (ir/XFUn (ir/FFlush) v4 (ir/XGuard v4 pack-q varying)))
+           (dependent (pack4 (ir/XExtract v4 0 (ir/XVar "pk0")) q q q)))
+      (list
+        ;; 4a: Vector load in the trailing output.
+        (lut-guard-step "r1c_4a" nil zero base-loop (add-f32 acc (ir/XHadd v4 tail4)))
+        ;; 4b: Vector load used by the scalar initializer.
+        (lut-guard-step "r1c_4b" nil (ir/XExtract v4 0 tail4) base-loop acc)
+        ;; 4c: Lane reset varies with vg.
+        (lut-guard-step "r1c_4c" nil zero
+          (list load-q (ir/SLet "pk" v4 guarded) (ir/SSet "acc" (add-f32 acc (ir/XHadd v4 (ir/XVar "pk"))))) acc)
+        ;; 4d: A second pack depends on the first.
+        (lut-guard-step "r1c_4d" nil zero
+          (list load-q (ir/SLet "pk0" v4 pack-q) (ir/SLet "pk1" v4 dependent)
+                (ir/SSet "acc" (add-f32 acc (ir/XHadd v4 (ir/XVar "pk1"))))) acc)
+        ;; 4e: A live outer definition collides with the candidate's generated name.
+        (lut-guard-step "r1c_4e" (list (ir/SLet "q__hi" f32 (kf 3.25))) zero base-loop (add-f32 acc (ir/XVar "q__hi"))))))
+
+  ;; Step 7 checks token delimiters in index names cannot alias the large and small loads.
+  (def r1c-key-tok-step () -> ir/Step
+    (let ((f32 (ir/TF32)))
+      (ir/make-step "r1c_ktok" (ir/SKFrame) 0 1
+        (append (r1c-indices '("i_r" "j_r" "p_r" "q_r") '(0 1 2 3))
+          (list (bind-clamped "a" "p_r" 31) (bind-clamped "b,$c" "q_r" 31)
+                (bind-clamped "a,$b" "i_r" 1) (bind-clamped "c" "j_r" 1)
+                (ir/SLet "v1" f32 (clamped-load "r1c_big" 63 "a" "b,$c"))
+                (ir/SLet "v2" f32 (clamped-load "r1c_tail4" 3 "a,$b" "c"))
+                (ir/SOut 0 (add-f32 (ir/XVar "v1") (ir/XVar "v2"))))))))
+
+  ;; Build `r1c` Step 8: `SFor` counter named `"__sum_1:i+1:k"` (`n=1` nested in `SIf` using `IVar` directly, and `n=2`)
+  ;; MUST NOT poison `ib`, elide `IClamp 0 3`, or crash with unbound IExpr var in `emit-sfor`.
+  (def r1c-sfor-ns-step () -> ir/Step
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (ld (load-f32 "r1c_big" (ir/IClamp 0 3 (ir/IAdd (ir/IVar "i") (ir/IVar "k")))))
+           (ld-iv (load-f32 "r1c_big" (ir/IVar "__sum_1:i+1:k")))
+           (upd1 (list (ir/SSet "acc" (add-f32 (ir/XVar "acc")
+                                        (add-f32 ld ld-iv)))))
+           (upd2 (list (ir/SSet "acc" (add-f32 (ir/XVar "acc") ld))))
+           (body
+             (list
+               (ir/SLet "i" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "p_r"))))
+               (ir/SLet "k" i32 (ir/XIdx (ir/IClamp 0 31 (ir/IVar "q_r"))))
+               (ir/SLet "acc" f32 (kf 0.0))
+               ;; Nested inside SIf so LICM top-level unroller does NOT remove the n=1 SFor before emit-sfor!
+               (ir/SIf (ir/XICmp (ir/ILeS) i32 (ir/XInt i32 0) (ir/XVar "i"))
+                       (list (ir/SFor "__sum_1:i+1:k" 1 upd1)
+                             (ir/SFor "__sum_1:i+1:k" 2 upd2))
+                       nil)
+               ;; `__i32_xn` MUST NOT poison `nn` lookup for `xn` (NaN -> `XGuard` yields 2.5, `CvtFI32` yields 0).
+               (ir/SLet "__i32_xn" f32 (kf 1.0))
+               (ir/SLet "xn" f32 (ir/XFBin (ir/FDiv) f32 (kf 0.0) (kf 0.0)))
+               (ir/SLet "xg" f32 (ir/XGuard f32 (ir/XVar "xn") (kf 2.5)))
+               (ir/SLet "xi" i32 (as-i32 (ir/XVar "xn")))
+               (ir/SOut 0 (add-f32 (ir/XVar "acc")
+                            (add-f32 (ir/XVar "xg") (as-f32 (ir/XVar "xi")))))))
+           (pre (r1c-indices '("p_r" "q_r") '(2 3))))
+      (ir/make-step "r1c_sfns" (ir/SKFrame) 0 1 (append pre body))))
+)

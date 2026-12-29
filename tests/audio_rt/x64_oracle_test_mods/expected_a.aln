@@ -1,0 +1,196 @@
+;;; tests/audio_rt/x64_oracle_test_mods/expected_a.aln -- expected_a checks for x64_oracle_test.aln.
+
+(module x64_oracle_test_mods.expected_a
+  (export ops-observations gpr-observations build-x64-driver rename-prog channel-pair build-phase2-expected offset-var gpr-offsets accum gpr-outer-loop gpr-nested-frame)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt_pool_helpers :only (job pool-results))
+  (import audio_rt_test_helpers :only (take-n))
+  (import audio_rt_host_helpers :only (fmt-f32-line))
+  (import compiler.oracle_helpers :as oh)
+  (import bridges.oracle_elf_table :as elftab)
+  (import x64_oracle_test_mods.expr :only (as-f32 as-i32 gen-sig i32c iadd))
+  (import x64_oracle_test_mods.driver :only (run-ref))
+
+  ;; Keep the assembly observations in the driver's slot order.
+  (def ops-observations () -> (list str) '("d0" "d1" "d2" "d3" "b_snan" "b_nanop"))
+
+  (def gpr-observations () -> (list str) '("gc0" "gc1" "gc2" "gc3"))
+
+  ;; ---- The Alien driver, its kernel pointer table, and the encoded probes ----
+  ;; The driver itself is tests/audio_rt/oracle_x64_driver.aln in mode 1, and
+  ;; bridges/oracle_elf_table.aln emits the relocatable object it links against: 18 slots for each of the 31
+  ;; kernels, plus a probe row. Hidden kernel symbols still resolve from a
+  ;; relocatable reference, and the table referencing every slot also proves each
+  ;; object carries its full ABI, which the old C declarations couldn't. The two
+  ;; probes come from Alien's own x86-64 encoders, since no Alien call can install
+  ;; callee-save sentinels or be a pthread start routine.
+
+  ;; Kernels in the driver's row order, direct objects and C11 comparators alike.
+  (def- drv-kernels () -> (list str)
+    (list "adsp_w1_biquad8" "adsp_w2_svf16" "adsp_w3_synth64" "adsp_w5_freeverb"
+          "adsp_w6_comp_lim" "adsp_w7_vad_16k" "adsp_w8_ns_16k" "adsp_w9_aec_16k"
+          "adsp_w7_rnn_vad_16k" "adsp_w10b_full_16k" "adsp_binaural_hrtf_48k"
+          "adsp_pitch_shift_s_48k" "adsp_multiband_comp3_48k" "adsp_chorus_48k"
+          "adsp_flanger_48k" "adsp_x64_ops" "adsp_x64_bif" "adsp_x64_m1"
+          "adsp_x64_r1b" "adsp_x64_r1b_sec" "adsp_x64_r1c" "adsp_r1_sound"
+          "adsp_xf_safe" "adsp_gowners_ev" "adsp_w1_gain_mix" "adsp_disp_gm"
+          "adsp_c11_biquad8" "adsp_c11_w7_rnn_vad_16k" "adsp_c11_w10b_full_16k"
+          "adsp_rv_trace_f" "adsp_c11_rv_trace_f"))
+
+  ;; Compare callee-save `r` against its sentinel and branch to `fail` on a clobber.
+  (def- drv-check-sentinel ((b enc/X64Buf) (r i64) (lo i64) (hi i64) (fail i64)) -> enc/X64Buf
+    (enc/x-jcc (enc/x-alu-rr (enc/x-movabs b (enc/R8) lo hi) 7 1 r (enc/R8)) (enc/CC-NE) fail))
+
+  ;; Install hostile MXCSR around a raw call and compare the saved-register sentinels.
+  (def- drv-checked-code () -> str
+    (let* ((b0 (enc/x-alu-ri (enc/x-push (enc/x-push (enc/x-push (enc/x-push
+                (enc/x-push (enc/x-push (enc/buf-new) (enc/RBX)) (enc/R12)) (enc/R13))
+                (enc/R14)) (enc/R15)) (enc/RDI)) 5 1 (enc/RSP) 8))
+           (lf (enc/buf-new-lbl b0)) (fail (car lf)) (b1 (cdr lf))
+           (ld (enc/buf-new-lbl b1)) (done (car ld)) (b2 (cdr ld))
+           (b3 (enc/x-mov-rm b2 1 (enc/R10) (enc/RSP) 8))
+           (b4 (enc/x-sse-ldmxcsr-m (enc/x-sse-stmxcsr-m b3 (enc/R10) 48) (enc/R10) 44))
+           (b5 (enc/x-movabs (enc/x-movabs (enc/x-movabs (enc/x-movabs
+                (enc/x-movabs b4 (enc/RBX) 858997828 286335522) (enc/R12) 2004322440 1431660134)
+                (enc/R13) 3149647052 2576984746) (enc/R14) 4294906420 3722309358)
+                (enc/R15) 3130553940 1126301404))
+           (b6 (enc/x-mov-rm (enc/x-mov-rm (enc/x-mov-rm (enc/x-mov-rm
+                (enc/x-mov-rm b5 1 (enc/RDI) (enc/R10) 8) 1 (enc/RSI) (enc/R10) 16)
+                1 (enc/RDX) (enc/R10) 24) 1 (enc/RCX) (enc/R10) 32) 1 (enc/R11) (enc/R10) 0))
+           (b7 (enc/buf-emit-bytes b6 (list 65 255 211)))
+           (b8 (enc/x-mov-rm b7 1 (enc/R10) (enc/RSP) 8))
+           (b9 (enc/x-sse-ldmxcsr-m (enc/x-sse-stmxcsr-m b8 (enc/R10) 52) (enc/R10) 48))
+           (b10 (drv-check-sentinel b9 (enc/RBX) 858997828 286335522 fail))
+           (b11 (drv-check-sentinel b10 (enc/R12) 2004322440 1431660134 fail))
+           (b12 (drv-check-sentinel b11 (enc/R13) 3149647052 2576984746 fail))
+           (b13 (drv-check-sentinel b12 (enc/R14) 4294906420 3722309358 fail))
+           (b14 (drv-check-sentinel b13 (enc/R15) 3130553940 1126301404 fail))
+           (b15 (enc/x-mov-mr (enc/x-alu-rr (enc/buf-def-lbl (enc/x-jmp b14 done) fail)
+                              6 0 (enc/R8) (enc/R8)) 0 (enc/R10) 40 (enc/R8)))
+           (b16 (enc/x-alu-ri (enc/buf-def-lbl b15 done) 0 1 (enc/RSP) 8))
+           (b17 (enc/x-pop (enc/x-pop (enc/x-pop (enc/x-pop (enc/x-pop
+                (enc/x-pop b16 (enc/R10)) (enc/R15)) (enc/R14)) (enc/R13)) (enc/R12)) (enc/RBX))))
+      (car (enc/buf-finish (enc/x-ret b17) 0))))
+
+  ;; Release both workers before init so the first cached dispatcher probe races.
+  (def- drv-worker-code () -> str
+    (let* ((b0 (enc/x-mov-rr (enc/x-push (enc/buf-new) (enc/RBX)) 1 (enc/RBX) (enc/RDI)))
+           (ls (enc/buf-new-lbl b0)) (spin (car ls)) (b1 (cdr ls))
+           (ld (enc/buf-new-lbl b1)) (done (car ld)) (b2 (cdr ld))
+           (b3 (enc/buf-emit-bytes (enc/x-mov-rm b2 1 (enc/RAX) (enc/RBX) 0) (list 240 255 0)))
+           (b4 (enc/x-mov-rm (enc/buf-def-lbl b3 spin) 1 (enc/RAX) (enc/RBX) 8))
+           (b5 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b4 0 (enc/RAX) (enc/RAX) 0)
+                           0 (enc/RAX) (enc/RAX)) (enc/CC-E) spin))
+           (b6 (enc/x-mov-rm (enc/x-mov-ri32 (enc/x-mov-rm b5 1 (enc/RDI) (enc/RBX) 32)
+                              0 (enc/RSI) 48000) 1 (enc/R11) (enc/RBX) 16))
+           (b7 (enc/x-mov-mr (enc/buf-emit-bytes b6 (list 65 255 211)) 0 (enc/RBX) 56 (enc/RAX)))
+           (b8 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b7 0 (enc/RAX) (enc/RBX) 56)
+                           0 (enc/RAX) (enc/RAX)) (enc/CC-NE) done))
+           (b9 (enc/x-mov-rm (enc/x-mov-ri32 (enc/x-mov-rm (enc/x-mov-rm
+                (enc/x-mov-rm b8 1 (enc/RDI) (enc/RBX) 32) 1 (enc/RSI) (enc/RBX) 40)
+                1 (enc/RDX) (enc/RBX) 48) 0 (enc/RCX) 64) 1 (enc/R11) (enc/RBX) 24))
+           (b10 (enc/x-mov-mr (enc/buf-emit-bytes b9 (list 65 255 211)) 0 (enc/RBX) 56 (enc/RAX)))
+           (b11 (enc/x-pop (enc/x-alu-rr (enc/buf-def-lbl b10 done) 6 0 (enc/RAX) (enc/RAX))
+                           (enc/RBX))))
+      (car (enc/buf-finish (enc/x-ret b11) 0))))
+
+  ;; Place both probes in the first two slots of the last table row.
+  (def- drv-table-object () -> str
+    (let ((syms (oh/oracle-symbols (drv-kernels) (oh/abi-suffixes))))
+      (if (not (fx= (len syms) 558)) (error "x86-64 kernel table doesn't hold 31 kernels of 18 slots")
+        (elftab/kernel-table-object syms 32 (list (drv-checked-code) (drv-worker-code))))))
+
+  ;; Build the driver, relocated table and actual MXCSR wrapper, including adsp_abi.h assertions.
+  (def build-x64-driver ((p-bq sc/Program) (p-ops sc/Program) (p-go sc/Program)
+                          (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec !actors !try)
+    (let* ((vals (append (list (lay/layout-hash (sc/program-layout p-bq)))
+                         (oh/region-offsets p-ops (append '("o32" "o64") (ops-observations)))
+                         (oh/region-offsets p-go (gpr-observations))))
+           (drv-o (cat dir "/driver.o")) (vt-o (cat dir "/driver_vt.o")) (fp-o (cat dir "/driver_fp.o"))
+           (_m (write-file (cat dir "/oracle_x64_offsets.aln") (oh/offsets-module vals 0 1)))
+           (_t (write-file vt-o (drv-table-object)))
+           (rs (pool-results (list (job "driver" (oh/x64-driver-argv root dir drv-o) nil)
+                                   (job "wrapper" (oh/x64-wrapper-argv cc root fp-o '("-include" "adsp_abi.h")) nil)))))
+      (cond
+        ((null rs)
+         (progn (print "DRIVER_COMPILE_FAIL: build pool failed") nil))
+        ((not (fx= (at (car rs) 1) 0))
+         (progn (print (cat "DRIVER_COMPILE_FAIL: " (at (car rs) 2) (at (car rs) 3))) nil))
+        ((not (fx= (at (nth 1 rs) 1) 0))
+         (progn (print (cat "WRAPPER_COMPILE_FAIL: " (at (nth 1 rs) 3))) nil))
+        (t (list drv-o vt-o fp-o)))))
+
+  ;; Rename kernel name of `p` (for emitting `adsp_w1_gain_mix_c11` / `adsp_c11_biquad8` C11 comparators).
+  (def rename-prog ((p sc/Program) (new-nm str)) -> sc/Program
+    (let* ((k (sc/program-kernel p))
+           (k2 (ir/make-kernel new-nm (ir/kernel-max-frames k) (ir/kernel-chans-in k) (ir/kernel-chans-out k)
+                               (ir/kernel-rates k) (ir/kernel-ring-log2 k) (ir/kernel-budget-e k)
+                               (ir/kernel-group-g k) (ir/kernel-fused k) (ir/kernel-ceiling k)
+                               (ir/kernel-regions k) (ir/kernel-steps k))))
+      (sc/make-program k2 (sc/program-layout p) (sc/program-latency p) (sc/program-params p) (sc/program-tables p)
+                       (sc/program-banks p) (sc/program-delays p) (sc/program-step-wires p) (sc/program-out-wires p)
+                       (sc/program-resets p) (sc/program-consts p) (sc/program-custom-events p)
+                       (sc/program-io-in p) (sc/program-io-out p) (sc/program-ring p) (sc/program-event-stage p)
+                       (sc/program-stats p) (sc/program-sched p) (sc/program-block-bufs p))))
+
+  ;; Format the first 16 samples from each selected channel after running a phase 2 fixture.
+  (def- phase2-lines ((p sc/Program) (rate i64) (ins (list (list f64))) (frames i64) (tags (list str))) -> (list str)
+    (channel-lines tags (cdr (run-ref p rate ins frames)) 16))
+
+  ;; Label one line per requested channel, with a sample limit for the truncated traces.
+  (def- channel-lines ((tags (list str)) (outs (list (list f64))) (samples i64)) -> (list str)
+    (if (null tags) nil
+      (cons (fmt-f32-line (car tags) (take-n (car outs) samples nil))
+            (channel-lines (cdr tags) (cdr outs) samples))))
+
+  ;; Keep both complete channels in these full-width traces.
+  (def channel-pair ((tags (list str)) (outs (list (list f64)))) -> (list str)
+    (list (fmt-f32-line (car tags) (nth 0 outs)) (fmt-f32-line (nth 1 tags) (nth 1 outs))))
+
+  ;; The pitch-shift case runs last in the printed trace.
+  (def build-phase2-expected ((p-r7 sc/Program) (p-10 sc/Program) (p-hr sc/Program) (p-pv sc/Program)
+                              (p-mb sc/Program) (p-ch sc/Program) (p-fl sc/Program)) -> (list str)
+    (let* ((voice (list (gen-sig 160 3 0 nil)))
+           (left (gen-sig 128 2 0 nil))
+           (stereo (list left (gen-sig 128 9 0 nil))))
+      (append
+        (phase2-lines p-r7 16000 voice 160 '("P2_RNNVAD"))
+        (phase2-lines p-10 16000 voice 160 '("P2_W10B_0" "P2_W10B_1"))
+        (phase2-lines p-hr 48000 (list left) 128 '("P2_HRTF_L" "P2_HRTF_R"))
+        (phase2-lines p-mb 48000 stereo 128 '("P2_MB3_L" "P2_MB3_R"))
+        (phase2-lines p-ch 48000 stereo 128 '("P2_CH_L" "P2_CH_R"))
+        (phase2-lines p-fl 48000 stereo 128 '("P2_FL_L" "P2_FL_R"))
+        (phase2-lines p-pv 48000 (list (gen-sig 256 2 0 nil) (gen-sig 256 9 0 nil)) 256 '("P2_PV_L" "P2_PV_R")))))
+
+  ;; Add an immediate to the named integer variable in a fixture.
+  (def offset-var ((v str) (n i64)) -> ir/Expr (iadd (ir/XVar v) (i32c n)))
+
+  ;; Build consecutive locals g<first> ... g<last> computed from the same source register.
+  (def gpr-offsets ((source str) (i i64) (last i64)) -> (list ir/Stmt)
+    (if (fx> i last) nil
+      (cons (ir/SLet (cat "g" (str i)) (ir/TI32) (offset-var source i))
+            (gpr-offsets source (fx+ i 1) last))))
+
+  ;; Accumulate the given tree without re-associating its additions.
+  (def accum ((rhs ir/Expr)) -> ir/Stmt (ir/SSet "acc" (iadd (ir/XVar "acc") rhs)))
+
+  ;; Force the same nested counter to survive either a counted loop or an early-exit loop.
+  (def gpr-outer-loop ((exit-p bool) (rhs ir/Expr)) -> ir/Stmt
+    (let ((body (list (ir/SFor "j" 3 (list (accum (iadd (iadd (ir/XIdx (ir/IVar "i")) (ir/XIdx (ir/IVar "j"))) rhs)))))))
+      (if exit-p (ir/SLoopExit "i" 4 (ir/XICmp (ir/ILeS) (ir/TI32) (i32c 99) (ir/XIdx (ir/IVar "i"))) body)
+        (ir/SFor "i" 4 body))))
+
+  ;; Frame version of the stale-counter regression, with a live value to use after the loop.
+  (def gpr-nested-frame ((name str) (exit-p bool)) -> ir/Step
+    (let ((i32 (ir/TI32)))
+      (ir/make-step name (ir/SKFrame) 1 1
+        (list (ir/SLet "x" (ir/TF32) (ir/XIn 0)) (ir/SLet "acc" i32 (i32c 0))
+              (ir/SLet "g1" i32 (iadd (as-i32 (ir/XVar "x")) (i32c 10)))
+              (ir/SLet "g2" i32 (offset-var "g1" 2)) (ir/SLet "d" i32 (offset-var "g1" 3))
+              (ir/SLet "g3" i32 (iadd (ir/XVar "d") (ir/XVar "g1")))
+              (gpr-outer-loop exit-p (iadd (ir/XVar "g1") (ir/XVar "g2")))
+              (ir/SOut 0 (as-f32 (iadd (ir/XVar "acc") (ir/XVar "g3"))))))))
+)

@@ -1,0 +1,134 @@
+;;; tests/audio_rt/c11_oracle_test_mods/a64_gcc_b.aln -- a64_gcc_b checks for c11_oracle_test.aln.
+
+(module c11_oracle_test_mods.a64_gcc_b
+  (export run-gcc-gate run-oracles)
+  (import sh :as sh)
+  (import str :as s)
+  (import common_util :only (imin))
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w5 :as kw5)
+  (import audio_rt_pool_helpers :only (job pool-results))
+  (import compiler.oracle_helpers :as oh)
+  (import c11_oracle_test_mods.oracle_support :only (first-error))
+  (import c11_oracle_test_mods.emit_build :only (compute-expected emit-to-dir layout-values sub-vals))
+  (import c11_oracle_test_mods.negatives :only (run-audit-suite))
+  (import c11_oracle_test_mods.headers_x64 :only (check-all-headers run-x64-audited x64-vtable-object))
+  (import c11_oracle_test_mods.faults_x64 :only (clang-asan-ok-p run-valgrind-check run-x64-sanitized x64-faults))
+  (import c11_oracle_test_mods.a64_gcc_a :only (asm-body-check gcc-compile-error gcc-contract-check gcc-freestanding-specs gcc-werror-kernels run-a64-qemu))
+
+  ;; Require a freestanding body with no undefined symbols or x86 rep stos/movs.
+  (def- gcc-freestanding-checks ((gcc str) (src str) (fn str) (opts (list str))) -> str (!fs-ro !exec)
+    (if (null opts) ""
+      (let* ((tag (cat gcc " " (car opts) " " src))
+             ;; One output pair per compiler and level, so a run that writes nothing cannot pass on an earlier level's files.
+             (out (cat src "." (sh/basename gcc) (car opts)))
+             (asm (cat out ".s")) (obj (cat out ".o"))
+             (nm (s/trim (at (sh/exec-cmd (list gcc "-print-prog-name=nm") "") 1)))
+             (u (sh/exec-cmd (list nm "-u" obj) ""))
+             (text (if (sh/file-p asm) (read-file asm) ""))
+             (body (asm-body-check text fn)))
+        (cond
+          ((not (equal body "")) (cat "bad assembly for " tag ": " body))
+          ((not (fx= (at u 0) 0)) (cat "nm failed for " tag ": " (at u 2)))
+          ((not (equal (s/trim (at u 1)) "")) (cat "undefined symbols in " tag ": " (s/trim (at u 1))))
+          ((or (s/contains text "rep stos") (s/contains text "rep movs")) (cat "x86 rep string loop in " tag))
+          (t (gcc-freestanding-checks gcc src fn (cdr opts)))))))
+
+  ;; Compile every opt in pooled assembly and object phases, then check each in order: "" on pass.
+  (def- gcc-freestanding-check ((gcc str) (src str) (fn str) (opts (list str))) -> str (!io !fs-ro !exec !actors !try)
+    (let* ((ss (pool-results (gcc-freestanding-specs gcc src opts "S")))
+           (e (if (null ss) "gcc pool failed" (gcc-compile-error gcc src opts ss))))
+      (if (not (equal e "")) e
+          (let* ((cs (pool-results (gcc-freestanding-specs gcc src opts "C")))
+                 (e2 (if (null cs) "gcc pool failed" (gcc-compile-error gcc src opts cs))))
+            (if (not (equal e2 "")) e2 (gcc-freestanding-checks gcc src fn opts))))))
+
+  ;; Check shipped AGC2 with host and AArch64 GCC, reporting a missing cross-compiler.
+  (def- gcc-agc2-check ((gcc str) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((p (kw5/agc2-standalone 48000 nil))
+           (nm (ir/kernel-name (sc/program-kernel p)))
+           (src (sh/path-join dir (cat nm ".c")))
+           (fn (cat nm "_process"))
+           (opts (list "-O2" "-O3" "-Os"))
+           (cross (or (sh/which "aarch64-linux-gnu-gcc") ""))
+           (e0 (emit-to-dir p dir))
+           (e1 (if (equal e0 "") (gcc-freestanding-check gcc src fn opts) e0)))
+      (cond
+        ((not (equal e1 "")) e1)
+        ((equal cross "") (progn (print "[SKIP] C11 GCC freestanding AGC2 on AArch64: aarch64-linux-gnu-gcc not found") ""))
+        (t (gcc-freestanding-check cross src fn opts)))))
+
+  ;; Run the GCC gate over the 9 kernels `ps` and AGC2, or print [SKIP] when `gcc` is missing or is Clang; "" on pass or skip.
+  (def run-gcc-gate ((ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((gcc (or (sh/which "gcc") ""))
+           (ver (if (equal gcc "") "" (at (sh/exec-cmd (list gcc "--version") "") 1)))
+           (mach (if (equal gcc "") "" (at (sh/exec-cmd (list gcc "-dumpmachine") "") 1)))
+           (x64 (s/starts-with mach "x86_64"))
+           (fma (if x64 (list "-mfma") nil)))
+      (cond
+        ((not (s/contains ver "Free Software Foundation"))
+         (progn (print "[SKIP] C11 GCC -Werror, contraction and freestanding gate: gcc not found") ""))
+        (t
+         (sh/with-temp-dir "adsp-c11-gcc"
+           (lambda ((dir str)) -> str
+             (let* ((e0 (gcc-werror-kernels gcc fma dir ps))
+                    (e (if (equal e0 "") (gcc-agc2-check gcc dir) e0)))
+               (cond
+                 ((not (equal e "")) e)
+                 ((or x64 (s/starts-with mach "aarch64")) (gcc-contract-check gcc fma dir))
+                 (t (progn (print (cat "[SKIP] C11 GCC contraction check: no fused-instruction scan for " (s/trim mach))) ""))))))))))
+
+  ;; Keep ASan's independence probe separate from failures in the full oracle.
+  (def- run-asan ((clang str) (root str) (dir str) (expected (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let ((why (clang-asan-ok-p clang root dir)))
+      (if (equal why "")
+        (run-x64-sanitized clang root dir "asan" (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") expected)
+        (progn
+          (print (cat "[SKIP] Clang ASan+UBSan oracle build: clang lacks ASan runtime (" (sub why 0 (imin 120 (len why))) ")"))
+          ""))))
+
+  ;; Emit the release sources and keep all emission diagnostics.
+  (def- emit-kernels ((ps (list sc/Program)) (dir str)) -> str !fs
+    (if (null ps) ""
+      (let ((e (emit-to-dir (car ps) dir)))
+        (cat e (emit-kernels (cdr ps) dir)))))
+
+  ;; Compile the plain MXCSR wrapper and the Alien driver together; "" on pass, else the first serial diagnostic.
+  (def- build-wrapper-driver ((clang str) (root str) (dir str) (tag str)) -> str (!io !fs-ro !exec !actors !try)
+    (let* ((wobj (sh/path-join dir (cat "oracle_x64_fp_" tag ".o")))
+           (dobj (sh/path-join dir "oracle_x64_driver.o"))
+           (rs (pool-results (list (job "wrapper" (oh/x64-wrapper-argv clang root wobj nil) nil)
+                                   (job "driver" (oh/x64-driver-argv root dir dobj) nil)))))
+      (cond
+        ((null rs) (cat "compile adsp_oracle_x64.h (" tag ") failed: build pool failed"))
+        ((not (fx= (at (car rs) 1) 0)) (cat "compile adsp_oracle_x64.h (" tag ") failed: " (at (car rs) 3)))
+        ((not (fx= (at (nth 1 rs) 1) 0)) (cat "compile oracle_x64_driver.aln failed: " (at (nth 1 rs) 2) (at (nth 1 rs) 3)))
+        (t ""))))
+
+  ;; Preserve the audited objects for the release runs and build separate sanitizer fixtures.
+  (def run-oracles ((clang str) (root str) (dir str) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((pf (car ps)) (pu (nth 1 ps)) (po (nth 2 ps))
+           (expected (compute-expected pf pu po))
+           (emit-error (emit-kernels ps dir))
+           (vals (layout-values pf po)))
+      (write-file (sh/path-join dir "oracle_x64_offsets.aln") (oh/offsets-module vals 0 0))
+      (write-file (sh/path-join dir "a64_start_offs.bin") (oh/pack-offsets (sub-vals vals 4 20)))
+      (write-file (sh/path-join dir "oracle_x64_vt.o") (x64-vtable-object))
+      (first-error
+        (if (equal emit-error "") "" (cat "emit failed: " emit-error))
+        (run-audit-suite clang dir)
+        (check-all-headers clang root dir)
+        (build-wrapper-driver clang root dir "plain")
+        (let ((sw (run-x64-audited clang dir "swfma" "x64_sw" expected)))
+          (first-error
+            (car sw)
+            (if (s/contains (cdr sw) "FMA_PROBE 1")
+              (car (run-x64-audited clang dir "hwfma" "x64_hw" expected))
+              (progn (print "[SKIP] x86-64 hardware -mfma oracle: host lacks usable FMA") ""))
+            (run-x64-sanitized clang root dir "ubtrap" (list "-fsanitize=undefined" "-fsanitize-trap=all") expected)
+            (run-asan clang root dir expected)
+            (run-valgrind-check dir)
+            (run-a64-qemu clang root dir expected)
+            (x64-faults clang root dir vals))))))
+)
