@@ -308,6 +308,7 @@
 
   ;; The two readers without the rest. They reach the cursor and the record as words, where C has size_t and AmBpOp, so
   ;; these two spellings change. Clang reads them behind the C header, so it compares the return type and every parameter.
+  ;; Only on native targets: on Wasm32 that header hides both readers, so there is nothing to compare.
   (def- c-readers ((lines (list str))) -> (list str)
     (cond ((null lines) nil)
           ((s/contains (car lines) " am_ambp_next_op")

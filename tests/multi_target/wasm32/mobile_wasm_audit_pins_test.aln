@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/multi_target/wasm32/mobile_wasm_audit_pins_test.aln -- The stack audit of ext/touch/web/build_wasm.aln.
-;;;   It must accept, after the stack restore, nothing but pure result code with a return, a trap or the end behind it.
-;;;   It needs no pinned source hash, because it refuses every call cycle in the linked modules.
+;;;   It tries the audit on every function body of up to 4 instructions from a small set. Behind a stack restore, whatever
+;;;   the audit accepts must be pure result code and then a return, a trap or the end.
+;;;   It needs no pinned source hash, because the build refuses every call cycle in the linked modules.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/wasm32/mobile_wasm_audit_pins_test.aln
 
 (import str :as s)
@@ -41,12 +42,20 @@
   (cond ((null ts) ts)
         ((or (< (car ts) 1) (> (car ts) 6) (not (restored (cdr ts)))) (cons (car ts) (plain (cdr ts))))
         (t (cons (if (< (car ts) 3) 2 3) (plain (cdr ts))))))
+;; Whether nothing but result code and then a return, a trap or the end follows each restore, by the tokens alone. Behind the
+;; return or trap only more traps may come until a block ends or its else begins. A body's tokens are in order here.
+(def- dead? ((ts (list i64))) -> bool
+  (or (null ts) (= (car ts) 7) (= (car ts) 8) (and (= (car ts) 1) (dead? (cdr ts)))))
+(def- result? ((ts (list i64))) -> bool
+  (cond ((null ts) t) ((= (car ts) 0) nil) ((< (car ts) 3) (dead? (cdr ts))) (t (and (< (car ts) 7) (result? (cdr ts))))))
+(def- clean? ((ts (list i64))) -> bool
+  (or (null ts) (and (or (not (= (car ts) 0)) (result? (cdr ts))) (clean? (cdr ts)))))
 ;; Try every body of n more tokens. Count bodies, those both accept, those only the new audit accepts, and failures.
 (def- go ((n i64) (ts (list i64)) (toks (vec str)) (k i64) (c (tuple i64 i64 i64 i64))) -> (tuple i64 i64 i64 i64) !try
   (cond
     ((= n 0)
      (let* ((b (cat (body ts toks nil) \"0b\")) (new (accepts nil b)) (old (accepts t b)) (alt (plain ts))
-            (ok (if new (or old (and (not (equal alt ts)) (accepts t (cat (body alt toks nil) \"0b\")))) (not old))))
+            (ok (if new (and (clean? (reverse ts)) (or old (and (not (equal alt ts)) (accepts t (cat (body alt toks nil) \"0b\"))))) (not old))))
        (tuple (+ (at c 0) 1) (+ (at c 1) (if old 1 0)) (+ (at c 2) (if (and new (not old)) 1 0))
               (+ (at c 3) (if ok 0 1)))))
     ((= k (len toks)) c)
@@ -63,6 +72,7 @@
 ;; both follow the restore. Take them out of its list to get the strict audit, and run both on every function body of up to
 ;; 4 instructions from a set that covers each rule. Whatever only the real audit accepts must have one of the two behind a
 ;; restore, and must pass the strict audit once `return` takes the trap's place and a read of a local the conversion's.
+;; The two audits share their code, so a third check, clean?, judges every accepted body by its tokens alone.
 ;; Return the number of failures.
 (def- check-restore-clause ((src str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((audit (before src "\n;; CLI uses the script location"))

@@ -409,7 +409,7 @@
         (witness-bytes b q start names acc)))))
 
 ;; Linked guard witnesses for reviewed LLVM -Oz -flto code shapes, one digest per
-;; toolchain column: Clang 17.0.6, 18.1, 21.1, 23.1.3.
+;; toolchain column: Clang 17.0.6, 18.1.6, 21.1, 23.1.3.
 ;; bodies() requires ONE coherent column to match every witnessed function (no
 ;; mixed-version blends). Re-audit changed instructions before updating any
 ;; compiler/core witness. Across columns, locals, block nesting and byte reloads
@@ -734,30 +734,30 @@
     (command (append flags (list "-fno-lto" "-O1" "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
                                  "-include" hdr "-S" "-o" "/dev/null" "-x" "c" (cat core "/am_runtime.h"))))))
 
-;; Both engines use the bridge policy and the separate Wasm linear-memory leaf.
-(def- bridge-source ((web str) (tmp str) (stem str) (dev bool)) -> str (!fs !fs-ro)
+;; Both engines use the bridge policy and the separate Wasm linear-memory leaf. The mode is that of am_wasm_s_tier.
+(def- bridge-source ((web str) (tmp str) (stem str) (mode str)) -> str (!fs !fs-ro)
   (let* ((src (cat tmp "/" stem ".als")) (core (cat (sh/dirname web) "/core"))
-         (body (s/replace-all (read-file (cat web "/" stem ".als")) "@WASM_DEV@" (if dev "1" "0"))))
+         (body (s/replace-all (read-file (cat web "/" stem ".als")) "@WASM_MODE@" (cond ((equal mode "dev") "0") ((equal mode "release") "1") (t "2")))))
     (write-file src (wasm-abi-source (cat (read-file (cat core "/am_layouts.als")) "\n"
                                          (read-file (cat web "/am_wasm_layouts.als")) "\n" body)))
     src))
 
 ;; Compile each bridge leaf against the shared declarations before verifying its object.
-(def- bridge-leaf ((alien str) (web str) (tmp str) (stem str) (flags (list str)) (dev bool)) -> str (!exec !fs !fs-ro)
-  (let ((obj (cat tmp "/" stem ".o")) (src (bridge-source web tmp stem dev)))
+(def- bridge-leaf ((alien str) (web str) (tmp str) (stem str) (flags (list str)) (mode str)) -> str (!exec !fs !fs-ro)
+  (let ((obj (cat tmp "/" stem ".o")) (src (bridge-source web tmp stem mode)))
     (command (append (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
                            "--file" src "--out-obj" obj) flags))
     obj))
 
 ;; The bridge for one mode: shared policy and turns, optional VM features, and mode hooks.
 (def- bridge-leaves ((alien str) (web str) (tmp str) (mode str)) -> (list str) (!exec !fs !fs-ro)
-  (let ((ffi (list "--allow-static-mut" "--allow-extern-c" "--allow-fp-simd")) (dev (equal mode "dev")))
-    (append (list (bridge-leaf alien web tmp "am_wasm_exports_s" nil dev)
-                  (bridge-leaf alien web tmp "am_wasm_memory_s" (list "--allow-wasm-grow") dev)
-                  (bridge-leaf alien web tmp "am_wasm_bridge_s" ffi dev))
-            (append (if (equal mode "aot") nil (list (bridge-leaf alien web tmp "am_wasm_vm_s" ffi dev)))
+  (let ((ffi (list "--allow-static-mut" "--allow-extern-c" "--allow-fp-simd")))
+    (append (list (bridge-leaf alien web tmp "am_wasm_exports_s" nil mode)
+                  (bridge-leaf alien web tmp "am_wasm_memory_s" (list "--allow-wasm-grow") mode)
+                  (bridge-leaf alien web tmp "am_wasm_bridge_s" ffi mode))
+            (append (if (equal mode "aot") nil (list (bridge-leaf alien web tmp "am_wasm_vm_s" ffi mode)))
                     (list (bridge-leaf alien web tmp (cat "am_wasm_" mode "_s")
-                            (if (equal mode "aot") (cons "--allow-wasm-import" (cons "app.meta:i32->i64" ffi)) ffi) dev))))))
+                            (if (equal mode "aot") (cons "--allow-wasm-import" (cons "app.meta:i32->i64" ffi)) ffi) mode))))))
 
 ;; The bridge of the AOT core owns the exported am_rt_mk_effect, which narrows the kind. Write the value runtime with another
 ;; name for its own one, and return the directory of that copy.
