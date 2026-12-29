@@ -1,0 +1,207 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/fa_a64_driver.aln -- Pure-Alien freestanding AArch64 MTTCG host driver
+;;; for ffi_cptr_atomics_test (paired with cabi_host_build a64-rt-obj + fa_workers.als + fa_a64_yield.als).
+;;; Calls into the library go through the guard_* entries of asm_guards.aln, which check the callee-saved registers.
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+(extern-c sut-last-error "sut_last_error" () -> c-ptr)
+
+(extern-c c-sched-yield "sched_yield" () -> i32)
+(extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c fa-spawn-worker "fa_spawn_worker" ((kind i64) (th-out c-ptr) (arg c-ptr)) -> i64)
+
+(extern-c al-load-u32 "guard_al_load_u32" ((p c-ptr) (off i64)) -> i64)
+(extern-c al-store-u32 "guard_al_store_u32" ((p c-ptr) (off i64) (v i64)) -> i64)
+(extern-c al-cas-u32 "guard_al_cas_u32" ((p c-ptr) (off i64) (e i64) (d i64)) -> i64)
+(extern-c al-xadd-u32 "guard_al_xadd_u32" ((p c-ptr) (off i64) (d i64)) -> i64)
+(extern-c al-load-i64 "guard_al_load_i64" ((p c-ptr) (off i64)) -> i64)
+(extern-c al-store-i64 "guard_al_store_i64" ((p c-ptr) (off i64) (v i64)) -> i64)
+(extern-c al-cas-i64 "guard_al_cas_i64" ((p c-ptr) (off i64) (e i64) (d i64)) -> i64)
+(extern-c al-xadd-i64 "guard_al_xadd_i64" ((p c-ptr) (off i64) (d i64)) -> i64)
+(extern-c al-fence "guard_al_fence" () -> i64)
+(extern-c al-fc-xadd-u32 "guard_al_fc_xadd_u32" ((p c-ptr) (off i64) (d i64)) -> i64)
+(extern-c al-cas-max-u32 "guard_al_cas_max_u32" ((p c-ptr) (v i64)) -> i64)
+(extern-c al-spsc-push "guard_al_spsc_push" ((r c-ptr) (sample i32)) -> i32)
+(extern-c al-spsc-pop "guard_al_spsc_pop" ((r c-ptr) (out c-ptr)) -> i32)
+(extern-c al-mpsc-pop "guard_al_mpsc_pop" ((q c-ptr) (out c-ptr)) -> i32)
+
+;; Allocate a zeroed FFI buffer of size sz (64B-aligned via +64 over-allocation; returns (raw . aligned)).
+(def- zbuf64 ((sz i64)) -> (pair int int) !ffi
+  (let* ((tot (fx+ sz 64))
+         (raw (ffi-alloc-buf tot))
+         (_z (ffi-memset raw 0 tot))
+         (rem (mod raw 64))
+         (al (if (= rem 0) raw (+ raw (- 64 rem)))))
+    (cons raw al)))
+
+;; Free a zbuf64 pair of payload size sz.
+(def- free-zbuf64! ((pr (pair int int)) (sz i64)) -> i64 !ffi
+  (ffi-free-buf (car pr) (fx+ sz 64))
+  0)
+
+;; Write raw unsigned 32-bit word u at p + off.
+(def- put-u32-raw! ((p int) (off i64) (u i64)) -> i64 !ffi
+  (ffi-write-u16 p off (fxand u 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxand (fxshr u 16) 65535))
+  0)
+
+;; True when alien_last_error() is non-NULL and contains substring sub-str.
+(def- has-err? ((sub-str str)) -> bool !ffi
+  (let ((p (sut-last-error)))
+    (if (= p 0)
+      nil
+      (let ((s (ffi-read-cstr p 4096)))
+        (and (stringp s) (fx>= (string-find s sub-str 0) 0))))))
+
+;; Abort immediately with label when ok is false.
+(def- chk! ((ok bool) (label str)) -> bool (!io !ffi)
+  (if ok
+    t
+    (progn
+      (print (cat "A64_FAIL: " label))
+      (error (cat "fa_a64_driver failed: " label)))))
+
+;; Push 50 samples (i * 7) into SPSC ring.
+(def- a64-spsc-push-50! ((ring int) (i i64)) -> i64 (!io !ffi)
+  (if (fx> i 50)
+    0
+    (progn
+      (chk! (fx= (al-spsc-push ring (fx* i 7)) 1) "a64 spsc push")
+      (a64-spsc-push-50! ring (fx+ i 1)))))
+
+;; Pop 50 samples from SPSC ring verifying sample == i * 7.
+(def- a64-spsc-pop-50! ((ring int) (out int) (i i64)) -> i64 (!io !ffi)
+  (if (fx> i 50)
+    0
+    (progn
+      (chk! (and (fx= (al-spsc-pop ring out) 1) (fx= (ffi-read-i32 out 0) (fx* i 7))) "a64 spsc pop")
+      (a64-spsc-pop-50! ring out (fx+ i 1)))))
+
+;; Run AArch64 single-thread parity, SPSC round-trip, and NULL/misaligned/range/overflow traps.
+(def- a64-single-and-traps! ((imax int) (imin int)) -> bool (!io !ffi)
+  (let* ((bp (zbuf64 128))
+         (buf (cdr bp))
+         (rp (zbuf64 (fx+ 192 (fx* 64 4))))
+         (ring (cdr rp))
+         (op (zbuf64 64))
+         (out (cdr op))
+         (b62 (* (* 1073741824 1073741824) 4))
+         (ovf4 (- (* b62 4) 4))
+         (ovf8 (- (* b62 4) 8)))
+    (chk! (and (= (al-store-u32 buf 8 2147483653) 1) (= (al-load-u32 buf 8) 2147483653)) "a64 u32 store/load")
+    (chk! (= (al-cas-u32 buf 8 2147483653 4294967295) 2147483653) "a64 u32 cas")
+    (chk! (and (= (al-xadd-u32 buf 8 3) 4294967295) (= (al-load-u32 buf 8) 2)) "a64 u32 xadd +3")
+    (chk! (and (= (al-xadd-u32 buf 8 -3) 2) (= (al-load-u32 buf 8) 4294967295)) "a64 u32 xadd -3")
+    (chk! (and (= (al-fc-xadd-u32 buf 8 1) 4294967295) (= (al-load-u32 buf 8) 0)) "a64 fc_xadd_u32")
+    (chk! (and (= (al-cas-max-u32 (+ buf 8) 99) 99) (= (al-cas-max-u32 (+ buf 8) 50) 99)) "a64 cas_max_u32")
+    (chk! (and (= (al-store-i64 buf 32 imax) 1) (= (al-load-i64 buf 32) imax)) "a64 i64 store/load imax")
+    (chk! (and (= (al-cas-i64 buf 32 imax imin) imax) (= (al-load-i64 buf 32) imin)) "a64 i64 cas imax->imin")
+    (chk! (and (= (al-xadd-i64 buf 32 -1) imin) (= (al-load-i64 buf 32) imax)) "a64 i64 xadd -1")
+    (put-u32-raw! ring 128 63)
+    (a64-spsc-push-50! ring 1)
+    (a64-spsc-pop-50! ring out 1)
+    (chk! (fx= (al-spsc-pop ring out) 0) "a64 spsc empty")
+    (chk! (and (= (al-load-u32 0 0) -7777) (has-err? "null pointer")) "a64 null u32")
+    (chk! (and (= (al-load-i64 0 0) -9999) (has-err? "null pointer")) "a64 null i64")
+    (chk! (and (= (al-load-u32 (+ buf 1) 0) -7777) (has-err? "unaligned")) "a64 unaligned u32 +1")
+    (chk! (and (= (al-cas-u32 (+ buf 2) 0 0 1) -7777) (has-err? "unaligned")) "a64 unaligned cas_u32 +2")
+    (chk! (and (= (al-load-i64 (+ buf 1) 0) -9999) (has-err? "unaligned")) "a64 unaligned i64 +1")
+    (chk! (and (= (al-xadd-i64 (+ buf 9) 0 1) -9999) (has-err? "unaligned")) "a64 unaligned xadd_i64 +9")
+    (chk! (and (= (al-load-i64 (+ buf 4) 0) -9999) (has-err? "unaligned")) "a64 unaligned load_i64 +4")
+    (chk! (and (= (al-xadd-i64 (+ buf 4) 0 1) -9999) (has-err? "unaligned")) "a64 unaligned xadd_i64 +4")
+    (chk! (and (= (al-store-u32 buf 8 -1) -7777) (has-err? "out of range")) "a64 range -1")
+    (chk! (and (= (al-cas-u32 buf 8 0 4294967296) -7777) (has-err? "out of range")) "a64 range 2^32")
+    (chk! (and (= (al-load-u32 ovf4 0) -7777) (has-err? "overflow")) "a64 overflow u32")
+    (chk! (and (= (al-load-i64 ovf8 0) -9999) (has-err? "overflow")) "a64 overflow i64")
+    (chk! (and (= (al-load-u32 buf 8) 99) (= (sut-last-error) 0)) "a64 clear last_error")
+    (free-zbuf64! op 64)
+    (free-zbuf64! rp (fx+ 192 (fx* 64 4)))
+    (free-zbuf64! bp 128)
+    t))
+
+;; Initialize 512 MPSC sequence cells at mq + 192 + i * 8 = i.
+(def- a64-init-mpsc! ((mq int) (i i64)) -> i64 !ffi
+  (if (fx>= i 512)
+    0
+    (progn (put-u32-raw! mq (fx+ 192 (fx* i 8)) i) (a64-init-mpsc! mq (fx+ i 1)))))
+
+;; Spawn 4 AArch64 MTTCG contention workers.
+(def- a64-spawn-4! ((ths int) (args int) (c32 int) (c64 int) (cmax int) (cfc int) (mq int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 4)
+    0
+    (let ((ap (+ args (fx* i 48))))
+      (ffi-write-u64 ap 0 c32)
+      (ffi-write-u64 ap 8 c64)
+      (ffi-write-u64 ap 16 cmax)
+      (ffi-write-u64 ap 24 cfc)
+      (ffi-write-u64 ap 32 mq)
+      (ffi-write-u64 ap 40 (fx+ i 1))
+      (chk! (fx= (fa-spawn-worker 3 (+ ths (fx* i 8)) ap) 0) "a64 spawn_thr")
+      (a64-spawn-4! ths args c32 c64 cmax cfc mq (fx+ i 1)))))
+
+;; Consume 4,000 MPSC items across the 4 AArch64 MTTCG workers.
+(def- a64-mpsc-consume! ((mq int) (out int) (seen int) (total i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= total 4000) 0)
+    ((fx= (al-mpsc-pop mq out) 1)
+     (let* ((item (ffi-read-i32 out 0))
+            (tid (fxshr item 16))
+            (seq (fxand item 65535))
+            (_t (chk! (and (fx>= tid 0) (fx< tid 4)) "a64 mpsc tid"))
+            (exp (ffi-read-i32 seen (fx* tid 4))))
+       (chk! (fx= seq exp) "a64 mpsc seq")
+       (ffi-write-i32 seen (fx* tid 4) (fx+ exp 1))
+       (a64-mpsc-consume! mq out seen (fx+ total 1))))
+    (t (progn (c-sched-yield) (a64-mpsc-consume! mq out seen total)))))
+
+;; Join all 4 AArch64 workers and assert seen[i] == 1000.
+(def- a64-join-4! ((ths int) (seen int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 4)
+    0
+    (progn
+      (chk! (fx= (c-pthread-join (ffi-read-u64 ths (fx* i 8)) 0) 0) "a64 join_thr")
+      (chk! (fx= (ffi-read-i32 seen (fx* i 4)) 1000) "a64 seen == 1000")
+      (a64-join-4! ths seen (fx+ i 1)))))
+
+;; Entrypoint for freestanding AArch64 MTTCG suite.
+(def main () -> i64 (!io !ffi)
+  (let* ((b60 (* 1073741824 1073741824))
+         (imax (- (* b60 8) 1))
+         (imin (- 0 (* b60 8)))
+         (qsz (fx+ 192 (fx* 512 8))))
+    (chk! (and (fx= (sut-init) 0) (= (al-fence) 1)) "a64 init & fence")
+    (a64-single-and-traps! imax imin)
+    (let* ((cp (zbuf64 256))
+           (ctrs (cdr cp))
+           (c32 ctrs)
+           (c64 (+ ctrs 64))
+           (cmax (+ ctrs 128))
+           (cfc (+ ctrs 192))
+           (mp (zbuf64 qsz))
+           (mq (cdr mp))
+           (tp (zbuf64 64))
+           (ths (cdr tp))
+           (ap (zbuf64 256))
+           (args (cdr ap))
+           (sp (zbuf64 64))
+           (seen (cdr sp))
+           (op (zbuf64 64))
+           (out (cdr op)))
+      (al-store-i64 c64 0 (- imax 40000))
+      (put-u32-raw! mq 128 511)
+      (a64-init-mpsc! mq 0)
+      (a64-spawn-4! ths args c32 c64 cmax cfc mq 0)
+      (a64-mpsc-consume! mq out seen 0)
+      (a64-join-4! ths seen 0)
+      (chk! (and (= (al-load-u32 c32 0) 80000) (= (al-load-i64 c64 0) (+ imin 39999))) "a64 c32 & BigInt c64")
+      (chk! (and (= (al-load-u32 cmax 0) 402000) (= (al-load-u32 cfc 0) 4000)) "a64 cmax & cfc")
+      (free-zbuf64! op 64)
+      (free-zbuf64! sp 64)
+      (free-zbuf64! ap 256)
+      (free-zbuf64! tp 64)
+      (free-zbuf64! mp qsz)
+      (free-zbuf64! cp 256))
+    (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "a64 detach & shutdown")
+    (print "FFI_ATOMICS_A64_OK")
+    0))

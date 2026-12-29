@@ -1,0 +1,35 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/w5_ffi16_lib_driver.aln -- Pure-Alien --lib host driver for Group 1
+;;; of a64_ffi2_cli_test.aln (16-arg GPR/mixed, 12-FPR, and nested C->Alien->C->Alien re-entry).
+;;; Calls into the library go through the guard_* entries of asm_guards.aln, which check the callee-saved registers.
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+
+(extern-c al-sum16 "guard_al_sum16"
+  ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)
+   (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)) -> i64)
+(extern-c al-mix16 "guard_al_mix16"
+  ((a0 i64) (d0 f64) (a1 i32) (d1 f64) (a2 u32) (a3 i64) (f0 bool) (a4 i64)
+   (a5 i64) (a6 i64) (a7 i32) (f1 bool) (a8 i32) (d2 f64) (a9 u32) (a10 i64)) -> i64)
+(extern-c al-fsum12 "guard_al_fsum12"
+  ((d0 f64) (d1 f64) (d2 f64) (d3 f64) (d4 f64) (d5 f64)
+   (d6 f64) (d7 f64) (d8 f64) (d9 f64) (d10 f64) (d11 f64)) -> f64)
+(extern-c al-call-c "guard_al_call_c" ((k i64)) -> i64)
+
+;; Initialize the --lib SUT, invoke all four 16/12-arg exports, and detach + shut down cleanly.
+(def main () -> i64 (!io !ffi)
+  (if (not (fx= (sut-init) 0))
+    (progn (print "init fail") 3)
+    (let* ((r1 (al-sum16 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
+           (r2 (al-mix16 1 2.0 -3 4.0 5 6 t 8 9 10 -11 t 13 14.0 15 16))
+           (r3 (f64->int (* (al-fsum12 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.5) 10.0)))
+           (r4 (al-call-c 1)))
+      (print r1)
+      (print r2)
+      (print r3)
+      (print r4)
+      (cond
+        ((not (fx= (sut-detach) 0)) 4)
+        ((not (fx= (sut-shutdown) 0)) 5)
+        (t 0)))))

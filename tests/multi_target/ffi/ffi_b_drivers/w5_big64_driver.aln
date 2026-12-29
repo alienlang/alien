@@ -1,0 +1,19 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/w5_big64_driver.aln -- Pure-Alien host driver for Group 13 of
+;;; a64_ffi2_cli_test.aln (drives big64_run_all + lifecycle init/detach/shutdown on both x86-64 and AArch64).
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+(extern-c big64-run-all "big64_run_all" () -> i64)
+
+;; Initialize SUT, run all 42 64-bit boundary checks via w5_big64_peers.als, print result, and detach + shut down.
+(def main () -> i64 (!io !ffi)
+  (if (not (fx= (sut-init) 0))
+    (progn (print "init fail") 3)
+    (let ((f (big64-run-all)))
+      (print (cat (if (fx= f 0) "BIGFFI OK " "BIGFFI FAIL ") (str f)))
+      (cond
+        ((not (fx= (sut-detach) 0)) 4)
+        ((not (fx= (sut-shutdown) 0)) 5)
+        ((fx= f 0) 0)
+        (t 1)))))

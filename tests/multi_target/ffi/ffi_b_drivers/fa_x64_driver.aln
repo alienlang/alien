@@ -1,0 +1,299 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/fa_x64_driver.aln -- Pure-Alien x86-64 pthread host driver for
+;;; ffi_cptr_atomics_test (100% parity with original C11 harness across single-thread, traps, 4T stress, SPSC, MPSC).
+;;; Calls into the library go through the guard_* entries of asm_guards.aln, which check the callee-saved registers.
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+(extern-c sut-last-error "sut_last_error" () -> c-ptr)
+
+(extern-c c-aligned-alloc "aligned_alloc" ((align u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-sched-yield "sched_yield" () -> i32)
+(extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c fa-spawn-worker "fa_spawn_worker" ((kind i64) (th-out c-ptr) (arg c-ptr)) -> i64)
+
+(extern-c al-load-u32 "guard_al_load_u32" ((p c-ptr) (off i64)) -> i64)
+(extern-c al-store-u32 "guard_al_store_u32" ((p c-ptr) (off i64) (v i64)) -> i64)
+(extern-c al-cas-u32 "guard_al_cas_u32" ((p c-ptr) (off i64) (e i64) (d i64)) -> i64)
+(extern-c al-xadd-u32 "guard_al_xadd_u32" ((p c-ptr) (off i64) (d i64)) -> i64)
+(extern-c al-load-i64 "guard_al_load_i64" ((p c-ptr) (off i64)) -> i64)
+(extern-c al-store-i64 "guard_al_store_i64" ((p c-ptr) (off i64) (v i64)) -> i64)
+(extern-c al-cas-i64 "guard_al_cas_i64" ((p c-ptr) (off i64) (e i64) (d i64)) -> i64)
+(extern-c al-xadd-i64 "guard_al_xadd_i64" ((p c-ptr) (off i64) (d i64)) -> i64)
+(extern-c al-fence "guard_al_fence" () -> i64)
+(extern-c al-fc-xadd-u32 "guard_al_fc_xadd_u32" ((p c-ptr) (off i64) (d i64)) -> i64)
+(extern-c al-spsc-push "guard_al_spsc_push" ((r c-ptr) (sample i32)) -> i32)
+(extern-c al-spsc-pop "guard_al_spsc_pop" ((r c-ptr) (out c-ptr)) -> i32)
+(extern-c al-mpsc-push "guard_al_mpsc_push" ((q c-ptr) (val i32)) -> i32)
+(extern-c al-mpsc-pop "guard_al_mpsc_pop" ((q c-ptr) (out c-ptr)) -> i32)
+
+;; Allocate a 64-byte-aligned zeroed heap buffer of size sz (rounded up to multiple of 64 for aligned_alloc).
+(def- zalloc64 ((sz i64)) -> int (!io !ffi)
+  (let* ((asz (fxand (fx+ sz 63) -64))
+         (p (c-aligned-alloc 64 asz)))
+    (if (= p 0) (error "aligned_alloc returned NULL") (progn (c-memset p 0 asz) p))))
+
+;; True when alien_last_error() is non-NULL and contains substring sub-str.
+(def- has-err? ((sub-str str)) -> bool !ffi
+  (let ((p (sut-last-error)))
+    (if (= p 0)
+      nil
+      (let ((s (ffi-read-cstr p 4096)))
+        (and (stringp s) (fx>= (string-find s sub-str 0) 0))))))
+
+;; Abort immediately with label when ok is false.
+(def- chk! ((ok bool) (label str)) -> bool (!io !ffi)
+  (if ok
+    t
+    (let* ((ep (sut-last-error))
+           (er (if (= ep 0) nil (ffi-read-cstr ep 4096)))
+           (es (if (stringp er) er "NULL")))
+      (print-err (cat "FAIL: " label " (err=" es ")"))
+      (error (cat "fa_x64_driver failed: " label)))))
+
+;; Write raw unsigned 32-bit word u (0..0xFFFFFFFF) at p + off using two u16 writes.
+(def- put-u32-raw! ((p int) (off i64) (u i64)) -> i64 !ffi
+  (ffi-write-u16 p off (fxand u 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxand (fxshr u 16) 65535))
+  0)
+
+;; Convert unsigned 64-bit pointer address u into signed 64-bit -(int64_t)(uintptr_t)u.
+(def- neg-ptr-off ((u int)) -> int
+  (let ((b63 (* (* 1073741824 1073741824) 8)))
+    (if (< u b63) (- 0 u) (- (* b63 2) u))))
+
+;; Initialize MPSC rollover cells i = 0..3 with sequence numbers 0xFFFFFFFE + i.
+(def- init-rollover-cells! ((rq int) (i i64)) -> i64 !ffi
+  (if (fx>= i 4)
+    0
+    (let* ((p (fxand (fx+ 4294967294 i) 4294967295))
+           (slot (fxand p 3)))
+      (put-u32-raw! rq (fx+ 192 (fx* slot 8)) p)
+      (init-rollover-cells! rq (fx+ i 1)))))
+
+;; Verify 4-cell MPSC u32 counter rollover around 0xFFFFFFFE -> 0x00000001.
+(def- check-mpsc-rollover! () -> bool (!io !ffi)
+  (let ((rq (zalloc64 256))
+        (ov (zalloc64 64)))
+    (put-u32-raw! rq 0 4294967294)
+    (put-u32-raw! rq 64 4294967294)
+    (put-u32-raw! rq 128 3)
+    (init-rollover-cells! rq 0)
+    (chk! (fx= (al-mpsc-push rq 11) 1) "rollover push 1")
+    (chk! (fx= (al-mpsc-push rq 22) 1) "rollover push 2")
+    (chk! (fx= (al-mpsc-push rq 33) 1) "rollover push 3")
+    (chk! (fx= (al-mpsc-push rq 44) 1) "rollover push 4")
+    (chk! (fx= (al-mpsc-push rq 999) 0) "rollover full returns 0")
+    (chk! (and (fx= (al-mpsc-pop rq ov) 1) (fx= (ffi-read-i32 ov 0) 11)) "rollover pop 1")
+    (chk! (and (fx= (al-mpsc-pop rq ov) 1) (fx= (ffi-read-i32 ov 0) 22)) "rollover pop 2")
+    (chk! (and (fx= (al-mpsc-pop rq ov) 1) (fx= (ffi-read-i32 ov 0) 33)) "rollover pop 3")
+    (chk! (and (fx= (al-mpsc-pop rq ov) 1) (fx= (ffi-read-i32 ov 0) 44)) "rollover pop 4")
+    (chk! (fx= (al-mpsc-pop rq ov) 0) "rollover empty returns 0")
+    (c-free ov)
+    (c-free rq)
+    t))
+
+;; Verify NULL, misaligned, out-of-range, BigInt-address, and wraparound traps on buf.
+(def- check-traps! ((buf int)) -> bool (!io !ffi)
+  (let* ((b62 (* (* 1073741824 1073741824) 4))
+         (hi-unaligned (+ (* b62 2) 1))
+         (wrap-addr (- (* b62 4) 8)))
+    (chk! (and (= (al-load-u32 0 0) -7777) (has-err? "null pointer")) "null load_u32")
+    (chk! (and (= (al-store-u32 0 0 1) -7777) (has-err? "null pointer")) "null store_u32")
+    (chk! (and (= (al-cas-u32 0 0 0 1) -7777) (has-err? "null pointer")) "null cas_u32")
+    (chk! (and (= (al-xadd-u32 0 0 1) -7777) (has-err? "null pointer")) "null xadd_u32")
+    (chk! (and (= (al-load-i64 0 0) -9999) (has-err? "null pointer")) "null load_i64")
+    (chk! (and (= (al-store-i64 0 0 1) -9999) (has-err? "null pointer")) "null store_i64")
+    (chk! (and (= (al-cas-i64 0 0 0 1) -9999) (has-err? "null pointer")) "null cas_i64")
+    (chk! (and (= (al-xadd-i64 0 0 1) -9999) (has-err? "null pointer")) "null xadd_i64")
+    (chk! (and (= (al-load-u32 (+ buf 1) 0) -7777) (has-err? "unaligned")) "unaligned load_u32 +1")
+    (chk! (and (= (al-load-u32 (+ buf 2) 0) -7777) (has-err? "unaligned")) "unaligned load_u32 +2")
+    (chk! (and (= (al-load-u32 buf 3) -7777) (has-err? "unaligned")) "unaligned load_u32 off 3")
+    (chk! (and (= (al-store-u32 (+ buf 1) 0 7) -7777) (has-err? "unaligned")) "unaligned store_u32 +1")
+    (chk! (and (= (al-cas-u32 (+ buf 2) 0 0 1) -7777) (has-err? "unaligned")) "unaligned cas_u32 +2")
+    (chk! (and (= (al-xadd-u32 (+ buf 3) 0 1) -7777) (has-err? "unaligned")) "unaligned xadd_u32 +3")
+    (chk! (and (= (al-load-i64 (+ buf 1) 0) -9999) (has-err? "unaligned")) "unaligned load_i64 +1")
+    (chk! (and (= (al-store-i64 (+ buf 1) 0 1) -9999) (has-err? "unaligned")) "unaligned store_i64 +1")
+    (chk! (and (= (al-cas-i64 (+ buf 9) 0 0 1) -9999) (has-err? "unaligned")) "unaligned cas_i64 +9")
+    (chk! (and (= (al-xadd-i64 (+ buf 9) 0 1) -9999) (has-err? "unaligned")) "unaligned xadd_i64 +9")
+    (chk! (and (= (al-load-i64 (+ buf 4) 0) -9999) (has-err? "unaligned")) "unaligned load_i64 +4")
+    (chk! (and (= (al-store-i64 buf 4 1) -9999) (has-err? "unaligned")) "unaligned store_i64 off 4")
+    (chk! (and (= (al-cas-i64 (+ buf 2) 0 0 1) -9999) (has-err? "unaligned")) "unaligned cas_i64 +2")
+    (chk! (and (= (al-xadd-i64 (+ buf 4) 0 1) -9999) (has-err? "unaligned")) "unaligned xadd_i64 +4")
+    (check-mpsc-rollover!)
+    (chk! (and (= (al-store-u32 buf 8 -1) -7777) (has-err? "out of range")) "range store_u32 -1")
+    (chk! (and (= (al-store-u32 buf 8 4294967296) -7777) (has-err? "out of range")) "range store_u32 2^32")
+    (chk! (and (= (al-cas-u32 buf 8 -1 0) -7777) (has-err? "out of range")) "range cas_u32 exp -1")
+    (chk! (and (= (al-cas-u32 buf 8 1 4294967296) -7777) (has-err? "out of range")) "range cas_u32 des 2^32")
+    (chk! (and (= (al-load-u32 buf 8) 1) (= (sut-last-error) 0)) "valid call clears last_error")
+    (chk! (and (= (al-load-u32 buf (neg-ptr-off buf)) -7777) (has-err? "null pointer")) "buf + (-buf) null trap")
+    (chk! (and (= (al-load-u32 hi-unaligned 0) -7777) (has-err? "unaligned")) "0x8000000000000001 unaligned")
+    (chk! (and (= (al-load-i64 wrap-addr 0) -9999) (has-err? "overflow")) "0xFFFFFFFFFFFFFFF8 overflow")
+    (chk! (and (= (al-xadd-u32 buf 8 (+ b62 3)) 1) (= (al-load-u32 buf 8) 4)) "BigInt delta xadd_u32")
+    (chk! (and (= (al-load-u32 buf 8) 4) (= (sut-last-error) 0)) "final load_u32 == 4 & err NULL")))
+
+;; Single-thread basic u32/i64/BigInt/closure checks + traps on a 128-byte aligned buffer.
+(def- test-basic-and-traps! () -> bool (!io !ffi)
+  (let* ((buf (zalloc64 128))
+         (b60 (* 1073741824 1073741824))
+         (imax (- (* b60 8) 1))
+         (imin (- 0 (* b60 8))))
+    (chk! (and (= (al-fence) 1) (= (sut-last-error) 0)) "al_fence() == 1")
+    (chk! (= (al-store-u32 buf 8 2147483649) 1) "store_u32 0x80000001")
+    (chk! (= (al-load-u32 buf 8) 2147483649) "load_u32 0x80000001")
+    (chk! (= (al-cas-u32 buf 8 2147483648 4294967295) 2147483649) "cas_u32 miss")
+    (chk! (= (al-cas-u32 buf 8 2147483649 4294967294) 2147483649) "cas_u32 hit -> 0xFFFFFFFE")
+    (chk! (= (al-load-u32 buf 8) 4294967294) "load_u32 0xFFFFFFFE")
+    (chk! (= (al-xadd-u32 buf 8 5) 4294967294) "xadd_u32 +5 prev")
+    (chk! (= (al-load-u32 buf 8) 3) "xadd_u32 +5 wrap -> 3")
+    (chk! (= (al-xadd-u32 buf 8 -4) 3) "xadd_u32 -4 prev")
+    (chk! (= (al-load-u32 buf 8) 4294967295) "xadd_u32 -4 wrap -> 0xFFFFFFFF")
+    (chk! (= (al-fc-xadd-u32 buf 8 2) 4294967295) "fc_xadd_u32 +2 prev")
+    (chk! (= (al-load-u32 buf 8) 1) "fc_xadd_u32 +2 -> 1")
+    (chk! (= (al-load-u32 (+ buf 16) -8) 1) "negative offset load_u32")
+    (chk! (= (al-store-i64 buf 32 imax) 1) "store_i64 INT64_MAX")
+    (chk! (= (al-load-i64 buf 32) imax) "load_i64 INT64_MAX")
+    (chk! (= (al-cas-i64 buf 32 0 123) imax) "cas_i64 miss")
+    (chk! (= (al-cas-i64 buf 32 imax imin) imax) "cas_i64 INT64_MAX -> INT64_MIN")
+    (chk! (= (al-load-i64 buf 32) imin) "load_i64 INT64_MIN")
+    (chk! (= (al-xadd-i64 buf 32 -1) imin) "xadd_i64 -1 from INT64_MIN")
+    (chk! (= (al-load-i64 buf 32) imax) "xadd_i64 -1 wrap -> INT64_MAX")
+    (chk! (= (al-xadd-i64 buf 32 1) imax) "xadd_i64 +1 from INT64_MAX")
+    (chk! (= (al-load-i64 buf 32) imin) "xadd_i64 +1 wrap -> INT64_MIN")
+    (chk! (and (= (al-store-i64 (+ buf 40) -8 42) 1) (= (al-load-i64 buf 32) 42)) "neg-off store/load_i64")
+    (check-traps! buf)
+    (c-free buf)
+    t))
+
+;; Spawn 4 StressArg workers, join them, and verify c32 == 200000, c64 == 200000, cmax == 405000.
+(def- spawn-stress-loop! ((ths int) (args int) (c32 int) (c64 int) (cmax int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 4)
+    0
+    (let ((ap (+ args (fx* i 32))))
+      (ffi-write-u64 ap 0 c32)
+      (ffi-write-u64 ap 8 c64)
+      (ffi-write-u64 ap 16 cmax)
+      (ffi-write-u64 ap 24 (fx+ i 1))
+      (chk! (fx= (fa-spawn-worker 0 (+ ths (fx* i 8)) ap) 0) "pthread_create stress_worker")
+      (spawn-stress-loop! ths args c32 c64 cmax (fx+ i 1)))))
+
+;; Join n pthreads stored at ths[0..n).
+(def- join-n! ((ths int) (i i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx>= i n)
+    0
+    (progn
+      (chk! (fx= (c-pthread-join (ffi-read-u64 ths (fx* i 8)) 0) 0) "pthread_join")
+      (join-n! ths (fx+ i 1) n))))
+
+;; Run 4-thread concurrent xadd-u32, xadd-i64, and CAS-max stress.
+(def- test-4t-stress! () -> bool (!io !ffi)
+  (let* ((ctrs (zalloc64 192))
+         (c32 ctrs)
+         (c64 (+ ctrs 64))
+         (cmax (+ ctrs 128))
+         (ths (zalloc64 64))
+         (args (zalloc64 128)))
+    (spawn-stress-loop! ths args c32 c64 cmax 0)
+    (join-n! ths 0 4)
+    (chk! (and (= (al-load-u32 c32 0) 200000) (= (al-load-i64 c64 0) 200000) (= (al-load-u32 cmax 0) 405000))
+      "4-thread xadd/CAS-max totals")
+    (c-free args)
+    (c-free ths)
+    (c-free ctrs)
+    t))
+
+;; Pop 100,000 SPSC samples in order 1..100000.
+(def- spsc-consume-loop! ((ring int) (out int) (i i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx> i 100000) 0)
+    ((fx= (al-spsc-pop ring out) 0)
+     (progn (c-sched-yield) (spsc-consume-loop! ring out i)))
+    (t
+     (progn
+       (chk! (fx= (ffi-read-i32 out 0) i) "SPSC sample order")
+       (spsc-consume-loop! ring out (fx+ i 1))))))
+
+;; Run live 2-thread lock-free SPSC audio ring buffer (100,000 samples).
+(def- test-spsc! () -> bool (!io !ffi)
+  (let* ((rsz (fx+ 192 (fx* 1024 4)))
+         (ring (zalloc64 rsz))
+         (th (zalloc64 64))
+         (out (zalloc64 64)))
+    (put-u32-raw! ring 128 1023)
+    (chk! (fx= (fa-spawn-worker 1 th ring) 0) "pthread_create spsc_producer")
+    (spsc-consume-loop! ring out 1)
+    (join-n! th 0 1)
+    (c-free out)
+    (c-free th)
+    (c-free ring)
+    t))
+
+;; Initialize 1,024 MPSC sequence cells at mq + 192 + i * 8 = i.
+(def- init-mpsc-cells! ((mq int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (put-u32-raw! mq (fx+ 192 (fx* i 8)) i)
+      (init-mpsc-cells! mq (fx+ i 1) n))))
+
+;; Spawn 4 MPSC producer pthreads.
+(def- spawn-mpsc-loop! ((ths int) (args int) (mq int) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i 4)
+    0
+    (let ((ap (+ args (fx* i 16))))
+      (ffi-write-u64 ap 0 mq)
+      (ffi-write-u64 ap 8 i)
+      (chk! (fx= (fa-spawn-worker 2 (+ ths (fx* i 8)) ap) 0) "pthread_create mpsc_producer")
+      (spawn-mpsc-loop! ths args mq (fx+ i 1)))))
+
+;; Pop 40,000 MPSC items verifying per-producer FIFO sequence numbers in seen[0..3].
+(def- mpsc-consume-loop! ((mq int) (out int) (seen int) (total i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= total 40000) 0)
+    ((fx= (al-mpsc-pop mq out) 1)
+     (let* ((item (ffi-read-i32 out 0))
+            (tid (fxshr item 16))
+            (seq (fxand item 65535))
+            (ok-tid (and (fx>= tid 0) (fx< tid 4)))
+            (_ct (chk! ok-tid "MPSC tid in 0..3"))
+            (exp (ffi-read-i32 seen (fx* tid 4))))
+       (chk! (fx= seq exp) "MPSC per-tid FIFO seq")
+       (ffi-write-i32 seen (fx* tid 4) (fx+ exp 1))
+       (mpsc-consume-loop! mq out seen (fx+ total 1))))
+    (t (progn (c-sched-yield) (mpsc-consume-loop! mq out seen total)))))
+
+;; Run live 5-thread lock-free MPSC queue (4 producers x 10,000 items = 40,000).
+(def- test-mpsc! () -> bool (!io !ffi)
+  (let* ((qsz (fx+ 192 (fx* 1024 8)))
+         (mq (zalloc64 qsz))
+         (ths (zalloc64 64))
+         (args (zalloc64 64))
+         (seen (zalloc64 64))
+         (out (zalloc64 64)))
+    (put-u32-raw! mq 128 1023)
+    (init-mpsc-cells! mq 0 1024)
+    (spawn-mpsc-loop! ths args mq 0)
+    (mpsc-consume-loop! mq out seen 0)
+    (join-n! ths 0 4)
+    (chk! (and (fx= (ffi-read-i32 seen 0) 10000) (fx= (ffi-read-i32 seen 4) 10000)
+               (fx= (ffi-read-i32 seen 8) 10000) (fx= (ffi-read-i32 seen 12) 10000))
+      "MPSC all 4 producers delivered 10,000")
+    (c-free out)
+    (c-free seen)
+    (c-free args)
+    (c-free ths)
+    (c-free mq)
+    t))
+
+;; Main entry point: run init, single-thread + trap checks, 4T stress, SPSC, MPSC, detach & shutdown.
+(def main () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "alien_lib_init() == 0")
+  (test-basic-and-traps!)
+  (test-4t-stress!)
+  (test-spsc!)
+  (test-mpsc!)
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "alien_lib_thread_detach & shutdown == 0")
+  (print "FFI_ATOMICS_X64_OK")
+  0)

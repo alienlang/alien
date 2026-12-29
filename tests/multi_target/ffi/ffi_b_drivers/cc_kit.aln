@@ -1,0 +1,141 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/cc_kit.aln -- Shared compiler discovery, Clang --version probing,
+;;; ELF64 undefined-leafsig scanner, and lifecycle symbol alias helpers for multi_target/ffi Batch FFI-B.
+
+(module ffi.ffi_b_drivers.cc_kit
+  (import ml.cabi_harness :as ch)
+  (import mt_test_helpers :only (cstr rd-u16 rd-u32 rd-u64))
+  (import sh :as sh)
+  (import str :as s)
+  (export
+    resolve-host-cc
+    resolve-opt-tool-argv
+    cc-is-clang?
+    resolve-clang-argv
+    defsym-sut-wl
+    defsym-sut-lld
+    elf-undef-leafsigs
+    leafsig-wl-flags
+    leafsig-lld-flags)
+
+  ;; Lowercase ASCII bytes 'A'..'Z' in s.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (char-code-at s i)))
+        (ascii-lower-loop s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
+
+  ;; Return an ASCII-lowercased copy of s.
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Tokenize and resolve an explicit compiler/tool env override, failing closed on bad quoting or missing binary.
+  (def resolve-opt-tool-argv ((key str) (raw str)) -> (list str) (!fs-ro !exec !try)
+    (match (ch/split-shell-words raw)
+      ((ch/WordsErr msg) (error (cat "invalid " key ": " msg)))
+      ((ch/WordsOk ws)
+       (if (or (null ws) (fx= (len (car ws)) 0))
+         (error (cat "invalid " key ": empty command"))
+         (let ((exe (ch/resolve-exe-path (car ws))))
+           (if (null exe)
+             (error (cat key " executable not found: " (car ws)))
+             (cons exe (cdr ws))))))))
+
+  ;; Resolve host C compiler argv: honors CC first (failing loudly if invalid/missing), then optional alt-key
+  ;; (e.g. "GCC"), then default candidates ("cc" "gcc" "clang"), returning nil only when no default compiler exists.
+  (def resolve-host-cc ((alt-key str)) -> (list str) (!fs-ro !exec !try)
+    (let ((cc-env (sh/getenv "CC"))
+          (alt-env (if (equal alt-key "") nil (sh/getenv alt-key))))
+      (cond
+        ((stringp cc-env) (ch/cc-command))
+        ((stringp alt-env) (resolve-opt-tool-argv alt-key alt-env))
+        (t (ch/cc-command)))))
+
+  ;; Detect whether compiler argv is Clang strictly via `--version` output (never by path substring).
+  (def cc-is-clang? ((cc-argv (list str))) -> bool !exec
+    (if (null cc-argv)
+      nil
+      (let* ((r (sh/exec-cmd (append cc-argv (list "--version")) ""))
+             (out (ascii-lower (cat (at r 1) " " (at r 2)))))
+        (and (fx= (at r 0) 0) (s/contains out "clang")))))
+
+  ;; Resolve a Clang compiler argv: honors CLANG env (failing closed if invalid), else reuses cc-argv when `--version`
+  ;; proves it is Clang, else probes `clang` on PATH and `/opt/llvm/bin/clang` (verified via `--version`).
+  (def resolve-clang-argv ((cc-argv (list str))) -> (list str) (!fs-ro !exec !try)
+    (let ((cl-env (sh/getenv "CLANG")))
+      (cond
+        ((stringp cl-env) (resolve-opt-tool-argv "CLANG" cl-env))
+        ((and (not (null cc-argv)) (cc-is-clang? cc-argv)) cc-argv)
+        (t
+         (let* ((p0 (ch/resolve-exe-path "clang"))
+                (p (if (not (null p0)) p0 (ch/resolve-exe-path "/opt/llvm/bin/clang"))))
+           (if (and (not (null p)) (cc-is-clang? (list p)))
+             (list p)
+             nil))))))
+
+  ;; Linker `-Wl,--defsym` flags mapping `sut_*` host imports onto `<prefix>alien_*` lifecycle symbols.
+  (def defsym-sut-wl ((prefix str)) -> (list str)
+    (list (cat "-Wl,--defsym=sut_lib_init=" prefix "alien_lib_init")
+          (cat "-Wl,--defsym=sut_lib_thread_detach=" prefix "alien_lib_thread_detach")
+          (cat "-Wl,--defsym=sut_lib_shutdown=" prefix "alien_lib_shutdown")
+          (cat "-Wl,--defsym=sut_last_error=" prefix "alien_last_error")))
+
+  ;; Direct `ld.lld` `--defsym` flags mapping `sut_*` host imports onto `<prefix>alien_*` lifecycle symbols.
+  (def defsym-sut-lld ((prefix str)) -> (list str)
+    (list (cat "--defsym=sut_lib_init=" prefix "alien_lib_init")
+          (cat "--defsym=sut_lib_thread_detach=" prefix "alien_lib_thread_detach")
+          (cat "--defsym=sut_lib_shutdown=" prefix "alien_lib_shutdown")
+          (cat "--defsym=sut_last_error=" prefix "alien_last_error")))
+
+  ;; Locate ELF64 section `(off size entsz link)` by section type `want-type`, or nil.
+  (def- elf-find-symtab ((b str) (shoff i64) (shentsz i64) (shnum i64) (i i64)) -> (? (vec i64))
+    (if (fx>= i shnum)
+      nil
+      (let* ((p (fx+ shoff (fx* i shentsz)))
+             (ty (rd-u32 b (fx+ p 4))))
+        (if (fx= ty 2)
+          (vec (rd-u64 b (fx+ p 24)) (rd-u64 b (fx+ p 32)) (rd-u64 b (fx+ p 56)) (rd-u32 b (fx+ p 40)))
+          (elf-find-symtab b shoff shentsz shnum (fx+ i 1))))))
+
+  ;; Collect undefined (`st_shndx == 0`) symbol names starting with `xa_leafsig_` from an ELF64 symtab.
+  (def- scan-undef-leafsigs ((b str) (off i64) (end i64) (entsz i64) (stro i64) (stre i64) (acc (list str))) -> (list str)
+    (if (fx> (fx+ off entsz) end)
+      (reverse acc)
+      (let ((no (rd-u32 b off))
+            (shndx (rd-u16 b (fx+ off 6))))
+        (if (and (fx= shndx 0) (fx> no 0) (fx< (fx+ stro no) stre))
+          (let ((nm (cstr b (fx+ stro no) stre)))
+            (scan-undef-leafsigs b (fx+ off entsz) end entsz stro stre
+              (if (and (s/starts-with nm "xa_leafsig_") (not (member nm acc)))
+                (cons nm acc)
+                acc)))
+          (scan-undef-leafsigs b (fx+ off entsz) end entsz stro stre acc)))))
+
+  ;; Return all undefined `xa_leafsig_*` companion symbols in ELF64 relocatable object `obj-path`.
+  (def elf-undef-leafsigs ((obj-path str)) -> (list str) !fs-ro
+    (let ((b (read-file obj-path)))
+      (if (or (fx< (len b) 64) (not (and (fx= (byte b 0) 127) (equal (sub b 1 4) "ELF"))))
+        nil
+        (let* ((shoff (rd-u64 b 40))
+               (shentsz (rd-u16 b 58))
+               (shnum (rd-u16 b 60))
+               (st (elf-find-symtab b shoff shentsz shnum 0)))
+          (if (null st)
+            nil
+            (let* ((lk (fx+ shoff (fx* (at st 3) shentsz)))
+                   (stro (rd-u64 b (fx+ lk 24)))
+                   (strz (rd-u64 b (fx+ lk 32)))
+                   (entsz (if (fx> (at st 2) 0) (at st 2) 24)))
+              (scan-undef-leafsigs b (at st 0) (fx+ (at st 0) (at st 1)) entsz stro (fx+ stro strz) nil)))))))
+
+  ;; Wrap each string in xs with prefix and suffix.
+  (def- wrap-each ((xs (list str)) (pfx str) (sfx str)) -> (list str)
+    (if (null xs) nil (cons (cat pfx (car xs) sfx) (wrap-each (cdr xs) pfx sfx))))
+
+  ;; Convert undefined `xa_leafsig_*` names into `-Wl,--defsym=<sym>=0` compiler driver flags.
+  (def leafsig-wl-flags ((obj-path str)) -> (list str) !fs-ro
+    (wrap-each (elf-undef-leafsigs obj-path) "-Wl,--defsym=" "=0"))
+
+  ;; Convert undefined `xa_leafsig_*` names into `--defsym=<sym>=0` direct `ld.lld` flags.
+  (def leafsig-lld-flags ((obj-path str)) -> (list str) !fs-ro
+    (wrap-each (elf-undef-leafsigs obj-path) "--defsym=" "=0")))

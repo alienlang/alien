@@ -1,24 +1,26 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/ffi/externc_sandbox_hostclo_r16_test.aln -- Tier-1 sandbox gates on extern-c and ffi-callback (r16)
-;;; Neon e324a724 (HIGH): a host closure handed to xa-jit-sandbox runs AOT host code with TC sandbox == 2, where no static
-;;; capability check applies, so in a C-linked --out-obj / --lib binary its extern-c calls ran getpid, malloc/free,
-;;; strlen and getenv("PATH"), and its ffi-callback built a C entry point and passed it to C, all inside a sandbox
-;;; granted "none" (or "all"). air-lower now emits a TC sandbox test with a cold "Capability violation" trap ahead of
-;;; every extern-c call and ffi-callback address, and the c-str marshalers carry the runtime gate too. The same test
-;;; sends the inline ffi-read/write-i64/u8 fast paths, which skipped the rt_ffi_* entry gates, to that gated call.
+;;; A host closure handed to xa-jit-sandbox runs AOT host code with TC sandbox == 2, where no static capability check
+;;; applies, so in a linked --out-obj / --lib binary its extern-c calls ran getpid, malloc/free, strlen and
+;;; getenv("PATH"), and its ffi-callback built a C entry point and passed it to C, all inside a sandbox granted "none"
+;;; (or "all"). air-lower now emits a TC sandbox test with a cold "Capability violation" trap ahead of every extern-c
+;;; call and ffi-callback address, and the c-str marshalers carry the runtime gate too. The same test sends the inline
+;;; ffi-read/write-i64/u8 fast paths, which skipped the rt_ffi_* entry gates, to that gated call.
 ;;; Each probe hands ten such closures (plus a pure one) to xa-jit-sandbox through a JIT unit whose `run (f x)` entry
 ;;; calls the closure, as sandboxed code compiled from `(def run (f x) (f x))` does: every FFI closure must be refused
 ;;; under both cap sets while returning the same results as before when called directly or through plain
-;;; xa-jit-call. Lanes: an x86-64 standalone object and an x86-64 --lib object linked by cc, and an AArch64 standalone
-;;; object linked freestanding by ld.lld and run under qemu-aarch64; each also checks that no c-str marshaler or FFI
-;;; gate routine is linkable from a JIT unit (rt_jit_symtab).
+;;; xa-jit-call. Lanes: an x86-64 standalone object and an x86-64 --lib object driven from Pure Alien, and an AArch64
+;;; standalone object linked freestanding with Typed Alien-S mini-libc by ld.lld and run under qemu-aarch64; each also
+;;; checks that no c-str marshaler or FFI gate routine is linkable from a JIT unit (rt_jit_symtab).
 ;;; Usage: [BUILD=build] [LLD=/abs/ld.lld] ./tests/multi_target/ffi/externc_sandbox_hostclo_r16_test.aln
 ;;; Optional tools (each missing tool prints [SKIP]): cc, clang, ld.lld, qemu-aarch64.
 
 (import str :as s)
 (import sh :as sh)
+(import ffi.ffi_b_drivers.asm_guards :as ag)
+(import ffi.ffi_b_drivers.cc_kit :as fk)
 (import runner_fixtures :only (safe-home-glob))
-(import mt_test_helpers :only (a64-mini-libc-c a64-start-s combined-out env-nonempty first-exec vec3-chk vec3-new vec3-skip))
+(import mt_test_helpers :only (combined-out env-nonempty first-exec vec3-chk vec3-new vec3-skip))
 
 ;; ld.lld from $LLD, PATH, then any vetted toolchain bundled under $HOME/.local/{opt/,}*/bin (e.g. Lean 4's).
 (def- es-find-lld () (!fs-ro !exec)
@@ -138,16 +140,20 @@
        "  (let ((m (recv)))\n    (print (car m))\n    (print (cadr m))\n    7))\n"
        "(export-c \"alien_run_attacks\" run-attacks () -> i64)\n"))
 
-;; C peer of both x86-64 lanes (the callback round trip); the library lane also gets the host main.
-(def- es-host-c ((lib bool)) -> str
-  (cat "#include <stdio.h>\ntypedef long long i64;\n"
-       "i64 c_apply_cb(i64 (*cb)(i64), i64 x) { return cb(x) + 1; }\n"
-       (if lib
-         (cat "int alien_lib_init(void); int alien_lib_shutdown(void); i64 alien_run_attacks(void);\n"
-              "int main(void) {\n  if (alien_lib_init() != 0) { puts(\"init failed\"); return 3; }\n"
-              "  i64 r = alien_run_attacks();\n  printf(\"rc %lld\\n\", r);\n  fflush(stdout);\n"
-              "  alien_lib_shutdown();\n  return 0;\n}\n")
-         "")))
+;; x86-64 SysV callback peer `i64 c_apply_cb(i64 (*cb)(i64), i64 x)` returning `cb(x) + 1`, with the callback
+;; called through a callee-saved register guard; `exports` get guards of their own.
+(def- es-peer-x64-s ((exports (list str))) -> str
+  (cat (ag/guard-s "x86-64-linux" exports)
+       ".text\n.globl c_apply_cb\nc_apply_cb:\n  pushq %rbp\n  movq %rsp, %rbp\n"
+       "  callq guard_call_fn\n  addq $1, %rax\n"
+       "  popq %rbp\n  retq\n.section .note.GNU-stack,\"\",@progbits\n"))
+
+;; AArch64 AAPCS64 callback peer `i64 c_apply_cb(i64 (*cb)(i64), i64 x)` returning `cb(x) + 1`, guarded likewise.
+(def- es-peer-a64-s () -> str
+  (cat (ag/guard-s "aarch64-linux" nil)
+       ".text\n.p2align 2\n.globl c_apply_cb\nc_apply_cb:\n  stp x29, x30, [sp, #-16]!\n"
+       "  mov x29, sp\n  bl guard_call_fn\n  add x0, x0, #1\n"
+       "  ldp x29, x30, [sp], #16\n  ret\n.section .note.GNU-stack,\"\",@progbits\n"))
 
 ;; The two probe lines every lane must print.
 (def- es-want () -> str
@@ -158,55 +164,102 @@
   (vec3-chk st (and (fx= (at r 0) 0) (equal (at r 1) (cat head (es-want) tail)))
     (cat label " rc=" (str (at r 0)) " out=" (s/trim (combined-out r)))))
 
-;; x86-64 lanes: the standalone object linked by cc, then the --lib object with a C host.
-(def- es-x64 (st alien dir cc) (!io !fs !exec)
-  (if (null cc)
+;; Verify both new driver/minilibc sources pass --verify-ir on x86-64-linux and aarch64-linux regardless of host tools.
+(def- es-verify-drivers (st (alien str) (dir str)) (!io !exec)
+  (let* ((drv "tests/multi_target/ffi/ffi_b_drivers/es_lib_driver.aln")
+         (mlc "tests/multi_target/ffi/ffi_b_drivers/a64_fs_minilibc.als")
+         (r1 (es-run (list alien "--target" "x86-64-linux" "-O2" "--caps" "io,ffi" "--verify-ir"
+                           "--file" drv "--out-obj" (sh/path-join dir "drv_x64.o"))))
+         (r2 (if (fx= (at r1 0) 0)
+               (es-run (list alien "--target" "aarch64-linux" "-O2" "--caps" "io,ffi" "--verify-ir"
+                             "--file" drv "--out-obj" (sh/path-join dir "drv_a64.o")))
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (es-run (list alien "--alien-s" "--target" "aarch64-linux" "-O2" "--allow-static-mut" "--allow-syscall"
+                             "--allow-extern-leaf" "fs_env_byte:2:gpr,fs_env_val:2:gpr" "--verify-ir"
+                             "--file" mlc "--out-obj" (sh/path-join dir "mlc_a64.o")))
+               r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (es-run (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-static-mut" "--allow-syscall"
+                             "--allow-extern-leaf" "fs_env_byte:2:gpr,fs_env_val:2:gpr" "--verify-ir"
+                             "--file" mlc "--out-obj" (sh/path-join dir "mlc_x64.o")))
+               r3)))
+    (if (fx= (at r4 0) 0)
+      st
+      (vec3-chk st nil (cat "driver/minilibc --verify-ir failed: " (s/trim (combined-out r4)))))))
+
+;; x86-64 lanes: standalone object + asm peer, then --lib object + Pure-Alien host driver.
+(def- es-x64 (st (alien str) (dir str) (cc-argv (list str))) (!io !fs !exec)
+  (if (null cc-argv)
     (vec3-skip (vec3-skip st "x86-64 standalone extern-c sandbox gate" "cc not found")
       "x86-64 --lib extern-c sandbox gate" "cc not found")
     (let* ((src (sh/path-join dir "x64.aln"))
            (lsrc (sh/path-join dir "x64lib.aln"))
-           (hc (sh/path-join dir "host.c"))
-           (lhc (sh/path-join dir "libhost.c"))
+           (ps (sh/path-join dir "peer_x64.S"))
+           (po (sh/path-join dir "peer_x64.o"))
+           (gs (sh/path-join dir "guard_x64.S"))
            (obj (sh/path-join dir "x64.o"))
            (lobj (sh/path-join dir "x64lib.o"))
+           (dobj (sh/path-join dir "drv_x64.o"))
            (exe (sh/path-join dir "x64.exe"))
            (lexe (sh/path-join dir "x64lib.exe"))
-           (_w (progn (write-file src (es-main-src)) (write-file lsrc (es-lib-src))
-                      (write-file hc (es-host-c nil)) (write-file lhc (es-host-c t))))
-           (b1 (es-run (list alien "--file" src "--out-obj" obj)))
-           (l1 (if (fx= (at b1 0) 0) (es-run (list cc "-O2" "-pthread" hc obj "-o" exe)) b1))
+           (_w (progn (write-file src (es-main-src))
+                      (write-file lsrc (es-lib-src))
+                      (write-file ps (es-peer-x64-s nil))
+                      (write-file gs (es-peer-x64-s (cons "alien_run_attacks" (ag/lifecycle-names ""))))))
+           (bp (es-run (append cc-argv (list "-c" ps "-o" po))))
+           (b1 (if (fx= (at bp 0) 0)
+                 (es-run (list alien "--target" "x86-64-linux" "--file" src "--out-obj" obj))
+                 bp))
+           (l1 (if (fx= (at b1 0) 0)
+                 (es-run (append cc-argv (list "-O2" "-pthread" po obj "-lm" "-o" exe)))
+                 b1))
            (st1 (if (fx= (at l1 0) 0)
-                  (es-check-run st (es-run (list "/usr/bin/timeout" "60" exe)) "x86-64 standalone extern-c sandbox gate" "" "")
+                  (es-check-run st (es-run (list "/usr/bin/timeout" "60" exe))
+                    "x86-64 standalone extern-c sandbox gate" "" "")
                   (vec3-chk st nil (cat "x86-64 standalone object builds and links: " (s/trim (combined-out l1))))))
-           (b2 (es-run (list alien "--lib" "--file" lsrc "--out-obj" lobj)))
-           (l2 (if (fx= (at b2 0) 0) (es-run (list cc "-O2" "-pthread" lhc lobj "-o" lexe)) b2)))
+           (b2 (es-run (list alien "--target" "x86-64-linux" "--lib" "--file" lsrc "--out-obj" lobj)))
+           (l2 (if (fx= (at b2 0) 0)
+                 (es-run (append cc-argv
+                           (append (list "-O2" "-pthread" dobj gs lobj)
+                             (append (fk/defsym-sut-wl "guard_") (list "-lm" "-o" lexe)))))
+                 b2)))
       (if (fx= (at l2 0) 0)
-        (es-check-run st1 (es-run (list "/usr/bin/timeout" "60" lexe)) "x86-64 --lib extern-c sandbox gate" "rc 7\n"
-          "inline 10/10\n")
+        (es-check-run st1 (es-run (list "/usr/bin/timeout" "60" lexe))
+          "x86-64 --lib extern-c sandbox gate" "rc 7\n" "inline 10/10\n")
         (vec3-chk st1 nil (cat "x86-64 --lib object builds and links: " (s/trim (combined-out l2))))))))
 
-;; AArch64 lane: the standalone object linked freestanding by ld.lld and run under qemu-aarch64.
-(def- es-a64 (st alien dir clang lld qemu) (!io !fs !exec)
+;; AArch64 lane: standalone object linked freestanding with Typed Alien-S mini-libc by ld.lld and run under qemu-aarch64.
+(def- es-a64 (st (alien str) (dir str) (clang-argv (list str)) lld qemu) (!io !fs !fs-ro !exec)
   (let ((label "aarch64 standalone extern-c sandbox gate (qemu)"))
     (cond
-      ((null clang) (vec3-skip st label "clang not found"))
+      ((null clang-argv) (vec3-skip st label "clang not found"))
       ((null lld) (vec3-skip st label "ld.lld not found"))
       ((null qemu) (vec3-skip st label "qemu-aarch64 not found"))
       (t
        (let* ((src (sh/path-join dir "a64.aln"))
               (obj (sh/path-join dir "a64.o"))
-              (so (sh/path-join dir "start.o"))
-              (lo (sh/path-join dir "libc.o"))
+              (so (sh/path-join dir "start_a64.o"))
+              (po (sh/path-join dir "peer_a64.o"))
+              (mlc-o (sh/path-join dir "mlc_a64.o"))
+              (ps (sh/path-join dir "peer_a64.S"))
+              (ss (sh/path-join dir "start_a64.S"))
               (exe (sh/path-join dir "a64.elf"))
-              (cfl (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c"))
+              (afl (list "--target=aarch64-linux-gnu" "-c"))
               (_w (progn (write-file src (es-main-src))
-                         (write-file (sh/path-join dir "start.S") (a64-start-s))
-                         (write-file (sh/path-join dir "libc.c")
-                           (cat (a64-mini-libc-c) "i64 c_apply_cb(i64(*cb)(i64),i64 x){return cb(x)+1;}\n"))))
+                         (write-file ss (ag/a64-fs-start-s))
+                         (write-file ps (es-peer-a64-s))))
               (b (es-run (list alien "--target" "aarch64-linux" "--file" src "--out-obj" obj)))
-              (c1 (if (fx= (at b 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "start.S") "-o" so))) b))
-              (c2 (if (fx= (at c1 0) 0) (es-run (append (cons clang cfl) (list (sh/path-join dir "libc.c") "-o" lo))) c1))
-              (l (if (fx= (at c2 0) 0) (es-run (list lld "-static" "-o" exe so lo obj)) c2)))
+              (c1 (if (fx= (at b 0) 0)
+                    (es-run (append clang-argv (append afl (list ss "-o" so))))
+                    b))
+              (c2 (if (fx= (at c1 0) 0)
+                    (es-run (append clang-argv (append afl (list ps "-o" po))))
+                    c1))
+              (l (if (fx= (at c2 0) 0)
+                   (es-run (append (list lld "-static" "-o" exe so po mlc-o obj)
+                             (fk/leafsig-lld-flags mlc-o)))
+                   c2)))
          (if (fx= (at l 0) 0)
            (es-check-run st (es-run (list "/usr/bin/timeout" "120" qemu exe)) label "" "")
            (vec3-chk st nil (cat "aarch64 object builds and links: " (s/trim (combined-out l))))))))))
@@ -214,13 +267,16 @@
 ;; Run every lane in a private temporary directory; the exit status counts the failures.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((bdir (env-nonempty "BUILD" "build"))
-         (alien (sh/path-join bdir "alien")))
+         (alien (sh/path-join bdir "alien"))
+         (cc-argv (fk/resolve-host-cc ""))
+         (clang-argv (fk/resolve-clang-argv cc-argv)))
     (if (not (sh/exec-p alien))
       (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
       (sh/with-temp-dir "alien-externc-sb"
         (lambda ((dir str))
-          (let* ((st1 (es-x64 (vec3-new) alien dir (sh/which "cc")))
-                 (st2 (es-a64 st1 alien dir (sh/which "clang") (es-find-lld) (sh/find-qemu-aarch64))))
+          (let* ((st0 (es-verify-drivers (vec3-new) alien dir))
+                 (st1 (es-x64 st0 alien dir cc-argv))
+                 (st2 (es-a64 st1 alien dir clang-argv (es-find-lld) (sh/find-qemu-aarch64))))
             (print (cat "externc_sandbox_hostclo_r16: PASS=" (str (at st2 0)) " FAIL=" (str (at st2 1))
                         " SKIP=" (str (at st2 2))))
             (at st2 1)))))))
