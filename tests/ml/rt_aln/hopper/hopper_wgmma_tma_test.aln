@@ -904,6 +904,114 @@
             (equal (err-code bad) "ERR_INVALID_ARG")
             (equal (err-code bad-token) "ERR_INVALID_ARG")))))
 
+;; Compares the replies on the two sides of a limit, and raises with both pairs when they differ.
+(def- edge-is ((label str) (got (list any)) (want (list any))) -> bool
+  (if (equal got want)
+    t
+    (error (cat "CHECK FAILED: " label ": want " (format-sexp want) " got " (format-sexp got)))))
+
+;; Runs f on a new mock buffer, which it frees afterwards. The result must not refer to the buffer.
+(def- with-mock ((f (fn (int) (list any) !ffi))) -> (list any) !ffi
+  (let* ((buf (mock-buf)) (r (f buf)))
+    (ffi-free-buf buf 262144)
+    r))
+
+;; Frees a mock buffer once the checks on it are done, and gives their conjunction.
+(def- freed ((buf int) (checks (list bool))) -> bool !ffi
+  (ffi-free-buf buf 262144)
+  (all-p checks))
+
+;; Reply of initialization on a device of compute capability 8.minor, and whether it gets the sm_89 fallback.
+(def- sm89-at ((minor i64)) -> (list any) !ffi
+  (with-mock
+    (lambda ((buf int)) -> (list any)
+      (put-slot! buf 0 8)
+      (put-slot! buf 1 minor)
+      (let ((r (call (mock-ctx buf) (c/hopper-state-new) "rt_cuda_sm90a_wgmma_init" nil)))
+        (list (payload r) (c/sm90-has-sm89 (c/hstate-sm90 (cdr r))))))))
+
+;; Reply of the capability check under a driver version.
+(def- check-at ((version i64)) -> (list any) !ffi
+  (with-mock
+    (lambda ((buf int)) -> (list any)
+      (put-slot! buf 3 version)
+      (list (payload (call (mock-ctx buf) (c/hopper-state-new) "h100_cu_check_sm90a" (list "1" "0")))))))
+
+;; Reply of pinning a module in library slot n.
+(def- pin-at ((n i64)) -> (list any) !ffi
+  (with-mock
+    (lambda ((buf int)) -> (list any)
+      (list (payload (call (mock-ctx buf) (c/hopper-state-new) "h100_cu_pin_mod"
+                           (list "1" (s n) "h100_b1_fp8" "0")))))))
+
+;; Limits of devices, drivers and library slots: the last value on one side and
+;; the first on the other.
+(def- test-driver-edges () -> bool !ffi
+  (all-p
+    (list (edge-is "first capability with the sm_89 fallback" (append (sm89-at 8) (sm89-at 9))
+                   (list "1" nil "1" t))
+          (edge-is "oldest driver" (append (check-at 12049) (check-at 12050)) '("-801" "0"))
+          (edge-is "last library slot" (append (pin-at 7) (pin-at 8)) '("7" "-999")))))
+
+;; BF16 attention of one batch, eight heads and two KV heads over sq queries and sk keys.
+(def- bf16-attn ((ctx Mock) (st c/HState) (sq i64) (sk i64) (causal str)) -> (pair (pair sym any) c/HState) !ffi
+  (call ctx st "rt_cuda_sm90a_dense_bshd_attn_fwd"
+        (list (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "1" (s sq) (s sk) "8" "2" "0.125" causal)))
+
+;; Reply of the same attention in FP8 over sq queries and 128 keys.
+(def- fp8-attn ((ctx Mock) (st c/HState) (sq i64)) -> str !ffi
+  (payload (call ctx st "rt_cuda_sm90a_dense_bshd_attn_fp8_fwd"
+                 (list (p 1) (p 2) (p 3) (p 4) (p 5) "1" (s sq) "128" "8" "2" "0.125" "1.0" "0"))))
+
+;; Launches of the BF16 microkernel and of the older kernel for sk keys.
+(def- attn-tiers ((ctx Mock) (st c/HState) (sk i64)) -> (list any) !ffi
+  (let ((ws (c/hstate-sm90 (cdr (bf16-attn ctx st 128 sk "0")))))
+    (list (c/counter-get ws "hsoc_fa3_bf16_launches") (c/counter-get ws "legacy_fa3_bf16_launches"))))
+
+;; Reply of jagged attention of one batch and eight heads whose longest sequence has mq queries.
+(def- jagged-attn ((ctx Mock) (st c/HState) (mq i64)) -> str !ffi
+  (payload (call ctx st "rt_cuda_sm90a_jagged_attn_fwd"
+                 (list "0" "0" "64" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) (p 7) "1" (s mq) "64" (s mq) "8" "2" "0.125"
+                       "1.0" "0"))))
+
+;; Limits of dense and jagged attention.
+(def- test-attn-edges () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx)))
+    (freed buf
+      (list (edge-is "fewest FP8 queries" (list (fp8-attn ctx st 127) (fp8-attn ctx st 128)) '("-1" "0"))
+            (edge-is "most keys of the BF16 microkernel" (list (attn-tiers ctx st 4096) (attn-tiers ctx st 4097))
+                     '((1 0) (0 1)))
+            (edge-is "most query tiles of 64"
+                     (list (payload (bf16-attn ctx st 4194240 64 "2")) (payload (bf16-attn ctx st 4194241 64 "2")))
+                     '("0" "-1"))
+            (edge-is "most jagged query tiles" (list (jagged-attn ctx st 4194240) (jagged-attn ctx st 4194241))
+                     '("0" "1"))))))
+
+;; Reply of a BF16 grouped GEMM with epilogue ep.
+(def- grouped ((ctx Mock) (st c/HState) (ep i64)) -> str !ffi
+  (payload (call ctx st "rt_cuda_sm90a_grouped_gemm"
+                 (list "0" "0" "0" (p 1) (p 2) (p 3) (p 4) (p 5) (p 6) "5" "384" "256" "512" "1.5" "0.5" (s ep)))))
+
+;; Reply of an FP8 GEMM with n outputs and k inputs.
+(def- dense-fp8 ((ctx Mock) (st c/HState) (n i64) (k i64)) -> str !ffi
+  (payload (call ctx st "rt_cuda_sm90a_dense_fp8_gemm"
+                 (list (p 1) (p 2) (p 3) (p 4) (p 5) "2048" (s n) (s k) "0.5"))))
+
+;; Limits of grouped and dense GEMM.
+(def- test-gemm-edges () -> bool !ffi
+  (let* ((buf (mock-buf)) (ctx (mock-ctx buf)) (st (initialized ctx)) (fp8 "alien_hopper_ggemm_fp8_c1")
+         (rc8192 (dense-fp8 ctx st 8192 2048)) (n8192 (launch-record buf fp8)) (rc8256 (dense-fp8 ctx st 8256 2048))
+         (n8256 (launch-record buf fp8)))
+    (freed buf
+      (list (edge-is "last epilogue" (list (grouped ctx st 3) (grouped ctx st 4)) '("0" "1"))
+            (edge-is "widest output without the split flag" (list rc8192 n8192 rc8256 n8256)
+                     '("0" "132,1,1 384,1,1 230400: @8001 @8002 @8003 0 P4 P5 P3 1 2048 2048 8192 0.5 1.0 0 0 1"
+                       "0" "132,1,1 384,1,1 230400: @8004 @8005 @8006 0 P4 P5 P3 1 2048 2048 8256 0.5 1.0 0 0 3"))
+            ;; The stride between weight matrices has 40 bits. With inputs in steps of 128 and outputs in steps of 64,
+            ;; the largest product below 2^40 is 2^40 - 8192.
+            (edge-is "largest weight stride"
+                     (list (dense-fp8 ctx st 16810048 65408) (dense-fp8 ctx st 1048576 1048576)) '("0" "-1"))))))
+
 ;; Runs every suite and reports the first failing family by name.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((suites (list (cons "init" (test-init))
@@ -914,7 +1022,10 @@
                       (cons "driver" (test-driver))
                       (cons "b1" (test-b1))
                       (cons "b2" (test-b2))
-                      (cons "registry" (test-registry)))))
+                      (cons "registry" (test-registry))
+                      (cons "driver edges" (test-driver-edges))
+                      (cons "attention edges" (test-attn-edges))
+                      (cons "gemm edges" (test-gemm-edges)))))
     (report suites 0)))
 
 ;; Prints suite results and returns a process exit code.

@@ -1279,12 +1279,52 @@
                       (list (o/agcx-st opened) (o/agcx-st closed)) (list 0 0))
                 (+ (same "cmd refusals destroy" (g/agrt-rc gone) 0)
                    (clean-count (g/agrt-world gone)))))))))
+;; Sum of check counts.
+(def- tally ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (tally (cdr xs) (fx+ n (car xs)))))
+;; Status and message of a call.
+(def- told ((rt (g/AgRt Mock))) -> (list any) (list (g/agrt-rc rt) (p/agerror-msg (g/agrt-error rt))))
+;; Absolute path of n bytes, whose components have at most 255 bytes, the most that common filesystems take.
+(def- long-path ((n i64)) -> str
+  (if (fx<= n 256)
+    (cat "/" (bytes-from-tvec (u8-vec-make (fx- n 1) 97) 0 (fx- n 1)))
+    (cat (long-path 256) (long-path (fx- n 256)))))
+;; Loads the checkpoint from a path of n bytes, with m suppress tokens.
+(def- load-sized ((rt (g/AgRt Mock)) (h int) (n i64) (m i64)) -> (list any)
+  (told (g/ag-engine-load-model rt h
+          (p/make-agloadreq 5242880 4194304 1 2 (p/make-agspan 6291456 n) (long-path n)
+                            (p/make-agspan 7340032 (fx* m 4)) (vec-make m 7) (u8-vec-make 0 0) 0))))
+;; Limits of the configuration, the spans and the requests: the last value on one side and the first on the other.
+(def- test-edges () -> i64
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (rows (lambda ((b i64) (m i64)) -> i64 (p/ag-validate-cfg (p/ag-cfg 0 b m 224 447 1))))
+         (prompt (lambda ((n i64)) -> i64 (p/ag-validate-cfg (p/ag-cfg 0 1 1 n 447 1))))
+         ;; A decode of 4 prompt tokens and n new ones into room for fewer, which is refused only after the lengths.
+         (decoded (lambda ((n i64)) -> (list any)
+                    (told (g/ag-engine-transcribe loaded h
+                            (p/agtransreq-with-decode (pcm-req 1 1) (p/agdecode-with-max-new (decode 1 1 0) n))
+                            (out-spec 1 4)))))
+         (gone (g/ag-engine-destroy loaded h 4194304)) (no (list -1 "invalid load request"))
+         (short (list -3 "invalid transcription")) (long (list -1 "invalid transcription")))
+    (tally
+      (list
+        (same "a span of the last address"
+              (list (p/ag-range-valid 18446744073709551615 1) (p/ag-range-valid 18446744073709551615 2)) (list t nil))
+        (same "most decoder rows" (list (rows 32 5) (rows 23 7)) (list 0 -1))
+        (same "longest prompt" (list (prompt 224) (prompt 225)) (list 0 -1))
+        (same "longest path of a load request" (list (load-sized loaded h 4095 1) (load-sized loaded h 4096 1))
+              (list (list 0 "") no))
+        (same "most suppress tokens" (list (load-sized loaded h 17 65536) (load-sized loaded h 17 65537))
+              (list (list 0 "") no))
+        (same "prompt and new tokens" (list (decoded 444) (decoded 445)) (list short long))
+        (same "edges destroy" (g/agrt-rc gone) 0) (clean-count (g/agrt-world gone)))
+      0)))
 ;; Runs every suite and reports the exact check count.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((a (test-pure)) (b (test-lifecycle)) (c (test-create-edges)) (d (test-validation))
          (e (test-faults)) (f (test-mock)) (g (test-more)) (h (test-staging)) (i (test-kernel18))
          (j (test-graphs)) (k (test-io)) (l (test-lost)) (m (test-first)) (n1 (test-planmap)) (n2 (test-fd0)) (n3 (test-bursts))
          (o1 (test-fatal-close)) (o2 (test-stream-read)) (o3 (test-probe-query)) (o4 (test-fatal-scope)) (o5 (test-general-decode))
-         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes)) (o10 (test-cmd-refusals))
-         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 (+ o9 o10)))))))))))))))))))))))))))
+         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes)) (o10 (test-cmd-refusals)) (o11 (test-edges))
+         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 (+ o9 (+ o10 o11))))))))))))))))))))))))))))
     (print (cat "engine_audio_gpu_test PASS " (str n) " checks")) 0))
