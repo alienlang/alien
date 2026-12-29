@@ -196,6 +196,7 @@
     "win64_compress_zstd_bzip2_lzma_parity_test.aln"
     "win64_hal_acpi_fdt_pci_parity_test.aln"
     "win64_core_utils_mods_parity_test.aln"
+    "win64_vault_media_parity_test.aln"
     "win64_webp_geom_graphql_limits_parity_test.aln"
     "win64_large_buf_mem_parity_test.aln"
     "win64_game_wasm_iv32_lockstep_cam3d_math3d_guard_parity_test.aln"
