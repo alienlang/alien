@@ -142,19 +142,10 @@
   ;; Verify all `Lx64_c32_*` / `Lx64_c64_*` literal bit patterns in `.rdata`.
   (def- audit-rdata-lit-bits ((ro str) (syms (list cd/CoffDecSym)) (errs (list str))) -> (list str)
     (if (null syms) errs
-      (let* ((s (car syms)) (nm (cd/coffdecsym-name s)) (off (cd/coffdecsym-val s))
-             (e (cond
-                  ((ac/starts-with-p nm "Lx64_c32_")
-                   (if (and (fx= (len nm) 17)
-                            (let ((w (ac/parse-hex8 nm 9 0 0))) (and (fx>= w 0) (ac/check-ro-u32x8 ro off w)))) ""
-                     (cat "x64_audit_coff: f32 literal bit mismatch for " nm)))
-                  ((ac/starts-with-p nm "Lx64_c64_")
-                   (if (and (fx= (len nm) 25)
-                            (let ((hi (ac/parse-hex8 nm 9 0 0)) (lo (ac/parse-hex8 nm 17 0 0)))
-                              (and (fx>= hi 0) (fx>= lo 0) (ac/check-ro-u64x2 ro off lo hi)))) ""
-                     (cat "x64_audit_coff: f64 literal bit mismatch for " nm)))
-                  (t ""))))
-        (audit-rdata-lit-bits ro (cdr syms) (ac/add-err errs e)))))
+      (audit-rdata-lit-bits ro (cdr syms)
+        (ac/add-err errs (ac/lit-bits-err "x64_audit_coff: f32 literal bit mismatch for "
+                                          "x64_audit_coff: f64 literal bit mismatch for " ro
+                                          (cd/coffdecsym-name (car syms)) (cd/coffdecsym-val (car syms)))))))
 
   ;; Verify pinned `.rdata` bit patterns (including `Lx64_mxcsr_1f80` and float literals).
   (def- audit-rdata-bits ((ro str) (syms (list cd/CoffDecSym))) -> (list str)
@@ -166,22 +157,12 @@
 
   ;; ---- `.text` Span Discovery, Coverage & Decoding ----
 
-  ;; Tail-recursively prepend reversed `(off . name)` prefix `pre` onto `tail`.
-  (def- rev-app-offs ((pre (list (pair i64 str))) (tail (list (pair i64 str)))) -> (list (pair i64 str))
-    (if (null pre) tail (rev-app-offs (cdr pre) (cons (car pre) tail))))
-
-  ;; Tail-recursive insertion of `(off . name)` into `xs` sorted ascending by `off`, with the scanned prefix in `pre`.
-  (def- insert-off ((it (pair i64 str)) (xs (list (pair i64 str))) (pre (list (pair i64 str)))) -> (list (pair i64 str))
-    (cond ((null xs) (rev-app-offs pre (list it)))
-          ((fx<= (car it) (car (car xs))) (rev-app-offs pre (cons it xs)))
-          (t (insert-off it (cdr xs) (cons (car xs) pre)))))
-
   ;; Collect sorted `(val . name)` pairs for all external `.text` symbols.
   (def- collect-ext-text-syms ((syms (list cd/CoffDecSym)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
     (if (null syms) acc
       (let ((s (car syms)))
         (if (and (fx= (cd/coffdecsym-sec-num s) 1) (fx= (cd/coffdecsym-sclass s) 2))
-          (collect-ext-text-syms (cdr syms) (insert-off (cons (cd/coffdecsym-val s) (cd/coffdecsym-name s)) acc nil))
+          (collect-ext-text-syms (cdr syms) (ac/insert-span (cons (cd/coffdecsym-val s) (cd/coffdecsym-name s)) acc nil))
           (collect-ext-text-syms (cdr syms) acc)))))
 
   ;; Trim trailing `0x90`/`0xCC` padding bytes from `[st, en)`, where `en` lies inside `text`.
@@ -234,21 +215,21 @@
   ;; ---- COFF Relocation & Zero Double-Bias Linked Target Audit ----
 
   ;; Build `vaddr -> sym-name` map for `.text` relocations.
-  (def- build-rel-map ((rels (list cd/CoffDecRel)) (acc (map i64 str))) -> (map i64 str)
+  (def- build-rel-map ((rels (list cd/CoffDecRel)) (acc (!map i64 str))) -> (map i64 str)
     (if (null rels) acc (build-rel-map (cdr rels) (map-put acc (cd/coffdecrel-vaddr (car rels)) (cd/coffdecrel-sym-name (car rels))))))
 
   ;; Audit `.text` COFF relocations: strictly `REL32 (4)` / `REL32_1 (5)`, exact linked target equation
   ;; (`S + disp - (P + 4)` for `REL32`, `S + disp - (P + 5)` for `REL32_1`, with `disp == 0`, NEVER ELF `-4`/`-5`!),
   ;; targeting certified `.rdata` symbols!
-  (def- audit-coff-text-rels ((rels (list cd/CoffDecRel)) (rip-map (map i64 dec/DecInsn))
-                              (ro-map (map str oe/ObjSym)) (seen (map i64 bool)) (errs (list str))) -> (list str)
+  (def- audit-coff-text-rels ((rels (list cd/CoffDecRel)) (rip-map (map i64 (pair (? dec/DecInsn) (list dec/DecInsn))))
+                              (ro-map (map str oe/ObjSym)) (seen (!map i64 bool)) (errs (list str))) -> (list str)
     (if (null rels) errs
       (let* ((r (car rels))
              (va (cd/coffdecrel-vaddr r))
              (rt (cd/coffdecrel-rtype r))
              (disp (cd/coffdecrel-in-disp r))
              (snm (cd/coffdecrel-sym-name r))
-             (ins (map-get rip-map va))
+             (w (map-get rip-map va)) (ins (if (null w) nil (car (cdr w))))
              (ro-sy (map-get ro-map snm))
              (e (cond
                   ((map-has seen va) (cat "x64_audit_coff: duplicate .text reloc at " (str va)))
@@ -474,24 +455,24 @@
 
   ;; Win64 full stack safety audit: protects `[0..223]` (FP) or `[0..55]` (non-FP), forbids red-zone, `lea [rsp]`, SIB `[rsp+idx]`, `[rbp+k]`, mid-body push/pop, and `rsp`/`rbp`/`rbx` corruption!
   (def- audit-win64-stack ((nm str) (insns (list dec/DecInsn)) (idx i64) (fbytes i64) (is-fp bool)
-                           (ret-set (map i64 bool)) (rcx-mod bool) (rbx-init bool) (errs (list str))) -> (list str)
+                           (iv (vec dec/DecInsn)) (rcx-mod bool) (rbx-init bool) (errs (list str))) -> (list str)
     (if (null insns) errs
       (let* ((i (car insns))
              (op (dec/decinsn-op i))
              (d (dec/decinsn-mem-disp i))
-             (in-ep-pop (map-has ret-set (fx+ idx 1)))
              (gpr-dst (if (ac/writes-gpr-p i) (dec/decinsn-dst i) -1))
              (is-rbx-init (and (not rbx-init) (not rcx-mod) (fx<= idx 28)
                                (insn? i (dec/OP-MOV) reg dst 3 src1 1 width 8)))
              (e (cond
                   ((and (fx= op (dec/OP-PUSH)) (not (fx= idx 0))) "mid-body push in ")
-                  ((and (fx= op (dec/OP-POP)) (not in-ep-pop)) "mid-body pop in ")
+                  ((and (fx= op (dec/OP-POP)) (not (ac/ret-at-p iv (fx+ idx 1)))) "mid-body pop in ")
                   ((and (fx= gpr-dst 3) (not is-rbx-init)
-                        (not (and (map-has ret-set (fx+ idx 9)) (ac/is-gpr-rest-p i 3 0))))
+                        (not (and (ac/ret-at-p iv (fx+ idx 9)) (ac/is-gpr-rest-p i 3 0))))
                    "forbidden mid-body rbx modification in ")
-                  ((and (fx= gpr-dst 4) (not (fx= idx 1)) (not (map-has ret-set (fx+ idx 2))))
+                  ((and (fx= gpr-dst 4) (not (fx= idx 1)) (not (ac/ret-at-p iv (fx+ idx 2))))
                    "forbidden mid-body rsp modification in ")
-                  ((and (fx= gpr-dst 5) (not (fx= idx 0)) (not in-ep-pop)) "forbidden mid-body rbp modification in ")
+                  ((and (fx= gpr-dst 5) (not (fx= idx 0)) (not (ac/ret-at-p iv (fx+ idx 1))))
+                   "forbidden mid-body rbp modification in ")
                   ((ac/reads-sp-bp-p i) "forbidden rsp/rbp register leak in ")
                   ((not (dec/decinsn-has-mem i)) "")
                   ((or (fx= (dec/decinsn-mem-base i) 5) (fx= (dec/decinsn-mem-idx i) 5))
@@ -505,21 +486,17 @@
                         (not (and is-fp (fx= idx 19) (fx= op (dec/OP-VSTMXCSR)) (fx= d (rt/WIN64-MXCSR-OFF)))))
                    (cat "write into protected Win64 save slot [rsp+" (str d) "] in "))
                   (t ""))))
-        (audit-win64-stack nm (cdr insns) (fx+ idx 1) fbytes is-fp ret-set
+        (audit-win64-stack nm (cdr insns) (fx+ idx 1) fbytes is-fp iv
                            (or rcx-mod (fx= gpr-dst 1)) (or rbx-init is-rbx-init)
                            (if (equal e "") errs (cons (cat "x64_audit_coff: " e nm) errs))))))
 
   ;; ---- Getters, Win64 Argument Roles, CFG/IDIV & Section 6.6 Checks ----
 
-  ;; True when `iv[k]` binds an entry argument with the register move `mov dst, src` of `w` bytes.
-  (def- binds-arg-p ((iv (vec dec/DecInsn)) (k i64) (dst i64) (src i64) (w i64)) -> bool
-    (let ((i (at iv k))) (insn? i (dec/OP-MOV) reg dst dst src1 src width w)))
-
   ;; Verify Win64 `_param_set(rcx, edx, xmm2)` binds `rbx=rcx`, `r12d=edx`, and reads `xmm2` (NOT `xmm0`!).
   (def- audit-win64-param-set-args ((nm str) (iv (vec dec/DecInsn))) -> (list str)
     (cond
       ((fx< (len iv) 28) (list (cat "x64_audit_coff: " nm " too short for Win64 arg binding")))
-      ((and (binds-arg-p iv 25 3 1 8) (binds-arg-p iv 26 12 2 4)
+      ((and (ac/binds-arg-p iv 25 3 1 8) (ac/binds-arg-p iv 26 12 2 4)
             (let ((a2 (at iv 27))) (insn? a2 (dec/OP-VMOV) reg dst 0 src2 2))) nil)
       (t (list (cat "x64_audit_coff: Win64 _param_set must read arg2 from xmm2 (not xmm0) in " nm)))))
 
@@ -560,29 +537,16 @@
 
   ;; Verify Win64 `_process`/`_process_interleaved` arg binding (`rbx=rcx, r12=rdx, r13=r8, r14d=r9d` at `insns[25..28]`), immutable ABI base registers, host guards, base-register role checking, and `cons@256`/`pos@260` publication!
   (def- audit-win64-proc ((nm str) (p sc/Program) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn))
-                          (rel-syms (map i64 str)) (ret-set (map i64 bool))
-                          (interleaved bool)) -> (list str)
-    (let* ((ok-bind (and (fx>= (len iv) 29) (binds-arg-p iv 25 3 1 8) (binds-arg-p iv 26 12 2 8)
-                         (binds-arg-p iv 27 13 8 8) (binds-arg-p iv 28 14 9 4)))
+                          (rel-syms (map i64 str)) (interleaved bool)) -> (list str)
+    (let* ((ok-bind (and (fx>= (len iv) 29) (ac/binds-arg-p iv 25 3 1 8) (ac/binds-arg-p iv 26 12 2 8)
+                         (ac/binds-arg-p iv 27 13 8 8) (ac/binds-arg-p iv 28 14 9 4)))
            (e0 (if ok-bind nil (list (cat "x64_audit_coff: missing Win64 ABI arg bind rbx/r12/r13/r14 in " nm))))
-           (e1 (check-win64-abi-const nm insns 0 ret-set nil))
+           (e1 (ac/check-abi-const "x64_audit_coff: mid-body write to ABI base reg " nil nm iv 0 25 9 nil))
            (e2 (audit-proc-guards nm p insns))
-           (ro-spans (ac/ro-slab-spans p (ir/kernel-regions (sc/program-kernel p)) nil))
-           (e3 (audit-proc-mem-and-pub nm p insns rel-syms ro-spans interleaved)))
+           ;; Win64 ABI entry args: rcx(1)=slab, rdx(2)=host_in, r8(8)=host_out.
+           (e3 (ac/audit-proc-mem "x64_audit_coff: " "loop back-edge does not preserve base-register roles in " t nm p insns
+                 iv rel-syms interleaved 1 2 8 nil)))
       (append e0 e1 e2 e3)))
-
-  ;; Reject mid-body writes to `rbx/r12/r13/r14` outside `insns[25..28]` and Win64 epilogue restores.
-  (def- check-win64-abi-const ((nm str) (insns (list dec/DecInsn)) (idx i64)
-                               (ret-set (map i64 bool)) (errs (list str))) -> (list str)
-    (if (null insns) errs
-      (let* ((i (car insns)) (dst (dec/decinsn-dst i))
-             (is-abi (or (fx= dst 3) (fx= dst 12) (fx= dst 13) (fx= dst 14)))
-             (in-ep (or (map-has ret-set (fx+ idx 9)) (map-has ret-set (fx+ idx 6))
-                        (map-has ret-set (fx+ idx 5)) (map-has ret-set (fx+ idx 4))))
-             (in-bind (and (fx>= idx 25) (fx<= idx 28)))
-             (e (if (and is-abi (ac/writes-gpr-p i) (not in-bind) (not in-ep))
-                  (cat "x64_audit_coff: mid-body write to ABI base reg " (str dst) " in " nm) "")))
-        (check-win64-abi-const nm (cdr insns) (fx+ idx 1) ret-set (ac/add-err errs e)))))
 
   ;; Find index of first memory access using base register `reg`, or `len` if none.
   (def- first-base-io-idx ((insns (list dec/DecInsn)) (reg i64) (idx i64)) -> i64
@@ -621,22 +585,6 @@
       (if has-out e2 (cons (cat "x64_audit_coff: missing host out NULL guard before I/O in " nm) e2))))
 
   ;; ---- Strict Base-Register Role Provenance & Publication Audit (Win64 ABI) ----
-
-  ;; Verify all memory stores, base-register roles, and publication order in Win64 `_process`/`_process_interleaved`.
-  (def- audit-proc-mem-and-pub ((nm str) (p sc/Program) (insns (list dec/DecInsn))
-                                (rel-syms (map i64 str)) (ro-spans (list (pair i64 i64)))
-                                (interleaved bool)) -> (list str)
-    (let* ((slab-sz (lay/layout-slab-bytes (sc/program-layout p)))
-           (co (ir/kernel-chans-out (sc/program-kernel p)))
-           (esoff (if-some (pl (lay/layout-find (sc/program-layout p) (sc/program-event-stage p)))
-                    (lay/placed-offset pl) -1))
-           ;; Win64 ABI entry args: rcx(1)=slab, rdx(2)=host_in, r8(8)=host_out.
-           (rm0 (ac/entry-roles 1 2 8 interleaved))
-           (be-tg (ac/collect-be-targets insns (map)))
-           (be (if (fx= (len be-tg) 0) (map)
-                 (ac/role-fix insns rel-syms ro-spans slab-sz esoff interleaved rm0 (map) 0))))
-      (ac/audit-proc-mem-loop "x64_audit_coff: " "loop back-edge does not preserve base-register roles in " t nm insns rel-syms ro-spans slab-sz esoff co interleaved rm0 -1 0 -1 0 -1 -1 nil
-                           be-tg t (map) (map) be)))
 
   ;; Meet two non-`_process` slab-pointer offset maps: keep `r -> off` only when both agree on `off >= 264`.
   (def- nonproc-sp-meet ((a (map i64 i64)) (b (map i64 i64)) (r i64) (acc (map i64 i64))) -> (map i64 i64)
@@ -833,10 +781,9 @@
              (e0 (cdr pr))
              (ok-pro (equal e0 ""))
              (ret-idxs (ac/find-ret-indices insns 0 nil))
-             (ret-set (ac/build-ret-set ret-idxs (map)))
              (e-uw (if (or (not ok-pro) (null sp)) ""
                      (audit-one-unwind nm (car sp) (cdr sp) iv fb is-fp xdata precs prmap)))
-             (e-st (if ok-pro (audit-win64-stack nm insns 0 fb is-fp ret-set nil nil nil) nil))
+             (e-st (if ok-pro (audit-win64-stack nm insns 0 fb is-fp iv nil nil nil) nil))
              (e-ex (cond ((not ok-pro) nil)
                          (is-fp (audit-win64-fp-mxcsr-exits nm insns iv rel-syms fb ret-idxs))
                          (t (audit-win64-nonfp-exits nm insns iv 0 ni fb ret-idxs nil))))
@@ -848,7 +795,7 @@
              (e-cfg (audit-cfg nm iv tcnt (car lp) (cdr lp) ef 0 ni pro-end max-be 0 nil))
              (slab-sz (lay/layout-slab-bytes (sc/program-layout p)))
              (e-role (cond
-                       (is-proc (audit-win64-proc nm p insns iv rel-syms ret-set is-ilv))
+                       (is-proc (audit-win64-proc nm p insns iv rel-syms is-ilv))
                        ((equal sfx "_param_set") (audit-win64-param-set-args nm iv))
                        ((equal sfx "_position") (audit-win64-position insns 0 nil))
                        ((equal sfx "_prefault") (audit-prefault-ro insns))
@@ -857,17 +804,6 @@
              (e-slab (if (null (member sfx (slab-writer-suffixes))) nil (audit-nonproc-slab nm sfx insns slab-sz))))
         (audit-win64-bodies p pfx (cdr sfxs) smap fmap rel-syms xdata precs prmap
                             (append e-role e-slab e-cfg e-ex e-st (ac/add-err (ac/add-err errs e0) e-uw))))))
-
-  ;; Verify planar `_process` vs interleaved `_process_interleaved` role binding when `ci + co > 0`.
-  (def- audit-role-binding ((p sc/Program) (ins-p (list dec/DecInsn)) (ins-i (list dec/DecInsn))) -> (list str)
-    (let* ((k (sc/program-kernel p))
-           (nch (fx+ (ir/kernel-chans-in k) (ir/kernel-chans-out k))))
-      (if (fx<= nch 0) nil
-        (let* ((ri (ac/scan-io-accesses ins-i 0 0))
-               (e1 (if (fx> (car (ac/scan-io-accesses ins-p 0 0)) 0) nil
-                     (list "x64_audit_coff: _process missing planar ptr loads")))
-               (e2 (if (fx= (car ri) 0) e1 (cons "x64_audit_coff: _process_interleaved must not load planar ptrs" e1))))
-          (if (fx> (cdr ri) 0) e2 (cons "x64_audit_coff: _process_interleaved missing float accesses" e2))))))
 
   ;; ---- Top-Level Fail-Closed Windows x64 COFF Auditor ----
 
@@ -902,7 +838,7 @@
               (smap (car sp-r)) (e-cov (cdr sp-r))
               (dr (decode-all-fns (cd/coffdecobj-text obj) pfx (ac/abi-suffixes) smap (map) nil nil))
               (fmap (car dr)) (all-insns (car (cdr dr))) (e-dec (cdr (cdr dr)))
-              (rip-map (ac/build-rip-map all-insns (map)))
+              (rip-map (ac/build-rip-map all-insns nil (map)))
               (rel-map (build-rel-map (cd/coffdecobj-text-rels obj) (map)))
               (ro-map (ac/build-ro-map want-ro-syms (map)))
               (e-rel (audit-coff-text-rels (cd/coffdecobj-text-rels obj) rip-map ro-map (map) nil))
@@ -911,6 +847,9 @@
               (prmap (build-pdata-rel-map prels (map)))
               (e-bod (audit-win64-bodies p pfx (non-getter-suffixes) smap fmap rel-map
                                          (cd/coffdecobj-xdata obj) precs prmap nil))
-              (e-rol (audit-role-binding p (or (map-get fmap (cat pfx "_process")) nil)
+              (e-rol (ac/audit-role-binding "x64_audit_coff: _process missing planar ptr loads"
+                                           "x64_audit_coff: _process_interleaved must not load planar ptrs"
+                                           "x64_audit_coff: _process_interleaved missing float accesses"
+                                           p (or (map-get fmap (cat pfx "_process")) nil)
                                          (or (map-get fmap (cat pfx "_process_interleaved")) nil))))
          (append e-sec e-orel e-sym e-rob e-ros e-bits e-pcnt e-pspan e-prel e-cov e-dec e-rel e-rip e-get e-bod e-rol))))))

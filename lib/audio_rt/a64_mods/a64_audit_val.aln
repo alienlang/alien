@@ -28,7 +28,7 @@
     auditctx-ring-iv auditctx-evs-iv auditctx-delay-ivs auditctx-hist-ivs
     ;; Lattice, register, stack-slot & permission helpers
     gcd-pos aval-join sym-p const-p nz-none-p bstate-join reg-get reg-set copy-regs
-    slot-get slot-write src-get src-kill iv-overlaps iv-in-any build-audit-ctx
+    slot-get slot-write src-get src-kill iv-overlaps iv-in-any build-audit-ctx process-p bud-inv-p
     check-mem-access check-atomic-access)
 
   (import audio_rt.ir :as ir)
@@ -163,7 +163,7 @@
   (def- const-step ((a i64) (b i64)) -> i64 (gcd-pos (fx- b a) (gcd-pos a b)))
 
   ;; True when `role` is either process entry.
-  (def- process-p ((role str)) -> bool
+  (def process-p ((role str)) -> bool
     (or (equal role "_process") (equal role "_process_interleaved")))
 
   ;; Diagnostic for function `nm` at instruction `pc`.
@@ -183,10 +183,11 @@
 
   ;; Join two `AVal`s soundly (with `widen` widening expanding ranges at loop headers for guaranteed termination).
   (def aval-join ((a AVal) (b AVal) (widen bool)) -> AVal (cond
-      ((or (eq a b) (top-p a) (equal a b)) a)
+      ((or (eq a b) (top-p a)) a)
+      ((top-p b) b)
+      ((equal a b) a)
       ((match a ((AVBot) t) (_ nil)) b)
       ((match b ((AVBot) t) (_ nil)) a)
-      ((top-p b) b)
       (t (match a
          ((AVU32) (match b
             ((AVConst vb) (if (and (fx>= vb 0) (fx<= vb 4294967295)) (AVU32) (AVTop)))
@@ -246,22 +247,24 @@
             (_ (AVTop))))
          (_ (AVTop))))))
 
+  ;; Join of `b` into `a`, returning `a` itself when `b` adds nothing new.
+  (def- join-into ((a AVal) (b AVal) (widen bool)) -> AVal
+    (if (top-p a) a (let ((j (aval-join a b widen))) (if (or (eq j a) (equal j a)) a j))))
+
   ;; First register at or after `i` that joining `b` into `a` changes, or 31.
   (def- join-diff ((a (vec AVal)) (b (vec AVal)) (i i64) (widen bool)) -> i64
     (if (fx>= i 31) i
       (let ((va (at a i)) (vb (at b i)))
-        (if (or (eq va vb) (top-p va) (equal (aval-join va vb widen) va)) (join-diff a b (fx+ i 1) widen) i))))
+        (if (or (eq va vb) (eq (join-into va vb widen) va)) (join-diff a b (fx+ i 1) widen) i))))
 
-  ;; Set register `i` of `v`, where it is still unknown, to `x`.
-  (def- fill-reg ((v (!vec AVal)) (i i64) (x AVal)) -> (!vec AVal) (if (top-p x) v (vec-set v i x)))
-
-  ;; Fill `v`, which starts out unknown, with the elementwise join of two 31-element GPR `AVal` vectors.
+  ;; Join registers `i` on of `b` into `v`, a copy of registers `a`.
   (def- join-regs ((v (!vec AVal)) (a (vec AVal)) (b (vec AVal)) (i i64) (widen bool)) -> (vec AVal)
-    (if (fx>= i 31) v (join-regs (fill-reg v i (aval-join (at a i) (at b i) widen)) a b (fx+ i 1) widen)))
+    (if (fx>= i 31) v
+      (let* ((va (at a i)) (vb (at b i)) (j (if (eq va vb) va (join-into va vb widen))))
+        (join-regs (if (eq j va) v (vec-set v i j)) a b (fx+ i 1) widen))))
 
-  ;; Fill `v`, which starts out unknown, with registers `src`.
-  (def copy-regs ((v (!vec AVal)) (src (vec AVal)) (i i64)) -> (!vec AVal)
-    (if (fx>= i 31) v (copy-regs (fill-reg v i (at src i)) src (fx+ i 1))))
+  ;; Fresh copy of registers `src`.
+  (def copy-regs ((src (vec AVal))) -> (!vec AVal) (vec-sub src 0 31))
 
   ;; Slots of `xs` from offset `off` on.
   (def- slots-from ((xs (list SlotVal)) (off i64)) -> (list SlotVal)
@@ -270,23 +273,23 @@
   ;; Join of slot `a` with the slot of the same offset and width at the head of `bs`, or nil without one.
   (def- join-slot ((a SlotVal) (bs (list SlotVal)) (widen bool)) -> (? AVal)
     (if (or (null bs) (not (fx= (SlotVal-off (car bs)) (SlotVal-off a))) (not (fx= (SlotVal-width (car bs)) (SlotVal-width a))))
-      nil (aval-join (SlotVal-val a) (SlotVal-val (car bs)) widen)))
+      nil (join-into (SlotVal-val a) (SlotVal-val (car bs)) widen)))
 
   ;; True when joining slots `bs` leaves every slot of `as` as it is.
   (def- join-slots-same-p ((as (list SlotVal)) (bs (list SlotVal)) (widen bool)) -> bool
     (if (or (eq as bs) (null as)) t
       (let ((b1 (slots-from bs (SlotVal-off (car as)))))
-        (and (equal (join-slot (car as) b1 widen) (SlotVal-val (car as))) (join-slots-same-p (cdr as) b1 widen)))))
+        (and (eq (join-slot (car as) b1 widen) (SlotVal-val (car as))) (join-slots-same-p (cdr as) b1 widen)))))
 
   ;; Join two slot lists (intersection of equal offsets and widths, joining `AVal` values).
   (def- join-slots ((as (list SlotVal)) (bs (list SlotVal)) (widen bool) (acc (list SlotVal))) -> (list SlotVal)
     (if (null as) (reverse acc)
       (let* ((a (car as)) (b1 (slots-from bs (SlotVal-off a))))
         (join-slots (cdr as) b1 widen
-          (if-some (v (join-slot a b1 widen)) (cons (make-SlotVal (SlotVal-off a) (SlotVal-width a) v) acc) acc)))))
+          (if-some (v (join-slot a b1 widen)) (cons (if (eq v (SlotVal-val a)) a (SlotVal-with-val a v)) acc) acc)))))
 
   ;; True when `bud-st` establishes the `w26 (staged) + slot[168] (budget) <= E` drain invariant.
-  (def- bud-inv-p ((bs i64)) -> bool
+  (def bud-inv-p ((bs i64)) -> bool
     (or (fx= bs 1) (and (fx>= bs 1000) (fx< bs 2000)) (fx>= bs 4000)))
 
   ;; Join two `bud-st` drain-budget states soundly at a CFG merge.
@@ -304,10 +307,10 @@
            (same-ge (and (fx= (BState-ge-lhs a) (BState-ge-lhs b)) (fx= (BState-ge-rhs a) (BState-ge-rhs b))))
            (gl (if same-ge (BState-ge-lhs a) -1)) (gr (if same-ge (BState-ge-rhs a) -1))
            (bs (join-bud-st (BState-bud-st a) (BState-bud-st b)))
-           (same-r (or (eq ra rb) (fx= (join-diff ra rb 0 widen) 31))) (same-s (join-slots-same-p sa sb widen)))
+           (dr (if (eq ra rb) 31 (join-diff ra rb 0 widen))) (same-r (fx= dr 31)) (same-s (join-slots-same-p sa sb widen)))
       (if (and same-r same-s (fx= (fxshr fl 2) (fxshr fa 2)) (fx= gl (BState-ge-lhs a)) (fx= gr (BState-ge-rhs a))
                (fx= bs (BState-bud-st a))) a
-        (make-BState (if same-r ra (join-regs (vec-make 31 (AVTop)) ra rb 0 widen))
+        (make-BState (if same-r ra (join-regs (copy-regs ra) ra rb dr widen))
                      (if same-s sa (join-slots sa sb widen nil)) nil (NZNone) fl gl gr bs))))
 
   ;; Read GPR `r` from `regs` (`REG-ZR = 31` always returns `AVConst(0)`).
