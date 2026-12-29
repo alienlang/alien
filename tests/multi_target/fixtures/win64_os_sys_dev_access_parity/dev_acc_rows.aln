@@ -1,0 +1,331 @@
+(import observe :as o)
+(import os.dev_access :as d)
+
+;; Two arguments of base case `base` that change together: argument i runs over xs and argument j over ys.
+(struct Grid (base i64) (i i64) (xs (list i64)) (j i64) (ys (list i64)))
+
+;; One function under test with its base cases, extra values, arguments that change as one, grids and flag sets.
+(struct Root (name str) (f (fn ((vec i64)) i64)) (bases (list (vec i64))) (extra (list i64))
+  (twins (list (list i64)))
+        (grids (list Grid)) (flags (list (list i64))))
+
+;; Call f with the first n cells of v as its arguments.
+(defmacro spread (f v n &rest args)
+  (if (= n 0) `(,f ,@args) `(spread ,f ,v ,(- n 1) (at ,v ,(- n 1)) ,@args)))
+
+;; Wrap a function of n numbers that gives a number, or a truth value shown as 1 or 0.
+(defmacro number-of (f n) `(lambda ((v (vec i64))) -> i64 (spread ,f v ,n)))
+(defmacro truth-of (f n) `(lambda ((v (vec i64))) -> i64 (o/num (spread ,f v ,n))))
+
+;; The largest counter, less k.
+(def- top ((k i64)) -> i64 (fx- 4503599627370495 k))
+
+;; Count from a through b.
+(def- span ((a i64) (b i64)) -> (list i64) (if (fx> a b) nil (cons a (span (fx+ a 1) b))))
+
+;; List the multiples of size from a through b times size.
+(def- steps ((size i64) (a i64) (b i64)) -> (list i64)
+  (if (fx> a b) nil (cons (fx* size a) (steps size (fx+ a 1) b))))
+
+;; Arguments of a live device capability, without a lease, before the arguments of one request.
+(def- live ((more (vec i64))) -> (vec i64) (vec-append (vec 1 1 7 7 5 5 3 3 9 9 4 4 100 0 0) more))
+
+;; The same with the largest identifiers at time 0.
+(def- live-top ((more (vec i64))) -> (vec i64)
+  (vec-append (vec 1 1 (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) 0 0 0) more))
+
+;; Values that each argument takes: the ends of the counter range, the extra values and the neighbours of x.
+(def- near ((x i64) (extra (list i64))) -> (list i64)
+  (append (list -1 0 1 2 3 4 (top 1) (top 0) (fx+ (top 0) 1)) (append extra (list (fx- x 1) x (fx+ x 1)))))
+
+;; Put x at each listed place.
+(def- put-all ((v (vec i64)) (places (list i64)) (x i64)) -> (vec i64)
+  (if (null places) v (put-all (vec-set v (car places) x) (cdr places) x)))
+
+;; Put the low bits of n at the listed places, lowest bit first.
+(def- put-bits ((v (vec i64)) (places (list i64)) (n i64)) -> (vec i64)
+  (if (null places) v (put-bits (vec-set v (car places) (fxand n 1)) (cdr places) (fxshr n 1))))
+
+;; Results with each value of xs at the listed places.
+(def- line ((f (fn ((vec i64)) i64)) (v (vec i64)) (places (list i64)) (xs (list i64)) (acc (list i64))) -> str
+  (if (null xs) (o/runs (reverse acc)) (line f v places (cdr xs) (cons (f (put-all v places (car xs))) acc))))
+
+;; Join numbers with a separator.
+(def- join ((xs (list i64)) (sep str)) -> str (o/parts (lambda ((x i64)) -> str (str x)) xs sep))
+
+;; Print one row for the listed places, with a part for each base case.
+(def- place-row ((r Root) (places (list i64))) -> nil !io
+  (print (cat (root-name r) "-" (join places "+") "="
+              (o/parts (lambda ((v (vec i64))) -> str
+                         (line (root-f r) v places (near (at v (car places)) (root-extra r)) nil))
+                     (root-bases r) "/"))))
+
+;; Print one row for a grid, with a part for each value of its first argument.
+(def- grid-row ((r Root) (g Grid)) -> nil !io
+  (let ((v (nth (grid-base g) (root-bases r))))
+    (print (cat (root-name r) "-" (str (grid-base g)) ":" (str (grid-i g)) "*" (str (grid-j g)) "="
+                (o/parts (lambda ((x i64)) -> str (line (root-f r) (vec-set v (grid-i g) x) (list (grid-j g))
+                                                    (grid-ys g) nil))
+                       (grid-xs g) "/")))))
+
+;; Print one row with each setting of the listed flags, with a part for each base case.
+(def- flag-row ((r Root) (places (list i64))) -> nil !io
+  (print (cat (root-name r) "-bits-" (join places "+") "="
+              (o/parts (lambda ((v (vec i64))) -> str
+                       (o/runs (o/apply (lambda ((n i64)) -> i64 ((root-f r) (put-bits v places n)))
+                                 (span 0 (fx- (fxshl 1 (len places)) 1)))))
+                     (root-bases r) "/"))))
+
+;; Pick one item of a list with a noise value.
+(def- pick ((xs (list i64)) (state i64)) -> i64 (nth (fxmod (fxshr state 8) (len xs)) xs))
+
+;; Change two arguments of a base case that noise picks, n times.
+(def- mixed ((r Root) (state i64) (n i64) (acc (list i64))) -> str
+  (if (fx= n 0) (o/runs (reverse acc))
+    (let* ((a (o/noise state)) (b (o/noise a)) (c (o/noise b)) (e (o/noise c)) (g (o/noise e))
+           (v (nth (fxmod (fxshr a 8) (len (root-bases r))) (root-bases r)))
+           (i (fxmod (fxshr b 8) (len v))) (j (fxmod (fxshr e 8) (len v)))
+           (one (vec-set v i (pick (near (at v i) (root-extra r)) c)))
+           (two (vec-set one j (pick (near (at v j) (root-extra r)) g))))
+      (mixed r g (fx- n 1) (cons ((root-f r) two) acc)))))
+
+;; Print the rows of each function in turn.
+(def- root-rows ((rs (list Root))) -> i64 !io
+  (if (null rs) 0
+    (let ((r (car rs)))
+      (o/each (lambda ((i i64)) -> any (place-row r (list i))) (span 0 (fx- (len (car (root-bases r))) 1)))
+      (o/each (lambda ((places (list i64))) -> any (place-row r places)) (root-twins r))
+      (o/each (lambda ((g Grid)) -> any (grid-row r g)) (root-grids r))
+      (o/each (lambda ((places (list i64))) -> any (flag-row r places)) (root-flags r))
+      (print (cat (root-name r) "-mix=" (mixed r (len (root-name r)) 96 nil)))
+      (root-rows (cdr rs)))))
+
+;; Functions that decide on a device capability.
+(def- device-roots () -> (list Root)
+  (list
+    (make-root "chain" (truth-of d/os-dev-chain-alive 9)
+      (list (vec 0 0 0 0 0 0 0 0 0) (vec 1 31 0 0 0 0 0 0 0) (vec 2 31 31 0 0 0 0 0 0) (vec 3 31 31 31 0 0 0 0 0)
+            (vec 4 31 31 31 31 0 0 0 0) (vec 5 31 31 31 31 31 0 0 0) (vec 6 31 31 31 31 31 31 0 0)
+            (vec 7 31 31 31 31 31 31 31 0) (vec 8 31 31 31 31 31 31 31 31))
+      (list 7 8 9 30 31 32) nil nil nil)
+    (make-root "life" (truth-of d/os-dev-lifecycle-ok 15)
+      (list (live (vec)) (vec 1 1 7 7 5 5 3 3 9 9 4 4 100 200 0) (live-top (vec)))
+      nil (list (list 2 3) (list 4 5) (list 6 7) (list 8 9) (list 10 11) (list 12 13)) nil nil)
+    (make-root "mmio" (truth-of d/os-dev-mmio-map-ok 24)
+      (list (live (vec 0 3 3 8192 16384 12288 4096 0 0)) (live (vec 0 1 1 0 4096 0 4096 4096 8192))
+            (live (vec 0 63 3 4096 20480 12288 8192 4096 12288))
+            (live-top (vec 0 5 1 (top 8191) 4096 (top 8191) 4096 0 (top 8191))))
+      (append (list -4096 62 63 64 4095 4097) (steps 4096 1 6)) (list (list 21 22) (list 18 20))
+      (list (make-grid 2 20 (steps 4096 0 6) 21 (steps 4096 0 5))
+            (make-grid 2 22 (steps 4096 -1 6) 23 (steps 4096 -1 6))
+            (make-grid 1 18 (steps 4096 -1 2) 19 (steps 4096 1 4))
+            (make-grid 3 18 (list (top 12287) (top 8191) (top 4095)) 19 (steps 4096 1 3))
+            (make-grid 0 16 (span 0 7) 17 (span 0 4)))
+      nil)
+    (make-root "irq" (truth-of d/os-dev-irq-allowed-core 23)
+      (list (live (vec 2 8 20 0 1 1 1 1)) (live (vec 2 63 0 2047 2048 1 0 0)) (live (vec 2 15 31 1 3 0 0 0))
+            (live-top (vec 2 24 4 0 2 1 1 1)))
+      (list 7 8 9 15 16 17 30 31 32 62 63 64 2046 2047 2048 2049) (list (list 18 19))
+      (list (make-grid 1 17 (span -1 32) 21 (span 0 1)) (make-grid 0 18 (span -1 4) 19 (span -1 4))
+            (make-grid 1 16 (span 0 17) 20 (span 0 1)))
+      (list (list 20 21 22)))
+    (make-root "dma" (truth-of d/os-dev-dma-map-allowed-core 30)
+      (list (live (vec 3 7 4 8192 24576 12288 4096 3 0 5 5 1 63 0 1))
+            (live (vec 3 5 0 0 4096 0 4096 1 2 1 5 4 0 1 0))
+            (live-top (vec 3 63 31 4096 (top 4095) 4096 (top 8191) 2 2 1 (top 0) 0 63 0 1)))
+      (append (list -4096 5 6 7 30 31 32 62 63 64 4095 4097) (steps 4096 1 7))
+      (list (list 4 5 24 25) (list 4 5 25) (list 24 25) (list 19 20))
+      (list (make-grid 0 20 (steps 4096 1 6) 21 (steps 4096 0 5)) (make-grid 0 23 (span -1 4) 24 (list 0 1 5))
+            (make-grid 1 23 (span -1 4) 26 (span -1 5)) (make-grid 0 26 (span -1 5) 27 (list 0 62 63 64))
+            (make-grid 0 16 (span 0 8) 22 (span 0 4)) (make-grid 1 17 (span -1 32) 29 (span 0 1))
+            (make-grid 0 18 (steps 4096 1 4) 20 (steps 4096 1 4)))
+      nil)))
+
+;; Functions that narrow a grant to a child, a block range or one input domain.
+(def- grant-roots () -> (list Root)
+  (list
+    (make-root "derive" (truth-of d/os-dev-derive-allowed-core 32)
+      (list (live (vec 0 0 3 1 100 50 110 40 0 0 0 0 0 1 0 0 0))
+            (live (vec 2 2 15 8 0 0 0 0 2048 2048 30 30 7 8 0 1 127))
+            (live-top (vec 3 3 63 15 0 (top 0) 0 (top 0) 5 3 2 14 3 4 0 1 64))
+            (live (vec 2 2 48 48 9 9 9 9 7 0 12 28 1 2 0 0 5)))
+      (list 5 7 8 9 15 16 17 30 31 32 62 63 64 126 127 128 2047 2048 2049)
+      (list (list 15 16) (list 17 18) (list 19 21) (list 20 22) (list 23 24) (list 25 26))
+      (list (make-grid 0 15 (span -1 4) 16 (span -1 4)) (make-grid 0 25 (span -1 9) 26 (span -1 33))
+            (make-grid 0 27 (span -1 8) 28 (span -1 9))
+            (make-grid 0 21 (list 99 100 101 109 110 111 149 150 151) 22 (list 0 1 39 40 41 49 50 51))
+            (make-grid 1 26 (span 0 31) 30 (span 0 1)) (make-grid 3 18 (span 0 63) 30 (span 0 1))
+            (make-grid 0 17 (append (span -1 4) (span 62 65)) 18 (list -1 0 1 64))
+            (make-grid 1 19 (span -1 1) 20 (span -1 2)))
+      nil)
+    (make-root "blk" (truth-of d/os-dev-blk-range-ok 5)
+      (list (vec 100 200 150 50 200) (vec 0 (top 0) 0 65536 (top 0)) (vec 0 1 0 1 1))
+      (list 99 101 199 201 65535 65536 65537) (list (list 0 1) (list 1 4) (list 0 2))
+      (list (make-grid 0 2 (list 99 100 101 198 199 200 201) 3 (list 0 1 2 99 100 101))) nil)
+    (make-root "route" (truth-of d/os-dev-input-route-ok 17)
+      (list (vec 1 0 1 0 1 14 14 0 0 1 14 3 3 7 7 0 0) (vec 0 0 1 0 1 14 14 -1 -1 1 14 3 3 7 7 1 1)
+            (vec 1 0 1 1 0 8 0 0 8 1 8 3 3 7 7 0 0) (vec 1 0 1 0 0 9 0 9 0 1 9 3 3 7 7 1 0))
+      (list 8 9 14)
+      (list (list 5 10) (list 5 6 10) (list 5 7 10) (list 5 8 10) (list 11 12) (list 13 14) (list 5 6 7 8 10))
+      nil (list (list 0 3 4 15 16)))))
+
+;; Functions on time intervals and certificates.
+(def- time-roots () -> (list Root)
+  (let ((elapsed (list 0 1 2 999 1000 1001 499999 500000 500001 999999 1000000 1000001 1000000000 1000000001
+                       4398046511104))
+        (more (list 999 1000 1001 999999 1000001 4398046511103 4398046511104 4398046511105))
+        (rates (list 0 1 2 3 500 999 1000 1001))
+        (late (list (top 12) (top 11) (top 10) (top 9))))
+    (list
+      (make-root "sample" (truth-of d/os-time-sample-ok 8)
+        (list (vec 1 100 200 50 1 150 250 0) (vec 0 0 (top 0) 0 3 0 (top 0) 1) (vec 3 100 200 150 3 50 150 1)
+              (vec 2 10 20 0 2 20 30 0) (vec 1 100 100 100 2 500 600 0))
+        (list 99 100 101 149 150 151 199 200 201) (list (list 1 2) (list 5 6) (list 2 3))
+        (list (make-grid 1 0 (span -1 4) 4 (span -1 4))
+              (make-grid 0 5 (list 99 100 101 199 200 201 249 250) 6 (list 49 50 51 99 100 101 149 150 200))
+              (make-grid 4 3 (list 99 100 101 599 600 601) 6 (list 499 500 501 600))
+              (make-grid 1 4 (span 0 4) 7 (span -1 2)))
+        nil)
+      (make-root "merge-lo" (number-of d/os-time-merge-lo 5)
+        (list (vec 1 100 1 150 50) (vec 1 100 2 50 20) (vec 2 100 2 50 30) (vec 0 10 1 20 500))
+        (list 99 101 151) (list (list 0 2))
+        (list (make-grid 2 0 (span -1 4) 2 (span -1 4)) (make-grid 0 1 (span 149 151) 4 (span 149 152))) nil)
+      (make-root "merge-hi" (number-of d/os-time-merge-hi 4)
+        (list (vec 1 100 1 150) (vec 1 150 1 100) (vec 1 100 2 500)) (list 99 101 151) (list (list 0 2))
+        (list (make-grid 1 0 (span -1 4) 2 (span -1 4)) (make-grid 0 1 (span 149 151) 3 (span 149 151))) nil)
+      (make-root "lo-at" (number-of d/os-time-lo-at 4)
+        (list (vec 1000000 1000000 100 0) (vec 1000 999 1000 0) (vec (top 10) 10 0 0) (vec 5 4398046511104 1000 0)
+              (vec 1000 0 0 5000))
+        more nil
+        (list (make-grid 0 1 elapsed 2 rates) (make-grid 2 0 late 1 (span 9 12))
+              (make-grid 0 0 (list (top 1000000) (top 999900) (top 999899)) 2 (list 0 99 100 101)))
+        nil)
+      (make-root "hi-at" (number-of d/os-time-hi-at 3)
+        (list (vec 1000000 1000000 100) (vec 1000 999 1000) (vec (top 10) 10 0) (vec 5 4398046511104 1000)) more nil
+        (list (make-grid 0 1 elapsed 2 rates) (make-grid 2 0 late 1 (span 9 12))
+              (make-grid 0 0 (list (top 1000101) (top 1000100) (top 1000099)) 2 (span 99 101)))
+        nil)
+      (make-root "cert" (truth-of d/os-time-cert-ok 6)
+        (list (vec 2 100 200 50 300 2) (vec 3 0 (top 0) 0 (top 0) 3) (vec 3 100 200 100 200 2))
+        (list 99 101 199 201) (list (list 0 5) (list 1 2) (list 3 4))
+        (list (make-grid 1 0 (span -1 5) 5 (span -1 5))
+              (make-grid 2 1 (list 99 100 101 200 201) 2 (list 99 100 101 199 200 201)))
+        nil))))
+
+;; Functions that step the health tests of a noise source and release its output.
+(def- noise-roots () -> (list Root)
+  (list
+    (make-root "rct" (number-of d/os-rng-rct-next 3) (list (vec 1 1 3) (vec 1 0 2) (vec 65533 1 65535))
+      (list 65533 65535 65536)
+      nil
+      (list (make-grid 0 0 (span -1 6) 2 (span 0 7)) (make-grid 1 0 (span -1 6) 2 (span 0 7))
+            (make-grid 2 0 (span 65532 65535) 2 (span 65534 65536)))
+      nil)
+    (make-root "apt" (number-of d/os-rng-apt-next 5)
+      (list (vec 1 1 1 4 3) (vec 1 4095 0 4096 4096) (vec 5 10 1 64 6) (vec 1 1 0 2 2) (vec 4094 4094 1 4096 4096))
+      (list 5 6 7 63 64 4095 4096 4097) (list (list 0 1) (list 3 4))
+      (list (make-grid 0 0 (span -1 5) 1 (span -1 5)) (make-grid 0 1 (span 0 6) 3 (span 0 6))
+            (make-grid 0 3 (span 0 6) 4 (span 0 6)) (make-grid 2 0 (span 3 7) 4 (span 4 8))
+            (make-grid 4 3 (span 4095 4097) 4 (span 4095 4097)))
+      nil)
+    (make-root "release" (truth-of d/os-rng-release-ok 8)
+      (list (vec 256 1 0 1 7 7 1 0) (vec (top 0) 1 281474976710655 281474976710656 (top 0) (top 0) 1 0))
+      (list 255 256 257 281474976710655 281474976710656 281474976710657) (list (list 2 3) (list 4 5))
+      (list (make-grid 0 2 (span -1 4) 3 (span -1 4))) (list (list 1 6 7)))))
+
+;; Functions of the watchdog and of power transitions.
+(def- power-roots () -> (list Root)
+  (list
+    (make-root "alive" (truth-of d/os-wdt-client-alive 4)
+      (list (vec 1000 400 500 100) (vec 172800000 0 86400000 86400000) (vec 5 5 1 0) (vec (top 0) (top 0) 1 0)
+            (vec 0 0 1 0))
+      (list 399 401 86399999 86400000 86400001 172800000) (list (list 0 1))
+      (list (make-grid 2 0 (span 3 9) 1 (span 3 7)) (make-grid 2 2 (span 0 4) 0 (span 4 10))
+            (make-grid 2 3 (span -1 3) 0 (span 4 10)))
+      nil)
+    (make-root "pet" (truth-of d/os-wdt-pet-ok 8)
+      (list (vec 3 3 1 1 0 0 0 0) (vec 4096 4096 1 0 0 0 1 1) (vec 0 0 1 1 0 0 0 1)) (list 4095 4096 4097)
+      (list (list 0 1))
+      (list (make-grid 0 0 (span -1 3) 1 (span -1 3))) (list (list 2 3 4 5 6 7)))
+    (make-root "admit" (truth-of d/os-power-admit-ok 13)
+      (list (vec 1 5 5 3 3 7 7 1 1 0 0 0 0) (vec 1 (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) 2 3 1 1 1 0)
+            (vec 1 5 5 3 3 7 7 2 2 0 1 0 0))
+      nil (list (list 1 2) (list 3 4) (list 5 6)) (list (make-grid 0 7 (span -1 4) 8 (span -1 5)))
+      (list (list 0 9 10 11 12)))
+    (make-root "commit" (truth-of d/os-power-commit-ok 7)
+      (list (vec 1 1 1 1 0 5 0) (vec 2 0 0 0 1 1 1) (vec 1 1 1 1 0 (top 0) 0))
+      nil nil (list (make-grid 1 5 (span -1 3) 4 (span -1 2))) (list (list 1 2 3 4 6)))))
+
+;; Functions of the flash broker and its journal.
+(def- flash-roots () -> (list Root)
+  (list
+    (make-root "flash" (truth-of d/os-flash-op-ok 17)
+      (list (vec 1 5 7 4096 256 256 65536 131072 0 0 0 0 0 0 1 1 1)
+            (vec 2 512 256 4096 256 512 65536 131072 131840 (top 0) 1 0 0 0 0 0 0)
+            (vec 3 4096 4096 4096 1 1 8192 4096 4096 8192 0 0 0 0 0 0 0)
+            (vec 4 48 16 8192 16 64 8192 0 0 0 0 1 1 1 0 0 0)
+            (vec 2 0 8192 8192 8192 8192 8192 (top 16383) 0 (top 16383) 1 0 0 0 0 0 0)
+            (vec 3 4096 4096 4096 1 1 16384 4096 0 0 0 0 0 0 0 0 0)
+            (vec 2 0 1 4096 1 4 65536 131072 0 0 1 0 0 0 0 0 0) (vec 4 0 1 4096 1 4 65536 131072 0 0 0 1 1 1 0 0 0))
+      (list -4096 8 15 16 17 32 64 128 255 256 257 512 768 2048 4095 4096 4097 8192 12288 16384)
+      (list (list 1 2) (list 4 5) (list 3 6) (list 8 9))
+      (list (make-grid 1 1 (steps 128 -1 8) 2 (steps 128 0 6))
+            (make-grid 0 4 (list 1 2 3 4 8 4096 8192) 5 (list 1 2 3 4 8 4096 8192))
+            (make-grid 4 3 (list 2048 4096 8192 16384) 5 (list 2048 4096 8192 16384))
+            (make-grid 4 6 (steps 4096 1 5) 7 (list (top 4095) (top 8191) (top 12287) (top 16383) (top 20479)))
+            (make-grid 0 8 (append (span 131076 131078) (span 131083 131085)) 9
+                       (append (span 131076 131078) (span 131083 131085)))
+            (make-grid 0 1 (append (span 65527 65530) (span 65535 65536)) 2 (append (span 0 2) (span 6 9)))
+            (make-grid 2 1 (steps 4096 0 2) 0 (span 1 4)) (make-grid 6 1 (span 0 7) 2 (span 0 6))
+            (make-grid 7 1 (span 0 7) 2 (span 0 6)))
+      (list (list 10 11 12 13 14 15 16)))
+    (make-root "outcome" (number-of d/os-flash-outcome 7)
+      (list (vec 1 1 1 0 0 0 0) (vec 2 0 0 0 0 0 0) (vec 1 1 0 0 0 1 1) (vec 4 1 0 1 1 0 1)) (list 5) nil nil
+      (list (list 1 2 3 4 5 6)))
+    (make-root "blank" (truth-of d/os-ej-blank-cert 6)
+      (list (vec 1 1 0 0 0 1) (vec 1 1 1 32767 1 32768) (vec 1 1 1 5 5 8))
+      (list 5 7 8 9 32767 32768 32769) (list (list 3 4) (list 4 5))
+      (list (make-grid 2 2 (span -1 3) 4 (span -1 3)) (make-grid 2 3 (span 3 9) 4 (span 3 9))) (list (list 0 1)))
+    (make-root "replay" (number-of d/os-ej-cert-next 6)
+      (list (vec 0 0 16 5 0 1) (vec 1 4 16 5 4 16) (vec 2 16 16 4 0 4294967295) (vec 3 16 16 6 0 0)
+            (vec 2 32768 32768 3 0 0)
+            (vec 1 1 1 6 0 0) (vec 2 16 16 6 0 0))
+      (list 5 6 7 15 16 17 32767 32769 4294967295 4294967296) (list (list 1 2) (list 4 5))
+      (list (make-grid 3 0 (span -1 4) 3 (span 2 7)) (make-grid 1 4 (span 2 17) 5 (append (span 3 6) (span 15 17)))
+            (make-grid 6 0 (span -1 4) 1 (append (span -1 1) (span 15 17))) (make-grid 0 3 (span 2 7) 0 (span -1 4))
+            (make-grid 1 0 (span -1 4) 4 (span 3 5)))
+      nil)
+    (make-root "otp" (truth-of d/os-otp-advance-ok 3) (list (vec 0 0 1) (vec 65535 65535 65535) (vec 3 5 9))
+      (list 8 9 10 65534 65535 65536) (list (list 0 1) (list 1 2))
+      (list (make-grid 2 0 (span -1 10) 1 (span -1 10))) nil)))
+
+;; Functions that need the consent of a person.
+(def- sensor-roots () -> (list Root)
+  (list
+    (make-root "sensor" (truth-of d/os-sensor-on-ok 14)
+      (list (vec 1 2 0 0 7 7 3 3 4 4 6 6 10 11) (vec 1 1 1 0 7 7 3 3 4 4 6 6 10 11)
+            (vec 1 0 0 1 (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) 0 (top 0)))
+      nil (list (list 4 5) (list 6 7) (list 8 9) (list 10 11) (list 12 13))
+      (list (make-grid 0 1 (span -1 3) 2 (span 0 1)) (make-grid 0 1 (span -1 3) 3 (span 0 1))
+            (make-grid 0 12 (span -1 3) 13 (span -1 4)))
+      (list (list 2 3)))
+    (make-root "consent" (truth-of d/os-consent-ok 18)
+      (list (vec 1 5 5 3 3 7 7 1 1 2 2 6 6 8 8 1 10 11)
+            (vec 1 (top 0) (top 0) (top 0) (top 0) (top 0) (top 0) 1 1 (top 0) (top 0) (top 0) (top 0) (top 0)
+                 (top 0) 1 0 (top 0)))
+      nil (list (list 1 2) (list 3 4) (list 5 6) (list 9 10) (list 11 12) (list 13 14) (list 16 17))
+      (list (make-grid 0 16 (span -1 3) 17 (span -1 4))) (list (list 0 7 8 15)))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (print (cat "max=" (str (d/os-dev-max))))
+    (root-rows (device-roots))
+    (root-rows (grant-roots))
+    (root-rows (time-roots))
+    (root-rows (noise-roots))
+    (root-rows (power-roots))
+    (root-rows (flash-roots))
+    (root-rows (sensor-roots))
+    (print "complete")
+    0))

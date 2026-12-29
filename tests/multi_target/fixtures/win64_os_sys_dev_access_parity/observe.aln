@@ -1,0 +1,53 @@
+(module observe
+  (import str :as s)
+  (export noise num runs show texts parts apply each)
+
+  ;; Step a 32-bit linear congruential generator.
+  (def noise ((state i64)) -> i64 (fxand (fx+ (fx* state 69069) 1) 4294967295))
+
+  ;; Show a truth value as a number.
+  (def num ((x bool)) -> i64 (if x 1 0))
+
+  ;; Name a run of equal numbers; a run of one has no count.
+  (def- run-text ((x i64) (n i64)) -> str (if (fx= n 1) (str x) (cat (str x) "*" (str n))))
+
+  ;; Fold numbers into runs.
+  (def- run-loop ((xs (list i64)) (x i64) (n i64) (acc (list str))) -> str
+    (cond ((null xs) (s/join-nonempty (reverse (cons (run-text x n) acc)) ","))
+          ((fx= (car xs) x) (run-loop (cdr xs) x (fx+ n 1) acc))
+          (t (run-loop (cdr xs) (car xs) 1 (cons (run-text x n) acc)))))
+
+  ;; Show numbers as runs of equal ones.
+  (def runs ((xs (list i64))) -> str (if (null xs) "" (run-loop (cdr xs) (car xs) 1 nil)))
+
+  ;; Show the items of a list with spaces between them.
+  (def- show-list ((xs (list any)) (acc str)) -> str
+    (if (null xs) acc (show-list (cdr xs) (cat acc (if (equal acc "") "" " ") (show (car xs))))))
+
+  ;; Show cells i and up of a vector with spaces between them.
+  (def- show-cells ((v (vec any)) (i i64) (acc str)) -> str
+    (if (fx>= i (len v)) acc (show-cells v (fx+ i 1) (cat acc (if (fx= i 0) "" " ") (show (vec-ref v i))))))
+
+  ;; Show a value so that its type can be seen: 'text', number, t, nil, [vector] or (list).
+  (def show ((x any)) -> str
+    (cond ((null x) "nil")
+          ((eq x t) "t")
+          ((stringp x) (cat "'" x "'"))
+          ((vecp x) (cat "[" (show-cells x 0 "") "]"))
+          ((pairp x) (cat "(" (show-list x "") ")"))
+          (t (str x))))
+
+  ;; Texts of the items of a list.
+  (def (texts a) ((f (fn (a) str)) (xs (list a))) -> (list str)
+    (if (null xs) nil (cons (f (car xs)) (texts f (cdr xs)))))
+
+  ;; Join the texts of the items of a list with a separator.
+  (def (parts a) ((f (fn (a) str)) (xs (list a)) (sep str)) -> str (s/join-nonempty (texts f xs) sep))
+
+  ;; Results of f for each number of a list.
+  (def apply ((f (fn (i64) i64)) (xs (list i64))) -> (list i64)
+    (if (null xs) nil (cons (f (car xs)) (apply f (cdr xs)))))
+
+  ;; Run an action for each item of a list.
+  (def (each a) ((f (fn (a) any !io)) (xs (list a))) -> nil !io
+    (if (null xs) nil (progn (f (car xs)) (each f (cdr xs))))))

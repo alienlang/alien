@@ -1,0 +1,261 @@
+(import observe :as o)
+(import os.sys :as k)
+
+;; Print a named row.
+(def- row ((name str) (text str)) -> nil !io (print (cat name "=" text)))
+
+;; Print one row for each text, numbered from i on.
+(def- text-rows ((name str) (i i64) (xs (list str)) (f (fn (str) str))) -> i64 !io
+  (if (null xs) i
+    (progn (row (cat name "-" (str i)) (f (car xs))) (text-rows name (fx+ i 1) (cdr xs) f))))
+
+;; Print one row for each trap result, numbered from i on.
+(def- value-rows ((name str) (i i64) (xs (list any))) -> i64 !io
+  (if (null xs) i
+    (progn (row (cat name "-" (str i)) (o/show (car xs))) (value-rows name (fx+ i 1) (cdr xs)))))
+
+;; Show each item with spaces between them.
+(def- shown ((xs (list any))) -> str (o/parts (lambda ((x any)) -> str (o/show x)) xs " "))
+
+;; The largest counter.
+(def- top () -> i64 4503599627370495)
+
+;; Change the last byte of a text by n.
+(def- bend ((s str) (n i64)) -> str
+  (let ((m (fx- (len s) 1))) (cat (sub s 0 m) (bytes-byte (fx+ (byte s m) n)))))
+
+;; Whether each text is accepted.
+(def- hits ((f (fn (str) bool)) (xs (list str))) -> str (o/runs (flags f xs)))
+(def- flags ((f (fn (str) bool)) (xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (o/num (f (car xs))) (flags f (cdr xs)))))
+
+;; Whether each value is accepted.
+(def- fits ((f (fn (any) bool)) (xs (list any)) (acc (list i64))) -> str
+  (if (null xs) (o/runs (reverse acc)) (fits f (cdr xs) (cons (o/num (f (car xs))) acc))))
+
+;; Rights, limits, names and the two range checks.
+(def- constant-rows () -> nil !io
+  (let ((others (list nil "1" t (vec 1))))
+    (progn
+      (row "right-r" (str (k/os-right-r)))
+      (row "right-w" (str (k/os-right-w)))
+      (row "right-x" (str (k/os-right-x)))
+      (row "right-s" (str (k/os-right-s)))
+      (row "right-v" (str (k/os-right-v)))
+      (row "right-g" (str (k/os-right-g)))
+      (row "right-k" (str (k/os-right-k)))
+      (row "right-i" (str (k/os-right-i)))
+      (row "oneshot" (str (k/os-cap-flag-oneshot)))
+      (row "profile" (str (k/os-profile-all)))
+      (row "counter-max" (str (k/os-ctr-max)))
+      (row "op-move" (k/OP-IPC-SEND-MOVE-GEN-PROV))
+      (row "op-ticket" (k/OP-IPC-SEND-TICKET-EVENT-PROV))
+      (row "rights" (fits k/os-rights-p (append (list -2 -1 0 1 2 127 128 254 255 256 257 511) others) nil))
+      (row "counter" (fits k/os-ctr-p (append (counters) others) nil))
+      (row "counter-next" (o/runs (o/apply k/os-ctr-next (counters)))))))
+
+;; Numbers around both ends of the counter range.
+(def- counters () -> (list i64)
+  (list -2 -1 0 1 2 (fx- (top) 2) (fx- (top) 1) (top) (fx+ (top) 1) (fx+ (top) 2)))
+
+;; Error codes in the order of the registry.
+(def- codes () -> (list str)
+  (list "ERR_ARG" "ERR_PATH" "ERR_RIGHTS" "ERR_REVOKED" "ERR_STALE" "ERR_PRINCIPAL" "ERR_STATE" "ERR_MOVED"
+        "ERR_PERM" "ERR_ENOENT" "ERR_EXIST" "ERR_CAS" "ERR_QUOTA" "ERR_RO" "ERR_ONESHOT" "ERR_DST" "ERR_SIZE"
+        "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND" "ERR_CORRUPT" "ERR_SIG" "ERR_ROLLBACK" "ERR_DEV_FAULT"
+        "ERR_DEV_TIMEOUT" "ERR_NET_RESET" "ERR_NET_TIMEOUT" "ERR_NET_PROTO"))
+
+;; Print one row for each code: the code with and without a detail, then eleven texts close to it.
+(def- code-rows ((xs (list str)) (next (list str))) -> i64 !io
+  (if (null xs) 0
+    (let* ((c (car xs)) (n (len c)) (after (if (null next) (car (codes)) (car next)))
+           (right (list c (cat c ": detail") (cat c " detail") (cat c ":")))
+           (wrong (list (sub c 1 n) (sub c 0 (fx- n 1)) (cat c "S") (cat "X" c) (cat "X" (sub c 1 n))
+                        (string-downcase c) (cat c "|") (cat "|" c) (cat c "|" after) (bend c -1) (bend c 1))))
+      (row (cat "code-" c) (cat (hits k/os-err-known-p (append right wrong)) " "
+                                (o/parts (lambda ((e str)) -> str (o/show (k/os-err-code e))) right " ")))
+      (code-rows (cdr xs) (if (null next) nil (cdr next))))))
+
+;; Errors whose first word is odd, and the values that build and wrap errors.
+(def- error-rows () -> nil !io
+  (progn
+    (text-rows "head" 0
+      (list "" "E" "|" "||" ":" " " ": x" " x" "ERR_" "ERR_NOPE" "ERR_ARG;x" "ERR_ARG\tx" "ERR_ARG x: y"
+            "ERR_ARG: x y"
+            "ERR_ARG9: x" "ERR_ARG!x" "a:b c" "a b:c")
+      (lambda ((e str)) -> str (cat (str (o/num (k/os-err-known-p e))) " " (o/show (k/os-err-code e)))))
+    (row "err" (shown (list (k/os-err "ERR_ARG" "bad slot") (k/os-err "" "") (k/os-err "a" ""))))
+    (row "ok" (shown (list (k/os-ok 7 "v") (k/os-ok "k" nil))))
+    (row "fail" (shown (list (k/os-fail 7 "ERR_RO" "latched") (k/os-fail nil "" ""))))))
+
+;; Names of the operations: one row for each with seven texts close to it, and the count.
+(def- name-rows ((name str) (xs (list str))) -> nil !io
+  (progn
+    (text-rows name 0 xs
+      (lambda ((op str)) -> str
+        (cat op " " (hits k/os-op-known-p
+                      (list op (sub op 0 (fx- (len op) 1)) (sub op 1 (len op)) (cat op "s") (cat "x" op)
+                            (cat (bytes-byte (fx- (byte op 0) 32)) (sub op 1 (len op))) (cat op " ")
+                            (bend op 1))))))
+    (row (cat name "-count") (str (len xs)))))
+
+;; The caller of each trap.
+(def- caller () -> k/Principal (k/make-principal 9 "app" 3))
+
+;; Driver whose trap gives r and whose drain gives e.
+(def- fixed ((r (vec any)) (e (vec any))) -> k/OsDriver
+  (k/make-osdriver "drv" 127 (lambda ((kst any) (p k/Principal) (op str) (args (vec any))) -> (vec any) r)
+    (lambda ((kst any)) -> (vec any) e)))
+
+;; Driver whose trap returns its state and what it was given.
+(def- echo () -> k/OsDriver
+  (k/make-osdriver "echo" 1
+    (lambda ((kst any) (p k/Principal) (op str) (args (vec any))) -> (vec any)
+      (vec kst t (vec kst (k/principal-boot-id p) (k/principal-dom p) (k/principal-gen p) op args)))
+    (lambda ((kst any)) -> (vec any) (vec kst (vec)))))
+
+;; Trap result of a driver that gives r, for state 7.
+(def- trapped ((r (vec any))) -> str (o/show (k/os-trap (fixed r (vec)) 7 (caller) "op" (vec))))
+
+;; Drain result of a driver that gives e, for state 7.
+(def- drained ((e (vec any))) -> str (o/show (k/os-drain (fixed (vec) e) 7)))
+
+;; Results that a driver may give, and results that must be refused.
+(def- trap-rows () -> nil !io
+  (progn
+    (row "trap-ok" (o/parts trapped (list (vec 8 t "v") (vec 8 t nil) (vec 8 t (vec 1 2))) " "))
+    (row "trap-failed" (o/parts trapped (list (vec 8 nil "ERR_RO: x") (vec 8 nil "")) " "))
+    (row "trap-malformed"
+      (o/parts trapped (list (vec) (vec 8 t) (vec 8 t 1 2) (vec 8 1 "v") (vec 8 "t" "v") (vec 8 nil nil)
+                             (vec 8 nil 5)
+                             (vec 8 nil t) (vec 8 nil (vec "v"))) " "))
+    (row "trap-order" (o/show (k/os-trap (echo) 7 (caller) "op" (vec 1 2))))
+    (row "drain-ok" (o/parts drained (list (vec 8 (vec "e1" "e2")) (vec 8 (vec))) " "))
+    (row "drain-malformed" (o/parts drained (list (vec) (vec 8) (vec 8 (vec) 1) (vec 8 nil) (vec 8 "e") (vec 8 5))
+                                    " "))))
+
+;; Show a handle with its two parts.
+(def- handle ((h str)) -> str (cat (o/show h) " " (o/show (k/os-handle-fid h)) " " (str (k/os-handle-gen h))))
+
+;; Handles with odd generations, handles without one, and handles that were built.
+(def- handle-rows () -> i64 !io
+  (progn
+    (text-rows "handle" 0
+      (append
+        (o/texts (lambda ((g str)) -> str (cat "frame@" g))
+          (list "0" "1" "9" "10" "90" "00" "01" "007" "" "b" "1b" "b1" "1b1" " 1" "1 " "-1" "+1" "/" "1/" "/1" ":"
+                "1:" ":1"
+                "1.0" "0x1" (str (fx- (top) 1)) (str (top)) (str (fx+ (top) 1)) "9999999999999999"
+                "10000000000000000"
+                (cat "0" (str (top))) "99999999999999999999" "1@2" "@1" "18446744073709551621"))
+        (list "@5" "@" "" "frame" "f@0" "12@34" "a b@6" "@@1" "@a@1" "7"))
+      handle)
+    (text-rows "handle-id" 0
+      (list (k/os-handle-id "fr0" 0) (k/os-handle-id "fr1" 1) (k/os-handle-id "fr2" 10) (k/os-handle-id "fr3" (top))
+            (k/os-handle-id "fr4" -1))
+      handle)))
+
+;; Show a vector as a list, with one more item, and then again to see that it did not change.
+(def- vector-row ((name str) (v (vec any)) (x any)) -> nil !io
+  (let* ((xs (k/os-vec-list v)) (more (k/os-vec-push v x)))
+    (row (cat "vector-" name) (cat (o/show xs) " " (o/show more)
+                                   (if (equal name "mixed") "" (cat " " (o/show v)))))))
+
+;; Vectors of several lengths.
+(def- vector-rows () -> nil !io
+  (progn
+    (vector-row "0" (vec) "new")
+    (vector-row "1" (vec 1) "new")
+    (vector-row "2" (vec 1 2) "new")
+    (vector-row "3" (vec 1 2 3) "new")
+    (vector-row "17" (vec 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17) "new")
+    (vector-row "mixed" (vec nil "a" (vec 1) t) nil)))
+
+;; Show the value of a key, or - when the key is missing.
+(def- entry ((m (map str any)) (key str)) -> str (cat key ":" (if (map-has m key) (o/show (get m key)) "-")))
+
+;; Show an effect by its keys and their count.
+(def- effect ((kind str) (kvs (list any))) -> str
+  (let ((m (k/os-effect kind kvs)))
+    (cat (o/parts (lambda ((key str)) -> str (entry m key)) (list "kind" "a" "b" "c") " ") " " (str (len m)))))
+
+;; Effects from full, cut and repeated pairs.
+(def- effect-rows () -> nil !io
+  (progn
+    (row "effect-0" (effect "net" nil))
+    (row "effect-1" (effect "net" (list "a")))
+    (row "effect-2" (effect "net" (list "a" 1)))
+    (row "effect-3" (effect "net" (list "a" 1 "b")))
+    (row "effect-4" (effect "net" (list "a" 1 "b" "two")))
+    (row "effect-5" (effect "net" (list "a" 1 "b" nil "c" (vec 3))))
+    (row "effect-6" (effect "net" (list "a" 1 "a" 2)))
+    (row "effect-7" (effect "net" (list "kind" "disk" "b" 5)))))
+
+;; Principals, drivers and their predicates.
+(def- struct-rows () -> nil !io
+  (let ((p (caller)) (d (fixed (vec) (vec))))
+    (progn
+      (row "principal"
+        (shown (list (k/os-principal-str p) (k/os-principal-str (k/make-principal 0 "" 0))
+                     (k/os-principal-str (k/make-principal (top) "a" -1)) (k/principal-boot-id p)
+                     (k/principal-dom p)
+                     (k/principal-gen p))))
+      (row "driver" (shown (list (k/osdriver-name d) (k/osdriver-profile d))))
+      (row "kinds" (o/parts (lambda ((b bool)) -> str (str (o/num b)))
+                     (list (k/principal-p p) (k/principal-p d) (k/principal-p 7) (k/osdriver-p p) (k/osdriver-p d)
+                           (k/osdriver-p 7)) " ")))))
+
+;; What each typed call hands to the driver.
+(def- calls ((d k/OsDriver) (p k/Principal)) -> (list any)
+  (list
+    (k/sys-mem-alloc-pages d 7 p 2 "label" "data")
+    (k/sys-mem-unmap d 7 p "h1")
+    (k/sys-dma-alloc-pinned d 7 p "s1" 4)
+    (k/sys-cap-derive d 7 p "s1" "to" 5 1 "arg" "/pre")
+    (k/sys-cap-revoke d 7 p "s1" "obj")
+    (k/sys-cap-inspect d 7 p "s1")
+    (k/sys-ipc-send-move d 7 p "s1" "h1" "dst")
+    (k/sys-ipc-send-move-gen-prov d 7 p "s1" "h1" "dst" 12)
+    (k/sys-ipc-send-ticket-event-prov d 7 p "s1" "dst" 12 (vec 1 "p"))
+    (k/sys-ipc-recv d 7 p "s1")
+    (k/sys-ipc-wait d 7 p "s1")
+    (k/sys-domain-spawn d 7 p "name" "role")
+    (k/sys-domain-kill d 7 p "name")
+    (k/sys-irq-register d 7 p "s1")
+    (k/sys-irq-ack d 7 p "s1")
+    (k/sys-clock-ns d 7 p)
+    (k/sys-yield d 7 p 6)
+    (k/svc-fs-read d 7 p "s1" "/p")
+    (k/svc-fs-stat d 7 p "s1" "/p")
+    (k/svc-fs-write d 7 p "s1" "/p" "data" 9 11 t)
+    (k/svc-fs-list d 7 p "s1" "/p")
+    (k/svc-frame-read d 7 p "h1")
+    (k/svc-dom-info d 7 p "s1")
+    (k/svc-ipc-reserve-move d 7 p "s1" "h1" "dst")
+    (k/svc-ipc-commit-detach d 7 p "x1")
+    (k/svc-ipc-abort-move d 7 p "x1")
+    (k/svc-ipc-release-frame d 7 p "h1")
+    (k/svc-domain-begin-crash d 7 p "dom")
+    (k/svc-domain-begin-recovery d 7 p "dom")
+    (k/svc-domain-finish-respawn d 7 p "dom")
+    (k/svc-domain-fail d 7 p "dom")
+    (k/svc-latch-ro d 7 p)))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (constant-rows)
+    (code-rows (codes) (cdr (codes)))
+    (error-rows)
+    (name-rows "syscall" (k/os-syscall-names))
+    (name-rows "service" (k/os-service-names))
+    (row "known-other" (hits k/os-op-known-p (list "" "_" "yield_" "mem" "ipc_send" "dev_" "|yield|" "fs_"
+                                                   "os_trap")))
+    (trap-rows)
+    (handle-rows)
+    (vector-rows)
+    (effect-rows)
+    (struct-rows)
+    (value-rows "call" 0 (calls (echo) (caller)))
+    (print "complete")
+    0))
