@@ -1,0 +1,1037 @@
+;;; Comprehensive tests for lib/checked_data_mods/duration_checked.aln (strict zero-capability
+;;; validator + canonical ISO 8601 emitter). Covers:
+;;; - strict ISO 8601 grammar, calendar Y/M rejection without FLAG_ALLOW_CALENDAR_YM,
+;;;   weeks-alone, sign gating, comma fractions, >9 fraction digits, INT64 boundaries
+;;; - strict Go/Prometheus human units, all units, micro sign, duplicate gating, overflow
+;;; - start > 0 absolute error offsets for every error code -1..-6
+;;; - calendar Y/M semantics (slot [0] is only the exact clock part; plus
+;;;   duration-meta-has-calendar? / duration-meta-exact-ns? predicates)
+;;; - every error code at start 0 and behind a non-NUL 0xFF prefix, start -2^60
+;;;   failing closed, and a 50,000-trial differential round-trip oracle
+;;; - next-GC meta reuse, short meta, bad args, emitter canaries, round-trip, planted faults
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import duration_checked :as dc)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": string mismatch"))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh `!u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[p..n)` into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Copy `src[soff+i..soff+n)` into `dst[doff+i..doff+n)`.
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-into ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> !u8-vec
+  (clone-into-loop src soff dst doff 0 n))
+
+;; Fill `out[0..n)` with byte `b`.
+(def- fill-loop ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-loop (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; Build doc buffer with `plen` leading 0xFF prefix bytes, then the doc bytes.
+(def- prefixed ((doc str) (plen i64)) -> u8-vec
+  (let* ((d (str->u8 doc))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (fill-loop (u8-vec-make (fx+ plen n) 255) 0 plen 255)))
+    (clone-into d 0 v plen n)))
+
+;; Overwrite byte at `i` of the `doc` string bytes with `b` (fresh vec).
+(def- doc-set ((doc str) (i i64) (b i64)) -> u8-vec
+  (let* ((v (str->u8 doc))
+         (n (u8-vec-len v))
+         ((out !u8-vec) (clone-into v 0 (u8-vec-make n 0) 0 n)))
+    (u8-vec-set out i b)))
+
+;; Fresh vec of length `n` holding bytes `b0..b3` in order (for raw UTF-8 probes).
+(def- u8-4 ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 4 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1))
+         ((v3 !u8-vec) (u8-vec-set v2 2 b2))
+         ((v4 !u8-vec) (u8-vec-set v3 3 b3)))
+    v4))
+
+;; Fresh vec of length 3 holding bytes `b0..b2` (for truncated micro probes).
+(def- u8-3 ((b0 i64) (b1 i64) (b2 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 3 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1))
+         ((v3 !u8-vec) (u8-vec-set v2 2 b2)))
+    v3))
+
+;; Fresh vec of length 7 holding bytes `b0..b6` (for duplicate micro probes).
+(def- u8-7 ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64) (b5 i64) (b6 i64)) -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 7 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 b0))
+         ((v2 !u8-vec) (u8-vec-set v1 1 b1))
+         ((v3 !u8-vec) (u8-vec-set v2 2 b2))
+         ((v4 !u8-vec) (u8-vec-set v3 3 b3))
+         ((v5 !u8-vec) (u8-vec-set v4 4 b4))
+         ((v6 !u8-vec) (u8-vec-set v5 5 b5))
+         ((v7 !u8-vec) (u8-vec-set v6 6 b6)))
+    v7))
+
+;; Fill `out[0..10000)` with `0s` repeated 5000 times (byte 48,115 pairs).
+(def- fill-0s-loop ((out !u8-vec) (i i64)) -> !u8-vec
+  (if (fx>= i 5000)
+    out
+    (fill-0s-loop (u8-vec-set (u8-vec-set out (fx* i 2) 48) (fx+ (fx* i 2) 1) 115) (fx+ i 1))))
+
+;; Fresh `0s` x5000 buffer (10000 bytes) for the Wasm32 compact stack stress test.
+(def- make-0s-5000 () -> u8-vec
+  (fill-0s-loop (u8-vec-make 10000 0) 0))
+
+;; Polluted 12-slot meta with raw lane `v` in every accessor slot (10,9,2,3).
+(def- polluted-meta ((v int)) -> !i64-vec
+  (let* (((m0 !i64-vec) (dc/duration-meta-new))
+         ((m1 !i64-vec) (i64-vec-set m0 10 v))
+         ((m2 !i64-vec) (i64-vec-set m1 9 v))
+         ((m3 !i64-vec) (i64-vec-set m2 2 v))
+         ((m4 !i64-vec) (i64-vec-set m3 3 v)))
+    m4))
+
+;; Polluted meta with valid rc (slot 10 = 0) but extreme lanes in 9/2/3.
+(def- polluted-cal-meta ((v int)) -> !i64-vec
+  (let* (((m0 !i64-vec) (dc/duration-meta-new))
+         ((m1 !i64-vec) (i64-vec-set m0 10 0))
+         ((m2 !i64-vec) (i64-vec-set m1 9 v))
+         ((m3 !i64-vec) (i64-vec-set m2 2 v))
+         ((m4 !i64-vec) (i64-vec-set m3 3 v)))
+    m4))
+
+;; ISO validate `v` at `0` with `flags`; return rc.
+(def- irc ((v &u8-vec) (flags i64)) -> i64
+  (dc/duration-iso-validate v 0 (u8-vec-len v) flags))
+
+;; ISO validate string `s` with `flags`; return rc.
+(def- ircs ((s str) (flags i64)) -> i64
+  (irc (str->u8 s) flags))
+
+;; ISO validate `v` at `0` with `flags` and fresh meta; return `meta[slot]`.
+(def- islot ((v &u8-vec) (flags i64) (slot i64)) -> i64
+  (let (((m !i64-vec) (dc/duration-iso-validate-into v 0 (u8-vec-len v) flags (dc/duration-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; ISO validate string `s` with `flags` and fresh meta; return `meta[slot]`.
+(def- islots ((s str) (flags i64) (slot i64)) -> i64
+  (islot (str->u8 s) flags slot))
+
+;; Human validate `v` at `0` with `flags`; return rc.
+(def- hrc ((v &u8-vec) (flags i64)) -> i64
+  (dc/duration-human-validate v 0 (u8-vec-len v) flags))
+
+;; Human validate string `s` with `flags`; return rc.
+(def- hrcs ((s str) (flags i64)) -> i64
+  (hrc (str->u8 s) flags))
+
+;; Human validate `v` at `0` with `flags` and fresh meta; return `meta[slot]`.
+(def- hslot ((v &u8-vec) (flags i64) (slot i64)) -> i64
+  (let (((m !i64-vec) (dc/duration-human-validate-into v 0 (u8-vec-len v) flags (dc/duration-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; Human validate string `s` with `flags` and fresh meta; return `meta[slot]`.
+(def- hslots ((s str) (flags i64) (slot i64)) -> i64
+  (hslot (str->u8 s) flags slot))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; Valid ISO grammar, flags, error messages, and predicates.
+(def test-valid-iso () -> i64
+  (progn
+    (check-eq "iso-pt0" (ircs "PT0S" 0) 0)
+    (check-eq "iso-p1d" (ircs "P1D" 0) 0)
+    (check-eq "iso-pt1s" (ircs "PT1S" 0) 0)
+    (check-eq "iso-full" (ircs "P1Y2M3DT4H5M6.7S" 4) 0)
+    (check-eq "iso-full-total" (islots "P1Y2M3DT4H5M6.7S" 4 0) 273906700000000)
+    (check-eq "iso-full-ym" (islots "P1Y2M3DT4H5M6.7S" 4 2) 1)
+    (check-eq "iso-full-mo" (islots "P1Y2M3DT4H5M6.7S" 4 3) 2)
+    (check-eq "iso-full-day" (islots "P1Y2M3DT4H5M6.7S" 4 4) 3)
+    (check-eq "iso-full-hr" (islots "P1Y2M3DT4H5M6.7S" 4 5) 4)
+    (check-eq "iso-full-min" (islots "P1Y2M3DT4H5M6.7S" 4 6) 5)
+    (check-eq "iso-full-sec" (islots "P1Y2M3DT4H5M6.7S" 4 7) 6)
+    (check-eq "iso-full-sub" (islots "P1Y2M3DT4H5M6.7S" 4 8) 700000000)
+    (check-eq "iso-full-kind" (islots "P1Y2M3DT4H5M6.7S" 4 9) 0)
+    (check-eq "iso-full-off" (islots "P1Y2M3DT4H5M6.7S" 4 11) 16)
+    (check-eq "iso-mins" (ircs "PT1M" 0) 0)
+    (check-eq "iso-mins-total" (islots "PT1M" 0 0) 60000000000)
+    (check-eq "iso-frac-dot" (islots "PT1.5S" 0 0) 1500000000)
+    (check-eq "iso-frac-comma" (islots "PT1,5S" 8 0) 1500000000)
+    (check-eq "iso-frac-9" (islots "PT0.000000001S" 0 0) 1)
+    (check-eq "iso-signed-neg" (islots "-PT1S" 1 0) -1000000000)
+    (check-eq "iso-signed-neg-sign" (islots "-PT1S" 1 1) -1)
+    (check-eq "iso-signed-pos" (islots "+PT1S" 1 0) 1000000000)
+    (check-eq "iso-weeks" (islots "P2W" 2 0) 1209600000000000)
+    (check-eq "iso-weeks-days" (islots "P2W" 2 4) 14)
+    (check-eq "iso-cal-only" (islots "P1Y2M" 4 0) 0)
+    (check-eq "iso-cal-kind" (islots "P1Y2M" 4 9) 0)
+    (check-eq "iso-pred-true" (if (dc/duration-iso-valid? (str->u8 "P1DT2H") 0 6 0) 0 -1) 0)
+    (check-eq "iso-pred-false" (if (dc/duration-iso-valid? (str->u8 "P") 0 1 0) 0 -1) -1)
+    (check-true "err-msg-0" (equal (dc/duration-err-msg 0) "ok"))
+    (check-true "err-msg-1" (equal (dc/duration-err-msg -1) "bad arguments, bounds, flags, or short meta"))
+    (check-true "err-msg-2" (equal (dc/duration-err-msg -2) "empty or missing duration value"))
+    (check-true "err-msg-3" (equal (dc/duration-err-msg -3) "grammar violation (designator, order, duplicate, or trailing bytes)"))
+    (check-true "err-msg-4" (equal (dc/duration-err-msg -4) "calendar year/month without FLAG_ALLOW_CALENDAR_YM"))
+    (check-true "err-msg-5" (equal (dc/duration-err-msg -5) "i64 nanosecond overflow"))
+    (check-true "err-msg-6" (equal (dc/duration-err-msg -6) "fraction syntax error"))
+    (check-true "err-msg-unk" (equal (dc/duration-err-msg 99) "unknown duration_checked error"))
+    (check-eq "flag-signed" (dc/duration-flag-allow-signed) 1)
+    (check-eq "flag-weeks" (dc/duration-flag-allow-weeks) 2)
+    (check-eq "flag-ym" (dc/duration-flag-allow-calendar-ym) 4)
+    (check-eq "flag-comma" (dc/duration-flag-allow-comma-frac) 8)
+    (check-eq "flag-micro" (dc/duration-flag-allow-micro) 16)
+    (check-eq "flag-strict" (dc/duration-flag-human-strict) 32)
+    (check-true "fresh-rc" (fx= (dc/duration-meta-rc (dc/duration-meta-new)) -1))
+    0))
+
+;; ISO hostile rejections: every grammar, fraction, calendar and sign failure class.
+(def test-iso-hostile () -> i64
+  (progn
+    (check-eq "iso-empty" (ircs "" 0) -2)
+    (check-eq "iso-bare-p" (ircs "P" 0) -2)
+    (check-eq "iso-bare-pt" (ircs "PT" 0) -2)
+    (check-eq "iso-bare-p-off" (islots "P" 0 11) 1)
+    (check-eq "iso-bare-sign" (ircs "-" 1) -2)
+    (check-eq "iso-bare-sign-off" (islots "-" 1 11) 1)
+    (check-eq "iso weeks-mixed" (ircs "P1WT2H" 2) -3)
+    (check-eq "iso-weeks-mixed-off" (islots "P1WT2H" 2 11) 3)
+    (check-eq "iso-out-of-order" (ircs "PT5S1H" 0) -3)
+    (check-eq "iso-out-of-order-off" (islots "PT5S1H" 0 11) 5)
+    (check-eq "iso-dup-h" (ircs "PT1H2H" 0) -3)
+    (check-eq "iso-dup-s" (ircs "PT1S1S" 0) -3)
+    (check-eq "iso-dup-s-off" (islots "PT1S1S" 0 11) 5)
+    (check-eq "iso-dup-d" (ircs "P1D1D" 0) -3)
+    (check-eq "iso-dup-d-off" (islots "P1D1D" 0 11) 4)
+    (check-eq "iso-colon" (ircs "P1:30D" 0) -3)
+    (check-eq "iso-colon-off" (islots "P1:30D" 0 11) 2)
+    (check-eq "iso-dup-h-off" (islots "PT1H2H" 0 11) 5)
+    (check-eq "iso-order-m" (ircs "PT1M1H" 0) -3)
+    (check-eq "iso-frac-empty" (ircs "PT1.S" 0) -6)
+    (check-eq "iso-frac-empty-off" (islots "PT1.S" 0 11) 4)
+    (check-eq "iso-frac-10" (ircs "PT1.1234567890S" 0) -6)
+    (check-eq "iso-frac-10-off" (islots "PT1.1234567890S" 0 11) 13)
+    (check-eq "iso-comma-noflag" (ircs "PT1,5S" 0) -6)
+    (check-eq "iso-comma-noflag-off" (islots "PT1,5S" 0 11) 3)
+    (check-eq "iso-cal-y" (ircs "P1Y" 0) -4)
+    (check-eq "iso-cal-y-off" (islots "P1Y" 0 11) 2)
+    (check-eq "iso-cal-m" (ircs "P1M" 0) -4)
+    (check-eq "iso-cal-m-off" (islots "P1M" 0 11) 2)
+    (check-eq "iso-weeks-noflag" (ircs "P1W" 0) -3)
+    (check-eq "iso-sign-noflag" (ircs "-PT1S" 0) -3)
+    (check-eq "iso-sign-noflag-off" (islots "-PT1S" 0 11) 0)
+    (check-eq "iso-sign-noflag-p" (ircs "+PT1S" 0) -3)
+    (check-eq "iso-leading-ws" (ircs " PT1S" 0) -3)
+    (check-eq "iso-leading-ws-off" (islots " PT1S" 0 11) 0)
+    (check-eq "iso-trailing-ws" (ircs "PT1S " 0) -3)
+    (check-eq "iso-trailing-ws-off" (islots "PT1S " 0 11) 4)
+    (check-eq "iso-trailing-junk" (ircs "PT1S1x" 0) -3)
+    (check-eq "iso-trailing-junk-off" (islots "PT1S1x" 0 11) 5)
+    (check-eq "iso-lower" (ircs "pt1s" 0) -3)
+    (check-eq "iso-lower-off" (islots "pt1s" 0 11) 0)
+    (check-eq "iso-nul" (irc (doc-set "PT1S" 3 0) 0) -3)
+    (check-eq "iso-nul-off" (islot (doc-set "PT1S" 3 0) 0 11) 3)
+    (check-eq "iso-hff" (irc (doc-set "PT1S" 3 255) 0) -3)
+    (check-eq "iso-frac-h" (ircs "PT1.5H" 0) -6)
+    (check-eq "iso-frac-h-off" (islots "PT1.5H" 0 11) 3)
+    (check-eq "iso-date-after-t" (ircs "PT1D" 0) -3)
+    (check-eq "iso-trail-t" (ircs "P1DT" 0) -3)
+    (check-eq "iso-trail-t-off" (islots "P1DT" 0 11) 3)
+    (check-eq "iso-double-t" (ircs "PT1HT2H" 0) -3)
+    (check-eq "iso-flag16" (ircs "PT1S" 16) -1)
+    (check-eq "iso-flag-neg" (ircs "PT1S" -1) -1)
+    0))
+
+;; ISO designator order and separator rules: every out-of-order, second-T,
+;; weeks-mixed, month-order, and missing-T shape fails with exact code and offset.
+(def test-iso-order-rules () -> i64
+  (progn
+    (check-eq "iso-second-t" (ircs "PT1HT2H" 0) -3)
+    (check-eq "iso-second-t-off" (islots "PT1HT2H" 0 11) 4)
+    (check-eq "iso-double-leading-t" (ircs "PTT1S" 0) -3)
+    (check-eq "iso-double-leading-t-off" (islots "PTT1S" 0 11) 2)
+    (check-eq "iso-weeks-after-d" (ircs "P1D1W" 2) -3)
+    (check-eq "iso-weeks-after-d-off" (islots "P1D1W" 2 11) 4)
+    (check-eq "iso-month-before-year" (ircs "P1M1Y" 4) -3)
+    (check-eq "iso-month-before-year-off" (islots "P1M1Y" 4 11) 4)
+    (check-eq "iso-month-after-d" (ircs "P1D1M" 4) -3)
+    (check-eq "iso-month-after-d-off" (islots "P1D1M" 4 11) 4)
+    (check-eq "iso-h-without-t" (ircs "P1H" 0) -3)
+    (check-eq "iso-h-without-t-off" (islots "P1H" 0 11) 2)
+    (check-eq "iso-s-without-t" (ircs "P1S" 0) -3)
+    (check-eq "iso-s-without-t-off" (islots "P1S" 0 11) 2)
+    0))
+
+;; ISO overflow boundaries around INT64_MAX and the exact-max decomposition.
+(def test-iso-overflow () -> i64
+  (progn
+    (check-eq "iso-max" (islots "PT1152921504.606846975S" 0 0) 1152921504606846975)
+    (check-eq "iso-max-plus-1" (ircs "PT1152921504.606846976S" 0) -5)
+    (check-eq "iso-big-sec" (ircs "PT1152921505S" 0) -5)
+    (check-eq "iso-big-sec-off" (islots "PT1152921505S" 0 11) 2)
+    (check-eq "iso-huge-group" (ircs "P999999999999999999999999D" 0) -5)
+    (check-eq "iso-huge-group-off" (islots "P999999999999999999999999D" 0 11) 1)
+    (check-eq "iso-huge-sec" (ircs "PT9999999999999999999S" 0) -5)
+    (check-eq "iso-neg-max" (islots "-PT1152921504.606846975S" 1 0) -1152921504606846975)
+    (check-eq "iso-neg-max-off" (ircs "-PT1152921504.606846976S" 1) -5)
+    (check-eq "iso-frac-18" (ircs "PT1152921504.606846976000000000S" 0) -6)
+    (check-eq "iso-frac-18-off" (islots "PT1152921504.606846976000000000S" 0 11) 22)
+    0))
+
+;; Valid human grammar: every unit, fractions, signs, duplicates, micro sign.
+(def test-valid-human () -> i64
+  (progn
+    (check-eq "hum-zero" (hslots "0" 0 0) 0)
+    (check-eq "hum-zero-s" (hslots "0s" 0 0) 0)
+    (check-eq "hum-ns" (hslots "1ns" 0 0) 1)
+    (check-eq "hum-us" (hslots "1us" 0 0) 1000)
+    (check-eq "hum-micro" (hslot (u8-4 49 194 181 115) 16 0) 1000)
+    (check-eq "hum-ms" (hslots "1ms" 0 0) 1000000)
+    (check-eq "hum-s" (hslots "1s" 0 0) 1000000000)
+    (check-eq "hum-m" (hslots "1m" 0 0) 60000000000)
+    (check-eq "hum-h" (hslots "1h" 0 0) 3600000000000)
+    (check-eq "hum-d" (hslots "1d" 0 0) 86400000000000)
+    (check-eq "hum-w" (hslots "1w" 0 0) 604800000000000)
+    (check-eq "hum-hm" (hslots "1h30m" 0 0) 5400000000000)
+    (check-eq "hum-chain" (hslots "1d2h3m4.5s" 0 0) 93784500000000)
+    (check-eq "hum-ns-ms" (hslots "1ns1ms" 0 0) 1000001)
+    (check-eq "hum-neg" (hslots "-1.5h" 1 0) -5400000000000)
+    (check-eq "hum-pos" (hslots "+1s" 1 0) 1000000000)
+    (check-eq "hum-frac" (hslots "1.5s" 0 0) 1500000000)
+    (check-eq "hum-frac9" (hslots "1.999999999s" 0 0) 1999999999)
+    (check-eq "hum-frac-trunc" (hslots "1.5ns" 0 0) 1)
+    (check-eq "hum-dup-ok" (hslots "1h1h" 0 0) 7200000000000)
+    (check-eq "hum-day-decomp" (hslots "1h30m" 0 4) 0)
+    (check-eq "hum-hr-decomp" (hslots "1h30m" 0 5) 1)
+    (check-eq "hum-min-decomp" (hslots "1h30m" 0 6) 30)
+    (check-eq "hum-kind" (hslots "1s" 0 9) 1)
+    (check-eq "hum-sub" (hslots "1.5s" 0 8) 500000000)
+    (check-eq "hum-pred-true" (if (dc/duration-human-valid? (str->u8 "1h") 0 2 0) 0 -1) 0)
+    (check-eq "hum-pred-false" (if (dc/duration-human-valid? (str->u8 "1x") 0 2 0) 0 -1) -1)
+    0))
+
+;; Human hostile rejections and overflow edges.
+(def test-human-hostile () -> i64
+  (progn
+    (check-eq "hum-empty" (hrcs "" 0) -2)
+    (check-eq "hum-sign-only" (hrcs "+" 1) -2)
+    (check-eq "hum-sign-only-off" (hslots "+" 1 11) 1)
+    (check-eq "hum-sign-neg" (hrcs "-" 1) -2)
+    (check-eq "hum-unknown" (hrcs "1x" 0) -3)
+    (check-eq "hum-unknown-off" (hslots "1x" 0 11) 1)
+    (check-eq "hum-missing-unit" (hrcs "1" 0) -3)
+    (check-eq "hum-missing-unit-off" (hslots "1" 0 11) 1)
+    (check-eq "hum-123" (hrcs "1.2.3s" 0) -3)
+    (check-eq "hum-123-off" (hslots "1.2.3s" 0 11) 3)
+    (check-eq "hum-trailing-num" (hrcs "1s2" 0) -3)
+    (check-eq "hum-trailing-num-off" (hslots "1s2" 0 11) 3)
+    (check-eq "hum-dup-strict" (hrcs "1h1h" 32) -3)
+    (check-eq "hum-dup-strict-off" (hslots "1h1h" 32 11) 3)
+    (check-eq "hum-micro-noflag" (hrc (u8-4 49 194 181 115) 0) -3)
+    (check-eq "hum-00" (hrcs "00" 0) -3)
+    (check-eq "hum sign-noflag" (hrcs "-1s" 0) -3)
+    (check-eq "hum sign-noflag-off" (hslots "-1s" 0 11) 0)
+    (check-eq "hum-nul" (hrc (doc-set "1s" 1 0) 0) -3)
+    (check-eq "hum-ws" (hrcs " 1s" 0) -3)
+    (check-eq "hum-ws-off" (hslots " 1s" 0 11) 0)
+    (check-eq "hum-flag2" (hrcs "1s" 2) -1)
+    (check-eq "hum-flag15" (hrcs "1s" 15) -1)
+    (check-eq "hum-flagneg" (hrcs "1s" -2) -1)
+    (check-eq "hum-max" (hslots "1152921504606846975ns" 0 0) 1152921504606846975)
+    (check-eq "hum-max-plus-1" (hrcs "1152921504606846976ns" 0) -5)
+    (check-eq "hum-max-plus-1-off" (hslots "1152921504606846976ns" 0 11) 0)
+    (check-eq "hum-frac-max" (hslots "1152921504.606846975s" 0 0) 1152921504606846975)
+    (check-eq "hum-frac-max-plus-1" (hrcs "1152921504.606846976s" 0) -5)
+    (check-eq "hum-huge-h" (hrcs "99999999999h" 0) -5)
+    (check-eq "hum-huge-group" (hrcs "9999999999999999999s" 0) -5)
+    (check-eq "hum-frac-10" (hrcs "1.1234567890s" 0) -6)
+    (check-eq "hum-frac-10-off" (hslots "1.1234567890s" 0 11) 11)
+    (check-eq "hum-frac-empty" (hrcs "1.s" 0) -6)
+    (check-eq "hum-frac-empty-off" (hslots "1.s" 0 11) 2)
+    0))
+
+;; start > 0: every error code reports its exact absolute offset behind a prefix.
+(def test-start-offsets () -> i64
+  (progn
+    (check-eq "p-iso-ok" (dc/duration-iso-validate (prefixed "PT1S" 3) 3 7 0) 0)
+    (check-eq "p-iso-empty" (dc/duration-iso-validate (str->u8 "ab") 1 1 0) -2)
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (prefixed "" 3) 3 3 0 (dc/duration-meta-new))))
+      (check-eq "p-iso-empty-off" (i64-vec-ref m 11) 3))
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (prefixed "P" 3) 3 4 0 (dc/duration-meta-new))))
+      (check-eq "p-iso-bare" (dc/duration-meta-rc m) -2)
+      (check-eq "p-iso-bare-off" (i64-vec-ref m 11) 4))
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (prefixed "PT5M1H" 3) 3 9 0 (dc/duration-meta-new))))
+      (check-eq "p-iso-grammar" (dc/duration-meta-rc m) -3)
+      (check-eq "p-iso-grammar-off" (i64-vec-ref m 11) 8))
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (prefixed "P1Y" 3) 3 6 0 (dc/duration-meta-new))))
+      (check-eq "p-iso-cal" (dc/duration-meta-rc m) -4)
+      (check-eq "p-iso-cal-off" (i64-vec-ref m 11) 5))
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (prefixed "PT1.S" 3) 3 8 0 (dc/duration-meta-new))))
+      (check-eq "p-iso-frac" (dc/duration-meta-rc m) -6)
+      (check-eq "p-iso-frac-off" (i64-vec-ref m 11) 7))
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (prefixed "PT1152921505S" 3) 3 16 0 (dc/duration-meta-new))))
+      (check-eq "p-iso-ovf" (dc/duration-meta-rc m) -5)
+      (check-eq "p-iso-ovf-off" (i64-vec-ref m 11) 5))
+    (let (((m !i64-vec) (dc/duration-human-validate-into (prefixed "1x" 3) 3 5 0 (dc/duration-meta-new))))
+      (check-eq "p-hum-grammar" (dc/duration-meta-rc m) -3)
+      (check-eq "p-hum-grammar-off" (i64-vec-ref m 11) 4))
+    (let (((m !i64-vec) (dc/duration-human-validate-into (prefixed "1152921504606846976ns" 3) 3 22 0 (dc/duration-meta-new))))
+      (check-eq "p-hum-ovf" (dc/duration-meta-rc m) -5)
+      (check-eq "p-hum-ovf-off" (i64-vec-ref m 11) 3))
+    (check-eq "p-bad-args" (dc/duration-iso-validate (prefixed "PT1S" 3) -1 6 0) -1)
+    (check-eq "p-bad-args2" (dc/duration-human-validate (prefixed "1s" 3) 3 100 0) -1)
+    (check-eq "p-bad-args3" (dc/duration-iso-validate (str->u8 "PT1S") 3 1 0) -1)
+    0))
+
+;; Short meta vectors (0..11 slots) are cleared to -1 with rc -1.
+(def- short-slots-loop ((m &i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i64-vec-len m))
+    acc
+    (short-slots-loop m (fx+ i 1)
+      (fx+ acc (check-eq "short-slot" (i64-vec-ref m i) -1)))))
+
+;; Short-meta behavior across every length 0..11.
+(def- short-meta-loop ((n i64) (acc i64)) -> i64
+  (if (fx>= n 12)
+    acc
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (str->u8 "PT1S") 0 4 0 (i64-vec-make n 42))))
+      (short-meta-loop (fx+ n 1)
+        (fx+ acc
+          (fx+ (fx+ (check-eq "short-rc" (dc/duration-meta-rc m) -1)
+                    (check-eq "short-len" (i64-vec-len m) n))
+            (short-slots-loop m 0 0)))))))
+
+;; Run the short-meta sweep.
+(def test-short-meta () -> i64
+  (short-meta-loop 0 0))
+
+;; Steady-state meta reuse: ok, then error, then ok again (slots recycle cleanly).
+(def test-meta-reuse () -> i64
+  (let* (((m0 !i64-vec) (dc/duration-iso-validate-into (str->u8 "P1Y2M3DT4H5M6.7S") 0 16 4 (dc/duration-meta-new)))
+         (rc0 (dc/duration-meta-rc m0))
+         (tot0 (i64-vec-ref m0 0))
+         ((m1 !i64-vec) (dc/duration-iso-validate-into (str->u8 "P") 0 1 0 m0)))
+    (progn
+      (check-eq "reuse-ok" rc0 0)
+      (check-eq "reuse-ok-total" tot0 273906700000000)
+      (check-eq "reuse-err" (dc/duration-meta-rc m1) -2)
+      (check-eq "reuse-err-total" (i64-vec-ref m1 0) 0)
+      (check-eq "reuse-err-sign" (i64-vec-ref m1 1) -1)
+      (check-eq "reuse-err-ym" (i64-vec-ref m1 2) 0)
+      (check-eq "reuse-err-kind" (i64-vec-ref m1 9) 0)
+      (let* (((m2 !i64-vec) (dc/duration-human-validate-into (str->u8 "1h30m") 0 5 0 m1)))
+        (progn
+          (check-eq "reuse-ok2" (dc/duration-meta-rc m2) 0)
+          (check-eq "reuse-ok2-total" (i64-vec-ref m2 0) 5400000000000)
+          (check-eq "reuse-ok2-kind" (i64-vec-ref m2 9) 1)
+          (check-eq "reuse-ok2-sign" (i64-vec-ref m2 1) 1)
+          0)))))
+
+;; Canonical emitters: exact bytes, canary preservation, round-trip, exact-fit, untouched.
+(def test-emitters () -> i64
+  (let* (((dst0 !u8-vec) (fill-loop (u8-vec-make 32 170) 0 32 170))
+         ((dst !u8-vec) (dc/duration-emit-iso-into dst0 1 1500000000)))
+    (progn
+      (check-str "emit-1.5s" (u8->str dst 1 7) "PT1.5S")
+      (check-eq "emit-before" (u8-vec-ref dst 0) 170)
+      (check-true "emit-tail" (all-byte? dst 7 32 170))
+      (check-str "emit-zero" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 8 170) 0 8 170) 1 0) 1 5) "PT0S")
+      (check-str "emit-1ns" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 1) 1 15) "PT0.000000001S")
+      (check-str "emit-1s" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 8 170) 0 8 170) 1 1000000000) 1 5) "PT1S")
+      (check-str "emit-1m" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 8 170) 0 8 170) 1 60000000000) 1 5) "PT1M")
+      (check-str "emit-1h" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 8 170) 0 8 170) 1 3600000000000) 1 5) "PT1H")
+      (check-str "emit-1d" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 8 170) 0 8 170) 1 86400000000000) 1 4) "P1D")
+      (check-str "emit-1d1h" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 90000000000000) 1 7) "P1DT1H")
+      (check-str "emit-neg" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 -3000000000) 1 6) "-PT3S")
+      (check-str "emit-neg-day" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 -86400000000000) 1 5) "-P1D")
+      (check-str "emit-10d" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 864000000000000) 1 5) "P10D")
+      (check-str "emit-hms" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 7322000000000) 1 9) "PT2H2M2S")
+      (check-str "emit-day-ns" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 32 170) 0 32 170) 1 86400000000001) 1 17) "P1DT0.000000001S")
+      (check-str "emit-frac-trim" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1 123400000) 1 10) "PT0.1234S")
+      (check-eq "wire-zero" (dc/duration-iso-wire-size 0) 4)
+      (check-eq "wire-1ns" (dc/duration-iso-wire-size 1) 14)
+      (check-eq "wire-1s" (dc/duration-iso-wire-size 1000000000) 4)
+      (check-true "emit-wp-neg-untouched" (all-byte? (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1 1000000000) 0 16 170))
+      (check-true "emit-wp-min-untouched" (all-byte? (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1152921504606846976 1000000000) 0 16 170))
+      (check-true "emit-wp-max-untouched" (all-byte? (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) 1152921504606846975 1000000000) 0 16 170))
+      (check-true "emit-small-untouched" (all-byte? (dc/duration-emit-iso-into (fill-loop (u8-vec-make 3 170) 0 3 170) 0 1000000000) 0 3 170))
+      (check-true "emit-tight-untouched" (all-byte? (dc/duration-emit-iso-into (fill-loop (u8-vec-make 5 170) 0 5 170) 2 1000000000) 0 5 170))
+      (let (((fit !u8-vec) (dc/duration-emit-iso-into (fill-loop (u8-vec-make 5 170) 0 5 170) 1 1000000000)))
+        (check-str "emit-fit" (u8->str fit 1 5) "PT1S"))
+      ;; INT64_MAX round-trips through parse; INT64_MIN is emit-only (magnitude overflows).
+      (let* ((mx (dc/duration-iso-wire-size 1152921504606846975))
+             ((buf !u8-vec) (dc/duration-emit-iso-into (u8-vec-make 64 0) 0 1152921504606846975)))
+        (progn
+          (check-eq "rt-max-total" (i64-vec-ref (dc/duration-iso-validate-into buf 0 mx 0 (dc/duration-meta-new)) 0) 1152921504606846975)
+          (check-eq "rt-max-rc" (dc/duration-meta-rc (dc/duration-iso-validate-into buf 0 mx 0 (dc/duration-meta-new))) 0)
+          (check-eq "rt-max-len" mx 27)
+          (check-str "rt-max-str" (u8->str buf 0 27) "P13343DT23H58M24.606846975S")))
+      (let* ((mn (dc/duration-iso-wire-size -1152921504606846976))
+             ((buf !u8-vec) (dc/duration-emit-iso-into (u8-vec-make 64 0) 0 -1152921504606846976)))
+        (progn
+          (check-eq "rt-min-rc" (dc/duration-iso-validate buf 0 mn 1) -5)
+          (check-true "rt-min-sign" (fx= (u8-vec-ref buf 0) 45))
+          (check-eq "rt-min-len" mn 28)
+          (check-str "rt-min-str" (u8->str buf 0 28) "-P13343DT23H58M24.606846976S")))
+      ;; Round-trip idempotence over a value list: emit, re-parse, total matches.
+      (rt-loop 0 0)
+      0)))
+
+;; Emit + re-parse the i-th value of a boundary list, asserting the total matches.
+(def- rt-loop ((i i64) (acc i64)) -> i64
+  (let ((vals (list 0 1 2 123456789 999999999 1000000000 1500000000 60000000000 3599000000000 864000000000000
+                    86399000000000 86400000000000 90061000000000 604800000000000 1152921504606846975
+                    -1 -123456789 -3000000000 -86400000000000 -1152921504606846975)))
+    (if (fx>= i 20)
+      acc
+      (let* ((v (at vals i))
+             ((sz i64) (dc/duration-iso-wire-size v))
+             ((buf !u8-vec) (dc/duration-emit-iso-into (fill-loop (u8-vec-make 64 170) 0 64 170) 2 v)))
+        (progn
+          (check-eq "rt-ok" (i64-vec-ref (dc/duration-iso-validate-into buf 2 (fx+ 2 sz) 1 (dc/duration-meta-new)) 0) v)
+          (check-true "rt-canary" (fx= (u8-vec-ref buf 1) 170))
+          (check-true "rt-canary-tail" (all-byte? buf (fx+ 2 sz) 64 170))
+          (rt-loop (fx+ i 1) acc))))))
+
+;; Planted single-byte faults on valid baselines, each with its exact code/offset.
+(def test-planted-faults () -> i64
+  (let ((base "P1Y2M3DT4H5M6.7S"))
+    (progn
+      (check-eq "base" (ircs base 4) 0)
+      (check-eq "f-designator-rc" (irc (doc-set base 2 84) 4) -3)
+      (check-eq "f-designator-off" (islot (doc-set base 2 84) 4 11) 2)
+      (check-eq "f-digit-rc" (ircs "P1Y2M3DT4H5X6.7S" 4) -3)
+      (check-eq "f-nul-rc" (irc (doc-set base 9 0) 4) -3)
+      (check-eq "f-nul-off" (islot (doc-set base 9 0) 4 11) 9)
+      (check-eq "f-frac-junk" (ircs "P1Y2M3DT4H5M6.xS" 4) -6)
+      (check-eq "f-cal" (ircs "P2Y2M3DT4H5M6.7S" 0) -4)
+      (check-eq "f-sign" (ircs "-P1Y2M3DT4H5M6.7S" 0) -3)
+      (check-eq "f-order" (irc (doc-set base 11 72) 4) -3)
+      (check-eq "f-hum-base" (hrcs "1h30m15s" 0) 0)
+      (check-eq "f-hum-total" (hslots "1h30m15s" 0 0) 5415000000000)
+      (check-eq "f-hum-unit" (hrc (doc-set "1h30m15s" 1 120) 0) -3)
+      (check-eq "f-hum-unit-off" (hslot (doc-set "1h30m15s" 1 120) 0 11) 1)
+      (check-eq "f-hum-frac" (hrcs "1h30m15.1234567890s" 0) -6)
+      (check-eq "f-hum-dup" (hrcs "1h30m1h" 32) -3)
+      (check-eq "f-hum-trunc" (hrcs "1h30m15" 0) -3)
+      0)))
+
+;; Steady-state zero-alloc reuse loop: 500 alternating validates on one meta.
+(def- reuse-loop ((good &u8-vec) (bad &u8-vec) (n i64) (meta !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (dc/duration-human-validate-into good 0 (u8-vec-len good) 0 meta)))
+      (progn
+        (check-eq "reuse-loop-ok" (dc/duration-meta-rc m1) 0)
+        (let* (((m2 !i64-vec) (dc/duration-iso-validate-into bad 0 (u8-vec-len bad) 0 m1)))
+          (progn
+            (check-eq "reuse-loop-bad" (dc/duration-meta-rc m2) -3)
+            (reuse-loop good bad (fx- n 1) m2 acc)))))))
+
+;; Run the steady-state reuse loop.
+(def test-reuse-loop () -> i64
+  (reuse-loop (str->u8 "1h30m15s") (str->u8 "PT1S ") 500 (dc/duration-meta-new) 0))
+
+;; Steady-state zero-alloc GC probe: run `n` steady-state reuse validates
+;; (human parse, ISO parse, wire-size, emit-iso-into into the same buffer,
+;; and INT64_MAX/INT64_MIN/2^60 pollution checks on every accessor (rc,
+;; has-calendar?, exact-ns?) on pre-polluted metas created once per probe),
+;; and return the accumulated checksum (`-1` on any mismatch, `n` when clean).
+;; Pollution and buffer setup run once outside the loop, so per-iteration
+;; work is steady-state parse/emit calls into reusable buffers and stays
+;; 0 B across -O1/-O2/-Os.
+(def- spin-loop ((n i64) (buf &u8-vec) (isoBuf &u8-vec) (out !u8-vec) (meta !i64-vec) (acc i64) (pMax &i64-vec) (pMin &i64-vec) (pPow &i64-vec) (cMax &i64-vec) (cPow &i64-vec)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m1 !i64-vec) (dc/duration-human-validate-into buf 0 (u8-vec-len buf) 0 meta))
+           ((m2 !i64-vec) (dc/duration-iso-validate-into isoBuf 0 (u8-vec-len isoBuf) 0 m1))
+           ((o2 !u8-vec) (dc/duration-emit-iso-into out 0 1500000000)))
+      (if (and (fx= (dc/duration-meta-rc m2) 0)
+               (fx= (dc/duration-iso-wire-size 1500000000) 6)
+               (fx= (u8-vec-ref o2 0) 80)
+               (fx= (dc/duration-meta-rc pMax) -1)
+               (not (dc/duration-meta-has-calendar? pMax))
+               (not (dc/duration-meta-exact-ns? pMax))
+               (fx= (dc/duration-meta-rc pMin) -1)
+               (not (dc/duration-meta-has-calendar? pMin))
+               (not (dc/duration-meta-exact-ns? pMin))
+               (fx= (dc/duration-meta-rc pPow) -1)
+               (not (dc/duration-meta-has-calendar? pPow))
+               (not (dc/duration-meta-exact-ns? pPow))
+               (fx= (dc/duration-meta-rc cMax) 0)
+               (not (dc/duration-meta-has-calendar? cMax))
+               (not (dc/duration-meta-exact-ns? cMax))
+               (fx= (dc/duration-meta-rc cPow) 0)
+               (not (dc/duration-meta-has-calendar? cPow))
+               (not (dc/duration-meta-exact-ns? cPow)))
+        (spin-loop (fx- n 1) buf isoBuf o2 m2 (fx+ acc 1) pMax pMin pPow cMax cPow)
+        -1))))
+
+;; Zero-alloc GC-stats probe entrypoint (baseline: zero steady-state calls).
+(def gc-probe-0 () -> str
+  (let* ((pMax (polluted-meta 9223372036854775807))
+         (pMin (polluted-meta -9223372036854775808))
+         (pPow (polluted-meta 1152921504606846976))
+         (cMax (polluted-cal-meta 9223372036854775807))
+         (cPow (polluted-cal-meta 1152921504606846976)))
+    (if (fx= (spin-loop 0 (str->u8 "1h30m15s") (str->u8 "PT1.5S") (u8-vec-make 16 0) (dc/duration-meta-new) 0 pMax pMin pPow cMax cPow) 0) "DURATION_GC_OK" (error "duration gc-probe-0 failed"))))
+
+;; Zero-alloc GC-stats probe entrypoint (10,000 steady-state calls).
+(def gc-probe-10000 () -> str
+  (let* ((pMax (polluted-meta 9223372036854775807))
+         (pMin (polluted-meta -9223372036854775808))
+         (pPow (polluted-meta 1152921504606846976))
+         (cMax (polluted-cal-meta 9223372036854775807))
+         (cPow (polluted-cal-meta 1152921504606846976)))
+    (if (fx= (spin-loop 10000 (str->u8 "1h30m15s") (str->u8 "PT1.5S") (u8-vec-make 16 0) (dc/duration-meta-new) 0 pMax pMin pPow cMax cPow) 10000) "DURATION_GC_OK" (error "duration gc-probe-10000 failed"))))
+
+;; ISO validate string `s` with `flags` and fresh meta; true iff has-calendar?.
+(def- isocal? ((s str) (flags i64)) -> bool
+  (dc/duration-meta-has-calendar? (dc/duration-iso-validate-into (str->u8 s) 0 (len s) flags (dc/duration-meta-new))))
+
+;; ISO validate string `s` with `flags` and fresh meta; true iff slot [0] is exact.
+(def- isoexact? ((s str) (flags i64)) -> bool
+  (dc/duration-meta-exact-ns? (dc/duration-iso-validate-into (str->u8 s) 0 (len s) flags (dc/duration-meta-new))))
+
+;; Human validate string `s` with `flags` and fresh meta; true iff has-calendar?.
+(def- humcal? ((s str) (flags i64)) -> bool
+  (dc/duration-meta-has-calendar? (dc/duration-human-validate-into (str->u8 s) 0 (len s) flags (dc/duration-meta-new))))
+
+;; Human validate string `s` with `flags` and fresh meta; true iff slot [0] is exact.
+(def- humexact? ((s str) (flags i64)) -> bool
+  (dc/duration-meta-exact-ns? (dc/duration-human-validate-into (str->u8 s) 0 (len s) flags (dc/duration-meta-new))))
+
+;; Calendar Y/M semantics: slot [0] is only the exact clock component, never the
+;; whole value, whenever years or months are nonzero (see the module header).
+(def test-calendar-semantics () -> i64
+  (progn
+    ;; Pure calendar: slot [0] is 0 but the result is NOT exact (unlike PT0S).
+    (check-eq "cal-p1y-rc" (ircs "P1Y" 4) 0)
+    (check-eq "cal-p1y-total" (islots "P1Y" 4 0) 0)
+    (check-eq "cal-p1y-yrs" (islots "P1Y" 4 2) 1)
+    (check-eq "cal-p1y-mos" (islots "P1Y" 4 3) 0)
+    (check-true "cal-p1y-has" (isocal? "P1Y" 4))
+    (check-true "cal-p1y-notexact" (not (isoexact? "P1Y" 4)))
+    (check-eq "cal-p2m-rc" (ircs "P2M" 4) 0)
+    (check-eq "cal-p2m-total" (islots "P2M" 4 0) 0)
+    (check-eq "cal-p2m-yrs" (islots "P2M" 4 2) 0)
+    (check-eq "cal-p2m-mos" (islots "P2M" 4 3) 2)
+    (check-true "cal-p2m-has" (isocal? "P2M" 4))
+    ;; Mixed: slot [0] is only the exact D/H/M/S part; Y/M live in [2]/[3].
+    (check-eq "cal-p1y2d-rc" (ircs "P1Y2D" 4) 0)
+    (check-eq "cal-p1y2d-total" (islots "P1Y2D" 4 0) 172800000000000)
+    (check-eq "cal-p1y2d-yrs" (islots "P1Y2D" 4 2) 1)
+    (check-eq "cal-p1y2d-mos" (islots "P1Y2D" 4 3) 0)
+    (check-eq "cal-p1y2d-dys" (islots "P1Y2D" 4 4) 2)
+    (check-true "cal-p1y2d-has" (isocal? "P1Y2D" 4))
+    (check-true "cal-p1y2d-notexact" (not (isoexact? "P1Y2D" 4)))
+    (check-true "cal-full-has" (isocal? "P1Y2M3DT4H5M6.7S" 4))
+    (check-true "cal-full-notexact" (not (isoexact? "P1Y2M3DT4H5M6.7S" 4)))
+    ;; Negative mixed calendar keeps the sign in slot [0] and slot [1].
+    (check-eq "cal-neg-rc" (ircs "-P1Y2D" 5) 0)
+    (check-eq "cal-neg-total" (islots "-P1Y2D" 5 0) -172800000000000)
+    (check-eq "cal-neg-sign" (islots "-P1Y2D" 5 1) -1)
+    (check-eq "cal-neg-yrs" (islots "-P1Y2D" 5 2) 1)
+    (check-true "cal-neg-has" (isocal? "-P1Y2D" 5))
+    ;; Exact contrast: PT0S has slot [0] 0 yet IS exact; P2D is exact too.
+    (check-true "cal-pt0s-exact" (isoexact? "PT0S" 0))
+    (check-true "cal-pt0s-nohas" (not (isocal? "PT0S" 0)))
+    (check-true "cal-p2d-exact" (isoexact? "P2D" 0))
+    (check-true "cal-p2d-nohas" (not (isocal? "P2D" 0)))
+    (check-true "cal-hum-exact" (humexact? "1h" 0))
+    (check-true "cal-hum-nohas" (not (humcal? "1h" 0)))
+    ;; Rejected calendar (flag off) is neither calendar nor exact.
+    (check-eq "cal-rej-rc" (ircs "P1Y" 0) -4)
+    (check-true "cal-rej-notexact" (not (isoexact? "P1Y" 0)))
+    ;; Digit run with no designator at end (bounds-before-scan regression).
+    (check-eq "cal-nodesig-p1" (ircs "P1" 0) -3)
+    (check-eq "cal-nodesig-p1-off" (islots "P1" 0 11) 2)
+    (check-eq "cal-nodesig-pt1" (ircs "PT1" 0) -3)
+    (check-eq "cal-nodesig-pt1-off" (islots "PT1" 0 11) 3)
+    ;; Single calendar month still counts as calendar (has-calendar? edge).
+    (check-eq "cal-p1m-rc" (ircs "P1M" 4) 0)
+    (check-eq "cal-p1m-total" (islots "P1M" 4 0) 0)
+    (check-eq "cal-p1m-mos" (islots "P1M" 4 3) 1)
+    (check-true "cal-p1m-has" (isocal? "P1M" 4))
+    ;; ms and m are distinct units under strict flags; w advances one byte.
+    (check-eq "cal-strict-ms-m" (hrcs "1ms1m" 32) 0)
+    (check-eq "cal-strict-s-m" (hrcs "1s1m" 32) 0)
+    (check-eq "cal-strict-m-s" (hrcs "1m1s" 32) 0)
+    (check-eq "cal-w-then-s" (hslots "1w1s" 0 0) 604801000000000)
+    ;; Sub-nanosecond fraction with a non-divisor scale truncates exactly.
+    (check-eq "cal-us-frac" (hslots "1.99999us" 0 0) 1999)
+    ;; 999-day wire width (digit-count boundary).
+    (check-eq "cal-wire999" (dc/duration-iso-wire-size 86313600000000000) 5)
+    (check-str "cal-emit999d" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 12 170) 0 12 170) 1 86313600000000000) 1 6) "P999D")
+    ;; Weeks-only magnitude overflow reports -5 at the digit start.
+    (check-eq "cal-weeks-ovf" (ircs "P13343W" 2) -5)
+    (check-eq "cal-weeks-ovf-off" (islots "P13343W" 2 11) 1)
+    ;; 11-slot all-zero meta is still short (rc -1, not 0).
+    (check-eq "cal-short11-rc" (dc/duration-meta-rc (i64-vec-make 11 0)) -1)
+    ;; Single-digit 9 wire widths (digit-count edge).
+    (check-eq "cal-wire9" (dc/duration-iso-wire-size 32400000000000) 4)
+    (check-str "cal-emit9h" (u8->str (dc/duration-emit-iso-into (fill-loop (u8-vec-make 8 170) 0 8 170) 1 32400000000000) 1 5) "PT9H")
+    0))
+
+;; Every error code -1..-6 following the first-failure-wins taxonomy,
+;; with absolute offsets, the 0xFF sentinel case, and explicit bad spans.
+(def test-error-matrix () -> i64
+  (progn
+    ;; -1 bad args: out-of-range spans fail closed at any start.
+    (check-eq "mx-neg1-3a" (dc/duration-iso-validate (str->u8 "PT1S") 3 1 0) -1)
+    (check-eq "mx-neg1-3b" (dc/duration-human-validate (str->u8 "1s") 3 100 0) -1)
+    (check-eq "mx-neg1-3c" (dc/duration-iso-validate (str->u8 "PT1S") -1 4 0) -1)
+    ;; -1 end one past the buffer length fails closed.
+    (let (((buf u8-vec) (str->u8 "PT1S")))
+      (check-eq "mx-neg1-end-plus1" (dc/duration-iso-validate buf 0 (+ (u8-vec-len buf) 1) 0) -1))
+    (let (((buf u8-vec) (str->u8 "1s")))
+      (check-eq "mx-neg1-end-plus1-h" (dc/duration-human-validate buf 0 (+ (u8-vec-len buf) 1) 0) -1))
+    ;; -2 empty or missing value.
+    (check-eq "mx-neg2-iso-empty" (ircs "" 0) -2)
+    (check-eq "mx-neg2-iso-empty-off" (islots "" 0 11) 0)
+    (check-eq "mx-neg2-iso-bare" (ircs "P" 0) -2)
+    (check-eq "mx-neg2-hum-empty" (hrcs "" 0) -2)
+    ;; -3 grammar violation (sentinel byte at a human designator position).
+    (check-eq "mx-neg3h-ff" (hrc (doc-set "1s" 1 255) 0) -3)
+    (check-eq "mx-neg3h-ff-off" (hslot (doc-set "1s" 1 255) 0 11) 1)
+    ;; -4 calendar year/month without the calendar flag.
+    (check-eq "mx-neg4-iso-cal" (ircs "P1Y" 0) -4)
+    (check-eq "mx-neg4-iso-cal-off" (islots "P1Y" 0 11) 2)
+    ;; -5 i64 nanosecond overflow.
+    (check-eq "mx-neg5-iso-ovf" (ircs "PT1152921505S" 0) -5)
+    (check-eq "mx-neg5-iso-ovf-off" (islots "PT1152921505S" 0 11) 2)
+    (check-eq "mx-neg5-hum-ovf" (hrcs "1152921504606846976ns" 0) -5)
+    ;; Human fraction error behind a 0xFF prefix at start 3.
+    (let (((m !i64-vec) (dc/duration-human-validate-into (prefixed "1.1234567890s" 3) 3 16 0 (dc/duration-meta-new))))
+      (progn (check-eq "mx-neg6h-3" (dc/duration-meta-rc m) -6)
+             (check-eq "mx-neg6h-3-off" (i64-vec-ref m 11) 14)))
+    0))
+
+;; INT64_MIN as `start`: bounds checks run before any span subtraction, so
+;; start -2^60 fails closed with -1 and clears the error slots.
+(def test-min-start () -> i64
+  (progn
+    (check-eq "min-iso-rc" (dc/duration-iso-validate (str->u8 "PT1S") -1152921504606846976 4 0) -1)
+    (let (((m !i64-vec) (dc/duration-iso-validate-into (str->u8 "PT1S") -1152921504606846976 4 0 (dc/duration-meta-new))))
+      (progn (check-eq "min-iso-rcm" (dc/duration-meta-rc m) -1)
+             (check-eq "min-iso-err" (i64-vec-ref m 10) -1)
+             (check-eq "min-iso-off" (i64-vec-ref m 11) -1)
+             (check-eq "min-iso-total" (i64-vec-ref m 0) 0)
+             (check-eq "min-iso-sign" (i64-vec-ref m 1) -1)))
+    (check-eq "min-hum-rc" (dc/duration-human-validate (str->u8 "1s") -1152921504606846976 2 0) -1)
+    (let (((m !i64-vec) (dc/duration-human-validate-into (str->u8 "1s") -1152921504606846976 2 0 (dc/duration-meta-new))))
+      (progn (check-eq "min-hum-rcm" (dc/duration-meta-rc m) -1)
+             (check-eq "min-hum-err" (i64-vec-ref m 10) -1)
+             (check-eq "min-hum-off" (i64-vec-ref m 11) -1)))
+    (check-eq "max-end-rc" (dc/duration-iso-validate (str->u8 "PT1S") 0 1152921504606846975 0) -1)
+    ;; Emitter at INT64_MIN wp leaves the output untouched (bounds before span).
+    (check-true "min-wp-untouched" (all-byte? (dc/duration-emit-iso-into (fill-loop (u8-vec-make 16 170) 0 16 170) -1152921504606846976 1000000000) 0 16 170))
+    0))
+
+;; Deterministic oracle value for trial `i` spanning [-INT64_MAX, INT64_MAX].
+(def- diff-val ((i i64)) -> i64
+  (let ((k (fxmod i 1000)))
+    (cond ((fx= i 0) 0)
+          ((fx= i 1) 1152921504606846975)
+          ((fx= i 2) -1152921504606846975)
+          ((fx= i 3) 1)
+          ((fx= i 4) -1)
+          ((fx= i 5) 86400000000000)
+          ((fx= i 6) 999999999)
+          ((fx= i 7) 1000000000)
+          ((fx= i 8) 60398000000000)
+          ((fx= i 9) 86399000000000)
+          (t
+           (let ((mag (fx+ (fx* k 1152921504606840) (fxmod i 997)))
+                 (sgn (if (fx= (fxmod i 2) 0) 1 -1)))
+             (fx* sgn mag))))))
+
+;; One differential trial: emit `v`, re-parse it, and recompute the slot
+;; decomposition with independent fixnum arithmetic; every check must hold.
+(def- diff-trial ((v i64)) -> i64
+  (let* ((sz (dc/duration-iso-wire-size v))
+         ((buf !u8-vec) (dc/duration-emit-iso-into (fill-loop (u8-vec-make 64 170) 0 64 170) 2 v))
+         ((m !i64-vec) (dc/duration-iso-validate-into buf 2 (fx+ 2 sz) 1 (dc/duration-meta-new))))
+    (progn
+      (check-eq "diff-rc" (dc/duration-meta-rc m) 0)
+      (check-eq "diff-total" (i64-vec-ref m 0) v)
+      (check-true "diff-exact" (dc/duration-meta-exact-ns? m))
+      (check-true "diff-nocal" (not (dc/duration-meta-has-calendar? m)))
+      (check-true "diff-canary" (fx= (u8-vec-ref buf 1) 170))
+      (check-true "diff-canary-tail" (all-byte? buf (fx+ 2 sz) 64 170))
+      (check-eq "diff-len" sz (dc/duration-iso-wire-size v))
+      (let* ((mag (if (fx< v 0) (fx- 0 v) v))
+             (odays (fx/ mag 86400000000000))
+             (orem (fxmod mag 86400000000000))
+             (ohrs (fx/ orem 3600000000000))
+             (orem1 (fx- orem (fx* ohrs 3600000000000)))
+             (omin (fx/ orem1 60000000000))
+             (orem2 (fx- orem1 (fx* omin 60000000000)))
+             (osec (fx/ orem2 1000000000))
+             (osub (fx- orem2 (fx* osec 1000000000))))
+        (progn
+          (check-eq "diff-days" (i64-vec-ref m 4) odays)
+          (check-eq "diff-hrs" (i64-vec-ref m 5) ohrs)
+          (check-eq "diff-min" (i64-vec-ref m 6) omin)
+          (check-eq "diff-sec" (i64-vec-ref m 7) osec)
+          (check-eq "diff-sub" (i64-vec-ref m 8) osub)
+          (check-eq "diff-sign" (i64-vec-ref m 1) (if (fx< v 0) -1 1)))))))
+
+;; 50,000-trial differential oracle loop over the full span.
+(def- diff-loop ((i i64) (acc i64)) -> i64
+  (if (fx>= i 50000)
+    acc
+    (diff-loop (fx+ i 1) (fx+ acc (diff-trial (diff-val i))))))
+
+;; Run the 50,000-trial differential oracle.
+(def test-diff-50000 () -> i64
+  (diff-loop 0 0))
+
+;; 5000-segment `0s` stress test. The single self-tail-recursive human loop
+;; must parse 10000 bytes at constant stack depth on Wasm32 compact/no-tail-call.
+(def test-human-stress-5000 () -> i64
+  (let* ((buf (make-0s-5000))
+         ((m !i64-vec) (dc/duration-human-validate-into buf 0 10000 0 (dc/duration-meta-new))))
+    (progn
+      (check-eq "stress-rc" (dc/duration-meta-rc m) 0)
+      (check-eq "stress-total" (i64-vec-ref m 0) 0)
+      (check-eq "stress-kind" (i64-vec-ref m 9) 1)
+      (check-eq "stress-off" (i64-vec-ref m 11) 10000)
+      (check-true "stress-exact" (dc/duration-meta-exact-ns? m))
+      0)))
+
+;; Regression cases: micro third-byte strictness, fraction on non-seconds,
+;; first-failure-wins overflow, duplicate microsecond, and strict designator,
+;; unit-suffix, sign, and fractional-week behavior.
+(def test-micro-overflow-strict () -> i64
+  (progn
+    ;; Micro third byte must be `s` (115); `x` (120), NUL (0) and truncation fail.
+    (check-eq "micro-third-x" (hrc (u8-4 49 194 181 120) 16) -3)
+    (check-eq "micro-third-x-off" (hslot (u8-4 49 194 181 120) 16 11) 1)
+    (check-eq "micro-third-nul" (hrc (u8-4 49 194 181 0) 16) -3)
+    (check-eq "micro-third-nul-off" (hslot (u8-4 49 194 181 0) 16 11) 1)
+    (check-eq "micro-third-trunc" (hrc (u8-3 49 194 181) 16) -3)
+    (check-eq "micro-third-trunc-off" (hslot (u8-3 49 194 181) 16 11) 1)
+    ;; Fraction on a non-seconds ISO unit is -6 at the separator (see iso-frac-h).
+    ;; Overflow at number finish wins over later grammar error.
+    (check-eq "ovf-p13344dt1x" (ircs "P13344DT1X" 0) -5)
+    (check-eq "ovf-p13344dt1x-off" (islots "P13344DT1X" 0 11) 1)
+    (check-eq "ovf-weeks-then-err" (ircs "P13344WT1H" 2) -5)
+    (check-eq "ovf-weeks-then-err-off" (islots "P13344WT1H" 2 11) 1)
+    (check-eq "ovf-days-alone" (ircs "P13344D" 0) -5)
+    ;; `us` and micro are the same unit; both orders refused under strict.
+    (check-eq "strict-us-dup" (hrcs "1us1us" 32) -3)
+    (check-eq "strict-us-micro" (hrc (u8-7 49 117 115 49 194 181 115) 48) -3)
+    (check-eq "strict-micro-us" (hrc (u8-7 49 194 181 115 49 117 115) 48) -3)
+    ;; Designator, unit-suffix, sign, and fractional-week behavior: weeks/years after T, duplicate M, truncated n/u, -0 sign, w frac.
+    (check-eq "iso-pt1w-after-t" (ircs "PT1W" 2) -3)
+    (check-eq "iso-pt1w-after-t-off" (islots "PT1W" 2 11) 3)
+    (check-eq "iso-pt1y-after-t" (ircs "PT1Y" 4) -3)
+    (check-eq "iso-pt1y-after-t-off" (islots "PT1Y" 4 11) 3)
+    (check-eq "iso-dup-m" (ircs "PT1M2M" 0) -3)
+    (check-eq "iso-dup-m-off" (islots "PT1M2M" 0 11) 5)
+    (check-eq "hum-1nx" (hrcs "1nx" 0) -3)
+    (check-eq "hum-1ux" (hrcs "1ux" 0) -3)
+    (check-eq "hum-1nx-off" (hslots "1nx" 0 11) 1)
+    (check-eq "hum-1ux-off" (hslots "1ux" 0 11) 1)
+    (check-eq "hum-neg0-rc" (hrcs "-0" 1) 0)
+    (check-eq "hum-neg0-total" (hslots "-0" 1 0) 0)
+    (check-eq "hum-neg0-sign" (hslots "-0" 1 1) -1)
+    (check-eq "hum-neg0-noflag" (hrcs "-0" 0) -3)
+    (check-eq "hum-neg0-noflag-off" (hslots "-0" 0 11) 0)
+    (check-eq "hum-w-frac" (hslots "0.12345w" 0 0) 74662560000000)
+    0))
+
+;; Polluted lanes (INT64_MAX/INT64_MIN/2^60) fail closed on every accessor.
+(def test-meta-extremes () -> i64
+  (progn
+    (check-eq "ex-max-rc" (dc/duration-meta-rc (polluted-meta 9223372036854775807)) -1)
+    (check-true "ex-max-h" (not (dc/duration-meta-has-calendar? (polluted-meta 9223372036854775807))))
+    (check-true "ex-max-e" (not (dc/duration-meta-exact-ns? (polluted-meta 9223372036854775807))))
+    (check-eq "ex-min-rc" (dc/duration-meta-rc (polluted-meta -9223372036854775808)) -1)
+    (check-true "ex-min-h" (not (dc/duration-meta-has-calendar? (polluted-meta -9223372036854775808))))
+    (check-true "ex-min-e" (not (dc/duration-meta-exact-ns? (polluted-meta -9223372036854775808))))
+    (check-eq "ex-pow60-rc" (dc/duration-meta-rc (polluted-meta 1152921504606846976)) -1)
+    (check-true "ex-pow60-h" (not (dc/duration-meta-has-calendar? (polluted-meta 1152921504606846976))))
+    (check-true "ex-pow60-e" (not (dc/duration-meta-exact-ns? (polluted-meta 1152921504606846976))))
+    (check-eq "ex-cal-max-rc" (dc/duration-meta-rc (polluted-cal-meta 9223372036854775807)) 0)
+    (check-true "ex-cal-max-h" (not (dc/duration-meta-has-calendar? (polluted-cal-meta 9223372036854775807))))
+    (check-true "ex-cal-max-e" (not (dc/duration-meta-exact-ns? (polluted-cal-meta 9223372036854775807))))
+    (check-eq "ex-cal-pow60-rc" (dc/duration-meta-rc (polluted-cal-meta 1152921504606846976)) 0)
+    (check-true "ex-cal-pow60-h" (not (dc/duration-meta-has-calendar? (polluted-cal-meta 1152921504606846976))))
+    (check-true "ex-cal-pow60-e" (not (dc/duration-meta-exact-ns? (polluted-cal-meta 1152921504606846976))))
+    0))
+
+;; Windowed human validate `v[start..end)` with `flags`; return rc.
+(def- win-hrc ((v &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+  (dc/duration-human-validate v start end flags))
+
+;; Windowed human validate with fresh meta; return `meta[slot]`.
+(def- win-hslot ((v &u8-vec) (start i64) (end i64) (flags i64) (slot i64)) -> i64
+  (let (((m !i64-vec) (dc/duration-human-validate-into v start end flags (dc/duration-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; Windowed ISO validate `v[start..end)` with `flags`; return rc.
+(def- win-irc ((v &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+  (dc/duration-iso-validate v start end flags))
+
+;; Windowed ISO validate with fresh meta; return `meta[slot]`.
+(def- win-islot ((v &u8-vec) (start i64) (end i64) (flags i64) (slot i64)) -> i64
+  (let (((m !i64-vec) (dc/duration-iso-validate-into v start end flags (dc/duration-meta-new))))
+    (i64-vec-ref m slot)))
+
+;; Window isolation: no byte at or beyond `end` may affect the result. Each
+;; case places a valid continuation byte (single-byte human units, truncated
+;; multi-byte units, digit-run bytes, fraction separators, ISO designators)
+;; immediately behind `end`; the windowed text alone must fail with -3 at
+;; `end` (or at the unit) with total 0. The `1s` in [0,1) case is the
+;; canonical window-isolation failure.
+(def test-slice-windows () -> i64
+  (progn
+    ;; Single-byte human units behind `end` (including `1s` in [0,1)).
+    (check-eq "win-1s-rc" (win-hrc (str->u8 "1s") 0 1 0) -3)
+    (check-eq "win-1s-off" (win-hslot (str->u8 "1s") 0 1 0 11) 1)
+    (check-eq "win-1s-total" (win-hslot (str->u8 "1s") 0 1 0 0) 0)
+    (check-eq "win-1m" (win-hrc (str->u8 "1m") 0 1 0) -3)
+    (check-eq "win-1m-off" (win-hslot (str->u8 "1m") 0 1 0 11) 1)
+    (check-eq "win-1h" (win-hrc (str->u8 "1h") 0 1 0) -3)
+    (check-eq "win-1h-off" (win-hslot (str->u8 "1h") 0 1 0 11) 1)
+    (check-eq "win-1d" (win-hrc (str->u8 "1d") 0 1 0) -3)
+    (check-eq "win-1d-off" (win-hslot (str->u8 "1d") 0 1 0 11) 1)
+    (check-eq "win-1w" (win-hrc (str->u8 "1w") 0 1 0) -3)
+    (check-eq "win-1w-off" (win-hslot (str->u8 "1w") 0 1 0 11) 1)
+    (check-eq "win-10h" (win-hrc (str->u8 "10h") 0 2 0) -3)
+    (check-eq "win-10h-off" (win-hslot (str->u8 "10h") 0 2 0 11) 2)
+    (check-eq "win-xxx30m" (win-hrc (str->u8 "xxx30m,") 3 5 0) -3)
+    (check-eq "win-xxx30m-off" (win-hslot (str->u8 "xxx30m,") 3 5 0 11) 5)
+    (check-eq "win-xx1s" (win-hrc (str->u8 "xx1s") 2 3 0) -3)
+    (check-eq "win-xx1s-off" (win-hslot (str->u8 "xx1s") 2 3 0 11) 3)
+    (check-eq "win-tail-trunc" (win-hrc (str->u8 "1h30m15s") 0 7 0) -3)
+    (check-eq "win-tail-trunc-off" (win-hslot (str->u8 "1h30m15s") 0 7 0 11) 7)
+    ;; Truncated multi-byte units (second byte behind `end`).
+    (check-eq "win-1ns" (win-hrc (str->u8 "1ns") 0 2 0) -3)
+    (check-eq "win-1ns-off" (win-hslot (str->u8 "1ns") 0 2 0 11) 1)
+    (check-eq "win-1us" (win-hrc (str->u8 "1us") 0 2 0) -3)
+    ;; `1ms` in [0,2) is exactly one minute; the `s` behind `end` must not extend it to ms.
+    (check-eq "win-1ms-rc" (win-hrc (str->u8 "1ms") 0 2 0) 0)
+    (check-eq "win-1ms-total" (win-hslot (str->u8 "1ms") 0 2 0 0) 60000000000)
+    (check-eq "win-micro2" (win-hrc (u8-4 49 194 181 115) 0 2 16) -3)
+    (check-eq "win-micro3" (win-hrc (u8-4 49 194 181 115) 0 3 16) -3)
+    (check-eq "win-micro3-off" (win-hslot (u8-4 49 194 181 115) 0 3 16 11) 1)
+    ;; Digit-run bytes behind `end` must not extend the number.
+    (check-eq "win-digits" (win-hrc (str->u8 "12s") 0 1 0) -3)
+    (check-eq "win-digits-off" (win-hslot (str->u8 "12s") 0 1 0 11) 1)
+    (check-eq "win-iso-digits" (win-irc (str->u8 "P12D") 0 2 0) -3)
+    (check-eq "win-iso-digits-off" (win-islot (str->u8 "P12D") 0 2 0 11) 2)
+    ;; Fraction separator and unit bytes behind `end` must stay invisible.
+    (check-eq "win-hdot" (win-hrc (str->u8 "1.5s") 0 1 0) -3)
+    (check-eq "win-hdot-off" (win-hslot (str->u8 "1.5s") 0 1 0 11) 1)
+    (check-eq "win-hfrac" (win-hrc (str->u8 "1.5s") 0 3 0) -3)
+    (check-eq "win-hfrac-off" (win-hslot (str->u8 "1.5s") 0 3 0 11) 3)
+    ;; ISO designator and separator bytes behind `end` must stay invisible.
+    (check-eq "win-iso-desig" (win-irc (str->u8 "PT1S") 0 3 0) -3)
+    (check-eq "win-iso-desig-off" (win-islot (str->u8 "PT1S") 0 3 0 11) 3)
+    (check-eq "win-iso-sep" (win-irc (str->u8 "PT1.S") 0 3 0) -3)
+    (check-eq "win-iso-sep-off" (win-islot (str->u8 "PT1.S") 0 3 0 11) 3)
+    (check-eq "win-iso-d" (win-irc (str->u8 "P1D") 0 2 0) -3)
+    (check-eq "win-iso-d-off" (win-islot (str->u8 "P1D") 0 2 0 11) 2)
+    ;; Positive controls: units inside the window still validate.
+    (check-eq "win-ok-h" (win-hrc (str->u8 "1.5s") 0 4 0) 0)
+    (check-eq "win-ok-i" (win-irc (str->u8 "PT1S") 0 4 0) 0)
+    0))
+
+;; Cumulative clock overflow: hours and minutes totals include days (and
+;; hours); the fitting control guards against over-rejection.
+(def test-clock-boundaries () -> i64
+  (progn
+    (check-eq "clk-h-rc" (ircs "P13343DT71H" 0) -5)
+    (check-eq "clk-h-off" (islots "P13343DT71H" 0 11) 8)
+    (check-eq "clk-m-rc" (ircs "P13343DT23H59M" 0) -5)
+    (check-eq "clk-m-off" (islots "P13343DT23H59M" 0 11) 11)
+    (check-eq "clk-fit" (ircs "P13343DT23H58M" 0) 0)
+    (check-eq "clk-fit-total" (islots "P13343DT23H58M" 0 0) 1152921480000000000)
+    ;; Human -5 reports the digit start of the overflowing group, not the unit.
+    (check-eq "clk-hum2-rc" (hrcs "1s1152921504606846976ns" 0) -5)
+    (check-eq "clk-hum2-off" (hslots "1s1152921504606846976ns" 0 11) 2)
+    (check-eq "clk-humtot-rc" (hrcs "1152921504606846975ns1ns" 0) -5)
+    (check-eq "clk-humtot-off" (hslots "1152921504606846975ns1ns" 0 11) 21)
+    0))
+
+;; Human flag, fraction, strict, normalized-slot, and exact-fraction cases.
+(def test-human-hardening () -> i64
+  (progn
+    ;; Calendar flag bit is not a human flag.
+    (check-eq "hard-flag4" (hrcs "1s" 4) -1)
+    (check-eq "hard-flag5" (hrcs "1s" 5) -1)
+    ;; Comma fractions are an ISO-only option; human rejects `1,5s`.
+    (check-eq "hard-comma" (hrcs "1,5s" 0) -3)
+    (check-eq "hard-comma-off" (hslots "1,5s" 0 11) 1)
+    (check-eq "hard-comma-flag" (hrcs "1,5s" 1) -3)
+    ;; A single group parses under human-strict.
+    (check-eq "hard-strict-ns" (hslots "1ns" 32 0) 1)
+    (check-eq "hard-strict-us" (hslots "1us" 32 0) 1000)
+    ;; Distinct day/week units parse under human-strict.
+    (check-eq "hard-strict-dw" (hslots "1d1w" 32 0) 691200000000000)
+    (check-eq "hard-strict-wd" (hslots "1w1d" 32 0) 691200000000000)
+    ;; Human slots 4..8 are normalized from the total.
+    (check-eq "hard-norm-total" (hslots "1w2d3h4m5.000000001s" 0 0) 788645000000001)
+    (check-eq "hard-norm-days" (hslots "1w2d3h4m5.000000001s" 0 4) 9)
+    (check-eq "hard-norm-hrs" (hslots "1w2d3h4m5.000000001s" 0 5) 3)
+    (check-eq "hard-norm-min" (hslots "1w2d3h4m5.000000001s" 0 6) 4)
+    (check-eq "hard-norm-sec" (hslots "1w2d3h4m5.000000001s" 0 7) 5)
+    (check-eq "hard-norm-sub" (hslots "1w2d3h4m5.000000001s" 0 8) 1)
+    (check-eq "hard-90m-min" (hslots "90m" 0 6) 30)
+    (check-eq "hard-90m-hrs" (hslots "90m" 0 5) 1)
+    ;; ISO slots are as-written, in contrast to human normalization.
+    (check-eq "hard-pt90m" (islots "PT90M" 0 6) 90)
+    (check-eq "hard-pt90m-hrs" (islots "PT90M" 0 5) 0)
+    ;; Nine-digit fractions in weeks and days are exact to the nanosecond.
+    (check-eq "hard-w9" (hslots "0.999999999w" 0 0) 604799999395200)
+    (check-eq "hard-w9-rc" (hrcs "0.999999999w" 0) 0)
+    (check-eq "hard-d9" (hslots "0.999999999d" 0 0) 86399999913600)
+    0))
+
+;; Run every duration_checked grammar, overflow, meta, emitter, and fault suite.
+(def main () -> str
+  (progn (test-valid-iso) (test-iso-hostile) (test-iso-overflow) (test-iso-order-rules)
+         (test-valid-human) (test-human-hostile) (test-start-offsets)
+         (test-short-meta) (test-meta-reuse) (test-emitters)
+         (test-planted-faults) (test-reuse-loop)
+         (test-calendar-semantics) (test-error-matrix) (test-min-start)
+         (test-human-stress-5000) (test-micro-overflow-strict) (test-meta-extremes)
+         (test-slice-windows) (test-clock-boundaries) (test-human-hardening)
+         (test-diff-50000)
+         (check-true "gc-probe-0" (equal (gc-probe-0) "DURATION_GC_OK"))
+         (check-true "gc-probe-10000" (equal (gc-probe-10000) "DURATION_GC_OK")))
+  "DURATION_CHECKED_OK ALL_TESTS_PASSED")
