@@ -33,6 +33,7 @@
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "clock" (list "tests/ml_mobile/harness/rt_clock.aln"))
+        (cons "wasm-timers" (list "tests/ml_mobile/harness/w7_wasm_timers.als"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/w7_wasm_shim.mjs"))))
 
 ;; Return the single file path for input group g.
@@ -502,16 +503,42 @@
                (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: link failed: " (at l 2))) (cons "-" 1))
                (cons out 0)))))))))
 
+;; The kernels that the timing loops call, with their Wasm signatures, for the verifier.
+(def- timer-imports () -> str
+  (string-join (list "w7.noop:i64->i64" "w7.copy_only:i32,i32,i64->i64" "w7.dot_row:i32,i32,i64->f32"
+                     "w7.dot_row_nocopy:i32,i32,i64->f32" "w7.gemv:i32,i32,i64,i64,i32->i64"
+                     "w7.bench_resident:i32,i32,i64,i64,i64,i64->f64" "w7.bench_gemv_resident:i32,i32,i64,i64,i64,i32->i64"
+                     "c11.dot:i32,i32,i32->f32") ","))
+
+;; Link the Alien-S timing loops into a Wasm module. Returns (path . status) like build-c11-wasm. Without wasm-ld
+;; only the benchmark is skipped.
+(def- build-wasm-timers ((dir str)) -> (pair str i64) (!io !fs-ro !exec)
+  (let ((ld (tc/find-wasm-ld)) (obj (cat dir "/w7_timers.o")) (out (cat dir "/w7_timers.wasm")))
+    (if (null ld)
+      (cons "-" (tc/skip "w7 wasm32 bench: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
+      (let* ((c (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "-O2" "--allow-fp-simd"
+                                   "--verify-ir" "--allow-wasm-import" (timer-imports)
+                                   "--file" (input-of "wasm-timers") "--out-obj" obj) ""))
+             (l (if (fx= (at c 0) 0)
+                  (sh/exec-cmd (list ld "--no-entry" "--strip-all" "--export=noop" "--export=copy_only" "--export=dot_row"
+                                     "--export=dot_row_nocopy" "--export=gemv" "--export=bench_resident"
+                                     "--export=bench_gemv_resident" "--export=c_dot_row" "--export=c_gemv"
+                                     "-o" out obj) "")
+                  c)))
+        (if (fx= (at l 0) 0)
+          (cons out 0)
+          (progn (print-err (cat "[FAIL] w7 wasm32 timing loops: " (at l 2))) (cons "-" 1)))))))
+
 ;; Run Pure-Alien w7_wasm_test.aln via thin w7_wasm_shim.mjs under one JS engine (node or bun).
 (def- run-wasm-engine ((name str) (eng (? str)) (al-wasm str) (c11-wasm str) (vec-file str)
-                       (extra-file str) (bench-bin str) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec !try)
+                       (extra-file str) (bench-bin str) (timers str) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec !try)
   (if (null eng)
     (tc/skip (cat "w7 wasm32 under " (cat name (cat ": " (cat name " not found")))))
     (let ((rc (wwt/run-w7-wasm eng (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin
-                               no-init bad-init)))
+                               timers no-init bad-init)))
       (if (fx= rc 0)
-        (progn (print (cat "[PASS] w7 wasm32 under " (cat name
-            ": canonical + ref_numerics vectors bit-exact ULP=0 + bench"))) 0)
+        (progn (print (cat "[PASS] w7 wasm32 under " name ": canonical + ref_numerics vectors bit-exact ULP=0"
+                           (if (equal timers "-") "" " + bench"))) 0)
         (progn (print-err (cat "[FAIL] w7 wasm32 under " name)) 1)))))
 
 ;; Emit into private scratch and publish the canonical vectors at the caller's usual path.
@@ -552,11 +579,14 @@
       0
       (progn (print-err (cat "[FAIL] w7 compile " out ": " (at r 1) (at r 2))) 1))))
 
-;; Preserve the separate verdicts of the Wasm build, auditor and each JS engine.
+;; Preserve the separate verdicts of both Wasm builds, the auditor and each JS engine. There are six, and a seventh
+;; when the C11 module has no engine to run it. The "wasm" worker-job below expects that range.
 (def- check-wasm ((root str) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((al-w (object-path root "w7_lib.wasm"))
          (c11-res (build-c11-wasm dir))
          (c11-w (car c11-res))
+         (timers-res (build-wasm-timers dir))
+         (timers (car timers-res))
          (f-wself (wwa/self-test-wasm-audit))
          (f-waud (wwa/run-wasm-binary-audits al-w (object-path root "w7_lib_named.wasm")
                     c11-w (object-path root "w7_gaps.wasm")))
@@ -572,9 +602,9 @@
          (vec-file (cat root "/dq8_vectors.txt"))
          (extra (cat root "/w7_wasm_extra.txt"))
          (bench (cat root "/w7_wasm_bench.bin"))
-         (f-wn (run-wasm-engine "node" nd al-w c11-w vec-file extra bench no-init-w bad-init-w))
-         (f-wb (run-wasm-engine "bun" bn al-w c11-w vec-file extra bench no-init-w bad-init-w)))
-    (append (list (cdr c11-res) f-wself f-waud f-wn f-wb)
+         (f-wn (run-wasm-engine "node" nd al-w c11-w vec-file extra bench timers no-init-w bad-init-w))
+         (f-wb (run-wasm-engine "bun" bn al-w c11-w vec-file extra bench timers no-init-w bad-init-w)))
+    (append (list (cdr c11-res) (cdr timers-res) f-wself f-waud f-wn f-wb)
             (if (fx= f-c11-eng 0) nil (list f-c11-eng)))))
 
 ;; Pass the corrupt-pack inventory to each native worker without regenerating it.
@@ -644,7 +674,7 @@
                      (list (h/worker-job exe root "x64" args 1 1 "w7 x86-64") (h/worker-job exe root "a64" args 1 1 "w7 aarch64")))
                    nil))
          (specs (append (list (h/worker-job exe root "x64-audit" nil 1 1 "w7 x86-64 instruction audit") (h/worker-job exe root "a64-audit" nil 1 1 "w7 aarch64 instruction audit"))
-                   (append native (list (h/worker-job exe root "wasm" nil 5 6 "w7 wasm")))))
+                   (append native (list (h/worker-job exe root "wasm" nil 6 7 "w7 wasm")))))
          (counts (h/add-counts (cons (tc/fails-of f-wext) (tc/skips-of f-wext))
                    (h/add-counts (cons (tc/fails-of f-pself) (tc/skips-of f-pself))
                                  (cons (tc/fails-of f-pack) (tc/skips-of f-pack))))))
