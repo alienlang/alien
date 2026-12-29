@@ -363,6 +363,43 @@
            (_ nil))))
       (_ (r426-sset-ok (cdr ss) seen)))))
 
+;; Group 7: direct crossfade tables (blend, substitution, state filter, bank scan) (mutation gates).
+;; The prog 0 frame is a blend not a hold, substitution keeps bank and state apart, and scans are dense.
+(def- t-mutation-walls () -> bool
+  (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1
+                 (list (ir/SLet "y" (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "ba" (ir/IConst 0))))
+                       (ir/SStore (ir/TF32) "sa" (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+                       (ir/SOut 0 (ir/XVar "y")))))
+         (sub (xf/step-subst-regions st "ba" "bt" "sa" "sb"))
+         (k (kern "kx" 16 1 1 4 8 8 32768
+                (list (reg "sa" (ir/EF32) 1 (ir/KState) "f") (reg "sb" (ir/EF32) 1 (ir/KState) "f")
+                      (reg "pp" (ir/EF32) 1 (ir/KParam) "") (reg "ba" (ir/EF32) 5 (ir/KBank) ""))
+                (list st)))
+         (st2 (ir/make-step "g" (ir/SKFrame) 1 1
+                  (list (ir/SLet "y" (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XLoad (ir/TF32) "sa" (ir/IConst 0))
+                             (ir/XLoad (ir/TF32) "pp" (ir/IConst 0))))
+                        (ir/SStore (ir/TF32) "sb" (ir/IConst 0) (ir/XVar "y"))
+                        (ir/SStore (ir/TF32) "pp" (ir/IConst 0) (ir/XVar "y"))
+                        (ir/SOut 0 (ir/XVar "y")))))
+         (k3 (kern "k3" 16 1 1 4 8 8 32768
+                (list (reg "ba" (ir/EF32) 5 (ir/KBank) ""))
+                (list st st st))))
+    (and (f64= (xf/xf-blend-f32 0 4 0.0 4.0) 1.0)
+         (near (xf/xf-blend-f32 0 4 1.0 3.0) 1.5 1.0e-6)
+         (f64= (xf/xf-blend-f32 -1 4 1.0 3.0) 1.0)
+         (f64= (xf/xf-blend-f32 0 1 1.0 3.0) 3.0)
+         (f64= (xf/xf-blend-f32 0 0 1.0 3.0) 3.0)
+         (xf/step-uses-region sub "bt") (not (xf/step-uses-region sub "ba"))
+         (xf/step-uses-region sub "sb") (not (xf/step-uses-region sub "sa"))
+         (not (xf/step-uses-delay st))
+         (equal (xf/bank-step-indices k "sa") (list 0))
+         (null (xf/bank-step-indices k "sb"))
+         (equal (xf/bank-step-indices k3 "sa") (list 0 1 2))
+         (equal (xf/bank-step-indices k3 "ba") (list 0 1 2))
+         (null (member "pp" (xf/step-state-regions k st2)))
+         (not (null (member "sa" (xf/step-state-regions k st2))))
+         (not (null (member "sb" (xf/step-state-regions k st2)))))))
+
 ;; Blend bounds: no division by zero, no 61-bit wrap at FX_MAX, no negative extrapolation.
 (def- t-xf-blend-bounds () -> bool
   (and (check-cases f64= xf/xf-blend-f32
@@ -374,4 +411,4 @@
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-crossfade-core) (t-highq-and-phase2-order) (t-delayed-feedback-cycles)
-                    (t-negatives) (t-opt-licm) (t-xf-blend-bounds)) 1))
+                    (t-negatives) (t-opt-licm) (t-xf-blend-bounds) (t-mutation-walls)) 1))

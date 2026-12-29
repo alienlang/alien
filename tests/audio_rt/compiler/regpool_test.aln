@@ -2,8 +2,11 @@
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/regpool_test.aln --run main -O2 --caps none --strict-types
 ;;; 1. first-free-bit on every mask of every pool size up to 25 bits, with zeros and with ones above the pool. count-free-bits on every mask
 ;;;    of up to 14 bits for every pool size up to 12, and for each size from 13 to 25 on 20,000 random masks of 26 bits.
-;;; 2. Random histories of allocations, releases, resets and limit changes on both pools against a list of the registers in use. The register
-;;;    tables here are written out from the calling conventions, not computed.
+;;; 2. A new pool with an explicit limit.
+;;; 3. Random histories of allocations, releases, resets and limit changes on the AArch64 pool against a list of the registers in use.
+;;; 4. Random histories of allocations, releases, resets and limit changes on the x86-64 pool against a list of the registers in use.
+;;; 5. Shared helpers (max, map counters, last use, spill slots, top-k) with exact oracles (mutation gates).
+;;;    The register tables here are written out from the calling conventions, not computed.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)
@@ -167,5 +170,24 @@
 (def- t-new () -> bool
   (and (fx= (arm/lp-free-vregs (arm/lp-new-vlim 3)) 20) (fx= (arm/lp-free-vregs (arm/lp-new-vlim 23)) 23) (fx= (arm/lp-free-vregs (arm/lp-new-vlim 99)) 25) (fx= (arm/lp-free-gregs (arm/lp-new-vlim 99)) 6)))
 
+;; Group 5: shared helpers (max, map counters, last use, spill slots, top-k) with exact oracles (mutation gates).
+;; A swapped max, a wrong empty-map default, a first-use instead of last-use, or a late tie break fails here.
+(def- t-helpers () -> bool
+  (let* ((m0 (map))
+         (m1 (rc/map-inc m0 7 2))
+         (m2 (rc/map-inc m1 7 3))
+         (lu (rc/compute-last-use (list (ir/SLet "x" (ir/TF32) (ir/XF32 0)) (ir/SLet "y" (ir/TF32) (ir/XVar "x")) (ir/SLet "z" (ir/TF32) (ir/XVar "x")))))
+         (sm (map-put (map-put (map) 1 5) 2 5)))
+    (and (fx= (rc/rmax 2 5) 5) (fx= (rc/rmax 5 2) 5) (fx= (rc/rmax -1 0) 0) (fx= (rc/rmax 0 -1) 0)
+         (fx= (rc/rmax 3 3) 3) (fx= (rc/rmax -5 -9) -5)
+         (fx= (or (map-get m1 7) -1) 2) (fx= (or (map-get m2 7) -1) 5) (null (map-get m1 8))
+         (fx= (or (map-get lu 0) -1) 2) (fx= (or (map-get lu 1) -1) 1)
+         (fx= (rc/first-free-slot nil 9) 9) (fx= (rc/first-free-slot (list 9 10) 9) 11)
+         (fx= (rc/first-free-slot (list 11 9 10) 9) 12) (fx= (rc/first-free-slot (list 5) 3) 3)
+         (fx= (rc/first-free-slot (list 3 4) 3) 5)
+         (equal (rc/top-k-i64 (list 1 2) sm 1 1 nil nil) (list 1))
+         (equal (rc/top-k-i64 (list 2 1) sm 1 1 nil nil) (list 2))
+         (equal (rc/top-k-i64 (list 1 2) sm 2 1 nil nil) (list 1 2)))))
+
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0)) 1))
+(def main () -> i64 (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers)) 1))

@@ -170,6 +170,34 @@
          (same (fx/pmax 0.0 -0.0) 0.0) (same (fx/pmax 1.0 2.0) 2.0) (same (fx/pmax 1.0 nan) 1.0)
          (same (fx/f-neg 0.0) -0.0) (same (fx/f-abs -0.0) 0.0) (same (fx/f-abs -2.5) 2.5))))
 
+;; Group 7: signed overflow, saturation boundary, low-bit masks, and order of pmin (mutation gates).
+;; Each check pins one exact boundary a one-line edit would move.
+(def- t-mutation-walls () -> bool
+  (and (same (fx/int-to-f32 -340282366920938463463374607431768211456) (f64/ -1.0 0.0))
+       (same (fx/int-to-f32 340282366920938463463374607431768211456) (f64/ 1.0 0.0))
+       (same (fx/int-to-f32 -340282356779733661637539395458142568447) -3.4028234663852886e38)
+       (fx= (fx/f-to-i32 -2147483649.0) -2147483648)
+       (fx= (fx/f-to-i32 -2147483648.9) -2147483648)
+       (fx= (fx/f-to-i32 2147483647.0) 2147483647)
+       (= (f64->bits (fx/f-abs (fx/f64-of-bits-u 9223372036854775809))) 1)
+       (= (f64->bits (fx/f-abs (fx/f64-of-bits-u 9223372036854775811))) 3)
+       (same (fx/f-abs (f64/ -1.0 0.0)) (f64/ 1.0 0.0))
+       (same (fx/bits-i32-to-f32 1) 1.401298464324817e-45)
+       (same (fx/bits-i32-to-f32 0) 0.0)
+       (= (f64->bits (fx/bits-i32-to-f32 -1)) 18446744073172680704)
+       (same (fx/pmin 2.0 1.0) 1.0)
+       (same (fx/pmin 1.0 2.0) 1.0)
+       (same (fx/pmin -1.0 1.0) -1.0)
+       (same (fx/pmin 1.0 -1.0) -1.0)
+       (same (fx/pmin (f64/ -1.0 0.0) 1.0) (f64/ -1.0 0.0))
+       (same (fx/pmin 1.0 (f64/ -1.0 0.0)) (f64/ -1.0 0.0))
+       (same (fx/pmin (f64/ 1.0 0.0) 1.0) 1.0)
+       (same (fx/pmax 2.0 1.0) 2.0)
+       (same (fx/pmax 1.0 2.0) 2.0)
+       (same (fx/pmax -1.0 1.0) 1.0)
+       (same (fx/pmax (f64/ 1.0 0.0) 1.0) (f64/ 1.0 0.0))
+       (same (fx/pmax 1.0 (f64/ 1.0 0.0)) (f64/ 1.0 0.0))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-round) (t-arith) (t-fma) (t-int) (t-cvt) (t-ops)) 1))
+  (first-fail (list (t-round) (t-arith) (t-fma) (t-int) (t-cvt) (t-ops) (t-mutation-walls)) 1))

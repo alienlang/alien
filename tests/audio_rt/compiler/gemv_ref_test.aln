@@ -5,6 +5,8 @@
 ;;;    of the loop and not by both, on x86-64 and on A64.
 ;;; 3. A dot product that was widened to eight lanes stays at eight lanes.
 ;;; 4. On A64, values handed from one step to the next take only registers that no loop needs.
+;;; 5. Shared fft helpers: store offsets, fmac operand order (`c - a*b` and `c + a*b`),
+;;;    lane pairing, and guarded fallback are pinned by exact structure.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import result :as res)
@@ -144,10 +146,33 @@
 (def- in-registers ((ns (list i64))) -> bool
   (or (null ns) (let ((is (a64-code (two-steps (car ns))))) (and (fx= (on-stack is 0 16 0) 0) (fx> (on-stack is 0 4 0) 0) (in-registers (cdr ns))))))
 
+;; ---- 5. Shared fft helpers ----
+;; Store offsets, fmac operand order (`c - a*b` and `c + a*b`), lane pairing, and guarded fallback are pinned by exact structure.
+(def- at5 ((st ir/Stmt) (want i64)) -> bool
+  (match st ((ir/SStore _ _ (ir/IConst n) _) (fx= n want)) (_ nil)))
+(def- t-helpers () -> bool
+  (let* ((ss (fc/emit-store6 "r"))
+         (a (ir/XVar "a")) (b (ir/XVar "b")) (c (ir/XVar "c"))
+         (h (fc/hsum4 "v"))
+         (sf (fc/safe-f a)))
+    (and (fx= (len ss) 6) (at5 (nth 0 ss) 0) (at5 (nth 1 ss) 4) (at5 (nth 2 ss) 8)
+         (at5 (nth 3 ss) 12) (at5 (nth 4 ss) 16) (at5 (nth 5 ss) 20)
+         (equal (fc/fmac nil (ir/TF32) t a b c)
+           (ir/XFBin (ir/FSub) (ir/TF32) c (ir/XFBin (ir/FMul) (ir/TF32) a b)))
+         (equal (fc/fmac nil (ir/TF32) nil a b c)
+           (ir/XFBin (ir/FAdd) (ir/TF32) c (ir/XFBin (ir/FMul) (ir/TF32) a b)))
+         (match h ((ir/XFBin (ir/FAdd) _ (ir/XFBin (ir/FAdd) _ (ir/XExtract _ 0 _) (ir/XExtract _ 1 _))
+             (ir/XFBin (ir/FAdd) _ (ir/XExtract _ 2 _) (ir/XExtract _ 3 _))) t) (_ nil))
+         (match sf ((ir/XFUn (ir/FFlush) _ (ir/XGuard _ _ (ir/XF32 0))) t) (_ nil))
+         (equal (fc/fmac t (ir/TF32) t a b c)
+           (ir/XFma (ir/TF32) (ir/XFUn (ir/FNeg) (ir/TF32) a) b c))
+         (equal (fc/fmac t (ir/TF32) nil a b c)
+           (ir/XFma (ir/TF32) a b c)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (let ((p (fading 12)) (q (idle 12)))
     ;; On A64 the code that copies the sets addresses them too. The loop adds as many addresses of the set in use as it takes without a bank, and
     ;; as many of the next set.
     (first-fail (list (t-columns) (let ((arm (a64-to (plain 12) "w")))
-                        (and (equal (sets-of p 12) (list 1 2)) (fx> arm 0) (fx= (fx- (a64-to p "w") (a64-to q "w")) arm) (fx= (fx- (a64-to p "wt") (a64-to q "wt")) arm))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20))) 1)))
+                        (and (equal (sets-of p 12) (list 1 2)) (fx> arm 0) (fx= (fx- (a64-to p "w") (a64-to q "w")) arm) (fx= (fx- (a64-to p "wt") (a64-to q "wt")) arm))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20)) (t-helpers)) 1)))
