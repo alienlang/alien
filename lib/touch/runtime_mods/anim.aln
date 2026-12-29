@@ -283,14 +283,21 @@
           ((f64> pos hi) (f64+ hi (rubber-band (f64- pos hi) dim coeff)))
           (t pos)))))
 
-  ;; Bounce-back spring configuration matching ext/touch/core/am_anim_abi.als.
-  (def- bounce-spring-cfg ((vel-eps f64)) -> SpringConfig
-    (make-springconfig 220.0 28.0 1.0 (DEFAULT-POS-EPS) vel-eps))
-
-  ;; Step an active bounce-back spring toward the crossed boundary target.
+  ;; Step an active bounce-back spring toward the crossed boundary target with fixed 220/28 constants.
+  ;; Callers have already validated the decay config and finiteness, so this fast path
+  ;; reproduces spring-step on 220/28/1 exactly while skipping redundant validation and allocations.
   (def- step-decay-bounce ((pos f64) (vel f64) (bound f64) (cfg DecayConfig) (dt-us i64)) -> DecayState
-    (let* ((sp (spring-step (make-springstate pos vel bound nil)
-                            (bounce-spring-cfg (decayconfig-vel-eps cfg)) dt-us))
+    (let* ((ve (decayconfig-vel-eps cfg))
+           (sp (if (fx<= dt-us 0)
+                 (finish-spring (f64- pos bound) vel bound (DEFAULT-POS-EPS) ve)
+                 (let* ((raw-dt (f64* (f64 dt-us) 1.0e-6))
+                        (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
+                        ;; sqrt(220.0) and 14.0/sqrt(220.0) precomputed to the exact doubles.
+                        (w0 14.832396974191326)
+                        (gamma 14.0)
+                        (zeta 0.9438798074485389)
+                        (x0 (f64- pos bound)))
+                   (step-underdamped x0 vel bound w0 gamma zeta (DEFAULT-POS-EPS) ve dt-s))))
            (np (springstate-pos sp))
            (nv (springstate-vel sp))
            (done (springstate-settled sp))
@@ -312,13 +319,20 @@
                     (or (not (decayconfig-bounce-back cfg))
                         (and (f-finite? rdim) (f64> rdim 0.0) (f-finite? rcoeff) (f64> rcoeff 0.0))))))))
 
+  ;; Bounce target for decay-step's single bounce call site: stored target when already
+  ;; bouncing, else the crossed bound (selected only on the bounce arm).
+  (def- decay-bounce-target ((st DecayState) (pos f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((decaystate-in-bounce st) (decaystate-target st))
+      ((f64< pos lo) lo)
+      (t hi)))
+
   ;; Advance exponential friction fling decay with optional bounds, rubber-band, and bounce-back.
   (def decay-step ((st DecayState) (cfg DecayConfig) (dt-us i64)) -> DecayState
     (let* ((pos (decaystate-pos st))
            (vel (decaystate-vel st))
            (d (decayconfig-decel-per-ms cfg))
            (bounded (decayconfig-has-bounds cfg))
-           (bounce (decayconfig-bounce-back cfg))
            (lo (decayconfig-min-bound cfg))
            (hi (decayconfig-max-bound cfg)))
       (cond
@@ -327,13 +341,12 @@
              (and (decaystate-in-bounce st) (not (f-finite? (decaystate-target st)))))
          (let ((sp (if (f-finite? pos) pos 0.0)))
            (make-decaystate sp 0.0 sp nil t sp)))
-        ((decaystate-in-bounce st)
-         (step-decay-bounce pos vel (decaystate-target st) cfg dt-us))
+        ((or (decaystate-in-bounce st)
+             (and bounded (decayconfig-bounce-back cfg) (or (f64< pos lo) (f64> pos hi))))
+         (step-decay-bounce pos vel (decay-bounce-target st pos lo hi) cfg dt-us))
         ((and bounded (or (f64< pos lo) (f64> pos hi)))
          (let ((bound (if (f64< pos lo) lo hi)))
-           (if bounce
-             (step-decay-bounce pos vel bound cfg dt-us)
-             (make-decaystate bound 0.0 bound nil t bound))))
+           (make-decaystate bound 0.0 bound nil t bound)))
         (t
          (let* ((raw-dt (if (fx<= dt-us 0) 0.0 (f64* (f64 dt-us) 1.0e-6)))
                 (dt-s (if (f64> raw-dt 60.0) 60.0 raw-dt))
@@ -354,7 +367,7 @@
                 (out (and bounded (or (f64< p1 lo) (f64> p1 hi))))
                 (x (cond (bad pos) ((not out) p1) ((f64< p1 lo) lo) (t hi))))
            (cond
-             ((and out bounce (not bad)) (make-decaystate p1 v1 x t nil (decay-display p1 cfg)))
+             ((and out (decayconfig-bounce-back cfg) (not bad)) (make-decaystate p1 v1 x t nil (decay-display p1 cfg)))
              ((or bad out (f<= (f-abs v1) (decayconfig-vel-eps cfg))) (make-decaystate x 0.0 x nil t x))
              (t (make-decaystate x v1 x nil nil x))))))))
 
