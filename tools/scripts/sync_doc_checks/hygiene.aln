@@ -1339,61 +1339,63 @@
                      r2
                      (sdh-maybe-add-doc root "README.md" (at r2 1))))))))))))
 
-  ;; Matches all benchmark JSON filenames under bench/.
-  (def- sdh-bench-json-name-p ((name str)) -> bool
-    (s/ends-with name ".json"))
-
-  ;; Walks directory entries under bench/ collecting regular JSON files and failing closed on JSON symlinks.
-  (def- sdh-walk-json-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
-                               (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
+  ;; Walks a benchmark JSON or SVG asset directory, keeping file-type-specific symlink diagnostics.
+  (def- sdh-walk-asset-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
+                                (suffix str) (symlink-note str) (acc (pair (list str) (list str))))
+    -> (pair (list str) (list str)) (!fs-ro !try)
     (if (null ents)
       acc
       (let ((e (car ents)))
         (if (s/starts-with e ".")
-          (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc)
+          (sdh-walk-asset-entries root rel-dir abs-dir (cdr ents) suffix symlink-note acc)
           (let* ((rel (cat rel-dir "/" e))
                  (raw-p (sh/path-join abs-dir e))
                  (files (car acc))
                  (errs (cdr acc)))
             (cond
               ((fs/symlink-p raw-p)
-               (let ((errs2 (if (sdh-bench-json-name-p e)
-                              (cons (cat "[SYMLINK] " rel ": refusing symlinked benchmark JSON file") errs)
+               (let ((errs2 (if (s/ends-with e suffix)
+                              (cons (cat "[SYMLINK] " rel ": " symlink-note) errs)
                               errs)))
-                 (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) (cons files errs2))))
-              ((and (sdh-bench-json-name-p e) (sh/file-p raw-p))
+                 (sdh-walk-asset-entries root rel-dir abs-dir (cdr ents) suffix symlink-note (cons files errs2))))
+              ((and (s/ends-with e suffix) (sh/file-p raw-p))
                (let ((vr (sdh-verify-direct-file root rel)))
-                 (sdh-walk-json-entries root rel-dir abs-dir (cdr ents)
+                 (sdh-walk-asset-entries root rel-dir abs-dir (cdr ents) suffix symlink-note
                    (if (eq (car vr) 'ok)
                      (cons (cons rel files) errs)
                      (cons files (cons (cat "[SYMLINK] " rel ": " (cdr vr)) errs))))))
               ((and (not (sdh-skip-dir-name-p e)) (sh/dir-p raw-p))
-               (let ((acc2 (sdh-walk-json-dir root rel raw-p acc)))
-                 (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc2)))
-              (t (sdh-walk-json-entries root rel-dir abs-dir (cdr ents) acc))))))))
+               (let ((acc2 (sdh-walk-asset-dir root rel raw-p suffix symlink-note acc)))
+                 (sdh-walk-asset-entries root rel-dir abs-dir (cdr ents) suffix symlink-note acc2)))
+              (t (sdh-walk-asset-entries root rel-dir abs-dir (cdr ents) suffix symlink-note acc))))))))
 
-  ;; Lists and walks one non-symlink directory under bench/ collecting JSON files and symlink diagnostics.
-  (def- sdh-walk-json-dir ((root str) (rel-dir str) (abs-dir str)
-                           (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
+  ;; Lists and walks one non-symlink directory under the JSON or SVG root.
+  (def- sdh-walk-asset-dir ((root str) (rel-dir str) (abs-dir str) (suffix str) (symlink-note str)
+                            (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
     (let ((ents (sys-readdir abs-dir)))
       (if (null ents)
         acc
-        (sdh-walk-json-entries root rel-dir abs-dir ents acc))))
+        (sdh-walk-asset-entries root rel-dir abs-dir ents suffix symlink-note acc))))
+
+  ;; Discovers matching files and symlink errors under one asset root, both in sorted order.
+  (def- sdh-discover-assets ((root str) (rel str) (suffix str) (symlink-note str))
+    -> (pair (list str) (list str)) (!fs-ro !try)
+    (let* ((dir (path/normalize-lexical (sh/path-join root rel)))
+           (cr (fs/resolve-canonical root rel)))
+      (cond
+        ((fs/symlink-p dir)
+         (cons nil (list (cat "[SYMLINK] " rel ": refusing symlinked " rel "/ directory"))))
+        ((not (sh/dir-p dir))
+         (cons nil nil))
+        ((or (null (car cr)) (not (equal (cdr cr) dir)))
+         (cons nil (list (cat "[SYMLINK] " rel ": refusing " rel "/ directory traversing symlink"))))
+        (t
+         (let ((res (sdh-walk-asset-dir root rel dir suffix symlink-note (cons nil nil))))
+           (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))
 
   ;; Discovers all bench/**/*.json files under root alongside any symlink-rejection diagnostics.
   (def- sdh-discover-bench-jsons-checked ((root str)) -> (pair (list str) (list str)) (!fs-ro !try)
-    (let* ((bdir (path/normalize-lexical (sh/path-join root "bench")))
-           (bcr (fs/resolve-canonical root "bench")))
-      (cond
-        ((fs/symlink-p bdir)
-         (cons nil (list "[SYMLINK] bench: refusing symlinked bench/ directory")))
-        ((not (sh/dir-p bdir))
-         (cons nil nil))
-        ((or (null (car bcr)) (not (equal (cdr bcr) bdir)))
-         (cons nil (list "[SYMLINK] bench: refusing bench/ directory traversing symlink")))
-        (t
-         (let ((res (sdh-walk-json-dir root "bench" bdir (cons nil nil))))
-           (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))
+    (sdh-discover-assets root "bench" ".json" "refusing symlinked benchmark JSON file"))
 
   ;; Discovers all bench/**/*.json files under root in sorted order.
   (def sdh-discover-bench-jsons ((root str)) -> (list str) (!fs-ro !try)
@@ -1417,57 +1419,9 @@
                       (sdh-check-json-lines-loop rel (s/split-lines raw) 1 toks nil))))
         (sdh-check-jsons-loop root (cdr jsons) toks (append (reverse jerrs) errs-rev)))))
 
-  ;; Walks directory entries under docs/assets/ collecting regular *.svg files and symlink diagnostics.
-  (def- sdh-walk-svg-entries ((root str) (rel-dir str) (abs-dir str) (ents (list str))
-                              (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
-    (if (null ents)
-      acc
-      (let ((e (car ents)))
-        (if (s/starts-with e ".")
-          (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) acc)
-          (let* ((rel (cat rel-dir "/" e))
-                 (raw-p (sh/path-join abs-dir e))
-                 (files (car acc))
-                 (errs (cdr acc)))
-            (cond
-              ((fs/symlink-p raw-p)
-               (let ((errs2 (if (s/ends-with e ".svg")
-                              (cons (cat "[SYMLINK] " rel ": refusing symlinked asset SVG file") errs)
-                              errs)))
-                 (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) (cons files errs2))))
-              ((and (s/ends-with e ".svg") (sh/file-p raw-p))
-               (let ((vr (sdh-verify-direct-file root rel)))
-                 (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents)
-                   (if (eq (car vr) 'ok)
-                     (cons (cons rel files) errs)
-                     (cons files (cons (cat "[SYMLINK] " rel ": " (cdr vr)) errs))))))
-              ((and (not (sdh-skip-dir-name-p e)) (sh/dir-p raw-p))
-               (let ((acc2 (sdh-walk-svg-dir root rel raw-p acc)))
-                 (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) acc2)))
-              (t (sdh-walk-svg-entries root rel-dir abs-dir (cdr ents) acc))))))))
-
-  ;; Lists and walks one non-symlink directory under docs/assets/ collecting *.svg files.
-  (def- sdh-walk-svg-dir ((root str) (rel-dir str) (abs-dir str)
-                          (acc (pair (list str) (list str)))) -> (pair (list str) (list str)) (!fs-ro !try)
-    (let ((ents (sys-readdir abs-dir)))
-      (if (null ents)
-        acc
-        (sdh-walk-svg-entries root rel-dir abs-dir ents acc))))
-
-  ;; Discovers all docs/assets/**/*.svg files under root alongside any symlink diagnostics.
+  ;; Discovers all docs/assets/**/*.svg files under root alongside any symlink-rejection diagnostics.
   (def- sdh-discover-asset-svgs-checked ((root str)) -> (pair (list str) (list str)) (!fs-ro !try)
-    (let* ((adir (path/normalize-lexical (sh/path-join root "docs/assets")))
-           (acr (fs/resolve-canonical root "docs/assets")))
-      (cond
-        ((fs/symlink-p adir)
-         (cons nil (list "[SYMLINK] docs/assets: refusing symlinked docs/assets/ directory")))
-        ((not (sh/dir-p adir))
-         (cons nil nil))
-        ((or (null (car acr)) (not (equal (cdr acr) adir)))
-         (cons nil (list "[SYMLINK] docs/assets: refusing docs/assets/ directory traversing symlink")))
-        (t
-         (let ((res (sdh-walk-svg-dir root "docs/assets" adir (cons nil nil))))
-           (cons (s/sort-strings (car res)) (s/sort-strings (cdr res))))))))
+    (sdh-discover-assets root "docs/assets" ".svg" "refusing symlinked asset SVG file"))
 
   ;; Audits one SVG file's lines for forbidden internal tokens, local home paths, and em dashes.
   (def- sdh-check-svg-lines-loop ((rel str) (lines (list str)) (ln i64) (toks (list str))
@@ -1664,8 +1618,8 @@
                           (sdh-valid-target-loop tok 0 (len tok)))))
           (sdh-extract-verify-toks-loop txt en n (if keep (cons tok acc) acc))))))
 
-  ;; Scans Makefile logical lines outside define/endef blocks for all verify rules and collects verify-* prerequisites.
-  (def- sdh-parse-makefile-verify-loop ((lines (list str)) (def-depth i64) (acc (list str))) -> (list str)
+  ;; Collects verify-* prerequisites of verify rules, or test-* targets, outside define/endef blocks.
+  (def- sdh-parse-makefile-target-loop ((lines (list str)) (def-depth i64) (acc (list str)) (verify-p bool)) -> (list str)
     (if (null lines)
       acc
       (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
@@ -1673,15 +1627,15 @@
              (rest (cdr lr))
              (dd (sdh-make-define-delta logical)))
         (cond
-          ((fx> dd 0) (sdh-parse-makefile-verify-loop rest (fx+ def-depth 1) acc))
-          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-parse-makefile-verify-loop rest (fx- def-depth 1) acc))
-          ((fx> def-depth 0) (sdh-parse-makefile-verify-loop rest def-depth acc))
+          ((fx> dd 0) (sdh-parse-makefile-target-loop rest (fx+ def-depth 1) acc verify-p))
+          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-parse-makefile-target-loop rest (fx- def-depth 1) acc verify-p))
+          ((fx> def-depth 0) (sdh-parse-makefile-target-loop rest def-depth acc verify-p))
           (t
-           (let ((rhs (sdh-match-verify-rule-rhs logical)))
-             (if (null rhs)
-               (sdh-parse-makefile-verify-loop rest 0 acc)
-               (let ((toks (sdh-extract-verify-toks-loop rhs 0 (len rhs) nil)))
-                 (sdh-parse-makefile-verify-loop rest 0 (append toks acc))))))))))
+           (let ((toks (if verify-p
+                         (let ((rhs (sdh-match-verify-rule-rhs logical)))
+                           (if (null rhs) nil (sdh-extract-verify-toks-loop rhs 0 (len rhs) nil)))
+                         (sdh-match-test-rule-toks logical))))
+             (sdh-parse-makefile-target-loop rest 0 (if (null toks) acc (append toks acc)) verify-p)))))))
 
   ;; Strips HTML comments outside fenced code blocks across a Markdown doc so comments never satisfy [VERIFY-TARGET-DOC].
   (def- sdh-doc-visible-lines-loop ((lines (list str)) fence-state (in-comm bool) (acc (list str))) -> str
@@ -1720,27 +1674,26 @@
             t
             (sdh-doc-mentions-target-loop doc-txt tok (fx+ hit 1) tn n))))))
 
-  ;; Accumulates [VERIFY-TARGET-DOC] errors for verify-* targets missing from one documentation file.
-  (def- sdh-check-doc-verify-toks ((doc-rel str) (doc-txt str) (toks (list str))
-                                   (errs-rev (list str))) -> (list str)
+  ;; Accumulates missing-target errors with the verify prerequisite or test target wording.
+  (def- sdh-check-doc-target-toks ((doc-rel str) (doc-txt str) (toks (list str))
+                                    (tag str) (kind str) (errs-rev (list str))) -> (list str)
     (if (null toks)
       (reverse errs-rev)
       (let* ((tok (car toks))
              (ok (sdh-doc-mentions-target-loop doc-txt tok 0 (len tok) (len doc-txt)))
              (e1 (if ok
                    errs-rev
-                   (cons (cat "[VERIFY-TARGET-DOC] " doc-rel
-                              ": Makefile verify prerequisite '" tok "' is not documented")
-                         errs-rev))))
-        (sdh-check-doc-verify-toks doc-rel doc-txt (cdr toks) e1))))
+                   (cons (cat tag " " doc-rel ": Makefile " kind " '" tok "' is not documented") errs-rev))))
+        (sdh-check-doc-target-toks doc-rel doc-txt (cdr toks) tag kind e1))))
 
-  ;; Checks one required documentation path under root for coverage of all Makefile verify-* prerequisites.
-  (def- sdh-check-one-verify-doc ((root str) (doc-rel str) (toks (list str))) -> (list str) (!fs-ro !try)
+  ;; Checks one visible documentation file for all targets, including verify brace groups in verify mode.
+  (def- sdh-check-one-target-doc ((root str) (doc-rel str) (toks (list str)) (verify-p bool)) -> (list str) (!fs-ro !try)
     (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
-           (st (sdh-try-lstat raw-p)))
+           (st (sdh-try-lstat raw-p))
+           (tag (if verify-p "[VERIFY-TARGET-DOC]" "[TEST-TARGET-DOC]")))
       (cond
         ((null st)
-         (list (cat "[VERIFY-TARGET-DOC] " doc-rel ": required documentation file is missing")))
+         (list (cat tag " " doc-rel ": required documentation file is missing")))
         ((fs/symlink-p raw-p)
          (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
         ((not (sh/file-p raw-p))
@@ -1752,12 +1705,15 @@
              (let ((txt (sdh-read-file-fast raw-p)))
                (if (null txt)
                  (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
-                 (let ((vis (sdh-doc-visible-text txt)))
-                   (append (sdh-check-doc-verify-toks doc-rel vis toks nil)
-                           (sde/sde-check-verify-brace-groups doc-rel vis toks)))))))))))
+                 (let* ((vis (sdh-doc-visible-text txt))
+                        (kind (if verify-p "verify prerequisite" "target"))
+                        (errs (sdh-check-doc-target-toks doc-rel vis toks tag kind nil)))
+                   (if verify-p
+                     (append errs (sde/sde-check-verify-brace-groups doc-rel vis toks))
+                     errs))))))))))
 
-  ;; Verifies that every verify-* prerequisite on Makefile verify: is documented in cli-and-tooling and verification-and-security.
-  (def sdh-check-verify-targets ((root str)) -> (list str) (!fs-ro !try)
+  ;; Checks Makefile-backed target documentation while retaining each mode's parser and required documents.
+  (def- sdh-check-makefile-targets ((root str) (verify-p bool)) -> (list str) (!fs-ro !try)
     (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
            (st (sdh-try-lstat mk-p)))
       (cond
@@ -1775,13 +1731,19 @@
                (if (null raw)
                  (list "[ERROR] Makefile: failed to read Makefile")
                  (let ((toks (sdh-dedup-sorted
-                               (s/sort-strings (sdh-parse-makefile-verify-loop (s/split-lines raw) 0 nil))
+                               (s/sort-strings (sdh-parse-makefile-target-loop (s/split-lines raw) 0 nil verify-p))
                                nil
                                nil)))
                    (if (null toks)
                      nil
-                     (append (sdh-check-one-verify-doc root "docs/cli-and-tooling.md" toks)
-                             (sdh-check-one-verify-doc root "docs/verification-and-security.md" toks))))))))))))
+                     (let ((errs (sdh-check-one-target-doc root "docs/cli-and-tooling.md" toks verify-p)))
+                       (if verify-p
+                         (append errs (sdh-check-one-target-doc root "docs/verification-and-security.md" toks t))
+                         errs))))))))))))
+
+  ;; Verifies that every verify-* prerequisite on Makefile verify: is documented in cli-and-tooling and verification-and-security.
+  (def sdh-check-verify-targets ((root str)) -> (list str) (!fs-ro !try)
+    (sdh-check-makefile-targets root t))
 
   ;; Makefile test-* Target Documentation Coverage Guard
 
@@ -1840,83 +1802,9 @@
                     nil
                     (sdh-extract-lhs-test-toks-loop body 0 col nil))))))))))
 
-  ;; Scans Makefile logical lines outside define/endef blocks and collects all test-* rule targets.
-  (def- sdh-parse-makefile-test-loop ((lines (list str)) (def-depth i64) (acc (list str))) -> (list str)
-    (if (null lines)
-      acc
-      (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
-             (logical (car lr))
-             (rest (cdr lr))
-             (dd (sdh-make-define-delta logical)))
-        (cond
-          ((fx> dd 0) (sdh-parse-makefile-test-loop rest (fx+ def-depth 1) acc))
-          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-parse-makefile-test-loop rest (fx- def-depth 1) acc))
-          ((fx> def-depth 0) (sdh-parse-makefile-test-loop rest def-depth acc))
-          (t
-           (let ((toks (sdh-match-test-rule-toks logical)))
-             (if (null toks)
-               (sdh-parse-makefile-test-loop rest 0 acc)
-               (sdh-parse-makefile-test-loop rest 0 (append toks acc)))))))))
-
-  ;; Accumulates [TEST-TARGET-DOC] errors for Makefile test-* targets missing from doc-rel.
-  (def- sdh-check-doc-test-toks ((doc-rel str) (doc-txt str) (toks (list str))
-                                 (errs-rev (list str))) -> (list str)
-    (if (null toks)
-      (reverse errs-rev)
-      (let* ((tok (car toks))
-             (ok (sdh-doc-mentions-target-loop doc-txt tok 0 (len tok) (len doc-txt)))
-             (e1 (if ok
-                   errs-rev
-                   (cons (cat "[TEST-TARGET-DOC] " doc-rel
-                              ": Makefile target '" tok "' is not documented")
-                         errs-rev))))
-        (sdh-check-doc-test-toks doc-rel doc-txt (cdr toks) e1))))
-
-  ;; Checks one required doc path under root for visible coverage of all Makefile test-* targets.
-  (def- sdh-check-one-test-doc ((root str) (doc-rel str) (toks (list str))) -> (list str) (!fs-ro !try)
-    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
-           (st (sdh-try-lstat raw-p)))
-      (cond
-        ((null st)
-         (list (cat "[TEST-TARGET-DOC] " doc-rel ": required documentation file is missing")))
-        ((fs/symlink-p raw-p)
-         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
-        ((not (sh/file-p raw-p))
-         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
-        (t
-         (let ((vr (sdh-verify-direct-file root doc-rel)))
-           (if (not (eq (car vr) 'ok))
-             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
-             (let ((txt (sdh-read-file-fast raw-p)))
-               (if (null txt)
-                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
-                 (sdh-check-doc-test-toks doc-rel (sdh-doc-visible-text txt) toks nil)))))))))
-
   ;; Verifies that every test-* target defined in Makefile is visibly documented in docs/cli-and-tooling.md.
   (def sdh-check-test-targets ((root str)) -> (list str) (!fs-ro !try)
-    (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
-           (st (sdh-try-lstat mk-p)))
-      (cond
-        ((null st)
-         nil)
-        ((fs/symlink-p mk-p)
-         (list "[SYMLINK] Makefile: refusing symlinked Makefile"))
-        ((not (sh/file-p mk-p))
-         (list "[ERROR] Makefile: expected a regular file"))
-        (t
-         (let ((vr (sdh-verify-direct-file root "Makefile")))
-           (if (not (eq (car vr) 'ok))
-             (list (cat "[SYMLINK] Makefile: " (cdr vr)))
-             (let ((raw (sdh-read-file-fast mk-p)))
-               (if (null raw)
-                 (list "[ERROR] Makefile: failed to read Makefile")
-                 (let ((toks (sdh-dedup-sorted
-                               (s/sort-strings (sdh-parse-makefile-test-loop (s/split-lines raw) 0 nil))
-                               nil
-                               nil)))
-                   (if (null toks)
-                     nil
-                     (sdh-check-one-test-doc root "docs/cli-and-tooling.md" toks)))))))))))
+    (sdh-check-makefile-targets root nil))
 
   ;; Repository Layout Subdirectory Documentation Guard (lib/* and ext/*)
 
