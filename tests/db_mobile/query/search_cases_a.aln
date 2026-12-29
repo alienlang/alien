@@ -28,6 +28,13 @@
            (fx= (h/err-code (sr/search-put idx 1 (cdr (h/fixture-row 1 bad-utf8 nil nil)) t)) 2)
            (h/with-ok ((hits (h/hits idx "   " 10))) (null hits)))))
 
+  ;; Unranked queries accept the largest k and distinguish UTF-8 errors from bad limits.
+  (def- match-validation-p ((sd sr/SearchDef) (bad-utf8 str)) -> bool
+    (h/with-ok ((idx (sr/search-bulk-load sd (list (h/fixture-row 1 "alpha" nil nil)))))
+      (and (h/text-match-p idx "alpha " 10000 (list 1))
+           (fx= (h/err-code (sr/search-matches idx "alpha " 10001 nil)) 1)
+           (fx= (h/err-code (sr/search-matches idx (cat "alpha " bad-utf8) 10000 nil)) 2))))
+
   ;; Validate options and compare scored Unicode prefixes with the brute-force oracle.
   (def g-validation-bm25-unicode () -> bool
     (let* ((sd (h/mk-sdef t t))
@@ -52,6 +59,7 @@
         (not (sr/search-def-valid-p bad-wt))
         (fx= (h/err-code (sr/search-index-new bad-dup)) 3)
         (h/with-ok ((i0 (sr/search-index-new sd))) (validation-errors-p i0 bad-utf8))
+        (match-validation-p sd bad-utf8)
         (let ((st (h/seed-index sd
                                 (list (h/fixture-row 1 "Alien Engine" (cat strasse " " gr-alf) 100)
                                       (h/fixture-row 2 cafe-comb (cat "alien " cjk123) 50)
@@ -97,6 +105,9 @@
                   (let* ((f (h/flush-step st)) (ix (h/stepres-idx f)))
                     (and (h/oracle-queries-p ix (h/stepres-om f) sd (list "ali" "ali " "alien al" "al " "al" "a") 10 nil)
                          (h/hits-match-p f sd "ali mob" 10 t)
+                         ;; A trailing separator only forces exact terms in the default mode.
+                         (equal (sr/search-matches ix "ali mob " 10 t) (res/Ok (list 5 30 50)))
+                         (h/text-match-p ix "ali mob " 10 nil)
                          (h/text-match-p ix "al" 10 (list 1 5 30 50)) (h/text-match-p ix "al" 2 (list 1 5)) (h/text-match-p ix "alien " 10 (list 1 5 50))))))
            (h/with-ok ((i0 (sr/search-index-new sd)))
              (let* ((seeded (seed-docs-step 1 220 (h/make-stepres t i0 (map))))

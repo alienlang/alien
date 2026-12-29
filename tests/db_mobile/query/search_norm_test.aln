@@ -76,6 +76,8 @@
     (and (fx= (sn/FOLD-VERSION) 1) (fx= (sn/norm-err-code (sn/NormBadUtf8)) 1)
          (fx= (sn/norm-err-code (sn/NormBadArg)) 2) (fx> (len (sn/norm-err-msg (sn/NormBadUtf8))) 5)
          (check-fold-table 65 90 exp-ascii 0 (len exp-ascii))
+         ;; The inverted question mark is before the Latin fold table.
+         (bind (b1 b2) (sn/fold-v1-cp 191) (and (fx= b1 0) (fx= b2 0)))
          (check-fold-table 192 255 exp-lat1 0 (len exp-lat1))
          (check-fold-table 256 319 exp-ea1 0 (len exp-ea1))
          (check-fold-table 320 383 exp-ea2 0 (len exp-ea2))
@@ -177,8 +179,8 @@
 ;; Group 2: exhaustive 0..255 bijection, bucket transitions, saturation and negative clamp.
 (def- g-norm-codec () -> bool
   (and (check-all-norms 0 -1)
-       (cases :integer sn/norm-encode 2 (-5 0) (0 0) (127 127) (128 128) (143 128) (144 129) (255 135)
-         (256 136) (257 136) (287 136) (288 137) (7864320 255) (100000000 255))
+       (cases :integer sn/norm-encode 2 (-5 0) (-1 0) (0 0) (127 127) (128 128) (143 128) (144 129)
+         (255 135) (256 136) (257 136) (287 136) (288 137) (7864320 255) (100000000 255))
        (cases :integer sn/norm-decode 2 (-5 0) (0 0) (127 127) (128 128) (129 144)
          (137 288) (255 7864320) (300 7864320))))
 
@@ -215,6 +217,9 @@
            (0.0 2.0 3 4 12.5 0 0)
            (neg-zero 1.0 1 1 1.0 0 0)
            (2.0 2.0 0 0 0.0 0 0))
+         ;; The largest supported field length scores normally. The next length is invalid.
+         (f64-bits-eq-p (sn/bm25-field-score 1.0 1.0 1 16777215 16777215.0) 0 1072693248)
+         (fx= (err-code (sn/bm25-field-score 1.0 1.0 1 16777216 16777215.0)) 2)
          (res/ok-p (sn/bm25-field-score 1000.0 1.0 1 1 1.0))
          (cases :bad-arg sn/bm25-field-score 5
            ;; tf=0 still validates weight, idf, document length and average length.
@@ -229,7 +234,7 @@
            (nan-val 1.0 1 5 5.0) (1.0 nan-val 1 5 5.0)
            (1.0 inf-val 1 5 5.0) (1.0 ninf-val 1 5 5.0)
            (1.0 -0.1 1 5 5.0) (1.0 1.0 -1 5 5.0)
-           (1.0 1.0 1 0 5.0) (1.0 1.0 1 16777216 5.0)
+           (1.0 1.0 1 0 5.0)
            (1.0 1.0 1 5 0.0) (1.0 1.0 1 5 nan-val)
            (1.0 1.0 1 5 inf-val)))))
 
