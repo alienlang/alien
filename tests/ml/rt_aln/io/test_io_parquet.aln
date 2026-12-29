@@ -1749,6 +1749,9 @@
                         (writer-m1 dir) (index-limit dir) (cache-budget dir) (size-change st plain (cat dir "/size.parquet"))
                         (fd-leak st plain (cat dir "/leak.parquet"))
                         (issigned-bad st regress-path) (issigned-strict st regress-path) (mr-slack st regress-path) (unsupported-edges st regress-path)
+                        (check (and (fx= (pq/parquet-bits-needed 0) 0) (fx= (pq/parquet-bits-needed 1) 1)
+                                    (fx= (pq/parquet-bits-needed 255) 8) (fx= (pq/parquet-bits-needed 256) 9))
+                               "bits needed at zero and power-of-two boundaries")
                         (r5-hardening st plain corrupt)
                         (check (equal (pq/parquet-verb-names)
                                       (list "PARQUET_OPEN" "PARQUET_CLOSE" "PARQUET_SCHEMA"
