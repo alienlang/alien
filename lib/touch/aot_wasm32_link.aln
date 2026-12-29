@@ -2,7 +2,7 @@
 ;;; are roots; memory and the two globals are not in the function index space.
 (module touch.aot_wasm32_link
   (import touch.aot_wasm32_enc :as we)
-  (export link-fns peephole-bodies wasmlink-imports wasmlink-types wasmlink-bodies wasmlink-exports)
+  (export link-fns peephole-one peephole-bodies wasmlink-imports wasmlink-types wasmlink-bodies wasmlink-exports)
 
   (struct WasmLink
     (imports (list str))
@@ -44,12 +44,18 @@
            (in-range? op 69 90) (in-range? op 106 138) (= op 167) (= op 172) (= op 173) (= op 174)) i)
       (t (error (cat "aot_wasm32: linker missing instruction " (str op))))))
 
-  ;; Instruction-stream peephole over one function's code bytes:
+  (def- flush-span! ((buf !strbuf) (s str) (lo i64) (hi i64)) -> !strbuf
+    (if (fx< lo hi) (strbuf-push-slice! buf s lo hi) buf))
+
+  ;; Instruction-stream peephole over one function's code bytes (span-coalesced):
   ;;   1. local.set $x; local.get $x -> local.tee $x (-2B/hit)
   ;;   2. call $err; br_if 0; end (inside `block`, never `loop`/`if`) -> end (-4B/hit)
-  (def- peephole-code ((s str) (i i64) (n i64) (fn-err i64) (bstack (list i64)) (buf !strbuf)) -> str
+  (def- peephole-code ((s str) (i i64) (run0 i64) (cstart i64) (n i64)
+                       (fn-err i64) (bstack (list i64)) (buf !strbuf)) -> str
     (if (>= i n)
-      (strbuf-to-str buf)
+      (if (fx= run0 cstart)
+        ""
+        (strbuf-to-str (flush-span! buf s run0 n)))
       (let ((op (byte s i)))
         (cond
           ((= op (we/OP-LOCAL-SET))
@@ -58,10 +64,11 @@
              (if (and (< j n) (= (byte s j) (we/OP-LOCAL-GET)))
                (let ((b (read-u s (fx+ j 1) 0 0)))
                  (if (= (car a) (car b))
-                   (peephole-code s (cdr b) n fn-err bstack
-                                  (we/sb-u32! (strbuf-push-byte! buf (we/OP-LOCAL-TEE)) (car a)))
-                   (peephole-code s j n fn-err bstack (strbuf-push-slice! buf s i j))))
-               (peephole-code s j n fn-err bstack (strbuf-push-slice! buf s i j)))))
+                   (let* (((b1 !strbuf) (flush-span! buf s run0 i))
+                          ((b2 !strbuf) (we/sb-u32! (strbuf-push-byte! b1 (we/OP-LOCAL-TEE)) (car a))))
+                     (peephole-code s (cdr b) (cdr b) cstart n fn-err bstack b2))
+                   (peephole-code s j run0 cstart n fn-err bstack buf)))
+               (peephole-code s j run0 cstart n fn-err bstack buf))))
           ((and (= op (we/OP-CALL)) (>= fn-err 0))
            (let* ((a (read-u s (fx+ i 1) 0 0))
                   (j (cdr a)))
@@ -70,9 +77,9 @@
                (let* ((d (read-u s (fx+ j 1) 0 0))
                       (k (cdr d)))
                  (if (and (= (car d) 0) (< k n) (= (byte s k) (we/OP-END)))
-                   (peephole-code s k n fn-err bstack buf)
-                   (peephole-code s j n fn-err bstack (strbuf-push-slice! buf s i j))))
-               (peephole-code s j n fn-err bstack (strbuf-push-slice! buf s i j)))))
+                   (peephole-code s k k cstart n fn-err bstack (flush-span! buf s run0 i))
+                   (peephole-code s j run0 cstart n fn-err bstack buf)))
+               (peephole-code s j run0 cstart n fn-err bstack buf))))
           (t
            (let* ((j (next-op s op (fx+ i 1)))
                   (nb (cond
@@ -81,10 +88,10 @@
                         ((and (= op (we/OP-END)) (not (null bstack)))
                          (cdr bstack))
                         (t bstack))))
-             (peephole-code s j n fn-err nb (strbuf-push-slice! buf s i j))))))))
+             (peephole-code s j run0 cstart n fn-err nb buf)))))))
 
   ;; Run the instruction-stream peephole on one length-prefixed Wasm function body.
-  (def- peephole-one ((s str) (fn-err i64)) -> str
+  (def peephole-one ((s str) (fn-err i64)) -> str
     (if (fx<= (len s) 0)
       s
       (let* ((slen (len s))
@@ -92,8 +99,8 @@
              (decls (read-u s hdr0 0 0))
              (cstart (skip-locals s (car decls) (cdr decls)))
              ((sb !strbuf) (strbuf-push-slice! (strbuf-new slen) s hdr0 cstart))
-             (out (peephole-code s cstart slen fn-err nil sb)))
-        (cat (we/u32-leb (len out)) out))))
+             (out (peephole-code s cstart cstart cstart slen fn-err nil sb)))
+        (if (fx= (len out) 0) s (cat (we/u32-leb (len out)) out)))))
 
   ;; Apply instruction-stream peepholes to a list of length-prefixed function bodies.
   (def peephole-bodies ((bs (list str)) (fn-err i64)) -> (list str) (peephole-bodies-loop bs fn-err nil))

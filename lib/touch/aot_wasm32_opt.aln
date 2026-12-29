@@ -3,7 +3,10 @@
 (module touch.aot_wasm32_opt
   (import touch.fe :as fe)
   (import touch.proto_ids :as p)
-  (export fold-expr immediate-expr?)
+  (export fold-expr immediate-expr?
+          TAG-ANY TAG-IMM TAG-FX
+          ModTags make-modtags modtags-f-ret modtags-p-off modtags-p-tags
+          reachable-mir-fns infer-mod-tags expr-tag-fast note-fx-vars)
 
   ;; An unboxed literal cannot enter the structural equality slow path.
   (def immediate-expr? ((e fe/MirExpr)) -> bool
@@ -157,17 +160,57 @@
       ((6) (fe/MECall op a es t1 t2))
       (else (fe/MEMkVNode a (nth 0 es) (nth 1 es) (nth 2 es) (nth 3 es) (nth 4 es) (nth 5 es)))))
 
-  ;; Return-step helper for fold-run: advance one FoldK frame with folded value v.
-  (def- fold-step-ret ((v fe/MirExpr) (k FoldK) (ks (list FoldK)))
+  ;; Fast inline leaf evaluator for fold-run (avoids FoldK allocation on atoms).
+  (def- fold-atom-opt ((e fe/MirExpr) (cenv (map str fe/MirExpr))) -> (? fe/MirExpr)
+    (match e
+      ((fe/MEInt _) e)
+      ((fe/MEStr _) e)
+      ((fe/MENil) e)
+      ((fe/MEBool _) e)
+      ((fe/MEVar nm) (if (fx= (len cenv) 0) e (let ((h (get cenv nm))) (if (null h) e h))))
+      (_ nil)))
+
+  ;; Advance through consecutive atomic elements in a list without allocating FkList frames.
+  (def- fold-list-fast ((tag i64) (op str) (a i64) (b i64) (t1 bool) (t2 bool)
+                        (es (list fe/MirExpr)) (acc (list fe/MirExpr))
+                        (cenv (map str fe/MirExpr)) (ks (list FoldK)))
       -> (values bool fe/MirExpr (map str fe/MirExpr) (list FoldK))
+    (if (null es)
+      (values nil (finish-list tag op a b t1 t2 (reverse acc)) cenv ks)
+      (let ((at-v (fold-atom-opt (car es) cenv)))
+        (if (not (null at-v))
+          (fold-list-fast tag op a b t1 t2 (cdr es) (cons at-v acc) cenv ks)
+          (values t (car es) cenv (cons (FkList tag op a b t1 t2 (cdr es) acc cenv) ks))))))
+
+  ;; Advance through consecutive atomic let-bindings without allocating FkLet frames.
+  (def- fold-let-fast ((bs (list fe/MirBind)) (body fe/MirExpr) (cenv (map str fe/MirExpr))
+                       (kept (list fe/MirBind)) (ks (list FoldK))) -> (values bool fe/MirExpr (map str fe/MirExpr) (list FoldK))
+    (if (null bs)
+      (values t body cenv (if (null kept) ks (cons (FkLetBody kept) ks)))
+      (let* ((b0 (car bs))
+             (nm (fe/mirbind-name b0))
+             (av (fold-atom-opt (fe/mirbind-val b0) cenv)))
+        (if (null av)
+          (values t (fe/mirbind-val b0) cenv (cons (FkLet nm (cdr bs) body cenv kept) ks))
+          (let* ((env1
+                   (cond
+                     ((prop-imm? av) (put cenv nm av))
+                     ((= (len cenv) 0) cenv)
+                     (t (del cenv nm))))
+                 (kept1 (if (prop-imm? av) kept (cons (fe/make-mirbind nm av) kept))))
+            (fold-let-fast (cdr bs) body env1 kept1 ks))))))
+
+  ;; Return-step helper for fold-run: advance one FoldK frame with folded value v.
+  (def- fold-step-ret ((v fe/MirExpr) (k FoldK) (ks (list FoldK))) -> (values bool fe/MirExpr (map str fe/MirExpr) (list FoldK))
     (match k
       ((FkLet nm rest body cenv kept)
-       (let* ((env1 (if (prop-imm? v) (put cenv nm v) (del cenv nm)))
-              (kept1 (if (prop-imm? v) kept (cons (fe/make-mirbind nm v) kept))))
-         (if (null rest)
-           (values t body env1 (if (null kept1) ks (cons (FkLetBody kept1) ks)))
-           (let ((b0 (car rest)))
-             (values t (fe/mirbind-val b0) env1 (cons (FkLet (fe/mirbind-name b0) (cdr rest) body env1 kept1) ks))))))
+        (let* ((env1
+                 (cond
+                   ((prop-imm? v) (put cenv nm v))
+                   ((= (len cenv) 0) cenv)
+                   (t (del cenv nm))))
+               (kept1 (if (prop-imm? v) kept (cons (fe/make-mirbind nm v) kept))))
+          (fold-let-fast rest body env1 kept1 ks)))
       ((FkLetBody kept) (values nil (fe/MELet (reverse kept) v) (map) ks))
       ((FkIfC yes no cenv)
        (match v
@@ -216,51 +259,48 @@
       ((FkSGet fi ti) (values nil (fe/MEStructGet v fi ti) (map) ks))
       ((FkSPred tid cid) (values nil (fe/MEStructPred v tid cid) (map) ks))
       ((FkList tag op a b t1 t2 rest acc cenv)
-       (let ((acc1 (cons v acc)))
-         (if (null rest)
-           (values nil (finish-list tag op a b t1 t2 (reverse acc1)) (map) ks)
-           (values t (car rest) cenv (cons (FkList tag op a b t1 t2 (cdr rest) acc1 cenv) ks)))))))
+       (fold-list-fast tag op a b t1 t2 rest (cons v acc) cenv ks))))
 
   ;; Eval-step helper for fold-run: dispatch one MirExpr under cenv, returning next trampoline state.
   (def- fold-step-eval ((e fe/MirExpr) (cenv (map str fe/MirExpr)) (ks (list FoldK)))
       -> (values bool fe/MirExpr (map str fe/MirExpr) (list FoldK))
     (match e
-      ((fe/MEVar nm) (let ((hit (get cenv nm))) (values nil (if (null hit) e hit) cenv ks)))
+      ((fe/MEVar nm)
+       (if (fx= (len cenv) 0)
+         (values nil e cenv ks)
+         (let ((hit (get cenv nm))) (values nil (if (null hit) e hit) cenv ks))))
+      ((fe/MEInt _) (values nil e cenv ks))
+      ((fe/MEStr _) (values nil e cenv ks))
+      ((fe/MENil) (values nil e cenv ks))
+      ((fe/MEBool _) (values nil e cenv ks))
       ((fe/MELet bs body)
-       (if (null bs)
-         (values t body cenv ks)
-         (let ((b0 (car bs)))
-           (values t (fe/mirbind-val b0) cenv (cons (FkLet (fe/mirbind-name b0) (cdr bs) body cenv nil) ks)))))
+       (fold-let-fast bs body cenv nil ks))
       ((fe/MEIf c yes no) (values t c cenv (cons (FkIfC yes no cenv) ks)))
       ((fe/MECase sc arms def-e) (values t sc cenv (cons (FkCaseSc arms def-e cenv) ks)))
       ((fe/MEMatch sc arms) (values t sc cenv (cons (FkMatchSc arms cenv) ks)))
-      ((fe/MEAnd es)
-       (if (null es) (values nil (fold-and nil) cenv ks)
-         (values t (car es) cenv (cons (FkList 0 "" 0 0 nil nil (cdr es) nil cenv) ks))))
-      ((fe/MEOr es)
-       (if (null es) (values nil (fold-or nil) cenv ks)
-         (values t (car es) cenv (cons (FkList 1 "" 0 0 nil nil (cdr es) nil cenv) ks))))
+      ((fe/MEAnd es) (fold-list-fast 0 "" 0 0 nil nil es nil cenv ks))
+      ((fe/MEOr es) (fold-list-fast 1 "" 0 0 nil nil es nil cenv ks))
       ((fe/MENot a) (values t a cenv (cons (FkNot) ks)))
-      ((fe/MEProgn es)
-       (if (null es) (values nil (fold-progn nil) cenv ks)
-         (values t (car es) cenv (cons (FkList 2 "" 0 0 nil nil (cdr es) nil cenv) ks))))
-      ((fe/MEBinOp op l r) (values t l cenv (cons (FkBinL op r cenv) ks)))
-      ((fe/MEStrOp op es)
-       (if (null es) (values nil (fold-strop op nil) cenv ks)
-         (values t (car es) cenv (cons (FkList 3 op 0 0 nil nil (cdr es) nil cenv) ks))))
-      ((fe/MEPrim op es)
-       (if (null es) (values nil (fold-prim op nil) cenv ks)
-         (values t (car es) cenv (cons (FkList 4 op 0 0 nil nil (cdr es) nil cenv) ks))))
-      ((fe/MEMkStruct tid cid es)
-       (if (null es) (values nil (fe/MEMkStruct tid cid nil) cenv ks)
-         (values t (car es) cenv (cons (FkList 5 "" tid cid nil nil (cdr es) nil cenv) ks))))
-      ((fe/MEStructGet o fi ti) (values t o cenv (cons (FkSGet fi ti) ks)))
+      ((fe/MEProgn es) (fold-list-fast 2 "" 0 0 nil nil es nil cenv ks))
+      ((fe/MEBinOp op l r)
+       (let ((al (fold-atom-opt l cenv))
+             (ar (fold-atom-opt r cenv)))
+         (if (and (not (null al)) (not (null ar)))
+           (values nil (fold-bin op al ar) cenv ks)
+           (values t l cenv (cons (FkBinL op r cenv) ks)))))
+      ((fe/MEStrOp op es) (fold-list-fast 3 op 0 0 nil nil es nil cenv ks))
+      ((fe/MEPrim op es) (fold-list-fast 4 op 0 0 nil nil es nil cenv ks))
+      ((fe/MEMkStruct tid cid es) (fold-list-fast 5 "" tid cid nil nil es nil cenv ks))
+      ((fe/MEStructGet o fi ti)
+       (let ((ao (fold-atom-opt o cenv)))
+         (if (not (null ao))
+           (values nil (fe/MEStructGet ao fi ti) cenv ks)
+           (values t o cenv (cons (FkSGet fi ti) ks)))))
       ((fe/MEStructPred o tid cid) (values t o cenv (cons (FkSPred tid cid) ks)))
       ((fe/MEMkVNode k key pr bd ch sy ex)
-       (values t key cenv (cons (FkList 7 "" k 0 nil nil (list pr bd ch sy ex) nil cenv) ks)))
+       (fold-list-fast 7 "" k 0 nil nil (list key pr bd ch sy ex) nil cenv ks))
       ((fe/MECall nm fi es tail self)
-       (if (null es) (values nil (fe/MECall nm fi nil tail self) cenv ks)
-         (values t (car es) cenv (cons (FkList 6 nm fi 0 tail self (cdr es) nil cenv) ks))))
+       (fold-list-fast 6 nm fi 0 tail self es nil cenv ks))
       (_ (values nil e cenv ks))))
 
   ;; Strictly self-tail-recursive constant-folding trampoline (O(1) stack on Wasm32 --wasm-no-tail-call).
@@ -276,4 +316,503 @@
 
   ;; Simplify a checked expression in O(1) call stack before selecting Wasm instructions.
   (def fold-expr ((e fe/MirExpr)) -> fe/MirExpr
-    (fold-run t e (map) nil)))
+    (fold-run t e (map) nil))
+
+  ;; Value-tag lattice (on non-trapping completion):
+  ;;   0 = unknown AmVal, 1 = immediate ((v & 7) <= 1: fixnum/bool/nil), 3 = fixnum ((v & 7) == 0).
+  ;; Lattice meet is bitwise fxand (3 & 3 = 3, 3 & 1 = 1, x & 0 = 0).
+  (def TAG-ANY () -> i64 0)
+  (def TAG-IMM () -> i64 1)
+  (def TAG-FX () -> i64 3)
+
+  (struct ModTags
+    (f-ret i64-vec)
+    (p-off i64-vec)
+    (p-tags i64-vec))
+
+  ;; Collect variable names proven fixnum ((v & 7) == 0) when e completes without trapping.
+  (def- add-fx-var ((e fe/MirExpr) (acc (list str))) -> (list str)
+    (match e ((fe/MEVar nm) (cons nm acc)) (_ acc)))
+
+  (def note-fx-vars ((e fe/MirExpr) (acc (list str))) -> (list str)
+    (match e
+      ((fe/MEBinOp op l r)
+       (if (and (= (len op) 1) (= (byte op 0) 61)) acc (add-fx-var r (add-fx-var l acc))))
+      ((fe/MEPrim op args)
+       (if (= (len op) 0)
+         acc
+         (let ((b0 (byte op 0)))
+           (cond
+             ((= b0 118) ; 'v': vec-get, vec-set, vec-slice (skips "vec" len=3 and "vec-len"/"vec-push")
+              (cond
+                ((and (= (len op) 7) (or (equal op "vec-get") (equal op "vec-set")) (>= (len args) 2))
+                 (add-fx-var (car (cdr args)) acc))
+                ((and (equal op "vec-slice") (= (len args) 3))
+                 (add-fx-var (car (cdr (cdr args))) (add-fx-var (car (cdr args)) acc)))
+                (t acc)))
+             ((= b0 109) ; 'm': mob-abs, mob-min, mob-max, mob-clamp (skips "make-effect")
+              (cond
+                ((and (equal op "mob-abs") (= (len args) 1)) (add-fx-var (car args) acc))
+                ((and (or (equal op "mob-min") (equal op "mob-max")) (= (len args) 2))
+                 (add-fx-var (car (cdr args)) (add-fx-var (car args) acc)))
+                ((and (equal op "mob-clamp") (= (len args) 3))
+                 (add-fx-var (car (cdr (cdr args))) (add-fx-var (car (cdr args)) (add-fx-var (car args) acc))))
+                (t acc)))
+             (t acc)))))
+      ((fe/MEStrOp op args)
+       (cond
+         ((and (equal op "from-int") (= (len args) 1)) (add-fx-var (car args) acc))
+         ((and (or (equal op "slice") (equal op "slice-floor")) (= (len args) 3))
+          (add-fx-var (car (cdr (cdr args))) (add-fx-var (car (cdr args)) acc)))
+         (t acc)))
+      ((fe/MENot a) (note-fx-vars a acc))
+      ((fe/MEIf c _ _) (note-fx-vars c acc))
+      ((fe/MEAnd es) (if (null es) acc (note-fx-vars (car es) acc)))
+      ((fe/MEOr es) (if (null es) acc (note-fx-vars (car es) acc)))
+      (_ acc)))
+
+  ;; Bounded-depth O(1)-stack tag query using emitter env (where tag is packed in bits 24..25).
+  (def- lookup-env-tag ((env (list (pair str i64))) (nm str)) -> i64
+    (cond
+      ((null env) 0)
+      ((equal (car (car env)) nm) (fxshr (cdr (car env)) 24))
+      (t (lookup-env-tag (cdr env) nm))))
+
+  (def- expr-tag-d ((e fe/MirExpr) (env (list (pair str i64))) (f-ret i64-vec) (d i64)) -> i64
+    (match e
+      ((fe/MEInt _) 3)
+      ((fe/MENil) 1)
+      ((fe/MEBool _) 1)
+      ((fe/MENot _) 1)
+      ((fe/MEStructPred _ _ _) 1)
+      ((fe/METrap _) 3)
+      ((fe/MEVar nm) (lookup-env-tag env nm))
+      ((fe/MEBinOp op _ _)
+       (if (or (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")) 1 3))
+      ((fe/MEStrOp op _)
+       (cond ((or (equal op "byte-len") (equal op "codepoints")) 3)
+             ((or (equal op "eq") (equal op "starts-with")) 1)
+             (t 0)))
+      ((fe/MEPrim op _)
+       (cond ((or (equal op "vec-len") (equal op "mob-min") (equal op "mob-max")
+                  (equal op "mob-abs") (equal op "mob-clamp") (equal op "pack-layout-flags")) 3)
+             ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
+                  (equal op "strp") (equal op "intp") (equal op "structp")) 1)
+             (t 0)))
+      ((fe/MECall _ fi _ _ _)
+       (if (and (fx>= fi 0) (fx< fi (i64-vec-len f-ret))) (i64-vec-ref f-ret fi) 0))
+      ((fe/MEIf c y n)
+       (if (<= d 0) 0
+         (fxand (expr-tag-d y env f-ret (fx- d 1)) (expr-tag-d n env f-ret (fx- d 1)))))
+      ((fe/MELet bs body)
+       (if (<= d 0) 0 (let-tag-d bs body env f-ret (fx- d 1))))
+      ((fe/MEProgn es)
+       (if (or (<= d 0) (null es)) 0 (progn-tag-d es env f-ret (fx- d 1))))
+      (_ 0)))
+
+  (def- put-one-fx ((nm str) (env (list (pair str i64)))) -> (list (pair str i64))
+    (if (= (lookup-env-tag env nm) 3)
+      env
+      (cons (cons nm (fxshl 3 24)) env)))
+
+  (def- put-fx-names ((nms (list str)) (env (list (pair str i64)))) -> (list (pair str i64))
+    (if (null nms) env (put-fx-names (cdr nms) (put-one-fx (car nms) env))))
+
+  (def- let-tag-d ((bs (list fe/MirBind)) (body fe/MirExpr) (env (list (pair str i64)))
+                   (f-ret i64-vec) (d i64)) -> i64
+    (if (null bs)
+      (expr-tag-d body env f-ret d)
+      (let* ((b (car bs))
+             (val (fe/mirbind-val b))
+             (tg (expr-tag-d val env f-ret d))
+             (env1 (put-fx-names (note-fx-vars val nil) env))
+             (env2 (cons (cons (fe/mirbind-name b) (fxshl tg 24)) env1)))
+        (let-tag-d (cdr bs) body env2 f-ret d))))
+
+  (def- progn-tag-d ((es (list fe/MirExpr)) (env (list (pair str i64))) (f-ret i64-vec) (d i64)) -> i64
+    (if (null (cdr es))
+      (expr-tag-d (car es) env f-ret d)
+      (progn-tag-d (cdr es) (put-fx-names (note-fx-vars (car es) nil) env) f-ret d)))
+
+  (def expr-tag-fast ((e fe/MirExpr) (env (list (pair str i64))) (f-ret i64-vec)) -> i64
+    (expr-tag-d e env f-ret 1))
+
+  ;; Single-pass O(1)-stack interprocedural tag graph:
+  ;; Node IDs: 0 = TAG-ANY(0), 1 = TAG-IMM(1), 2 = TAG-FX(3),
+  ;;           3 .. 3+nf-1 = ret(fi), 3+nf .. 3+nf+np_tot-1 = param(fi, k).
+  (def- lookup-node ((env (list (pair str i64))) (nm str)) -> i64
+    (cond
+      ((null env) 0)
+      ((equal (car (car env)) nm) (cdr (car env)))
+      (t (lookup-node (cdr env) nm))))
+
+  (def- put-fx-nodes ((nms (list str)) (env (list (pair str i64)))) -> (list (pair str i64))
+    (if (null nms)
+      env
+      (let ((nm (car nms)))
+        (put-fx-nodes (cdr nms)
+          (if (= (lookup-node env nm) 2) env (cons (cons nm 2) env))))))
+
+  (def- shadow-node-env ((vs (list str)) (env (list (pair str i64)))) -> (list (pair str i64))
+    (if (null vs) env (shadow-node-env (cdr vs) (cons (cons (car vs) 0) env))))
+
+  (def- join-nodes ((na i64) (nb i64)) -> i64
+    (cond
+      ((= na nb) na)
+      ((or (= na 0) (= nb 0)) 0)
+      ((and (<= na 2) (<= nb 2)) 1)
+      (t 0)))
+
+  (def- expr-node-d ((e fe/MirExpr) (env (list (pair str i64))) (nf i64) (d i64)) -> i64
+    (match e
+      ((fe/MEInt _) 2)
+      ((fe/METrap _) 2)
+      ((fe/MENil) 1)
+      ((fe/MEBool _) 1)
+      ((fe/MENot _) 1)
+      ((fe/MEStructPred _ _ _) 1)
+      ((fe/MEVar nm) (lookup-node env nm))
+      ((fe/MEBinOp op _ _)
+       (if (or (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")) 1 2))
+      ((fe/MEStrOp op _)
+       (cond ((or (equal op "byte-len") (equal op "codepoints")) 2)
+             ((or (equal op "eq") (equal op "starts-with")) 1)
+             (t 0)))
+      ((fe/MEPrim op _)
+       (cond ((or (equal op "vec-len") (equal op "mob-min") (equal op "mob-max")
+                  (equal op "mob-abs") (equal op "mob-clamp") (equal op "pack-layout-flags")) 2)
+             ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
+                  (equal op "strp") (equal op "intp") (equal op "structp")) 1)
+             (t 0)))
+      ((fe/MECall _ fi _ _ _)
+       (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 3 fi) 0))
+      ((fe/MEIf c y n)
+       (if (<= d 0) 0
+         (let ((env1 (put-fx-nodes (note-fx-vars c nil) env)))
+           (join-nodes (expr-node-d y env1 nf (fx- d 1)) (expr-node-d n env1 nf (fx- d 1))))))
+      ((fe/MELet bs body)
+       (if (<= d 0) 0 (let-node-d bs body env nf (fx- d 1))))
+      (_ 0)))
+
+  (def- let-node-d ((bs (list fe/MirBind)) (body fe/MirExpr) (env (list (pair str i64)))
+                    (nf i64) (d i64)) -> i64
+    (if (null bs)
+      (expr-node-d body env nf d)
+      (let* ((b (car bs))
+             (val (fe/mirbind-val b))
+             (nd (expr-node-d val env nf d))
+             (env1 (put-fx-nodes (note-fx-vars val nil) env)))
+        (let-node-d (cdr bs) body (cons (cons (fe/mirbind-name b) nd) env1) nf d))))
+
+  (data CgTask
+    (CgExpr (e fe/MirExpr) (in-ret bool) (env (list (pair str i64))))
+    (CgLet (bs (list fe/MirBind)) (body fe/MirExpr) (in-ret bool) (env (list (pair str i64))))
+    (CgSeq (es (list fe/MirExpr)) (in-ret bool) (env (list (pair str i64))))
+    (CgCall (fi i64) (args (list fe/MirExpr)) (env (list (pair str i64)))))
+
+  (def- leaf-atom? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MEInt _) t) ((fe/MEVar _) t) ((fe/MEStr _) t)
+      ((fe/MENil) t) ((fe/MEBool _) t) ((fe/METrap _) t)
+      (_ nil)))
+
+  (def- env-with-fx ((e fe/MirExpr) (env (list (pair str i64)))) -> (list (pair str i64))
+    (let ((nms (note-fx-vars e nil)))
+      (if (null nms) env (put-fx-nodes nms env))))
+
+  ;; Record dependency src -> dst (skipping tautological src=2 TAG-FX and self-edges).
+  (def- add-dep ((src i64) (dst i64) (edges (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (= src 2) (= src dst)) edges (cons (cons src dst) edges)))
+
+  (def- push-cg-sub ((e fe/MirExpr) (env (list (pair str i64))) (w (list CgTask))) -> (list CgTask)
+    (if (leaf-atom? e) w (cons (CgExpr e nil env) w)))
+
+  (def- push-cg-cas ((as (list fe/MirCaseArm)) (in-ret bool) (env (list (pair str i64)))
+                     (w (list CgTask))) -> (list CgTask)
+    (if (null as) w
+      (push-cg-cas (cdr as) in-ret env (cons (CgExpr (fe/mircasearm-body (car as)) in-ret env) w))))
+
+  (def- push-cg-mas ((as (list fe/MirMatchArm)) (in-ret bool) (env (list (pair str i64)))
+                     (w (list CgTask))) -> (list CgTask)
+    (if (null as) w
+      (let* ((a (car as))
+             (e1 (shadow-node-env (fe/mirmatcharm-bind-vars a) env)))
+        (push-cg-mas (cdr as) in-ret env (cons (CgExpr (fe/mirmatcharm-body a) in-ret e1) w)))))
+
+  (def- record-call-deps ((args (list fe/MirExpr)) (env (list (pair str i64)))
+                          (nf i64) (dst i64) (lim i64)
+                          (edges (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null args) (fx>= dst lim))
+      edges
+      (let* ((src (expr-node-d (car args) env nf 1))
+             (env1 (env-with-fx (car args) env)))
+        (record-call-deps (cdr args) env1 nf (fx+ dst 1) lim (add-dep src dst edges)))))
+
+  (def- push-cg-seq ((es (list fe/MirExpr)) (env (list (pair str i64))) (w (list CgTask))) -> (list CgTask)
+    (cond
+      ((null es) w)
+      ((leaf-atom? (car es)) (push-cg-seq (cdr es) env w))
+      (t (cons (CgSeq es nil env) w))))
+
+  ;; Single-pass O(1)-stack walker recording both return-tag and parameter-tag dependencies.
+  (def- scan-fn-cg ((stk (list CgTask)) (ret-dst i64) (nf i64) (p-off i64-vec) (lim i64)
+                    (edges (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null stk)
+      edges
+      (let ((rest (cdr stk)))
+        (match (car stk)
+          ((CgCall fi args env)
+           (if (and (fx>= fi 0) (fx< fi nf))
+             (let ((dst0 (fx+ (fx+ 3 nf) (i64-vec-ref p-off fi))))
+               (scan-fn-cg rest ret-dst nf p-off lim (record-call-deps args env nf dst0 lim edges)))
+             (scan-fn-cg rest ret-dst nf p-off lim edges)))
+          ((CgSeq es in-ret env)
+           (cond
+             ((null es) (scan-fn-cg rest ret-dst nf p-off lim edges))
+             ((and in-ret (null (cdr es)))
+              (scan-fn-cg (cons (CgExpr (car es) t env) rest) ret-dst nf p-off lim edges))
+             (t
+              (let ((h (car es)))
+                (scan-fn-cg (push-cg-sub h env
+                              (if in-ret
+                                (cons (CgSeq (cdr es) t (env-with-fx h env)) rest)
+                                (push-cg-seq (cdr es) (env-with-fx h env) rest)))
+                            ret-dst nf p-off lim edges)))))
+          ((CgLet bs body in-ret env)
+           (if (null bs)
+             (scan-fn-cg (cons (CgExpr body in-ret env) rest) ret-dst nf p-off lim edges)
+             (let* ((b (car bs))
+                    (val (fe/mirbind-val b))
+                    (nd (expr-node-d val env nf 1))
+                    (env2 (cons (cons (fe/mirbind-name b) nd) (env-with-fx val env))))
+               (scan-fn-cg (push-cg-sub val env (cons (CgLet (cdr bs) body in-ret env2) rest))
+                           ret-dst nf p-off lim edges))))
+          ((CgExpr e in-ret env)
+           (match e
+             ((fe/MELet bs body)
+              (scan-fn-cg (cons (CgLet bs body in-ret env) rest) ret-dst nf p-off lim edges))
+             ((fe/MEProgn es)
+              (if (and in-ret (null es))
+                (scan-fn-cg rest ret-dst nf p-off lim (add-dep 1 ret-dst edges))
+                (scan-fn-cg (cons (CgSeq es in-ret env) rest) ret-dst nf p-off lim edges)))
+             ((fe/MEIf c y n)
+              (let ((env1 (put-fx-nodes (note-fx-vars c nil) env)))
+                (scan-fn-cg (push-cg-sub c env
+                              (cons (CgExpr y in-ret env1) (cons (CgExpr n in-ret env1) rest)))
+                            ret-dst nf p-off lim edges)))
+             ((fe/MECase sc arms d)
+              (let ((env1 (put-fx-nodes (note-fx-vars sc nil) env)))
+                (scan-fn-cg (push-cg-sub sc env
+                              (cons (CgExpr d in-ret env1) (push-cg-cas arms in-ret env1 rest)))
+                            ret-dst nf p-off lim edges)))
+             ((fe/MEMatch sc arms)
+              (scan-fn-cg (push-cg-sub sc env (push-cg-mas arms in-ret env rest))
+                          ret-dst nf p-off lim edges))
+             ((fe/MECall _ fi args _ _)
+              (let ((e1 (if in-ret
+                          (add-dep (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 3 fi) 0) ret-dst edges)
+                          edges)))
+                (scan-fn-cg (cons (CgCall fi args env) (push-cg-seq args env rest))
+                            ret-dst nf p-off lim e1)))
+             (_
+              (let ((e1 (if in-ret (add-dep (expr-node-d e env nf 1) ret-dst edges) edges))
+                    (sub-stk
+                      (match e
+                        ((fe/MEAnd es) (push-cg-seq es env rest))
+                        ((fe/MEOr es) (push-cg-seq es env rest))
+                        ((fe/MENot a) (push-cg-sub a env rest))
+                        ((fe/MEBinOp _ l r)
+                         (if (and (leaf-atom? l) (leaf-atom? r))
+                           rest
+                           (let ((env1 (env-with-fx l env)))
+                             (push-cg-sub l env (push-cg-sub r env1 rest)))))
+                        ((fe/MEStrOp _ args) (push-cg-seq args env rest))
+                        ((fe/MEPrim _ args) (push-cg-seq args env rest))
+                        ((fe/MEMkStruct _ _ args) (push-cg-seq args env rest))
+                        ((fe/MEStructGet o _ _) (push-cg-sub o env rest))
+                        ((fe/MEStructPred o _ _) (push-cg-sub o env rest))
+                        ((fe/MEMkVNode _ k pr bd ch st ex)
+                         (push-cg-sub k env
+                           (push-cg-sub pr env
+                             (push-cg-sub bd env
+                               (push-cg-sub ch env (push-cg-sub st env (push-cg-sub ex env rest)))))))
+                        (_ rest))))
+                (scan-fn-cg sub-stk ret-dst nf p-off lim e1)))))))))
+
+  (def- param-node-env ((ps (list fe/MirParam)) (base i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null ps)
+      (reverse acc)
+      (param-node-env (cdr ps) (fx+ base 1) (cons (cons (fe/mirparam-name (car ps)) base) acc))))
+
+  (def- scan-all-cg ((fns (list fe/MirFn)) (fbodies (list fe/MirExpr)) (idx i64) (live u8-vec)
+                     (nf i64) (p-off i64-vec) (lim i64) (edges (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (cond
+      ((null fns) edges)
+      ((or (fx< idx 0) (fx>= idx (u8-vec-len live)) (fx= (u8-vec-ref live idx) 0))
+       (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim edges))
+      (t
+       (let* ((f (car fns))
+              (pbase (fx+ (fx+ 3 nf) (i64-vec-ref p-off idx)))
+              (env (param-node-env (fe/mirfn-params f) pbase nil))
+              (e1 (scan-fn-cg (list (CgExpr (car fbodies) t env)) (fx+ 3 idx) nf p-off lim edges)))
+         (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim e1)))))
+
+  (def- apply-const-edges! ((edges (list (pair i64 i64))) (vals !i64-vec)) -> !i64-vec
+    (if (null edges)
+      vals
+      (let* ((ed (car edges))
+             (s (car ed))
+             (d (cdr ed)))
+        (cond
+          ((= s 0) (apply-const-edges! (cdr edges) (i64-vec-set vals d 0)))
+          ((= s 1)
+           (let ((old (i64-vec-ref vals d)))
+             (apply-const-edges! (cdr edges) (i64-vec-set vals d (fxand old 1)))))
+          (t (apply-const-edges! (cdr edges) vals))))))
+
+  (def- fill-adj! ((edges (list (pair i64 i64))) (adj (!vec (list i64)))) -> (vec (list i64))
+    (if (null edges)
+      adj
+      (let* ((ed (car edges))
+             (s (car ed))
+             (d (cdr ed)))
+        (if (fx< s 3)
+          (fill-adj! (cdr edges) adj)
+          (let ((cur (at adj s)))
+            (if (and (not (null cur)) (fx= (car cur) d))
+              (fill-adj! (cdr edges) adj)
+              (fill-adj! (cdr edges) (put adj s (cons d cur)))))))))
+
+  (def- push-dsts-wl ((src i64) (dsts (list i64)) (wl (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null dsts) wl (push-dsts-wl src (cdr dsts) (cons (cons src (car dsts)) wl))))
+
+  (def- propagate-wl ((wl (list (pair i64 i64))) (adj (vec (list i64))) (vals !i64-vec)) -> i64-vec
+    (if (null wl)
+      vals
+      (let* ((ed (car wl))
+             (u (car ed))
+             (d (cdr ed))
+             (sv (i64-vec-ref vals u))
+             (old (i64-vec-ref vals d))
+             (nv (fxand old sv)))
+        (if (fx= nv old)
+          (propagate-wl (cdr wl) adj vals)
+          (propagate-wl (push-dsts-wl d (at adj d) (cdr wl)) adj (i64-vec-set vals d nv))))))
+
+  (def- init-wl ((i i64) (lim i64) (vals i64-vec) (adj (vec (list i64)))
+                 (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((fx>= i lim) acc)
+      ((fx< (i64-vec-ref vals i) 3) (init-wl (fx+ i 1) lim vals adj (push-dsts-wl i (at adj i) acc)))
+      (t (init-wl (fx+ i 1) lim vals adj acc))))
+
+  (def- slice-iv ((src i64-vec) (base i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (slice-iv src base (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src (fx+ base i))))))
+
+  (def- slice-iv-ro ((src i64-vec) (base i64) (n i64)) -> i64-vec
+    (slice-iv src base 0 n (i64-vec-make n 0)))
+
+  (def- build-param-offsets ((fns (list fe/MirFn)) (i i64) (cur i64) (po !i64-vec)) -> (pair i64 i64-vec)
+    (if (null fns)
+      (cons cur po)
+      (let ((np (len (fe/mirfn-params (car fns)))))
+        (build-param-offsets (cdr fns) (fx+ i 1) (fx+ cur np) (i64-vec-set po i cur)))))
+
+  (def- clear-node! ((vals !i64-vec) (nd i64) (lim i64)) -> !i64-vec
+    (if (and (fx>= nd 3) (fx< nd lim)) (i64-vec-set vals nd 0) vals))
+
+  ;; Single-pass closed-world parameter/return tag inference across reachable folded functions.
+  (def- push-callees-es ((es (list fe/MirExpr)) (w (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null es)
+      w
+      (push-callees-es (cdr es) (if (leaf-atom? (car es)) w (cons (car es) w)))))
+
+  (def- push-callees-bs ((bs (list fe/MirBind)) (w (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null bs)
+      w
+      (let ((v (fe/mirbind-val (car bs))))
+        (push-callees-bs (cdr bs) (if (leaf-atom? v) w (cons v w))))))
+
+  (def- push-callees-cas ((as (list fe/MirCaseArm)) (w (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null as) w (push-callees-cas (cdr as) (cons (fe/mircasearm-body (car as)) w))))
+
+  (def- push-callees-mas ((as (list fe/MirMatchArm)) (w (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (null as) w (push-callees-mas (cdr as) (cons (fe/mirmatcharm-body (car as)) w))))
+
+  (def- expr-callees-work ((work (list fe/MirExpr)) (acc (list i64))) -> (list i64)
+    (if (null work)
+      acc
+      (let ((rest (cdr work)))
+        (match (car work)
+          ((fe/MELet bs body) (expr-callees-work (push-callees-bs bs (cons body rest)) acc))
+          ((fe/MEIf c t-e e-e) (expr-callees-work (cons c (cons t-e (cons e-e rest))) acc))
+          ((fe/MECase sc arms def-e) (expr-callees-work (cons sc (cons def-e (push-callees-cas arms rest))) acc))
+          ((fe/MEMatch sc arms) (expr-callees-work (cons sc (push-callees-mas arms rest)) acc))
+          ((fe/MEAnd es) (expr-callees-work (push-callees-es es rest) acc))
+          ((fe/MEOr es) (expr-callees-work (push-callees-es es rest) acc))
+          ((fe/MENot a) (expr-callees-work (cons a rest) acc))
+          ((fe/MEProgn es) (expr-callees-work (push-callees-es es rest) acc))
+          ((fe/MEBinOp _ l r) (expr-callees-work (push-callees-es (list l r) rest) acc))
+          ((fe/MEStrOp _ args) (expr-callees-work (push-callees-es args rest) acc))
+          ((fe/MEPrim _ args) (expr-callees-work (push-callees-es args rest) acc))
+          ((fe/MEMkStruct _ _ args) (expr-callees-work (push-callees-es args rest) acc))
+          ((fe/MEStructGet obj _ _) (expr-callees-work (cons obj rest) acc))
+          ((fe/MEStructPred obj _ _) (expr-callees-work (cons obj rest) acc))
+          ((fe/MEMkVNode _ key pr b ch st ex)
+           (expr-callees-work (push-callees-es (list key pr b ch st ex) rest) acc))
+          ((fe/MECall _ fn-idx args _ _) (expr-callees-work (push-callees-es args rest) (cons fn-idx acc)))
+          (_ (expr-callees-work rest acc))))))
+
+  (def- fill-mir-fns ((fns (list fe/MirFn)) (i i64) (v (!vec fe/MirFn))) -> (vec fe/MirFn)
+    (if (null fns) v (fill-mir-fns (cdr fns) (fx+ i 1) (put v i (car fns)))))
+
+  (def- live-mir-dfs ((todo (list i64)) (fvec (vec fe/MirFn)) (seen !u8-vec)) -> u8-vec
+    (if (null todo)
+      seen
+      (let ((id (car todo)))
+        (if (or (fx< id 0) (fx>= id (len fvec)) (not (fx= (u8-vec-ref seen id) 0)))
+          (live-mir-dfs (cdr todo) fvec seen)
+          (live-mir-dfs (expr-callees-work (list (fe/mirfn-body (at fvec id))) (cdr todo))
+                        fvec (u8-vec-set seen id 1))))))
+
+  ;; Compute the dense 0..N-1 reachability table for MirMod functions from all entry roots.
+  (def reachable-mir-fns ((m fe/MirMod)) -> u8-vec
+    (let ((fns (fe/mirmod-fns m)))
+      (if (null fns)
+        (u8-vec-make 0 0)
+        (let* ((n (len fns))
+               (fvec (fill-mir-fns (cdr fns) 1 (vec-make n (car fns))))
+               (rrow (fe/mirmod-entry-render-row m))
+               (roots (list (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)))
+               (roots1 (if (= rrow 65535) roots (cons rrow roots))))
+          (live-mir-dfs roots1 fvec (u8-vec-make n 0))))))
+
+  (def infer-mod-tags ((m fe/MirMod) (fbodies (list fe/MirExpr)) (live u8-vec)) -> ModTags
+    (let* ((fns (fe/mirmod-fns m))
+           (nf (len fns))
+           (sp (build-param-offsets fns 0 0 (i64-vec-make nf 0)))
+           (np-tot (car sp))
+           (po (cdr sp))
+           (pbase0 (fx+ 3 nf))
+           (lim (fx+ pbase0 np-tot))
+           (u-fi (fe/mirmod-entry-update m))
+           (v-fi (fe/mirmod-entry-view m))
+           (r-fi (fe/mirmod-entry-render-row m))
+           (u-nd (if (and (fx>= u-fi 0) (fx< u-fi nf)) (fx+ pbase0 (i64-vec-ref po u-fi)) -1))
+           (v-nd (if (and (fx>= v-fi 0) (fx< v-fi nf)) (fx+ pbase0 (i64-vec-ref po v-fi)) -1))
+           (r-nd (if (and (fx>= r-fi 0) (fx< r-fi nf)) (fx+ pbase0 (i64-vec-ref po r-fi)) -1))
+           (edges (scan-all-cg fns fbodies 0 live nf po lim nil))
+           ((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make lim 3) 0 0) 1 1))
+           ((v1 !i64-vec) (clear-node! (clear-node! v0 u-nd lim) (fx+ u-nd 1) lim))
+           ((v2 !i64-vec) (clear-node! (clear-node! v1 v-nd lim) r-nd lim))
+           (v-seeded (apply-const-edges! edges v2))
+           (adj (fill-adj! edges (vec-make lim nil)))
+           (wl0 (init-wl 3 lim v-seeded adj nil))
+           ((v-mut !i64-vec) (slice-iv v-seeded 0 0 lim (i64-vec-make lim 0)))
+           (solved (propagate-wl wl0 adj v-mut))
+           (fr (slice-iv-ro solved 3 nf))
+           (pt (slice-iv-ro solved pbase0 np-tot)))
+      (make-modtags fr po pt))))

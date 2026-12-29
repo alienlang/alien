@@ -356,7 +356,20 @@
              "(+ (vec-len vs) (+ (vec-get vs 0) (vec-get vs 3))))))))))")
         2 2 "r=ead/168")
       (make-AdvCase "d219_vec_slice_err" "1" "2" sc-defs
-        "(let ((v (vec 10 20 30))) (progn (my-vslice v b a) (str-cat \"r=\" (int->str b))))" 2 -1 ""))))
+        "(let ((v (vec 10 20 30))) (progn (my-vslice v b a) (str-cat \"r=\" (int->str b))))" 2 -1 "")
+      (make-AdvCase "fx_prov_shadow_err" "5" "0" ""
+        "(let* ((x (+ a 1)) (x (State-label s))) (if (< x 10) \"r=Y\" \"r=N\"))" 2 -1 "")
+      (make-AdvCase "fx_prov_poly_err" "5" "0" "(def- poly-lt ((x i64)) -> bool (< x 10))\n"
+        "(if (and (poly-lt (+ a 1)) (poly-lt (State-label s))) \"r=Y\" \"r=N\")" 2 -1 "")
+      (make-AdvCase "fx_prov_neg_cmp_bounds" "17" "-29" bool-defs
+        (cat "(let ((x (+ a 0)) (y (+ b 0))) "
+             (cond-bit-label (list
+               (cons "(not (< x x))" "1") (cons "(not (> x x))" "2")
+               (cons "(not (<= x (- x 1)))" "4") (cons "(not (>= y (+ y 1)))" "8")
+               (cons "(not (= (cons 1 2) (cons 1 3)))" "16")
+               (cons "(= (/ y 8) -3)" "32") (cons "(= (% y 8) -5)" "64")
+               (cons "(= (bit-and x 7) 1)" "128"))) ")")
+        2 2 "r=255"))))
 
 ;; Build Layout v2 dynamic pack-layout-flags fixture source.
 (def- lv2-src ((next-bad str)) -> str
