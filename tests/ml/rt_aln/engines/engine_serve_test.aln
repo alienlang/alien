@@ -344,6 +344,9 @@
                              (code (put (cfg 8) 'seed big)) (code (put (cfg 8) 'id big)))
                        (list 0 0 0 0))
                  (same "a wide id" (e/serve-handle (engine (put (cfg 8) 'id big))) (list big 1))
+                 (same "a hidden size of zero"
+                       (list (bad 'hidden 0) (bad 'hidden -1) (code (put (cfg 8) 'hidden 1)))
+                       (list -1 -1 0))
                  (same "pool from free bytes"
                        (get (e/serve-model-info (engine (-> (cfg 0) (put 'total-bytes 85899345920)
                                                             (put 'free-bytes 42949672960) (put 'max-kv-blocks 100))))
@@ -379,7 +382,10 @@
                              (e/submitted-rc (e/serve-submit (rig-e z) (put q 'rid big)))
                              (e/submitted-rc (e/serve-submit (cdr (e/serve-take (rig-e z) big)) (put q 'rid big))))
                        (list -1 -1 -1 0))
-                 (same "queue limit" (e/submitted-rc (e/serve-submit (rig-e (fill r 1024)) q)) -5))
+                 (same "queue limit" (e/submitted-rc (e/serve-submit (rig-e (fill r 1024)) q)) -5)
+                 (same "the hottest request"
+                       (list (rc (put q 'temp-milli 1000000)) (rc (put q 'temp-milli 1000001)))
+                       (list 0 -1)))
            0)))
 (def- fill ((r Rig) (n i64)) -> Rig (if (fx<= n 0) r (fill (ask r (list 1) 1) (fx- n 1))))
 
@@ -578,6 +584,8 @@
   (let* ((c (put (cfg 32) 'spec-k 5)) (p1 (list 5 6 7 8 9 5 6))
          (flip (lambda ((n i64)) -> (list i64) (continue (digest-of p1 0) n 2))) (r (drain (ask (coin c) p1 200) 200))
          (hot (drain (submit (coin c) (map 'prompt p1 'max-tokens 60 'temp-milli 500 'top-k 40)) 80))
+         (nucleus (drain (submit (coin c) (map 'prompt p1 'max-tokens 60 'temp-milli 500 'top-p-milli 999)) 80))
+         (unfiltered (drain (submit (coin c) (map 'prompt p1 'max-tokens 60 'temp-milli 500 'top-p-milli 1000)) 80))
          (tight (drain (ask (coin (put (cfg 3) 'spec-k 8)) p1 41) 80))
          (two (drain (ask (ask (coin c) p1 40) (list 1 2 3) 40) 90))
          (lie (lambda ((acc (list i64))) -> i64
@@ -600,6 +608,12 @@
                  (good "and steps are saved" (fx< (metric r 'steps) 180))
                  (same "a full pool" (output tight 1) (flip 41))
                  (same "no speculation under top-k" (list (output hot 1) (metric hot 'spec-steps)) (list (flip 60) 0))
+                 ;; A nucleus one thousandth short of everything still filters the
+                 ;; sampling, so its drafts couldn't be checked losslessly.
+                 (same "no speculation under top-p either"
+                       (list (output nucleus 1) (metric nucleus 'spec-steps)
+                             (fx> (metric unfiltered 'spec-steps) 0) (output unfiltered 1))
+                       (list (flip 60) 0 t (flip 60)))
                  (same "beside another request" (output two 1) (flip 40))
                  (same "runs that ignore the drafts" (list (lie (list 9 1)) (lie (list 9)) (lie (list 1 1 1 1 1 1 1)))
                        (list -303 0 -303))
@@ -680,6 +694,9 @@
                              (list -500 t) (list 700 t) (list 719 t)))
                  (same "answers that do not" (list (bad -299 nil nil) (bad 2 nil nil) (bad 0 (list 996) nil))
                        (list (list -299 nil) (list 2 nil) (list 0 nil)))
+                 (same "the first sticky code of the run"
+                       (list (bad 713 nil nil) (bad 714 nil nil) (bad 720 nil nil))
+                       (list (list 713 nil) (list 714 t) (list 720 nil)))
                  ;; Every call on a poisoned engine answers -301, and the driver is never called again.
                  (same "poisoned"
                        (list (e/stepped-rc again) (e/submitted-rc (e/serve-submit x (map 'prompt (list 1))))

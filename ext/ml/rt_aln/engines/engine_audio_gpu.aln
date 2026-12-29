@@ -624,6 +624,10 @@
                                      (done (if (and (fx= (o/agcx-st a4) 0) pinned pin-ok)
                                              (o/ag-eng! a4 (o/ageng-with-verified (o/agcx-eng a4) t)) a4)))
                                 (make-agload done (agload-sha closed) t (o/agcx-st done) -1)))))))))))))))))
+  ;; True for the load codes the file itself owns. Every other nonzero load status came from a
+  ;; driver command, including -1 for a command or reply the driver layer could not accept, so it
+  ;; settles like a transcription failure and never reaches the caller as an invalid argument.
+  (def- load-file-rc ((rc i64)) -> bool (or (fx= rc -7) (fx= rc -8) (fx= rc -9)))
   ;; Loads a checkpoint, keeping a working model intact until the first weight copy.
   (def (ag-engine-load-model w !e :where (o/AgDriver w !e))
     ((rt (AgRt w)) (h int) (req p/AgLoadReq)) -> (AgRt w) !e
@@ -659,7 +663,7 @@
                   (let* ((a (o/ag-enter (o/ag-cx (agrt-world rt) (agrt-global rt) e)))
                          (x (if (fx= (o/agcx-st a) 0) (load-inner req a)
                               (make-agload a (cs/sha256-stream-init) nil (o/agcx-st a) -1)))
-                         (c (o/agcx-with-st (agload-cx x) (if (fx> (agload-rc x) 0) (agload-rc x) 0)))
+                         (c (o/agcx-with-st (agload-cx x) (if (load-file-rc (agload-rc x)) 0 (agload-rc x))))
                          (done (settle c)) (rc (agload-rc x)))
                     (cond
                       ((not (fx= (o/agcx-st done) 0))
