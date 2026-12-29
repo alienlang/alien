@@ -184,7 +184,13 @@
          (d-ok (dbt/make-indexdef "ix" "name" nil)) (d-su (dbt/make-indexdef "iu" "alt" t))
          (t-wrap-st (indexed-local "wrap" d-ok 1 1152921504606846975)))
     ;; Build single-use fixtures only at their check; keep every fixture argument and rejection in order.
-    (and (check-cases :result v/validate-table
+    (and (ok= (v/validate-table (id-table 4294967295 "id")) 0)
+         (err= (v/validate-table (id-table 4294967296 "id")) 7)
+         (ok= (v/validate-table (id-table 1 "id")) 0)
+         (err= (v/validate-table (id-table -1 "id")) 7)
+         (ok= (v/validate-table (bare-table 1 "t" 0)) 0)
+         (err= (v/validate-table (bare-table 1 "t" -1)) 22)
+         (check-cases :result v/validate-table
            ((bare-table 1 "bad/name" 0) 2) ((bare-table 0 "t" 0) 6) ((bare-table 2147483648 "t" 0) 6)
            ((plain-local "t" nil (vec) (vec)) 8) ((local-pair "bt" (col "j" 'json t) (vec 1 2)) 13)
            ((plain-local "t" (list (dbt/make-coldef "id" 'i64 nil "(> id 0)")) (vec 1) (vec (no-limit))) 14)
@@ -198,12 +204,16 @@
            ((indexed-local "ok64i" d-ok 1 63) :ok) ((indexed-local "over65i" d-ok 1 64) 22)
            ;; Fixnum wraparound: 1 index + extra = DB-I61-MAX (2^60 - 1) must fail with code 22.
            ((bare-table 1 "s1" 65) 22) (t-wrap-st 22) ((sync-tbl 1 "mm" (v/SyncCell) 'row "id" 10) 23)
-           ((id-table 0 "id") 7) ((id-table 4294967296 "id") 7) ((indexed-local "t" d-ok 4294967296 0) 7)
+           ((id-table 0 "id") 7) ((indexed-local "t" d-ok 4294967296 0) 7)
            ((tbl-with-ncols 256) :ok) ((tbl-with-ncols 257) 9)
            ((plain-local "dc" (list (id-col) (id-col)) (vec 1 2) (vec (no-limit) (no-limit))) 10)
            ((local-pair "dc" (col "b" 'bool nil) (vec 5 5)) 11) ((local-id-table "bc" 0) 12)
            ((local-id-table "t" 2147483647) :ok) ((local-id-table "t" 2147483648) 12)
            ((local-pair "t" (col "x" 'i64 nil) (vec 1)) 12))
+         (let ((cols (list (id-col))) (lim (no-limit)))
+           (and (ok= (v/validate-table (plain-local "t" cols (vec 1) (vec lim))) 0)
+                (err= (v/validate-table (plain-local "t" cols (vec 1 2) (vec lim))) 12)
+                (err= (v/validate-table (plain-local "t" cols (vec 1) (vec lim lim))) 15)))
          (check-cases :result v/validate-table
            ((mk-lim-t 'i64 (v/col-limit-bytes 8)) 15) ((mk-lim-t 'f64 (v/col-limit-bytes 8)) 15)
            ((mk-lim-t 'bool (v/col-limit-bytes 8)) 15) ((mk-lim-t 'str (v/col-limit-bytes -1)) 15)
@@ -799,6 +809,27 @@
              (and (not (v/mobile-idxs-eq-p one row)) (not (v/mobile-idxs-eq-p row one))
                   (not (v/mobile-idxs-eq-p (append two one) (append two row)))))))))
 
+;; Group 20: the upper integer bound, exact row shape, and propagation of table validation errors.
+(def- g-row-limits-and-shape () -> bool
+  (let* ((notes (bare-table 1 "notes" 0))
+         (at-pk (lambda ((pk i64)) -> dbt/DbRow
+                  (notes-row pk (dbt/DbInt pk) (dbt/DbText "a") (dbt/DbNull)
+                             (dbt/DbBool nil) (dbt/DbNull))))
+         (fit (at-pk 1000000))
+         (cols (list (id-col)))
+         (lim (no-limit))
+         (tbl (plain-local "t" cols (vec 1) (vec lim)))
+         (extra-limit (plain-local "t" cols (vec 1) (vec lim lim)))
+         (row (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))
+         (extra-value (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbNull)))))
+    (and (ok= (v/validate-row notes fit) fit)
+         (err= (v/validate-row notes (at-pk 1000001)) 27)
+         (ok= (v/validate-row-checked tbl 0 row) row)
+         (err= (v/validate-row-checked tbl 0 extra-value) 24)
+         (err= (v/validate-row-checked extra-limit 0 row) 15)
+         (ok= (v/validate-row tbl row) row)
+         (err= (v/validate-row extra-limit row) 15))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond ((not (g-names)) 1) ((not (g-errors)) 2) ((not (g-schema-valid)) 3) ((not (g-schema-reject)) 4)
@@ -806,4 +837,5 @@
         ((not (g-limit-and-index-precedence)) 8) ((not (g-index-order)) 9)
         ((not (g-index-and-bytes-bounds)) 10) ((not (g-dups)) 11) ((not (g-width)) 12) ((not (g-row-exact)) 13)
         ((not (g-rep-bytes)) 14) ((not (g-limits-mig)) 15) ((not (g-col-order)) 16) ((not (g-order)) 17)
-        ((not (g-fields)) 18) ((not (g-index-eq)) 19) (t 0)))
+        ((not (g-fields)) 18) ((not (g-index-eq)) 19)
+        ((not (g-row-limits-and-shape)) 20) (t 0)))
