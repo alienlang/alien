@@ -446,6 +446,7 @@
           (list "slide" (src-stream) (append comp imp) (append (list "-2048" "80000" "40" "2048" "1") dead))
           (list "grow" (src-cycles) mb512 (list "0" "20" "18" "512" "1" "17367" "20" "2949"))
           (list "slack" (src-cycles) (list "-O2" "--wasm-max-pages" "1024") (list "0" "30" "8" "1024" "1" "31457" "30" "3932"))
+          (list "slack" (src-vecs) (append no-eh imp) (list "938" "40" "8" "938" "1" "16" "2829333" "40" "1000000"))
           (list "remset-beside" (src-stream) (append no-eh (list "--wasm-max-pages" "1024"))
             (list "0" "298" "20" "1024" "1" "1" "22145925" "590" "50000" "298" "900000" "900000" "5"))
           (list "graph" (src-graph) (list "-O2" "--wasm-max-pages" "1024") (list "0" "6000" "9" "1024" "1" "8" "6000" "100000"))

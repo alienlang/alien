@@ -1968,8 +1968,7 @@
 ;; +40 to_slot/non-fast gray head | +48..+55 wasi clock/random & non-wasi clock_ns
 ;; +56 try_depth | +60 err_flag | +64 bytes_peak | +72 try_err_val
 ;; +80 grow_fail_cap | +88 ffi_no_grow | +96 last_tight_alloc | +104 last_fsa
-;;   (these users of +80 and +88 exist only in embedded modules; elsewhere `rt_wasm_gc_slide` keeps its worklist head
-;;   in +80 and its count of live bytes in +88)
+;;   (these users of +80 exist only in embedded modules; elsewhere `rt_wasm_gc_slide` keeps its worklist head there)
 ;; +112 live_ffi_root(lr) | +120 hlv0 | +128 spill_lim | +136 spill_dst
 ;; +144 ffi_top_brk | +152 cached_pool_page | +160 pool_splay_root(fh)
 ;; +168..+175 sp_lr(2xi32) | +176..+191 rt_err_vsz digits
@@ -2652,10 +2651,10 @@
 
 ;; In-place mark-compact fallback of the copying (non-embedded) Wasm32 GC. `rt_gc_run` calls `rt_wasm_gc_slide` only where
 ;; it would otherwise report out of memory, because no to-space could be mapped; until then nothing depends on it. It marks
-;; from the roots (`is_maj` 4: worklist head in scratch cell +80, live bytes in +88), then slides the live old-gen and
-;; nursery objects down in address order with two Jonkers passes (`is_maj` 5 threads each slot through its target). The
-;; compacted old-gen takes in the free block right below it, and a remembered set that lies beside it moves to its end, where
-;; the hash half that `rt_w1s_rem_compact` expects to be zero (`rem-mut-p`) is cleared once the objects have left.
+;; from the roots (`is_maj` 4: worklist head in scratch cell +80), then slides the live old-gen and nursery objects down in
+;; address order with two Jonkers passes (`is_maj` 5 threads each slot through its target). The compacted old-gen takes in
+;; the free block right below it, and a remembered set that lies beside it moves to its end, where the hash half that
+;; `rt_w1s_rem_compact` expects to be zero (`rem-mut-p`) is cleared once the objects have left.
 ;; `req` more bytes must fit behind the live ones, if needed after growing the old-gen in place; it grows further, as far
 ;; as that is possible, until half the live size is free. Returns the new `old-bump` after storing `old-start` and
 ;; `old-end`. It returns 0 if the bytes do not fit: then no object moves, and the passes only restore the headers and drop
@@ -2669,32 +2668,37 @@
  (let* ((oe i64 (tc-load old-end)) (gp i64 (+ (sym-addr \"rt_wasm_scratch_cells\") 80)) (gh ptr (i64->ptr gp)) (lo i64 os)
         (rb i64 (tc-load remset-buf)) (rz i64 (shl (tc-load remset-cap) " (if rem-mut-p "4" "3") "))
         (prev i64 (sym-addr \"rt_wasm_mm_free\")) (fr i64 (load i64 (i64->ptr prev) 0)) (p i64 0) (d i64 0) (pass i64 0)
-        (fit i64 0) (more i64 0))
+        (live i64 0) (more i64 0) (x i64 0))
   (if (== os 0) (ret 0))
   (if (== (+ rb rz) lo) (set! lo rb) (if (== rb oe) (set! oe (+ rb rz)) (set! rz 0)))
   (while (!= fr 0)
    (if (== (+ fr (load i64 (i64->ptr fr) 8)) lo) (progn (set! lo fr) (break)))
    (set! prev fr) (set! fr (load i64 (i64->ptr fr) 0)))
-  (store i64 gh 0 0) (store i64 gh 8 0)
+  (store i64 gh 0 0)
   (call-void \"rt_w1s_gc_scan_all_roots\" tc ns hp os ob gp 4 0)
-  (set! p (load i64 gh 0))
-  (while (!= p 0)
+  (while (== 1 1)
+   (set! p (load i64 gh 0))
+   (if (== p 0) (break))
    (let* ((pp ptr (i64->ptr p)) (g i64 (load i64 pp 0)))
     (store i64 gh 0 (shl (shr g 35) 3))
-    (store i64 pp 0 (or (or (shl (and (shr g 8) 134217727) 11) (and g 248)) 1))
-    (call \"rt_w1s_gc_scan_obj_2gen\" p ns hp os ob gp 4)
-    (set! p (load i64 gh 0))))
-  (set! d (+ (+ lo rz) (+ (load i64 gh 8) req)))
+    (set! g (or (or (shl (and (shr g 8) 134217727) 11) (and g 248)) 1))
+    (store i64 pp 0 g) (set! live (+ live (shr g 8)))
+    (call \"rt_w1s_gc_scan_obj_2gen\" p ns hp os ob gp 4)))
+  (set! d (+ (+ lo rz) (+ live req)))
   (set! more (and (- (+ d 4095) oe) -4096))
-  (if (<= more 0) (set! fit 1)
-   (if (> (sys mmap oe more 3 34 -1 0) 0) (progn (set! fit 1) (set! oe (+ oe more)))))
-  (if (!= fit 0)
+  (while (== 1 1)
+   (if (> more 0)
+    (progn
+     (if (<= (sys mmap oe more 3 34 -1 0) 0)
+      (progn
+       (if (== x 0) (progn (set! d 0) (break)))
+       (set! more (and (shr more 1) -4096)) (continue)))
+     (set! oe (+ oe more))))
+   (if (!= x 0) (break))
+   (set! x 1) (set! more (and (- (+ d (shr live 1)) oe) -4096)))
+  (if (!= d 0)
    (progn
     (if (!= fr 0) (store i64 (i64->ptr prev) 0 (load i64 (i64->ptr fr) 0)))
-    (set! more (and (- (+ d (shr (load i64 gh 8) 1)) oe) -4096))
-    (while (> more 0)
-     (if (> (sys mmap oe more 3 34 -1 0) 0) (progn (set! oe (+ oe more)) (break)))
-     (set! more (and (shr more 1) -4096)))
     (if (> rz 0) (progn (set! oe (- oe rz)) (tc-store remset-buf oe)))
     (tc-store old-start lo) (tc-store old-end oe)))
   (call-void \"rt_w1s_gc_scan_all_roots\" tc ns hp os ob 0 5 0) "
@@ -2715,14 +2719,15 @@
       (store i64 (i64->ptr pa) 0 0))
      (set! p (+ p 8)))
     (tc-store weak-sym-dirty 3))) " "")
-        "(while (< pass 2)
+        "(set! x d)
+  (while (< pass 2)
    (let ((nur i64 0))
     (set! d lo)
     (while (< nur 2)
      (let ((pe i64 (select nur hp ob)))
       (set! p (select nur ns os))
       (while (u< p pe)
-       (let* ((pp ptr (i64->ptr p)) (w i64 (load i64 pp 0)) (dst i64 (select fit d p)) (sz i64 0))
+       (let* ((pp ptr (i64->ptr p)) (w i64 (load i64 pp 0)) (dst i64 (select x d p)) (sz i64 0))
         (if (or (< w 0) (!= (and w 1) 0))
          (progn
           (while (< w 0)
@@ -2735,82 +2740,159 @@
         (set! p (+ p (select (== sz 0) 8 sz))))))
      (set! nur (+ nur 1))))
    (set! pass (+ pass 1))) "
-        (if rem-mut-p "(if (> (* fit rz) 0) (memset (i64->ptr (+ oe (shr rz 1))) (trunc i8 0) (shr rz 1))) " "")
-        "(ret (select fit d 0))))"))))
+        (if rem-mut-p "(if (> (* x rz) 0) (memset (i64->ptr (+ oe (shr rz 1))) (trunc i8 0) (shr rz 1))) " "")
+        "(ret (select x d 0))))"))))
 
-;; Build the major-GC body for `rt_gc_run` (grow-in-place + relocation + Jonkers in-place
-;; compaction fallback under `emb-p`, else copying; peak tracking for `peak-p`). A copying GC that can map neither the
-;; preferred nor the least to-space slides in place, and only if that fails too is it out of memory.
-(def xa-be-wasm-diet-gc-major-body
-  (emb-p adapt-p peak-p cmem-p max-b imp-p uses-syms uses-arena oom-surv-p)
-  (let* ((alt-swap
-           (if emb-p ""
-             "(let ((alt_s i64 (tc-load old-alt-start))
- (alt_e i64 (tc-load old-alt-end)))
- (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s))
-  (if (and (!= ns 0) (u> (- alt_e alt_s) nsz))
-   (progn (sys-void munmap ns (- ne ns)) (set! ns alt_s) (set! ne alt_e)
-    (tc-store nursery-start alt_s) (tc-store nursery-end alt_e)
-    (tc-store nursery-size (- alt_e alt_s)))
-   (sys-void munmap alt_s (- alt_e alt_s))))
- (tc-store old-alt-start 0) (tc-store old-alt-end 0)) "))
-         (sw1 (if uses-syms
-                "(call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne os oe 1) " ""))
-         (sa1 (if uses-arena "(call-void \"rt_w1s_sync_arenas\" tc ns)" "(progn)"))
-         (oom-m (if oom-surv-p
-                  "(if (< (tc-load remset-cap) 0) (tc-store is-major 1)) " ""))
-         (rc (if oom-surv-p
-               "(if (< (tc-load remset-cap) 0) (tc-store remset-cap 0)) " ""))
-         (pj (if peak-p
-               (cat "(let ((tl i64 "
-                    (if cmem-p "live_o"
-                      "(+ live_o (load i64 (i64->ptr (+ tc 69992)) 0))")
-                    ") (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) "
-                    "(if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl))) ")
-               "")))
+;; Allocation and growth routines of the copying Wasm32 GC. They rely on what holds in every non-embedded Wasm32 program:
+;; `rt_init_main_tc` maps the nursery before anything allocates and only `rt_gc_run` replaces it, so there always is one;
+;; there is no heap cap and no old-gen region ring; `old-start` is 0 only while `old-bump` and `old-end` are.
+(def xa-be-wasm-diet-gc-copy-alloc-routines (compact-p uses-arena)
+  (xa-append-fast
+    '(;; Doubles x, at least 64 KiB, until it holds `need` bytes or reaches the 1 GiB limit of one mapping.
+      (routine "rt_wasm_gc_size" ((x i64) (need i64)) -> (i64) (attrs noguard wasm-unchecked)
+        (if (u< x 65536) (set! x 65536))
+        (while (and (u< x need) (u< x 1073741824)) (set! x (shl x 1)))
+        (ret x))
+      (routine "rt_w1s_old_try_init" ((sz i64)) -> (i64) (attrs noguard wasm-unchecked)
+        (let ((m i64 (sys mmap 0 sz 3 34 -1 0)))
+          (if (<= m 0) (ret 0))
+          (tc-store old-start m) (tc-store old-bump m) (tc-store old-end (+ m sz))
+          (ret m)))
+      ;; Stage a larger nursery in old-alt; the collection copies the live objects out and moves to it.
+      (routine "rt_gc_grow_for" ((nbytes i64)) -> () (attrs noguard wasm-unchecked)
+        (let* ((ns i64 (tc-load nursery-start)) (hp i64 (hp-get)) (need i64 (+ nbytes (select (u> hp ns) (- hp ns) 0)))
+               (sz i64 (call "rt_wasm_gc_size" (- (tc-load nursery-end) ns) need)) (a i64 (tc-load old-alt-start)) (m i64 0))
+          (if (!= a 0) (progn (sys-void munmap a (- (tc-load old-alt-end) a)) (tc-store old-alt-start 0)))
+          (if (u>= sz need) (set! m (sys mmap 0 sz 3 34 -1 0)))
+          (if (<= m 0) (call-void "rt_gc_oom")
+            (progn (tc-store old-alt-start m) (tc-store old-alt-end (+ m sz)) (call-void "rt_gc_entry"))))))
     (xa-std-parse-lisp
-      (if (not emb-p)
+      (cat
+        "(routine \"rt_old_alloc\" ((nbytes i64)) -> (i64) (attrs noguard wasm-unchecked)
+  (if (u> nbytes 536870912) (progn (call-void \"rt_prim_oob\") (ret 0)))
+  (let* ((sz i64 (and (+ (select (== nbytes 0) 8 nbytes) 7) -8)) (ob i64 0))
+   (if (== (tc-load old-start) 0)
+    (progn
+     (set! ob " (if compact-p "(shl (tc-load nursery-size) 1)" "(tc-load nursery-size)") ")
+     (if (u< ob " (if compact-p "131072" "1048576") ") (set! ob " (if compact-p "131072" "1048576") "))
+     (if (== (call \"rt_w1s_old_try_init\" (and (+ (select (u> sz ob) sz ob) 4095) -4096)) 0)
+      (progn (call-void \"rt_gc_oom\") (ret 0)))))
+   (set! ob (tc-load old-bump))
+   (if (u> (+ ob sz) (tc-load old-end))
+    (progn
+     (if (== (tc-load sandbox) 2) (call-void \"rt_w1s_sb_gc_entry\" sz)
+      (progn (tc-store is-major sz) (call-void \"rt_gc_entry\")))
+     (set! ob (tc-load old-bump))
+     (if (u> (+ ob sz) (tc-load old-end)) (progn (call-void \"rt_gc_oom\") (ret 0)))))
+   (tc-store old-bump (+ ob sz)) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
+   (ret ob)))
+ (routine \"rt_alloc_slow\" ((nbytes i64)) -> (i64)
+  (if (u> nbytes 536870912) (progn (call-void \"rt_prim_oob\") (ret 0)))
+  (let* ((sz i64 (and (+ (select (== nbytes 0) 8 nbytes) 7) -8)) (nsz i64 0) (k i64 0) (r i64 0))
+   (while (== 1 1)
+    (set! r (hp-get))
+    (if (or (u<= (+ r sz) (hl-get))" (if uses-arena " (and (== k 0) (!= (call \"rt_w1s_arena_grow\" (+ r sz)) 0))" "") ")
+     (progn (hp-set (+ r sz)) (break)))
+    (set! nsz (tc-load nursery-size))
+    (if (or (== k 2) (u> sz (select (u< nsz 4194304) (shr nsz 1) (shl nsz 2)))
+            (and (== (or k (xor (tc-load is-major) 1)) 0) (u<= (+ (tc-load old-bump) sz) (tc-load old-end))))
+     (progn (set! r (call \"rt_w2s_alloc_old_large\" sz)) (break)))
+    (if (== k 0) (call-void \"rt_gc_entry\") (call-void \"rt_gc_grow_for\" sz))
+    (set! k (+ k 1)))
+   (ret r)))"))))
+
+;; `rt_gc_run` of the copying Wasm32 GC. A minor collection promotes the live nursery objects behind the old generation; a
+;; major one evacuates both into a new mapping. Both share one copy, for a minor collection with an empty old-gen range and
+;; `new_sz` 0. `old-bump` itself is the allocation cell of the copy. A major collection that can map neither the preferred
+;; nor the least to-space slides in place, and only if that fails too is it out of memory. `pe` and `peak-p` track the peak.
+(def xa-be-wasm-diet-gc-copy-run (pe peak-p cmem-p compact-p uses-syms uses-arena oom-surv-p)
+  (xa-air-rt-tmpl-p
+    "((routine \"rt_gc_run\" () -> () (attrs noguard wasm-unchecked)
+ (let* ((tc i64 (tc-load base)) (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (nsz i64 (- ne ns))
+        (cur_hp i64 (hp-get)) (used_n i64 (select (u> cur_hp ns) (- cur_hp ns) 0))
+        (os i64 (tc-load old-start)) (oe i64 (tc-load old-end)) (ob i64 (tc-load old-bump)) (req i64 (tc-load is-major))
+        (min_sz i64 0) (new_sz i64 0) (to i64 0) (end i64 0) (alt i64 (tc-load old-alt-start)))
+  (tc-store is-major 0) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n))
+  ($@ $pe)
+  (if (== (or os req) 0)
+   (progn
+    (set! os (call \"rt_w1s_old_try_init\" (call \"rt_wasm_gc_size\" nsz 0)))
+    (if (== os 0) (progn (call-void \"rt_gc_oom\") (ret)))
+    (set! ob os) (set! oe (tc-load old-end))))
+  (set! to ob)
+  (if (and (== req 0) (u<= (+ ob used_n) oe))
+   (set! oe os)
+   (progn
+    (if (== req 1) (set! req 0))
+    (set! min_sz (and (+ (+ (- ob os) (+ used_n req)) 8191) -4096))
+    (set! new_sz (call \"rt_wasm_gc_size\" (+ (tc-load semi-size) nsz) min_sz))
+    (if (u< new_sz min_sz) (set! new_sz min_sz))
+    (if (and (!= req 0) (u> new_sz (+ min_sz nsz))) (set! new_sz (+ min_sz nsz)))
+    (set! to (sys mmap 0 new_sz 3 34 -1 0))
+    (if (<= to 0) (progn (set! new_sz min_sz) (set! to (sys mmap 0 new_sz 3 34 -1 0))))
+    (if (<= to 0)
+     (progn
+      (set! end (call \"rt_wasm_gc_slide\" tc ns cur_hp os ob req))
+      (if (== end 0) (progn $om (call-void \"rt_gc_oom\") (ret)))
+      (set! to (tc-load old-start)) (set! new_sz (- (tc-load old-end) to))))))
+  (if (== end 0)
+   (progn
+    (tc-store old-bump to)
+    (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne os oe (+ tc 56) new_sz (== new_sz 0))
+    (set! end (call \"rt_w1s_gc_scan_major_loop\" to (tc-load old-bump) ns nsz os (- oe os)))
+    $sy
+    (if (u> oe os) (sys-void munmap os (- oe os)))))
+  (if (!= new_sz 0) (set! os to))
+  (set! ob (- end os))
+  (tc-store old-bump end) (tc-store gc-bytes-live ob) (tc-store remset-count 0)
+  $pk
+  (if (!= alt 0)
+   (progn
+    (set! to (- (tc-load old-alt-end) alt))
+    (if (u> to nsz)
+     (progn (tc-store nursery-start alt) (tc-store nursery-end (+ alt to)) (tc-store nursery-size to)
+      (set! ne ns) (set! ns alt) (set! alt ne) (set! ne (+ ns to)) (set! to nsz)))
+    (sys-void munmap alt to) (tc-store old-alt-start 0)))
+  (if (== new_sz 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1))
+   (progn
+    $rc
+    (tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1))
+    (set! ob (shl ob 1)) (set! to (call \"rt_wasm_gc_size\" nsz (+ ob 1)))
+    (tc-store semi-size to)
+    (set! ob (+ (+ ob 4096) $rq))
+    (set! to (and (+ (+ (select (u> to ob) to ob) (- ne ns)) 4095) -4096))
+    (if (u< to new_sz) (progn (sys-void munmap (+ os to) (- new_sz to)) (set! new_sz to)))
+    (tc-store old-start os) (tc-store old-end (+ os new_sz))))
+  (hp-set ns) (hl-set ne) $sa)))"
+    "$pe $pk $sy $sa $om $rc $rq"
+    (cons pe
+      (xa-std-parse-lisp
         (cat
-          "(let* ((old_used i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0))
- (copy_sz i64 (+ old_used used_n)) (extra_need i64 (if (> maj_req 1) maj_req 0))
- (min_sz i64 (and (+ (+ (+ copy_sz extra_need) 4096) 4095) -4096))
- (s0 i64 (+ (tc-load semi-size) nsz)) (new_sz i64 (if (u< s0 65536) 65536 s0))
- (new_old i64 0) (final_to i64 0))
- (while (and (u< new_sz min_sz) (u< new_sz 1073741824)) (set! new_sz (shl new_sz 1)))
- (if (u< new_sz min_sz) (set! new_sz min_sz))
- (if (and (> extra_need 0) (u> new_sz (+ min_sz nsz)))
-  (set! new_sz (and (+ (+ min_sz nsz) 4095) -4096)))
- (set! new_old (sys mmap 0 new_sz 3 34 -1 0))
- (if (and (<= new_old 0) (u< min_sz new_sz))
-  (progn (set! new_sz min_sz) (set! new_old (sys mmap 0 new_sz 3 34 -1 0))))
- (if (<= new_old 0)
-  (progn
-   (set! final_to (call \"rt_wasm_gc_slide\" tc ns cur_hp os ob extra_need))
-   (if (== final_to 0) (progn "
-          oom-m
-          "(call-void \"rt_gc_oom\") (ret)))
-   (set! new_old (tc-load old-start)) (set! new_sz (- (tc-load old-end) new_old)))
-  (let* ((tmp ptr (alloca 8)) (to_slot i64 (ptr->i64 tmp))
-         (nsz_cur i64 (if (u> ne ns) (- ne ns) 0))
-         (osz_cur i64 (if (u> oe os) (- oe os) 0)))
-   (store i64 tmp 0 new_old)
-   (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne os oe to_slot 1 0)
-   (set! final_to (call \"rt_w1s_gc_scan_major_loop\" new_old (load i64 tmp 0)
-                   ns nsz_cur os osz_cur)) "
-          sw1
-          "(if (u> oe os) (sys-void munmap os (- oe os)))))
- (let* ((live_o i64 (- final_to new_old)) (s_need i64 (shl live_o 1))
-        (s_cur i64 (if (u< nsz 65536) 65536 nsz)))
- (tc-store old-start new_old) (tc-store old-end (+ new_old new_sz))
- (tc-store old-bump final_to)
- (while (and (u<= s_cur s_need) (u< s_cur 1073741824)) (set! s_cur (shl s_cur 1)))
- (tc-store semi-size s_cur) (tc-store gc-bytes-live live_o) "
-          pj "(tc-store remset-count 0) " rc
-          "(tc-store gc-major-cnt (+ (tc-load gc-major-cnt) 1)) " alt-swap
-          "(if (!= ns 0) (progn (hp-set ns) (hl-set ne) " sa1
-          ")) (call-void \"rt_w1s_old_trim\" new_old new_sz live_o extra_need
- (if (!= ns 0) (- ne ns) 0))))")
-        (cat
+          (if peak-p
+            (cat "(let ((tl i64 " (if cmem-p "ob" "(+ ob (load i64 (i64->ptr (+ tc 69992)) 0))")
+              ") (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64))))
+ (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl)))") "(progn)")
+          (if uses-syms "(call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne os oe new_sz)" "(progn)")
+          (if uses-arena "(call-void \"rt_w1s_sync_arenas\" tc ns)" "(progn)")
+          (if oom-surv-p
+            "(if (< (tc-load remset-cap) 0) (tc-store is-major 1)) (if (< (tc-load remset-cap) 0) (tc-store remset-cap 0))"
+            "(progn)(progn)")
+          (if compact-p " req" " (shl req 2)"))))))
+
+;; Build the major-GC body of the embedded `rt_gc_run` (grow-in-place + relocation + Jonkers in-place compaction fallback;
+;; peak tracking for `peak-p`).
+(def xa-be-wasm-diet-gc-major-body (peak-p cmem-p uses-syms uses-arena)
+  (let ((sw1 (if uses-syms
+               "(call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne os oe 1) " ""))
+        (pj (if peak-p
+              (cat "(let ((tl i64 "
+                   (if cmem-p "live_o"
+                     "(+ live_o (load i64 (i64->ptr (+ tc 69992)) 0))")
+                   ") (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) "
+                   "(if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl))) ")
+              "")))
+    (xa-std-parse-lisp
+      (cat
           "(let ((cr i64 (call \"rt_wasm_gc_compact\" ns ne cur_hp os oe ob
  (select (== maj_req 1) 0 maj_req))))
  (if (<= cr 1) (progn (if (and (== cr 0) (>= maj_req 0)) (call-void \"rt_gc_oom\")) (ret)))
@@ -2846,4 +2928,4 @@
  (tc-store nursery-start ns) (tc-store nursery-end ne)
  (tc-store nursery-size (- ne ns)) (hp-set ns) (hl-set ne) "
           (if uses-arena "(if (!= ns 0) (call-void \"rt_w1s_sync_arenas\" tc ns))" "")
-          "))))")))))
+          "))))"))))
