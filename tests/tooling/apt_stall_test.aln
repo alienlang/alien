@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/apt_stall_test.aln -- The package steps of the CI workflow survive a stalled mirror
 ;;;
-;;; Ten jobs of .github/workflows/multi-target.yml carry the same shell functions around `apt_install`. The test checks
-;;; that each copy is the reviewed text, by its digest, that no step ends before it but the cold one after the reviewed probe, that its
-;;; call can fail the step, and that no other job calls apt itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
+;;; Ten jobs of .github/workflows/multi-target.yml and all four of lean-verify.yml carry the same shell functions around
+;;; `apt_install`. The test checks that each copy is the reviewed text, by its digest, that no step may end before it but the
+;;; cold one after the reviewed probe and lean-summary in its reviewed checks, that its call can fail the step, and that no
+;;; other job calls apt itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
 ;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
 ;;; real one: apt asks a silent archive again until it answers, a plain `update` that gets no answer ends with 0 and one
 ;;; that gets errors with 100, and an `update` drops the index of an archive that the sources no longer name.
@@ -21,6 +22,9 @@
 (def- copy-jobs () -> (list str)
   (list "docs-fast" "cold-bootstrap-x64" "core-and-mt" "linux-mt-suites" "linux-acr" "linux-acr-a64" "linux-perf-guard-opt-hot"
         "arm-host-crossbuild" "linux-aarch64" "win64-stock-crossbuild"))
+
+;; The same for lean-verify.yml: every job that it has.
+(def- lean-copy-jobs () -> (list str) (list "bootstrap-lean-tools" "cold-bootstrap-lean" "lean-verify" "lean-summary"))
 
 ;; Jobs that may call apt-get directly, because a digest of their whole text is pinned elsewhere.
 (def- plain-jobs () -> (list str)
@@ -178,6 +182,21 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
     ((equal (car lines) (car want)) (after-probe (cdr lines) (cdr want)))
     (t nil)))
 
+;; SHA-256 of the reviewed checks in front of the functions in lean-summary, from the line after `run: |`. They end the step
+;; with a failure when a shard is missing. A line `exit 1` alone does not prove that, for example in a condition.
+(def- checks-pin () -> str
+  "0b29d330be5504cd09967e0f19d99a3af7081b0af91ba4efa0badecfd40075db")
+
+;; What is wrong with the lines before the functions, "" for the reviewed checks, and the lines from the functions on. nil when
+;; the step has no functions. front has the lines read so far.
+(def- after-checks ((lines (list str)) (front (list str))) -> (list str)
+  (cond
+    ((or (null lines) (not (or (equal (car lines) "") (s/starts-with (car lines) "          ")))) nil)
+    ((s/starts-with (car lines) "          # Same text in every job.")
+     (let ((h (crypto/sha256-hex (string-join (reverse front) "\n"))))
+       (cons (if (equal h (checks-pin)) "" (cat "the checks before the functions changed; review them, then set checks-pin to " h)) lines)))
+    (t (after-checks (cdr lines) (cons (car lines) front)))))
+
 ;; x with y in place of each of marks.
 (def- swap-all ((x str) (marks (list str)) (y str)) -> str
   (if (null marks) x (swap-all (s/replace-all x (car marks) y) (cdr marks) y)))
@@ -193,9 +212,11 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
   (if (null lines)
     (if (null jobs) (reverse bad) (reverse (cons (cat "no copy, or not in this order: " (string-join jobs " ")) bad)))
     (let* ((l (car lines)) (x (s/trim l)) (rest (cdr lines)) (soft (s/contains x "continue-on-error: true"))
-           (skip (if (equal job "cold-bootstrap-x64") (after-probe lines (s/split-lines (probe))) nil)))
+           (skip (cond ((equal job "cold-bootstrap-x64") (let ((r (after-probe lines (s/split-lines (probe))))) (if (null r) nil (cons "" r))))
+                       ((and (equal job "lean-summary") (equal l "        run: |")) (after-checks rest nil))
+                       (t nil))))
       (cond
-        ((pairp skip) (problems skip job jobs tail bad))
+        ((pairp skip) (problems (cdr skip) job jobs tail (if (equal (car skip) "") bad (cons (cat job ": " (car skip)) bad))))
         ((s/starts-with x "# Same text in every job.")
          (let* ((r (take-copy lines (fx- (len l) (len (s/trim-left l))) nil)) (c (take-call (cdr r) "")) (h (crypto/sha256-hex (car r)))
                 (why (cond ((not (equal h (helper-pin))) (cat "the functions changed; review them, then set helper-pin to " h))
@@ -242,13 +263,46 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
           (list "a cold job that always installs" (s/replace-all yml (probe) "") nil)
           (list "apt in one more job" (cat yml "\n  other: # one more\n    steps:\n      - run: sudo apt install -y zstd\n") t))))
 
-;; Number of rows of workflows that are judged wrongly.
-(def- check-workflows ((yml str) (rows (list any)) (fails i64)) -> i64 !io
+;; Scripts that go on, or end with success, after a line `exit 1`, so that the functions behind them may never run.
+(def- hidden-exits () -> (list (list str))
+  (list (list "a failure as a condition" "          if (\n            exit 1\n          ); then\n")
+        (list "a failure as the condition of a loop" "          while (\n            exit 1\n          ); do\n")
+        (list "a failure in front of &&" "          (\n            exit 1\n          ) && {\n")
+        (list "a failure in front of || true" "          (\n            exit 1\n          ) || true\n")
+        (list "a failure in front of || exit 0" "          (\n            exit 1\n          ) || exit 0\n")
+        (list "a failure in a function that nobody calls" "          unused() {\n            exit 1\n          }\n")
+        (list "a failure in a here-document" "          cat <<'END'\n          exit 1\n          END\n")
+        (list "a failure in a trap" "          trap '\n          exit 1\n          ' USR1\n")
+        (list "a plain failure" "          exit 1\n")))
+
+;; Changed workflows for each of exits, right in front of the functions where from ends, with the name of the place.
+(def- exit-rows ((yml str) (place str) (from str) (exits (list (list str)))) -> (list any)
+  (if (null exits) nil
+    (let* ((e (car exits)) (fn "          # Same text") (n (fx- (len from) (len fn))))
+      (cons (list (cat (car e) " in " place) (s/replace-all yml from (cat (sub from 0 n) (cadr e) fn)) t)
+            (exit-rows yml place from (cdr exits))))))
+
+;; Changed versions of lean-verify.yml, rows as in `workflows`.
+(def- lean-workflows ((yml str)) -> (list any)
+  (let* ((end "          # exact inventory match against cold-bootstrap-lean, and verify every SHA-256 digest.\n          # Same text")
+         (i (string-find yml "          for pair in" 0)) (checks (sub yml i (string-find yml "          # Same text" i)))
+         (sums (string-find yml "\n  lean-summary:\n" 0)) (own (string-find yml "        run: |\n          # Same text" 0)))
+    (append
+      (list (list "the checks in another job" (cat (sub yml 0 (fx+ own 15)) "          set -euo pipefail\n" checks (sub yml (fx+ own 15) (len yml))) t)
+            (list "checks without set -e" (cat (sub yml 0 sums) (s/replace-all (sub yml sums (len yml)) "          set -euo pipefail\n" "")) t)
+            (list "checks that end with success" (s/replace-all yml checks (s/replace-all checks "exit 1" "exit 0")) t)
+            (list "checks in a condition" (s/replace-all yml checks (cat "          if (\n" checks "          ); then\n")) t)
+            (list "a step with checks that may fail" (s/replace-all yml "      - name: Verify bootstrap, all 30" "      - continue-on-error: true\n        name: Verify bootstrap, all 30") t)
+            (list "a comment behind the last job" (cat yml "\n# end\n") nil))
+      (exit-rows yml "lean-summary" end (hidden-exits)))))
+
+;; Number of rows of workflows that are judged wrongly, where jobs carry the functions.
+(def- check-workflows ((yml str) (jobs (list str)) (rows (list any)) (fails i64)) -> i64 !io
   (if (null rows)
     fails
-    (let* ((row (car rows)) (new (nth 1 row)) (bad (pairp (problems (s/split-lines new) "" (copy-jobs) "" nil))) (ok (and (not (equal new yml)) (equal bad (nth 2 row)))))
+    (let* ((row (car rows)) (new (nth 1 row)) (bad (pairp (problems (s/split-lines new) "" jobs "" nil))) (ok (and (not (equal new yml)) (equal bad (nth 2 row)))))
       (if ok (print (cat (if bad "[OK] reported: " "[OK] accepted: ") (car row))) (print-err (cat "[FAIL] judged wrongly: " (car row))))
-      (check-workflows yml (cdr rows) (if ok fails (fx+ fails 1))))))
+      (check-workflows yml jobs (cdr rows) (if ok fails (fx+ fails 1))))))
 
 ;; Run the cases and the faults with the functions text in a new folder. Number of failures.
 (def- check-text ((text str)) -> i64 (!io !fs !exec !try)
@@ -263,11 +317,14 @@ echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
           (progn (print-err (cat "[FAIL] " miss)) 1))))))
 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((yml (read-file ".github/workflows/multi-target.yml")) (bad (problems (s/split-lines yml) "" (copy-jobs) "" nil)))
+  (let* ((yml (read-file ".github/workflows/multi-target.yml")) (lean (read-file ".github/workflows/lean-verify.yml"))
+         (bad (append (problems (s/split-lines yml) "" (copy-jobs) "" nil) (problems (s/split-lines lean) "" (lean-copy-jobs) "" nil))))
     (cond
       ((pairp bad) (print-err (cat "[FAIL] " (string-join bad "; "))) 1)
       ((null (sh/which "bash")) (print "[SKIP] apt_stall_test: bash not found") 0)
       (t
        (let* ((i (string-find yml "# Same text" 0)) (indent (fx- i (fx+ 1 (s/last-index-of (sub yml 0 i) "\n"))))
               (text (car (take-copy (s/split-lines (sub yml (fx- i indent) (len yml))) indent nil))))
-         (if (fx= (fx+ (check-workflows yml (workflows yml) 0) (check-text text)) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))
+         (if (fx= (fx+ (check-workflows lean (lean-copy-jobs) (lean-workflows lean)
+                         (check-workflows yml (copy-jobs) (append (workflows yml) (exit-rows yml "each step" "        run: |\n          # Same text" (hidden-exits))) 0))
+                       (check-text text)) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))
