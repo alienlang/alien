@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/native_plan_ref_test.aln -- Builds the shims' Alien-S leaves for the host and runs native_plan_driver.aln on them
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/native_plan_ref_test.aln --run main -O2
 ;;; Queue plans, capture drift, host clock steps and channel copies are compared with whole-number references, and the queue once more in the
-;;; form that Windows builds take from the header. Needs a host C compiler and ar; prints [SKIP] without them. Prints 0 on pass.
+;;; form that Windows builds take from the header. A second caller checks rejected arguments, bounded writes and parameter bits.
+;;; Needs a host C compiler and ar. Prints [SKIP] without them and 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
@@ -11,49 +12,224 @@
 (def- render-forms (forms) -> str
   (if (null forms) "" (cat (format-sexp (car forms)) "\n" (render-forms (cdr forms)))))
 
-;; Exercise metadata-only FIFO initialization without allocating a maximum-size audio buffer.
-(def- init-driver () -> str
-  (let ((forms
-          '((extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-            (extern-c c-free "free" ((p c-ptr)) -> void)
-            (extern-c c-init "adsp_s_fifo_init" ((f c-ptr) (n u64) (buf u64) (cap u64) (ch u64)) -> i32)
-            ;; Success initializes the exact capacity, channel count and mask, including unsigned bit 31.
-            (def- accepts ((f int) (cap int) (ch i64)) -> bool !ffi
-              (and (fx= (c-init f 384 4096 cap ch) 0)
-                   (= (ffi-read-ptr f 0) 4096)
-                   (= (mod (ffi-read-i32 f 8) 4294967296) cap)
-                   (fx= (ffi-read-i32 f 12) ch)
-                   (= (mod (ffi-read-i32 f 16) 4294967296) (- cap 1))))
-            ;; Rejection must leave previously initialized metadata untouched.
-            (def- rejects ((f int) (n int) (buf int) (cap int) (ch i64)) -> bool !ffi
-              (and (fx= (c-init f n buf cap ch) -1)
-                   (= (ffi-read-ptr f 0) 4096) (fx= (ffi-read-i32 f 8) 8)
-                   (fx= (ffi-read-i32 f 12) 2) (fx= (ffi-read-i32 f 16) 7)))
-            ;; Test both inclusive maxima, and the lower, non-power-of-two and short-record failures.
-            (def main () -> i64 (!io !ffi)
-              (let* ((f (c-calloc 1 384))
-                     (ok (and (accepts f 2 1) (accepts f 2147483648 32) (accepts f 8 2)
-                              (rejects f 383 4096 8 2) (rejects f 384 0 8 2)
-                              (rejects f 384 4096 1 2) (rejects f 384 4096 3 2)
-                              (rejects f 384 4096 4294967296 2)
-                              (rejects f 384 4096 8 0) (rejects f 384 4096 8 33)))
-                     (rc (if ok 0 1)))
-                (c-free f) (print rc) rc)))))
-    (render-forms forms)))
+;; Declare the production ABI used by the generated boundary driver.
+(def- bounds-abi ()
+  '((extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+    (extern-c c-free "free" ((p c-ptr)) -> void)
+    (extern-c c-init "adsp_s_fifo_init" ((f c-ptr) (n u64) (buf u64) (cap u64) (ch u64)) -> i64)
+    (extern-c c-plan "adsp_s_fifo_plan" ((f c-ptr) (n u64) (wr u64) (rd u64) (nf-pop u64) (out c-ptr)) -> i64)
+    (extern-c c-fifo-ok "adsp_s_sh_fifo_ok" ((f c-ptr) (n u64) (ch u64) (wr-rd u64) (lo u64) (hi u64)) -> i64)
+    (extern-c c-duplex "adsp_s_sh_duplex_cfg_ok" ((dims u64) (io u64) (frames i64) (rate i64) (cap i64)) -> i64)
+    (extern-c c-drift "adsp_s_sh_aa_dup_plan" ((lo-hi u64) (fill i64) (frames i64) (last i64)) -> u64)
+    (extern-c c-copy "adsp_s_sh_copy_u32" ((dst c-ptr) (di i64) (src c-ptr) (si i64) (n i64)) -> i64)
+    (extern-c c-ptrs "adsp_s_sh_fill_ptrs" ((dst c-ptr) (base u64) (n i64) (stride u64) (start i64)) -> i64)
+    (extern-c c-split "adsp_s_sh_deinterleave" ((dst c-ptr) (src c-ptr) (shape u64) (part u64)) -> i64)
+    (extern-c c-join "adsp_s_sh_interleave" ((dst c-ptr) (src c-ptr) (shape u64) (part u64)) -> i64)
+    (extern-c c-clamp "adsp_s_plg_clamp_f64" ((v f64) (lo f64) (hi f64) (df f64)) -> f64)
+    (extern-c c-rate "adsp_s_plg_clap_sr" ((rate f64)) -> i64)
+    (extern-c c-au-in "adsp_s_plg_au_check_in" ((buf c-ptr) (n u64) (ch i64) (bytes u64)) -> i64)
+    (extern-c c-au-out "adsp_s_plg_au_prep_out" ((buf c-ptr) (n u64) (ptrs c-ptr) (pn u64) (ch i64) (bytes u64)) -> i64)))
 
-;; Build against the same real native archive as the reference driver, and distinguish a mismatch from a build failure.
-(def- run-init-bounds ((root str) (dir str)) -> i64 (!io !fs !exec)
-  (let ((src (sh/path-join dir "fifo_init_bounds.aln")) (bin (sh/path-join dir "fifo_init_bounds")))
-    (write-file src (init-driver))
-    (if (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                                   "-O2" "--strict-types" "--caps" "ffi,io" "--file" src "--link-exe" bin
-                                   "--link-dir" dir "--link-lib" "leaves") ""))
-      (let ((r (sh/exec-cmd (list bin) "")))
-        (cond ((and (fx= (at r 0) 0) (equal (at r 1) "0\n")) 0)
-              ((and (fx= (at r 0) 1) (equal (at r 1) "1\n"))
-               (progn (print-err "[FAIL] FIFO initializer: bounds or metadata changed") 1))
-              (t (progn (print-err (cat "[INVALID] FIFO initializer: " (at r 1) (at r 2))) 2))))
-      2)))
+;; Check metadata and plan boundaries against both FIFO implementations.
+(def- fifo-forms ()
+  '(
+    ;; Pack two unsigned ABI words without relying on fixnum width.
+    (def- pack ((lo int) (hi int)) -> int (+ lo (* hi 4294967296)))
+
+    ;; Metadata setup leaves both atomic cursors under the caller's control.
+    (def- metadata ((f int) (cap int) (ch i64) (mask int)) -> bool !ffi
+      (and (= (ffi-read-ptr f 0) 4096)
+           (= (mod (ffi-read-i32 f 8) 4294967296) cap)
+           (fx= (ffi-read-i32 f 12) ch)
+           (= (mod (ffi-read-i32 f 16) 4294967296) mask)
+           (fx= (ffi-read-i32 f 128) 37) (fx= (ffi-read-i32 f 256) 29)))
+
+    ;; Valid initialization includes both endpoints without allocating the backing audio buffer.
+    (def- accepts ((f int) (cap int) (ch i64)) -> bool !ffi
+      (and (fx= (c-init f 384 4096 cap ch) 0) (metadata f cap ch (- cap 1))))
+
+    ;; Rejected initialization leaves the previous metadata and cursors in place.
+    (def- rejects ((f int) (n int) (buf int) (cap int) (ch i64)) -> bool !ffi
+      (and (fx= (c-init f n buf cap ch) -1) (metadata f 8 2 7)))
+
+    ;; Each rejected setup has exactly one invalid argument.
+    (def- init-bounds ((f int)) -> bool !ffi
+      (ffi-write-i32 f 128 37) (ffi-write-i32 f 256 29)
+      (and (accepts f 2 1) (accepts f 2147483648 32) (accepts f 8 2)
+           (rejects f 383 4096 8 2) (rejects f 384 0 8 2)
+           (rejects f 384 4096 1 2) (rejects f 384 4096 3 2)
+           (rejects f 384 4096 4294967296 2)
+           (rejects f 384 4096 8 0) (rejects f 384 4096 8 33)))
+
+    ;; The return of an empty or rejected FIFO plan leaves all four output words alone.
+    (def- no-plan ((f int) (out int) (n int) (wr int) (rd int) (request int)) -> bool !ffi
+      (and (fx= (c-plan f n wr rd request out) 0)
+           (= (ffi-read-u64 out 0) 11) (= (ffi-read-u64 out 8) 22)
+           (= (ffi-read-u64 out 16) 33) (= (ffi-read-u64 out 24) 44)))
+
+    ;; Use real padded storage for short lengths and deliberately corrupt one metadata field at a time.
+    (def- plan-bounds ((f int) (out int)) -> bool !ffi
+      (ffi-write-u64 out 0 11) (ffi-write-u64 out 8 22) (ffi-write-u64 out 16 33) (ffi-write-u64 out 24 44)
+      (and (accepts f 8 2)
+           (no-plan f out 383 1 0 (pack 1 1))
+           (no-plan f out 384 1 0 (pack 0 1))
+           (no-plan f out 384 0 0 (pack 1 1))
+           (no-plan f out 384 8 0 1)
+           (no-plan f out 384 9 0 (pack 1 1))
+           (fx= (c-plan f 384 1 0 (pack 1 1) 0) 0)
+           (progn (ffi-write-i32 f 8 1) (no-plan f out 384 1 0 (pack 1 1)))
+           (accepts f 8 2)
+           (progn (ffi-write-i32 f 12 0) (no-plan f out 384 1 0 (pack 1 1)))
+           (progn (ffi-write-i32 f 12 33) (no-plan f out 384 1 0 (pack 1 1)))
+           (accepts f 8 2)
+           (progn (ffi-write-i32 f 16 15) (no-plan f out 384 9 8 (pack 1 1)))
+           (accepts f 2147483648 32)
+           ;; Six frames straddle the maximum-capacity ring boundary, at a word offset above 32 bits.
+           (fx= (c-plan f 384 2147483652 2147483646 (pack 6 1) out) 1)
+           (= (ffi-read-u64 out 0) (pack 6 2147483652))
+           (= (ffi-read-u64 out 8) (* 2147483646 32))
+           (= (ffi-read-u64 out 16) 64) (= (ffi-read-u64 out 24) 128)))
+
+    ;; A full FIFO at cursor wrap is legal, and high=1 still constrains the low watermark.
+    (def- fifo-bounds ((f int)) -> bool !ffi
+      (and (accepts f 8 2)
+           (fx= (c-fifo-ok f 384 2 (pack 6 4294967294) 8 8) 1)
+           (fx= (c-fifo-ok f 384 2 0 1 1) 1)
+           (fx= (c-fifo-ok f 384 2 0 8 0) 1)
+           (fx= (c-fifo-ok f 383 2 0 1 1) 0)
+           (fx= (c-fifo-ok f 384 1 0 1 1) 0)
+           (fx= (c-fifo-ok f 384 2 (pack 7 4294967294) 1 1) 0)
+           (fx= (c-fifo-ok f 384 2 0 9 0) 0)
+           (fx= (c-fifo-ok f 384 2 0 1 9) 0)
+           (fx= (c-fifo-ok f 384 2 0 2 1) 0)
+           (progn (ffi-write-u64 f 0 0) (fx= (c-fifo-ok f 384 2 0 1 1) 0))
+           (accepts f 8 2)
+           (progn (ffi-write-i32 f 8 1) (ffi-write-i32 f 16 0) (fx= (c-fifo-ok f 384 2 0 1 1) 0))
+           (progn (ffi-write-i32 f 8 3) (ffi-write-i32 f 16 2) (fx= (c-fifo-ok f 384 2 0 1 1) 0))
+           (progn (ffi-write-i32 f 8 8) (ffi-write-i32 f 16 6) (fx= (c-fifo-ok f 384 2 0 1 1) 0))))))
+
+;; Check duplex arguments and bounds of the shim copy helpers.
+(def- shim-forms ()
+  '(
+    ;; Pack four channel counts in capture, far-end, speaker, send order.
+    (def- buses ((cap i64) (far i64) (spk i64) (send i64)) -> i64
+      (fx+ cap (fx+ (fx* far 256) (fx+ (fx* spk 65536) (fx* send 16777216)))))
+
+    ;; Validate frame and channel endpoints with packed bus sizes matching the kernel's declared I/O.
+    (def- duplex-bounds () -> bool !ffi
+      (let ((stereo-buses (buses 2 2 2 2)) (io (pack 5 4)) (tops (buses 2 29 31 1)))
+        (and (fx= (c-duplex stereo-buses io 1 48000 0) 1)
+             (fx= (c-duplex tops (pack 32 32) 4096 48000 32768) 1)
+             (fx= (c-duplex stereo-buses io 1 0 0) 0)
+             (fx= (c-duplex stereo-buses io 0 48000 0) 0)
+             (fx= (c-duplex stereo-buses io 4097 48000 0) 0)
+             (fx= (c-duplex stereo-buses io 1 48000 -1) 0)
+             (fx= (c-duplex stereo-buses io 1 48000 32769) 0)
+             (fx= (c-duplex (buses 2 0 2 2) (pack 3 4) 1 48000 0) 0)
+             (fx= (c-duplex stereo-buses (pack 6 4) 1 48000 0) 0)
+             (fx= (c-duplex stereo-buses (pack 5 5) 1 48000 0) 0)
+             (fx= (c-duplex (buses 2 30 31 1) (pack 33 32) 1 48000 0) 0)
+             (fx= (c-duplex (buses 2 29 31 2) (pack 32 33) 1 48000 0) 0)
+             (= (c-drift (pack 0 1) 1 1 0) (pack 0 1))
+             (= (c-drift (pack 0 1) 2 2 0) (pack 0 2))
+             (= (c-drift (pack 0 1) 2 1 0) (pack 1 1))
+             (= (c-drift (pack 1 0) 0 1 1) (pack 0 1))
+             (= (c-drift (pack 1 0) 1 1 1) (pack 0 1)))))
+
+    ;; Compare the requested words and surrounding canaries.
+    (def- words ((p int) (off i64) (want (list i64))) -> bool !ffi
+      (or (null want)
+          (and (fx= (ffi-read-i32 p off) (car want)) (words p (fx+ off 4) (cdr want)))))
+
+    ;; Padded buffers keep even an extra copy inside the fixture so canaries expose it.
+    (def- copy-bounds ((src int) (dst int)) -> bool !ffi
+      (ffi-write-i32 src 0 10) (ffi-write-i32 src 4 20)
+      (ffi-write-i32 src 8 30) (ffi-write-i32 src 12 40)
+      (and (fx= (c-split dst src (pack 2 2) (pack 0 0)) 0)
+           (fx= (c-join dst src (pack 2 2) (pack 0 0)) 0)
+           (fx= (c-split dst src (pack 0 2) (pack 2 0)) 0)
+           (fx= (c-join dst src (pack 0 2) (pack 2 0)) 0)
+           (words dst 0 '(0 0 0 0 0 0 0 0))
+           (fx= (c-copy dst 1 src 1 2) 0)
+           (words dst 0 '(0 20 30 0))
+           (fx= (c-copy (+ dst 4) -1 src 0 1) 0)
+           (fx= (c-copy dst 0 (+ src 4) -1 1) 0)
+           (fx= (c-copy dst 0 src 0 0) 0)
+           (words dst 0 '(0 20 30 0))
+           (fx= (c-ptrs dst 4096 2 16 1) 0)
+           (= (ffi-read-u64 dst 0) (pack 0 20))
+           (= (ffi-read-u64 dst 8) 4096) (= (ffi-read-u64 dst 16) 4112)
+           (= (ffi-read-u64 dst 24) 0)))))
+
+;; Check plug-in floating-point and AU buffer arguments at the ABI boundary.
+(def- plugin-forms ()
+  '(
+    ;; Compare raw bits to preserve signed zero and subnormal values through the clamp ABI.
+    (def- param-bounds () -> bool !ffi
+      (let ((nan (bits->f64 9221120237041090561))
+            (pos-inf (bits->f64 9218868437227405312))
+            (neg-inf (bits->f64 18442240474082181120))
+            (neg-zero (bits->f64 9223372036854775808))
+            (neg-subnormal (bits->f64 9223372036854775809))
+            (next-after-one (bits->f64 4607182418800017409)))
+        (and (= (f64->bits (c-clamp nan -1.0 2.0 0.25)) (f64->bits 0.25))
+             (= (f64->bits (c-clamp pos-inf -1.0 2.0 0.25)) (f64->bits 2.0))
+             (= (f64->bits (c-clamp neg-inf -1.0 2.0 0.25)) (f64->bits -1.0))
+             (= (f64->bits (c-clamp 3.0 -1.0 nan 0.25)) (f64->bits 3.0))
+             (= (f64->bits (c-clamp -3.0 nan 2.0 0.25)) (f64->bits -3.0))
+             (= (f64->bits (c-clamp neg-zero 0.0 1.0 0.25)) 9223372036854775808)
+             (= (f64->bits (c-clamp neg-subnormal -1.0 1.0 0.25)) (f64->bits neg-subnormal))
+             (= (f64->bits (c-clamp (bits->f64 9223372036854775810) neg-subnormal 1.0 0.25))
+                (f64->bits neg-subnormal))
+             (= (f64->bits (c-clamp next-after-one 0.0 2.0 0.25)) (f64->bits next-after-one))
+             (fx= (c-rate nan) 0) (fx= (c-rate pos-inf) 0) (fx= (c-rate neg-inf) 0)
+             (fx= (c-rate 0.999) 0) (fx= (c-rate 1.0) 1)
+             (fx= (c-rate 44100.499) 44100) (fx= (c-rate 44100.5) 44101)
+             (fx= (c-rate 384000.0) 384000) (fx= (c-rate 384000.001) 0))))
+
+    ;; A bad second buffer must leave an earlier null output unmodified. The third is outside the requested shape.
+    (def- au-bounds ((buf int) (ptrs int)) -> bool !ffi
+      (ffi-write-u64 ptrs 0 4096) (ffi-write-u64 ptrs 8 8192) (ffi-write-u64 ptrs 16 12288)
+      (ffi-write-i32 buf 4 64) (ffi-write-u64 buf 8 2048) (ffi-write-u64 buf 24 3072)
+      (ffi-write-i32 buf 20 63)
+      (and (fx= (c-au-in buf 32 2 64) 0)
+           (progn (ffi-write-i32 buf 20 64) (fx= (c-au-in buf 32 2 64) 1))
+           (fx= (c-au-in buf 31 2 64) 0)
+           (progn (ffi-write-u64 buf 24 0) (fx= (c-au-in buf 32 2 64) 0))
+           (progn (ffi-write-i32 buf 4 0) (ffi-write-u64 buf 8 0)
+                  (ffi-write-i32 buf 20 63) (ffi-write-u64 buf 24 3072)
+                  (fx= (c-au-out buf 48 ptrs 24 2 64) 0))
+           (= (ffi-read-u64 buf 8) 0) (fx= (ffi-read-i32 buf 4) 0)
+           (= (ffi-read-u64 buf 24) 3072) (fx= (ffi-read-i32 buf 20) 63)
+           ;; Both host pointers are present, so a broken length guard can return without loading the short slice.
+           (progn (ffi-write-u64 buf 8 2048) (ffi-write-i32 buf 4 64) (ffi-write-i32 buf 20 64)
+                  (fx= (c-au-out buf 48 ptrs 15 2 64) 0))
+           (progn (ffi-write-u64 buf 8 0) (ffi-write-i32 buf 4 0)
+                  (ffi-write-u64 buf 24 0) (ffi-write-i32 buf 20 0)
+                  (fx= (c-au-out buf 48 ptrs 24 2 64) 1))
+           (= (ffi-read-u64 buf 8) 4096) (fx= (ffi-read-i32 buf 4) 64)
+           (= (ffi-read-u64 buf 24) 8192) (fx= (ffi-read-i32 buf 20) 64)
+           (= (ffi-read-u64 buf 40) 0) (fx= (ffi-read-i32 buf 36) 0)))))
+
+;; Emit the same strict boundary caller for each FIFO implementation.
+(def- bounds-driver () -> str
+  (cat (render-forms (bounds-abi)) (render-forms (fifo-forms))
+       (render-forms (shim-forms)) (render-forms (plugin-forms))
+       (render-forms
+         '(
+           ;; Reuse and release the ABI fixtures even when a boundary check fails.
+           (def main () -> i64 (!io !ffi)
+             (let* ((f (c-calloc 1 384)) (plan (c-calloc 4 8)) (src (c-calloc 1 64))
+                    (dst (c-calloc 1 64)) (au (c-calloc 3 16))
+                    (rc (cond ((not (init-bounds f)) 1)
+                              ((not (plan-bounds f plan)) 2)
+                              ((not (fifo-bounds f)) 3)
+                              ((not (duplex-bounds)) 4)
+                              ((not (copy-bounds src dst)) 5)
+                              ((not (param-bounds)) 6)
+                              ((not (au-bounds au src)) 7)
+                              (t 0))))
+               (c-free f) (c-free plan) (c-free src) (c-free dst) (c-free au) (print rc) rc))))))
 
 ;; Report build failures separately from reference disagreements.
 (def- build-ok ((r (tuple i64 str str))) -> bool !io
@@ -72,24 +248,40 @@
                                           "-c" "-" "-o" (sh/path-join dir "w.o")) src)))))))
 ;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as
 ;; a crash, says nothing about the shims and is reported as invalid.
-(def- run-on ((root str) (dir str) (name str) (objs (list str))) -> i64 (!io !exec)
+(def- run-driver ((root str) (dir str) (name str) (src str) (groups (vec str))) -> i64 (!io !exec)
   (let ((bin (sh/path-join dir (cat "plan_" name))))
-    (if (and (build-ok (sh/exec-cmd (append (list "ar" "rcs" (sh/path-join dir (cat "lib" name ".a"))) (in-dir dir objs)) ""))
-             (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--caps" "ffi,io" "--file" (sh/path-join root "tests/audio_rt/native_plan_driver.aln") "--link-exe" bin "--link-dir" dir "--link-lib" name) "")))
+    (if (build-ok (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                   "-O2" "--strict-types" "--caps" "ffi,io" "--file" src
+                                   "--link-exe" bin "--link-dir" dir "--link-lib" name) ""))
       (let* ((r (sh/exec-cmd (list bin) "")) (rc (at r 0)) (said (equal (at r 1) (cat (str rc) "\n"))))
         (cond ((and said (fx= rc 0)) 0)
-              ((and said (fx>= rc 1) (fx<= rc 4)) (progn (print-err (cat "[FAIL] native_plan_driver (" name "): group " (str rc) " disagrees")) 1))
-              (t (progn (print-err (cat "[INVALID] native_plan_driver (" name "): exit status " (str rc) ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
+              ((and said (fx>= rc 1) (fx<= rc (len groups)))
+               (progn (print-err (cat "[FAIL] native_plan_ref_test (" name "): " (at groups (fx- rc 1)))) 1))
+              (t (progn (print-err (cat "[INVALID] native_plan_ref_test (" name "): exit status " (str rc)
+                                        ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
       2)))
-(def- in-dir ((dir str) (names (list str))) -> (list str) (if (null names) nil (cons (sh/path-join dir (car names)) (in-dir dir (cdr names)))))
+
+;; Exercise each FIFO implementation against the same reference and boundary drivers.
+(def- run-on ((root str) (dir str) (name str) (fifo-obj str) (bounds str)) -> i64 (!io !exec)
+  (if (build-ok (sh/exec-cmd (list "ar" "rcs" (sh/path-join dir (cat "lib" name ".a"))
+                                  (sh/path-join dir fifo-obj) (sh/path-join dir "b.o") (sh/path-join dir "c.o")) ""))
+    (let ((rc (run-driver root dir name (sh/path-join root "tests/audio_rt/native_plan_driver.aln")
+                          (vec "queue reference" "drift reference" "clock reference" "channel reference"))))
+      (if (fx= rc 0)
+        (run-driver root dir name bounds
+                    (vec "FIFO initialization" "FIFO plan" "shim FIFO validation" "duplex bounds"
+                         "copy bounds" "parameter bounds" "AU buffer bounds"))
+        rc))
+    2))
+
+;; Compile the shipped leaves and fallback header once per run.
 (def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !fs !exec)
   (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o") (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
            (windows-queue root dir))
-    (let ((native (run-on root dir "leaves" (list "a.o" "b.o" "c.o"))))
-      (if (fx= native 0)
-        (let ((bounds (run-init-bounds root dir)))
-          (if (fx= bounds 0) (run-on root dir "windows" (list "w.o" "b.o" "c.o")) bounds))
-        native))
+    (let ((bounds (sh/path-join dir "native_plan_bounds.aln")))
+      (write-file bounds (bounds-driver))
+      (let ((native (run-on root dir "leaves" "a.o" bounds)))
+        (if (fx= native 0) (run-on root dir "windows" "w.o" bounds) native)))
     2))
 
 ;; Entry point: 0 on pass, 1 when a group disagrees, 2 when there is no answer.
