@@ -210,7 +210,8 @@
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !ffi)
   (let ((args (cdr (sys-argv))))
-    (if (< (len args) 7)
+    (if (not (or (= (len args) 7)
+                 (and (= (len args) 8) (equal (nth 7 args) "--end-to-end"))))
       (progn
         (print-err "usage: bench_engine <workload> <ambc-path> <arm-label> <warmup> <frames> <runs> <mode> [--end-to-end]")
         1)

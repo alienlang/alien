@@ -33,7 +33,9 @@
 
 ;; Run one spawned emitter sample, asserting exit code 0 and non-empty output file.
 (def- one-sample ((bin-argv (list str)) (out-path str)) -> i64 (!io !fs-ro !exec !try)
-  (let* ((t0 (sys-time-ns))
+  (let* ((clean (sh/exec-cmd (list "rm" "-f" out-path) ""))
+         (_ (if (= (at clean 0) 0) nil (error (cat "bench_aot_arm64: cannot remove previous output: " (at clean 2)))))
+         (t0 (sys-time-ns))
          (r (sh/exec-cmd bin-argv ""))
          (t1 (sys-time-ns))
          (rc (at r 0))
@@ -135,6 +137,10 @@
          (_r (aa/aot-arm64-emit-obj m "am_aot" tgt 0))
          (t1 (sys-time-ns))
          (dt (- t1 t0)))
+    (match _r
+      ((aa/AotArm64Err code msg) (error (cat "bench_aot_arm64: in-process emitter failed rc=" (str code) ": " msg)))
+      ((aa/AotArm64Ok bytes)
+       (if (= (len bytes) 0) (error "bench_aot_arm64: empty in-process object") nil)))
     (if (<= dt 0) 0 (/ dt 1000))))
 
 ;; Tight loop of n in-process emit measurements for one target.

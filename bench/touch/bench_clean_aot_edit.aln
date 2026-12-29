@@ -19,6 +19,7 @@
 (import sh :as sh)
 (import touch.inc_compile :as ic)
 (import bench_abi :as abi)
+(import abi.toolchain :as tc)
 (import clean_aot_kit :only (load-u32le dex-table-ok? dex-map-sdat-span parse-dex-string-starts mutf8-lt?
                              validate-dex-bytes push-u32le-list push-zeros wrap-dex-hdr make-dex-fixture-2str
                              sort-i64 json-str join-sep replace-once split-byte split-lines
@@ -292,7 +293,7 @@
                     (progn
                       (print-err (cat "[SKIP] dexdump not found at " dd-path "; using pure-Alien DEX validator only"))
                       "")))
-         (clang (sh/getenv-or "CLANG" "clang"))
+         (clang (tc/require-clang))
          (perf (if (sh/exists-p "/usr/bin/perf") "/usr/bin/perf" ""))
          (_ (require-host-tools (list clang "timeout" "find" "unzip" "awk" "diff" "date" "sleep" "mktemp" "env" "rm" "mkdir" "ln")))
          (_ (if (not (sh/exec-p gradle))
@@ -404,8 +405,8 @@
          (host-o (cat work-dir "/edit_reload_host.o"))
          (slab-o (cat work-dir "/edit_slab.o"))
          (clock-o (cat work-dir "/edit_clock.o"))
-         (os (at (sh/exec-cmd (list "uname" "-s") "") 1))
-         (m (at (sh/exec-cmd (list "uname" "-m") "") 1))
+         (os (must-exec-to 10 (list "uname" "-s") "identify host OS"))
+         (m (must-exec-to 10 (list "uname" "-m") "identify host architecture"))
          (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
                     ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
                     (t "x86-64-linux"))))
@@ -1160,17 +1161,7 @@
 
 ;; Exercise the actual C11 engine on both live edits and negative witnesses without requiring Gradle/SDK.
 (def- live-self-check ((dir str)) -> i64 (!exec !fs !fs-ro !io)
-  (let* ((env-opt (sh/getenv "CLANG"))
-         (env-cc (if (null env-opt) "" env-opt))
-         (explicit (if (null env-opt) nil (> (len env-cc) 0)))
-         (clang (if explicit
-                  (if (= (byte env-cc 0) 47) (if (sh/exec-p env-cc) env-cc nil) (sh/which env-cc))
-                  (sh/which "clang"))))
-    (if explicit
-      (if (null clang)
-        (error (cat "bench_clean_aot_edit: CLANG env var is explicitly set to a nonexistent or unexecutable path: " env-cc))
-        0)
-      nil)
+  (let ((clang (tc/find-clang)))
     (if (null clang) (progn (print "[SKIP] live edit verifier: clang not found") 0)
       (let* ((_ (must-exec-to 15 (list "mkdir" "-p" dir) "prepare live edit check directory"))
              (bin (build-reload-verifier clang dir))
