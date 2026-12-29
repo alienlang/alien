@@ -7,6 +7,7 @@
 ;;; backshift & sync-only stress, targeted locked-xchg Dekker fence disasm, Wasm32 reentrant trap/JS-throw + WASI
 ;;; random_get, and trusted sb=3 vs Tier-1 sb=2 vs Tier-2 sb=1 sandbox gates.
 
+(import sh :as sh)
 (import otel_test_kit :only (has-sub-p run-cmd check trim-nl exact-out-p which-path which-p))
 
 ;; Compile an Alien source string with explicit flags (no implicit --otel) into dir/tag.bin.
@@ -1205,8 +1206,7 @@
 
 ;; Entry point running all Wave 2 OTel runtime end-to-end tests.
 (def xa-cli-main () (!io !fs !exec)
-  (let* ((dir (cat "/tmp/alien-otel-w2-" (str (sys-time-ns))))
-         (_mk (sys-mkdir dir))
+  (let* ((dir (or (sh/mktemp-dir "alien-otel-w2") (error "cannot create a temp dir")))
          (f1 (test-core-e2e dir 0))
          (f2 (test-acr-otel dir f1))
          (f3 (test-sc-fence-disasm dir f2))

@@ -147,7 +147,7 @@
     (cond
       ((not ok) (progn (sh/rm-rf tdir) 1))
       ((null lean-bin)
-       (progn (sh/rm-rf tdir) (print "[SKIP] loop_wf_test: lean not found (AST checks passed)") 0))
+       (progn (sh/rm-rf tdir) (print "[PASS] loop_wf_test AST checks") (print "[SKIP] loop_wf_test Lean kernel checks: lean not found") 0))
       (t
        (let* ((rl (run-rv repo (list "--verify-acr-file" wf-lean)))
               (ok (and ok (check (fx= (at rl 0) 0) (cat "WfClassesTyped.lean failed --verify-acr-file: " (at rl 1) (at rl 2)))))

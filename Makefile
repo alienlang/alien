@@ -774,7 +774,7 @@ build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # The CLI resolves the sibling manifest import for both native and direct script runs.
-RUNNER_SRCS := tools/xa_run_tests.aln lib/devtools/mod_path.aln tools/xa_run_tests_lib.aln tools/runner/stage0_map.aln \
+RUNNER_SRCS := tools/xa_run_tests.aln lib/devtools/mod_path.aln tools/xa_run_tests_lib.aln tools/runner/stage0_map.aln tools/xa_run_tests_suites.aln \
 	lib/str.aln lib/cli.aln lib/sh.aln lib/testkit.aln
 build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 	@$(call cached-tool,alien-runner,$(RUNNER_SRCS) build/alien,\
@@ -1587,7 +1587,7 @@ test-dw-stream: $(ML_DW_STREAM_DEPS)
 		else \
 			printf '%s\n' "$$out" | grep -q 'ALDW C validation and fork PASS'; \
 			if command -v valgrind >/dev/null 2>&1; then \
-				out=$$(valgrind --error-exitcode=99 --exit-on-first-error=yes --leak-check=full --errors-for-leak-kinds=definite,indirect --trace-children=yes \
+				out=$$(DEBUGINFOD_URLS= valgrind --error-exitcode=99 --exit-on-first-error=yes --leak-check=full --errors-for-leak-kinds=definite,indirect --trace-children=yes \
 					--log-file="$$tmp/vg.%p.%n.log" "$$tmp/dw_stream_ffi_fork_test" "$$tmp/fixture.aldw"); \
 				printf '%s\n' "$$out"; printf '%s\n' "$$out" | grep -q 'ALDW C validation and fork PASS'; \
 				if grep -lE 'ERROR SUMMARY: [1-9]|Invalid (read|write|free)|uninitialised|Conditional jump|Syscall param|Mismatched free|(definitely|indirectly) lost in' "$$tmp"/vg.*.log; then \
@@ -5533,14 +5533,15 @@ ifneq ($(filter check verify,$(MAKECMDGOALS)),)
 MUTANT_SLICE_GUARD := $(if $(ALIEN_MUTANT_SHARD),$(error ALIEN_MUTANT_SHARD=$(ALIEN_MUTANT_SHARD) would skip mutants; unset it for check and verify, or run one verify-*-checked target))
 endif
 
-# Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
+# Run the consolidated full verification gate (test + examples + test-db-mobile + verify, zero duplicate
 # runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
 # lean/ir-verify logs, in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), the AlienDB
 # Mobile suites, the domain Lean proof gates (including `verify-tv-x86`, which runs `tv_x86_model_test.aln`), and `test-tv`.
-check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
+# --skip-verified-lean-gate leaves out one suite, which verify-fsm runs below.
+check: all $(SELFTEST_COMPILER_DEP) $(if $(DARWIN_HOST),stage0-smoke)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 CC="$(CC)" MAKE="$(MAKE)" build/alien-runner all --skip-verified-lean-gate
 	@$(MAKE) --no-print-directory test-db-mobile test-alienfs-desktop-sync check-diffusion
 	@UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory verify-acr verify-tv verify-ml verify-crypto verify-mvc verify-domains verify-browser-render verify-zstd verify-codec verify-f32-math verify-swiss-map verify-wire-checked verify-dns-checked verify-ws-checked verify-asn1-checked verify-quic-checked verify-tls13-checked verify-http2-checked verify-cbor-checked verify-proto-checked verify-msgpack-checked verify-jwt-checked verify-http1-checked verify-uri-checked verify-pem-checked verify-x509-checked verify-cose-checked verify-multipart-checked verify-ssh-checked verify-elf-checked verify-png-checked verify-tar-checked verify-zip-checked verify-gzip-checked verify-xaoa-checked verify-gif-checked verify-wav-checked verify-bmp-checked verify-webp-checked verify-zstd-checked verify-lz4-checked verify-flac-checked verify-jpeg-checked verify-bzip2-checked verify-xz-checked verify-ttf-checked verify-pe-checked verify-snappy-checked verify-macho-checked verify-sqlite-checked verify-ogg-checked verify-mp4-checked verify-pcap-checked verify-net-pkt-checked verify-rtp-rtcp-checked verify-pgwire-checked verify-brotli-checked verify-tiff-checked verify-mqtt-checked verify-parquet-checked verify-ebml-checked verify-pdf-checked verify-resp-checked verify-arrow-ipc-checked verify-mysql-checked verify-tv-x86 verify-tv-validators verify-fsm verify-os verify-os-extract verify-os-unified-extract verify-os-capstone verify-alienboot verify-os-ui verify-audio-rt verify-game verify-ml-mobile verify-diffusion verify-alienfs verify-os-whole-access verify-alienvault verify-otel
 	@set -eu; _miss=""; \
@@ -5992,51 +5993,29 @@ bootstrap: build build/xa_compiler_all.aln
 	$(MAKE) NO_CACHE=1 COMPILER=build/alien-compiler tools
 endif
 
-# Build stage0_vm into a session-unique scratch dir and run tests/stage0/stage0_t15_smoke.aln plus every
-# tests/stage0/stage0_t18*_parse.aln and tests/stage0/stage0_t21*_parse.aln against its expected output, then every
-# tests/stage0/stage0_t21*_reject_*.aln as a separate negative run that must exit nonzero with its `;; Expected error:` text
-# (prints [SKIP] when no C compiler is present).
+# Build stage0_vm into a private temp dir and run the Stage-0 programs on it. This needs only a C compiler, so it works in a
+# fresh checkout before `make bootstrap` (prints [SKIP] without one). `make test` runs the same programs with the same rules
+# through tests/stage0/run_stage0_tests.aln. An empty STAGE0_PROGRAMS, a missing or blank expectation and an unmatched
+# wildcard all fail, so the target never passes without a comparison. stage0_selftest_*.aln belong to stage0_vm --self-test.
+STAGE0_PROGRAMS ?= $(filter-out tests/stage0/stage0_selftest_%,$(wildcard tests/stage0/stage0_*.aln))
 stage0-smoke:
 	@set -eu; PATH="$$HOME/.local/bin:$$PATH"; \
-	if ! command -v "$(CC)" >/dev/null 2>&1; then \
-		echo "[SKIP] stage0-smoke: cc not found"; \
-		exit 0; \
-	fi; \
-	s0d=$$(mktemp -d "$${TMPDIR:-/tmp}/alien-stage0-smoke.XXXXXX"); \
-	trap 'rm -rf -- "$$s0d"' EXIT; trap 'exit 1' HUP INT TERM; \
-	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -o "$$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm; \
-	run_one() { \
-		f="$$1"; exp="$${f%.aln}.expected"; \
-		if [ -f "$$exp" ]; then \
-			want=$$(cat -- "$$exp"); \
-		else \
-			want=$$(sed -n 's/^;; Expected output: //p' "$$f" | head -n 1); \
-		fi; \
-		[ -n "$$want" ] || { echo "[FAIL] stage0-smoke: no expected output for $$f" >&2; exit 1; }; \
-		got=$$("$$s0d/stage0_vm" "$$f" '(main)'); \
-		if [ "$$got" != "$$want" ]; then \
-			echo "[FAIL] stage0-smoke: $$f" >&2; \
-			echo "  want: $$want" >&2; \
-			echo "  got:  $$got" >&2; \
-			exit 1; \
-		fi; \
-		echo "[PASS] stage0-smoke: $$f"; \
-	}; \
-	run_one tests/stage0/stage0_t15_smoke.aln; \
-	for f in tests/stage0/stage0_t18*_parse.aln tests/stage0/stage0_t21*_parse.aln; do \
-		[ -f "$$f" ] || continue; \
-		run_one "$$f"; \
-	done; \
-	for f in tests/stage0/stage0_t21*_reject_*.aln; do \
-		[ -f "$$f" ] || continue; \
-		want=$$(sed -n 's/^;; Expected error: //p' "$$f" | head -n 1); \
-		[ -n "$$want" ] || { echo "[FAIL] stage0-smoke: no expected error for $$f" >&2; exit 1; }; \
-		if got=$$("$$s0d/stage0_vm" "$$f" '(main)' 2>&1); then \
-			echo "[FAIL] stage0-smoke: $$f exited 0 (want a nonzero exit with: $$want)" >&2; exit 1; \
-		fi; \
-		case "$$got" in *"$$want"*) echo "[PASS] stage0-smoke: $$f (rejected)";; \
-			*) echo "[FAIL] stage0-smoke: $$f" >&2; echo "  want: $$want" >&2; echo "  got:  $$got" >&2; exit 1;; esac; \
-	done
+	[ -n "$(strip $(STAGE0_PROGRAMS))" ] || { echo "[FAIL] stage0-smoke: no programs matched" >&2; exit 1; }; \
+	command -v $(firstword $(CC)) >/dev/null 2>&1 || { echo "[SKIP] stage0-smoke: $(firstword $(CC)) not found"; exit 0; }; \
+	d=$$(mktemp -d "$${TMPDIR:-/tmp}/alien-stage0-smoke.XXXXXX"); trap 'rm -rf -- "$$d"' EXIT; trap 'exit 1' HUP INT TERM; \
+	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -o "$$d/vm" tools/bootstrap/stage0_vm.c -lm; \
+	bad=0; for f in $(STAGE0_PROGRAMS); do \
+		rc=0; "$$d/vm" "$$f" '(main)' > "$$d/got" 2> "$$d/err" || rc=$$?; \
+		case "$${f##*/}" in \
+		*_reject_*) sed -n 's/^;; Expected error: //p' "$$f" | head -n 1 > "$$d/want"; \
+			[ "$$rc" -gt 0 ] && [ "$$rc" -lt 124 ] && cat "$$d/got" "$$d/err" | grep -qF -- "$$(cat "$$d/want")" || rc=fail;; \
+		*) if [ -f "$${f%.aln}.expected" ]; then cat -- "$${f%.aln}.expected"; else printf '%s\n' "$$(sed -n 's/^;; Expected output: //p' "$$f" | head -n 1)"; fi > "$$d/want"; \
+			[ "$$rc" = 0 ] && cmp -s "$$d/want" "$$d/got" || rc=fail;; \
+		esac; \
+		grep -q '[^[:space:]]' "$$d/want" || { rc=fail; echo "no expectation in $$f"; }; \
+		if [ "$$rc" != fail ]; then echo "[PASS] stage0-smoke: $$f"; continue; fi; \
+		bad=1; echo "[FAIL] stage0-smoke: $$f"; echo "want:"; cat "$$d/want"; echo "got:"; cat "$$d/got" "$$d/err"; \
+	done; exit "$$bad"
 
 # Full Stage-1 == Stage-2 == Stage-3 byte-for-byte cold-bootstrap verification on Linux x86-64.
 stage0-verify: build/xa_compiler_all.aln

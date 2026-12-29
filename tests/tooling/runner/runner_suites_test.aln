@@ -1,0 +1,616 @@
+#!/usr/bin/env -S build/alien-run --lib-dir lib --lib-dir tools
+;;; tests/tooling/runner/runner_suites_test.aln -- The suite jobs of alien-runner: private temp roots, failure lines, rows and plan
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tools tests/tooling/runner/runner_suites_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import xa_run_tests_suites :as suites)
+
+;; Print one verdict and return the number of failures.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label))
+  (if ok 0 1))
+
+;; Run shell text as an owned job from /.
+(def- owned ((text str) (want str)) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
+  (suites/run-owned "/" (list (cons "MARK" "m")) 20 (list "/bin/sh" "-c" text) want))
+
+;; A job that runs past its limit is stopped and fails. Suite jobs run only on Linux hosts, where a stock system has timeout.
+(def- time-limit-case () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null (sh/find-timeout))
+    (progn (print "[SKIP] a job is stopped at its time limit: timeout not found") 0)
+    (let* ((t0 (sys-time-ns))
+           (r (suites/run-owned "/" nil 1 (list "/bin/sh" "-c" "sleep 20; echo late") "")))
+      (check "a job is stopped at its time limit"
+        (and (not (fx= (at r 0) 0)) (not (s/contains (at r 1) "late")) (fx< (fx/ (fx- (sys-time-ns) t0) 1000000000) 15))))))
+
+;; Each job gets its own temp root, which is gone afterwards even when the job fails or locks a folder.
+(def- root-cases () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((note "printf '%s\\n' \"$TMPDIR\"; : > \"$TMPDIR/left\"")
+         (a (owned note "")) (b (owned (cat note "; exit 3") ""))
+         (ra (s/trim (at a 1))) (rb (s/trim (at b 1)))
+         (lock (owned "printf '%s\\n' \"$TMPDIR\"; mkdir \"$TMPDIR/d\" && : > \"$TMPDIR/d/f\" && chmod 0 \"$TMPDIR/d\"" ""))
+         (rl (s/trim (at lock 1)))
+         (env (owned "pwd; echo \"$MARK\"" "m"))
+         (miss (owned "echo other" "m")))
+    (->> 0
+      (fx+ (check "two jobs get two roots" (and (fx> (len ra) 1) (fx> (len rb) 1) (not (equal ra rb)))))
+      (fx+ (check "roots are removed after a pass and after a failure" (not (or (sh/exists-p ra) (sh/exists-p rb)))))
+      (fx+ (check "a root with a locked folder is removed" (and (fx= (at lock 0) 0) (fx> (len rl) 1) (not (sh/exists-p rl)))))
+      (fx+ (check "the exit status of a job is kept" (and (fx= (at a 0) 0) (fx= (at b 0) 3))))
+      (fx+ (check "a job starts in the repository with its environment" (and (fx= (at env 0) 0) (equal (at env 1) "/\nm\n"))))
+      (fx+ (time-limit-case))
+      (fx+ (check "a missing output line fails a job with exit 0" (and (fx= (at miss 0) 1) (s/contains (at miss 2) "[FAIL] no output line: m")))))))
+
+;; Permission bits of p.
+(def- mode ((p str)) -> i64 !fs-ro
+  (let ((st (sys-lstat p))) (if (null st) -1 (fxand (nth 2 st) 4095))))
+
+;; Command that runs this file with args, see xa-cli-main.
+(def- self-argv ((args (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tools" "tests/tooling/runner/runner_suites_test.aln") args))
+
+;; Command that runs shell text as an owned job in a process of its own.
+(def- owned-argv ((text str)) -> (list str) (self-argv (list "--owned" text)))
+
+;; Run shell text as an owned job in a process whose own TMPDIR is parent, with OUTSIDE = outside.
+(def- owned-at ((parent str) (outside str) (text str)) -> (vec any) (!fs-ro !exec)
+  (sh/exec-env (list (cons "TMPDIR" parent) (cons "OUTSIDE" outside)) (owned-argv text) ""))
+
+;; The same, then unlock parent.
+(def- owned-in ((parent str) (outside str) (text str)) -> (vec any) (!fs-ro !exec)
+  (let ((r (owned-at parent outside text))) (progn (sh/chmod 448 parent) r)))
+
+;; True when the job failed only because of its temp root, for a reason that contains why.
+(def- root-refused-p ((r (vec any)) (why str)) -> bool
+  (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] cannot remove the temp root ") (s/contains (at r 2) why)))
+
+;; Clearing a temp root changes nothing outside it: not where a symlink leads, in its place or in it, and not a file that has
+;; another hard link in a locked folder of it. The parent is locked in the second case, so that nothing can take the symlink.
+(def- escape-cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (cat dir "/outside")) (sub-d (cat out "/sub")) (f (cat out "/f")) (parent (cat dir "/parent"))
+         (_ (progn (sh/mkdir-p sub-d) (sh/mkdir-p parent) (write-file f "keep") (sh/chmod 256 f) (sh/chmod 320 sub-d) (sh/chmod 320 out)))
+         (same (lambda () (and (fx= (mode out) 320) (fx= (mode sub-d) 320) (fx= (mode f) 256) (equal (read-file f) "keep"))))
+         (link "echo \"$TMPDIR\"; rmdir \"$TMPDIR\" && ln -s \"$OUTSIDE\" \"$TMPDIR\"")
+         (a (owned-in parent out link)) (a-same (same))
+         (b (owned-in parent out (cat link " && chmod 500 \"${TMPDIR%/*}\""))) (b-same (same))
+         (c (owned-in parent out (cat "echo \"$TMPDIR\"; mkdir -p \"$TMPDIR/d/e\" && ln \"$OUTSIDE/f\" \"$TMPDIR/d/f\" && "
+                                      "ln \"$OUTSIDE/f\" \"$TMPDIR/d/e/f\" && ln -s \"$OUTSIDE\" \"$TMPDIR/d/out\" && ln -s \"$OUTSIDE\" \"$TMPDIR/out\" && "
+                                      "chmod 500 \"$TMPDIR/d/e\" && chmod 100 \"$TMPDIR/d\" && chmod 0 \"$TMPDIR\"")))
+         (c-same (same)))
+    (->> 0
+      (fx+ (check "a symlink in place of a temp root fails the job and changes nothing outside" (and a-same (root-refused-p a "replaced it"))))
+      (fx+ (check "a symlink in place of a temp root in a locked parent changes nothing outside" (and b-same (root-refused-p b "replaced it"))))
+      (fx+ (check "a hard link and symlinks in locked folders change nothing outside, and the root is removed"
+             (and c-same (fx= (at c 0) 0) (s/starts-with (at c 1) parent) (not (sh/exists-p (s/trim (at c 1))))))))))
+
+;; Shell text: a job that puts what it finds at $OUTSIDE/NAME, NAME being the name of its root, where its root was.
+(def- swap-parent ((how str)) -> str
+  (cat "p=${TMPDIR%/*}; n=${TMPDIR##*/}; echo \"$n\"; echo mine > \"$TMPDIR/mine\"; mkdir -p \"$OUTSIDE/$n/d\"; echo keep > \"$OUTSIDE/$n/f\"; "
+       "chmod 500 \"$OUTSIDE/$n/d\"; mv \"$p\" \"$p.old\"; " how))
+
+;; A root that is not where the job got it fails the job, and neither the root nor what is there now changes.
+(def- moved-cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((at-new (lambda ((name str)) -> str (let ((p (cat dir "/" name))) (progn (sh/mkdir-p (cat p "/in")) (sh/mkdir-p (cat p "/out")) p))))
+         (kept (lambda ((p str) (r (vec any)) (now str)) -> bool
+                 (let ((n (s/trim (at r 1))))
+                   (and (fx> (len n) 6) (equal (read-file (cat p "/in.old/" n "/mine")) "mine\n") (equal (read-file (cat p now n "/f")) "keep\n")
+                        (fx= (mode (cat p now n "/d")) 320)))))
+         (pa (at-new "renamed"))
+         (a (owned-at (cat pa "/in") pa "echo \"${TMPDIR##*/}\"; echo mine > \"$TMPDIR/mine\"; mv \"$TMPDIR\" \"$OUTSIDE/moved\""))
+         (b (owned-at (cat pa "/in") pa "rm -rf \"$TMPDIR\""))
+         (e (owned-at (cat pa "/in") pa "mv \"$TMPDIR\" \"$OUTSIDE/moved2\"; mkdir \"$TMPDIR\"; echo keep > \"$TMPDIR/f\"; echo \"$TMPDIR\""))
+         (pc (at-new "linked")) (c (owned-at (cat pc "/in") (cat pc "/out") (swap-parent "ln -s \"$OUTSIDE\" \"$p\"")))
+         (pd (at-new "exchanged")) (d (owned-at (cat pd "/in") (cat pd "/out") (swap-parent "mv \"$OUTSIDE\" \"$p\""))))
+    (->> 0
+      (fx+ (check "a renamed temp root fails the job and stays as it is"
+             (and (root-refused-p a "renamed") (equal (read-file (cat pa "/moved/mine")) "mine\n"))))
+      (fx+ (check "another folder in place of a temp root fails the job and stays as it is"
+             (and (root-refused-p e "replaced it") (equal (read-file (cat (s/trim (at e 1)) "/f")) "keep\n") (sh/dir-p (cat pa "/moved2")))))
+      (fx+ (check "a temp root that the job removed itself fails the job" (root-refused-p b "removed")))
+      (fx+ (check "a symlink in place of the parent fails the job and changes nothing where it leads"
+             (and (root-refused-p c "or its parent") (kept pc c "/out/"))))
+      (fx+ (check "another folder in place of the parent fails the job and stays as it is"
+             (and (root-refused-p d "or its parent") (kept pd d "/in/")))))))
+
+;; Exchange dir/d and dir/link again and again until dir/stop exists or the time is over.
+(def- exchange-loop ((dir str) (end i64)) -> i64 (!io !fs !fs-ro)
+  (if (or (sh/exists-p (cat dir "/stop")) (fx> (sys-time-ns) end)) 0
+    (progn (sys-rename-exchange (cat dir "/in/d") (cat dir "/in/link")) (exchange-loop dir end))))
+
+;; Clear the open folder d = dir/in n times. Each time it holds the locked folder d and link, a symlink to dir/outside.
+(def- clear-again ((n i64) (dir str) (d i64) (dev any)) -> i64 (!fs !exec)
+  (if (fx= n 0) 0
+    (progn
+      (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1/in\" && rm -rf d link; rm -rf d link; mkdir d && chmod 0 d && ln -s ../outside link" "_" dir) "")
+      (suites/clear-folder d dev)
+      (clear-again (fx- n 1) dir d dev))))
+
+;; A process that is still there during and after the removal: exchanging a locked folder with a symlink reaches nothing
+;; outside, and making the root again fails the job.
+(def- lingering-cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((out (cat dir "/outside")) (in (cat dir "/in")) (parent (cat dir "/parent")) (stop (cat dir "/stop"))
+         (_ (progn (sh/mkdir-p out) (sh/mkdir-p in) (sh/mkdir-p parent) (write-file (cat out "/f") "keep") (sh/chmod 320 out)))
+         (_x (sh/exec-cmd (append (list "/bin/sh" "-c" "\"$@\" > /dev/null 2>&1 &" "_") (self-argv (list "--exchange" dir))) ""))
+         (d (fd-open in 512 0)) (_c (progn (clear-again 150 dir d (at (fd-fstat d) 0)) (fd-close d)))
+         (kept (and (fx= (mode out) 320) (equal (read-file (cat out "/f")) "keep")))
+         (_s (write-file stop ""))
+         (again (owned-at parent (cat dir "/end") (cat "for k in 1 2 3 4; do { i=0; while [ $i -lt 5000 ] && [ ! -e \"$OUTSIDE\" ]; do i=$((i+1)); "
+                                                       "mkdir -p \"$TMPDIR\"; done; } > /dev/null 2>&1 & done")))
+         (_e (write-file (cat dir "/end") "")))
+    (->> 0
+      (fx+ (check "a process that exchanges a locked folder with a symlink changes nothing outside" kept))
+      (fx+ (check "a temp root that a process of the job makes again fails the job" (root-refused-p again "made it again"))))))
+
+;; What mount-problem says about the open folder d of path p on device dev with a mountinfo that has a mount point at m.
+(def- mounted ((p str) (d i64) (dev any) (m str)) -> str !fs
+  (suites/mount-problem p d dev (cat "22 1 0:21 / /proc rw - proc proc rw\n36 35 98:0 /x " m " rw,noatime master:1 - ext4 /dev/root rw\n")))
+
+;; The checks before and during a removal, on an open folder: mount points by path and folders by device number.
+(def- device-cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((p (cat dir "/a b\\c")) (esc "/a\\040b\\134c") (_ (progn (sh/mkdir-p (cat p "/x/y")) (write-file (cat p "/x/f") "keep")))
+         (d (fd-open p 512 0)) (dev (at (fd-fstat d) 0))
+         (none (mounted p d dev (cat dir esc "x"))) (self (mounted p d dev (cat dir esc))) (below (mounted p d dev (cat dir esc "/x/y")))
+         (other (mounted p d (+ dev 1) "/m"))
+         (far (suites/clear-folder d (+ dev 1))) (kept (sh/exists-p (cat p "/x/f"))) (near (suites/clear-folder d dev))
+         (_c (fd-close d)))
+    (->> 0
+      (fx+ (check "a mount point beside the root is none of its own" (equal none "")))
+      (fx+ (check "a mount point at the root or below it is found, also with a space and a backslash in its path"
+             (and (s/contains self "mount point at ") (s/ends-with below "/x/y"))))
+      (fx+ (check "a folder on another device is found" (and (s/contains other "on another file system") (s/ends-with other "/x"))))
+      (fx+ (check "a removal leaves a folder on another device alone" (and (not far) kept)))
+      (fx+ (check "a removal clears a folder on its own device" (and near (null (sys-readdir p))))))))
+
+;; Run a job as root of new user and mount namespaces: how mounts the folder $TMPDIR/m d, and $OUTSIDE is on a tmpfs when other.
+;; True when the job fails and neither the files of the job nor those in the mount have changed.
+(def- mount-kept-p ((dir str) (name str) (other bool) (how str)) -> bool (!fs !fs-ro !exec)
+  (let* ((parent (cat dir "/" name)) (out (cat parent ".out")) (_ (progn (sh/mkdir-p parent) (sh/mkdir-p out)))
+         (r (sh/exec-env (list (cons "TMPDIR" parent) (cons "OUTSIDE" out))
+              (append (list "unshare" "-Urm" "/bin/sh" "-c"
+                            (cat (if other "mount -t tmpfs t \"$OUTSIDE\"; " "") "mkdir \"$OUTSIDE/e\"; echo keep > \"$OUTSIDE/e/f\"; chmod 500 \"$OUTSIDE/e\"; \"$@\"; rc=$?; "
+                                 "cat \"$OUTSIDE/e/f\"; stat -c %a \"$OUTSIDE/e\"; exit $rc") "_")
+                      (owned-argv (cat "echo \"${TMPDIR##*/}\"; mkdir \"$TMPDIR/m d\"; echo mine > \"$TMPDIR/mine\"; chmod 500 \"$TMPDIR\"; " how))) ""))
+         (ls (s/split-lines (s/trim (at r 1)))))
+    (and (root-refused-p r "mount point at ") (fx= (length ls) 3) (equal (cdr ls) (list "keep" "500"))
+         (equal (read-file (cat parent "/" (car ls) "/mine")) "mine\n") (fx= (mode (cat parent "/" (car ls))) 320))))
+
+;; A mount that a job leaves in its root fails the job before anything changes. No device number shows the first one.
+(def- mount-cases ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (not (fx= (at (sh/exec-cmd (list "unshare" "-Urm" "/bin/sh" "-c" "mount -t tmpfs t /mnt") "") 0) 0))
+    (progn (print "[SKIP] a mount in a temp root: unshare cannot make user and mount namespaces here") 0)
+    (->> 0
+      (fx+ (check "a bind mount from the same device fails the job and nothing changes"
+             (mount-kept-p dir "same" nil "mount --bind \"$OUTSIDE\" \"$TMPDIR/m d\"")))
+      (fx+ (check "a bind mount from another device fails the job and nothing changes"
+             (mount-kept-p dir "other" t "mount --bind \"$OUTSIDE\" \"$TMPDIR/m d\""))))))
+
+;; Number of lines in text that report a failure.
+(def- hits ((text str)) -> i64 (length (suites/reported-failures text)))
+
+(def- report-cases () -> i64 !io
+  (let ((esc (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 27))) (bel (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 7))))
+    (->> 0
+      (fx+ (check "[FAIL], FAIL, ERROR and LispError lines" (fx= (hits "  [FAIL] a\nFAIL: b\nERROR: c\nLispError: d\nX_FAILED\n") 5)))
+      (fx+ (check "ERROR and LispError alone on a line" (fx= (hits "ERROR\n LispError \n") 2)))
+      (fx+ (check "a longer word or other text after ERROR is no failure"
+             (fx= (hits (cat "ERROR_HANDLING is enabled\nLispErrorPolicy is enabled\nERRORS=0\nERROR HANDLING: all good\n" esc "[32mERROR_LOG: none" esc "[0m\n"
+                             "LispErrors: none\n")) 0)))
+      (fx+ (check "real reports between such lines"
+             (equal (suites/reported-failures (cat "ERROR_HANDLING is enabled\nERROR: boom\nLispErrorPolicy is enabled\nLispError: boom\nERRORS=0\nFAILED: x\n"
+                                                   "ERROR HANDLING: all good\n" esc "[31m[FAIL]" esc "[0m y\n" esc "[31mERROR" esc "[0m: z\n"))
+                    (list "ERROR: boom" "LispError: boom" "FAILED: x" "[FAIL] y" "ERROR: z"))))
+      (fx+ (check "a LispError alone" (fx= (hits "ok\nLispError: d\n") 1)))
+      (fx+ (check "a FAILED: line" (fx= (hits "FAILED: 3 of 9\n") 1)))
+      (fx+ (check "a colored [FAIL]" (fx= (hits (cat esc "[1;31m[FAIL]" esc "[0m a\n" esc "[31m[" esc "[0mFAIL] b\n")) 2)))
+      (fx+ (check "a color inside [FAIL]" (fx= (hits (cat "[FA" esc "[1mIL] a\n[F" esc "(B" esc "[mAIL] b\n")) 2)))
+      (fx+ (check "a title or a link before [FAIL]"
+             (fx= (hits (cat esc "]0;t" bel "[FAIL] a\n" esc "]8;;x" esc "\\[FAIL] b" esc "]8;;" esc "\\\n")) 2)))
+      (fx+ (check "a cut escape sequence" (fx= (hits (cat "FAIL" esc "[\nFAIL" esc "\nFAIL" esc "]\nFAIL" esc "]a" esc)) 4)))
+      (fx+ (check "a count of zero" (fx= (hits (cat "ERRORS: 0\nFAILED: 0\n  ERRORS: 0 of 12\n" esc "[32mERRORS: 0" esc "[0m\n")) 0)))
+      (fx+ (check "a count above zero" (fx= (hits "ERRORS: 3\nERRORS: 10\nERRORS: 0 passed, 2 failed\nFAILED: 0 of 9, 1 lost\nERRORS:\n") 5)))
+      (fx+ (check "a clean Valgrind summary" (fx= (hits "ERROR SUMMARY: 0 errors from 0 contexts\n==1== ERROR SUMMARY: 0 errors\n") 0)))
+      (fx+ (check "a Valgrind summary with errors" (fx= (hits "ERROR SUMMARY: 10 errors from 1 contexts\n") 1)))
+      (fx+ (check "a Valgrind summary with errors after a process number"
+             (fx= (hits "==42== ERROR SUMMARY: 3 errors from 1 contexts\n  ==7== ERROR SUMMARY: 10 errors from 2 contexts\n") 2)))
+      (fx+ (check "a word that is no process number stays part of the line"
+             (fx= (hits "==4x2== ERROR SUMMARY: 3 errors\n==x== [FAIL] a\n==== FAILED: 1\n") 0)))
+      (fx+ (check "a clean Valgrind summary after a process number" (fx= (hits "==42== ERROR SUMMARY: 0 errors from 0 contexts\n") 0)))
+      (fx+ (check "a suite that printed only skips ran nothing"
+             (and (suites/ran-nothing "[SKIP] a: cc not found\n") (suites/ran-nothing "[INFO] host\n  [SKIP] a: x\n\n[SKIP-SUITE] a: x\n"))))
+      (fx+ (check "a suite that reports any work ran something, with or without [PASS]"
+             (not (or (suites/ran-nothing "ok 3 checks\n[SKIP] a: x\n") (suites/ran-nothing "[SKIP-SUITE] child: x\nALL TESTS PASSED\n")
+                      (suites/ran-nothing "[PASS] a\n[SKIP] b: x\n") (suites/ran-nothing "ok\n") (suites/ran-nothing "")))))
+      (fx+ (check "words inside a line" (fx= (hits "[PASS] rejects FAIL\n0 FAILED, no ERROR here\n") 0))))))
+
+;; Every script of the rows, checked to exist, plus every label once.
+(def- bad-rows ((rows (list suites/SuiteRow)) (seen (map str bool))) -> (list str) !fs-ro
+  (cond
+    ((null rows) nil)
+    ((or (has seen (at (car rows) 0)) (not (sh/file-p (at (car rows) 1))))
+     (cons (at (car rows) 0) (bad-rows (cdr rows) seen)))
+    (t (bad-rows (cdr rows) (put seen (at (car rows) 0) t)))))
+
+(def- selected ((rows (list suites/SuiteRow))) -> (list str)
+  (if (null rows) nil (append (cons (at (car rows) 0) (at (car rows) 2)) (selected (cdr rows)))))
+
+(def- row-cases () -> i64 (!io !fs-ro)
+  (let* ((rows (append (suites/section-rows) (suites/suite-rows)))
+         (all (append rows (append (suites/program-rows) (suites/quiet-rows))))
+         (names (selected rows)) (kept (selected (suites/without-lean-gate rows))))
+    (->> 0
+      (fx+ (check "every row has its own label and a script that exists" (null (bad-rows all (map)))))
+      (fx+ (check "make check leaves out the Lean gate and nothing else"
+             (and (fx= (length names) (fx+ (length kept) 1)) (pairp (member "mqtt_checked" kept)) (pairp (member "parquet_checked" kept))
+                  (null (member "verify-lean-gate" kept))))))))
+
+;; Labels of rows whose job line is missing from text.
+(def- unlisted ((rows (list suites/SuiteRow)) (text str)) -> (list str)
+  (cond
+    ((null rows) nil)
+    ((s/contains text (cat "\n(" (format-sexp (at (car rows) 0)) " (wave ")) (unlisted (cdr rows) text))
+    (t (cons (at (car rows) 0) (unlisted (cdr rows) text)))))
+
+;; Number of lines that are not a job: a list of a quoted label, the wave and quoted words.
+(def- malformed ((ls (list str)) (n i64)) -> i64
+  (cond
+    ((null ls) n)
+    ((and (s/starts-with (car ls) "(\"") (s/contains (car ls) "\" (wave ") (s/ends-with (car ls) "\")")) (malformed (cdr ls) n))
+    (t (malformed (cdr ls) (fx+ n 1)))))
+
+;; Variables of the caller that would change a job of the plan. With these no qemu-aarch64 is found, see qemu-cases.
+(def- plain-env () -> (list (pair str any))
+  (list (cons "FULL_A64_COMPILER" nil) (cons "QEMU_AARCH64" nil) (cons "PATH" "/nonexistent") (cons "HOME" "/nonexistent")))
+
+;; Run the runner from source with more environment, so a stale build/alien-runner cannot pass.
+(def- runner ((root str) (env (list (pair str any))) (args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-env (append (plain-env) env)
+               (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/tools")
+                             (cat root "/tools/xa_run_tests.aln") "-j" "8") args) ""))
+
+;; Lines ls without comments.
+(def- uncommented ((ls (list str))) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((s/starts-with (car ls) ";;") (uncommented (cdr ls)))
+    (t (cons (car ls) (uncommented (cdr ls))))))
+
+;; Every line that list-jobs must print with -j 8, from tests/tooling/runner/jobs.sexp.
+(def- expected-jobs () -> (list str) !fs-ro
+  (uncommented (s/split-lines (read-file "tests/tooling/runner/jobs.sexp"))))
+
+;; Labels of list-jobs lines.
+(def- labels ((ls (list str))) -> (list str)
+  (if (null ls) nil (cons (caar (parse-lisp (car ls))) (labels (cdr ls)))))
+
+;; Variables and command of each list-jobs line, without its label and its wave.
+(def- commands ((ls (list str))) -> (list str)
+  (if (null ls) nil (cons (format-sexp (cddr (car (parse-lisp (car ls))))) (commands (cdr ls)))))
+
+(def- str-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (str-set (cdr xs) (put acc (car xs) t))))
+
+;; tag and x for each of xs that is not in known.
+(def- outside ((xs (list str)) (known (map str bool)) (tag str)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((has known (car xs)) (outside (cdr xs) known tag))
+    (t (cons (cat tag (car xs)) (outside (cdr xs) known tag)))))
+
+;; tag and x for each of xs that came before.
+(def- repeated ((xs (list str)) (seen (map str bool)) (tag str)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((has seen (car xs)) (cons (cat tag (car xs)) (repeated (cdr xs) seen tag)))
+    (t (repeated (cdr xs) (put seen (car xs) t) tag))))
+
+;; tag and x for each of xs that differs from the one at its place in sorted.
+(def- misplaced ((xs (list str)) (sorted (list str)) (tag str)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) (car sorted)) (misplaced (cdr xs) (cdr sorted) tag))
+    (t (cons (cat tag (car xs)) (misplaced (cdr xs) (cdr sorted) tag)))))
+
+;; What is wrong with the job list want: a line that comes twice or is not in byte order.
+(def- list-problems ((want (list str))) -> (list str)
+  (append (repeated want (map) "twice in runner/jobs.sexp: ") (misplaced want (s/sort-strings want) "not in byte order in runner/jobs.sexp: ")))
+
+;; What is wrong with the plan in list-jobs lines ls: a label that comes twice, a command that comes twice with the same
+;; variables, a line of want that is gone and a line that want does not have.
+(def- plan-problems ((ls (list str)) (want (list str))) -> (list str)
+  (append (repeated (labels ls) (map) "label twice: ")
+    (append (repeated (commands ls) (map) "command twice: ")
+      (append (outside want (str-set ls (map)) "missing: ") (outside ls (str-set want (map)) "not in runner/jobs.sexp: ")))))
+
+(def- print-all ((ls (list str))) -> bool !io
+  (if (null ls) t (progn (print (cat "  " (car ls))) (print-all (cdr ls)))))
+
+;; ls with the line of label old replaced by new.
+(def- swapped ((ls (list str)) (old str) (new str)) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((s/starts-with (car ls) (cat "(" (format-sexp old) " ")) (cons new (cdr ls)))
+    (t (cons (car ls) (swapped (cdr ls) old new)))))
+
+;; The line of label x, or "".
+(def- line-of ((ls (list str)) (x str)) -> str
+  (cond
+    ((null ls) "")
+    ((s/starts-with (car ls) (cat "(" (format-sexp x) " ")) (car ls))
+    (t (line-of (cdr ls) x))))
+
+;; True when the plan check sees that the AArch64 job of label x runs for x86-64, alone or with the targets of both exchanged.
+(def- target-seen-p ((ls (list str)) (want (list str)) (x str)) -> bool
+  (let* ((arm (cat x " (aarch64)")) (a (line-of ls x)) (b (line-of ls arm))
+         (b2 (s/replace-all b "\"TARGET=aarch64\"" "\"TARGET=x86-64\""))
+         (one (swapped ls arm b2)) (both (swapped one x (s/replace-all a "\"TARGET=x86-64\"" "\"TARGET=aarch64\""))))
+    (and (not (equal b b2)) (pairp (repeated (commands one) (map) "")) (pairp (member (cat "missing: " b) (plan-problems one want)))
+         (null (repeated (commands both) (map) "")) (pairp (member (cat "missing: " b) (plan-problems both want)))
+         (pairp (member (cat "missing: " a) (plan-problems both want))))))
+
+;; True when each of rows has exactly the wave wave in ls, and when the plan check sees a change of the text old there to new.
+(def- waves-pinned-p ((ls (list str)) (want (list str)) (rows (list suites/SuiteRow)) (wave str) (old str) (new str)) -> bool
+  (or (null rows)
+      (let* ((x (at (car rows) 0)) (a (line-of ls x)))
+        (and (s/starts-with a (cat "(" (format-sexp x) " " wave " ")) (s/contains wave old)
+             (pairp (member (cat "missing: " a) (plan-problems (swapped ls x (s/replace-all a wave (s/replace-all wave old new))) want)))
+             (waves-pinned-p ls want (cdr rows) wave old new)))))
+
+;; Suites that check real time run one at a time in the last wave. The plan check sees another wave, width, limit or result.
+(def- wave-cases ((ls (list str)) (many (list str)) (want (list str))) -> i64 !io
+  (let ((quiet (suites/quiet-rows)) (last "(wave 3 width 1 limit 1800)") (o1 (list (car (suites/program-rows)))))
+    (->> 0
+      (fx+ (check "a suite that checks real time runs alone, and a wider wave is seen" (waves-pinned-p ls want quiet last "width 1" "width 8")))
+      (fx+ (check "a suite that checks real time in an earlier wave is seen" (waves-pinned-p ls want quiet last "wave 3" "wave 1")))
+      (fx+ (check "another time limit is seen" (waves-pinned-p ls want quiet last "limit 1800" "limit 18000")))
+      (fx+ (check "another line that a program must print is seen"
+             (waves-pinned-p ls want o1 "(wave 1 width 8 limit 1800 want \"0\")" "want \"0\"" "want \"1\"")))
+      (fx+ (check "a suite that checks real time runs alone with -j 64, too"
+             (and (waves-pinned-p many ls quiet last "width 1" "width 64") (s/contains (line-of many "bench-timer") "(wave 1 width 64 ")))))))
+
+;; The plan is runner/jobs.sexp, line by line. The check itself must see a job that is replaced by a copy of another one or
+;; by a new job, one whose command or target changes under the old label, and one that is doubled or dropped.
+(def- plan-cases ((ls (list str))) -> i64 (!io !fs-ro !try)
+  (let* ((want (expected-jobs)) (bad (append (list-problems want) (plan-problems ls want)))
+         (old "wasm32-leaf-body") (gone (cat "missing: " (line-of ls old))) (copy (line-of ls "wasm32-copy-gc-room"))
+         (seen (lambda ((new str) (what str)) -> bool
+                 (let ((ps (plan-problems (swapped ls old new) want))) (and (pairp (member what ps)) (pairp (member gone ps)))))))
+    (progn
+      (print-all bad)
+      (->> 0
+        (fx+ (check (cat "the plan has each job of runner/jobs.sexp once and no other: " (str (length ls)) " of " (str (length want)))
+               (and (null bad) (pairp want) (fx= (length ls) (length want)))))
+        (fx+ (check "runner/jobs.sexp out of byte order or with a line twice is seen"
+               (and (pairp (list-problems (reverse want))) (pairp (list-problems (cons (cadr want) (cons (car want) (cddr want)))))
+                    (equal (list-problems (cons (car want) want)) (list (cat "twice in runner/jobs.sexp: " (car want)))))))
+        (fx+ (check "a job replaced by a second copy of another one is seen"
+               (and (not (equal copy "")) (seen copy "label twice: wasm32-copy-gc-room"))))
+        (fx+ (check "a job that keeps its label but runs the command of another one is seen"
+               (let ((new (s/replace-all copy "\"wasm32-copy-gc-room\"" (format-sexp old))))
+                 (and (seen new (cat "not in runner/jobs.sexp: " new)) (pairp (repeated (commands (swapped ls old new)) (map) ""))))))
+        (fx+ (check "a job that keeps its label but runs /bin/true is seen"
+               (let ((new "(\"wasm32-leaf-body\" (wave 1 width 8 limit 180) \"/bin/true\")")) (seen new (cat "not in runner/jobs.sexp: " new)))))
+        (fx+ (check "a job that runs for the other target is seen"
+               (and (target-seen-p ls want "actor-oom-isolation") (target-seen-p ls want "node-auth-negative"))))
+        (fx+ (check "an unknown job in place of another one is seen" (seen "(\"other\" (wave 1 width 8) \"x\")" "not in runner/jobs.sexp: (\"other\" (wave 1 width 8) \"x\")")))
+        (fx+ (check "a doubled job is seen" (pairp (plan-problems (cons copy ls) want))))
+        (fx+ (check "a dropped job is seen" (equal (plan-problems (cdr ls) want) (list (cat "missing: " (car ls))))))))))
+
+;; True when command cmd stops at --skip-verified-lean-gate instead of ignoring it.
+(def- gate-refused-p ((root str) (env (list (pair str any))) (cmd str)) -> bool (!fs-ro !exec)
+  (let ((r (runner root env (list "--skip-verified-lean-gate" cmd))))
+    (and (fx= (at r 0) 2) (equal (at r 1) "") (s/contains (at r 2) "--skip-verified-lean-gate is only supported by"))))
+
+;; list-jobs prints the plan of `test` and starts nothing. Neither the script cache nor the caller's environment changes it.
+(def- list-cases ((root str) (dir str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((env (list (cons "TMPDIR" dir)))
+         (a (runner root env (list "list-jobs")))
+         (gate (runner root env (list "--skip-verified-lean-gate" "list-jobs")))
+         (nc (cons (cons "NO_CACHE" "1") env))
+         (n1 (runner root nc (list "list-jobs"))) (n2 (runner root nc (list "list-jobs")))
+         (v (runner root (cons (cons "ALIEN_TEST_VERIFIED" "1") env) (list "list-jobs")))
+         (many (s/split-lines (s/trim (at (runner root env (list "-j" "64" "list-jobs")) 1))))
+         (out (at a 1)) (text (cat "\n" out)) (n (length (s/split-lines (s/trim out))))
+         (rows (append (suites/section-rows) (append (suites/suite-rows) (append (suites/program-rows) (suites/quiet-rows))))))
+    (->> (fx+ (plan-cases (s/split-lines (s/trim out))) (wave-cases (s/split-lines (s/trim out)) many (expected-jobs)))
+      (fx+ (check "list-jobs prints one job per line" (and (fx= (at a 0) 0) (fx= (malformed (s/split-lines (s/trim out)) 0) 0))))
+      (fx+ (check "list-jobs prints the same bytes with NO_CACHE=1, twice" (and (fx= (at n1 0) 0) (equal (at n1 1) out) (equal (at n2 1) out))))
+      (fx+ (check "ALIEN_TEST_VERIFIED=1 in the environment drops no job" (equal (at v 1) out)))
+      (fx+ (check "list-jobs prints no path of this machine" (not (or (s/contains out root) (s/contains out dir) (s/contains out ".build_cache")))))
+      (fx+ (check "list-jobs prints the same bytes for a checkout named with slashes at its end"
+             (and (equal (at (runner root (cons (cons "ALIEN_REPO_ROOT" (cat root "/")) env) (list "list-jobs")) 1) out)
+                  (equal (at (runner root (cons (cons "ALIEN_REPO_ROOT" (cat root "//")) env) (list "list-jobs")) 1) out))))
+      (fx+ (check "the plan names every suite row" (null (unlisted rows text))))
+      (fx+ (check "list-jobs gives the arguments of a job" (s/contains text "\"tests/run_pkg_test.aln\" \"parquet_checked\" \"arrow_ipc_checked\")\n")))
+      (fx+ (check "--skip-verified-lean-gate leaves out one job and names it"
+             (and (fx= (length (s/split-lines (s/trim (at gate 1)))) (fx- n 1)) (not (s/contains (at gate 1) "verify-lean-gate"))
+                  (s/contains (at gate 2) "[NOT RUN HERE] verify-lean-gate"))))
+      (fx+ (check "--skip-verified-lean-gate is refused by other commands, web and surface among them"
+             (and (gate-refused-p root env "verify") (gate-refused-p root env "web") (gate-refused-p root env "surface"))))
+      (fx+ (check "list-jobs leaves no temp file" (null (sys-readdir dir)))))))
+
+;; The jobs that list-jobs prints with more environment, compared with want: nil when they are the same.
+(def- env-problems ((root str) (env (list (pair str any))) (want (list str))) -> (list str) (!fs-ro !exec !try)
+  (plan-problems (s/split-lines (s/trim (at (runner root env (list "list-jobs")) 1))) want))
+
+;; With an emulator the job alienos-target must run live code: --require-live-a64 is the last argument, and nothing else in the
+;; plan changes. Without one the plan is runner/jobs.sexp. An empty QEMU_AARCH64 is none.
+(def- qemu-cases ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((want (expected-jobs)) (a (line-of want "alienos-target")) (b (cat (sub a 0 (fx- (len a) 1)) " \"--require-live-a64\")"))
+         (live (swapped want "alienos-target" b)) (one (cat dir "/one")) (two (cat dir "/two"))
+         (_ (progn (sh/mkdir-p one) (sh/mkdir-p two) (sh/write-atomic (cat one "/qemu-aarch64") "#!/bin/sh\n" 493)
+                   (sh/write-atomic (cat two "/qemu-aarch64-static") "#!/bin/sh\n" 493)))
+         (same (lambda ((env (list (pair str any))) (jobs (list str))) -> bool (null (env-problems root env jobs)))))
+    (->> 0
+      (fx+ (check "without qemu-aarch64 the plan is runner/jobs.sexp"
+             (and (s/contains a "alienos_target_test.aln\")") (same nil want) (same (list (cons "QEMU_AARCH64" "") (cons "PATH" dir)) want))))
+      (fx+ (check "with QEMU_AARCH64 only alienos-target changes: it requires the live run" (same (list (cons "QEMU_AARCH64" "/bin/true")) live)))
+      (fx+ (check "with qemu-aarch64 or qemu-aarch64-static on PATH only alienos-target changes: it requires the live run"
+             (and (same (list (cons "PATH" one)) live) (same (list (cons "PATH" two)) live))))
+      (fx+ (check "the plan check sees an emulator that changes nothing" (pairp (env-problems root nil live)))))))
+
+;; The rest of each line that starts with tag, in order.
+(def- after-tag ((ls (list str)) (tag str) (acc (list str))) -> (list str)
+  (cond
+    ((null ls) (reverse acc))
+    ((s/starts-with (car ls) tag) (after-tag (cdr ls) tag (cons (sub (car ls) (len tag) (len (car ls))) acc)))
+    (t (after-tag (cdr ls) tag acc))))
+
+;; Labels of rows that text does not report as failed for a missing output line.
+(def- unfailed ((rows (list suites/SuiteRow)) (text str)) -> (list str)
+  (cond
+    ((null rows) nil)
+    ((s/contains text (cat "\n[FAIL] " (at (car rows) 0) " (rc=1)")) (unfailed (cdr rows) text))
+    (t (cons (at (car rows) 0) (unfailed (cdr rows) text)))))
+
+;; Script lines for the stub of alien-run: a suite that checks real time notes any other suite that runs at the same time.
+(def- alone-stub ((rows (list suites/SuiteRow))) -> str
+  (if (null rows) "*) if [ -d \"$0.busy\" ]; then : > \"$0.overlap\"; fi;; esac\n"
+    (cat "*' " (at (car rows) 1) " '*) mkdir \"$0.busy\" || : > \"$0.overlap\"; sleep 0.3; rmdir \"$0.busy\"; : > \"$0.alone\";;\n" (alone-stub (cdr rows)))))
+
+;; Make a checkout in dir whose build/ holds only stubs that print a line and exit 0. The folders that the runner reads itself
+;; are copies, because it refuses symlinks there. Everything else links to root.
+(def- stub-checkout ((root str) (dir str)) -> bool !exec
+  (fx= (at (sh/exec-cmd
+             (list "/bin/sh" "-c"
+               (cat "set -eu; for p in \"$1\"/*; do case \"${p##*/}\" in build) ;; src|tools|lib|tests) cp -R \"$p\" \"$2/\";; "
+                    "ext) mkdir -p \"$2/ext/db_mobile\"; cp -R \"$p/db_mobile/core\" \"$2/ext/db_mobile/\";; "
+                    "*) ln -s \"$p\" \"$2/\";; esac; done; mkdir \"$2/build\"; : > \"$2/build/xa_compiler_all.aln\"; "
+                    "for p in \"$1\"/build/alien*; do [ -f \"$p\" ] && [ -x \"$p\" ] || continue; "
+                    "printf '#!/bin/sh\\necho stub\\n' > \"$2/build/${p##*/}\"; chmod 755 \"$2/build/${p##*/}\"; done")
+               "_" root dir) "") 0) 0))
+
+;; True when the preflight fails and names tool while build/tool is away from the checkout dir.
+(def- needs-tool-p ((root str) (dir str) (env (list (pair str any))) (tool str)) -> bool (!fs-ro !exec)
+  (let* ((p (cat dir "/build/" tool)) (away (sh/exec-cmd (list "mv" p (cat p ".away")) ""))
+         (r (runner root env (list "deps"))) (back (sh/exec-cmd (list "mv" (cat p ".away") p) "")))
+    (and (fx= (at away 0) 0) (fx= (at back 0) 0) (fx= (at r 0) 1)
+         (s/contains (at r 2) (cat "FATAL: required build artifacts missing: " tool " (")))))
+
+;; True when `--only name test` runs the job name alone and exits with rc.
+(def- only-p ((root str) (env (list (pair str any))) (name str) (rc i64)) -> bool (!fs-ro !exec)
+  (let ((r (runner root env (list "--only" name "test"))))
+    (and (fx= (at r 0) rc) (equal (after-tag (s/split-lines (at r 1)) ">>> " nil) (list name)))))
+
+;; Run the whole `test` command on stubs. It must run every job that list-jobs prints, in that order, and nothing else. The
+;; stubs print no program's result line, so every program row must fail although its stub exits 0.
+(def- run-cases ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env (list (cons "ALIEN_REPO_ROOT" dir) (cons "ALIEN_TEST_VERIFIED" "1") (cons "ALIEN_DEPS_DONE" "1")
+                    (cons "CC" "/nonexistent/cc") (cons "MAKE" "/nonexistent/make")))
+         (ok (and (stub-checkout root dir)
+                  (sh/write-atomic (cat dir "/build/alien-run") (cat "#!/bin/sh\nPATH=/usr/bin:/bin\necho stub\ncase \" $* \" in\n" (alone-stub (suites/quiet-rows))) 493)))
+         (planned (runner root env (list "list-jobs")))
+         (ran (runner root env (list "test")))
+         (want (labels (s/split-lines (s/trim (at planned 1)))))
+         (got (after-tag (s/split-lines (at ran 1)) ">>> " nil)))
+    (->> 0
+      (fx+ (check (cat "test runs exactly the jobs of list-jobs, in order: " (str (length got)) " of " (str (length want)))
+             (and ok (null (plan-problems (s/split-lines (s/trim (at planned 1))) (expected-jobs))) (equal got want))))
+      (fx+ (check "no other suite runs at the same time as one that checks real time"
+             (and (sh/exists-p (cat dir "/build/alien-run.alone")) (not (sh/exists-p (cat dir "/build/alien-run.overlap"))))))
+      (fx+ (check "the preflight accepts a full build/" (fx= (at (runner root env (list "deps")) 0) 0)))
+      (fx+ (check "the preflight requires alien-surface and alien-tv"
+             (and (needs-tool-p root dir env "alien-surface") (needs-tool-p root dir env "alien-tv"))))
+      (fx+ (check "--only finds a job of every wave by its name, and no other"
+             (and (only-p root env "wasm32-leaf-body" 0) (only-p root env "bench-timer" 0) (only-p root env "alien-test" 0)
+                  (only-p root env "multicore-parity" 0) (only-p root env "multicore" 1))))
+      (fx+ (check "a program without its result line fails with exit 0" (null (unfailed (suites/program-rows) (at ran 1))))))))
+
+;; Copy the Stage-0 program src to dir with pad after its expected output, and return the copy.
+(def- padded ((src str) (dir str) (pad str)) -> str (!fs !fs-ro !try)
+  (let ((base (cat dir "/stage0_padded" (str (len pad)))))
+    (progn (write-file (cat base ".aln") (read-file (cat src ".aln")))
+           (write-file (cat base ".expected") (cat (read-file (cat src ".expected")) pad))
+           (cat base ".aln"))))
+
+;; Write a program that fails, under a name that says so, with header as its first line, and return its path.
+(def- rejected ((dir str) (name str) (header str)) -> str !fs
+  (let ((p (cat dir "/stage0_reject_" name ".aln")))
+    (progn (write-file p (cat header "\n(def main () (car 5))\n")) p)))
+
+;; Write a program that ends with exactly the comment last, usually without a newline after it, and return its path.
+(def- unended ((dir str) (name str) (body str) (last str)) -> str !fs
+  (let ((p (cat dir "/stage0_" name ".aln")))
+    (progn (write-file p (cat "(def main () " body ")\n" last)) p)))
+
+;; True when text has the verdict tag for each of fs.
+(def- all-say ((fs (list str)) (tag str) (text str)) -> bool
+  (or (null fs) (and (s/contains text (cat tag " stage0: " (car fs))) (all-say (cdr fs) tag text))))
+
+;; Run make stage0-smoke with more environment and variables: its exit status and its output with the label of the Alien suite.
+(def- smoke ((env (list (pair str any))) (vars (list str))) -> (tuple i64 str) !exec
+  (let ((r (sh/exec-env (append (list (cons "MAKEFLAGS" "") (cons "MAKELEVEL" "") (cons "STAGE0_PROGRAMS" nil)) env)
+             (append (list "make" "-s" "stage0-smoke" "CC=cc") vars) "")))
+    (vec (at r 0) (s/replace-all (cat (at r 1) (at r 2)) "stage0-smoke: " "stage0: "))))
+
+;; The programs among the names in tests/stage0/. The self-test files of the VM are none.
+(def- programs ((names (list str))) -> (list str)
+  (cond
+    ((null names) nil)
+    ((and (s/starts-with (car names) "stage0_") (not (s/starts-with (car names) "stage0_selftest_")) (s/ends-with (car names) ".aln"))
+     (cons (cat "tests/stage0/" (car names)) (programs (cdr names))))
+    (t (programs (cdr names)))))
+
+;; make stage0-smoke fails when it has no program to run, however that comes about, and otherwise runs all of them.
+(def- smoke-cases ((dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((none "[FAIL] stage0: no programs matched\n") (all (programs (sys-readdir "tests/stage0")))
+         (env (smoke (list (cons "STAGE0_PROGRAMS" "")) nil)) (arg (smoke nil (list "STAGE0_PROGRAMS=")))
+         (blank (smoke nil (list "STAGE0_PROGRAMS=  "))) (miss (smoke nil (list (cat "STAGE0_PROGRAMS=$(wildcard " dir "/none_*.aln)"))))
+         (no-cc (smoke nil (list "STAGE0_PROGRAMS=" "CC=/nonexistent/cc"))) (full (smoke nil nil)))
+    (->> 0
+      (fx+ (check "make stage0-smoke fails with an empty STAGE0_PROGRAMS from the environment" (and (fx> (at env 0) 0) (s/contains (at env 1) none))))
+      (fx+ (check "make stage0-smoke fails with an empty or blank STAGE0_PROGRAMS from the command line"
+             (and (fx> (at arg 0) 0) (s/contains (at arg 1) none) (fx> (at blank 0) 0) (s/contains (at blank 1) none))))
+      (fx+ (check "make stage0-smoke fails when no file matches, and without a C compiler, too"
+             (and (fx> (at miss 0) 0) (s/contains (at miss 1) none) (fx> (at no-cc 0) 0) (s/contains (at no-cc 1) none))))
+      (fx+ (check (cat "make stage0-smoke runs all " (str (length all)) " programs")
+             (and (fx= (at full 0) 0) (fx>= (length all) 8) (all-say all "[PASS]" (at full 1))))))))
+
+;; Both Stage-0 runners compare bytes: one more space or newline in the expected output fails. A program that must fail does
+;; not pass with any error at all when its expected text is blank or missing. Its file name says that it must fail, not the
+;; folder, and an expectation counts also as the last line without a newline.
+(def- stage0-cases ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null (sh/which "cc"))
+    (progn (print "[SKIP] Stage-0 byte comparison: cc not found") 0)
+    (let* ((src "tests/stage0/stage0_t18_parse") (named (cat dir "/a_reject_b")) (_ (sh/mkdir-p named))
+           (good (list (padded src dir "") (rejected dir "text" ";; Expected error: car") (padded src named "")
+                       (unended dir "last" "7" ";; Expected output: 7") (unended dir "reject_last" "(car 5)" ";; Expected error: car")))
+           (bad (list (padded src dir " ") (padded src dir "\n\n") (rejected dir "empty" ";; Expected error: ")
+                      (rejected dir "blank" ";; Expected error:  ") (rejected dir "none" ";; no expectation")
+                      (rejected dir "other" ";; Expected error: some other text") (padded src named " ")
+                      (unended dir "last_bad" "7" ";; Expected output: 8") (unended dir "last_blank" "7" ";; Expected output: ")
+                      (unended dir "last_cr" "7" ";; Expected output: 7\r\n")
+                      (unended dir "reject_last_bad" "(car 5)" ";; Expected error: some other text")))
+           (fs (append good bad))
+           (a (sh/exec-env (list (cons "CC" "cc")) (append (list "build/alien-run" "--lib-dir" "lib" "tests/stage0/run_stage0_tests.aln") fs) "")))
+      (fx+ (check "the Stage-0 suite compares every byte and refuses a blank expectation"
+             (and (fx= (at a 0) 1) (all-say good "[PASS]" (at a 1)) (all-say bad "[FAIL]" (at a 1))))
+        (if (null (sh/which "make"))
+          (progn (print "[SKIP] make stage0-smoke: make not found") 0)
+          (let ((m (smoke nil (list (cat "STAGE0_PROGRAMS=" (string-join fs " "))))))
+            (fx+ (check "make stage0-smoke compares every byte and refuses a blank expectation"
+                   (and (fx> (at m 0) 0) (all-say good "[PASS]" (at m 1)) (all-say bad "[FAIL]" (at m 1))))
+              (smoke-cases dir))))))))
+
+;; Run f with the checkout and a private temp dir.
+(def- in-temp ((f any)) -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (sh/with-temp-dir "runner-suites" (lambda ((dir str)) (f (sh/cwd) dir))))
+
+;; Run every case.
+(def- run-all () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (let ((fails (->> (root-cases) (fx+ (in-temp (lambda (root dir) (escape-cases dir)))) (fx+ (in-temp (lambda (root dir) (moved-cases dir))))
+                 (fx+ (in-temp (lambda (root dir) (lingering-cases dir)))) (fx+ (in-temp (lambda (root dir) (device-cases dir))))
+                 (fx+ (in-temp (lambda (root dir) (mount-cases dir)))) (fx+ (report-cases)) (fx+ (row-cases))
+                 (fx+ (in-temp list-cases)) (fx+ (in-temp qemu-cases)) (fx+ (in-temp run-cases)) (fx+ (in-temp (lambda (root dir) (stage0-cases dir)))))))
+    (print (if (fx= fails 0) "[PASS] runner suites" (cat "[FAIL] runner suites: " (str fails) " failures")))
+    (if (fx= fails 0) 0 1)))
+
+;; With --owned TEXT this is the process that owned-at starts: it runs TEXT as an owned job and reports what that returned.
+;; With --exchange DIR it is the busy process of lingering-cases.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((null args) (run-all))
+      ((equal (car args) "--exchange") (exchange-loop (cadr args) (fx+ (sys-time-ns) 60000000000)))
+      (t (let ((r (owned (cadr args) "")))
+           (progn (print (s/rstrip-nl (at r 1))) (print-err (s/rstrip-nl (at r 2))) (at r 0)))))))

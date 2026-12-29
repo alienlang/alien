@@ -3,6 +3,7 @@
 ;;; Enforces strict pay-for-what-you-use --wasm-strip size ratchets (<= 88 KiB raw / <= 40 KiB deterministic gzip -9 -n),
 ;;; checks AArch64 .o artifact size & C header syntax, and verifies all 6 C-ABI exports, HLL sweeps, and alien_last_error!
 
+(import sh :as sh)
 (import dw_test_helpers :only (rtrim find-tool file-size-bytes gzip9n-size-bytes run-wasm-runtime))
 
 (def- check-c-header ((hdr-path str)) -> i64 (!exec !io)
@@ -98,9 +99,8 @@
   (run-wasm-runtime label bin js-path wasm-path "DW_LITE_WASM32_OK"))
 
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alndw_w9d_lite_XXXXXX") ""))
-         (tdir (rtrim (at mk 1))))
-    (if (or (not (fx= (at mk 0) 0)) (fx= (len tdir) 0))
+  (let* ((tdir (or (sh/mktemp-dir "alndw_w9d_lite") "")))
+    (if (fx= (len tdir) 0)
       (progn (print "[FAIL] mktemp -d failed") 1)
       (let* ((wasm-path (cat tdir "/alndw_lite.wasm"))
              (a64-obj (cat tdir "/libalndw_lite.o"))

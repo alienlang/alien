@@ -24,7 +24,7 @@
 (type StrList (list str))
 (type ExecRes (tuple i64 str str))
 
-;; Test environment: repo root, private scratch dir, compiled ELF path, and alien-run command prefix.
+;; Test environment: repo root, private scratch dir, compiled ELF path, and alien-run command prefix with its own cache.
 (struct Env (repo str) (dir str) (elf str) (runner StrList))
 
 ;; Fail with a labelled error unless ok holds.
@@ -1083,7 +1083,11 @@
   (let* ((elf (sh/path-join dir "oracle ' check"))
          (core-bin (sh/path-join dir "core_pure.bin"))
          (checks-bin (sh/path-join dir "checks_pure.bin"))
-         (runner (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib")
+         ;; A private script cache, warm after the first run. Without one, as with NO_CACHE=1, alien-run compiles on each
+         ;; run, and under a small RLIMIT_FSIZE the compiler dies of SIGXFSZ (153) before the script can start.
+         (runner (list "env" "-u" "NO_CACHE" "-u" "ALIEN_SCRIPT_NO_CACHE"
+                       (sh/path-join repo "build/alien-run") "--cache-dir" (sh/path-join dir "script_cache")
+                       "--lib-dir" (sh/path-join repo "lib")
                        "--lib-dir" (sh/path-join repo "bench/u64")
                        (sh/path-join repo "bench/u64/oracle_check.aln")))
          (e (make-env repo dir elf runner)))

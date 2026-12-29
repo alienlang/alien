@@ -308,7 +308,7 @@
       (progn
         (print (cat "[SKIP] bench wait4 timer: needs Linux on x86-64 or AArch64, cc, build/alien and "
                     "build/alien-ir-verify (host: " (s/trim (at host 1)) ")"))
-        (print "BENCH_TIMER_DONE")
+        (print "[SKIP-SUITE] bench wait4 timer: nothing ran, BENCH_TIMER_DONE")
         0)
       (let ((fails (sh/with-temp-dir "alien-bench-timer"
                      (lambda (dir) (suite root cc (or (sh/which "dd") "") dir)))))

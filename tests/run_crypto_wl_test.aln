@@ -332,7 +332,7 @@
 (def- test-ccm-star-over-open-x64 ((k str) (n11 str) (ok bool)) -> bool (!io !fs-ro !exec)
   (if (not (and (exe-file-p "/usr/bin/mktemp") (exe-file-p "/usr/bin/truncate") (exe-file-p "/usr/bin/rm")))
     (progn (print "[SKIP] CCM* >256 MiB open boundary: mktemp/truncate/rm not found") ok)
-    (let* ((rmk (sys-exec (list "/usr/bin/mktemp" "/tmp/alien-ccm-over.XXXXXX") ""))
+    (let* ((rmk (sys-exec (list "/bin/sh" "-c" "exec /usr/bin/mktemp \"${TMPDIR:-/tmp}/alien-ccm-over.XXXXXX\"") ""))
            (raw (cadr rmk))
            (path (if (and (fx> (len raw) 0) (fx= (byte raw (fx- (len raw) 1)) 10))
                    (sub raw 0 (fx- (len raw) 1)) raw)))

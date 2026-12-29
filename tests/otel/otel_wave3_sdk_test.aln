@@ -13,6 +13,7 @@
 ;;;   6. AF_UNIX SOCK_STREAM: unix_relay.aln E2E (bounded timeout + safe unlink refusal on regular file) & raw u32-le.
 ;;;   7. Pillar adapters (adapt_web/adapt_db/adapt_dw) + otel facade + --no-otel explicit header preservation.
 
+(import sh :as sh)
 (import otel_test_kit :only (run-cmd has-sub-p check-st record-skip exact-ws-p which-path-ws compile-bin compile-run-zero))
 
 ;; ---------------------------------------------------------------------------
@@ -1593,8 +1594,7 @@
 
 ;; Main entrypoint executing all 8 Wave 3 E2E test groups in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((dir (cat "/tmp/alien-otel-w3-" (str (sys-time-ns))))
-         (_mk (sys-mkdir dir))
+  (let* ((dir (or (sh/mktemp-dir "alien-otel-w3") (error "cannot create a temp dir")))
          (s0 (cons 0 0))
          (s1 (test-env-and-headers dir s0))
          (s2 (test-sync-sdk dir s1))
