@@ -966,7 +966,10 @@
     (let* ((n (len m)) (depth (fxand dc 4095)) (md (segctx-md sc)) (fresh (fx>= kl 1099511627776)) (hl (if fresh (fx- kl 1099511627776) kl)))
       (if (fx= n 0) (values acc (fxshr dc 12) s1 kl ks)
         (bind ((a1 (list SelItem)) (kb i64) (ks1 (list str))) (if (fx= md 3) (values acc (fx* 2 (text/map-key-bytes m)) ks) (emit-obj m hl ks path depth acc md))
-          (let ((s2 (fx+ s1 (text/text-cost (fxshr kb 1)))) (kl1 (cond ((eq ks1 ks) hl) ((or (fx= kl -2) (and fresh (fx= hl n))) -2) (t (fx+ n 1099511627776)))))
+          (let* ((nb (fxshr kb 1)) (s2 (fx+ s1 (text/text-cost nb)))
+                 ;; Like names-of, bound the bytes that can be hashed at the next row's expense.
+                 (kl1 (cond ((eq ks1 ks) hl) ((or (fx= kl -2) (and fresh (fx= hl n))) -2)
+                            ((fx> nb (fxshl (fx+ n 16) 6)) -1) (t (fx+ n 1099511627776)))))
             (if (fx> s2 (segctx-lim sc)) (values acc -1 s2 kl1 ks1)
               (bind ((c1 i64) (s3 i64)) (count-emits n depth (fxshr dc 12) s2 sc) (values a1 c1 s3 kl1 ks1))))))))
   ;; Applies the selector sel, to which sc is bound if it is a filter, to v (dc packs depth(0..11)|cnt), one dispatch step first. Returns (values acc cnt steps).

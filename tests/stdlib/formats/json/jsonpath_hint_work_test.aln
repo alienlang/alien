@@ -1,0 +1,60 @@
+#!/usr/bin/env alien-run
+;;; A test-only overlay stops on the first sibling-name replay. This detects extra hash work
+;;; (or loss of the short-name fast path) without a timing threshold or production hooks.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Instruments only the hint arm, not the lookup of an object's own names after a miss.
+(def- instrument ((src str)) -> str
+  (let* ((site "(if (fx= kl (len m)) (emit-keys m ks path depth acc md 0) (values acc -1))")
+         (p (string-find src site 0)) (end (fx+ p (len site))))
+    (if (or (fx< p 0) (fx>= (string-find src site end) 0))
+      (error "jsonpath hint work test: expected exactly one sibling replay site")
+      (s/replace-all src site "(if (fx= kl (len m)) (error \"sibling hint replay\") (values acc -1))"))))
+
+;; Exercises the real wildcard dispatch through the public query API in the instrumented module.
+(def- probe-code () -> str
+  (cat
+    "(import jtools.jsonpath :as jp)\n(import result :as r)\n"
+    "(def- key ((n i64) (b i64) (out !strbuf)) -> str\n"
+    "  (if (fx= n 0) (strbuf-to-str out) (key (fx- n 1) b (strbuf-push-byte! out b))))\n"
+    "(def- row ((n i64) (m i64)) -> jp/JVal\n"
+    "  (let ((a (key n 97 (strbuf-new n))))\n"
+    "    (jp/JObj (if (fx= m 0) (map a (jp/JInt 1))\n"
+    "      (map a (jp/JInt 1) (key m 98 (strbuf-new m)) (jp/JInt 2))))))\n"
+    "(def- check ((label str) (rows (vec jp/JVal)) (expect bool)) -> bool !try\n"
+    "  (let ((x (xa-try (lambda () (jp/jpath-query \"$[*].*\" (jp/JArr rows))))))\n"
+    "    (if (if expect (and (not (eq (at x 0) 'ok)) (equal (at x 1) \"sibling hint replay\"))\n"
+    "                    (and (eq (at x 0) 'ok) (r/ok-p (at x 1))))\n"
+    "      t (error (cat \"unexpected sibling work: \" label \" \" (str x))))))\n"
+    "(def main () -> str !try\n"
+    "  (let* ((small (row 1088 0)) (large (row 1089 0)) (short (row 2 0)) (empty (jp/JObj (map))))\n"
+    "    (if (and (check \"first rows over limit\" (vec large short) nil)\n"
+    "             (check \"singleton exact limit\" (vec small small) t)\n"
+    "             (check \"total at limit\" (vec (row 577 575) (row 577 575)) t)\n"
+    "             (check \"total over limit\" (vec (row 577 576) (row 577 576)) nil)\n"
+    "             (check \"short hint after long row\" (vec large short short) t)\n"
+    "             (check \"short hint across empty object\" (vec short empty short) t)\n"
+    "             (check \"large row after empty object\" (vec large empty short) nil))\n"
+    "      \"JPATH_HINT_WORK_OK\" (error \"unreachable\"))))\n"))
+
+;; Builds and runs a real copy in an isolated overlay; never changes the library on disk.
+(def- probe ((alien str) (dir str)) -> bool (!fs !exec)
+  (let* ((overlay (sh/path-join dir "overlay")) (jtools (sh/path-join overlay "jtools"))
+         (client (sh/path-join dir "probe.aln")) (bin (sh/path-join dir "probe"))
+         (_mkdir (sh/mkdir-p jtools))
+         (_lib (write-file (sh/path-join jtools "jsonpath.aln") (instrument (read-file "lib/jtools/jsonpath.aln"))))
+         (_client (write-file client (probe-code)))
+         (built (sh/exec-in-dir "." nil (list alien "-O2" "--lib-dir" overlay "--lib-dir" "lib" "--file" client "--bin" bin) "")))
+    (if (not (fx= (at built 0) 0)) (error (cat "jsonpath hint work build failed: " (at built 2)))
+      (let ((run (sh/exec-in-dir "." nil (list bin "--call" "main") "")))
+        (if (and (fx= (at run 0) 0) (equal (at run 1) "\"JPATH_HINT_WORK_OK\"\n") (equal (at run 2) "")) t
+          (error (cat "jsonpath hint work probe failed: " (at run 1) (at run 2))))))))
+
+;; Accepts the compiler path from the package runner.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cli-args)) (alien (if (null args) "build/alien" (car args))))
+    (if (sh/with-temp-dir "jsonpath-hint-" (lambda (dir) (probe alien dir)))
+      (progn (print "JPATH_HINT_WORK_OK") 0)
+      1)))

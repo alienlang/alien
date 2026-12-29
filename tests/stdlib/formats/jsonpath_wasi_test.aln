@@ -472,6 +472,15 @@
     (and (equal (capped "$[*].*" d 4 100000 256) (cat "[[1],[1]]$[0]['" k "']")) (equal (capped "$[*].*" d 3 100000 256) "s")
          (equal (capped "$[*].*" d64 5 100000 256) (cat "[[1],[1]]$[0]['" k "a']")) (equal (capped "$[*].*" d64 4 100000 256) "s"))))
 
+;; Oversized sibling names still contribute their full step cost and normalized paths.
+(def- test-long-sibling-names () -> bool
+  (let* ((k (cat (rep "é" 544) "x"))
+         (d (jp/JArr (vec (jp/JObj (map k (jp/JInt 1))) (jp/JObj (map "b" (jp/JInt 2))) (jp/JObj (map k (jp/JInt 3))))))
+         (want (cat "[[1,2,3],[1,2,3]]$[0]['" k "']$[1]['b']$[2]['" k "']")))
+    (and (equal (capped "$[*].*" d 44 100 2) want)
+         (equal (capped "$[*].*" d 43 100 2) "s")
+         (equal (capped "$[*].*" d 44 100 1) "d"))))
+
 ;; A descent in a filter past the call-stack bound keeps the depth of its nodes: of 40 nested arrays around 1 the innermost is at depth 39
 ;; and the 1 at depth 40, so [0] under the element of the root selects 39 nodes with a depth cap of 40 and fails with one of 39 or 32.
 (def- test-filtered-descent-depth () -> bool
@@ -516,6 +525,7 @@
     ((not (test-pointer-and-diff-loops)) "FAIL: pointer walk, diff loop and merge diff at depth")
     ((not (test-long-queries)) "FAIL: long selector lists and segment chains")
     ((not (test-name-cost)) "FAIL: cost of member names at the step limit")
+    ((not (test-long-sibling-names)) "FAIL: oversized sibling name metering or normalized paths")
     ((not (test-filtered-descent-depth)) "FAIL: depth of a descent in a nested filter")
     ((not (test-diff-array-tails)) "FAIL: deep diff array tail paths, values or order")
     ((not (test-diff-array-room)) "FAIL: deep diff array tail pointer budget")
