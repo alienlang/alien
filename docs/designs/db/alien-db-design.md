@@ -415,7 +415,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
 3. Write `MANIFEST.tmp` (`db_uuid, epoch=1, ckpt_lsn=0, ckpt_tx_id=0`), sync (Tier 2), atomically `sys-rename("MANIFEST.tmp", "MANIFEST")`, sync directory (Tier 2).
 
 **Crash-Safe Checkpoint Handover (`epoch E -> E+1`, Writer Paused at Committed LSN `C`)**:
-1. Write full immutable snapshot at LSN `C` to `ckpt.<E+1>.adbc` (carrying `db_uuid, epoch=E+1, ckpt_lsn=C, ckpt_tx_id=T`, CRC32C footer).
+1. Write full immutable snapshot at LSN `C` to `ckpt.<E+1>.adbc` (carrying `db_uuid, epoch=E+1, ckpt_lsn=C, ckpt_tx_id=T`, CRC32C footer), piece by piece (each time 4 MiB or more are waiting) with a running CRC32C, so that its size is not bounded by the 64 MiB string cap. Recovery checks the CRC32C of a larger file in one pass before it decodes the file in a second one.
 2. Create successor WAL `wal.<E+1>.adbw` containing its valid 36-byte header (`db_uuid, epoch=E+1`, header CRC32C).
 3. In Tier 2: `fdatasync(ckpt.<E+1>.adbc)`, `fdatasync(wal.<E+1>.adbw)`, and `fsync(dir)`.
 4. Write `MANIFEST.tmp` pointing to `(db_uuid, epoch=E+1, ckpt_lsn=C, ckpt_tx_id=T)`, `fdatasync` (Tier 2), atomically `sys-rename("MANIFEST.tmp", "MANIFEST")`, `fsync(dir)` (Tier 2).
@@ -425,7 +425,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
 
 **Post-Torn-Tail Recovery Rollover Rule (CRITICAL for Tier 1)**:
 - Whenever recovery recovers cleanly at `last_valid_offset < file_size` (discarding an uncommitted torn EOF tail), the engine **MUST NOT append new frames after those torn bytes**. Before opening the writer:
-  - In **Tier 2**, call `fd-ftruncate` on `wal.<E>.adbw` at `last_valid_offset` + `fd-fdatasync` (both builtins landed in M1; see §4.3).
+  - In **Tier 2**, call `fd-ftruncate` on `wal.<E>.adbw` at `last_valid_offset` + `fd-fdatasync` (both builtins landed in M1; see §4.3). The code does not do this yet, it rolls over in Tier 2 too: a file that is only cut keeps what an earlier failed sync left in memory alone, so checkpoint, WAL and `MANIFEST` would have to be written again first.
   - In **Tier 1** (which avoids truncating an active buffered WAL in place and supports platforms where `fd-ftruncate` is unavailable), **immediately execute a checkpoint + epoch rollover `E -> E+1`** (using only create + atomic `MANIFEST` rename) so the writer starts on a clean `wal.<E+1>.adbw`!
 - A missing or 0-byte `MANIFEST`, `ckpt.<E>.adbc`, or `wal.<E>.adbw` is **always a hard error** (never silently treated as an empty database).
 

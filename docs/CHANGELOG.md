@@ -74,10 +74,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   can call without losing its proof that it owns a vector. That search stopped at 256 helpers per program, so new
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
-- The AlienDB guide says that `db.storage` can't take a checkpoint of more than 64 MiB, which can be 15 MiB of text in
-  small rows, and that such a database doesn't open again after a crash in the middle of a WAL write. It shows how to
-  read the complete transactions from it. The database design points to the known problems of change streams and
-  rejoins.
+- The database design points to the known problems of change streams and rejoins.
 - The AlienDB guide has more known problems. A promotion and rejoining a replica that isn't outdated can lose
   acknowledged writes in the `ALNR` cluster. TCP Raft can lose one after a failed disk write, and it takes no more
   writes once the next one would pass 256 MiB of row WAL. An archive of `db.pitr` can mix two histories when the old
@@ -94,6 +91,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   when a mask precedes a shift that reaches or crosses bit 64. AArch64 functions with a leading `align32` may
   take their own entry address without being mistaken for catch handlers. The verifier also recognizes the exact
   arities of four ACR descriptor I/O wrappers; the builtin-table regression audit has no drift.
+- **`db.storage` checkpoints can be larger than 64 MiB:** a checkpoint was built as one string, which holds at most 64
+  MiB. All tables together count. A row with a number and a text takes 32 bytes more than the text, so 1.6 million rows
+  with 10 bytes of text were too many.
+  Above that, every checkpoint failed, the WAL could never be shortened, and after a crash that left a torn WAL tail the
+  database did not open. Checkpoints are now written and read in pieces, in the same format. A database that did not open for
+  this reason opens with this version. The heap of 8 GiB is the limit now, and the guide says how to stay below it
+  ([details](db.md#on-disk-format--offline-salvage)). `WalDb`, `db.pitr` backups and AlienMVC still have the old limit.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
   after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost, a stale read in a transaction or a
   failed disk write. Clusters with one replica for each shard are affected by the move and the stale reads. A Raft

@@ -1,0 +1,462 @@
+;;; tests/db/storage/ckpt_pieces_test.aln -- Checkpoints of db.storage that are written and read in pieces; torn tails
+;;; Run with: build/alien -O2 --lib-dir lib --file tests/db/storage/ckpt_pieces_test.aln --run main
+;;; A checkpoint used to be one string, which holds at most 64 MiB. A database with more rows could take none, so its
+;;; WAL could never be shortened, and after a torn WAL tail it did not open again.
+;;; 1. The pieces give the bytes of wal/ckpt-encode, in Tier 1 and Tier 2, for one piece and for several.
+;;; 2. 70 MB of rows: opens after a torn tail in a new epoch, checkpoints, opens again.
+;;;    The same limit with 1,600,000 rows of 10 bytes, 42 bytes each in the file.
+;;;    A transaction that is cut goes back to before its BEGIN, and files of an epoch that MANIFEST does not name do
+;;;    not count.
+;;; 3. A large checkpoint with a damaged byte, a byte less, or a wrong count, length or LSN under a valid checksum is
+;;;    refused.
+;;; 4. Under strace, every write, sync and rename of a checkpoint fails once and is the moment of a kill once: no
+;;;    acknowledged row is lost, a failed checkpoint leaves no file behind, and the handle takes further commits.
+;;;    After an open that fails, the same process can open the database again.
+;;; 5. Under strace, a large checkpoint opens without positional reads. When the sync of the directory after a
+;;;    checkpoint failed, a commit after the next open with a torn tail survives a power failure.
+;;; 6. A large checkpoint with rows of the largest size, an empty table, table descriptions of 2 KB and 5 MB and rows of
+;;;    19 bytes opens with every row, wherever a border of a piece falls. Forged headers, counts and orders are refused.
+;;; 7. Files of the next epoch and a MANIFEST.tmp that a crash left behind, all longer, do not get into a checkpoint.
+;;; Not covered: a table over 33,554,432 rows, which is loaded in a second step. It is possible with very small rows (one
+;;; null each), but takes minutes and 16.5 GB of memory. The code of the second step was tested with steps of 5 rows.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.btree :as bt)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import sh :as sh)
+
+;; Prints a labelled failure and returns ok-p.
+(def- chk ((label str) (ok-p bool)) -> bool !io
+  (if ok-p t (progn (print (cat "[FAIL] ckpt_pieces_test: " label)) nil)))
+
+;; The value of r, or a raise with its error text.
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Table 1 holds large values, table 2 every kind of value and an ordered index.
+(def- blobs () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "blobs" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'bytes nil "")) nil 'full))
+(def- kinds () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "kinds" 3 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "name" 'text nil "") (dbt/make-coldef "x" 'f64 t "")
+          (dbt/make-coldef "ok" 'bool t ""))
+    (list (dbt/make-indexdef "by_name" "name" t)) 'full))
+
+;; s repeated and cut to n bytes.
+(def- fill ((s str) (n i64)) -> str (if (fx>= (len s) n) (sub s 0 n) (fill (cat s s) n)))
+
+;; Row pk of table 1 with n bytes, different in every row, and row pk of table 2.
+(def- blob-row ((pk i64) (n i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbBytes (fill (cat (str pk) "/" (bytes-byte 0) (bytes-byte 255)) n)))))
+(def- kind-row ((pk i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText (cat "n" (str (fxmod pk 7)) (if (fx= pk 3) "\xc3\xa9" "")))
+                          (if (fx= (fxmod pk 3) 0) (dbt/DbNull) (dbt/DbReal (f64+ (f64 pk) 0.25)))
+                          (dbt/DbBool (fx= (fxmod pk 2) 0)))))
+
+;; One transaction that puts the rows of ps (table . row), after creating both tables when new-p; its outcome.
+(def- commit ((d stor/DiskDb) (new-p bool) (ps (list (pair i64 dbt/DbRow)))) -> (stor/DiskTxnOut bool) (!fs !try)
+  (stor/disk-db-exec-txn-checked d
+    (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+      (put-all (if new-p (must (st/db-txn-create-table (must (st/db-txn-create-table x (blobs))) (kinds))) x) ps))))
+(def- put-all ((x st/DbTxn) (ps (list (pair i64 dbt/DbRow)))) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (if (null ps) (res/Ok (cons x t))
+    (match (st/db-txn-put x (car (car ps)) (cdr (car ps))) ((res/Ok y) (put-all y (cdr ps)))
+           ((res/Err e) (res/Err e)))))
+(def- handle ((o (stor/DiskTxnOut bool))) -> stor/DiskDb (match o ((stor/DiskTxnOk d _) d) ((stor/DiskTxnErr d _) d)))
+(def- acked ((o (stor/DiskTxnOut bool))) -> bool (match o ((stor/DiskTxnOk _ _) t) (_ nil)))
+
+;; Rows 1..n of table 2 in front of acc.
+(def- kind-rows ((n i64) (acc (list (pair i64 dbt/DbRow)))) -> (list (pair i64 dbt/DbRow))
+  (if (fx<= n 0) acc (kind-rows (fx- n 1) (cons (cons 2 (kind-row n)) acc))))
+
+;; Put rows i..n of table 1, size bytes each, one commit per row.
+(def- put-blobs ((d stor/DiskDb) (i i64) (n i64) (size i64)) -> stor/DiskDb (!fs !try)
+  (if (fx> i n) d
+    (let ((o (commit d nil (list (cons 1 (blob-row i size))))))
+      (if (acked o) (put-blobs (handle o) (fx+ i 1) n size) (error "put-blobs: commit refused")))))
+
+;; A new database in dir: 40 rows in table 2, then n rows of size bytes in table 1.
+(def- make ((dir str) (mode stor/DurabilityMode) (n i64) (size i64)) -> stor/DiskDb (!fs !fs-ro !try)
+  (put-blobs
+    (handle (commit (must (stor/disk-db-create dir "0123456789abcdef" mode 0 0)) t (kind-rows 40 nil))) 1 n size))
+
+;; True when d holds exactly the 40 rows of table 2, the rows 1..n of size bytes and finds rows through the index.
+(def- whole ((d stor/DiskDb) (n i64) (size i64)) -> bool
+  (let ((s (stor/diskdb-snap d)))
+    (and (fx= (st/db-snap-count s 1) n) (same-blobs (st/db-snap-all-rows s 1) 1 size)
+         (equal (st/db-snap-all-rows s 2) (rows-of (kind-rows 40 nil) nil))
+         (fx= (len (st/db-index-eq s 2 "by_name" (dbt/DbText "n5"))) 6))))
+(def- rows-of ((ps (list (pair i64 dbt/DbRow))) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null ps) (reverse acc) (rows-of (cdr ps) (cons (cdr (car ps)) acc))))
+(def- same-blobs ((rs (list dbt/DbRow)) (i i64) (size i64)) -> bool
+  (or (null rs) (and (equal (car rs) (blob-row i size)) (same-blobs (cdr rs) (fx+ i 1) size))))
+
+(def- size-of ((path str)) -> i64 !fs-ro (let ((s (sys-stat path))) (if (null s) -1 (nth 0 s))))
+(def- epoch-of ((d stor/DiskDb)) -> str (str (stor/diskdb-epoch d)))
+
+;; 1. The checkpoint file of a database with n rows of size bytes is what wal/ckpt-encode gives in one string, also over
+;; the longer rest of a checkpoint that was killed.
+(def- same-bytes ((dir str) (mode stor/DurabilityMode) (n i64) (size i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d0 (make dir mode n size))
+         (_j (bytes-write-file (fill "junk" (fx+ 9999 (fx* n size))) (cat dir "/ckpt.2.adbc") 420))
+         (d (must (stor/disk-db-checkpoint d0))) (want (must (wal/ckpt-encode (stor/diskdb-snap d) 2)))
+         (got (read-file (cat dir "/ckpt.2.adbc"))) (_ (stor/disk-db-close d)))
+    (chk (cat "same bytes as one string: " (str n) " rows, " (str (len got)) " bytes")
+         (and (fx= (stor/diskdb-epoch d) 2) (equal got want)))))
+
+;; Bytes of a large value: a row of table 1 then ends 3 bytes before a read window of 4 MiB does, so the length of the
+;; next row, or the header of the next table, lies across that edge.
+(def- BIG () -> i64 4194269)
+
+;; 2. Seventeen rows of 4 MB, then a torn tail, which leads to epoch 2.
+(def- past-the-cap ((dir str) (mode stor/DurabilityMode)) -> bool (!io !fs !fs-ro !try)
+  (let* ((_c (stor/disk-db-close (make dir mode 17 (BIG)))) (log (cat dir "/wal.1.adbw"))
+         (_t (append-file log "TORN")) (d1 (must (stor/disk-db-open-mode dir 0 0 mode))) (w1 (whole d1 17 (BIG)))
+         (cut (fx= (size-of log) -1))
+         (o (commit d1 nil (list (cons 1 (blob-row 18 (BIG)))))) (_1 (stor/disk-db-close (handle o)))
+         (d2 (must (stor/disk-db-open-mode dir 0 0 mode))) (w2 (whole d2 18 (BIG)))
+         (d3 (must (stor/disk-db-checkpoint d2)))
+         (_3 (stor/disk-db-close d3)) (ck (size-of (cat dir "/ckpt." (epoch-of d3) ".adbc")))
+         (d4 (must (stor/disk-db-open-mode dir 0 0 mode))) (w4 (whole d4 18 (BIG))) (_4 (stor/disk-db-close d4)))
+    (and
+      (chk (cat "past the cap: opens after a torn tail, epoch " (epoch-of d1))
+           (and w1 (fx= (stor/diskdb-epoch d1) 2)))
+         (chk "past the cap: the tail is gone" cut)
+         (chk "past the cap: a commit after it survives" (and (acked o) w2))
+         (chk (cat "past the cap: checkpoint of " (str ck) " bytes")
+              (and (fx> ck 67108864) (fx= (stor/diskdb-epoch d3) 3)))
+         (chk "past the cap: opens from it with every row" (and w4 (fx= (stor/diskdb-epoch d4) 3))))))
+
+;; Many small rows: 1,600,000 of 10 bytes, a checkpoint of 67,200,127 bytes, after a torn tail in Tier 2.
+(def- small-row ((pk i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbBytes (cat (bytes-u32 pk) "\n rows")))))
+(def- put-small ((x st/DbTxn) (i i64) (n i64)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (if (fx> i n) (res/Ok (cons x t))
+    (match (st/db-txn-put x 1 (small-row i)) ((res/Ok y) (put-small y (fx+ i 1) n)) ((res/Err e) (res/Err e)))))
+(def- load-small ((d stor/DiskDb) (i i64) (n i64)) -> stor/DiskDb (!fs !try)
+  (if (fx> i n) d
+    (let ((o (stor/disk-db-exec-txn-checked d
+               (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr) (put-small x i (fx+ i 99999))))))
+      (if (acked o) (load-small (handle o) (fx+ i 100000) n) (error "load-small: commit refused")))))
+(def- all-small ((s st/DbSnap) (i i64) (n i64)) -> bool
+  (or (fx> i n)
+      (and (match (st/db-snap-get s 1 i) ((res/Ok r) (equal r (small-row i))) (_ nil)) (all-small s (fx+ i 1) n))))
+(def- many-small ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 1600000) (t2 (stor/DurableTier2Sync)) (d0 (make dir t2 0 0)) (_c (stor/disk-db-close (load-small d0 1 n)))
+         (_t (append-file (cat dir "/wal.1.adbw") "TORN")) (d1 (must (stor/disk-db-open-mode dir 0 0 t2)))
+         (d2 (must (stor/disk-db-checkpoint d1))) (_2 (stor/disk-db-close d2)) (ck (size-of (cat dir "/ckpt.3.adbc")))
+         (d3 (must (stor/disk-db-open-mode dir 0 0 t2))) (s (stor/diskdb-snap d3)) (_3 (stor/disk-db-close d3)))
+    (chk (cat "small rows: epochs " (epoch-of d1) " " (epoch-of d3) ", checkpoint of " (str ck) " bytes")
+         (and (fx= (stor/diskdb-epoch d1) 2) (fx= (stor/diskdb-epoch d3) 3) (fx> ck 67108864)
+              (fx= (st/db-snap-count s 1) n) (all-small s 1 n)))))
+
+;; Ends of the WAL frames of log from off on.
+(def- frame-ends ((log str) (off i64)) -> (list i64)
+  (if (fx>= off (len log)) nil
+    (let ((e (fx+ off (fx+ 36 (bytes-u32-at log (fx+ off 24)))))) (cons e (frame-ends log e)))))
+;; The database has two rows, then one transaction of three more. Its WAL is cut to cut bytes: the open has to show the
+;; two rows, and a commit after it has to survive. An unused epoch 2 lies beside it, as a failed handover leaves it.
+(def- cut-at ((dir str) (tmpl str) (mode stor/DurabilityMode) (log str) (base i64) (cut i64)) -> bool
+             (!io !fs !fs-ro !try !exec)
+  (let* ((_r (sh/rm-rf dir)) (_c (sh/copy-tree tmpl dir)) (_w (write-file (cat dir "/wal.1.adbw") (sub log 0 cut)))
+         (_2 (write-file (cat dir "/wal.2.adbw") log)) (_3 (write-file (cat dir "/ckpt.2.adbc") "not a checkpoint"))
+         (d1 (must (stor/disk-db-open-mode dir 0 0 mode))) (w1 (whole d1 2 50)) (e1 (stor/diskdb-epoch d1))
+         (n1 (size-of (cat dir "/wal.1.adbw"))) (o (commit d1 nil (list (cons 1 (blob-row 3 50)))))
+         (_4 (stor/disk-db-close (handle o))) (d2 (must (stor/disk-db-open-mode dir 0 0 mode))) (w2 (whole d2 3 50))
+         (_5 (stor/disk-db-close d2)))
+    (chk (cat "transaction cut at byte " (str (fx- cut base)) ": epoch " (str e1))
+         (and w1 (acked o) w2 (fx= e1 2) (fx= n1 -1)))))
+(def- cut-all ((dir str) (tmpl str) (mode stor/DurabilityMode) (log str) (base i64) (cuts (list i64))) -> bool
+              (!io !fs !fs-ro !try !exec)
+  (or (null cuts)
+      (and (or (fx<= (car cuts) base) (fx>= (car cuts) (len log)) (cut-at dir tmpl mode log base (car cuts)))
+           (cut-all dir tmpl mode log base (cdr cuts)))))
+(def- around ((ends (list i64))) -> (list i64)
+  (if (null ends) nil
+    (let ((e (car ends))) (append (list (fx- e 1) e (fx+ e 1) (fx+ e 31) (fx+ e 32) (fx+ e 35)) (around (cdr ends))))))
+(def- cut-txn ((dir str) (tmpl str) (mode stor/DurabilityMode)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((path (cat tmpl "/wal.1.adbw")) (d (make tmpl mode 2 50)) (base (size-of path))
+         (o (commit d nil (list (cons 1 (blob-row 3 60)) (cons 1 (blob-row 4 60)) (cons 1 (blob-row 1 60)))))
+         (_c (stor/disk-db-close (handle o))) (log (read-file path)) (ends (frame-ends log base)))
+    (and (chk "transaction cut: five frames" (and (acked o) (fx= (len ends) 5)))
+         (cut-all dir tmpl mode log base (around (cons base ends)))
+         ;; 31 stray bytes are a cut header. From 32 on they could be a damaged commit: refused, and nothing is cut.
+         (stray dir tmpl mode 4) (stray dir tmpl mode 31) (stray dir tmpl mode 32) (stray dir tmpl mode 40))))
+(def- stray ((dir str) (tmpl str) (mode stor/DurabilityMode) (n i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_r (sh/rm-rf dir)) (_c (sh/copy-tree tmpl dir)) (path (cat dir "/wal.1.adbw")) (n0 (size-of path))
+         (_a (append-file path (fill "stray" n))) (o (stor/disk-db-open-mode dir 0 0 mode)))
+    (chk (cat (str n) " stray bytes behind the last commit")
+         (match o
+           ((res/Ok d)
+            (let ((_ (stor/disk-db-close d))) (and (fx< n 32) (fx= (st/db-snap-count (stor/diskdb-snap d) 1) 4))))
+           ((res/Err (dbt/DbErrCorruptWal at _)) (and (fx>= n 32) (fx= at n0) (fx= (size-of path) (fx+ n0 n))))
+           (_ nil)))))
+
+;; CRC32C of the first n bytes of fd.
+(def- crc-of ((fd i64) (off i64) (n i64) (crc i64)) -> i64 !fs-ro
+  (if (fx>= off n) crc
+    (let* ((k (if (fx< (fx- n off) 8388608) (fx- n off) 8388608)) (s (fd-pread fd k off)))
+          (crc-of fd (fx+ off k) n (crc32c-str crc s 0 k)))))
+
+;; Overwrite the bytes at off of the checkpoint file path with b (and renew the checksum when seal), open dir, and undo
+;; it: the error text of the open, or "opened".
+(def- with-change ((dir str) (path str) (off i64) (b str) (seal bool)) -> str (!fs !fs-ro !try)
+  (let* ((fd (fd-open path 2 0)) (end (fx- (fd-size fd) 4)) (was (fd-pread fd (len b) off)) (crc (fd-pread fd 4 end))
+         (_w (fd-pwrite fd b off)) (_s (if seal (fd-pwrite fd (bytes-u32 (crc-of fd 0 end 0)) end) 0))
+         (r (open-text dir))
+         (_u (fd-pwrite fd was off)) (_v (fd-pwrite fd crc end)) (_c (fd-close fd)))
+    r))
+(def- open-text ((dir str)) -> str (!fs !fs-ro !try)
+  (match (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync))
+    ((res/Ok d) (let ((_ (stor/disk-db-close d))) "opened"))
+    ((res/Err (dbt/DbErrCorruptCkpt m)) m)
+    ((res/Err e) (cat "other error: " (dbt/db-err-msg e)))))
+
+;; One change of the checkpoint at path (see with-change) has to give the error want.
+(def- try-it ((dir str) (path str) (what str) (off i64) (b str) (seal bool) (want str)) -> bool (!io !fs !fs-ro !try)
+  (let ((got (with-change dir path off b seal))) (chk (cat "damaged: " what ": " got) (equal got want))))
+
+;; 3. dir is the database of case 2 with its checkpoint at epoch 3: 18 large rows. Every change must be refused.
+(def- damaged ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (cat dir "/ckpt.3.adbc")) (n (size-of path)) (p1 (fx+ 52 (len (must (wal/enc-schema (blobs))))))
+         (r1 (fx+ p1 4)) (k40 (len (must (dbt/enc-dbrow 3 (kind-row 40)))))
+         (fd (fd-open path 2 0)) (last (fd-pread fd 1 (fx- n 1))) (_t (fd-ftruncate fd (fx- n 1)))
+         (short (open-text dir))
+         (_u (fd-pwrite fd last (fx- n 1))) (_c (fd-close fd)))
+    (and (chk (cat "damaged: a byte less: " short) (equal short "ckpt crc32c mismatch"))
+         (try-it dir path "a byte in the middle" 40000000 "X" nil "ckpt crc32c mismatch")
+         (try-it dir path "the checksum" (fx- n 2) "XY" nil "ckpt crc32c mismatch")
+         (try-it dir path "the LSN" 32 (bytes-u64 5) t "ckpt header doesn't match MANIFEST")
+         (try-it dir path "the magic" 0 "ADBX" t "ckpt header doesn't match MANIFEST")
+         (try-it dir path "a table too many" 48 (bytes-u32 3) t "ckpt corrupt schema")
+         (try-it dir path "a table too few" 48 (bytes-u32 1) t "ckpt trailing garbage")
+         (try-it dir path "more rows than fit into the file" p1 (bytes-u32 4000000000) t "ckpt row count out of bounds")
+         (try-it dir path "a row too many" p1 (bytes-u32 19) t "ckpt corrupt row")
+         (try-it dir path "a row longer than a row can be" r1 (bytes-u32 4194305) t "ckpt row payload out of bounds")
+         (try-it dir path "a row one byte shorter" r1
+           (bytes-u32 (fx- (bytes-u32-at (file-bytes path r1 4) 0) 1)) t "ckpt corrupt row")
+         (try-it dir path "a last row that ends behind the file" (fx- (fx- n 8) k40)
+                                                                 (bytes-u32
+                                                                   (fx+ k40 1)) t "ckpt row payload out of bounds")
+         (chk "damaged: opens once everything is undone" (equal (open-text dir) "opened")))))
+(def- file-bytes ((path str) (off i64) (n i64)) -> str (!fs !fs-ro)
+  (let* ((fd (fd-open path 0 0)) (s (fd-pread fd n off)) (_ (fd-close fd))) s))
+
+;; True when no file of epoch 2 is in dir.
+(def- gone ((dir str)) -> bool !fs-ro
+  (fx= -3 (fx+ (size-of (cat dir "/ckpt.2.adbc"))
+               (fx+ (size-of (cat dir "/wal.2.adbw")) (size-of (cat dir "/MANIFEST.tmp"))))))
+
+;; 4. Strace child: opens the database in dir (3 rows of 3 MB), takes a checkpoint, commits row 4 and closes. Prints
+;; what was acknowledged, before anything later can fail.
+(def child-ckpt ((dir str)) -> str (!io !fs !fs-ro !try)
+  (let* ((d (must (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync)))) (r (stor/disk-db-checkpoint d))
+         (h (match r ((res/Ok x) x) ((res/Err _) d))) (failed (match r ((res/Err _) t) (_ nil)))
+         (left (and failed (not (gone dir))))
+         (_p
+           (print
+             (cat "checkpoint "
+               (if failed "failed" (cat "epoch " (epoch-of h) (if (stor/diskdb-fenced-p h) " fenced" "")))
+                         (if left " LEFT A FILE" ""))))
+         (o (commit h nil (list (cons 1 (blob-row 4 3000000)))))
+         (_q (print (if (acked o) "row 4 acknowledged" "row 4 refused")))
+         (_ (stor/disk-db-close (handle o))))
+    "child done"))
+
+;; Output of this binary's function child on dir, run under strace with the injection inj.
+(def- traced ((strace str) (inj str) (child str) (dir str)) -> str (!io !exec)
+  (let ((r (sys-exec (list strace "-f" "-o" "/dev/null" "-e" (cat "inject=" inj) (car (sys-argv)) "--call" child
+                           "--args" (cat "(\"" dir "\")")) "")))
+    (cat (nth 1 r) (nth 2 r))))
+
+;; Runs child-ckpt on a fresh copy of tmpl under the injection inj, opens what it left and checks it: "" when all is
+;; well, "past" when the child ran as if nothing had been injected, else what is wrong.
+(def- one-fault ((strace str) (tmpl str) (dir str) (inj str) (kill bool)) -> str (!io !fs !fs-ro !try !exec)
+  (let* ((_r (sh/rm-rf dir)) (cp (sh/copy-tree tmpl dir))
+         (out (traced strace inj "child-ckpt" dir)) (has (lambda ((s str)) -> bool (fx>= (string-find out s 0) 0)))
+         (row4 (has "row 4 acknowledged")) (o (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync))))
+    (match o
+      ((res/Err e) (cat "does not open: " (dbt/db-err-msg e)))
+      ((res/Ok d)
+       (let* ((n (st/db-snap-count (stor/diskdb-snap d) 1)) (w (whole d n 3000000)) (_ (stor/disk-db-close d)))
+         (cond ((not cp) "no copy") ((has "LEFT A FILE") "a failed checkpoint left its file") ((not w) "wrong rows")
+               ((not (or (fx= n 4) (and (fx= n 3) (not row4))))
+                (cat "rows " (str n) (if row4 ", row 4 was acknowledged" "")))
+               ((and (not kill) (has "failed") (not row4)) "no commit after a failed checkpoint")
+               ((and (has "checkpoint epoch 2\n") (has "child done")) "past") (t "")))))))
+
+;; Injects at call k, k + 1, .. of syscall sc until one run is not reached any more; true when at least least runs were.
+(def- each-call ((strace str) (tmpl str) (dir str) (sc str) (how str) (k i64) (least i64)) -> bool
+                (!io !fs !fs-ro !try !exec)
+  (let ((r (one-fault strace tmpl dir (cat sc ":" how ":when=" (str k)) (equal how "signal=KILL"))))
+    (cond ((equal r "past") (chk (cat sc " " how ": only " (str (fx- k 1)) " calls reached") (fx> k least)))
+          ((equal r "") (each-call strace tmpl dir sc how (fx+ k 1) least))
+          (t (chk (cat sc " " how " at call " (str k) ": " r) nil)))))
+
+;; Strace child: opens dir and says what it found.
+(def child-open ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((d (must (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync)))) (_ (stor/disk-db-close d)))
+    (cat "opened at epoch " (epoch-of d) (if (whole d 3 3000000) " with every row" ""))))
+
+;; 5. A database of epoch 1 takes a checkpoint. The rename of MANIFEST works, but the sync of the directory after it fails,
+;; so the disk still has the names of epoch 1 (kept is a copy of it). A torn tail follows. The next process opens it and
+;; commits row 4. Then the power fails: the disk has the new names only if that process synced the directory.
+(def child-row4 ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((d (must (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync))))
+         (o (commit d nil (list (cons 1 (blob-row 4 3000000))))) (_ (stor/disk-db-close (handle o))))
+    (if (acked o) "row 4 acknowledged" "row 4 refused")))
+(def- lost-names ((strace str) (kept str) (dir str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_r (sh/rm-rf dir)) (_c (sh/copy-tree kept dir)) (log (cat dir ".log"))
+         (a (traced strace "fsync:error=EIO:when=2" "child-ckpt" dir)) (_t (append-file (cat dir "/wal.2.adbw") "TORN"))
+         (b (sys-exec (list strace "-f" "-y" "-o" log "-e" "trace=fsync" (car (sys-argv)) "--call" "child-row4" "--args"
+                            (cat "(\"" dir "\")")) ""))
+         (synced (fx>= (string-find (read-file log) (cat dir ">) = 0") 0) 0))
+         (d (must (stor/disk-db-open-mode (if synced dir kept) 0 0 (stor/DurableTier2Sync)))) (w (whole d 4 3000000))
+         (_d (stor/disk-db-close d)))
+    (chk (cat "directory not synced, torn tail: " a (nth 1 b) (if synced "synced" "not synced"))
+         (and (fx>= (string-find a "checkpoint epoch 2 fenced" 0) 0) (fx>= (string-find (nth 1 b) "row 4 acknowledged" 0) 0) w))))
+
+;; Strace child: opens the Tier 1 database of case 2, whose checkpoint is large, without any positional read.
+(def child-plain ((dir str)) -> str (!fs !fs-ro !try)
+  (let* ((d (must (stor/disk-db-open-mode dir 0 0 (stor/DurableWalBuffered)))) (_ (stor/disk-db-close d)))
+    (if (whole d 18 (BIG)) "opened with every row" "wrong rows")))
+(def- no-pread ((strace str) (dir str) (inj str)) -> bool (!io !exec)
+  (let* ((out (traced strace inj "child-plain" dir)))
+    (chk (cat inj ": " out) (fx>= (string-find out "opened with every row" 0) 0))))
+
+;; Strace child: opens dir twice in one process, the first time with an error.
+(def child-twice ((dir str)) -> str (!fs !fs-ro !try)
+  (let ((o (stor/disk-db-open-mode dir 0 0 (stor/DurableTier2Sync))))
+    (match o ((res/Ok d) (let ((_ (stor/disk-db-close d))) "no error"))
+      ((res/Err _) (cat "failed, then " (child-open dir))))))
+;; The new epoch after a torn tail fails (inj): an error, but the lock is free again.
+(def- open-fails ((strace str) (tmpl str) (dir str) (inj str) (want str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_r (sh/rm-rf dir)) (_c (sh/copy-tree tmpl dir)) (_t (append-file (cat dir "/wal.1.adbw") "TORN"))
+         (out (traced strace inj "child-twice" dir)))
+    (chk (cat "open fails once (" inj "): " out) (fx>= (string-find out (cat "failed, then " want) 0) 0))))
+
+;; 6. Table 1 has 17 rows, the longest there are, but for the last one, which is less bytes shorter. Table 2 is empty,
+;; the descriptions of tables 3 and 4 have 2 KB and 5 MB, table 5 has 100 rows of one null.
+(def- plain ((tid i64) (check str)) -> dbt/TableSchema
+  (dbt/make-tableschema tid (cat "t" (str tid)) 1 "id"
+    (list (dbt/make-coldef "id" 'i64 t check) (dbt/make-coldef "w" 'i64 t check)) nil 'full))
+(def- one-col ((tid i64)) -> dbt/TableSchema
+  (dbt/make-tableschema tid (cat "t" (str tid)) 1 "id" (list (dbt/make-coldef "id" 'i64 t "")) nil 'full))
+(def- MAX-BLOB () -> i64 4194276)
+(def- null-row ((pk i64)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbNull))))
+(def- null-rows ((n i64) (acc (list (pair i64 dbt/DbRow)))) -> (list (pair i64 dbt/DbRow))
+  (if (fx<= n 0) acc (null-rows (fx- n 1) (cons (cons 5 (null-row n)) acc))))
+(def- edge-tables ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (let* ((a (must (st/db-txn-create-table x (blobs)))) (b (must (st/db-txn-create-table a (one-col 2))))
+         (c (must (st/db-txn-create-table b (plain 3 (fill "check " 1000)))))
+         (d (must (st/db-txn-create-table c (plain 4 (fill "check " 2500000))))))
+    (put-all (must (st/db-txn-create-table d (one-col 5))) (null-rows 100 nil))))
+(def- edges ((dir str) (less i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((t2 (stor/DurableTier2Sync)) (d0 (must (stor/disk-db-create dir "0123456789abcdef" t2 0 0)))
+         (d1 (put-blobs (handle (stor/disk-db-exec-txn-checked d0 edge-tables)) 1 16 (MAX-BLOB)))
+         (d2 (handle (commit d1 nil (list (cons 1 (blob-row 17 (fx- (MAX-BLOB) less)))))))
+         (d3 (must (stor/disk-db-checkpoint d2))) (_c (stor/disk-db-close d3)) (r (stor/disk-db-open-mode dir 0 0 t2)))
+    (match r
+      ((res/Err e) (chk (cat "borders, last row " (str less) " bytes shorter: " (dbt/db-err-msg e)) nil))
+      ((res/Ok d)
+       (let* ((s (stor/diskdb-snap d)) (_d (stor/disk-db-close d)) (n (lambda ((t i64)) -> i64 (st/db-snap-count s t))))
+         (chk (cat "borders, last row " (str less) " bytes shorter: rows")
+              (and (fx= (n 1) 17) (fx= (n 2) 0) (fx= (n 3) 0) (fx= (n 4) 0) (fx= (n 5) 100)
+                   (equal (st/db-snap-all-rows s 1) (st/db-snap-all-rows (stor/diskdb-snap d3) 1))
+                   (equal (st/db-snap-all-rows s 5) (st/db-snap-all-rows (stor/diskdb-snap d3) 5))
+                   (equal (must (wal/enc-schema (st/tabledata-schema (get (st/dbsnap-tables s) 4))))
+                          (must (wal/enc-schema (plain 4 (fill "check " 2500000))))))))))))
+;; A read window starts at the first thing that does not fit into the one before. Row 17 is such a thing, so the row
+;; count of table 2 starts lead bytes before the border when row 17 is this much shorter than the longest one.
+(def- less-for ((lead i64)) -> i64
+  (fx+ lead (fx+ 4 (len (must (wal/enc-schema (one-col 2)))))))
+(def- all-edges ((dir str) (lead i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (or (fx> lead 5) (and (edges (cat dir (str lead)) (less-for lead)) (sh/rm-rf (cat dir (str (fx- lead 1))))
+                        (all-edges dir (fx+ lead 1)))))
+;; Forged files with a valid checksum, on the last database of all-edges.
+(def- forged ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((path (cat dir "/ckpt.2.adbc")) (n (size-of path)) (rows (fx- (fx- n 4) 1900)))
+    (and (try-it dir path "the version" 4 (bytes-byte 2) t "ckpt header doesn't match MANIFEST")
+         (try-it dir path "the flags" 6 (bytes-byte 1) t "ckpt header doesn't match MANIFEST")
+         (try-it dir path "the transaction id" 40 (bytes-u64 7) t "ckpt header doesn't match MANIFEST")
+         ;; 100 rows of 19 bytes with their length: 1,900 bytes have room for 105 of 18.
+         (try-it dir path "one row more than can fit" (fx- rows 4) (bytes-u32 106) t "ckpt row count out of bounds")
+         (try-it dir path "as many rows as could fit" (fx- rows 4) (bytes-u32 105) t "ckpt row length truncated")
+         (try-it dir path "keys that do not rise" (fx+ rows 8) (bytes-u64 1000) t
+           "other error: constraint: checkpoint keys must be sorted")
+         (chk "forged: opens once everything is undone" (equal (open-text dir) "opened")))))
+
+;; A key without a row in the tree of a table is neither written nor counted.
+(def- phantom ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((t2 (stor/DurableTier2Sync)) (d (make dir t2 2 50)) (e (stor/diskdb-engine d)) (s (st/dbengine-snap e))
+         (td (get (st/dbsnap-tables s) 1))
+         (td2 (st/make-tabledata (st/tabledata-schema td) (st/tabledata-rows td) (st/tabledata-hash-idxs td)
+                                 (st/tabledata-ord-idxs td)
+                                 (bt/ord-insert-i64 (st/tabledata-pk-ord td) 99 99) (st/tabledata-col-segs td) 2
+                                 nil))
+         (s2 (st/make-dbsnap (st/dbsnap-db-uuid s) (st/dbsnap-tx-id s) (st/dbsnap-lsn s)
+                             (put (st/dbsnap-tables s) 1 td2)
+                             (st/dbsnap-name-to-id s)))
+         (d2 (stor/make-diskdb dir t2 1 (stor/diskdb-wal-bytes d) 0
+                               (st/make-dbengine s2 nil (st/dbsnap-tx-id s) (map) 1 nil 0)
+                               (stor/diskdb-crc-tbl d) (stor/diskdb-wal-fd d) (stor/diskdb-lock-fd d)
+                               (stor/diskdb-wal-scratch d) 0 ""))
+         (_c (stor/disk-db-close (must (stor/disk-db-checkpoint d2)))))
+    (chk (cat "a key without a row: " (open-text dir))
+         (and (equal (open-text dir) "opened")
+              (whole (must (stor/disk-db-open-mode dir 0 0 (stor/DurableWalBuffered))) 2 50)))))
+
+;; 7. Longer files of epoch 2 and a longer MANIFEST.tmp lie there when the checkpoint is taken.
+(def- left-over ((dir str) (mode stor/DurabilityMode)) -> bool (!io !fs !fs-ro !try)
+  (let* ((d (make dir mode 2 50)) (junk (fill (read-file (cat dir "/wal.1.adbw")) 9000))
+         (_1 (write-file (cat dir "/wal.2.adbw") junk)) (_2 (write-file (cat dir "/ckpt.2.adbc") junk))
+         (_3 (write-file (cat dir "/MANIFEST.tmp") junk)) (d2 (must (stor/disk-db-checkpoint d)))
+         (o (commit d2 nil (list (cons 1 (blob-row 3 50))))) (_4 (stor/disk-db-close (handle o)))
+         (r (stor/disk-db-open-mode dir 0 0 mode)))
+    (chk "files that a crash left behind"
+         (match r ((res/Ok d3) (let ((_ (stor/disk-db-close d3)))
+                                   (and (fx= (stor/diskdb-epoch d3) 2) (whole d3 3 50)))) (_ nil)))))
+
+;; True when this binary is an x86-64 ELF: under qemu-user strace would trace the emulator.
+(def- x86-64-p () -> bool (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (car (sys-argv)))))))
+    (and (eq (vec-ref r 0) 'ok) (fx>= (len (vec-ref r 1)) 20) (fx= (at (vec-ref r 1) 18) 62))))
+
+(def- faults ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((w (sh/which "strace")) (sp (if (stringp w) w "")) (tmpl (cat root "/tmpl")) (dir (cat root "/run")))
+    (if (or (equal sp "") (not (x86-64-p))
+            (not
+              (fx= (car (sys-exec (list sp "-f" "-o" "/dev/null" "-e" "inject=flock:error=ENOSYS" "/bin/true") "")) 0)))
+      (progn (print "[SKIP] ckpt_pieces_test cases 4 and 5: strace not found, cannot trace, or not x86-64") t)
+      (let ((_m (stor/disk-db-close (make tmpl (stor/DurableTier2Sync) 3 3000000))))
+        ;; Three pieces with the checksum, the WAL header and MANIFEST.tmp are five writes; row 4 is the sixth.
+        (and (no-pread sp (cat root "/p1") "pread64:error=ENOSYS")
+             (no-pread sp (cat root "/p1") "pread64:retval=0:when=3")
+             (no-pread sp (cat root "/p1") "pread64:retval=0:when=24")
+             (each-call sp tmpl dir "pwrite64" "error=ENOSPC" 1 5)
+             (each-call sp tmpl dir "pwrite64" "signal=KILL" 1 5)
+             (each-call sp tmpl dir "fdatasync" "error=EIO" 1 3) (each-call sp tmpl dir "fdatasync" "signal=KILL" 1 3)
+             (each-call sp tmpl dir "fsync" "error=EIO" 1 2) (each-call sp tmpl dir "fsync" "signal=KILL" 1 2)
+             (each-call sp tmpl dir "renameat" "error=EIO" 1 1) (each-call sp tmpl dir "renameat" "signal=KILL" 1 1)
+             (lost-names sp tmpl dir)
+             (open-fails sp tmpl dir "pwrite64:error=ENOSPC:when=1" "opened at epoch 2 with every row")
+             (open-fails sp tmpl dir "fsync:error=EIO:when=2" "opened at epoch 2 with every row"))))))
+
+(def main () -> str (!io !fs !fs-ro !try !exec)
+  (let ((ok (sh/with-temp-dir "alien_ckpt_pieces"
+              (lambda ((root str)) -> bool
+                (let
+                  ((dir (lambda ((s str)) -> str (cat root "/" s))) (t1 (stor/DurableWalBuffered))
+                   (t2 (stor/DurableTier2Sync)))
+                  (and (same-bytes (dir "s1") t1 0 0) (same-bytes (dir "s2") t2 2 1000)
+                       (same-bytes (dir "s3") t1 3 4100000)
+                       (same-bytes (dir "s4") t2 3 4100000) (past-the-cap (dir "p2") t2) (damaged (dir "p2"))
+                       (past-the-cap (dir "p1") t1) (cut-txn (dir "c1") (dir "c1t") t1)
+                       (cut-txn (dir "c2") (dir "c2t") t2)
+                       (faults root) (many-small (dir "n2")) (all-edges (dir "e") 0)
+                       (forged (dir "e5")) (phantom (dir "ph"))
+                       (left-over (dir "l1") t1) (left-over (dir "l2") t2)))))))
+    (if ok "CKPT_PIECES_OK" (error "ckpt_pieces_test: FAILED (see the [FAIL] line above)"))))

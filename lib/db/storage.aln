@@ -1,6 +1,7 @@
 ;;; lib/db/storage.aln -- Durable embedded file storage (Tier 0 memory, Tier 1 WAL, Tier 2 sync)
 ;;; Effects: !fs !fs-ro !try. Implements manifest-selected immutable epoch-paired ckpt.<E>/wal.<E>
-;;; files, post-torn-tail automatic epoch rollover E -> E+1, uncertain-write fencing, and auto-ckpt.
+;;; files, uncertain-write fencing, and auto-ckpt. Checkpoints are written and read in pieces, so they may pass the
+;;; string cap. A torn WAL tail leads to epoch E+1.
 ;;; Tier 2 adds a persistent WAL fd, fd-write-append, fallocate KEEP_SIZE extents, fdatasync, flock, group-commit.
 
 (module db.storage
@@ -260,23 +261,94 @@
   (def- ddb-with ((ddb DiskDb) (eng st/DbEngine) (ep i64) (wb i64) (wfd i64)) -> DiskDb
     (ddb-upd ddb eng ep wb wfd (diskdb-wal-alloc-end ddb) (diskdb-last-ckpt-err ddb)))
 
+  ;; Bytes of a checkpoint that are written, or read from a large one, at a time.
+  (def- CKPT-PIECE-BYTES () -> i64 4194304)
+
+  ;; A checkpoint file being written: its fd (Tier 2, else NO-FD), the bytes written so far and their CRC32C, and the
+  ;; chunks that wait for the next piece, newest first, with their total length.
+  (struct CkptSink (path str) (fd i64) (off i64) (crc i64) (wait (list str)) (waitlen i64))
+
+  ;; Write the waiting chunks of k as one piece. Tier 1 uses only the whole-file write and the append, which work where
+  ;; positional writes are missing.
+  (def- sink-flush ((k CkptSink)) -> (res/Result CkptSink dbt/DbErr) (!fs !try)
+    (let* ((path (ckptsink-path k)) (fd (ckptsink-fd k)) (off (ckptsink-off k))
+           (s (bytes-concat (reverse (ckptsink-wait k)))) (n (len s)))
+      (match (cond
+               ((fx>= fd 0)
+                (if (fx= (fd-pwrite fd s off) n) (res/Ok t) (dbt/db-err-uncertain (cat "write failed: " path))))
+               ((fx= off 0) (safe-write path s))
+               (t (safe-append path s)))
+        ((res/Err e) (dbt/db-err e ""))
+        ((res/Ok _) (res/Ok (make-ckptsink path fd (fx+ off n) (crc32c-str (ckptsink-crc k) s 0 n) nil 0))))))
+
+  ;; Add the chunks a and b, in this order, and write a piece when enough wait.
+  (def- sink-push ((k CkptSink) (a str) (b str)) -> (res/Result CkptSink dbt/DbErr) (!fs !try)
+    (let* ((n (fx+ (ckptsink-waitlen k) (fx+ (len a) (len b))))
+           (k1 (make-ckptsink (ckptsink-path k) (ckptsink-fd k) (ckptsink-off k) (ckptsink-crc k)
+                              (cons b (cons a (ckptsink-wait k))) n)))
+      (if (fx< n (CKPT-PIECE-BYTES)) (res/Ok k1) (sink-flush k1))))
+
+  ;; Write the remaining rows of the current table (schema version sver), the tables tids of snap and the CRC32C over
+  ;; everything: the bytes of wal/ckpt-encode after its header.
+  (def- sink-tables ((k CkptSink) (snap st/DbSnap) (sver i64) (rows (list dbt/DbRow)) (tids (list i64)))
+      -> (res/Result bool dbt/DbErr) (!fs !try)
+    (cond
+      ((not (null rows))
+       (match (dbt/enc-dbrow sver (car rows))
+         ((res/Err e) (dbt/db-err e ""))
+         ((res/Ok bs)
+          (match (sink-push k (bytes-u32 (len bs)) bs)
+            ((res/Err e) (dbt/db-err e ""))
+            ((res/Ok k1) (sink-tables k1 snap sver (cdr rows) tids))))))
+      ((null tids)
+       (match (sink-flush k)
+         ((res/Err e) (dbt/db-err e ""))
+         ((res/Ok k1)
+          (match (sink-flush (make-ckptsink (ckptsink-path k1) (ckptsink-fd k1) (ckptsink-off k1) 0
+                                            (list (bytes-u32 (ckptsink-crc k1))) 4))
+            ((res/Err e) (dbt/db-err e ""))
+            ((res/Ok _) (res/Ok t))))))
+      (t
+       (let* ((tid (car tids)) (sc (st/tabledata-schema (get (st/dbsnap-tables snap) tid)))
+              (rs (st/db-snap-all-rows snap tid)) (n (len rs)))
+         (if (fx> n 4294967295)
+           (dbt/db-err-range "checkpoint: a table has more than 4294967295 rows")
+           (match (wal/enc-schema sc)
+             ((res/Err e) (dbt/db-err e ""))
+             ((res/Ok bs)
+              (match (sink-push k bs (bytes-u32 n))
+                ((res/Err e) (dbt/db-err e ""))
+                ((res/Ok k1) (sink-tables k1 snap (dbt/tableschema-version sc) rs (cdr tids)))))))))))
+
+  ;; Write the checkpoint of snap to path in pieces (synced in Tier 2). m-bs is the encoded MANIFEST of its epoch: both
+  ;; start with the same 48 bytes but for the magic.
+  (def- ckpt-write ((dmode DurabilityMode) (path str) (snap st/DbSnap) (m-bs str))
+      -> (res/Result bool dbt/DbErr) (!fs !try)
+    (let* ((t2 (tier2-p dmode)) (fd (if t2 (fd-open path 22 420) (NO-FD))) (tids (map-keys (st/dbsnap-tables snap))))
+      (if (and t2 (fx< fd 0))
+        (dbt/db-err-io (cat "open failed: " path ": errno=" (str (fx* fd -1))))
+        (let* ((head (list (bytes-u32 (len tids)) (sub m-bs 4 48) "ADBC"))
+               (r (res/from-try (xa-try (lambda () -> (res/Result bool dbt/DbErr)
+                                          (sink-tables (make-ckptsink path fd 0 0 head 52) snap 0 nil tids)))))
+               (w (match r ((res/Ok x) x) ((res/Err msg) (dbt/db-err-range (cat "checkpoint encode failed: " msg)))))
+               (rc (if (and t2 (res/ok-p w)) (fd-fdatasync fd) 0)) (_c (close-wal-fd fd)))
+          (if (fx< rc 0) (dbt/db-err-uncertain (cat "fdatasync failed: " path)) w)))))
+
   ;; Stage ckpt.<ep>, wal.<ep>, and MANIFEST.tmp (durably in Tier 2) and fsync dir before renaming MANIFEST.
   (def- stage-epoch-files ((dir str) (dmode DurabilityMode) (snap st/DbSnap) (new-ep i64))
       -> (res/Result bool dbt/DbErr) (!fs !try)
     (let ((uuid (st/dbsnap-db-uuid snap)))
-      (match (ckpt-encode-safe snap new-ep)
+      (match (wal/manifest-encode (wal/make-manifest uuid new-ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap)))
         ((res/Err e) (dbt/db-err e ""))
-        ((res/Ok ck-bs)
+        ((res/Ok m-bs)
          (match (wal/wal-header-encode uuid new-ep)
            ((res/Err e) (dbt/db-err e ""))
            ((res/Ok wh-bs)
-            (match (wal/manifest-encode (wal/make-manifest uuid new-ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap)))
+            (match (ckpt-write dmode (ckpt-path dir new-ep) snap m-bs)
               ((res/Err e) (dbt/db-err e ""))
-              ((res/Ok m-bs)
+              ((res/Ok _)
                (match (mode-write-list dmode
-                        (list (cons (ckpt-path dir new-ep) ck-bs)
-                              (cons (wal-path dir new-ep) wh-bs)
-                              (cons (pjoin dir "MANIFEST.tmp") m-bs)))
+                        (list (cons (wal-path dir new-ep) wh-bs) (cons (pjoin dir "MANIFEST.tmp") m-bs)))
                  ((res/Err e) (dbt/db-err e ""))
                  ((res/Ok _) (mode-fsync-dir dmode dir)))))))))))
 
@@ -333,13 +405,6 @@
     (let ((r (xa-try (lambda () (sys-stat path)))))
       (and (vecp r) (eq (vec-ref r 0) 'ok) (not (null (vec-ref r 1))))))
 
-  ;; Encode the checkpoint image of snap for epoch ep, reporting a raise (a snapshot past the 64 MiB string cap) as
-  ;; DbErrRange, so every checkpoint, including the automatic one after an acknowledged commit, fails with an error.
-  (def- ckpt-encode-safe ((snap st/DbSnap) (ep i64)) -> (res/Result str dbt/DbErr) (!try)
-    (match (res/from-try (xa-try (lambda () -> (res/Result str dbt/DbErr) (wal/ckpt-encode snap ep))))
-      ((res/Ok r) r)
-      ((res/Err msg) (dbt/db-err-range (cat "checkpoint encode failed: " msg)))))
-
   ;; Finish a handover whose MANIFEST names E+1: fsync the directory (Tier 2), open wal.<E+1>, then close wal.<E> and
   ;; drop the epoch E files. A failure here cannot be undone, so it fences the handle at E+1 and keeps every file.
   (def- ckpt-finish ((ddb DiskDb) (old-ep i64) (new-ep i64)) -> CkptOut (!fs !try)
@@ -357,20 +422,26 @@
            (CkptFenced (ddb-upd ddb (fence-engine (diskdb-engine ddb)) new-ep 36 (NO-FD)
                                 (diskdb-wal-alloc-end ddb) (ckpt-err-msg e)) e))))))
 
+  ;; Remove the files of epoch ep, which nothing names: on a full disk they would keep the WAL from growing.
+  (def- drop-epoch ((dir str) (ep i64)) -> bool (!fs !try)
+    (let ((_ (try-unlink (pjoin dir "MANIFEST.tmp"))) (_c (try-unlink (ckpt-path dir ep))))
+      (try-unlink (wal-path dir ep))))
+
   ;; Run one crash-safe checkpoint handover E -> E+1 (see CkptOut). A MANIFEST rename that reports failure is resolved
   ;; by reading MANIFEST back: still E with MANIFEST.tmp in place means the rename did not happen, E+1 means it landed,
   ;; and anything else is uncertain and fences the handle.
   (def- ckpt-handover ((ddb DiskDb)) -> CkptOut (!fs !try)
     (let* ((dir (diskdb-dir ddb)) (old-ep (diskdb-epoch ddb)) (new-ep (fx+ old-ep 1)))
       (match (stage-epoch-files dir (diskdb-mode ddb) (diskdb-snap ddb) new-ep)
-        ((res/Err e) (CkptFailed e))
+        ((res/Err e) (let ((_ (drop-epoch dir new-ep))) (CkptFailed e)))
         ((res/Ok _)
          (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
            ((res/Ok _) (ckpt-finish ddb old-ep new-ep))
            ((res/Err e)
             (let ((on-disk (disk-manifest-epoch dir)))
               (cond
-                ((and (fx= on-disk old-ep) (path-present-p (pjoin dir "MANIFEST.tmp"))) (CkptFailed e))
+                ((and (fx= on-disk old-ep) (path-present-p (pjoin dir "MANIFEST.tmp")))
+                 (let ((_ (drop-epoch dir new-ep))) (CkptFailed e)))
                 ((fx= on-disk new-ep) (ckpt-finish ddb old-ep new-ep))
                 (t
                  (let ((_ (close-wal-fd (diskdb-wal-fd ddb))))
@@ -395,10 +466,142 @@
             ((CkptFenced d _) (res/Ok d))
             ((CkptFailed e) (dbt/db-err e ""))))))))
 
-  ;; Open and recover an existing database, auto-rolling epoch E -> E+1 if a torn tail was discarded.
+  ;; Open and recover an existing database in Tier 1, rolling epoch E -> E+1 if a torn tail was discarded.
   (def disk-db-open ((dir str) (max-rows i64) (ckpt-thresh i64))
       -> (res/Result DiskDb dbt/DbErr) (!fs !fs-ro !try)
     (disk-db-open-mode dir max-rows ckpt-thresh (DurableWalBuffered)))
+
+  ;; Exactly n bytes at off of fd, or nil when the read fails or comes up short.
+  (def- pread-exact ((fd i64) (off i64) (n i64)) -> (? str) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (fd-pread fd n off))))
+      ((res/Err _) nil)
+      ((res/Ok s) (if (fx= (len s) n) s nil))))
+
+  ;; CRC32C of the bytes off..end of fd, continuing crc, or -1 when a read fails.
+  (def- file-crc ((fd i64) (off i64) (end i64) (crc i64)) -> i64 (!fs-ro !try)
+    (if (fx>= off end) crc
+      (let* ((n (if (fx< (fx- end off) (CKPT-PIECE-BYTES)) (fx- end off) (CKPT-PIECE-BYTES)))
+             (s (pread-exact fd off n)))
+        (if (null s) -1 (file-crc fd (fx+ off n) end (crc32c-str crc s 0 n))))))
+
+  ;; Part of a checkpoint file in memory: buf holds the bytes from start on; the body ends at end.
+  (struct CkptWin (fd i64) (end i64) (start i64) (buf str))
+
+  ;; w, or a new window at off if w lacks the n bytes there (the caller checked them against end); nil on a failed read.
+  (def- win-at ((w CkptWin) (off i64) (n i64)) -> (? CkptWin) (!fs-ro !try)
+    (if (fx<= (fx+ (fx- off (ckptwin-start w)) n) (len (ckptwin-buf w))) w
+      (let* ((want (if (fx> n (CKPT-PIECE-BYTES)) n (CKPT-PIECE-BYTES))) (room (fx- (ckptwin-end w) off))
+             (s (pread-exact (ckptwin-fd w) off (if (fx< room want) room want))))
+        (if (null s) nil (make-ckptwin (ckptwin-fd w) (ckptwin-end w) off s)))))
+
+  ;; Shared errors of a checkpoint read in pieces.
+  (def- (ckpt-bad a) ((msg str)) -> (res/Result a dbt/DbErr) (dbt/db-err (dbt/DbErrCorruptCkpt msg) msg))
+  (def- (ckpt-unread a) () -> (res/Result a dbt/DbErr) (dbt/db-err-io "checkpoint pread failed"))
+
+  ;; Decode rows i..n-1 of a table from off on into out. Returns them with the window and the offset after them.
+  (def- big-rows ((w CkptWin) (off i64) (i i64) (n i64) (out (!vec dbt/DbRow)))
+      -> (res/Result (tuple (vec dbt/DbRow) CkptWin i64) dbt/DbErr) (!fs-ro !try)
+    (let ((room (fx- (fx- (ckptwin-end w) off) 4)))
+      (cond
+        ((fx>= i n) (res/Ok (vec out w off)))
+        ((fx< room 0) (ckpt-bad "ckpt row length truncated"))
+        (t
+         (match (win-at w off 4)
+           (nil (ckpt-unread))
+           (w1
+            (let ((rlen (bytes-u32-at (ckptwin-buf w1) (fx- off (ckptwin-start w1)))))
+              (if (or (fx> rlen room) (fx> rlen (dbt/DB-MAX-ROW-BYTES)))
+                (ckpt-bad "ckpt row payload out of bounds")
+                (match (win-at w1 off (fx+ 4 rlen))
+                  (nil (ckpt-unread))
+                  (w2
+                   (let ((p (fx+ 4 (fx- off (ckptwin-start w2)))))
+                     (match (dbt/dec-dbrow (sub (ckptwin-buf w2) p (fx+ p rlen)))
+                       ((res/Err _) (ckpt-bad "ckpt corrupt row"))
+                       ((res/Ok pr) (big-rows w2 (fx+ off (fx+ 4 rlen)) (fx+ i 1) n (put out i (cdr pr))))))))))))))))
+
+  ;; Decode the schema at off: from the window, else from a window that holds the largest one a commit can log (16 MiB).
+  (def- big-schema ((w CkptWin) (off i64) (last bool))
+      -> (res/Result (tuple dbt/TableSchema CkptWin i64) dbt/DbErr) (!fs-ro !try)
+    (match (wal/dec-schema (ckptwin-buf w) (fx- off (ckptwin-start w)))
+      ((res/Ok pr) (res/Ok (vec (car pr) w (fx+ (ckptwin-start w) (cdr pr)))))
+      ((res/Err _)
+       (if last (ckpt-bad "ckpt corrupt schema")
+         (let ((room (fx- (ckptwin-end w) off)))
+           (match (win-at w off (if (fx< room 33554432) room 33554432))
+             (nil (ckpt-unread))
+             (w1 (big-schema w1 off t))))))))
+
+  ;; Most rows of a table that are loaded in one step: the longest vector of the runtime. Only a table of very small rows
+  ;; gets longer before the heap of 8 GiB is full: 33,554,433 rows of one null do, with one i64 it is full before.
+  (def- CKPT-LOAD-ROWS () -> i64 33554432)
+
+  ;; Load the next n rows of table tid from off on into snap. They are in key order, so the first step fills the empty
+  ;; table at once; a table too long for it gets its other rows one by one. Returns snap, the window and the offset.
+  (def- big-load ((w CkptWin) (off i64) (n i64) (snap st/DbSnap) (tid i64) (empty bool))
+      -> (res/Result (tuple st/DbSnap CkptWin i64) dbt/DbErr) (!fs-ro !try)
+    (if (fx<= n 0)
+      (res/Ok (vec snap w off))
+      (let ((k (if (fx< n (CKPT-LOAD-ROWS)) n (CKPT-LOAD-ROWS))))
+        (match (big-rows w off 0 k (vec-make k (dbt/make-dbrow 0 (vec))))
+          ((res/Err e) (dbt/db-err e ""))
+          ((res/Ok rr)
+           (match (if empty (st/db-load-sorted-checkpoint-rows snap tid (vec-ref rr 0))
+                    (st/db-snap-bulk-put-rows snap tid (vec-ref rr 0)))
+             ((res/Err e) (dbt/db-err e ""))
+             ((res/Ok s1) (big-load (vec-ref rr 1) (vec-ref rr 2) (fx- n k) s1 tid nil))))))))
+
+  ;; Decode tbls more tables from off on into snap.
+  (def- big-tables ((w CkptWin) (off i64) (tbls i64) (snap st/DbSnap)) -> (res/Result st/DbSnap dbt/DbErr) (!fs-ro !try)
+    (if (fx<= tbls 0)
+      (if (fx= off (ckptwin-end w)) (res/Ok snap) (ckpt-bad "ckpt trailing garbage"))
+      (match (big-schema w off nil)
+        ((res/Err e) (dbt/db-err e ""))
+        ((res/Ok sr)
+         (let* ((sc (vec-ref sr 0)) (p (vec-ref sr 2)) (room (fx- (fx- (ckptwin-end w) p) 4)))
+           (match (if (fx< room 0) nil (win-at (vec-ref sr 1) p 4))
+             (nil (if (fx< room 0) (ckpt-bad "ckpt row count truncated") (ckpt-unread)))
+             (w1
+              (let ((n (bytes-u32-at (ckptwin-buf w1) (fx- p (ckptwin-start w1)))))
+                ;; A row takes at least 18 bytes, so a wrong count can't reserve more memory than the file has bytes.
+                (if (fx> (fx* n 18) room)
+                  (ckpt-bad "ckpt row count out of bounds")
+                  (match (st/db-create-table snap sc)
+                    ((res/Err e) (dbt/db-err e ""))
+                    ((res/Ok s1)
+                     (match (big-load w1 (fx+ p 4) n s1 (dbt/tableschema-id sc) t)
+                       ((res/Err e) (dbt/db-err e ""))
+                       ((res/Ok lr) (big-tables (vec-ref lr 1) (vec-ref lr 2) (fx- tbls 1) (vec-ref lr 0)))))))))))))))
+
+  ;; Read a checkpoint of size bytes in pieces: first its CRC32C, before any of it is believed.
+  (def- ckpt-read-big ((path str) (size i64) (m wal/Manifest) (m-bs str))
+      -> (res/Result st/DbSnap dbt/DbErr) (!fs !fs-ro !try)
+    (let ((fd (fd-open path 0 0)) (end (fx- size 4)))
+      (if (fx< fd 0)
+        (dbt/db-err-io (cat "read failed: " path ": errno=" (str (fx* fd -1))))
+        (let* ((crc (file-crc fd 0 end 0)) (tail (pread-exact fd end 4)) (head (pread-exact fd 0 52))
+               (out (cond
+                      ((or (fx< crc 0) (null tail) (null head)) (ckpt-unread))
+                      ((not (fx= crc (bytes-u32-at tail 0))) (ckpt-bad "ckpt crc32c mismatch"))
+                      ((not (and (string-eq-at head 0 "ADBC") (equal (sub head 4 48) (sub m-bs 4 48))))
+                       (ckpt-bad "ckpt header doesn't match MANIFEST"))
+                      (t (big-tables (make-ckptwin fd end 52 "") 52 (bytes-u32-at head 48)
+                                     (st/make-dbsnap (wal/manifest-db-uuid m) (wal/manifest-ckpt-tx-id m)
+                                                     (wal/manifest-ckpt-lsn m) (map) (map))))))
+               (_c (fd-close fd)))
+          out))))
+
+  ;; Read and decode the checkpoint at path that MANIFEST m (encoded m-bs) names: in pieces when it is large, else in
+  ;; one string. The latter also serves where positional reads fail, up to the 256 MiB of read-file.
+  (def- ckpt-read ((path str) (m wal/Manifest) (m-bs str)) -> (res/Result st/DbSnap dbt/DbErr) (!fs !fs-ro !try)
+    (let* ((s (xa-try (lambda () (sys-stat path))))
+           (size (if (and (vecp s) (eq (vec-ref s 0) 'ok) (not (null (vec-ref s 1)))) (nth 0 (vec-ref s 1)) 0)))
+      (match (if (fx> size (BATCH-CHUNK-BYTES)) (ckpt-read-big path size m m-bs) (dbt/db-err-io ""))
+        ((res/Err (dbt/DbErrIo _))
+         (match (safe-read path)
+           ((res/Err e) (dbt/db-err e ""))
+           ((res/Ok ck-bs) (wal/ckpt-decode ck-bs m))))
+        (r r))))
 
   ;; Read MANIFEST, decode ckpt.<E>, and stream-replay wal.<E> in bounded chunks via fd-pread.
   (def- recover-manifest ((dir str) (max-rows i64)) -> (res/Result ManifestRec dbt/DbErr) (!fs !fs-ro !try)
@@ -409,18 +612,15 @@
          ((res/Err e) (dbt/db-err e ""))
          ((res/Ok m)
           (let ((ep (wal/manifest-epoch m)))
-            (match (safe-read (ckpt-path dir ep))
+            (match (ckpt-read (ckpt-path dir ep) m m-bs)
               ((res/Err e) (dbt/db-err e ""))
-              ((res/Ok ck-bs)
-               (match (wal/ckpt-decode ck-bs m)
+              ((res/Ok ck-snap)
+               (match (wal/wal-replay-file ck-snap ep (wal-path dir ep))
                  ((res/Err e) (dbt/db-err e ""))
-                 ((res/Ok ck-snap)
-                  (match (wal/wal-replay-file ck-snap ep (wal-path dir ep))
-                    ((res/Err e) (dbt/db-err e ""))
-                    ((res/Ok rec)
-                     (res/Ok (make-manifestrec (wal/walrecovery-snap rec) ep
-                                               (wal/walrecovery-last-valid-off rec)
-                                               (wal/walrecovery-needs-rollover rec)))))))))))))))
+                 ((res/Ok rec)
+                  (res/Ok (make-manifestrec (wal/walrecovery-snap rec) ep
+                                            (wal/walrecovery-last-valid-off rec)
+                                            (wal/walrecovery-needs-rollover rec)))))))))))))
 
   ;; Open in DurableMemory mode (no lock, no WAL fd).
   (def- open-mode-memory ((dir str) (max-rows i64) (ckpt-thresh i64))
