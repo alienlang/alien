@@ -428,6 +428,7 @@
          (g (add g "w" f32 (reals 11 5 nil))) (g (add g "b" f32 (reals 11 6 nil)))
          (grad (slot st (need (run-line g "LAYERNORM_BWD @dy @x @w 3 11 0.125 1") "LAYERNORM_BWD"))))
     (+ (gives g "LAYERNORM_FWD @two @w2 none 1 2 0" f32 (list 1 2) (list -2.0 4.0))
+       (gives g "LAYERNORM_FWD @two @w2 none 1 2 0x3E936BB1" f32 (list 1 2) (list -1.7623156309127808 3.5246312618255615))
        (gives g "LAYERNORM_FWD @two @w2 @b2 1 2 0" f32 (list 1 2) (list 8.0 24.0))
        ;; Zero variance makes eps essential: inv = 1/sqrt(0 + 0.25) = 2 exactly.
        ;; Dropping eps yields NaN instead of the bias, and NaN instead of the exact backward gradient.
