@@ -4,7 +4,7 @@
 ;;; The Alien drivers themselves carry no sanitizer.
 
 (module m18_c8b_frame_trace_fixtures
-  (export run-frame-trace! run-frame-guards!)
+  (export build-shared-trace-objs! run-frame-trace-with! run-frame-trace! run-frame-guards!)
 
   (import sh :as sh)
   (import str :as s)
@@ -100,18 +100,23 @@
       (step! "assemble the runtime" (list (car ub) "-c" asm "-o" obj))
       obj))
 
-  ;; Trace one build of the runtime. `ptx` holds the preprocessor flags of the generated kernels, or nil for
-  ;; the plain build, whose digest is pinned on Linux. The offsets come from the same object that is linked.
-  ;; `metal` holds the extra sources of a macOS link and is nil elsewhere.
-  (def run-frame-trace! ((ub (pair str (list str))) (alien str) (verifier str) (tmp str) (rflags (list str))
-                         (metal (list str)) (ptx (list str)) (tag str)) -> bool (!io !fs !fs-ro !exec)
+  ;; Compile the shared trace_cell and frame_trace_driver objects once for reuse across plain and PTX traces.
+  (def build-shared-trace-objs! ((alien str) (verifier str) (tmp str)) -> (pair str str) !exec
+    (let* ((cell (build-cell! alien verifier (sh/path-join tmp "c8b_shared_cell.o")))
+           (drv (build-driver! alien "frame_trace_driver" (sh/path-join tmp "c8b_shared_drv.o"))))
+      (cons cell drv)))
+
+  ;; Trace one build of the runtime using prebuilt (cell . drv) objects. `ptx` holds the preprocessor flags of
+  ;; the generated kernels, or nil for the plain build, whose digest is pinned on Linux. The offsets come from
+  ;; the same object that is linked. `metal` holds the extra sources of a macOS link and is nil elsewhere.
+  (def run-frame-trace-with! ((ub (pair str (list str))) (tmp str) (rflags (list str))
+                              (metal (list str)) (ptx (list str)) (tag str)
+                              (cell str) (drv str)) -> bool (!fs !fs-ro !exec)
     (let* ((at-tmp (lambda ((ext str)) -> str (sh/path-join tmp (cat tag ext))))
            (macho (not (null metal)))
            (rt (build-runtime! ub (at-tmp "_rt.o") (append ptx (defines rflags t)) macho))
            (layout (at-tmp ".layout"))
            (_layout (write-file layout (dl/layout-rows (dl/dwarf-text rt (at-tmp ".dwarf") macho) (layout-queries))))
-           (cell (build-cell! alien verifier (at-tmp "_cell.o")))
-           (drv (build-driver! alien "frame_trace_driver" (at-tmp "_drv.o")))
            (exe (at-tmp ""))
            (_link (step! (cat "link " tag)
                          (append (list (car ub)) (cdr ub) (list drv cell rt)
@@ -123,6 +128,14 @@
            (out (step! tag (list exe layout (if (null ptx) "plain" "ptx") (if (and (null ptx) (not macho)) "pin" "nopin")))))
       (sh/rm-rf (at-tmp ".dwarf"))
       (if (s/ends-with (s/trim out) "C8B_FRAME_TRACE_OK") t (error (cat tag " printed no verdict: " out)))))
+
+  ;; Trace one build of the runtime, building its trace_cell and frame_trace_driver objects inline.
+  (def run-frame-trace! ((ub (pair str (list str))) (alien str) (verifier str) (tmp str) (rflags (list str))
+                         (metal (list str)) (ptx (list str)) (tag str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((at-tmp (lambda ((ext str)) -> str (sh/path-join tmp (cat tag ext))))
+           (cell (build-cell! alien verifier (at-tmp "_cell.o")))
+           (drv (build-driver! alien "frame_trace_driver" (at-tmp "_drv.o"))))
+      (run-frame-trace-with! ub tmp rflags metal ptx tag cell drv)))
 
   ;; Check the call-frame leaves alone, natively and under Memcheck. Each span has its own exact-size block.
   (def run-frame-guards! ((cc str) (alien str) (tmp str) (rflags (list str))) -> bool (!io !fs-ro !exec)

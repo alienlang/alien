@@ -27,6 +27,7 @@
 ;;;      readback or synchronization.
 ;;;      The call-frame leaves also reject NULL, short and malformed spans, natively and under Memcheck.
 ;;; Never creates ext/ml/build (asserted on clean checkouts). C8B_TEST_CC (path or bare PATH name) selects the UBSan compiler and fails closed.
+;;; C8B_BUILD_JOBS (1..8, default min(4, max(1, nproc))) bounds concurrent Gate 5 C runtime builds and fails closed.
 
 (import sh :as sh)
 (import str :as s)
@@ -812,21 +813,155 @@
   (cond ((null xs) (reverse acc)) ((s/starts-with (car xs) "-D") (only-defs (cdr xs) (cons (car xs) acc)))
         (t (only-defs (cdr xs) acc))))
 
-;; Compiles (codegen included: gcc -fsyntax-only hides -Wunused-function) the non-PTX daemon with and without the C8B
-;; define under every installed compiler, so sibling suites with either flag list stay warning-free.
-(def- check-nonptx-werror! ((ccs (list str)) (tmp str) (defs (list str))) -> bool (!io !fs-ro !exec)
-  (if (null ccs) t
-    (let ((cc (cc-path (car ccs))))
-      (if (null cc) (print (cat "[SKIP] non-PTX -Werror check: " (car ccs) " not installed"))
-        (let ((run! (lambda ((tag str) (fl (list str))) -> bool
-                      (let ((r (sh/exec-cmd (append (list (str cc) "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml")
-                                                    (append fl (list "-c" "ext/ml/alien_ml_rt.c" "-o" (sh/path-join tmp "nonptx.o")))) "")))
-                        (chk! (cat (str cc) " non-PTX -Werror build " tag ": " (at r 2)) (fx= (at r 0) 0))))))
-          (run! "with C8B leaves" defs)
-          (run! "without C8B leaves" (drop-c8b-flag defs nil))
-          (print (cat "[OK] Gate 5a: non-PTX alien_ml_rt.c is -Wall -Wextra -Werror clean with and without C8B: " (str cc)))))
-      (check-nonptx-werror! (cdr ccs) tmp defs))))
+;; Parse an optional single-digit C8B_BUILD_JOBS in 1..8, or default to min(4, max(1, nproc)).
+(def- gate5-jobs () -> i64 !exec
+  (let ((raw (sh/getenv-or "C8B_BUILD_JOBS" "")))
+    (if (equal raw "")
+      (let ((n (sh/nproc)))
+        (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n)))
+      (let ((b (if (fx= (len raw) 1) (byte raw 0) 0)))
+        (if (and (fx>= b 49) (fx<= b 56))
+          (fx- b 48)
+          (error (cat "m18_c8b_audio_omni_tts_fs_test FAIL: invalid C8B_BUILD_JOBS=" raw " (expected 1..8)")))))))
+
+;; Compile one non-PTX -Wall -Wextra -Werror check of ext/ml/alien_ml_rt.c into its own object path.
+(def- check-one-nonptx! ((cc str) (obj str) (tag str) (fl (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
+                                      "-Wall" "-Wextra" "-Werror" "-Iext/ml")
+                                (append fl (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj))) "")))
+    (chk! (cat cc " non-PTX -Werror build " tag ": " (at r 2)) (fx= (at r 0) 0))))
+
+;; Independent Gate 5 compilation/execution units scheduled by the bounded monitored actor pool.
+(data Gate5Task
+  (G5NonPtx (tag str) (cc str) (obj str) (label str) (fl (list str)))
+  (G5Caller (tag str) (ub (pair str (list str))) (al str) (tmp str) (metal (list str)) (rflags (list str)))
+  (G5EmitPtx (tag str) (tmp str))
+  (G5FrameGuards (tag str) (cc str) (al str) (tmp str) (rflags (list str)))
+  (G5FrameTrace (tag str) (ub (pair str (list str))) (tmp str) (rflags (list str))
+                (metal (list str)) (ptx (list str)) (cell str) (drv str)))
+
+(def- g5-task-tag ((task Gate5Task)) -> str
+  (match task
+    ((G5NonPtx tag _ _ _ _) tag)
+    ((G5Caller tag _ _ _ _ _) tag)
+    ((G5EmitPtx tag _) tag)
+    ((G5FrameGuards tag _ _ _ _) tag)
+    ((G5FrameTrace tag _ _ _ _ _ _ _) tag)))
+
+(def- exec-gate5-task! ((task Gate5Task)) -> str (!io !fs !fs-ro !exec !try)
+  (match task
+    ((G5NonPtx _ cc obj label fl)
+     (check-one-nonptx! cc obj label fl)
+     "ok")
+    ((G5Caller _ ub al tmp metal rflags)
+     (run-fake-driver! ub tmp metal (append rflags (fixtures/caller-objs! al tmp)) "c8b_caller"
+                       (fixtures/caller-table-src "ext/ml/alien_ml_rt.c") "C8B_CALLER_OK")
+     (if (fixtures/run-caller-memcheck! (sh/path-join tmp "c8b_caller")) "vg" "novg"))
+    ((G5EmitPtx _ tmp)
+     (let ((ptx (ch/emit-ptx-overlays! tmp (list "ptx"))))
+       (chk! "generated PTX overlay emission failed" (stringp ptx))
+       (str ptx)))
+    ((G5FrameGuards _ cc al tmp rflags)
+     (trace-fixtures/run-frame-guards! cc al tmp rflags)
+     "ok")
+    ((G5FrameTrace tag ub tmp rflags metal ptx cell drv)
+     (trace-fixtures/run-frame-trace-with! ub tmp rflags metal ptx tag cell drv)
+     "ok")))
+
+;; Monitored one-shot worker: runs one Gate5Task under xa-try and reports done/fail to parent.
+(def- gate5-worker! ((parent any) (task Gate5Task)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tag (g5-task-tag task))
+         (tr (xa-try (lambda () (exec-gate5-task! task)))))
+    (if (eq (at tr 0) 'ok)
+      (send parent (vec 'g5-done (self) tag (str (at tr 1))))
+      (send parent (vec 'g5-fail (self) tag (str (at tr 1)))))
+    0))
+
+;; Spawn pending tasks while live < max-jobs and no error has occurred. Returns #(rem active live).
+(def- g5-dispatch! ((rem (list Gate5Task)) (active (map any str)) (live i64) (max-jobs i64) (err (? str)))
+    -> (tuple (list Gate5Task) (map any str) i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (or (not (null err)) (null rem) (fx>= live max-jobs))
+    (vec rem active live)
+    (let* ((task (car rem))
+           (tag (g5-task-tag task))
+           (w (spawn gate5-worker! (list (self) task))))
+      (monitor w)
+      (g5-dispatch! (cdr rem) (put active w tag) (fx+ live 1) max-jobs err))))
+
+;; Bounded monitored actor loop for Gate 5. Always drains every live worker before returning so
+;; tmp cleanup never races with a running child compiler. When "ptx" completes and trace-objs is
+;; present, immediately enqueues c8b_frame_trace_ptx. Returns whether caller Memcheck ran.
+(def- run-gate5-pool! ((rem (list Gate5Task)) (active (map any str)) (done (map any bool))
+                       (live i64) (max-jobs i64) (err (? str)) (vg bool)
+                       (ub (pair str (list str))) (tmp str) (rflags (list str)) (metal (list str))
+                       (trace-objs (? (pair str str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st (g5-dispatch! rem active live max-jobs err))
+         (rem1 (at st 0))
+         (act1 (at st 1))
+         (live1 (at st 2)))
+    (if (fx<= live1 0)
+      (if (null err) vg (error (str err)))
+      (let ((ev (recv-match
+                  ((vec 'g5-done pid tag val) :when (has act1 pid) (vec 'done pid tag val))
+                  ((vec 'g5-fail pid tag emsg) :when (has act1 pid) (vec 'fail pid tag emsg))
+                  ((list 'down pid reason) :when (has act1 pid) (vec 'down pid reason)))))
+        (cond
+          ((eq (at ev 0) 'done)
+           (let* ((pid (at ev 1))
+                  (tag (str (at ev 2)))
+                  (val (str (at ev 3)))
+                  (vg1 (if (and (equal tag "c8b_caller") (equal val "vg")) t vg))
+                  (next-rem (if (and (equal tag "ptx") (not (null trace-objs)) (null err))
+                              (cons (G5FrameTrace "c8b_frame_trace_ptx" ub tmp rflags metal
+                                                  (ch/ptx-overlay-cppflags val)
+                                                  (str (car trace-objs)) (str (cdr trace-objs)))
+                                    rem1)
+                              rem1)))
+             (run-gate5-pool! next-rem act1 (put done pid t) live1 max-jobs err vg1 ub tmp rflags metal trace-objs)))
+          ((eq (at ev 0) 'fail)
+           (let* ((pid (at ev 1))
+                  (tag (str (at ev 2)))
+                  (emsg (str (at ev 3)))
+                  (next-err (if (null err) (cat tag ": " emsg) err)))
+             (run-gate5-pool! rem1 act1 (put done pid t) live1 max-jobs next-err vg ub tmp rflags metal trace-objs)))
+          (t
+           (let* ((pid (at ev 1))
+                  (reason (at ev 2))
+                  (tag (if (has act1 pid) (get act1 pid) "worker"))
+                  (next-err (if (and (null err) (not (has done pid)))
+                              (cat tag " worker crashed: " (str reason))
+                              err)))
+             (run-gate5-pool! rem1 (del act1 pid) (del done pid) (fx- live1 1) max-jobs next-err vg
+                              ub tmp rflags metal trace-objs))))))))
+
+;; Resolve non-PTX -Werror compilers ("gcc" "clang") into (name . resolved-path-or-nil) pairs.
+(def- resolve-nonptx-ccs ((ccs (list str))) -> (list (pair str (? str))) (!fs-ro !exec)
+  (if (null ccs) nil (cons (cons (car ccs) (cc-path (car ccs))) (resolve-nonptx-ccs (cdr ccs)))))
+
+;; Build per-compiler with/without C8B non-PTX -Werror tasks using disjoint object paths.
+(def- nonptx-tasks ((ccs (list (pair str (? str)))) (tmp str) (defs (list str)) (no-c8b (list str)))
+    -> (list Gate5Task)
+  (if (null ccs)
+    nil
+    (let ((nm (car (car ccs))) (cc (cdr (car ccs))))
+      (if (null cc)
+        (nonptx-tasks (cdr ccs) tmp defs no-c8b)
+        (cons (G5NonPtx (cat "nonptx_" nm "_with") (str cc) (sh/path-join tmp (cat "nonptx_" nm "_with.o"))
+                        "with C8B leaves" defs)
+              (cons (G5NonPtx (cat "nonptx_" nm "_without") (str cc) (sh/path-join tmp (cat "nonptx_" nm "_without.o"))
+                              "without C8B leaves" no-c8b)
+                    (nonptx-tasks (cdr ccs) tmp defs no-c8b)))))))
+
+;; Print deterministic Gate 5a summary lines after the pool completes.
+(def- print-nonptx-summary! ((ccs (list (pair str (? str))))) -> bool !io
+  (if (null ccs)
+    t
+    (let ((nm (car (car ccs))) (cc (cdr (car ccs))))
+      (if (null cc)
+        (print (cat "[SKIP] non-PTX -Werror check: " nm " not installed"))
+        (print (cat "[OK] Gate 5a: non-PTX alien_ml_rt.c is -Wall -Wextra -Werror clean with and without C8B: "
+                    (str cc))))
+      (print-nonptx-summary! (cdr ccs)))))
 
 ;; Emits each leaf batch selector into dir and concatenates the resulting -D defines and object paths.
 (def- emit-batches! ((sels (list str)) (dir str) (acc (list str))) -> (list str) (!fs !fs-ro !exec)
@@ -860,40 +995,43 @@
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) marker)))
       t)))
 
-;; Run the Alien frame-trace driver on the plain and generated-PTX builds of the runtime, and the span checks of
-;; the frame leaves. The driver reads struct offsets with readelf, or with dwarfdump on macOS.
-(def- run-frame-traces! ((ub (pair str (list str))) (al str) (vf str) (tmp str) (metal (list str)) (rflags (list str))
-                         (ptx (list str))) -> bool (!io !fs !fs-ro !exec)
-  (trace-fixtures/run-frame-guards! (car ub) al tmp rflags)
-  (if (and (null metal) (null (sh/which "readelf")))
-    (print "[SKIP] Gate 5c: readelf not found")
-    (progn
-      (trace-fixtures/run-frame-trace! ub al vf tmp rflags metal nil "c8b_frame_trace")
-      (trace-fixtures/run-frame-trace! ub al vf tmp rflags metal ptx "c8b_frame_trace_ptx")
-      (print "[OK] Gate 5c: the call-frame trace, capture repeats and generated-image load cleanup match their checks")))
-  t)
-
-;; Check non-PTX builds first, then link the fake driver with the private leaves under trapping UBSan.
-(def- run-e2e-caller! ((ub (pair str (list str))) (al str) (vf str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+;; Run Gate 5a (non-PTX -Werror), Gate 5b (caller driver + Memcheck), PTX overlay emission, and
+;; Gate 5c (frame guards + plain/PTX call-frame traces) concurrently across a bounded monitored actor pool.
+(def- run-e2e-caller! ((ub (pair str (list str))) (al str) (vf str) (tmp str))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((ldir (sh/path-join tmp "e2e_leaves"))
          (_mk (sh/mkdir-p ldir))
          (rflags (cons "-DALIEN_ML_NO_GEN_MSL=1" (private-leaf-flags! ldir)))
          ;; Apple headers declare external Metal functions. Compile the no-MSL stubs as C, not Objective-C.
          (metal (if (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin")
                   (list "-x" "c" "ext/ml/rt_metal_ops.m" "-x" "none") nil))
-         (_nw (check-nonptx-werror! (list "gcc" "clang") tmp (only-defs rflags nil)))
-         (_caller (run-fake-driver! ub tmp metal (append rflags (fixtures/caller-objs! al tmp)) "c8b_caller"
-                                    (fixtures/caller-table-src "ext/ml/alien_ml_rt.c") "C8B_CALLER_OK"))
-         (vg (fixtures/run-caller-memcheck! (sh/path-join tmp "c8b_caller")))
-         (ptx (ch/emit-ptx-overlays! tmp (list "ptx")))
-         (_ptx (chk! "generated PTX overlay emission failed" (stringp ptx))))
+         (defs (only-defs rflags nil))
+         (no-c8b (drop-c8b-flag defs nil))
+         (ccs (resolve-nonptx-ccs (list "gcc" "clang")))
+         (have-trace (or (not (null metal)) (not (null (sh/which "readelf")))))
+         (trace-objs (if have-trace (trace-fixtures/build-shared-trace-objs! al vf tmp) nil))
+         (jobs (gate5-jobs))
+         ;; Schedule longest builds + fast PTX generator first so c8b_frame_trace_ptx starts early.
+         (tasks (append (list (G5Caller "c8b_caller" ub al tmp metal rflags)
+                              (G5EmitPtx "ptx" tmp))
+                        (if (not (null trace-objs))
+                          (list (G5FrameTrace "c8b_frame_trace" ub tmp rflags metal nil
+                                              (str (car trace-objs)) (str (cdr trace-objs))))
+                          nil)
+                        (nonptx-tasks ccs tmp defs no-c8b)
+                        (list (G5FrameGuards "c8b_frame_guards" (car ub) al tmp rflags))))
+         (vg (run-gate5-pool! tasks (make-map) (make-map) 0 jobs nil nil ub tmp rflags metal trace-objs)))
+    (print-nonptx-summary! ccs)
     (print (cat "[OK] Gate 5b: all 5 real C dispatchers passed launch, upload and error-precedence checks; trapping UBSan covers"
                 " the runtime" (if vg ", Memcheck covers the program" "")))
-    (run-frame-traces! ub al vf tmp metal rflags (ch/ptx-overlay-cppflags (str ptx)))
+    (if have-trace
+      (print "[OK] Gate 5c: the call-frame trace, capture repeats and generated-image load cleanup match their checks")
+      (print "[SKIP] Gate 5c: readelf not found"))
     t))
 ;; Main certification entrypoint.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((clean (null (sys-lstat "ext/ml/build")))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_j (gate5-jobs))
+         (clean (null (sys-lstat "ext/ml/build")))
          (tmp (sh/mktemp-dir "m18_c8b_fs_"))
          (_t (chk! "mktemp-dir failed" (stringp tmp)))
          (tr (xa-try
