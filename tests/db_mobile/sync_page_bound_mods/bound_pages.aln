@@ -1,0 +1,134 @@
+;;; Exact-fill pages, message-limit borders, refused/halved pushes and resumed passes.
+
+(module sync_page_bound_mods.bound_pages
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.log :as lg)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_page_bound_mods.bound_basics :only (cases text ver live-gran replica header ask ROOMY resp-of plain-answer with-rows charged charged-all body-table body-row body-rows ordered-keys part-items))
+  (export filling asks pushed first-page answered page-borders refused failed refused-push to-push repeated-passes)
+
+  ;; Rows 1..k that together charge `total` bytes (row k takes the remainder); an odd total starts with an empty row,
+  ;; whose charge is odd.
+  (def filling ((mt val/MobileTable) (k i64) (total i64)) -> (list sy/SyncRow)
+    (let* ((head (if (fx= (fxmod total 2) 1) (list (live-gran 0 (vec))) nil))
+           (rest0 (fx- total (charged-all mt head 0)))
+           (share (fx/ rest0 k))
+           (unit (charged mt (body-row 1 0)))
+           (n (fx/ (fx- share unit) 2))
+           (firsts (body-rows 1 (fx- k 1) n))
+           (left (fx- rest0 (charged-all mt firsts 0)))
+           (rows (append head (append firsts (list (body-row k (fx/ (fx- left unit) 2)))))))
+      (f/chk "rows fill the page exactly" (fx= (charged-all mt rows 0) total))
+      rows))
+
+  ;; Items that a step asks for, nil when it sends no request, and number of rows in its push, or -1.
+  (def asks ((st sy/PassStep)) -> (list sy/SyncReqItem) (match st ((sy/PassSendReq _ req _ _) (sy/syncreq-items req)) (_ nil)))
+  (def pushed ((st sy/PassStep)) -> i64 (match (asks st) ((cons (sy/ReqPush _ rs) _) (len rs)) (_ -1)))
+
+  ;; First request of a's pass with b whose items are not summaries, after answering the ones before it.
+  (def first-page ((a sy/SyncReplica) (b sy/SyncReplica)) -> sy/PassStep
+    (summaries b (f/must "start" (sy/sync-pass-start a "b" 1 50)) 20))
+
+  ;; Answer root, child and key queries until the pass asks for or sends rows.
+  (def- summaries ((b sy/SyncReplica) (st sy/PassStep) (fuel i64)) -> sy/PassStep
+    (match st
+      ((sy/PassSendReq p req a _)
+       (match (car (sy/syncreq-items req))
+         ((or (sy/ReqRoots) (sy/ReqChildren _ _) (sy/ReqKeys _ _))
+          (if (fx<= fuel 0) st (summaries b (sy/sync-pass-on-resp a p "b" (plain-answer b req) 5000) (fx- fuel 1))))
+         (_ st)))
+      (_ st)))
+
+  ;; Rows in the answer that b (storing its merges) gives to the request in st, or -1.
+  (def answered ((b sy/SyncReplica) (st sy/PassStep)) -> i64
+    (match (f/last (part-items (ask b (asks st) (ROOMY)))) ((sy/AnsRows _ _ rs _) (len rs)) ((sy/AnsRowsFor _ its _) (len its))
+      (_ -1)))
+
+  ;; Request for every key of rep in mixed-key order, as a step.
+  (def- slice-of ((rep sy/SyncReplica)) -> sy/PassStep
+    (match (f/must "start" (sy/sync-pass-start rep "b" 1 50))
+      ((sy/PassSendReq p _ r _) (sy/PassSendReq p (sy/make-syncreq (header rep) (list (sy/ReqRowsFor 1 (ordered-keys rep)))) r nil))
+      (_ (error "FAIL: no pass"))))
+
+  ;; The rows that end a page do not depend on what the other side may do with them: a push, an answer and a slice hold as
+  ;; many rows as the message limit allows, although all of them together exceed the log frame of a side without them.
+  (def page-borders () -> bool
+    (let* ((tbls (list (body-table))) (none (replica 2 tbls)) (n 9) (size 285000)
+           (rows (body-rows 1 12 size)) (a (with-rows (replica 1 tbls) 1 rows))
+           (other (with-rows none 1 (list (body-row 500 3)))))
+      (cases f/chk 2
+        ("these pages exceed a log frame" (fx> (sy/sync-merge-frame-bytes none
+           (sy/syncreplica-tables (with-rows none 1 (f/take n rows)))) (lg/ADML-MAX-FRAME-BYTES)))
+        ("a push ends at the message limit" (fx= (pushed (first-page a none)) n))
+        ("an answer ends at the message limit" (fx= (answered a (first-page none a)) n))
+        ("a rows-for answer ends at the message limit" (fx= (answered a (slice-of a)) n))
+        ("a slice ends at the message limit" (let ((k (pushed (first-page a other)))) (or (fx= k n) (fx= k (fx- n 1))))))))
+
+  ;; Step after a refusal of the request in st with capacity-exceeded.
+  (def refused ((st sy/PassStep)) -> sy/PassStep
+    (match st
+      ((sy/PassSendReq p req a _) (sy/sync-pass-on-resp a p "b"
+                                                        (sy/make-syncresp (sy/syncreq-hdr req) (sy/RespCapacityExceeded) nil) 5000))
+      (_ st)))
+
+  ;; Error code of a failed step, or 0.
+  (def failed ((st sy/PassStep)) -> i64 (match st ((sy/PassFailed _ e _) (sy/sync-err-code e)) (_ 0)))
+
+  ;; Rows in each push of the pass from st on, with b storing what it gets, newest first.
+  (def- pushes ((st sy/PassStep) (b sy/SyncReplica) (fuel i64) (acc (list i64))) -> (list i64)
+    (match st
+      ((sy/PassSendReq p req a _)
+       (let* ((r (sy/sync-respond b req 5000 10000)) (n (pushed st)))
+         (if (fx<= fuel 0) (error "FAIL: pass does not finish")
+           (pushes (sy/sync-pass-on-resp a p "b" (resp-of r) 5000) (sy/respondresult-replica r) (fx- fuel 1)
+                   (if (fx> n 0) (cons n acc) acc)))))
+      ((sy/PassDone _ _ _) acc)
+      (_ (error "FAIL: pass does not finish"))))
+
+  ;; A refused push is sent again with half as many bytes until a single row is refused; any other refused request ends the
+  ;; pass. The limit is in bytes, so small rows that follow large ones fill their pushes again.
+  (def refused-push () -> bool
+    (let* ((tbls (list (body-table))) (a (with-rows (replica 1 tbls) 1 (body-rows 1 9 10)))
+           (none (replica 2 tbls)) (s9 (first-page a none)) (s4 (refused s9)) (s2 (refused s4)) (s1 (refused s2))
+           (small (with-rows (replica 1 tbls) 1 (body-rows 1 60 10)))
+           (ks (ordered-keys small)) (big (with-rows small 1 (big-rows (f/take 3 ks)))) (all (first-page big none)))
+      (cases f/chk 2
+        ("9, 4, 2, 1 rows" (and (fx= (pushed s9) 9) (fx= (pushed s4) 4) (fx= (pushed s2) 2) (fx= (pushed s1) 1)))
+        ("a refusal uses a round trip" (match (refused (summaries none (f/must "start" (sy/sync-pass-start a "b" 1 2)) 20))
+           ((sy/PassPaused _ _ _) t) (_ nil)))
+        ("one refused row ends the pass" (fx= (failed (refused s1)) 16))
+        ("a refused slice ends the pass" (fx= (failed (refused (first-page a (with-rows (replica 2 tbls) 1 (list (body-row 500 3)))))) 16))
+        ("three large rows, then small ones" (fx= (pushed all) 60))
+        ("large rows one by one, all small ones in one push" (equal (reverse (pushes (refused all) none 30 nil)) (list 1 1 58))))))
+
+  ;; Rows of 800,000 bytes with these keys, newer than those of body-row, sharing one text buffer.
+  (def- big-rows ((ks (list i64))) -> (list sy/SyncRow)
+    (let ((s (text 800000))) (f/map-list (lambda ((k i64)) -> sy/SyncRow (f/gran-row k (ver 300) (vec (dbt/DbText s)))) ks)))
+
+  ;; Manager and step of the pass with `peer`, started or resumed in mgr, up to its first request that pushes rows.
+  (def to-push ((mgr sy/SyncManager) (a sy/SyncReplica) (b sy/SyncReplica) (peer str)) -> (pair sy/SyncManager sy/PassStep)
+    (let ((r (f/must "pass" (sy/sync-mgr-start-or-resume mgr a peer 1 100)))) (push-from (car r) (cdr r) b peer 20)))
+
+  ;; Deliver answers until a request pushes rows or the pass ends.
+  (def- push-from ((mgr sy/SyncManager) (st sy/PassStep) (b sy/SyncReplica) (peer str) (fuel i64)) -> (pair sy/SyncManager
+                                                                                                            sy/PassStep)
+    (match st
+      ((sy/PassSendReq _ req a _)
+       (if (or (fx> (pushed st) 0) (fx<= fuel 0)) (cons mgr st)
+         (let* ((o (sy/sync-mgr-on-resp mgr a peer (plain-answer b req) 5000)) (next (cdr o)))
+           (if (null next) (error "FAIL: answer not taken") (push-from (car o) next b peer (fx- fuel 1))))))
+      (_ (cons mgr st))))
+
+  ;; Nothing is remembered between passes, and a pass that is resumed repeats its request: a connection that breaks costs no
+  ;; more than with earlier builds. Three new passes, then the last one resumed three times.
+  (def repeated-passes () -> bool
+    (let* ((tbls (list (body-table))) (a (with-rows (replica 1 tbls) 1 (body-rows 1 200 10))) (b (replica 2 tbls)))
+      (repeated a b (sy/sync-mgr-empty) 1)))
+  (def- repeated ((a sy/SyncReplica) (b sy/SyncReplica) (mgr sy/SyncManager) (n i64)) -> bool
+    (or (fx> n 6)
+        (let ((r (if (fx<= n 3) (to-push (sy/sync-mgr-abort mgr "x") a b "x")
+                     (f/must "resume" (sy/sync-mgr-start-or-resume mgr a "x" 1 100)))))
+          (and (f/want (cat "rows in push " (str n)) 64 (pushed (cdr r))) (repeated a b (car r) (fx+ n 1))))))
+)
