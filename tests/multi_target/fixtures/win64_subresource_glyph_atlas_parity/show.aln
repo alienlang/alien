@@ -1,0 +1,97 @@
+;;; Checked transcript lines and byte helpers for the subresource and glyph atlas parity fixtures.
+;;; A program can print a case only through `check`, which prints the value that the library computed, never a constant.
+;;; A wrong case does not stop the program: `finish` prints every line and then fails, so each fault shows under its name.
+
+(module show
+  (import result :as res)
+  (import str :as s)
+  (export check hex pat rep flag num outcome attempt finish
+         u8-sum u8-hex guard-ok make-guarded u8-copy u8-eq)
+
+  ;; One case: the computed text beside its name when it equals the independent answer, else a line that starts with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+
+  ;; Lowercase hex of bytes, or `empty`, which is how several functions refuse their input.
+  (def hex ((b str)) -> str (if (equal b "") "empty" (s/bytes-to-hex b)))
+
+  ;; Append the bytes i to n of the pattern i mod 251.
+  (def- pat-from ((b !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= i n) (strbuf-to-str b) (pat-from (strbuf-push-byte! b (fxmod i 251)) (fx+ i 1) n)))
+
+  ;; n bytes of the pattern i mod 251.
+  (def pat ((n i64)) -> str (pat-from (strbuf-new n) 0 n))
+
+  ;; Append n copies of byte v.
+  (def- rep-from ((b !strbuf) (n i64) (v i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str b) (rep-from (strbuf-push-byte! b v) (fx- n 1) v)))
+
+  ;; n copies of byte 120 ('x').
+  (def rep ((n i64)) -> str (rep-from (strbuf-new n) n 120))
+
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+
+  ;; Text of a number.
+  (def num ((n i64)) -> str (str n))
+
+  ;; Bytes or the exact error text of a result.
+  (def outcome ((r (res/Result str str))) -> str (match r ((res/Ok b) (cat "ok " (hex b))) ((res/Err e) (cat "err " e))))
+
+  ;; Text that f returns, or the text of the error that it raises.
+  (def attempt ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised " (s/rstrip-nl (str (at r 1)))))))
+
+  ;; Print every case and a last line that shows that nothing is missing. The exit code is 1 when a case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0))))
+
+  ;; Sum of the bytes of a mutable byte vector in [0, n).
+  (def- sum-go ((v u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sum-go v (fx+ i 1) n (fx+ acc (u8-vec-ref v i)))))
+
+  ;; Text of the byte sum of the first n bytes of v.
+  (def u8-sum ((v u8-vec) (n i64)) -> str (str (sum-go v 0 n 0)))
+
+  ;; Lowercase hex of the bytes of a mutable byte vector in [lo, hi).
+  (def- hex-go ((v u8-vec) (i i64) (hi i64) (sb !strbuf)) -> str
+    (if (fx>= i hi) (strbuf-to-str sb)
+      (hex-go v (fx+ i 1) hi (strbuf-push-str! sb (s/bytes-to-hex (bytes-byte (u8-vec-ref v i)))))))
+
+  ;; Hex of the bytes of v in [lo, hi).
+  (def u8-hex ((v u8-vec) (lo i64) (hi i64)) -> str (hex-go v lo hi (strbuf-new 64)))
+
+  ;; True when the bytes of v in [lo, hi) are all 0x5a.
+  (def- guard-go ((v u8-vec) (i i64) (hi i64)) -> bool
+    (if (fx>= i hi) t (and (fx= (u8-vec-ref v i) 90) (guard-go v (fx+ i 1) hi))))
+
+  ;; True when the bytes of v in [lo, hi) are all 0x5a.
+  (def guard-ok ((v u8-vec) (lo i64) (hi i64)) -> bool (guard-go v lo hi))
+
+  ;; Fill the bytes of v in [0, n) with the guarded pattern in one linear pass: the body
+  ;; holds (i mod 251) plus 1 (non-zero) and the last 16 bytes hold 0x5a guards.
+  (def- fill-guarded-go ((v !u8-vec) (i i64) (n i64) (body i64)) -> !u8-vec
+    (if (fx>= i n) v
+      (fill-guarded-go (u8-vec-set v i (if (fx< i body) (fx+ (fxmod i 251) 1) 90)) (fx+ i 1) n body)))
+
+  ;; Make a mutable byte vector of len n whose body is the pattern i mod 251 plus 1 (non-zero)
+  ;; and whose last 16 bytes are 0x5a guards. The body length is n minus 16.
+  (def make-guarded ((n i64)) -> !u8-vec
+    (let ((body (fx- n 16)))
+      (fill-guarded-go (u8-vec-make n 0) 0 n body)))
+
+  ;; Copy of the bytes of v in [0, n).
+  (def- copy-go ((v u8-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out (copy-go v (u8-vec-set out i (u8-vec-ref v i)) (fx+ i 1) n)))
+
+  ;; Copy of the bytes of v in [0, n).
+  (def u8-copy ((v u8-vec) (n i64)) -> u8-vec (copy-go v (u8-vec-make n 0) 0 n))
+
+  ;; True when the first n bytes of two vectors are equal.
+  (def- eq-go ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (fx= (u8-vec-ref a i) (u8-vec-ref b i)) (eq-go a b (fx+ i 1) n))))
+
+  ;; True when the first n bytes of two vectors are equal.
+  (def u8-eq ((a u8-vec) (b u8-vec) (n i64)) -> bool (eq-go a b 0 n)))
