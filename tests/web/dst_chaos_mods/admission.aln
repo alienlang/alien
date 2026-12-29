@@ -1,0 +1,94 @@
+;;; tests/web/dst_chaos_mods/admission.aln -- dst_chaos LiveAdmissionController mint/consume/bind/release/crash storm helper for tests/web/server/dst_chaos_test.aln.
+
+(module dst_chaos_mods.admission
+  (export test-admission-storm)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.live :as live)
+  (import web.live_acr :as lacr)
+  (import dst_chaos_mods.common :only (chk nap drain-mailbox wait-downs collect-reports))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. LiveAdmissionController mint/consume/bind/release/crash storm
+  ;; ---------------------------------------------------------------------------
+
+  ;; One lease owner: consume grant gid, then (by mode) release, crash, hand off to a crashing worker, or exit holding it.
+  (def- adm-owner ((main (pid sym)) (adm (pid lacr/AdmCmd)) (i i64) (mode i64)) -> bool (!io !actors)
+    (let ((r (lacr/live-admission-consume adm (cat "g" (str i)) (cat "p" (str (fxmod i 5))) (cat "s" (str i)) "v" "https://app"
+               (cat "t" (str (fxmod i 2))) 100)))
+      (match r
+        ((res/Err _) (send main 'done))
+        ((res/Ok sl)
+         (nap (fxmod (fx* i 7) 23))
+         (cond
+           ((fx= mode 0)
+            (let ((ok (lacr/live-admission-release adm (lacr/slotlease-id sl))))
+              (send main (if ok 'done 'bad-release))))
+           ((fx= mode 1) (send main 'done) (error "owner crash while holding lease"))
+           ((fx= mode 2)
+            (let (((w (pid sym)) (spawn (lambda () (progn (nap (fxmod (fx* i 13) 31)) (error "worker crash"))) nil)))
+              (if (lacr/live-admission-bind adm (lacr/slotlease-id sl) w)
+                (send main 'done)
+                (send main 'bad-bind))))
+           (t (send main 'done)))))))
+
+  ;; Spawn n monitored owner actors (modes cycling 0..3), returning their pids.
+  (def- spawn-owners ((main (pid sym)) (adm (pid lacr/AdmCmd)) (i i64) (n i64) (acc (list (pid sym)))) -> (list (pid sym)) (!io !actors)
+    (if (fx>= i n)
+      acc
+      (let (((p (pid sym)) (spawn (lambda () (adm-owner main adm i (fxmod i 4))) nil)))
+        (monitor p)
+        (spawn-owners main adm (fx+ i 1) n (cons p acc)))))
+
+  ;; Mint grants g0..g(n-1) (5 principals, 30 s TTL) and count how many the controller accepted.
+  (def- mint-loop ((adm (pid lacr/AdmCmd)) (i i64) (n i64) (ok i64)) -> i64 (!io !actors)
+    (if (fx>= i n)
+      ok
+      (let ((g (live/make-attachgrant (cat "g" (str i)) (cat "p" (str (fxmod i 5))) (cat "s" (str i)) "v" "https://app" 1000)))
+        (mint-loop adm (fx+ i 1) n (if (lacr/live-admission-mint adm g 100) (fx+ ok 1) ok)))))
+
+  ;; Poll stats k times while the storm runs; every sample must respect the global cap.
+  (def- poll-stats ((adm (pid lacr/AdmCmd)) (k i64) (cap i64)) -> bool (!io !actors)
+    (if (fx<= k 0)
+      t
+      (let ((s (lacr/live-admission-stats adm)))
+        (and (chk (cat "adm-stats-within-cap " (str s)) (and (fx>= s 0) (fx<= s cap)))
+             (progn (nap 3) (poll-stats adm (fx- k 1) cap))))))
+
+  ;; Admission storm: 64 owners racing for 3-per-principal / 16-global slots with releases, crashes, and handoffs.
+  (def test-admission-storm () -> bool (!io !actors)
+    (let* ((adm (lacr/live-admission-start 3 16))
+           (minted (mint-loop adm 0 64 0))
+           (overflow (lacr/live-admission-mint adm (live/make-attachgrant "g-over" "p0" "so" "v" "https://app" 1000) 100))
+           (expired (lacr/live-admission-mint adm (live/make-attachgrant "gx" "p0" "sx" "v" "https://app" 50) 100))
+           ((me (pid sym)) (self))
+           (owners (spawn-owners me adm 0 64 nil))
+           (caps-ok (poll-stats adm 20 16))
+           (bad (collect-reports 64 0 (fx+ (net/acr-monotonic-ns) 20000000000)))
+           (missing (wait-downs 64 (fx+ (net/acr-monotonic-ns) 20000000000)))
+           (_w (nap 300))
+           (final (lacr/live-admission-stats adm))
+           (replay (lacr/live-admission-consume adm "g0" "p0" "s0" "v" "https://app" "t0" 100))
+           (late-exp (lacr/live-admission-mint adm (live/make-attachgrant "gl" "p1" "sl" "v" "https://app" 150) 100))
+           (late-consume (lacr/live-admission-consume adm "gl" "p1" "sl" "v" "https://app" "t1" 200))
+           (fresh (lacr/live-admission-mint adm (live/make-attachgrant "gf" "p2" "sf" "v" "https://app" 1000) 100))
+           (mine (lacr/live-admission-consume adm "gf" "p2" "sf" "v" "https://app" "t1" 100))
+           (rel-ok (match mine ((res/Ok sl) (lacr/live-admission-release adm (lacr/slotlease-id sl))) ((res/Err _) nil)))
+           (rel-twice (match mine ((res/Ok sl) (lacr/live-admission-release adm (lacr/slotlease-id sl))) ((res/Err _) t)))
+           (final2 (lacr/live-admission-stats adm)))
+      (lacr/live-admission-stop adm)
+      (drain-mailbox)
+      (and (chk "adm-all-64-minted" (fx= minted 64))
+           (chk "adm-grant-table-cap-4x-global" (not overflow))
+           (chk "adm-expired-mint-rejected" (not expired))
+           (chk "adm-storm-caps" caps-ok)
+           (chk (cat "adm-storm-no-bad-reports " (str bad)) (fx= bad 0))
+           (chk "adm-storm-owners-exit" (fx= missing 0))
+           (chk (cat "adm-storm-all-slots-released " (str final)) (fx= final 0))
+           (chk "adm-single-use-replay-rejected" (match replay ((res/Err _) t) ((res/Ok _) nil)))
+           (chk "adm-late-consume-expired" (and late-exp (match late-consume ((res/Err _) t) ((res/Ok _) nil))))
+           (chk "adm-fresh-consume-release" (and fresh rel-ok (not rel-twice)))
+           (chk "adm-final-zero" (fx= final2 0)))))
+
+)

@@ -1,0 +1,127 @@
+;;; tests/web/dst_chaos_mods/cdc.aln -- dst_chaos CdcBroker publisher/subscriber chaos and stale resync regression helper for tests/web/server/dst_chaos_test.aln.
+
+(module dst_chaos_mods.cdc
+  (export test-cdc-chaos test-cdc-stale-ack)
+
+  (import acr_net :as net)
+  (import web.live_acr :as lacr)
+  (import dst_chaos_mods.common :only (chk nap wait-done drain-mailbox))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. CdcBroker publisher/subscriber chaos + stale resync regression
+  ;; ---------------------------------------------------------------------------
+
+  ;; Publish contiguous commit batches tx=from..to on shard (prev-tx = tx-1), napping every 7 commits.
+  (def- cdc-publisher ((main (pid sym)) (brk (pid lacr/CdcCmd)) (shard i64) (tx i64) (to i64)) -> bool (!io !actors)
+    (if (fx> tx to)
+      (send main 'done)
+      (progn
+        (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch shard tx (fx- tx 1) (list (cat "row" (str tx)))))
+        (if (fx= (fxmod tx 7) 0) (nap 1) nil)
+        (cdc-publisher main brk shard (fx+ tx 1) to))))
+
+  ;; Subscriber state machine: verifies per-shard contiguity, resyncs to every advertised gap target, and replenishes
+  ;; credits when ack is t (slow subscribers never ack). Reports sid*10^9 + heads (shard0*1000 + shard1), or -1 on a
+  ;; contiguity violation, to the integer report channel rp once the stream has been idle for 1.5 s.
+  (def- cdc-sub-loop ((rp (pid i64)) (brk (pid lacr/CdcCmd)) (sid i64) (heads (map i64 i64)) (ack bool) (crash-at i64) (seen i64))
+    -> bool (!io !actors)
+    (if (and (fx> crash-at 0) (fx>= seen crash-at))
+      (error "subscriber crash mid-stream")
+      (recv-match
+        ((lacr/CdcBatch b)
+         (let* ((sh (lacr/dbcommitbatch-shard b))
+                (last (get-or heads sh 0)))
+           (if (or (not (fx= (lacr/dbcommitbatch-prev-tx b) last)) (fx<= (lacr/dbcommitbatch-tx b) last))
+             (send rp -1)
+             (progn
+               (if ack (lacr/cdc-ack-credits brk sid 1) nil)
+               (cdc-sub-loop rp brk sid (put heads sh (lacr/dbcommitbatch-tx b)) ack crash-at (fx+ seen 1))))))
+        ((lacr/CdcGap sh ls tgt)
+         (if (fx<= tgt (get-or heads sh 0))
+           (send rp -1)
+           (progn
+             (lacr/cdc-ack-resync brk sid sh tgt)
+             (if ack (lacr/cdc-ack-credits brk sid 4) nil)
+             (cdc-sub-loop rp brk sid (put heads sh tgt) ack crash-at (fx+ seen 1)))))
+        ((:after 1500)
+         (send rp (fx+ (fx* sid 1000000000) (fx+ (fx* (get-or heads 0 0) 1000) (get-or heads 1 0))))))))
+
+  ;; Collect n integer subscriber reports into (sid -> encoded heads); violations/idles/timeouts land under key -1.
+  (def- collect-cdc ((n i64) (acc (map i64 i64)) (dl-ns i64)) -> (map i64 i64) (!io !actors)
+    (if (fx<= n 0)
+      acc
+      (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+        (if (fx<= rem 0)
+          (put acc -1 3)
+          (recv-match
+            (v :when (numberp v)
+             (if (fx< v 0)
+               (collect-cdc (fx- n 1) (put acc -1 (fx- 0 v)) dl-ns)
+               (collect-cdc (fx- n 1) (put acc (fx/ v 1000000000) (fxmod v 1000000000)) dl-ns)))
+            ((:after rem) (put acc -1 3)))))))
+
+  ;; Spawn a subscriber actor reporting on rp and register it with the broker under sid.
+  (def- spawn-sub ((rp (pid i64)) (brk (pid lacr/CdcCmd)) (sid i64) (cr i64) (ack bool) (crash-at i64)) -> (pid lacr/CdcEvent) (!io !actors)
+    (let (((p (pid lacr/CdcEvent)) (spawn (lambda () (cdc-sub-loop rp brk sid (map) ack crash-at 0)) nil)))
+      (lacr/cdc-subscribe brk sid p cr)
+      p))
+
+  ;; Chaos: 2 shards x 2 publishers-in-sequence, fast/slow/zero-credit/crashing subscribers, then watermark sweeps.
+  (def test-cdc-chaos () -> bool (!io !actors !try)
+    (let* ((brk (lacr/cdc-broker-start))
+           ((me (pid sym)) (self))
+           ((rp (pid i64)) (self))
+           (fast (spawn-sub rp brk 1 64 t 0))
+           (slow (spawn-sub rp brk 2 2 nil 0))
+           (zero (spawn-sub rp brk 3 0 t 0))
+           (_crash (spawn-sub rp brk 4 8 t 5))
+           (dup-sub (lacr/cdc-subscribe brk 1 fast 8))
+           (_p0 (spawn (lambda () (cdc-publisher me brk 0 1 60)) nil))
+           (_p1 (spawn (lambda () (cdc-publisher me brk 1 1 45)) nil))
+           (pubs (wait-done 2 0 (fx+ (net/acr-monotonic-ns) 20000000000)))
+           (_w (nap 200))
+           (_s0 (lacr/cdc-watermark-sweep brk 0 60))
+           (_s1 (lacr/cdc-watermark-sweep brk 1 45))
+                    (rep (collect-cdc 3 (map) (fx+ (net/acr-monotonic-ns) 10000000000)))
+           (late (spawn-sub rp brk 9 4 t 0))
+           (_p9 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 61 60 (list "late"))))
+           (_w3 (nap 200))
+           (rep9 (collect-cdc 1 (map) (fx+ (net/acr-monotonic-ns) 10000000000))))
+      (lacr/cdc-stop brk)
+      (drain-mailbox)
+      (and (chk "cdc-publishers-done" (fx= pubs 2))
+           (chk "cdc-duplicate-sid-rejected" (not dup-sub))
+           (chk (cat "cdc-no-violation " (str (get-or rep -1 0))) (null (get rep -1)))
+           (chk (cat "cdc-fast-converged " (str (get-or rep 1 -1))) (fx= (get-or rep 1 -1) 60045))
+           (chk (cat "cdc-slow-converged " (str (get-or rep 2 -1))) (fx= (get-or rep 2 -1) 60045))
+           (chk (cat "cdc-zero-credit-converged " (str (get-or rep 3 -1))) (fx= (get-or rep 3 -1) 60045))
+           (chk (cat "cdc-broker-survives-crash-late-sub " (str (get-or rep9 9 -1))) (fx= (get-or rep9 9 -1) 61000)))))
+
+  ;; Deterministic regression: a late/duplicate CdcAckResync after the gap already cleared must NOT re-arm a spurious
+  ;; CdcGap (which previously swallowed the next contiguous batch behind a phantom gap).
+  (def test-cdc-stale-ack () -> bool (!io !actors !try)
+    (let* ((brk (lacr/cdc-broker-start))
+           ((me (pid lacr/CdcEvent)) (self))
+           (_sub (lacr/cdc-subscribe brk 7 me 8))
+           (_p1 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 1 0 (list "a"))))
+           (b1 (recv-match ((lacr/CdcBatch b) (fx= (lacr/dbcommitbatch-tx b) 1)) ((:after 2000) nil)))
+           (_sw (lacr/cdc-watermark-sweep brk 0 5))
+           (g1 (recv-match ((lacr/CdcGap sh ls tgt) (and (fx= ls 1) (fx= tgt 5))) ((:after 2000) nil)))
+           (_ack (lacr/cdc-ack-resync brk 7 0 5))
+           (_stale (lacr/cdc-ack-resync brk 7 0 3))
+           (_dup (lacr/cdc-ack-resync brk 7 0 5))
+           (_p6 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 0 6 5 (list "b"))))
+           (next (recv-match
+                   ((lacr/CdcBatch b) (if (fx= (lacr/dbcommitbatch-tx b) 6) 'batch6 'other))
+                   ((lacr/CdcGap sh ls tgt) 'spurious-gap)
+                   ((:after 2000) 'timeout)))
+           (_baseline (lacr/cdc-ack-resync brk 7 1 10))
+           (_p11 (lacr/cdc-publish-commit brk (lacr/make-dbcommitbatch 1 11 10 (list "c"))))
+           (fwd (recv-match ((lacr/CdcBatch b) (fx= (lacr/dbcommitbatch-tx b) 11)) ((lacr/CdcGap sh ls tgt) nil) ((:after 2000) nil))))
+      (lacr/cdc-stop brk)
+      (and (chk "cdc-stale-b1" b1)
+           (chk "cdc-stale-g1" g1)
+           (chk (cat "cdc-stale-ack-no-phantom-gap " (str next)) (eq next 'batch6))
+           (chk "cdc-baseline-ack-fast-forward" fwd))))
+
+)

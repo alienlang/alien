@@ -1,0 +1,51 @@
+;;; tests/web/web_rules_mods/jwt.aln -- web_rules JWT audience/issuer/header-field rules helper for tests/web/pure/web_rules_test.aln.
+
+(module web_rules_mods.jwt
+  (export test-jwt)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import web.auth :as auth)
+  (import web_rules_mods.common :only (check fill))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. JWT
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for a success.
+  (def- (good a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Token with a header and claims of our choice, signed with secret.
+  (def- token ((secret str) (head str) (claims str)) -> str
+    (let ((s (cat (crypto/base64url-nopad-encode head) "." (crypto/base64url-nopad-encode claims))))
+      (cat s "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret s)))))
+
+  ;; Claims x beside a valid end.
+  (def test-jwt () -> bool
+    (let* ((k (fill 32 107)) (plain "{\"alg\":\"HS256\"}")
+           (ok (lambda ((x str) (iss (? str)) (aud (? str))) -> bool
+                 (good (auth/jwt-verify-hs256 k (token k plain (cat "{\"exp\":2000" x "}")) 1500 iss aud))))
+           (head (lambda ((x str)) -> bool
+                   (good (auth/jwt-verify-hs256 k (token k (cat "{\"alg\":\"HS256\"" x "}") "{\"exp\":2000}") 1500 nil
+                                                nil)))))
+      (check "audiences"
+        (and (ok ",\"aud\":\"a\"" nil "a") (ok ",\"aud\":[\"a\",\"b\"]" nil "a") (ok ",\"aud\":[\"b\",\"a\"]" nil "a")
+             (ok ",\"aud\":[\"b\",\"a\",\"c\"]" nil "a") (ok ",\"aud\":\"a\"" nil nil)
+             (not (ok "" nil "a")) (not (ok ",\"aud\":\"b\"" nil "a")) (not (ok ",\"aud\":[]" nil "a"))
+             (not (ok ",\"aud\":[\"b\",\"c\"]" nil "a"))
+             (not (ok ",\"aud\":[\"a\",7]" nil "a")) (not (ok ",\"aud\":[7]" nil nil)) (not (ok ",\"aud\":7" nil nil))
+             (not (ok ",\"aud\":{}" nil nil))))
+      (check "issuers"
+        (and (ok ",\"iss\":\"i\"" "i" nil) (ok ",\"iss\":\"i\"" nil nil) (ok "" nil nil) (not (ok "" "i" nil))
+             (not (ok ",\"iss\":\"j\"" "i" nil)) (not (ok ",\"iss\":7" nil nil)) (not (ok ",\"iss\":\"\"" "i" nil))))
+      (check "subjects and times" (and (ok ",\"sub\":\"s\",\"iat\":7,\"nbf\":1500" nil nil)
+                                       (not (ok ",\"sub\":7" nil nil)) (not (ok ",\"iat\":\"7\"" nil nil))
+                                       (not (ok ",\"iat\":[]" nil nil)) (not (ok ",\"nbf\":\"7\"" nil nil))
+                                       (not (ok ",\"nbf\":1501" nil nil))))
+      (check "a header without the names of other keys"
+        (and (head "") (head ",\"typ\":\"JWT\",\"kid\":\"1\"") (not (head ",\"jku\":\"https://a.test\""))
+             (not (head ",\"jwk\":{}")) (not (head ",\"x5u\":\"u\"")) (not (head ",\"x5c\":[]"))
+             (not (head ",\"crit\":[\"exp\"]")) (not (head ",\"b64\":false")) (not (head ",\"kid\":7"))
+             (not (head ",\"typ\":7"))))))
+
+)
