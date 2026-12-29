@@ -54,7 +54,7 @@
                            (= (car tf-res) 0))))
            (f3 (check "vm-driver-leaf-compile" (= (car vf-res) 0)))
            (cc-res (if (= (+ f1 f2 f3) 0)
-                     (sys-exec (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
+                     (sys-exec (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                                      drv-o "tests/touch/touch_test_abi.c"
                                      "ext/touch/core/am_codec.c" "ext/touch/core/am_reload.c"
                                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"

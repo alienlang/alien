@@ -1,9 +1,18 @@
 ;;; tests/touch/unit/wave2a_mods/support.aln -- Shared assertions and app sources for test_wave2a_fe_bc.aln.
 
 (module wave2a_mods.support
+  (import sh)
   (import touch.fe :as fe)
   (import touch.bc_emit :as bc)
-  (export check check-reject emit-to-file src-counter src-nul-str src-lazylist src-migrate src-fib src-inftail)
+  (export check check-reject emit-to-file find-cc src-counter src-nul-str src-lazylist src-migrate src-fib src-inftail)
+
+  ;; Resolve the C compiler from $CC, then $CLANG, else bare "cc" on PATH.
+  (def find-cc () -> str !exec
+    (let ((cc (sh/getenv-or "CC" "")))
+      (if (not (equal cc ""))
+        cc
+        (let ((cl (sh/getenv-or "CLANG" "")))
+          (if (not (equal cl "")) cl "cc")))))
 
   ;; Assert boolean condition and print failure diagnostic on mismatch.
   (def check ((label str) (ok bool)) -> i64 !io
