@@ -620,6 +620,8 @@
     (same "bad parameters" (list (arg (in 1)) (arg (in -1)) (arg (out 1)) (arg (pp/PaIn 0 32)) (arg (pp/PaOut 0 -4)) (arg (pp/PaBytes ""))) (copies '(bad-op . 0) 6 nil))
     (same "bad dimensions" (list (dims (pp/make-planop 0 1 1 1 1 1 1 0 nil)) (dims (pp/make-planop (f-nop) 0 1 1 1 1 1 0 nil)) (dims (pp/make-planop (f-nop) 1 1 1 1 1 2147483648 0 nil)) (dims (pp/make-planop (f-nop) 1 1 1 1 1 1 -1 nil)))
           (copies '(bad-op . 1) 4 nil))
+    (same "maximum dimensions" (list (dims (pp/make-planop (f-nop) 2147483647 1 1 1 1 1 0 nil)) (dims (pp/make-planop (f-nop) 1 1 1 1 1 1 2147483646 nil)) (dims (pp/make-planop (f-nop) 1 1 1 1 1 1 2147483647 nil)))
+          '(ok ok (bad-op . 1)))
     (same "functions" (list (fun -1) (fun (- (top))) (fun (* 16 (top))) (fun (+ 1 (* 16 (top)))) (fun (u64-top))) '((bad-op . 1) (bad-op . 1) (bad-op . 1) (bad-op . 1) ok))
     (same "parameter sizes" (list (reg-try x (list b) (list b) (one-op good)) (reg-try x (list b) (list b) (one-op (take good 3))) (reg-try x (list b) (list b) (one-op (append good (list (lit 1))))) (arg (lit 5)) (reg-try x (list b) (list b) (list nop nop (op (f-nop) (list (lit 1))))))
           '(ok (param-layout . 0) (param-layout . 0) (param-layout . 0) (param-layout . 2)))

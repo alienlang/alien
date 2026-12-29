@@ -196,7 +196,10 @@
          (n (chk-eq n (c/env-text (one "ALIEN_ML_DIST_FAULT" "oneshot_setup") "ALIEN_ML_DIST_FAULT")
                     "oneshot_setup" "a fault without a rank"))
          (n (chk-eq n (c/env-text (one "ALIEN_ML_CUDA_LIB" "/opt/my mocks/lib.so") "ALIEN_ML_CUDA_LIB")
-                    "/opt/my mocks/lib.so" "a space inside a library path")))
+                    "/opt/my mocks/lib.so" "a space inside a library path"))
+         (n (chk-eq n (list (c/RtEnvConfig-cu-pool-cap-bytes (one "ALIEN_ML_CU_POOL_MAX_MB" "000000001"))
+                            (c/RtEnvConfig-cu-pool-cap-bytes (one "ALIEN_ML_CU_POOL_MAX_MB" "016777216")))
+                    '(1048576 17592186044416) "nine digit pool caps with leading zeros still parse")))
     (chk n (eq (car (parse (map "ALIEN_ML_LLAMA3_L3_SPLITS" "1,2,3,4,5,6,7,8,9,10"))) 'ok)
            "ten splits are allowed")))
 
