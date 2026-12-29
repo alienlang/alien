@@ -276,6 +276,84 @@
        (rec/reconcileoutput-snapshot out)
        (error "differential fixture exact patch mismatch")))))
 
+;; Build a LayoutNode leaf with optional i32 props, str props, and binds for fast-path regression checks.
+(def- fp-leaf ((kind i64) (key i64) (pi (list ui/PropI32)) (ps (list ui/PropStr))
+               (bs (list ui/EventBind))) -> lay/LayoutNode
+  (lay/make-layoutnode
+    (ui/make-vnode kind key (ui/default-style) pi ps bs nil (res/None) (res/None))
+    (lay/make-frame 0 0 1600 320) nil (res/None) (res/None)))
+
+;; Reconcile a VSTACK root with kids under UI_V1 and return the output or fail.
+(def- fp-step ((snap rec/TreeSnapshot) (kids (list lay/LayoutNode)) (epoch i64) (frame i64)) -> rec/ReconcileOutput
+  (let ((root (res/Some (lay/make-layoutnode
+                          (ui/make-vnode (p/AM-VIEW-VSTACK) 1 (ui/default-style) nil nil nil nil (res/None) (res/None))
+                          (lay/make-frame 0 0 1600 3200) kids (res/None) (res/None)))))
+    (match (rec/reconcile-trees-profile (p/AM-PROFILE-UI-V1) snap root nil nil epoch frame nil)
+      ((res/Ok out) out)
+      ((res/Err e) (error (cat "fast-path regression error: " (str e)))))))
+
+;; Build the canonical zero-op AMBP v1 incremental header for frame f.
+(def- fp-no-ops ((frame i64)) -> str
+  (cat "414d42500100000001000000" (hex-loop (bytes-u32 frame) 0 nil) "00000000"))
+
+;; Assert exact AMBP patch bytes and return the committed snapshot.
+(def- fp-expect ((snap rec/TreeSnapshot) (kids (list lay/LayoutNode)) (frame i64) (want-hex str)) -> rec/TreeSnapshot
+  (let* ((out (fp-step snap kids 2 frame))
+         (got (hex-loop (rec/reconcileoutput-bytes out) 0 nil)))
+    (if (equal got want-hex)
+      (rec/reconcileoutput-snapshot out)
+      (error (cat "fast-path patch mismatch at frame " (str frame) " want=" want-hex " got=" got)))))
+
+;; Check changed 2nd-of-2 i32 prop, changed handler id, and non-TEXT (IMAGE/NATIVE) string updates
+;; plus snapshot persistence (follow-up unchanged frame must emit zero ops).
+(def- check-leaf-fast-paths () -> i64
+  (let* ((pi-a (list (ui/make-propi32 (p/AM-PROP-BG-RGBA) 11) (ui/make-propi32 (p/AM-PROP-FG-RGBA) 22)))
+         (pi-b (list (ui/make-propi32 (p/AM-PROP-BG-RGBA) 11) (ui/make-propi32 (p/AM-PROP-FG-RGBA) 33)))
+         (bs-a (list (ui/make-eventbind (p/AM-EV-TAP) 7)))
+         (bs-b (list (ui/make-eventbind (p/AM-EV-TAP) 9)))
+         (img0-a (fp-leaf (p/AM-VIEW-IMAGE) 10 pi-a (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "a")) bs-a))
+         (img1-a (fp-leaf (p/AM-VIEW-IMAGE) 11 pi-a (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "x")) bs-a))
+         (nat-a (fp-leaf (p/AM-VIEW-NATIVE) 12 nil
+                         (list (ui/make-propstr (p/AM-PROP-NATIVE-KIND) "map")
+                               (ui/make-propstr (p/AM-PROP-NATIVE-CONFIG) "c1")) nil))
+         (s0 (rec/reconcileoutput-snapshot (fp-step (rec/empty-tree-snapshot) (list img0-a img1-a nat-a) 1 1)))
+         ;; 1. Change 2nd of 2 number props on child 0 (try-zip fail + skip-fast) and child 1 (diff-node-self).
+         (img0-pi (fp-leaf (p/AM-VIEW-IMAGE) 10 pi-b (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "a")) bs-a))
+         (img1-pi (fp-leaf (p/AM-VIEW-IMAGE) 11 pi-b (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "x")) bs-a))
+         (out-pi (fp-step s0 (list img0-pi img1-pi nat-a) 2 2))
+         (s-pi (fp-expect (rec/reconcileoutput-snapshot out-pi) (list img0-pi img1-pi nat-a) 3 (fp-no-ops 3)))
+         ;; 2. Change handler id on both styled IMAGE leaves.
+         (img0-bs (fp-leaf (p/AM-VIEW-IMAGE) 10 pi-b (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "a")) bs-b))
+         (img1-bs (fp-leaf (p/AM-VIEW-IMAGE) 11 pi-b (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "x")) bs-b))
+         (out-bs (fp-step s-pi (list img0-bs img1-bs nat-a) 2 4))
+         (s-bs (fp-expect (rec/reconcileoutput-snapshot out-bs) (list img0-bs img1-bs nat-a) 5 (fp-no-ops 5)))
+         ;; 3. Change single string prop on non-TEXT IMAGE leaves (both handled directly via try-zip)
+         ;; and verify snapshot string update (frame 7 emits zero ops).
+         (img0-s (fp-leaf (p/AM-VIEW-IMAGE) 10 pi-b (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "b")) bs-b))
+         (img1-s (fp-leaf (p/AM-VIEW-IMAGE) 11 pi-b (list (ui/make-propstr (p/AM-PROP-ASSET-ID) "y")) bs-b))
+         (out-s (fp-step s-bs (list img0-s img1-s nat-a) 2 6))
+         (s-s (fp-expect (rec/reconcileoutput-snapshot out-s) (list img0-s img1-s nat-a) 7 (fp-no-ops 7)))
+         ;; 4. Change NATIVE_CONFIG on NATIVE leaf and verify snapshot update (frame 9 emits zero ops).
+         (nat-b (fp-leaf (p/AM-VIEW-NATIVE) 12 nil
+                         (list (ui/make-propstr (p/AM-PROP-NATIVE-KIND) "map")
+                               (ui/make-propstr (p/AM-PROP-NATIVE-CONFIG) "c2")) nil))
+         (out-nat (fp-step s-s (list img0-s img1-s nat-b) 2 8))
+         (s-nat (fp-expect (rec/reconcileoutput-snapshot out-nat) (list img0-s img1-s nat-b) 9 (fp-no-ops 9))))
+    (if (and (equal (hex-loop (rec/reconcileoutput-bytes out-pi) 0 nil)
+                    "414d42500100000001000000020000000200000008020000000200210000000803000000020021000000")
+             (equal (hex-loop (rec/reconcileoutput-bytes out-bs) 0 nil)
+                    "414d4250010000000100000004000000020000000b0200000002090000000b030000000209000000")
+             (equal (hex-loop (rec/reconcileoutput-bytes out-s) 0 nil)
+                    "414d4250010000000100000006000000020000000902000000660001006209030000006600010079")
+             (equal (hex-loop (rec/reconcileoutput-bytes out-nat) 0 nil)
+                    "414d42500100000001000000080000000100000009040000006d0002006332"))
+      (len (rec/treesnapshot-present-stack s-nat))
+      (error (cat "fast-path regression: unexpected patch bytes"
+                  " pi=" (hex-loop (rec/reconcileoutput-bytes out-pi) 0 nil)
+                  " bs=" (hex-loop (rec/reconcileoutput-bytes out-bs) 0 nil)
+                  " s=" (hex-loop (rec/reconcileoutput-bytes out-s) 0 nil)
+                  " nat=" (hex-loop (rec/reconcileoutput-bytes out-nat) 0 nil))))))
+
 ;; Default standalone coverage pins both wire profiles, a committed incremental turn, and INVALID admission.
 (def- self-check () -> i64 !io
   (let* ((empty (rec/empty-tree-snapshot))
@@ -313,6 +391,7 @@
     (if (not (= (cod/utf8-codepoints "abc") 3)) (error "utf8 ascii"))
     (if (not (= (cod/utf8-codepoints (cat "a" (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)) "b")) 3)) (error "utf8 mixed"))
     (if (not (equal (hex-loop (cat (bytes-byte 0) (bytes-byte 255)) 0 nil) "00ff")) (error "hex loop nul"))
+    (check-leaf-fast-paths)
     (print "[PASS] Phase 1 replay: exact reset/incremental patches, both profiles and expected-status oracle")
     0))
 
