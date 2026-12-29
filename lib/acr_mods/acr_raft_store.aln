@@ -386,9 +386,11 @@
   (def raft-store-node-dir ((data-dir str) (node-id i64)) -> str
     (cat data-dir "/node-" (str node-id)))
 
-  ;; Best-effort create directory path, ignoring EEXIST.
+  ;; Best-effort create directory path, ignoring EEXIST. One that the umask left without rights for its owner goes again:
+  ;; it would keep out every later start.
   (def- ensure-dir ((path str)) -> bool (!fs !try)
-    (let ((_ (xa-try (lambda () -> bool (sys-mkdir path))))) t))
+    (let* ((there (vecp (fd-fstatat -100 path 1))) (_ (xa-try (lambda () -> bool (sys-mkdir path)))) (s (fd-fstatat -100 path 1)))
+      (progn (if (and (not there) (vecp s) (not (fx= (fxand (at s 3) 448) 448))) (fd-unlinkat -100 path 512) 0) t)))
 
   ;; Write all bytes of data to fd at offset off, looping on short writes.
   (def- pwrite-all ((fd i64) (data str) (off i64)) -> bool !fs
@@ -412,28 +414,28 @@
             ((and (fx= (fd-write-append fd data) n) (fx>= (fd-fdatasync fd) 0)) 1)
             (t (if (cut-back fd pre-sz) 0 -1)))))
 
-  ;; The rights of a new file in dir that takes the place of the file old: those of old, and its owner can always read and
-  ;; write it. The new one belongs to whoever writes it, and to a group that can't be seen here. Only in a directory whose
-  ;; files get its group (setgid, 02000) can that be the group of old. Elsewhere the group gets no more than everybody has.
-  ;; 0600 when old can't be looked at. (db.wal has the same as wal-mode-like. This module is below it.)
-  (def- mode-like ((dir str) (old str)) -> i64 !fs
-    (let ((s (fd-fstatat -100 old 0)) (d (fd-fstatat -100 dir 0)))
-      (if (not (vecp s)) 384
-        (let ((m (fxor (fxand (at s 3) 511) 384)))
-          (if (and (vecp d) (not (fx= (fxand (at d 3) 1024) 0))) m (fxand m (fxor 455 (fxshl (fxand m 7) 3))))))))
+  ;; The rights of path, looked at without following a link: -2 when nothing has this name, and -1 for what is no regular
+  ;; file or can't be looked at. Only a regular file has rights that another one can get.
+  (def- rights-of ((path str)) -> i64 !fs
+    (let ((s (fd-fstatat -100 path 1)))
+      (cond ((equal s -2) -2) ((and (vecp s) (fx= (fxand (at s 3) 61440) 32768)) (fxand (at s 3) 511)) (t -1))))
 
-  ;; The rights of a new file name in dir: those of the file that it replaces. One that replaces none follows the umask
-  ;; (-1) in a new node, which open-node says (new). Otherwise it gets those of the first that is there of wal.bin, which
-  ;; holds the same keys and values as snap.bin, meta.bin and snap.bin, and is private when there is none. A link to
-  ;; nothing isn't there.
+  ;; The rights of a new file name in dir. In a new node, which open-node says (new), all follow the umask: -1. Otherwise a
+  ;; file gets the rights of the one that it replaces. One that replaces none gets what wal.bin and snap.bin both allow, as
+  ;; far as they are there: these two hold the keys and values. meta.bin holds none and doesn't count. When there is
+  ;; neither, or when nobody can say, it is 0600.
+  ;; The owner can always read and write a file. It belongs to whoever writes it, and to a group that can't be seen here.
+  ;; Only in a directory whose files get its group (setgid, 02000) can that be the group of the old one. Elsewhere the
+  ;; group gets no more than everybody has.
   (def- mode-of ((dir str) (name str) (new bool)) -> i64 !fs
-    (let ((p (cat dir "/" name)))
-      (cond (new -1) ((no-name-p p) (mode-for dir (list "wal.bin" "meta.bin" "snap.bin"))) (t (mode-like dir p)))))
-  (def- mode-for ((dir str) (names (list str))) -> i64 !fs
-    (if (null names) 384
-      (let ((p (cat dir "/" (car names)))) (if (equal (fd-fstatat -100 p 0) -2) (mode-for dir (cdr names)) (mode-like dir p)))))
-  ;; True when nothing has the name path, no link either.
-  (def- no-name-p ((path str)) -> bool !fs (equal (fd-fstatat -100 path 1) -2))
+    (let* ((own (if new 0 (rights-of (cat dir "/" name)))) (d (fd-fstatat -100 dir 0))
+           (r (if (fx= own -2) (both-allow dir (list "wal.bin" "snap.bin") -1) own)) (m (fxor (fxand (if (fx< r 0) 0 r) 127) 384)))
+      (cond (new -1) ((and (vecp d) (not (fx= (fxand (at d 3) 1024) 0))) m) (t (fxand m (fxor 455 (fxshl (fxand m 7) 3)))))))
+  ;; What all files names of dir allow that are there, -1 when none is.
+  (def- both-allow ((dir str) (names (list str)) (acc i64)) -> i64 !fs
+    (if (null names) acc
+      (let ((m (rights-of (cat dir "/" (car names)))))
+        (both-allow dir (cdr names) (cond ((fx= m -2) acc) ((fx< m 0) 0) (t (fxand acc m)))))))
 
   ;; A new file at path, open for reading and appending, or -errno. What has this name is removed first, and nothing that
   ;; appears there since is opened: so nothing is written through a link, or into a file with a second name. mode as
@@ -443,9 +445,11 @@
            (_ (if (or (fx< fd 0) (fx< mode 0)) 0 (fd-fchmod fd mode))))
       (if (and (fx= fd -17) (fx< u 0) (not (fx= u -2))) u fd)))
 
-  ;; True when the file at path opens for reading and writing. A new one that got no rights in the end (fchmod failed) has
-  ;; what the umask left of 0600, which can be nothing. It must not take the place of a file that opens.
-  (def- opens-p ((path str)) -> bool !fs (let ((fd (fd-open path 2 0))) (and (fx>= fd 0) (fx= (fd-close fd) 0))))
+  ;; True when path is a file that its owner may read and write, and that opens. A new one that got no rights in the end
+  ;; (fchmod failed) has what the umask left of 0600, which can be nothing. It must not take the place of a file that opens.
+  ;; For root every file opens, so the rights are looked at, too.
+  (def- opens-p ((path str)) -> bool !fs
+    (let* ((fd (fd-open path 66 0)) (m (rights-of path)) (_ (if (fx< fd 0) 0 (fd-close fd)))) (and (fx>= fd 0) (fx>= m 0) (fx= (fxand m 384) 384))))
 
   ;; Atomically write data to the file name in dir via temp file -> append -> fdatasync -> rename -> fsync-dir, and return
   ;; the descriptor that made it, which is at its end. After an error the temporary file is gone.
@@ -939,15 +943,19 @@
                     (vec (at mp 0) (at mp 1) (at mp 2)) cut win)))))))))))
 
   ;; Lock node directory dir for this store until the returned descriptor is closed. A system or a file system without
-  ;; flock is refused: nothing else keeps a second process away, and two of them destroy each other's entries.
+  ;; flock is refused: nothing else keeps a second process away, and two of them destroy each other's entries. A LOCK that
+  ;; the umask left without rights for its owner gets them, or goes again: it would keep out every later start.
   (def- lock-dir ((dir str)) -> (Result i64 str) !fs
-    (let ((fd (fd-open (cat dir "/LOCK") 70 420)))
-      (if (fx< fd 0) (Err (cat "LOCK can't be opened (errno=" (str (fx- 0 fd)) ")"))
-        (let ((rc (fd-flock fd 6)))
-          (if (fx= rc 0) (Ok fd)
-            (let ((_ (fd-close fd)))
-              (Err (if (fx= rc -11) "another store, in this process or in another one, has this directory open"
-                     (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory")))))))))
+    (let* ((p (cat dir "/LOCK")) (fd (fd-open p 70 420)) (_ (if (or (fx< fd 0) (opens-p p)) 0 (fd-fchmod fd 384)))
+           (again (if (fx< fd 0) fd (fd-open p 66 0))) (rc (if (fx< again 0) again (progn (fd-close again) (fd-flock fd 6)))))
+      (cond
+        ((fx< fd 0) (Err (cat "LOCK can't be opened (errno=" (str (fx- 0 fd)) ")")))
+        ;; Only a LOCK that was made here can be open and not open again, so nobody else has it.
+        ((fx< again 0) (fd-unlinkat -100 p 0) (fd-close fd) (Err (cat "the new LOCK can't be opened (errno=" (str (fx- 0 again)) ")")))
+        ((fx= rc 0) (Ok fd))
+        (t (fd-close fd)
+           (Err (if (fx= rc -11) "another store, in this process or in another one, has this directory open"
+                  (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory")))))))
 
   ;; Replay snapshot + metadata + WAL from dir and reject damage. An unfinished append at the end is cut off, unless a store
   ;; has the directory open or it can't be locked: then no file is changed.
@@ -1032,13 +1040,13 @@
   ;; Key of the lock of node-id in fds. No node has a negative id.
   (def- lock-key ((node-id i64)) -> i64 (fx- -1 node-id))
 
-  ;; Open wal.bin in append mode at a start, writing the 8-byte header when creating a new/empty file.
-  (def- open-wal-append ((dir str) (new bool)) -> i64 !fs
-    (let* ((p (cat dir "/wal.bin")) (old (fd-open p 98 0))
-           (fd (if (fx= old -2) (open-new p (mode-of dir "wal.bin" new)) old)))
+  ;; Open wal.bin in append mode at a start. A new one gets its name only with the 8-byte header in it; an empty file gets
+  ;; that here. new: see mode-of.
+  (def- open-wal-append ((dir str) (new bool)) -> i64 (!fs !try)
+    (let ((fd (fd-open (cat dir "/wal.bin") 98 0)))
       (cond
+        ((fx= fd -2) (match (write-kept dir "wal.bin" (wal-header) new) ((Ok fd2) fd2) ((Err _) -1)))
         ((fx< fd 0) -1)
-        ((and (fx= old -2) (not (opens-p p))) (progn (fd-close fd) (fd-unlinkat -100 p 0) -1))
         ((fx= (fd-size fd) 0)
          (if (and (fx= (append-sync fd (wal-header)) 1) (fx>= (fd-fsync-dir dir) 0)) fd (progn (fd-close fd) -1)))
         (t fd))))
@@ -1084,7 +1092,7 @@
       ((Ok pr)
        ;; A new node has no file at all yet. Nothing else counts as one: all of its files follow the umask.
        (let* ((rec (at pr 0)) (mpath (cat ndir "/meta.bin"))
-              (new (and (no-name-p mpath) (no-name-p (cat ndir "/wal.bin")) (no-name-p (cat ndir "/snap.bin")))))
+              (new (and (fx= (rights-of mpath) -2) (fx= (rights-of (cat ndir "/wal.bin")) -2) (fx= (rights-of (cat ndir "/snap.bin")) -2))))
          (match (match (read-optional-file mpath)
                   ((Err e) (Err e))
                   ((Ok nil)
