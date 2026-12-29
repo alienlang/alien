@@ -1336,7 +1336,8 @@
   ;; A write job shares one page with whoever waits for it. The writer reports in the first four words: bytes written,
   ;; a finished mark, the status and the duration. The rest is prepared for it: the addresses of three libc functions at
   ;; 32, a timespec at 64, a statx buffer at 256, and the NUL-terminated names of the staged file at 512 and of its
-  ;; destination at 1024. The functions are called by address because their usual declarations copy a name to the heap.
+  ;; destination at 1024, then the plain addresses of the C-heap blocks the session owns at the fork at 1280. The
+  ;; functions are called by address because their usual declarations copy a name to the heap.
   (def- page-bytes () -> i64 4096)
 
   ;; Writes n bytes in 32 MiB steps, adding each to the progress word.
@@ -1693,11 +1694,23 @@
       (cio-exit 0)
       0))
 
+  ;; Records the C-heap blocks the session owns at the fork as plain addresses: the RtState, which the tables, tensors,
+  ;; pool and workspace hang off, the INIT buffer and this job's snapshot. Alien carries addresses tagged, and the
+  ;; writer may not free anything because another thread may have held a lock, so without this record a leak checker
+  ;; reads the copy the kernel reclaims at _exit as lost. The page dies with the job, so a block the parent really
+  ;; orphans is still caught once the job settles.
+  (def- root-writer-heap! ((page i64) (raw int) (buf i64) (data i64)) -> i64 !ffi
+    (ffi-write-ptr page 1280 raw)
+    (ffi-write-ptr page 1288 buf)
+    (ffi-write-ptr page 1296 data)
+    0)
+
   ;; Starts the writer as (pid . page), or (-1 . 0). A fork gives it its own copy of the snapshot, so the caller may
   ;; reuse the buffer at once, and it publishes the file even if this process goes away.
-  (def- start-writer! ((tmp CkptTemp) (head i64) (hn i64) (data i64) (n i64) (sync bool)) -> (pair i64 i64) !ffi
+  (def- start-writer! ((tmp CkptTemp) (head i64) (hn i64) (data i64) (n i64) (sync bool) (raw int) (buf i64))
+    -> (pair i64 i64) !ffi
     (let* ((page (small (cio-mmap 0 (page-bytes) 3 33 -1 0))) (fd (ckpttemp-fd tmp)) (dir (ckpttemp-dir tmp))
-           (fds (collect-fds!))
+           (_ (if (fx> page 0) (root-writer-heap! page raw buf data) 0)) (fds (collect-fds!))
            (pid (if (and (fx> page 0) (fx> (car fds) 0) (fill-page! page tmp)) (cio-fork) -1)))
       (if (fx= pid 0) (writer-main page fd dir head hn data n sync (car fds) (cdr fds)) 0)
       (release! (car fds) (fx* (cdr fds) 4))
@@ -1725,7 +1738,7 @@
            (save-ckpt! st ses (finish-job (add-job ck rec) rec leaf status 0 ns))
            (if (and sync? (fx> status 0)) (bad "ERR_IO" (cat "CKPT_ASYNC_COMMIT (sync): " (write-error status)))
              (reply (if sync? ns 0)))))
-        (t (let ((w (start-writer! tmp head hn data n (ckptstage-fsync sg))))
+        (t (let ((w (start-writer! tmp head hn data n (ckptstage-fsync sg) (rt/rtstate-raw st) (ckptstate-buf ck))))
              (if (fx< (car w) 0)
                (progn
                  (drop-temp! tmp)
