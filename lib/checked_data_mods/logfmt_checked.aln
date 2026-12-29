@@ -1,0 +1,906 @@
+;;; Pure, zero-GC, single-pass bounded strict `key=value` logfmt wire validator,
+;;; streaming zero-alloc pair scanner, and canonical log-injection-safe pair emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports, non-mutual
+;;; DAG loops, Wasm32 `--wasm-no-tail-call` safe).
+;;;
+;;; Flags (bitmask, strictly `0..15`):
+;;;   1 = LOGFMT_FLAG_ALLOW_BARE_KEYS      (allow bare `key` without `=value`)
+;;;   2 = LOGFMT_FLAG_ALLOW_MULTILINE      (allow LF/CRLF record separators; bare CR rejected)
+;;;   4 = LOGFMT_FLAG_FORBID_DUPLICATE_KEYS (reject duplicate keys within a line, bounded by `max-pairs`)
+;;;   8 = LOGFMT_FLAG_STRICT_ASCII_KEYS    (restrict key bytes to `[A-Za-z0-9_.-]+`)
+;;;
+;;; Error codes (`0` = OK, `-1..-12` = error; left-to-right first failure wins):
+;;;   -1  bad caller args (bounds, meta/out len, negative wp/budgets, unknown flag bits)
+;;;   -2  `max-len` exceeded (checked BEFORE syntax scanning so overly long input reports -2)
+;;;   -3  `max-pairs` exceeded (checked BEFORE extra-pair key/value syntax)
+;;;   -4  `max-key-len` exceeded
+;;;   -5  `max-val-len` exceeded (raw bytes inside quotes for quoted values)
+;;;   -6  raw CR/LF forbidden (CR or LF in single-line mode; bare CR in multiline; raw CR/LF in quotes, including after `\`)
+;;;   -7  forbidden control byte (NUL, C0 `< 0x20` incl. TAB `0x09` except multiline LF/CRLF, or DEL `0x7F`)
+;;;   -8  invalid key (disallowed byte, strict ASCII violation, leading `=`, or disallowed bare key)
+;;;   -9  invalid unquoted value (contains `"` or `=`; backslash `\` is literal in bare values)
+;;;  -10  invalid quoted value (unclosed quote, bad escape incl. non-CR/LF CTL after `\`, bad `\uXXXX`, trailing junk after `"`;
+;;;       raw CR or LF inside an unfinished `\uXXXX`, e.g. `k="\u\n`, also reports `-10` at offset `5`)
+;;;  -11  duplicate key on line (under LOGFMT_FLAG_FORBID_DUPLICATE_KEYS)
+;;;  -12  invalid RFC 3629 UTF-8 byte sequence
+;;;
+;;; Notes on grammar and encoding:
+;;;   - TAB (`0x09`) is an error (`-7`) everywhere outside escapes; only `\t` inside quotes is accepted.
+;;;   - Backslash (`\`) in an unquoted value is literal (no escape processing).
+;;;   - Lone `\uD800`..`\uDFFF` escapes are accepted in quoted values (unlike `json_checked`);
+;;;     raw UTF-8 encoded surrogates (`ED A0 80`..`ED BF BF`) are rejected as `-12`.
+;;;   - Only `\"`, `\\`, `\n`, `\r`, `\t`, and `\uXXXX` are valid escapes (`\/`, `\b`, `\f` are `-10`).
+;;;
+;;; Meta buffer (`!i64-vec`, length >= 10 via `logfmt-meta-new`):
+;;;   [0]=pair count, [1]=bare-key count, [2]=quoted-val count, [3]=line count,
+;;;   [4]=max key len, [5]=max val len, [6]=flags, [7]=reserved (0),
+;;;   [8]=error code (0 ok, -1..-12 err), [9]=exact absolute error offset (`end` on ok; -1 on -1).
+;;;   On any error, slots [0..7] are reset to -1 (full fail-closed reset on reuse/mid-refusal).
+;;;
+;;; Streaming pair out buffer (`!i64-vec`, length >= 6 via `logfmt-pair-new`):
+;;;   [0]=key-start, [1]=key-end, [2]=val-start, [3]=val-end, [4]=is-quoted (0/1), [5]=next-pos.
+;;;   Clean EOF sets [0..4]=-1 and [5]=0 (`next-pos == 0` signals EOF). Error sets [0..4]=-1 and [5]=error code (<0).
+;;;   Stop when `next-pos <= 0`; feeding `next-pos = 0` back restarts scanning from offset 0.
+;;;   For bare keys, val-start == key-end and val-end == key-end.
+;;;   For empty `k=`, val-start == key-end + 1 and val-end == val-start.
+;;;   For quoted `k="v"`, val-start/val-end bound the raw wire bytes between quotes (still escaped);
+;;;   passing a scanned quoted value containing escapes straight back to `logfmt-emit-pair-into`
+;;;   will double-escape it because the writer expects decoded values.
+;;;   Note: duplicate-key checks run in `logfmt-validate-into` (which sees the full line);
+;;;   `logfmt-next-pair-into` accepts the same flag mask without rejecting bit 4.
+;;;
+;;; Duplicate-key scan under LOGFMT_FLAG_FORBID_DUPLICATE_KEYS is zero-alloc and
+;;; compares prior keys on the current line, bounded by `max-pairs`:
+;;; O(K * N) worst case (K = pairs on line, N = line byte length; quadratic in line size).
+;;; Keep `max-pairs <= 256` and cap `max-len` for untrusted lines, because runtime also
+;;; scales with line length (e.g. 256 pairs at 4 KB takes ~4 ms, at 64 KB ~50 ms, and
+;;; at 1 MB ~0.7-0.84 s vs ~3 ms without the flag).
+;;;
+;;; Canonical emitter writes `key=val` for safe bare values (including empty `key=`)
+;;; or `key="..."` escaping `\"`, `\\`, `\n`, `\r`, `\t`, and any remaining CTL/DEL
+;;; as lowercase `\u00xx`. Takes decoded value bytes (caller adds space between emitted pairs).
+;;; Line-forging protection guarantees no raw CR (`0x0D`) or LF (`0x0A`) is emitted;
+;;; Unicode line separators U+0085, U+2028, and U+2029 are copied as valid UTF-8.
+;;; Validates key strictly, value UTF-8, overflow-free exact size, and dst room before writing.
+;;; `logfmt-pair-wire-size` returns `-1` on any refusal; `logfmt-emit-pair-into` leaves dst untouched.
+(module logfmt_checked
+  (export LOGFMT_FLAG_ALLOW_BARE_KEYS LOGFMT_FLAG_ALLOW_MULTILINE
+          LOGFMT_FLAG_FORBID_DUPLICATE_KEYS LOGFMT_FLAG_STRICT_ASCII_KEYS
+          LOGFMT_META_LEN
+          logfmt-meta-new logfmt-meta-rc logfmt-meta-err-offset logfmt-meta-get
+          logfmt-pair-new
+          logfmt-utf8-valid-span? logfmt-key-valid?
+          logfmt-validate-into logfmt-validate logfmt-valid?
+          logfmt-next-pair-into
+          logfmt-pair-wire-size logfmt-emit-pair-into
+          logfmt-err-msg)
+
+  ;; ==========================================================================
+  ;; 1. Constants, Flag Helpers, Bounds & Buffer Primitives
+  ;; ==========================================================================
+
+  ;; Flag bit 0 (`1`): allow bare keys without `=value`.
+  (def LOGFMT_FLAG_ALLOW_BARE_KEYS () -> i64 1)
+
+  ;; Flag bit 1 (`2`): allow LF and CRLF line separators (bare CR still rejected).
+  (def LOGFMT_FLAG_ALLOW_MULTILINE () -> i64 2)
+
+  ;; Flag bit 2 (`4`): reject duplicate keys within a line (bounded by `max-pairs`).
+  (def LOGFMT_FLAG_FORBID_DUPLICATE_KEYS () -> i64 4)
+
+  ;; Flag bit 3 (`8`): restrict key bytes to `[A-Za-z0-9_.-]+`.
+  (def LOGFMT_FLAG_STRICT_ASCII_KEYS () -> i64 8)
+
+  ;; Number of slots required in the reusable validator metadata buffer.
+  (def LOGFMT_META_LEN () -> i64 10)
+
+  ;; Maximum safe non-negative fixnum bound preventing 61-bit signed overflow.
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; True iff `flags` only sets known bits `0..3` (`0 <= flags <= 15`).
+  (def- flags-valid? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 15)))
+
+  ;; True iff flag bit `bit` (`1`, `2`, `4`, or `8`) is set in `flags`.
+  (def- flag-set? ((flags i64) (bit i64)) -> bool
+    (if (flags-valid? flags)
+      (not (fx= (fxand flags bit) 0))
+      nil))
+
+  ;; True iff `[start..end)` is a valid subrange of a buffer of length `n`.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (fx>= n 0) (fx>= start 0) (fx<= start end) (fx<= end n)))
+
+  ;; Overflow-free span check: `0 <= pos <= blen` and `0 <= n <= blen - pos`.
+  (def- check-span ((blen i64) (pos i64) (n i64)) -> bool
+    (and (fx>= blen 0) (fx>= pos 0) (fx<= pos blen) (fx>= n 0) (fx<= n (fx- blen pos))))
+
+  ;; Safe unsigned byte load returning `0` when `i` is out of bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe unsigned byte store leaving `out` unchanged if `wp` or `b` is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (fx>= wp 0) (fx< wp (u8-vec-len out)) (fx>= b 0) (fx<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64-vec` load returning `-1` when `i` is out of bounds.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe `i64-vec` store leaving `m` unchanged when `i` is out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to `-1`.
+  (def logfmt-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Read error code `meta[8]` without consuming `meta` (`-1` if `< 10` slots).
+  (def logfmt-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 8)))
+
+  ;; Read exact absolute error offset `meta[9]` without consuming `meta` (`-1` if `< 10` slots).
+  (def logfmt-meta-err-offset ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 10) -1 (get-i64 meta 9)))
+
+  ;; Safe metadata slot accessor returning `-1` if `< 10` slots or `slot` out of `0..9`.
+  (def logfmt-meta-get ((meta &i64-vec) (slot i64)) -> i64
+    (if (or (fx< (i64-vec-len meta) 10) (fx< slot 0) (fx>= slot 10)) -1 (get-i64 meta slot)))
+
+  ;; Allocate a fresh 6-slot streaming pair result vector initialized to `-1`.
+  (def logfmt-pair-new () -> !i64-vec
+    (i64-vec-make 6 -1))
+
+  ;; Clear slots `i..i+rem` of a vector to `-1`.
+  (def- clear-vec-loop ((m !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) m)
+      ((fx>= i (i64-vec-len m)) m)
+      (t (clear-vec-loop (put-i64 m i -1) (fx+ i 1) (fx- rem 1)))))
+
+  ;; Clear every slot of an undersized metadata or pair vector to `-1`.
+  (def- clear-short-vec ((m !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len m)))
+      (if (fx<= n 0) m (clear-vec-loop m 0 n))))
+
+  ;; Write all 10 slots of `meta` (or clear all existing slots to `-1` when `< 10`).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10)
+      (clear-short-vec meta)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+
+  ;; Record error `err` at absolute offset `off` in `meta[8..9]` and reset `meta[0..7]` to `-1`.
+  (def- meta-fail-at ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 err off))
+
+  ;; Write all 6 slots of streaming pair output buffer `out` (or clear if `< 6`).
+  (def- pair-write ((out !i64-vec) (ks i64) (ke i64) (vs i64) (ve i64) (quoted i64) (next i64)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 6)
+      (clear-short-vec out)
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 out 0 ks) 1 ke) 2 vs) 3 ve) 4 quoted) 5 next)))
+
+  ;; Record clean EOF or error code `next` (`0` EOF, `< 0` error) in `out` with slots `0..4` reset to `-1`.
+  (def- pair-fail ((out !i64-vec) (next i64)) -> !i64-vec
+    (pair-write out -1 -1 -1 -1 -1 next))
+
+  ;; Store scratch `(rc, off)` in `out[0..1]` for shared scanners (overwritten before API return).
+  (def- set-rc-off ((out !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (put-i64 (put-i64 out 0 rc) 1 off))
+
+  ;; ==========================================================================
+  ;; 2. Byte Classification & Strict RFC 3629 UTF-8 Stepper
+  ;; ==========================================================================
+
+  ;; True iff byte `b` is a C0 control (`< 0x20`) or DEL (`0x7F`).
+  (def- is-ctl? ((b i64)) -> bool
+    (or (fx< b 32) (fx= b 127)))
+
+  ;; True iff byte `b` is valid in a strict ASCII key (`[A-Za-z0-9_.-]`).
+  (def- is-strict-key-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95) (fx= b 46) (fx= b 45)))
+
+  ;; True iff byte `b` is an ASCII hex digit (`[0-9A-Fa-f]`).
+  (def- is-hex? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 70))
+        (and (fx>= b 97) (fx<= b 102))))
+
+  ;; True iff byte `b` ends a valid short escape inside a quoted value (`"`, `\`, `n`, `r`, `t`).
+  (def- is-short-esc? ((b i64)) -> bool
+    (or (fx= b 34) (fx= b 92) (fx= b 110) (fx= b 114) (fx= b 116)))
+
+  ;; True iff `buf[i]` is in bounds of `buf[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (fx>= i 0) (fx< i end) (fx< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (fx>= b lo) (fx<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (fx< i 0) (fx>= i end) (fx>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i))
+            (avail (fx- end i)))
+        (cond
+          ((fx< b 128) 1)
+          ((fx< b 194) 0)
+          ((fx< b 224)
+           (if (and (fx>= avail 2) (utf8-cont? buf (fx+ i 1) end 128 191)) 2 0))
+          ((fx< b 240)
+           (if (and (fx>= avail 3)
+                    (utf8-cont? buf (fx+ i 1) end (if (fx= b 224) 160 128) (if (fx= b 237) 159 191))
+                    (utf8-cont? buf (fx+ i 2) end 128 191))
+             3
+             0))
+          ((fx< b 245)
+           (if (and (fx>= avail 4)
+                    (utf8-cont? buf (fx+ i 1) end (if (fx= b 240) 144 128) (if (fx= b 244) 143 191))
+                    (utf8-cont? buf (fx+ i 2) end 128 191)
+                    (utf8-cont? buf (fx+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)`.
+  (def- utf8-valid-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) t)
+      ((fx<= rem 0) nil)
+      (t
+       (let ((w (utf8-step buf i end)))
+         (if (and (fx> w 0) (fx<= w (fx- end i)))
+           (utf8-valid-loop buf (fx+ i w) end (fx- rem 1))
+           nil)))))
+
+  ;; True when `buf[pos..end)` is well-formed strict RFC 3629 UTF-8 (zero allocations).
+  (def logfmt-utf8-valid-span? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (not (check-bounds (u8-vec-len buf) pos end))
+      nil
+      (utf8-valid-loop buf pos end (fx- end pos))))
+
+  ;; Check whether `buf[pos..end)` begins a valid EOL (`1`=LF, `2`=CRLF, `0`=not EOL, `-6`=disallowed CR/LF).
+  (def- eol-step ((buf &u8-vec) (pos i64) (end i64) (multiline bool)) -> i64
+    (if (fx>= pos end)
+      0
+      (let ((b (get-u8 buf pos)))
+        (cond
+          ((fx= b 10) (if multiline 1 -6))
+          ((fx= b 13)
+           (if (and multiline (fx< (fx+ pos 1) end) (fx= (get-u8 buf (fx+ pos 1)) 10))
+             2
+             -6))
+          (t 0)))))
+
+  ;; ==========================================================================
+  ;; 3. Shared Key & Value Scanners (Scratch `(rc, off)` in `out[0..1]`)
+  ;; ==========================================================================
+
+  ;; Scan key bytes from `pos` up to separator/EOL/EOF; writes `(0, key-end)` or `(err, err-off)` in `out[0..1]`.
+  (def- scan-key-loop ((buf &u8-vec) (pos i64) (end i64) (klen i64) (max-key-len i64)
+                       (multiline bool) (strict-ascii bool) (out !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end) (if (fx= klen 0) (set-rc-off out -8 pos) (set-rc-off out 0 pos)))
+      ((fx<= rem 0) (set-rc-off out -1 pos))
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((or (fx= b 32) (fx= b 61))
+            (if (fx= klen 0) (set-rc-off out -8 pos) (set-rc-off out 0 pos)))
+           ((or (fx= b 10) (fx= b 13))
+            (let ((es (eol-step buf pos end multiline)))
+              (cond
+                ((fx< es 0) (set-rc-off out -6 pos))
+                ((fx= klen 0) (set-rc-off out -8 pos))
+                (t (set-rc-off out 0 pos)))))
+           ((is-ctl? b) (set-rc-off out -7 pos))
+           ((fx= b 34) (set-rc-off out -8 pos))
+           (strict-ascii
+            (cond
+              ((not (is-strict-key-byte? b)) (set-rc-off out -8 pos))
+              ((fx>= klen max-key-len) (set-rc-off out -4 pos))
+              (t (scan-key-loop buf (fx+ pos 1) end (fx+ klen 1) max-key-len
+                                multiline strict-ascii out (fx- rem 1)))))
+           ((fx< b 128)
+            (cond
+              ((fx>= klen max-key-len) (set-rc-off out -4 pos))
+              (t (scan-key-loop buf (fx+ pos 1) end (fx+ klen 1) max-key-len
+                                multiline strict-ascii out (fx- rem 1)))))
+           (t
+            (let ((w (utf8-step buf pos end)))
+              (cond
+                ((fx<= w 0) (set-rc-off out -12 pos))
+                ((fx> w (fx- max-key-len klen)) (set-rc-off out -4 pos))
+                (t (scan-key-loop buf (fx+ pos w) end (fx+ klen w) max-key-len
+                                  multiline strict-ascii out (fx- rem 1)))))))))))
+
+  ;; Scan unquoted value bytes from `pos`; writes `(0, val-end)` or `(err, err-off)` in `out[0..1]`.
+  (def- scan-uval-loop ((buf &u8-vec) (pos i64) (end i64) (vlen i64) (max-val-len i64)
+                        (multiline bool) (out !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end) (set-rc-off out 0 pos))
+      ((fx<= rem 0) (set-rc-off out -1 pos))
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((fx= b 32) (set-rc-off out 0 pos))
+           ((or (fx= b 10) (fx= b 13))
+            (if (fx< (eol-step buf pos end multiline) 0)
+              (set-rc-off out -6 pos)
+              (set-rc-off out 0 pos)))
+           ((is-ctl? b) (set-rc-off out -7 pos))
+           ((or (fx= b 34) (fx= b 61)) (set-rc-off out -9 pos))
+           ((fx< b 128)
+            (cond
+              ((fx>= vlen max-val-len) (set-rc-off out -5 pos))
+              (t (scan-uval-loop buf (fx+ pos 1) end (fx+ vlen 1) max-val-len
+                                 multiline out (fx- rem 1)))))
+           (t
+            (let ((w (utf8-step buf pos end)))
+              (cond
+                ((fx<= w 0) (set-rc-off out -12 pos))
+                ((fx> w (fx- max-val-len vlen)) (set-rc-off out -5 pos))
+                (t (scan-uval-loop buf (fx+ pos w) end (fx+ vlen w) max-val-len
+                                   multiline out (fx- rem 1)))))))))))
+
+  ;; Index of first non-hex digit in `buf[p..p+4)`, or `-1` if all 4 bytes are valid hex digits.
+  (def- bad-hex4-off ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (cond
+      ((or (fx>= p end) (not (is-hex? (get-u8 buf p)))) p)
+      ((or (fx>= (fx+ p 1) end) (not (is-hex? (get-u8 buf (fx+ p 1))))) (fx+ p 1))
+      ((or (fx>= (fx+ p 2) end) (not (is-hex? (get-u8 buf (fx+ p 2))))) (fx+ p 2))
+      ((or (fx>= (fx+ p 3) end) (not (is-hex? (get-u8 buf (fx+ p 3))))) (fx+ p 3))
+      (t -1)))
+
+  ;; Validate the byte immediately following a closing `"` at `q` (`after = q + 1`).
+  (def- check-after-quote ((buf &u8-vec) (q i64) (end i64) (multiline bool) (out !i64-vec)) -> !i64-vec
+    (let ((after (fx+ q 1)))
+      (cond
+        ((fx>= after end) (set-rc-off out 0 q))
+        (t
+         (let ((nb (get-u8 buf after)))
+           (cond
+             ((fx= nb 32) (set-rc-off out 0 q))
+             ((or (fx= nb 10) (fx= nb 13))
+              (if (fx< (eol-step buf after end multiline) 0)
+                (set-rc-off out -6 after)
+                (set-rc-off out 0 q)))
+             ((is-ctl? nb) (set-rc-off out -7 after))
+             (t (set-rc-off out -10 after))))))))
+
+  ;; Scan quoted value interior starting at `pos` (opening quote at `opening`).
+  ;; Writes `(0, closing-quote-off)` or `(err, err-off)` into `out[0..1]`.
+  (def- scan-qval-loop ((buf &u8-vec) (pos i64) (end i64) (opening i64) (vlen i64)
+                        (max-val-len i64) (multiline bool) (out !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end) (set-rc-off out -10 opening))
+      ((fx<= rem 0) (set-rc-off out -10 opening))
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((fx= b 34) (check-after-quote buf pos end multiline out))
+           ((or (fx= b 10) (fx= b 13)) (set-rc-off out -6 pos))
+           ((is-ctl? b) (set-rc-off out -7 pos))
+           ((fx= b 92)
+            (cond
+              ((fx>= (fx+ pos 1) end) (set-rc-off out -10 pos))
+              (t
+               (let ((e (get-u8 buf (fx+ pos 1))))
+                 (cond
+                   ((or (fx= e 10) (fx= e 13)) (set-rc-off out -6 (fx+ pos 1)))
+                   ((is-short-esc? e)
+                    (if (fx> 2 (fx- max-val-len vlen))
+                      (set-rc-off out -5 pos)
+                      (scan-qval-loop buf (fx+ pos 2) end opening (fx+ vlen 2)
+                                      max-val-len multiline out (fx- rem 1))))
+                   ((fx= e 117)
+                    (let ((bad (bad-hex4-off buf (fx+ pos 2) end)))
+                      (cond
+                        ((fx>= bad 0) (set-rc-off out -10 bad))
+                        ((fx> 6 (fx- max-val-len vlen)) (set-rc-off out -5 pos))
+                        (t (scan-qval-loop buf (fx+ pos 6) end opening (fx+ vlen 6)
+                                           max-val-len multiline out (fx- rem 1))))))
+                   (t (set-rc-off out -10 (fx+ pos 1))))))))
+           ((fx< b 128)
+            (if (fx>= vlen max-val-len)
+              (set-rc-off out -5 pos)
+              (scan-qval-loop buf (fx+ pos 1) end opening (fx+ vlen 1)
+                              max-val-len multiline out (fx- rem 1))))
+           (t
+            (let ((w (utf8-step buf pos end)))
+              (cond
+                ((fx<= w 0) (set-rc-off out -12 pos))
+                ((fx> w (fx- max-val-len vlen)) (set-rc-off out -5 pos))
+                (t (scan-qval-loop buf (fx+ pos w) end opening (fx+ vlen w)
+                                   max-val-len multiline out (fx- rem 1)))))))))))
+
+  ;; ==========================================================================
+  ;; 4. Bounded Per-Line Duplicate-Key Check (Zero-Alloc)
+  ;; ==========================================================================
+
+  ;; True iff `buf[a..a+n)` equals `buf[b..b+n)` byte-for-byte.
+  (def- bytes-eq-loop ((buf &u8-vec) (a i64) (b i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) t)
+      ((not (fx= (get-u8 buf a) (get-u8 buf b))) nil)
+      (t (bytes-eq-loop buf (fx+ a 1) (fx+ b 1) (fx- rem 1)))))
+
+  ;; Skip spaces (`0x20`) in `buf[pos..limit)`.
+  (def- skip-sp-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos limit) limit)
+      ((fx<= rem 0) limit)
+      ((fx= (get-u8 buf pos) 32) (skip-sp-loop buf (fx+ pos 1) limit (fx- rem 1)))
+      (t pos)))
+
+  ;; Advance past a validated key in `buf[pos..limit)` stopping at space, `=`, LF, CR, or `limit`.
+  (def- skip-key-end-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos limit) limit)
+      ((fx<= rem 0) limit)
+      (t
+       (let ((b (get-u8 buf pos)))
+         (if (or (fx= b 32) (fx= b 61) (fx= b 10) (fx= b 13))
+           pos
+           (skip-key-end-loop buf (fx+ pos 1) limit (fx- rem 1)))))))
+
+  ;; Advance past a validated quoted value interior starting after opening `"`.
+  (def- skip-qval-end-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos limit) limit)
+      ((fx<= rem 0) limit)
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((fx= b 34) (fx+ pos 1))
+           ((fx= b 92)
+            (let ((adv (if (and (fx< (fx+ pos 1) limit) (fx= (get-u8 buf (fx+ pos 1)) 117)) 6 2)))
+              (skip-qval-end-loop buf (fx+ pos adv) limit (fx- rem 1))))
+           (t (skip-qval-end-loop buf (fx+ pos 1) limit (fx- rem 1))))))))
+
+  ;; Advance past a validated unquoted value stopping at space, LF, CR, or `limit`.
+  (def- skip-uval-end-loop ((buf &u8-vec) (pos i64) (limit i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos limit) limit)
+      ((fx<= rem 0) limit)
+      (t
+       (let ((b (get-u8 buf pos)))
+         (if (or (fx= b 32) (fx= b 10) (fx= b 13))
+           pos
+           (skip-uval-end-loop buf (fx+ pos 1) limit (fx- rem 1)))))))
+
+  ;; True iff key `buf[ks..ke)` already appeared in the validated prefix `buf[pos..ks)`.
+  (def- dup-key-loop ((buf &u8-vec) (pos i64) (ks i64) (ke i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos ks) nil)
+      ((fx<= rem 0) nil)
+      (t
+       (let ((p (skip-sp-loop buf pos ks (fx- ks pos))))
+         (cond
+           ((fx>= p ks) nil)
+           (t
+            (let ((pke (skip-key-end-loop buf p ks (fx- ks p))))
+              (cond
+                ((and (fx= (fx- pke p) (fx- ke ks)) (bytes-eq-loop buf p ks (fx- ke ks))) t)
+                (t
+                 (let ((nxt (cond
+                              ((fx>= pke ks) ks)
+                              ((fx= (get-u8 buf pke) 61)
+                               (let ((vs (fx+ pke 1)))
+                                 (if (and (fx< vs ks) (fx= (get-u8 buf vs) 34))
+                                   (skip-qval-end-loop buf (fx+ vs 1) ks (fx- ks (fx+ vs 1)))
+                                   (skip-uval-end-loop buf vs ks (fx- ks vs)))))
+                              (t pke))))
+                   (if (fx<= nxt pos)
+                     nil
+                     (dup-key-loop buf nxt ks ke (fx- rem 1)))))))))))))
+
+  ;; ==========================================================================
+  ;; 5. Public Strict Validator (`!i64-vec` 10-slot Reusable Meta)
+  ;; ==========================================================================
+
+  ;; Update max helper without branching noise.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> b a) b a))
+
+  ;; Single self-tail-recursive left-to-right validator over `buf[pos..end)`.
+  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64) (line-start i64) (at-bol i64)
+                       (pairs i64) (bare i64) (quoted i64) (lines i64)
+                       (max-k i64) (max-v i64)
+                       (max-pairs i64) (max-key-len i64) (max-val-len i64)
+                       (flags i64) (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end) (meta-write meta pairs bare quoted lines max-k max-v flags 0 0 end))
+      ((fx<= rem 0) (meta-fail-at meta -1 -1))
+      (t
+       (let* ((multiline (flag-set? flags 2))
+              (allow-bare (flag-set? flags 1))
+              (forbid-dup (flag-set? flags 4))
+              (strict-ascii (flag-set? flags 8))
+              (lines1 (if (fx= at-bol 1) (fx+ lines 1) lines))
+              (b (get-u8 buf pos)))
+         (cond
+           ((fx= b 32)
+            (validate-loop buf (fx+ pos 1) end line-start 0 pairs bare quoted lines1
+                           max-k max-v max-pairs max-key-len max-val-len flags meta (fx- rem 1)))
+           ((or (fx= b 10) (fx= b 13))
+            (let ((es (eol-step buf pos end multiline)))
+              (if (fx< es 0)
+                (meta-fail-at meta -6 pos)
+                (let ((nxt (fx+ pos es)))
+                  (validate-loop buf nxt end nxt 1 pairs bare quoted lines1
+                                 max-k max-v max-pairs max-key-len max-val-len flags meta (fx- rem 1))))))
+           ((is-ctl? b) (meta-fail-at meta -7 pos))
+           ((fx>= pairs max-pairs) (meta-fail-at meta -3 pos))
+           (t
+            (let* (((m1 !i64-vec) (scan-key-loop buf pos end 0 max-key-len
+                                                 multiline strict-ascii meta (fx- end pos)))
+                   (krc (get-i64 m1 0))
+                   (ke (get-i64 m1 1)))
+              (cond
+                ((fx< krc 0) (meta-fail-at m1 krc ke))
+                ((and forbid-dup (dup-key-loop buf line-start pos ke (fx- pos line-start)))
+                 (meta-fail-at m1 -11 pos))
+                (t
+                 (let ((mk1 (max2 max-k (fx- ke pos))))
+                   (cond
+                     ((or (fx>= ke end) (not (fx= (get-u8 buf ke) 61)))
+                      (if (not allow-bare)
+                        (meta-fail-at m1 -8 ke)
+                        (validate-loop buf ke end line-start 0 (fx+ pairs 1) (fx+ bare 1) quoted lines1
+                                       mk1 max-v max-pairs max-key-len max-val-len flags m1 (fx- rem 1))))
+                     (t
+                      (let ((vs (fx+ ke 1)))
+                        (cond
+                          ((and (fx< vs end) (fx= (get-u8 buf vs) 34))
+                           (let* (((m2 !i64-vec) (scan-qval-loop buf (fx+ vs 1) end vs 0
+                                                                 max-val-len multiline m1 (fx- end (fx+ vs 1))))
+                                  (vrc (get-i64 m2 0))
+                                  (ve (get-i64 m2 1)))
+                             (if (fx< vrc 0)
+                               (meta-fail-at m2 vrc ve)
+                               (validate-loop buf (fx+ ve 1) end line-start 0 (fx+ pairs 1) bare (fx+ quoted 1) lines1
+                                              mk1 (max2 max-v (fx- ve (fx+ vs 1)))
+                                              max-pairs max-key-len max-val-len flags m2 (fx- rem 1)))))
+                          (t
+                           (let* (((m2 !i64-vec) (scan-uval-loop buf vs end 0
+                                                                 max-val-len multiline m1 (fx- end vs)))
+                                  (vrc (get-i64 m2 0))
+                                  (ve (get-i64 m2 1)))
+                             (if (fx< vrc 0)
+                               (meta-fail-at m2 vrc ve)
+                               (validate-loop buf ve end line-start 0 (fx+ pairs 1) bare quoted lines1
+                                              mk1 (max2 max-v (fx- ve vs))
+                                              max-pairs max-key-len max-val-len flags m2 (fx- rem 1)))))))))))))))))))
+
+  ;; Zero-GC strict logfmt validator populating all 10 slots of `meta` for `buf[start..end)`.
+  ;; Checks caller bounds/budgets/flags (-1), then `max-len` (-2) BEFORE any syntax scanning.
+  (def logfmt-validate-into ((buf &u8-vec) (start i64) (end i64)
+                             (max-len i64) (max-pairs i64) (max-key-len i64) (max-val-len i64)
+                             (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len meta) 10) (clear-short-vec meta))
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (not (flags-valid? flags))
+           (fx< max-len 0) (fx< max-pairs 0) (fx< max-key-len 0) (fx< max-val-len 0))
+       (meta-fail-at meta -1 -1))
+      ((fx> (fx- end start) max-len)
+       (meta-fail-at meta -2 (fx+ start max-len)))
+      (t
+       (validate-loop buf start end start 1 0 0 0 0 0 0
+                      max-pairs max-key-len max-val-len flags meta (fx- end start)))))
+
+  ;; Convenience validator returning `0` on valid input or `-1..-12` on error.
+  (def logfmt-validate ((buf &u8-vec) (start i64) (end i64)
+                        (max-len i64) (max-pairs i64) (max-key-len i64) (max-val-len i64)
+                        (flags i64)) -> i64
+    (logfmt-meta-rc
+      (logfmt-validate-into buf start end max-len max-pairs max-key-len max-val-len
+                            flags (logfmt-meta-new))))
+
+  ;; Convenience predicate returning true iff `logfmt-validate` succeeds (`>= 0`).
+  (def logfmt-valid? ((buf &u8-vec) (start i64) (end i64)
+                      (max-len i64) (max-pairs i64) (max-key-len i64) (max-val-len i64)
+                      (flags i64)) -> bool
+    (fx>= (logfmt-validate buf start end max-len max-pairs max-key-len max-val-len flags) 0))
+
+  ;; ==========================================================================
+  ;; 6. Zero-GC Streaming Pair Scanner (`!i64-vec` 6-slot Output)
+  ;; ==========================================================================
+
+  ;; Skip leading spaces (and LF/CRLF when `multiline` is true) from `pos` up to `end`.
+  ;; Writes `(0, first-non-ws-or-end)` or `(err, err-off)` into `out[0..1]`.
+  (def- skip-sep-loop ((buf &u8-vec) (pos i64) (end i64) (multiline bool)
+                       (out !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= pos end) (set-rc-off out 0 end))
+      ((fx<= rem 0) (set-rc-off out -1 pos))
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((fx= b 32) (skip-sep-loop buf (fx+ pos 1) end multiline out (fx- rem 1)))
+           ((or (fx= b 10) (fx= b 13))
+            (let ((es (eol-step buf pos end multiline)))
+              (if (fx< es 0)
+                (set-rc-off out -6 pos)
+                (skip-sep-loop buf (fx+ pos es) end multiline out (fx- rem 1)))))
+           ((is-ctl? b) (set-rc-off out -7 pos))
+           (t (set-rc-off out 0 pos)))))))
+
+  ;; Zero-alloc streaming pair scanner over `buf[pos..end)`.
+  ;; Writes `[key-start, key-end, val-start, val-end, is-quoted, next-pos]` into `out`.
+  ;; Clean EOF sets `out[0..4]=-1` and `out[5]=0`. Errors set `out[0..4]=-1` and `out[5]=err (<0)`.
+  (def logfmt-next-pair-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len out) 6) (clear-short-vec out))
+      ((or (not (check-bounds (u8-vec-len buf) pos end))
+           (not (flags-valid? flags)))
+       (pair-fail out -1))
+      (t
+       (let* ((multiline (flag-set? flags 2))
+              (allow-bare (flag-set? flags 1))
+              (strict-ascii (flag-set? flags 8))
+              (lim (max-fixnum))
+              ((o1 !i64-vec) (skip-sep-loop buf pos end multiline out (fx- end pos)))
+              (src (get-i64 o1 0))
+              (ks (get-i64 o1 1)))
+         (cond
+           ((fx< src 0) (pair-fail o1 src))
+           ((fx>= ks end) (pair-fail o1 0))
+           (t
+            (let* (((o2 !i64-vec) (scan-key-loop buf ks end 0 lim multiline strict-ascii o1 (fx- end ks)))
+                   (krc (get-i64 o2 0))
+                   (ke (get-i64 o2 1)))
+              (cond
+                ((fx< krc 0) (pair-fail o2 krc))
+                ((or (fx>= ke end) (not (fx= (get-u8 buf ke) 61)))
+                 (if (not allow-bare)
+                   (pair-fail o2 -8)
+                   (pair-write o2 ks ke ke ke 0 ke)))
+                (t
+                 (let ((vs (fx+ ke 1)))
+                   (cond
+                     ((and (fx< vs end) (fx= (get-u8 buf vs) 34))
+                      (let* (((o3 !i64-vec) (scan-qval-loop buf (fx+ vs 1) end vs 0 lim multiline o2 (fx- end (fx+ vs 1))))
+                             (vrc (get-i64 o3 0))
+                             (ve (get-i64 o3 1)))
+                        (if (fx< vrc 0)
+                          (pair-fail o3 vrc)
+                          (pair-write o3 ks ke (fx+ vs 1) ve 1 (fx+ ve 1)))))
+                     (t
+                      (let* (((o3 !i64-vec) (scan-uval-loop buf vs end 0 lim multiline o2 (fx- end vs)))
+                             (vrc (get-i64 o3 0))
+                             (ve (get-i64 o3 1)))
+                        (if (fx< vrc 0)
+                          (pair-fail o3 vrc)
+                          (pair-write o3 ks ke vs ve 0 ve)))))))))))))))
+
+  ;; ==========================================================================
+  ;; 7. Canonical Zero-GC Log-Injection-Safe Pair Emitter (`!u8-vec`)
+  ;; ==========================================================================
+
+  ;; Overflow-free non-negative sum capped at `max-fixnum`; returns `-1` on overflow.
+  (def- add-bounded ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> b (max-fixnum)) (fx> a (fx- (max-fixnum) b))) -1 (fx+ a b)))
+
+  ;; True iff every byte in `buf[i..end)` satisfies `is-strict-key-byte?`.
+  (def- strict-key-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) t)
+      ((fx<= rem 0) nil)
+      ((not (is-strict-key-byte? (get-u8 buf i))) nil)
+      (t (strict-key-loop buf (fx+ i 1) end (fx- rem 1)))))
+
+  ;; True iff every byte in `buf[i..end)` is valid non-strict key UTF-8 (no CTL/space/`=`/`"`).
+  (def- loose-key-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) t)
+      ((fx<= rem 0) nil)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((or (is-ctl? b) (fx= b 32) (fx= b 61) (fx= b 34)) nil)
+           ((fx< b 128) (loose-key-loop buf (fx+ i 1) end (fx- rem 1)))
+           (t
+            (let ((w (utf8-step buf i end)))
+              (if (fx<= w 0) nil (loose-key-loop buf (fx+ i w) end (fx- rem 1))))))))))
+
+  ;; True iff key `src[sp..sp+klen)` is strictly emittable under `flags`.
+  (def logfmt-key-valid? ((src &u8-vec) (sp i64) (klen i64) (flags i64)) -> bool
+    (cond
+      ((not (flags-valid? flags)) nil)
+      ((or (fx<= klen 0) (not (check-span (u8-vec-len src) sp klen))) nil)
+      ((flag-set? flags 8) (strict-key-loop src sp (fx+ sp klen) klen))
+      (t (loose-key-loop src sp (fx+ sp klen) klen))))
+
+  ;; True iff byte `b` forces double-quoting in a canonical logfmt value.
+  (def- val-quote-byte? ((b i64)) -> bool
+    (or (is-ctl? b) (fx= b 32) (fx= b 34) (fx= b 61) (fx= b 92)))
+
+  ;; True iff `buf[i..end)` is valid UTF-8 and contains any byte requiring quoting.
+  ;; Writes `1` (needs quote), `0` (safe bare), or `-1` (invalid UTF-8) as return value.
+  (def- val-classify-loop ((buf &u8-vec) (i i64) (end i64) (q i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) q)
+      ((fx<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((fx< b 128)
+            (val-classify-loop buf (fx+ i 1) end (if (val-quote-byte? b) 1 q) (fx- rem 1)))
+           (t
+            (let ((w (utf8-step buf i end)))
+              (if (fx<= w 0) -1 (val-classify-loop buf (fx+ i w) end q (fx- rem 1))))))))))
+
+  ;; Exact canonical escaped width of ASCII byte `b` inside quotes (`1`, `2`, or `6`).
+  (def- esc-ascii-w ((b i64)) -> i64
+    (cond
+      ((or (fx= b 34) (fx= b 92) (fx= b 9) (fx= b 10) (fx= b 13)) 2)
+      ((is-ctl? b) 6)
+      (t 1)))
+
+  ;; Accumulate canonical quoted interior width of `buf[i..end)`; `-1` on overflow or invalid UTF-8.
+  (def- val-qsize-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) acc)
+      ((fx<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((fx< b 128)
+            (let ((nacc (add-bounded acc (esc-ascii-w b))))
+              (if (fx< nacc 0) -1 (val-qsize-loop buf (fx+ i 1) end nacc (fx- rem 1)))))
+           (t
+            (let ((w (utf8-step buf i end)))
+              (if (fx<= w 0)
+                -1
+                (let ((nacc (add-bounded acc w)))
+                  (if (fx< nacc 0) -1 (val-qsize-loop buf (fx+ i w) end nacc (fx- rem 1))))))))))))
+
+  ;; Exact wire byte length of canonical `key=val` or `key="..."`, or `-1` on invalid args/key/UTF-8/overflow.
+  (def logfmt-pair-wire-size ((ksrc &u8-vec) (ksp i64) (klen i64)
+                              (vsrc &u8-vec) (vsp i64) (vlen i64)
+                              (flags i64)) -> i64
+    (cond
+      ((not (logfmt-key-valid? ksrc ksp klen flags)) -1)
+      ((not (check-span (u8-vec-len vsrc) vsp vlen)) -1)
+      (t
+       (let ((cls (val-classify-loop vsrc vsp (fx+ vsp vlen) 0 vlen)))
+         (cond
+           ((fx< cls 0) -1)
+           ((fx= cls 0) (add-bounded (add-bounded klen 1) vlen))
+           (t
+            (let ((qw (val-qsize-loop vsrc vsp (fx+ vsp vlen) 0 vlen)))
+              (if (fx< qw 0)
+                -1
+                (add-bounded (add-bounded klen 3) qw)))))))))
+
+  ;; Lowercase ASCII hex digit byte (`48..57`, `97..102`) for nibble `0..15`.
+  (def- hex-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Copy `rem` raw bytes from `src[sp..)` into `out[wp..)`.
+  (def- copy-u8-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx<= rem 0) out)
+      ((and (fx>= sp 0) (fx< sp (u8-vec-len src)) (fx>= wp 0) (fx< wp (u8-vec-len out)))
+       (copy-u8-loop (put-u8 out wp (u8-vec-ref src sp)) (fx+ wp 1) src (fx+ sp 1) (fx- rem 1)))
+      (t out)))
+
+  ;; Write the canonical quoted escape for ASCII byte `b` at `out[wp..]` (width `2` or `6`).
+  (def- put-esc ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (cond
+      ((fx= b 34) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 34))
+      ((fx= b 92) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 92))
+      ((fx= b 9) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 116))
+      ((fx= b 10) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 110))
+      ((fx= b 13) (put-u8 (put-u8 out wp 92) (fx+ wp 1) 114))
+      (t
+       (let* (((o0 !u8-vec) (put-u8 out wp 92))
+              ((o1 !u8-vec) (put-u8 o0 (fx+ wp 1) 117))
+              ((o2 !u8-vec) (put-u8 o1 (fx+ wp 2) 48))
+              ((o3 !u8-vec) (put-u8 o2 (fx+ wp 3) 48))
+              ((o4 !u8-vec) (put-u8 o3 (fx+ wp 4) (hex-byte (fxshr b 4)))))
+         (put-u8 o4 (fx+ wp 5) (hex-byte (fxand b 15)))))))
+
+  ;; Emit canonical escaped value interior from `src[i..end)` into `out[wp..]` (size pre-checked).
+  (def- emit-qval-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((fx>= i end) out)
+      ((fx<= rem 0) out)
+      (t
+       (let ((b (get-u8 src i)))
+         (cond
+           ((fx< b 128)
+            (let ((w (esc-ascii-w b)))
+              (if (fx= w 1)
+                (emit-qval-loop (put-u8 out wp b) (fx+ wp 1) src (fx+ i 1) end (fx- rem 1))
+                (emit-qval-loop (put-esc out wp b) (fx+ wp w) src (fx+ i 1) end (fx- rem 1)))))
+           (t
+            (let ((w (utf8-step src i end)))
+              (if (fx<= w 0)
+                out
+                (emit-qval-loop (copy-u8-loop out wp src i w) (fx+ wp w) src (fx+ i w) end (fx- rem 1))))))))))
+
+  ;; Emit canonical `key=val` or `key="..."` into `out` at `wp`; leaves `out` untouched on any error.
+  (def logfmt-emit-pair-into ((out !u8-vec) (wp i64)
+                              (ksrc &u8-vec) (ksp i64) (klen i64)
+                              (vsrc &u8-vec) (vsp i64) (vlen i64)
+                              (flags i64)) -> !u8-vec
+    (let ((sz (logfmt-pair-wire-size ksrc ksp klen vsrc vsp vlen flags)))
+      (cond
+        ((fx< sz 0) out)
+        ((not (check-span (u8-vec-len out) wp sz)) out)
+        (t
+         (let* ((cls (val-classify-loop vsrc vsp (fx+ vsp vlen) 0 vlen))
+                ((o1 !u8-vec) (copy-u8-loop out wp ksrc ksp klen))
+                ((o2 !u8-vec) (put-u8 o1 (fx+ wp klen) 61)))
+           (if (fx= cls 0)
+             (copy-u8-loop o2 (fx+ wp (fx+ klen 1)) vsrc vsp vlen)
+             (let* (((o3 !u8-vec) (put-u8 o2 (fx+ wp (fx+ klen 1)) 34))
+                    ((o4 !u8-vec) (emit-qval-loop o3 (fx+ wp (fx+ klen 2)) vsrc vsp (fx+ vsp vlen) vlen)))
+               (put-u8 o4 (fx+ wp (fx- sz 1)) 34))))))))
+
+  ;; Human-readable diagnostic string for deterministic error codes `0` and `-1..-12`.
+  (def logfmt-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok")
+      (-1 "bad arguments, bounds, flags, budgets, or short buffer")
+      (-2 "max-len budget exceeded")
+      (-3 "max-pairs budget exceeded")
+      (-4 "max-key-len budget exceeded")
+      (-5 "max-val-len budget exceeded")
+      (-6 "raw CR/LF forbidden")
+      (-7 "forbidden control character")
+      (-8 "invalid key")
+      (-9 "invalid unquoted value")
+      (-10 "invalid quoted value or bad escape")
+      (-11 "duplicate key on line")
+      (-12 "invalid UTF-8 sequence")
+      (else "unknown logfmt_checked error"))))
