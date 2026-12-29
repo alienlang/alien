@@ -129,7 +129,7 @@
               (xa-air-rt-pack-loop (cdr xs) stk m n own (cons (xa-air-rt-pack-idx hit) out))))))))
     ((not (null xs)) (error "xa-air-rt-packed: dotted pair is not supported"))
     ((pairp stk) (xa-air-rt-pack-loop (car stk) (cdr stk) m n own out))
-    (t (cons (reverse own) (string-join (reverse out) "")))))
+    (t (cons (reverse own) (bytes-concat (reverse out))))))
 
 ;; Pack the proper list `forms` into `(own-atoms . body)`.
 (def xa-air-rt-pack (forms)
@@ -156,26 +156,26 @@
           (let ((a (fx+ (fx+ 53 (fx* (fx- v 64) 92)) (fx- (byte s (fx+ i 1)) 35))))
             (xa-air-rt-unpack-loop s (fx+ i 2) n tbl k1 (cons (at tbl a) acc) stk))))))))
 
-;; Rebuild the list packed by `xa-air-rt-pack` from its own atoms and its body.
-(def- xa-air-rt-unpack-with (own body)
-  (xa-air-rt-unpack-loop body 0 (len body)
-    (xa-air-list-to-vec (xa-append-fast (xa-air-rt-pack-vocab) own)) -1 nil nil))
-
 ;; Rebuild a packed table from the source text of its own atoms and its body.
-(def xa-air-rt-unpack (own body) (xa-air-rt-unpack-with (xa-std-parse-lisp own) body))
+(def xa-air-rt-unpack (own body)
+  (xa-air-rt-unpack-loop body 0 (len body)
+    (xa-air-list-to-vec (xa-append-fast (xa-air-rt-pack-vocab) (xa-std-parse-lisp own))) -1 nil nil))
 
 ;; Join the source texts of the atoms `xs` with spaces.
 (def- xa-air-rt-pack-own-text (xs acc)
   (if (null xs)
-    (string-join (reverse acc) " ")
-    (xa-air-rt-pack-own-text (cdr xs) (cons (xa-air-rt-pack-atom-text (car xs)) acc))))
+    (bytes-concat (reverse acc))
+    (xa-air-rt-pack-own-text (cdr xs)
+      (cons (xa-air-rt-pack-atom-text (car xs)) (if (null acc) nil (cons " " acc))))))
 
 ;; Pack a quoted list of forms at compile time into an `xa-air-rt-unpack` call. Each expansion decodes its own body
-;; and compares the result with the source, so a table that does not survive the trip fails the build.
+;; and compares the result with the source, so a table that does not survive the trip fails the build. The macro and its
+;; helpers use only the builtins of the direct host evaluator (no `vec`, no `string-join`, hence the list of atoms here):
+;; one unsupported helper sends the compiler's whole macro wave through the sandbox JIT a second time.
 (defmacro xa-air-rt-packed (src)
   (let* ((forms (if (and (pairp src) (eq (car src) 'quote)) (car (cdr src)) nil))
          (p (if (pairp forms) (xa-air-rt-pack forms) (error "xa-air-rt-packed: expected a quoted list"))))
-    (if (equal (xa-air-rt-unpack-with (car p) (cdr p)) forms)
+    (if (equal (xa-air-rt-unpack-loop (cdr p) 0 (len (cdr p)) (xa-append-fast (xa-air-rt-pack-vocab) (car p)) -1 nil nil) forms)
       (list 'xa-air-rt-unpack (xa-air-rt-pack-own-text (car p) nil) (cdr p))
       (error "xa-air-rt-packed: table does not round-trip"))))
 

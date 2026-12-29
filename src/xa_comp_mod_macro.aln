@@ -2249,22 +2249,28 @@
            (if (null r) nil (xa-umac-fw-tl rem (cons (car r) acc) own ctx (cdr r) tk))))))))
 
 ;; Expand every `(idx . form)` item of `work` directly in host code; returns `(list amap mid tot gm rem-fuel)` or `nil`.
-(def- xa-umac-fw-work-loop (work amap ctx st)
+;; `wmem` is what is left of the wave's allocation allowance. Slot 4 of `st` restarts for each form at the sandbox's own
+;; 64 MiB or at `wmem` if that is less, so no form gets more here than in the sandbox, however many forms are in the wave.
+(def- xa-umac-fw-work-loop (work amap ctx st wmem)
   (if (null work)
     (list amap (at st 0) (at st 1) (at st 2) (at st 3))
-    (let* ((p (car work)) (r (xa-umac-fw-tl (list (cdr p)) nil nil ctx st nil)))
+    (let* ((p (car work)) (fmem (if (fx< wmem 67108864) wmem 67108864))
+           (r (xa-umac-fw-tl (list (cdr p)) nil nil ctx (vec (at st 0) (at st 1) (at st 2) (at st 3) fmem) nil)))
       (if (null r)
         nil
-        (xa-umac-fw-work-loop (cdr work) (xa-avl-put (str (car p)) (car r) amap) ctx (cdr r))))))
+        (xa-umac-fw-work-loop (cdr work) (xa-avl-put (str (car p)) (car r) amap) ctx (cdr r)
+          (fx- wmem (fx- fmem (at (cdr r) 4))))))))
 
 ;; Step cap of one direct host wave of `n` macro-bearing forms: 2e7 per 512 forms, the sandbox batch unit, so a wave does
-;; not outgrow the cap as its program does and repeat all its work in the JIT (the compiler's own wave needs 2.06e7).
+;; not outgrow the cap as its program does and repeat all its work in the JIT (the compiler's own wave needs 4.86e7).
 ;; This caps one attempt, not the total work: a failed attempt is not charged to the pool, and sandbox batches add their
 ;; own allowance to it.
 (def- xa-umac-fast-wave-fuel (n) (* 20000000 (+ (/ n 512) 1)))
 
 ;; Attempt direct pure host macro expansion for one wave under global fuel budget `left`; returns
-;; `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT.
+;; `(list amap nid ntot gm rem-left)` on success, or `nil` to fall back seamlessly to the sandbox JIT. The whole wave may
+;; allocate 256 accounted MiB, whatever its number of forms (the compiler's own wave needs 1.38e8 bytes, mostly for the
+;; atom maps of its packed runtime tables).
 (def- xa-umac-fast-exec-wave (ready helpers work forms start-id privmap mmod-al ral rset rmeta defids-map prev-gm left) !try
   (if (<= left 0)
     nil
@@ -2277,8 +2283,8 @@
                (gm0 (if (not (null prev-gm))
                       prev-gm
                       (xa-obj-x64-str-set (xa-umac-mg-uniq-loop (list forms) nil nil) (xa-umac-fw-mgc work nil (map)))))
-               (st0 (vec start-id 0 gm0 wcap 67108864))
-               (res (xa-umac-fw-work-loop work nil ctx st0)))
+               (st0 (vec start-id 0 gm0 wcap 0))
+               (res (xa-umac-fw-work-loop work nil ctx st0 268435456)))
           (if (null res)
             nil
             (let* ((used (- wcap (nth 4 res))) (rem-left (if (> left used) (- left used) 0)))

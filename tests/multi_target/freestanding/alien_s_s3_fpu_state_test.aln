@@ -7,6 +7,7 @@
 ;;;   4. Valid programs over every supported buffer, guard and control-flow shape, run live on both architectures
 ;;;   5. Edited machine code that must fail with an exact diagnostic, next to edits that must still pass
 ;;;   6. Negative compiler rejections, CT fail-closed, wasm32 & alien-lean
+;;;   7. The checks themselves: a refusal that hangs, dies from a signal or never starts is a failure, not a pass
 
 (import sh :as sh)
 (import str :as s)
@@ -20,19 +21,40 @@
   (let ((v (sh/getenv env)))
     (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
 
-(def- s8d-ok ((label str) (argv (list str))) -> str (!io !exec)
-  (let ((r (sys-exec argv "")))
+;; Time limit in seconds of one child process. A normal step takes well under one.
+(def- s8d-secs () -> i64 60)
+
+;; True when the child with status `rc` and output `out` ended by itself. Any other end is an error for every caller,
+;; whatever the child printed before: 124 is a timeout, 137 one that needed SIGKILL, and the others are a command that
+;; could not start or died from a signal. So a step that hangs is reported by name and can't use up the time of the suite.
+(def- s8d-ended ((label str) (rc i64) (out str)) -> bool
+  (if (fx< rc 124) t (error (cat "[FAIL] " label ": did not end by itself (rc=" (str rc) "):\n" out))))
+
+;; Run `argv` for at most `secs` seconds.
+(def- s8d-run ((secs i64) (label str) (argv (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (s8d-ended label (at r 0) (cat (at r 1) (at r 2)))
+    r))
+
+;; `argv` must succeed; returns its output.
+(def- s8d-ok ((label str) (argv (list str))) -> str (!io !fs-ro !exec)
+  (let ((r (s8d-run (s8d-secs) label argv)))
     (if (fx= (at r 0) 0)
       (progn (s8d-check t label) (cat (at r 1) (at r 2)))
       (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
 
-(def- s8d-fail ((label str) (needle str) (argv (list str))) -> bool (!io !exec)
-  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+;; `argv` must refuse its input by itself within `secs` seconds, with `needle` in its output.
+(def- s8d-fail-in ((secs i64) (label str) (needle str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((r (s8d-run secs label argv)) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
     (cond
       ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
       ((not (s/contains out needle))
        (error (cat "[FAIL] " label ": expected '" needle "' in output, got:\n" out)))
       (t (s8d-check t label)))))
+
+;; `s8d-fail-in` with the ordinary time limit.
+(def- s8d-fail ((label str) (needle str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (s8d-fail-in (s8d-secs) label needle argv))
 
 ;; Worker width for sh/run-parallel: ALIEN_MT_JOBS clamped to 1..4, else min(4, nproc).
 (def- s8d-jobs () -> i64 (!fs-ro !exec)
@@ -42,19 +64,19 @@
       (let ((p (s/parse-int-strict j)))
         (cond ((null p) 2) ((fx< p 1) 1) ((fx> p 4) 4) (t p))))))
 
-;; Spec for one parallel job: label, argv, inherited env/cwd (no per-job timeout, as in serial sys-exec).
-(def- s8d-spec ((label str) (argv (list str))) -> any
-  (vec label argv nil nil nil))
+;; Spec for one parallel job: label, argv, inherited env/cwd and the time limit.
+(def- s8d-spec ((secs i64) (label str) (argv (list str))) -> any
+  (vec label argv nil nil secs))
 
 ;; Specs for (label argv) pairs, in submission order.
 (def- s8d-specs-ok ((jobs (list any)) (acc (list any))) -> (list any)
   (if (null jobs) (reverse acc)
-    (s8d-specs-ok (cdr jobs) (cons (s8d-spec (nth 0 (car jobs)) (nth 1 (car jobs))) acc))))
+    (s8d-specs-ok (cdr jobs) (cons (s8d-spec (s8d-secs) (nth 0 (car jobs)) (nth 1 (car jobs))) acc))))
 
 ;; Specs for (label needle argv) triples, in submission order (needle ignored for argv).
 (def- s8d-specs-mixed ((jobs (list any)) (acc (list any))) -> (list any)
   (if (null jobs) (reverse acc)
-    (s8d-specs-mixed (cdr jobs) (cons (s8d-spec (nth 0 (car jobs)) (nth 2 (car jobs))) acc))))
+    (s8d-specs-mixed (cdr jobs) (cons (s8d-spec (s8d-secs) (nth 0 (car jobs)) (nth 2 (car jobs))) acc))))
 
 ;; Check one ok result fail-closed; returns combined stdout+stderr.
 (def- s8d-check-ok-res ((label str) (r any)) -> str !io
@@ -62,6 +84,7 @@
     (cond ((not (equal id label)) (error (cat "[FAIL] " label ": result identity mismatch")))
           ((s/contains out "run-parallel: worker crashed:")
            (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out)))
+          ((not (s8d-ended label rc out)) "")
           ((not (fx= rc 0)) (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out)))
           (t (progn (s8d-check t label) out)))))
 
@@ -71,6 +94,7 @@
     (cond ((not (equal id label)) (error (cat "[FAIL] " label ": result identity mismatch")))
           ((s/contains out "run-parallel: worker crashed:")
            (error (cat "[FAIL] " label ": worker crashed: " out)))
+          ((not (s8d-ended label rc out)) nil)
           ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
           ((not (s/contains out needle))
            (error (cat "[FAIL] " label ": expected '" needle "' in output, got:\n" out)))
@@ -122,6 +146,38 @@
 ;; Write (name txt flags needle) forgeries then verify them in parallel (all must fail).
 (def- s8d-forge-batch ((irv str) (td str) (entries (list any))) -> bool (!io !fs !fs-ro !exec !actors !try)
   (progn (s8d-forge-write td entries) (s8d-mixed-batch (s8d-forge-jobs irv td entries nil))))
+
+;; Shell children that print the expected refusal and then do not end by themselves, as (seconds script status).
+(def- s8d-hung-rows () -> (list any)
+  '((1 "sleep 3" "(rc=124)") (1 "trap '' TERM; sleep 9" "(rc=137)") (60 "kill -HUP $$" "(rc=129)") (60 "exec /nonexistent" "(rc=127)")))
+
+;; The command of one such child.
+(def- s8d-refusal-argv ((script str)) -> (list str)
+  (list "/bin/sh" "-c" (cat "printf 'expected rejection\n'; " script)))
+
+;; `r` must be the `s8d-ended` error for `status` and must still show what the child printed.
+(def- s8d-hung-check ((r vec) (what str) (status str)) -> bool !io
+  (s8d-check (and (eq (at r 0) 'err) (s/contains (str (at r 1)) (cat "did not end by itself " status)) (s/contains (str (at r 1)) "expected rejection"))
+    (cat what " refusal that does not end by itself fails " status)))
+
+;; Parallel specs for `rows`, in order.
+(def- s8d-hung-specs ((rows (list any))) -> (list any)
+  (if (null rows) nil
+    (cons (s8d-spec (nth 0 (car rows)) "refusal" (s8d-refusal-argv (nth 1 (car rows)))) (s8d-hung-specs (cdr rows)))))
+
+;; Check the parallel results `rs` of `rows`.
+(def- s8d-hung-loop ((rows (list any)) (rs (list any))) -> bool (!io !try)
+  (if (null rows) t
+    (progn (s8d-hung-check (xa-try (lambda () (s8d-check-fail-res "refusal" "expected rejection" (car rs)))) "a parallel" (nth 2 (car rows)))
+           (s8d-hung-loop (cdr rows) (cdr rs)))))
+
+;; A child that prints the expected refusal and then hangs, dies from a signal or never starts must fail the refusal check
+;; of the serial and of the parallel jobs. The same text with an ordinary failure status must pass both.
+(def- s8d-test-hung-refusal () -> bool (!io !fs-ro !exec !actors !try)
+  (s8d-fail "a refusal that ends by itself passes" "expected rejection" (s8d-refusal-argv "exit 1"))
+  (s8d-mixed-batch (list (list "a parallel refusal that ends by itself passes" "expected rejection" (s8d-refusal-argv "exit 1"))))
+  (s8d-hung-check (xa-try (lambda () (s8d-fail-in 1 "refusal" "expected rejection" (s8d-refusal-argv "sleep 3")))) "a serial" "(rc=124)")
+  (s8d-hung-loop (s8d-hung-rows) (sh/run-parallel 4 (s8d-hung-specs (s8d-hung-rows)))))
 
 ;; Only run the native x86-64 ABI caller on a compatible host with its optional C compiler.
 (def- s8d-native-gcc () -> (? str) (!io !fs-ro !exec)
@@ -987,7 +1043,8 @@
   (let* ((cp (cat td "/" tag ".c")) (bn (cat td "/" tag ".exe")) (sr0 (sh/getenv "ALIEN_A64_SYSROOT")) (sr (if (stringp sr0) sr0 ""))
          (cc (if a64 (sh/which "clang") (s8d-native-gcc))) (qm (if a64 (sh/which "qemu-aarch64") "native")))
     (cond
-      ((or (null cc) (null qm) (and a64 (not (sh/file-p (cat sr "/usr/lib64/libc.so.6")))))
+      ;; Without a sysroot the paths below would name the libraries of this x86-64 host.
+      ((or (null cc) (null qm) (and a64 (or (equal sr "") (not (sh/file-p (cat sr "/usr/lib64/libc.so.6"))))))
        (progn (print (cat "[SKIP] " tag " live run: " (if a64 "clang/qemu-aarch64/ALIEN_A64_SYSROOT" "native gcc") " not found")) t))
       (t (progn
            (bytes-write-file drv cp 420)
@@ -1076,7 +1133,7 @@
          (qm (if a64 (sh/which "qemu-aarch64") "native")))
     (progn (s8d-valid-write-srcs tups src)
            (let ((crs (s8d-collect (s8d-valid-compile-jobs alien tgt flags tups nil))))
-             (if (or (null cc) (null qm) (and a64 (not (sh/file-p (cat sr "/usr/lib64/libc.so.6")))))
+             (if (or (null cc) (null qm) (and a64 (or (equal sr "") (not (sh/file-p (cat sr "/usr/lib64/libc.so.6"))))))
                (s8d-valid-skip-loop td tups crs a64 drv want)
                (progn (s8d-valid-write-drvs tups drv)
                       (let* ((lrs (s8d-collect (s8d-valid-link-jobs tups a64 cc sr nil)))
@@ -1801,6 +1858,7 @@
         (irv (s8d-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
         (lean (s8d-bin "ALIEN_LEAN" "build/alien-lean"))
         (td (sh/mktemp-dir "alien-s-s3-fpu-state")))
+    (s8d-test-hung-refusal)
     (s8d-test-x64-cached alien irv td)
     (s8d-test-a64-fpsimd alien irv td)
     (s8d-test-fp-env alien irv td)

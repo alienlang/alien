@@ -4,6 +4,7 @@
 ;;;   2. The staged copies in build/.compiler-fast parse to the `src/` forms with only top-level `def-` heads made public.
 ;;;   3. The linked compiler emits the packed compiler's exact ELF and stdlib .xao, and both agree on numeric labels.
 ;;;   4. alien-link keeps `def-` and `defun-local` private between ordinary user units.
+;;;   5. alien-link writes its image with mode 0755 under every umask, in one block and in several.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/compiler_fast_xao_test.aln
 
 (import mt_test_helpers :only (chk host-arch no-skip-mode-p))
@@ -137,6 +138,34 @@
                   "user units keep equal private names separate" (both out) fail)))
     (check-user-private tmp packed "old-hidden" (check-user-private tmp packed "hidden" f1))))
 
+;; Links the units of `manifest` under `umask` with alien-link and returns "<mode> <size>" of the image, or the error.
+(def- linked-mode ((tmp str) (packed str) (umask str) (manifest str)) -> str !exec
+  (let* ((out (cat tmp "/mode"))
+         (r (run (list "/bin/sh" "-c" (cat "rm -f \"$1\"; umask " umask "; build/alien-link --compiler \"$2\" --cache-dir \"$3\" "
+                                           "--workers 1 --manifest \"$4\" --out-elf \"$1\" >&2 && stat -c '%a %s' \"$1\"")
+                       "_" out packed (cat tmp "/cache") manifest))))
+    (if (ok-p r) (s/rstrip-nl (at r 1)) (both r))))
+
+;; Requires mode 0755 for the image of `manifest` under an ordinary and two strict umasks, and more than 32 MiB if `big`.
+(def- check-mode ((tmp str) (packed str) (manifest str) (big bool) (umasks cf-strs) (fail i64)) -> i64 (!io !exec)
+  (if (null umasks)
+    fail
+    (let* ((m (linked-mode tmp packed (car umasks) manifest))
+           (size (if (s/starts-with m "755 ") (string-to-number (sub m 4 (len m))) nil)))
+      (check-mode tmp packed manifest big (cdr umasks)
+        (chk (and (numberp size) (eq (fx> size 33554432) big))
+             (cat (if big "an image of several blocks" "an image of one block") " has mode 0755 under umask " (car umasks)) m fail)))))
+
+;; Checks the mode of a small image and of one that two 17 MiB string literals make larger than one 32 MiB block.
+(def- check-modes ((tmp str) (packed str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((p (cat tmp "/big-p.aln")) (q (cat tmp "/big-q.aln")) (small (cat tmp "/small.manifest")) (big (cat tmp "/big.manifest"))
+         (lit (cat "\"" (s/repeat "a" 17825792) "\")\n")) (umasks (list "022" "077" "0177")))
+    (write-file p (cat "(def big-p () " lit))
+    (write-file q (cat "(def big-q () " lit "(def main () (list (len (big-p)) (len (big-q))))\n"))
+    (write-file small (cat tmp "/provider.aln\n"))
+    (write-file big (cat p "\n" q "\n"))
+    (check-mode tmp packed big t umasks (check-mode tmp packed small nil umasks fail))))
+
 ;; Runs every check in a private directory and returns the failure count.
 (def- run-checks ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((packed "build/alien-compiler")
@@ -144,7 +173,7 @@
          (f1 (check-recipe (compiler-modules) 0))
          (f2 (if (fx= f1 0) (check-stdlib tmp fast packed (check-codegen tmp fast packed f1)) f1))
          (f3 (if (fx= f1 0) (check-labels fast "linked compiler" f2) f2)))
-    (check-user-units tmp packed (check-labels packed "packed compiler" f3))))
+    (check-modes tmp packed (check-user-units tmp packed (check-labels packed "packed compiler" f3)))))
 
 ;; Entry point: requires a Linux x86-64 host with make and prints a counted skip otherwise.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

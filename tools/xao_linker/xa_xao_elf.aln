@@ -2664,6 +2664,47 @@
 (def xal-link-xao-objects ((objs xal-VecList) (out-elf str) (bss-size i64) (workers i64)) (!fs !exec !actors !try)
   (xal-link-xao-objects-with-thresh-staged objs out-elf bss-size workers 134217728 nil))
 
+;; Join `parts` in order into blocks of at most 32 MiB, or one part when it is larger, so that an image past the 64 MiB
+;; string limit never becomes one string. `cur` holds the parts of the open block of `n` bytes, newest first. Empty parts
+;; are dropped and a block of one part is that part itself, so a part past the limit never goes through `bytes-concat`.
+(def- xal-join-blocks ((parts xal-StrList) (cur xal-StrList) (n i64) (acc xal-StrList)) -> xal-StrList
+  (cond
+    ((null parts) (reverse (cons (xal-close-block cur) acc)))
+    ((fx= (len (car parts)) 0) (xal-join-blocks (cdr parts) cur n acc))
+    ((and (fx> n 0) (fx> (fx+ n (len (car parts))) 33554432))
+     (xal-join-blocks parts nil 0 (cons (xal-close-block cur) acc)))
+    (t (xal-join-blocks (cdr parts) (cons (car parts) cur) (fx+ n (len (car parts))) acc))))
+
+;; The bytes of one block from its parts `cur`, newest first.
+(def- xal-close-block ((cur xal-StrList)) -> str
+  (if (and (pairp cur) (null (cdr cur))) (car cur) (bytes-concat (reverse cur))))
+
+;; Total byte length of `parts` plus `n`.
+(def- xal-parts-len ((parts xal-StrList) (n i64)) -> i64
+  (if (null parts) n (xal-parts-len (cdr parts) (fx+ n (len (car parts))))))
+
+;; Write all of `blocks` to `fd` from file offset `off` on, continuing after short writes. False on any error.
+(def- xal-pwrite-blocks ((fd i64) (blocks xal-StrList) (off i64)) -> bool !fs
+  (if (null blocks)
+    t
+    (let* ((b (car blocks)) (n (len b)) (w (if (fx= n 0) 0 (fd-pwrite fd b off))))
+      (cond
+        ((fx= w n) (xal-pwrite-blocks fd (cdr blocks) (fx+ off n)))
+        ((fx<= w 0) nil)
+        (t (xal-pwrite-blocks fd (cons (sub b w n) (cdr blocks)) (fx+ off w)))))))
+
+;; Write the ELF64 image `blocks` to the new file `file` in a private directory. An image of one block takes the ordinary
+;; whole-file write. Its `bytes-write-file` sets the mode after the write, because `open` masks it with the umask, so the
+;; other path does the same: the mode is 0755 for both, and a file system without modes is not an error for either.
+(def xal-write-image ((blocks xal-StrList) (file str)) -> bool (!fs !try)
+  (if (null (cdr blocks))
+    (eq (at (xa-try (lambda () (bytes-write-file (car blocks) file 493))) 0) 'ok)
+    (let ((fd (fd-open file (fxor 1 (fxor 4 (fxor 8 64))) 493)))
+      (if (fx< fd 0)
+        nil
+        (let* ((ok (xal-pwrite-blocks fd blocks 0)) (_m (fd-fchmod fd 493)) (c (fd-close fd)))
+          (and ok (fx= c 0)))))))
+
 ;; Concatenate ELF64 headers, patched .text, synthesized xa_init_program, .data segments, and atomically publish the binary.
 (def xal-link-emit-elf64 ((st vec)) (!fs !exec !try)
   (xal-let-chain (values nil)
@@ -2734,15 +2775,16 @@
        (pp1 (xal-align-pad dl5 8))
        (ch10a (if (fx> pp1 0) (cons (xal-zeros pp1) ch10) ch10))
        (ch11 (if need-prof (cons (bytes-u64 0) ch10a) ch10a))
-       (elf-bytes (bytes-concat (reverse ch11)))
+       (blocks (xal-join-blocks (reverse ch11) nil 0 nil))
+       (n-bytes (xal-parts-len blocks 0))
        (n-rel32 (fx+ (xal-count-rels-loop objs 11 0) (xal-list-len init-syms)))
        (n-rel64 (fx+ (xal-count-rels-loop objs 12 0) (fx* n-exps 2))))
     (cond
-      ((not (fx= (len elf-bytes) (fx+ dataoff datasz)))
+      ((not (fx= n-bytes (fx+ dataoff datasz)))
        (values nil "Internal ELF64 size mismatch"))
-      ((xal-publish-elf-with-stage elf-bytes out-elf stage-info)
+      ((xal-publish-elf-with-stage blocks out-elf stage-info)
        (values
-         (vec out-elf (len elf-bytes) (fx- codeend 176) datasz bss-size (len sym-va) n-exps n-rel32 n-rel64)
+         (vec out-elf n-bytes (fx- codeend 176) datasz bss-size (len sym-va) n-exps n-rel32 n-rel64)
          nil))
       (t
        (values nil (cat "Failed to write ELF64 atomically to " out-elf))))))

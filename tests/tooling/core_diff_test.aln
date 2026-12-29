@@ -346,9 +346,15 @@
 (def- fuel-pin-test (root) (!io !fs-ro !try)
   (let* ((path "src/xa_comp_mod_macro.aln")
          (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
-    (check "the wave-scaled step cap is pinned with its caller"
-      (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(/ n 512)" "(/ n 513)"))
-             "xa-umac-fast-wave-fuel:"))))
+    (fx+ (check "the wave-scaled step cap is pinned with its caller"
+           (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(/ n 512)" "(/ n 513)"))
+                  "xa-umac-fast-wave-fuel:"))
+         (fx+ (check "the allocation cap of one form is pinned"
+                (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(if (fx< wmem 67108864) wmem 67108864)" "wmem"))
+                       "xa-umac-fw-work-loop:"))
+              (check "the allocation cap of the whole wave is pinned"
+                (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) " st0 268435456)" " st0 268435457)"))
+                       "xa-umac-fast-exec-wave:"))))))
 
 ;; Decisions about the host. A failed trivial filter means blocked. Any other status is an error, not a skip.
 (def- rule-tests () (!io !try)

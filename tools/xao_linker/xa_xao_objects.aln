@@ -766,35 +766,33 @@
       (if (fx= (car r) 0) nil (xal-rm-temp-dir dir)))
     nil))
 
-;; Write the ELF64 bytes (mode 0755) into an existing trusted staging dir, rename them beside it and drop the stage.
-(def- xal-publish-from-staging ((data str) (path str) (staging str)) -> bool (!fs !exec !try)
+;; Write the ELF64 image blocks (mode 0755) into an existing trusted staging dir, rename them beside it and drop the stage.
+(def- xal-publish-from-staging ((blocks xal-StrList) (path str) (staging str)) -> bool (!fs !exec !try)
   (let* ((file (xal-path-join staging "elf"))
          (destination (xal-path-join (xal-path-dirname staging) (xal-path-basename path)))
-         (written (xa-try (lambda () (bytes-write-file data file 493))))
-         (published (and (eq (at written 0) 'ok) (sys-rename file destination))))
+         (published (and (xal-write-image blocks file) (sys-rename file destination))))
     (xal-rm-empty-stage staging)
     published))
 
 ;; Write the linked ELF64 executable (mode 0755) into a trusted staging dir and atomically rename it into place.
-(def xal-publish-elf ((data str) (path str)) -> bool (!fs !exec !try)
+(def xal-publish-elf ((blocks xal-StrList) (path str)) -> bool (!fs !exec !try)
   (bind (staging err) (xal-output-staging path)
-    (if err nil (xal-publish-from-staging data path staging))))
+    (if err nil (xal-publish-from-staging blocks path staging))))
 
 ;; Publish a linked ELF64 binary using preflight-verified private dir (zero forks) or pre-created staging dir.
-(def xal-publish-elf-with-stage (data path stage-info) (!fs !exec !try)
+(def xal-publish-elf-with-stage ((blocks xal-StrList) path stage-info) (!fs !exec !try)
   (cond
-    ((null stage-info) (xal-publish-elf data path))
+    ((null stage-info) (xal-publish-elf blocks path))
     ((eq (at stage-info 0) 'priv)
      (let* ((odir (at stage-info 1))
             (ts (at stage-info 2))
             (base (xal-path-basename path))
             (dest (xal-path-join odir base))
-            (tmp (xal-path-join odir (cat ".tmp_elf_" ts "_" (sub (xal-hash16 base) 0 8))))
-            (written (xa-try (lambda () (bytes-write-file data tmp 493)))))
-       (if (and (eq (at written 0) 'ok) (sys-rename tmp dest))
+            (tmp (xal-path-join odir (cat ".tmp_elf_" ts "_" (sub (xal-hash16 base) 0 8)))))
+       (if (and (xal-write-image blocks tmp) (sys-rename tmp dest))
          t
          (progn (sys-unlink tmp) nil))))
-    (t (xal-publish-from-staging data path (at stage-info 1)))))
+    (t (xal-publish-from-staging blocks path (at stage-info 1)))))
 
 ;;; ============================================================================
 ;;; 2. Content Identity: full SHA-256 (64 hex chars), length-prefixed multi-part keys

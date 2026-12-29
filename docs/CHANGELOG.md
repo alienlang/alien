@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
+  limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
+  compiler also expands all of its own macros on the host again. The packed runtime tables had sent its whole macro wave
+  through the sandbox a second time, because their helpers used `vec` and `string-join`, which the host evaluator does not
+  have, and because a whole wave had the 64 MiB allocation allowance of one sandbox batch. A wave may now allocate 256
+  MiB there, and each form in it at most 64 MiB.
 - **Typed Alien-S objects with `v256` constants are reproducible:** A loop with two or more constant splats, such as
   `v256-set1-i32`, could compile to a different object each time, because the compiler moved them in front of the loop in
   the order of a map walk. They now keep their order in the source. The generated code was correct in every order.

@@ -11,6 +11,7 @@
 (import str :as s)
 (import testkit :as tk)
 (import mt_test_helpers :only (check-ok line1 rd-u16 rd-u32 skip-tool wasm-uleb))
+(import awfy_w6_p3_guards :only (aos-check-airl-p3-guards aos-check-w6-host-fexp-and-opt-notes))
 
 ;; Run `argv` (optionally prefixed with `("env" "K=V" ...)`) and verify exit 0 and first stdout line equals `want`.
 (def- aos-run-eq ((argv (list str)) (want str)) -> bool (!fs-ro !exec !try)
@@ -79,6 +80,11 @@
                        (fx>= (string-find (at d2 1) "movl" 0) 0)))))
       (and ok1 ok2))))
 
+;; True when stdout `out` of `xa-stream-build-fenv` is a user environment whose entry label prints as `elbl`, with neither a
+;; cmp-mi nor an AVX environment (slots 3 and 4 nil). Slot 5, the map of the function's labels, may have any size.
+(def- aos-fenv-plain-p ((out str) (elbl str)) -> bool
+  (s/starts-with (line1 out) (cat "#(user nil " elbl " nil nil #<map:")))
+
 ;; Verify AVX-128 promoter negative/positive MIR invariants (H1 raw-mv xmm1 live at ret, H2 indirect/addr-take/local-call, M1 ext jcc).
 (def- aos-check-avx-mir-guards () -> bool (!io !fs-rw !exec !try)
   (let* ((h1-mir "((0 \"xfn_f\") (16 0 \"rt_has_avx2_fma\") (28 0 0) (5 \"ne\" \".Lavx\") (21) (0 \".Lavx\") (95 1 7 8) (86 0 1) (105) (21))")
@@ -141,20 +147,20 @@
                        (fx= (string-find (at r-h1c 1) "(27 " 0) 0))))
          (ok-h2 (check-ok "AVX H2: indirect jmp (60), local addr-take (15), local call (9) reject promotion (avx-env=nil)"
                   (and (= (at r-h2 0) 0) (= (at r-h2b 0) 0) (= (at r-h2c 0) 0)
-                       (equal (line1 (at r-h2 1)) "#(user nil \"xfn_f\" nil nil)")
-                       (equal (line1 (at r-h2b 1)) "#(user nil \"xfn_f\" nil nil)")
-                       (equal (line1 (at r-h2c 1)) "#(user nil nil nil nil)"))))
+                       (aos-fenv-plain-p (at r-h2 1) "\"xfn_f\"")
+                       (aos-fenv-plain-p (at r-h2b 1) "\"xfn_f\"")
+                       (aos-fenv-plain-p (at r-h2c 1) "nil"))))
          (ok-m1 (check-ok "AVX M1: external jcc clears stale avx edge tag (avx-env=nil)"
                   (and (= (at r-m1 0) 0)
-                       (equal (line1 (at r-m1 1)) "#(user nil \"xfn_f\" nil nil)"))))
+                       (aos-fenv-plain-p (at r-m1 1) "\"xfn_f\""))))
          (ok-nh1 (check-ok "AVX Neon-H1: secondary non-local entry label rejects promotion (fenv & direct avx-env=nil)"
                    (and (= (at r-nh1 0) 0) (= (at r-nh1d 0) 0)
-                        (equal (line1 (at r-nh1 1)) "#(user nil nil nil nil)")
+                        (aos-fenv-plain-p (at r-nh1 1) "nil")
                         (equal (line1 (at r-nh1d 1)) "nil"))))
          (ok-nm1 (check-ok "AVX Neon-M1: unlabeled SSE2 after align (51) rejects promotion; labeled .Lloop after (51) promotes"
                    (and (= (at r-nm1a 0) 0) (= (at r-nm1b 0) 0) (= (at r-nm1ok 0) 0)
-                        (equal (line1 (at r-nm1a 1)) "#(user nil \"xfn_f\" nil nil)")
-                        (equal (line1 (at r-nm1b 1)) "#(user nil \"xfn_f\" nil nil)")
+                        (aos-fenv-plain-p (at r-nm1a 1) "\"xfn_f\"")
+                        (aos-fenv-plain-p (at r-nm1b 1) "\"xfn_f\"")
                         (fx>= (string-find (line1 (at r-nm1ok 1)) "#(#<map:1> #<map:2> #<map:0>)" 0) 0))))
          (ok-nl1 (check-ok "AVX Neon-L1: terminator-less fall-off-end block never elides vzeroupper (vzu-elide=#<map:0>)"
                    (and (= (at r-nl1 0) 0)
@@ -166,8 +172,8 @@
                         (fx>= (string-find (at r-lh1c 1) "288230379542081989" 0) 0))))
          (ok-num (check-ok "AVX numeric local addr-take (15 0 77) and (47 77) reject promotion (avx-env=nil)"
                    (and (= (at r-num15 0) 0) (= (at r-num47 0) 0)
-                        (equal (line1 (at r-num15 1)) "#(user nil \"xfn_f\" nil nil)")
-                        (equal (line1 (at r-num47 1)) "#(user nil \"xfn_f\" nil nil)"))))
+                        (aos-fenv-plain-p (at r-num15 1) "\"xfn_f\"")
+                        (aos-fenv-plain-p (at r-num47 1) "\"xfn_f\""))))
          (ok-srec (check-ok "Pass 1 self-rec dead-all excludes live entry arg rdi (2049, never 4039)"
                     (and (= (at r-srec 0) 0)
                          (fx>= (string-find (line1 (at r-srec 1)) "#(#<map:3> 2049 " 0) 0)))))
@@ -1834,76 +1840,6 @@
          (ok5 (aos-w11b-check-jt-r7-guards perf)))
     (and ok1 ok2 ok3 ok4 ok5)))
 
-;; Verify Pass 3 AIR-L soundness invariants: non-i64 wraparound BCE, 61-bit fx+ disp overflow, Wasm32 2^28 idx cap, attr barrier.
-(def- aos-check-airl-p3-guards () -> bool (!io !fs-ro !exec !try)
-  (let* ((st (tk/resolve-selftest-compiler))
-         (bce-i8 (cat "(air-module p3_i8\n  (func f ((ln i8)) -> (b1)\n    (attrs (effects trap) loop-opt)\n"
-                      "    (block entry ((ln i8))\n      (= (c1 b1) (l.ult (i 260) ln))\n      (br c1 t1 f1))\n"
-                      "    (block t1 ()\n      (= (c2 b1) (l.ult (i 100) ln))\n      (ret c2))\n"
-                      "    (block f1 ()\n      (= (c3 b1) (l.eq (i 0) (i 1)))\n      (ret c3))))\n"))
-         (bce-i64 (cat "(air-module p3_i64\n  (func f ((ln i64)) -> (b1)\n    (attrs (effects trap) loop-opt)\n"
-                       "    (block entry ((ln i64))\n      (= (c1 b1) (l.ult (i 260) ln))\n      (br c1 t1 f1))\n"
-                       "    (block t1 ()\n      (= (c2 b1) (l.ult (i 100) ln))\n      (ret c2))\n"
-                       "    (block f1 ()\n      (= (c3 b1) (l.eq (i 0) (i 1)))\n      (ret c3))))\n"))
-         (dlf-ovf (cat "(air-module p3_ovf\n  (func f ((p ptr) (i i64) (v i64)) -> (i64)\n"
-                       "    (attrs (effects read write) loop-opt)\n"
-                       "    (block entry ((p ptr) (i i64) (v i64))\n      (jump b1))\n"
-                       "    (block b1 ()\n"
-                       "      (= (x0 i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
-                       "      (= (a i64) (l.load (type i64) p (i 1152921504606846975)))\n"
-                       "      (l.store (type i64) p (i 1152921504606846975) v)\n"
-                       "      (= (b i64) (l.load (type i64) p (i 1152921504606846975)))\n"
-                       "      (= (s i64) (l.add a b))\n      (= (r i64) (l.add s x0))\n      (ret r))))\n"))
-         (dlf-w32 (cat "(air-module p3_w32\n  (func f ((p ptr) (i i64) (v i64)) -> (i64)\n"
-                       "    (attrs (effects read write) loop-opt)\n"
-                       "    (block entry ((p ptr) (i i64) (v i64))\n      (= (c b1) (l.ult i (i 536870912)))\n      (br c b1 b2))\n"
-                       "    (block b1 ()\n"
-                       "      (= (a i64) (l.load (type i64) p (i 0)))\n"
-                       "      (l.storex (type i64) p i (i 8) (i 8) v)\n"
-                       "      (= (b i64) (l.load (type i64) p (i 0)))\n"
-                       "      (= (s i64) (l.add a b))\n      (ret s))\n"
-                       "    (block b2 ()\n      (ret v))))\n"))
-         (dlf-ok (cat "(air-module p3_ok\n  (func f ((p ptr) (i i64) (v i64)) -> (i64)\n"
-                      "    (attrs (effects read write) loop-opt)\n"
-                      "    (block entry ((p ptr) (i i64) (v i64))\n      (= (c b1) (l.ult i (i 1024)))\n      (br c b1 b2))\n"
-                      "    (block b1 ()\n"
-                      "      (= (a i64) (l.load (type i64) p (i 0)))\n"
-                      "      (l.storex (type i64) p i (i 8) (i 8) v)\n"
-                      "      (= (b i64) (l.load (type i64) p (i 0)))\n"
-                      "      (= (s i64) (l.add a b))\n      (ret s))\n"
-                      "    (block b2 ()\n      (ret v))))\n"))
-         (dlf-att (cat "(air-module p3_att\n  (func f ((p ptr) (i i64) (v i64)) -> (i64)\n"
-                       "    (attrs (effects read write) loop-opt)\n"
-                       "    (block entry ((p ptr) (i i64) (v i64))\n      (jump b1))\n"
-                       "    (block b1 ()\n"
-                       "      (= (x0 i64) (l.loadx (type i64) p i (i 8) (i 0)))\n"
-                       "      (= (a i64) (l.load (type i64) p (i 0)))\n"
-                       "      (= (m i64) (l.load (type i64) p (i 8)) (ord acq))\n"
-                       "      (= (b i64) (l.load (type i64) p (i 0)))\n"
-                       "      (= (s i64) (l.add a b))\n      (= (s2 i64) (l.add s m))\n"
-                       "      (= (r i64) (l.add s2 x0))\n      (ret r))))\n"))
-         (r-i8 (sh/exec-cmd (list st "--call" "xa-air-dom-stride-bce-text" "--arg" bce-i8) ""))
-         (r-i64 (sh/exec-cmd (list st "--call" "xa-air-dom-stride-bce-text" "--arg" bce-i64) ""))
-         (r-ovf (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-ovf) ""))
-         (r-w32 (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-w32) ""))
-         (r-ok (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-ok) ""))
-         (r-att (sh/exec-cmd (list st "--call" "xa-air-dom-load-fwd-text" "--arg" dlf-att) ""))
-         (ok1 (check-ok "Pass 3B i8 l.ult wraparound rejected; i64 positive control folds to (l.eq (i 0) (i 0))"
-                (and (= (at r-i8 0) 0) (= (at r-i64 0) 0)
-                     (fx< (string-find (at r-i8 1) "(l.eq (i 0) (i 0))" 0) 0)
-                     (fx>= (string-find (at r-i64 1) "(l.eq (i 0) (i 0))" 0) 0))))
-         (ok2 (check-ok "Pass 3A 61-bit fx+ disp overflow (2^60-1) does NOT forward across clobbering store"
-                (and (= (at r-ovf 0) 0)
-                     (fx>= (string-find (at r-ovf 1) "(= (b i64) (l.load" 0) 0))))
-         (ok3 (check-ok "Pass 3A Wasm32 2^29 idx bound rejected; 2^10 disjoint control forwards"
-                (and (= (at r-w32 0) 0) (= (at r-ok 0) 0)
-                     (fx>= (string-find (at r-w32 1) "(= (b i64) (l.load" 0) 0)
-                     (fx< (string-find (at r-ok 1) "(= (b i64) (l.load" 0) 0))))
-         (ok4 (check-ok "Pass 3A attributed (ord acq) l.load clears active forwarding entries"
-                (and (= (at r-att 0) 0)
-                     (fx>= (string-find (at r-att 1) "(= (b i64) (l.load" 0) 0)))))
-    (and ok1 ok2 ok3 ok4)))
-
 ;; Build the exact 6,144-byte static `rt_d_byte_strs` payload (256 x 24-byte 1-byte Alien strings).
 (def- aos-byte-strs-blob ((b i64) (sb !strbuf)) -> str
   (if (fx>= b 256)
@@ -3016,167 +2952,6 @@
                         (not (equal g4a "GC_COLLECTIONS=0"))
                         (equal g4a g4b)))))
     (and ok-acr ok-dmn ok-hst ok-pos)))
-
-;; Verify `--call <missing>` fails cleanly with exit status `1`, empty stdout, and the exact single-line target diagnostic.
-(def- aos-check-fexp-miss-p (r (want-msg str)) -> bool
-  (and (= (at r 0) 1)
-       (equal (at r 1) "")
-       (equal (at r 2) (cat want-msg "\n"))))
-
-;; Run all binary-search `rt_find_export` assertions (hot-partition & ordinary C-string NUL ties, first/prefix/middle/last/missing) via `pfx`.
-(def- aos-check-w6-fexp-runs ((pfx (list str)) (miss-msg str)) -> bool (!io !fs !exec !try)
-  (let* ((r-hot (sh/exec-cmd (append pfx (list "--call" "xa-jit-compile")) ""))
-         (r-dup (sh/exec-cmd (append pfx (list "--call" "dup-a")) ""))
-         (r-fst (sh/exec-cmd (append pfx (list "--call" "aaa-first")) ""))
-         (r-pfx (sh/exec-cmd (append pfx (list "--call" "dup-")) ""))
-         (r-mid (sh/exec-cmd (append pfx (list "--call" "mmm-mid")) ""))
-         (r-lst (sh/exec-cmd (append pfx (list "--call" "zzz-last")) ""))
-         (r-mis (sh/exec-cmd (append pfx (list "--call" "missing-export-xyz")) "")))
-    (and (= (at r-hot 0) 0) (equal (line1 (at r-hot 1)) "88")
-         (= (at r-dup 0) 0) (equal (line1 (at r-dup 1)) "10")
-         (= (at r-fst 0) 0) (equal (line1 (at r-fst 1)) "1")
-         (= (at r-pfx 0) 0) (equal (line1 (at r-pfx 1)) "5")
-         (= (at r-mid 0) 0) (equal (line1 (at r-mid 1)) "42")
-         (= (at r-lst 0) 0) (equal (line1 (at r-lst 1)) "99")
-         (aos-check-fexp-miss-p r-mis miss-msg))))
-
-;; Execute a production lookup fixture and check both compile and program exit statuses.
-(def- aos-check-w6-fexp-ll ((tmp str) (arch str) (q (? str)) (n str)) -> bool (!io !fs !exec !try)
-  (let* ((bin (cat tmp "/w6_ll_" arch "_" n))
-         (c (sh/exec-cmd (list "./build/alien-compiler-selftest" "--call" "xa-air-rt-w6-ll-fexp-elf" "--out-elf" bin "--" arch n) "")))
-    (and (= (at c 0) 0)
-         (= (at (sh/exec-cmd (list "chmod" "+x" bin) "") 0) 0)
-         (= (at (sh/exec-cmd (if (null q) (list bin) (list q bin)) "") 0) 0))))
-
-;; Count 24-byte export records preceding BTBL3 by checking their name and closure pointers against the RW segment.
-(def- aos-count-live-exp24-loop ((img str) (pos i64) (off i64) (va i64) (acc i64)) -> i64
-  (if (fx< pos (fx+ off 24))
-    acc
-    (let* ((np (+ off (- (bytes-u64-at img (fx- pos 24)) va)))
-           (cp (+ off (- (bytes-u64-at img (fx- pos 16)) va)))
-           (ar (bytes-u64-at img (fx- pos 8))))
-      (if (and (>= np off) (< np pos) (>= cp off) (<= (+ cp 40) pos) (>= ar 0) (< ar 64)
-               (= (bytes-u64-at img cp) 10272) (= (bytes-u64-at img (fx+ cp 16)) ar))
-        (aos-count-live-exp24-loop img (fx- pos 24) off va (fx+ acc 1))
-        acc))))
-
-;; Verify a JIT-using `--compiler-host` ELF shakes unreferenced `xclo_*` so 24B `xa_exports_table` entries < total exports.
-(def- aos-check-w6-jit-host-shaken ((tmp str) (call-fn str) (tag str) (q (? str))) -> bool (!io !fs !exec !try)
-  (let* ((src (cat tmp "/w6_jhost_" tag ".aln")) (bin (cat tmp "/w6_jhost_" tag))
-         (_ (write-file src
-              (cat "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n"
-                   "(def use-jit (s) !jit (xa-jit-call s \"f00\" nil))\n"
-                   "(def keep-f00 () f00)\n(def f00 () -> i64 100)\n(def f01 () -> i64 101)\n")))
-         (c (sh/exec-cmd (list "./build/alien-compiler" "--call" call-fn "--aln-file-arg" src "--out-elf" bin "--" "--compiler-host") ""))
-         (_ (if (= (at c 0) 0) (sh/exec-cmd (list "chmod" "+x" bin) "") (list 1 "" "")))
-         (img (if (= (at c 0) 0) (read-file bin) ""))
-         (sent (cat (bytes-u64 0) (cat (bytes-u64 1112817988) (bytes-u64 0))))
-         (off (if (fx>= (len img) 144) (bytes-u64-at img 128) 0))
-         (va (if (fx>= (len img) 144) (bytes-u64-at img 136) 0))
-         (spos (string-find img sent off))
-         (live24 (aos-count-live-exp24-loop img spos off va 0))
-         (r (sh/exec-cmd (append (if (null q) (list bin) (list q bin)) (list "--call" "f01")) "")))
-    (and (= (at c 0) 0) (= live24 1) (= (at r 0) 0) (equal (line1 (at r 1)) "101"))))
-
-;; Compile and verify end-to-end `--compiler-host` counted-table binary-search ELFs (with daemon exports enabling
-;; `xa-comp-rt-host-crp-enabled-p`) for `N=2` (minimal host-gated table) and `N=16` (`2^4`, 14 exports + 2 daemon
-;; exports), plus lower-level production `N=0, 1, 16, 72` emitter+lookup ELFs on x86-64 and AArch64.
-(def- aos-check-w6-fexp-sizes ((tmp str) (call-fn str) (tag str) (q (? str))) -> bool (!io !fs !exec !try)
-  (let* ((s2 (cat tmp "/w6_fexp_n2.aln")) (b2 (cat tmp "/w6_fexp_n2_" tag))
-         (s16 (cat tmp "/w6_fexp_n16.aln")) (b16 (cat tmp "/w6_fexp_n16_" tag))
-         (_ (write-file s2 "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n"))
-         (_ (write-file s16
-              (cat "(def xa-daemon-prefix () \"u\")\n(def xa-daemon-compile (x) x)\n"
-                   "(def f00 () -> i64 100)\n(def f01 () -> i64 101)\n(def f02 () -> i64 102)\n(def f03 () -> i64 103)\n"
-                   "(def f04 () -> i64 104)\n(def f05 () -> i64 105)\n(def f06 () -> i64 106)\n(def f07 () -> i64 107)\n"
-                   "(def f08 () -> i64 108)\n(def f09 () -> i64 109)\n(def f10 () -> i64 110)\n(def f11 () -> i64 111)\n"
-                   "(def f12 () -> i64 112)\n(def f13 () -> i64 113)\n")))
-         (c2 (sh/exec-cmd (list "./build/alien-compiler" "--call" call-fn "--aln-file-arg" s2 "--out-elf" b2 "--" "--compiler-host") ""))
-         (c16 (sh/exec-cmd (list "./build/alien-compiler" "--call" call-fn "--aln-file-arg" s16 "--out-elf" b16 "--" "--compiler-host") ""))
-         (_ (if (= (at c2 0) 0) (sh/exec-cmd (list "chmod" "+x" b2) "") (list 1 "" "")))
-         (_ (if (= (at c16 0) 0) (sh/exec-cmd (list "chmod" "+x" b16) "") (list 1 "" "")))
-         (p2 (if (null q) (list b2) (list q b2)))
-         (p16 (if (null q) (list b16) (list q b16)))
-         (r2h (sh/exec-cmd (append p2 (list "--call" "xa-daemon-prefix")) ""))
-         (r2a (sh/exec-cmd (append p2 (list "--call" "aaa")) ""))
-         (r2z (sh/exec-cmd (append p2 (list "--call" "zzz")) ""))
-         (r16f (sh/exec-cmd (append p16 (list "--call" "f00")) ""))
-         (r16m1 (sh/exec-cmd (append p16 (list "--call" "f07")) ""))
-         (r16m2 (sh/exec-cmd (append p16 (list "--call" "f08")) ""))
-         (r16l (sh/exec-cmd (append p16 (list "--call" "f13")) ""))
-         (r16d (sh/exec-cmd (append p16 (list "--call" "xa-daemon-prefix")) ""))
-         (r16ma (sh/exec-cmd (append p16 (list "--call" "f")) ""))
-         (r16mm (sh/exec-cmd (append p16 (list "--call" "f07a")) ""))
-         (r16mz (sh/exec-cmd (append p16 (list "--call" "zzz")) ""))
-         (mmsg (if (equal tag "x64") "LispError: Unknown exported function" "Unknown --call function")))
-    (and (= (at c2 0) 0) (= (at c16 0) 0)
-         (= (at r2h 0) 0) (equal (line1 (at r2h 1)) "\"u\"")
-         (aos-check-fexp-miss-p r2a mmsg) (aos-check-fexp-miss-p r2z mmsg)
-         (= (at r16f 0) 0) (equal (line1 (at r16f 1)) "100")
-         (= (at r16m1 0) 0) (equal (line1 (at r16m1 1)) "107")
-         (= (at r16m2 0) 0) (equal (line1 (at r16m2 1)) "108")
-         (= (at r16l 0) 0) (equal (line1 (at r16l 1)) "113")
-         (= (at r16d 0) 0) (equal (line1 (at r16d 1)) "\"u\"")
-         (aos-check-fexp-miss-p r16ma mmsg) (aos-check-fexp-miss-p r16mm mmsg) (aos-check-fexp-miss-p r16mz mmsg)
-         (aos-check-w6-fexp-ll tmp tag q "0") (aos-check-w6-fexp-ll tmp tag q "1")
-         (aos-check-w6-fexp-ll tmp tag q "16") (aos-check-w6-fexp-ll tmp tag q "72")
-         (aos-check-w6-jit-host-shaken tmp call-fn tag q))))
-
-;; Regression for W6: (1) compiler-host binary-search `rt_find_export` hot-partition NUL tie (`xa-jit-compile` -> 88
-;; ahead of `xa-jit-compile\0x` -> 77), ordinary NUL tie (`dup-a\0x` -> 10 ahead of `dup-a` -> 20 and `dup-a\0y` -> 30),
-;; first/prefix/middle/last/missing (strict exit 1 + diagnostic), host-gated `N=2`/`N=16` ELFs, and lower-level
-;; production counted-table + binary-search ELFs for `N=0, 1, 16, 72` on x86-64 and AArch64;
-;; (2) end-to-end deterministic `--opt-notes --json` CLI output across repeated `-O2 --check-only` runs.
-(def- aos-check-w6-host-fexp-and-opt-notes ((tmp str) (q (? str))) -> bool (!io !fs !exec !try)
-  (let* ((nul (strbuf-to-str (strbuf-push-byte! (strbuf-new 4) 0)))
-         (fsrc (cat tmp "/w6_fexp.aln"))
-         (bx (cat tmp "/w6_fexp_x64"))
-         (ba (cat tmp "/w6_fexp_a64"))
-         (_ (write-file fsrc
-              (cat "(def xa-daemon-prefix () \"u\")\n"
-                   "(def xa-daemon-compile (x) x)\n"
-                   "(def zzz-last () -> i64 99)\n"
-                   "(def |xa-jit-compile" nul "x| () -> i64 77)\n"
-                   "(def xa-jit-compile () -> i64 88)\n"
-                   "(def |dup-a" nul "x| () -> i64 10)\n"
-                   "(def dup-a () -> i64 20)\n"
-                   "(def |dup-a" nul "y| () -> i64 30)\n"
-                   "(def dup- () -> i64 5)\n"
-                   "(def mmm-mid () -> i64 42)\n"
-                   "(def aaa-first () -> i64 1)\n")))
-         (cx (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" fsrc "--out-elf" bx "--" "--compiler-host") ""))
-         (_ (if (= (at cx 0) 0) (sh/exec-cmd (list "chmod" "+x" bx) "") (list 1 "" "")))
-         (ok-x64 (check-ok "W6 compiler-host x86-64 binary-search rt_find_export C-string NUL tie & bounds"
-                   (and (= (at cx 0) 0) (aos-check-w6-fexp-runs (list bx) "LispError: Unknown exported function")
-                        (aos-check-w6-fexp-sizes tmp "xa-compile-air-m4b-elf-packed" "x64" nil))))
-         (ca (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-be-a64-compile-elf-packed" "--aln-file-arg" fsrc "--out-elf" ba "--" "--compiler-host") ""))
-         (_ (if (= (at ca 0) 0) (sh/exec-cmd (list "chmod" "+x" ba) "") (list 1 "" "")))
-         (ok-a64 (if (null q)
-                   (skip-tool "W6 compiler-host AArch64 binary-search rt_find_export" "qemu-aarch64")
-                   (check-ok "W6 compiler-host AArch64 binary-search rt_find_export C-string NUL tie & bounds"
-                     (and (= (at ca 0) 0) (aos-check-w6-fexp-runs (list q ba) "Unknown --call function")
-                          (aos-check-w6-fexp-sizes tmp "xa-be-a64-compile-elf-packed" "a64" q)))))
-         (on-src (cat tmp "/w6_opt_notes.aln"))
-         (_ (write-file on-src
-              (cat "(def- lp-a ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-a v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
-                   "(def- lp-b ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-b v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
-                   "(def- lp-c ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-c v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
-                   "(def- lp-d ((v vec) (n i64) (i i64) (s i64)) -> i64 (if (fx>= i n) s (lp-d v n (fx+ i 1) (fx+ s (int (vec-ref v i))))))\n"
-                   "(def main () -> i64 (let ((v (vec 1 2 3 4))) (fx+ (fx+ (lp-a v 4 0 0) (lp-b v 4 0 0)) (fx+ (lp-c v 4 0 0) (lp-d v 4 0 0)))))\n")))
-         (on1 (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=1" "ALIEN_PAR_WORKERS=1" "./build/alien" "--lib-dir" "lib" "--file" on-src "-O2" "--check-only" "--opt-notes" "--json") ""))
-         (on2 (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" on-src "-O2" "--check-only" "--opt-notes" "--json") ""))
-         (s1 (at on1 1)) (s2 (at on2 1))
-         (m1 (string-find s1 ",\"ms\":" 0)) (m2 (string-find s2 ",\"ms\":" 0))
-         (p1 (if (fx> m1 0) (sub s1 0 m1) s1)) (p2 (if (fx> m2 0) (sub s2 0 m2) s2))
-         (ok-on (check-ok "W6 end-to-end --opt-notes --json deterministic non-empty CLI output"
-                  (and (= (at on1 0) 0) (= (at on2 0) 0)
-                       (fx> m1 20) (fx> m2 20)
-                       (fx>= (string-find p1 "\"ok\":true" 0) 0)
-                       (fx>= (string-find p1 "\"notes\":[{" 0) 0)
-                       (fx>= (string-find p1 "\"lp-a\"" 0) 0)
-                       (fx>= (string-find p1 "\"lp-d\"" 0) 0)
-                       (equal p1 p2)))))
-    (and ok-x64 ok-a64 ok-on)))
 
 ;; Entry point running all soundness lanes in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)

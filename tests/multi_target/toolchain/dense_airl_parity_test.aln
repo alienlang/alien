@@ -344,9 +344,11 @@
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#0" "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#1"
         "xa_comp_vecn_lin.aln:xa-air-ra-loop-spine#2" "xa_ir_asm_enc.aln:xa-stream-resolve-rels#0"))
 
-;; Exact pinned set (32 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
+;; Exact pinned set (35 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
 ;; of `build/xa_compiler_all.aln` takes above 256: 24 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
-;; plus 8 self-compile-only RA / static-quote / object-writer sites. The observed hit set must EQUAL it. Extra
+;; plus 11 self-compile-only RA / static-quote / object-writer / cold-function sites. The three `xa-air-os-da-loop-set-ex`
+;; sites are the block tables of the `-Os` direct-allocation pass, which runs on the compiler's cold functions since they
+;; get `opt-size` (9d8c34e153); the largest one with a loop has 516 blocks. The observed hit set must EQUAL it. Extra
 ;; `xa-air-v-p1-run` / `xa-air-ra-cc-roots#1` / `#2` hits mean that the compiler's own macro wave left the direct host
 ;; evaluator (its `__xam_*` walker then runs through the sandbox JIT): fix that fallback, do not pin the sites.
 (def- s0-allow-s () -> (list str)
@@ -359,6 +361,8 @@
         "xa_air_ra_live.aln:xa-air-ra-liv-st-new#0" "xa_air_ra_live.aln:xa-air-ra-rngd-build#0"
         "xa_air_ra_live.aln:xa-air-ra-st-build-loop#0" "xa_air_ra_live.aln:xa-air-ra-xq-context#0"
         "xa_air_ra_live.aln:xa-air-ra-xq-context#1" "xa_be_x64_isel_a.aln:xa-be-x64-live-vids#0"
+        "xa_be_x64_isel_a2.aln:xa-air-os-da-loop-set-ex#0" "xa_be_x64_isel_a2.aln:xa-air-os-da-loop-set-ex#1"
+        "xa_be_x64_isel_a2.aln:xa-air-os-da-loop-set-ex#2"
         "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#0" "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#1"
         "xa_be_x64_isel_c.aln:xa-be-x64-mv-fwd-run#2" "xa_be_x64_opts_a2.aln:xa-be-x64-crf-demote-one#0"
         "xa_be_x64_peep.aln:xa-be-x64-peep-label-info-r2#0"

@@ -1592,7 +1592,7 @@
                   (xal-dbg-ensure-elf target abs-paths ord-hashes compiler tc-mode bss-size cache-dir cwd)
                 (if cerr2 (xal-fail-staged stage-info cerr2) (let* ((comp-ns (fx- (sys-time-ns) t-comp0))
                          (t-lnk0 (sys-time-ns)))
-                    (if (not (xal-publish-elf-with-stage elf-bytes out-elf stage-info))
+                    (if (not (xal-publish-elf-with-stage (list elf-bytes) out-elf stage-info))
                       (xal-fail-staged stage-info (cat "Failed to publish -g ELF64 atomically to " out-elf))
                       (let* ((lnk-ns (fx- (sys-time-ns) t-lnk0)) (tot-ns (fx- (sys-time-ns) t-tot0))
                              (hits (if hit-p 1 0)) (misses (if hit-p 0 1)))

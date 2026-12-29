@@ -705,7 +705,8 @@
     "          (mm-mul-jli big 0 (u64 16909060)) (mm-mul-jli big 16 (u64 16909060))\n"
     "          (mm-mul-jli big 664 (u64 16909060)) (mm-mul-jli big 672 (u64 16909060))\n"
     "          (mm-mul-jli big 680 (u64 16909060)) (mm-mul-jli big 704 (u64 16909060))\n"
-    "          (pair-dyn 0 1000 (u64 1) (u64 0)))))\n"
+    ;; The bound must stay unknown to the compiler: a constant one is counted down to zero and needs no `jo` guard.
+    "          (pair-dyn 0 (fx- (len big) 100) (u64 1) (u64 0)))))\n"
     "(def xa-cli-main () -> i64 !io (print (main)) 0)\n"))
 
 ;; Returns the `objdump -d` chunk of function `fname` in `fns` ("" when absent).
@@ -713,6 +714,18 @@
   (cond ((null fns) "")
         ((s/contains (car fns) (cat "<" (cat fname ">:"))) (car fns))
         (t (fn-chunk (cdr fns) fname))))
+
+;; Returns the chunk of the code that runs for source function `fname`: the function itself, or its clone `<fname>.lambda<N>`
+;; when every call was specialized and the unused original was dropped. Only the header line counts, not calls inside a chunk.
+(def- live-fn-chunk ((fns (list str)) (fname str)) -> str
+  (let ((own (fn-chunk fns fname)))
+    (if (equal own "") (clone-chunk fns (cat "<" fname ".lambda")) own)))
+
+;; Returns the first chunk of `fns` whose header line contains `pfx`, or "".
+(def- clone-chunk ((fns (list str)) (pfx str)) -> str
+  (cond ((null fns) "")
+        ((s/contains (sub (car fns) 0 (string-find (cat (car fns) "\n") "\n" 0)) pfx) (car fns))
+        (t (clone-chunk (cdr fns) pfx))))
 
 ;; Pins the pipelined Mode 4/5H emitters, Mode 1 dynamic jl-r, and the raw-spill dead-slot proof: golden parity at
 ;; -O1/-O2 plus non-vacuous per-function disassembly proof that each feature fired.
@@ -764,8 +777,8 @@
          (r2n5 (if (fx= (at c2 0) 0) (run-cmd (list "env" "ALIEN_NO_AVX512=1" b2)) (cons nil "no b2")))
          (od (sh/which "objdump"))
          (fns (if (and (fx= (at c2 0) 0) (stringp od) (fx> (len od) 0)) (split-objdump-fns (at (sh/exec-cmd (list od "-d" b2) "") 1)) nil))
-         (m4p (fn-chunk fns "mm-fold")) (m4j (fn-chunk fns "mm-mul-jli")) (pd (fn-chunk fns "pair-dyn"))
-         (h64 (fn-chunk fns "mm-c776")) (p2 (fn-chunk fns "st-pipe")) (xr (fn-chunk fns "xr-stripes"))
+         (m4p (fn-chunk fns "mm-fold")) (m4j (fn-chunk fns "mm-mul-jli")) (pd (live-fn-chunk fns "pair-dyn"))
+         (h64 (fn-chunk fns "mm-c776")) (p2 (live-fn-chunk fns "st-pipe")) (xr (fn-chunk fns "xr-stripes"))
          (ok-m4p (and (s/contains m4p "0xe(") (s/contains m4p "0x16(") (s/contains m4p "0x1e(") (s/contains m4p "0x26(")
                       (s/contains m4p "add    $0x20,") (not (s/contains m4p "vmovdqu"))))
          (ok-m4j (and (s/contains m4j "0xe(") (s/contains m4j "0x16(") (s/contains m4j "0x1e(") (s/contains m4j "0x26(")
