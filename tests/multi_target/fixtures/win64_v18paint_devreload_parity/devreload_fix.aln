@@ -1,0 +1,297 @@
+;;; Dev-reload wire framing and handshake parity probe.
+;;; Covers web.dev_reload pure framing: constants, u32 little-endian codec, payload codec,
+;;; loopback host and origin allowlists, subprotocol and host checks, upgrade validation,
+;;; and the 101 response bytes. Every expected value comes from independent Python
+;;; integer arithmetic, which shares no code with this module.
+(import web.dev_reload :as d)
+(import web.types :as wt)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; Boolean as transcript text.
+(def- yesno ((b bool)) -> str (if b "yes" "no"))
+
+;; One FNV-1a 32 step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; Hex, hash, and length of raw bytes.
+(def- str-dump ((b str)) -> str
+  (cat (s/bytes-to-hex b) ":" (str (fnv-str b)) ":" (str (len b))))
+
+;; Length, hex, and hash of raw bytes.
+(def- u8-dump ((b str)) -> str
+  (cat (str (len b)) ":" (s/bytes-to-hex b) ":" (str (fnv-str b))))
+
+;; Join list items with pipe separators.
+(def- join-go ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc
+    (join-go (cdr xs) (if (equal acc "") (car xs) (cat acc "|" (car xs))))))
+
+;; Count plus pipe-joined items.
+(def- list-dump ((xs (list str))) -> str (cat (str (len xs)) ":" (join-go xs "")))
+
+;; One payload decode line: revision, payload text, and whole-frame bytes.
+(def- pay-decode ((payload str)) -> str
+  (match (d/dev-reload-decode-payload payload)
+    ((res/Ok pr) (cat "ok " (str (car pr)) ":" (s/bytes-to-hex (cdr pr)) ":" (str (len (cdr pr))) ":"
+      (s/bytes-to-hex payload) ":" (str (fnv-str payload))))
+    ((res/Err e) (cat "err " e))))
+
+;; Upgrade answer line: key with its bytes, or status and message.
+(def- uv-line ((r (res/Result str wt/WebErr))) -> str
+  (match r
+    ((res/Ok k) (cat "ok " k ":" (s/bytes-to-hex k) ":" (str (len k)) ":" (str (fnv-str k))))
+    ((res/Err e) (cat "err " (str (wt/web-err-status e)) ":" (wt/web-err-msg e)))))
+
+;; Upgrade answer for one request at one port.
+(def- uv-for ((req wt/WebReq) (port i64)) -> str
+  (uv-line (d/dev-reload-upgrade-validate req port)))
+
+;; Header list with the one key removed.
+(def- drop-go ((hs (list (pair str str))) (key str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null hs) (reverse acc)
+    (drop-go (cdr hs) key (if (equal (car (car hs)) key) acc (cons (car hs) acc)))))
+
+;; Headers without one key.
+(def- drop-key ((hs (list (pair str str))) (key str)) -> (list (pair str str))
+  (drop-go hs key nil))
+
+;; Header list with one key value replaced everywhere.
+(def- set-go ((hs (list (pair str str))) (key str) (val str) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null hs) (reverse acc)
+    (set-go (cdr hs) key val
+      (cons (if (equal (car (car hs)) key) (cons key val) (car hs)) acc))))
+
+;; Headers with one key value replaced everywhere.
+(def- set-key ((hs (list (pair str str))) (key str) (val str)) -> (list (pair str str))
+  (set-go hs key val nil))
+
+;; Full valid upgrade request at one port.
+(def- valid-headers () -> (list (pair str str))
+  (list (cons "host" "localhost:8080") (cons "upgrade" "websocket") (cons "connection" "Upgrade")
+    (cons "sec-websocket-version" "13") (cons "sec-websocket-key" "dGhlIHNhbXBsZSBub25jZQ==")
+    (cons "origin" "http://localhost:8080") (cons "sec-websocket-protocol" "alien-dev-v1")))
+
+;; Request with the given method, path, headers, and authority.
+(def- mkreq ((method str) (path str) (headers (list (pair str str))) (auth str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) method path "" auth headers #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Constants and the u32 little-endian codec.
+(def- consts-u32 () -> i64 (!io !try)
+  (w/total (list
+    (w/check "const.subproto" "alien-dev-v1" (lambda () -> str (d/DEV-RELOAD-SUBPROTO)))
+    (w/check "const.wspath" "/__alien_dev/ws" (lambda () -> str (d/DEV-RELOAD-WS-PATH)))
+    (w/check "const.maxclients" "8" (lambda () -> str (str (d/DEV-RELOAD-MAX-CLIENTS))))
+    (w/check "const.maxrx" "1024" (lambda () -> str (str (d/DEV-RELOAD-MAX-RX-BYTES))))
+    (w/check "u32.zero" "00000000:1268118805:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 0))))
+    (w/check "u32.zero.roundtrip" "0" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 0) 0))))
+    (w/check "u32.one" "01000000:4218009092:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 1))))
+    (w/check "u32.one.roundtrip" "1" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 1) 0))))
+    (w/check "u32.255" "ff000000:3280975578:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 255))))
+    (w/check "u32.255.roundtrip" "255" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 255) 0))))
+    (w/check "u32.256" "00010000:212812234:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 256))))
+    (w/check "u32.256.roundtrip" "256" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 256) 0))))
+    (w/check "u32.65535" "ffff0000:382143707:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 65535))))
+    (w/check "u32.65535.roundtrip" "65535" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 65535) 0))))
+    (w/check "u32.16777215" "ffffff00:2350324156:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 16777215))))
+    (w/check "u32.16777215.roundtrip" "16777215" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 16777215) 0))))
+    (w/check "u32.hex" "78563412:2741278597:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 305419896))))
+    (w/check "u32.hex.roundtrip" "305419896" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 305419896) 0))))
+    (w/check "u32.max" "ffffffff:3809873841:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 4294967295))))
+    (w/check "u32.max.roundtrip" "4294967295" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 4294967295) 0))))
+    (w/check "u32.neg1" "ffffffff:3809873841:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le -1))))
+    (w/check "u32.neg1.roundtrip" "4294967295" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le -1) 0))))
+    (w/check "u32.wrap" "00000000:1268118805:4" (lambda () -> str (str-dump (d/dev-reload-encode-u32-le 4294967296))))
+    (w/check "u32.wrap.roundtrip" "0" (lambda () -> str (str (d/dev-reload-decode-u32-le (d/dev-reload-encode-u32-le 4294967296) 0)))))))
+
+;; Decode offsets: exact hit, negative, end, and past the end.
+(def- u32-off () -> i64 (!io !try)
+  (let ((blob (cat "XX" (cat (d/dev-reload-encode-u32-le 2864434397) "YY"))))
+    (w/total (list
+      (w/check "u32.off2" "2864434397" (lambda () -> str (str (d/dev-reload-decode-u32-le blob 2))))
+      (w/check "u32.off-neg" "0" (lambda () -> str (str (d/dev-reload-decode-u32-le blob -1))))
+      (w/check "u32.off-end" "1499048635" (lambda () -> str (str (d/dev-reload-decode-u32-le blob 4))))
+      (w/check "u32.off-past" "0" (lambda () -> str (str (d/dev-reload-decode-u32-le blob 5))))))))
+
+;; Payload codec round trips with empty, short, and longer payloads.
+(def- payloads () -> i64 (!io !try)
+  (w/total (list
+    (w/check "pay.empty" "00000000:1268118805:4" (lambda () -> str (str-dump (d/dev-reload-encode-payload 0 ""))))
+    (w/check "pay.empty.decode" "ok 0::0:00000000:1268118805"
+      (lambda () -> str (pay-decode (d/dev-reload-encode-payload 0 ""))))
+    (w/check "pay.one" "0100000078:1131038004:5" (lambda () -> str (str-dump (d/dev-reload-encode-payload 1 "x"))))
+    (w/check "pay.one.decode" "ok 1:78:1:0100000078:1131038004"
+      (lambda () -> str (pay-decode (d/dev-reload-encode-payload 1 "x"))))
+    (w/check "pay.text" "7856341268656c6c6f2d616d62632d313233:1910136518:18"
+      (lambda () -> str (str-dump (d/dev-reload-encode-payload 305419896 "hello-ambc-123"))))
+    (w/check "pay.text.decode" "ok 305419896:68656c6c6f2d616d62632d313233:14:7856341268656c6c6f2d616d62632d313233:1910136518"
+      (lambda () -> str (pay-decode (d/dev-reload-encode-payload 305419896 "hello-ambc-123"))))
+    (w/check "pay.max" "ffffffff414243:4037111695:7"
+      (lambda () -> str (str-dump (d/dev-reload-encode-payload 4294967295 "ABC"))))
+    (w/check "pay.max.decode" "ok 4294967295:414243:3:ffffffff414243:4037111695"
+      (lambda () -> str (pay-decode (d/dev-reload-encode-payload 4294967295 "ABC"))))
+    (w/check "pay.mask" "ffffffff6d61736b2d6279746573:337446347:14"
+      (lambda () -> str (str-dump (d/dev-reload-encode-payload -1 "mask-bytes"))))
+    (w/check "pay.mask.decode" "ok 4294967295:6d61736b2d6279746573:10:ffffffff6d61736b2d6279746573:337446347"
+      (lambda () -> str (pay-decode (d/dev-reload-encode-payload -1 "mask-bytes"))))
+    (w/check "pay.lines" "070000006c696e65310a6c696e6532:1274790009:15"
+      (lambda () -> str (str-dump (d/dev-reload-encode-payload 7 "line1\nline2"))))
+    (w/check "pay.lines.decode" "ok 7:6c696e65310a6c696e6532:11:070000006c696e65310a6c696e6532:1274790009"
+      (lambda () -> str (pay-decode (d/dev-reload-encode-payload 7 "line1\nline2"))))
+    (w/check "pay.err0" "err dev-reload: binary payload shorter than 4-byte rev header"
+      (lambda () -> str (pay-decode "")))
+    (w/check "pay.err1" "err dev-reload: binary payload shorter than 4-byte rev header"
+      (lambda () -> str (pay-decode (bytes-byte 1))))
+    (w/check "pay.err3" "err dev-reload: binary payload shorter than 4-byte rev header"
+      (lambda () -> str (pay-decode (cat (bytes-byte 1) (cat (bytes-byte 2) (bytes-byte 3)))))))))
+
+;; Allowlist builders at several ports.
+(def- allowlists () -> i64 (!io !try)
+  (w/total (list
+    (w/check "hosts.8080" "3:localhost:8080|127.0.0.1:8080|[::1]:8080"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-hosts 8080))))
+    (w/check "origins.8080" "3:http://localhost:8080|http://127.0.0.1:8080|http://[::1]:8080"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-origins 8080))))
+    (w/check "hosts.1" "3:localhost:1|127.0.0.1:1|[::1]:1"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-hosts 1))))
+    (w/check "origins.1" "3:http://localhost:1|http://127.0.0.1:1|http://[::1]:1"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-origins 1))))
+    (w/check "hosts.65535" "3:localhost:65535|127.0.0.1:65535|[::1]:65535"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-hosts 65535))))
+    (w/check "origins.65535" "3:http://localhost:65535|http://127.0.0.1:65535|http://[::1]:65535"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-origins 65535))))
+    (w/check "hosts.0" "3:localhost:0|127.0.0.1:0|[::1]:0"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-hosts 0))))
+    (w/check "origins.0" "3:http://localhost:0|http://127.0.0.1:0|http://[::1]:0"
+      (lambda () -> str (list-dump (d/dev-reload-allowed-origins 0)))))))
+
+;; Host allowlist: exact, trimmed, case-folded, and one-rule refusals.
+(def- host-ok () -> i64 (!io !try)
+  (w/total (list
+    (w/check "host.local" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:8080" 8080))))
+    (w/check "host.ip" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "127.0.0.1:8080" 8080))))
+    (w/check "host.v6" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "[::1]:8080" 8080))))
+    (w/check "host.ows-case" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p " LOCALHOST:8080 " 8080))))
+    (w/check "host.mixed" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "LocalHost:8080" 8080))))
+    (w/check "host.refuse-unknown" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "evil.test:8080" 8080))))
+    (w/check "host.refuse-port0" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:0" 0))))
+    (w/check "host.refuse-port-over" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:65536" 65536))))
+    (w/check "host.refuse-portneg" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:8080" -1))))
+    (w/check "host.refuse-wrongport" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:9999" 8080))))
+    (w/check "host.refuse-empty" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "" 8080))))
+    (w/check "host.65535" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:65535" 65535))))
+    (w/check "host.1" "yes" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:1" 1))))
+    (w/check "host.refuse-minus1" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:-1" -1))))
+    (w/check "host.refuse-trailing" "no" (lambda () -> str (yesno (d/dev-reload-host-allowed-p "localhost:8080x" 8080)))))))
+
+;; Origin allowlist: exact, trimmed only, and one-rule refusals.
+(def- origin-ok () -> i64 (!io !try)
+  (w/total (list
+    (w/check "origin.local" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://localhost:8080" 8080))))
+    (w/check "origin.ip" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://127.0.0.1:8080" 8080))))
+    (w/check "origin.v6" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://[::1]:8080" 8080))))
+    (w/check "origin.ows" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p " http://localhost:8080\t" 8080))))
+    (w/check "origin.refuse-https" "no" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "https://localhost:8080" 8080))))
+    (w/check "origin.refuse-case" "no" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "HTTP://localhost:8080" 8080))))
+    (w/check "origin.refuse-unknown" "no" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://evil.test:8080" 8080))))
+    (w/check "origin.refuse-port0" "no" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://localhost:0" 0))))
+    (w/check "origin.refuse-portover" "no" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://localhost:65536" 65536))))
+    (w/check "origin.tab-lead" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "\thttp://localhost:8080" 8080))))
+    (w/check "origin.1" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://localhost:1" 1))))
+    (w/check "origin.65535" "yes" (lambda () -> str (yesno (d/dev-reload-origin-allowed-p "http://localhost:65535" 65535)))))))
+
+;; 101 response bytes for distinct keys.
+(def- resps () -> i64 (!io !try)
+  (w/total (list
+    (w/check "resp.rfc" "163:485454502f312e312031303120537769746368696e672050726f746f636f6c730d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4163636570743a206447686c49484e68625842735a5342756232356a5a513d3d0d0a5365632d576562536f636b65742d50726f746f636f6c3a20616c69656e2d6465762d76310d0a0d0a:2661479606"
+      (lambda () -> str (u8-dump (d/dev-reload-upgrade-response-bytes "dGhlIHNhbXBsZSBub25jZQ=="))))
+    (w/check "resp.short" "152:485454502f312e312031303120537769746368696e672050726f746f636f6c730d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4163636570743a2073686f72742d6b65792d78797a0d0a5365632d576562536f636b65742d50726f746f636f6c3a20616c69656e2d6465762d76310d0a0d0a:2561613743"
+      (lambda () -> str (u8-dump (d/dev-reload-upgrade-response-bytes "short-key-xyz"))))
+    (w/check "resp.empty" "139:485454502f312e312031303120537769746368696e672050726f746f636f6c730d0a557067726164653a20776562736f636b65740d0a436f6e6e656374696f6e3a20557067726164650d0a5365632d576562536f636b65742d4163636570743a200d0a5365632d576562536f636b65742d50726f746f636f6c3a20616c69656e2d6465762d76310d0a0d0a:3423568299"
+      (lambda () -> str (u8-dump (d/dev-reload-upgrade-response-bytes "")))))))
+
+;; Subprotocol token scans.
+(def- subs () -> i64 (!io !try)
+  (w/total (list
+    (w/check "sub.yes" "yes"
+      (lambda () -> str (yesno (d/dev-reload-has-subproto-p (mkreq "GET" "/__alien_dev/ws" (list (cons "sec-websocket-protocol" "alien-dev-v1")) "")))))
+    (w/check "sub.multi" "yes"
+      (lambda () -> str (yesno (d/dev-reload-has-subproto-p (mkreq "GET" "/__alien_dev/ws" (list (cons "sec-websocket-protocol" "other, alien-dev-v1")) "")))))
+    (w/check "sub.no" "no"
+      (lambda () -> str (yesno (d/dev-reload-has-subproto-p (mkreq "GET" "/__alien_dev/ws" (list (cons "sec-websocket-protocol" "other")) "")))))
+    (w/check "sub.case" "no"
+      (lambda () -> str (yesno (d/dev-reload-has-subproto-p (mkreq "GET" "/__alien_dev/ws" (list (cons "sec-websocket-protocol" "Alien-dev-v1")) "")))))
+    (w/check "sub.partial" "no"
+      (lambda () -> str (yesno (d/dev-reload-has-subproto-p (mkreq "GET" "/__alien_dev/ws" (list (cons "sec-websocket-protocol" "alien-dev-v")) ""))))))))
+
+;; Host header and authority agreement checks.
+(def- reqhost () -> i64 (!io !try)
+  (w/total (list
+    (w/check "reqhost.nohdr-ok" "yes"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" nil "localhost:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080))))))
+    (w/check "reqhost.nohdr-bad" "no"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" nil "evil.test:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080))))))
+    (w/check "reqhost.match" "yes"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" (list (cons "host" "localhost:8080")) "localhost:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080))))))
+    (w/check "reqhost.mismatch" "no"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" (list (cons "host" "localhost:8080")) "127.0.0.1:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080))))))
+    (w/check "reqhost.dup" "no"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" (list (cons "host" "localhost:8080") (cons "host" "127.0.0.1:8080")) "localhost:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080))))))
+    (w/check "reqhost.dupeq" "no"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" (list (cons "host" "localhost:8080") (cons "host" "localhost:8080")) "localhost:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080))))))
+    (w/check "reqhost.bad" "no"
+      (lambda () -> str (yesno (d/dev-req-host-ok-p (mkreq "GET" "/p" (list (cons "host" "evil.test:8080")) "evil.test:8080") (lambda ((h str)) -> bool (d/dev-reload-host-allowed-p h 8080)))))))))
+
+;; Full handshake validation: success, comma list, ordering witness and one-rule refusals.
+(def- uv-ok () -> i64 (!io !try)
+  (w/total (list
+    (w/check "uv.ok" "ok s3pPLMBiTxaQ9kYGzzhZRbK+xOo=:733370504c4d426954786151396b59477a7a685a52624b2b784f6f3d:28:2785012126"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (valid-headers) "localhost:8080") 8080)))
+    (w/check "uv.refuse-path" "err 404:not-found: unknown dev-reload endpoint"
+      (lambda () -> str (uv-for (mkreq "GET" "/wrong" (valid-headers) "localhost:8080") 8080)))
+    (w/check "uv.refuse-method" "err 405:method-not-allowed: GET"
+      (lambda () -> str (uv-for (mkreq "POST" "/__alien_dev/ws" (valid-headers) "localhost:8080") 8080)))
+    (w/check "uv.refuse-upgrade" "err 400:bad-request: missing Upgrade: websocket header"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (drop-key (valid-headers) "upgrade") "localhost:8080") 8080)))
+    (w/check "uv.refuse-connection" "err 400:bad-request: missing Connection: Upgrade header"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (drop-key (valid-headers) "connection") "localhost:8080") 8080)))
+    (w/check "uv.refuse-dupkey" "err 400:bad-request: duplicate Sec-WebSocket-Key or Origin header"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (cons (cons "sec-websocket-key" "dGhlIHNhbXBsZSBub25jZQ==") (valid-headers)) "localhost:8080") 8080)))
+    (w/check "uv.refuse-dupversion" "err 400:bad-request: duplicate Sec-WebSocket-Version header"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (cons (cons "sec-websocket-version" "13") (valid-headers)) "localhost:8080") 8080)))
+    (w/check "uv.refuse-version" "err 400:bad-request: unsupported Sec-WebSocket-Version (expected 13)"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "sec-websocket-version" "12") "localhost:8080") 8080)))
+    (w/check "uv.refuse-version14" "err 400:bad-request: unsupported Sec-WebSocket-Version (expected 13)"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "sec-websocket-version" "14") "localhost:8080") 8080)))
+    (w/check "uv.conn-list" "ok s3pPLMBiTxaQ9kYGzzhZRbK+xOo=:733370504c4d426954786151396b59477a7a685a52624b2b784f6f3d:28:2785012126"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "connection" "keep-alive, Upgrade") "localhost:8080") 8080)))
+    (w/check "uv.order-path-method" "err 404:not-found: unknown dev-reload endpoint"
+      (lambda () -> str (uv-for (mkreq "POST" "/wrong" (valid-headers) "localhost:8080") 8080)))
+    (w/check "uv.refuse-key" "err 400:bad-request: invalid Sec-WebSocket-Key (must be 16-byte base64)"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "sec-websocket-key" "BAD") "localhost:8080") 8080)))
+    (w/check "uv.refuse-noorigin" "err 403:forbidden: Origin not permitted by WebSocket allowlist"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (drop-key (valid-headers) "origin") "localhost:8080") 8080)))
+    (w/check "uv.refuse-origin" "err 403:forbidden: Origin not permitted by WebSocket allowlist"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "origin" "http://evil.test:8080") "localhost:8080") 8080)))
+    (w/check "uv.refuse-subproto" "err 400:bad-request: missing or unsupported Sec-WebSocket-Protocol (expected alien-dev-v1)"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (drop-key (valid-headers) "sec-websocket-protocol") "localhost:8080") 8080)))
+    (w/check "uv.refuse-subproto-wrong" "err 400:bad-request: missing or unsupported Sec-WebSocket-Protocol (expected alien-dev-v1)"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "sec-websocket-protocol" "other-proto") "localhost:8080") 8080)))
+    (w/check "uv.refuse-host" "err 403:forbidden: Host not permitted by dev-reload loopback allowlist"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (set-key (valid-headers) "host" "evil.test:8080") "evil.test:8080") 8080)))
+    (w/check "uv.refuse-port" "err 403:forbidden: Host not permitted by dev-reload loopback allowlist"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (valid-headers) "localhost:8080") 0)))
+    (w/check "uv.refuse-framing" "err 400:bad-request: WebSocket upgrade request must not carry body framing headers"
+      (lambda () -> str (uv-for (mkreq "GET" "/__alien_dev/ws" (cons (cons "transfer-encoding" "chunked") (valid-headers)) "localhost:8080") 8080))))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (consts-u32) (u32-off) (payloads) (allowlists) (host-ok) (origin-ok) (resps) (subs) (reqhost) (uv-ok)))))
