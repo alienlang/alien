@@ -1,0 +1,87 @@
+;;; Group 6, middle part: the replay fence, the reopen fallbacks of steps 2, 3 and 7, and the group itself.
+
+(module step_cases.sim_fence
+  (import db_mobile.admit :as ad)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (steps chk err= fails poisoned-p fresh create new salt-for put-with put-txt
+      rotate reopen-with reopen reopen-any lost seed drop degraded-p replay-code next-seq cycle-12-logs destroying))
+  (import step_cases.sim_space :only (check-open-and-checkpoint-faults check-reopen-space-accounting))
+  (export g-r2-regressions)
+
+  ;; A writable reopen that only cleans up one edition fails with 103, leaves no edition, and frees all of its bytes.
+  (def- cleaned-up-p ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> bool
+    (steps ((sf (fails (reopen-with (seed fs nm ed file b) nm (fx- 8388608 (len b)) 2 "SALT0002" 0 nil t) 103)))
+      (and (null (st/sim-editions-for-name (sm/simfail-fs sf) nm)) (fx= (sm/simfail-free-bytes sf) 8388608))))
+
+  ;; Exercise replay fencing and all recorded-frontier recovery modes.
+  (def- check-fence-and-reopen-faults () -> bool
+    (and (chk "admit-open-mandatory-peak & fence-ckpt tight-heap checked BEFORE Phase B (0 writes on failure)"
+              (steps
+                ((d0 (new (fresh "boot-6") "dbp" "0000000000000053" 8388608))
+                 ;; Run 11 cycles (11 listed logs -> 12th commit + reopen triggers fence-required!).
+                 (d11 (cycle-12-logs d0 1 11))
+                 (d12c (put-txt d11 12 "12"))
+                 (:let fc (lost d12c))
+                 (:let ns (next-seq d12c))
+                 ;; 1. Tight free-bytes (75000 < mandatory-writes + post-open reserve) fails 310 writing 0!
+                 (sf1 (fails (reopen-with fc "dbp" 75000 ns (salt-for ns) 0 nil t) 310))
+                 (:check (fx= (st/sim-flushes (sm/simfail-fs sf1)) (st/sim-flushes fc)))
+                 ;; 2. Tight gc-headroom (4191604) fails fence ckpt peak (311) BEFORE Phase B (0 flushes!)
+                 (sf2 (fails (reopen-with fc "dbp" 8388608 ns (salt-for ns) 4191604 nil t) 311))
+                 (:check (fx= (st/sim-flushes (sm/simfail-fs sf2)) (st/sim-flushes fc)))
+                 ;; 3. Normal reopen runs step-4 fence directly inside reopen (len listed-logs == 1
+                 ;;    BEFORE calling sim-db-finish-open!):
+                 (df (reopen fc "dbp" ns (salt-for ns))))
+                (fx= (len (en/engine-listed-logs (sm/simdb-engine df))) 1)))
+         (chk "r3: EdDestroying/EdGarbage/EdUnstable gate, step-3/7 RO fallback, RO retained heap, & unreadable obs"
+              (steps
+                (;; 1. EdGarbage-only writable reopen cleans garbage -> 103, 0 editions, & credits 4 freed B!
+                 (:check (cleaned-up-p (fresh "boot-6") "dbg" "0000000000000060" "junk" "abcd"))
+                 ;; 2. EdDestroying writable reopen finishes destruction -> 103, 0 editions, & credits marker B!
+                 (:check (cleaned-up-p (fresh "boot-6") "dbd" "0000000000000061" ".destroying" (destroying "dbd" "0000000000000061")))
+                 ;; 3. EdUnstable + .write-failed + free=0 fails 108 BEFORE Phase A (not 310!);
+                 ;;    and stabilized EdUnstable + step-2 fail-write=2 (require-writable=nil) degrades to RO!
+                 (du0 (new (fresh "boot-6") "dbug" "0000000000000062" 8388608))
+                 (:let fun (drop (lost du0) "dbug" "0000000000000062" ".stable"))
+                 (wf (st/admf-encode (st/make-writefailedrec t "boot-6" "0000000000000062" "dbug")))
+                 (:check (err= (reopen-with (seed fun "dbug" "0000000000000062" ".write-failed" wf) "dbug" 0 2 "SALT0002" 0 nil nil) 108))
+                 (dro-u (reopen-any (st/sim-set-fail-write fun 2) "dbug" 2 "SALT0002"))
+                 (:check (degraded-p dro-u))
+                 ;; 4. Step-3 fail-write=2 & Step-7 crash-after=6 (require-writable=nil) -> degraded-ro=t;
+                 ;;    Step-7 fail-flush with require-writable=t poisons engine; unreadable obsolete seg survives;
+                 ;;    RO reopen confirms <= recorded frontier (1) while retaining dur-snap heap on unflushed LSN 2,
+                 ;;    and rejects non-monotonic confirm-durable=t after nil!
+                 (d0 (create (fresh "boot-6") "dbs7" "0000000000000063" 1 2 8388608))
+                 (d1 (put-txt d0 1 "confirmed"))
+                 ;; Rotate to record durable-frontier=1 in manifest.1, then write unflushed LSN 2!
+                 (d2 (rotate d1 2 "SALT0002"))
+                 (d3 (put-with d2 2 "unflushed" t nil -1))
+                 (:let fc-obs (seed (lost d2) "dbs7" "0000000000000063" "seg-99-0.adms" "obs"))
+                 ;; Step-3 fail-write=2 with require-writable=nil -> degraded-ro=t:
+                 (ds3 (reopen-any (st/sim-set-fail-write (lost d2) 2) "dbs7" 3 "SALT0003"))
+                 ;; Step-7 unlink crash-after=6 with require-writable=nil -> degraded-ro=t:
+                 (ds7 (reopen-any (st/sim-set-crash-after fc-obs 6) "dbs7" 3 "SALT0003"))
+                 (:check (and (degraded-p ds3) (degraded-p ds7)))
+                 ;; Step-7 fail-flush=4 (step1, step2, step3, step7) with require-writable=t
+                 ;; poisons the engine!
+                 (sf (fails (reopen (st/sim-set-fail-flush fc-obs 4) "dbs7" 3 "SALT0003") 107))
+                 (:check (poisoned-p sf))
+                 ;; Unreadable obsolete seg-99-0.adms does NOT abort reopen!
+                 (:check (err= (reopen (st/sim-set-unreadable fc-obs "dbs7" "0000000000000063" "seg-99-0.adms" t) "dbs7" 3 "SALT0003") 0))
+                 ;; Process-crash RO reopen: LSN 1 confirmed (df==1), LSN 2 visible (pub==2),
+                 ;; dur-snap retained heap > 0, and non-monotonic confirm=t rejected (1)!
+                 (dro (sm/sim-db-crash-and-reopen d3 nil 3 "SALT0003" 0 t nil))
+                 (:let ero (sm/simdb-engine dro)))
+                (and (fx= (en/engine-durable-frontier ero) 1) (fx= (en/engine-published-lsn ero) 2)
+                     (fx> (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger ero)) 0)
+                     (fx= (replay-code ero 3 t) 1))))))
+
+  ;; Group 6: Round-2 & round-3 regressions (EdUnstable Phase-A zero-write & step-4 gate, EdDestroying/EdGarbage
+  ;; writable cleanup, admit-open-mandatory-peak, fence heap dry-check, step-2/3/7 degraded-ro=t fallbacks,
+  ;; ckpt fail-write zero abandoned-in-flight & zero phantom known-obsolete-bytes, flush-fail used+free exactness,
+  ;; unconfirmed RO replay retained-snap charge & monotonic confirm guard, RO recorded-frontier confirmation, &
+  ;; unreadable obsolete file resilience).
+  (def g-r2-regressions () -> bool
+    (and (check-open-and-checkpoint-faults) (check-fence-and-reopen-faults) (check-reopen-space-accounting))))

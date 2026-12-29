@@ -1,0 +1,57 @@
+;;; Group 5: 40 mixed steps checked against a map of the expected rows after every step.
+
+(module step_cases.sim_fuzz
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (DbRes steps chk fresh new salt-for commit put-with put-txt rotate ckpt txt=
+      next-seq cycle))
+  (export g-fuzz-oracle)
+
+  ;; True iff table 1 matches oracle map om exactly (count + all values).
+  (def- oracle-matches-p ((d sm/SimDb) (om (map i64 str))) -> bool
+    (steps ((cnt (en/eng-table-row-count (sm/simdb-engine d) 1)))
+      (and (fx= cnt (map-len om)) (oracle-rows-p d (map-keys om) om))))
+
+  ;; True iff every key in ks matches om (100% tail-recursive).
+  (def- oracle-rows-p ((d sm/SimDb) (ks (list i64)) (om (map i64 str))) -> bool
+    (or (null ks) (and (txt= d (car ks) (get om (car ks))) (oracle-rows-p d (cdr ks) om))))
+
+  ;; One step of the fuzz loop on key pk, chosen by the step number.
+  (def- fuzz-op ((d sm/SimDb) (step i64) (pk i64) (val str)) -> DbRes
+    (case (fxmod step 8)
+      (3 (commit d (list (cd/OpDel 1 pk))))
+      ;; Rotate log (builds multi-log chains replayed across crashes!):
+      (5 (rotate d (next-seq d) (salt-for (next-seq d))))
+      ;; Checkpoint only every 16 steps, so crashes exercise real multi-log replay! Otherwise torn frame + power-loss
+      ;; crash + reopen (WITHOUT prior checkpoint!):
+      (7 (if (fx= (fxmod step 16) 7)
+           (ckpt d (fx+ 1 (fx/ step 16)))
+           (let-result ((dt (put-with d 99 "torn" nil nil 15))) (cycle dt t))))
+      ;; Alternating power-loss & process crash + reopen (right after multi-log writes, no ckpt!):
+      (0 (cycle d (fx= (fxmod step 16) 0)))
+      ;; Put live key (4 of 8 ops -> rich live dataset across keys 1..7):
+      (t (put-txt d pk val))))
+
+  ;; Deterministic mixed fuzz loop verifying oracle on EVERY step, with live deletes & multi-log replay! Deletes target
+  ;; the same 1..7 keyspace as puts, so real live rows go. Gives the count of live deletes, or -1 on a mismatch or error.
+  (def- fuzz-loop ((d sm/SimDb) (om (map i64 str)) (step i64) (max-step i64) (live-dels i64)) -> i64
+    (cond
+      ((not (oracle-matches-p d om)) -1)
+      ((fx> step max-step) live-dels)
+      (t
+       (let ((pk (fx+ 1 (fxmod (fx+ (fx* step 5) 2) 7))) (val (cat "v" (cd/u60-to-dec step))) (next (fx+ step 1)))
+         (match (fuzz-op d step pk val)
+           ((res/Err _) -1)
+           ((res/Ok d1)
+            (case (fxmod step 8)
+              (3 (fuzz-loop d1 (del om pk) next max-step (if (has om pk) (fx+ live-dels 1) live-dels)))
+              ((0 5 7) (fuzz-loop d1 om next max-step live-dels))
+              (t (fuzz-loop d1 (put om pk val) next max-step live-dels)))))))))
+
+  ;; Group 5: 40-step differential fuzz oracle (asserts >= 4 real live deletions & per-step oracle match).
+  (def g-fuzz-oracle () -> bool
+    (chk "40-step mixed put/live-del/rotate/torn/ckpt/crash fuzz matches oracle every step"
+         (steps ((d0 (new (fresh "boot-5") "dbfz" "0000000000000040" 8388608))) (fx>= (fuzz-loop d0 (map) 1 40 0) 4)))))

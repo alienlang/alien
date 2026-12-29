@@ -1,0 +1,79 @@
+;;; Groups 1 and 9: durability modes, read-only opens, torn frames and conflicting reopen options.
+
+(module step_cases.sim_modes
+  (import db_mobile.log :as lg)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (steps chk err= fails fresh create new put-op commit put-with put-txt rotate ckpt
+      reopen-with crash absent-p none-durable-p txt= no-row-p))
+  (export g-modes-and-ro g-reopen-conflicting-options)
+
+  ;; Group 1: Full/normal/none modes, lost writeback, read-only non-confirmation of unflushed tail, do-append=nil,
+  ;; torn frame, exact log sizes, and zero durable-layer/flush activity in DUR-MODE-NONE.
+  (def g-modes-and-ro () -> bool
+    (and (chk "full mode commit -> power-loss -> reopen recovers exact rows & log sizes > header"
+              (steps
+                ((d0 (new (fresh "boot-1") "db1" "0000000000000001" 8388608))
+                 (d1 (commit d0 (list (put-op 1 "alpha") (put-op 2 "beta"))))
+                 ;; do-append=nil stages without writing (pending size & flushes unchanged); power-loss drops it:
+                 (d2 (put-with d1 3 "staged-only" nil nil -1))
+                 (:check (fx= (st/sim-flushes (sm/simdb-fs d2)) (st/sim-flushes (sm/simdb-fs d1))))
+                 (:check (fx= (len (st/sim-get-pending (sm/simdb-fs d2) "db1" "0000000000000001" "log-1.adml"))
+                              (len (st/sim-get-pending (sm/simdb-fs d1) "db1" "0000000000000001" "log-1.adml"))))
+                 (dr (crash d2 t 2 "SALT0002"))
+                 (:let e (sm/simdb-engine dr)))
+                (and (fx= (en/engine-published-lsn e) 1) (fx= (en/engine-durable-frontier e) 1)
+                     (fx> (get-or (en/engine-log-sizes e) 1 0) (lg/ADML-HEADER-BYTES))
+                     (txt= dr 1 "alpha") (txt= dr 2 "beta") (no-row-p dr 3))))
+         (chk "normal mode: RO process-crash keeps durable-frontier at manifest frontier, mutates nothing, blocks write"
+              (steps
+                ((d0 (create (fresh "boot-1") "db2" "0000000000000002" 1 2 8388608))
+                 (d1 (put-txt d0 10 "dur"))
+                 ;; Unflushed LSN 2 (pending only) + torn frame bytes:
+                 (d2 (put-with d1 20 "unfl" t nil -1))
+                 ;; Process crash + RO reopen: LSN 2 visible in pub-snap, durable-frontier stays 0
+                 ;; (manifest's recorded frontier!), 0 flushes, disk files untouched, writes -> 304!
+                 (dro (sm/sim-db-crash-and-reopen d2 nil 2 "SALT0002" 0 t nil))
+                 (:let ero (sm/simdb-engine dro))
+                 (:check (and (en/engine-read-only ero) (fx= (en/engine-published-lsn ero) 2)
+                              (fx= (en/engine-durable-frontier ero) 0) (txt= dro 10 "dur") (txt= dro 20 "unfl")))
+                 (:let fro (sm/simdb-fs dro))
+                 (:let f2 (sm/simdb-fs d2))
+                 (:check (fx= (st/sim-flushes fro) (st/sim-flushes f2)))
+                 (:check (equal (st/sim-get-pending fro "db2" "0000000000000002" "manifest.0")
+                                (st/sim-get-pending f2 "db2" "0000000000000002" "manifest.0")))
+                 (:check (equal (st/sim-get-durable fro "db2" "0000000000000002" "log-1.adml")
+                                (st/sim-get-durable f2 "db2" "0000000000000002" "log-1.adml")))
+                 (:check (absent-p fro "db2" "0000000000000002" "log-2.adml"))
+                 (dro-f (sm/sim-db-finish-open dro))
+                 (:check (err= (put-txt dro-f 99 "no") 304))
+                 ;; Power-loss crash + torn frame drops LSN 2, keeps LSN 1:
+                 (d3 (put-with d2 30 "torn" nil nil 20))
+                 (dpw (crash d3 t 2 "SALT0002")))
+                (and (txt= dpw 10 "dur") (no-row-p dpw 20) (no-row-p dpw 30))))
+         (chk "DUR-MODE-NONE performs 0 flushes and writes 0 bytes to SimFs durable layer across all operations"
+              (steps ((d0 (create (fresh "boot-1") "dbn" "0000000000000003" 0 0 8388608))
+                      (d1 (put-txt d0 1 "n1"))
+                      (d2 (ckpt d1 1))
+                      (d3 (rotate d2 2 "SALT0002"))
+                      (d4 (crash d3 nil 3 "SALT0003")))
+                (and (txt= d4 1 "n1") (fx= (st/sim-flushes (sm/simdb-fs d4)) 0)
+                     (none-durable-p (sm/simdb-fs d4) "dbn" "0000000000000003" (list "manifest.0" "manifest.1" "log-1.adml" "log-2.adml"
+                                                            "log-3.adml" "seg-1-0.adms")))))))
+
+  ;; Group 9: explicit read-only recovery works; simultaneously requiring writes is a zero-write bad argument.
+  (def g-reopen-conflicting-options () -> bool
+    (steps ((d0 (new (fresh "options") "options" "0000000000000093" 8388608))
+            (:let fs (sm/simdb-fs d0))
+            (:let free (sm/simdb-free-bytes d0))
+            (good (reopen-with fs "options" free 2 "SALT0002" 0 t nil))
+            (:check (and (en/engine-read-only (sm/simdb-engine good))
+                         (not (sm/simdb-degraded-ro good))
+                         (fx= (sm/simdb-free-bytes good) free)
+                         (fx= (st/sim-probes (sm/simdb-fs good)) (fx+ (st/sim-probes fs) 1))
+                         (fx= (st/sim-flushes (sm/simdb-fs good)) (st/sim-flushes fs))
+                         (absent-p (sm/simdb-fs good) "options" "0000000000000093" "log-2.adml")))
+            (sf (fails (reopen-with fs "options" free 2 "SALT0002" 0 t t) 1)))
+      (and (equal (sm/simfail-fs sf) fs) (null (sm/simfail-engine sf))
+           (fx= (sm/simfail-free-bytes sf) free)))))

@@ -1,0 +1,140 @@
+;;; Step macro, error checks, record builders and simulator calls that the store groups share.
+
+(module step_cases.store_kit
+  (import result :as res)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.store :as st)
+  (export steps chk all= err= perr= fails rep-b rep-s set-b reseal patch ok-str ed1 ed2 mk-slot mk-gen created
+      stable destroying fill-quar native-fs create open-rw open-any open-ro destroy degraded-p seed drop pend dur
+      copy-stable quar1)
+
+  ;; Result of a storage call that returns the simulator state it left behind on failure too.
+  (type (FsRes a) (res/Result a (pair st/SimFs st/StoreErr)))
+
+  ;; Run (binder result), (:let name value) and (:check test) rows in order, then body. A binder is a name for the Ok
+  ;; value or a whole Result pattern. The first mismatch or failed check gives nil. A malformed row stops the build.
+  (defmacro steps (rows body)
+    (let* ((row (car rows)) (head (car row)) (n (len row)) (tag (and (symbolp head) (equal (sub (str head) 0 1) ":")))
+           (tail (if (null (cdr rows)) body `(steps ,(cdr rows) ,body))))
+      (cond ((and (equal head ':let) (fx= n 3)) `(let ((,(nth 1 row) ,(nth 2 row))) ,tail))
+            ((and (equal head ':check) (fx= n 2)) `(and ,(nth 1 row) ,tail))
+            ((or tag (not (fx= n 2))) (error (cat "steps: malformed row " (str head))))
+            (t `(match ,(nth 1 row) (,(if (pairp head) head `(res/Ok ,head)) ,tail) (_ nil))))))
+
+  ;; Fail-closed assertion helper.
+  (def chk ((_name str) (ok bool)) -> bool ok)
+
+  ;; True iff f gives want for every row of a table. An empty table fails.
+  (def (all= a b) ((f (fn (a) b)) (want b) (rows (list a))) -> bool
+    (and (pairp rows) (equal (f (car rows)) want) (or (null (cdr rows)) (all= f want (cdr rows)))))
+
+  ;; True iff r failed with exactly this StoreErr code (0 means it succeeded).
+  (def (err= a) ((r (res/Result a st/StoreErr)) (code i64)) -> bool
+    (fx= code (match r ((res/Ok _) 0) ((res/Err e) (st/store-err-code e)))))
+
+  ;; err= for the calls that return state beside the error.
+  (def (perr= a b) ((r (res/Result a (pair b st/StoreErr))) (code i64)) -> bool
+    (fx= code (match r ((res/Ok _) 0) ((res/Err pr) (st/store-err-code (cdr pr))))))
+
+  ;; The state left by a call that must fail with exactly this code, as the Ok value that a steps row binds.
+  (def (fails a b) ((r (res/Result a (pair b st/StoreErr))) (code i64)) -> (res/Result b i64)
+    (match r
+      ((res/Err pr) (if (fx= (st/store-err-code (cdr pr)) code) (res/Ok (car pr)) (res/Err (st/store-err-code (cdr pr)))))
+      ((res/Ok _) (res/Err 0))))
+
+  ;; Build a string repeating byte ch n times (100% tail-recursive).
+  (def rep-b ((ch i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-b ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+  ;; Build a string repeating pattern s n times (100% tail-recursive).
+  (def rep-s ((pat str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-s pat (fx- n 1) (strbuf-push-str! sb pat))))
+
+  ;; Set one byte at idx in s to val.
+  (def set-b ((s str) (idx i64) (val i64)) -> str (cat (sub s 0 idx) (bytes-byte val) (sub s (fx+ idx 1) (len s))))
+
+  ;; Reseal trailing 4-byte CRC32C on a binary buffer.
+  (def reseal ((b str)) -> str
+    (let ((body (sub b 0 (fx- (len b) 4)))) (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))))
+
+  ;; Set one byte of a sealed record and repair its CRC, so only the field checks can refuse it.
+  (def patch ((b str) (idx i64) (val i64)) -> str (reseal (set-b b idx val)))
+
+  ;; Unwrap Ok str or "".
+  (def (ok-str e) ((r (res/Result str e))) -> str (res/result-unwrap-or r ""))
+
+  ;; First edition id of the fixtures.
+  (def ed1 () -> str "0123456789abcdef")
+
+  ;; Second edition id of the fixtures.
+  (def ed2 () -> str "fedcba9876543210")
+
+  ;; Build a real valid 64 KiB ADMN manifest slot with generation g, durability (mode, cls), and heap budget hb.
+  (def mk-slot ((g i64) (mode i64) (cls i64) (hb i64)) -> str
+    (let ((gs (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 84 1 0 0 0)))
+          (ls (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+      (ok-str (sg/admn-encode (sg/make-manifest g mode cls hb (rep-b 17 32 (strbuf-new 32)) 1 0 0 1 nil gs ls)))))
+
+  ;; Build a real ADMS v1 genesis segment (84 bytes).
+  (def mk-gen () -> str
+    (ok-str (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-GENESIS) (rep-b 17 32 (strbuf-new 32)) 1 0 0 0 0 0) "")))
+
+  ;; Encoded .created record of edition ed of name nm.
+  (def created ((nm str) (ed str) (mode i64) (cls i64)) -> str
+    (ok-str (st/admk-encode (st/make-creationrec mode cls 1048576 ed nm))))
+
+  ;; Encoded .stable record of the same creation.
+  (def stable ((nm str) (ed str) (mode i64) (cls i64)) -> str
+    (ok-str (st/admt-encode (st/make-creationrec mode cls 1048576 ed nm))))
+
+  ;; Encoded .destroying record of edition ed of name nm.
+  (def destroying ((nm str) (ed str) (mode i64) (cls i64)) -> str (ok-str (st/admd-encode (st/make-destroyrec mode cls ed nm))))
+
+  ;; Fill a QuarReg with n distinct keys k0..k(n-1) (100% tail-recursive).
+  (def fill-quar ((q st/QuarReg) (i i64) (n i64)) -> st/QuarReg
+    (if (fx>= i n) q (fill-quar (st/quar-mark q (cat "k" (rep-b 97 (fx+ i 1) (strbuf-new (fx+ i 1))))) (fx+ i 1) n)))
+
+  ;; Empty simulator of a native adapter with durability class cls on a device whose strongest class is 2.
+  (def native-fs ((cls i64) (boot str)) -> st/SimFs (st/sim-fs-new cls 2 nil t boot))
+
+  ;; Create an edition of name nm with a real slot, genesis and initial log at the test budget.
+  (def create ((fs st/SimFs) (nm str) (ed str) (mode i64) (cls i64)) -> (FsRes st/SimFs)
+    (st/sim-create-edition fs nm ed mode cls 1048576 (mk-gen) (ok-str (lg/adml-header-encode 1 "SALT0001" 1))
+                           (mk-slot 1 mode cls 1048576)))
+
+  ;; Open name nm for writing, or fail.
+  (def open-rw ((fs st/SimFs) (nm str)) -> (FsRes st/SimOpenRes) (st/sim-open-name fs nm nil t))
+
+  ;; Open name nm with writes when they are possible.
+  (def open-any ((fs st/SimFs) (nm str)) -> (FsRes st/SimOpenRes) (st/sim-open-name fs nm nil nil))
+
+  ;; Open name nm read-only.
+  (def open-ro ((fs st/SimFs) (nm str)) -> (FsRes st/SimOpenRes) (st/sim-open-name fs nm t nil))
+
+  ;; Destroy name nm.
+  (def destroy ((fs st/SimFs) (nm str)) -> (FsRes st/SimFs) (st/sim-destroy-name fs nm))
+
+  ;; True iff opening name nm succeeds without write access and says that it is degraded.
+  (def degraded-p ((fs st/SimFs) (nm str)) -> bool
+    (steps ((o (open-any fs nm))) (and (not (st/simopenres-writable o)) (st/simopenres-degraded o))))
+
+  ;; Put a file into both layers of an edition of name nm.
+  (def seed ((fs st/SimFs) (nm str) (ed str) (file str) (b str)) -> st/SimFs (st/sim-put-raw fs nm ed file b t))
+
+  ;; Remove a file from both layers of an edition of name nm.
+  (def drop ((fs st/SimFs) (nm str) (ed str) (file str)) -> st/SimFs (st/sim-del-raw fs nm ed file t))
+
+  ;; Bytes of a file in the pending layer ("" when it is absent).
+  (def pend ((fs st/SimFs) (nm str) (ed str) (file str)) -> str (st/sim-get-pending fs nm ed file))
+
+  ;; Bytes of a file in the durable layer ("" when it is absent).
+  (def dur ((fs st/SimFs) (nm str) (ed str) (file str)) -> str (st/sim-get-durable fs nm ed file))
+
+  ;; Copy the durable creation records and first slot of edition 1 into to.
+  (def copy-stable ((to st/SimFs) (from st/SimFs) (nm str)) -> st/SimFs
+    (seed (seed (seed to nm (ed1) ".created" (dur from nm (ed1) ".created")) nm (ed1) ".stable" (dur from nm (ed1) ".stable"))
+          nm (ed1) "manifest.0" (dur from nm (ed1) "manifest.0")))
+
+  ;; A quarantine registry that holds only edition 1 of name nm.
+  (def quar1 ((nm str)) -> st/QuarReg (st/quar-mark (st/quar-empty) (cat nm "/" (ed1)))))

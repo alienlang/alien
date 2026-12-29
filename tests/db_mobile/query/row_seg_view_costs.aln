@@ -1,0 +1,81 @@
+;;; Exact heap and work charges of queries over rows of one stored width.
+
+(module query.row_seg_view_costs
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import query.row_seg_view_checks :only (expect over-p pks-p))
+  (import query.row_seg_view_fixtures :only (query2))
+  (export exact-p cost-p stored-width-ok)
+
+  ;; The query succeeds with exactly heap bytes and n rows ending at key last, and fails with one byte less.
+  (def exact-p ((snap en/DbSnap) (acc qr/AccessPath) (pred qr/QPred) (sorts (list qr/SortKey)) (cols (list i64))
+                 (page qr/PageSpec) (heap i64) (n i64) (last i64)) -> bool
+    (and (expect (res/Ok r) (query2 snap acc pred sorts cols page (qr/make-qrybudget 10000000 heap 3000))
+           (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (len (qr/qryresult-rows r)) n)
+                (fx= (qr/qryresult-next-pk r) last)))
+         (over-p (query2 snap acc pred sorts cols page (qr/make-qrybudget 10000000 (fx- heap 1) 3000)))
+         ;; Under the default 4 MiB, tiny rows always pass and genuinely wide tables always fail.
+         (match (query2 snap acc pred sorts cols page (qr/make-qrybudget 10000000 4194304 3000))
+           ((res/Err (qr/QryWorkLimit)) (fx> heap 4194304)) ((res/Ok _) (fx<= heap 4194304)) (_ nil))))
+
+  ;; Ceiling of log2(n), counting up from k.
+  (def- clog2 ((n i64) (k i64)) -> i64 (if (fx>= (fxshl 1 k) n) k (clog2 n (fx+ k 1))))
+
+  ;; The plain query charges exactly heap bytes and work units for these keys, and fails with one less of either.
+  (def cost-p ((snap en/DbSnap) (acc qr/AccessPath) (page qr/PageSpec) (heap i64) (work i64) (pks (list i64))
+                (more bool)) -> bool
+    (let ((all (qr/QPredTrue)))
+      (and (expect (res/Ok r) (query2 snap acc all nil nil page (qr/make-qrybudget work heap 10000))
+             (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (qr/qryresult-work-charged r) work)
+                  (pks-p (qr/qryresult-rows r) pks) (equal (qr/qryresult-has-more r) more)))
+           (over-p (query2 snap acc all nil nil page (qr/make-qrybudget work (fx- heap 1) 10000)))
+           (over-p (query2 snap acc all nil nil page (qr/make-qrybudget (fx- work 1) heap 10000))))))
+
+  ;; An unpaged query over every row charges exactly this work.
+  (def- work-p ((snap en/DbSnap) (acc qr/AccessPath) (work i64)) -> bool
+    (expect (res/Ok r)
+      (query2 snap acc (qr/QPredTrue) nil nil (qr/PageAll 0) (qr/make-qrybudget 10000000 134217728 10000))
+      (fx= (qr/qryresult-work-charged r) work)))
+
+  ;; Pages over keys 1..n of rows costing 256 + row bytes reserve and visit only the page and its lookahead: 17 work each.
+  (def- page-costs-ok ((snap en/DbSnap) (n i64) (row i64)) -> bool
+    (let ((range (qr/AccPkRange 1 n)) (unit (fx+ 256 row)))
+      (and (cost-p snap range (qr/PageAll 1) (fx+ 128 (fx* 2 unit)) 34 (list 1) t)
+           (cost-p snap range (qr/PagePkCursor t 5 5) (fx+ 128 (fx* 6 unit)) 102 (list 6 7 8 9 10) t)
+           ;; A cursor on the first key of the range must seek past it, or the page loses its lookahead.
+           (cost-p snap range (qr/PagePkCursor t 1 1) (fx+ 128 (fx* 2 unit)) 34 (list 2) t)
+           (cost-p snap range (qr/PagePkCursor t (fx- n 1) 1) (fx+ 128 unit) 17 (list n) nil)
+           (cost-p snap range (qr/PageOffset (qr/make-snapid 1 1) 3 2) (fx+ 128 (fx* 6 unit)) 102 (list 4 5) t))))
+
+  ;; Every lifecycle state must charge n rows of 16 + width encoded bytes identically on every access path.
+  (def stored-width-ok ((snap en/DbSnap) (n i64) (width i64)) -> bool
+    (let* ((range (qr/AccPkRange 1 n)) (scan (qr/AccScan)) (all (qr/QPredTrue)) (page (qr/PageAll 0)) (one (qr/PageAll 1))
+           (row (fx+ 16 width)) (pair-h (fx+ 12 (fx* 2 width))) (rows-h (fx+ 128 (fx* n (fx+ 256 row))))
+           (scan-h (fx+ rows-h (fx* n 96))) (tail (qr/QPredGt 0 (dbt/DbInt (fx- n 1))))
+           (count (lambda ((heap i64)) -> (res/Result qr/AggResult qr/QryErr)
+                    (qr/qry-exec-agg snap (qr/make-snapid 1 1) 2 range all (list (qr/AggCountStar))
+                                     (qr/make-qrybudget 10000000 heap 3000)))))
+      (and (page-costs-ok snap n row)
+           (exact-p snap range all nil nil page rows-h n n)
+           ;; Unpaged ranges cost 17 work per row. Scans cost 1 to filter, 16 to materialize and the rest to sort keys.
+           (work-p snap range (fx* n 17))
+           (work-p snap scan (fx* n (fx+ 17 (fx* 16 (fx+ 2 (clog2 n 0))))))
+           (exact-p snap scan all nil nil page scan-h n n)
+           ;; Filtered, sorted and one-row pages still pay for every visited row, plus 16 B for a projected key.
+           (exact-p snap scan tail nil (list 0) one (fx+ scan-h 16) 1 n)
+           (exact-p snap range tail nil (list 0) one (fx+ rows-h 16) 1 n)
+           (exact-p snap range all (list (qr/make-sortkey 0 t nil)) nil one rows-h 1 n)
+           ;; Repeated cells charge their stored text twice. A point read charges one row.
+           (exact-p snap range all nil (list 1 1) page (fx+ rows-h (fx* n (if (fx> pair-h 32) pair-h 32))) n n)
+           (exact-p snap (qr/AccPk n) all nil nil page (fx+ 384 row) 1 n)
+           (exact-p snap (qr/AccPk (fx+ n 1)) all nil nil page 384 0 0)
+           ;; The aggregate result adds 96 B per operation.
+           (expect (res/Ok r) (count (fx+ rows-h 96))
+             (and (fx= (qr/aggresult-heap-charged r) (fx+ rows-h 96))
+                  (equal (qr/aggresult-values r) (list (dbt/DbInt n)))))
+           (over-p (count (fx+ rows-h 95)))
+           ;; One page still fits the default budget, whatever the table holds.
+           (expect (res/Ok r) (query2 snap range all nil nil (qr/PagePkCursor t 5 5) (qr/qry-default-budget))
+             (and (pks-p (qr/qryresult-rows r) (list 6 7 8 9 10)) (qr/qryresult-has-more r)))))))

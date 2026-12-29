@@ -1,0 +1,148 @@
+;;; Groups 24, 25 and 29: merges across blocks, over damaged blocks, and the blocks that each read verifies.
+
+(module query.row_seg_view_merges
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import query.row_seg_view_checks :only (expect check-steps all-of ok= bad-record-p gen rep-str patch))
+  (import query.row_seg_view_fixtures :only (mk-row2))
+  (import query.row_seg_view_lazy :only (Lazy make-lazy lazy-view lazy-adsc tags-v2 lazy-open merge-lazy payload-p
+      tombs-of))
+  (export g-merge-across-blocks g-merge-corrupt-blocks g-merge-progress)
+
+  ;; Tag of key k: usually short, but 70,000 bytes for one key in 1,000, so that a row can cover a whole 64 KiB block.
+  (def- big-tag ((k i64)) -> str
+    (if (fx= (fxmod k 1000) 500) (rep-str "w" 70000 "")
+      (cat "tag-" (rep-str "x" (fxmod k 23) "") (str k))))
+
+  ;; The rows of the merged table in ascending key order from i to hi. Even keys from 4 to top are stored rows. Keys below 4,
+  ;; above top, or 33 or 40 modulo 64 hold a "delta" row, and keys divisible by 7 are deleted.
+  (def- merged-rows ((i i64) (hi i64) (top i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (cond ((fx> i hi) (reverse acc))
+          ((fx= (fxmod i 7) 0) (merged-rows (fx+ i 1) hi top acc))
+          ((or (fx< i 4) (fx> i top) (fx= (fxmod i 64) 33) (fx= (fxmod i 64) 40))
+           (merged-rows (fx+ i 1) hi top (cons (mk-row2 i "delta") acc)))
+          ((fx= (fxand i 1) 0) (merged-rows (fx+ i 1) hi top (cons (mk-row2 i (big-tag i)) acc)))
+          (t (merged-rows (fx+ i 1) hi top acc))))
+
+  ;; The overlay behind merged-rows: delta rows before, between, in place of and after the stored rows.
+  (def- merged-delta ((i i64) (hi i64) (top i64) (m (map i64 dbt/DbRow))) -> (map i64 dbt/DbRow)
+    (cond ((fx> i hi) m)
+          ((and (not (fx= (fxmod i 7) 0))
+                (or (fx< i 4) (fx> i top) (fx= (fxmod i 64) 33) (fx= (fxmod i 64) 40)))
+           (merged-delta (fx+ i 1) hi top (put m i (mk-row2 i "delta"))))
+          (t (merged-delta (fx+ i 1) hi top m))))
+
+  ;; Tombstones for the keys divisible by 7.
+  (def- sevens ((i i64) (hi i64) (m (map i64 bool))) -> (map i64 bool)
+    (if (fx> i hi) m (sevens (fx+ i 7) hi (put m i t))))
+
+  ;; Group 24: merge 11,001 stored rows whose keys, offsets and rows each cross 64 KiB blocks. The bytes must equal those
+  ;; of the plain encoder over the expected rows, from an eager view and from a lazy one that verifies blocks as it goes.
+  (def g-merge-across-blocks () -> bool
+    (let* ((top 22004) (hi 22020)
+           (stored (gen 2 11002 (lambda (k) (mk-row2 (fx* k 2) (big-tag (fx* k 2)))) nil))
+           (pay (tags-v2 stored)) (delta (merged-delta 1 hi top (map))) (tombs (sevens 7 hi (map)))
+           (want (tags-v2 (merged-rows 1 hi top nil))) (z (lazy-open pay nil)))
+      (check-steps
+        ((:check (not (null z)))
+         ((res/Ok vw) (rsv/row-seg-open-view pay))
+         (:let ((td (rsv/row-seg-find-table vw 2)) (r (merge-lazy z delta tombs))
+                (id (rsv/rowsegview-id (lazy-view z)))))
+         (:check (and (not (null td)) (not (null id))))
+         ;; The three arrays start in different blocks, and the first two end in a later one.
+         (:check (fx> (fx- (rsv/rowsegtabledir-row-offs-off td) (rsv/rowsegtabledir-pk-off td))
+                      65536))
+         (:check (fx> (fxshr (rsv/rowsegtabledir-data-start td) 16)
+                      (fxshr (rsv/rowsegtabledir-row-offs-off td) 16)))
+         (:check (and (vv/vblkresult-dirty r) (null (vv/vblkresult-corrupt-id r))))
+         (:check (payload-p r want)))
+        (ok= (rsv/row-seg-encode-merged (lazy-adsc z) (list (rsv/make-rowsegsrc 2 vw delta tombs)))
+             want))))
+
+  ;; Five rows of 60,000 bytes, so that row k ends in block k - 1.
+  (def- wide-five () -> str (tags-v2 (gen 1 5 (lambda (k) (mk-row2 k (rep-str "r" 60000 ""))) nil)))
+
+  ;; Group 25: a merge reads only the blocks of the rows it keeps. A bad block under tombstones stays unread and unverified;
+  ;; a bad block of a kept row fails the merge, names the segment and keeps the good blocks before it.
+  (def g-merge-corrupt-blocks () -> bool
+    (let* ((pay (wide-five)) (z (lazy-open pay (list 200000)))
+           (first-row (tags-v2 (list (mk-row2 1 (rep-str "r" 60000 ""))))))
+      (check-steps
+        ((:check (not (null z)))
+         (:let ((vw (rsv/rowsegview-vv (lazy-view z)))
+                (hidden (merge-lazy z (map) (tombs-of 2 5 (map))))
+                (hit (merge-lazy z (put (map) 9 (mk-row2 9 "z")) (map)))))
+         (:check (payload-p hidden first-row))
+         (:check (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hidden) 0))
+         (:check (all-of (list 1 2 3)
+                         (lambda (b)
+                           (not (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hidden) b)))))
+         (:check (bad-record-p (vv/vblkresult-val hit)))
+         (:check (and (vv/vblkresult-dirty hit)
+                      (equal (vv/vblkresult-corrupt-id hit) (rsv/rowsegview-id (lazy-view z)))))
+         (:check (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hit) 2)))
+        (and (not (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hit) 3))
+             (merge-to-boundary-ok)))))
+
+  ;; Row 1 ends exactly at the end of block 0. A merge that hides row 2 must not touch the damaged block 1.
+  (def- merge-to-boundary-ok () -> bool
+    (let* ((one (lambda ((w i64)) -> str
+                  (tags-v2 (list (mk-row2 1 (rep-str "e" w "")) (mk-row2 2 "next")))))
+           (dir (bytes-u32-at (one 1) 12)) (off (bytes-u32-at (one 1) (fx+ dir 16)))
+           (w (fx+ 1 (fx- 65536 (bytes-u32-at (one 1) (fx+ off 4))))) (pay (one w))
+           (z (lazy-open pay (list 65540))))
+      (and (fx= (bytes-u32-at pay (fx+ off 4)) 65536) (not (null z))
+           ;; The last offset lies in block 0 too, so only row 2 needs block 1.
+           (payload-p (merge-lazy z (map) (tombs-of 2 2 (map)))
+                      (tags-v2 (list (mk-row2 1 (rep-str "e" w ""))))))))
+
+  ;; Merge table 2 of z like merge-lazy, starting from the cache vc.
+  (def- merge-from ((z Lazy) (vc vv/VerifiedCache) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)))
+      -> (vv/VblkResult (res/Result str cd/CodecErr))
+    (merge-lazy (make-lazy (lazy-view z) vc (lazy-adsc z)) delta tombs))
+
+  ;; True iff blocks lo to hi of z are all verified in the cache of r, or all unverified when want is nil.
+  (def- blocks-p ((z Lazy) (r (vv/VblkResult (res/Result str cd/CodecErr)))
+                  (lo i64) (hi i64) (want bool)) -> bool
+    (or (fx> lo hi)
+        (and (equal (vv/vv-cache-block-verified-p (rsv/rowsegview-vv (lazy-view z))
+                                                  (vv/vblkresult-vcache r) lo) want)
+             (blocks-p z r (fx+ lo 1) hi want))))
+
+  ;; Group 29: every kind of read reports the blocks it verified. Of 34,000 keys, blocks 1 to 3 hold only keys and block 5
+  ;; only offsets, and row 20,010 starts in block 11. The end offset of row 20,000 is forged. Each step starts from the
+  ;; cache of the one before, so exactly one kind of read verifies something new.
+  (def g-merge-progress () -> bool
+    (let* ((n 34000) (j 20000) (i 20010) (pay0 (tags-v2 (gen 1 n (lambda (k) (mk-row2 k "x")) nil)))
+           (dir (bytes-u32-at pay0 12)) (off (bytes-u32-at pay0 (fx+ dir 16)))
+           (end (bytes-u32-at pay0 (fx+ dir 20)))
+           (pay (patch pay0 (fx+ off (fx* (fx+ j 1) 4)) (bytes-u32 (fx+ end 1))))
+           (z (lazy-open pay nil))
+           (all (tombs-of 1 n (map))) (last (fxshr (fx- (len pay) 1) 16)))
+      (if (null z)
+        nil
+        (let* ((a (merge-lazy z (put (map) 0 (dbt/make-dbrow 0 (vec (dbt/DbInt 0)))) (map)))
+               (b (merge-from z (vv/vblkresult-vcache a) (map) all))
+               (c (merge-from z (vv/vblkresult-vcache b) (map) (del all (fx+ j 1))))
+               (d (merge-from z (vv/vblkresult-vcache c) (map) (del all (fx+ i 1))))
+               (e (merge-from z (vv/vblkresult-vcache d) (map) (del all (fx+ i 1))))
+               (tag2 (lambda ((k i64)) -> dbt/DbRow
+                       (mk-row2 k (if (or (fx= k (fx+ j 1)) (fx= k (fx+ j 2))) "patched" "x"))))
+               (f (merge-from z (vv/vblkresult-vcache e)
+                              (put (put (map) (fx+ j 1) (mk-row2 (fx+ j 1) "patched")) (fx+ j 2)
+                                   (mk-row2 (fx+ j 2) "patched"))
+                              (map))))
+          (and (expect (res/Err (cd/CodecBadArg)) (vv/vblkresult-val a) t) (vv/vblkresult-dirty a)
+               (blocks-p z a 1 3 nil) (blocks-p z a 4 4 t) (blocks-p z a 5 5 nil)
+               (payload-p b (tags-v2 nil)) (vv/vblkresult-dirty b) (blocks-p z b 1 4 t)
+               (blocks-p z b 5 5 nil)
+               (bad-record-p (vv/vblkresult-val c)) (vv/vblkresult-dirty c) (blocks-p z c 1 6 t)
+               (blocks-p z c 11 11 nil)
+               (payload-p d (tags-v2 (list (mk-row2 (fx+ i 1) "x")))) (vv/vblkresult-dirty d)
+               (blocks-p z d 11 11 t) (blocks-p z d 12 last nil)
+               (payload-p e (tags-v2 (list (mk-row2 (fx+ i 1) "x")))) (not (vv/vblkresult-dirty e))
+               (payload-p f (tags-v2 (gen 1 n tag2 nil))) (vv/vblkresult-dirty f)
+               (blocks-p z f 0 last t)))))))

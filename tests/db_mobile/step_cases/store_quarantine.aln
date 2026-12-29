@@ -1,0 +1,126 @@
+;;; Group 6: opens and destroys after lost writes, failed flushes and with a weaker adapter.
+
+(module step_cases.store_quarantine
+  (import result :as res)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps chk perr= fails ed1 ed2 destroying native-fs create open-rw open-any
+      open-ro destroy degraded-p seed drop pend dur copy-stable quar1))
+  (export g-sim-quar-dest)
+
+  ;; Exercise lost writeback, stabilization and degraded open with a weaker adapter.
+  (def- check-quarantined-open ((f1 st/SimFs)) -> bool
+    (and (chk "S4 unstable: lost write-back unpromoted by later flush; invalid .stable unlink flush; quota -> 7"
+              (steps
+                (((res/Err (cons fq _)) (create (st/sim-set-fail-flush (native-fs 2 "boot-1") 3) "notes" (ed1) 2 2))
+                 ;; Same-boot new process reopen sees `.write-failed` in pending -> refuses unstable (8):
+                 (:let f-proc2 (st/sim-crash fq nil))
+                 ;; Lost-writeback copy test: terminate (keep pending+lost), bypass .write-failed, run writable
+                 ;; open (flushes cleanly!), yet lost `.stable` STILL stays absent in durable!
+                 (byp (open-rw (drop f-proc2 "notes" (ed1) ".write-failed") "notes"))
+                 (:check (equal (dur (st/simopenres-fs byp) "notes" (ed1) ".stable") ""))
+                 (:check (and (perr= (open-rw f-proc2 "notes") 8) (degraded-p f-proc2 "notes")))
+                 (:let fc (st/sim-crash fq t))
+                 (:let fr (seed (st/sim-reboot fc t "boot-2") "notes" (ed1) ".stable" "TORN-STABLE"))
+                 (:check (and (perr= (open-any fc "notes") 8) (perr= (open-ro fr "notes") 8)))
+                 ;; Fail 2nd flush (invalid-.stable unlink flush!) -> returns 7 without writing valid .stable!
+                 (:check (perr= (open-rw (st/sim-set-fail-flush fr 2) "notes") 7))
+                 ;; Quota failure on stabilization `.stable` write translates StoreQuotaFull -> 7!
+                 (:check (perr= (open-rw (st/sim-set-fail-write fr 1) "notes") 7))
+                 ;; Full stabilization: 3 flushes (barrier + .stable unlink + new .stable), removes wf:
+                 (rw (open-rw fr "notes"))
+                 (:let f-rw (st/simopenres-fs rw))
+                 (:check (and (st/simopenres-writable rw) (fx= (st/sim-flushes f-rw) (fx+ (st/sim-flushes fr) 3))
+                              (fx> (len (dur f-rw "notes" (ed1) ".stable")) 40) (equal (pend f-rw "notes" (ed1) ".write-failed") "")))
+                 ;; A none-mode edition stabilizes without a flush:
+                 (f-none (create (native-fs 2 "b1") "notes" (ed1) 0 0))
+                 (un (open-rw (drop f-none "notes" (ed1) ".stable") "notes")))
+                (and (fx= (st/sim-flushes (st/simopenres-fs un)) 0)
+                     (fx> (len (pend (st/simopenres-fs un) "notes" (ed1) ".stable")) 40))))
+         (chk "S8 weaker adapter on stable (RO deg / RW 8), quarantined RW 8, abrupt crash 7, create over destroying"
+              (steps
+                ((:let f-dq (st/sim-set-data-quar f1 (quar1 "notes")))
+                 (:check (and (degraded-p f-dq "notes") (perr= (open-rw f-dq "notes") 8)))
+                 ;; Stable barrier flush failure with RW=nil falls back to RO degraded; abrupt crash -> 7!
+                 (:let f-ff (st/sim-set-fail-flush f1 1))
+                 (:check (and (degraded-p f-ff "notes") (perr= (open-any (st/sim-set-crash-after f1 1) "notes") 7)))
+                 (fb (open-any f-ff "notes"))
+                 ;; Stable-path stale different-boot .write-failed deleted on rebooted writable open:
+                 (cl (open-rw (st/sim-reboot (st/simopenres-fs fb) t "boot-2") "notes"))
+                 (:check (equal (pend (st/simopenres-fs cl) "notes" (ed1) ".write-failed") ""))
+                 ;; Same-boot new process reopen of quarantined stable DB -> RO degraded!
+                 (:check (degraded-p (st/sim-crash (st/simopenres-fs fb) nil) "notes"))
+                 ;; Weaker adapter (cls=1) opening stable power-safe (cls=2) -> RO deg / RW 8!
+                 (:let weak (native-fs 1 "boot-1"))
+                 (:check (and (degraded-p (copy-stable weak f1 "notes") "notes") (perr= (open-rw (copy-stable weak f1 "notes") "notes") 8)))
+                 ;; Weaker adapter (cls=1) opening power-safe (cls=2) EdDestroying with RO=t MUST get 8!
+                 (:check (perr= (open-ro (seed weak "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 2)) "notes") 8))
+                 ;; Class is checked before the destroying sibling is touched:
+                 (wk (fails (create (seed weak "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 1)) "notes" (ed2) 2 2) 8))
+                 (:check (equal (pend wk "notes" (ed1) ".destroying") (destroying "notes" (ed1) 2 1))))
+                ;; Eligible create over existing destroying sibling finishes destroy and creates ed2 cleanly!
+                (perr= (create (seed f1 "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 2)) "notes" (ed2) 2 2) 0)))))
+
+  ;; Exercise native deletion ordering and same-process Web retries.
+  (def- check-quarantined-destroy ((f1 st/SimFs)) -> bool
+    (and (chk "native intent gates: bare marker, registry, 0-flush unread list, torn unlink, lost-del, final flush"
+              (steps
+                ((:let md2 (destroying "notes" (ed1) 2 2))
+                 (:let f-inh (seed f1 "notes" (ed1) ".destroying" md2))
+                 (bare (fails (destroy (seed f-inh "notes" (ed1) ".intent-failed-" "") "notes") 7))
+                 (:check (fx> (len (pend bare "notes" (ed1) ".created")) 40))
+                 (:check (perr= (destroy (st/sim-set-intent-quar f-inh (quar1 "notes")) "notes") 7))
+                 ;; Unreadable list in check 2 MUST fail with 0 flushes executed!
+                 (ul (fails (destroy (st/sim-set-unreadable f-inh "notes" (ed1) "." t) "notes") 7))
+                 (:check (fx= (st/sim-flushes ul) (st/sim-flushes f-inh)))
+                 (:check (perr= (destroy (seed f1 "notes" (ed1) ".intent-failed-boot-1" "") "notes") 0))
+                 ;; Torn `.destroying` pre-intent unlink flush fail writes NO `.intent-failed-*`! Re-seed valid
+                 ;; .destroying on returned fs & after crash: BOTH inherited destroys MUST return 0 (proving NEITHER
+                 ;; intent-quar NOR .intent-failed-boot-1 was recorded)!
+                 (torn (fails (destroy (st/sim-set-fail-flush (seed f1 "notes" (ed1) ".destroying" "TORN-DEST") 1) "notes") 7))
+                 (:check (and (perr= (destroy (seed torn "notes" (ed1) ".destroying" md2) "notes") 0)
+                              (perr= (destroy (seed (st/sim-crash torn nil) "notes" (ed1) ".destroying" md2) "notes") 0)
+                              (perr= (destroy torn "notes") 0)))
+                 ;; Step-4 post-deletion flush fail -> same-boot 7, reboot 0, AND lost delete unpromoted!
+                 (s4 (fails (destroy (st/sim-set-fail-flush f-inh 2) "notes") 7))
+                 (:check (perr= (destroy (st/sim-crash s4 nil) "notes") 7))
+                 ;; Bypassing intent-quar & flushing still leaves lost `.created` delete unpromoted!
+                 (byp (destroy (drop (st/sim-crash s4 nil) "notes" (ed1) ".intent-failed-boot-1") "notes"))
+                 (:check (fx> (len (dur byp "notes" (ed1) ".created")) 40))
+                 (:check (perr= (destroy (st/sim-reboot s4 t "boot-2") "notes") 0))
+                 ;; Final name-dir flush after unlinking `.destroying` (3rd flush of f-inh):
+                 (fin (fails (destroy (st/sim-set-fail-flush f-inh 3) "notes") 7))
+                 (:check (and (equal (pend fin "notes" (ed1) ".destroying") "") (fx> (len (dur fin "notes" (ed1) ".destroying")) 20)))
+                 ;; Invalid SimFs boot-id falls back to unknown-boot on BOTH intent AND data quarantine! The zero-byte
+                 ;; `.intent-failed-unknown` still blocks after a reboot.
+                 (:let f-badb (native-fs 2 "bad/boot"))
+                 (badb (fails (destroy (st/sim-set-fail-flush (seed f-badb "notes" (ed1) ".destroying" md2) 1) "notes") 7))
+                 (:check (perr= (destroy (st/sim-reboot badb t "boot-2") "notes") 7))
+                 (badd (fails (open-rw (st/sim-set-fail-flush (copy-stable f-badb f1 "notes") 1) "notes") 7))
+                 (:check (fx> (len (dur badd "notes" (ed1) ".write-failed")) 30))
+                 (wf (st/admf-decode (dur badd "notes" (ed1) ".write-failed") (ed1) "notes"))
+                 (:check (not (st/writefailedrec-boot-known wf)))
+                 (:check (perr= (open-rw (st/sim-reboot badd t "boot-2") "notes") 8))
+                 ;; Eligible open on destroying edition counts exactly 1 probe (not 2) and returns 3:
+                 (eld (fails (open-any f-inh "notes") 3))
+                 (:check (fx= (st/sim-probes eld) (fx+ (st/sim-probes f-inh) 1)))
+                 ;; Step-4 creation flush fail writes `.write-failed`:
+                 ((res/Err (cons c-s4f _)) (create (st/sim-set-fail-flush (native-fs 2 "boot-1") 1) "notes" (ed1) 2 2))
+                 (:check (fx> (len (dur c-s4f "notes" (ed1) ".write-failed")) 30))
+                 (unr (fails (destroy (st/sim-set-unreadable f1 "notes" (ed1) ".destroying" t) "notes") 7)))
+                (and (fx= (st/sim-flushes unr) (st/sim-flushes f1)) (fx= (st/sim-probes unr) (st/sim-probes f1)))))
+         (chk "Web same-process retry succeeds after fresh, inherited, AND post-deletion flush failures"
+              (steps
+                ((fw1 (create (st/sim-fs-new 1 1 t nil "") "notes" (ed1) 2 1))
+                 (:let fw-inh (seed fw1 "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 1)))
+                 (dw0 (fails (destroy (st/sim-set-fail-flush fw1 1) "notes") 7))
+                 (:check (and (equal (pend dw0 "notes" (ed1) ".destroying") "") (perr= (destroy dw0 "notes") 0)))
+                 (dw1 (fails (destroy (st/sim-set-fail-flush fw-inh 1) "notes") 7))
+                 (dw2 (fails (destroy (st/sim-set-fail-flush fw-inh 2) "notes") 7)))
+                (and (perr= (destroy dw1 "notes") 0) (perr= (destroy dw2 "notes") 0))))))
+
+  ;; Group 6: S4 unstable stabilization (invalid .stable unlink flush, stale .write-failed deletion, none unstable),
+  ;; S8 weaker adapter (incl. RO open on destroying edition -> 8!), direct data-quar/intent-quar registries,
+  ;; lost-writeback hazard, native pre-intent unlink flush vs intent quarantine, bare `.intent-failed-`, Web retries.
+  (def g-sim-quar-dest () -> bool
+    (steps ((f1 (create (native-fs 2 "boot-1") "notes" (ed1) 2 2)))
+      (and (check-quarantined-open f1) (check-quarantined-destroy f1)))))

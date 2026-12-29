@@ -1,0 +1,52 @@
+;;; Lazy views of sealed table 2 segments, merges of them with an overlay, and payload checks.
+
+(module query.row_seg_view_lazy
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import query.row_seg_view_checks :only (expect check-steps rep-str patch))
+  (import query.row_seg_view_fixtures :only (mk-tbl2 adsc-of v2-of rows-hdr))
+  (export Lazy make-lazy lazy-view lazy-vc lazy-adsc tags-v2 lazy-open merge-lazy payload-p tombs-of)
+
+  ;; A forged or corrupt lazy segment of table 2: the open view, its cache and the schema bytes.
+  (struct Lazy (view rsv/RowSegView) (vc vv/VerifiedCache) (adsc str))
+
+  ;; ADRS v2 payload of rows in table 2, whose tags hold up to 100,000 bytes.
+  (def tags-v2 ((rows (list dbt/DbRow))) -> str (v2-of (adsc-of (mk-tbl2 100000)) 2 rows))
+
+  ;; Seal a payload in a block-checksummed envelope, flip the payload bytes at the offsets in bad, and open it lazily.
+  (def lazy-open ((pay str) (bad (list i64))) -> (? Lazy)
+    (check-steps
+      ((:let ((adsc (adsc-of (mk-tbl2 100000)))))
+       ((res/Ok fp) (val/schema-fingerprint (list (mk-tbl2 100000))))
+       ((res/Ok seg) (sg/adms-encode-v2 (rows-hdr fp 1 (len pay)) pay))
+       (:let ((crc (bytes-u32-at seg (fx- (len seg) 4)))
+              (r (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str (flip-all seg bad))
+                                                 "seg-0-0.adms" crc nil (vv/vv-cache-new 1)))))
+       ((res/Ok pr) (vv/vblkresult-val r)))
+      (make-lazy (cdr pr) (vv/vblkresult-vcache r) adsc)))
+
+  ;; Flip one bit of each payload byte listed in bad.
+  (def- flip-all ((seg str) (bad (list i64))) -> str
+    (if (null bad) seg
+      (let ((i (fx+ 80 (car bad))))
+        (flip-all (patch seg i (bytes-byte (fxxor (at seg i) 1))) (cdr bad)))))
+
+  ;; Merge table 2 of a lazy view with an overlay.
+  (def merge-lazy ((z Lazy) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)))
+      -> (vv/VblkResult (res/Result str cd/CodecErr))
+    (rsv/row-seg-encode-adms-merged-vcache (lazy-adsc z)
+                                           (list (rsv/make-rowsegsrc 2 (lazy-view z) delta tombs))
+                                           (rep-str "f" 32 "") 1 2 2 1 (lazy-vc z)))
+
+  ;; True iff the payload of an encoded v1 segment is pay.
+  (def payload-p ((r (vv/VblkResult (res/Result str cd/CodecErr))) (pay str)) -> bool
+    (expect (res/Ok seg) (vv/vblkresult-val r) (equal (sub seg 80 (fx- (len seg) 4)) pay)))
+
+  ;; Keys lo to hi are all tombstoned.
+  (def tombs-of ((lo i64) (hi i64) (m (map i64 bool))) -> (map i64 bool)
+    (if (fx> lo hi) m (tombs-of (fx+ lo 1) hi (put m lo t)))))

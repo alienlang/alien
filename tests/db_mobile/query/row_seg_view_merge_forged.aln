@@ -1,0 +1,188 @@
+;;; Groups 26 to 28 and 30: sweeps and merges of forged keys, offsets and row spans, and the row size limit.
+
+(module query.row_seg_view_merge_forged
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import query.row_seg_view_checks :only (expect check-steps all-of ok= bad-record-p ok-str gen rep-str u32s patch))
+  (import query.row_seg_view_fixtures :only (col table mk-tbl2 mk-row2 adsc-of v2-of rows-hdr))
+  (import query.row_seg_view_lazy :only (lazy-view lazy-vc tags-v2 lazy-open merge-lazy payload-p tombs-of))
+  (export g-sweep-order g-merge-forged-spans g-merge-forged-order g-merge-span-limits)
+
+  ;; True iff the checkpoint sweep of forged accepts it exactly when want is set, and a refusal names the segment.
+  (def- sweep-p ((forged str) (want bool)) -> bool
+    (let ((z (lazy-open forged nil)))
+      (if (null z)
+        nil
+        (let* ((r (rsv/row-seg-verify-all-blocks-and-mono (lazy-view z) (lazy-vc z)))
+               (id (vv/vblkresult-corrupt-id r)))
+          (if want
+            (and (ok= (vv/vblkresult-val r) t) (null id))
+            (and (bad-record-p (vv/vblkresult-val r))
+                 (equal id (rsv/rowsegview-id (lazy-view z)))))))))
+
+  ;; Group 26: the checkpoint sweep of a lazy segment. Rows 1, 2, 3; entry i of table keys and offsets is patched.
+  (def g-sweep-order () -> bool
+    (let* ((pay (tags-v2 (gen 1 3 (lambda (k) (mk-row2 k "abc")) nil))) (dir (bytes-u32-at pay 12))
+           (pk (bytes-u32-at pay (fx+ dir 12))) (off (bytes-u32-at pay (fx+ dir 16)))
+           (end (bytes-u32-at pay (fx+ dir 20)))
+           (o0 (bytes-u32-at pay off)) (o1 (bytes-u32-at pay (fx+ off 4)))
+           (o2 (bytes-u32-at pay (fx+ off 8))))
+      (and (sweep-p pay t)
+           ;; The smallest i61 key is valid first and only first. The word one below it is no i61, first or last.
+           (sweep-p (patch pay pk (u32s (list 0 4026531840))) t)
+           (sweep-p (patch pay (fx+ pk 16) (u32s (list 0 4026531840))) nil)
+           (sweep-p (patch pay pk (u32s (list 4294967295 4026531839))) nil)
+           (sweep-p (patch pay (fx+ pk 16) (u32s (list 0 268435456))) nil)
+           (sweep-p (patch pay (fx+ pk 16) (u32s (list 4294967295 268435455))) t)
+           ;; Words outside the i61 range whose low bytes alone would keep the order.
+           (sweep-p (patch pay pk (u32s (list 0 3758096384))) nil)
+           (sweep-p (patch pay (fx+ pk 16) (u32s (list 100 268435456))) nil)
+           ;; Equal and descending keys, at both ends.
+           (sweep-p (patch pay (fx+ pk 8) (u32s (list 1 0))) nil)
+           (sweep-p (patch pay (fx+ pk 16) (u32s (list 2 0))) nil)
+           (sweep-p (patch pay (fx+ pk 8) (u32s (list 0 0))) nil)
+           ;; Offsets may repeat, but may not decrease, pass the end, or miss either end.
+           (sweep-p (patch pay (fx+ off 4) (bytes-u32 o0)) t)
+           (sweep-p (patch pay (fx+ off 4) (bytes-u32 (fx- o0 1))) nil)
+           (sweep-p (patch pay (fx+ off 8) (bytes-u32 (fx- o1 1))) nil)
+           (sweep-p (patch pay (fx+ off 8) (bytes-u32 (fx+ end 1))) nil)
+           (sweep-p (patch pay off (bytes-u32 (fx+ o0 1))) nil)
+           (sweep-p (patch pay (fx+ off 12) (bytes-u32 (fx- end 1))) nil))))
+
+  ;; Group 27: a merge that keeps every row of a forged lazy segment refuses the row spans the sweep would refuse, without
+  ;; having run the sweep, and accepts the overlay of the damaged row instead.
+  (def g-merge-forged-spans () -> bool
+    (let* ((pay (tags-v2 (gen 1 3 (lambda (k) (mk-row2 k "abc")) nil))) (dir (bytes-u32-at pay 12))
+           (off (bytes-u32-at pay (fx+ dir 16))) (end (bytes-u32-at pay (fx+ dir 20)))
+           (o0 (bytes-u32-at pay off))
+           (o1 (bytes-u32-at pay (fx+ off 4))) (extra (put (map) 9 (mk-row2 9 "z"))))
+      (and (all-of (list (fx+ end 1) (fx- o0 1) o0 (fx+ o0 1) (fx+ o1 1) (fx- o1 1) 0 4294967295)
+             (lambda (o)
+               (let ((z (lazy-open (patch pay (fx+ off 4) (bytes-u32 o)) nil)))
+                 (if (null z)
+                   nil
+                   (let ((r (merge-lazy z extra (map))))
+                     (and (bad-record-p (vv/vblkresult-val r))
+                          (equal (vv/vblkresult-corrupt-id r) (rsv/rowsegview-id (lazy-view z)))
+                          (payload-p (merge-lazy z extra (tombs-of 1 2 (map)))
+                                     (tags-v2 (list (mk-row2 3 "abc") (mk-row2 9 "z"))))))))))
+           ;; A delta row with a wrong type is the caller's fault: a bad argument that names no segment, in every position.
+           (all-of (list 0 2 9)
+             (lambda (k)
+               (let ((z (lazy-open pay nil)))
+                 (if (null z)
+                   nil
+                   (let ((r (merge-lazy z
+                                        (put (map) k
+                                             (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt 1))))
+                                        (map))))
+                     (and (expect (res/Err (cd/CodecBadArg)) (vv/vblkresult-val r) t)
+                          (null (vv/vblkresult-corrupt-id r)))))))))))
+
+  ;; True iff merging the forged payload with an overlay gives exactly the payload want, or fails when want is "".
+  (def- merge-p ((forged str) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)) (want str)) -> bool
+    (let ((z (lazy-open forged nil)))
+      (if (null z)
+        nil
+        (let ((r (merge-lazy z delta tombs)))
+          (if (equal want "") (bad-record-p (vv/vblkresult-val r)) (payload-p r want))))))
+
+  ;; True iff merging the forged payload with an overlay fails with a bad payload that names the segment.
+  (def- merge-names-p ((forged str) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool))) -> bool
+    (let ((z (lazy-open forged nil)))
+      (if (null z)
+        nil
+        (let ((r (merge-lazy z delta tombs)) (id (rsv/rowsegview-id (lazy-view z))))
+          (and (bad-record-p (vv/vblkresult-val r)) (not (null id))
+               (equal (vv/vblkresult-corrupt-id r) id))))))
+
+  ;; Group 28: forged key order and endpoints. A key must exceed the stored key before it even when the overlay hides that
+  ;; one. Kept rows are read where their offsets point, even before a kept row that comes first. A stored key outside the
+  ;; i61 range fails the merge and names the segment, even when its low 61 bits are a key that the overlay hides.
+  (def g-merge-forged-order () -> bool
+    (let* ((pay (tags-v2 (gen 1 5 (lambda (k) (mk-row2 k "abc")) nil))) (dir (bytes-u32-at pay 12))
+           (pk (bytes-u32-at pay (fx+ dir 12))) (off (bytes-u32-at pay (fx+ dir 16)))
+           (end (bytes-u32-at pay (fx+ dir 20)))
+           (d0 (bytes-u32-at pay off)) (w (fx- (bytes-u32-at pay (fx+ off 4)) d0))
+           (extra (put (map) 9 (mk-row2 9 "z")))
+           ;; Row i of the payload, and the payload with row i holding key k in both places.
+           (row (lambda ((i i64)) -> str (sub pay (fx+ d0 (fx* i w)) (fx+ d0 (fx* (fx+ i 1) w)))))
+           (rekey (lambda ((s str) (i i64) (k i64)) -> str
+                    (patch (patch s (fx+ pk (fx* i 8)) (u32s (list k 0))) (fx+ (fx+ d0 (fx* i w)) 3)
+                           (u32s (list k 0)))))
+           ;; Keys 1, 7, 2, 8, 10 with 7 hidden, and the ascending 1, 2, 3, 8, 10.
+           (down (rekey (rekey (rekey (rekey pay 1 7) 2 2) 3 8) 4 10))
+           (up (rekey (rekey pay 3 8) 4 10))
+           ;; Row 3 (key 4) lies where row 0 was, before row 1 (key 2). Rows 0, 2 and 4 are hidden.
+           (back (patch (patch pay d0 (row 3)) (fx+ off 12) (u32s (list d0 (fx+ d0 w))))))
+      (and (merge-p up (map) (tombs-of 2 2 (map))
+                    (tags-v2 (list (mk-row2 1 "abc") (mk-row2 3 "abc") (mk-row2 8 "abc")
+                                   (mk-row2 10 "abc"))))
+           (merge-p down (map) (tombs-of 7 7 (map)) "")
+           (merge-p down (put (map) 7 (mk-row2 7 "z")) (map) "")
+           (merge-p back (map) (put (put (put (map) 1 t) 3 t) 5 t)
+                    (tags-v2 (list (mk-row2 2 "abc") (mk-row2 4 "abc"))))
+           ;; Stored key i + 1 becomes i + 1 + 2^61, i + 1 - 2^61 or i + 1 + 2^60: kept, deleted, and replaced by a delta row.
+           (all-of (list 0 2 4)
+             (lambda (i)
+               (let ((k (fx+ i 1)))
+                 (all-of (list 536870912 3758096384 268435456)
+                   (lambda (hi)
+                     (let ((bad (patch pay (fx+ pk (fx* i 8)) (u32s (list k hi)))))
+                       (and (merge-names-p bad extra (map))
+                            (merge-names-p bad (map) (tombs-of k k (map)))
+                            (merge-names-p bad (put (map) k (mk-row2 k "z")) (map)))))))))
+           ;; Both endpoints are checked with and without an overlay.
+           (all-of (list (map) extra)
+             (lambda (d) (and (merge-p (patch pay off (bytes-u32 (fx+ d0 1))) d (map) "")
+                              (merge-p (patch pay (fx+ off 20) (bytes-u32 (fx- end 1)))
+                                       d (map) "")))))))
+
+  ;; ADSC bytes of two tables of the same shape, 1 and 2.
+  (def- twin-adsc () -> str
+    (let ((none (val/col-limit-none)))
+      (ok-str (cd/adsc-encode 1 (list (table 1 "twin" (list (col "tag" 'str nil)) (vec 1 2)
+                                             (vec none none))
+                                      (mk-tbl2 64))))))
+
+  ;; Group 30: a row span may not leave the data of its table, even for a valid row of the table before it, and a row over
+  ;; MAX-ROW-BYTES fails although each of its columns fits, with and without an overlay.
+  (def g-merge-span-limits () -> bool
+    (let* ((adsc (twin-adsc)) (rows (gen 1 3 (lambda (k) (mk-row2 k "abc")) nil))
+           (none (val/col-limit-none))
+           (v2 (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)
+                                                         (cd/make-adrstablerows 2 rows)))))
+           (dir (bytes-u32-at v2 12)) (off1 (bytes-u32-at v2 (fx+ dir 16)))
+           (off2 (bytes-u32-at v2 (fx+ dir 40)))
+           (middle (sub v2 (fx+ off1 4) (fx+ off1 12))) (big (rep-str "a" 600000 ""))
+           (fp (rep-str "f" 32 ""))
+           (wide (table 4 "wide" (list (col "a" 'str nil) (col "b" 'bytes nil)) (vec 1 2 3)
+                        (vec none none none)))
+           (wrow (lambda ((k i64) (n i64)) -> dbt/DbRow
+                   (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbText (sub big 0 n))
+                                          (dbt/DbBytes (sub big 0 n))))))
+           (merge4 (lambda ((n i64) (d (map i64 dbt/DbRow))) -> (res/Result str cd/CodecErr)
+                     (match (rsv/row-seg-open-view (v2-of (adsc-of wide) 4 (list (wrow 1 n))))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok vw)
+                        (rsv/row-seg-encode-merged (adsc-of wide)
+                                                   (list (rsv/make-rowsegsrc 4 vw d (map)))))))))
+      (check-steps
+        ;; Row 2 of table 2 borrows the span of row 2 of table 1, between two hidden rows.
+        ((:let ((seg (ok-str (sg/adms-encode-v2 (rows-hdr fp 1 (len v2))
+                                                (patch v2 (fx+ off2 4) middle))))
+                (o (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str seg) "seg-0-0.adms"
+                                                   (bytes-u32-at seg (fx- (len seg) 4)) nil
+                                                   (vv/vv-cache-new 1)))))
+         ((res/Ok pr) (vv/vblkresult-val o))
+         (:let ((src (list (rsv/make-rowsegsrc 2 (cdr pr) (map) (put (put (map) 1 t) 3 t))))))
+         (:check (bad-record-p (vv/vblkresult-val
+                                 (rsv/row-seg-encode-adms-merged-vcache adsc src fp 1 2 2 1
+                                                                        (vv/vblkresult-vcache o))))))
+        (all-of (list (map) (put (map) 2 (wrow 2 1)))
+          (lambda (d) (and (res/ok-p (merge4 500000 d)) (bad-record-p (merge4 600000 d)))))))))

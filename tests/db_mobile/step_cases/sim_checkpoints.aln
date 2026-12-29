@@ -1,0 +1,96 @@
+;;; Groups 2 and 3: checkpoints, rotations, obsolete files, migrations and the fence at 12 logs.
+
+(module step_cases.sim_checkpoints
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.store :as st)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sim :as sm)
+  (import step_cases.sim_kit :only (steps chk err= fresh new put-op commit put-txt rotate ckpt reopen crash seed
+      exists-p absent-p all-absent-p row-vals txt= cycle-12-logs))
+  (export g-ckpt-rotate-and-obsolete g-migration-and-12-logs)
+
+  ;; True iff row pk has exact column count want.
+  (def- ncols= ((d sm/SimDb) (pk i64) (want i64)) -> bool
+    (let ((vs (row-vals d pk))) (and (not (null vs)) (fx= (vec-len vs) want))))
+
+  ;; Group 2: Mid-checkpoint crashes (BOTH arms asserted!), durable rotation manifest, obsolete cleanup (inspectsummary,
+  ;; openendplan-newly-obsolete, post-checkpoint), seeded 0-byte higher log, corrupt listed segment, & max-cid bump.
+  (def g-ckpt-rotate-and-obsolete () -> bool
+    (and (chk "mid-checkpoint crashes (seg-only & unflushed-manifest) recover cleanly & delete orphan seg-1-0.adms"
+              (steps
+                ((d0 (new (fresh "boot-2") "dbc" "0000000000000010" 8388608))
+                 (d1 (commit d0 (list (put-op 1 "r1") (put-op 2 "r2"))))
+                 ;; Crash 1: segment written & flushed, manifest NOT written:
+                 (d-seg (sm/sim-db-checkpoint d1 1 t nil))
+                 (:check (exists-p (sm/simdb-fs d-seg) "dbc" "0000000000000010" "seg-1-0.adms"))
+                 (dr1 (crash d-seg t 2 "SALT0002"))
+                 (:check (and (txt= dr1 1 "r1") (txt= dr1 2 "r2") (absent-p (sm/simdb-fs dr1) "dbc" "0000000000000010" "seg-1-0.adms")))
+                 ;; Crash 2: manifest.1 written pending only (unflushed) -> power-loss drops manifest.1 &
+                 ;; falls back to manifest.0 (cut=0), deletes orphan seg-1-0.adms:
+                 (d-um (sm/sim-db-checkpoint d1 1 nil t))
+                 (dr2 (crash d-um t 2 "SALT0002")))
+                (and (fx= (en/engine-cut-lsn (sm/simdb-engine dr2)) 0) (txt= dr2 1 "r1")
+                     (absent-p (sm/simdb-fs dr2) "dbc" "0000000000000010" "seg-1-0.adms"))))
+         (chk "durable rotation, post-ckpt & newly-obsolete deletes, max-cid bump, corrupt seg, & seeded 0-byte log"
+              (steps
+                ((d0 (new (fresh "boot-2") "dbr" "0000000000000011" 8388608))
+                 (d1 (put-txt d0 5 "v5"))
+                 ;; Complete rotation to log-2: IMMEDIATELY crash BEFORE any commit into log-2 (kills omitting
+                 ;; rotation manifest flush -> manifest.1 must survive power-loss listing log-2!).
+                 (d2 (rotate d1 2 "SALT0002"))
+                 (dr-imm (crash d2 t 3 "SALT0003"))
+                 (:check (and (fx= (en/engine-manifest-gen (sm/simdb-engine dr-imm)) 3) (txt= dr-imm 5 "v5")))
+                 ;; Power-loss crash after rotation + commit into log-2 recovers BOTH v5 and v6:
+                 (d3 (put-txt d2 6 "v6"))
+                 (dr-rot (crash d3 t 3 "SALT0003"))
+                 (:check (and (txt= dr-rot 5 "v5") (txt= dr-rot 6 "v6")))
+                 ;; Checkpoint at cut=2 deletes obsolete log-1.adml, bumps ckpt-id=1:
+                 (dck (ckpt d3 1))
+                 (:let fck (sm/simdb-fs dck))
+                 (:check (absent-p fck "dbr" "0000000000000011" "log-1.adml"))
+                 ;; Corrupt listed seg-1-0.adms -> reopen MUST fail verify-segments (207)!
+                 (:let sb (st/sim-get-durable fck "dbr" "0000000000000011" "seg-1-0.adms"))
+                 (:let fs-bs (seed fck "dbr" "0000000000000011" "seg-1-0.adms" (cat "XXXX" (sub sb 4 (len sb)))))
+                 (:check (err= (reopen fs-bs "dbr" 3 "SALT0003") 207))
+                 ;; Seed 0-byte log-9.adml + orphan seg-5-0.adms (kills max-cid=0 mutant!) directly in SimFs:
+                 ;; seq=9 rejected (201), seq=10 succeeds, deletes log-9, seg-5-0 & log-2,
+                 ;; and preserves last-ckpt-id == 5!
+                 (:let fs-z (seed (seed fck "dbr" "0000000000000011" "log-9.adml" "") "dbr" "0000000000000011" "seg-5-0.adms" "orphan"))
+                 (:check (err= (reopen fs-z "dbr" 9 "SALT0009") 201))
+                 (d10 (reopen fs-z "dbr" 10 "SALT0010"))
+                 (:check (and (fx= (en/engine-last-ckpt-id (sm/simdb-engine d10)) 5)
+                              (all-absent-p (sm/simdb-fs d10) "dbr" "0000000000000011" (list "log-9.adml" "seg-5-0.adms" "log-2.adml"))
+                              (txt= d10 5 "v5") (txt= d10 6 "v6")))
+                 ;; Higher log-9.adml holding a valid frame -> RecManifestCorrupt (206)!
+                 (lh9 (lg/adml-header-encode 9 "SALT0009" 10))
+                 (fr9 (lg/adml-frame-encode "SALT0009" (lg/ADML-OP-WRITE) 10 "x")))
+                (err= (reopen (seed fck "dbr" "0000000000000011" "log-9.adml" (cat lh9 fr9)) "dbr" 10 "SALT0010") 206)))))
+
+  ;; Group 3: Rebuild-fenced open-time migration (crash before ckpt -> auto step-4 fence ckpt) AND 12-log fence cycle.
+  (def g-migration-and-12-logs () -> bool
+    (and (chk "crash after rebuild migration -> reopen auto-runs step-4 fence checkpoint & allows 3-col writes"
+              (steps
+                ((d0 (new (fresh "boot-3") "dbm" "0000000000000020" 8388608))
+                 (d1 (put-txt d0 1 "old"))
+                 (dr (crash d1 t 2 "SALT0002"))
+                 (dm (sm/sim-db-migrate-add-col dr 1 (dbt/make-coldef "tag" 'str t "") 3 (val/col-limit-bytes 32)))
+                 (:check (en/engine-rebuild-fence-pending (sm/simdb-engine dm)))
+                 ;; Crash BEFORE checkpoint; reopen replays ADML-OP-MIGRATE and auto-runs step-4 fence!
+                 (d-fenced (crash dm t 3 "SALT0003"))
+                 (:check (not (en/engine-rebuild-fence-pending (sm/simdb-engine d-fenced))))
+                 (:check (fx> (en/engine-cut-lsn (sm/simdb-engine d-fenced)) 0))
+                 (dl (sm/sim-db-finish-open d-fenced))
+                 (:let row3 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "new") (dbt/DbText "t2"))))
+                 (d2 (commit dl (list (cd/OpPut 1 row3)))))
+                (and (ncols= d2 1 3) (ncols= d2 2 3))))
+         (chk "12-log crash-reopen cycle triggers automatic step-4 fence checkpoint so 13th commit succeeds"
+              (steps
+                ((d0 (new (fresh "boot-3") "db12" "0000000000000021" 8388608))
+                 (d12 (cycle-12-logs d0 1 12))
+                 ;; Step-4 fence checkpoint compacted the 13-log chain down to 1 active log; 13th commit succeeds!
+                 (:check (fx= (len (en/engine-listed-logs (sm/simdb-engine d12))) 1))
+                 (d13 (put-txt d12 13 "13")))
+                (and (txt= d13 1 "1") (txt= d13 12 "12") (txt= d13 13 "13")))))))

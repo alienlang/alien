@@ -1,0 +1,65 @@
+;;; Pattern checks, result predicates and small byte builders of the row segment view suite.
+
+(module query.row_seg_view_checks
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.query :as qr)
+  (export expect check-steps all-of ok= bad-record-p over-p ok-str gen rep-str u32s patch pks-p)
+
+  ;; Match the expected shape and fail the test for every other result.
+  (defmacro expect (pattern value body)
+    `(match ,value (,pattern ,body) (_ nil)))
+
+  ;; Reject a :let row that swallowed the rows after it: a binder is never a keyword.
+  (def- check-binders-p (rows)
+    (or (null rows)
+        (and (pairp rows) (pairp (car rows)) (not (equal (sub (str (car (car rows))) 0 1) ":"))
+             (check-binders-p (cdr rows)))))
+
+  ;; Chain (:let bindings), (:check predicate) and (pattern result) rows before body, rejecting any other row.
+  (defmacro check-steps (steps body)
+    (if (not (and (pairp steps) (pairp (car steps)) (pairp (cdr (car steps))) (null (cddr (car steps)))))
+      (error "check-steps: expected a nonempty list of two-item steps")
+      (let* ((head (car (car steps))) (arg (nth 1 (car steps)))
+             (tail (if (null (cdr steps)) body `(check-steps ,(cdr steps) ,body))))
+        (cond ((and (equal head ':let) (pairp arg) (check-binders-p arg)) `(let* ,arg ,tail))
+              ((equal head ':check) `(and ,arg ,tail))
+              ((pairp head) `(expect ,head ,arg ,tail))
+              (t (error (cat "check-steps: invalid step " (str head))))))))
+
+  ;; True iff check passes for every row of a nonempty table.
+  (def (all-of a) ((rows (list a)) (check (fn (a) bool))) -> bool
+    (cond ((null rows) nil) ((not (check (car rows))) nil) ((null (cdr rows)) t) (t (all-of (cdr rows) check))))
+
+  ;; True iff a result succeeded with exactly the expected value.
+  (def (ok= a e) ((r (res/Result a e)) (want a)) -> bool (expect (res/Ok x) r (equal x want)))
+
+  ;; True iff the codec rejected its input as an invalid record (code 3).
+  (def (bad-record-p a) ((r (res/Result a cd/CodecErr))) -> bool
+    (expect (res/Err e) r (fx= (cd/codec-err-code e) 3)))
+
+  ;; True iff a query stopped at its budget.
+  (def (over-p a) ((r (res/Result a qr/QryErr))) -> bool (expect (res/Err (qr/QryWorkLimit)) r t))
+
+  ;; Encoded bytes, or "" when the encoder refused.
+  (def (ok-str e) ((r (res/Result str e))) -> str (match r ((res/Ok s) s) (_ "")))
+
+  ;; Prepend f(lo)..f(hi) to acc.
+  (def (gen a) ((lo i64) (hi i64) (f (fn (i64) a)) (acc (list a))) -> (list a)
+    (if (fx> lo hi) acc (gen lo (fx- hi 1) f (cons (f hi) acc))))
+
+  ;; Repeat s exactly n times via O(log n) doubling.
+  (def rep-str ((s str) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (rep-str (cat s s) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat acc s) acc))))
+
+  ;; Little-endian u32 words. A small nonnegative i61 is its value followed by a zero word.
+  (def u32s ((ns (list i64))) -> str (if (null ns) "" (cat (bytes-u32 (car ns)) (u32s (cdr ns)))))
+
+  ;; Overwrite the bytes of s at off with b.
+  (def patch ((s str) (off i64) (b str)) -> str (cat (sub s 0 off) b (sub s (fx+ off (len b)) (len s))))
+
+  ;; True iff the rows hold exactly the wanted keys in order.
+  (def pks-p ((rs (list dbt/DbRow)) (want (list i64))) -> bool
+    (cond ((null rs) (null want)) ((null want) nil)
+          (t (and (fx= (dbt/dbrow-pk (car rs)) (car want)) (pks-p (cdr rs) (cdr want)))))))

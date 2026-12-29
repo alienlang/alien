@@ -1,0 +1,124 @@
+;;; Group 5: rows that break the schema, and the budgets of pages, overlays and tombstones.
+
+(module query.row_seg_view_budgets
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.engine :as en)
+  (import db_mobile.query :as qr)
+  (import query.row_seg_view_checks :only (expect check-steps all-of bad-record-p over-p gen pks-p))
+  (import query.row_seg_view_fixtures :only (col mk-tbl1 mk-row1 adsc-of v2-of rows-adms create load-segment
+      commit-ops))
+  (export g-hostile-schema-and-budgets)
+
+  ;; The segment has live keys 96..100. Check the page and continuation, not just successful admission.
+  (def- segment-page-p ((snap en/DbSnap) (sid qr/SnapId) (page qr/PageSpec) (pred qr/QPred) (sorts (list qr/SortKey))
+                        (heap i64) (pk i64) (more bool)) -> bool
+    (expect (res/Ok r) (qr/qry-exec snap sid 1 (qr/AccPkRange 1 100) pred sorts nil page (qr/make-qrybudget 5000 heap 10))
+      (and (pks-p (qr/qryresult-rows r) (list pk)) (fx= (qr/qryresult-next-pk r) pk)
+           (equal (qr/qryresult-has-more r) more) (fx= (qr/qryresult-heap-charged r) heap))))
+
+  ;; Charge one decoded lookahead for a plain prefix, offset plus prefix for offsets, all candidates for sort/filter.
+  (def- segment-pages-ok ((snap en/DbSnap) (sid qr/SnapId)) -> bool
+    (let ((all (qr/QPredTrue)) (one (qr/PageAll 1)) (acc (qr/AccPkRange 1 100)))
+      ;; Each verified span is 45 B: count, two numbers, bool, 17-byte text and NULL. Add 256 B per candidate.
+      (and (segment-page-p snap sid one all nil 730 96 t)
+           (segment-page-p snap sid (qr/PagePkCursor t 97 1) all nil 730 98 t)
+           ;; A seek must not widen the lower bound or hide a row cap violation on the original range.
+           (expect (res/Ok r) (qr/qry-exec snap sid 1 (qr/AccPkRange 99 100) all nil nil (qr/PagePkCursor t 95 1)
+                                           (qr/qry-default-budget))
+             (and (fx= (qr/qryresult-next-pk r) 99) (qr/qryresult-has-more r)))
+           (expect (res/Ok r) (qr/qry-exec-agg snap sid 1 acc all (list (qr/AggCountStar)) (qr/qry-default-budget))
+             (equal (qr/aggresult-values r) (list (dbt/DbInt 5))))
+           (segment-page-p snap sid (qr/PageOffset sid 2 1) all nil 1332 98 t)
+           (segment-page-p snap sid one (qr/QPredGt 0 (dbt/DbInt 99)) nil 1633 100 nil)
+           (segment-page-p snap sid one all (list (qr/make-sortkey 0 t nil)) 1633 100 t)
+           ;; A scan still materializes the 95 hidden rows: 128 + 5 keys * 96 + 100 * (256 + 45).
+           (expect (res/Ok r) (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30708 10))
+             (and (fx= (qr/qryresult-heap-charged r) 30708) (fx= (qr/qryresult-next-pk r) 96)))
+           (over-p (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30707 10)))
+           (over-p (qr/qry-exec snap sid 1 acc all nil nil (qr/PagePkCursor t 99 1) (qr/make-qrybudget 5000 5000 2)))
+           (over-p (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 729 10)))
+           (over-p (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 5000 2))))))
+
+  ;; Puts of table 1 rows lo..hi, whose encoded values take 45 B each.
+  (def- put-items ((lo i64) (hi i64)) -> (list cd/WriteOp)
+    (gen lo hi (lambda (k) (cd/OpPut 1 (mk-row1 k 1.5 t "item-payload-text" nil))) nil))
+
+  ;; The cap allows two probes, but both resident and overlay paths sort all 2,048 materialized delta keys.
+  (def- dense-keys-ok ((eng en/Engine) (overlay bool)) -> bool
+    (check-steps
+      (((res/Ok e) (commit-ops eng (put-items 128 2175)))
+       (:let ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 1))
+              (sid (qr/make-snapid 1 (en/engine-published-lsn e))) (acc (qr/AccPkRange 2175 5000)) (all (qr/QPredTrue))
+              ;; Two probes, one 45 B row and five 16 B projected cells.
+              (heap (fx+ (fx* 2048 96) (fx+ 128 (fx+ (fx* 2 256) (fx+ 45 80)))))
+              (page (qr/PageAll 0)) (cols (list 0 1 2 3 4))))
+       (:check (equal overlay (not (null (en/tablesnap-seg-view ts)))))
+       (:check (fx= (map-len (en/tablesnap-delta-chunks ts)) 32))
+       ((res/Ok r) (qr/qry-exec snap sid 1 acc all nil cols page (qr/make-qrybudget 1000000 heap 1))))
+      (and (fx= (qr/qryresult-heap-charged r) heap) (pks-p (qr/qryresult-rows r) (list 2175))
+           (over-p (qr/qry-exec snap sid 1 acc all nil cols page (qr/make-qrybudget 1000000 (fx- heap 1) 1))))))
+
+  ;; Group 5, part 1: reads and merges reject CRC-valid rows with a wrong column count, column type or PK column.
+  (def- hostile-schema-ok ((adsc str) (bad-pk str)) -> bool
+    (check-steps
+      (((res/Ok vnc) (rsv/row-seg-open-view (v2-of adsc 1 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 10)))))))
+       ((res/Ok vty) (rsv/row-seg-open-view
+                       (v2-of adsc 1 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbText "oops") (dbt/DbBool t)
+                                                                   (dbt/DbNull) (dbt/DbNull)))))))
+       ((res/Ok vpk) (rsv/row-seg-open-view bad-pk)))
+      (and (all-of (list vnc vty vpk) (lambda (vw) (bad-record-p (rsv/row-seg-get vw 1 10))))
+           (bad-record-p (rsv/row-seg-range vnc 1 0 20 10))
+           (bad-record-p (rsv/row-seg-materialize-table vnc 1))
+           (all-of (list vnc vpk)
+             (lambda (vw)
+               (bad-record-p (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc 1 vw (map) (map))))))))))
+
+  ;; Group 5, part 2: queries and migrations report a corrupt segment row instead of a partial result.
+  (def- hostile-query-ok ((bad-pk str)) -> bool
+    (check-steps
+      (((res/Ok cr) (create (mk-tbl1) 8388608))
+       (:let ((e0 (en/createresult-engine cr))))
+       ((res/Ok ebad) (load-segment (en/createresult-genesis-bytes cr) e0 1
+                                    (rows-adms (en/dbsnap-schema-fp (en/engine-pub-snap e0)) bad-pk)))
+       (:let ((snap (en/engine-pub-snap ebad))))
+       ((res/Err (en/EngBadPayload)) (en/tablesnap-rows-checked (get (en/dbsnap-tables snap) 1)))
+       ((res/Err (en/EngBadPayload)) (en/eng-migrate-add-nullable-col ebad 1 (col "extra" 'i64 t) 6 (val/col-limit-none)
+                                                                      4000000)))
+      (all-of (list (qr/AccScan) (qr/AccPk 10) (qr/AccPkRange 1 20))
+        (lambda (path)
+          (expect (res/Err (qr/QryBadPayload)) (qr/qry-exec snap (qr/make-snapid 1 1) 1 path (qr/QPredTrue) nil nil
+                                                            (qr/PageAll 100) (qr/qry-default-budget)) t)))))
+
+  ;; Group 5, part 3: tombstones charge work and deleted segment rows stay pinned in the heap ledger.
+  (def- tombstone-budgets-ok () -> bool
+    (check-steps
+      (((res/Ok cr) (create (mk-tbl1) 8388608))
+       ((res/Ok e1) (commit-ops (en/createresult-engine cr) (put-items 1 100)))
+       ((res/Ok ck) (en/eng-ckpt-start e1 1 4000000))
+       ((res/Ok er0) (load-segment (en/createresult-genesis-bytes cr) e1 1 (en/ckptstartresult-seg-bytes ck)))
+       ((res/Ok er1) (en/eng-finish-open-phase er0))
+       ((res/Ok er2) (commit-ops er1 (gen 1 95 (lambda (k) (cd/OpDel 1 k)) nil)))
+       (:let ((snap (en/engine-pub-snap er2)) (sid (qr/make-snapid 1 (en/engine-published-lsn er2)))
+              (acc (qr/AccPkRange 1 100)) (all (qr/QPredTrue)) (page (qr/PageAll 100))))
+       ;; Pinned segment heap MUST NOT drop when segment rows are deleted!
+       (:check (fx>= (ad/heapledger-live-bytes (en/engine-heap-ledger er2))
+                     (ad/heapledger-live-bytes (en/engine-heap-ledger er1))))
+       (:check (segment-pages-ok snap sid))
+       (:check (dense-keys-ok (en/createresult-engine cr) nil))
+       (:check (dense-keys-ok er1 t))
+       ;; Only 5 live rows remain, but 95 tombstones must be skipped (95*16=1520 work)!
+       (:check (over-p (qr/qry-exec snap sid 1 acc all nil nil page (qr/make-qrybudget 500 1000000 10))))
+       ((res/Ok q) (qr/qry-exec snap sid 1 acc all nil nil page (qr/make-qrybudget 5000 1000000 10))))
+      (and (pks-p (qr/qryresult-rows q) (list 96 97 98 99 100)) (fx> (qr/qryresult-work-charged q) 1500))))
+
+  ;; Group 5: forged CRC-valid rows, their errors in queries and migrations, and tombstone and pinned-heap budgets.
+  (def g-hostile-schema-and-budgets () -> bool
+    (let* ((adsc (adsc-of (mk-tbl1)))
+           (bad-pk (v2-of adsc 1 (list (dbt/make-dbrow 10 (vec (dbt/DbInt 999) (dbt/DbReal 1.0) (dbt/DbBool t)
+                                                               (dbt/DbNull) (dbt/DbNull)))))))
+      (and (hostile-schema-ok adsc bad-pk) (hostile-query-ok bad-pk) (tombstone-budgets-ok)))))
