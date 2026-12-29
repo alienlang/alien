@@ -1,0 +1,1314 @@
+;;; tests/stdlib/checked/css_color_checked_test.aln -- CSS Color 4 text validator, exact sRGBA8 parser
+;;; and canonical emitters. This file and the module build with `--caps none --strict-types`. Only the
+;;; module is also held to `--fail-on-opt-fallback`. This file is not: its `probe` helper mixes reads and
+;;; writes of one buffer, so the compiler cannot prove every write there is in place.
+;;; - The `gold-*` tables hold values from a separate exact-fraction Python model. Every row runs at
+;;;   start 0, 1 and 5 inside longer buffers whose neighbor bytes could extend or break the color.
+;;; - `ref-color` is a second parser built on list splitting and BigInt arithmetic. Mutated colors
+;;;   must give the same answer in both.
+;;; - `gc-probe-0` and `gc-probe-10000` let the runner compare exact allocation counts.
+;;; - `refuse-probe` refuses values followed by 1 MiB of blanks; the runner puts a time limit on it.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import css_color_checked :as cc)
+
+;; ============================================================================
+;; Byte helpers
+;; ============================================================================
+
+;; Byte for a table character: `~ ^ | _ ! $ & ?` stand for FF, CR, TAB, LF, NUL, VT, 0xFF and 0xA0.
+(def- table-byte ((c i64)) -> i64
+  (case c (126 12) (94 13) (124 9) (95 10) (33 0) (36 11) (38 255) (63 160) (else c)))
+
+;; Copy the table text `txt` into `out` from index `at`.
+(def- put-text ((out !u8-vec) (at i64) (txt str) (i i64)) -> !u8-vec
+  (if (>= i (len txt)) out
+    (put-text (u8-vec-set out (+ at i) (table-byte (byte txt i))) at txt (+ i 1))))
+
+;; `txt` with `pre` copies of byte `sen` before it and `post` copies after it.
+(def- framed ((txt str) (pre i64) (post i64) (sen i64)) -> !u8-vec
+  (put-text (u8-vec-make (+ (len txt) (+ pre post)) sen) pre txt 0))
+
+;; Bytes of `txt` alone.
+(def- bytes-of ((txt str)) -> u8-vec
+  (framed txt 0 0 0))
+
+;; True iff `v[i..]` equals `xs`.
+(def- slots-eq? ((v &i64-vec) (i i64) (xs (list i64))) -> bool
+  (cond ((null xs) (= i (i64-vec-len v)))
+        ((>= i (i64-vec-len v)) nil)
+        (t (and (= (i64-vec-ref v i) (car xs)) (slots-eq? v (+ i 1) (cdr xs))))))
+
+;; True iff every byte in `v[i, end)` is `b`.
+(def- all-bytes? ((v &u8-vec) (i i64) (end i64) (b i64)) -> bool
+  (or (>= i end) (and (= (u8-vec-ref v i) b) (all-bytes? v (+ i 1) end b))))
+
+;; ============================================================================
+;; Golden row checks
+;; ============================================================================
+
+;; All 12 slots of a dirty 12-slot meta, plus the two scalar entry points, for one call.
+(def- expect ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)
+              (rgba i64) (kind i64) (ha i64) (code i64) (off i64)) -> bool
+  (let* (((m !i64-vec) (cc/color-validate-into buf start end max-len flags (i64-vec-make 12 777)))
+         (bad (< code 0)))
+    (and (slots-eq? m 0
+           (if bad (list -1 -1 -1 -1 -1 -1 -1 -1 code off 777 777)
+             (list (/ rgba 16777216) (mod (/ rgba 65536) 256) (mod (/ rgba 256) 256) (mod rgba 256)
+                   rgba kind ha flags 0 -1 777 777)))
+         (= (cc/color-meta-rc m) code)
+         (= (cc/color-validate buf start end max-len flags) (if bad code rgba))
+         (equal (cc/color-valid? buf start end max-len flags) (not bad)))))
+
+;; Format flag that admits a kind.
+(def- kind-flag ((kind i64)) -> i64
+  (case kind (5 2) (6 4) (7 8) (else 1)))
+
+;; Count of leading whitespace bytes in `buf[i..]`.
+(def- lead-ws ((buf &u8-vec) (i i64) (n i64)) -> i64
+  (let ((b (u8-vec-ref buf i)))
+    (if (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)) (lead-ws buf (+ i 1) (+ n 1)) n)))
+
+;; One row at `start` with neighbor byte `sen`: exact length, one byte too long, no length at all,
+;; and for a valid color its own format flag alone and every flag but its own.
+(def- row-at ((txt str) (flags i64) (rgba i64) (kind i64) (ha i64) (code i64) (off i64)
+              (start i64) (sen i64)) -> bool
+  (let* ((n (len txt))
+         (buf (framed txt start 2 sen))
+         (end (+ start n))
+         (own (kind-flag kind))
+         (extra (- flags (mod flags 16))))
+    (and (expect buf start end n flags rgba kind ha code (if (< code 0) (+ start off) -1))
+         (or (= n 0)
+             (and (expect buf start end (- n 1) flags 0 0 0 -2 (- end 1))
+                  (expect buf start end 0 flags 0 0 0 -2 start)))
+         (or (< code 0)
+             (and (expect buf start end 1000 (+ extra own) rgba kind ha 0 -1)
+                  (expect buf start end 1000 (- flags own) 0 0 0 -4 (+ start (lead-ws buf start 0))))))))
+
+;; `row-at` for every neighbor byte: `# , / ) % space 5 f . ( d g n t a`, then NUL.
+(def- row-sens ((txt str) (flags i64) (rgba i64) (kind i64) (ha i64) (code i64) (off i64)
+                (sens (list i64))) -> bool
+  (or (null sens)
+      (and (row-at txt flags rgba kind ha code off 0 (car sens))
+           (row-at txt flags rgba kind ha code off 1 (car sens))
+           (row-at txt flags rgba kind ha code off 5 (car sens))
+           (row-sens txt flags rgba kind ha code off (cdr sens)))))
+
+;; Check one row and name it on failure.
+(def- row? ((txt str) (flags i64) (rgba i64) (kind i64) (ha i64) (code i64) (off i64)) -> bool
+  (or (row-sens txt flags rgba kind ha code off (list 35 44 47 41 37 32 53 102 46 40 100 103 110 116 97 0))
+      (error (cat "css_color_checked_test: row " txt " flags " (str flags)))))
+
+;; Valid row under explicit flags.
+(def- yes? ((txt str) (flags i64) (rgba i64) (kind i64) (ha i64)) -> bool
+  (row? txt flags rgba kind ha 0 0))
+
+;; Refused row under explicit flags; `off` is relative to the start.
+(def- no? ((txt str) (flags i64) (code i64) (off i64)) -> bool
+  (row? txt flags 0 0 0 code off))
+
+;; Valid row with all four formats allowed.
+(def- ok? ((txt str) (rgba i64) (kind i64) (ha i64)) -> bool
+  (yes? txt 15 rgba kind ha))
+
+;; Refused row with all four formats allowed.
+(def- bad? ((txt str) (code i64) (off i64)) -> bool
+  (no? txt 15 code off))
+
+;; ============================================================================
+;; Golden tables
+;; ============================================================================
+
+;; Golden rows: hex.
+(def- gold-hex () -> bool
+  (and (ok? "#000" 255 1 0)
+       (ok? "#fff" 4294967295 1 0)
+       (ok? "#FFF" 4294967295 1 0)
+       (ok? "#abc" 2864434431 1 0)
+       (ok? "#ABC" 2864434431 1 0)
+       (ok? "#09f" 10092543 1 0)
+       (ok? "#1a2" 296362751 1 0)
+       (ok? "#0000" 0 2 1)
+       (ok? "#ffff" 4294967295 2 1)
+       (ok? "#12aF" 287484671 2 1)
+       (ok? "#9AfE" 2578120686 2 1)
+       (ok? "#0008" 136 2 1)
+       (ok? "#100" 285212927 1 0)
+       (ok? "#f00" 4278190335 1 0)
+       (ok? "#1000" 285212672 2 1)
+       (ok? "#f000" 4278190080 2 1)
+       (ok? "#000000" 255 3 0)
+       (ok? "#ffffff" 4294967295 3 0)
+       (ok? "#123456" 305420031 3 0)
+       (ok? "#AbCdEf" 2882400255 3 0)
+       (ok? "#fedcba" 4275878655 3 0)
+       (ok? "#800001" 2147484159 3 0)
+       (ok? "#00000000" 0 4 1)
+       (ok? "#ffffffff" 4294967295 4 1)
+       (ok? "#12345678" 305419896 4 1)
+       (ok? "#DeadBeef" 3735928559 4 1)
+       (ok? "#01020304" 16909060 4 1)
+       (ok? "#a0b0c0d0" 2695938256 4 1)
+       (ok? "#7f807f80" 2139127680 4 1)))
+
+;; Golden rows: hex errors.
+(def- gold-hex-errors () -> bool
+  (and (bad? "#" -6 1)
+       (bad? "#1" -6 2)
+       (bad? "#12" -6 3)
+       (bad? "#12345" -6 6)
+       (bad? "#1234567" -6 8)
+       (bad? "#123456789" -6 9)
+       (bad? "#1234567890" -6 9)
+       (bad? "#12g" -5 3)
+       (bad? "#g12" -5 1)
+       (bad? "#12345g" -5 6)
+       (bad? "#1234567g" -5 8)
+       (bad? "#12345678g" -5 9)
+       (bad? "#123456789g" -6 9)
+       (bad? "#:12" -5 1)
+       (bad? "#1/2" -5 2)
+       (bad? "#1@2" -5 2)
+       (bad? "#1`2" -5 2)
+       (bad? "#12G" -5 3)
+       (bad? "##" -5 1)
+       (bad? "#a#b" -5 2)
+       (bad? "#-12" -5 1)
+       (bad? "#1.2" -5 2)
+       (bad? "#12!4" -5 3)
+       (bad? "#&12" -5 1)
+       (bad? "#$123" -5 1)
+       (bad? "#123$" -5 4)
+       (bad? "# 123" -6 1)
+       (bad? "#12 " -6 3)
+       (bad? "#12 3" -6 3)
+       (bad? "#123 4" -12 4)
+       (bad? "#12345 " -6 6)
+       (bad? "#123_x" -12 4)
+       (bad? "#123;" -5 4)
+       (bad? "#1234567 " -6 8)
+       (bad? "#123)" -5 4)))
+
+;; Golden rows: rgb comma.
+(def- gold-rgb-comma () -> bool
+  (and (ok? "rgb(0,0,0)" 255 5 0)
+       (ok? "rgb(255, 0, 128)" 4278223103 5 0)
+       (ok? "rgba(255, 0, 128, 0.5)" 4278222976 5 1)
+       (ok? "rgba(255, 0, 128, 50%)" 4278222976 5 1)
+       (ok? "rgb(1,2,3,.25)" 16909120 5 1)
+       (ok? "RGB(1,2,3)" 16909311 5 0)
+       (ok? "rGbA(9,8,7)" 151521279 5 0)
+       (ok? "rgb( 1 , 2 , 3 )" 16909311 5 0)
+       (ok? "rgb(|1_,~2^,3_)" 16909311 5 0)
+       (ok? "rgb(0%,50%,100%)" 8454143 5 0)
+       (ok? "rgb(10%, 30%, 70%, 90%)" 441299942 5 1)
+       (ok? "rgb(1.5,2.5,3.49)" 33752063 5 0)
+       (ok? "rgb(1.4999999,254.5,0.5)" 33489407 5 0)
+       (ok? "rgb(+1,-0,+0.5)" 16777727 5 0)
+       (ok? "rgb(007,0000000000000,00255)" 117506047 5 0)
+       (ok? "rgb(33.333333%,66.666666%,0.2%)" 1437204991 5 0)
+       (ok? "rgba(1,2,3,0)" 16909056 5 1)
+       (ok? "rgba(1,2,3,1)" 16909311 5 1)
+       (ok? "rgba(1,2,3,100%)" 16909311 5 1)
+       (ok? "rgba(1,2,3,0%)" 16909056 5 1)
+       (ok? "rgba(1,2,3,0.1)" 16909082 5 1)
+       (ok? "rgba(1,2,3,0.3)" 16909133 5 1)
+       (ok? "rgba(1,2,3,0.7)" 16909235 5 1)
+       (ok? "rgba(1,2,3,0.9)" 16909286 5 1)
+       (ok? "rgba(1,2,3,0.001)" 16909056 5 1)
+       (ok? "rgba(1,2,3,0.002)" 16909057 5 1)
+       (ok? "rgba(1,2,3,.998)" 16909310 5 1)
+       (ok? "rgba(1,2,3,.999)" 16909311 5 1)))
+
+;; Golden rows: rgb space.
+(def- gold-rgb-space () -> bool
+  (and (ok? "rgb(255 0 128)" 4278223103 5 0)
+       (ok? "rgb(255 0 128 / 0.5)" 4278222976 5 1)
+       (ok? "rgba(255 0 128/50%)" 4278222976 5 1)
+       (ok? "rgb(  1_2|3  /  1  )" 16909311 5 1)
+       (ok? "rgb(10% 20 30%)" 437538303 5 0)
+       (ok? "rgb(1 20% 3 / 40%)" 20120422 5 1)
+       (ok? "rgb(1 2 3/.5)" 16909184 5 1)
+       (ok? "rgba(12.5 +13.5 14.499999)" 219025151 5 0)
+       (ok? "rgb(1 +2 -3)" 16908543 5 0)
+       (ok? "Rgba(4 5 6 / 0)" 67438080 5 1)
+       (ok? "rgb(0.196078% 0.196079% 0.5882353%)" 66047 5 0)
+       (ok? "rgb(49.9999999% 50% 50.0000001%)" 2139128063 5 0)
+       (ok? "rgb(1.12345678901234567890 2 3)" 16909311 5 0)))
+
+;; Golden rows: rgb clamp.
+(def- gold-rgb-clamp () -> bool
+  (and (ok? "rgb(256,-1,300)" 4278255615 5 0)
+       (ok? "rgb(255.5 254.499 -0.4)" 4294836479 5 0)
+       (ok? "rgb(101%,-1%,1000%)" 4278255615 5 0)
+       (ok? "rgb(1 2 3 / 1.5)" 16909311 5 1)
+       (ok? "rgb(1 2 3 / -0.5)" 16909056 5 1)
+       (ok? "rgb(1 2 3 / 150%)" 16909311 5 1)
+       (ok? "rgb(1 2 3 / -5%)" 16909056 5 1)
+       (ok? "rgb(999999999999999999999999 -99999999999999999999999999 0)" 4278190335 5 0)
+       (ok? "rgba(1000000,1000001,-1000000,1000000)" 4294902015 5 1)))
+
+;; Golden rows: number errors.
+(def- gold-number-errors () -> bool
+  (and (bad? "rgb(.,0,0)" -7 5)
+       (bad? "rgb(1.,0,0)" -7 6)
+       (bad? "rgb(1. 0 0)" -7 6)
+       (bad? "rgb(1e5,0,0)" -7 5)
+       (bad? "rgb(1E5 0 0)" -7 5)
+       (bad? "rgb(+ 1 2 3)" -7 5)
+       (bad? "rgb(- 1 2 3)" -7 5)
+       (bad? "rgb(+-1 2 3)" -7 5)
+       (bad? "rgb(1..2 0 0)" -7 6)
+       (bad? "rgb(1.2.3 0 0)" -7 7)
+       (bad? "rgb(1x,0,0)" -7 5)
+       (bad? "rgb(1,x,0)" -7 6)
+       (bad? "rgb(1,2,x)" -7 8)
+       (bad? "rgb(1 2 x)" -7 8)
+       (bad? "rgb(1 2 3 / x)" -7 12)
+       (bad? "rgb(1 2 3 / .)" -7 13)
+       (bad? "rgb(none 0 0)" -7 4)
+       (bad? "rgb(1%%,2%,3%)" -7 6)
+       (bad? "rgb(1%2%3%)" -7 6)
+       (bad? "rgb(1+2+3)" -7 5)
+       (bad? "rgb(1/**/,2,3)" -9 5)
+       (bad? "rgb(0x10,0,0)" -7 5)
+       (bad? "rgb(1deg,2,3)" -7 5)
+       (bad? "rgb(1 2deg 3)" -7 7)
+       (bad? "rgb(1 2 3turn)" -7 9)
+       (bad? "rgb(1 2 3 / 1rad)" -7 13)
+       (bad? "rgb(!1,2,3)" -7 4)
+       (bad? "rgb(1!,2,3)" -7 5)
+       (bad? "rgb(1$2 3)" -7 5)
+       (bad? "rgb(1&,2,3)" -7 5)
+       (bad? "rgb(#1,2,3)" -7 4)
+       (bad? "rgb(:,2,3)" -7 4)
+       (bad? "rgb(,1,2)" -7 4)
+       (bad? "rgb(/1 2 3)" -7 4)
+       (bad? "rgb()" -7 4)
+       (bad? "rgb( )" -7 5)
+       (bad? "rgb(1,,2)" -7 6)
+       (bad? "rgb(1, ,2)" -7 7)
+       (bad? "rgb(1,2,)" -7 8)
+       (bad? "rgb(1,2,3,)" -7 10)
+       (bad? "rgb(1 2 3 /)" -7 11)
+       (bad? "rgb(1 2 3 / / 1)" -7 12)
+       (bad? "rgb((1),2,3)" -7 4)
+       (bad? "rgb(1#" -7 5)
+       (bad? "rgb(1 #" -7 6)
+       (bad? "rgb(1 %" -7 6)
+       (bad? "rgb(1 #2 3)" -7 6)
+       (bad? "rgb(1 2 #)" -7 8)
+       (bad? "rgb(1,2,3#)" -7 9)
+       (bad? "rgb(1,2(3)" -7 7)
+       (bad? "rgb(1 2 3(" -7 9)
+       (bad? "rgb(1,2,3,4#)" -7 11)
+       (bad? "rgb(1?2 3)" -7 5)
+       (bad? "rgb(?1 2 3)" -7 4)
+       (bad? "rgb(1 2 3 ?)" -9 10)))
+
+;; Golden rows: type errors.
+(def- gold-type-errors () -> bool
+  (and (bad? "rgb(1,2%,3)" -8 7)
+       (bad? "rgb(1,2,3%)" -8 9)
+       (bad? "rgb(1%,2,3%)" -8 8)
+       (bad? "rgb(1%,2%,3)" -8 11)
+       (bad? "rgb(1%, 2, 3)" -8 9)
+       (bad? "rgb(1.5,2,0.5%)" -8 13)
+       (bad? "hsl(1%,2%,3%)" -8 5)
+       (bad? "hsl(1% 2% 3%)" -8 5)
+       (bad? "hsl(1,2,3%)" -8 7)
+       (bad? "hsl(1,2%,3)" -8 10)
+       (bad? "hsl(1 2 3%)" -8 7)
+       (bad? "hsl(1 2% 3)" -8 10)
+       (bad? "hsl(1deg 2 3%)" -8 10)
+       (bad? "hsl(1, 2deg, 3%)" -7 8)
+       (bad? "hsl(1, 2%, 3grad)" -7 12)
+       (bad? "hsl(1 2% 3% / 1turn)" -7 15)))
+
+;; Golden rows: separator errors.
+(def- gold-separator-errors () -> bool
+  (and (bad? "rgb(1)" -9 5)
+       (bad? "rgb(1 )" -9 6)
+       (bad? "rgb(1,2)" -9 7)
+       (bad? "rgb(1 2)" -9 7)
+       (bad? "rgb(1 2 )" -9 8)
+       (bad? "rgb(1/2 3)" -9 5)
+       (bad? "rgb(1 / 2 3)" -9 6)
+       (bad? "rgb(1 2/3)" -9 7)
+       (bad? "rgb(255, 0 128)" -9 11)
+       (bad? "rgb(255 0, 128)" -9 9)
+       (bad? "rgb(255 0 128, 0.5)" -9 13)
+       (bad? "rgb(255 0 128 0.5)" -9 14)
+       (bad? "rgb(255, 0, 128 / 0.5)" -9 16)
+       (bad? "rgb(255, 0, 128 0.5)" -9 16)
+       (bad? "rgb(1,2,3,4,5)" -9 11)
+       (bad? "rgb(1,2,3,.4/5)" -9 12)
+       (bad? "rgb(1 2 3 / .4 5)" -9 15)
+       (bad? "rgb(1 2 3 / .4 / 5)" -9 15)
+       (bad? "rgb(1 2 3 / .4, 5)" -9 14)
+       (bad? "rgb(1 2 3 #)" -9 10)
+       (bad? "rgb(1 2 3 %)" -9 10)
+       (bad? "rgb(1, 2, 3 #)" -9 12)
+       (bad? "rgb(1 2 3 / 1 #)" -9 14)
+       (bad? "rgb(1, 2, 3, 1 %)" -9 15)
+       (bad? "rgb(1, 2 #)" -9 9)
+       (bad? "rgb(1, 2/3)" -9 8)
+       (bad? "hsl(1)" -9 5)
+       (bad? "hsl(1, 2%)" -9 9)
+       (bad? "hsl(1 2%)" -9 8)
+       (bad? "hsl(1, 2% 3%)" -9 10)
+       (bad? "hsl(1 2%, 3%)" -9 8)
+       (bad? "hsl(1/2% 3%)" -9 5)
+       (bad? "hsl(1 2% 3%, 1)" -9 11)
+       (bad? "hsl(1, 2%, 3% / 1)" -9 14)
+       (bad? "hsl(1,2%,3%,1,1)" -9 13)))
+
+;; Golden rows: end errors.
+(def- gold-end-errors () -> bool
+  (and (bad? "rgb(" -11 4)
+       (bad? "rgba(" -11 5)
+       (bad? "hsla(" -11 5)
+       (bad? "rgb( " -11 5)
+       (bad? "hsl(1d" -7 5)
+       (bad? "hsl(1de" -7 5)
+       (bad? "hsl(1gra" -7 5)
+       (bad? "hsl(1ra" -7 5)
+       (bad? "hsl(1tur" -7 5)
+       (bad? "rgb" -3 0)
+       (bad? "rgb(1" -11 5)
+       (bad? "rgb(1 " -11 6)
+       (bad? "rgb(1," -11 6)
+       (bad? "rgb(1, " -11 7)
+       (bad? "rgb(1,2" -11 7)
+       (bad? "rgb(1,2,3" -11 9)
+       (bad? "rgb(1,2,3 " -11 10)
+       (bad? "rgb(1 2 3" -11 9)
+       (bad? "rgb(1 2 3 /" -11 11)
+       (bad? "rgb(1 2 3 / 1" -11 13)
+       (bad? "rgba(1,2,3,.5" -11 13)
+       (bad? "rgb(+" -11 5)
+       (bad? "rgb(-" -11 5)
+       (bad? "rgb(." -11 5)
+       (bad? "rgb(1." -11 6)
+       (bad? "rgb(1%" -11 6)
+       (bad? "rgb(1%,2%,3%" -11 12)
+       (bad? "hsl(" -11 4)
+       (bad? "hsl(1" -11 5)
+       (bad? "hsl(1deg" -11 8)
+       (bad? "hsl(1turn " -11 10)
+       (bad? "hsl(1,2%" -11 8)
+       (bad? "hsl(1 2% 3%" -11 11)
+       (bad? "hsl(1 2% 3% / 50%" -11 17)
+       (bad? "rgb(1,2,3)x" -12 10)
+       (bad? "rgb(1,2,3))" -12 10)
+       (bad? "rgb(1,2,3);" -12 10)
+       (bad? "rgb(1,2,3) x" -12 10)
+       (bad? "rgb(1,2,3)#" -12 10)
+       (bad? "rgb(1 2 3 / 1) 1" -12 14)
+       (bad? "hsl(1,2%,3%)%" -12 12)
+       (bad? "hsl(1 2% 3%)/" -12 12)
+       (bad? "transparentx" -12 11)
+       (bad? "transparent()" -12 11)
+       (bad? "transparent x" -12 11)
+       (bad? "transparent#" -12 11)
+       (bad? "rgb(1 2 3)!" -12 10)))
+
+;; Golden rows: names.
+(def- gold-names () -> bool
+  (and (ok? "transparent" 0 7 1)
+       (ok? "TRANSPARENT" 0 7 1)
+       (ok? "TransParent" 0 7 1)))
+
+;; Golden rows: name errors.
+(def- gold-name-errors () -> bool
+  (and (bad? "" -3 0)
+       (bad? " " -3 0)
+       (bad? "|_^~ " -3 0)
+       (bad? "x" -3 0)
+       (bad? "red" -3 0)
+       (bad? "rgb" -3 0)
+       (bad? "rgba" -3 0)
+       (bad? "hsl" -3 0)
+       (bad? "hsla" -3 0)
+       (bad? "rgb (1,2,3)" -3 0)
+       (bad? "rgba (1,2,3)" -3 0)
+       (bad? "hsl (1,2%,3%)" -3 0)
+       (bad? "rgbb(1,2,3)" -3 0)
+       (bad? "rgbaa(1,2,3)" -3 0)
+       (bad? "rg(1,2,3)" -3 0)
+       (bad? "rgx(1,2,3)" -3 0)
+       (bad? "rxb(1,2,3)" -3 0)
+       (bad? "xgb(1,2,3)" -3 0)
+       (bad? "hsx(1,2%,3%)" -3 0)
+       (bad? "hxl(1,2%,3%)" -3 0)
+       (bad? "xsl(1,2%,3%)" -3 0)
+       (bad? "hsv(1,2%,3%)" -3 0)
+       (bad? "hwb(1 2% 3%)" -3 0)
+       (bad? "rgbx(1,2,3)" -3 0)
+       (bad? "rgba[1,2,3)" -3 0)
+       (bad? "transparen" -3 0)
+       (bad? "transparenx" -3 0)
+       (bad? "transpaxent" -3 0)
+       (bad? "txansparent" -3 0)
+       (bad? "traxsparent" -3 0)
+       (bad? "tranxparent" -3 0)
+       (bad? "transxarent" -3 0)
+       (bad? "transpxrent" -3 0)
+       (bad? "transparxnt" -3 0)
+       (bad? "transparext" -3 0)
+       (bad? "xransparent" -3 0)
+       (bad? "trxnsparent" -3 0)
+       (bad? ")" -3 0)
+       (bad? "(1,2,3)" -3 0)
+       (bad? "$#123" -3 0)
+       (bad? "!" -3 0)
+       (bad? "0" -3 0)
+       (bad? "123456" -3 0)
+       (bad? "a" -3 0)
+       (bad? "%" -3 0)
+       (bad? "," -3 0)
+       (bad? "/" -3 0)))
+
+;; Golden rows: hsl.
+(def- gold-hsl () -> bool
+  (and (ok? "hsl(0,100%,50%)" 4278190335 6 0)
+       (ok? "hsl(120, 100%, 25%)" 8388863 6 0)
+       (ok? "hsl(120, 75%, 75%)" 2414841855 6 0)
+       (ok? "hsl(240 100% 50%)" 65535 6 0)
+       (ok? "hsla(240 100% 50% / 0.5)" 65408 6 1)
+       (ok? "hsl(60,100%,50%)" 4294902015 6 0)
+       (ok? "hsl(180,100%,50%)" 16777215 6 0)
+       (ok? "hsl(300,100%,50%)" 4278255615 6 0)
+       (ok? "hsl(30,100%,50%)" 4286578943 6 0)
+       (ok? "hsl(90,100%,50%)" 2164195583 6 0)
+       (ok? "hsl(150,100%,50%)" 16744703 6 0)
+       (ok? "hsl(210,100%,50%)" 8454143 6 0)
+       (ok? "hsl(270,100%,50%)" 2147549183 6 0)
+       (ok? "hsl(330,100%,50%)" 4278223103 6 0)
+       (ok? "hsl(0,0%,0%)" 255 6 0)
+       (ok? "hsl(0,0%,100%)" 4294967295 6 0)
+       (ok? "hsl(0,0%,50%)" 2155905279 6 0)
+       (ok? "hsl(77,0%,10%)" 437918463 6 0)
+       (ok? "HSL(39, 100%, 50%)" 4289069311 6 0)
+       (ok? "HslA(147, 50%, 47%)" 1018458879 6 0)
+       (ok? "hsl(195.5 53.25% 79.125%)" 2916607743 6 0)
+       (ok? "hsl(12.345678 98.765432% 45.678901%)" 3895525887 6 0)
+       (ok? "hsl(359.999999 100% 50%)" 4278190335 6 0)
+       (ok? "hsl(360 100% 50%)" 4278190335 6 0)
+       (ok? "hsl(361 40% 60%)" 3262279935 6 0)
+       (ok? "hsl(720.5 40% 60%)" 3262214399 6 0)
+       (ok? "hsl(-120 100% 50%)" 65535 6 0)
+       (ok? "hsl(-0.000001 100% 50%)" 4278190335 6 0)
+       (ok? "hsl(-480.25 33.3% 66.6%)" 2374944511 6 0)
+       (ok? "hsl(999999.999999 50% 50%)" 2504048639 6 0)
+       (ok? "hsl(-999999.999999 50% 50%)" 2512339199 6 0)
+       (ok? "hsl(33.3333333333 33.3333333333% 33.3333333333%)" 1901607423 6 0)
+       (ok? "hsl(210 50% 50% / 25%)" 1082179392 6 1)
+       (ok? "hsl( 210 , 50% , 50% , 25% )" 1082179392 6 1)
+       (ok? "hsl(1 1% 1%)" 50529279 6 0)
+       (ok? "hsl(200 99% 1%)" 198143 6 0)
+       (ok? "hsl(200 1% 99%)" 4244438271 6 0)
+       (ok? "hsl(59.882353 100% 50%)" 4294902015 6 0)
+       (ok? "hsl(59.882354 100% 50%)" 4294902015 6 0)))
+
+;; Golden rows: hsl near ties.
+(def- gold-hsl-near-ties () -> bool
+  (and (ok? "hsl(90 100% 50%)" 2164195583 6 0)
+       (ok? "hsl(29.999938 0.967889% 50.000001%)" 2172616447 6 0)
+       (ok? "hsl(269.667476 0.004757% 36.666686%)" 1583177471 6 0)
+       (ok? "hsl(30.587157 0.042879% 97.450959%)" 4193843455 6 0)
+       (ok? "hsl(149.445292 42.417544% 49.999999%)" 1236697087 6 0)
+       (ok? "hsl(89.999987 4.603235% 49.999999%)" 2139454207 6 0)
+       (ok? "hsl(51.030252 0.003224% 0.588222%)" 33686015 6 0)
+       (ok? "hsl(329.931440 97.815251% 16.629493%)" 1409362687 6 0)
+       (ok? "hsl(210.875050 26.889151% 49.999999%)" 1568645887 6 0)
+       (ok? "hsl(158.667739 0.000089% 4.117646%)" 168496127 6 0)
+       (ok? "hsl(96.447060 0.000085% 55.882361%)" 2408550143 6 0)
+       (ok? "hsl(51.052640 0.000057% 16.666660%)" 724183807 6 0)
+       (ok? "hsl(239.999994 0.000020% 16.666670%)" 707472383 6 0)
+       (ok? "hsl(183.160171 0.000009% 15.098038%)" 640034815 6 0)
+       (ok? "hsl(159.999999 0.000030% 69.999997%)" 2998121215 6 0)
+       (ok? "hsl(49.999976 0.000180% 93.529404%)" 4025413375 6 0)
+       (ok? "hsl(206.545959 83.877852% 25.540313%)" 189233407 6 0)
+       (ok? "hsl(89.999999 58.039215% 49.999999%)" 2143892991 6 0)
+       (ok? "hsl(288.430074 32.156868% 49.999998%)" 2572593407 6 0)
+       (ok? "hsl(998392.085937rad 100% 50%)" 4281729279 6 0)
+       (ok? "hsl(998392.085939rad 100% 50%)" 4281794815 6 0)
+       (ok? "hsl(998014.914127rad 100% 50%)" 4278911231 6 0)
+       (ok? "hsl(990104.494705rad 100% 50%)" 4280615167 6 0)
+       (ok? "hsl(979215.730461rad 100% 50%)" 4280615167 6 0)
+       (ok? "hsl(932808.197702rad 100% 50%)" 4281729279 6 0)
+       (ok? "hsl(-359.882353 100% 50%)" 4278190335 6 0)
+       (ok? "hsl(3174.417217rad 98.613343% 16.372323%)" 911409663 6 0)
+       (ok? "hsl(999999.629787rad 98.554109% 50.000000%)" 4244812287 6 0)
+       (ok? "hsl(999999.418745rad 98.903068% 50.000000%)" 4261536767 6 0)))
+
+;; Golden rows: hsl units.
+(def- gold-hsl-units () -> bool
+  (and (ok? "hsl(120deg 100% 50%)" 16711935 6 0)
+       (ok? "hsl(120DEG,100%,50%)" 16711935 6 0)
+       (ok? "hsl(0.5turn 100% 50%)" 16777215 6 0)
+       (ok? "hsl(-.25Turn 100% 50%)" 2147549183 6 0)
+       (ok? "hsl(1.75turn 80% 40%)" 1712634111 6 0)
+       (ok? "hsl(0.333333turn 100% 50%)" 16711935 6 0)
+       (ok? "hsl(200grad 100% 50%)" 16777215 6 0)
+       (ok? "hsl(33.3grad 70% 60%)" 3768144639 6 0)
+       (ok? "hsl(-100gRAD 100% 50%)" 2147549183 6 0)
+       (ok? "hsl(3.141593rad 100% 50%)" 16777215 6 0)
+       (ok? "hsl(1rad 100% 50%)" 4294181119 6 0)
+       (ok? "hsl(-2.5rad 61% 47%)" 795329023 6 0)
+       (ok? "hsl(999999.999999rad 90% 45%)" 3658175231 6 0)
+       (ok? "hsl(999999.999999turn 90% 45%)" 3658157055 6 0)
+       (ok? "hsl(999999.999999grad 90% 45%)" 3658157055 6 0)
+       (ok? "hsl(0.000001rad 100% 50%)" 4278190335 6 0)
+       (ok? "hsl(2.0943951RAD,100%,50%,.5)" 16711808 6 1)))
+
+;; Golden rows: hsl clamp.
+(def- gold-hsl-clamp () -> bool
+  (and (ok? "hsl(10 150% 50%)" 4281008383 6 0)
+       (ok? "hsl(10 -5% 50%)" 2155905279 6 0)
+       (ok? "hsl(10 50% 150%)" 4294967295 6 0)
+       (ok? "hsl(10 50% -5%)" 255 6 0)
+       (ok? "hsl(10 50% 50% / 2)" 3210035455 6 1)
+       (ok? "hsl(10 50% 50% / -2)" 3210035200 6 1)
+       (ok? "hsl(10 50% 50% / 200%)" 3210035455 6 1)
+       (ok? "hsl(10 100.000001% 50%)" 4281008383 6 0)))
+
+;; Golden rows: hsl errors.
+(def- gold-hsl-errors () -> bool
+  (and (bad? "hsl(1000000 50% 50%)" -10 4)
+       (bad? "hsl(-1000000deg 50% 50%)" -10 4)
+       (bad? "hsl(1000000.5rad 50% 50%)" -10 4)
+       (bad? "hsl(99999999999999999999turn,50%,50%)" -10 4)
+       (bad? "hsl(1de 50% 50%)" -7 5)
+       (bad? "hsl(1degx 50% 50%)" -7 8)
+       (bad? "hsl(1gra 50% 50%)" -7 5)
+       (bad? "hsl(1ra 50% 50%)" -7 5)
+       (bad? "hsl(1rae 50% 50%)" -7 5)
+       (bad? "hsl(1tur 50% 50%)" -7 5)
+       (bad? "hsl(1turm 50% 50%)" -7 5)
+       (bad? "hsl(1xeg 50% 50%)" -7 5)
+       (bad? "hsl(1dxg 50% 50%)" -7 5)
+       (bad? "hsl(1dex 50% 50%)" -7 5)
+       (bad? "hsl(1xrad 50% 50%)" -7 5)
+       (bad? "hsl(1gxad 50% 50%)" -7 5)
+       (bad? "hsl(1grxd 50% 50%)" -7 5)
+       (bad? "hsl(1grax 50% 50%)" -7 5)
+       (bad? "hsl(1xad 50% 50%)" -7 5)
+       (bad? "hsl(1rxd 50% 50%)" -7 5)
+       (bad? "hsl(1rax 50% 50%)" -7 5)
+       (bad? "hsl(1xurn 50% 50%)" -7 5)
+       (bad? "hsl(1txrn 50% 50%)" -7 5)
+       (bad? "hsl(1tuxn 50% 50%)" -7 5)
+       (bad? "hsl(1turx 50% 50%)" -7 5)
+       (bad? "hsl(1 deg 50% 50%)" -7 6)
+       (bad? "hsl(1deg50% 50%)" -7 8)
+       (bad? "hsl(1deg 50%50%)" -7 12)
+       (bad? "hsl(1grad(" -7 9)
+       (bad? "hsl(1turn%" -7 9)
+       (bad? "hsl(. 1% 1%)" -7 5)
+       (bad? "hsl(1 .% 1%)" -7 7)
+       (bad? "hsl(1000000" -10 4)
+       (bad? "hsl(1000000 " -10 4)
+       (bad? "hsl(1000000deg" -10 4)
+       (bad? "hsl(1000000turn," -10 4)
+       (bad? "hsl(1000000d" -7 11)
+       (bad? "hsl(1000000degx" -7 14)
+       (bad? "hsl(1000000%" -8 11)
+       (bad? "hsl(1,2" -11 7)
+       (bad? "hsl(1,2 " -8 7)
+       (bad? "hsl(999999" -11 10)))
+
+;; Golden rows with `FLAG-STRICT-RANGE`. `rgb(51` and `rgb(255.0` are in range at `end`, but not once a
+;; neighbor digit is read.
+(def- gold-strict-range () -> bool
+  (and (yes? "rgb(255 0 128 / 1)" 79 4278223103 5 1)
+       (yes? "rgb(255.0 0.0 128 / 100%)" 79 4278223103 5 1)
+       (yes? "rgb(100% 0% 0% / 0)" 79 4278190080 5 1)
+       (yes? "rgb(-0 0 0)" 79 255 5 0)
+       (yes? "hsl(-400 100% 0% / 1)" 79 255 6 1)
+       (yes? "hsl(999999 0% 100%)" 79 4294967295 6 0)
+       (yes? "rgb(255,255,255,1)" 79 4294967295 5 1)
+       (no? "rgb(256 0 0)" 79 -10 4)
+       (no? "rgb(255.000001 0 0)" 79 -10 4)
+       (no? "rgb(0 256 0)" 79 -10 6)
+       (no? "rgb(0 0 256)" 79 -10 8)
+       (no? "rgb(-0.000001,0,0)" 79 -10 4)
+       (no? "rgb(1,-1,0)" 79 -10 6)
+       (no? "rgb(1 2 -3)" 79 -10 8)
+       (no? "rgb(100.000001% 0 0)" 79 -10 4)
+       (no? "rgb(0% -1% 0%)" 79 -10 7)
+       (no? "rgb(1 2 3 / 1.000001)" 79 -10 12)
+       (no? "rgb(1 2 3 / -0.1)" 79 -10 12)
+       (no? "rgb(1 2 3 / 100.1%)" 79 -10 12)
+       (no? "rgb(1,2,3,-1%)" 79 -10 10)
+       (no? "hsl(1 101% 1%)" 79 -10 6)
+       (no? "hsl(1 -1% 1%)" 79 -10 6)
+       (no? "hsl(1 1% 101%)" 79 -10 9)
+       (no? "hsl(1 1% -1%)" 79 -10 9)
+       (no? "hsl(1 1% 1% / 2)" 79 -10 14)
+       (no? "hsl(1000000 1% 1%)" 79 -10 4)
+       (no? "rgb(300,0" 79 -10 4)
+       (no? "rgb(300%x" 79 -7 8)
+       (no? "rgb(300x" 79 -7 7)
+       (no? "rgb(1%,300,0)" 79 -8 10)
+       (no? "rgb(300" 79 -10 4)
+       (no? "rgb(300 " 79 -10 4)
+       (no? "rgb(300%" 79 -10 4)
+       (no? "hsl(1000000deg" 79 -10 4)
+       (no? "rgb(1,2,-3 x" 79 -10 8)
+       (no? "rgb(300," 79 -10 4)
+       (no? "rgb(300)" 79 -10 4)
+       (no? "rgb(300/" 79 -10 4)
+       (no? "rgb(300 x" 79 -10 4)
+       (no? "rgb(300%%" 79 -7 8)
+       (no? "rgb(300% " 79 -10 4)
+       (no? "rgb(300% x" 79 -10 4)
+       (no? "rgb(300deg" 79 -7 7)
+       (no? "rgb(300." 79 -11 8)
+       (no? "rgb(300.5" 79 -10 4)
+       (no? "rgb(-1" 79 -10 4)
+       (no? "rgb(1 300" 79 -10 6)
+       (no? "rgb(1 300x" 79 -7 9)
+       (no? "rgb(1,2,300" 79 -10 8)
+       (no? "rgb(1,2,300x" 79 -7 11)
+       (no? "rgb(1 2 3/2" 79 -10 10)
+       (no? "rgb(1 2 3/2x" 79 -7 11)
+       (no? "rgb(1 2 3/200%" 79 -10 10)
+       (no? "rgb(1 2 3/200%x" 79 -7 14)
+       (no? "rgb(1%,300" 79 -11 10)
+       (no? "rgb(1%,300 " 79 -8 10)
+       (no? "rgb(1%,300x" 79 -7 10)
+       (no? "rgb(1,300%x" 79 -8 9)
+       (no? "hsl(1,300" 79 -11 9)
+       (no? "hsl(1,300 " 79 -8 9)
+       (no? "hsl(1,300%" 79 -10 6)
+       (no? "hsl(1,300%x" 79 -7 10)
+       (no? "hsl(1,2%,300%" 79 -10 9)
+       (no? "hsl(1,2%,300%x" 79 -7 13)
+       (no? "hsl(1000000radx" 79 -7 14)
+       (no? "rgb(1,2,3,2%x" 79 -7 12)
+       (no? "rgb(1,2,3,2" 79 -10 10)
+       (no? "hsl(0,0%,300x" 79 -7 12)
+       (no? "rgb(51" 79 -11 6)
+       (no? "rgb(255.0" 79 -11 9)))
+
+;; Golden rows with `FLAG-STRICT-CSS3-COMMAS`.
+(def- gold-strict-commas () -> bool
+  (and (yes? "rgb(1,2,3)" 47 16909311 5 0)
+       (yes? "rgb(1,2,3,.5)" 47 16909184 5 1)
+       (yes? "hsl(1,2%,3%)" 47 134744063 6 0)
+       (yes? "hsla(1,2%,3%,4%)" 47 134743818 6 1)
+       (yes? "#123" 47 287454207 1 0)
+       (no? "rgb(1 2 3)" 47 -9 6)
+       (no? "rgb(1 2 3 / 1)" 47 -9 6)
+       (yes? "rgb(1 ,2 ,3)" 47 16909311 5 0)
+       (no? "rgb(1 2,3)" 47 -9 6)
+       (no? "hsl(1 2% 3%)" 47 -9 6)
+       (no? "hsl(1deg 2% 3%)" 47 -9 9)
+       (no? "rgb(1 x" 47 -9 6)
+       (no? "rgb(300 0 0)" 47 -9 8)))
+
+;; Golden rows with `FLAG-ALLOW-WS-TRIM`, then the same spans without it.
+(def- gold-trim () -> bool
+  (and (yes? " #123" 31 287454207 1 0)
+       (yes? " #123 " 31 287454207 1 0)
+       (yes? "|_#1234^~" 31 287454020 2 1)
+       (yes? "  rgb(1,2,3)  " 31 16909311 5 0)
+       (yes? " hsl(0 0% 0%) " 31 255 6 0)
+       (yes? "_transparent_" 31 0 7 1)
+       (no? " #12 " 31 -6 4)
+       (no? " #12g " 31 -5 4)
+       (no? " # " 31 -6 2)
+       (no? " x " 31 -3 1)
+       (no? " rgb(1,2 " 31 -11 9)
+       (no? " rgb(1 2 3) x " 31 -12 12)
+       (no? " transparent x" 31 -12 13)
+       (no? "_rgb (1,2,3)" 31 -3 1)
+       (no? "  #123456789 " 31 -6 11)
+       (no? " rgb(1,2,3" 31 -11 10)
+       (no? " #123 $" 31 -12 6)
+       (no? "   " 31 -3 3)
+       (no? "?#123" 31 -3 0)
+       (no? "#123?" 31 -5 4)
+       (bad? " #123" -3 0)
+       (bad? " #123 " -3 0)
+       (bad? "|_#1234^~" -3 0)
+       (bad? "  rgb(1,2,3)  " -3 0)
+       (bad? " hsl(0 0% 0%) " -3 0)
+       (bad? "_transparent_" -3 0)
+       (bad? " #12 " -3 0)
+       (bad? " #12g " -3 0)
+       (bad? " # " -3 0)
+       (bad? " x " -3 0)
+       (bad? " rgb(1,2 " -3 0)
+       (bad? " rgb(1 2 3) x " -3 0)
+       (bad? " transparent x" -3 0)
+       (bad? "_rgb (1,2,3)" -3 0)
+       (bad? "  #123456789 " -3 0)
+       (bad? " rgb(1,2,3" -3 0)
+       (bad? " #123 $" -3 0)
+       (bad? "   " -3 0)
+       (bad? "?#123" -3 0)
+       (bad? "#123?" -5 4)))
+
+;; ============================================================================
+;; Arguments, meta reuse and long inputs
+;; ============================================================================
+
+;; Bad arguments: code -1 at offset -1, slots 10 and 11 untouched.
+(def- bad-args? ((start i64) (end i64) (max-len i64) (flags i64)) -> bool
+  (expect (framed "#123" 3 3 48) start end max-len flags 0 0 0 -1 -1))
+
+;; Every caller mistake, alone, around a call that works. The buffer holds 10 bytes.
+(def- test-bad-args () -> bool
+  (and (expect (framed "#123" 3 3 48) 3 7 4 1 287454207 1 0 0 -1)
+       (bad-args? -1 7 100 15) (bad-args? -1 -1 100 15) (bad-args? 3 11 100 15) (bad-args? 11 11 100 15)
+       (bad-args? 7 3 100 15) (bad-args? 4 3 100 15) (bad-args? 3 -1 100 15) (bad-args? 0 -1 100 15)
+       (bad-args? 3 7 -1 15) (bad-args? 3 3 -1 15)
+       (bad-args? 3 7 100 0) (bad-args? 3 7 100 16) (bad-args? 3 7 100 32) (bad-args? 3 7 100 64)
+       (bad-args? 3 7 100 112) (bad-args? 3 7 100 128) (bad-args? 3 7 100 129) (bad-args? 3 7 100 143)
+       (bad-args? 3 7 100 -1) (bad-args? 3 7 100 -15)
+       (bad-args? 1152921504606846975 7 100 15) (bad-args? -1152921504606846976 7 100 15)
+       (bad-args? 3 1152921504606846975 100 15) (bad-args? 3 -1152921504606846976 100 15)
+       (bad-args? -1152921504606846976 1152921504606846975 1152921504606846975 15)
+       (bad-args? 3 7 -1152921504606846976 15) (bad-args? 3 7 100 1152921504606846975)
+       (bad-args? 3 7 100 -1152921504606846976)
+       (expect (framed "#123" 3 3 48) 3 7 1152921504606846975 1 287454207 1 0 0 -1)
+       (expect (framed "#123" 3 3 48) 10 10 0 15 0 0 0 -3 10)))
+
+;; Published flag values, and `color-flags-valid?` against a plain restatement for -20..300.
+(def- flags-agree? ((f i64)) -> bool
+  (or (> f 300)
+      (and (equal (cc/color-flags-valid? f)
+                  (and (> f 0) (< f 128) (not (= (* 16 (/ f 16)) f))))
+           (flags-agree? (+ f 1)))))
+
+;; Flag constants keep their documented bits.
+(def- test-flags () -> bool
+  (and (= (cc/FLAG-ALLOW-HEX) 1) (= (cc/FLAG-ALLOW-RGB) 2) (= (cc/FLAG-ALLOW-HSL) 4)
+       (= (cc/FLAG-ALLOW-TRANSPARENT) 8) (= (cc/FLAG-ALLOW-WS-TRIM) 16)
+       (= (cc/FLAG-STRICT-CSS3-COMMAS) 32) (= (cc/FLAG-STRICT-RANGE) 64)
+       (flags-agree? -20) (flag-matrix 1)))
+
+;; True iff `txt` is valid under `f` exactly when `want` holds.
+(def- valid-iff? ((txt str) (f i64) (want bool)) -> bool
+  (equal (cc/color-valid? (bytes-of txt) 0 (len txt) 99 f) want))
+
+;; Every flag set from `f` to 127 against the documented meaning of each bit.
+(def- flag-matrix ((f i64)) -> bool
+  (or (> f 127)
+      (let* ((bit (lambda ((b i64)) (= (mod (/ f b) 2) 1)))
+             (hex (bit 1)) (rgb (bit 2)) (hsl (bit 4)) (word (bit 8))
+             (trim (bit 16)) (commas (bit 32)) (strict (bit 64)))
+        (and (valid-iff? "#123" f hex) (valid-iff? " #123" f (and hex trim)) (valid-iff? "#1234 " f (and hex trim))
+             (valid-iff? "rgb(1,2,3)" f rgb) (valid-iff? "rgb(1 2 3)" f (and rgb (not commas)))
+             (valid-iff? "rgb(1,2,300)" f (and rgb (not strict))) (valid-iff? "rgb(1,2,3)_" f (and rgb trim))
+             (valid-iff? "hsl(1,2%,3%)" f hsl) (valid-iff? "hsl(1 2% 3%/1)" f (and hsl (not commas)))
+             (valid-iff? "hsl(1,2%,3%,2)" f (and hsl (not strict))) (valid-iff? "|hsl(1,2%,3%)" f (and hsl trim))
+             (valid-iff? "transparent" f word) (valid-iff? "^transparent~" f (and word trim))
+             (flag-matrix (+ f 1))))))
+
+;; Meta buffers of 0..9 slots come back unchanged and read as -1, for good and bad input alike.
+(def- short-metas? ((n i64)) -> bool
+  (or (> n 9)
+      (let (((a !i64-vec) (cc/color-validate-into (bytes-of "#123") 0 4 4 15 (i64-vec-make n 0)))
+            ((b !i64-vec) (cc/color-validate-into (bytes-of "#12") 0 3 4 15 (i64-vec-make n 0))))
+        (and (= (i64-vec-len a) n) (= (cc/color-meta-rc a) -1) (all-slots? a 0 0)
+             (= (i64-vec-len b) n) (= (cc/color-meta-rc b) -1) (all-slots? b 0 0)
+             (short-metas? (+ n 1))))))
+
+;; True iff every slot of `v` from `i` holds `x`.
+(def- all-slots? ((v &i64-vec) (i i64) (x i64)) -> bool
+  (or (>= i (i64-vec-len v)) (and (= (i64-vec-ref v i) x) (all-slots? v (+ i 1) x))))
+
+;; Code read back from a 10-slot buffer whose slot 8 holds `v` and whose other slots hold 0.
+(def- rc-of ((v i64)) -> i64
+  (cc/color-meta-rc (i64-vec-set (i64-vec-make 10 0) 8 v)))
+
+;; One 10-slot buffer goes through success, failure, bad arguments and success again.
+(def- test-meta () -> bool
+  (let* ((good (framed "hsla(120,100%,50%,.5)" 2 1 53))
+         (cut (framed "rgb(1,2,3" 2 1 41))
+         ((m0 !i64-vec) (cc/color-meta-new))
+         (fresh (and (= (i64-vec-len m0) 10) (= (cc/color-meta-rc m0) -1) (all-slots? m0 0 -1)))
+         ((m1 !i64-vec) (cc/color-validate-into good 2 23 21 15 m0))
+         (c1 (slots-eq? m1 0 (list 0 255 0 128 16711808 6 1 15 0 -1)))
+         ((m2 !i64-vec) (cc/color-validate-into cut 2 11 9 15 m1))
+         (c2 (slots-eq? m2 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -11 11)))
+         ((m3 !i64-vec) (cc/color-validate-into good 2 23 21 127 m2))
+         (c3 (slots-eq? m3 0 (list 0 255 0 128 16711808 6 1 127 0 -1)))
+         ((m4 !i64-vec) (cc/color-validate-into good 2 23 21 0 m3))
+         (c4 (slots-eq? m4 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)))
+         ((m5 !i64-vec) (cc/color-validate-into good 2 23 21 4 m4))
+         (c5 (slots-eq? m5 0 (list 0 255 0 128 16711808 6 1 4 0 -1))))
+    (and fresh c1 c2 c3 c4 c5 (short-metas? 0)
+         (= (rc-of 0) 0) (= (rc-of -1) -1) (= (rc-of -12) -12) (= (rc-of -13) -1) (= (rc-of -14) -1) (= (rc-of 1) -1)
+         (= (rc-of 777) -1))))
+
+;; `n` copies of byte `b` between `a` and `z`.
+(def- stretched ((a str) (n i64) (b i64) (z str)) -> u8-vec
+  (put-text (put-text (u8-vec-make (+ (len a) (+ n (len z))) b) 0 a 0) (+ (len a) n) z 0))
+
+;; Long digit and whitespace runs: linear loops, constant stack, exact values and offsets.
+(def- long-ok? ((a str) (b i64) (z str) (flags i64) (want i64)) -> bool
+  (let* ((n 60000) (buf (stretched a n b z)) (end (+ n (+ (len a) (len z)))))
+    (= (cc/color-validate buf 0 end end flags) want)))
+
+;; Long runs in each scanner.
+(def- test-long () -> bool
+  (and (long-ok? "rgb(" 32 "1,2,3)" 2 16909311) (long-ok? "rgb(1" 32 ",2,3)" 2 16909311)
+       (long-ok? "rgb(1,2,3" 10 ")" 2 16909311) (long-ok? "" 9 "#010203" 17 16909311)
+       (long-ok? "#010203" 13 "" 17 16909311) (long-ok? "rgb(" 48 "1 2 3)" 2 16909311)
+       (long-ok? "rgb(1 2 3." 49 ")" 2 16909311) (long-ok? "rgb(0 0 1" 48 ")" 2 65535)
+       (long-ok? "hsl(1" 48 ",0%,100%)" 4 -10) (long-ok? "#" 97 "" 1 -6) (long-ok? "" 32 "" 31 -3)
+       (long-ok? "rgb(300" 32 "" 66 -10) (long-ok? "rgb(300%" 9 "" 66 -10) (long-ok? "rgb(300" 32 "x" 66 -10)
+       (long-ok? "rgb(1 2 3/2" 32 ")" 66 -10) (long-ok? "hsl(1,300%" 10 "," 68 -10)
+       (long-ok? "hsl(1000000" 32 "" 4 -10)
+       (expect (stretched "rgb(300" 60000 32 "") 0 60007 60007 66 0 0 0 -10 4)
+       (expect (stretched "#" 60000 97 "") 0 60001 60001 1 0 0 0 -6 9)
+       (expect (stretched "" 60000 32 "") 0 60000 60000 31 0 0 0 -3 60000)
+       (expect (stretched "rgb(" 60000 49 "") 0 60004 60004 2 0 0 0 -11 60004)))
+
+;; ============================================================================
+;; Second parser: list splitting and BigInt arithmetic
+;; ============================================================================
+
+;; A list of byte values.
+(type Bytes (list i64))
+
+;; Bytes `buf[i, end)` as a list, in lower case.
+(def- to-list ((buf &u8-vec) (i i64) (end i64) (acc Bytes)) -> Bytes
+  (if (>= i end) acc
+    (let ((b (u8-vec-ref buf (- end 1))))
+      (to-list buf i (- end 1) (cons (if (and (> b 64) (< b 91)) (+ b 32) b) acc)))))
+
+;; Bytes of a plain string.
+(def- lit ((txt str)) -> Bytes
+  (to-list (bytes-of txt) 0 (len txt) nil))
+
+;; Rest of `xs` after the prefix `p`, wrapped in a one-element list, or nil.
+(def- after ((p Bytes) (xs Bytes)) -> (list Bytes)
+  (cond ((null p) (list xs)) ((or (null xs) (not (= (car p) (car xs)))) nil) (t (after (cdr p) (cdr xs)))))
+
+;; `xs` cut at every byte `sep`; always at least one piece.
+(def- cut-at ((xs Bytes) (sep i64) (cur Bytes) (acc (list Bytes))) -> (list Bytes)
+  (cond ((null xs) (reverse (cons (reverse cur) acc)))
+        ((= (car xs) sep) (cut-at (cdr xs) sep nil (cons (reverse cur) acc)))
+        (t (cut-at (cdr xs) sep (cons (car xs) cur) acc))))
+
+;; `xs` with every CSS whitespace byte turned into a space.
+(def- spaces ((xs Bytes)) -> Bytes
+  (if (null xs) nil
+    (cons (if (member (car xs) (list 9 10 12 13)) 32 (car xs)) (spaces (cdr xs)))))
+
+;; Pieces of `xs` that are not empty.
+(def- non-empty ((xs (list Bytes))) -> (list Bytes)
+  (cond ((null xs) nil) ((null (car xs)) (non-empty (cdr xs))) (t (cons (car xs) (non-empty (cdr xs))))))
+
+;; Words of `xs`.
+(def- words ((xs Bytes)) -> (list Bytes)
+  (non-empty (cut-at (spaces xs) 32 nil nil)))
+
+;; Decimal value of `xs`, or -1 when a byte is not a digit.
+(def- digits ((xs Bytes) (acc int)) -> int
+  (cond ((null xs) acc) ((or (< (car xs) 48) (> (car xs) 57)) -1)
+        (t (digits (cdr xs) (+ (* acc 10) (- (car xs) 48))))))
+
+;; First `n` items of `xs`, padded with zeros digits.
+(def- pad6 ((xs Bytes) (n i64)) -> Bytes
+  (cond ((<= n 0) nil) ((null xs) (cons 48 (pad6 nil (- n 1)))) (t (cons (car xs) (pad6 (cdr xs) (- n 1))))))
+
+;; Unsigned number text in millionths, or -1.
+(def- plain ((xs Bytes)) -> int
+  (let* ((ps (cut-at xs 46 nil nil)) (n (length ps)))
+    (cond ((null xs) -1)
+          ((= n 1) (let ((v (digits (car ps) 0))) (if (< v 0) -1 (* v 1000000))))
+          ((or (> n 2) (null (nth 1 ps))) -1)
+          (t (let ((i (digits (car ps) 0)) (f (digits (nth 1 ps) 0)))
+               (if (or (< i 0) (< f 0)) -1 (+ (* i 1000000) (digits (pad6 (nth 1 ps) 6) 0))))))))
+
+;; `xs` without the suffix `suf`, wrapped, or nil.
+(def- before ((suf str) (xs Bytes)) -> (list Bytes)
+  (let ((r (after (reverse (lit suf)) (reverse xs)))) (if (null r) nil (list (reverse (car r))))))
+
+;; `(sign millionths unit)` for a number with a suffix, or nil. Units: 0 none, 1 %, 2 deg, 3 grad, 4 rad, 5 turn.
+(def- number ((xs Bytes)) -> (list int)
+  (let* ((neg (and (not (null xs)) (= (car xs) 45)))
+         (body (if (and (not (null xs)) (or neg (= (car xs) 43))) (cdr xs) xs))
+         (u (cond ((before "%" body) 1) ((before "deg" body) 2) ((before "grad" body) 3)
+                  ((before "rad" body) 4) ((before "turn" body) 5) (t 0)))
+         (cutt (before (nth u (list "" "%" "deg" "grad" "rad" "turn")) body))
+         (m (plain (car cutt))))
+    (if (< m 0) nil (list (if neg -1 1) m u))))
+
+;; `x` limited to `[0, hi]`.
+(def- lim ((x int) (hi int)) -> int
+  (cond ((< x 0) 0) ((> x hi) hi) (t x)))
+
+;; `255 * num / den` rounded half up.
+(def- byte-of ((num int) (den int)) -> int
+  (/ (+ (* 510 num) den) (* 2 den)))
+
+;; Byte of an `rgb` channel or alpha whose plain-number maximum is `top`, or -1 for a unit.
+(def- channel ((c (list int)) (top int)) -> int
+  (let ((v (* (nth 0 c) (nth 1 c))) (hi (* 1000000 (if (= (nth 2 c) 1) 100 top))))
+    (if (> (nth 2 c) 1) -1 (byte-of (lim v hi) hi))))
+
+;; Hue in 1e-7 degree, or -1 for a percentage or a size of a million or more.
+(def- hue ((c (list int))) -> int
+  (let* ((m (nth 1 c)) (u (nth 2 c))
+         (h (cond ((= u 3) (* 9 m)) ((= u 5) (* 3600 m))
+                  ((= u 4) (/ (* m 572957795130823208767) 1000000000000000000)) (t (* 10 m)))))
+    (if (or (= u 1) (>= m 1000000000000)) -1 (mod (* (nth 0 c) h) 3600000000))))
+
+;; CSS Color 3 hue-sector byte. `m1`, `m2` are over 1e16 and `h` is 1e-7 degree.
+(def- sector ((m1 int) (m2 int) (h0 int)) -> int
+  (let ((h (mod h0 3600000000)) (d 600000000))
+    (byte-of
+      (cond ((< h d) (+ (* m1 d) (* (- m2 m1) h)))
+            ((< h 1800000000) (* m2 d))
+            ((< h 2400000000) (+ (* m1 d) (* (- m2 m1) (- 2400000000 h))))
+            (t (* m1 d)))
+      (* 10000000000000000 d))))
+
+;; `rgba32` from four bytes, or -1 when one is negative.
+(def- join4 ((r int) (g int) (b int) (a int)) -> int
+  (if (or (< r 0) (< g 0) (< b 0) (< a 0)) -1 (+ a (* 256 (+ b (* 256 (+ g (* 256 r))))))))
+
+;; `rgba32` of three `hsl` components and an alpha byte, or -1.
+(def- ref-hsl ((c (list (list int))) (a int)) -> int
+  (let* ((h (hue (nth 0 c))) (one 100000000)
+         (sa (lim (* (nth 0 (nth 1 c)) (nth 1 (nth 1 c))) one))
+         (l (lim (* (nth 0 (nth 2 c)) (nth 1 (nth 2 c))) one))
+         (m2 (if (<= (* 2 l) one) (* l (+ sa one)) (- (* one (+ l sa)) (* l sa))))
+         (m1 (- (* 2 (* l one)) m2)))
+    (if (or (< h 0) (not (= (nth 2 (nth 1 c)) 1)) (not (= (nth 2 (nth 2 c)) 1))) -1
+      (join4 (sector m1 m2 (+ h 1200000000)) (sector m1 m2 h) (sector m1 m2 (- h 1200000000)) a))))
+
+;; `number` over a list; nil when any item is not a number.
+(def- numbers ((xs (list Bytes)) (acc (list (list int)))) -> (list (list int))
+  (if (null xs) (reverse acc)
+    (let ((n (number (car xs)))) (if (null n) nil (numbers (cdr xs) (cons n acc))))))
+
+;; Trimmed pieces of a comma list, or a list holding an empty piece when one is not a single word.
+(def- singles ((xs (list Bytes))) -> (list Bytes)
+  (if (null xs) nil
+    (let ((w (words (car xs)))) (cons (if (= (length w) 1) (car w) nil) (singles (cdr xs))))))
+
+;; Components of the text between the parentheses, or nil when it is not well formed.
+(def- comps ((in Bytes)) -> (list (list int))
+  (let ((slash (cut-at in 47 nil nil)))
+    (cond ((member 44 in) (numbers (singles (cut-at in 44 nil nil)) nil))
+          ((not (= (length (words (car slash))) 3)) nil)
+          ((= (length slash) 1) (numbers (words in) nil))
+          ((= (length slash) 2) (numbers (append (words (car slash)) (singles (cdr slash))) nil))
+          (t nil))))
+
+;; `rgba32` of a function body that must end in `)`, or -1.
+(def- ref-func ((hsl bool) (body Bytes)) -> int
+  (let* ((in (before ")" body)) (c (if (null in) nil (comps (car in)))) (n (length c)))
+    (if (or (< n 3) (> n 4)) -1
+      (let ((a (if (= n 4) (channel (nth 3 c) 1) 255))
+            (k0 (nth 2 (nth 0 c))) (k1 (nth 2 (nth 1 c))) (k2 (nth 2 (nth 2 c))))
+        (cond (hsl (if (< a 0) -1 (ref-hsl c a)))
+              ((and (member 44 (car in)) (not (and (= k0 k1) (= k0 k2)))) -1)
+              (t (join4 (channel (nth 0 c) 255) (channel (nth 1 c) 255) (channel (nth 2 c) 255) a)))))))
+
+;; Hex digits to a number with `each` copies per digit, or -1.
+(def- ref-hex ((xs Bytes) (each i64) (acc int)) -> int
+  (if (null xs) acc
+    (let* ((v (- 16 (length (member (car xs) (lit "0123456789abcdef"))))))
+      (cond ((> v 15) -1)
+            ((= each 2) (ref-hex (cdr xs) each (+ (* acc 256) (* 17 v))))
+            (t (ref-hex (cdr xs) each (+ (* acc 16) v)))))))
+
+;; `rgba32` of a lower-case color, or -1 when it is not valid.
+(def- ref-color ((xs Bytes)) -> int
+  (let ((hex (after (lit "#") xs)) (n (- (length xs) 1))
+        (rgb (append (after (lit "rgb(") xs) (after (lit "rgba(") xs)))
+        (hsl (append (after (lit "hsl(") xs) (after (lit "hsla(") xs))))
+    (cond
+      ((not (null hex))
+       (let ((v (ref-hex (car hex) (if (< n 5) 2 1) 0)))
+         (cond ((or (< v 0) (not (member n (list 3 4 6 8)))) -1)
+               ((or (= n 3) (= n 6)) (+ (* v 256) 255))
+               (t v))))
+      ((not (null rgb)) (ref-func nil (car rgb)))
+      ((not (null hsl)) (ref-func t (car hsl)))
+      (t (if (equal xs (lit "transparent")) 0 -1)))))
+
+;; ============================================================================
+;; Differential fuzz
+;; ============================================================================
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Value in `[0, n)` from the high bits of a state.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 4096) n))
+
+;; Seeds that together reach every accepted shape.
+(def- seeds () -> (list str)
+  (list "#1aF" "#1aF8" "#12abEF" "#12abEF80" "rgb(255, 0, 128)" "rgba(12.5,3,4,.5)" "rgb(10%,20.5%,30%)"
+        "rgb(255 0 128 / 50%)" "rgb(1 20% 3/.25)" "hsl(120, 75%, 25%)" "hsla(210.5 40% 60% / 0.3)"
+        "hsl(0.25turn 80% 40%)" "hsl(-100grad 33.3% 66.6%)" "hsl(2.5rad,90%,55%,5%)" "HSL(300DEG 10% 90%)"
+        "transparent" "rgb(1 2 3)" "hsl(59.9 100% 50% / 1)"))
+
+;; Buffer with 3 neighbor bytes on each side of a mutated seed: `k` random byte writes.
+(def- mutate ((b !u8-vec) (n i64) (k i64) (x i64)) -> !u8-vec
+  (if (<= k 0) b
+    (let* ((x1 (next x)) (x2 (next x1)) (al "0123456789.,/%() +-#abdefghlnrstu5"))
+      (mutate (u8-vec-set b (+ 3 (pick x1 n)) (byte al (pick x2 (len al)))) n (- k 1) x2))))
+
+;; Compare both parsers on `rem` random colors, each also cut one byte short.
+(def- fuzz ((x i64) (rem i64) (good i64)) -> i64
+  (if (<= rem 0) good
+    (let* ((x1 (next x)) (x2 (next x1)) (x3 (next x2)) (x4 (next x3))
+           (txt (nth (pick x1 18) (seeds)))
+           (n (len txt))
+           (buf (mutate (framed txt 3 3 (byte "#,/)% 5f" (pick x2 8))) n (pick x3 4) x4))
+           (want (ref-color (to-list buf 3 (+ 3 n) nil)))
+           (want2 (ref-color (to-list buf 3 (+ 2 n) nil)))
+           (got (cc/color-validate buf 3 (+ 3 n) 100 15))
+           (got2 (cc/color-validate buf 3 (+ 2 n) 100 15)))
+      (if (and (= want (if (< got 0) -1 got)) (= want2 (if (< got2 0) -1 got2)))
+        (fuzz (next x4) (- rem 1) (if (>= got 0) (+ good 1) good))
+        (error (cat "css_color_checked_test: fuzz " txt " got " (str got) " want " (str want)
+                    " cut got " (str got2) " want " (str want2)))))))
+
+;; Exact HSL on a grid of hues, saturations and lightnesses against the second parser.
+(def- hsl-grid ((h i64) (sa i64) (l i64)) -> bool
+  (cond
+    ((> h 360) t)
+    ((> sa 100) (hsl-grid (+ h 23) 0 l))
+    ((> l 100) (hsl-grid h (+ sa 20) 0))
+    (t (let* ((txt (cat "hsl(" (str h) ".5 " (str sa) "% " (str l) "%)")) (n (len txt)) (b (bytes-of txt)))
+         (and (= (cc/color-validate b 0 n n 4) (ref-color (to-list b 0 n nil))) (hsl-grid h sa (+ l 5)))))))
+
+;; Both parsers agree, and the fuzz run keeps a healthy share of valid colors.
+(def- test-differential () -> bool
+  (and (> (fuzz 20260101 3000 0) 600) (hsl-grid 0 0 0)))
+
+;; ============================================================================
+;; Emitters
+;; ============================================================================
+
+;; Two-decimal alpha that reads back as `a`, in thousandths, or -1.
+(def- alpha2 ((a i64) (k i64)) -> i64
+  (cond ((> k 99) -1) ((= (byte-of k 100) a) (* 10 k)) (t (alpha2 a (+ k 1)))))
+
+;; Three-decimal alpha closest to `a / 255`, in thousandths.
+(def- alpha3 ((a i64) (k i64)) -> i64
+  (if (<= (- (* 1000 a) (* 255 k)) 127) k (alpha3 a (+ k 1))))
+
+;; `txt` without trailing zeros.
+(def- no-zeros ((txt str)) -> str
+  (if (= (byte txt (- (len txt) 1)) 48) (no-zeros (sub txt 0 (- (len txt) 1))) txt))
+
+;; CSSOM alpha text for `a` below 255.
+(def- alpha-text ((a i64)) -> str
+  (let* ((two (alpha2 a 0)) (m (if (< two 0) (alpha3 a 0) two)))
+    (if (= m 0) "0" (cat "0." (no-zeros (sub (str (+ 1000 m)) 1 4))))))
+
+;; Expected functional text.
+(def- rgb-text ((r i64) (g i64) (b i64) (a i64)) -> str
+  (let ((body (cat (str r) ", " (str g) ", " (str b))))
+    (if (= a 255) (cat "rgb(" body ")") (cat "rgba(" body ", " (alpha-text a) ")"))))
+
+;; Expected hex text.
+(def- hex-text ((r i64) (g i64) (b i64) (a i64)) -> str
+  (let ((h (lambda ((v i64)) (cat (sub "0123456789abcdef" (/ v 16) (+ (/ v 16) 1))
+                                  (sub "0123456789abcdef" (mod v 16) (+ (mod v 16) 1))))))
+    (cat "#" (h r) (h g) (h b) (if (= a 255) "" (h a)))))
+
+;; Run the hex (`hex` true) or functional emitter on a buffer of `n` bytes of 0xEE.
+(def- emit ((hex bool) (n i64) (wp i64) (r i64) (g i64) (b i64) (a i64)) -> u8-vec
+  (if hex (cc/color-emit-hex-into (u8-vec-make n 238) wp r g b a)
+    (cc/color-emit-rgb-into (u8-vec-make n 238) wp r g b a)))
+
+;; Wire size from the emitter pair selected by `hex`.
+(def- size ((hex bool) (r i64) (g i64) (b i64) (a i64)) -> i64
+  (if hex (cc/color-hex-wire-size r g b a) (cc/color-rgb-wire-size r g b a)))
+
+;; True iff `out` is 0xEE everywhere except for `txt` at `wp`.
+(def- holds? ((out &u8-vec) (wp i64) (txt str)) -> bool
+  (let ((want (put-text (u8-vec-make (u8-vec-len out) 238) wp txt 0)))
+    (same? out want 0)))
+
+;; True iff two buffers hold the same bytes.
+(def- same? ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (and (= (u8-vec-len a) (u8-vec-len b))
+       (or (>= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (same? a b (+ i 1))))))
+
+;; Emit `txt` at `wp`: exact room, spare room, one byte short; then read it back.
+(def- emit-at? ((hex bool) (wp i64) (r i64) (g i64) (b i64) (a i64) (txt str)) -> bool
+  (let* ((n (len txt)) (end (+ wp n)) (out (emit hex (+ end 3) wp r g b a)))
+    (and (= (size hex r g b a) n)
+         (holds? out wp txt)
+         (holds? (emit hex end wp r g b a) wp txt)
+         (all-bytes? (emit hex (- end 1) wp r g b a) 0 (- end 1) 238)
+         (= (cc/color-validate out wp end n 3) (+ (* 16777216 r) (+ (* 65536 g) (+ (* 256 b) a)))))))
+
+;; Both emitters for one color at `wp` 0, 1 and 6.
+(def- emit-ok? ((r i64) (g i64) (b i64) (a i64) (hex str) (rgb str)) -> bool
+  (and (emit-at? t 0 r g b a hex) (emit-at? t 1 r g b a hex) (emit-at? t 6 r g b a hex)
+       (emit-at? nil 0 r g b a rgb) (emit-at? nil 1 r g b a rgb) (emit-at? nil 6 r g b a rgb)))
+
+;; Every byte in every channel, against text built with `str`.
+(def- emit-sweep ((v i64)) -> bool
+  (or (> v 255)
+      (let ((r (mod (* v 7) 256)) (g (- 255 v)) (b (mod (+ v 91) 256)))
+        (and (emit-ok? r g b v (hex-text r g b v) (rgb-text r g b v))
+             (emit-ok? v v v 255 (hex-text v v v 255) (rgb-text v v v 255))
+             (emit-sweep (+ v 1))))))
+
+;; Fixed texts, including every alpha length.
+(def- test-emit () -> bool
+  (and (emit-ok? 0 0 0 255 "#000000" "rgb(0, 0, 0)")
+       (emit-ok? 255 255 255 255 "#ffffff" "rgb(255, 255, 255)")
+       (emit-ok? 0 0 0 0 "#00000000" "rgba(0, 0, 0, 0)")
+       (emit-ok? 1 20 255 128 "#0114ff80" "rgba(1, 20, 255, 0.5)")
+       (emit-ok? 9 10 99 127 "#090a637f" "rgba(9, 10, 99, 0.498)")
+       (emit-ok? 100 199 200 1 "#64c7c801" "rgba(100, 199, 200, 0.004)")
+       (emit-ok? 171 205 239 254 "#abcdeffe" "rgba(171, 205, 239, 0.996)")
+       (emit-ok? 160 175 186 64 "#a0afba40" "rgba(160, 175, 186, 0.25)")
+       (emit-ok? 1 2 3 26 "#0102031a" "rgba(1, 2, 3, 0.1)")
+       (emit-ok? 1 2 3 3 "#01020303" "rgba(1, 2, 3, 0.01)")
+       (emit-sweep 0)))
+
+;; A refused call leaves all 40 bytes alone in both emitters.
+(def- refused? ((wp i64) (r i64) (g i64) (b i64) (a i64)) -> bool
+  (and (all-bytes? (emit t 40 wp r g b a) 0 40 238) (all-bytes? (emit nil 40 wp r g b a) 0 40 238)))
+
+;; Bad value `v` in each channel, at `wp` 0 and 5, with alpha 255 and 7.
+(def- bad-channel? ((v i64)) -> bool
+  (and (refused? 0 v 2 3 255) (refused? 0 1 v 3 255) (refused? 0 1 2 v 255) (refused? 0 1 2 3 v)
+       (refused? 5 v 2 3 7) (refused? 5 1 v 3 7) (refused? 5 1 2 v 7) (refused? 5 1 2 3 v)
+       (= (size t v 2 3 7) -1) (= (size t 1 v 3 7) -1) (= (size t 1 2 v 7) -1) (= (size t 1 2 3 v) -1)
+       (= (size nil v 2 3 7) -1) (= (size nil 1 v 3 7) -1) (= (size nil 1 2 v 7) -1)
+       (= (size nil 1 2 3 v) -1)))
+
+;; Bad channels and write positions, including empty buffers.
+(def- test-emit-errors () -> bool
+  (and (bad-channel? -1) (bad-channel? 256) (bad-channel? 1152921504606846975)
+       (bad-channel? -1152921504606846976)
+       (refused? -1 1 2 3 255) (refused? -1 1 2 3 7) (refused? -7 1 2 3 255) (refused? 34 1 2 3 255)
+       (refused? 40 1 2 3 255) (refused? 41 1 2 3 7) (refused? 1152921504606846975 1 2 3 255)
+       (refused? -1152921504606846976 1 2 3 7) (refused? -1 256 2 3 255)
+       (= (u8-vec-len (emit t 0 0 1 2 3 255)) 0) (= (u8-vec-len (emit nil 0 0 1 2 3 4)) 0)))
+
+;; ============================================================================
+;; Messages and allocation probe
+;; ============================================================================
+
+;; True iff the messages for `code`, `code - 1` and so on are exactly `xs`.
+(def- texts? ((code i64) (xs (list str))) -> bool
+  (or (null xs) (and (equal (cc/color-err-msg code) (car xs)) (texts? (- code 1) (cdr xs)))))
+
+;; Exact messages for 0 and -1..-12, then the shared fallback on both sides of that range.
+(def- test-messages () -> bool
+  (and (texts? 0
+         (list "ok" "bad bounds, flags, max-len or short meta buffer" "color text longer than max-len"
+               "empty or unknown color" "color format not allowed by flags" "bad hex digit"
+               "hex color needs 3, 4, 6 or 8 digits" "bad number, suffix or unit"
+               "number and percentage types do not match" "wrong or missing separator or component"
+               "value out of range" "input ends before the closing parenthesis"
+               "unexpected bytes after the color" "unknown css_color_checked error"
+               "unknown css_color_checked error"))
+       (equal (cc/color-err-msg 1) "unknown css_color_checked error")))
+
+;; `rem` rounds that call every public function except `color-meta-new`, with inputs that change each
+;; round. `out` holds 64 bytes, so the hex write at `z` is one byte short of room and must change
+;; nothing, like the functional write with channel 256. Returns how many rounds gave the expected results.
+(def- probe ((a &u8-vec) (b &u8-vec) (bad &u8-vec) (m !i64-vec) (out !u8-vec) (rem i64) (acc i64)) -> i64
+  (if (<= rem 0) acc
+    (let* ((v (mod rem 256)) (e (mod rem 2))
+           (fl (+ (+ (+ (cc/FLAG-ALLOW-HEX) (cc/FLAG-ALLOW-RGB)) (+ (cc/FLAG-ALLOW-HSL) (cc/FLAG-ALLOW-TRANSPARENT)))
+                  (+ (cc/FLAG-ALLOW-WS-TRIM) (* e (+ (cc/FLAG-STRICT-CSS3-COMMAS) (cc/FLAG-STRICT-RANGE))))))
+           ((m1 !i64-vec) (cc/color-validate-into a e 24 64 fl m))
+           (r1 (cc/color-meta-rc m1))
+           ((m2 !i64-vec) (cc/color-validate-into bad e 13 64 fl m1))
+           (r2 (cc/color-meta-rc m2))
+           (r3 (cc/color-validate b e 23 64 fl))
+           (r4 (cc/color-validate bad e 13 (- 14 e) fl))
+           (n1 (cc/color-hex-wire-size v 1 2 v))
+           (n2 (cc/color-rgb-wire-size v 1 2 v))
+           ((o1 !u8-vec) (cc/color-emit-hex-into out e v 1 2 v))
+           (r5 (cc/color-validate o1 e (+ e n1) 9 fl))
+           ((o2 !u8-vec) (cc/color-emit-rgb-into o1 e v 1 2 v))
+           (r6 (cc/color-validate o2 e (+ e n2) 40 fl))
+           (z (- 65 n1))
+           ((o3 !u8-vec) (cc/color-emit-rgb-into (cc/color-emit-hex-into o2 z v 1 2 v) e 256 1 2 v))
+           (r7 (cc/color-validate o3 e (+ e n2) 40 fl))
+           (good (and (= r1 0) (= r2 -9) (= r3 16711808) (= r4 -9) (= r5 r6) (= r7 r6) (all-bytes? o3 z 64 0)
+                      (= r5 (+ (* v 16777216) (+ 66048 v)))
+                      (cc/color-flags-valid? fl) (cc/color-valid? a e 24 64 fl)
+                      (not (cc/color-valid? bad e 13 64 fl))
+                      (> (len (cc/color-err-msg (- r2 e))) 2))))
+      (probe a b bad m2 o3 (- rem 1) (if good (+ acc 1) acc)))))
+
+;; Run `n` probe rounds after a set-up that does not depend on `n`.
+(def- run-probe ((n i64)) -> str
+  (if (= (probe (bytes-of "  rgba(1%, 2%, 3%, 45%)  ") (bytes-of " hsla(120,100%,50%,.5) ")
+                (bytes-of " rgb(1, 2 3) ") (cc/color-meta-new) (u8-vec-make 64 0) n 0) n)
+    "CSS_COLOR_ALLOC_OK" (error "css_color_checked_test: probe results")))
+
+;; Set-up only.
+(def gc-probe-0 () -> str (run-probe 0))
+
+;; Same set-up, then 10,000 rounds; the runner requires the same ALLOC_BYTES.
+(def gc-probe-10000 () -> str (run-probe 10000))
+
+;; `rem` rounds over three buffers of `n` bytes whose bad value is followed by blanks. The changing
+;; `max-len` keeps every call live. Returns how many calls gave -10.
+(def- refuse-loop ((a &u8-vec) (b &u8-vec) (c &u8-vec) (n i64) (rem i64) (acc i64)) -> i64
+  (if (<= rem 0) acc
+    (let ((r1 (cc/color-validate a 0 n (+ n rem) 66)) (r2 (cc/color-validate b 0 n (+ n rem) 66))
+          (r3 (cc/color-validate c 0 n (+ n rem) 4)))
+      (refuse-loop a b c n (- rem 1) (if (and (= r1 -10) (= r2 -10) (= r3 -10)) (+ acc 3) acc)))))
+
+;; 60,000 refusals in 1 MiB buffers. Constant work per refusal takes milliseconds in all; reading the
+;; blanks would read about 59 GiB and run far past the runner's limit.
+(def refuse-probe () -> str
+  (let ((n 1048576))
+    (if (= (refuse-loop (stretched "rgb(300" (- n 7) 32 "") (stretched "rgb(1 2 3/200%" (- n 14) 32 "")
+                        (stretched "hsl(1000000deg" (- n 14) 32 "") n 20000 0) 60000)
+      "CSS_COLOR_REFUSE_OK" (error "css_color_checked_test: refusals"))))
+
+;; Every group must hold; the golden tables name their failing row.
+(def main () -> str
+  (cond
+    ((not (gold-hex)) (error "css_color_checked_test: gold-hex"))
+    ((not (gold-hex-errors)) (error "css_color_checked_test: gold-hex-errors"))
+    ((not (gold-rgb-comma)) (error "css_color_checked_test: gold-rgb-comma"))
+    ((not (gold-rgb-space)) (error "css_color_checked_test: gold-rgb-space"))
+    ((not (gold-rgb-clamp)) (error "css_color_checked_test: gold-rgb-clamp"))
+    ((not (gold-number-errors)) (error "css_color_checked_test: gold-number-errors"))
+    ((not (gold-type-errors)) (error "css_color_checked_test: gold-type-errors"))
+    ((not (gold-separator-errors)) (error "css_color_checked_test: gold-separator-errors"))
+    ((not (gold-end-errors)) (error "css_color_checked_test: gold-end-errors"))
+    ((not (gold-names)) (error "css_color_checked_test: gold-names"))
+    ((not (gold-name-errors)) (error "css_color_checked_test: gold-name-errors"))
+    ((not (gold-hsl)) (error "css_color_checked_test: gold-hsl"))
+    ((not (gold-hsl-near-ties)) (error "css_color_checked_test: gold-hsl-near-ties"))
+    ((not (gold-hsl-units)) (error "css_color_checked_test: gold-hsl-units"))
+    ((not (gold-hsl-clamp)) (error "css_color_checked_test: gold-hsl-clamp"))
+    ((not (gold-hsl-errors)) (error "css_color_checked_test: gold-hsl-errors"))
+    ((not (gold-strict-range)) (error "css_color_checked_test: gold-strict-range"))
+    ((not (gold-strict-commas)) (error "css_color_checked_test: gold-strict-commas"))
+    ((not (gold-trim)) (error "css_color_checked_test: gold-trim"))
+    ((not (test-bad-args)) (error "css_color_checked_test: bad arguments"))
+    ((not (test-flags)) (error "css_color_checked_test: flags"))
+    ((not (test-meta)) (error "css_color_checked_test: meta"))
+    ((not (test-long)) (error "css_color_checked_test: long inputs"))
+    ((not (test-differential)) (error "css_color_checked_test: differential"))
+    ((not (test-emit)) (error "css_color_checked_test: emitters"))
+    ((not (test-emit-errors)) (error "css_color_checked_test: emitter errors"))
+    ((not (test-messages)) (error "css_color_checked_test: messages"))
+    ((not (equal (run-probe 512) "CSS_COLOR_ALLOC_OK")) (error "css_color_checked_test: probe"))
+    (t "CSS_COLOR_CHECKED_OK ALL_TESTS_PASSED")))

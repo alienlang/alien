@@ -215,6 +215,12 @@
 ;;;            the boundary suite (tests/stdlib/checked/sexp_checked_test.aln) across -O1/-O2/GC64K,
 ;;;            -O2 --fail-on-opt-fallback, AArch64 under qemu-aarch64, Wasm32 compact, and the
 ;;;            --check-contracts run at -O1/-O2.
+;;;   css_color_checked css_color_checked CSS Color 4 hex/rgb()/hsl()/transparent validator, exact sRGBA8 parser and
+;;;            canonical hex and rgb()/rgba() emitters: zero-caps strict -O2 --fail-on-opt-fallback compile, the
+;;;            golden, differential and boundary suite (tests/stdlib/checked/css_color_checked_test.aln) across
+;;;            -O1/-O2/GC64K, --check-contracts at -O1/-O2, AArch64 under qemu-aarch64, Wasm32 compact, and an exact
+;;;            0 B allocation gate over 10,000 rounds of every public zero-alloc function under GC64K, and a 10 s
+;;;            limit on 60,000 out-of-range refusals that each precede 1 MiB of blanks.
 ;;;   git      git.git (--caps none --strict-types) and git.git_fs (--caps fs-ro,try --strict-types) compile checks, pure
 ;;;         synthetic pack/idx/delta/index/revwalk suite across all modes and AArch64 -O2 under qemu-aarch64, hostile
 ;;;         bomb/cycle/deep-chain and scale timing gates (tests/stdlib/net/git_scale_test.aln), and live system git
@@ -2486,20 +2492,20 @@
             (print (cat "[FAIL] " name " live zstd -dc oracle (frames=" (str n) ", export rc=" (str (at rr 0)) ")"))
             (cons (car tally) (fx+ (cdr tally) 1))))))))
 
-;; Compares ALLOC_BYTES for the warm workspace alone and after 2000 further blocks under GC64K.
-;; The setups are identical, so an exact match is the 0 B per block evidence rather than a bound.
-(def- run-zstd-fse-enc-alloc (bin tally) (!io !fs-ro !exec)
+;; Compares ALLOC_BYTES of the exports `gc-probe-0` (set-up only) and `gc-probe-<rounds>` under GC64K.
+;; The setups are identical, so an exact match is the 0 B per round evidence rather than a bound.
+(def- run-gc-probe-delta ((name str) (what str) (marker str) (rounds str) (bin str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((r0 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0") ""))
          (o0 (cat (at r0 1) (at r0 2)))
-         (r2 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-2000") ""))
-         (o2 (cat (at r2 1) (at r2 2)))
+         (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" (cat "gc-probe-" rounds)) ""))
+         (o1 (cat (at r1 1) (at r1 2)))
          (a0 (stat-figure o0 "ALLOC_BYTES="))
-         (a2 (stat-figure o2 "ALLOC_BYTES="))
-         (ok (and (fx= (at r0 0) 0) (fx= (at r2 0) 0)
-                  (s/contains o0 "ZSTD_FSE_ENC_ALLOC_OK") (s/contains o2 "ZSTD_FSE_ENC_ALLOC_OK")
-                  (fx> a0 0) (fx= a2 a0))))
+         (a1 (stat-figure o1 "ALLOC_BYTES="))
+         (ok (and (fx= (at r0 0) 0) (fx= (at r1 0) 0)
+                  (s/contains o0 marker) (s/contains o1 marker)
+                  (fx> a0 0) (fx= a1 a0))))
     (print (cat (if ok "[PASS] " "[FAIL] ")
-                "zstd_fse_enc 0 vs 2000 warm blocks GC64K zero-alloc: alloc0=" (str a0) ", alloc2000=" (str a2)))
+                name " 0 vs " rounds " " what " GC64K zero-alloc: alloc0=" (str a0) ", alloc" rounds "=" (str a1)))
     (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
 
 ;; Runs the FSE sequence encoder in every native mode and on AArch64, then reuses one -O2 binary
@@ -2515,7 +2521,8 @@
                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
                   nil nil))))
     (if (sh/file-p bin)
-      (run-zstd-fse-enc-alloc bin (run-zstd-oracle "zstd_fse_enc" 114 bin ran))
+      (run-gc-probe-delta "zstd_fse_enc" "warm blocks" "ZSTD_FSE_ENC_ALLOC_OK" "2000" bin
+        (run-zstd-oracle "zstd_fse_enc" 114 bin ran))
       ran)))
 
 ;; Runs the Zstandard compressor: the API suite in every mode and on AArch64, all levels on compact WASI at the default
@@ -4215,6 +4222,34 @@
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir "sexp_checked" "tests/stdlib/checked/sexp_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "sexp_checked" "tests/stdlib/checked/sexp_checked_test.aln")))
+
+;; Section css_color_checked: CSS Color 4 validator and emitters across -O1/-O2/GC64K, --check-contracts at -O1/-O2,
+;; -O2 --fail-on-opt-fallback, AArch64 QEMU, Wasm32 compact, then the exact zero-allocation probe and the time-bounded
+;; early-refusal probe on one -O2 binary.
+(def run-css-color-checked ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let* ((file "tests/stdlib/checked/css_color_checked_test.aln")
+         (marker "CSS_COLOR_CHECKED_OK ALL_TESTS_PASSED")
+         (bin (sh/path-join tmp-dir "css_color_checked_probe_o2"))
+         (ran (->> tally
+                (run-modes repo-dir alien "css_color_checked --strict-types --caps none" file
+                  (list "--strict-types" "--caps" "none") marker (all-modes))
+                (run-modes repo-dir alien "css_color_checked --strict-types --caps none --check-contracts" file
+                  (list "--strict-types" "--caps" "none" "--check-contracts") marker (opt-modes))
+                (run-marker-check repo-dir "css_color_checked -O2 --fail-on-opt-fallback"
+                  (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
+                        "--file" "lib/checked_mods/css_color_checked.aln")
+                  nil nil)
+                (run-pure-a64 repo-dir alien tmp-dir "css_color_checked" file)
+                (run-pure-wasm32-compact repo-dir alien tmp-dir "css_color_checked" file)
+                (run-marker-check repo-dir "css_color_checked alloc build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
+                  nil nil))))
+    (if (sh/file-p bin)
+      (->> ran
+        (run-gc-probe-delta "css_color_checked" "rounds" "CSS_COLOR_ALLOC_OK" "10000" bin)
+        (check-exec-result "css_color_checked 60000 refusals before 1 MiB of blanks within 10 s"
+          (sh/exec-timeout 10 nil (list bin "--call" "refuse-probe") "") "CSS_COLOR_REFUSE_OK" nil))
+      ran)))
 
 ;; Runs the remaining live system git differential oracle modes, threading the row's shared-binary cache.
 ;; [SKIP] (git missing) passes through uncounted.
@@ -6417,6 +6452,7 @@
       (rat run-sqlite-checked)))
     (only "sqlite_checked" run-sqlite-checked)
     (sec "sexp_checked" '((rat run-sexp-checked)))
+    (sec "css_color_checked" '((rat run-css-color-checked)))
     ;; Section git: strict zero-capability compile of git.git and !fs-ro !try compile of git.git_fs, pure unit/synthetic
     ;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, and live system git oracle.
     (sec "git" '((rat run-pdf-compiles ("git.git"))
@@ -7673,7 +7709,7 @@
     "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
-    "snappy_checked" "sqlite_checked" "sexp_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
+    "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; True iff every section argument in xs is a recognized section name (O(S + A)).
 (def all-valid-sections-p (xs) (!io !fs !exec !dyn !try)
@@ -7766,7 +7802,7 @@
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
-    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
+    "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
 ;; deduplicating in deterministic order.
@@ -8414,7 +8450,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn

@@ -1,0 +1,581 @@
+;;; Pure, zero-GC, linear-time CSS Color 4 text validator, exact sRGBA8 parser and canonical
+;;; emitters (`--caps none --strict-types --fail-on-opt-fallback`, zero imports, self-tail loops
+;;; only, Wasm32 `--wasm-no-tail-call` safe). All arithmetic is integer: no `f64` anywhere.
+;;;
+;;; Accepted text (ASCII case-insensitive, no comments, no `none`, `calc()` or named colors
+;;; other than `transparent`):
+;;; - `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`. A short digit `x` expands to `x * 17`.
+;;; - `rgb(` / `rgba(` and `hsl(` / `hsla(`. The `a` form is an alias: both names take three
+;;;   components plus an optional alpha. No space may sit between the name and `(`.
+;;;   - Comma form: `C , C , C [, A]`. The three `rgb` channels must be all numbers or all
+;;;     percentages.
+;;;   - Space form: `C C C [/ A]`. At least one whitespace byte must separate components (CSS
+;;;     itself also accepts `1+2`; this validator does not). `rgb` may mix numbers and percentages.
+;;;   - The byte after the first component picks the form. The two forms never mix.
+;;;   - Whitespace is space, tab, LF, CR or FF, allowed after `(`, before `)` and around separators.
+;;; - `transparent`, which is `0 0 0 0`.
+;;;
+;;; Numbers: `[+-]? ( digit+ [ '.' digit+ ] | '.' digit+ )`. So `.5`, `+1` and `-0.5` are valid;
+;;; `.`, `1.`, `1e5` and `+-1` are not. Exponents are refused although CSS allows them. A number may
+;;; have any count of digits, but its value is cut (toward zero) after six fraction digits.
+;;; - `rgb` channel: number, or percentage of 255. Alpha: number in `0..1`, or percentage.
+;;; - Hue: bare degrees or `deg`, `grad`, `rad`, `turn`, wrapped into `[0, 360)`. `deg`, `grad` and
+;;;   `turn` convert exactly; `rad` uses 180/pi to 18 fraction digits and is cut to 1e-7 degree.
+;;;   Its absolute value must be below 1000000 in the written unit, otherwise the code is -10.
+;;; - Saturation and lightness: percentages only.
+;;;
+;;; Out-of-range `rgb`, alpha, saturation and lightness values are clamped, as CSS Color 4 does.
+;;; With `FLAG-STRICT-RANGE` they are refused with -10. Every channel is the exact rational result
+;;; of the cut inputs rounded half up to `0..255`, so `50%` gives 128.
+;;;
+;;; Flags (`1..127`, at least one of the first four):
+;;; 1 `FLAG-ALLOW-HEX`, 2 `FLAG-ALLOW-RGB`, 4 `FLAG-ALLOW-HSL`, 8 `FLAG-ALLOW-TRANSPARENT`,
+;;; 16 `FLAG-ALLOW-WS-TRIM` (whitespace around the whole color), 32 `FLAG-STRICT-CSS3-COMMAS` (refuse
+;;; the space form; it changes nothing else), 64 `FLAG-STRICT-RANGE` (refuse instead of clamp).
+;;;
+;;; Error codes, with the absolute offset reported for each. The scan runs left to right and stops at
+;;; the first failure. Every number goes through the same three steps, and a failed step reads no
+;;; further:
+;;; 1. Text: digits, suffix, number or percentage, and the one byte after them, which must be
+;;;    whitespace, `,`, `/`, `)` or `end`. A failure is -7 or -8, or -11 when the input ends where a
+;;;    digit or a required `%` is missing.
+;;; 2. Range, -10. So with `FLAG-STRICT-RANGE` `rgb(300`, `rgb(300%`, `rgb(300 ` and `rgb(300,` are all
+;;;    -10 at the `3`, while `rgb(300x` and `rgb(300%x` are -7 at the `x`.
+;;; 3. The rest: whitespace, then a separator, `)` or `end`.
+;;; -1  bad bounds, flags, `max-len` or a meta buffer under 10 slots (offset -1)
+;;; -2  span longer than `max-len`, checked before any byte is read (`start + max-len`)
+;;; -3  empty or unknown color (first byte of the color, or `end` when there is none)
+;;; -4  known format that `flags` does not allow (first byte of the color)
+;;; -5  bad hex digit (that byte)
+;;; -6  hex digit count is not 3, 4, 6 or 8 (the ninth digit, else the byte after the last digit)
+;;; -7  bad number, suffix or unit (the byte that does not fit)
+;;; -8  percentage where a number is needed, or the reverse (the byte after the last digit)
+;;; -9  wrong or missing separator or component count (that byte)
+;;; -10 value out of range (first byte of the number)
+;;; -11 input ends before `)` (`end`)
+;;; -12 bytes after the color (first such byte; whitespace counts unless trimming is on)
+;;;
+;;; Meta: a reusable `!i64-vec` of at least 10 slots. [0] r, [1] g, [2] b, [3] a, [4] rgba32
+;;; `(r<<24)|(g<<16)|(b<<8)|a`, [5] kind (1 hex3, 2 hex4, 3 hex6, 4 hex8, 5 rgb, 6 hsl,
+;;; 7 transparent), [6] 1 when alpha was written (or `transparent`), else 0, [7] flags, [8] code
+;;; (0 ok), [9] error offset (-1 when ok). An error sets slots 0..7 to -1. Slots 10 and up are never
+;;; written. A buffer under 10 slots is returned unchanged.
+;;; `color-meta-rc` looks only at the length and at slot 8. It reads -1 for a buffer under 10 slots and
+;;; for a slot 8 outside `-12..0`. It cannot tell who wrote the buffer, so ten zeros read as 0 (ok);
+;;; start from `color-meta-new`, which reads as -1.
+;;;
+;;; Emitters return `out` unchanged on any error: a channel outside `0..255`, `wp < 0`, or too
+;;; little room. Check the wire size against the room first to tell the cases apart.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module css_color_checked
+  (export FLAG-ALLOW-HEX FLAG-ALLOW-RGB FLAG-ALLOW-HSL FLAG-ALLOW-TRANSPARENT FLAG-ALLOW-WS-TRIM
+          FLAG-STRICT-CSS3-COMMAS FLAG-STRICT-RANGE color-flags-valid?
+          color-meta-new color-meta-rc color-validate-into color-validate color-valid?
+          color-hex-wire-size color-emit-hex-into color-rgb-wire-size color-emit-rgb-into
+          color-err-msg)
+
+  ;; ============================================================================
+  ;; 1. Flags, bounds and packed results
+  ;; ============================================================================
+
+  ;; Accept the four hex forms.
+  (def FLAG-ALLOW-HEX () -> i64 1)
+  ;; Accept `rgb()` and `rgba()`.
+  (def FLAG-ALLOW-RGB () -> i64 2)
+  ;; Accept `hsl()` and `hsla()`.
+  (def FLAG-ALLOW-HSL () -> i64 4)
+  ;; Accept the `transparent` keyword.
+  (def FLAG-ALLOW-TRANSPARENT () -> i64 8)
+  ;; Accept whitespace before and after the color.
+  (def FLAG-ALLOW-WS-TRIM () -> i64 16)
+  ;; Refuse the space and slash form of the functions.
+  (def FLAG-STRICT-CSS3-COMMAS () -> i64 32)
+  ;; Refuse out-of-range values instead of clamping them.
+  (def FLAG-STRICT-RANGE () -> i64 64)
+
+  ;; True iff only known bits are set and at least one format is allowed.
+  (def color-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 1) (<= flags 127) (> (mod flags 16) 0)))
+
+  ;; True iff the power-of-two `bit` is set in the non-negative `flags`.
+  (def- flag? ((flags i64) (bit i64)) -> bool
+    (= (mod (/ flags bit) 2) 1))
+
+  ;; Byte at `i`, or 0 when `i` is outside `buf`.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Store byte `b` at `i`, or return `out` unchanged when either is out of range.
+  (def- put-u8 ((out !u8-vec) (i i64) (b i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out i b) out))
+
+  ;; Store `v` in meta slot `i`, or return `m` unchanged when `i` is out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Pack a failure as a negative number: code `-code` (1..12) at offset `off >= 0`.
+  (def- fail ((code i64) (off i64)) -> i64
+    (- 0 (+ (* off 16) code)))
+
+  ;; Pack a color as `kind * 2^33 + alpha-flag * 2^32 + rgba32`.
+  (def- pack ((kind i64) (ha i64) (rgba i64)) -> i64
+    (+ (* kind 8589934592) (+ (* ha 4294967296) rgba)))
+
+  ;; Pack four bytes as `(r<<24)|(g<<16)|(b<<8)|a`.
+  (def- rgba32 ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (+ (* (+ (* (+ (* r 256) g) 256) b) 256) a))
+
+  ;; ============================================================================
+  ;; 2. Byte classes and span scanners
+  ;; ============================================================================
+
+  ;; True iff `b` is CSS whitespace (space, tab, LF, FF, CR).
+  (def- ws? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 10) (= b 12) (= b 13)))
+
+  ;; ASCII lower case of `b`.
+  (def- lower ((b i64)) -> i64
+    (if (and (>= b 65) (<= b 90)) (+ b 32) b))
+
+  ;; Value of hex digit `b`, or -1.
+  (def- hex-val ((b i64)) -> i64
+    (let ((c (lower b)))
+      (cond ((and (>= c 48) (<= c 57)) (- c 48))
+            ((and (>= c 97) (<= c 102)) (- c 87))
+            (t -1))))
+
+  ;; First offset in `[i, end)` that is not whitespace, or `end`.
+  (def- skip-ws ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (<= i end))
+    (decreases (- end i))
+    (if (or (>= i end) (not (ws? (get-u8 buf i)))) i (skip-ws buf (+ i 1) end)))
+
+  ;; First offset in `[i, end)` that is not a decimal digit, or `end`.
+  (def- skip-digits ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (<= i end))
+    (decreases (- end i))
+    (if (>= i end) i
+      (let ((b (get-u8 buf i)))
+        (if (and (>= b 48) (<= b 57)) (skip-digits buf (+ i 1) end) i))))
+
+  ;; True iff the bytes at `i` lie before `end` and spell `a b c d` in lower case. A `d` of 0 means
+  ;; a three-byte word.
+  (def- word4? ((buf &u8-vec) (i i64) (end i64) (a i64) (b i64) (c i64) (d i64)) -> bool
+    (and (<= (+ i (if (= d 0) 3 4)) end)
+         (= (lower (get-u8 buf i)) a)
+         (= (lower (get-u8 buf (+ i 1))) b)
+         (= (lower (get-u8 buf (+ i 2))) c)
+         (or (= d 0) (= (lower (get-u8 buf (+ i 3))) d))))
+
+  ;; ============================================================================
+  ;; 3. Numbers
+  ;; ============================================================================
+
+  ;; True iff `b` is `+` or `-`.
+  (def- sign? ((b i64)) -> bool
+    (or (= b 43) (= b 45)))
+
+  ;; Failure for a missing digit at `i`: -11 at `end`, else -7.
+  (def- no-digit ((i i64) (end i64)) -> i64
+    (if (>= i end) (fail 11 end) (fail 7 i)))
+
+  ;; End offset of the number that starts at `p`, or a packed failure.
+  (def- number-end ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (< p end))
+    (let* ((s (if (sign? (get-u8 buf p)) (+ p 1) p))
+           (d (skip-digits buf s end)))
+      (cond
+        ((and (< d end) (= (get-u8 buf d) 46))
+         (let ((f (skip-digits buf (+ d 1) end)))
+           (if (= f (+ d 1)) (no-digit f end) f)))
+        ((= d s) (no-digit d end))
+        (t d))))
+
+  ;; Magnitude of the digits `[i, e)` in millionths. `scale` is 0 before the dot, then the weight of
+  ;; the next fraction digit, then -1 once six were read. The integer part saturates at 1000000.
+  (def- magnitude ((buf &u8-vec) (i i64) (e i64) (scale i64) (acc i64)) -> i64
+    (requires (<= i e))
+    (decreases (- e i))
+    (if (>= i e) (if (= scale 0) (* acc 1000000) acc)
+      (let ((b (get-u8 buf i)))
+        (cond
+          ((= b 46) (magnitude buf (+ i 1) e 100000 (* acc 1000000)))
+          ((= scale 0)
+           (let ((v (+ (* acc 10) (- b 48))))
+             (magnitude buf (+ i 1) e 0 (if (> v 1000000) 1000000 v))))
+          ((< scale 0) acc)
+          (t (magnitude buf (+ i 1) e (if (= scale 1) -1 (/ scale 10)) (+ acc (* scale (- b 48)))))))))
+
+  ;; Suffix kind at `e`: 0 none (also at `end`), 1 `%`, 2 `deg`, 3 `grad`, 4 `rad`, 5 `turn`.
+  (def- suffix-kind ((buf &u8-vec) (e i64) (end i64)) -> i64
+    (cond
+      ((>= e end) 0)
+      ((= (get-u8 buf e) 37) 1)
+      ((word4? buf e end 100 101 103 0) 2)
+      ((word4? buf e end 103 114 97 100) 3)
+      ((word4? buf e end 114 97 100 0) 4)
+      ((word4? buf e end 116 117 114 110) 5)
+      (t 0)))
+
+  ;; Byte length of a suffix kind.
+  (def- suffix-len ((k i64)) -> i64
+    (case k (0 0) (1 1) (2 3) (4 3) (else 4)))
+
+  ;; True iff `b` may directly follow a complete number and its suffix.
+  (def- delim? ((b i64)) -> bool
+    (or (ws? b) (= b 44) (= b 47) (= b 41)))
+
+  ;; ============================================================================
+  ;; 4. Component values
+  ;; ============================================================================
+
+  ;; `v` limited to `[0, hi]`.
+  (def- clamp ((v i64) (hi i64)) -> i64
+    (cond ((< v 0) 0) ((> v hi) hi) (t v)))
+
+  ;; Hue magnitude `m` (millionths of a unit) in 1e-7 degree. The three limbs of the `rad` case are
+  ;; the fraction of 1800/pi = 572.957795130823208767 (18 digits), so no product exceeds 2^60.
+  (def- hue-units ((m i64) (k i64)) -> i64
+    (case k
+      (3 (* m 9))
+      (4 (+ (* m 572)
+            (/ (+ (* m 957795) (/ (+ (* m 130823) (/ (* m 208767) 1000000)) 1000000)) 1000000)))
+      (5 (* m 3600))
+      (else (* m 10))))
+
+  ;; Hue magnitude `m` with sign, wrapped into `[0, 3600000000)` units of 1e-7 degree.
+  (def- wrap-hue ((m i64) (neg bool) (k i64)) -> i64
+    (let ((h (hue-units m k)))
+      (mod (if neg (- 0 h) h) 3600000000)))
+
+  ;; Byte for `v` out of `hi`, both in millionths, clamped and rounded half up.
+  (def- scale-255 ((v i64) (hi i64)) -> i64
+    (/ (+ (* (clamp v hi) 255) (/ hi 2)) hi))
+
+  ;; Largest in-range value of a component, in millionths (`idx` 3 is alpha).
+  (def- comp-max ((idx i64) (k i64)) -> i64
+    (cond ((= k 1) 100000000) ((= idx 3) 1000000) (t 255000000)))
+
+  ;; Resolved component of the number `[p, e)` with suffix `k`, or -1 when it is out of range.
+  ;; `rgb` channels and alpha give a byte, hue gives 1e-7 degrees, S and L give millionths.
+  (def- comp-value ((buf &u8-vec) (p i64) (e i64) (k i64) (hsl bool) (idx i64) (strict bool)) -> i64
+    (requires (< p e))
+    (let* ((b (get-u8 buf p))
+           (m (magnitude buf (if (sign? b) (+ p 1) p) e 0 0))
+           (neg (= b 45)))
+      (if (and hsl (= idx 0))
+        (if (>= m 1000000000000) -1 (wrap-hue m neg k))
+        (let ((v (if neg (- 0 m) m)) (hi (comp-max idx k)))
+          (cond
+            ((and strict (or (< v 0) (> v hi))) -1)
+            ((and hsl (< idx 3)) (clamp v hi))
+            (t (scale-255 v hi)))))))
+
+  ;; ============================================================================
+  ;; 5. Exact HSL to sRGB
+  ;; ============================================================================
+
+  ;; One sRGB byte of an HSL color. `k` is the hue rotated for the channel (1e-7 degree), `s` and `l`
+  ;; are millionths of a percent and `m = min(l, 100% - l)`. With `u = clamp(min(k-90, 270-k), -30, 30)`
+  ;; the CSS formula is `17 * (3000 l - s m u / 1e13) / 2e10`. The product `s m u` needs up to 81 bits,
+  ;; so it is divided in two steps that keep the whole remainder. All divisions floor.
+  (def- hsl-byte ((k i64) (s i64) (l i64) (m i64)) -> i64
+    (let* ((u0 (if (< k 1800000000) (- k 900000000) (- 2700000000 k)))
+           (u (cond ((> u0 300000000) 300000000) ((< u0 -300000000) -300000000) (t u0)))
+           (p (* s m))
+           (lo (* (mod p 10000000) u))
+           (z (+ (* (/ p 10000000) u) (/ lo 10000000)))
+           (rem (+ (* (mod z 1000000) 10000000) (mod lo 10000000)))
+           (up (/ (+ (* 17 rem) 9999999999999) 10000000000000))
+           (x (* 17 (- (* 3000 l) (/ z 1000000)))))
+      (/ (- (+ x 10000000000) up) 20000000000)))
+
+  ;; `rgba32` of an HSL color with alpha byte `a`. Green and blue rotate the hue by 240 and 120 degrees.
+  (def- hsl-rgba32 ((h i64) (s i64) (l i64) (a i64)) -> i64
+    (let ((m (if (< l 50000000) l (- 100000000 l))))
+      (rgba32 (hsl-byte h s l m)
+              (hsl-byte (mod (+ h 2400000000) 3600000000) s l m)
+              (hsl-byte (mod (+ h 1200000000) 3600000000) s l m)
+              a)))
+
+  ;; ============================================================================
+  ;; 6. Color parsers (packed color or packed failure)
+  ;; ============================================================================
+
+  ;; Accept a color that ends at `q`, unless other bytes follow it.
+  (def- finish ((buf &u8-vec) (q i64) (end i64) (flags i64) (color i64)) -> i64
+    (requires (<= q end))
+    (let ((e (if (flag? flags 16) (skip-ws buf q end) q)))
+      (if (< e end) (fail 12 e) color)))
+
+  ;; Read hex digits from `i`, the first at `p`, into `acc`, up to eight, whitespace or `end`.
+  (def- hex-loop ((buf &u8-vec) (p i64) (i i64) (end i64) (flags i64) (acc i64)) -> i64
+    (requires (<= i end))
+    (decreases (- end i))
+    (let ((n (- i p)))
+      (if (or (>= i end) (ws? (get-u8 buf i)))
+        (case n
+          (3 (finish buf i end flags
+               (pack 1 0 (rgba32 (* 17 (/ acc 256)) (* 17 (mod (/ acc 16) 16)) (* 17 (mod acc 16)) 255))))
+          (4 (finish buf i end flags
+               (pack 2 1 (rgba32 (* 17 (/ acc 4096)) (* 17 (mod (/ acc 256) 16))
+                                 (* 17 (mod (/ acc 16) 16)) (* 17 (mod acc 16))))))
+          (6 (finish buf i end flags (pack 3 0 (+ (* acc 256) 255))))
+          (8 (finish buf i end flags (pack 4 1 acc)))
+          (else (fail 6 i)))
+        (let ((v (hex-val (get-u8 buf i))))
+          (cond
+            ((< v 0) (fail 5 i))
+            ((>= n 8) (fail 6 i))
+            (t (hex-loop buf p (+ i 1) end flags (+ (* acc 16) v))))))))
+
+  ;; Code for suffix kind `k` on component `idx`: 0 fine, 7 unit not allowed, 8 wrong number type.
+  ;; `form` is 0 undecided, 1 comma with numbers, 2 comma with percentages, 3 space.
+  (def- suffix-code ((k i64) (hsl bool) (idx i64) (form i64)) -> i64
+    (cond
+      ((and hsl (= idx 0)) (if (= k 1) 8 0))
+      ((>= k 2) 7)
+      ((or (= idx 0) (= idx 3)) 0)
+      (hsl (if (= k 1) 0 8))
+      ((or (and (= form 1) (= k 1)) (and (= form 2) (= k 0))) 8)
+      (t 0)))
+
+  ;; Offset after the suffix `k` of a number whose digits end at `e`, or a packed failure of its text:
+  ;; suffix, number type, then the next byte. A missing `%` at `end` is -11.
+  (def- suffix-end ((buf &u8-vec) (e i64) (end i64) (k i64) (hsl bool) (idx i64) (form i64)) -> i64
+    (requires (<= e end))
+    (let ((code (suffix-code k hsl idx form)) (q (+ e (suffix-len k))))
+      (cond
+        ((and (= k 0) (< e end) (not (delim? (get-u8 buf e)))) (fail 7 e))
+        ((> code 0) (if (>= e end) (fail 11 end) (fail code e)))
+        ((and (< q end) (not (delim? (get-u8 buf q)))) (fail 7 q))
+        (t q))))
+
+  ;; Form chosen by the byte `b` after a first component of suffix kind `k`. With commas required, any
+  ;; other byte still picks a comma form, so `sep-len` refuses it.
+  (def- pick-form ((b i64) (k i64) (flags i64)) -> i64
+    (cond ((and (not (= b 44)) (not (flag? flags 32))) 3) ((= k 1) 2) (t 1)))
+
+  ;; Bytes to skip at separator byte `b` after component `idx` (0 in the space form), or -1.
+  (def- sep-len ((b i64) (idx i64) (form i64)) -> i64
+    (cond
+      ((< form 3) (if (and (= b 44) (< idx 3)) 1 -1))
+      ((= idx 2) (if (= b 47) 1 -1))
+      ((or (= idx 3) (= b 44) (= b 47) (= b 41)) -1)
+      (t 0)))
+
+  ;; Packed `rgb` or `hsl` color from its resolved components, with `ha` 1 when alpha was written.
+  (def- func-color ((hsl bool) (c0 i64) (c1 i64) (c2 i64) (a i64) (ha i64)) -> i64
+    (if hsl (pack 6 ha (hsl-rgba32 c0 c1 c2 a)) (pack 5 ha (rgba32 c0 c1 c2 a))))
+
+  ;; Parse component `idx` at `i` and everything after it. `c0..c2` hold the components so far. The
+  ;; range check comes before `skip-ws`, so a refused value never costs a scan of the blanks after it.
+  (def- args-loop ((buf &u8-vec) (i i64) (end i64) (flags i64) (hsl bool) (idx i64) (form i64)
+                   (c0 i64) (c1 i64) (c2 i64)) -> i64
+    (requires (<= i end))
+    (decreases (- end i))
+    (let* ((p (skip-ws buf i end))
+           (e (if (>= p end) (fail 11 end) (number-end buf p end)))
+           (k (if (< e 0) 0 (suffix-kind buf e end)))
+           (q (if (< e 0) e (suffix-end buf e end k hsl idx form))))
+      (if (< q 0) q
+        (let ((c (comp-value buf p e k hsl idx (flag? flags 64))))
+          (if (< c 0) (fail 10 p)
+            (let* ((w (skip-ws buf q end))
+                   (b (get-u8 buf w)))
+              (cond
+                ((>= w end) (fail 11 end))
+                ((and (= b 41) (>= idx 2))
+                 (let ((ha (= idx 3)))
+                   (finish buf (+ w 1) end flags
+                     (func-color hsl c0 c1 (if ha c2 c) (if ha c 255) (if ha 1 0)))))
+                (t
+                 (let* ((f (if (= idx 0) (pick-form b k flags) form))
+                        (n (sep-len b idx f)))
+                   (if (< n 0) (fail 9 w)
+                     (args-loop buf (+ w n) end flags hsl (+ idx 1) f
+                                (if (= idx 0) c c0) (if (= idx 1) c c1) (if (= idx 2) c c2))))))))))))
+
+  ;; Offset just past `(` when `x y z (` or `x y z a (` starts at `p`, else -1.
+  (def- func-open ((buf &u8-vec) (p i64) (end i64) (x i64) (y i64) (z i64)) -> i64
+    (cond
+      ((word4? buf p end x y z 40) (+ p 4))
+      ((and (word4? buf p end x y z 97) (< (+ p 4) end) (= (get-u8 buf (+ p 4)) 40)) (+ p 5))
+      (t -1)))
+
+  ;; True iff `transparent` starts at `p`.
+  (def- transparent? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (and (word4? buf p end 116 114 97 110)
+         (word4? buf (+ p 4) end 115 112 97 114)
+         (word4? buf (+ p 8) end 101 110 116 0)))
+
+  ;; Parse the color whose first byte is at `p`.
+  (def- parse-at ((buf &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (requires (<= p end))
+    (if (>= p end) (fail 3 end)
+      (let ((rgb (func-open buf p end 114 103 98))
+            (hsl (func-open buf p end 104 115 108)))
+        (cond
+          ((= (get-u8 buf p) 35)
+           (if (flag? flags 1) (hex-loop buf (+ p 1) (+ p 1) end flags 0) (fail 4 p)))
+          ((>= rgb 0) (if (flag? flags 2) (args-loop buf rgb end flags nil 0 0 0 0 0) (fail 4 p)))
+          ((>= hsl 0) (if (flag? flags 4) (args-loop buf hsl end flags t 0 0 0 0 0) (fail 4 p)))
+          ((transparent? buf p end)
+           (if (flag? flags 8) (finish buf (+ p 11) end flags (pack 7 1 0)) (fail 4 p)))
+          (t (fail 3 p))))))
+
+  ;; Check the arguments, then the length, then parse `buf[start, end)`.
+  (def- parse ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> i64
+    (cond
+      ((or (< start 0) (> start end) (> end (u8-vec-len buf)) (< max-len 0)
+           (not (color-flags-valid? flags))) -1)
+      ((> (- end start) max-len) (fail 2 (+ start max-len)))
+      (t (parse-at buf (if (flag? flags 16) (skip-ws buf start end) start) end flags))))
+
+  ;; Error code `-1..-12` of a packed failure.
+  (def- fail-code ((x i64)) -> i64
+    (- 0 (mod (- 0 x) 16)))
+
+  ;; ============================================================================
+  ;; 7. Public validators
+  ;; ============================================================================
+
+  ;; Allocate a 10-slot meta buffer that reads as a failure until it is filled.
+  (def color-meta-new () -> !i64-vec
+    (i64-vec-make 10 -1))
+
+  ;; Code stored in slot 8 of `meta`: 0 ok, else `-1..-12`. A buffer under 10 slots, or a slot 8 outside
+  ;; `-12..0`, reads as -1. Ten zeros read as 0.
+  (def color-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1
+      (let ((v (i64-vec-ref meta 8))) (if (or (> v 0) (< v -12)) -1 v))))
+
+  ;; Write meta slots 0..9.
+  (def- meta-write ((m !i64-vec) (r i64) (g i64) (b i64) (a i64) (rgba i64)
+                    (kind i64) (ha i64) (flags i64) (code i64) (off i64)) -> !i64-vec
+    (let (((m5 !i64-vec) (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 m 0 r) 1 g) 2 b) 3 a) 4 rgba)))
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 m5 5 kind) 6 ha) 7 flags) 8 code) 9 off)))
+
+  ;; Validate `buf[start, end)` and fill slots 0..9 of `meta` (see the header). Allocates nothing.
+  (def color-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)
+                            (meta !i64-vec)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) meta
+      (let ((x (parse buf start end max-len flags)))
+        (if (< x 0)
+          (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 (fail-code x) (if (= x -1) -1 (/ (- 0 x) 16)))
+          (let ((c (mod x 4294967296)))
+            (meta-write meta (/ c 16777216) (mod (/ c 65536) 256) (mod (/ c 256) 256) (mod c 256) c
+                        (/ x 8589934592) (mod (/ x 4294967296) 2) flags 0 -1))))))
+
+  ;; Validate `buf[start, end)` and return its `rgba32` (`>= 0`), or the error code. Allocates nothing.
+  (def color-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> i64
+    (let ((x (parse buf start end max-len flags)))
+      (if (< x 0) (fail-code x) (mod x 4294967296))))
+
+  ;; True iff `buf[start, end)` is a valid color. Allocates nothing.
+  (def color-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (flags i64)) -> bool
+    (>= (parse buf start end max-len flags) 0))
+
+  ;; ============================================================================
+  ;; 8. Canonical emitters
+  ;; ============================================================================
+
+  ;; True iff `v` is a byte.
+  (def- byte? ((v i64)) -> bool
+    (and (>= v 0) (<= v 255)))
+
+  ;; True iff all four channels are bytes.
+  (def- bytes4? ((r i64) (g i64) (b i64) (a i64)) -> bool
+    (and (byte? r) (byte? g) (byte? b) (byte? a)))
+
+  ;; True iff `n >= 0` bytes fit in `out` at `wp >= 0`.
+  (def- room? ((out &u8-vec) (wp i64) (n i64)) -> bool
+    (and (>= wp 0) (>= n 0) (<= n (- (u8-vec-len out) wp))))
+
+  ;; Size of the hex form: 7 when `a` is 255, else 9; -1 when a channel is not a byte.
+  (def color-hex-wire-size ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (cond ((not (bytes4? r g b a)) -1) ((= a 255) 7) (t 9)))
+
+  ;; Lower-case hex digit for `v` in `0..15`.
+  (def- hex-digit ((v i64)) -> i64
+    (if (< v 10) (+ v 48) (+ v 87)))
+
+  ;; Write byte `v` as two hex digits at `wp`.
+  (def- put-hex2 ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 out wp (hex-digit (/ v 16))) (+ wp 1) (hex-digit (mod v 16))))
+
+  ;; Write `#rrggbb`, or `#rrggbbaa` when `a` is not 255, at `wp`. Returns `out` unchanged on error.
+  (def color-emit-hex-into ((out !u8-vec) (wp i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+    (if (not (room? out wp (color-hex-wire-size r g b a))) out
+      (let (((o !u8-vec) (put-hex2 (put-hex2 (put-hex2 (put-u8 out wp 35) (+ wp 1) r) (+ wp 3) g)
+                                   (+ wp 5) b)))
+        (if (= a 255) o (put-hex2 o (+ wp 7) a)))))
+
+  ;; Decimal digit count of a byte.
+  (def- dec-size ((v i64)) -> i64
+    (cond ((< v 10) 1) ((< v 100) 2) (t 3)))
+
+  ;; Write byte `v` in decimal at `wp`, last digit first.
+  (def- put-dec ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (let* ((e (+ wp (dec-size v)))
+           ((o1 !u8-vec) (put-u8 out (- e 1) (+ (mod v 10) 48)))
+           ((o2 !u8-vec) (if (> v 9) (put-u8 o1 (- e 2) (+ (mod (/ v 10) 10) 48)) o1)))
+      (if (> v 99) (put-u8 o2 wp (+ (/ v 100) 48)) o2)))
+
+  ;; Alpha byte `a` in thousandths, as CSSOM serializes it: two decimals when they read back as `a`,
+  ;; else three.
+  (def- alpha-milli ((a i64)) -> i64
+    (let ((p (/ (+ (* a 100) 127) 255)))
+      (if (= (/ (+ (* p 255) 50) 100) a) (* p 10) (/ (+ (* a 1000) 127) 255))))
+
+  ;; Text size of an alpha of `m` thousandths below 1: `0`, `0.d`, `0.dd` or `0.ddd`.
+  (def- milli-size ((m i64)) -> i64
+    (cond ((= m 0) 1) ((= (mod m 100) 0) 3) ((= (mod m 10) 0) 4) (t 5)))
+
+  ;; Write an alpha of `m` thousandths below 1 at `wp`.
+  (def- put-milli ((out !u8-vec) (wp i64) (m i64)) -> !u8-vec
+    (let ((n (milli-size m))
+          ((o1 !u8-vec) (put-u8 out wp 48)))
+      (if (= n 1) o1
+        (let* (((o2 !u8-vec) (put-u8 (put-u8 o1 (+ wp 1) 46) (+ wp 2) (+ (/ m 100) 48)))
+               ((o3 !u8-vec) (if (> n 3) (put-u8 o2 (+ wp 3) (+ (mod (/ m 10) 10) 48)) o2)))
+          (if (> n 4) (put-u8 o3 (+ wp 4) (+ (mod m 10) 48)) o3)))))
+
+  ;; Size of `rgb(r, g, b)` when `a` is 255, else of `rgba(r, g, b, a)`; -1 when a channel is not a byte.
+  (def color-rgb-wire-size ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (if (not (bytes4? r g b a)) -1
+      (+ (+ (dec-size r) (+ (dec-size g) (dec-size b)))
+         (if (= a 255) 9 (+ 12 (milli-size (alpha-milli a)))))))
+
+  ;; Write `, ` at `wp`.
+  (def- put-comma ((out !u8-vec) (wp i64)) -> !u8-vec
+    (put-u8 (put-u8 out wp 44) (+ wp 1) 32))
+
+  ;; Write `rgb(r, g, b)`, or `rgba(r, g, b, a)` with a decimal alpha when `a` is not 255, at `wp`.
+  ;; Returns `out` unchanged on error. The text parses back to the same four bytes.
+  (def color-emit-rgb-into ((out !u8-vec) (wp i64) (r i64) (g i64) (b i64) (a i64)) -> !u8-vec
+    (let ((n (color-rgb-wire-size r g b a)))
+      (if (not (room? out wp n)) out
+        (let* ((p0 (if (= a 255) (+ wp 3) (+ wp 4)))
+               (p1 (+ (+ p0 1) (dec-size r)))
+               (p2 (+ (+ p1 2) (dec-size g)))
+               (p3 (+ (+ p2 2) (dec-size b)))
+               ((o0 !u8-vec) (put-u8 (put-u8 (put-u8 out wp 114) (+ wp 1) 103) (+ wp 2) 98))
+               ((oa !u8-vec) (put-u8 (if (= a 255) o0 (put-u8 o0 (+ wp 3) 97)) p0 40))
+               ((o-r !u8-vec) (put-comma (put-dec oa (+ p0 1) r) p1))
+               ((o-g !u8-vec) (put-comma (put-dec o-r (+ p1 2) g) p2))
+               ((o1 !u8-vec) (put-dec o-g (+ p2 2) b))
+               ((o2 !u8-vec) (if (= a 255) o1
+                               (put-milli (put-comma o1 p3) (+ p3 2) (alpha-milli a)))))
+          (put-u8 o2 (- (+ wp n) 1) 41)))))
+
+  ;; Diagnostic text for code 0 or `-1..-12`.
+  (def color-err-msg ((rc i64)) -> str
+    (case rc
+      (0 "ok") (-1 "bad bounds, flags, max-len or short meta buffer") (-2 "color text longer than max-len")
+      (-3 "empty or unknown color") (-4 "color format not allowed by flags") (-5 "bad hex digit")
+      (-6 "hex color needs 3, 4, 6 or 8 digits") (-7 "bad number, suffix or unit")
+      (-8 "number and percentage types do not match") (-9 "wrong or missing separator or component")
+      (-10 "value out of range") (-11 "input ends before the closing parenthesis")
+      (-12 "unexpected bytes after the color") (else "unknown css_color_checked error"))))
