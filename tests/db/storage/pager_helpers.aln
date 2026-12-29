@@ -2,8 +2,9 @@
 
 (module pager_helpers
   (import db.pager :as pg)
+  (import db.pager_wb :as wb)
   (export say chk chk-failure rnd in-storage-scratch scratch
-          file-size file-peek file-poke file-truncate count-present audit-pages)
+          file-size file-peek file-poke file-truncate count-present audit-pages set-gen)
 
   ;; Write the pager suite's line without changing the caller's success value.
   (def say ((s str)) -> bool !io
@@ -73,6 +74,12 @@
            (rc (if (fx>= fd 0) (fd-pwrite fd data off) -1))
            (_c (if (fx>= fd 0) (fd-close fd) 0)))
       rc))
+
+  ;; Give the closed database in dir generation g in both meta pages. A new one has a random generation, and a WAL block made
+  ;; by hand has to have the same: with another one the open refuses it before it looks at the records. Its WAL has to be empty.
+  (def set-gen ((dir str) (g i64)) -> bool (!fs !fs-ro) (and (fx= (file-size (cat dir "/pager.wal")) 0) (set-gen-at (cat dir "/pager.db") 0 g) (set-gen-at (cat dir "/pager.db") 1 g)))
+  (def- set-gen-at ((db str) (slot i64) (g i64)) -> bool (!fs !fs-ro)
+    (let* ((m (file-peek db (fx* slot 4096) 4096)) (w (lambda ((o i64)) -> i64 (bytes-i64-at m o)))) (fx= (file-poke db (fx* slot 4096) (wb/meta-page-gen slot (w 72) (w 16) (w 24) (w 32) (w 40) (w 48) g)) 4096)))
 
   ;; Truncate an existing file and return the syscall status or -1.
   (def file-truncate ((path str) (n i64)) -> i64 !fs

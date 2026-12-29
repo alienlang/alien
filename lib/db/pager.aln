@@ -1494,9 +1494,15 @@
       (let ((kv (wb/stage-scan-gen (rd st (hx walfd)) (rd st (hx woff)) (rd st (hx ckpt)) (rd st (hx gen)))))
         (cond ((null kv) (set-err st (PG-ERR-IO))) ((fx= (i64-vec-len (car kv)) 0) st) (old (set-err st (PG-ERR-CRC)))
               (t (batch-loop st (car kv) (cdr kv) (wb/pager-batch-order (car kv)) 0 (i64-vec-len (car kv)) 0))))))
+  ;; A random generation for a new database, 1 .. 2^27, or 0 when the system has no random bytes. It is in the meta pages and
+  ;; in each WAL block, so that the WAL of another database isn't taken for this one's. 0 is a database from before this.
+  ;; The header of a WAL block holds it only below 2^28: that leaves room for the vacuums, which count it up.
+  (def- new-gen () -> i64 (!fs-ro !try)
+    (let ((r (xa-try (lambda () (sys-random-bytes 4))))) (if (eq (at r 0) 'ok) (fx+ (fxand (bytes-u32-at (at r 1) 0) 134217727) 1) 0)))
   ;; Format a fresh database: an empty root leaf at page 2, then two checkpoints write it and both meta slots.
-  (def- format-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (new-page (wr* st (hx npages) 2 (hx height) 1 (hx mslot) 1) 2))
+  (def- format-new ((st0 !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((g (new-gen)) ((st !i64-vec) (if (fx= g 0) (set-err st0 (PG-ERR-IO)) (wr st0 (hx gen) g)))
+           ((s1 !i64-vec) (new-page (wr* st (hx npages) 2 (hx height) 1 (hx mslot) 1) 2))
            (pid (rd s1 (hx r3))) ((s2 !i64-vec) (op-end (wr* s1 (hx root) pid (hx ckpt) -1))))
       (pager-checkpoint (pager-checkpoint s2))))
   ;; == 12. Open and close ==

@@ -275,6 +275,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   waits once, and a new check requires that one open socket counts as exactly one and that closing it leads back to the baseline.
 - **Compiler XAO effects:** The AArch64 ACR unwind-object helpers declare their `!try` effect, so per-module
   compiler builds pass capability checks.
+- **`db.pager` refuses the WAL of another database:** two new databases couldn't be told apart, so `pager.db` of one opened with
+  `pager.wal` of the other without an error and held rows of both. New databases get a random number, and such an open
+  fails with `PG-ERR-WAL`. Two new databases with the same rows are therefore no longer the same bytes
+  ([details](db.md#damaged-meta-pages-dbpager)).
 - Embedded database tests compile every public header declaration with typed C11 consumers, keep reactive handles
   as unsigned pointers, and distinguish missing external toolchains from failed library builds. DB fixture discovery
   runs all suites. Native game drivers honor compiler argument lists and release their buffers; the Android tagged

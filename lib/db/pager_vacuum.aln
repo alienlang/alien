@@ -395,13 +395,13 @@
     (if (fx>= i 64) st (carry (wr st (pg/pager-ix-user i) (rd old (pg/pager-ix-user i))) old (fx+ i 1))))
 
   ;; Build pager.db.vac for the checkpointed, unmapped state st (shape sh, fd fd, np file pages): 0 when it is written
-  ;; and fdatasynced with a fresh non-repeating file generation, else a PV-ERR-* code (the sibling then removed).
+  ;; and fdatasynced with the next file generation (below 2^28, see new-gen in db.pager), else a PV-ERR-* code (the sibling then removed).
   (def- build-vac ((st &i64-vec) (vac str) (sh Shape) (fd i64) (np i64) (stop i64)) -> i64 (!fs !fs-ro !try)
     (let* ((_u (unlink-quiet vac))
            (vfd (fd-open vac 86 420))
            (lg (meta-lsn-gen fd))
            (lsn (car lg))
-           (next-gen (if (fx>= (cdr lg) 4294967294) 1 (fx+ (cdr lg) 1)))
+           (next-gen (if (fx>= (cdr lg) 268435455) 1 (fx+ (cdr lg) 1)))
            (e0 (cond ((fx< vfd 0) (PV-ERR-WRITE)) ((fx< lsn 0) (PV-ERR-READ))
                      ((not (fx= (shape-ents sh) (rd st (pg/pager-ix-rows)))) (PV-ERR-COUNT)) (t 0)))
            (e1 (if (fx= e0 0) (rd (write-tree fd np vfd sh lsn next-gen stop) 3) e0))

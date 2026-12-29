@@ -22,13 +22,15 @@
 ;;;    db.pager_schema table with its heap.dat.
 ;;; 9. The repair itself stops, at each of its writes, syncs and cuts (strace, else [SKIP]): the next open has every row.
 ;;;    And buffered puts in the log of a tree that is newer: refused.
+;;; 10. Each new database has a generation of its own: pager.db of one with pager.wal of another is refused. It used to give
+;;;    a mixture of both. Databases from before have generation 0, and keep it.
 
 (import db.pager :as pg)
 (import db.pager_wb :as wb)
 (import db.pager_vacuum :as pv)
 (import db.pager_schema :as ps)
 (import db.types :as dbt)
-(import pager_helpers :only (say chk scratch file-size file-peek file-poke file-truncate))
+(import pager_helpers :only (say chk scratch file-size file-peek file-poke file-truncate set-gen))
 
 ;; Put keys i..n-1 with the value 7 i + d, committing every 500.
 (def- puts ((s !i64-vec) (i i64) (n i64) (d i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -843,7 +845,7 @@
         (let ((_r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" (cat work "/probe.trace") "-e" "trace=pwrite64" (car (sys-argv)) "--call" "main" "--" "--open" (cat work "/probe")) "")))
           (fx< (string-find (content (cat work "/probe.trace")) "pwrite64(" 0) 0)) t)
     (progn (print "[SKIP] pager_meta_test, stops in the repair: strace not found or cannot trace, or no compiled test") t)
-    (and (stopped (cat work "/stop0") 0) (stopped (cat work "/stop1") 450) (unread (cat work "/puts1")))))
+    (and (stopped (cat work "/stop0") 0) (stopped (cat work "/stop1") 450) (unread (cat work "/puts1")) (no-random (cat work "/random")))))
 
 ;; 900 rows and a checkpoint, then puts of key 0 (111) and 5000 in the write buffer. The log of that moment is put back, while
 ;; the tree goes on: 0 gets 222, 5000 is deleted, and a checkpoint. No crash leaves such files. kind 0: the newer meta page
@@ -860,6 +862,26 @@
 (def- unread ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((k (stops dir (content (db dir)) (content (wal dir)) "pread64" "error=EIO" "" 1 (pg/PG-ERR-CRC) 0)))
     (chk (cat "a failing read makes no contradiction good: " (str k)) (fx>= k 8))))
+
+;; 10. Without random bytes from the system a new database isn't created, rather than with generation 0. Later it is.
+(def- no-random ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((log (cat dir ".trace")) (_r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" log "-e" "trace=getrandom" "-e" "inject=getrandom:error=EIO" (car (sys-argv)) "--call" "main" "--" "--open" dir) "")) (hit (fx>= (string-find (content log) "INJECTED" 0) 0)) (n (file-size (db dir))) (c (pg/pager-close (pg/pager-open dir 64 1))) (g (gen-of dir)))
+    (chk (cat "no random bytes: file of " (str n) " bytes, later generation " (str g)) (and hit (fx= n 0) (fx= c 0) (fx> g 0)))))
+;; Generation in the newer meta page of dir.
+(def- gen-of ((dir str)) -> i64 (!fs !fs-ro) (bytes-u32-at (page (content (db dir)) (newer dir)) 80))
+;; The log of a, 200 rows without a checkpoint, beside pager.db of b with 3 rows. In b the log is empty, so it is the
+;; right one for any file, and with its own log a opens too.
+(def- other-log ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((a (cat work "/gen-a")) (b (cat work "/gen-b")) (c1 (pg/pager-crash-close (puts (pg/pager-open a 64 1) 0 200 0))) (c2 (pg/pager-close (puts (pg/pager-open b 64 1) 0 3 1))) (ga (gen-of a)) (gb (gen-of b)) (w (content (wal a))) (wb0 (content (wal b))) (_w (bytes-write-file w (wal b) 420)))
+    (and (chk (cat "new databases: generations " (str ga) " and " (str gb)) (and (fx= c1 0) (fx= c2 0) (fx> ga 0) (fx> gb 0) (fx<= ga 134217728) (fx<= gb 134217728) (not (fx= ga gb)) (fx= (bytes-u32-at w 4) ga)))
+         (shut "log of another new database" b (pg/PG-ERR-WAL) 0)
+         (fx= (len wb0) 0) (bytes-write-file "" (wal b) 420) (reads "its own log back" b 3 1) (reads "the other one with its own log" a 200 0))))
+;; dir gets generation g in both meta pages. It is kept by commits, a crash and a close, and in the log. A vacuum counts it up,
+;; and starts again with 1 after the last one that the log can hold.
+(def- keeps-gen ((dir str) (g i64) (next i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (puts (pg/pager-open dir 64 1) 0 300 1))) (set (set-gen dir g)) (c1 (pg/pager-crash-close (puts (pg/pager-open dir 64 1) 0 900 0))) (lg (bytes-u32-at (content (wal dir)) 4)) (ok (reads (cat "generation " (str g)) dir 900 0)) (g1 (gen-of dir))
+         ((s !i64-vec) (pv/pager-vacuum (pg/pager-open dir 64 1))) (f (i64-vec-ref s (pg/pager-ix-found))) (c2 (pg/pager-crash-close (puts s 900 1000 0))) (g2 (gen-of dir)) (ok2 (reads (cat "generation " (str g) ", vacuum") dir 1000 0)))
+    (chk (cat "generation " (str g) ": in the log " (str lg) ", kept " (str g1) ", after a vacuum " (str g2)) (and (fx= c 0) set (fx= c1 0) ok (fx= lg g) (fx= g1 g) (fx= f 1) (fx= c2 0) (fx= g2 next) ok2))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((a (cli-args)))
@@ -885,6 +907,6 @@
                   (walk-cases (cat work "/walk")) (log-cases work)
                   (bad-log (cat work "/badlog")) (old-record (cat work "/record"))
                   (last-lsn (cat work "/limit")) (table-rescue (cat work "/table"))
-                  (old-puts (cat work "/puts0") 0) (old-puts (cat work "/puts1") 1) (old-puts (cat work "/puts2") 2) (repair-stops work)))
+                  (old-puts (cat work "/puts0") 0) (old-puts (cat work "/puts1") 1) (old-puts (cat work "/puts2") 2) (other-log work) (keeps-gen (cat work "/gen0") 0 1) (keeps-gen (cat work "/gen1") 134217728 134217729) (keeps-gen (cat work "/gen2") 268435455 1) (repair-stops work)))
          (_r (if (equal work "") nil (sys-exec (list "rm" "-rf" "--" work) ""))))
     (if ok (let ((_ (say "[PASS] pager_meta_test"))) 0) (error "pager_meta_test failed"))))

@@ -405,6 +405,7 @@
          (d2 (cat work "/r2"))
          ((t0 !i64-vec) (pg/pager-commit (pg/pager-put (pg/pager-open d2 16 0) 5 6)))
          (rc0 (pg/pager-close t0))
+         (g0 (ph/set-gen d2 0))
          (fd (fd-open (cat d2 "/pager.wal") 33 420))
          (w (if (fx>= fd 0)
               (fd-write-append fd (wal-block 1125899906842625 (list (fx+ 13 (fx* 5 256)) 1125899906842625 0
@@ -417,7 +418,7 @@
     (and (chk "emptied-tall-tree-accepts-bulk-load" (and tall ok (fx= f0 0) (fx= e 0)))
          (chk "bulk-over-emptied-tree-meta-fallback-exact" (and (fx= flip 1) (fx= (car r) 0) (fx= (cdr r) 0)))
          (chk "bulk-over-emptied-tree-apg1-audit" (fx= aud 0))
-         (chk "forged-rowadd-overflow-fails-closed" (and (fx= rc0 0) (fx> w 0) (fx= fe (pg/PG-ERR-WAL)))))))
+         (chk "forged-rowadd-overflow-fails-closed" (and (fx= rc0 0) g0 (fx> w 0) (fx= fe (pg/PG-ERR-WAL)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Random edits on a bulk-loaded tree

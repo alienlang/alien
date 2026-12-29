@@ -16,7 +16,7 @@
 (import db.pager_mmap :as mm)
 (import db.pager_schema :as ps)
 (import db.types :as dbt)
-(import pager_helpers :only (chk-failure rnd scratch))
+(import pager_helpers :only (chk-failure rnd scratch set-gen))
 
 ;; Log only failed checks in this suite.
 (def- chk ((name str) (ok bool)) -> bool !io (chk-failure name ok))
@@ -503,6 +503,7 @@
 (def- mins-short-reject ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((d (cat dir "/minsoob"))
          (_rc (pg/pager-close (pg/pager-open d 64 0)))
+         (g0 (set-gen d 0))
          (wfd (fd-open (cat d "/pager.wal") 2 420))
          (_w (fd-pwrite wfd (bad-mins-wal 1 2) 0))
          (_c (fd-close wfd))
@@ -511,7 +512,7 @@
                              (e (perr st))
                              (_x (pg/pager-crash-close st)))
                         e)))))
-    (chk (cat "mins-short-reject " (str r)) (and (eq (at r 0) 'ok) (fx= (at r 1) (pg/PG-ERR-WAL))))))
+    (chk (cat "mins-short-reject " (str r)) (and g0 (eq (at r 0) 'ok) (fx= (at r 1) (pg/PG-ERR-WAL))))))
 
 ;; Exact write-buffer capacity boundaries (S-1, duplicate at S-1, S flush, S+1) plus extreme 61-bit fixnum keys.
 (def- wb-cap-bounds ((dir str)) -> bool (!io !fs !fs-ro !try)

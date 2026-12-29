@@ -393,7 +393,9 @@
   ;; The events of one run in dir. With k over 0, call number k of the sync call fails with EIO; 3007 stands for call 7 and
   ;; the third call after it. io_uring is off, because strace
   ;; does not see what a ring writes.
-  (def- record ((path str) (dir str) (call str) (k i64)) -> (list d/Ev) (!io !fs !fs-ro !exec)
+  (def- record ((path str) (dir str) (call str) (k i64)) -> (list d/Ev) (!io !fs !fs-ro !exec) (d/from-gen-0 (recorded path dir call k)))
+  ;; The same with the generation that the pager wrote.
+  (def- recorded ((path str) (dir str) (call str) (k i64)) -> (list d/Ev) (!io !fs !fs-ro !exec)
     (let* ((log (cat dir ".log")) (_ (fresh dir)) (r (traced path dir log call k (list "work" path dir))))
       (if (fx= (car r) 0) (d/parse-trace (take-file log) dir)
         (error (cat "the run of " path " ends with status " (str (car r)) ": " (nth 1 r) (nth 2 r))))))
@@ -714,9 +716,9 @@
   ;; ---------------------------------------------------------------------------
 
   (def- power-part ((path str) (dir str) (seed i64)) -> i64 (!io !fs !fs-ro !try !exec)
-    (let* ((run (cat dir "/run")) (es (record path run "" 0)) (r (walk path dir (d/disk-new run) es 0 seed nil)) (x (car r)) (rs (cdr r)))
+    (let* ((run (cat dir "/run")) (raw (recorded path run "" 0)) (es (d/from-gen-0 raw)) (r (walk path dir (d/disk-new run) es 0 seed nil)) (x (car r)) (rs (cdr r)) (real (d/cached (steps (d/disk-new run) raw))))
       (cond ((not (equal (reverse (d/disk-acks x)) (range 1 (COMMITS)))) (progn (print (cat "[FAIL] " path ": the run acknowledges " (str (reverse (d/disk-acks x))))) 1))
-            ((not (and (equal (s/sort-strings (sys-readdir run)) (file-names (d/cached x))) (same-files run (d/cached x))))
+            ((not (and (equal (s/sort-strings (sys-readdir run)) (file-names real)) (same-files run real)))
              (progn (print (cat "[FAIL] " path ": the files of the model differ from the files of the run")) 1))
             (t (compare path rs (with-listed (names-of rs nil) (listed path (CASES) t nil)) (fx= seed (FIXED-SEED)) 0)))))
   (def- file-names ((fs (list (pair str str)))) -> (list str) (if (null fs) nil (cons (car (car fs)) (file-names (cdr fs)))))

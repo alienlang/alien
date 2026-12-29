@@ -34,6 +34,7 @@
 (import db.pager_wb :as pwb)
 (import db.pager_mmap :as pmm)
 (import sh :as sh)
+(import pager_helpers :only (set-gen))
 
 ;; Prints a labelled failure; returns ok-p so checks chain with `and`.
 (def- r92-chk ((label str) (ok-p bool)) -> bool !io
@@ -378,6 +379,7 @@
          ((s1 !i64-vec) (pg/pager-checkpoint (r92-put s0 0 100)))
          (c (i64-vec-ref s1 10))
          (e1 (pg/pager-crash-close s1))
+         (g0 (set-gen dir 0))
          (wrc (r92-poke (cat dir "/pager.wal") 0 (r94-wal-bytes name c)))
          (sz (r92-size db))
          (o (r94-open-count dir 64 100))
@@ -385,7 +387,7 @@
          (lk (r94-flock db)))
     (r92-chk (cat "wal " name ": want " (str want) ", got " (str o) ", pager.db " (str sz) " -> " (str sz2) ", flock "
                   (str lk))
-             (and (fx= e1 0) (fx> wrc 0) (fx= lk 0)
+             (and (fx= e1 0) g0 (fx> wrc 0) (fx= lk 0)
                   (if (fx= want 0)
                     (and (fx= (car o) 0) (fx= (cdr o) 100))
                     (and (fx= (car o) want) (fx= sz sz2)))))))
@@ -994,6 +996,7 @@
   (let* ((d1 (cat root "/wal_bomb"))
          ((s0 !i64-vec) (pg/pager-open d1 16 1))
          (ec (pg/pager-close s0))
+         (g0 (set-gen d1 0))
          (hdr (cat (bytes-u32 827806785) (bytes-u32 0) (bytes-u64 100) (bytes-u64 65536) (bytes-u32 3735928559) (bytes-u32 0)))
          (wal (cat (rep-bytes hdr 2500 nil) (r92-zeros 524288)))
          (wfd (fd-open (cat d1 "/pager.wal") 22 420))
@@ -1020,7 +1023,7 @@
          ((m1 !i64-vec) (pmm/pager-mmap-scan m0 0 100 10))
          (e-mcyc (i64-vec-ref m1 (pg/pager-ix-err)))
          (_cm1 (pmm/pager-mmap-close m1)))
-    (and (r92-chk "wal-bomb: setup" (fx= ec 0))
+    (and (r92-chk "wal-bomb: setup" (and (fx= ec 0) g0))
          (r92-chk "wal-bomb: fake APW1 storm fails closed with PG-ERR-WAL" (fx= e-bomb (pg/PG-ERR-WAL)))
          (r92-chk "cyc-np: forged 10^12 npages cyclic scan fails closed with PG-ERR-CORRUPT" (fx= e-cyc (pg/PG-ERR-CORRUPT)))
          (r92-chk "cyc-np: forged 10^12 npages cyclic mmap-scan fails closed with PG-ERR-CORRUPT" (fx= e-mcyc (pg/PG-ERR-CORRUPT))))))

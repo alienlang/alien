@@ -251,6 +251,7 @@
 (def- forge-wal-case-ex ((work str) (tag str) ws (ex i64)) -> bool (!fs !fs-ro !try)
   (let* ((dir (cat work "/" tag))
          (rc0 (make-db dir 2000))
+         (g0 (ph/set-gen dir 0))
          (db (cat dir "/pager.db"))
          (ck (bytes-i64-at (file-peek db (fx+ (fx* (newest-slot db) 4096) 16) 8) 0))
          (wal (cat dir "/pager.wal"))
@@ -262,7 +263,7 @@
          (e (err-of s0))
          (_c2 (pg/pager-crash-close s0))
          (fd1 (next-fd)))
-    (and (fx= rc0 0) (fx> w 0) (fx= e ex) (fx= fd0 fd1))))
+    (and (fx= rc0 0) g0 (fx> w 0) (fx= e ex) (fx= fd0 fd1))))
 
 ;; A word outside the 61-bit fixnum range (-2^62, a BigInt when decoded), deliberately untyped.
 (def- big-word () -4611686018427387904)
@@ -299,6 +300,7 @@
 (def- torn-wal-header-case ((work str)) -> bool (!fs !fs-ro !try)
   (let* ((dir (cat work "/h1"))
          (rc0 (make-db dir 2000))
+         (g0 (ph/set-gen dir 0))
          (wal (cat dir "/pager.wal"))
          (fd (fd-open wal 33 420))
          (hdr (words-bytes (list 827806785 1125899906842624 (big-word) 0) ""))
@@ -307,7 +309,7 @@
          (fd0 (next-fd))
          (o (open-check dir 2000 11 0))
          (fd1 (next-fd)))
-    (and (fx= rc0 0) (fx= w 32) (fx= (car o) 0) (fx= (cdr o) 0) (fx= fd0 fd1))))
+    (and (fx= rc0 0) g0 (fx= w 32) (fx= (car o) 0) (fx= (cdr o) 0) (fx= fd0 fd1))))
 
 ;; Forge word off of the newest meta slot of a 2,000-row database whose two meta slots share one shape, open it and
 ;; return (error, keys not equal to 11k) with no fd leaked (else error -2).

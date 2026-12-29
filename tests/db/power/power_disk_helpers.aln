@@ -20,7 +20,7 @@
   (import str :as s)
   (export Ev ev-call ev-fd ev-rc parse-trace strace-args hex
           Disk disk-new disk-with disk-step disk-failed disk-tried disk-acks image-lens
-          KINDS image cached mix target no-numbers show-ev says pending-p state-key)
+          from-gen-0 KINDS image cached mix target no-numbers show-ev says pending-p state-key)
 
   ;; One call: its name, the fd or -1, up to two paths, an offset or length, flags or written bytes, the result, and whether
   ;; it names the store.
@@ -131,6 +131,27 @@
   ;; b with data at off.
   (def- patch ((b str) (off i64) (data str)) -> str
     (let ((e (fx+ off (len data)))) (cat (cut-to b off) data (if (fx< e (len b)) (sub b e (len b)) ""))))
+  ;; A new pager.db gets a random generation, which is in its meta pages and in each block of its WAL. The states of a run are
+  ;; known by a checksum, so they have to be the same bytes in each run: here the first generation of a run becomes 0, as in a
+  ;; database of an older version, the next one (after a vacuum) 1. The checksums of the page or block are made anew. A page
+  ;; or block is known by its first bytes, and each is written whole by one call. Everything else stays as it was recorded.
+  (def from-gen-0 ((es (list Ev))) -> (list Ev) (gen-from es -1 nil))
+  (def- gen-from ((es (list Ev)) (base i64) (acc (list Ev))) -> (list Ev)
+    (if (null es) (reverse acc)
+      (let* ((e (car es)) (b (if (or (equal (ev-call e) "pwrite64") (equal (ev-call e) "write")) (ev-data e) "")) (at (gen-off b)))
+        (if (fx< at 0) (gen-from (cdr es) base (cons e acc))
+          (let ((g (if (fx< base 0) (bytes-u32-at b at) base))) (gen-from (cdr es) g (cons (ev-with-data e (if (fx= at 4) (block-gen b g) (pages-gen b 0 g))) acc)))))))
+  ;; Where b has a generation: 4 in a WAL block, 80 in a meta page (a page of type 0), -1 in all else.
+  (def- gen-off ((b str)) -> i64
+    (cond ((fx< (len b) 40) -1) ((fx= (bytes-u32-at b 0) 827806785) 4) ((and (fx>= (len b) 4096) (fx= (bytes-u32-at b 0) 826757185) (fx= (bytes-u32-at b 4) 0)) 80) (t -1)))
+  (def- less ((b str) (at i64) (g i64)) -> str (patch b at (bytes-u32 (fx- (bytes-u32-at b at) g))))
+  (def- block-gen ((b str) (g i64)) -> str (let ((x (less b 4 g))) (patch x 24 (bytes-u32 (crc32c-str (crc32c-str 0 x 0 24) x 32 (fx- (len x) 32))))))
+  ;; The meta pages at the start of b, from byte o on.
+  (def- pages-gen ((b str) (o i64) (g i64)) -> str
+    (let ((p (if (fx<= (fx+ o 4096) (len b)) (sub b o (fx+ o 4096)) "")))
+      (if (not (fx= (gen-off p) 80)) b
+        (let ((x (less p 80 g))) (pages-gen (patch b o (patch x 56 (bytes-u32 (crc32c-str (crc32c-str 0 x 0 56) x 64 4032)))) (fx+ o 4096) g)))))
+
   (def- apply-op ((b str) (o Op)) -> str (if (op-cut o) (cut-to b (op-off o)) (patch b (op-off o) (op-data o))))
 
   ;; Page p of b, shorter at the end of b.
