@@ -1,0 +1,53 @@
+;;; ADMS v2 envelope sizing, feature flags and version boundaries.
+
+(module r2_p2_adms_v2_mods.sizing
+  (import db_mobile.segment :as sg)
+  (import step_cases.adms_v2_kit :only (must-ok fp32 rep-str))
+  (export g15-segment-sizing-and-flags)
+
+  ;; Group 15: pin ADMS v2 sizing and version flags with paired valid controls and boundary rejections.
+  (def g15-segment-sizing-and-flags () -> bool
+    (let* ((seg-a (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-a" 0 0 0 0 0))
+           (seg-b (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-b" 0 0 0 0 0))
+           (vers-v1 (put (map) "seg-a" 1))
+           (vers-v2 (put (map) "seg-a" 2))
+           (vers-mix (put (put (map) "seg-a" 1) "seg-b" 2))
+           (fp (fp32 66))
+           (hdr1 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 2 1))
+           (v1-raw (must-ok "g15 v1" (sg/adms-encode hdr1 "hi")))
+           (v2-raw (must-ok "g15 v2" (sg/adms-encode-v2 hdr1 "hi")))
+           (short-v2 (cat "ADMS" (bytes-u32 2) (rep-str "p" 4 (strbuf-new 4))))
+           (short-v1 (cat "ADMS" (bytes-u32 1) (rep-str "p" 4 (strbuf-new 4))))
+           (nonadms (cat "XXXX" (bytes-u32 2) (rep-str "p" 72 (strbuf-new 72))))
+           (unk3 (cat "ADMS" (bytes-u32 3) (rep-str "p" 72 (strbuf-new 72)))))
+      (and
+        ;; Valid controls: exact file lengths and overheads for 0, 1, block edges.
+        (fx= (sg/adms-v2-file-len 0) 100)
+        (fx= (sg/adms-v2-file-len 1) 105)
+        (fx= (sg/adms-v2-file-len 65536) 65640)
+        (fx= (sg/adms-v2-file-len 65537) 65645)
+        (fx= (sg/adms-v2-file-len 67108864) 67113060)
+        (fx= (sg/adms-v2-extra-bytes 0) 16)
+        (fx= (sg/adms-v2-extra-bytes 1) 20)
+        (fx= (sg/adms-v2-extra-bytes 65536) 20)
+        (fx= (sg/adms-v2-extra-bytes 65537) 24)
+        (fx= (sg/adms-v2-extra-bytes 131072) 24)
+        ;; Boundary: out of range file length is -1, never 0.
+        (fx= (sg/adms-v2-file-len -1) -1)
+        (fx= (sg/adms-v2-file-len 67108865) -1)
+        ;; Valid controls: feat flags for empty, v1, v2, tail v2.
+        (fx= (sg/compute-feat-flags nil (map)) 0)
+        (fx= (sg/compute-feat-flags (list seg-a) vers-v1) 0)
+        (fx= (sg/compute-feat-flags (list seg-a) vers-v2) 1)
+        (fx= (sg/compute-feat-flags (list seg-a seg-b) vers-mix) 1)
+        ;; Boundary: missing version defaults to v1 (0), not v2.
+        (fx= (sg/compute-feat-flags (list seg-a) (map)) 0)
+        ;; Valid controls: envelope versions for real v1 and v2 files.
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str v1-raw)) 1)
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str v2-raw)) 2)
+        ;; Boundary: short, non-ADMS and unknown-version inputs return 0.
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str short-v2)) 0)
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str short-v1)) 0)
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str nonadms)) 0)
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str unk3)) 0)
+        (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str "")) 0)))))

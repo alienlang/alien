@@ -1,0 +1,32 @@
+;;; Wide segments and tiny two-, three- and five-column row reopen cases.
+
+(module row_seg_view_mods.widths
+  (import query.row_seg_view_widths :only (wide-segment-ok tiny-reopen-ok))
+  (export g-wide-20635 g-wide-66560 g-wide-4900 g-tiny-two g-tiny-three g-tiny-five)
+
+  ;; 10 to 12: wide segments. 13 to 15: tiny rows of two, three and five columns.
+
+  ;; Preserve the ordered g-wide-20635 regression case.
+  (def g-wide-20635 () -> bool
+    (wide-segment-ok 20635))
+
+  ;; Preserve the ordered g-wide-66560 regression case.
+  (def g-wide-66560 () -> bool
+    (wide-segment-ok 66560))
+
+  ;; Preserve the ordered g-wide-4900 regression case.
+  (def g-wide-4900 () -> bool
+    (wide-segment-ok 4900))
+
+  ;; Preserve the ordered g-tiny-two regression case.
+  (def g-tiny-two () -> bool
+    (tiny-reopen-ok 2))
+
+  ;; Preserve the ordered g-tiny-three regression case.
+  (def g-tiny-three () -> bool
+    (tiny-reopen-ok 3))
+
+  ;; Preserve the ordered g-tiny-five regression case.
+  (def g-tiny-five () -> bool
+    (tiny-reopen-ok 5))
+)

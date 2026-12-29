@@ -1,0 +1,28 @@
+;;; Stored-width lifecycle, sparse-row and wide-first reopen cases.
+
+(module row_seg_view_mods.lifecycle
+  (import query.row_seg_view_lifecycle :only (lifecycle-ok wide-first-ok sparse-ok))
+  (export g-lifecycle-below-bound g-lifecycle-at-bound g-lifecycle-large g-sparse g-wide-first)
+
+  ;; 16 to 18: stored widths far below and at the declared bound.
+
+  ;; Preserve the ordered g-lifecycle-below-bound regression case.
+  (def g-lifecycle-below-bound () -> bool
+    (and (lifecycle-ok 100000 200 10 200 t) (lifecycle-ok 1000000 200 10 200 t)))
+
+  ;; Preserve the ordered g-lifecycle-at-bound regression case.
+  (def g-lifecycle-at-bound () -> bool
+    (and (lifecycle-ok 4900 3000 4900 500 nil) (lifecycle-ok 4900 900 4900 450 t)))
+
+  ;; Preserve the ordered g-lifecycle-large regression case.
+  (def g-lifecycle-large () -> bool
+    (lifecycle-ok 1000000 64 66560 16 t))
+
+  ;; Preserve the ordered g-sparse regression case.
+  (def g-sparse () -> bool
+    (sparse-ok))
+
+  ;; Preserve the ordered g-wide-first regression case.
+  (def g-wide-first () -> bool
+    (wide-first-ok))
+)

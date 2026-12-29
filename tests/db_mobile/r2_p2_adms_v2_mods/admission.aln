@@ -1,0 +1,23 @@
+;;; Admission rotation thresholds and storage-ledger heap boundaries.
+
+(module r2_p2_adms_v2_mods.admission
+  (import db_mobile.admit :as ad)
+  (export g17-admission-rotation-and-heap)
+
+  ;; Group 17: pin admission rotation and heap accounting with paired valid and boundary checks.
+  (def g17-admission-rotation-and-heap () -> bool
+    (let* ((at-edge (ad/make-storageledger 0 0 0 0 nil 0 0 0 8388608 11 1 0 nil 0 0))
+           (below-edge (ad/make-storageledger 0 0 0 0 nil 0 0 0 8388607 11 1 0 nil 0 0))
+           (slot-full (ad/make-storageledger 0 0 0 0 nil 0 0 0 16777216 12 1 0 nil 0 0))
+           (hl (ad/make-heapledger 10000000 1000 100 200 300 400 500 600))
+           (hl-bad (ad/make-heapledger 1000 2000 0 0 0 0 0 0)))
+      (and
+        ;; Valid controls: rotation fires exactly at the 8 MiB target with a free slot.
+        (ad/needs-rotation-p at-edge)
+        ;; Boundary: one byte below stays quiet, and a full log table stays quiet.
+        (not (ad/needs-rotation-p below-edge))
+        (not (ad/needs-rotation-p slot-full))
+        ;; Valid controls: exact six-component heap sum for the control ledger.
+        (fx= (ad/heap-used hl) 2100)
+        ;; Boundary: headroom above budget is invalid and reports -1.
+        (fx= (ad/heap-used hl-bad) -1)))))
