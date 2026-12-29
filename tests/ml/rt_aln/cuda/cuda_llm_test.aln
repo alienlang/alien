@@ -422,7 +422,8 @@
       (free-tensor (ok nil (put w 'tensors (del (get w 'tensors) x))))
       (write-tensor (ok nil (put w 'written (nth 1 a))))
       (graph-set (ok nil (w-st w 'graphs (set-graph (get (get w 'st) 'graphs) x (nth 1 a) (nth 2 a)))))
-      ((lt-stream-ws lt-claim-graph-ws) (ok 9223372037409775872 w))
+      (lt-stream-ws (ok 9223372037409775872 w))
+      (lt-claim-graph-ws (ok 9223372037414761472 w))
       (lt-classic-graph-ws (ok 9223372037520775808 w))
       (graph-stream-ws (ok 9223372037742775808 w))
       (graph-pin-alloc (ok 9223372037853775872 w))
@@ -1643,6 +1644,350 @@
       (closed "forced" p3)
       (closed "duel" h3)
       (covs (list s4 p3 h3)))))
+;; Prefill of the forced split-K test shape (the tuner keeps an Lt route), and the stream switch used below.
+(def- ref-go ((c (l/LlmCtx World)) (dims list)) -> (l/LlmCtx World)
+  (l/cuda-llm-sk-prefill! c 0 (adr 6) (adr 7) (adr 8) dims t 7))
+;; Session on stream s, the way a runtime switches.
+(def- ref-on ((c (l/LlmCtx World)) (s int)) -> (l/LlmCtx World) (l/cuda-llm-select-stream! c s))
+;; The recorded refusals of a session.
+(def- refs ((c (l/LlmCtx World))) -> any
+  (let ((sk (get (l/llmctx-mods c) 'sk))) (if (null sk) nil (get sk 'refusals))))
+;; Runs the eager theme: a refused shape backs off, an other stream still runs, and a recycled handle retries.
+(def- ref-eager ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152))) "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096)) (lt (list 'dims dims))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (f1 (with tuned (w-fail (wo tuned) 'cublasLtMatmul 0 15)))
+         (r1 (ref-go (quiet f1) dims))
+         (r2 (ref-go (quiet r1) dims)))
+    (progn
+      (same "eager refusal defers" (list (l/cuda-llm-ret r1) (l/cuda-llm-error r1) (length (calls r1 'cublasLtMatmul)))
+            (list nil nil 1))
+      (same "and is recorded" (length (refs r1)) 1)
+      (same "refused shape skips Lt" (list (l/cuda-llm-ret r2) (l/cuda-llm-error r2) (length (calls r2 'cublasLtMatmul)))
+            (list nil nil 0))
+      (let* ((healed (with r2 (put (wo r2) 'fail (map))))
+             (b (ref-on healed 3))
+             (rb (ref-go (quiet b) dims))
+             (a1 (ref-on rb 1))
+             (r3 (ref-go (quiet a1) dims)))
+        (progn
+          (same "other stream still runs Lt" (list (l/cuda-llm-ret rb) (l/cuda-llm-error rb)
+                (length (calls rb 'cublasLtMatmul))) (list t nil 1))
+          (same "and the refusal is per-stream" (list (l/cuda-llm-ret r3) (l/cuda-llm-error r3)
+                (length (calls r3 'cublasLtMatmul))) (list nil nil 0))
+          (let* ((f2 (with r3 (w-fail (wo r3) 'cublasLtMatmul 0 15)))
+                 (fo (l/cuda-llm-sk-forget-stream f2 1))
+                 (r4 (ref-go (quiet fo) dims))
+                 (r5 (ref-go (quiet r4) dims)))
+            (progn
+              (same "recycled handle retries Lt" (list (l/cuda-llm-ret r4) (l/cuda-llm-error r4)
+                    (length (calls r4 'cublasLtMatmul))) (list nil nil 1))
+              (same "and refusal re-arms" (list (length (refs r4)) (length (refs r5))) (list 1 1))
+              (same "and blocks the next call" (length (calls r5 'cublasLtMatmul)) 0) (covs (list r5)))))))))
+;; Runs the capture theme: a capture refusal defers with no record, and a later eager call retries Lt.
+(def- ref-capture ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152))) "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (u (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (q (quiet (with u (w-st (w-st (wo u) 'capturing t) 'capturing-gid 2))))
+         (u1 (ref-go (with q (w-fail (wo q) 'cublasLtMatmul 0 15)) dims))
+         (u2 (ref-go (quiet (with u1 (put (w-st (wo u1) 'capturing nil) 'fail (map)))) dims)))
+    (progn
+      (same "capture refusal defers" (list (l/cuda-llm-ret u1) (l/cuda-llm-error u1) (length (calls u1 'cublasLtMatmul))
+            (length (calls u1 'mark-graph-failed))) (list nil nil 1 0))
+      (same "capture records no refusal" (length (refs u1)) 0)
+      (same "eager after capture retries Lt" (list (l/cuda-llm-ret u2) (l/cuda-llm-error u2)
+            (length (calls u2 'cublasLtMatmul))) (list t nil 1))
+      (closed "refusal capture" u2) (covs (list u2)))))
+;; Runs the forgotten-first theme: forgetting before any skinny use is a no-op and the next prefill works.
+(def- ref-forget-first ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (c0 (start w))
+         (c1 (l/cuda-llm-sk-forget-stream c0 1))
+         (c2 (ref-go (ok-l c1 "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (c3 (ref-go (quiet c2) dims)))
+    (progn
+      (same "forget first keeps no sk" (get (l/llmctx-mods c1) 'sk) nil)
+      (same "and prefill still runs" (list (l/cuda-llm-ret c2) (l/cuda-llm-error c2)) (list t nil))
+      (same "and the next prefill runs" (list (l/cuda-llm-ret c3) (l/cuda-llm-error c3)) (list t nil))
+      (closed "forget first" c3) (covs (list c3)))))
+;; Runs the no-build theme: a refused shape with a fresh weight slot does not transpose or copy.
+(def- ref-no-build ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)
+                                              (9 0 2097152) (10 0 16777216) (11 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (tuned6 (ref-set-kind tuned 6))
+         (f1 (with tuned6 (w-fail (wo tuned6) 'cublasLtMatmul 0 15)))
+         (r1 (ref-go (quiet f1) dims))
+         (r2 (l/cuda-llm-sk-prefill! (quiet r1) 0 (adr 9) (adr 10) (adr 11) dims t 10)))
+    (progn
+      (same "refused with old slot defers" (length (calls r1 'cublasLtMatmul)) 1)
+      (same "fresh slot stays refused" (list (l/cuda-llm-ret r2) (l/cuda-llm-error r2)) (list nil nil))
+      (same "with no transpose" (length (calls r2 'cublasLtMatrixTransform)) 0)
+      (same "and no km copy" (length (calls r2 'cuMemAlloc_v2)) 0)
+      (same "and no Lt" (length (calls r2 'cublasLtMatmul)) 0)
+      (closed "no build" r2) (covs (list r2)))))
+
+(def- ref-set-kind ((c (l/LlmCtx World)) (kind i64)) -> (l/LlmCtx World)
+  (let* ((mods (l/llmctx-mods c))
+         (sk (get mods 'sk))
+         (key (list 512 4096 4096 0 t))
+         (plans (get sk 'plans))
+         (plan (get plans key))
+         (new-plan (put plan 'kind kind))
+         (new-plans (put plans key new-plan))
+         (new-sk (put sk 'plans new-plans))
+         (new-mods (put mods 'sk new-sk)))
+    (l/make-llmctx (l/llmctx-world c) new-mods nil nil)))
+
+(def- ref-set-ws ((c (l/LlmCtx World)) (ws int)) -> (l/LlmCtx World)
+  (let* ((mods (l/llmctx-mods c))
+         (sk (get mods 'sk))
+         (key (list 512 4096 4096 0 t))
+         (plans (get sk 'plans))
+         (plan (get plans key))
+         (new-plan (put plan 'ws ws))
+         (new-plans (put plans key new-plan))
+         (new-sk (put sk 'plans new-plans))
+         (new-mods (put mods 'sk new-sk)))
+    (l/make-llmctx (l/llmctx-world c) new-mods nil nil)))
+;; Runs the retune theme: a refused K-major plan is forgotten when static weights turn off.
+(def- ref-retune ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (tuned6 (ref-set-kind tuned 6))
+         (f1 (with tuned6 (w-fail (wo tuned6) 'cublasLtMatmul 0 15)))
+         (r1 (ref-go (quiet f1) dims))
+         (r2 (ref-go (quiet r1) dims))
+         (off (ok-l r2 "XFORM_STATIC_WEIGHTS 0" nil))
+         (h (with off (put (wo off) 'fail (map))))
+         (a (ref-go h dims))
+         (b (ref-go (quiet a) dims))
+         (c (ref-go (quiet b) dims))
+         (d (ref-go (quiet c) dims)))
+    (progn
+      (same "k-major refused" (list (l/cuda-llm-ret r1) (length (calls r1 'cublasLtMatmul))
+                                    (length (refs r1))) (list nil 1 1))
+      (same "old plan refused" (list (l/cuda-llm-ret r2) (length (calls r2 'cublasLtMatmul))) (list nil 0))
+      (same "static off clears refusals" (length (refs off)) 0)
+      (same "retune runs" (list (l/cuda-llm-ret d) (l/cuda-llm-error d)) (list t nil))
+      (chk "new plan ran Lt" (> (length (calls d 'cublasLtMatmul)) 0))
+      (closed "retune" d) (covs (list d)))))
+;; Runs the shape and status-7 theme: another shape still runs, a non-15 status fails.
+(def- ref-shape-status ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096)) (dims2 (list 512 4097 4096))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (f1 (with tuned (w-fail (wo tuned) 'cublasLtMatmul 0 15)))
+         (r1 (ref-go (quiet f1) dims))
+         (healed (with r1 (put (wo r1) 'fail (map))))
+         (s (ref-go (quiet healed) dims2))
+         (tuned2 (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (f7 (with tuned2 (w-fail (wo tuned2) 'cublasLtMatmul 0 7)))
+         (r7 (ref-go (quiet f7) dims)))
+    (progn
+      (chk "second shape still runs" (and (l/cuda-llm-ret s) (null (l/cuda-llm-error s))
+                                          (> (length (calls s 'cublasLtMatmul)) 0)))
+      (same "status 7 fails"
+            (list (l/cuda-llm-ret r7) (l/cuda-llm-error r7) (length (calls r7 'mark-graph-failed)))
+            (list (cons 'ok nil) (cons "ERR_CUDA" "XFORM_GEMM cuBLASLt plan failed: status: 7") 1))
+      (same "and records no refusal" (length (refs r7)) 0)
+      (closed "shape" s) (closed "shape status" r7) (covs (list s r7)))))
+;; Runs the capture-mark theme: a non-15 capture failure marks the graph, a plain capture uses the capture workspace.
+(def- ref-capture2 ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (u (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (q (quiet (with u (w-st (w-st (wo u) 'capturing t) 'capturing-gid 2))))
+         (bad (ref-go (with q (w-fail (wo q) 'cublasLtMatmul 0 7)) dims))
+         (u2 (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (u2w (ref-set-ws u2 1024))
+         (q2 (quiet (with u2w (w-st (w-st (wo u2w) 'capturing t) 'capturing-gid 2))))
+         (ok (ref-go q2 dims))
+         (e (ref-go (quiet (with ok (put (w-st (wo ok) 'capturing nil) 'fail (map)))) dims)))
+    (progn
+      (same "capture status 7 fails and marks"
+            (list (l/cuda-llm-ret bad) (l/cuda-llm-error bad) (length (calls bad 'mark-graph-failed)))
+            (list (cons 'ok nil) (cons "ERR_CUDA" "XFORM_GEMM cuBLASLt plan failed: status: 7") 1))
+      (same "and records no refusal" (length (refs bad)) 0)
+      (same "capture uses claim workspace"
+            (list (length (calls ok 'lt-claim-graph-ws)) (length (calls ok 'lt-stream-ws))
+                  (length (calls ok 'lt-warm-graph-ws))) (list 1 0 0))
+      (same "eager uses stream workspace"
+            (list (length (calls e 'lt-claim-graph-ws)) (length (calls e 'lt-stream-ws))
+                  (length (calls e 'lt-warm-graph-ws))) (list 0 1 1))
+      (same "capture matmul gets graph workspace"
+            (nth 12 (car (calls ok 'cublasLtMatmul))) 9223372037414761472)
+      (same "eager matmul gets stream workspace"
+            (nth 12 (car (calls e 'cublasLtMatmul))) 9223372037409775872)
+      (closed "capture mark bad" (with bad (w-st (wo bad) 'capturing nil)))
+      (closed "capture mark" e) (covs (list bad ok e)))))
+;; Expands the overlap close: the overlap stream refusal is forgotten, the main stream refusal stays.
+(def- ref-l1-close ((sigs map)) -> map
+  (let* ((w (w-env (put (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                                      'dtoh (u32s '(7 9)))
+                       "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (c0 (okp (start w) "LLAMA3_INIT scaled 0 4 64 1 fixture mb=2" ""))
+         (os (get (get (l/llmctx-mods c0) 'l3) 'ov-stream))
+         (c1 (ok-l c0 "XFORM_STATIC_WEIGHTS 1" nil))
+         (tuned (ref-go c1 dims))
+         (f-main (with tuned (w-fail (wo tuned) 'cublasLtMatmul 0 15)))
+         (r-main (ref-go (quiet f-main) dims))
+         (healed (with r-main (put (wo r-main) 'fail (map))))
+         (c-os (ref-on healed os))
+         (f-os (with c-os (w-fail (wo c-os) 'cublasLtMatmul 0 15)))
+         (r-os (ref-go (quiet f-os) dims))
+         (healed2 (with r-os (put (wo r-os) 'fail (map))))
+         (back (ref-on healed2 1))
+         (cl (okp back "LLAMA3_CLOSE" "")))
+    (progn
+      (same "two refusals before close" (length (refs r-os)) 2)
+      (same "only overlap forgotten" (length (refs cl)) 1)
+      (same "main stream keeps refusal"
+            (p/sk-refusal-hit-p (refs cl) 1 (list 512 4096 4096 0 t) (nth 2 (car (refs r-os)))) t)
+      (same "overlap refusal gone"
+            (p/sk-refusal-hit-p (refs cl) os (list 512 4096 4096 0 t) (nth 2 (car (refs r-os)))) nil)
+      (closed "overlap close" cl) (covs (list cl)))))
+;; Eagerly refused shape seen again under capture stays deferred with no new work.
+(def- ref-eager-capture ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (f1 (with tuned (w-fail (wo tuned) 'cublasLtMatmul 0 15)))
+         (r1 (ref-go (quiet f1) dims))
+         (q (quiet (with r1 (w-st (w-st (wo r1) 'capturing t) 'capturing-gid 2))))
+         (u (ref-go q dims)))
+    (progn
+      (same "eager refusal blocks capture"
+            (list (l/cuda-llm-ret u) (l/cuda-llm-error u) (length (calls u 'cublasLtMatmul))
+                  (length (calls u 'mark-graph-failed))) (list nil nil 0 0))
+      (same "capture keeps one refusal" (length (refs u)) 1)
+      (closed "eager capture" (with u (w-st (wo u) 'capturing nil))) (covs (list u)))))
+;; Two kinds of one shape on one stream are distinct refusals.
+(def- ref-two-kinds ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (tuned1 (ref-set-kind tuned 1))
+         (f1 (with tuned1 (w-fail (wo tuned1) 'cublasLtMatmul 0 15)))
+         (r1 (ref-go (quiet f1) dims))
+         (tuned2 (ref-set-kind r1 2))
+         (f2 (with tuned2 (w-fail (wo tuned2) 'cublasLtMatmul 0 15)))
+         (r2 (ref-go (quiet f2) dims))
+         (r3 (ref-go (quiet r2) dims)))
+    (progn
+      (same "first kind refused" (length (refs r1)) 1)
+      (same "second kind runs" (length (calls r2 'cublasLtMatmul)) 1)
+      (same "both kinds refused" (length (refs r2)) 2)
+      (same "both kinds block" (length (calls r3 'cublasLtMatmul)) 0)
+      (closed "two kinds" r3) (covs (list r3)))))
+;; Two shapes share nothing: dropping one leaves the other.
+(def- ref-drop-multi ((sigs map)) -> map
+  (let* ((k1 (list 512 4096 4096 0 t)) (k2 (list 512 4097 4096 0 t))
+         (rs (p/sk-refusal-add (p/sk-refusal-add nil 1 k1 5) 1 k2 5))
+         (dropped (p/sk-refusal-drop-shape rs k1)))
+    (progn
+      (same "two shapes before drop" (length rs) 2)
+      (same "one shape after drop" (length dropped) 1)
+      (chk "other shape kept" (p/sk-refusal-hit-p dropped 1 k2 5))
+      (same "dropped shape gone" (p/sk-refusal-hit-p dropped 1 k1 5) nil)
+      (covs nil))))
+;; Status 14 is an error like 7, not a deferral like 15.
+(def- ref-status14 ((sigs map)) -> map
+  (let* ((w (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                   "ALIEN_ML_SK_PREFER_F32_INPLACE" "1"))
+         (dims (list 512 4096 4096))
+         (tuned (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (f14 (with tuned (w-fail (wo tuned) 'cublasLtMatmul 0 14)))
+         (r14 (ref-go (quiet f14) dims))
+         (tuned-c (ref-go (ok-l (start w) "XFORM_STATIC_WEIGHTS 1" nil) dims))
+         (q (quiet (with tuned-c (w-st (w-st (wo tuned-c) 'capturing t) 'capturing-gid 2))))
+         (u14 (ref-go (with q (w-fail (wo q) 'cublasLtMatmul 0 14)) dims)))
+    (progn
+      (same "eager status 14 fails"
+            (list (l/cuda-llm-ret r14) (l/cuda-llm-error r14) (length (calls r14 'mark-graph-failed)))
+            (list (cons 'ok nil) (cons "ERR_CUDA" "XFORM_GEMM cuBLASLt plan failed: status: 14") 1))
+      (same "eager status 14 no refusal" (length (refs r14)) 0)
+      (same "capture status 14 fails"
+            (list (l/cuda-llm-ret u14) (l/cuda-llm-error u14) (length (calls u14 'mark-graph-failed)))
+            (list (cons 'ok nil) (cons "ERR_CUDA" "XFORM_GEMM cuBLASLt plan failed: status: 14") 1))
+      (same "capture status 14 no refusal" (length (refs u14)) 0)
+      (closed "status 14 eager" r14)
+      (closed "status 14 capture" (with u14 (w-st (wo u14) 'capturing nil)))
+      (covs (list r14 u14)))))
+;; Folds 64 distinct shapes through the pure table: the table holds exactly 64 then clears on the 65th.
+(def- ref-cap64 ((i i64) (rs list)) -> list
+  (if (fx>= i 64) rs (ref-cap64 (fx+ i 1) (p/sk-refusal-add rs 1 (list 512 (+ 4096 i) 4096 0 t) 5))))
+;; Folds 65 distinct shapes through the pure refusal table: the total is cleared once the cap is reached.
+(def- ref-cap ((i i64) (rs list)) -> list
+  (if (fx>= i 65) rs (ref-cap (fx+ i 1) (p/sk-refusal-add rs 1 (list 512 (+ 4096 i) 4096 0 t) 5))))
+;; Runs 65 distinct shapes, tuning each one eagerly and faulting its next run: cover the refusal cap end to end.
+(def- cap-shapes ((c0 (l/LlmCtx World)) (i i64)) -> (l/LlmCtx World)
+  (if (fx>= i 65)
+    c0
+    (let* ((dims (list 512 (+ 4096 i) 4096))
+           (t (ref-go (with c0 (put (wo c0) 'fail (map))) dims))
+           (f (ref-go (with (quiet t) (w-fail (wo t) 'cublasLtMatmul 0 15)) dims)))
+      (cap-shapes f (fx+ i 1)))))
+;; Lt status 15 (not supported) is not a failure: an eager refusal backs off for that stream and shape, a capture
+;; refusal defers without backing off so a later eager call retries Lt, a destroyed stream's refusals are forgotten,
+;; and past 64 refusals the table starts over.
+(def- t-skinny-refusal ((sigs map)) -> map
+  (let* ((add1 (p/sk-refusal-add nil 3 (list 512 4096 4096 0 t) 5))
+         (add2 (p/sk-refusal-add add1 3 (list 512 4096 4096 0 t) 5))
+         (add3 (p/sk-refusal-add add1 4 (list 512 4096 4096 0 t) 5))
+         (drop (p/sk-refusal-drop add3 3))
+         (both (p/sk-refusal-add (p/sk-refusal-add nil 1 (list 512 4096 4096 0 t) 5) 1
+                                 (list 512 4096 4096 0 t) 1))
+         (dropped-shape (p/sk-refusal-drop-shape both (list 512 4096 4096 0 t)))
+         (cap64 (ref-cap64 0 nil))
+         (cap65 (p/sk-refusal-add cap64 1 (list 512 4160 4096 0 t) 5))
+         (cap (ref-cap 0 nil))
+         (final (cap-shapes (ok-l (start (w-env (w-tens (world0 sigs) '((6 0 2097152) (7 0 16777216) (8 0 2097152)))
+                                            "ALIEN_ML_SK_PREFER_F32_INPLACE" "1")) "XFORM_STATIC_WEIGHTS 1" nil) 0)))
+    (progn
+      (chk "pure refusal table" (and (not (p/sk-refusal-hit-p nil 3 (list 512 4096 4096 0 t) 5))
+                                  (p/sk-refusal-hit-p add1 3 (list 512 4096 4096 0 t) 5)
+                                  (not (p/sk-refusal-hit-p add1 4 (list 512 4096 4096 0 t) 5))
+                                  (same "pure add idempotent" (length add2) 1)
+                                  (same "pure per-stream add" (length add3) 2)
+                                  (same "pure forget-stream" drop (list (list 4 (list 512 4096 4096 0 t) 5)))
+                                  (same "pure two kinds" (length both) 2)
+                                  (chk "pure kind distinguished"
+                                       (and (p/sk-refusal-hit-p both 1 (list 512 4096 4096 0 t) 5)
+                                            (p/sk-refusal-hit-p both 1 (list 512 4096 4096 0 t) 1)
+                                            (not (p/sk-refusal-hit-p both 1 (list 512 4096 4096 0 t) 2))))
+                                  (same "pure drop-shape" dropped-shape nil)
+                                  (same "pure exact 64" (length cap64) 64)
+                                  (chk "pure 64 remembered"
+                                       (and (p/sk-refusal-hit-p cap64 1 (list 512 4096 4096 0 t) 5)
+                                            (p/sk-refusal-hit-p cap64 1 (list 512 4159 4096 0 t) 5)))
+                                  (same "pure clear on 65th" (length cap65) 1)
+                                  (chk "pure 65th remembered"
+                                       (and (not (p/sk-refusal-hit-p cap65 1 (list 512 4096 4096 0 t) 5))
+                                            (p/sk-refusal-hit-p cap65 1 (list 512 4160 4096 0 t) 5)))
+                                  (same "pure cap" (length cap) 1)))
+      (union-maps (list (ref-eager sigs) (ref-capture sigs) (ref-forget-first sigs) (ref-no-build sigs)
+                        (ref-retune sigs) (ref-shape-status sigs) (ref-capture2 sigs) (ref-l1-close sigs)
+                        (ref-eager-capture sigs) (ref-two-kinds sigs) (ref-drop-multi sigs)
+                        (ref-status14 sigs))
+                  (covs (list final)))
+      (same "65 shapes cap at 64 refusals" (length (refs final)) 1)
+      (same "and plans stay flat" (len (get (get (l/llmctx-mods final) 'sk) 'plans)) 65)
+      (closed "refusal" final) (covs (list final)))))
+
 
 ;; ---- Llama-3 engine ----
 
@@ -2355,7 +2700,7 @@
     (union-maps
       (list (t-sampling sigs) (t-swiglu sigs) (t-streams sigs) (t-ownership sigs) (t-replays sigs) (t-per-thread sigs)
             (t-sampling-close sigs)
-            (t-argmax-ep sigs) (t-rl sigs) (t-lora sigs) (t-sym sigs) (t-topk sigs) (t-skinny sigs) (t-prefill sigs) (t-llama-eager sigs) (t-llama-step sigs)
+            (t-argmax-ep sigs) (t-rl sigs) (t-lora sigs) (t-sym sigs) (t-topk sigs) (t-skinny sigs) (t-prefill sigs) (t-skinny-refusal sigs) (t-llama-eager sigs) (t-llama-step sigs)
             (t-llama-errors sigs) (t-llama-checkpoints sigs) (t-llama-fuse sigs) (t-llama-share sigs) (t-llama-close sigs) (t-llama-scratch sigs)
             (t-kv-flow sigs) (t-positions sigs) (t-llama-routes sigs))
       (map))))

@@ -16,7 +16,8 @@
           smp-cexp-bits smp-plan-rep smp-plan-swiglu smp-ws-pick smp-tpz-plan smp-slots smp-ws-dyn topk-fast-mode
           topk-fast-plan sk-f32-mode sk-swiglu-arch-p sk-plan-argmax sk-plan-gemm sk-plan-f32 sk-plan-rope
           sk-plan-swiglu sk-lt-desc sk-tune-setup sk-prefill-ok-p sk-prefill-route sk-static-check sk-abba-reps
-          sk-abba-ratio sk-km-bytes sk-reclaim sk-heur-pick sk-plan-km-p sk-plan-lt-p sym-mode sym-plan lora-verb-id
+          sk-abba-ratio sk-km-bytes sk-reclaim sk-heur-pick sk-plan-km-p sk-plan-lt-p sk-refusal-hit-p sk-refusal-add
+          sk-refusal-drop sk-refusal-drop-shape sym-mode sym-plan lora-verb-id
           lora-plan-qlora lora-qlora-sched lora-plan-sgmv lora-scratch-policy rl-verb rl-parse-tok rl-plan rl-params
           rl-w4-chunk rl-fn-names l3-verb-id l3-shape l3-init-plan l3-init-err l3-init-decide l3-model-layout
           l3-mat-layout l3-concat-plan l3-hf-plan l3-hf-chunk l3-weight-table l3-weight-desc l3-hf-name l3-norm-range
@@ -595,6 +596,37 @@
            (e (mv mv eager nil s1)) (ns (length (cdr e))) (left (if (fx< ns 4) ns 4)) (room (fx- 128 (fx+ left ng)))
            (want (fx- 4 left)))
       (vec (car g) (car e) (cdr e) (if (fx> ns 4) (fx- ns 4) 0) (if (fx< room want) (if (fx< room 0) 0 room) want))))
+
+  ;; True when one stream-shape-kind Lt refusal is recorded: rs holds (stream shape kind) triples.
+  (def sk-refusal-hit-p ((rs list) (stream int) (key list) (kind i64)) -> bool
+    (let ((go (lambda (self xs) -> bool
+               (cond ((null xs) nil)
+                     ((and (= (nth 0 (car xs)) stream) (equal (nth 1 (car xs)) key)
+                           (= (nth 2 (car xs)) kind))
+                      t)
+                     (t (self self (cdr xs)))))))
+      (go go rs)))
+  ;; Records the refusal of one shape and plan kind on one stream, idempotently; past 64 refusals the table starts over,
+  ;; so it never grows without bound. A refusal always belongs to the stream that saw it. The 64-entry bound is
+  ;; context-wide: all streams share one table of 64.
+  (def sk-refusal-add ((rs list) (stream int) (key list) (kind i64)) -> list
+    (if (sk-refusal-hit-p rs stream key kind)
+      rs
+      (cons (list stream key kind) (if (fx>= (length rs) 64) nil rs))))
+  ;; Drops every refusal of one stream, for a destroyed handle that another stream may reuse.
+  (def sk-refusal-drop ((rs list) (stream int)) -> list
+    (let ((go (lambda (self xs acc) -> list
+               (cond ((null xs) (reverse acc))
+                     ((= (nth 0 (car xs)) stream) (self self (cdr xs) acc))
+                     (t (self self (cdr xs) (cons (car xs) acc)))))))
+      (go go rs nil)))
+  ;; Drops every refusal of one shape, for a plan that was reset: a retuned plan of another kind must run again.
+  (def sk-refusal-drop-shape ((rs list) (key list)) -> list
+    (let ((go (lambda (self xs acc) -> list
+               (cond ((null xs) (reverse acc))
+                     ((equal (nth 1 (car xs)) key) (self self (cdr xs) acc))
+                     (t (self self (cdr xs) (cons (car xs) acc)))))))
+      (go go rs nil)))
 
   ;; ---- symbolic GEMM ----
 
