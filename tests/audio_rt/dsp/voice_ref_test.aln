@@ -51,7 +51,7 @@
 ;; Compare both sample-rate tunings with live controls.
 (def- t-reverb () -> bool
   (and (reverb 44100 (list 1116 1188 1277 1356 1422 1491 1557 1617) (list 556 441 341 225) 23 nil)
-       (reverb 48000 (list 1214 1293 1389 1475 1547 1622 1694 1759) (list 605 480 371 244) 25 nil)))
+       (reverb 48000 (list 1214 1293 1389 1475 1547 1622 1694 1760) (list 605 480 371 244) 25 nil)))
 ;; At half-scale freeze blocks the input to the combs. With full wet and width, the first comb
 ;; tap goes through four sign inversions and reappears at its own channel's delay with gain 3 * 0.015.
 (def- freeze-first-taps ((fused bool) (freeze f64) (gain f64)) -> bool

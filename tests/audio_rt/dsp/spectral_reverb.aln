@@ -4,12 +4,14 @@
   (import result :as res)
   (import num.dsp_spectral :as dsx)
   (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_reverb :as nrv)
   (import audio_rt.nodes_spectral :as nsp)
   (import audio_rt.kernels_w4 :as kw4)
   (import audio_rt.emit_wasm :as ew)
-  (import audio_rt_ref_helpers :only (start channel apply-tables repeat-block))
-  (import audio_rt_test_helpers :only (take-n rep-f))
-  (import dsp.sample_helpers :only (drop-n vec-samples max-abs hostile-samples impulse lists-max-err lists-max-err-of-vec))
+  (import audio_rt_ref_helpers :only (start start-ok setp collect near-abs channel apply-tables repeat-block))
+  (import audio_rt_test_helpers :only (take-n rep-f fabs))
+  (import dsp.sample_helpers :only (drop-n sample-vector vec-samples max-abs hostile-samples impulse
+                                    lists-max-err lists-max-err-of-vec))
   (import dsp.spectral_common :only (mk-sig check-all-backends))
   (export t-w4-conv-reverb t-freeverb-and-w10a)
 
@@ -72,6 +74,131 @@
            (check-all-backends p-full-f p-full-u 48000)
            (check-all-backends p-dyn-f p-dyn-u 48000))))
 
+  ;; Scale a canonical 44.1 kHz Freeverb delay + `spread` (`0` = L, `23` = R) to `sr` via exact integer floor.
+  (def- ref-scale-delay ((d44 i64) (spread i64) (sr i64)) -> i64
+    (fx/ (fx* (fx+ d44 spread) sr) 44100))
+
+  ;; Accumulate one damped comb stage (`d` frames, feedback `fb`, LP coeff `d1`) into `acc` over `0..n-1`.
+  (def- ref-comb-loop ((mono f64-vec) (d i64) (fb f64) (d1 f64) (d2 f64) (lp f64) (i i64) (n i64)
+                       (hist !f64-vec) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      acc
+      (let* ((tap (if (fx< i d) 0.0 (f64-vec-ref hist (fx- i d))))
+             (lp1 (f64+ (f64* d1 lp) (f64* d2 tap)))
+             (wr (f64+ (f64-vec-ref mono i) (f64* fb lp1)))
+             (prev (f64-vec-ref acc i)))
+        (ref-comb-loop mono d fb d1 d2 lp1 (fx+ i 1) n (f64-vec-set hist i wr)
+                       (f64-vec-set acc i (f64+ prev tap))))))
+
+  ;; Run one Schroeder-Moorer Freeverb allpass stage (`d` frames, gain `0.5`) over `0..n-1`.
+  (def- ref-ap-loop ((xin f64-vec) (d i64) (i i64) (n i64) (hist !f64-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((b (if (fx< i d) 0.0 (f64-vec-ref hist (fx- i d))))
+             (x (f64-vec-ref xin i)))
+        (ref-ap-loop xin d (fx+ i 1) n (f64-vec-set hist i (f64+ x (f64* 0.5 b)))
+                     (f64-vec-set out i (f64- b x))))))
+
+  ;; Sum parallel damped comb stages with 44.1 kHz base tunings `ds` on `mono`.
+  (def- ref-comb-bank ((ds (list i64)) (mono f64-vec) (spread i64) (sr i64) (fb f64) (d1 f64)
+                       (acc !f64-vec)) -> f64-vec
+    (if (null ds)
+      acc
+      (let ((n (f64-vec-len mono)) (d (ref-scale-delay (car ds) spread sr)))
+        (ref-comb-bank (cdr ds) mono spread sr fb d1
+                       (ref-comb-loop mono d fb d1 (f64- 1.0 d1) 0.0 0 n (f64-vec-make n 0.0) acc)))))
+
+  ;; Run series allpass stages with 44.1 kHz base tunings `ds` on `x`.
+  (def- ref-ap-chain ((ds (list i64)) (x f64-vec) (spread i64) (sr i64)) -> f64-vec
+    (if (null ds)
+      x
+      (let ((n (f64-vec-len x)) (d (ref-scale-delay (car ds) spread sr)))
+        (ref-ap-chain (cdr ds) (ref-ap-loop x d 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)) spread sr))))
+
+  ;; Clean-room wet channel response for comb list `combs` followed by the 4 Freeverb allpasses (`556..225`).
+  (def- ref-freeverb-wet-for ((combs (list i64)) (mono f64-vec) (sr i64) (spread i64) (fb f64)
+                              (d1 f64)) -> f64-vec
+    (let ((n (f64-vec-len mono)))
+      (ref-ap-chain (list 556 441 341 225)
+                    (ref-comb-bank combs mono spread sr fb d1 (f64-vec-make n 0.0))
+                    spread sr)))
+
+  ;; Maximum `|got[off + i] - want[i]|` across `0 <= i < n` (`1.0e9` if any sample is non-finite).
+  (def- vec-slice-max-err ((got f64-vec) (off i64) (want f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n)
+      best
+      (let ((g (f64-vec-ref got (fx+ off i))) (w (f64-vec-ref want i)))
+        (if (not (f64= (f64- g g) 0.0))
+          1.0e9
+          (let ((e (fabs (f64- g w))))
+            (vec-slice-max-err got off want (fx+ i 1) n (if (f64> e best) e best)))))))
+
+  ;; Verify 2,560 frames (20 blocks >= 1,800 frames, spanning all 8 combs up to 1785 plus second-bounce
+  ;; damped comb feedback) against the independent scalar f64 recurrence at `sr` and `fused`.
+  (def- check-freeverb-recurrence ((sr i64) (fused bool)) -> bool
+    (let* ((blocks 20)
+           (n (fx* 128 blocks))
+           (combs8 (list 1116 1188 1277 1356 1422 1491 1557 1617))
+           (p (nrv/w5-freeverb-program-rate sr fused))
+           (st (setp p (start-ok p sr)
+                     (list (cons 0 0.75) (cons 1 0.25) (cons 2 0.5) (cons 3 0.375) (cons 4 0.625))))
+           (xl (sample-vector n (lambda ((i i64)) -> f64 (case i (0 1.0) (17 -0.375) (else 0.0)))))
+           (xr (sample-vector n (lambda ((i i64)) -> f64 (case i (3 0.625) (29 -0.5) (else 0.0)))))
+           (mono (sample-vector n (lambda ((i i64)) -> f64
+                                    (f64* 0.015 (f64+ (f64-vec-ref xl i) (f64-vec-ref xr i))))))
+           (fb (f64+ 0.7 (f64* 0.28 0.75)))
+           (d1 (f64* 0.4 0.25))
+           (yl (ref-freeverb-wet-for combs8 mono sr 0 fb d1))
+           (yr (ref-freeverb-wet-for combs8 mono sr 23 fb d1))
+           (w1 (f64* 1.5 (f64+ 0.5 (f64* 0.5 0.625))))
+           (w2 (f64* 1.5 (f64* 0.5 (f64- 1.0 0.625))))
+           (want-l (sample-vector n (lambda ((i i64)) -> f64
+                                      (f64+ (f64* 0.75 (f64-vec-ref xl i))
+                                            (f64+ (f64* w1 (f64-vec-ref yl i))
+                                                  (f64* w2 (f64-vec-ref yr i)))))))
+           (want-r (sample-vector n (lambda ((i i64)) -> f64
+                                      (f64+ (f64* 0.75 (f64-vec-ref xr i))
+                                            (f64+ (f64* w1 (f64-vec-ref yr i))
+                                                  (f64* w2 (f64-vec-ref yl i)))))))
+           (out (collect p st (list xl xr) 0 blocks (f64-vec-make (fx* 2 n) 0.0))))
+      (and (f64< (vec-slice-max-err out 0 want-l 0 n 0.0) 1.0e-6)
+           (f64< (vec-slice-max-err out n want-r 0 n 0.0) 1.0e-6))))
+
+  ;; Pin exact 48 kHz comb-8 arrival at frame 1760 (L: `1617 * 48000 / 44100 = 1760`) and frame 1785
+  ;; (R: `1640 * 48000 / 44100 = 1785.034 -> 1785`) across 1,920 frames by subtracting the 7-comb response.
+  (def- check-comb8-48k-tap ((fused bool)) -> bool
+    (let* ((blocks 15)
+           (n (fx* 128 blocks))
+           (combs8 (list 1116 1188 1277 1356 1422 1491 1557 1617))
+           (combs7 (list 1116 1188 1277 1356 1422 1491 1557))
+           (p (nrv/w5-freeverb-program-rate 48000 fused))
+           (st (setp p (start-ok p 48000) (list (cons 2 1.0) (cons 3 0.0) (cons 4 1.0))))
+           (xl (f64-vec-set (f64-vec-make n 0.0) 0 1.0))
+           (xr (f64-vec-make n 0.0))
+           (mono (f64-vec-set (f64-vec-make n 0.0) 0 0.015))
+           (yl8 (f64-vec-scale (ref-freeverb-wet-for combs8 mono 48000 0 0.84 0.2) 3.0))
+           (yr8 (f64-vec-scale (ref-freeverb-wet-for combs8 mono 48000 23 0.84 0.2) 3.0))
+           (yl7 (f64-vec-scale (ref-freeverb-wet-for combs7 mono 48000 0 0.84 0.2) 3.0))
+           (yr7 (f64-vec-scale (ref-freeverb-wet-for combs7 mono 48000 23 0.84 0.2) 3.0))
+           (out (collect p st (list xl xr) 0 blocks (f64-vec-make (fx* 2 n) 0.0))))
+      (and (fx= (ref-scale-delay 1617 0 48000) 1760)
+           (fx= (ref-scale-delay 1617 23 48000) 1785)
+           (f64< (vec-slice-max-err out 0 yl8 0 n 0.0) 1.0e-6)
+           (f64< (vec-slice-max-err out n yr8 0 n 0.0) 1.0e-6)
+           (near-abs (f64- (f64-vec-ref out 1759) (f64-vec-ref yl7 1759)) 0.0 1.0e-6)
+           (near-abs (f64- (f64-vec-ref out 1760) (f64-vec-ref yl7 1760)) 0.045 1.0e-6)
+           (near-abs (f64- (f64-vec-ref out (fx+ n 1784)) (f64-vec-ref yr7 1784)) 0.0 1.0e-6)
+           (near-abs (f64- (f64-vec-ref out (fx+ n 1785)) (f64-vec-ref yr7 1785)) 0.045 1.0e-6))))
+
+  ;; Clean-room Freeverb delay & recurrence verification across 48 kHz and 44.1 kHz (fused + unfused).
+  (def- t-freeverb-exact-delays () -> bool
+    (and (check-freeverb-recurrence 48000 t)
+         (check-freeverb-recurrence 48000 nil)
+         (check-freeverb-recurrence 44100 t)
+         (check-freeverb-recurrence 44100 nil)
+         (check-comb8-48k-tap t)
+         (check-comb8-48k-tap nil)))
+
   ;; 5. W5 Freeverb (tail energy, stereo spread, freeze, adversarial NaN/Inf/subnormal safety) & W10a music chain.
   (def t-freeverb-and-w10a () -> bool
     (let* ((pf (kw4/w5-freeverb t))
@@ -104,7 +231,8 @@
            (o10 (sc/sched-process p10f s10 nil 128))
            (o10b (sc/sched-process p10f (sc/schedout-state o10) nil 128))
            (m10 (max-abs (channel o10b 0) 0.0)))
-      (and (f64> ml 1.0e-4) (f64> mr 1.0e-4) (f64> diff-lr 1.0e-5)
+      (and (t-freeverb-exact-delays)
+           (f64> ml 1.0e-4) (f64> mr 1.0e-4) (f64> diff-lr 1.0e-5)
            (not (f64< bl 0.0))
            frz-eq
            (check-all-backends pf pu 48000)
