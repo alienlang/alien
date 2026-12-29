@@ -130,7 +130,9 @@
 ;; The hang (timeout, rc=124) and killed (rc=137) legs: both fail closed, keep their breadcrumbs, and
 ;; leave no sleep process behind. Stale breadcrumb files are removed first so a leftover from an earlier
 ;; run cannot pass this check, and the wall time must stay under eight seconds (the hang sleeps far
-;; longer), so a missing trap kill that let the sleep run out cannot pass. The hang fixture records its
+;; longer), so a missing trap kill that let the sleep run out cannot pass. On hosts without fractional
+;; sleep the supervisor's micro-pauses fall back to one second each, and the eight-second bound still
+;; leaves headroom for that slower teardown. The hang fixture records its
 ;; exact sleep pid inside its private leg directory, and only that pid is checked. Runs under
 ;; MLM_LEG_TIMEOUT_SECS=1, re-entered from --self-test.
 (def- hang-check ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -164,12 +166,33 @@
 ;; Whether pid is gone, polling briefly for a dying supervisor tree to finish teardown: the outer
 ;; timeout returns as soon as its own child dies, which can beat the supervisor's group kill by a few
 ;; milliseconds under load, so the check waits up to about a second for the recorded sleep to vanish
-;; instead of sampling once. A supervisor that never kills still fails after the wait.
+;; instead of sampling once. A supervisor that never kills still fails after the wait. Where fractional
+;; sleep is unsupported (BSD sleep takes only whole seconds), each pause returns at once and the poll
+;; spins fast to the same bound, so the fallback never makes a still-running sleep look gone.
 (def- wait-gone-p ((pid str) (tries i64)) -> bool (!fs-ro !exec)
   (cond
     ((pid-gone-p pid) t)
     ((fx<= tries 0) nil)
     (t (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-gone-p pid (fx- tries 1))))))
+
+;; Poll briefly for a pid file a failing leg had not written yet when the check sampled it: the leg
+;; writes "entered" before spawning the sleep whose pid it records, so between entered and sleep.pid a
+;; red run would otherwise skip the cleanup kill and leak a 25s sleep. Gives up after tries polls.
+(def- wait-pid ((path str) (tries i64)) -> (? str) (!fs-ro !exec !try)
+  (let ((pid (s/trim (sh/read-file-or path ""))))
+    (cond
+      ((not (null (s/parse-pos-int pid))) pid)
+      ((fx<= tries 0) nil)
+      (t
+       (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-pid path (fx- tries 1)))))))
+
+;; Kill a leaked recorded pid on a failed run, waiting briefly for the pid file when the check sampled
+;; too early (see wait-pid), so a failing run never leaves a 25s leg behind. True when a pid was found.
+(def- kill-leaked-pid ((path str) (pid str)) -> bool (!fs-ro !exec !try)
+  (let ((p (if (not (null (s/parse-pos-int pid))) pid (wait-pid path 40))))
+    (if (null p)
+      nil
+      (progn (sh/exec-cmd (list "kill" "-KILL" p) "") t))))
 
 ;; Outside cancellation: the hanging leg above runs with a fifteen second inner timeout inside an
 ;; outer two second timeout; the outer must report 124 within five seconds and the recorded leg sleep
@@ -194,9 +217,10 @@
     (if ok
       t
       (progn (print-err "[FAIL] ml_mobile leg pool outside-cancellation")
-             ;; A failed negative run must never leak its sleep: kill the recorded pid directly so the
-             ;; self-test itself cannot leave a sleep 25 behind for the next run to mistake.
-             (if (not (null (s/parse-pos-int pid))) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
+             ;; A failed negative run must never leak its sleep: wait briefly for a sleep pid the leg had
+             ;; not written yet, then kill it directly so the self-test itself cannot leave a sleep 25
+             ;; behind for the next run to mistake.
+             (kill-leaked-pid pid-path pid)
              nil))))
 
 ;; A leg that leaves a background child alive after normal exit: the orphan-bg fixture records its
@@ -217,96 +241,195 @@
       (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
                          "background child after normal exit is reaped")) t)
       (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool orphan-check")
-             (if (not (null (s/parse-pos-int bgpid))) (sh/exec-cmd (list "kill" "-KILL" bgpid) "") nil)
+             ;; A failed run must never leak its background sleep: wait briefly for a pid the fixture had
+             ;; not written yet, then kill it so it cannot leak into the next run.
+             (kill-leaked-pid bg-path bgpid)
              nil))))
 
 ;; Child for the no-setsid fallback check: valid must pass and hang must time out with no leftover
-;; sleep, both under a PATH with no setsid. Runs under MLM_LEG_TIMEOUT_SECS=1 from no-setsid-check.
+;; sleep, both under the restricted 15-tool minimal PATH allowlist built by no-setsid-check (no setsid).
+;; Stale breadcrumb files are removed first so a leftover from an earlier run cannot pass this check,
+;; and entered must be present so a hang leg that never started cannot pass on pid-gone alone. Runs
+;; under MLM_LEG_TIMEOUT_SECS=1 from no-setsid-check. Where fractional sleep is unsupported the
+;; gone-poll spins fast to the same bound (see wait-gone-p), so no wall-clock headroom is needed here.
 (def- no-setsid-run ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((rs (pool/run-legs script dir nil (fixture-specs (list "valid" "hang"))))
-         (v (pool/leg-of rs "valid")) (h (pool/leg-of rs "hang"))
+  (let* ((entered-path (cat (pool/leg-dir dir "hang") "/entered"))
          (pid-path (cat (pool/leg-dir dir "hang") "/sleep.pid"))
+         (_ (sh/exec-cmd (list "rm" "-f" entered-path pid-path) ""))
+         (rs (pool/run-legs script dir nil (fixture-specs (list "valid" "hang"))))
+         (v (pool/leg-of rs "valid")) (h (pool/leg-of rs "hang"))
+         (entered (sh/file-p entered-path))
          (pid (s/trim (sh/read-file-or pid-path "")))
          (gone (and (not (null (s/parse-pos-int pid))) (wait-gone-p pid 20)))
          (ok (and (at v 5) (fx= (pool/leg-count v) 1048577) (fx= (pool/leg-extra v) 7)
                   (null (at h 5)) (fx= (pool/leg-count h) 1)
-                  (s/contains (at h 6) "timed out") gone)))
+                  (s/contains (at h 6) "timed out") entered gone)))
     (if ok
       (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
                          "legs run without setsid via process-group fallback")) 0)
       (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool no-setsid-run")
-             (if (not (null (s/parse-pos-int pid))) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
+             (print-err "note: no-setsid-run ran under the restricted 15-tool minimal PATH allowlist (no setsid)")
+             (kill-leaked-pid pid-path pid)
              1))))
 
-;; Parent for the no-setsid check: builds a PATH with symlinks to every /usr/bin and /bin entry
-;; except setsid, then runs no-setsid-run under it. A supervisor that always requires setsid fails
-;; the valid leg with command not found, so only the verified set -m fallback passes. The bindir is
-;; removed after the run so the scratch keeps no 1,300 symlinks.
+;; The 15 tool names linked into the minimal no-setsid PATH: the singles the legs, the supervisor and
+;; the pid probes resolve through PATH, plus the timeout/gtimeout and nproc/getconf pairs, where either
+;; member of a pair suffices (find-timeout and nproc each already fall back across the pair).
+(def- ns-tools () -> (list str)
+  (list "sh" "sleep" "timeout" "gtimeout" "nproc" "getconf" "ps" "kill" "rm" "mkdir" "chmod" "ln" "cat" "env" "true"))
+
+;; Resolve one tool with sh/which, which searches /usr/bin, /bin and /usr/local/bin and then the validated
+;; absolute entries of the caller's PATH (so Homebrew /opt/homebrew/bin/gtimeout, Nix, or ~/.local/bin
+;; tools resolve), and symlink it into bindir. setsid is never in ns-tools, so it is never linked.
+(def- ns-link-tool ((bindir str) (t str)) -> bool (!fs-ro !exec)
+  (let ((src (sh/which t)))
+    (if (null src)
+      nil
+      (let ((r (sh/exec-cmd (list "ln" "-s" src (cat bindir (cat "/" t))) "")))
+        (fx= (at r 0) 0)))))
+
+;; Link every resolvable tool in tools into bindir, returning the ones that did not resolve or link.
+(def- ns-link-all ((bindir str) (tools (list str)) (missing (list str))) -> (list str) (!fs-ro !exec)
+  (cond
+    ((null tools) missing)
+    ((ns-link-tool bindir (car tools))
+     (ns-link-all bindir (cdr tools) missing))
+    (t (ns-link-all bindir (cdr tools) (cons (car tools) missing)))))
+
+;; Drop one name from a missing list, keeping order.
+(def- ns-drop ((xs (list str)) (a str) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) a) (ns-drop (cdr xs) a acc))
+    (t (ns-drop (cdr xs) a (cons (car xs) acc)))))
+
+;; Keep only the missing tools that still make setup incomplete: a timeout pair member is excused when the
+;; other resolved, likewise for nproc/getconf; a single missing tool (such as sleep) stays named, and two
+;; missing pair members stay named together.
+(def- ns-missing ((missing (list str))) -> (list str)
+  (let* ((m1 (if (and (member "timeout" missing) (not (member "gtimeout" missing)))
+               (ns-drop missing "timeout" nil) missing))
+         (m2 (if (and (member "gtimeout" m1) (not (member "timeout" m1)))
+               (ns-drop m1 "gtimeout" nil) m1))
+         (m3 (if (and (member "nproc" m2) (not (member "getconf" m2)))
+               (ns-drop m2 "nproc" nil) m2))
+         (m4 (if (and (member "getconf" m3) (not (member "nproc" m3)))
+               (ns-drop m3 "getconf" nil) m3)))
+    m4))
+
+;; Parent for the no-setsid check: builds a PATH with symlinks to the 15 tools above (resolved through
+;; sh/which against /usr/bin, /bin, /usr/local/bin and the caller's validated PATH entries), with setsid
+;; guaranteed absent, then runs no-setsid-run under it. A supervisor that always requires setsid fails the
+;; valid leg with command not found, so only the verified set -m fallback passes. Setup failure, whether
+;; a visible setsid or a missing required tool, aborts before any leg runs, with the missing tool named.
+;; The bindir and run directories are with-temp-dir-ins: with-temp-dir-in removes them on normal return
+;; and on Alien exceptions from the thunk, but not on external POSIX signals such as INT or TERM.
 (def- no-setsid-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
-  (let* ((bindir (cat dir "/no-setsid-bin"))
-         (cdir (cat dir "/no-setsid-run"))
-         (_mkdir (sh/mkdir-p bindir))
-         (setup (sh/exec-cmd (list "sh" "-c"
-                                   "for f in /usr/bin/* /bin/*; do [ -e \"$f\" ] || continue; b=$(basename \"$f\"); if [ \"$b\" = setsid ]; then continue; fi; if [ ! -e \"$1/$b\" ]; then ln -s \"$f\" \"$1/$b\" 2>/dev/null; fi; done; [ ! -e \"$1/setsid\" ]"
-                                   "sh" bindir) ""))
-         (_mkdir2 (sh/mkdir-p cdir))
-         (t0 (sys-time-ns))
-         (r (sh/exec-env (list (cons "PATH" bindir) (cons "MLM_LEG_TIMEOUT_SECS" "1"))
-                         (list "build/alien-run" "--lib-dir" "lib" script "--no-setsid" script cdir) ""))
-         (t1 (sys-time-ns))
-         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
-         (_cleanup (sh/exec-cmd (list "rm" "-rf" bindir) ""))
-         (ok (and (fx= (at setup 0) 0) (fx= (at r 0) 0) (fx< dt 60000)
-                  (s/contains (at r 1) "legs run without setsid"))))
-    (if ok
-      (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
-                         "no-setsid parent check (minimal PATH fallback)")) t)
-      (progn (print-err "[FAIL] ml_mobile leg pool no-setsid-check")
-             (if (not (equal (at r 1) "")) (print-err (s/rstrip-nl (at r 1))) nil)
-             (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) nil)
-             (if (not (fx= (at setup 0) 0)) (print-err "[FAIL] minimal PATH setup left setsid visible") nil)
-             nil))))
+  (let ((_mk (sh/mkdir-p dir)))
+    (sh/with-temp-dir-in dir "no-setsid-bin-"
+      (lambda (bindir)
+        (sh/with-temp-dir-in dir "no-setsid-run-"
+          (lambda (cdir)
+            (let* ((missing (ns-missing (ns-link-all bindir (ns-tools) nil)))
+                   (_rm-setsid (sh/exec-cmd (list "rm" "-f" (cat bindir "/setsid")) ""))
+                   (setsid-visible (sh/file-p (cat bindir "/setsid"))))
+              (cond
+                (setsid-visible
+                 (progn (print-err (cat "[FAIL] ml_mobile leg pool no-setsid-check: "
+                                         "setsid must not be visible in the minimal PATH")) nil))
+                ((not (null missing))
+                 (progn (print-err (cat "[FAIL] ml_mobile leg pool no-setsid-check: "
+                                         "minimal PATH setup is missing required tool(s): "
+                                         (s/join-nonempty missing ", "))) nil))
+                (t (let* ((t0 (sys-time-ns))
+                          (r (sh/exec-env (list (cons "PATH" bindir) (cons "MLM_LEG_TIMEOUT_SECS" "1"))
+                                          (list "build/alien-run" "--lib-dir" "lib" script "--no-setsid" script cdir) ""))
+                          (t1 (sys-time-ns))
+                          (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+                          (ok (and (fx= (at r 0) 0) (fx< dt 60000)
+                                   (s/contains (at r 1) "legs run without setsid"))))
+                     (if ok
+                       (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                                          "no-setsid parent check (minimal PATH fallback)")) t)
+                       (progn (print-err "[FAIL] ml_mobile leg pool no-setsid-check")
+                              (print-err "note: no-setsid-run ran under the restricted 15-tool minimal PATH allowlist (no setsid)")
+                              (if (not (equal (at r 1) "")) (print-err (s/rstrip-nl (at r 1))) nil)
+                              (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) nil)
+                              nil))))))))))))
+
+;; Whether pid is dead by kill -0 failing without EPERM, with no sleep-comm heuristic: the slowed
+;; wrapper is a shell, not a sleep, so pid-gone-p (which treats a non-sleep comm as recycled and hence
+;; gone) would call a live wrapper dead. A recycled pid errs toward alive here, which fails closed.
+(def- pid-dead-p ((pid str)) -> bool !exec
+  (let* ((r (sh/exec-cmd (list "kill" "-0" pid) ""))
+         (rc (at r 0)) (err (at r 2)))
+    (and (not (fx= rc 0))
+         (not (s/contains err "Operation not permitted"))
+         (not (s/contains err "Permission denied")))))
+
+;; Poll for the fate of a slowed wrapper: the hanging leg's entered file proves the leg started, while a
+;; dead wrapper pid proves no leg could have started. Polling stops on either (leak or kill) and otherwise
+;; gives up at tries, so a wrapper that neither started nor died fails closed. Returns #(entered dead).
+(def- slow-fate ((entered-path str) (stamp-path str) (tries i64)) -> (vec any) (!fs-ro !exec !try)
+  (let* ((entered (sh/file-p entered-path))
+         (wpid (s/trim (sh/read-file-or stamp-path "")))
+         (dead (and (not (null (s/parse-pos-int wpid))) (pid-dead-p wpid))))
+    (if (or entered dead (fx<= tries 0))
+      (vec entered dead)
+      (progn (sh/exec-cmd (list "sleep" "0.05") "") (slow-fate entered-path stamp-path (fx- tries 1))))))
 
 ;; Slowed session start interrupted by SIGINT: a setsid wrapper sleeps 2s before exec'ing the real
 ;; setsid, so an outer INT at 1s lands in the fork-to-setsid window where no group named by the child
 ;; pid exists yet. Only teardown that kills the child pid directly (not a group kill that would fail
-;; with ESRCH) stops the wrapper before the leg starts. The parent reuses the --cancel child, waits 3s
-;; past the wrapper delay so a leaked leg is provable, and requires the outer 124 plus no entered file
-;; (or a gone pid). A failed run kills the recorded pid so it cannot leak. Skips without system setsid.
+;; with ESRCH) stops the wrapper before the leg starts. The wrapper stamps its own pid before sleeping,
+;; and the parent requires the stamp so a slow launch cannot pass vacuously; it then polls for the
+;; wrapper's death (or the leg's entered file) instead of sleeping a fixed 3s, so the passing path costs
+;; the outer second plus one poll. Once entered exists the recorded sleep pid must be present and
+;; verified gone. A failed run kills the recorded pid so it cannot leak. Skips without system setsid.
+;; The wrapper directory is a with-temp-dir-in: with-temp-dir-in removes it on normal return and on Alien
+;; exceptions from the thunk, but not on external POSIX signals such as INT or TERM. An unset PATH falls back to
+;; /usr/bin:/bin so the wrapper, supervisor and inner shells still find sleep.
 (def- slow-start-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (if (not (sh/exec-p "/usr/bin/setsid"))
     (progn (print "[SKIP] ml_mobile leg pool self-test: slowed session start (no system setsid)") t)
-    (let* ((wrapper (cat dir "/slow-setsid-bin"))
-           (cdir (cat dir "/slow-start"))
-           (_mkdir (sh/mkdir-p wrapper))
-           (wpath (cat wrapper "/setsid"))
-           (_w (write-file wpath "#!/bin/sh\nsleep 2\nexec /usr/bin/setsid \"$@\"\n"))
-           (_c (sh/chmod 493 wpath))
-           (entered-path (cat (pool/leg-dir cdir "hang") "/entered"))
-           (pid-path (cat (pool/leg-dir cdir "hang") "/sleep.pid"))
-           (_rm (sh/exec-cmd (list "rm" "-f" entered-path pid-path) ""))
-           (_mkdir2 (sh/mkdir-p cdir))
-           (old-path (or (sh/getenv "PATH") ""))
-           (new-path (if (equal old-path "") wrapper (cat wrapper (cat ":" old-path))))
-           (t0 (sys-time-ns))
-           (r (sh/exec-env (list (cons "PATH" new-path) (cons "MLM_LEG_TIMEOUT_SECS" "15"))
-                           (list "timeout" "-k" "2" "-s" "INT" "1"
-                                 "build/alien-run" "--lib-dir" "lib" script "--cancel" script cdir) ""))
-           (t1 (sys-time-ns))
-           (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
-           (_wait (sh/exec-cmd (list "sleep" "3") ""))
-           (entered (sh/file-p entered-path))
-           (pid (s/trim (sh/read-file-or pid-path "")))
-           (gone (and (not (null (s/parse-pos-int pid))) (wait-gone-p pid 20)))
-           (no-leg (or (not entered) (not (sh/file-p pid-path)) gone))
-           (ok (and (fx= (at r 0) 124) (fx< dt 6000) no-leg))
-           (_cleanup (sh/exec-cmd (list "rm" "-rf" wrapper) "")))
-      (if ok
-        (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
-                           "slowed session start killed by SIGINT before setsid")) t)
-        (progn (print-err "[FAIL] ml_mobile leg pool slowed-session-start")
-               (if (not (null (s/parse-pos-int pid))) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
-               nil)))))
+    (let ((_mk (sh/mkdir-p dir)))
+      (sh/with-temp-dir-in dir "slow-setsid-bin-"
+        (lambda (wrapper)
+          (sh/with-temp-dir-in dir "slow-start-"
+            (lambda (cdir)
+              (let* ((wpath (cat wrapper "/setsid"))
+                     (_w (write-file wpath "#!/bin/sh\nprintf '%s' \"$$\" > \"$MLM_SLOW_WRAPPER_STAMP\"\nsleep 2\nexec /usr/bin/setsid \"$@\"\n"))
+                     (_c (sh/chmod 493 wpath))
+                     (stamp-path (cat wrapper "/wrapper-started"))
+                     (entered-path (cat (pool/leg-dir cdir "hang") "/entered"))
+                     (pid-path (cat (pool/leg-dir cdir "hang") "/sleep.pid"))
+                     (old-path (or (sh/getenv "PATH") ""))
+                     (new-path (if (equal old-path "") (cat wrapper ":/usr/bin:/bin") (cat wrapper (cat ":" old-path))))
+                     (t0 (sys-time-ns))
+                     (r (sh/exec-env (list (cons "PATH" new-path) (cons "MLM_LEG_TIMEOUT_SECS" "15")
+                                          (cons "MLM_SLOW_WRAPPER_STAMP" stamp-path))
+                                     (list "timeout" "-k" "2" "-s" "INT" "1"
+                                           "build/alien-run" "--lib-dir" "lib" script "--cancel" script cdir) ""))
+                     (t1 (sys-time-ns))
+                     (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+                     (started (sh/file-p stamp-path))
+                     (fate (slow-fate entered-path stamp-path 40))
+                     (entered (at fate 0))
+                     (wrapper-dead (at fate 1))
+                     (pid (s/trim (sh/read-file-or pid-path "")))
+                     (gone (and (not (null (s/parse-pos-int pid))) (pid-gone-p pid)))
+                     (no-leg (or (and (not entered) wrapper-dead)
+                                 (and entered (sh/file-p pid-path) gone)))
+                     (ok (and (fx= (at r 0) 124) (fx< dt 6000) started no-leg)))
+                (if ok
+                  (progn (if entered
+                             (print (cat "[PASS] ml_mobile leg pool self-test: "
+                                        "slowed session start: leg entered, recorded sleep is gone"))
+                             (print (cat "[PASS] ml_mobile leg pool self-test: "
+                                        "slowed session start killed by SIGINT before setsid"))) t)
+                  (progn (print-err "[FAIL] ml_mobile leg pool slowed-session-start")
+                         (kill-leaked-pid pid-path pid)
+                         nil))))))))))
 
 ;; Exercise invalid markers through real children, alongside an ordinary failure with skips. The
 ;; timeout and kill legs run in a child process under MLM_LEG_TIMEOUT_SECS=1; the fold and probe

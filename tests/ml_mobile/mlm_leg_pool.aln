@@ -80,8 +80,8 @@
   ;; without job control: it launches the leg detached with stdin from /dev/null, and on TERM, INT or HUP
   ;; it kills that sub-group (never kill -TERM -- -$pid, which dash rejects). It ports the race-free
   ;; supervisor contract of lib/devtools_mods/proc_group.aln (supervisor-sh): traps only record the
-  ;; signal, a polling loop notices it after a short startup backoff (0.005s for the first four polls,
-  ;; then 0.1s) instead of a blocking wait, and teardown
+  ;; signal, a polling loop notices it after a short ramped startup backoff (0.005s for the first four
+  ;; polls, 0.02s for the next three, 0.05s for the next two, then 0.1s) instead of a blocking wait, and teardown
   ;; kills the child pid directly while no group named by the child pid exists yet (between the
   ;; fork and the setsid(2) completing, when the group does not exist and kill -TERM -$pid would fail
   ;; with ESRCH) and promotes to a group kill once the child owns its group, then escalates TERM then
@@ -98,6 +98,8 @@
          " else kill -0 \"$1\" 2>/dev/null; fi; };"
          " _nap() { sleep 0.005 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1; };"
          " _k=0; _pause() { _k=$((_k+1)); if [ \"$_k\" -le 4 ]; then sleep 0.005 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1;"
+         " elif [ \"$_k\" -le 7 ]; then sleep 0.02 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1;"
+         " elif [ \"$_k\" -le 9 ]; then sleep 0.05 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1;"
          " else sleep 0.1 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1; fi; };"
          " _teardown() { _i=0; while [ \"$_i\" -lt 50 ]; do _a=0; _g=0;"
          " _pid_live_p \"$pid\" && _a=1; kill -0 -\"$pid\" 2>/dev/null && _g=1;"
