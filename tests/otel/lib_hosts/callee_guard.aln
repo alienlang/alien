@@ -1,0 +1,111 @@
+;;; Call guards that make a native host notice a library export that breaks the C calling convention.
+;;;
+;;; guard_NAME takes NAME's arguments, fills every callee-saved register with its own sentinel, calls NAME, and traps
+;;; unless all of them and the stack pointer survived. A host leaf cannot check this itself: it saves the registers it
+;;; uses and reloads them after the call. Assembly is the only way to name them. The trap ends the process with a
+;;; signal, so it cannot be mistaken for one of the host's exit codes.
+(module lib_hosts.callee_guard
+  (export build-guards check-guard-faults)
+  (import sh :as sh)
+
+  ;; Render each element of a list to a string.
+  (def- (each a) ((f (fn (a) str)) (xs (list a))) -> (list str)
+    (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; Render each element and join the results into one assembly fragment.
+  (def- (render a) ((f (fn (a) str)) (xs (list a))) -> str (string-join (each f xs) ""))
+
+  ;; The x86-64 System V callee-saved registers, each with a distinct full-width sentinel.
+  (def- x64-saved () -> (list (pair str str))
+    (list (cons "rbx" "$0x5a5a0001000000b1") (cons "rbp" "$0x5a5a0001000000b2") (cons "r12" "$0x5a5a0001000000c2")
+          (cons "r13" "$0x5a5a0001000000c3") (cons "r14" "$0x5a5a0001000000c4") (cons "r15" "$0x5a5a0001000000c5")))
+
+  ;; The x86-64 guard, for up to six integer arguments. The slot at the stack pointer holds that slot's own address, so
+  ;; a moved stack pointer is seen without trusting any register. The slot also aligns the stack for the call.
+  (def- x64-guard ((name str) (fault str)) -> str
+    (let ((regs (x64-saved)))
+      (cat ".globl guard_" name "\nguard_" name ":\n"
+           (render (lambda ((r (pair str str))) -> str (cat "  pushq %" (car r) "\n")) regs)
+           "  subq $8, %rsp\n  movq %rsp, (%rsp)\n"
+           (render (lambda ((r (pair str str))) -> str (cat "  movabsq " (cdr r) ", %" (car r) "\n")) regs)
+           "  call " name "\n" fault "  cmpq %rsp, (%rsp)\n  jne 1f\n"
+           (render (lambda ((r (pair str str))) -> str
+                     (cat "  movabsq " (cdr r) ", %rcx\n  cmpq %rcx, %" (car r) "\n  jne 1f\n")) regs)
+           "  addq $8, %rsp\n"
+           (render (lambda ((r (pair str str))) -> str (cat "  popq %" (car r) "\n")) (reverse regs))
+           "  ret\n1:\n  ud2\n")))
+
+  ;; Load the AArch64 sentinel of general register r, also used for d(r-11), into register dst.
+  (def- a64-sentinel ((dst str) (r i64)) -> str
+    (cat "  movz " dst ", #0x5a5a, lsl #48\n  movk " dst ", #" (str r) "\n"))
+
+  ;; Save or restore x19..x28 and the preserved low halves d8..d15 in the guard's frame.
+  (def- a64-pairs ((op str)) -> str
+    (let ((pair (lambda ((bank str) (r i64) (off i64)) -> str
+                  (cat "  " op " " bank (str r) ", " bank (str (fx+ r 1)) ", [sp, #" (str off) "]\n"))))
+      (cat (render (lambda ((r i64)) -> str (pair "x" r (fx- (fx* r 8) 136))) (list 19 21 23 25 27))
+           (render (lambda ((r i64)) -> str (pair "d" r (fx+ (fx* r 8) 32))) (list 8 10 12 14)))))
+
+  ;; The AArch64 Linux guard, for up to eight integer arguments. x29 stays a valid frame pointer and is checked against
+  ;; the stack pointer, which is checked first against the slot holding its own address.
+  (def- a64-guard ((name str) (fault str)) -> str
+    (let ((gprs (list 19 20 21 22 23 24 25 26 27 28)) (fprs (list 8 9 10 11 12 13 14 15)))
+      (cat ".globl guard_" name "\n.p2align 2\nguard_" name ":\n"
+           "  stp x29, x30, [sp, #-160]!\n  mov x29, sp\n" (a64-pairs "stp") "  sub sp, sp, #16\n  mov x9, sp\n  str x9, [sp]\n"
+           (render (lambda ((r i64)) -> str (a64-sentinel (cat "x" (str r)) r)) gprs)
+           (render (lambda ((r i64)) -> str (cat "  fmov d" (str r) ", x" (str (fx+ r 11)) "\n")) fprs)
+           "  bl " name "\n" fault "  mov x9, sp\n  ldr x10, [sp]\n  cmp x9, x10\n  b.ne 1f\n"
+           "  add x9, x9, #16\n  cmp x29, x9\n  b.ne 1f\n"
+           (render (lambda ((r i64)) -> str (cat (a64-sentinel "x9" r) "  cmp x" (str r) ", x9\n  b.ne 1f\n")) gprs)
+           (render (lambda ((r i64)) -> str
+                     (cat (a64-sentinel "x9" (fx+ r 11)) "  fmov x10, d" (str r) "\n  cmp x10, x9\n  b.ne 1f\n")) fprs)
+           "  add sp, sp, #16\n" (a64-pairs "ldp") "  ldp x29, x30, [sp], #160\n  ret\n1:\n  brk #1\n")))
+
+  ;; True for x86-64 Linux. The only other supported target is AArch64 Linux.
+  (def- x64? ((target str)) -> bool
+    (cond ((equal target "x86-64-linux") t) ((equal target "aarch64-linux") nil)
+          (t (error (cat "callee guards: unsupported target " target)))))
+
+  ;; Assemble one guard per name. The fault runs right after the call in the guard of `bad`; the others stay sound.
+  (def- assemble ((cc (list str)) (target str) (names (list str)) (bad str) (fault str) (obj str)) -> (vec any) !exec
+    (let* ((x64 (x64? target))
+           (one (lambda ((name str)) -> str
+                  (let ((loss (if (equal name bad) fault ""))) (if x64 (x64-guard name loss) (a64-guard name loss))))))
+      (sh/exec-cmd (append cc (list "-x" "assembler" "-c" "-" "-o" obj))
+                   (cat ".text\n" (render one names) ".section .note.GNU-stack,\"\",%progbits\n"))))
+
+  ;; Build sound guards for the named exports. Returns the assembler's (code stdout stderr).
+  (def build-guards ((cc (list str)) (target str) (names (list str)) (obj str)) -> (vec any) !exec
+    (assemble cc target names "" "" obj))
+
+  ;; One planted loss for each register the guard watches, and one for the stack pointer.
+  (def- guard-faults ((target str)) -> (list str)
+    (if (x64? target)
+      (append (each (lambda ((r (pair str str))) -> str (cat "  notq %" (car r) "\n")) (x64-saved)) (list "  subq $16, %rsp\n"))
+      (append (each (lambda ((r i64)) -> str (cat "  mvn x" (str r) ", x" (str r) "\n")) (list 19 20 21 22 23 24 25 26 27 28 29))
+              (append (each (lambda ((r i64)) -> str (cat "  fmov d" (str r) ", xzr\n")) (list 8 9 10 11 12 13 14 15))
+                      (list "  sub sp, sp, #16\n")))))
+
+  ;; Fault k loses watched register k (modulo their count) in the guard of function k (modulo the names). The host must
+  ;; reach that function and die on the guard's own trap: SIGILL from ud2, SIGTRAP from brk. Core dumps stay off,
+  ;; since each of these processes should crash. Returns "" or what went wrong first.
+  (def- (faults-trap !e) ((cc (list str)) (target str) (names (list str)) (faults (list str)) (dir str)
+                          (link (fn (str str) (vec any) !e)) (k i64) (n i64)) -> str (!exec !e)
+    (if (fx= k n) ""
+      (let* ((obj (sh/path-join dir "fault_guard.o")) (bin (sh/path-join dir "fault_bin"))
+             (name (nth (mod k (length names)) names)) (fault (nth (mod k (length faults)) faults))
+             (a (assemble cc target names name fault obj))
+             (l (if (fx= (at a 0) 0) (link obj bin) a)))
+        (if (not (fx= (at l 0) 0)) (cat "guard build failed: " (at l 1) (at l 2))
+          (let ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\"" "sh" bin) "")))
+            (if (fx= (at r 0) (if (x64? target) 132 133))
+              (faults-trap cc target names faults dir link (fx+ k 1) n)
+              (cat "guard_" name " missed a loss (rc=" (str (at r 0)) "):" fault)))))))
+
+  ;; Prove that the host calls every named export through its guard, and that the guards catch the loss of each
+  ;; callee-saved register and of the stack pointer. `link` builds the host executable (its second argument) with the
+  ;; guard object (its first). Returns "" on success.
+  (def (check-guard-faults !e) ((cc (list str)) (target str) (names (list str)) (dir str)
+                                (link (fn (str str) (vec any) !e))) -> str (!exec !e)
+    (let* ((faults (guard-faults target)) (n (length names)) (f (length faults)))
+      (faults-trap cc target names faults dir link 0 (if (fx> n f) n f)))))

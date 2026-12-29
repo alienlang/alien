@@ -1,0 +1,34 @@
+#!/usr/bin/env alien-run
+;;; Build the native SQLite reference with a real linker and verified no-GC loops, without a C harness.
+(import lib_host_build :as hb)
+(import sh :as sh)
+
+;; Keep all build outputs in the caller's isolated directory. An absent default compiler and an absent SQLite skip; a
+;; compiler that does not work fails.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (bin (car args))
+         (obj (cat bin ".o"))
+         (leaf (cat bin ".leaf.o"))
+         (memory (cat bin ".memory.o"))
+         (cc (hb/cc))
+         (fault (if (null cc) "" (hb/cc-fault cc (cat bin ".probe")))))
+    (cond
+      ((null cc)
+       (progn (print "[SKIP] sqlite oracle: C linker compiler not found") 77))
+      ((not (equal fault "")) (progn (print-err fault) 1))
+      ((not (fx= (at (sh/exec-cmd (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-x" "c" "-"
+                                                                  "-lsqlite3" "-o" (cat bin ".probe")))
+                          "#include <sqlite3.h>\nint main(void)\n{\n    return sqlite3_libversion_number() < 1;\n}\n") 0) 0))
+       (progn (print "[SKIP] sqlite oracle: sqlite3.h or libsqlite3 not found") 77))
+      (t
+       (let* ((h (sh/exec-cmd (list "build/alien" "--target" (hb/target) "--file"
+                                 "tests/stdlib/data/sqlite_bench_host.aln" "--out-obj" obj) ""))
+            (m (hb/compile-host "tests/otel/lib_hosts/memory.als" memory "malloc:1,free:1:void"))
+            (l (sh/exec-cmd (list "build/alien" "--target" (hb/target) "--file" "tests/stdlib/data/sqlite_bench.als"
+                                 "--allow-fp-simd" "--verify-ir" "--out-obj" leaf "--allow-extern-leaf"
+                                 "sqlite3_open_v2:4,sqlite3_prepare_v2:5,sqlite3_step:1,sqlite3_column_int64:2,sqlite3_column_double:2:fp,sqlite3_column_text:2,sqlite3_column_bytes:2,sqlite3_bind_int64:3,sqlite3_reset:1,sqlite3_finalize:1,sqlite3_close:1,clock_gettime:2,getrusage:2,host_alloc:1,host_free:1:void,host_load:1,host_store:2:void") "")))
+       (if (and (fx= (at h 0) 0) (fx= (at m 0) 0) (fx= (at l 0) 0))
+         (let ((linked (hb/link-host cc (list leaf memory) (list obj "-lsqlite3") bin nil)))
+           (if (fx= (at linked 0) 0) 0 (progn (print-err (at linked 2)) 1)))
+         (progn (print-err (cat (at h 2) (at m 2) (at l 2))) 1)))))))

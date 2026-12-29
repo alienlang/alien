@@ -4,6 +4,9 @@
 ;;; accuracy, otel-refresh-clock-offset, and hostless Wasm32 synthetic counter behavior.
 
 (import otel_test_kit :only (run-cmd check exact-out-p which-path which-p))
+(import lib_host_build :as hb)
+(import lib_hosts.callee_guard :as cg)
+(import sh :as sh)
 
 (def- compile-otel ((dir str) (tag str) (src str) (extra (list str))) -> (list any) (!io !fs !exec)
   (let* ((sp (cat dir "/" tag ".aln"))
@@ -38,10 +41,20 @@
                   (fx< (string-find (nth 2 st) "clock_gettime" 0) 0))
              (nth 3 st) fails)))))))
 
-;; Verify exact `rt_otel_ts_to_ns` bounds via a glibc `--lib --otel` C host interposing `clock_gettime`.
-(def- test-ts-to-ns-bounds ((dir str) (fails i64)) -> i64 (!io !fs !exec)
-  (if (not (which-p "gcc"))
-    (progn (print "[SKIP] clock-pal-ts-to-ns-bounds: gcc not found") fails)
+;; Library exports the native clock host calls, each through its callee-saved register guard.
+(def- guarded-exports () -> (list str)
+  (list "alien_lib_init" "alien_lib_thread_detach" "alien_lib_shutdown" "clk_setup" "clk_refresh_eq" "clk_teardown"))
+
+;; Link the host objects built in dir and the library under test with one guard object.
+(def- link-clock-host ((cc (list str)) (dir str) (guards str) (bin str)) -> (vec any) (!fs !fs-ro !exec)
+  (hb/link-host cc (list (cat dir "/clock.o") (cat dir "/memory.o")) (list guards (cat dir "/ts_b.o")) bin
+    (list "-Wl,--defsym=main=host_main")))
+
+;; Verify exact `rt_otel_ts_to_ns` bounds via a glibc `--lib --otel` native host interposing `clock_gettime`, and that
+;; every library export it calls preserves the callee-saved registers and the stack pointer.
+(def- test-ts-to-ns-bounds ((dir str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null (hb/cc))
+    (progn (print "[SKIP] clock-pal-ts-to-ns-bounds, clock-pal-callee-saved-guards: C compiler not found") fails)
     (let* ((asrc (cat "(export-c \"clk_setup\" clk_setup () -> i64)\n"
                       "(export-c \"clk_refresh_eq\" clk_refresh_eq ((h i64) (esec i64) (ens i64)) -> i64)\n"
                       "(export-c \"clk_teardown\" clk_teardown ((h i64)) -> i64)\n"
@@ -53,56 +66,28 @@
                       "    (if (and (car r) (= (cdr r) want)) 1 0)))\n"
                       "(def clk_teardown ((h i64)) -> i64 (!trace !io !ffi)\n"
                       "  (let ((cap (ffi-handle-get h))) (otel-release-drain-cap cap) (ffi-handle-free h) 0))\n"))
-           (csrc (cat "#define _GNU_SOURCE\n#include <limits.h>\n#include <stdint.h>\n#include <sys/syscall.h>\n"
-                      "#include <time.h>\n#include <unistd.h>\n"
-                      "static int g_on = 0;\nstatic int64_t g_ms = 0, g_mn = 0, g_ws = 0, g_wn = 0;\n"
-                      "int clock_gettime(clockid_t clk, struct timespec *ts) {\n"
-                      "  if (!g_on) return (int)syscall(SYS_clock_gettime, clk, ts);\n"
-                      "  if (clk == CLOCK_MONOTONIC) { ts->tv_sec = g_ms; ts->tv_nsec = g_mn; return 0; }\n"
-                      "  if (clk == CLOCK_REALTIME) { ts->tv_sec = g_ws; ts->tv_nsec = g_wn; return 0; }\n"
-                      "  return (int)syscall(SYS_clock_gettime, clk, ts);\n}\n"
-                      "extern int alien_lib_init(void);\nextern int alien_lib_thread_detach(void);\n"
-                      "extern int alien_lib_shutdown(void);\nextern int64_t clk_setup(void);\n"
-                      "extern int64_t clk_refresh_eq(int64_t h, int64_t esec, int64_t ens);\n"
-                      "extern int64_t clk_teardown(int64_t h);\n"
-                      "static int chk(int64_t h, int64_t ms, int64_t mn, int64_t ws, int64_t wn, int64_t es, int64_t en) {\n"
-                      "  g_ms = ms; g_mn = mn; g_ws = ws; g_wn = wn;\n"
-                      "  return clk_refresh_eq(h, es, en) == 1;\n}\n"
-                      "int main(void) {\n"
-                      "  if (alien_lib_init() != 0) return 1;\n"
-                      "  int64_t h = clk_setup(); if (h <= 0) return 2;\n"
-                      "  g_on = 1;\n"
-                      "  if (!chk(h, 0, 0, 0, 12345, 0, 12345)) return 10;\n"
-                      "  if (!chk(h, 0, 0, 9223372036LL, 854775807LL, 9223372036LL, 854775807LL)) return 11;\n"
-                      "  if (!chk(h, 0, 0, 9223372036LL, 0, 9223372036LL, 0)) return 12;\n"
-                      "  if (!chk(h, 0, 0, 0, 999999999LL, 0, 999999999LL)) return 13;\n"
-                      "  if (!chk(h, 0, 0, 0, 0, 0, 0)) return 14;\n"
-                      "  if (!chk(h, 0, 0, 0, 12345, 0, 12345)) return 15;\n"
-                      "  if (!chk(h, 0, 0, 9223372036LL, 854775808LL, 0, 12345)) return 20;\n"
-                      "  if (!chk(h, 0, 0, 9223372037LL, 0, 0, 12345)) return 21;\n"
-                      "  if (!chk(h, 0, 0, 0, 1000000000LL, 0, 12345)) return 22;\n"
-                      "  if (!chk(h, 0, 0, 1, -1, 0, 12345)) return 23;\n"
-                      "  if (!chk(h, 0, 0, -1, 0, 0, 12345)) return 24;\n"
-                      "  if (!chk(h, 0, 0, -9223372037LL, 0, 0, 12345)) return 25;\n"
-                      "  if (!chk(h, 0, 0, INT64_MIN, 0, 0, 12345)) return 26;\n"
-                      "  if (!chk(h, 0, 0, 18446744073LL, 709551616LL, 0, 12345)) return 27;\n"
-                      "  if (!chk(h, 0, 1000000000LL, 0, 99999, 0, 12345)) return 30;\n"
-                      "  if (!chk(h, 1, -1, 0, 99999, 0, 12345)) return 31;\n"
-                      "  if (!chk(h, -9223372037LL, 0, 0, 99999, 0, 12345)) return 32;\n"
-                      "  if (!chk(h, 9223372036LL, 854775808LL, 0, 99999, 0, 12345)) return 33;\n"
-                      "  g_on = 0;\n"
-                      "  if (clk_teardown(h) != 0) return 40;\n"
-                      "  if (alien_lib_thread_detach() != 0) return 41;\n"
-                      "  if (alien_lib_shutdown() != 0) return 42;\n"
-                      "  return 0;\n}\n"))
-           (ap (cat dir "/ts_b.aln")) (cp (cat dir "/ts_b.c")) (op (cat dir "/ts_b.o")) (bp (cat dir "/ts_b"))
-           (_w1 (write-file ap asrc)) (_w2 (write-file cp csrc))
-           (cr (run-cmd (list "build/alien" "--file" ap "--lib" "--otel" "-O1" "--out-obj" op)))
-           (gr (if (fx= (nth 0 cr) 0) (run-cmd (list "gcc" "-Wall" "-Wextra" "-Werror" "-O1" cp op "-lpthread" "-o" bp)) '(-1 "" "" "")))
-           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" ""))))
-      (check "clock-pal-ts-to-ns-bounds"
-        (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
-        (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails))))
+           (ap (cat dir "/ts_b.aln")) (op (cat dir "/ts_b.o")) (bp (cat dir "/ts_b"))
+           (hp (cat dir "/clock.o")) (mp (cat dir "/memory.o")) (gp (cat dir "/guards.o"))
+           (cc (hb/cc))
+           (_w1 (write-file ap asrc))
+           (cr (run-cmd (list "build/alien" "--file" ap "--target" (hb/target) "--lib" "--otel" "-O1" "--out-obj" op)))
+           (hc (hb/compile-host "tests/otel/lib_hosts/clock.als" hp
+                 "guard_alien_lib_init:0,guard_alien_lib_thread_detach:0,guard_alien_lib_shutdown:0,guard_clk_setup:0,guard_clk_refresh_eq:3,guard_clk_teardown:1,syscall:3,host_store:2:void,host_alloc:1,host_free:1:void,host_load32:1,uname:1"))
+           (mc (hb/compile-host "tests/otel/lib_hosts/memory.als" mp "malloc:1,free:1:void"))
+           (gc (cg/build-guards cc (hb/target) (guarded-exports) gp))
+           (gr0 (if (and (fx= (nth 0 cr) 0) (fx= (at hc 0) 0) (fx= (at mc 0) 0) (fx= (at gc 0) 0))
+                  (link-clock-host cc dir gp bp)
+                  (vec -1 "" (cat (at hc 2) (at mc 2) (at gc 2)))))
+           (gr (list (at gr0 0) (at gr0 1) (at gr0 2) (cat (at gr0 1) (at gr0 2))))
+           (rr (if (fx= (nth 0 gr) 0) (run-cmd (list bp)) '(-1 "" "" "")))
+           (f1 (check "clock-pal-ts-to-ns-bounds"
+                 (and (fx= (nth 0 cr) 0) (fx= (nth 0 gr) 0) (fx= (nth 0 rr) 0))
+                 (cat "c=" (nth 3 cr) " g=" (nth 3 gr) " rc=" (str (nth 0 rr))) fails))
+           (missed (if (fx= (nth 0 rr) 0)
+                     (cg/check-guard-faults cc (hb/target) (guarded-exports) dir
+                       (lambda ((guards str) (bin str)) -> (vec any) (link-clock-host cc dir guards bin)))
+                     "the host failed with sound guards")))
+      (check "clock-pal-callee-saved-guards" (equal missed "") missed f1))))
 
 ;; Native x86-64 + AArch64 clock PAL test: monotonic ordering across 64 spans, event in [start, end], tight wall/duration.
 (def- test-native-clocks ((dir str) (fails i64)) -> i64 (!io !fs !exec)
@@ -187,14 +172,11 @@
         (cat "c=" (nth 3 cr) " r=" (nth 3 rr))
         fails))))
 
-;; Entry point running all Wave 2 clock PAL tests inside an isolated temporary directory.
-(def xa-cli-main () (!io !fs !exec)
-  (let* ((dir (cat "/tmp/alien-otel-clk-" (str (sys-time-ns))))
-         (_mk (sys-mkdir dir))
-         (f0 (test-native-clocks dir 0))
-         (f1 (test-ts-to-ns-bounds dir f0))
-         (f2 (test-wasm-synth-clock dir f1))
-         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
-    (if (fx= f2 0)
+;; Entry point running all Wave 2 clock PAL tests inside a temporary directory that is removed even when a test raises.
+(def xa-cli-main () (!io !fs !fs-ro !exec !try)
+  (let ((fails (sh/with-temp-dir "alien-otel-clk"
+                 (lambda ((dir str)) -> i64
+                   (test-wasm-synth-clock dir (test-ts-to-ns-bounds dir (test-native-clocks dir 0)))))))
+    (if (fx= fails 0)
       (progn (print "=== ALL WAVE 2 OTEL CLOCK PAL TESTS PASSED ===") 0)
-      (progn (print (cat "=== WAVE 2 OTEL CLOCK PAL TESTS FAILED: " (str f2) " ===")) (error "clock_pal_test failed")))))
+      (progn (print (cat "=== WAVE 2 OTEL CLOCK PAL TESTS FAILED: " (str fails) " ===")) (error "clock_pal_test failed")))))
