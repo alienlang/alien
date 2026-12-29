@@ -330,7 +330,7 @@ AlienDB distinguishes three explicit durability tiers so applications never mist
 - **Compact & multi-op WAL frames**: Single-op transactions write one self-contained `WAL-F-SINGLE-OP` frame (`107 B` for a 4-int row, header CRC32C + payload CRC32C); multi-op transactions write non-interleaved `BEGIN`/`OP`/`COMMIT` frames.
 - **Torn tail vs mid-log corruption**:
   - `disk-db-open-mode` automatically discards an incomplete EOF tail and rolls epoch `E -> E+1` cleanly, if the checkpoint has at most 64 MiB ([known problem](#known-problem-checkpoints-above-64-mib-dbstorage)); any mid-log CRC or FSM violation fails closed (`DbErrCorruptWal`).
-  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption. It takes the WAL as one string, so at most 64 MiB.
+  - For offline disaster recovery, `(wal/wal-salvage base-snap epoch raw-wal)` recovers the longest valid committed prefix before corruption. `base-snap` is the snapshot of the checkpoint of the same epoch, and `raw-wal` comes from `read-file`, which reads at most 256 MiB. It doesn't help when the header of the WAL is damaged (`corrupt-wal@0`).
 
 ### Known problem: checkpoints above 64 MiB (`db.storage`)
 
