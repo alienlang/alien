@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Native portions of browser gates 18 and 23. Run either version or both, without Node.
 (import touch.layout_build :as layout-build)
+(import abi_objs :as abi)
 (import sh :as sh)
 (import str :as s)
 (import touch.ios_build :as ib)
@@ -51,11 +52,11 @@
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.
-(def- run-v17 ((dir str) (app str) (target str) (opt str) (nm str) (cc (list str)) (objects (list str))) -> nil (!io !exec !fs-ro)
+(def- run-v17 ((dir str) (app str) (target str) (opt str) (nm str) (cc (list str)) (objects (list str))) -> nil (!io !exec !fs !fs-ro)
   (let* ((aot (cat dir "/smoke_v17_aot_only")) (vm (cat dir "/smoke_v17_ambc"))
-         (abi (cat dir "/abi.o")) (bridge "tests/touch/touch_test_abi.c")
-         (flags (append cc (list "-std=c11" "-DAM_TEST_WITH_IOS" "-DAM_COUNTER_AOT" "-Dcounter_vtable=am_aot_vtable"
-                                 "-Iext/touch/core" "-Iext/touch/ios")))
+         (aot-bridge (abi/objects (list "release" "aot-only" "ios" "counter-aot" "counter-vtable:am_aot_vtable") target dir))
+         (ambc-bridge (abi/objects (list "ios" "counter-aot" "counter-vtable:am_aot_vtable") target dir))
+         (flags (append cc (list "-std=c11" "-Iext/touch/core" "-Iext/touch/ios")))
          (only (list "-DALIEN_TOUCH_AOT_ONLY" "-DAM_AOT_ONLY=1"))
          (hosts (ib/build-host "./build/alien" "." (list "--target" target) dir ".o" t))
          (common (append flags objects
@@ -66,24 +67,23 @@
                          (leaf dir target opt "am_layout_leaf_s") (leaf dir target opt "am_reconcile_leaf_s")
                          (leaf dir target opt "am_codec_leaf_s") (leaf dir target "-Os" "am_rt_leaf_s")
                          (leaf dir target opt "am_runtime_leaf_s") (leaf dir target opt "am_ambp_stream")))))
-    ;; Disable unrelated reload forwarders only in the test bridge. Audit the runtime
+    ;; The shared ABI provides release and counter vtables. Audit the runtime
     ;; under AOT_ONLY alone so RELEASE cannot mask a missing AOT_ONLY guard.
-    (run (append flags only (list "-DALIEN_TOUCH_RELEASE" "-c" bridge "-o" abi)))
-    (run (append common only (list abi "-lm" "-lpthread" "-o" aot)))
+    (run (append common only aot-bridge (list "-lm" "-lpthread" "-o" aot)))
     (let ((syms (run (list nm "-g" aot))))
       (if (or (fx< (string-find syms "am_aot_vtable" 0) 0)
               (fx>= (string-find syms "am_vm_" 0) 0) (fx>= (string-find syms "am_reload_" 0) 0)
               (fx>= (string-find syms "am_dev_tape_" 0) 0) (fx>= (string-find syms "am_app_hot_reload" 0) 0))
         (error "AOT-only symbol audit failed: missing vtable or forbidden VM/reload/tape symbol") nil))
     (expect (list aot) "[PASS] C11 AOT-ONLY native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")
-    (run (append common (list bridge (cadr hosts) (leaf dir target "-O2" "am_reload_s") (leaf dir target "-O2" "am_reload_auth_s")
+    (run (append common ambc-bridge (list (cadr hosts) (leaf dir target "-O2" "am_reload_s") (leaf dir target "-O2" "am_reload_auth_s")
                               (leaf dir target opt "am_core_reload_leaf_s")
                               (leaf dir target "-Os" "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
                               "-lm" "-lpthread" "-o" vm)))
     (expect (list vm (cat app "/vm/app.ambc")) "[PASS] AMBC native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")))
 
 ;; Preserve the separate capability-free --lib engine and call its exported C symbols via FFI.
-(def- smoke ((dir str) (app str) (target str) (version str) (opt str) (cc str) (nm str)) -> nil (!io !exec !fs-ro)
+(def- smoke ((dir str) (app str) (target str) (version str) (opt str) (cc str) (nm str)) -> nil (!io !exec !fs !fs-ro)
   (let* ((base "examples/alien_browser/mobile/") (v17 (equal version "v17"))
          (engine (cat dir "/engine.o")) (driver (cat dir "/driver.o")) (bin (cat dir "/smoke_v18"))
          (compiler (list "./build/alien" "--target" target opt "--strict-types"))
@@ -99,7 +99,7 @@
              (expect (list bin) "smoke_v18 PASS (16/16 checks)")))))
 
 ;; Preserve the browser suite's counted optional-tool skips. Only V17 needs nm.
-(def- matrix ((version str) (cc (? str)) (nm (? str))) -> i64 (!io !exec !fs-ro !try)
+(def- matrix ((version str) (cc (? str)) (nm (? str))) -> i64 (!io !exec !fs !fs-ro !try)
   (cond
     ((null cc) (print (cat "[SKIP] smoke_" version ": cc not found")) 0)
     ((and (equal version "v17") (null nm)) (print "[SKIP] smoke_v17: nm not found") 0)
@@ -111,7 +111,7 @@
            0))))))
 
 ;; Invoked by the browser suite with v17 or v18, or directly without arguments for both.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !try)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let ((args (cdr (sys-argv))) (cc (sh/which "cc")))
     (if (and (not (null args)) (not (equal args (list "v17"))) (not (equal args (list "v18"))))
       (error "usage: run_mobile_smokes.aln [v17|v18]") nil)

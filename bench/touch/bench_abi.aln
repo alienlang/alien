@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/touch/bench_abi.aln -- Pure-Alien ABI boundary builders and checks for AlienTouch benchmark drivers.
 ;;;
-;;; Verifies driver wire constants and record layouts against touch.proto_ids, tests/touch/c11/touch_abi.aln,
-;;; and the checked-in tests/touch/touch_test_abi.c oracle without generating any C source strings.
+;;; Verifies driver wire constants and record layouts against touch.proto_ids, the checked Touch ABI projection,
+;;; and live C headers without generating C assertions.
 ;;; Builds Typed Alien-S (.als) objects for host slab addresses, OS monotonic clock IDs, and VM-only AOT fallbacks.
 
 (import abi.header_check :as hdr)
@@ -291,18 +291,14 @@
        (babi-fields-ok? tb "AmHeroRect"
          (list (cons "x" 0) (cons "y" 4) (cons "w" 8) (cons "h" 12) (cons "radius" 16) (cons "opacity" 20)))))
 
-;; Syntax-check the checked-in tests/touch/touch_test_abi.c oracle under flags with empty stdin.
-(def- babi-cc-oracle-ok? ((cc str) (flags (list str))) -> bool (!io !exec)
-  (let ((r (sh/exec-cmd
-             (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only")
-                     flags
-                     (list "tests/touch/touch_test_abi.c"))
-             "")))
+;; Check the full driver projection against Typed Alien-S and live compiler facts in this mode.
+(def- babi-cc-oracle-ok? ((cc str) (mode str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" mode cc) "")))
     (if (fx= (at r 0) 0)
       t
-      (progn (print-err (cat "[FAIL] Touch bench ABI oracle: " (at r 2))) nil))))
+      (progn (print-err (cat "[FAIL] Touch bench ABI oracle: " (at r 1) (at r 2))) nil))))
 
-;; Check app_host.aln ABI layouts in Pure Alien plus the checked-in touch_test_abi.c oracle.
+;; Check app_host.aln against the driver projection and live headers.
 (def- babi-check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
   (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
     (cond
@@ -311,9 +307,9 @@
        nil)
       ((equal cc "") nil)
       (t (and (hdr/inspect-app cc release)
-              (babi-cc-oracle-ok? cc (append (list "-Iext/touch/core") (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))))
+              (babi-cc-oracle-ok? cc (if release "--release" "--dev")))))))
 
-;; Check engine_ffi.aln ABI layouts, clock target, and the checked-in touch_test_abi.c oracle.
+;; Check engine_ffi.aln ABI layouts and clock target against live headers.
 (def- babi-check-engine ((cc str) (target str) (release bool)) -> bool (!io !exec !fs-ro)
   (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
     (cond
@@ -325,9 +321,7 @@
        nil)
       ((equal cc "") nil)
       (t (and (hdr/inspect-engine cc (babi-clock-id target) release)
-              (babi-cc-oracle-ok? cc
-                (append (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_POSIX" "-Iext/touch/core" "-Iext/touch/ios")
-                        (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))))
+              (babi-cc-oracle-ok? cc (if release "--release" "--dev")))))))
 
 ;; Verify edit_reload_host.aln report layout and bytecode cap in BabiTable.
 (def- babi-edit-table-ok? ((tb BabiTable)) -> bool
@@ -337,7 +331,7 @@
          (has cs "AM_BC_MAX_BYTES")
          (fx= (get cs "AM_BC_MAX_BYTES") 4194304))))
 
-;; Check anim_bench.aln ABI layouts, clock target, and the checked-in touch_test_abi.c animation oracle.
+;; Check anim_bench.aln ABI layouts and clock target against live animation headers.
 (def- babi-check-anim ((cc str) (target str)) -> bool (!io !exec !fs-ro)
   (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
     (cond
@@ -349,9 +343,9 @@
        nil)
       ((equal cc "") nil)
       (t (and (hdr/inspect-anim cc (babi-clock-id target))
-              (babi-cc-oracle-ok? cc (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM" "-Iext/touch/core")))))))
+              (babi-cc-oracle-ok? cc "--animation"))))))
 
-;; Check edit_reload_host.aln ABI layouts, clock target, and the checked-in touch_test_abi.c oracle.
+;; Check edit_reload_host.aln ABI layouts and clock target against live headers.
 (def- babi-check-edit ((cc str) (target str)) -> bool (!io !exec !fs-ro)
   (let ((tb (babi-load-abi "tests/touch/c11/touch_abi.aln")))
     (cond
@@ -363,7 +357,7 @@
        nil)
       ((equal cc "") nil)
       (t (and (hdr/inspect-edit cc (babi-clock-id target))
-              (babi-cc-oracle-ok? cc (list "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")))))))
+              (babi-cc-oracle-ok? cc "--dev"))))))
 
 ;; Keep imported aliases at the file boundary; the public module delegates to this validator.
 (def- babi-compiler ((cc str)) -> str (!io !exec !fs-ro)
@@ -388,19 +382,19 @@
   (def no-aot-obj ((alien str) (target str) (obj str) (symbol str)) -> bool (!fs !exec !io)
     (babi-no-aot-obj alien target obj symbol))
 
-  ;; Check app_host.aln ABI layouts against touch.proto_ids, touch_abi.aln, and touch_test_abi.c.
+  ;; Check app_host.aln ABI layouts against the protocol and live headers.
   (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
     (babi-check-app (babi-compiler cc) release))
 
-  ;; Check engine_ffi.aln ABI layouts against touch.proto_ids, touch_abi.aln, and touch_test_abi.c.
+  ;; Check engine_ffi.aln ABI layouts against the protocol and live headers.
   (def check-engine ((cc str) (target str) (release bool)) -> bool (!io !exec !fs-ro)
     (babi-check-engine (babi-compiler cc) target release))
 
-  ;; Check anim_bench.aln ABI layouts against touch_abi.aln and touch_test_abi.c.
+  ;; Check anim_bench.aln ABI layouts against the driver projection and live headers.
   (def check-anim ((cc str) (target str)) -> bool (!io !exec !fs-ro)
     (babi-check-anim (babi-compiler cc) target))
 
-  ;; Check edit_reload_host.aln ABI layouts against touch_abi.aln and touch_test_abi.c.
+  ;; Check edit_reload_host.aln ABI layouts against the driver projection and live headers.
   (def check-edit ((cc str) (target str)) -> bool (!io !exec !fs-ro)
     (babi-check-edit (babi-compiler cc) target)))
 
@@ -681,18 +675,11 @@
   (progn
     (if (equal c "")
       (babi-expect nil "clang available for live header_check negative tests")
-      (let* ((flags (list "-std=c11" "-Iext/touch/core" "-Iext/touch/ios" "-DAM_TEST_WITH_POSIX"))
-             (d (babi-hdr-dump (append (list c) flags
-                      (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"
-                            "tests/touch/touch_test_abi.c"))))
-             (m (babi-hdr-dump (append (list c) flags
-                      (list "-dM" "-E" "tests/touch/touch_test_abi.c"))))
-             (e (babi-hdr-dump (append (list c) flags
-                      (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only"
-                            "tests/touch/touch_test_abi.c"))))
-             (ast (babi-hdr-dump (append (list c) flags
-                        (list "-Xclang" "-ast-dump" "-fsyntax-only"
-                              "tests/touch/touch_test_abi.c"))))
+      (let* ((flags '("-DAM_TEST_WITH_POSIX"))
+             (d (hdr/dump c flags '("-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only")))
+             (m (hdr/dump c flags '("-dM" "-E")))
+             (e (hdr/dump c flags '("-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only")))
+             (ast (hdr/dump c flags '("-Xclang" "-ast-dump" "-fsyntax-only")))
              (bad-edit-ty (cat dir "/bad_edit_ty.aln"))
              (bad-edit-dup (cat dir "/bad_edit_dup.aln"))
              (bad-edit-codec (cat dir "/bad_edit_codec.aln"))
@@ -723,7 +710,8 @@
              (fake-cc (cat dir "/clang-fake"))
              (_ (write-file fake-cc "#!/bin/sh\necho 'clang version fake (actually non-Clang)'\necho '#define OTHER 1'\n"))
              (_ (sh/chmod "755" fake-cc)))
-        (+ (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 16
+        (+ (babi-expect (not (member "" (list d m e ast))) "live negative controls have all four header dumps")
+           (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 16
                                (list "4 | uint32_t mode") "AmLiveReloadReport" nil))
              "header_check record-ok rejects wrong field offset")
            (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 20
@@ -937,10 +925,8 @@
          (rel-o (cat dir "/bench_reload_iter.o"))
          (eng-bin (cat dir "/bench-engine"))
          (rel-bin (cat dir "/bench-reload-iter"))
-         (cflags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DAM_TEST_WITH_IOS"
-                       "-Iext/touch/core" "-Iext/touch/ios"))
-         (csrcs (append (list "tests/touch/touch_test_abi.c")
-                        (ib/build-host "build/alien" "." (list "--target" tgt) dir ".o" t) (babi-core-c)))
+         (cflags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios"))
+         (csrcs (append (ib/build-host "build/alien" "." (list "--target" tgt) dir ".o" t) (babi-core-c)))
          (ok (and (babi-clock-obj "build/alien" tgt clk)
                   (babi-no-aot-obj "build/alien" tgt no-aot "am_bench_aot_get_vtable")
                   (babi-run-ok? (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
