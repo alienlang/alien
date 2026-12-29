@@ -1,56 +1,36 @@
 #!/usr/bin/env alien-run
 ;;; tools/ci/changes_job_test.aln -- Offline tests of the `changes` job of multi-target.yml, which chooses docs-fast or full CI
 ;;; Usage: build/alien-run --lib-dir lib tools/ci/changes_job_test.aln [WORKFLOW]
-;;; Runs the job's own script in shallow clones of a small repository. A fake `gh` answers from files shaped like the
-;;; REST answers for workflow runs, jobs and commit comparison, so no request leaves the machine. Needs bash, git and jq.
+;;; Runs the job's own script in shallow clones of a small repository. Needs bash and git.
 
 (import data.yaml :as y)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
 
-;; One push or pull request. `head` and `before` name commits of the fixture, `runs` are run rows for the list answers, `jobs`
-;; maps a run id to its jobs answer, and `edit` is a shell line that damages the answers or writes NAME=VALUE to `env`. `calls` is the number of API calls.
-(struct Case (name str) (want str) (event str) (ref str) (head str) (before str) (runs (list (list str)))
-  (jobs (list (pair str str))) (edit str) (calls i64))
-
-;; Names of the jobs a run of the workflow lists, shards included, then one plain job and the last shard of a sharded one.
-(struct Names (all (list str)) (core str) (last str))
+;; One event. `head` and `base` name commits of the fixture, and `env` is one more variable for the script, or nil.
+(struct Case (name str) (want str) (event str) (ref str) (head str) (base str) (env (list (pair str str))))
 
 ;; Run a shell script with args as "$1" and on, raising when it fails, so a broken fixture never looks like a pass.
 (def- must ((script str) (args (list str))) -> str !exec
   (let ((r (sh/exec-cmd (append (list "bash" "-euo" "pipefail" "-c" script "bash") args) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat "fixture failed: " script ": " (at r 2))))))
 
-;; Fake gh: refuses unknown calls, logs each endpoint and answers from $MOCK. A `.rc` file next to an answer sets the exit code.
-(def- gh-shim () -> str
-  (cat "#!/bin/bash\nset -eu\n[ \"$1\" = api ] && [ -n \"$GH_TOKEN\" ] || exit 90\nshift\n"
-       "[ $# -eq 1 ] || exit 91\nurl=$1\n"
-       "printf '%s\\n' \"$url\" >> \"$MOCK/log\"\nw=repos/alienlang/alien/actions/workflows/multi-target.yml/runs\n"
-       "case \"$url\" in\n"
-       "  \"$w?branch=main&status=success&per_page=100\") f=success ;;\n"
-       "  repos/alienlang/alien/actions/runs/*/jobs\"?filter=latest&per_page=100\") f=${url#*/runs/}; f=jobs-${f%%/*} ;;\n"
-       "  repos/alienlang/alien/compare/*...*\"?per_page=1\") f=compare; r=${url#*/compare/}; r=${r%%\\?*}\n"
-       "    [ \"$r\" = \"$(cat \"$MOCK/range\")\" ] || exit 92 ;;\n  *) exit 93 ;;\nesac\n"
-       "cat \"$MOCK/$f.json\"\n[ ! -f \"$MOCK/$f.rc\" ] || exit \"$(cat \"$MOCK/$f.rc\")\"\n"))
-
-;; Git that fails to resolve HEAD when NO_HEAD is 1, and that prints only a part of a diff when DIFF_CUT gives its size for `head -c`.
+;; Git that prints only a part of a diff when DIFF_CUT gives its size for `head -c`, or the whole diff and then fails when it is `fail`.
 (def- git-shim () -> str
-  (cat "#!/bin/bash\n[ \"$1 ${NO_HEAD:-0}\" != 'rev-parse 1' ] || exit 128\nPATH=/usr/bin:/bin\n"
-       "[ \"$1\" != diff ] || [ -z \"${DIFF_CUT:-}\" ] || { git \"$@\" | head -c \"$DIFF_CUT\"; exit; }\nexec git \"$@\"\n"))
+  (cat "#!/bin/bash\nPATH=/usr/bin:/bin\ncase \"$1:${DIFF_CUT:-}\" in\n  diff:) ;;\n  diff:fail) git \"$@\"; exit 1 ;;\n"
+       "  diff:*) git \"$@\" | head -c \"$DIFF_CUT\"; exit ;;\nesac\nexec git \"$@\"\n"))
 
-;; Fixture history: green - code - docs1 - docs2 - code2 on main. side also leaves green and holds the code of `code`. Every
-;; other tag is one commit on top of docs1 and puts one kind of path to the test. sub holds a submodule whose changes git is
-;; told to ignore, and submove moves it. link and mod add a symlink and a submodule under listed names, unlink and unmod turn
-;; them into files, and moddocs changes a listed page on top of mod. The workflow is the real one, since the script reads the job names from it.
+;; Fixture history: green - code - docs1 - docs2 - code2 on main. Every other tag is one commit on top of docs1 and puts one
+;; kind of path to the test. sub holds a submodule whose changes git is told to ignore, and submove moves it. link and mod add
+;; a symlink and a submodule under listed names, and unlink and unmod turn them into files.
 (def- history-script () -> str
-  (cat "mkdir -p \"$1/origin/.github/workflows\" \"$1/bin\"; cp \"$2\" \"$1/origin/.github/workflows/multi-target.yml\"; cd \"$1/origin\"\n"
+  (cat "mkdir -p \"$1/origin\" \"$1/bin\"; cd \"$1/origin\"\n"
        "git init -q -b main .; git config user.email ci@example.com; git config user.name ci; git config commit.gpgsign false\n"
        "git config uploadpack.allowAnySHA1InWant true; git config uploadpack.allowFilter true\n"
        "mkdir -p lib docs/reports; c() { git add -A; git commit -q --no-verify -m \"$1\"; git tag \"$1\"; }\n"
        "echo 1 > lib/a.aln; seq 50 > lib/b.aln; echo 1 > docs/reports/a.md; c green; echo 2 > lib/a.aln; c code\n"
        "echo 2 > docs/reports/a.md; c docs1; echo 3 > docs/reports/a.md; c docs2; echo 4 > lib/a.aln; c code2\n"
-       "git checkout -q green; echo 2 > lib/a.aln; echo 9 > docs/reports/a.md; c side\n"
        "p() { t=$1; shift; git checkout -q docs1; for f; do mkdir -p -- \"$(dirname -- \"./$f\")\"; echo x > \"./$f\"; done; c \"$t\"; }\n"
        "p odd-docs 'docs/reports/a b.md' 'docs/reports/\"q'\\''.md' $'docs/reports/n\\nl.md' docs/reports/-n.md $'docs/reports/\\t*.md'\n"
        "p listed docs/CHANGELOG.md docs/changelog/2026-01-01.md docs/reports/b.md docs/agents/a.md docs/agent-roles/a.md\n"
@@ -58,187 +38,61 @@
        "p listed-svg docs/reports/a.svg; p near-dir docs/reports-old/a.md; p near-file docs/CHANGELOG.md.md\n"
        "p space-code 'lib/a b.aln'; p quote-code 'lib/\"q'\\''.aln'; p dash-code -n.md; p rendered docs/rendered/a.md; p other-ext docs/reports/a.html\n"
        "p newline-code $'x\\ndocs/reports/a.md'; p newline-code2 $'docs/reports/a.md\\nlib/x.aln'; p log-line $'lib/x\\n::notice::forged'\n"
-       "git checkout -q docs1; git mv lib/b.aln docs/reports/b.md; c rename; git checkout -q docs1; git rm -q lib/b.aln; echo 5 > docs/reports/a.md; c deletion\n"
+       "git checkout -q docs1; git mv lib/b.aln docs/reports/b.md; c rename; git checkout -q docs1; git mv docs/reports/a.md docs/reports/c.md; c docs-rename; git checkout -q docs1; git rm -q lib/b.aln; echo 5 > docs/reports/a.md; c deletion\n"
        "g() { git update-index --add --cacheinfo \"160000,$(git rev-parse \"$1\"),sub\"; git commit -q --no-verify -m \"$2\"; git tag \"$2\"; }\n"
        "git checkout -q docs1; printf '[submodule \"sub\"]\\n\\tpath = sub\\n\\turl = ./sub\\n\\tignore = all\\n' > .gitmodules; git add -A; g green sub\n"
        "echo 6 > docs/reports/a.md; git add docs; g code submove\n"
        "git checkout -q docs1; mkdir docs/agents; ln -s ../../lib/a.aln docs/agents/l.md; c link; rm docs/agents/l.md; echo x > docs/agents/l.md; c unlink\n"
        "git checkout -q docs1; mkdir -p docs/agents/m.md; git update-index --add --cacheinfo \"160000,$(git rev-parse green),docs/agents/m.md\"\n"
-       "git commit -q --no-verify -m mod; git tag mod; echo 7 > docs/reports/a.md; git add docs/reports; git commit -q --no-verify -m moddocs; git tag moddocs\n"
+       "git commit -q --no-verify -m mod; git tag mod\n"
        "git checkout -q mod; git rm -q --cached docs/agents/m.md; rm -rf docs/agents; mkdir docs/agents; echo x > docs/agents/m.md; c unmod\n"
        "git checkout -q docs1; chmod +x docs/reports/a.md; c exec\n"))
-
-;; One job of an answer. @RID@ and @SHA@ stand for the run and its commit until the answer is written.
-(def- job ((name str) (conclusion str)) -> str
-  (cat "{\"run_id\":@RID@,\"head_sha\":\"@SHA@\",\"name\":\"" name "\",\"status\":\"completed\",\"conclusion\":\"" conclusion "\"}"))
-
-(def- docs-fast () -> str "Docs & SVG fast gate (<1 min cached)")
-
-;; Jobs answer that counts `total` jobs and lists the given ones.
-(def- answer-of ((total i64) (jobs (list str))) -> str (cat "{\"total_count\":" (str total) ",\"jobs\":[" (string-join jobs ",") "]}"))
-(def- answer ((jobs (list str))) -> str (answer-of (len jobs) jobs))
-
-;; The jobs of a full run, except that job `odd` got this result.
-(def- jobs-with ((names (list str)) (odd str) (conclusion str)) -> (list str)
-  (if (null names)
-    nil
-    (let ((n (car names)))
-      (cons (job n (cond ((equal n odd) conclusion) ((equal n (docs-fast)) "skipped") (t "success"))) (jobs-with (cdr names) odd conclusion)))))
-(def- full-jobs ((ns Names)) -> (list str) (jobs-with (names-all ns) "" ""))
-(def- without ((names (list str)) (x str)) -> (list str)
-  (cond ((null names) nil) ((equal (car names) x) (cdr names)) (t (cons (car names) (without (cdr names) x)))))
-
-;; A docs-fast run: only the first and the last job ran next to docs-fast, and a skipped matrix keeps its unexpanded name.
-(def- docs-jobs ((ns Names)) -> str
-  (answer (list (job "Detect changed paths" "success") (job (docs-fast) "success") (job (names-core ns) "skipped")
-                (job "Linux x86-64 CPU domain suites (shard ${{ matrix.shard }}/22)" "skipped")
-                (job "Multi-Target CI Summary & Warm == Cold Provenance Gate" "success"))))
-
-;; Run row: id and run number, commit name, conclusion, event, branch, head repository.
-(def- run-row ((id str) (commit str) (conclusion str)) -> (list str) (list id commit conclusion "push" "main" "alienlang/alien"))
-
-(def- run-json ((tmp str) (r (list str))) -> str !exec
-  (cat "{\"id\":" (nth 0 r) ",\"run_number\":" (nth 0 r) ",\"head_sha\":\"" (commit-sha tmp (nth 1 r)) "\",\"status\":\"completed\",\"conclusion\":\"" (nth 2 r)
-       "\",\"path\":\".github/workflows/multi-target.yml\",\"event\":\"" (nth 3 r) "\",\"head_branch\":\"" (nth 4 r) "\",\"repository\":{\"full_name\":\"alienlang/alien\"},"
-       "\"head_repository\":{\"full_name\":\"" (nth 5 r) "\"}}"))
 
 ;; Object name of a fixture commit; 40-digit names stand for themselves and "" for none.
 (def- commit-sha ((tmp str) (c str)) -> str !exec
   (if (or (equal c "") (fx= (len c) 40)) c (must "git -C \"$1/origin\" rev-parse \"$2^{commit}\"" (list tmp c))))
 
-;; Answer for `status=success`. Like the server, it leaves out runs with another result.
-(def- list-json ((tmp str) (rs (list (list str))) (acc (list str))) -> str !exec
-  (cond ((null rs) (cat "{\"total_count\":" (str (len acc)) ",\"workflow_runs\":[" (string-join acc ",") "]}"))
-        ((equal (nth 2 (car rs)) "success") (list-json tmp (cdr rs) (cons (run-json tmp (car rs)) acc)))
-        (t (list-json tmp (cdr rs) acc))))
-
-(def- write-jobs ((tmp str) (rs (list (list str))) (js (list (pair str str)))) -> bool (!fs !exec !try)
-  (if (null js)
-    t
-    (let* ((id (car (car js))) (sha (commit-sha tmp (run-commit rs id))))
-      (progn (sh/write-atomic (cat tmp "/mock/jobs-" id ".json") (s/replace-all (s/replace-all (cdr (car js)) "@RID@" id) "@SHA@" sha) 420)
-        (write-jobs tmp rs (cdr js))))))
-
-(def- run-commit ((rs (list (list str))) (id str)) -> str
-  (cond ((null rs) "") ((equal (nth 0 (car rs)) id) (nth 1 (car rs))) (t (run-commit (cdr rs) id))))
-
-;; First run row whose commit a passing case compares with, or "".
-(def- first-commit ((rs (list (list str)))) -> str (if (null rs) "" (nth 1 (car rs))))
-
 ;; Run one case and return the number of failures: the outputs must be exactly one route, written once, and no file name may
 ;; start a log line of its own.
 (def- run-case ((tmp str) (script str) (c Case)) -> i64 (!io !fs !exec !try)
-  (let* ((mock (cat tmp "/mock")) (work (cat tmp "/work")) (head (commit-sha tmp (case-head c)))
-         (_ (must "rm -rf \"$1\" \"$2\"; mkdir -p \"$1\"; : > \"$1/log\"; : > \"$1/out\"" (list mock work)))
-         (_ (must (cat "git init -q \"$1\"; cd \"$1\"; git remote add origin \"file://$2\"\n"
-                       "git fetch -q --no-tags --depth=2 origin \"$3\"; git checkout -q FETCH_HEAD") (list work (cat tmp "/origin") head)))
-         (_ (sh/write-atomic (cat mock "/success.json") (list-json tmp (case-runs c) nil) 420))
-         (_ (write-jobs tmp (case-runs c) (case-jobs c))) (base (commit-sha tmp (first-commit (case-runs c))))
-         (_ (sh/write-atomic (cat mock "/range") (cat base "..." head) 420))
-         (_ (sh/write-atomic (cat mock "/compare.json")
-              (cat "{\"status\":\"ahead\",\"ahead_by\":1,\"behind_by\":0,\"merge_base_commit\":{\"sha\":\"" base "\"}}") 420))
-         (_ (must (cat "cd \"$1\"\n" (case-edit c)) (list mock))) (before (commit-sha tmp (case-before c))) (pr (equal (case-event c) "pull_request"))
-         (env (list (cons "PATH" (cat tmp "/bin:/usr/bin:/bin")) (cons "MOCK" mock) (cons "GH_TOKEN" "mock") (cons "GITHUB_OUTPUT" (cat mock "/out"))
-                    (cons "GITHUB_REPOSITORY" "alienlang/alien") (cons "GITHUB_EVENT_NAME" (case-event c)) (cons "GITHUB_REF" (case-ref c))
-                    (cons "BEFORE" (if pr "" before)) (cons "PR_BASE" (if pr before ""))))
-         (more (s/split-char (s/trim (sh/read-file-or (cat mock "/env") "")) 61)) (env (if (fx= (len more) 2) (cons (cons (nth 0 more) (nth 1 more)) env) env))
-         (r (sh/exec-in-dir work env (list "bash" "--noprofile" "--norc" "-eo" "pipefail" script) ""))
-         (out (read-file (cat mock "/out"))) (calls (len (s/split-lines (s/trim (read-file (cat mock "/log"))))))
-         (calls (if (equal (s/trim (read-file (cat mock "/log"))) "") 0 calls))
+  (let* ((out (cat tmp "/out")) (work (cat tmp "/work"))
+         (_ (must (cat "rm -rf \"$1\"; : > \"$4\"; git init -q \"$1\"; cd \"$1\"; git remote add origin \"file://$2\"\n"
+                       "git fetch -q --no-tags --depth=2 origin \"$3\"; git checkout -q FETCH_HEAD") (list work (cat tmp "/origin") (commit-sha tmp (case-head c)) out)))
+         (env (append (case-env c)
+                (list (cons "PATH" (cat tmp "/bin:/usr/bin:/bin")) (cons "GITHUB_OUTPUT" out) (cons "GITHUB_EVENT_NAME" (case-event c))
+                      (cons "GITHUB_REF" (case-ref c)) (cons "PR_BASE" (commit-sha tmp (case-base c))))))
+         (r (sh/exec-in-dir work env (list "bash" "--noprofile" "--norc" "-eo" "pipefail" script) "")) (got (read-file out))
          (want (if (equal (case-want c) "docs") "code=false\ndocs_only=true\n" "code=true\ndocs_only=false\n")))
-    (if (and (fx= (at r 0) 0) (equal out want) (not (s/contains (cat "\n" (at r 1) "\n" (at r 2)) "\n::")) (or (fx< (case-calls c) 0) (fx= calls (case-calls c))))
+    (if (and (fx= (at r 0) 0) (equal got want) (not (s/contains (cat "\n" (at r 1) "\n" (at r 2)) "\n::")))
       (progn (print (cat "[PASS] " (case-name c) " -> " (case-want c))) 0)
-      (progn (print (cat "[FAIL] " (case-name c) ": want " (case-want c) ", exit " (str (at r 0)) ", " (str calls) " API calls, output " out
-                         (at r 1) (at r 2))) 1))))
+      (progn (print (cat "[FAIL] " (case-name c) ": want " (case-want c) ", exit " (str (at r 0)) ", output " got (at r 1) (at r 2))) 1))))
 
 (def- run-cases ((tmp str) (script str) (cs (list Case)) (bad i64)) -> i64 (!io !fs !exec !try)
   (if (null cs) bad (run-cases tmp script (cdr cs) (fx+ bad (run-case tmp script (car cs))))))
 
-;; A docs-only push to main on top of `before`.
-(def- push ((name str) (want str) (head str) (before str) (runs (list (list str))) (jobs (list (pair str str))) (edit str) (calls i64)) -> Case
-  (make-case name want "push" "refs/heads/main" head before runs jobs edit calls))
+;; Pull request of commit `head` against `base`.
+(def- paths ((name str) (want str) (head str) (base str)) -> Case (with-env name want head base nil))
+(def- with-env ((name str) (want str) (head str) (base str) (env (list (pair str str)))) -> Case
+  (make-case name want "pull_request" "refs/pull/7/merge" head base env))
 
-;; docs1 pushed after a full run of `code`, with damaged answers: always the full matrix.
-(def- damaged ((ns Names) (name str) (edit str)) -> Case
-  (push name "full" "docs1" "code" (list (run-row "20" "code" "success")) (list (cons "20" (answer (full-jobs ns)))) edit -1))
+;; Docs change that would take docs-fast in a pull request. Its base is set, so only the event can send it to the full matrix.
+(def- other-event ((name str) (event str) (ref str)) -> Case (make-case name "full" event ref "docs1" "code" nil))
 
-;; docs1 pushed after one green run of `code` with the given jobs answer.
-(def- after-run ((name str) (want str) (jobs str)) -> Case
-  (push name want "docs1" "code" (list (run-row "20" "code" "success")) (list (cons "20" jobs)) "" -1))
-
-;; Docs-only pull request or not, by the paths of commit `head`.
-(def- paths ((name str) (want str) (head str) (base str)) -> Case (make-case name want "pull_request" "refs/pull/7/merge" head base nil nil "" 0))
-
-(def- docs-runs ((k i64) (after i64) (acc (list (list str)))) -> (list (list str))
-  (if (fx= k 0) acc (docs-runs (fx- k 1) after (append acc (list (run-row (str (fx+ after k)) "docs1" "success"))))))
-(def- docs-answers ((ns Names) (rs (list (list str))) (acc (list (pair str str)))) -> (list (pair str str))
-  (if (null rs) acc (docs-answers ns (cdr rs) (cons (cons (car (car rs)) (docs-jobs ns)) acc))))
-
-(def- route-cases ((ns Names)) -> (list Case)
-  (let ((full (answer (full-jobs ns))))
-    (list
-      (push "docs push that replaced a code push whose run was cancelled" "full" "docs1" "code" (list (run-row "10" "green" "success")) (list (cons "10" full)) "" 2)
-      (push "docs push after a full run" "docs" "docs1" "code" (list (run-row "20" "code" "success")) (list (cons "20" full)) "" 3)
-      (push "docs push after a full run and a chain of docs-fast runs" "docs" "docs2" "docs1"
-        (list (run-row "20" "code" "success") (run-row "21" "docs1" "success") (run-row "22" "docs1" "success"))
-        (list (cons "20" full) (cons "21" (docs-jobs ns)) (cons "22" (docs-jobs ns))) "" 5)
-      (push "docs-fast chain on top of a replaced code push" "full" "docs2" "docs1" (list (run-row "10" "green" "success") (run-row "21" "docs1" "success"))
-        (list (cons "10" full) (cons "21" (docs-jobs ns))) "" -1)
-      (push "docs push after a full run that failed" "full" "docs1" "code" (list (run-row "10" "green" "success") (run-row "20" "code" "failure"))
-        (list (cons "10" full)) "" 2)
-      (push "docs push after a failed run of docs on a green commit" "docs" "docs2" "docs1" (list (run-row "20" "code" "success") (run-row "21" "docs1" "failure"))
-        (list (cons "20" full)) "" 3)
-      (push "docs push while no full run is green" "full" "docs1" "code" (list (run-row "20" "code" "failure") (run-row "19" "green" "cancelled")) nil "" 1)
-      (push "code push: no API call" "full" "code2" "docs2" nil nil "" 0)
-      (push "replaced code push seen in event.before: no API call" "full" "docs1" "green" nil nil "" 0)
-      (push "event.before unknown to the server" "full" "docs1" "1111111111111111111111111111111111111111" nil nil "" 0)
-      (push "event.before all zeros" "full" "docs1" "0000000000000000000000000000000000000000" nil nil "" 0)
-      (push "event.before missing" "full" "docs1" "" nil nil "" 0)
-      (make-case "docs-only pull request" "docs" "pull_request" "refs/pull/7/merge" "docs2" "code" nil nil "" 0)
-      (make-case "pull request with code" "full" "pull_request" "refs/pull/7/merge" "docs2" "green" nil nil "" 0)
-      (make-case "pull request without a base" "full" "pull_request" "refs/pull/7/merge" "docs2" "" nil nil "" 0)
-      (make-case "new v* tag" "full" "push" "refs/tags/v1.0.0" "docs1" "0000000000000000000000000000000000000000" nil nil "" 0)
-      (make-case "v* tag moved over docs" "full" "push" "refs/tags/v1.0.0" "docs1" "code" nil nil "" 0)
-      (make-case "workflow_dispatch" "full" "workflow_dispatch" "refs/heads/main" "docs1" "code" nil nil "" 0))))
-
-(def- run-cases-list ((ns Names)) -> (list Case)
-  (let ((full (answer (full-jobs ns))) (fork (lambda ((event str) (branch str) (repo str)) -> (list str) (list "20" "code" "success" event branch repo))))
-    (list
-      (after-run "run with a cancelled shard" "full" (answer (jobs-with (names-all ns) (names-last ns) "cancelled")))
-      (after-run "run with a skipped shard" "full" (answer (jobs-with (names-all ns) (names-last ns) "skipped")))
-      (after-run "run with a timed-out shard" "full" (answer (jobs-with (names-all ns) (names-last ns) "timed_out")))
-      (after-run "run with a failed core job" "full" (answer (jobs-with (names-all ns) (names-core ns) "failure")))
-      (after-run "docs-fast run only" "full" (docs-jobs ns))
-      (after-run "run without its last domain shard" "full" (answer (jobs-with (without (names-all ns) (names-last ns)) "" "")))
-      (after-run "run without the core job" "full" (answer (jobs-with (without (names-all ns) (names-core ns)) "" "")))
-      (after-run "run with a job this workflow lacks" "full" (answer (cons (job "Other" "success") (full-jobs ns))))
-      (after-run "run that lists the core job twice" "full" (answer (cons (job (names-core ns) "success") (full-jobs ns))))
-      (after-run "run without any job" "full" (answer nil))
-      (after-run "run where docs-fast ran as well" "full" (s/replace-all full "\"skipped\"" "\"success\""))
-      (after-run "jobs answer that lists fewer jobs than it counts" "full" (answer-of 99 (full-jobs ns)))
-      (after-run "job still running" "full" (s/replace-all full "\"completed\",\"conclusion\":\"skipped\"" "\"queued\",\"conclusion\":null"))
-      (push "older full run behind a cut one: replaced code shows" "full" "docs1" "code" (list (run-row "10" "green" "success") (run-row "20" "code" "success"))
-        (list (cons "10" full) (cons "20" (answer (jobs-with (names-all ns) (names-last ns) "cancelled")))) "" 3)
-      (push "green pull request run from a fork branch named main" "full" "docs1" "code" (list (fork "pull_request" "main" "fork/alien")) (list (cons "20" full)) "" 1)
-      (push "green pull request run from this repository" "full" "docs1" "code" (list (fork "pull_request" "main" "alienlang/alien")) (list (cons "20" full)) "" 1)
-      (push "push run of a fork" "full" "docs1" "code" (list (fork "push" "main" "fork/alien")) (list (cons "20" full)) "" 1)
-      (push "run of another branch" "full" "docs1" "code" (list (fork "push" "topic" "alienlang/alien")) (list (cons "20" full)) "" 1)
-      (push "manual full run on main: the policy audit was skipped" "full" "docs1" "code" (list (fork "workflow_dispatch" "main" "alienlang/alien")) (list (cons "20" full)) "" 1)
-      (push "scheduled full run on main" "full" "docs1" "code" (list (fork "schedule" "main" "alienlang/alien")) (list (cons "20" full)) "" 1)
-      (push "no green run" "full" "docs1" "code" nil nil "" 1)
-      (push "30 docs-fast runs hide the full run" "full" "docs2" "docs1" (cons (run-row "20" "code" "success") (docs-runs 30 100 nil))
-        (cons (cons "20" full) (docs-answers ns (docs-runs 30 100 nil) nil)) "" 31)
-      (push "29 docs-fast runs before the full run" "docs" "docs2" "docs1" (cons (run-row "20" "code" "success") (docs-runs 29 100 nil))
-        (cons (cons "20" full) (docs-answers ns (docs-runs 29 100 nil) nil)) "" 32)
-      (push "runs listed oldest first: the newest full run counts" "docs" "docs1" "code" (list (run-row "20" "code" "success") (run-row "10" "green" "success"))
-        (list (cons "10" full) (cons "20" full)) "" 3)
-      (push "docs push that replaced a push with a submodule under a listed name" "full" "moddocs" "mod" (list (run-row "20" "code" "success")) (list (cons "20" full)) "" 2)
-      (push "more green runs than one page holds" "docs" "docs1" "code" (cons (run-row "200" "code" "success") (docs-runs 99 0 nil)) (list (cons "200" full))
-        "sed -i 's/\"total_count\":100,/\"total_count\":288,/' success.json" 3)
-      (push "tested commit is HEAD: empty diff" "full" "docs1" "code" (list (run-row "20" "docs1" "success")) (list (cons "20" full)) "" -1)
-      (push "tested commit unknown to the server" "full" "docs1" "code" (list (run-row "20" "1111111111111111111111111111111111111111" "success")) (list (cons "20" full)) "" -1)
-      (push "tested commit on a side branch" "full" "docs1" "code" (list (run-row "20" "side" "success")) (list (cons "20" full))
-        (cat "sed -i -e 's/\"ahead\"/\"diverged\"/' -e 's/\"behind_by\":0/\"behind_by\":1/' -e 's/\"sha\":\"[0-9a-f]*\"/\"sha\":\"\"/' compare.json") -1))))
+(def- route-cases () -> (list Case)
+  (list
+    (other-event "docs push to main" "push" "refs/heads/main") (other-event "v* tag on docs" "push" "refs/tags/v1.0.0")
+    (other-event "workflow_dispatch" "workflow_dispatch" "refs/heads/main") (other-event "scheduled run" "schedule" "refs/heads/main")
+    (other-event "no event name" "" "refs/heads/main")
+    (paths "docs-only pull request" "docs" "docs1" "code") (paths "docs-only pull request of two commits" "docs" "docs2" "code")
+    (paths "pull request with code" "full" "code2" "docs2") (paths "pull request with code below its last commit" "full" "docs2" "green")
+    (paths "pull request without a base" "full" "docs1" "") (paths "base of all zeros" "full" "docs1" "0000000000000000000000000000000000000000")
+    (paths "base unknown to the server" "full" "docs1" "1111111111111111111111111111111111111111")
+    (paths "base is HEAD: empty diff" "full" "docs1" "docs1")
+    (with-env "diff fails after a complete list" "full" "docs1" "code" (list (cons "DIFF_CUT" "fail")))
+    (with-env "diff ends early, inside its only entry" "full" "docs1" "code" (list (cons "DIFF_CUT" "20")))
+    (with-env "diff ends early, inside a name" "full" "docs1" "code" (list (cons "DIFF_CUT" "-4")))
+    (with-env "diff ends early, inside the entry of a deleted code file" "full" "deletion" "docs1" (list (cons "DIFF_CUT" "-12")))
+    (with-env "no temporary file" "full" "docs1" "code" (list (cons "TMPDIR" "/dev/null/none")))))
 
 (def- path-cases () -> (list Case)
   (list
@@ -251,64 +105,12 @@
     (paths "image in a listed folder" "full" "listed-svg" "docs1") (paths "folder with a listed name in front" "full" "near-dir" "docs1")
     (paths "file with a listed name in front" "full" "near-file" "docs1")
     (paths "rendered source view" "full" "rendered" "docs1") (paths "other file type in a listed folder" "full" "other-ext" "docs1")
+    (paths "report renamed to another report" "docs" "docs-rename" "docs1")
     (paths "code file renamed to a docs file" "full" "rename" "docs1") (paths "code file deleted next to a docs change" "full" "deletion" "docs1")
     (paths "submodule moved while git is told to ignore it" "full" "submove" "sub")
     (paths "symlink with a listed name" "full" "link" "docs1") (paths "symlink with a listed name replaced by a file" "full" "unlink" "link")
     (paths "submodule with a listed name" "full" "mod" "docs1") (paths "submodule with a listed name replaced by a file" "full" "unmod" "mod")
     (paths "listed page made executable" "docs" "exec" "docs1")))
-
-(def- damage-cases ((ns Names)) -> (list Case)
-  (list
-    (damaged ns "run list: HTTP error with a JSON body" "echo '{\"message\":\"Server Error\"}' > success.json; echo 1 > success.rc")
-    (damaged ns "run list: rate limit" "echo '{\"message\":\"API rate limit exceeded\"}' > success.json; echo 1 > success.rc")
-    (damaged ns "run list: error after a complete answer" "echo 1 > success.rc")
-    (damaged ns "run list: empty answer" ": > success.json")
-    (damaged ns "run list: message instead of runs, exit 0" "echo '{\"message\":\"API rate limit exceeded\"}' > success.json")
-    (damaged ns "run list: HTML" "echo '<html>' > success.json")
-    (damaged ns "run list: cut off" "head -c 80 success.json > x; mv x success.json")
-    (damaged ns "run list: runs counted but not listed" "echo '{\"total_count\":3,\"workflow_runs\":[]}' > success.json")
-    (damaged ns "run list: short head_sha" "sed -i 's/\"head_sha\":\"......../\"head_sha\":\"/' success.json")
-    (damaged ns "run list: failed run in the answer" "sed -i 's/\"conclusion\":\"success\"/\"conclusion\":\"failure\"/' success.json")
-    (damaged ns "run list: run of another repository" "sed -i 's#,\"repository\":{\"full_name\":\"alienlang/alien\"}#,\"repository\":{\"full_name\":\"other/alien\"}#' success.json")
-    (damaged ns "run list: run not completed" "sed -i 's/\"status\":\"completed\"/\"status\":\"in_progress\"/' success.json")
-    (damaged ns "run list: more runs counted than listed" "sed -i 's/\"total_count\":1,/\"total_count\":99,/' success.json")
-    (damaged ns "run list: two answers" "cat success.json success.json > x; mv x success.json")
-    (damaged ns "run list: text id" "sed -i 's/\"id\":20/\"id\":\"20\"/' success.json")
-    (damaged ns "run list: id zero" "sed -i 's/\"id\":20/\"id\":0/' success.json")
-    (damaged ns "run list: id with a fraction" "sed -i 's/\"id\":20/\"id\":20.5/' success.json")
-    (damaged ns "run list: negative run number" "sed -i 's/\"run_number\":20/\"run_number\":-20/' success.json")
-    (damaged ns "run list: line break in head_sha adds a candidate" "sed -i -E 's/\"head_sha\":\"([0-9a-f]+)\"/\"head_sha\":\"\\1\\\\n20 \\1\"/' success.json")
-    (damaged ns "run list: line break after head_sha" "sed -i -E 's/\"head_sha\":\"([0-9a-f]+)\"/\"head_sha\":\"\\1\\\\n\"/' success.json")
-    (damaged ns "run list: run of another workflow" "sed -i 's/multi-target.yml/lean-verify.yml/' success.json")
-    (damaged ns "run list: no workflow path" "sed -i 's/\"path\"/\"other\"/' success.json")
-    (damaged ns "jobs: two answers" "cat jobs-20.json jobs-20.json > x; mv x jobs-20.json")
-    (damaged ns "jobs: of another run" "sed -i 's/\"run_id\":20,/\"run_id\":21,/' jobs-20.json")
-    (damaged ns "jobs: of another commit" "sed -i 's/\"head_sha\":\"......../\"head_sha\":\"00000000/' jobs-20.json")
-    (damaged ns "jobs: one not completed" "sed -i 's/\"status\":\"completed\"/\"status\":\"in_progress\"/' jobs-20.json")
-    (damaged ns "jobs: HTTP error" "echo 1 > jobs-20.rc")
-    (damaged ns "jobs: empty answer" ": > jobs-20.json")
-    (damaged ns "jobs: none" "echo '{\"total_count\":0,\"jobs\":[]}' > jobs-20.json")
-    (damaged ns "jobs: message instead of jobs" "echo '{\"message\":\"Not Found\"}' > jobs-20.json")
-    (damaged ns "jobs: no result field" "sed -i 's/,\"conclusion\":\"success\"//' jobs-20.json")
-    (damaged ns "comparison: HTTP error" "echo 1 > compare.rc")
-    (damaged ns "comparison: empty answer" ": > compare.json")
-    (damaged ns "comparison: not JSON" "echo x > compare.json")
-    (damaged ns "comparison: HEAD is behind" "sed -i 's/\"ahead\"/\"behind\"/' compare.json")
-    (damaged ns "comparison: two answers" "cat compare.json compare.json > x; mv x compare.json")
-    (damaged ns "comparison: ahead by no commit" "sed -i 's/\"ahead_by\":1/\"ahead_by\":0/' compare.json")
-    (damaged ns "comparison: ahead by a text" "sed -i 's/\"ahead_by\":1/\"ahead_by\":\"1\"/' compare.json")
-    (damaged ns "comparison: ahead by a list" "sed -i 's/\"ahead_by\":1/\"ahead_by\":[1]/' compare.json")
-    (damaged ns "comparison: ahead by a fraction" "sed -i 's/\"ahead_by\":1/\"ahead_by\":1.5/' compare.json")
-    (damaged ns "diff ends early, inside its only entry" "echo DIFF_CUT=20 > env")
-    (damaged ns "diff ends early, inside a name" "echo DIFF_CUT=-4 > env")
-    (push "diff ends early, inside the entry of a deleted code file" "full" "deletion" "docs1" (list (run-row "20" "docs1" "success"))
-      (list (cons "20" (answer (full-jobs ns)))) "echo DIFF_CUT=-12 > env" 0)
-    (damaged ns "HEAD can't be resolved" "echo NO_HEAD=1 > env")
-    (damaged ns "comparison: ahead, but behind as well" "sed -i 's/\"behind_by\":0/\"behind_by\":1/' compare.json")
-    (damaged ns "search past its time limit" "echo SECONDS=121 > env")
-    (damaged ns "no temporary file" "echo TMPDIR=/dev/null/none > env")
-    (damaged ns "comparison: another merge base" "sed -i 's/\"sha\":\"......../\"sha\":\"00000000/' compare.json")
-    (damaged ns "comparison: no merge base" "echo '{\"status\":\"ahead\",\"behind_by\":0}' > compare.json")))
 
 (def- yaml-text ((v any) (key str)) -> str (match (y/yaml-get v key) ((res/Some (y/YStr x)) x) (_ "")))
 
@@ -316,35 +118,17 @@
 (def- filter-script ((steps (list any))) -> str
   (cond ((null steps) "") ((equal (yaml-text (car steps) "id") "filter") (yaml-text (car steps) "run")) (t (filter-script (cdr steps)))))
 
-;; Job names of the workflow as its matrix lists expand them, read with a YAML parser and not with the script's own pattern.
-(def- job-names ((jobs (list (pair str any)))) -> (list str)
-  (if (null jobs) nil (append (expand-name (cdr (car jobs))) (job-names (cdr jobs)))))
-(def- expand-name ((j any)) -> (list str)
-  (match (y/yaml-get-path j (list "strategy" "matrix" "shard"))
-    ((res/Some (y/YSeq ks)) (shard-names (yaml-text j "name") ks))
-    (_ (list (yaml-text j "name")))))
-(def- shard-names ((name str) (ks (list any))) -> (list str)
-  (if (null ks) nil (cons (s/replace-all name "${{ matrix.shard }}" (match (car ks) ((y/YInt k) (str k)) (_ "?"))) (shard-names name (cdr ks)))))
-
-(def- names-of ((wf any)) -> Names
-  (let ((of (lambda ((id str)) -> (list str) (match (y/yaml-get-path wf (list "jobs" id)) ((res/Some j) (expand-name j)) (_ (list "?"))))))
-    (make-names (match (y/yaml-get wf "jobs") ((res/Some (y/YMap js)) (job-names js)) (_ nil))
-      (car (of "core-and-mt")) (car (reverse (of "linux-domain-suites"))))))
-
 (def- check ((name str) (ok bool)) -> i64 !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) (if ok 0 1)))
 
 (def- run-all ((tmp str) (yml str)) -> i64 (!io !fs !exec !try)
   (match (y/yaml-parse (read-file yml))
     ((res/Ok wf)
-     (let* ((job-of (lambda ((path (list str))) -> any (match (y/yaml-get-path wf (append (list "jobs" "changes") path)) ((res/Some v) v) (_ nil))))
-            (script (match (job-of (list "steps")) ((y/YSeq ss) (filter-script ss)) (_ ""))) (perms (job-of (list "permissions"))) (path (cat tmp "/step.sh"))
-            (_ (must (history-script) (list tmp yml))) (ns (names-of wf)) (_ (sh/write-atomic path script 420)) (_ (sh/write-atomic (cat tmp "/bin/gh") (gh-shim) 493))
-            (_ (sh/write-atomic (cat tmp "/bin/git") (git-shim) 493)))
+     (let* ((script (match (y/yaml-get-path wf (list "jobs" "changes" "steps")) ((res/Some (y/YSeq ss)) (filter-script ss)) (_ ""))) (path (cat tmp "/step.sh"))
+            (_ (must (history-script) (list tmp))) (_ (sh/write-atomic path script 420)) (_ (sh/write-atomic (cat tmp "/bin/git") (git-shim) 493)))
        (fx+ (check "event data reaches the script through env only" (and (not (equal script "")) (not (s/contains script "${{"))))
-         (fx+ (check "token reads contents and actions, nothing else"
-                (and (equal (yaml-text perms "contents") "read") (equal (yaml-text perms "actions") "read")
-                     (match perms ((y/YMap kvs) (fx= (len kvs) 2)) (_ nil))))
-           (run-cases tmp path (append (route-cases ns) (append (path-cases) (append (run-cases-list ns) (damage-cases ns)))) 0)))))
+         (fx+ (check "docs-fast runs only when the changes job says so"
+                (match (y/yaml-get-path wf (list "jobs" "docs-fast")) ((res/Some j) (equal (yaml-text j "if") "needs.changes.outputs.docs_only == 'true'")) (_ nil)))
+           (run-cases tmp path (append (route-cases) (path-cases)) 0)))))
     (_ (check "workflow parses" nil))))
 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
