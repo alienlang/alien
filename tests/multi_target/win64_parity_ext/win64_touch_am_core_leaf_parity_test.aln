@@ -1,0 +1,177 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare touch.am_core_leaf_s and touch.am_core_reload_leaf_s on Linux and Win64 bit for bit.
+;;; Sentinel fault receipts for vp_a_instead_b, turn_commit_12345, next_op_35words, wire_21st_byte, turn_begin_drop24 and write_on_refusal flip to CAUGHT at both -O1 and -O2; boundary rows utf8.b0-193-cont, utf8.b0-194-ok, prop.8-lo, reload.skipname-edge and reload.skiptexpr-depth79 are covered at -O1 and -O2.
+;;; Run from the repo root. Unset WINEPREFIX; --no-skip requires Wine and a Windows linker.
+;;; Not covered: op 15, bit-63 unsigned rules, async retire edges, sticky_header search gaps, fast = 1 and fast = 3, app+17 when turn+16 is 0, serial skip over zero, queue longer than 256, plus reload next/emit/ctor/heights/migrate. This Not covered list names known gaps and may not be exhaustive.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((got (import-names (pe/pefile-imports f) 0 nil)))
+       (if (equal got (list "kernel32.dll" "ws2_32.dll")) t (progn (print (cat "    observed imports: " (str got))) nil))))))
+
+(def- run1 ((env h/Env) (base str) (cmd (list str))) -> h/Run (!fs-ro !exec !try)
+  (h/run-file env nil 120 base cmd))
+
+;; Print stdout and stderr of a failed run so a broken compile or link is visible.
+(def- print-run-fail ((tag str) (r h/Run)) -> nil !io
+  (if (fx= (at r 0) 0) nil
+    (progn
+      (print (cat "    " tag " failed rc=" (str (at r 0))))
+      (if (fx> (len (at r 1)) 0) (print (cat "    stdout: " (at r 1))) nil)
+      (if (fx> (len (at r 2)) 0) (print (cat "    stderr: " (at r 2))) nil))))
+
+;; Print every failed run in rs, returning true iff all are rc 0.
+(def- print-fails ((rs (list h/Run)) (tags (list str))) -> bool !io
+  (if (null rs) t
+    (let ((head-ok (fx= (at (car rs) 0) 0)))
+      (print-run-fail (if (null tags) "job" (car tags)) (car rs))
+      (let ((rest-ok (print-fails (cdr rs) (if (null tags) nil (cdr tags)))))
+        (and head-ok rest-ok)))))
+
+
+(def- build-leaf ((env h/Env) (tag str) (src str) (out str) (win bool) (opt str)) -> h/Run (!fs-ro !exec !try)
+  (let ((cmd (if win
+              (list "build/alien" "--alien-s" opt "--verify-ir" "--target" "win64" "--file" src "--out-obj" out)
+              (list "build/alien" "--alien-s" opt "--verify-ir" "--file" src "--out-obj" out))))
+    (run1 env (cat out ".cc") cmd)))
+
+(def- build-all-leaves ((env h/Env)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((d (h/env-dir env))
+         (r1 (build-leaf env "leaf-O1" "lib/touch/am_core_leaf_s.aln" (cat d "/leaf-O1.o") nil "-O1"))
+         (r2 (build-leaf env "leaf-O2" "lib/touch/am_core_leaf_s.aln" (cat d "/leaf-O2.o") nil "-O2"))
+         (r3 (build-leaf env "leaf-win-O1" "lib/touch/am_core_leaf_s.aln" (cat d "/leaf-win-O1.o") t "-O1"))
+         (r4 (build-leaf env "leaf-win-O2" "lib/touch/am_core_leaf_s.aln" (cat d "/leaf-win-O2.o") t "-O2"))
+         (r5 (build-leaf env "reload-O1" "lib/touch/am_core_reload_leaf_s.aln" (cat d "/reload-O1.o") nil "-O1"))
+         (r6 (build-leaf env "reload-O2" "lib/touch/am_core_reload_leaf_s.aln" (cat d "/reload-O2.o") nil "-O2"))
+         (r7 (build-leaf env "reload-win-O1" "lib/touch/am_core_reload_leaf_s.aln" (cat d "/reload-win-O1.o") t "-O1"))
+         (r8 (build-leaf env "reload-win-O2" "lib/touch/am_core_reload_leaf_s.aln" (cat d "/reload-win-O2.o") t "-O2"))
+         (_f1 (print-run-fail "leaf-O1" r1)) (_f2 (print-run-fail "leaf-O2" r2)) (_f3 (print-run-fail "leaf-win-O1" r3)) (_f4 (print-run-fail "leaf-win-O2" r4))
+         (_f5 (print-run-fail "reload-O1" r5)) (_f6 (print-run-fail "reload-O2" r6)) (_f7 (print-run-fail "reload-win-O1" r7)) (_f8 (print-run-fail "reload-win-O2" r8))
+         (st0 (list 0 0 0))
+         (st1 (tally3-check st0 "leaf-O1 compiles" (fx= (at r1 0) 0)))
+         (st2 (tally3-check st1 "leaf-O2 compiles" (fx= (at r2 0) 0)))
+         (st3 (tally3-check st2 "leaf-win-O1 compiles" (fx= (at r3 0) 0)))
+         (st4 (tally3-check st3 "leaf-win-O2 compiles" (fx= (at r4 0) 0)))
+         (st5 (tally3-check st4 "reload-O1 compiles" (fx= (at r5 0) 0)))
+         (st6 (tally3-check st5 "reload-O2 compiles" (fx= (at r6 0) 0)))
+         (st7 (tally3-check st6 "reload-win-O1 compiles" (fx= (at r7 0) 0)))
+         (st8 (tally3-check st7 "reload-win-O2 compiles" (fx= (at r8 0) 0))))
+    st8))
+
+(def- build-variants ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((d (h/env-dir env))
+         (fix "tests/multi_target/fixtures/win64_touch_am_core_leaf_parity")
+         (jobs (list
+                  (vec nil 60 (cat d "/lf-O1.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O1" "--gc-size" "65536" "--target" "x86-64-linux" "--file" (cat fix "/leaf_core.aln") "--out-obj" (cat d "/lf-O1.o")))
+                  (vec nil 60 (cat d "/lf-O2.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O2" "--gc-size" "65536" "--target" "x86-64-linux" "--file" (cat fix "/leaf_core.aln") "--out-obj" (cat d "/lf-O2.o")))
+                  (vec nil 60 (cat d "/lf-win-O1.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O1" "--gc-size" "65536" "--target" "win64" "--file" (cat fix "/leaf_core.aln") "--out-obj" (cat d "/lf-win-O1.o")))
+                  (vec nil 60 (cat d "/lf-win-O2.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O2" "--gc-size" "65536" "--target" "win64" "--file" (cat fix "/leaf_core.aln") "--out-obj" (cat d "/lf-win-O2.o")))
+                  (vec nil 60 (cat d "/rf-O1.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O1" "--gc-size" "65536" "--target" "x86-64-linux" "--file" (cat fix "/reload_core.aln") "--out-obj" (cat d "/rf-O1.o")))
+                  (vec nil 60 (cat d "/rf-O2.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O2" "--gc-size" "65536" "--target" "x86-64-linux" "--file" (cat fix "/reload_core.aln") "--out-obj" (cat d "/rf-O2.o")))
+                  (vec nil 60 (cat d "/rf-win-O1.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O1" "--gc-size" "65536" "--target" "win64" "--file" (cat fix "/reload_core.aln") "--out-obj" (cat d "/rf-win-O1.o")))
+                  (vec nil 60 (cat d "/rf-win-O2.cc") (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix "-O2" "--gc-size" "65536" "--target" "win64" "--file" (cat fix "/reload_core.aln") "--out-obj" (cat d "/rf-win-O2.o")))))
+         (rs (h/run-files env (h/compilers) jobs))
+         (ok (print-fails rs (list "lf-O1.cc" "lf-O2.cc" "lf-win-O1.cc" "lf-win-O2.cc" "rf-O1.cc" "rf-O2.cc" "rf-win-O1.cc" "rf-win-O2.cc"))))
+    (tally3-check st "fixtures compile for all four variants" ok)))
+
+(def- link-variants ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((d (h/env-dir env))
+         (jobs (list
+                  (vec nil 60 (cat d "/lo1.ld") (list "cc" "-no-pie" "-pthread" (cat d "/lf-O1.o") (cat d "/leaf-O1.o") "-o" (cat d "/lo1.exe")))
+                  (vec nil 60 (cat d "/lo2.ld") (list "cc" "-no-pie" "-pthread" (cat d "/lf-O2.o") (cat d "/leaf-O2.o") "-o" (cat d "/lo2.exe")))
+                  (vec nil 60 (cat d "/ro1.ld") (list "cc" "-no-pie" "-pthread" (cat d "/rf-O1.o") (cat d "/reload-O1.o") "-o" (cat d "/ro1.exe")))
+                  (vec nil 60 (cat d "/ro2.ld") (list "cc" "-no-pie" "-pthread" (cat d "/rf-O2.o") (cat d "/reload-O2.o") "-o" (cat d "/ro2.exe")))))
+         (rs (h/run-files env (h/compilers) jobs))
+         (ok (print-fails rs (list "lo1.ld" "lo2.ld" "ro1.ld" "ro2.ld"))))
+    (tally3-check st "Linux executables link" ok)))
+
+;; Link command in both harness modes: a WIN64_LINK wrapper takes `obj exe more...`,
+;; plain lld-link takes `/out:exe obj more... libs`. Mirrors h/link-all.
+(def- win-cmd ((linker (list str)) (libs (list str)) (obj str) (exe str) (more str)) -> (list str)
+  (if (null libs)
+    (append linker (list obj exe more))
+    (append linker (append (list (cat "/out:" exe) obj more) libs))))
+
+(def- win-links ((st (list i64)) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((d (h/env-dir env))
+         (linker (h/tools-linker tools))
+         (libs (h/tools-libs tools))
+         (jobs (list
+                  (vec nil 60 (cat d "/lw1.ld") (win-cmd linker libs (cat d "/lf-win-O1.o") (cat d "/lw1.exe") (cat d "/leaf-win-O1.o")))
+                  (vec nil 60 (cat d "/lw2.ld") (win-cmd linker libs (cat d "/lf-win-O2.o") (cat d "/lw2.exe") (cat d "/leaf-win-O2.o")))
+                  (vec nil 60 (cat d "/rw1.ld") (win-cmd linker libs (cat d "/rf-win-O1.o") (cat d "/rw1.exe") (cat d "/reload-win-O1.o")))
+                  (vec nil 60 (cat d "/rw2.ld") (win-cmd linker libs (cat d "/rf-win-O2.o") (cat d "/rw2.exe") (cat d "/reload-win-O2.o")))))
+         (rs (h/run-files env (h/compilers) jobs))
+         (ok (print-fails rs (list "lw1.ld" "lw2.ld" "rw1.ld" "rw2.ld")))
+         (st1 (tally3-check st "Win64 executables link" ok))
+         (q (and ok (dlls-ok? (sh/read-file-or (cat d "/lw1.exe") "")) (dlls-ok? (sh/read-file-or (cat d "/lw2.exe") "")) (dlls-ok? (sh/read-file-or (cat d "/rw1.exe") "")) (dlls-ok? (sh/read-file-or (cat d "/rw2.exe") "")))))
+    (tally3-check st1 "Win64 imports exactly kernel32.dll and ws2_32.dll" q)))
+
+(def- run-wine ((env h/Env) (tools h/Tools) (exe str)) -> h/Run (!fs-ro !exec !try)
+  (h/run-file env (h/wine-vars env tools) 120 (cat exe ".run") (list (h/tools-runner tools) exe)))
+
+(def- check-ref ((st (list i64)) (tag str) (r h/Run)) -> (list i64) !io
+  (let* ((got (at r 1)) (ran (h/check-run st (cat tag " runs") r))
+         (quiet (equal (at r 2) ""))
+         (ok (and (fx= (at r 0) 0) quiet (h/tampering-refused? got))))
+    (if (not quiet) (print (cat "    unexpected stderr: " (at r 2))) nil)
+    (tally3-check (tally3-check ran (cat tag " has empty stderr") quiet) (cat tag " is complete and rejects tampering") ok)))
+
+(def- check-same ((st (list i64)) (tag str) (r h/Run) (ref str)) -> (list i64) !io
+  (let* ((got (at r 1)) (ran (h/check-run st (cat tag " runs") r))
+         (quiet (equal (at r 2) ""))
+         (ok (and (fx= (at r 0) 0) quiet (h/same? ref got) (h/tampering-refused? got))))
+    (if (not quiet) (print (cat "    unexpected stderr: " (at r 2))) nil)
+    (tally3-check (tally3-check ran (cat tag " prints the same bytes") ok) (cat tag " rejects tampering") ok)))
+
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((leaves (build-all-leaves env)))
+    (if (fx> (nth 1 leaves) 0)
+      leaves
+      (let* ((fixes (build-variants leaves env)))
+        (if (fx> (nth 1 fixes) 0)
+          fixes
+          (let* ((linux (link-variants fixes env)))
+            (if (fx> (nth 1 linux) 0)
+              linux
+              (let* ((d (h/env-dir env))
+                     (lo1 (h/run-file env nil 30 (cat d "/lo1.run") (list (cat d "/lo1.exe"))))
+                     (lo2 (h/run-file env nil 30 (cat d "/lo2.run") (list (cat d "/lo2.exe"))))
+                     (ro1 (h/run-file env nil 30 (cat d "/ro1.run") (list (cat d "/ro1.exe"))))
+                     (ro2 (h/run-file env nil 30 (cat d "/ro2.run") (list (cat d "/ro2.exe"))))
+                     (s1 (check-ref linux "Linux-O1-leaf" lo1))
+                     (s2 (check-same s1 "Linux-O2-leaf" lo2 (at lo1 1)))
+                     (s3 (check-ref s2 "Linux-O1-reload" ro1))
+                     (s4 (check-same s3 "Linux-O2-reload" ro2 (at ro1 1))))
+                (if (not (equal (h/tools-no-linker tools) ""))
+                  s4
+                  (let* ((wins (win-links s4 env tools)))
+                    (if (or (fx> (nth 1 wins) 0) (not (equal (h/tools-no-runner tools) "")))
+                      wins
+                      (let* ((lw1 (run-wine env tools (cat d "/lw1.exe")))
+                             (lw2 (run-wine env tools (cat d "/lw2.exe")))
+                             (rw1 (run-wine env tools (cat d "/rw1.exe")))
+                             (rw2 (run-wine env tools (cat d "/rw2.exe")))
+                             (s5 (check-same wins "Win64-O1-leaf" lw1 (at lo1 1)))
+                             (s6 (check-same s5 "Win64-O2-leaf" lw2 (at lo1 1)))
+                             (s7 (check-same s6 "Win64-O1-reload" rw1 (at ro1 1)))
+                             (s8 (check-same s7 "Win64-O2-reload" rw2 (at ro1 1))))
+                        s8))))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_touch_am_core_leaf_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_touch_am_core_leaf_parity: unset WINEPREFIX for private Wine cleanup") 1)))
