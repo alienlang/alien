@@ -40,11 +40,12 @@
 
 ;; Sizes of the mutant catalogs: leaf, adapter, and the leaf and adapter mutants of the flow and io
 ;; replays. A catalog that grows or shrinks without saying so here fails the coverage check.
-(def- pinned-sizes () -> (list i64) (list 274 163 42 44 87 77))
+(def- pinned-sizes () -> (list i64) (list 274 157 42 41 87 61 3 16 6))
 (def- catalog-sizes () -> (list i64)
   (append (mutants/catalog-sizes)
           (list (len (pm/flow-leaf-mutants)) (len (pm/flow-c-mutants))
-                (len (pm/file-leaf-mutants)) (len (pm/file-c-mutants)))))
+                (len (pm/file-leaf-mutants)) (len (pm/file-c-mutants))
+                (len (pm/flow-posix-mutants)) (len (pm/file-posix-mutants)) (len (pm/open-posix-mutants)))))
 
 ;; One shard's checkout, private work directory, C compiler and Alien target of this host.
 (defstruct Ctx (root str) (wd str) (cc str) (tgt str))
@@ -85,10 +86,10 @@
       ((equal catalog "adapter") (passed (mutants/check-zmutants root wd cc tgt sl)))
       ((equal catalog "flow-mutants")
        (passed (replay/check-replay-mutants root wd "flow" cc tgt
-                                            (pm/flow-leaf-mutants) (pm/flow-c-mutants) sl)))
+                                            (pm/flow-leaf-mutants) (pm/flow-c-mutants) (pm/flow-posix-mutants) sl)))
       ((equal catalog "io-mutants")
        (passed (replay/check-replay-mutants root wd "io" cc tgt
-                                            (pm/file-leaf-mutants) (pm/file-c-mutants) sl)))
+                                            (pm/file-leaf-mutants) (pm/file-c-mutants) (pm/file-posix-mutants) sl)))
       (t (print-err (cat "[FAIL] posix_leaf_s: unknown mutant catalog " catalog)) -1))))
 
 ;; Run one item by name: 0 when it passed, -1 when it failed.

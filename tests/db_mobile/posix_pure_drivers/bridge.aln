@@ -12,6 +12,7 @@
 (import posix_pure_drivers.bridge_verdict :as verdict)
 (import posix_pure_drivers.bridge_plans :as plans)
 (import posix_pure_drivers.bridge_stat :as stat)
+(import posix_pure_drivers.bridge_six :as six)
 (import posix_pure_drivers.guards :as guards)
 
 ;; Every group in the order the C bridge ran them, then the guard pages on the hosted build.
@@ -32,6 +33,7 @@
     (stat/run-vec-stat st)
     (stat/run-reg-stat st)
     (stat/run-state st)
+    (six/run-six st)
     (let ((rc (if (d/hosted-p st) (guards/extra-tests st ts) 0)))
       (d/free-all ts)
       rc)))

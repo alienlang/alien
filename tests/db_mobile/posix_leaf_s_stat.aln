@@ -172,8 +172,8 @@
 
   ;; The real adapter must forward the site, file kind, size and optional output on each path.
   (def reg-c-mutants () -> (list (vec any))
-    (list (vec "skip stable flag" "sizeof(*ed), k, rs, n, rc == ADM_OK" "sizeof(*ed), k == 2 ? 1 : k, rs, n, rc == ADM_OK" "621")
-          (vec "drop unreadable slot" "sizeof(*ed), k, rs, n, rc == ADM_OK" "sizeof(*ed), k, k == 3 ? 0 : rs, n, rc == ADM_OK" "592")
+    (list (vec "skip stable flag" "RW_BYTES(*ed), k, rs, n, rc == ADM_OK" "RW_BYTES(*ed), k == 2 ? 1 : k, rs, n, rc == ADM_OK" "621")
+          (vec "drop unreadable slot" "RW_BYTES(*ed), k, rs, n, rc == ADM_OK" "RW_BYTES(*ed), k, k == 3 ? 0 : rs, n, rc == ADM_OK" "592")
           (vec "discard readable short slot" "if (slot && h && plan)" "if (slot && h && plan == 1)" "628")
           (vec "speculative winner always zero" "if (p) k = slot ? fast_slot(p, b) : -1;"
                "if (p) k = slot && fast_slot(p, b) >= 0 ? 5 : -1;" "621")
