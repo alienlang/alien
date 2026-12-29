@@ -27,7 +27,8 @@
 
 (import devtools.mod_path :as mp)
 (import str :as s)
-(import os_git_audit :as ga)
+(import devtools.os_git_audit :as ga)
+(import os_git_audit :as gf)
 (import sh :as sh)
 (import os_test_helpers :only (ck))
 
@@ -964,9 +965,9 @@
 ;; Run both fixture groups through the HAL policy callback.
 (def- hal-fixtures ((git str) (audit (fn (str str str) str (!io !fs-ro !exec !try)))) -> bool (!io !fs !fs-ro !exec !try)
   (let ((domain "lib/os/dev_cert.aln"))
-    (and (sh/with-temp-dir "r4-osmod-hal" (lambda (dir) (ga/fixture-history git dir domain audit)))
-         (ga/merge-fixtures git domain audit)
-         (ga/path-pair-fixtures git 0 audit))))
+    (and (sh/with-temp-dir "r4-osmod-hal" (lambda (dir) (gf/fixture-history git dir domain audit)))
+         (gf/merge-fixtures git domain audit)
+         (gf/path-pair-fixtures git 0 audit))))
 
 ;; Exercise mixed and separate commits, merge inheritance and reverts, and dirty Git state.
 (def- test-crypto-history ((git str) (owned (fn (str) bool))) -> bool (!io !fs !fs-ro !exec !try)
@@ -1015,7 +1016,7 @@
                     (equal (ga/status-paths (list " C c" "source") nil) (list "c" "source")))
                 (ck "real Git commit, merge and dirty-tree audit" (and (test-crypto-history git owned)
                          (sh/with-temp-dir "r4-osmod-canary"
-                           (lambda (dir) (ga/isolation-fixture git root dir)))))))))))
+                           (lambda (dir) (gf/isolation-fixture git root dir)))))))))))
 
 ;; Octal printf escapes of a truncated ELF64 (section headers past EOF).
 (def- trunc-elf-oct () -> str
