@@ -1,0 +1,73 @@
+;;; tests/touch/alienpic/alienpic_writes.aln -- Requests to touch.bridge.db.v1, and whether a store of AlienPic takes them. The stores of
+;;; the Android and the iOS app and the reference, examples/alienpic/mvc/alienpic_db.aln, must agree on every one.
+;;; alienpic_store_test.aln runs the reference and iOS, run_alienpic_tests.aln runs Android.
+
+(module alienpic_writes
+  (import str :as s)
+  (export taken refused bodies-text body typed)
+
+  ;; The request of alienpic.aln for the query q, whose text is already escaped for JSON.
+  (def body ((q str)) -> str (cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"" q "\"}"))
+
+  ;; The request of alienpic.aln for the query q and text of the user, which follows the JSON as typed.
+  (def typed ((q str) (text str)) -> str (cat (body q) "\n" text))
+
+  ;; U+00E9 in UTF-8.
+  (def- e-acute () -> str (cat (bytes-byte 195) (bytes-byte 169)))
+
+  ;; n times x.
+  (def- times ((n i64) (x str)) -> str (if (fx<= n 0) "" (cat x (times (fx- n 1) x))))
+
+  ;; What every store takes: each kind of write at its limits, and JSON as other senders may write it.
+  (def taken () -> (list str)
+    (append
+      (map-list body
+        (list "like:1:1" "like:0:0" "like:9999:1" "like:007:1" "save:2:1" "save:2:0" "follow:0:1" "follow:11:0" "sync"
+              "comment:2:so: blue" "comment:3:say \\\"hi\\\" \\\\ \\u00e9" (cat "comment:4:" (times 280 "x"))
+              (cat "comment:5:" (times 140 "\\u00e9")) "sync_remote:like:12:1:1700000082000:2" "sync_remote:save:13:1:1:65535"
+              "sync_remote:follow:4:1:1700000082000:2"))
+      (list " { \"mode\" : \"aql\",\r\t\"query\": \"like:3:1\" , \"store\":\"alienpic_main\" } "
+            (typed "like:3:1" "") (typed "comment:2:" (cat (e-acute) "\",\"query\":\"like:9:1")) (typed "comment:2:" (cat "caf" (e-acute) " \"hi\""))
+            (typed "comment:2:" "x\",\"query\":\"like:9:1") (typed "comment:2:" "\\q \\\"") (typed "comment:2:" (cat (bytes-byte 204) (bytes-byte 129) ":"))
+            (typed "comment:2:" "a\n\nb\"}") (typed "comment:6:" (times 140 (e-acute))))))
+
+  ;; What every store refuses: other forms, ids, values, texts, clocks and devices out of range, and other bodies.
+  (def refused () -> (list str)
+    (append
+      (map-list body
+        (list "" "nothing" "like" "like:1" "like:1:2" "like:1:" "like:x:1" "like::1" "like:-1:1" "like:-0:1" "like:+1:1" "like: 1:1"
+              "like:1 :1" "like:1:1:1" "like:10000:1" "like:4294967297:1" "like:5000000000:1" "like:99999999999999999999:1"
+              "Like:1:1" "unlike:1" "bookmark:1:1" "save:10000:1" "follow:12:1"
+              "comment:2" "comment:2:" "comment:10000:x" "comment:-1:x" (cat "comment:4:" (times 281 "x"))
+              (cat "comment:5:" (times 141 "\\u00e9"))
+              "sync_remote:like:1:1" "sync_remote:like:1:1:9" "sync_remote:like:1:1:9:" "sync_remote:like:1:1:x:2"
+              "sync_remote:like:1:1:0:2" "sync_remote:like:1:1:-9:2" "sync_remote:like:1:1:9:1" "sync_remote:like:1:1:9:65536"
+              "sync_remote:like:1:1:9:x" "sync_remote:like:1:1:9:2:extra" "sync_remote:like:1:2:9:2" "sync_remote:like:10000:1:9:2"
+              "sync_remote:like:1:1:1700200000000:2" "sync_remote:like:1:1:9223372036854775807:2" "sync_remote:star:1:1:9:2"
+              "sync_remote:follow:12:1:9:2" "sync_remote:comment:1:1:9:2"
+              "like:1:1\\q" "like:1:1\\ud800" "comment:1:a\\u0000b" "like:9:1\",\"query\":\"like:9:1"))
+      (list (typed "" "like:1:1") (typed "like:1:1" "x") (typed "comment:2:" "") (typed "comment:2:" (times 281 "x"))
+            (typed "comment:2:" (cat "a" (bytes-byte 0) "b")) (typed "search:" (cat "blue" (bytes-byte 0)))
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\"}\nlike:1:1"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"more\":\"x\"}\nlike:1:1"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"\"}\nlike:1:1"
+            "{\"store\":\"alienpic_main\",\n\"mode\":\"aql\",\"query\":\"like:1:1\"}"
+            "{\"store\":\"alienpic_main\",\"query\":\"like:1:1\",\"query\":\"like:1:1\"}"
+            "{}" "[]" "like:1:1" "{\"query\":\"like:1:1\"}" "{\"store\":\"other\",\"mode\":\"aql\",\"query\":\"like:1:1\"}"
+            "{\"store\":\"alienpic_main\",\"mode\":\"sql\",\"query\":\"like:1:1\"}"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":1}"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:1:1\",\"more\":\"1\"}"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:1:1\"} x"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:1:1\""
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\" \"query\":\"like:1:1\"}"
+            "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"like:1:1}")))
+
+  ;; f of each element.
+  (def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+  ;; Each request behind mark, on a line of its own, with the byte 1 for a newline.
+  (def- marked ((mark str) (xs (list str))) -> str
+    (if (null xs) "" (cat mark (s/replace-all (car xs) "\n" (bytes-byte 1)) "\n" (marked mark (cdr xs)))))
+
+  ;; All requests as one text for the drivers: + before one that a store takes, - before one that it refuses.
+  (def bodies-text () -> str (cat (marked "+" (taken)) (marked "-" (refused)))))
