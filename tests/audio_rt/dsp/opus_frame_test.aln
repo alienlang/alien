@@ -267,11 +267,89 @@
     (and (writes-packet 28 frames 237 nil (cat (packet (list 231 112 237) 61200) (bytes-of 237 0)))
          (match (toc/opus-packet-serialize-opts 28 t frames 238 nil) ((res/Err _) t) ((res/Ok _) nil))
          (match (toc/opus-packet-serialize-opts 28 t (list "a") -1 nil) ((res/Err _) t) ((res/Ok _) nil)))))
+;; TOC bytes are 8-bit: parsing masks to the low byte, and building masks config and code.
+(def- t-toc-edge () -> bool
+  (and (equal (toc/opus-toc-parse 256) (toc/opus-toc-parse 0))
+       (equal (toc/opus-toc-parse -1) (toc/opus-toc-parse 255))
+       (equal (toc/opus-toc-parse 511) (toc/opus-toc-parse 255))
+       (fx= (toc/opus-toc-byte 32 nil 0) 0)
+       (fx= (toc/opus-toc-byte 0 nil 4) 0)
+       (fx= (toc/opus-toc-byte 33 t 5) 13)))
+;; True when the writer refuses the frames for cfg.
+(def- ser-err? ((cfg i64) (frames (list str))) -> bool
+  (match (toc/opus-packet-serialize-opts cfg nil frames 0 nil) ((res/Err _) t) ((res/Ok _) nil)))
+;; Config, count, duration, and frame ceilings on the writer; the boundaries stay inclusive.
+(def- t-ser-limits () -> bool
+  (and (ser-err? 32 (list "a"))
+       (ser-err? -1 (list "a"))
+       (ser-err? 28 nil)
+       (ser-err? 3 (list "a" "b" "c"))
+       (ser-err? 28 (list (bytes-of 1276 7)))
+       (match (toc/opus-packet-serialize-opts 3 nil (list "a" "b") 0 nil) ((res/Ok _) t) ((res/Err _) nil))
+       (match (toc/opus-packet-serialize-opts 28 nil (list (bytes-of 1275 7)) 0 nil) ((res/Ok _) t) ((res/Err _) nil))))
+;; The built OpusHead packet follows RFC 7845 section 5.1 byte for byte.
+(def- head-bytes-ok ((hd str)) -> bool
+  (and (fx= (len hd) 19)
+       (equal (sub hd 0 8) "OpusHead")
+       (fx= (byte hd 8) 1)
+       (fx= (byte hd 9) 2)
+       (fx= (byte hd 10) 56)
+       (fx= (byte hd 11) 1)
+       (fx= (byte hd 12) 128)
+       (fx= (byte hd 13) 187)
+       (fx= (byte hd 14) 0)
+       (fx= (byte hd 15) 0)
+       (fx= (byte hd 16) 0)
+       (fx= (byte hd 17) 0)
+       (fx= (byte hd 18) 0)))
+;; Built head bytes match the RFC layout and the demuxed head carries the same fields.
+(def- t-head-roundtrip () -> bool
+  (let ((hd (match (ogg/ogg-build-opus-head 2 312 48000 0) ((res/Ok x) x) ((res/Err e) (error e)))))
+    (and (head-bytes-ok hd)
+         (match (ogg/ogg-demux-opus (cat (headers) (page 4 960 2 (list 3) "abc")))
+           ((res/Ok x)
+            (if-some (h (ogg/oggopusstream-head x))
+              (and (fx= (ogg/opushead-version h) 1) (fx= (ogg/opushead-channels h) 2)
+                   (fx= (ogg/opushead-pre-skip h) 312) (fx= (ogg/opushead-input-rate h) 48000)
+                   (fx= (ogg/opushead-output-gain h) 0) (fx= (ogg/opushead-mapping-family h) 0))
+              nil))
+           ((res/Err _) nil)))))
+;; Muxed streams demux back to the same packets with EOS end-trimming at pre-skip + total frames.
+(def- mux-ok ((pre i64) (total i64) (last-gran i64)) -> bool
+  (let ((p1 (packet (list 228) 10))
+        (p2 (packet (list 228) 20)))
+    (match (ogg/ogg-mux-opus 2 pre 48000 0 99 "v" (list p1 p2) total)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+        (match (ogg/ogg-demux-opus raw)
+          ((res/Err _) nil)
+          ((res/Ok x)
+            (let ((ps (ogg/oggopusstream-pages x)))
+              (and (fx= (ogg/oggopusstream-total-packets x) 2)
+                (if-some (h (ogg/oggopusstream-head x))
+                  (fx= (ogg/opushead-pre-skip h) pre)
+                  nil)
+                (fx= (len ps) 2)
+                (fx= (ogg/oggaudiopage-granule (nth 0 ps)) 120)
+                (eq (ogg/oggaudiopage-eos (nth 0 ps)) nil)
+                (fx= (ogg/oggaudiopage-granule (nth 1 ps)) last-gran)
+                (eq (ogg/oggaudiopage-eos (nth 1 ps)) t)
+                (equal (ogg/oggaudiopage-packets (nth 0 ps)) (list p1))
+                (equal (ogg/oggaudiopage-packets (nth 1 ps)) (list p2))))))))))
+(def- t-mux () -> bool (and (mux-ok 0 200 200) (mux-ok 16 200 216) (mux-ok 0 -1 240) (mux-ok 16 -1 240)))
+;; An audio page behind the running granule is refused.
+(def- t-granule-order () -> bool
+  (says (refusal (cat (page 0 960 2 (list 3) "abc") (page 4 480 3 (list 3) "def"))) "granule decreased"))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (cond
     ((not (t-config-inverse)) (error "[FAIL] Opus TOC inverse disagrees with RFC 6716 Table 2"))
     ((not (t-packet-writer)) (error "[FAIL] Opus serializer framing bytes"))
-    ((not (t-writer-limits)) (error "[FAIL] Opus serializer limits"))
+    ((not (t-writer-limits)) (error "[FAIL] Opus packet writer payload and padding limits"))
     ((not (t-packet-vbr)) (error "[FAIL] Opus packet parser VBR flag"))
+    ((not (t-toc-edge)) (error "[FAIL] Opus TOC byte edges"))
+    ((not (t-ser-limits)) (error "[FAIL] Opus serializer config, count and duration ceilings"))
+    ((not (t-head-roundtrip)) (error "[FAIL] OpusHead bytes and demuxed fields"))
+    ((not (t-mux)) (error "[FAIL] Opus mux round-trip and end trim"))
+    ((not (t-granule-order)) (error "[FAIL] Opus demux granule order"))
     (t (first-fail (list (toc-ok 0 (durations)) (t-packets) (t-ogg) (t-ogg-refusals) (t-codec-refusals)) 1))))
