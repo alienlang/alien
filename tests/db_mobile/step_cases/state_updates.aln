@@ -52,6 +52,7 @@
            (eng (or (core/corestate-eng (car created)) (error "no engine")))
            (st (distinct-state eng)) (old (fields st)) (r2 (ss/r2-init-open 62 0 1)) (specs (map 52 (pr/MvInt 52)))
            (live (match (lv/live-empty 5) ((res/Ok r) r) ((res/Err _) (error "live-empty"))))
+           (cleared (Fields-with-drops (Fields-with-ops (Fields-with-lsn old 0) nil) nil))
            (is (lambda ((name str) (new State) (want Fields)) -> bool (fx/chk name (equal (fields new) want)))))
       (and (is "with-eng" (ss/core-state-with-eng st nil) (Fields-with-eng old nil))
            (is "with-live" (ss/core-state-with-live st live specs)
@@ -67,5 +68,7 @@
                ((res/Ok s) s)
                ((res/Err _) (error "register-struct")))
              (Fields-with-structs old (list (index 42) (index 41))))
-           (is "clear-step-meta" (ss/core-state-clear-step-meta st)
-             (Fields-with-drops (Fields-with-ops (Fields-with-lsn old 0) nil) nil))))))
+           (is "clear-step-meta" (ss/core-state-clear-step-meta st) cleared)
+           ;; A held flush report changes only its LSN, not the pending group in the slot before it.
+           (is "with-pending-flush" (ss/core-state-with-pending-flush st 29)
+             (Fields-with-copied cleared (vec-set (Fields-copied old) 5 29)))))))

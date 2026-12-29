@@ -6,7 +6,32 @@
   (import db_mobile.step_codec :as sc)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
+  (import step_cases_profiles.profiles_core)
   (export test-local-profile)
+
+  ;; A batch sees its own delete, though the delete and the patch each succeed alone. A flush report
+  ;; ahead of its append is held, also while an earlier LSN is flushed.
+  (def- local-batches-p () -> bool
+    (let* ((create (wire/create-notes 0 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 1 "saltI003" 1))
+           (created (fx/l-call (fx/local-state) create))
+           (st (commit "local: first row" fx/l-call (car created)
+                 (vec (wire/note-insert 10 "a" 1)) 1))
+           (try-ops (lambda ((ops (vec pr/Mv))) -> pr/Msg (cdr (fx/l-call st (wire/write ops)))))
+           (w2 (fx/l-call st (wire/write-op (wire/note-insert 20 "a" 1))))
+           (w3 (fx/l-call (car w2) (wire/write-op (wire/note-insert 30 "a" 1))))
+           (f3 (fx/l-call (car w3) (wire/flushed 3))) (p2 (fx/l-call (car f3) (wire/persisted 2)))
+           (f2 (fx/l-call (car p2) (wire/flushed 2))) (p3 (fx/l-call (car f2) (wire/persisted 3))))
+      (and (fx/check-ok "local: create" (cdr created))
+           (fx/check-ok "delete alone" (funcall try-ops (vec (wire/note-delete 10))))
+           (fx/check-ok "patch alone" (funcall try-ops (vec (wire/note-score 10 3))))
+           (fx/check-status "patch after a delete in the batch"
+             (funcall try-ops (vec (wire/note-delete 10) (wire/note-score 10 3)))
+             (sc/STATUS-NOT-FOUND))
+           (fx/check-int "second write" (cdr w2) 0 2) (fx/check-int "third write" (cdr w3) 0 3)
+           (check-lsns "early flush of LSN 3" (cdr f3) 1 1)
+           (check-lsns "append of LSN 2" (cdr p2) 2 1)
+           (check-lsns "flush of LSN 2" (cdr f2) 2 2)
+           (check-lsns "append of LSN 3 with its held flush" (cdr p3) 3 3))))
 
   ;; Test 8: local-only profile CRUD, checkpoint, reopen, and fail-closed synced-schema/opcode isolation (H1/M1).
   (def test-local-profile () -> bool
@@ -46,4 +71,5 @@
            (fx/check-ok "loc-reopen-end" (cdr ro6))
            (fx/chk "loc-reopen-get" (and (wire/ok (cdr ro-g)) (fx/list-bool (cdr ro-g) 0)))
            (fx/check-statuses (sc/STATUS-UNSUPPORTED-PROFILE) (cons "loc-sync-rej" (cdr r-sy))
-             (list (cons "loc-srch-rej" (cdr r-sr)) (cons "loc-vec-rej" (cdr r-vc))))))))
+             (list (cons "loc-srch-rej" (cdr r-sr)) (cons "loc-vec-rej" (cdr r-vc))))
+           (patch-keeps-incarnation-p "local" fx/l-call (fx/local-state)) (local-batches-p)))))

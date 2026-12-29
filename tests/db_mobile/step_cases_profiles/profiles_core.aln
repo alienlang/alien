@@ -3,12 +3,15 @@
 (module step_cases_profiles.profiles_core
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
+  (import db_mobile.query :as qr)
   (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
   (import db_mobile.step_core :as core)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
   (import step_cases_profiles.profiles_requests)
-  (export test-core-crud-query-live test-profile-gates-and-poison test-core-write-item-guards)
+  (export test-core-crud-query-live test-profile-gates-and-poison test-core-write-item-guards
+          check-lsns check-note commit patch-keeps-incarnation-p)
 
   ;; Check the rows, the continuation flag and the next key of a row query.
   (def- check-rows ((label str) (msg pr/Msg) (rows (vec pr/Mv)) (more bool) (next i64)) -> bool
@@ -18,9 +21,34 @@
                          (equal (vec-ref xs 3) (pr/MvBool more))
                          (equal (vec-ref xs 4) (pr/MvInt next))))))
 
+  ;; Check the published and the durable LSN that a persistence report returns.
+  (def check-lsns ((label str) (msg pr/Msg) (published i64) (durable i64)) -> bool
+    (and (fx/check-int (cat label ", published LSN") msg 0 published)
+         (fx/check-int (cat label ", durable LSN") msg 1 durable)))
+
+  ;; Check that a read finds exactly this note.
+  (def check-note ((label str) (msg pr/Msg) (pk i64) (title str) (score i64)) -> bool
+    (fx/chk label
+      (and (wire/ok msg)
+           (equal (pr/msg-body msg)
+                  (pr/MvList (vec (pr/MvBool t) (wire/note-row-mv pk title score)))))))
+
+  ;; Write one batch and make it durable. The test fails unless it is staged at lsn, and published
+  ;; and durable after both reports, so a refused batch can't pass for one without effects.
+  (def (commit st) ((label str) (call (fn (st wire/Request) (pair st pr/Msg))) (state st)
+                     (ops (vec pr/Mv)) (lsn i64)) -> st
+    (let* ((staged (funcall call state (wire/write ops)))
+           (appended (funcall call (car staged) (wire/persisted lsn)))
+           (durable (funcall call (car appended) (wire/flushed lsn))))
+      (if (and (fx/check-int (cat label ", staged LSN") (cdr staged) 0 lsn)
+               (fx/check-ok (cat label ", append") (cdr appended))
+               (check-lsns label (cdr durable) lsn lsn))
+        (car durable)
+        (error (cat "FAIL: " label)))))
+
   ;; Comparison, sort key and key cursor as the wire sends them, over scores 10, 20, 30 and NULL:
   ;; <= keeps the equal row that < drops, the flag for NULL is separate from the direction, and the
-  ;; key of a cursor counts only when its flag is set.
+  ;; key of a cursor counts only when its flag is set. -1 is a key like any other.
   (def- test-query-wire () -> bool
     (let* ((created (car (fx/c-call (fx/core-state) (wire/fast-notes "saltQ001"))))
            (nul (pr/MvNull)) (yes (pr/MvBool t)) (no (pr/MvBool nil))
@@ -40,7 +68,15 @@
                        (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) desc nulls-last)))) nul)))
            (after-1 (lambda ((has-key pr/Mv)) -> pr/Msg
                       (funcall ask nul nul
-                        (pr/MvList (vec (pr/MvInt 1) has-key (pr/MvInt 1) (pr/MvInt 2)))))))
+                        (pr/MvList (vec (pr/MvInt 1) has-key (pr/MvInt 1) (pr/MvInt 2))))))
+           (more (vec (wire/note-insert -2 "x" 1) (wire/note-insert -1 "y" 2)))
+           (below-0 (commit "rows with keys below 0" fx/c-call st more 2))
+           (after-minus-1 (pr/MvList (vec (pr/MvInt 1) yes (pr/MvInt -1) (pr/MvInt 2))))
+           (at-most (lambda ((n i64)) -> pr/Msg
+                      (cdr (fx/c-call st (wire/query
+                        (pr/MvList
+                          (vec (pr/MvInt 1) (wire/one-int 2) nul nul nul nul
+                               (sc/i64-list-to-mv (list 1000000 4194304 n)) (pr/MvInt 0)))))))))
       (and (check-rows "score < 20" (funcall score (list 3 2 20)) (vec row1) nil 1)
            (check-rows "score <= 20" (funcall score (list 4 2 20)) (vec row1 row2) nil 2)
            (check-rows "ascending, NULL first" (funcall sorted no no)
@@ -53,6 +89,15 @@
              (vec row3 row2 row1 row4) nil 4)
            (check-rows "cursor after key 1" (funcall after-1 yes) (vec row2 row3) t 3)
            (check-rows "cursor without a key" (funcall after-1 no) (vec row1 row2) t 2)
+           (check-note "row with key -1" (cdr (fx/c-call below-0 (wire/get-note -1))) -1 "y" 2)
+           (check-rows "cursor after key -1"
+             (cdr (fx/c-call below-0 (wire/query (wire/rows nul nul after-minus-1 nul))))
+             (vec row1 row2) t 2)
+           (check-rows "offset 1 of this snapshot"
+             (funcall ask nul nul (sc/i64-list-to-mv (list 2 1 1 1 2))) (vec row2 row3) t 3)
+           (check-rows "budget of 4 rows" (funcall at-most 4) (vec row1 row2 row3 row4) nil 4)
+           (fx/check-status "budget of 3 rows" (funcall at-most 3)
+             (sc/status-from-qry (qr/QryWorkLimit)))
            (fx/check-statuses (sc/STATUS-BAD-REQUEST)
              (cons "<= without a value" (funcall score (list 4 2)))
              (list (cons "integer as direction flag" (funcall sorted (pr/MvInt 1) no))
@@ -99,6 +144,11 @@
            (fx/check-ok "tomb-ups-ok" (cdr r-tomb-ups)) (fx/chk "get10" (fx/list-bool get10 0))
            (fx/chk "poll1" (fx= (fx/list-sublen (cdr r-poll1) 0) 1))
            (fx/chk "sres1" (and (wire/ok (cdr r-sres1)) (fx/list-bool (cdr r-sres1) 0)))
+           (fx/cases (lambda ((op i64)) -> bool
+                       (fx/check-status "a bare subscription ID is no body"
+                         (cdr (fx/c-call st5 (wire/request op (pr/MvInt sub-id))))
+                         (sc/STATUS-BAD-REQUEST)))
+                     (pr/OP-SUBSCRIPTION-RESULT) (list (pr/OP-UNSUBSCRIBE)))
            (fx/check-count "qf" (cdr r-qf) 2 1) (fx/check-ok "qa" (cdr r-qa))
            (fx/check-ok "cb" (cdr r-cb)) (fx/check-count "cf" (cdr r-cf) 0 1)
            (test-query-wire))))
@@ -107,6 +157,14 @@
   (def- begin-core-open ((st core/CoreState) (manifest str) (handle i64)) -> pr/Msg
     (let ((sel (fx/c-call st (wire/select-manifest manifest ""))))
       (cdr (fx/c-call (car sel) (wire/begin-open 1 nil (sg/DUR-CLASS-TERM) 67108864 handle)))))
+
+  ;; The same with an explicit verification policy, 0 to 3, and the default segment format.
+  (def- begin-verified-open ((st core/CoreState) (manifest str) (verify i64)) -> pr/Msg
+    (let ((body (vec (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                     (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 3)
+                     (pr/MvInt verify) (pr/MvInt 0))))
+      (cdr (fx/run-steps fx/c-call st (wire/select-manifest manifest "")
+             (list (wire/request (pr/OP-OPEN-BEGIN) (pr/MvList body)))))))
 
   ;; Verify profile_full persists STRUCT-KIND-VECTOR into checkpoint manifest -> profile_core rejects reopen with
   ;; STATUS-UNSUPPORTED-PROFILE (H5) -> drop + checkpoint allows profile_core downgrade reopen!
@@ -118,6 +176,8 @@
            (c-ob-rej (begin-core-open c0 (fx/list-bytes (cdr ck1) 4) 2))
            (f4 (car (fx/f-call f3 (wire/maintain (list 27 1))))) (ck2 (fx/f-call f4 (wire/checkpoint 2)))
            (c-ob-ok (begin-core-open c0 (fx/list-bytes (cdr ck2) 4) 3))
+           (verified (lambda ((n i64)) -> pr/Msg
+                       (begin-verified-open c0 (fx/list-bytes (cdr ck2) 4) n)))
            (c-ready (car (fx/c-call c0 (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 7 "salt0001" 1))))
            (r-nosrch (fx/c-call c-ready (search "a" 5 nil)))
            (r-novec (fx/c-call c-ready (wire/request (pr/OP-VECTOR-SEARCH) (pr/MvNull))))
@@ -126,6 +186,9 @@
            (r-after-poll (fx/c-call (car r-pf) (wire/request (pr/OP-POLL) (pr/MvNull)))))
       (and (fx/check-status "man-vec-rej" c-ob-rej (sc/STATUS-UNSUPPORTED-PROFILE))
            (fx/check-ok "man-clean-ok" c-ob-ok)
+           (fx/check-ok "last verification policy" (funcall verified 3))
+           (fx/check-status "unknown verification policy" (funcall verified 4)
+             (sc/STATUS-BAD-REQUEST))
            (fx/check-status "nosrch" (cdr r-nosrch) (sc/STATUS-UNSUPPORTED-PROFILE))
            (fx/check-status "novec" (cdr r-novec) (sc/STATUS-UNSUPPORTED-PROFILE))
            (fx/chk "pf-ok" (and (wire/ok (cdr r-pf)) (fx/list-bool (cdr r-pf) 0)))
@@ -150,4 +213,27 @@
                    (cons "insert over a row of the same batch" same-batch)))
            (fx/check-ok "insert of a new row" (after-patch st (wire/note-insert 12 "x" 1)))
            (fx/check-statuses (sc/STATUS-BAD-REQUEST) (cons "null patch, missing row" (null-patch 99))
-             (list (cons "null patch, visible row" (null-patch 10))))))))
+             (list (cons "null patch, visible row" (null-patch 10))))
+           (patch-keeps-incarnation-p "core" fx/c-call (fx/core-state)))))
+
+  ;; A patch keeps the incarnation of its row wherever it stands in the batch, while an upsert in
+  ;; the same place ends it. Both batches must be published and their rows read back.
+  (def (patch-keeps-incarnation-p r m)
+      ((profile str) (call (fn ((ss/CoreState r m) wire/Request) (pair (ss/CoreState r m) pr/Msg)))
+       (empty (ss/CoreState r m))) -> bool
+    (let* ((created (funcall call empty (wire/fast-notes "saltI002")))
+           (st (commit (cat profile ": first row") call (car created)
+                 (vec (wire/note-insert 10 "a" 1)) 1))
+           (later (lambda ((name str) (op pr/Mv) (title str) (drops (list (pair i64 i64)))) -> bool
+                    (let* ((label (cat profile ": a later " name))
+                           (after (commit label call st (vec (wire/note-insert 20 "b" 2) op) 2))
+                           (row (lambda ((pk i64)) -> pr/Msg
+                                  (cdr (funcall call after (wire/get-note pk))))))
+                      (and (fx/chk (cat label ", dropped keys")
+                             (equal (ss/corestate-last-dropped-pks after) drops))
+                           (check-note (cat label ", its row") (funcall row 10) 10 title 3)
+                           (check-note (cat label ", the row before it")
+                             (funcall row 20) 20 "b" 2))))))
+      (and (fx/check-ok (cat profile ": create") (cdr created))
+           (funcall later "patch" (wire/note-score 10 3) "a" nil)
+           (funcall later "upsert" (wire/note-upsert 10 "c" 3) "c" (list (cons 1 10)))))))
