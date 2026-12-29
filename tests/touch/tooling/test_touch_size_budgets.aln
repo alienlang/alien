@@ -62,8 +62,9 @@
          (n1 (check-files-clean lib-dir lib-files ".aln" optin-adapters banned-aln 0))
          (n2 (check-files-clean core-dir core-files ".c" nil banned-c 0))
          (n3 (check-files-clean core-dir core-files ".h" nil banned-c 0))
+         ;; The C files are becoming Typed Alien-S.
          (n4 (check-files-clean core-dir core-files ".als" nil (append banned-aln banned-c) 0)))
-    (need (and (> n1 10) (>= (+ n2 n4) 5) (> n3 5) (> n4 0)) "unexpected empty lib/touch or ext/touch/core scan")
+    (need (and (> n1 10) (> n3 5) (> n4 5) (> (+ n2 n4) 10)) "unexpected empty lib/touch or ext/touch/core scan")
     (+ n1 n2 n3 n4)))
 
 (def- audit-arm64-sizes ((root str)) -> (pair i64 i64) (!fs-ro !try)

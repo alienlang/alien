@@ -1,5 +1,6 @@
 ;;; tests/touch_kit/tk_native_harness.aln -- Shared host build/link helper for Pure-Alien touch_kit drivers.
 (module tk_native_harness
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import str :as s)
   (import tk_parser_obj :as parser)
@@ -26,12 +27,11 @@
 
   ;; Explicit freestanding C11 core sources linked by the touch_kit Pure-Alien drivers.
   (def- core-srcs () -> (list str)
-    (list "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+    (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Compile one Typed Alien-S hidden leaf object, failing fast on nonzero exit status.
   (def- build-leaf ((tgt str) (opt str) (src str) (out-obj str) (header str)) -> str (!io !exec)
-    (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--file" src "--out-obj" out-obj)
+    (let ((r (sh/exec-cmd (append (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--file" src "--out-obj" out-obj))
                                 (if (equal header "") nil (list "--emit-header" header))) "")))
       (if (not (fx= (at r 0) 0)) (error (cat "leaf build failed (" src "): " (at r 2))) out-obj)))
 

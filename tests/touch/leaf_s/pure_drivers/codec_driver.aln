@@ -1,10 +1,10 @@
-;;; Drives am_codec.c and its leaves on every target that can run them: patch, effect and measure writers against spelled
-;;; out bytes, header parsers at every truncation, and SHA-256, the event decoder and the byte grammars against pinned
-;;; digests. codec_cases.als writes the packets and codec_probe.als does the byte work. The exit code is 0, or 42 for a
-;;; mismatch.
+;;; Drives am_codec_leaf_s.als on every target that can run it: patch, effect and measure writers against spelled out
+;;; bytes, header parsers at every truncation, snapshot limits, and SHA-256, the event decoder and the byte grammars
+;;; against pinned digests. codec_cases.als writes the packets and codec_probe.als does the byte work. The exit code is
+;;; 0, or 42 for a mismatch.
 (import probe_host :only (alloc release fence pointer-bytes address-at report quit))
-(import codec_host :only (decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length
-                          digest? address-end refuses-extremes? has-effect-parser))
+(import codec_host :only (decode route? name? nul? parse-effects parse-replies parse-patch wide-record bind-event narrow-arguments
+                          digest? address-end refuses-extremes? has-effect-parser write-event next-op))
 
 ;; Test support.
 (extern-c c-seed "am_codec_t_seed" ((b c-ptr) (n i64) (kind i64)) -> i64)
@@ -27,12 +27,12 @@
 (extern-c c-fuzz "am_probe_fuzz" ((g c-ptr) (gn i64) (packet c-ptr) (pn i64) (n i64) (i i64)) -> i64)
 (extern-c c-header "am_probe_header" ((b c-ptr) (n i64) (kind i64)) -> i64)
 
-;; am_codec.c and am_codec_leaf_s.als.
-(extern-c c-event "am_codec_s_event"
-  ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64)) -> i64)
-(extern-c c-value "am_codec_s_value" ((s c-ptr) (n i64) (pos i64) (tag i64) (out c-ptr)) -> i64)
-(extern-c c-snapshot "am_codec_s_snapshot" ((s c-ptr) (n i64) (hash c-ptr)) -> i64)
-(extern-c c-scan "am_codec_s_scan" ((s c-ptr) (n i64) (limit i64) (mode i64)) -> i64)
+;; The codec, by its C ABI.
+(extern-c c-encode "am_amst_encode"
+  ((c c-ptr) (state i64) (desc c-ptr) (dn u32) (out c-ptr) (cap u32) (used c-ptr)) -> i32)
+(extern-c c-schema "am_schema_check" ((d c-ptr) (n u32)) -> i32)
+(extern-c c-direct "am_amst_decode_direct"
+  ((c c-ptr) (b c-ptr) (n u32) (desc c-ptr) (dn u32) (out c-ptr)) -> i32)
 (extern-c c-sha "am_codec_s_sha256"
   ((m c-ptr) (n i64) (p c-ptr) (pn i64) (out c-ptr) (on i64) (work c-ptr) (wn i64) (tail c-ptr) (tn i64)) -> i64)
 (extern-c c-hash "am_codec_s_digest" ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64)) -> i64)
@@ -52,7 +52,6 @@
 (extern-c c-set-i32 "am_pw_set_i32" ((w c-ptr) (id u32) (prop u32) (v i32)) -> void)
 (extern-c c-set-str "am_pw_set_str" ((w c-ptr) (id u32) (prop u32) (s c-ptr) (n u32)) -> void)
 (extern-c c-unset "am_pw_unset" ((w c-ptr) (id u32) (prop u32)) -> void)
-(extern-c c-bind "am_pw_bind" ((w c-ptr) (id u32) (kind u32) (handler u32)) -> void)
 (extern-c c-frame "am_pw_frame" ((w c-ptr) (id u32) (x i32) (y i32) (wq i32) (hq i32)) -> void)
 (extern-c c-restore "am_pw_scroll_restore" ((w c-ptr) (id u32) (at i64) (jump u32)) -> void)
 (extern-c c-ef-begin "am_amef_begin" ((e c-ptr) (buf c-ptr) (cap u32)) -> void)
@@ -98,7 +97,7 @@
     ((fx= k 8) (c-set-i32 w 9 48879 -2147483648) 0)
     ((fx= k 9) (c-set-str w 10 4660 s 13) 0)
     ((fx= k 10) (c-unset w 11 65535) 0)
-    ((fx= k 11) (c-bind w 12 127 2309737967) 0)
+    ((fx= k 11) (bind-event w 12 127 2309737967) 0)
     ((fx= k 12) (c-frame w 13 -1 -2147483648 2147483647 19088743) 0)
     ((fx< k 15) (wide-record w k))
     ((fx= k 15) (c-restore w 24 -1234567890123 25) 0)
@@ -484,71 +483,206 @@
   (let* ((count (judge s 2 64 2)) (size (judge s 2 -1 2)) (null (judge-at s 2 0 0 2)))
     (if (and (fx= count -1) (fx= size -1) (fx= null -1)) (pinned s 11) 42)))
 
-;; Shapes the decoder never passes to the leaf: null and short spans are invalid and store nothing. The text is left to
-;; the caller, since this native event holds only NULs.
-(def- leaf-guards ((s i64) (blank i64)) -> i64 !ffi
-  (let ((w (fx+ (wire s) 20)) (r (state-recs s)))
-    (seed s 18)
-    (ffi-write-u16 (wire s) 22 3)
-    (c-fill r 64 165)
-    (c-fill blank 64 165)
-    (let* ((refused (and (fx= (c-event w 43 r 64 2) -1) (fx= (c-event w 47 r 63 2) -1) (fx= (c-event 0 47 r 64 2) -1)
-                         (fx= (c-event w 47 0 64 2) -1) (fx= (lowest-length w r) -1) (fx= (c-same r 64 blank 64) 1)))
-           (cut (and (fx= (c-event w 46 r 64 2) -1) (fx= (c-same (fx+ r 56) 8 (fx+ blank 56) 8) 1)))
-           ;; The C caller owns the string pointer; the leaf leaves all eight bytes untouched.
-           (whole (and (fx= (c-event w 47 r 64 2) 3) (fx= (c-same (fx+ r 56) 8 (fx+ blank 56) 8) 1)))
-           (aux (progn (ffi-write-u8 w 40 1) (fx= (c-event w 47 r 64 2) 65539)))
-           (mode (progn (ffi-write-u8 blank 0 97) (fx= (c-scan blank 1 1 3) 0))))
-      (must (and refused cut whole aux mode)))))
+;;; Snapshots. The context and its arena are records of am_runtime.h and am_arena.h, reached by offset: a context has ten
+;;; words, then nspaces, depth, fuel, work, the capability mask and the trap; an arena is base, cap and used.
 
-;; Compare both halves of a small signed result without boxing a wide integer on Wasm.
-(def- amst-word-is ((p i64) (offset i64) (want i64)) -> bool !ffi
-  (and (fx= (ffi-read-i32 p offset) want)
-       (fx= (ffi-read-i32 p (fx+ offset 4)) (if (fx< want 0) -1 0))))
+;; Write one machine word.
+(def- put-word ((p i64) (k i64) (v i64)) -> i64 !ffi
+  (progn (if (fx= (pointer-bytes) 8) (ffi-write-i64 p (fx* k 8) v) (put32 p (fx* k 4) v)) 0))
 
-;; Failed AMST scans leave both result words intact, for generic and direct decoding alike.
-(def- amst-value-case ((b i64) (n i64) (tag i64) (out i64) (rc i64) (pos i64) (value i64)) -> bool !ffi
-  (ffi-write-i64 out 0 -7)
-  (ffi-write-i64 out 8 -8)
-  (and (fx= (c-value b n 0 tag out) rc) (amst-word-is out 0 pos) (amst-word-is out 8 value)))
+;; Decode the value at `at` of the snapshot b, with a tag byte and a count or length and `room` bytes after them. rc is
+;; the status to expect, and only a value that was built may reach `out`.
+(def- amst-case ((c i64) (b i64) (at i64) (tag i64) (count i64) (room i64) (rc i64) (built bool)) -> bool !ffi
+  (let ((arena (fx+ c 128)) (words (fx* 10 (pointer-bytes))) (out (fx+ c 176)))
+    (put-word arena 2 0)
+    (ffi-write-i64 c (fx+ words 16) 1000)
+    (put32 c (fx+ words 28) 0)
+    (ffi-write-i64 out 0 77)
+    (ffi-write-u8 b at tag)
+    (put32 b (fx+ at 1) count)
+    (let ((got (c-direct c b (fx+ at (fx+ 5 room)) (fx+ b 20) (fx- at 20) out)))
+      (and (fx= got rc) (not (eq built (fx= (ffi-read-i32 out 0) 77)))))))
 
-;; Both generic and direct array reads enforce the size ceiling and the room for children.
-(def- amst-array-case ((b i64) (out i64) (count i64) (room i64) (rc i64)) -> bool !ffi
-  (let ((n (fx+ 5 room)) (pos (if (fx< rc 0) -7 5)) (value (if (fx< rc 0) -8 count)))
-    (put32 b 1 count)
-    (and (amst-value-case b n -1 out rc pos value) (amst-value-case b n 4 out rc pos value))))
+;; Start a snapshot of the descriptor with no named types and the root `expr` of n bytes, low byte first. The encoder
+;; writes the header with its hash before it looks at the state, which is nil. Return where the value goes.
+(def- amst-start ((c i64) (b i64) (expr i64) (n i64)) -> i64 !ffi
+  (let ((desc (fx+ c 184)))
+    (c-fill b 64 0)
+    (ffi-write-i64 desc 0 (fx* expr 65536))
+    (ffi-write-i64 c (fx+ (fx* 10 (pointer-bytes)) 16) 1000)
+    (c-encode c 1 desc (fx+ n 2) b 64 (fx+ c 176))
+    (fx+ n 22)))
 
-;; UTF-8 word scans must stop at the string length even when later values share the span.
-(def- amst-strings ((b i64) (out i64)) -> bool !ffi
-  (c-fill b 15 0)
-  (ffi-write-u8 b 0 3)
-  (put32 b 1 8)
-  (ffi-write-u8 b 13 255)
-  (let ((whole (amst-value-case b 15 3 out 3 13 8)))
-    (ffi-write-u8 b 12 194)
-    (let ((cut (amst-value-case b 15 3 out -24 -7 -8)))
-      (put32 b 1 6)
-      (c-fill (fx+ b 5) 6 97)
-      (ffi-write-u8 b 12 0)
-      (and whole cut (amst-value-case b 14 3 out 3 11 6)))))
+;; A list's count is checked against the node limit before the bytes that remain, text must be UTF-8 up to its own length
+;; only, and a snapshot publishes its claimed hash before the descriptor's length is checked.
+(def- amst-boundaries ((c i64) (b i64) (o i64)) -> i64 !ffi
+  (c-fill c 192 0)
+  (put-word c 1 (fx+ c 128))
+  (put-word (fx+ c 128) 0 (fx+ c 192))
+  (put-word (fx+ c 128) 1 256)
+  (let* ((at (amst-start c b 4 2))
+         (lists (and (amst-case c b at 4 100001 0 -9 nil) (amst-case c b at 4 100000 0 -1 nil)
+                     (amst-case c b at 4 1 0 -1 nil) (amst-case c b at 4 1 1 0 t) (amst-case c b at 4 0 0 0 t)
+                     (amst-case c b at 4 0 1 -1 t)))
+         (at (amst-start c b 3 1)))
+    (ffi-write-u8 b (fx+ at 13) 255)
+    (let* ((whole (amst-case c b at 3 8 8 0 t)) (long (amst-case c b at 3 9 8 -1 nil))
+           (cut (progn (ffi-write-u8 b (fx+ at 12) 194) (amst-case c b at 3 8 8 -24 nil))))
+      (ffi-write-i64 b 8 19)
+      (put32 b 16 60)
+      (ffi-write-i64 o 0 7)
+      (let ((hash (and (fx= (c-state b 40 o (fx+ o 8) (fx+ o 16) (fx+ o 20)) -1) (fx= (ffi-read-i32 o 0) 19))))
+        (ffi-write-u8 b 7 1)
+        (ffi-write-i64 o 0 7)
+        (must (and lists whole long cut hash (fx= (c-state b 40 o (fx+ o 8) (fx+ o 16) (fx+ o 20)) -1)
+                   (fx= (ffi-read-i32 o 0) 7) (narrow-arguments o b)))))))
 
-;; Check AMST value limits, snapshot framing, and rejected writes to output pointers.
-(def- amst-boundaries ((b i64) (out i64)) -> i64 !ffi
-  (c-fill b 23 0)
-  (ffi-write-u8 b 0 4)
-  (let* ((arrays (and (amst-array-case b out 100001 0 -9) (amst-array-case b out 100000 0 -1)
-                      (amst-array-case b out 1 0 -1) (amst-array-case b out 1 1 4) (amst-array-case b out 0 0 4)))
-         (missing (amst-value-case 0 5 4 out -1 -7 -8))
-         (strings (amst-strings b out)))
-    (c-fill b 23 0)
-    (put32 b 0 1414745409)
-    (put32 b 4 1)
-    (ffi-write-i64 b 8 19)
-    (put32 b 16 3)
-    (let ((good (and (fx= (c-snapshot b 23 out) 3) (amst-word-is out 0 19))))
-      (ffi-write-u8 b 7 1)
+;; A snapshot of one vector of an i59 behind `types` named structs without fields. Return where its value goes, which is
+;; filled in too. The encoder writes the header with its hash before it finds that the state, nil, is no vector.
+(def- vector-snapshot ((c i64) (b i64) (types i64)) -> i64 !ffi
+  (let* ((desc (fx+ c 184)) (root (fx+ 2 (fx* 6 types))))
+    (c-fill b 64 0)
+    ;; Struct A at 2 and struct B at 8, each a kind, a name and a field count of 0, then the root, which may replace B.
+    (ffi-write-u16 desc 0 types)
+    (put32 desc 2 1090519302)
+    (ffi-write-u16 desc 6 0)
+    (put32 desc 8 1107296518)
+    (ffi-write-u16 desc 12 0)
+    (ffi-write-u16 desc root 517)
+    (put-word (fx+ c 128) 2 0)
+    (ffi-write-i64 c (fx+ (fx* 10 (pointer-bytes)) 16) 1000)
+    (c-encode c 1 desc (fx+ root 2) b 64 (fx+ c 176))
+    (let ((at (fx+ root 22)))
+      (ffi-write-u8 b at 5)
+      (put32 b (fx+ at 1) 1)
+      (ffi-write-u8 b (fx+ at 5) 2)
+      (ffi-write-i64 b (fx+ at 6) 77)
+      at)))
+
+;; Decode the snapshot whose value is at `at`. Return the status.
+(def- vector-decode ((c i64) (b i64) (at i64)) -> i64 !ffi
+  (c-direct c b (fx+ at 14) (fx+ b 20) (fx- at 20) (fx+ c 176)))
+
+;; A snapshot that is refused, then one that is accepted, on one arena that holds old bytes. The refused one gives back
+;; its arena bytes. The accepted one leaves the offset of its one type, the element and the vector, with no old byte in
+;; them. An offset has 4 bytes in a block of 8, and the codec leaves the other 4 as they were, as the C version did. So
+;; they may differ from one run to the next, and nothing may read or compare them.
+(def- amst-stale ((c i64) (b i64) (old i64)) -> bool !ffi
+  (let ((heap (fx+ c 200)) (out (fx+ c 176)) (words (fx* 2 (pointer-bytes))))
+    (put-word (fx+ c 128) 0 heap)
+    (put-word (fx+ c 128) 1 64)
+    (let ((two (vector-snapshot c b 2)))
+      (c-fill heap 64 old)
       (ffi-write-i64 out 0 7)
-      (must (and arrays missing strings good (fx= (c-snapshot b 23 out) -1) (amst-word-is out 0 7))))))
+      (ffi-write-u8 b 8 (fxxor (ffi-read-u8 b 8) 1))
+      (let* ((refused (vector-decode c b two)) (mark (ffi-read-u32 c (fx+ 128 words))) (kept (ffi-read-u32 out 0))
+             (one (vector-snapshot c b 1)))
+        (c-fill (fx+ heap 16) 48 old)
+        (and (fx= refused -1) (fx= mark 0) (fx= kept 7) (fx= (vector-decode c b one) 0)
+             (fx= (ffi-read-u32 c (fx+ 128 words)) 32) (fx= (ffi-read-u32 out 0) (fxand (fx+ heap 19) 4294967295))
+             (fx= (ffi-read-u32 heap 0) 2) (fx= (ffi-read-u32 heap 8) 616) (fx= (ffi-read-u32 heap 12) 0)
+             (fx= (ffi-read-u32 heap 16) 3) (fx= (ffi-read-u32 heap 20) 8) (fx= (ffi-read-u32 heap 24) 616)
+             (fx= (ffi-read-u32 heap 28) 0) (fx= (ffi-read-u8 heap 32) old))))))
+
+;; The native C writer reads the complete record before writing any wire fields. Match that output even when the
+;; byte destination overlaps the input record by 40 bytes. A short destination must keep all input bytes intact.
+(def- overlapping-event ((b i64) (want i64) (got i64)) -> bool !ffi
+  (c-ramp b 64)
+  (ffi-write-u16 b 2 0)
+  (c-copy got 64 b 64)
+  (and (fx= (write-event (fx+ got 4) 43 got) -1) (fx= (c-same got 64 b 64) 1)
+       (fx= (write-event want 44 b) 44) (fx= (ffi-read-u32 want 4) (ffi-read-u32 b 4))
+       (fx= (write-event (fx+ got 4) 44 got) 44) (fx= (c-same (fx+ got 4) 44 want 44) 1)
+       (progn
+         (ffi-write-u16 b 2 11)
+         (put32 b 52 1509949440)
+         (put-word b (fx/ 56 (pointer-bytes)) (fx+ got 44))
+         (c-fill (fx+ got 45) 11 90)
+         (c-copy want 11 (fx+ got 45) 11)
+         (c-fill (fx+ got 45) 11 0)
+         (and (fx= (write-event (fx+ got 1) 55 b) 55) (fx= (c-same (fx+ got 45) 11 want 11) 1)))))
+
+;; The descriptor pointer can be published into the packet's descriptor-length slot. Its original length still
+;; controls both integer outputs.
+(def- overlapping-snapshot ((c i64) (packet i64) (o i64)) -> bool !ffi
+  (let* ((at (amst-start c packet 0 1)) (slot (fx+ packet 16)))
+    (and (fx= (c-state packet (fx+ at 1) o slot (fx+ o 16) (fx+ o 20)) 0)
+         (fx= (ffi-read-u32 o 16) 3) (fx= (ffi-read-u32 o 20) at))))
+
+;; AMEF publishes even on refusal, but only after reading the record headers. AMMR, in contrast, reads its count after
+;; publishing the other fields. In either case the output slot can be in the packet.
+(def- overlapping-headers ((b i64) (o i64)) -> bool !ffi
+  (c-fill b 64 0)
+  (put32 b 0 1178946881)
+  (put32 b 4 1)
+  (put32 b 8 256)
+  (put32 b 12 1)
+  (ffi-write-u8 b 20 1)
+  (let ((ef (or (not (has-effect-parser))
+                (and (fx= (parse-effects b 24 (fx+ b 20) o) 0)
+                     (fx= (ffi-read-u32 b 20) 256) (fx= (ffi-read-u32 o 0) 1)))))
+    (c-query b 0 8 1 0)
+    (put32 b 0 1380797761)
+    (and ef (fx= (parse-replies b 36 o (fx+ o 8) (fx+ b 20) (fx+ o 20)) 0)
+         (fx= (ffi-read-u32 o 20) 1))))
+
+;; A rejected size must not publish any header fields, even if it would become short and valid when truncated to u32.
+(def- long-packet ((b i64) (o i64) (size i64)) -> bool !ffi
+  (fresh-outputs o)
+  (and (fx= (parse-header 1 b size o -1) -1) (fx= (ffi-read-u16 o 0) 43690) (fx= (ffi-read-u32 o 16) 9)))
+
+;; The fixed header and the last byte of the root expression straddle the depth limit by one byte.
+(def- extra-boundaries ((b i64) (o i64)) -> bool !ffi
+  (c-header b 128 1)
+  (let ((wide (and (long-packet b o 2147483647) (long-packet b o 2147483648) (long-packet b o 2147483649)
+                   (long-packet b o 4294967295)
+                   (or (fx= (pointer-bytes) 4)
+                       (and (long-packet b o 4294967296) (long-packet b o 4294967316))))))
+    (c-fill b 128 0)
+    (c-header (fx+ b 1) 127 1)
+    (let ((odd (fx= (parse-header 1 (fx+ b 1) 28 o -1) 0)))
+      (c-fill b 128 0)
+      (c-fill (fx+ b 2) 63 5)
+      (let ((at-max (c-schema b 66)))
+        (ffi-write-u8 b 65 5)
+        (and wide odd (fx= at-max 0) (fx= (c-schema b 67) -22))))))
+
+;; UTF-8 body boundaries separate the last Unicode scalar, surrogates, and the first value above Unicode.
+(def- extra-utf8 ((b i64)) -> bool !ffi
+  (ffi-write-u8 b 0 97)
+  (ffi-write-u8 b 1 10)
+  (put32 b 2 3217002484)
+  (and (fx= (c-payload b 6) 0)
+       (progn (put32 b 2 2155909364) (fx= (c-payload b 6) -24))
+       (progn (put32 b 2 8429805) (fx= (c-payload b 5) -24))))
+
+;; Nine well-formed entries with distinct, descending ids. Either duplicate id alone must be rejected.
+(def- stack-entries ((b i64) (i i64)) -> i64 !ffi
+  (if (fx= i 9) 0
+    (let ((at (fx+ 3 (fx* 11 i))))
+      (put32 b at (fx- 9 i))
+      (put32 b (fx+ at 4) (fx- 30 i))
+      (ffi-write-u8 b (fx+ at 8) 1)
+      (stack-entries b (fx+ i 1)))))
+
+(def- stack-read ((b i64) (n i64) (o i64) (op i64) (want i64) (end i64)) -> bool !ffi
+  (let ((marker (if (fx= (pointer-bytes) 4) 165 0)))
+    (put32 o 0 1)
+    (put32 o 4 marker)
+    (and (fx= (next-op b n o op) want) (fx= (ffi-read-u32 o 0) end) (fx= (ffi-read-u32 o 4) marker))))
+
+(def- stack-prefixes ((b i64) (o i64) (op i64) (n i64)) -> bool !ffi
+  (or (fx= n 91) (and (stack-read b n o op -1 1) (stack-prefixes b o op (fx+ n 1)))))
+
+(def- stack-boundaries ((b i64) (o i64) (op i64)) -> bool !ffi
+  (c-fill b 128 0)
+  (ffi-write-u8 b 1 3)
+  (ffi-write-u8 b 2 8)
+  (stack-entries b 0)
+  (and (stack-prefixes b o op 0) (stack-read b 91 o op 0 91)
+       (progn (put32 b 14 9) (stack-read b 91 o op -1 1))
+       (progn (put32 b 14 8) (put32 b 18 30) (stack-read b 91 o op -1 1))
+       (progn (put32 b 18 29) (ffi-write-u8 b 2 9) (stack-read b 102 o op -1 1))))
 
 ;;; SHA-256. Messages end or start next to memory that can't be read, so a load outside of them ends the process.
 
@@ -641,14 +775,17 @@
 ;; Writers and headers, in blocks that end where their buffers do.
 (def- run-writers () -> i64 !ffi
   (let* ((w (alloc 24)) (small (alloc 64)) (blank (alloc 512)) (want (alloc 525)) (got (alloc 512))
-         (text (alloc 65535)) (long (alloc 65567)) (b (alloc 128)) (o (alloc 40)))
+         (text (alloc 65535)) (long (alloc 65567)) (b (alloc 128)) (o (alloc 40)) (c (alloc 448)))
     (c-ramp text 65535)
     (let* ((r1 (writer-guards w small blank)) (r2 (if (fx= r1 0) (writer-payloads w 0 long text) r1))
            (r3 (if (fx= r2 0) (writers w want got blank) r2)) (r4 (if (fx= r3 0) (headers w b o (fx+ want 512)) r3))
-           (r5 (if (fx= r4 0) (amst-boundaries b o) r4)))
+           (r5 (if (fx= r4 0) (amst-boundaries c b o) r4))
+           (r6 (if (fx= r5 0) (must (and (amst-stale c b 0) (amst-stale c b 238))) r5))
+           (r7 (if (fx= r6 0) (must (and (overlapping-event b want got) (overlapping-snapshot c b o)
+                                        (overlapping-headers b o) (extra-boundaries b o) (extra-utf8 b) (stack-boundaries b o got))) r6)))
       (release w) (release small) (release blank) (release want) (release got) (release text) (release long) (release b)
-      (release o)
-      r5)))
+      (release o) (release c)
+      r7)))
 
 ;; The decoder families, until one fails.
 (def- run-family ((s i64) (b i64) (k i64)) -> i64 (!ffi !io)
@@ -659,9 +796,8 @@
                   ((fx= k 4) (event-texts s 18 120 8))
                   ((fx= k 5) (payloads s))
                   ((fx= k 6) (packets s))
-                  ((fx= k 7) (fuzz s))
-                  (t (leaf-guards s b)))))
-    (if (or (fx= k 8) (not (fx= rc 0))) rc (run-family s b (fx+ k 1)))))
+                  (t (fuzz s)))))
+    (if (or (fx= k 7) (not (fx= rc 0))) rc (run-family s b (fx+ k 1)))))
 (def- run-decoder () -> i64 (!ffi !io)
   (let* ((s (alloc 32)) (g (alloc 16)) (hdr (alloc 16)) (recs (alloc 128)) (packet (alloc 65600)) (b (alloc 64)))
     (ffi-write-i64 s 0 g) (ffi-write-i64 s 8 hdr) (ffi-write-i64 s 16 recs) (ffi-write-i64 s 24 packet)

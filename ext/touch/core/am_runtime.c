@@ -16,7 +16,7 @@
 #include "am_runtime.h"
 #include <stdatomic.h>
 
-/* Resize admission in lib/touch/am_core_leaf_s.aln and the turn fields it writes; am_codec.c pins AmEvRec. */
+/* Resize admission in lib/touch/am_core_leaf_s.aln and the turn fields it writes. */
 #pragma GCC visibility push(hidden)
 int64_t am_core_s_vp_admit(uint8_t *env_base, int64_t env_len, const uint8_t *v_base, int64_t v_len, const uint8_t *r_base, int64_t r_len, int64_t tree);
 #define IN const uint8_t *, int64_t

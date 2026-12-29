@@ -10,7 +10,7 @@ and Milestone 3 Android Wave 3 host/reconciler (`43c8273a7`).
 
 ### A.1 Compatibility and registry
 
-Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`](../../../ext/touch/core/am_protocol.h), [`am_vm_leaf_s.als`](../../../ext/touch/core/am_vm_leaf_s.als), [`codec.aln`](../../../lib/touch/runtime_mods/codec.aln), [`am_codec.c`](../../../ext/touch/core/am_codec.c), [`AmProtocol.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java).
+Authority: [`proto_ids.aln`](../../../lib/touch/proto_ids.aln), [`am_protocol.h`](../../../ext/touch/core/am_protocol.h), [`am_vm_leaf_s.als`](../../../ext/touch/core/am_vm_leaf_s.als), [`codec.aln`](../../../lib/touch/runtime_mods/codec.aln), [`am_codec_leaf_s.als`](../../../ext/touch/core/am_codec_leaf_s.als), [`AmProtocol.java`](../../../ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java).
 
 - **Frozen framing (unchanged):** `AMBP` (`0x50424D41` v1, 20 B hdr, opcodes `0x01..0x0F`, 4 MiB / 65,536 ops, `FULL_RESET`); `AMEV` (`0x56454D41` v1, 20 B hdr, 44 B prefix, 1 MiB / 1,024 recs, `REQUEST_RESET`/`QUARANTINE_ASYNC`); `AMBC` (`0x43424D41` v1, 48 B hdr, 36 opcodes `0..35`, 4 MiB + SHA-256).
 

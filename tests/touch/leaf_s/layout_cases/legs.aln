@@ -57,8 +57,7 @@
 
   ;; The rest of the C core, whose sources the tree cases link unchanged.
   (def- core-srcs () -> (list str)
-    (list "tests/touch/touch_test_abi.c"
-          "ext/touch/core/am_codec.c" "ext/touch/core/am_reload.c"
+    (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Build the other leaves of the C core.

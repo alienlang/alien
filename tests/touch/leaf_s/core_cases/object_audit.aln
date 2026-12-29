@@ -11,7 +11,7 @@
       ((fx= kind 2) (list "am_reload_s_next" "am_reload_s_emit" "am_reload_s_hash"
                           "am_reload_s_skip_name" "am_reload_s_skip_texpr" "am_reload_s_name_eq" "am_reload_s_ctor"
                           "am_reload_s_heights" "am_reload_s_migrate"))
-      (t (list "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
+      (t (list "am_ambp_next_op" "am_ambp_next_op_profile" "am_core_s_rd_le" "am_core_s_wr_le" "am_core_s_utf8_at" "am_core_s_prop_i32_valid"
                "am_core_s_ambp_present" "am_core_s_ambp_list_win" "am_core_s_ambp_next_op"
                "am_core_s_wire_op" "am_core_s_vp_admit" "am_core_s_batch_route"
                "am_core_s_async" "am_core_s_table_cap" "am_core_s_measure_replies" "am_core_s_turn_begin"

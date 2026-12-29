@@ -229,7 +229,7 @@
         (assert-err-i64 (match (cod/encode-amst (cod/make-amstpacket hash desc (deep-amst 64)))
                           ((res/Ok _) (res/Ok 0))
                           ((res/Err e) (res/Err e)))
-                        (p/AM-ERR-STATE-TOO-LARGE) "65-level AMST rejected like am_codec.c")
+                        (p/AM-ERR-STATE-TOO-LARGE) "65-level AMST rejected by the wire codec")
         (let ((tok (cod/make-u64 4026531841 305419896)))
           (match (cod/encode-ammq (cod/make-ammqpacket 1 tok 4 nil))
             ((res/Err e) (assert-true nil (cat "ammq hi-token encode err " (str e))))

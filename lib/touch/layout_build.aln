@@ -1,0 +1,30 @@
+;;; Shared argument construction for callers compiling a Typed Alien-S file that uses the engine's records.
+
+(module touch.layout_build
+  (export args opt-flag with-layouts)
+
+  ;; Join a source to the ABI layouts, including scratch copies used by fault tests.
+  (def with-layouts ((root str) (args (list str))) -> (list str)
+    (let ((core (cat root "/ext/touch/core/")))
+      (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                    (cat core "compile_layout.aln") (cat core "am_layouts.als")) args)))
+
+  ;; Wrap mixed leaf build lists only when they compile a file that uses the layouts.
+  (def args ((root str) (cmd (list str))) -> (list str)
+    (if (layout-source? cmd) (with-layouts root cmd) cmd))
+
+  ;; The faster optimization level for a leaf that ships in native code. At -O2 the compiler inlines a helper only into code
+  ;; with vectors, so the codec would make a call for each of its typed views, which takes up to twice as long as -Os.
+  (def opt-flag ((src str)) -> str (if (names? src "am_codec_leaf_s.als") "-Os" "-O2"))
+
+  ;; Find the --file operand, not a similarly named output or unrelated option.
+  (def- layout-source? ((args (list str))) -> bool
+    (cond ((or (null args) (null (cdr args))) nil)
+          ((equal (car args) "--file") (names? (car (cdr args)) "am_codec_leaf_s.als"))
+          (t (layout-source? (cdr args)))))
+
+  ;; Whether the path names this file, in any directory. The str module would keep strict callers from using this one.
+  (def- names? ((path str) (file str)) -> bool
+    (let ((dir (- (len path) (len file))))
+      (or (equal path file)
+          (and (> dir 0) (equal (sub path (- dir 1) (len path)) (cat "/" file)))))))

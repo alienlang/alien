@@ -241,7 +241,7 @@ AmApp *am_app_create_with_config_profile(uint32_t profile, uint32_t host_policy_
 uint32_t am_app_profile(const AmApp *app);
 
 /* ========================================================================= */
-/* Codec (am_codec.c)                                                        */
+/* Codec (am_codec_leaf_s.als)                                               */
 /* ========================================================================= */
 
 typedef struct {
@@ -374,6 +374,7 @@ int  am_sd_index(AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len,
 #endif
 uint64_t am_schema_hash(const uint8_t *desc, uint32_t len);
 int  am_state_conforms(AmExecCtx *ctx, AmVal v, const uint8_t *desc, uint32_t desc_len);
+/* out may not overlap desc: that is AM_ERR_INVALID, and nothing is written. */
 int  am_amst_encode(AmExecCtx *ctx, AmVal state, const uint8_t *desc, uint32_t desc_len,
                     uint8_t *out, uint32_t cap, uint32_t *out_len);
 /* Parses the AMST header + embedded descriptor without decoding values. */

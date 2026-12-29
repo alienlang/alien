@@ -2,14 +2,14 @@
 ;;; for the branch-metering and hot-reload parity suites.
 
 (module touch_aot_probe
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (export core-srcs shell run-labeled run-valgrind compile-probe-and-leaves)
 
   ;; Core C11 sources linked into every VM/AOT parity probe (with the am_vm_leaf_s object built below).
   (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_reload.c"
+    (list "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
   ;; Strip trailing CR/LF bytes from a single-line command stdout string.
@@ -94,8 +94,8 @@
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                        "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o)))
            (f8 (run-step quiet "am_codec_leaf_s build"
-                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))
+                 (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))))
            (f9 (run-step quiet "am_runtime_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                        "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o))))

@@ -5,7 +5,7 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import core_cases.object_audit :only (expected-leaf-names))
-  (import core_cases.host_links :only (host-target probe-san join-paths layout-obj rec-obj stream-obj build-layout-leaf
+  (import core_cases.host_links :only (host-target probe-san without-readers check-readers join-paths layout-obj rec-obj stream-obj build-layout-leaf
     host-leaf-cmd check-shared-visibility check-aot-only-isolation check-aot-wasm-gestures check-standalone-xcf-hdr
     check-primitive-header need-run build-output))
   (export run-host-checks check-gcc-overread check-core-profile)
@@ -28,7 +28,7 @@
                                  "--out-obj" (cat wd "/core_unit.o")))
            (cases (build-output (list alien "--alien-s" "--target" htgt "-Os" "--verify-ir" "--file"
                                       (cat root "/tests/touch/leaf_s/codec_cases.als")) "--out-obj" (cat wd "/codec_cases.o")))
-           (srcs (join-paths root (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_codec.c"
+           (srcs (join-paths root (list "tests/touch/touch_test_abi.c"
                                         "ext/touch/core/am_reload.c"
                                         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")))
            (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core"))
@@ -71,15 +71,13 @@
                  (leaves (list (obj "am_core_leaf_s") (obj "am_core_aot_leaf_s") (layout-obj wd) (rec-obj wd) (stream-obj wd) codec runtime)))
             (c99-headers cc (list hdr aot-hdr rl-hdr))
             (need-run (host-leaf-cmd root "am_vm_leaf_s.als" vm))
-            (need-run (append (host-leaf-cmd root "am_codec_leaf_s.als" codec) (list "--emit-header" (cat codec ".h"))))
+            (need-run (host-leaf-cmd root "am_codec_leaf_s.als" codec))
             (need-run (host-leaf-cmd root "am_reload_leaf_s.als" delta))
             (need-run (host-leaf-cmd root "am_runtime_leaf_s.als" runtime))
-            (if (not (and (oa/outputs-written (list vm codec (cat codec ".h") delta runtime)) (= (build-layout-leaf root wd htgt) 0)
+            (if (not (and (oa/outputs-written (list vm codec delta runtime)) (= (build-layout-leaf root wd htgt) 0)
                           (= (check-standalone-xcf-hdr cc root wd hdr aot-hdr rl-hdr) 0)))
               -1
-              (let* ((_ (need-run (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
-                                       "-include" (cat codec ".h") (cat root "/ext/touch/core/am_codec.c"))))
-                     (so (check-shared-visibility cc root wd leaves rl delta))
+              (let* ((so (check-shared-visibility cc root wd leaves rl delta))
                      (iso (if (>= so 0) (check-aot-only-isolation cc root wd leaves rl) -1))
                      (wasm (if (>= iso 0) (check-aot-wasm-gestures root wd) -1)))
                 (if (< wasm 0) -1 (+ so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta))))))))
@@ -93,26 +91,28 @@
       (if (fx= (at r 0) 0) t
         (progn (print-err (cat "[FAIL] GCC bounds " stem " " opt ":\n" (at r 2))) nil))))
 
-  ;; Both reload HMAC and AMST codec adapters must compile cleanly at every profile.
+  ;; The reload adapter must compile cleanly at every profile.
   (def check-gcc-overread ((gcc (? str)) (root str) (wd str) (opts (list str))) -> i64 (!io !exec)
     (cond
-      ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC reload/codec bounds): gcc not found") 1))
-      ((null opts) (progn (print "[OK] test_core_leaf_s (GCC reload/codec bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
-      ((and (gcc-overread-source gcc root wd (car opts) "am_reload")
-            (gcc-overread-source gcc root wd (car opts) "am_codec"))
+      ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC reload bounds): gcc not found") 1))
+      ((null opts) (progn (print "[OK] test_core_leaf_s (GCC reload bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
+      ((gcc-overread-source gcc root wd (car opts) "am_reload")
        (check-gcc-overread gcc root wd (cdr opts)))
       (t -1)))
 
-  ;; Compare the emitted declarations with both the C adapters and the public primitive header.
+  ;; Compare the other emitted declarations with the C adapter and public primitive header.
   (def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec !fs !fs-ro)
     (if (null triples) 0
       (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
+             (checked (cat hdr ".checked.h"))
+             (_ (write-file checked (s/join-nonempty (without-readers (s/split-lines (read-file hdr))) "\n")))
              (flags (list cc (cat "--target=" (cdr triple)) "-ffreestanding" "-std=c11" "-DAM_NO_HOST_ALLOC"
                           "-Wall" "-Wextra" "-Werror" "-fsyntax-only"))
-             (r (sh/exec-cmd (append flags (list "-include" hdr)
-                                     (join-paths root (list "ext/touch/core/am_codec.c" "ext/touch/core/am_runtime.c"))) "")))
+             (r (sh/exec-cmd (append flags (list "-include" checked)
+                                     (join-paths root (list "ext/touch/core/am_runtime.c"))) "")))
         (if (= (at r 0) 0)
-          (progn (check-primitive-header flags root hdr) (check-core-headers cc root wd (cdr triples)))
+          (progn (check-primitive-header flags root checked) (check-readers flags root hdr)
+                 (check-core-headers cc root wd (cdr triples)))
           (progn (print-err (cat "[FAIL] C11 emitted header " (car triple) ":\n" (at r 2))) 1)))))
 
   ;; Audit the exact hidden symbols, declarations and zero-stack freestanding policy.

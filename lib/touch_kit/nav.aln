@@ -133,7 +133,7 @@
   ;; Pre-compiled deep-link router indexing validated patterns by segment count in descending rank order.
   (struct DeepLinkRouter (buckets (map i64 (list CompiledRoute))))
 
-  ;; True iff byte b conforms to core am_codec.c canonical route segment grammar [A-Za-z0-9_-].
+  ;; True iff byte b conforms to core am_codec_leaf_s.als canonical route segment grammar [A-Za-z0-9_-].
   (def- route-seg-byte? ((b i64)) -> bool
     (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
         (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95)))

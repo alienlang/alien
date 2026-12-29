@@ -16,6 +16,7 @@
 ;;;       [--workload pulse_feed|alienpic|all] [--reps N]
 ;;;   bench/touch/bench_clean_aot_edit.aln --self-check | --self-check-live [DIR] | --reload-check [DIR]
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import touch.inc_compile :as ic)
 (import bench_abi :as abi)
@@ -396,7 +397,7 @@
                      (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_vm" "am_runtime")) ".als" ".aln"))))
            (obj (cat dir "/" stem "_leaf_s.o")))
       (must-exec-to 30
-        (list "build/alien" "--alien-s" "--hidden" "--target" target (nth 2 row) "--verify-ir" "--file" src "--out-obj" obj)
+        (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" target (nth 2 row) "--verify-ir" "--file" src "--out-obj" obj))
         (cat "compile " stem))
       (build-reload-leaves dir target (cdr rows) (cons obj objs)))))
 
@@ -425,7 +426,6 @@
                       ("am_ambp_stream" "ext/touch/core" "-Os")) nil)))
       (must-exec-to 30
         (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core" host-o slab-o clock-o
-                      "ext/touch/core/am_codec.c"
                       "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")
                 leaves (list "-o" bin-p))
         "link verify_amdp_reload"))

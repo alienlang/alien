@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import touch.fe_sexpr :as sx)
+(import touch.layout_build :as layout-build)
 (import touch.proto_ids :as p)
 
 ;; True iff `needle` occurs anywhere inside `hay`.
@@ -501,8 +502,9 @@
     (let* ((sp (car specs))
            (out (cat dir "/" (at sp 0) ".o"))
            (ok (babi-run-ok?
-                 (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at sp 2) "--verify-ir"
-                       "--file" (at sp 1) "--out-obj" out)
+                 (layout-build/args "."
+                   (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at sp 2) "--verify-ir"
+                         "--file" (at sp 1) "--out-obj" out))
                  (at sp 0))))
       (if ok (babi-build-leaves dir tgt (cdr specs) (cons out acc)) nil))))
 
@@ -713,8 +715,7 @@
 
 ;; Core C sources for linking app hosts and engine drivers.
 (def- babi-core-c () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.

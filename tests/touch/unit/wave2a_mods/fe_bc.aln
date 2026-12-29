@@ -1,6 +1,7 @@
 ;;; tests/touch/unit/wave2a_mods/fe_bc.aln -- Frontend and AMBC checks, with the Wave 22B audit fixes, for test_wave2a_fe_bc.aln.
 
 (module wave2a_mods.fe_bc
+  (import touch.layout_build :as layout-build)
   (import touch.fe :as fe)
   (import touch.fe_emit :as fem)
   (import wave2a_mods.support)
@@ -43,8 +44,8 @@
                                    "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
            (vf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) ""))
-           (cf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
+           (cf-res (sys-exec (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                   "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)) ""))
            (tf-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o) ""))
            (f1 (check "vm-driver-obj-compile" (= (car drv-res) 0)))
@@ -56,7 +57,7 @@
            (cc-res (if (= (+ f1 f2 f3) 0)
                      (sys-exec (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                                      drv-o "tests/touch/touch_test_abi.c"
-                                     "ext/touch/core/am_codec.c" "ext/touch/core/am_reload.c"
+                                     "ext/touch/core/am_reload.c"
                                      "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
                                      core-o aot-o rl-o lay-o rec-o delta-o codec-o runtime-o vm-o
                                      "-lm" "-lpthread" "-o" bin-path) "")

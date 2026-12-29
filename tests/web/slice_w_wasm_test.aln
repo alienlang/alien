@@ -5,6 +5,7 @@
 ;;; memory lifecycle, poison boundary, dev tape, 120 Hz physics, AMBS v2, and VarList/gesture checks
 ;;; via the shared thin Node bridge tests/web/desktop_e2e_shim.mjs (tests/web/slice_w_wasm_ops.aln).
 
+(import touch.layout_build :as layout-build)
 (import touch.bc_emit :as bc)
 (import slice_w_host_wire :as w)
 (import sjson :as j)
@@ -959,45 +960,61 @@
     (chk (s/contains (at rr 2) problem) (cat "audit stderr missing '" problem "': " (at rr 2)))
     (chk (not (sh/exists-p (cat tmp "/reject-output"))) "reject-output must not exist")))
 
-;; val_eq_rec has four distinct digests, and conf_val differs between the first two columns and the last two. Reverse only
-;; the later row so the first pins the toolchain: every digest still matches individually but no Clang column matches
-;; the module.
+;; The build script without its CLI, and a program that audits the release module against two witnesses: val_eq_rec's own row,
+;; and one of the columns that `expr` gives for d, the linked digest of am_wasm_out_ptr. g is that of val_eq_rec.
+(def- two-witnesses ((src str) (expr str)) -> str
+  (cat (s/replace-all src "(proofs (linked-witnesses))" "(proofs (two-rows wasm))")
+       ";; The digest of the linked function `want`. The module imports no function, so indexes start at 0.\n"
+       "(def- digest-of ((code str) (p i64) (id i64) (want str) (names (map i64 str))) -> str\n"
+       "  (let* ((item (sized code p)) (b (at item 0)) (locals (leb b 0)) (entry (skip-locals b (at locals 1) (at locals 0))))\n"
+       "    (if (equal (get-or names id \"\") want) (s/bytes-to-hex (sha256 (witness-bytes b entry 0 names nil)))\n"
+       "      (digest-of code (at item 1) (+ id 1) want names))))\n"
+       "(def- columns ((row (list str)) (g str) (d str)) -> (list str)\n"
+       "  (if (null row) nil (cons " expr " (columns (cdr row) g d))))\n"
+       "(def- two-rows ((b str)) -> (map str (list str))\n"
+       "  (let* ((parts (sections b 8 (map))) (names (name-map (get-or parts 0 \"\") 0)) (code (get-or parts 10 \"\"))\n"
+       "         (p (at (leb code 0) 1)) (rows (linked-witnesses)))\n"
+       "    (put rows \"am_wasm_out_ptr\" (columns (get rows \"val_eq_rec\") (digest-of code p 0 \"val_eq_rec\" names)\n"
+       "                                         (digest-of code p 0 \"am_wasm_out_ptr\" names)))))\n"
+       "(def xa-cli-main () -> i64 (!io !fs-ro) (audit (read-file (cadr (sys-argv))) nil) 0)\n"))
+
+;; Two digests that each match some Clang column pass only when one column has both. Audit the release module again, first
+;; with am_wasm_out_ptr's digest in every column, then only in those where val_eq_rec's is another one.
 (def- check-mixed-columns ((tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
-  (let* ((name (if (fx> (debug-function-id bytes "conf_val") (debug-function-id bytes "val_eq_rec"))
-                 "conf_val" "val_eq_rec"))
-         (src (read-file "ext/touch/web/build_wasm.aln"))
-         (main (string-find src "(def xa-cli-main " 0))
+  (let* ((later (if (fx> (debug-function-id bytes "am_wasm_out_ptr") (debug-function-id bytes "val_eq_rec"))
+                  "am_wasm_out_ptr" "val_eq_rec"))
+         (text (read-file "ext/touch/web/build_wasm.aln"))
+         (main (string-find text "(def xa-cli-main " 0))
+         (src (sub text 0 main))
          (script (cat tmp "/mixed-columns.aln"))
-         (problem (cat "changed linked recursion witness: " name)))
-    (chk (fx> main 0) "build_wasm entry point")
-    ;; Reuse the already audited release binary, replacing only the proof input and build CLI.
-    (write-file script
-      (cat (s/replace-all (sub src 0 main) "(linked-witnesses dev)"
-             (cat "(let ((rows (linked-witnesses dev)) (key \"" name "\")) (put rows key (reverse (get rows key))))"))
-           ";; Audit the release module without rebuilding it.\n"
-           "(def xa-cli-main () -> i64 (!io !fs-ro) (audit (read-file (cadr (sys-argv))) nil) 0)\n"))
-    (let ((rr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script (cat tmp "/alien_touch_vm.wasm")) "")))
+         (cmd (list "build/alien-run" "--lib-dir" "lib" script (cat tmp "/alien_touch_vm.wasm")))
+         (problem (cat "changed linked recursion witness: " later)))
+    (chk (and (fx> main 0) (s/contains src "(proofs (linked-witnesses))")) "build_wasm entry point and proofs")
+    (write-file script (two-witnesses src "d"))
+    (let ((ok (sh/exec-cmd cmd "")))
+      (chk (fx= (at ok 0) 0) (cat "audit must accept two witnesses in one Clang column: " (at ok 2))))
+    (write-file script (two-witnesses src "(if (equal (car row) g) \"\" d)"))
+    (let ((rr (sh/exec-cmd cmd "")))
       (chk (not (fx= (at rr 0) 0)) "audit must reject mixed Clang witness columns")
       (chk (s/contains (at rr 2) problem) (cat "mixed-column audit stderr missing '" problem "': " (at rr 2))))))
 
-;; Keep conf_val's frame and recursive calls intact, but turn its depth branch into a drop.
-(def- drop-codec-depth-guard ((buf str)) -> str
-  (let* ((id (debug-function-id buf "conf_val"))
+;; Keep val_eq_rec's frame and recursive calls intact, but let every depth pass its check.
+(def- lift-depth-limit ((buf str)) -> str
+  (let* ((id (debug-function-id buf "val_eq_rec"))
          (code (at (find-section buf 10) 1))
          (rl (read-uleb buf (skip-bodies buf (cdr (read-uleb buf code)) id)))
          (body (sub buf (cdr rl) (fx+ (cdr rl) (car rl))))
-         ;; local.get 3; i32.const 64; i32.gt_u; br_if
-         (pattern (bytes-of (list 32 3 65 192 0 75 13)))
-         (site (string-find body pattern 0))
-         (branch (fx+ site (fx- (len pattern) 1))))
-    (chk (and (fx>= site 0) (fx< (string-find body pattern (fx+ site 1)) 0)) "unique conf_val depth guard")
-    (replace-body buf id (cat (sub body 0 branch) (bytes-byte 26)
-                             (sub body (cdr (read-uleb body (fx+ branch 1))) (len body))))))
+         ;; local.get 3; i32.const 256; i32.gt_u
+         (pattern (bytes-of (list 32 3 65 128 2 75)))
+         (site (string-find body pattern 0)))
+    (chk (and (fx>= site 0) (fx< (string-find body pattern (fx+ site 1)) 0)) "unique val_eq_rec depth guard")
+    ;; No depth is above the unsigned i32.const -1.
+    (replace-body buf id (cat (sub body 0 site) (bytes-of (list 32 3 65 127 75))
+                             (sub body (fx+ site (len pattern)) (len body))))))
 
 ;; Check the mixed-toolchain witness set and ten mutated release Wasm binaries.
 (def- check-audit-rejections ((node-bin str) (tmp str) (bytes str)) -> bool (!fs !fs-ro !exec)
   (let* ((out-id (at (export-entry bytes "am_wasm_out_ptr") 0))
-         (conf (debug-function-id bytes "conf_val"))
          (val-eq (debug-function-id bytes "val_eq_rec"))
          (gen-id (at (export-entry bytes "am_wasm_instance_gen") 0))
          (cycle (replace-body (replace-body bytes out-id (self-call gen-id 0)) gen-id (self-call out-id 0)))
@@ -1011,9 +1028,10 @@
          (wrong-sig (cat (sub bytes (at es 1) (at ce 1)) (cat (enc-uleb step-id) (sub bytes (at ce 2) (at es 2))))))
     (check-mixed-columns tmp bytes)
     (check-narrow-restore node-bin tmp bytes)
-    (expect-audit-rejection node-bin tmp (drop-codec-depth-guard bytes) "changed linked recursion witness: conf_val")
+    (expect-audit-rejection node-bin tmp (lift-depth-limit bytes) "changed linked recursion witness: val_eq_rec")
     (expect-audit-rejection node-bin tmp (replace-body bytes out-id (self-call out-id 0)) "unaudited recursive edge: am_wasm_out_ptr")
-    (expect-audit-rejection node-bin tmp (replace-body bytes conf (self-call conf (function-arity bytes conf))) "changed linked recursion witness: conf_val")
+    (expect-audit-rejection node-bin tmp (replace-body bytes val-eq (self-call val-eq (function-arity bytes val-eq)))
+                            "changed linked recursion witness: val_eq_rec")
     (expect-audit-rejection node-bin tmp (replace-body bytes val-eq (bytes-of (list 0 65 0 11)))
                             "changed linked recursion witness: val_eq_rec")
     (expect-audit-rejection node-bin tmp (s/replace-all bytes "sha-block" "sha-blocx") "missing hot function: (\"sha-block\")")
@@ -1303,8 +1321,8 @@
                                       "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) ""))
              (_ (chk-eq-i (at r-vf 0) 0 (cat "am_vm_leaf_s compile failed: " (at r-vf 2))))
              (codec-o (cat tmp "/am_codec_leaf_s.o"))
-             (r-cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
-                                      "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
+             (r-cf (sh/exec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
+                                      "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)) ""))
              (_ (chk-eq-i (at r-cf 0) 0 (cat "am_codec_leaf_s compile failed: " (at r-cf 2))))
              (runtime-o (cat tmp "/am_runtime_leaf_s.o"))
              (r-tf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
@@ -1312,7 +1330,6 @@
              (_ (chk-eq-i (at r-tf 0) 0 (cat "am_runtime_leaf_s compile failed: " (at r-tf 2))))
              (r-cc (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                       "-DALIEN_TOUCH_RELEASE" "-DAM_NO_HOST_ALLOC" "-I" "ext/touch/core" src
-                                      "ext/touch/core/am_codec.c"
                                       "ext/touch/core/am_runtime.c"
                                       "ext/touch/core/am_vm.c" core-o aot-o lay-o rec-o codec-o runtime-o vm-o "-o" exe) ""))
              (_ (chk-eq-i (at r-cc 0) 0 (cat "native-counter compile failed: " (at r-cc 2))))

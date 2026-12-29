@@ -7,6 +7,7 @@
 ;;; A missing sanitizer tier prints [SKIP]; --strict requires working ASan+UBSan and Valgrind toolchains.
 ;;; The large ext/ml/alien_ml_rt.c harnesses run separately under tests/ml/run_ml_tests.aln.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -38,7 +39,7 @@
 
 ;; AlienTouch C11 core translation units linked into every Touch harness.
 (def- touch-core () -> (list str)
-  (list "am_codec" "am_reload" "am_runtime" "am_vm"))
+  (list "am_reload" "am_runtime" "am_vm"))
 
 ;; Argument-free Touch harnesses that need no GPU, GUI SDK, or generated fixtures, paired with their pass marker.
 (def- touch-harnesses () -> (list (list str))
@@ -191,8 +192,8 @@
 ;; Compile job for one hidden Typed Alien-S leaf object (-O2, --verify-ir) from src into out.
 (def- alien-s-leaf-job ((label str) (src str) (out str)) -> any !exec
   (vec label
-       (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir"
-             "--file" src "--out-obj" out)
+       (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) (layout-build/opt-flag src) "--verify-ir"
+             "--file" src "--out-obj" out))
        nil nil 300))
 
 ;; Compile job for the allocation-event counters of the ml_mobile harnesses, which keep module-level state.

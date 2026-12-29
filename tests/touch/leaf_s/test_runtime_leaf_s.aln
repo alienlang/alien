@@ -11,6 +11,7 @@
 (import str :as s)
 (import touch_native_support :as native)
 (import leaf_obj_audit :as oa)
+(import touch.layout_build :as layout-build)
 
 ;; Where the drivers and their support leaves live.
 (def- drivers () -> str "tests/touch/leaf_s/pure_drivers")
@@ -68,12 +69,16 @@
     (t (expose-loop (cdr lines) n (cons (car lines) out)))))
 (def- expose ((source str)) -> str (expose-loop (s/split-lines source) 0 nil))
 
-;; Compile the observation program and the leaves that do its memory work. Its header has their view of the C structs.
+;; Compile the observation program and the leaves that do its memory work, joined to the shared layouts. Its header has
+;; their view of the C structs.
 (def- probe-objs ((dir str)) -> (list str) !exec
   (let ((support (cat dir "/probe_support.o")) (host (native/dbm-host-alien-target)))
-    (build-leaf host "-O2" (cat (drivers) "/runtime_probe.als") support
-      (list "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut" "--allow-extern-object"
-            "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,am_app_ack_effects:1:1:linker"))
+    (run-ok "compile verified leaves of runtime_probe.als"
+      (layout-build/with-layouts "."
+        (list "build/alien" "--alien-s" "--hidden" "--target" host "-O2" "--verify-ir"
+              "--file" (cat (drivers) "/runtime_probe.als") "--out-obj" support
+              "--emit-header" (cat dir "/probe_support.h") "--allow-static-mut" "--allow-extern-object"
+              "AM_SLAB_WIDGET:1:1:linker,AM_SLAB_COMPACT:1:1:linker,am_app_ack_effects:1:1:linker")))
     (append (list (build-driver "runtime_probe" "native" (list "--target" host) (cat dir "/probe.o")) support)
             (tag-handlers dir host))))
 
@@ -422,8 +427,8 @@
             0)
           (progn (print (cat "[SKIP] " name " runtime mutation execution: PID namespace unavailable")) 1))))))
 
-;; "struct offset name" for every field in clang's record layouts, and "struct sizeof N" for every struct, in lower case.
-;; Fields of nested structs are indented deeper and left out.
+;; "struct offset name" for every field in clang's record layouts, and "struct" and "struct sizeof N" for every struct, in
+;; lower case. Fields of nested structs are indented deeper and left out.
 (def- c-layouts ((lines (list str)) (name str) (out (map str bool))) -> (map str bool)
   (if (null lines) out
     (let* ((line (car lines)) (bar (s/index-of line " | ")) (off (if (< bar 0) "" (s/trim (sub line 0 bar))))
@@ -431,7 +436,8 @@
       (cond
         ((< bar 0) (c-layouts (cdr lines) name out))
         ((= size 0) (c-layouts (cdr lines) name (put out (cat name " sizeof " (sub what 8 (s/index-of what ","))) t)))
-        ((not (s/starts-with what " ")) (c-layouts (cdr lines) (string-downcase (last-word what)) out))
+        ((not (s/starts-with what " "))
+         (let ((struct (string-downcase (last-word what)))) (c-layouts (cdr lines) struct (put out struct t))))
         ((and (s/starts-with what "  ") (not (s/starts-with what "   ")))
          (c-layouts (cdr lines) name (put out (cat name " " off " " (last-word what)) t)))
         (t (c-layouts (cdr lines) name out))))))
@@ -440,19 +446,22 @@
 (def- last-word ((text str)) -> str
   (sub text (+ (s/last-index-of text " ") 1) (len text)))
 
-;; Check each layout macro of the emitted header against that set, and return how many there are.
+;; Check each layout macro of the emitted header against that set, and return how many matched. clang lays out only the
+;; structs that am_runtime.c uses. test_layout_offsets.aln checks all of them on every target.
 (def- match-layouts ((lines (list str)) (known (map str bool)) (n i64)) -> i64
   (if (null lines) n
-    (let* ((words (s/split-str (car lines) " ")) (name (if (= (len words) 3) (nth 1 words) ""))
+    (let* ((words (s/split-str (car lines) " "))
+           ;; am_layouts.als spells the C name _pad this way.
+           (name (if (= (len words) 3) (s/replace-all (nth 1 words) "_OFF_abi_pad" "_OFF__pad") ""))
            (off (s/index-of name "_OFF_")) (size (s/index-of name "_SIZEOF"))
            (row (cond ((>= off 0) (cat (sub name 0 off) " " (nth 2 words) " " (sub name (+ off 5) (len name))))
                       ((>= size 0) (cat (sub name 0 size) " sizeof " (nth 2 words)))
                       (t ""))))
-      (cond ((equal row "") (match-layouts (cdr lines) known n))
+      (cond ((or (equal row "") (not (has known (sub row 0 (s/index-of row " "))))) (match-layouts (cdr lines) known n))
             ((has known row) (match-layouts (cdr lines) known (+ n 1)))
-            (t (error (cat "runtime_probe.als disagrees with am_runtime.h: " row)))))))
+            (t (error (cat "am_layouts.als disagrees with am_runtime.h: " row)))))))
 
-;; The 12 structs that runtime_probe.als declares must have the compiler's layout. runtime_probe.aln reads the envelopes,
+;; The structs of am_layouts.als must have the compiler's layout here too. runtime_probe.aln reads the envelopes,
 ;; the AOT table and the node index at literal offsets, which only the traces check.
 (def- check-layouts ((dir str)) -> i64 (!fs-ro !exec !io)
   (let ((clang (sh/which "clang")))
@@ -462,7 +471,7 @@
                      (list clang "-std=c11" "-fsyntax-only" "-Iext/touch/core" "-Xclang" "-fdump-record-layouts"
                            "ext/touch/core/am_runtime.c")))
              (n (match-layouts (s/split-lines (read-file (cat dir "/probe_support.h"))) (c-layouts (s/split-lines dump) "" (map)) 0)))
-        (if (< n 200) (error (cat "only " (str n) " struct layout macros")) nil)
+        (if (< n 308) (error (cat "only " (str n) " struct layout macros")) nil)
         (print (cat "[PASS] " (str n) " struct sizes and field offsets of the observation program match am_runtime.h"))
         0))))
 

@@ -1,6 +1,7 @@
 ;;; tests/touch/cli_mods/ios_package.aln -- iOS manifest, link, header, module state and package checks for test_touch_cli.aln.
 
 (module cli_mods.ios_package
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import str :as s)
   (import touch_native_support :only (dbm-host-alien-target))
@@ -25,8 +26,8 @@
     (if (null specs) (reverse acc)
       (let* ((o (cat dir "/" (at (car specs) 1) ".o"))
              (tgt (dbm-host-alien-target))
-             (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
-                                   "--file" (at (car specs) 0) "--out-obj" o) "")))
+             (r (sh/exec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt
+                                   (layout-build/opt-flag (at (car specs) 0)) "--verify-ir" "--file" (at (car specs) 0) "--out-obj" o)) "")))
         (ios-test-leaves dir (cdr specs) (if (= (at r 0) 0) (cons o acc) acc)))))
 
   ;; Repository paths for the C sources among manifest entries.
@@ -464,8 +465,7 @@
                            (s/contains published ".headerSearchPath(\"core\")")
                            (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
                            (equal (manifest-sources published)
-                                  (list "core/am_codec.c"
-                                        "core/am_reload.c" "core/am_runtime.c" "core/am_vm.c"
+                                  (list "core/am_reload.c" "core/am_runtime.c" "core/am_vm.c"
                                         "ios/AMUIKitHost.m" "ios/am_ios_reconciler.c"))
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))
                       "published iOS package drops reload in Release and carries no unsafe flags")))

@@ -1,11 +1,13 @@
-;;; Codec calls whose C types depend on the target: size_t arguments, 64-bit extremes and the effect parser, which only
-;;; hosts have. A size of -1 is SIZE_MAX.
+;;; Codec calls whose C types depend on the target: size_t arguments, 64-bit extremes, junk above narrow arguments and the
+;;; effect parser, which only hosts have. A size of -1 is SIZE_MAX.
 (module codec_host
-  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record lowest-length digest?
-          address-end refuses-extremes? has-effect-parser)
+  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record bind-event narrow-arguments
+          digest? address-end refuses-extremes? has-effect-parser write-event next-op)
 
   (extern-c c-decode "am_amev_decode_profile"
     ((profile u32) (buf c-ptr) (n i64) (hdr c-ptr) (recs c-ptr) (max u32)) -> i32)
+  (extern-c c-next-op "am_ambp_next_op" ((buf c-ptr) (n i64) (pos c-ptr) (op c-ptr)) -> i32)
+  (extern-c c-write-event "am_amev_write_record" ((buf c-ptr) (cap i64) (rec c-ptr)) -> i32)
   (extern-c c-effects "am_amef_parse_header" ((buf c-ptr) (n i64) (epoch c-ptr) (count c-ptr)) -> i32)
   (extern-c c-replies "am_ammr_parse_header"
     ((buf c-ptr) (n i64) (round c-ptr) (token c-ptr) (gen c-ptr) (count c-ptr)) -> i32)
@@ -15,8 +17,10 @@
     ((w c-ptr) (id u32) (list u32) (total u32) (first u32) (end u32) (item i32) (content i64) (origin i64)
      (restore i64) (gen u32) (jump u32)) -> void)
   (extern-c c-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (target i64) (jump u32)) -> void)
-  (extern-c c-event "am_codec_s_event"
-    ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64)) -> i64)
+  ;; These two take whole registers, which may hold more than the arguments' own bits, as a C caller may leave them.
+  (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n i64) (max i64)) -> bool)
+  (extern-c c-bind "am_pw_bind" ((w c-ptr) (id i64) (kind i64) (handler i64)) -> void)
+  (extern-c c-reset "am_pw_begin" ((w c-ptr) (buf c-ptr) (cap u32) (count-only bool)) -> void)
   (extern-c c-digest "am_codec_s_digest"
     ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64)) -> i64)
   (extern-c c-sha "am_codec_s_sha256"
@@ -25,7 +29,6 @@
   (extern-c c-word "am_probe_word" ((s c-ptr) (n i64) (v i64)) -> i64)
 
   (extern-c c-route "am_deep_link_route_valid" ((s c-ptr) (n u32)) -> bool)
-  (extern-c c-name "am_ascii_id_valid" ((s c-ptr) (n u32) (max u32)) -> bool)
   (extern-c c-nul "am_bytes_have_nul" ((s c-ptr) (n u32)) -> bool)
 
   ;; Whether n bytes are a route, a name of at most `max` bytes, or hold a NUL.
@@ -35,7 +38,9 @@
 
   (def decode ((profile i64) (buf i64) (n i64) (hdr i64) (recs i64) (max i64)) -> i64 !ffi
     (c-decode profile buf n hdr recs max))
+  (def next-op ((buf i64) (n i64) (pos i64) (op i64)) -> i64 !ffi (c-next-op buf n pos op))
   (def has-effect-parser () -> bool t)
+  (def write-event ((buf i64) (cap i64) (rec i64)) -> i64 !ffi (c-write-event buf cap rec))
   (def parse-effects ((buf i64) (n i64) (epoch i64) (count i64)) -> i64 !ffi (c-effects buf n epoch count))
   (def parse-replies ((buf i64) (n i64) (round i64) (token i64) (gen i64) (count i64)) -> i64 !ffi
     (c-replies buf n round token gen count))
@@ -50,8 +55,16 @@
         (c-scroll-to w 22 -9223372036854775808 23))
       0))
 
-  ;; Decode a record whose length is the lowest 64-bit integer.
-  (def lowest-length ((w i64) (r i64)) -> i64 !ffi (c-event w -9223372036854775808 r 64 2))
+  (def bind-event ((w i64) (id i64) (kind i64) (handler i64)) -> i64 !ffi (progn (c-bind w id kind handler) 0))
+
+  ;; Junk above a u32, u16 or u8 argument must not matter. w has room for a patch writer and b for 64 bytes.
+  (def narrow-arguments ((w i64) (b i64)) -> bool !ffi
+    (let ((junk 180143985094819840))
+      (c-reset w b 64 nil)
+      (c-bind w (fx+ junk 7) (fx+ junk 65288) (fx+ junk 9))
+      (ffi-write-u8 b 0 97)
+      (and (fx= (ffi-read-u8 b 20) 11) (fx= (ffi-read-i32 b 21) 7) (fx= (ffi-read-u8 b 25) 8)
+           (fx= (ffi-read-i32 b 26) 9) (c-name b (fx+ junk 1) (fx+ junk 1)))))
 
   ;; Hash with am_codec_s_digest. Whether it returns the 8 bytes at `want`.
   (def digest? ((m i64) (n i64) (p i64) (out i64) (room i64) (wipe i64) (want i64)) -> bool !ffi

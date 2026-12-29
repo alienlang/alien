@@ -16,7 +16,8 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `ext/touch/core/am_runtime_leaf_s.als`, `ext/touch/core/am_ambp_stream.als`, and (when `ALIEN_TOUCH_AOT_ONLY`
   is `OFF`) `ext/touch/core/am_vm_leaf_s.als` via `ALIEN_COMPILER` by default. Every core link needs the
   layout, reconciliation, runtime and AMBS stream objects (`--alien-s --hidden --verify-ir` for the target ABI,
-  with `-Os` for the stream and `-O2` for the other three).
+  with `-Os` for the stream and `-O2` for the other three). The codec is compiled at `-Os`, which is faster for it,
+  through `ext/touch/core/compile_layout.aln`, which joins it to `am_layouts.als` and needs `ALIEN_RUNNER`.
   Dev builds with `am_reload.c` also compile `lib/touch/am_core_reload_leaf_s.aln` and
   `ext/touch/core/am_reload_leaf_s.als`. For Android Studio / Gradle
   builds without a host compiler, precompile objects for the target ABI and pass

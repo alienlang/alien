@@ -1,5 +1,6 @@
 ;;; Shared host probes, warning checks and native link inputs for the Touch test shards.
 (module touch_native_support
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
@@ -11,8 +12,7 @@
 
   ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
   (def core-srcs () -> (list str)
-    (list "ext/touch/core/am_codec.c"
-          "ext/touch/core/am_reload.c"
+    (list "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c"
           "ext/touch/core/am_vm.c"))
 
@@ -241,8 +241,8 @@
                 "--file" "ext/touch/core/am_reconcile_leaf_s.als" "--out-obj" rec)))
       (if (sh/file-p co) nil
         (run "Compile codec Typed Alien-S leaf"
-          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
-                "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" co)))
+          (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
+                "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" co))))
       (if (sh/file-p rt) nil
         (run "Compile runtime Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
@@ -379,8 +379,7 @@
   ;; core, iOS and Android source plus the N-API benchmark addon (the JNI bridge
   ;; through its compile-only shim so no JDK is needed).
   (def- warning-units () -> (list (list str))
-    (list (list "ext/touch/core/am_codec.c")
-          (list "ext/touch/core/am_reload.c")
+    (list (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
           (list "ext/touch/core/am_vm.c")
           (list "ext/touch/ios/am_ios_reconciler.c")

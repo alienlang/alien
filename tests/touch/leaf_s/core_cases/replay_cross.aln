@@ -1,5 +1,6 @@
 ;;; Turn replay and standalone schema calls use Alien drivers on every ABI.
 (module core_cases.replay_cross
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
@@ -32,8 +33,8 @@
 
   ;; Build the standalone codec object that owns schema expressions on this base.
   (def- schema-obj ((root str) (target str) (opt str) (obj str)) -> str (!io !exec !fs-ro)
-    (build-output (list (cat root "/build/alien") "--target" target opt "--hidden" "--verify-ir"
-                        "--file" (cat root "/ext/touch/core/am_codec_leaf_s.als")) "--out-obj" obj))
+    (build-output (layout-build/args root (list (cat root "/build/alien") "--target" target opt "--hidden" "--verify-ir"
+                        "--file" (cat root "/ext/touch/core/am_codec_leaf_s.als"))) "--out-obj" obj))
 
   ;; Reject a failed link instead of counting it as a killed mutant.
   (def- cases-run ((cc str) (entry str) (obj str)) -> (tuple i64 str str) (!io !fs-ro !exec)

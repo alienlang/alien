@@ -1,4 +1,5 @@
 #!/usr/bin/env alien-run
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
 
@@ -14,8 +15,7 @@
 
 ;; Explicit source list avoids linking any incidental files added under core/.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c"
+  (list "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
 ;; Echo each stage's diagnostic; carry the first failure back to the caller.
@@ -37,8 +37,8 @@
 
 ;; Build one hidden Typed Alien-S core or VM leaf source for the host target into obj.
 (def- leaf-build ((src str) (obj str)) -> (list str) !exec
-  (list "./build/alien" "--alien-s" "--hidden" "--target" (host-target) "-O2" "--verify-ir"
-        "--file" src "--out-obj" obj))
+  (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" (host-target) (layout-build/opt-flag src) "--verify-ir"
+        "--file" src "--out-obj" obj)))
 
 ;; Link a Pure-Alien FFI object + ABI bridge against the freestanding core.
 (def- aln-link ((cc str) (obj str) (leaves (list str)) (defs (list str)) (bin str)) -> (list str)

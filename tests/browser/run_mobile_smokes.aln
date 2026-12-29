@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Native portions of browser gates 18 and 23. Run either version or both, without Node.
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
 
@@ -43,8 +44,8 @@
                                         "am_codec_leaf_s" "am_ambp_stream")) "ext/touch/core/")
                     ((member name (list "am_native_service" "am_runtime_leaf_s")) "ext/touch/core/")
                     (t "lib/touch/"))))
-    (run (list "./build/alien" "--alien-s" "--hidden" "--target" target opt "--verify-ir"
-               "--file" (cat root name (if (member name '("am_layout_leaf_s" "am_native_service" "am_reload_leaf_s" "am_vm_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s" "am_ambp_stream")) ".als" ".aln")) "--out-obj" obj))
+    (run (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" target (if (equal name "am_codec_leaf_s") "-Os" opt) "--verify-ir"
+               "--file" (cat root name (if (member name '("am_layout_leaf_s" "am_native_service" "am_reload_leaf_s" "am_vm_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s" "am_ambp_stream")) ".als" ".aln")) "--out-obj" obj)))
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.
@@ -56,7 +57,6 @@
          (only (list "-DALIEN_TOUCH_AOT_ONLY" "-DAM_AOT_ONLY=1"))
          (common (append flags objects
                    (list (cat app "/aot/app.c")
-                         "ext/touch/core/am_codec.c"
                          "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/am_ios_reconciler.c"
                          (leaf dir target opt "am_ios_leaf_s") (leaf dir target opt "am_native_service")
                          (leaf dir target opt "am_core_leaf_s") (leaf dir target opt "am_core_aot_leaf_s")

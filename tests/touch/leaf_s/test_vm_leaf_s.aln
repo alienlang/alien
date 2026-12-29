@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Audit both optimization tiers, then compare the compiled VM leaves with Typed Alien-S references.
 (import sh :as sh)
+(import touch.layout_build :as layout-build)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import leaf_obj_audit :as oa)
@@ -75,7 +76,7 @@
 
 ;; Compile an Alien object (only audited production leaves require strict IR validation).
 (def- build ((src str) (obj str) (tgt str) (flags (list str))) -> str (!exec !io)
-  (run (append (list "build/alien" "--target" tgt "--file" src "--out-obj" obj) flags) 0))
+  (run (layout-build/args "." (append (list "build/alien" "--target" tgt "--file" src "--out-obj" obj) flags)) 0))
 
 ;; Link the exact audited object. The aliases are signature companions only; they add no leaf code.
 (def- sigs () -> (list str)
@@ -238,10 +239,10 @@
               (expect (list "timeout" "20" (link-host cc driver obj p nil) "0" "0") (string-to-number id) (cat "VM LEAF FAIL " id)))) ms)
     (print (cat "[PASS] VM " (str (len ms)) " leaf source mutants killed at exact fixture exits")) 0))
 
-;; Link only the reachable loader and codec functions, keeping the actual parser instrumentable.
+;; Link only the reachable loader functions, keeping the actual parser instrumentable.
 (def- link-loader ((cc str) (vm str) (bin str) (objs (list str)) (flags (list str))) -> str (!exec !io)
   (run (append (list cc "-std=c11" "-ffunction-sections" "-fdata-sections" "-Wl,--gc-sections" "-Iext/touch/core"
-                     "-o" bin vm (core "am_codec.c")) (append objs flags)) 0) bin)
+                     "-o" bin vm) (append objs flags)) 0) bin)
 
 ;; The first two removed guards fault at PROT_NONE; the pool cap mutant returns the wrong verdict instead.
 (def- loader-mutants ((cc str) (wd str) (ambc str) (objs (list str))) -> i64 (!fs !fs-ro !exec !io !dyn)

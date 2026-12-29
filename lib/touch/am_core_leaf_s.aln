@@ -71,9 +71,9 @@
   (if (or (= prop_id 30) (= prop_id 31)) (return (if (and (>= val 0) (<= val 4)) 1 0)))
   (return 0))
 
-;; Parse and validate AM_BP_PRESENT_STACK at buf[poff..poff+rem); writes op_out[2]=depth and *out_need=need.
-(def am_core_s_ambp_present ((buf (ptr u8)) (poff i64) (rem i64) (op_out (ptr u32 mut)) (out_need (ptr i64 mut))) -> i64
-  (if (or (ptr-null? buf) (ptr-null? op_out) (ptr-null? out_need) (< poff 0) (< rem 1)) (return -1))
+;; Parse and validate AM_BP_PRESENT_STACK. Return the length or a negative error without touching the cursor.
+(def- ambp-present ((buf (ptr u8)) (poff i64) (rem i64) (op_out (ptr u32 mut))) -> i64
+  (if (or (ptr-null? buf) (ptr-null? op_out) (< poff 0) (< rem 1)) (return -1))
   (let ((depth i64 (ptr-load-u8 buf poff)) (need i64 1) (i i64 0))
     (if (> depth 8) (return -1))
     (ptr-put-u32! op_out 2 depth)
@@ -92,9 +92,23 @@
         (if (= (call-leaf am_core_s_utf8_at buf (+ ep 11) tl) 0) (return -24))
         (set! need (+ (+ need 11) tl)))
       (set! i (+ i 1)))
-    (ptr-put-i64! out_need 0 need) (return 0)))
+    (return need)))
 
-;; Parse 56-byte AM_BP_LIST_WINDOW at buf[poff..] into AmBpOp (34 u32 words) and validate all 11 invariants.
+;; The raw i64-output ABI of the presentation decoder.
+(def am_core_s_ambp_present ((buf (ptr u8)) (poff i64) (rem i64) (op_out (ptr u32 mut)) (out_need (ptr i64 mut))) -> i64
+  (if (ptr-null? out_need) (return -1))
+  (let ((need i64 (call-leaf ambp-present buf poff rem op_out)))
+    (if (< need 0) (return need))
+    (ptr-put-i64! out_need 0 need)
+    (return 0)))
+
+;; The operation that the reader fills in. Behind h its offsets depend on the pointer width: it has 136 bytes, or 120
+;; where pointers have 4. test_layout_offsets.aln compares it with the C record.
+(struct-layout AmBpOp (op u8) (node_id u32) (a u32) (b u32) (c u32) (prop_id u16) (i32 i32) (x i32) (y i32) (w i32)
+  (h i32) (str (ptr u8)) (str_len u32) (list_id u32) (total u32) (first u32) (end u32) (scroll_gen u32) (jump_seq u32)
+  (item_h i32) (content_h i64) (origin i64) (restore i64) (target i64) (payload (ptr u8)) (payload_len u32))
+
+;; Parse 56-byte AM_BP_LIST_WINDOW at buf[poff..] into AmBpOp and validate all 11 invariants.
 (def am_core_s_ambp_list_win ((buf (ptr u8)) (poff i64) (op_out (ptr u32 mut))) -> i64
   (if (or (ptr-null? buf) (ptr-null? op_out) (< poff 0)) (return -1))
   (let* ((nid i64 (call-leaf am_core_s_rd_le buf poff 4)) (lid i64 (call-leaf am_core_s_rd_le buf (+ poff 4) 4))
@@ -105,24 +119,29 @@
          (rest i64 (call-leaf am_core_s_rd_le buf (+ poff 40) 8))
          (sgen i64 (call-leaf am_core_s_rd_le buf (+ poff 48) 4))
          (jseq i64 (call-leaf am_core_s_rd_le buf (+ poff 52) 4)))
-    (ptr-put-u32! op_out 1 nid) (ptr-put-u32! op_out 15 lid) (ptr-put-u32! op_out 16 tot)
-    (ptr-put-u32! op_out 17 fst) (ptr-put-u32! op_out 18 end_i) (ptr-put-u32! op_out 19 sgen)
-    (ptr-put-u32! op_out 20 jseq) (ptr-put-u32! op_out 21 (bit-and ih 4294967295))
-    (ptr-put-u32! op_out 22 (bit-and ch 4294967295)) (ptr-put-u32! op_out 23 (bit-and (shr ch 32) 4294967295))
-    (ptr-put-u32! op_out 24 (bit-and orig 4294967295)) (ptr-put-u32! op_out 25 (bit-and (shr orig 32) 4294967295))
-    (ptr-put-u32! op_out 26 (bit-and rest 4294967295)) (ptr-put-u32! op_out 27 (bit-and (shr rest 32) 4294967295))
+    (ptr-put-u32! op_out 1 nid) (ptr-put-u32! op_out (shr (offsetof AmBpOp list_id) 2) lid)
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp total) 2) tot)
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp first) 2) fst) (ptr-put-u32! op_out (shr (offsetof AmBpOp end) 2) end_i)
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp scroll_gen) 2) sgen)
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp jump_seq) 2) jseq)
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp item_h) 2) (bit-and ih 4294967295))
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp content_h) 2) (bit-and ch 4294967295))
+    (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp content_h) 2) 1) (bit-and (shr ch 32) 4294967295))
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp origin) 2) (bit-and orig 4294967295))
+    (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp origin) 2) 1) (bit-and (shr orig 32) 4294967295))
+    (ptr-put-u32! op_out (shr (offsetof AmBpOp restore) 2) (bit-and rest 4294967295))
+    (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp restore) 2) 1) (bit-and (shr rest 32) 4294967295))
     (if (or (> tot 16777216) (< ih 16) (> ih 65536) (> fst end_i) (> end_i tot) (> (- end_i fst) 256)
             (= lid 0) (!= ch (* tot ih)) (!= orig (* fst ih)) (< rest 0) (> rest ch) (>= sgen 4294967040)) (return -1))
     (return 0)))
 
-;; Decode one AMBP v1 op under profile (0=LEGACY,1=WAVE3,2=UI) into AmBpOp (34 u32 words) and advance *pos_io.
-(def am_core_s_ambp_next_op ((buf (ptr u8)) (blen i64) (profile i64)
-                            (pos_io (ptr i64 mut)) (op_out (ptr u32 mut))) -> i64
-  (if (or (< profile 0) (> profile 2) (ptr-null? buf) (ptr-null? pos_io) (ptr-null? op_out) (< blen 0) (> blen 4194304))
+;; Decode one AMBP v1 op under profile (0=LEGACY,1=WAVE3,2=UI) into AmBpOp. Return the next cursor or a negative
+;; error. The caller holds the cursor at its own ABI width, and publishes it only on success.
+(def- ambp-next ((buf (ptr u8)) (blen i64) (profile i64) (p0 i64) (op_out (ptr u32 mut))) -> i64
+  (if (or (< profile 0) (> profile 2) (ptr-null? buf) (ptr-null? op_out) (> blen 4194304) (< p0 0) (>= p0 blen))
     (return -1))
-  (let ((p0 i64 (ptr-load-i64 pos_io 0)))
-    (if (or (< p0 0) (>= p0 blen)) (return -1))
-    (let ((zi i64 0)) (while (< zi 34) (ptr-put-u32! op_out zi 0) (set! zi (+ zi 1))))
+  (progn
+    (let ((zi i64 0)) (while (< zi (shr (sizeof AmBpOp) 2)) (ptr-put-u32! op_out zi 0) (set! zi (+ zi 1))))
     (let ((rem i64 (- (- blen p0) 1)) (op i64 (ptr-load-u8 buf p0)) (poff i64 (+ p0 1)) (need i64 -1) (chk_nid i64 1)
           (pmax i64 32) (smax i64 109))
       (if (= profile 0) (progn (set! pmax 17) (set! smax 105)))
@@ -137,9 +156,10 @@
           (let ((nid i64 (call-leaf am_core_s_rd_le buf poff 4)))
             (ptr-put-u32! op_out 1 nid) (if (and (= op 2) (= nid 0)) (set! chk_nid 0)))))
       (if (= op 3)
-        (let ((rc i64 (call-leaf am_core_s_ambp_present buf poff rem op_out pos_io)))
-          (if (!= rc 0) (progn (ptr-put-i64! pos_io 0 p0) (return rc)))
-          (set! need (ptr-load-i64 pos_io 0)) (set! chk_nid 0)))
+        (progn
+          (set! need (call-leaf ambp-present buf poff rem op_out))
+          (if (< need 0) (return need))
+          (set! chk_nid 0)))
       (if (= op 4)
         (progn (if (< rem 8) (return -1)) (set! need 8) (set! chk_nid 0)
           (let ((pa i64 (call-leaf am_core_s_rd_le buf poff 4)) (pb i64 (call-leaf am_core_s_rd_le buf (+ poff 4) 4)))
@@ -162,9 +182,11 @@
                 (sl i64 (call-leaf am_core_s_rd_le buf (+ poff 6) 2)))
             (if (< (- rem 8) sl) (return -1)) (set! need (+ 8 sl))
             (let ((saddr i64 (+ (ptr-addr buf) (+ poff 8))))
-              (ptr-put-u32! op_out 1 nid) (ptr-put-u32! op_out 5 pid) (ptr-put-u32! op_out 14 sl)
-              (ptr-put-u32! op_out 12 (bit-and saddr 4294967295))
-              (ptr-put-u32! op_out 13 (bit-and (shr saddr 32) 4294967295)))
+              (ptr-put-u32! op_out 1 nid) (ptr-put-u32! op_out 5 pid)
+              (ptr-put-u32! op_out (shr (offsetof AmBpOp str_len) 2) sl)
+              (ptr-put-u32! op_out (shr (offsetof AmBpOp str) 2) (bit-and saddr 4294967295))
+              (if (= (sizeof AmRuntimeWord) 8)
+                (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp str) 2) 1) (bit-and (shr saddr 32) 4294967295))))
             (if (or (< pid 100) (> pid smax)) (return -1))
             (if (= (call-leaf am_core_s_utf8_at buf (+ poff 8) sl) 0) (return -24)))))
       (if (= op 10)
@@ -201,17 +223,29 @@
           (let ((nid i64 (call-leaf am_core_s_rd_le buf poff 4))
                 (tgt i64 (call-leaf am_core_s_rd_le buf (+ poff 4) 8))
                 (jseq i64 (call-leaf am_core_s_rd_le buf (+ poff 12) 4)))
-            (ptr-put-u32! op_out 1 nid) (ptr-put-u32! op_out 20 jseq)
-            (ptr-put-u32! op_out 26 (bit-and tgt 4294967295)) (ptr-put-u32! op_out 27 (bit-and (shr tgt 32) 4294967295))
-            (ptr-put-u32! op_out 28 (bit-and tgt 4294967295)) (ptr-put-u32! op_out 29 (bit-and (shr tgt 32) 4294967295))
+            (ptr-put-u32! op_out 1 nid) (ptr-put-u32! op_out (shr (offsetof AmBpOp jump_seq) 2) jseq)
+            (ptr-put-u32! op_out (shr (offsetof AmBpOp restore) 2) (bit-and tgt 4294967295))
+            (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp restore) 2) 1) (bit-and (shr tgt 32) 4294967295))
+            (ptr-put-u32! op_out (shr (offsetof AmBpOp target) 2) (bit-and tgt 4294967295))
+            (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp target) 2) 1) (bit-and (shr tgt 32) 4294967295))
             (if (< tgt 0) (return -1)))))
       (if (< need 0) (return -1))
       (if (and (!= chk_nid 0) (= (ptr-load-u32 op_out 1) 0)) (return -1))
       (let ((paddr i64 (+ (ptr-addr buf) poff)))
-        (ptr-put-u32! op_out 30 (bit-and paddr 4294967295))
-        (ptr-put-u32! op_out 31 (bit-and (shr paddr 32) 4294967295)))
-      (ptr-put-u32! op_out 32 need) (ptr-put-i64! pos_io 0 (+ poff need))
-      (return 0))))
+        (ptr-put-u32! op_out (shr (offsetof AmBpOp payload) 2) (bit-and paddr 4294967295))
+        (if (= (sizeof AmRuntimeWord) 8)
+          (ptr-put-u32! op_out (+ (shr (offsetof AmBpOp payload) 2) 1) (bit-and (shr paddr 32) 4294967295))))
+      (ptr-put-u32! op_out (shr (offsetof AmBpOp payload_len) 2) need)
+      (return (+ poff need)))))
+
+;; The raw reader used by the core keeps its i64 cursor ABI.
+(def am_core_s_ambp_next_op ((buf (ptr u8)) (blen i64) (profile i64) (pos_io (ptr i64 mut)) (op_out (ptr u32 mut))) -> i64
+  (if (or (< profile 0) (> profile 2) (ptr-null? buf) (ptr-null? pos_io) (ptr-null? op_out) (< blen 0) (> blen 4194304))
+    (return -1))
+  (let ((next i64 (call-leaf ambp-next buf blen profile (ptr-load-i64 pos_io 0) op_out)))
+    (if (< next 0) (return next))
+    (ptr-put-i64! pos_io 0 next)
+    (return 0)))
 
 ;; The C API of am_primitives.h. A C bool, enum or size_t argument crosses as usize, which is one register on every
 ;; target and i32 on Wasm32. Only the low 32 bits of an enum and the low byte of a bool are defined, so each entry masks
@@ -365,6 +399,18 @@
         (put-u64! env (offsetof TurnEnv safe_left) c)
         (put-u32! env (offsetof TurnEnv keyboard_bot) d)))
     (return 0)))
+
+;; The C cursor is size_t, unlike the raw i64 cursor. The packet cap fits in its low word on either ABI.
+(def am_ambp_next_op_profile ((profile u32) (buf (ptr u8)) (len usize) (pos (ptr u32 mut)) (op (ptr u32 mut))) -> i32
+  (if (or (ptr-null? pos) (u> len 4194304)) (return -1))
+  (if (and (= (sizeof AmRuntimeWord) 8) (!= (ptr-load-u32 pos 1) 0)) (return -1))
+  (let ((next i64 (call-leaf ambp-next buf len profile (ptr-load-u32 pos 0) op)))
+    (if (< next 0) (return (sar (shl next 32) 32)))
+    (ptr-put-u32! pos 0 next)
+    (if (= (sizeof AmRuntimeWord) 8) (ptr-put-u32! pos 1 0))
+    (return 0)))
+(def am_ambp_next_op ((buf (ptr u8)) (len usize) (pos (ptr u32 mut)) (op (ptr u32 mut))) -> i32
+  (return (call-leaf am_ambp_next_op_profile 0 buf len pos op)))
 
 ;; Wire codec ops: 0=amev_hdr, 1=amev_rec, 2=amef_parse_hdr, 3=ammr_hdr. This leaf stays last on
 ;; purpose. The Mach-O emitter merges neighbouring functions into one dead-strip atom whenever a

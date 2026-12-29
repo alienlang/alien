@@ -4,6 +4,7 @@
 ;;; and avatar_0..11.jpg into GeneratedResources/Assets.xcassets/.
 ;;; Pure Alien replacement for the deprecated build_ios_bundle.sh wrapper.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
 (import ios_cli_common :as ic)
@@ -30,10 +31,10 @@
     (if (or (sh/symlink-p leaf-dir) (sh/symlink-p out) (sh/dir-p out))
       (progn (print-err (cat "[FAIL] unsafe output path: " out)) 1)
       (let ((base (list alien-bin "--alien-s" "--hidden"))
-            (tail (list "--target" target "--minos" "17.0" "-O2" "--verify-ir"
+            (tail (list "--target" target "--minos" "17.0" (layout-build/opt-flag src-rel) "--verify-ir"
                         "--file" (sh/path-join root src-rel) "--out-obj" out)))
         (ic/run-cmd (cat "emit " label)
-          (append (if fp-simd (append base (list "--allow-fp-simd")) base) tail))))))
+          (layout-build/args root (append (if fp-simd (append base (list "--allow-fp-simd")) base) tail)))))))
 
 ;; Emit the app-specific vtable for the native host's UI_V1 surface profile.
 (def- emit-ios-aot ((root str) (src str) (out str) (target str)) -> i64 (!io !exec)

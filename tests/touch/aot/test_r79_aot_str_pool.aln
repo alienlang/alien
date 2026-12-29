@@ -8,6 +8,7 @@
 ;;; exactly boots on both (tests/touch/c11/test_r79_aot_str_pool_c.aln). Run from the repository root:
 ;;; build/alien-run --no-cache tests/touch/aot/test_r79_aot_str_pool.aln SCRATCH_DIR
 
+(import touch.layout_build :as layout-build)
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import touch.bc_emit :as bc)
@@ -15,8 +16,7 @@
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c"
+  (list "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
 
 ;; case arms mapping n = i to the distinct literal "lit-<i>" for i in [i, n).
@@ -143,8 +143,8 @@
                (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
                      "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o)))
          (fc (+ ft (run "am_codec_leaf_s compile"
-               (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
-                     "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))))
+               (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
+                     "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)))))
          (srcs (append (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o codec-o runtime-o vm-o
                              (cat dir "/pool601.c")
                              (cat dir "/bytes10.c") (cat dir "/big10.c"))

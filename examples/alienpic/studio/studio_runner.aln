@@ -7,6 +7,7 @@
 ;;; studio_db_v10_ops_s.aln (--alien-s --hidden) and studio_db_v10_worker.aln (--lib), and studio_db_opfs_parity.aln (Web
 ;;; OPFS). No C is written here: every C file that it compiles is a production source, or a kernel that audio_rt emits.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import devtools.mlm_wasm_build :as mwb)
 (import str :as s)
@@ -46,8 +47,7 @@
 
 ;; Return explicit C11 AlienTouch core source files.
 (def- touch-core-srcs () -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
 ;; Compile the iOS adapter, core runtime and VM leaves once per scratch directory.
@@ -98,8 +98,8 @@
               "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vo)))
     (if (sh/file-p codec) nil
       (run "Compile codec Typed Alien-S leaf"
-        (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
-              "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)))
+        (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
+              "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec))))
     (if (sh/file-p runtime) nil
       (run "Compile runtime Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"

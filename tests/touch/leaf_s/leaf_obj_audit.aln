@@ -6,6 +6,7 @@
 ;;; Jobs that link extern-leaf callers opt in to native signature companions with --emit-leaf-sigs.
 
 (module leaf_obj_audit
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import str :as s)
   (export find-tool not= need-absent outputs-written target-specs run-targets c-protos protos header-drift check-a64-regs
@@ -280,8 +281,9 @@
            (sigs (if (and (not= fmt 2) (includes sig-flag flags)) (at lf 1) nil))
            (opts (if (= fmt 2) (without-flag sig-flag flags) (cons "--verify-ir" flags)))
            (_ (need-absent (list obj hdr)))
-           (r (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt)
-                                   opts (at sp 1) (list "--emit-header" hdr "--file" src "--out-obj" obj))
+           (r (sh/exec-cmd (layout-build/args (sh/dirname (sh/dirname alien))
+                             (append (list alien "--alien-s" "--hidden" "--target" tgt)
+                                     opts (at sp 1) (list "--emit-header" hdr "--file" src "--out-obj" obj)))
                            "")))
       (if (or (not= (at r 0) 0) (not (outputs-written (list obj hdr))))
         (progn (print-err (cat "[FAIL] alien-s compile (status or missing output) " tgt ":\n" (at r 2))) -1)

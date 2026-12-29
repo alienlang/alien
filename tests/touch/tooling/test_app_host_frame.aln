@@ -5,6 +5,7 @@
 ;;; host the generator emits and holds those bytes to the Alien host's packet, so no
 ;;; swiftc has to be present for the two hosts to stay on one frame.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 
 ;; Resolve a checked executable path or tool name, accepting only a successful Clang version probe.
@@ -67,8 +68,8 @@
   (if (null xs)
     (cons (reverse acc) bad)
     (let* ((x (car xs)) (out (cat dir "/" (at x 0) ".o"))
-           (rc (ok! (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at x 2) "--verify-ir"
-                          "--file" (at x 1) "--out-obj" out)
+           (rc (ok! (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (at x 2) "--verify-ir"
+                          "--file" (at x 1) "--out-obj" out))
                     (at x 0))))
       (build-leaves dir (cdr xs) tgt (cons out acc) (+ bad rc)))))
 
@@ -244,7 +245,6 @@
              (c (if (and (= e 0) (= h 0) (= (cdr ls) 0))
                   (ok! (append (list cc "-std=c11" "-O2" "-Iext/touch/core" "-Wall" "-Wextra" "-Werror"
                                      host abi app
-                                     "ext/touch/core/am_codec.c"
                                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
                                      "ext/touch/core/am_vm.c")
                                (car ls) (list "-o" bin))

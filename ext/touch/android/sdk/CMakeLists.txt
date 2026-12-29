@@ -24,6 +24,7 @@ endif()
 set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 set(ALIEN_REPO_ROOT "${AM_ROOT}/../..")
 set(ALIEN_COMPILER "${ALIEN_REPO_ROOT}/build/alien" CACHE FILEPATH "Path to Alien compiler binary")
+set(ALIEN_RUNNER "${ALIEN_REPO_ROOT}/build/alien-run" CACHE FILEPATH "Path to Alien script runner binary")
 
 if(ANDROID)
     if(AM_ANDROID_ABI STREQUAL "arm64-v8a")
@@ -60,7 +61,7 @@ function(am_object key stem dir)
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
         set(deps "${src}" "${ALIEN_COMPILER}")
         set(opt -O2)
-        if(stem STREQUAL "am_ambp_stream")
+        if(stem MATCHES "^am_(ambp_stream|codec_leaf_s)$") # -O2 is slower for the codec, see opt-flag in layout_build.aln.
             set(opt -Os)
         endif()
         set(flags --alien-s --hidden ${opt} --verify-ir ${ARGN})
@@ -70,8 +71,18 @@ function(am_object key stem dir)
                 list(APPEND deps "${dir}/am_touch_jni_${part}.aln")
             endforeach()
         endif()
+        set(compile "${ALIEN_COMPILER}")
+        # These use the engine's records, and Typed Alien-S has no imports: compile_layout.aln joins the two files.
+        if(stem MATCHES "^am_codec_leaf_s$")
+            if(NOT EXISTS "${ALIEN_RUNNER}")
+                message(FATAL_ERROR "ALIEN_RUNNER not found at '${ALIEN_RUNNER}'; build Alien or pass -DALIEN_TOUCH_${key}_OBJ=<path>.")
+            endif()
+            set(join "${dir}/compile_layout.aln" "${dir}/am_layouts.als")
+            set(compile "${ALIEN_RUNNER}" --lib-dir "${ALIEN_REPO_ROOT}/lib" ${join} "${ALIEN_COMPILER}")
+            list(APPEND deps ${join} "${ALIEN_REPO_ROOT}/lib/touch/layout_build.aln" "${ALIEN_RUNNER}")
+        endif()
         add_custom_command(OUTPUT "${obj}"
-            COMMAND "${ALIEN_COMPILER}" ${flags} --target "${AM_TARGET}" ${AM_TARGET_FLAGS} --file "${src}" --out-obj "${obj}"
+            COMMAND ${compile} ${flags} --target "${AM_TARGET}" ${AM_TARGET_FLAGS} --file "${src}" --out-obj "${obj}"
             DEPENDS ${deps} VERBATIM)
     endif()
     target_sources(alien_touch_jni PRIVATE "${obj}")
@@ -81,7 +92,6 @@ set(core "${AM_ROOT}/core")
 set(touch "${ALIEN_REPO_ROOT}/lib/touch")
 add_library(alien_touch_jni SHARED
     "${AM_ROOT}/android/am_jni_bridge.c"
-    "${core}/am_codec.c"
     "${core}/am_runtime.c"
     "${core}/am_vm.c")
 

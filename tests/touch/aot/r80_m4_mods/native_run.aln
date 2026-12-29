@@ -2,6 +2,7 @@
 ;;; runtime and the differential program native_cases.aln, then runs it under qemu-aarch64.
 
 (module r80_m4_mods.native_run
+  (import touch.layout_build :as layout-build)
   (import touch.aot_arm64 :as aa)
   (import touch.aot_c11 :as c11)
   (import sh :as sh)
@@ -18,7 +19,8 @@
   ;; Compile a Typed Alien-S source for AArch64 Linux.
   (def- m5-leaf ((limit str) (src str) (obj str)) -> bool (!io !exec)
     (m5-run (cat "leaf " src)
-      (list limit "90" "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "--allow-syscall" "-O2" "--file" src "--out-obj" obj)))
+      (append (list limit "90")
+        (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "--allow-syscall" (layout-build/opt-flag src) "--file" src "--out-obj" obj)))))
 
   ;; Generate both lowerings in scratch and link against the real freestanding runtime. The program enters main without a libc.
   (def- m5-native ((dir str) (cc str) (ld str) (qemu str) (limit str)) -> i64 (!io !fs !exec)

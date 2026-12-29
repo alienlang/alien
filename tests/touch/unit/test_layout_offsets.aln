@@ -1,0 +1,111 @@
+#!/usr/bin/env alien-run
+;;; Compare the engine's records in am_layouts.als with Clang's target-specific debug layout.
+;;; Alien-S emits a header with static assertions for its own offsets and record
+;;; sizes. Clang checks those assertions and reports field sizes for both headers.
+;;; Usage: build/alien-run --lib-dir lib tests/touch/unit/test_layout_offsets.aln [CLANG]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Independent inventory: deleting a whole layout must not shrink the test.
+(def- records () -> (list str)
+  (list "amarena" "amexecctx" "amaotvtable" "amevrec" "amasyncreceipt" "amtextrevreceipt"
+        "amscrollackreceipt" "amslabconfig" "ammentry" "ammreq" "amasyncslot" "amviewport" "amstagedscroll"
+        "amstagedsv" "amstagededit" "amtnode" "amefwriter" "ampw" "ambcheader" "amcodeslot" "amturn"
+        "amappstats" "amapp" "ambpop"))
+
+;; Take the text between a key and the next delimiter, or empty when absent.
+(def- part ((line str) (key str) (end str)) -> str
+  (let ((i (string-find line key 0)))
+    (if (< i 0) ""
+      (let* ((start (+ i (len key))) (stop (string-find line end start)))
+        (sub line start (if (< stop 0) (len line) stop))))))
+
+;; Numeric LLVM metadata operands may end with a comma or the end of the tuple.
+(def- number ((line str) (key str) (missing i64)) -> i64
+  (let* ((word (part line key ",")) (stop (string-find word ")" 0))
+         (n (s/parse-int-strict (if (< stop 0) word (sub word 0 stop)))))
+    (if (null n) missing n)))
+
+;; Read a struct tag or typedef that names one of the records, indexed by metadata ID.
+(def- scopes ((lines (list str)) (wanted (list str)) (m (map str str))) -> (map str str)
+  (if (null lines) m
+    (let* ((line (car lines)) (name (string-downcase (part line "name: \"" "\"")))
+           (id (cond ((s/contains line "!DICompositeType(tag: DW_TAG_structure_type,") (part line "" " = "))
+                     ((s/contains line "!DIDerivedType(tag: DW_TAG_typedef,") (part line "baseType: " ")"))
+                     (t ""))))
+      (scopes (cdr lines) wanted (if (and (not (equal id "")) (member name wanted)) (put m id name) m)))))
+
+;; Produce a flat, exact inventory of record sizes and direct field sizes/offsets, in bits.
+(def- layout ((lines (list str)) (ids (map str str)) (m (map str i64))) -> (map str i64)
+  (if (null lines) m
+    (let* ((line (car lines)) (id (part line "" " = "))
+           (scope (get-or ids (part line "scope: " ",") ""))
+           (field (part line "name: \"" "\"")))
+      (cond
+        ((and (s/contains line "!DICompositeType(tag: DW_TAG_structure_type,") (has ids id))
+         (layout (cdr lines) ids (put m (cat (get ids id) ".size") (number line "size: " -1))))
+        ((and (s/contains line "!DIDerivedType(tag: DW_TAG_member,") (not (equal scope "")))
+         (let ((path (cat scope "." (if (equal field "abi_pad") "_pad" field))))
+           (layout (cdr lines) ids (put (put m (cat path ".size") (number line "size: " -1))
+                                         (cat path ".offset") (number line "offset: " 0)))))
+        (t (layout (cdr lines) ids m))))))
+
+;; Check keys in this direction, including valid positive sizes, rather than assuming both sets agree.
+(def- compare ((kind str) (keys (list str)) (a (map str i64)) (b (map str i64)) (bad i64)) -> i64 !io
+  (if (null keys) bad
+    (let* ((key (car keys)) (x (get-or a key -1)) (y (get-or b key -1)))
+      (if (and (>= x 0) (= x y) (or (> x 0) (s/ends-with key ".offset")))
+        (compare kind (cdr keys) a b bad)
+        (progn (print (cat "[FAIL] " key ": " kind " reports " (str x) " bits, other layout reports " (str y)))
+               (compare kind (cdr keys) a b (+ bad 1)))))))
+
+;; Capture Clang's record/member metadata, including otherwise unused types in the headers.
+(def- clang-dump ((clang str) (target str) (header str) (flags (list str))) -> str (!exec !io)
+  (let ((r (sh/exec-cmd (append (list clang (cat "--target=" target) "-ffreestanding" "-x" "c" "-g"
+                                     "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-S" "-emit-llvm"
+                                     "-o" "-") flags (list header)) "")))
+    (if (= (at r 0) 0) (at r 1) (progn (print-err (at r 2)) ""))))
+
+;; Parse a dump with the same inventory for the original and emitted headers.
+(def- read-dump ((text str)) -> (map str i64)
+  (let ((lines (s/split-lines text))) (layout lines (scopes lines (records) (map)) (map))))
+
+;; Fail even when both dumps are empty or omit the same record.
+(def- complete? ((xs (list str)) (m (map str i64))) -> bool
+  (or (null xs) (and (> (get-or m (cat (car xs) ".size") -1) 0) (complete? (cdr xs) m))))
+
+;; Compile the ABI header, then compare it with the real C header on one target.
+(def- check-target ((dir str) (clang str) (ct str) (atgt str) (flags (list str))) -> i64 (!exec !io)
+  (let* ((header (cat dir "/layouts.h"))
+         (r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" atgt "--file" (cat dir "/layouts.als")
+                              "--emit-struct-defs" "--emit-header" header "--out-obj" (cat dir "/layouts.o")) "")))
+    (if (not (= (at r 0) 0)) (progn (print-err (cat "[FAIL] " atgt ": " (at r 2))) 1)
+      (let* ((c (read-dump (clang-dump clang ct "ext/touch/core/am_runtime.h" flags)))
+             (alien (read-dump (clang-dump clang ct header nil))))
+        (if (not (and (complete? (records) c) (complete? (records) alien)))
+          (progn (print (cat "[FAIL] " ct ": a dump is empty or missing an engine record")) 1)
+          (let ((bad (+ (compare "C" (map-keys c) c alien 0) (compare "Alien-S" (map-keys alien) alien c 0))))
+            (progn (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") ct ": " (str (map-len c)) " layout checks")) bad)))))))
+
+;; Emit the shared declarations verbatim, and AmBpOp from the core leaf, which fills one in and is built without them.
+;; Their abi_pad fields are the C ones named _pad.
+(def- check-all ((dir str) (clang str)) -> i64 (!exec !io !fs !fs-ro)
+  (let ((src (read-file "ext/touch/core/am_layouts.als"))
+        (op (part (read-file "lib/touch/am_core_leaf_s.aln") "(struct-layout AmBpOp " "\n\n")))
+    (progn
+      (write-file (cat dir "/layouts.als") (cat src "\n(struct-layout AmBpOp " op
+                                                "\n(def engine_layout_probe () -> i64 (return (sizeof AmApp)))\n"))
+      (if (= 0 (+ (check-target dir clang "x86_64-linux-gnu" "x86-64-linux" nil)
+                  (check-target dir clang "aarch64-linux-gnu" "aarch64-linux" (list "-DAM_NO_HOST_ALLOC"))
+                  (check-target dir clang "aarch64-linux-android28" "aarch64-linux-android" (list "-DAM_NO_HOST_ALLOC"))
+                  (check-target dir clang "x86_64-linux-android28" "x86-64-linux-android" (list "-DAM_NO_HOST_ALLOC"))
+                  (check-target dir clang "arm64-apple-ios17.0" "aarch64-apple-ios" (list "-DAM_NO_HOST_ALLOC"))
+                  (check-target dir clang "arm64-apple-ios17.0-simulator" "aarch64-apple-ios-sim" (list "-DAM_NO_HOST_ALLOC"))
+                  (check-target dir clang "wasm32" "wasm32-none" (list "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES")))) 0 1))))
+
+;; No Android 32-bit target reaches this code: the SDK requires a 64-bit ABI.
+(def xa-cli-main () -> i64 (!exec !io !fs !fs-ro !try)
+  (let* ((args (cdr (sys-argv))) (clang (if (null args) (or (sh/which "clang") "") (car args))))
+    (if (equal clang "") (progn (print "[SKIP] engine struct layouts: clang not found") 0)
+      (sh/with-temp-dir "touch-layouts" (lambda ((dir str)) -> i64 (check-all dir clang))))))

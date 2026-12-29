@@ -7,8 +7,8 @@
   (def- core-faults () -> (list (tuple str str str str))
     (list (vec "lib/touch/am_core_reload_leaf_s.aln" "(if (< (len h) 8) (return -1))\n  (let ((p i64 (- (- v base) tag))"
                "(if (or (< v 0) (< (len h) 8)) (return -1))\n  (let ((p i64 (- (- v base) tag))" "migrate")
-          (vec "ext/touch/core/am_codec_leaf_s.als" "(let ((n i64 (len d)) (p i64 2))"
-               "(if (< (ptr-addr types) 0) (return -22))\n  (let ((n i64 (len d)) (p i64 2))" "app")
+          (vec "ext/touch/core/am_codec_leaf_s.als" "  (let ((p i64 2) (i i64 0))\n    (while (< i tc)"
+               "  (if (< types 0) (return -22))\n  (let ((p i64 2) (i i64 0))\n    (while (< i tc)" "app")
           (vec "ext/touch/core/am_reload_leaf_s.als" "(if (or (slice-null? dst) (slice-null? ev) (<= (len ev) 0)"
                "(if (or (< (ptr-addr off) 0) (slice-null? dst) (slice-null? ev) (<= (len ev) 0)" "reload")
           (vec "ext/touch/core/am_layout_leaf_s.als" "(if (or (ptr-null? vl) (<= y 0)) (return 0))"

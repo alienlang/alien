@@ -14,6 +14,7 @@
 ;;;
 ;;; Produces <out_dir>/touch_bench_results.json and touch_bench_summary.md.
 
+(import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
 (import engine_stats :as st)
@@ -216,8 +217,8 @@
   (if (null rows) t
     (let* ((row (car rows)) (stem (car row)) (src (if (equal stem "am_ambp_stream") "ext/touch/core/am_ambp_stream.als"
                  (cat (cadr row) "/" stem "_leaf_s" (if (member stem '("am_layout" "am_reload" "am_codec" "am_reconcile" "am_vm" "am_runtime")) ".als" ".aln")))))
-      (and (sc-anim-build src (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
-                                   "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o")))
+      (and (sc-anim-build src (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" tgt (nth 2 row) "--verify-ir"
+                                   "--file" src "--out-obj" (cat dir "/" stem "_leaf_s.o"))))
            (build-ios-leaves alien tgt dir (cdr rows))))))
 
 ;; Return the iOS leaf object only after all the adapter's dependencies build.
@@ -233,8 +234,7 @@
 
 ;; Helper `core-c-srcs`.
 (def- core-c-srcs ((leaf-o str)) -> (list str)
-  (list "ext/touch/core/am_codec.c"
-        "ext/touch/core/am_runtime.c"
+  (list "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"
         "ext/touch/ios/am_ios_reconciler.c"
         leaf-o
