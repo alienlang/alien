@@ -1,11 +1,11 @@
 ;;; tests/audio_rt/clap_host_driver_mods/cases_a.aln -- Ports, shapes, replay, and wide-shape cases for the CLAP driver.
 
 (module clap_host_driver_mods.cases_a
-  (export ports refused-shapes replay wide-output widest-shape silent-kernel descriptors split-events)
+  (export ports refused-shapes replay wide-output widest-shape silent-kernel descriptors full-descriptor split-events)
   (import clap_host_driver_mods.ffi)
   (import clap_host_driver_mods.kernel :only (k-pos k-sets k-pushes k-chunks k-init-error k-slabs k-overlaps put32 get32 chk close?))
-  (import clap_host_driver_mods.describe :only (clear! shape! create make))
-  (import clap_host_driver_mods.host_calls :only (destroy activate extension count port-info param-count param-info param-value value? set? push-at? events list-of gets got? param-ev in-buf out-at audio process run-io run?))
+  (import clap_host_driver_mods.describe :only (clear! shape! create make param-desc))
+  (import clap_host_driver_mods.host_calls :only (destroy activate reset extension count port-info param-count param-info param-value value? set? push-at? events list-of gets got? param-ev in-buf out-at audio process run-io run?))
 
   ;; ---- Cases ----
   ;; True when port info names this port, channel count and type. An empty type means a null pointer.
@@ -54,12 +54,13 @@
     (chk (and (not (activate p 48000.0)) (fx= (run-io h p 64 0 1) 0)) "activate a kernel that fails to start")
     (put32 h (k-init-error) 0))
   ;; Voice gates i.. were each set to zero, starting at trace entry `from`.
-  (def- gates-zeroed ((h int) (from i64) (i i64)) -> i64 !ffi
-    (if (fx= i 8)
+  (def- gates-zeroed ((h int) (from i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n)
       0
-      (let ((s (+ h (fx+ 1024 (fx* 16 (fx+ from i))))))
-        (chk (and (fx= (get32 s 0) (fx+ 1002 (fx* i 10))) (f64= (ffi-read-f64 s 8) 0.0)) "gates zeroed")
-        (gates-zeroed h from (fx+ i 1)))))
+      (let ((index (fx+ from i)))
+        (chk (and (fx< index (get32 h (k-sets))) (set? h index (fx+ 1002 (fx* i 10)) 0.0))
+             (cat "gate zeroed for voice " (str i)))
+        (gates-zeroed h from (fx+ i 1) n))))
   ;; Activation replays every shadow parameter, then zeroes the voice gates. One value moves off its default
   ;; first, so a dropped or partial replay shows up in the trace.
   (def replay ((h int) (p int)) -> i64 !ffi
@@ -69,7 +70,7 @@
     (chk (activate p 48000.0) "activate")
     (chk (fx= (get32 h (k-sets)) 11) "replay count")
     (chk (and (set? h 0 100 0.25) (set? h 1 200 1.5) (set? h 2 300 3.0)) "replay values")
-    (gates-zeroed h 3 0)
+    (gates-zeroed h 3 0 8)
     (destroy p))
   ;; All 32 outputs, rendered over two chunks.
   (def wide-output ((h int)) -> i64 !ffi
@@ -109,7 +110,7 @@
       (chk (fx= (process p pr) 1) "process without outputs")
       (chk (= (ffi-read-u64 ab-out 24) 5) "unused constant mask")
       (destroy p)))
-  ;; Descriptors the adapter refuses, one bad field at a time, then the widest one it takes. `d` and `nm` are
+  ;; Descriptors the adapter refuses, one bad field at a time. `d` and `nm` are
   ;; private copies of the plugin description and its note map.
   (def descriptors ((h int)) -> i64 !ffi
     (let ((d (c-calloc 1 56)) (nm (c-calloc 1 28)))
@@ -121,9 +122,38 @@
       (put32 d 6 3) (ffi-write-ptr d 32 0)
       (chk (= (create h d) 0) "create without the parameters")
       (ffi-write-ptr d 32 (+ h 800)) (ffi-write-ptr d 40 nm) (put32 nm 0 65)
-      (chk (= (create h d) 0) "create 65 voices")
-      (put32 nm 0 64)
-      (let ((p (create h d))) (chk (not (= p 0)) "create 64 voices") (destroy p))))
+      (chk (= (create h d) 0) "create 65 voices")))
+
+  ;; Fill all 64 slots with distinct IDs and a nonzero default.
+  (def- fill-params ((ps int) (i i64)) -> i64 !ffi
+    (if (fx= i 64)
+      0
+      (progn (param-desc (+ ps (fx* i 40)) (fx+ 100 i) "param" 0.0 1.0 0.5)
+             (fill-params ps (fx+ i 1)))))
+
+  ;; Exercise both limits through the host. A missing ID returns the lookup sentinel 64.
+  (def full-descriptor ((h int)) -> i64 !ffi
+    (let ((d (c-calloc 1 56)) (nm (c-calloc 1 28)) (ps (c-calloc 64 40)) (out (c-calloc 1 8)))
+      (ffi-memcpy d (+ h 952) 56) (ffi-memcpy nm (+ h 920) 28)
+      (fill-params ps 0)
+      (put32 d 6 64) (ffi-write-ptr d 32 ps) (ffi-write-ptr d 40 nm) (put32 nm 0 64)
+      (shape! h 1 2 64)
+      (let ((p (create h d)))
+        (chk (not (= p 0)) "create 64 parameters and voices")
+        (let ((pm (extension p "clap.params")))
+          (chk (and (fx= (param-count pm p) 64) (value? pm p 163 0.5)) "read parameter slot 63")
+          (ffi-write-f64 out 0 0.75)
+          (chk (and (not (param-value pm p 164 out)) (f64= (ffi-read-f64 out 0) 0.75))
+               "reject unknown ID with 64 parameters"))
+        (clear! h)
+        (chk (activate p 48000.0) "activate 64 voices")
+        (gates-zeroed h 64 0 64)
+        (chk (fx= (get32 h (k-sets)) 128) "64 parameters and gates on activation")
+        (clear! h)
+        (reset p)
+        (gates-zeroed h 0 0 64)
+        (chk (fx= (get32 h (k-sets)) 128) "64 parameters and gates on reset")
+        (destroy p))))
   ;; Load a ramp of n samples from `base` into one channel.
   (def- ramp ((p int) (base i64) (i i64) (n i64)) -> i64 !ffi
     (if (fx= i n) 0 (progn (ffi-write-f32 p (fx* i 4) (f64 (fx+ base i))) (ramp p base (fx+ i 1) n))))

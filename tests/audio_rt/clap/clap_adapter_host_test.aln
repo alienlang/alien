@@ -1,13 +1,15 @@
 ;;; tests/audio_rt/clap/clap_adapter_host_test.aln -- the CLAP adapter end to end, driven by the recording
 ;;; Pure Alien host in `tests/audio_rt/bridges/clap_adapter_host_driver.aln`. The leaf suite proves the
-;;; decisions, but it can't see the C lines that call them, so this suite links `adsp_clap_adapter.c` itself
-;;; to a kernel that records its callbacks and then plants one fault at a time in a private copy.
+;;; decisions; this suite links the C adapter and the policy to the recording kernel, then
+;;; tests one fault at a time in private objects.
 ;;; Prints [SKIP] without a host C compiler, and 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 (import bridges.clap_host_layout :only (check-clap-layout))
+(import clap.clap_adapter_build :only (adapter-command adapter-source))
+(import clap.clap_adapter_faults :only (faults abi-faults plant-fault))
 (import bridges.leaf_suite_helpers :only (host-target alien-s-cmd driver-cmd c-cmd in-dir plant-once map-l count-p bad))
 
 ;; The number in 1..n that `v` spells, or 0 for any other text.
@@ -40,26 +42,37 @@
                       (progn (print-err (cat "[FAIL] clap_adapter_host_test (" (at r 0) "):\n" (at r 2) (at r 3))) t)))
                   (run-jobs jobs))))
 
-;; Compile one leaf module under the verifier, generating the header the adapter includes.
-(def- leaf-job ((root str) (dir str) (tgt str) (src str) (name str) (fp bool)) -> Job
-  (cons (cat "compile " name)
-        (alien-s-cmd root (append (list "--hidden") (if fp (list "--allow-fp-simd") nil) (list "-O2" "--verify-ir"))
-                     tgt (sh/path-join root src) (sh/path-join dir (cat name ".o"))
-                     (list "--emit-header" (sh/path-join dir (cat name ".h"))))))
+;; The policy imports these existing leaves with link-time signature binding.
+(def- leaf-sources () -> (list (vec str))
+  (list (vec "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s")
+        (vec "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s")
+        (vec "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s")
+        (vec "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s")))
 
-;; Compile the recording host, the context slot its callbacks share, and the four leaves. Every binary below links these.
-(def- object-jobs ((root str) (dir str) (tgt str)) -> (list Job)
+;; Compile the policy dependencies and generate the corresponding C headers.
+(def- leaf-jobs ((root str) (dir str) (tgt str)) -> (list Job)
+  (map-l (lambda ((leaf (vec str))) -> Job
+    (let ((name (at leaf 1)))
+      (cons (cat "compile " name)
+        (alien-s-cmd root (append (list "-O2" "--verify-ir" "--allow-fp-simd" "--emit-leaf-sigs")
+                                  (if (equal tgt "x86-64-windows") nil (list "--hidden")))
+                     tgt (sh/path-join root (at leaf 0)) (sh/path-join dir (cat name ".o"))
+                     (list "--emit-header" (sh/path-join dir (cat name ".h")))))))
+    (leaf-sources)))
+
+;; Compile the production scheduler or a private mutant with the same import policy.
+(def- policy-job ((root str) (tgt str) (src str) (obj str) (header (? str))) -> Job
+  (cons (cat "verify " tgt " " (sh/basename src)) (adapter-command root tgt src obj header)))
+
+;; Compile the recording host and the context slot its callbacks share.
+(def- host-jobs ((root str) (dir str) (tgt str)) -> (list Job)
   (let ((src (sh/path-join root "tests/audio_rt/bridges")))
     (list (cons "compile host"
                 (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi")
                             tgt (sh/path-join src "clap_adapter_host_driver.aln") (sh/path-join dir "host.o")))
           (cons "compile context slot"
                 (alien-s-cmd root (list "--hidden" "-O2" "--allow-static-mut" "--verify-ir") tgt
-                             (sh/path-join src "audio_bridge_atomic_s.aln") (sh/path-join dir "slot.o") nil))
-          (leaf-job root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
-          (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s" t)
-          (leaf-job root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" t)
-          (leaf-job root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil))))
+                             (sh/path-join src "audio_bridge_atomic_s.aln") (sh/path-join dir "slot.o") nil)))))
 
 ;; The adapter's own directory stays on the include path for the private fault copies.
 (def- adapter-job ((cc str) (root str) (dir str) (adapter str) (obj str)) -> Job
@@ -68,104 +81,134 @@
                         "-I" dir "-c" adapter "-o" obj))))
 
 ;; Link the same object whose layout was checked, or a compiled private fault copy.
-(def- link-job ((cc str) (root str) (dir str) (obj str) (bin str)) -> Job
+(def- link-job ((cc str) (root str) (dir str) (obj str) (policy str) (bin str)) -> Job
   (cons (cat "link host " bin)
-        (append (list cc "-I" dir obj (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
+        (append (list cc "-I" dir obj policy (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
                 (in-dir dir (list "host.o" "slot.o" "adsp_native_leaf_s.o" "adsp_native_core_leaf_s.o"
                                   "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o"))
                 (list "-lm" "-pthread" "-o" bin))))
 
 ;; Judge one host run, where a fault counts only when the host names a failed check, never on a crash.
-(def- run-good ((r Outcome)) -> bool !io
+(def- run-good ((r Outcome) (witness str)) -> bool !io
   (let* ((name (at r 0)) (out (s/trim (at r 2)))
          (good (if (equal name "")
                  (and (fx= (at r 1) 0) (equal out "clap adapter host cases passed"))
-                 (and (fx= (at r 1) 1) (s/starts-with out "MISMATCH ")))))
+                 (and (fx= (at r 1) 1)
+                      (if (equal witness "") (s/starts-with out "MISMATCH ")
+                        (equal out (cat "MISMATCH " witness)))))))
+    (if (and good (not (equal witness "")))
+      (print (cat "[OK] CLAP " name ": " out)))
     (if good
       t
       (progn (print-err (cat "[FAIL] clap_adapter_host_test (" (if (equal name "") "live adapter" name)
                              ") exit " (str (at r 1)) ":\n" (at r 2) (at r 3))) nil))))
 
-;; One fault per C line the host covers, from the shadow replay to the offset a short stream read advances by.
-(def- mutants () -> (list (list str))
-  (list (list "shadow-replay" "adsp_apply_shadow(ad, ctx->slab, ~0ull); adsp_zero_voice_gates"
-              "adsp_apply_shadow(ad, ctx->slab, 0ull); adsp_zero_voice_gates")
-        (list "mono-stereo" "{ NULL, CLAP_PORT_MONO, CLAP_PORT_STEREO }"
-              "{ NULL, CLAP_PORT_STEREO, CLAP_PORT_MONO }")
-        (list "activation-guard" "!adsp_s_clap_activate_ok(ctx->channels_in, ctx->channels_out, ctx->max_frames) ||" "")
-        (list "scratch-split" "ctx->channels_out ? ctx->out_ptrs : NULL, chunk"
-              "ctx->channels_out ? (ctx->channels_in ? ctx->in_ptrs : ctx->out_ptrs) : NULL, chunk")
-        (list "failed-init" "ad->vt.init(ctx->slab, sr) != ADSP_OK || " "")
-        (list "missing-header" "hdr ? (int64_t)hdr->time : -1" "hdr ? (int64_t)hdr->time : 4294967295")
-        (list "batch-entry" "{ group, mode == ADSP_PUSH_VOLUME" "{ st[2] | st[3], mode == ADSP_PUSH_VOLUME")
-        (list "volume" "matched, f[2], when" "matched, 0, when")
-        (list "set-dirty" "adsp_dirty_or(ad, 1ull << slot);
-  return 1;" "return 1;")
-        (list "flush-dirty" "if (slot >= 0) dirty_add |= 1ull << slot;" "(void)slot;")
-        (list "flush-kind" "hdr->type != CLAP_EVENT_PARAM_VALUE || adsp_decode_ev(hdr, f) != 1"
-              "adsp_decode_ev(hdr, f) < 1")
-        (list "store-raw" "*bits = adsp_s_clap_param_store_slot(ADSP_PARAMS(ad), ADSP_OBJ(ad->pt), slot, *bits);"
-              "atomic_store(&ad->pt.bits[slot], (uint64_t)*bits);")
-        (list "load-dirty" "if (dirty != 0ull) adsp_dirty_or(ad, dirty);"
-              "if (dirty != 0ull) adsp_dirty_or(ad, 0ull);")
-        (list "refused-dirty" "adsp_dirty_or(ad, dirty_mask);" "adsp_dirty_or(ad, 0ull);")
-        (list "refused-dirty-slot" "adsp_dirty_or(ad, dirty_mask);" "adsp_dirty_or(ad, dirty_mask & (dirty_mask - 1u));")
-        (list "refused-dirty-remainder" "adsp_dirty_or(ad, dirty_mask);"
-              "adsp_dirty_or(ad, 1ull << slot);")
-        (list "refused-single" "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n);"
-              "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n); if (mode == ADSP_PUSH_OFF && n == 1) rc = ADSP_OK;")
-        (list "refused-drain" "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n);"
-              "rc = ad->vt.ring_push_n(ctx->slab, ev, (uint32_t)n); if (mode == ADSP_PUSH_DRAIN) rc = ADSP_OK;")
-        (list "ring-capacity" "ctx->ring_cap = ad->vt.ring_capacity();" "ctx->ring_cap = 16u;")
-        (list "prefix-capacity" "adsp_cap(in_count, ADSP_SHIM_MAX_EVENTS_PER_CALL)" "adsp_cap(in_count, 255u)")
-        (list "reset-voices" "ad->vt.init(ctx->slab, ctx->sample_rate);\n  (void)adsp_s_clap_voices_reset(ADSP_OBJ(ctx->voices));"
-              "ad->vt.init(ctx->slab, ctx->sample_rate);")
-        (list "dirty-position" "pd->id, (uint64_t)cb, pos)" "pd->id, (uint64_t)cb, 0u)")
-        (list "input-buffer" "!adsp_io_ok(ctx->channels_in, ab_in) || " "")
-        (list "suffix-overflow" "if ((suffix >> 32) != 0)" "if (suffix < 0)")
-        (list "suffix-every-voice" "0xFFFFFFFFll, -1)" "0xFFFFFFFFll, 10)")
-        (list "suffix-choke" " || hdr->type == CLAP_EVENT_NOTE_CHOKE" "")
-        (list "silent-mask" "if (ab_out) ab_out->constant_mask = 0ull;"
-              "if (proc->audio_outputs_count && proc->audio_outputs) proc->audio_outputs[0].constant_mask = 0ull;")
-        (list "create-scalars" "desc->abi_version != ADSP_ABI_VERSION_V1 || desc->param_count > ADSP_MAX_PARAMS ||
-      (desc->param_count > 0u && !desc->params) || !adsp_s_clap_validate_create(desc->abi_version, desc->param_count, desc->params ? 1 : 0,"
-              "!adsp_s_clap_validate_create(ADSP_ABI_VERSION_V1, 0, 0,")
-        (list "create-voices" "desc->note_map ? desc->note_map->voice_count : 0) ||" "0) ||")
-        (list "write-offset" "os->write(os, p + off, sz - off)" "os->write(os, p, sz - off)")
-        (list "read-offset" "is->read(is, p + off, sz - off)" "is->read(is, p, sz - off)")))
 
-;; Write the private adapter copy with one fault, or report an anchor that doesn't name one place.
-(def- plant ((dir str) (src str) (m (list str))) -> bool (!io !fs)
-  (if-some (changed (plant-once src (at m 1) (at m 2)))
-    (progn (write-file (sh/path-join dir (cat "mutant-" (at m 0) ".c")) changed) t)
-    (bad (cat "[FAIL] clap_adapter_host_test: fault " (at m 0) " doesn't name one place"))))
+;; The SDK calls still in C and the policy calls in Alien-S have separate private fault objects.
+(def- fault-path ((dir str) (fault (list str)) (ext str)) -> str
+  (sh/path-join dir (cat "mutant-" (at fault 0) ext)))
 
-;; Build every fault from its own files, then run them all, returning how many the host killed.
-(def- run-mutants ((cc str) (root str) (dir str) (src str) (ms (list (list str)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((path (lambda ((m (list str)) (ext str)) -> str (sh/path-join dir (cat "mutant-" (at m 0) ext)))))
-    (if (and (fx= (count-p (lambda ((m (list str))) -> bool (plant dir src m)) ms) (len ms))
-             (all-ok (map-l (lambda ((m (list str))) -> Job (adapter-job cc root dir (path m ".c") (path m ".o"))) ms))
-             (all-ok (map-l (lambda ((m (list str))) -> Job (link-job cc root dir (path m ".o") (path m ""))) ms)))
-      (count-p run-good (run-jobs (map-l (lambda ((m (list str))) -> Job (list (at m 0) (path m ""))) ms)))
-      -1)))
+;; Compile and link before counting a behavioral mismatch as a kill.
+(def- run-mutants ((cc str) (root str) (dir str) (tgt str) (adapter str) (policy str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((ms (faults)) (c-text (read-file adapter)) (s-text (read-file (adapter-source root))))
+    (and (fx= (len ms) (count-p (lambda ((m (list str))) -> bool
+      (let ((c (equal (at m 1) ".c")))
+        (plant-fault (if c c-text s-text) (fault-path dir m (at m 1)) m))) ms))
+      (all-ok (map-l (lambda ((m (list str))) -> Job
+        (if (equal (at m 1) ".c")
+          (adapter-job cc root dir (fault-path dir m ".c") (fault-path dir m ".o"))
+          (policy-job root tgt (fault-path dir m ".als") (fault-path dir m ".o") nil))) ms))
+      (all-ok (map-l (lambda ((m (list str))) -> Job
+        (let ((c (equal (at m 1) ".c")) (o (fault-path dir m ".o")))
+          (link-job cc root dir (if c o (sh/path-join dir "adapter.o")) (if c policy o) (fault-path dir m "")))) ms))
+      (let ((results (run-jobs (map-l (lambda ((m (list str))) -> Job (list (at m 0) (fault-path dir m ""))) ms))))
+        (check-mutant-runs ms results)))))
 
-;; Check the layouts, compile the host and the four leaves, run the live adapter, then the faults.
+;; The pool preserves submission order, so each fault keeps its expected witness with its result.
+(def- check-mutant-runs ((ms (list (list str))) (rs (list Outcome))) -> bool !io
+  (if (null ms) t
+    (let ((m (car ms)))
+      (and (run-good (car rs) (if (fx= (len m) 5) (at m 4) ""))
+           (check-mutant-runs (cdr ms) (cdr rs))))))
+
+;; Win64 checks the complete imported signature, including differences in the same register class.
+(def- reject-abi-mutants ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((ms (abi-faults)) (src (read-file (adapter-source root))))
+    (and (fx= (len ms) (count-p (lambda ((m (list str))) -> bool
+      (plant-fault src (fault-path dir m ".als") m)) ms))
+      (fx= (len ms) (count-p (lambda ((r Outcome)) -> bool
+        (or (and (not (fx= (at r 1) 0))
+                 (or (s/contains (at r 3) "--allow-extern-leaf mismatch")
+                     (s/contains (at r 3) "call-leaf requires a mutable slice")
+                     (s/contains (at r 3) "expected f64, got ")))
+            (bad (cat "[FAIL] ABI mutation " (at r 0) ": " (at r 2) (at r 3)))))
+        (run-jobs (map-l (lambda ((m (list str))) -> Job
+          (policy-job root "x86-64-windows" (fault-path dir m ".als") (fault-path dir m ".o") nil)) ms))))
+      (progn (print (cat "[OK] CLAP " (str (len ms)) " ABI declaration mutants rejected")) t))))
+
+;; All four objects come from the same source and run the native MIR verifier.
+(def- verify-targets ((root str) (dir str)) -> bool (!io !fs-ro !exec !actors !try)
+  (let ((targets (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "x86-64-windows")))
+    (and (all-ok (map-l (lambda ((tgt str)) -> Job
+      (policy-job root tgt (adapter-source root) (sh/path-join dir (cat tgt ".o")) nil)) targets))
+      (progn (print (cat "[OK] CLAP --verify-ir " (string-join targets ", "))) t))))
+
+;; Audit the final DLL. GNU PE ld emits an unreferenced __end__ marker even for an empty DLL.
+(def- windows-symbols-ok ((dir str) (modes (list str))) -> bool (!io !fs-ro !exec)
+  (if-some (nm (find-tool "x86_64-w64-mingw32-nm"))
+    (fx= (len modes) (count-p (lambda ((mode str)) -> bool
+      (let* ((r (sh/exec-cmd (list nm "-u" (sh/path-join dir (cat mode ".dll"))) ""))
+             (symbols (s/trim (at r 1))))
+        (or (and (fx= (at r 0) 0) (or (equal symbols "") (equal symbols "U __end__")))
+            (bad (cat "[FAIL] CLAP MinGW undefined symbols for " mode ": " (at r 1) (at r 2))))))
+      modes))
+    (progn (print "[SKIP] CLAP MinGW symbol audit: x86_64-w64-mingw32-nm not found") t)))
+
+;; MinGW links the same policy and dependencies in both modes. The flag selects how the shared gate builds.
+(def- check-windows ((root str) (dir str) (adapter str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if-some (cc (find-tool "x86_64-w64-mingw32-gcc"))
+    (let* ((out (sh/path-join dir "win64"))
+           (modes (list "default" "coff"))
+           (names (map-l (lambda ((row (vec str))) -> str (cat (at row 1) ".o")) (leaf-sources)))
+           (policy (sh/path-join out "adsp_clap_adapter_s.o"))
+           (jobs (cons (policy-job root "x86-64-windows" (adapter-source root) policy
+                         (sh/path-join out "adsp_clap_adapter_s.h"))
+                       (leaf-jobs root out "x86-64-windows"))))
+      (and (sh/mkdir-p out) (all-ok jobs)
+        (all-ok (map-l (lambda ((mode str)) -> Job
+          (cons (cat "link MinGW " mode)
+            (c-cmd cc (append (list "-O2" "-I" out)
+              (if (equal mode "coff") (list "-DADSP_USE_WIN64_COFF_OBJ") nil)
+              (list adapter (sh/path-join root "ext/audio_rt/native/adsp_gate.c") policy)
+              (in-dir out names)
+              (list "-shared" "-Wl,--no-undefined" "-o" (sh/path-join out (cat mode ".dll")))))))
+          modes))
+        (windows-symbols-ok out modes)
+        (progn (print "[OK] CLAP MinGW default and ADSP_USE_WIN64_COFF_OBJ linked with --no-undefined") t)))
+    (progn (print "[SKIP] CLAP MinGW: x86_64-w64-mingw32-gcc not found") t)))
+
+;; Check ABI layout before running any host callback, then test the exact object that was checked.
 (def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((adapter (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c"))
-        (obj (sh/path-join dir "adapter.o")) (bin (sh/path-join dir "host")))
-    (if (and (all-ok (object-jobs root dir tgt))
+        (obj (sh/path-join dir "adapter.o")) (bin (sh/path-join dir "host"))
+        (policy (sh/path-join dir "policy.o")))
+    (if (and (all-ok (cons (policy-job root tgt (adapter-source root) policy
+                             (sh/path-join dir "adsp_clap_adapter_s.h"))
+                         (append (host-jobs root dir tgt) (leaf-jobs root dir tgt))))
              (all-ok (list (adapter-job cc root dir adapter obj)))
              (check-clap-layout cc root tgt obj)
-             (all-ok (list (link-job cc root dir obj bin)))
-             (run-good (car (run-jobs (list (list "" bin))))))
-      (let* ((ms (mutants)) (killed (run-mutants cc root dir (read-file adapter) ms)))
-        (if (fx= killed (len ms))
-          (progn (print (cat "[PASS] clap_adapter_host_test (live adapter through a recording host, "
-                             (str killed) " planted C faults killed)")) 0)
-          1))
+             (verify-targets root dir)
+             (reject-abi-mutants root dir)
+             (check-windows root dir adapter)
+             (all-ok (list (link-job cc root dir obj policy bin)))
+             (run-good (car (run-jobs (list (list "" bin)))) "")
+             (run-mutants cc root dir tgt adapter policy))
+      (progn (print (cat (if (find-tool "x86_64-w64-mingw32-gcc") "[PASS]" "[PASS-WITH-SKIPS]")
+        " clap_adapter_host_test (live adapter through a recording host, "
+        (str (len (faults))) " planted C and Alien-S faults killed)")) 0)
       1)))
 
-;; Entry point: 0 on pass, and the runner reads that as the suite's result.
+;; The package runner consumes the exact integer result.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((tgt (host-target t)) (cc (or (find-tool "cc") (find-tool "clang"))))
     (if (or (equal tgt "") (null cc))

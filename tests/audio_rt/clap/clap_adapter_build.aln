@@ -1,0 +1,50 @@
+;;; Link and verify the portable CLAP callback policy with its existing leaf dependencies.
+(module clap.clap_adapter_build
+  (export adapter-flags adapter-command adapter-source)
+  (import sh :as sh)
+  (import bridges.leaf_suite_helpers :only (alien-s-cmd map-l))
+
+  ;; Pin flattened SysV/AAPCS64 arguments and Win64 slots plus the link-time signature digest.
+  (def- imports () -> (list (vec str))
+    (list
+      (vec "adsp_clap_invoke" "6:gpr:0:b1" "iiiiii:i:8af5d240a52aef3f")
+      (vec "adsp_s_plg_clap_ev_decode" "4:gpr:0:b5" "iiii:i:cf4c2393e83b02ec")
+      (vec "adsp_s_plg_midi_pitch" "2:fp:1" "dii:d:de0ea4560292c8d4")
+      (vec "adsp_s_clap_find_param_slot" "3:gpr:0:b1" "iii:i:a808666a0c264f18")
+      (vec "adsp_s_clap_param_store_slot" "6:gpr:0:b5" "iiiiii:i:98f77fa004391c64")
+      (vec "adsp_s_clap_clamp_bits" "4:gpr:0" "iiii:i:aeaab8f9a13e30e6")
+      (vec "adsp_s_clap_fill_param_ev" "6:gpr:0:b1" "iiiiii:i:8af5d240a52aef3f")
+      (vec "adsp_s_clap_voice_step" "6:gpr:0:b5" "iiiiii:i:123befa67f33344d")
+      (vec "adsp_s_clap_alloc_voice" "3:gpr:0:b1" "iii:i:a808666a0c264f18")
+      (vec "adsp_s_clap_midi_hz_bits" "1:gpr:0" "i:i:4d2ec1294ab9e941")
+      (vec "adsp_s_clap_note_on_evs" "6:gpr:0:b5" "iiiiii:i:a5f76236d0223a2f")
+      (vec "adsp_s_clap_voice_commit_on" "5:gpr:0:b1" "iiiii:i:881c02e06d6976a2")
+      (vec "adsp_s_clap_match_note" "5:gpr:0:b1" "iiiii:i:d87bf879277f1db1")
+      (vec "adsp_s_clap_note_mask_evs" "6:gpr:0:b5" "iiiiii:i:fb0658eedc6ac0a2")
+      (vec "adsp_s_clap_suffix_note_off" "5:gpr:0:b1" "iiiii:i:881c02e06d6976a2")
+      (vec "adsp_s_clap_first_event" "3:gpr:0" "iii:i:e7a9e3f4df0a709a")
+      (vec "adsp_s_clap_chunk_due" "8:gpr:0:b5" "iiiiiiii:i:755bb7dc6b92a098")
+      (vec "adsp_s_clap_suffix_plan" "3:gpr:0:b2" "iii:i:6ad7620126d7fe4b")
+      (vec "adsp_s_clap_ev_action" "3:gpr:0:b2" "iii:i:6ad7620126d7fe4b")
+      (vec "adsp_s_clap_state_pack" "6:gpr:0:b21" "iiiiii:i:6ddde3fffb9d80db")
+      (vec "adsp_s_clap_state_hdr_ok" "4:gpr:0" "iiii:i:aeaab8f9a13e30e6")
+      (vec "adsp_s_clap_state_apply" "6:gpr:0:b21" "iiiiii:i:1e72693fc2a8521c")
+      (vec "adsp_s_clap_gate_id" "3:gpr:0:b1" "iii:i:a808666a0c264f18")))
+
+  ;; The Windows compiler uses a different ABI policy and does not accept ELF visibility flags.
+  (def adapter-flags ((target str)) -> (list str)
+    (let ((coff (equal target "x86-64-windows")))
+      (append (if coff nil (list "--hidden"))
+        (list "--allow-fp-simd" "--allow-extern-leaf"
+          (string-join (map-l (lambda ((row (vec str))) -> str
+            (if coff (cat (at row 0) ":win64:" (at row 2)) (cat (at row 0) ":" (at row 1))))
+            (imports)) ",")))))
+
+  ;; Production source used by every adapter build.
+  (def adapter-source ((root str)) -> str
+    (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter_s.als"))
+
+  ;; Keep the verifier and the explicit import policy enabled for production and fault objects.
+  (def adapter-command ((root str) (target str) (src str) (obj str) (header (? str))) -> (list str)
+    (alien-s-cmd root (append (list "-O2" "--verify-ir") (adapter-flags target)) target src obj
+      (if header (list "--emit-header" header) nil))))

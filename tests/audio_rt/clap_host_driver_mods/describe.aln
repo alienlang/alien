@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/clap_host_driver_mods/describe.aln -- Plugin description and lifecycle for the CLAP host driver.
 
 (module clap_host_driver_mods.describe
-  (export describe clear! shape! create make)
+  (export describe clear! shape! create make param-desc)
+
   (import clap_host_driver_mods.ffi)
   (import clap_host_driver_mods.kernel :only (k-in k-out k-max k-ring k-pos k-no-groups k-error k-refuse k-sets k-pushes k-calls k-chunks k-init-error k-overlaps put32 chk))
 
@@ -11,7 +12,7 @@
     (let ((p (c-calloc 1 (fx+ (len s) 1)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s)) p))
 
   ;; One 40-byte parameter description.
-  (def- param-desc ((p int) (id i64) (name str) (lo f64) (hi f64) (dflt f64)) -> i64 !ffi
+  (def param-desc ((p int) (id i64) (name str) (lo f64) (hi f64) (dflt f64)) -> i64 !ffi
     (put32 p 0 id) (ffi-write-ptr p 8 (text name))
     (ffi-write-f64 p 16 lo) (ffi-write-f64 p 24 hi) (ffi-write-f64 p 32 dflt)
     0)

@@ -405,8 +405,9 @@ ALIEN_REQUIRE_NDK=1 build/alien-run --lib-dir lib --lib-dir tools/scripts \
 `--require-ndk` or `ALIEN_REQUIRE_NDK=1` fails with exit 1 if `aarch64-linux-android29-clang` is absent. Without
 strict mode, the suite reports that NDK check as `[SKIP]`, never as verified. The fake SDK contract still runs.
 
-Windows is the exception, because its shims still default to C copies of the leaves. A default `_WIN32` build
-compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define
+Windows is the exception, because its shims still default to C copies of the leaves (the CLAP adapter uses native
+objects on every target). A default `_WIN32` build compiles no leaf object and needs no generated header. The FIFO,
+gate, hot-swap rack and WASAPI shim each define
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
 public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
@@ -551,8 +552,9 @@ timings are development measurements of a test tool.
     [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) event-decode and unboxed `f64`
     clamp/MIDI-pitch/sample-rate leaves (compiled with `--allow-fp-simd`), and its own
     [`adsp_clap_leaf_s.aln`](../ext/audio_rt/clap/adsp_clap_leaf_s.aln) bounds, note-off drain, batch
-    transitions and event scheduling, with C handling callbacks, shared atomics, audio copies, allocation,
-    and text conversion), Apple AUv3 adapter
+    transitions. The [adapter policy](../ext/audio_rt/clap/adsp_clap_adapter_s.als) owns the render loop,
+    event dispatch, dirty parameter replay, flush, and state transfers. The C boundary supplies the exact CLAP
+    callback types, audio copies, allocation and host/kernel calls), Apple AUv3 adapter
     (`ext/audio_rt/apple/adsp_auv3.{h,m}`). Compiling `adsp_auv3.m` requires the generated
     `adsp_auv3_objc_leaf_s.h` on the include path and linking requires `adsp_auv3_objc_leaf_s.o`
     from [the wrapper leaf](../ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln). AUv3 also uses the
@@ -568,6 +570,18 @@ timings are development measurements of a test tool.
     (`xcrun`). The Windows WASAPI exclusive/shared shim is in
     `ext/audio_rt/windows/adsp_wasapi.{h,c}`, with its state and decisions in
     [`adsp_wasapi_leaf_s.als`](../ext/audio_rt/windows/adsp_wasapi_leaf_s.als).
+    Build `adsp_clap_adapter_s.als` with `--alien-s --allow-fp-simd -O2 --verify-ir` and emit
+    `adsp_clap_adapter_s.h` beside its object. The
+    [build helper](../tests/audio_rt/clap/clap_adapter_build.aln) pins the complete
+    `--allow-extern-leaf` list and shows how to select the SysV/AAPCS64 or Win64 signature format.
+    Compile the native, plugin and CLAP policy dependencies with `--emit-leaf-sigs`. Compile
+    `adsp_clap_adapter.c` and the shared gate with the generated headers on the include path and link the
+    policy and dependency objects. On Win64, use `--target x86-64-windows` without `--hidden`. Both gate
+    build modes link the same compiled CLAP policies.
+
+    In a separate per-block comparison with the old C adapter, the policy port increased time from
+    0.12 to 0.15 us without events (+25%) and from 4.9 to 7.3 us with 256 events (+49%).
+
     Chunk zero fetches prefix headers in host order and dispatches its events inline. Single-chunk
     calls skip the timestamp cache. For split blocks, the adapter stores clamped times in a 1 KiB
     stack array. The second chunk builds a bounded 2 KiB queue of deferred indices, ordered by
@@ -577,8 +591,8 @@ timings are development measurements of a test tool.
 
     Each shape processed 4,096 stereo frames through a copying kernel with parameter events
     spread evenly over the block. The GCC 14.4.1 and Clang 23.1.3 `-O2` runs used 25 interleaved
-    rounds on unpinned x86-64 Linux with matching callback checksums. Median per process call,
-    original C to Typed Alien-S:
+    rounds on unpinned x86-64 Linux with matching callback checksums. The measurements compare the
+    original C with the first version of the Typed Alien-S event scheduler.
     - 0 events / 1 chunks: GCC 2.7824 to 2.7837 us (+0.05%), Clang 2.7799 to 2.7755 us (-0.16%).
     - 16 events / 1 chunks: GCC 3.1051 to 3.1295 us (+0.79%), Clang 3.1080 to 3.1145 us (+0.21%).
     - 16 events / 64 chunks: GCC 4.7246 to 3.7769 us (-20.06%), Clang 4.8058 to 4.1033 us (-14.62%).

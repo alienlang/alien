@@ -5,6 +5,7 @@
   (import valgrind_support :as vgs)
   (import str :as s)
   (import plugin_shim.header_checks :as headers)
+  (import clap.clap_adapter_build :only (adapter-command adapter-source))
   (import audio_rt_pool_helpers :only (Job))
   (import bridges.leaf_suite_helpers :only (interposer-flags interposer-lib-cmd))
 
@@ -43,6 +44,9 @@
         (alien-job "compile interposer dispatch leaf" root tmp target "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o"
                    (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp "adsp_rt_interpose_leaf_s.h")))
         (alien-job "compile interposer" root tmp target "ext/audio_rt/linux/adsp_rt_interpose_s.als" "adsp_rt_interpose_s.o" (interposer-flags))
+        (cons "compile CLAP adapter"
+          (adapter-command root target (adapter-source root) (sh/path-join tmp "adsp_clap_adapter_s.o")
+                           (sh/path-join tmp "adsp_clap_adapter_s.h")))
         (alien-job "compile plugin_fp_leaf_driver" root tmp target "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o" driver)
         (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.als" "adsp_auv3_render_leaf_s.o"
                    (list "--alien-s" "--hidden" "--allow-fp-simd" "--emit-struct-defs"
@@ -86,7 +90,7 @@
              (cc (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter"
                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp))
                          flags))
-             (shared (append (list (src "native/adsp_gate.c") (src "clap/adsp_clap_adapter.c")) both))
+             (shared (append (list (src "native/adsp_gate.c") (src "clap/adsp_clap_adapter.c") (obj "adsp_clap_adapter_s.o")) both))
              (header (headers/compile-header-object clang root tmp tag (compile-only flags))))
         (append
           (list (cons (cat "compile plugin_shim (" tag ")")
