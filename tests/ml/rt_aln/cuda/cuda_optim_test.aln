@@ -381,6 +381,35 @@
     (chk st "guard prefix" (null (d st "GRAD_FINITE_NOPE" nil)))
     t))
 
+;; Limits of lists, packing, state fields and step flags: the refused value and the last
+;; accepted one. A packed list stays packed, so each chunk size gets a list of its own.
+(def- test-bounds ((st c/Rt)) -> bool !ffi
+  (let* ((state (okv st "OPTIM_STATE_NEW" (list "65536" "2" "0.5" "2000")))
+         (adam (okv st "OPTIM_LIST_NEW" (list "ADAM" "1")))
+         (w (t! st 0 8 t)) (g (t! st 0 8 t)) (m (t! st 0 8 t)) (v (t! st 0 8 t)))
+    (okv st "OPTIM_LIST_ADD" (list adam (h w) (h g) (h m) (h v)))
+    (errv st "wd negative start" "OPTIM_LIST_WD" (list adam "-1" "0.01") "ERR_INVALID_ARG")
+    (errv st "wd past end" "OPTIM_LIST_WD" (list adam "0" "0.01" "0.02") "ERR_INVALID_ARG")
+    (errv st "chunk not a multiple" "OPTIM_PACK_LIST" (list adam "1536") "ERR_INVALID_ARG")
+    (errv st "chunk above maximum" "OPTIM_PACK_LIST" (list adam "16778240") "ERR_INVALID_ARG")
+    (okv st "OPTIM_PACK_LIST" (list adam "1024"))
+    (let ((big (okv st "OPTIM_LIST_NEW" (list "ADAM" "1"))))
+      (okv st "OPTIM_LIST_ADD" (list big (h w) (h g) (h m) (h v)))
+      (chk st "chunk maximum" (equal (car (words (okv st "OPTIM_PACK_LIST" (list big "16777216")))) "1")))
+    (errv st "wd after pack" "OPTIM_LIST_WD" (list adam "0" "0.01") "ERR_INVALID_ARG")
+    (errv st "grad-norm flags bound" "OPTIM_MULTI_GRAD_NORM" (list adam state "1" "4") "ERR_INVALID_ARG")
+    (okv st "OPTIM_MULTI_GRAD_NORM" (list adam state "0" "3"))
+    (errv st "grad-norm negative max" "OPTIM_MULTI_GRAD_NORM" (list adam state "-1" "0") "ERR_INVALID_ARG")
+    (errv st "adamw flags bound" "OPTIM_MULTI_ADAMW"
+          (list adam state "0.001" "0.9" "0.999" "0.00000001" "0.01" "128") "ERR_INVALID_ARG")
+    (okv st "OPTIM_MULTI_GRAD_NORM" (list adam state "1" "0"))
+    (okv st "OPTIM_MULTI_ADAMW" (list adam state "0.001" "0.9" "0.999" "0.00000001" "0.01" "127"))
+    (let ((l2 (okv st "OPTIM_LIST_NEW" (list "ADAM" "1"))))
+      (errv st "add partial tuple" "OPTIM_LIST_ADD" (list l2 (h w) (h g)) "ERR_INVALID_ARG"))
+    (errv st "set negative lr" "OPTIM_STATE_SET" (list state "lr" "-0.5") "ERR_INVALID_ARG")
+    (okv st "OPTIM_STATE_SET" (list state "lr" "0"))
+    t))
+
 ;; ---- Strict mock driver ----
 
 ;; This driver knows the operations of the contract and nothing else. It
@@ -2296,6 +2325,7 @@
     (test-dist st (car r))
     (test-ffi cpu st)
     (test-cover st cpu)
+    (test-bounds st)
     (test-registry st)
     (test-bits cpu)
     (test-ffi-limits cpu)

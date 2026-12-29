@@ -1078,6 +1078,41 @@
        (ck "gap pg -2 refused before driver" (equal (g/Outcome-code pg) "ERR_INVALID_ARG"))
        (ck "gap stale free refused before driver" (equal (g/Outcome-code stale) "ERR_STALE_HANDLE")))))
 
+;; Integer limits of the streams and graphs. Bad arguments are refused before any driver call;
+;; only the unlisted code comes from the driver. Event flags stop at the largest i32, as in C.
+(def- gap2-checks () -> i64
+  (let* ((s0 (start))
+         (flag-hi (g/event-create! s0 2147483648))
+         (flag-max (g/event-create! (next s0) 2147483647))
+         (free-zero (g/stream-free! (next s0) 0))
+         (pg-wide (g/graph-begin! (next s0) 2147483648))
+         (alloc-wide (g/buffer-alloc! (next s0) 18446744073709551616))
+         (sync-missing (g/stream-sync! (next s0) 5))
+         (end-bare (g/graph-end! (next s0)))
+         (abort-bare (g/graph-abort! (next s0)))
+         (free-zero-ptr (g/buffer-free! (next s0) 0))
+         (unlisted (g/event-create! (fault (start) 'event-create -1 705 0) 0))
+         (unlisted-next (g/event-create! (next unlisted) 0)))
+    (+ (ck "event flags above i32 refused, i32 maximum accepted"
+         (and (code flag-hi "ERR_PARSE") (null (trace flag-hi))
+              (code flag-max "") (= (g/Outcome-value flag-max) 1)))
+       (ck "stream slot 0 refused before driver"
+         (and (code free-zero "ERR_INVALID_ARG") (null (trace free-zero))))
+       (ck "graph pg above i32 refused before driver"
+         (and (code pg-wide "ERR_INVALID_ARG") (null (trace pg-wide))))
+       (ck "alloc of 2^64 bytes refused before driver"
+         (and (code alloc-wide "ERR_INVALID_ARG") (null (trace alloc-wide))))
+       (ck "sync of an unopened stream refused before driver"
+         (and (code sync-missing "ERR_INVALID_ARG") (null (trace sync-missing))))
+       (ck "graph end without capture refused before driver"
+         (and (code end-bare "ERR_INVALID_ARG") (null (trace end-bare))
+              (code abort-bare "ERR_INVALID_ARG") (null (trace abort-bare))))
+       (ck "free of address zero reports invalid argument"
+         (and (code free-zero-ptr "ERR_INVALID_ARG") (null (trace free-zero-ptr))))
+       (ck "unlisted driver code stays recoverable"
+         (and (code unlisted "ERR_CUDA") (= (g/Outcome-cu unlisted) 705)
+              (not (g/Session-poisoned (session unlisted))) (code unlisted-next ""))))))
+
 ;; Standalone ELF and alien-run use the same assertions and count.
 (def main () -> i64 (!io !try)
   (+ (stream-checks) (borrowed-checks) (limit-checks) (event-checks) (graph-checks)
@@ -1085,7 +1120,7 @@
      (pointer-checks) (index-checks) (buffer-scale-checks)
      (fatal-checks '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911) 0)
      (recoverable-checks) (drain-checks) (external-checks) (pin-checks) (stuck-checks) (driver-contract-checks)
-     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks) (drain-slot-checks)))
+     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks) (gap2-checks) (drain-slot-checks)))
 
 ;; Emit the actual executed check count and fail via the test assertion itself.
 (def xa-cli-main () (!io !try)
