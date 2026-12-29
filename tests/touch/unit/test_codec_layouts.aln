@@ -78,7 +78,7 @@
       (print (cat (if ok "  [PASS] " "  [FAIL] ") (at row 0) (if wasm " on wasm32" " with 64-bit pointers")))
       (+ (if ok 0 1) (missing (cdr rows) wasm have)))))
 
-;; Dump the structs that am_vm.c sees for one target, and check them.
+;; Dump the structs that am_runtime.c sees for one target, and check them.
 (def- check ((clang str) (target str) (wasm bool)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only"
                               "-Iext/touch/core" "-Xclang" "-fdump-record-layouts-complete"
