@@ -105,6 +105,9 @@
 
 ;; Pure entry for the no-capabilities profile matrix.
 (def check-count () -> i64
+  (match (f/parse-f32 ".")
+    ((r/Err msg) (if (equal msg "invalid binary32 decimal") 0 (error "binary32 error text")))
+    ((r/Ok _) (error "accepted dot")))
   (fx+ (check-vectors (vectors) (check-vectors (long-vectors) 0))
        (check-malformed (malformed) (check-bad (cat "1." (zeroes 299999) ":")))))
 

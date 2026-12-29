@@ -192,7 +192,8 @@
        "unknown dtypes")
   (chk c (and (err-is (halloc tbl 10 (list 2)) "ERR_DTYPE" "10") (err-is (halloc tbl -1 (list 2)) "ERR_DTYPE" "-1")
               (err-is (tt/tensor-alloc-from-bytes! tbl 10 (list 1) "x") "ERR_DTYPE" "10"))
-       "alloc rejects unknown dtypes"))
+       "alloc rejects unknown dtypes")
+  (chk c (err-is (halloc tbl 10 (list -1)) "ERR_DTYPE" "10") "invalid dtype precedes negative shape"))
 
 ;; A list of n ones.
 (def- ones ((n i64)) -> (list i64)
@@ -516,6 +517,8 @@
     (dfree p m small)
     (dfree p m big)
     (dfree p m mid)
+    (let ((limit (val-i64 (dalloc p m 1 140737488355328))))
+      (chk c (and (fx= (mget m (M-LAST-SIZE)) 140737488355328) (ok-is (dfree p m limit) nil)) "exact pool request limit"))
     (chk c (and (ok-is (dalloc p m 1 1441792) mid) (ok-is (dalloc p m 1 1441792) big))
          "exact size first, then the next larger")
     (let ((more (val-i64 (dalloc p m 1 1441792))))

@@ -148,6 +148,7 @@
                  "env-flag? takes only 1"))
          (n (chk-eq n (c/env-pool-cap-bytes nil) (cons 'ok 0) "unset pool cap"))
          (n (chk-eq n (c/env-pool-cap-bytes "") (cons 'ok 0) "empty pool cap"))
+         (n (chk-eq n (c/env-pool-cap-bytes "000000001") (cons 'ok 1048576) "nine digit pool cap"))
          (n (chk-eq n (c/env-pool-cap-bytes "256") (cons 'ok 268435456) "pool cap 256 MiB"))
          (n (chk-eq n (c/env-pool-cap-bytes "16777216") (cons 'ok 17592186044416) "largest pool cap"))
          (n (chk-eq n (err-text (c/env-pool-cap-bytes "16777217"))
@@ -442,6 +443,7 @@
          (n (chk-eq n (car (probe-row m (map "minor" (cons 'ok 10)))) "sm_80" "impossible minor version"))
          (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (cat "GPU A=1\t" (bytes-byte 200) "z" (bytes-byte 0) "x")))))
                     "GPU_A_1__z" "device name is one INFO word"))
+         (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok (bytes-byte 127))))) "_" "DEL device name byte"))
          (n (chk-eq n (len (cadr (probe-row m (map "name" (cons 'ok (s/repeat "a" 200)))))) 127 "long device name"))
          (n (chk-eq n (cadr (probe-row m (map "name" (cons 'ok "")))) "cuda_device_0" "empty device name"))
          (n (chk-eq n (cadr (probe-row m (map "name" bad))) "cuda_device_0" "unknown device name"))
@@ -454,6 +456,7 @@
 (def- test-cuda-rc ((n0 Tally)) -> Tally (!io)
   (let* ((n (chk-eq n0 (e/cuda-rc-code 2) (e/ERR-OOM) "cuda rc 2"))
          (n (chk-eq n (e/cuda-rc-code 100) (e/ERR-NO-CUDA) "cuda rc 100"))
+         (n (chk-eq n (e/cuda-rc-code 99) (e/ERR-CUDA) "cuda rc below no-device code"))
          (n (chk-eq n (e/cuda-rc-code 999) (e/ERR-CUDA) "cuda rc other")))
     n))
 
