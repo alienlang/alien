@@ -1094,6 +1094,7 @@
         (same "muon tall" (muon-grid '(65 64)) '(17 1 2 34304))
         (same "muon 256 chunks" (muon-grid '(256 256)) '(256 16 16 529152))
         (same "muon never more than 256 chunks" (muon-grid '(256 257)) '(256 16 20 530432))
+        (same "muon caps just past 64k elements" (car (muon-grid '(1 65537))) 256)
         (same "muon one row" (muon-grid '(1 257)) '(2 1 5 3072))
         (same "muon largest grid" (muon-grid (copies 127 '(1 1073741824) '(1 1073733568))) '(32768 128 2147483519 566936275200))
         (same "muon past the largest grid" (muon-grid (copies 127 '(1 1073741824) '(1 1073733569))) nil)
