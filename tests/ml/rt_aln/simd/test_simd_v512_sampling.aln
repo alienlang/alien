@@ -1167,7 +1167,8 @@
 ;; Allocates two pages with the second protected, and returns their base.
 (def- guard-open () -> i64 !ffi
   (let* ((page (c-sysconf 30)) (m (c-mmap 0 (fx* 2 page) 3 34 -1 0)))
-    (must! (and (fx> page 0) (fx= (c-mprotect (ffi-ptr-add m page) page 0) 0) (fx> m 4096)) "guard setup failed")
+    (must! (and (fx> page 0) (not (u64= m 18446744073709551615)) (not (= m 0))) "mmap failed: guard setup")
+    (must! (fx= (c-mprotect (ffi-ptr-add m page) page 0) 0) "guard setup failed")
     m))
 
 ;; Runs every kernel with the end of its buffers at the guard page for one vocab size.
@@ -1185,7 +1186,7 @@
     (must! (fx= (minp! api y x n 0.5) 0) "guard Min-P")
     (must! (fx= (pen! api y x cc n 0.25 0.5) 0) "guard penalty")
         (must! (fx= (soft! api y cc x n) 0) "guard softmax")
-        (c-munmap m (fx* 2 page))
+        (must! (fx= (c-munmap m (fx* 2 page)) 0) "munmap failed")
         0))))
 
 ;; Clears INVALID, OVERFLOW and DIVBYZERO; runs one call on finite inputs; returns the flags.

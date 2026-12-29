@@ -119,7 +119,7 @@
 ;; Maps one buffer of body bytes between two PROT_NONE pages and returns its address.
 (def- map-guarded ((page i64) (body i64)) -> i64 !ffi
   (let ((p (c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
-    (must! (fx> p 0) "mmap failed")
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed")
     (must! (fx= (c-mprotect (fx+ p page) body 3) 0) "mprotect failed")
     (fx+ p page)))
 
@@ -134,7 +134,7 @@
 (def- close-mem! ((m Mem) (i i64)) -> i64 !ffi
   (if (fx= i 6) 0
     (progn
-      (c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m))))
+      (must! (fx= (c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m)))) 0) "munmap failed")
       (close-mem! m (fx+ i 1)))))
 
 ;; Address of n bytes in buffer i, touching the page after it (side 0) or the one before it (side 1).
@@ -689,7 +689,7 @@
 
 ;; Maps n bytes of zeros for a benchmark operand.
 (def- big ((n i64)) -> i64 !ffi
-  (let ((p (c-mmap 0 n 3 34 -1 0))) (must! (fx> p 0) "out of memory") p))
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed: out of memory") p))
 
 ;; Times one call in nanoseconds.
 (def- time! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!io !actors !ffi !try !dyn)
@@ -761,7 +761,7 @@
 
 ;; Unmaps (address size) pairs of a flat list.
 (def- unmap-all! ((xs (list i64))) -> i64 !ffi
-  (if (null xs) 0 (progn (c-munmap (car xs) (cadr xs)) (unmap-all! (cddr xs)))))
+  (if (null xs) 0 (progn (must! (fx= (c-munmap (car xs) (cadr xs)) 0) "munmap failed") (unmap-all! (cddr xs)))))
 
 ;; Adagrad and scatter-add benchmark on every row of a table of `rows` rows of 64 columns, reps times per call.
 (def- bench-update! ((wide Arm) (base Arm) (pool tp/CpuPool) (rows i64) (reps i64) (note str)) -> i64

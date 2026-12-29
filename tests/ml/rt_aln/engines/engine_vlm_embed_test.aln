@@ -3466,7 +3466,7 @@
                                                           (t-cuda-huge dir)))))))
           (lost (fx+ (sessions "vlm session" nil -200) (sessions "embedding session" t -9))))
       (same "entry points never called" (unseen 0) nil)
-      (c-munmap (page) (page-size))
+      (if (fx= (c-munmap (page) (page-size)) 0) 0 (error "munmap failed for the fake libraries"))
       (print (cat "CUDA driver: " (str n) " checks; error 700 at " (str lost) " of " (str lost) " library calls"))
       lost)))
 

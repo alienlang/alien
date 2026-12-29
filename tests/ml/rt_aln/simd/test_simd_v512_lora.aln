@@ -61,7 +61,7 @@
          (room (if guard (fx* (fx/ (fx+ used (fx+ pg 3)) pg) pg) (fx+ used 4)))
          (size (if guard (fx+ room pg) room))
          (base (if guard (c-mmap 0 size 3 34 -1 0) (c-malloc size))))
-    (must! (and (not (= base 0)) (not (= base -1))) "buffer allocation")
+    (must! (and (not (= base 0)) (not (u64= base 18446744073709551615))) "mmap/malloc buffer allocation failed")
     (must! (or (not guard) (fx= (c-mprotect (ffi-ptr-add base room) pg 0) 0)) "mprotect guard page")
     (let ((p (ffi-ptr-add base (fx- room used))))
       (ffi-write-i32 (ffi-ptr-add p -4) 0 123456789)

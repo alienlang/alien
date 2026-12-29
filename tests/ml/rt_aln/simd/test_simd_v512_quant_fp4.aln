@@ -594,7 +594,7 @@
 ;; Allocate an exact page-end region followed by an inaccessible page.
 (def- guarded ((n i64) (page i64)) -> (pair i64 i64) !ffi
   (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
-    (must! (and (not (= p -1)) (not (= p 0))) "mmap guard")
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed for guard")
     (must! (fx= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect guard")
     (cons p (ffi-ptr-add p (fx- page n)))))
 ;; Check dequant, dot and quant at inaccessible page boundaries.
@@ -1179,7 +1179,7 @@
   (must! (fx= (overlap! api 100 432345564227567616 9223372036854775808 6917529027641081856) 0) "far quant overlap")
   (must! (fx= (mxq-u64! api 9223372036854775808 100 100 13835058055282163712) -1) "far quant negative")
   (let ((base (c-mmap 0 6979321856 3 16418 -1 0)))
-    (if (or (= base -1) (= base 18446744073709551615) (= base 0))
+    (if (or (u64= base 18446744073709551615) (= base 0))
       (progn (print "[SKIP] far mmap refused, over-cap far-mmap cases skipped") 0)
       (let* ((out (ffi-ptr-add base 0))
              (q (ffi-ptr-add base 4096))

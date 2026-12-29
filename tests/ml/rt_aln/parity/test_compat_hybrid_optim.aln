@@ -269,7 +269,7 @@
 ;; A read-only mapping can supply an input, but no verb may write through its borrowed handle.
 (def- test-borrowed ((f Fixture)) -> i64 (!ffi !dyn)
   (let* ((c (fixture-n f)) (st (fixture-st f)) (addr (c-mmap 0 4096 3 34 -1 0)))
-    (if (fx<= addr 0) (error "fixture mmap failed") 0)
+    (if (or (u64= addr 18446744073709551615) (= addr 0)) (error "fixture mmap failed") 0)
     (ffi-write-i32 addr 0 2139095040) ; +inf forces CHECK to write if it accepts the flag.
     (ffi-write-i32 addr 4 7)
     (expect c "protect fixture page" (c-mprotect addr 4096 1) 0)

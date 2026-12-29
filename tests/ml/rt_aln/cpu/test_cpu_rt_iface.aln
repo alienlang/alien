@@ -737,7 +737,7 @@
 ;; f on a copy in shared memory whose first guard bytes are read-only, so it dies at its first write to them. The word
 ;; after the mutex says that it has locked before, else it would first free what it inherited.
 (def- stopped-record ((st rt/RtState) (guard i64) (f any)) -> (list int) (!io !ffi !dyn !try)
-  (let* ((raw (rt/rtstate-raw st)) (page (c-mmap 0 131072 3 33 -1 0)) (rec (fx- (fx+ page 65536) guard))
+  (let* ((raw (rt/rtstate-raw st)) (page (c-mmap 0 131072 3 33 -1 0)) (_c (chk! (and (not (u64= page 18446744073709551615)) (not (= page 0))) "mmap failed for stopped record")) (rec (fx- (fx+ page 65536) guard))
          (_m (rt/rt-memcpy rec (ffi-read-i64-fx raw 120) 320))
          (code (in-child (lambda ()
            (let ((lim (c-calloc 2 8)))
@@ -750,7 +750,7 @@
              t))))
          (w (list (ffi-read-ptr rec 0) (ffi-read-ptr rec 16) (ffi-read-ptr rec 32) (ffi-read-ptr rec 48) (ffi-read-ptr rec 64) (ffi-read-ptr rec 304))))
     (chk! (not (fx= code 0)) "a change writes the guarded words of its record")
-    (c-munmap page 131072)
+    (chk! (fx= (c-munmap page 131072) 0) "munmap stopped record")
     w))
 
 ;; The pool itself must write the states of check-fork-midway in that order. Stopped at the total (guard 16) a removal

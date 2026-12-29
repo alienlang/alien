@@ -97,7 +97,7 @@
 (def- guard ((bytes i64)) -> Guard !ffi
   (let* ((pg (sysconf 30)) (_ok (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)"))
          (body (fx* (fx+ 1 (fx/ bytes pg)) pg)) (size (fx+ body pg)) (base (mmap 0 size 3 34 -1 0)))
-    (must! (not (= base -1)) "mmap")
+    (must! (and (not (u64= base 18446744073709551615)) (not (= base 0))) "mmap failed")
     (must! (fx= (mprotect (fx+ base body) pg 0) 0) "mprotect")
     (make-guard base size (fx- (fx+ base body) bytes))))
 ;; Release all pages, including the protected sentinel page.

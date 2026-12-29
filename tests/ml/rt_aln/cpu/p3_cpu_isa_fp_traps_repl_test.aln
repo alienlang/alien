@@ -114,10 +114,12 @@
 (struct Span (lo i64) (hi i64) (front bool))
 ;; Maps a span with room for n bytes and eight marked words.
 (def- arena ((n i64) (front bool)) -> Span !ffi
-  (let* ((body (fx* (fx/ (fx+ n 65567) 65536) 65536)) (p (c-mmap 0 (fx+ body 131072) 3 34 -1 0)) (lo (fx+ p 65536)))
-    (h/check "map a guarded buffer"
-             (and (fx> p 0) (and (fx= (c-mprotect p 65536 0) 0) (fx= (c-mprotect (fx+ lo body) 65536 0) 0))))
-    (make-span lo (fx+ lo body) front)))
+  (let* ((body (fx* (fx/ (fx+ n 65567) 65536) 65536)) (p (c-mmap 0 (fx+ body 131072) 3 34 -1 0)))
+    (h/check "mmap failed: map a guarded buffer" (and (not (u64= p 18446744073709551615)) (not (= p 0))))
+    (let ((lo (fx+ p 65536)))
+      (h/check "protect a guarded buffer"
+               (and (fx= (c-mprotect p 65536 0) 0) (fx= (c-mprotect (fx+ lo body) 65536 0) 0)))
+      (make-span lo (fx+ lo body) front))))
 ;; Address of an n-byte buffer against the guard that the span selects.
 (def- spot ((s Span) (n i64)) -> i64 (if (span-front s) (span-lo s) (fx- (span-hi s) n)))
 
@@ -1241,7 +1243,7 @@
 ;; signal is let through only while the handler is set, and then the mask is as before.
 (def- wait-retries () -> i64 (!ffi !try)
   (let* ((status (spot (arena 16 nil) 16)) (calls (spot (arena 4 nil) 4)) (cut (c-mmap 0 4096 3 33 -1 0)) (me (c-getpid))
-         (old (spot (arena 128 nil) 128)) (_ (h/check "map a shared counter" (fx> cut 0))) (quick (child-of (lambda () -> i64 7))))
+         (old (spot (arena 128 nil) 128)) (_ (h/check "mmap failed: map a shared counter" (and (not (u64= cut 18446744073709551615)) (not (= cut 0))))) (quick (child-of (lambda () -> i64 7))))
     (kept quick status (lambda () -> i64 (progn
       (h/same "wait after two interruptions" quick
               (uninterrupted (lambda () -> i64 (progn (wb calls 0 (fx+ (rb calls 0) 1)) (if (fx< (rb calls 0) 3) -4 (wait-once quick status)))) 8))

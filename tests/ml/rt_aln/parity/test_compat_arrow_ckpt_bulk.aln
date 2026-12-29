@@ -1387,14 +1387,14 @@
 ;; Runs fork-test! in a process of its own and requires it to report success. The stock runtime never gives back the 272
 ;; bytes that libc allocates for an actor's thread, so in this process Memcheck would count them against the suite.
 (def- fork-test-apart! ((dir str)) -> i64 (!actors !ffi !fs-ro !io !try)
-  (let* ((ok (x-mmap 0 4096 3 33 -1 0)) (pid (x-fork)))
+  (let* ((ok (x-mmap 0 4096 3 33 -1 0)) (_m (check! (and (not (u64= ok 18446744073709551615)) (not (= ok 0))) "mmap failed for fork status")) (pid (x-fork)))
     (if (fx= pid 0)
       (let ((r (xa-try (lambda () (fork-test! dir)))))
         (if (eq (at r 0) 'ok) (ffi-write-i64 ok 0 1) (print (str (at r 1))))
         (x-exit 0))
       (x-waitpid pid 0 0))
     (check! (and (fx> pid 0) (fx= (ffi-read-i64-fx ok 0) 1)) "background checkpoints beside allocating threads")
-    (x-munmap ok 4096)
+    (check! (fx= (x-munmap ok 4096) 0) "munmap fork status")
     0))
 
 ;; ---- Borrowed and overlapping tensors, and large handles ----
@@ -1427,7 +1427,7 @@
 ;; Reading a tensor over a read-only page works, and every verb that would write to it refuses. The page faults on a
 ;; write, so a missing check ends the suite.
 (def- borrowed-test! ((dir str)) -> i64 (!ffi !fs !fs-ro)
-  (let* ((st (rt/rt-state-new 1)) (page (x-mmap 0 4096 1 34 -1 0)) (ro (borrowed! st (rt/DT-F32) 2 page)) (h (str ro)) (own (owned! st (rt/DT-F32) "12345678"))
+  (let* ((st (rt/rt-state-new 1)) (page (x-mmap 0 4096 1 34 -1 0)) (_m (check! (and (not (u64= page 18446744073709551615)) (not (= page 0))) "mmap failed for borrowed page")) (ro (borrowed! st (rt/DT-F32) 2 page)) (h (str ro)) (own (owned! st (rt/DT-F32) "12345678"))
          (into "UPLOAD_MULTI_INTO_TEXT") (refused "ERR_INVALID_ARG invalid bulk upload target") (stage "ERR_SESSION_POISONED abandoned staged bulk update"))
     (cio/compat-io-open! st dir nil)
     (check! (equal (used-words (rt/rtstate-raw st) 120 nil) (list 352)) "the session uses header word 352 and no other")
@@ -1455,7 +1455,7 @@
     (check! (eq (car (cio/compat-io-close! st)) 'ok) "end the session")
     (check! (null (used-words (rt/rtstate-raw st) 120 nil)) "an ended session leaves no header word behind")
     (rt/rt-state-destroy! st)
-    (x-munmap page 4096)))
+    (check! (fx= (x-munmap page 4096) 0) "munmap borrowed page")))
 
 ;; Handle of a verb of the paged and mapped table module.
 (def- pfe! ((st rt/RtState) (verb str) (args (list str))) -> str !ffi

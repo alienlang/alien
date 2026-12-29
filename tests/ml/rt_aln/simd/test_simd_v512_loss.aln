@@ -268,7 +268,7 @@
 (def- n-limit ((a Api)) -> i64 !ffi
   (let* ((bytes 4294971392) (p (mmap 0 bytes 0 34 -1 0)) (q (mmap 0 bytes 0 34 -1 0))
          (g (mmap 0 bytes 0 34 -1 0)) (l (buf 8)) (ps (pagesize 30)))
-    (must (and (fx> p 0) (fx> q 0) (fx> g 0)) "n-limit mappings")
+    (must (and (not (or (u64= p 18446744073709551615) (= p 0))) (not (or (u64= q 18446744073709551615) (= q 0))) (not (or (u64= g 18446744073709551615) (= g 0)))) "mmap failed: n-limit mappings")
     (must (and (fx= (mprotect p ps 3) 0) (fx= (mprotect q ps 3) 0) (fx= (mprotect g ps 3) 0)) "n-limit bases")
     (ffi-memset g 165 ps) (ffi-memset l 165 8)
     (must (fx= (element a nil 1073741825 p 1073741825 q 1073741825 1.0 1.0 g 1073741825 l 1) -1)
@@ -441,7 +441,7 @@
     (must (fx> ps 0) "sysconf(_SC_PAGESIZE)")
     (let* ((body (fx* ps (fx/ (fx+ bytes (fx- ps 1)) ps)))
            (total (fx+ body ps)) (base (mmap 0 total 3 34 -1 0)))
-      (must (not (or (= base -1) (= base 18446744073709551615))) "guard mmap")
+      (must (not (or (u64= base 18446744073709551615) (= base 0))) "guard mmap")
       (must (fx= (mprotect (fx+ base body) ps 0) 0) "guard mprotect")
       (cons base total))))
 

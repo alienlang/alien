@@ -465,7 +465,7 @@
 (def- guard ((page i64) (n i64)) -> i64 !ffi
   (must (and (fx> n 0) (fx<= n page)) "guard size")
   (let ((p (c-mmap 0 (fx* 2 page) 3 34 -1 0)))
-    (must (and (not (= p 0)) (not (= p -1))) "mmap guard")
+    (must (and (not (= p 0)) (not (u64= p 18446744073709551615))) "mmap failed for guard")
     (must (= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect guard")
     (ffi-ptr-add p (fx- page n))))
 

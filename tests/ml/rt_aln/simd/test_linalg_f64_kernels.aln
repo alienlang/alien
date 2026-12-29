@@ -67,7 +67,7 @@
   (if (null sizes) (funcall f ps)
     (let* ((n (car sizes)) (bytes (fx* 4 (if (= n 0) 1 n))) (span (fx* pg (fx/ (fx+ bytes (fx- pg 1)) pg)))
            (total (fx+ span (fx* 2 pg))) (base (c-mmap 0 total 0 34 -1 0)))
-      (must! (not (= base -1)) "mmap")
+      (must! (and (not (u64= base 18446744073709551615)) (not (= base 0))) "mmap failed")
       (unwind-protect
         (let ((data (ffi-ptr-add base pg)))
           (must! (= (c-mprotect data span 3) 0) "mprotect(PROT_READ | PROT_WRITE)")

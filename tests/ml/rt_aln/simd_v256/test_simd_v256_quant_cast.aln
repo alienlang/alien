@@ -664,20 +664,20 @@
 ;; mmap failure is MAP_FAILED, that is 18446744073709551615 as u64 (-1 as i64).
 (def- guarded ((n i64) (page i64)) -> (pair i64 i64) !ffi
   (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
-    (must! (and (not (= p -1)) (not (= p 0))) "mmap guard MAP_FAILED 18446744073709551615")
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap guard MAP_FAILED 18446744073709551615")
     (must! (fx= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect guard")
     (cons p (ffi-ptr-add p (fx- page n)))))
 ;; Allocate an exact page-start region preceded by an inaccessible page.
 (def- guarded-start ((n i64) (page i64)) -> (pair i64 i64) !ffi
   (let ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)))
-    (must! (and (not (= p -1)) (not (= p 0))) "mmap start guard MAP_FAILED 18446744073709551615")
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap start guard MAP_FAILED 18446744073709551615")
     (must! (fx= (c-mprotect p page 0) 0) "mprotect start guard")
     (cons p (ffi-ptr-add p page))))
 ;; Prove a PROT_NONE page really faults: a child with RLIMIT_CORE = 0 dies
 ;; with SIGSEGV when it writes to the guard, and the parent checks the signal.
 (def- guard-child! ((page i64)) -> i64 (!ffi !io !dyn)
   (let* ((p (c-mmap 0 (fx* page 2) 3 34 -1 0)) (status (buf 4)) (rl (buf 16)))
-    (must! (and (not (= p -1)) (not (= p 0))) "mmap sigsegv guard MAP_FAILED 18446744073709551615")
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap sigsegv guard MAP_FAILED 18446744073709551615")
     (must! (fx= (c-mprotect p page 0) 0) "mprotect sigsegv guard")
     (print "[TEST] PROT_NONE guard faults with SIGSEGV in a RLIMIT_CORE=0 child")
     (let ((pid (c-fork)))

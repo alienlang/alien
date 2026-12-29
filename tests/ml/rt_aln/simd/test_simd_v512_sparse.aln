@@ -35,7 +35,7 @@
          (used (if (fx> n 0) n 1))
          (data (fx* pg (fx/ (fx+ used (fx- pg 1)) pg)))
          (size (fx+ data pg)) (base (c-mmap 0 size 3 34 -1 0)))
-    (check (and (not (= base -1)) (not (= base 0))) "mmap")
+    (check (and (not (u64= base 18446744073709551615)) (not (= base 0))) "mmap failed")
     (let ((end (ffi-ptr-add base data)))
       (check (= (c-mprotect end pg 0) 0) "mprotect")
       (make-guard base (ffi-ptr-add end (fx- 0 used)) size))))

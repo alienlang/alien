@@ -69,7 +69,7 @@
          (_ (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)"))
          (usable (fx* pg (fx/ (fx+ bytes (fx+ 3 pg)) pg))) (size (fx+ usable pg))
          (base (c-mmap 0 size 3 34 -1 0)))
-    (must! (and (not (= base -1)) (not (= base 0))) "mmap")
+    (must! (and (not (u64= base 18446744073709551615)) (not (= base 0))) "mmap failed")
     (must! (fx= (c-mprotect (ffi-ptr-add base usable) pg 0) 0) "mprotect guard page")
     (let ((data (ffi-ptr-add base (fx- usable bytes))))
       (ffi-write-i32 data -4 123456789)

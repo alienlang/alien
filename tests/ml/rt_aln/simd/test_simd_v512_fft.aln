@@ -123,7 +123,7 @@
          (used (fx* page (fx/ (fx+ bytes (fx- page 1)) page)))
          (length (fx+ used page))
          (base (c-mmap 0 length 3 34 -1 0)))
-    (must! (not (= base -1)) "mmap")
+    (must! (and (not (u64= base 18446744073709551615)) (not (= base 0))) "mmap failed")
     (must! (fx= (c-mprotect (ffi-ptr-add base used) page 0) 0) "mprotect")
     (make-guard base (ffi-ptr-add base (fx- used bytes)) length)))
 

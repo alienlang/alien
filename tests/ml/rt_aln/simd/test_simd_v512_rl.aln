@@ -123,10 +123,11 @@
 ;; sysconf ID 30 for _SC_PAGESIZE and mmap flags MAP_PRIVATE|MAP_ANONYMOUS.
 (def- alloc-guard! ((bytes i64) (page i64)) -> i64 !ffi
   (must! (and (fx> bytes 0) (fx<= bytes page)) "guarded length")
-  (let* ((p (c-mmap 0 (fx* 2 page) 3 34 -1 0)) (next (fx+ p page)))
-    (must! (not (= p -1)) "mmap failed")
-    (must! (= (c-mprotect next page 0) 0) "mprotect failed")
-    (fx- next bytes)))
+  (let ((p (c-mmap 0 (fx* 2 page) 3 34 -1 0)))
+    (must! (and (not (u64= p 18446744073709551615)) (not (= p 0))) "mmap failed")
+    (let ((next (fx+ p page)))
+      (must! (= (c-mprotect next page 0) 0) "mprotect failed")
+      (fx- next bytes))))
 
 ;; Release the original malloc/mmap owner, never just the payload address.
 (def- release! ((p i64) (bytes i64) (page i64)) -> i64 !ffi

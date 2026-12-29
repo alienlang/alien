@@ -148,7 +148,7 @@
 ;; Maps one buffer of body bytes between two PROT_NONE pages and returns its address.
 (def- map-guarded ((page i64) (body i64)) -> i64 !ffi
   (let ((p (v256-c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
-    (must! (not (or (= p -1) (= p 18446744073709551615) (= p 0))) "mmap failed")
+    (must! (not (or (u64= p 18446744073709551615) (= p 0))) "mmap failed")
     (must! (fx= (v256-c-mprotect (fx+ p page) body 3) 0) "mprotect failed") ;; freestanding probe
     (fx+ p page)))
 
@@ -163,7 +163,7 @@
 (def- close-mem! ((m Mem) (i i64)) -> i64 !ffi
   (if (fx= i 6) 0
     (progn
-      (v256-c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m))))
+      (must! (fx= (v256-c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m)))) 0) "munmap failed")
       (close-mem! m (fx+ i 1)))))
 
 ;; Address of n bytes in buffer i, touching the page after it (side 0) or the one before it (side 1).
@@ -980,7 +980,7 @@
              (cat (arm-name arm) " RMSNorm 32768x32769 must return -1 without crashing"))
       (must! (fx= 1 (huge-child! (arm-rms arm) 1073741824 2 base base hw))
              (cat (arm-name arm) " RMSNorm 1073741824x2 must return -1 without crashing"))
-      (v256-c-munmap base 4096) (v256-c-munmap hw 4096))
+      (must! (and (fx= (v256-c-munmap base 4096) 0) (fx= (v256-c-munmap hw 4096) 0)) "munmap failed"))
     (let* ((n 17) (tb (fx* n 4)) (x1 (place m 1 tb 0)) (w1 (place m 2 tb 0)) (y1 (place m 0 tb 0)))
       (set-all! x1 0 n 1.0) (set-all! w1 0 n 1.0) (f32! x1 16 1.0e20)
       (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
@@ -1033,7 +1033,7 @@
 
 ;; Maps n bytes of zeros for a benchmark operand.
 (def- big ((n i64)) -> i64 !ffi
-  (let ((p (v256-c-mmap 0 n 3 34 -1 0))) (must! (not (or (= p -1) (= p 18446744073709551615) (= p 0))) "out of memory") p))
+  (let ((p (v256-c-mmap 0 n 3 34 -1 0))) (must! (not (or (u64= p 18446744073709551615) (= p 0))) "out of memory") p))
 
 ;; Maps two PROT_NONE pages 9 GiB apart and returns the first. Huge-cap calls pass the
 ;; first pointer for dst and x and the second (base plus 9663676416) for w, so any read
@@ -1041,9 +1041,9 @@
 ;; pointer would be rejected by the dst==w overlap rule for rows > 1 and mask the rows*n cap.
 (def- huge-region! () -> i64 !ffi
   (let ((base (v256-c-mmap 0 4096 0 34 -1 0)))
-    (must! (not (or (= base -1) (= base 18446744073709551615) (= base 0))) "huge-region mmap failed")
+    (must! (not (or (u64= base 18446744073709551615) (= base 0))) "huge-region mmap failed")
     (let ((w (v256-c-mmap (fx+ base 9663676416) 4096 0 34 -1 0)))
-      (must! (not (or (= w -1) (= w 18446744073709551615) (= w 0))) "huge-region mmap w failed")
+      (must! (not (or (u64= w 18446744073709551615) (= w 0))) "huge-region mmap w failed")
       (must! (fx= w (fx+ base 9663676416)) "huge-region mmap hint not honored")
       base)))
 
@@ -1058,7 +1058,7 @@
        (let* ((status (big 8))
               (got (v256-c-waitpid pid status 0))
               (ok (and (fx= got pid) (fx= (ffi-read-i32 status 0) 0))))
-         (v256-c-munmap status 8)
+         (must! (fx= (v256-c-munmap status 8) 0) "munmap failed")
          (if ok 1 0))))))
 
 ;; Spans ending exactly at 2^64 do not wrap and are accepted: the kernel then crashes on the wild pointer.
@@ -1072,7 +1072,7 @@
        (let* ((status (big 8))
               (got (v256-c-waitpid pid status 0))
               (st (ffi-read-i32 status 0)))
-         (v256-c-munmap status 8)
+         (must! (fx= (v256-c-munmap status 8) 0) "munmap failed")
          (if (and (fx= got pid) (fx= (fxand st 127) 11)) 1 0))))))
 (def- exact-end-rms! ((f i64) (x i64) (w i64)) -> i64 !ffi
   (let ((pid (v256-c-fork)))
@@ -1083,7 +1083,7 @@
        (let* ((status (big 8))
               (got (v256-c-waitpid pid status 0))
               (st (ffi-read-i32 status 0)))
-         (v256-c-munmap status 8)
+         (must! (fx= (v256-c-munmap status 8) 0) "munmap failed")
          (if (and (fx= got pid) (fx= (fxand st 127) 11)) 1 0))))))
 
 ;; Times one call in nanoseconds.
@@ -1211,7 +1211,7 @@
 
 ;; Unmaps (address size) pairs of a flat list.
 (def- unmap-all! ((xs (list i64))) -> i64 !ffi
-  (if (null xs) 0 (progn (v256-c-munmap (car xs) (cadr xs)) (unmap-all! (cddr xs)))))
+  (if (null xs) 0 (progn (must! (fx= (v256-c-munmap (car xs) (cadr xs)) 0) "munmap failed") (unmap-all! (cddr xs)))))
 
 ;; Times both arms on one and eight threads.
 (def- bench! ((wide Arm) (base Arm) (long bool)) -> i64 (!io !actors !ffi !try !dyn)
@@ -1343,7 +1343,7 @@
                        (fx= 1 (huge-child! rms 32768 32769 capBase capBase capHW))
                        (fx= 1 (ovl! ovl 4294967296 4294967296 4294967296 1))))
            (caught (if (fx= kind 0) (not vals) (not (and vals argok)))))
-      (v256-c-munmap capBase 4096) (v256-c-munmap capHW 4096)
+      (must! (and (fx= (v256-c-munmap capBase 4096) 0) (fx= (v256-c-munmap capHW 4096) 0)) "munmap failed")
       (unmap-all! (list a 8192 b 8192 c 8192 d 8192 w 8192 z 8192 ty 8192 nfA 8192 nfB 8192 nfC 8192 nfR 8192))
       (if caught 1 0))))
 
