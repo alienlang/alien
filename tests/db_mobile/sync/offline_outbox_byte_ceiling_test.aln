@@ -1,6 +1,55 @@
 ;;; Keep the full-size register WAL and checkpoint in a separate WASI instance.
+;;; Small checks of equal-version values, name bytes and records behind a seal run before it.
+(import db_mobile.log :as adml)
 (import offline_outbox :as mo)
 (import offline_outbox_fixtures :as f)
+(import result :as res)
+;; Of two values with the same version, hi must win in either order of arrival and after a restart.
+(def- wins? ((lo str) (hi str)) -> bool
+  (let* ((ver (f/stamp 5)) (a (mo/make-lwwentry ver lo)) (b (mo/make-lwwentry ver hi))
+         (up (f/remote (f/remote (f/fresh) "k" ver lo 9 10) "k" ver hi 9 10))
+         (down (f/remote (f/remote (f/fresh) "k" ver hi 9 10) "k" ver lo 9 10)))
+    (and (equal (mo/lww-entry-join a b) b) (equal (mo/lww-entry-join b a) b)
+         (equal (mo/mo-get-lww up "k") (res/Some b)) (equal (mo/mo-get-lww down "k") (res/Some b))
+         (equal (mo/mo-get-lww (f/again up) "k") (res/Some b)))))
+;; The first different byte decides, as an unsigned number, in short values and in an 8-byte block.
+;; A longer value beats its own prefix.
+(def- ties () -> bool
+  (f/cases wins? 2 ("a" "b") ("abz" "aca") ("~" (f/accent)) ("abcdefgz" "abcdefha")
+    ("abcdefgh~" (cat "abcdefgh" (f/accent))) ("" "a") ("ab" "abc") ("abcdefgh" "abcdefgha")))
+;; Both an 8-byte device name and an 8-byte operation ID with byte b at offset i are refused, or
+;; neither.
+(def- block-is? ((want bool) (b i64) (i i64)) -> bool
+  (let* ((s "abcdefgh") (name (cat (sub s 0 i) (f/one b) (sub s (fx+ i 1) 8))))
+    (and (f/refused? want (mo/mo-init name 1 "ADML0001"))
+         (f/refused? want (mo/mo-enqueue-op (f/fresh) name "k" "g" 1 "p")))))
+;; Bytes 32 and 126 are the first and last printable ones. Their neighbors are refused at every
+;; offset.
+(def- blocks ((i i64)) -> bool
+  (or (fx= i 8)
+      (and (f/cases block-is? 3 (nil 32 i) (t 31 i) (nil 126 i) (t 127 i) (t 128 i))
+           (blocks (fx+ i 1)))))
+;; Restart from one checkpoint frame that holds body.
+(def- reload ((body str)) -> (res/Result f/St mo/MoErr)
+  (let ((op (adml/ADML-OP-CHECKPOINT-MARKER)))
+    (mo/mo-recover-from-wal "d" 1 "ADML0001"
+      (cat (f/wal (f/fresh)) (f/ok (adml/adml-frame-encode "ADML0001" op 1 body))))))
+;; A seal over c counters.
+(def- seal ((c i64)) -> str
+  (cat "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,"
+       "\"a\":0,\"p\":0,\"l\":0,\"c\":" (str c) "}"))
+;; A seal is the last record of its frame, even when a second seal with the right count follows.
+(def- seals () -> bool
+  (let* ((ctr "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}") (good (reload (cat ctr "\n" (seal 1))))
+         (late? (lambda ((body str)) -> bool
+                  (match (reload body)
+                    ((res/Ok _) nil)
+                    ((res/Err e) (equal (mo/mo-err-msg e)
+                                        (cat "offline-outbox: corrupt frame: opcode/tag mismatch, "
+                                             "extra field or misplaced seal")))))))
+    (and (f/ok? good) (fx= (mo/mo-get-max (f/ok good) "k" 0) 5) (f/ok? (reload (seal 0)))
+         (late? (cat (seal 0) "\n" ctr "\n" (seal 1))) (late? (cat ctr "\n" (seal 1) "\n" (seal 1)))
+         (late? (cat (seal 0) "\n" ctr)))))
 ;; Fill a generation to the user-write ceiling, the log limit minus the 96 KiB reserve.
 ;; Two live large values require separate checkpoint frames.
 (def- byte-ceiling () -> bool (let* ((start (f/push (f/fresh) "one")) (value (f/copies 65 3000000)) (a (f/lww start "a" value 100))
@@ -14,4 +63,5 @@
          (f/err? (mo/mo-recover-from-wal "d" 1 "ADML0002" (sub raw 0 (fx- (len raw) 1))))
          (fx= (mo/mo-pending-count (f/ack r "one" 1)) 0))))
 ;; The runner checks the printed result, not just the process exit code.
-(def main () -> i64 (if (byte-ceiling) 0 8))
+(def main () -> i64
+  (cond ((not (ties)) 1) ((not (blocks 0)) 2) ((not (seals)) 3) ((not (byte-ceiling)) 8) (t 0)))

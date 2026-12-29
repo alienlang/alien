@@ -1,10 +1,41 @@
-;;; Group 5: create, open and destroy in the storage simulator, with flush and probe counts.
+;;; Group 5: create, open and destroy in the storage simulator, with flush and probe counts, a
+;;; failed flush after a reboot, and manifest slots that differ from .created in one field.
 
 (module step_cases.store_lifecycle
   (import db_mobile.store :as st)
   (import step_cases.store_kit :only (steps chk all= perr= fails patch ed1 ed2 mk-slot mk-gen created stable
-      fill-quar native-fs create open-rw open-any open-ro destroy seed pend))
+      fill-quar native-fs create open-rw open-any open-ro destroy degraded-p seed pend dur))
   (export g-sim-core)
+
+  ;; A slot must have the mode and the class of .created. The slot (2 2), which has both, is the
+  ;; control.
+  (def- slot-durability-ok ((f1 st/SimFs)) -> bool
+    (let ((put-slot (lambda ((mode i64) (cls i64)) -> st/SimFs
+                      (seed f1 "notes" (ed1) "manifest.0" (mk-slot 1 mode cls 1048576)))))
+      (and (chk "a slot with the mode and class of .created opens for writing"
+                (perr= (open-rw (put-slot 2 2) "notes") 0))
+           (chk "a slot that differs only in its mode is corrupt (6)"
+                (perr= (open-any (put-slot 1 2) "notes") 6))
+           (chk "a slot that differs only in its class is corrupt (6)"
+                (perr= (open-any (put-slot 2 1) "notes") 6)))))
+
+  ;; A failed flush leaves the mark of boot 1. After a reboot that mark blocks nothing, so a
+  ;; failed flush of boot 2 must replace it. Otherwise a second process of boot 2 could write to
+  ;; an edition whose lost pages look clean.
+  (def- reboot-mark-ok ((f1 st/SimFs)) -> bool
+    (chk "a failed flush after a reboot replaces the mark of the earlier boot"
+         (steps ((old (open-any (st/sim-set-fail-flush f1 1) "notes"))
+                 (:let f-old (st/simopenres-fs old))
+                 (m1 (st/admf-decode (dur f-old "notes" (ed1) ".write-failed") (ed1) "notes"))
+                 (:check (equal (st/writefailedrec-boot-id m1) "boot-1"))
+                 (:let f2 (st/sim-reboot f-old t "boot-2"))
+                 (:check (perr= (open-rw f2 "notes") 0))
+                 (bad (fails (open-rw (st/sim-set-fail-flush f2 1) "notes") 7))
+                 (m2 (st/admf-decode (dur bad "notes" (ed1) ".write-failed") (ed1) "notes"))
+                 (:let proc2 (st/sim-crash bad nil))
+                 (:check (and (perr= (open-rw proc2 "notes") 8) (degraded-p proc2 "notes"))))
+                (and (equal (st/writefailedrec-boot-id m2) "boot-2")
+                     (perr= (open-rw (st/sim-reboot bad t "boot-3") "notes") 0)))))
 
   ;; Group 5: name-level lifecycle, edition-scoped flushes, real admn-select, heap-budget check, none zero-flush/probe,
   ;; multi-edition invariants, and lost-writeback hazard.
@@ -53,4 +84,6 @@
                   (and (equal (pend f "notes" (ed1) "genesis.adms") "")
                        ;; 1st write fault (before .created) -> StoreQuotaFull (10); 5th write (.stable) -> 7!
                        (perr= (create (st/sim-set-fail-write fs0 1) "notes" (ed1) 2 2) 10)
-                       (perr= (create (st/sim-set-fail-write fs0 5) "notes" (ed1) 2 2) 7))))))))
+                       (perr= (create (st/sim-set-fail-write fs0 5) "notes" (ed1) 2 2) 7))))
+           (steps ((f1 (create fs0 "notes" (ed1) 2 2)))
+             (and (slot-durability-ok f1) (reboot-mark-ok f1)))))))

@@ -1,13 +1,18 @@
 ;;; Groups 24, 25 and 29: merges across blocks, over damaged blocks, and the blocks that each read verifies.
+;;; Group 25 also reads damaged columns, scans past too many deleted rows and encodes keys that
+;;; are no i61.
 
 (module query.row_seg_view_merges
   (import result :as res)
   (import db.types :as dbt)
+  (import db_mobile.validate :as val)
   (import db_mobile.codec :as cd)
+  (import db_mobile.proto :as pr)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
-  (import query.row_seg_view_checks :only (expect check-steps all-of ok= bad-record-p gen rep-str patch))
-  (import query.row_seg_view_fixtures :only (mk-row2))
+  (import query.row_seg_view_checks :only (expect check-steps all-of ok= bad-record-p ok-str gen
+      rep-str u32s patch))
+  (import query.row_seg_view_fixtures :only (col mk-tbl2 mk-row2 adsc-of v2-of))
   (import query.row_seg_view_lazy :only (Lazy make-lazy lazy-view lazy-adsc tags-v2 lazy-open merge-lazy payload-p
       tombs-of))
   (export g-merge-across-blocks g-merge-corrupt-blocks g-merge-progress)
@@ -85,7 +90,7 @@
                       (equal (vv/vblkresult-corrupt-id hit) (rsv/rowsegview-id (lazy-view z)))))
          (:check (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hit) 2)))
         (and (not (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hit) 3))
-             (merge-to-boundary-ok)))))
+             (merge-to-boundary-ok) (columns-ok) (skip-limit-ok) (delta-keys-ok)))))
 
   ;; Row 1 ends exactly at the end of block 0. A merge that hides row 2 must not touch the damaged block 1.
   (def- merge-to-boundary-ok () -> bool
@@ -98,6 +103,116 @@
            ;; The last offset lies in block 0 too, so only row 2 needs block 1.
            (payload-p (merge-lazy z (map) (tombs-of 2 2 (map)))
                       (tags-v2 (list (mk-row2 1 (rep-str "e" w ""))))))))
+
+  ;; ADSC bytes of table 3, which has every column type. Its key is the second column. The columns
+  ;; blob and tag hold up to 4 bytes.
+  (def- cells-adsc () -> str
+    (let ((none (val/col-limit-none)) (four (val/col-limit-bytes 4))
+          (cols (list (col "n" 'i64 nil) (col "id" 'i64 nil) (col "x" 'f64 nil)
+                      (col "flag" 'bool nil) (col "blob" 'bytes nil) (col "tag" 'str nil))))
+      (adsc-of (val/make-mobiletable (dbt/make-tableschema 3 "cells" 1 "id" cols nil 'local)
+                                     (vec 1 2 3 4 5 6) (vec none none none none four four)
+                                     (val/SyncLocal) nil 0))))
+
+  ;; Row k of table 3, whose first column never equals the key, with column i replaced by v.
+  (def- cells-row ((k i64) (i i64) (v dbt/DbVal)) -> dbt/DbRow
+    (dbt/make-dbrow k (vec-set (vec (dbt/DbInt 7) (dbt/DbInt k) (dbt/DbReal 1.5) (dbt/DbBool nil)
+                                    (dbt/DbBytes "ab") (dbt/DbText "ab")) i v)))
+
+  ;; The live delta row with key 2 that the overlay merge adds.
+  (def- cells-delta () -> dbt/DbRow (cells-row 2 0 (dbt/DbInt 8)))
+
+  ;; Store row 1 with column i replaced by v and the bytes b at offset at of its span. Return the
+  ;; point reply, the merge without an overlay and the merge with a live delta row, or nil when
+  ;; the segment does not open.
+  (def- cells-reads ((i i64) (v dbt/DbVal) (at i64) (b str)) -> (list (res/Result str cd/CodecErr))
+    (let* ((adsc (cells-adsc)) (pay (v2-of adsc 3 (list (cells-row 1 i v)))))
+      (check-steps
+        (((res/Ok clean) (rsv/row-seg-open-view pay))
+         (:let ((td (rsv/row-seg-find-table clean 3))))
+         (:check (not (null td)))
+         (:let ((o0 (rsv/rowsegtabledir-data-start td)) (o1 (rsv/rowsegtabledir-data-end td))))
+         ((res/Ok vw) (rsv/row-seg-open-view (patch pay (fx+ o0 at) b)))
+         (:let ((src (lambda ((d (map i64 dbt/DbRow))) -> (list rsv/RowSegSrc)
+                       (list (rsv/make-rowsegsrc 3 vw d (map))))))))
+        (list (rsv/row-seg-encode-get-at-span vw 3 1 o0 o1 (vv/vv-cache-new 1))
+              (rsv/row-seg-encode-merged adsc (src (map)))
+              (rsv/row-seg-encode-merged adsc (src (put (map) 2 (cells-delta))))))))
+
+  ;; Write the protocol values of the columns vs[i..) to out.
+  (def- wire-vals ((vs (vec dbt/DbVal)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i (vec-len vs))
+      out
+      (wire-vals vs (fx+ i 1)
+                 (vec-set out i
+                          (match (vec-ref vs i)
+                            ((dbt/DbNull) (pr/MvNull)) ((dbt/DbBool b) (pr/MvBool b))
+                            ((dbt/DbInt n) (pr/MvInt n)) ((dbt/DbReal x) (pr/MvReal x))
+                            ((dbt/DbText s) (pr/MvStr s)) ((dbt/DbBytes b) (pr/MvBytes b)))))))
+
+  ;; The point reply of a row as the protocol encoder writes it between the header and CRC of a
+  ;; message.
+  (def- reply-of ((r dbt/DbRow)) -> str
+    (let* ((vs (dbt/dbrow-vals r))
+           (cols (pr/MvList (wire-vals vs 0 (vec-make (vec-len vs) (pr/MvNull)))))
+           (row (pr/MvList (vec (pr/MvInt (dbt/dbrow-pk r)) cols)))
+           (msg (ok-str (pr/admr-encode 0 (pr/MvList (vec (pr/MvBool t) row))))))
+      (sub msg 16 (fx- (len msg) 4))))
+
+  ;; True iff the point reply and both merges keep row 1 of table 3 unchanged when its column i
+  ;; holds v.
+  (def- kept-p ((i i64) (v dbt/DbVal)) -> bool
+    (let ((rs (cells-reads i v 0 "")) (row (cells-row 1 i v)) (adsc (cells-adsc)))
+      (and (fx= (len rs) 3) (ok= (nth 0 rs) (reply-of row))
+           (ok= (nth 1 rs) (v2-of adsc 3 (list row)))
+           (ok= (nth 2 rs) (v2-of adsc 3 (list row (cells-delta)))))))
+
+  ;; True iff the point reply and both merges refuse row 1 of table 3 with that column and bytes.
+  (def- refused-p ((i i64) (v dbt/DbVal) (at i64) (b str)) -> bool
+    (all-of (cells-reads i v at b) (lambda (r) (bad-record-p r))))
+
+  ;; The number in x starts at byte 21 of the row, and the value of flag is byte 30.
+  (def- columns-ok () -> bool
+    (let ((x (dbt/DbReal 1.5)) (off (dbt/DbBool nil)) (big 1.7976931348623157e308))
+      (and (kept-p 3 off) (kept-p 3 (dbt/DbBool t))
+           (all-of (list 2 255) (lambda (b) (refused-p 3 off 30 (bytes-byte b))))
+           (refused-p 1 (dbt/DbInt 9) 0 "")
+           ;; The largest finite numbers, then infinity, minus infinity, and NaN with either sign.
+           (kept-p 2 (dbt/DbReal big)) (kept-p 2 (dbt/DbReal (f64- 0.0 big)))
+           (all-of (list 2146435072 4293918720 2146959360 4294443008)
+                   (lambda (hi) (refused-p 2 x 21 (u32s (list 0 hi)))))
+           ;; Text in blob and bytes in tag, then both at their limit and one byte over it.
+           (refused-p 4 (dbt/DbText "ab") 0 "") (refused-p 5 (dbt/DbBytes "ab") 0 "")
+           (kept-p 4 (dbt/DbBytes "abcd")) (refused-p 4 (dbt/DbBytes "abcde") 0 "")
+           (kept-p 5 (dbt/DbText "abcd")) (refused-p 5 (dbt/DbText "abcde") 0 ""))))
+
+  ;; Rows 2 and 3 of 4 are deleted. A scan that may skip both returns rows 1 and 4. One that may
+  ;; skip a single row stops with no rows at all, although it had read row 1. Each row takes 17 of
+  ;; the 100 bytes.
+  (def- skip-limit-ok () -> bool
+    (check-steps
+      (((res/Ok vw) (rsv/row-seg-open-view (tags-v2 (gen 1 4 (lambda (k) (mk-row2 k "a")) nil))))
+       (:let ((tombs (tombs-of 2 3 (map))) (vc (vv/vv-cache-new 1))
+              (scan (lambda ((n i64))
+                      (vv/vblkresult-val
+                        (rsv/row-seg-range-metered-vcache vw 2 (map) tombs 1 4 10 n 100 vc)))))))
+      (and (ok= (scan 2) (cons (list (mk-row2 1 "a") (mk-row2 4 "a")) (cons 2 66)))
+           (ok= (scan 1) (cons nil (cons -1 83))))))
+
+  ;; Encode one delta row with key pk, without a stored segment. Its map key is the signed word
+  ;; hi:lo.
+  (def- delta-key ((lo i64) (hi i64) (pk i64)) -> (res/Result str cd/CodecErr)
+    (let* ((k (bytes-i64-at (u32s (list lo hi)) 0)) (delta (put (map) k (mk-row2 pk "a"))))
+      (rsv/row-seg-encode-merged (adsc-of (mk-tbl2 64))
+                                 (list (rsv/make-rowsegsrc 2 nil delta (map))))))
+
+  ;; Both ends of the i61 range are keys. A map key one step beyond either end does not fit an
+  ;; i64, and the encoder refuses it as a bad argument instead of trapping.
+  (def- delta-keys-ok () -> bool
+    (let ((low -1152921504606846976) (high 1152921504606846975))
+      (and (res/ok-p (delta-key 0 4026531840 low)) (res/ok-p (delta-key 4294967295 268435455 high))
+           (expect (res/Err (cd/CodecBadArg)) (delta-key 4294967295 4026531839 low) t)
+           (expect (res/Err (cd/CodecBadArg)) (delta-key 0 268435456 high) t))))
 
   ;; Merge table 2 of z like merge-lazy, starting from the cache vc.
   (def- merge-from ((z Lazy) (vc vv/VerifiedCache) (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)))
