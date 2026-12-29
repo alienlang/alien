@@ -11,6 +11,7 @@
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
   (import step_cases_profiles.profiles_requests)
+  (import step_cases_profiles.profiles_core)
   (export test-vector-step-clears-meta test-vector-reply-bytes)
 
   ;; The core metadata that one step leaves for the layers above it.
@@ -36,6 +37,7 @@
            (promote (fx/f-call st (wire/maintain (list 23 2))))
            (fast (fx/f-call st (vec-search v 5 nul nul)))
            (filt (fx/f-call st (vec-search v 5 (wire/one-int 10) nul)))
+           (raw-read (fx/f-call inserted (wire/get-note 10)))
            (cleared (lambda ((name str) (req wire/Request) (want i64)) -> bool
                       (fx/cases (lambda ((from fstep/FullState)) -> bool
                                   (let ((r (fx/f-call from req)))
@@ -50,6 +52,10 @@
            (fx/chk "vec put 20 returns two live vectors" (and (wire/ok (cdr put2)) (fx= (fx/list-int (cdr put2) 0) 2)))
            (fx/check-count "unfiltered vector search returns both puts" (cdr fast) 0 2)
            (fx/check-count "filtered vector search returns one put" (cdr filt) 0 1)
+           (check-note "raw read of row 10" (cdr raw-read) 10 "a" 1)
+           (fx/chk "a raw read clears step metadata" (equal (step-meta (car raw-read)) (vec 0 0 0)))
+           (fx/check-count "a raw read keeps the vectors"
+             (cdr (fx/f-call (car raw-read) (vec-search v 5 nul nul))) 0 2)
            (fx/chk "a staged write leaves its LSN" (equal (step-meta staged) (vec 2 0 0)))
            (fx/chk "a published insert leaves its operation" (equal (step-meta inserted) (vec 0 1 0)))
            (fx/chk "a published delete leaves its operation and key" (equal (step-meta deleted) (vec 0 1 1)))
@@ -91,11 +97,16 @@
                           (wire/put-vector 2 -7 (lane 1.7320507764816284) 1)
                           (wire/put-vector 2 big (lane 0.3333333432674408) 1))))
            (st (car ready)) (q (lane 1.4142135381698608))
+           (cosine-reg (fx/f-call st (wire/maintain (list 20 3 2 4 4194304 1))))
+           (cosine (fx/f-call (car cosine-reg) (wire/put-vector 3 40 (lane 2.0) 1)))
            (allow (sc/i64-list-to-mv (list big -7))) (keys (sc/i64-list-to-mv (list 40 -7)))
            (hit1 (hit -7 -2.4494896568979385)) (hit2 (hit big -0.4714045267722362)))
       (and (fx/check-ok "vector reply setup" (cdr ready))
            (check-reply "plain reply" st (vec-search q 3 nul nul)
              (vec hit1 hit2 (hit 40 1.9999999315429164)))
+           (fx/check-int "cosine register" (cdr cosine-reg) 0 3)
+           (fx/check-int "cosine put" (cdr cosine) 0 1)
+           (check-reply "cosine reply" (car cosine) (vec-search-sid 3 q 3 nul nul) (vec (hit 40 0.0)))
            (check-reply "filtered reply" st (vec-search q 3 allow nul) (vec hit1 hit2))
            (check-reply "hybrid reply" st (vec-search q 3 nul keys)
              (vec (hit -7 0.03252247488101534) (hit 40 0.032266458495966696)

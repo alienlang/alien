@@ -1,10 +1,15 @@
-;;; tests/db_mobile/query/vector_test_domain.aln -- Group 1: input validation, shard capacities, exact byte budgets
-;;; and scalar kernels.
+;;; tests/db_mobile/query/vector_test_domain.aln -- Group 1: input validation, shard capacities,
+;;; exact byte budgets, scalar kernels and the bounds of snapshots and restored shards.
 
 (module vector_test_domain
   (import result :as res)
+  (import macros :only (let-result))
   (import db_mobile.vector :as vc)
-  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar put-initial canon4))
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
+  (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar get-vec-ok
+                                      put-initial sidecar canon4 del-vec-range))
+  (import vector_test_segment :only (with-crc))
   (export g-domain-kernel-and-cap)
 
   ;; Match dimension and lane errors, cosine floor boundaries, and positive zero bits after demotion.
@@ -62,9 +67,68 @@
              (f64< (if (f64< aligned 0.0) (f64- 0.0 aligned) aligned) 1.0e-6)
              (f64= (vc/vec-scalar-dist (vc/MetricCosine) 4 c d) 1.0)))))
 
-  ;; Group 1: Validation, padded shard counts, exact budgets and scalar kernels.
+  ;; Append one-lane rows i..n, each with its key as its lane.
+  (def- add-rows ((ix vseg/AdmvIndex) (i i64) (n i64)) -> (res/Result vseg/AdmvIndex vc/VecErr)
+    (if (fx> i n) (res/Ok ix)
+      (let-result (res/Ok res/Err)
+          ((next (vseg/admv-insert ix i (vec (f64 i)) (vc/make-vectoken i 1))))
+        (add-rows next (fx+ i 1) n))))
+
+  ;; An L2 snapshot index of n rows with all of them in its graph.
+  (def- snapshot ((n i64)) -> (res/Result vseg/AdmvIndex vc/VecErr)
+    (let-result (res/Ok res/Err) ((empty (vseg/admv-index-new 1 1 (vc/MetricL2) 1 4 16))
+                                  (ix (add-rows empty 1 n)))
+      (res/Ok (vseg/admv-compact ix))))
+
+  ;; Three rows leave a gap after the lanes, the levels and the key tables. The eager decoder
+  ;; refuses a nonzero byte in each, even under a valid checksum. A search refuses a beam below 1,
+  ;; also a negative one.
+  (def- snapshot-bounds-p () -> bool
+    (with-ok ((ix (snapshot 3)))
+      (let* ((raw (vseg/admv-encode ix)) (goff (bytes-u32-at raw 52)) (toff (bytes-u32-at raw 60)))
+        (and (code-is-p (vseg/admv-decode-eager raw) 0)
+             (all-cases-p (list (fx- goff 1) (fx+ goff 3) (fx- toff 1))
+               (lambda ((off i64)) -> bool
+                 (let ((body (cat (sub raw 0 off) (bytes-byte 1)
+                                  (sub raw (fx+ off 1) (fx- (len raw) 4)))))
+                   (code-is-p (vseg/admv-decode-eager (with-crc body)) 6))))
+             (all-cases-p (list (cons 1 0) (cons 0 1) (cons -1 1))
+               (lambda ((row (pair i64 i64))) -> bool
+                 (code-is-p (vseg/admv-search ix (vec 1.0) 1 (car row) t nil) (cdr row))))))))
+
+  ;; More than a quarter of the rows must be deleted before a mapped shard is rebuilt: 1 of 7 isn't
+  ;; enough, 2 of 7 is.
+  (def- mapped-rebuild-ratio-p () -> bool
+    (with-ok ((ix (snapshot 7))
+              (view (vsv/admh-open-view-ext (ext-bytes-from-str (vseg/admv-encode ix)) nil t ""))
+              (vs (vc/vec-sidecar-from-mapped-view view 1048576)))
+      (all-cases-p (list (cons 1 nil) (cons 2 t))
+        (lambda ((row (pair i64 bool))) -> bool
+          (let ((dirty (del-vec-range 1 (car row) vs)))
+            (with-ok ((r (vc/vec-rebuild-shards-checked dirty nil)))
+              (and (eq (vc/vec-sidecar-shard-needs-rebuild-p dirty) (cdr row))
+                   (eq (vc/vec-sidecar-has-mapped-p (car r)) (not (cdr row)))
+                   (fx= (vc/vec-sidecar-live-count (car r)) (fx- 7 (car row))))))))))
+
+  ;; Shards are listed newest first. A sidecar restored from them must number its next shard above
+  ;; all of them, or the new shard hides the row of an old one.
+  (def- restored-shard-ids-p () -> bool
+    (with-ok ((s0 (sidecar (vc/MetricL2) 1)) (s1 (put-initial s0 1 (vec 1.0)))
+              (s2 (put-initial (vc/vec-promote-delta s1) 2 (vec 2.0))))
+      (let ((two (vc/vec-promote-delta s2)))
+        (with-ok ((back (vc/vec-sidecar-from-shards (vc/MetricL2) 1 4194304
+                          (vc/vec-sidecar-shards two) (vc/vec-sidecar-tokens two)))
+                  (s3 (put-initial back 3 (vec 3.0))))
+          (let ((three (vc/vec-promote-delta s3)))
+            (all-cases-p (list 1 2 3)
+              (lambda ((pk i64)) -> bool
+                (let ((v (get-vec-ok three pk)))
+                  (and (not (null v)) (f64= (f32-vec-ref v 0) (f64 pk)))))))))))
+
+  ;; Group 1: Validation, shard counts, exact budgets, scalar kernels, snapshot and shard bounds.
   (def g-domain-kernel-and-cap () -> bool
     (and (domain-p)
          (all-cases-p (list (cons 4096 63) (cons 384 668) (cons 31 8192) (cons 1 8192))
            (lambda ((row (pair i64 i64))) -> bool (fx= (vc/vec-shard-cap-for-dim (car row)) (cdr row))))
-         (exact-budget-p) (scalar-kernels-p))))
+         (exact-budget-p) (scalar-kernels-p)
+         (snapshot-bounds-p) (mapped-rebuild-ratio-p) (restored-shard-ids-p))))

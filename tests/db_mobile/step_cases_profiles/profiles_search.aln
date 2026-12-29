@@ -45,7 +45,8 @@
            (reop (fx/s-call (car en0) (wire/request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 14) (pr/MvInt 1) (vec-ref (if (null en-xs) (vec) en-xs) 0)
                                        (vec-ref (if (null en-xs) (vec) en-xs) 1)
                                        (vec-ref (if (null en-xs) (vec) en-xs) 2))))))
-           (q3 (fx/s-call (car reop) (search "alpi" 10 nil))))
+           (q3 (fx/s-call (car reop) (search "alpi" 10 nil)))
+           (gone (fx/s-call (car q3) (wire/maintain (list 15 1)))))
       (and (fx/chk "idle merge keeps the cache"
                 (and (wire/ok (cdr mg0)) (fx= (fx/list-int (cdr mg0) 0) 0) (wire/ok (cdr q2b)) (fx/list-bool (cdr q2b) 3)))
            (fx/chk "merge step stores the merged index" (merge-step-ok (car reop) mg-req))
@@ -53,4 +54,7 @@
            (fx/check-int "reg-ok" (cdr r-reg) 0 3) (fx/check-count "q1" (cdr q1) 2 2)
            (fx/chk "q2-cache" (and (wire/ok (cdr q2)) (fx= (fx/list-sublen (cdr q2) 2) 1) (fx/list-bool (cdr q2) 3)))
            (fx/check-count "qm" (cdr qm) 2 2) (fx/check-int "fl" (cdr fl) 0 1)
-           (fx/check-int "reop" (cdr reop) 0 3) (fx/check-count "q3" (cdr q3) 2 1)))))
+           (fx/check-int "reop" (cdr reop) 0 3) (fx/check-count "q3" (cdr q3) 2 1)
+           (fx/check-ok "drop search" (cdr gone))
+           (fx/check-status "search after its drop"
+             (cdr (fx/s-call (car gone) (search "alpi" 10 nil))) (sc/STATUS-INDEX-UNAVAILABLE))))))
