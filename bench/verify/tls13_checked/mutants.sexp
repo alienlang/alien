@@ -238,4 +238,23 @@
     ("T113_post_handshake_auth_any_len" "tls13_validate_ext_body_sound"
       "((= ext-type 49)\n         (= dstart dend))" "((= ext-type 49)\n         t)")
     ("T114_post_handshake_auth_one_byte" "tls13_validate_ext_body_sound"
-      "((= ext-type 49)\n         (= dstart dend))" "((= ext-type 49)\n         (= (- dend dstart) 1))"))))
+      "((= ext-type 49)\n         (= dstart dend))" "((= ext-type 49)\n         (= (- dend dstart) 1))")
+    ("T115_supported_groups_any_len" "tls13_validate_ext_body_sound"
+      "((= ext-type 10)\n         (tls13-validate-sig-algs buf dstart dend))" "((= ext-type 10)\n         t)")
+    ("T116_supported_groups_off_by_one" "tls13_validate_ext_body_sound"
+      "((= ext-type 10)\n         (tls13-validate-sig-algs buf dstart dend))" "((= ext-type 10)\n         (tls13-validate-sig-algs buf (+ dstart 1) dend))")
+    ("T117_cert_auth_any_len" "tls13_validate_ext_body_sound"
+      "((= ext-type 47)\n         (tls13-validate-certificate-authorities buf dstart dend))" "((= ext-type 47)\n         t)")
+    ("T118_cert_auth_off_by_one" "tls13_validate_ext_body_sound"
+      "((= ext-type 47)\n         (tls13-validate-certificate-authorities buf dstart dend))" "((= ext-type 47)\n         (tls13-validate-certificate-authorities buf (+ dstart 1) dend))")
+    ("T119_sig_algs_cert_any_len" "tls13_validate_ext_body_sound"
+      "((= ext-type 50)\n         (tls13-validate-sig-algs buf dstart dend))" "((= ext-type 50)\n         t)")
+    ("T120_sig_algs_cert_off_by_one" "tls13_validate_ext_body_sound"
+      "((= ext-type 50)\n         (tls13-validate-sig-algs buf dstart dend))" "((= ext-type 50)\n         (tls13-validate-sig-algs buf (+ dstart 1) dend))")
+    ("T121_cert_auth_entry_allow_zero_len" "tls13_cert_auth_entries_loop_sound"
+      "(if (or (< dlen 1) (> nxt end))" "(if (or (< dlen 0) (> nxt end))")
+    ("T122_cert_auth_entry_allow_truncated_hdr" "tls13_cert_auth_entries_loop_sound"
+      "((or (< p 0) (> p end) (>= p (u8-vec-len buf))) nil)\n      ((> (+ p 2) end) nil)"
+      "((or (< p 0) (> p end) (>= p (u8-vec-len buf))) nil)\n      ((> (+ p 2) end) t)")
+    ("T123_cert_auth_allow_empty_list" "tls13_validate_certificate_authorities_sound"
+      "(if (or (< llen 3) (not (= (+ (+ dstart 2) llen) dend)))" "(if (or (< llen 0) (not (= (+ (+ dstart 2) llen) dend)))"))))

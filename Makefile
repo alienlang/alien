@@ -3701,11 +3701,11 @@ verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/ali
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/quic_checked/QuicCheckedProof.lean; \
 	./bench/verify/run-mutants.aln --suite quic --lean "$$LEAN_BIN" --jobs $(QUIC_MUTANT_JOBS)
 
-# Checked RFC 8446 TLS 1.3 wire codec Lean 4.36.0 files (71-root mechanical alien-lean extraction + proofs; referenced by verify-tls13-checked).
+# Checked RFC 8446 TLS 1.3 wire codec Lean 4.36.0 files (73-root mechanical alien-lean extraction + proofs; referenced by verify-tls13-checked).
 TLS13_CHECKED_LEAN_FILES := bench/verify/tls13_checked/Tls13CheckedExtracted.lean bench/verify/tls13_checked/Tls13CheckedProof.lean
 TLS13_MUTANT_JOBS ?= 12
 
-# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 114 real-production mutants).
+# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 73-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 123 real-production mutants).
 verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \

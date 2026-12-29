@@ -17,6 +17,7 @@
           tls13-validate-record tls13-validate-record-stream tls13-valid-records?
           tls13-validate-sni tls13-validate-sig-algs tls13-validate-alpn tls13-validate-alpn-single
           tls13-validate-supported-versions tls13-validate-key-share
+          tls13-validate-certificate-authorities
           tls13-ext-allowed-in-ctx? tls13-validate-psk tls13-validate-ext-body
           tls13-validate-extensions-into tls13-validate-extensions
           tls13-validate-handshake-into tls13-validate-handshake tls13-valid-handshake?
@@ -358,6 +359,35 @@
                (= (+ 1 plen) llen)
                (= (+ (+ dstart 2) llen) dend))))))
 
+  ;; Walk RFC 8446 Section 4.2.4 DistinguishedName entries over `buf[p..end)`; each name is a
+  ;; uint16 length plus that many bytes (>= 1 byte each), tiling the list exactly.
+  (def- cert-auth-entries-loop ((buf u8-vec) (p i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((= p end) t)
+      ((<= rem 0) nil)
+      ((or (< p 0) (> p end) (>= p (u8-vec-len buf))) nil)
+      ((> (+ p 2) end) nil)
+      (t
+       (let* ((dlen (get-u16be buf p))
+              (nxt (+ (+ p 2) dlen)))
+         (if (or (< dlen 1) (> nxt end))
+           nil
+           (cert-auth-entries-loop buf nxt end (- rem 1)))))))
+
+  ;; Validate RFC 8446 Section 4.2.4 `certificate_authorities` (0x002f) payload `buf[dstart..dend)`:
+  ;; `authorities<3..2^16-1>` exactly covering the body, each name `DistinguishedName<1..2^16-1>`.
+  ;; Name bytes are opaque; only framing is checked, and the list must be non-empty.
+  (def tls13-validate-certificate-authorities ((buf u8-vec) (dstart i64) (dend i64)) -> bool
+    (let ((n (u8-vec-len buf)))
+      (if (or (< dstart 0) (< dend 0) (> dstart dend) (> dend n) (< (- dend dstart) 2))
+        nil
+        (let ((llen (get-u16be buf dstart)))
+          (if (or (< llen 3) (not (= (+ (+ dstart 2) llen) dend)))
+            nil
+            (cert-auth-entries-loop buf (+ dstart 2) dend llen))))))
+
   ;; Scan 2-byte ClientHello `supported_versions` list `buf[p..end)` for at least one `0x0304` (`772`).
   (def- sv-has-tls13-loop ((buf u8-vec) (p i64) (end i64) (rem i64)) -> bool
     (requires (>= rem 0))
@@ -586,6 +616,18 @@
         ;; `post_handshake_auth` (0x0031): empty body (`dend == dstart`).
         ((= ext-type 49)
          (= dstart dend))
+        ;; RFC 8446 Section 4.2.7 `supported_groups` (0x000a): uint16 length covering
+        ;; `named_group_list<2..2^16-1>` (2-byte values) exactly, so the list is non-empty
+        ;; and even. Unknown group values are legal; only framing is checked.
+        ((= ext-type 10)
+         (tls13-validate-sig-algs buf dstart dend))
+        ;; RFC 8446 Section 4.2.4 `certificate_authorities` (0x002f): uint16 length covering
+        ;; `authorities<3..2^16-1>` exactly, each name `DistinguishedName<1..2^16-1>`.
+        ((= ext-type 47)
+         (tls13-validate-certificate-authorities buf dstart dend))
+        ;; RFC 8446 Section 4.2.3 `signature_algorithms_cert` (0x0032): same shape as `signature_algorithms` (13).
+        ((= ext-type 50)
+         (tls13-validate-sig-algs buf dstart dend))
         (t t))))
 
   ;; Sparse O(exts) cleanup resetting ONLY words in `st[1..1093]` dirtied by extensions in `buf[p..stop)`.

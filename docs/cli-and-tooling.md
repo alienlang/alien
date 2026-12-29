@@ -391,14 +391,14 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `QuicValidFrameStream` zero-alloc validation via `quic-validate-frames`; 55/55 mutants killed).
   - `verify-tls13-checked` and `verify-http2-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production source mutant suites for
-    [`lib/checked_mods/tls13_checked.aln`](../lib/checked_mods/tls13_checked.aln) (71 roots, 70 public / 144 total theorems covering
+    [`lib/checked_mods/tls13_checked.aln`](../lib/checked_mods/tls13_checked.aln) (73 roots, 73 public / 147 total theorems covering
     RFC 8446 record-layer including `0x0301..0x0303` plaintext HS receiver compatibility, exact
     `-1/-2/-3/-4/-5` record and KeyUpdate error codes, and stream framing, caller-reusable 2,187-word
     `!i64-vec` scratch via `tls13-validate-handshake-into` with `0` delta allocs across Certificate entries
     and dual 65,580-bit extension + group bitsets, complete RFC 8446 Section 4.2 Table 1 extension context
     allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11
     `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single
-    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 114/114 source mutants killed) and [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) (33 roots, 62 public /
+    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 123/123 source mutants killed) and [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) (33 roots, 62 public /
     96 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
     24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact
     negative error codes proven across all 48 negative error-return sites plus exact frame/stream

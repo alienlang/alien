@@ -534,6 +534,18 @@ inductive Tls13ValidKeyShareChEntries (buf : List Int) : Int -> Int -> List Int 
       -> aU8VecRefTyped buf p * 256 + aU8VecRefTyped buf (p + 1) = grp -> aU8VecRefTyped buf (p + 2) * 256 +
       aU8VecRefTyped buf (p + 3) = kxlen -> 1 <= kxlen -> Not (Membership.mem seen grp) -> Tls13ValidKeyShareChEntries
       buf (p + 4 + kxlen) end_v (grp :: seen) -> Tls13ValidKeyShareChEntries buf p end_v seen
+/-- Independent RFC 8446 Section 4.2.4 DistinguishedName list inductive specification (ClientHello). -/
+inductive Tls13ValidCertAuthEntries (buf : List Int) : Int -> Int -> Prop where
+  | nil (p : Int) : Tls13ValidCertAuthEntries buf p p
+  | cons (p dlen end_v : Int) : 0 <= p -> p + 2 + dlen <= end_v -> end_v <= aU8VecLenTyped buf ->
+      aU8VecRefTyped buf p * 256 + aU8VecRefTyped buf (p + 1) = dlen -> 1 <= dlen ->
+      Tls13ValidCertAuthEntries buf (p + 2 + dlen) end_v -> Tls13ValidCertAuthEntries buf p end_v
+/-- RFC 8446 Section 4.2.4 `certificate_authorities` (0x002f): `authorities<3..2^16-1>` covering
+    the body exactly, each `DistinguishedName<1..2^16-1>`; the list is non-empty. -/
+def Tls13ValidCertificateAuthorities (buf : List Int) (dstart dend : Int) : Prop := 0 <= dstart /\
+  dstart + 2 <= dend /\ dend <= aU8VecLenTyped buf /\
+  let llen := aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1); 3 <= llen /\
+  dstart + 2 + llen = dend /\ Tls13ValidCertAuthEntries buf (dstart + 2) dend
 /-- RFC 8446 Section 4.2 Table 1 extension contexts for all 22 TLS 1.3 IDs (unknown IDs in `0..65535` allowed). -/
 def Tls13ExtAllowedInCtx (etype ctx : Int) : Prop := 0 <= etype /\ etype <= 65535 /\ 1 <= ctx /\ ctx <= 6 /\
   if etype = 0 \/ etype = 1 \/ etype = 10 \/ etype = 14 \/ etype = 15 \/ etype = 16 \/ etype = 19 \/
@@ -582,7 +594,12 @@ def Tls13ValidExtension (buf : List Int) (etype dstart dend ctx : Int) : Prop :=
   let llen := aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1); 1 <= llen /\
   dstart + 2 + llen = dend else if etype = 45 then ctx = 1 /\ dstart + 1 <= dend /\
   let llen := aU8VecRefTyped buf dstart; 1 <= llen /\ dstart + 1 + llen = dend else if etype = 49 then ctx = 1 /\
-  dend - dstart = 0 else True
+  dend - dstart = 0 else if etype = 10 then (ctx = 1 \/ ctx = 4) /\ dstart + 2 <= dend /\
+  let llen := aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1); 2 <= llen /\ llen <= 65534 /\
+  llen % 2 = 0 /\ dstart + 2 + llen = dend else if etype = 47 then ctx = 1 /\
+  Tls13ValidCertificateAuthorities buf dstart dend else if etype = 50 then ctx = 1 /\ dstart + 2 <= dend /\
+  let llen := aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1); 2 <= llen /\ llen <= 65534 /\
+  llen % 2 = 0 /\ dstart + 2 + llen = dend else True
 /-- RFC 8446 extension vector: no duplicates, context-aware bodies, CH `pre_shared_key` (0x0029) MUST be last,
     and CH/SH/HRR (`ctx <= 3`) MUST contain `supported_versions` (0x002b). -/
 inductive Tls13ValidExtStream (buf : List Int) (ctx : Int) : Int -> Int -> List Int -> Bool -> Prop where
@@ -673,6 +690,41 @@ theorem tls13_validate_alpn_single_iff (buf : List Int) (dstart dend : Int) :
     omega
   simp (discharger := omega) only [tls13_checked_tls13_validate_alpn_single_typed, dF, reduceDIte, BN, get_u16be_eq,
     get_u8_eq]; omega
+theorem tls13_cert_auth_entries_loop_sound (m : Nat) : forall (buf : List Int) (p end_v : Int), 0 <= p -> p <= end_v ->
+    end_v <= aU8VecLenTyped buf -> tls13_checked_cert_auth_entries_loop_typed buf p end_v (m : Int) (by omega) = true ->
+    Tls13ValidCertAuthEntries buf p end_v := by
+  induction m with
+  | zero =>
+    intro buf p end_v hp0 hpe he hok; rw [tls13_checked_cert_auth_entries_loop_typed] at hok; by_cases hdone : p = end_v
+    . subst hdone; exact Tls13ValidCertAuthEntries.nil p
+    . simp (discharger := omega) only [hdone, dF, dT, reduceDIte, Bool.false_eq_true] at hok
+  | succ m ih =>
+    intro buf p end_v hp0 hpe he hok; rw [tls13_checked_cert_auth_entries_loop_typed] at hok; by_cases hdone : p = end_v
+    . subst hdone; exact Tls13ValidCertAuthEntries.nil p
+    by_cases h2 : p + 2 > end_v
+    . simp (discharger := omega) only [hdone, h2, dF, dT, reduceDIte, BN, Bool.false_eq_true] at hok
+    simp (discharger := omega) only [hdone, h2, dF, reduceDIte, BN, get_u16be_eq,
+      show ((m + 1 : Nat) : Int) - 1 = (m : Int) by omega] at hok
+    have := alien_u8Ref_bounds buf p; have := alien_u8Ref_bounds buf (p + 1)
+    split at hok
+    . simp only [Bool.false_eq_true] at hok
+    . exact Tls13ValidCertAuthEntries.cons p _ end_v hp0 (by omega) he rfl (by omega)
+        (ih buf _ end_v (by omega) (by omega) he hok)
+theorem tls13_validate_certificate_authorities_sound (buf : List Int) (dstart dend : Int) :
+    tls13_checked_tls13_validate_certificate_authorities_typed buf dstart dend = true ->
+    Tls13ValidCertificateAuthorities buf dstart dend := by
+  intro hok; unfold Tls13ValidCertificateAuthorities
+  by_cases hbad : dstart < 0 \/ dend < 0 \/ dstart > dend \/ dend > aU8VecLenTyped buf \/ dend - dstart < 2
+  . simp (discharger := omega) only [tls13_checked_tls13_validate_certificate_authorities_typed, dT, reduceDIte, BN] at hok
+  simp (discharger := omega) only [tls13_checked_tls13_validate_certificate_authorities_typed, dF, reduceDIte, BN,
+    get_u16be_eq] at hok
+  split at hok
+  . simp only [Bool.false_eq_true] at hok
+  have hX : 0 <= aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1) := by
+    have := alien_u8Ref_bounds buf dstart; have := alien_u8Ref_bounds buf (dstart + 1); omega
+  exact And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega) (And.intro (by omega)
+    (tls13_cert_auth_entries_loop_sound (aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1)).toNat buf
+    (dstart + 2) dend (by omega) (by omega) (by omega) (by simpa only [Int.toNat_of_nonneg hX] using hok))))))
 private theorem sv_has_tls13_loop_iff (m : Nat) : forall (buf : List Int) (p end_v r : Int) (hr : r >= 0), r = (m : Int)
     -> 0 <= p -> p <= end_v -> end_v <= aU8VecLenTyped buf -> end_v - p <= 2 * r ->
     (tls13_checked_sv_has_tls13_loop_typed buf p end_v r hr = true <-> Tls13SvHasTls13 buf p end_v) := by
@@ -1176,7 +1228,18 @@ theorem tls13_validate_ext_body_sound (buf : List Int) (etype dstart dend ctx : 
   . subst h49; simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
     simp only [decide_eq_true_eq] at hok
     exact And.intro ha.2.2.2.2 (by omega)
-  simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, h49, reduceIte]
+  by_cases h10 : etype = 10
+  . subst h10; simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, h49, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
+    have hs := (tls13_validate_sig_algs_iff buf dstart dend).1 hok
+    exact And.intro ha.2.2.2.2 (And.intro hs.2.1 hs.2.2.2)
+  by_cases h47 : etype = 47
+  . subst h47; simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, h49, h10, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
+    exact And.intro ha.2.2.2.2 (tls13_validate_certificate_authorities_sound buf dstart dend hok)
+  by_cases h50 : etype = 50
+  . subst h50; simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, h49, h10, h47, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
+    have hs := (tls13_validate_sig_algs_iff buf dstart dend).1 hok
+    exact And.intro ha.2.2.2.2 (And.intro hs.2.1 hs.2.2.2)
+  simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, h49, h10, h47, h50, reduceIte]
 /-- Parsed prefix of extension headers in `buf[p..stop)` whose types form `es`. -/
 inductive ExtChain (buf : List Int) : Int -> Int -> List Int -> Prop where
   | nil (p : Int) : ExtChain buf p p []
@@ -2091,6 +2154,8 @@ end Tls13CheckedProof
 #print axioms Tls13CheckedProof.tls13_alpn_entries_loop_sound
 #print axioms Tls13CheckedProof.tls13_validate_alpn_sound
 #print axioms Tls13CheckedProof.tls13_validate_alpn_single_iff
+#print axioms Tls13CheckedProof.tls13_cert_auth_entries_loop_sound
+#print axioms Tls13CheckedProof.tls13_validate_certificate_authorities_sound
 #print axioms Tls13CheckedProof.tls13_validate_supported_versions_iff
 #print axioms Tls13CheckedProof.tls13_validate_key_share_ch_into_sound
 #print axioms Tls13CheckedProof.tls13_validate_key_share_sound

@@ -262,7 +262,7 @@ Before that, the runner extracts the unedited source and requires the committed 
 hide a statement that is already false. Every row must also fail there, where its theorem is proved, with an error inside
 its own proof: a missing module does not count, and neither does a limit of time, steps, size or memory. (The shared engine
 has a check of its own for the inline equations of codec, f32 and Zstd. There a limit after a real error still counts.) Counterexamples
-cover 1,780 faults and every public theorem of these suites except two arithmetic facts about `swiss_map`, which use no shipped code. The
+cover 1,782 faults and every public theorem of these suites except two arithmetic facts about `swiss_map`, which use no shipped code. The
 runner refuses a public theorem that has neither a counterexample nor a listed reason, and it pins both numbers for
 each suite. A table may also hold helper definitions and lemmas for its rows, as the one for TLS 1.3 does. Their text
 is checked against a list of forbidden words, they may declare only with `def` and `theorem`, and the replay in step 5
@@ -279,8 +279,8 @@ Counterexamples that are checked at the same time share 12 GB. A case that fails
 others, at last alone with the full amount. A slice that leaves out the fuzzer of its suite (`--mutants-only`) has done
 less than CI asks of a slice, so it prints no receipt.
 
-The other 198 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
-longer accepts the proof of the target theorem. For those 198 an error does not count when Lean ran into any limit in the
+The other 205 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
+longer accepts the proof of the target theorem. For those 205 an error does not count when Lean ran into any limit in the
 same run (`run-strict-suite`). That shows that the proof depends on the shipped code at this place. It
 does not show that the statement is false for the mutant. Neither kind of kill shows that the theorems cover every
 fault. Theorems in `*Extracted.lean` files are generated and have no mutants of their own. Five more suites (Mach-O,
@@ -1001,7 +1001,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**474** Lean 4 proof files prove **17,737 public / 25,943 total deduplicated theorems** with
+**474** Lean 4 proof files prove **17,740 public / 25,946 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1010,7 +1010,7 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 152 files, 5,990 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 152 files, 5,992 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
@@ -1029,7 +1029,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 183 files, 3,298 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 183 files, 3,299 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -2237,13 +2237,13 @@ the approved recovery process.
 - **Checked RFC 8446 TLS 1.3 Wire Codec (`bench/verify/tls13_checked/`):**
   - **Directory / Files:** [`bench/verify/tls13_checked/`](../bench/verify/tls13_checked/) (`Tls13CheckedExtracted`, `Tls13CheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 70
-  - **Total Theorems:** 144
+  - **Public Theorems:** 73
+  - **Total Theorems:** 147
   - **Make Target / Notes:** `make verify-tls13-checked` (also run by `make verify` and `make check`;
-    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 71 production roots from
+    pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 73 production roots from
     [`lib/checked_mods/tls13_checked.aln`](../lib/checked_mods/tls13_checked.aln) reusing `codec_emit/check-lit-span` via
     [`check-lean-extraction.aln --suite tls13-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
-    4.36.0 proofs (52 public / 126 total in `Tls13CheckedProof.lean` plus 13 `*_spec` and 5 `*_aval_bridge` theorems in
+    4.36.0 proofs (54 public / 128 total in `Tls13CheckedProof.lean` plus 14 `*_spec` and 5 `*_aval_bridge` theorems in
     `Tls13CheckedExtracted.lean`) covering record/handshake/hostname/HRR-random predicate exactness
     (`tls13_record_type_valid_exact`, `tls13_hs_type_valid_exact`, `tls13_hostname_byte_exact`,
     `tls13_hrr_random_iff`), reusable 2,187-word `!i64-vec` scratch with dual 65,580-bit extension + group
@@ -2279,7 +2279,7 @@ the approved recovery process.
     `tls13_encode_key_update_checked_roundtrip`, `tls13_encode_supported_versions_sh_checked_roundtrip`,
     `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
     (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100%
-    `#print axioms`-audited, plus 114/114 target-pinned real-production source mutant kills
+    `#print axioms`-audited, plus 123/123 target-pinned real-production source mutant kills
     via [`tls13 mutants`](../bench/verify/tls13_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
@@ -4763,8 +4763,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **474**
-  - **Public Theorems:** **17,737**
-  - **Total Theorems:** **25,943**
+  - **Public Theorems:** **17,740**
+  - **Total Theorems:** **25,946**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

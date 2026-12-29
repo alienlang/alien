@@ -215,6 +215,68 @@
          (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
          (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
 
+;; Test: RFC 8446 Section 4.2.7 supported_groups (type 10): uint16 length covering
+;; `named_group_list<2..2^16-1>` (2-byte values) exactly, in ClientHello and EncryptedExtensions.
+(def- test-supported-groups () -> bool
+  (let* ((sg-min (u8-from-list (list 0 2 0 29))) (sg-long (u8-from-list (list 0 4 0 29 0 99)))
+         (sg-empty (u8-from-list nil)) (sg-1b (u8-from-list (list 0))) (sg-short (u8-from-list (list 0 4 0 29)))
+         (sg-many (u8-from-list (list 0 2 0 29 9))) (sg-wrong (u8-from-list (list 0 6 0 29 0 23)))
+         (sg-odd (u8-from-list (list 0 3 0 29 0)))
+         (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 10 0 4 0 2 0 29)))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 10 0 5 0 3 0 29 0)))
+         (ee-ok (u8-from-list (list 8 0 0 10 0 8 0 10 0 4 0 2 0 29)))
+         (ee-bad (u8-from-list (list 8 0 0 11 0 9 0 10 0 5 0 3 0 29 0))))
+    (and (t13/tls13-validate-ext-body sg-min 10 0 4 1) (t13/tls13-validate-ext-body sg-long 10 0 6 1)
+         (t13/tls13-validate-ext-body sg-min 10 0 4 4) (not (t13/tls13-validate-ext-body sg-min 10 0 4 2))
+         (not (t13/tls13-validate-ext-body sg-empty 10 0 0 1)) (not (t13/tls13-validate-ext-body sg-1b 10 0 1 1))
+         (not (t13/tls13-validate-ext-body sg-short 10 0 4 1)) (not (t13/tls13-validate-ext-body sg-many 10 0 5 1))
+         (not (t13/tls13-validate-ext-body sg-wrong 10 0 6 1)) (not (t13/tls13-validate-ext-body sg-odd 10 0 5 1))
+         (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7)
+         (t13/tls13-valid-handshake? ee-ok 0 (u8-vec-len ee-ok)) (not (t13/tls13-valid-handshake? ee-bad 0 (u8-vec-len ee-bad)))
+         (fx= (t13/tls13-validate-handshake ee-bad 0 (u8-vec-len ee-bad)) -7))))
+
+;; Test: RFC 8446 Section 4.2.4 certificate_authorities (type 47): uint16 length covering
+;; `authorities<3..2^16-1>` exactly, each name `DistinguishedName<1..2^16-1>`.
+(def- test-certificate-authorities () -> bool
+  (let* ((ca-min (u8-from-list (list 0 3 0 1 65))) (ca-long (u8-from-list (list 0 7 0 1 65 0 2 66 67)))
+         (ca-empty (u8-from-list nil)) (ca-list0 (u8-from-list (list 0 0))) (ca-1b (u8-from-list (list 0)))
+         (ca-short (u8-from-list (list 0 3 0 1))) (ca-many (u8-from-list (list 0 3 0 1 65 66)))
+         (ca-wrong (u8-from-list (list 0 3 0 2 65))) (ca-name0 (u8-from-list (list 0 2 0 0)))
+         (ca-3names (u8-from-list (list 0 9 0 1 65 0 1 66 0 1 67)))
+         (ca-zero-after (u8-from-list (list 0 5 0 1 65 0 0))) (ca-trail1 (u8-from-list (list 0 4 0 1 65 99)))
+         (ca-outer-short (u8-from-list (list 0 3 0 1 65 0 1 66)))
+         (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 47 0 5 0 3 0 1 65)))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 47 0 5 0 3 0 2 65))))
+    (and (t13/tls13-validate-ext-body ca-min 47 0 5 1) (t13/tls13-validate-ext-body ca-long 47 0 9 1)
+         (not (t13/tls13-validate-ext-body ca-min 47 0 5 4))
+         (not (t13/tls13-validate-ext-body ca-empty 47 0 0 1)) (not (t13/tls13-validate-ext-body ca-list0 47 0 2 1))
+         (not (t13/tls13-validate-ext-body ca-1b 47 0 1 1)) (not (t13/tls13-validate-ext-body ca-short 47 0 4 1))
+         (not (t13/tls13-validate-ext-body ca-many 47 0 6 1)) (not (t13/tls13-validate-ext-body ca-wrong 47 0 5 1))
+         (not (t13/tls13-validate-ext-body ca-name0 47 0 4 1))
+         (t13/tls13-validate-ext-body ca-3names 47 0 11 1)
+         (not (t13/tls13-validate-ext-body ca-zero-after 47 0 7 1))
+         (not (t13/tls13-validate-ext-body ca-trail1 47 0 6 1))
+         (not (t13/tls13-validate-ext-body ca-outer-short 47 0 8 1))
+         (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
+
+;; Test: RFC 8446 Section 4.2.3 signature_algorithms_cert (type 50): same shape as type 13.
+(def- test-sig-algs-cert () -> bool
+  (let* ((sc-min (u8-from-list (list 0 2 4 3))) (sc-long (u8-from-list (list 0 4 4 3 0 99)))
+         (sc-empty (u8-from-list nil)) (sc-1b (u8-from-list (list 0))) (sc-short (u8-from-list (list 0 4 4 3)))
+         (sc-many (u8-from-list (list 0 2 4 3 9))) (sc-wrong (u8-from-list (list 0 6 4 3 0 23)))
+         (sc-odd (u8-from-list (list 0 3 4 3 1)))
+         (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 50 0 4 0 2 4 3)))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 50 0 5 0 3 4 3 1))))
+    (and (t13/tls13-validate-ext-body sc-min 50 0 4 1) (t13/tls13-validate-ext-body sc-long 50 0 6 1)
+         (not (t13/tls13-validate-ext-body sc-min 50 0 4 4))
+         (not (t13/tls13-validate-ext-body sc-empty 50 0 0 1)) (not (t13/tls13-validate-ext-body sc-1b 50 0 1 1))
+         (not (t13/tls13-validate-ext-body sc-short 50 0 4 1)) (not (t13/tls13-validate-ext-body sc-many 50 0 5 1))
+         (not (t13/tls13-validate-ext-body sc-wrong 50 0 6 1)) (not (t13/tls13-validate-ext-body sc-odd 50 0 5 1))
+         (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
+
 (def- make-ch ((ver-lo i64) (cm i64) (sv-lo i64)) -> u8-vec
   (let* (((v !u8-vec) (u8-vec-make 65 0))
          ((v !u8-vec) (u8-vec-set v 0 1)) ((v !u8-vec) (u8-vec-set v 3 61))
@@ -518,6 +580,9 @@
     ((not (test-cookie)) (error "tls13_checked_test: cookie failed"))
     ((not (test-psk-modes)) (error "tls13_checked_test: psk_key_exchange_modes failed"))
     ((not (test-post-handshake-auth)) (error "tls13_checked_test: post_handshake_auth failed"))
+    ((not (test-supported-groups)) (error "tls13_checked_test: supported_groups failed"))
+    ((not (test-certificate-authorities)) (error "tls13_checked_test: certificate_authorities failed"))
+    ((not (test-sig-algs-cert)) (error "tls13_checked_test: signature_algorithms_cert failed"))
     ((not (test-handshakes)) (error "tls13_checked_test: handshakes failed"))
     ((not (test-encoders)) (error "tls13_checked_test: encoders failed"))
     ((not (equal (wrong-edge) "")) (error (cat "tls13_checked_test: " (wrong-edge))))

@@ -46,7 +46,7 @@
     (make-Entry "ssh" "ssh_checked" 109 16 "SSH_MUTANT_JOBS" 'plain)
     (make-Entry "swiss" "swiss_map" 28 6 "" 'plain)
     (make-Entry "tar" "tar_checked" 159 12 "TAR_MUTANT_JOBS" 'fuzz)
-    (make-Entry "tls13" "tls13_checked" 114 8 "TLS13_MUTANT_JOBS" 'plain)
+    (make-Entry "tls13" "tls13_checked" 123 8 "TLS13_MUTANT_JOBS" 'plain)
     (make-Entry "ttf" "ttf_checked" 100 8 "TTF_MUTANT_JOBS" 'fuzz)
     (make-Entry "uri" "uri_checked" 88 16 "URI_MUTANT_JOBS" 'plain)
     (make-Entry "wav" "wav_checked" 100 8 "WAV_MUTANT_JOBS" 'fuzz)
@@ -103,7 +103,7 @@
        "elf" (cons 183 0) "flac" (cons 79 0) "http1" (cons 77 0) "http2" (cons 99 0)
        "jwt" (cons 78 0) "msgpack" (cons 69 0) "multipart" (cons 95 0) "pem" (cons 87 0)
        "png" (cons 89 0) "proto" (cons 29 0) "quic" (cons 48 0) "ssh" (cons 103 0)
-       "swiss" (cons 28 2) "tar" (cons 153 0) "tls13" (cons 71 0) "uri" (cons 85 0)
+       "swiss" (cons 28 2) "tar" (cons 153 0) "tls13" (cons 73 0) "uri" (cons 85 0)
        "wire" (cons 46 0) "ws" (cons 36 0) "x509" (cons 98 0)))
 
 ;; Theorems that say how much fuel the extracted recursion needs. Only for them may a counterexample run out of fuel.
