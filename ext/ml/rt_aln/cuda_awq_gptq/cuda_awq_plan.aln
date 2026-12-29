@@ -105,11 +105,58 @@
            (let ((j (fx+ i 1)))
              (float-token? s (if (and (fx< j (len s)) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j) nil dot t)))
           (t nil)))))
-  ;; Decimal epsilon token as an f64, or nil for anything else. The planner refuses a value that is negative or infinite.
+  ;; True for the space bytes that strtod skips before an epsilon token.
+  (def- eps-wsp? ((c i64)) -> bool (or (and (fx>= c 9) (fx<= c 13)) (fx= c 32)))
+  ;; First index after the leading space bytes of s.
+  (def- eps-skip ((s str) (i i64)) -> i64
+    (if (or (fx= i (len s)) (not (eps-wsp? (byte s i)))) i (eps-skip s (fx+ i 1))))
+  ;; Lowercase of a byte, for the non-finite words.
+  (def- eps-lo ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+  ;; True when the first bytes of w at s from on all match, ignoring case.
+  (def- eps-word-at ((s str) (from i64) (w str) (i i64)) -> bool
+    (if (fx= i (len w)) t (and (fx= (eps-lo (byte s (fx+ from i))) (byte w i)) (eps-word-at s from w (fx+ i 1)))))
+  ;; True when s from from on equals the lowercase word w in full.
+  (def- eps-word? ((s str) (from i64) (w str)) -> bool
+    (and (fx= (fx- (len s) from) (len w)) (eps-word-at s from w 0)))
+  ;; True when s from from on starts with the lowercase word w.
+  (def- eps-prefix? ((s str) (from i64) (w str)) -> bool
+    (and (fx>= (fx- (len s) from) (len w)) (eps-word-at s from w 0)))
+  ;; True for an infinity word from from on.
+  (def- eps-inf? ((s str) (from i64)) -> bool (or (eps-word? s from "inf") (eps-word? s from "infinity")))
+  ;; True for a name byte of a nan payload: digits, letters and underscore.
+  (def- eps-name? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+  ;; True when s from i to end holds name bytes only.
+  (def- eps-body? ((s str) (i i64) (end i64)) -> bool
+    (if (fx= i end) t (and (eps-name? (byte s i)) (eps-body? s (fx+ i 1) end))))
+  ;; True for a nan word, with an optional parenthesised payload as strtod takes it.
+  (def- eps-nan? ((s str) (from i64)) -> bool
+    (cond
+      ((eps-word? s from "nan") t)
+      ((and (eps-prefix? s from "nan") (fx= (byte s (fx+ from 3)) 40) (fx= (byte s (fx- (len s) 1)) 41))
+       (eps-body? s (fx+ from 4) (fx- (len s) 1)))
+      (t nil)))
+  ;; Decimal epsilon token as an f64, or nil for anything else. Leading space bytes, an empty token and the
+  ;; non-finite words match strtod in ext/ml/rt_cuda_awq_gptq.h. An empty token yields 0.0 and a token with
+  ;; leading space bytes 9 to 13 and 32 yields the value after them; both are accepted and launch. Only a NaN,
+  ;; a signed infinity, or a negative finite value such as -1e-6 is parsed and then refused by the planner with
+  ;; a mismatch. Hexadecimal floats stay refused, as the runtime documents. Numeric NaN payloads such as nan(1)
+  ;; are accepted and yield the canonical quiet NaN bits, as C leaves the payload unspecified. A NaN is built
+  ;; from fixed bits, not from 0.0 / 0.0, which traps on x86-64.
   (def parse-eps ((s str)) -> any
-    (let* ((sign (and (fx> (len s) 0) (or (fx= (byte s 0) 43) (fx= (byte s 0) 45)))) (from (if sign 1 0)))
-      (if (not (float-token? s from nil nil nil)) nil
-        (let ((v (f64 (sub s from (len s))))) (if (and sign (fx= (byte s 0) 45)) (f64- -0.0 v) v)))))
+    (cond
+      ((fx= (len s) 0) 0.0)
+      (t (let ((from (eps-skip s 0)))
+           (cond
+             ((fx= from (len s)) nil)
+             (t (let* ((neg (fx= (byte s from) 45)) (sign (or neg (fx= (byte s from) 43)))
+                       (start (if sign (fx+ from 1) from)))
+                  (cond
+                    ((eps-nan? s start)
+                     (if neg (bits->f64 18444492273895866368) (bits->f64 9221120237041090560)))
+                    ((eps-inf? s start) (if neg (f64 "-inf") (f64 "inf")))
+                    ((not (float-token? s start nil nil nil)) nil)
+                    (t (let ((v (f64 (sub s start (len s))))) (if neg (f64- -0.0 v) v)))))))))))
 
   ;; ---- tensor checks ----
 
