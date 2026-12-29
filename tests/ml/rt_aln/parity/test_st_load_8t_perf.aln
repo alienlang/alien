@@ -1,0 +1,965 @@
+;;; tests/ml/rt_aln/parity/test_st_load_8t_perf.aln -- ST_LOAD on one thread against eight
+;;;
+;;; Every file is loaded twice through the verb registry, by a state with one thread and by a state with eight.
+;;; Both tensors must match the source bytes. Large loads use per-load pthreads over the freestanding leaf in
+;;; ext/ml/rt_aln/io/st_load_leaf.als: no pool, staging, dup, or fork-guard state outlives a load. Without the
+;;; leaf object every load stays single-threaded and exact, which the first checks of the default mode show.
+;;;
+;;; With no argument the program builds the leaf with ld and objcopy in its private directory and runs all checks
+;;; on it. That build is instrumented: every third pread answers EINTR and every other third is cut short, and
+;;; it counts slices and notes the thread of each pread. --bench and --cold build the plain leaf.
+;;; Any leaf can be given instead (Linux x86-64); it is then used as it is and the instrumented checks are skipped:
+;;;   build/alien --alien-s --file ext/ml/rt_aln/io/st_load_leaf.als --out-obj /tmp/st_leaf.o --allow-extern-c -Os
+;;;   objcopy --redefine-sym errno_location=__errno_location /tmp/st_leaf.o
+;;;   cc -shared /tmp/st_leaf.o -o /tmp/libst_leaf.so \
+;;;     $(nm -u /tmp/st_leaf.o | grep -o 'xa_leafsig_[A-Za-z0-9_]*' | sed 's/^/-Wl,--defsym=/' | sed 's/$/=0/')
+;;;
+;;; --serial runs the loads on one thread only, for Valgrind,
+;;; --bench times a page-cached 64 MiB tensor with reused buffers, and --cold times the first load into a
+;;; fresh buffer. --leaf PATH points the loads at the leaf object above (also via ALIEN_ML_ST_LOAD_LIB).
+;;; The default mode also checks truncated and stale files, signals during a load, a 128-thread state
+;;; capped to 8 workers per load, ephemeral join with no leftover threads, 3000 loads, 600 contexts,
+;;; hostile leaf items, and a fork child with Threads==1.
+;;;
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/parity/test_st_load_8t_perf.aln --link-exe /tmp/st_load_8t \
+;;;     --link-lib dl --link-lib pthread --link-lib m && /tmp/st_load_8t
+
+(import cpu.rt_iface :as rt)
+(import io.safetensors :as io)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-pwrite "pwrite" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-truncate "truncate" ((path c-str) (n i64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (oldact c-ptr)) -> i32)
+(extern-c c-fadvise "posix_fadvise" ((fd i32) (off i64) (len i64) (advice i32)) -> i32)
+(extern-c c-sync "sync" () -> void)
+(extern-c c-attr-get "pthread_getattr_default_np" ((attr c-ptr)) -> i32)
+(extern-c c-attr-set "pthread_setattr_default_np" ((attr c-ptr)) -> i32)
+(extern-c c-attr-stack "pthread_attr_setstacksize" ((attr c-ptr) (n u64)) -> i32)
+(extern-c c-attr-detach "pthread_attr_setdetachstate" ((attr c-ptr) (state i32)) -> i32)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c t-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c t-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+
+;; Verb registry with its context, two states of different widths, source bytes, a private directory,
+;; whether the leaf object validated, its st_slice_main address (0 without the leaf), and whether it is the
+;; instrumented build.
+(struct Env (ctx int) (reg rt/VerbRegistry) (one rt/RtState) (many rt/RtState) (src i64) (dir str)
+  (leaf bool) (lmain int) (probed bool))
+
+(def- MIB () -> i64 1048576)
+
+;; Bytes of source data, enough for the largest file.
+(def- SRC-BYTES () -> i64 68157440)
+
+;; What st_load_leaf_abi returns: version 1 above "STLD" in ASCII.
+(def- LEAF-ABI () -> i64 5693000772)
+
+;; Usable CPUs, for the bench header.
+(def- hw-threads () -> i64 !ffi (c-sysconf 84))
+
+;; ---- Checks ----
+
+(def- check! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "FAIL: " what))))
+
+(def- check-eq! ((got any) (want any) (what str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL: " what ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Reply of a verb that must succeed.
+(def- ok! ((e Env) (st rt/RtState) (verb str) (args (list str))) -> str (!ffi !dyn !try)
+  (let ((r (rt/verb-dispatch (env-reg e) st verb args)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL: " verb ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+
+;; Entries of a /proc/self directory: "fd" for descriptors, "task" for threads.
+(def- proc-count ((what str)) -> i64 !fs-ro (length (sys-readdir (cat "/proc/self/" what))))
+
+;; Requires `want` threads. A joined thread stays listed until the kernel has reaped it, so allow it two seconds.
+(def- check-tasks! ((want i64) (what str)) -> i64 (!fs-ro !io) (tasks-by! want what (fx+ (sys-time-ns) 2000000000)))
+
+(def- tasks-by! ((want i64) (what str) (deadline i64)) -> i64 (!fs-ro !io)
+  (let ((n (proc-count "task")))
+    (if (or (fx= n want) (fx> (sys-time-ns) deadline))
+      (check-eq! n want what)
+      (tasks-by! want what deadline))))
+
+;; ---- Leaf ----
+
+;; True when path opens and answers our ABI number. Independent of the loader in
+;; io.safetensors, so a test that disagrees with it fails instead of passing blindly.
+(def- leaf-ok? ((path str)) -> bool !ffi
+  (if (or (fx<= (len path) 0) (not (fx= (byte path 0) 47)))
+    nil
+    (let ((lib (t-dlopen path 2)))
+      (if (= lib 0)
+        nil
+        (let ((abi (t-dlsym lib "st_load_leaf_abi")) (main (t-dlsym lib "st_slice_main")))
+          (if (or (= abi 0) (= main 0))
+            nil
+            (= (call-c-fn (c-fn () -> i64) abi) (LEAF-ABI))))))))
+
+;; Address of st_slice_main from a validated path, or 0. The caller checked leaf-ok? first.
+(def- leaf-main ((path str)) -> int !ffi
+  (let ((lib (t-dlopen path 2)))
+    (if (= lib 0) 0 (t-dlsym lib "st_slice_main"))))
+
+;; ---- Leaf build and instrumentation ----
+
+;; Shared page block of the instrumented leaf at a fixed address, as fork children use it too: word 0 counts
+;; preads, word 1 slices, word 2 injected EINTRs, word 3 signals, and words 512..1023 hold the errno address of
+;; the last 512 preads, which differs between threads that are alive together.
+(def- PROBE () -> i64 35184373137408)
+
+;; pread for the instrumented leaf: call 0, 3, 6, ... answers EINTR, call 1, 4, 7, ... reads two thirds of a long range.
+(def- probe-source () -> str
+  "(def- t-pread ((fd i64) (buf i64) (n i64) (off i64)) -> i64
+  (let-mv ((p (ptr u64 mut)) (z i64)) (call-leaf as_u64p 35184373137408)
+    (let ((k i64 (atomic-xadd-u64! p z 1)) (e i64 (call-leaf c-errno-loc)))
+      (call-leaf st64 (+ 35184373141504 (* 8 (bit-and k 511))) e)
+      (cond
+        ((= (mod k 3) 0)
+         (progn (atomic-xadd-u64! p (+ z 2) 1)
+                (let-mv ((q (ptr u32 mut)) (y i64)) (call-leaf as_u32p e) (ptr-put-u32! q y 4))
+                (return -1)))
+        ((and (= (mod k 3) 1) (> n 8192)) (return (call-leaf c-pread fd buf (- n (/ n 3)) off)))
+        (t (return (call-leaf c-pread fd buf n off)))))))
+(def t_on_usr1 ((sig i64)) -> i64
+  (let-mv ((p (ptr u64 mut)) (z i64)) (call-leaf as_u64p 35184373137408) (atomic-xadd-u64! p (+ z 3) 1) (return 0)))
+(def- t-slice () -> i64
+  (let-mv ((p (ptr u64 mut)) (z i64)) (call-leaf as_u64p 35184373137408) (atomic-xadd-u64! p (+ z 1) 1) (return 0)))
+
+")
+
+;; Replaces a text that must occur exactly once.
+(def- replace-once ((text str) (old str) (new str)) -> str
+  (let ((i (s/index-of text old)))
+    (check! (and (fx>= i 0) (fx< (s/index-of (sub text (fx+ i 1) (len text)) old) 0)) (cat "leaf source holds once: " old))
+    (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text)))))
+
+;; Runs one build step and returns its output.
+(def- step! ((argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (check! (fx= (at r 0) 0) (cat (car argv) " failed: " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; One --defsym=NAME=0 for each signature symbol among the words of `nm -u`.
+(def- defsyms ((ws (list str))) -> (list str)
+  (cond ((null ws) nil)
+        ((s/starts-with (car ws) "xa_leafsig_") (cons (cat "--defsym=" (car ws) "=0") (defsyms (cdr ws))))
+        (t (defsyms (cdr ws)))))
+
+;; Builds the leaf as dir/name.so with the ABI number abi, instrumented when probe is true, and returns its path.
+(def- build-leaf! ((dir str) (name str) (abi str) (probe bool)) -> str (!fs !fs-ro !exec)
+  (let* ((text (replace-once (read-file "ext/ml/rt_aln/io/st_load_leaf.als") "(return 0x153544C44)" (cat "(return " abi ")")))
+         (src (if probe
+                (replace-once
+                  (replace-once (replace-once text ";; Reads one slice described" (cat (probe-source) ";; Reads one slice described"))
+                    "(let ((fd i64 (call-leaf ld64 arg))\n" "(let ((slices i64 (call-leaf t-slice)) (fd i64 (call-leaf ld64 arg))\n")
+                  "(let ((r i64 (call-leaf c-pread fd" "(let ((r i64 (call-leaf t-pread fd")
+                text))
+         (als (cat dir "/" name ".als")) (obj (cat dir "/" name ".o")) (so (cat dir "/" name ".so")))
+    (write-file als src)
+    (step! (list (sh/getenv-or "ALIEN" "build/alien") "--alien-s" "--file" als "--out-obj" obj "--allow-extern-c" "-Os"))
+    (step! (list "objcopy" "--redefine-sym" "errno_location=__errno_location" obj))
+    ;; The compiler leaves one signature symbol per extern for its own linker; ld gets the value 0 for each.
+    (step! (append (list "ld" "-shared" "-o" so obj) (defsyms (s/split-ws (step! (list "nm" "-u" obj))))))
+    so))
+
+;; Different values among the words i..n-1 of the pread notes.
+(def- distinct ((i i64) (n i64) (acc (list i64))) -> i64 !ffi
+  (if (fx>= i n) (length acc)
+    (let ((x (ffi-read-i64-fx (PROBE) (fx+ 4096 (fx* 8 i))))) (distinct (fx+ i 1) n (if (member x acc) acc (cons x acc))))))
+
+;; Loads tensor i, which starts at byte `from` of the source, with fresh counters. Checks how many slices ran and
+;; whether each had a thread of its own. With 0 slices the leaf must not have run at all.
+(def- counted! ((e Env) (st rt/RtState) (f str) (i i64) (from i64) (slices i64) (threaded bool) (what str)) -> i64 (!ffi !io !dyn !try)
+  (progn
+    (ffi-write-i64 (PROBE) 0 0) (ffi-write-i64 (PROBE) 8 0) (ffi-write-i64 (PROBE) 16 0)
+    (let* ((slot (load! e st f i)) (n (ffi-read-i64-fx (PROBE) 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (fx+ (env-src e) from) (rt/tensorslot-nbytes slot)) 0 (cat what " bytes"))
+      (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+      (check-eq! (ffi-read-i64-fx (PROBE) 8) slices (cat what " slices"))
+      (check! (eq (fx> slices 0) (fx> (ffi-read-i64-fx (PROBE) 16) 0)) (cat what " meets EINTR in the leaf only"))
+      (check! (fx< n 512) (cat what " fits the pread notes"))
+      (check-eq! (distinct 0 n nil) (cond (threaded slices) ((fx> slices 0) 1) (t 0)) (cat what " threads that read")))))
+
+;; Sets the default thread attributes of the process to `attr`, runs a load of 8 slices, and restores `old`.
+(def- with-default! ((e Env) (f str) (old int) (attr int) (threaded bool) (what str)) -> i64 (!ffi !io !dyn !try)
+  (progn
+    (check-eq! (c-attr-set attr) 0 (cat "set default attributes for " what))
+    (counted! e (env-many e) f 0 0 8 threaded what)
+    (check-eq! (c-attr-set old) 0 (cat "restore default attributes after " what))))
+
+;; Widths, the cap of 8, both sides of 4 MiB, detached defaults and refused threads, all seen from inside the
+;; leaf. No address space has room for a default stack of 2^56 bytes, so pthread_create fails there and every
+;; slice has to run on the caller. That must not depend on the overcommit setting of the host.
+(def- probes! ((e Env)) -> i64 (!ffi !fs !io !dyn !try)
+  (if (not (env-probed e)) (progn (print "[SKIP] slices, EINTR, signals and refused threads: the leaf is not instrumented") 0)
+    (let* ((many (env-many e)) (path (fixture! e "probes" (list (fx* 64 (MIB))) 8)) (f (open! e many path))
+           (edge (fixture! e "edge" (list 4194303 4194304) 8)) (g (open! e many edge))
+           (old (c-calloc 1 64)) (big (c-calloc 1 64)) (loose (c-calloc 1 64)))
+      (counted! e many f 0 0 8 t "eight threads")
+      (counted! e many g 0 0 0 nil "one byte less than 4 MiB")
+      (counted! e many g 1 4194303 4 t "4 MiB")
+      (ffi-write-i64 (rt/rtstate-raw many) 24 3)
+      (counted! e many f 0 0 3 t "three threads")
+      (ffi-write-i64 (rt/rtstate-raw many) 24 128)
+      (counted! e many f 0 0 8 t "128 threads capped")
+      (ffi-write-i64 (rt/rtstate-raw many) 24 8)
+      (check-eq! (c-attr-get old) 0 "read default thread attributes")
+      (check-eq! (c-attr-get big) 0 "copy default thread attributes")
+      (check-eq! (c-attr-get loose) 0 "copy default thread attributes again")
+      (check-eq! (c-attr-stack big 72057594037927936) 0 "ask for a stack of 2^56 bytes")
+      (check-eq! (c-attr-detach loose 1) 0 "ask for detached threads")
+      (with-default! e f old big nil "refused threads")
+      (with-default! e f old loose t "threads of a process with a detached default")
+      (counted! e many f 0 0 8 t "threads after a refusal")
+      (c-free old) (c-free big) (c-free loose)
+      (ok! e many "ST_CLOSE" (list f)) (ok! e many "ST_CLOSE" (list g))
+      (sys-unlink path) (sys-unlink edge)
+      (print "[PASS] slices, 4 MiB limit, EINTR retries, short reads, detached defaults and refused threads, seen from inside the leaf")
+      0)))
+
+;; A tensor that starts beyond 4 GiB, in a file with a hole in front of it.
+(def- far! ((e Env)) -> i64 (!ffi !fs !io !dyn !try)
+  (let* ((gap 4294971392) (n (fx* 8 (MIB))) (h (header (list gap n) 8)) (path (cat (env-dir e) "/far")))
+    (write-file path (cat (bytes-u64 (len h)) h))
+    (let ((fd (c-open path 1)))
+      (write-data! fd (env-src e) (fx+ (fx+ 8 (len h)) gap) 0 n)
+      (c-close fd))
+    (let ((f (open! e (env-many e) path)))
+      (let ((slot (load! e (env-many e) f 1)))
+        (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "bytes beyond 4 GiB")
+        (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot)))
+      (ok! e (env-many e) "ST_CLOSE" (list f)))
+    (sys-unlink path)
+    (print "[PASS] a tensor beyond 4 GiB")
+    0))
+
+;; Effective leaf path: the --leaf argument, or ALIEN_ML_ST_LOAD_LIB, or "".
+(def- leaf-path ((arg str)) -> str !ffi
+  (if (not (equal arg ""))
+    arg
+    (let ((g (c-getenv "ALIEN_ML_ST_LOAD_LIB")))
+      (if (= g 0) "" (or (ffi-read-cstr g 4096) "")))))
+
+;; True when loads at this width report exact byte positions: wide states with the leaf.
+(def- detail? ((e Env) (st rt/RtState)) -> bool !ffi
+  (and (env-leaf e) (fx> (rt/rt-num-threads st) 1)))
+
+;; Parses [--leaf PATH] [mode] from args. Returns (leaf-path . mode); "" means unset.
+(def- parse-args ((args (list str)) (leaf str) (mode str)) -> (pair str str)
+  (cond
+    ((null args) (cons leaf mode))
+    ((and (equal (car args) "--leaf") (pairp (cdr args)))
+     (parse-args (cdr (cdr args)) (car (cdr args)) mode))
+    ((equal mode "") (parse-args (cdr args) leaf (car args)))
+    (t (error (cat "unknown argument " (car args))))))
+
+;; ---- Fixtures ----
+
+;; Fills n words at p with values that never repeat, so a block read from the wrong place can't match.
+(def- fill! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-i64 p (fx* i 8) (fxxor (fx* i 1099511627) (fxshl (fx+ i 1) 34)))
+      (fill! p (fx+ i 1) n))))
+
+;; Header members for U8 tensors t0, t1, ... laid out back to back from `off`.
+(def- members ((sizes (list i64)) (i i64) (off i64) (acc (list str))) -> str
+  (if (null sizes)
+    (string-join (reverse acc) ",")
+    (let ((end (fx+ off (car sizes))))
+      (members (cdr sizes) (fx+ i 1) end
+        (cons (cat "\"t" (str i) "\":{\"dtype\":\"U8\",\"shape\":[" (str (car sizes)) "],\"data_offsets\":["
+                   (str off) "," (str end) "]}")
+              acc)))))
+
+;; Header text, padded with spaces until the data section starts at `start` modulo 4096.
+(def- header ((sizes (list i64)) (start i64)) -> str
+  (let ((h (cat "{" (members sizes 0 0 nil) "}")))
+    (cat h (s/repeat " " (fxand (fx- start (fx+ 8 (len h))) 4095)))))
+
+;; Writes [i, n) of the buffer after the header.
+(def- write-data! ((fd i64) (src i64) (at0 i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((r (c-pwrite fd (fx+ src i) (fx- n i) (fx+ at0 i))))
+      (if (fx> r 0) (write-data! fd src at0 (fx+ i r) n) (error "FAIL: cannot write fixture")))))
+
+(def- sum ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+;; Writes a file whose data section is a prefix of the source bytes, and returns its path.
+(def- fixture! ((e Env) (name str) (sizes (list i64)) (start i64)) -> str (!ffi !fs !try)
+  (let* ((path (cat (env-dir e) "/" name)) (h (header sizes start)))
+    (write-file path (cat (bytes-u64 (len h)) h))
+    (let ((fd (c-open path 1)))
+      (check! (fx>= fd 0) "fixture opens")
+      (write-data! fd (env-src e) (fx+ 8 (len h)) 0 (sum sizes 0))
+      (c-close fd))
+    path))
+
+(def- open! ((e Env) (st rt/RtState) (path str)) -> str (!ffi !dyn !try)
+  (car (s/split-ws (ok! e st "ST_OPEN" (list path)))))
+
+;; ---- Parity ----
+
+;; Loads tensor i and returns its slot.
+(def- load! ((e Env) (st rt/RtState) (f str) (i i64)) -> rt/TensorSlot (!ffi !dyn !try)
+  (cdr (rt/rt-tensor-get st (int (ok! e st "ST_LOAD" (list f (cat "#" (str i)) "raw"))))))
+
+;; Compares both loads of each tensor with the source and with each other.
+(def- compare-from! ((e Env) (f1 str) (f8 str) (name str) (sizes (list i64)) (i i64) (off i64)) -> i64 (!ffi !dyn !try)
+  (if (null sizes) i
+    (let* ((n (car sizes)) (a (load! e (env-one e) f1 i)) (b (load! e (env-many e) f8 i))
+           (pa (rt/tensorslot-host-ptr a)) (pb (rt/tensorslot-host-ptr b)) (what (cat name " tensor " (str i))))
+      (check-eq! (list (rt/tensorslot-nbytes a) (rt/tensorslot-nbytes b)) (list n n) (cat what " size"))
+      (check-eq! (c-memcmp pa (fx+ (env-src e) off) n) 0 (cat what " on one thread"))
+      (check-eq! (c-memcmp pb (fx+ (env-src e) off) n) 0 (cat what " on many threads"))
+      (check-eq! (c-memcmp pa pb n) 0 (cat what " across widths"))
+      (rt/rt-tensor-free! (env-one e) (rt/tensorslot-handle a))
+      (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle b))
+      (compare-from! e f1 f8 name (cdr sizes) (fx+ i 1) (fx+ off n)))))
+
+;; Runs one file through both states.
+(def- parity! ((e Env) (name str) (sizes (list i64)) (start i64)) -> i64 (!ffi !fs !io !dyn !try)
+  (let* ((path (fixture! e name sizes start)) (f1 (open! e (env-one e) path)) (f8 (open! e (env-many e) path))
+         (n (compare-from! e f1 f8 name sizes 0 0)))
+    (ok! e (env-one e) "ST_CLOSE" (list f1))
+    (ok! e (env-many e) "ST_CLOSE" (list f8))
+    (sys-unlink path)
+    (print (cat "[PASS] " name ": " (str n) " tensors, data starts at " (str start) " mod 4096"))
+    n))
+
+;; Small tensors, both sides of the 4 MiB threshold, odd offsets, mixed sizes and 64 MiB at four alignments.
+(def- all-parity! ((e Env)) -> i64 (!ffi !fs !io !dyn !try)
+  (let ((m (MIB)))
+    (parity! e "small" (list 1 7 0 4095 65537 1048577) 8)
+    (parity! e "threshold" (list 4194303 4194304 4194305) 0)
+    (parity! e "odd-offset" (list 1 5242883 3 7340033) 1)
+    (parity! e "multi-tensor" (list (fx* 5 m) 13 (fx+ (fx* 9 m) 1) 0 (fx- (fx* 16 m) 1) 4096 (fx* 8 m)) 2049)
+    (parity! e "64MiB-aligned" (list (fx* 64 m)) 0)
+    (parity! e "64MiB-plus-8" (list (fx* 64 m)) 8)
+    (parity! e "64MiB-plus-1" (list (fx* 64 m)) 1)
+    (parity! e "64MiB-odd-size" (list 3 (fx- (fx* 64 m) 1)) 4095)))
+
+;; ---- Failures and threads ----
+
+;; A file cut inside its last block after ST_OPEN fails at either width and leaves no slot.
+;; A parallel width also reports the failed byte position, and neither width
+;; counts the failed load in ST_STAT.
+(def- truncated! ((e Env)) -> i64 (!ffi !fs !io !dyn !try)
+  (let* ((n (fx* 16 (MIB))) (path (fixture! e "cut" (list n) 8)))
+    (cut-load! e (env-one e) path n)
+    (fixture! e "cut" (list n) 8)
+    (cut-load! e (env-many e) path n)
+    (print "[PASS] truncated file: ERR_IO at both widths, no slot left")
+    0))
+
+(def- cut-load! ((e Env) (st rt/RtState) (path str) (n i64)) -> i64 (!ffi !dyn !try)
+  (let ((f (open! e st path)) (live (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+        (stat0 (ok! e st "ST_STAT" nil)) (detail (detail? e st)))
+    (check-eq! (c-truncate path n) 0 "truncate")
+    (let ((r (rt/verb-dispatch (env-reg e) st "ST_LOAD" (list f "#0" "raw"))))
+      (check-eq! (car r) 'err "truncated load is refused")
+      (check-eq! (rt/rterr-code (cdr r)) "ERR_IO" "truncated load code")
+      (check! (if detail (s/contains (rt/rterr-msg (cdr r)) "failed at byte")
+                  (s/contains (rt/rterr-msg (cdr r)) "truncated or unreadable")) "truncated load message"))
+    (check-eq! (ffi-read-i64-fx (rt/rtstate-raw st) 8) live "live slots after a failed load")
+    (check-eq! (ok! e st "ST_STAT" nil) stat0 "failed load is not counted")
+    (ok! e st "ST_CLOSE" (list f))
+    0))
+
+;; A stale file id and a file emptied after open also fail closed at 8 threads,
+;; with no slot left in either case.
+(def- bad-fd! ((e Env)) -> i64 (!ffi !fs !dyn !io !try)
+  (let* ((path (fixture! e "badfd" (list (fx* 8 (MIB))) 8)) (f (open! e (env-many e) path))
+         (live (ffi-read-i64-fx (rt/rtstate-raw (env-many e)) 8)))
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (let ((r (rt/verb-dispatch (env-reg e) (env-many e) "ST_LOAD" (list f "#0" "raw"))))
+      (check-eq! (car r) 'err "load with a stale id is refused"))
+    (check-eq! (ffi-read-i64-fx (rt/rtstate-raw (env-many e)) 8) live "stale id leaves no slot")
+    (let ((g (open! e (env-many e) path)))
+      (check-eq! (c-truncate path 0) 0 "empty the file")
+      (let ((r (rt/verb-dispatch (env-reg e) (env-many e) "ST_LOAD" (list g "#0" "raw"))))
+        (check-eq! (car r) 'err "load of an emptied file is refused")
+        (check-eq! (rt/rterr-code (cdr r)) "ERR_IO" "emptied load code"))
+      (ok! e (env-many e) "ST_CLOSE" (list g)))
+    (sys-unlink path)
+    (print "[PASS] stale ids and emptied files fail closed with no slot")
+    0))
+
+;; A real pread EBADF error: the shard descriptor is closed behind ST_OPEN,
+;; so the next parallel load reports errno 9 from the tensor start and no slot.
+(def- fd-for-path ((path str)) -> i64 !fs-ro
+  (fd-for-path-in (sys-readdir "/proc/self/fd") path))
+
+(def- fd-for-path-in ((names (list str)) (path str)) -> i64 !fs-ro
+  (if (null names)
+    -1
+    (let ((tgt (sys-readlink (cat "/proc/self/fd/" (car names)))))
+      (if (equal tgt path)
+        (int (car names))
+        (fd-for-path-in (cdr names) path)))))
+
+(def- pread-ebadf! ((e Env)) -> i64 (!ffi !fs !fs-ro !dyn !io !try)
+  (let* ((n (fx* 8 (MIB))) (path (fixture! e "ebadf" (list n) 8))
+         (f1t (open! e (env-one e) path))
+         (fdt (fd-for-path path)))
+    (check! (fx>= fdt 0) "found 1T shard descriptor")
+    (check-eq! (c-close fdt) 0 "close 1T descriptor behind ST_OPEN")
+    (let ((r1 (rt/verb-dispatch (env-reg e) (env-one e) "ST_LOAD" (list f1t "#0" "raw"))))
+      (check-eq! (car r1) 'err "1T load on closed descriptor is refused")
+      (check-eq! (rt/rterr-code (cdr r1)) "ERR_IO" "1T closed descriptor code"))
+    (ok! e (env-one e) "ST_CLOSE" (list f1t)))
+  (let* ((n (fx* 8 (MIB))) (path (fixture! e "ebadf" (list n) 8))
+         (f (open! e (env-many e) path))
+         (live (ffi-read-i64-fx (rt/rtstate-raw (env-many e)) 8))
+         (fd (fd-for-path path)))
+    (check! (fx>= fd 0) "found shard descriptor")
+    (check-eq! (c-close fd) 0 "close shard descriptor behind ST_OPEN")
+    (let ((r (rt/verb-dispatch (env-reg e) (env-many e) "ST_LOAD" (list f "#0" "raw"))))
+      (check-eq! (car r) 'err "load on closed descriptor is refused")
+      (check-eq! (rt/rterr-code (cdr r)) "ERR_IO" "closed descriptor code")
+      (if (detail? e (env-many e))
+        (progn
+          (check! (s/contains (rt/rterr-msg (cdr r)) "failed at byte 0") (cat "closed descriptor offset from tensor start: " (rt/rterr-msg (cdr r))))
+          (check! (s/contains (rt/rterr-msg (cdr r)) "errno 9") "closed descriptor errno"))
+        (check! (s/contains (rt/rterr-msg (cdr r)) "truncated or unreadable") "closed descriptor generic")))
+    (check-eq! (ffi-read-i64-fx (rt/rtstate-raw (env-many e)) 8) live "closed descriptor leaves no slot")
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (sys-unlink path)
+    (print "[PASS] real pread EBADF reports ERR_IO with no slot")
+    0))
+
+;; Short-read plus exact-offset (L3): the file is cut mid-tensor at a known
+;; data point. First pread returns short (remaining), next returns 0, and the
+;; error names the failed byte from the tensor start, not the file offset.
+(def- exact-offset! ((e Env)) -> i64 (!ffi !fs !dyn !io !try)
+  (let* ((n (fx* 16 (MIB))) (path (fixture! e "exact" (list n) 8))
+         (f (open! e (env-many e) path))
+         (hlen (len (header (list n) 8)))
+         (keep (fx+ (fx* 6 (MIB)) (fx+ 8 hlen))))
+    (check-eq! (c-truncate path keep) 0 "truncate mid-tensor")
+    (let ((r (rt/verb-dispatch (env-reg e) (env-many e) "ST_LOAD" (list f "#0" "raw"))))
+      (check-eq! (car r) 'err "mid-tensor cut is refused")
+      (if (detail? e (env-many e))
+        (progn
+          (check! (s/contains (rt/rterr-msg (cdr r)) (cat "failed at byte " (str (fx* 6 (MIB)))))
+                  "failed byte is from tensor start")
+          (check! (s/contains (rt/rterr-msg (cdr r)) "(errno 0)") "mid-tensor cut is EOF"))
+        (check! (s/contains (rt/rterr-msg (cdr r)) "truncated or unreadable") "mid-tensor generic")))
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (fixture! e "exact" (list n) 8)
+    (let ((g (open! e (env-many e) path)))
+      (let ((slot (load! e (env-many e) g 0)))
+        (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "restored file loads exactly")
+        (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot)))
+      (ok! e (env-many e) "ST_CLOSE" (list g)))
+    (sys-unlink path)
+    (print "[PASS] short-read continuation reports exact tensor-start offset")
+    0))
+
+;; Failed-load tensor lifecycle: a failed large load frees its tensor only after all
+;; threads joined, a fresh zeroed tensor of the same size stays 100 percent zero,
+;; and the path can be reopened (fd numbers may be reused) and loaded. With per-load
+;; threads there is no straggler to quarantine; the join before free is the proof.
+(def- quarantine! ((e Env)) -> i64 (!ffi !fs !dyn !io !try)
+  (let* ((n (fx* 16 (MIB))) (path (fixture! e "quar" (list n) 8))
+         (f (open! e (env-many e) path)))
+    (check-eq! (c-truncate path n) 0 "cut quarantine file")
+    (let ((r (rt/verb-dispatch (env-reg e) (env-many e) "ST_LOAD" (list f "#0" "raw"))))
+      (check-eq! (car r) 'err "quarantine load is refused"))
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (let* ((zero-slot (cdr (rt/rt-tensor-alloc! (env-many e) 9 (list n) nil)))
+           (zeros (c-calloc 1 n)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr zero-slot) zeros n) 0 "new tensor stays 100 percent zero")
+      (c-free zeros)
+      (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle zero-slot)))
+    (fixture! e "quar" (list n) 8)
+    (let ((g (open! e (env-many e) path)))
+      (let ((slot (load! e (env-many e) g 0)))
+        (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "reopened path loads exactly")
+        (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot)))
+      (ok! e (env-many e) "ST_CLOSE" (list g)))
+    (sys-unlink path)
+    (print "[PASS] failed load quarantine keeps new tensors zero and paths healthy")
+    0))
+
+;; Threads that never read leave uninitialized bytes that cannot match the
+;; source pattern, which never repeats.
+(def- poison! ((e Env)) -> i64 (!ffi !fs !dyn !io !try)
+  (let* ((n (fx* 16 (MIB))) (path (fixture! e "poison" (list n) 8))
+         (f (open! e (env-many e) path)) (slot (load! e (env-many e) f 0)))
+    (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "parallel bytes match source exactly")
+    (check! (not (fx= (ffi-read-i64-fx (rt/tensorslot-host-ptr slot) 0) 0)) "first word is read, not zeroed")
+    (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot))
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (sys-unlink path)
+    (print "[PASS] parallel output is the exact source bytes, not uninitialized memory")
+    0))
+
+;; Loads the file's first tensor and drops it.
+(def- load-drop! ((e Env) (st rt/RtState) (f str)) -> i64 (!ffi !dyn !try)
+  (progn (rt/rt-tensor-free! st (rt/tensorslot-handle (load! e st f 0))) 0))
+
+(def- teardown! ((e Env) (st rt/RtState)) -> i64 (!ffi !try)
+  (check-eq! (car (io/safetensors-teardown! (env-ctx e) st)) 'ok "teardown"))
+
+;; Threads status from /proc/self/status (Threads: line), 1 when no thread is alive.
+(def- threads-status () -> i64 !fs-ro
+  (let* ((txt (read-file "/proc/self/status")) (i (s/index-of txt "Threads:")))
+    (if (fx< i 0) -1 (int (car (s/split-ws (sub txt (fx+ i 8) (len txt))))))))
+
+(def- check-threads1! ((what str)) -> i64 !fs-ro
+  (check-eq! (threads-status) 1 what))
+
+;; Per-load threads join before return: after every large load the process is back
+;; to the baseline thread count, small and single-thread loads never spawn, and a
+;; width change is honoured by the next load without leaving threads behind.
+(def- threads! ((e Env) (t0 i64)) -> i64 (!ffi !fs !fs-ro !io !dyn !try)
+  (let* ((one (env-one e)) (many (env-many e)) (_a (teardown! e one)) (_b (teardown! e many))
+         (path (fixture! e "threads" (list (fx* 8 (MIB))) 8)) (small (fixture! e "one-block" (list 4194303) 8))
+         (f1 (open! e one path)) (f8 (open! e many path)) (fs (open! e many small)))
+    (check-tasks! t0 "baseline before ephemeral loads")
+    (check-threads1! "baseline Threads==1")
+    (load-drop! e one f1)
+    (load-drop! e many fs)
+    (check-tasks! t0 "one thread or a small tensor starts no thread")
+    (check-threads1! "small load leaves Threads==1")
+    (let ((slot (load! e many f8 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) (fx* 8 (MIB))) 0 "ephemeral bytes prove threads read")
+      (rt/rt-tensor-free! many (rt/tensorslot-handle slot)))
+    (check-tasks! t0 "large load joins its threads before return")
+    (check-threads1! "ephemeral load leaves Threads==1")
+    (let ((slot (load! e many f8 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) (fx* 8 (MIB))) 0 "second ephemeral bytes prove threads read again")
+      (rt/rt-tensor-free! many (rt/tensorslot-handle slot)))
+    (check-tasks! t0 "second load also joins")
+    (ffi-write-i64 (rt/rtstate-raw many) 24 3)
+    (let ((slot (load! e many f8 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) (fx* 8 (MIB))) 0 "resize bytes prove threads read")
+      (rt/rt-tensor-free! many (rt/tensorslot-handle slot)))
+    (check-tasks! t0 "width change leaves no thread behind")
+    (ffi-write-i64 (rt/rtstate-raw many) 24 8)
+    (teardown! e many)
+    (check-tasks! t0 "teardown leaves no thread behind")
+    (teardown! e one)
+    (check-tasks! t0 "last teardown leaves no thread behind")
+    (load-drop! e many (open! e many path))
+    (teardown! e many)
+    (check-tasks! t0 "context works again after teardown")
+    (print "[PASS] threads: per-load threads join before return")
+    0))
+
+;; ---- Width cap, signals and fork ----
+
+;; Sends SIGUSR1 to this process a few hundred times, so some land inside pread.
+(def- signal-loop ((n i64)) -> i64 !ffi
+  (if (fx>= n 300)
+    0
+    (progn (c-kill (c-getpid) 10) (c-usleep 100) (signal-loop (fx+ n 1)))))
+
+;; Installs `handler` for SIGUSR1 without SA_RESTART. glibc's struct sigaction has 152 bytes on x86-64 and
+;; AArch64: the handler first, then the mask and the flags, all zero here.
+(def- on-sigusr1! ((handler int)) -> i64 !ffi
+  (let ((act (c-calloc 1 152)))
+    (ffi-write-ptr act 0 handler)
+    (let ((rc (c-sigaction 10 act 0))) (c-free act) rc)))
+
+;; Signals during a parallel load neither lose bytes nor hang. The handler is t_on_usr1 of the instrumented leaf,
+;; one atomic add, because a handler in Alien would enter the runtime on a reading thread. A pread of cached
+;; pages is not interrupted, so this does not reach the EINTR retry; probes! does. The sender is a forked child,
+;; so no thread or actor is involved on either side.
+(def- signals! ((e Env)) -> i64 (!ffi !fs !dyn !io !try)
+  (if (not (env-probed e)) 0
+    (let* ((n (fx* 64 (MIB))) (path (fixture! e "signals" (list n) 8)) (f (open! e (env-many e) path))
+           (handler (t-dlsym (t-dlopen (cat (env-dir e) "/leaf.so") 2) "t_on_usr1")))
+      (check! (not (= handler 0)) "the leaf has a signal handler")
+      (ffi-write-i64 (PROBE) 24 0)
+      (check-eq! (on-sigusr1! handler) 0 "install the handler")
+      (let ((pid (c-fork)))
+        (check! (fx>= pid 0) "signal fork succeeds")
+        (if (fx= pid 0)
+          (c-exit (progn (signal-loop 0) 0))
+          (let ((status (c-malloc 4)))
+            (let ((slot (load! e (env-many e) f 0)))
+              (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "load under signals matches source")
+              (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot)))
+            (c-waitpid pid status 0)
+            (c-free status))))
+      (check! (fx> (ffi-read-i64-fx (PROBE) 24) 0) "the handler ran")
+      (check-eq! (on-sigusr1! 0) 0 "remove the handler")
+      (ok! e (env-many e) "ST_CLOSE" (list f))
+      (sys-unlink path)
+      (print "[PASS] signals do not lose or hang a parallel load")
+      0)))
+
+;; A state asking for 128 threads is capped to 8 workers per load: the capped
+;; width joins before return, so the next load starts no persistent threads.
+(def- capped! ((e Env) (t0 i64)) -> i64 (!ffi !fs !fs-ro !dyn !io !try)
+  (let* ((many (env-many e)) (_t (teardown! e (env-one e))) (_u (teardown! e many))
+         (path (fixture! e "capped" (list (fx* 8 (MIB))) 8)) (n (fx* 8 (MIB)))
+         (f (open! e many path)))
+    (check-tasks! t0 "capped starts from baseline")
+    (check-threads1! "capped baseline Threads==1")
+    (ffi-write-i64 (rt/rtstate-raw many) 24 128)
+    (let ((slot (load! e many f 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "capped first bytes prove threads read")
+      (rt/rt-tensor-free! many (rt/tensorslot-handle slot)))
+    (check-tasks! t0 "128 capped load joins before return")
+    (check-threads1! "capped load leaves Threads==1")
+    (let ((slot (load! e many f 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "capped second bytes prove threads read")
+      (rt/rt-tensor-free! many (rt/tensorslot-handle slot)))
+    (check-tasks! t0 "second capped load also joins")
+    (ffi-write-i64 (rt/rtstate-raw many) 24 8)
+    (ok! e many "ST_CLOSE" (list f))
+    (sys-unlink path)
+    (print "[PASS] 128 threads capped to 8 workers per load")
+    0))
+
+;; Waits for a child with a bounded poll, killing it past the deadline.
+(def- wait-child-timeout! ((pid i64) (status int) (deadline i64)) -> i64 (!io !ffi !try)
+  (let ((got (c-waitpid pid status 1)))
+    (cond
+      ((fx= got pid) (ffi-read-i32 status 0))
+      ((fx> (sys-time-ns) deadline)
+       (progn (c-kill pid 9) (c-waitpid pid status 0) -999))
+      (t (progn (c-usleep 10000) (wait-child-timeout! pid status deadline))))))
+
+;; In the child, run 20 large loads with no persistent threads. Threads==1 before
+;; and after proves no pool or fork-guard key leaks across fork.
+(def- fork-child! ((e Env) (path str) (n i64)) -> i64 (!ffi !fs-ro !dyn !try)
+  (check-threads1! "child Threads==1 before loads")
+  (fork-load-loop! e (open! e (env-many e) path) n 20)
+  (check-threads1! "child Threads==1 after loads")
+  0)
+
+(def- fork-load-loop! ((e Env) (f str) (n i64) (k i64)) -> i64 (!ffi !dyn !try)
+  (if (fx= k 0)
+    0
+    (let ((slot (load! e (env-many e) f 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "fork loop bytes match")
+      (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot))
+      (fork-load-loop! e f n (fx- k 1)))))
+
+;; Parent loads a large tensor, forks, and the child runs 20 more. A hang in the
+;; child fails as a timeout instead of stalling the suite.
+(def- fork! ((e Env)) -> i64 (!ffi !fs !fs-ro !dyn !io !try)
+  (let* ((n (fx* 8 (MIB))) (path (fixture! e "forked" (list n) 8))
+         (f (open! e (env-many e) path)) (slot (load! e (env-many e) f 0)))
+    (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "parent bytes match source")
+    (check-threads1! "parent Threads==1 after load")
+    (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot))
+    (let ((pid (c-fork)) (status (c-malloc 4)))
+      (check! (fx>= pid 0) "fork succeeds")
+      (if (fx= pid 0)
+        (c-exit (if (fx= (fork-child! e path n) 0) 0 1))
+        (let ((code (wait-child-timeout! pid status (fx+ (sys-time-ns) 60000000000))))
+          (c-free status)
+          (check-eq! code 0 "forked child loads 20 tensors with Threads==1"))))
+    (check-threads1! "parent Threads==1 after fork")
+    (let ((slot2 (load! e (env-many e) f 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot2) (env-src e) n) 0 "parent reload after fork matches")
+      (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot2)))
+    (check-threads1! "parent Threads==1 before close")
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (sys-unlink path)
+    (print "[PASS] fork child runs 20 loads with zero leftover threads")
+    0))
+
+;; 3000 consecutive 4 MiB cached loads at 8 threads: every load must succeed
+;; with exact bytes and leave no thread or timeout behind. No recursion across
+;; loads can build up because threads never outlive the call that spawned them.
+(def- stress-loop! ((e Env) (f str) (n i64) (k i64) (acc i64)) -> i64 (!ffi !dyn !io !try)
+  (if (fx= k 0)
+    acc
+    (let* ((t0 (sys-time-ns)) (slot (load! e (env-many e) f 0))
+           (ok (fx= (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0))
+           (t1 (sys-time-ns)))
+      (check-eq! ok t (cat "stress load " (str (fx- 3000 k)) " bytes"))
+      (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot))
+      (stress-loop! e f n (fx- k 1) (fx+ acc (fx- t1 t0))))))
+
+(def- stress3000! ((e Env) (t0 i64)) -> i64 (!ffi !fs !fs-ro !dyn !io !try)
+  (let* ((n (fx* 4 (MIB))) (path (fixture! e "stress" (list n) 8))
+         (f (open! e (env-many e) path)) (total (stress-loop! e f n 3000 0)))
+    (check-tasks! t0 "stress leaves no thread behind")
+    (check-threads1! "stress leaves Threads==1")
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (sys-unlink path)
+    (print (cat "[PASS] 3000x 4 MiB loads joined, total " (str (fx/ total 1000000)) " ms"))
+    0))
+
+;; 600 contexts: each creates a fresh registry handle, runs one large load, and
+;; tears down. With per-load threads there is no pthread key or handle to leak,
+;; so thread count returns to 1 and no exhaustion appears.
+(def- ctx-lifecycle-loop! ((e Env) (path str) (n i64) (k i64)) -> i64 (!ffi !fs !dyn !io !try)
+  (if (fx= k 0)
+    0
+    (let* ((reg (rt/verb-registry-new))
+           (since (io/register-safetensors-context! reg))
+           (ctx (car since)) (r (cdr since))
+           (st (rt/rt-state-new 8))
+           (f (car (s/split-ws (let ((rr (rt/verb-dispatch r st "ST_OPEN" (list path))))
+                                  (if (eq (car rr) 'ok) (cdr rr) (error "ctx ST_OPEN failed"))))))
+           (slot (cdr (rt/rt-tensor-get st (int (let ((rr (rt/verb-dispatch r st "ST_LOAD" (list f "#0" "raw"))))
+                                                 (if (eq (car rr) 'ok) (cdr rr) (error "ctx ST_LOAD failed"))))))))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "ctx load bytes")
+      (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+      (rt/verb-dispatch r st "ST_CLOSE" (list f))
+      (check-eq! (car (io/safetensors-teardown! ctx st)) 'ok "ctx teardown")
+      (rt/rt-state-destroy! st)
+      (ffi-handle-free ctx)
+      (ctx-lifecycle-loop! e path n (fx- k 1)))))
+
+(def- contexts600! ((e Env)) -> i64 (!ffi !fs !fs-ro !dyn !io !try)
+  (let* ((n (fx* 4 (MIB))) (path (fixture! e "ctx600" (list n) 8)))
+    (check-threads1! "contexts baseline Threads==1")
+    (ctx-lifecycle-loop! e path n 600)
+    (check-threads1! "600 contexts leave Threads==1")
+    (sys-unlink path)
+    (print "[PASS] 600 contexts with large loads leak no threads or keys")
+    0))
+
+;; 1000 loads and teardown: no thread, descriptor, or context state is left.
+;; The thread count proves every thread rejoined before its load returned.
+(def- rejoin! ((e Env) (t0 i64)) -> i64 (!ffi !fs !dyn !io !try)
+  (let* ((n (fx* 4 (MIB))) (path (fixture! e "rejoin" (list n) 8))
+         (f (open! e (env-many e) path)))
+    (rejoin-loop! e f n 1000)
+    (check-tasks! t0 "rejoin loads join")
+    (check-threads1! "1000 loads leave Threads==1")
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (teardown! e (env-many e))
+    (check-tasks! t0 "rejoin teardown joins")
+    (check-threads1! "rejoin teardown leaves Threads==1")
+    (sys-unlink path)
+    (print "[PASS] 1000 loads rejoin every thread")
+    0))
+
+(def- rejoin-loop! ((e Env) (f str) (n i64) (k i64)) -> i64 (!ffi !dyn !try)
+  (if (fx= k 0)
+    0
+    (let ((slot (load! e (env-many e) f 0)))
+      (check-eq! (c-memcmp (rt/tensorslot-host-ptr slot) (env-src e) n) 0 "rejoin load bytes")
+      (rt/rt-tensor-free! (env-many e) (rt/tensorslot-handle slot))
+      (rejoin-loop! e f n (fx- k 1)))))
+
+;; ---- Hostile leaf items ----
+
+;; Runs one work item straight through the leaf entry and returns (status bytes pos err).
+(def- leaf-run! ((main int) (fd i64) (dst int) (base i64) (lo i64) (hi i64)) -> (list i64) !ffi
+  (let ((w (c-malloc 72)))
+    (ffi-write-i64 w 0 fd)
+    (ffi-write-ptr w 8 dst)
+    (ffi-write-i64 w 16 base)
+    (ffi-write-i64 w 24 lo)
+    (ffi-write-i64 w 32 hi)
+    (ffi-write-i64 w 40 -1)
+    (ffi-write-i64 w 48 -1)
+    (ffi-write-i64 w 56 -1)
+    (ffi-write-i64 w 64 -1)
+    (call-c-fn (c-fn (c-ptr) -> c-ptr) main w)
+    (let ((out (list (ffi-read-i64-fx w 40) (ffi-read-i64-fx w 48) (ffi-read-i64-fx w 56) (ffi-read-i64-fx w 64))))
+      (c-free w)
+      out)))
+
+;; Hostile items straight at the leaf C ABI: bad fd, EOF, an empty range that must
+;; touch nothing, an inverted range, and a null destination. Skipped without the leaf.
+(def- leaf-direct! ((e Env)) -> i64 (!ffi !fs !io !try)
+  (if (not (env-leaf e))
+    (progn (print "[SKIP] leaf-direct: no leaf object") 0)
+    (let* ((main (env-lmain e)) (path (cat (env-dir e) "/direct.bin")) (n (fx* 1 (MIB)))
+           (dst (c-malloc n)))
+      (write-file path (bytes-concat (list (bytes-u64 0))))
+      (let ((fd (c-open path 1)))
+        (write-data! fd (env-src e) 0 0 n)
+        (c-close fd))
+      (let ((fd (c-open path 0)))
+        (check! (fx>= fd 0) "direct fixture opens")
+        (check-eq! (leaf-run! main -1 dst 0 0 4096) (list 0 0 0 9) "bad fd reports EBADF at byte 0")
+        (check-eq! (leaf-run! main fd dst (fx* 2 n) 0 4096) (list 0 0 0 0) "reads past EOF report byte 0")
+        (check-eq! (leaf-run! main fd 0 0 512 512) (list 1 0 512 0) "empty range touches nothing")
+        (check-eq! (leaf-run! main fd dst 0 4096 100) (list 0 0 4096 22) "inverted range is EINVAL")
+        (check-eq! (leaf-run! main fd 0 0 0 4096) (list 0 0 0 14) "null destination is EFAULT")
+        (check-eq! (leaf-run! main fd dst 0 0 n) (list 1 n n 0) "full range succeeds")
+        (check-eq! (c-memcmp dst (env-src e) n) 0 "direct bytes match source")
+        (c-close fd))
+      (c-free dst)
+      (sys-unlink path)
+      (print "[PASS] hostile leaf items report exact status")
+      0)))
+
+;; ---- Timing ----
+
+;; Inserts x into an ascending list.
+(def- insert ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (append (reverse acc) (cons x xs)) (insert x (cdr xs) (cons (car xs) acc))))
+
+;; Nanoseconds of one ST_LOAD into a new slot, which reuses the buffer of the load before it. The free is not timed.
+(def- time-load! ((e Env) (st rt/RtState) (f str)) -> i64 (!ffi !io !dyn !try)
+  (let* ((t0 (sys-time-ns)) (h (ok! e st "ST_LOAD" (list f "#0" "raw"))) (t1 (sys-time-ns)))
+    (rt/rt-tensor-free! st (int h))
+    (fx- t1 t0)))
+
+;; Alternates the widths k times and returns both ascending lists of times.
+(def- time-both! ((e Env) (f1 str) (f8 str) (k i64) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64)) (!ffi !io !dyn !try)
+  (if (fx= k 0) (cons a b)
+    (let* ((x (time-load! e (env-one e) f1)) (y (time-load! e (env-many e) f8)))
+      (time-both! e f1 f8 (fx- k 1) (insert x a nil) (insert y b nil)))))
+
+;; x/scale with two decimals.
+(def- fixed2 ((x i64) (scale i64)) -> str
+  (let ((c (fx/ (fx* x 100) scale))) (cat (str (fx/ c 100)) "." (s/pad-left (str (fxmod c 100)) 2 "0"))))
+
+;; One result line; bytes per nanosecond are GB/s.
+(def- report! ((label str) (a i64) (b i64)) -> i64 !io
+  (let ((n 67108864))
+    (print (cat "[BENCH] ST_LOAD 64 MiB " label ": 1T " (fixed2 a 1000000) " ms " (fixed2 n a) " GB/s, 8T "
+                (fixed2 b 1000000) " ms " (fixed2 n b) " GB/s, " (fixed2 a b) "x"))
+    0))
+
+;; Whether this process may get huge pages. They speed up the first load of a size, before its buffer can be reused.
+(def- huge-pages () -> str !fs-ro
+  (if (s/contains (read-file "/proc/self/status") "THP_enabled:\t1") "allowed" "disabled"))
+
+;; Times 31 loads at each width after two that fill the page cache and map each state's buffer.
+(def- bench! ((e Env)) -> i64 (!ffi !fs !fs-ro !io !dyn !try)
+  (let* ((path (fixture! e "bench" (list (fx* 64 (MIB))) 8)) (f1 (open! e (env-one e) path)) (f8 (open! e (env-many e) path))
+         (_warm (time-both! e f1 f8 2 nil nil)) (r (time-both! e f1 f8 31 nil nil)))
+    (print (cat "[BENCH] usable CPUs " (str (hw-threads)) ", huge pages " (huge-pages)
+                ", page-cached file, reused buffers, 31 loads each, leaf " (if (env-leaf e) "on" "off")))
+    (report! "median" (nth 15 (car r)) (nth 15 (cdr r)))
+    (report! "best" (car (car r)) (car (cdr r)))))
+
+;; Times the first load of a fresh 64 MiB file at each width, five files each.
+;; The file is evicted from the cache before the load (posix_fadvise DONTNEED)
+;; and the destination is a fresh buffer, so disk and page faults are included.
+(def- cold! ((e Env)) -> i64 (!ffi !fs !fs-ro !io !dyn !try)
+  (let* ((r (cold-times! e 5 nil nil)))
+    (print (cat "[COLD] usable CPUs " (str (hw-threads)) ", huge pages " (huge-pages)
+                ", evicted file and fresh buffer, first load only, 5 loads each, leaf " (if (env-leaf e) "on" "off")))
+    (report! "median" (nth 2 (car r)) (nth 2 (cdr r)))
+    (report! "best" (car (car r)) (car (cdr r)))))
+
+(def- evict! ((path str)) -> i64 !ffi
+  (let ((fd (c-open path 0)))
+    (if (fx>= fd 0) (progn (c-fadvise fd 0 0 4) (c-close fd)) 0)))
+
+(def- cold-times! ((e Env) (k i64) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64)) (!ffi !fs !io !dyn !try)
+  (if (fx= k 0)
+    (cons a b)
+    (let* ((nm (cat "cold" (str k))) (path (fixture! e nm (list (fx* 64 (MIB))) 8))
+           (f1 (open! e (env-one e) path)) (f8 (open! e (env-many e) path))
+           (_s1 (c-sync)) (_ev1 (evict! path)) (x (time-load! e (env-one e) f1))
+           (_s2 (c-sync)) (_ev2 (evict! path)) (y (time-load! e (env-many e) f8)))
+      (ok! e (env-one e) "ST_CLOSE" (list f1))
+      (ok! e (env-many e) "ST_CLOSE" (list f8))
+      (sys-unlink path)
+      (cold-times! e (fx- k 1) (insert x a nil) (insert y b nil)))))
+
+;; ---- Entry ----
+
+;; Loads an 8 MiB file while ALIEN_ML_ST_LOAD_LIB is `lib`, and checks that no slice ran.
+(def- refused-leaf! ((e Env) (f str) (lib str) (what str)) -> i64 (!ffi !io !dyn !try)
+  (progn
+    (c-setenv "ALIEN_ML_ST_LOAD_LIB" lib 1)
+    (counted! e (env-many e) f 0 0 0 nil what)))
+
+;; A leaf with another ABI number is not called and not kept open. A relative path and one of 4096 bytes and
+;; more are not tried.
+(def- foreign-leaf! ((e Env)) -> i64 (!ffi !fs !fs-ro !io !dyn !try)
+  (let* ((path (fixture! e "foreign" (list (fx* 8 (MIB))) 8)) (f (open! e (env-many e) path)) (dir (env-dir e)))
+    (refused-leaf! e f (cat dir "/other.so") "a leaf with another ABI number")
+    (check! (not (s/contains (read-file "/proc/self/maps") "/other.so")) "a refused leaf is closed")
+    (refused-leaf! e f (cat (s/repeat "../" 40) (sub dir 1 (len dir)) "/leaf.so") "a relative path")
+    (refused-leaf! e f (cat "/" (s/repeat "x" 4095)) "a path of 4096 bytes")
+    (refused-leaf! e f (cat (s/repeat "/" (fx- 4095 (len (cat dir "/none.so")))) dir "/none.so") "a path of 4095 bytes to no file")
+    ;; Only the loader opens this leaf, so it stays mapped only if the loader keeps it open.
+    (c-setenv "ALIEN_ML_ST_LOAD_LIB" (cat (s/repeat "/" (fx- 4095 (len (cat dir "/own.so")))) dir "/own.so") 1)
+    (counted! e (env-many e) f 0 0 8 t "a leaf at a path of 4095 bytes")
+    (check! (s/contains (read-file "/proc/self/maps") "/own.so") "an accepted leaf stays open")
+    (counted! e (env-many e) f 0 0 8 t "the same leaf again")
+    (ok! e (env-many e) "ST_CLOSE" (list f))
+    (sys-unlink path)
+    (print "[PASS] foreign, relative and overlong leaf paths are refused, and an accepted leaf stays open")
+    0))
+
+;; The same files without the leaf: both states read on one thread, with the same bytes and errors.
+(def- without-leaf! ((e Env) (path str)) -> i64 (!ffi !fs !fs-ro !io !dyn !try)
+  (let ((bare (Env-with-probed (Env-with-lmain (Env-with-leaf e nil) 0) nil)))
+    (check! (fx= (c-unsetenv "ALIEN_ML_ST_LOAD_LIB") 0) "unset the leaf")
+    (all-parity! bare)
+    (truncated! bare)
+    (if (env-probed e) (foreign-leaf! e) 0)
+    (if (equal path "") 0 (c-setenv "ALIEN_ML_ST_LOAD_LIB" path 1))
+    (print "[PASS] loads without the leaf")
+    0))
+
+;; A leaf the suite has just built must load. The one excuse is a /tmp that forbids mapping code.
+(def- built-leaf-ok? ((path str)) -> bool (!io !ffi)
+  (or (leaf-ok? path)
+      (let ((why (if (= (t-dlopen path 2) 0) (or (ffi-read-cstr (c-dlerror) 4096) "") "wrong symbols or ABI number")))
+        (check! (s/contains why "failed to map") (cat "the built leaf does not load: " why))
+        (print "[SKIP] parallel loads: /tmp does not allow to map code")
+        nil)))
+
+;; Runs one mode with `width` threads in the wide state, then checks that no descriptor or thread is left.
+(def- suite! ((mode str) (leaf-arg str) (built bool) (probed bool) (dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro !try)
+  (if (not (equal leaf-arg "")) (c-setenv "ALIEN_ML_ST_LOAD_LIB" leaf-arg 1) 0)
+  (let* ((path (leaf-path leaf-arg)) (ok (if built (built-leaf-ok? path) (leaf-ok? path))) (main (if ok (leaf-main path) 0))
+         (fd0 (proc-count "fd")) (t0 (proc-count "task")) (src (c-malloc (SRC-BYTES)))
+         (cr (io/register-safetensors-context! (rt/verb-registry-new)))
+         (e (make-env (car cr) (cdr cr) (rt/rt-state-new 1) (rt/rt-state-new (if (equal mode "--serial") 1 8)) src dir ok main (and ok probed))))
+    (print (cat "[LEAF] " (if ok (cat "parallel loads via " path) "single-threaded fallback (no valid leaf object)")))
+    (if (not ok) (print "[SKIP] 8T speedup: leaf object not found") 0)
+    (fill! src 0 (fx/ (SRC-BYTES) 8))
+    (cond
+      ((equal mode "--bench") (bench! e))
+      ((equal mode "--cold") (cold! e))
+      ((equal mode "--serial") (progn (all-parity! e) (truncated! e) (poison! e) (bad-fd! e) (pread-ebadf! e) (exact-offset! e) (quarantine! e)))
+      ((equal mode "") (progn (without-leaf! e path) (probes! e) (all-parity! e) (truncated! e) (poison! e) (bad-fd! e) (pread-ebadf! e) (exact-offset! e) (quarantine! e) (leaf-direct! e) (far! e) (signals! e)
+                               (threads! e t0) (capped! e t0) (fork! e) (stress3000! e t0) (contexts600! e) (rejoin! e t0)))
+      (t (error (cat "unknown mode " mode))))
+    (teardown! e (env-one e))
+    (teardown! e (env-many e))
+    (rt/rt-state-destroy! (env-one e))
+    (rt/rt-state-destroy! (env-many e))
+    (ffi-handle-free (car cr))
+    (c-free src)
+    (check-eq! (proc-count "fd") fd0 "descriptors at the end")
+    (check-tasks! t0 "threads at the end")
+    (print "[PASS] test_st_load_8t_perf: all checks passed")
+    0))
+
+;; Builds a leaf unless one is given or the mode has no use for it. Removes all files even if a check fails.
+(def xa-cli-main () -> i64 (!io !ffi !dyn !fs !fs-ro !exec !try)
+  (let* ((parsed (parse-args (cdr (sys-argv)) "" "")) (mode (cdr parsed)) (given (leaf-path (car parsed)))
+         (missing (if (sh/which "objcopy") (if (sh/which "ld") (if (sh/which "nm") nil "nm") "ld") "objcopy"))
+         (build (and (equal given "") (not (equal mode "--serial")) (null missing))) (probed (and build (equal mode ""))))
+    (if (and missing (equal given "")) (print (cat "[SKIP] parallel loads: " missing " not found")) nil)
+    (check! (= (c-mmap (PROBE) 8192 3 49 -1 0) (PROBE)) "map the probe pages")
+    (sh/with-temp-dir-in "/tmp" "alien_st_load_8t"
+      (lambda ((dir str)) (progn
+        (if probed (progn (build-leaf! dir "other" "0x253544C44" t) (build-leaf! dir "own" "0x153544C44" t)) "")
+        (suite! mode (if build (build-leaf! dir "leaf" "0x153544C44" probed) given) build probed dir))))))

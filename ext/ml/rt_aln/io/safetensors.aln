@@ -8,6 +8,8 @@
 ;;;   1. JSON cursor and schema checks over an immutable header string (`--caps none`).
 ;;;   2. Confined path walk that never follows a symlink and only opens regular files.
 ;;;   3. Exact pread/pwrite loops. Loads are staged, so a truncated file never touches a live tensor.
+;;;      ST_LOAD reads tensors of 4 MiB and more with per-load pthreads over the freestanding
+;;;      leaf in st_load_leaf.als. Without that object the load stays single-threaded and exact.
 ;;;   4. ST_* verbs over an immutable session record per RtState, held in one GC-rooted handle per registry.
 ;;;
 ;;; Tokens: paths and names are percent-encoded, `#<i>` names a tensor by header order, shapes read `2x3` or `s`.
@@ -49,6 +51,15 @@
   (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c c-strnlen "strnlen" ((p c-ptr) (n u64)) -> i64)
+  (extern-c c-attr-init "pthread_attr_init" ((attr c-ptr)) -> i32)
+  (extern-c c-attr-destroy "pthread_attr_destroy" ((attr c-ptr)) -> i32)
+  (extern-c c-pthread-create "pthread_create" ((out c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
 
   ;; Tagged outcome shared with the verb contract: `(ok . value)` or `(err . RtErr)`.
   (type Res (pair sym any))
@@ -65,6 +76,11 @@
   ;; Staging window for strided slices, and the largest single pread/pwrite request.
   (def- CHUNK () -> i64 33554432)
   (def- MAX-FIX () -> i64 1152921504606846975)
+  ;; Smallest tensor read with per-load threads: 4 MiB. At most 8 threads per load;
+  ;; slices are balanced contiguous ranges of [0, n) and the caller runs slice 0.
+  (def- PARALLEL-MIN () -> i64 4194304)
+  (def- PARALLEL-MAX () -> i64 8)
+  (def- SLICE-GRAIN () -> i64 1048576)
 
   ;; One tensor of an open file. `begin` is relative to the data section of shard number `shard`.
   (struct StTensor
@@ -727,6 +743,192 @@
   (def- raw-dtype ((dtype str)) -> i64
     (if (equal dtype "F8_E4M3") (rt/DT-U8) (rt/dtype-from-str dtype)))
 
+  ;; ---- Per-load parallel reads for large tensors ----
+  ;; Large tensors read through the freestanding leaf in st_load_leaf.als. Each load spawns
+  ;; N-1 pthreads over st_slice_main with disjoint ranges of [0, n) and the caller runs
+  ;; slice 0 itself through the same entry, then joins every spawned thread before the
+  ;; tensor is handed back or freed. No pool, staging buffer, dup descriptor, fork guard,
+  ;; or monitor outlives a load, so a stalled disk stalls the load as it does on the
+  ;; single-threaded path. Work is read directly into the caller's tensor buffer, with
+  ;; no staging copy. Without the leaf object the load stays single-threaded.
+
+  ;; Forces the requested width into [1, 8]. The caller caps further to num_blocks.
+  (def- clamp-width ((n i64)) -> i64
+    (cond
+      ((fx< n 1) 1)
+      ((fx> n (PARALLEL-MAX)) (PARALLEL-MAX))
+      (t n)))
+
+  ;; Start of slice i of k balanced slices of [0, n). Slice i ends where i+1 starts,
+  ;; and slice k starts at n. Sizes differ by at most one byte and cover [0, n) once.
+  (def- chunk-lo ((n i64) (k i64) (i i64)) -> i64
+    (let* ((q (fx/ n k)) (r (fx- n (fx* q k))))
+      (fx+ (fx* i q) (if (fx< i r) i r))))
+
+  ;; What st_load_leaf_abi returns: version 1 above "STLD" in ASCII. st_load_leaf.als
+  ;; carries the same number; change both together.
+  (def- LEAF-ABI () -> i64 5693000772)
+
+  ;; Bytes of one leaf work item (nine i64 words), of one pthread_t slot, and of a
+  ;; pthread_attr_t (56 on x86-64, 64 on AArch64).
+  (def- WORK-BYTES () -> i64 72)
+  (def- TID-BYTES () -> i64 8)
+  (def- ATTR-BYTES () -> i64 64)
+
+  ;; Address of st_slice_main from the leaf object at an absolute path, or 0 when the
+  ;; path is relative, the object is missing, or its ABI number is not ours. The names
+  ;; are ours alone, so a foreign object fails the lookup or the ABI check and the load
+  ;; falls back to one thread. An accepted handle is never closed: the addresses stay
+  ;; valid for the life of the process, and opening it again returns the same ones.
+  ;; A refused object is closed again, so it must not leave a thread running.
+  (def- open-st-leaf ((path str)) -> int !ffi
+    (if (or (fx<= (len path) 0) (not (fx= (byte path 0) 47)))
+      0
+      (let ((lib (c-dlopen path 2)))
+        (if (= lib 0)
+          0
+          (let ((abi (c-dlsym lib "st_load_leaf_abi")) (main (c-dlsym lib "st_slice_main")))
+            (if (or (= abi 0) (= main 0) (not (= (call-c-fn (c-fn () -> i64) abi) (LEAF-ABI))))
+              (progn (c-dlclose lib) 0)
+              main))))))
+
+  ;; Address of st_slice_main from ALIEN_ML_ST_LOAD_LIB, or 0 for a single-threaded load.
+  ;; ffi-read-cstr raises on a longer text than its limit, so the length is checked first.
+  (def- st-leaf-main () -> int !ffi
+    (let ((env (c-getenv "ALIEN_ML_ST_LOAD_LIB")))
+      (if (or (= env 0) (fx>= (c-strnlen env 4096) 4096))
+        0
+        (let ((path (ffi-read-cstr env 4096)))
+          (if (null path) 0 (open-st-leaf path))))))
+
+  ;; Fills the work item i of k with [lo, hi) of [0, n). Status starts failed, so an
+  ;; item no thread ever ran still counts as an error and never as silent bytes.
+  (def- fill-work! ((work int) (i i64) (k i64) (fd i64) (dst i64) (base i64) (n i64)) -> i64 !ffi
+    (let ((at (+ work (* i (WORK-BYTES))))
+          (lo (chunk-lo n k i)) (hi (chunk-lo n k (fx+ i 1))))
+      (ffi-write-i64 at 0 fd)
+      (ffi-write-ptr at 8 dst)
+      (ffi-write-i64 at 16 base)
+      (ffi-write-i64 at 24 lo)
+      (ffi-write-i64 at 32 hi)
+      (ffi-write-i64 at 40 0)
+      (ffi-write-i64 at 48 0)
+      (ffi-write-i64 at 56 lo)
+      (ffi-write-i64 at 64 0)
+      0))
+
+  ;; Fills items i..k-1 (see fill-work!).
+  (def- fill-all! ((work int) (i i64) (k i64) (fd i64) (dst i64) (base i64) (n i64)) -> i64 !ffi
+    (if (fx>= i k) 0 (progn (fill-work! work i k fd dst base n) (fill-all! work (fx+ i 1) k fd dst base n))))
+
+  ;; Spawns slices i..k-1 over main, one pthread each, and returns the first index whose
+  ;; pthread_create failed, or k. A refused spawn runs on the caller instead; the items
+  ;; stay valid until every started thread is joined.
+  (def- spawn-slices! ((tids int) (work int) (attr int) (main int) (k i64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i k) k)
+      ((fx= (c-pthread-create (+ tids (* i (TID-BYTES))) attr main (+ work (* i (WORK-BYTES)))) 0)
+       (spawn-slices! tids work attr main k (fx+ i 1)))
+      (t i)))
+
+  ;; Spawns slices 1..k-1 as joinable threads and returns the first index not started. The
+  ;; attributes are our own: with none, a process whose default is detached would get
+  ;; threads that nobody can join. The stack size stays the default of the process.
+  (def- spawn-joinable! ((tids int) (work int) (main int) (k i64)) -> i64 !ffi
+    (let ((attr (+ tids (* k (TID-BYTES)))))
+      (if (fx= (c-attr-init attr) 0)
+        (let ((end (spawn-slices! tids work attr main k 1))) (c-attr-destroy attr) end)
+        1)))
+
+  ;; Joins slices i..end-1. Every started thread is joined exactly once, whatever any
+  ;; single join reports, so no thread outlives the load and none is joined twice.
+  (def- join-slices! ((tids int) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end)
+      0
+      (progn
+        (c-pthread-join (ffi-read-ptr tids (fx* i (TID-BYTES))) 0)
+        (join-slices! tids (fx+ i 1) end))))
+
+  ;; Runs slices i..k-1 on the caller through main: slice 0 always, plus every slice
+  ;; whose spawn failed. Same entry as the threads, same bytes.
+  (def- run-local! ((work int) (main int) (i i64) (k i64)) -> i64 !ffi
+    (if (fx>= i k)
+      0
+      (progn
+        (call-c-fn (c-fn (c-ptr) -> c-ptr) main (+ work (* i (WORK-BYTES))))
+        (run-local! work main (fx+ i 1) k))))
+
+  ;; Aggregates items i..k-1: total bytes, lowest failed byte (-1 if none), its errno.
+  ;; Success needs total == n and no failure, so an item that read nothing is an error.
+  (def- aggregate-leaves ((work int) (k i64) (i i64) (total i64) (best-pos i64) (best-err i64))
+      -> (list i64) !ffi
+    (if (fx>= i k)
+      (list total best-pos best-err)
+      (let* ((at (+ work (* i (WORK-BYTES))))
+             (status (ffi-read-i64-fx at 40)) (bytes (ffi-read-i64-fx at 48))
+             (pos (ffi-read-i64-fx at 56)) (code (ffi-read-i64-fx at 64)))
+        (if (fx= status 1)
+          (aggregate-leaves work k (fx+ i 1) (fx+ total bytes) best-pos best-err)
+          (let ((first (or (fx= best-pos -1) (fx< pos best-pos))))
+            (aggregate-leaves work k (fx+ i 1) (fx+ total bytes)
+              (if first pos best-pos) (if first code best-err)))))))
+
+  ;; Reads n bytes at off into dst on this thread. On failure err says (-1, 0).
+  (def- single-read! ((fd i64) (dst i64) (off i64) (n i64) (err int)) -> bool !ffi
+    (let ((ok (pread-exact! fd dst off n)))
+      (if ok t (progn (ffi-write-i64 err 0 -1) (ffi-write-i64 err 8 0) nil))))
+
+  ;; Reads [0, n) of one tensor through main. Slice 0 runs on the caller while the
+  ;; spawned threads read their disjoint slices directly into dst. Every started
+  ;; thread is joined before this returns; refused spawns run on the caller; both
+  ;; tables are released only after the last join. On failure err[0] is the failed
+  ;; byte in [0, n) (or -1) and err[8] its raw errno. Without memory for the tables
+  ;; the whole range reads on this thread instead.
+  (def- run-parallel-leaf! ((fd i64) (dst i64) (base i64) (n i64) (k i64) (main int) (err int))
+      -> bool !ffi
+    (let ((work (c-calloc k (WORK-BYTES))) (tids (c-calloc 1 (fx+ (fx* k (TID-BYTES)) (ATTR-BYTES)))))
+      (if (or (= work 0) (= tids 0))
+        (progn
+          (if (= work 0) 0 (c-free work))
+          (if (= tids 0) 0 (c-free tids))
+          (single-read! fd dst base n err))
+        (progn
+          (fill-all! work 0 k fd dst base n)
+          (let ((end (spawn-joinable! tids work main k)))
+            (run-local! work main 0 1)
+            (join-slices! tids 1 end)
+            (run-local! work main end k)
+            (let* ((agg (aggregate-leaves work k 0 0 -1 0))
+                   (total (nth 0 agg)) (pos (nth 1 agg)) (code (nth 2 agg))
+                   (ok (and (fx= total n) (fx= pos -1))))
+              (if ok
+                0
+                (let ((epos (if (fx= pos -1) (fx- n 1) pos)))
+                  (ffi-write-i64 err 0 epos)
+                  (ffi-write-i64 err 8 code)))
+              (c-free work)
+              (c-free tids)
+              ok))))))
+
+  ;; Reads n bytes at off into dst. Small tensors, single-threaded states, and loads
+  ;; without the leaf object stay on this thread. Large tensors read directly with
+  ;; per-load threads when threads > 1. On failure err[0] is the failed byte in
+  ;; [0, n) (or -1) and err[8] its errno.
+  (def- read-tensor! ((st rt/RtState) (fd i64) (dst i64) (off i64) (n i64) (err int))
+      -> bool !ffi
+    (let* ((want (rt/rt-num-threads st))
+           (clamped (clamp-width want))
+           (blocks (fx/ (fx+ n (fx- (SLICE-GRAIN) 1)) (SLICE-GRAIN))))
+      (if (or (fx< n (PARALLEL-MIN)) (fx<= clamped 1))
+        (single-read! fd dst off n err)
+        (let ((k (if (fx< clamped blocks) clamped blocks)))
+          (if (fx<= k 1)
+            (single-read! fd dst off n err)
+            (let ((main (st-leaf-main)))
+              (if (= main 0)
+                (single-read! fd dst off n err)
+                (run-parallel-leaf! fd dst off n k main err))))))))
+
   ;; ---- Loading ----
 
   ;; False once the file is shorter than when it was opened. Checked after each read, so a file that shrinks
@@ -735,6 +937,14 @@
     (fx>= (pg/path-guard-fd-size (stshard-fd sh)) (stshard-size sh)))
 
   (def- read-err () -> Res (rt/err-val "ERR_IO" "safetensors file was truncated or unreadable during load"))
+
+  ;; Failure of one ST_LOAD with the recorded byte and errno from the parallel path.
+  ;; err points at two i64s: byte position in [0, n) and raw errno. -1 means unknown.
+  (def- read-err-at ((err int)) -> Res !ffi
+    (let ((pos (ffi-read-i64-fx err 0)) (code (ffi-read-i64-fx err 8)))
+      (if (fx>= pos 0)
+        (rt/err-val "ERR_IO" (cat "safetensors load failed at byte " (str pos) " (errno " (str code) ")"))
+        (read-err))))
 
   ;; Fills a private buffer of n bytes with fill, then copies it to dst. A failed fill leaves dst untouched.
   (def- staged! ((dst i64) (n i64) (fill (fn (i64) bool !ffi))) -> Res !ffi
@@ -997,7 +1207,10 @@
                                       (st-shape-spec (sttensor-shape x)) (str (sttensor-nbytes x))
                                       (str (file-off sh x))) " ")))))
 
-  ;; Loads a tensor into a new slot with the file's shape. The slot is freed again if the read fails.
+  ;; Loads a tensor into a new slot with the file's shape. The slot starts uninitialized
+  ;; and is returned only after every byte was read; it is freed again if the read fails.
+  ;; Large tensors read directly with per-load threads; the threads are always joined
+  ;; before the slot is returned or freed, so no thread writes after this returns.
   (def st-load! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
     (let-ok ((_n (want-args args 3 "ST_LOAD"))
              ((ss StSession) (session-get ctx st))
@@ -1008,15 +1221,19 @@
         (if (and (fx< want 0) (not (equal tok "raw")))
           (rt/err-val "ERR_PARSE" "bad dtype")
           (let-ok (((dt i64) (check-dtype x want))
-                   ((slot rt/TensorSlot) (rt/rt-tensor-alloc! st dt (sttensor-shape x) nil)))
-            (if (and (pread-exact! (stshard-fd sh) (rt/tensorslot-host-ptr slot) (file-off sh x) (sttensor-nbytes x))
-                     (intact-p sh))
-              (progn
-                (note-load! ctx st ss (sttensor-nbytes x) t0)
-                (rt/ok-val (str (rt/tensorslot-handle slot))))
-              (progn
-                (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
-                (read-err))))))))
+                   ((slot rt/TensorSlot) (rt/rt-tensor-alloc-uninit! st dt (sttensor-shape x) nil)))
+            (with-buf (err 16)
+              (ffi-write-i64 err 0 -1)
+              (ffi-write-i64 err 8 0)
+              (if (and (read-tensor! st (stshard-fd sh) (rt/tensorslot-host-ptr slot) (file-off sh x)
+                                     (sttensor-nbytes x) err)
+                       (intact-p sh))
+                (progn
+                  (note-load! ctx st ss (sttensor-nbytes x) t0)
+                  (rt/ok-val (str (rt/tensorslot-handle slot))))
+                (progn
+                  (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+                  (read-err-at err)))))))))
 
   ;; Loads a tensor into a live slot of the same dtype, starting at an element offset.
   (def st-load-into! ((ctx int) (st rt/RtState) (args (list str))) -> Res !ffi
