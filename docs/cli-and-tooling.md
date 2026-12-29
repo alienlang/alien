@@ -108,7 +108,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   and flags serves every program: its JIT and custom-CLI `_start` variants come from post-expansion compiled
   facts, and every parallelism-dependent alias (single-threaded locks, interner, soft constant freeze,
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
-  the final live set needs a family the selection did not see.
+  the final live set needs a family the selection did not see. The linker applies direct `-O2`'s other runtime
+  diets under the same predicates -- the no-arena slab set, R1 handle scanners, ACR large allocator, closure
+  arity diagnostic, and the `--` argument builder -- so a cached ELF doesn't pay for dead runtime code the
+  direct one drops. The interner keeps deduping across units, and raw-struct helpers stay,
+  because inline allocation leaves no relocation trace to prove them absent.
 - **`make tools`:** Builds all 18 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-surface`.
 - **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 280 modules in `COMPILER_MODULES` (`260` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.

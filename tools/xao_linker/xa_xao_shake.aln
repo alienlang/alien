@@ -763,10 +763,13 @@
 ;; 4194304 marks hot symbol interning (direct `xa-air-rt-refs-use-hot-sym-p`), 8388608 the lazy static-quote kick, and
 ;; 268435456 a JIT entry needing the reflective export table (a non-JIT runtime can never serve it). Bit 1024 is direct's
 ;; remembered-set mutation family (`fbip_vec_set`/`rem_compact` and `b17`'s `map_keys`), bit 4096 its exact
-;; `xa-air-rt-refs-use-apply-p` set, and bit 2048 its `xa-air-rt-refs-use-try-p` set.
+;; `xa-air-rt-refs-use-apply-p` set, and bit 2048 its `xa-air-rt-refs-use-try-p` set. Bit 16777216 is the rest of
+;; direct's `xa-air-rt-ref-uses-clo-p` (indirect closure calls; try and parallelism carry their own bits), 33554432
+;; its `xa-air-rt-refs-use-hnd-p` FFI-handle creator, and 134217728 is a live `cli-args` reader, the only
+;; consumer of the `--` list `_start` builds. Every set here is a superset of direct's, never a subset, so a missing link-time fact can only keep code.
 (def- xal-live-fam-sym ((s str) (m0 i64)) -> i64
   (let* ((n (if (string-eq-at s 0 "rt_clo_") (cat "rt_b_" (sub s 7 (len s))) s))
-         (m (if (fx>= (string-find " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest " (cat " " s " ") 0) 0) (fxor m0 4194304) m0))
+         (m (if (fx>= (string-find " rt_b_string_to_symbol rt_clo_string_to_symbol rt_b_sym rt_clo_sym rt_b_slice_to_symbol rt_clo_slice_to_symbol rt_str_range_to_sym rt_str_range_to_sym_raw rt_b_parse_lisp rt_clo_parse_lisp rt_parse_lisp rt_b_format_program rt_clo_format_program rt_cli_aln_file_arg rt_cli_aln_manifest rt_b_try_parse_lisp rt_clo_try_parse_lisp rt_wire_decode rt_clo_wire_decode rt_b_eval rt_clo_eval " (cat " " s " ") 0) 0) (fxor m0 4194304) m0))
          (m (if (equal s "rt_w2s_qs_pf_kick") (fxor m 8388608) m))
          (m (if (xal-jit-full-ref-p s) (fxor m 268435456) m))
          (m (fxor m (xal-live-sub-bits n)))
@@ -780,7 +783,12 @@
               (fxor m 1024) m))
          (m (if (or (equal n "rt_b_xa_try") (equal n "rt_b_unwind_protect")) (fxor m 2048) m))
          (m (if (or (equal n "rt_b_apply") (equal s "rt_apply_list") (equal s "rt_apply_tp") (equal s "rt_w1s_apply")) (fxor m 4096) m))
-         (m (if (fx>= (string-find s "slice" 0) 0) (fxor m 8192) m)))
+         (m (if (fx>= (string-find s "slice" 0) 0) (fxor m 8192) m))
+         (m (if (or (equal s "rt_call_clo") (equal s "rt_call_clo_vec") (equal n "rt_b_apply")
+                    (equal n "rt_b_funcall") (equal n "rt_b_map_fold") (equal n "rt_b_pvec_fold"))
+              (fxor m 16777216) m))
+         (m (if (or (equal s "rt_ffi_handle_new") (equal s "rt_clo_ffi_handle_new")) (fxor m 33554432) m))
+         (m (if (equal n "rt_b_cli_args") (fxor m 134217728) m)))
     (if (or (fx>= (string-find s "w2s_sb_common" 0) 0) (xal-par-sym-p n)) (fxor m 256) m)))
 
 ;; Lazily memoize `xal-live-fam-sym(sv[tid], 0)` in `fc[0..k-1]` (`-1` = uncomputed) while accumulating the live family
@@ -871,19 +879,27 @@
     (if (or (fx< c 0) (fx>= c e)) am (xal-rt-add-pairs s (fx+ e 1) msk fam so (xal-rt-add-list (list (list msk (sub s i c) (sub s (fx+ c 1) e))) fam so am)))))
 
 ;; Build exact link-time `_runtime` dead-dispatch alias map from Pass-1 live non-runtime family bits. Raw-struct
-;; equality/indexing is never aliased (raw structs cannot be proven absent), the remembered-set compactor stays live
-;; whenever any write-barrier/remembered-set entry is referenced, and `rt_apply_list` only drops to its zero-arity form
-;; without `xa-cli-main`, live nonzero-arity exports, or user `apply`. Exactly as direct `-O2`: `rt_cli_run_repl` drops
-;; only without `xa-cli-main` and any `--repl-step`-capable export, and the fast u64 formatter / BigInt D&C parse,
-;; format and Karatsuba drop only when NO unit's facts need them (Karatsuba also requires no external BigInt args). The
-;; single-threaded variants (direct's `(not par-p)` locks, sbin/poa GC diets, futures, pool chunk entries, exit detach),
-;; the single-threaded symbol interner (also no hot interning) and the soft constant freeze (also no static-quote kick)
-;; replace the former compile-time no-parallelism runtime; ANY live parallel/JIT/wire/FFI-buffer use keeps ALL aliases off.
+;; equality/indexing is never aliased (inline `l.alloc` raw structs leave no `XREL2` trace, so their absence cannot be
+;; proven here), the remembered-set compactor stays live whenever any write-barrier/remembered-set entry is
+;; referenced, and `rt_apply_list` only drops to its zero-arity form without `xa-cli-main`, live nonzero-arity
+;; exports, or user `apply`. Everything else mirrors direct `-O2`'s `xa-air-rt-compact-elf-alts-ext` under the same
+;; predicates, because a diet the linker skips is dead runtime code the cached ELF pays for and the direct one does
+;; not: the full no-arena set (`xa-air-rt-no-arena-elf-alts`: slab allocator, OOM sweep, promotion, epoch and
+;; arena-aware vector writes, all sound while no live name even mentions `_arena`, which is broader than direct's
+;; `rt_arena_enter` test), the R1 handle scanners, the ACR large allocator, the closure arity diagnostic, and the
+;; `--` argument builder for a program that never reads `cli-args`. The interner stays the deduping
+;; single-threaded one, though, and deliberately so. Direct's static `rt_st_intern_init` assumes one program-wide
+;; symbol order, while separate units here intern the same struct tags into their own cells, so a non-deduping
+;; interner would split symbol identity across units. Only `_start`'s own `rt_intern_init` joins it, since that
+;; call interns `t` and nothing else (units carry an object prefix, so they call `rt_intern_buf`), and routing it
+;; through the buckets leaves the weak-symbol drain with nothing to drain. `rt_cli_run_repl` drops only without `xa-cli-main` and any `--repl-step`-capable export, and the fast u64 formatter / BigInt D&C
+;; parse, format and Karatsuba drop only when NO unit's facts need them (Karatsuba also requires no external BigInt
+;; args). The single-threaded variants (direct's `(not par-p)` locks, sbin/poa GC diets, futures, pool chunk entries,
+;; exit detach) and the soft constant freeze (also no static-quote kick) replace the former compile-time
+;; no-parallelism runtime; ANY live parallel/JIT/wire/FFI-buffer use keeps ALL aliases off, which also covers
+;; direct's JIT-sandbox capability bit, since every name in it is a parallel-family name here.
 (def- xal-live-rt-alias-map ((fam i64) (so xal-VecMap)) -> (map str str) (if (not (fx= (fxand fam 256) 0)) (map)
-    (xal-rt-add-pairs "rt_intern_buf:rt_st_intern_buf_ptr rt_intern_buf_ptr:rt_st_intern_buf_ptr rt_b_string_to_symbol:rt_st_string_to_symbol rt_sym_cache_clr:rt_freeze_noop" 0 4194304 fam so
-    (xal-rt-add-pairs "rt_freeze_const_globals:rt_freeze_soft_init" 0 8388608 fam so
-    (xal-rt-add-pairs "rt_sb_unlock_locks:rt_sb_unlock_locks_nopar rt_w1s_acr_arena_unspill:rt_lib_stop_threads_nopar rt_w2p_poa_drop:rt_lib_stop_threads_nopar rt_w2p_sbin_drop:rt_w1s_los_drop rt_w2p_sbin_release_all_tc:rt_w1s_los_release_all_tc rt_w1s_gc_scan_major_loop_sbin:rt_w1s_gc_scan_major_loop_sbin_diet rt_w1s_exit_detach:rt_freeze_noop rt_w1s_gc_scan_mod_list_minor:rt_freeze_noop rt_w1s_gc_scan_mod_list_2gen:rt_freeze_noop rt_w1s_compile_run_p:rt_lib_stop_threads_nopar rt_w2p_pfold_chunk_entry:rt_lib_attach_tc rt_w2p_pmap_chunk_entry:rt_lib_thread_detach rt_w1s_fut_weak_sweep:rt_lib_actor_detach_nopar rt_w1s_fut_weak_release_all:rt_lib_actor_detach_nopar rt_w2p_fut_drain_dead:rt_lib_actor_detach_nopar rt_w2p_fut_gc_pressure:rt_lib_actor_detach_nopar rt_w2p_fut_release_blk:rt_lib_actor_detach_nopar rt_w1s_fut_weak_unmap_tab:rt_lib_actor_detach_nopar rt_pool_exec_future:rt_lib_actor_detach_nopar rt_w1s_fut_weak_reg:rt_lib_actor_detach_nopar" 0 0 fam so
-    (xal-rt-add-list
+  (let* ((am0 (xal-rt-add-list
       '((1 "rt_b_f64_vec_len" "rt_err_type") (1 "rt_b_f64_vec_ref" "rt_err_type") (1 "rt_b_f64_vec_set" "rt_err_type")
         (2 "rt_b_f32_vec_len" "rt_err_type") (2 "rt_b_f32_vec_ref" "rt_err_type") (2 "rt_b_f32_vec_set" "rt_err_type")
         (4 "rt_b_i64_vec_len" "rt_err_type") (4 "rt_b_i64_vec_ref" "rt_err_type") (4 "rt_b_i64_vec_set" "rt_err_type")
@@ -901,7 +917,17 @@
         (98304 "rt_cli_run_repl" "rt_err_arity") (131072 "rt_w1n_fmt_u64_long" "rt_w1n_fmt_u64_long_diet")
         (262144 "rt_w1n_s2n_dc" "rt_w1n_s2n_big_loop") (524288 "rt_w1n_fmt_big_dc" "rt_w1n_fmt_big_quad")
         (3145728 "rt_w1n_mul_kara_top" "rt_w1n_mul_big64"))
-      fam so (map)))))))
+      fam so (map)))
+         (am1 (xal-rt-add-pairs "rt_sb_unlock_locks:rt_sb_unlock_locks_nopar rt_w1s_acr_arena_unspill:rt_lib_stop_threads_nopar rt_w2s_alloc_acr_large:rt_lib_stop_threads_nopar rt_w2p_poa_drop:rt_lib_stop_threads_nopar rt_w2p_sbin_drop:rt_w1s_los_drop rt_w2p_sbin_release_all_tc:rt_w1s_los_release_all_tc rt_w1s_gc_scan_major_loop_sbin:rt_w1s_gc_scan_major_loop_sbin_diet rt_w1s_exit_detach:rt_freeze_noop rt_w1s_gc_scan_mod_list_minor:rt_freeze_noop rt_w1s_gc_scan_mod_list_2gen:rt_freeze_noop rt_w1s_compile_run_p:rt_lib_stop_threads_nopar rt_w2p_pfold_chunk_entry:rt_lib_attach_tc rt_w2p_pmap_chunk_entry:rt_lib_thread_detach rt_w1s_fut_weak_sweep:rt_lib_actor_detach_nopar rt_w1s_fut_weak_release_all:rt_lib_actor_detach_nopar rt_w2p_fut_drain_dead:rt_lib_actor_detach_nopar rt_w2p_fut_gc_pressure:rt_lib_actor_detach_nopar rt_w2p_fut_release_blk:rt_lib_actor_detach_nopar rt_w1s_fut_weak_unmap_tab:rt_lib_actor_detach_nopar rt_pool_exec_future:rt_lib_actor_detach_nopar rt_w1s_fut_weak_reg:rt_lib_actor_detach_nopar" 0 0 fam so am0))
+         ;; Direct's `xa-air-rt-no-arena-elf-alts` slab half, verbatim, plus its arena-aware vector writes. The f64
+         ;; write follows the subtype diet, so it can never resurrect a `rt_b_f64_vec_set` that diet dropped.
+         (am2 (xal-rt-add-pairs "rt_w1s_slab_pool_op:rt_w1s_slab_pool_op_noar rt_w1s_arena_slab_alloc:rt_lib_stop_threads_nopar rt_w1s_rem_arena_slab:rt_pal_futex_table_destroy rt_w1s_arena_slabs_drop_all:rt_pal_futex_table_destroy rt_w1s_arena_slabs_pop:rt_lib_stop_threads_nopar rt_w1s_arena_mark_escaped:rt_pal_futex_table_destroy rt_w1s_arena_mark_exit:rt_pal_futex_table_destroy rt_w1s_arena_mark_range_exit:rt_pal_futex_table_destroy rt_w1s_arena_mark_oom_slab:rt_pal_futex_table_destroy rt_w1s_arena_unmark_oom_slabs:rt_pal_futex_table_destroy rt_w1s_arena_sweep_oom_slabs:rt_lib_stop_threads_nopar rt_w1s_arena_slab_promote:rt_lib_stop_threads_nopar rt_w1s_arena_los_gc_p:rt_lib_stop_threads_nopar rt_w1s_arena_los_gc_chk:rt_lib_stop_threads_nopar rt_w1s_arena_mv_gc_ret:rt_freeze_noop rt_w1s_arena_grow_at:rt_lib_stop_threads_nopar rt_pal_trim_nursery_rewound:rt_lib_stop_threads_nopar rt_w1s_fbip_vec_set_ar:rt_b_vec_set" 0 32 fam so am1))
+         (am3 (xal-rt-add-pairs (if (fx= (fxand fam 1) 0) "rt_w1d_fbip_f64_vec_set_ar:rt_err_type" "rt_w1d_fbip_f64_vec_set_ar:rt_b_f64_vec_set") 0 32 fam so
+                (xal-rt-add-pairs "rt_w1s_gc_scan_hnd_minor:rt_freeze_noop rt_w1s_gc_scan_hnd_2gen:rt_freeze_noop rt_w1s_fwd_hnd:rt_freeze_noop" 0 33554432 fam so
+                  (xal-rt-add-pairs "rt_err_arity_clo:rt_err_arity" 0 16779264 fam so
+                    (xal-rt-add-pairs "m4b_parse_cli_dashdash:rt_freeze_noop" 0 134217728 fam so
+                      (xal-rt-add-pairs "rt_freeze_const_globals:rt_freeze_soft_init" 0 8388608 fam so am2)))))))
+    (xal-rt-add-pairs "rt_intern_buf:rt_st_intern_buf_ptr rt_intern_buf_ptr:rt_st_intern_buf_ptr rt_intern_init:rt_st_intern_buf_ptr rt_w2p_sym_ensure:rt_lib_stop_threads_nopar rt_b_string_to_symbol:rt_st_string_to_symbol rt_sym_cache_clr:rt_freeze_noop" 0 4194304 fam so am3))))
 
 ;; Compact one section `(oi, sec)` keeping visited atoms in original order with power-of-two alignment into one `!strbuf`
 ;; via `strbuf-push-slice!` (zero per-atom substring copies except deduplicated `.cdata` constants).

@@ -1213,6 +1213,66 @@
       (cat "fs=" (str (jint j1 "fspans_kept")) "/" (str (jint j0 "fspans_kept")) " ds=" (str (jint j1 "dspans_kept")) "/" (str (jint j0 "dspans_kept"))
            " err=" (at l1 2) (at ru 2)) fail)))
 
+;; F8: the link-time diets that keep the A1 cached ELF inside 1.02x (no-arena slab set, R1 handle scanners, ACR large
+;; allocator, closure arity diagnostic, `--` argument builder) must each stay OFF for a program that needs the
+;; real thing, and the interner must preserve cross-unit symbol identity. F8a reaches `with-arena` with a
+;; large typed vector whose graph escapes, an FFI handle held only by its table across 64 KiB GC churn, an indirect
+;; closure call under `xa-try`, and dynamic interning through `sym`, `string-to-symbol`, `parse-lisp`, and an arena;
+;; every diet predicate fires, so the full runtime paths run and match direct `-O2` byte-for-byte, and it reads
+;; `cli-args`, so the `--` builder stays too. F8b is the other side: separate units intern the same tags into their
+;; own cells, so the interner must keep deduping, and a symbol one unit quotes must still be `eq` to the same symbol another unit quotes, including as a map key, after GC churn.
+(def- test-f8-rt-diet-guards ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((keep (cat tmp "/f8_keep.aln"))
+         (_w1 (write-txt keep
+                (cat "(def- churn ((n i64) (acc i64)) -> i64\n"
+                     "  (if (fx<= n 0) acc (let* ((s (cat \"churn-payload-\" (str n))) (v (vec n s (cons n s)))) (churn (fx- n 1) (fx+ acc (len (at v 1)))))))\n"
+                     "(def- arena-work ((n i64)) -> any\n"
+                     "  (with-arena (let* ((v (i64-vec-make 200000 n)) (w (i64-vec-set v 199999 (fx+ n 7))) (s (cat \"arena-str-\" (str n))))\n"
+                     "                (list (i64-vec-ref w 199999) s (vec n s)))))\n"
+                     "(def xa-cli-main () -> i64 (!io !ffi !try)\n"
+                     "  (let* ((h (ffi-handle-new (put (map) \"id\" \"kept-handle\")))\n"
+                     "         (a1 (arena-work 40)) (a2 (arena-work 2)) (_c (churn 4000 0))\n"
+                     "         (f (lambda (x) (fx+ x 5))) (y (sym \"Dyn-Marker-9\"))\n"
+                     "         (r (xa-try (lambda () (funcall f 37)))))\n"
+                     "    (print (format-sexp (list a1 a2 (get (ffi-handle-get h) \"id\") (ffi-handle-valid-p h) r\n"
+                     "                              (eq y (string-to-symbol \"dyn-marker-9\")) (eq y (car (parse-lisp \"DYN-MARKER-9\")))\n"
+                     "                              (eq y (with-arena (sym \"dyn-marker-9\"))) (cli-args)))) 0))\n")))
+         (rk (dc-build-run alien tmp store nil keep "x86_64-linux" "f8k" "lib" (list "--gc-size" "65536" "--" "f8-arg")))
+         (f1 (chk-full-detail (and (dc-same-p rk) (jbool (parse-json-obj (at (at rk 1) 1)) "stdlib_cache_active")
+                       (fx>= (string-find (at (at rk 3) 1) "\"kept-handle\" 1 #(ok 42) t t t (\"f8-arg\")" 0) 0))
+               "F8a: with-arena escape, FFI handle, indirect closure call, and dynamic interning keep their full runtime paths under --stdlib-cache (64 KiB GC, direct parity)"
+               (cat "d=" (s/trim (at (at rk 2) 1)) " c=" (s/trim (at (at rk 3) 1)) " err=" (at (at rk 1) 2)) fail))
+         (ld (cat tmp "/f8_lib")) (st (cat tmp "/f8_store")) (_m1 (mkdir700 ld)) (_m2 (mkdir700 st))
+         (_wl (write-txt (cat ld "/symlib.aln")
+                (cat "(module symlib (export give check keep)\n"
+                     "  (def give () -> any 'cross-unit-marker)\n"
+                     "  (def check ((v any)) -> bool (eq v 'cross-unit-marker))\n"
+                     "  (def keep () -> any '(cross-unit-marker 1 2 #(3 4))))\n")))
+         (app (cat tmp "/f8_app.aln"))
+         (_wa (write-txt app
+                (cat "(import symlib :as s)\n"
+                     "(def- churn ((n i64) (acc i64)) -> i64\n"
+                     "  (if (fx<= n 0) acc (let* ((x (cat \"churn-payload-\" (str n))) (v (vec n x))) (churn (fx- n 1) (fx+ acc (len (at v 1)))))))\n"
+                     "(def xa-cli-main () -> i64 (!io)\n"
+                     "  (let* ((_c (churn 4000 0)) (m (put (map) 'cross-unit-marker 9)))\n"
+                     "    (print (format-sexp (list (eq (s/give) 'cross-unit-marker) (s/check 'cross-unit-marker) (get m (s/give)) (s/keep) 'cross-unit-marker))) 0))\n")))
+         (ra (dc-build-run alien tmp st nil app "x86_64-linux" "f8a" ld (list "--gc-size" "65536")))
+         (asrc (cat tmp "/f8_arity.aln"))
+         (_w3 (write-txt asrc (cat "(def xa-cli-main () -> i64 (!io)\n"
+                                   "  (let ((f (lambda (x) (fx+ x 5))))\n"
+                                   "    (apply f '(1 2 3)) 0))\n")))
+         (rr (dc-build-run alien tmp st nil asrc "x86_64-linux" "f8r" "lib" nil))
+         (f2 (chk-full-detail (and (fx= (at (at rr 0) 0) 0) (fx= (at (at rr 1) 0) 0) (dc-same-p rr)
+                       (fx> (at (at rr 3) 0) 0) (fx= (at (at rr 2) 0) (at (at rr 3) 0))
+                       (equal (at (at rr 2) 2) (at (at rr 3) 2)) (not (equal (at (at rr 3) 2) ""))
+                       (fx>= (string-find (at (at rr 3) 2) "Arity mismatch" 0) 0)
+                       (jbool (parse-json-obj (at (at rr 1) 1)) "stdlib_cache_active"))
+               "F8c: an uncaught wrong-arity indirect closure call OUTSIDE xa-try keeps direct -O2 exact stderr and exit code under --stdlib-cache (closure arity diagnostic retained)"
+               (cat "d=" (str (at (at rr 2) 0)) ":" (at (at rr 2) 2) " c=" (str (at (at rr 3) 0)) ":" (at (at rr 3) 2)) f1)))
+    (chk-full-detail (and (dc-same-p ra) (jbool (parse-json-obj (at (at ra 1) 1)) "stdlib_cache_active")
+              (equal (s/trim (at (at ra 3) 1)) "(t t 9 (cross-unit-marker 1 2 #(3 4)) cross-unit-marker)"))
+      "F8b: the deduping single-threaded interner preserves cross-unit symbol identity (eq both ways, map key, quoted graph) after 64 KiB GC churn"
+      (cat "d=" (s/trim (at (at ra 2) 1)) " c=" (s/trim (at (at ra 3) 1)) " err=" (at (at ra 1) 2)) f2)))
 ;; Write `n` independent library modules, each exporting a distinct macro and function, plus an app importing all.
 (def- f7-gen ((ld str) (i i64) (n i64) (imps (list str)) (calls (list str))) -> str !fs
   (if (fx>= i n)
@@ -2383,7 +2443,7 @@
              (f26 (test-f4-snapshot-tamper alien tmp f25))
              (f27 (test-f5-anchor-name alien tmp f26))
              (f28 (test-f6-init-only tmp f27))
-             (f29 (test-f7-scaling alien tmp f28))
+             (f29 (test-f8-rt-diet-guards alien tmp store (test-f7-scaling alien tmp f28)))
              (_h7 (print "=== T3 Group G: Round-4 Live Regressions (link-time runtime, progn/module macros, store strictness, Phase-1 bounds, shared closures) ==="))
              (g1 (test-g1-rt-link-time alien tmp qemu f29))
              (g2 (test-g2-progn-module-macros alien tmp g1))
