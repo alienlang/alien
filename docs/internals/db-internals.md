@@ -8,9 +8,9 @@ This appendix covers the module inventory, Lean 4 and ChaosDisk verification, an
 
 ## 2. Module Map
 
-The main AlienDB library under `lib/db/` has **64 modules** (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and one [distributed protocol helper](../../lib/db/dist_mods/protocol_guard.aln) (`41,768 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **64 modules** (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`42,079 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `1,996 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
-- **Strict build and format gate:** targets all 64 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed protocol helper is built as an imported dependency:
+- **Strict build and format gate:** targets all 64 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
   - C-ABI and Wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`, `embed_lite_wasm`, `embed_lite_c`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (`embed_reactive_core` and `embed_lite_core` are export-free cores for `--acr` and `--out-elf` programs).
 - **Unified architecture:** the distributed stack runs over the multi-process TCP / mTLS `ALNR` engine (`acr_dist_alnr*`, `acr_raft_tcp`, `acr_dist_aql_{alnr,push,join}`, `acr_dist_stream`, `acr_mtls`), graph workloads use pure `graph` / `graph_sql`, release Wasm stripping uses native `--wasm-strip`, and the `ChaosDisk` simulator lives in `tests/db/fixtures/chaos_disk.aln`.
@@ -24,7 +24,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
   - **Use it for:** Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding, and the `ALNR` v1 server
-- **Opt-in** (37 modules, plus a distributed helper)
+- **Opt-in** (37 modules, plus two distributed helpers)
   - **Storage, RowPack, HTAP & edge:** `rowpack`, `backup_enc`, `pager_vacuum`, `dw_bridge`, `dw_live_bridge`, `dw_htap_delta`, `dw_dist_htap`, `embed_wasm`, `embed_wasm_host_rows`, `embed_wasm_wal`
   - **Multimodal & SQL export:** `aql_multi`, `branch`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`
   - **Cluster (11 ACR modules):** `acr_raft_tcp`, `acr_mtls`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `vector_acr`
@@ -98,7 +98,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **`lib/db/acr_dist_alnr_node.aln`** (`!actors !io !fs !fs-ro !try`)
   - One durable `ALNR` v1 shard node process: a contiguous route-key interval in one `DiskDb` (KV rows, 2PC intents, documents, commit records, ownership, membership), quorum log shipping to followers (`REPL`), online `ADD_REPLICA` / `REMOVE_REPLICA`, CRC-checked `SNAP_CHUNK` rejoin, the zero-wait async fast path, and node-side search and AQL pushdown. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
 - **`lib/db/acr_dist_alnr.aln`** (`!actors !io !exec !try`)
-  - Multi-process cluster coordinator: launches, kills (`dist-alnr-kill9`), restarts and promotes shard processes; range or hash routing from `HEALTH` replies; 2PC transfers with `dist-alnr-recover`; scatter-gather vector, BM25 and RRF hybrid search; online `dist-alnr-split` / `dist-alnr-merge`; rolling `dist-alnr-add-replica` / `dist-alnr-remove-replica` membership.
+  - Multi-process cluster coordinator: launches, kills (`dist-alnr-kill9`), restarts and promotes shard processes; range or hash routing from `HEALTH` replies; 2PC transfers with `dist-alnr-recover`; scatter-gather vector, BM25 and RRF hybrid search; online `dist-alnr-split` / `dist-alnr-merge`, with `dist-alnr-move-recover` for interrupted ones; rolling `dist-alnr-add-replica` / `dist-alnr-remove-replica` membership.
 - **`lib/db/acr_dist_alnr_side.aln`** (`Pure`)
   - Shard search sidecars shared by every node and the coordinator's oracle: BM25 postings, the L2 HNSW index and the deterministic `(value, pk)` top-k order.
 - **`lib/db/acr_mods/acr_dist_aql_push.aln`** (`Pure`)

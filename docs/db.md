@@ -37,7 +37,7 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 64 modules (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and one distributed helper (41,768 lines total). All compile with `--strict-types -O2`.
+- `lib/db/` has 64 modules (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and two distributed helpers (42,079 lines total). All compile with `--strict-types -O2`.
   - 27 core and lite modules.
   - 37 opt-in modules.
 - `lib/db_mobile/` has 63 mobile storage modules (47,826 lines).
@@ -128,6 +128,7 @@ build/alien -O2 --lib-dir lib --file tests/db/fuzz_db_test.aln --run main
 
 # 3. Multi-process distributed ALNR cluster: 2PC, quorum replication, live kill -9 Jepsen failover
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/distributed/w11_dist_alnr_jepsen_test.aln --run main
+build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/distributed/dist_alnr_move_test.aln --run main
 
 # 4. Real 3-process loopback TCP Raft cluster with SIGKILL leader failover & restart catch-up
 build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_test.aln --run main
@@ -652,18 +653,17 @@ no safe way yet.
   group (one follower of three replicas, two of five), and only then open a new stream and read the data again.
 
 `ALNR` cluster, also with one replica for each shard:
-- **Split, merge and move:** if the reply to `MIG_COMMIT` gets lost, the coordinator undoes a move that the destination
-  has already made. An acknowledged write disappears, and `da/dist-alnr-health` shows nothing unusual afterwards. Or both
-  shards own the range and acknowledge different values.
-  - Stop all writes to the range before a split, merge or move. After `commit failed` it is too late.
-  - Then ask the primary of every shard with `da/dist-alnr-health`. No answer means "unknown", not "doesn't own it". If
-    both, none or an unknown shard owns the range, keep the clients stopped, copy the directories and don't repeat the
-    move. There is no tool that repairs this yet.
+- **Interrupted split, merge or move:** if the outcome of a move is unknown, or its coordinator died, the range can be out
+  of service: `GET`, `PUT` and `DEL` answer `7`, unless the destination serves it already. `RANGE`, aggregates and searches
+  over all shards are refused. This lasts until `da/dist-alnr-move-recover` has settled the move.
+  - Finish open moves before an upgrade from a version without `da/dist-alnr-move-recover`. A source that such a version
+    left frozen stays frozen, and no tool lifts that yet.
 - **Wrong port in a session:** `da/dist-alnr-session` doesn't notice that a port belongs to another cluster. If the range
   fits, that cluster takes the reads and writes and acknowledges them.
 - **Stale reads in transactions:** `PREPARE` and `COMMIT_LA` compare the version of a key. A version can come back with
-  another value after a delete and an insert, after a failover, and after a move that was undone. The transaction then
-  overwrites an acknowledged write.
+  another value after a delete and an insert, and after a failover. That includes a failover of the destination of a move
+  before a majority had its `MIG_COMMIT`: the move is undone, and the source gives the version again. The transaction
+  then overwrites an acknowledged write.
   - `da/dist-alnr-transfer` sends amounts and no versions, so it isn't affected.
   - Against the first case it helps to write a marker value in place of the delete.
 
@@ -857,8 +857,15 @@ Every shard replica is an independent OS process (the same binary started with `
     own decisions with status `4`; prepares stay in doubt until a majority returns or
     failover settles them.
 - **Search**: `da/dist-alnr-vec-search`, `da/dist-alnr-fts-search` (a statistics round, then globally normalized BM25 scoring) and `da/dist-alnr-hybrid` (RRF) fan out in parallel and merge at the coordinator; `dist-alnr-oracle-*` give single-node reference answers for tests.
-- **Elasticity and faults**: `da/dist-alnr-split` / `da/dist-alnr-merge` freeze the moved interval, export, import and drop with checksum verification; `da/dist-alnr-kill9`, `-restart` and `-promote` drive failover.
-- Verified by the live Jepsen-style [`tests/db/distributed/w11_dist_alnr_jepsen_test.aln`](../tests/db/distributed/w11_dist_alnr_jepsen_test.aln) (real `kill -9` of shard processes); benchmarked in [section 11](internals/db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
+- **Elasticity and faults**: `da/dist-alnr-split` / `da/dist-alnr-merge` copy the moved interval, freeze it, ship the rest and hand it over; `da/dist-alnr-kill9`, `-restart` and `-promote` drive failover.
+- **Interrupted moves**: a move is a transaction that its destination decides. Both shards keep a durable record of the open move and, for good, its decision (one table-4 row per move).
+  - `MIG_COMMIT` commits only if the destination holds the row count and KV sum of the frozen source. A move that fails before it was sent is undone.
+  - If the destination may have committed (no reply, or status `4`), the source stays frozen until the destination has recorded an abort or confirmed the commit with a majority. The coordinator asks for about 2 s, then returns an error that starts with `in doubt`.
+  - Meanwhile the interval has at most one shard that serves it. If the destination owns it, clients find it there after a routing refresh. If not, or if it is down, `GET`, `PUT` and `DEL` get status `7`. `RANGE`, aggregates and searches over all shards are refused until the move is settled.
+  - `da/dist-alnr-move-recover` is the way out, also after a coordinator died: it settles every open move that a reachable primary reports and returns `(finished, undone, left)`. Run it again while `left` is not 0. `(0, 0, 0)` means that no move is open, not that every key has an owner. It is safe beside a running move, which it may undo.
+  - A shard with an open move refuses every other move with status `3`.
+  - **Upgrades**: finish or undo moves before stopping an older version, which kept no record. A source that it left frozen is counted as `left` and stays frozen, because nothing says which shard has the interval.
+- Verified by the live Jepsen-style [`tests/db/distributed/w11_dist_alnr_jepsen_test.aln`](../tests/db/distributed/w11_dist_alnr_jepsen_test.aln) (real `kill -9` of shard processes) and, for interrupted moves, [`dist_alnr_move_test.aln`](../tests/db/distributed/dist_alnr_move_test.aln); benchmarked in [section 11](internals/db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
 
 ### Pipelined Group Commit, Paged Moves, Follower Rejoin & Keep-Alive mTLS Pool (`acr_dist_alnr*`, `db.acr_alnr_client`)
 
@@ -867,7 +874,7 @@ Every shard replica is an independent OS process (the same binary started with `
   - On the `fsync` tier without followers, a syncer actor runs `fdatasync` while the owner keeps appending, pure reads serve from the last durable snapshot, and write replies wait for a covering `fdatasync` (fail-stop status `4` on error). Replicating primaries batch with a 100 us window and ship one `REPL` burst.
 - **Last-agent 2PC**: `COMMIT_LA` checks, applies and records the decision at the primary participant in one durable transaction; delta writes need no read round, and abort tombstones fence a late `PREPARE` or `COMMIT_LA` against recovery and the reaper.
 - **Online moves and rejoin**:
-  - `da/dist-alnr-move-paged` copies a range in 256 KiB cursor pages with dirty-key tracking and delta sync, verified by `(rows, KV sum)` checksums.
+  - `da/dist-alnr-move-paged` copies a range in 256 KiB cursor pages with dirty-key tracking and delta sync; the destination verifies the `(rows, KV sum)` checksum before it takes ownership.
   - `da/dist-alnr-rejoin` pins a primary snapshot, installs it on a restarted follower, and
     replays the WAL tail (`da/dist-alnr-wait-followers` awaits attach);
     `da/dist-alnr-reap-online` resolves aged in-doubt prepares under live 2PC traffic. A

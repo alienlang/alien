@@ -26,7 +26,7 @@
 (module db.acr_dist_alnr_node
   (export
     dan-op-prepare dan-op-commit dan-op-abort dan-op-txstatus dan-op-commit-la dan-op-listprep dan-op-docput dan-op-vsearch
-    dan-op-fstats dan-op-fsearch dan-op-export dan-op-import dan-op-drop dan-op-health dan-op-repl dan-op-role
+    dan-op-fstats dan-op-fsearch dan-op-drop dan-op-mig-abort dan-op-move-info dan-op-health dan-op-repl dan-op-role
     dan-op-hybrid dan-op-page dan-op-import-page dan-op-freeze dan-op-mig-commit dan-op-rejoin dan-op-aged
     dan-op-install dan-op-add-replica dan-op-remove-replica dan-op-snap-chunk dan-op-members dan-page-limit dan-snap-limit
     dan-i61 dan-rd-i61 dan-f64 dan-route-key dan-hash-max dan-txid-max dan-prep-cap
@@ -46,6 +46,7 @@
   (import db.acr_alnr_srv :as rpc)
   (import db.acr_dist_aql_push :as pq)
   (import db.protocol_guard :as pg)
+  (import db.shard_move :as mv)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Opcodes, Wire Codecs & Route Keys
@@ -71,12 +72,12 @@
   (def dan-op-fstats () -> i64 42)
   ;; Local BM25 top-k scored with coordinator-supplied global statistics.
   (def dan-op-fsearch () -> i64 43)
-  ;; Freeze an edge sub-interval [lo, hi] of the owned range and return every KV and document row in it.
-  (def dan-op-export () -> i64 48)
-  ;; Durably insert migrated rows and take ownership of the (wider) interval carried in the body.
-  (def dan-op-import () -> i64 49)
-  ;; Delete rows outside the shrunk ownership interval and clear the migration freeze.
+  ;; Source of move id: drop the frozen interval, which the destination has confirmed to own (id, lo, hi).
   (def dan-op-drop () -> i64 50)
+  ;; Abort move id at either side for good (id, lo, hi); refused with status 3 once it is committed here.
+  (def dan-op-mig-abort () -> i64 55)
+  ;; Open move of this shard: u8 role (0 none), id, lo, hi, group of the other side.
+  (def dan-op-move-info () -> i64 73)
   ;; Node identity, role, ownership, freeze, replication seq and table counts.
   (def dan-op-health () -> i64 56)
   ;; Primary-to-follower shipment of one committed mutation: seq, u8 opcode, original body.
@@ -85,13 +86,13 @@
   (def dan-op-role () -> i64 58)
   ;; Fused hybrid first round: local vector top-k plus BM25 statistics (u32 k, f32 vector, term list).
   (def dan-op-hybrid () -> i64 44)
-  ;; Cursor page of a moved interval: lo, hi, u8 delta, u8 table, cursor pk, u32 byte budget, u8 begin tracking.
+  ;; Cursor page of a moved interval: lo, hi, u8 delta, u8 table, cursor pk, u32 byte budget, u8 begin tracking, move id.
   (def dan-op-page () -> i64 51)
-  ;; Durably stage one page of incoming rows (and delta deletes) for interval [lo, hi] at the destination.
+  ;; Durably stage one page of incoming rows (and delta deletes) at the destination: lo, hi, move id, source group, rows.
   (def dan-op-import-page () -> i64 52)
-  ;; Freeze the tracked interval at the source for the final delta; replies rows, KV sum and dirty keys.
+  ;; Freeze the interval at the source for the final delta: lo, hi, move id, destination group; replies rows and KV sum.
   (def dan-op-freeze () -> i64 53)
-  ;; Destination takes ownership of its widened interval; replies rows and KV sum of the incoming part.
+  ;; Destination takes the interval over: move id, lo, hi, rows and KV sum it must hold (rows -1: only confirm).
   (def dan-op-mig-commit () -> i64 54)
   ;; Follower rejoin against the primary: u8 phase 0 snapshot, 1 page, 2 replay WAL tail and attach.
   (def dan-op-rejoin () -> i64 59)
@@ -535,52 +536,9 @@
   (def- intents-in ((rows (list dbt/DbRow)) (hash bool) (lo i64) (hi i64)) -> bool
     (cond ((null rows) nil) ((in-p (dan-route-key hash (int-at (car rows) 2)) lo hi) t) (t (intents-in (cdr rows) hash lo hi))))
 
-  ;; Encoded (u8 tid, u32 size, row) entries of rows whose route key is in [lo, hi], with their count.
-  (def- export-rows ((rows (list dbt/DbRow)) (tid i64) (hash bool) (lo i64) (hi i64) (n i64) (acc (list str)))
-      -> (pair i64 (list str))
-    (if (null rows) (cons n acc)
-      (let ((r (car rows)))
-        (if (not (in-p (dan-route-key hash (dbt/dbrow-pk r)) lo hi)) (export-rows (cdr rows) tid hash lo hi n acc)
-          (export-rows (cdr rows) tid hash lo hi (fx+ n 1) (cons (row-entry tid r) acc))))))
-
   ;; Migration / snapshot entry of a row: u8 table id, u32 size, canonical row bytes.
   (def- row-entry ((tid i64) (r dbt/DbRow)) -> str
     (let ((e (db-ok (dbt/enc-dbrow 1 r)))) (cat (bytes-byte tid) (bytes-u32 (len e)) e)))
-
-  ;; EXPORT freezes an edge interval with no in-flight intents and returns its KV and document rows.
-  (def- plan-export ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)))
-      (cond ((not (edge-p m lo hi)) (PlanReply 2 ""))
-            ((and (freeze-p m) (not (and (fx= (own-flo m) lo) (fx= (own-fhi m) hi)))) (PlanReply 3 ""))
-            ((intents-in (all-rows snap 2) hash lo hi) (PlanReply 3 ""))
-            (t (let* ((a (export-rows (all-rows snap 1) 1 hash lo hi 0 nil))
-                      (d (export-rows (all-rows snap 3) 3 hash lo hi (car a) (cdr a)))
-                      (body (cat (bytes-u32 (car d)) (bytes-concat (reverse (cdr d))))))
-                 (if (fx>= (len body) (fx- (rpc/alnr-frame-limit) 64)) (PlanReply 5 "")
-                   (PlanTxn nil (own-with m (own-lo m) (own-hi m) lo hi) body nil)))))))
-
-  ;; Decode n migrated rows into puts, requiring KV/document tables and route keys inside [lo, hi].
-  (def- dec-import ((b str) (off i64) (n i64) (hash bool) (lo i64) (hi i64) (acc (list Mut))) -> (list Mut)
-    (if (fx= n 0) (if (fx= off (len b)) acc (error "ALNR cluster: trailing import bytes"))
-      (let* ((tid (if (fx< off (len b)) (byte b off) (error "ALNR cluster: short import"))) (sz (rd-u32 b (fx+ off 1)))
-             (s (fx+ off 5)) (row (if (fx> (fx+ s sz) (len b)) (error "ALNR cluster: short row") (cdr (db-ok (dbt/dec-dbrow (sub b s (fx+ s sz))))))))
-        (if (or (not (or (fx= tid 1) (fx= tid 3))) (not (in-p (dan-route-key hash (dbt/dbrow-pk row)) lo hi)))
-          (error "ALNR cluster: import row outside range")
-          (dec-import b (fx+ s sz) (fx- n 1) hash lo hi (cons (MPut tid row) acc))))))
-
-  ;; (count . KV value sum) checksum of imported rows.
-  (def- import-sum ((ms (list Mut)) (n i64) (sum i64)) -> (pair i64 i64)
-    (if (null ms) (cons n sum)
-      (match (car ms)
-        ((MPut tid r) (import-sum (cdr ms) (fx+ n 1) (if (fx= tid 1) (fx+ sum (int-at r 1)) sum)))
-        ((MDel _ _) (import-sum (cdr ms) n sum)))))
-
-  ;; IMPORT takes ownership of [lo, hi] (which must contain the current interval) together with its rows.
-  (def- plan-import ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)) (empty (fx> (own-lo m) (own-hi m))))
-      (if (or (fx> lo hi) (and (not empty) (or (fx> lo (own-lo m)) (fx< hi (own-hi m))))) (PlanReply 2 "")
-        (let* ((ms (dec-import b 20 (rd-u32 b 16) hash lo hi nil)) (cs (import-sum ms 0 0)))
-          (PlanTxn ms (own-with m lo hi 1 0) (cat (dan-i61 (car cs)) (dan-i61 (cdr cs))) t)))))
 
   ;; Deletes of rows whose route key left [lo, hi].
   (def- drop-muts ((rows (list dbt/DbRow)) (tid i64) (hash bool) (lo i64) (hi i64) (acc (list Mut))) -> (list Mut)
@@ -588,17 +546,38 @@
       (drop-muts (cdr rows) tid hash lo hi
         (if (in-p (dan-route-key hash (dbt/dbrow-pk (car rows))) lo hi) acc (cons (MDel tid (dbt/dbrow-pk (car rows))) acc)))))
 
-  ;; True when an intent locks a key outside [lo, hi].
-  (def- intents-out ((rows (list dbt/DbRow)) (hash bool) (lo i64) (hi i64)) -> bool
-    (cond ((null rows) nil) ((not (in-p (dan-route-key hash (int-at (car rows) 2)) lo hi)) t) (t (intents-out (cdr rows) hash lo hi))))
+  ;; Move id at off of a request.
+  (def- rd-move ((b str) (off i64)) -> i64 (let ((id (dan-rd-i61 b off))) (if (mv/move-id-p id) id (error "ALNR cluster: bad move id"))))
+  ;; Empty mutation: a repeated request is answered 0 only by a majority that holds what it asks for.
+  (def- plan-again ((payload str)) -> Plan (PlanTxn nil nil payload nil))
+  ;; Deletes of the KV and document rows outside [lo, hi].
+  (def- drop-both ((snap st/DbSnap) (hash bool) (lo i64) (hi i64)) -> (list Mut)
+    (drop-muts (all-rows snap 3) 3 hash lo hi (drop-muts (all-rows snap 1) 1 hash lo hi nil)))
+  ;; Mutations that close the open move id with its decision.
+  (def- close-muts ((id i64) (committed bool)) -> (list Mut) (list (MDel 4 0) (MPut 4 (mv/move-decision-row id committed))))
 
-  ;; DROP shrinks ownership to [lo, hi] (empty when lo > hi), deletes the moved rows and clears the freeze.
+  ;; DROP: the source of the open move gives the frozen interval away for good; replies the rows dropped (-1 when repeated).
   (def- plan-drop ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)))
-      (cond ((not (or (fx> lo hi) (and (fx>= lo (own-lo m)) (fx<= hi (own-hi m))))) (PlanReply 2 ""))
-            ((intents-out (all-rows snap 2) hash lo hi) (PlanReply 3 ""))
-            (t (let ((ms (drop-muts (all-rows snap 3) 3 hash lo hi (drop-muts (all-rows snap 1) 1 hash lo hi nil))))
-                 (PlanTxn ms (own-with m lo hi 1 0) (dan-i61 (len ms)) t))))))
+    (let* ((id (rd-move b 0)) (lo (dan-rd-i61 b 8)) (hi (dan-rd-i61 b 16)) (m (own-of snap)) (d (mv/move-decision snap id)))
+      (cond ((fx= d 1) (plan-again (dan-i61 -1)))
+            ((not (mv/move-is-p (mv/move-open snap) id (mv/MOVE-SOURCE) lo hi)) (PlanReply (if (fx= d 0) 1 2) ""))
+            (t (let* ((r (mv/move-rest (own-lo m) (own-hi m) lo hi)) (ms (drop-both snap hash (car r) (cdr r))))
+                 (PlanTxn (append (close-muts id t) ms) (own-with m (car r) (cdr r) 1 0) (dan-i61 (len ms)) t))))))
+
+  ;; MIG_ABORT: record that move id is aborted here, so that a late IMPORT_PAGE, FREEZE or MIG_COMMIT of it is refused. The
+  ;; source thaws the interval; the destination, which never served it, deletes the staged rows. A reservation without a
+  ;; record (left by an older version) lies outside the owned interval and is cleared as well.
+  (def- plan-mig-abort ((snap st/DbSnap) (hash bool) (b str)) -> Plan
+    (let* ((id (rd-move b 0)) (lo (dan-rd-i61 b 8)) (hi (dan-rd-i61 b 16)) (m (own-of snap)) (d (mv/move-decision snap id)) (o (mv/move-open snap))
+           (dst (or (mv/move-is-p o id (mv/MOVE-DEST) lo hi)
+                    (and (null o) (freeze-p m) (fx= (own-flo m) lo) (fx= (own-fhi m) hi) (not (edge-p m lo hi)))))
+           (no (MPut 4 (mv/move-decision-row id nil))) (thaw (own-with m (own-lo m) (own-hi m) 1 0)))
+      (cond ((fx= d 1) (PlanReply 3 ""))
+            ((fx= d 0) (plan-again ""))
+            (dst (PlanTxn (append (if (null o) (list no) (close-muts id nil)) (drop-both snap hash (own-lo m) (own-hi m))) thaw "" t))
+            ((mv/move-is-p o id (mv/MOVE-SOURCE) lo hi) (PlanTxn (close-muts id nil) thaw "" t))
+            ((and (not (null o)) (fx= (mv/shardmove-id o) id)) (PlanReply 2 ""))
+            (t (PlanTxn (list no) nil "" nil)))))
 
   ;; Decode n page entries into puts (tables in allowed) and, for tid + 128 markers, deletes of rows still present;
   ;; inside is the route interval every key must fall in (nil skips the check for snapshot installs).
@@ -621,13 +600,21 @@
   (def- adjacent-p ((m Own) (lo i64) (hi i64)) -> bool
     (and (fx<= lo hi) (or (fx> (own-lo m) (own-hi m)) (fx= (fx+ hi 1) (own-lo m)) (fx= (fx+ (own-hi m) 1) lo))))
 
-  ;; IMPORT_PAGE stages incoming rows while freezing (hiding) the incoming interval; replies (puts . KV value sum).
+  ;; 0 when a request of move id in this role may go on, 1 when the move is decided, 3 when another one is open here.
+  (def- move-status ((snap st/DbSnap) (m Own) (id i64) (role i64) (lo i64) (hi i64)) -> i64
+    (let ((o (mv/move-open snap)))
+      (cond ((fx>= (mv/move-decision snap id) 0) 1) ((null o) (if (freeze-p m) 3 0)) ((mv/move-is-p o id role lo hi) 0) (t 3))))
+  ;; Mutation that opens the move of request b (lo, hi, id, group of the other side), or none when it is open.
+  (def- open-muts ((snap st/DbSnap) (role i64) (b str)) -> (list Mut)
+    (if (null (mv/move-open snap)) (list (MPut 4 (mv/move-open-row (mv/make-shardmove (rd-move b 16) role (dan-rd-i61 b 0) (dan-rd-i61 b 8) (dan-rd-i61 b 24))))) nil))
+
+  ;; IMPORT_PAGE stages incoming rows while freezing (hiding) the incoming interval; the first one opens the move.
   (def- plan-import-page ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)))
-      (cond ((not (adjacent-p m lo hi)) (PlanReply 2 ""))
-            ((and (freeze-p m) (not (and (fx= (own-flo m) lo) (fx= (own-fhi m) hi)))) (PlanReply 3 ""))
-            (t (let* ((ms (dec-page snap b 20 (rd-u32 b 16) hash (cons lo hi) nil)) (cs (import-sum ms 0 0)))
-                 (PlanTxn ms (own-with m (own-lo m) (own-hi m) lo hi) (cat (dan-i61 (car cs)) (dan-i61 (cdr cs))) t))))))
+    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)) (ms0 (open-muts snap (mv/MOVE-DEST) b))
+           (st (move-status snap m (rd-move b 16) (mv/MOVE-DEST) lo hi)))
+      (cond ((fx> st 0) (PlanReply st ""))
+            ((not (adjacent-p m lo hi)) (PlanReply 2 ""))
+            (t (PlanTxn (append ms0 (dec-page snap b 36 (rd-u32 b 32) hash (cons lo hi) nil)) (own-with m (own-lo m) (own-hi m) lo hi) "" t)))))
 
   ;; (rows . KV value sum) of tables 1 and 3 restricted to route keys in [lo, hi].
   (def- interval-sum ((snap st/DbSnap) (hash bool) (lo i64) (hi i64)) -> (pair i64 i64)
@@ -643,21 +630,24 @@
 
   ;; FREEZE fences an edge interval without in-flight intents for the delta round; replies its rows and KV sum.
   (def- plan-freeze ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)))
-      (cond ((not (edge-p m lo hi)) (PlanReply 2 ""))
-            ((and (freeze-p m) (not (and (fx= (own-flo m) lo) (fx= (own-fhi m) hi)))) (PlanReply 3 ""))
+    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)) (ms (open-muts snap (mv/MOVE-SOURCE) b))
+           (st (move-status snap m (rd-move b 16) (mv/MOVE-SOURCE) lo hi)))
+      (cond ((fx> st 0) (PlanReply st ""))
+            ((not (edge-p m lo hi)) (PlanReply 2 ""))
             ((intents-in (all-rows snap 2) hash lo hi) (PlanReply 3 ""))
             (t (let ((cs (interval-sum snap hash lo hi)))
-                 (PlanTxn nil (own-with m (own-lo m) (own-hi m) lo hi) (cat (dan-i61 (car cs)) (dan-i61 (cdr cs))) nil))))))
+                 (PlanTxn ms (own-with m (own-lo m) (own-hi m) lo hi) (cat (dan-i61 (car cs)) (dan-i61 (cdr cs))) nil))))))
 
-  ;; MIG_COMMIT widens ownership to [lo, hi] = owned interval plus the frozen incoming one and clears the freeze.
+  ;; MIG_COMMIT decides the move: if the destination holds exactly the rows and KV sum of the frozen source, it owns the
+  ;; interval from here on. Repeating it answers 0 again; with rows -1 it only confirms and never commits.
   (def- plan-mig-commit ((snap st/DbSnap) (hash bool) (b str)) -> Plan
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (m (own-of snap)) (empty (fx> (own-lo m) (own-hi m)))
-           (want (cond ((not (freeze-p m)) nil) (empty (cons (own-flo m) (own-fhi m)))
-                       (t (cons (if (fx< (own-flo m) (own-lo m)) (own-flo m) (own-lo m)) (if (fx> (own-fhi m) (own-hi m)) (own-fhi m) (own-hi m)))))))
-      (if (or (null want) (not (equal want (cons lo hi)))) (PlanReply 2 "")
-        (let ((cs (interval-sum snap hash (own-flo m) (own-fhi m))))
-          (PlanTxn nil (own-with m lo hi 1 0) (cat (dan-i61 (car cs)) (dan-i61 (cdr cs))) t)))))
+    (let* ((id (rd-move b 0)) (lo (dan-rd-i61 b 8)) (hi (dan-rd-i61 b 16)) (want (cons (dan-rd-i61 b 24) (dan-rd-i61 b 32)))
+           (m (own-of snap)) (d (mv/move-decision snap id)))
+      (cond ((fx= d 1) (plan-again ""))
+            ((fx= d 0) (PlanReply 1 ""))
+            ((not (mv/move-is-p (mv/move-open snap) id (mv/MOVE-DEST) lo hi)) (PlanReply 2 ""))
+            ((not (equal (interval-sum snap hash lo hi) want)) (PlanReply 3 ""))
+            (t (let ((u (mv/move-union (own-lo m) (own-hi m) lo hi))) (PlanTxn (close-muts id t) (own-with m (car u) (cdr u) 1 0) "" t))))))
 
   ;; Deletes of every row of tables tids (snapshot install wipe of tables 1..4 and the membership table 6).
   (def- wipe-muts ((snap st/DbSnap) (tids (list i64)) (acc (list Mut))) -> (list Mut)
@@ -748,12 +738,11 @@
           ((fx= op 33) (plan-commit snap b))
           ((fx= op 34) (plan-abort snap gid b))
           ((fx= op 40) (plan-docput snap hash b))
-          ((fx= op 48) (plan-export snap hash b))
-          ((fx= op 49) (plan-import snap hash b))
           ((fx= op 50) (plan-drop snap hash b))
           ((fx= op 52) (plan-import-page snap hash b))
           ((fx= op 53) (plan-freeze snap hash b))
           ((fx= op 54) (plan-mig-commit snap hash b))
+          ((fx= op 55) (plan-mig-abort snap hash b))
           ((fx= op 61) (plan-install snap b))
           ((fx= op 62) (plan-member snap t b))
           ((fx= op 63) (plan-member snap nil b))
@@ -761,8 +750,8 @@
 
   ;; True for opcodes that mutate durable state and therefore need the primary role and replication.
   (def- write-op-p ((op i64)) -> bool
-    (or (fx= op 3) (fx= op 4) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 37) (fx= op 40) (fx= op 48) (fx= op 49) (fx= op 50)
-        (fx= op 52) (fx= op 53) (fx= op 54) (fx= op 62) (fx= op 63)))
+    (or (fx= op 3) (fx= op 4) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 37) (fx= op 40) (fx= op 50) (fx= op 52)
+        (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 62) (fx= op 63)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure Reads
@@ -840,6 +829,11 @@
       (reply 0 (cat (bytes-byte (if primary 1 0)) (dan-i61 gid) (dan-i61 (own-lo m)) (dan-i61 (own-hi m))
                  (dan-i61 (own-flo m)) (dan-i61 (own-fhi m)) (dan-i61 (own-seq m)) (dan-i61 (st/db-snap-count snap 1))
                  (dan-i61 (st/db-snap-count snap 2)) (dan-i61 (st/db-snap-count snap 3))))))
+  ;; MOVE_INFO: the open move, or a freeze that an older version left without a record.
+  (def- move-info ((snap st/DbSnap)) -> str
+    (let* ((m (own-of snap)) (o (mv/move-open snap))
+           (x (cond ((not (null o)) o) ((freeze-p m) (mv/make-shardmove 0 (mv/MOVE-LEGACY) (own-flo m) (own-fhi m) -1)) (t (mv/make-shardmove 0 0 1 0 -1)))))
+      (reply 0 (cat (bytes-byte (mv/shardmove-role x)) (dan-i61 (mv/shardmove-id x)) (dan-i61 (mv/shardmove-lo x)) (dan-i61 (mv/shardmove-hi x)) (dan-i61 (mv/shardmove-peer x))))))
   ;; Non-search reads served on any role.
   (def- read-op ((snap st/DbSnap) (gid i64) (hash bool) (primary bool) (op i64) (b str)) -> str
     (cond ((fx= op 2) (read-get snap hash b))
@@ -856,6 +850,7 @@
              (if (and (fx= m 0) (fx> (len xs) 4096)) (reply 2 "")
                (reply 0 (cat (dan-enc-i61s xs) (if (fx= m 2) (dan-i61 hi) ""))))))
           ((fx= op 56) (health snap gid primary))
+          ((fx= op 73) (move-info snap))
           ((pq/daq-push-op-p op) (push-read snap hash op b))
           (t (reply 2 ""))))
   ;; AQL pushdown reads (65 SCAN_FILTER, 66 AGG, 67 TOPK, 69 BJOIN, 70 CJOIN) over the owned rows; refused while
@@ -937,11 +932,11 @@
   ;; Derived multimodal indexes rebuilt from table 3 after any document mutation.
   (struct DocCache (fts sd/FtsSide) (vs sd/VecSide))
 
-  ;; Volatile primary-side bookkeeping: tracked move interval with its dirty pk -> table-bit mask, the pinned rejoin
+  ;; Volatile primary-side bookkeeping: tracked move (id and interval) with its dirty pk -> table-bit mask, the pinned rejoin
   ;; snapshot and its token, the first time each in-doubt txid was seen (monotonic ns) for the online reaper, and
   ;; the number of commit groups (WAL appends + fdatasyncs) with the largest group size, and the snapshot chunks this
   ;; node installed while rejoining (chunks, entry bytes, largest chunk).
-  (struct Aux (mlo i64) (mhi i64) (dirty (map i64 i64)) (rj (? st/DbSnap)) (rjtok i64) (pt (map i64 i64)) (groups i64) (gmax i64)
+  (struct Aux (mid i64) (mlo i64) (mhi i64) (dirty (map i64 i64)) (rj (? st/DbSnap)) (rjtok i64) (pt (map i64 i64)) (groups i64) (gmax i64)
     (sn (tuple i64 i64 i64)))
 
   ;; Owner-actor state: the DiskDb, identity, role, replica group size, attached (port . fd) followers,
@@ -968,14 +963,14 @@
   (def- with-aux ((s NodeSt) (l (map i64 str)) (a Aux)) -> NodeSt
     (nodest-with-aux (nodest-with-log s l) a))
   ;; Empty bookkeeping (no tracked interval, no rejoin snapshot).
-  (def- aux0 () -> Aux (make-aux 1 0 (map) nil 0 (map) 0 0 (vec 0 0 0)))
+  (def- aux0 () -> Aux (make-aux 0 1 0 (map) nil 0 (map) 0 0 (vec 0 0 0)))
   ;; Bookkeeping after one more commit group of n transactions.
   (def- aux-group ((a Aux) (n i64)) -> Aux
     (aux-with-gmax (aux-with-groups a (fx+ (aux-groups a) 1))
       (if (fx> n (aux-gmax a)) n (aux-gmax a))))
-  ;; Bookkeeping with a new tracked interval and dirty set.
-  (def- aux-track ((a Aux) (lo i64) (hi i64) (d (map i64 i64))) -> Aux
-    (aux-with-dirty (aux-with-mhi (aux-with-mlo a lo) hi) d))
+  ;; Bookkeeping that tracks move id of [lo, hi] from an empty dirty set.
+  (def- aux-track ((a Aux) (id i64) (lo i64) (hi i64)) -> Aux
+    (aux-with-dirty (aux-with-mhi (aux-with-mlo (aux-with-mid a id) lo) hi) (map)))
   ;; Bookkeeping with a new rejoin snapshot slot.
   (def- aux-rejoin ((a Aux) (rj (? st/DbSnap)) (tok i64)) -> Aux
     (aux-with-rjtok (aux-with-rj a rj) tok))
@@ -1153,17 +1148,17 @@
       (let* ((tp (match (car ms) ((MPut tid r) (cons tid (dbt/dbrow-pk r))) ((MDel tid pk) (cons tid pk))))
              (bit (cond ((fx= (car tp) 1) 1) ((fx= (car tp) 3) 2) (t 0))) (pk (cdr tp)))
         (track (if (and (fx> bit 0) (in-p (dan-route-key hash pk) (aux-mlo a) (aux-mhi a)))
-                 (aux-track a (aux-mlo a) (aux-mhi a) (put (aux-dirty a) pk (fxor (get-or (aux-dirty a) pk 0) bit))) a)
+                 (aux-with-dirty a (put (aux-dirty a) pk (fxor (get-or (aux-dirty a) pk 0) bit))) a)
           hash (cdr ms)))))
 
   ;; Bookkeeping after one committed member: first-seen time of a prepare, forgetting resolved txids, the dirty set,
-  ;; and the end of tracking once a DROP finished the move.
+  ;; and the end of tracking once a DROP or MIG_ABORT closed the tracked move.
   (def- note ((a Aux) (hash bool) (op i64) (b str) (ms (list Mut)) (now i64)) -> Aux
     (let* ((t1 (track a hash ms))
            (pt (aux-pt t1)) (x (if (and (fx>= op 32) (fx<= op 34)) (dan-rd-i61 b 0) 0))
            (t2 (cond ((fx= x 0) t1) ((fx= op 32) (aux-with-pt t1 (put pt x (get-or pt x now))))
                      (t (aux-with-pt t1 (del pt x))))))
-      (if (fx= op 50) (aux-track t2 1 0 (map)) t2)))
+      (if (and (or (fx= op 50) (fx= op 55)) (fx= (dan-rd-i61 b 0) (aux-mid t2))) (aux-track t2 0 1 0) t2)))
 
   ;; Log (bounded to the last 4096 seqs) and note every committed member in order; an install wipe drops the log.
   (def- after-commit ((s NodeSt) (items (list GItem)) (seq i64) (now i64)) -> NodeSt
@@ -1320,17 +1315,18 @@
                      (cons (with-role s1 t fs) (role-reply ext 0 (len fs) ep (own-seq m))))))))))
 
   ;; PAGE (primary): copy mode pages the KV then document rows of an unfrozen edge interval (begin starts the dirty
-  ;; tracker); delta mode pages the tracked keys once the interval is frozen. Status 3 when tracking was lost.
+  ;; tracker); delta mode pages the tracked keys once the interval is frozen. Status 3 when tracking was lost or belongs
+  ;; to another move.
   (def- do-page ((s NodeSt) (b str)) -> (pair NodeSt str)
     (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (delta (fx= (byte b 16) 1)) (tid (byte b 17)) (cur (dan-rd-i61 b 18))
-           (lim (page-cap (rd-u32 b 26))) (begin (fx= (byte b 30) 1)) (snap (snap-of s)) (m (own-of snap)) (a (nodest-aux s))
-           (tracked (and (fx= (aux-mlo a) lo) (fx= (aux-mhi a) hi))))
+           (lim (page-cap (rd-u32 b 26))) (begin (fx= (byte b 30) 1)) (id (rd-move b 31)) (snap (snap-of s)) (m (own-of snap)) (a (nodest-aux s))
+           (tracked (and (fx= (aux-mid a) id) (fx= (aux-mlo a) lo) (fx= (aux-mhi a) hi))))
       (cond ((not (nodest-primary s)) (cons s (reply 8 "")))
-            ((or (not (fx= (len b) 31)) (not (edge-p m lo hi))) (cons s (reply 2 "")))
+            ((or (not (fx= (len b) 39)) (not (edge-p m lo hi))) (cons s (reply 2 "")))
             (delta (if (and tracked (fx= (own-flo m) lo) (fx= (own-fhi m) hi))
                      (cons s (delta-reply snap (map-keys (aux-dirty a)) (aux-dirty a) cur lim (make-page 0 0 nil))) (cons s (reply 3 ""))))
             ((or (freeze-p m) (and (not begin) (not tracked))) (cons s (reply 3 "")))
-            (t (cons (if begin (with-aux s (nodest-log s) (aux-track a lo hi (map))) s)
+            (t (cons (if begin (with-aux s (nodest-log s) (aux-track a id lo hi)) s)
                  (page-reply snap (list 1 3) tid cur (nodest-hash s) lo hi t lim (make-page 0 0 nil)))))))
 
   ;; REJOIN (primary): phase 0 (u32 follower port) pins the committed snapshot and replies token, lo, hi, flo, fhi

@@ -1,0 +1,84 @@
+;;; lib/db/dist_mods/shard_move.aln -- Durable records and decisions of a shard move
+;;; A move hands an edge interval from a source shard to a destination shard. It is a transaction of two participants in
+;;; which the destination decides. Both keep one record while the move is open and one decision for good, in the node's
+;;; table 4 beside the 2PC decisions, so WAL, checkpoint, replication and rejoin snapshots carry them. Pure:
+;;; db.acr_dist_alnr_node plans its writes with it, and db.acr_dist_alnr asks it what an answer allows.
+
+(module db.shard_move
+  (export ShardMove make-shardmove shardmove-id shardmove-role shardmove-lo shardmove-hi shardmove-peer
+    MOVE-SOURCE MOVE-DEST MOVE-LEGACY
+    move-new-id move-id-p move-open move-decision move-open-row move-decision-row move-is-p move-rest move-union
+    move-settle-next)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+
+  ;; The open move of a shard: move id, role of this shard, moved interval and group id of the other shard.
+  (struct ShardMove (id i64) (role i64) (lo i64) (hi i64) (peer i64))
+
+  ;; Role of the shard that gives the interval away.
+  (def MOVE-SOURCE () -> i64 1)
+  ;; Role of the shard that receives the interval and decides the move.
+  (def MOVE-DEST () -> i64 2)
+  ;; Role reported for a freeze without a record, left by a version that kept none.
+  (def MOVE-LEGACY () -> i64 3)
+
+  ;; Largest move id (2^55 - 2, so that a page cursor can still step past its decision row).
+  (def- move-id-max () -> i64 36028797018963966)
+  ;; True for an id that a coordinator may use.
+  (def move-id-p ((id i64)) -> bool (and (fx>= id 1) (fx<= id (move-id-max))))
+  ;; Move id of a session: 32 mixed bits of seed, then 23 bits of the clock, so two moves share one only by accident.
+  (def move-new-id ((seed str) (ns i64)) -> i64
+    (let ((id (fxor (fxshl (fxand (dbt/crc32c seed) 4294967295) 23) (fxand ns 8388607)))) (if (move-id-p id) id 1)))
+
+  ;; Table-4 key of the open move. Transaction ids start at 1, so 0 is free.
+  (def- open-key () -> i64 0)
+  ;; Table-4 key of the decision of move id: above every transaction id and abort fence (below 31 * 2^55). Never
+  ;; negative, because the page cursor of a snapshot takes a negative key for the end of the table.
+  (def- decision-key ((id i64)) -> i64 (fx+ 1116892707587883008 id))
+
+  ;; Table-4 row (pk, number, bytes).
+  (def- row3 ((pk i64) (n i64) (b str)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt n) (dbt/DbBytes b))))
+  ;; i61 bytes of n.
+  (def- wr ((n i64)) -> str (match (dbt/enc-i61 n) ((res/Ok b) b) ((res/Err _) (error "shard move: number out of range"))))
+  ;; Row that records m as open.
+  (def move-open-row ((m ShardMove)) -> dbt/DbRow
+    (row3 (open-key) (shardmove-id m)
+      (cat (bytes-byte (shardmove-role m)) (wr (shardmove-lo m)) (wr (shardmove-hi m)) (wr (shardmove-peer m)))))
+  ;; Row that decides move id: committed or aborted.
+  (def move-decision-row ((id i64) (committed bool)) -> dbt/DbRow (row3 (decision-key id) (if committed 1 0) ""))
+
+  ;; Integer column 1 of a row.
+  (def- num-at ((r dbt/DbRow)) -> i64 (match (vec-get-or (dbt/dbrow-vals r) 1 (dbt/DbNull)) ((dbt/DbInt n) n) (_ -1)))
+  ;; i61 at off of a record that this module wrote.
+  (def- rd ((b str) (off i64)) -> i64 (match (dbt/dec-i61 b off) ((res/Ok v) v) ((res/Err _) (error "shard move: bad record"))))
+
+  ;; The open move of a node snapshot, or nil.
+  (def move-open ((snap st/DbSnap)) -> (? ShardMove)
+    (match (st/db-snap-get snap 4 (open-key))
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (match (vec-get-or (dbt/dbrow-vals r) 2 (dbt/DbNull))
+         ((dbt/DbBytes b) (make-shardmove (num-at r) (byte b 0) (rd b 1) (rd b 9) (rd b 17)))
+         (_ (error "shard move: bad record"))))))
+  ;; Decision of move id at a node snapshot: 1 committed, 0 aborted, -1 none.
+  (def move-decision ((snap st/DbSnap) (id i64)) -> i64
+    (match (st/db-snap-get snap 4 (decision-key id)) ((res/Ok r) (num-at r)) ((res/Err _) -1)))
+
+  ;; True when m is exactly the move id of [lo, hi] in this role.
+  (def move-is-p ((m (? ShardMove)) (id i64) (role i64) (lo i64) (hi i64)) -> bool
+    (and (not (null m)) (fx= (shardmove-id m) id) (fx= (shardmove-role m) role) (fx= (shardmove-lo m) lo) (fx= (shardmove-hi m) hi)))
+
+  ;; What the source keeps of [olo, ohi] without its edge [lo, hi] (the empty interval 1 .. 0 without all of it).
+  (def move-rest ((olo i64) (ohi i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (cond ((and (fx= lo olo) (fx= hi ohi)) (cons 1 0)) ((fx= lo olo) (cons (fx+ hi 1) ohi)) (t (cons olo (fx- lo 1)))))
+  ;; What the destination owns once the adjacent [lo, hi] joined [olo, ohi] (which may be empty).
+  (def move-union ((olo i64) (ohi i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (fx> olo ohi) (cons lo hi) (cons (if (fx< lo olo) lo olo) (if (fx> hi ohi) hi ohi))))
+
+  ;; What a coordinator may do after the destination answered its request to abort: 0 thaw the source, 1 finish the move
+  ;; once the destination confirmed the commit, -1 leave the source frozen. No answer is never taken for "not committed":
+  ;; without a recorded abort (0) the source is thawed only if this coordinator never sent MIG_COMMIT (sent nil).
+  (def move-settle-next ((status i64) (sent bool)) -> i64
+    (cond ((fx= status 0) 0) ((fx= status 3) 1) (sent -1) (t 0))))
