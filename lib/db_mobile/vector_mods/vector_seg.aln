@@ -969,28 +969,28 @@
              (fill-canon-entries (cdr es) metric dim (fx+ i 1) (vec-set pks i pk) (vec-set toks i tk)
                                  (vec-set fvs i fv) (put p2o pk i))))))))
 
-  ;; Preflight padded HNSW slab lanes, base graph lanes, and minimum encoded `ADMH v1` byte length BEFORE
-  ;; collecting rows or building an HNSW graph (prevents oversized export OOM/traps, Sol #5).
+  ;; Bound the row count before sizing the padded slab, graph and minimum wire payload.
+  ;; Each row consumes at least one slab lane, so a count above the slab limit cannot fit.
+  ;; The bounded count and dimension keep every product and aligned sum within fixnum range.
+  ;; The graph lower bound includes level bytes and both CSR offset tables.
+  ;; PKs, tokens and the tombstone bitmap are mandatory even when every row is live.
+  ;; Neighbor ordinals can add to this minimum once the graph is built.
   (def admv-preflight-admh-p ((n i64) (dim i64) (max-bytes i64)) -> bool
     (cond
-      ((or (fx< n 0) (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM)) (fx< max-bytes 92)) nil)
+      ((or (fx< n 0) (fx> n (ADMV-MAX-SLAB-LANES)) (fx< max-bytes 92)
+           (fx< dim (vc/VEC-MIN-DIM)) (fx> dim (vc/VEC-MAX-DIM))) nil)
       ((fx= n 0) t)
       (t
-       (let* ((rw (fxand (fx+ dim 8) -8))
-              (slab-lanes (cd/mul-u60 n rw))
-              (g0-lanes (cd/mul-u60 n (fx+ (fx* 2 (vc/VEC-DEFAULT-M)) 1)))
-              (vbytes (cd/mul-u60 n (cd/mul-u60 dim 4)))
-              (v-end (if (fx< vbytes 0) -1 (cd/add-u60 80 vbytes)))
-              (v-al (if (fx< v-end 0) -1 (align8 v-end)))
-              (g-min (align8 (cd/add-u60 (align4 n) (cd/add-u60 (cd/mul-u60 (fx+ n 1) 4) 4))))
-              (p-al (align8 (cd/mul-u60 n 36)))
+       (let* ((slab-lanes (fx* n (padded-rw dim)))
+              (g0-lanes (fx* n (fx+ (fx* 2 (vc/VEC-DEFAULT-M)) 1)))
+              (v-al (align8 (fx+ (ADMV-HDR-BYTES) (fx* n (fxshl dim 2)))))
+              (g-min (align8 (fx+ (align4 n) (fx+ (fxshl (fx+ n 1) 2) 4))))
+              (p-al (align8 (fx* n 36)))
               (tbytes (fxshr (fx+ n 7) 3))
-              (tot0 (if (or (fx< v-al 0) (fx< g-min 0) (fx< p-al 0)) -1 (cd/add-u60 v-al g-min)))
-              (tot1 (if (fx< tot0 0) -1 (cd/add-u60 tot0 p-al)))
-              (min-bytes (if (fx< tot1 0) -1 (cd/add-u60 tot1 (fx+ tbytes 4)))))
-         (and (fx>= slab-lanes 0) (fx<= slab-lanes 16777216)
-              (fx>= g0-lanes 0) (fx<= g0-lanes (ADMV-MAX-GRAPH-LANES))
-              (fx>= min-bytes 0) (fx<= min-bytes max-bytes))))))
+              (min-bytes (fx+ (fx+ v-al g-min) (fx+ p-al (fx+ tbytes 4)))))
+         (and (fx<= slab-lanes (ADMV-MAX-SLAB-LANES))
+              (fx<= g0-lanes (ADMV-MAX-GRAPH-LANES))
+              (fx<= min-bytes max-bytes))))))
 
   ;; Encode already-canonical validated live entries directly into an `ADMH` v1 snapshot without re-normalizing.
   ;; Preflights padded slab & graph limits before allocating or building the HNSW graph.

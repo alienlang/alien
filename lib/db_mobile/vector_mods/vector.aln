@@ -90,6 +90,9 @@
   ;; Default HNSW construction beam width.
   (def VEC-DEFAULT-EF-CON () -> i64 100)
 
+  ;; Little-endian word for the logical vector segment magic.
+  (def- VEC-SEG-MAGIC () -> i64 1447904321)
+
   ;; Canonical logical vector segment codec version (`ADMV` v1, section 8.4).
   (def VEC-SEG-VERSION () -> i64 1)
 
@@ -147,7 +150,7 @@
   (struct PkEntry (loc VecLoc) (token VecToken))
 
   ;; Persistent chunk of up to 64 canonical vectors in the flat delta (write copies <= 1 chunk!).
-  (struct DeltaChunk (pks (vec i64)) (vecs (vec f32-vec)) (used i64))
+  (struct DeltaChunk (pks (vec i64)) (vecs (vec f32-vec)))
 
   ;; Mutable flat delta backed by persistent 64-entry chunks plus deleted-slot map and slot counters.
   (struct VecDelta
@@ -473,12 +476,13 @@
   (def- mapped-shards-bytes ((shs (list VecShard)) (acc i64)) -> i64
     (if (null shs)
       acc
-      (let ((add (match (vecshard-backing (car shs))
-                   ((ShardMapped vw bm _) (vsv/vseg-total-charged-bytes vw bm))
-                   (_ 0))))
-        (if (or (fx< add 0) (fx< acc 0))
-          -1
-          (mapped-shards-bytes (cdr shs) (cd/add-u60 acc add))))))
+      (match (vecshard-backing (car shs))
+        ((ShardMapped vw bm _)
+         (let ((add (vsv/vseg-total-charged-bytes vw bm)))
+           (if (or (fx< add 0) (fx< acc 0))
+             -1
+             (mapped-shards-bytes (cdr shs) (cd/add-u60 acc add)))))
+        (_ (mapped-shards-bytes (cdr shs) acc)))))
 
   ;; Find the optional single `ShardMapped` entry in `shs` (or nil if none, tail-rec).
   (def- find-mapped-shard ((shs (list VecShard))) -> (? VecShard)
@@ -581,11 +585,7 @@
       (if (has pm pk)
         (res/Ok
           (match (pkentry-loc (get pm pk))
-            ((LocDelta sl)
-             (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
-                    (off (fxmod sl (VEC-CHUNK-CAP)))
-                    (cm (vecdelta-chunks (vecsidecar-delta vs))))
-               (if (has cm cid) (vec-ref (deltachunk-vecs (get cm cid)) off) nil)))
+            ((LocDelta sl) (delta-get-vec (vecsidecar-delta vs) sl))
             ((LocShard sid sl) (find-shard-vec (vecsidecar-shards vs) sid sl (vecsidecar-dim vs)))))
         (let ((ms (find-mapped-shard (vecsidecar-shards vs))))
           (if (null ms)
@@ -623,7 +623,7 @@
   (def- (rev-app a) ((rev (list a)) (tail (list a))) -> (list a)
     (if (null rev) tail (rev-app (cdr rev) (cons (car rev) tail))))
 
-  ;; Mark slot deleted in heap shard `sid` (NEVER calls `hnsw-delete`, section 8.2; 100% tail-recursive).
+  ;; Mark a live slot from the PK map deleted in heap shard `sid`, leaving the graph intact.
   (def- mark-shard-slot-deleted ((shs (list VecShard)) (sid i64) (slot i64) (acc (list VecShard))) -> (list VecShard)
     (if (null shs)
       (reverse acc)
@@ -631,24 +631,22 @@
         (if (fx= (vecshard-shard-id sh) sid)
           (match (vecshard-backing sh)
             ((ShardHeap h pks dm)
-             (let ((sh1 (if (has dm slot)
-                          sh
-                          (make-vecshard sid (ShardHeap h pks (put dm slot t)) (fx- (vecshard-live-count sh) 1)))))
+             (let ((sh1 (make-vecshard sid (ShardHeap h pks (put dm slot t)) (fx- (vecshard-live-count sh) 1))))
                (rev-app acc (cons sh1 (cdr shs)))))
             (_ (rev-app acc (cons sh (cdr shs)))))
           (mark-shard-slot-deleted (cdr shs) sid slot (cons sh acc))))))
 
-  ;; Mark ordinal deleted in the single `ShardMapped` via its pre-allocated fixed-size overlay bitmap (zero growth!).
+  ;; Mark an ordinal deleted in the mapped shard. The updated list is needed only when a live row was found.
   (def- mark-mapped-pk-deleted ((shs (list VecShard)) (pk i64) (acc (list VecShard)))
       -> (values bool (list VecShard))
     (if (null shs)
-      (values nil (reverse acc))
+      (values nil nil)
       (let ((sh (car shs)))
         (match (vecshard-backing sh)
           ((ShardMapped vw bm oc)
            (bind (found ord _ta _tb) (vsv/vseg-find-pk vw pk)
              (if (or (not found) (vsv/vseg-ord-deleted-p vw bm ord))
-               (values nil (rev-app acc shs))
+               (values nil nil)
                (let ((sh1 (make-vecshard (vecshard-shard-id sh)
                                          (ShardMapped vw (vsv/vseg-ov-set bm ord) (fx+ oc 1))
                                          (fx- (vecshard-live-count sh) 1))))
@@ -696,18 +694,17 @@
           (vec-delete vs pk))
          (t vs)))))
 
-  ;; Append canonical vector `(pk, fv)` into persistent 64-entry delta chunk (copies at most 1 chunk!).
-  (def- delta-append ((d VecDelta) (pk i64) (fv f32-vec) (dim i64)) -> (pair VecDelta i64)
+  ;; Append a canonical row to the delta. Slots beyond next-slot are unread, so a new chunk can share its first row.
+  (def- delta-append ((d VecDelta) (pk i64) (fv f32-vec)) -> (pair VecDelta i64)
     (let* ((sl (vecdelta-next-slot d))
            (cid (fx/ sl (VEC-CHUNK-CAP)))
            (off (fxmod sl (VEC-CHUNK-CAP)))
            (cm (vecdelta-chunks d))
-           (ch (if (has cm cid)
-                 (get cm cid)
-                 (make-deltachunk (vec-make (VEC-CHUNK-CAP) 0) (vec-make (VEC-CHUNK-CAP) (f32-vec-make dim 0.0)) 0)))
-           (ch1 (make-deltachunk (vec-set (deltachunk-pks ch) off pk)
-                                 (vec-set (deltachunk-vecs ch) off fv)
-                                 (fx+ off 1)))
+           (ch1 (if (fx= off 0)
+                  (make-deltachunk (vec-make (VEC-CHUNK-CAP) pk) (vec-make (VEC-CHUNK-CAP) fv))
+                  (let ((ch (get cm cid)))
+                    (make-deltachunk (vec-set (deltachunk-pks ch) off pk)
+                                     (vec-set (deltachunk-vecs ch) off fv)))))
            (d1 (make-vecdelta (put cm cid ch1) (fx+ sl 1) (vecdelta-deleted d)
                               (fx+ (vecdelta-live-count d) 1) (vecdelta-del-count d))))
       (cons d1 sl)))
@@ -725,7 +722,7 @@
              (est-b (if (or (fx< mb 0) (fx< est-heap 0)) -1 (cd/add-u60 est-heap mb))))
         (if (or (fx< est-b 0) (fx> est-b (vecsidecar-max-bytes vs0)))
           (res/Err (VecCapacityExceeded))
-          (let* ((dp (delta-append d0 pk fv (vecsidecar-dim vs0)))
+          (let* ((dp (delta-append d0 pk fv))
                  (d1 (car dp)) (sl (cdr dp))
                  (pm1 (put (vecsidecar-pk-map vs0) pk (make-pkentry (LocDelta sl) tok))))
             (res/Ok (make-vecsidecar (vecsidecar-metric vs0) (vecsidecar-dim vs0) (vecsidecar-max-bytes vs0)
@@ -736,34 +733,34 @@
   ;; Shard Promotion (hnsw-build-batch), Delta Compaction & Bounded Shard Rebuild
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect up to `cap` live delta rows in write order and return the next slot to scan.
-  (def- collect-delta-live ((d VecDelta) (sl i64) (end-sl i64) (cap i64) (pm (map i64 PkEntry))
-                            (acc (list (pair i64 (pair VecToken f32-vec)))))
-      -> (pair (list (pair i64 (pair VecToken f32-vec))) i64)
+  ;; Write the next live delta rows in insertion order and return the first unconsumed slot.
+  (def- fill-promoted-rows ((d VecDelta) (sl i64) (i i64) (n i64) (sid i64)
+                            (pks (!vec i64)) (fvs (!vec f32-vec)) (pm (map i64 PkEntry)))
+      -> (values i64 (vec i64) (vec f32-vec) (map i64 PkEntry))
     (cond
-      ((or (fx>= sl end-sl) (fx<= cap 0)) (cons (reverse acc) sl))
-      ((has (vecdelta-deleted d) sl) (collect-delta-live d (fx+ sl 1) end-sl cap pm acc))
+      ((fx>= i n) (values sl pks fvs pm))
+      ((has (vecdelta-deleted d) sl) (fill-promoted-rows d (fx+ sl 1) i n sid pks fvs pm))
       (t (let* ((ch (get (vecdelta-chunks d) (fx/ sl (VEC-CHUNK-CAP))))
                 (off (fxmod sl (VEC-CHUNK-CAP)))
                 (pk (vec-ref (deltachunk-pks ch) off))
-                (tok (pkentry-token (get pm pk)))
-                (fv (vec-ref (deltachunk-vecs ch) off)))
-           (collect-delta-live d (fx+ sl 1) end-sl (fx- cap 1) pm
-                              (cons (cons pk (cons tok fv)) acc))))))
+                (fv (vec-ref (deltachunk-vecs ch) off))
+                (tok (pkentry-token (get pm pk))))
+           (fill-promoted-rows d (fx+ sl 1) (fx+ i 1) n sid (vec-set pks i pk) (vec-set fvs i fv)
+             (put pm pk (make-pkentry (LocShard sid i) tok)))))))
 
   ;; Compact remaining live entries into a dense delta and update their locations.
-  (def- compact-rem-delta ((old VecDelta) (sl i64) (end-sl i64) (dim i64)
+  (def- compact-rem-delta ((old VecDelta) (sl i64) (end-sl i64)
                            (nd VecDelta) (pm (map i64 PkEntry))) -> (pair VecDelta (map i64 PkEntry))
     (cond
       ((fx>= sl end-sl) (cons nd pm))
-      ((has (vecdelta-deleted old) sl) (compact-rem-delta old (fx+ sl 1) end-sl dim nd pm))
+      ((has (vecdelta-deleted old) sl) (compact-rem-delta old (fx+ sl 1) end-sl nd pm))
       (t (let* ((ch (get (vecdelta-chunks old) (fx/ sl (VEC-CHUNK-CAP))))
                 (off (fxmod sl (VEC-CHUNK-CAP)))
                 (pk (vec-ref (deltachunk-pks ch) off))
                 (fv (vec-ref (deltachunk-vecs ch) off))
-                (dp (delta-append nd pk fv dim))
+                (dp (delta-append nd pk fv))
                 (tok (pkentry-token (get pm pk))))
-           (compact-rem-delta old (fx+ sl 1) end-sl dim (car dp)
+           (compact-rem-delta old (fx+ sl 1) end-sl (car dp)
                               (put pm pk (make-pkentry (LocDelta (cdr dp)) tok)))))))
 
   ;; Fill the shard inputs and update PK locations in one pass over canonical rows.
@@ -776,13 +773,18 @@
         (fill-shard-rows (cdr es) sid (fx+ i 1) (vec-set pks i pk) (vec-set fvs i fv)
                          (put pm pk (make-pkentry (LocShard sid i) tok))))))
 
+  ;; Build a heap shard with the shared graph parameters and no tombstones.
+  (def- build-canonical-shard ((pks (vec i64)) (fvs (vec f32-vec)) (n i64)
+                               (metric VecMetric) (dim i64) (sid i64)) -> VecShard
+    (let ((h (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) fvs)))
+      (vec-shard-make sid h pks (map) n)))
+
   ;; Build a heap shard from canonical rows while preserving input order and tokens.
   (def- build-one-shard ((es (list (pair i64 (pair VecToken f32-vec)))) (metric VecMetric) (dim i64)
                          (sid i64) (pm (map i64 PkEntry))) -> (pair VecShard (map i64 PkEntry))
     (let ((n (len es)))
       (bind (pks fvs pm1) (fill-shard-rows es sid 0 (vec-make n 0) (vec-make n (f32-vec-make dim 0.0)) pm)
-        (let ((hnsw (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) fvs)))
-          (cons (vec-shard-make sid hnsw pks (map) n) pm1)))))
+        (cons (build-canonical-shard pks fvs n metric dim sid) pm1))))
 
   ;; Drop storage for a delta with no rows to promote.
   (def- clear-sidecar-delta ((vs VecSidecar)) -> VecSidecar
@@ -798,37 +800,41 @@
            (dlive (vecdelta-live-count d)))
       (if (fx<= dlive 0)
         (if (fx<= (vecdelta-next-slot d) 0) vs (clear-sidecar-delta vs))
-        (let* ((dim (vecsidecar-dim vs))
+        (let* ((m (vecsidecar-metric vs))
+               (dim (vecsidecar-dim vs))
                (cap (vec-shard-cap-for-dim dim))
-               (col (collect-delta-live d 0 (vecdelta-next-slot d) cap (vecsidecar-pk-map vs) nil))
-               (es (car col))
-               (scan-end (cdr col))
-               (n (len es)))
-          (if (fx<= n 0)
-            (clear-sidecar-delta vs)
-            (let* ((sid (vecsidecar-next-shard-id vs))
-                   (built (build-one-shard es (vecsidecar-metric vs) dim sid (vecsidecar-pk-map vs)))
-                   (sh (car built))
-                   (pm1 (cdr built))
-                   (rem-live (fx- dlive n))
-                   (rem-pr (if (fx<= rem-live 0)
+               (n (if (fx< dlive cap) dlive cap))
+               (sid (vecsidecar-next-shard-id vs)))
+          (bind (scan-end pks fvs pm1)
+                (fill-promoted-rows d 0 0 n sid (vec-make n 0) (vec-make n (f32-vec-make dim 0.0))
+                  (vecsidecar-pk-map vs))
+            (let* ((sh (build-canonical-shard pks fvs n m dim sid))
+                   (rem-pr (if (fx= dlive n)
                              (cons (empty-vec-delta) pm1)
-                             (compact-rem-delta d scan-end (vecdelta-next-slot d) dim (empty-vec-delta) pm1))))
-              (make-vecsidecar (vecsidecar-metric vs) dim (vecsidecar-max-bytes vs) (fx+ sid 1)
-                               (vecsidecar-live-count vs) (fx+ (vecsidecar-shard-alloc-slots vs) n)
-                               (cdr rem-pr) (cons sh (vecsidecar-shards vs)) (car rem-pr))))))))
+                             (compact-rem-delta d scan-end (vecdelta-next-slot d) (empty-vec-delta) pm1))))
+              (make-vecsidecar m dim (vecsidecar-max-bytes vs) (fx+ sid 1)
+                (vecsidecar-live-count vs) (fx+ (vecsidecar-shard-alloc-slots vs) n)
+                (cdr rem-pr) (cons sh (vecsidecar-shards vs)) (car rem-pr))))))))
 
-  ;; Collect live shard rows in ordinal order with the tokens from the PK map.
-  (def- collect-shard-live ((sh VecShard) (dim i64) (i i64) (n i64) (pm (map i64 PkEntry))
-                            (acc (list (pair i64 (pair VecToken f32-vec)))))
+  ;; Prepend live heap rows in reverse ordinal order with the tokens from the PK map.
+  (def- collect-heap-rows ((pks (vec i64)) (slab f32-vec) (dm (map i64 bool))
+                           (dim i64) (rw i64) (i i64) (n i64) (pm (map i64 PkEntry))
+                           (acc (list (pair i64 (pair VecToken f32-vec)))))
       -> (list (pair i64 (pair VecToken f32-vec)))
     (cond
-      ((fx>= i n) (reverse acc))
-      ((has (vec-shard-deleted sh) i) (collect-shard-live sh dim (fx+ i 1) n pm acc))
-      (t (let* ((pk (vec-ref (vec-shard-pks sh) i))
+      ((fx>= i n) acc)
+      ((has dm i) (collect-heap-rows pks slab dm dim rw (fx+ i 1) n pm acc))
+      (t (let* ((pk (vec-ref pks i))
                 (tok (pkentry-token (get pm pk)))
-                (fv (shard-get-vec sh i dim)))
-           (collect-shard-live sh dim (fx+ i 1) n pm (cons (cons pk (cons tok fv)) acc))))))
+                (fv (copy-slab-row slab (fx* i rw) 0 dim (f32-vec-make dim 0.0))))
+           (collect-heap-rows pks slab dm dim rw (fx+ i 1) n pm (cons (cons pk (cons tok fv)) acc))))))
+
+  (def- collect-shard-live ((sh VecShard) (dim i64) (n i64) (pm (map i64 PkEntry))
+                            (acc (list (pair i64 (pair VecToken f32-vec)))))
+      -> (list (pair i64 (pair VecToken f32-vec)))
+    (match (vecshard-backing sh)
+      ((ShardHeap h pks dm) (collect-heap-rows pks (dv/hnsw-flat h) dm dim (padded-row-width dim) 0 n pm acc))
+      (_ acc)))
 
   ;; Pass 1 of bounded maintenance: drop or rebuild AT MOST ONE heap shard with 0 live or > 25% deleted slots.
   (def- rebuild-one-del-shard ((shs (list VecShard)) (metric VecMetric) (dim i64) (nsid i64)
@@ -846,7 +852,7 @@
               ((fx<= live 0)
                (values t (rev-app acc (cdr shs)) pm nsid (fx- 0 tot)))
               ((fx> (fx* del-c 4) tot)
-               (let* ((es (collect-shard-live sh dim 0 tot pm nil))
+               (let* ((es (reverse (collect-shard-live sh dim tot pm nil)))
                       (bp (build-one-shard es metric dim nsid pm))
                       (n (len es)))
                  (values t (rev-app acc (cons (car bp) (cdr shs))) (cdr bp) (fx+ nsid 1) (fx- n tot))))
@@ -868,9 +874,8 @@
             (if (and (fx> comb 0) (fx<= comb cap))
               (let* ((t1 (vec-len (vec-shard-pks s1)))
                      (t2 (vec-len (vec-shard-pks s2)))
-                     (e1 (collect-shard-live s1 dim 0 t1 pm nil))
-                     (e2 (collect-shard-live s2 dim 0 t2 pm nil))
-                     (es (append e1 e2))
+                     (e1 (collect-shard-live s1 dim t1 pm nil))
+                     (es (reverse (collect-shard-live s2 dim t2 pm e1)))
                      (bp (build-one-shard es metric dim nsid pm))
                      (n (len es)))
                 (values t (rev-app acc (cons (car bp) (cdr (cdr shs))))
@@ -1267,8 +1272,8 @@
   (def- delta-get-vec ((d VecDelta) (sl i64)) -> (? f32-vec)
     (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
            (off (fxmod sl (VEC-CHUNK-CAP)))
-           (cm (vecdelta-chunks d)))
-      (if (has cm cid) (vec-ref (deltachunk-vecs (get cm cid)) off) nil)))
+           (ch (map-get-or (vecdelta-chunks d) cid nil)))
+      (if (null ch) nil (vec-ref (deltachunk-vecs ch) off))))
 
   ;; Find the slab for a heap shard without making an intermediate row vector.
   (def- find-heap-slab ((shs (list VecShard)) (sid i64)) -> (? f32-vec)
@@ -1329,7 +1334,7 @@
            (rw (padded-row-width dim))
            (size (if (fx<= cap 67108864) cap (fx- cap 1))))
       (encode-admv-rows! pks vs dim rw mapped 12
-        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make size 0) 0 1447904321) 4 fields)
+        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make size 0) 0 (VEC-SEG-MAGIC)) 4 fields)
           8 cnt))))
 
   ;; Encode all live logical vectors, trapping on corruption of a mapped sidecar.
@@ -1380,7 +1385,7 @@
                (want-crc (bytes-u32-at raw body-len))
                (got-crc (bytes-crc32c raw 0 body-len)))
           (if (or (not (fx= want-crc got-crc))
-                  (not (equal (sub raw 0 4) "ADMV"))
+                  (not (fx= (bytes-u32-at raw 0) (VEC-SEG-MAGIC)))
                   (not (fx= (char-code-at raw 4) (VEC-SEG-VERSION))))
             (res/Err (VecBadSegment))
             (let ((m (tag-to-metric (char-code-at raw 5)))
@@ -1388,7 +1393,8 @@
                   (cnt (bytes-u32-at raw 8)))
               (if (or (null m) (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM)) (fx< cnt 0))
                 (res/Err (VecBadSegment))
-                (let ((need (cd/add-u60 12 (cd/mul-u60 cnt (fx+ 24 (fx* dim 4))))))
+                ;; A u32 count times a bounded 4096-lane record fits in a fixnum.
+                (let ((need (fx+ 12 (fx* cnt (fx+ 24 (fxshl dim 2))))))
                   (if (not (fx= need body-len))
                     (res/Err (VecBadSegment))
                     (let-result ((es (decode-entries-loop raw 12 cnt (match m ((MetricCosine) t) (_ nil)) dim nil 0 nil)))
