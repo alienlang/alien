@@ -381,6 +381,24 @@
     (check (fx= (rt/tensorslot-handle (tensor st (rt/DT-F64) nil)) (fx+ 1 (rt/tensorslot-handle integer)))
            "invalid calls did not consume an output handle")))
 
+;; Surgical gap rows: each fault below passed every test_cpu_optim_sched check on base.
+(def- gap-rows ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
+  (let* ((p (fill! (tensor st (rt/DT-F64) (list 2)) 0 (list 1.0 2.0))) (g (tensor st (rt/DT-F64) (list 2)))
+         (m (tensor st (rt/DT-F64) (list 2))) (v (tensor st (rt/DT-F64) (list 2)))
+         (vs (tensor st (rt/DT-F64) (list 2))) (shape (tensor st (rt/DT-F64) (list 1 2)))
+         (adam (list (handle p) (handle g) (handle m) (handle v))))
+    (fails reg st "OPTIM_ADAMW_STEP" (append adam (list "0.01" "0.9" "0.99" "1e-8" "0" "0")) "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_ADAM_STEP" (append adam (list "0.01" "1" "0.99" "1e-8" "0" "1")) "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_ADAM_STEP" (append adam (list "0.01" "0.9" "0.99" "0" "0" "1")) "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_ADAM_STEP" (append adam (list "-0.1" "0.9" "0.99" "1e-8" "0" "1")) "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_SGD_STEP" (list (handle p) (handle g) (handle vs) "0.1" "0.5" "1.5" "0" "0" "1") "ERR_INVALID_ARG")
+    (fails reg st "OPTIM_SGD_STEP" (list (handle p) (handle shape) (handle vs) "0.1" "0.5" "0" "0" "0" "1") "ERR_SHAPE")
+    (near (elt p 0) 1.0 0.0 "gap hostile did not modify the parameter")
+    (set-elt! g 0 1e300)
+    (near (call reg st "GRAD_CLIP_NORM" (list "1e-300" (handle g))) 1e300 1e285 "gap tiny-coef norm")
+    (near (elt g 0) 1e-300 1e-315 "gap tiny-coef rescale")
+    t))
+
 ;; Exercise both dispatch and the numeric kernels at both supported widths.
 (def main () -> i64 (!ffi !dyn !io)
   (let* ((reg (ops/register-optim-sched-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
@@ -421,6 +439,7 @@
     (loss-values reg st (rt/DT-F64))
     (print "[PASS] f32/f64 loss values and all four backward finite differences")
     (error-suite reg st)
+    (gap-rows reg st)
     (print "[PASS] structured errors with no partial writes or output allocations")
     (rt/rt-state-destroy! st))
   0)
