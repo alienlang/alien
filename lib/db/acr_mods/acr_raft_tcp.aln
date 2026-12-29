@@ -113,7 +113,7 @@
   (data CoreMsg
     (CoreTick)
     (CoreRpc (rpc RaftTcpRpc) (reply-to (pid RaftTcpRpc)))
-    (CorePeerReply (from-id i64) (rpc (? RaftTcpRpc)))
+    (CorePeerReply (from-id i64) (sender (pid RaftTcpRpc)) (rpc (? RaftTcpRpc)))
     (CoreFail (why str))
     (CoreStop))
 
@@ -137,7 +137,7 @@
     (votes (map i64 bool))
     (next-idx (map i64 i64))
     (match-idx (map i64 i64))
-    (in-flight (map i64 bool))
+    (in-flight (map i64 (pid RaftTcpRpc)))
     (log-len i64)
     (wal-todo i64)
     (row-n i64)
@@ -146,7 +146,9 @@
     (round i64)
     (round-acks (map i64 i64))
     (pend-w (map i64 PendWrite))
-    (pend-r (list PendRead)))
+    (pend-r (list PendRead))
+    (helpers (list (pid RaftTcpRpc)))
+    (test-lose str))
 
   ;; == 1. Default Schema, Checksum & Binary Framing (u32 BE len + payload + CRC32C) ==
 
@@ -1094,11 +1096,12 @@
              (match r ((res/Err _) nil) ((res/Ok x) (match x ((res/Ok resp) resp) ((res/Err _) nil))))))))))
 
   ;; Spawned green actor: send one RPC to peer-port and deliver the reply to core-pid. Without one, and also after an
-  ;; error in here, it delivers nil, since the core sends nothing more to this peer until it hears of this request.
+  ;; error in here, it delivers nil, since the core sends nothing more to this peer until it hears of this request. An actor
+  ;; that gets no memory ends before its first line; see without-dead.
   (def- peer-rpc-sender ((peer-id i64) (peer-port i64) (rpc RaftTcpRpc) (core-pid (pid CoreMsg)))
       -> bool (!io !try !actors)
     (let* ((resp (match (res/from-try (xa-try (lambda () (peer-call peer-port rpc)))) ((res/Ok x) x) ((res/Err _) nil)))
-           (_ (send core-pid (CorePeerReply peer-id resp))))
+           (_ (send core-pid (CorePeerReply peer-id (self) resp))))
       (not (null resp))))
 
   ;; The first entries of es that fit into one request behind n bytes, onto acc (newest first). There is at least one, also
@@ -1121,13 +1124,32 @@
       (t
        (let* ((rpc (RVReq (nodestate-term ns) (nodestate-id ns)
                           (nodestate-last-idx ns) (nodestate-last-term ns)))
-              (_ (spawn peer-rpc-sender (list i (vec-ref (nodestate-ports ns) i) rpc core-pid))))
-         (broadcast-votes (nodestate-with-in-flight ns (put (nodestate-in-flight ns) i t)) core-pid (fx+ i 1) n)))))
+              (s (spawn peer-rpc-sender (list i (vec-ref (nodestate-ports ns) i) rpc core-pid))))
+         (broadcast-votes (nodestate-with-in-flight ns (put (nodestate-in-flight ns) i s)) core-pid (fx+ i 1) n)))))
+
+  ;; Actor that ends at once, in the place of one that gets no memory (--test-lose).
+  (def- lost-actor () -> bool t)
+
+  ;; Actor that reports, later than its successor, that peer has refused a request of term tm (--test-lose stale).
+  (def- stale-actor ((peer i64) (tm i64) (core-pid (pid CoreMsg))) -> bool !actors
+    (let* ((_ (recv-timeout 300)) (_s (send core-pid (CorePeerReply peer (self) (AEResp tm nil 0 peer 0))))) t))
+
+  ;; Start the sender of a request to peer p. hit: a test wants this request lost, or followed by a stale report.
+  (def- start-sender ((ns NodeState) (p i64) (rpc RaftTcpRpc) (core-pid (pid CoreMsg)) (hit bool)) -> (pid RaftTcpRpc) (!io !try !actors)
+    (if (and hit (string-eq-at (nodestate-test-lose ns) 0 "sender"))
+      (spawn lost-actor nil)
+      (let ((_ (if hit (spawn stale-actor (list p (nodestate-term ns) core-pid)) nil))) (spawn peer-rpc-sender (list p (vec-ref (nodestate-ports ns) p) rpc core-pid)))))
+
+  ;; True when a test wants something to happen to the first request of this leader to p. test-lose is "sender" or "stale" then,
+  ;; followed by the peers that it has happened to.
+  (def- test-hit-p ((ns NodeState) (p i64)) -> bool
+    (let ((x (nodestate-test-lose ns)))
+      (and (fx> (len x) 0) (eq (nodestate-role ns) 'leader) (or (string-eq-at x 0 "sender") (string-eq-at x 0 "stale")) (fx< (string-find x (str p) 0) 0))))
 
   ;; Build and dispatch AppendEntries or InstallSnapshot to a single peer p. One request carries at most 64 entries, and
   ;; no more than fit into one frame.
   (def- send-append-to-peer ((ns NodeState) (core-pid (pid CoreMsg)) (p i64)) -> NodeState (!io !try !actors)
-    (if (and (has (nodestate-in-flight ns) p) (get (nodestate-in-flight ns) p))
+    (if (has (nodestate-in-flight ns) p)
       ns
       (let* ((nxt (if (has (nodestate-next-idx ns) p) (get (nodestate-next-idx ns) p) 1))
              (sidx (nodestate-snap-idx ns))
@@ -1140,8 +1162,8 @@
                            (es (fit-request (collect-log-range (nodestate-log ns) nxt hi nil) (AE-HEAD-BYTES) nil)))
                       (AEReq (nodestate-term ns) (nodestate-id ns) prev ptm
                              (nodestate-commit-idx ns) (nodestate-round ns) es))))
-             (_ (spawn peer-rpc-sender (list p (vec-ref (nodestate-ports ns) p) rpc core-pid))))
-        (nodestate-with-in-flight ns (put (nodestate-in-flight ns) p t)))))
+             (hit (test-hit-p ns p)) (s (start-sender ns p rpc core-pid hit)))
+        (nodestate-with-in-flight (if hit (nodestate-with-test-lose ns (cat (nodestate-test-lose ns) (str p))) ns) (put (nodestate-in-flight ns) p s)))))
 
   ;; Broadcast AppendEntries/InstallSnapshot to all peers of leader ns.
   (def- broadcast-append ((ns NodeState) (core-pid (pid CoreMsg)) (i i64) (n i64)) -> NodeState (!io !try !actors)
@@ -1486,11 +1508,13 @@
            (ns3 (serve-ready-reads ns2 (nodestate-pend-r ns2) nil)))
       (if (fx< nm (nodestate-last-idx ns3)) (send-append-to-peer ns3 core-pid from-id) ns3)))
 
-  ;; Handle an async peer reply (RVResp, AEResp, SnapResp, or nil on transport error).
-  (def- handle-peer-reply ((ns NodeState) (from-id i64) (resp (? RaftTcpRpc))
+  ;; Handle the report of actor sender about its request: RVResp, AEResp, SnapResp, or nil on transport error. When a tick
+  ;; has given up a sender whose report was on its way (without-dead), another one is under way already. Then this report
+  ;; doesn't free the place of that one, and a refusal in it is out of date. What a peer has granted or stored still holds.
+  (def- handle-peer-reply ((ns NodeState) (from-id i64) (sender (pid RaftTcpRpc)) (resp (? RaftTcpRpc))
                            (core-pid (pid CoreMsg))) -> NodeState (!io !fs !try !actors)
-    (let ((ns0 (nodestate-with-in-flight ns (del (nodestate-in-flight ns) from-id)))
-          (n (vec-len (nodestate-ports ns))))
+    (let* ((fits (equal (get (nodestate-in-flight ns) from-id) sender)) (n (vec-len (nodestate-ports ns)))
+           (ns0 (if fits (nodestate-with-in-flight ns (del (nodestate-in-flight ns) from-id)) ns)))
       (if (null resp)
         ns0
         (match resp
@@ -1508,6 +1532,7 @@
              ((fx> tm (nodestate-term ns0)) (step-down ns0 tm -1))
              ((not (and (eq (nodestate-role ns0) 'leader) (fx= tm (nodestate-term ns0)))) ns0)
              (ok (leader-handle-ack ns0 from-id midx rnd n core-pid))
+             ((not fits) ns0)
              (t
               (let* ((cur-nx (get-or (nodestate-next-idx ns0) from-id 1))
                      ;; At or past the first index sent: the follower's log matches, but it couldn't write the entries.
@@ -1613,11 +1638,19 @@
             (broadcast-append ns1 core-pid 0 (vec-len (nodestate-ports ns1)))))))
       (_ (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns))))
 
+  ;; Non-inlinable hook stub that the ACR pass replaces by a look at the table of actors, without a message or a lock.
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+  ;; The requests in m, to the peers ks, whose sender is still there. One that has ended without a report is lost, and its peer
+  ;; gets the next request now, before it starts an election. A report can still be on its way; then there is one request more.
+  (def- without-dead ((m (map i64 (pid RaftTcpRpc))) (ks (list i64))) -> (map i64 (pid RaftTcpRpc)) !actors
+    (cond ((null ks) m) ((__acr_rt_pid_alive (get m (car ks))) (without-dead m (cdr ks))) (t (without-dead (del m (car ks)) (cdr ks)))))
+
   ;; Handle one 50ms clock tick: leaders send heartbeats, idle followers/candidates start elections.
   (def- handle-tick ((ns NodeState) (core-pid (pid CoreMsg))) -> NodeState (!io !fs !try !actors)
     (let ((n (vec-len (nodestate-ports ns))))
       (if (eq (nodestate-role ns) 'leader)
-        (broadcast-append ns core-pid 0 n)
+        (broadcast-append (nodestate-with-in-flight ns (without-dead (nodestate-in-flight ns) (map-keys (nodestate-in-flight ns)))) core-pid 0 n)
         (let ((ticks (fx+ (nodestate-idle-ticks ns) 1)))
           (if (or (fx< ticks (election-timeout-ticks ns)) (fx>= (nodestate-term ns) (RAFT-MAX-IDX)))
             (nodestate-with-idle-ticks ns ticks)
@@ -1643,9 +1676,20 @@
       (recv-match
         (CoreTick (core-actor-loop (handle-tick ns me)))
         ((CoreRpc rpc reply-to) (core-actor-loop (handle-core-rpc ns rpc reply-to me)))
-        ((CorePeerReply fid resp) (core-actor-loop (handle-peer-reply ns fid resp me)))
+        ((CorePeerReply fid who resp) (core-actor-loop (handle-peer-reply ns fid who resp me)))
         ((CoreFail why) (node-stop (nodestate-dir ns) why))
+        ;; Without its listener or its ticker the node is deaf or does nothing. A program that runs a node in an actor of its
+        ;; own can have monitors too; their messages stay in the mailbox. A notice has the pid only: one about an earlier
+        ;; actor with the same pid would stop a healthy node. But a pid comes again only after 2^32 actors, and a check
+        ;; whether the helper is still alive could miss its real end, which would leave a deaf node.
+        ((list 'down p why) :when (and (pidp p) (helper-p (nodestate-helpers ns) p))
+         (node-stop (nodestate-dir ns)
+           (cat (if (equal (car (nodestate-helpers ns)) p) "the listener" "the ticker") " has ended (" (str why)
+                "). An actor that gets no memory ends like that, without a message of its own")))
         (CoreStop (let ((_ (stor/disk-db-close (nodestate-ddb ns)))) t)))))
+
+  ;; True when p is in ps.
+  (def- helper-p ((ps (list (pid RaftTcpRpc))) (p (pid RaftTcpRpc))) -> bool (and (not (null ps)) (or (equal (car ps) p) (helper-p (cdr ps) p))))
 
   ;; Periodic 50ms ticker actor driving elections and leader heartbeats.
   (def- ticker-actor-loop ((core-pid (pid CoreMsg))) -> bool !actors
@@ -1673,7 +1717,8 @@
         (let ((_ (spawn conn-handler-loop (list cfd core-pid)))) (accept-loop lfd core-pid)))))
 
   ;; Actor that runs the accept loop on lfd, or the ticker when lfd is negative. The node is no use without either of them,
-  ;; so when one raises, the core actor hears of it and stops the node.
+  ;; so when one raises, the core actor hears of it and stops the node. One that gets no memory ends without raising, often
+  ;; before it is here; serve-node monitors both for that.
   (def- helper-actor ((lfd i64) (core-pid (pid CoreMsg))) -> bool (!io !try !actors)
     (match (res/from-try (xa-try (lambda () (if (fx< lfd 0) (ticker-actor-loop core-pid) (accept-loop lfd core-pid)))))
       ((res/Ok ok) ok)
@@ -1758,16 +1803,17 @@
       (t (parse-ports-loop s (fx+ i 1) n start acc))))
 
   ;; Parse CLI args (--node-id N --ports p0,p1,p2 --dir <dir>) into #(node-id ports-str dir).
-  (def- parse-cli-loop ((args (list str)) (nid i64) (pstr str) (dir str)) -> (tuple i64 str str)
+  (def- parse-cli-loop ((args (list str)) (nid i64) (pstr str) (dir str) (lose str)) -> (tuple i64 str str str)
     (if (null args)
-      (vec nid pstr dir)
+      (vec nid pstr dir lose)
       (let ((a (car args)) (tl (cdr args)))
         (cond
           ((and (equal a "--node-id") (not (null tl)))
-           (parse-cli-loop (cdr tl) (parse-dec-loop (car tl) 0 (len (car tl)) 0) pstr dir))
-          ((and (equal a "--ports") (not (null tl))) (parse-cli-loop (cdr tl) nid (car tl) dir))
-          ((and (equal a "--dir") (not (null tl))) (parse-cli-loop (cdr tl) nid pstr (car tl)))
-          (t (parse-cli-loop tl nid pstr dir))))))
+           (parse-cli-loop (cdr tl) (parse-dec-loop (car tl) 0 (len (car tl)) 0) pstr dir lose))
+          ((and (equal a "--ports") (not (null tl))) (parse-cli-loop (cdr tl) nid (car tl) dir lose))
+          ((and (equal a "--dir") (not (null tl))) (parse-cli-loop (cdr tl) nid pstr (car tl) lose))
+          ((and (equal a "--test-lose") (not (null tl))) (parse-cli-loop (cdr tl) nid pstr dir (car tl)))
+          (t (parse-cli-loop tl nid pstr dir lose))))))
 
   ;; Say on standard error why node node-id doesn't start, and return the exit status rc.
   (def- refuse-start ((node-id i64) (rc i64) (why str)) -> i64 !io
@@ -1782,16 +1828,18 @@
     (let ((lres (net/acr-tcp-listen-opt (vec-ref (nodestate-ports ns) (nodestate-id ns)))))
       (if (null lres)
         (progn (print-err (cat "node " (str (nodestate-id ns)) " tcp listen failed")) 2)
-        (let* ((me (self)) (_acc (spawn helper-actor (list (car lres) me))) (_tkr (spawn helper-actor (list -1 me)))
+        (let* ((me (self)) (lose (nodestate-test-lose ns)) (acc (if (equal lose "listener") (spawn lost-actor nil) (spawn helper-actor (list (car lres) me))))
+               (tkr (if (equal lose "ticker") (spawn lost-actor nil) (spawn helper-actor (list -1 me))))
+               (_ma (monitor acc)) (_mt (monitor tkr))
                (r (xa-try (lambda () (sys-readlink "/proc/self")))))
           (print (cat "READY " (if (and (vecp r) (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1))) (vec-ref r 1) "0")))
-          (core-actor-loop ns)
+          (core-actor-loop (nodestate-with-helpers ns (list acc tkr)))
           0))))
 
   ;; Open and renew the files of node node-id, once start-node has found nothing wrong with them, write the rows of the
   ;; entries es again, and serve. new: there is no row database yet. sn: a snapshot that isn't fully installed; it is now, as
   ;; a whole.
-  (def- run-files ((node-id i64) (ports (vec i64)) (ndir str) (meta (vec i64)) (lrec (tuple (map i64 RaftLogRec) i64 i64)) (new bool) (es (list RaftLogRec)) (sn (? RaftTcpRpc)))
+  (def- run-files ((node-id i64) (ports (vec i64)) (ndir str) (meta (vec i64)) (lrec (tuple (map i64 RaftLogRec) i64 i64)) (new bool) (es (list RaftLogRec)) (sn (? RaftTcpRpc)) (lose str))
       -> i64 (!io !fs !fs-ro !try !actors)
     (match (open-or-create-diskdb ndir node-id new)
       ((res/Err msg) (refuse-start node-id 1 msg))
@@ -1804,13 +1852,16 @@
             ((res/Ok ddb1)
              (let ((ns (make-nodestate node-id ports ndir ddb1 (at meta 0) (at meta 1) 'follower -1 (vec-ref lrec 0) (vec-ref lrec 1) (vec-ref lrec 2)
                                        (at meta 2) (at meta 3) (at meta 4) (at meta 4) (map) (map) (map) (map) n 0 0 (map) 0 0
-                                       (map) (map) nil)))
+                                       (map) (map) nil nil lose)))
                (serve-node (match sn ((SnapReq _ _ sidx stm _ _ rows) (install-snap ns sidx stm rows)) (_ (let ((_f (forget-snap ndir))) ns))))))))))))
 
   ;; Run one persistent TCP Raft node on 127.0.0.1:<port> in the main actor. The metadata, the log and the rows are read
   ;; and compared before anything is written, so a node that refuses to start because of what they say leaves them as they
   ;; were. Returns a nonzero status when it can't start: 1 rows, 2 port, 3 metadata, 4 log, 5 the files can't be written.
-  (def raft-tcp-run-node ((node-id i64) (ports (vec i64)) (base-dir str)) -> i64 (!io !fs !fs-ro !try !actors)
+  (def raft-tcp-run-node ((node-id i64) (ports (vec i64)) (base-dir str)) -> i64 (!io !fs !fs-ro !try !actors) (run-node node-id ports base-dir ""))
+
+  ;; raft-tcp-run-node. lose is what a test wants to have lost: "", "listener", "ticker", "sender" or "stale".
+  (def- run-node ((node-id i64) (ports (vec i64)) (base-dir str) (lose str)) -> i64 (!io !fs !fs-ro !try !actors)
     (let ((ndir (cat base-dir "/node_" (str node-id))))
       (match (load-raft-meta ndir)
         ((res/Err msg) (refuse-start node-id 3 msg))
@@ -1837,14 +1888,18 @@
                            (if (null es) nil
                              (print-err (cat "raft node " (str node-id) ": " (str (len es)) " rows differ from the log up to entry " (str aidx) " and are written again")))
                            (if (null sn) nil (print-err (cat "raft node " (str node-id) ": a snapshot that was being installed is installed now")))
-                           (run-files node-id ports ndir meta lrec (null snap) es sn))))))))))))))))
+                           (run-files node-id ports ndir meta lrec (null snap) es sn lose))))))))))))))))
 
-  ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server. A node that can't start
+  ;; True for the words that --test-lose takes, and for none.
+  (def- test-word-p ((w str)) -> bool
+    (or (equal w "") (equal w "listener") (equal w "ticker") (equal w "sender") (equal w "stale")))
+
+  ;; CLI entrypoint parsing --node-id N --ports p0,p1,p2 --dir <dir> and running the node server (--test-lose: see run-node). A node that can't start
   ;; raises, so that a supervisor sees a nonzero exit status.
   (def raft-tcp-node-main ((args (list str))) -> i64 (!io !fs !fs-ro !try !actors)
-    (let* ((cfg (parse-cli-loop args -1 "" "")) (nid (vec-ref cfg 0)) (pstr (vec-ref cfg 1)) (dir (vec-ref cfg 2))
+    (let* ((cfg (parse-cli-loop args -1 "" "" "")) (nid (vec-ref cfg 0)) (pstr (vec-ref cfg 1)) (dir (vec-ref cfg 2))
            (ports (parse-ports-loop pstr 0 (len pstr) 0 nil)))
       (if (or (fx< nid 0) (fx>= nid (vec-len ports)) (fx= (len dir) 0))
         (progn (print-err "usage: --node-id N --ports p0,p1,p2 --dir <dir>") 1)
-        (let ((rc (raft-tcp-run-node nid ports dir)))
+        (let ((rc (if (test-word-p (vec-ref cfg 3)) (run-node nid ports dir (vec-ref cfg 3)) (error "--test-lose takes listener, ticker, sender or stale"))))
           (if (fx= rc 0) 0 (error (cat "raft node " (str nid) " didn't start (status " (str rc) ")"))))))))

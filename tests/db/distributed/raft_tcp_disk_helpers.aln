@@ -14,11 +14,11 @@
   (import db.acr_raft_tcp :as rtcp)
   (import testkit :as tk)
   (export Node node-handle node-pid Ctx ctx-dir ctx-ports chk sh1 must-sh nap node-dir slurp said start-under
-          start-limited start must-start kill9 call status seen row-bytes put-rec recs ask ae ae-after fd-size-of
-          doubled zeros text-3m end-of stopped-p refuses-p ends-under-p limit replace-by replace-tmp put-back term-of
-          rows-p read-row long-wal frame meta-bytes made-log leader-of put-once put-any puts all-rows others three
-          seen3 lin-read dec peer peers take-to end-peers sent acked new-row no-row new-rows-at-once leads rescue
-          new-cluster replace-damaged run-case child-p finish)
+          start-with start-limited start must-start kill9 call status seen row-bytes put-rec recs ask ae ae-after
+          fd-size-of doubled zeros text-3m ended-p end-of stopped-p refuses-p ends-under-p limit replace-by
+          replace-tmp put-back term-of rows-p read-row long-wal frame meta-bytes made-log leader-of put-once put-any
+          puts all-rows others three seen3 lin-read dec peer peers take-to end-peers sent acked new-row no-row
+          new-rows-at-once leads rescue new-cluster replace-damaged run-case kill-left child-p finish)
 
   ;; == Processes, files and requests ==
 
@@ -55,14 +55,19 @@
 
   ;; Start node i and wait for READY; nil when it ends instead, which has to be with a status other than 0. SIGXFSZ is ignored, so a write past the file-size limit
   ;; fails like one on a full disk. pre stands in front of the command line; $D in it is the directory of node i.
-  (def start-under ((c Ctx) (i i64) (pre str)) -> (? Node) (!io !exec !fs-ro)
+  (def start-under ((c Ctx) (i i64) (pre str)) -> (? Node) (!io !exec !fs-ro) (start-with c i pre nil))
+
+  ;; start-under with more arguments for the node. Its number goes into the file pids of the case, for kill-left.
+  (def start-with ((c Ctx) (i i64) (pre str) (more (list str))) -> (? Node) (!io !exec !fs-ro)
     (let* ((p (ctx-ports c)) (ports (cat (str (at p 0)) "," (str (at p 1)) "," (str (at p 2))))
-           (cmd (cat "trap '' XFSZ; exec 2>\"$1\"; D=\"$2\"; shift 2; exec " pre " \"$@\""))
-           (h (proc-spawn (list "/bin/sh" "-c" cmd "sh" (cat (ctx-dir c) "/err." (str i)) (node-dir c i) (ctx-exe c) "--call" "main" "--"
-                                "--node-id" (str i) "--ports" ports "--dir" (ctx-dir c))))
+           (cmd (cat "trap '' XFSZ; exec 2>\"$1\"; D=\"$2\"; echo $$ >> \"${D%/*}/pids\"; shift 2; exec " pre " \"$@\""))
+           (h (proc-spawn (append (list "/bin/sh" "-c" cmd "sh" (cat (ctx-dir c) "/err." (str i)) (node-dir c i) (ctx-exe c) "--call" "main" "--"
+                                "--node-id" (str i) "--ports" ports "--dir" (ctx-dir c)) more)))
            (line (proc-read-line h)))
       (cond
-        ((and (not (null line)) (fx> (len line) 6) (string-eq-at line 0 "READY ")) (make-node h (sub line 6 (len line))))
+        ((and (not (null line)) (fx> (len line) 6) (string-eq-at line 0 "READY "))
+         ;; With strace or prlimit in front the node is a process of its own.
+         (let ((pid (sub line 6 (len line)))) (must-sh (cat "echo " pid " >> \"$1/pids\"") (ctx-dir c)) (make-node h pid)))
         ((fx= (proc-wait h) 0) (error "a node that doesn't start ended with status 0"))
         ;; Another process has taken the port: run-case tries again with other ports.
         ((fx>= (string-find (said c i) "tcp listen failed" 0) 0) (error "tcp listen failed"))
@@ -453,12 +458,18 @@
   ;; True when x is in xs.
   (def- has-str ((xs (list str)) (x str)) -> bool (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
 
+  ;; Kill the processes that start-with has started for the case in dir and that are still there, and raise when one stays.
+  ;; The number of one that has ended can belong to a stranger by now, so the command line has to name dir too.
+  (def kill-left ((dir str)) -> str (!exec)
+    (must-sh (cat "ours() { tr '\\0' '\\n' < /proc/$1/cmdline 2>/dev/null | grep -qxF -- \"$2\"; }; "
+                  "for p in $(cat \"$1/pids\" 2>/dev/null); do n=0; while ours $p \"$1\"; do kill -9 $p 2>/dev/null; n=$((n+1)); [ $n -lt 100 ] || exit 1; sleep 0.05; done; done") dir))
+
   ;; One attempt of run-case, with tries left.
   (def- run-case-try ((base str) (name str) (f (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors))) (tries i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
     (let* ((exe (sys-readlink "/proc/self/exe")) (dir (cat base "/" name)) (_ (must-sh "mkdir -p \"$1\"" dir))
            (c (make-ctx (if (null exe) (error "no /proc/self/exe") exe) dir (free-ports (fx/ (sys-time-ns) 1000) 200)))
            (r (res/from-try (xa-try (lambda () -> bool (f c)))))
-           (_k (sh1 "pkill -9 -f -- \"--dir $1 *$\"" dir)) (_r (must-sh "chmod -R u+w \"$1\"; rm -rf -- \"$1\"" dir)))
+           (_k (kill-left dir)) (_r (must-sh "chmod -R u+w \"$1\"; rm -rf -- \"$1\"" dir)))
       (match r
         ((res/Ok ok) ok)
         ((res/Err e)
