@@ -21,6 +21,7 @@
 (import kernels_bitexact.math_vectors :as mv)
 (import kernels_bitexact.harness :as kh)
 (import kernels_bitexact.expected :as ex)
+(import kernels_bitexact.coverage :as cov)
 
 ;; Resolve the fixtures once from the audited suite input table.
 (def- harness-inputs ()
@@ -88,6 +89,7 @@
                   (list (qv/check-edges (qv/all-edges) 0) (qv/check-hand-dq (qv/hand-dq)) (qv/check-hand-dqk (qv/hand-dqk))
                         (qv/check-layout-roundtrips) (qv/check-zero-rules) (qv/check-plus-zero-start)))
      (qv/check-edges (qv/late-edges) 0) (qv/check-late-a256)
+     (cov/check (all-lines))
      (qv/check-ref-hostile) (kp/self-test-kernels-pack dir)))
 
 ;; Print a verdict for each check that is silent when it passes, and add up the failures.

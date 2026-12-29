@@ -99,6 +99,7 @@ tests/ml_mobile/runtime/rt_view.aln plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/kernels_bitexact/harness.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/kernels_bitexact/expected.aln kernels,w7_kernels,fmt,size
+tests/ml_mobile/kernels_bitexact/coverage.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/test_leg_pool.aln kernels,fmt,size
 tests/ml_mobile/kernels_bitexact/math_vectors.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/kernels_bitexact/neon_boundaries.aln kernels,fmt,size
