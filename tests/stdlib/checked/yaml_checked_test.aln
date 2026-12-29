@@ -364,11 +364,13 @@
   (if (< rc -18) (chk "messages" (and (equal (yc/yaml-err-msg -19) "unknown yaml_checked error") (equal (yc/yaml-err-msg 7) "ok")))
     (and (chk "distinct message" (not (has seen (yc/yaml-err-msg rc)))) (messages (- rc 1) (put seen (yc/yaml-err-msg rc) t)))))
 
-;; Validate, append and emit k times with one set of buffers.
-(def- reuse ((a &u8-vec) (bad &u8-vec) (lim &i64-vec) (k i64) (d !u8-vec)) -> i64
-  (if (<= k 0) (u8-vec-ref d 0)
-    (let* ((n (u8-vec-len a)) ((d1 !u8-vec) (yc/yaml-validate-into a 0 n 0 lim d 0)) ((d2 !u8-vec) (yc/yaml-validate-into bad 0 (u8-vec-len bad) 0 lim d1 0)))
-      (reuse a bad lim (- k 1) (yc/yaml-emit-str-into a 0 n d2 0)))))
+;; Validate, append and emit k times with one set of buffers, and add up the first byte of the output after each step.
+(def- reuse ((a &u8-vec) (bad &u8-vec) (lim &i64-vec) (k i64) (d !u8-vec) (acc i64)) -> i64
+  (if (<= k 0) acc
+    (let* ((n (u8-vec-len a)) ((d1 !u8-vec) (yc/yaml-validate-into a 0 n 0 lim d 0)) (r1 (u8-vec-ref d1 0))
+           ((d2 !u8-vec) (yc/yaml-validate-into bad 0 (u8-vec-len bad) 0 lim d1 0)) (r2 (u8-vec-ref d2 0))
+           ((d3 !u8-vec) (yc/yaml-emit-str-into a 0 n d2 0)) (r3 (u8-vec-ref d3 0)))
+      (reuse a bad lim (- k 1) d3 (+ acc (+ r1 (+ r2 r3)))))))
 
 ;; Block columns 1..56: siblings, a child one column deeper, and an entry one column too deep.
 (def- columns ((c i64)) -> bool
@@ -419,7 +421,7 @@
 
 ;; Allocation probe for --gc-stats: ALLOC_BYTES must not depend on k.
 (def gc-probe ((k i64)) -> i64
-  (reuse (bytes-of "a: [&x 1, 'b']\nc:\n- |\n  t\n- *x\n") (bytes-of "a: [\"\\q\"]\n") (yc/yaml-limits-default) k (u8-vec-make 99 0)))
+  (reuse (bytes-of "a: [&x 1, 'b']\nc:\n- |\n  t\n- *x\n") (bytes-of "a: [\"\\q\"]\n") (yc/yaml-limits-default) k (u8-vec-make 99 0) 0))
 
 ;; Allocation probe entry points.
 (def gc-probe-1 () -> i64 (gc-probe 1))
@@ -684,6 +686,6 @@
   (if (and (accepted) (rejected) (characters) (tag-chars 33) (bounds) (dual-depths 1) (spans) (appends) (emitter)
            (sharp-edges) (offset-and-canary) (stack-and-yaml-edges)
            (mutants 4000 20261228 (yc/yaml-limits-default)) (messages 0 (map))
-           (chk "reuse" (= (gc-probe 3) 34)))
+           (chk "reuse" (= (gc-probe 3) 684)))
     "YAML_CHECKED_OK ALL_TESTS_PASSED"
     (error "yaml_checked_test failed")))
