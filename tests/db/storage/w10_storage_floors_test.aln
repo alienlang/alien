@@ -571,6 +571,20 @@
          (chk "pager_schema rejects oversized (>64 KiB) schema.aps" (fx= e-big (ps/PS-ERR-SCHEMA)))
          (chk "pager WAL replay rejects rowdec underflow below 0 with PG-ERR-WAL" (fx= pe (pg/PG-ERR-WAL))))))
 
+;; pschema-close after a rejected row keeps the last commit and nothing that was staged after it, as pschema-commit does.
+(def- reject-close-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch (ps/pschema-open dir (dcols) 32 1) (vec (drow 1 "a" 11) (drow 2 "b" 22)))))
+         ((s1 !i64-vec) (ps/pschema-put-batch s0 (vec (drow 2 "new" 23) (drow 3 "c" 33))))
+         ((s2 !i64-vec) (ps/pschema-put-batch s1 (vec (dbt/make-dbrow 4 (vec (dbt/DbInt 1))))))
+         (rc (ps/pschema-close s2))
+         ((r0 !i64-vec) (ps/pschema-get (ps/pschema-open dir (dcols) 32 1) 2))
+         (two (ps/pschema-row (i64-vec-ref r0 (ps/pschema-ix-fd)) (i64-vec-ref r0 (ps/pschema-ix-loc)) 2))
+         ((r1 !i64-vec) (ps/pschema-get r0 3))
+         (three (i64-vec-ref r1 (ps/pschema-ix-found)))
+         (rc2 (ps/pschema-close r1)))
+    (chk "pager_schema close after a rejected row keeps the last commit only"
+         (and (fx= rc (ps/PS-ERR-TYPE)) (equal two (drow 2 "b" 22)) (fx= three 0) (fx= rc2 0)))))
+
 ;; Run every case in a private mktemp -d directory, removing it afterwards.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-w10-floors.XXXXXXXX") ""))
@@ -585,7 +599,7 @@
              (w3 (xa-try (lambda () (wal-torn (cat dir "/wal2") (stor/DurableTier2Sync)))))
              (j (jsonb-case))
              (s (xa-try (lambda () (and (schema-case (cat dir "/schema")) (dup-case (cat dir "/dup")) (shape-case (cat dir "/shape"))
-                                        (schema-file-case (cat dir "/sfile")) (hostile-storage-case (cat dir "/hostile"))))))
+                                        (schema-file-case (cat dir "/sfile")) (hostile-storage-case (cat dir "/hostile")) (reject-close-case (cat dir "/reject"))))))
              (rm (sys-exec (list "rm" "-rf" "--" dir) ""))
              (wt (chk "WAL torn last frame recovers the committed prefix (Tier 1 and Tier 2)"
                       (and (eq (at w2 0) 'ok) (at w2 1) (eq (at w3 0) 'ok) (at w3 1)))))

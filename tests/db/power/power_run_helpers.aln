@@ -71,22 +71,12 @@
   (def- BY-DESIGN () -> str "not a fault: section 4.2 of alien-db-design.md, a frame with a bad checksum behind the synced end is for the operator")
 
   (def- CASES () -> (list Case)
-    (list (vec "schema-evict" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 27, 182 wrong row count #92560e0039e8" (EARLY))
+    (list (vec "schema-evict" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 27, 16 wrong row count #d3716d27261b" (EARLY))
           (vec "schema-evict" "an open, fdatasync" "4: 3 wrong row count #55522d15e569" (LOG-CUT))
           (vec "schema-evict" "an open, fsync" "" "") (vec "schema-evict" "an open, ftruncate" "" "")
           (vec "schema-evict" "an open, pwrite64" "2: 3 wrong row count #55522d15e569" (LOG-CUT))
-          (vec "schema-evict" "fdatasync heap.dat" (cat "1: 42 wrong row count #7d32028630dd; 2: 39 wrong row count #2d927231f695; 3: 36 wrong row count #c825fbd482b5; "
-             "4: 33 wrong row count #d35e452297b8; 5: 30 wrong row count #33b7cd7b093b; 6: 27 wrong row count #778b211f2fd9; "
-             "7: 24 wrong row count #db6ae471d35d; 9: 21 wrong row count #7e21297fa7e1; 10: 18 wrong row count #91f2a2e17037; "
-             "11: 15 wrong row count #775a431fb3df; 12: 12 wrong row count #0bacb2b443c4; 13: 9 wrong row count #858ccbd1725b; "
-             "14: 6 wrong row count #6d566c848694; 15: 3 common row lost #7ade4b632a10; 17: 3 common row lost #0f0195399055") (LATE))
-          (vec "schema-evict" "fdatasync heap.dat, then a cut before the next acknowledged commit" (cat "1: 161 common row lost, 5 wrong row count #29e4319b0eb7; 2: 160 common row lost, 6 wrong row count #86a7ed19d292; "
-             "3: 160 common row lost, 4 wrong row count #1d9af988e99a; 4: 160 common row lost, 3 wrong row count #6b48732f6b3f; "
-             "5: 161 common row lost, 5 wrong row count #f7a5a8812a85; 6: 164 common row lost, 3 wrong row count #803e418fa6d4; "
-             "8: 161 common row lost, 3 wrong row count #f8a44065d721; 9: 162 common row lost, 3 wrong row count #a6ad0802e81f; "
-             "10: 159 common row lost, 5 wrong row count #6746aac96478; 11: 153 common row lost, 28 wrong row count #9878687c0069; "
-             "12: 154 common row lost, 28 wrong row count #64c0292666bf; 13: 156 common row lost, 76 wrong row count #94e55dd54c8f; "
-             "14: 198 common row lost #b1235842e2ba; 16: 184 common row lost #a547e220c6f9") (LATE))
+          (vec "schema-evict" "fdatasync heap.dat" "15: 3 common row lost #b2e95572afda" (LATE))
+          (vec "schema-evict" "fdatasync heap.dat, then a cut before the next acknowledged commit" "14: 150 common row lost #19a8701d3623" (LATE))
           (vec "schema-evict" "fdatasync pager.db" "7: 3 lose 8-14 (21) #cd40679ebbe4; 13: 3 wrong row count #c37b31d045a5" (PAGES))
           (vec "schema-evict" "fdatasync pager.db, then a cut before the next acknowledged commit" (cat "1: 57 NOT OPENED: error 27 #2200a8522af9; 3: 64 lose 8-14 (448) #064459a0c3b6; 9: 65 wrong row count #ce7e8c13bb91") (LOG-CUT))
           (vec "schema-evict" "fdatasync pager.db.vac" "" "")
@@ -108,22 +98,12 @@
           (vec "schema-evict" "fsync above, then a cut before the next acknowledged commit" "" "")
           (vec "schema-evict" "power" "6 common row lost, 4 wrong row count #c505701fcf42" (LATE))
           (vec "schema-evict" "power, before the first commit" "4 NOT OPENED: error 27 #c0c4dc194b4a" (FIRST-OPEN))
-          (vec "schema" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 27, 182 wrong row count #adcce6ea3cf3" (EARLY))
+          (vec "schema" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 27, 16 wrong row count #f0b4da4cf389" (EARLY))
           (vec "schema" "an open, fdatasync" "4: 3 lose 3-4 (6) #af05f4a60477" (LOG-CUT))
           (vec "schema" "an open, fsync" "" "") (vec "schema" "an open, ftruncate" "" "")
           (vec "schema" "an open, pwrite64" "2: 3 lose 3-4 (6) #af05f4a60477" (LOG-CUT))
-          (vec "schema" "fdatasync heap.dat" (cat "1: 42 wrong row count #6932a379143f; 2: 39 wrong row count #a1d3e819eda3; 3: 36 wrong row count #ec3d631f39a0; "
-             "4: 33 wrong row count #4b9e9936b8ef; 5: 30 wrong row count #fbaac7e23f51; 6: 27 wrong row count #103a2c8059ef; "
-             "7: 24 wrong row count #0a1870ad8687; 9: 21 wrong row count #372bd81a8186; 10: 18 wrong row count #af868f692efc; "
-             "11: 15 wrong row count #3be38c7e1850; 12: 12 wrong row count #9d5130d65c13; 13: 9 wrong row count #9a5b7ee12828; "
-             "14: 6 wrong row count #3a524449c7dd; 15: 3 common row lost #3b62dc7d63b9; 17: 3 common row lost #11d65d1a9376") (HEAP))
-          (vec "schema" "fdatasync heap.dat, then a cut before the next acknowledged commit" (cat "1: 162 common row lost, 4 wrong row count #0bc5af511c6b; 2: 160 common row lost, 7 wrong row count #70c6b4d2a7e0; "
-             "3: 160 common row lost, 4 wrong row count #eff8df575fa2; 4: 164 common row lost, 5 wrong row count #cb7178378b93; "
-             "5: 166 common row lost, 4 wrong row count #717e0a6ffc46; 6: 162 common row lost, 3 wrong row count #8475f18c5898; "
-             "8: 159 common row lost, 6 wrong row count #9590e57f2802; 9: 160 common row lost, 7 wrong row count #296ae0d41af7; "
-             "10: 161 common row lost, 5 wrong row count #b96aec0db026; 11: 160 common row lost, 6 wrong row count #a4957fa5a930; "
-             "12: 160 common row lost, 4 wrong row count #24b00e0ae8f3; 13: 160 common row lost, 57 wrong row count #bea4b3b70ee7; "
-             "14: 186 common row lost #263d19036d7d; 16: 187 common row lost #126d6ab50622") (HEAP))
+          (vec "schema" "fdatasync heap.dat" "" "")
+          (vec "schema" "fdatasync heap.dat, then a cut before the next acknowledged commit" "" "")
           (vec "schema" "fdatasync pager.db" "7: 3 lose 8-14 (21) #1257dc1466ac; 13: 3 wrong row count #b1a414131555" (PAGES))
           (vec "schema" "fdatasync pager.db, then a cut before the next acknowledged commit" (cat "1: 55 NOT OPENED: error 27 #b9c0b54d35d0; 3: 64 lose 8-14 (448) #6ca263536b64; 9: 65 wrong row count #3e8d71678b18") (LOG-CUT))
           (vec "schema" "fdatasync pager.db.vac" "" "")

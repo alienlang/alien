@@ -270,6 +270,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **A TCP Raft node with a log of more than 64 MiB:** `db.acr_raft_tcp` joined the whole log into one string to replace
   `raft_log.bin`, and a string can't be longer than 64 MiB. A node with a torn tail never started again, and a running
   node whose last entries were in conflict with a new leader stopped answering. The log is now written in pieces.
+- **`pschema-close` writes nothing staged after an error:** if `heap.dat` could not be synced, it still committed the index,
+  and a power failure then lost rows of older commits. Now it closes with the last commit, also after a rejected row or a
+  failed query, and answers with the error as before. One case is still open: with a covering index and a full log buffer,
+  the marker that close stages can push records out before `heap.dat` is synced.
 - The AlienDB guide has more known problems. A promotion and rejoining a replica that isn't outdated can lose
   acknowledged writes in the `ALNR` cluster. An archive of `db.pitr` can mix two histories when the old
   archive and the old cursor are used again after a restore. For most of these there is no safe way yet, and the guide
