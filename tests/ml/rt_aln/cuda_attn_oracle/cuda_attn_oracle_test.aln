@@ -1,0 +1,350 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/cuda_attn_oracle/cuda_attn_oracle_test.aln -- Differential parity audit.
+;;; Against shipped C headers, C ground-truth rows and Alien-contract rows are labeled.
+;;; Runner: alien-run
+;;; Rows labeled [C] were produced from real compiled code, not by transcribing the C source:
+;;; a disposable local harness linked ./out-fa-leaves.o (build_fs_leaf_obj over
+;;; rt_cuda_flash_attn_leaves, so w4a_fa_plan_fwd as shipped),
+;;; ./out-w10-leaves.o (w10_fl_fa_classify_verb) and ./out-common-leaves.o
+;;; (rt_parse_u64 and rt_parse_i64 over the shipped cmn leaves) and was compiled
+;;; with the host C compiler, plus libc strtod and strtof calls and the shipped
+;;; rt_parse_f64_str from rt_common.h. Out of that harness: TC-GQA splits
+;;; are 9 for Sk 300 and 301, 4 for Sk 128 and for B times Hkv 5, and 9 for B times
+;;; Hkv 4 (floor split via unsigned division). The token layout=bshd gives a valid
+;;; classification with the bshd flag for kinds FWD, TRAIN_FWD and TRAIN_BWD, and a
+;;; negative classification for BWD and IEEE_BWD. The token bshd_accum gives a valid
+;;; classification for TRAIN_BWD only, while layout=bshd_accum is negative for every
+;;; kind. Float tokens accept leading C whitespace bytes 9..13 and 32, including
+;;; multi-byte runs; " -inf" parses to negative infinity; bytes 8, 14,
+;;; 28..31, 0x85 and 0xa0 before a float are refused; trailing whitespace is
+;;; refused. FP8 scales use the same strict rule as rt_parse_f64_str (a leading
+;;; whitespace byte, a trailing whitespace byte, or a non-finite value is
+;;; refused). Signed and unsigned integers refuse every whitespace byte, leading
+;;; or trailing. Rows labeled [A] hold where Alien differs from or outlives the
+;;; shipped validator, or where the check is only about the light mock driver:
+;;; a null device address is refused even when alignment alone would pass, and
+;;; unknown verbs, paged plans, and mock launch transcripts without a C leaf value
+;;; are [A].
+
+(import cuda_attn_ctx :as c)
+(import cuda_attn :as a)
+
+;; ------------------------------------------------------------------ light mock driver
+
+(struct W (ts (map int any)) (log (list str)) (kv (map str any)) (env (map str any)) (mods (map str any))
+            (cap bool) (poi bool) (gf bool) (next int))
+(struct D (pid pid))
+(def- ask ((d D) (msg (list any))) -> any !actors (progn (send (d-pid d) (cons (self) msg)) (recv)))
+(impl (c/AttnDriver D !actors)
+  (def attn-op ((x D) (op sym) (args (list any))) -> any !actors
+    (let ((r (ask x (cons op args)))) (if (stringp r) (error r) (car r)))))
+
+(def- loop ((w W)) -> any !actors
+  (let* ((m (recv)) (fr (car m)) (step (handle w (cdr m))))
+    (send fr (cons (car step) nil))
+    (loop (cdr step))))
+(def- grid-text ((op (list any))) -> str
+  (cat "L " (str (nth 1 op)) " " (str (nth 2 op)) " " (str (nth 3 op))
+       " " (str (nth 4 op)) " " (str (nth 5 op))))
+(def- handle ((w W) (op (list any))) -> (pair any W)
+  (case (car op)
+    (tensor-get (let ((hh (nth 1 op)) (vv (get-or (w-ts w) (nth 1 op) nil))) (cons vv w)))
+    (env (cons (get-or (w-env w) (nth 1 op) nil) w))
+    (state-get (cons (get-or (w-kv w) (nth 1 op) nil) w))
+    (state-put! (cons nil (w-with-kv w (put (w-kv w) (nth 1 op) (nth 2 op)))))
+    (loaded? (cons t w))
+    (load! (cons nil (w-with-mods w (put (w-mods w) (nth 1 op) (nth 2 op)))))
+    (unload! (cons nil (w-with-mods w (del (w-mods w) (nth 1 op)))))
+    (launch! (cons 0 (w-with-log w (cons (grid-text op) (w-log w)))))
+    (memset! (cons 0 w))
+    (copy! (cons 0 w))
+    (workspace! (let ((p (w-next w))) (cons p (w-with-next w (+ p 16777216)))))
+    (workspace-stats (cons (list 0 0 0) w))
+    (poisoned? (cons (w-poi w) w))
+    (capturing? (cons (w-cap w) w))
+    (poison! (cons nil (w-with-poi w t)))
+    (graph-failed! (cons nil (w-with-gf w t)))
+    (graph-capture! (cons nil w))
+    (accel (cons 'unhandled w))
+    (blas-caps (cons (list t t t t) w))
+    (blas-packed! (cons (c/ok "") w))
+    (blas-gemm! (cons 0 w))
+    (allreduce! (cons nil w))
+    (static-weights! (cons nil w))
+    (embedding-reset! (cons nil w))
+    (oracle-get (cons w w))
+    (oracle-set (cons nil (nth 1 op)))
+    (oracle-cap (cons nil (w-with-cap w (nth 1 op))))
+    (oracle-poi (cons nil (w-with-poi w (nth 1 op))))
+    (oracle-env (cons nil (w-with-env w (nth 1 op))))
+    (oracle-clear (cons nil (w-with-log w nil)))
+    (else (cons nil w))))
+
+(def- split-line ((s str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond ((>= i (len s)) (reverse (if (> i from) (cons (sub s from i) acc) acc)))
+        ((= (byte s i) 32) (split-line s (+ i 1) (+ i 1) (if (> i from) (cons (sub s from i) acc) acc)))
+        (t (split-line s (+ i 1) from acc))))
+(def- sess ((d D)) -> (c/RtState D) (c/make-rtstate d t "sm_90" 108 166912 9 0 nil nil nil))
+(def- verdict ((r any)) -> str
+  (cond ((eq r 'unhandled) "unhandled") ((c/ok-p r) "OK")
+        (t (cat (c/rterr-code (cdr r)) " " (c/rterr-msg (cdr r))))))
+(def- run-req ((d D) (line str)) -> str !actors
+  (let* ((ws (split-line line 0 0 nil))) (verdict (a/cuda-attn-try-dispatch (sess d) (car ws) (cdr ws)))))
+(def- run-args ((d D) (verb str) (args (list any))) -> str !actors
+  (verdict (a/cuda-attn-try-dispatch (sess d) verb args)))
+(def- log-of ((d D)) -> (list str) !actors
+  (let ((ww (car (ask d (list 'oracle-get))))) (reverse (w-log ww))))
+(def- clear-log ((d D)) -> any !actors (ask d (list 'oracle-clear)))
+(def- errcode ((s str)) -> str
+  (let ((i (find-space s 0))) (if (< i 0) s (sub s 0 i))))
+(def- find-space ((s str) (i i64)) -> i64
+  (cond ((>= i (len s)) -1) ((= (byte s i) 32) i) (t (find-space s (+ i 1)))))
+
+(def- tensor-at ((h int)) -> any
+  (let ((p (+ 4611686018427387904 (* h 16777216))))
+    (cond ((or (= h 5) (= h 15) (= h 19)) (c/make-tensorslot h 0 2000000 8000000 8000000 t p nil))
+          ((or (= h 16) (= h 31)) (c/make-tensorslot h 9 2000000 2000000 2000000 t p nil))
+          ((or (= h 20) (= h 21) (= h 22) (= h 23)) (c/make-tensorslot h 2 2000000 8000000 8000000 t p nil))
+          (t (c/make-tensorslot h 8 2000000 4000000 4000000 t p nil)))))
+(def- tensor-map ((h int) (m (map int any))) -> (map int any)
+  (if (> h 60) m (tensor-map (+ h 1) (put m h (tensor-at h)))))
+(def- new-driver () -> D !actors
+  (make-d (spawn loop (list (make-w (tensor-map 1 (map)) nil (map) (map) (map) nil nil nil 4611746018427387904)))))
+
+;; ------------------------------------------------------------------ pure parse checks (C)
+
+;; Every row below is [C]: rt_parse_u64 and rt_parse_i64 over the shipped integer
+;; leaves, strtod and strtof for float tokens, and rt_parse_f64_str for FP8.
+(def- parse-rows () -> (list i64)
+  (list
+    ;; [C] rt_parse_u64 over the shipped integer leaf.
+    (if (null (c/parse-u64 "")) 0 1)
+    (if (= (c/parse-u64 "0") 0) 0 1)
+    (if (null (c/parse-u64 "+1")) 0 1)
+    (if (null (c/parse-u64 " 1")) 0 1)
+    (if (= (c/parse-u64 "18446744073709551615") 18446744073709551615) 0 1)
+    (if (null (c/parse-u64 "18446744073709551616")) 0 1)
+    (if (= (c/parse-i64 "-9223372036854775808") -9223372036854775808) 0 1)
+    (if (null (c/parse-i64 "9223372036854775808")) 0 1)
+    (if (null (c/parse-int "2147483648")) 0 1)
+    (if (= (c/parse-int "-2147483648") -2147483648) 0 1)
+    (if (f64= (c/parse-f64 "0.125") 0.125) 0 1)
+    (if (f64= (c/parse-f64 (cat (bytes-byte 9) "0.125")) 0.125) 0 1)
+    (if (f64= (c/parse-f64 (cat (bytes-byte 10) "0.125")) 0.125) 0 1)
+    (if (f64= (c/parse-f64 (cat (bytes-byte 11) "0.125")) 0.125) 0 1)
+    (if (f64= (c/parse-f64 (cat (bytes-byte 12) "0.125")) 0.125) 0 1)
+    (if (f64= (c/parse-f64 (cat (bytes-byte 13) "0.125")) 0.125) 0 1)
+    (if (f64= (c/parse-f64 " 0.125") 0.125) 0 1)
+    (if (null (c/parse-f64 "1 ")) 0 1)
+    (if (null (c/parse-f64 "0x1p")) 0 1)
+    (if (f64= (c/parse-f64 "+.5") 0.5) 0 1)
+    (if (f64= (c/parse-f32 (cat (bytes-byte 32) "0.125")) 0.125) 0 1)
+    (if (c/leading-ws? " 0.5") 0 1)
+    (if (c/leading-ws? "0.5") 1 0)
+    (if (null (c/parse-f64 "inf")) 1 0)
+    (if (null (c/parse-f64 "-inf")) 1 0)
+    (if (null (c/parse-f64 "nan(7)")) 1 0)
+    (if (f64= (c/parse-f64 " inf") (f64 "inf")) 0 1)
+    (if (null (c/parse-f64 " nan")) 1 0)
+    (if (and (not (null (c/parse-f64 " -inf"))) (f64< (c/parse-f64 " -inf") 0.0)) 0 1)
+    (if (f64= (c/parse-f64 " -inf") (f64 "-inf")) 0 1)
+    (if (f64= (c/parse-f64 " +inf") (f64 "inf")) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 8) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 14) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 28) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 29) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 30) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 31) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 133) "0.125"))) 0 1)
+    (if (null (c/parse-f64 (cat (bytes-byte 160) "0.125"))) 0 1)
+    ;; [C] Signed integers refuse every whitespace byte, leading or trailing.
+    (if (null (c/parse-i64 " -1")) 0 1)
+    (if (null (c/parse-i64 (cat (bytes-byte 9) "-1"))) 0 1)
+    (if (null (c/parse-int " 1")) 0 1)
+    (if (null (c/parse-int (cat (bytes-byte 9) "-1"))) 0 1)
+    (if (null (c/parse-int "-1 ")) 0 1)
+    ;; [C] Float tokens accept a multi-byte leading whitespace run.
+    (if (f64= (c/parse-f64 (cat (bytes-byte 32) (bytes-byte 9) (bytes-byte 10) (bytes-byte 13) (bytes-byte 11)
+                                 (bytes-byte 32) "0.125")) 0.125) 0 1)
+    ;; [C] Binary32 tokens accept a leading tab and refuse a trailing tab.
+    (if (f64= (c/parse-f32 (cat (bytes-byte 9) "0.125")) 0.125) 0 1)
+    (if (null (c/parse-f64 (cat "0.125" (bytes-byte 9)))) 0 1)
+    ;; [C] Special floats accept a multi-byte leading whitespace run.
+    (if (f64= (c/parse-f64 (cat (bytes-byte 9) (bytes-byte 32) "-inf")) (f64 "-inf")) 0 1)))
+(def- sum-list ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (sum-list (cdr xs)))))
+
+;; ------------------------------------------------------ dispatch checks ([C] and [A])
+
+;; [C] rows carry a verdict whose accept or refuse was produced by
+;; w10_fl_fa_classify_verb, rt_parse_u64 and rt_parse_i64, rt_parse_f64_str,
+;; strtod and strtof, or w4a_fa_plan_fwd in the harness above; the mock launch
+;; transcript only records the grid the Alien dispatcher then chose. Rows
+;; marked [A] below cover a null device address, a paged plan, and an unknown
+;; verb, none of which has a C leaf value.
+(def- fwd-tensors ((b int) (hq int) (hkv int) (sq int) (sk int) (dd int)) -> (map int any)
+  (let* ((rows (* (* b hq) sq)) (k (* (* (* b hkv) sk) dd)) (q (* rows dd)))
+    (put (put (put (put (put (put (map) 1 (c/make-tensorslot 1 8 q (* q 2) (* q 2) t 4611686018444165120 nil))
+                           2 (c/make-tensorslot 2 8 k (* k 2) (* k 2) t 4611686018460942336 nil))
+                          3 (c/make-tensorslot 3 8 k (* k 2) (* k 2) t 4611686018477719552 nil))
+                         4 (c/make-tensorslot 4 8 q (* q 2) (* q 2) t 4611686018494496768 nil))
+                        5 (c/make-tensorslot 5 0 rows (* rows 4) (* rows 4) t 4611686018511273984 nil))
+                       6 (c/make-tensorslot 6 8 (* rows 2) (* rows 4) (* rows 4) t 4611686018528051200 nil))))
+;; Training forward handles: Q K V O LSE norm, with a present f32 norm.
+(def- train-tensors ((b int) (hq int) (hkv int) (sq int) (sk int) (dd int)) -> (map int any)
+  (let* ((rows (* (* b hq) sq)) (k (* (* (* b hkv) sk) dd)) (q (* rows dd)))
+    (put (put (put (put (put (put (map) 1 (c/make-tensorslot 1 8 q (* q 2) (* q 2) t 4611686018444165120 nil))
+                           2 (c/make-tensorslot 2 8 k (* k 2) (* k 2) t 4611686018460942336 nil))
+                          3 (c/make-tensorslot 3 8 k (* k 2) (* k 2) t 4611686018477719552 nil))
+                         4 (c/make-tensorslot 4 8 q (* q 2) (* q 2) t 4611686018494496768 nil))
+                        5 (c/make-tensorslot 5 0 rows (* rows 4) (* rows 4) t 4611686018511273984 nil))
+                       6 (c/make-tensorslot 6 0 (* rows 2) (* rows 8) (* rows 8) t 4611686018528051200 nil))))
+;; Training backward handles: Q K V O dO norm delta dQ dK dV.
+(def- train-bwd-tensors ((b int) (hq int) (hkv int) (sq int) (sk int) (dd int)) -> (map int any)
+  (let* ((rows (* (* b hq) sq)) (k (* (* (* b hkv) sk) dd)) (q (* rows dd)))
+    (put (put (put (put (put (put (put (put (put (put (map) 1 (c/make-tensorslot 1 8 q (* q 2) (* q 2) t 4611686018444165120 nil))
+                           2 (c/make-tensorslot 2 8 k (* k 2) (* k 2) t 4611686018460942336 nil))
+                          3 (c/make-tensorslot 3 8 k (* k 2) (* k 2) t 4611686018477719552 nil))
+                         4 (c/make-tensorslot 4 8 q (* q 2) (* q 2) t 4611686018494496768 nil))
+                        5 (c/make-tensorslot 5 8 q (* q 2) (* q 2) t 4611686018511273984 nil))
+                       6 (c/make-tensorslot 6 0 (* rows 2) (* rows 8) (* rows 8) t 4611686018528051200 nil))
+                      7 (c/make-tensorslot 7 0 rows (* rows 4) (* rows 4) t 4611686018544828416 nil))
+                     8 (c/make-tensorslot 8 0 q (* q 4) (* q 4) t 4611686018561605632 nil))
+                    9 (c/make-tensorslot 9 0 k (* k 4) (* k 4) t 4611686018578382848 nil))
+                   10 (c/make-tensorslot 10 0 k (* k 4) (* k 4) t 4611686018595160064 nil))))
+(def- set-tensors ((d D) (m (map int any))) -> any !actors
+  (let* ((ww (car (ask d (list 'oracle-get))))
+         (nw (make-w m nil (w-kv ww) (w-env ww) (w-mods ww) (w-cap ww) (w-poi ww) (w-gf ww) 4611746018427387904)))
+    (ask d (list 'oracle-set nw))))
+(def- verdict-ok ((r str) (want str)) -> bool
+  (if (and (>= (len want) 4) (equal (sub want 0 4) "ERR_")) (equal (errcode r) want) (equal r want)))
+(def- one-dispatch ((d D) (m (map int any)) (line str) (want str) (logs (list str))) -> i64 (!io !actors)
+  (let* ((s1 (set-tensors d m)) (c1 (clear-log d)) (r (run-req d line)) (log (log-of d))
+         (ok (and (verdict-ok r want) (equal log logs))))
+    (if (not ok) (print (cat "oracle mismatch: line=" line " want=" want " logs=" (format-sexp logs)
+                             " got=" r " gotlogs=" (format-sexp log))))
+    (if ok 0 1)))
+(def- one-args ((d D) (m (map int any)) (verb str) (args (list any)) (want str) (logs (list str))) -> i64 (!io !actors)
+  (let* ((s1 (set-tensors d m)) (c1 (clear-log d)) (r (run-args d verb args)) (log (log-of d))
+         (ok (and (verdict-ok r want) (equal log logs))))
+    (if (not ok) (print (cat "oracle mismatch: verb=" verb " want=" want " logs=" (format-sexp logs)
+                             " got=" r " gotlogs=" (format-sexp log))))
+    (if ok 0 1)))
+(def- dispatch-rows ((d D)) -> (list i64) (!io !actors)
+  (list
+    (one-dispatch d (fwd-tensors 1 8 1 1 300 128) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 8 1 1 300 128 0.125 0" "OK"
+      (list "L flash-tc-gqa8 flash_decode_tc_gqa8_d128_bf16 9 1 1"
+            "L flash-tc-gqa8 flash_decode_tc_gqa8_reduce_d128_bf16 8 1 1"))
+    (one-dispatch d (fwd-tensors 1 8 1 1 301 128) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 8 1 1 301 128 0.125 0" "OK"
+      (list "L flash-tc-gqa8 flash_decode_tc_gqa8_d128_bf16 9 1 1"
+            "L flash-tc-gqa8 flash_decode_tc_gqa8_reduce_d128_bf16 8 1 1"))
+    (one-dispatch d (fwd-tensors 1 8 1 1 128 128) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 8 1 1 128 128 0.125 0" "OK"
+      (list "L flash-tc-gqa8 flash_decode_tc_gqa8_d128_bf16 4 1 1"
+            "L flash-tc-gqa8 flash_decode_tc_gqa8_reduce_d128_bf16 8 1 1"))
+    (one-dispatch d (fwd-tensors 1 32 4 1 300 128) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 32 4 1 300 128 0.125 0" "OK"
+      (list "L flash-tc-gqa8 flash_decode_tc_gqa8_d128_bf16 9 4 1"
+            "L flash-tc-gqa8 flash_decode_tc_gqa8_reduce_d128_bf16 32 1 1"))
+    (one-dispatch d (fwd-tensors 1 40 5 1 300 128) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 40 5 1 300 128 0.125 0" "OK"
+      (list "L flash-tc-gqa8 flash_decode_tc_gqa8_d128_bf16 4 5 1"
+            "L flash-tc-gqa8 flash_decode_tc_gqa8_reduce_d128_bf16 40 1 1"))
+    (one-dispatch d (fwd-tensors 1 8 1 1 64 128) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 8 1 1 64 128 0.125 0 layout=bshd" "OK"
+      (list "L flash flash_decode_bf16_d128 1 8 1"))
+    (one-dispatch d (fwd-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_FWD 1 2 3 4 5 0 1 2 2 64 64 64 0.125 0 layout=bshd" "OK"
+      (list "L flash flash_fwd_bf16_d64 1 2 1"))
+    (one-dispatch d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 2 2 64 64 64 0.125 0 bshd" "OK"
+      (list "L flash flash_fwd_bf16_d64 1 2 1"))
+    (one-dispatch d (fwd-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_FWD 1 2 3 4 5 0 1 2 2 64 64 64 0.125 0 nope" "ERR_PARSE" nil)
+    (one-dispatch d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 2 2 64 64 64 0.125 0" "OK"
+      (list "L flash flash_fwd_bf16_d64 1 2 1"))
+    (one-dispatch d (fwd-tensors 1 8 8 64 64 64)
+      "FLASH_ATTN_BWD 1 2 3 4 5 6 7 8 9 10 1 8 8 64 64 64 0.125 0 layout=bshd" "ERR_PARSE" nil)
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" " 1.0" "1.25" "0") "ERR_INVALID_ARG" nil)
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" (cat (bytes-byte 9) "1.0") "1.25" "0")
+      "ERR_INVALID_ARG" nil)
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" "0.5" "1.25" "0" "layout=bshd")
+      "ERR_INVALID_ARG" nil)
+    (one-dispatch d (fp8-tensors) "FLASH_ATTN_FP8_FWD 16 16 16 17 15 1 2 2 128 128 128 0.5 1.25 0" "OK"
+      (list "L flash-b128-fp8 alien_fp8_transpose_v_128 4 4 2"
+            "L flash-b128-fp8 flash_fwd_fp8_b128_d128 1 2 1"))
+    ;; [A] A null device address is refused although the shipped validator would pass it.
+    (one-dispatch d (fwd-tensors-null-q) "FLASH_ATTN_FWD 1 2 3 4 5 0 1 2 2 64 64 64 0.125 0" "ERR_INVALID_ARG" nil)
+    (one-dispatch d (fp8-tensors-null-q) "FLASH_ATTN_FP8_FWD 16 16 16 17 15 1 2 2 128 128 128 0.5 1.25 0"
+      "ERR_INVALID_ARG" nil)
+    ;; [A] Mock-driver only: a paged plan, and an unknown verb.
+    (one-dispatch d (fwd-tensors 1 2 2 64 64 64) "PAGED_ATTN_PLAN bf16 2 4 2 64 64" "OK" nil)
+    (one-dispatch d (fwd-tensors 1 2 2 64 64 64) "NOPE_VERB 1 2 3" "unhandled" nil)
+    ;; [C] layout=bshd is accepted for TRAIN_FWD and TRAIN_BWD (w10_fl_fa_classify_verb).
+    (one-dispatch d (train-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_TRAIN_FWD 1 2 3 4 5 6 1 2 2 64 64 64 0.125 0 layout=bshd" "OK"
+      (list "L flash flash_train_fwd_bf16_bshd_d64 1 2 1"))
+    (one-dispatch d (train-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_TRAIN_FWD 1 2 3 4 5 6 1 2 2 64 64 64 0.125 0 bshd" "OK"
+      (list "L flash flash_train_fwd_bf16_bshd_d64 1 2 1"))
+    (one-dispatch d (train-bwd-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_TRAIN_BWD 1 2 3 4 5 6 7 8 9 10 1 2 2 64 64 64 0.125 0 layout=bshd" "OK"
+      (list "L flash flash_train_prep_bf16 5 1 1"
+            "L flash flash_train_bwd_bf16_bshd_d64 2 1 1"))
+    (one-dispatch d (train-bwd-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_TRAIN_BWD 1 2 3 4 5 6 7 8 9 10 1 2 2 64 64 64 0.125 0 bshd" "OK"
+      (list "L flash flash_train_prep_bf16 5 1 1"
+            "L flash flash_train_bwd_bf16_bshd_d64 2 1 1"))
+    ;; [C] bshd_accum reuses the delta left by the matching TRAIN_BWD above.
+    (one-dispatch d (train-bwd-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_TRAIN_BWD 1 2 3 4 5 6 7 8 9 10 1 2 2 64 64 64 0.125 0 bshd_accum" "OK"
+      (list "L flash flash_train_bwd_bf16_bshd_d64 2 1 1"))
+    ;; [C] layout=bshd_accum was negative in the harness for every kind.
+    (one-dispatch d (train-bwd-tensors 1 2 2 64 64 64)
+      "FLASH_ATTN_TRAIN_BWD 1 2 3 4 5 6 7 8 9 10 1 2 2 64 64 64 0.125 0 layout=bshd_accum" "ERR_PARSE" nil)
+    ;; [C] FP8 v_scale refuses leading and trailing whitespace (rt_parse_f64_str).
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" "0.5" " 1.25" "0") "ERR_INVALID_ARG" nil)
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" "0.5" (cat (bytes-byte 9) "1.25") "0")
+      "ERR_INVALID_ARG" nil)
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" "0.5" "1.25 " "0") "ERR_INVALID_ARG" nil)
+    (one-args d (fp8-tensors) "FLASH_ATTN_FP8_FWD"
+      (list "16" "16" "16" "17" "15" "1" "2" "2" "128" "128" "128" "0.5" (cat "1.25" (bytes-byte 9)) "0")
+      "ERR_INVALID_ARG" nil)
+    ;; [C] A forward scale accepts leading whitespace and refuses trailing (strtof).
+    (one-args d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD"
+      (list "1" "2" "3" "4" "5" "0" "1" "2" "2" "64" "64" "64" " 0.125" "0") "OK"
+      (list "L flash flash_fwd_bf16_d64 1 2 1"))
+    (one-args d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD"
+      (list "1" "2" "3" "4" "5" "0" "1" "2" "2" "64" "64" "64" (cat (bytes-byte 9) "0.125") "0") "OK"
+      (list "L flash flash_fwd_bf16_d64 1 2 1"))
+    (one-args d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD"
+      (list "1" "2" "3" "4" "5" "0" "1" "2" "2" "64" "64" "64"
+            (cat (bytes-byte 32) (bytes-byte 9) (bytes-byte 10) (bytes-byte 13) (bytes-byte 11)
+                 (bytes-byte 32) "0.125") "0") "OK"
+      (list "L flash flash_fwd_bf16_d64 1 2 1"))
+    (one-args d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD"
+      (list "1" "2" "3" "4" "5" "0" "1" "2" "2" "64" "64" "64" "0.125 " "0") "ERR_PARSE" nil)
+    ;; [C] A shape integer refuses leading whitespace (w10 shape integers).
+    (one-args d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD"
+      (list "1" "2" "3" "4" "5" "0" " 1" "2" "2" "64" "64" "64" "0.125" "0") "ERR_PARSE" nil)
+    (one-args d (fwd-tensors 1 2 2 64 64 64) "FLASH_ATTN_FWD"
+      (list "1" "2" "3" "4" "5" "0" "1" "2" "2" "64" "64" (cat (bytes-byte 9) "64") "0.125" "0") "ERR_PARSE" nil)))
+(def- fwd-tensors-null-q () -> (map int any)
+  (put (fwd-tensors 1 2 2 64 64 64) 1 (c/make-tensorslot 1 8 8192 16384 16384 t 0 nil)))
+(def- fp8-tensors () -> (map int any)
+  (let ((qn 32768) (kn 32768) (lse 256))
+    (put (put (put (put (map) 16 (c/make-tensorslot 16 9 qn qn qn t 4611686018695823360 nil))
+                         17 (c/make-tensorslot 17 8 qn (* qn 2) (* qn 2) t 4611686018712600576 nil))
+                        15 (c/make-tensorslot 15 0 lse (* lse 4) (* lse 4) t 4611686018679046144 nil))
+                       30 (c/make-tensorslot 30 8 4000000 8000000 8000000 t 4611686018930704384 nil))))
+(def- fp8-tensors-null-q () -> (map int any)
+  (put (fp8-tensors) 16 (c/make-tensorslot 16 9 32768 32768 32768 t 0 nil)))
+
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((d (new-driver)) (pr (parse-rows)) (dr (dispatch-rows d)) (f (+ (sum-list pr) (sum-list dr)))
+         (n (+ (length pr) (length dr))))
+    (print (cat "cuda_attn_oracle_test: "
+                (if (= f 0) (cat "all " (str n) " checks passed")
+                     (cat (str f) " of " (str n) " checks failed"))))
+    (if (= f 0) 0 1)))
