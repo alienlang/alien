@@ -1,0 +1,73 @@
+(module fuzz_webhook_adversarial_common
+  (export chk need rep rng-next rng-pick rand-str key-active key-prev single-ks dual-ks sign-ok verify-err-is all-256-bytes)
+  (import result :as res)
+  (import web.webhook_core :as core)
+  ;; Fail immediately with the probe label when an adversarial assertion does not hold.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Unwrap a mandatory optional handle or abort with label.
+  (def (need a) ((label str) (v (? a))) -> a
+    (if (null v) (error (cat "FAIL: " label)) v))
+
+  ;; Repeat string s n times into sb using a single linear buffer.
+  (def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Repeat string s n times.
+  (def rep ((s str) (n i64)) -> str
+    (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+  ;; One xorshift64 step kept inside 48 bits so every intermediate remains a positive fixnum.
+  (def rng-next ((x i64)) -> i64
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655))
+           (b (fxxor a (fxshr a 7)))
+           (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+      (if (fx= c 0) 918273645514233 c)))
+
+  ;; Uniform index in 0..n-1 derived from PRNG state.
+  (def rng-pick ((x i64) (n i64)) -> i64
+    (fxmod (fxshr x 5) n))
+
+  ;; Build a random string of k tokens drawn from tv, returning (string . next-state).
+  (def rand-str ((x i64) (k i64) (tv (vec str)) (sb !strbuf)) -> (pair str i64)
+    (if (fx<= k 0)
+      (cons (strbuf-to-str sb) x)
+      (let ((x1 (rng-next x)))
+        (rand-str x1 (fx- k 1) tv (strbuf-push-str! sb (at tv (rng-pick x1 (len tv))))))))
+
+  ;; Return primary 32-byte fixture signing key.
+  (def key-active () -> str "0123456789abcdef0123456789abcdef")
+
+  ;; Return secondary 32-byte fixture signing key for rotation tests.
+  (def key-prev () -> str "fedcba9876543210fedcba9876543210")
+
+  ;; Single active keyset with no previous key.
+  (def single-ks () -> core/WebhookKeySet
+    (core/make-webhookkeyset (key-active) nil 0))
+
+  ;; Dual keyset with previous key expiring at exact Unix timestamp expires.
+  (def dual-ks ((expires i64)) -> core/WebhookKeySet
+    (core/make-webhookkeyset (key-active) (key-prev) expires))
+
+  ;; Sign or abort on unexpected signing error.
+  (def sign-ok ((ks core/WebhookKeySet) (id str) (unix i64) (payload str) (meta (? str))) -> str
+    (match (core/webhook-sign ks id unix payload meta)
+      ((res/Ok s) s)
+      ((res/Err _) (error "FAIL: unexpected webhook-sign error"))))
+
+  ;; True iff webhook-verify-signature returns Err matching want.
+  (def verify-err-is ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg) (now i64)
+                       (id str) (sig str) (payload str) (meta (? str)) (want core/WebhookError)) -> bool
+    (match (core/webhook-verify-signature ks cfg now id sig payload meta)
+      ((res/Err e) (equal e want))
+      ((res/Ok _) nil)))
+
+  ;; Build a string containing all 256 byte values 0..255.
+  (def- all-bytes-loop ((i i64) (sb !strbuf)) -> str
+    (if (fx>= i 256) (strbuf-to-str sb) (all-bytes-loop (fx+ i 1) (strbuf-push-byte! sb i))))
+
+  ;; Return the 256-byte binary payload covering every octet 0x00..0xFF.
+  (def all-256-bytes () -> str
+    (all-bytes-loop 0 (strbuf-new 256)))
+)

@@ -1,0 +1,48 @@
+(module desktop_e2e_ops_a_mods.kernel
+  (export load-kern raw-boot-code raw-exec-code build-desk-init)
+  (import sh :as sh)
+  (import web_bridge :as b)
+  ;; Helper: load fresh WasmDesktopKernel from pre-read KERN_BYTES into var as.
+  (def load-kern ((as str)) -> any
+    (b/s-call as (list "dh" "WasmDesktopKernel" "fromBytes") (list (b/r "KERN_BYTES"))))
+
+  ;; Helper: call raw os_k_boot(7n, 0n, mp, len, op, 8192n) and store Number(rc) in var as.
+  (def raw-boot-code ((as str) (k-var str) (s-expr any)) -> (list any)
+    (list
+      (b/s-let "_rb" (b/utf8 s-expr))
+      (b/s-call "_mp" (list k-var "_allocBytes") (list (b/r "_rb")))
+      (b/s-call "_op" (list k-var "_allocBytes") (list (b/u8 8192)))
+      (b/s-try-blk
+        (list (b/s-call "_rc" (list k-var "e" "os_k_boot") (list (b/bi 7) (b/bi 0) (b/r "_mp") (b/bi (b/jlen (b/r "_rb"))) (b/r "_op") (b/bi 8192)))
+              (b/s-mut as (b/num (b/r "_rc"))))
+        "" nil (list (b/s-call0 (list k-var "e" "alien_wasm_free") (list (b/r "_mp")))
+                     (b/s-call0 (list k-var "e" "alien_wasm_free") (list (b/r "_op")))))))
+
+  ;; Helper: call raw os_k_exec(p, len) and store Number(rc) in var as.
+  (def raw-exec-code ((as str) (k-var str) (s-expr any)) -> (list any)
+    (list
+      (b/s-let "_eb" (b/utf8 s-expr))
+      (b/s-call "_ep" (list k-var "_allocBytes") (list (b/r "_eb")))
+      (b/s-try-blk
+        (list (b/s-call "_rc" (list k-var "e" "os_k_exec") (list (b/r "_ep") (b/bi (b/jlen (b/r "_eb")))))
+              (b/s-mut as (b/num (b/r "_rc"))))
+        "" nil (list (b/s-call0 (list k-var "e" "alien_wasm_free") (list (b/r "_ep")))))))
+
+  ;; Build shared init steps importing desktop modules and pre-reading kernel/manifests.
+  (def build-desk-init ((dist-dir str) (exp-aosd1 str) (g15-plan any)) -> (list any)
+    (append (b/ui-init-steps (sh/path-join dist-dir "alien_desktop_ui.wasm")) (list
+      (b/s-imp "dh" "examples/alien_os/desktop/web/desktop_host.mjs")
+      (b/s-imp "dwk" "examples/alien_os/desktop/web/desktop_worker.mjs")
+      (b/s-imp "dwkl" "examples/alien_os/desktop/web/desktop_worklet.mjs")
+      (b/s-imp "dau" "examples/alien_os/desktop/web/desktop_audio_monitor_ui.mjs")
+      (b/s-imp "dmb" "examples/alien_os/desktop/web/desktop_media_bridge.mjs")
+      (b/s-imp "dv2s" "examples/alien_os/desktop/web/desktop_v2_shell.mjs")
+      (b/s-imp "dv2t" "examples/alien_os/desktop/web/desktop_v2_term.mjs")
+      (b/s-imp "dcore" "examples/alien_os/desktop/web/desktop_core.mjs")
+      (b/s-read "KERN_BYTES" (sh/path-join dist-dir "alien_os_desktop.wasm") "bin")
+      (b/s-read "MAN" (sh/path-join dist-dir "manifest.json") "json")
+      (b/s-read "DMAN" (sh/path-join dist-dir "desktop_manifest.json") "json")
+      (b/s-let "DIST_DIR" dist-dir)
+      (b/s-let "EXPECTED_AOSD1" exp-aosd1)
+      (b/s-let "G15_PLAN" (b/jraw g15-plan)))))
+)

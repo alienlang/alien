@@ -1,0 +1,119 @@
+(module fuzz_webhook_adversarial_ssrf
+  (export fuzz-ssrf-static)
+  (import result :as res)
+  (import cidr :as cidr)
+  (import web.webhook_core :as core)
+  (import fuzz_webhook_adversarial_common :only (chk rep))
+  ;; ---------------------------------------------------------------------------
+  ;; 2. SSRF & URL Parser Fuzzing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify every URL in xs is rejected by webhook-validate-url or fails Stage 2 IP validation.
+  (def- check-blocked-urls ((pol core/SsrfPolicy) (xs (list str)) (n i64)) -> i64
+    (if (null xs) n
+      (let* ((u (car xs))
+             (ok (match (core/webhook-validate-url pol u)
+                   ((res/Err _) t)
+                   ((res/Ok parsed)
+                    (let ((ip (core/webhookurl-ip parsed)))
+                      (and (not (null ip)) (not (core/webhook-ssrf-ip-allowed-p pol ip))))))))
+        (chk (cat "ssrf-url-blocked:" u) ok)
+        (check-blocked-urls pol (cdr xs) (fx+ n 1)))))
+
+  ;; Verify every IP string in xs is rejected by webhook-validate-resolved-ips under pol.
+  (def- check-blocked-ips ((pol core/SsrfPolicy) (xs (list str)) (n i64)) -> i64
+    (if (null xs) n
+      (let ((r (core/webhook-validate-resolved-ips pol (list (car xs)))))
+        (chk (cat "ssrf-ip-blocked:" (car xs)) (res/err-p r))
+        (check-blocked-ips pol (cdr xs) (fx+ n 1)))))
+
+  ;; Build a list of n copies of ip string.
+  (def- dup-list ((s str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (dup-list s (fx- n 1) (cons s acc))))
+
+  ;; Insert bad at index pos inside a 16-element answer list of clean global IPs.
+  (def- poisoned-16 ((pos i64) (i i64) (bad str) (acc (list str))) -> (list str)
+    (if (fx>= i 16) (reverse acc)
+      (poisoned-16 pos (fx+ i 1) bad (cons (if (fx= i pos) bad "93.184.216.34") acc))))
+
+  ;; Verify 1 bad IP anywhere in 16 DNS answers fails closed, across all 16 positions.
+  (def- check-poison-positions ((pol core/SsrfPolicy) (pos i64) (cnt i64)) -> i64
+    (if (fx>= pos 16) cnt
+      (progn
+        (chk (cat "poison-v4-pos-" (str pos))
+          (match (core/webhook-validate-resolved-ips pol (poisoned-16 pos 0 "169.254.169.254" nil))
+            ((res/Err (core/WebhookErrSsrfBlocked)) t) (_ nil)))
+        (chk (cat "poison-v6-pos-" (str pos))
+          (match (core/webhook-validate-resolved-ips pol (poisoned-16 pos 0 "::ffff:127.0.0.1" nil))
+            ((res/Err (core/WebhookErrSsrfBlocked)) t) (_ nil)))
+        (check-poison-positions pol (fx+ pos 1) (fx+ cnt 2)))))
+
+  ;; Exhaustive SSRF URL, alternate IP, IPv6 transition, redirect, CIDR block, and DNS cap tests.
+  (def fuzz-ssrf-static () -> i64
+    (let* ((pol (core/webhook-default-ssrf-policy))
+           (urls (list
+                   "" " " "https://" "https:///path" "https:example.com/hook"
+                   "http://example.com/hook" "HTTP://example.com/hook" "HtTp://example.com/hook"
+                   "file:///etc/passwd" "file://localhost/etc/passwd" "gopher://127.0.0.1:70/"
+                   "ftp://example.com/" "javascript:alert(1)" "data:text/plain,hi"
+                   "https://0x7f000001/" "https://2130706433/" "https://0177.0.0.1/" "https://127.1/"
+                   "https://127.0.1/" "https://0x7f.0.0.1/" "https://0177.0x0.0.1/" "https://0x7f.1/"
+                   "https://127.0.0.1/" "https://127.255.255.254/" "https://0.0.0.0/" "https://10.0.0.1/"
+                   "https://172.16.0.1/" "https://192.168.1.1/" "https://169.254.169.254/latest/meta-data/"
+                   "https://100.64.0.1/" "https://192.0.2.1/" "https://224.0.0.1/" "https://255.255.255.255/"
+                   "https://[::1]/" "https://[::ffff:127.0.0.1]/" "https://[::ffff:7f00:1]/"
+                   "https://[::ffff:169.254.169.254]/" "https://[::ffff:10.0.0.1]/"
+                   "https://[fe80::1%25eth0]/" "https://[fe80::1%eth0]/" "https://[fe80::1]/"
+                   "https://[fc00::1]/" "https://[fd00::1]/" "https://[64:ff9b::127.0.0.1]/"
+                   "https://[2002:7f00:1::]/" "https://[2001:db8::1]/" "https://[::]/" "https://[ff02::1]/"
+                   "https://[v1.fe80::1]/" "https://::1/"
+                   "https://example.com@127.0.0.1/" "https://user:pass@example.com/"
+                   "https://example.com:443@127.0.0.1/" "https://127.0.0.1\\@example.com/"
+                   "https://example.com\\127.0.0.1/" "https://example.com:0/" "https://example.com:65536/"
+                   "https://example.com:-1/" "https://example.com:9999999999/" "https://example.com:80/"
+                   "https://example.com:8443/" "https://example.com/a#frag" "https://ex%61mple.com/"
+                   (cat "https://example.com/\r\nX: 1") (cat "https://example.com/" (bytes-byte 0))
+                   (cat "https://example.com/" (rep "a" 4097)) (cat "https://" (rep "a" 254) "/")))
+           (c1 (check-blocked-urls pol urls 0))
+           (bad-ips (list "" "not-an-ip" "0.0.0.0" "127.0.0.1" "127.0.0.2" "10.0.0.1" "172.16.0.1"
+                          "192.168.0.1" "169.254.169.254" "100.64.0.1" "192.0.2.1" "198.18.0.1"
+                          "224.0.0.1" "240.0.0.1" "255.255.255.255" "::" "::1" "::ffff:127.0.0.1"
+                          "::ffff:7f00:1" "::ffff:169.254.169.254" "::ffff:10.0.0.1" "fe80::1"
+                          "fc00::1" "fd12:3456::1" "ff02::1" "64:ff9b::127.0.0.1" "2002:7f00:1::"
+                          "2001:db8::1" "0x7f000001" "0177.0.0.1" "127.1"))
+           (c2 (check-blocked-ips pol bad-ips 0))
+           (c3 (check-poison-positions pol 0 0))
+           (base (match (core/webhook-validate-url (core/make-ssrfpolicy nil (list 443) nil 2 nil) "https://hooks.example.com/v1/in")
+                   ((res/Ok u) u) ((res/Err _) (error "FAIL: base url"))))
+           (redir-pol (core/make-ssrfpolicy t (list 80 443) nil 2 t))
+           (bad-redirs (list "" "https://127.0.0.1/v1" "https://169.254.169.254/latest"
+                             "http://hooks.example.com/v1/in" "//127.0.0.1/v1" "//evil.example.com/v1"
+                             "https://hooks.example.com:8443/v1" "/v2, /v3" "/v2#bad frag"
+                             "https://evil.example.com/v2#frag" "http://hooks.example.com/v2#frag"
+                             (cat "/v2\r\nEvil: 1") (cat "/" (rep "a" 4365))))
+           (c4 (check-bad-redirs redir-pol base bad-redirs 0))
+           ;; Extra blocked CIDRs must block both raw IPv4 and IPv4-mapped IPv6 forms.
+           (extra-cidr (match (cidr/cidr-parse "93.184.216.0/24") ((res/Ok x) x) ((res/Err _) (error "FAIL: cidr"))))
+           (extra-pol (core/make-ssrfpolicy nil (list 443) (list extra-cidr) 0 nil)))
+      (chk "redir-same-origin-ok" (res/ok-p (core/webhook-redirect-url redir-pol base "/v2/next?x=1")))
+      (chk "redir-same-origin-frag-stripped"
+        (match (core/webhook-redirect-url redir-pol base "/v2#frag")
+          ((res/Ok u) (equal (core/webhookurl-target u) "/v2")) (_ nil)))
+      (chk "extra-cidr-blocks-v4" (res/err-p (core/webhook-validate-resolved-ips extra-pol (list "93.184.216.34"))))
+      (chk "extra-cidr-blocks-mapped" (res/err-p (core/webhook-validate-resolved-ips extra-pol (list "::ffff:93.184.216.34"))))
+      (chk "extra-cidr-allows-other" (res/ok-p (core/webhook-validate-resolved-ips extra-pol (list "93.184.217.34"))))
+      (chk "dns-empty-err" (match (core/webhook-validate-resolved-ips pol nil) ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
+      (chk "dns-16-ok" (res/ok-p (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 16 nil))))
+      (chk "dns-17-err" (match (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 17 nil))
+                          ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
+      (chk "dns-100-err" (match (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 100 nil))
+                           ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
+      (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 9))))))
+
+  ;; Verify every redirect Location in xs is rejected by webhook-redirect-url.
+  (def- check-bad-redirs ((pol core/SsrfPolicy) (from core/WebhookUrl) (xs (list str)) (n i64)) -> i64
+    (if (null xs) n
+      (progn
+        (chk (cat "bad-redir:" (car xs)) (res/err-p (core/webhook-redirect-url pol from (car xs))))
+        (check-bad-redirs pol from (cdr xs) (fx+ n 1)))))
+)
