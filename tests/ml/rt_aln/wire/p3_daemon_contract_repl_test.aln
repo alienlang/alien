@@ -91,7 +91,7 @@
 ;; Keeps diagnostics small even when a byte payload spills out of the reply.
 (def- same ((name str) (got any) (want any)) -> i64
   (if (equal got want) 1
-    (error (cat "daemon contract: " name " (got " (if (stringp got) (cat (str (len got)) " bytes") (format-sexp got)) ")"))))
+    (error (cat "daemon contract FAIL: " name " (got " (if (stringp got) (cat (str (len got)) " bytes") (format-sexp got)) ")"))))
 
 ;; Limits a fixture blob read to the bytes that are present.
 (def- short-end ((n i64) (end i64)) -> i64 (if (fx< n end) n end))
@@ -103,7 +103,7 @@
 
 ;; Unwraps a successful runtime or codec result, never accepting a refusal as a value.
 (def- need ((name str) (r any)) -> any
-  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "daemon contract: " name " " (format-sexp r)))))
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "daemon contract FAIL: " name " " (format-sexp r)))))
 
 ;; Reads an error code from the CPU/codec result convention.
 (def- cpu-error ((r (pair sym any))) -> any
@@ -190,6 +190,12 @@
      (list "negative dimension" (cpu-error (wire/parse-shape-strict "4x-1")) "ERR_SHAPE")
      (list "shape product overflow" (cpu-error (wire/parse-shape-strict "1073741824x1073741824")) "ERR_SHAPE")
      (list "unknown dtype" (cpu-error (wire/parse-dtype-strict "f33")) "ERR_DTYPE")
+     (list "63-byte u64 token" (io/arg-u64 (cat (s/repeat "0" 62) "7")) 7)
+     (list "64-byte u64 token" (io/arg-u64 (cat (s/repeat "0" 63) "7")) nil)
+     (list "63-byte i64 token" (io/arg-i64 (cat "-" (s/repeat "0" 61) "7")) -7)
+     (list "64-byte i64 token" (io/arg-i64 (cat "-" (s/repeat "0" 62) "7")) nil)
+     (list "eight shape dimensions" (io/arg-shape "1x2x3x4x5x6x7x8") '(ok 1 2 3 4 5 6 7 8))
+     (list "nine shape dimensions" (io/arg-shape "1x2x3x4x5x6x7x8x9") nil)
      (list "foreign handle" (cpu-error (rt/arg-tensor b (list (str h)) 0 "tensor")) "ERR_NOT_FOUND")
      (list "owner still has handle" (rt/tensorslot-handle (need "owner lookup" (rt/rt-tensor-get a h))) h)) 0)))
     (rt/rt-state-destroy! b)
@@ -198,7 +204,8 @@
 
 ;; Batch success counts, the 4096 limit, forbidden verbs and nesting, over both entries.
 (def- ext-batches () -> i64
-  (let* ((big (s/repeat "PING ; " 4095)) (full (cat big "PING")) (over (cat full " ; PING")))
+  (let* ((big (s/repeat "PING ; " 4095)) (full (cat big "PING")) (over (cat full " ; PING"))
+         (a32 (s/repeat "A" 32)))
     (rows (list
       (list "three ops succeed" (okbatch "PING ; PING ; PING") '(t "" "" 3 3))
       (list "malformed second op" (okbatch "PING ; L3_") '(nil "ERR_PARSE" "EXT_MULTI op 1 (L3_): malformed or overlong verb" 0 1))
@@ -208,6 +215,13 @@
       (list "4096 ops succeed" (okbatch full) '(t "" "" 4096 4096))
       (list "4097th op refused" (okbatch over) '(nil "ERR_INVALID_ARG" "EXT_MULTI op 4096: batch limit exceeded (max 4096)" 0 4096))
       (list "ffi three ops succeed" (okffi "PING ; PING ; PING") '(0 3 ""))
+      (list "64-byte verb reaches the handler" (okbatch (s/repeat "A" 64))
+            (list nil "ERR_PARSE" (cat "EXT_MULTI op 0 (" a32 "): not an extension verb") 0 1))
+      (list "65-byte verb" (okbatch (s/repeat "A" 65))
+            (list nil "ERR_PARSE" (cat "EXT_MULTI op 0 (" a32 "): malformed or overlong verb") 0 0))
+      (list "254 tokens" (okbatch (cat "PING" (s/repeat " x" 253))) '(t "" "" 1 1))
+      (list "255 tokens" (okbatch (cat "PING" (s/repeat " x" 254)))
+            '(nil "ERR_PARSE" "EXT_MULTI op 0: too many tokens (max 254)" 0 0))
       (list "ffi 4097th op refused" (okffi over) '(-1 0 "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)"))) 0)))
 
 ;; CPU slots are owned by the landed runtime; blobs and module-local state belong to the fixture actor.
@@ -239,7 +253,9 @@
                          (rt/tensorslot-handle (need "bulk allocate" (rt/rt-tensor-alloc! st k (nth 2 a) nil))))))
                   ((rt-tensor-get rt-tensor-free! rt-tensor-read rt-tensor-write!) (tensor-op st op a))
                   ((poisoned rt-is-cuda) nil)
-                  (rt-ring-geometry '(0 . 65536))
+                  (rt-ring-geometry (or (get kv "ring") '(0 . 65536)))
+                  (rt-path-stat (if (has blobs (sub k 1 (len k))) '(0 . 0) nil))
+                  (rt-ticket-take! (> (nth 1 a) (get-or kv (cat "ticket/" k) 0)))
                   (rt-state-get (get kv k))
                   (rt-blob-read (let ((x (get blobs k)) (off (nth 1 a)))
                                   (if (null x) nil (sub x off (short-end (len x) (fx+ off (nth 2 a)))))))
@@ -254,6 +270,7 @@
                           (put blobs k (cat (sub old 0 off) (nth 2 a))))))
                      (else blobs)))
              (kv2 (cond ((eq op 'rt-state-put!) (put kv k (nth 1 a)))
+                        ((and (eq op 'rt-ticket-take!) v) (put kv (cat "ticket/" k) (nth 1 a)))
                         ((eq op 'rt-tensor-alloc!) (put kv "nalloc" (fx+ 1 (get-or kv "nalloc" 0))))
                         ((and (eq op 'rt-tensor-free!) (eq v 't)) (put kv "nfree" (fx+ 1 (get-or kv "nfree" 0))))
                         (t kv))))
@@ -434,6 +451,132 @@
     (same "reserve download arena" (need "reserve" (io/dist-io-try-dispatch st "UPLOAD_MULTI_RESERVE" '("out"))) "")
     (inline-limit st p '((32728 nil) (32729 t)) 3)))
 
+;; Handles as request tokens, in order.
+(def- handle-toks ((hs list) (acc list)) -> list
+  (if (null hs) (reverse acc) (handle-toks (cdr hs) (cons (str (car hs)) acc))))
+
+;; Descriptors for n one-byte tensors, each payload on its own eight-byte boundary.
+(def- many-descs ((i i64) (n i64) (table i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (many-descs (fx+ i 1) n table (strbuf-push-str! sb (desc 9 1 (fx+ table (fx* 8 i)) 1 0)))))
+
+;; Payloads for those tensors. Tensor i holds byte i modulo 256, and only the last one has no padding after it.
+(def- many-data ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let (((sb1 !strbuf) (strbuf-push-byte! sb (fxmod i 256))))
+      (many-data (fx+ i 1) n (if (fx< (fx+ i 1) n) (strbuf-push-str! sb1 (zeros 7)) sb1)))))
+
+;; A whole MLB1 frame of n one-byte tensors, built without the code under test.
+(def- many-frame ((n i64)) -> str
+  (let ((table (fx+ 8 (fx* 32 n))))
+    (strbuf-to-str (many-data 0 n (many-descs 0 n table
+                                     (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ table (fx* 8 n))) "MLB1") n))))))
+
+;; Eight marked bytes carrying 56 bits, least significant first, as the client writes them.
+(def- septet-group ((v i64) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx= k 8) sb
+    (septet-group v (fx+ k 1) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr v (fx* 7 k)) 127))))))
+
+;; Encodes seven bytes per step.
+(def- septet-loop ((x str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (septet-loop x (fx+ i 7) n (septet-group (bytes-u56-at x i) 0 sb))))
+
+;; The text spelling of a frame, padded to a whole group of seven bytes.
+(def- septets ((frame str)) -> str
+  (let ((x (cat frame (zeros (fxmod (fx- 7 (fxmod (len frame) 7)) 7)))))
+    (septet-loop x 0 (len x) (strbuf-new (len x)))))
+
+;; The largest tensor count runs both ways over real slots, and the largest text frame lands whole. One
+;; tensor or one byte more is refused before anything is allocated.
+(def- bulk-limits () -> i64 (!actors !ffi)
+  (let* ((p (spawn start-core nil)) (st (io/make-rtstate (io/make-rtops p "" nil nil)))
+         (up (io/ffi-upload-multi st (many-frame 256) nil)) (hs (cdr up)))
+    (same "256 tensors upload" (list (car up) (len hs)) '(0 256))
+    (let* ((toks (handle-toks hs nil))
+           (down (need "256 handles download" (io/dist-io-try-dispatch st "DOWNLOAD_MULTI" toks)))
+           (last (core-call p 'rt-blob-read '("bulk-out.bin" 10240 1)))
+           (na (counter p "nalloc"))
+           (descs (multi-error st (many-frame 257) nil))
+           (handles (bulk-error (io/dist-io-try-dispatch st "DOWNLOAD_MULTI" (cons (car toks) toks))))
+           (na1 (counter p "nalloc"))
+           (data (cat (s/repeat "a" 65492) (payload)))
+           (h (need "65536-byte text frame"
+                    (io/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT" (list "65536" (septets (mlb1 9 65496 40 65496 0 data))))))
+           (na2 (counter p "nalloc"))
+           (over-data (cat (s/repeat "a" 65493) (payload)))
+           (over (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_TEXT"
+                               (list "65537" (septets (mlb1 9 65497 40 65497 0 over-data))))))
+           (na3 (counter p "nalloc"))
+           (n (rows (list
+                (list "last of 256 tensors" (dl st (nth 255 hs)) (bytes-byte 255))
+                (list "256 handles download size" down "10241")
+                (list "downloaded last byte" last (bytes-byte 255))
+                (list "257 descriptors" descs '(-5 "ERR_PARSE invalid bulk count"))
+                (list "257 handles" handles '("ERR_PARSE" "invalid bulk handle count"))
+                (list "refused counts allocate nothing" (fx- na1 na) 0)
+                (list "65536-byte text frame bytes" (dl st (int h)) data)
+                (list "65537-byte text frame" over '("ERR_INVALID_ARG" "bulk text frame exceeds 64 KiB"))
+                (list "refused text allocates nothing" (fx- na3 na2) 0)) 1)))
+      (core-call p 'close nil)
+      n)))
+
+;; Writes a ticketed frame where a ring request of its size expects it.
+(def- stage-ring ((p pid) (off i64) (ticket i64) (frame str)) -> any !actors
+  (core-call p 'rt-blob-write! (list "rpc.shm" off (cat (bytes-u64 ticket) frame))))
+
+;; The ring lane carries its largest frame, and it needs 136 bytes beyond the frame for the request line.
+;; Shrink the ring by one byte and the same small frame no longer fits.
+(def- ring-limits () -> i64 (!actors !ffi)
+  (let* ((p (spawn start-core nil)) (st (io/make-rtstate (io/make-rtops p "" nil nil)))
+         (data (cat (s/repeat "b" 262100) (payload))))
+    (core-call p 'rt-state-put! (list "ring" (cons 0 300000)))
+    (core-call p 'rt-blob-write! (list "rpc.shm" 0 (s/repeat (bytes-byte 0) 300000)))
+    (stage-ring p 37848 1 (mlb1 9 262104 40 262104 0 data))
+    (let* ((h (need "262144-byte ring frame" (io/dist-io-try-dispatch st "UPLOAD_MULTI_RING" '("262144" "1"))))
+           (na (counter p "nalloc")))
+      (stage-ring p 37847 2 (mlb1 9 262105 40 262105 0 (cat "b" data)))
+      (let ((over (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_RING" '("262145" "2")))))
+        (core-call p 'rt-state-put! (list "ring" (cons 0 180)))
+        (stage-ring p 128 3 (mlb1 9 4 40 4 0 (payload)))
+        (let* ((small (need "ring with 136 bytes to spare" (io/dist-io-try-dispatch st "UPLOAD_MULTI_RING" '("44" "3"))))
+               (nb (counter p "nalloc")))
+          (core-call p 'rt-state-put! (list "ring" (cons 0 179)))
+          (stage-ring p 127 4 (mlb1 9 4 40 4 0 (payload)))
+          (let* ((tight (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_RING" '("44" "4"))))
+                 (nc (counter p "nalloc"))
+                 (n (rows (list
+                      (list "262144-byte ring frame bytes" (dl st (int h)) data)
+                      (list "262145-byte ring frame" over
+                            '("ERR_INVALID_ARG" "bulk frame does not fit in the SHM request tail"))
+                      (list "only the small ring frame allocates" (fx- nb na) 1)
+                      (list "exact ring room uploads" (dl st (int small)) (payload))
+                      (list "one byte less ring room" tight
+                            '("ERR_INVALID_ARG" "bulk frame does not fit in the SHM request tail"))
+                      (list "tight ring allocates nothing" (fx- nc nb) 0)) 0)))
+            (core-call p 'close nil)
+            n))))))
+
+;; Reserves upload buffers i through 32 and answers the last id.
+(def- reserve-buffers ((st io/RtState) (i i64) (last str)) -> str !actors
+  (if (fx> i 32) last
+    (reserve-buffers st (fx+ i 1)
+                     (need (cat "upload buffer " (str i)) (io/dist-io-try-dispatch st "UPLOAD_MULTI_RESERVE" '("ulbuf"))))))
+
+;; A reserve hint may name the whole bulk cap, and a session holds 32 upload buffers at once.
+(def- buffer-limits () -> i64 (!actors !ffi)
+  (let* ((p (spawn start-core nil)) (st (io/make-rtstate (io/make-rtops p "" nil nil)))
+         (hint (need "reserve hint of 67108864" (io/dist-io-try-dispatch st "UPLOAD_MULTI_RESERVE" '("in" "67108864"))))
+         (over (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_RESERVE" '("in" "67108865"))))
+         (last (reserve-buffers st 1 ""))
+         (full (bulk-error (io/dist-io-try-dispatch st "UPLOAD_MULTI_RESERVE" '("ulbuf"))))
+         (n (rows (list
+              (list "reserve hint of 67108864 reserves" hint "")
+              (list "reserve hint of 67108865" over '("ERR_PARSE" "expected UPLOAD_MULTI_RESERVE in|out|ulbuf [cap]"))
+              (list "32nd upload buffer" last "32")
+              (list "33rd upload buffer" full '("ERR_UNSUPPORTED" "bulk upload buffer unavailable"))) 0)))
+    (core-call p 'close nil)
+    n))
+
 ;; Only the graph list and selected stream are visible to the landed LLM sampling guard.
 (struct GuardState (graphs list) (stream i64))
 (impl (llm/LlmDriver GuardState)
@@ -454,7 +597,9 @@
       (list "capture stream can replay RUN" (llm/cuda-llm-graph-guard owner "CGRAPH_RUN" '("41")) nil)
       (list "capture stream can replay" (llm/cuda-llm-graph-guard owner "CGRAPH_RUN_MANY" '("41")) nil)
       (list "live graph pins stream" (llm/cuda-llm-graph-guard owner "STREAM_FREE" '("1")) '("ERR_INVALID_ARG" . "free the sampling graph before destroying its capture stream"))
-      (list "no graph pins stream after removal" (llm/cuda-llm-graph-guard gone "STREAM_FREE" '("1")) nil)) 0)))
+      (list "no graph pins stream after removal" (llm/cuda-llm-graph-guard gone "STREAM_FREE" '("1")) nil)
+      (list "last stream slot stays pinned" (llm/cuda-llm-graph-guard owner "STREAM_FREE" '("15")) '("ERR_INVALID_ARG" . "free the sampling graph before destroying its capture stream"))
+      (list "slot past the stream pool" (llm/cuda-llm-graph-guard owner "STREAM_FREE" '("16")) nil)) 0)))
 
 ;; CUDA callback state: event trace, three injected statuses, then the u32 input and output at 32 and 40.
 ;; A mock graph snapshots (state, input, output) from the node params, and an exec is its address plus eight.
@@ -621,6 +766,18 @@
                                (list "poisoned plan can release" (plan/plan-release! x live) 0)) pn)))
           (cons (fx+ g4 (same "no relaunch after poison; release destroys both handles" (rd p 0) 123456)) p2))))))
 
+;; A plan may name a 64 GiB buffer, because registration records its shape without touching it. One
+;; byte more is too large, and the accepted plan still releases cleanly.
+(def- plan-limits ((x plan/PlanCtx) (p i64)) -> i64 !ffi
+  (let* ((op (list (plan/make-planop p 1 1 1 1 1 1 0 (list (plan/PaIn 0 0) (plan/PaOut 0 0)))))
+         (id (plan/plan-register! x (list (plan/make-planbuf 9 68719476736)) (list (plan/make-planbuf 3 1)) op)))
+    (same "64 GiB plan buffer registers" (> id 0) t)
+    (rows (list
+      (list "64 GiB and one byte plan buffer"
+            (plan-result x (plan/plan-register! x (list (plan/make-planbuf 9 68719476737)) (list (plan/make-planbuf 3 1)) op))
+            '(-1 too-large . 0))
+      (list "largest buffer plan releases" (plan/plan-release! x id) 0)) 1)))
+
 ;; Runs both lifecycle groups over one caller-owned context and releases all foreign memory.
 (def- plans-and-graphs () -> (pair i64 i64) !ffi
   (let* ((p (ffi-alloc-buf 128)) (t (ffi-alloc-buf 256)) (x (plan/plan-ctx-open-with driver 0)))
@@ -628,14 +785,14 @@
       (progn
         (wr p 104 t) (wr t 0 2) (reg-entry t 0 p 128 0) (reg-entry t 1 (fx+ p 256) 16 1)
         (arg! (fx+ p 48) (fx+ p 32) 3 1 0)
-        (let* ((a (lifecycle x p)) (r (residency x p)) (b (faults x p (car a) (fx+ (cdr a) r))))
+        (let* ((a (lifecycle x p)) (r (fx+ (residency x p) (plan-limits x p))) (b (faults x p (car a) (fx+ (cdr a) r))))
           (same "close plan context" (plan/plan-ctx-close! x) 0)
           (ffi-free-buf t 256) (ffi-free-buf p 128)
           (cons (car b) (fx+ (cdr b) 1)))))))
 
 ;; Counts only executed assertions and exits nonzero on the first failed row.
 (def main () -> i64 (!io !ffi !actors)
-  (let* ((bad (bad-requests)) (ext (ext-batches)) (io (transfers)) (mu (bulk-multi)) (guards (graph-guards)) (pg (plans-and-graphs)))
+  (let* ((bad (bad-requests)) (ext (ext-batches)) (io (fx+ (transfers) (fx+ (bulk-limits) (fx+ (ring-limits) (buffer-limits))))) (mu (bulk-multi)) (guards (graph-guards)) (pg (plans-and-graphs)))
     (print (cat "[PASS] daemon contract: bad-request=" (str bad) " ext=" (str ext) " upload-download=" (str io)
                 " multi=" (str mu) " graph=" (str (fx+ guards (car pg))) " plan=" (str (cdr pg))))
     0))
