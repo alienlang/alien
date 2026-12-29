@@ -484,6 +484,71 @@
             (wrap "RtState." (list "is_cuda" "sm_arch" "cu.loaded" "cu.is_mock" "cu.is_capturing" "cu.skinny" "cu.cuModuleLoadDataEx"
                                    "cu.cuModuleGetFunction" "cu.cuModuleUnload" "cu.cuDeviceGetAttribute" "cu.cuFuncSetAttribute") "")))
 
+  ;; Constants, globals, types and functions of the BD13 callers, and the entry points of their mocks.
+  (def- bd13-keys () -> (list str)
+    (append
+      (list "DT_F32" "DT_F16" "DT_BF16" "DT_U32" "DT_I32" "RT_LORA_LINEAR_FN" "RT_LORA_DEQUANT_FN" "RT_LORA_SPLIT_FN" "RT_LORA_COMBINE_FN"
+            "RT_LORA_CHECK_F16_FN" "RT_LORA_SHRINK_FN" "RT_LORA_EXPAND_FN" "RT_LORA_FN_COUNT" "CUBLAS_OP_N" "CUBLAS_OP_T" "CUDA_R_16F"
+            "CUDA_R_16BF" "CUDA_R_32F" "CUBLAS_PEDANTIC_MATH" "ncclSum" "ncclMax" "ncclAvg" "ncclFloat32" "CUDA_SUCCESS")
+      (append
+        (wrap "&" (list "g_nccl" "g_nccl_p2p" "g_dg" "g_dist_groups" "g_nccl_pack" "g_dgraph") "")
+        (append
+          (wrap "sizeof(" (list "RtState" "RtCudaStreamsState" "RtSlot" "RtCudaGraph" "RtDistGraph" "RtDistGroup" "RtDgRec" "DistPreflight"
+                                "g_nccl_pack" "DllmNcclSlotMeta" "DllmNcclMultiPlan" "DllmNcclExecPlan" "RtLoraW4eSlot" "RtLoraW4eReq"
+                                "RtLoraW4ePlan" "RtLoraSchedCfg" "RtLoraSchedule" "RtLoraStep" "RtDcnProdCtx" "RtDcnStreamWs" "RtDcnGrave"
+                                "W4cSlot" "W4cReq" "W4cPlan" "W4cDcnSchema" "W4cDcnLaunch" "W4cDcnWsEntry" "W4cDcnWsPlan") ")")
+          (wrap "fn:"
+            (list "rt_make_handle" "rt_nccl_opt_try_dispatch" "rt_nccl_allreduce_multi" "rt_nccl_opt_shutdown" "rt_nccl_pack_ensure"
+                  "rt_nccl_pack_init" "rt_host_pool_drain" "rt_dg_rec_kind" "rt_dg_capture_commit" "rt_cuda_align_alloc"
+                  "rt_cuda_lora_try_dispatch" "rt_cuda_lora_teardown" "rt_cuda_dcn_prod_try_dispatch" "rt_cuda_dcn_prod_teardown"
+                  "rt_cuda_ensure_dcn_prod" "rt_dcn_ws" "bd13_launch" "bd13_memset32" "bd13_copy_d2d" "bd13_copy_h2d" "bd13_alloc" "bd13_free"
+                  "bd13_event_create" "bd13_event_record" "bd13_event_mark" "bd13_event_query" "bd13_event_sync" "bd13_event_destroy"
+                  "bd13_stream_create" "bd13_stream_destroy" "bd13_stream_query" "bd13_stream_sync" "bd13_stream_wait" "bd13_capture_mode"
+                  "bd13_module_load" "bd13_module_unload" "bd13_module_function" "bd13_gemm" "bd13_gemm_packed" "bd13_math_mode"
+                  "bd13_workspace" "bd13_all_reduce" "bd13_all_gather") "")))))
+
+  ;; Fields of the BD13 callers.
+  (def- bd13-fields () -> (list (list str))
+    (list
+      (list "RtState"
+            "is_cuda" "streams_state" "last_new_slot" "comp_epoch" "poisoned" "cuda_launches" "cublas_calls" "sm_arch" "slots" "cgraphs"
+            "disp_scratch" "cu.loaded" "cu.ctx" "cu.stream" "cu.is_capturing" "cu.capturing_gid" "cu.is_mock" "cu.dl_handle"
+            "cu.restore_quarantine_slot" "cu.lora_mod" "cu.lora_fn" "cu.lora_scratch" "cu.lora_scratch_bytes" "cu.dcn_prod"
+            "cu.dcn_prod_teardown" "cu.cuLaunchKernel" "cu.cuMemAlloc_v2" "cu.cuMemFree_v2" "cu.cuMemsetD32Async" "cu.cuMemcpyHtoDAsync_v2"
+            "cu.cuMemcpyDtoDAsync_v2" "cu.cuEventCreate" "cu.cuEventRecord" "cu.cuEventSynchronize" "cu.cuEventDestroy_v2" "cu.cuStreamCreate"
+            "cu.cuStreamDestroy_v2" "cu.cuStreamSynchronize" "cu.cuThreadExchangeStreamCaptureMode" "cu.cuModuleLoadDataEx"
+            "cu.cuModuleGetFunction" "cu.cuModuleUnload" "cublas.loaded" "cublas.handle" "cublas.cublasGemmEx" "cublas.cublasSetMathMode"
+            "cublas.cublasSetWorkspace_v2")
+      (list "RtSlot"
+            "in_use" "gen" "dtype" "numel" "nbytes" "alloc_bytes" "is_cuda" "is_optim_state" "dev_ptr" "host_ptr" "last_use_epoch")
+      (list "RtCudaStreamsState" "default_stream" "cuStreamWaitEvent")
+      (list "RtCudaGraph" "in_use" "cap_seq" "n_pinned_pool" "cap_pinned_pool" "pinned_pool")
+      (list "CudaPoolEntry" "dev_ptr" "alloc_bytes")
+      (list "RtDistGraph" "pg" "n" "hash" "marks" "coll_pg" "n_marks" "cap_marks" "tail" "has_replay_marks")
+      (list "RtDistGroup" "active" "is_nccl" "world_size" "rank" "timeout_ms" "graph_req" "nccl_comm" "aborted")
+      (list "RtDgRec" "pg" "op" "seq" "numel" "dtype" "meta" "kind" "n" "aux")
+      (list "DistPreflight" "pg_id" "op_code" "seq_num" "meta1" "meta2" "meta3")
+      (list "g_nccl" "ncclAllReduce" "ncclAllGather")
+      (list "g_nccl_p2p" "tried" "cuStreamQuery")
+      (list "g_dg" "tried" "cuEventRecordWithFlags")
+      (list "g_nccl_pack"
+            "tried" "usable" "unsafe" "ev_pending" "host_pinned" "mod" "fn" "host_desc" "dev_desc" "ev" "up_stream" "cuEventQuery" "owner"
+            "owner_ctx")
+      (list "DllmNcclMultiPlan" "red_op" "dtype" "pad_bytes" "flat_numel" "nd" "max_bytes" "sizes_hash29" "meta3" "aux_hash64")
+      (list "DllmNcclExecPlan"
+            "use_kernel" "table_bytes" "table_round" "block_bytes" "unpack_off" "nccl_red_op" "need_allreduce" "need_block")
+      (list "RtLoraW4eSlot" "dev_ptr" "numel" "nbytes" "alloc_bytes" "dtype" "flags")
+      (list "RtLoraSchedule" "nsteps" "steps")
+      (list "RtLoraStep" "fn" "gx")
+      (list "RtDcnProdCtx" "sm_count" "fn" "ws" "n_ws" "n_grave" "cap_grave" "grave")
+      (list "RtDcnStreamWs" "stream" "cnt" "part" "part_floats" "uses.first" "uses.last")
+      (list "RtDcnGrave" "ptr" "uses.first" "uses.last")
+      (list "W4cReq" "op")
+      (list "W4cPlan" "gx" "bx" "fn")
+      (list "W4cDcnSchema" "op")
+      (list "W4cDcnLaunch" "fn_idx")
+      (list "W4cDcnWsPlan" "action" "idx" "flags" "new_pf")))
+
   ;; Prefixes and suffixes every name.
   (def- wrap ((pre str) (xs (list str)) (post str)) -> (list str)
     (if (null xs) nil (cons (cat pre (car xs) post) (wrap pre (cdr xs) post))))
@@ -509,4 +574,5 @@
       ((equal nm "w7-session") (append (w7-keys) (paths (w7-fields))))
       ((equal nm "w7-session-x86") (append (list "sizeof(fenv_t)" "fenv_t.__mxcsr") (names-of "w7-session")))
       ((equal nm "w8f-session") (w8f-keys))
+      ((equal nm "bd13") (append (bd13-keys) (paths (bd13-fields))))
       (t (error (cat "no bridge table is named " nm))))))

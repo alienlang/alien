@@ -1,0 +1,224 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd13_kit.aln
+;;; Sessions, tensor slots and calls of the BD13 driver. Private C state is reached by name through the bridge table
+;;; (tests/ml/w31_pure_drivers/bridge_table.aln), buffers come from w18_pure_drivers.driver_kit, and bd13_mocks.als records what the
+;;; runtime asks of CUDA, cuBLAS and NCCL.
+
+(module bd13_kit
+  (import str :as s)
+  (import bridge_access :as b)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export c c-small fld fld! words? tagged calls reset! fault! setting! arg arg32 params? upload-word launched-fn fill-fields!
+          put-all! session! bind! frees-of open-mocks! rt rt! slot slot! host-slot!
+          handle width graph Reply Reply-value Reply-pay Reply-code Reply-msg ok? refused? dispatch! lora! nccl! dcn! multi! dcn-ws! handles)
+
+  (extern-c m-count "bd13_count" ((i i64)) -> u64)
+  (extern-c m-fault "bd13_fault" ((i i64) (v u64)) -> i64)
+  (extern-c m-word "bd13_word" ((tab i64) (i i64) (j i64)) -> u64)
+  (extern-c m-snap "bd13_snap" ((i i64)) -> u64)
+  (extern-c m-reset "bd13_reset" () -> i64)
+  (extern-c m-top "bd13_top" () -> u64)
+  (extern-c m-query "bd13_event_query" ((e c-ptr)) -> i32)
+
+  ;; Address or handle low with the top byte of this pass, 0 or 0xb4.
+  (def tagged ((low int)) -> int !ffi (+ (m-top) low))
+
+  ;; Position of nm in xs.
+  (def- index-of ((nm str) (xs (list str)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "bd13_kit: no counter or fault " nm))) ((equal (car xs) nm) i)
+          (t (index-of nm (cdr xs) (fx+ i 1)))))
+
+  ;; ---- C names ----
+
+  (extern-c c-lookup "bridge_k" ((nm c-str)) -> u64)
+  ;; Value of a constant, offset, size or address of the bridge table.
+  (def c ((nm str)) -> int !ffi (let ((v (c-lookup nm)))
+                                  (if (= v 18446744073709551615) (error (cat "bd13_kit: the bridge table lacks " nm)) v)))
+  ;; The same for a size.
+  (def c-small ((nm str)) -> i64 !ffi (let ((v (c nm))) (if (fixnump v) v (error (cat "bd13_kit: no size: " nm)))))
+  ;; Reads and sets field "Type.member" of the object at p, unsigned.
+  (def fld ((p int) (nm str)) -> int !ffi (b/rd (+ p (c nm)) (c (cat nm "#"))))
+  (def fld! ((p int) (nm str) (v int)) -> bool !ffi (b/wr! (+ p (c nm)) (c (cat nm "#")) v))
+
+  ;; Whether p starts with the unsigned 64-bit words vs.
+  (def words? ((p int) (vs (list int))) -> bool !ffi
+    (or (null vs) (and (= (ffi-read-u64 p 0) (car vs)) (words? (+ p 8) (cdr vs)))))
+
+  ;; ---- Mocks ----
+
+  ;; Counters of bd13_mocks.als in order. The first five are also tables of calls.
+  (def- counter ((nm str)) -> i64
+    (index-of nm '("launch" "gemm" "memset" "reduce" "copy" "bad" "upload" "alloc" "free" "record" "stream-destroy"
+                            "stream-wait" "load" "unload") 0))
+  ;; How often the mock nm was called since the last reset.
+  (def calls ((nm str)) -> i64 !ffi (k/low32 (m-count (counter nm))))
+  ;; Word j of call i of table nm, which must have happened.
+  (def arg ((nm str) (i i64) (j i64)) -> int !ffi
+    (k/chk! (cat nm " " (str i) " happened") (and (fx>= i 0) (fx< i (calls nm)) (fx< i 64)))
+    (m-word (counter nm) i j))
+  ;; Its low half: a kernel parameter of 32 bits shares its cell with undefined bytes.
+  (def arg32 ((nm str) (i i64) (j i64)) -> i64 !ffi (k/low32 (arg nm i j)))
+  ;; Number of the kernel that launch i started, without the tag.
+  (def launched-fn ((i i64)) -> int !ffi (- (arg "launch" i 0) (tagged 0)))
+  ;; Whether parameters from j on of launch i are vs. A value below 2^32 is compared in its low half only, unless it lies where the
+  ;; device addresses without a tag are, from 2^20 to 2^29.
+  (def params? ((i i64) (j i64) (vs (list int))) -> bool !ffi
+    (or (null vs)
+        (and (= (if (or (< (car vs) 1048576) (and (>= (car vs) 536870912) (< (car vs) 4294967296))) (arg32 "launch" i (fx+ j 8))
+                  (arg "launch" i (fx+ j 8))) (car vs))
+             (params? i (fx+ j 1) (cdr vs)))))
+  ;; Word i of the last upload; words 64 and 65 are its destination and its stream.
+  (def upload-word ((i i64)) -> int !ffi (if (fx< i 64) (m-snap i) (m-count (fx- i 48))))
+
+  ;; Forgets every recorded call and fault, after checking that no mock saw a bad handle.
+  (def reset! () -> bool !ffi (progn (k/chk! "every handle kept its tag and every parameter was there" (fx= (calls "bad") 0))
+                                (m-reset) t))
+  ;; Makes the mock nm return v: the number of a launch, or a status.
+  (def fault! ((nm str) (v int)) -> bool !ffi
+    (progn (m-fault (index-of nm '("launch" "record" "query" "memset" "copy" "stream-query" "load" "math" "add-100" "bad-peer")
+                              0) v) t))
+  ;; Sets number i of the mocks' lasting settings.
+  (def setting! ((i i64) (v int)) -> bool !ffi (progn (m-fault i v) t))
+
+  ;; cublasGemmEx with all 19 arguments.
+  (extern-c m-gemm "bd13_gemm" ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (al c-ptr) (a c-ptr) (ad i32) (lda i32)
+                                (b c-ptr) (bd i32)
+                                (ldb i32) (be c-ptr) (c c-ptr) (cd i32) (ldc i32) (cmp i32) (algo i32)) -> i32)
+
+  ;; Tells the mocks about this host and the top byte of every address and handle, which top holds in place. Then checks that the
+  ;; GEMM mock sees every argument here.
+  (def open-mocks! ((top int)) -> bool !ffi
+    (let ((a64 (= (c "HOST_AARCH64") 1)))
+      (setting! 22 top)
+      (setting! 17 (if a64 416 120))
+      (setting! 18 (if a64 80 96))
+      (setting! 19 (c "CUBLAS_PEDANTIC_MATH"))
+      (m-reset)
+      (if (= (c "HOST_DARWIN") 1) t
+        (k/scope
+          (let ((al (k/u32s '(7))) (be (k/u32s '(13))))
+            (m-gemm (tagged 1) 2 3 4 5 6 al (tagged 8) 9 10 (tagged 11) 12 -13 be (tagged 14) 15 16 17 18)
+            (k/chk! "the GEMM mock sees every argument"
+              (equal (k/listing (lambda ((j i64)) -> int (arg "gemm" 0 j)) 16)
+                     (list 2 3 4 5 6 7 (tagged 8) 9 10 (tagged 11) 12 4294967283 13 (tagged 14) 15 16))))))
+      (reset!)))
+
+  ;; ---- Private C state ----
+
+  ;; Sets field "root.name" of the object at p for each (name . value).
+  (def fill-fields! ((p int) (root str) (vs (list (pair str int)))) -> bool !ffi
+    (if (null vs) t (progn (fld! p (cat root "." (car (car vs))) (cdr (car vs))) (fill-fields! p root (cdr vs)))))
+  ;; Pairs up the names and values of put-all!.
+  (def- m-pairs (kvs) (if (null kvs) nil (cons (list (quote cons) (car kvs) (car (cdr kvs))) (m-pairs (cdr (cdr kvs))))))
+  ;; (put-all! p "Type" "field" value ...): sets fields of the object at p.
+  (defmacro put-all! (p root &rest kvs) `(fill-fields! ,p ,root (list ,@(m-pairs kvs))))
+
+  ;; Reads and sets field nm of the RtState at st.
+  (def rt ((st int) (nm str)) -> int !ffi (fld st (cat "RtState." nm)))
+  (def rt! ((st int) (nm str) (v int)) -> bool !ffi (fld! st (cat "RtState." nm) v))
+
+  ;; The mock behind each function pointer.
+  (def- mock ((nm str)) -> str !ffi
+    (cond
+      ((equal nm "cu.cuLaunchKernel") "launch") ((equal nm "cu.cuMemsetD32Async") "memset32") ((equal nm "cu.cuMemAlloc_v2")
+                                                                                               "alloc")
+      ((equal nm "cu.cuMemFree_v2") "free") ((equal nm "cu.cuMemcpyHtoDAsync_v2")
+                                             "copy_h2d") ((equal nm "cu.cuMemcpyDtoDAsync_v2") "copy_d2d")
+      ((equal nm "cu.cuEventCreate") "event_create") ((equal nm "cu.cuEventRecord") "event_record")
+      ((equal nm "cu.cuEventSynchronize") "event_sync") ((equal nm "cu.cuEventDestroy_v2") "event_destroy")
+      ((equal nm "cu.cuStreamCreate") "stream_create") ((equal nm "cu.cuStreamDestroy_v2") "stream_destroy")
+      ((equal nm "cu.cuStreamSynchronize") "stream_sync") ((equal nm "cu.cuThreadExchangeStreamCaptureMode") "capture_mode")
+      ((equal nm "cu.cuModuleLoadDataEx") "module_load") ((equal nm "cu.cuModuleGetFunction") "module_function")
+      ((equal nm "cu.cuModuleUnload") "module_unload") ((equal nm "cublas.cublasGemmEx")
+                                                        (if (= (c "HOST_DARWIN") 1) "gemm_packed" "gemm"))
+      ((equal nm "cublas.cublasSetMathMode") "math_mode") ((equal nm "cublas.cublasSetWorkspace_v2") "workspace")
+      (t (error (cat "bd13_kit: no mock for " nm)))))
+  ;; Points the function pointers names of the session at their mocks.
+  (def bind! ((st int) (names str)) -> bool !ffi
+    (k/each (nm (s/split-ws names)) (rt! st (str nm) (c (cat "fn:bd13_" (mock (str nm)))))))
+
+  ;; A zeroed session with CUDA loaded, on stream, whose driver table has the mocks of names.
+  (def session! ((stream int) (names str)) -> int !ffi
+    (let ((st (k/zbuf (c-small "sizeof(RtState)"))))
+      (put-all! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" stream)
+      (bind! st names)
+      st))
+
+  ;; Captured graph i of the session.
+  (def graph ((st int) (i i64)) -> int !ffi (+ st (c "RtState.cgraphs") (* i (c "sizeof(RtCudaGraph)"))))
+
+  ;; Tensor slot i of the session.
+  (def slot ((st int) (i i64)) -> int !ffi (+ st (c "RtState.slots") (* i (c "sizeof(RtSlot)"))))
+  ;; Bytes of one element of DT_<ty>.
+  (def width ((ty str)) -> i64 (if (or (equal ty "F16") (equal ty "BF16")) 2 4))
+  ;; Handle of generation gen of slot i.
+  (def handle ((i i64) (gen i64)) -> int !ffi (call-c-fn (c-fn (i32 u64) -> u64) (c "fn:rt_make_handle") i gen))
+  ;; Fills slot i with a live tensor of n elements, on the device at dev or on the host at host. Returns its handle.
+  (def- fill-slot! ((st int) (i i64) (gen i64) (ty str) (n int) (cuda i64) (dev int) (host int)) -> int !ffi
+    (let ((p (slot st i)) (bytes (* n (width ty))))
+      (k/fill-byte! p 0 (c-small "sizeof(RtSlot)"))
+      (put-all! p "RtSlot" "in_use" 1 "gen" gen "dtype" (c (cat "DT_" ty)) "numel" n "nbytes" bytes "alloc_bytes" bytes
+                "is_cuda" cuda
+                "dev_ptr" dev "host_ptr" host)
+      (handle i gen)))
+  ;; A device tensor of DT_<ty> at address low with the top byte of this pass.
+  (def slot! ((st int) (i i64) (gen i64) (ty str) (n int) (low int)) -> int !ffi (fill-slot! st i gen ty n 1 (tagged low) 0))
+  ;; A host tensor of n floats.
+  (def host-slot! ((st int) (i i64) (gen i64) (n i64) (p int)) -> int !ffi (fill-slot! st i gen "F32" n 0 0 p))
+
+  ;; ---- Calls ----
+
+  ;; What a call returned, and its payload, error code and message, each "" when the call left the buffer alone.
+  (struct Reply (value int) (pay str) (code str) (msg str))
+
+  ;; The C string in the block p of n bytes that held only 0x5a before the call. A string without its terminator is a failure.
+  (def- text ((p int) (n i64)) -> str !ffi
+    (if (k/filled? p 90 0 n) ""
+      (let ((s (ffi-read-cstr p n))) (k/chk! "a reply ends inside its buffer" (not (null s))) (or s ""))))
+  ;; Calls f with new payload, code and message buffers of 64, 64 and 256 bytes.
+  (def- reply ((f (fn (int int int) int !ffi))) -> Reply !ffi
+    (k/scope
+      (let* ((pay (k/dirty 64 90)) (ec (k/dirty 64 90)) (eb (k/dirty 256 90)) (v (f pay ec eb)))
+        (make-Reply v (text pay 64) (text ec 64) (text eb 256)))))
+
+  ;; True for a reply of 1, which means handled.
+  (def ok? ((r Reply)) -> bool (= (Reply-value r) 1))
+  ;; True for a refusal with value v, the exact error code and a message that contains part.
+  (def refused? ((r Reply) (v int) (code str) (part str)) -> bool
+    (and (= (Reply-value r) v) (equal (Reply-code r) code) (s/contains (Reply-msg r) part)))
+
+  ;; A C array of the strings ts.
+  (def- argv ((ts (list str))) -> int !ffi (k/i64s (k/listing (lambda ((i i64)) -> int (k/cstr (nth i ts))) (len ts))))
+
+  ;; Sends the request line "VERB arguments" to try-dispatch function nm; a verb other than the request's own is for the refusals.
+  (def dispatch! ((nm str) (st int) (verb str) (line str)) -> Reply !ffi
+    (let* ((ts (cons "0" (cons "1" (s/split-ws line)))) (n (len ts)) (f (c (cat "fn:rt_" nm "_try_dispatch"))))
+      (reply
+        (lambda ((pay int) (ec int) (eb int)) -> int
+          (if (equal nm "cuda_lora")
+            (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr c-ptr u64) -> i32) f st verb (argv ts) n ec eb 256)
+            (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) f st verb (argv ts) n pay 64 ec eb
+                       256))))))
+  ;; The three dispatchers with the verb of the line.
+  (def lora! ((st int) (line str)) -> Reply !ffi (dispatch! "cuda_lora" st (car (s/split-ws line)) line))
+  (def nccl! ((st int) (line str)) -> Reply !ffi (dispatch! "nccl_opt" st (car (s/split-ws line)) line))
+  (def dcn! ((st int) (line str)) -> Reply !ffi (dispatch! "cuda_dcn_prod" st (car (s/split-ws line)) line))
+
+  ;; rt_nccl_allreduce_multi in group 0 as collective seq. Without out handles it works in place.
+  (def multi! ((st int) (seq i64) (op str) (in (list int)) (out (list int))) -> Reply !ffi
+    (reply
+      (lambda ((pay int) (ec int) (eb int)) -> int
+        (call-c-fn (c-fn (c-ptr i32 i64 c-str i32 c-ptr c-ptr c-ptr c-ptr u64) -> u8) (c "fn:rt_nccl_allreduce_multi") st 0 seq
+                   op (len in)
+                   (k/i64s in) (if (null out) 0 (k/i64s out)) ec eb 256))))
+
+  ;; rt_dcn_ws: the workspace for floats partial sums on the session's stream, or a null pointer.
+  (def dcn-ws! ((st int) (cx int) (floats i64)) -> Reply !ffi
+    (reply
+      (lambda ((pay int) (ec int) (eb int)) -> int
+        (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr c-ptr u64) -> c-ptr) (c "fn:rt_dcn_ws") st cx floats ec eb 256))))
+
+  ;; Handles as decimal strings with sep between them.
+  (def handles ((hs (list int)) (sep str)) -> str (if (null (cdr hs)) (str (car hs))
+                                                      (cat (str (car hs)) sep (handles (cdr hs) sep))))
+  ;; Frees blocks that the runtime allocated and left in a session.
+  (def frees-of ((ps (list int))) -> bool !ffi (k/each (p ps) (k/take-back! p))))

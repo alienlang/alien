@@ -1,0 +1,417 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd13_nccl.aln
+;;; DIST_ALLREDUCE_MULTI of rt_nccl_opt.h: the pack kernel, device copies and host copies, validation, graph capture, the preflight
+;;; between two ranks, and the life of the pack state.
+
+(module bd13_nccl
+  (import bridge_access :as b)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import bd13_kit :as d)
+  (import bd13_kit :only (put-all!))
+  (export check-multi! check-faults!)
+
+  (extern-c prepare-multi "dllm_as_nccl_prepare_multi"
+            ((tbl c-ptr) (tn i64) (in c-ptr) (in-n i64) (out c-ptr) (out-n i64) (op c-ptr) (op-n i64) (n i64) (epoch i64)
+             (meta c-ptr) (mn i64)
+             (work c-ptr) (wn i64)) -> i64)
+  (extern-c exec-plan "dllm_as_nccl_exec_plan" ((pl c-ptr) (n i64) (cap i64) (cuda i64) (ready i64) (out c-ptr) (on i64)) ->
+            i64)
+  (extern-c build-header "dllm_as_fx_build_hdr" ((d c-ptr) (dn i64) (pf c-ptr) (pn i64) (cfg c-ptr) (cn i64)) -> i64)
+  (extern-c verify-exchange "dllm_as_fx_verify_exchange"
+            ((all c-ptr) (an i64) (own c-ptr) (on i64) (ctx c-ptr) (cn i64) (numels c-ptr) (nn i64) (out c-ptr)
+             (rn i64)) -> i64)
+  (extern-c c-unsetenv "unsetenv" ((nm c-str)) -> i32)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+
+  ;; ---- Session ----
+
+  ;; Fields of the process's pack state, of process group 0 and of the recorded collectives of graph 1.
+  (def- pack ((nm str)) -> int !ffi (d/fld (d/c "&g_nccl_pack") (cat "g_nccl_pack." nm)))
+  (def- pack! ((nm str) (v int)) -> bool !ffi (d/fld! (d/c "&g_nccl_pack") (cat "g_nccl_pack." nm) v))
+  (def- group! ((nm str) (v int)) -> bool !ffi (d/fld! (d/c "&g_dist_groups") (cat "RtDistGroup." nm) v))
+  (def- record-at () -> int !ffi (+ (d/c "&g_dgraph") (d/c "sizeof(RtDistGraph)")))
+  (def- record ((nm str)) -> int !ffi (d/fld (record-at) (cat "RtDistGraph." nm)))
+  ;; Zeroes the object at p of C type type.
+  (def- clear! ((p int) (type str)) -> int !ffi (k/fill-byte! p 0 (d/c-small (cat "sizeof(" type ")"))))
+
+  ;; Communicator, driver context, and device address of the pack kernel's descriptor table.
+  (def- comm () -> int !ffi (d/tagged 2457))
+  (def- context () -> int !ffi (d/tagged 193))
+  (def- table () -> int !ffi (d/tagged 83886080))
+
+  ;; A session at epoch 42 with one process group and a pack kernel that is ready to use.
+  (def- open! () -> int !ffi
+    (let ((st (d/session! (d/tagged 81)
+                          (cat "cu.cuLaunchKernel cu.cuMemAlloc_v2 cu.cuMemFree_v2 cu.cuEventCreate cu.cuEventRecord cu.cuEventDestroy_v2 "
+                                             "cu.cuMemcpyHtoDAsync_v2 cu.cuMemcpyDtoDAsync_v2 cu.cuModuleUnload cu.cuStreamSynchronize "
+                                             "cu.cuStreamCreate cu.cuStreamDestroy_v2 cu.cuThreadExchangeStreamCaptureMode"))))
+      (put-all! st "RtState" "cu.ctx" (context) "last_new_slot" 64 "comp_epoch" 42)
+      (put-all! (d/c "&g_nccl_p2p") "g_nccl_p2p" "tried" 1 "cuStreamQuery" (d/c "fn:bd13_stream_query"))
+      (put-all! (d/c "&g_nccl") "g_nccl" "ncclAllReduce" (d/c "fn:bd13_all_reduce"))
+      (put-all! (d/c "&g_dg") "g_dg" "tried" 1 "cuEventRecordWithFlags" (d/c "fn:bd13_event_mark"))
+      (put-all! (clear! (d/c "&g_dist_groups") "RtDistGroup") "RtDistGroup" "active" 1 "is_nccl" 1 "world_size" 1 "timeout_ms"
+                1000 "graph_req" 1
+                "nccl_comm" (comm))
+      (put-all! (clear! (d/c "&g_nccl_pack") "g_nccl_pack") "g_nccl_pack" "tried" 1 "usable" 1 "owner" st "owner_ctx" (context)
+                "mod" (d/tagged 177)
+                "fn" (d/tagged 241) "host_desc" (k/given 8192) "dev_desc" (table) "ev" (d/tagged 225) "cuEventQuery" (d/c "fn:bd13_event_query"))
+      st))
+
+  ;; Frees what the runtime allocated for a capture and forgets the capture.
+  (def- end-capture! ((st int)) -> bool !ffi
+    (let ((g (d/graph st 1)))
+      (d/frees-of (list (d/fld g "RtCudaGraph.pinned_pool") (d/rt st "cu.restore_quarantine_slot") (record "marks")
+                        (record "coll_pg") (record "tail")))
+      (put-all! g "RtCudaGraph" "in_use" 0 "pinned_pool" 0 "n_pinned_pool" 0 "cap_pinned_pool" 0)
+      (put-all! st "RtState" "cu.is_capturing" 0 "cu.restore_quarantine_slot" 0)
+      (clear! (record-at) "RtDistGraph")
+      t))
+  ;; Frees the rest of the session and of the pack state.
+  (def- close! ((st int)) -> bool !ffi
+    (end-capture! st)
+    (d/frees-of (list (pack "host_desc")))
+    (clear! (d/c "&g_nccl_pack") "g_nccl_pack")
+    (call-c-fn (c-fn (c-ptr) -> void) (d/c "fn:rt_host_pool_drain") st)
+    (d/frees-of (list (d/rt st "disp_scratch")))
+    (d/reset!))
+
+  ;; Starts capturing graph 1 with sequence number 10.
+  (def- begin-capture! ((st int)) -> bool !ffi
+    (put-all! st "RtState" "cu.is_capturing" 1 "cu.capturing_gid" 1)
+    (put-all! (d/graph st 1) "RtCudaGraph" "in_use" 1 "cap_seq" 10)
+    (d/fld! (clear! (record-at) "RtDistGraph") "RtDistGraph.pg" -1))
+  ;; rt_nccl_opt_shutdown for session st.
+  (def- shutdown! ((st int)) -> bool !ffi (progn (call-c-fn (c-fn (c-ptr) -> void) (d/c "fn:rt_nccl_opt_shutdown") st) t))
+  ;; Epoch of the last use of slot i.
+  (def- epoch ((st int) (i i64)) -> int !ffi (d/fld (d/slot st i) "RtSlot.last_use_epoch"))
+  ;; Sets field nm of slot i.
+  (def- slot-field! ((st int) (i i64) (nm str) (v int)) -> bool !ffi (d/fld! (d/slot st i) (cat "RtSlot." nm) v))
+  ;; Gives slot i n floats.
+  (def- resize! ((st int) (i i64) (n i64)) -> bool !ffi
+    (progn (slot-field! st i "numel" n) (slot-field! st i "nbytes" (* 4 n))))
+
+  ;; ---- Checks ----
+
+  ;; Whether call i of table nm starts with the words vs, from word j on.
+  (def- call? ((nm str) (i i64) (j i64) (vs (list int))) -> bool !ffi
+    (or (null vs) (and (= (d/arg nm i j) (car vs)) (call? nm i (fx+ j 1) (cdr vs)))))
+  ;; Whether the last upload starts with the words vs from word i on.
+  (def- uploaded? ((i i64) (vs (list int))) -> bool !ffi
+    (or (null vs) (and (= (d/upload-word i) (car vs)) (uploaded? (fx+ i 1) (cdr vs)))))
+
+  ;; The pack kernel path of a mean over two tensors with separate outputs: descriptor tables, launches, reduction and epochs. Then a
+  ;; failed event record, after which the runtime copies each tensor by itself.
+  (def- check-device-paths! ((st int) (in (list int)) (out (list int))) -> bool !ffi
+    (let* ((line (cat "DIST_ALLREDUCE_MULTI 0 7 mean 2 " (d/handles in ",") " " (d/handles out ","))) (r (d/nccl! st line))
+           (base (d/arg "reduce" 0 0))
+           (s (d/tagged 81)))
+      (k/chk! "mean over two tensors" (and (d/ok? r) (equal (d/Reply-pay r) "2")))
+      (k/chk! "one upload, two launches and one reduction"
+              (equal (list (d/calls "upload") (d/calls "launch") (d/calls "reduce")) (list 1 2 1)))
+      (k/chk! "reduction in place of 12 floats"
+        (call? "reduce" 0 0 (list base base 12 (d/c "ncclFloat32") (d/c "ncclAvg") s (comm))))
+      (k/chk! "pack launch" (and (= (d/launched-fn 0) 241) (= (d/arg "launch" 0 2) 2) (= (d/arg "launch" 0 3) 256)
+                                 (= (d/arg "launch" 0 8) (table))))
+      (k/chk! "unpack launch" (and (= (d/launched-fn 1) 241) (= (d/arg "launch" 1 2) 2)
+                                   (= (d/arg "launch" 1 8) (+ (table) 64))))
+      (k/chk! "pack descriptors" (uploaded? 0 (list base (d/tagged 1114112) 16 0 (+ base 16) (d/tagged 1179648) 20 12)))
+      (k/chk! "unpack descriptors" (uploaded? 8 (list (d/tagged 1245184) base 16 0 (d/tagged 1310720) (+ base 16) 20 0)))
+      (k/times (i 1 5) (k/chk! "epoch of each tensor" (= (epoch st i) 42)))
+      (d/reset!)
+      (d/fault! "record" 1)
+      (k/chk! "a failed event record makes the pack state unsafe" (and (d/ok? (d/nccl! st line)) (= (pack "unsafe") 1)))
+      (d/reset!)
+      (k/chk! "an unsafe pack state still reduces" (d/ok? (d/nccl! st line)))
+      (let ((flat (d/arg "reduce" 0 0)))
+        (k/chk! "four copies and no launch" (and (= (d/calls "launch") 0) (= (d/calls "copy") 4)))
+        (k/chk! "copy in 0" (call? "copy" 0 0 (list flat (d/tagged 1114112) 16 s)))
+        (k/chk! "copy in 1" (call? "copy" 1 0 (list (+ flat 16) (d/tagged 1179648) 20 s)))
+        (k/chk! "copy out 0" (call? "copy" 2 0 (list (d/tagged 1245184) flat 16 s)))
+        (k/chk! "copy out 1" (call? "copy" 3 0 (list (d/tagged 1310720) (+ flat 16) 20 s))))))
+
+  ;; Refusals name the first bad tensor and leave every epoch alone.
+  (def- check-validation! ((st int) (in (list int)) (out (list int))) -> bool !ffi
+    (let ((refuse (lambda ((what str) (r d/Reply) (code str) (part str)) -> bool
+                    (k/chk! what (and (d/refused? r 0 code part) (= (epoch st 1) 0))))))
+      (slot-field! st 1 "last_use_epoch" 0)
+      (slot-field! st 2 "last_use_epoch" 0)
+      (refuse "stale input" (d/multi! st 8 "sum" (list (d/handle 1 99) (nth 1 in)) out) "ERR_STALE_HANDLE" "index 0")
+      (refuse "stale output" (d/multi! st 8 "sum" in (list (car out) (d/handle 4 77))) "ERR_STALE_HANDLE" "index 1")
+      (slot-field! st 4 "numel" 4)
+      (refuse "different sizes" (d/multi! st 8 "sum" in out) "ERR_INVALID_ARG" "index 1")
+      (slot-field! st 4 "numel" 5)
+      (slot-field! st 3 "dtype" (d/c "DT_F16"))
+      (refuse "different types" (d/multi! st 8 "sum" in out) "ERR_INVALID_ARG" "index 0")
+      (slot-field! st 3 "dtype" (d/c "DT_F32"))
+      ;; With outputs A, B, B, A the pair that comes first is 0 and 3.
+      (resize! st 2 4)
+      (resize! st 4 4)
+      (refuse "two outputs in one tensor" (d/multi! st 8 "sum" (append in out) (append in (reverse in))) "ERR_INVALID_ARG"
+              "0 and 3")
+      (resize! st 2 5)
+      (resize! st 4 5)))
+
+  ;; The plan that dllm_as_nccl_prepare_multi makes for handles in and out of the session, or its negative status in value.
+  (struct Plan (status int) (at int))
+  (def- plan-of ((st int) (op str) (in (list int)) (out (list int)) (ep i64)) -> Plan !ffi
+    (let* ((n (len in)) (work (k/buf (+ 4208 (* 16 n)))))
+      (make-Plan (prepare-multi (d/slot st 0) (d/c "RtState.slots#") (k/i64s in) (* 8 n) (if (null out) 0 (k/i64s out))
+                                (* 8 (len out)) (k/bytes-of op)
+                                (len op) n ep (k/buf (* 56 n)) (* 56 n) work (+ 4208 (* 16 n)))
+                 work)))
+  ;; Field nm of the plan.
+  (def- planned ((p Plan) (nm str)) -> int !ffi (d/fld (Plan-at p) (cat "DllmNcclMultiPlan." nm)))
+
+  ;; Two ranks that split 12 floats differently, 4 + 8 and 8 + 4, agree in every size but not in the hashes, and the preflight
+  ;; exchange refuses the pair.
+  (def- check-partitions! ((st int)) -> bool !ffi
+    (let* ((p0 (d/slot! st 10 1 "F32" 4 1703936)) (p1 (d/slot! st 11 1 "F32" 8 1769472))
+           (a (plan-of st "sum" (list p0 p1) nil 1))
+           (z (plan-of st "sum" (list p1 p0) nil 1)) (hdrs (k/zbuf 256)) (cfg (k/i64s (list 0 256 1 0 0 32768 0 0 0 0 0 0 0 0)))
+           (ctx (k/i64s (list 2 32768 1 1 256 0 0)))
+           (header! (lambda ((rank i64) (p Plan)) -> bool
+                      (let ((pf (k/zbuf 32)))
+                        (k/w! cfg 0 rank)
+                        (put-all! pf "DistPreflight" "op_code" 8 "seq_num" 1 "meta1" (planned p "flat_numel") "meta2"
+                                  (planned p "dtype") "meta3"
+                                  (planned p "meta3"))
+                        (k/chk! "preflight header" (= (build-header (+ hdrs (* 128 rank)) 128 pf 32 cfg 112) 0)))))
+           (verdict (lambda () -> int (verify-exchange hdrs 256 hdrs 128 ctx 56 0 0 (k/dirty 96 90) 96))))
+      (k/chk! "both plans" (and (= (Plan-status a) 0) (= (Plan-status z) 0)))
+      (k/chk! "equal sizes" (and (= (planned a "flat_numel") (planned z "flat_numel"))
+                                 (= (planned a "pad_bytes") (planned z "pad_bytes"))))
+      (k/each (nm '("sizes_hash29" "meta3" "aux_hash64"))
+        (k/chk! (cat "different " nm) (not (= (planned a nm) (planned z nm)))))
+      (header! 0 a)
+      (header! 1 z)
+      (k/chk! "ranks with different splits" (= (verdict) 5))
+      (header! 1 a)
+      (k/chk! "ranks with one split" (= (verdict) 0))))
+
+  ;; A captured collective gets a block of its own, which belongs to the graph, even while the shared pack state is unsafe.
+  (def- check-capture! ((st int) (in (list int)) (out (list int))) -> bool !ffi
+    (d/reset!)
+    (pack! "unsafe" 1)
+    (begin-capture! st)
+    (k/chk! "captured reduction" (d/ok? (d/multi! st 11 "sum" in out)))
+    (let* ((g (d/graph st 1)) (block (d/fld g "RtCudaGraph.pinned_pool")) (pinned (d/fld g "RtCudaGraph.n_pinned_pool"))
+           (base (if (= pinned 1) (d/fld block "CudaPoolEntry.dev_ptr") 0)))
+      (k/chk! "one block for the graph"
+        (and (= pinned 1) (not (= base 0))
+             (= (d/fld block "CudaPoolEntry.alloc_bytes") (call-c-fn (c-fn (u64) -> u64) (d/c "fn:rt_cuda_align_alloc") 304))))
+      (k/chk! "its table goes up on the private stream"
+        (and (= (d/calls "upload") 1) (= (d/upload-word 64) base) (= (d/upload-word 65) (pack "up_stream"))))
+      (k/chk! "both launches read it"
+        (and (= (d/calls "launch") 2) (= (d/arg "launch" 0 8) base) (= (d/arg "launch" 1 8) (+ base 64))))
+      (k/chk! "the reduction works on the rest"
+        (and (= (d/calls "reduce") 1) (= (d/arg "reduce" 0 0) (+ base 256)) (= (d/arg "reduce" 0 2) 12)
+             (= (d/arg "reduce" 0 4) (d/c "ncclSum"))))
+      (k/chk! "the graph records one marked collective"
+        (and (= (record "n") 1) (= (record "pg") 0) (= (record "n_marks") 2) (= (record "has_replay_marks") 1)
+             (not (= (record "hash") 0))))))
+
+  ;; Host tensors, one of them empty: a capture refuses them, and a host session copies them byte for byte and leaves the inputs.
+  (def- check-host! ((st int)) -> bool !ffi
+    (let* ((a (k/f32s '(1.5 2.5 3.5 4.5))) (z (k/f32s '(10.0 20.0 30.0 40.0 50.0))) (oa (k/f32s '(-1.0 -1.0 -1.0 -1.0)))
+           (oz (k/f32s '(-1.0 -1.0 -1.0 -1.0 -1.0))) (none (d/host-slot! st 6 3 0 0)) (in (list (d/host-slot! st 5 3 4 a) none
+                                                                                                (d/host-slot! st 7 3 5 z)))
+           (out (list (d/host-slot! st 8 3 4 oa) none (d/host-slot! st 9 3 5 oz)))
+           (holds? (lambda ((p int) (i i64) (v f64)) -> bool (f64= (ffi-read-f32 p (* 4 i)) v))))
+      (k/chk! "a capture needs CUDA tensors" (d/refused? (d/multi! st 12 "sum" in out) 0 "ERR_INVALID_ARG" "CUDA tensors"))
+      (end-capture! st)
+      (d/rt! st "is_cuda" 0)
+      (d/reset!)
+      (d/fault! "add-100" 1)
+      (k/chk! "host reduction" (d/ok? (d/multi! st 9 "max" in out)))
+      (k/chk! "maximum of 12 floats" (and (= (d/calls "reduce") 1) (= (d/arg "reduce" 0 4) (d/c "ncclMax"))
+                                          (= (d/arg "reduce" 0 2) 12)))
+      (k/chk! "outputs" (and (holds? oa 0 101.5) (holds? oa 3 104.5) (holds? oz 0 110.0) (holds? oz 4 150.0)))
+      (k/chk! "inputs" (and (holds? a 0 1.5) (holds? a 3 4.5) (holds? z 0 10.0) (holds? z 4 50.0)))
+      (d/rt! st "is_cuda" 1)))
+
+  ;; The pack state goes with the session that owns it, and with no other.
+  (def- check-shutdown! ((st int)) -> bool !ffi
+    (pack! "unsafe" 0)
+    (pack! "ev_pending" 0)
+    (d/reset!)
+    (shutdown! (k/zbuf (d/c-small "sizeof(RtState)")))
+    (k/chk! "another session's shutdown changes nothing"
+      (and (= (pack "owner") st) (not (= (pack "mod") 0)) (= (d/calls "unload") 0) (= (d/calls "free") 0)))
+    (shutdown! st)
+    (k/chk! "the owner's shutdown frees everything"
+      (and (= (pack "owner") 0) (= (pack "mod") 0) (= (d/calls "unload") 1) (= (d/calls "free") 1))))
+
+  ;; The collective from dispatch to shutdown.
+  (def check-multi! () -> bool !ffi
+    (k/scope
+      (let* ((st (open!)) (in (list (d/slot! st 1 3 "F32" 4 1114112) (d/slot! st 2 3 "F32" 5 1179648)))
+             (out (list (d/slot! st 3 3 "F32" 4 1245184) (d/slot! st 4 3 "F32" 5 1310720))))
+        (unwind-protect
+          (progn
+            (k/chk! "another verb is not ours" (= (d/Reply-value (d/dispatch! "nccl_opt" st "OTHER" "OTHER")) 0))
+            (k/chk! "too few arguments"
+              (d/refused? (d/nccl! st "DIST_ALLREDUCE_MULTI 0 1 sum 2") -1 "ERR_PARSE" "DIST_ALLREDUCE_MULTI expects"))
+            (d/reset!)
+            (check-device-paths! st in out)
+            (check-validation! st in out)
+            (check-partitions! st)
+            (check-capture! st in out)
+            (check-host! st)
+            (check-shutdown! st))
+          (close! st)))))
+
+  ;; ---- Faults ----
+
+  ;; What dllm_as_nccl_prepare_multi says about one, two or three device tensors of which it can refuse each for its own reason.
+  (def- check-prepare! ((st int) (h1 (list int)) (h3 (list int)) (o1 (list int))) -> bool !ffi
+    (let ((status (lambda ((in (list int)) (out (list int)) (ep i64)) -> int (Plan-status (plan-of st "sum" in out ep))))
+          (p (plan-of st "max" h3 nil 0))
+          (none (k/dirty 64 90)) (area (k/dirty 4800 165)) (empty (k/zbuf 112)))
+      (k/chk! "three tensors, one empty" (= (Plan-status p) 0))
+      (k/chk! "their plan"
+        (and (= (planned p "nd") 2) (= (planned p "max_bytes") 36) (= (mod (planned p "meta3") 4) 2)
+             (= (planned p "pad_bytes") 64) (= (epoch st 1) 1)))
+      (ffi-memcpy empty (Plan-at p) 112)
+      (put-all! empty "DllmNcclMultiPlan" "flat_numel" 0 "pad_bytes" 0 "nd" 0)
+      (k/chk! "nothing to reduce needs no block"
+        (and (= (exec-plan empty 112 0 1 1 none 64) 0) (= (d/fld none "DllmNcclExecPlan.need_allreduce") 0)
+             (= (d/fld none "DllmNcclExecPlan.need_block") 0)))
+      (slot-field! st 1 "numel" (k/imax))
+      (slot-field! st 3 "numel" 1)
+      (k/chk! "the sum of the sizes overflows" (= (status (list (car h3) (nth 2 h3)) nil 1) -5))
+      (slot-field! st 1 "numel" 4)
+      (slot-field! st 3 "numel" 9)
+      (k/chk! "outputs that overlap"
+        (= (prepare-multi (d/slot st 0) (d/c "RtState.slots#") (k/i64s h1) 8 0 0 (k/bytes-of "sum") 3 1 1 (+ area 4080) 56 area
+                          4224) -10))
+      (k/chk! "and stay as they were" (k/filled? area 165 0 4800))
+      (slot-field! st 1 "is_optim_state" 1)
+      (k/chk! "optimizer state" (= (status h1 nil 1) -3))
+      (slot-field! st 1 "is_optim_state" 0)
+      (slot-field! st 1 "in_use" 0)
+      (k/chk! "a free slot" (= (status h1 nil 1) -3))
+      (slot-field! st 1 "in_use" 1)
+      (slot-field! st 4 "is_cuda" 0)
+      (k/chk! "device and host" (= (status h1 o1 1) -4))
+      (slot-field! st 1 "is_cuda" 0)
+      (slot-field! st 1 "last_use_epoch" 0)
+      (slot-field! st 4 "last_use_epoch" 0)
+      (k/chk! "host tensors have no epoch" (and (= (status h1 o1 9) 0) (= (epoch st 1) 0)))
+      (slot-field! st 1 "is_cuda" 1)
+      (slot-field! st 4 "is_cuda" 1)
+      (slot-field! st 1 "nbytes" 69793218560)
+      (k/chk! "65 GiB" (= (status h1 o1 1) -9))
+      (slot-field! st 1 "nbytes" 16)))
+
+  ;; The guard event of the pack kernel: pending, done and broken, and the failures of a launch and of a copy.
+  (def- check-guard! ((st int) (h1 (list int)) (h3 (list int)) (o1 (list int))) -> bool !ffi
+    (let ((sum! (lambda () -> d/Reply (progn (d/reset!) (d/multi! st 1 "sum" h1 o1))))
+          (ready? (lambda () -> bool (not (= (call-c-fn (c-fn (c-ptr) -> u8) (d/c "fn:rt_nccl_pack_ensure") st) 0))))
+          (revive! (lambda () -> bool (progn (group! "nccl_comm" (comm)) (group! "aborted" 0)))))
+      (k/chk! "unknown operation" (d/refused? (d/multi! st 1 "min" h1 nil) 0 "ERR_INVALID_ARG" "unsupported allreduce op: min"))
+      (slot-field! st 1 "is_optim_state" 1)
+      (k/chk! "optimizer state is stale" (d/refused? (d/multi! st 1 "sum" h1 nil) 0 "ERR_STALE_HANDLE" "index 0"))
+      (slot-field! st 1 "is_optim_state" 0)
+      (k/chk! "a launch leaves its event pending" (and (d/ok? (sum!)) (= (pack "ev_pending") 1)))
+      (d/reset!)
+      (d/fault! "query" 600)
+      (k/chk! "a pending event means copies"
+        (and (d/ok? (d/multi! st 1 "sum" h1 o1)) (= (d/calls "launch") 0) (= (pack "unsafe") 0) (= (pack "ev_pending") 1)))
+      (d/reset!)
+      (k/chk! "a finished event frees the table" (and (ready?) (= (pack "ev_pending") 0)))
+      (pack! "ev_pending" 1)
+      (d/fault! "query" 999)
+      (k/chk! "a broken event makes it unsafe" (and (not (ready?)) (= (pack "unsafe") 1)))
+      (pack! "unsafe" 0)
+      (pack! "ev_pending" 0)
+      (d/reset!)
+      (d/fault! "launch" 0)
+      (group! "aborted" 0)
+      (k/chk! "a failed launch aborts the group"
+        (and (d/refused? (d/multi! st 1 "sum" h1 o1) 0 "ERR_DIST_NCCL" "launch failed")
+             (= (d/fld (d/c "&g_dist_groups") "RtDistGroup.nccl_comm") 0)))
+      (revive!)
+      (pack! "usable" 0)
+      (d/reset!)
+      (d/fault! "copy" 1)
+      (k/chk! "a failed copy reduces nothing" (and (= (d/Reply-value (d/multi! st 1 "sum" h1 o1)) 0) (= (d/calls "reduce") 0)))
+      (revive!)
+      (d/reset!)
+      (slot-field! st 2 "dev_ptr" 0)
+      (k/chk! "an empty tensor is not copied" (and (d/ok? (d/multi! st 1 "sum" h3 nil)) (= (d/calls "copy") 4)))))
+
+  ;; A capture whose upload cannot be proven finished pins nothing. The hash of a good one is that of one record made here.
+  (def- check-record! ((st int) (h1 (list int)) (o1 (list int))) -> bool !ffi
+    (pack! "usable" 1)
+    (begin-capture! st)
+    (d/reset!)
+    (d/fault! "stream-query" 999)
+    (k/chk! "an unproven upload"
+      (and (= (d/Reply-value (d/multi! st 1 "sum" h1 o1)) 0) (= (d/fld (d/graph st 1) "RtCudaGraph.n_pinned_pool") 0)))
+    (d/reset!)
+    (k/chk! "a captured reduction" (d/ok? (d/multi! st 1 "sum" h1 o1)))
+    (let ((p (plan-of st "sum" h1 o1 1)) (rec (k/zbuf (d/c-small "sizeof(RtDgRec)")))
+          (mine (k/zbuf (d/c-small "sizeof(RtDistGraph)"))))
+      (k/chk! "its plan" (= (Plan-status p) 0))
+      (put-all! rec "RtDgRec" "pg" 0 "op" 8 "seq" 1 "numel" (planned p "flat_numel") "dtype" (d/c "DT_F32") "meta"
+                (planned p "meta3") "kind"
+                (call-c-fn (c-fn (c-ptr i32 i32) -> i32) (d/c "fn:rt_dg_rec_kind") (record-at) 0 0) "n" 1 "aux" (planned p
+                                                                                                                         "aux_hash64"))
+      (put-all! mine "RtDistGraph" "pg" -1 "coll_pg" (k/buf 8) "n_marks" 2 "cap_marks" 2)
+      (call-c-fn (c-fn (c-ptr i32 c-ptr) -> void) (d/c "fn:rt_dg_capture_commit") mine 0 rec)
+      (k/chk! "its hash" (= (d/fld mine "RtDistGraph.hash") (record "hash"))))
+    (d/rt! st "cu.is_capturing" 0)
+    (d/fld! (d/graph st 1) "RtCudaGraph.in_use" 0)
+    (d/reset!)
+    (shutdown! st)
+    (k/chk! "shutdown destroys the private stream" (= (d/calls "stream-destroy") 1)))
+
+  ;; A pack kernel that does not load is not tried again in this session.
+  (def- check-init! ((st int)) -> bool !ffi
+    (let* ((self (c-dlopen 0 2)) (init! (lambda () -> any (call-c-fn (c-fn (c-ptr) -> void) (d/c "fn:rt_nccl_pack_init") st))))
+      (k/chk! "a handle on this program" (not (= self 0)))
+      (c-unsetenv "ALIEN_ML_MULTI_PACK_KERNEL")
+      (pack! "tried" 0)
+      (d/rt! st "cu.dl_handle" self)
+      (d/bind! st "cu.cuModuleLoadDataEx cu.cuModuleGetFunction")
+      (d/reset!)
+      (d/fault! "load" 1)
+      (init!)
+      (k/chk! "one failed load" (and (= (d/calls "load") 1) (= (pack "tried") 1) (= (pack "usable") 0)))
+      (init!)
+      (k/chk! "and no other" (= (d/calls "load") 1))
+      (d/rt! st "cu.dl_handle" 0)
+      (k/chk! "dlclose" (= (c-dlclose self) 0))))
+
+  ;; Rank 0 of 2: its preflight record carries the plan's meta3, and a peer with another one is refused.
+  (def- check-peer! ((st int)) -> bool !ffi
+    (let* ((h (list (d/host-slot! st 6 2 4 (k/f32s '(1.0 2.0 3.0 4.0))))) (p (plan-of st "max" h nil 1))
+           (own (planned p "meta3")) (seen (k/zbuf 32)))
+      (k/chk! "a plan with a hash" (and (= (Plan-status p) 0) (not (= own 0))))
+      (d/rt! st "is_cuda" 0)
+      (put-all! (d/c "&g_dist_groups") "RtDistGroup" "world_size" 2 "rank" 0 "nccl_comm" (comm) "aborted" 0)
+      (put-all! (d/c "&g_nccl") "g_nccl" "ncclAllGather" (d/c "fn:bd13_all_gather"))
+      (d/setting! 20 (d/c "sizeof(DistPreflight)"))
+      (d/setting! 21 (d/c "DistPreflight.meta3"))
+      (d/reset!)
+      (k/chk! "two ranks that agree" (d/ok? (d/multi! st 5 "max" h nil)))
+      (k/times (i 0 4) (k/w! seen i (d/upload-word i)))
+      (k/chk! "this rank's meta3" (= (d/fld seen "DistPreflight.meta3") own))
+      (d/reset!)
+      (d/fault! "bad-peer" 1)
+      (k/chk! "a peer that disagrees" (d/refused? (d/multi! st 6 "max" h nil) 0 "ERR_DIST_SCHEDULE_MISMATCH" ""))))
+
+  ;; Every fault of the leaves' callers.
+  (def check-faults! () -> bool !ffi
+    (k/scope
+      (let* ((st (open!)) (a (d/slot! st 1 2 "F32" 4 4096))
+             (h3 (list a (d/slot! st 2 2 "F32" 0 8192) (d/slot! st 3 2 "F32" 9 12288)))
+             (o1 (list (d/slot! st 4 2 "F32" 4 16384))))
+        (unwind-protect
+          (progn
+            (check-prepare! st (list a) h3 o1)
+            (check-guard! st (list a) h3 o1)
+            (check-record! st (list a) o1)
+            (check-init! st)
+            (check-peer! st))
+          (close! st))))))

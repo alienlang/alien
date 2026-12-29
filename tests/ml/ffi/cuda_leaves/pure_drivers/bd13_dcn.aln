@@ -1,0 +1,261 @@
+;;; tests/ml/ffi/cuda_leaves/pure_drivers/bd13_dcn.aln
+;;; The fused DCN and DIN verbs of rt_cuda_dcn_prod.h: the launch of each verb, and the life of the workspace that every stream gets:
+;;; growth, capture, reuse, eviction and the graveyard of buffers that a graph may still replay into.
+
+(module bd13_dcn
+  (import w18_pure_drivers.driver_kit :as k)
+  (import bd13_kit :as d)
+  (import bd13_kit :only (put-all!))
+  (export check-verbs! check-parameters!)
+
+  (extern-c next-cap "w4c_dcn_grave_next_cap" ((n i64) (cap i64) (more i64) (size i64)) -> i64)
+  (extern-c ws-select "w4c_dcn_ws_select"
+            ((ents c-ptr) (en i64) (n i64) (cur u64) (floats i64) (cap i64) (out c-ptr) (on i64)) -> i64)
+
+  ;; ---- Session ----
+
+  ;; A session on stream 0x71, which is its default stream. extra are further driver calls.
+  (def- open! ((extra str)) -> int !ffi
+    (let ((st (d/session! (d/tagged 113) (cat "cu.cuLaunchKernel cu.cuMemAlloc_v2 cu.cuMemFree_v2 cu.cuMemsetD32Async " extra)))
+          (streams (k/zbuf (d/c-small "sizeof(RtCudaStreamsState)"))))
+      (d/rt! st "streams_state" streams)
+      (default-stream! st (d/tagged 113))
+      st))
+  (def- default-stream! ((st int) (s int)) -> bool !ffi
+    (d/fld! (d/rt st "streams_state") "RtCudaStreamsState.default_stream" s))
+  ;; Ends the session.
+  (def- close! ((st int)) -> bool !ffi
+    (call-c-fn (c-fn (c-ptr) -> void) (d/c "fn:rt_cuda_dcn_prod_teardown") st)
+    (d/reset!))
+
+  ;; Kernel table, workspace table and graveyard of context cx. A kernel is 0x400 + i.
+  (def- cx-get ((cx int) (nm str)) -> int !ffi (d/fld cx (cat "RtDcnProdCtx." nm)))
+  (def- ws ((cx int) (i i64)) -> int !ffi (+ cx (d/c "RtDcnProdCtx.ws") (* i (d/c "sizeof(RtDcnStreamWs)"))))
+  (def- ws-get ((w int) (nm str)) -> int !ffi (d/fld w (cat "RtDcnStreamWs." nm)))
+  (def- grave ((cx int) (i int) (nm str)) -> int !ffi
+    (d/fld (+ (cx-get cx "grave") (* i (d/c "sizeof(RtDcnGrave)"))) (cat "RtDcnGrave." nm)))
+  ;; Whether workspace w is used by the graphs from sequence number a to z, and the same for buffer i of the graveyard.
+  (def- used? ((w int) (a i64) (z i64)) -> bool !ffi (and (= (ws-get w "uses.first") a) (= (ws-get w "uses.last") z)))
+  (def- buried? ((cx int) (i int) (p int) (seq i64)) -> bool !ffi
+    (and (= (grave cx i "ptr") p) (= (grave cx i "uses.first") seq) (= (grave cx i "uses.last") seq)))
+  ;; Makes graph i live with sequence number seq.
+  (def- graph! ((st int) (i i64) (seq i64)) -> bool !ffi (put-all! (d/graph st i) "RtCudaGraph" "in_use" 1 "cap_seq" seq))
+  ;; Whether kernel i ran in the only launch.
+  (def- ran? ((i i64)) -> bool !ffi (and (= (d/calls "launch") 1) (= (d/launched-fn 0) (+ 1024 i))))
+  ;; Whether the request succeeds. The recorded calls are those of this request alone.
+  (def- sent? ((st int) (line str)) -> bool !ffi (progn (d/reset!) (d/ok? (d/dcn! st line))))
+
+  ;; ---- Verbs ----
+
+  ;; Each verb once, and the arguments that it must refuse. h lists ten tensors of 8 x 16 floats and one of 16 offsets.
+  (def- check-each-verb! ((st int) (cx int) (h (list int))) -> bool !ffi
+    (let ((hs (lambda ((is (list i64))) -> str (d/handles (map-nth is h) " ")))
+          (refused? (lambda ((line str) (code str) (msg str)) -> bool
+                                                                              (d/refused? (d/dcn! st line) -1 code msg))))
+      (d/rt! st "cuda_launches" 0)
+      (k/chk! "cross forward"
+        (and (sent? st (cat "DCNV2_CROSS_FWD " (hs '(0 1 2 3 4)) " 8 16")) (= (d/rt st "cuda_launches") 1) (ran? 0)
+             (d/params? 0 4 (list (d/tagged 4456448)))))
+      (k/chk! "cross backward with a bad optional tensor"
+        (refused? (cat "DCNV2_CROSS_BWD " (hs '(0)) " 0 " (hs '(1 2 3)) " 99999 " (hs '(4 5 6)) " 8 16 0") "ERR_PARSE"
+                  "DCNV2_CROSS_BWD expects"))
+      (k/chk! "cross backward" (and (sent? st (cat "DCNV2_CROSS_BWD " (hs '(0)) " 0 " (hs '(1 2 3)) " 0 " (hs '(4 5 6))
+                                                   " 8 16 0")) (ran? 3)))
+      (k/chk! "its new workspace keeps the whole stream handle"
+        (and (= (cx-get cx "n_ws") 1) (= (ws-get (ws cx 0) "stream") (d/tagged 113))))
+      (k/chk! "sum of three" (and (sent? st (cat "DCN_ADD3 " (hs '(0 1)) " 0 " (hs '(2)) " 128")) (ran? 6)
+                                  (d/params? 0 4 '(128))))
+      (k/chk! "multi-task loss, which counts in the last counter"
+        (and (sent? st (cat "MULTITASK_BCE_FWD_BWD " (hs '(0 1)) " 0 " (hs '(2)) " 0 " (hs '(3)) " 8 4")) (ran? 9)
+             (d/params? 0 6 (list (+ (ws-get (ws cx 0) "cnt") 16380)))))
+      (k/chk! "preprocessing with its bounds swapped"
+        (refused? (cat "DENSE_PREPROC_FWD " (hs '(0)) " 0 0 " (hs '(1)) " 8 16 2.0 1.0 2") "ERR_INVALID_ARG"
+                  "DENSE_PREPROC_FWD: invalid"))
+      (k/chk! "preprocessing" (and (sent? st (cat "DENSE_PREPROC_FWD " (hs '(0)) " 0 0 " (hs '(1)) " 8 16 -1.0 1.0 2"))
+                                   (ran? 11)))
+      (let ((pool (lambda ((scale str)) -> str (cat "SEQ_ATTN_POOL_FWD " (hs '(0)) " 16 0 " (hs '(1 2 10 3)) " 16 0 0 8 16 "
+                                                    scale))))
+        (k/chk! "attention with a scale that is no number" (refused? (pool "nan") "ERR_INVALID_ARG" "finite f32 scale"))
+        (k/chk! "attention forward" (and (sent? st (pool "0.25")) (ran? 15) (d/params? 0 13 '(1048576000)))))
+      (k/chk! "attention backward, with 24 parameters"
+        (and (sent? st (cat "SEQ_ATTN_POOL_BWD " (hs '(0)) " 16 0 " (hs '(1 2 10 3)) " 16 0 " (hs '(4)) " 16 0 " (hs '(5 6))
+                            " 16 0 " (hs '(7 8))
+                            " 8 16 0.25 1"))
+             (ran? 17) (d/params? 0 21 '(1048576000 1))))))
+  ;; Elements is of h.
+  (def- map-nth ((is (list i64)) (h (list int))) -> (list int) (if (null is) nil (cons (nth (car is) h) (map-nth (cdr is) h))))
+
+  ;; ---- Workspaces ----
+
+  ;; A workspace grows in steps of 65,536 floats, never in a capture, and keeps the graphs that use it. The old buffer waits in the
+  ;; graveyard until its last graph is gone, and so does the workspace of a stream that is gone.
+  (def- check-life! ((st int) (cx int)) -> bool !ffi
+    (let* ((w0 (ws cx 0)) (get! (lambda ((floats i64)) -> d/Reply (d/dcn-ws! st cx floats))))
+      (k/chk! "first size" (and (= (d/Reply-value (get! 1000)) w0) (= (ws-get w0 "part_floats") 65536)))
+      (put-all! st "RtState" "cu.is_capturing" 1 "cu.capturing_gid" 3)
+      (graph! st 3 77)
+      (k/chk! "a capture notes its use" (and (= (d/Reply-value (get! 1000)) w0) (used? w0 77 77)))
+      (k/chk! "and cannot grow it" (d/refused? (get! 70000) 0 "ERR_CAPTURE" "warmed up before capture"))
+      (d/rt! st "cu.is_capturing" 0)
+      (d/reset!)
+      (let ((old (ws-get w0 "part")))
+        (k/chk! "growth" (and (= (d/Reply-value (get! 70000)) w0) (= (ws-get w0 "part_floats") 131072)
+                              (= (ws-get w0 "uses.first") 77)))
+        (k/chk! "keeps the old buffer for its graph"
+                (and (= (cx-get cx "n_grave") 1) (buried? cx 0 old 77) (= (d/calls "free") 0))))
+      (default-stream! st 0)
+      (d/rt! st "cu.stream" (d/tagged 114))
+      (k/chk! "a new stream leaves a workspace that a graph uses"
+        (and (= (d/Reply-value (get! 1000)) (ws cx 1)) (= (cx-get cx "n_ws") 2) (= (ws-get w0 "uses.first") 77)))
+      (d/fld! (d/graph st 3) "RtCudaGraph.in_use" 0)
+      (d/rt! st "cu.stream" (d/tagged 115))
+      (k/chk! "and takes it over after the graph"
+        (and (= (d/Reply-value (get! 1000)) w0) (= (ws-get w0 "stream") (d/tagged 115)) (used? w0 0 0)))
+      (k/chk! "when the old buffer is freed" (and (= (cx-get cx "n_grave") 0) (= (d/calls "free") 1)))))
+
+  ;; Whether the eight guard words behind context cx are intact.
+  (def- guarded? ((cx int)) -> bool !ffi
+    (d/words? (+ cx (d/c "sizeof(RtDcnProdCtx)")) (k/listing (lambda ((i i64)) -> int (+ 16045690981097406464 i)) 8)))
+
+  ;; A table of 32 workspaces is full. A 33rd stream is refused while all are live, and otherwise takes the place of a dead one, whose
+  ;; buffers go to the graveyard with their graphs. The words behind the table never change.
+  (def- check-full-table! ((st int)) -> bool !ffi
+    (let* ((size (d/c-small "sizeof(RtDcnProdCtx)")) (cx (k/zbuf (+ size 64))) (w5 (ws cx 5)) (live (d/tagged 36864)))
+      (k/times (i 0 8) (k/w! (+ cx size) i (+ 16045690981097406464 i)))
+      (unwind-protect
+        (progn
+      (graph! st 5 99)
+      (default-stream! st live)
+      (d/fld! cx "RtDcnProdCtx.n_ws" 32)
+      (k/times (i 0 32)
+        (put-all! (ws cx i) "RtDcnStreamWs" "stream" live "cnt" (d/tagged (+ 5242880 (* i 4096))) "part"
+                  (d/tagged (+ 6291456 (* i 65536)))
+                  "part_floats" 65536 "uses.first" 99 "uses.last" 99))
+      (d/rt! st "cu.stream" (d/tagged 39321))
+      (k/chk! "a 33rd live stream" (d/refused? (d/dcn-ws! st cx 1000) 0 "ERR_INVALID_ARG" "too many streams"))
+      (k/chk! "changes nothing" (and (= (cx-get cx "n_ws") 32) (guarded? cx)))
+      (let ((cnt (ws-get w5 "cnt")) (part (ws-get w5 "part")))
+        (d/fld! w5 "RtDcnStreamWs.stream" (d/tagged 32773))
+        (k/chk! "a dead stream makes room" (and (= (d/Reply-value (d/dcn-ws! st cx 1000)) w5) (= (cx-get cx "n_ws") 32)
+                                                (= (cx-get cx "n_grave") 2)))
+        (k/chk! "its buffers wait for their graph" (and (buried? cx 0 cnt 99) (buried? cx 1 part 99))))
+      (k/times (i 0 20)
+        (put-all! w5 "RtDcnStreamWs" "stream" (d/tagged (+ 33024 i)) "uses.first" 99 "uses.last" 99)
+        (d/rt! st "cu.stream" (d/tagged (+ 33280 i)))
+        (k/chk! "again" (= (d/Reply-value (d/dcn-ws! st cx 1000)) w5)))
+      (k/chk! "42 buffers wait" (and (= (cx-get cx "n_ws") 32) (= (cx-get cx "n_grave") 42) (>= (cx-get cx "cap_grave") 42)))
+      (k/times (i 0 42) (k/chk! "each for its graph" (buried? cx i (grave cx i "ptr") 99)))
+      (k/chk! "nothing behind the table" (guarded? cx))
+      (k/chk! "a graveyard too large to count" (< (next-cap (- (k/imax) 1) 16 10 (d/c-small "sizeof(RtDcnGrave)")) 0))
+)
+        (d/frees-of (list (cx-get cx "grave"))))))
+
+  ;; The verbs and the workspaces, in a context made here.
+  (def check-verbs! () -> bool !ffi
+    (k/scope
+      (let ((st (open! "cu.cuStreamSynchronize")) (cx (k/given (d/c-small "sizeof(RtDcnProdCtx)"))))
+        (d/fld! cx "RtDcnProdCtx.sm_count" 108)
+        (k/times (i 0 19) (k/w! (+ cx (d/c "RtDcnProdCtx.fn")) i (d/tagged (+ 1024 i))))
+        (put-all! st "RtState" "cu.dcn_prod" cx "cu.dcn_prod_teardown" (d/c "fn:rt_cuda_dcn_prod_teardown"))
+        (unwind-protect
+          (progn
+            (check-each-verb! st cx
+              (append (k/listing (lambda ((i i64)) -> int (d/slot! st (+ i 1) 1 "F32" 128 (+ 4194304 (* i 65536)))) 10)
+                      (list (d/slot! st 11 1 "I32" 16 4849664))))
+            (check-life! st cx)
+            (check-full-table! st))
+          (close! st)))))
+
+  ;; ---- Every parameter ----
+
+  ;; Kernel names in the order of the runtime's table.
+  (def- kernels () -> (list str)
+    (list "alien_dcn_cross_fwd_f32" "alien_dcn_cross_fwd_bf16" "alien_dcn_cross_bwd_f32_s" "alien_dcn_cross_bwd_f32_v"
+          "alien_dcn_cross_bwd_bf16_s"
+          "alien_dcn_cross_bwd_bf16_v" "alien_dcn_add3_f32" "alien_dcn_add3_bf16" "alien_dcn_add3_bf16_af32" "alien_mt_bce_f32" "alien_mt_bce_bf16"
+          "alien_dense_preproc_f32_f32" "alien_dense_preproc_f32_bf16" "alien_dense_preproc_bf16_f32" "alien_dense_preproc_bf16_bf16"
+          "alien_seq_attn_fwd_f32" "alien_seq_attn_fwd_bf16" "alien_seq_attn_bwd_f32" "alien_seq_attn_bwd_bf16"))
+
+  ;; Device address of tensor i.
+  (def- at ((i i64)) -> int !ffi (d/tagged (+ 4194304 (* i 1048576))))
+
+  ;; Each verb with a different tensor and number in every place.
+  (def- check-launches! ((st int) (cx int) (h (list int))) -> bool !ffi
+    (let ((n (lambda ((i i64)) -> str (str (nth i h)))) (w0 (ws cx 0)))
+      (k/chk! "cross forward" (sent? st (cat "DCNV2_CROSS_FWD " (d/handles (firsts 5 h) " ") " 8 16")))
+      (k/chk! "its parameters" (d/params? 0 0 (list (at 0) (at 1) (at 2) (at 3) (at 4) 8 16 1)))
+      (k/chk! "cross backward" (sent? st (cat "DCNV2_CROSS_BWD " (d/handles (firsts 9 h) " ") " 512 16 1")))
+      (k/chk! "its parameters"
+        (and (not (= (ws-get w0 "part") 0))
+             (d/params? 0 0 (list (at 0) (at 1) (at 2) (at 3) (at 4) (at 5) (at 6) (at 7) (ws-get w0 "part") (ws-get w0 "cnt")
+                                  (at 8)))
+             (d/params? 0 14 '(7))))
+      (k/chk! "multi-task loss" (sent? st (cat "MULTITASK_BCE_FWD_BWD " (d/handles (firsts 6 h) " ") " 1024 4")))
+      (k/chk! "its parameters" (and (= (d/arg "launch" 0 3) 512)
+                                    (d/params? 0 0 (list (at 0) (at 1) (at 2) (at 3) (at 4) (at 5)))))
+      (k/chk! "preprocessing" (sent? st (cat "DENSE_PREPROC_FWD " (d/handles (firsts 4 h) " ") " 8 16 -1.0 2.0 3")))
+      (k/chk! "its parameters" (d/params? 0 0 (list (at 0) (at 1) (at 2) (at 3) 8 16 3212836864 1073741824 15 1)))
+      (k/chk! "attention forward"
+        (sent? st (cat "SEQ_ATTN_POOL_FWD " (n 0) " 20 2 " (n 1) " " (n 2) " " (n 10) " " (n 3) " 24 3 " (n 4) " 8 16 0.25")))
+      (k/chk! "its parameters" (d/params? 0 0 (list (at 0) 20 2 (at 1) (at 2) (at 10) (at 3) 24 3 (at 4) 8 16)))
+      (k/chk! "attention backward"
+        (sent? st (cat "SEQ_ATTN_POOL_BWD " (n 0) " 20 2 " (n 1) " " (n 2) " " (n 10) " " (n 3) " 24 3 " (n 4) " 28 4 " (n 5)
+                       " " (n 6) " 32 5 " (n 7)
+                       " " (n 8) " 8 16 0.25 1")))
+      (k/chk! "its parameters"
+        (d/params? 0 0 (list (at 0) 20 2 (at 1) (at 2) (at 10) (at 3) 24 3 (at 4) 28 4 (at 5) (at 6) 32 5 (at 7) (at 8) 8
+                             16)))))
+  ;; The first n elements of xs.
+  (def- firsts ((n i64) (xs (list int))) -> (list int) (if (= n 0) nil (cons (car xs) (firsts (- n 1) (cdr xs)))))
+
+  ;; Sums over more than 65,535 and more than 2^32 elements keep the whole count.
+  (def- check-long-sums! ((st int)) -> bool !ffi
+    (let* ((hs (k/listing (lambda ((i i64)) -> int (d/slot! st (+ 20 i) 1 "F32" 100000 (* 16777216 (+ i 1)))) 3))
+           (sum? (lambda ((n int)) -> bool
+                   (sent? st (cat "DCN_ADD3 " (str (nth 0 hs)) " " (str (nth 1 hs)) " 0 " (str (nth 2 hs)) " " (str n))))))
+      (k/chk! "100,000 floats" (and (sum? 100000) (ran? 6) (= (d/arg "launch" 0 12) 100000) (= (d/arg "launch" 0 1) 98)))
+      (k/times (i 20 23) (put-all! (d/slot st i) "RtSlot" "numel" 4294967300 "nbytes" 17179869200))
+      (k/chk! "2^32 + 4 floats" (and (sum? 4294967300) (ran? 6) (= (d/arg "launch" 0 12) 4294967300)
+                                     (= (d/arg "launch" 0 1) 1728)))))
+
+  ;; A counter block that cannot be cleared is freed. Workspace 1 grows by itself. Of two dead workspaces the first one goes.
+  (def- check-second! ((st int) (cx int)) -> bool !ffi
+    (let ((size0 (ws-get (ws cx 0) "part_floats")) (w1 (ws cx 1)) (ents (k/buf 768)) (out (k/dirty 32 90)))
+      (d/rt! st "cu.stream" (d/tagged 114))
+      (d/reset!)
+      (d/fault! "memset" 1)
+      (k/chk! "counters that stay undefined" (and (d/refused? (d/dcn-ws! st cx 0) 0 "ERR_CUDA" "memset failed")
+                                                  (= (d/calls "free") 1)))
+      (d/reset!)
+      (d/rt! st "cu.stream" (d/tagged 115))
+      (k/chk! "second workspace"
+        (and (= (d/Reply-value (d/dcn-ws! st cx 1000)) w1) (= (ws-get w1 "part_floats") 65536) (= (cx-get cx "n_ws") 2)))
+      (let ((old (ws-get w1 "part")))
+        (k/chk! "grows alone"
+          (and (= (d/Reply-value (d/dcn-ws! st cx 70000)) w1) (= (ws-get w1 "part_floats") 131072)
+               (not (= (ws-get w1 "part") old))
+               (= (ws-get (ws cx 0) "part_floats") size0))))
+      (k/times (i 0 32)
+        (k/w! ents (* 3 i) (d/tagged (+ 256 i)))
+        (k/w! ents (+ (* 3 i) 1) 65536)
+        (k/w! ents (+ (* 3 i) 2) (if (or (= i 3) (= i 9)) 6 5)))
+      (k/chk! "the first dead workspace" (and (= (ws-select ents 768 32 (d/tagged 2457) 0 0 out 32) 0) (d/words? out '(3 3))))))
+
+  ;; The same verbs in a context that the runtime makes, with every parameter.
+  (def check-parameters! () -> bool !ffi
+    (k/scope
+      (let ((st (open! "cu.cuModuleLoadDataEx cu.cuModuleGetFunction cu.cuModuleUnload"))
+            (names (k/i64s (k/listing (lambda ((i i64)) -> int (k/cstr (nth i (kernels)))) 19))) (ec (k/dirty 64
+                                                                                                              90)) (eb (k/dirty 256 90)))
+        (d/setting! 16 names)
+        (unwind-protect
+          (let ((cx (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> c-ptr) (d/c "fn:rt_cuda_ensure_dcn_prod") st ec eb 256)))
+            (k/chk! "a context with its module" (not (= cx 0)))
+            (k/times (i 0 19) (k/chk! (nth i (kernels))
+                                      (= (ffi-read-u64 cx (+ (d/c "RtDcnProdCtx.fn") (* 8 i))) (d/tagged (+ 1024 i)))))
+            (check-launches! st cx
+              (k/listing (lambda ((i i64)) -> int (d/slot! st (+ i 1) 1 (if (= i 10) "I32" "F32") 16384
+                                                           (+ 4194304 (* i 1048576)))) 11))
+            (check-long-sums! st)
+            (check-second! st cx))
+          (close! st))))))

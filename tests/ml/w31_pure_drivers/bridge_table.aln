@@ -67,8 +67,8 @@
 (def- add-rows ((rs (list (vec any))) (acc (map str (vec any)))) -> (map str (vec any))
   (if (null rs) acc (add-rows (cdr rs) (put acc (at (car rs) 0) (car rs)))))
 
-;; ABI facts that the suites and their call signatures assume.
-(def- check-abi! ((x Src)) -> bool
+;; ABI facts that the suites and their call signatures assume. lib says that the image has the library API too, not the daemon alone.
+(def- check-abi! ((x Src) (lib bool)) -> bool
   (let ((want (lambda ((what str) (got (? int)) (v int)) -> bool
                 (if (and (not (null got)) (= got v)) t (error (cat "bridge table: " what " is " (str got) ", expected " (str v))))))
         (const (lambda ((n str)) -> (? int) (m/macro-int (src-macros x) (lambda ((e str)) -> (? int) (d/const-of (src-dw x) e)) n))))
@@ -76,12 +76,14 @@
     (want "sizeof(void *)" (let ((f (field x "RtState.streams_state"))) (if (null f) nil (cdr f))) 8)
     (want "sizeof(size_t)" (size x "size_t") 8)
     (want "sizeof(CUdeviceptr)" (size x "CUdeviceptr") 8)
-    (want "sizeof(RtDlPtrArg)" (size x "RtDlPtrArg") 24)
-    (want "RT_FFI_OK" (const "RT_FFI_OK") 0)
-    (want "RT_FFI_E_INVAL" (const "RT_FFI_E_INVAL") -1) ; a table entry cannot hold -1
-    (want "RT_FFI_E_OOM" (const "RT_FFI_E_OOM") -6)
-    (want "RT_FFI_E_POISONED" (const "RT_FFI_E_POISONED") -10)
-    (want "RT_FFI_E_UNSUPPORTED" (const "RT_FFI_E_UNSUPPORTED") -9)))
+    (if (not lib) t
+      (progn
+        (want "sizeof(RtDlPtrArg)" (size x "RtDlPtrArg") 24)
+        (want "RT_FFI_OK" (const "RT_FFI_OK") 0)
+        (want "RT_FFI_E_INVAL" (const "RT_FFI_E_INVAL") -1) ; a table entry cannot hold -1
+        (want "RT_FFI_E_OOM" (const "RT_FFI_E_OOM") -6)
+        (want "RT_FFI_E_POISONED" (const "RT_FFI_E_POISONED") -10)
+        (want "RT_FFI_E_UNSUPPORTED" (const "RT_FFI_E_UNSUPPORTED") -9)))))
 
 ;; Entries of the sorted names: value (8 bytes), string offset (4) and kind (4) each, and the string pool.
 (def- encode ((ks (list str)) (rows (map str (vec any))) (at-s i64) (ents (list str)) (pool (list str))) -> str
@@ -108,7 +110,7 @@
                       (m/read-macros (s/split-lines (read-file (nth 3 av))) (map)) whole))
          (rows (collect x (nm/names-of (nth 0 av)) (add-rows (flags x) (map))))
          (ks (map-keys rows)) (self (address x "bridge_k")))
-    (check-abi! x)
+    (check-abi! x (not (equal (nth 0 av) "bd13")))
     (if (null self) (error "bridge table: the image does not define bridge_k") nil)
     (write-file (nth 4 av) (cat (bytes-u64 (len ks)) (bytes-u64 self) (encode ks rows (fx+ 16 (fx* 16 (len ks))) nil nil)))
     0))
