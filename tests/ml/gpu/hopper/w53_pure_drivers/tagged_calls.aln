@@ -1,0 +1,172 @@
+;;; Checks every call of tagged_cuda.als that takes a device address: it reaches the block behind the address, and is refused
+;;; when the range ends behind the block, when the address has lost its tag, and after the block is freed. An unloaded module and
+;;; its function are refused in every call that takes one. ALIEN_ML_MOCK_CUDA_LOG must name a file, and each refused call must be
+;;; in that log of the stand-in.
+
+(import sh :as sh)
+
+(extern-c cu-init "cuInit" ((flags u32)) -> i32)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c cu-free "cuMemFree_v2" ((p u64)) -> i32)
+(extern-c upload "cuMemcpyHtoD_v2" ((dst u64) (src c-ptr) (n u64)) -> i32)
+(extern-c upload-async "cuMemcpyHtoDAsync_v2" ((dst u64) (src c-ptr) (n u64) (stream c-ptr)) -> i32)
+(extern-c download "cuMemcpyDtoH_v2" ((dst c-ptr) (src u64) (n u64)) -> i32)
+(extern-c download-async "cuMemcpyDtoHAsync_v2" ((dst c-ptr) (src u64) (n u64) (stream c-ptr)) -> i32)
+(extern-c copy "cuMemcpyDtoD_v2" ((dst u64) (src u64) (n u64)) -> i32)
+(extern-c copy-async "cuMemcpyDtoDAsync_v2" ((dst u64) (src u64) (n u64) (stream c-ptr)) -> i32)
+;; The value of the first two is a char or short in C, which travels like a u32.
+(extern-c fill8 "cuMemsetD8_v2" ((dst u64) (v u32) (n u64)) -> i32)
+(extern-c fill16 "cuMemsetD16_v2" ((dst u64) (v u32) (n u64)) -> i32)
+(extern-c fill32 "cuMemsetD32_v2" ((dst u64) (v u32) (n u64)) -> i32)
+(extern-c fill8-async "cuMemsetD8Async" ((dst u64) (v u32) (n u64) (stream c-ptr)) -> i32)
+(extern-c fill16-async "cuMemsetD16Async" ((dst u64) (v u32) (n u64) (stream c-ptr)) -> i32)
+(extern-c fill32-async "cuMemsetD32Async" ((dst u64) (v u32) (n u64) (stream c-ptr)) -> i32)
+(extern-c stream-create "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+(extern-c stream-destroy "cuStreamDestroy_v2" ((stream c-ptr)) -> i32)
+(extern-c module-load "cuModuleLoadDataEx" ((out c-ptr) (ptx c-str) (n u32) (opts c-ptr) (values c-ptr)) -> i32)
+(extern-c module-function "cuModuleGetFunction" ((out c-ptr) (m c-ptr) (name c-str)) -> i32)
+(extern-c module-unload "cuModuleUnload" ((m c-ptr)) -> i32)
+(extern-c get-attribute "cuFuncGetAttribute" ((out c-ptr) (attribute i32) (f c-ptr)) -> i32)
+(extern-c set-attribute "cuFuncSetAttribute" ((f c-ptr) (attribute i32) (v i32)) -> i32)
+(extern-c launch "cuLaunchKernel" ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (stream c-ptr)
+                                  (params c-ptr) (extra c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Host memory: a cell for results, 64 bytes of 7, 64 for what comes back, 4 parameters and the vector of their addresses.
+(struct Env (cell int) (sevens int) (back int) (params int) (stream int) (f int))
+
+(def- ok! ((what str) (rc i64)) -> i64 (if (fx= rc 0) 0 (error (cat what " returned " (str rc)))))
+(def- log-size () -> i64 (!fs-ro !exec) (len (read-file (str (sh/getenv "ALIEN_ML_MOCK_CUDA_LOG")))))
+;; Counts one refused call.
+(def- no! ((what str) (call (fn () i64 !ffi))) -> i64 (!fs-ro !exec !ffi)
+  (let* ((before (log-size)) (rc (call)))
+    (cond ((fx= rc 0) (error (cat what " passed")))
+          ((fx= (log-size) before) (error (cat what " isn't in the log")))
+          (t 1))))
+
+;; A device block of 64 bytes, all of them v.
+(def- block! ((e Env) (v i64)) -> int !ffi
+  (ok! "alloc" (cu-alloc (env-cell e) 64))
+  (let ((a (ffi-read-u64 (env-cell e) 0)))
+    (if (= (u64-shr a 56) 180) nil (error (cat "address without the tag: " (str a))))
+    (ok! "fill" (fill8 a v 64))
+    a))
+
+(def- names () -> (list str)
+  '("cuMemcpyHtoD" "cuMemcpyHtoDAsync" "cuMemcpyDtoH" "cuMemcpyDtoHAsync" "cuMemcpyDtoD to" "cuMemcpyDtoD from"
+    "cuMemcpyDtoDAsync to" "cuMemcpyDtoDAsync from" "cuMemsetD8" "cuMemsetD16" "cuMemsetD32" "cuMemsetD8Async"
+    "cuMemsetD16Async" "cuMemsetD32Async" "cuLaunchKernel first" "cuLaunchKernel second" "cuLaunchKernel third"))
+;; Call i with 64 bytes at a under test. The other side is host memory or the device block b.
+(def- call! ((e Env) (i i64) (a int) (b int)) -> i64 !ffi
+  (let ((s (env-stream e)))
+    (case i
+      ((0) (upload a (env-sevens e) 64))           ((1) (upload-async a (env-sevens e) 64 s))
+      ((2) (download (env-back e) a 64))           ((3) (download-async (env-back e) a 64 s))
+      ((4) (copy a b 64))                          ((5) (copy b a 64))
+      ((6) (copy-async a b 64 s))                  ((7) (copy-async b a 64 s))
+      ((8) (fill8 a 7 64))                         ((9) (fill16 a 1799 32))
+      ((10) (fill32 a 117901063 16))               ((11) (fill8-async a 7 64 s))
+      ((12) (fill16-async a 1799 32 s))            ((13) (fill32-async a 117901063 16 s))
+      ((14) (add! e a b b))                        ((15) (add! e b a b))
+      (else (add! e b b a)))))
+;; out = x + y for 16 floats at three device addresses.
+(def- add! ((e Env) (x int) (y int) (out int)) -> i64 !ffi
+  (let ((p (env-params e)))
+    (ffi-write-u64 p 0 x) (ffi-write-u64 p 8 y) (ffi-write-u64 p 16 out)
+    (launch (env-f e) 1 1 1 16 1 1 0 (env-stream e) (ffi-ptr-add p 32) 0)))
+
+;; Whether call i reads the block under test. A call that does takes the sevens from there, and all others leave them there.
+(def- reads? ((i i64)) -> bool (not (null (member i '(2 3 5 7)))))
+(def- all-sevens? ((p int) (i i64)) -> bool !ffi
+  (or (fx= i 64) (and (fx= (ffi-read-u8 p i) 7) (all-sevens? p (fx+ i 1)))))
+(def- moved! ((e Env) (i i64) (what str)) -> i64 !ffi
+  (let* ((r (reads? i)) (a (block! e (if r 7 0))) (b (block! e (if r 0 7))) (back (env-back e)))
+    (ffi-memset back 0 64)
+    (ok! what (call! e i a b))
+    (if (or (fx= i 2) (fx= i 3)) nil (ok! "download" (download back (if r b a) 64)))
+    (if (all-sevens? back 0) nil (error (cat what " didn't reach its block")))
+    (fx+ (ok! "free" (cu-free a)) (ok! "free" (cu-free b)))))
+;; The sum of 16 floats 1.0 and 0.5, through the addresses of a kernel's parameters.
+(def- added! ((e Env)) -> i64 !ffi
+  (let ((x (block! e 0)) (y (block! e 0)) (out (block! e 0)))
+    (ok! "one" (fill32 x 1065353216 16))
+    (ok! "half" (fill32 y 1056964608 16))
+    (ok! "launch" (add! e x y out))
+    (ok! "download" (download (env-back e) out 64))
+    (if (and (f64= (ffi-read-f32 (env-back e) 0) 1.5) (f64= (ffi-read-f32 (env-back e) 60) 1.5)) nil
+      (error "the kernel didn't get its device memory"))
+    (fx+ (ok! "free" (cu-free x)) (fx+ (ok! "free" (cu-free y)) (ok! "free" (cu-free out))))))
+
+;; Counts the refused calls. A launch only has the start of a buffer to go by, so for it the end of the block is behind the block.
+(def- refused! ((e Env) (i i64) (what str)) -> i64 (!fs-ro !exec !ffi)
+  (let* ((a (block! e 7)) (b (block! e 7))
+         (end (no! (cat what " behind the end") (lambda () (call! e i (+ a (if (fx> i 13) 64 4)) b))))
+         (plain (no! (cat what " without the tag") (lambda () (call! e i (u64-and a 281474976710655) b)))))
+    (ok! "free" (cu-free a))
+    (let* ((c (block! e 7)) (late (no! (cat what " after free") (lambda () (call! e i a b))))
+           (again (no! "second free" (lambda () (cu-free a)))))
+      (ok! "free" (cu-free b))
+      (ok! "free" (cu-free c))
+      (fx+ (fx+ end plain) (fx+ late again)))))
+(def- check-all! ((e Env) (i i64) (ns (list str)) (n i64)) -> i64 (!fs-ro !exec !ffi)
+  (if (null ns) n
+    (progn (if (fx< i 14) (moved! e i (car ns)) 0)
+           (check-all! e (fx+ i 1) (cdr ns) (fx+ n (refused! e i (car ns)))))))
+
+;; ---- Modules ----
+
+(def- NAME () -> str "alien_vec_add_f32")
+;; The first two addresses are plain 64-bit words, and the third is marked as one. The comment has a tab and a parenthesis.
+(def- ptx () -> str
+  (cat ".visible .entry " (NAME) "( //\tx, y (out)\n .param .u64 x, .param .b64 y,\n"
+       " .param .u64 .ptr .global .align 4 out, .param .u64 n) { ret; }"))
+(def- module! ((cell int)) -> int !ffi (ok! "module" (module-load cell (ptx) 0 0 0)) (ffi-read-ptr cell 0))
+(def- function! ((cell int) (m int)) -> int !ffi (ok! "function" (module-function cell m (NAME))) (ffi-read-ptr cell 0))
+
+;; Every call with the function of e and its module m, which is unloaded.
+(def- unloaded! ((e Env) (m int) (x int)) -> i64 (!fs-ro !exec !ffi)
+  (let ((cell (env-cell e)) (f (env-f e)))
+    (fx+ (fx+ (no! "launch of an unloaded module" (lambda () (add! e x x x)))
+              (no! "function of an unloaded module" (lambda () (module-function cell m (NAME)))))
+         (fx+ (fx+ (no! "attribute of an unloaded module" (lambda () (get-attribute cell 1 f)))
+                   (no! "new attribute of an unloaded module" (lambda () (set-attribute f 8 0))))
+              (no! "second unload" (lambda () (module-unload m)))))))
+;; n modules one after the other, which is more than the table has places for.
+(def- reload! ((e Env) (x int) (n i64)) -> nil !ffi
+  (if (fx= n 0) nil
+    (let* ((cell (env-cell e)) (m (module! cell)))
+      (ok! "launch" (add! (env-with-f e (function! cell m)) x x x))
+      (ok! "unload" (module-unload m))
+      (reload! e x (fx- n 1)))))
+;; Unloads m, the module of e. Then the next one is likely to have its place in the C heap.
+(def- modules! ((e Env) (m int)) -> i64 (!fs-ro !exec !ffi)
+  (let ((x (block! e 0)) (cell (env-cell e)))
+    (if (= (function! cell m) (env-f e)) nil (error "a second handle for the same function"))
+    (ok! "attribute" (get-attribute cell 1 (env-f e)))
+    (let* ((none (no! "launch without an address in .ptr" (lambda () (add! e x x 0)))) (_u (ok! "unload" (module-unload m)))
+           (early (unloaded! e m x)) (m2 (module! cell))
+           (e2 (env-with-f e (function! cell m2))) (late (unloaded! e m x)))
+      (ok! "launch" (add! e2 x x x))
+      (ok! "unload" (module-unload m2))
+      (reload! e x 2100)
+      (ok! "free" (cu-free x))
+      (fx+ none (fx+ early late)))))
+
+(def- fill-vector! ((params int) (i i64)) -> nil !ffi
+  (if (fx= i 4) nil
+    (progn (ffi-write-ptr params (fx+ 32 (fx* i 8)) (ffi-ptr-add params (fx* i 8))) (fill-vector! params (fx+ i 1)))))
+
+(def main () -> i64 (!io !fs-ro !exec !ffi)
+  (let ((cell (c-calloc 1 8)) (sevens (c-calloc 1 64)) (back (c-calloc 1 64)) (params (c-calloc 8 8)))
+    (defer (c-free cell) (c-free sevens) (c-free back) (c-free params))
+    (ffi-memset sevens 7 64)
+    (ffi-write-u64 params 24 16)
+    (fill-vector! params 0)
+    (ok! "init" (cu-init 0))
+    (ok! "stream" (stream-create cell 0))
+    (let* ((stream (ffi-read-ptr cell 0)) (m (module! cell)) (e (make-env cell sevens back params stream (function! cell m)))
+           (_a (added! e)) (n (fx+ (check-all! e 0 (names) 0) (modules! e m))))
+      (ok! "stream destroy" (stream-destroy stream))
+      (print (cat "TAGGED_CALLS_OK " (str n) " refused"))
+      0)))

@@ -1,0 +1,175 @@
+;;; Overlap and alignment guards of the CUDA verbs on caller-owned device memory, one V1 command at a time:
+;;;
+;;;   driver attention   NVFP4 / Gemma-4 and AWQ / GPTQ verbs (ext/ml/rt_cuda_nvfp4.h, rt_cuda_awq_gptq.h)
+;;;   driver siblings    ANN, quantization suite and vision verbs (rt_cuda_ann.h, rt_cuda_quant_suite.h, rt_cuda_vision_vit.h)
+;;;
+;;; Each suite wraps views into one device block and names them. A command that names a misaligned or an overlapping view must
+;;; fail with ERR_INVALID_ARG, and its valid neighbour must run. All device addresses are unsigned: the CUDA stand-in of
+;;; this test hands out addresses from 0xb400000000000000 on.
+
+(import str :as s)
+
+(extern-c gpu-create "alien_ml_ffi_gpu_create" ((backend c-str) (device i32) (threads i32)) -> c-ptr)
+(extern-c destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c upload "alien_ml_ffi_upload" ((st c-ptr) (dtype i32) (src c-ptr) (n i64) (out c-ptr)) -> i32)
+(extern-c tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h u64) (out c-ptr)) -> i32)
+(extern-c rpc "alien_ml_ffi_rpc" ((st c-ptr) (line c-str) (n u64) (out c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+(extern-c wrap "alien_ml_dlpack_wrap_cuda" ((st c-ptr) (dtype i32) (p u64) (n i64) (out c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; A suite has the size of its device block and groups of views and cases. A view is (name dtype byte-offset elements), and a
+;; case is (label outcome command). The views of a group stay for the groups after it.
+(struct Group (views (list (list any))) (cases (list (list any))))
+(struct Suite (block i64) (groups (list Group)))
+
+(def- attention () -> Suite
+  (make-suite 65536 (list (make-group
+    '((q bf16 0 256)          (k bf16 512 256)          (v bf16 1024 256)        (o bf16 1536 256)       (o-in-q bf16 256 256)
+      (pos i32 2048 1)        (kc-odd u8 2065 256)      (vc-odd u8 2577 256)     (kc u8 2068 256)        (vc u8 2580 256)
+      (gate-2 bf16 2 16)      (up-2 bf16 66 16)         (mid-2 bf16 130 16)      (gate bf16 3072 16)     (up bf16 3136 16)
+      (mid bf16 3200 16)      (gate-8 bf16 3080 16)     (mid-8 bf16 3144 8))
+    '((prefill-alias-self       err "G4_ATTN_PREFILL q k v q 1 1 1 1 256 1 0 0 1.0")
+      (prefill-alias-partial    err "G4_ATTN_PREFILL q k v o-in-q 1 1 1 1 256 1 0 0 1.0")
+      (prefill-disjoint         ok  "G4_ATTN_PREFILL q k v o 1 1 1 1 256 1 0 0 1.0")
+      (decode-fp8-misaligned    err "G4_ATTN_DECODE q kc-odd vc-odd pos 0 0 o 1 1 1 256 1 0 1 1 1.0")
+      (decode-fp8-aligned       ok  "G4_ATTN_DECODE q kc vc pos 0 0 o 1 1 1 256 1 0 1 1 1.0")
+      (decode-fp8-kc-misaligned err "G4_ATTN_DECODE q kc-odd vc pos 0 0 o 1 1 1 256 1 0 1 1 1.0")
+      (decode-fp8-vc-misaligned err "G4_ATTN_DECODE q kc vc-odd pos 0 0 o 1 1 1 256 1 0 1 1 1.0")
+      (geglu-misaligned         err "G4_GEGLU gate-2 up-2 mid-2 1 16")
+      (geglu-aligned            ok  "G4_GEGLU gate up mid 1 16")
+      (geglu-gate-misaligned    err "G4_GEGLU gate-2 up mid 1 16")
+      (geglu-up-misaligned      err "G4_GEGLU gate up-2 mid 1 16")
+      (geglu-out-misaligned     err "G4_GEGLU gate up mid-2 1 16")
+      (embed-misaligned         err "G4_EMBED_SCALE pos gate-2 mid-2 1 8 1.0")
+      (embed-aligned            ok  "G4_EMBED_SCALE pos gate mid 1 8 1.0")
+      (embed-table-off-8        err "G4_EMBED_SCALE pos gate-8 mid 1 8 1.0")
+      (embed-out-off-8          err "G4_EMBED_SCALE pos gate mid-8 1 8 1.0")))
+    ;; AWQ and GPTQ: the suffix is the misalignment in bytes. x16 and y16 are for 16 rows.
+    (make-group
+    '((x bf16 8192 128)       (x-2 bf16 9218 128)       (x-8 bf16 10248 128)     (x16 bf16 12288 2048)   (x16-8 bf16 16392 2048)
+      (w u32 20480 256)       (w-4 u32 22532 256)       (w-8 u32 40968 256)      (scale f32 24576 8)     (scale-out f32 24704 8)
+      (zero u8 24832 8)       (y bf16 25088 8)          (y-2 bf16 25346 8)       (y16 bf16 25600 128)    (y16-2 bf16 26114 128)
+      (gsum f32 26624 16)     (raw i32 27648 128)       (raw-zero i32 28672 1)   (dense bf16 32768 1024) (dense-2 bf16 36866 1024)
+      (dense-8 bf16 45064 1024) (res bf16 43008 128)    (res-2 bf16 43522 128))
+    '((awq-row                  ok  "AWQ_W4_GEMM x w scale zero 0 0 y 0 0 gsum 1 8 128 0")
+      (awq-row-x-8-y-2          ok  "AWQ_W4_GEMM x-8 w scale zero 0 0 y-2 0 0 gsum 1 8 128 0")
+      (awq-row-w-4              err "AWQ_W4_GEMM x w-4 scale zero 0 0 y 0 0 gsum 1 8 128 0")
+      (awq-row-x-2              err "AWQ_W4_GEMM x-2 w scale zero 0 0 y 0 0 gsum 1 8 128 0")
+      (awq-16-rows              ok  "AWQ_W4_GEMM x16 w scale zero 0 0 y16 0 0 gsum 16 8 128 1")
+      (awq-16-rows-x-8          err "AWQ_W4_GEMM x16-8 w scale zero 0 0 y16 0 0 gsum 16 8 128 1")
+      (awq-16-rows-y-2          err "AWQ_W4_GEMM x16 w scale zero 0 0 y16-2 0 0 gsum 16 8 128 1")
+      (repack-gptq              ok  "AWQ_REPACK_GPTQ raw raw-zero scale 0 w scale-out zero 0 8 128 128 0 0")
+      (repack-gptq-w-4          err "AWQ_REPACK_GPTQ raw raw-zero scale 0 w-4 scale-out zero 0 8 128 128 0 0")
+      (repack-awq               ok  "AWQ_REPACK_AWQ raw raw-zero scale w scale-out zero 8 128 128 0")
+      (repack-awq-w-4           err "AWQ_REPACK_AWQ raw raw-zero scale w-4 scale-out zero 8 128 128 0")
+      (dequant                  ok  "AWQ_W4_DEQUANT w scale zero 0 dense 8 128")
+      (dequant-w-4              err "AWQ_W4_DEQUANT w-4 scale zero 0 dense 8 128")
+      (dequant-out-2            err "AWQ_W4_DEQUANT w scale zero 0 dense-2 8 128")
+      (awq-row-w-8              err "AWQ_W4_GEMM x w-8 scale zero 0 0 y 0 0 gsum 1 8 128 0")
+      (awq-16-rows-residual     ok  "AWQ_W4_GEMM x16 w scale zero 0 res y16 0 0 gsum 16 8 128 1")
+      (awq-16-rows-residual-2   err "AWQ_W4_GEMM x16 w scale zero 0 res-2 y16 0 0 gsum 16 8 128 1")
+      (repack-gptq-w-8          err "AWQ_REPACK_GPTQ raw raw-zero scale 0 w-8 scale-out zero 0 8 128 128 0 0")
+      (repack-awq-w-8           err "AWQ_REPACK_AWQ raw raw-zero scale w-8 scale-out zero 8 128 128 0")
+      (dequant-w-8              err "AWQ_W4_DEQUANT w-8 scale zero 0 dense 8 128")
+      (dequant-out-8            err "AWQ_W4_DEQUANT w scale zero 0 dense-8 8 128"))))))
+
+;; For each input: a second view of it, a view that overlaps its second half, and views right behind and right before it.
+(def- siblings () -> Suite
+  (make-suite 262144 (list
+    (make-group
+      '((lists i32 0 64) (lists-dup i32 0 64) (lists-half i32 128 64) (lists-after i32 256 64))
+      '((ann-same-handle    err "ANN_IVF_COUNT lists lists 64 64")
+        (ann-duplicate      err "ANN_IVF_COUNT lists lists-dup 64 64")
+        (ann-partial        err "ANN_IVF_COUNT lists lists-half 64 64")
+        (ann-after          ok  "ANN_IVF_COUNT lists lists-after 64 64")))
+    (make-group
+      '((lists2 i32 98304 64) (lists2-before i32 98240 16) (lists2-inside i32 98432 16))
+      '((ann-before         ok  "ANN_IVF_COUNT lists2 lists2-before 64 16")
+        (ann-inside         err "ANN_IVF_COUNT lists2 lists2-inside 64 16")))
+    (make-group
+      '((col f32 1024 64)   (col-dup f32 1024 64)  (col-half f32 1152 64)  (col-after f32 1280 64)
+        (acts bf16 2048 128) (acts-dup f32 2048 64) (acts-half f32 2176 64) (acts-after f32 2304 64))
+      '((sqrt-in-place      ok  "QS_COL_SQRT col col 64 0.0")
+        (sqrt-duplicate     err "QS_COL_SQRT col col-dup 64 0.0")
+        (sqrt-partial       err "QS_COL_SQRT col col-half 64 0.0")
+        (sqrt-after         ok  "QS_COL_SQRT col col-after 64 0.0")))
+    (make-group
+      '((col2 f32 99328 64) (col2-before f32 99072 64))
+      '((sqrt-before        ok  "QS_COL_SQRT col2 col2-before 64 0.0")
+        (accum-duplicate    err "QS_ACCUM_L2_SQ acts acts-dup 2 64")
+        (accum-partial      err "QS_ACCUM_L2_SQ acts acts-half 2 64")
+        (accum-after        ok  "QS_ACCUM_L2_SQ acts acts-after 2 64")))
+    (make-group
+      '((work f32 4096 128) (um-half f32 4352 16384) (um f32 4608 16384) (codes u32 73728 16) (scale f32 74240 1)
+        (residual f32 74752 128))
+      '((gptq-same-handle   err "QS_GPTQ_COL_UPDATE um um codes scale residual 1 128 0 0")
+        (gptq-partial       err "QS_GPTQ_COL_UPDATE work um-half codes scale residual 1 128 0 0")
+        (gptq-after         ok  "QS_GPTQ_COL_UPDATE work um codes scale residual 1 128 0 0")))
+    (make-group
+      '((vis f32 81920 64) (vis-dup bf16 81920 64) (vis-half bf16 82048 64) (vis-after bf16 82176 64) (vis-before bf16 81792 64))
+      '((cast-duplicate     err "VITF_CAST vis vis-dup 64")
+        (cast-partial       err "VITF_CAST vis vis-half 64")
+        (cast-after         ok  "VITF_CAST vis vis-after 64")
+        (cast-before        ok  "VITF_CAST vis vis-before 64"))))))
+
+;; Code of a dtype in ext/ml/rt_ffi_api.h.
+(def- dtype-code ((dtype sym)) -> i64
+  (case dtype ((f32) 0) ((i32) 2) ((u32) 3) ((bf16) 8) ((u8) 9) (else (error (cat "no dtype " (symbol-to-string dtype))))))
+
+;; Ends the driver with the runtime's own message unless ok.
+(def- must! ((what str) (ok bool)) -> bool !ffi
+  (if ok t (error (cat what " failed: " (or (ffi-read-cstr (last-error) 512) "no message")))))
+
+;; Wraps every view at its offset from base. A status of 0 without a handle is a failure, too. cell is 8 bytes of scratch.
+(def- wrap-views! ((st int) (base int) (cell int) (views (list (list any))) (handles (map str int))) -> (map str int) !ffi
+  (if (null views) handles
+    (let ((v (car views)))
+      (ffi-write-u64 cell 0 0)
+      (must! (cat "wrap " (symbol-to-string (nth 0 v)))
+        (and (fx= (wrap st (dtype-code (nth 1 v)) (+ base (nth 2 v)) (nth 3 v) cell) 0) (not (= (ffi-read-u64 cell 0) 0))))
+      (wrap-views! st base cell (cdr views) (put handles (symbol-to-string (nth 0 v)) (ffi-read-u64 cell 0))))))
+
+;; The arguments of a command, with a handle for each name. An unknown name is an error.
+(def- arguments ((words (list str)) (handles (map str int))) -> str
+  (if (null words) ""
+    (let* ((w (car words)) (h (get handles w)) (digit (and (fx>= (byte w 0) 48) (fx<= (byte w 0) 57))))
+      (cat " " (cond ((not (null h)) (str h)) (digit w) (t (error (cat "no view " w)))) (arguments (cdr words) handles)))))
+
+;; Runs the cases in order. reply holds the 512-byte response and its length.
+(def- run-cases! ((st int) (reply int) (handles (map str int)) (cases (list (list any)))) -> bool !ffi
+  (if (null cases) t
+    (let* ((c (car cases)) (words (s/split-ws (nth 2 c))) (line (cat "V1 1 " (car words) (arguments (cdr words) handles)))
+           (rc (rpc st line (len line) reply 511 (+ reply 512))) (n (ffi-read-u64 reply 512))
+           (text (if (fx= rc 0) (ffi-read-str reply (if (< n 511) n 511)) ""))
+           (good (if (eq (nth 1 c) 'ok) (or (s/starts-with text "OK ") (equal text "OK\n"))
+                   (and (not (equal text "")) (not (s/starts-with text "OK ")) (s/contains text "ERR_INVALID_ARG")))))
+      (if good (run-cases! st reply handles (cdr cases))
+        (error (cat "FAIL " (symbol-to-string (nth 0 c)) " (rc=" (str rc) " resp=" text ")"))))))
+
+;; Runs the groups in order, with the views of all groups so far.
+(def- run-groups! ((st int) (base int) (reply int) (handles (map str int)) (groups (list Group))) -> bool !ffi
+  (if (null groups) t
+    (let ((all (wrap-views! st base reply (group-views (car groups)) handles)))
+      (run-cases! st reply all (group-cases (car groups)))
+      (run-groups! st base reply all (cdr groups)))))
+
+;; Runs a suite on a fresh session. The views start at the first multiple of 256 in a zeroed block of device memory.
+(def- run! ((suite Suite)) -> bool !ffi
+  (let* ((st (gpu-create "cuda" 0 1)) (zeros (c-calloc (suite-block suite) 1)) (reply (c-calloc 65 8)) (n (suite-block suite)))
+    (defer (c-free zeros) (c-free reply))
+    (must! "gpu_create" (not (= st 0)))
+    (must! "upload" (fx= (upload st 9 zeros n reply) 0))
+    ;; RtFfiTensorView: dev_ptr is its second 64-bit word.
+    (must! "tensor_view" (fx= (tensor-view st (ffi-read-u64 reply 0) (+ reply 64)) 0))
+    (let ((p (ffi-read-u64 reply 72)))
+      (must! "tagged device address" (= (u64-shr p 56) 180))
+      (run-groups! st (u64-and (+ p 255) 18446744073709551360) reply (map) (suite-groups suite)))
+    (must! "destroy" (fx= (destroy st) 0))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((av (cdr (sys-argv))) (name (if (null av) "" (car av))))
+    (run! (cond ((equal name "attention") (attention)) ((equal name "siblings") (siblings)) (t (error "unknown suite"))))
+    (print (cat "DLPACK_GUARDS_OK " name))
+    0))

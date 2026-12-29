@@ -1,0 +1,72 @@
+;;; Builds quant_mlp_driver.aln, mock_lifecycle.aln and their stand-ins for the CUDA libraries and for tagged host memory. The C
+;;; compiler only links them.
+
+(module w53_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (export host-target build-driver! build-tagged-driver! build-mock!)
+
+  (def- sources () -> str "tests/ml/recsys_perf/serving/w53_pure_drivers/")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error.
+  (def- must! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Alien's name for this host, or nil for one that it has no native objects for.
+  (def host-target () -> (? str) !exec
+    (let ((host (s/trim (must! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux")
+            ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin")
+            (t nil))))
+
+  ;; Compiles file of this directory to dir/file.o.
+  (def- compile! ((target str) (dir str) (file str) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join dir (cat file ".o"))) (alien (or (sh/getenv "ALIEN_BIN") "")))
+      (must! (cat "compile " file)
+        (append (list (if (equal alien "") "build/alien" alien) "--target" target "-O2") flags
+                (list "--file" (cat (sources) file) "--out-obj" obj)))
+      obj))
+
+  ;; Builds NAME.aln as dir/NAME and returns its path.
+  (def build-driver! ((cc str) (target str) (dir str) (name str)) -> str !exec
+    (let ((exe (sh/path-join dir name))
+          (obj (compile! target dir (cat name ".aln")
+                 (list "--verify-ir" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys_perf/pure_drivers"))))
+      (must! (cat "link " name) (list cc obj "-o" exe "-ldl" "-lm"))
+      exe))
+
+  ;; GNU's or LLVM's objcopy, whichever is on PATH.
+  (def- objcopy () -> str (!fs-ro !exec)
+    (or (sh/which "objcopy") (sh/which "llvm-objcopy") (error "objcopy or llvm-objcopy not found")))
+
+  ;; Links the object that build-driver! left in dir again, as dir/NAME_tagged, with its calls to host memory renamed to those of
+  ;; tagged_host.als, whose addresses all have the tag 0xb4. Returns the path.
+  (def build-tagged-driver! ((cc str) (target str) (dir str) (name str)) -> str (!fs !fs-ro !exec)
+    (let* ((exe (sh/path-join dir (cat name "_tagged"))) (obj (cat exe ".o")) (sigs (sh/path-join dir "tagged_host_sigs.s"))
+           (host (compile! target dir "tagged_host.als" (list "--allow-static-mut" "--allow-extern-c"))))
+      (must! "rename the host memory calls"
+        (list (objcopy) "--redefine-sym" "malloc=tagged_malloc" "--redefine-sym" "calloc=tagged_calloc" "--redefine-sym"
+              "free=tagged_free" "--redefine-sym" "memset=tagged_memset" (sh/path-join dir (cat name ".aln.o")) obj))
+      (write-file sigs (signatures (s/split-lines (must! "nm" (list "nm" "-u" host)))))
+      (must! (cat "link " exe) (list cc obj host sigs "-o" exe "-ldl" "-lm"))
+      exe))
+
+  ;; Assembly that defines the signature symbols that nm -u lists for an Alien-S object. No C function has one.
+  (def- signatures ((lines (list str))) -> str
+    (cond ((null lines) "")
+          ((s/contains (car lines) "xa_leafsig_")
+           (let ((name (car (reverse (s/split-ws (car lines))))))
+             (cat "\t.globl " name "\n" name ":\n" (signatures (cdr lines)))))
+          (t (signatures (cdr lines)))))
+
+  ;; Builds both CUDA libraries for a Linux host in dir/mock and returns that directory.
+  (def build-mock! ((cc str) (target str) (dir str)) -> str (!fs !exec)
+    (let* ((mock (sh/path-join dir "mock")) (_m (must! "mkdir" (list "mkdir" "-p" mock))) (sigs (sh/path-join mock "sigs.s"))
+           (obj (compile! target mock "mock_cuda.als" (list "--allow-static-mut" "--allow-fp-simd" "--allow-extern-c")))
+           (so (sh/path-join mock "libcuda.so.1")))
+      (write-file sigs (signatures (s/split-lines (must! "nm" (list "nm" "-u" obj)))))
+      (must! "link the CUDA stand-in" (list cc "-shared" "-Wl,-soname,libcuda.so.1" obj sigs "-lm" "-o" so))
+      (must! "name the cuBLASLt stand-in" (list "ln" "-s" "libcuda.so.1" (sh/path-join mock "libcublasLt.so.12")))
+      mock)))
