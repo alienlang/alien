@@ -444,6 +444,7 @@
       (if (or (< (len q) 1024) (u> base (- (len q) 1024))) (return -2))
       (let ((last i64 (load-u16 q (+ base 512))) (uidx i64 (mmio-load-u16 q (+ base 258))))
         (if (= last uidx) (return -1))
+        (fence-acq)
         (let* ((slot i64 (bit-and last 7)) (uo i64 (+ (+ base 260) (shl slot 3)))
                (id i64 (load-u32 q uo)) (ln i64 (load-u32 q (+ uo 4))))
           (put-u16! q (+ base 512) (bit-and (+ last 1) 65535))

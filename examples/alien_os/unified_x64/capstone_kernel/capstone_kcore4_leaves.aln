@@ -288,6 +288,8 @@
       (if (= op 0)
         (let ((last i64 (load-u16 q 512)) (uidx i64 (mmio-load-u16 q 258)))
           (if (= last uidx) (return 0))
+          ;; The IRQ caller reads the DMA event once this poll reports completion.
+          (fence-acq)
           (put-u16! q 512 (bit-and (+ last 1) 65535)) (return 1)))
       (if (= op 1)
         (let* ((idx i64 (load-u16 q 130)) (slot i64 (bit-and idx 7)))
