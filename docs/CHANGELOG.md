@@ -27,6 +27,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   splice now makes one locked check before it touches the socket. A read that a splice interrupts keeps its timeout,
   which used to start again (a limit of 600 ms could take 1,050 ms). Small reads of a socket with many blocked writers
   are also faster, because they no longer walk the list of those writers.
+- The Wasm32 leaf body and leaf inline tests also check Homebrew's `llvm@18` and `lld` kegs for `wasm-ld` on macOS, matching `wasm32_leaf_size_test.aln`.
 - Added `lib/checked_mods/flatbuffers_checked.aln`, a pure, allocation-free FlatBuffers validator and emitter. It checks
   roots, vtables, fields, vectors and strings, and walks nested tables described by a small schema under depth and work
   limits, so deep chains and shared subtrees cannot run away. The suite compares it with `data.flatbuffers` on truncated

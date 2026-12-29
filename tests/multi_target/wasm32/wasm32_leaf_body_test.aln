@@ -328,9 +328,11 @@
       (print (cat "[PASS] -Os module raw/gzip-9 bytes " sizes ", widened parameter copies " (str copies)))
       0)))
 
-;; Homebrew keeps LLD in kegs that are not on the default PATH.
+;; Homebrew keeps LLD in kegs that are not on the default PATH. The `llvm` formula bundles LLD only through
+;; version 18; later releases ship it in `lld`.
 (def- ld-dirs () -> (list str)
-  '("/opt/homebrew/opt/lld/bin" "/usr/local/opt/lld/bin" "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+  '("/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin" "/opt/homebrew/opt/lld/bin" "/usr/local/opt/lld/bin"
+    "/opt/homebrew/opt/llvm@18/bin" "/usr/local/opt/llvm@18/bin"))
 
 ;; Run under the regular multi-target runner. A missing tool is an explicit skip.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
