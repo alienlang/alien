@@ -2312,7 +2312,7 @@
 (def- xac-on-apple-ctrl-p ((s str) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) nil) ((let ((c (at s i))) (or (fx< c 32) (fx= c 127))) t) (t (xac-on-apple-ctrl-p s (fx+ i 1) n))))
 ;; Strictly parse Apple ld64 `-dependency_info` binary stream:
-;; Requires opcode `0x00` (version >= 2 printable chars) FIRST and UNIQUE, and non-empty paths on `0x10`, `0x11`, and `0x40`.
+;; Requires opcode `0x00` (version >= 2 printable chars, with at most one optional trailing LF from Apple ld-27106.1+) FIRST and UNIQUE, and non-empty paths on `0x10`, `0x11`, and `0x40`.
 (def- xac-on-parse-apple-dep-loop ((b str) (i i64) (n i64) (is-first bool) (acc xac-StrList)) -> (xac-Result any)
   (if (fx>= i n)
     (if is-first (cons nil "opt-notes: empty Apple ld64 dependency_info file") (cons t (reverse acc)))
@@ -2322,9 +2322,10 @@
         (let ((s (sub b (fx+ i 1) z)))
           (cond
             (is-first
-             (if (and (fx= op 0) (fx>= (len s) 2) (not (xac-on-apple-ctrl-p s 0 (len s))))
-               (xac-on-parse-apple-dep-loop b (fx+ z 1) n nil acc)
-               (cons nil "opt-notes: Apple ld64 dependency_info must start with valid printable version header (0x00)")))
+             (let ((n-hdr (if (and (fx> (len s) 0) (fx= (at s (fx- (len s) 1)) 10)) (fx- (len s) 1) (len s))))
+               (if (and (fx= op 0) (fx>= n-hdr 2) (not (xac-on-apple-ctrl-p s 0 n-hdr)))
+                 (xac-on-parse-apple-dep-loop b (fx+ z 1) n nil acc)
+                 (cons nil "opt-notes: Apple ld64 dependency_info must start with valid printable version header (0x00)"))))
             ((fx= op 0) (cons nil "opt-notes: duplicate Apple ld64 version record (0x00)"))
             ((fx= op 16)
              (if (fx= (len s) 0)
