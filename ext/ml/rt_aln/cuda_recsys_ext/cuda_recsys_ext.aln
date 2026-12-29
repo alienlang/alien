@@ -53,7 +53,7 @@
   ;; the axis length, which balances the dependent loads of both passes. The
   ;; products are exact integers, so a huge shape is nil and never wraps.
   (def colred-geom ((outer int) (alen int) (inner int)) -> any
-    (if (not (and (c/in-range outer 1 65535) (c/in-range alen 0 4611686018427387904)
+    (if (not (and (c/in-range outer 1 65535) (c/in-range alen 0 (c/i64-max))
                   (c/in-range inner 1 (* 32 (c/i32-max)))))
       nil
       (let* ((gx (c/ceil-div inner 32))

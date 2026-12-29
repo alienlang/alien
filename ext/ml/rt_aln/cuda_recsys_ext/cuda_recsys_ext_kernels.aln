@@ -406,10 +406,11 @@
             ((fx= n 1) (list v))
             (t (let ((r (ints-from a (fx+ i 1) (fx- n 1) (if (null (cdr wide)) wide (cdr wide))))) (if (null r) nil (cons v r)))))))
 
-  ;; Tokens as finite binary32 values, or (nil) when one is not a float. A float that only fits binary64 is kept, because it
-  ;; is an invalid value and not a bad token.
+  ;; Tokens as strtod values, or (nil) when one is not a float. A float that only fits binary64, and an infinity or
+  ;; NaN by name or by overflow, is kept, because it is an invalid value and not a bad token. The verb validation
+  ;; then reports it as an invalid hyperparameter, like the shipped parse and validate order.
   (def- floats-from ((a (list str)) (i i64) (n i64)) -> list
-    (if (fx<= n 0) nil (cons (c/parse-f64 (c/tok a i)) (floats-from a (fx+ i 1) (fx- n 1)))))
+    (if (fx<= n 0) nil (cons (c/parse-f64-strtod (c/tok a i)) (floats-from a (fx+ i 1) (fx- n 1)))))
 
   ;; True when a float list has the ranges of its verb.
   (def- floats-ok ((kind sym) (fs list)) -> bool

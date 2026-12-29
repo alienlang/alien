@@ -57,7 +57,7 @@
           plan-steps plan-phase launch1 smem-steps ptx-get-fn! launch-ptx! host-step! submit-step! submit-steps!
           submit-steps-trace! steps-left
           dt-f32 dt-f64 dt-i32 dt-u32 dt-i64 dt-u64 dt-bool dt-f16 dt-bf16 dt-u8 dtype-bytes dtype-of-name
-          parse-i64 parse-u64 parse-i32 parse-f64 parse-f32 parse-wire-f64 f32-finite-p i32s-at tok
+          parse-i64 parse-u64 parse-i32 parse-f64 parse-f64-strtod parse-f32 parse-wire-f64 f32-finite-p i32s-at tok
           rt-find-tensor slot-at slot-fits slot-exact slot-addr slots-meet in-place slot-ptr aligned
           fix ceil-div in-range i32-max i64-max args-ptr args-by args-u32 args-i32 args-i64 args-u64 opt-fits join-ints)
 
@@ -315,17 +315,35 @@
   ;; Token i, or an empty string that no parser accepts.
   (def tok ((args (list str)) (i i64)) -> str (if (fx< i (length args)) (nth i args) ""))
 
-  ;; Value of the digits of s from i on, or nil when another byte is among them. The value is exact at any length.
-  (def- digits ((s str) (i i64) (acc int)) -> any
+  ;; Value of the digits of s from i on, or nil when another byte is among them or the value exceeds lim. Stops at once
+  ;; above lim before multiplying, so a long token stays linear and never forms a large bignum.
+  (def- digits ((s str) (i i64) (acc int) (lim int)) -> any
     (if (fx>= i (len s))
       acc
-      (let ((c (byte s i))) (if (or (fx< c 48) (fx> c 57)) nil (digits s (fx+ i 1) (+ (* acc 10) (fx- c 48)))))))
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (let ((d (fx- c 48)))
+            (if (or (> acc (/ lim 10)) (and (= acc (/ lim 10)) (> d (mod lim 10))))
+              nil
+              (digits s (fx+ i 1) (+ (* acc 10) d) lim)))))))
+
+  ;; Decimal digits of s from i on, held at 10^15, so a huge exponent still scans every digit in linear time.
+  (def- digits-clamp ((s str) (i i64) (acc int)) -> any
+    (if (fx>= i (len s))
+      acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (digits-clamp s (fx+ i 1) (if (> acc 99999999999999) 1000000000000000 (+ (* acc 10) (fx- c 48))))))))
 
   ;; Unsigned 64-bit decimal, or nil. No sign and no space, like the wire parser.
+  ;; Leading zeros of any length are accepted when the value fits, as the
+  ;; shipped parser does; only the value is bounded, not the token length.
   (def parse-u64 ((s str)) -> any
-    (if (or (fx= (len s) 0) (fx> (len s) 64))
+    (if (fx= (len s) 0)
       nil
-      (let ((v (digits s 0 0))) (if (or (null v) (> v 18446744073709551615)) nil v))))
+      (digits s 0 0 18446744073709551615)))
 
   ;; Signed 64-bit decimal, or nil. Only a minus sign is allowed.
   (def parse-i64 ((s str)) -> any
@@ -409,7 +427,7 @@
         (let* ((r1 (hex-run s (fx+ a 2) 0)) (b (car r1)) (dot (and (fx< b (len s)) (fx= (byte s b) 46)))
                (r2 (if dot (hex-run s (fx+ b 1) (cdr r1)) r1)) (c (car r2)) (frac (if dot (fx- (fx- c b) 1) 0))
                (d (if (and (fx< c (len s)) (fx= (fxor (byte s c) 32) 112)) (sign-end s (fx+ c 1)) (fx+ (len s) 1)))
-               (e (cond ((fx= c (len s)) 0) ((fx>= d (len s)) nil) (t (digits s d 0)))))
+               (e (cond ((fx= c (len s)) 0) ((fx>= d (len s)) nil) (t (digits-clamp s d 0)))))
           (if (or (null e) (fx< (fx+ (fx- (fx- b a) 2) frac) 1))
             nil
             (let ((v (nearest-f64 (cdr r2) (- (if (and (fx< c (len s)) (fx= (byte s (fx- d 1)) 45)) (- 0 e) e) (* 4 frac)))))
@@ -423,6 +441,17 @@
   (def parse-f64 ((s str)) -> any
     (let ((r (float-value s))) (if (or (null r) (not (u64< (u64-and (f64->bits (car r)) 9223372036854775807) 9218868437227405312))) nil (car r))))
 
+  ;; The strtod value of a token, possibly infinite or NaN, or nil for a bad token.
+  ;; Callers that validate the value afterwards use this, so that an infinite or
+  ;; NaN token is an invalid value like the shipped rt_ext_parse_f32 path, and not
+  ;; a bad token. A leading sign is part of the named value as well.
+  (def parse-f64-strtod ((s str)) -> any
+    (let ((r (float-value s)))
+      (if (not (null r))
+        (car r)
+        (named-float (bytes-ascii-downcase (sub s (sign-end s 0) (len s)))
+                     (and (fx> (len s) 0) (fx= (byte s 0) 45))))))
+
   ;; A DYN_EMB float, or nil. 0x and exactly 16 hex digits are the bits of a binary64 value, which is what the client of
   ;; ml.dyn_emb_rt sends. Another token is a decimal or C hex float, or an infinity or NaN by name. As in the C runtime, a value
   ;; that leaves the range is a bad token, while an infinity or NaN that the client wrote is left to the checks of the verb.
@@ -435,9 +464,30 @@
                 ((and (u64< (u64-and (f64->bits (car r)) 9223372036854775807) 9218868437227405312) (not (and (f64= (car r) 0.0) (cdr r)))) (car r))
                 (t nil))))))
 
-  ;; An infinity or NaN by name, or nil, built from bits so traps never see a divide.
+  ;; True when s from i to its end is a NaN payload in parentheses.
+  (def- nan-payload-p ((s str) (i i64)) -> bool
+    (and (fx< i (len s)) (fx= (byte s i) 40) (nan-payloadgo s (fx+ i 1) 0)))
+
+  ;; Walks a NaN payload of digits, letters and underscore up to the closing paren.
+  (def- nan-payloadgo ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i (len s))
+      nil
+      (let ((c (byte s i)))
+        (cond ((fx= c 41) (and (>= n 0) (fx= i (fx- (len s) 1))))
+              ((or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122))
+                   (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+               (nan-payloadgo s (fx+ i 1) (fx+ n 1)))
+              (t nil)))))
+
+  ;; An infinity or NaN by name, or nil, built from bits so traps never see a divide. A sign marks the result in either case.
   (def- named-float ((s str) (neg bool)) -> any
-    (case s (("inf" "infinity") (if neg (bits->f64 18442240474082181120) (bits->f64 9218868437227405312))) ("nan" (bits->f64 9221120237041090560)) (else nil)))
+    (cond ((or (equal s "inf") (equal s "infinity"))
+           (if neg (bits->f64 18442240474082181120) (bits->f64 9218868437227405312)))
+          ((equal s "nan")
+           (if neg (bits->f64 18444492273895866368) (bits->f64 9221120237041090560)))
+          ((and (fx>= (len s) 5) (equal (sub s 0 4) "nan(") (nan-payload-p s 3))
+           (if neg (bits->f64 18444492273895866368) (bits->f64 9221120237041090560)))
+          (t nil)))
 
   ;; True when v rounds to a finite binary32 value. The bound is the midpoint between the largest one and 2^128.
   (def f32-finite-p ((v f64)) -> bool
