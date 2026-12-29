@@ -507,8 +507,10 @@
   (let* ((i i64 (call-leaf am_anim_s_pick_detent pos vel decel detents))
          (target f64 (load-f64 detents (* i 8))))
     (if (= (call-leaf finite target) 0) (return 65535))
-    (if (not (ptr-null? index)) (ptr-put-u32! index 0 (bit-and i 0xffffffff)))
-    (return (call-leaf am_anim_s_spring_start eng node_id prop_kind value_format pos vel target cfg))))
+    (let ((h i64 (call-leaf am_anim_s_spring_start eng node_id prop_kind value_format pos vel target cfg)))
+      (if (= h 65535) (return 65535))
+      (if (not (ptr-null? index)) (ptr-put-u32! index 0 (bit-and i 0xffffffff)))
+      (return h))))
 
 ;; A hero tolerance as f32, or 0.001 when it's zero there.
 (def- hero-eps ((eps f64)) -> f32

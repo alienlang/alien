@@ -1020,6 +1020,34 @@
     (c-free tmp) (c-free o) (c-free idxp) (c-free det) (c-free sc) (c-free dc) (c-free eng)
     0))
 
+;; Snap-detent stores the detent index only when spring_start succeeded.
+(def- test-snap-spring-failure-preserves-index ((fp int)) -> i64 (!io !ffi)
+  (let* ((eng (c-calloc 1 (c-anim-sizeof))) (cfg (c-calloc 1 40)) (bad (c-calloc 1 40))
+         (det (c-calloc 3 8)) (idxp (c-calloc 1 4)) (sc (c-calloc 1 40)))
+    (ffi-write-f64 det 0 100.0) (ffi-write-f64 det 8 420.0) (ffi-write-f64 det 16 780.0)
+    (c-anim-init eng) (c-anim-sp-preset 0 cfg)
+    ;; Invalid spring config: spring_start fails after the detent is picked.
+    (wr-spring! bad -10.0 5.0 1.0 0.01 0.01)
+    (ffi-write-i32 idxp 0 -559038737)
+    (check! fp (fx= (c-anim-snap-det eng 7 25 0 420.0 60.0 0.998 det 3 bad idxp) 65535) "snap bad cfg: invalid")
+    (check! fp (fx= (ffi-read-u32 idxp 0) 3735928559) "snap bad cfg: *index untouched")
+    ;; Success: the chosen index is stored, and a NULL index still succeeds.
+    (ffi-write-i32 idxp 0 -559038737)
+    (let ((h (c-anim-snap-det eng 8 25 0 420.0 60.0 0.998 det 3 cfg idxp)))
+      (check! fp (and (h-valid? h) (fx= (ffi-read-u32 idxp 0) 1)) "snap ok: index 1")
+      (c-anim-cancel eng h))
+    (let ((hn (c-anim-snap-det eng 9 25 0 420.0 60.0 0.998 det 3 cfg 0)))
+      (check! fp (h-valid? hn) "snap ok: NULL index")
+      (c-anim-cancel eng hn))
+    ;; Full engine: 64 running springs refuse the snap spring.
+    (fill-64-springs fp eng sc 0)
+    (check! fp (fx= (c-anim-active-cnt eng) 64) "snap full: 64 active")
+    (ffi-write-i32 idxp 0 -559038737)
+    (check! fp (fx= (c-anim-snap-det eng 99 25 0 420.0 60.0 0.998 det 3 cfg idxp) 65535) "snap full: invalid")
+    (check! fp (fx= (ffi-read-u32 idxp 0) 3735928559) "snap full: *index untouched")
+    (c-free sc) (c-free idxp) (c-free det) (c-free bad) (c-free cfg) (c-free eng)
+    0))
+
 ;; Test hero bounds, moderate limits, OOR slot IDs, partial writes on failure, to_fixed ties, and total_ticks.
 (def- test-hero-slots-and-ticks ((fp int)) -> i64 (!io !ffi)
   (let* ((n (c-anim-sizeof)) (eng (c-calloc 1 n)) (cfg (c-calloc 1 40)) (dc (c-calloc 1 56))
@@ -1144,6 +1172,7 @@
     (test-spring-tick fp)
     (test-preset-and-decay-bounds fp)
     (test-rates-and-snap-refusal fp)
+    (test-snap-spring-failure-preserves-index fp)
     (test-hero-slots-and-ticks fp)
     (test-slot-model fp)
     (let ((fails (ffi-read-i32 fp 0)) (sz (c-anim-sizeof)))

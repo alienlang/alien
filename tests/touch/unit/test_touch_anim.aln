@@ -488,7 +488,7 @@
         (let-mv ((pos (ptr f64 mut)) (vel (ptr f64 mut))) (call-leaf mix-state addr)
           (let-mv ((index (ptr u32 mut)) (ignored i64)) (call-leaf mix-index addr)
             (let ((h i64 (call-leaf am_anim_mix eng in buf pos vel index 20000)))
-              (return (linux-syscall 93 (if (= h 0xa6009a3cf26b382d) 0 11))))))))))
+              (return (linux-syscall 93 (if (= h 0x5befe70aa9f7fb05) 0 11))))))))))
 
 ;; Serialize the small list of quoted Typed Alien-S entry definitions.
 (def- leaf-source ((forms (list any))) -> str
@@ -517,8 +517,9 @@
   (print (cat "[SKIP] " reason))
   1)
 
-;; The signed decimal representation of pinned hash a6009a3cf26b382d, computed before the slice guards changed.
-(def- mix-hash () -> str "-6485013876857685971")
+;; The signed decimal representation of pinned hash 5befe70aa9f7fb05. Snap-detent now keeps *index untouched
+;; when spring_start fails, so the 20,000-call mix hashes differently where a failed snap used to clobber it.
+(def- mix-hash () -> str "6624767609872579333")
 
 ;; Wasm host glue passes byte views, including the ABI values a well-typed leaf cannot construct internally.
 (def- wasm-mix-js () -> str
