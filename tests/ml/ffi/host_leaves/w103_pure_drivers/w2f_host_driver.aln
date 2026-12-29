@@ -20,7 +20,7 @@
 (extern-c h2d-last-dev "w103_h2d_last_dev" () -> i64)
 (extern-c h2d-val "w103_h2d_val" ((i i64)) -> i64)
 
-;; Production runtime functions exposed via w103_ assembler aliases from alien_ml_rt.c.
+;; Production runtime functions exposed via w103_ symbol aliases from alien_ml_rt.c.
 (extern-c rt-make-handle "w103_rt_make_handle" ((slot i32) (gen u32)) -> u64)
 (extern-c rt-tts-run-verb "w103_rt_tts_run_verb"
   ((st c-ptr) (v i32) (argv c-ptr) (argc i32) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)

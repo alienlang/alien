@@ -47,7 +47,7 @@
           ((equal e "sizeof(((RtOtState *)0)->fn)") (collect-queries (cdr es) (cons "fieldsize RtOtState.fn" acc)))
           (t (collect-queries (cdr es) (cons e acc)))))))
 
-  ;; Static runtime symbols to expose via w103_ assembler aliases.
+  ;; Static runtime symbols to expose via w103_ symbol aliases.
   (def caller-rt-syms () -> (list str) (collect-syms (rt-names) nil))
 
   ;; DWARF/macro queries required to populate C8B_RT_LAYOUT.
