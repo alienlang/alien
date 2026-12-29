@@ -2436,23 +2436,6 @@
                  (append cmd (cons "--call" (cons (car case1) args))) nil "ORACLE_FIXTURE_OK" tally)))
       (run-compression-fixtures repo-dir cmd label (cdr cases) t1))))
 
-;; Builds a native suite per optimization mode and reuses it for the pure cases and oracle fixtures.
-(def run-compression-native (repo-dir alien tmp-dir name file cases modes tally) (!io !fs-ro !exec)
-  (if (null modes) tally
-    (let* ((mode (car modes))
-           (label (cat name " " (mode-label mode)))
-           (bin (sh/path-join tmp-dir (cat name "_" (str mode))))
-           (opts (mode-flags mode))
-           (built (run-marker-check repo-dir (cat label " build")
-                    (append (list alien (car opts))
-                      (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)) nil nil tally))
-           (cmd (cons bin (cdr opts)))
-           (checked (if (sh/file-p bin)
-                      (run-compression-fixtures repo-dir cmd label cases
-                        (run-marker-check repo-dir label (append cmd (list "--call" "main")) nil "ALL_TESTS_PASSED" built))
-                      built)))
-      (run-compression-native repo-dir alien tmp-dir name file cases (cdr modes) checked))))
-
 ;; Runs the AArch64 fixtures only when the normal AArch64 suite successfully built its test binary.
 (def run-compression-a64-fixtures (repo-dir tmp-dir name qemu cases tally) (!io !fs-ro !exec)
   (let ((bin (sh/path-join tmp-dir (cat name "_a64"))))
@@ -2643,22 +2626,23 @@
                         (list "dictionary-fixture" "zstd-dict.zst" "zstd-dict.expected" "zstd-trained.dict")
                         (list "dictionary-fixture" "zstd-raw-dict.zst" "zstd-raw-dict.expected" "zstd-raw.dict"))
                   (list (list "fixture" "lz4-checked.lz4" "lz4-checked.expected"))))
-         (bounded (if (equal kind "lz4")
-                    (run-peak-live-cases-rt repo-dir alien tmp-dir "lz4 empty block allocation" file
-                      (list "--strict-types" "--caps" "none") (list "empty-block-allocation")
-                      "LZ4_EMPTY_BLOCKS_OK" (mem-limits 2097151 2097151 0) (all-modes) tally)
-                    tally))
-         (done (->> bounded
+         (bounds (if (equal kind "zstd")
+                   (list 'peak "zstd joined output" (all-modes)
+                         (list (cons "joined-mixed-start-allocation" (mem-limits 160000000 265000000 0))
+                               (cons "joined-small-output-memory" (mem-limits 8388608 16777216 0)) "joined-declared-bomb-memory")
+                         "ZSTD_JOINED_BOUNDS_OK" (mem-limits 16777216 260000000 0))
+                   (list 'peak "lz4 empty block allocation" (all-modes) (list "empty-block-allocation")
+                         "LZ4_EMPTY_BLOCKS_OK" (mem-limits 2097151 2097151 0))))
+         (done (->> tally
                  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
                    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path kind)
                          "--bin" (sh/path-join tmp-dir (cat kind "_core"))) nil nil)
-                 (run-compression-native repo-dir alien tmp-dir name file cases (all-modes))
+                 (run-shared-rows repo-dir alien tmp-dir name file (list "--strict-types" "--caps" "none")
+                   (list (list 'call name (all-modes) "main" nil "ALL_TESTS_PASSED") (list 'fixtures name (all-modes) cases) bounds))
                  (run-pure-a64 repo-dir alien tmp-dir name file)
                  (run-compression-a64-fixtures repo-dir tmp-dir name qemu cases)
                  (run-modes-call repo-dir alien (cat name " deterministic mutations") "tests/stdlib/codec/compression/compression_mutations_test.aln"
                    (list "--strict-types" "--caps" "none") (cat kind "-mutations") nil "COMPRESSION_MUTATIONS_OK" (all-modes))
-                 (run-modes-call repo-dir alien (cat name " scale and bomb") "tests/stdlib/codec/compression/compression_scale_test.aln"
-                   (list "--strict-types" "--caps" "io,fs") (cat kind "-scale") nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
                  (run-peak-live-cases-rt repo-dir alien tmp-dir (cat name " r54 frame loops")
                    "tests/stdlib/codec/compression/compression_r54_regress_test.aln" (list "--strict-types" "--caps" "none")
                    (if (equal kind "zstd")
@@ -2672,14 +2656,15 @@
        ;; The full zstd_test.aln corpus, its 64.5 MiB bombs included, runs under the default 256 MiB (4096-page) compact Wasm32
        ;; heap cap at -O1, -O2 and -Os (3599-page peak), next to the small run-zstd-wasm32-4096p roundtrip.
        (->> done
+         (run-shared-rows repo-dir alien tmp-dir "zstd compression_scale" "tests/stdlib/codec/compression/compression_scale_test.aln"
+           (list "--strict-types" "--caps" "io,fs")
+           (list (list 'call "zstd scale and bomb" (list 'o1 'o2) "zstd-scale" nil "COMPRESSION_SCALE_OK")
+                 (list 'call "zstd size scan stops at a doomed frame" (list 'o1 'o2) "zstd-scan-bombs" nil "COMPRESSION_SCALE_OK zstd scan")
+                 (list 'call "zstd frame past 2^28 bytes" (all-modes) "zstd-sparse-cursor" nil "COMPRESSION_SCALE_OK")))
          (run-zstd-wasm32-4096p repo-dir alien tmp-dir)
          (run-zstd-wasm32-small-output repo-dir alien tmp-dir)
          (run-pure-wasm32-compact repo-dir alien tmp-dir name file)
          (run-zstd-wasm32-corpus-os repo-dir alien tmp-dir name)
-         (run-peak-live-cases-rt repo-dir alien tmp-dir "zstd joined output" file (list "--strict-types" "--caps" "none")
-           (list (cons "joined-mixed-start-allocation" (mem-limits 160000000 265000000 0))
-                 (cons "joined-small-output-memory" (mem-limits 8388608 16777216 0)) "joined-declared-bomb-memory")
-           "ZSTD_JOINED_BOUNDS_OK" (mem-limits 16777216 260000000 0) (all-modes))
          (run-zstd-fse-enc repo-dir alien tmp-dir)
          (run-zstd-rfc8878-parity repo-dir alien tmp-dir)
          (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked")
@@ -2698,13 +2683,11 @@
          (run-a64-cases repo-dir alien tmp-dir "zstd_malformed" "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln"
            (list "main") "ZSTD_MALFORMED_MATRIX_OK")
          (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_malformed"
-           "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")
-         (run-modes-call repo-dir alien "zstd size scan stops at a doomed frame" "tests/stdlib/codec/compression/compression_scale_test.aln"
-           (list "--strict-types" "--caps" "io,fs") "zstd-scan-bombs" nil "COMPRESSION_SCALE_OK zstd scan" (list 'o1 'o2))
-         (run-modes-call repo-dir alien "zstd frame past 2^28 bytes" "tests/stdlib/codec/compression/compression_scale_test.aln"
-           (list "--strict-types" "--caps" "io,fs") "zstd-sparse-cursor" nil "COMPRESSION_SCALE_OK" (all-modes))))
+           "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln")))
       ((equal kind "lz4")
        (->> done
+         (run-modes-call repo-dir alien "lz4 scale and bomb" "tests/stdlib/codec/compression/compression_scale_test.aln"
+           (list "--strict-types" "--caps" "io,fs") "lz4-scale" nil "COMPRESSION_SCALE_OK" (list 'o1 'o2))
          (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked")
          (run-line-check repo-dir "lz4 frame and block malformed matrix"
            (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
@@ -3549,16 +3532,22 @@
         (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
         (cons (car tally) (fx+ (cdr tally) 1))))))
 
+;; The (name . limits) of one entry of a case list: a plain name takes the limits of its row.
+(def- peak-case (entry limits)
+  (if (pairp entry) entry (cons entry limits)))
+
+;; The check name of one (name . limits) case.
+(def- peak-case-desc (label case1)
+  (cat label " " (limits-text (cdr case1)) " " (car case1)))
+
 ;; Runs every case function in fns with command prefix cmd (a binary plus runtime flags), one fresh process (and
 ;; heap) each; an entry (name . case-limits) overrides limits for that case.
 (def run-peak-live-case-list (cmd label fns marker limits tally) (!io !fs-ro !exec)
   (if (null fns)
     tally
-    (let* ((own (pairp (car fns)))
-           (fn (if own (car (car fns)) (car fns)))
-           (lim (if own (cdr (car fns)) limits)))
+    (let ((c (peak-case (car fns) limits)))
       (run-peak-live-case-list cmd label (cdr fns) marker limits
-        (run-peak-live-case cmd (cat label " " (limits-text lim) " " fn) fn marker lim tally)))))
+        (run-peak-live-case cmd (peak-case-desc label c) (car c) marker (cdr c) tally)))))
 
 ;; Runs case function fn of file at -O1 with every call of callee traced, requiring exit 0, marker and exactly want calls.
 ;; This shows which branch gave a result that looks the same from every branch, without measuring time. A traced call
@@ -3596,81 +3585,97 @@
                   built)))
       (run-peak-live-cases repo-dir alien tmp-dir label file extra fns marker limits (cdr modes) ran))))
 
-;; Like run-peak-live-cases, but builds with the mode's optimization flag only and passes its remaining flags (the
-;; GC64K --gc-size 65536) to each case process: a --bin build does not keep a compile-time --gc-size.
-(def run-peak-live-cases-rt (repo-dir alien tmp-dir label file extra fns marker limits modes tally) (!io !fs-ro !exec)
+;; Rows that share the binaries of one test file. A row is one of
+;;   (call label modes fn tail marker)        run fn with the arguments tail, as run-modes-call does
+;;   (peak label modes fns marker limits)     bound the heap of each case of fns, as run-peak-live-cases does
+;;   (fixtures label modes cases)             run each checked-in fixture, as run-compression-fixtures does
+
+;; The names of the checks that row makes in the mode of lbl (its label and mode label), given the cases xs of a peak or
+;; fixtures row.
+(def- shared-row-descs (row lbl xs)
+  (cond
+    ((eq (car row) 'call) (list lbl))
+    ((null xs) nil)
+    (t (cons (if (eq (car row) 'peak) (peak-case-desc lbl (peak-case (car xs) (nth 5 row))) (cat lbl " " (cadr (car xs))))
+             (shared-row-descs row lbl (cdr xs))))))
+
+;; Fails every check of descs because the build at flag opt failed, so no check that needed it drops out of the log.
+(def- fail-unbuilt (descs opt tally) !io
+  (if (null descs)
+    tally
+    (progn
+      (print (cat "[FAIL] " (car descs) ": not run, the " opt " build failed"))
+      (fail-unbuilt (cdr descs) opt (cons (car tally) (fx+ (cdr tally) 1))))))
+
+;; True when some row runs in a mode of optimization flag opt.
+(def- shared-opt-used-p (opt rows)
+  (and (pairp rows) (or (mode-opt-seen-p opt (nth 2 (car rows))) (shared-opt-used-p opt (cdr rows)))))
+
+;; Builds file into dir once per flag of opts that rows use, each build a check of its own. Returns (builds . tally)
+;; with one (opt bin ok) per build, where ok needs exit 0 and a binary: a file alone may be left from another build.
+(def- shared-builds (repo-dir alien label file extra dir opts rows acc tally) (!io !fs-ro !exec)
+  (cond
+    ((null opts) (cons acc tally))
+    ((not (shared-opt-used-p (car opts) rows))
+     (shared-builds repo-dir alien label file extra dir (cdr opts) rows acc tally))
+    (t
+     (let* ((opt (car opts))
+            (bin (sh/path-join dir (cat (sh/basename file) opt)))
+            (r (sh/exec-in-dir repo-dir nil
+                 (append (list alien opt) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin))) ""))
+            (res (if (and (fx= (at r 0) 0) (not (sh/file-p bin))) (vec 1 (at r 1) (cat (at r 2) "the build wrote no binary")) r)))
+       (shared-builds repo-dir alien label file extra dir (cdr opts) rows
+         (cons (list opt bin (fx= (at res 0) 0)) acc)
+         (check-exec-result (cat label " " opt " build") res nil nil tally))))))
+
+;; The (opt bin ok) entry of flag opt, which shared-builds made for every flag that a row uses.
+(def- shared-build-of (opt builds)
+  (if (equal (car (car builds)) opt) (car builds) (shared-build-of opt (cdr builds))))
+
+;; Runs the remaining modes of one row, each check in a fresh process of the binary for its flag. A GC64K mode passes
+;; --gc-size to the process, which gives the same nursery as a build with that flag (see mode-exec). The main run of a
+;; timing file waits for the end of the pool in dir alone (see alone-files), unless alone is "".
+(def- run-shared-row (repo-dir alien file extra alone builds row modes tally) (!io !fs-ro !exec !try)
   (if (null modes)
     tally
     (let* ((m (car modes))
            (flags (mode-flags m))
-           (lbl (cat label " " (mode-label m)))
-           (bin (sh/path-join tmp-dir (cat "peakrt_" (str (len modes)) "_" (sh/basename file) ".bin")))
-           (built (run-marker-check repo-dir (cat lbl " build")
-                    (append (list alien (car flags)) (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin)))
-                    nil nil tally))
-           (ran (if (sh/file-p bin)
-                  (run-peak-live-case-list (cons bin (cdr flags)) lbl fns marker limits built)
-                  built)))
-      (run-peak-live-cases-rt repo-dir alien tmp-dir label file extra fns marker limits (cdr modes) ran))))
+           (lbl (cat (nth 1 row) " " (mode-label m)))
+           (build (shared-build-of (car flags) builds))
+           (cmd (cons (nth 1 build) (cdr flags))))
+      (run-shared-row repo-dir alien file extra alone builds row (cdr modes)
+        (cond
+          ((not (nth 2 build)) (fail-unbuilt (shared-row-descs row lbl (nth 3 row)) (car flags) tally))
+          ((eq (car row) 'peak) (run-peak-live-case-list cmd lbl (nth 3 row) (nth 4 row) (nth 5 row) tally))
+          ((eq (car row) 'fixtures) (run-compression-fixtures repo-dir cmd lbl (nth 3 row) tally))
+          ((not (eq (car row) 'call)) (error (cat "unknown shared row kind " (format-sexp (car row)))))
+          ((and (fx> (len alone) 0) (equal (nth 3 row) "main") (null (nth 4 row)))
+           (alone-queue-modes repo-dir alien (nth 1 row) file extra (nth 5 row) (list m) alone tally))
+          (t (run-marker-check repo-dir lbl (append cmd (cons "--call" (cons (nth 3 row) (nth 4 row)))) nil (nth 5 row) tally)))))))
 
-;; Runs the four h2_ws_regress allocation cases for one mode against shared binary bin, threading the tally.
-;; Each case runs in its own fresh process under --gc-stats with the original marker and limits.
-(def- run-h2ws-regress-cases-list (bin gc-flags mode-label cases tally) (!io !fs-ro !exec)
-  (if (null cases)
+;; Runs the remaining rows in order.
+(def- run-shared-row-list (repo-dir alien file extra alone builds rows tally) (!io !fs-ro !exec !try)
+  (if (null rows)
     tally
-    (let* ((c (car cases))
-           (case-label (nth 0 c))
-           (fn (nth 1 c))
-           (marker (nth 2 c))
-           (limits (nth 3 c))
-           (lbl (cat case-label " " mode-label))
-           (desc (cat lbl " " (limits-text limits) " " fn))
-           (cmd (cons bin gc-flags)))
-      (run-h2ws-regress-cases-list bin gc-flags mode-label (cdr cases)
-        (run-peak-live-case cmd desc fn marker limits tally)))))
+    (run-shared-row-list repo-dir alien file extra alone builds (cdr rows)
+      (run-shared-row repo-dir alien file extra alone builds (car rows) (nth 2 (car rows)) tally))))
 
-;; Runs main plus the four allocation cases in each remaining mode against the shared O1/O2 binaries.
-;; A failed build still fails main in each of its modes and skips its cases, as the separate rows did.
-(def- run-h2ws-regress-modes-in (repo-dir modes bin-o1 bin-o2 tally) (!io !fs-ro !exec)
-  (if (null modes)
-    tally
-    (let* ((m (car modes))
-           (flags (mode-flags m))
-           (bin (if (equal (car flags) "-O1") bin-o1 bin-o2))
-           (gc-flags (cdr flags))
-           (mode-label (mode-label m))
-           (main-desc (cat "h2_ws_regress review-finding reproducers" " " mode-label))
-           (main-res (sh/exec-in-dir repo-dir nil (append (list bin "--call" "main") gc-flags) ""))
-           (t1 (check-exec-result main-desc main-res "ALL_TESTS_PASSED" nil tally))
-           (cases (list
-             (list "h2_ws_regress Huffman limit allocation" "huff-alloc" "H2WS_HUFF_ALLOC_OK" (mem-limits 16777216 33554432 0))
-             (list "h2_ws_regress per-encoder setup allocation (256 encoders)" "enc-alloc" "H2WS_ENC_ALLOC_OK" (mem-limits 1048576 8388608 0))
-             (list "h2_ws_regress warmed-encoder pair-table allocation (64 warmed encoders)" "enc-warm-alloc" "H2WS_ENC_WARM_ALLOC_OK" (mem-limits 1048576 8388608 0))
-             (list "h2_ws_regress pending SETTINGS O(1) queue allocation (2500 pipelined)" "pendq-alloc" "H2WS_PENDQ_ALLOC_OK" (mem-limits 4194304 33554432 0))))
-           (t2 (if (not (sh/file-p bin))
-                 t1
-                 (run-h2ws-regress-cases-list bin gc-flags mode-label cases t1))))
-      (run-h2ws-regress-modes-in repo-dir (cdr modes) bin-o1 bin-o2 t2))))
+;; Builds file once per optimization level with the CLI flags extra and runs every row on those binaries: one build
+;; where run-modes, run-modes-call and run-peak-live-cases-rt would each compile the same file again. Use it when a file
+;; has more than one row with the same flags. Rows whose modes never repeat a level gain nothing among themselves: they run
+;; as plain --run commands, whose executables the CLI keeps (tools/alien_cli/xa_cli_run_cache.aln). The binaries stay in
+;; place between runs, so file must not write beside or read argv[0]. A failed build fails each check of each row that
+;; needed it.
+(def run-shared-rows (repo-dir alien tmp-dir label file extra rows tally) (!io !fs-ro !exec !try)
+  (let* ((alone (if (alone-file-p file (alone-files)) (alone-dir) ""))
+         (dir (if (fx> (len alone) 0) alone tmp-dir))
+         (built (shared-builds repo-dir alien label file extra dir (list "-O1" "-O2" "-Os") rows nil tally)))
+    (run-shared-row-list repo-dir alien file extra alone (car built) rows (cdr built))))
 
-;; Builds h2_ws_regress_test.aln once per optimization level and runs main plus the four allocation
-;; peak-live cases in every mode, each in a fresh process with the original labels, markers and limits.
-;; A --bin build with -O1/-O2 carries no compile-time --gc-size, so GC modes pass --gc-size 65536 at
-;; startup exactly as the direct --run form forwarded it; the suite is pure (--caps none) with no writes
-;; beside argv[0], so fresh-process reuse isolates heaps exactly as the per-mode builds did.
-(def- run-h2ws-regress-shared (repo-dir alien tmp-dir modes tally) (!io !fs-ro !exec)
-  (let* ((file "tests/stdlib/net/h2_ws_regress_test.aln")
-         (extra (list "--strict-types" "--caps" "none"))
-         (bin-o1 (sh/path-join tmp-dir "h2ws_regress_o1"))
-         (bin-o2 (sh/path-join tmp-dir "h2ws_regress_o2"))
-         (t1 (if (mode-opt-seen-p "-O1" modes)
-               (run-marker-check repo-dir "h2_ws_regress shared build -O1"
-                 (append (list alien "-O1") (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin-o1))) nil nil tally)
-               tally))
-         (t2 (if (mode-opt-seen-p "-O2" modes)
-               (run-marker-check repo-dir "h2_ws_regress shared build -O2"
-                 (append (list alien "-O2") (append extra (list "--lib-dir" "lib" "--file" file "--bin" bin-o2))) nil nil t1)
-               t1)))
-    (run-h2ws-regress-modes-in repo-dir modes bin-o1 bin-o2 t2)))
+;; Like run-peak-live-cases, but the plain and GC64K modes of one optimization level run the same binary, and a failed
+;; build fails its cases.
+(def run-peak-live-cases-rt (repo-dir alien tmp-dir label file extra fns marker limits modes tally) (!io !fs-ro !exec !try)
+  (run-shared-rows repo-dir alien tmp-dir label file extra (list (list 'peak label modes fns marker limits)) tally))
 
 ;; Section graph: strict zero-capability compile, native and GC64K parity, and AArch64 execution.
 (def run-graph (repo-dir alien tmp-dir tally) (!io !fs-ro !exec !try)
@@ -3823,22 +3828,21 @@
         "tests/stdlib/formats/pdf_text_w8t_test.aln" (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
       (run-pure-a64 repo-dir alien tmp-dir "pdf_text_w8t" "tests/stdlib/formats/pdf_text_w8t_test.aln")
       (run-pure-wasm32-compact repo-dir alien tmp-dir "pdf_text_w8t" "tests/stdlib/formats/pdf_text_w8t_test.aln")
-      (run-modes repo-dir alien "pdf_hostile crafted inputs (no raise, < 5 ms)" "tests/stdlib/formats/pdf_hostile_test.aln"
-        (list "--strict-types" "--caps" "io,try,fs-ro") "ALL_TESTS_PASSED" (all-modes))
+      (run-shared-rows repo-dir alien tmp-dir "pdf_hostile" "tests/stdlib/formats/pdf_hostile_test.aln" (list "--strict-types" "--caps" "io,try,fs-ro")
+        (list (list 'call "pdf_hostile crafted inputs (no raise, < 5 ms)" (all-modes) "main" nil "ALL_TESTS_PASSED")
+              (list 'call "pdf_hostile 4,000 mutated PDFs + 1,000 writer programs: no raise" (list 'o2 'o2gc) "fuzz" nil "PDF_FUZZ_ALL_OK")))
       (run-a64-file repo-dir alien tmp-dir nil "[SKIP] pdf_hostile aarch64 -O2: qemu-aarch64 not found" "pdf_hostile_a64" "pdf_hostile build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro") "tests/stdlib/formats/pdf_hostile_test.aln" "pdf_hostile aarch64 -O2 (qemu-aarch64)" "main-emulated" "ALL_TESTS_PASSED")
-      (run-modes repo-dir alien "pdf_r68 amplification regressions (< 5 ms)" "tests/stdlib/formats/pdf_r68_regress_test.aln"
-        (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R68_OK ALL_TESTS_PASSED" (all-modes))
+      (run-shared-rows repo-dir alien tmp-dir "pdf_r68" "tests/stdlib/formats/pdf_r68_regress_test.aln" (list "--strict-types" "--caps" "io,try,fs-ro")
+        (list (list 'call "pdf_r68 amplification regressions (< 5 ms)" (all-modes) "main" nil "PDF_R68_OK ALL_TESTS_PASSED")
+              (list 'peak "pdf_r68 1M q operators and 500k shown strings" (all-modes) (list "mem-qstack" "mem-chunks")
+                    "PDF_R68_MEM_OK" (mem-limits 16777216 4294967296 0))
+              (list 'peak "pdf_r68 text string output buffers" (all-modes) (list "mem-strings") "PDF_R68_MEM_OK" (mem-limits 16777216 34603008 0))))
       (run-modes repo-dir alien "pdf_r70 failed-decode and writer-limit regressions (loaded-runner ceilings)" "tests/stdlib/formats/pdf_r70_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R70_OK ALL_TESTS_PASSED" (all-modes))
-      (run-peak-live-cases-rt repo-dir alien tmp-dir "pdf_r68 1M q operators and 500k shown strings" "tests/stdlib/formats/pdf_r68_regress_test.aln"
-        (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-qstack" "mem-chunks") "PDF_R68_MEM_OK" (mem-limits 16777216 4294967296 0) (all-modes))
-      (run-peak-live-cases-rt repo-dir alien tmp-dir "pdf_r68 text string output buffers" "tests/stdlib/formats/pdf_r68_regress_test.aln"
-        (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-strings") "PDF_R68_MEM_OK" (mem-limits 16777216 34603008 0) (all-modes))
       (run-pdf-r68-a64 repo-dir alien tmp-dir)
       (run-a64-file repo-dir alien tmp-dir nil "[SKIP] pdf_r70 aarch64 -O2: qemu-aarch64 not found" "pdf_r70_a64" "pdf_r70 build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro") "tests/stdlib/formats/pdf_r70_regress_test.aln" "pdf_r70 aarch64 -O2 (qemu-aarch64)" "main-emulated" "PDF_R70_OK ALL_TESTS_PASSED")
       (run-modes repo-dir alien "pdf_scale 200-page report, 2k pages, 200k objects, 120k ops, 16 MiB inflate"
         "tests/stdlib/formats/pdf_scale_test.aln" (list "--strict-types" "--caps" "io") "PDF_SCALE_OK" (list 'o2))
-      (run-pdf-fuzz repo-dir alien)
       (run-pdf-oracle repo-dir alien keep)
       (run-pdf-oracle-a64 repo-dir alien tmp-dir keep))))
 
@@ -3876,13 +3880,6 @@
         (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types " (if o2 "-O2" "--check-only"))
           (append (list alien "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" (lib-mod-path name)) mode)
           nil nil tally)))))
-
-;; The fuzzers of tests/stdlib/formats/pdf_hostile_test.aln at -O2 and -O2 GC64K on one shared binary:
-;; 4,000 mutated files and 1,000 random writer programs.
-(def run-pdf-fuzz ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
-  (run-modes-call repo-dir alien "pdf_hostile 4,000 mutated PDFs + 1,000 writer programs: no raise"
-    "tests/stdlib/formats/pdf_hostile_test.aln" (list "--strict-types" "--caps" "io,try,fs-ro") "fuzz" nil
-    "PDF_FUZZ_ALL_OK" (list 'o2 'o2gc) tally))
 
 ;; Build a --strict-types dw suite (default capabilities) for AArch64 -O2 and run it under qemu-aarch64 when available.
 (def run-dw-a64 (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
@@ -4883,12 +4880,6 @@
       (t (progn (print (cat "[FAIL] scicomp_oracle (exit " (str (at res 0)) ")")) (print (s/rstrip-nl out))
                 (cons (car tally) (fx+ (cdr tally) 1)))))))
 
-;; Runs the 50,000-trial vision hostile mutation fuzz suite in modes, sharing one binary per level.
-(def- run-vision-fuzz50k ((repo-dir str) (alien str) modes (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
-  (run-modes-call repo-dir alien "vision_hostile 50,000 mutated trials: 0 raises"
-    "tests/stdlib/media/vision_hostile_test.aln" (list "--strict-types" "--caps" "io,try") "fuzz50k" nil
-    "FUZZ50K_PASSED" modes tally))
-
 ;; Runs the live NumPy/SciPy differential oracle for vision at -O2 ([SKIP] uncounted if python3/numpy absent).
 (def- run-vision-oracle ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let* ((argv (list alien "-O2" "--lib-dir" "lib" "--file" "tests/stdlib/media/vision_oracle_test.aln" "--run" "main"))
@@ -5438,7 +5429,10 @@
       (ra run-modes "stdlib_result_recovery --caps none" "tests/core/stdlib_result_recovery_test.aln" ("--caps" "none") "(t t t t t t)" all)
       (ra run-modes "stdlib_macros --strict-types --caps none" "tests/core/stdlib_macros_strict_test.aln" strict "(t t t t t t t t t t)" all)
       (ra run-modes "prof --strict-types --caps none" "tests/prof_test.aln" strict "\"PROF_TESTS_PASSED " all)
-      (ra run-modes "lsp --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "lsp" "tests/stdlib/text/lsp_test.aln" strict
+        ((call "lsp --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (call "lsp index-mini --strict-types --caps none" all "index-mini" ("--file-arg" "bench/mini_alien.aln") "ALL_TESTS_PASSED")
+          (call "lsp index-result --strict-types --caps none" all "index-result" ("--file-arg" "lib/result.aln") "ALL_TESTS_PASSED")))
       (ra run-opt-fallback-dual "devtools.lsp_util" "lib/devtools/lsp_util.aln")
       (ra run-modes "lsp_util_w8r Wave-8R SWAR/wire/URI/EditRope parity --strict-types --caps none"
         "tests/stdlib/text/lsp_util_w8r_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -5448,10 +5442,6 @@
         "tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "otel_sdk_perf_regress" "tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln")
       (rat run-pure-wasm32-compact "otel_sdk_perf_regress" "tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln")
-      (ra run-modes-call "lsp index-mini --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "index-mini"
-        ("--file-arg" "bench/mini_alien.aln") "ALL_TESTS_PASSED" all)
-      (ra run-modes-call "lsp index-result --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "index-result"
-        ("--file-arg" "lib/result.aln") "ALL_TESTS_PASSED" all)
       (rat run-reject-check "rej_str_sortints_f64.aln" "str/sort-ints rejects (list f64)"
         "(import str :as s)\n(def main () (s/sort-ints (list 1.5 2.5)))\n" "expected (list int), got (list f64)")
       (rat run-reject-check "rej_bench_medi64_f64.aln" "bench/median-i64 rejects (list f64)"
@@ -5550,9 +5540,9 @@
       (rat run-pure-a64 "deflate_huff_plan" "tests/stdlib/codec/compression/deflate_huff_plan_test.aln")
       (rat run-pure-wasm32-compact "deflate_huff_plan" "tests/stdlib/codec/compression/deflate_huff_plan_test.aln")
       (rat run-pdf-compiles ("deflate_stream"))
-      (ra run-modes "deflate_stream --strict-types --caps none" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-peak-live-cases-rt "deflate_stream bounded copy-volume (32k 1B stored + interleaved)" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict
-        ("sandbox-bounded") "SANDBOX_BOUNDED_OK" (mem 4194304 1073741824 0) all)
+      (rat run-shared-rows "deflate_stream" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict
+        ((call "deflate_stream --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (peak "deflate_stream bounded copy-volume (32k 1B stored + interleaved)" all ("sandbox-bounded") "SANDBOX_BOUNDED_OK" (mem 4194304 1073741824 0))))
       (rat run-reject-check "deflate_stream_replay_reject.aln" "deflate_stream consumed ZlibStream replay rejected at compile time"
         "(import deflate_stream :as ds)\n(def main () -> i64\n  (let* (((s0 ds/ZlibStream) (ds/zlib-stream-init \"\" 0 0 16))\n         ((s1 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16))\n         ((s2 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16)))\n    (fx+ (ds/zlibstep-status (ds/zlib-stream-out s1)) (ds/zlibstep-status (ds/zlib-stream-out s2)))))\n"
         "Uniqueness error")
@@ -5577,11 +5567,10 @@
         (o1 o2))
       (ra run-modes-call "deflate O(n) sticky-rescan in-process ratio (t8192 < 3*t8191)" "tests/stdlib/codec/compression/deflate_bomb_time.aln"
         ("--strict-types" "--caps" "io") "sticky-rescan-ratio" nil "STICKY_RESCAN_OK" (o2))
-      (ra run-modes "compression_r54 frame/member joins --strict-types --caps none" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" strict
-        "COMPRESSION_R54_OK ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "compression_r54" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" strict
+        ((call "compression_r54 frame/member joins --strict-types --caps none" all "main" nil "COMPRESSION_R54_OK ALL_TESTS_PASSED")
+          (peak "compression_r54 tiny gzip members" all ("gzip-many") "COMPRESSION_R54_OK" (mem 25165824 3200000000 0))))
       (rat run-pure-a64 "compression_r54" "tests/stdlib/codec/compression/compression_r54_regress_test.aln")
-      (rat run-peak-live-cases-rt "compression_r54 tiny gzip members" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" strict ("gzip-many")
-        "COMPRESSION_R54_OK" (mem 25165824 3200000000 0) all)
       (rat run-a64-cases "compression_r54_gzip" "tests/stdlib/codec/compression/compression_r54_regress_test.aln" ("gzip-many") "COMPRESSION_R54_OK")
       (rat run-deflate-oom) (rat run-deflate-wasm32-1024p) (rat run-named-checked-codec "gzip_checked")))
     (only "gzip_checked" '((rat run-named-checked-codec "gzip_checked")))))
@@ -5876,13 +5865,14 @@
       (r run-marker-check "data.csv_par aarch64 -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--caps" "none" "--strict-types" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux"
           "--lib-dir" "lib" "--file" "lib/data/csv_par.aln") nil nil)
-      (ra run-modes "csv --strict-types --caps none" "tests/stdlib/formats/csv_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "csv" "tests/stdlib/formats/csv_test.aln" strict
+        ((call "csv --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (call "csv hard allocation ceilings" (o2) "main-caps" nil "CSV_CAPS_OK")))
       (ra run-modes "csv parallel randomized, split, BOM, and hostile parity" "tests/stdlib/formats/json/csv_par_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "csv" "tests/stdlib/formats/csv_test.aln")
       (rat run-pure-wasm32-compact "csv" "tests/stdlib/formats/csv_test.aln")
       (rat run-pure-wasm32-opts "csv_par" "tests/stdlib/formats/json/csv_par_test.aln"
         ("--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "8192") " compact/no-tail-call" "_cmp")
-      (ra run-modes-call "csv hard allocation ceilings" "tests/stdlib/formats/csv_test.aln" strict "main-caps" nil "CSV_CAPS_OK" (o2))
       (ra run-modes "csv 100k rows in <100 ms" "tests/stdlib/formats/csv_scale_test.aln" ("--strict-types" "--caps" "io") "CSV_SCALE_OK" (o2))))
     (section-row-template)
     ;; Section glob: zero-caps compile check of text.glob, pure suite in every mode and on AArch64, and ReDoS timing guard.
@@ -5910,7 +5900,9 @@
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run") nil nil)
-      (ra run-modes "xml --strict-types --caps none" "tests/stdlib/formats/markup/xml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "xml" "tests/stdlib/formats/markup/xml_test.aln" strict
+        ((call "xml --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (call "xml hard allocation ceilings" (o2) "main-caps" nil "XML_CAPS_OK")))
       (ra run-modes "xml swar parity --strict-types --caps none" "tests/stdlib/formats/markup/xml_swar_parity_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "xml_swar_parity" "tests/stdlib/formats/markup/xml_swar_parity_test.aln")
       (rat run-pure-wasm32-compact "xml_swar_parity" "tests/stdlib/formats/markup/xml_swar_parity_test.aln")
@@ -5920,7 +5912,6 @@
       (ra run-modes "xml r50 VersionNum 1.x and attribute node budget" "tests/stdlib/formats/markup/xml_r50_regress_test.aln" strict "XML_R50_OK" all)
       (rat run-pure-a64 "xml" "tests/stdlib/formats/markup/xml_test.aln") (rat run-pure-a64 "xml_r50" "tests/stdlib/formats/markup/xml_r50_regress_test.aln")
       (rat run-pure-wasm32-compact "xml" "tests/stdlib/formats/markup/xml_test.aln")
-      (ra run-modes-call "xml hard allocation ceilings" "tests/stdlib/formats/markup/xml_test.aln" strict "main-caps" nil "XML_CAPS_OK" (o2))
       (ra run-modes "xml 100k elements in <100 ms" "tests/stdlib/formats/markup/xml_scale_test.aln" ("--strict-types" "--caps" "io") "XML_SCALE_OK" (o2))))))
 
 ;; Section rows, part 4 of 12, in `all` execution order (see section-table).
@@ -5974,9 +5965,10 @@
           "tests/stdlib/formats/yaml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
         nil nil)
-      (ra run-modes "yaml --strict-types --caps none" "tests/stdlib/formats/yaml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "yaml" "tests/stdlib/formats/yaml_test.aln" strict
+        ((call "yaml --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (call "yaml 64 MiB parse/emit ceilings" (o2) "main-caps" nil "YAML_CAPS_OK")))
       (rat run-pure-a64 "yaml" "tests/stdlib/formats/yaml_test.aln")
-      (ra run-modes-call "yaml 64 MiB parse/emit ceilings" "tests/stdlib/formats/yaml_test.aln" strict "main-caps" nil "YAML_CAPS_OK" (o2))
       (ra run-modes "yaml Billion Laughs & nesting bombs rejected in < 2 ms" "tests/stdlib/formats/yaml_bomb_time.aln" ("--strict-types" "--caps" "io")
         "YAML_BOMB_OK" (o1 o2))
       (ra run-modes "yaml R41 %TAG/split-props/alias-key/directive regressions" "tests/stdlib/formats/yaml_r41_test.aln" strict "YAML_R41_REGRESS_OK" all)
@@ -6152,9 +6144,9 @@
           "tests/core/math_pure_trig_quadrant_test.aln") nil nil)
       (rat run-pure-a64 "math_pure_trig_quadrant" "tests/core/math_pure_trig_quadrant_test.aln")
       (rat run-pure-wasm32-compact "math_pure_trig_quadrant" "tests/core/math_pure_trig_quadrant_test.aln")
-      (ra run-modes "f32_math --strict-types --caps none" "tests/core/f32_math_test.aln" strict "F32_MATH_OK 118283699 ALL_TESTS_PASSED" all)
-      (ra run-modes-call "f32_math sin/cos table words vs sin-poly/cos-poly --strict-types --caps none" "tests/core/f32_math_test.aln" strict
-        "trig-table-main" ("--file-arg" "lib/algorithms_mods/f32_math.aln") "F32_MATH_TABLE_OK 10/10 ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "f32_math" "tests/core/f32_math_test.aln" strict ((call "f32_math --strict-types --caps none" all "main" nil "F32_MATH_OK 118283699 ALL_TESTS_PASSED")
+          (call "f32_math sin/cos table words vs sin-poly/cos-poly --strict-types --caps none" all "trig-table-main"
+            ("--file-arg" "lib/algorithms_mods/f32_math.aln") "F32_MATH_TABLE_OK 10/10 ALL_TESTS_PASSED")))
       (ra run-opt-fallback-check "f32_math -O2 --fail-on-opt-fallback" "tests/core/f32_math_test.aln" nil)
       (rat run-pure-a64 "f32_math" "tests/core/f32_math_test.aln") (rat run-pure-wasm32 "f32_math" "tests/core/f32_math_test.aln")
       (r run-marker-check "vlm_sm90a_ptxas Gate S (CUDA 12.8/13.0 suffix-aware PTXAS)"
@@ -6306,9 +6298,9 @@
       (ra run-opt-fallback-dual "dw.codec_arrow (8 @opt-hot)" "lib/dw/codec_arrow.aln")
       (ra run-opt-fallback-dual "dw.exec_join (15 @opt-hot)" "lib/dw/exec_join.aln")))
     (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 35 / 35 PASS" all)
-      (ra run-modes "HTAP delta lifecycle, compaction and boundaries" "tests/db/w13_htap_dw_delta_test.aln" nil "PASS: w13_htap_dw_delta_test" (o1 o2 os))
-      (rat run-peak-live-cases-rt "HTAP alternating oversized dictionaries" "tests/db/w13_htap_dw_delta_test.aln" nil
-        ("sparse-dict-alloc") "HTAP_SPARSE_DICT_OK" (mem 10485760 10485760 0) (o1 o2 os))))
+      (rat run-shared-rows "w13_htap_dw_delta" "tests/db/w13_htap_dw_delta_test.aln" nil
+        ((call "HTAP delta lifecycle, compaction and boundaries" (o1 o2 os) "main" nil "PASS: w13_htap_dw_delta_test")
+          (peak "HTAP alternating oversized dictionaries" (o1 o2 os) ("sparse-dict-alloc") "HTAP_SPARSE_DICT_OK" (mem 10485760 10485760 0))))))
     (sec (list "dw" "dw_core" "dw_core_a") '((ra run-modes "dw_q4_lut adversarial stress --strict-types" "tests/dw/dw_q4_lut_stress_test.aln" ("--strict-types") "DW_Q4_LUT_STRESS_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_r54" "tests/dw/dw_r54_regress_test.aln")
@@ -6852,7 +6844,9 @@
         "text.posting_set/tiny-andnot-tiny!,text.posting_set/wp60-eq-dense-loop,text.posting_set/wp60-eq-skip0"
         "text.posting_set/tiny-andnot-tiny!,text.posting_set/wp60-eq-skip0"
         "\"targets\":[\"text.posting_set/bsearch-i32-ge\",\"text.posting_set/dense-clear-tiny!\"")
-      (ra run-modes "search --strict-types --caps none" "tests/stdlib/text/search_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "search" "tests/stdlib/text/search_test.aln" strict
+        ((call "search --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
+          (call "search 10k x 128d HNSW Recall@10 >= 0.97 (Cosine/IP/L2)" (o2) "recall-gate-10k" nil "RECALL_10K_OK")))
       (rat run-pure-a64 "search" "tests/stdlib/text/search_test.aln")
       (ra run-modes "bm25_tok_w7v --strict-types --caps none" "tests/stdlib/text/bm25_tok_w7v_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bm25_tok_w7v" "tests/stdlib/text/bm25_tok_w7v_test.aln")
@@ -6860,8 +6854,6 @@
       (ra run-modes "text.posting_set + text.posting_query + ScoreAccum (--strict-types --caps io,fs-ro)" "tests/core/posting_set_test.aln"
         ("--strict-types" "--caps" "io,fs-ro") "PASS posting_set_test" all)
       (rat run-caps-a64 "posting_set" "tests/core/posting_set_test.aln" "io,fs-ro")
-      (ra run-modes-call "search 10k x 128d HNSW Recall@10 >= 0.97 (Cosine/IP/L2)" "tests/stdlib/text/search_test.aln" strict "recall-gate-10k" nil
-        "RECALL_10K_OK" (o2))
       (ra run-modes "search_hostile crafted + truncation + mutation fuzz (--caps io,try)" "tests/stdlib/text/search_hostile_test.aln"
         ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "search_hostile" "tests/stdlib/text/search_hostile_test.aln" "io,try")))
@@ -6907,11 +6899,10 @@
       (ra run-modes "raster --strict-types --caps none" "tests/stdlib/media/raster_test.aln" strict
         "PIXEL_SHA256=d28b7808ffddcf1559b36099dfd1d7cc45f6eec38502f94a308d039761d056ce ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "raster" "tests/stdlib/media/raster_test.aln") (rat run-raster-real-assets)
-      (ra run-modes "raster_hostile crafted + 4k mutants --strict-types --caps io,try" "tests/stdlib/media/raster_hostile_test.aln"
-        ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "raster_hostile" "tests/stdlib/media/raster_hostile_test.aln" ("--strict-types" "--caps" "io,try")
+        ((call "raster_hostile crafted + 4k mutants --strict-types --caps io,try" all "main" nil "ALL_TESTS_PASSED")
+          (call "raster_hostile 50,000 SVG/TTF mutants: 0 raises" (o2 o2gc) "fuzz50k" nil "FUZZ50K_PASSED")))
       (rat run-caps-a64 "raster_hostile" "tests/stdlib/media/raster_hostile_test.aln" "io,try")
-      (ra run-modes-call "raster_hostile 50,000 SVG/TTF mutants: 0 raises" "tests/stdlib/media/raster_hostile_test.aln"
-        ("--strict-types" "--caps" "io,try") "fuzz50k" nil "FUZZ50K_PASSED" (o2 o2gc))
       (ra run-modes "svg_parse_w8q Wave-8Q SWAR/color/decimal/O(1)-stack parity --strict-types --caps none"
         "tests/stdlib/media/svg_parse_w8q_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "svg_parse_w8q" "tests/stdlib/media/svg_parse_w8q_test.aln")
@@ -7030,7 +7021,14 @@
         "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
       (rat run-h2ws-wasm)
       (rat run-hpack-shadow-pins)
-      (rat run-h2ws-regress-shared all)
+      (rat run-shared-rows "h2_ws_regress" "tests/stdlib/net/h2_ws_regress_test.aln" strict
+        ((call "h2_ws_regress review-finding reproducers" all "main" nil "ALL_TESTS_PASSED")
+          (peak "h2_ws_regress Huffman limit allocation" all ("huff-alloc") "H2WS_HUFF_ALLOC_OK" (mem 16777216 33554432 0))
+          (peak "h2_ws_regress per-encoder setup allocation (256 encoders)" all ("enc-alloc") "H2WS_ENC_ALLOC_OK" (mem 1048576 8388608 0))
+          (peak "h2_ws_regress warmed-encoder pair-table allocation (64 warmed encoders)" all ("enc-warm-alloc") "H2WS_ENC_WARM_ALLOC_OK"
+            (mem 1048576 8388608 0))
+          (peak "h2_ws_regress pending SETTINGS O(1) queue allocation (2500 pipelined)" all ("pendq-alloc") "H2WS_PENDQ_ALLOC_OK"
+            (mem 4194304 33554432 0))))
       (rat run-pure-a64 "h2_ws_regress" "tests/stdlib/net/h2_ws_regress_test.aln")
       (ra run-modes "h2_ws_r68 GOAWAY race, reset-stream push, pruned tombstone and reserved-stream reproducers"
         "tests/stdlib/net/h2_ws_r68_regress_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -7307,15 +7305,15 @@
         "VISION_SHA256=c5c05aa9369b5c45548b72a7f3ade8d3233062bbf00f642afcf6a6a8a31e9571 ALL_TESTS_PASSED" all)
       (rat run-a64-cases "vision" "tests/stdlib/media/vision_test.aln" ("main")
         "VISION_SHA256=c5c05aa9369b5c45548b72a7f3ade8d3233062bbf00f642afcf6a6a8a31e9571 ALL_TESTS_PASSED")
-      (ra run-modes "vision_regress review regressions (H1, M1-M3, LOWs)" "tests/stdlib/media/vision_regress_test.aln" strict
-        "VISION_REGRESS_OK ALL_TESTS_PASSED" all)
+      ;; rgb-to-hsv-px: 100,000 calls below 64 B each, room for three boxed floats, not for a temporary vector as well.
+      (rat run-shared-rows "vision_regress" "tests/stdlib/media/vision_regress_test.aln" strict
+        ((call "vision_regress review regressions (H1, M1-M3, LOWs)" all "main" nil "VISION_REGRESS_OK ALL_TESTS_PASSED")
+          (peak "vision_regress rgb-to-hsv-px" (o1) ("check-hsv-px-alloc") "HSV_PX_ALLOC_OK" (lim 1048576 6399999 0 30))))
       (rat run-pure-a64 "vision_regress" "tests/stdlib/media/vision_regress_test.aln") (rat vision-harris-mem) (ra run-vision-oracle)
-      ;; 100,000 calls below 64 B each: room for three boxed floats, not for a temporary vector as well.
-      (rat run-peak-live-cases "vision_regress rgb-to-hsv-px" "tests/stdlib/media/vision_regress_test.aln" strict ("check-hsv-px-alloc")
-        "HSV_PX_ALLOC_OK" (lim 1048576 6399999 0 30) (o1))
-      (ra run-modes "vision_hostile crafted + 4k mutants --strict-types --caps io,try" "tests/stdlib/media/vision_hostile_test.aln"
-        ("--strict-types" "--caps" "io,try") "ALL_TESTS_PASSED" all)
-      (rat run-caps-a64 "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" "io,try") (ra run-vision-fuzz50k (o2 o2gc))))
+      (rat run-shared-rows "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" ("--strict-types" "--caps" "io,try")
+        ((call "vision_hostile crafted + 4k mutants --strict-types --caps io,try" all "main" nil "ALL_TESTS_PASSED")
+          (call "vision_hostile 50,000 mutated trials: 0 raises" (o2 o2gc) "fuzz50k" nil "FUZZ50K_PASSED")))
+      (rat run-caps-a64 "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" "io,try")))
     ;; Verifies exact grid/road optimality oracles (pinned SHA-256) and 60,000 hostile fuzz trials for pathfind.
     (sec "pathfind" '((rat run-pdf-compiles ("query.pathfind_limits" "query.pathfind_grid" "query.pathfind_road" "query.pathfind"))
       (ra run-modes "pathfind exact optimality oracles --strict-types --caps none" "tests/stdlib/data/pathfind_test.aln" strict
@@ -7359,8 +7357,9 @@
       (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/markup/html5_test.aln") (rat run-html5-u64-wasm32)
       (ra run-opt-fallback-dual-fn "html5 hot kernels (ent, PTW, dom, tok)" "tests/stdlib/formats/markup/html5_test.aln"
         "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw,html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang,html5_dom/build-tidx-tail,html5_dom/fp-build-tidx,html5_tok/utf8-valid-at")
-      (ra run-modes "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/formats/markup/html5_hostile_test.aln"
-        ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
+      (rat run-shared-rows "html5_hostile" "tests/stdlib/formats/markup/html5_hostile_test.aln" ("--strict-types" "--caps" "io,fs-ro,try")
+        ((call "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" all "main" nil "ALL_TESTS_PASSED")
+          (call "html5_hostile 60,000 document/selector mutants: 0 raises" (o2 o2gc) "fuzz60k" nil "FUZZ60K_PASSED")))
       (rat run-caps-a64 "html5_hostile" "tests/stdlib/formats/markup/html5_hostile_test.aln" "io,fs-ro,try")
       (ra run-modes "html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try" "tests/stdlib/formats/markup/html5_regress_test.aln"
         ("--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" all)
@@ -7372,8 +7371,6 @@
         "html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops, R76 DOCTYPE scans and open-tag refcounts --strict-types --caps io,try"
         "tests/stdlib/formats/markup/html5_r72_regress_test.aln" ("--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "html5_r72_regress" "tests/stdlib/formats/markup/html5_r72_regress_test.aln" "io,try")
-      (ra run-modes-call "html5_hostile 60,000 document/selector mutants: 0 raises" "tests/stdlib/formats/markup/html5_hostile_test.aln"
-        ("--strict-types" "--caps" "io,fs-ro,try") "fuzz60k" nil "FUZZ60K_PASSED" (o2 o2gc))
       (ra run-modes "css_selector_parse_w8m Wave-8M SWAR/Bloom/O(1)-stack parity --strict-types --caps none"
         "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "css_selector_parse_w8m" "tests/stdlib/formats/markup/css_selector_parse_w8m_test.aln")
