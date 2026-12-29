@@ -74,7 +74,11 @@
     (is 6 (writes e "pend_leak" 1 1 t) 0)
     (:= p0 (in-use e))
     (is 7 (writes e "pend_leak" 2 9 t) 0)
-    (ok 8 (fx<= (fx- (in-use e) p0) 64))))
+    (ok 8 (fx<= (fx- (in-use e) p0) 64))
+    (is 9 (let ((rq (wp/create-request)))
+            (c-create 0 "fence_leak" 2 8388608 (b/raws (len rq) rq) (len rq) (env-resp e) 262144 (env-reply-len e)))
+        -1)
+    (is 10 (c-open 0 "fence_leak" 1 (env-handle e) (env-writable e) (env-degraded e)) -1)))
 
 ;; Entry point: the root of the store, and "1" under ASan.
 (def main () -> i64 (!io !ffi)

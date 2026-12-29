@@ -31,6 +31,15 @@
          (rc (c-admd (b/raws (fx+ (len raw) 1) raw) (len raw) (b/z (sub ed 3 (len ed))) (b/z nm) out)))
     (and (fx= rc 0) (fx= (ffi-read-u8 out 0) 2) (fx= (ffi-read-u8 out 1) 2))))
 
+;; True iff the marker with byte 8 set to 255 decodes to BAD_RECORD.
+(def- bad-dur ((root str) (dir str) (raw str)) -> bool !ffi
+  (let* ((ed (last-part dir))
+         (nm (sub dir (fx+ (len root) 1) (fx- (fx- (len dir) (len ed)) 1)))
+         (n (len raw)) (buf (b/raws (fx+ n 1) raw)) (out (b/raw 260)))
+    (ffi-write-u8 buf 8 255)
+    (b/wd! buf (fx- n 4) (b/crc buf (fx- n 4)))
+    (fx= (c-admd buf n (b/z (sub ed 3 (len ed))) (b/z nm) out) -2)))
+
 ;; The checks on the editions in the directories d1 and d2: the number of the first that failed, or 0.
 (def- checks ((st int) (root str) (d1 str) (d2 str)) -> i64 (!io !fs !fs-ro !ffi)
   (let ((mark (cat d1 "/.destroying")))
@@ -47,9 +56,11 @@
       (tf/arm-fault! st 7 (b/z ".created") 0)
       (is 4 (c-destroy st "ns_none") -7)
       (ok 5 (marker-ok root d1 (read-file mark)))
+      (ok 7 (bad-dur root d1 (read-file mark)))
       (c-reset st)
       (tf/set-class! st 2)
-      (is 6 (c-destroy st "ns_none") 0))))
+      (is 6 (c-destroy st "ns_none") 0)
+      (is 8 (c-destroy 0 "ns_none") -1))))
 
 ;; Entry point: the argument is the root of the store.
 (def main () -> i64 (!io !fs !fs-ro !ffi)
