@@ -79,7 +79,7 @@
   (extern-c r-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
   (extern-c r-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
 
-  ;; C side of the suites (tests/touch/touch_test_abi.c) and libc file reads
+  ;; Native test ABI and libc file reads
   (extern-c r-build "am_t_build" () -> i32)
   (extern-c r-open-file "am_t_open_file" ((path c-str) (size c-ptr)) -> i32)
   (extern-c r-errno "am_t_errno" () -> i32)

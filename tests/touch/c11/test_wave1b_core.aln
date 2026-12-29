@@ -7,11 +7,13 @@
 (import wave1b_part2 :as p2)
 (import wave1b_part3 :as p3)
 (import wave1b_part4 :as p4)
+(import abi_mods.helper_cases :only (check-core))
 
 ;; CLI entrypoint executing every Phase 1B core engine verification section in order.
 (def main () -> i64 (!io !ffi)
   (progn
     (fc/test-reset-counts!)
+    (check-core)
     (print (cat "am_app_required_bytes = " (str (fc/c-am-req-bytes))))
     (p1/test-lis-kernel) (print "[ok] lis kernel")
     (p1/test-lis-pipeline) (print "[ok] lis pipeline")

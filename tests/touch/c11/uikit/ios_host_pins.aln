@@ -1,5 +1,5 @@
-;;; Layouts and constants that am_ios_leaf_s.aln and am_ios_host.als repeat as numbers and that touch_test_abi.c does not assert.
-;;; Rows have the format of touch_abi.aln. touch_abi_check.aln compiles them against the headers in every build mode.
+;;; Layouts and constants that am_ios_leaf_s.aln and am_ios_host.als repeat as numbers.
+;;; Rows have the format of touch_abi.aln. touch_abi_check.aln checks them against live headers in every build mode.
 (module uikit.ios_host_pins
   (export pin-structs pin-consts)
 

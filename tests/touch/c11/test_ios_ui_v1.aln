@@ -7,6 +7,7 @@
 (import touch_bc_builder :as bc)
 (import touch_vnode_helper :as vh)
 (import touch_ios_ffi :as ios)
+(import abi_mods.helper_cases :only (check-service))
 
 ;; Slots: 4=pinch 5=pan 6=dtap 7=native 8=eff_done 9=dd_host 10=dd_destroyed 11=dd_reset_after
 
@@ -593,6 +594,7 @@
 ;; Entrypoint for Slice M2a iOS UI v1 Acceptance Suite.
 (def main () -> i64 (!io !ffi)
   (progn
+    (check-service)
     (test-https-url-and-json-and-trs)
     (test-ios-reconciler-ui-v1)
     (test-present-screen-id-zero)

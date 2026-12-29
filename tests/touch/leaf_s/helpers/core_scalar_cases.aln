@@ -3,6 +3,7 @@
 (import touch_ffi_core :as fc)
 (import touch_abi :only (abi-field abi-off abi-size))
 (import core_schema_cases :as schema)
+(import abi_mods.helper_cases :only (check-core))
 
 (extern-c rd-le "am_core_s_rd_le" ((p c-ptr) (o i64) (w i64)) -> i64)
 (extern-c wr-le "am_core_s_wr_le" ((p c-ptr) (o i64) (x i64) (w i64)) -> i64)
@@ -235,5 +236,6 @@
     (scalar b) (ambp b pos out) (wire-cases b m pl) (mobile-int pos) (gestures out) (viewport rec app) (reload)
     (each (list b m out pos pl rec app) fc/xfree))
   (schema/run)
+  (check-core)
   (print "[OK] core scalar, AMBP, wire, reload, i59, sticky, and viewport ABI")
   0)
