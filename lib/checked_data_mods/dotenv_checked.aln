@@ -1,0 +1,425 @@
+;;; Strict byte-oriented .env codec, zero imports and zero steady-state GC.
+;;; Writer dialect: dotenv_checked's own strict POSIX-like double-quoted escape
+;;; dialect, NOT generic dotenv-reader compatibility or executable shell source.
+;;; Never source emitted files: double-quoted backticks are literal data here.
+;;; python-dotenv still expands \$: KEY="\${X}" with X=SECRET reads \SECRET.
+;;; motdotla/dotenv 16.4.5 and this dialect both decode "a\nb" to an LF.
+;;; They differ on \\n, \" and \t in double quotes, and K=b#c (here b#c is
+;;; data, there b). Use this reader or verify the exact consumer.
+;;; Unlike ini_checked, this codec has no sections or ';' comments, requires
+;;; ASCII identifiers, treats non-ASCII value bytes as opaque (no UTF-8 check),
+;;; supports single quotes and inline '#' comments, and excludes enclosing quotes
+;;; from value budgets. Flags, refusal codes and metadata layouts also differ.
+;;; LF and CRLF delimit lines; horizontal whitespace may surround keys and '='.
+;;; Scanner values are raw spans. Writer inputs are DECODED values: passing a
+;;; scanned quoted span without decoding its escapes double-escapes that value.
+;;; Single quotes are literal (including '$'); double quotes allow only n/r/t,
+;;; backslash, quote and dollar escapes. Unquoted backslash escapes a quote,
+;;; backtick, dollar, backslash, hash or horizontal whitespace, never a newline.
+;;; Without flag 4, unescaped '$' followed by '{' or ASCII letter/underscore is
+;;; rejected in bare/double quotes; isolated '$', '$9', '$(' and '$-' are literal.
+;;; Interpolation is lexical only, never evaluated. A '#' starts an unquoted
+;;; comment only at value start or after horizontal whitespace. Quoted tails
+;;; allow whitespace and an optional comment. Multiline quotes require flag 2.
+;;; 'export' requires an ASCII space (not tab) immediately after the word.
+;;;
+;;; Flags: 1 export prefix, 2 multiline quotes, 4 interpolation, 8 UTF-8 BOM,
+;;; 16 forbid duplicate keys. Duplicate checking is a bounded prefix rescan:
+;;; O(E*N) for E entries and N bytes, O(1) stack/storage; otherwise O(N).
+;;; When rejecting duplicates (16, FLAG_FORBID_DUPLICATE_KEYS), enforce a
+;;; file-size (max-bytes) limit as well as max-entries <= 256 and key/value budgets.
+;;; Re-scanning 256 keys behind a 1 MB comment can take ~1.1 s under O(K*N).
+;;; Length budgets count raw value content bytes, excluding enclosing quotes
+;;; and unquoted trailing horizontal whitespace. Escapes count both bytes.
+;;; Errors: -1 bad caller, -2 BOM forbidden, -3 export forbidden, -4 invalid key,
+;;; -5 missing '=', -6 forbidden NUL/CTL/bare CR, -7 quote/tail error,
+;;; -8 bad escape, -9 interpolation forbidden, -10 entry budget,
+;;; -11 key budget, -12 value budget, -13 duplicate key, -14 multiline forbidden.
+;;; Within entries the earliest failing position wins; same-position grammar
+;;; beats length budgets, including invalid escaped bytes. EOF points at end.
+;;; Before entry grammar, leading controls and forbidden export are checked,
+;;; then -10 (entry budget), then -13 (duplicate key), then key/value grammar.
+;;; Thus -10 beats -13 and malformed entries; -13 points at the repeated key
+;;; start and beats that entry's length budgets and malformed value.
+;;;
+;;; Validator meta: entries, comment lines, quoted values, exports, max key
+;;; length, max value length, has BOM, flags, error code, absolute error offset.
+;;; Success code is 0 and offset is end. Wire refusal resets slots 0..6 to zero.
+;;; Scanner destination at wp (10 slots): key start/end, value start/end,
+;;; quote kind (0 unquoted, 1 single, 2 double), next position, skipped comments,
+;;; export count, code, offset. EOF has code 1, spans -1 and next position end.
+;;; Scanner workflow: validate the whole document first; resume at next position
+;;; and DROP flag 8 after the first call (BOM is relative to each supplied start).
+;;; Flag 16 applies only to the validator; the scanner never checks duplicates.
+;;; Bad caller arguments NEVER mutate destinations. Use the exported preflight
+;;; checks (return -1) before -into calls; numeric dotenv-validate also returns -1.
+;;; All bounds arithmetic uses differences before additions in unboxed i64.
+(module dotenv_checked
+  (export FLAG_ALLOW_EXPORT_PREFIX FLAG_ALLOW_MULTILINE_QUOTED FLAG_ALLOW_INTERPOLATION
+          FLAG_ALLOW_UTF8_BOM FLAG_FORBID_DUPLICATE_KEYS dotenv-meta-new dotenv-meta-rc
+          dotenv-validate-check dotenv-validate-into dotenv-validate dotenv-valid?
+          dotenv-next-entry-check dotenv-next-entry-into dotenv-entry-wire-size
+          dotenv-emit-entry-check dotenv-emit-entry-into dotenv-err-msg)
+
+  ;; Opt-in export syntax, never implicit shell evaluation.
+  (def FLAG_ALLOW_EXPORT_PREFIX () -> i64 1)
+  ;; Opt-in physical newlines inside quoted values.
+  (def FLAG_ALLOW_MULTILINE_QUOTED () -> i64 2)
+  ;; Permit lexical interpolation tokens without evaluating them.
+  (def FLAG_ALLOW_INTERPOLATION () -> i64 4)
+  ;; Permit a UTF-8 BOM exactly at the supplied start.
+  (def FLAG_ALLOW_UTF8_BOM () -> i64 8)
+  ;; Bound duplicate detection by the caller's entry budget.
+  (def FLAG_FORBID_DUPLICATE_KEYS () -> i64 16)
+
+  ;; Subranges are checked without potentially overflowing start+length.
+  (def- bounds? ((n i64) (s i64) (e i64)) -> bool
+    (and (>= s 0) (<= s e) (<= e n)))
+  ;; Destination/source span preflight uses subtraction, not unchecked addition.
+  (def- room? ((n i64) (p i64) (k i64)) -> bool
+    (and (>= p 0) (<= p n) (>= k 0) (<= k (fx- n p))))
+  ;; Guard every borrowed load even on malformed input.
+  (def- b ((v &u8-vec) (p i64)) -> i64
+    (if (and (>= p 0) (fx< p (u8-vec-len v))) (u8-vec-ref v p) 0))
+  ;; Guard affine metadata writes, preserving out-of-range canaries.
+  (def- mput ((m !i64-vec) (p i64) (v i64)) -> !i64-vec
+    (if (and (>= p 0) (fx< p (i64-vec-len m))) (i64-vec-set m p v) m))
+  ;; Guard affine wire writes; public emitters preflight the complete line.
+  (def- put ((o !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (if (and (>= p 0) (fx< p (u8-vec-len o))) (u8-vec-set o p v) o))
+  ;; POSIX identifier first-byte alphabet is deliberately ASCII only.
+  (def- head? ((x i64)) -> bool
+    (or (= x 95) (and (>= x 65) (<= x 90)) (and (>= x 97) (<= x 122))))
+  ;; Identifier continuation adds decimal digits, not punctuation.
+  (def- key? ((x i64)) -> bool
+    (or (head? x) (and (>= x 48) (<= x 57))))
+  ;; Only space and tab are horizontal whitespace.
+  (def- ws? ((x i64)) -> bool (or (= x 32) (= x 9)))
+  ;; Unknown or negative flags fail closed.
+  (def- flags? ((f i64)) -> bool (and (>= f 0) (<= f 31)))
+  ;; Test one of the five supported flag bits.
+  (def- flag? ((f i64) (bit i64)) -> bool (not (= (fxand f bit) 0)))
+  ;; Recognize BOM only when all three bytes belong to the supplied span.
+  (def- bom? ((v &u8-vec) (s i64) (e i64)) -> bool
+    (and (>= (fx- e s) 3) (= (b v s) 239) (= (b v (fx+ s 1)) 187) (= (b v (fx+ s 2)) 191)))
+  ;; The prefix requires the exact word followed by an ASCII space.
+  (def- export? ((v &u8-vec) (p i64) (e i64)) -> bool
+    (and (>= (fx- e p) 7) (= (b v p) 101) (= (b v (fx+ p 1)) 120)
+         (= (b v (fx+ p 2)) 112) (= (b v (fx+ p 3)) 111) (= (b v (fx+ p 4)) 114)
+         (= (b v (fx+ p 5)) 116) (= (b v (fx+ p 6)) 32)))
+  ;; Skip horizontal whitespace, with a nonnegative decreasing fuel.
+  (def- skip-ws ((v &u8-vec) (p i64) (e i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (and (fx< p e) (> fuel 0) (ws? (b v p)))
+      (skip-ws v (fx+ p 1) e (fx- fuel 1)) p))
+  ;; NUL, DEL and controls other than tab and legal line endings are forbidden.
+  (def- ctl? ((v &u8-vec) (p i64) (e i64)) -> bool
+    (let ((x (b v p)))
+      (or (= x 0) (= x 127) (and (fx< x 32) (not (or (= x 9) (= x 10) (= x 13))))
+          (and (= x 13) (or (<= (fx- e p) 1) (not (= (b v (fx+ p 1)) 10)))))))
+  ;; Consume a legal line terminator, or stay at EOF.
+  (def- after-line ((v &u8-vec) (p i64) (e i64)) -> i64
+    (cond ((>= p e) e) ((= (b v p) 13) (fx+ p 2)) (t (fx+ p 1))))
+  ;; Store all ten result slots, without clearing surrounding scanner canaries.
+  (def- write-meta ((m !i64-vec) (w i64) (a i64) (c i64) (d i64) (g i64) (h i64)
+                    (j i64) (k i64) (l i64) (rc i64) (off i64)) -> !i64-vec
+    (mput (mput (mput (mput (mput (mput (mput (mput (mput (mput m w a)
+      (fx+ w 1) c) (fx+ w 2) d) (fx+ w 3) g) (fx+ w 4) h) (fx+ w 5) j)
+      (fx+ w 6) k) (fx+ w 7) l) (fx+ w 8) rc) (fx+ w 9) off))
+  ;; Wire refusals erase every stale span/counter; caller refusals never call this.
+  (def- fail ((m !i64-vec) (w i64) (rc i64) (off i64)) -> !i64-vec
+    (write-meta m w 0 0 0 0 0 0 0 0 rc off))
+  ;; Allocate once, then transfer affine ownership on every reusable call.
+  (def dotenv-meta-new () -> !i64-vec (i64-vec-make 10 0))
+  ;; Short metadata cannot be mistaken for a valid result.
+  (def dotenv-meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 10) -1 (i64-vec-ref m 8)))
+
+  ;; Scan comment text for forbidden bytes without allocating or looking ahead.
+  (def- comment-end ((v &u8-vec) (p i64) (e i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((>= p e) e) ((ctl? v p e) (fx- -1 p))
+          ((or (= (b v p) 10) (= (b v p) 13)) p)
+          ((<= fuel 0) e) (t (comment-end v (fx+ p 1) e (fx- fuel 1)))))
+  ;; Scan identifier bytes, returning the first separator or encoded bad offset.
+  (def- key-end ((v &u8-vec) (p i64) (e i64) (s i64) (cap i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((>= p e) e) ((or (ws? (b v p)) (= (b v p) 61) (= (b v p) 10) (= (b v p) 13)) p)
+          ((or (not (key? (b v p))) (>= (fx- p s) cap)) (fx- -1 p))
+          ((<= fuel 0) e) (t (key-end v (fx+ p 1) e s cap (fx- fuel 1)))))
+  ;; Double-quoted escape alphabet is intentionally finite.
+  (def- esc? ((x i64)) -> bool
+    (or (= x 110) (= x 114) (= x 116) (= x 92) (= x 34) (= x 36)))
+  ;; Unquoted escapes protect syntax bytes, but never hide CR/LF or controls.
+  (def- bare-esc? ((x i64)) -> bool
+    (or (= x 39) (= x 34) (= x 96) (= x 36) (= x 92) (= x 35) (ws? x)))
+  ;; Reject variable forms, not an isolated literal dollar or '$9'.
+  (def- interpolation? ((v &u8-vec) (p i64) (e i64)) -> bool
+    (and (= (b v p) 36) (> (fx- e p) 1)
+         (or (= (b v (fx+ p 1)) 123) (head? (b v (fx+ p 1))))))
+  ;; Quoted raw-body scan returns closing quote or encoded exact refusal offset.
+  ;; Error classification is deferred to quoted-error so the loop remains scalar.
+  (def- quote-end ((v &u8-vec) (p i64) (e i64) (s i64) (q i64) (f i64) (cap i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond
+      ((>= p e) (fx- -1 e))
+      ((= (b v p) q) p)
+      ((or (ctl? v p e)
+           (and (or (= (b v p) 10) (= (b v p) 13)) (not (flag? f 2)))
+           (and (= q 34) (interpolation? v p e) (not (flag? f 4)))
+           (>= (fx- p s) cap)) (fx- -1 p))
+      ((and (= q 34) (= (b v p) 92))
+       (cond ((<= (fx- e p) 1) (fx- -1 e))
+             ((not (esc? (b v (fx+ p 1)))) (fx- -1 (fx+ p 1)))
+             ((>= (fx+ (fx- p s) 1) cap) (fx- -1 (fx+ p 1)))
+             (t (quote-end v (fx+ p 2) e s q f cap (fx- fuel 2)))))
+      ((<= fuel 0) (fx- -1 e))
+      (t (quote-end v (fx+ p 1) e s q f cap (fx- fuel 1)))))
+  ;; Count only the immediately preceding backslash run; odd parity means escaped.
+  ;; This error-only backward walk preserves the scan's linear bound and zero GC.
+  (def- escaped? ((v &u8-vec) (p i64) (s i64) (odd bool)) -> bool
+    (requires (>= p s)) (decreases (fx- p s))
+    (if (and (> p s) (= (b v (fx- p 1)) 92))
+      (escaped? v (fx- p 1) s (not odd)) odd))
+  ;; Reconstruct the refusal without treating an escaped dollar as interpolation.
+  (def- quoted-error ((v &u8-vec) (p i64) (e i64) (s i64) (q i64) (f i64) (cap i64)) -> i64
+    (cond ((>= p e) -7) ((ctl? v p e) -6)
+          ((and (or (= (b v p) 10) (= (b v p) 13)) (not (flag? f 2))) -14)
+          ((and (= q 34) (escaped? v p s nil)) (if (esc? (b v p)) -12 -8))
+          ((and (= q 34) (interpolation? v p e) (not (flag? f 4))) -9)
+          ((>= (fx- p s) cap) -12) (t -8)))
+  ;; Unquoted scan keeps the last non-whitespace endpoint for trimming and budgets.
+  (def- bare-value ((v &u8-vec) (p i64) (e i64) (s i64) (last i64) (f i64) (cap i64)
+                    (m !i64-vec) (w i64) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond
+      ((>= p e) (mput (mput m (fx+ w 3) last) (fx+ w 5) e))
+      ((ctl? v p e) (fail m w -6 p))
+      ((or (= (b v p) 10) (= (b v p) 13))
+       (mput (mput m (fx+ w 3) last) (fx+ w 5) (after-line v p e)))
+      ((and (= (b v p) 35) (or (= p s) (and (fx< last p) (ws? (b v (fx- p 1))))))
+       (let ((ce (comment-end v p e (fx- e p))))
+         (if (fx< ce 0) (fail m w -6 (fx- -1 ce))
+           (mput (mput m (fx+ w 3) last) (fx+ w 5) (after-line v ce e)))))
+      ((or (= (b v p) 34) (= (b v p) 39) (= (b v p) 96)) (fail m w -7 p))
+      ((and (interpolation? v p e) (not (flag? f 4))) (fail m w -9 p))
+      ((and (not (ws? (b v p))) (>= (fx- p s) cap)) (fail m w -12 (fx+ s cap)))
+      ((= (b v p) 92)
+       (cond ((<= (fx- e p) 1) (fail m w -8 e))
+             ((not (bare-esc? (b v (fx+ p 1)))) (fail m w -8 (fx+ p 1)))
+             ((>= (fx+ (fx- p s) 1) cap) (fail m w -12 (fx+ s cap)))
+             (t (bare-value v (fx+ p 2) e s (fx+ p 2) f cap m w (fx- fuel 2)))))
+      ((<= fuel 0) (fail m w -7 e))
+      (t (bare-value v (fx+ p 1) e s (if (ws? (b v p)) last (fx+ p 1)) f cap m w (fx- fuel 1)))))
+  ;; Only whitespace or a comment can follow a closing quote.
+  (def- quote-tail ((v &u8-vec) (p i64) (e i64) (m !i64-vec) (w i64)) -> !i64-vec
+    (let ((a (skip-ws v p e (fx- e p))))
+      (cond ((>= a e) (mput m (fx+ w 5) e)) ((ctl? v a e) (fail m w -6 a))
+            ((or (= (b v a) 10) (= (b v a) 13)) (mput m (fx+ w 5) (after-line v a e)))
+            ((= (b v a) 35)
+             (let ((ce (comment-end v a e (fx- e a))))
+               (if (fx< ce 0) (fail m w -6 (fx- -1 ce)) (mput m (fx+ w 5) (after-line v ce e)))))
+            (t (fail m w -7 a)))))
+  ;; Parse one entry into scanner slots, checking key grammar before value grammar.
+  (def- entry ((v &u8-vec) (s i64) (e i64) (f i64) (kc i64) (vc i64)
+               (comments i64) (ex i64) (m !i64-vec) (w i64)) -> !i64-vec
+    (cond
+      ((>= s e) (fail m w -4 e))
+      ((ctl? v s e) (fail m w -6 s))
+      ((not (head? (b v s))) (fail m w -4 s))
+      ((= kc 0) (fail m w -11 s))
+      (t
+       (let ((ke (key-end v s e s kc (fx- e s))))
+         (if (fx< ke 0)
+           (let ((off (fx- -1 ke)))
+             (fail m w (cond ((ctl? v off e) -6) ((not (key? (b v off))) -4) (t -11)) off))
+           (let ((eqp (skip-ws v ke e (fx- e ke))))
+             (cond
+               ((and (fx< eqp e) (ctl? v eqp e)) (fail m w -6 eqp))
+               ((or (>= eqp e) (not (= (b v eqp) 61))) (fail m w -5 eqp))
+               (t
+                (let* ((vs (skip-ws v (fx+ eqp 1) e (fx- e (fx+ eqp 1))))
+                       (q (if (fx< vs e) (b v vs) 0))
+                       (kind (cond ((= q 39) 1) ((= q 34) 2) (t 0)))
+                       (cs (if (= kind 0) vs (fx+ vs 1)))
+                       (qe (if (= kind 0) 0 (quote-end v cs e cs q f vc (fx- e cs))))
+                       ((m0 !i64-vec) (write-meta m w s ke cs cs kind e comments ex 0 e)))
+                  (cond
+                    ((= kind 0) (bare-value v vs e vs vs f vc m0 w (fx- e vs)))
+                    ((fx< qe 0)
+                     (let ((off (fx- -1 qe))) (fail m0 w (quoted-error v off e cs q f vc) off)))
+                    (t (quote-tail v (fx+ qe 1) e (mput m0 (fx+ w 3) qe) w))))))))))))
+  ;; Skip blank/comment lines, validating their bytes before parsing the next entry.
+  (def- next ((v &u8-vec) (p i64) (e i64) (f i64) (kc i64) (vc i64)
+              (comments i64) (m !i64-vec) (w i64) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (let ((a (skip-ws v p e (fx- e p))))
+      (cond ((>= a e) (write-meta m w -1 -1 -1 -1 0 e comments 0 1 e))
+            ((ctl? v a e) (fail m w -6 a))
+            ((or (= (b v a) 10) (= (b v a) 13))
+             (next v (after-line v a e) e f kc vc comments m w (fx- fuel 1)))
+            ((= (b v a) 35)
+             (let ((ce (comment-end v a e (fx- e a))))
+               (if (fx< ce 0) (fail m w -6 (fx- -1 ce))
+                 (next v (after-line v ce e) e f kc vc (fx+ comments 1) m w (fx- fuel 1)))))
+            ((export? v a e)
+             (if (flag? f 1) (entry v (skip-ws v (fx+ a 7) e (fx- e (fx+ a 7))) e f kc vc comments 1 m w)
+               (fail m w -3 a)))
+            (t (entry v a e f kc vc comments 0 m w)))))
+  ;; Scanner caller preflight returns -1 without touching any destination.
+  (def dotenv-next-entry-check ((v &u8-vec) (s i64) (e i64) (f i64) (ml i64) (w i64)) -> i64
+    (if (and (bounds? (u8-vec-len v) s e) (flags? f) (room? ml w 10)) 0 -1))
+  ;; Streaming scanner uses caller storage; BOM is recognized at the supplied start.
+  (def dotenv-next-entry-into ((v &u8-vec) (s i64) (e i64) (f i64) (m !i64-vec) (w i64)) -> !i64-vec
+    (cond ((fx< (dotenv-next-entry-check v s e f (i64-vec-len m) w) 0) m)
+          ((and (bom? v s e) (not (flag? f 8))) (fail m w -2 s))
+          (t (let ((p (if (bom? v s e) (fx+ s 3) s)))
+               (next v p e f (fx- e s) (fx- e s) 0 m w (fx- e p))))))
+
+  ;; Compare two keys without allocating a temporary string or hash table.
+  (def- same-key? ((v &u8-vec) (a i64) (c i64) (n i64)) -> bool
+    (requires (>= n 0)) (decreases n)
+    (cond ((= n 0) t) ((not (= (b v a) (b v c))) nil)
+          (t (same-key? v (fx+ a 1) (fx+ c 1) (fx- n 1)))))
+  ;; Find the next physical line outside a valid quoted value in a validated prefix.
+  ;; phase 0 key, 1 value start, 2 bare body, 34/39 quoted, 3 quoted tail/comment.
+  (def- prefix-line-end ((v &u8-vec) (p i64) (e i64) (phase i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((>= p e) e) ((<= fuel 0) e)
+          ((or (= phase 34) (= phase 39))
+           (cond ((and (= phase 34) (= (b v p) 92) (> (fx- e p) 1))
+                  (prefix-line-end v (fx+ p 2) e phase (fx- fuel 2)))
+                 ((= (b v p) phase) (prefix-line-end v (fx+ p 1) e 3 (fx- fuel 1)))
+                 (t (prefix-line-end v (fx+ p 1) e phase (fx- fuel 1)))))
+          ((or (= (b v p) 10) (= (b v p) 13)) (after-line v p e))
+          (t (prefix-line-end v (fx+ p 1) e
+               (cond ((and (= phase 0) (= (b v p) 61)) 1)
+                     ((and (= phase 1) (ws? (b v p))) 1)
+                     ((and (= phase 1) (or (= (b v p) 34) (= (b v p) 39))) (b v p))
+                     ((= phase 1) 2) (t phase)) (fx- fuel 1)))))
+  ;; Search only complete prior entries, never quoted multiline lookalikes/comments.
+  (def- duplicate? ((v &u8-vec) (p i64) (e i64) (ks i64) (ke i64) (fuel i64)) -> bool
+    (requires (>= fuel 0)) (decreases fuel)
+    (if (or (>= p e) (<= fuel 0)) nil
+      (let* ((a (skip-ws v p e (fx- e p)))
+             (k (if (export? v a e) (skip-ws v (fx+ a 7) e (fx- e (fx+ a 7))) a))
+             (kend (key-end v k e k (fx- e k) (fx- e k)))
+             (n (fx- ke ks)))
+        (if (and (fx< k e) (head? (b v k)) (>= kend k) (= (fx- kend k) n) (same-key? v k ks n)) t
+          (duplicate? v (prefix-line-end v a e (if (= (b v a) 35) 3 0) (fx- e a)) e ks ke (fx- fuel 1))))))
+  ;; Validate entries with scalar counters while reusing the same ten scratch slots.
+  (def- validate-loop ((v &u8-vec) (base i64) (p i64) (e i64) (f i64) (ec i64) (kc i64) (vc i64)
+                       (count i64) (comments i64) (quoted i64) (exports i64) (mk i64) (mv i64) (bom i64)
+                       (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0)) (decreases fuel)
+    (let* ((a (skip-ws v p e (fx- e p)))
+           (ks (if (export? v a e) (skip-ws v (fx+ a 7) e (fx- e (fx+ a 7))) a)))
+      (cond
+        ((>= a e) (write-meta m 0 count comments quoted exports mk mv bom f 0 e))
+        ((ctl? v a e) (write-meta m 0 0 0 0 0 0 0 0 f -6 a))
+        ((or (= (b v a) 10) (= (b v a) 13))
+         (validate-loop v base (after-line v a e) e f ec kc vc count comments quoted exports mk mv bom m (fx- fuel 1)))
+        ((= (b v a) 35)
+         (let ((ce (comment-end v a e (fx- e a))))
+           (if (fx< ce 0) (write-meta m 0 0 0 0 0 0 0 0 f -6 (fx- -1 ce))
+             (validate-loop v base (after-line v ce e) e f ec kc vc count (fx+ comments 1) quoted exports mk mv bom m (fx- fuel 1)))))
+        ((and (export? v a e) (not (flag? f 1))) (write-meta m 0 0 0 0 0 0 0 0 f -3 a))
+        ((>= count ec) (write-meta m 0 0 0 0 0 0 0 0 f -10 a))
+        ((and (flag? f 16) (fx< ks e) (head? (b v ks))
+              (duplicate? v base p ks (key-end v ks e ks (fx- e ks) (fx- e ks)) (fx- p base)))
+         (write-meta m 0 0 0 0 0 0 0 0 f -13 ks))
+        (t
+         (let* (((m1 !i64-vec) (next v a e f kc vc 0 m 0 (fx- e a)))
+                (rc (i64-vec-ref m1 8)))
+           (if (fx< rc 0) (let ((off (i64-vec-ref m1 9))) (write-meta m1 0 0 0 0 0 0 0 0 f rc off))
+             (let* ((kl (fx- (i64-vec-ref m1 1) (i64-vec-ref m1 0)))
+                    (vl (fx- (i64-vec-ref m1 3) (i64-vec-ref m1 2)))
+                    (np (i64-vec-ref m1 5)))
+               (validate-loop v base np e f ec kc vc (fx+ count 1) comments
+                 (fx+ quoted (if (> (i64-vec-ref m1 4) 0) 1 0)) (fx+ exports (i64-vec-ref m1 7))
+                 (if (> kl mk) kl mk) (if (> vl mv) vl mv) bom m1 (fx- fuel 1)))))))))
+  ;; Full validator preflight, including all budgets and ten-slot room.
+  (def dotenv-validate-check ((v &u8-vec) (s i64) (e i64) (ec i64) (kc i64) (vc i64) (f i64) (ml i64)) -> i64
+    (if (and (bounds? (u8-vec-len v) s e) (>= ec 0) (>= kc 0) (>= vc 0) (flags? f) (>= ml 10)) 0 -1))
+  ;; Reusable metadata validator; invalid caller args leave all slots untouched.
+  (def dotenv-validate-into ((v &u8-vec) (s i64) (e i64) (ec i64) (kc i64) (vc i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (dotenv-validate-check v s e ec kc vc f (i64-vec-len m)) 0) m)
+          ((and (bom? v s e) (not (flag? f 8))) (write-meta m 0 0 0 0 0 0 0 0 f -2 s))
+          (t (let* ((has (if (bom? v s e) 1 0)) (p (if (= has 1) (fx+ s 3) s)))
+               (validate-loop v p p e f ec kc vc 0 0 0 0 0 0 has m (fx- e p))))))
+  ;; Convenience numeric wrapper allocates metadata; use -into on hot paths.
+  (def dotenv-validate ((v &u8-vec) (s i64) (e i64) (ec i64) (kc i64) (vc i64) (f i64)) -> i64
+    (if (fx< (dotenv-validate-check v s e ec kc vc f 10) 0) -1
+      (dotenv-meta-rc (dotenv-validate-into v s e ec kc vc f (dotenv-meta-new)))))
+  ;; Exact success predicate, never accepts a positive scanner EOF status as success.
+  (def dotenv-valid? ((v &u8-vec) (s i64) (e i64) (ec i64) (kc i64) (vc i64) (f i64)) -> bool
+    (= (dotenv-validate v s e ec kc vc f) 0))
+
+  ;; Validate a complete emitter key, including its first byte.
+  (def- emit-key? ((v &u8-vec) (p i64) (n i64)) -> bool
+    (and (> n 0) (room? (u8-vec-len v) p n) (head? (b v p))
+         (= (key-end v p (fx+ p n) p n n) (fx+ p n))))
+  ;; Syntax-sensitive bytes force quotation; backslash also needs canonical escaping.
+  (def- needs-quote? ((x i64)) -> bool
+    (or (<= x 32) (= x 35) (= x 39) (= x 34) (= x 36) (= x 96) (= x 92)))
+  ;; Canonical double-quote escapes for this dialect only, not arbitrary readers.
+  (def- escape? ((x i64)) -> bool
+    (or (= x 10) (= x 13) (= x 9) (= x 92) (= x 34) (= x 36)))
+  ;; Raw value size plus quote flag, encoded as 2*width+quoted; overflow guarded.
+  (def- value-size ((v &u8-vec) (p i64) (e i64) (width i64) (q i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((>= p e) (fx+ (fx* width 2) q))
+          ((or (= (b v p) 0) (= (b v p) 127)
+               (and (fx< (b v p) 32) (not (or (= (b v p) 9) (= (b v p) 10) (= (b v p) 13))))) -1)
+          ((> width 576460752303423485) -1)
+          (t (value-size v (fx+ p 1) e (fx+ width (if (escape? (b v p)) 2 1))
+                (if (needs-quote? (b v p)) 1 q) (fx- fuel 1)))))
+  ;; Exact line size from checked source spans; -1 on invalid key/value or overflow.
+  (def dotenv-entry-wire-size ((k &u8-vec) (kp i64) (kn i64) (v &u8-vec) (vp i64) (vn i64)) -> i64
+    (cond ((not (emit-key? k kp kn)) -1) ((not (room? (u8-vec-len v) vp vn)) -1)
+          (t (let* ((sz (value-size v vp (fx+ vp vn) 0 0 vn))
+                    (extra (if (and (>= sz 0) (= (fxand sz 1) 1)) 4 2))
+                    (body (if (fx< sz 0) -1 (fxshr sz 1))))
+               (if (or (fx< body 0) (> kn (fx- (fx- 1152921504606846975 body) extra))) -1
+                 (fx+ (fx+ kn body) extra))))))
+  ;; Emitter room check is numeric and cannot mutate caller storage.
+  (def dotenv-emit-entry-check ((olen i64) (wp i64) (k &u8-vec) (kp i64) (kn i64)
+                                (v &u8-vec) (vp i64) (vn i64)) -> i64
+    (let ((sz (dotenv-entry-wire-size k kp kn v vp vn)))
+      (if (and (>= sz 0) (room? olen wp sz)) 0 -1)))
+  ;; Copy a prevalidated key with constant stack and affine destination ownership.
+  (def- copy ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (n i64)) -> !u8-vec
+    (requires (>= n 0)) (decreases n)
+    (if (= n 0) o (copy (put o w (b v p)) (fx+ w 1) v (fx+ p 1) (fx- n 1))))
+  ;; Translate three control bytes to the strict short-escape alphabet.
+  (def- escape-byte ((x i64)) -> i64
+    (cond ((= x 10) 110) ((= x 13) 114) ((= x 9) 116) (t x)))
+  ;; Emit the body after full size/grammar preflight, never partial refusal.
+  (def- emit-value ((o !u8-vec) (w i64) (v &u8-vec) (p i64) (e i64) (q i64) (fuel i64)) -> !u8-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond
+      ((>= p e) o)
+      ((and (= q 1) (escape? (b v p)))
+       (emit-value (put (put o w 92) (fx+ w 1) (escape-byte (b v p))) (fx+ w 2) v (fx+ p 1) e q (fx- fuel 1)))
+      (t (emit-value (put o w (b v p)) (fx+ w 1) v (fx+ p 1) e q (fx- fuel 1)))))
+  ;; Decoded inputs to canonical KEY=VAL LF or KEY="escaped" LF in our dialect.
+  ;; Exact-fit/nonzero offsets are safe; raw scanned escapes must be decoded first.
+  (def dotenv-emit-entry-into ((o !u8-vec) (w i64) (k &u8-vec) (kp i64) (kn i64)
+                              (v &u8-vec) (vp i64) (vn i64)) -> !u8-vec
+    (if (fx< (dotenv-emit-entry-check (u8-vec-len o) w k kp kn v vp vn) 0) o
+      (let* ((sz (dotenv-entry-wire-size k kp kn v vp vn))
+             (q (fxand (value-size v vp (fx+ vp vn) 0 0 vn) 1))
+             (bp (fx+ (fx+ w kn) 1))
+             ((o1 !u8-vec) (put (copy o w k kp kn) (fx+ w kn) 61))
+             ((o2 !u8-vec) (if (= q 1) (put o1 bp 34) o1))
+             ((o3 !u8-vec) (emit-value o2 (fx+ bp q) v vp (fx+ vp vn) q vn))
+             ((o4 !u8-vec) (if (= q 1) (put o3 (fx- (fx+ w sz) 2) 34) o3)))
+        (put o4 (fx- (fx+ w sz) 1) 10))))
+  ;; Stable diagnostics for all public refusal codes.
+  (def dotenv-err-msg ((rc i64)) -> str
+    (case rc (0 "ok") (-1 "bad caller arguments") (-2 "BOM forbidden") (-3 "export forbidden")
+      (-4 "invalid key") (-5 "missing equals") (-6 "forbidden control or bare CR")
+      (-7 "invalid quote or tail") (-8 "invalid escape") (-9 "interpolation forbidden")
+      (-10 "entry budget exceeded") (-11 "key budget exceeded") (-12 "value budget exceeded")
+      (-13 "duplicate key") (-14 "multiline forbidden") (else "unknown dotenv error"))))
