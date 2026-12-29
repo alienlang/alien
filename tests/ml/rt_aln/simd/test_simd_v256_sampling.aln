@@ -410,13 +410,20 @@
 ;; True when Min-P may differ only where the inputs straddle the f64 cutoff inside the
 ;; 2e-14 + 4e-16 * (|max| + |log(min_p)|) band around the libm f64 cutoff f64(max) + log(f64(min_p)).
 (def- minp-err ((got i64) (want i64) (x i64) (mx f64) (thresh f64) (i i64) (n i64) (err f64)) -> f64 !ffi
-  (if (fx>= i n) err
-    (let* ((v (f32@ x i)) (w (f32@ want i)) (g (f32@ got i))
+  (if (fx>= i n)
+    err
+    (let* ((v (f32@ x i))
+           (w (f32@ want i))
+           (g (f32@ got i))
            (band (f64+ 2.0e-14 (f64* 4.0e-16 (f64+ (absf mx) (absf (f64- thresh mx))))))
-           (e (if (f64> (absf (f64- v thresh)) band)
+           (e
+             (cond
+               ((f64> (absf (f64- v thresh)) band)
                 (if (or (f64= g w) (and (not (f64= g g)) (not (f64= w w)))) 0.0
-                  (bits->f64 (u64-shl 2047 52)))
-                0.0)))
+                  (bits->f64 (u64-shl 2047 52))))
+               ((and (not (f64= g g)) (f64= w w))
+                (bits->f64 (u64-shl 2047 52)))
+               (t 0.0))))
       (minp-err got want x mx thresh (fx+ i 1) n (worse err e)))))
 
 ;; Worst Min-P error of one case against its f64 reference.

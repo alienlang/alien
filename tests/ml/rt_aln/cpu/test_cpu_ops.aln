@@ -119,6 +119,8 @@
   (cond
     ((and (null want) (null got)) 0)
     ((or (null want) (null got)) (error (cat label ": length mismatch")))
+    ((not (f64= (car want) (car want))) (if (f64= (car got) (car got)) (error (cat label ": expected NaN; got " (str (car got)))) (close-all label (cdr want) (cdr got) tol)))
+    ((not (f64= (car got) (car got))) (error (cat label ": NaN output")))
     (t (let* ((w (car want)) (d (f64- (car got) w)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
               (aw (if (f64< w 0.0) (f64- 0.0 w) w)))
          (if (f64> ad (f64* tol aw)) (check label w (car got)) (close-all label (cdr want) (cdr got) tol))))))
