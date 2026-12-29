@@ -1,0 +1,254 @@
+;;; Launches the row-wise FP8 quantizer on buffers that start 4, 2 or 1 bytes off, and both FP8 kernels on three shapes for
+;;; compute-sanitizer, through libcuda.so.1. CUDA handles and device addresses can use all 64 bits, so they are never fixnums.
+;;;
+;;; align_probe_driver QUANT.ptx NAME 0              floats and scales 4 bytes off and codes 2 bytes off must work
+;;; align_probe_driver QUANT.ptx NAME 1|2            floats 1 or 2 bytes off must fail (any other mode is an error)
+;;; align_probe_driver QUANT.ptx NAME 99 DEQUANT.ptx NAME
+;;; align_probe_driver --standin-self-test PTX NAME FROM N
+;;;                                                  only for align_libcuda.als: what it must refuse. Its state besides the trace
+;;;                                                  is in N bytes, which start FROM bytes after its cuInit.
+
+(import cuda_oracle_support :as cu)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+;; ---- Driver calls, which return the status ----
+
+;; Address of function name.
+(def- entry ((lib int) (name str)) -> int !ffi
+  (let ((f (c-dlsym lib name))) (cu/check (not (= f 0)) (cat "no function " name)) f))
+(def- init ((lib int) (flags i64)) -> i64 !ffi (call-c-fn (c-fn (u32) -> i32) (entry lib "cuInit") flags))
+(def- device ((lib int) (out int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib "cuDeviceGet") out 0))
+(def- context ((lib int) (out int) (dev i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry lib "cuCtxCreate_v2") out 0 dev))
+(def- context-end ((lib int) (ctx int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (entry lib "cuCtxDestroy_v2") ctx))
+(def- synchronize ((lib int)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (entry lib "cuCtxSynchronize")))
+(def- load ((lib int) (out int) (ptx str)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-str) -> i32) (entry lib "cuModuleLoadData") out ptx))
+(def- function ((lib int) (out int) (module-handle int) (name str)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry lib "cuModuleGetFunction") out module-handle name))
+(def- allocate ((lib int) (out int) (n i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u64) -> i32) (entry lib "cuMemAlloc_v2") out n))
+(def- free ((lib int) (p int)) -> i64 !ffi (call-c-fn (c-fn (u64) -> i32) (entry lib "cuMemFree_v2") p))
+(def- upload ((lib int) (to int) (from int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry lib "cuMemcpyHtoD_v2") to from n))
+
+;; Launches kernel f on rows blocks of 128 threads. args has six 64-bit values and then two of 32 bits, each in a cell of its
+;; own size.
+(def- launch ((lib int) (f int) (rows i64) (args (list int))) -> i64 !ffi
+  (let* ((cells (cells-for args 0)) (table (cu/arg-array cells)) (rc (launch-table lib f rows table)))
+    (cu/release-pack! (cons table cells))
+    rc))
+;; The same with the addresses of the cells in table.
+(def- launch-table ((lib int) (f int) (rows i64) (table int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry lib "cuLaunchKernel") f rows 1 1 128 1 1 0 0
+             table 0))
+;; Cells for args from number i on.
+(def- cells-for ((args (list int)) (i i64)) -> (list i64) !ffi
+  (if (null args) nil
+    (cons (if (fx< i 6) (cu/slot-u64 (car args)) (cu/slot-i32 (cu/index (car args)))) (cells-for (cdr args) (fx+ i 1)))))
+
+;; ---- Calls that must succeed ----
+
+(def- ok! ((what str) (rc i64)) -> bool (cu/check (fx= rc 0) (cat what " returned " (str rc))))
+;; The 64-bit value that call f stores in a cell, which starts as 0xa5 bytes.
+(def- made ((what str) (f (fn (int) i64 !ffi))) -> int !ffi
+  (let ((cell (cu/alloc 8)))
+    (cu/fill! cell 165 8)
+    (ok! what (f cell))
+    (let ((v (ffi-read-u64 cell 0))) (cu/release cell) v)))
+
+;; A context on device 0.
+(def- open-context! ((lib int)) -> int !ffi
+  (let ((dev (cu/alloc 4)))
+    (cu/fill! dev 218 4)
+    (ok! "cuInit" (init lib 0))
+    (ok! "cuDeviceGet" (device lib dev))
+    (let ((ctx (made "cuCtxCreate" (lambda ((out int)) -> i64 (context lib out (ffi-read-i32 dev 0)))))) (cu/release dev) ctx)))
+;; Kernel name of the PTX file at path.
+(def- kernel ((lib int) (path str) (name str)) -> int (!ffi !fs-ro)
+  (let* ((ptx (read-file path)) (m (made (cat "cuModuleLoadData of " path) (lambda ((out int)) -> i64 (load lib out ptx)))))
+    (made (cat "cuModuleGetFunction of " name) (lambda ((out int)) -> i64 (function lib out m name)))))
+(def- buffer ((lib int) (n i64)) -> int !ffi (made "cuMemAlloc" (lambda ((out int)) -> i64 (allocate lib out n))))
+
+;; Uploads n floats (value i).
+(def- upload-floats! ((lib int) (to int) (n i64) (value (fn (i64) f64))) -> bool !ffi
+  (let ((p (cu/alloc (fx* 4 n))))
+    (write-floats! p 0 n value)
+    (ok! "cuMemcpyHtoD" (upload lib to p (fx* 4 n)))
+    (cu/release p)
+    t))
+(def- write-floats! ((p i64) (i i64) (n i64) (value (fn (i64) f64))) -> bool !ffi
+  (if (fx= i n) t (progn (ffi-write-f32 p (fx* 4 i) (value i)) (write-floats! p (fx+ i 1) n value))))
+
+;; Status of a launch and, when it was accepted, of the wait for it.
+(def- run ((lib int) (f int) (rows i64) (args (list int))) -> i64 !ffi
+  (let ((rc (launch lib f rows args))) (if (fx= rc 0) (synchronize lib) rc)))
+;; Frees blocks. After a launch that failed with rc, CUDA may refuse that too.
+(def- free-all! ((lib int) (ps (list int)) (rc i64)) -> bool !ffi
+  (if (null ps) t
+    (let ((got (free lib (car ps)))) (if (fx= rc 0) (ok! "cuMemFree" got) nil) (free-all! lib (cdr ps) rc))))
+
+;; ---- The probes ----
+
+;; Element i of the uploaded floats: -16 to 15 for the alignment probe, and quarters from -4.5 to 4.5 for the shapes.
+(def- ramp ((i i64)) -> f64 (f64 (fx- i 16)))
+(def- quarters ((i i64)) -> f64 (f64* (f64 (fx- (fxmod i 37) 18)) 0.25))
+
+;; Quantizes 2 rows of 8 floats that start off bytes into their buffer. For off 4 the codes and scales are off too.
+(def- probe! ((lib int) (f int) (off i64)) -> bool (!io !ffi)
+  (let* ((floats (buffer lib 1024)) (codes (buffer lib 1024)) (scales (buffer lib 256)) (all (fx= off 4)))
+    (upload-floats! lib floats 32 ramp)
+    (let ((rc (run lib f 2 (list (+ floats off) 16 (+ codes (if all 2 0)) 16 (+ scales (if all 4 0)) 2 2 8))))
+      (free-all! lib (list floats codes scales) rc)
+      (print (cat "ALIGN_PROBE offset " (str off) " status " (str rc)))
+      (cu/check (eq all (fx= rc 0)) (cat "launch at offset " (str off) " returned " (str rc))))))
+
+;; Quantizes m rows of k floats and converts them back, in buffers with 16 bytes to spare.
+(def- round-trip! ((lib int) (quant int) (dequant int) (m i64) (k i64)) -> bool !ffi
+  (let* ((n (fx* m k)) (floats (buffer lib (fx+ (fx* 4 n) 16))) (codes (buffer lib (fx+ n 16)))
+         (scales (buffer lib (fx+ (fx* 4 m) 16)))
+         (back (buffer lib (fx+ (fx* 4 n) 16))))
+    (upload-floats! lib floats n quarters)
+    (let* ((rc (run lib quant m (list floats n codes n scales m m k)))
+           (rc2 (if (fx= rc 0) (run lib dequant m (list codes n scales m back n m k)) rc)))
+      (free-all! lib (list floats codes scales back) rc2)
+      (cu/check (fx= rc2 0) (cat "round trip of " (str m) " by " (str k) " returned " (str rc2))))))
+
+;; ---- Self-tests ----
+
+;; Status rc of a call must be v.
+(def- want ((what str) (rc i64) (v i64)) -> bool (cu/check (fx= rc v) (cat what " returned " (str rc) ", want " (str v))))
+
+;; Every call that needs a context returns v: 3 before cuInit and 201 after it. hs has a context, a module, a kernel and a block.
+(def- check-no-context ((lib int) (v i64) (hs (list int)) (ptx str) (name str)) -> bool !ffi
+  (let ((cell (cu/alloc 8)) (p (nth 3 hs)))
+    (cu/fill! cell 165 8)
+    (want "end without a context" (context-end lib (car hs)) v)
+    (want "wait without a context" (synchronize lib) v)
+    (want "module without a context" (load lib cell ptx) v)
+    (want "kernel without a context" (function lib cell (nth 1 hs) name) v)
+    (want "allocation without a context" (allocate lib cell 64) v)
+    (want "free without a context" (free lib p) v)
+    (want "upload without a context" (upload lib p cell 8) v)
+    (want "launch without a context" (launch lib (nth 2 hs) 2 (list p 16 p 16 p 2 2 8)) v)
+    (want "launch without a context or arguments" (launch-table lib (nth 2 hs) 2 0) v)
+    (cu/release cell)
+    t))
+
+;; Before cuInit, which takes no flags, no call works. After it only those that need no context do.
+(def- check-order ((lib int) (hs (list int)) (ptx str) (name str)) -> bool !ffi
+  (let ((cell (cu/alloc 8)))
+    (want "cuInit with flags" (init lib 1) 1)
+    (want "device before cuInit" (device lib cell) 3)
+    (want "context before cuInit" (context lib cell 0) 3)
+    (check-no-context lib 3 hs ptx name)
+    (want "cuInit" (init lib 0) 0)
+    (check-no-context lib 201 hs ptx name)
+    (cu/release cell)
+    t))
+
+;; Launches of kernel f without arguments, and without a host cell for the rows or the columns.
+(def- check-tables ((lib int) (f int) (p int)) -> bool !ffi
+  (let* ((cells (cells-for (list p 16 p 16 p 2 2 8) 0)) (table (cu/arg-array cells))
+         (without (lambda ((i i64) (v int)) -> bool
+                    (progn (ffi-write-u64 table (fx* 8 i) v)
+                           (want (cat "launch with a bad cell " (str i)) (launch-table lib f 2 table) 1)
+                           (ffi-write-u64 table (fx* 8 i) (nth i cells))
+                           t))))
+    (want "launch without arguments" (launch-table lib f 2 0) 1)
+    (without 6 0)
+    (without 7 0)
+    (without 6 p)
+    (without 7 p)
+    (cu/release-pack! (cons table cells))))
+
+;; Uploads into the 64 bytes at p: all of them, their last byte, and one byte past them.
+(def- check-extent ((lib int) (p int)) -> bool !ffi
+  (let ((from (cu/zero-alloc 65 1)))
+    (want "upload that fills a buffer" (upload lib p from 64) 0)
+    (want "upload to the last byte" (upload lib (+ p 63) from 1) 0)
+    (want "upload of a byte too many" (upload lib p from 65) 1)
+    (want "upload one byte late" (upload lib (+ p 1) from 64) 1)
+    (cu/release from)
+    t))
+
+;; Whether the n bytes at p are all 0.
+(def- empty? ((p int) (n i64)) -> bool !ffi
+  (let* ((zeros (cu/zero-alloc n 1)) (same (cu/same-bytes? (cu/index p) zeros n))) (cu/release zeros) same))
+
+;; Ends context ctx, which must leave nothing in the n bytes of state at p.
+(def- end! ((lib int) (ctx int) (p int) (n i64)) -> bool !ffi
+  (cu/check (not (empty? p n)) "no state in a context")
+  (want "end" (context-end lib ctx) 0)
+  (cu/check (empty? p n) "state is left after the end"))
+
+;; What the stand-in must refuse, by call: a name that the module lacks, handles whose top byte is lost, wrong or used up, and
+;; everything without a context, before the first one and after each. A new context starts from nothing, also after a trap. The
+;; state of the stand-in is in the n bytes at state.
+(def- check-standin! ((lib int) (path str) (name str) (state int) (n i64)) -> bool (!io !ffi !fs-ro)
+  (let* ((ptx (read-file path)) (_e (cu/check (empty? state n) "state before cuInit"))
+         (_o (check-order lib (list 0 0 0 0) ptx name)) (cell (cu/alloc 8))
+         (ctx (open-context! lib)) (p (buffer lib 64))
+         (m (made "module" (lambda ((out int)) -> i64 (load lib out ptx))))
+         (f (made "kernel" (lambda ((out int)) -> i64 (function lib out m name)))) (top (u64-shl 1 63)))
+    (want "second context" (context lib cell 0) 101)
+    (want "text without a kernel" (load lib cell ".version 7.0") 218)
+    (want "unknown kernel" (function lib cell m (cat name "x")) 500)
+    (want "kernel of a wrong module" (function lib cell (u64-xor m top) name) 400)
+    (want "launch of a wrong kernel" (launch lib (u64-xor f top) 2 (list p 16 p 16 p 2 2 8)) 400)
+    (want "launch past a buffer" (launch lib f 2 (list (+ p 4) 16 p 16 p 2 2 8)) 700)
+    (check-tables lib f p)
+    (check-extent lib p)
+    (want "free of a wrong address" (free lib (u64-xor p top)) 1)
+    (want "free" (free lib p) 0)
+    (want "second free" (free lib p) 1)
+    (want "end of a wrong context" (context-end lib (u64-xor ctx top)) 201)
+    (end! lib ctx state n)
+    (check-order lib (list ctx m f p) ptx name)
+    (let* ((again (open-context! lib)) (q (buffer lib 128)))
+      (want "old module" (function lib cell m name) 400)
+      (want "old kernel" (launch lib f 2 (list p 16 p 16 p 2 2 8)) 400)
+      (cu/check (and (= again ctx) (= q p)) "a new context starts from nothing")
+      (let ((g (kernel lib path name)))
+        (want "launch with floats one byte off" (launch lib g 2 (list (+ q 1) 16 q 16 q 2 2 8)) 0)
+        (want "wait after a trap" (synchronize lib) 719))
+      (end! lib again state n))
+    (let ((last (open-context! lib)))
+      (want "wait in a new context" (synchronize lib) 0)
+      (end! lib last state n))
+    (cu/release cell)
+    (print "ALIGN_STANDIN_SELF_TEST_OK")
+    t))
+
+;; The uploaded values at both ends of their ranges.
+(def- check-values () -> bool
+  (cu/check (and (f64= (ramp 0) -16.0) (f64= (ramp 31) 15.0) (f64= (quarters 0) -4.5) (f64= (quarters 36) 4.5)
+                 (f64= (quarters 37) -4.5)) "uploaded values"))
+
+;; Runs mode of the kernel name in the PTX file path. more has the file and the name of the second kernel for mode 99.
+(def- run-mode! ((lib int) (path str) (name str) (mode str) (more (list str))) -> bool (!io !fs-ro !ffi)
+  (let* ((_mode (cu/check (not (null (member mode '("0" "1" "2" "99")))) (cat "unknown mode " mode)))
+         (_ctx (open-context! lib)) (f (kernel lib path name)))
+    (if (not (equal mode "99")) (probe! lib f (if (equal mode "0") 4 (cu/index (s/parse-uint mode))))
+      (let ((back (kernel lib (nth 0 more) (nth 1 more))))
+        (round-trip! lib f back 2 8)
+        (round-trip! lib f back 128 256)
+        (round-trip! lib f back 17 131)
+        (print "ALIGN_PROBE round trips done")
+        t))))
+
+;; Runs what the arguments name.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (equal (car av) "--oracle-self-test") (progn (check-values) (print "[OK] native oracle self-test") 0)
+      (let ((lib (c-dlopen "libcuda.so.1" 1)))
+        (cu/check (not (= lib 0)) "no libcuda.so.1")
+        (if (equal (car av) "--standin-self-test")
+          (check-standin! lib (nth 1 av) (nth 2 av) (+ (entry lib "cuInit") (s/parse-int-strict (nth 3 av)))
+                          (cu/index (s/parse-int-strict (nth 4 av))))
+          (run-mode! lib (nth 0 av) (nth 1 av) (nth 2 av) (cdr (cdr (cdr av)))))
+        (ok! "dlclose" (c-dlclose lib))
+        0))))

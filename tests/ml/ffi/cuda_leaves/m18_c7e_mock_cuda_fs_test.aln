@@ -18,7 +18,8 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
-(import ml_ffi_test_helpers :only (check! find-tool))
+(import valgrind_support :as vgs)
+(import ml_ffi_test_helpers :only (check! find-tool signal-crash-rc?))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-Alien exact little-endian binary readers & ULEB128 decoder
@@ -1096,91 +1097,92 @@
       "  (print \"[PASS] m18_c7e_mock_cuda_fs: trapping-UBSan E2E mock driver suite verified\") 0)")
     "\n"))
 
-;; Probes whether cc-cmd genuinely enforces trapping-UBSan:
-;; 1) a valid C11 program compiles and exits 0;
-;; 2) a deliberate signed-integer-overflow UB micro-program compiles and traps (exits non-zero).
-;; Wrappers that strip -fsanitize* flags fail step 2 and are rejected fail-closed.
-(def- probe-ubsan-flags! ((tmp str) (cc-cmd (list str)) (flags (list str))) -> bool (!fs !exec)
-  (let* ((ok-src (sh/path-join tmp "ubsan_probe_ok.c"))
-         (ok-bin (sh/path-join tmp "ubsan_probe_ok"))
-         (ub-src (sh/path-join tmp "ubsan_probe_trap.c"))
-         (ub-bin (sh/path-join tmp "ubsan_probe_trap"))
-         (_w1 (write-file ok-src "int main(void) { volatile int x = 1; return x - 1; }\n"))
-         (_w2 (write-file ub-src
-                          "#include <limits.h>\nint main(void) { volatile int a = INT_MAX; volatile int b = 1; volatile int c = a + b; (void)c; return 0; }\n"))
-         (c1 (sh/exec-cmd (append cc-cmd (append (list "-std=c11" "-O2") (append flags (list ok-src "-o" ok-bin)))) "")))
-    (cond
-      ((not (fx= (at c1 0) 0)) nil)
-      ((not (fx= (at (sh/exec-cmd (list ok-bin) "") 0) 0)) nil)
-      (t
-       (let ((c2 (sh/exec-cmd (append cc-cmd (append (list "-std=c11" "-O2") (append flags (list ub-src "-o" ub-bin)))) "")))
-         (if (not (fx= (at c2 0) 0))
-           nil
-           (not (fx= (at (sh/exec-cmd (list ub-bin) "") 0) 0))))))))
+;; Compiles pure_drivers/mock_nccl_driver.aln, whose calls the UBSan probe and the ncclSend check share, and returns the object.
+(def- nccl-driver-obj! ((alien str) (tmp str)) -> str (!io !exec)
+  (let* ((obj (sh/path-join tmp "mock_nccl_driver.o"))
+         (r (sh/exec-cmd (list alien "--target" (ch/host-target) "-O2" "--verify-ir" "--lib-dir" "lib"
+                               "--lib-dir" "tests/ml/runtime_leaves/w14_pure_drivers"
+                               "--file" "tests/ml/ffi/cuda_leaves/pure_drivers/mock_nccl_driver.aln" "--out-obj" obj) "")))
+    (check! (cat "compile mock_nccl_driver: " (at r 2)) (fx= (at r 0) 0))
+    obj))
+
+;; Links that object with the mock library so to the program so.driver. Returns the result of the command.
+(def- link-nccl-driver! ((tmp str) (cc-cmd (list str)) (drv-o str) (so str)) -> any !exec
+  (sh/exec-cmd (append cc-cmd (list drv-o so (cat "-Wl,-rpath," tmp) "-lm" "-o" (cat so ".driver"))) ""))
+
+;; True when cc-cmd really builds with trapping UBSan. In ext/ml/mock_libnccl.c compiled with flags, a store through a pointer
+;; that is no multiple of 4 must end the process with a signal, and the same store through an aligned one must not. A wrapper
+;; that drops -fsanitize flags lets both through. Flags that do not build at all are no error: there are others to try.
+(def- probe-ubsan-flags! ((tmp str) (cc-cmd (list str)) (flags (list str)) (nc-o str) (drv-o str)) -> bool (!io !exec)
+  (let ((so (sh/path-join tmp "mock_libnccl_probe.so")))
+    (if (not (and (fx= (at (sh/exec-cmd (mock-so-argv cc-cmd flags "ext/ml/mock_libnccl.c" nc-o so) "") 0) 0)
+                  (fx= (at (link-nccl-driver! tmp cc-cmd drv-o so) 0) 0)))
+      nil
+      (let* ((bin (cat so ".driver")) (target (ch/host-target))
+             (ok (sh/exec-cmd (list bin target "aligned") "")) (bad (sh/exec-cmd (list bin target "misaligned") "")))
+        (and (fx= (at ok 0) 0) (s/contains (at ok 1) "MOCK_NCCL_aligned")
+             (signal-crash-rc? (at bad 0)) (not (s/contains (at bad 1) "MOCK_NCCL_misaligned")))))))
 
 ;; Resolves a working trapping-UBSan (cc-cmd . flags) pair respecting MOCK_CUDA_CC/CC.
 ;; When strict-cc is true (explicit MOCK_CUDA_CC), fails closed without falling back to another compiler.
-(def- resolve-trapping-ubsan! ((tmp str) (cc-cmd (list str)) (strict-cc bool)) -> (pair (list str) (list str)) (!fs !exec)
+(def- resolve-trapping-ubsan! ((tmp str) (cc-cmd (list str)) (strict-cc bool) (nc-o str) (drv-o str))
+  -> (pair (list str) (list str)) (!io !fs-ro !exec)
   (let ((f1 (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
         (f2 (list "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error"))
         (clang (if strict-cc nil (sh/which "clang"))))
     (cond
-      ((probe-ubsan-flags! tmp cc-cmd f1) (cons cc-cmd f1))
-      ((probe-ubsan-flags! tmp cc-cmd f2) (cons cc-cmd f2))
+      ((probe-ubsan-flags! tmp cc-cmd f1 nc-o drv-o) (cons cc-cmd f1))
+      ((probe-ubsan-flags! tmp cc-cmd f2 nc-o drv-o) (cons cc-cmd f2))
       (strict-cc
        (error "FAIL: explicit MOCK_CUDA_CC failed trapping-UBSan verification probe"))
-      ((and (not (null clang)) (probe-ubsan-flags! tmp (list clang) f1)) (cons (list clang) f1))
-      ((and (not (null clang)) (probe-ubsan-flags! tmp (list clang) f2)) (cons (list clang) f2))
+      ((and (not (null clang)) (probe-ubsan-flags! tmp (list clang) f1 nc-o drv-o)) (cons (list clang) f1))
+      ((and (not (null clang)) (probe-ubsan-flags! tmp (list clang) f2 nc-o drv-o)) (cons (list clang) f2))
       (t (error "FAIL: no trapping-UBSan compiler available (probed -fsanitize-trap=undefined and -fsanitize-undefined-trap-on-error)")))))
 
-;; Compiles one mock shared library (-dynamiclib on Darwin, -shared on Linux) and audits its dynamic exports.
+;; Command that compiles one mock shared library (-dynamiclib on Darwin, -shared on Linux).
+(def- mock-so-argv ((cc-cmd (list str)) (xflags (list str)) (c-src str) (leaf-o str) (out-so str)) -> (list str) !exec
+  (let ((shflag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared")))
+    (append cc-cmd
+            (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" shflag "-Iext/ml")
+                    (append xflags (list c-src leaf-o "-o" out-so "-ldl" "-lm"))))))
+
+;; Compiles one mock shared library and audits its dynamic exports.
 (def- build-mock-so! ((cc-cmd (list str)) (xflags (list str)) (c-src str) (leaf-o str)
                       (out-so str) (want-pub str)) -> str (!io !fs-ro !exec)
-  (let* ((shflag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
-         (r (sh/exec-cmd
-              (append cc-cmd
-                      (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" shflag "-Iext/ml")
-                              (append xflags (list c-src leaf-o "-o" out-so "-ldl" "-lm")))) "")))
+  (let ((r (sh/exec-cmd (mock-so-argv cc-cmd xflags c-src leaf-o out-so) "")))
     (check! (cat "build " out-so ": " (at r 2)) (fx= (at r 0) 0))
     (audit-shlib-exports! out-so want-pub)
     out-so))
 
-;; Regression test for Sol M1: compiles mock_libnccl.c with cc-cmd, calls ncclSend with 0xab,
-;; and asserts ALIEN_ML_MOCK_NCCL_LOG records "first=ab" (never UB "first=00").
-(def- verify-nccl-send-first-ab! ((tmp str) (tag str) (cc-cmd (list str)) (nc-o str)) -> bool (!io !fs !fs-ro !exec)
+;; Log of a program that makes a communicator, sends the bytes ab cd ef 01 and ends.
+(def- want-send-log () -> str
+  (cat "ncclGetUniqueId\nncclCommInitRank nranks=2 rank=0\nncclSend count=4 datatype=0 peer=1 first=ab\nncclCommDestroy\n"))
+
+;; Compiles mock_libnccl.c with cc-cmd and sends four bytes, under Memcheck too when there is a Valgrind. The log must name the
+;; first byte, ab: reading it in the same argument list as the send that stores it was undefined and gave first=00.
+(def- verify-nccl-send-first-ab! ((tmp str) (tag str) (cc-cmd (list str)) (nc-o str) (drv-o str)) -> bool (!io !fs-ro !exec)
   (let* ((so (build-mock-so! cc-cmd nil "ext/ml/mock_libnccl.c" nc-o (sh/path-join tmp (cat "mock_libnccl_" tag ".so")) "ncclSend"))
-         (c-path (sh/path-join tmp (cat "nccl_ab_" tag ".c")))
-         (bin (sh/path-join tmp (cat "nccl_ab_" tag)))
-         (log-path (sh/path-join tmp (cat "nccl_ab_" tag ".log")))
-         (c-src (string-join
-                  (list "#include <stdint.h>"
-                        "#include <stddef.h>"
-                        "#include \"rt_device_abi.h\""
-                        "extern ncclResult_t ncclGetUniqueId(ncclUniqueId *u);"
-                        "extern ncclResult_t ncclCommInitRank(ncclComm_t *c, int nr, ncclUniqueId u, int rk);"
-                        "extern ncclResult_t ncclSend(const void *sb, size_t cnt, ncclDataType_t dt, int peer, ncclComm_t c, CUstream s);"
-                        "extern ncclResult_t ncclCommDestroy(ncclComm_t c);"
-                        "int main(void) {"
-                        "  ncclUniqueId uid; ncclComm_t c = NULL;"
-                        "  if (ncclGetUniqueId(&uid) != 0) return 1;"
-                        "  if (ncclCommInitRank(&c, 2, uid, 0) != 0) return 2;"
-                        "  unsigned char payload[4] = {0xab, 0xcd, 0xef, 0x01};"
-                        "  if (ncclSend(payload, 4, 0, 1, c, NULL) != 0) return 3;"
-                        "  ncclCommDestroy(c);"
-                        "  return 0;"
-                        "}")
-                  "\n"))
-         (_w (write-file c-path c-src))
-         (lr (sh/exec-cmd (append cc-cmd (list "-std=c11" "-O2" "-Iext/ml" c-path so (cat "-Wl,-rpath," tmp) "-o" bin)) ""))
-         (_kl (check! (cat "link nccl first=ab (" tag "): " (at lr 2)) (fx= (at lr 0) 0)))
+         (lr (link-nccl-driver! tmp cc-cmd drv-o so))
+         (_kl (check! (cat "link the ncclSend driver (" tag "): " (at lr 2)) (fx= (at lr 0) 0)))
+         (run (list (cat so ".driver") (ch/host-target) "send"))
+         (vg (sh/which "valgrind")))
+    (check-send-log! tmp tag run)
+    (if (stringp vg)
+      (check-send-log! tmp (cat tag "-memcheck")
+                       (vgs/valgrind-argv (str vg) tmp (append (list "--quiet" "--error-exitcode=99" "--leak-check=full"
+                                                                     "--errors-for-leak-kinds=all") run)))
+      (print (cat "[SKIP] ncclSend under Memcheck (" tag "): valgrind not found")))))
+
+;; Runs argv and checks its whole log.
+(def- check-send-log! ((tmp str) (tag str) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((log-path (sh/path-join tmp (cat "nccl_ab_" tag ".log")))
          (xr (sh/exec-env (list (cons "LD_LIBRARY_PATH" tmp) (cons "DYLD_LIBRARY_PATH" tmp)
-                                (cons "ALIEN_ML_MOCK_NCCL_LOG" log-path))
-                          (list bin) ""))
-         (_kx (check! (cat "run nccl first=ab (" tag "): " (at xr 2)) (fx= (at xr 0) 0)))
+                                (cons "ALIEN_ML_MOCK_NCCL_LOG" log-path)) argv ""))
+         (_kx (check! (cat "run nccl first=ab (" tag "): " (at xr 2)) (and (fx= (at xr 0) 0) (s/contains (at xr 1) "MOCK_NCCL_send"))))
          (log-txt (read-file log-path)))
     (check! (cat "ncclSend logs first=ab under " tag " (got: " log-txt ")") (s/contains log-txt "first=ab"))
     (check! (cat "ncclSend does not log first=00 under " tag) (not (s/contains log-txt "first=00")))
-    t))
+    (check! (cat "calls logged under " tag " (got: " log-txt ")") (equal log-txt (want-send-log)))))
 
 ;; Runs all Wave C7E cross-target audits, direct C-ABI differential checks, trapping-UBSan E2E, and NCCL first=ab.
 (def- run-all! ((cc-cmd (list str)) (strict-cc bool) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -1202,16 +1204,17 @@
          (x1 (sh/exec-cmd (list drv-bin) ""))
          (_p1 (if (fx> (len (at x1 1)) 0) (print (s/trim-right (at x1 1))) nil))
          (_k3 (check! (cat "run leaf drv: " (at x1 2)) (fx= (at x1 0) 0)))
-         ;; 2. Sol M1 regression: GCC and Clang mock_libnccl ncclSend first=ab verification
+         ;; 2. Regression: GCC and Clang mock_libnccl ncclSend first=ab verification
          (gcc-bin (sh/which "gcc"))
          (clang-bin (sh/which "clang"))
-         (_n0 (verify-nccl-send-first-ab! tmp "host" cc-cmd nc-o))
-         (_n1 (if (not (null gcc-bin)) (verify-nccl-send-first-ab! tmp "gcc" (list gcc-bin) nc-o) t))
-         (_n2 (if (not (null clang-bin)) (verify-nccl-send-first-ab! tmp "clang" (list clang-bin) nc-o) t))
+         (drv-o (nccl-driver-obj! alien tmp))
+         (_n0 (verify-nccl-send-first-ab! tmp "host" cc-cmd nc-o drv-o))
+         (_n1 (if (not (null gcc-bin)) (verify-nccl-send-first-ab! tmp "gcc" (list gcc-bin) nc-o drv-o) t))
+         (_n2 (if (not (null clang-bin)) (verify-nccl-send-first-ab! tmp "clang" (list clang-bin) nc-o drv-o) t))
          (_p_nc (print "[PASS] m18_c7e_mock_cuda_fs: mock_libnccl ncclSend first=ab verified"))
          ;; 3. Fail-closed trapping-UBSan E2E verification + Pure-Alien shlib export leak audit
-         (_neg_ub (check! "trapping-UBSan probe rejects unsanitized compile" (not (probe-ubsan-flags! tmp cc-cmd nil))))
-         (ub (resolve-trapping-ubsan! tmp cc-cmd strict-cc))
+         (_neg_ub (check! "trapping-UBSan probe rejects unsanitized compile" (not (probe-ubsan-flags! tmp cc-cmd nil nc-o drv-o))))
+         (ub (resolve-trapping-ubsan! tmp cc-cmd strict-cc nc-o drv-o))
          (ub-cc (car ub))
          (ub-fl (cdr ub))
          (cu-so (build-mock-so! ub-cc ub-fl "ext/ml/mock_libcuda.c" cu-o (sh/path-join tmp "mock_libcuda.so") "cuInit"))

@@ -1,0 +1,134 @@
+;;; Events, streams, captures and lanes of ext/ml/rt_cuda_streams.h and rt_cuda_graph.h. The fake CUDA and NCCL functions
+;;; check every handle that they get and can fail on demand.
+
+(module cuda_graph_drivers.core_streams
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.core_calls :as cc)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (export install! check-verbs check-tokens check-capture check-lanes)
+
+  (extern-c dispatch "c_rt_cuda_streams_try_dispatch"
+    ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c active-stream "c_rt_streams_get_active_sid" ((st c-ptr)) -> i32)
+  (extern-c parse-handles "c_rt_streams_parse_handle_list"
+    ((words c-ptr) (n i32) (first i32) (count i32) (csv bool) (out c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c begin-capture "c_rt_cgraph_begin" ((st c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c abort-capture "c_rt_cgraph_abort_capture" ((st c-ptr)) -> bool)
+  (extern-c reduce-range "c_rt_streams_lane_allreduce_range"
+    ((st c-ptr) (pg i32) (at u64) (n u64) (dtype i32) (nccl-dtype i32) (op i32) (wait i32) (done i32) (join bool) (code c-ptr)
+     (msg c-ptr) (mn u64)) -> bool)
+
+  ;; Handles of the session's stream, a new stream, a captured graph, its executable form, a communicator, a device block and
+  ;; an event that a test puts into the session. Event i that the fake driver makes is at 0x1000 + 8 i.
+  (def- session-stream () -> int !ffi (cc/handle (x/hx "1110")))
+  (def- new-stream () -> int !ffi (cc/handle (x/hx "2220")))
+  (def- graph () -> int !ffi (cc/handle (x/hx "3330")))
+  (def- exec () -> int !ffi (cc/handle (x/hx "4440")))
+  (def- communicator () -> int !ffi (cc/handle (x/hx "5550")))
+  (def- device-block () -> int !ffi (cc/handle (x/hx "6000")))
+  (def- old-event () -> int !ffi (cc/handle (x/hx "7000")))
+  (def- made-event ((i int)) -> int !ffi (+ (cc/handle (x/hx "1000")) (* 8 i)))
+
+  ;; Tally 1 counts created events, and the one with the number in tally 2 fails. 3 counts all-reduces. 4 makes waits fail.
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+
+  (def- stream! ((h int)) -> i64 !ffi (k/hook-chk! "stream handle" (or (= h (session-stream)) (= h (new-stream)))) 0)
+  (def- event! ((h int)) -> i64 !ffi
+    (let ((i (- h (made-event 0))))
+      (k/hook-chk! "event handle" (or (= h (old-event)) (and (= (mod i 8) 0) (> i 0) (<= i (* 8 (k/tally 1)))))) 0))
+
+  (def- on-event ((out int) (_flags int)) -> i64 !ffi
+    (let* ((i (count! 1)) (bad (= i (k/tally 2)))) (ffi-write-u64 out 0 (if bad 0 (made-event i))) (if bad 2 0)))
+  (def- on-record ((ev int) (s int)) -> i64 !ffi (event! ev) (stream! s))
+  (def- on-wait ((s int) (ev int) (_flags int)) -> i64 !ffi (stream! s) (event! ev) (if (= (k/tally 4) 0) 0 1))
+  (def- on-sync ((s int)) -> i64 !ffi (stream! s))
+  (def- on-stream ((out int) (_flags int)) -> i64 !ffi (ffi-write-u64 out 0 (new-stream)) 0)
+  (def- on-begin ((s int) (_mode int)) -> i64 !ffi (stream! s))
+  (def- on-end ((s int) (out int)) -> i64 !ffi (ffi-write-u64 out 0 (graph)) (stream! s))
+  (def- on-instantiate ((out int) (g int) (_flags int)) -> i64 !ffi (ffi-write-u64 out 0 (exec)) (on-graph-end g))
+  (def- on-replay ((e int) (s int)) -> i64 !ffi (on-exec-end e) (stream! s))
+  (def- on-exec-end ((e int)) -> i64 !ffi (k/hook-chk! "executable graph" (= e (exec))) 0)
+  (def- on-graph-end ((g int)) -> i64 !ffi (k/hook-chk! "graph handle" (= g (graph))) 0)
+  (def- on-reduce ((from int) (to int) (n int) (dtype int) (op int) (comm int) (s int)) -> i64 !ffi
+    (k/hook-chk! "all-reduce" (and (= from (device-block)) (= to from) (= n 16) (= dtype (c/const "ncclFloat32"))
+                                   (= op (c/const "ncclSum")) (= comm (communicator))))
+    (count! 3)
+    (stream! s))
+
+  ;; Puts the fake functions into a new session.
+  (def install! ((st int)) -> int !ffi
+    (k/each (i '(1 2 3 4)) (k/tally! i 0))
+    (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.is_mock" 1) ("cu.stream" (session-stream))
+      ("cu.cuStreamCreate" (ffi-callback on-stream ((out c-ptr) (flags u32)) -> i32))
+      ("cu.cuStreamSynchronize" (ffi-callback on-sync ((s c-ptr)) -> i32))
+      ("cu.cuEventCreate" (ffi-callback on-event ((out c-ptr) (flags u32)) -> i32))
+      ("cu.cuEventRecord" (ffi-callback on-record ((ev c-ptr) (s c-ptr)) -> i32))
+      ("cu.cuStreamWaitEvent" (wait-callback))
+      ("cu.cuStreamBeginCapture_v2" (ffi-callback on-begin ((s c-ptr) (mode i32)) -> i32))
+      ("cu.cuStreamEndCapture" (ffi-callback on-end ((s c-ptr) (out c-ptr)) -> i32))
+      ("cu.cuGraphInstantiateWithFlags" (ffi-callback on-instantiate ((out c-ptr) (g c-ptr) (flags u64)) -> i32))
+      ("cu.cuGraphLaunch" (ffi-callback on-replay ((e c-ptr) (s c-ptr)) -> i32))
+      ("cu.cuGraphExecDestroy" (ffi-callback on-exec-end ((e c-ptr)) -> i32))
+      ("cu.cuGraphDestroy" (ffi-callback on-graph-end ((g c-ptr)) -> i32))))
+  (def- wait-callback () -> int !ffi (ffi-callback on-wait ((s c-ptr) (ev c-ptr) (flags u32)) -> i32))
+
+  ;; Status, error code and message of the verb and arguments in words.
+  (def- ask ((st int) (words (list str))) -> (list any) !ffi
+    (cc/told (lambda ((code int) (msg int)) -> any
+               (dispatch st (car words) (rc/argv (cons "1" (cons "0" words))) (fx+ 2 (len words)) (cc/dirt 128) 128 code msg 256))))
+
+  ;; Event 0 is no event, and neither is a negative one.
+  (def check-verbs ((st int)) -> bool !ffi
+    (k/each (row '(("EVENT_RECORD" "0" "0") ("EVENT_RECORD" "-1" "0") ("STREAM_WAIT_EVENT" "0" "0") ("EVENT_SYNC" "0")))
+      (let ((got (ask st row)))
+        (x/want! ((nth 0 got) -1) ((nth 1 got) "ERR_INVALID_ARG"))
+        (k/chk! (cat "message of " (car row)) (s/contains (str (nth 2 got)) (cat "invalid event id: " (nth 1 row)))))))
+
+  ;; Numbers of 44 characters with zeros in front are fine, but a sign after the zeros is not.
+  (def check-tokens ((st int)) -> bool !ffi
+    (x/want! ((car (ask st (list "STREAM_SET" (cat "-" (s/repeat "0" 42) "1")))) 1) ((active-stream st) -1))
+    (let ((got (ask st (list "STREAM_SET" (cat (s/repeat "0" 42) "-1")))) (out (cc/dirt 8)))
+      (x/want! ((nth 0 got) -1) ((nth 1 got) "ERR_PARSE")
+               ((car (cc/told (lambda ((code int) (msg int)) -> any
+                                (parse-handles (rc/argv (list (cat (s/repeat "0" 43) "7"))) 1 0 1 nil out code msg 256)))) t)
+               ((ffi-read-u64 out 0) 7))))
+
+  ;; A capture that starts on the default stream, -1, whose number must not be shifted.
+  (def check-capture ((st int)) -> bool !ffi
+    (x/want! ((car (cc/told (lambda ((code int) (msg int)) -> any (begin-capture st code msg 256)))) t)
+             ((c/get st "RtState.cu.is_capturing") 1) ((c/get st "RtState.cu.cap_origin_sid") -1) ((abort-capture st) t)
+             ((c/get st "RtState.cu.is_capturing") 0)))
+
+  ;; Result, error code and message of an all-reduce of 16 floats on lane 0, which first waits for event wait. No all-reduce
+  ;; may have started and no sequence number may have changed.
+  (def- reduce ((st int) (wait i64) (join bool)) -> (list any) !ffi
+    (let* ((ss (c/get st "RtState.streams_state"))
+           (got (cc/told (lambda ((code int) (msg int)) -> any
+                           (reduce-range st 0 (device-block) 16 (c/const "DT_F32") (c/const "ncclFloat32") (c/const "ncclSum") wait
+                                         0 join code msg 256)))))
+      (x/want! ((k/tally 3) 0) ((c/get ss "RtCudaStreamsState.comm_seq") 0)
+               ((c/get (c/elem ss "RtCudaStreamsState.lanes" 0) "RtCommLane.seq") 0))
+      got))
+
+  ;; An all-reduce that cannot start, because its second event cannot be made, NCCL has no all-reduce, or the wait fails.
+  (def check-lanes ((st int)) -> bool !ffi
+    (let ((ss (c/get st "RtState.streams_state")) (pg (c/global "g_dist_groups")) (nccl (c/global "g_nccl"))
+          (reduce-fn (ffi-callback on-reduce ((from c-ptr) (to c-ptr) (n u64) (dtype i32) (op i32) (comm c-ptr) (s c-ptr)) -> i32)))
+      (c/put! ss "RtCudaStreamsState.cuStreamWaitEvent" (wait-callback))
+      (ffi-memset pg 0 (c/size "RtDistGroup"))
+      (c/fields! pg "RtDistGroup" ("active" 1) ("is_nccl" 1) ("world_size" 2) ("nccl_comm" (communicator)))
+      (c/fields! nccl "RtNcclApi" ("loaded" 1) ("ncclAllReduce" reduce-fn))
+      (k/tally! 1 0)
+      (k/tally! 2 2)
+      (let ((got (reduce st 0 t))) (x/want! ((nth 0 got) nil) ((nth 1 got) "ERR_CUDA_OP") ((k/tally 1) 2)))
+      (c/put! nccl "RtNcclApi.ncclAllReduce" 0)
+      (let ((got (reduce st 0 nil))) (x/want! ((nth 0 got) nil) ((nth 1 got) "ERR_INVALID_ARG")))
+      (c/put! nccl "RtNcclApi.ncclAllReduce" reduce-fn)
+      (k/tally! 2 0)
+      (k/tally! 4 1)
+      (ffi-write-u8 (c/addr ss "RtCudaStreamsState.event_used[0]") 1 1)
+      (ffi-write-u64 (c/elem ss "RtCudaStreamsState.events" 1) 0 (old-event))
+      (x/want! ((car (reduce st 1 nil)) nil)))))

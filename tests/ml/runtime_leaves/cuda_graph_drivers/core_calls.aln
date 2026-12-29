@@ -1,0 +1,25 @@
+;;; Handles and error texts for the drivers of the CUDA core headers. A session runs twice: once with ordinary addresses and
+;;; once with addresses whose top byte is 0xb4, as tagged ones on ARM64 have. Output buffers start with other bytes each time.
+
+(module cuda_graph_drivers.core_calls
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export tagged-pass! handle dirt told)
+
+  ;; Tally 20 is 1 while handles are tagged.
+  (def tagged-pass! ((on i64)) -> int !ffi (k/tally! 20 on))
+
+  ;; Handle low, which is 0x10000 or 0xb400000000010000 past low.
+  (def handle ((low i64)) -> int !ffi
+    (+ (x/word64 (if (= (k/tally 20) 1) (x/hx "b4000000") 0) (x/hx "10000")) low))
+
+  ;; An output block of n bytes 0xa5, or 0xda while handles are tagged.
+  (def dirt ((n i64)) -> int !ffi (k/dirty n (if (= (k/tally 20) 1) 218 165)))
+
+  ;; What f returns, the error code and the message. It gets buffers of 64 and 256 bytes, each with an old text.
+  (def told ((f (fn (int int) any !ffi))) -> (list any) !ffi
+    (let* ((code (stale (dirt 64))) (msg (stale (dirt 256))) (r (f code msg)))
+      (list r (k/cstr-at code 64) (k/cstr-at msg 256))))
+
+  ;; Puts the text ERR_STALE at p.
+  (def- stale ((p int)) -> int !ffi (k/copy! p (k/cstr "ERR_STALE") 10)))
