@@ -1,0 +1,138 @@
+;;; tests/audio_rt/wasm_test_mods/wt_layout_map.aln -- wasm32 memory map, metadata stride, and constant element checks for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_layout_map
+  (export layout-ok t-wasm-meta-strides rich-prog rich-map-ok const-elements-ok)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_layout :as wl)
+  (import compiler.check_helpers :only (bool-cases fields=))
+  (import wasm_test_mods.wt_kit :only (bytes-are fixture-prog))
+
+  ;; True when two half-open intervals `[a0, a1)` and `[b0, b1)` are disjoint.
+  (def- iv-disjoint ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool (or (fx<= a1 b0) (fx<= b1 a0)))
+
+  ;; True when segment `d` does not overlap any segment in `rest`.
+  (def- seg-disjoint ((d we/WasmData) (rest (list we/WasmData))) -> bool
+    (if (null rest)
+      t
+      (let* ((a0 (we/wasmdata-offset d))
+             (a1 (fx+ a0 (len (we/wasmdata-bytes d))))
+             (b (car rest))
+             (b0 (we/wasmdata-offset b))
+             (b1 (fx+ b0 (len (we/wasmdata-bytes b)))))
+        (and (iv-disjoint a0 a1 b0 b1) (seg-disjoint d (cdr rest))))))
+
+  ;; Check that all active data segments stay inside [16, slab_base) and are pairwise non-overlapping.
+  (def- datas-outside-slab ((ds (list we/WasmData)) (sbase i64)) -> bool
+    (if (null ds)
+      t
+      (let* ((d (car ds))
+             (o (we/wasmdata-offset d))
+             (n (len (we/wasmdata-bytes d))))
+        (and (fx>= o 16) (fx> n 0) (fx<= (fx+ o n) sbase)
+             (seg-disjoint d (cdr ds))
+             (datas-outside-slab (cdr ds) sbase)))))
+
+  ;; Verify all layout invariants for one program's wasm32 memory map.
+  (def layout-ok ((p sc/Program)) -> bool
+    (let* ((wml (wl/wasm-layout-of p)) (l (sc/program-layout p))
+           (sb (wl/wasmmemlayout-slab-base wml)) (mb (wl/wasmmemlayout-mailbox-off wml))
+           (tot (wl/wasmmemlayout-total-bytes wml)) (pgs (wl/wasmmemlayout-pages wml))
+           (ds (wl/wasm-const-datas p wml)))
+      (and (null (wl/wasm-layout-violations p wml)) (fx>= sb 128)
+           (fx= (fxmod sb (lay/layout-slab-align l)) 0) (fx>= sb (wl/wasmmemlayout-aux-end wml))
+           (fx= (wl/wasmmemlayout-slab-bytes wml) (lay/layout-slab-bytes l))
+           (fx>= mb (fx+ sb (wl/wasmmemlayout-slab-bytes wml))) (fx= (fxmod mb 16) 0)
+           (fx>= tot (fx+ mb (wl/wasmmemlayout-mailbox-bytes wml)))
+           (fx>= (fx* pgs 65536) tot) (fx< (fx* (fx- pgs 1) 65536) tot)
+           (datas-outside-slab ds sb)
+           ;; Out-of-range indexed getters return -1.
+           (fields= ((wl/wasm-io-in-addr p wml -1) -1)
+                    ((wl/wasm-io-in-addr p wml (ir/kernel-chans-in (sc/program-kernel p))) -1)
+                    ((wl/wasm-io-out-addr p wml -1) -1)
+                    ((wl/wasm-io-out-addr p wml (ir/kernel-chans-out (sc/program-kernel p))) -1)
+                    ((wl/wasm-table-stage-addr wml 999) -1) ((wl/wasm-bank-stage-addr wml 999) -1)))))
+
+  ;; Find the `WasmData` at linear offset `want` in `ds`.
+  (def- find-seg ((ds (list we/WasmData)) (want i64)) -> (? we/WasmData)
+    (cond ((null ds) nil) ((fx= (we/wasmdata-offset (car ds)) want) (car ds))
+          (t (find-seg (cdr ds) want))))
+
+  ;; Param-meta (32 bytes) and bank-meta (16 bytes) segments carry exact lengths.
+  (def t-wasm-meta-strides ((p sc/Program)) -> bool
+    (let* ((wql (wl/wasm-layout-of p)) (ds (wl/wasm-const-datas p wql))
+           (po (wl/wasmmemlayout-param-meta-off wql)) (bo (wl/wasmmemlayout-bank-meta-off wql))
+           (np (len (sc/program-params p))) (nb (len (sc/program-banks p)))
+           (ps (find-seg ds po)) (bs (find-seg ds bo)))
+      (and (if (fx= np 0) (and (fx= po -1) (null ps)) (fx= (len (we/wasmdata-bytes (or ps (we/make-wasmdata 0 "")))) (fx* np 32)))
+           (if (fx= nb 0) (and (fx= bo -1) (null bs)) (fx= (len (we/wasmdata-bytes (or bs (we/make-wasmdata 0 "")))) (fx* nb 16)))
+           (fx= (wl/wasm-bank-l2p-addr wql 999) -1))))
+
+  ;; A bank of n coefficients for layout checks; order maps logical to physical indexes.
+  (def- bank-of ((id i64) (n i64) (unit i64) (partial bool) (order (list i64))) -> sc/BankSpec
+    (sc/make-bankspec id "bk" "ba" "bt" "bp" "bs" n unit partial 100.0 0.001 nil order nil nil 0 0))
+
+  ;; A program with a 16-byte constant table, three parameters, two tables, and two banks.
+  (def rich-prog () -> sc/Program
+    (let ((k (ir/make-kernel "adsp_rich" 64 2 2 (list 48000) 4 4 4 nil 4096
+                             (list (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) "") (ir/make-region "pd" (ir/EF64) 2 16 (ir/KParam) "")
+                                   (ir/make-region "c0" (ir/EF32) 4 16 (ir/KConst) ""))
+                             nil)))
+      (sc/program-build k 0
+        (list (sc/make-paramspec 0 "a" "pr" 0 -2.0 2.0 1.0 t 0.0) (sc/make-paramspec 1 "b" "pr" 1 0.0 4.0 0.5 t 0.0)
+              (sc/make-paramspec 2 "c" "pd" 1 -1.0 1.0 0.0 nil 0.0))
+        (list (sc/make-tablespec 7 "t7" "pr" 5 0 nil) (sc/make-tablespec 9 "t9" "pr" 3 0 nil))
+        (list (bank-of 3 10 5 t (list 9 8 7 6 5 4 3 2 1 0)) (bank-of 4 3 3 nil (list 0 1 2))) nil nil nil nil
+        (list (sc/make-constinit "c0" (list (ev/VF 1.0) (ev/VF -2.0) (ev/VF 0.5) (ev/VF 0.0)))) nil)))
+
+  ;; The (offset . length) of every data segment.
+  (def- spans-of ((ds (list we/WasmData)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ds) (reverse acc) (spans-of (cdr ds) (cons (cons (we/wasmdata-offset (car ds)) (len (we/wasmdata-bytes (car ds)))) acc))))
+
+  ;; The memory map of rich-prog, worked out by hand. Areas start at multiples of 16: constants at 16..32, index maps
+  ;; of 10 and 3 u32 at 32..72 and 80..92, 3 parameter records of 32 bytes at 96..192, and 2 bank records of 16 bytes at
+  ;; 192..224. The slab starts at the next multiple of 128. After it come 4 events of 24 bytes, tables of 5 and 3 f32, and
+  ;; bank stages of 10 and 3 f64.
+  (def rich-map-ok () -> bool
+    (let* ((p (rich-prog)) (w (wl/wasm-layout-of p)) (ds (wl/wasm-const-datas p w))
+           (s (lay/layout-slab-bytes (sc/program-layout p))) (mb (fx+ 256 s)))
+      (and (null (wl/wasm-layout-violations p w)) (fx= (fxmod s 128) 0)
+           (fields= ((wl/wasmmemlayout-const-base w) 16) ((wl/wasmmemlayout-const-bytes w) 16)
+                    ((wl/wasm-bank-l2p-addr w 3) 32) ((wl/wasm-bank-l2p-addr w 4) 80)
+                    ((wl/wasmmemlayout-param-meta-off w) 96) ((wl/wasmmemlayout-bank-meta-off w) 192)
+                    ((wl/wasmmemlayout-aux-end w) 224) ((wl/wasmmemlayout-slab-base w) 256)
+                    ((wl/wasmmemlayout-mailbox-off w) mb) ((wl/wasmmemlayout-mailbox-bytes w) 96)
+                    ((wl/wasm-table-stage-addr w 7) (fx+ mb 96)) ((wl/wasm-table-stage-addr w 9) (fx+ mb 128))
+                    ((wl/wasm-bank-stage-addr w 3) (fx+ mb 144)) ((wl/wasm-bank-stage-addr w 4) (fx+ mb 224))
+                    ((wl/wasmmemlayout-total-bytes w) (fx+ mb 256)) ((wl/wasmmemlayout-pages w) 1)
+                    ;; Channel 1 starts 64 frames of 4 bytes after channel 0.
+                    ((fx- (wl/wasm-io-in-addr p w 1) (wl/wasm-io-in-addr p w 0)) 256)
+                    ((fx- (wl/wasm-io-out-addr p w 1) (wl/wasm-io-out-addr p w 0)) 256)
+                    ((wl/wasm-region-addr p w "missing") -1))
+           (equal (spans-of ds nil) (list (cons 16 16) (cons 32 40) (cons 80 12) (cons 96 96) (cons 192 32)))
+           ;; The slab header takes 384 bytes, so "pr" is at 256 + 384 = 640 and "pd" at the next multiple of 16, 656.
+           ;; A parameter record is the element address, an f32 flag, and the f64 bounds and default.
+           (bytes-are (we/wasmdata-bytes (nth 3 ds))
+                      (list 128 2 0 0 1 0 0 0  0 0 0 0 0 0 0 192  0 0 0 0 0 0 0 64  0 0 0 0 0 0 240 63
+                            132 2 0 0 1 0 0 0  0 0 0 0 0 0 0 0    0 0 0 0 0 0 16 64 0 0 0 0 0 0 224 63
+                            152 2 0 0 0 0 0 0  0 0 0 0 0 0 240 191 0 0 0 0 0 0 240 63 0 0 0 0 0 0 0 0))
+           ;; A bank record is its size, unit size, partial flag, and zero padding.
+           (bytes-are (we/wasmdata-bytes (nth 4 ds)) (list 10 0 0 0 5 0 0 0 1 0 0 0 0 0 0 0 3 0 0 0 3 0 0 0 0 0 0 0 0 0 0 0)))))
+
+  ;; Constant tables hold two's complement and IEEE 754 elements in little-endian order at their element width.
+  (def const-elements-ok () -> bool
+    (bool-cases (lambda ((el ir/Elem) (vs (list ev/Val)) (bs (list i64))) -> bool
+                  (let ((p (fixture-prog "adsp_cv" (list (ir/make-region "k" el (len vs) 16 (ir/KConst) "")) (ir/XIn 0) nil
+                                         (list (sc/make-constinit "k" vs)))))
+                    (match (wl/wasm-const-datas p (wl/wasm-layout-of p))
+                      ((cons d nil) (and (fx= (we/wasmdata-offset d) 16) (bytes-are (we/wasmdata-bytes d) bs)))
+                      (_ nil))))
+      ((ir/EF32) (list (ev/VF 1.0) (ev/VF -2.0)) (list 0 0 128 63 0 0 0 192))
+      ((ir/EF64) (list (ev/VF 1.0) (ev/VF -2.0)) (list 0 0 0 0 0 0 240 63 0 0 0 0 0 0 0 192))
+      ((ir/EI32) (list (ev/VI -2) (ev/VI 258)) (list 254 255 255 255 2 1 0 0))
+      ((ir/EI64) (list (ev/VI -2) (ev/VI 258)) (list 254 255 255 255 255 255 255 255 2 1 0 0 0 0 0 0))
+      ((ir/EI16) (list (ev/VI -2) (ev/VI 258)) (list 254 255 2 1))))
+)

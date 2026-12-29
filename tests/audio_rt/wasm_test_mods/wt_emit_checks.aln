@@ -1,0 +1,135 @@
+;;; tests/audio_rt/wasm_test_mods/wt_emit_checks.aln -- binary emission, usz clamp, op emission, and param-scaling checks for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_emit_checks
+  (export emit-ok emit-rejects many-param-ok usz-clamp-ok t-wasm-op-emission)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_dec :as wd)
+  (import audio_rt.emit_wasm :as ew)
+  (import audio_rt_test_helpers :only (has))
+  (import compiler.check_helpers :only (must-ok has-all))
+  (import wasm_test_mods.wt_kit :only (bytes-are fixture-prog))
+
+  ;; Verify deterministic binary emission, valid magic/version, lean size (< 16 KiB), and every export name.
+  (def emit-ok ((p sc/Program) (shared bool)) -> bool
+    (must-ok (ew/emit-wasm p shared)
+      (lambda ((b1 str)) -> bool
+        (must-ok (ew/emit-wasm p shared)
+          (lambda ((b2 str)) -> bool
+            (and (equal b1 b2) (fx> (len b1) 64) (fx< (len b1) 16384)
+                 (bytes-are (sub b1 0 8) (list 0 97 115 109 1 0 0 0))
+                 (has-all b1 (list "memory" "abi_version" "layout_hash" "slab_offset" "mailbox_offset"
+                                   "io_in_offset" "io_out_offset" "table_stage_offset" "bank_stage_offset"
+                                   "table_commit" "bank_commit" "ring_push_n" "position" "process"))))))))
+
+  ;; True when `emit-wasm` rejects `p` with an Err mentioning `needle`.
+  (def emit-rejects ((p sc/Program) (shared bool) (needle str)) -> bool
+    (match (ew/emit-wasm p shared)
+      ((res/Ok _) nil)
+      ((res/Err m) (has m needle))))
+
+  ;; Build `n` sequential ParamSpec entries backed by region `pr` (for O(1) param dispatch scaling test).
+  (def- mk-many-params ((i i64) (n i64) (acc (list sc/ParamSpec))) -> (list sc/ParamSpec)
+    (if (fx>= i n)
+      (reverse acc)
+      (mk-many-params (fx+ i 1) n
+                      (cons (sc/make-paramspec i (cat "p" (str i)) "pr" i -2.0 2.0 1.0 t 0.0) acc))))
+
+  ;; Build a 512-parameter unfused passthrough kernel proving O(1) dispatch stays compact (< 24 KiB).
+  (def many-param-ok () -> bool
+    (let ((p (fixture-prog "adsp_p512" (list (ir/make-region "pr" (ir/EF32) 512 16 (ir/KParam) ""))
+               (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "pr" (ir/IConst 511)))
+               (mk-many-params 0 512 nil) nil)))
+      ;; 512 * 32 bytes of param_meta plus about 3.5 KiB of code still fits under 24 KiB.
+      (must-ok (ew/emit-wasm p nil) (lambda ((bs str)) -> bool (and (fx> (len bs) 16384) (fx< (len bs) 24576))))))
+
+  ;; Return the function index exported under `name`, or -1 when absent.
+  (def- find-export-fn ((es (list we/WasmExport)) (name str)) -> i64
+    (cond
+      ((null es) -1)
+      ((and (fx= (we/wasmexport-kind (car es)) 0) (equal (we/wasmexport-name (car es)) name))
+       (we/wasmexport-idx (car es)))
+      (t (find-export-fn (cdr es) name))))
+
+  ;; Return element `k` of `fs`, or nil when out of range.
+  (def- nth-func ((fs (list wd/DecFunc)) (k i64)) -> (? wd/DecFunc)
+    (cond ((or (null fs) (fx< k 0)) nil) ((fx= k 0) (car fs)) (t (nth-func (cdr fs) (fx- k 1)))))
+
+  ;; True when an instruction gets local `k`.
+  (def- lget-p ((ins wd/WInsn) (k i64)) -> bool (match ins ((wd/WiLocalGet j) (fx= j k)) (_ nil)))
+
+  ;; True when an instruction sets local `k`.
+  (def- lset-p ((ins wd/WInsn) (k i64)) -> bool (match ins ((wd/WiLocalSet j) (fx= j k)) (_ nil)))
+
+  ;; True when an instruction is the given core opcode.
+  (def- op-p ((ins wd/WInsn) (want i64)) -> bool (match ins ((wd/WiOp op) (fx= op want)) (_ nil)))
+
+  ;; True when an instruction is an untyped select.
+  (def- select-p ((ins wd/WInsn)) -> bool (match ins ((wd/WiSelect) t) (_ nil)))
+
+  ;; True when `xs` starts with the exact `usz == 0` guard and `usz <= staged - ev_idx` clamp for `l-usz`.
+  (def- usz-clamp-seq-p ((xs (list wd/WInsn)) (l-usz i64)) -> bool
+    (if (fx< (len xs) 17)
+      nil
+      (let ((v (vec (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs)
+                    (nth 6 xs) (nth 7 xs) (nth 8 xs) (nth 9 xs) (nth 10 xs) (nth 11 xs)
+                    (nth 12 xs) (nth 13 xs) (nth 14 xs) (nth 15 xs) (nth 16 xs))))
+        ;; Instruction 9 binds the bound local, so the upper clamp stays inside its match.
+        (and (match (at v 0) ((wd/WiI32Const _ u) (fx= u 1)) (_ nil))
+             (lget-p (at v 1) l-usz) (lget-p (at v 2) l-usz) (op-p (at v 3) (we/OP-I32-EQZ))
+             (select-p (at v 4)) (lset-p (at v 5) l-usz)
+             (match (at v 6) ((wd/WiLocalGet _) t) (_ nil)) (match (at v 7) ((wd/WiLocalGet _) t) (_ nil))
+             (op-p (at v 8) (we/OP-I32-SUB))
+             (match (at v 9)
+               ((wd/WiLocalSet l-j)
+                (and (lget-p (at v 10) l-j) (lget-p (at v 11) l-usz) (lget-p (at v 12) l-usz)
+                     (lget-p (at v 13) l-j) (op-p (at v 14) (we/OP-I32-GT-U))
+                     (select-p (at v 15)) (lset-p (at v 16) l-usz)))
+               (_ nil))))))
+
+  ;; Scan instruction list `xs` for the `usz` load at offset 28 followed by both lower (==0) and upper (staged-ev_idx) clamps.
+  (def- has-usz-clamp-p ((xs (list wd/WInsn))) -> bool
+    (if (or (null xs) (null (cdr xs)))
+      nil
+      (let ((ok (match (car xs)
+                  ((wd/WiMemLoad _ al off _)
+                   (if (and (fx= al 2) (fx= off 28))
+                     (match (car (cdr xs))
+                       ((wd/WiLocalSet l-usz) (usz-clamp-seq-p (cdr (cdr xs)) l-usz))
+                       (_ nil))
+                     nil))
+                  (_ nil))))
+        (if ok t (has-usz-clamp-p (cdr xs))))))
+
+  ;; Decode emitted wasm32 binary for `p` and verify exported `process` clamps `usz` to [1, staged - ev_idx].
+  (def usz-clamp-ok ((p sc/Program) (shared bool)) -> bool
+    (must-ok (ew/emit-wasm p shared)
+      (lambda ((bs str)) -> bool
+        (must-ok (wd/decode-module bs)
+          (lambda ((dm wd/DecMod)) -> bool
+            (let ((fn (nth-func (wd/decmod-funcs dm) (find-export-fn (wd/decmod-exports dm) "process"))))
+              (if (null fn) nil (has-usz-clamp-p (wd/decfunc-insns fn)))))))))
+
+  ;; True when `xs` holds a `WiOp` with core opcode `want`.
+  (def- has-op-in ((xs (list wd/WInsn)) (want i64)) -> bool
+    (cond ((null xs) nil) ((op-p (car xs) want) t) (t (has-op-in (cdr xs) want))))
+
+  ;; True when emitted `process` for fixture with expression `e` holds opcode `want` and never `ban`.
+  (def- opcheck ((e ir/Expr) (want i64) (ban i64)) -> bool
+    (must-ok (ew/emit-wasm (fixture-prog "adsp_opcheck" nil e nil nil) nil)
+      (lambda ((bs str)) -> bool
+        (must-ok (wd/decode-module bs)
+          (lambda ((dm wd/DecMod)) -> bool
+            (let ((fn (nth-func (wd/decmod-funcs dm) (find-export-fn (wd/decmod-exports dm) "process"))))
+              (if (null fn) nil (let ((ins (wd/decfunc-insns fn)))
+                                   (and (has-op-in ins want) (not (has-op-in ins ban)))))))))))
+
+  ;; Operator emission: scalar `FAdd`/`FSub`/`FMul`/`FDiv` must land on distinct core opcodes.
+  (def t-wasm-op-emission () -> bool
+    (and (opcheck (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-ADD) (we/OP-F32-SUB))
+         (opcheck (ir/XFBin (ir/FSub) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-SUB) (we/OP-F32-ADD))
+         (opcheck (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-MUL) (we/OP-F32-DIV))
+         (opcheck (ir/XFBin (ir/FDiv) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-DIV) (we/OP-F32-MUL))))
+)

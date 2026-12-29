@@ -1,0 +1,92 @@
+;;; tests/audio_rt/wasm_test_mods/wt_dec_forms.aln -- instruction, core form, and prefixed form decoder checks for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_dec_forms
+  (export insn-edges-ok t-wasm-dec-edges-extra core-forms-ok prefixed-forms-ok)
+  (import result :as res)
+  (import audio_rt.wasm_dec :as wd)
+  (import compiler.check_helpers :only (bool-cases must-ok bytes-of))
+  (import wasm_test_mods.wt_dec_sections :only (one-func sec secs-say))
+
+  ;; True when a one-function module holding exactly `body` decodes to `want` and its trailing end.
+  (def- decodes-to ((body (list i64)) (want (list wd/WInsn))) -> bool
+    (must-ok (wd/decode-module (one-func nil (bytes-of body)))
+      (lambda ((m wd/DecMod)) -> bool
+        (equal (wd/decfunc-insns (car (wd/decmod-funcs m))) (append want (list (wd/WiEnd)))))))
+
+  ;; True when the decoder refuses a function holding `body`.
+  (def- body-refused ((body (list i64))) -> bool (res/err-p (wd/decode-module (one-func nil (bytes-of body)))))
+
+  ;; Instruction decoding at its edges: access widths, 32-bit and 64-bit constant limits, and memory operands that
+  ;; name a second memory, which engines read differently, or run past the body.
+  (def insn-edges-ok () -> bool
+    (and
+      (bool-cases decodes-to
+        ((list 65 128 128 128 128 120) (list (wd/WiI32Const -2147483648 2147483648)))
+        ((list 65 255 255 255 255 7) (list (wd/WiI32Const 2147483647 2147483647)))
+        ((list 65 127) (list (wd/WiI32Const -1 4294967295)))
+        ((list 66 128 128 128 128 120) (list (wd/WiI64Const -2147483648)))
+        ((list 66 128 128 128 128 8) (list (wd/WiI64Const 2147483648)))
+        ((list 67 0 0 192 127) (list (wd/WiF32Const 2143289344)))
+        ((list 68 1 0 0 0 0 0 240 63) (list (wd/WiF64Const 4607182418800017409)))
+        ((list 40 2 4 41 3 8 45 0 1 46 1 2) (list (wd/WiMemLoad 40 2 4 4) (wd/WiMemLoad 41 3 8 8) (wd/WiMemLoad 45 0 1 1) (wd/WiMemLoad 46 1 2 2)))
+        ((list 42 2 0 43 3 0 47 1 0) (list (wd/WiMemLoad 42 2 0 4) (wd/WiMemLoad 43 3 0 8) (wd/WiMemLoad 47 1 0 2)))
+        ((list 54 2 4 55 3 8 58 0 1 59 1 2) (list (wd/WiMemStore 54 2 4 4) (wd/WiMemStore 55 3 8 8) (wd/WiMemStore 58 0 1 1) (wd/WiMemStore 59 1 2 2)))
+        ((list 56 2 0 57 3 0) (list (wd/WiMemStore 56 2 0 4) (wd/WiMemStore 57 3 0 8)))
+        ((list 40 63 0) (list (wd/WiMemLoad 40 63 0 4)))
+        ((list 253 0 4 16 253 11 4 32) (list (wd/WiSimdLoad 4 16) (wd/WiSimdStore 4 32)))
+        ((list 253 21 0 253 34 1 253 35) (list (wd/WiSimdLane 21 0) (wd/WiSimdLane 34 1) (wd/WiSimdOp 35)))
+        ((list 253 255 1 253 128 2) (list (wd/WiSimdOp 255) (wd/WiUnknown 253)))
+        ((list 254 16 2 4 254 23 2 8) (list (wd/WiAtomicLoad 2 4) (wd/WiAtomicStore 2 8)))
+        ((list 252 7 252 8) (list (wd/WiTruncSat 7) (wd/WiUnknown 252))))
+      (bool-cases body-refused
+        ((list 40 64 0)) ((list 54 64 0)) ((list 253 0 64 0)) ((list 254 16 64 0)) ;; bit 6 selects a memory index
+        ((list 65 128 128 128 128 8)) ((list 40)) ((list 253 12 0 0)) ((list 4 112)))))
+
+  ;; Omitted SIMD decoder lanes: load/store-lane and splat-zero loads decode as unknown, 256 stays unknown.
+  (def t-wasm-dec-edges-extra () -> bool
+    (and (bool-cases decodes-to
+           ((list 253 84 0 0 99) (list (wd/WiUnknown 253)))
+           ((list 253 91 0 0 99) (list (wd/WiUnknown 253)))
+           ((list 253 92 0 0) (list (wd/WiUnknown 253)))
+           ((list 253 93 0 0) (list (wd/WiUnknown 253))))
+         (body-refused (list 253 84 64 0 99))))
+
+  ;; Core control, call, variable, and memory instructions keep their immediates, and each following byte is decoded as
+  ;; the next instruction, so a reader that takes too few or too many immediate bytes changes the row.
+  (def core-forms-ok () -> bool
+    (and
+      (bool-cases decodes-to
+        ((list 0 1) (list (wd/WiUnreachable) (wd/WiNop)))
+        ((list 2 127 3 126 4 125 2 124 3 123 4 64)
+         (list (wd/WiBlock 127) (wd/WiLoop 126) (wd/WiIf 125) (wd/WiBlock 124) (wd/WiLoop 123) (wd/WiIf 64)))
+        ((list 14 0 1 1) (list (wd/WiBrTable) (wd/WiNop)))                    ;; no labels, then the default
+        ((list 14 2 5 130 1 4 1) (list (wd/WiBrTable) (wd/WiNop)))            ;; labels 5 and 130, then default 4
+        ((list 16 130 1 17 3 0 1) (list (wd/WiCall 130) (wd/WiCallIndirect) (wd/WiNop)))
+        ((list 28 1 123 27) (list (wd/WiSelect) (wd/WiSelect)))
+        ((list 35 0 36 130 1 1) (list (wd/WiGlobalOp 35) (wd/WiGlobalOp 36) (wd/WiNop)))
+        ((list 63 0 64 0 1) (list (wd/WiMemSize) (wd/WiMemGrow) (wd/WiNop)))
+        ((list 196) (list (wd/WiOp 196))) ((list 197) (list (wd/WiUnknown 197))) ;; i64.extend32_s is the last one
+        ;; Packed accesses touch 1, 2, or 4 bytes: i32.load8_s, i64.load8, load16, load32, and the i64 packed stores.
+        ((list 44 0 1 48 0 1 49 0 1) (list (wd/WiMemLoad 44 0 1 1) (wd/WiMemLoad 48 0 1 1) (wd/WiMemLoad 49 0 1 1)))
+        ((list 50 1 2 51 1 2 52 2 4 53 2 4)
+         (list (wd/WiMemLoad 50 1 2 2) (wd/WiMemLoad 51 1 2 2) (wd/WiMemLoad 52 2 4 4) (wd/WiMemLoad 53 2 4 4)))
+        ((list 60 0 1 61 1 2 62 2 4) (list (wd/WiMemStore 60 0 1 1) (wd/WiMemStore 61 1 2 2) (wd/WiMemStore 62 2 4 4))))
+      ;; Block types next to the value types, and a memory index other than 0.
+      (bool-cases body-refused ((list 2 63)) ((list 2 65)) ((list 2 122)) ((list 2 128)) ((list 63 1)) ((list 64 1)))))
+
+  ;; Prefixed instructions: saturating truncations 0 and 2; the SIMD loads 1 and 10 and the 16-byte shuffle 13, which are
+  ;; unknown but consume their immediates; the forms 83 and 94 without immediates; and atomics other than the i32 load and
+  ;; store: the fence 3 and the i64 load 17 and store 24.
+  (def prefixed-forms-ok () -> bool
+    (and
+      (bool-cases decodes-to
+        ((list 252 0 252 2) (list (wd/WiTruncSat 0) (wd/WiTruncSat 2)))
+        ((list 253 1 3 0 1) (list (wd/WiUnknown 253) (wd/WiNop)))
+        ((list 253 10 3 130 1 1) (list (wd/WiUnknown 253) (wd/WiNop)))
+        ((list 253 13 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 1) (list (wd/WiUnknown 253) (wd/WiNop)))
+        ((list 253 83 253 94) (list (wd/WiSimdOp 83) (wd/WiSimdOp 94)))
+        ((list 254 3 0 1) (list (wd/WiAtomicOther 3) (wd/WiNop)))
+        ((list 254 17 3 8 254 24 3 130 1 1) (list (wd/WiAtomicOther 17) (wd/WiAtomicOther 24) (wd/WiNop))))
+      ;; A lane access whose lane byte is missing runs past the body.
+      (secs-say (sec 10 (list 1 5 0 253 84 0 0)) "wasm: malformed: unexpected end (instruction at offset 13)")))
+)

@@ -1,0 +1,136 @@
+;;; tests/audio_rt/wasm_test_mods/wt_enc_pins.aln -- opcode, emitter, template, LEB128, and encoding golden checks for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_enc_pins
+  (export opcodes-ok emitters-ok template-edges-ok t-wasm-const-pins t-wasm-encoding-pins local-index-ok leb-and-le-ok)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.emit_wasm_expr :as ex)
+  (import audio_rt.emit_wasm_rt :as wrt)
+  (import compiler.check_helpers :only (bool-cases fields=))
+  (import compiler.fixture_bytes :only (push-repeat-byte!))
+  (import wasm_test_mods.wt_kit :only (bytes-are code-str))
+
+  ;; Golden table verifying core and SIMD128 opcode constants against the WebAssembly 2.0 + SIMD128 spec.
+  (def opcodes-ok () -> bool
+    (fields= ((we/OP-I32-EQZ) 69) ((we/OP-I32-EQ) 70) ((we/OP-I32-NE) 71) ((we/OP-I32-LT-S) 72) ((we/OP-I32-LT-U) 73)
+             ((we/OP-I32-GT-S) 74) ((we/OP-I32-GT-U) 75) ((we/OP-I32-LE-S) 76) ((we/OP-I32-LE-U) 77)
+             ((we/OP-I32-GE-S) 78) ((we/OP-I32-GE-U) 79) ((we/OP-I64-EQZ) 80) ((we/OP-I64-EQ) 81) ((we/OP-I64-NE) 82)
+             ((we/OP-I64-LT-S) 83) ((we/OP-I64-LT-U) 84) ((we/OP-I64-GT-S) 85) ((we/OP-I64-GT-U) 86)
+             ((we/OP-I64-LE-S) 87) ((we/OP-I64-LE-U) 88) ((we/OP-I64-GE-S) 89) ((we/OP-I64-GE-U) 90)
+             ((we/OP-F32-EQ) 91) ((we/OP-F32-NE) 92) ((we/OP-F32-LT) 93) ((we/OP-F32-GT) 94) ((we/OP-F32-LE) 95)
+             ((we/OP-F32-GE) 96) ((we/OP-F64-EQ) 97) ((we/OP-F64-NE) 98) ((we/OP-F64-LT) 99) ((we/OP-F64-GT) 100)
+             ((we/OP-F64-LE) 101) ((we/OP-F64-GE) 102) ((we/OP-I32-CLZ) 103) ((we/OP-I32-ADD) 106)
+             ((we/OP-I32-SUB) 107) ((we/OP-I32-MUL) 108) ((we/OP-I32-DIV-S) 109) ((we/OP-I32-DIV-U) 110)
+             ((we/OP-I32-REM-S) 111) ((we/OP-I32-REM-U) 112) ((we/OP-I32-AND) 113) ((we/OP-I32-OR) 114)
+             ((we/OP-I32-XOR) 115) ((we/OP-I32-SHL) 116) ((we/OP-I32-SHR-S) 117) ((we/OP-I32-SHR-U) 118)
+             ((we/OP-I64-CLZ) 121) ((we/OP-I64-ADD) 124) ((we/OP-I64-SUB) 125) ((we/OP-I64-MUL) 126)
+             ((we/OP-I64-AND) 131) ((we/OP-I64-OR) 132) ((we/OP-I64-XOR) 133) ((we/OP-I64-SHL) 134)
+             ((we/OP-I64-SHR-S) 135) ((we/OP-I64-SHR-U) 136) ((we/OP-F32-ABS) 139) ((we/OP-F32-NEG) 140)
+             ((we/OP-F32-SQRT) 145) ((we/OP-F32-ADD) 146) ((we/OP-F32-SUB) 147) ((we/OP-F32-MUL) 148)
+             ((we/OP-F32-DIV) 149) ((we/OP-F64-ABS) 153) ((we/OP-F64-NEG) 154) ((we/OP-F64-SQRT) 159)
+             ((we/OP-F64-ADD) 160) ((we/OP-F64-SUB) 161) ((we/OP-F64-MUL) 162) ((we/OP-F64-DIV) 163)
+             ((we/OP-I32-WRAP-I64) 167) ((we/OP-I64-EXTEND-I32-S) 172) ((we/OP-I64-EXTEND-I32-U) 173)
+             ((we/OP-F32-CVT-I32-S) 178) ((we/OP-F32-CVT-I32-U) 179) ((we/OP-F32-CVT-I64-S) 180)
+             ((we/OP-F32-CVT-I64-U) 181) ((we/OP-F32-DEMOTE-F64) 182) ((we/OP-F64-CVT-I32-S) 183)
+             ((we/OP-F64-CVT-I32-U) 184) ((we/OP-F64-CVT-I64-S) 185) ((we/OP-F64-CVT-I64-U) 186)
+             ((we/OP-F64-PROMOTE-F32) 187) ((we/OP-I32-REINT-F32) 188) ((we/OP-I64-REINT-F64) 189)
+             ((we/OP-F32-REINT-I32) 190) ((we/OP-F64-REINT-I64) 191) ((we/OP-I32-EXTEND16-S) 193)
+             ((we/SIMD-I16X8-SPLAT) 16) ((we/SIMD-I32X4-SPLAT) 17) ((we/SIMD-I64X2-SPLAT) 18)
+             ((we/SIMD-F32X4-SPLAT) 19) ((we/SIMD-F64X2-SPLAT) 20) ((we/SIMD-I16X8-EXT-S) 24) ((we/SIMD-I16X8-REP) 26)
+             ((we/SIMD-I32X4-EXT) 27) ((we/SIMD-I32X4-REP) 28) ((we/SIMD-I64X2-EXT) 29) ((we/SIMD-I64X2-REP) 30)
+             ((we/SIMD-F32X4-EXT) 31) ((we/SIMD-F32X4-REP) 32) ((we/SIMD-F64X2-EXT) 33) ((we/SIMD-F64X2-REP) 34)
+             ((we/SIMD-I16X8-EQ) 45) ((we/SIMD-I16X8-LT-S) 47) ((we/SIMD-I16X8-LT-U) 48) ((we/SIMD-I16X8-LE-S) 51)
+             ((we/SIMD-I16X8-LE-U) 52) ((we/SIMD-I32X4-EQ) 55) ((we/SIMD-I32X4-LT-S) 57) ((we/SIMD-I32X4-LT-U) 58)
+             ((we/SIMD-I32X4-LE-S) 61) ((we/SIMD-I32X4-LE-U) 62) ((we/SIMD-F32X4-EQ) 65) ((we/SIMD-F32X4-NE) 66)
+             ((we/SIMD-F32X4-LT) 67) ((we/SIMD-F32X4-GT) 68) ((we/SIMD-F32X4-LE) 69) ((we/SIMD-F32X4-GE) 70)
+             ((we/SIMD-F64X2-EQ) 71) ((we/SIMD-F64X2-NE) 72) ((we/SIMD-F64X2-LT) 73) ((we/SIMD-F64X2-GT) 74)
+             ((we/SIMD-F64X2-LE) 75) ((we/SIMD-F64X2-GE) 76) ((we/SIMD-V128-NOT) 77) ((we/SIMD-V128-AND) 78)
+             ((we/SIMD-V128-OR) 80) ((we/SIMD-V128-XOR) 81) ((we/SIMD-V128-BITSELECT) 82) ((we/SIMD-I16X8-ADD) 142)
+             ((we/SIMD-I16X8-ADD-SAT-S) 143) ((we/SIMD-I16X8-SUB) 145) ((we/SIMD-I16X8-SUB-SAT-S) 146)
+             ((we/SIMD-I16X8-MUL) 149) ((we/SIMD-I32X4-ADD) 174) ((we/SIMD-I32X4-SUB) 177) ((we/SIMD-I32X4-MUL) 181)
+             ((we/SIMD-F32X4-ABS) 224) ((we/SIMD-F32X4-NEG) 225) ((we/SIMD-F32X4-SQRT) 227) ((we/SIMD-F32X4-ADD) 228)
+             ((we/SIMD-F32X4-SUB) 229) ((we/SIMD-F32X4-MUL) 230) ((we/SIMD-F32X4-DIV) 231) ((we/SIMD-F32X4-PMIN) 234)
+             ((we/SIMD-F32X4-PMAX) 235) ((we/SIMD-F64X2-ABS) 236) ((we/SIMD-F64X2-NEG) 237) ((we/SIMD-F64X2-SQRT) 239)
+             ((we/SIMD-F64X2-ADD) 240) ((we/SIMD-F64X2-SUB) 241) ((we/SIMD-F64X2-MUL) 242) ((we/SIMD-F64X2-DIV) 243)
+             ((we/SIMD-F64X2-PMIN) 246) ((we/SIMD-F64X2-PMAX) 247)))
+
+  ;; Golden bytes of every load and store emitter, each with its own alignment and offset, in the unshared,
+  ;; atomic, and SIMD forms, then the block, branch, select, and truncation forms.
+  (def emitters-ok () -> bool
+    (and
+      (bytes-are (code-str (we/sb-i32-ld16u! (we/sb-i32-ld16s! (we/sb-i32-ld8u! (we/sb-f64-ld! (we/sb-f32-ld! (we/sb-i64-ld!
+                   (we/sb-i32-ld! (strbuf-new 64) 2 4) 3 8) 2 12) 3 16) 0 1) 1 2) 1 128))
+                 (list 40 2 4 41 3 8 42 2 12 43 3 16 45 0 1 46 1 2 47 1 128 1))
+      (bytes-are (code-str (we/sb-i32-st16! (we/sb-i32-st8! (we/sb-f64-st! (we/sb-f32-st! (we/sb-i64-st!
+                   (we/sb-i32-st! (strbuf-new 64) 2 127) 3 8) 2 12) 3 16) 0 1) 1 2))
+                 (list 54 2 127 55 3 8 56 2 12 57 3 16 58 0 1 59 1 2))
+      (bytes-are (code-str (we/sb-v128-st! (we/sb-v128-ld! (we/sb-i32-at-st! (we/sb-i32-at-ld! (strbuf-new 64) 4) 200) 4 0) 4 16))
+                 (list 254 16 2 4 254 23 2 200 1 253 0 4 0 253 11 4 16))
+      (bytes-are (code-str (we/sb-trunc-sat-f64-s! (we/sb-trunc-sat-f32-s! (we/sb-select-t! (we/sb-select! (we/sb-br-if! (we/sb-br!
+                   (we/sb-if! (we/sb-loop! (we/sb-block! (strbuf-new 64) 64) 127) 123) 1) 128)) 123))))
+                 (list 2 64 3 127 4 123 12 1 13 128 1 27 28 1 123 252 0 252 2))
+      (bytes-are (code-str (we/sb-ltee! (we/sb-lset! (we/sb-lget! (we/sb-simd-lane! (we/sb-simd! (strbuf-new 64) 228) 31 3) 127) 128) 5))
+                 (list 253 228 1 253 31 3 32 127 33 128 1 34 5))))
+
+  ;; Direct template goldens pin signed clamp comparisons and byte-wise zero tails that layout audits do not specify.
+  (def template-edges-ok () -> bool
+    (and (bytes-are (code-str (ex/emit-clamp-i32! (strbuf-new 64) 2 -7 9))
+                    (list 34 2 65 121 32 2 65 121 78 27 34 2 65 9 32 2 65 9 76 27))
+         (bytes-are (code-str (ex/emit-clamp-i32! (strbuf-new 64) 0 -2147483648 2147483647))
+                    (list 34 0 65 128 128 128 128 120 32 0 65 128 128 128 128 120 78 27
+                          34 0 65 255 255 255 255 7 32 0 65 255 255 255 255 7 76 27))
+         (bytes-are (code-str (wrt/emit-zero-range! (strbuf-new 32) 17 0 0)) nil)
+         (bytes-are (code-str (wrt/emit-zero-range! (strbuf-new 32) 17 2 0))
+                    (list 65 0 65 0 58 0 17 65 0 65 0 58 0 18))))
+
+  ;; Golden pins for type, section, export, layout, and the `ANDNOT` SIMD opcode the base table omitted.
+  (def t-wasm-const-pins () -> bool
+    (and (fields= ((we/WT-VOID) 64) ((we/WT-I32) 127) ((we/WT-I64) 126) ((we/WT-F32) 125)
+                 ((we/WT-F64) 124) ((we/WT-V128) 123)
+                 ((we/SEC-TYPE) 1) ((we/SEC-FUNC) 3) ((we/SEC-MEM) 5)
+                 ((we/SEC-EXPORT) 7) ((we/SEC-CODE) 10) ((we/SEC-DATA) 11)
+                 ((we/EXP-FUNC) 0) ((we/EXP-MEM) 2)
+                 ((we/SIMD-V128-ANDNOT) 79))
+         (fields= ((wl/WASM-PAGE-BYTES) 65536) ((wl/WASM-GUARD-BYTES) 16)
+                  ((wl/WASM-MAX-ADDR) 134217728) ((wl/WASM-MAX-PAGES) 2048) ((wl/WASM-MAX-ALIGN) 4096))))
+
+  ;; Extra emitter bytes and long-name LEB length the base suite never pinned.
+  (def t-wasm-encoding-pins () -> bool
+    (and (bytes-are (code-str (we/sb-i32-c! (strbuf-new 8) 0)) (list 65 0))
+         (bytes-are (code-str (we/sb-i32-c! (strbuf-new 8) -1)) (list 65 127))
+         (bytes-are (code-str (we/sb-i64-c! (strbuf-new 8) 0)) (list 66 0))
+         (bytes-are (code-str (we/sb-f32-c! (strbuf-new 8) 0)) (list 67 0 0 0 0))
+         (bytes-are (code-str (we/sb-f64-c! (strbuf-new 8) 0)) (list 68 0 0 0 0 0 0 0 0))
+         (bytes-are (code-str (we/sb-nop! (strbuf-new 8))) (list 1))
+         (bytes-are (code-str (we/sb-else! (strbuf-new 8))) (list 5))
+         (bytes-are (code-str (we/sb-end! (strbuf-new 8))) (list 11))
+         (bytes-are (code-str (we/sb-ret! (strbuf-new 8))) (list 15))
+         (bytes-are (code-str (we/sb-drop! (strbuf-new 8))) (list 26))
+         (bytes-are (code-str (we/sb-v128-c-u32x4! (strbuf-new 32) 1 2 3 4))
+                    (list 253 12 1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0))
+         ;; A 200-byte name prefixes as LEB128 200 == [200, 1], not one byte.
+         (bytes-are (sub (we/wasm-name (strbuf-to-str (push-repeat-byte! (strbuf-new 256) 97 200))) 0 2) (list 200 1))))
+
+  ;; Local indexes use the shortest unsigned LEB128: 7 bits a byte, low bits first.
+  (def local-index-ok () -> bool
+    (bool-cases (lambda ((k i64) (bs (list i64))) -> bool (bytes-are (code-str (we/sb-lget! (strbuf-new 8) k)) (cons 32 bs)))
+      (127 (list 127)) (128 (list 128 1)) (129 (list 129 1)) (16383 (list 255 127)) (16384 (list 128 128 1))
+      (4294967295 (list 255 255 255 255 15))))
+
+  ;; Canonical LEB128 checks, including UINT32_MAX and the -1 guard.
+  (def leb-and-le-ok () -> bool
+    (and
+      (bool-cases (lambda ((v i64) (bs (list i64))) -> bool (bytes-are (we/u32-leb v) bs))
+        (0 (list 0)) (127 (list 127)) (128 (list 128 1)) (624485 (list 229 142 38))
+        (4294967295 (list 255 255 255 255 15)) (-1 (list 255 255 255 255 15)))
+      (bool-cases (lambda ((v i64) (bs (list i64))) -> bool (bytes-are (we/s32-leb v) bs))
+        (0 (list 0)) (-1 (list 127)) (-64 (list 64)) (-65 (list 191 127))
+        (63 (list 63)) (64 (list 192 0)) (-2147483648 (list 128 128 128 128 120))
+        (2147483647 (list 255 255 255 255 7)))
+      ;; The i64 minimum stays a direct call because a lambda parameter check rejects that literal.
+      (bytes-are (we/s64-leb -1) (list 127))
+      (bytes-are (we/s64-leb -9223372036854775808) (list 128 128 128 128 128 128 128 128 128 127))
+      (bytes-are (we/s64-leb 9223372036854775807) (list 255 255 255 255 255 255 255 255 255 0))
+      (bytes-are (we/u32-le-bytes 305419896) (list 120 86 52 18))
+      (bytes-are (we/u64-le-bytes 81985529216486895) (list 239 205 171 137 103 69 35 1))))
+)

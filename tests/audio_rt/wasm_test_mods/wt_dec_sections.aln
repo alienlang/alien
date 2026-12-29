@@ -1,0 +1,137 @@
+;;; tests/audio_rt/wasm_test_mods/wt_dec_sections.aln -- header, section ordering, and decoder ceiling checks for tests/audio_rt/compiler/wasm_test.aln.
+
+(module wasm_test_mods.wt_dec_sections
+  (export one-func sec secs-say sections-ok header-bytes-ok section-rules-ok decoder-ceilings-ok)
+  (import result :as res)
+  (import audio_rt.wasm_enc :as we)
+  (import audio_rt.wasm_dec :as wd)
+  (import audio_rt_test_helpers :only (has))
+  (import compiler.check_helpers :only (bool-cases fields= must-ok bytes-of))
+  (import wasm_test_mods.wt_kit :only (bytes-are req err-of push-copies!))
+
+  ;; A module with one function of type `[] -> []` holding `locals` and `body`, and no other content.
+  (def one-func ((locals (list i64)) (body str)) -> str
+    (we/encode-module (list (we/make-wasmtype nil nil)) (list (we/make-wasmfunc 0 locals body)) 1 nil nil nil))
+
+  ;; The module header.
+  (def- wasm-hdr () -> str (bytes-of (list 0 97 115 109 1 0 0 0)))
+
+  ;; Decode the header followed by `secs`.
+  (def- secs-of ((secs str)) -> (res/Result wd/DecMod str) (wd/decode-module (cat (wasm-hdr) secs)))
+
+  ;; A section holding exactly these payload bytes.
+  (def sec ((id i64) (xs (list i64))) -> str (we/wasm-sec id (bytes-of xs)))
+
+  ;; Module structure: runs of locals, exports, and data come back unchanged, while repeated or reordered sections,
+  ;; bytes after the last entry, and unsupported memory flags are refused.
+  (def sections-ok () -> bool
+    (let ((lcs (list 127 127 125 123 123 123 127 124)) (ty (sec 1 (list 1 96 0 0))) (mem (sec 5 (list 1 1 2 2))))
+      (and
+        (bytes-are (one-func (list 127 127 125) "")
+                   (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 3 2 1 0 5 4 1 1 1 1 7 1 0 10 8 1 6 2 2 127 1 125 11))
+        (must-ok (wd/decode-module
+                   (we/encode-module (list (we/make-wasmtype (list 127 124) (list 125))) (list (we/make-wasmfunc 0 lcs "")) 200 t
+                                     (list (we/make-wasmexport "mem" 2 0) (we/make-wasmexport "f" 0 0))
+                                     (list (we/make-wasmdata 16 "ab") (we/make-wasmdata 2147483648 "c"))))
+          (lambda ((m wd/DecMod)) -> bool
+            (let ((mm (car (wd/decmod-mems m))) (d1 (nth 1 (wd/decmod-datas m))))
+              (and (equal (wd/decfunc-locals (car (wd/decmod-funcs m))) lcs)
+                   (equal (wd/decmod-types m) (list (we/make-wasmtype (list 127 124) (list 125))))
+                   (equal (wd/decmod-exports m) (list (we/make-wasmexport "mem" 2 0) (we/make-wasmexport "f" 0 0)))
+                   (fields= ((wd/decmem-flags mm) 3) ((wd/decmem-min mm) 200) ((wd/decmem-max mm) 200)
+                            ((we/wasmdata-offset d1) 2147483648))
+                   (equal (we/wasmdata-bytes d1) "c")))))
+        (bool-cases (lambda ((secs str)) -> bool (res/ok-p (secs-of secs)))
+          ("") ((cat ty mem)) ((sec 5 (list 1 0 1))) ((sec 5 (list 1 3 1 2))) ((cat (sec 0 (list 1 120)) (sec 0 (list 1 120)))))
+        (bool-cases (lambda ((secs str)) -> bool (res/err-p (secs-of secs)))
+          ((cat ty ty)) ((cat mem mem)) ((cat mem ty))                    ;; repeated, then out of order
+          ((sec 1 (list 1 96 0 0 0))) ((sec 5 (list 1 1 2 2 0))) ((sec 7 (list 0 0))) ((sec 11 (list 0 0)))
+          ((sec 5 (list 1 2 1 1))) ((sec 5 (list 1 4 1))) ((sec 14 nil)) ((sub ty 0 5))
+          ((sec 11 (list 1 1 65 0 11 0))) ((sec 11 (list 1 0 65 0 11 1)))))))
+
+  ;; A section payload: the count bytes, then n copies of one entry.
+  (def- entries ((id i64) (count (list i64)) (n i64) (entry (list i64))) -> str
+    (we/wasm-sec id (strbuf-to-str (push-copies! (strbuf-push-str! (strbuf-new 4096) (bytes-of count)) (bytes-of entry) n))))
+
+  ;; True when decoding the module header followed by secs fails with exactly the message msg.
+  (def secs-say ((secs str) (msg str)) -> bool (equal (err-of (secs-of secs)) msg))
+
+  ;; True when decoding the module header followed by secs succeeds.
+  (def- secs-ok ((secs str)) -> bool (res/ok-p (secs-of secs)))
+
+  ;; The header bytes with byte i replaced by v.
+  (def- hdr-with ((i i64) (v i64)) -> str (cat (sub (wasm-hdr) 0 i) (bytes-of (list v)) (sub (wasm-hdr) (fx+ i 1) 8)))
+
+  ;; Every byte of the magic "\0asm" and of version 1 is required, and so is the full header.
+  (def header-bytes-ok () -> bool
+    (let ((bad "wasm_dec: invalid WebAssembly magic or version header"))
+      (and (res/ok-p (wd/decode-module (wasm-hdr)))
+           (equal (err-of (wd/decode-module (sub (wasm-hdr) 0 7))) "wasm_dec: module shorter than 8-byte header")
+           (bool-cases (lambda ((i i64) (v i64)) -> bool (equal (err-of (wd/decode-module (hdr-with i v))) bad))
+             (0 1) (1 65) (2 83) (3 77) (4 2) (5 1) (6 1) (7 1)))))
+
+  ;; Sections keep their order across a custom section, unsupported sections may not repeat either, and each entry has
+  ;; its required tag, terminator, and length.
+  (def section-rules-ok () -> bool
+    (let ((ty (sec 1 (list 1 96 0 0))) (custom (sec 0 (list 1 120))) (imports (sec 2 (list 0))) (mem (sec 5 (list 1 1 2 2))))
+      (bool-cases req
+        ((secs-ok (cat ty custom mem)) "a custom section between ordered sections")
+        ((secs-say (cat ty custom ty) "wasm_dec: out-of-order or duplicate section id 1") "a repeated section after a custom one")
+        ((secs-say (cat imports imports) "wasm_dec: out-of-order or duplicate section id 2") "a repeated import section")
+        ((secs-say (sec 1 (list 1 95 0 0)) "wasm_dec: expected 0x60 functype tag") "a function type without its tag")
+        ((secs-ok (sec 11 (list 1 0 65 0 11 0))) "an empty data segment")
+        ((secs-say (sec 11 (list 1 0 66 0 11 0)) "wasm_dec: data offset must start with i32.const") "an i64.const data offset")
+        ((secs-say (sec 11 (list 1 0 65 0 1 0)) "wasm_dec: data offset must end with 0x0B") "a data offset without its end")
+        ((secs-ok (sec 11 (list 1 0 65 0 11 2 97 98))) "a data segment that fills its section")
+        ((secs-say (sec 11 (list 1 0 65 0 11 3 97 98)) "wasm_dec: data segment exceeds section bounds") "a data segment one byte short")
+        ((secs-ok (sec 10 (list 1 2 0 11))) "a code body that fills its section")
+        ((secs-say (sec 10 (list 1 3 0 11)) "wasm_dec: code body exceeds section size") "a code body one byte short")
+        ((must-ok (secs-of (sec 5 (list 1 0 7)))
+           (lambda ((m wd/DecMod)) -> bool
+             (let ((mm (car (wd/decmod-mems m)))) (fields= ((wd/decmem-flags mm) 0) ((wd/decmem-min mm) 7) ((wd/decmem-max mm) -1)))))
+         "a memory without a maximum"))))
+
+  ;; One function body of n instructions (n - 1 nops and the end), framed as a Code section.
+  (def- nop-code ((n i64)) -> str
+    (let ((body (strbuf-to-str (push-copies! (strbuf-push-byte! (strbuf-new 65536) 0) (bytes-of (list 1)) (fx- n 1)))))
+      (we/wasm-sec 10 (cat (bytes-of (list 1)) (we/u32-leb (fx+ n 1)) body (bytes-of (list 11))))))
+
+  ;; The decoder ceilings on entries, locals, body bytes, and instructions accept their last value and refuse the next.
+  ;; In LEB128, 4096 is 0x80 0x20, 4097 is 0x81 0x20, 50000 is 0xD0 0x86 0x03, and 50001 is 0xD1 0x86 0x03. The two-body
+  ;; rows hold 30000 (0xB0 0xEA 0x01) locals and then 20000 (0xA0 0x9C 0x01) or 20001 (0xA1 0x9C 0x01). The size of a
+  ;; body is checked against its ceiling before its bytes are looked for, so 7000000 (0xC0 0x9F 0xAB 0x03) reports the
+  ;; missing bytes and 7000001 the ceiling.
+  (def decoder-ceilings-ok () -> bool
+    (let* ((over-cap (lambda ((secs str) (what str)) -> bool
+                       (has (err-of (secs-of secs)) (cat "wasm: malformed: too many entries (" what " at offset "))))
+           (i32s (lambda ((n i64)) -> str (we/wasm-sec 1 (cat (bytes-of (list 1 96 n)) (strbuf-to-str (push-copies! (strbuf-new 65) (bytes-of (list 127)) n)) (bytes-of (list 0))))))
+           (results (lambda ((n i64)) -> str (we/wasm-sec 1 (cat (bytes-of (list 1 96 0 n)) (strbuf-to-str (push-copies! (strbuf-new 65) (bytes-of (list 127)) n))))))
+           (locals (lambda ((leb (list i64))) -> str (sec 10 (append (list 1 6 1) (append leb (list 127 11))))))
+           (pair-of (lambda ((lo i64)) -> str (sec 10 (list 2 6 1 176 234 1 127 11 6 1 lo 156 1 127 11))))
+           (locals-msg "wasm_dec: local count exceeds 50000 engine ceiling"))
+      (bool-cases req
+        ((secs-ok (entries 1 (list 64) 64 (list 96 0 0))) "64 types")
+        ((funcall over-cap (entries 1 (list 65) 65 (list 96 0 0)) "type count") "65 types")
+        ((secs-ok (funcall i32s 64)) "64 parameters")
+        ((funcall over-cap (funcall i32s 65) "type params") "65 parameters")
+        ((secs-ok (funcall results 64)) "64 results")
+        ((funcall over-cap (funcall results 65) "type results") "65 results")
+        ((secs-ok (entries 3 (list 64) 64 (list 0))) "64 functions")
+        ((funcall over-cap (entries 3 (list 65) 65 (list 0)) "func count") "65 functions")
+        ((secs-ok (entries 5 (list 16) 16 (list 0 1))) "16 memories")
+        ((funcall over-cap (entries 5 (list 17) 17 (list 0 1)) "mem count") "17 memories")
+        ((secs-ok (entries 7 (list 64) 64 (list 1 97 0 0))) "64 exports")
+        ((funcall over-cap (entries 7 (list 65) 65 (list 1 97 0 0)) "export count") "65 exports")
+        ((secs-ok (entries 10 (list 64) 64 (list 2 0 11))) "64 bodies")
+        ((funcall over-cap (entries 10 (list 65) 65 (list 2 0 11)) "code count") "65 bodies")
+        ((secs-ok (entries 11 (list 128 32) 4096 (list 0 65 0 11 0))) "4096 data segments")
+        ((funcall over-cap (entries 11 (list 129 32) 4097 (list 0 65 0 11 0)) "data count") "4097 data segments")
+        ((secs-ok (funcall locals (list 208 134 3))) "50000 locals in one group")
+        ((secs-say (funcall locals (list 209 134 3)) locals-msg) "50001 locals in one group")
+        ((secs-ok (funcall pair-of 160)) "50000 locals in two bodies")
+        ((secs-say (funcall pair-of 161) locals-msg) "50001 locals in two bodies")
+        ((secs-say (sec 10 (list 1 192 159 171 3)) "wasm_dec: code body exceeds section size") "a 7000000-byte body")
+        ((secs-say (sec 10 (list 1 193 159 171 3)) "wasm_dec: code body exceeds 7000000-byte engine ceiling") "a 7000001-byte body")
+        ((secs-ok (nop-code 500000)) "500000 instructions")
+        ((secs-say (nop-code 500001) "wasm_dec: instruction count exceeds 500000 ceiling") "500001 instructions"))))
+)
