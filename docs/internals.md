@@ -1948,7 +1948,10 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
       somewhere. A C call in AIR-H without any AIR-L is refused.
   - Checked in every function: at a call that may collect, no stack word outside the counted slots may hold a caller's root
     register, as a second save, a copy, or a save on one path only. Once the function has taken the address of a catch
-    handler, this holds at every call and trap. A call may collect unless its target is a trap, a runtime routine on the
+    handler, this holds at every call and trap. The function's own entry is no catch handler: both verifiers refuse a catch
+    record that names it, so taking its address changes nothing. A handler counts as installed on every later path, also after
+    its record is popped, and resumes with the stack pointer of the path that installed it; the stack pointer is unknown only
+    when two paths install the same handler with different ones. A call may collect unless its target is a trap, a runtime routine on the
     never-collects list, a tsan hook or a function of the dump that never collects. Such a function has no indirect call,
     no indirect jump but verified jump tables, no catch handler, and no call or jump, direct or conditional, to anything
     else that may collect.

@@ -2511,6 +2511,44 @@
            " sx=" (str (nth 0 vsx)) " sa=" (str (nth 0 vsa)))
       f1)))
 
+;; Verify the dump `f` after `load` and two pushes of `r11` before its call of `rt_b_xa_try`, popped after it.
+(def- irv-verify-forged-xa-try ((dir str) (f str) (load str)) -> (list any) (!io !fs !exec)
+  (let* ((call "(9 \"rt_b_xa_try\")") (g (cat dir "/forged_" f)) (txt (read-file (cat dir "/" f))) (i (string-find txt call 0)))
+    (if (fx< i 0)
+      '(-1 "" "" "no rt_b_xa_try call")
+      (let ((_w (write-file g (cat (sub txt 0 i) load " (18 11) (18 11) " call " (11 4 16)" (sub txt (fx+ i (len call)) (len txt))))))
+        (run-cmd (list "build/alien-ir-verify" "--air-file" g))))))
+
+;; For each x86-64 dump of `fs` in `dir`, whose second catch handler pushes and pops scratch registers, the two pushes are
+;; accepted when they hold a number and refused when they hold the caller's `rbx`, which the collector would not see there.
+(def- test-irv-forged-xa-try-root ((dir str) (fs (list str)) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null fs)
+    fails
+    (let ((num (irv-verify-forged-xa-try dir (car fs) "(4 11 8)")) (root (irv-verify-forged-xa-try dir (car fs) "(2 11 5 -16)")))
+      (test-irv-forged-xa-try-root dir (cdr fs)
+        (check (cat "irv-otel-catch-uncounted-rbx-at-xa-try-reject " (car fs))
+          (and (fx= (nth 0 num) 0) (not (fx= (nth 0 root) 0))
+               (has-sub-p (nth 3 root) "GC root reg rbx saved outside the counted GC slots at call rt_b_xa_try under a catch handler"))
+          (cat "number=" (nth 3 num) " root=" (nth 3 root)) fails)))))
+
+;; Verify the `-Os` dumps of the program that test-xao-struct-and-irv-catch-parity left in `dir`, on x86-64 (its linked-image
+;; part cut off) and AArch64, then test-irv-forged-xa-try-root on its three x86-64 dumps.
+(def- test-irv-catch-os-and-forged-root ((dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((cs (cat dir "/otel_catch_irv.aln"))
+         (xs (cat dir "/otel_catch_x64_os.mir"))
+         (as (cat dir "/otel_catch_a64_os.mir"))
+         (dx (run-cmd (list "build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" cs "--arg" (cat dir "/otel_catch_x64_os.img")
+                            "--arg" xs "--args" "(size)" "--" "--otel")))
+         (da (run-cmd (list "build/alien-compiler" "--call" "xa-dump-air-a64-mir-os-to" "--aln-file-arg" cs "--arg" as "--" "--otel")))
+         (xt (if (fx= (nth 0 dx) 0) (read-file xs) ""))
+         (cut (string-find xt "(rt-air-v1" 0))
+         (_w (write-file xs (if (fx< cut 0) "" (cat (sub xt 0 cut) ")\n"))))
+         (vx (run-cmd (list "build/alien-ir-verify" "--air-file" xs)))
+         (va (if (fx= (nth 0 da) 0) (run-cmd (list "build/alien-ir-verify" "--air-file" as)) '(-1 "" "" ""))))
+    (test-irv-forged-xa-try-root dir (list "otel_catch_x64_o1.mir" "otel_catch_x64_o2.mir" "otel_catch_x64_os.mir")
+      (check "irv-real-compiled-otel-catch-and-try-x64-a64-Os"
+        (and (fx= (nth 0 vx) 0) (fx= (nth 0 va) 0)) (cat "x=" (nth 3 dx) (nth 3 vx) " a=" (nth 3 da) (nth 3 va)) fails))))
+
 ;; Run all Wave 1 compiler, AIR verifier, XAO linker, and shared-RT ABI tests.
 (def- run-otel-compiler ((dir str)) -> i64 (!io !fs !exec)
   (let* ((f1 (test-zero-cost-parity dir 0))
@@ -2537,7 +2575,7 @@
          (f22 (test-air-budget-and-nesting-regressions dir f21))
          (f23 (test-air-dedup-order-and-long-ssa-regressions dir f22))
          (f24 (test-xao-otel-link-e2e dir f23))
-         (f25 (test-xao-struct-and-irv-catch-parity dir f24)))
+         (f25 (test-irv-catch-os-and-forged-root dir (test-xao-struct-and-irv-catch-parity dir f24))))
     (if (fx= f25 0)
       (progn (print "=== ALL WAVE 1 OTEL COMPILER/VERIFIER/LINKER TESTS PASSED ===") 0)
       (progn (print (cat "=== WAVE 1 OTEL TESTS FAILED: " (str f25) " failure(s) ===")) 1))))
