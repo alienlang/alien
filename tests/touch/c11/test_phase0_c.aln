@@ -141,6 +141,45 @@
     (c-free buf) (c-free dig) (c-free b3) (c-free b2) (c-free b1) (c-free s-nul)
     0))
 
+;; Whether each of the n bytes at p is v.
+(def- filled? ((p int) (n i64) (v i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (ffi-read-u8 p 0) v) (ffi-memeq p 0 p 1 (fx- n 1)))))
+
+;; One of the two C arena allocators, for a string object of n payload bytes.
+(def- reserve ((a int) (zero bool) (n i64)) -> int !ffi
+  (if zero (p0 "am_arena_alloc_obj" a 2 n) (p0 "am_arena_alloc_obj_uninit" a 2 n)))
+
+;; Cases k and on, where k counts both allocators at each payload length. An object fits its arena exactly and no
+;; better, and only the padding, or all of it for the zeroing allocator, is cleared. The AArch64 differential program
+;; in r80_m4_mods now links Typed Alien-S allocators of its own, so the C ones keep their exact cases here.
+(def- check-arena-padding ((m int) (a int) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k 36) 0
+    (let* ((n (fxshr k 1)) (full (fx= (fxand k 1) 1)) (total (fx+ 8 (fxand (fx+ n 7) -8))) (kept (if full 0 n)))
+      ;; The struct comes from zeroed calloc memory, so poison it first: the field-by-field init check must prove
+      ;; am_arena_init writes every field rather than inherit zeros.
+      (ffi-memset a 165 32)
+      (p0 "am_arena_init" a m (fx- total 1) 240)
+      (ffi-memset m 165 (fx+ total 1))
+      (need! (and (= (ffi-read-ptr a 0) m) (= (ffi-read-u64 a 8) (fx- total 1)) (= (ffi-read-u64 a 16) 0)
+                  (fx= (ffi-read-u8 a 24) 240))
+             (cat "arena init " (str n)))
+      (need! (and (= (reserve a full n) 0) (= (ffi-read-u64 a 16) 0) (fx= (ffi-read-u8 m 0) 165)
+                  (filled? m (fx+ total 1) 165)
+                  (progn (ffi-write-u64 a 8 total) t) (= (reserve a full n) m) (= (ffi-read-u64 a 16) total)
+                  (fx= (ffi-read-u32 m 0) (fxor 2 (fxshl 240 8))) (fx= (ffi-read-u32 m 4) n)
+                  (filled? (+ m 8) kept 165)
+                  (filled? (+ m (fx+ 8 kept)) (fx- (fx- total 8) kept) 0)
+                  (fx= (ffi-read-u8 m total) 165))
+             (cat "arena allocator, bytes and zeroing " (str (list n (if full 1 0)))))
+      (check-arena-padding m a (fx+ k 1)))))
+
+;; The C arena initializer and allocators over poisoned memory.
+(def- test-arena-allocators () -> i64 (!io !ffi)
+  (let ((m (xalloc 64)) (a (xalloc 32)))
+    (check-arena-padding m a 0)
+    (c-free a) (c-free m)
+    0))
+
 ;; Write the RFC 4231 repeated-byte key into its allocated buffer.
 (def- fill-rfc-key ((p int) (i i64)) -> i64 !ffi
   (if (fx>= i 131) i (progn (ffi-write-u8 p i 170) (fill-rfc-key p (fx+ i 1)))))
@@ -304,6 +343,7 @@
       (progn
         (test-i-mob-and-amval)
         (test-utf8-crypto-lazy-wire)
+        (test-arena-allocators)
         (test-crypto-boundaries)
         (test-crypto-lengths)
         (check-traps (refused-calls))
