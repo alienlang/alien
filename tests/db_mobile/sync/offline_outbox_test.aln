@@ -10,29 +10,11 @@
 (def- op-is? ((want bool) (st f/St) (id str) (k str) (g str) (p str)) -> bool (f/refused? want (mo/mo-enqueue-op st id k g 1 p)))
 ;; An enqueue record whose sequence, ID, kind and tail a case can damage independently.
 (def- enq-body ((s str) (id str) (k str) (tail str)) -> str (cat "{\"t\":\"enq\",\"s\":" s ",\"id\":\"" id "\",\"k\":\"" k "\"," tail))
-;; Exact MoErr text so a changed code fails instead of passing as a refusal.
-(def- err-msg-is ((e mo/MoErr) (want str)) -> bool (equal (mo/mo-err-msg e) want))
-;; Exact refusal for an init result.
-(def- init-err-is ((want str) (r (res/Result f/St mo/MoErr))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
-;; Exact refusal for a bump result.
-(def- bump-err-is ((want str) (r (res/Result (pair f/St bool) mo/MoErr))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
-;; Exact refusal for an ack result.
-(def- ack-err-is ((want str) (r (res/Result f/St mo/MoErr))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
-;; Exact refusal for an enqueue result.
-(def- enq-err-is ((want str) (r (res/Result (pair f/St bool) mo/MoErr))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
-;; Exact refusal for a remote LWW result.
-(def- merge-err-is ((want str) (r (res/Result (pair f/St bool) mo/MoErr))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
-;; Exact refusal for a local LWW result.
-(def- lww-err-is ((want str) (r (res/Result f/St mo/MoErr))) -> bool
-  (match r ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
+;; Exact refusal text so a changed code fails instead of passing as a refusal.
+(def (err-is a) ((want str) (r (res/Result a mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal (mo/mo-err-msg e) want))))
 ;; Exact corruption text for recovering one WAL image.
-(def- corrupt-is ((wal str) (want str)) -> bool
-  (match (mo/mo-recover-from-wal "d" 1 "ADML0001" wal) ((res/Ok _) nil) ((res/Err e) (err-msg-is e want))))
+(def- corrupt-is ((wal str) (want str)) -> bool (err-is want (mo/mo-recover-from-wal "d" 1 "ADML0001" wal)))
 ;; Quarantine freezes the local clock, not the winning register. The next local write supersedes it.
 (def- clocks () -> bool
   (let* ((st (f/lww (f/fresh) "k" "a" 100)) (a (mo/make-lwwentry (f/stamp 101) "a")) (b (mo/make-lwwentry (f/stamp 101) "b"))
@@ -188,9 +170,10 @@
   (let* ((big (f/copies 1 360000)) (mid (f/copies 1 200000)) (dname (cat "d" (f/copies 1 100000)))
          (sig (det-sig big mid dname)))
     (and (fx> (car sig) 0) (det-rest sig big mid dname))))
-;; Ten single-site faults the parents miss: replica, salt, equal bump, empty keys, watermark,
-;; frontier, sequence ceiling, clock ceiling, duplicate counter and seal count. Each check pairs a
-;; valid control with the damaged boundary and pins the exact error text or result flag.
+;; Twenty single-site faults the parents miss: replica, salt, equal bump, empty keys, watermark,
+;; frontier and required LSN limits, sequence ceiling, clock ceiling, duplicate counter, seal
+;; l/c/p/a/q/s/m, compact salt and remote replica. Each check pairs a landed-state control with
+;; the damaged boundary and pins the exact error text or result flag so Ok-without-landing fails.
 (def- mutation-gaps () -> bool
   (let* ((st (f/fresh))
          (seven (f/bump st "k" 7))
@@ -202,33 +185,49 @@
          (single "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":1}")
          (dup "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":1}")
          (wrongl "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":1,\"c\":1}")
+         (wrongc "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":0}")
+         (wrongp "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":0,\"p\":1,\"l\":0,\"c\":1}")
+         (wronga "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":1,\"p\":0,\"l\":0,\"c\":1}")
+         (negq "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":-1,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":1}")
+         (wrongs "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":0,\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":1}")
+         (wrongm "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}\n{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":-1,\"a\":0,\"p\":0,\"l\":0,\"c\":1}")
          (fresh-wal (f/wal (f/fresh)))
-         (fr-single (f/ok (adml/adml-frame-encode "ADML0001" 5 1 single)))
-         (fr-dup (f/ok (adml/adml-frame-encode "ADML0001" 5 1 dup)))
-         (fr-wrong (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongl))))
+         (fr-single (f/ok (adml/adml-frame-encode "ADML0001" 5 1 single))))
     (and
-     (f/ok? (mo/mo-init "d" 1 "ADML0001"))
-     (init-err-is "offline-outbox: bad arg: replica-id must be positive" (mo/mo-init "d" 0 "ADML0001"))
-     (init-err-is "offline-outbox: bad arg: expected an 8-byte salt" (mo/mo-init "d" 1 "SHORT7"))
-     (init-err-is "offline-outbox: bad arg: expected an 8-byte salt" (mo/mo-init "d" 1 "123456789"))
+     (match (mo/mo-init "d" 1 "ADML0001") ((res/Ok s) (and (equal (mo/mobileoutbox-device-id s) "d") (fx= (mo/mobileoutbox-replica-id s) 1))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: replica-id must be positive" (mo/mo-init "d" 0 "ADML0001"))
+     (err-is "offline-outbox: bad arg: expected an 8-byte salt" (mo/mo-init "d" 1 "SHORT07"))
+     (err-is "offline-outbox: bad arg: expected an 8-byte salt" (mo/mo-init "d" 1 "123456789"))
      (let ((eq (mo/mo-bump-max seven "k" 7)) (up (mo/mo-bump-max seven "k" 8)))
        (and (match eq ((res/Ok p) (and (not (cdr p)) (fx= (f/wlen (car p)) (f/wlen seven)))) ((res/Err _) nil))
             (match up ((res/Ok p) (and (cdr p) (fx> (f/wlen (car p)) (f/wlen seven)))) ((res/Err _) nil))))
-     (lww-err-is "offline-outbox: bad arg: invalid LWW key or value" (mo/mo-put-lww st "" "v" 100))
-     (f/ok? (mo/mo-put-lww st "k" "v" 100))
-     (bump-err-is "offline-outbox: bad arg: invalid counter key" (mo/mo-bump-max st "" 5))
-     (f/ok? (mo/mo-bump-max st "k" 5))
-     (f/ok? (mo/mo-apply-push-ack st nil nil 0))
-     (ack-err-is "offline-outbox: bad arg: negative server watermark" (mo/mo-apply-push-ack st nil nil -1))
-     (f/ok? (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal 0 1))
-     (init-err-is "offline-outbox: bad arg: invalid recovery frontier" (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal 0 0))
-     (f/ok? (mo/mo-enqueue-op st-max1 "z1" "k" "g" 1 "p"))
-     (enq-err-is "offline-outbox: bad arg: invalid operation" (mo/mo-enqueue-op st-max "z2" "k" "g" 1 "p"))
-     (f/ok? (mo/mo-merge-remote-lww st "k" (f/stamp (fx- ceil 2)) "good" 1 1))
-     (merge-err-is "offline-outbox: bad arg: remote HLC near ceiling" (mo/mo-merge-remote-lww st "k" (f/stamp (fx- ceil 1)) "bad" 1 1))
-     (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat fresh-wal fr-single)))
-     (corrupt-is (cat fresh-wal fr-dup) "offline-outbox: corrupt frame: invalid level")
-     (corrupt-is (cat fresh-wal fr-wrong) "offline-outbox: corrupt frame: inconsistent checkpoint"))))
+     (err-is "offline-outbox: bad arg: invalid LWW key or value" (mo/mo-put-lww st "" "v" 100))
+     (match (mo/mo-put-lww st "k" "v" 100) ((res/Ok s) (and (fx> (f/wlen s) (f/wlen st)) (res/some-p (mo/mo-get-lww s "k")) (equal (mo/lwwentry-val (res/some-val (mo/mo-get-lww s "k"))) "v"))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: invalid counter key" (mo/mo-bump-max st "" 5))
+     (match (mo/mo-bump-max st "k" 5) ((res/Ok p) (and (cdr p) (fx> (f/wlen (car p)) (f/wlen st)) (fx= (mo/mo-get-max (car p) "k" 0) 5))) ((res/Err _) nil))
+     (match (mo/mo-apply-push-ack st nil nil 0) ((res/Ok s) (and (fx= (mo/mobileoutbox-server-seq s) 0) (fx= (mo/mo-pending-count s) 0) (fx= (mo/mo-acked-count s) 0) (fx= (f/wlen s) (f/wlen st)))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: negative server watermark" (mo/mo-apply-push-ack st nil nil -1))
+     (match (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal 0 1) ((res/Ok s) (and (fx= (f/wlen s) (f/wlen base)) (fx= (mo/mobileoutbox-next-client-seq s) 1) (fx= (mo/mobileoutbox-next-lsn s) 1))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: invalid recovery frontier" (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal 0 0))
+     (err-is "offline-outbox: bad arg: invalid recovery frontier" (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal -1 1))
+     (err-is "offline-outbox: wal error: log-truncated" (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal 65536 1))
+     (err-is "offline-outbox: bad arg: invalid recovery frontier" (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fwal 65537 1))
+     (match (mo/mo-enqueue-op st-max1 "z1" "k" "g" 1 "p") ((res/Ok p) (and (cdr p) (mo/mo-has-pending? (car p) "z1") (fx= (mo/mo-pending-count (car p)) 1) (fx> (f/wlen (car p)) (f/wlen st-max1)))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: invalid operation" (mo/mo-enqueue-op st-max "z2" "k" "g" 1 "p"))
+     (match (mo/mo-merge-remote-lww st "k" (f/stamp (fx- ceil 2)) "good" 1 1) ((res/Ok p) (and (cdr p) (fx> (f/wlen (car p)) (f/wlen st)) (fx= (mo/mobileoutbox-hlc-merges (car p)) 1) (res/some-p (mo/mo-get-lww (car p) "k")) (equal (mo/lwwentry-val (res/some-val (mo/mo-get-lww (car p) "k"))) "good"))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: remote HLC near ceiling" (mo/mo-merge-remote-lww st "k" (f/stamp (fx- ceil 1)) "bad" 1 1))
+     (err-is "offline-outbox: bad arg: invalid remote register" (mo/mo-merge-remote-lww st "k" (reg/make-regver (f/ok (reg/hlc-pack (reg/make-hlc 1 0))) 0) "x" 10 10))
+     (match (mo/mo-compact st "ADML0002") ((res/Ok s) (and (fx> (f/wlen s) 0) (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0002" (f/wal s))))) ((res/Err _) nil))
+     (err-is "offline-outbox: bad arg: fresh salt required" (mo/mo-compact st "ADML0001"))
+     (match (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat fresh-wal fr-single)) ((res/Ok s) (and (fx= (mo/mo-get-max s "k" 0) 5) (fx= (mo/mo-pending-count s) 0))) ((res/Err _) nil))
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 dup))) "offline-outbox: corrupt frame: invalid level")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongl))) "offline-outbox: corrupt frame: inconsistent checkpoint")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongc))) "offline-outbox: corrupt frame: inconsistent checkpoint")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongp))) "offline-outbox: corrupt frame: inconsistent checkpoint")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wronga))) "offline-outbox: corrupt frame: inconsistent checkpoint")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 negq))) "offline-outbox: corrupt frame: inconsistent checkpoint")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongs))) "offline-outbox: corrupt frame: inconsistent checkpoint")
+     (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongm))) "offline-outbox: corrupt frame: inconsistent checkpoint"))))
 ;; The runner checks the printed result, not just the process exit code. Code 8 was never a group here.
 ;; Deterministic runs first so its checkpoints do not sit above ceiling's warm Wasm32 old-space high-water.
 (def main () -> i64 (f/groups (13 deterministic) (1 clocks) (2 levels) (3 collisions) (4 durability) (5 malformed) (6 bounds)
