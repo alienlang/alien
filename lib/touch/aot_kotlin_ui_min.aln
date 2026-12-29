@@ -14,6 +14,13 @@
   (def- kt-bit? ((mask i64) (bit i64)) -> bool (not (fx= (fxand mask bit) 0)))
   ;; Return true when any bit in bits is set in mask, treating negative mask as all-bits.
   (def- kt-any? ((mask i64) (bits i64)) -> bool (or (fx< mask 0) (not (fx= (fxand mask bits) 0))))
+  ;; Append template tpl from pos on to sb, with app-name in place of each `~`, a byte the emitted Kotlin never contains.
+  (def- kt-put-from! ((app-name str) (tpl str) (pos i64) (sb !strbuf)) -> !strbuf
+    (let ((hit (bytes-find-byte tpl pos 126)))
+      (if (fx< hit 0) (strbuf-push-slice! sb tpl pos (len tpl))
+        (kt-put-from! app-name tpl (fx+ hit 1) (strbuf-push-str! (strbuf-push-slice! sb tpl pos hit) app-name)))))
+  ;; Append template tpl to sb. The four sections with the most names stay as `cat`, which is faster at -Os.
+  (def- kt-put! ((app-name str) (tpl str) (sb !strbuf)) -> !strbuf (kt-put-from! app-name tpl 0 sb))
   ;; Exported static Kotlin snippet kt-layout-imports.
   (def kt-layout-imports () -> str "import androidx.compose.ui.layout.IntrinsicMeasurable\nimport androidx.compose.ui.layout.IntrinsicMeasureScope\nimport androidx.compose.ui.layout.Layout\nimport androidx.compose.ui.layout.Measurable\nimport androidx.compose.ui.layout.MeasurePolicy\nimport androidx.compose.ui.layout.MeasureResult\nimport androidx.compose.ui.layout.MeasureScope\nimport androidx.compose.ui.layout.Placeable\n")
   ;; Exported static Kotlin snippet kt-inset-imports.
@@ -210,123 +217,43 @@ private fun "
     } else body()\n" "    body()\n")
         "  }\n}\n"
 )))
-  ;; ObserveLazyScroll composable that reports the LazyColumn offset, skipping an offset that a pending jump replaces.
-  (def- kt-lazy-obs-part ((app-name str) (has-jmp bool)) -> str
-    (cat
-      "
+  ;; Emit the LazyColumn views in one flat join: the ObserveLazyScroll observer, then RenderLazyList with its list state,
+  ;; jump handling, per-row mount tracking and optional pull-to-refresh box.
+  (def- kt-lazy-view-part ((app-name str) (vm i64) (em i64) (has-jmp bool)) -> str
+    (let* ((has-nat (kt-bit? vm 4096)) (has-img (kt-bit? vm 128)) (has-ref (kt-any? em 4096))
+           (opt-params (eu/kt-opt-params app-name has-nat has-img)) (opt-args (eu/kt-opt-args has-nat has-img)))
+      (cat "
 @Composable
-private fun "
-      app-name
-      "ObserveLazyScroll(
+private fun " app-name "ObserveLazyScroll(
   listState: LazyListState, curItemH: Long, curDensity: Float, routeActive: Boolean,
   mountId: Long, scHid: Long, scInc: Long?, jumpSeq: Long, listId: Long,
-  codeEpoch: Long, mountEpoch: Long, mountGen: Long, holder: "
-      app-name
-      "StateHolder
+  codeEpoch: Long, mountEpoch: Long, mountGen: Long, holder: " app-name "StateHolder
 ) {
   val offQ4 = listState.firstVisibleItemIndex.toLong() * curItemH +
     kotlin.math.floor((listState.firstVisibleItemScrollOffset.toDouble() / curDensity.toDouble()) * 16.0 + 0.5).toLong()
   LaunchedEffect(mountGen, listId, mountId, mountEpoch, scHid, scInc, routeActive, offQ4) {
     if (routeActive && mountId != 0L && (scHid == 0L || scInc != null)) {
 "
-      (if has-jmp "      if (jumpSeq > 0L && holder.shouldApplyLazyJump(listId, jumpSeq)) return@LaunchedEffect\n" "")
-      "      holder.dispatchLazyScroll(mountId, scHid, listId, offQ4, codeEpoch, mountEpoch, mountGen, scInc)
+           (if has-jmp "      if (jumpSeq > 0L && holder.shouldApplyLazyJump(listId, jumpSeq)) return@LaunchedEffect\n" "")
+           "      holder.dispatchLazyScroll(mountId, scHid, listId, offQ4, codeEpoch, mountEpoch, mountGen, scInc)
     }
   }
 }
 "
-))
-  ;; RenderLazyList row section: the LazyColumn body with per-row mount tracking and the optional pull-to-refresh box.
-  (def- kt-lazy-rows-part ((app-name str) (opt-args str) (has-ref bool)) -> str
-    (cat
-      "    val rowAvailHQ4 = vn.lazyItemHQ4.coerceAtLeast(1)
-    val exitingRoute = "
-      app-name
-      "ExitingRouteLocal.current
-    val body: @Composable () -> Unit = {
-      LazyColumn(state = listState, modifier = mod."
-      app-name
-      "BoundScrollHeight(lazyBoundHQ4)) {
-        items(count = vn.lazyTotal.toInt(), key = { idx -> \"${snap.mountEpoch}:${vn.listId}:$idx\" }) { rowIdx ->
-          key(snap.mountEpoch, vn.listId, rowIdx) {
-            val rowInst = remember(snap.mountEpoch, vn.listId, rowIdx) { holder.allocRowInstanceId() }
-            val lastRowBox = remember(rowInst) { arrayOfNulls<"
-      app-name
-      "Runtime.AlienVNode>(1) }
-            val rowMountCache = remember(rowInst) { HashMap<String, Long>() }
-            val isLiveSnap = (snap.revision == holder.currentRevision())
-            val renderLive = !exitingRoute && isLiveSnap
-            val rvn = if (renderLive) {
-              val rr = remember(snap.revision, vn.listId, rowIdx) { holder.renderRow(vn.listId, rowIdx.toLong(), snap.revision) }
-              if (rr.first == "
-      app-name
-      "Runtime.AmStatus.OK) { lastRowBox[0] = rr.second; rr.second }
-              else if (rr.first == "
-      app-name
-      "Runtime.AmStatus.ERR_INVALID && snap.revision != holder.currentRevision()) { lastRowBox[0] }
-              else { lastRowBox[0] = null; null }
-            } else { lastRowBox[0] }
-            if (renderLive && isLiveSnap && rvn != null) {
-              holder.stageRowMount(rowInst, vn.listId, rowIdx.toLong(), snap.revision, rvn)
-            }
-            SideEffect {
-              if (renderLive && isLiveSnap && rvn != null) holder.commitRowMount(rowInst, vn.listId, rowIdx.toLong(), snap.revision, rvn)
-            }
-            DisposableEffect(rowInst) { onDispose { holder.retireRowMount(rowInst) } }
-            val rowRootMid = if (rvn != null) "
-      app-name
-      "ResolveMountId(holder, holder.nodeIdentKey(\"R${vn.listId}:$rowIdx\", rvn), rowInst, routeActive, rowMountCache, !isLiveSnap) else 0L
-            Box(modifier = Modifier.fillMaxWidth().height((vn.lazyItemHQ4 / 16f).dp), propagateMinConstraints = true) {
-              if (rvn != null) {
-                CompositionLocalProvider("
-      app-name
-      "MountCacheLocal provides rowMountCache) {
-                  key(rowInst, rowRootMid) {
-                    "
-      app-name "RenderNode(rvn, \"R${vn.listId}:$rowIdx\", rowInst, holder, snap" opt-args
-      ", rowAvailHQ4)
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-"
-      (if has-ref "    if (refHid != 0L) {
-      PullToRefreshBox(isRefreshing = refreshing, onRefresh = {
-        holder.dispatchUI(12, mountId, refHid, arg0 = 1024L, expectedRevision = null,
-          expectedCodeEpoch = snap.codeEpoch, expectedBindingIncarnation = refInc, expectedMountEpoch = snap.mountEpoch)
-      }) { body() }
-    } else body()\n" "    body()\n")
-      "  }\n}\n"
-))
-  ;; Emit Compose LazyColumn renderer: scroll observer, then list state, jump handling and rows.
-  (def- kt-lazy-view-part ((app-name str) (vm i64) (em i64) (has-jmp bool)) -> str
-    (let* ((has-nat (kt-bit? vm 4096)) (has-img (kt-bit? vm 128)) (has-ref (kt-any? em 4096))
-           (opt-params (eu/kt-opt-params app-name has-nat has-img)) (opt-args (eu/kt-opt-args has-nat has-img)))
-      (cat
-        (kt-lazy-obs-part app-name has-jmp)
-        (if has-ref "\n@OptIn(ExperimentalMaterial3Api::class)" "")
-        "
+           (if has-ref "\n@OptIn(ExperimentalMaterial3Api::class)" "")
+           "
 @Composable
-private fun "
-        app-name
-        "RenderLazyList(
-  vn: "
-        app-name
-        "Runtime.AlienVNode, mountId: Long, mod: Modifier,
-  holder: "
-        app-name "StateHolder, snap: " app-name "RevisionSnapshot" opt-params
-        ",
+private fun " app-name "RenderLazyList(
+  vn: " app-name "Runtime.AlienVNode, mountId: Long, mod: Modifier,
+  holder: " app-name "StateHolder, snap: " app-name "RevisionSnapshot"
+           opt-params
+           ",
   availHQ4: Int
 ) {
   val density = LocalDensity.current
 "
-        (if has-jmp "  val curDensity by rememberUpdatedState(density.density)\n  val curItemH by rememberUpdatedState(vn.lazyItemHQ4.toLong())\n" "")
-        "  val routeActive = " app-name
-        "RouteActiveLocal.current
+           (if has-jmp "  val curDensity by rememberUpdatedState(density.density)\n  val curItemH by rememberUpdatedState(vn.lazyItemHQ4.toLong())\n" "")
+           "  val routeActive = " app-name "RouteActiveLocal.current
   val lazyPadV = vn.style.padTopQ4 + vn.style.padBottomQ4
   val lazyAvail = (availHQ4 - lazyPadV).coerceAtLeast(1)
   val lazyBoundHQ4 = if (vn.style.maxHQ4 < 536870911) kotlin.math.min(lazyAvail, (vn.style.maxHQ4 - lazyPadV).coerceAtLeast(1)) else lazyAvail
@@ -345,23 +272,21 @@ private fun "
       Pair(idx, remPx)
     }
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initScroll.first, initialFirstVisibleItemScrollOffset = initScroll.second)
-    val scHid = "
-        app-name
-        "FindBind(vn, 6)
+    val scHid = " app-name "FindBind(vn, 6)
     val scInc = holder.lookupBindInc(mountId, 6, scHid, null)
 "
-        (if has-ref (cat "    val refHid = " app-name "FindBind(vn, 12)
+           (if has-ref (cat "    val refHid = " app-name "FindBind(vn, 12)
     val refInc = holder.lookupBindInc(mountId, 12, refHid, null)\n    val refreshing = " app-name "FindI32Prop(vn, 20, 0) != 0\n") "")
-        "    DisposableEffect(mountGen, vn.listId, snap.mountEpoch) {
+           "    DisposableEffect(mountGen, vn.listId, snap.mountEpoch) {
       holder.markLazyMounted(vn.listId, snap.mountEpoch, mountGen)
       onDispose { holder.retireLazyMount(vn.listId, mountGen) }
     }
-    "
-        app-name "ObserveLazyScroll(listState, "
-        (if has-jmp "curItemH, curDensity" "vn.lazyItemHQ4.toLong(), density.density")
-        ", routeActive, mountId, scHid, scInc, " (if has-jmp "vn.jumpSeq" "0L")
-        ", vn.listId, snap.codeEpoch, snap.mountEpoch, mountGen, holder)\n"
-        (if has-jmp "    LaunchedEffect(mountGen, vn.listId, vn.jumpSeq) {
+    " app-name "ObserveLazyScroll(listState, "
+           (if has-jmp "curItemH, curDensity" "vn.lazyItemHQ4.toLong(), density.density")
+           ", routeActive, mountId, scHid, scInc, "
+           (if has-jmp "vn.jumpSeq" "0L")
+           ", vn.listId, snap.codeEpoch, snap.mountEpoch, mountGen, holder)\n"
+           (if has-jmp "    LaunchedEffect(mountGen, vn.listId, vn.jumpSeq) {
       val itemH = curItemH
       if (vn.jumpSeq > 0L && holder.shouldApplyLazyJump(vn.listId, vn.jumpSeq)) {
         if (itemH > 0L && vn.lazyTotal > 0L) {
@@ -386,8 +311,54 @@ private fun "
         }
       }
     }\n" "")
-        (kt-lazy-rows-part app-name opt-args has-ref)
-)))
+           "    val rowAvailHQ4 = vn.lazyItemHQ4.coerceAtLeast(1)
+    val exitingRoute = " app-name "ExitingRouteLocal.current
+    val body: @Composable () -> Unit = {
+      LazyColumn(state = listState, modifier = mod." app-name "BoundScrollHeight(lazyBoundHQ4)) {
+        items(count = vn.lazyTotal.toInt(), key = { idx -> \"${snap.mountEpoch}:${vn.listId}:$idx\" }) { rowIdx ->
+          key(snap.mountEpoch, vn.listId, rowIdx) {
+            val rowInst = remember(snap.mountEpoch, vn.listId, rowIdx) { holder.allocRowInstanceId() }
+            val lastRowBox = remember(rowInst) { arrayOfNulls<" app-name "Runtime.AlienVNode>(1) }
+            val rowMountCache = remember(rowInst) { HashMap<String, Long>() }
+            val isLiveSnap = (snap.revision == holder.currentRevision())
+            val renderLive = !exitingRoute && isLiveSnap
+            val rvn = if (renderLive) {
+              val rr = remember(snap.revision, vn.listId, rowIdx) { holder.renderRow(vn.listId, rowIdx.toLong(), snap.revision) }
+              if (rr.first == " app-name "Runtime.AmStatus.OK) { lastRowBox[0] = rr.second; rr.second }
+              else if (rr.first == " app-name "Runtime.AmStatus.ERR_INVALID && snap.revision != holder.currentRevision()) { lastRowBox[0] }
+              else { lastRowBox[0] = null; null }
+            } else { lastRowBox[0] }
+            if (renderLive && isLiveSnap && rvn != null) {
+              holder.stageRowMount(rowInst, vn.listId, rowIdx.toLong(), snap.revision, rvn)
+            }
+            SideEffect {
+              if (renderLive && isLiveSnap && rvn != null) holder.commitRowMount(rowInst, vn.listId, rowIdx.toLong(), snap.revision, rvn)
+            }
+            DisposableEffect(rowInst) { onDispose { holder.retireRowMount(rowInst) } }
+            val rowRootMid = if (rvn != null) " app-name "ResolveMountId(holder, holder.nodeIdentKey(\"R${vn.listId}:$rowIdx\", rvn), rowInst, routeActive, rowMountCache, !isLiveSnap) else 0L
+            Box(modifier = Modifier.fillMaxWidth().height((vn.lazyItemHQ4 / 16f).dp), propagateMinConstraints = true) {
+              if (rvn != null) {
+                CompositionLocalProvider(" app-name "MountCacheLocal provides rowMountCache) {
+                  key(rowInst, rowRootMid) {
+                    " app-name "RenderNode(rvn, \"R${vn.listId}:$rowIdx\", rowInst, holder, snap"
+           opt-args
+           ", rowAvailHQ4)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+"
+           (if has-ref "    if (refHid != 0L) {
+      PullToRefreshBox(isRefreshing = refreshing, onRefresh = {
+        holder.dispatchUI(12, mountId, refHid, arg0 = 1024L, expectedRevision = null,
+          expectedCodeEpoch = snap.codeEpoch, expectedBindingIncarnation = refInc, expectedMountEpoch = snap.mountEpoch)
+      }) { body() }
+    } else body()\n" "    body()\n")
+           "  }\n}\n")))
   ;; Emit ScrollView and LazyColumn Compose views tailored to mf (without snapshotFlow).
   (def emit-kotlin-scroll-views ((app-name str) (mf nf/MirFeatures)) -> str
     (let* ((vm (nf/mirfeatures-vnode-mask mf)) (has-sv (kt-bit? vm 256)) (has-ll (kt-bit? vm 512)))
@@ -607,93 +578,71 @@ private fun "
 "
 ))
   ;; Package header and the Compose imports that the reachable vnode kinds (vm) and props (pm) need.
-  (def- kt-noop-imports ((pkg str) (vm i64) (pm i64)) -> str
-    (let ((has-txt (kt-bit? vm 16)) (has-ll (kt-bit? vm 512)) (has-sp (kt-bit? vm 2048))
-          (has-bg (kt-any? pm 4194)) (has-tx (kt-any? pm 125829376)) (has-a11y (kt-any? pm 8594128896))
-          (has-lay (kt-bit? vm 271)))
-      (cat
-        "package " pkg "\n\n"
-        (if has-bg "import androidx.compose.foundation.background\nimport androidx.compose.foundation.border\n" "")
-        "import androidx.compose.foundation.layout.Box\n"
-        (if has-sp "import androidx.compose.foundation.layout.Spacer\n" "")
-        "import androidx.compose.foundation.layout.WindowInsets\nimport androidx.compose.foundation.layout.absolutePadding
+  (def- kt-noop-imports! ((pkg str) (vm i64) (pm i64) (sb !strbuf)) -> !strbuf
+    (let* ((has-txt (kt-bit? vm 16)) (has-ll (kt-bit? vm 512)) (has-sp (kt-bit? vm 2048))
+           (has-bg (kt-any? pm 4194)) (has-tx (kt-any? pm 125829376)) (has-a11y (kt-any? pm 8594128896))
+           (has-lay (kt-bit? vm 271))
+           ((sb !strbuf) (strbuf-push-str! sb "package "))
+           ((sb !strbuf) (strbuf-push-str! sb pkg))
+           ((sb !strbuf) (strbuf-push-str! sb "\n\n"))
+           ((sb !strbuf) (if has-bg (strbuf-push-str! sb "import androidx.compose.foundation.background\nimport androidx.compose.foundation.border\n") sb))
+           ((sb !strbuf) (strbuf-push-str! sb "import androidx.compose.foundation.layout.Box\n"))
+           ((sb !strbuf) (if has-sp (strbuf-push-str! sb "import androidx.compose.foundation.layout.Spacer\n") sb))
+           ((sb !strbuf) (strbuf-push-str! sb "import androidx.compose.foundation.layout.WindowInsets\nimport androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.displayCutout\nimport androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize\nimport androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height\nimport androidx.compose.foundation.layout.heightIn
-"
-        (kt-inset-imports)
-        (if has-ll "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.rememberLazyListState\n" "")
-        (if has-bg "import androidx.compose.foundation.shape.RoundedCornerShape\n" "")
-        (if has-txt "import androidx.compose.foundation.text.BasicText\n" "")
-        "import androidx.compose.runtime.Composable\nimport androidx.compose.runtime.CompositionLocalProvider\nimport androidx.compose.runtime.DisposableEffect\nimport androidx.compose.runtime.LaunchedEffect\nimport androidx.compose.runtime.MutableState\nimport androidx.compose.runtime.getValue\nimport androidx.compose.runtime.key\nimport androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.setValue\nimport androidx.compose.ui.Modifier\n"
-        (if has-bg "import androidx.compose.ui.draw.clip\n" "")
-        (if (or has-txt has-bg) "import androidx.compose.ui.graphics.Color\n" "")
-        (if has-tx "import androidx.compose.ui.graphics.graphicsLayer\n" "") (if has-lay (kt-layout-imports) "")
-        (if has-ll "import androidx.compose.ui.layout.layout\n" "")
-        "import androidx.compose.ui.layout.onSizeChanged\nimport androidx.compose.ui.platform.LocalContext\nimport androidx.compose.ui.platform.LocalDensity\nimport androidx.compose.ui.platform.LocalLayoutDirection\n"
-        (if has-a11y "import androidx.compose.ui.platform.testTag\nimport androidx.compose.ui.semantics.Role\nimport androidx.compose.ui.semantics.clearAndSetSemantics\nimport androidx.compose.ui.semantics.contentDescription\nimport androidx.compose.ui.semantics.heading\nimport androidx.compose.ui.semantics.invisibleToUser\nimport androidx.compose.ui.semantics.role\nimport androidx.compose.ui.semantics.selected\nimport androidx.compose.ui.semantics.semantics\nimport androidx.compose.ui.semantics.testTag\n" "")
-        (if has-txt "import androidx.compose.ui.text.TextStyle\nimport androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n" "")
-        (if has-lay "import androidx.compose.ui.unit.Constraints\n" "")
-        "import androidx.compose.ui.unit.LayoutDirection\nimport androidx.compose.ui.unit.dp\n"
-        (if has-txt "import androidx.compose.ui.unit.sp\n" "")
-        "import androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n
-"
-)))
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (kt-inset-imports)))
+           ((sb !strbuf) (if has-ll (strbuf-push-str! sb "import androidx.compose.foundation.lazy.LazyColumn\nimport androidx.compose.foundation.lazy.rememberLazyListState\n") sb))
+           ((sb !strbuf) (if has-bg (strbuf-push-str! sb "import androidx.compose.foundation.shape.RoundedCornerShape\n") sb))
+           ((sb !strbuf) (if has-txt (strbuf-push-str! sb "import androidx.compose.foundation.text.BasicText\n") sb))
+           ((sb !strbuf) (strbuf-push-str! sb "import androidx.compose.runtime.Composable\nimport androidx.compose.runtime.CompositionLocalProvider\nimport androidx.compose.runtime.DisposableEffect\nimport androidx.compose.runtime.LaunchedEffect\nimport androidx.compose.runtime.MutableState\nimport androidx.compose.runtime.getValue\nimport androidx.compose.runtime.key\nimport androidx.compose.runtime.mutableStateOf\nimport androidx.compose.runtime.remember\nimport androidx.compose.runtime.setValue\nimport androidx.compose.ui.Modifier\n"))
+           ((sb !strbuf) (if has-bg (strbuf-push-str! sb "import androidx.compose.ui.draw.clip\n") sb))
+           ((sb !strbuf) (if (or has-txt has-bg) (strbuf-push-str! sb "import androidx.compose.ui.graphics.Color\n") sb))
+           ((sb !strbuf) (if has-tx (strbuf-push-str! sb "import androidx.compose.ui.graphics.graphicsLayer\n") sb))
+           ((sb !strbuf) (if has-lay (strbuf-push-str! sb (kt-layout-imports)) sb))
+           ((sb !strbuf) (if has-ll (strbuf-push-str! sb "import androidx.compose.ui.layout.layout\n") sb))
+           ((sb !strbuf) (strbuf-push-str! sb "import androidx.compose.ui.layout.onSizeChanged\nimport androidx.compose.ui.platform.LocalContext\nimport androidx.compose.ui.platform.LocalDensity\nimport androidx.compose.ui.platform.LocalLayoutDirection\n"))
+           ((sb !strbuf) (if has-a11y (strbuf-push-str! sb "import androidx.compose.ui.platform.testTag\nimport androidx.compose.ui.semantics.Role\nimport androidx.compose.ui.semantics.clearAndSetSemantics\nimport androidx.compose.ui.semantics.contentDescription\nimport androidx.compose.ui.semantics.heading\nimport androidx.compose.ui.semantics.invisibleToUser\nimport androidx.compose.ui.semantics.role\nimport androidx.compose.ui.semantics.selected\nimport androidx.compose.ui.semantics.semantics\nimport androidx.compose.ui.semantics.testTag\n") sb))
+           ((sb !strbuf) (if has-txt (strbuf-push-str! sb "import androidx.compose.ui.text.TextStyle\nimport androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.text.style.TextAlign\n") sb))
+           ((sb !strbuf) (if has-lay (strbuf-push-str! sb "import androidx.compose.ui.unit.Constraints\n") sb))
+           ((sb !strbuf) (strbuf-push-str! sb "import androidx.compose.ui.unit.LayoutDirection\nimport androidx.compose.ui.unit.dp\n"))
+           ((sb !strbuf) (if has-txt (strbuf-push-str! sb "import androidx.compose.ui.unit.sp\n") sb)))
+      (strbuf-push-str! sb "import androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\nimport kotlinx.coroutines.flow.MutableStateFlow\nimport kotlinx.coroutines.flow.StateFlow\nimport kotlinx.coroutines.flow.asStateFlow\n
+")))
   ;; EffectReceipt, IssuedEffect, RevisionSnapshot and NativeViewSlot declarations of the noop-update Ui.kt file.
-  (def- kt-noop-types ((app-name str) (rt str)) -> str
-    (cat
-      "public data class "
-      app-name
-      "EffectReceipt(
+  (def- kt-noop-types! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (kt-put! app-name "public data class ~EffectReceipt(
   public val storeInstanceId: Long, public val receiptGen: Long, public val codeEpoch: Long,
   public val effectId: Long, public val completionKind: Int
 )
 
-public class "
-      app-name
-      "IssuedEffect(
-  public val id: Long, public val kind: Int, payloadBytes: ByteArray, public val receipt: "
-      app-name
-      "EffectReceipt?
+public class ~IssuedEffect(
+  public val id: Long, public val kind: Int, payloadBytes: ByteArray, public val receipt: ~EffectReceipt?
 ) {
   private val _payload: ByteArray = payloadBytes.copyOf()
   public val payload: ByteArray get() = _payload.copyOf()
 }
 
-public class "
-      app-name
-      "RevisionSnapshot internal constructor(
+public class ~RevisionSnapshot internal constructor(
   public val storeInstanceId: Long, public val revision: Long, public val mountEpoch: Long,
   public val viewEpoch: Long, public val codeEpoch: Long, public val modalReopenTick: Long,
-  public val uiRevision: Long, public val tree: "
-      rt
-      "ValidatedViewTree,
-  private val amstState: "
-      rt
-      "AlienVal?, private val amstProf: Int,
-  private val amstCaps: Long, private val amstSp: Array<"
-      rt
-      "AlienBytes>?,
+  public val uiRevision: Long, public val tree: ~Runtime.ValidatedViewTree,
+  private val amstState: ~Runtime.AlienVal?, private val amstProf: Int,
+  private val amstCaps: Long, private val amstSp: Array<~Runtime.AlienBytes>?,
   private val amstDesc: ByteArray?,
-  pendingEffectsList: List<"
-      app-name
-      "IssuedEffect>, public val lastError: Int?,
+  pendingEffectsList: List<~IssuedEffect>, public val lastError: Int?,
   preCachedAmst: ByteArray? = null
-) {\n"
-      (emit-kotlin-snap-body app-name)
-      "}
+) {\n" sb))
+           ((sb !strbuf) (strbuf-push-str! sb (emit-kotlin-snap-body app-name))))
+      (kt-put! app-name "}
 
-public typealias "
-      app-name
-      "NativeViewSlot =
-  @Composable (nativeKind: String, nativeConfig: String, onNativeEvent: (Int, Int, Int, String) -> Unit) -> Unit\n\n"
-))
+public typealias ~NativeViewSlot =
+  @Composable (nativeKind: String, nativeConfig: String, onNativeEvent: (Int, Int, Int, String) -> Unit) -> Unit\n\n" sb)))
   ;; StateHolder tree validation, committed fields, snapshot flow and lazy-list totals of the noop-update Ui.kt file.
-  (def- kt-noop-holder-state ((app-name str) (rt str)) -> str
-    (cat
-      "    private fun validateSupportedViewTree(vt: " rt
-      "ValidatedViewTree): " rt
-      "ValidatedViewTree {
+  (def- kt-noop-holder-state! ((app-name str) (sb !strbuf)) -> !strbuf
+    (kt-put! app-name "    private fun validateSupportedViewTree(vt: ~Runtime.ValidatedViewTree): ~Runtime.ValidatedViewTree {
       if (vt.screens.isNotEmpty()) failFeat()
       vt.mainRoot?.let { validateSupportedVNode(it) }
       return vt
@@ -703,12 +652,8 @@ public typealias "
   public val storeInstanceId: Long = NEXT_STORE_ID.getAndIncrement()
   private val effectiveCapMask: Long = cb.capMask and hostPolicyMask
   private val frozenSchemaDesc: ByteArray = cb.schemaDesc.copyOf()
-  private val frozenStrPool: Array<"
-      rt
-      "AlienBytes> = cb.strPool.copyOf()
-  private var committedState: "
-      rt "AlienVal = " rt
-      "AlienVal.NilVal; private var committedStateWork: Long = 0L
+  private val frozenStrPool: Array<~Runtime.AlienBytes> = cb.strPool.copyOf()
+  private var committedState: ~Runtime.AlienVal = ~Runtime.AlienVal.NilVal; private var committedStateWork: Long = 0L
   private var revision: Long = 0L; private var uiRevision: Long = 0L; private var mountEpoch: Long = 1L
   private var committedViewEpoch: Long = 0L; private var committedCodeEpoch: Long = 1L; private var nextViewEpoch: Long = 1L
   private var vpW: Int = 6240; private var vpH: Int = 13504; private var vpScale: Int = 32
@@ -738,15 +683,9 @@ public typealias "
   private var baseMountIds: java.util.TreeMap<MountKey, Long> = java.util.TreeMap()
   private var baseMountSig: HashMap<Long, Pair<Boolean, HashSet<Long>>> = HashMap()
   private var nextMountId: Long = 0L
-  internal val uiSnap: MutableState<"
-      app-name
-      "RevisionSnapshot>
-  private var _snapFlow: MutableStateFlow<"
-      app-name
-      "RevisionSnapshot>? = null
-  public val snapshot: StateFlow<"
-      app-name
-      "RevisionSnapshot>
+  internal val uiSnap: MutableState<~RevisionSnapshot>
+  private var _snapFlow: MutableStateFlow<~RevisionSnapshot>? = null
+  public val snapshot: StateFlow<~RevisionSnapshot>
     get() = synchronized(this) {
       val cur = _snapFlow
       if (cur != null) cur.asStateFlow()
@@ -757,43 +696,29 @@ public typealias "
       }
     }
 
-  private fun publishSnap(s: "
-      app-name
-      "RevisionSnapshot) {
+  private fun publishSnap(s: ~RevisionSnapshot) {
     uiSnap.value = s
     val f = synchronized(this) { _snapFlow }
     if (f != null) f.value = s
   }
 
-  private fun scanListTotals(vn: "
-      rt
-      "AlienVNode?) {
+  private fun scanListTotals(vn: ~Runtime.AlienVNode?) {
     if (vn == null) return
     if (vn.kind == 9) liveListTotals[vn.listId] = vn.lazyTotal
-    for (ch in vn.children) (ch as? "
-      rt
-      "AlienVal.VNodeVal)?.n?.let { scanListTotals(it) }
+    for (ch in vn.children) (ch as? ~Runtime.AlienVal.VNodeVal)?.n?.let { scanListTotals(it) }
   }
 
-"
-))
+" sb))
   ;; StateHolder.syncMountState, which keeps mount ids stable across renders by structural mount key.
-  (def- kt-noop-mount-sync ((rt str)) -> str
-    (cat
-      "  private fun syncMountState(vt: "
-      rt
-      "ValidatedViewTree, fullReset: Boolean): Boolean {
+  (def- kt-noop-mount-sync! ((app-name str) (sb !strbuf)) -> !strbuf
+    (kt-put! app-name "  private fun syncMountState(vt: ~Runtime.ValidatedViewTree, fullReset: Boolean): Boolean {
     val prevIds: Map<MountKey, Long> = if (fullReset) emptyMap() else baseMountIds
     if (fullReset) nextMountId = 0L
     val nextIds = java.util.TreeMap<MountKey, Long>()
     val nextSig = HashMap<Long, Pair<Boolean, HashSet<Long>>>()
-    fun walk(rootParentId: Long, root: "
-      rt
-      "AlienVNode?) {
+    fun walk(rootParentId: Long, root: ~Runtime.AlienVNode?) {
       if (root == null) return
-      val stack = java.util.ArrayList<Pair<Long, "
-      rt
-      "AlienVNode>>()
+      val stack = java.util.ArrayList<Pair<Long, ~Runtime.AlienVNode>>()
       stack.add(Pair(rootParentId, root))
       while (stack.isNotEmpty()) {
         val (pid, vn) = stack.removeAt(stack.size - 1)
@@ -813,9 +738,7 @@ public typealias "
         nextSig[id] = Pair(en, bs)
         var i = vn.children.size - 1
         while (i >= 0) {
-          val cv = (vn.children[i] as? "
-      rt
-      "AlienVal.VNodeVal)?.n
+          val cv = (vn.children[i] as? ~Runtime.AlienVal.VNodeVal)?.n
           if (cv != null) stack.add(Pair(id, cv))
           i -= 1
         }
@@ -829,8 +752,7 @@ public typealias "
     return changed
   }
 
-"
-))
+" sb))
   ;; StateHolder init block that boots, checks and commits the first view tree or records the fatal init error.
   (def- kt-noop-holder-init ((app-name str) (rt str) (ams str)) -> str
     (cat
@@ -887,57 +809,45 @@ public typealias "
 "
 ))
   ;; StateHolder revision and offered-height getters, Q4 rounding, event drain and viewport updates.
-  (def- kt-noop-viewport ((app-name str) (rt str)) -> str
-    (cat
-      "  public fun currentRevision(): Long = revision
+  (def- kt-noop-viewport! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-str! sb "  public fun currentRevision(): Long = revision
   public fun committedOfferedHeightQ4(): Int {
     val h = if (vpH > 0) vpH else 13504
     val y = kotlin.math.min(h, vpTop)
     val bot = kotlin.math.max(vpBot, vpKb)
     return kotlin.math.max(16, h - y - bot)
-"
-      (kt-round-q4)
-      "    if (sc <= lo.toDouble()) return lo
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (kt-round-q4)))
+           ((sb !strbuf) (strbuf-push-str! sb "    if (sc <= lo.toDouble()) return lo
     if (sc >= hi.toDouble()) return hi
     return sc.toInt()
   }
-"
-      (kt-drain-head)
-      "    } finally { draining = false }
-"
-      (kt-update-viewport-head)
-      "      if (fatalInitError != 0) return@enqueueDrain
-"
-      (kt-viewport-q4)
-      "      val firstMount = !hasCommittedTree
-      if (firstMount && nextViewEpoch >= "
-      rt
-      "ROLLOVER_LIMIT) return@enqueueDrain
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (kt-drain-head)))
+           ((sb !strbuf) (strbuf-push-str! sb "    } finally { draining = false }
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (kt-update-viewport-head)))
+           ((sb !strbuf) (strbuf-push-str! sb "      if (fatalInitError != 0) return@enqueueDrain
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (kt-viewport-q4))))
+      (kt-put! app-name "      val firstMount = !hasCommittedTree
+      if (firstMount && nextViewEpoch >= ~Runtime.ROLLOVER_LIMIT) return@enqueueDrain
       val hasNz = (profile != 0 && (slQ4 != 0 || srQ4 != 0 || kbQ4 != 0))
       try {
-        val ctx = "
-      rt
-      "ExecCtx(profile, effectiveCapMask, frozenStrPool)
+        val ctx = ~Runtime.ExecCtx(profile, effectiveCapMask, frozenStrPool)
         if (profile != 0) { ctx.chargeFuel(1L); ctx.chargeWork(10L + committedStateWork) }
-        val vt = validateSupportedViewTree("
-      rt
-      "validateViewTree(ctx, cb.entryView(ctx, committedState), false, hasNz))
+        val vt = validateSupportedViewTree(~Runtime.validateViewTree(ctx, cb.entryView(ctx, committedState), false, hasNz))
         val mountsChanged = syncMountState(vt, false)
         hasCommittedTree = true; if (firstMount) { committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L }
         revision += 1L; if (mountsChanged) uiRevision += 1L
         vpW = wQ4; vpH = hQ4; vpScale = scQ4; vpTop = stQ4; vpBot = sbQ4
         vpLeft = slQ4; vpRight = srQ4; vpKb = kbQ4
         liveListTotals = HashMap(); scanListTotals(vt.mainRoot)
-        publishSnap("
-      app-name
-      "RevisionSnapshot(storeInstanceId, revision, mountEpoch,
+        publishSnap(~RevisionSnapshot(storeInstanceId, revision, mountEpoch,
           committedViewEpoch, committedCodeEpoch, 0L, uiRevision, vt, committedState, profile, effectiveCapMask, frozenStrPool, frozenSchemaDesc, emptyList(), null))
-      } catch (_: "
-      rt
-      "AlienTrap) {}
+      } catch (_: ~Runtime.AlienTrap) {}
     }
-"
-))
+" sb)))
   ;; StateHolder event dispatch without an update function, plus timer and effect completion status codes.
   (def- kt-noop-dispatch ((app-name str) (rt str) (ams str)) -> str
     (cat
@@ -1180,21 +1090,20 @@ public class "
 "
 ))
   ;; Property lookup and size helpers plus BuildModifier for the reachable kinds (vm) and props (pm).
-  (def- kt-noop-modifiers ((app-name str) (vm i64) (pm i64)) -> str
-    (let ((has-cont (kt-bit? vm 15)) (has-txt (kt-bit? vm 16)) (has-ll (kt-bit? vm 512))
-          (has-bg (kt-any? pm 4194)) (has-tx (kt-any? pm 125829376)) (has-a11y (kt-any? pm 8594128896))
-          (need-max-rep (kt-bit? vm 783)))
-      (cat
-        (if (or has-txt has-bg) (kuc/emit-kotlin-rgba-helper app-name) "")
-        (if (or has-txt has-bg has-tx has-a11y) (kuc/emit-kotlin-i32-prop-helper app-name) "")
-        (if (or has-txt has-a11y) (kuc/emit-kotlin-str-prop-helper app-name) "")
-        (if need-max-rep (cat "\nprivate fun " app-name "MaxRepForWidth(w: Int): Int = " app-name "Runtime.maxRepHeightForWidth(w)\n") "")
-        (if has-ll (cat "
-private fun Modifier." app-name "BoundScrollHeight(fallbackMaxHQ4: Int): Modifier = this.layout { measurable, constraints ->
+  (def- kt-noop-modifiers! ((app-name str) (vm i64) (pm i64) (sb !strbuf)) -> !strbuf
+    (let* ((has-cont (kt-bit? vm 15)) (has-txt (kt-bit? vm 16)) (has-ll (kt-bit? vm 512))
+           (has-bg (kt-any? pm 4194)) (has-tx (kt-any? pm 125829376)) (has-a11y (kt-any? pm 8594128896))
+           (need-max-rep (kt-bit? vm 783))
+           ((sb !strbuf) (if (or has-txt has-bg) (strbuf-push-str! sb (kuc/emit-kotlin-rgba-helper app-name)) sb))
+           ((sb !strbuf) (if (or has-txt has-bg has-tx has-a11y) (strbuf-push-str! sb (kuc/emit-kotlin-i32-prop-helper app-name)) sb))
+           ((sb !strbuf) (if (or has-txt has-a11y) (strbuf-push-str! sb (kuc/emit-kotlin-str-prop-helper app-name)) sb))
+           ((sb !strbuf) (if need-max-rep (kt-put! app-name "\nprivate fun ~MaxRepForWidth(w: Int): Int = ~Runtime.maxRepHeightForWidth(w)\n" sb) sb))
+           ((sb !strbuf) (if has-ll (kt-put! app-name "
+private fun Modifier.~BoundScrollHeight(fallbackMaxHQ4: Int): Modifier = this.layout { measurable, constraints ->
   val c = if (constraints.hasBoundedHeight) constraints
   else {
     val widthVal = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth
-    val maxRep = " app-name "MaxRepForWidth(widthVal)
+    val maxRep = ~MaxRepForWidth(widthVal)
     val maxPx = kotlin.math.floor((kotlin.math.max(1, fallbackMaxHQ4) / 16.0) * density.toDouble() + 0.5).toInt().coerceAtLeast(1)
     val hi = maxPx.coerceAtLeast(constraints.minHeight).coerceAtMost(maxRep)
     androidx.compose.ui.unit.Constraints(constraints.minWidth, constraints.maxWidth, constraints.minHeight.coerceAtMost(hi), hi)
@@ -1202,21 +1111,19 @@ private fun Modifier." app-name "BoundScrollHeight(fallbackMaxHQ4: Int): Modifie
   val p = measurable.measure(c)
   layout(p.width, p.height) { p.placeRelative(0, 0) }
 }
-") "")
-        (if has-cont (cat "
-private fun " app-name "ChildAvailHQ4(vn: " app-name "Runtime.AlienVNode, availHQ4: Int): Int {
+" sb) sb))
+           ((sb !strbuf) (if has-cont (kt-put! app-name "
+private fun ~ChildAvailHQ4(vn: ~Runtime.AlienVNode, availHQ4: Int): Int {
   val s = vn.style
   val effMaxH = kotlin.math.max(s.minHQ4, s.maxHQ4)
   var h = if (s.hQ4 >= 0) s.hQ4.coerceIn(s.minHQ4, effMaxH) else availHQ4
   if (effMaxH < 536870911 && effMaxH < h) h = effMaxH
   return (h - (s.padTopQ4 + s.padBottomQ4)).coerceAtLeast(1)
 }
-") "")
-        "
+" sb) sb))
+           ((sb !strbuf) (kt-put! app-name "
 @Composable
-private fun "
-        app-name "BuildModifier(vn: " app-name
-        "Runtime.AlienVNode): Modifier {
+private fun ~BuildModifier(vn: ~Runtime.AlienVNode): Modifier {
   var mod: Modifier = Modifier
   val s = vn.style
   val effMaxW = kotlin.math.max(s.minWQ4, s.maxWQ4)
@@ -1231,34 +1138,31 @@ private fun "
     mod = mod.heightIn(min = if (s.minHQ4 > 0) (s.minHQ4 / 16f).dp else androidx.compose.ui.unit.Dp.Unspecified,
                        max = if (effMaxH < 536870911) (effMaxH / 16f).dp else androidx.compose.ui.unit.Dp.Unspecified)
   }
-"
-        (if has-tx (cat "  val scQ8 = " app-name "FindI32Prop(vn, 23, 256); val txQ4 = " app-name "FindI32Prop(vn, 24, 0)
-  val tyQ4 = " app-name "FindI32Prop(vn, 25, 0); val rotQ4 = " app-name "FindI32Prop(vn, 26, 0)
-  val op = " app-name "FindI32Prop(vn, 8, 255)
+" sb))
+           ((sb !strbuf) (if has-tx (kt-put! app-name "  val scQ8 = ~FindI32Prop(vn, 23, 256); val txQ4 = ~FindI32Prop(vn, 24, 0)
+  val tyQ4 = ~FindI32Prop(vn, 25, 0); val rotQ4 = ~FindI32Prop(vn, 26, 0)
+  val op = ~FindI32Prop(vn, 8, 255)
   if (scQ8 != 256 || txQ4 != 0 || tyQ4 != 0 || rotQ4 != 0 || (op in 0..254)) {
     val d = LocalDensity.current
     val sc = (if (scQ8 > 0) scQ8 else 256) / 256f
     mod = mod.graphicsLayer(alpha = if (op in 0..254) op / 255f else 1f, scaleX = sc, scaleY = sc,
       translationX = (txQ4 / 16f) * d.density, translationY = (tyQ4 / 16f) * d.density, rotationZ = rotQ4 / 16f)
-  }\n") "")
-        (if has-bg (kuc/emit-kotlin-bg-mod app-name) "") (if has-a11y (kuc/emit-kotlin-a11y-mod app-name) "")
-        "  if (s.padLeftQ4 != 0 || s.padTopQ4 != 0 || s.padRightQ4 != 0 || s.padBottomQ4 != 0) {
+  }\n" sb) sb))
+           ((sb !strbuf) (if has-bg (strbuf-push-str! sb (kuc/emit-kotlin-bg-mod app-name)) sb))
+           ((sb !strbuf) (if has-a11y (strbuf-push-str! sb (kuc/emit-kotlin-a11y-mod app-name)) sb))
+           ((sb !strbuf) (strbuf-push-str! sb "  if (s.padLeftQ4 != 0 || s.padTopQ4 != 0 || s.padRightQ4 != 0 || s.padBottomQ4 != 0) {
     val rtl = ((s.layoutFlags ushr 5) and 1) != 0
     val pL = if (rtl) s.padRightQ4 else s.padLeftQ4; val pR = if (rtl) s.padLeftQ4 else s.padRightQ4
     mod = mod.absolutePadding(left = (pL / 16f).dp, top = (s.padTopQ4 / 16f).dp, right = (pR / 16f).dp, bottom = (s.padBottomQ4 / 16f).dp)
   }
-"
-        (if has-a11y "  if (a11yHidden) mod = Modifier.clearAndSetSemantics {\n    invisibleToUser()\n    if (tid.isNotEmpty()) testTag = tid\n  }.then(mod)\n" "")
-        "  return mod\n}\n"
-)))
+"))
+           ((sb !strbuf) (if has-a11y (strbuf-push-str! sb "  if (a11yHidden) mod = Modifier.clearAndSetSemantics {\n    invisibleToUser()\n    if (tid.isNotEmpty()) testTag = tid\n  }.then(mod)\n") sb)))
+      (strbuf-push-str! sb "  return mod\n}\n")))
   ;; RootView composable that reports the viewport and safe insets, followed by the app entry point.
-  (def- kt-noop-root-view ((app-name str)) -> str
-    (cat
-      "
+  (def- kt-noop-root-view! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (kt-put! app-name "
 @Composable
-public fun "
-      app-name "RootView(holder: " app-name
-      "StateHolder) {
+public fun ~RootView(holder: ~StateHolder) {
   val snap = holder.uiSnap.value
   val mr = snap.tree.mainRoot
   val rev = snap.revision
@@ -1286,90 +1190,86 @@ public fun "
       Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(safeInsets)) {
         if (mr != null) {
           Box(modifier = Modifier.fillMaxSize(), propagateMinConstraints = true) {
-            "
-      app-name
-      "RenderNode(mr, holder, rev, me, availHQ4)
+            ~RenderNode(mr, holder, rev, me, availHQ4)
           }
         }
       }
     }
   }
 }
-"
-      (emit-kotlin-app-entry app-name)
-))
+" sb)))
+      (strbuf-push-str! sb (emit-kotlin-app-entry app-name))))
   ;; RenderNode composable with one branch per reachable vnode kind.
-  (def- kt-noop-render-node ((app-name str) (vm i64)) -> str
-    (let ((has-cont (kt-bit? vm 15)) (has-txt (kt-bit? vm 16)) (has-ll (kt-bit? vm 512))
-          (has-sp (kt-bit? vm 2048)))
-      (cat
-        "
+  (def- kt-noop-render-node! ((app-name str) (vm i64) (sb !strbuf)) -> !strbuf
+    (let* ((has-cont (kt-bit? vm 15)) (has-txt (kt-bit? vm 16)) (has-ll (kt-bit? vm 512))
+           (has-sp (kt-bit? vm 2048))
+           ((sb !strbuf) (kt-put! app-name "
 @Composable
-private fun "
-        app-name
-        "RenderNode(
-  vn: "
-        app-name "Runtime.AlienVNode, holder: " app-name
-        "StateHolder, rev: Long, mountEpoch: Long, availHQ4: Int
+private fun ~RenderNode(
+  vn: ~Runtime.AlienVNode, holder: ~StateHolder, rev: Long, mountEpoch: Long, availHQ4: Int
 ) {
-  val mod = "
-        app-name
-        "BuildModifier(vn)
+  val mod = ~BuildModifier(vn)
   when (vn.kind) {
-"
-        (if has-cont (cat "    0, 1, 2, 3 -> {
-      val kids = vn.children.mapNotNull { (it as? " app-name "Runtime.AlienVal.VNodeVal)?.n }
-      val childAvail = " app-name "ChildAvailHQ4(vn, availHQ4)
+" sb))
+           ((sb !strbuf) (if has-cont (kt-put! app-name "    0, 1, 2, 3 -> {
+      val kids = vn.children.mapNotNull { (it as? ~Runtime.AlienVal.VNodeVal)?.n }
+      val childAvail = ~ChildAvailHQ4(vn, availHQ4)
       val rtl = ((vn.style.layoutFlags ushr 5) and 1) != 0
-      " app-name "RenderContainer(vn, kids, mod, rtl) { for (cn in kids) " app-name "RenderNode(cn, holder, rev, mountEpoch, childAvail) }
-    }\n") "")
-        (if has-txt (cat "    4 -> {
-      val fg = " app-name "RgbaToColor(" app-name "FindI32Prop(vn, 2, 0x000000FF))
-      val fs = (" app-name "FindI32Prop(vn, 3, 224) / 16f).sp
-      val fw = FontWeight(" app-name "FindI32Prop(vn, 4, 400).coerceIn(100, 900))
-      val ta = when (" app-name "FindI32Prop(vn, 15, 0)) { 1 -> TextAlign.Center; 2 -> TextAlign.End; else -> TextAlign.Start }
-      val ml = " app-name "FindI32Prop(vn, 14, 0)
-      BasicText(text = " app-name "FindStrProp(vn, 100), modifier = mod,
+      ~RenderContainer(vn, kids, mod, rtl) { for (cn in kids) ~RenderNode(cn, holder, rev, mountEpoch, childAvail) }
+    }\n" sb) sb))
+           ((sb !strbuf) (if has-txt (kt-put! app-name "    4 -> {
+      val fg = ~RgbaToColor(~FindI32Prop(vn, 2, 0x000000FF))
+      val fs = (~FindI32Prop(vn, 3, 224) / 16f).sp
+      val fw = FontWeight(~FindI32Prop(vn, 4, 400).coerceIn(100, 900))
+      val ta = when (~FindI32Prop(vn, 15, 0)) { 1 -> TextAlign.Center; 2 -> TextAlign.End; else -> TextAlign.Start }
+      val ml = ~FindI32Prop(vn, 14, 0)
+      BasicText(text = ~FindStrProp(vn, 100), modifier = mod,
         style = TextStyle(color = fg, fontSize = fs, fontWeight = fw, textAlign = ta),
         maxLines = if (ml > 0) ml else Int.MAX_VALUE)
-    }\n") "")
-        (if has-ll (cat "    9 -> {
+    }\n" sb) sb))
+           ((sb !strbuf) (if has-ll (kt-put! app-name "    9 -> {
       val lazyPadV = vn.style.padTopQ4 + vn.style.padBottomQ4
       val lazyAvail = (availHQ4 - lazyPadV).coerceAtLeast(1)
       val lazyBoundHQ4 = if (vn.style.maxHQ4 < 536870911) kotlin.math.min(lazyAvail, (vn.style.maxHQ4 - lazyPadV).coerceAtLeast(1)) else lazyAvail
       val rowAvailHQ4 = vn.lazyItemHQ4.coerceAtLeast(1)
       key(mountEpoch, vn.listId) {
         val listState = rememberLazyListState()
-        LazyColumn(state = listState, modifier = mod." app-name "BoundScrollHeight(lazyBoundHQ4)) {
+        LazyColumn(state = listState, modifier = mod.~BoundScrollHeight(lazyBoundHQ4)) {
           items(count = vn.lazyTotal.toInt(), key = { idx -> \"${mountEpoch}:${vn.listId}:$idx\" }) { rowIdx ->
             val rvn = remember(rev, mountEpoch, vn.listId, rowIdx) { holder.renderRow(vn.listId, rowIdx.toLong(), rev).second }
             Box(modifier = Modifier.fillMaxWidth().height((vn.lazyItemHQ4 / 16f).dp), propagateMinConstraints = true) {
-              if (rvn != null) " app-name "RenderNode(rvn, holder, rev, mountEpoch, rowAvailHQ4)
+              if (rvn != null) ~RenderNode(rvn, holder, rev, mountEpoch, rowAvailHQ4)
             }
           }
         }
       }
-    }\n") "")
-        (if has-sp "    11 -> Spacer(modifier = mod)\n" "") "    else -> Box(modifier = mod)\n  }\n}\n"
-)))
-  ;; Emit the complete ultra-lean pure-display noop-update <AppName>Ui.kt file, one helper call per section.
+    }\n" sb) sb))
+           ((sb !strbuf) (if has-sp (strbuf-push-str! sb "    11 -> Spacer(modifier = mod)\n") sb)))
+      (strbuf-push-str! sb "    else -> Box(modifier = mod)\n  }\n}\n")))
+  ;; Emit the complete ultra-lean pure-display noop-update <AppName>Ui.kt file into one buffer, one step per section.
   (def emit-kotlin-noop-ui ((app-name str) (pkg str) (prof i64) (pol i64) (mf nf/MirFeatures)) -> str
     (let* ((vm (nf/mirfeatures-vnode-mask mf)) (pm (nf/mirfeatures-prop-mask mf))
-           (rt (cat app-name "Runtime.")) (ams (cat rt "AmStatus.")))
-      (cat
-        (kt-noop-imports pkg vm pm)
-        (kt-noop-types app-name rt)
-        (emit-kotlin-validate-vnode app-name prof pol mf)
-        (kt-noop-holder-state app-name rt)
-        (kt-noop-mount-sync rt)
-        (kt-noop-holder-init app-name rt ams)
-        (kt-noop-viewport app-name rt)
-        (kt-noop-dispatch app-name rt ams)
-        (kt-noop-migrate app-name rt ams)
-        (kt-noop-holder-tail app-name rt ams)
-        (kt-noop-modifiers app-name vm pm)
-        (kuc/emit-kotlin-layout-boxes app-name mf)
-        (if (kt-bit? vm 15) (kuc/emit-kotlin-compose-container app-name mf) "")
-        (kt-noop-root-view app-name)
-        (kt-noop-render-node app-name vm)
-))))
+           (rt (cat app-name "Runtime.")) (ams (cat rt "AmStatus."))
+           (boxes (kuc/emit-kotlin-layout-boxes app-name mf))
+           (cont (if (kt-bit? vm 15) (kuc/emit-kotlin-compose-container app-name mf) ""))
+           ;; Text of the optional parts (containers, text, lazy lists, styled props), each rounded up.
+           (opt (fx+ (fx+ (if (kt-bit? vm 271) 1180 0) (if (kt-bit? vm 16) 1400 0))
+                     (fx+ (if (kt-bit? vm 512) 1990 0) (if (fx= pm 0) 0 3040))))
+           ;; Room for the whole file, so the buffer never grows: fixed text, at most 180 names, then the other strings.
+           (cap (fx+ (fx+ 28400 (fx* 180 (len app-name))) (fx+ (fx+ opt (len pkg)) (fx+ (len boxes) (len cont))))))
+      (strbuf-to-str
+        (let* (((sb !strbuf) (kt-noop-imports! pkg vm pm (strbuf-new cap)))
+               ((sb !strbuf) (kt-noop-types! app-name sb))
+               ((sb !strbuf) (strbuf-push-str! sb (emit-kotlin-validate-vnode app-name prof pol mf)))
+               ((sb !strbuf) (kt-noop-holder-state! app-name sb))
+               ((sb !strbuf) (kt-noop-mount-sync! app-name sb))
+               ((sb !strbuf) (strbuf-push-str! sb (kt-noop-holder-init app-name rt ams)))
+               ((sb !strbuf) (kt-noop-viewport! app-name sb))
+               ((sb !strbuf) (strbuf-push-str! sb (kt-noop-dispatch app-name rt ams)))
+               ((sb !strbuf) (strbuf-push-str! sb (kt-noop-migrate app-name rt ams)))
+               ((sb !strbuf) (strbuf-push-str! sb (kt-noop-holder-tail app-name rt ams)))
+               ((sb !strbuf) (kt-noop-modifiers! app-name vm pm sb))
+               ((sb !strbuf) (strbuf-push-str! sb boxes))
+               ((sb !strbuf) (strbuf-push-str! sb cont))
+               ((sb !strbuf) (kt-noop-root-view! app-name sb)))
+          (kt-noop-render-node! app-name vm sb))))))
