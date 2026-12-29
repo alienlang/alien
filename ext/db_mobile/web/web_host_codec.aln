@@ -50,7 +50,7 @@
 
   ;; Write a 32-bit unsigned little-endian integer v to ptr+off.
   (def write-u32-le! ((ptr int) (off i64) (v i64)) -> i64 !ffi
-    (ffi-write-i32 ptr off (fx- (fxxor (fxand v 4294967295) 2147483648) 2147483648)) 0)
+    (ffi-write-i32 ptr off (fxshr (fxshl v 29) 29)) 0)
 
   ;; Copy n bytes from src+soff into dst+doff, returning 0 so callers can end on it.
   (def copy-b! ((dst int) (doff i64) (src int) (soff i64) (i i64) (n i64)) -> i64 !ffi
@@ -465,7 +465,7 @@
       (find-seg-loop slot (fx+ 96 (fx* (read-u16 slot 88) 12)) (read-u16 slot 90) nm-ptr nlen out)))
 
   ;; 64 KiB blocks covering a v2 payload, and the parsed-header record both ADMS versions return.
-  (def- adms-blocks ((pay-len i64)) -> i64 (if (fx= pay-len 0) 0 (fxshr (fx+ pay-len 65535) 16)))
+  (def- adms-blocks ((pay-len i64)) -> i64 (fxshr (fx+ pay-len 65535) 16))
   (def- adms-out ((out int) (ver i64) (nb i64) (ft-len i64) (pay-len int)) -> i64 !ffi
     (write-u32-le! out 0 ver) (write-u32-le! out 4 nb) (write-u32-le! out 8 ft-len)
     (write-u64 out 16 pay-len))
@@ -526,8 +526,8 @@
              (offs-off (read-u32 de 16)) (end-off (read-u32 de 20))
              (exp-offs (fx+ pk-off (fx* nrows 8))) (data-start (fx+ exp-offs (fx* (fx+ nrows 1) 4))))
         (if (or (fx<= tid prev-tid) (fx> tid 2147483647) (fx> nrows 1000000)
-                (not (fx= pk-off prev-end)) (not (fx= offs-off exp-offs)) (fx> data-start end-off)
-                (fx> end-off pay-len) (fx< (fx- end-off data-start) (fx* nrows 2)))
+                (not (fx= pk-off prev-end)) (not (fx= offs-off exp-offs))
+                (fx> end-off pay-len) (fx< end-off (fx+ data-start (fx* nrows 2))))
           -1
           (progn (write-i64 out 0 tid) (copy-b! out 8 de 8 0 16))))))
 

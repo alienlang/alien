@@ -98,7 +98,7 @@
                                  (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? out) (fx< out-cap 20)
             (not (fixnump cur-end)) (not (fixnump next-first)) (not (fixnump dur-front))
-            (fx< cur-end 0) (fx< next-first 0) (fx< dur-front 0)) -1
+            (fx< (fxor cur-end (fxor next-first dur-front)) 0)) -1
       (let* ((more (not (fx= has-next 0)))
              (req (if more (if (fx> next-first 0) (fx- next-first 1) 0) dur-front))
              (end (cond (more req) ((fx> cur-end 0) cur-end) (t -1))))
