@@ -330,15 +330,18 @@
       (run-tasks-loop (cdr rs) cfg rep (cons (make-task cfg (est-cost (get cfg "prof") (pgc/run-base id) wsfx) (cat "r:" id ":" (str rep))
                                        (cons bin (pgm/remap-awfy-args (get cfg "awfy-dir") (get cfg "root") (pgc/subst-args cfg (at r 3) rep nil)))
                                        env (if from-root (get cfg "root") (get cfg "work")) t pin nil) acc)))))
-;; RSS scenario tasks (unmeasured by perf; multi-worker ACR pins to 4 physical cores).
-(def- rss-tasks ((cfg any) (rs (list any)) (acc (list any))) -> (list any) (if (null rs) (reverse acc) (let* ((r (car rs)) (id (at r 0)) (bk (at r 2))
+;; Repetitions of RSS scenario id. The ~2 MiB rss_lib_trim process moves by more than 10% between runs of one binary, so it reports the median of 5.
+(def- rss-reps ((id str)) -> i64 (if (equal id "rss_lib_trim") 5 1))
+;; RSS scenario tasks r:<id>:<rep> from repetition rep on (unmeasured by perf; multi-worker ACR pins to 4 physical cores).
+(def- rss-tasks ((cfg any) (rs (list any)) (rep i64) (acc (list any))) -> (list any) (cond ((null rs) (reverse acc))
+    ((fx> rep (rss-reps (at (car rs) 0))) (rss-tasks cfg (cdr rs) 1 acc)) (t (let* ((r (car rs)) (id (at r 0)) (bk (at r 2))
            (mw-cpus (cond ((fx>= (len (get cfg "mw-cpus")) 4) (get cfg "mw-cpus"))
                           ((fx>= (len (get cfg "cpus")) 4) (get cfg "cpus")) (t (get cfg "phys-cpus"))))
            (pin (if (pgc/multi-worker-env-p (at r 4)) (multi-cpu-mask mw-cpus 4 "") t)))
       (if (or (and (equal bk "lib_trim_host") (null (get cfg "lib-trim-bin")))
-              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) (rss-tasks cfg (cdr rs) acc)
-        (rss-tasks cfg (cdr rs) (cons (make-task cfg 500000 (cat "r:rss_" id) (cons (run-bin cfg bk nil) (at r 3))
-                                    (at r 4) (get cfg "work") nil pin nil) acc))))))
+              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) (rss-tasks cfg (cdr rs) 1 acc)
+        (rss-tasks cfg rs (fx+ rep 1) (cons (make-task cfg 500000 (cat "r:" id ":" (str rep)) (cons (run-bin cfg bk nil) (at r 3))
+                                    (at r 4) (get cfg "work") nil pin nil) acc)))))))
 ;; Result absorption (PMU, GC, RSS, Cachegrind, DevLoop, Sizes, Formats, Invariants)
 ;; True when path exists as a non-empty regular file.
 (def- nonempty-p ((path str)) -> bool (!fs-ro !try) (and (sh/file-p path) (fx> (sh/file-size path) 0)))
@@ -413,14 +416,15 @@
                      (t (let ((st2 (absorb-gc cfg (absorb-pmu cfg st tid mb r nil nil) id (cat (at r 2) "\n" (at r 3)))))
                           (put st2 "samples" (pgm/add-sample (get st2 "samples") (cat mb ".median_us") (pgm/result-field (at r 2) "median_us"))))))
                    res (cdr ids) rep))))
-;; Absorbs live /proc/self RSS scenario results.
-(def- absorb-rss-runs ((cfg any) (st any) (res any) (rs (list any))) -> any (if (null rs) st (let* ((e (car rs))
-           (id (at e 0)) (bk (at e 2)) (fields (at e 5)) (r (get res (cat "r:rss_" id))))
+;; Absorbs live /proc/self RSS scenario results, one sample per repetition; any missing or failed repetition is an error.
+(def- absorb-rss-runs ((cfg any) (st any) (res any) (rs (list any)) (rep i64)) -> any (cond ((null rs) st)
+    ((fx> rep (rss-reps (at (car rs) 0))) (absorb-rss-runs cfg st res (cdr rs) 1)) (t (let* ((e (car rs))
+           (id (at e 0)) (bk (at e 2)) (fields (at e 5)) (r (get res (cat "r:" id ":" (str rep)))))
       (absorb-rss-runs cfg (cond ((or (and (equal bk "lib_trim_host") (null (get cfg "lib-trim-bin")))
-                              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) st) ((null r) (pgm/add-err st (cat "mem." id ": no result")))
+                              (and (equal bk "lib_rss_host") (null (get cfg "lib-rss-bin")))) st) ((null r) (pgm/add-err st (cat "mem." id " rep " (str rep) ": no result")))
                          ((or (not (fx= (at r 1) 0)) (not (pgm/verified-p (at r 2))))
-                          (pgm/add-err st (cat "mem." id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3))))))
-                         (t (absorb-rss-fields st id (at r 2) fields))) res (cdr rs)))))
+                          (pgm/add-err st (cat "mem." id " rep " (str rep) " failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3))))))
+                         (t (absorb-rss-fields st id (at r 2) fields))) res rs (fx+ rep 1))))))
 ;; Extracts each RSS RESULT field into samples.
 (def- absorb-rss-fields ((st any) (id str) (out str) (fs (list str))) -> any (if (null fs) st (let* ((f (car fs)) (v (pgm/result-field out f)))
       (absorb-rss-fields (if (fx> v 0) (put st "samples" (pgm/add-sample (get st "samples") (cat "mem." id "." f) v))
@@ -700,8 +704,8 @@
          (res2 (run-task-batch cfg (run-tasks cfg 1)))
          (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg (at lk-rss 1) res2 (pgc/run-ids (get cfg "runs")) 1) res2 1))
          (st3 (extra-reps cfg st2 2)) (fr (fsync-rss-bins cfg (get cfg "rss-runs") st3))
-         (res-rss (run-task-batch cfg (rss-tasks cfg (at fr 0) nil)))
-         (st4 (absorb-rss-runs cfg (at fr 1) res-rss (at fr 0))) (st5 (run-and-absorb-cg cfg st4))
+         (res-rss (run-task-batch cfg (rss-tasks cfg (at fr 0) 1 nil)))
+         (st4 (absorb-rss-runs cfg (at fr 1) res-rss (at fr 0) 1)) (st5 (run-and-absorb-cg cfg st4))
          (st5b (pgm/run-and-absorb-solo-rss cfg st5 solo-cs 1 (get cfg "reps")))
          (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg (cis/measure cfg (pgmc/measure cfg st6)))))
     ;; Phase 3: sizes, multi-target format validation, and invariants.
@@ -1316,7 +1320,7 @@
       ((and (not (equal mi-raw "")) (or (equal mi-c "") (not (safe-file-p mi-c))))
        (fail-early o argv (cat "--mini-file does not name an existing readable file: " mi-raw)))
       ((and (get o "heavy") (not (equal (get o "mode") "full"))) (fail-early o argv "--heavy needs --full"))
-      ((get o "self-test") (let ((r1 (pgst/self-test)) (r2 (pgtst/self-test))) (if (and (fx= r1 0) (fx= r2 0)) (progn (print "[PASS] check_perf_guard --self-test") 0)
+      ((get o "self-test") (let ((r1 (pgst/self-test rss-tasks absorb-rss-runs)) (r2 (pgtst/self-test))) (if (and (fx= r1 0) (fx= r2 0)) (progn (print "[PASS] check_perf_guard --self-test") 0)
                                    (progn (print (cat "[FAIL] check_perf_guard --self-test: " (str r1) " in selftest.aln, " (str r2) " in tradeoff_selftest.aln. They are the `[FAIL]` lines above, apart from sample reports with a metric name and numbers")) 2))))
       ((get o "score-tradeoff") (run-score-tradeoff o)) ((not (equal (get o "compare-base") "")) (let ((tr (xa-try (lambda () -> i64
                            (pgr/compare-reports (get o "compare-base") (get o "compare-head"))))))

@@ -1687,7 +1687,42 @@
                                (run-floors-json-out-guard-body td run-bin lib-dir script))))))
              (ok (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
         (->> f (st-check ok "safe-json-out-p blocks bench/multicore/floors.json (direct, parse-error fail-early, and symlink) in isolated temp cwd without mutating it")))))
-  ;; Runs all self-test suites and returns total failure count.
-  (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let* ((tbin (sh/which "taskset")) (pin (pin-state (if (stringp tbin) tbin "") (first-cpus (pgm/all-phys-cpus) 3))) (f (test-probe-pin (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles pin (test-stage2-bimodal pin (test-phase1-and-mode-compat (test-stage2-phase pin (test-solo-stage2 pin (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))))))))))))))))
+  ;; Fake results for RSS tasks ts, one RSS value of vs each (9999 past the end). Task `bad` fails by `how`: "drop", "rc", "verify" or a field name to leave out.
+  (def- rss-fake-res ((ts (list any)) (vs (list i64)) (bad str) (how str) (acc any)) -> any (if (null ts) acc
+      (let* ((tid (at (car ts) 1)) (b (equal tid bad)) (v (if (pairp vs) (car vs) 9999))
+             (fld (lambda ((k str) (n i64)) -> str (if (and b (equal how k)) "" (cat " " k "=" (str n)))))
+             (out (cat "RESULT x" (fld "peak_hwm_kb" (fx+ 48000 v)) (fld "post_exit_rss_kb" v) (fld "steady_rss_kb" v) (fld "mid_rss_kb" v)
+                       (fld "idle_rss_kb" v) (fld "private_dirty_kb" (fx- v 1000))
+                       (if (and b (equal how "verify")) " verify=BAD\n" " verify=OK\n"))))
+        (rss-fake-res (cdr ts) (cdr vs) bad how (if (and b (equal how "drop")) acc (put acc tid (vec tid (if (and b (equal how "rc")) 1 0) out "" 1)))))))
+  ;; True when every way to break any one repetition in ts is an error of the guard.
+  (def- rss-rep-faults-p ((absorb any) (cfg any) (rs (list any)) (ts (list any)) (vs (list i64)) (bads (list any)) (hows (list str))) -> bool
+    (cond ((null bads) t) ((null hows) (rss-rep-faults-p absorb cfg rs ts vs (cdr bads) (list "drop" "rc" "verify" "peak_hwm_kb" "post_exit_rss_kb" "private_dirty_kb")))
+      ((null (get (absorb cfg (map "samples" (make-map) "errors" nil) (rss-fake-res ts vs (at (car bads) 1) (car hows) (make-map)) rs 1) "errors")) nil)
+      (t (rss-rep-faults-p absorb cfg rs ts vs bads (cdr hows)))))
+  ;; Runs the guard's own rss-tasks and absorb-rss-runs on rss_lib_trim between two other scenarios: 1, 5 and 1 tasks and samples, each under its own
+  ;; name, the exact median, and an error for any bad repetition.
+  (def- test-rss-lib-trim-reps ((tasks any) (absorb any) (f i64)) -> i64 !io
+    (let* ((cfg (map "work" "/w" "cpus" nil "mw-cpus" nil "phys-cpus" nil "is-darwin" nil "host-target" "x86-64-linux" "lib-trim-bin" "/w/lib_trim_host" "lib-rss-bin" "/w/lib_rss_host"))
+           (trim (list (pgc/find-build (pgc/rss-runs) "rss_lib_trim"))) (t-trim (tasks cfg trim 1 nil)) (v-trim (list 2116 2244 2100 1988 2044))
+           (rs (cons (pgc/find-build (pgc/rss-runs) "rss_arena_stream") (append trim (list (pgc/find-build (pgc/rss-runs) "rss_jpeg_12mp")))))
+           (ts (tasks cfg rs 1 nil)) (vs (cons 1536 (append v-trim (list 3540))))
+           (res (rss-fake-res ts vs "" "" (make-map))) (st (absorb cfg (map "samples" (make-map) "errors" nil) res rs 1)) (sm (get st "samples"))
+           (row (lambda ((fd str)) -> (vec any) (let ((id (cat "mem.rss_lib_trim." fd))) (pgv/make-row (make-map) (map id 2060) id (get sm id) (map "perf-ok" t "quiet-ok" t)))))
+           (r-hwm (row "peak_hwm_kb")) (r-post (row "post_exit_rss_kb")) (r-dirty (row "private_dirty_kb"))
+           (js (pgr/report-json-v2 (make-map) "quick" t "PASS" nil (list r-post) pgc/app-row-p)))
+      (->> f (st-check (and (fx= (len ts) 7) (all-members-p (list "r:rss_arena_stream:1" "r:rss_lib_trim:1" "r:rss_lib_trim:2" "r:rss_lib_trim:3" "r:rss_lib_trim:4"
+                                                                      "r:rss_lib_trim:5" "r:rss_jpeg_12mp:1") (map-keys res)))
+                       "rss_lib_trim runs 5 repetitions under distinct task ids, and the scenarios before and after it run once")
+        (st-check (and (null (get st "errors")) (fx= (map-len sm) 10) (equal (get sm "mem.rss_arena_stream.steady_rss_kb") (list 1536))
+                       (equal (reverse (get sm "mem.rss_lib_trim.post_exit_rss_kb")) v-trim) (equal (get sm "mem.rss_jpeg_12mp.idle_rss_kb") (list 3540)))
+                  "rss_lib_trim absorbs its own 5 samples, and the scenarios before and after it absorb their own single sample")
+        (st-check (and (null (get st "errors")) (fx= (at r-post 2) 2100) (fx= (at r-hwm 2) 50100) (fx= (at r-dirty 2) 1100)
+                       (fx= (at r-post 7) 5) (fx= (at r-hwm 7) 5) (fx= (at r-dirty 7) 5) (s/contains js "\"value\":2100,") (s/contains js "\"samples\":5"))
+                  "rss_lib_trim reports the exact median of 5 samples (2100 of 2116, 2244, 2100, 1988, 2044) for every field")
+        (st-check (rss-rep-faults-p absorb cfg trim t-trim v-trim t-trim (list "drop" "rc" "verify" "peak_hwm_kb" "post_exit_rss_kb" "private_dirty_kb"))
+                  "rss_lib_trim fails closed when any repetition is missing, fails, is unverified or lacks a field"))))
+  ;; Runs all self-test suites and returns total failure count. Takes the guard's private rss-tasks and absorb-rss-runs so the RSS test runs the real code.
+  (def self-test ((rss-tasks any) (absorb-rss any)) -> i64 (!io !fs-ro !fs !exec !actors !try)
+    (let* ((tbin (sh/which "taskset")) (pin (pin-state (if (stringp tbin) tbin "") (first-cpus (pgm/all-phys-cpus) 3))) (f (test-rss-lib-trim-reps rss-tasks absorb-rss (test-probe-pin (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles pin (test-stage2-bimodal pin (test-phase1-and-mode-compat (test-stage2-phase pin (test-solo-stage2 pin (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))))))))))
       (print (if (fx= f 0) "check_perf_guard self-test: ALL PASSED" (cat "check_perf_guard self-test: " (str f) " FAILED"))) f)) )
