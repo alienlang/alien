@@ -45,5 +45,6 @@
         (same! "a field of ones" (ba/fld obj "R.p") 18446744073709551615)
         (same! "the bytes before the field" (ba/rd obj 8) 0)
         (x-free obj)
+        (ba/bridge-unload!)
         (print "BRIDGE_ACCESS_SELFTEST_OK")
         0))))

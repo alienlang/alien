@@ -1,30 +1,23 @@
 ;;; tests/ml/fixtures/m12_bh5_cuda_driver.aln -- Pure-Alien fault-injected host-side CUDA ordering
-;;; and resource ownership suite (50 cases; retires tests/ml/fixtures/m12_bh5_cuda_driver.c).
+;;; and resource ownership suite (50 cases). m12_bh5_cuda_runtime.aln has the session under test and its driver functions.
+;;; Usage: m12_bh5_cuda_driver <bridge table> <case> ordinary|tagged
+;;; The last argument says which handles and device addresses the session gives out.
 
 (import str :as s)
+(import whitebox_kit :only (text))
+(import m12_bh5_cuda_runtime)
 
 (extern-c c-setenv "setenv" ((k c-str) (v c-str) (ov i32)) -> i32)
-(extern-c bh5-new "bh5_shim_new" () -> c-ptr)
-(extern-c bh5-teardown "bh5_shim_teardown" ((st c-ptr) (mode i32)) -> void)
-(extern-c bh5-complete "bh5_shim_complete" () -> void)
-(extern-c bh5-free "bh5_shim_free" ((st c-ptr)) -> void)
-(extern-c bh5-get "bh5_shim_get" ((st c-ptr) (k i32)) -> i64)
-(extern-c bh5-set "bh5_shim_set" ((st c-ptr) (k i32) (v i64)) -> void)
-(extern-c bh5-code "bh5_shim_code" () -> c-ptr)
-(extern-c bh5-msg "bh5_shim_msg" () -> c-ptr)
-(extern-c bh5-call "bh5_shim_call" ((st c-ptr) (op i32) (a i64) (b i64)) -> i64)
 
 ;; Fails closed with message when ok is false.
 (def- check! ((ok bool) (msg str)) -> bool !io
   (if ok t (progn (print-err (cat "BH5_CUDA_DRIVER FAIL: " msg)) (error msg))))
 
-;; Returns current error code string from the C shim.
-(def- err-code () -> str !ffi
-  (or (ffi-read-cstr (bh5-code) 63) ""))
+;; Error code that the last operation left.
+(def- err-code () -> str !ffi (text (bh5-code) 64))
 
-;; Returns current error message string from the C shim.
-(def- err-msg () -> str !ffi
-  (or (ffi-read-cstr (bh5-msg) 255) ""))
+;; Its error message.
+(def- err-msg () -> str !ffi (text (bh5-msg) 256))
 
 ;; Captures one graph with a freed allocation and asserts pool/live counts.
 (def- capture! ((st int)) -> i64 (!io !ffi)
@@ -128,8 +121,8 @@
     (progn (bh5-set st 11 1) (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "1" 1) 0) "setenv"))
     nil)
   (bh5-set st 4 (if rec-err? 1 0))
-  (let ((h0 (bh5-call st 19 4 0))
-        (h1 (bh5-call st 19 4 0)))
+  (let ((h0 (bh5-tensor st 4))
+        (h1 (bh5-tensor st 4)))
     (check! (and (not (= h0 0)) (not (= h1 0))) "alloc two slots")
     (check! (fx= (bh5-call st 11 h0 h1) 0) "bucket allreduce fails")
     (cond
@@ -168,8 +161,8 @@
 (def- test-ring-fallback! ((st int)) -> bool (!io !ffi)
   (bh5-call st 9 3 0)
   (bh5-set st 9 1)
-  (let ((h0 (bh5-call st 19 4 0))
-        (h1 (bh5-call st 19 4 0))
+  (let ((h0 (bh5-tensor st 4))
+        (h1 (bh5-tensor st 4))
         (ring (bh5-get st 28)))
     (check! (and (not (= h0 0)) (not (= h1 0))) "alloc two slots")
     (fallback-loop! st h0 h1 0 ring)
@@ -183,9 +176,9 @@
   (check! (fx= (bh5-call st 13 4096 0) 1) "initial 4096 ws")
   (bh5-set st 6 1)
   (check! (fx= (bh5-call st 13 2097152 0) 0) "large ws OOM")
-  (check! (and (equal (err-code) "ERR_OOM") (fx= (bh5-get st 29) 0) (fx= (bh5-get st 12) 0)) "OOM released old ws")
+  (check! (and (equal (err-code) "ERR_OOM") (= (bh5-workspace st) 0) (fx= (bh5-get st 12) 0)) "OOM released old ws")
   (check! (fx= (bh5-call st 13 4096 0) 1) "retry 4096 ws succeeds")
-  (check! (and (not (fx= (bh5-get st 29) 0)) (fx>= (bh5-get st 30) 4096) (fx= (bh5-get st 12) 1)) "ws live")
+  (check! (and (not (= (bh5-workspace st) 0)) (fx>= (bh5-get st 30) 4096) (fx= (bh5-get st 12) 1)) "ws live")
   (bh5-call st 14 0 0)
   t)
 
@@ -200,7 +193,7 @@
 (def- arm-ring! ((st int)) -> bool (!io !ffi)
   (bh5-call st 9 2 0)
   (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "50" 1) 0) "setenv")
-  (let ((h0 (bh5-call st 19 4 0)) (h1 (bh5-call st 19 4 0)))
+  (let ((h0 (bh5-tensor st 4)) (h1 (bh5-tensor st 4)))
     (check! (and (fx= (bh5-call st 11 h0 h1) 0) (fx= (bh5-get st 16) 1)) "bucket reaches pack error")
     (bh5-call st 20 h0 0)
     (bh5-call st 20 h1 0)
@@ -244,7 +237,7 @@
 ;; Cases: flat-oom-graph (default stream stuck) and flat-oom-shutdown (comm stream stuck, no graph pre-drain).
 (def- test-flat-oom! ((st int) (graph? bool)) -> bool (!io !ffi)
   (arm-ring! st)
-  (let ((h0 (bh5-call st 19 200000 0)) (h1 (bh5-call st 19 200000 0)))
+  (let ((h0 (bh5-tensor st 200000)) (h1 (bh5-tensor st 200000)))
     (bh5-set st 6 1)
     (check! (and (fx= (bh5-call st 11 h0 h1) 0) (equal (err-code) "ERR_OOM")) "flat buffer growth fails")
     (check! (and (fx= (bh5-get st 35) 0) (fx= (bh5-get st 36) 1)) "ring outlives flat buffer")
@@ -276,7 +269,7 @@
 (def- test-sync-error! ((st int) (null? bool) (aux? bool) (bad i64) (devs i64)) -> bool (!io !ffi)
   (bh5-call st 18 0 0)
   (if null? (bh5-call st 24 0 0) (bh5-call st 23 0 0))
-  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (bh5-call st 20 (bh5-tensor st 4) 0)
   (bh5-set st 39 bad)
   (if (fx= bad 6) (bh5-call st 26 0 0) 0)
   (if aux?
@@ -308,7 +301,7 @@
   (if (fx= kind 1) (capture! st) 0)
   (bh5-call st 18 0 0)
   (bh5-call st 27 0 0)
-  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (bh5-call st 20 (bh5-tensor st 4) 0)
   (if (fx= kind 0) (bh5-call st 24 0 0) 0)
   (if (fx= kind 1) (bh5-set st 38 4) nil)
   (if (fx>= kind 2) (bh5-set st 42 1) nil)
@@ -325,7 +318,7 @@
 ;; event can prove the session busy. Its workspace and module stay even once the event is ready.
 (def- test-colred-poisoned! ((st int) (kind i64)) -> bool (!io !ffi)
   (bh5-call st 23 0 0)
-  (bh5-call st 20 (bh5-call st 19 4 0) 0)
+  (bh5-call st 20 (bh5-tensor st 4) 0)
   (bh5-call st 28 (if (fx= kind 1) 0 1) 0)
   (bh5-set st 38 (if (fx= kind 0) 1 0))
   (bh5-set st 20 1)
@@ -334,7 +327,7 @@
 
 ;; Case: ext-free-sync-error. A freed DLPack import runs its deleter only after a successful sync.
 (def- test-ext-free! ((st int)) -> bool (!io !ffi)
-  (let ((h0 (bh5-call st 29 0 0)) (h1 (bh5-call st 29 0 0)))
+  (let ((h0 (bh5-tensor st 0)) (h1 (bh5-tensor st 0)))
     (check! (and (not (= h0 0)) (not (= h1 0))) "import two tensors")
     (bh5-call st 20 h0 0)
     (check! (and (fx= (bh5-get st 54) 1) (fx= (bh5-get st 20) 0)) "a drained import is returned once")
@@ -352,8 +345,8 @@
 (def- test-adopted! ((st int) (kind i64)) -> bool (!io !ffi)
   (capture! st)
   (bh5-call st 18 0 0)
-  (bh5-call st 20 (bh5-call st 19 4 0) 0)
-  (check! (not (= (bh5-call st 29 0 0) 0)) "import a tensor")
+  (bh5-call st 20 (bh5-tensor st 4) 0)
+  (check! (not (= (bh5-tensor st 0) 0)) "import a tensor")
   (bh5-call st 30 (if (fx= kind 2) 1 0) (if (fx= kind 4) 1 0))
   (cond
     ((fx= kind 5) (bh5-call st 32 0 0))
@@ -391,7 +384,7 @@
   (bh5-call st 9 4 0)
   (bh5-set st 9 1)
   (check! (fx= (c-setenv "ALIEN_ML_NCCL_TIMEOUT_MS" "1" 1) 0) "setenv")
-  (let ((h0 (bh5-call st 19 4 0)) (h1 (bh5-call st 19 4 0)))
+  (let ((h0 (bh5-tensor st 4)) (h1 (bh5-tensor st 4)))
     (check! (and (fx= (bh5-call st 11 h0 h1) 1) (fx= (bh5-get st 31) 1)) "first pageable bucket uses slot 0")
     (bh5-set st 9 0)
     (check! (and (fx= (bh5-call st 11 h0 h1) 0) (fx= (bh5-call st 11 h0 h1) 0) (equal (err-code) "ERR_DIST_TIMEOUT")
@@ -477,11 +470,12 @@
     (t nil)))
 
 ;; Dispatches one named case and checks leak-free teardown.
-(def main () -> i64 (!io !ffi)
+(def main () -> i64 (!io !ffi !fs-ro)
   (let* ((av (sys-argv))
-         (tname (if (and (not (null av)) (not (null (cdr av))) (null (cdr (cdr av)))) (car (cdr av)) "")))
-    (check! (fx> (len tname) 0) "argc == 2")
-    (let ((st (bh5-new)))
+         (tname (if (fx= (len av) 4) (nth 2 av) "")))
+    (check! (fx> (len tname) 0) "argc == 4")
+    (check! (member (nth 3 av) (list "ordinary" "tagged")) "ordinary or tagged addresses")
+    (let ((st (bh5-new (nth 1 av) (equal (nth 3 av) "tagged"))))
       (check! (not (= st 0)) "state_new")
       (if (stuck-case! st tname)
         t

@@ -1,0 +1,185 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/wukong_probe/stand_in.aln
+;;; The CUDA functions that driver.aln calls, for hosts without a GPU. Every handle and device address has the top byte 0xb4 of an
+;;; ARM64 tag and works only with all of its bits. A launch is judged by the guards that the PTX of its kernel states, and only the
+;;; forward kernel also computes something. This shows that the driver passes what it means to, and nothing about a GPU or the PTX.
+;;; No function here destroys anything, because the driver looks up none that does.
+
+(module wukong_probe.stand_in
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export open! functions guards calls digest)
+
+  (extern-c c-strstr "strstr" ((text c-ptr) (part c-str)) -> c-ptr)
+
+  ;; Tallies: the host memory behind the device blocks, how many of these there are, the PTX text of the module, the guards that a
+  ;; launch violated, all calls so far, and their digest.
+  (def- memory () -> i64 0)
+  (def- blocks () -> i64 1)
+  (def- image () -> i64 2)
+  (def- violated () -> i64 3)
+  (def- called () -> i64 4)
+  (def- trace () -> i64 5)
+
+  ;; The tagged address with low part a, and the handles of the context, the module and kernel number i.
+  (def- tagged ((a i64)) -> int (+ 12970366926827028480 a))
+  (def- context () -> int (tagged 131072))
+  (def- module-at () -> int (tagged 262144))
+  (def- kernel-at ((i i64)) -> int (tagged (fx+ 327680 (fx* 256 i))))
+  ;; Block i starts at 0xb400000000010000 + 4096 i and has 2048 bytes.
+  (def- block-at ((i i64)) -> int (tagged (fx+ 65536 (fx* 4096 i))))
+
+  ;; Takes the host memory for twelve blocks, which the scope around it frees.
+  (def open! () -> bool !ffi (k/tally! (memory) (k/zbuf 49152)) (k/tally! (trace) 2166136261) t)
+
+  ;; Adds a call to the digest: its number in the list of functions, and the handles, addresses, sizes and values it got.
+  (def- note! ((words (list int))) -> bool !ffi
+    (k/tally! (called) (+ (k/tally (called)) 1))
+    (mix! words))
+  (def- mix! ((words (list int))) -> bool !ffi
+    (if (null words) t
+      (let ((v (car words)) (d (k/tally (trace))))
+        ;; FNV-1a over 28-bit parts, which keeps the digest below 2^32.
+        (k/tally! (trace)
+          (mix (mix (mix d (k/low32 (mod v 268435456))) (k/low32 (mod (/ v 268435456) 268435456))) (k/low32 (/ v 72057594037927936))))
+        (mix! (cdr words)))))
+  (def- mix ((d int) (part i64)) -> i64 (k/low32 (* (fxxor (k/low32 d) part) 16777619)))
+
+  ;; Guards that the last launch violated, how many calls came, and their digest.
+  (def guards () -> int !ffi (k/tally (violated)))
+  (def calls () -> int !ffi (k/tally (called)))
+  (def digest () -> int !ffi (k/tally (trace)))
+
+  ;; CUDA's statuses for a bad value, a bad handle, a name that is not found, and a kernel that trapped.
+  (def- bad-value () -> i64 1)
+  (def- bad-handle () -> i64 400)
+  (def- not-found () -> i64 500)
+  (def- trapped () -> i64 719)
+
+  ;; Stores a handle.
+  (def- give! ((out int) (v int)) -> i64 !ffi (ffi-write-u64 out 0 v) 0)
+
+  (def- on-init ((flags i64)) -> i64 !ffi (note! (list 1 flags)) (if (fx= flags 0) 0 (bad-value)))
+  (def- on-retain ((out int) (dev i64)) -> i64 !ffi (note! (list 2 dev)) (if (fx= dev 0) (give! out (context)) (bad-value)))
+  (def- on-current ((ctx int)) -> i64 !ffi (note! (list 3 ctx)) (if (= ctx (context)) 0 (bad-handle)))
+  (def- on-load ((out int) (text int)) -> i64 !ffi (note! '(4)) (k/tally! (image) text) (give! out (module-at)))
+  (def- on-function ((out int) (m int) (name int)) -> i64 !ffi
+    (let* ((nm (k/cstr-at name 64)) (i (row-number nm (kernels) 0)))
+      (note! (list 5 m i))
+      (cond ((not (= m (module-at))) (bad-handle))
+            ((or (fx< i 0) (= (c-strstr (k/tally (image)) (cat ".visible .entry " nm "(")) 0)) (not-found))
+            (t (give! out (kernel-at i))))))
+
+  ;; A new block holds bytes 0xa5.
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi
+    (let ((i (k/low32 (k/tally (blocks)))))
+      (note! (list 6 n))
+      (if (or (fx= i 12) (not (= n 2048))) (bad-value)
+        (progn (k/tally! (blocks) (fx+ i 1)) (k/fill-byte! (+ (k/tally (memory)) (fx* 4096 i)) 165 2048) (give! out (block-at i))))))
+  ;; Host address of n bytes at device address p, or 0 unless they are all in one block.
+  (def- host ((p int) (n int)) -> int !ffi
+    (let ((d (- p (block-at 0))))
+      (if (and (>= d 0) (< d (* 4096 (k/tally (blocks)))) (<= (+ (mod d 4096) n) 2048)) (+ (k/tally (memory)) d) 0)))
+  (def- on-upload ((to int) (from int) (n int)) -> i64 !ffi
+    (let ((h (host to n))) (note! (list 7 to n)) (if (= h 0) (bad-value) (progn (k/copy! h from (k/low32 n)) 0))))
+  (def- on-download ((to int) (from int) (n int)) -> i64 !ffi
+    (let ((h (host from n))) (note! (list 8 from n)) (if (= h 0) (bad-value) (progn (k/copy! to h (k/low32 n)) 0))))
+
+  ;; ---- Kernels ----
+
+  ;; Each kernel: name, threads of a block, alignment of its addresses, its 32-bit parameters by letter, the elements that each of
+  ;; its slices needs as a product of them, and its grid. T is the number of all tokens, F + L.
+  (def- kernels () -> (list (list any))
+    '(("wukong_fmb_lcb_fwd_tc_bf16" 128 2 "BNDKL" ("BND" "KN" "LN" "BKD" "BLD" "BNK") "B")
+      ("wukong_fmb_lcb_bwd_tc_bf16" 128 2 "BNDKLS" ("BND" "BKD" "BNK" "BLD" "BND" "KN" "LN" "BND" "SKN" "SLN") "S")
+      ("wukong_concat_res_ln_bwd_t_f32" 256 4 "BFLDSt" ("BTD" "BFD" "BLD" "BTD" "D" "BT" "BT" "BFD" "BLD" "BTD" "SD" "SD") "S")
+      ("wukong_concat_res_ln_t_f32" 256 4 "BFLDte" ("BFD" "BLD" "BTD" "D" "D" "BTD" "BT" "BT") "")))
+  (def- row-number ((name str) (rows (list (list any))) (i i64)) -> i64
+    (cond ((null rows) -1) ((equal (car (car rows)) name) i) (t (row-number name (cdr rows) (fx+ i 1)))))
+
+  ;; Parameter i of a launch, an address or a length, and the 32-bit one behind n slices that letter c of names stands for.
+  (def- wide ((params int) (i i64)) -> int !ffi (ffi-read-u64 (ffi-read-u64 params (fx* 8 i)) 0))
+  (def- dim ((params int) (names str) (n i64) (c str)) -> int !ffi
+    (if (equal c "T") (+ (dim params names n "F") (dim params names n "L"))
+      (ffi-read-u32 (ffi-read-u64 params (fx* 8 (fx+ (fx* 2 n) (string-find names c 0)))) 0)))
+  (def- product ((params int) (names str) (n i64) (cs str) (i i64)) -> int !ffi
+    (if (fx= i (len cs)) 1 (* (dim params names n (sub cs i (fx+ i 1))) (product params names n cs (fx+ i 1)))))
+
+  ;; Slices i and up: 2 when an address is not aligned, plus 4 when a slice is too short.
+  (def- slice-guards ((params int) (names str) (n i64) (align int) (needs (list str)) (i i64) (acc i64)) -> i64 !ffi
+    (if (null needs) acc
+      (slice-guards params names n align (cdr needs) (fx+ i 1)
+        (fxor acc (fx+ (if (= (mod (wide params (fx* 2 i)) align) 0) 0 2)
+                        (if (< (wide params (fx+ (fx* 2 i) 1)) (product params names n (car needs) 0)) 4 0))))))
+
+  ;; All guards that a launch violates: 1 for the block, those of the slices, 8 for a count of rows that wraps in 32 bits, 16 for more
+  ;; than 2^31 - 1 tokens, and 32 for the grid.
+  (def- launch-guards ((row (list any)) (gx int) (bx i64) (params int)) -> i64 !ffi
+    (let* ((names (str (nth 3 row))) (needs (nth 4 row)) (n (len needs)) (grid (str (nth 5 row)))
+           (d (lambda ((c str)) -> int (dim params names n c)))
+           (tokens (if (s/contains names "F") (* (d "B") (d "T")) 0)))
+      (fxor (if (fx= bx (nth 1 row)) 0 1)
+        (fxor (slice-guards params names n (nth 2 row) needs 0 0)
+          (fxor (if (and (s/contains names "K") (> (+ (d "K") (d "L")) 4294967295)) 8 0)
+            (fxor (if (and (equal grid "S") (> tokens 2147483647)) 16 0)
+                   (if (= gx (if (equal grid "") (/ (+ tokens 7) 8) (d grid))) 0 32)))))))
+
+  ;; cuLaunchKernel. It accepts any launch of a kernel that exists; what traps is seen at the next synchronization.
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (params int) (extra int)) -> i64 !ffi
+    (let* ((i (- f (kernel-at 0))) (row (if (and (>= i 0) (< i 1024) (= (mod i 256) 0)) (nth (k/low32 (/ i 256)) (kernels)) nil)))
+      (note! (list 9 f gx gy gz bx by bz shared stream extra))
+      (if (or (null row) (not (= stream 0))) (bad-handle)
+        (let* ((names (str (nth 3 row))) (n (len (nth 4 row))) (bad (launch-guards row gx bx params)))
+          (mix! (k/listing (lambda ((j i64)) -> any (wide params j)) (fx* 2 n)))
+          (mix! (k/listing (lambda ((j i64)) -> any (dim params names n (sub names j (fx+ j 1)))) (len names)))
+          (k/tally! (violated) (fxor bad (if (and (fx= gy 1) (fx= gz 1) (fx= by 1) (fx= bz 1) (fx= shared 0) (= extra 0)) 0 64)))
+          (if (and (= i 0) (= (guards) 0)) (forward! params) t)
+          0))))
+  ;; cuCtxSynchronize. A trap lasts, because it ends the context.
+  (def- on-sync () -> i64 !ffi (note! '(10)) (if (= (guards) 0) 0 (trapped)))
+
+  ;; Element i of the bf16 slice at host address p as a number, and the store of a number there, rounded to even.
+  (def- bf ((p int) (i int)) -> f64 !ffi (f32-bits->f64 (fx* 65536 (ffi-read-u16 (+ p (* 2 i)) 0))))
+  (def- bf! ((p int) (i int) (x f64)) -> bool !ffi
+    (let ((u (f64->f32-bits x))) (ffi-write-u16 (+ p (* 2 i)) 0 (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16)))
+    t)
+
+  ;; The sum of a[i + n da] b[j + n db] for n below count.
+  (def- dot ((a int) (i i64) (da i64) (b int) (j i64) (db i64) (count i64) (acc f64)) -> f64 !ffi
+    (if (fx= count 0) acc (dot a (fx+ i da) da b (fx+ j db) db (fx- count 1) (f64+ acc (f64* (bf a i) (bf b j))))))
+
+  ;; What the forward kernel stores: Y = Wy X and the compressed tokens Wc X, and Z = X Y^T, for each batch.
+  (def- forward! ((params int)) -> bool !ffi
+    (let ((x (slice params 0)) (wy (slice params 1)) (wc (slice params 2)) (y (slice params 3)) (lcb (slice params 4)) (z (slice params 5))
+          (n (size params "N")) (d (size params "D")) (nk (size params "K")) (nl (size params "L")))
+      (k/times (b 0 (size params "B"))
+        (mix-rows! wy x y b nk n d)
+        (mix-rows! wc x lcb b nl n d)
+        (k/times (i 0 (fx* n nk))
+          (let ((row (fx* d (fx+ (fx* b n) (fx/ i nk)))) (col (fx* d (fx+ (fx* b nk) (fxmod i nk)))))
+            (bf! z (fx+ (fx* b (fx* n nk)) i) (dot x row 1 y col 1 d 0.0)))))))
+  ;; Host address of its slice i, which must be in one block, and one of its sizes.
+  (def- slice ((params int) (i i64)) -> int !ffi
+    (let ((h (host (wide params (fx* 2 i)) (* 2 (wide params (fx+ (fx* 2 i) 1))))))
+      (k/hook-chk! (cat "slice " (str i) " is in a block") (not (= h 0)))
+      h))
+  (def- size ((params int) (c str)) -> i64 !ffi (k/low32 (dim params "BNDKL" 6 c)))
+  ;; Batch b of out = w x, with rows rows of n weights over tokens of length d.
+  (def- mix-rows! ((w int) (x int) (out int) (b i64) (rows i64) (n i64) (d i64)) -> bool !ffi
+    (k/times (i 0 (fx* rows d))
+      (bf! out (fx+ (fx* b (fx* rows d)) i) (dot w (fx* n (fx/ i d)) 1 x (fx+ (fx* b (fx* n d)) (fxmod i d)) d n 0.0))))
+
+  ;; The functions by name.
+  (def functions () -> (map str int) !ffi
+    (put (put (put (put (put (put (put (put (put (put (map)
+      "cuInit" (ffi-callback on-init ((flags u32)) -> i32))
+      "cuDevicePrimaryCtxRetain" (ffi-callback on-retain ((out c-ptr) (dev i32)) -> i32))
+      "cuCtxSetCurrent" (ffi-callback on-current ((ctx c-ptr)) -> i32))
+      "cuModuleLoadData" (ffi-callback on-load ((out c-ptr) (text c-ptr)) -> i32))
+      "cuModuleGetFunction" (ffi-callback on-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32))
+      "cuMemAlloc_v2" (ffi-callback on-alloc ((out c-ptr) (n u64)) -> i32))
+      "cuMemcpyHtoD_v2" (ffi-callback on-upload ((to u64) (from c-ptr) (n u64)) -> i32))
+      "cuMemcpyDtoH_v2" (ffi-callback on-download ((to c-ptr) (from u64) (n u64)) -> i32))
+      "cuLaunchKernel"
+      (ffi-callback on-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                               (stream c-ptr) (params c-ptr) (extra c-ptr)) -> i32))
+      "cuCtxSynchronize" (ffi-callback on-sync () -> i32))))

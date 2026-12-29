@@ -2,6 +2,7 @@
 ;;; Checks that dwarf_reader.aln and c_macros.aln report bad input instead of guessing. The images are small ELF64 files assembled
 ;;; here byte by byte, so no compiler decides what they hold. Covered: names that two units define differently, array indexes outside
 ;;; the array, truncated and corrupted files, values of 2^60 and more, macro cycles, conflicting macros, and tabs after a macro name.
+;;; Also the C names that bridge_names.aln finds in the header of a driver and of the modules it imports.
 ;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln runs this file before it builds a bridge table.
 ;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/w31_pure_drivers/bridge_selftest.aln
 
@@ -9,6 +10,7 @@
 (import str :as s)
 (import dwarf_reader :as d)
 (import c_macros :as m)
+(import bridge_names :as nm)
 
 ;; Raises unless got contains want.
 (def- expect! ((label str) (got str) (want str)) -> bool
@@ -267,6 +269,27 @@
   (expect! "a cast of a negative value" (macro! (list "#define N ((size_t)-1)") "N") "nil")
   (expect! "a cast to another type" (macro! (list "#define N ((int32_t)1)") "N") "nil"))
 
+;; ---- Checks of bridge_names ----
+
+;; The names of a driver in dir whose header has these lines, sorted and in one line, or "error: " and the message. The driver imports
+;; a module beside it and one from the directory beside its own.
+(def- header! ((dir str) (lines str)) -> str (!io !fs !fs-ro !try)
+  (let ((driver (sh/path-join dir "own/driver.aln")))
+    (sh/mkdir-p (sh/path-join dir "own"))
+    (sh/mkdir-p (sh/path-join dir "kit"))
+    (write-file (sh/path-join dir "own/near.aln") ";;; C types: Near\n(module near)\n")
+    (write-file (sh/path-join dir "kit/far.aln") ";;; C globals: far\n;;; C types: Near\n(module kit.far)\n")
+    (write-file driver (cat lines "\n(import near :only (x))\n(import kit.far)\n(import str :as s)\n"))
+    (let ((r (xa-try (lambda () -> any (nm/names-of driver)))))
+      (if (eq (at r 0) 'ok) (string-join (s/sort-strings (at r 1)) " ") (cat "error: " (str (at r 1)))))))
+
+;; Every kind of name, one that comes twice, and an unknown kind.
+(def- check-headers! ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (expect! "names of every kind"
+           (header! dir ";;; Text: C types: none here\n;;; C fields: S a b[1].c\n;;; C constants: K K\n;;; C functions: f\n;;; C thread-locals: v")
+           "&far K S.a S.b[1].c fn:f sizeof(Near) tls:v")
+  (expect! "an unknown kind" (header! dir ";;; C macros: K") "error: unknown kind of C names: macros:"))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien_bridge_selftest_"
@@ -283,6 +306,8 @@
         (check-damage! p)
         (print "[ok] truncated and corrupted images")
         (check-macros!)
-        (print "[ok] macro cycles, conflicts and whitespace"))))
+        (print "[ok] macro cycles, conflicts and whitespace")
+        (check-headers! tmp)
+        (print "[ok] names in the headers of a driver and its modules"))))
   (print "BRIDGE_SELFTEST_OK")
   0)

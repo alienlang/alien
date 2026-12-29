@@ -1,0 +1,430 @@
+;;; tests/ml/ffi/cuda_leaves/launch_abi/driver.aln
+;;; Calls the CUDA launch paths of ext/ml/alien_ml_rt.c and their leaves as the daemon does: the FlashAttention backward pass, the
+;;; FP8 epilogue and XFORM requests. No CUDA is needed; recorder.aln stands in for it. All checks run with ordinary addresses and
+;;; handles, with small ones, and with ones whose top byte is the 0xb4 of an ARM64 tag. A tag shows an address that is cut or
+;;; sign-extended on the way; without one, code that looks at the upper half alone takes an address for a missing one.
+;;; Usage: driver <bridge table>
+;;; C types: RtState RtSlot RtFlashShape RtFaBwdSchedule RtFaBwdStep RtCudaGraph RtFp8LtEngine RtFp8GemmDesc W8eXfIo W8eXfArgRef
+;;; C fields: RtSlot dev_ptr dtype numel flash_delta_ready in_use gen is_cuda last_use_epoch
+;;; C fields: RtFlashShape b hq hkv sq sk d causal bshd accum scale
+;;; C fields: RtFaBwdSchedule dqi kvi use_v2
+;;; C fields: RtFaBwdStep kind gx gy bx smem args[0]
+;;; C fields: RtCudaGraph in_use failed_capture
+;;; C fields: RtState slots cgraphs poisoned deterministic cuda_launches cu.stream cu.is_capturing cu.capturing_gid cu.cuLaunchKernel
+;;; C fields: RtState cu.cuMemsetD32Async cu.cuModuleGetFunction cu.flash.delta[0] cu.flash.delta[1] cu.flash.dq[1][2]
+;;; C fields: RtState cu.flash.dkv[1][2] cu.flash.det_mod cu.flash.det_fn[0] cu.flash.bwd_v2_fn[0] cu.flash.bwd_v2_fn[1]
+;;; C fields: RtState cu.flash.det_launches cu.flash.bwd_v2_launches
+;;; C fields: RtFp8LtEngine fn_post_epilogue fn_memset_d32_async
+;;; C fields: RtFp8GemmDesc m n d_dtype bias_dtype scale_mode c_ptr d_ptr bias_ptr scale_a_ptr scale_b_ptr scale_c_ptr scale_d_ptr
+;;; C fields: RtFp8GemmDesc amax_d_ptr row_amax_d_ptr alpha beta
+;;; C fields: W8eXfIo ntoks n_args refs
+;;; C fields: W8eXfArgRef handle eoff slot
+;;; C constants: DT_BF16 DT_F32 RT_FLASH_NSLOTS RT_FLASH_Q RT_FLASH_K RT_FLASH_V RT_FLASH_DO RT_FLASH_NORM RT_FLASH_DELTA RT_FLASH_DQ
+;;; C constants: RT_FLASH_DK RT_FLASH_DV RT_FLASH_O FA_BWD_DELTA FA_BWD_PREP FA_BWD_ZERO_DQ FA_BWD_ZERO_KV FA_BWD_FUSED FA_BWD_DET_KV
+;;; C constants: FA_BWD_DET_DQ RT_FLASH_DET_DQ128 RT_FLASH_DET_KV128 RT_FLASH_TRAIN_PREP RT_FLASH_TRAIN_BWD128 RT_FLASH_IEEE_BWD
+;;; C constants: RT_FP8_DT_E4M3 RT_FP8_DT_BF16 RT_FP8_DT_F32 RT_FP8_SCALE_ROWWISE RT_FP8_EPI_NONE RT_FP8_EPI_BIAS
+;;; C functions: rt_cuda_flash_bwd rt_fp8_launch_post_flags rt_fp8_set_err rt_xf_dispatch_vid
+
+(import str :as s)
+(import bridge_access :as b)
+(import whitebox_kit :as w)
+(import launch_abi.recorder :as r)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c bwd-schedule "w4a_fa_bwd_schedule" ((shape c-ptr) (n i64) (flags i64) (ps c-ptr) (np i64) (plan c-ptr) (size i64)) -> i64)
+(extern-c det-smem "w4a_fa_det_smem" ((f i64)) -> i64)
+(extern-c train-smem "w4a_fa_train_smem" ((f i64)) -> i64)
+(extern-c post-flags "fp8_as_post_desc_flags" ((desc c-ptr) (n i64) (in-type i64) (epilogue i64) (options i64)) -> i64)
+(extern-c post-args "fp8_as_post_args" ((desc c-ptr) (n i64) (in c-ptr) (flags i64) (out c-ptr) (size i64)) -> i64)
+(extern-c decode-refs "xf_as_decode_refs" ((text c-ptr) (n i64) (spans c-ptr) (ns i64) (io c-ptr) (size i64)) -> i64)
+
+;; What every check works on: the session, the FlashAttention slots with their pointer array, and the error code and message.
+(struct Rig (st int) (slots int) (refs int) (code int) (msg int))
+
+;; Reads and writes members of the session.
+(def- st ((g Rig) (nm str)) -> int (!io !ffi) (b/fld (Rig-st g) (cat "RtState." nm)))
+(def- st! ((g Rig) (vs (list any))) -> int (!io !ffi) (w/fields! (Rig-st g) "RtState" vs))
+
+;; Whether the last error has this code and its message contains part.
+(def- failed-with? ((g Rig) (code str) (part str)) -> bool !ffi
+  (and (equal (w/text (Rig-code g) 64) code) (s/contains (w/text (Rig-msg g) 256) part)))
+;; Fills code and message with a pattern that ends, so that text a call forgot to store shows.
+(def- clear-errors! ((g Rig)) -> bool !ffi
+  (k/fill-byte! (Rig-code g) 90 63) (ffi-write-u8 (Rig-code g) 63 0) (k/fill-byte! (Rig-msg g) 90 255) (ffi-write-u8 (Rig-msg g) 255 0)
+  t)
+
+;; ---- FlashAttention ----
+
+;; Slot number nm, and its delta state.
+(def- slot ((g Rig) (nm str)) -> int (!io !ffi) (+ (Rig-slots g) (fx* (w/size "RtSlot") (b/k-small nm))))
+(def- delta-ready ((g Rig)) -> int (!io !ffi) (b/fld (slot g "RT_FLASH_DELTA") "RtSlot.flash_delta_ready"))
+
+;; Addresses of the ten tensors in the order of the plan's own array: Q K V dO norm delta dQ dK dV O.
+(def- tensors () -> (list int) !ffi (r/all-at "1100 1200 1300 1400 1500 1600 1700 1800 1900 1a00"))
+(def- all-but-o () -> (list int) !ffi (r/all-at "1100 1200 1300 1400 1500 1600 1700 1800 1900"))
+;; The factor 0.125, as its bits.
+(def- eighth () -> int (w/hex "3e000000"))
+
+;; A backward shape with two batches of four query heads and two key heads.
+(def- shape ((sq i64) (sk i64) (d i64) (causal bool)) -> int (!io !ffi)
+  (w/fields! (w/new "RtFlashShape") "RtFlashShape"
+    (list (list "b" 2) (list "hq" 4) (list "hkv" 2) (list "sq" sq) (list "sk" sk) (list "d" d) (list "scale" 0.125) (list "causal" causal))))
+(def- shape! ((p int) (nm str) (v i64)) -> int (!io !ffi) (w/fields! p "RtFlashShape" (list (list nm v))))
+
+;; Plans the backward pass of a shape. Returns the number of steps.
+(def- schedule ((shape int) (flags i64) (plan int)) -> i64 (!io !ffi)
+  (k/scope (bwd-schedule shape (w/size "RtFlashShape") flags (k/i64s (tensors)) 80 plan (w/size "RtFaBwdSchedule"))))
+
+;; Whether step i of a plan has this kind, grid, block and shared memory, where -1 is any, and starts with these parameters.
+(def- step? ((plan int) (i i64) (kind str) (gx i64) (gy i64) (bx i64) (shared i64) (args (list int))) -> bool (!io !ffi)
+  (let* ((p (+ plan (fx* i (w/size "RtFaBwdStep"))))
+         (is (lambda ((nm str) (v i64)) -> bool (or (fx= v -1) (= (b/fld p (cat "RtFaBwdStep." nm)) v)))))
+    (and (is "kind" (b/k-small kind)) (is "gx" gx) (is "gy" gy) (is "bx" bx) (is "smem" shared)
+         (r/words? (+ p (b/k-small "RtFaBwdStep.args[0]")) args))))
+(def- plan-fld ((plan int) (nm str)) -> int (!io !ffi) (b/fld plan (cat "RtFaBwdSchedule." nm)))
+
+;; Parameters of the fused backward kernel for a shape: nine addresses, sq, sk, query heads, groups, scale and causal.
+(def- fused-args ((sq i64) (sk i64) (causal i64)) -> (list int) !ffi (append (all-but-o) (list sq sk 4 2 (eighth) causal)))
+;; Parameters of the prologue, where kv is how many elements of dK and dV it zeroes.
+(def- prep-args ((n i64) (kv i64)) -> (list int) !ffi (append (r/all-at "1a00 1400 1600 1700 1800 1900") (list n 128 kv)))
+;; Parameters of the two deterministic kernels for 300 queries and keys, and of the two that they replace.
+(def- kv-args ((sq i64) (sk i64) (causal i64)) -> (list int) !ffi
+  (append (r/all-at "1100 1200 1300 1400 1500 1600 1800 1900") (list sq sk 4 2 (eighth) causal)))
+(def- dq-args ((sq i64) (sk i64) (causal i64)) -> (list int) !ffi
+  (append (r/all-at "1100 1200 1300 1400 1500 1600 1700") (list sq sk 4 2 (eighth) causal)))
+
+;; The planner leaf alone. A bad flag word or a short plan writes nothing.
+(def- check-schedules! () -> bool (!io !ffi)
+  (let* ((sh (shape 129 256 128 nil)) (sh2 (shape 300 300 128 t)) (size (w/size "RtFaBwdSchedule")) (plan (k/buf size))
+         (sm-kv (det-smem (b/k-small "RT_FLASH_DET_KV128"))) (sm-dq (det-smem (b/k-small "RT_FLASH_DET_DQ128"))) (f1 (fused-args 129 256 0)))
+    (k/chk! "IEEE and deterministic plan has four steps" (fx= (schedule sh 11 plan) 4))
+    (k/chk! "its delta and dQ steps" (and (step? plan 0 "FA_BWD_DELTA" -1 -1 -1 -1 nil) (step? plan 1 "FA_BWD_ZERO_DQ" -1 -1 -1 -1 nil)))
+    (k/chk! "its fused step" (step? plan 2 "FA_BWD_FUSED" 4 -1 -1 61312 f1))
+    (k/chk! "its deterministic dQ step" (step? plan 3 "FA_BWD_DET_DQ" 3 8 -1 -1 nil))
+    (k/chk! "V2 plan has two steps" (fx= (schedule sh 12 plan) 2))
+    (k/chk! "its prologue zeroes dK and dV" (step? plan 0 "FA_BWD_PREP" -1 -1 -1 -1 (prep-args 1032 131072)))
+    (k/chk! "its fused step is V2" (and (= (plan-fld plan "use_v2") 1) (step? plan 1 "FA_BWD_FUSED" -1 -1 256 150016 f1)))
+    (shape! sh "accum" 1)
+    (k/chk! "accumulation zeroes dK and dV" (and (fx= (schedule sh 8 plan) 2) (step? plan 0 "FA_BWD_ZERO_KV" -1 -1 -1 -1 nil)))
+    (k/chk! "deterministic accumulation" (and (fx= (schedule sh 10 plan) 2) (step? plan 0 "FA_BWD_DET_KV" -1 -1 -1 -1 nil)))
+    (w/each (flags '(1 7 14 16 -1))
+      (k/fill-byte! plan 90 size)
+      (k/chk! (cat "flags " (str flags) " are refused") (and (fx= (schedule sh flags plan) -1) (k/filled? plan 90 0 size))))
+    (k/fill-byte! plan 90 size)
+    (k/chk! "a short plan is refused"
+      (and (fx= (bwd-schedule sh (w/size "RtFlashShape") 8 (k/i64s (tensors)) 80 plan (fx- size 1)) -1) (k/filled? plan 90 0 size)))
+    (k/chk! "deterministic plan"
+      (and (fx= (schedule sh2 10 plan) 3) (= (plan-fld plan "kvi") (b/k "RT_FLASH_DET_KV128")) (= (plan-fld plan "dqi") (b/k "RT_FLASH_DET_DQ128"))))
+    (k/chk! "its prologue" (step? plan 0 "FA_BWD_PREP" 151 -1 256 -1 (prep-args 2400 0)))
+    (k/chk! "its dK and dV step" (step? plan 1 "FA_BWD_DET_KV" 4 5 128 sm-kv (kv-args 300 300 1)))
+    (k/chk! "its dQ step" (step? plan 2 "FA_BWD_DET_DQ" 5 8 128 sm-dq (dq-args 300 300 1)))
+    (k/chk! "causal V2 plan" (and (fx= (schedule sh2 12 plan) 2) (= (plan-fld plan "use_v2") 1)))
+    (k/chk! "its prologue" (step? plan 0 "FA_BWD_PREP" 151 -1 256 -1 (prep-args 2400 153600)))
+    (k/chk! "its fused step" (step? plan 1 "FA_BWD_FUSED" 8 3 256 150016 (fused-args 300 300 1)))))
+
+;; rt_cuda_flash_bwd. Its shape, 40 bytes passed by value, is on the stack in the x86-64 ABI and behind a pointer in that of ARM64.
+(def- backward! ((g Rig) (shape int) (train bool) (ieee bool)) -> bool (!io !ffi)
+  (clear-errors! g)
+  (let ((f (w/fn "rt_cuda_flash_bwd")) (st (Rig-st g)) (refs (Rig-refs g)) (code (Rig-code g)) (msg (Rig-msg g))
+        (tr (if train 1 0)) (ie (if ieee 1 0))
+        (word (lambda ((i i64)) -> int (ffi-read-u64 shape (fx* 8 i)))))
+    (k/chk! "size of RtFlashShape" (fx= (w/size "RtFlashShape") 40))
+    (w/ok?
+      (if (= (b/k "HOST_AARCH64") 1)
+        (k/scope
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr u8 u8 c-ptr c-ptr u64) -> u8) f st refs (k/copy! (k/buf 40) shape 40) tr ie code msg 256))
+        (call-c-fn (c-fn (c-ptr c-ptr u8 u8 c-ptr c-ptr u64 u64 u64 u64 u64 u64) -> u8)
+          f st refs tr ie code msg (word 0) (word 1) (word 2) (word 3) (word 4) 256)))))
+
+;; Function number i of the training kernels, as the recorder names them.
+(def- kernel ((nm str)) -> int (!io !ffi) (+ (r/at "100") (b/k-small nm)))
+;; Whether these many launches and sm_100 requests came.
+(def- came? ((launches i64) (fa4 i64)) -> bool !ffi (and (= (r/launched) launches) (= (r/cell 'fa4-calls) fa4)))
+;; Counters of the V2 backward pass.
+(def- v2-launches ((g Rig)) -> int (!io !ffi) (st g "cu.flash.bwd_v2_launches"))
+
+;; Fills the slots, and the session's functions and handles.
+(def- set-up-flash! ((g Rig)) -> bool (!io !ffi)
+  (c-unsetenv "ALIEN_ML_FLASH_BWD_V2")
+  (w/times (i 0 (b/k-small "RT_FLASH_NSLOTS")) (k/w! (Rig-refs g) i (+ (Rig-slots g) (fx* i (w/size "RtSlot")))))
+  (place! g (list "RT_FLASH_Q" "RT_FLASH_K" "RT_FLASH_V" "RT_FLASH_DO" "RT_FLASH_NORM" "RT_FLASH_DELTA" "RT_FLASH_DQ" "RT_FLASH_DK"
+                  "RT_FLASH_DV" "RT_FLASH_O")
+          (tensors))
+  (w/fields! (slot g "RT_FLASH_Q") "RtSlot" (list (list "dtype" (b/k "DT_BF16"))))
+  (w/fields! (slot g "RT_FLASH_DQ") "RtSlot" (list (list "numel" 4000)))
+  (w/fields! (slot g "RT_FLASH_DK") "RtSlot" (list (list "numel" 4100)))
+  (w/fields! (slot g "RT_FLASH_DV") "RtSlot" (list (list "numel" 4200)))
+  (r/cell! 'stream (r/at "33"))
+  (st! g (list (list "cu.stream" (r/at "33")) (list "cu.cuLaunchKernel" (launch-kernel)) (list "cu.cuMemsetD32Async" (memset-words))
+               (list "cu.cuModuleGetFunction" (ffi-callback r/on-get-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32))
+               (list "cu.flash.delta[0]" (r/at "10")) (list "cu.flash.delta[1]" (r/at "1")) (list "cu.flash.dq[1][2]" (r/at "2"))
+               (list "cu.flash.dkv[1][2]" (r/at "3")) (list "cu.flash.mod" (r/at "beef")) (list "cu.flash.det_mod" (r/at "dead"))
+               (list "cu.flash.bwd_v2_fn[0]" (r/at "200")) (list "cu.flash.bwd_v2_fn[1]" (r/at "201"))))
+  (let ((det (+ (Rig-st g) (b/k-small "RtState.cu.flash.det_fn[0]"))))
+    (k/w! det (b/k-small "RT_FLASH_DET_DQ128") (r/at "302"))
+    (k/w! det (b/k-small "RT_FLASH_DET_KV128") (r/at "306")))
+  t)
+(def- place! ((g Rig) (names (list str)) (ps (list int))) -> bool (!io !ffi)
+  (if (null names) t (progn (w/fields! (slot g (car names)) "RtSlot" (list (list "dev_ptr" (car ps)))) (place! g (cdr names) (cdr ps)))))
+(def- launch-kernel () -> int !ffi
+  (ffi-callback r/on-launch
+    ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (stream c-ptr) (params c-ptr) (extra c-ptr)) -> i32))
+(def- memset-words () -> int !ffi (ffi-callback r/on-memset ((p c-ptr) (v u32) (n u64) (stream c-ptr)) -> i32))
+
+;; The IEEE pass of three kernels: all launches, a failure of the second one, and the same while a graph is captured.
+(def- check-three-kernels! ((g Rig)) -> bool (!io !ffi)
+  (let* ((sh (shape 129 256 128 nil)) (graph (+ (Rig-st g) (fx+ (b/k-small "RtState.cgraphs") (w/size "RtCudaGraph"))))
+         (plan (list (r/launch (r/at "1") 258 1 128 0 "7" (append (r/all-at "1a00 1400 1600") (list 1032 128)))
+                     (r/launch (r/at "2") 24 1 128 0 "7f" (dq-args 129 256 0)) (r/launch (r/at "3") 16 1 128 0 "ff" (kv-args 129 256 0)))))
+    (r/plan! plan -1)
+    (k/chk! "three kernels" (backward! g sh nil nil))
+    (k/chk! "three launches" (and (came? 3 0) (= (st g "cuda_launches") 3) (= (delta-ready g) 1)))
+    (r/plan! plan 1)
+    (k/chk! "failure of the second kernel" (not (backward! g sh nil nil)))
+    (k/chk! "poisons the session" (and (came? 2 0) (= (st g "poisoned") 1) (= (delta-ready g) 0)))
+    (st! g (list (list "poisoned" 0) (list "cu.is_capturing" 1) (list "cu.capturing_gid" 1)))
+    (w/fields! graph "RtCudaGraph" (list (list "in_use" 1) (list "failed_capture" 0)))
+    (r/plan! plan 1)
+    (k/chk! "failure during a capture fails the graph alone"
+      (and (not (backward! g sh nil nil)) (= (st g "poisoned") 0) (= (b/fld graph "RtCudaGraph.failed_capture") 1)))
+    (st! g (list (list "cu.is_capturing" 0)))
+    (w/fields! graph "RtCudaGraph" (list (list "in_use" 0) (list "failed_capture" 0)))
+    t))
+
+;; The deterministic training pass, and a failure of its prologue, which has written nothing yet.
+(def- check-deterministic! ((g Rig) (sh int)) -> bool (!io !ffi)
+  (let ((plan (list (r/launch (kernel "RT_FLASH_TRAIN_PREP") 151 1 256 0 "13f" (prep-args 2400 0))
+                    (r/launch (r/at "306") 4 5 128 (det-smem (b/k-small "RT_FLASH_DET_KV128")) "ff" (kv-args 300 300 1))
+                    (r/launch (r/at "302") 5 8 128 (det-smem (b/k-small "RT_FLASH_DET_DQ128")) "7f" (dq-args 300 300 1)))))
+    (st! g (list (list "deterministic" 1)))
+    (r/plan! plan -1)
+    (k/chk! "deterministic pass" (backward! g sh t nil))
+    (k/chk! "three launches" (and (came? 3 0) (= (st g "cu.flash.det_launches") 1) (= (v2-launches g) 0) (= (delta-ready g) 1)))
+    (r/plan! plan 0)
+    (st! g (list (list "poisoned" 0)))
+    (k/chk! "failure of the prologue" (and (not (backward! g sh t nil)) (came? 1 0) (= (st g "poisoned") 0)))
+    (st! g (list (list "deterministic" 0)))
+    t))
+
+;; The training pass on V2, which first offers its fused step to the sm_100 kernels.
+(def- check-v2! ((g Rig) (sh int)) -> bool (!io !ffi)
+  (let* ((fa4! (lambda ((hkv i64) (bshd i64) (rc i64)) -> bool (r/expect-fa4! (all-but-o) (list 2 4 hkv 300 300 128 1 bshd) (eighth) rc)))
+         (plan (lambda ((f str)) -> (list (list int))
+                 (list (r/launch (kernel "RT_FLASH_TRAIN_PREP") 151 1 256 0 "13f" (prep-args 2400 153600))
+                       (r/launch (r/at f) 8 3 256 150016 "1ff" (fused-args 300 300 1))))))
+    (fa4! 2 0 0)
+    (r/plan! (plan "200") -1)
+    (k/chk! "V2 after sm_100 declined" (backward! g sh t nil))
+    (k/chk! "two launches" (and (came? 2 1) (= (v2-launches g) 1) (= (delta-ready g) 1)))
+    (shape! sh "bshd" 1)
+    (fa4! 2 1 0)
+    (r/plan! (plan "201") -1)
+    (k/chk! "V2 in the other layout" (backward! g sh t nil))
+    (k/chk! "two launches" (and (came? 2 1) (= (v2-launches g) 2) (= (delta-ready g) 2)))
+    (shape! sh "bshd" 0)
+    (fa4! 2 0 0)
+    (r/plan! (plan "200") 0)
+    (st! g (list (list "poisoned" 0)))
+    (k/chk! "failure of the prologue" (not (backward! g sh t nil)))
+    (k/chk! "poisons the session" (and (came? 1 0) (= (st g "poisoned") 1) (= (delta-ready g) 0)))
+    (st! g (list (list "poisoned" 0) (list "cu.flash.bwd_v2_launches" 0)))
+    (fa4! 2 0 -1)
+    (r/plan! (list (car (plan "200"))) -1)
+    (k/chk! "failure of the sm_100 kernels" (not (backward! g sh t nil)))
+    (k/chk! "poisons it too" (and (came? 1 1) (= (st g "poisoned") 1) (= (v2-launches g) 0) (= (delta-ready g) 0)))
+    (st! g (list (list "poisoned" 0)))
+    (shape! sh "accum" 1)
+    (r/plan! nil -1)
+    (k/chk! "accumulation without a delta"
+      (and (not (backward! g sh t nil)) (failed-with? g "ERR_INVALID_ARG" "accum") (came? 0 0) (r/memsets? nil)))
+    (shape! sh "accum" 0)
+    (fa4! 2 0 1)
+    (r/plan! (list (car (plan "200"))) -1)
+    (k/chk! "sm_100 kernels" (backward! g sh t nil))
+    (k/chk! "do not count as V2" (and (came? 1 1) (= (st g "poisoned") 0) (= (v2-launches g) 0) (= (delta-ready g) 1)))
+    ;; One key head for four query heads: dK and dV are zeroed first, and without a V2 kernel the older fused one runs.
+    (shape! (shape! sh "hkv" 1) "accum" 1)
+    (fa4! 1 0 0)
+    (st! g (list (list "cu.flash.bwd_v2_fn[0]" 0)))
+    (r/plan! (list (r/launch (kernel "RT_FLASH_TRAIN_BWD128") 8 5 128 (train-smem (b/k-small "RT_FLASH_TRAIN_BWD128")) "1ff"
+                             (append (all-but-o) (list 300 300 4 4 (eighth) 1)))) -1)
+    (k/chk! "accumulation over groups" (backward! g sh t nil))
+    (k/chk! "one launch" (and (came? 1 1) (= (v2-launches g) 0)))
+    (k/chk! "dK and dV are zeroed"
+      (r/memsets? (list (list (r/at "1800") 0 4100 (st g "cu.stream")) (list (r/at "1900") 0 4200 (st g "cu.stream")))))))
+
+;; The IEEE training pass for heads of 64, which never asks the sm_100 kernels.
+(def- check-ieee! ((g Rig)) -> bool (!io !ffi)
+  (r/plan! (list (r/launch (r/at "10") 258 1 128 0 "7" (append (r/all-at "1a00 1400 1600") (list 1032 64)))
+                 (r/launch (kernel "RT_FLASH_IEEE_BWD") 4 4 128 61312 "1ff" (fused-args 129 256 0))) -1)
+  (k/chk! "IEEE training pass" (backward! g (shape 129 256 64 nil) t t))
+  (k/chk! "two launches" (came? 2 0))
+  (k/chk! "dQ is zeroed" (r/memsets? (list (list (r/at "1700") 0 4000 (st g "cu.stream"))))))
+
+(def- check-flash! ((g Rig)) -> bool (!io !ffi)
+  (set-up-flash! g)
+  (check-schedules!)
+  (check-three-kernels! g)
+  (let ((sh (shape 300 300 128 t)))
+    (check-deterministic! g sh)
+    (check-v2! g sh))
+  (check-ieee! g))
+
+;; ---- FP8 epilogue ----
+
+;; A GEMM descriptor with every scale, whose beta is -0. Its device addresses are 81 to 89, counted from the base.
+(def- fp8-desc () -> int (!io !ffi)
+  (w/fields! (w/new "RtFp8GemmDesc") "RtFp8GemmDesc"
+    (list (list "m" 17) (list "n" 29) (list "d_dtype" (b/k "RT_FP8_DT_E4M3")) (list "bias_dtype" (b/k "RT_FP8_DT_BF16"))
+          (list "scale_mode" (b/k "RT_FP8_SCALE_ROWWISE")) (list "c_ptr" (fp8-at 81)) (list "d_ptr" (fp8-at 82)) (list "bias_ptr" (fp8-at 83))
+          (list "scale_a_ptr" (fp8-at 84)) (list "scale_b_ptr" (fp8-at 85)) (list "scale_c_ptr" (fp8-at 86)) (list "scale_d_ptr" (fp8-at 87))
+          (list "amax_d_ptr" (fp8-at 88)) (list "row_amax_d_ptr" (fp8-at 89)) (list "alpha" 0.5) (list "beta" -0.0))))
+(def- fp8-at ((n i64)) -> int !ffi (+ (r/at "0") n))
+(def- desc! ((d int) (nm str) (v any)) -> int (!io !ffi) (w/fields! d "RtFp8GemmDesc" (list (list nm v))))
+
+;; Flags of the epilogue kernel for descriptor d with these options, also when member nm of it is 0.
+(def- fp8-flags ((d int) (options i64)) -> i64 (!io !ffi)
+  (post-flags d (w/size "RtFp8GemmDesc") (b/k-small "RT_FP8_DT_F32") (b/k-small "RT_FP8_EPI_NONE") options))
+(def- fp8-flags-without! ((d int) (nm str) (options i64)) -> i64 (!io !ffi)
+  (let* ((old (b/fld d (cat "RtFp8GemmDesc." nm))) (flags (progn (desc! d nm 0) (fp8-flags d options))))
+    (desc! d nm old)
+    flags))
+
+;; Each member that is missing clears its own bit alone. Refused arguments write nothing.
+(def- check-fp8-flags! ((d int)) -> bool (!io !ffi)
+  (let ((size (w/size "RtFp8GemmDesc")) (out (k/dirty 120 90)) (base (fp8-flags d 23)))
+    (k/chk! "size of RtFp8GemmDesc" (fx= size 160))
+    (k/chk! "short parameter array" (and (fx= (post-args d size (fp8-at 71) 0 out 119) 0) (k/filled? out 90 0 120)))
+    (k/chk! "no descriptor" (fx= (post-flags 0 160 4 0 0) -1))
+    (k/chk! "short descriptor" (fx= (post-flags d 159 4 0 0) -1))
+    (k/chk! "flags" (fx= base 11526276))
+    (k/chk! "the maximum of D is optional" (fx= (fp8-flags d 31) (fx+ base 1048576)))
+    (k/chk! "and needs an address" (fx= (fp8-flags-without! d "amax_d_ptr" 31) base))
+    (desc! d "beta" 1.0)
+    (k/chk! "flags with beta" (fx= (fp8-flags d 23) (fx+ base 4194304)))
+    (k/chk! "beta needs C" (fx= (fp8-flags-without! d "c_ptr" 23) base))
+    (desc! d "beta" -0.0)
+    (w/each (gone '(("scale_c_ptr" 262144) ("scale_d_ptr" 524288) ("scale_a_ptr" 65536) ("scale_b_ptr" 131072) ("row_amax_d_ptr" 2097152)))
+      (k/chk! (cat "flags without " (car gone)) (fx= (fp8-flags-without! d (car gone) 23) (fx- base (cadr gone)))))))
+
+;; Launches the epilogue with a bias, absolute values and a window: amax zeroes the maximum of D first, row-amax asks for those of its rows.
+(def- post! ((g Rig) (engine int) (stream int) (d int) (amax bool) (row-amax bool)) -> bool (!io !ffi)
+  (clear-errors! g)
+  (let ((flags (post-flags d (if (= d 0) 0 (w/size "RtFp8GemmDesc")) (b/k-small "RT_FP8_DT_F32") (b/k-small "RT_FP8_EPI_BIAS")
+                           (fx+ 7 (fx+ (if amax 8 0) (if row-amax 16 0))))))
+    (w/ok?
+      (if (fx< flags 0)
+        (w/call "rt_fp8_set_err" (c-ptr c-ptr u64 c-str c-str) u8 (Rig-code g) (Rig-msg g) 256 "BAD_ARGS" "invalid FP8 post epilogue descriptor")
+        (w/call "rt_fp8_launch_post_flags" (c-ptr c-ptr c-ptr c-ptr c-ptr u32 u8 c-ptr c-ptr u64) u8
+                (Rig-st g) engine stream (fp8-at 71) d flags (if amax 1 0) (Rig-code g) (Rig-msg g) 256)))))
+;; Its one launch for m rows.
+(def- post-plan ((m i64) (flags i64)) -> (list (list int)) !ffi
+  (list (r/launch (r/at "4") m 1 256 0 "fff"
+          (cons (fp8-at 71) (append (k/listing (lambda ((i i64)) -> any (fp8-at (fx+ 81 i))) 9)
+                                    (list m 29 flags (w/hex "3f000000") (w/hex "80000000")))))))
+
+(def- check-fp8! ((g Rig)) -> bool (!io !ffi)
+  (let ((d (fp8-desc)) (s55 (r/at "55"))
+        (engine (w/fields! (w/new "RtFp8LtEngine") "RtFp8LtEngine"
+                  (list (list "fn_post_epilogue" (r/at "4")) (list "fn_memset_d32_async" (memset-words))))))
+    (check-fp8-flags! d)
+    (r/cell! 'stream 0)
+    (r/plan! (post-plan 17 11526788) -1)
+    (k/chk! "epilogue on the default stream" (post! g engine 0 d nil t))
+    (k/chk! "one launch and no memset" (and (came? 1 0) (r/memsets? nil)))
+    (desc! d "m" 70000)
+    (r/cell! 'stream s55)
+    (r/plan! (post-plan 70000 10478212) -1)
+    (k/chk! "epilogue of 70000 rows" (post! g engine s55 d t nil))
+    (k/chk! "one launch after a memset" (and (came? 1 0) (r/memsets? (list (list (fp8-at 88) 0 1 s55)))))
+    (k/chk! "no descriptor to launch" (and (not (post! g engine 0 0 nil nil)) (failed-with? g "BAD_ARGS" "invalid FP8 post epilogue descriptor")))
+    (w/fields! engine "RtFp8LtEngine" (list (list "fn_memset_d32_async" 0)))
+    (k/chk! "no memset function" (and (not (post! g engine s55 d t nil)) (failed-with? g "ERR_CUDA" "cuMemsetD32Async")))))
+
+;; ---- XFORM requests ----
+
+;; The leaf that compacts references: four of them, of which one names a tensor.
+(def- check-references! () -> bool (!io !ffi)
+  (let* ((spans (k/u32s '(0 0 0 0 0 0 0 1 1 5 6 2 8 1))) (text (k/bytes-of "0123+4no7")) (size (w/size "W8eXfIo"))
+         (io (w/fields! (w/new "W8eXfIo") "W8eXfIo" (list (list "ntoks" 7) (list "n_args" 4)))) (refs (+ io (b/k-small "W8eXfIo.refs")))
+         (decode (lambda ((n i64)) -> i64 (decode-refs text 9 spans 56 io n)))
+         (ref! (lambda ((i i64) (handle i64) (slot i64)) -> int
+                 (w/fields! (+ refs (fx* i (w/size "W8eXfArgRef"))) "W8eXfArgRef"
+                   (list (list "handle" handle) (list "eoff" 0) (list "slot" slot))))))
+    (ref! 0 3 0) (ref! 1 4 5) (ref! 2 5 2) (ref! 3 6 3)
+    (k/chk! "the bad token is number 5" (fx= (decode size) 5))
+    (k/chk! "one reference is left" (= (b/fld io "W8eXfIo.n_args") 1))
+    (k/chk! "its handle, offset and slot"
+      (and (= (b/fld refs "W8eXfArgRef.handle") 123) (= (b/fld refs "W8eXfArgRef.eoff") 4) (= (b/fld refs "W8eXfArgRef.slot") 5)))
+    (w/fields! io "W8eXfIo" (list (list "n_args" 1)))
+    (w/fields! refs "W8eXfArgRef" (list (list "handle" 4)))
+    (k/w32! spans 8 4294967295)
+    (k/chk! "a span outside the text" (fx= (decode size) -2))
+    (k/chk! "a short request" (fx= (decode (fx- size 1)) -2))))
+
+;; Dispatches request number id with these words.
+(def- request! ((g Rig) (id i64) (words (list str))) -> bool (!io !ffi)
+  (clear-errors! g)
+  (k/scope
+    (let ((toks (k/buf (fx* 8 (len words)))))
+      (put-words! toks 0 words)
+      (w/ok? (w/call "rt_xf_dispatch_vid" (c-ptr i64 c-str c-ptr i32 c-ptr c-ptr u64) u8
+                     (Rig-st g) id (nth 2 words) toks (len words) (Rig-code g) (Rig-msg g) 256)))))
+(def- put-words! ((p int) (i i64) (words (list str))) -> bool !ffi
+  (if (null words) t (progn (k/w! p i (k/cstr (car words))) (put-words! p (fx+ i 1) (cdr words)))))
+
+;; Requests on a session whose slot 1 is a tensor of 8 floats with handle 32769; 32770 names no tensor.
+(def- check-xform! ((g Rig)) -> bool (!io !ffi)
+  (let* ((slot (+ (Rig-st g) (fx+ (b/k-small "RtState.slots") (w/size "RtSlot"))))
+         (zero! (lambda ((ref str) (n str)) -> bool (request! g 28 (list "REQ" "1" "XFORM_ZERO" ref n))))
+         (gemm! (lambda ((a str)) -> bool (request! g 30 (list "REQ" "1" "XFORM_GEMM_SWIGLU" a "bogus_tok" "32769+0" "32769+0" "4" "4" "4")))))
+    (check-references!)
+    (w/fields! slot "RtSlot" (list (list "in_use" 1) (list "gen" 1) (list "dtype" (b/k "DT_F32")) (list "numel" 8) (list "is_cuda" 1)
+                                   (list "dev_ptr" (r/at "1000"))))
+    (st! g (list (list "cu.cuMemsetD32Async" (memset-words)) (list "poisoned" 0)))
+    (r/plan! nil -1)
+    (k/chk! "XFORM_ZERO" (zero! "32769+2" "3"))
+    (let ((once (list (list (r/at "1008") 0 3 (st g "cu.stream")))))
+      (k/chk! "one memset after the offset" (and (r/memsets? once) (= (b/fld slot "RtSlot.last_use_epoch") 1)))
+      (k/chk! "a bad tensor" (and (not (zero! "32769+no" "3")) (failed-with? g "ERR_PARSE" "bad tensor token '32769+no'") (r/memsets? once)))
+      (k/chk! "an unknown tensor comes before a bad count"
+        (and (not (zero! "32770+2" "no")) (failed-with? g "ERR_INVALID_ARG" "") (r/memsets? once)))
+      (k/chk! "a bad count" (and (not (zero! "32769+2" "no")) (failed-with? g "ERR_PARSE" "XFORM_ZERO: bad arguments")))
+      (k/chk! "no count"
+        (and (not (request! g 28 (list "REQ" "1" "XFORM_ZERO" "32770+2"))) (failed-with? g "ERR_PARSE" "XFORM_ZERO: bad arguments")))
+      (k/chk! "a bad second tensor" (and (not (gemm! "32769+0")) (failed-with? g "ERR_PARSE" "bad tensor token 'bogus_tok'")))
+      (k/chk! "an unknown tensor comes before a bad one"
+        (and (not (gemm! "32770+0")) (failed-with? g "ERR_INVALID_ARG" "") (not (failed-with? g "ERR_INVALID_ARG" "bad tensor token"))))
+      (st! g (list (list "cu.is_capturing" 1)))
+      (k/chk! "a bad flag comes before the capture"
+        (and (not (request! g 32 (list "REQ" "1" "XFORM_STATIC_WEIGHTS" "2"))) (failed-with? g "ERR_PARSE" "")))
+      (st! g (list (list "cu.is_capturing" 0)))
+      (k/chk! "no other launch or memset" (and (came? 0 0) (r/memsets? once))))))
+
+;; Runs every check on a new session whose addresses and handles count from base.
+(def- pass! ((kind str) (base int)) -> bool (!io !ffi)
+  (let ((before (k/checks)))
+    (run-checks! base)
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat (str (fx- (k/checks) before)) " checks with " kind " addresses"))
+    t))
+(def- run-checks! ((base int)) -> i64 (!io !ffi)
+  (k/scope
+    (let ((g (make-Rig (w/new "RtState") (k/zbuf (fx* (b/k-small "RT_FLASH_NSLOTS") (w/size "RtSlot"))) (k/buf (fx* 8 (b/k-small "RT_FLASH_NSLOTS")))
+                       (k/buf 64) (k/buf 256))))
+      (r/open! (Rig-st g) base)
+      (k/scope (check-flash! g))
+      (k/scope (check-fp8! g))
+      (k/scope (check-xform! g))
+      0)))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (b/bridge-load! (nth 1 (sys-argv)))
+  (pass! "ordinary" (w/hex "4000"))
+  (pass! "small" 0)
+  (pass! "tagged" (w/tagged "0"))
+  (b/bridge-unload!)
+  (print "CUDA_LAUNCH_ABI_OK")
+  0)
