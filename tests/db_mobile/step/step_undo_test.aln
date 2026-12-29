@@ -208,6 +208,33 @@
                    (fx= (len (ss/corestate-active-structs
                                (ss/core-state-drop-struct s64 (sg/STRUCT-KIND-SEARCH) 64))) 63))))))
 
+;; Maintenance actions 3, 4 and 5 abandon a checkpoint, settle its write and report deleted
+;; files. No other action may run during a checkpoint.
+(def- ckpt-gate-cases () -> bool
+  (let ((allowed (lambda ((act i64)) -> bool
+                   (ss/core-op-allowed-during-ckpt-p (pr/OP-MAINTAIN) (l (vec (mi act)))))))
+    (and (chk "maintenance actions 3, 4 and 5 run during a checkpoint"
+              (and (allowed 3) (allowed 4) (allowed 5)))
+         (chk "maintenance actions 2 and 6 wait for the checkpoint"
+              (not (or (allowed 2) (allowed 6)))))))
+
+;; A profile must support every entry of a manifest, wherever the one it lacks is listed.
+(def- profile-list-cases () -> bool
+  (let* ((seg (lambda ((kind i64)) -> sg/SegEntry
+                (sg/make-segentry kind "seg-1-0.adms" 84 0 1 0 0)))
+         (st (lambda ((kind i64)) -> sg/StructEntry (sg/make-structentry kind 1 kind t)))
+         (segs (list (seg (sg/SEG-KIND-ROWS)) (seg (sg/SEG-KIND-VECTOR))))
+         (structs (list (st (sg/STRUCT-KIND-INDEX)) (st (sg/STRUCT-KIND-VECTOR)))))
+    (and (chk "the full profile opens a vector segment and structure"
+              (and (ss/core-segs-supported-p (sc/PROFILE-FULL) segs)
+                   (ss/core-structs-supported-p (sc/PROFILE-FULL) structs)))
+         (chk "the search profile refuses a vector segment behind a row segment"
+              (and (ss/core-segs-supported-p (sc/PROFILE-SEARCH) (list (car segs)))
+                   (not (ss/core-segs-supported-p (sc/PROFILE-SEARCH) segs))))
+         (chk "the search profile refuses a vector structure behind an index"
+              (and (ss/core-structs-supported-p (sc/PROFILE-SEARCH) (list (car structs)))
+                   (not (ss/core-structs-supported-p (sc/PROFILE-SEARCH) structs)))))))
+
 ;; Decode a wire request for decoded entry points, and build raw/decoded profiles.
 (def- request-msg ((raw str)) -> pr/Msg
   (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok msg) msg) ((res/Err _) (error "request decode"))))
@@ -223,7 +250,8 @@
 (def- p-full ((d bool)) -> (Prof full/FullState) (mk-prof "full" d (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES)) full/full-step-raw full/full-step-msg full/fullstepout-state full/fullstepout-resp))
 
 (def main () -> i64
-  (if (and (rule-cases) (step-state-cases) (read-cases (p-core))
+  (if (and (rule-cases) (step-state-cases) (ckpt-gate-cases) (profile-list-cases)
+           (read-cases (p-core))
            (read-cases (p-local nil)) (read-cases (p-search nil)) (read-cases (p-full nil))
            (read-cases (p-local t)) (read-cases (p-search t)) (read-cases (p-full t))
            (sync-cases (p-core)))
