@@ -1,0 +1,140 @@
+(module fuzz_webhook_adversarial_urls
+  (export url-tokens fuzz-random-urls)
+  (import result :as res)
+  (import cidr :as cidr)
+  (import web.webhook_core :as core)
+  (import fuzz_webhook_adversarial_common :only (chk rng-next rng-pick rand-str))
+  ;; Hostile URL token alphabet for seeded random SSRF URL fuzzing.
+  (def url-tokens () -> (vec str)
+    (vec "https://" "http://" "HTTP://" "file://" "gopher://" "//" "/" "\\" "@" ":" "[" "]"
+         "127.0.0.1" "0x7f000001" "0177.0.0.1" "127.1" "::1" "::ffff:127.0.0.1" "169.254.169.254"
+         "example.com" "443" "80" "0" "65536" "%25" "%2F" "#" "?" "\r" "\n" (bytes-byte 0) "a" "."))
+
+  ;; Valid public DNS hosts for structured URL mutation fuzzing.
+  (def- valid-dns-hosts () -> (vec str)
+    (vec "hooks.example.com" "api-1.webhooks.test" "sub.domain.org" "a.b.c.example.net" "wh-09.service.io"))
+
+  ;; Valid global literal IP authorities (IPv4 and bracketed IPv6) for structured URL mutation fuzzing.
+  (def- valid-global-ip-hosts () -> (vec str)
+    (vec "93.184.216.34" "1.1.1.1" "8.8.8.8" "151.101.1.69"
+         "[2606:2800:220:1:248:1893:25c8:1946]" "[2606:4700:4700::1111]"))
+
+  ;; Hostile non-global literal IP authorities (must be blocked by Stage 1 or Stage 2 SSRF checks).
+  (def- hostile-ip-hosts () -> (vec str)
+    (vec "127.0.0.1" "127.0.0.2" "169.254.169.254" "10.0.0.1" "172.16.0.1" "192.168.1.1"
+         "100.64.0.1" "0.0.0.0" "[::1]" "[::ffff:127.0.0.1]" "[::ffff:169.254.169.254]"
+         "[::ffff:10.0.0.1]" "[fe80::1]" "[fc00::1]" "[64:ff9b::127.0.0.1]" "[2002:7f00:1::]"))
+
+  ;; Valid request paths and queries for structured URL mutation fuzzing.
+  (def- valid-url-paths () -> (vec str)
+    (vec "/" "/hook" "/v1/events" "/v1/events?a=1&b=2" "/webhooks/receive?src=test"))
+
+  ;; Verify Stage 1 invariants plus the Stage 2 global-IP check on any accepted URL, returning actual chk count.
+  (def- check-accepted-url ((pol core/SsrfPolicy) (parsed core/WebhookUrl) (expect-ip bool)) -> i64
+    (let* ((tgt (core/webhookurl-target parsed))
+           (ip (core/webhookurl-ip parsed)))
+      (chk "rand-url-https" (equal (core/webhookurl-scheme parsed) "https"))
+      (chk "rand-url-port443" (fx= (core/webhookurl-port parsed) 443))
+      (chk "rand-url-clean-target"
+        (and (fx< (string-find tgt "\r" 0) 0) (fx< (string-find tgt "\n" 0) 0)
+             (fx< (bytes-find-byte tgt 0 0) 0) (fx< (string-find tgt "#" 0) 0)))
+      (cond
+        (expect-ip
+         (chk "rand-url-ip-present" (not (null ip)))
+         (chk "rand-url-ip-allowed" (and (not (null ip)) (core/webhook-ssrf-ip-allowed-p pol ip)))
+         (chk "rand-url-ip-global"
+           (and (not (null ip)) (equal (cidr/ip-classify (cidr/ip-unwrap-mapped ip)) 'global)))
+         6)
+        ((not (null ip))
+         (if (core/webhook-ssrf-ip-allowed-p pol ip)
+           (progn
+             (chk "rand-url-soup-ip-global" (equal (cidr/ip-classify (cidr/ip-unwrap-mapped ip)) 'global))
+             4)
+           3))
+        (t 3))))
+
+  ;; Mutate a valid base host+path with one hostile Stage-1 SSRF/parser-confusion injection.
+  (def- mutate-hostile-stage1 ((x i64) (host str) (path str)) -> str
+    (case (rng-pick x 12)
+      (0 (cat "http://" host path))
+      (1 (cat "HTTP://" host path))
+      (2 (cat "file://" host path))
+      (3 (cat "gopher://" host path))
+      (4 (cat "https://" host ":80" path))
+      (5 (cat "https://" host ":8443" path))
+      (6 (cat "https://" host ":0" path))
+      (7 (cat "https://" host ":65536" path))
+      (8 (cat "https://user@" host path))
+      (9 (cat "https://" host path "#frag"))
+      (10 (cat "https://" host path "\r\nX: 1"))
+      (else (cat "https://0x7f000001" path))))
+
+  ;; Fuzz 1,000 structured mutated valid + adversarial URLs, counting only actual chk calls executed.
+  (def- fuzz-random-urls-loop ((pol core/SsrfPolicy) (tv (vec str)) (dns (vec str)) (gips (vec str))
+                               (hips (vec str)) (paths (vec str)) (x i64) (left i64)
+                               (cnt i64) (dns-acc i64) (ip-acc i64) (hostile-rej i64)) -> i64
+    (if (fx<= left 0)
+      (progn
+        (chk "rand-urls-coverage" (and (fx>= dns-acc 100) (fx>= ip-acc 100) (fx>= hostile-rej 200)))
+        (fx+ cnt 1))
+      (let* ((x1 (rng-next x))
+             (x2 (rng-next x1))
+             (x3 (rng-next x2))
+             (mode (rng-pick x1 20))
+             (port-suf (if (fx= (rng-pick x2 2) 0) "" ":443"))
+             (path (at paths (rng-pick x3 (len paths)))))
+        (cond
+          ;; Mode 0..4 (25%): valid public DNS URLs -> must pass Stage 1 with clean invariants and nil ip.
+          ((fx< mode 5)
+           (let* ((u (cat "https://" (at dns (rng-pick x2 (len dns))) port-suf path))
+                  (r (core/webhook-validate-url pol u)))
+             (match r
+               ((res/Err _) (error (cat "FAIL: rand-url-valid-dns rejected: " u)))
+               ((res/Ok parsed)
+                (let ((c (check-accepted-url pol parsed nil)))
+                  (chk "rand-url-dns-no-ip" (null (core/webhookurl-ip parsed)))
+                  (fuzz-random-urls-loop pol tv dns gips hips paths x3 (fx- left 1)
+                    (fx+ cnt (fx+ c 1)) (fx+ dns-acc 1) ip-acc hostile-rej))))))
+          ;; Mode 5..8 (20%): valid global literal-IP URLs -> must pass Stage 1 + Stage 2 global-IP check.
+          ((fx< mode 9)
+           (let* ((u (cat "https://" (at gips (rng-pick x2 (len gips))) port-suf path))
+                  (r (core/webhook-validate-url pol u)))
+             (match r
+               ((res/Err _) (error (cat "FAIL: rand-url-valid-ip rejected: " u)))
+               ((res/Ok parsed)
+                (let ((c (check-accepted-url pol parsed t)))
+                  (fuzz-random-urls-loop pol tv dns gips hips paths x3 (fx- left 1)
+                    (fx+ cnt c) dns-acc (fx+ ip-acc 1) hostile-rej))))))
+          ;; Mode 9..13 (25%): hostile non-global literal-IP URLs -> must be blocked at Stage 1 or Stage 2.
+          ((fx< mode 14)
+           (let* ((u (cat "https://" (at hips (rng-pick x2 (len hips))) port-suf path))
+                  (blocked (match (core/webhook-validate-url pol u)
+                             ((res/Err _) t)
+                             ((res/Ok parsed)
+                              (let ((ip (core/webhookurl-ip parsed)))
+                                (and (not (null ip)) (not (core/webhook-ssrf-ip-allowed-p pol ip))))))))
+             (chk (cat "rand-url-hostile-ip-blocked:" u) blocked)
+             (fuzz-random-urls-loop pol tv dns gips hips paths x3 (fx- left 1)
+               (fx+ cnt 1) dns-acc ip-acc (fx+ hostile-rej 1))))
+          ;; Mode 14..17 (20%): valid base mutated with hostile Stage-1 injection -> must fail Stage 1.
+          ((fx< mode 18)
+           (let* ((host (at dns (rng-pick x2 (len dns))))
+                  (u (mutate-hostile-stage1 x3 host path)))
+             (chk (cat "rand-url-hostile-mut-err:" u) (res/err-p (core/webhook-validate-url pol u)))
+             (fuzz-random-urls-loop pol tv dns gips hips paths (rng-next x3) (fx- left 1)
+               (fx+ cnt 1) dns-acc ip-acc (fx+ hostile-rej 1))))
+          ;; Mode 18..19 (10%): pure random token soup -> if accepted, assert invariants + global-IP check.
+          (t
+           (let* ((k (fx+ 1 (rng-pick x2 10)))
+                  (p (rand-str x2 k tv (strbuf-new 64)))
+                  (c (match (core/webhook-validate-url pol (car p))
+                       ((res/Err _) 0)
+                       ((res/Ok parsed) (check-accepted-url pol parsed nil)))))
+             (fuzz-random-urls-loop pol tv dns gips hips paths (cdr p) (fx- left 1)
+               (fx+ cnt c) dns-acc ip-acc hostile-rej)))))))
+
+  ;; Entrypoint for 1,000 structured mutated + adversarial URL fuzz cases.
+  (def fuzz-random-urls ((pol core/SsrfPolicy) (tv (vec str)) (x i64) (left i64) (cnt i64)) -> i64
+    (fuzz-random-urls-loop pol tv (valid-dns-hosts) (valid-global-ip-hosts)
+      (hostile-ip-hosts) (valid-url-paths) x left cnt 0 0 0))
+)

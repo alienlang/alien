@@ -1,0 +1,19 @@
+(module fuzz_webhook_adversarial_backoff
+  (export fuzz-backoff-loop)
+  (import web.webhook_core :as core)
+  (import fuzz_webhook_adversarial_common :only (chk rng-next rng-pick))
+  ;; Fuzz 500 seeded random backoff / Retry-After inputs proving strict [0, cap] bounds and zero overflow.
+  (def fuzz-backoff-loop ((x i64) (left i64) (cnt i64)) -> i64
+    (if (fx<= left 0) cnt
+      (let* ((x1 (rng-next x))
+             (att (rng-pick x1 120))
+             (base (fx+ 1 (rng-pick (rng-next x1) 5000)))
+             (cap (fx+ base (rng-pick (rng-next (rng-next x1)) 300000)))
+             (draw (fxshl (fxand x1 1073741823) 30))
+             (ms (core/webhook-backoff-ms att base cap draw nil))
+             (ra-secs (rng-pick x1 900000))
+             (ms-ra (core/webhook-backoff-ms att base cap draw ra-secs)))
+        (chk "backoff-bounded" (and (fx>= ms 0) (fx<= ms cap)))
+        (chk "backoff-ra-bounded" (and (fx>= ms-ra 0) (fx<= ms-ra cap)))
+        (fuzz-backoff-loop (rng-next x1) (fx- left 1) (fx+ cnt 2)))))
+)

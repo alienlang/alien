@@ -1,0 +1,34 @@
+(module desktop_e2e_ops_a_mods.decoder
+  (export op-g5)
+  (import sh :as sh)
+  (import web_bridge :as b)
+  ;; Group 5 (W6): 64/64 picker tiles + abort cap.
+  (def op-g5 ((dist-dir str)) -> (list any)
+    (list
+      (b/s-read "wb" (sh/path-join dist-dir "ui_decode.wasm") "bin")
+      (b/s-call "sc" (list "dui" "validateWorkerWasmSchema") (list (b/r "wb") (b/jmap (list (cons "maxPages" 512) (cons "requireAllPorts" (b/jt))))))
+      (b/s-wasm-mod "mod" (b/r "wb"))
+      (b/s-new "pool" (list "dh" "DecoderPoolController") (list 2))
+      (b/s-call "t0" (list "performance" "now") nil) (b/s-let "allOk" (b/jt))
+      (b/s-for "_t" 1 65
+        (list
+          (b/s-call "_sj" (list "pool" "startJob") (list (b/r "_t"))) (b/s-if (b/jnot (b/r "_sj")) (list (b/s-mut "allOk" (b/jf))))
+          (b/s-wasm-mem "_m" (b/jmap (list (cons "initial" (b/rp (list "sc" "memMin"))) (cons "maximum" (b/rp (list "sc" "memMax"))))))
+          (b/s-wasm-inst "_ins" (b/r "mod") (b/jmap (list (cons "env" (b/jmap (list
+            (cons "memory" (b/r "_m"))
+            (cons "port_exec" (b/jfn (list "o" "a") nil (b/jadd (b/jmul (b/r "o") (b/bi 10)) (b/r "a"))))
+            (cons "port_read" (b/jfn (list "s") nil (b/jadd (b/r "s") (b/bi 1))))
+            (cons "port_wait" (b/jfn (list "x") nil (b/r "x")))))))))
+          (b/s-call0 (list "_ins" "exports" "alien_lib_init") nil)
+          (b/s-call "_ws" (list "_ins" "exports" "worker_step") (list (b/bi 192) (b/bi 192)))
+          (b/s-call "_cj" (list "pool" "completeJob") (list (b/r "_t")))
+          (b/s-if (b/jor (list (b/jle (b/num (b/r "_ws")) 0) (b/jnot (b/r "_cj")) (b/jne (b/rp (list "pool" "retiringSlots")) 0))) (list (b/s-mut "allOk" (b/jf))))))
+      (b/s-call "t1" (list "performance" "now") nil) (b/s-let "done" (b/rp (list "pool" "completedCount")))
+      (b/s-call "a0" (list "pool" "startJob") (list 65)) (b/s-call "a1" (list "pool" "abortJob") (list 65)) (b/s-let "a2" (b/rp (list "pool" "retiringSlots")))
+      (b/s-call "a3" (list "pool" "startJob") (list 66)) (b/s-call "a4" (list "pool" "abortJob") (list 66)) (b/s-let "a5" (b/rp (list "pool" "retiringSlots")))
+      (b/s-call "a6" (list "pool" "canAdmit") nil) (b/s-call "a7" (list "pool" "onRetiringSettled") nil) (b/s-call "a8" (list "pool" "onRetiringSettled") nil)
+      (b/s-let "a9" (b/rp (list "pool" "retiringSlots"))) (b/s-call "a10" (list "pool" "canAdmit") nil)
+      (b/s-outs (list (cons "scOk" (b/rp (list "sc" "ok"))) (cons "allOk" (b/r "allOk")) (cons "done" (b/r "done"))
+                      (cons "ms" (b/jsub (b/r "t1") (b/r "t0")))
+                      (cons "ab" (b/jlist (list (b/r "a0") (b/r "a1") (b/r "a2") (b/r "a3") (b/r "a4") (b/r "a5") (b/r "a6") (b/r "a7") (b/r "a8") (b/r "a9") (b/r "a10"))))))))
+)

@@ -1,0 +1,143 @@
+(module fuzz_webhook_adversarial_signature
+  (export fuzz-sig-grammar fuzz-framing-loop sig-tokens fuzz-random-sigs fuzz-req-and-dedup)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import web.types :as wt)
+  (import web.webhook_core :as core)
+  (import fuzz_webhook_adversarial_common :only (chk need rep rng-next rng-pick rand-str key-active key-prev single-ks dual-ks sign-ok verify-err-is all-256-bytes))
+  ;; ---------------------------------------------------------------------------
+  ;; 1. X-Alien-Signature Grammar, Clock Skew, Dual-Key & Framing Collision Fuzz
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify every rejected signature in xs returns the expected WebhookError, returning check count.
+  (def- check-bad-sigs ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg) (now i64)
+                        (xs (list str)) (want core/WebhookError) (n i64)) -> i64
+    (if (null xs) n
+      (progn
+        (chk (cat "bad-sig:" (car xs)) (verify-err-is ks cfg now "evt-1" (car xs) "hello" nil want))
+        (check-bad-sigs ks cfg now (cdr xs) want (fx+ n 1)))))
+
+  ;; Deterministic adversarial probes for signature syntax, timestamps, tag limits, and controls.
+  (def fuzz-sig-grammar () -> i64
+    (let* ((ks (single-ks))
+           (cfg (core/webhook-default-verify-cfg))
+           (good (sign-ok ks "evt-1" 1000 "hello" nil))
+           (tag (sub good 10 (len good)))
+           (v1 (cat "v1=" tag))
+           (wrong (cat "v1=" (if (fx= (byte tag 0) 48) "1" "0") (sub tag 1 64)))
+           (upper (cat "v1=" (bytes-ascii-upcase tag)))
+           (nonhex (cat "v1=g" (sub tag 1 64)))
+           (manual-t0 (cat "t=0,v1=" (crypto/hmac-sha256-hex (key-active) "evt-1.0.hello")))
+           (bad (list "" " " "," ",," "=" "t=" "v1=" "t=1000" v1
+                      (cat "t=0," v1) (cat "t=00," v1) (cat "t=01000," v1) (cat "t=+1000," v1)
+                      (cat "t=-0," v1) (cat "t=-1," v1) (cat "t=9999999999999999999," v1)
+                      (cat "t=1152921504606846976," v1) (cat "t=1000,t=1000," v1) (cat "t=1000,t=1001," v1)
+                      (cat "t=1000," v1 "," wrong "," wrong "," wrong "," wrong)
+                      (cat "t=1000," wrong "," wrong "," wrong "," wrong "," v1)
+                      (cat "t=1000," upper) (cat "t=1000," nonhex)
+                      (cat "t=1000,v1= " tag) (cat "t=1000,v1=" (sub tag 0 63)) (cat "t=1000,v1=" tag "a")
+                      (cat "t=1000,v1=" tag (bytes-byte 0)) (cat "t=1000,v1=" tag ",")
+                      (cat ",t=1000," v1) (cat "t=1000,," v1) (cat "t=1000,v2=," v1)
+                      (cat "t=1000,v2=ok," v1 "\r") (cat "t=1000,v2=ok," v1 "\n")
+                      (cat "t=1000,v2=" (bytes-byte 0) "," v1) (cat "t=1000,v2=" (bytes-byte 127) "," v1)
+                      (cat "t=1000,v2=" (bytes-byte 255) "," v1) (cat good ",v2=" (rep "x" 500))))
+           (c1 (check-bad-sigs ks cfg 1000 bad (core/WebhookErrInvalidSignature) 0)))
+      ;; Regression for Bug 6: t=0 must be rejected even when now <= replay-window and HMAC matches id.0.payload.
+      (chk "regress-t0-within-window" (verify-err-is ks cfg 100 "evt-1" manual-t0 "hello" nil (core/WebhookErrInvalidSignature)))
+      ;; Unknown schemes with valid printable values are ignored when paired with valid t and <= 4 v1 tags.
+      (chk "unknown-v2-ignored"
+        (match (core/webhook-verify-signature ks cfg 1000 "evt-1" (cat "v2=abc,t=1000,v99=xyz," v1) "hello" nil)
+          ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+      ;; Exact clock skew boundaries: now-t == window vs +1, t-now == skew vs +1.
+      (chk "skew-past-exact"
+        (match (core/webhook-verify-signature ks cfg 1300 "evt-1" good "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+      (chk "skew-past-plus1"
+        (verify-err-is ks cfg 1301 "evt-1" good "hello" nil (core/WebhookErrReplayExpired)))
+      (chk "skew-future-exact"
+        (match (core/webhook-verify-signature ks cfg 970 "evt-1" good "hello" nil) ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+      (chk "skew-future-plus1"
+        (verify-err-is ks cfg 969 "evt-1" good "hello" nil (core/WebhookErrReplayFuture)))
+      ;; Dual-key expiry exact boundary: now == expires (accepted) vs now == expires + 1 (rejected).
+      (let ((old-sig (sign-ok (core/make-webhookkeyset (key-prev) nil 0) "evt-1" 1000 "hello" nil)))
+        (chk "dual-expiry-exact"
+          (match (core/webhook-verify-signature (dual-ks 1000) cfg 1000 "evt-1" old-sig "hello" nil)
+            ((res/Ok ts) (fx= ts 1000)) (_ nil)))
+        (chk "dual-expiry-plus1"
+          (verify-err-is (dual-ks 1000) cfg 1001 "evt-1" old-sig "hello" nil (core/WebhookErrInvalidSignature)))
+        (chk "dual-active-after-expiry"
+          (match (core/webhook-verify-signature (dual-ks 1000) cfg 1001 "evt-1" good "hello" nil)
+            ((res/Ok ts) (fx= ts 1000)) (_ nil))))
+      ;; Binary/NUL/empty payloads round-trip cleanly.
+      (let* ((bin (all-256-bytes))
+             (s-empty (sign-ok ks "evt-bin" 1000 "" nil))
+             (s-nul (sign-ok ks "evt-bin" 1000 (cat (bytes-byte 0) "a" (bytes-byte 0)) nil))
+             (s-bin (sign-ok ks "evt-bin" 1000 bin nil)))
+        (chk "payload-empty" (res/ok-p (core/webhook-verify-signature ks cfg 1000 "evt-bin" s-empty "" nil)))
+        (chk "payload-nul" (res/ok-p (core/webhook-verify-signature ks cfg 1000 "evt-bin" s-nul (cat (bytes-byte 0) "a" (bytes-byte 0)) nil)))
+        (chk "payload-all256" (res/ok-p (core/webhook-verify-signature ks cfg 1000 "evt-bin" s-bin bin nil))))
+      (fx+ c1 12)))
+
+  ;; Probe 100 iterations (400 checks) of domain-separation and metadata length-framing collisions.
+  (def fuzz-framing-loop ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg) (i i64) (cnt i64)) -> i64
+    (if (fx>= i 100) cnt
+      (let* ((m1 (cat "meta" (str i)))
+             (m2 (cat "meta" (str i) ".x"))
+             (id1 (cat "id-" (str i)))
+             (p1 (cat "body-" (str i)))
+             (sig-nometa (sign-ok ks id1 2000 p1 nil))
+             (sig-meta (sign-ok ks id1 2000 p1 m1))
+             ;; Craft payload attempting to mimic metadata-framed input without metadata.
+             (spoof-payload (cat "." (str (len m1)) ":" m1 "." id1 ".2000." p1)))
+        (chk "meta-vs-nometa" (verify-err-is ks cfg 2000 id1 sig-nometa p1 m1 (core/WebhookErrInvalidSignature)))
+        (chk "nometa-vs-meta" (verify-err-is ks cfg 2000 id1 sig-meta p1 nil (core/WebhookErrInvalidSignature)))
+        (chk "meta-shifted" (verify-err-is ks cfg 2000 id1 sig-meta p1 m2 (core/WebhookErrInvalidSignature)))
+        (chk "spoof-domain-sep" (verify-err-is ks cfg 2000 id1 sig-meta spoof-payload nil (core/WebhookErrInvalidSignature)))
+        (fuzz-framing-loop ks cfg (fx+ i 1) (fx+ cnt 4)))))
+
+  ;; Hostile signature token alphabet for seeded random fuzzing.
+  (def sig-tokens () -> (vec str)
+    (vec "t=" "v1=" "v2=" "," "=" " " "\t" "\r" "\n" (bytes-byte 0) (bytes-byte 127) (bytes-byte 255)
+         "0" "1" "1000" "-1" "+1" "01000" "deadbeef" "DEADBEEF" "g" "z"
+         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" "x" ":"))
+
+  ;; Fuzz 1,000 seeded random signature strings; none may crash or verify as authentic.
+  (def fuzz-random-sigs ((ks core/WebhookKeySet) (cfg core/WebhookVerifyCfg)
+                          (tv (vec str)) (x i64) (left i64) (cnt i64)) -> i64
+    (if (fx<= left 0) cnt
+      (let* ((x1 (rng-next x))
+             (k (fx+ 1 (rng-pick x1 16)))
+             (p (rand-str x1 k tv (strbuf-new 64)))
+             (r (core/webhook-verify-signature ks cfg 1000 "evt-fuzz" (car p) "payload" nil)))
+        (chk "random-sig-must-err" (res/err-p r))
+        (fuzz-random-sigs ks cfg tv (cdr p) (fx- left 1) (fx+ cnt 1)))))
+
+  ;; Fuzz webhook-verify-request duplicate headers and WebhookDedupCache collision/boundary invariants.
+  (def fuzz-req-and-dedup () -> i64
+    (let* ((ks (single-ks))
+           (cfg (core/webhook-default-verify-cfg))
+           (sig (sign-ok ks "evt-1" 1000 "body" nil))
+           (r-dup-id (wt/make-webreq (wt/ProtoH1) "POST" "/hook" "" "a"
+                       (list (cons "X-Alien-Webhook-Id" "evt-1") (cons "x-alien-webhook-id" "evt-2")
+                             (cons "X-Alien-Signature" sig))
+                       #() (wt/ReqBytes "body") "" "" 0 ""))
+           (r-dup-sig (wt/make-webreq (wt/ProtoH1) "POST" "/hook" "" "a"
+                        (list (cons "X-Alien-Webhook-Id" "evt-1") (cons "X-Alien-Signature" sig)
+                              (cons "x-alien-signature" sig))
+                        #() (wt/ReqBytes "body") "" "" 0 ""))
+           (c0 (need "dedup-new" (core/webhook-dedup-new 2 60)))
+           (s1 (core/webhook-dedup-check c0 "ab" "c" 1000))
+           (s2 (core/webhook-dedup-check (cdr s1) "a" "bc" 1000))
+           (s3 (core/webhook-dedup-check (cdr s2) "ab" "c" 1000))
+           (s4 (core/webhook-dedup-check (cdr s3) "z" "full" 1000))
+           (s5 (core/webhook-dedup-check (cdr s4) "z" "rollback" 999))
+           (s6 (core/webhook-dedup-check (cdr s4) "z" "after-exp" 1061)))
+      (chk "dup-id-err" (match (core/webhook-verify-request ks cfg 1000 r-dup-id nil) ((res/Err (core/WebhookErrInvalidId)) t) (_ nil)))
+      (chk "dup-sig-err" (match (core/webhook-verify-request ks cfg 1000 r-dup-sig nil) ((res/Err (core/WebhookErrInvalidSignature)) t) (_ nil)))
+      (chk "dedup-new-1" (equal (car s1) (core/WebhookNew)))
+      (chk "dedup-scope-sep" (equal (car s2) (core/WebhookNew)))
+      (chk "dedup-dup" (equal (car s3) (core/WebhookDuplicate)))
+      (chk "dedup-full-rej" (equal (car s4) (core/WebhookDedupRejected)))
+      (chk "dedup-rollback-rej" (equal (car s5) (core/WebhookDedupRejected)))
+      (chk "dedup-pruned-after-ret" (equal (car s6) (core/WebhookNew)))
+      8))
+)

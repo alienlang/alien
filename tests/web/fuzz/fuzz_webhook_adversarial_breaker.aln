@@ -1,0 +1,58 @@
+(module fuzz_webhook_adversarial_breaker
+  (export fuzz-breaker-2000-tenants)
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.proxy :as proxy)
+  (import web.webhook_core :as core)
+  (import web.webhook :as wh)
+  (import fuzz_webhook_adversarial_common :only (chk need))
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Multi-Tenant Breaker Pool Fuzzing (2,000 Tenants Churn & Non-Starvation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build a synthetic validated WebhookUrl for origin index i.
+  (def- tenant-url ((i i64)) -> core/WebhookUrl
+    (match (core/webhook-validate-url (core/webhook-default-ssrf-policy) (cat "https://h" (str i) ".example.com/hook"))
+      ((res/Ok u) u)
+      ((res/Err _) (error "FAIL: tenant-url"))))
+
+  ;; Churn 2,000 hostile tenants with open/close/neutral transitions while proving honest tenants are never starved.
+  (def- churn-tenants-loop ((pool wh/WebhookBreakerPool) (honest-url core/WebhookUrl) (i i64) (cnt i64)) -> i64 (!io !actors !try)
+    (if (fx>= i 2000) cnt
+      (let* ((u (tenant-url i))
+             (dl (fx+ (net/acr-monotonic-ns) 2000000000))
+             (tenant (cat "hostile-" (str i)))
+             (lease (wh/webhook-breaker-acquire pool u tenant dl)))
+        (chk (cat "hostile-acquire-" (str i)) (not (null lease)))
+        ;; Mix success, failure, and neutral outcomes (mod 3: 0=success, 1=failure, 2=neutral; cooldown=1ms so half-open/eviction churns).
+        (let ((out (case (fxmod i 3) (0 (wh/WebhookSuccess)) (1 (wh/WebhookFailure)) (else (wh/WebhookNeutral)))))
+          (chk (cat "hostile-report-" (str i)) (wh/webhook-breaker-report (need "lease" lease) out)))
+        (let ((honest-cnt
+                (if (fx= (fxmod i 50) 0)
+                  (let* ((hl (wh/webhook-breaker-acquire pool honest-url "honest-tenant" (fx+ (net/acr-monotonic-ns) 2000000000))))
+                    (chk (cat "honest-not-starved-at-" (str i)) (not (null hl)))
+                    (chk "honest-report" (wh/webhook-breaker-report (need "hl" hl) (wh/WebhookSuccess)))
+                    2)
+                  0)))
+          (churn-tenants-loop pool honest-url (fx+ i 1) (fx+ cnt (fx+ 2 honest-cnt)))))))
+
+  ;; Run 2,000-tenant churn test with short cooldown to exercise open -> half-open -> close -> cross-tenant eviction.
+  (def fuzz-breaker-2000-tenants () -> i64 (!io !actors !fs-ro !try)
+    (let* ((cfg (proxy/make-circuitcfg 1 1 500 2000 1024))
+           (pool (need "breaker-start" (wh/webhook-breaker-start cfg 64 16)))
+           (honest-url (tenant-url 999999))
+           (c1 (churn-tenants-loop pool honest-url 0 0))
+           ;; Probe 10 distinct honest tenants after the 2,000-tenant hostile storm.
+           (c2 (check-honest-post-storm pool 0 0)))
+      (chk "breaker-stop-clean" (wh/webhook-breaker-stop pool))
+      (fx+ c1 (fx+ c2 1))))
+
+  ;; Verify 10 fresh honest tenants immediately obtain leases after 2,000 hostile tenants churned the table.
+  (def- check-honest-post-storm ((pool wh/WebhookBreakerPool) (i i64) (cnt i64)) -> i64 (!io !actors !try)
+    (if (fx>= i 10) cnt
+      (let* ((u (tenant-url (fx+ 500000 i)))
+             (l (wh/webhook-breaker-acquire pool u (cat "honest-post-" (str i)) (fx+ (net/acr-monotonic-ns) 2000000000))))
+        (chk (cat "honest-post-" (str i)) (not (null l)))
+        (chk "honest-post-report" (wh/webhook-breaker-report (need "hl" l) (wh/WebhookSuccess)))
+        (check-honest-post-storm pool (fx+ i 1) (fx+ cnt 2)))))
+)
