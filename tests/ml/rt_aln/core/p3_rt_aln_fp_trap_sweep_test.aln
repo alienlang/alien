@@ -17,6 +17,9 @@
 ;;;                       tanf, atanf, atan2f, asinf, acosf, sinhf, coshf,
 ;;;                       tanhf, cbrtf, erff, hypotf, powf
 ;;;   - cuda_numeric      finite? (the f32-round finite check)
+;;;   - cuda_shampoo_core, cuda_shampoo_math, engine_rocm_abi and rocm_fp8
+;;;                       signaling NaN classification, bounds, abs, extrema,
+;;;                       tensorwise scale and FP8 alpha admission
 ;;;   - the (-0.0 sign) guards in pow and rsqrt, which built +-Inf from
 ;;;     1.0 / x with x a zero, and the neg32 exp kernel prep, which built
 ;;;     its NaN from x - x; both now check the sign or exponent bits
@@ -48,12 +51,12 @@
 ;;; exit 0. The children do not recurse.
 ;;;
 ;;; Build and run from the repository root at each optimization level, for example:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe /tmp/fptrapsweep_o2 --link-lib m --link-lib dl --link-lib pthread
-;;;   /tmp/fptrapsweep_o2
-;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe /tmp/fptrapsweep_o1 --link-lib m --link-lib dl --link-lib pthread
-;;;   /tmp/fptrapsweep_o1
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe /tmp/fptrapsweep_gc --link-lib m --link-lib dl --link-lib pthread
-;;;   /tmp/fptrapsweep_gc
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_shampoo --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/rocm --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe build/fptrapsweep_o2 --link-lib m --link-lib dl --link-lib pthread
+;;;   build/fptrapsweep_o2
+;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_shampoo --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/rocm --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe build/fptrapsweep_o1 --link-lib m --link-lib dl --link-lib pthread
+;;;   build/fptrapsweep_o1
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_shampoo --lib-dir ext/ml/rt_aln/engines --lib-dir ext/ml/rocm --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe build/fptrapsweep_gc --link-lib m --link-lib dl --link-lib pthread
+;;;   build/fptrapsweep_gc
 ;;; Discovered as tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln by
 ;;; tests/ml/run_ml_tests.aln rt_aln (compiled, not alien-run).
 
@@ -61,7 +64,9 @@
 (import f32_math :as fm)
 (import cuda_numeric :as cn)
 (import cuda_shampoo_core :as sc)
+(import cuda_shampoo_math :as sm)
 (import engine_rocm_abi :as ra)
+(import rocm_fp8 :as rfp8)
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
@@ -444,6 +449,67 @@
           (u64= (f64->bits (sc/absf (bits->f64 18442240474082181121))) 9218868437227405313))))
     0))
 
+;; The remaining signaling NaN sites classify by integer bits and quiet a
+;; signaling NaN payload without arithmetic. Every probe arms FE_INVALID, so
+;; reverting any single site traps at -O1 instead of passing quietly.
+(def- snan-edges! ((m Masks)) -> i64 (!io !ffi)
+  (sum-fails
+    (list
+      (probe-bool! m "rocm fp8 admission rejects signaling NaN and admits finite negative alpha"
+        (lambda () -> bool
+          (and (not (rfp8/rocm-fp8-gemm-valid? 28 28 0 0 (bits->f64 9218868437227405313) nil))
+               (not (rfp8/rocm-fp8-gemm-valid? 28 28 0 0 (bits->f64 9218868437227405313) t))
+               (not (rfp8/rocm-fp8-gemm-valid? 28 28 0 0 (bits->f64 18442240474082181121) nil))
+               (not (rfp8/rocm-fp8-gemm-valid? 28 28 0 0 (POS) nil))
+               (rfp8/rocm-fp8-gemm-valid? 28 28 0 0 1.0 nil)
+               (rfp8/rocm-fp8-gemm-valid? 28 28 0 0 -1.0 nil))))
+      (probe-bool! m "shampoo fmin quiets signaling NaN"
+        (lambda () -> bool
+          (and (u64= (f64->bits (sm/fmin (bits->f64 9218868437227405313) 1.0)) 9221120237041090561)
+               (u64= (f64->bits (sm/fmin 1.0 (bits->f64 9218868437227405313))) 9221120237041090561)
+               (u64= (f64->bits (sm/fmin (bits->f64 9218868437227405314) 1.0)) 9221120237041090562)
+               (u64= (f64->bits (sm/fmin 1.0 (bits->f64 9218868437227405314))) 9221120237041090562)
+               (u64= (f64->bits (sm/fmin (bits->f64 18442240474082181121) 1.0)) 18444492273895866369)
+               (u64= (f64->bits (sm/fmin (bits->f64 9218868437227405313) (bits->f64 9218868437227405314))) 9221120237041090561)
+               (u64= (f64->bits (sm/fmin (bits->f64 9221120237041090561) 1.0)) 9221120237041090561))))
+      (probe-bool! m "shampoo fmax quiets signaling NaN"
+        (lambda () -> bool
+          (and (u64= (f64->bits (sm/fmax (bits->f64 9218868437227405313) 1.0)) 9221120237041090561)
+               (u64= (f64->bits (sm/fmax (bits->f64 9218868437227405314) 1.0)) 9221120237041090562)
+               (u64= (f64->bits (sm/fmax 1.0 (bits->f64 9218868437227405314))) 9221120237041090562)
+               (u64= (f64->bits (sm/fmax 1.0 (bits->f64 18442240474082181121))) 18444492273895866369)
+               (u64= (f64->bits (sm/fmax (bits->f64 9218868437227405314) (bits->f64 9218868437227405313))) 9221120237041090562))))
+      (probe-bool! m "shampoo fmin and fmax choose extrema with ties to second"
+        (lambda () -> bool
+          (and (f64= (sm/fmin 1.0 2.0) 1.0)
+               (f64= (sm/fmin 2.0 1.0) 1.0)
+               (f64= (sm/fmax 1.0 2.0) 2.0)
+               (f64= (sm/fmax 2.0 1.0) 2.0)
+               (u64= (f64->bits (sm/fmin 0.0 (bits->f64 9223372036854775808))) 9223372036854775808)
+               (u64= (f64->bits (sm/fmin (bits->f64 9223372036854775808) 0.0)) 0)
+               (u64= (f64->bits (sm/fmax 0.0 (bits->f64 9223372036854775808))) 9223372036854775808)
+               (u64= (f64->bits (sm/fmax (bits->f64 9223372036854775808) 0.0)) 0)
+               (f64= (sm/fmin (POS) 1.0) 1.0)
+               (u64= (f64->bits (sm/fmin (NEG) 1.0)) 18442240474082181120)
+               (f64= (sm/fmin 1.0 (POS)) 1.0)
+               (u64= (f64->bits (sm/fmin 1.0 (NEG))) 18442240474082181120)
+               (u64= (f64->bits (sm/fmax (POS) 1.0)) 9218868437227405312)
+               (f64= (sm/fmax (NEG) 1.0) 1.0)
+               (u64= (f64->bits (sm/fmax 1.0 (POS))) 9218868437227405312)
+               (f64= (sm/fmax 1.0 (NEG)) 1.0))))
+      (probe-bool! m "shampoo tensorwise scale quiets signaling NaN"
+        (lambda () -> bool
+          (and (u64= (f64->bits (sm/tensorwise-scale (bits->f64 9218868437227405313))) 9221120237041090561)
+               (u64= (f64->bits (sm/tensorwise-scale (bits->f64 9218868437227405314))) 9221120237041090562)
+               (u64= (f64->bits (sm/tensorwise-scale (bits->f64 18442240474082181121))) 18444492273895866369))))
+      (probe-bool! m "shampoo tensorwise scale finite and infinite ratios"
+        (lambda () -> bool
+          (and (f64= (sm/tensorwise-scale 2.0) 0.5)
+               (f64= (sm/tensorwise-scale 0.5) 1.0)
+               (f64= (sm/tensorwise-scale 1.0) 1.0)
+               (u64= (f64->bits (sm/tensorwise-scale (POS))) 0)))))
+    0))
+
 ;; Repository root forwarded from the parent to a child (""/unset outside it).
 (def- repo-path () -> str !exec (or (sh/getenv "FP_TRAP_IN_CHILD_DIR") ""))
 
@@ -532,8 +598,9 @@
          (kvis (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/emit_vision_mods") "ext/ml/kernels/emit_vision_mods"))
          (rt (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln") "ext/ml/rt_aln"))
          (cuda (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda") "ext/ml/rt_aln/cuda"))
+         (rocm (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rocm") "ext/ml/rocm"))
          (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln") "tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"))
-         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" (sh/path-join rt "cuda_shampoo") "--lib-dir" (sh/path-join rt "engines") "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" (sh/path-join rt "cuda_shampoo") "--lib-dir" (sh/path-join rt "engines") "--lib-dir" rocm "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
          (build (sh/exec-cmd argv "")))
     (if (not (fx= (at build 0) 0))
       (progn (print (cat "FAIL " label " child build: " (at build 1) (at build 2))) 1)
@@ -587,7 +654,7 @@
 (def- run-all! ((m Masks) (ap str)) -> i64 (!io !ffi !exec !fs-ro !try)
   (fx+ (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
                         (control-fork-sigfpe! m) (constants-clean! m) (math-pure! m) (f32-math! m) (cuda-numeric! m)
-                        (vector-probes! m) (numeric-edges! m) (armed-survives! m)
+                        (vector-probes! m) (numeric-edges! m) (snan-edges! m) (armed-survives! m)
                         (sources-clean!))
                        0)
        (child-spawn! ap)))
