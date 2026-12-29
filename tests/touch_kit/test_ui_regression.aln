@@ -110,7 +110,9 @@
            (def out (obj ph0 ph0 ph1 ph1 prev-a prev-a ph2 ph2 prev-b prev-b prev-c prev-c ph3 ph3
                          ho (get (call ctrl get-state) header-offset-q4) fs (get (call ctrl get-state) feed-scroll-q4)
                          prop (or (call h-props get "--tk-header-offset") "")))
-           (fire "touchend" (obj)) (call ctrl dispose) out))
+           (fire "touchend" (obj)) (put out ph-end (phase))
+           (fire "touchstart" (mk-t 120 300)) (fire "touchcancel" (obj)) (put out ph-cancel (phase))
+           (call ctrl dispose) out))
     (list 's3
       `(do (def st3 (mk-st (obj expanded-h-q4 960 max-feed-scroll-q4 24000)))
            (def g3 (get (tk-gesture-step (tk-gesture-init) (obj type "touchstart" x 200 y 600) st3) gesture))
@@ -134,8 +136,8 @@
            (def r4a (tk-gesture-step g4 (obj type "touchmove" x 128 y 306) st4))
            (def r4b (tk-gesture-step (get r4a gesture) (obj type "touchmove" x 160 y 340) st4))
            (def r4e (tk-gesture-step (get r4b gesture) (obj type "touchend" x 160 y 340) st4))
-           (obj p1 (get r4a gesture phase) pd1 (get r4a prevent-default) hd1 (get r4a header-delta-q4) fd1 (get r4a feed-delta-q4)
-                p2 (get r4b gesture phase) pd2 (get r4b prevent-default) tap (get r4e fire-tap) pe (get r4e gesture phase))))))
+           (obj p1 (get r4a gesture phase) pd1 (get r4a prevent-default) dp1 (get r4a delta-px) c1 (get r4a consumer) hd1 (get r4a header-delta-q4) fd1 (get r4a feed-delta-q4)
+                p2 (get r4b gesture phase) pd2 (get r4b prevent-default) dp2 (get r4b delta-px) c2 (get r4b consumer) tap (get r4e fire-tap) pe (get r4e gesture phase))))))
 
 ;; Count rows whose column col is JS-truthy.
 (def- count-truthy ((rows (vec any)) (col i64) (i i64) (n i64)) -> i64
@@ -163,12 +165,23 @@
              (f64= (f64+ (to-f64 (at r 2)) (to-f64 (at r 3))) (js-round (f64* (to-f64 (at r 4)) 16.0)))
              (conserved rows (fx+ i 1)))))))
 
-;; Verify all 5 jittered-tap traces fire exactly one tap with zero preventDefault and zero movement.
+;; Verify downward rows consume header strictly before feed (once feed moves, header never resumes).
+(def- down-header-first? ((rows (vec any)) (i i64) (saw-feed bool)) -> bool
+  (if (fx>= i (len rows))
+    saw-feed
+    (let* ((r (at rows i)) (h (not (js-zero-p (at r 2)))) (f (not (js-zero-p (at r 3)))))
+      (cond
+        ((and h saw-feed) nil)
+        (f (down-header-first? rows (fx+ i 1) t))
+        (t (down-header-first? rows (fx+ i 1) saw-feed))))))
+
+;; Verify all 5 jittered-tap traces fire exactly one tap on final touchend with zero preventDefault and zero movement.
 (def- chk-s1-items ((xs (vec any)) (i i64)) -> bool
   (if (fx>= i (len xs))
     (chk (fx= (len xs) 5) "expected 5 jitter traces")
     (let* ((it (at xs i)) (rows (get it "rows")))
-      (chk (and (fx= (len rows) 6) (fx= (count-truthy rows 1 0 0) 1) (fx= (count-truthy rows 0 0 0) 0)
+      (chk (and (fx= (len rows) 6) (fx= (count-truthy rows 1 0 0) 1)
+                (js-truthy (at (at rows 5) 1)) (fx= (count-truthy rows 0 0 0) 0)
                 (not (any-moved rows nil 0)) (equal (j/jget-str it "phase" "") "Idle"))
            (cat "jitter trace #" (str i) " failed"))
       (chk-s1-items xs (fx+ i 1)))))
@@ -177,7 +190,7 @@
 (def- check-s3 ((s3 (map str any))) -> bool
   (let ((dr (get s3 "downRows")) (ur (get s3 "upRows")))
     (chk (and (fx= (len dr) 60) (fx= (len ur) 20)
-              (not (any-moved dr t 0)) (conserved dr 0) (not (js-truthy (get s3 "edTap")))
+              (not (any-moved dr t 0)) (conserved dr 0) (down-header-first? dr 0 nil) (not (js-truthy (get s3 "edTap")))
               (fx= (int (get s3 "downHo")) 960) (fx> (int (get s3 "downFs")) 0)
               (not (any-moved ur t 0)) (conserved ur 0) (not (any-header-moved ur 0)) (fx= (int (get s3 "upHo")) 960)
               (fx> (int (get s3 "upFs")) 0) (fx< (int (get s3 "upFs")) (int (get s3 "downFs")))
@@ -198,14 +211,17 @@
                 (fx= (int (get s2 "prevA")) 0) (equal (j/jget-str s2 "ph2" "") "Idle")
                 (fx= (int (get s2 "prevB")) 0) (fx= (int (get s2 "prevC")) 1)
                 (equal (j/jget-str s2 "ph3" "") "ScrollChrome") (fx= (int (get s2 "ho")) 480)
-                (fx= (int (get s2 "fs")) 0) (equal (j/jget-str s2 "prop" "") "-30px"))
+                (fx= (int (get s2 "fs")) 0) (equal (j/jget-str s2 "prop" "") "-30px")
+                (equal (j/jget-str s2 "phEnd" "") "Idle") (equal (j/jget-str s2 "phCancel" "") "Idle"))
            "Suite 2 Mode 2 DOM touchmove invariants failed")
       (let ((p2 (pass-suite p1 "2. Mode 2 DOM touchmove ignores <= 8px jitter (0 preventDefault) and locks >= 10px drag")))
         (check-s3 (get g "s3"))
         (let ((p3 (pass-suite p2 "3. Single-consumer scroll: mutual exclusion, conservation, upward non-resurface, & pull-past-top")))
           (chk (and (equal (j/jget-str s4 "p1" "") "ScrollHoriz") (jfalse s4 "pd1")
+                    (fx= (int (get s4 "dp1")) 0) (fx= (int (get s4 "c1")) 0)
                     (fx= (int (get s4 "hd1")) 0) (fx= (int (get s4 "fd1")) 0)
                     (equal (j/jget-str s4 "p2" "") "ScrollHoriz") (jfalse s4 "pd2")
+                    (fx= (int (get s4 "dp2")) 0) (fx= (int (get s4 "c2")) 0)
                     (jfalse s4 "tap") (equal (j/jget-str s4 "pe" "") "Idle"))
                "Suite 4 horizontal-inside-vertical swipe failed")
           (pass-suite p3 "4. Horizontal-inside-vertical swipe locks ScrollHoriz without hijacking chrome/feed"))))))
@@ -452,6 +468,7 @@
       (chk (f64ge (f64- (to-f64 (at hlbl 3)) (f64+ (to-f64 (at atog 3)) (to-f64 (at atog 5)))) 11.5)
            "Alerts->Haptics gap < 12px")
       (chk (has-text (get sc "galleryOffTexts") "OFF" 0) "toggle state transition failed")
+      (chk (has-text (get sc "galleryOffTexts") "Buttons & Badges" 0) "Gallery heading lost after toggle")
       (chk (has-text gdt "Dark" 0) "theme cycle Light -> Dark failed")
       (let* ((p6 (pass-suite p5 "6. Live AOT showcase Gallery tab: real state transitions, 12pt toggle spacing, hit-test & theme cycle"))
              (mod (get sc "modal")) (am (get sc "afterModal")))
@@ -459,6 +476,7 @@
         (chk (has-text-sub (get mod "texts") "Sheet Detent" 0) "Sheet title missing")
         (assert-layout-hit-test "Modal-Sheet-M" (get mod "rects"))
         (chk (fx= (int (get am "presLen")) 0) "Sheet M must pop cleanly")
+        (chk (has-text (get am "texts") "Buttons & Badges" 0) "Gallery heading not restored after Modal close")
         (assert-layout-hit-test "Tab1-After-Modal-Close" (get am "rects"))
         (let* ((p7 (pass-suite p6 "7. Live AOT showcase Modal Sheet open -> hit-test isolation -> origin-checked Close"))
                (svc (get sc "services")) (st (get svc "texts")))

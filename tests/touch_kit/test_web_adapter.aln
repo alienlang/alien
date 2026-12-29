@@ -254,15 +254,34 @@
            (call ad set-allowed-services (arr "touch_kit.notify" "touch_kit.secure_store"))
            (def r-not-ok (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\",\"body\":\"World\",\"delay_s\":\"30\"}")) status))
            (def r-not-bad (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\",\"body\":\"World\",\"delay_s\":\"99999\"}")) status))
+           (def n-zero (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\",\"body\":\"World\",\"delay_s\":\"0\"}")) status))
+           (def n-lead0 (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\",\"body\":\"World\",\"delay_s\":\"01\"}")) status))
+           (def n-86400 (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\",\"body\":\"World\",\"delay_s\":\"86400\"}")) status))
+           (def n-86401 (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\",\"body\":\"World\",\"delay_s\":\"86401\"}")) status))
+           (def n-nl (get (await (gate "touch_kit.notify\n{\"title\":\"Hi\\nX\",\"body\":\"World\",\"delay_s\":\"0\"}")) status))
+           (def s-badk (get (await (gate "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"bad/key\",\"val\":\"v\"}")) status))
+           (def s-delv (get (await (gate "touch_kit.secure_store\n{\"op\":\"delete\",\"key\":\"tok\",\"val\":\"v\"}")) status))
+           (def s-exv (get (await (gate "touch_kit.secure_store\n{\"op\":\"exists\",\"key\":\"tok\",\"val\":\"v\"}")) status))
+           (def s-op (get (await (gate "touch_kit.secure_store\n{\"op\":\"drop\",\"key\":\"tok\"}")) status))
+           (def v2048 (call "a" repeat 2048))
+           (def s-2048 (get (await (gate (+ "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"klen\",\"val\":\"" v2048 "\"}"))) status))
+           (def s-2049 (get (await (gate (+ "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"klen\",\"val\":\"" v2048 "a\"}"))) status))
+           (def sz-pre-bu (call (get ad vault) size)) (call win dispatch-window "beforeunload") (def sz-post-bu (call (get ad vault) size))
            (await (gate "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"k2\",\"val\":\"v2\"}"))
            (def sz-pre-hide (call (get ad vault) size)) (call win dispatch-window "pagehide") (def sz-post-hide (call (get ad vault) size))
            (call (get host effects) 3 "heavy")
+           (call (get host effects) 3 "light")
+           (call (get host effects) 3 "medium")
+           (call (get host effects) 3 "selection")
+           (call (get host effects) 3 "unknown")
            (def h-no-v (std-host doc win)) (def ad2 (install-touch-kit-web-adapter h-no-v (obj doc doc win win nav (obj))))
            (call (get h-no-v effects) 3 "light") (call ad2 dispose) (call ad dispose)
            (obj den-st (get r-den status) sz0 sz0 set-st (get r-set status) set-det (get r-set detail)
                 ex1 (arr (get r-ex1 status) (get r-ex1 detail)) bad-js (arr (get bj1 status) (get bj2 status) (get bj3 status))
                 del-st (get r-del status) ex0 (arr (get r-ex0 status) (get r-ex0 detail)) has-after-rev has-after-rev
                 comp-len comp-len comp-st comp-st r-not-ok r-not-ok notif notif r-not-bad r-not-bad
+                extra-not (arr n-zero n-lead0 n-86400 n-86401 n-nl)
+                extra-ss (arr s-badk s-delv s-exv s-op s-2048 s-2049 sz-pre-bu sz-post-bu)
                 sz-pre-hide sz-pre-hide sz-post-hide sz-post-hide vib vib)))
     (list 's3b
       '(do (def dm (mock-dom)) (def doc (get dm doc)) (def win (get dm win))
@@ -330,7 +349,12 @@
            (def cfg (fn (b v) (json (obj bind_id b min 0 max 100 val v))))
            (call sl update-config (cfg 41 25)) (def v0 (get sl el value))
            (call (get sl el) dispatch-event (obj type "pointerdown")) (call sl update-config (cfg 41 80)) (def v-drag (get sl el value))
+           (call (get sl el) dispatch-event (obj type "pointercancel")) (call sl update-config (cfg 41 60)) (def v-canc (get sl el value))
+           (call (get sl el) dispatch-event (obj type "pointerdown"))
            (call (get sl el) dispatch-event (obj type "pointerup")) (call sl update-config (cfg 41 80)) (def v-up (get sl el value))
+           (call sl update-config (json (obj bind_id 41 min 5 max 95 step 5 disabled true)))
+           (def sl-dis (arr (get sl el disabled) (get sl el min) (get sl el max) (get sl el step)))
+           (call sl update-config "{not-json")
            (call sl update-config (cfg 42 80))
            (call (get sl el) tk-emit-for-test 55 41 1 null) (def stale-len (get sl-em length))
            (call (get sl el) tk-emit-for-test 55 42 2 null) (def acc-len (get sl-em length)) (def acc-val (?? (get? sl-em 0 1) -1))
@@ -340,7 +364,7 @@
            (call pk update-config (json (obj bind_id 41))) (def sync-pk (get pk-del length)) (set pub-b 41) (await (flush))
            (def del1 (call pk-del slice)) (put pk-del length 0)
            (call pk update-config (json (obj bind_id 41))) (call pk update-config (json (obj bind_id 42))) (set pub-b 42) (await (flush))
-           (def out (obj v0 v0 v-drag v-drag v-up v-up stale-len stale-len acc-len acc-len acc-val acc-val fb-attr fb-attr
+           (def out (obj v0 v0 v-drag v-drag v-canc v-canc v-up v-up sl-dis sl-dis stale-len stale-len acc-len acc-len acc-val acc-val fb-attr fb-attr
                          mask1 mask1 sync-pk sync-pk del1 del1 del2 pk-del))
            (call pk destroy) (call ad dispose) out))))
 
@@ -535,6 +559,7 @@
   (list
     (list 's16
       '(do (def dm (mock-dom)) (def doc (get dm doc)) (def win (get dm win)) (def host (std-host doc win)) (def rel1 null) (def rel2 null) (def calls 0)
+           (def orig-hook (get host mount am-hook))
            (def ad (install-touch-kit-web-adapter host (obj doc doc win win allowed-services (arr "touch_kit.secure_store")
                                                             before-native-exec (fn () (promise (rs) (set calls (+ calls 1)) (if (=== calls 1) (set rel1 rs) (set rel2 rs)))))))
            (call (get host queue) push (obj kind 1 arg0 16) (obj kind 8 arg1 99 arg3 1) (obj kind 9 arg1 100 arg2 0 arg3 1 str "old"))
@@ -545,8 +570,10 @@
            (call bare dispatch-event (obj type "click")) (call bare dispatch-event (obj type "keydown" key "Escape"))
            (call (get host fifo) push (obj decoded (obj code-epoch 1 effects (arr (obj id 1 kind 6 payload "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"k1\",\"val\":\"secret\"}")))))
            (call host dispatch null) (def dp (call ad dispatch-gated-native "touch_kit.secure_store\n{\"op\":\"set\",\"key\":\"k2\",\"val\":\"secret2\"}" null))
-           (call ad dispose) (def disp (call ad is-disposed)) (rel1) (rel2) (def dr (await dp)) (await (flush))
-           (obj q-kinds q-kinds pt-len (get pt length) disp disp v-sz (call (get ad vault) size) comp-len (get host completions length) dr-st (get dr status))))
+           (call ad dispose) (call ad dispose) (def disp (call ad is-disposed))
+           (def hook-rest (=== (get host mount am-hook) orig-hook))
+           (rel1) (rel2) (def dr (await dp)) (await (flush))
+           (obj q-kinds q-kinds pt-len (get pt length) disp disp hook-rest hook-rest v-sz (call (get ad vault) size) comp-len (get host completions length) dr-st (get dr status))))
     (list 's17
       '(do (def dm (mock-dom)) (def doc (get dm doc)) (def win (get dm win)) (def timers (manual-timers)) (def host (std-host doc win))
            (def f-now 1000) (put host now (fn () f-now))
@@ -652,7 +679,10 @@
                                    "https://cdn.example.com/a%c3%a9.png" "https://cdn.example.com/%2f.png" "https://cdn.example.com/%2F.png"
                                    "https://cdn.example.com/a%2eb.png" "https://cdn.example.com/a%2Eb.png" "https://cdn.example.com/%5cfoo.png"
                                    "https://cdn.example.com/%5Cfoo.png" "https://cdn.example.com/a..b.png" "https://cdn.example.com/../x.png"
-                                   "https://xn--a.example/a%20b.png" "https://xn--bcher-kva.example/a%20b.png" "https://sub.xn--bcher-kva.example/a%20b.png")
+                                   "https://xn--a.example/a%20b.png" "https://xn--bcher-kva.example/a%20b.png" "https://sub.xn--bcher-kva.example/a%20b.png"
+                                   "http://cdn.example.com/a.png" "https://cdn.example.com:8443/a.png"
+                                   "https://user:pass@cdn.example.com/a.png" "https://CDN.example.com/a.png"
+                                   "https://cdn.example.com/a.png?k=1" "https://cdn.example.com/a.png#h")
                               map (fn (u) (or (is-safe-image-https-url u allowed) (is-safe-image-https-url u null null)))))
            (def dm (mock-dom)) (def doc (get dm doc)) (def win (get dm win)) (def fc 0) (def host (std-host doc win))
            (def ad (install-touch-kit-web-adapter host (obj doc doc win win fetch (fn () (set fc (+ fc 1)) (call ^promise resolve (obj ok true)))
@@ -716,8 +746,10 @@
            (def h1 (mk-hdr)) (def h2 (mk-hdr)) (def el1 (mk-el 20 400))
            (def c1 (create-mode2-scroll-controller (obj el el1 header-el h1 expanded-h-q4 960 collapsed-h-q4 0 header-offset-q4 960 feed-scroll-q4 320
                                                         max-feed-scroll-q4 0 raf raf cancel-raf cancel-raf supports-scroll-end true)))
+           (call (get h1 style) set-property "--tk-header-offset" "-60px")
            (call c1 set-header-el h2 1120) (def st-a (call c1 get-state))
-           (def a (arr (get st-a feed-scroll-q4) (get st-a expanded-h-q4) (get st-a header-offset-q4)))
+           (def h1-clr (=== (at (get h1 style props) "--tk-header-offset") undefined))
+           (def a (arr (get st-a feed-scroll-q4) (get st-a expanded-h-q4) (get st-a header-offset-q4) h1-clr))
            (call c1 ingest -1) (flush-q) (def st-b (call c1 get-state)) (def b (arr (get st-b feed-scroll-q4) (get st-b header-offset-q4)))
            (def el2 (mk-el 60 80)) (def h3 (mk-hdr))
            (def c2 (create-mode2-scroll-controller (obj el el2 header-el h3 expanded-h-q4 640 collapsed-h-q4 800 header-offset-q4 320 feed-scroll-q4 960
@@ -860,10 +892,13 @@
                   (ints-eq (get s3 "badJs") (list -26 -26 -26) 0) (fx= (int (get s3 "delSt")) 0)
                   (fx= (int (at (get s3 "ex0") 0)) 0) (equal (str (at (get s3 "ex0") 1)) "0")
                   (jfalse s3 "hasAfterRev") (fx= (int (get s3 "compLen")) 1) (fx= (int (get s3 "compSt")) -25)
-                  (fx= (int (get s3 "rNotOk")) 0) (fx= (len nts) 1) (equal (j/jget-str nt "title" "") "Hi")
+                  (fx= (int (get s3 "rNotOk")) 0) (fx= (len nts) 3) (equal (j/jget-str nt "title" "") "Hi")
                   (equal (j/jget-str nt "body" "") "World") (fx= (int (get nt "delayS")) 30)
-                  (fx= (int (get s3 "rNotBad")) -26) (fx= (int (get s3 "szPreHide")) 1)
-                  (fx= (int (get s3 "szPostHide")) 0) (ints-eq (get s3 "vib") (list 35) 0))
+                  (fx= (int (get s3 "rNotBad")) -26)
+                  (ints-eq (get s3 "extraNot") (list 0 -26 0 -26 -26) 0)
+                  (ints-eq (get s3 "extraSs") (list -26 -26 -26 -26 0 -26 1 0) 0)
+                  (fx= (int (get s3 "szPreHide")) 1)
+                  (fx= (int (get s3 "szPostHide")) 0) (ints-eq (get s3 "vib") (list 35 10 20 5 15) 0))
              "Suite 3 ephemeral vault/notify/haptic failed")
         (let* ((p3 (pass p2 "3. Ephemeral vault, default-deny -25, flat-JSON validation, queued revocation, haptic"))
                (ce (at (get s3b "capsEvs") 0)) (cp (get s3b "copied")) (op (get s3b "opened")))
@@ -900,7 +935,10 @@
          (s9 (get doc "s9")) (s10 (get doc "s10")) (s11 (get doc "s11"))
          (d1 (at (get s6 "del1") 0)) (d2 (at (get s6 "del2") 0)))
     (chk (and (equal (j/jget-str s6 "v0" "") "25") (equal (j/jget-str s6 "vDrag" "") "25")
-              (equal (j/jget-str s6 "vUp" "") "80") (fx= (int (get s6 "staleLen")) 0)
+              (equal (j/jget-str s6 "vCanc" "") "60") (equal (j/jget-str s6 "vUp" "") "80")
+              (eq (at (get s6 "slDis") 0) '__sjson_true) (equal (str (at (get s6 "slDis") 1)) "5")
+              (equal (str (at (get s6 "slDis") 2)) "95") (equal (str (at (get s6 "slDis") 3)) "5")
+              (fx= (int (get s6 "staleLen")) 0)
               (fx= (int (get s6 "accLen")) 1) (fx= (int (get s6 "accVal")) 55)
               (equal (j/jget-str s6 "fbAttr" "") (str c-pk)) (fx= (int (get s6 "mask1")) c-sl)
               (fx= (int (get s6 "syncPk")) 0) (fx= (len (get s6 "del1")) 1)
@@ -1003,7 +1041,7 @@
           (check-s15 (get doc "s15") c-pk)
           (let ((p15 (pass p14 "15. Canonical forms.aln picker schema (options/selected), malformed fallback, and empty secure_store val rejection")))
             (chk (and (ints-eq (get s16 "qKinds") (list 1) 0) (fx= (int (get s16 "ptLen")) 0)
-                      (jtrue s16 "disp") (fx= (int (get s16 "vSz")) 0)
+                      (jtrue s16 "disp") (jtrue s16 "hookRest") (fx= (int (get s16 "vSz")) 0)
                       (fx= (int (get s16 "compLen")) 0) (fx= (int (get s16 "drSt")) -25))
                  "Suite 16 dispose/purge/origin fail-closed failed")
             (let ((p16 (pass p15 "16. Terminal dispose() during paused vault write, invalidateInstance() queue purge, and fail-closed origin pop")))
@@ -1058,7 +1096,7 @@
                   (fx= (int (get s21 "iters")) 0) (fx= (int (get s21 "dispC")) 1) (jtrue s21 "afterDropNull"))
              "Suite 21 incremental Mode 2 tracking failed")
         (let ((p21 (pass p20 "21. Incremental Mode 2 tracking (0 full-tree scans), manual controller live header rebinding & drop disposal")))
-          (chk (and (jtrue s22 "ok1") (jtrue s22 "ok2") (fx= (len (get s22 "badRes")) 18) (none-truthy (get s22 "badRes") 0)
+          (chk (and (jtrue s22 "ok1") (jtrue s22 "ok2") (fx= (len (get s22 "badRes")) 24) (none-truthy (get s22 "badRes") 0)
                     (fx= (len (get s22 "tags")) 8) (all-str (get s22 "tags") "svg" 0) (fx= (int (get s22 "fc")) 0))
                "Suite 22 image URI parity failed")
           (let ((p22 (pass p21 "22. Image URI parity rejects %00..%1f, %7f, %80..%ff, %2f/%2e/%5c, xn-- A-labels and admits %20")))
@@ -1081,12 +1119,16 @@
                           (fx= (int (at b2e 2)) 0) (equal (str (at b2e 3)) ""))
                      "Suite 25 repaired picker failed")
                 (let ((p25 (pass p24 "25. Repaired Web picker suppresses stale config failure on same-binding repair and binding-ID reuse")))
-                  (chk (and (ints-eq (get s26 "a") (list 320 1120 960) 0) (ints-eq (get s26 "b") (list 304 960) 0)
+                  (chk (and (ints-eq (call-slice3 (get s26 "a")) (list 320 1120 960) 0)
+                            (eq (at (get s26 "a") 3) '__sjson_true) (ints-eq (get s26 "b") (list 304 960) 0)
                             (ints-eq (get s26 "c") (list 320 800 320) 0))
                        (cat "Suite 26 Mode 2 clamp isolation failed: " (j/encode s26)))
                   (check-s27 s27)
                   (pass (pass p25 "26. Mode 2 clamp isolation: setHeaderEl preserves feedScrollQ4 & syncCommittedList preserves header state")
                         "27. A reused image node ends up like a new one over 1,728 state sequences: look, label, role, data, listeners"))))))))))
+
+;; First three elements of a JSON vector as a fresh vector.
+(def- call-slice3 ((v (vec any))) -> (vec any) (vec (at v 0) (at v 1) (at v 2)))
 
 ;; Verify Suite 27: no difference anywhere, then what a failed image keeps, in and out of a publish, and a photo in flight.
 (def- check-s27 ((s27 (map str any))) -> bool
