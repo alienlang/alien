@@ -3,7 +3,9 @@
 (import cpu.rt_iface :as rt)
 (import cpu.ops :as ops)
 (import cpu.simd_kernels :as sk)
+(import ml.ops :as pops)
 (import ml.philox :as ph)
+(import ml.tensor :as ten)
 
 ;; One runtime with the verbs installed, as a session would hold them.
 (struct Rig (st rt/RtState) (reg rt/VerbRegistry))
@@ -1253,9 +1255,42 @@
     (f (make-rig st reg))
     (rt/rt-state-destroy! st)))
 
+;; Pure embedding bags: shape is checked on the op tensor itself, never from flattened values,
+;; so a transposed or flat shape cannot hide. Values compare in row-major order, so swapped output
+;; rows move the lanes and fail. The 5-entry bag crosses the 4-row batched path with distinct rows, the empty bag exercises mean, and off-range offsets must fail on evaluation.
+(def- test-embedding-bag () -> i64 (!io !try)
+  (let* ((table (ten/tensor-from-f32-list '(6 3) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0)))
+         (values (ten/tensor-from-i64-list '(6) (list 3 0 4 1 2 2)))
+         (offsets (ten/tensor-from-i64-list '(3) (list 0 5 6))))
+    (check "embedding bag sum shape" '(2 3)
+           (ten/tensor-shape (pops/t-embedding-bag table values offsets nil 'sum)))
+    (check "embedding bag sum rows" (list 35.0 40.0 45.0 7.0 8.0 9.0)
+           (pops/tensor-to-list (pops/t-embedding-bag table values offsets nil 'sum)))
+    (check "embedding bag mean shape" '(2 3)
+           (ten/tensor-shape (pops/t-embedding-bag table values offsets nil 'mean)))
+    (check "embedding bag mean rows" (list 7.0 8.0 9.0 7.0 8.0 9.0)
+           (pops/tensor-to-list (pops/t-embedding-bag table values offsets nil 'mean))))
+  (let* ((table (ten/tensor-from-f32-list '(6 3) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0)))
+         (values (ten/tensor-from-i64-list '(2) (list 0 1)))
+         (offsets (ten/tensor-from-i64-list '(3) (list 0 2 2))))
+    (check "embedding bag empty mean shape" '(2 3)
+           (ten/tensor-shape (pops/t-embedding-bag table values offsets nil 'mean)))
+    (check "embedding bag empty mean rows" (list 2.5 3.5 4.5 0.0 0.0 0.0)
+           (pops/tensor-to-list (pops/t-embedding-bag table values offsets nil 'mean))))
+  (let* ((table (ten/tensor-from-f32-list '(4 2) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))
+         (values (ten/tensor-from-i64-list '(3) (list 0 1 2)))
+         (neg (ten/tensor-from-i64-list '(2) (list -1 2)))
+         (back (ten/tensor-from-i64-list '(3) (list 0 3 2))))
+    (check "embedding bag negative offset refuses" 'err
+           (at (xa-try (lambda () (pops/tensor-to-list (pops/t-embedding-bag table values neg nil 'sum)))) 0))
+    (check "embedding bag decreasing offset refuses" 'err
+           (at (xa-try (lambda () (pops/tensor-to-list (pops/t-embedding-bag table values back nil 'sum)))) 0)))
+  0)
+
 ;; Compile and link this entry point; any failed check exits nonzero.
-(def main () -> i64 (!io !ffi !dyn)
+(def main () -> i64 (!io !ffi !dyn !try)
   (let ((reg (ops/register-ops-verbs! (rt/verb-registry-new))))
+    (test-embedding-bag)
     (group reg test-fill)
     (group reg test-axpy)
     (group reg test-ranges)
