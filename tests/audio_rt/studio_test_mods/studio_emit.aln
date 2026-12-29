@@ -1,0 +1,62 @@
+;;; tests/audio_rt/studio_test_mods/studio_emit.aln -- emit_kernel CLI and multi-target bundle checks for studio_test.aln.
+
+(module studio_test_mods.studio_emit
+  (export test-emit-kernel)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (SubJob Out job-in pool-check))
+  (import bridges.leaf_suite_helpers :only (each all-p first-p))
+  (import studio_test_mods.studio_common :only (assert-true expect-rc))
+
+  ;; Verify emit_kernel output, including ELF magic and the manifest for the x64 target.
+  (def- check-emit-files ((tdir str) (kname str) (tgt str) (named-p bool)) -> i64 !fs-ro
+    (let ((od (sh/path-join tdir (cat "ek_" kname "_" tgt (if named-p "_n" "_p")))))
+      (if (equal tgt "x64")
+        (let* ((ents (sys-readdir od))
+               (ends (lambda ((sfx str)) -> str
+                       (first-p (lambda ((x str)) -> bool (s/ends-with x sfx)) ents "")))
+               (obj (ends ".x86_64.o")))
+          (assert-true (and (not (equal obj "")) (not (equal (ends ".x64.manifest.json") "")))
+                       (cat "emit_kernel x64 missing .x86_64.o or manifest for " kname))
+          (let ((raw (read-file (sh/path-join od obj))))
+            (assert-true (and (fx>= (len raw) 4) (fx= (byte raw 0) 127) (equal (sub raw 1 4) "ELF"))
+                         (cat "emit_kernel x64 invalid ELF magic for " kname))))
+        0)))
+
+  ;; Emit independent bundles in one bounded stage and check each result in the documented order.
+  (def- check-emit-targets ((root str) (tdir str) (rows (list (vec str))) (named-p bool)) -> i64 (!io !fs-ro !exec !actors !try)
+    (pool-check
+      (lambda ((d (vec str))) -> SubJob
+        (let ((k (at d 0)) (tgt (at d 1))
+              (od (sh/path-join tdir (cat "ek_" (at d 0) "_" (at d 1) (if named-p "_n" "_p")))))
+          (job-in (cat k " " tgt) root
+            (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                          (sh/path-join root "examples/audio_rt/emit_kernel.aln"))
+                    (if named-p (list "--kernel" k "--target" tgt "--out" od) (list k od tgt))))))
+      (lambda ((d (vec str)) (r Out)) -> i64
+        (let ((kname (at d 0)) (tgt (at d 1)))
+          (assert-true (fx= (at r 0) 0) (cat "emit_kernel " kname " (" tgt ") must exit 0, got " (str (at r 0)) ":\n" (at r 1) (at r 2)))
+          (assert-true (s/contains (at r 1) "[OK] emitted ") (cat "emit_kernel " kname " (" tgt ") missing [OK]")))) rows)
+    (each (lambda ((d (vec str))) -> bool (progn (check-emit-files tdir (at d 0) (at d 1) named-p) t)) rows)
+    0)
+
+  ;; Emit every documented, Phase 2 and Phase 3 case in its named or positional form.
+  (def test-emit-kernel ((root str) (tdir str)) -> i64 (!io !fs-ro !exec !actors !try)
+    (let ((lo (at (expect-rc root "examples/audio_rt/emit_kernel.aln" (list "--list") 0 "emit_kernel --list") 1)))
+      (assert-true (all-p (lambda ((k str)) -> bool (s/contains lo k))
+                          (list "w7_rnn_vad" "w10b_full" "binaural_hrtf" "pitch_shift" "multiband_comp3" "chorus" "flanger"))
+                   "emit_kernel --list missing Phase 2 kernels"))
+    (each (lambda ((d (vec str))) -> bool
+            (progn (expect-rc root "examples/audio_rt/emit_kernel.aln" (list (at d 0)) 2 (at d 1)) t))
+          (list (vec "--bogus" "emit_kernel --bogus") (vec "--kernel" "emit_kernel dangling --kernel")))
+    (progn
+      (check-emit-targets root tdir
+            (list (vec "w1_biquad8" "a64") (vec "w3_synth64" "wasm") (vec "w6_comp_lim" "c11")
+                  (vec "fm4_synth" "coff") (vec "tape_sat" "wasm") (vec "w8b_neural_ns" "wasm")) t)
+      (check-emit-targets root tdir
+            (list (vec "chorus" "c11") (vec "chorus_unfused" "wasm") (vec "chorus" "a64") (vec "chorus" "x64")) nil)
+      (each (lambda ((k str)) -> bool
+              (progn (check-emit-targets root tdir (list (vec k "c11") (vec k "wasm") (vec k "a64") (vec k "x64")) t) t))
+            (list "binaural_hrtf" "w7_rnn_vad" "pitch_shift" "multiband_comp3")))
+    (print "[OK] studio_test: emit_kernel.aln verified (--list, docs/AUDIO-DSP.md flags, Phase 2 & 3 kernels + Win64 COFF)")
+    0))

@@ -1,0 +1,121 @@
+;;; tests/audio_rt/studio_test_mods/studio_dsp_clamps.aln -- Chorus and flanger delay and parameter-clamp checks for studio_test.aln.
+
+(module studio_test_mods.studio_dsp_clamps
+  (export test-studio-delay-contracts test-studio-param-clamps)
+  (import audio_rt.nodes_studio :as nst)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_ref_helpers :only (start setp run-block near-abs f64v collect poke))
+  (import bridges.leaf_suite_helpers :only (each map-l range-l))
+  (import studio_test_mods.studio_common :only (assert-true))
+
+  ;; Fresh delay lines expose the dry mix; a half-sample impulse checks both fractional taps.
+  (def test-studio-delay-contracts () -> i64
+    (each (lambda ((fused bool)) -> bool
+            (progn
+              (each (lambda ((p sc/Program)) -> bool
+                      (let* ((o (run-block p (start p 48000) (list (list 0.25) (list -0.5)) 1))
+                             (l (nth 0 (sc/schedout-outs o))) (r (nth 1 (sc/schedout-outs o))))
+                        (assert-true (and (near-abs (car l) 0.125 0.000001) (near-abs (car r) -0.25 0.000001))
+                                     "chorus and flanger default dry mix preserves independent stereo") t))
+                    (list (nst/chorus-program 48000 fused) (nst/flanger-program 48000 fused)))
+              (let* ((p (nst/chorus-program 48000 fused))
+                     (st (setp p (start p 48000) (list (cons 1 0.0) (cons 2 1.2604166666666667)
+                                                      (cons 3 0.0) (cons 4 1.0))))
+                     (zeros (map-l (lambda ((i i64)) -> f64 0.0) (range-l 127)))
+                     (o (run-block p st (list (cons 1.0 zeros) (cons -0.75 zeros)) 128))
+                     (l (nth 0 (sc/schedout-outs o))) (r (nth 1 (sc/schedout-outs o))))
+                (assert-true (and (near-abs (nth 59 l) 0.0 0.00001)
+                                  (near-abs (nth 60 l) 0.5 0.00001) (near-abs (nth 61 l) 0.5 0.00001)
+                                  (near-abs (nth 62 l) 0.0 0.00001)
+                                  (near-abs (nth 60 r) -0.375 0.00001) (near-abs (nth 61 r) -0.375 0.00001))
+                             "wet half-sample delay splits one impulse across exactly two adjacent samples"))
+              t)) (list nil t))
+    0)
+
+  ;; Copy a parameter list with entry i replaced, so one row changes one value.
+  (def- with-param-value ((xs (list f64)) (i i64) (v f64)) -> (list f64)
+    (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (with-param-value (cdr xs) (fx- i 1) v))))
+
+  ;; The (low . high) limit of every parameter, in parameter order.
+  (def- param-limits ((p sc/Program)) -> (list (pair f64 f64))
+    (map-l (lambda ((ps sc/ParamSpec)) -> (pair f64 f64) (cons (sc/paramspec-lo ps) (sc/paramspec-hi ps)))
+           (sc/program-params p)))
+
+  ;; Render 16 blocks with f32-rounded parameters written straight into
+  ;; g_params. The parameter setter applies the ParamSpec limits first, so
+  ;; going through it would hide a widened clamp in the emitted kernel.
+  (def- studio-limit-render ((p sc/Program) (inp f64-vec) (ps (list f64))) -> f64-vec
+    (collect p (poke (start p 48000) "g_params" 0
+                     (map-l (lambda ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x))) ps))
+             (list inp inp) 0 16 (f64-vec-make 4096 0.0)))
+
+  ;; Every sample from i on is finite in both renders, with identical bits.
+  ;; A largest-gap summary wouldn't do here: comparisons with NaN are false,
+  ;; so an interior NaN disappears as soon as the next sample replaces it.
+  (def- renders-exact ((x f64-vec) (y f64-vec) (i i64)) -> bool
+    (cond ((fx>= i (f64-vec-len x)) (fx= (f64-vec-len x) (f64-vec-len y)))
+          ((fx>= i (f64-vec-len y)) nil)
+          (t (let ((a (f64-vec-ref x i)) (b (f64-vec-ref y i)))
+               (and (f64= (f64- a a) 0.0) (f64= (f64- b b) 0.0)
+                    (= (f64->bits a) (f64->bits b))
+                    (renders-exact x y (fx+ i 1)))))))
+
+  ;; Every sample from i on is finite, so NaN can't pass as a difference.
+  (def- render-finite ((x f64-vec) (i i64)) -> bool
+    (or (fx>= i (f64-vec-len x))
+        (let ((a (f64-vec-ref x i))) (and (f64= (f64- a a) 0.0) (render-finite x (fx+ i 1))))))
+
+  ;; One kernel clamp limit, bracketed from both sides. A value past the limit
+  ;; must match it sample by sample, and a value just inside it must render
+  ;; finite audio that differs, so moving the limit either way breaks a check.
+  (def- assert-param-limit ((p sc/Program) (inp f64-vec) (base (list f64)) (i i64)
+                            (lim f64) (inside f64) (outside f64) (label str)) -> i64
+    (let* ((at-lim (studio-limit-render p inp (with-param-value base i lim)))
+           (past (studio-limit-render p inp (with-param-value base i outside)))
+           (near (studio-limit-render p inp (with-param-value base i inside))))
+      (assert-true (renders-exact at-lim past 0)
+                   (cat label ": a value past the limit renders exactly as the limit"))
+      (assert-true (and (render-finite near 0) (not (renders-exact at-lim near 0)))
+                   (cat label ": a value just inside the limit renders differently")))
+    0)
+
+  ;; Chorus and flanger parameters clamp twice, once in the ParamSpec and once
+  ;; in the emitted kernel. The kernel renders bracket every chorus limit,
+  ;; plus the flanger's own depth and delay limits. Rate, feedback and mix share their kernel clamps
+  ;; between the programs, while each row's other parameters keep the value
+  ;; under test audible: deep modulation exposes rate, a short delay lets
+  ;; feedback recirculate many times, and wet-only output exposes timing.
+  ;; The inside values sit 0.001 Hz or ms from the rate ceiling and the
+  ;; depth/delay limits, and 0.0001 from the rate floor, feedback and mix, so
+  ;; an inward move larger than that distance collapses the pair.
+  (def test-studio-param-clamps () -> i64
+    (let* ((inp (f64v (map-l (lambda ((i i64)) -> f64
+                               (f64* 0.2 (f64 (fx- (fxmod (fx* i 37) 200) 100))))
+                             (range-l 2048))))
+           (ch (nst/chorus-program 48000 t))
+           (fl (nst/flanger-program 48000 t)))
+      (assert-param-limit ch inp (list 0.8 15.0 16.0 0.0 1.0) 0 10.0 9.999 100.0 "chorus rate upper limit 10 Hz")
+      (assert-param-limit ch inp (list 0.8 15.0 16.0 0.0 1.0) 0 0.05 0.0501 -5.0 "chorus rate lower limit 0.05 Hz")
+      (assert-param-limit ch inp (list 10.0 3.0 16.0 0.0 1.0) 1 15.0 14.999 100.0 "chorus depth upper limit 15 ms")
+      (assert-param-limit ch inp (list 10.0 3.0 12.0 0.0 1.0) 1 0.0 0.001 -5.0 "chorus depth lower limit 0 ms")
+      (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 1.0) 2 30.0 29.999 100.0 "chorus delay upper limit 30 ms")
+      (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 1.0) 2 1.0 1.001 -5.0 "chorus delay lower limit 1 ms")
+      (assert-param-limit ch inp (list 0.8 0.0 2.0 0.0 1.0) 3 0.9 0.8999 1.5 "chorus feedback upper limit 0.9")
+      (assert-param-limit ch inp (list 0.8 0.0 2.0 0.0 1.0) 3 -0.9 -0.8999 -1.5 "chorus feedback lower limit -0.9")
+      (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 0.5) 4 1.0 0.9999 2.0 "chorus mix upper limit 1.0")
+      (assert-param-limit ch inp (list 0.8 0.0 12.0 0.0 0.5) 4 0.0 0.0001 -1.0 "chorus mix lower limit 0.0")
+      (assert-param-limit fl inp (list 10.0 2.0 9.0 0.0 1.0) 1 8.0 7.999 100.0 "flanger depth upper limit 8 ms")
+      (assert-param-limit fl inp (list 10.0 2.0 2.5 0.0 1.0) 1 0.0 0.001 -5.0 "flanger depth lower limit 0 ms")
+      (assert-param-limit fl inp (list 0.35 0.0 2.5 0.0 1.0) 2 10.0 9.999 100.0 "flanger delay upper limit 10 ms")
+      (assert-param-limit fl inp (list 0.35 0.0 2.5 0.0 1.0) 2 0.2 0.201 -5.0 "flanger delay lower limit 0.2 ms")
+      ;; The docs name only the feedback limit; these rows pin the library
+      ;; ParamSpec bounds for every parameter of both programs.
+      (assert-true (equal (param-limits ch)
+                          (list (cons 0.05 10.0) (cons 0.0 15.0) (cons 1.0 30.0)
+                                (cons -0.9 0.9) (cons 0.0 1.0)))
+                   "chorus ParamSpec rate/depth/delay/feedback/mix limits match the library")
+      (assert-true (equal (param-limits fl)
+                          (list (cons 0.05 10.0) (cons 0.0 8.0) (cons 0.2 10.0)
+                                (cons -0.9 0.9) (cons 0.0 1.0)))
+                   "flanger ParamSpec rate/depth/delay/feedback/mix limits match the library"))
+    0))

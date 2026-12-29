@@ -1,0 +1,112 @@
+;;; tests/audio_rt/studio_test_mods/studio_midi_wire.aln -- MIDI 1.0, channel-voice and UMP packet wire-contract checks for studio_test.aln.
+
+(module studio_test_mods.studio_midi_wire
+  (export test-midi-wire-contracts test-midi-channel-voice-contracts test-midi-ump-contracts)
+  (import audio_rt.midi_ump :as midi)
+  (import studio_test_mods.studio_common :only (assert-true))
+
+  ;; Exact protocol endpoints catch divisor drift that approximate audio checks can miss.
+  (def test-midi-wire-contracts () -> i64
+    (assert-true (and (f64= (midi/midi2-vel16-norm 65535) 1.0)
+                      (f64= (midi/midi2-vel16-norm 65536) 0.0)
+                      (f64= (midi/midi2-u32-norm -1) 1.0)
+                      (f64= (midi/midi2-pb32-norm 0) -1.0)
+                      (f64= (midi/midi2-pb32-norm 2147483648) 0.0)
+                      (f64= (midi/midi2-pb32-norm 4294967295) 1.0)
+                      (f64= (midi/midi1-pb14-norm 0) -1.0)
+                      (f64= (midi/midi1-pb14-norm 8192) 0.0)
+                      (f64= (midi/midi1-pb14-norm 16383) 1.0))
+                 "MIDI normalized endpoints and unsigned masks")
+    (let ((on (midi/MidiNoteOn 0 0 60 1.0 127)) (off (midi/MidiNoteOff 0 0 61 0.0 0)))
+      (assert-true (equal (cdr (midi/midi1-parse-bytes (midi/midi1-init) (list 144 60 248 127 61 0)))
+                          (list (midi/MidiRealtime 248) on off))
+                   "MIDI realtime preserves pending data and running status; zero velocity releases")
+      (assert-true (equal (cdr (midi/midi1-parse-bytes (midi/midi1-init) (list 144 60 127 240 1 247 61 40)))
+                          (list on)) "SysEx end must not revive running status")
+      (assert-true (equal (cdr (midi/midi1-parse-bytes (midi/midi1-init) (list 144 60 127 247 61 40)))
+                          (list on)) "stray SysEx end must clear running status"))
+    (let ((on (midi/MidiNoteOn 5 2 60 1.0 127))
+          (next (midi/MidiNoteOn 0 0 62 (f64/ 64.0 127.0) 64)))
+      (assert-true (equal (midi/ump-parse-words (list 630340735 546324032)) (list on next))
+                   "UMP preserves group, channel, full velocity, and event order")
+      (assert-true (equal (midi/ump-parse-words (list 1167211520 0))
+                          (list (midi/MidiNoteOn 5 2 60 0.0 0))) "MIDI 2 zero velocity remains Note On")
+      (assert-true (equal (midi/ump-parse-words (list 1342177280 0 0 546324032 630340735)) (list on))
+                   "unknown four-word UMP packet must not decode its payload")
+      (assert-true (null (midi/ump-parse-words (list 1167211520))) "truncated MIDI 2 packet is ignored"))
+    0)
+
+  ;; Channel-voice payloads beyond Note On/Off, pinned here by hand math.
+  ;; Each remaining op has its own data-byte shape and divisor, and the
+  ;; one-byte 0xC0/0xD0 rows send a second data byte to show that running
+  ;; status survives them. MIDI 1.0 u7 = v/127; pitch raw = msb*128 + lsb,
+  ;; centered at 8192.
+  (def test-midi-channel-voice-contracts () -> i64
+    (let ((evs (lambda ((bs (list i64))) -> (list midi/MidiEvent)
+                 (cdr (midi/midi1-parse-bytes (midi/midi1-init) bs)))))
+      (assert-true (equal (evs (list 128 60 64))
+                          (list (midi/MidiNoteOff 0 0 60 (f64/ 64.0 127.0) 64)))
+                   "MIDI1 0x80 NoteOff carries note + u7 velocity")
+      (assert-true (equal (evs (list 160 60 64))
+                          (list (midi/MidiPolyPress 0 0 60 (f64/ 64.0 127.0))))
+                   "MIDI1 0xA0 PolyPress uses pressure byte, not note")
+      (assert-true (equal (evs (list 176 7 100))
+                          (list (midi/MidiCC 0 0 7 (f64/ 100.0 127.0) 100)))
+                   "MIDI1 0xB0 CC keeps controller number and u7 value distinct")
+      (assert-true (equal (evs (list 192 5 7)) (list (midi/MidiProg 0 0 5) (midi/MidiProg 0 0 7)))
+                   "MIDI1 0xC0 completes on one data byte and keeps running status")
+      (assert-true (equal (evs (list 208 64 32))
+                          (list (midi/MidiChanPress 0 0 (f64/ 64.0 127.0))
+                                (midi/MidiChanPress 0 0 (f64/ 32.0 127.0))))
+                   "MIDI1 0xD0 reads one data byte and keeps running status")
+      (assert-true (and (equal (evs (list 224 0 64)) (list (midi/MidiPitchBend 0 0 0.0 8192)))
+                        (equal (evs (list 224 1 64))
+                               (list (midi/MidiPitchBend 0 0 (f64/ 1.0 8191.0) 8193)))
+                        (equal (evs (list 224 127 31))
+                               (list (midi/MidiPitchBend 0 0 (f64/ -4097.0 8192.0) 4095))))
+                   "MIDI1 0xE0 PitchBend raw is msb*128+lsb centered at 8192, with divisors 8191 above and 8192 below"))
+    0)
+
+  ;; UMP packet shapes: MT2 is one word, MT4 is two words, MT5 is four words.
+  ;; The wire suite doesn't cover MT2 PitchBend or an ignored MT2 op, and it
+  ;; doesn't reach the MT4 per-note bend, CC, or Program paths. These rows pin
+  ;; each of those paths directly, including both pb32 divisors.
+  (def test-midi-ump-contracts () -> i64
+    (assert-true (and (fx= (midi/ump-packet-words (fxshl 2 28)) 1)
+                      (fx= (midi/ump-packet-words (fxshl 4 28)) 2)
+                      (fx= (midi/ump-packet-words (fxshl 5 28)) 4))
+                 "UMP word counts are 1/2/4 for MT 2/4/5")
+    (let ((pb2 (fxor (fxshl 2 28) (fxor (fxshl 14 20) 64))))
+      (assert-true (equal (midi/ump-parse-words (list pb2))
+                          (list (midi/MidiPitchBend 0 0 0.0 8192)))
+                   "UMP MT2 op 14 decodes PitchBend, not silence")
+      ;; 544210944 is 0x20700000: message type 2 with op 7 in bits 20..23.
+      (assert-true (null (midi/ump-parse-words (list 544210944)))
+                   "UMP MT2 op 7 is not a channel event and is ignored"))
+    (let* ((w0bend (fxor (fxshl 4 28)
+                         (fxor (fxshl 5 24) (fxor (fxshl 6 20) (fxor (fxshl 2 16) (fxshl 60 8))))))
+           (w0cc (fxor (fxshl 4 28)
+                       (fxor (fxshl 5 24) (fxor (fxshl 11 20) (fxor (fxshl 2 16) (fxshl 7 8))))))
+           (w0prog (fxor (fxshl 4 28)
+                         (fxor (fxshl 5 24) (fxor (fxshl 12 20) (fxor (fxshl 2 16) (fxshl 0 8)))))))
+      ;; The center alone can't see either divisor. A quarter of the range
+      ;; below it gives exactly -0.5 over 2147483648, while the matching word
+      ;; above it uses 2147483647, so it lands just past +0.5.
+      (assert-true (and (equal (midi/ump-parse-words (list w0bend 2147483648))
+                               (list (midi/MidiPerNoteBend 5 2 60 0.0)))
+                        (equal (midi/ump-parse-words (list w0bend 1073741824))
+                               (list (midi/MidiPerNoteBend 5 2 60 -0.5)))
+                        (equal (midi/ump-parse-words (list w0bend 3221225472))
+                               (list (midi/MidiPerNoteBend 5 2 60 (f64/ 1073741824.0 2147483647.0)))))
+                   "UMP MT4 op 6 pb32: center 0, -0.5 over 2147483648 below, 1073741824/2147483647 above")
+      (assert-true (equal (midi/ump-parse-words (list w0cc 4294967295))
+                          (list (midi/MidiCC 5 2 7 1.0 4294967295)))
+                   "UMP MT4 op 11 keeps CC value, not PolyPress pressure")
+      ;; Bit 31 and every low bit are set, so only program 85 can survive.
+      (assert-true (equal (midi/ump-parse-words
+                           (list w0prog (fxor (fxshl 1 31) (fxor (fxshl 85 24) 16777215))))
+                          (list (midi/MidiProg 5 2 85)))
+                   "UMP MT4 op 12 programs from bits 24..30, ignoring bit 31 and the low 24 bits")
+      (assert-true (null (midi/ump-parse-words (list w0bend)))
+                   "truncated MT4 packet is ignored"))
+    0))
