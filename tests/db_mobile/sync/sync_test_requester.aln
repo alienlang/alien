@@ -7,7 +7,8 @@
   (import db_mobile.sync :as sy)
   (import sync_fixtures :as f)
   (export start reply-status reply failed asks children-depth rejects sum empties roots wide-roots leaf leaf-of
-          child make-end end-a end-b end-st drive drive-paused converged trips mgr-start)
+          child make-end end-a end-b end-st drive drive-paused converged trips mgr-start
+          version-ignored-p)
 
   ;; ---------------------------------------------------------------------------
   ;; Requester: a pass with peer "p" and crafted answers
@@ -91,4 +92,26 @@
 
   ;; Manager and step after starting or resuming the pass with a peer.
   (def mgr-start ((m sy/SyncManager) (r sy/SyncReplica) (who str) (id i64) (budget i64)) -> (pair sy/SyncManager sy/PassStep)
-    (f/must who (sy/sync-mgr-start-or-resume m r who id budget))))
+    (f/must who (sy/sync-mgr-start-or-resume m r who id budget)))
+
+  ;; Header like h but with protocol version v.
+  (def- foreign-ver ((h sy/SyncMsgHdr) (v i64)) -> sy/SyncMsgHdr
+    (sy/make-syncmsghdr v (sy/syncmsghdr-group-id h) (sy/syncmsghdr-schema-fp h)
+                        (sy/syncmsghdr-pass-id h) (sy/syncmsghdr-req-seq h)))
+
+  ;; The first managed pass of r, whose request has header h, drops a valid answer under a wrong
+  ;; version and stays alive: the same answer under the right version then finishes it.
+  (def version-ignored-p ((h sy/SyncMsgHdr) (r sy/SyncReplica)) -> bool
+    (let* ((own (lambda ((tid i64)) -> (pair i64 ft/FpSummary)
+                  (cons tid (f/must "root" (sy/sync-replica-root-summary r tid)))))
+           (its (list (sy/AnsRoots (list (own 1) (own 2)))))
+           (answer (lambda ((m sy/SyncManager) (hdr sy/SyncMsgHdr))
+                       -> (pair sy/SyncManager (? sy/PassStep))
+                     (sy/sync-mgr-on-resp m r "p" (sy/make-syncresp hdr (sy/RespOk) its) 5000)))
+           (wrong (answer (car (mgr-start (sy/sync-mgr-empty) r "p" 77 10)) (foreign-ver h 99)))
+           (right (answer (car wrong) h)))
+      (and (f/chk "an answer with a wrong version is ignored" (null (cdr wrong)))
+           (f/want "passes after a wrong version" 1 (sy/sync-mgr-count (car wrong)))
+           (f/chk "the right version then finishes the pass"
+                  (match (cdr right) (nil nil) (st (done-p st))))
+           (f/want "passes after the right version" 0 (sy/sync-mgr-count (car right)))))))

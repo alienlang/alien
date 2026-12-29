@@ -6,9 +6,10 @@
   (import db_mobile.sync_tree :as ft)
   (import db_mobile.sync :as sy)
   (import sync_fixtures :as f)
-  (import sync_test_replicas :only (peer wide-peer put1 put2 put-later put-wide table-of cell gran))
+  (import sync_test_replicas :only (peer wide-peer put1 put2 put-later put-wide table-of
+                                      cell gran replica-new-err ro-upsert-err))
   (import sync_test_requester :only (start reply-status reply failed asks children-depth rejects sum empties roots
-                                     wide-roots leaf leaf-of child mgr-start))
+                                     wide-roots leaf leaf-of child mgr-start version-ignored-p))
   (import sync_test_responder :only (key-in-nib))
   (export g-malformed g-children g-batch-limit g-slices g-depth-16)
 
@@ -19,15 +20,26 @@
            (slice (reply r keys (list (sy/AnsKeys 1 root nil (list e5)))))
            (pk (match (nth 1 (asks slice)) ((sy/ReqRowsFor _ ps) (car ps)) (_ (error "FAIL: no slice"))))
            (absent (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent pk)) t)))
-      (and (rejects "roots" r st0 (list (cons "digest without rows" (roots (sum 0 1 1)))))
+      (and (rejects "roots" r st0
+             (list (cons "digest without rows" (roots (sum 0 1 1)))
+                   (cons "wrong order" (list (sy/AnsRoots (list (cons 2 (ft/fpsummary-empty))
+                                                                     (cons 1 (sum 2 9 9))))))
+                   (cons "negative count" (roots (sum -1 0 0)))))
            (f/want "storage full" 15 (failed (reply-status r st0 (sy/RespStorageFull) nil)))
            (f/want "capacity exceeded" 16 (failed (reply-status r st0 (sy/RespCapacityExceeded) nil)))
+           (f/want "schema mismatch" 9
+             (failed (reply-status r st0 (sy/RespSchemaMismatch "fp") nil)))
            (rejects "keys" r keys
              (list (cons "unsorted" (list (sy/AnsKeys 1 root nil (list e10 e5))))
                    (cons "65 entries" (list (sy/AnsKeys 1 root nil
                                                         (f/tabulate 1 65 (lambda ((i i64)) -> ft/LeafEntry (leaf i 1 i))))))
+                   (cons "key not of mixed key" (list (sy/AnsKeys 1 root nil
+                        (list (ft/make-leafentry (rg/make-mixedkey 0 5) 999
+                                                (rg/make-rowdigest 1 1))))))
                    (cons "too many, with entries" (list (sy/AnsKeys 1 root t (list e10))))))
            (f/want "too many keys: ask for children" 0 (children-depth (reply r keys (list (sy/AnsKeys 1 root t nil)))))
+           (f/want "replica id zero" 1 (replica-new-err 0))
+           (f/want "read-only write" 5 (ro-upsert-err (sy/sync-set-read-only (peer 8102) t)))
            (rejects "slice" r slice
              (list (cons "no rows but more" (list (sy/AnsPushOk 1 1) (sy/AnsRowsFor 1 nil t)))
                    (cons "push of another table" (list (sy/AnsPushOk 999 1) absent))
@@ -52,8 +64,12 @@
       (and (f/chk "an answer from another group is ignored"
                   (null (cdr (sy/sync-mgr-on-resp (car (mgr-start (sy/sync-mgr-empty) r "p" 77 10)) r "p"
                                                   (sy/make-syncresp foreign (sy/RespOk) (list (sy/AnsRoots nil))) 5000))))
+           (version-ignored-p h0 r)
            (rejects "children" r st1 (list (cons "15 of 16" (list (sy/AnsChildren 1 root (empties 15))))
                                            (cons "retry of the first item" (list (sy/AnsRetry 2 1 root)))))
+           (rejects "children" r two
+             (list (cons "retry of wrong kind" (list (sy/AnsChildren 1 c0 own)
+                                                     (sy/AnsRetry 1 1 c1)))))
            (f/chk "the deferred child is asked for again"
                   (match (asks again)
                     ((cons (sy/ReqChildren 1 pr) _)
@@ -78,6 +94,10 @@
            (f/want "depth of the next request" 2 (children-depth deep))
            (f/want "16 of 17 subtrees in one request" 16 (len (asks deep))))))
 
+  ;; Rows of the ReqPush a step asks for first, or -1 when it asks for something else.
+  (def- push-len ((st sy/PassStep)) -> i64
+    (match (asks st) ((cons (sy/ReqPush _ rs) _) (len rs)) (_ -1)))
+
   ;; Group 6c: a rows-for answer must fit the byte limit, name the keys in order, say `more` exactly when keys are left, and
   ;; match the push. A leaf that grew past 64 rows while its keys were on the way is asked for by children.
   (def g-slices () -> bool
@@ -88,12 +108,19 @@
            (st (reply l (reply l (start l 10) (wide-roots)) (list (sy/AnsKeys 3 root nil (f/map-list leaf-of ks)))))
            (ans (lambda ((name str) (pushed i64) (its (list sy/SyncRowOrAbsent)) (more bool)) -> (pair str (list sy/SyncRespItem))
                   (cons name (list (sy/AnsPushOk 3 pushed) (sy/AnsRowsFor 3 its more)))))
-           (a1 (put1 (peer 7003) 1 "a" 1.0 5000)))
+           (a1 (put1 (peer 7003) 1 "a" 1.0 5000))
+           ;; 64 rows of one size for an empty peer. A refusal halves the byte limit: 32 rows fit.
+           (r2 (put-later (peer 8101) 1 64)) (p1 (reply r2 (start r2 20) (roots (sum 0 0 0)))))
       (and (rejects "rows-for" l st
              (list (ans "over 2.5 MiB" 1 got nil) (ans "absent row of another key" 1 (list (sy/SyncGotAbsent 99999)) t)
                    (ans "row of another key" 1 (list (nth 1 got)) t) (ans "complete but more" 1 none t)
                    (ans "none but more" 1 nil t)
                    (ans "one of four, no more" 1 (list (car got)) nil) (ans "wrong push count" 99 (list (car got)) t)))
+           (rejects "push" a1 (reply a1 (start a1 10) (roots (sum 0 0 0)))
+             (list (cons "wrong count" (list (sy/AnsPushOk 1 99)))))
+           (f/want "rows of the first push" 64 (push-len p1))
+           (f/want "a refused push is sent again with half its rows" 32
+                   (push-len (reply-status r2 p1 (sy/RespCapacityExceeded) nil)))
            (f/want "a leaf that grew past 64 rows" 0
                    (children-depth (reply (put-later a1 2 66) (reply a1 (start a1 10) (roots (sum 2 3 4)))
                                           (list (sy/AnsKeys 1 root nil (list (leaf-of 1))))))))))
