@@ -123,12 +123,12 @@
     (let* ((ndir (rs/raft-store-node-dir dir 0))
            (wpath (cat ndir "/wal.bin"))
            (orig (read-file wpath)))
-      ;; 1. Append an incomplete torn trailing frame (header says 120 bytes, only 5 payload bytes written).
+      ;; 1. Append the beginning of an append of one entry (header says 120 bytes, only 5 payload bytes written).
       (check "wal-unit orig > 40" (fx> (len orig) 40))
       (check "wal-unit append torn tail"
         (append-raw-bytes wpath (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 120)
                                      (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
-                                     "torn!")))
+                                     (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1))))
       (match (rs/raft-store-recover-dir ndir (list 0))
         ((Ok rec)
          (check "wal-unit torn tail flagged" (rs/raftrecovered-truncated-tail rec))
@@ -179,7 +179,7 @@
            (f1-wal (cat (rs/raft-store-node-dir dir f1) "/wal.bin")))
       (check "kill follower f1" (raft/raft-kill-node c0 f1))
       (check "commit while f1 down" (raft/raft-kv-put c0 "while-f1-down" "yes" 3000))
-      (check "inject torn tail on f1 wal" (append-raw-bytes f1-wal "X\x00\x01"))
+      (check "inject torn tail on f1 wal" (append-raw-bytes f1-wal (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 40) (bytes-byte 88))))
       (check "restart follower f1" (raft/raft-restart-node c0 f1))
       (check "f1 caught up to while-f1-down" (await-node-kv c0 f1 "while-f1-down" "yes" 4000))
       (check "f1 preserved cas-k0" (await-node-kv c0 f1 "k0" "cas-k0" 3000)))

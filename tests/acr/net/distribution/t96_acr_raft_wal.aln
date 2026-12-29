@@ -2,8 +2,9 @@
 ;;; Writes one log through the store actor of lib/acr_raft_store.aln and keeps the state after each record. Then:
 ;;;   1. The file is cut at every length. Recovery must give the state after the last whole record, and leave a file
 ;;;      that ends there, to which the store can append.
-;;;   2. Three bits of every byte are flipped, one at a time. Recovery must refuse the file, or stop before a damaged
-;;;      last record. It must never return an altered or shortened history.
+;;;   2. Bits of every byte are flipped, one byte at a time, and zeros are written over every place. Recovery must refuse
+;;;      the file and leave it alone, also when the last record is damaged. Only zeros up to the end that reach over the
+;;;      whole checksum of the last record can be an append that never finished.
 ;;;   3. A record is left out, repeated or moved. Records are chained, so what follows is refused or dropped.
 ;;;   4. Saving a snapshot stops before, between and after its three files. Recovery must give the same history each
 ;;;      time.
@@ -15,6 +16,13 @@
 ;;;   8. The disk is full, or a file cannot be written. The store says so, and no client gets a confirmation.
 ;;;   9. Entries of every kind with texts of 0 to 2 bytes come back, written alone and three at a time.
 ;;;  10. Cutting and copying a range of a log in memory, for every range of every small table.
+;;;  11. Appends of more than 16 MiB go into several frames, all of them or none. An entry above 32 MiB comes back.
+;;;      A snapshot above 64 MiB and a write into a full log are refused, and the store goes on.
+;;;  12. Two stores on one directory: the second one is refused, and gets the directory when the first one has closed it.
+;;;  13. A refused start and a cut are said on standard error.
+;;;  14. Reading the log in pieces of any size gives the same as reading it at once, also when it is damaged or cut.
+;;;  15. A replica with files takes a snapshot after 64 MiB of entries, one in memory only after 256 entries.
+;;;  16. A log that is missing or empty although the node has had a term is refused.
 
 (import acr_raft :as raft)
 (import acr_raft_store :as rs)
@@ -121,7 +129,7 @@
       (write-all st wal (cdr recs) h1 (cons (cons (len (read-file wal)) h1) acc)))))
 
 ;; Start a store below dir for node 0.
-(def- open-store ((dir str)) -> (pid rs/RaftStoreMsg) (!fs !actors !try)
+(def- open-store ((dir str)) -> (pid rs/RaftStoreMsg) (!io !fs !actors !try)
   (let ((st (rs/raft-store-actor-start dir)) (me (self)))
     (send st (rs/StoreInitNode 0 (list 0 1 2) me))
       (answer "open node 0" t)
@@ -143,9 +151,14 @@
 
 ;; Cut the log at c, c+1, .. and check what comes back and what stays on disk.
 (def- all-cuts ((dir str) (w str) (ms Marks) (c i64)) -> i64 (!fs !try)
-  (if (fx> c (len w)) c
-    (let* ((path (cat dir "/wal.bin")) (_ (put-file path (sub w 0 c))) (at-c (cat "log cut at " (str c)))
-           (r (recover-ok at-c dir)) (m (mark-at ms c)) (whole (or (fx= c 0) (fx= c (car m)))))
+  (if (fx> c (len w))
+    c
+    (let* ((path (cat dir "/wal.bin"))
+           (_ (put-file path (sub w 0 c)))
+           (at-c (cat "log cut at " (str c)))
+           (r (recover-ok at-c dir))
+           (m (mark-at ms c))
+           (whole (or (fx= c 0) (fx= c (car m)))))
       (check (cat at-c ": history") (equal (hist-of r) (cdr m)))
       (check (cat at-c ": torn tail reported") (eq (rs/raftrecovered-truncated-tail r) (not whole)))
       (check (cat at-c ": torn tail removed") (equal (read-file path) (if (fx= c 0) "" (sub w 0 (if (fx< c 8) 8 (car m))))))
@@ -161,16 +174,287 @@
     ((Err _) t)
     ((Ok r) (and (rs/raftrecovered-truncated-tail r) (equal (hist-of r) h)))))
 
-;; Flip bits x of byte i, i+1, .. Only damage to the last record, which starts at tail, may be taken for a torn write.
-(def- all-flips ((dir str) (w str) (before (pair i64 Hist)) (x i64) (i i64)) -> i64 (!fs !try)
+;; Require that dir, whose log is bad, is refused and that its log stays as it is.
+(def- refused ((label str) (dir str) (bad str)) -> bool (!fs !try)
+  (put-file (cat dir "/wal.bin") bad)
+  (check label (match (recover dir) ((Err _) t) ((Ok _) nil)))
+  (check (cat label ": the file stays") (equal (read-file (cat dir "/wal.bin")) bad)))
+
+;; Flip bits x of byte i, i+1, .. No unfinished append leaves any of that, not even in the last record.
+(def- all-flips ((dir str) (w str) (x i64) (i i64)) -> i64 (!fs !try)
   (if (fx= i (len w)) i
+    (progn (refused (cat "byte " (str i) " damaged by " (str x)) dir (flip w i x)) (all-flips dir w x (fx+ i 1)))))
+
+;; k zeros.
+(def- zeros ((k i64)) -> str (if (fx<= k 0) "" (cat (bytes-byte 0) (zeros (fx- k 1)))))
+
+;; Overwrite k bytes from i, i+1, .. with zeros. Only zeros from the checksum of the last record, which starts at tail, to the
+;; end can be an unfinished append. Returns how many places were refused.
+(def- all-zeros ((dir str) (w str) (before (pair i64 Hist)) (k i64) (i i64) (n i64)) -> i64 (!fs !try)
+  (if (fx> (fx+ i k) (len w)) n
+    (let* ((bad (cat (sub w 0 i) (zeros k) (sub w (fx+ i k) (len w)))) (label (cat (str k) " zeros at " (str i))) (tail (car before)))
+      (cond
+        ;; No file can tell this from an append that never finished. See test-same-look.
+        ((equal bad w) (all-zeros dir w before k (fx+ i 1) n))
+        ((and (fx= (fx+ i k) (len w)) (fx>= i tail) (fx<= i (fx+ tail 4)))
+         (put-file (cat dir "/wal.bin") bad)
+         (check label (equal (hist-of (recover-ok label dir)) (cdr before)))
+         (all-zeros dir w before k (fx+ i 1) n))
+        (t (refused label dir bad) (all-zeros dir w before k (fx+ i 1) (fx+ n 1)))))))
+
+
+;; A log of n entries, each written alone, and with a vote behind them or not, and where each record starts.
+(def- plain-log ((base str) (n i64) (vote bool)) -> (tuple str (list i64)) (!io !fs !actors !try)
+  (let* ((dir (cat base (if vote "/plainvote" "/plain"))) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")) (st (open-store dir)) (es (plain-entries st wal 1 n nil)) (o (len (read-file wal))) (me (self)))
+    (if vote (progn (send st (rs/StoreSaveMeta 0 2 1 (list 0 1 2) (list 0 1 2) me)) (answer "a vote" t)) t)
+    (close-store st)
+    (vec (read-file wal) (reverse (if vote (cons o es) es)))))
+(def- plain-entries ((st (pid rs/RaftStoreMsg)) (wal str) (i i64) (n i64) (acc (list i64))) -> (list i64) (!fs !actors !try)
+  (if (fx> i n) acc
+    (let ((o (len (read-file wal))))
+      (send st (rs/StoreAppend 0 (list (ent 1 i 'put (cat "k" (str i)) (doubled "v" (fxmod i 6)) "")) (self))) (answer "an entry" t)
+      (plain-entries st wal (fx+ i 1) n (cons o acc)))))
+
+;; Change 2 to 6 bytes of record k of w at random, for every record that has one behind it. That is damage, whatever it looks
+;; like: the records behind it were acknowledged.
+(def- random-damage ((dir str) (w str) (os (list i64)) (seed i64) (left i64)) -> i64 (!fs !try)
+  (if (fx= left 0) 0
+    (let* ((k (fxmod (fxshr (step seed) 8) (fx- (len os) 1))) (a (nth k os)) (z (nth (fx+ k 1) os)) (bad (damage w a z (step (step seed)) (fx+ 2 (fxmod seed 5)))))
+      (if (equal bad w) t (refused (cat "random damage " (str seed) " to record " (str (fx+ k 1))) dir bad))
+      (fx+ 1 (random-damage dir w os (fx+ seed 1) (fx- left 1))))))
+(def- step ((x i64)) -> i64 (fxand (fx+ (fx* (fxxor x 74565) 1103515) 12345) 1073741823))
+(def- damage ((w str) (a i64) (z i64) (x i64) (n i64)) -> str
+  ;; Half of the changes hit the head of the record, where the lengths and the checksum are.
+  (if (fx= n 0) w (damage (flip w (fx+ a (fxmod (fxshr x 5) (if (fx= (fxand x 1) 0) (fx- z a) 40))) (fx+ 1 (fxmod (fxshr x 13) 255))) a z (step x) (fx- n 1))))
+
+;; The worst kind: a record says that it is much longer, so does its text, and its checksum is another one. It looks like
+;; the beginning of a long append then, with the records behind it as a part of its text.
+(def- swallowing ((dir str) (w str) (os (list i64)) (k i64)) -> i64 (!fs !try)
+  (if (fx>= (fx+ k 1) (len os)) k
+    (let ((a (nth k os)))
+      (refused (cat "record " (str (fx+ k 1)) " swallows those behind it") dir (flip (flip (flip w (fx+ a 1) 95) (fx+ a 4) 1) (fx+ a (fx+ 33 (len (cat "k" (str (fx+ k 1)))))) 95))
+      (swallowing dir w os (fx+ k 1)))))
+(def- test-damage-in-the-middle ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((p (plain-log base 9 nil)) (v (plain-log base 9 t)) (dd (cat base "/middle")) (_ (sys-mkdir dd)))
+    (check "ten records with the vote" (fx= (len (at v 1)) 10))
+    (swallowing dd (at p 0) (at p 1) 0) (swallowing dd (at v 0) (at v 1) 0)
+    (random-damage dd (at p 0) (at p 1) 1 3000) (random-damage dd (at v 0) (at v 1) 5001 1000)
+    (refused "three bytes that no append leaves" dd (cat (at p 0) "abc"))))
+
+;; What no start can tell apart: damage to the last record, which was acknowledged, that looks like an append which never
+;; finished. The record is lost, and the start says that it has cut something off. This is a limit and not what one wants.
+(def- test-same-look ((dir str) (w str) (before (pair i64 Hist))) -> bool (!fs !try)
+  (let* ((tail (car before)) (n (len w)) (len-at (fx+ tail 3))
+         (lost (lambda ((label str) (bad str)) -> bool
+                 (progn (put-file (cat dir "/wal.bin") bad)
+                   (let ((r (recover-ok label dir))) (check label (and (equal (hist-of r) (cdr before)) (rs/raftrecovered-truncated-tail r))))))))
+    (lost "an acknowledged record that is zeros from its checksum on" (cat (sub w 0 (fx+ tail 4)) (zeros (fx- n (fx+ tail 4)))))
+    (lost "an acknowledged record that has lost its last byte" (sub w 0 (fx- n 1)))
+    (lost "an acknowledged record whose two lengths are both 37 longer"
+      (let ((x (longer-by w len-at 37))) (longer-by x (fx+ (string-find x "last" tail) -1) 37)))))
+(def- longer-by ((w str) (i i64) (d i64)) -> str (cat (sub w 0 i) (bytes-byte (fx+ (byte w i) d)) (sub w (fx+ i 1) (len w))))
+
+;; Damage the last record of w, which starts at tail, so that it seems to go on behind the end: its length grows by d.
+(def- longer ((dir str) (w str) (tail i64) (d i64)) -> bool (!fs !try)
+  (refused (cat "the last record says it is " (str d) " bytes longer") dir
+    (cat (sub w 0 (fx+ tail 3)) (bytes-byte (fx+ (byte w (fx+ tail 3)) d)) (sub w (fx+ tail 4) (len w)))))
+
+;; x doubled n times.
+(def- doubled ((x str) (n i64)) -> str (if (fx<= n 0) x (doubled (cat x x) (fx- n 1))))
+
+;; Length of the longest frame of log w from off on.
+(def- longest ((w str) (off i64) (m i64)) -> i64
+  (if (fx>= off (len w)) m
+    (let ((n (bytes-u32be-at w off))) (longest w (fx+ off (fx+ 8 n)) (if (fx> n m) n m)))))
+
+;; True when es are entries 1, 2, .. with the texts vs.
+(def- texts-are ((es (list rs/WalEntry)) (i i64) (vs (list str))) -> bool
+  (if (or (null es) (null vs)) (and (null es) (null vs))
+    (and (fx= (rs/walentry-index (car es)) i) (equal (rs/walentry-v1 (car es)) (car vs)) (texts-are (cdr es) (fx+ i 1) (cdr vs)))))
+
+;; Large appends: see 11 above. The one that fails has a first frame that fits and an entry that fits into no frame.
+(def- test-sizes ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/sizes")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (me (self))
+         (m1 (doubled "0123456789abcdef" 16)) (m12 (cat (doubled m1 3) (doubled m1 2))) (m33 (cat (doubled m1 5) m1)))
+    (send st (rs/StoreAppend 0 (list (ent 1 1 'put "k" m12 "") (ent 1 2 'put "k" m12 "") (ent 1 3 'put "k" m12 "") (ent 1 4 'put "k" "x" "") (ent 1 5 'put "k" "y" "")) me)) (answer "36 MiB in one append" t)
+    (check "no frame is much longer than 16 MiB" (fx<= (longest (read-file wal) 8 0) 16777300))
+    (send st (rs/StoreAppend 0 (list (ent 1 6 'put "k" m12 "") (ent 1 7 'cas "k" m33 m33)) me)) (answer "an entry above 64 MiB is refused" nil)
+    (check "and the entry in front of it is cut off again" (fx= (len (rs/raftrecovered-entries (recover-ok "after a refused append" nd))) 5))
+    (send st (rs/StoreAppend 0 (list (ent 1 6 'put "k" m33 "")) me)) (answer "an entry of 33 MiB" t)
+    (send st (rs/StoreAppend 0 (list (ent 1 7 'put "k" "z" "")) me)) (answer "one behind it" t)
+    (close-store st)
+    (let ((r (recover-ok "large entries" nd)))
+      (check "every entry comes back" (and (not (rs/raftrecovered-truncated-tail r)) (texts-are (rs/raftrecovered-entries r) 1 (list m12 m12 m12 "x" "y" m33 "z")))))))
+
+;; A snapshot that is too long, for its own file or for the entries behind it, changes no file. A log that is nearly full
+;; takes no more writes of clients, however small. It takes votes and the entries that a leader sends or writes for itself.
+;; The holes in the file stand for entries.
+(def- test-full-log ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/fulllog")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (me (self)) (m33 (let ((m1 (doubled "0123456789abcdef" 16))) (cat (doubled m1 5) m1)))
+         (small (list (ent 1 2 'put "k" "x" ""))) (snap (lambda ((kv (map str str)) (rem (list rs/WalEntry))) -> bool (send st (rs/StoreSaveSnap 0 1 1 (list 0 1 2) 1 1 (list 0 1 2) kv rem me)))))
+    (send st (rs/StoreAppend 0 (list (ent 1 1 'put "k" "x" "")) me)) (answer "an entry" t)
+    (let ((w (read-file wal)))
+      (snap (put (put (make-map) "a" m33) "b" m33) nil) (answer "a snapshot above 64 MiB is refused" nil)
+      (snap (put (make-map) "a" "1") (list (ent 1 2 'put "a" m33 "") (ent 1 3 'put "a" m33 ""))) (answer "one with too much behind it, too" nil)
+      (check "and no file has changed" (and (equal (read-file wal) w) (null (sys-stat (cat nd "/snap.bin"))))))
+    (send st (rs/StoreAppend 0 small me)) (answer "the store goes on" t)
+    (let* ((fd (fd-open wal 2 0)) (fill (lambda ((n i64)) -> i64 (fd-ftruncate fd n))) (big (list (ent 1 3 'put "k" (doubled "0123456789abcdef" 9) ""))) (client (rs/raft-store-client-id 0)))
+      (fill 251600000) (send st (rs/StoreAppend client big me)) (answer "a client's 8 KiB below 240 MiB" t)
+      (send st (rs/StoreAppend client (list (ent 1 4 'cas "k" m33 m33)) me)) (why "an entry above 64 MiB" "an entry can't be longer than 64 MiB")
+      (send st (rs/StoreAppend client big me)) (answer "and the log isn't full then" t)
+      (fill 251658200) (send st (rs/StoreAppend client small me)) (why "not even a small write of a client above 240 MiB" "the log is full")
+      (check "a refused write leaves nothing" (fx= (fd-size fd) 251658200))
+      (send st (rs/StoreAppend 0 big me)) (answer "what the leader has already" t)
+      (fill 300000000) (send st (rs/StoreAppend 0 (list (ent 2 9 'noop "" "" "")) me)) (answer "the empty entry of a leader, at any length" t)
+      (send st (rs/StoreSaveMeta 0 2 1 (list 0 1 2) (list 0 1 2) me)) (answer "a vote, at any length" t)
+      (fd-close fd))
+    (close-store st)))
+
+;; The same with a cluster of one server: its leader refuses clients and still answers reads. Holes stand for entries again, so
+;; this log can't be started.
+(def- test-full-cluster ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/fullcluster")) (c (raft/raft-start-persistent 1 dir)) (fd (fd-open (cat (rs/raft-store-node-dir dir 0) "/wal.bin") 2 0)))
+    (check "write with room" (raft/raft-kv-put c "a" "1" 5000))
+    (fd-ftruncate fd 251658230) (fd-close fd)
+    (check "a put into a full log" (not (raft/raft-kv-put c "a" "2" 1000))) (check "a CAS" (not (raft/raft-kv-cas c "a" "1" "3" 1000))) (check "a delete" (not (raft/raft-kv-del c "a" 1000)))
+    (check "reads go on" (equal (raft/raft-kv-get c "a" 3000) "1"))
+    (check "a new voter is taken: a cluster needs that to get out of trouble" (raft/raft-add-voter c 1 5000))
+    (raft/raft-cluster-stop c)))
+
+;; Wait for a refusal with the reason e.
+(def- why ((label str) (e str)) -> bool !actors (recv-match ((rs/StoreAck ok x) (check (cat label ": " x) (and (not ok) (equal x e))))))
+
+;; A write fails, and the way back too: the log is closed. So nothing goes behind bytes that nobody has acknowledged, also
+;; when the disk works again. A start sees the whole log and goes on.
+(def- test-no-way-back ((base str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((dir (cat base "/noway")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (me (self)) (e (lambda ((i i64)) -> (list rs/WalEntry) (list (ent 1 i 'put "k" (str i) "")))))
+    (send st (rs/StoreAppend 0 (e 1) me)) (answer "an entry" t)
+    (fill-disk (open-fds) wal)
+    (send st (rs/StoreAppend 0 (e 2) me)) (answer "a write that fails" nil)
+    (check "the log is closed" (not (is-open wal (open-fds))))
+    (send st (rs/StoreAppend 0 (e 2) me)) (answer "nothing more is written" nil)
+    (send st (rs/StoreSaveMeta 0 3 1 (list 0 1 2) (list 0 1 2) me)) (answer "no vote" nil)
+    (send st (rs/StoreSaveSnap 0 3 1 (list 0 1 2) 1 1 (list 0 1 2) (make-map) nil me)) (answer "no snapshot" nil)
+    (init-is st "a start opens it again" t)
+    (send st (rs/StoreAppend 0 (e 2) me)) (answer "and it takes entries" t)
+    (close-store st)
+    (check "they are all there" (equal (at (hist-of (recover-ok "after a way back that failed" nd)) 3) (show-all (append (e 1) (e 2)) nil)))))
+(def- is-open ((path str) (ks (list str))) -> bool (!fs-ro !try)
+  (and (not (null ks)) (or (equal (xa-try (lambda () -> str (sys-readlink (cat "/proc/self/fd/" (car ks))))) (vec 'ok path)) (is-open path (cdr ks)))))
+
+;; Read log w, whole, with a byte damaged, and cut short, in pieces of win bytes for each win up to its length. Each has to
+;; give what reading it at once gives, history or refusal. Returns how many were compared.
+(def- all-windows ((dir str) (w str) (win i64) (n i64)) -> i64 (!fs !try)
+  (if (fx> win (len w)) n
     (progn
-      (put-file (cat dir "/wal.bin") (flip w i x))
-      (check (cat "byte " (str i) " damaged by " (str x))
-        (if (fx< i (car before))
-          (match (recover dir) ((Err _) t) ((Ok _) nil))
-          (refused-or dir (cdr before))))
-      (all-flips dir w before x (fx+ i 1)))))
+      (same-by dir w win) (same-by dir (flip w (fxmod (fx* win 7) (len w)) 255) win) (same-by dir (sub w 0 (fxmod (fx* win 13) (len w))) win)
+      (all-windows dir w (fx+ win 1) (fx+ n 3)))))
+(def- same-by ((dir str) (w str) (win i64)) -> bool (!fs !try)
+  (let* ((path (cat dir "/wal.bin")) (vs (list 0 1 2)) (_a (put-file path w)) (a (rs/raft-store-recover-dir dir vs)) (fa (read-file path)) (_b (put-file path w)) (b (rs/raft-store-recover-by dir vs win)) (fb (read-file path)))
+    (check (cat "a log of " (str (len w)) " bytes read by " (str win))
+      (and (equal fa fb) (match a ((Err _) (match b ((Err _) t) ((Ok _) nil)))
+                                  ((Ok x) (match b ((Err _) nil) ((Ok y) (and (equal (hist-of x) (hist-of y)) (eq (rs/raftrecovered-truncated-tail x) (rs/raftrecovered-truncated-tail y)))))))))))
+
+;; A replica takes a snapshot when the entries behind the last one have more than 64 MiB, long before there are 256 of them.
+;; Without it the log would be full after a few large writes. A replica in memory has no log to shorten.
+(def- test-snapshot-by-size ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/bysize")) (m1 (doubled "0123456789abcdef" 16)) (v (cat (doubled m1 4) (doubled m1 2))) (puts (lambda ((c raft/RaftCluster)) -> bool (and (raft/raft-kv-put c "k" v 20000) (raft/raft-kv-put c "k" v 20000) (raft/raft-kv-put c "k" v 20000))))
+         (snap-of (lambda ((c raft/RaftCluster)) -> i64 (raft/raftnodestate-snapshot-index (state-of c 0)))) (c (raft/raft-start-persistent 1 dir)))
+    (check "three writes of 20 MiB" (puts c)) (check "no snapshot at 60 MiB" (fx= (snap-of c) 0))
+    (check "a fourth one" (raft/raft-kv-put c "k" v 20000)) (check "a snapshot above 64 MiB" (fx> (snap-of c) 0))
+    (check "and a short log" (fx< (len (read-file (cat (rs/raft-store-node-dir dir 0) "/wal.bin"))) 1000))
+    (raft/raft-cluster-stop c)
+    (let ((c2 (raft/raft-start-persistent 1 dir))) (check "the value is there after a start" (equal (raft/raft-kv-get c2 "k" 9000) v)) (raft/raft-cluster-stop c2))
+    (let ((c3 (raft/raft-cluster-start 1))) (check "in memory" (and (puts c3) (raft/raft-kv-put c3 "k" v 20000))) (check "in memory: no snapshot" (fx= (snap-of c3) 0)) (raft/raft-cluster-stop c3))))
+
+;; A term is on disk in the log first. So a log that is missing or empty beside metadata with a term is lost, and not new.
+(def- test-lost-log ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/lost")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (me (self)))
+    (send st (rs/StoreCloseNode 0 me)) (answer "close node 0" t)
+    (put-file wal "") (init-is st "an empty log of a node without a term is new" t)
+    (send st (rs/StoreSaveMeta 0 3 1 (list 0 1 2) (list 0 1 2) me)) (answer "a vote" t)
+    (send st (rs/StoreCloseNode 0 me)) (answer "close node 0" t)
+    (let ((w (read-file wal)))
+      (put-file wal "") (init-is st "an empty log of a node with a term is refused" nil)
+      (put-file wal (sub w 0 5)) (init-is st "and so is half a header" nil)
+      (sys-rename wal (cat wal ".gone")) (init-is st "and a missing log" nil)
+      (check "no new log is made" (null (sys-stat wal)))
+      (put-file wal w) (init-is st "with its log it starts" t))
+    (close-store st)))
+
+;; A second store on the same directory is refused while the first one has it open, and changes nothing. Reading it then
+;; doesn't cut what the first one may be writing. Afterwards the directory is free again.
+(def- test-lock ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/lock")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (st2 (rs/raft-store-actor-start dir)) (me (self))
+         (e1 (ent 1 1 'put "a" "1" "")) (e2 (ent 1 2 'put "b" "2" "")) (half (cat (zeros 3) (bytes-byte 60) "abc")))
+    (send st (rs/StoreAppend 0 (list e1) me)) (answer "entry of the first store" t)
+    (send st2 (rs/StoreInitNode 0 (list 0 1 2) me))
+    (recv-match ((rs/StoreRecRes r) (check "a second store is refused, and hears why" (match r ((Ok _) nil) ((Err e) (fx>= (string-find e "has this directory open" 0) 0))))))
+    (send st2 (rs/StoreAppend 0 (list e2) me)) (answer "the second store can't write" nil)
+    (send st2 (rs/StoreSaveMeta 0 9 2 (list 0 1 2) (list 0 1 2) me)) (answer "nor vote" nil)
+    (send st2 (rs/StoreTruncate 0 0 me)) (answer "nor cut" nil)
+    (send st2 (rs/StoreSaveSnap 0 9 2 (list 0 1 2) 9 9 (list 0 1 2) (put (make-map) "foreign" "1") nil me)) (answer "nor put a snapshot in the place of everything" nil)
+    (check "and no file of it is there" (null (sys-stat (cat nd "/snap.bin"))))
+    (send st (rs/StoreAppend 0 (list e2) me)) (answer "the first store goes on" t)
+    (let ((w (read-file wal)))
+      (put-file wal (cat w half))
+      (check "a reader sees the unfinished append" (rs/raftrecovered-truncated-tail (recover-ok "read beside an open store" nd)))
+      (check "and leaves it alone" (equal (read-file wal) (cat w half)))
+      (put-file wal w))
+    (send st (rs/StoreCloseNode 0 me)) (answer "close node 0" t)
+    (send st (rs/StoreSaveSnap 0 9 2 (list 0 1 2) 9 9 (list 0 1 2) (make-map) nil me)) (answer "a late snapshot after the end is refused" nil)
+    (send st2 (rs/StoreInitNode 0 (list 0 1 2) me)) (recv-match ((rs/StoreRecRes r) (check "a closed node can be opened by another store" (match r ((Ok x) (equal (at (hist-of x) 3) (list (show e1) (show e2)))) ((Err _) nil)))))
+    (close-store st2) (close-store st)
+    (let ((st3 (open-store dir)) (st4 (rs/raft-store-actor-start dir)))
+      (save-snapshot st3 "a snapshot" t)
+      (init-is st4 "a store is refused after a snapshot of the first one, too" nil)
+      (close-store st3)
+      (init-is st4 "and gets the directory when the first one is stopped" t)
+      (close-store st4))))
+
+;; True when st opens node 0.
+(def- opens-p ((st (pid rs/RaftStoreMsg))) -> bool !actors
+  (progn (send st (rs/StoreInitNode 0 (list 0 1 2) (self)))
+    (recv-match ((rs/StoreRecRes r) (match r ((Ok _) t) ((Err _) nil))) ((:after 20000) (error "t96_acr_raft_wal FAIL: no answer from a store")))))
+
+;; Ask st to open node 0, which has to work or to fail as want says.
+(def- init-is ((st (pid rs/RaftStoreMsg)) (label str) (want bool)) -> bool !actors (check label (eq want (opens-p st))))
+
+;; Ask st twice for a snapshot that is too long and for a write into a full log. Both are refused both times.
+(def- refused-twice ((st (pid rs/RaftStoreMsg)) (wal str)) -> bool (!fs !actors)
+  (let* ((me (self)) (m1 (doubled "0123456789abcdef" 16)) (m33 (cat (doubled m1 5) m1)) (kv (put (put (make-map) "a" m33) "b" m33)) (big (list (ent 1 3 'put "k" (doubled "0123456789abcdef" 9) ""))) (fd (fd-open wal 2 0))
+         (snap (lambda () -> bool (progn (send st (rs/StoreSaveSnap 0 1 1 (list 0 1 2) 1 1 (list 0 1 2) kv nil me)) (answer "a snapshot above 64 MiB" nil))))
+         (app (lambda () -> bool (progn (send st (rs/StoreAppend (rs/raft-store-client-id 0) big me)) (recv-match ((rs/StoreAck ok e) (and (not ok) (equal e "the log is full"))))))))
+    (progn (snap) (snap) (fd-ftruncate fd 251658200) (fd-close fd) (and (app) (app)))))
+
+;; How often x stands in s from i on.
+(def- times ((s str) (x str) (i i64)) -> i64 (let ((k (string-find s x i))) (if (fx< k 0) 0 (fx+ 1 (times s x (fx+ k 1))))))
+
+;; Standard error of this process goes to a file while a store refuses a damaged log, gets the whole one, and then one with
+;; an unfinished append. Both messages have to be there, with the directory, the reason and the number of bytes. What a store
+;; refuses with every write is said once.
+(def- test-messages ((base str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((dir (cat base "/said")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (out (cat base "/stderr")) (st (open-store dir)) (me (self)))
+    (send st (rs/StoreAppend 0 (list (ent 1 1 'put "a" "1" "") (ent 1 2 'put "b" "2" "")) me)) (answer "two entries" t)
+    (send st (rs/StoreCloseNode 0 me)) (answer "close node 0" t)
+    (let* ((w (read-file wal)) (old (fd-open "/proc/self/fd/2" 1 0)) (_c (fd-close 2)) (fd (fd-open out 21 420))
+           (r (xa-try (lambda () -> (list bool)
+                (let* ((a (progn (put-file wal (flip w (fx- (len w) 6) 255)) (opens-p st))) (b (progn (put-file wal w) (opens-p st)))
+                       (_n (progn (send st (rs/StoreCloseNode 0 me)) (answer "close node 0" t))) (c (progn (put-file wal (cat w (sub w 8 20))) (opens-p st))))
+                  (list a b c (refused-twice st wal))))))
+           (_r (if (fx< old 0) 0 (progn (fd-close 2) (fd-open (cat "/proc/self/fd/" (str old)) 1 0)))) (got (match (from-try r) ((Ok xs) xs) ((Err e) (error e))))
+           (a (nth 0 got)) (b (nth 1 got)) (c (nth 2 got)) (d (nth 3 got)))
+      (close-store st)
+      (check "a damaged log is refused" (not a))
+      (check "the same store opens the repaired log" b)
+      (check "an unfinished append is no damage" c)
+      (check "a write into a full log hears why" d)
+      (check "standard error was caught" (fx= fd 2))
+      (let ((said (read-file out)))
+        (check "a refusal is said" (fx>= (string-find said (cat "raft store: node 0 in " nd " doesn't start: corrupted wal frame crc at offset ") 0) 0))
+        (check "a full log is said once" (fx= (times said "wal.bin is full" 0) 1))
+        (check "a snapshot that is too long is said once" (fx= (times said "can't take a snapshot any more" 0) 1))
+        (check "a cut is said" (fx>= (string-find said (cat "raft store: node 0: 12 bytes at the end of " wal " were cut off") 0) 0))))))
 
 ;; Leave out, repeat and move the record between two neighbouring marks, for every record. ms is newest first.
 (def- all-moves ((dir str) (w str) (ms Marks) (end i64)) -> i64 (!fs !try)
@@ -209,7 +493,7 @@
       (fx+ 1 (append-after-all base w ms (cdr rest))))))
 
 ;; Write the script once and damage the file in every way above.
-(def- test-log ((base str)) -> (tuple i64 i64 i64) (!io !fs !actors !try)
+(def- test-log ((base str)) -> (tuple i64 i64 i64 i64) (!io !fs !actors !try)
   (let* ((dir (cat base "/log")) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")) (st (open-store dir))
          (none (cons 0 (vec 0 nil (list 0 1 2) nil))) (start (cons 8 (cdr none)))
          (ms (append (write-all st wal (script) (cdr none) nil) (list start none)))
@@ -217,11 +501,16 @@
     (sys-mkdir dd)
     (check "the log ends with its last record" (fx= (len w) (car (car ms))))
     (let* ((cuts (all-cuts dd w ms 0)) (moves (all-moves dd w ms (len w))))
-      (all-flips dd w (car (cdr ms)) 1 0)
-      (all-flips dd w (car (cdr ms)) 128 0)
-      (all-flips dd w (car (cdr ms)) 255 0)
+      (refused "a file of three other bytes" dd "abc") (refused "a header cut short and damaged" dd "RWLX")
+      (all-flips dd w 1 0)
+      (all-flips dd w 128 0)
+      (all-flips dd w 255 0)
+      (all-zeros dd w (car (cdr ms)) 4 0 0) (all-zeros dd w (car (cdr ms)) 8 0 0) (all-zeros dd w (car (cdr ms)) 40 0 0)
+      (all-zeros dd w (car (cdr ms)) (fx- (len w) (car (car (cdr ms)))) 0 0)
+      (test-same-look dd w (car (cdr ms)))
+      (longer dd w (car (car (cdr ms))) 1) (longer dd w (car (car (cdr ms))) 40)
       (append-after-all base w ms ms)
-      (vec cuts (fx* 3 (len w)) moves))))
+      (vec cuts (fx* 3 (len w)) moves (all-windows dd w 1 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Snapshots
@@ -539,13 +828,22 @@
         (snapshot-stops base "meta.bin" 4)
         (snapshot-stops base "wal.bin" 4)
         (snapshot-stops base "" 4)
+        (test-sizes base)
+        (test-full-log base)
+        (test-full-cluster base)
+        (test-no-way-back base)
+        (test-damage-in-the-middle base)
+        (test-snapshot-by-size base)
+        (test-lost-log base)
+        (test-lock base)
         (test-votes base)
         (test-repair base)
         (test-failures base)
+        (test-messages base)
         (any-logs base 300)
         (all-small base 1)
         (all-small base 3)
         (all-ranges 0)
-        (print (cat "PASS t96_acr_raft_wal: cuts=" (str (at n 0)) " flips=" (str (at n 1)) " moves=" (str (at n 2))
-                 " snapshots=4 repair=ok failures=ok seeds=300 small=162 ranges=4096"))
+        (print (cat "PASS t96_acr_raft_wal: cuts=" (str (at n 0)) " flips=" (str (at n 1)) " moves=" (str (at n 2)) " windows=" (str (at n 3))
+                 " snapshots=4 sizes=ok full=ok fullcluster=ok noway=ok middle=4000 bysize=ok lost=ok lock=ok repair=ok failures=ok messages=ok seeds=300 small=162 ranges=4096"))
         0))))

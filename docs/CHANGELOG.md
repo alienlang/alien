@@ -114,9 +114,21 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   as unsigned pointers, and distinguish missing external toolchains from failed library builds. DB fixture discovery
   runs all suites. Native game drivers honor compiler argument lists and release their buffers; the Android tagged
   allocator enters only after its shared runtime has initialized.
-- The ACR guide has a [known problem](acr.md) of persistent Raft clusters (`raft-start-persistent`): two processes on one data
-  directory, damage in `wal.bin`, or large writes can lose acknowledged writes or stop the cluster for good. The guide names
-  the limits and says what to do until this is repaired.
+- **Persistent ACR Raft clusters (`raft-start-persistent`) no longer lose acknowledged writes in these cases:**
+  - A node locks its directory, so a second process on it is refused. Two of them destroyed each other's entries.
+  - A start cuts off only an append that never finished, and says so. Behind some kinds of damage in `wal.bin` it used to cut
+    off acknowledged entries without a message. Now it refuses the file and leaves it unchanged. Damage
+    to the last append that looks like an unfinished one still can't be told apart.
+  - Entries above 32 MiB can be read back. They were acknowledged, but the next start refused the log or cut them off. Logs
+    that could not be started for this reason start again. A node that had missed more than 64 MiB of writes catches up.
+  - No size stops a cluster for good. More than 64 MiB of data ended the nodes at their next snapshot. Now they go on without
+    one, until the log is full. A node with a full log says so and refuses writes, but it can be read and started. The
+    limits are in the [ACR guide](acr.md).
+  - A node takes a snapshot after 64 MiB of entries too, not only after 256 entries, so large writes no longer fill the log.
+    No node started with a log above 256 MiB. A start reads such a log in pieces now, and the cluster goes on.
+  - A start that takes more than 10 seconds goes on and says so. The node used to stay down without a message.
+  - A missing or empty `wal.bin` of a node that has had a term is refused. It was taken for a new log.
+  - `raft-start-persistent` and `raft-store-actor-start` can write to standard error, so their callers need `!io`.
 - **ACR `try-spawn`:** The `__acr_rt_try_spawn` hook returns `nil` at the live actor limit so a caller can decline
   work without unwinding. It needs only `!actors`; ordinary `spawn` still raises at the limit.
 - `-O2` AIR-L upper-bound analysis indexes its transfer instructions once and only revisits functions that can
