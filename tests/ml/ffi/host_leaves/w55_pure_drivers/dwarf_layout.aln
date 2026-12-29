@@ -1,0 +1,62 @@
+;;; Sizes and member offsets of typedef'd C structs, from the output of readelf -W --debug-dump=info. A name that the
+;;; output lacks is an error.
+
+(module w55_pure_drivers.dwarf_layout
+  (import str :as s)
+  (export read-layout size-of offset-of)
+
+  ;; Facts about the structs of one object: "name" -> id of its type, "id." -> size, "id.member" -> offset.
+  (type Layout (map str any))
+
+  ;; Text of line between the first start and the end after it, or "".
+  (def- between ((line str) (start str) (end str)) -> str
+    (let* ((i (string-find line start 0)) (from (fx+ i (len start))) (j (if (fx< i 0) -1 (string-find line end from))))
+      (if (fx< j 0) "" (sub line from j))))
+
+  ;; Last word of line.
+  (def- last-word ((line str)) -> str (let ((ws (reverse (s/split-ws line)))) (if (null ws) "" (car ws))))
+
+  ;; Adds the hexadecimal digits of w from i on to acc.
+  (def- hex ((w str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len w)) acc (hex w (fx+ i 1) (fx+ (fx* acc 16) (string-find "0123456789abcdef" (sub w i (fx+ i 1)) 0)))))
+
+  ;; Value of an attribute line. readelf prints numbers of 1 or 2 bytes in decimal and wider ones as 0x...
+  (def- number ((line str)) -> i64
+    (let ((w (last-word line)))
+      (cond ((s/starts-with w "0x") (hex w 2 0)) ((s/digits-p w) (int w)) (t (error (cat "DWARF number: " line))))))
+
+  ;; Adds the facts of lines. tag and name belong to the entry being read, id to it when it is a struct at the top level, or
+  ;; to the struct around it. GCC gives a typedef its name before its type and Clang after it, so name holds the first of them.
+  (def- scan ((lines (list str)) (tag str) (id str) (name str) (l Layout)) -> Layout
+    (if (null lines) l
+      (let ((line (car lines)) (more (cdr lines)))
+        (cond
+          ((s/contains line "(DW_TAG_")
+           (let ((new (between line "(DW_TAG_" ")")) (top (s/contains line " <1><")))
+             (scan more (if (or top (and (equal new "member") (s/contains line " <2><"))) new "")
+               (if top (between line "><" ">") id) "" l)))
+          ((and (equal tag "typedef") (equal name "") (s/contains line "DW_AT_type "))
+           (scan more tag id (between line "<0x" ">") l))
+          ((and (equal tag "typedef") (s/contains line "DW_AT_type "))
+           (scan more "" id "" (put l name (between line "<0x" ">"))))
+          ((and (equal tag "typedef") (not (equal name "")) (s/contains line "DW_AT_name "))
+           (scan more "" id "" (put l (last-word line) name)))
+          ((s/contains line "DW_AT_name ") (scan more tag id (last-word line) l))
+          ((and (equal tag "structure_type") (s/contains line "DW_AT_byte_size "))
+           (scan more tag id name (put l (cat id ".") (number line))))
+          ((and (equal tag "member") (s/contains line "DW_AT_data_member_location"))
+           (scan more tag id name (put l (cat id "." name) (number line))))
+          (t (scan more tag id name l))))))
+
+  ;; The structs in readelf's output.
+  (def read-layout ((text str)) -> Layout (scan (s/split-lines text) "" "" "" (map)))
+
+  ;; Fact key about the struct with typedef name.
+  (def- fact ((l Layout) (name str) (key str)) -> i64
+    (let ((v (map-get-or l (cat (str (map-get-or l name "")) "." key) nil)))
+      (if (null v) (error (cat "DWARF has no " name (if (equal key "") "" ".") key)) v)))
+
+  ;; Size of the struct name.
+  (def size-of ((l Layout) (name str)) -> i64 (fact l name ""))
+  ;; Offset of its member.
+  (def offset-of ((l Layout) (name str) (member str)) -> i64 (fact l name member)))

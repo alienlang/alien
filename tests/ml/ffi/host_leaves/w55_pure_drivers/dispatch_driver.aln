@@ -1,0 +1,225 @@
+;;; Runs the production dispatcher of ext/ml/rt_metal_dispatch.h on wire lines: the exact Vulkan job for every verb, refused
+;;; operands, rejections without effects, and copies and products on the CPU. The argument is a file with readelf's dump of
+;;; the object that holds the dispatcher.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w55_pure_drivers.dwarf_layout :as dw)
+
+(extern-c exec-verb "mtl_exec_verb" ((st c-ptr) (name c-ptr) (args c-ptr) (n i32) (out c-ptr) (err c-ptr)) -> bool)
+(extern-c slot-handle "slot_handle" ((slot i32) (gen u64)) -> u64)
+(extern-c hook-reset "hook_reset" ((size i64) (status i64) (text c-ptr)) -> i64)
+(extern-c hook-jobs "hook_jobs" () -> i64)
+(extern-c hook-stray "hook_stray" () -> i64)
+(extern-c hook-job-byte "hook_job_byte" ((i i64)) -> i64)
+
+;; Elements of every slot, and bytes of the memory behind them all.
+(def- numel () -> i64 512)
+(def- mem-size () -> i64 36864)
+
+;; The runtime state with its layout, the memory of 9 slots and the backend's error text. Slots 1 to 4 are f32, 5 u8, 6 i32,
+;; 7 f16 and 8 f64, which is never a legal operand.
+(struct World (l any) (st int) (mem int) (text int))
+
+;; Address of slot i's memory.
+(def- mem-of ((w World) (i i64)) -> int (+ (world-mem w) (fx* i (fx* 8 (numel)))))
+;; Address of a member of slot i.
+(def- slot-at ((w World) (i i64) (member str)) -> int
+  (let ((l (world-l w)))
+    (+ (world-st w) (+ (dw/offset-of l "RtState" "slots") (fx* i (dw/size-of l "RtSlot"))) (dw/offset-of l "RtSlot" member))))
+
+;; Forgets the last job. Later jobs end with status.
+(def- expect-status! ((w World) (status i64)) -> i64 !ffi
+  (hook-reset (dw/size-of (world-l w) "RtVulkanJob") status (world-text w)))
+
+;; Clears the memory and sets up every slot, with or without a Vulkan backend.
+(def- reset! ((w World) (vulkan bool)) -> bool !ffi
+  (k/fill-byte! (world-mem w) 0 (mem-size))
+  (expect-status! w 0)
+  (ffi-write-ptr (world-st w) (dw/offset-of (world-l w) "RtState" "vulkan") (if vulkan (world-mem w) 0))
+  (k/times (i 1 9)
+    (let ((dt (nth i '(0 0 0 0 0 9 2 7 1))))
+      (k/fill-byte! (slot-at w i "in_use") 0 (dw/size-of (world-l w) "RtSlot"))
+      (ffi-write-u8 (slot-at w i "in_use") 0 1)
+      (ffi-write-u64 (slot-at w i "gen") 0 1)
+      (ffi-write-i32 (slot-at w i "dtype") 0 dt)
+      (ffi-write-i64 (slot-at w i "numel") 0 (numel))
+      (ffi-write-u64 (slot-at w i "nbytes") 0 (fx* (numel) (nth dt '(4 8 4 4 8 8 1 2 2 1))))
+      (ffi-write-ptr (slot-at w i "host_ptr") 0 (mem-of w i)))))
+
+;; Result of a wire line: whether it ran, the handle that it returned, the error code and the message.
+(struct Reply (ok bool) (out int) (code str) (msg str))
+
+;; Stores C strings for the words ws at args. A word @n becomes the handle of slot n, or of slot 8 for operand number swap.
+(def- put-words! ((args int) (ws (list str)) (operand i64) (swap i64)) -> bool !ffi
+  (if (null ws) t
+    (let* ((w (car ws)) (h (fx= (byte w 0) 64)))
+      (ffi-write-ptr args 0 (k/cstr (if h (str (slot-handle (if (fx= operand swap) 8 (fx- (byte w 1) 48)) 1)) w)))
+      (put-words! (+ args 8) (cdr ws) (if h (fx+ operand 1) operand) swap))))
+
+;; Words of line, which single spaces separate.
+(def- split ((line str)) -> (list str)
+  (let ((i (string-find line " " 0))) (if (fx< i 0) (list line) (cons (sub line 0 i) (split (sub line (fx+ i 1) (len line)))))))
+
+;; Runs a wire line. swap is the operand to replace with the f64 slot, or -1.
+(def- run! ((w World) (line str) (swap i64)) -> Reply !ffi
+  (k/scope
+    (let* ((ws (split line)) (args (k/buf (fx* 8 (len ws)))) (out (k/zbuf 8)) (code (k/zbuf 32)) (msg (k/zbuf 256))
+           (l (world-l w))
+           (err (k/buf (dw/size-of l "RtMtlErr"))))
+      (put-words! args ws 0 swap)
+      (ffi-write-ptr err (dw/offset-of l "RtMtlErr" "code") code)
+      (ffi-write-ptr err (dw/offset-of l "RtMtlErr" "buf") msg)
+      (ffi-write-u64 err (dw/offset-of l "RtMtlErr" "sz") 256)
+      (let ((ok (exec-verb (world-st w) (ffi-read-ptr args 0) (+ args 8) (fx- (len ws) 1) out err)))
+        (make-reply ok (ffi-read-u64 out 0) (k/cstr-at code 32) (k/cstr-at msg 256))))))
+
+;; Runs a line that must fail with ERR_INVALID_ARG and a message that contains why, and must change nothing.
+(def- reject! ((w World) (line str) (why str)) -> bool !ffi
+  (k/scope
+    (let ((before (k/copy! (k/buf (mem-size)) (world-mem w) (mem-size))))
+      (expect-status! w 0)
+      (let ((r (run! w line -1)))
+        (k/chk! (cat line ": want '" why "', got " (reply-code r) " '" (reply-msg r) "'")
+          (and (not (reply-ok r)) (equal (reply-code r) "ERR_INVALID_ARG") (fx>= (string-find (reply-msg r) why 0) 0)))
+        (k/chk! (cat line ": rejected verb had effects") (and (= (hook-jobs) 0)
+                                                           (k/same-bytes? before (world-mem w) (mem-size))))))))
+
+;; ---- Vulkan jobs ----
+
+;; The job of a wire line: Vulkan op, up to 3 inputs as slot, byte offset and bytes, output slot and bytes, the dimensions
+;; m n k g b h h_kv kv_cap, whether A and B are transposed, and the scale or epsilon.
+(struct Row (line str) (op i64) (ins (list (list i64))) (out i64) (out-bytes i64) (dims (list i64)) (ta bool) (tb bool)
+  (scalar f64))
+
+;; One row per verb and flag. COPY comes last.
+(def- rows () -> (list Row)
+  (list
+    (make-row "GEMM f32 @1 @2 @3 3 5 7 1 0" 5 '((1 0 84) (2 0 140)) 3 60 '(3 5 7) t nil 0.0)
+    (make-row "GEMM f32 @1 @2 @3 3 5 7 0 1" 5 '((1 0 84) (2 0 140)) 3 60 '(3 5 7) nil t 0.0)
+    (make-row "GEMV f32 @1 @2 @3 5 7 1" 6 '((1 0 28) (2 0 140)) 3 20 '(0 5 7) nil t 0.0)
+    (make-row "GEMV f32 @1 @2 @3 5 7 0" 6 '((1 0 28) (2 0 140)) 3 20 '(0 5 7) nil nil 0.0)
+    (make-row "Q8_0_GEMV @1 @5 @2 @3 5 7" 7 '((1 0 28) (5 0 35) (2 0 20)) 3 20 '(0 5 7) nil nil 0.0)
+    (make-row "Q4_G32_GEMV @1 @5 @2 @3 5 8 4" 9 '((1 0 32) (5 0 20) (2 0 40)) 3 20 '(0 5 8 4) nil nil 0.0)
+    (make-row "RMSNORM @1 @2 @3 3 5 0.5" 2 '((1 0 60) (2 0 20)) 3 60 '(3 5) nil nil 0.5)
+    (make-row "RMSNORM @1 0 @3 3 5 0.5" 2 '((1 0 60)) 3 60 '(3 5) nil nil 0.5)
+    (make-row "ROPE @1 @2 @3 @4 6 3 4 2 1" 4 '((1 0 96) (2 16 24) (3 16 24)) 4 96 '(6 4 3) nil t 0.0)
+    (make-row "SOFTMAX @1 @2 3 5" 3 '((1 0 60)) 2 60 '(3 5) nil nil 0.0)
+    (make-row "SWIGLU @1 @2 @3 9" 1 '((1 0 36) (2 0 36)) 3 36 '(0 9) nil nil 0.0)
+    (make-row "SDPA @1 @2 @3 @4 2 4 2 3 5 7 6 0.25 1" 10 '((1 0 576) (2 0 672) (3 0 672)) 4 576 '(3 5 6 0 2 4 2 7) nil t 0.25)
+    (make-row "ADD @1 @2 @3 9" 0 '((1 0 36) (2 0 36)) 3 36 '(0 9) nil nil 0.0)
+    (make-row "EMBED @1 @6 @2 3 5 7" 8 '((1 0 140) (6 0 12)) 2 60 '(3 5 7 1) nil nil 0.0)
+    (make-row "CAST @1 @7 9" 11 '((1 0 36)) 7 18 '(0 9) nil nil 0.0)
+    (make-row "CAST @7 @1 9" 12 '((7 0 18)) 1 36 '(0 9) nil nil 0.0)
+    (make-row "COPY @1 @2 2 3 4 1 20 5 2 25 6" 13 '((1 0 140)) 2 172 nil nil nil 0.0)))
+
+;; The unsigned n-byte number at offset i of the last job.
+(def- job-num ((i i64) (n i64)) -> int !ffi (if (fx= n 0) 0 (+ (hook-job-byte i) (* 256 (job-num (fx+ i 1) (fx- n 1))))))
+;; A member of the last job, or of the struct type at offset base in it.
+(def- job-at ((w World) (base i64) (type str) (member str) (n i64)) -> int !ffi
+  (job-num (fx+ base (dw/offset-of (world-l w) type member)) n))
+(def- job ((w World) (member str) (n i64)) -> int !ffi (job-at w 0 "RtVulkanJob" member n))
+
+;; Element i of xs, or 0 past the end.
+(def- nth0 ((i i64) (xs (list i64))) -> i64 (if (fx< i (len xs)) (nth i xs) 0))
+;; How many operands a wire line has.
+(def- operands ((ws (list str))) -> i64 (if (null ws) 0 (fx+ (if (fx= (byte (car ws) 0) 64) 1 0) (operands (cdr ws)))))
+
+;; The line of r builds exactly the job of r, and fails when any of its operands is the f64 slot.
+(def- check-row! ((w World) (r Row)) -> bool !ffi
+  (reset! w t)
+  (let* ((line (row-line r)) (got (run! w line -1)) (in-size (dw/size-of (world-l w) "RtVulkanInput")) (ins (row-ins r))
+         (first (dw/offset-of (world-l w) "RtVulkanJob" "in")))
+    (k/chk! (cat line ": " (reply-code got) " " (reply-msg got)) (and (reply-ok got) (= (hook-jobs) 1)))
+    (k/chk! (cat line ": op") (= (job w "op" 4) (row-op r)))
+    (k/times (i 0 3)
+      (let* ((want (if (fx< i (len ins)) (nth i ins) nil)) (base (fx+ first (fx* i in-size))) (on (not (null want))))
+        (k/chk! (cat line ": input " (str i))
+          (and (= (job-at w base "RtVulkanInput" "present" 1) (if on 1 0))
+               (= (job-at w base "RtVulkanInput" "bytes" 8) (if on (nth 2 want) 0))
+               (= (job-at w base "RtVulkanInput" "data" 8) (if on (+ (mem-of w (car want)) (nth 1 want)) 0))))))
+    (k/chk! (cat line ": output")
+      (and (= (reply-out got) (slot-handle (row-out r) 1)) (= (job w "out" 8) (mem-of w (row-out r)))
+        (= (job w "out_bytes" 8) (row-out-bytes r))))
+    (let ((names '("m" "n" "k" "g" "b" "h" "h_kv" "kv_cap")))
+      (k/times (i 0 8) (k/chk! (cat line ": " (nth i names)) (= (job w (nth i names) 4) (nth0 i (row-dims r))))))
+    (k/chk! (cat line ": flags") (and (= (job w "ta" 1) (if (row-ta r) 1 0)) (= (job w "tb" 1) (if (row-tb r) 1 0))))
+    (k/chk! (cat line ": scalar") (= (job w (if (fx= (row-op r) 10) "scale" "eps") 4) (f64->f32-bits (row-scalar r))))
+    (if (fx= (row-op r) 13)
+      (let ((c (dw/offset-of (world-l w) "RtVulkanJob" "copy")))
+        (k/each (m '(("n0" 4 2) ("n1" 4 3) ("n2" 4 4) ("src_off" 8 1) ("src_s0" 8 20) ("src_s1" 8 5) ("dst_off" 8 2)
+                     ("dst_s0" 8 25) ("dst_s1" 8 6)))
+          (k/chk! (cat "COPY descriptor " (car m)) (= (job-at w c "RtVulkanCopy3D" (car m) (nth 1 m)) (nth 2 m)))))
+      nil)
+    (k/times (i 0 (operands (split line)))
+      (expect-status! w 0)
+      (let ((bad (run! w line i)))
+        (k/chk! (cat line ": accepted f64 operand " (str i))
+          (and (not (reply-ok bad)) (equal (reply-code bad) "ERR_INVALID_ARG") (= (hook-jobs) 0)))))))
+
+;; The error code for each status of the backend, whose message is in the reply.
+(def- check-statuses! ((w World)) -> bool !ffi
+  (k/each (r '((-2 "ERR_INVALID_ARG") (-7 "ERR_INVALID_ARG") (-3 "ERR_OOM") (-6 "ERR_VULKAN") (-5 "ERR_VULKAN")))
+    (expect-status! w (car r))
+    (let ((got (run! w "ADD @1 @2 @3 9" -1)))
+      (k/chk! (cat "status " (str (car r)) " -> " (reply-code got) " " (reply-msg got))
+        (and (not (reply-ok got)) (equal (reply-code got) (nth 1 r))
+          (fx>= (string-find (reply-msg got) "backend text" 0) 0))))))
+
+;; ---- Rejections and CPU verbs ----
+
+;; Lines that must fail: weights must be u8 even in a large slot, and copies must stay apart and in bounds.
+(def- check-rejections! ((w World) (vulkan bool)) -> bool !ffi
+  (reset! w vulkan)
+  (k/each (r '(("Q8_0_GEMV @1 @2 @3 @4 5 7" "wrong dtype") ("Q8_0_GEMV @1 @6 @3 @4 5 7" "wrong dtype")
+               ("Q8_0_GEMV @1 @7 @3 @4 5 7" "wrong dtype")
+               ("Q4_G32_GEMV @1 @2 @3 @4 5 8 4" "wrong dtype") ("GEMM f32 @7 @2 @3 2 2 2 0 0" "wrong dtype")
+               ("COPY @1 @1 1 1 4 0 0 0 8 0 0" "must not alias") ("COPY @1 @2 1 1 513 0 0 0 0 0 0" "out of bounds")
+               ("COPY @1 @2 1 2 4 0 0 4 0 0 3" "overlapping (-2)")))
+    (reject! w (car r) (nth 1 r)))
+  (ffi-write-i64 (slot-at w 1 "numel") 0 -1)
+  (reject! w "COPY @1 @2 1 1 4 0 0 0 0 0 0" "out of bounds or overlapping (-2)")
+  (ffi-write-i64 (slot-at w 1 "numel") 0 (numel))
+  (ffi-write-i64 (slot-at w 2 "numel") 0 -1)
+  (reject! w "COPY @1 @2 1 1 4 0 0 0 0 0 0" "out of bounds or overlapping (-2)")
+  (reject! w "COPY @1 @2 0 1 4 0 0 0 0 0 0" "out of bounds or overlapping (-2)"))
+
+;; A line that must run on the CPU and return slot out.
+(def- run-cpu! ((w World) (line str) (out i64)) -> bool !ffi
+  (let ((r (run! w line -1))) (k/chk! (cat line ": " (reply-msg r)) (and (reply-ok r) (= (reply-out r) (slot-handle out 1))))))
+
+;; Copies keep NaN payloads and the bytes between destination rows. y = a B and y = a B^T differ for a B that is not symmetric.
+(def- check-cpu-verbs! ((w World)) -> bool !ffi
+  (reset! w nil)
+  (let ((src (mem-of w 1)) (dst (mem-of w 2)) (want (k/buf 4096)))
+    (k/times (i 0 1024) (k/w32! src i (fx+ 2141192192 i)) (k/w32! dst i (fx+ 3735879680 i)) (k/w32! want i (fx+ 3735879680 i)))
+    (k/times (i 0 2) (k/times (j 0 3) (k/times (c 0 4)
+      (k/w32! want (+ 2 (fx* i 25) (fx* j 6) c) (k/w32 src (+ 1 (fx* i 20) (fx* j 5) c))))))
+    (run-cpu! w "COPY @1 @2 2 3 4 1 20 5 2 25 6" 2)
+    (k/chk! "CPU COPY" (k/same-bytes? dst want 4096))
+    (run-cpu! w "COPY @1 @2 2 0 4 1 20 5 2 25 6" 2)
+    (k/chk! "CPU empty COPY" (k/same-bytes? dst want 4096))
+    (k/copy! (+ want 400) src 1024)
+    (run-cpu! w "COPY @1 @2 1 1 256 0 0 0 100 0 0" 2)
+    (k/chk! "CPU single-row COPY" (k/same-bytes? dst want 4096)))
+  (k/copy! (mem-of w 1) (k/f32s (list 1.0 2.0)) 8)
+  (k/copy! (mem-of w 2) (k/f32s (list 1.0 2.0 3.0 4.0)) 16)
+  (run-cpu! w "GEMV f32 @1 @2 @3 2 2 0" 3)
+  (k/chk! "CPU GEMV" (k/same-bytes? (mem-of w 3) (k/f32s (list 7.0 10.0)) 8))
+  (run-cpu! w "GEMV f32 @1 @2 @3 2 2 1" 3)
+  (k/chk! "CPU GEMV transposed" (k/same-bytes? (mem-of w 3) (k/f32s (list 5.0 11.0)) 8))
+  (k/chk! "CPU session reached Vulkan" (= (hook-jobs) 0)))
+
+;; Runs every group. The last line is the marker that the suite looks for.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let ((l (dw/read-layout (read-file (nth 1 (sys-argv))))))
+    (k/scope
+      (let ((w (make-world l (k/zbuf (dw/size-of l "RtState")) (k/zbuf (mem-size)) (k/cstr "backend text"))))
+        (k/each (r (rows)) (check-row! w r))
+        (check-statuses! w)
+        (check-rejections! w t)
+        (check-rejections! w nil)
+        (check-cpu-verbs! w)
+        (k/chk! "a verb called the daemon" (= (hook-stray) 0))
+        nil))
+    (print "W4E_DISPATCH_OK")
+    0))

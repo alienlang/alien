@@ -1,0 +1,117 @@
+;;; Launches one Gate+Up MoE kernel on buffers that start off their natural vector alignment.
+;;;
+;;;   align_probe unalign <ptx> <entry> <kind> <element bytes>: a shift by one element must not change the output.
+;;;   align_probe trap    <ptx> <entry> <kind> <element bytes>: a shift by one byte must trap with status 719.
+;;;
+;;; Kinds: 0 split, 1 split backward, 2 permute and scatter, 3 unpermute, 4 slot scan. When libcuda is the stand-in
+;;; mock_cuda.als, the last line of output is the number of words in its call trace and their hash.
+
+(import multi_task.w55_pure_drivers.cuda_api :as cu)
+
+;; A buffer of n elements in bytes allocated bytes. Roles: 'in and 'out hold the kernel's elements and are shifted, 'i32
+;; and 'f32 hold vals, and 'zero only zeros.
+(struct Buf (role sym) (n i64) (bytes i64) (vals (list any)))
+
+;; A launch: blocks, threads per block, buffers and scalars.
+(struct Launch (grid i64) (block i64) (bufs (list Buf)) (scalars (list int)))
+
+;; The launch of kernel kind with elements of esz bytes.
+(def- launch-of ((kind i64) (esz i64)) -> Launch
+  (let ((elts (lambda ((role sym) (n i64)) -> Buf (make-buf role n (fx+ (fx* n esz) 32) nil)))
+        (words (lambda ((role sym) (vals (list any))) -> Buf (make-buf role (len vals) 64 vals)))
+        (zeros (lambda ((n i64) (bytes i64)) -> Buf (make-buf 'zero n bytes nil))))
+    (cond
+      ((fx= kind 0) (make-launch 1 128 (list (elts 'in 256) (elts 'out 128)) (list 8 16)))
+      ((fx= kind 1) (make-launch 1 128 (list (elts 'in 256) (elts 'in 128) (elts 'out 256)) (list 8 16)))
+      ((fx= kind 2)
+       (make-launch 24 128 (list (elts 'in 64) (words 'i32 (list 0 1 2 4 5 12 13 14)) (words 'i32 (list 3 2 0 3))
+                             (elts 'out 256))
+                    (list 4 16 2 4 4)))
+      ((fx= kind 3)
+       (make-launch 1 128 (list (elts 'in 256) (words 'i32 (list 0 1 2 -1 5 12 -1 14))
+                                (words 'f32 (list 0.6 0.4 0.7 0.3 0.5 0.5 0.8 0.2)) (elts 'out 64))
+                    (list 4 16 2 16)))
+      ((fx= kind 4) (make-launch 1 256 (list (zeros 4 64) (zeros 16 128) (zeros 5 64) (zeros 16 128)) (list 16 4 8)))
+      (t (error (cat "unknown kind " (str kind)))))))
+
+;; Stores element i to n - 1 of b in host memory at p: small multiples of 1/4 for floats, halves from 0x3c00 on.
+(def- fill-host! ((p int) (b Buf) (esz i64) (i i64)) -> bool !ffi
+  (if (fx>= i (buf-n b)) t
+    (progn
+      (cond
+        ((eq (buf-role b) 'i32) (ffi-write-i32 p (fx* 4 i) (nth i (buf-vals b))))
+        ((eq (buf-role b) 'f32) (ffi-write-f32 p (fx* 4 i) (nth i (buf-vals b))))
+        ((fx= esz 4) (ffi-write-f32 p (fx* 4 i) (f64* 0.25 (f64 (fx- (fxmod i 7) 3)))))
+        (t (ffi-write-u16 p (fx* 2 i) (fx+ 15360 (fxmod i 16)))))
+      (fill-host! p b esz (fx+ i 1)))))
+
+;; Allocates every buffer.
+(def- alloc-all! ((c cu/Cuda) (bufs (list Buf))) -> (list int) !ffi
+  (if (null bufs) nil (let ((d (cu/alloc! c (buf-bytes (car bufs))))) (cons d (alloc-all! c (cdr bufs))))))
+
+;; The address that the kernel gets for each buffer. In the slot scan only the first one is shifted.
+(def- shifted ((bufs (list Buf)) (ds (list int)) (off i64) (first bool)) -> (list int)
+  (if (null bufs) nil
+    (let ((role (buf-role (car bufs))))
+      (cons (if (or (eq role 'in) (eq role 'out) (and first (eq role 'zero))) (+ (car ds) off) (car ds))
+            (shifted (cdr bufs) (cdr ds) off nil)))))
+
+;; Uploads the inputs and sets every byte of the outputs to 0xab.
+(def- init-all! ((c cu/Cuda) (bufs (list Buf)) (ds (list int)) (ps (list int)) (esz i64)) -> bool !ffi
+  (if (null bufs) t
+    (let* ((b (car bufs)) (role (buf-role b)) (n (fx* (buf-n b) (if (eq role 'in) esz 4))))
+      (cond
+        ((eq role 'out) (cu/fill! c (car ds) 171 (buf-bytes b)))
+        ((eq role 'zero) (cu/fill! c (car ds) 0 (buf-bytes b)))
+        (t (cu/bytes! n (lambda ((p int)) -> bool (progn (fill-host! p b esz 0) (cu/upload! c (car ps) p n))))))
+      (init-all! c (cdr bufs) (cdr ds) (cdr ps) esz))))
+
+;; Address and element count of every buffer, then the scalars.
+(def- launch-args ((bufs (list Buf)) (ps (list int)) (scalars (list int))) -> (list int)
+  (if (null bufs) scalars (cons (car ps) (cons (buf-n (car bufs)) (launch-args (cdr bufs) (cdr ps) scalars)))))
+
+;; Frees device memory.
+(def- free-all! ((c cu/Cuda) (ds (list int))) -> bool !ffi
+  (if (null ds) t (progn (cu/free! c (car ds)) (free-all! c (cdr ds)))))
+
+;; Runs kernel fn with its buffers shifted by off bytes. Returns the status and, after a success, the bytes of the output. The
+;; host buffer holds the byte pre before the download, so a byte that the download leaves alone keeps it.
+(def- run-once! ((c cu/Cuda) (fn int) (l Launch) (esz i64) (off i64) (pre i64)) -> (pair i64 u8-vec) !ffi
+  (let* ((bufs (launch-bufs l)) (ds (alloc-all! c bufs)) (ps (shifted bufs ds off t)))
+    (init-all! c bufs ds ps esz)
+    (let* ((rl (cu/launch! c fn (launch-grid l) (launch-block l) (launch-args bufs ps (launch-scalars l))))
+           (rc (if (fx= rl 0) (cu/sync! c) rl))
+           (last (car (reverse bufs)))
+           (nb (if (and (fx= rc 0) (eq (buf-role last) 'out)) (fx* esz (buf-n last)) 0))
+           (out (cu/bytes! nb (lambda ((p int)) -> u8-vec
+                  (progn
+                    (ffi-memset p pre nb)
+                    (if (fx> nb 0) (cu/download! c p (car (reverse ps)) nb) nil)
+                    (ffi-read-bytes p nb))))))
+      (free-all! c ds)
+      (cons rc out))))
+
+;; Whether byte v occurs in xs from i on.
+(def- has-byte? ((xs u8-vec) (v i64) (i i64)) -> bool
+  (and (fx< i (len xs)) (or (fx= (at xs i) v) (has-byte? xs v (fx+ i 1)))))
+
+;; Runs the mode of the first argument.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (_n (cu/must "usage: align_probe unalign|trap <ptx> <entry> <kind> <element bytes>" (fx= (len av) 6)))
+         (esz (int (nth 5 av))) (l (launch-of (int (nth 4 av)) esz)) (ptx (read-file (nth 2 av)))
+         (c (cu/open-cuda! (list "cuInit" "cuDeviceGet" "cuCtxCreate_v2" "cuModuleLoadData" "cuModuleGetFunction"
+                                 "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuMemsetD8_v2"
+                                 "cuLaunchKernel" "cuCtxSynchronize"))))
+    (cu/init! c)
+    (cu/new-context! c)
+    (let ((fn (cu/load-kernel! c ptx (nth 3 av))))
+      (if (equal (nth 1 av) "trap")
+        (let ((rc (car (run-once! c fn l esz 1 0)))) (cu/must (cat "trap expected 719 got " (str rc)) (fx= rc 719)))
+        ;; The host buffers start as 0x5a and 0xa5 bytes, so the outputs differ where a download leaves a byte alone.
+        (let* ((plain (run-once! c fn l esz 0 90)) (moved (run-once! c fn l esz esz 165)))
+          (cu/must (cat "aligned run failed: " (str (car plain))) (fx= (car plain) 0))
+          (cu/must (cat "unaligned run failed: " (str (car moved))) (fx= (car moved) 0))
+          (cu/must "unaligned mismatch" (equal (cdr plain) (cdr moved)))
+          (cu/must "sentinel left" (not (and (equal (nth 4 av) "2") (has-byte? (cdr moved) 171 0)))))))
+    (print (cu/close! c))
+    0))

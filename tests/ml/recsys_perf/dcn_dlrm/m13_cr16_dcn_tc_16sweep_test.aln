@@ -1,6 +1,9 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf
 ;;; M13 CR16-W1: 1-Pass 64 KiB Epilogue + 8-Warp SMEM-Reduced bwd-prep + LT_GEMM_ACC Backward
 ;;; Verification Suite (lib/ml/cuda_rank_mods/cuda_dcn_tc_dyn.aln & lib/ml/cuda_rank_mods/cuda_dcn_tc_bwd.aln).
+;;; w28_pure_drivers/dcn_tc_driver.aln and w55_pure_drivers/dcn_driver.aln run the kernels and plans on a GPU. On every Linux
+;;; host the second one also runs on stand-ins for libalien_ml_rt and libcuda, which compute the plans on the CPU and record
+;;; every call.
 ;;;
 ;;; Run from the repo root:
 ;;;   ./build/alien-run --lib-dir lib --lib-dir tests/ml/recsys_perf tests/ml/recsys_perf/dcn_dlrm/m13_cr16_dcn_tc_16sweep_test.aln
@@ -11,6 +14,7 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml_common_helpers :only (find-cc))
+(import multi_task.w55_pure_drivers.native_build :as nb)
 (import ml_recsys_perf_cuda_dcn_tc_dyn_pure_helpers :only (dummy-kids format-kmap))
 (import ml_recsys_perf_effect_helpers :only (cuda-env-enabled-p cuda-required-p find-compute-sanitizer relay-lines))
 (import ml_recsys_perf_pure_helpers :only (idx-or-end ints-to-strs p-refs))
@@ -221,6 +225,48 @@
     (check (cat flag " exit 0: " (at tr 2)) (fx= (at tr 0) 0))
     t))
 
+;; Modes of dcn_driver.aln, each with its calls to the stand-in libraries: the number of words in their trace and its hash.
+;; The unmodified C program that the driver replaced made exactly these calls, except for --small, which it did not have.
+(def- driver-modes () -> (list (list str))
+  (list
+    (list "--small" "calls 924 17556340585181829388")
+    (list "--sanitize" "calls 1152 3183249940134825233")
+    (list "--trap-prep8w-len" "calls 52 17631628696851371583")
+    (list "--trap-prep8w-grid" "calls 52 4875777522334071462")
+    (list "--trap-prep8w-align" "calls 104 10525250745645295738")
+    (list "--trap-prep8w-align-db" "calls 104 7350426248277256561")
+    (list "--trap-nodx0-len" "calls 88 10641173356820900900")
+    (list "--trap-nodx0-db" "calls 88 11873580125097550364")
+    (list "--trap-nodx0-align" "calls 88 5720109086406856436")
+    (list "--trap-nodx0-align-db" "calls 88 16473086831865303103")
+    (list "--trap-nodx0-grid" "calls 88 14418467712275661818")
+    (list "--trap-nodx0-ntid" "calls 88 5146999725412686557")
+    (list "--trap-nodx0-m0" "calls 88 15434087719645858157")
+    (list "--trap-nodx0-f16-len" "calls 88 10560200732189213798")
+    (list "--trap-nodx0-f16-db" "calls 88 5373389671589454558")
+    (list "--trap-nodx0-f16-align" "calls 88 14087877609680602738")
+    (list "--trap-nodx0-f16-align-db" "calls 88 9264211452947902457")
+    (list "--trap-nodx0-f16-grid" "calls 88 1709663512310666540")
+    (list "--trap-nodx0-f16-ntid" "calls 88 3937593484655809435")
+    (list "--trap-nodx0-f16-m0" "calls 88 5679185166291062539")))
+
+;; Runs one mode of the driver bin and checks its exit code 0 and, with the stand-in in dir, its calls.
+(def- run-driver-mode ((bin str) (dir str) (row (list str))) -> bool (!fs-ro !exec !io !try)
+  (let* ((flag (nth 0 row)) (fake (not (equal dir "")))
+         (tr (nb/run-checked! (if fake (nb/library-env dir) nil) (if (equal flag "--sanitize") "" dir) (list bin flag)))
+         (lines (s/split-lines (s/trim (at tr 1)))))
+    (relay-lines "  " lines)
+    (check (cat flag " exit 0: " (at tr 2)) (fx= (at tr 0) 0))
+    (check (cat flag ": calls changed, want " (nth 1 row)) (or (not fake) (equal (car (reverse lines)) (nth 1 row))))
+    (check (cat flag ": a stand-in run claims a GPU") (not (and fake (s/contains (at tr 1) "GPU_CR16_DCN_OK"))))
+    (check (cat flag ": no stand-in marker")
+           (or (not fake) (s/starts-with flag "--trap") (equal (cadr (reverse lines)) "STANDIN_CR16_DCN_OK")))
+    t))
+
+;; Runs the modes in rows.
+(def- run-driver-modes ((bin str) (dir str) (rows (list (list str)))) -> bool (!fs-ro !exec !io !try)
+  (if (null rows) t (progn (run-driver-mode bin dir (car rows)) (run-driver-modes bin dir (cdr rows)))))
+
 ;; Runs optional compute-sanitizer memcheck + racecheck + initcheck when ALIEN_CR16_SANITIZE=1.
 (def- run-sanitizer-cr16 ((bin str) (pdir str) (mdir str)) -> bool (!fs-ro !exec !io !try)
   (cond
@@ -243,8 +289,49 @@
            (print "[OK] cr16_compute_sanitizer (memcheck 0 errors, racecheck 0 hazards, initcheck 0 errors)")
            t))))))
 
+;; Compiles the driver and its data generator for target and returns their objects.
+(def- driver-objects! ((target str) (tmp str)) -> (list str) (!fs-ro !exec !try)
+  (let ((src "tests/ml/recsys_perf/dcn_dlrm/w55_pure_drivers/"))
+    (list (nb/compile! target (cat src "dcn_driver.aln") (cat tmp "/dcn_driver.o")
+            (list "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys_perf"))
+          (nb/compile! target (cat src "random_halves.als") (cat tmp "/random_halves.o")
+            (list "-O2" "--allow-static-mut" "--allow-fp-simd" "--verify-ir")))))
+
+;; objcopy arguments that give each stand-in entry point its public name, which Typed Alien-S reserves.
+(def- public-names ((names (list str))) -> (list str)
+  (if (null names) nil (cons "--redefine-sym" (cons (cat "mock_" (car names) "=alien_ml_" (car names)) (public-names (cdr names))))))
+
+;; Runs the driver against mock_cuda.als and mock_runtime.als, joined into one library with both names. The runtime does the
+;; arithmetic of the plans, so the FP64 parity checks are real here too. It is built with -O1: at -O2 the compiler's own audit
+;; refuses the overflow checks that it adds to the loops of `gather`.
+(def- run-stand-in-cr16 ((cc str) (target str) (objs (list str)) (tmp str)) -> bool (!fs !fs-ro !exec !io !try)
+  (if (null (sh/which "objcopy")) (progn (print "[SKIP] standin_cr16_dcn: objcopy not found") t)
+    (let* ((dir (cat tmp "/standin")) (joined (cat tmp "/standin.als")) (lib (cat dir "/libalien_ml_rt.so")) (obj (cat tmp "/standin.o")))
+      (sh/mkdir-p dir)
+      (write-file joined (cat (read-file "tests/ml/recsys_perf/multi_task/w55_pure_drivers/mock_cuda.als")
+                              (read-file "tests/ml/recsys_perf/dcn_dlrm/w55_pure_drivers/mock_runtime.als")))
+      (nb/compile! target joined obj (list "-O1" "--allow-static-mut" "--allow-extern-c" "--allow-fp-simd"))
+      (check "objcopy" (fx= 0 (at (sh/exec-cmd (append (cons "objcopy" (public-names
+        (list "ffi_last_error" "ffi_create" "ffi_destroy" "ffi_upload" "ffi_download" "ffi_free" "ffi_exec_cmd" "ffi_plan_run_handles"
+              "dlpack_load_ptx"))) (list obj)) "") 0)))
+      (nb/link! cc (list "-shared" obj) lib)
+      (check "library link" (fx= 0 (at (sh/exec-cmd (list "ln" "-s" "libalien_ml_rt.so" (cat dir "/libcuda.so.1")) "") 0)))
+      (run-driver-modes (nb/link! cc (append objs (list (cat "-L" dir) "-lalien_ml_rt")) (cat tmp "/standin_driver")) dir (driver-modes))
+      (if (null (sh/which "valgrind")) (print "[SKIP] standin_cr16_dcn Valgrind Memcheck: valgrind not found") nil)
+      (print "[OK] standin_cr16_dcn (FP64 parity, 18 traps and every library call as recorded)")
+      t)))
+
+;; Runs dcn_driver.aln on the GPU, linked with the runtime library in so-dir: parity of every configuration, then the traps.
+(def- run-dcn-driver-gpu ((cc str) (objs (list str)) (so-dir str) (tmp str)) -> bool (!fs-ro !exec !io !try)
+  (let* ((bin (nb/link! cc (append objs (list (cat "-L" so-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," so-dir))) (cat tmp "/gpu_driver")))
+         (run (sh/exec-cmd (list bin) "")))
+    (relay-lines "  " (s/split-lines (at run 1)))
+    (check (cat "dcn_driver exit 0: " (at run 2)) (fx= (at run 0) 0))
+    (check "dcn_driver marker" (and (s/contains (at run 1) "GPU_CR16_DCN_OK") (not (s/contains (at run 1) "STANDIN_CR16_DCN_OK"))))
+    (run-driver-modes bin "" (cddr (driver-modes)))))
+
 ;; Runs live GPU K-sweep parity, wide D>=512 A/B/A parity, trap guards, and optional compute-sanitizer.
-(def- run-gpu-cr16 ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
+(def- run-gpu-cr16 ((objs (list str)) (tmp str)) -> bool (!fs !fs-ro !exec !io !try)
   (cond
     ((not (cuda-env-enabled-p))
      (if (cuda-required-p) (error "m13_cr16_dcn_tc_16sweep_test: ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES empty")
@@ -315,8 +402,17 @@
                   (run-one-trap bin pdir mdir "--trap-nodx0-f16-grid")
                   (run-one-trap bin pdir mdir "--trap-nodx0-f16-ntid")
                   (run-one-trap bin pdir mdir "--trap-nodx0-f16-m0")
+                  (run-dcn-driver-gpu cc objs abs-so tmp)
                   (run-sanitizer-cr16 bin pdir mdir)
                   t))))))))))
+
+;; Builds dcn_driver.aln and runs it on the stand-in, or says why it can't, then runs both drivers on the GPU.
+(def- run-drivers-cr16 ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
+  (let* ((cc (find-cc)) (target (nb/cuda-target))
+         (objs (if (or (equal cc "") (null target)) nil (driver-objects! (str target) tmp))))
+    (if (null objs) (print "[SKIP] standin_cr16_dcn: no C compiler, or CUDA has no driver for this host")
+      (run-stand-in-cr16 cc (str target) objs tmp))
+    (run-gpu-cr16 objs tmp)))
 
 ;; Entrypoint: runs pure contracts, 6-arch ptxas check, and live GPU parity/trap/sanitizer checks.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
@@ -324,6 +420,6 @@
   (sh/with-temp-dir "cr16_dcn_tc_16sweep"
     (lambda ((tmp str))
       (test-ptxas-cr16 tmp)
-      (run-gpu-cr16 tmp)))
+      (run-drivers-cr16 tmp)))
   (print "M13_CR16_DCN_TC_16SWEEP_PASS")
   0)

@@ -1,0 +1,348 @@
+;;; Checks the DCN-V2 kernels and plans of lib/ml/cuda_rank_mods/cuda_dcn_tc_{dyn,bwd}.aln on a GPU.
+;;;
+;;;   dcn_driver                parity with the FP64 reference for every configuration, then the line GPU_CR16_DCN_OK
+;;;   dcn_driver --small        the configurations with D = 100, which the stand-in mock_runtime.als runs in seconds
+;;;   dcn_driver --sanitize     the launches that compute-sanitizer watches
+;;;   dcn_driver --trap-<name>  one valid launch, then one that a kernel guard must stop
+;;;
+;;; Without a GPU it prints a line that starts with [SKIP] gpu_cr16_dcn. When libcuda is the stand-in mock_cuda.als, the last
+;;; line is the number of words in the call trace and their hash, and STANDIN_CR16_DCN_OK takes the place of GPU_CR16_DCN_OK.
+
+(import ml.cuda_dcn_tc_dyn :as d)
+(import ml.cuda_dcn_tc_bwd :as b)
+(import str :as sx)
+(import multi_task.w55_pure_drivers.cuda_api :as cu)
+(import dcn_dlrm.w55_pure_drivers.session :as s)
+(import dcn_dlrm.w55_pure_drivers.reference :as r)
+
+;; A plan configuration: element types of the tensors and of the biases, whether W is stored transposed, sizes and layers.
+(struct Case (dt sym) (bias sym) (tb bool) (b i64) (d i64) (layers i64) (mode sym))
+
+;; The training configuration of c.
+(def- config ((c Case)) -> d/DcnTcDynCfg
+  (d/make-dcntcdyncfg (case-b c) (case-d c) (case-layers c) (case-dt c) t (case-tb c) (case-bias c)))
+
+;; A short name of c for messages.
+(def- label ((c Case)) -> str
+  (cat (str (case-dt c)) " tb=" (if (case-tb c) "1" "0") " bias=" (str (case-bias c)) " B=" (str (case-b c)) " D="
+    (str (case-d c))
+       " L=" (str (case-layers c)) (if (eq (case-mode c) 'det-dx) " det-dx" "")))
+
+;; 1 for t, 0 for nil.
+(def- bit ((x bool)) -> i64 (if x 1 0))
+
+;; Calls f on each case.
+(def- (each! !e) ((f (fn (Case) bool !e)) (cs (list Case))) -> bool !e
+  (if (null cs) t (progn (f (car cs)) (each! f (cdr cs)))))
+
+;; ---- Test data ----
+
+;; Tensors on the device in plan order, x0, g0, W0, b0, W1, ..., and their values.
+(struct Inputs (handles (list int)) (x0 f64-vec) (g0 f64-vec) (ws (list f64-vec)) (bs (list f64-vec)))
+
+;; Uploads W and b for n layers. Returns their handles, the weights and the biases.
+(def- weights! ((st int) (c Case) (n i64)) -> (vec any) !ffi
+  (if (fx= n 0) (vec nil nil nil)
+    (let* ((w (car (s/data! (case-dt c) (fx* (case-d c) (case-d c)) (s/weight-scale (case-d c)) 0.0)))
+           (v (car (s/data! (case-bias c) (case-d c) 0.05 0.0)))
+           (hw (s/put! st (case-dt c) w)) (hv (s/put! st (case-bias c) v)) (rest (weights! st c (fx- n 1))))
+      (vec (cons hw (cons hv (at rest 0))) (cons (s/widen w (case-dt c)) (at rest 1))
+        (cons (s/widen v (case-bias c)) (at rest 2))))))
+
+;; Random inputs of c for a seed.
+(def- inputs! ((st int) (c Case) (seed i64)) -> Inputs !ffi
+  (s/seed! seed)
+  (let* ((dt (case-dt c)) (xg (s/data! dt (fx* (case-b c) (case-d c)) 0.35 0.25))
+         (hx (s/put! st dt (car xg))) (hg (s/put! st dt (cdr xg))) (w (weights! st c (case-layers c))))
+    (make-inputs (cons hx (cons hg (at w 0))) (s/widen (car xg) dt) (s/widen (cdr xg) dt) (at w 1) (at w 2))))
+
+;; The reference for inputs i of c.
+(def- reference ((c Case) (i Inputs)) -> r/Grads
+  (r/cross (inputs-x0 i) (inputs-g0 i) (inputs-ws i) (inputs-bs i) (case-d c) (case-tb c)))
+
+;; Stops unless e is at most limit. A NaN is not.
+(def- within ((c Case) (what str) (e f64) (limit f64)) -> bool
+  (cu/must (cat (label c) ": " what " error " (str e) ", limit " (str limit)) (or (f64< e limit) (f64= e limit))))
+
+;; Spec of the kernel nm among ks.
+(def- spec-of ((ks (list d/DcnTcDynKSpec)) (nm str)) -> d/DcnTcDynKSpec
+  (cond ((null ks) (error (cat "no kernel " nm))) ((equal (d/dcntcdynkspec-name (car ks)) nm) (car ks))
+    (t (spec-of (cdr ks) nm))))
+
+;; ---- Forward kernel ----
+
+;; Loads the one-layer forward kernel for type dt.
+(def- forward-kernel! ((st int) (dt sym)) -> i64 !ffi
+  (s/kernel! st (spec-of (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 33 136 1 dt nil t 'f32)) (d/dcn-tc-dyn-fwd-name dt t 'f32))))
+
+;; One launch of forward kernel kid on M x N outputs with inner size K, which must match X0 * (A B^T + b) + R.
+(def- check-forward! ((st int) (kid i64) (dt sym) (m i64) (n i64) (k i64)) -> bool !ffi
+  (s/seed! (+ (fx* m 131) (fx* n 17) (fx* k 7) (fx* 3 (bit (eq dt 'f16))) 11))
+  (let* ((a (car (s/data! dt (fx* m k) 0.5 0.0))) (w (car (s/data! dt (fx* n k) (s/weight-scale k) 0.0)))
+         (xr (s/data! dt (fx* m n) 0.4 0.3)) (v (car (s/data! 'f32 n 0.1 0.0)))
+         (ha (s/put! st dt a)) (hw (s/put! st dt w)) (hv (s/put! st 'f32 v)) (hx (s/put! st dt (car xr)))
+         (hr (s/put! st dt (cdr xr)))
+         (ho (s/put! st dt (u8-vec-make (fx* 2 (fx* m n)) 0)))
+         (ref (lambda ((mode str) (type str) (h int)) -> str (cat " " mode ":" type ":" (str h)))) (ty (str dt)))
+    (s/exec! st (cat "KERNEL_LAUNCH " (str kid) " " (str (fx* (fx/ (fx+ m 127) 128) (fx/ (fx+ n 127) 128))) " 1 1 128 1 1 0 9"
+                     (ref "r" ty ha) (ref "r" ty hw) (ref "r" "f32" hv) (ref "r" ty hx) (ref "r" ty hr) (ref "w" ty ho)
+                     " s:u32:" (str m) " s:u32:" (str n) " s:u32:" (str k) " smem=65536"))
+    (let* ((got (s/widen (s/take! st ho dt (fx* m n)) dt))
+           (y (r/linear (s/widen a dt) (s/widen w dt) (s/widen v 'f32) k t))
+           (e (r/max-error got (r/mul-add (s/widen (car xr) dt) y (s/widen (cdr xr) dt)))))
+      (cu/must (cat "forward " ty " K=" (str k) ": error " (str e)) (f64< e (if (eq dt 'f16) 0.025 0.06)))
+      (s/drop-all! st (list ha hw hv hx hr ho)))))
+
+;; ---- Training plans ----
+
+;; One run of plan id of c on i: output, gradient for x0 and gradient for b of layer 0, as bytes.
+(def- run-once! ((st int) (id i64) (c Case) (i Inputs)) -> (list u8-vec) !ffi
+  (let* ((n (fx* (case-b c) (case-d c))) (no (fx+ 2 (fx* 2 (case-layers c)))) (hs (s/run-plan! st id (inputs-handles i) no no))
+         (out (s/take! st (nth 0 hs) (case-dt c) n)) (dx (s/take! st (nth 1 hs) (case-dt c) n))
+         (db (s/take! st (nth 3 hs) 'f32 (case-d c))))
+    (s/drop-all! st hs)
+    (list out dx db)))
+
+;; Runs the training plan of c on inputs A, B and A again. Both runs on A must match the reference and each other: the output
+;; exactly, dx exactly with a det-dx plan, and the rest within 0.001.
+(def- check-aba! ((st int) (c Case)) -> bool (!io !ffi)
+  (let* ((id (s/plan! st (config c) (case-mode c))) (dt (case-dt c)) (half (eq dt 'f16))
+         (seed (+ (fx* 31 (case-b c)) (fx* 13 (case-d c)) (fx* 7 (case-layers c)) (fx* 97 (bit half)) (fx* 19 (bit (case-tb c)))
+                  (fx* 53 (bit (not (eq (case-bias c) 'f32)))) 5))
+         (ia (inputs! st c seed)) (ib (inputs! st c (fx+ seed 1009)))
+         (a1 (run-once! st id c ia)) (_b (run-once! st id c ib)) (a2 (run-once! st id c ia))
+         (ref (reference c ia)) (tol (if half 0.08 0.25)) (btol (if half 0.25 1.0))
+         (error-of (lambda ((run (list u8-vec)) (k i64) (dt sym) (want f64-vec) (limit f64)) -> f64
+                     (let ((e (r/max-error (s/widen (nth k run) dt) want)))
+                       (cu/must (cat (label c) ": error " (str e) " in result " (str k)) (f64< e limit)) e)))
+         (db (car (r/grads-dbs ref))) (same-dx (equal (nth 1 a1) (nth 1 a2)))
+         (errs (list (error-of a1 0 dt (r/grads-out ref) tol) (error-of a2 0 dt (r/grads-out ref) tol)
+                     (error-of a1 1 dt (r/grads-dx ref) tol) (error-of a2 1 dt (r/grads-dx ref) tol)
+                     (error-of a1 2 'f32 db btol) (error-of a2 2 'f32 db btol))))
+    (cu/must (cat (label c) ": replayed output differs") (equal (nth 0 a1) (nth 0 a2)))
+    (if (eq (case-mode c) 'det-dx) (cu/must (cat (label c) ": replayed dx differs") same-dx)
+      (within c "dx replay" (r/max-error (s/widen (nth 1 a2) dt) (s/widen (nth 1 a1) dt)) 0.001))
+    (within c "db replay" (r/max-error (s/widen (nth 2 a2) 'f32) (s/widen (nth 2 a1) 'f32)) 0.001)
+    (print (cat "[OK] cr16_aba (" (label c) "): out, dx and db errors " (str errs) (if same-dx ", dx bit-exact" "")))
+    (s/free-plan! st id)
+    (s/drop-all! st (inputs-handles ia))
+    (s/drop-all! st (inputs-handles ib))))
+
+;; Gradients of n layers from the outputs hs of the params-only plan and those of the full plan: per layer dW and db of the first,
+;; then of the second.
+(def- take-grads! ((st int) (c Case) (po (list int)) (full (list int))) -> (list (list u8-vec)) !ffi
+  (if (null po) nil
+    (let* ((nw (fx* (case-d c) (case-d c))) (dt (case-dt c)) (w1 (s/take! st (nth 0 po) dt nw))
+           (b1 (s/take! st (nth 1 po) 'f32 (case-d c)))
+           (w2 (s/take! st (nth 0 full) dt nw)) (b2 (s/take! st (nth 1 full) 'f32 (case-d c))))
+      (cons (list w1 b1 w2 b2) (take-grads! st c (cddr po) (cddr full))))))
+
+;; Largest values of the reference and of the errors against it and against the full plan, over all layers: element k of each
+;; row of got has type dt.
+(def- spread ((got (list (list u8-vec))) (k i64) (dt sym) (want (list f64-vec)) (acc (list f64))) -> (list f64)
+  (if (null got) acc
+    (let ((g (s/widen (nth k (car got)) dt)) (worse (lambda ((i i64) (e f64)) -> f64 (if (f64< e (nth i acc)) (nth i acc) e))))
+      (spread (cdr got) k dt (cdr want)
+              (list (worse 0 (r/max-abs (car want))) (worse 1 (r/max-error g (car want)))
+                    (worse 2 (r/max-error g (s/widen (nth (fx+ k 2) (car got)) dt))))))))
+
+;; Runs the params-only plan and the full plan of c on the same inputs. The outputs must be equal, and dW and db must match the
+;; reference within 2 percent of its largest value and the full plan within a fixed bound. small allows only the output error of
+;; one rounding per element, which a wrong bias exceeds.
+(def- check-params-only! ((st int) (c Case) (small bool)) -> bool (!io !ffi)
+  (let* ((po (s/plan! st (config c) 'params-only)) (full (s/plan! st (config c) 'full)) (dt (case-dt c)) (half (eq dt 'f16))
+         (n (fx* 2 (case-layers c))) (size (fx* (case-b c) (case-d c)))
+         (i (inputs! st c (+ (fx* 53 (case-b c)) (fx* 29 (case-d c)) (fx* 11 (case-layers c)) (fx* 71 (bit half))
+                             (fx* 13 (bit (case-tb c))) (fx* 37 (bit (not (eq (case-bias c) 'f32)))) 17)))
+         (h1 (s/run-plan! st po (inputs-handles i) (fx+ n 1) (fx+ n 1)))
+         (h2 (s/run-plan! st full (inputs-handles i) (fx+ n 2) (fx+ n 2)))
+         (o1 (s/take! st (car h1) dt size)) (o2 (s/take! st (car h2) dt size)) (got (take-grads! st c (cdr h1) (cddr h2)))
+         (ref (reference c i)) (dw (spread got 0 dt (r/grads-dws ref) (list 0.0 0.0 0.0)))
+         (db (spread got 1 'f32 (r/grads-dbs ref) (list 0.0 0.0 0.0)))
+         (wtol (f64+ (f64* 0.02 (nth 0 dw)) 0.001)) (btol (f64+ (f64* 0.02 (nth 0 db)) 0.001))
+         (eo (r/max-error (s/widen o1 dt) (r/grads-out ref))))
+    (s/drop-all! st h1)
+    (s/drop-all! st h2)
+    (cu/must (cat (label c) ": params-only output differs from the full plan") (equal o1 o2))
+    (cu/must (cat (label c) ": reference gradients are too small") (and (f64< 0.01 (nth 0 dw)) (f64< 0.01 (nth 0 db))))
+    (cu/must (cat (label c) ": output error " (str eo)) (f64< eo (if small (if half 0.001 0.004) (if half 0.08 0.25))))
+    (within c "dW" (nth 1 dw) wtol)
+    (within c "dW against the full plan" (nth 2 dw) (if (f64< wtol 0.01) wtol 0.01))
+    (within c "db" (nth 1 db) btol)
+    (within c "db against the full plan" (nth 2 db) (if half 0.001 0.005))
+    (print (cat "[OK] cr16_params_only (" (label c) "): out error " (str eo) ", dW " (str dw) ", db " (str db)))
+    (s/free-plan! st po)
+    (s/free-plan! st full)
+    (s/drop-all! st (inputs-handles i))))
+
+;; ---- Launches for compute-sanitizer ----
+
+;; n zeros of type dt on the device.
+(def- zeros! ((st int) (dt sym) (n i64)) -> int !ffi (s/put! st dt (u8-vec-make (fx* n (if (eq dt 'f32) 4 2)) 0)))
+
+;; Uploads zero weights and biases for n layers.
+(def- zero-weights! ((st int) (c Case) (n i64)) -> (list int) !ffi
+  (if (fx= n 0) nil
+    (let* ((w (zeros! st (case-dt c) (fx* (case-d c) (case-d c)))) (v (zeros! st 'f32 (case-d c))))
+      (cons w (cons v (zero-weights! st c (fx- n 1)))))))
+
+;; Runs the plan of c once on zeros. A params-only plan has no output for dx.
+(def- run-zeros! ((st int) (c Case)) -> bool (!io !ffi)
+  (let* ((id (s/plan! st (config c) (case-mode c))) (dt (case-dt c)) (n (fx* (case-b c) (case-d c)))
+         (hx (zeros! st dt n)) (hg (zeros! st dt n)) (hw (zero-weights! st c (case-layers c)))
+         (cap (fx+ 2 (fx* 2 (case-layers c))))
+         (outs (s/run-plan! st id (cons hx (cons hg hw)) (if (eq (case-mode c) 'params-only) (fx- cap 1) cap) cap)))
+    (s/take! st (car outs) dt n)
+    (s/drop-all! st outs)
+    (s/free-plan! st id)
+    (s/drop-all! st hw)
+    (s/drop-all! st (list hx hg))
+    (print (cat "[OK] cr16_san (" (str (case-mode c)) " " (label c) ")"))))
+
+;; " mode:bf16:handle" for each of hs.
+(def- refs ((mode str) (hs (list int))) -> str
+  (if (null hs) "" (cat " " mode ":bf16:" (str (car hs)) (refs mode (cdr hs)))))
+
+;; A launch of backward preparation kernel kid on gx x gy blocks: bf16 tensors, the f32 sums and the sizes.
+(def- prepare-line ((kid i64) (gx i64) (gy i64) (reads (list int)) (writes (list int)) (db int) (m i64) (n i64)) -> str
+  (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " " (str gy) " 1 256 1 1 0 " (str (+ (len reads) (len writes) 3))
+       (refs "r" reads) (refs "w" writes) " w:f32:" (str db) " s:u32:" (str m) " s:u32:" (str n)))
+
+;; Spec of the backward preparation kernel nm for type dt.
+(def- prepare-spec ((dt sym) (nm str)) -> d/DcnTcDynKSpec
+  (spec-of (append (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 300 520 2 dt t t 'f32))
+                   (d/dcn-tc-dyn-kernels-params-only (d/make-dcntcdyncfg 37 100 2 dt t t 'f32))) nm))
+
+;; n tensors of size zeros of type bf16.
+(def- zero-list! ((st int) (n i64) (size i64)) -> (list int) !ffi
+  (if (fx= n 0) nil (let ((h (zeros! st 'bf16 size))) (cons h (zero-list! st (fx- n 1) size)))))
+
+;; Launches a backward preparation kernel on M x N zeros, with or without the gradient for x0.
+(def- prepare-zeros! ((st int) (dx bool) (m i64) (n i64)) -> bool (!io !ffi)
+  (let* ((reads (zero-list! st (if dx 3 2) (fx* m n))) (writes (zero-list! st (if dx 2 1) (fx* m n))) (db (zeros! st 'f32 n))
+         (nm (if dx (b/dcn-tc-bwd-prep8w-name 'bf16 t) (b/dcn-tc-bwd-prep8w-nodx0-name 'bf16))) (rows (fx/ (fx+ m 63) 64))
+         (gy (cond ((fx>= n 2048) (if (fx> rows 16) 16 rows)) ((or dx (fx>= n 1024)) 14) (t 16))))
+    (s/exec! st (prepare-line (s/kernel! st (prepare-spec 'bf16 nm)) (fx/ (fx+ n 255) 256) gy reads writes db m n))
+    (s/take! st db 'f32 n)
+    (s/drop-all! st (append reads (append writes (list db))))
+    (print (cat "[OK] cr16_san (" nm " M=" (str m) " N=" (str n) ")"))))
+
+;; ---- Traps ----
+
+;; A valid launch of the preparation kernel through the runtime, then one with too few blocks, or with M past the tensors. The
+;; second one or the download after it must fail.
+(def- trap-in-session! ((st int) (grid bool)) -> bool (!io !ffi)
+  (let* ((size (if grid 512 256)) (n (if grid 512 16)) (m (if grid 1 16))
+         (reads (zero-list! st 3 size)) (writes (zero-list! st 2 size)) (db (zeros! st 'f32 n))
+         (kid (s/kernel! st (prepare-spec 'bf16 (b/dcn-tc-bwd-prep8w-name 'bf16 nil))))
+         (what (if grid "undersized grid.x" "M-length")))
+    (s/exec! st (prepare-line kid (if grid 2 1) 1 reads writes db m n))
+    (s/take! st (car writes) 'bf16 size)
+    (let ((ran (s/exec-ok? st (prepare-line kid 1 1 reads writes db (if grid 1 32) n)))
+          (read (s/readable? st (car writes) (fx* 2 size))))
+      (cu/must (cat "prep8w trap (" what ") did not fire") (not (and ran read))))
+    (print (cat "[OK] fail_closed_trap (prep8w " what "): control OK, invalid launch trapped"))))
+
+;; Allocates the sizes in order.
+(def- alloc-each! ((c cu/Cuda) (sizes (list i64))) -> (list int) !ffi
+  (if (null sizes) nil (let ((p (cu/alloc! c (car sizes)))) (cons p (alloc-each! c (cdr sizes))))))
+
+;; Address and element count of each buffer: size elements, or sums in the last one.
+(def- spans ((ps (list int)) (size int) (sums int)) -> (list int)
+  (if (null ps) nil (cons (car ps) (cons (if (null (cdr ps)) sums size) (spans (cdr ps) size sums)))))
+
+;; The same through libcuda: a launch of kernel nm on buffers of the given bytes that must work, then the one named fault, whose
+;; launch succeeds and whose synchronization returns 719.
+(def- trap-in-driver! ((dt sym) (nm str) (bytes (list i64)) (fault str)) -> str (!io !ffi)
+  (let* ((c (cu/open-cuda! (list "cuInit" "cuDevicePrimaryCtxRetain" "cuCtxSetCurrent" "cuModuleLoadData" "cuModuleGetFunction"
+                                 "cuMemAlloc_v2" "cuLaunchKernel" "cuCtxSynchronize")))
+         (is (lambda ((x str)) -> bool (equal fault x))) (_i (cu/init! c)) (_r (cu/retain-context! c))
+         (fn (cu/load-kernel! c (d/dcntcdynkspec-ptx (prepare-spec dt nm)) nm)) (ps (alloc-each! c bytes))
+         (m (if (is "grid") 1 16)) (n (if (is "grid") 512 16)) (size (fx* m n)) (rev (reverse ps))
+         (bad-ps (cond ((is "align") (cons (+ (car ps) 1) (cdr ps)))
+                       ((is "align-db") (reverse (cons (+ (car rev) 2) (cdr rev))))
+                       (t ps)))
+         (ok-args (append (spans ps size n) (list m n)))
+         (bad-args (append (spans bad-ps size (if (is "db") (fx- n 1) n)) (list (if (is "m0") 0 m) n)))
+         (bad-args (if (is "len") (cons (car bad-args) (cons (fx- size 1) (cddr bad-args))) bad-args)))
+    (cu/must (cat nm " " fault ": control failed")
+             (and (fx= (cu/launch! c fn (if (is "grid") 2 1) 256 ok-args) 0) (fx= (cu/sync! c) 0)))
+    (let* ((rc (cu/launch! c fn 1 (if (is "ntid") 128 256) bad-args)) (src (cu/sync! c)))
+      (cu/must (cat nm " " fault ": expected rc=0 src=719, got rc=" (str rc) " src=" (str src)) (and (fx= rc 0) (fx= src 719))))
+    (print (cat "[OK] fail_closed_trap (" nm " " fault "): control OK, invalid launch trapped (rc=0, src=719)"))
+    (cu/close! c)))
+
+;; ---- Modes ----
+
+;; Configurations for A/B/A replay.
+(def- aba-cases () -> (list Case)
+  (list (make-case 'bf16 'f32 t 300 520 3 'full) (make-case 'f16 'f16 nil 257 1024 3 'full)
+        (make-case 'f16 'f16 nil 257 1024 3 'det-dx) (make-case 'bf16 'f32 nil 129 1032 2 'full)
+        (make-case 'f16 'f32 t 600 512 3 'full) (make-case 'bf16 'f32 t 5 2048 2 'full)))
+;; Configurations for the params-only plan, the small ones first.
+(def- params-cases ((small bool)) -> (list Case)
+  (append (list (make-case 'bf16 'f32 t 37 100 1 'full) (make-case 'f16 'f16 nil 37 100 2 'full))
+          (if small nil
+            (list (make-case 'bf16 'f32 t 250 1030 2 'full) (make-case 'f16 'f32 nil 250 1030 1 'full)
+                  (make-case 'f16 'f32 t 129 520 4 'full) (make-case 'bf16 'bf16 nil 257 512 4 'full)))))
+
+;; Every launch that compute-sanitizer watches.
+(def- run-sanitize! ((st int)) -> bool (!io !ffi)
+  (let ((kid (forward-kernel! st 'bf16)))
+    (check-forward! st kid 'bf16 129 136 64)
+    (check-forward! st kid 'bf16 129 136 360)
+    (each! (lambda ((c Case)) -> bool (check-aba! st c))
+           (list (make-case 'bf16 'f32 t 19 520 2 'full) (make-case 'f16 'f32 t 19 520 2 'full)))
+    (each! (lambda ((c Case)) -> bool (run-zeros! st c))
+           (list (make-case 'bf16 'f32 t 256 520 1 'full) (make-case 'bf16 'f32 t 19 520 2 'params-only)
+                 (make-case 'f16 'f32 t 256 520 1 'params-only) (make-case 'bf16 'f32 t 37 100 2 'params-only)))
+    (prepare-zeros! st t 1665 2048)
+    (prepare-zeros! st nil 1665 2048)
+    (prepare-zeros! st nil 37 100)))
+
+;; Checks both forward kernels for each inner size in ks.
+(def- sweep! ((st int) (bf i64) (hf i64) (ks (list i64))) -> bool !ffi
+  (if (null ks) t
+    (progn (check-forward! st bf 'bf16 33 136 (car ks)) (check-forward! st hf 'f16 33 136 (car ks))
+      (sweep! st bf hf (cdr ks)))))
+
+;; Parity of every configuration.
+(def- run-parity! ((st int) (small bool)) -> bool (!io !ffi)
+  (let* ((bf (forward-kernel! st 'bf16)) (hf (forward-kernel! st 'f16)))
+    (sweep! st bf hf (list 64 360 520 1032 4096))
+    (print "[OK] cr16_k_sweep (bf16+f16 1-pass epilogue, K in {64,360,520,1032,4096}): FP64 parity OK")
+    (if small t (each! (lambda ((c Case)) -> bool (check-aba! st c)) (aba-cases)))
+    (each! (lambda ((c Case)) -> bool (check-params-only! st c small)) (params-cases small))))
+
+;; The trap that mode names, through libcuda, or "" for a mode of another kind.
+(def- driver-trap! ((mode str)) -> str (!io !ffi)
+  (let ((nodx0 (lambda ((dt sym) (fault str))
+          (trap-in-driver! dt (b/dcn-tc-bwd-prep8w-nodx0-name dt) (list 2048 2048 2048 2048) fault)))
+        (set-kernel (lambda ((fault str))
+          (trap-in-driver! 'bf16 (b/dcn-tc-bwd-prep8w-name 'bf16 nil) (list 1024 1024 1024 1024 1024 256) fault))))
+    (cond
+      ((equal mode "--trap-prep8w-align") (set-kernel "align"))
+      ((equal mode "--trap-prep8w-align-db") (set-kernel "align-db"))
+      ((sx/starts-with mode "--trap-nodx0-f16-") (nodx0 'f16 (sub mode 17 (len mode))))
+      ((sx/starts-with mode "--trap-nodx0-") (nodx0 'bf16 (sub mode 13 (len mode))))
+      (t ""))))
+
+;; Runs the mode of the first argument.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (mode (if (fx< (len av) 2) "" (nth 1 av))) (is (lambda ((x str)) -> bool (equal mode x))))
+    (if (or (sx/starts-with mode "--trap-nodx0-") (sx/starts-with mode "--trap-prep8w-align"))
+      (print (driver-trap! mode))
+      (let ((st (s/open-session!)))
+        (if (= st 0) (print "[SKIP] gpu_cr16_dcn: no CUDA GPU available")
+          (progn
+            (cond
+              ((is "--trap-prep8w-len") (trap-in-session! st nil))
+              ((is "--trap-prep8w-grid") (trap-in-session! st t))
+              ((is "--sanitize") (run-sanitize! st))
+              ((or (is "") (is "--small")) (run-parity! st (is "--small")))
+              (t (error (cat "unknown mode " mode))))
+            (s/close-session! st)
+            (let ((calls (cu/trace-line)))
+              (if (sx/starts-with mode "--trap") nil (print (if (equal calls "") "GPU_CR16_DCN_OK" "STANDIN_CR16_DCN_OK")))
+              (print calls))))))
+    0))

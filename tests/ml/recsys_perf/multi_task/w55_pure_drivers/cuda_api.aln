@@ -1,0 +1,123 @@
+;;; The CUDA driver calls of align_probe.aln and dcn_dlrm/w55_pure_drivers/dcn_driver.aln, found with dlsym in libcuda.
+;;; Device addresses and handles are unsigned 64-bit words, because their top byte may hold a tag.
+
+(module multi_task.w55_pure_drivers.cuda_api
+  (export Cuda must bytes! cell! open-cuda! init! new-context! retain-context! load-kernel! alloc! free! upload! download! fill!
+          launch! sync! trace-line close!)
+
+  ;; Function addresses by name.
+  (type Cuda (map str int))
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Stops the program unless ok.
+  (def must ((what str) (ok bool)) -> bool (if ok t (error what)))
+
+  ;; Calls f on n zeroed bytes and frees them.
+  (def (bytes! r) ((n i64) (f (fn (int) r !ffi))) -> r !ffi
+    (let ((p (c-calloc (if (fx> n 0) n 1) 1)))
+      (must "out of memory" (not (= p 0)))
+      (let ((r (f p))) (c-free p) r)))
+
+  ;; Calls f on an 8-byte cell, checks that it returns status 0 and gives the unsigned word it stored.
+  (def cell! ((what str) (f (fn (int) i64 !ffi))) -> int !ffi
+    (bytes! 8 (lambda ((c int)) -> int
+      (let ((rc (f c))) (must (cat what " failed: " (str rc)) (fx= rc 0)) (ffi-read-u64 c 0)))))
+
+  ;; Opens libcuda and finds every function of names before any call.
+  (def open-cuda! ((names (list str))) -> Cuda !ffi
+    (let* ((one (c-dlopen "libcuda.so.1" 1)) (lib (if (= one 0) (c-dlopen "libcuda.so" 1) one)))
+      (must "dlopen libcuda failed" (not (= lib 0)))
+      (resolve lib names (put (map) "libcuda" lib))))
+
+  ;; Adds the address of each of names to cu.
+  (def- resolve ((lib int) (names (list str)) (cu Cuda)) -> Cuda !ffi
+    (if (null names) cu
+      (let ((p (c-dlsym lib (car names))))
+        (must (cat "libcuda has no " (car names)) (not (= p 0)))
+        (resolve lib (cdr names) (put cu (car names) p)))))
+
+  ;; Address of a function that open-cuda! found.
+  (def- entry ((cu Cuda) (name str)) -> int (map-get-or cu name 0))
+
+  ;; Calls cuInit.
+  (def init! ((cu Cuda)) -> bool !ffi
+    (must "cuInit failed" (fx= (call-c-fn (c-fn (u32) -> i32) (entry cu "cuInit") 0) 0)))
+
+  ;; Creates a context on device 0, which becomes current.
+  (def new-context! ((cu Cuda)) -> bool !ffi
+    (let ((dev (bytes! 8 (lambda ((c int)) -> i64
+                 (progn (must "cuDeviceGet failed" (fx= (call-c-fn (c-fn (c-ptr i32) -> i32) (entry cu "cuDeviceGet") c 0) 0))
+                        (ffi-read-i32 c 0))))))
+      (cell! "cuCtxCreate" (lambda ((c int)) -> i64
+        (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry cu "cuCtxCreate_v2") c 0 dev)))
+      t))
+
+  ;; Retains the primary context of device 0 and makes it current.
+  (def retain-context! ((cu Cuda)) -> bool !ffi
+    (let ((ctx (cell! "cuDevicePrimaryCtxRetain" (lambda ((c int)) -> i64
+                 (call-c-fn (c-fn (c-ptr i32) -> i32) (entry cu "cuDevicePrimaryCtxRetain") c 0)))))
+      (must "cuCtxSetCurrent failed" (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry cu "cuCtxSetCurrent") ctx) 0))))
+
+  ;; The function name of the PTX text.
+  (def load-kernel! ((cu Cuda) (ptx str) (name str)) -> int !ffi
+    (let ((mod (cell! (cat "cuModuleLoadData for " name) (lambda ((c int)) -> i64
+                 (call-c-fn (c-fn (c-ptr c-str) -> i32) (entry cu "cuModuleLoadData") c ptx)))))
+      (cell! (cat "cuModuleGetFunction for " name) (lambda ((c int)) -> i64
+        (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry cu "cuModuleGetFunction") c mod name)))))
+
+  ;; n bytes of device memory.
+  (def alloc! ((cu Cuda) (n i64)) -> int !ffi
+    (cell! "cuMemAlloc" (lambda ((c int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (entry cu "cuMemAlloc_v2") c n))))
+
+  ;; Frees device memory. After a trap every call returns the trap's status, so this one is not checked.
+  (def free! ((cu Cuda) (d int)) -> i64 !ffi (call-c-fn (c-fn (u64) -> i32) (entry cu "cuMemFree_v2") d))
+
+  ;; Copies n bytes at host address p to device address d.
+  (def upload! ((cu Cuda) (d int) (p int) (n i64)) -> bool !ffi
+    (must "cuMemcpyHtoD failed" (fx= (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry cu "cuMemcpyHtoD_v2") d p n) 0)))
+
+  ;; Copies n bytes at device address d to host address p.
+  (def download! ((cu Cuda) (p int) (d int) (n i64)) -> bool !ffi
+    (must "cuMemcpyDtoH failed" (fx= (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry cu "cuMemcpyDtoH_v2") p d n) 0)))
+
+  ;; Sets n bytes at device address d to v.
+  (def fill! ((cu Cuda) (d int) (v i64) (n i64)) -> bool !ffi
+    (must "cuMemsetD8 failed" (fx= (call-c-fn (c-fn (u64 u32 u64) -> i32) (entry cu "cuMemsetD8_v2") d v n) 0)))
+
+  ;; Stores the kernel arguments vs, each in its own cell of cells, and the address of that cell in params.
+  (def- put-args! ((cells int) (params int) (vs (list int))) -> bool !ffi
+    (if (null vs) t
+      (progn (ffi-write-u64 cells 0 (car vs))
+             (ffi-write-ptr params 0 cells)
+             (put-args! (+ cells 8) (+ params 8) (cdr vs)))))
+
+  ;; Launches fn on gx blocks of bx threads and returns the status. A u32 argument takes the low half of its cell.
+  (def launch! ((cu Cuda) (fn int) (gx i64) (bx i64) (vs (list int))) -> i64 !ffi
+    (let ((n (fx* 8 (len vs))))
+      (bytes! (fx* 2 n) (lambda ((cells int)) -> i64
+        (progn
+          (put-args! cells (+ cells n) vs)
+          (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry cu "cuLaunchKernel")
+                     fn gx 1 1 bx 1 1 0 0 (+ cells n) 0))))))
+
+  ;; Waits for the context and returns the status, 719 after a trap.
+  (def sync! ((cu Cuda)) -> i64 !ffi (call-c-fn (c-fn () -> i32) (entry cu "cuCtxSynchronize")))
+
+  ;; "calls <words> <hash>" for the call trace when libcuda is the stand-in mock_cuda.als, else "".
+  (def trace-line () -> str !ffi
+    (let ((lib (c-dlopen "libcuda.so.1" 1)))
+      (if (= lib 0) ""
+        (let* ((size (c-dlsym lib "mock_trace_size")) (hash (c-dlsym lib "mock_trace_hash"))
+               (line (if (= size 0) ""
+                       (cat "calls " (str (call-c-fn (c-fn () -> i64) size)) " " (str (call-c-fn (c-fn () -> u64) hash))))))
+          (c-dlclose lib)
+          line))))
+
+  ;; Returns the trace-line and unloads the stand-in. The real driver stays loaded, because it may have threads.
+  (def close! ((cu Cuda)) -> str !ffi
+    (let ((line (trace-line))) (if (equal line "") nil (c-dlclose (entry cu "libcuda"))) line)))
