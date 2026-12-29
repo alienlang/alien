@@ -478,6 +478,58 @@
       (same (at4 (spent t "<1001> <1002> [<0041> <0042> <0043>] <1003> <1003> <0043>")) " AB-" "a long array charges its range")
       (same (cat (wide "01869E") " " (wide "01869F") " " (wide "0186A0") " " (wide "0186A1")) "A--- A--- A---  B--" "longest range"))))
 
+;; Bfrange array edge cases: a bad hex entry stops at ] without swallowing later rows, skips keep their budget
+;; charge, bad entries and garbage keep their codes, and the remaining budget caps the array.
+(def- check-cmap-arr-edges () -> i64
+  (let* ((m1 (tx/parse-cmap "1 beginbfrange <0001> <0001> [<0041> <Z] endbfrange 1 beginbfchar <0002> <0042> endbfchar"))
+         (d66 (cat "<" (rep-str "0041" 33 (strbuf-new 132)) "> "))
+         (m2 (tx/parse-cmap (cat "1 beginbfrange <0001> <0002> [" d66 "<0042>] endbfrange")))
+         (m3 (tx/parse-cmap "1 beginbfrange <0001> <0002> [<Z> <0041> <0042>] endbfrange"))
+         (m4 (tx/parse-cmap "1 beginbfrange <0001> <0002> [<0041> x <0042>] endbfrange"))
+         (m5 (spent nil "<0001> <0002> [<0041> <0042>]"))
+         (m6 (tx/parse-cmap "1 beginbfrange <00010000> <0002869D> <0041> endbfrange 1 beginbfrange <0001> <0001> [<0041> <0042> <Z] endbfrange 1 beginbfchar <0002> <0042> endbfchar"))
+         (m7 (tx/parse-cmap "1 beginbfrange <0001> <0003> [<0041> <0042> <0042>] endbfrange"))
+         (m8 (spent nil (cat "<1001> <1001> [" d66 "] endbfrange beginbfchar <1002> <0042> endbfchar")))
+         (m9 (tx/parse-cmap (cat "1 beginbfrange <0001> <0028> [" (rep-str "<0042> " 39 (strbuf-new 800)) "<Z>] endbfrange 1 beginbfchar <0002> <0043> endbfchar")))
+         (m10 (spent nil (cat "<1001> <1001> [" d66 (rep-str "<0041> " 39 (strbuf-new 800)) "] endbfrange beginbfchar <1002> <0042> endbfchar"))))
+    (progn
+      (same (cat (str (len m1)) (cm-at m1 1) (cm-at m1 2)) "2AB" "array bad entry keeps later bfchar")
+      (same (cat (cm-at m7 1) (cm-at m7 2) (cm-at m7 3)) "ABB" "repeated array destination")
+      (same (cm-at m8 4098) "-" "overlong array destination charges the last budget entry")
+      (same (cat (str (len m9)) (cm-at m9 1) (cm-at m9 40) (cm-at m9 2)) "39B-C" "long array bad entry keeps later bfchar")
+      (same (cm-at m10 4098) "-" "long array overlong destination charges the last budget entry")
+      (same (cat (str (len m2)) (cm-at m2 1) (cm-at m2 2)) "1-B" "overlong array entry keeps its code")
+      (same (cat (str (len m3)) (cm-at m3 1) (cm-at m3 2)) "2AB" "bad array entry keeps its code")
+      (same (cat (str (len m4)) (cm-at m4 1) (cm-at m4 2)) "2AB" "array garbage keeps the array")
+      (same (cat (hex-str (cm-at m5 1) 0 (strbuf-new 8)) (hex-str (cm-at m5 2) 0 (strbuf-new 8))) "4122" "budget caps the array")
+      (same (cat (str (len m6)) (cm-at m6 1) (cm-at m6 2)) "100000AB" "budget end stops at the array end"))))
+
+;; Streamed-array witnesses: arrays over 256 entries reach bfarr-fill, so skipped overlong destinations still
+;; charge the budget, repeated texts do not alias, offsets and counts past 16 bits survive, and a bad entry
+;; neither steals nor shifts the next code.
+(def- check-cmap-fill-witnesses () -> i64
+  (let* ((d66 (cat "<" (rep-str "0041" 33 (strbuf-new 132)) "> "))
+         (spend260 (cat "beginbfrange " (rep-str "<0000> <03E7> <0020>\n" 97 (strbuf-new 2100)) "<0000> <0AB3> <0020> "))
+         (w1 (tx/parse-cmap (cat spend260 "<1001> <11BC> [" (rep-str d66 260 (strbuf-new 20000)) "] endbfrange beginbfchar <2000> <0042> endbfchar")))
+         (w2 (tx/parse-cmap (cat "beginbfrange <0001> <0108> [" (rep-str "<0041> <0042> " 132 (strbuf-new 20000)) "] endbfrange")))
+         (w3 (tx/parse-cmap (cat (rep-str " " 70000 (strbuf-new 70000)) " beginbfrange <0001> <0104> [" (rep-str "<0043> " 260 (strbuf-new 20000)) "] endbfrange beginbfchar <2001> <0044> endbfchar")))
+         (w4 (tx/parse-cmap (cat "beginbfrange <0000> <FFFF> [" (rep-str "<0041>" 65536 (strbuf-new 500000)) "] endbfrange beginbfrange <0000> <869F> <0020> endbfrange beginbfchar <10000> <0042> endbfchar")))
+         (w5 (tx/parse-cmap (cat "beginbfrange <0001> <0104> [<0041> <00ZZ> <0043> " (rep-str "<0044> " 258 (strbuf-new 20000)) "] endbfrange")))
+         (w6 (tx/parse-cmap (cat "beginbfrange <0000> <01029F> [" (rep-str "<0041>" 66000 (strbuf-new 500000)) "] endbfrange beginbfrange <0000> <0000D3D9> <0020> endbfrange beginbfchar <020000> <0042> endbfchar")))
+         (w7 (tx/parse-cmap (cat "beginbfrange <0001> <0104> [" (rep-str "<0041>" 256 (strbuf-new 20000)) "<ZZ> <0043>] endbfrange")))
+         (w8 (tx/parse-cmap (cat "beginbfchar <0001> [" (rep-str "<0041>" 300 (strbuf-new 20000)) "] <0002> <0042> endbfchar")))
+         (w9 (tx/parse-cmap (cat "beginbfrange <0000> <0103> [" (rep-str "<0041>" 256 (strbuf-new 20000)) d66 "<0043>] endbfrange"))))
+    (progn
+      (same (cm-at w1 8192) "-" "streamed overlong destinations charge the budget")
+      (same (cat (cm-at w2 1) (cm-at w2 2) (cm-at w2 3) (cm-at w2 4) (cm-at w2 263) (cm-at w2 264)) "ABABAB" "streamed alternating destinations")
+      (same (cat (cm-at w3 8193) (cm-at w3 1)) "DC" "streamed offset past 65535")
+      (same (cm-at w4 65536) "-" "streamed count past 65535")
+      (same (cat (str (len w5)) (cm-at w5 1) (cm-at w5 2) (cm-at w5 3) (cm-at w5 260)) "260ACDD" "streamed bad entry keeps its code")
+      (same (cm-at w6 131072) "-" "streamed count past 65535 blocks later bfchar")
+      (same (cat (cm-at w7 257) (cm-at w7 258)) "C-" "streamed bad entry does not steal the next code")
+      (same (cat (cm-at w8 65) (cm-at w8 2)) "-B" "bfchar long array charges rem not 32")
+      (same (cat (str (len w9)) (cm-at w9 257)) "257C" "streamed overlong entry takes a code slot"))))
+
 ;; Type0 font with the given CMap and /W entries (default width 1000).
 (def- w-font ((cmap str) (w str)) -> tx/Font
   (match (po/parse-object (cat "<< /Subtype /Type0 /DescendantFonts [<< /DW 1000 /W [" w "] >>] >>"))
@@ -765,7 +817,7 @@
 ;; Entrypoint executing all Wave-8T differential, SWAR, carry-trap, CMap, bounded-chunk, Form XObject, and golden assertions.
 (def main () -> str
   (bind (dg cnt) (compute-golden)
-    (let* ((_ (progn (check-classic-tables) (check-prev-merge) (check-object-streams) (check-cmap-tokens) (check-cmap-edges) (check-space-and-widths) (check-rtl-leads) (check-objects-and-encodings)))
+    (let* ((_ (progn (check-classic-tables) (check-prev-merge) (check-object-streams) (check-cmap-tokens) (check-cmap-edges) (check-cmap-arr-edges) (check-cmap-fill-witnesses) (check-space-and-widths) (check-rtl-leads) (check-objects-and-encodings)))
            (_ (assert-eq (fx= cnt 3836) (cat "expected 3836 cases, got " (str cnt))))
            (_ (assert-eq (equal dg "a7abd1135d0d9f4c0be4bf4539981b1ba01c7d74c4554fbd17fde7746cd1c304")
                          (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))

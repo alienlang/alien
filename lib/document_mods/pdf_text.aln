@@ -19,6 +19,7 @@
   (import pdf_read :as rd)
   (import pdf_enc :as pe)
   (import pdf_afm :as pa)
+  (import json_scan :as scan)
 
   ;; Non-inlined string equality helper avoiding Wasm32 code bloat across cold keyword checks (dead self-call blocks inlining).
   (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
@@ -43,7 +44,7 @@
              (p (bytes-find-byte-in s i w b)))
         (if (fx>= p 0) p (find-byte-win s w end b)))))
 
-  ;; Fast single-codepoint UTF-8 string (avoids strbuf allocation for ASCII < 128).
+  ;; Fast single-codepoint UTF-8 string: ASCII 0..127 uses the cached bytes-byte table, other code points call utf8-of-cp.
   (def- cp-str ((cp i64)) -> str
     (if (and (fx>= cp 0) (fx< cp 128)) (bytes-byte cp) (pe/utf8-of-cp cp)))
 
@@ -141,7 +142,7 @@
 
   ;; One CMap token: hex string, two-byte hex string "<HHHH>" as its value, array of hex strings, section keyword tag
   ;; (0 other, 1 bfchar, 2 bfrange, 3 end), or EOF.
-  (data CTok (CHex (v str)) (CCode (v i64)) (CArr (xs (list str))) (CKw (tag i64)) (CEnd))
+  (data CTok (CHex (v str)) (CCode (v i64)) (CArr (xs (list str))) (CKw (tag i64)) (CEnd) (CArrMore (xs (list str))))
 
   ;; Zero-alloc length-indexed classification of CMap section keywords s[q..e).
   (def- cmap-kw-tag ((s str) (q i64) (e i64)) -> i64
@@ -156,7 +157,10 @@
   (def- hex-run ((s str) (i i64) (k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (hex-run s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 4) (po/hex-val (byte s i))))))
 
-  ;; Reads the next CMap token, skipping names/numbers/dicts with zero substring allocation on keywords.
+  ;; Reads the next CMap token, skipping names/numbers/dicts with zero substring allocation on keywords. '[' lists
+  ;; at most 256 entries through cmap-arr (so arrays of 0..256 entries behave exactly like main, with zero extra
+  ;; cost); a 257th entry yields CArrMore carrying those 256 entries and the exact offset of the 257th, so the
+  ;; long array continues in bfarr-fill without re-parsing anything.
   (def- ctok ((s str) (p i64) (n i64) (rem-arr i64)) -> (values CTok i64)
     (let ((q (po/skip-ws s p n)))
       (cond
@@ -166,27 +170,31 @@
            (if (fx>= c 0) (values (CCode c) (fx+ q 6))
              (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
                (match o ((po/PStr v) (values (CHex v) q2)) (_ (values (CKw 0) (fx+ q 1))))))))
-        ((fx= (byte s q) 91) (let ((pr (cmap-arr s (fx+ q 1) rem-arr nil))) (values (car pr) (cdr pr))))
+        ((fx= (byte s q) 91)
+         (let ((pr (cmap-arr s (fx+ q 1) rem-arr nil 256))) (values (car pr) (cdr pr))))
         ((po/regular? (byte s q)) (let ((e (po/scan-regular s q n))) (values (CKw (cmap-kw-tag s q e)) e)))
         (t (bind ((o po/Obj) (q2 i64)) (po/parse-value s q n 0 (po/default-limits))
              (values (CKw 0) (if (fx> q2 q) q2 (fx+ q 1))))))))
 
-  ;; Skips past a capped '<...>' hex entry using 512B-windowed SIMD scan (kept out-of-line for LICM reg budget).
-  (def- cmap-skip-hex ((s str) (p i64) (n i64)) -> i64
-    (let ((cl (find-byte-win s p n 62))) (if (fx< cl 0) n (fx+ cl 1))))
-
-  ;; Array of hex strings up to ']', storing at most rem entries with 512B-windowed SIMD skip (0 LICM fallback).
-  (def- cmap-arr ((s str) (p i64) (rem i64) (acc (list str))) -> (pair CTok i64)
-    (let* ((n (len s)) (q (po/skip-ws s p n)))
-      (cond ((or (fx>= q n) (fx= (byte s q) 93)) (cons (CArr (reverse acc)) (if (fx>= q n) n (fx+ q 1))))
-            ((fx= (byte s q) 60)
-             (if (fx<= rem 0)
-               (cmap-arr s (cmap-skip-hex s (fx+ q 1) n) 0 acc)
-               (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
-                 (match o
-                   ((po/PStr v) (cmap-arr s q2 (fx- rem 1) (cons v acc)))
-                   (_ (cmap-arr s q2 rem acc))))))
-            (t (cmap-arr s (fx+ q 1) rem acc)))))
+  ;; Array of hex strings up to ']', storing at most rem entries and skipping the rest with the parse-accurate
+  ;; bfarr-skip-hex (lands on any bad byte, never past ']'). A (lst+1)th entry returns CArrMore with the lst
+  ;; already-parsed entries and the exact offset of that entry, so the caller continues the array in bfarr-fill
+  ;; without re-parsing; budget exhaustion (rem 0) skips as before and never triggers that restart.
+  (def- cmap-arr ((s str) (p i64) (rem i64) (acc (list str)) (lst i64)) -> (pair CTok i64)
+    (let* ((n (len s))
+           (q (po/skip-ws s p n)))
+      (cond
+        ((or (fx>= q n) (fx= (byte s q) 93)) (cons (CArr (reverse acc)) (if (fx>= q n) n (fx+ q 1))))
+        ((fx= (byte s q) 60)
+         (cond
+           ((fx<= rem 0) (cmap-arr s (bfarr-skip-hex s (fx+ q 1) n) 0 acc lst))
+           ((fx<= lst 0) (cons (CArrMore (reverse acc)) q))
+           (t
+            (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
+              (match o
+                ((po/PStr v) (cmap-arr s q2 (fx- rem 1) (cons v acc) (fx- lst 1)))
+                (_ (cmap-arr s q2 rem acc lst)))))))
+        (t (cmap-arr s (fx+ q 1) rem acc lst)))))
 
   ;; Maps the codes [a, stop) to consecutive bfrange destinations: the code points from c on, wrapped to 16 bits, for a
   ;; width of 0..2 bytes, else the UTF-16BE text of prefix and c in width bytes.
@@ -206,13 +214,118 @@
     (if (or (fx>= a stop) (null xs) (fx>= (len m) 100000)) m
       (range-arr (if (fx> (len (car xs)) 64) m (put m a (dest-str (car xs)))) (fx+ a 1) stop (cdr xs))))
 
+  ;; Packs the array end offset and charged count as 8 little-endian bytes under a private map key, so bfarr-fill can
+  ;; return only the map (values cannot carry the affine map through bind, and no in-place vec exists under
+  ;; --caps none). cmap-loop unpacks it and deletes the key before continuing.
+  (def- meta-pack ((q i64) (used i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) q) used)))
+
+  (def- meta-q ((v str)) -> i64 (bytes-u32-at v 0))
+
+  (def- meta-used ((v str)) -> i64 (bytes-u32-at v 4))
+
+  ;; Scans one '<...>' hex body starting just after '<' at p, returning the offset po/parse-hex-at would return: just
+  ;; past '>' on success, the bad-byte offset on any other byte (a non-hex, non-whitespace byte such as ']' or 'Z'),
+  ;; or n at the end. Only hex digits and PDF whitespace are scanned, so it never jumps past ']'. Clean bodies skip
+  ;; eight bytes at a time (a discarded 1 MiB entry stays under 1 ms); the window holding '>' or a bad byte falls
+  ;; back to per-byte exactness.
+  (def- bfarr-skip-hex ((s str) (p i64) (n i64)) -> i64
+    (if (fx<= 8 (fx- n p))
+      (let* ((w (bytes-u64-at s p))
+             (ok (u64-or (u64-or (scan/swar8-range w 48 57) (scan/swar8-range w 65 70))
+                         (u64-or (scan/swar8-range w 97 102)
+                                 (u64-or (scan/swar8-eq w 0) (scan/swar8-eq w 9)))))
+             (ok2 (u64-or ok (u64-or (scan/swar8-eq w 10) (scan/swar8-eq w 12))))
+             (ok3 (u64-or ok2 (u64-or (scan/swar8-eq w 13) (scan/swar8-eq w 32)))))
+        (if (u64= ok3 (scan/swar8-u64 128)) (bfarr-skip-hex s (fx+ p 8) n) (bfarr-skip-hex-byte s p n)))
+      (bfarr-skip-hex-byte s p n)))
+
+  (def- bfarr-skip-hex-byte ((s str) (p i64) (n i64)) -> i64
+    (if (fx>= p n) n
+      (let ((c (byte s p)))
+        (cond
+          ((fx= c 62) (fx+ p 1))
+          ((and (fx< (po/hex-val c) 0) (not (po/ws? c))) p)
+          (t (bfarr-skip-hex-byte s (fx+ p 1) n))))))
+
+  ;; Skips the rest of a "[ dest... ]" array up to ']' (or the end) without storing tokens, landing exactly where the
+  ;; cmap-arr parse-hex-at loop would land (stopping at '>' or at any bad byte, never past ']').
+  (def- bfarr-skip ((s str) (p i64) (n i64)) -> i64
+    (let ((q (po/skip-ws s p n)))
+      (cond
+        ((or (fx>= q n) (fx= (byte s q) 93)) (if (fx>= q n) n (fx+ q 1)))
+        ((fx= (byte s q) 60) (bfarr-skip s (bfarr-skip-hex s (fx+ q 1) n) n))
+        (t (bfarr-skip s (fx+ q 1) n)))))
+
+  ;; Streams one bfrange "[ dest... ]" array at p (the offset of the 257th entry, or just after '[' when the whole array is streamed) into m: a is the current code, stop the code past
+  ;; the last one, cap the destinations charged. A "<HHHH>" token converts with zero allocation (hex-run + cp-str,
+  ;; as in ctok: ASCII "<0000>..<007F>" uses the cached bytes-byte table, "<00E9>" and above call utf8-of-cp via
+  ;; cp-str); other hex strings fall back to parse-hex-at (dests over 64 bytes are skipped but still charge the
+  ;; budget, as in range-arr); once used reaches cap the rest is skipped with the parse-accurate bfarr-skip.
+  ;; Self-tail-recursive only; returns only the map with the end offset and charged count packed under key -1.
+  (def- bfarr-fill ((s str) (p i64) (n i64) (a i64) (stop i64) (m (!map i64 str)) (used i64) (cap i64) (pc i64) (pvv str)) -> (!map i64 str)
+    (if (or (fx>= a stop) (fx>= used cap))
+      (put m -1 (meta-pack (bfarr-skip s p n) used))
+      (let ((q (po/skip-ws s p n)))
+        (cond
+          ((fx>= q n) (put m -1 (meta-pack n used)))
+          ((fx= (byte s q) 93) (put m -1 (meta-pack (fx+ q 1) used)))
+          ((fx= (byte s q) 60)
+           (let ((c (if (and (fx<= 6 (fx- n q)) (fx= (byte s (fx+ q 5)) 62)) (hex-run s (fx+ q 1) 4 0) -1)))
+             (if (fx>= c 0)
+               (let ((v (if (fx= c pc) pvv (cp-str c))))
+                 (bfarr-fill s (fx+ q 6) n (fx+ a 1) stop (if (fx>= (len m) 100000) m (put m a v)) (fx+ used 1) cap c v))
+               (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
+                 (match o
+                   ((po/PStr v)
+                    (if (fx> (len v) 64)
+                      (bfarr-fill s q2 n (fx+ a 1) stop m (fx+ used 1) cap pc pvv)
+                      (bfarr-fill s q2 n (fx+ a 1) stop (if (fx>= (len m) 100000) m (put m a (dest-str v))) (fx+ used 1) cap pc pvv)))
+                   (_ (bfarr-fill s q2 n a stop m used cap pc pvv)))))))
+          (t (bfarr-fill s (fx+ q 1) n a stop m used cap pc pvv))))))
+
   ;; Zero-consing CMap section parser: p0/p1/pcnt hold up to 2 pending tokens without list allocation or reverse.
+  ;; A bfrange row ending in '[' arrives from ctok as CArrMore carrying 256 parsed entries, which cmap-loop applies
+  ;; and then streams the rest through bfarr-fill above; the offset and charged count travel back packed under key
+  ;; -1 (unboxed on return before continuing).
+  ;; Key -1 can never collide with a mapped code because every stored code a satisfies a >= 0.
   (def- cmap-loop ((s str) (p i64) (n i64) (mode i64) (p0 CTok) (p1 CTok) (pcnt i64)
                    (m (!map i64 str)) (k i64) (rem i64)) -> (map i64 str)
-    (if (or (fx> k 2000000) (fx<= rem 0)) m
+    (if (or (fx> k 2000000) (fx<= rem 0))
+      m
       (bind ((t0 CTok) (q i64)) (ctok s p n rem)
         (match t0
           ((CEnd) m)
+          ((CArrMore xs)
+            (if (and (fx= mode 2) (fx= pcnt 2))
+              (let* ((a (tok-code p0))
+                     (b (tok-code p1))
+                     (cn (if (or (fx< a 0) (fx< b a) (fx> (fx- b a) 100000)) 0 (fx+ (fx- b a) 1)))
+                     (cap (if (fx< cn rem) cn rem))
+                     (n1 (if (fx< 256 cap) 256 cap))
+                     (rem1 (fx- rem n1))
+                     (cap2
+                       (cond
+                         ((fx< cn n1) 0)
+                         ((fx< (fx- cn n1) rem1) (fx- cn n1))
+                         (t rem1)))
+                     ((m1 (!map i64 str)) (row-put m a (fx+ a n1) (CArr xs) mode))
+                     ((m0 (!map i64 str)) (bfarr-fill s q n (fx+ a n1) (fx+ (fx+ a n1) cap2) m1 0 cap2 -1 ""))
+                     ((qs str) (get-or m0 -1 ""))
+                     ((qend i64) (meta-q qs))
+                     ((used i64) (meta-used qs))
+                     ((m2 (!map i64 str)) (del m0 -1)))
+                (cmap-loop s qend n 2 (CEnd) (CEnd) 0 m2 (fx+ k 1) (fx- rem1 used)))
+              (let* ((pr (cmap-arr s q rem nil rem))
+                     (ys (match (car pr) ((CArr ys) ys) (_ nil)))
+                     (at (CArr (append xs ys)))
+                     (q2 (cdr pr)))
+                (cond
+                  ((fx= mode 0) (cmap-loop s q2 n 0 (CEnd) (CEnd) 0 m (fx+ k 1) rem))
+                  ((fx= pcnt mode)
+                   (let* ((a (tok-code p0)) (c (row-codes a (tok-code p1) at mode)) (used (if (fx< c rem) c rem)))
+                     (cmap-loop s q2 n mode (CEnd) (CEnd) 0 (row-put m a (fx+ a used) at mode) (fx+ k 1) (fx- rem used))))
+                  (t (cmap-loop s q2 n mode (if (fx= pcnt 0) at p0) at (fx+ pcnt 1) m (fx+ k 1) rem))))))
           ((CKw tag)
            (if (fx= tag 0) (cmap-loop s q n mode p0 p1 pcnt m (fx+ k 1) rem)
              (cmap-loop s q n (if (fx= tag 3) 0 tag) (CEnd) (CEnd) 0 m (fx+ k 1) rem)))
