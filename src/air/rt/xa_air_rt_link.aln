@@ -165,9 +165,12 @@
       (t
        (let ((x64-p (xa-air-rt-target-x64-sysv-p target)))
          (list core-rs w1n-rs w1d-rs w1s-rs w1f-rs w1u-rs w2s-rs w2p-rs pal-rs
-               (if (xa-tgt-shared-rt-p target)
-                 (if lazy-p (xa-air-rt-pal-lib-shared-routines-lazy) (xa-air-rt-pal-lib-shared-routines))
-                 nil)
+               (cond
+                 ((xa-tgt-shared-rt-p target)
+                  (if lazy-p (xa-air-rt-pal-lib-shared-routines-lazy) (xa-air-rt-pal-lib-shared-routines)))
+                 ((and (not x64-p) (pairp target) (xa-tgt-impl-has-p (nth 7 target) "acr-lib"))
+                  (xa-air-rt-pal-lib-export-eh-routines lazy-p))
+                 (t nil))
                (cond (x64-p nil)
                      ((xa-air-rt-target-a64-hw-aead-p target) (xa-air-rt-w1d-aead-a64-stubs))
                      ((xa-air-rt-target-apple-a64-p target) (xa-air-rt-w1d-aead-apple-stubs))

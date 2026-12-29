@@ -1233,7 +1233,7 @@
                   (cbs (xa-ffi-collect-callbacks cmod0b))
                   (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs)) (xa-ffi-cmod-ind-used-p cmod0b)))
                   (htake-p (xa-obj-refs-use-htake-p u-refs bclo-flbls))
-                  (eb-roots (if lib-p1 (xa-ffi-eb-rt-roots) nil))
+                  (eb-roots (if lib-p1 (cons "rt_lib_export_eh_personality" (xa-ffi-eb-rt-roots)) nil))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
                                  (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil) (xa-append-fast eb-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode td1 nil extra-roots nil nil))
@@ -1275,7 +1275,7 @@
                   (entry-ir (xa-obj-a64-use-err-h htake-p (cond (lib-p1 (xa-obj-a64-otel-fork-wrap pfx otel-p (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil)))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))
                   (code-all (xa-obj-flatten-irs-rev
-                              (list entry-ir exp-ir cb-ir tramp-ir
+                              (list entry-ir (xa-acr-a64-lib-eh-mark lib-p1 exp-ir cb-ir) tramp-ir
                                     (if apple-p nil (xa-be-a64-emit-pthread-start-tramp))
                                     a64-asm-ir
                                     (xa-obj-flatten-irs-rev rt-irs nil)
@@ -1304,13 +1304,40 @@
                               (cons 'bss-lbls (cddr rt-split)) (cons 'ro-ok-p t)))
                   (_dbg-ok (xa-acr-a64-check-obj-scope-dbg u-dbg-drops u-dbg-refs code-all data-all (cddr rt-split) gdefs))
                   (bundle (xa-obj-mark-ro-ok (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts))))
-             (xa-acr-a64-obj-emit-fin bundle opt-rforms0 exts td1 apple-p ffi on-p user-lfuncs modf))))))))
+             (xa-acr-a64-obj-emit-fin bundle opt-rforms0 exts td1 lib-p1 apple-p ffi on-p user-lfuncs modf))))))))
+
+;; Join export-c and ffi-callback trampolines. In a library, mark each for `.eh_frame` cleanup, so that a C++ exception that
+;; leaves it restores the thread context (`rt_lib_export_eh_personality`).
+(def- xa-acr-a64-lib-eh-mark (lib-p exp-ir cb-ir)
+  (if (not lib-p)
+    (xa-append-fast exp-ir cb-ir)
+    (let* ((e (xa-lrt-mark-tramp-ir exp-ir t nil))
+           (c (xa-lrt-mark-tramp-ir-from cb-ir t nil (cdr e))))
+      (xa-append-fast (car e) (car c)))))
+
+;; Text offset of the local symbol `nm` in bundle symbols `defs`.
+(def- xa-acr-a64-local-off (defs nm)
+  (cond
+    ((null defs) (error (cat "acr-compile-a64-obj: no local function " nm " in the object")))
+    ((equal (xa-obj-sym-name (car defs)) nm) (xa-obj-sym-off (car defs)))
+    (t (xa-acr-a64-local-off (cdr defs) nm))))
+
+;; Emit an AArch64 ACR object, with `.eh_frame` for a library: a C++ host can throw through its exports. The function that
+;; runs top-level forms gets no FDE. A throw there ends in `std::terminate`, and does not leave the library half started.
+(def- xa-acr-a64-obj-bytes (bundle lib-p apple-p)
+  (let ((obj (if apple-p (xa-obj-macho-emit bundle) (xa-obj-elf-emit bundle)))
+        (stop "rt_lib_run_init_on_tc"))
+    (cond
+      ((not lib-p) obj)
+      (apple-p (xa-dwarf-obj-macho-add-eh-only-syms-but obj (cons (xa-obj-b-locals bundle) (xa-obj-b-globals bundle))
+                 (xa-acr-a64-local-off (xa-obj-b-locals bundle) stop)))
+      (t (xa-dwarf-obj-add-eh-only-but obj stop)))))
 
 ;; Validate external imports of an AArch64 ACR object bundle and emit Mach-O or ELF bytes (with opt-notes when `on-p`).
-(def- xa-acr-a64-obj-emit-fin (bundle opt-rforms0 exts td1 apple-p ffi on-p user-lfuncs modf)
+(def- xa-acr-a64-obj-emit-fin (bundle opt-rforms0 exts td1 lib-p apple-p ffi on-p user-lfuncs modf)
   (let* ((acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 (list "madvise" "_exit")))
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) (xa-obj-x64-str-set acr-exts (xa-obj-allowed-exts-td exts td1))))
-         (obj-res (cons (if apple-p (xa-obj-macho-emit bundle) (xa-obj-elf-emit bundle)) ffi)))
+         (obj-res (cons (xa-acr-a64-obj-bytes bundle lib-p apple-p) ffi)))
     (if on-p (list obj-res user-lfuncs (xa-on-cmod-get-ev modf)) obj-res)))
 
 ;; Wrapper over `xa-acr-compile-a64-obj-td-fpc-on` with opt-notes disabled.

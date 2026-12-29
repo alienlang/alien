@@ -1875,6 +1875,12 @@
       (xa-dwo-m-syms-to-list (cdr syms) (fx+ i 1) rmap
         (xa-cl5 nm (at s 1) (at s 2) (at s 3) (at s 4) acc)))))
 
+;; Encode personality relocations `((section-offset . symbol-index) ...)` of `__eh_frame` as `(count . bytes)`: external,
+;; PC-relative, 4-byte `ARM64_RELOC_POINTER_TO_GOT` (type 7).
+(def- xa-dwo-m-eh-rels (rels acc)
+  (if (null rels) (xa-dwo-m-enc-rel acc)
+    (xa-dwo-m-eh-rels (cdr rels) (cons (cons (car (car rels)) (fx+ (cdr (car rels)) 2097152000)) acc))))
+
 ;; Sort and serialize a Mach-O relocation list `(r_address . r_word1)` into `(count . flat-bytes)`.
 (def- xa-dwo-m-enc-rel (rels)
   (let ((sorted (xa-macho-sort-relocs-desc rels)))
@@ -1906,6 +1912,72 @@
                 (bytes-u64 (at s 2)) (bytes-u64 (at s 3)) (bytes-u32 (at s 4)) (bytes-u32 (at s 5))
                 (bytes-u32 (at s 6)) (bytes-u32 (at s 7)) (bytes-u32 (at s 8)) (xa-obj-elf-zeros-str 12)))
               acc)))))
+
+;; Mark in `m` each symbol index that an external Mach-O relocation in the bytes `rb` names.
+(def- xa-dwo-m-rel-refs (rb p m)
+  (if (fx>= p (string-length rb)) m
+    (let ((w (xa-dwo-rd rb (fx+ p 4) 4)))
+      (xa-dwo-m-rel-refs rb (fx+ p 8) (if (fx= (fxand w 134217728) 0) m (put m (fxand w 16777215) t))))))
+
+;; Rewrite the symbol indices of the external relocations in the bytes `rb` through the map `rn`.
+(def- xa-dwo-m-rel-renum (rb p rn acc)
+  (if (fx>= p (string-length rb)) (bytes-concat (reverse acc))
+    (let ((w (xa-dwo-rd rb (fx+ p 4) 4)))
+      (xa-dwo-m-rel-renum rb (fx+ p 8) rn
+        (cons (if (fx= (fxand w 134217728) 0) (substring rb p (fx+ p 8))
+                (cat (substring rb p (fx+ p 4)) (bytes-u32 (fx+ (fx- w (fxand w 16777215)) (get rn (fxand w 16777215))))))
+          acc)))))
+
+;; Loop of `xa-dwo-m-eh-syms`: `ends` maps a row start to its end, `pm` marks atom starts, `refs` referenced indices.
+(def- xa-dwo-m-eh-syms-loop (syms i starts ends pm refs j rn acc)
+  (if (null syms) (vec (reverse acc) rn (fx- i j))
+    (let* ((s (car syms)) (v (nth 4 s)) (alt-p (and (fx= (nth 1 s) 14) (fx= (nth 2 s) 1) (fx= (fxand (nth 3 s) 512) 512)))
+           (lo (if alt-p (xa-macho-i64v-floor starts v) -1)))
+      (if (and (fx>= lo 0) (fx< lo v) (fx< v (get ends lo)) (not (has pm v)) (not (has refs i)))
+        (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs j rn acc)
+        (xa-dwo-m-eh-syms-loop (cdr syms) (fx+ i 1) starts ends pm refs (fx+ j 1) (put rn i j)
+          (cons (if (and alt-p (has pm v)) (list (nth 0 s) 14 1 (fxand (nth 3 s) 65023) v) s) acc))))))
+
+;; Map each atom start in `matoms` (from index `i`) to t.
+(def- xa-dwo-m-atom-map (matoms i m)
+  (if (fx>= i (i64-vec-len matoms)) m (xa-dwo-m-atom-map matoms (fx+ i 1) (put m (i64-vec-ref matoms i) t))))
+
+;; Map the start of each `(off flen seed)` row to its end.
+(def- xa-dwo-m-row-ends (cf m)
+  (if (null cf) m (xa-dwo-m-row-ends (cdr cf) (put m (car (car cf)) (fx+ (car (car cf)) (cadr (car cf)))))))
+
+;; Fit symbols `(name type sect desc value)` to the unwind rows `cf` of `__eh_frame`: `#(syms index-map drop-count)`. A linker
+;; takes every `__text` symbol for a function, and one without a row marks the code after it as impossible to unwind. So drop
+;; each unreferenced local label inside a row, and make a local label at an atom start a plain alias of that atom.
+(def- xa-dwo-m-eh-syms (syms cf matoms refs)
+  (xa-dwo-m-eh-syms-loop syms 0 (i64-vec-from-list (xa-dwo-m-row-starts cf nil)) (xa-dwo-m-row-ends cf (map))
+    (xa-dwo-m-atom-map matoms 0 (map)) refs 0 (map) nil))
+
+;; Ascending starts of the rows `cf`.
+(def- xa-dwo-m-row-starts (cf acc)
+  (if (null cf) (reverse acc) (xa-dwo-m-row-starts (cdr cf) (cons (car (car cf)) acc))))
+
+;; `LC_DYSYMTAB` bytes `lc` for a symbol table that lost `n` local symbols.
+(def- xa-dwo-m-dysym-less (lc n)
+  (bytes-concat (list (substring lc 0 12) (bytes-u32 (fx- (xa-dwo-rd lc 12 4) n)) (bytes-u32 (fx- (xa-dwo-rd lc 16 4) n))
+                  (substring lc 20 24) (bytes-u32 (fx- (xa-dwo-rd lc 24 4) n)) (substring lc 28 (string-length lc)))))
+
+;; Mark in `m` the symbol indices of the personality relocations `rels`.
+(def- xa-dwo-m-eh-refs (rels m)
+  (if (null rels) m (xa-dwo-m-eh-refs (cdr rels) (put m (cdr (car rels)) t))))
+
+;; Renumber the symbol indices of the personality relocations `rels` through the map `rn`.
+(def- xa-dwo-m-eh-renum (rels rn acc)
+  (if (null rels) (reverse acc)
+    (xa-dwo-m-eh-renum (cdr rels) rn (cons (cons (car (car rels)) (get rn (cdr (car rels)))) acc))))
+
+;; Fit the symbol table to `__eh_frame` rows `cf` (`xa-dwo-m-eh-syms`) and renumber the relocation bytes `tb` and `db`, the
+;; personality relocations `rels` and the `LC_DYSYMTAB` bytes `lc`: `#(syms tb db eh-relocs lc)`.
+(def- xa-dwo-m-eh-fit (syms cf matoms tb db rels lc)
+  (let* ((r (xa-dwo-m-eh-syms syms cf matoms (xa-dwo-m-eh-refs rels (xa-dwo-m-rel-refs db 0 (xa-dwo-m-rel-refs tb 0 (map))))))
+         (rn (at r 1)))
+    (vec (at r 0) (xa-dwo-m-rel-renum tb 0 rn nil) (xa-dwo-m-rel-renum db 0 rn nil)
+      (xa-dwo-m-eh-rels (xa-dwo-m-eh-renum rels rn nil) nil) (xa-dwo-m-dysym-less lc (at r 2)))))
 
 ;; Assemble the rewritten Mach-O 64 object with untouched `__text`/[`__const`]/`__data` bytes, 8 `__DWARF` sections,
 ;; relocations, renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr
@@ -1972,8 +2044,12 @@
          (filesize (fx- ds-end-off hsz))
          (rel0 (xa-macho-align-up ds-end-off 8))
          (rel0-pad (fx- rel0 ds-end-off))
-         (tn (at orig 9)) (tb (at orig 10))
-         (dn (at orig 11)) (db (at orig 12))
+         (sym-list1 (xa-dwo-m-shift-bss-syms sym-list (if (null ro) 3 4) (fx- new-bss-addr bss-addr) nil))
+         (fit (if has-eh (xa-dwo-m-eh-fit sym-list1 (at dw 16) (at dw 17) (at orig 10) (at orig 12) (at dw 15) (at orig 2))
+                (vec sym-list1 (at orig 10) (at orig 12) (cons 0 "") (at orig 2))))
+         (sym-list2 (at fit 0)) (eh-r (at fit 3))
+         (tn (at orig 9)) (tb (at fit 1))
+         (dn (at orig 11)) (db (at fit 2))
          (in-r (at dw 7)) (ln-r (at dw 8)) (rg-r (at dw 9)) (ar-r (at dw 10)) (fr-r (at dw 11)) (lc-r (at dw 12))
          (trel-off (if (fx> tn 0) rel0 0))
          (p1 (fx+ rel0 (string-length tb)))
@@ -1991,9 +2067,10 @@
          (p7 (fx+ p6 (string-length (cdr fr-r))))
          (lcrel-off (if (fx> (car lc-r) 0) p7 0))
          (p8 (fx+ p7 (string-length (cdr lc-r))))
-         (sym-off (xa-macho-align-up p8 8))
-         (sym-pad (fx- sym-off p8))
-         (sym-list2 (xa-dwo-m-shift-bss-syms sym-list (if (null ro) 3 4) (fx- new-bss-addr bss-addr) nil))
+         (ehrel-off (if (fx> (car eh-r) 0) p8 0))
+         (p9 (fx+ p8 (string-length (cdr eh-r))))
+         (sym-off (xa-macho-align-up p9 8))
+         (sym-pad (fx- sym-off p9))
          (nsyms (xa-list-len sym-list2))
          (str-off (fx+ sym-off (fx* nsyms 16)))
          (st-res (xa-macho-build-strtab sym-list2 1 (list (bytes-byte 0)) nil))
@@ -2010,13 +2087,13 @@
                       (vec "__debug_frame" "__DWARF" fr-addr (string-length fr) fr-off 3 frel-off (car fr-r) 33554432)
                       (vec "__debug_loc" "__DWARF" lc-addr (string-length lc) lc-off 0 lcrel-off (car lc-r) 33554432)
                       (vec "__debug_str" "__DWARF" ds-addr (string-length dstr) ds-off 0 0 0 33554432)
-                      (if has-eh (vec "__eh_frame" "__TEXT" eh-addr (string-length eh) eh-off 3 0 0 1744830475) nil)))
-         (hdr (xa-dwo-m-header (at orig 0) (at orig 1) (at orig 2) vmsize filesize (xa-be-leaf-drop-nils sects nil) sym-off nsyms
+                      (if has-eh (vec "__eh_frame" "__TEXT" eh-addr (string-length eh) eh-off 3 ehrel-off (car eh-r) 1744830475) nil)))
+         (hdr (xa-dwo-m-header (at orig 0) (at orig 1) (at fit 4) vmsize filesize (xa-be-leaf-drop-nils sects nil) sym-off nsyms
                 str-off (nth 0 st-res) hsz)))
     (bytes-concat
       (list hdr text (xa-dw-zeros text-pad) ro-bytes (xa-dw-zeros ro-pad) data (xa-dw-zeros d0-pad)
             ab inf ln rg ar (xa-dw-zeros fr-pad) fr lc dstr (xa-dw-zeros eh-pad) eh (xa-dw-zeros lf-pad) (if (null leaf) "" leaf) (xa-dw-zeros rel0-pad)
-            tb db (cdr in-r) (cdr ln-r) (cdr rg-r) (cdr ar-r) (cdr fr-r) (cdr lc-r)
+            tb db (cdr in-r) (cdr ln-r) (cdr rg-r) (cdr ar-r) (cdr fr-r) (cdr lc-r) (cdr eh-r)
             (xa-dw-zeros sym-pad) (xa-macho-nlists-str-loop (nth 2 st-res) nil 0 nil) (nth 1 st-res)))))
 
 ;; Map Mach-O64 ARM64 `__TEXT,__text` `ARM64_RELOC_BRANCH26` (`r_type == 2`) relocation offsets to resolved
@@ -2138,7 +2215,7 @@
            (d0-a (xa-macho-align-up (fx+ data-addr data-sz) 8))
            (ar-end-a (fx+ d0-a (fx+ (string-length ab-b) (fx+ (string-length (at dw0 0)) (fx+ (string-length (at dw0 2)) (fx+ (string-length (at dw0 4)) (string-length (at dw0 6))))))))
            (eh-addr-m (xa-macho-align-up (fx+ (xa-macho-align-up ar-end-a 8) (fx+ (string-length (at fr0 0)) (fx+ (string-length (at dw0 8)) (string-length (at dw0 10))))) 8))
-           (eh-m (if (xa-dwo-has-valid-pers-p mpairs) (at (xa-dw-macho-eh-frame-pers-rel text cf-m eh-addr-m mpairs mrel) 0) ""))
+           (eh-m (if (xa-dwo-has-valid-pers-p mpairs) (xa-dw-macho-eh-frame-pers-rel text cf-m eh-addr-m mpairs mrel) (vec "" 0 0 nil)))
            (rmap (if (and (or (vecp sym-info) (pairp sym-info)) (fx>= n-anc 0))
                    (xa-dwo-m-rename-map si-loc loc-syms n-anc 0 (xa-dwo-rec-map fs (map))
                      (xa-dwo-m-sym-name-set syms (map)) (map))
@@ -2153,7 +2230,7 @@
                       (xa-dwo-rd b 156 4) (xa-dwo-rd b (fx+ 236 rd) 4)))
            (dw (vec ab-b (at dw0 0) (at dw0 2) (at dw0 4) (at dw0 6) (at fr0 0) (at dw0 8)
                     (xa-dwo-m-enc-rel (at dw0 1)) (xa-dwo-m-enc-rel (at dw0 3)) (xa-dwo-m-enc-rel (at dw0 5))
-                    (xa-dwo-m-enc-rel (at dw0 7)) (xa-dwo-m-enc-rel frels) (xa-dwo-m-enc-rel (at dw0 9)) (at dw0 10) eh-m)))
+                    (xa-dwo-m-enc-rel (at dw0 7)) (xa-dwo-m-enc-rel frels) (xa-dwo-m-enc-rel (at dw0 9)) (at dw0 10) (at eh-m 0) (at eh-m 3) cf-m matoms)))
       (xa-dwo-m-assemble orig dw sym-list)))))
 
 ;; ---------------------------------------------------------------------------
@@ -2212,6 +2289,12 @@
 (def xa-dwarf-obj-macho-add-eh-only-file (path) (!fs !try)
   (progn (write-file path (xa-dwarf-obj-macho-add-eh-only (read-file path))) 0))
 
+;; Rewrite ELF64 or Mach-O64 (`macho-p`) object file `path` in place with unwind rows for all functions but `stop`: a name
+;; in ELF64, a `__text` offset in Mach-O64. Raise when that function or the object layout does not fit. Returns 0.
+(def xa-dwarf-obj-add-eh-only-but-file (path macho-p stop) (!fs !try)
+  (let ((b (read-file path)))
+    (progn (write-file path (if macho-p (xa-dwarf-obj-macho-add-eh-only-syms-but b nil stop) (xa-dwarf-obj-add-eh-only-but b stop))) 0)))
+
 ;; Build `cf` (`(off flen seed-kind)` list) for every `.text` function boundary in sorted address list `ks`, each
 ;; clamped to the end of its owning `.text.*` section or Mach-O atom (`bv` bounds, see `xa-dw-bound-end`).
 (def- xa-dwo-eh-only-funcs (ks text-len bv acc)
@@ -2262,13 +2345,13 @@
            (hit (and (fx= bind 0) (has sh2v sh) (fx>= (string-length nm) 12) (equal (substring nm 0 12) "__xa_exp_eh_"))))
       (xa-dwo-elf-exp-pers-pairs (cdr syms) sh2v exp-sym (if hit (cons (cons exp-sym (fx+ (get sh2v sh) (at s 4))) acc) acc)))))
 
-;; Collect `(pers-off . n_value)` pairs for every Mach-O64 local `N_SECT` `__text` symbol prefixed `"l_xa_eh_"` in O(S).
-(def- xa-dwo-macho-exp-pers-pairs (syms pers-off acc)
-  (if (or (null syms) (fx< pers-off 0))
+;; Collect `(pers-idx . n_value)` pairs for every Mach-O64 local `N_SECT` `__text` symbol prefixed `"l_xa_eh_"` in O(S).
+(def- xa-dwo-macho-exp-pers-pairs (syms pers-idx acc)
+  (if (or (null syms) (fx< pers-idx 0))
     acc
     (let* ((s (car syms)) (nm (at s 0))
            (hit (and (fx= (at s 1) 14) (fx= (at s 2) 1) (fx>= (string-length nm) 8) (equal (substring nm 0 8) "l_xa_eh_"))))
-      (xa-dwo-macho-exp-pers-pairs (cdr syms) pers-off (if hit (cons (cons pers-off (at s 4)) acc) acc)))))
+      (xa-dwo-macho-exp-pers-pairs (cdr syms) pers-idx (if hit (cons (cons pers-idx (at s 4)) acc) acc)))))
 
 ;; True when `pairs` contains at least one valid `(pers >= 0 . tgt >= 0)` entry.
 (def- xa-dwo-has-valid-pers-p (pairs)
@@ -2288,15 +2371,22 @@
          (esym (xa-dwo-find-elf-sym-idx syms sh2v "rt_lib_export_eh_personality" 0)))
     (xa-dwo-elf-exp-pers-pairs syms sh2v esym p0)))
 
-;; Collect `(pers-text-off . fn-off)` pairs for Apple ARM64 Mach-O64 shared-rt modules and runtime objects in O(S).
+;; Index in `syms` of the Mach-O64 symbol named `want`, defined (`_` or local `l_` prefix) or undefined (`_`), or `-1`.
+(def- xa-dwo-find-macho-sym-idx (syms want i)
+  (cond
+    ((null syms) -1)
+    ((let ((nm (at (car syms) 0))) (or (equal nm (cat "_" want)) (equal nm (cat "l_" want)))) i)
+    (t (xa-dwo-find-macho-sym-idx (cdr syms) want (fx+ i 1)))))
+
+;; Collect `(pers-sym-idx . fn-off)` pairs for Apple ARM64 Mach-O64 library modules and runtime objects in O(S).
 (def- xa-dwo-macho-pers-pairs (syms)
-  (let* ((p0 (list (cons (xa-dwo-find-macho-sym-off syms "rt_lib_init_eh_personality")
+  (let* ((p0 (list (cons (xa-dwo-find-macho-sym-idx syms "rt_lib_init_eh_personality" 0)
                          (xa-dwo-find-macho-sym-off syms "rt_lib_run_mod_init_on_tc"))
-                   (cons (xa-dwo-find-macho-sym-off syms "rt_lib_shared_attach_eh_personality")
+                   (cons (xa-dwo-find-macho-sym-idx syms "rt_lib_shared_attach_eh_personality" 0)
                          (xa-dwo-find-macho-sym-off syms "rt_lib_shared_attach_tc"))
-                   (cons (xa-dwo-find-macho-sym-off syms "rt_lib_init_park_eh_personality")
+                   (cons (xa-dwo-find-macho-sym-idx syms "rt_lib_init_park_eh_personality" 0)
                          (xa-dwo-find-macho-sym-off syms "rt_lib_init_park_locked"))))
-         (ep (xa-dwo-find-macho-sym-off syms "l_xa_lib_export_eh_pers")))
+         (ep (xa-dwo-find-macho-sym-idx syms "rt_lib_export_eh_personality" 0)))
     (xa-dwo-macho-exp-pers-pairs syms ep p0)))
 
 ;; Find virtual `.text` offset of ELF64 symbol named `want` in parsed `syms` (`sh` in `sh2v`), or `-1`.
@@ -2325,15 +2415,33 @@
           (put m (cdr p) (list "eh"))
           m)))))
 
+;; Drop the `(off flen seed)` entry at `.text` offset `off` from `cf`, so that an unwinder stops there. Raise when no
+;; function starts at `off`: an object that kept this row would let an exception leave the function. Keep all when nil.
+(def- xa-dwo-cf-without (cf off acc)
+  (cond
+    ((null off) cf)
+    ((null cf) (error "eh_frame: the function that must stop an unwinder is not in the object"))
+    ((fx= (car (car cf)) off) (xa-rev-prepend acc (cdr cf)))
+    (t (xa-dwo-cf-without (cdr cf) off (cons (car cf) acc)))))
+
+;; Object `b` that gets no `.eh_frame`, because it has one or its layout is unknown. Raise when `stop` asks for rows.
+(def- xa-dwo-eh-unchanged (b stop)
+  (if (null stop) b (error "eh_frame: cannot add unwind rows to this object layout")))
+
 ;; Append compact `.eh_frame` + `.rela.eh_frame` (zero `.debug_*` sections) to an Alien ELF64 `.o` (single-`.text` or `.text.<sym>`).
 (def xa-dwarf-obj-add-eh-only (b) (!try)
+  (xa-dwarf-obj-add-eh-only-but b nil))
+
+;; `xa-dwarf-obj-add-eh-only` without an FDE for the function named `stop` (nil for none). With `stop`, an object that
+;; lacks that function or cannot take the section is an error.
+(def xa-dwarf-obj-add-eh-only-but (b stop) (!try)
   (let* ((shoff (xa-dwo-rd b 40 8))
          (hs (xa-dwo-shdrs b shoff 0 (xa-dwo-rd b 60 2) nil))
          (names (xa-dwo-sec-names b hs (at (nth (xa-dwo-rd b 62 2) hs) 4) nil))
          (has-eh (fx>= (xa-dwo-find-sec-name names ".eh_frame" 0) 0))
          (ok0 (and (not has-eh) (xa-dwo-layout-ok-p b names)))
          (gc-p (and (not has-eh) (not ok0) (xa-dwo-gc-layout-p b hs names))))
-    (if (not (or ok0 gc-p)) b
+    (if (not (or ok0 gc-p)) (xa-dwo-eh-unchanged b stop)
       (let* ((sc-r (if gc-p (xa-dwo-gc-scan-secs b hs names 0 0 nil nil (map) nil 3)
                      (vec (xa-dwo-sec-data b (nth 1 hs)) nil nil (put (map) 1 0) 3)))
              (text (at sc-r 0)) (vstarts (at sc-r 1)) (tshs (at sc-r 2)) (sh2v (at sc-r 3)) (la (at sc-r 4))
@@ -2343,7 +2451,8 @@
              (sh-shstr (xa-dwo-find-sec-name names ".shstrtab" 0))
              (syms (xa-dwo-syms (xa-dwo-sec-data b (nth sh-sym hs)) (xa-dwo-sec-data b (nth sh-str hs)) 0 nil))
              (ks (xa-obj-elf-sort-ints (map-keys (xa-dwo-code-labels syms sh2v (map)))))
-             (cf (xa-dwo-eh-only-funcs ks (string-length text) (if gc-p vstarts (i64-vec-from-list (list 0))) nil))
+             (cf (xa-dwo-cf-without (xa-dwo-eh-only-funcs ks (string-length text) (if gc-p vstarts (i64-vec-from-list (list 0))) nil)
+                   (if (null stop) nil (xa-dwo-find-elf-sym-off syms sh2v stop)) nil))
              (eh (xa-dw-eh-frame-pers-rel text cf a64 (xa-dwo-elf-pers-pairs syms sh2v)
                    (xa-dwo-text-rel-map b hs sh2v (apply vec syms) a64 (map))))
              (base-secs (xa-dwo-eh-only-copy b hs names 0 nil))
@@ -2353,13 +2462,18 @@
                               (xa-dwo-gc-rela (at eh 3) a64 vstarts tshs 0 la 0 nil)))))
         (xa-dwo-assemble-at (substring b 0 64) (xa-append-fast base-secs eh-secs) sh-shstr)))))
 
-;; Append compact Apple ARM64 `__TEXT,__eh_frame` (zero `__DWARF` sections, zero relocations) to a Mach-O 64 `MH_OBJECT`
+;; Append compact Apple ARM64 `__TEXT,__eh_frame` (zero `__DWARF` sections, relocations only for personalities) to a Mach-O 64 `MH_OBJECT`
 ;; (including leaf-promoted objects carrying `__ALIEN,__leaf`) so `_Unwind_ForcedUnwind` unwinds through generated frames
 ;; without `-g`, using O(F log F) boundary sorting. Optional `sym-info` (`(locals . globals)`) provides bundle function
 ;; starts; `xa-dwo-m-drop-intra-alts` filters intra-function `N_ALT_ENTRY` offsets on both paths.
 (def xa-dwarf-obj-macho-add-eh-only-syms (b sym-info) (!try)
+  (xa-dwarf-obj-macho-add-eh-only-syms-but b sym-info nil))
+
+;; `xa-dwarf-obj-macho-add-eh-only-syms` without an FDE for the function at `__text` offset `stop` (nil for none). With
+;; `stop`, an object that has no function there or cannot take the section is an error.
+(def xa-dwarf-obj-macho-add-eh-only-syms-but (b sym-info stop) (!try)
   (if (or (xa-obj-leaf-twin-bytes-p b) (not (xa-dwo-m-layout-ok-p b)))
-    b
+    (xa-dwo-eh-unchanged b stop)
     (let* ((rd (xa-dwo-m-ro-d b)) (ld (xa-dwo-m-leaf-d b)) (d (fx+ rd ld))
            (text-sz (xa-dwo-rd b 144 8)) (text-off (xa-dwo-rd b 152 4))
            (trel-off (xa-dwo-rd b 160 4)) (n-trel (xa-dwo-rd b 164 4))
@@ -2379,7 +2493,7 @@
            (syms (xa-dwo-m-nlists b sym-off 0 nsyms strtab nil))
            (pers-pairs (xa-dwo-macho-pers-pairs syms))
            (matoms (xa-dwo-m-atom-starts syms nil))
-           (tb (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) ""))
+           (tb0 (if (fx> n-trel 0) (substring b trel-off (fx+ trel-off (fx* n-trel 8))) ""))
            (mrel (if (fx> n-trel 0) (xa-dwo-macho-text-rel-map b trel-off n-trel text (apply vec syms) 0 (map)) nil))
            (lmap0 (if (or (vecp sym-info) (pairp sym-info))
                     (let* ((sl (if (vecp sym-info) (at sym-info 0) (car sym-info)))
@@ -2390,7 +2504,7 @@
            (lmap (at alt-r 0))
            (init-st-m (at alt-r 1))
            (ks (xa-obj-elf-sort-ints (map-keys lmap)))
-           (cf (xa-dwo-m-eh-only-funcs ks text-sz matoms init-st-m nil))
+           (cf (xa-dwo-cf-without (xa-dwo-m-eh-only-funcs ks text-sz matoms init-st-m nil) stop nil))
            (tpad (fx- (if (fx= rd 0) data-addr ro-addr) text-sz))
            (rpad (if (fx= rd 0) 0 (fx- data-addr (fx+ ro-addr ro-sz))))
            (nsects (fx+ 4 (fx+ (if (fx= rd 0) 0 1) (if (fx= ld 0) 0 1))))
@@ -2403,7 +2517,8 @@
            (eh-addr (xa-macho-align-up (fx+ data-addr data-sz) 8))
            (eh-pad (fx- eh-addr (fx+ data-addr data-sz)))
            (eh-off (fx+ data-off2 (fx+ data-sz eh-pad)))
-           (eh (at (xa-dw-macho-eh-frame-pers-rel text cf eh-addr pers-pairs mrel) 0))
+           (ehv (xa-dw-macho-eh-frame-pers-rel text cf eh-addr pers-pairs mrel))
+           (eh (at ehv 0))
            (eh-sz (string-length eh))
            (lf-addr (if (null leaf) (fx+ eh-addr eh-sz) (xa-macho-align-up (fx+ eh-addr eh-sz) 4)))
            (lf-pad (if (null leaf) 0 (fx- lf-addr (fx+ eh-addr eh-sz))))
@@ -2415,12 +2530,15 @@
            (vmsize (fx+ new-bss-addr bss-sz))
            (rel0 (xa-macho-align-up (fx+ hsz filesize) 4))
            (rel0-pad (fx- rel0 (fx+ hsz filesize)))
-           (db (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) ""))
+           (db0 (if (fx> n-drel 0) (substring b drel-off (fx+ drel-off (fx* n-drel 8))) ""))
+           (fit (xa-dwo-m-eh-fit (xa-dwo-m-shift-bss-syms (xa-dwo-m-syms-to-list syms 0 (map) nil)
+                                   (if (fx= rd 0) 3 4) (fx- new-bss-addr bss-addr) nil)
+                  cf matoms tb0 db0 (at ehv 3) (substring b (fx+ 392 d) (fx+ 472 d))))
+           (sym-list (at fit 0)) (tb (at fit 1)) (db (at fit 2)) (eh-r (at fit 3))
            (trel2 (if (fx> n-trel 0) rel0 0)) (drel2 (if (fx> n-drel 0) (fx+ rel0 (string-length tb)) 0))
-           (p2 (fx+ rel0 (fx+ (string-length tb) (string-length db))))
+           (ehrel0 (fx+ rel0 (fx+ (string-length tb) (string-length db))))
+           (p2 (fx+ ehrel0 (string-length (cdr eh-r))))
            (sym-off2 (xa-macho-align-up p2 8)) (sym-pad (fx- sym-off2 p2))
-           (sym-list (xa-dwo-m-shift-bss-syms (xa-dwo-m-syms-to-list syms 0 (map) nil)
-                       (if (fx= rd 0) 3 4) (fx- new-bss-addr bss-addr) nil))
            (nsyms2 (xa-list-len sym-list))
            (str-off2 (fx+ sym-off2 (fx* nsyms2 16)))
            (st-res (xa-macho-build-strtab sym-list 1 (list (bytes-byte 0)) nil))
@@ -2430,13 +2548,13 @@
                           (vec "__data" "__DATA" data-addr data-sz data-off2 data-al drel2 n-drel 0)
                           (vec "__bss" "__DATA" new-bss-addr bss-sz 0 6 0 0 1)
                           (if (null leaf) nil (vec "__leaf" "__ALIEN" lf-addr lsz lf-off 2 0 0 33554432))
-                          (vec "__eh_frame" "__TEXT" eh-addr eh-sz eh-off 3 0 0 1744830475))
+                          (vec "__eh_frame" "__TEXT" eh-addr eh-sz eh-off 3 (if (fx> (car eh-r) 0) ehrel0 0) (car eh-r) 1744830475))
                     nil))
            (hdr (xa-dwo-m-header (xa-dwo-rd b 24 4) (substring b (fx+ 344 d) (fx+ 368 d))
-                  (substring b (fx+ 392 d) (fx+ 472 d)) vmsize filesize sects sym-off2 nsyms2 str-off2 (nth 0 st-res) hsz)))
+                  (at fit 4) vmsize filesize sects sym-off2 nsyms2 str-off2 (nth 0 st-res) hsz)))
       (bytes-concat
         (list hdr text (xa-dw-zeros tpad) ro-bytes (xa-dw-zeros rpad) data (xa-dw-zeros eh-pad) eh
-              (xa-dw-zeros lf-pad) (if (null leaf) "" leaf) (xa-dw-zeros rel0-pad) tb db (xa-dw-zeros sym-pad)
+              (xa-dw-zeros lf-pad) (if (null leaf) "" leaf) (xa-dw-zeros rel0-pad) tb db (cdr eh-r) (xa-dw-zeros sym-pad)
               (xa-macho-nlists-str-loop (nth 2 st-res) nil 0 nil) (nth 1 st-res))))))
 
 (def- xa-dwarf-obj-macho-add-eh-only (b) (!try) (xa-dwarf-obj-macho-add-eh-only-syms b nil))
