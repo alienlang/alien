@@ -161,8 +161,9 @@
       ((23 24 25 27 28 30 57 188 191 203) 37) ((190 205 234 235 236 239 240 248 250) 65) ((19 26 29 237 238) 66)
       ((204 254) 178) (249 106) (else op)))
 
-  ;; Fused address push + 32-bit result load: 189 local.get + i32.load8/16 (op 44..47), 190 i32.const + i32.load. An address
-  ;; that is out of bounds or crosses its natural alignment exits cold, which replays both instructions.
+  ;; Fused address push + 32-bit result load: 189 local.get + i32.load8/16 (op 44..47), 190 i32.const + i32.load. Loads run
+  ;; aligned or unaligned inline (a lane-crossing width-2/4 load reads the next lane); only an out-of-bounds address
+  ;; exits cold, which replays both instructions.
   (defmacro hot-load-addr! (narrow? code st mem msz1 pc sp fp f1 cont cold-exit)
     `(if (fx= ,f1 0) ,cold-exit
        (let* ((off# (cu32 ,code (fx+ ,pc 3))) (a0# (cref ,code (fx+ ,pc 1)))
@@ -175,13 +176,23 @@
                      (,cont (fx+ ,pc 4) (sput-s ,st ,sp v#) (fx+ ,sp 1) (fx- ,f1 1)))
                    ,cold-exit)
                  (let ((b8# (fx= lop# 44)))
-                   (if (and (or b8# (fx= (fxand ea# 1) 0)) (fx< (fx+ ea# (if b8# 1 2)) ,msz1))
-                     (let* ((raw# (fxand (fxshr (i32-vec-ref ,mem (fxshr ea# 2)) (fxshl (fxand ea# 3) 3)) (if b8# 255 65535)))
+                   (if (fx< (fx+ ea# (if b8# 1 2)) ,msz1)
+                     (let* ((wi# (fxshr ea# 2)) (sh# (fxand ea# 3)) (lane# (i32-vec-ref ,mem wi#))
+                            (raw# (if (fx<= (fx+ sh# (if b8# 1 2)) 4)
+                                      (fxand (fxshr lane# (fxshl sh# 3)) (if b8# 255 65535))
+                                      (fxand (fxor (fxshr (fxand lane# 4294967295) 24)
+                                                   (fxshl (fxand (i32-vec-ref ,mem (fx+ wi# 1)) 4294967295) 8)) 65535)))
                             (sign# (case lop# (44 128) (46 32768) (else 0))))
                        (,cont (fx+ ,pc 4) (sput-s ,st ,sp (fx- (fxxor raw# sign#) sign#)) (fx+ ,sp 1) (fx- ,f1 1)))
                      ,cold-exit))))
-            `(if (and (fx= (fxand ea# 3) 0) (fx< (fx+ ea# 4) ,msz1))
-               (let ((v# (i32-vec-ref ,mem (fxshr ea# 2)))) (,cont (fx+ ,pc 4) (sput-s ,st ,sp v#) (fx+ ,sp 1) (fx- ,f1 1)))
+            `(if (fx< (fx+ ea# 4) ,msz1)
+               (let* ((w# (fxshr ea# 2)) (sh# (fxand ea# 3)) (l0# (i32-vec-ref ,mem w#)))
+                 (if (fx= sh# 0)
+                   (,cont (fx+ ,pc 4) (sput-s ,st ,sp l0#) (fx+ ,sp 1) (fx- ,f1 1))
+                   (let* ((sb# (fxshl sh# 3))
+                          (v# (fxand (fxor (fxshr (fxand l0# 4294967295) sb#)
+                                            (fxshl (fxand (i32-vec-ref ,mem (fx+ w# 1)) 4294967295) (fx- 32 sb#))) 4294967295)))
+                     (,cont (fx+ ,pc 4) (sput-s ,st ,sp (fxshr (fxshl v# 29) 29)) (fx+ ,sp 1) (fx- ,f1 1)))))
                ,cold-exit)))))
 
   ;; Compact tail-exit macro delegating cold exits from run-hot to st-exit-fn! (O(1) leaf call on Wasm32).
@@ -472,7 +483,9 @@
             (,cont tgt# (sput-s (sput-s ,st (fx+ dst# 1) hi#) dst# lo#) (fx+ dst# 2) ,f1)))
          (t ,cold-exit))))
 
-  ;; Inline call-free aligned i64.load (41) and narrow i32/i64 loads (44..53) in run-hot (compact shared narrow path).
+  ;; Inline call-free narrow i32/i64 loads (44..53) in run-hot, aligned or unaligned (bounds-checked; a lane-crossing
+  ;; width-2/4 load reads the next lane, which the ea+w<=msz check keeps in bounds). i64.load (41) stays aligned-only
+  ;; (an unaligned address exits cold); i32.store (54) in hot-mem-step! likewise stays aligned-only.
   (defmacro hot-load-op! (code st mem msz1 pc sp op f1 cont cold-exit)
     `(let ((ea# (fx+ (sref ,st (fx- ,sp 1)) (cu32 ,code (fx+ ,pc 1)))))
        (case ,op
@@ -481,14 +494,23 @@
                  (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp hi#) (fx- ,sp 1) lo#) (fx+ ,sp 1) ,f1))
                ,cold-exit))
          ((52 53)
-          (if (and (fx= (fxand ea# 3) 0) (fx< (fx+ ea# 4) ,msz1))
-            (let ((v# (i32-vec-ref ,mem (fxshr ea# 2))))
-              (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp (if (and (fx= ,op 52) (fx< v# 0)) -1 0)) (fx- ,sp 1) v#) (fx+ ,sp 1) ,f1))
+          (if (fx< (fx+ ea# 4) ,msz1)
+            (let* ((w# (fxshr ea# 2)) (sh# (fxand ea# 3)) (l0# (i32-vec-ref ,mem w#)))
+              (if (fx= sh# 0)
+                (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp (if (and (fx= ,op 52) (fx< l0# 0)) -1 0)) (fx- ,sp 1) l0#) (fx+ ,sp 1) ,f1)
+                (let* ((sb# (fxshl sh# 3))
+                       (v# (fxand (fxor (fxshr (fxand l0# 4294967295) sb#)
+                                         (fxshl (fxand (i32-vec-ref ,mem (fx+ w# 1)) 4294967295) (fx- 32 sb#))) 4294967295)))
+                  (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp (if (and (fx= ,op 52) (fx>= v# 2147483648)) -1 0)) (fx- ,sp 1) (fxshr (fxshl v# 29) 29)) (fx+ ,sp 1) ,f1))))
             ,cold-exit))
          (else
-          (let ((b8# (or (fx<= ,op 45) (and (fx>= ,op 48) (fx<= ,op 49)))) (i64# (fx>= ,op 48)))
-            (if (and (or b8# (fx= (fxand ea# 1) 0)) (fx< (fx+ ea# (if b8# 1 2)) ,msz1))
-              (let* ((raw# (fxand (fxshr (i32-vec-ref ,mem (fxshr ea# 2)) (fxshl (fxand ea# 3) 3)) (if b8# 255 65535)))
+          (let ((b8# (fx< (fxand ,op 3) 2)) (i64# (fx>= ,op 48)))
+            (if (fx< (fx+ ea# (if b8# 1 2)) ,msz1)
+              (let* ((wi# (fxshr ea# 2)) (sh# (fxand ea# 3)) (lane# (i32-vec-ref ,mem wi#))
+                     (raw# (if (fx<= (fx+ sh# (if b8# 1 2)) 4)
+                               (fxand (fxshr lane# (fxshl sh# 3)) (if b8# 255 65535))
+                               (fxand (fxor (fxshr (fxand lane# 4294967295) 24)
+                                            (fxshl (fxand (i32-vec-ref ,mem (fx+ wi# 1)) 4294967295) 8)) 65535)))
                      (v# (if (fx= (fxand ,op 1) 0)
                            (if b8# (fx- (fxxor raw# 128) 128) (fx- (fxxor raw# 32768) 32768))
                            raw#)))
@@ -716,25 +738,48 @@
        (,cont-m (fx+ ,pc 1) (i64-store2 ,st (fx- ,sp 4) (,opfn au# bu#)) (fx- ,sp 2) ,mem ,f1)))
   (defmacro mem-sub-arm! (op code st mem msz1 pc sp f1 cont-m cold store?)
     (if store?
-      `(let* ((i64# (fx>= ,op 60)) (w# (if (fx= ,op 62) 4 (if (or (fx= ,op 58) (fx= ,op 60)) 1 2)))
+      `(let* ((i64# (fx>= ,op 60)) (w# (if (fx= ,op 62) 4 (if (fx= (fxand ,op 1) 0) 1 2)))
               (ea# (fx+ (sref ,st (fx- ,sp (if i64# 3 2))) (cu32 ,code (fx+ ,pc 1)))))
-         (if (and (fx= (fxand ea# (fx- w# 1)) 0) (fx< (fx+ ea# w#) ,msz1))
-           (let* ((wi# (fxshr ea# 2)) (v0# (sref-s ,st (fx- ,sp (if i64# 2 1))))
-                  (nw# (if (fx= w# 4) v0#
-                         (let ((sh# (fxshl (fxand ea# 3) 3)) (bm# (if (fx= w# 1) 255 65535)))
-                           (fxshr (fxshl (fxor (fxand (i32-vec-ref ,mem wi#) (fxxor (fxshl bm# sh#) -1))
-                                               (fxshl (fxand v0# bm#) sh#)) 29) 29)))))
-             (,cont-m (fx+ ,pc 2) ,st (fx- ,sp (if i64# 3 2)) (i32-vec-set ,mem wi# nw#) ,f1))
+         (if (fx< (fx+ ea# w#) ,msz1)
+           (let* ((wi# (fxshr ea# 2)) (sh# (fxand ea# 3)) (v0# (sref-s ,st (fx- ,sp (if i64# 2 1)))))
+             (cond
+               ((fx<= (fx+ sh# w#) 4)
+                (let* ((nw# (if (fx= w# 4) v0#
+                                  (let ((shb# (fxshl sh# 3)) (bm# (if (fx= w# 1) 255 65535)))
+                                    (fxshr (fxshl (fxor (fxand (i32-vec-ref ,mem wi#) (fxxor (fxshl bm# shb#) -1))
+                                                        (fxshl (fxand v0# bm#) shb#)) 29) 29)))))
+                  (,cont-m (fx+ ,pc 2) ,st (fx- ,sp (if i64# 3 2)) (i32-vec-set ,mem wi# nw#) ,f1)))
+               ((fx= w# 4)
+                (let* ((sb# (fxshl sh# 3)) (v0u# (fxand v0# 4294967295))
+                       (mlo# (fx- 4294967296 (fxshl 1 sb#))) (mhi# (fx- (fxshl 1 sb#) 1))
+                       (nw0# (fxshr (fxshl (fxor (fxand (i32-vec-ref ,mem wi#) (fxxor mlo# 4294967295))
+                                              (fxand (fxshl v0u# sb#) mlo#)) 29) 29))
+                       (nw1# (fxshr (fxshl (fxor (fxand (i32-vec-ref ,mem (fx+ wi# 1)) (fxxor mhi# 4294967295))
+                                              (fxand (fxshr v0u# (fx- 32 sb#)) mhi#)) 29) 29)))
+                  (,cont-m (fx+ ,pc 2) ,st (fx- ,sp (if i64# 3 2)) (i32-vec-set (i32-vec-set ,mem (fx+ wi# 1) nw1#) wi# nw0#) ,f1)))
+               (t (let* ((v0u# (fxand v0# 4294967295))
+                         (nw0# (fxshr (fxshl (fxor (fxand (i32-vec-ref ,mem wi#) (fxxor (fxshl 255 24) 4294967295))
+                                                (fxshl (fxand v0u# 255) 24)) 29) 29))
+                         (nw1# (fxshr (fxshl (fxor (fxand (i32-vec-ref ,mem (fx+ wi# 1)) (fxxor 255 4294967295))
+                                                (fxand (fxshr v0u# 8) 255)) 29) 29)))
+                    (,cont-m (fx+ ,pc 2) ,st (fx- ,sp (if i64# 3 2)) (i32-vec-set (i32-vec-set ,mem (fx+ wi# 1) nw1#) wi# nw0#) ,f1)))))
            ,cold))
-      `(let* ((i64# (fx>= ,op 48)) (w# (if (fx>= ,op 52) 4 (if (or (fx<= ,op 45) (and i64# (fx<= ,op 49))) 1 2)))
+      `(let* ((i64# (fx>= ,op 48)) (w# (if (fx>= ,op 52) 4 (if (fx< (fxand ,op 3) 2) 1 2)))
               (ea# (fx+ (sref ,st (fx- ,sp 1)) (cu32 ,code (fx+ ,pc 1)))))
-         (if (and (fx= (fxand ea# (fx- w# 1)) 0) (fx< (fx+ ea# w#) ,msz1))
-           (let* ((lane# (i32-vec-ref ,mem (fxshr ea# 2)))
-                  (v# (if (fx= w# 4) lane#
-                        (let ((raw# (fxand (fxshr lane# (fxshl (fxand ea# 3) 3)) (if (fx= w# 1) 255 65535))))
-                          (if (fx= (fxand ,op 1) 0)
-                            (if (fx= w# 1) (fx- (fxxor raw# 128) 128) (fx- (fxxor raw# 32768) 32768))
-                            raw#)))))
+         (if (fx< (fx+ ea# w#) ,msz1)
+           (let* ((wi# (fxshr ea# 2)) (sh# (fxand ea# 3)) (lane# (i32-vec-ref ,mem wi#))
+                  (v# (if (fx<= (fx+ sh# w#) 4)
+                        (if (fx= w# 4) lane#
+                          (let ((raw# (fxand (fxshr lane# (fxshl sh# 3)) (if (fx= w# 1) 255 65535))))
+                            (if (fx= (fxand ,op 1) 0)
+                              (if (fx= w# 1) (fx- (fxxor raw# 128) 128) (fx- (fxxor raw# 32768) 32768))
+                              raw#)))
+                        (if (fx= w# 4)
+                          (fxshr (fxshl (fxand (fxor (fxshr (fxand lane# 4294967295) (fxshl sh# 3))
+                                                  (fxshl (fxand (i32-vec-ref ,mem (fx+ wi# 1)) 4294967295) (fx- 32 (fxshl sh# 3)))) 4294967295) 29) 29)
+                          (let ((raw# (fxand (fxor (fxshr (fxand lane# 4294967295) 24)
+                                                  (fxshl (fxand (i32-vec-ref ,mem (fx+ wi# 1)) 4294967295) 8)) 65535)))
+                            (if (fx= (fxand ,op 1) 0) (fx- (fxxor raw# 32768) 32768) raw#))))))
              (if i64#
                (,cont-m (fx+ ,pc 2) (sput-s (sput-s ,st ,sp (if (and (fx= (fxand ,op 1) 0) (fx< v# 0)) -1 0)) (fx- ,sp 1) v#) (fx+ ,sp 1) ,mem ,f1)
                (,cont-m (fx+ ,pc 2) (sput-s ,st (fx- ,sp 1) v#) ,sp ,mem ,f1)))
@@ -807,8 +852,14 @@
                 (,cont-m (fx+ ,pc 1) (sput ,st (fx- ,sp 2) (mem-alu-fast ,op (sref ,st (fx- ,sp 2)) (sref ,st (fx- ,sp 1)))) (fx- ,sp 1) ,mem ,f1)))))
            (memory (lambda ()
              `((40 (let ((ea# (fx+ (sref ,st (fx- ,sp 1)) (cu32 ,code (fx+ ,pc 1)))))
-                     (if (and (fx= (fxand ea# 3) 0) (fx< (fx+ ea# 4) ,msz1))
-                       (let ((v# (i32-vec-ref ,mem (fxshr ea# 2)))) (,cont-m (fx+ ,pc 2) (sput-s ,st (fx- ,sp 1) v#) ,sp ,mem ,f1))
+                     (if (fx< (fx+ ea# 4) ,msz1)
+                       (let* ((w# (fxshr ea# 2)) (sh# (fxand ea# 3)) (l0# (i32-vec-ref ,mem w#)))
+                         (if (fx= sh# 0)
+                           (,cont-m (fx+ ,pc 2) (sput-s ,st (fx- ,sp 1) l0#) ,sp ,mem ,f1)
+                           (let* ((sb# (fxshl sh# 3))
+                                  (v# (fxand (fxor (fxshr (fxand l0# 4294967295) sb#)
+                                                   (fxshl (fxand (i32-vec-ref ,mem (fx+ w# 1)) 4294967295) (fx- 32 sb#))) 4294967295)))
+                             (,cont-m (fx+ ,pc 2) (sput-s ,st (fx- ,sp 1) (fxshr (fxshl v# 29) 29)) ,sp ,mem ,f1))))
                        ,cold)))
                (41 (let ((ea# (fx+ (sref ,st (fx- ,sp 1)) (cu32 ,code (fx+ ,pc 1)))))
                      (if (and (fx= (fxand ea# 3) 0) (fx< (fx+ ea# 8) ,msz1))
@@ -1097,6 +1148,11 @@
                       (fx+ m 1) (fxshr (fxshl fl 29) 29))
               m (fxshr (fxshl npc 29) 29))))
 
+  ;; Tag-only fallback exit for loop detectors: hot-kstep!/hot-binrec-step! read only lane m+3 when the tag is 0 (and
+  ;; lane m+3 alone when it is 2), so a mismatch needs one store and no st-kres call or npc/fuel writes.
+  (defmacro st-tag0 (st)
+    `(sput-s ,st (fx+ (fx- (i32-vec-len ,st) 8) 3) 0))
+
   ;; One 32-bit ARX step over untagged u64 x and i using compile-time constant shifts k + rk = 32 (lowers to 1-cycle l.rotr32!).
   (defmacro arx-step-c (xv iv k rk)
     `(let ((s# (u64-and (u64+ ,xv ,iv) 4294967295)))
@@ -1176,8 +1232,8 @@
                        (else (arx-dec1-go x0 i0 end k (fx- 32 k))))))
             (st-kres (sput-s (sput-s st (fx+ fp ld) x2) (fx+ fp li) end)
                      (if (fx= end 0) (fx+ pc 22) pc) (fx- fuel (fx* stps 13)) 1))
-          (st-kres st pc fuel 0)))
-      (st-kres st pc fuel 0)))
+          (st-tag0 st)))
+      (st-tag0 st)))
 
   ;; Canonical counted strided aligned i32.load + i32.add reduction leaf (unlocks -O2 SIMD vectorization & BCE!).
   (def- mem-load-add-go ((mem &i32-vec) (i i64) (end i64) (acc i64)) -> i64
@@ -1200,9 +1256,9 @@
                      (acc1 (fxshr (fxshl (mem-load-add-go mem (fx+ w0 i0) (fx+ w0 i1) (sref-s st (fx+ fp ld))) 29) 29)))
                 (st-kres (sput-s (sput-s st (fx+ fp ld) acc1) (fx+ fp li) (fxshr (fxshl i1 29) 29))
                          (if (fx= i1 lim) (fx+ pc 24) pc) (fx- fuel (fx* stps 14)) 1))
-              (st-kres st pc fuel 0)))
-          (st-kres st pc fuel 0)))
-      (st-kres st pc fuel 0)))
+              (st-tag0 st)))
+          (st-tag0 st)))
+      (st-tag0 st)))
 
   ;; Canonical 1-pass write-only AVX-512/AVX2/NEON/Wasm-SIMD128 store: dst[base+i] = pv[i] ^ qv[i] (3 disjoint vecs -> zmm!).
   (def- msx-xor-store ((dst !i32-vec) (pv &i32-vec) (qv &i32-vec) (base i64) (i i64) (n i64)) -> !i32-vec
@@ -1394,19 +1450,19 @@
                       (bind ((rl2 i64) (rh2 i64) (yb3 i64) (i2 i64) (f2d i64))
                             (fp-dec-addmul-go xc c1 yc c2 ic mk 1 fc)
                         (if (fx= f2d fuel)
-                          (st-kres st pc fuel 0)
+                          (st-tag0 st)
                           (let ((dn (fx< f2d 0)) (f2 (if (fx< f2d 0) (fx- -1 f2d) f2d)))
                             (st-kres (sput-s (sput (sput (sput st o rl2) (fx+ o 1) rh2) (fx+ fp ly) yb3) (fx+ fp li) i2)
                                      (if dn (fx+ pc 35) pc) f2 1))))))))
               (bind ((rl i64) (rh i64) (yb2 i64) (i2 i64) (f2d i64))
                     (fp-dec-addmul-go x0 c1 y0 c2 i0 mk step fuel)
                 (if (fx= f2d fuel)
-                  (st-kres st pc fuel 0)
+                  (st-tag0 st)
                   (let ((dn (fx< f2d 0)) (f2 (if (fx< f2d 0) (fx- -1 f2d) f2d)))
                     (st-kres (sput-s (sput (sput (sput st o rl) (fx+ o 1) rh) (fx+ fp ly) yb2) (fx+ fp li) i2)
                              (if dn (fx+ pc 35) pc) f2 1))))))
-          (st-kres st pc fuel 0)))
-      (st-kres st pc fuel 0)))
+          (st-tag0 st)))
+      (st-tag0 st)))
 
   ;; Honest zero-spill 16x-unrolled per-iteration modular accumulator loop for positive non-wrapping range (zero closed-form shortcuts).
   ;; Processes 4x4 sequential groups so at most 4 GPRs are live at once (eliminates all 7 stack spills + 5 callee-saved saves!).
@@ -1455,9 +1511,9 @@
                           (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1)))))
                   (bind ((n2 i64) (acc2 i64) (f2 i64)) (tail2-loop-go n0 acc0 c fuel)
                     (st-kres (sput-s (sput-s st fp n2) (fx+ fp 1) acc2) pc f2 1))))
-              (st-kres st pc fuel 0)))
-          (st-kres st pc fuel 0)))
-      (st-kres st pc fuel 0)))
+              (st-tag0 st)))
+          (st-tag0 st)))
+      (st-tag0 st)))
 
   ;; 5-param zero-spill single-register 5-bit binary-recursion leaf (cfg = cbase | (c1 << 6) | (c2 << 12), 1 <= c1 <= c2 <= cbase < 32).
   ;; Executes every recursive subtree call explicitly without algebraic memoization or DP shortcuts.
@@ -1495,7 +1551,7 @@
     (cond
       ((fx< cur cbase)
        (if (fx< f 7)
-         (st-kres st 0 0 2)
+         (sput-s st (fx+ (fx- (i32-vec-len st) 8) 3) 2)
          (let ((acc2 (fx+ acc cur)) (f2 (fx- f 7)))
            (if (fx= top sp)
              (st-kres st (fxshr (fxshl acc2 29) 29) f2 1)
@@ -1503,11 +1559,11 @@
                (binrec-self-go st nxt acc2 (fx- top 1) sp cbase c1 c2 f2))))))
       ((fx< (fx- cur c2) cbase)
        (if (fx< f 22)
-         (st-kres st 0 0 2)
+         (sput-s st (fx+ (fx- (i32-vec-len st) 8) 3) 2)
          (binrec-self-go st (fx- cur c1) (fx+ acc (fx- cur c2)) top sp cbase c1 c2 (fx- f 22))))
       (t
        (if (fx< f 15)
-         (st-kres st 0 0 2)
+         (sput-s st (fx+ (fx- (i32-vec-len st) 8) 3) 2)
          (binrec-self-go (sput-s st top (fx- cur c2)) (fx- cur c1) acc (fx+ top 1) sp cbase c1 c2 (fx- f 15))))))
 
   ;; Out-of-line detector + runner for op 206 + op 246 + op 201 + op 249 self-binary-recursion (tag: 0=fallback, 1=ok, 2=oom).
@@ -1542,12 +1598,12 @@
               (cond
                 ((and (fx>= cbase 1) (fx< arg 32) (fx<= (fx- arg (fx+ cbase m-off)) (fx* 11 hi-c)))
                  (bind ((res i64) (fl2 i64)) (binrec-reg5-go arg 0 0 (fxor cbase (fxor (fxshl lo-c 6) (fxshl hi-c 12))) fuel)
-                   (if (fx< fl2 0) (st-kres st 0 0 2) (st-kres st res fl2 1))))
+                   (if (fx< fl2 0) (sput-s st (fx+ (fx- (i32-vec-len st) 8) 3) 2) (st-kres st res fl2 1))))
                 ((fx<= (fx+ sp (fx+ arg 1)) (fx- (i32-vec-len st) 8))
                  (binrec-self-go st arg 0 sp sp cbase lo-c hi-c fuel))
-                (t (st-kres st pc fuel 0))))
-            (st-kres st pc fuel 0)))
-        (st-kres st pc fuel 0))))
+                (t (st-tag0 st))))
+            (st-tag0 st)))
+        (st-tag0 st))))
 
   ;; Precomputes a packed 41-bit descriptor (imm_u32 | (alu << 32) | (self_rhs << 40)) for 1-arg i32->i32 single-ALU leaf
   ;; functions (op 226/241/245/252 + op 10 return 1 1), or -1 if not a 1-arg leaf (cached once at instantiation!).
