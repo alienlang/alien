@@ -1,0 +1,296 @@
+;;; Tier-2 adversarial AMPK runtime packer boundaries. Real GGUF packer plus
+;;; compiled native opener and hash verifier, no source-text grep.
+(module runtime.packer_rt_adv
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_plan_check :as pc)
+  (import mlm_fixture_lib :as fx)
+  (import compress_xxh :as xx)
+  (import mlm_test_common :as tc)
+  (import sh :as sh)
+  (import str :as s)
+  (export run)
+
+  ;; Zero the stored XXH64, hash the whole file, then patch the digest.
+  (def- recompute-hash ((pkg str)) -> str
+    (let* ((z (bytes-patch-u32 (bytes-patch-u32 pkg 56 0) 60 0))
+           (h (xx/xxh64 z))
+           (lo (mod h 4294967296)))
+      (bytes-patch-u32 (bytes-patch-u32 z 56 lo) 60 (/ (- h lo) 4294967296))))
+
+  ;; True when the Alien container checker rejects pkg with rule want.
+  (def- rejects-with ((pkg str) (want i64)) -> bool
+    (let ((v (ac/check-package pkg nil)))
+      (and (fx= (ac/verdict-status v) 2) (fx= (ac/verdict-check v) want))))
+
+  ;; Report one container case; 0 when rejected with want, else 1.
+  (def- expect-reject ((label str) (pkg str) (want i64)) -> i64 !io
+    (if (rejects-with pkg want)
+      0
+      (let ((v (ac/check-package pkg nil)))
+        (print-err (cat "[FAIL] packer-rt-adv " (cat label (cat ": want rule " (cat (str want) (cat ", got " (fx/vline v)))))))
+        1)))
+
+  ;; Valid control must be accepted by the Alien container checker.
+  (def- expect-accept ((label str) (pkg str)) -> i64 !io
+    (if (ac/v-ok-p (ac/check-package pkg nil))
+      0
+      (progn (print-err (cat "[FAIL] packer-rt-adv " (cat label ": valid package rejected"))) 1)))
+
+  ;; File offset of the TENSORS section in a valid package.
+  (def- tensors-off ((pkg str)) -> i64
+    (ad/u64-at pkg (fx/slot 1 8)))
+
+  ;; Shared immutable corruptions, defined once for Alien and native checks.
+  (def- dup-of ((base str)) -> str
+    (recompute-hash (fx/p32 base (fx/slot 1 0) 1)))
+  (def- trunc-of ((base str)) -> str
+    (sub base 0 1000))
+  (def- bad-offset-of ((base str)) -> str
+    (let ((off (ad/u64-at base (fx/slot 1 8))))
+      (recompute-hash (fx/p64 base (fx/slot 1 8) (fx+ off 64)))))
+  (def- align-of ((base str)) -> str
+    (recompute-hash (fx/p32 base (fx/slot 1 24) 5)))
+  (def- quant-of ((base str)) -> str
+    (let ((to (tensors-off base)))
+      (recompute-hash (fx/p16 base (fx+ to (fx+ 16 6)) 1))))
+  (def- size-of ((base str)) -> str
+    (let* ((to (tensors-off base))
+           (qs (ad/u64-at base (fx+ to (fx+ 16 40)))))
+      (recompute-hash (fx/p64 base (fx+ to (fx+ 16 40)) (fx+ qs 1)))))
+  (def- tensor-align-of ((base str)) -> str
+    (let* ((to (tensors-off base))
+           (qo (ad/u64-at base (fx+ to (fx+ 16 32)))))
+      (recompute-hash (fx/p64 base (fx+ to (fx+ 16 32)) (fx+ qo 1)))))
+  (def- span-of ((base str)) -> str
+    (let* ((to (tensors-off base))
+           (ns (ad/u32 base (fx+ to 4))))
+      (recompute-hash (fx/p32 base (fx+ to (fx+ 16 12)) ns))))
+  (def- overlap-of ((base str)) -> str
+    (let* ((to (tensors-off base))
+           (e2 (fx+ to (fx+ 16 (fx* 64 2))))
+           (qo (ad/u64-at base (fx+ e2 32))))
+      (recompute-hash (fx/p64 base (fx+ e2 48) (fx+ qo 64)))))
+  (def- tensor-id-of ((base str)) -> str
+    (let ((to (tensors-off base)))
+      (recompute-hash (fx/p32 base (fx+ to 16) 1))))
+  (def- checksum-of ((base str)) -> str
+    (fx/set-byte base 56 (fxxor (byte base 56) 1)))
+
+  ;; Duplicate META section kind, want KIND_DUPLICATE (25).
+  (def- case-duplicate ((base str)) -> i64 !io
+    (expect-reject "duplicate" (dup-of base) 25))
+  ;; Truncated file, want FILE_SIZE (5).
+  (def- case-truncation ((base str)) -> i64 !io
+    (expect-reject "truncation" (trunc-of base) 5))
+  ;; TENSORS offset past align_up, want PLACEMENT (28).
+  (def- case-bad-offset ((base str)) -> i64 !io
+    (expect-reject "bad-offset" (bad-offset-of base) 28))
+  ;; Slot alignment exponent below 6, want SLOT_ALIGN (23).
+  (def- case-alignment ((base str)) -> i64 !io
+    (expect-reject "alignment" (align-of base) 23))
+  ;; Patch entry 0 layout to 1 for F32, want TENSOR_TYPE (62).
+  (def- case-quant-layout ((base str)) -> i64 !io
+    (expect-reject "invalid-quant-layout" (quant-of base) 62))
+  ;; Tensor 0 quant size plus one, want TENSOR_SIZE (64).
+  (def- case-size-mismatch ((base str)) -> i64 !io
+    (expect-reject "size-mismatch" (size-of base) 64))
+  ;; Tensor 0 quant offset plus one, want TENSOR_ALIGN (65).
+  (def- case-tensor-align ((base str)) -> i64 !io
+    (expect-reject "tensor-align" (tensor-align-of base) 65))
+  ;; Tensor 0 span equals span count, want TENSOR_SPAN (66).
+  (def- case-span-index ((base str)) -> i64 !io
+    (expect-reject "span-index" (span-of base) 66))
+  ;; Layout-1 tensor scale overlaps quant, want TENSOR_OVERLAP (69).
+  (def- case-overlap ((base str)) -> i64 !io
+    (expect-reject "overlap" (overlap-of base) 69))
+  ;; Tensor 0 id changed to 1, want TENSOR_ID (61).
+  (def- case-tensor-id ((base str)) -> i64 !io
+    (expect-reject "tensor-id" (tensor-id-of base) 61))
+
+  ;; Role 0 bound buffer one byte too small, want ROLE_SIZE (109).
+  (def- case-role-size ((base str)) -> i64 !io
+    (let* ((parts (fx/parts4 base))
+           (pre (car parts))
+           (ten (cadr parts))
+           (pl (car (cdr (cdr parts))))
+           (mp0 (car (cdr (cdr (cdr parts)))))
+           (sz (ad/u64-at mp0 32))
+           (mp (fx/p64 mp0 32 (fx- sz 1)))
+           (v (pc/check-plan-full pre ten pl mp)))
+      (if (and (fx= (ac/verdict-status v) 2) (fx= (ac/verdict-check v) 109))
+        0
+        (progn (print-err (cat "[FAIL] packer-rt-adv role-size: want rule 109, got " (fx/vline v))) 1))))
+
+  ;; Checksum flip must still be accepted by the Alien checker (hash is native-only).
+  (def- case-checksum-alien ((base str)) -> i64 !io
+    (expect-accept "checksum" (checksum-of base)))
+
+  ;; First six Alien container cases.
+  (def- alien-part-one ((base str)) -> i64 !io
+    (fx+ (expect-accept "valid-control" base)
+      (fx+ (case-duplicate base)
+        (fx+ (case-truncation base)
+          (fx+ (case-bad-offset base)
+            (fx+ (case-alignment base) (case-quant-layout base)))))))
+  ;; Remaining Alien container and plan cases.
+  (def- alien-part-two ((base str)) -> i64 !io
+    (fx+ (case-size-mismatch base)
+      (fx+ (case-tensor-align base)
+        (fx+ (case-span-index base)
+          (fx+ (case-overlap base)
+            (fx+ (case-tensor-id base)
+              (fx+ (case-role-size base) (case-checksum-alien base))))))))
+
+  ;; Native probe source with two entry points: open exercises ampk_open_path_raw
+  ;; via ml_mobile.rt, verify exercises ampk_verify_hash directly. Structural
+  ;; corruptions are tested through open so they prove the opener itself rejects
+  ;; them, not just the hash prefix check. Checksum is tested through verify
+  ;; because open does not verify the hash.
+  (def- probe-source () -> str
+    (bytes-concat
+      (list "(import ml_mobile.rt :as rt)\n"
+            "(import rt_ffi_common :as fc)\n"
+            "(extern-c c-verify \"ampk_verify_hash\" ((rd c-ptr) (err c-ptr)) -> i32)\n"
+            "(def- run-open ((path str)) -> i64 (!io !ffi)\n"
+            "  (let ((h (rt/rt-open path 0 0 1 268435456 t)))\n"
+            "    (if (fx> h 0) (progn (rt/rt-close h) (print \"open_ok=1\") 0)\n"
+            "      (let ((e (rt/rt-last-error)))\n"
+            "        (progn (print (cat \"open_ok=0 open rc=\" (cat (str (car e)) (cat \" msg=\" (cdr e))))) 1)))))\n"
+            "(def- run-verify ((path str)) -> i64 (!io !ffi !fs)\n"
+            "  (let* ((sf (fc/slurp-file path)) (raw (car sf)) (fsz (cdr sf)))\n"
+            "    (if (= raw 0) (progn (print \"verify_ok=0 slurp\") 1)\n"
+            "      (let* ((sc (fc/xalloc 32)) (rd (fc/xalloc 32)) (er (fc/xalloc 16)))\n"
+            "        (progn (fc/init-seq-reader sc rd raw fsz)\n"
+            "          (let ((vr (c-verify rd er)))\n"
+            "            (let ((code (ffi-read-i32 er 0)) (msg (fc/err-msg er)))\n"
+            "              (progn (fc/xfree er) (fc/xfree rd) (fc/xfree sc) (fc/xfree raw)\n"
+            "                (if (fx= vr 0) (progn (print \"verify_ok=1\") 0)\n"
+            "                  (progn (print (cat \"verify_ok=0 hash rc=\" (cat (str code) (cat \" msg=\" msg)))) 1))))))))))\n")))
+
+  ;; Probe main dispatches on mode open or verify; anything else is usage 2.
+  (def- probe-main () -> str
+    (bytes-concat
+      (list "(def xa-cli-main () -> i64 (!io !ffi !fs)\n"
+            "  (let ((a (sys-argv)))\n"
+            "    (cond ((fx< (len a) 3) (progn (print-err \"usage\") 2))\n"
+            "          ((equal (cadr (cdr a)) \"open\") (run-open (cadr a)))\n"
+            "          ((equal (cadr (cdr a)) \"verify\") (run-verify (cadr a)))\n"
+            "          (t (progn (print-err \"usage\") 2)))))\n")))
+
+  ;; Build libampk.a plus the probe binary. Returns (path . fails): path is the
+  ;; binary on success, "" when the toolchain is missing (skip), fails is 1 only
+  ;; when the toolchain exists but the build failed so run propagates the failure.
+  (def- build-probe ((dir str) (rt-al str)) -> (pair str i64) (!io !fs !fs-ro !exec)
+    (let ((mk (sh/sys-which "make")) (cc (sh/sys-which "cc")) (tgt (tc/host-alien-target)))
+      (cond
+        ((null mk) (progn (print "[SKIP] packer rt adv native opener: make not found") (cons "" 0)))
+        ((null cc) (progn (print "[SKIP] packer rt adv native opener: cc not found") (cons "" 0)))
+        ((equal tgt "") (progn (print "[SKIP] packer rt adv native opener: unsupported host target") (cons "" 0)))
+        (t (let* ((arch (cat dir "/adv-archive"))
+                  (mkr (sh/exec-cmd (list mk (cat "MLM_BUILD=" arch) "ml-mobile-runtime") ""))
+                  (src (cat dir "/adv_open_probe.aln"))
+                  (_w (write-file src (cat (probe-source) (probe-main))))
+                  (bin (cat dir "/adv_open_probe"))
+                  (rtd (sh/dirname rt-al))
+                  (al (if (fx= (at mkr 0) 0)
+                        (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" rtd
+                                           "--strict-types" "--caps" "ffi,io,fs"
+                                           "--file" src "--link-exe" bin
+                                           "--link-lib" "ampk" "--link-dir" arch "--link-lib" "pthread") "")
+                        mkr)))
+             (if (fx= (at al 0) 0)
+               (cons bin 0)
+               (progn (print-err (cat "[FAIL] packer-rt-adv probe build: " (cat (at al 1) (at al 2))))
+                      (cons "" 1))))))))
+
+  ;; Run probe on path in mode; returns ExecResult #(rc stdout stderr).
+  (def- probe-exec ((probe str) (path str) (mode str)) -> (tuple i64 str str) (!io !exec)
+    (sh/exec-cmd (list probe path mode) ""))
+
+  ;; True when the probe stdout contains needle. Used for exact diagnostics.
+  (def- out-contains-p ((r (tuple i64 str str)) (needle str)) -> bool
+    (s/contains (at r 1) needle))
+
+  ;; True when rc is exactly want and is a normal exit, not a signal (>=128),
+  ;; launch failure (127), or usage error (2). Signal and launch codes fail.
+  (def- normal-rc-p ((rc i64) (want i64)) -> bool
+    (and (fx= rc want) (fx< rc 128) (not (fx= rc 127)) (not (fx= rc 2))))
+
+  ;; Valid opener control must exit 0 with open_ok=1 diagnostic.
+  (def- probe-open-accepts-p ((probe str) (path str)) -> bool (!io !exec)
+    (let ((r (probe-exec probe path "open")))
+      (and (normal-rc-p (at r 0) 0) (out-contains-p r "open_ok=1"))))
+
+  ;; Valid verify control must exit 0 with verify_ok=1 diagnostic.
+  (def- probe-verify-accepts-p ((probe str) (path str)) -> bool (!io !exec)
+    (let ((r (probe-exec probe path "verify")))
+      (and (normal-rc-p (at r 0) 0) (out-contains-p r "verify_ok=1"))))
+
+  ;; Opener rejection must exit exactly 1 with open stage and native message.
+  (def- probe-open-rejects-p ((probe str) (path str) (want-msg str)) -> bool (!io !exec)
+    (let ((r (probe-exec probe path "open")))
+      (and (normal-rc-p (at r 0) 1)
+           (out-contains-p r "open_ok=0 open")
+           (out-contains-p r want-msg))))
+
+  ;; Verify rejection must exit exactly 1 with hash stage and native message.
+  (def- probe-verify-rejects-p ((probe str) (path str) (want-msg str)) -> bool (!io !exec)
+    (let ((r (probe-exec probe path "verify")))
+      (and (normal-rc-p (at r 0) 1)
+           (out-contains-p r "verify_ok=0 hash")
+           (out-contains-p r want-msg))))
+
+  ;; One native opener rejection case with a named FAIL line.
+  (def- opener-case ((probe str) (dir str) (label str) (pkg str) (want-msg str)) -> i64 (!io !fs !exec)
+    (let ((path (cat dir (cat "/adv-" (cat label ".ampk")))))
+      (write-file path pkg)
+      (if (probe-open-rejects-p probe path want-msg)
+        0
+        (progn (print-err (cat "[FAIL] packer-rt-adv opener rejects " label " with " want-msg)) 1))))
+
+  ;; One native verify rejection case with a named FAIL line.
+  (def- verify-case ((probe str) (dir str) (label str) (pkg str) (want-msg str)) -> i64 (!io !fs !exec)
+    (let ((path (cat dir (cat "/adv-verify-" (cat label ".ampk")))))
+      (write-file path pkg)
+      (if (probe-verify-rejects-p probe path want-msg)
+        0
+        (progn (print-err (cat "[FAIL] packer-rt-adv verify rejects " label " with " want-msg)) 1))))
+
+  ;; Native checks: five structural cases through open plus one checksum through
+  ;; verify, sharing the same corruptions as the Alien checks.
+  (def- opener-checks ((dir str) (probe str) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((valid (cat dir "/adv-valid.ampk")))
+      (write-file valid base)
+      (cond
+        ((not (probe-open-accepts-p probe valid))
+         (progn (print-err "[FAIL] packer-rt-adv opener valid control: want open_ok=1") 1))
+        ((not (probe-verify-accepts-p probe valid))
+         (progn (print-err "[FAIL] packer-rt-adv verify valid control: want verify_ok=1") 1))
+        (t
+         (fx+ (opener-case probe dir "duplicate" (dup-of base) "prefix validation failed")
+           (fx+ (opener-case probe dir "truncation" (trunc-of base) "invalid package file size")
+             (fx+ (opener-case probe dir "bad-offset" (bad-offset-of base) "prefix validation failed")
+               (fx+ (opener-case probe dir "alignment" (align-of base) "prefix validation failed")
+                 (fx+ (opener-case probe dir "size-mismatch" (size-of base) "TENSORS validation failed")
+                   (verify-case probe dir "checksum" (checksum-of base) "XXH64 hash mismatch"))))))))))
+
+  ;; Run every adversarial case; dir hosts the native opener build.
+  (def run ((dir str) (rt-al str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((base (fx/base-package))
+           (alien-fails (fx+ (alien-part-one base) (alien-part-two base))))
+      (if (fx> alien-fails 0)
+        alien-fails
+        (let* ((bp (build-probe dir rt-al))
+               (probe (car bp))
+               (bfail (cdr bp)))
+          (cond
+            ((fx> bfail 0) bfail)
+            ((equal probe "")
+             (print "[PASS] packer rt adv: 12 Alien boundary cases (native opener+verify skipped)")
+             (tc/skip-mark))
+            (t (let ((of (opener-checks dir probe base)))
+                 (if (fx= of 0)
+                   (progn (print "[PASS] packer rt adv: 12 Alien plus 5 native opener plus 1 native verify boundary cases") 0)
+                   of)))))))))
