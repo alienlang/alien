@@ -1,0 +1,413 @@
+;;; tests/db/power/power_disk_helpers.aln -- The disk model of power_fail_test: a recorded run, and what a disk may hold
+;;; when the power fails at any moment of it.
+;;;
+;;; An event is one system call of an strace log. The model keeps, for each file, the bytes that are on the disk, the bytes
+;;; that a process reads (the page cache) and the writes between the two:
+;;; - A sync that succeeds brings the page cache to the disk, except for lost pages.
+;;; - A sync that fails loses the pages of the unsynced writes: they count as clean, so that later syncs do not write them
+;;;   either, until a write touches them again. A process goes on reading them. ext4 and XFS are documented to do this.
+;;; - A name (create, rename, unlink) is on the disk after an fsync of the folder. When that fails, the name stays unsynced
+;;;   until a later fsync of the folder succeeds: a journal keeps it, or refuses every later write.
+;;; - The length of a file is not one of its pages: it can reach the disk without the bytes, which then read as zeros. A cut
+;;;   brings no lost page back, the bytes behind it never come back, and nothing written after it is there without it. A sync
+;;;   that fails keeps the new length and the cut unsynced.
+;;; Folders above the store are taken as synced. strace records every call of every thread with the paths of its fds. A call
+;;; that names the store, by a path or an fd, and that the model does not know, is an error, never ignored.
+;;; Limits: a shared mapping that is only partly unmapped, or moved with mremap, could become writable unseen (lib/db maps whole
+;;; files, read-only). An fd that one thread closes while another gets the same number can cause a false alarm, no silent pass.
+
+(module power_disk_helpers
+  (import str :as s)
+  (export Ev ev-call ev-fd ev-rc parse-trace strace-args hex
+          Disk disk-new disk-with disk-step disk-failed disk-tried disk-acks image-lens
+          KINDS image cached mix target no-numbers show-ev says pending-p state-key)
+
+  ;; One call: its name, the fd or -1, up to two paths, an offset or length, flags or written bytes, the result, and whether
+  ;; it names the store.
+  (struct Ev (call str) (fd i64) (path str) (path2 str) (num i64) (data str) (rc i64) (ours bool))
+
+  ;; A write of data at off, or with cut the change of the length to off.
+  (struct Op (cut bool) (off i64) (data str))
+  ;; A file: bytes on the disk, bytes in the page cache, unsynced operations (newest first), lost pages.
+  ;; low is the shortest length that it was cut to since the last sync that succeeded.
+  (struct Ino (disk str) (mem str) (ops (list Op)) (lost (list i64)) (low i64))
+  ;; Names of the folder: as processes see them, on the disk, and after each unsynced operation (newest first).
+  (struct Names (live (map str i64)) (disk (map str i64)) (pend (list (map str i64))))
+  ;; What the workload said: the last commit it began, and the acknowledged ones (newest first).
+  (struct Told (tried i64) (acks (list i64)))
+  ;; root is the folder of the store; fds maps an open fd to its file, 0 for the folder; app holds the fds in append mode;
+  ;; maps the shared mappings of files of the store, address and length.
+  (struct Disk (root str) (names Names) (files (map i64 Ino)) (fds (map i64 i64)) (app (map i64 bool)) (told Told) (failed bool) (maps (list (pair i64 i64))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The strace log
+  ;; ---------------------------------------------------------------------------
+
+  ;; The options of strace for a recording into log: all calls, all threads, paths of fds, strings in hex. io_uring is off,
+  ;; because strace does not see what a ring writes.
+  (def strace-args ((log str)) -> (list str) (list "strace" "-f" "-y" "-qq" "-xx" "-s" "40000000" "-o" log "-e" "inject=io_uring_setup:error=ENOSYS"))
+
+  ;; The value of a hex digit in lower case.
+  (def- nibble ((c i64)) -> i64 (if (fx>= c 97) (fx- c 87) (fx- c 48)))
+
+  ;; The bytes of line[p..q), written as \x00 each.
+  (def- unhex ((line str) (p i64) (q i64)) -> str
+    (let ((n (fx/ (fx- q p) 4))) (bytes-from-tvec (unhex-loop (u8-vec-make n 0) line (fx+ p 2) 0 n) 0 n)))
+  (def- unhex-loop ((out !u8-vec) (line str) (p i64) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) out
+      (unhex-loop (u8-vec-set out i (fx+ (fx* 16 (nibble (byte line p))) (nibble (byte line (fx+ p 1))))) line (fx+ p 4) (fx+ i 1) n)))
+
+  ;; The decimal number at p of line, with a minus sign or not, or none.
+  (def- num-at ((line str) (p i64) (none i64)) -> i64
+    (let* ((neg (and (fx< p (len line)) (fx= (byte line p) 45))) (a (if neg (fx+ p 1) p)))
+      (if (not (digit-at? line a)) none (let ((v (digits line a 0))) (if neg (fx- 0 v) v)))))
+  (def- digit-at? ((line str) (p i64)) -> bool
+    (and (fx< p (len line)) (fx>= (byte line p) 48) (fx<= (byte line p) 57)))
+  (def- digits ((line str) (p i64) (acc i64)) -> i64
+    (if (digit-at? line p) (digits line (fx+ p 1) (fx+ (fx* acc 10) (fx- (byte line p) 48))) acc))
+
+  ;; The start of the last argument of line[..end), behind the last ", ".
+  (def- last-arg ((line str) (p i64)) -> i64
+    (cond ((fx<= p 0) 0) ((and (fx= (byte line p) 32) (fx= (byte line (fx- p 1)) 44)) (fx+ p 1)) (t (last-arg line (fx- p 1)))))
+
+  ;; True for a call that matters although it does not name the store: what the program says, a sync of a folder above, and
+  ;; what could change a mapped file or go on in a second process.
+  (def- general? ((call str)) -> bool
+    (not (null (member call (list "write" "fdatasync" "fsync" "close" "openat" "mmap" "mprotect" "munmap" "io_uring_setup" "clone" "clone3" "fork" "vfork")))))
+
+  ;; One line without its thread as an event, or none. Strings and paths are written in hex only, so the first ")" ends the
+  ;; arguments and the first quotes are the first string.
+  (def- parse-line ((line str) (root-hex str)) -> (list Ev)
+    (let* ((a (string-find line "(" 0)) (call (if (fx< a 0) "" (sub line 0 a))) (ours (fx>= (string-find line root-hex 0) 0)))
+      (cond ((and (not ours) (not (general? call))) nil)
+            (t (let* ((z (string-find line ")" a)) (r (if (fx< z 0) -1 (string-find line "= " z))))
+                 (if (fx< r 0) (error (cat "power_disk: unreadable strace line: " (sub line 0 (if (fx> (len line) 200) 200 (len line)))))
+                   (let* ((q1 (string-find line "\"" a)) (q2 (if (fx< q1 0) -1 (string-find line "\"" (fx+ q1 1))))
+                          (q3 (if (fx< q2 0) -1 (string-find line "\"" (fx+ q2 1)))) (q4 (if (fx< q3 0) -1 (string-find line "\"" (fx+ q3 1))))
+                          (in (and (fx>= q1 0) (fx< q1 z))) (one (if (and in (fx>= q2 0)) (unhex line (fx+ q1 1) q2) ""))
+                          (writes (or (equal call "write") (equal call "pwrite64"))) (rest (sub line (fx+ (if in q2 a) 1) z)))
+                     (list (make-ev call (num-at line (fx+ a 1) -1) (if writes "" one) (if (or (fx< q4 0) (fx> q3 z)) "" (unhex line (fx+ q3 1) q4))
+                              (num-at line (last-arg line (fx- z 1)) -1) (if writes one rest) (result-at line (fx+ r 2)) ours)))))))))
+  ;; A result in decimal, or an address in hex.
+  (def- result-at ((line str) (p i64)) -> i64 (if (fx= (string-find line "0x" p) p) (hex-at line (fx+ p 2) 0) (num-at line p -1)))
+  (def- hex-at ((line str) (p i64) (acc i64)) -> i64
+    (if (or (fx>= p (len line)) (not (or (digit-at? line p) (and (fx>= (byte line p) 97) (fx<= (byte line p) 102))))) acc
+      (hex-at line (fx+ p 1) (fx+ (fx* acc 16) (nibble (byte line p))))))
+
+  ;; The events of a log for the store root, in order. A call that another thread interrupts has two lines. It counts where it
+  ;; ends, but a sync where it begins: a write that ends while the sync runs is not surely part of it.
+  (def parse-trace ((text str) (root str)) -> (list Ev) (parse-lines (s/split-lines text) (hex root) (map) nil (map) 0))
+  (def hex ((x str)) -> str (hex-of x 0 ""))
+  (def- hex-of ((x str) (p i64) (acc str)) -> str
+    (if (fx>= p (len x)) acc
+      (let ((c (byte x p)) (d "0123456789abcdef")) (hex-of x (fx+ p 1) (cat acc "\\x" (sub d (fxshr c 4) (fx+ (fxshr c 4) 1)) (sub d (fxand c 15) (fx+ (fxand c 15) 1)))))))
+  (def- after-pid ((line str) (p i64)) -> i64 (if (or (digit-at? line p) (and (fx< p (len line)) (fx= (byte line p) 32))) (after-pid line (fx+ p 1)) p))
+  (def- parse-lines ((lines (list str)) (root-hex str) (open (map i64 (pair str i64))) (acc (list (pair i64 (list Ev)))) (late (map i64 (list Ev))) (n i64)) -> (list Ev)
+    (if (null lines) (settle acc late nil)
+      (let* ((line (car lines)) (pid (num-at line 0 -1)) (p (after-pid line 0)) (body (sub line p (len line))) (cut (string-find body "<unfinished ...>" 0)))
+        (cond ((or (equal body "") (s/starts-with body "---") (s/starts-with body "+++")) (parse-lines (cdr lines) root-hex open acc late n))
+              ((fx>= cut 0)
+               (let ((sync (or (s/starts-with body "fdatasync(") (s/starts-with body "fsync("))))
+                 (parse-lines (cdr lines) root-hex (put open pid (cons (sub body 0 cut) (if sync n -1))) (if sync (cons (cons n nil) acc) acc) late (fx+ n 1))))
+              ((s/starts-with body "<... ")
+               (let* ((o (get-or open pid (cons "" -1))) (e (string-find body "resumed>" 0)) (evs (parse-line (cat (car o) (sub body (fx+ e 8) (len body))) root-hex)))
+                 (if (fx>= (cdr o) 0) (parse-lines (cdr lines) root-hex open acc (put late (cdr o) evs) n)
+                   (parse-lines (cdr lines) root-hex open (cons (cons -1 evs) acc) late n))))
+              (t (parse-lines (cdr lines) root-hex open (cons (cons -1 (parse-line body root-hex)) acc) late n))))))
+  (def- settle ((acc (list (pair i64 (list Ev)))) (late (map i64 (list Ev))) (out (list Ev))) -> (list Ev)
+    (if (null acc) out (settle (cdr acc) late (append (if (fx< (car (car acc)) 0) (cdr (car acc)) (get-or late (car (car acc)) nil)) out))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Files
+  ;; ---------------------------------------------------------------------------
+
+  (def- PAGE () -> i64 4096)
+  (def- NO-CUT () -> i64 1152921504606846975)
+  (def- zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+
+  ;; b with the length n.
+  (def- cut-to ((b str) (n i64)) -> str (if (fx<= n (len b)) (sub b 0 n) (cat b (zeros (fx- n (len b))))))
+
+  ;; b with data at off.
+  (def- patch ((b str) (off i64) (data str)) -> str
+    (let ((e (fx+ off (len data)))) (cat (cut-to b off) data (if (fx< e (len b)) (sub b e (len b)) ""))))
+  (def- apply-op ((b str) (o Op)) -> str (if (op-cut o) (cut-to b (op-off o)) (patch b (op-off o) (op-data o))))
+
+  ;; Page p of b, shorter at the end of b.
+  (def- page-of ((b str) (p i64)) -> str
+    (let ((a (fx* p (PAGE))) (e (fx* (fx+ p 1) (PAGE)))) (if (fx>= a (len b)) "" (sub b a (if (fx< e (len b)) e (len b))))))
+
+  ;; mem as it reaches the disk: a lost page keeps what the disk has there, or zeros.
+  (def- with-holes ((mem str) (disk str) (lost (list i64))) -> str
+    (if (null lost) mem
+      (let* ((p (car lost)) (n (len (page-of mem p))))
+        (with-holes (if (fx= n 0) mem (patch mem (fx* p (PAGE)) (cut-to (page-of disk p) n))) disk (cdr lost)))))
+
+  ;; The pages p..z that are in lost, as writes of the whole page from mem.
+  (def- found-again ((mem str) (lost (list i64)) (p i64) (z i64) (acc (list Op))) -> (list Op)
+    (cond ((null lost) acc)
+          ((and (fx>= (car lost) p) (fx<= (car lost) z))
+           (found-again mem (cdr lost) p z (cons (make-op nil (fx* (car lost) (PAGE)) (page-of mem (car lost))) acc)))
+          (t (found-again mem (cdr lost) p z acc))))
+  (def- outside ((lost (list i64)) (p i64) (z i64)) -> (list i64)
+    (cond ((null lost) nil) ((and (fx>= (car lost) p) (fx<= (car lost) z)) (outside (cdr lost) p z))
+          (t (cons (car lost) (outside (cdr lost) p z)))))
+  (def- last-page ((off i64) (n i64)) -> i64 (fx/ (fx- (fx+ off (if (fx= n 0) 1 n)) 1) (PAGE)))
+
+  ;; f after a write or a change of its length. A cut takes the lost pages behind it away and brings none back.
+  (def- ino-op ((f Ino) (o Op)) -> Ino
+    (let ((mem (apply-op (ino-mem f) o)) (p (fx/ (op-off o) (PAGE))) (z (last-page (op-off o) (len (op-data o)))))
+      (if (op-cut o) (make-ino (ino-disk f) mem (cons o (ino-ops f)) (outside (ino-lost f) (fx/ (fx+ (op-off o) (fx- (PAGE) 1)) (PAGE)) (NO-CUT)) (if (fx< (op-off o) (ino-low f)) (op-off o) (ino-low f)))
+        (make-ino (ino-disk f) mem (found-again mem (ino-lost f) p z (cons o (ino-ops f))) (outside (ino-lost f) p z) (ino-low f)))))
+
+  ;; The pages of the writes in ops, added to lost.
+  (def- lose ((ops (list Op)) (lost (list i64))) -> (list i64)
+    (cond ((null ops) lost) ((op-cut (car ops)) (lose (cdr ops) lost))
+          (t (let ((p (fx/ (op-off (car ops)) (PAGE))) (z (last-page (op-off (car ops)) (len (op-data (car ops))))))
+               (lose (cdr ops) (page-range p z (outside lost p z)))))))
+  (def- page-range ((p i64) (z i64) (acc (list i64))) -> (list i64) (if (fx> p z) acc (page-range (fx+ p 1) z (cons p acc))))
+
+  ;; f after a sync with result rc.
+  (def- ino-sync ((f Ino) (rc i64)) -> Ino
+    (if (fx= rc 0) (make-ino (with-holes (ino-mem f) (kept f) (ino-lost f)) (ino-mem f) nil (ino-lost f) (NO-CUT))
+      (let ((k (kept f)) (n (len (ino-mem f))))
+        (make-ino (ino-disk f) (ino-mem f) (append (if (fx= n (len k)) nil (list (make-op t n ""))) (if (fx= (len k) (len (ino-disk f))) nil (list (make-op t (len k) "")))) (lose (ino-ops f) (ino-lost f)) (ino-low f)))))
+  ;; What is left of the bytes on the disk when the cuts of f are there.
+  (def- kept ((f Ino)) -> str (if (fx< (ino-low f) (len (ino-disk f))) (cut-to (ino-disk f) (ino-low f)) (ino-disk f)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The disk
+  ;; ---------------------------------------------------------------------------
+
+  ;; A disk with the empty folder root on it.
+  (def disk-new ((root str)) -> Disk (make-disk root (make-names (map) (map) nil) (map) (map) (map) (make-told 0 nil) nil nil))
+
+  ;; A disk with the files fs in the folder root, and what a workload said before. The disk holds the files synced; where the two
+  ;; differ, a sync has failed: the pages are lost, and a process still reads fs.
+  (def disk-with ((root str) (fs (list (pair str str))) (synced (list (pair str str))) (tried i64) (acks (list i64))) -> Disk
+    (with-files (set-told (disk-new root) (make-told tried acks)) fs synced 1))
+  (def- with-files ((d Disk) (fs (list (pair str str))) (synced (list (pair str str))) (i i64)) -> Disk
+    (if (null fs) d
+      (let* ((b (cdr (car fs))) (o (assoc (car (car fs)) synced)) (old (if (null o) "" (cdr o))) (m (put (live d) (car (car fs)) i)))
+        (with-files (set-files (set-names d (make-names m m nil)) (put (disk-files d) i (make-ino old b nil (changed-pages b old 0 nil) (NO-CUT)))) (cdr fs) synced (fx+ i 1)))))
+  (def- changed-pages ((a str) (b str) (p i64) (acc (list i64))) -> (list i64)
+    (if (fx>= (fx* p (PAGE)) (len a)) acc (changed-pages a b (fx+ p 1) (if (equal (page-of a p) (page-of b p)) acc (cons p acc)))))
+
+  ;; The last commit that was begun, and the acknowledged ones, newest first.
+  (def disk-tried ((d Disk)) -> i64 (told-tried (disk-told d)))
+  (def disk-acks ((d Disk)) -> (list i64) (told-acks (disk-told d)))
+
+  (def- set-names ((d Disk) (n Names)) -> Disk (make-disk (disk-root d) n (disk-files d) (disk-fds d) (disk-app d) (disk-told d) (disk-failed d) (disk-maps d)))
+  (def- set-files ((d Disk) (f (map i64 Ino))) -> Disk (make-disk (disk-root d) (disk-names d) f (disk-fds d) (disk-app d) (disk-told d) (disk-failed d) (disk-maps d)))
+  (def- set-fd ((d Disk) (fd i64) (i i64) (app bool)) -> Disk
+    (make-disk (disk-root d) (disk-names d) (disk-files d) (put (disk-fds d) fd i) (put (disk-app d) fd app) (disk-told d) (disk-failed d) (disk-maps d)))
+  (def- set-told ((d Disk) (x Told)) -> Disk (make-disk (disk-root d) (disk-names d) (disk-files d) (disk-fds d) (disk-app d) x (disk-failed d) (disk-maps d)))
+  (def- set-failed ((d Disk)) -> Disk (make-disk (disk-root d) (disk-names d) (disk-files d) (disk-fds d) (disk-app d) (disk-told d) t (disk-maps d)))
+
+  (def- set-maps ((d Disk) (m (list (pair i64 i64)))) -> Disk (make-disk (disk-root d) (disk-names d) (disk-files d) (disk-fds d) (disk-app d) (disk-told d) (disk-failed d) m))
+
+  ;; The file of an fd: 0 for the folder of the store, -1 for anything else.
+  (def- file-of ((d Disk) (fd i64)) -> i64 (get-or (disk-fds d) fd -1))
+  (def- ino ((d Disk) (i i64)) -> Ino (get-or (disk-files d) i (make-ino "" "" nil nil (NO-CUT))))
+
+  ;; The name of path in the store, "." for the store itself, "" for anything else.
+  (def- name-in ((d Disk) (path str)) -> str
+    (let ((r (disk-root d)))
+      (cond ((equal path r) ".") ((s/starts-with path (cat r "/")) (sub path (fx+ (len r) 1) (len path))) (t ""))))
+
+  ;; The names after one more operation: live is what processes see now.
+  (def- renamed ((d Disk) (live (map str i64))) -> Disk
+    (let ((n (disk-names d))) (set-names d (make-names live (names-disk n) (cons live (names-pend n))))))
+  (def- live ((d Disk)) -> (map str i64) (names-live (disk-names d)))
+
+  ;; d with one more operation on file i.
+  (def- add-op ((d Disk) (i i64) (o Op)) -> Disk (set-files d (put (disk-files d) i (ino-op (ino d i) o))))
+
+  (def- open-step ((d Disk) (e Ev)) -> Disk
+    (let* ((name (name-in d (ev-path e))) (fd (ev-rc e)) (app (s/contains (ev-data e) "O_APPEND")) (i (get-or (live d) name -1)))
+      (cond ((fx< fd 0) d) ((not (ev-ours e)) (set-fd d fd -1 nil))
+            ((or (equal name "") (not (known-flags? (split-on (ev-data e) 124 0 0)))) (unknown e))
+            ((equal name ".") (set-fd d fd 0 nil))
+            ((fx>= i 0) (let ((d1 (set-fd d fd i app))) (if (s/contains (ev-data e) "O_TRUNC") (add-op d1 i (make-op t 0 "")) d1)))
+            (t (let ((j (fx+ 1 (len (map-keys (disk-files d))))))
+                 (set-fd (renamed (set-files d (put (disk-files d) j (make-ino "" "" nil nil (NO-CUT)))) (put (live d) name j)) fd j app))))))
+
+  ;; The flags of an open that change nothing in the model, or that it follows. O_DIRECT, O_SYNC and O_TMPFILE are not here.
+  (def- known-flags? ((fs (list str))) -> bool
+    (or (null fs)
+        (and (not (null (member (car fs) (list "O_RDONLY" "O_WRONLY" "O_RDWR" "O_CREAT" "O_EXCL" "O_TRUNC" "O_APPEND" "O_CLOEXEC" "O_NOFOLLOW" "O_DIRECTORY" "O_NONBLOCK")))) (known-flags? (cdr fs)))))
+  ;; The parts of ", A|B, 0644" between the first comma and the next one, split at c.
+  (def- split-on ((x str) (c i64) (p i64) (a i64)) -> (list str)
+    (cond ((fx= p 0) (let ((q (if (s/starts-with x ", ") 2 0))) (split-on x c (fx+ q 1) q)))
+          ((or (fx>= p (len x)) (fx= (byte x p) 44)) (list (s/trim (sub x a p))))
+          ((fx= (byte x p) c) (cons (s/trim (sub x a p)) (split-on x c (fx+ p 1) (fx+ p 1)))) (t (split-on x c (fx+ p 1) a))))
+  (def- unknown ((e Ev)) -> Disk
+    (error (cat "power_disk: the model does not know this call on the store: " (ev-call e) " " (ev-path e) " " (sub (ev-data e) 0 (if (fx< (len (ev-data e)) 200) (len (ev-data e)) 200)))))
+
+  ;; The lines of the workload on its standard output: "try N", "ack N", or an error.
+  (def- hear ((d Disk) (lines (list str))) -> Disk
+    (if (null lines) d
+      (let* ((x (disk-told d)) (text (car lines)) (n (num-at text 4 -1)))
+        (hear (cond ((s/starts-with text "try ") (set-told d (make-told (if (fx> n (told-tried x)) n (told-tried x)) (told-acks x))))
+                    ((s/starts-with text "ack ") (set-told d (make-told (told-tried x) (cons n (told-acks x))))) (t d)) (cdr lines)))))
+  ;; What the workload says with e: "ack", "error" or "".
+  (def says ((e Ev)) -> str (if (and (equal (ev-call e) "write") (fx= (ev-fd e) 1)) (heard (s/split-lines (ev-data e))) ""))
+  (def- heard ((lines (list str))) -> str
+    (cond ((null lines) "") ((or (equal (car lines) "") (s/starts-with (car lines) "try ")) (heard (cdr lines))) ((s/starts-with (car lines) "ack ") "ack") (t "error")))
+
+  (def- write-step ((d Disk) (e Ev)) -> Disk
+    (let ((i (file-of d (ev-fd e))) (n (ev-rc e)))
+      (cond ((fx= (ev-fd e) 1) (hear d (s/split-lines (ev-data e))))
+            ((fx< i 1) (if (ev-ours e) (unknown e) d)) ((fx<= n 0) d)
+            ;; write puts the bytes at the file position, which the model follows in append mode only.
+            ((and (equal (ev-call e) "write") (not (get-or (disk-app d) (ev-fd e) nil))) (unknown e))
+            (t (add-op d i (make-op nil (if (and (equal (ev-call e) "pwrite64") (not (get-or (disk-app d) (ev-fd e) nil))) (ev-num e) (len (ino-mem (ino d i))))
+                               (sub (ev-data e) 0 n)))))))
+
+  (def- sync-step ((d Disk) (e Ev)) -> Disk
+    (let* ((i (file-of d (ev-fd e))) (rc (ev-rc e)) (n (disk-names d)) (d1 (if (and (fx< rc 0) (fx>= i 0)) (set-failed d) d)))
+      (cond ((fx< i 0) d1) ((fx> i 0) (set-files d1 (put (disk-files d) i (ino-sync (ino d i) rc))))
+            ((fx= rc 0) (set-names d1 (make-names (names-live n) (names-live n) nil))) (t d1))))
+
+  (def- name-step ((d Disk) (e Ev)) -> Disk
+    (let ((a (name-in d (ev-path e))) (b (name-in d (ev-path2 e))))
+      (cond ((fx< (ev-rc e) 0) d) ((or (equal a "") (equal a ".")) (unknown e))
+            ((s/starts-with (ev-call e) "unlink") (if (fx= (ev-num e) 0) (renamed d (del (live d) a)) (unknown e)))
+            ((or (equal b "") (equal b ".")) (unknown e))
+            (t (renamed d (put (del (live d) a) b (get-or (live d) a 0)))))))
+
+  ;; Calls that name the store and change nothing that the disk could lose. A failed call changes nothing either.
+  (def- harmless? ((d Disk) (e Ev)) -> bool
+    (let ((c (ev-call e)) (x (ev-data e)))
+      (or (fx< (ev-rc e) 0) (not (null (member c (list "pread64" "read" "statx" "newfstatat" "fstat" "lstat" "stat" "readlinkat" "access" "faccessat" "faccessat2" "getdents64" "flock" "fadvise64"))))
+          (and (equal c "fallocate") (s/contains x ", FALLOC_FL_KEEP_SIZE, "))
+          (and (equal c "fcntl") (or (s/contains x ", F_GETF") (s/contains x ", F_SETFD")))
+          ;; The program itself starts with the store among its arguments.
+          (and (equal c "execve") (null (map-keys (disk-fds d)))))))
+  (def- map-step ((d Disk) (e Ev)) -> Disk
+    (cond ((or (not (ev-ours e)) (fx< (ev-rc e) 0)) d) ((or (s/contains (ev-data e) "PROT_WRITE") (s/contains (ev-data e) "PROT_EXEC")) (unknown e))
+          (t (set-maps d (cons (cons (ev-rc e) (second-num (ev-data e))) (disk-maps d))))))
+  (def- second-num ((x str)) -> i64 (let ((p (string-find x ", " 0))) (if (fx< p 0) 0 (num-at x (fx+ p 2) 0))))
+  (def- first-addr ((x str)) -> i64 (let ((p (string-find x "0x" 0))) (if (fx< p 0) 0 (hex-at x (fx+ p 2) 0))))
+  (def- mapped? ((ms (list (pair i64 i64))) (a i64) (n i64)) -> bool
+    (and (not (null ms)) (or (and (fx< (car (car ms)) (fx+ a n)) (fx< a (fx+ (car (car ms)) (cdr (car ms))))) (mapped? (cdr ms) a n))))
+  (def- unmapped ((ms (list (pair i64 i64))) (a i64)) -> (list (pair i64 i64))
+    (cond ((null ms) nil) ((fx= (car (car ms)) a) (unmapped (cdr ms) a)) (t (cons (car ms) (unmapped (cdr ms) a)))))
+
+  ;; The disk after one more event.
+  (def disk-step ((d Disk) (e Ev)) -> Disk
+    (let ((c (ev-call e)) (x (ev-data e)))
+      (cond ((equal c "openat") (open-step d e))
+            ((equal c "close") (set-fd d (ev-fd e) -1 nil))
+            ((or (equal c "pwrite64") (equal c "write")) (write-step d e))
+            ((or (equal c "fdatasync") (equal c "fsync")) (if (and (ev-ours e) (fx< (file-of d (ev-fd e)) 0)) (unknown e) (sync-step d e)))
+            ((equal c "ftruncate") (cond ((fx< (ev-rc e) 0) d) ((fx< (file-of d (ev-fd e)) 1) (unknown e)) (t (add-op d (file-of d (ev-fd e)) (make-op t (ev-num e) "")))))
+            ((or (equal c "renameat") (equal c "rename") (equal c "unlink") (equal c "unlinkat")) (name-step d e))
+            ((equal c "mmap") (map-step d e))
+            ((equal c "munmap") (set-maps d (unmapped (disk-maps d) (first-addr x))))
+            ((equal c "mprotect") (if (and (s/contains x "PROT_WRITE") (mapped? (disk-maps d) (first-addr x) (second-num x))) (unknown e) d))
+            ((equal c "io_uring_setup") (if (fx< (ev-rc e) 0) d (unknown e)))
+            ;; Threads share the fds. A second process would have its own.
+            ((or (s/starts-with c "clone") (s/contains c "fork")) (if (or (fx< (ev-rc e) 0) (and (s/contains x "CLONE_FILES") (s/contains x "CLONE_VM"))) d (unknown e)))
+            ((or (not (ev-ours e)) (harmless? d e)) d) (t (unknown e)))))
+
+  ;; What a sync event works on: the name of the file with every number as N, "." for the folder of the store, "above" for
+  ;; anything outside it.
+  (def target ((d Disk) (e Ev)) -> str
+    (let ((i (file-of d (ev-fd e)))) (cond ((fx< i 0) "above") ((fx= i 0) ".") (t (no-digits (name-of (live d) (map-keys (live d)) i) 0 nil "")))))
+  (def- name-of ((m (map str i64)) (ks (list str)) (i i64)) -> str
+    (cond ((null ks) "unlinked") ((fx= (get-or m (car ks) -1) i) (car ks)) (t (name-of m (cdr ks) i))))
+  (def no-numbers ((x str)) -> str (no-digits x 0 nil ""))
+  (def- no-digits ((x str) (p i64) (in bool) (acc str)) -> str
+    (cond ((fx>= p (len x)) acc) ((digit-at? x p) (no-digits x (fx+ p 1) t (if in acc (cat acc "N")))) (t (no-digits x (fx+ p 1) nil (cat acc (sub x p (fx+ p 1)))))))
+
+  ;; One event in words, or "" when it does not touch the store and says nothing. Only the others get a number: how often a
+  ;; process maps memory depends on the compiler, and how many folders db.storage syncs above the store on where it lies.
+  (def show-ev ((d Disk) (e Ev)) -> str
+    (let* ((c (ev-call e)) (a (name-in d (ev-path e))) (b (name-in d (ev-path2 e))) (nums (cat " " (str (ev-num e)) " " (str (len (ev-data e))) " = " (str (ev-rc e)))))
+      (cond ((and (fx= (ev-fd e) 1) (equal c "write")) (s/rstrip-nl (cat "says " (ev-data e))))
+            ((and (harmless? d e) (not (equal c "fsync")) (not (equal c "fdatasync"))) "")
+            ((not (equal a "")) (cat c " " a (if (equal b "") "" (cat " to " b)) " = " (str (ev-rc e))))
+            ((or (equal c "close") (fx< (file-of d (ev-fd e)) 0)) "")
+            ((or (equal c "fsync") (equal c "fdatasync")) (cat c " " (target d e) " = " (str (ev-rc e)))) (t (cat c " " (target d e) nums)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Disk states
+  ;; ---------------------------------------------------------------------------
+
+  ;; What is there of the unsynced operations when the power fails: none; none but the new length of each file; all; the last one of each file; for each file all
+  ;; or none; or a random part of the 4 KB blocks, of the 512-byte sectors, or of pieces of 16 bytes in the two meta pages of
+  ;; pager.db. The names go up to a random operation, except for none, size and all.
+  (def KINDS () -> (list str) (list "none" "size" "all" "last" "files" "b4096" "b512" "b16"))
+
+  ;; A number from two numbers, always the same.
+  (def mix ((a i64) (b i64)) -> i64
+    (let* ((h1 (fxand (fx+ (fx* (fxxor a (fxshr a 15)) 69069) (fx+ b 12345)) 4294967295)) (h2 (fxand (fx* (fxxor h1 (fxshr h1 13)) 69069) 4294967295)))
+      (fxxor h2 (fxshr h2 16))))
+  (def- coin ((a i64) (b i64)) -> bool (fx= (fxand (mix a b) 1) 0))
+
+  ;; A file as a state has it: the bytes, how many of them are surely synced, and whether later operations may be there too.
+  (type Part (tuple str i64 bool))
+  (def- cut-part ((x Part) (n i64)) -> Part (vec (cut-to (at x 0) n) (if (fx< n (at x 1)) n (at x 1)) t))
+  ;; The operations of ops (newest first) on b, oldest first, in pieces of unit bytes, each piece only when its coin says so. A
+  ;; cut that is not there ends it, because the later operations need it.
+  (def- some-pieces ((b str) (ops (list Op)) (unit i64) (seed i64)) -> Part
+    (if (null ops) (vec b (len b) t)
+      (let* ((o (car ops)) (x (mix seed (len ops))) (p (some-pieces b (cdr ops) unit seed)))
+        (cond ((not (at p 2)) p) ((not (op-cut o)) (vec (pieces (at p 0) o 0 unit x) (at p 1) t)) ((coin x 1) (cut-part p (op-off o))) (t (vec (at p 0) (at p 1) (fx>= (op-off o) (len (at p 0)))))))))
+  (def- pieces ((b str) (o Op) (a i64) (unit i64) (seed i64)) -> str
+    (if (fx>= a (len (op-data o))) b
+      (let* ((at (fx+ (op-off o) a)) (u (if (and (fx= unit 16) (fx>= at 8192)) (PAGE) unit)) (n (len (op-data o)))
+             (e (fx+ a (fx- u (fxmod at u)))) (z (if (fx< e n) e n)))
+        (pieces (if (coin seed at) (patch b at (sub (op-data o) a z)) b) o z unit seed))))
+  (def- all-ops ((b str) (ops (list Op))) -> str (if (null ops) b (apply-op (all-ops b (cdr ops)) (car ops))))
+
+  (def- content ((f Ino) (name str) (kind str) (seed i64)) -> Part
+    (let* ((b (ino-disk f)) (ops (ino-ops f)) (n (len (ino-mem f))) (k (kept f)) (none (vec b (len b) t)))
+      (cond ((equal kind "size") (vec (cut-to k n) (len k) t)) ((or (null ops) (equal kind "none")) none)
+            ((equal kind "all") (vec (with-holes (ino-mem f) k (ino-lost f)) (len k) t))
+            ((equal kind "last") (if (op-cut (car ops)) (cut-part (cuts-of none (cdr ops)) (op-off (car ops))) (let ((p (cuts-of none (cdr ops)))) (vec (apply-op (at p 0) (car ops)) (at p 1) t))))
+            ((equal kind "files") (if (coin seed 7) (vec (all-ops b ops) (len k) t) none))
+            (t (let ((p (some-pieces b ops (cond ((equal kind "b512") 512) ((and (equal kind "b16") (equal name "pager.db")) 16) (t (PAGE))) seed)))
+                 (if (and (at p 2) (coin seed 11) (fx< (len (at p 0)) n)) (vec (cut-to (at p 0) n) (at p 1) t) p))))))
+  (def- cuts-of ((p Part) (ops (list Op))) -> Part (if (null ops) p (let ((x (cuts-of p (cdr ops)))) (if (and (op-cut (car ops)) (fx< (op-off (car ops)) (len (at x 0)))) (cut-part x (op-off (car ops))) x))))
+
+  ;; Name i of the names that may be there, 0 for those on the disk.
+  (def- names-at ((n Names) (i i64)) -> (map str i64)
+    (let ((k (len (names-pend n)))) (if (fx<= i 0) (names-disk n) (car (drop-n (names-pend n) (fx- k i))))))
+  (def- drop-n ((xs (list (map str i64))) (n i64)) -> (list (map str i64)) (if (fx<= n 0) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; The files, name and bytes, that the disk may hold when the power fails now.
+  (def image ((d Disk) (kind str) (seed i64)) -> (list (pair str str)) (let ((m (names-in d kind seed))) (image-files d (s/sort-strings (map-keys m)) m kind seed)))
+  (def- names-in ((d Disk) (kind str) (seed i64)) -> (map str i64)
+    (let* ((n (disk-names d)) (k (len (names-pend n)))) (names-at n (cond ((or (equal kind "none") (equal kind "size")) 0) ((equal kind "all") k) (t (fxmod (mix seed 3) (fx+ k 1)))))))
+  (def- image-files ((d Disk) (ks (list str)) (m (map str i64)) (kind str) (seed i64)) -> (list (pair str str))
+    (if (null ks) nil
+      (let ((i (get-or m (car ks) 0)))
+        (cons (cons (car ks) (at (content (ino d i) (car ks) kind (mix seed i)) 0)) (image-files d (cdr ks) m kind seed)))))
+  ;; How many bytes of each file of that state are synced. A name can stand for another file than the one that processes see, and
+  ;; a cut counts only where the state has it.
+  (def image-lens ((d Disk) (kind str) (seed i64)) -> (list (pair str i64)) (let ((m (names-in d kind seed))) (lens-of d (map-keys m) m kind seed)))
+  (def- lens-of ((d Disk) (ks (list str)) (m (map str i64)) (kind str) (seed i64)) -> (list (pair str i64))
+    (if (null ks) nil (let ((i (get-or m (car ks) 0))) (cons (cons (car ks) (at (content (ino d i) (car ks) kind (mix seed i)) 1)) (lens-of d (cdr ks) m kind seed)))))
+
+  ;; The files as a process reads them now.
+  (def cached ((d Disk)) -> (list (pair str str)) (cached-files d (s/sort-strings (map-keys (live d)))))
+  (def- cached-files ((d Disk) (ks (list str))) -> (list (pair str str))
+    (if (null ks) nil (cons (cons (car ks) (ino-mem (ino d (get-or (live d) (car ks) 0)))) (cached-files d (cdr ks)))))
+
+  ;; True when something is not synced: any operation, or with meta only one on the two meta pages of pager.db.
+  (def pending-p ((d Disk) (meta bool)) -> bool
+    (or (and (not meta) (not (null (names-pend (disk-names d))))) (pending-in d (map-keys (live d)) meta)))
+  (def- pending-in ((d Disk) (ks (list str)) (meta bool)) -> bool
+    (and (not (null ks))
+         (or (let ((ops (ino-ops (ino d (get-or (live d) (car ks) 0))))) (if meta (and (equal (car ks) "pager.db") (meta-op? ops)) (not (null ops))))
+             (pending-in d (cdr ks) meta))))
+  (def- meta-op? ((ops (list Op))) -> bool (and (not (null ops)) (or (and (not (op-cut (car ops))) (fx< (op-off (car ops)) 8192)) (meta-op? (cdr ops)))))
+
+  ;; A number for what is not synced now: the last commit, and the name, offsets and lengths of each unsynced operation. The
+  ;; random parts of a state come from it, so they stay the same when other calls are added to a run.
+  (def state-key ((d Disk)) -> i64 (key-of d (s/sort-strings (map-keys (live d))) (mix (disk-tried d) (len (names-pend (disk-names d))))))
+  (def- key-of ((d Disk) (ks (list str)) (acc i64)) -> i64
+    (if (null ks) acc (key-of d (cdr ks) (key-ops (ino-ops (ino d (get-or (live d) (car ks) 0))) (mix acc (crc32c-str 0 (car ks) 0 (len (car ks))))))))
+  (def- key-ops ((ops (list Op)) (acc i64)) -> i64 (if (null ops) acc (key-ops (cdr ops) (mix (mix acc (op-off (car ops))) (if (op-cut (car ops)) -1 (len (op-data (car ops)))))))))

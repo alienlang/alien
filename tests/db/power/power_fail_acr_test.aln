@@ -1,0 +1,8 @@
+;;; tests/db/power/power_fail_acr_test.aln -- power_fail_test with the actor runtime, which servers use. An actor does the work, and
+;;; writes, syncs and renames run on three threads, which the test checks. The list of known losses is the same, so this also
+;;; shows that the calls and their order are the same. Not covered: several actors that share a store.
+;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/power/power_fail_acr_test.aln --run xa-cli-main
+
+(import power_run_helpers :as run)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec !actors) (run/cli t))

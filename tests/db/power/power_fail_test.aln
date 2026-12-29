@@ -1,0 +1,8 @@
+#!/usr/bin/env alien-run
+;;; tests/db/power/power_fail_test.aln -- Acknowledged commits after a power failure, for twelve ways into lib/db.
+;;; Run with: build/alien-run --lib-dir lib tests/db/power/power_fail_test.aln
+;;; power_run_helpers.aln says what it tests and how, and holds the list of known losses.
+
+(import power_run_helpers :as run)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec !actors) (run/cli nil))
