@@ -1,0 +1,80 @@
+;;; Builds dlpack_guards.aln against the ML runtime, the CUDA stand-in with tagged device addresses, and its own check
+;;; tagged_calls.aln.
+
+(module w53_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (export host-target build-guards! build-tagged-cuda! build-tagged-calls! run-guards!)
+
+  (def- sources () -> str "tests/ml/gpu/hopper/w53_pure_drivers/")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error.
+  (def- must! ((what str) (env (list (pair str str))) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-env env argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Alien's name for this host, or nil for one that it has no native objects for.
+  (def host-target () -> (? str) !exec
+    (let ((host (s/trim (must! "uname" nil (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux")
+            ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin")
+            (t nil))))
+
+  ;; Builds NAME.aln as dir/NAME with more linker arguments, and returns its path.
+  (def- build! ((alien str) (cc str) (target str) (dir str) (name str) (libs (list str))) -> str !exec
+    (let* ((exe (sh/path-join dir name)) (obj (cat exe ".o")))
+      (must! (cat "compile " name) nil
+        (list alien "--target" target "-O2" "--verify-ir" "--lib-dir" "lib" "--file" (cat (sources) name ".aln") "--out-obj" obj))
+      (must! (cat "link " name) nil (append (list cc obj) (append libs (list "-o" exe))))
+      exe))
+  ;; The guard driver, linked with the runtime library in rt-dir.
+  (def build-guards! ((alien str) (cc str) (target str) (dir str) (rt-dir str)) -> str !exec
+    (build! alien cc target dir "dlpack_guards" (list (cat "-L" rt-dir) "-lalien_ml_rt" (cat "-Wl,-rpath," rt-dir))))
+  ;; The check of the stand-in that build-tagged-cuda! left in dir.
+  (def build-tagged-calls! ((alien str) (cc str) (target str) (dir str)) -> str !exec
+    (build! alien cc target dir "tagged_calls" (list (sh/path-join dir "libcuda.so.1"))))
+
+  ;; Assembly that defines the signature symbols that nm -u lists for an Alien-S object. No C function has one.
+  (def- signatures ((lines (list str))) -> str
+    (cond ((null lines) "")
+          ((s/contains (car lines) "xa_leafsig_")
+           (let ((name (car (reverse (s/split-ws (car lines))))))
+             (cat "\t.globl " name "\n" name ":\n" (signatures (cdr lines)))))
+          (t (signatures (cdr lines)))))
+
+  ;; Flags that rename each function of the names in the C stand-in, whose place tagged_cuda.als takes.
+  (def- renames ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-D" (car names) "=mock_" (car names)) (renames (cdr names)))))
+
+  ;; Builds ext/ml/mock_libcuda.c behind tagged_cuda.als as dir/libcuda.so.1. dir already holds mock_libcuda_fs.o.
+  (def build-tagged-cuda! ((alien str) (cc str) (target str) (dir str)) -> bool (!fs !exec)
+    (let ((obj (sh/path-join dir "tagged_cuda.o")) (sigs (sh/path-join dir "tagged_cuda_sigs.s")))
+      (must! "compile tagged_cuda.als" nil
+        (list alien "--target" target "-O2" "--allow-static-mut" "--allow-extern-c" "--file" (cat (sources) "tagged_cuda.als")
+              "--out-obj" obj))
+      (write-file sigs (signatures (s/split-lines (must! "nm" nil (list "nm" "-u" obj)))))
+      (must! "build the CUDA stand-in" nil
+        (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-Iext/ml")
+                (renames '("cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyHtoDAsync_v2" "cuMemcpyDtoH_v2"
+                           "cuMemcpyDtoHAsync_v2" "cuMemcpyDtoD_v2" "cuMemcpyDtoDAsync_v2" "cuMemsetD8_v2" "cuMemsetD16_v2"
+                           "cuMemsetD32_v2" "cuMemsetD8Async" "cuMemsetD16Async" "cuMemsetD32Async" "cuModuleLoadDataEx"
+                           "cuModuleGetFunction" "cuFuncGetAttribute" "cuFuncSetAttribute" "cuModuleUnload" "cuLaunchKernel"))
+                (list "-o" (sh/path-join dir "libcuda.so.1") "ext/ml/mock_libcuda.c" obj sigs
+                      (sh/path-join dir "mock_libcuda_fs.o") "-ldl")))
+      t))
+
+  ;; Runs argv against the stand-in, then under Memcheck when vg isn't empty: no error, and no block left. Each output must be
+  ;; the line want.
+  (def run-guards! ((argv (list str)) (want str) (env (list (pair str str))) (vg str) (dir str)) -> bool (!fs-ro !exec)
+    (let* ((checks (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                         "--errors-for-leak-kinds=all"))
+           (outs (cons (must! want env argv)
+                       (if (equal vg "") nil
+                         (list (must! (cat "Memcheck " want) env (vgs/valgrind-argv vg dir (append checks argv))))))))
+      (all-end-with? outs want)))
+  (def- all-end-with? ((outs (list str)) (want str)) -> bool
+    (cond ((null outs) t)
+          ((equal (s/trim (car outs)) want) (all-end-with? (cdr outs) want))
+          (t (error (cat "expected " want ", got " (car outs)))))))

@@ -1,0 +1,237 @@
+;;; Guard-page and qNaN driver for the quantized, FP32, paged-attention and comparison kernels of the CPU runtime.
+;;;
+;;;   driver TYPES.o FE_ALL_EXCEPT
+;;;
+;;; Calls the kernels of ext/ml/rt_ops.h that guard_build.aln compiled, on tensors from guard_alloc.als: every input and output
+;;; of a kernel touches an unreadable block, first behind its last byte, then before its first one. A stray access is fatal.
+
+(import ml.bin_codec :as bc)
+(import str :as s)
+(import w20_pure_drivers.c_object :as co)
+
+(extern-c guard-side "guard_side" ((left i64)) -> i64)
+(extern-c guard-slot-layout "guard_slot_layout" ((dtype i64) (numel i64) (nbytes i64) (host-ptr i64)) -> i64)
+(extern-c guard-map "guard_map" ((n i64)) -> c-ptr)
+(extern-c guard-unmap "guard_unmap" ((p c-ptr) (n i64)) -> i64)
+(extern-c rt-qgemm "guard_op_qgemm" ((st c-ptr) (mode c-str) (a c-ptr) (w c-ptr) (sc c-ptr) (m i64) (n i64) (k i64)
+                                 (out c-ptr) (code c-ptr) (text c-ptr) (size u64)) -> bool)
+(extern-c rt-gemm "guard_op_gemm" ((st c-ptr) (a c-ptr) (b c-ptr) (m i64) (n i64) (k i64) (trans-a bool) (trans-b bool)
+                               (out c-ptr) (code c-ptr) (text c-ptr) (size u64)) -> bool)
+(extern-c rt-paged-attn "guard_op_paged_attn" ((st c-ptr) (q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (ql c-ptr) (sl c-ptr)
+                                           (batch i64) (nh i64) (nkv i64) (blocks i64) (causal i64) (scale f32)
+                                           (out c-ptr) (code c-ptr) (text c-ptr) (size u64)) -> bool)
+(extern-c rt-ew-binary "guard_op_ew_binary" ((st c-ptr) (op c-str) (a c-ptr) (b c-ptr)
+                                         (out c-ptr) (code c-ptr) (text c-ptr) (size u64)) -> bool)
+(extern-c rt-scratch-free "guard_scratch_free" ((st c-ptr)) -> void)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-feenableexcept "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fedisableexcept "fedisableexcept" ((mask i32)) -> i32)
+
+(def- must! ((what str) (ok bool)) -> bool (if ok t (error (cat "guard " what " failed"))))
+
+;; Calls f on each element of xs in order.
+(def- (each a !e) ((xs (list a)) (f (fn (a) any !e))) -> nil !e
+  (if (null xs) nil (progn (f (car xs)) (each (cdr xs) f))))
+
+;; ---- Inputs ----
+
+;; n floats in [0, 2) from the 32-bit generator of the original harness.
+(def- floats ((n i64) (seed i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (floats-from v 0 n seed)))
+(def- floats-from ((v !f32-vec) (i i64) (n i64) (s0 i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let ((s (fxand (fx+ (fx* s0 1664525) 1013904223) 4294967295)))
+      (floats-from (put v i (f64/ (f64 (fxshr s 8)) 8388608.0)) (fx+ i 1) n s))))
+
+;; n packed weight bytes.
+(def- weights ((n i64)) -> u8-vec
+  (let (((v !u8-vec) (u8-vec-make n 0))) (weights-from v 0 n)))
+(def- weights-from ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (weights-from (put v i (fxand (fx+ (fx* i 37) 11) 255)) (fx+ i 1) n)))
+
+;; 32-bit words in little-endian order.
+(def- words-le ((ws (list i64))) -> str
+  (let (((b !strbuf) (strbuf-new 84))) (strbuf-to-str (push-words ws b))))
+(def- push-words ((ws (list i64)) (b !strbuf)) -> !strbuf
+  (if (null ws) b (push-words (cdr ws) (push-bytes (car ws) 4 b))))
+(def- push-bytes ((w i64) (n i64) (b !strbuf)) -> !strbuf
+  (if (fx= n 0) b (push-bytes (fxshr w 8) (fx- n 1) (strbuf-push-byte! b (fxand w 255)))))
+
+;; ---- Tensors ----
+
+;; Offsets of the members of RtSlot and its size. meta is the first of the four numbers of a KV pool.
+(struct Slot (size i64) (dtype i64) (numel i64) (nbytes i64) (host-ptr i64) (pool i64) (meta i64))
+;; A runtime state of zeros, whose slot 0 (at out) gets every output, and scratch memory for a handle and two texts.
+(struct Rt (state int) (out int) (reply int) (slot Slot))
+;; A slot of its own and its guarded memory.
+(struct Tensor (slot int) (data int) (bytes i64))
+
+(def- slot-layout ((types str)) -> Slot
+  (let ((at (lambda ((path str)) -> i64 (co/offset-of types "RtSlot" path))))
+    (make-slot (co/size-of types "RtSlot") (at "dtype") (at "numel") (at "nbytes") (at "host_ptr") (at "is_kv_pool")
+               (at "kv_meta.num_blocks"))))
+(def- open-rt! ((types str)) -> Rt !ffi
+  (let* ((l (slot-layout types)) (first (co/offset-of types "RtState" "slots")) (at (lambda ((off i64)) -> i64 (fx+ first off)))
+         (st (c-calloc 1 (co/size-of types "RtState"))))
+    (must! "state" (not (ffi-ptr-null? st)))
+    (guard-slot-layout (at (slot-dtype l)) (at (slot-numel l)) (at (slot-nbytes l)) (at (slot-host-ptr l)))
+    (make-rt st (ffi-ptr-add st first) (c-calloc 1 328) l)))
+
+;; A new tensor of n elements with the given bytes.
+(def- tensor! ((rt Rt) (dtype sym) (n i64) (bytes any)) -> Tensor !ffi
+  (let* ((l (rt-slot rt)) (size (len bytes)) (p (guard-map size)) (slot (c-calloc 1 (slot-size l))))
+    (must! "map" (not (ffi-ptr-null? p)))
+    (ffi-write-bytes p size bytes)
+    (ffi-write-i32 slot (slot-dtype l) (case dtype ((f32) 0) ((i32) 2) (else 9)))
+    (ffi-write-i64 slot (slot-numel l) n)
+    (ffi-write-i64 slot (slot-nbytes l) size)
+    (ffi-write-ptr slot (slot-host-ptr l) p)
+    (make-tensor slot p size)))
+(def- f32-tensor! ((rt Rt) (v f32-vec)) -> Tensor !ffi (tensor! rt 'f32 (f32-vec-len v) (bc/pack-f32-vec-le v)))
+(def- i32-tensor! ((rt Rt) (ws (list i64))) -> Tensor !ffi (tensor! rt 'i32 (length ws) (words-le ws)))
+(def- free-all! ((ts (list Tensor))) -> nil !ffi
+  (each ts (lambda ((x Tensor)) -> any
+    (must! "unmap" (fx= (guard-unmap (tensor-data x) (tensor-bytes x)) 0))
+    (c-free (tensor-slot x)))))
+
+;; Checks what a kernel returned, frees its output and then the inputs ts. want is the size of the output.
+(def- finish! ((rt Rt) (what str) (ok bool) (want i64) (ts (list Tensor))) -> nil !ffi
+  (let ((out (rt-out rt)) (l (rt-slot rt)) (reply (rt-reply rt)))
+    (if ok nil (error (cat "guard " what " failed: " (or (ffi-read-cstr (ffi-ptr-add reply 8) 64) "") " "
+                           (or (ffi-read-cstr (ffi-ptr-add reply 72) 256) ""))))
+    (must! (cat what " output") (and (fx= (ffi-read-i64-fx out (slot-nbytes l)) want) (= (ffi-read-u64 reply 0) 1)))
+    (must! "unmap" (fx= (guard-unmap (ffi-read-ptr out (slot-host-ptr l)) want) 0))
+    (ffi-write-u64 reply 0 0)
+    (free-all! ts)))
+(def- label ((words (list any))) -> str (if (null words) "" (cat (str (car words)) " " (label (cdr words)))))
+
+;; ---- Kernels ----
+
+;; C[m,n] = A[m,k] @ dequant(W[n,k], S)^T.
+(def- qgemm! ((rt Rt) (mode str) (m i64) (n i64) (k i64)) -> nil !ffi
+  (let* ((q4 (equal mode "q4_g32")) (wn (if q4 (fx* n (fx/ k 2)) (fx* n k))) (e (rt-reply rt))
+         (a (f32-tensor! rt (floats (fx* m k) (fx+ (fx+ (fx* m 31) (fx* n 7)) k)))) (w (tensor! rt 'u8 wn (weights wn)))
+         (sc (f32-tensor! rt (f32-vec-make (if q4 (fx* n (fx/ k 32)) n) 0.02))))
+    (finish! rt (label (list "qgemm" mode m n k))
+      (rt-qgemm (rt-state rt) mode (tensor-slot a) (tensor-slot w) (tensor-slot sc) m n k
+                e (ffi-ptr-add e 8) (ffi-ptr-add e 72) 256)
+      (fx* 4 (fx* m n)) (list sc w a))))
+
+;; C[m,n] = A[m,k] @ B[n,k]^T in FP32.
+(def- gemm! ((rt Rt) (m i64) (n i64) (k i64)) -> nil !ffi
+  (let ((a (f32-tensor! rt (floats (fx* m k) (fx+ (fx+ m n) k)))) (e (rt-reply rt))
+        (b (f32-tensor! rt (floats (fx* n k) (fx+ (fx+ (fx* m 3) (fx* n 5)) k)))))
+    (finish! rt (label (list "gemm" m n k))
+      (rt-gemm (rt-state rt) (tensor-slot a) (tensor-slot b) m n k nil t e (ffi-ptr-add e 8) (ffi-ptr-add e 72) 256)
+      (fx* 4 (fx* m n)) (list b a))))
+
+;; A KV pool with every float written.
+(def- pool! ((rt Rt) (blocks i64) (nkv i64) (size i64) (d i64) (seed i64)) -> Tensor !ffi
+  (let* ((x (f32-tensor! rt (floats (fx* (fx* blocks nkv) (fx* size d)) seed))) (slot (tensor-slot x)) (l (rt-slot rt)))
+    (ffi-write-u8 slot (slot-pool l) 1)
+    (write-i64s! slot (slot-meta l) (list blocks nkv size d))
+    x))
+(def- write-i64s! ((p int) (off i64) (xs (list i64))) -> nil !ffi
+  (if (null xs) nil (progn (ffi-write-i64 p off (car xs)) (write-i64s! p (fx+ off 8) (cdr xs)))))
+
+;; One decode step of paged attention over klen cached tokens in blocks of size tokens.
+(def- attention! ((rt Rt) (nh i64) (nkv i64) (size i64) (d i64) (klen i64)) -> nil !ffi
+  (let* ((blocks (fx/ (fx+ klen (fx- size 1)) size)) (q (f32-tensor! rt (floats (fx* nh d) 77))) (e (rt-reply rt))
+         (kp (pool! rt blocks nkv size d 88)) (vp (pool! rt blocks nkv size d 99))
+         (bt (i32-tensor! rt (iota 0 blocks))) (ql (i32-tensor! rt (list 1))) (sl (i32-tensor! rt (list klen))))
+    (finish! rt (label (list "paged_attn" nh nkv size d klen))
+      (rt-paged-attn (rt-state rt) (tensor-slot q) (tensor-slot kp) (tensor-slot vp) (tensor-slot bt) (tensor-slot ql)
+                     (tensor-slot sl) 1 nh nkv blocks 1 0.125 e (ffi-ptr-add e 8) (ffi-ptr-add e 72) 256)
+      (fx* 4 (fx* nh d)) (list sl ql bt vp kp q))))
+(def- iota ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (iota (fx+ i 1) n))))
+
+;; ---- Quiet NaN comparisons ----
+
+;; All six comparisons as vector/vector, vector/NaN and NaN/vector with FE_INVALID trapping: a signaling compare is fatal.
+;; p and n are quiet NaNs of either sign. The other words are -Inf, -3.5, -0, 0, 3.5 and Inf in turn, with +0/-0 pairs at
+;; lanes 2 and 16. FE_INVALID is 1 on x86-64 and AArch64, and all is the FE_ALL_EXCEPT of the host.
+(def- quiet-compares! ((rt Rt) (all i64)) -> nil !ffi
+  (let* ((i- 4286578688) (m- 3227516928) (z- 2147483648) (z 0) (m 1080033280) (i+ 2139095040) (p 2143289345) (n 4290772994)
+         (x (tensor! rt 'f32 21 (words-le (list i- m- z- p  m  i+ i- m- z- z  m  n  i- m- z- z  z  p  i- m- z-))))
+         (y (tensor! rt 'f32 21 (words-le (list z- z  z  i+ i- p  z- z  m  i+ i- m- n  z  m  i+ z- m- p  z  m))))
+         (nan1 (tensor! rt 'f32 1 (words-le (list p)))))
+    (must! "feclearexcept" (fx= (c-feclearexcept all) 0))
+    (must! "feenableexcept" (not (fx= (c-feenableexcept 1) -1)))
+    (each '("eq" "ne" "lt" "le" "gt" "ge")
+      (lambda ((op str)) -> any (compare! rt op x y) (compare! rt op x nan1) (compare! rt op nan1 y)))
+    (must! "fedisableexcept" (fx= (c-fedisableexcept 1) 1))
+    (free-all! (list nan1 y x))))
+(def- compare! ((rt Rt) (op str) (a Tensor) (b Tensor)) -> nil !ffi
+  (let ((e (rt-reply rt)))
+    (finish! rt op (rt-ew-binary (rt-state rt) op (tensor-slot a) (tensor-slot b) e (ffi-ptr-add e 8) (ffi-ptr-add e 72) 256)
+             21 nil)))
+
+;; ---- Driver ----
+
+;; The kernel can't read next to an n-byte tensor on either side, or, where the tensor doesn't touch the guard, at the
+;; distance that rounding to 64 KiB blocks leaves. Without this check a broken allocator would pass every case.
+(def- check-guards! ((rt Rt) (left bool) (n i64)) -> nil !ffi
+  (let* ((x (tensor! rt 'u8 n (weights n))) (p (tensor-data x))
+         (fds (c-calloc 2 4)) (_p (must! "pipe" (fx= (c-pipe fds) 0))) (out (ffi-read-i32 fds 4))
+         (slack (fx- (fx* 65536 (fx/ (fx+ n 65535) 65536)) n))
+         (before (if left -1 (fx- 0 (fx+ slack 1)))) (after (if left (fx+ n slack) n)))
+    (defer (c-close (ffi-read-i32 fds 0)) (c-close out) (c-free fds))
+    (if (and (fx= (c-write out p 1) 1) (fx= (c-write out (+ p (fx- n 1)) 1) 1)
+             (fx= (c-write out (+ p before) 1) -1) (fx= (c-write out (+ p after) 1) -1)) nil
+      (error (cat "guard pages missing around a tensor of " (str n) " bytes")))
+    (free-all! (list x))))
+
+;; Every case with all tensors on one side.
+(def- run-side! ((rt Rt) (all i64) (left bool)) -> nil !ffi
+  (let ((ms '(1 2 3 4 5 7)) (ns '(1 3 4 7 8 9 19)))
+    (guard-side (if left 1 0))
+    (each '(1 21 4096 65536 65540) (lambda ((n i64)) -> any (check-guards! rt left n)))
+    (quiet-compares! rt all)
+    (each ms (lambda ((m i64)) -> any
+      (each ns (lambda ((n i64)) -> any
+        (each '(1 15 16 63 64 65 129) (lambda ((k i64)) -> any
+          (qgemm! rt "q8_vnni" m n k) (qgemm! rt "q8_0" m n k) (gemm! rt m n k)))
+        ;; 4128 crosses the 4,096-float split buffer.
+        (each '(32 64 4096 4128) (lambda ((k i64)) -> any (qgemm! rt "q4_g32" m n k)))))))
+    ;; Beyond a 16,384 chunk, and the general path above 32 rows.
+    (qgemm! rt "q8_vnni" 1 13 16449) (qgemm! rt "q8_vnni" 4 9 16449) (qgemm! rt "q8_vnni" 33 9 129)
+    (gemm! rt 6 17 65) (gemm! rt 8 33 129) (gemm! rt 12 33 65)
+    (each '(1 3 7 8 29) (lambda ((klen i64)) -> any
+      (attention! rt 4 2 8 32 klen) (attention! rt 2 2 8 32 klen) (attention! rt 4 2 16 32 klen)))))
+
+;; The runtime starts its worker threads at the first job that is large enough for more than one, which this one is. Kernels
+;; look at the number of threads to split their work, so it comes before every case.
+(def- start-pool! ((rt Rt) (types str)) -> nil !ffi
+  (gemm! rt 4 512 512)
+  (must! "worker threads" (fx= (ffi-read-i32 (rt-state rt) (co/offset-of types "RtState" "pool.nthreads")) 4)))
+;; It joins them and starts new ones when the 56-bit number of the last job runs out. The job after that is number 1.
+(def- renew-pool! ((rt Rt) (types str)) -> nil !ffi
+  (let ((core (co/offset-of types "RtState" "pool.core")) (job (co/offset-of types "RtPoolCore" "cur_gen")))
+    (ffi-write-i64 (ffi-read-ptr (rt-state rt) core) job 72057594037927935)
+    (gemm! rt 4 512 512)
+    (must! "new worker threads" (= (ffi-read-i64 (ffi-read-ptr (rt-state rt) core) job) 1))))
+
+;; Joins the threads and frees all memory of the runtime. The pool after the one with the last job number has the main thread only.
+(def- close-rt! ((rt Rt) (types str)) -> nil !ffi
+  (let ((st (rt-state rt)) (core (co/offset-of types "RtState" "pool.core")))
+    (c-setenv "ALIEN_ML_THREADS" "1" 1)
+    (ffi-write-i64 (ffi-read-ptr st core) (co/offset-of types "RtPoolCore" "cur_gen") 72057594037927935)
+    (gemm! rt 4 512 512)
+    (must! "end of the worker threads" (ffi-ptr-null? (ffi-read-ptr st core)))
+    (rt-scratch-free st)
+    (c-free (rt-reply rt))
+    (c-free st)))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !ffi)
+  (let* ((av (sys-argv)) (all (s/parse-int-strict (nth 2 av))) (_e (c-setenv "ALIEN_ML_THREADS" "4" 1))
+         (types (co/debug-info! (nth 1 av))) (rt (open-rt! types)))
+    (if (null all) (error "guard driver: FE_ALL_EXCEPT is not a number")
+      (progn (start-pool! rt types) (run-side! rt all nil) (run-side! rt all t) (renew-pool! rt types) (close-rt! rt types)))
+    (print "GUARD_PAGES_ALL_OK")
+    0))

@@ -1,0 +1,99 @@
+;;; Builds guard_driver.aln with the CPU kernels of ext/ml/rt_ops.h behind guard_alloc.als, and runs it.
+
+(module w53_pure_drivers.guard_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.runtime_build :as rb)
+  (export guard-target run-guards!)
+
+  (def- sources () -> str "tests/ml/cpu/w53_pure_drivers/")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a fatal signal is one too.
+  (def- must! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Alien's name for this host, or nil where the driver has no feenableexcept.
+  (def guard-target () -> (? str) !exec
+    (let ((host (s/trim (must! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux") (t nil))))
+  ;; FE_ALL_EXCEPT in the <fenv.h> of a target. x86-64 has a denormal-operand exception besides the five of IEEE 754.
+  (def- fe-all-except ((target str)) -> i64 (if (equal target "x86-64-linux") 61 31))
+
+  ;; Compiles file of this directory with the machine code verified. Returns the object.
+  (def- compile! ((target str) (dir str) (file str) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join dir (cat file ".o"))) (alien (or (sh/getenv "ALIEN_BIN") "")))
+      (must! (cat "compile " file)
+        (append (list (if (equal alien "") "build/alien" alien) "--target" target "-O2" "--verify-ir") flags
+                (list "--file" (cat (sources) file) "--out-obj" obj)))
+      obj))
+
+  ;; Assembly that defines the signature symbols that nm -u lists for an Alien-S object. No C function has one.
+  (def- signatures ((lines (list str))) -> str
+    (cond ((null lines) "")
+          ((s/contains (car lines) "xa_leafsig_")
+           (let ((name (car (reverse (s/split-ws (car lines))))))
+             (cat "\t.globl " name "\n" name ":\n" (signatures (cdr lines)))))
+          (t (signatures (cdr lines)))))
+
+  ;; The kernels under test, as rt_op_NAME in rt_ops.h and guard_op_NAME in the object, because Alien can't import a name with
+  ;; rt_ in front. Nothing in rt_ops.h calls them, so -D can also put an attribute there that keeps the static function and its
+  ;; C calling convention. The same goes for rt_qgemm_scratch_free, which frees what qgemm keeps for the next call.
+  (def- kernels () -> (list str) '("qgemm" "gemm" "paged_attn" "ew_binary"))
+  (def- renames ((names (list str))) -> (list str)
+    (if (null names) (list "-Drt_alloc_slot_ex=guard_alloc_slot" "-Drt_free_slot_idx=guard_free_slot"
+                           "-Drt_qgemm_scratch_free=__attribute__((used)) guard_scratch_free")
+      (cons (cat "-Drt_op_" (car names) "=__attribute__((used)) guard_op_" (car names)) (renames (cdr names)))))
+  (def- globals ((names (list str))) -> (list str)
+    (if (null names) '("--globalize-symbol=guard_scratch_free") (cons (cat "--globalize-symbol=guard_op_" (car names)) (globals (cdr names)))))
+  ;; Warnings of a compile but for the imports of guard_alloc.als, which the runtime declares as static functions.
+  (def- warnings ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((and (s/contains (car lines) "warning:") (not (s/contains (car lines) "used but never defined"))
+                (not (s/contains (car lines) "-Wundefined-internal")))
+           (cons (car lines) (warnings (cdr lines))))
+          (t (warnings (cdr lines)))))
+  ;; GNU's or LLVM's objcopy, whichever is on PATH.
+  (def- objcopy () -> str (!fs-ro !exec)
+    (or (sh/which "objcopy") (sh/which "llvm-objcopy") (error "objcopy or llvm-objcopy not found")))
+  ;; Compiles rt_ops.h with only the two headers that it needs, for this CPU, and makes the kernels global. Any warning is an
+  ;; error. Returns the object.
+  (def- compile-kernels! ((cc str) (obj str) (defines (list str))) -> str (!fs-ro !exec)
+    (let ((r (sh/exec-env (list (cons "LC_ALL" "C"))
+               (append (list cc "-O2" "-std=c11" "-march=native" "-ffp-contract=off" "-pthread" "-Wall" "-Wextra"
+                             "-Wno-unused-function" "-I." "-DRT_COMMON_WANT_FWD_DECLS" "-Drt_cuda_half_cast(...)=false"
+                             "-include" "ext/ml/rt_common.h" "-include" "ext/ml/rt_cpu_bf16.h")
+                       (append (renames (kernels))
+                               (append defines (list "-c" "-x" "c" "ext/ml/rt_ops.h" "-o" obj)))) "")))
+      (if (and (fx= (at r 0) 0) (null (warnings (s/split-lines (at r 2))))) nil (error (cat "compile rt_ops.h: " (at r 2))))
+      (must! "objcopy" (cons (objcopy) (append (globals (kernels)) (list obj))))
+      obj))
+
+  ;; The -D flags of flags, or its other elements.
+  (def- defines ((flags (list str)) (want bool)) -> (list str)
+    (cond ((null flags) nil)
+          ((equal (s/starts-with (car flags) "-D") want) (cons (car flags) (defines (cdr flags) want)))
+          (t (defines (cdr flags) want))))
+
+  ;; Builds the driver with the kernels that each (label . compiler) of ccs makes, and runs it. The driver reads the layout of
+  ;; the runtime's records from the debug information of guard_types.o. True when all of them pass.
+  (def run-guards! ((dir str) (target str) (ccs (list (pair str str)))) -> bool (!fs !fs-ro !exec)
+    (let* ((leaves (rb/w2-leaf-flags "." dir)) (sigs (sh/path-join dir "guard_alloc_sigs.s"))
+           (types (sh/path-join dir "guard_types.o"))
+           (driver (compile! target dir "guard_driver.aln" (list "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/host_leaves")))
+           (alloc (compile! target dir "guard_alloc.als"
+                    (list "--allow-static-mut" "--allow-extern-leaf" "mmap:6,mprotect:3,munmap:2"))))
+      (write-file sigs (signatures (s/split-lines (must! "nm" (list "nm" "-u" alloc)))))
+      (must! "compile the record types"
+        (append (list (cdr (car ccs)) "-std=c11" "-g" "-fno-eliminate-unused-debug-types" "-w")
+                (append (defines leaves t) (list "-c" "-x" "c" "ext/ml/rt_common.h" "-o" types))))
+      (run-each! dir ccs (defines leaves t) (append (list driver alloc sigs) (defines leaves nil))
+                 (list types (str (fe-all-except target))))))
+  (def- run-each! ((dir str) (ccs (list (pair str str))) (flags (list str)) (objs (list str)) (args (list str))) -> bool (!fs-ro !exec)
+    (if (null ccs) t
+      (let* ((label (car (car ccs))) (cc (cdr (car ccs))) (exe (sh/path-join dir (cat "guard_test_" label)))
+             (kernels (compile-kernels! cc (cat exe ".o") flags)))
+        (must! (cat "guard link (" label ")") (append (list cc "-pthread" "-o" exe kernels) (append objs (list "-lm"))))
+        (if (s/contains (must! (cat "guard run (" label ")") (cons exe args)) "GUARD_PAGES_ALL_OK") nil
+          (error (cat "guard run (" label ") stopped early")))
+        (run-each! dir (cdr ccs) flags objs args)))))

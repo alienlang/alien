@@ -25,31 +25,35 @@
   (def check ((ok bool) (what str)) -> bool
     (if ok t (error (cat "CUDA test driver: " what))))
 
+  ;; An address can carry a tag in its top byte (0xb4 on AArch64) and then doesn't fit an i64. The functions on host memory take
+  ;; an address as an int, compare it with = and give out a new one as any: a driver that keeps it as an int has all of it, and
+  ;; one that keeps it as an i64 stops at an address with a tag.
+
   ;; Retain exact allocator extents for Memcheck, including individual scalar outputs.
-  (def alloc ((bytes i64)) -> i64 !ffi
+  (def alloc ((bytes i64)) -> any !ffi
     (let ((p (c-malloc bytes)))
-      (check (not (fx= p 0)) "malloc")
+      (check (not (ffi-ptr-null? p)) "malloc")
       p))
 
   ;; Used only for the fixtures that were calloc'ed in the original driver.
-  (def zero-alloc ((n i64) (size i64)) -> i64 !ffi
+  (def zero-alloc ((n i64) (size i64)) -> any !ffi
     (let ((p (c-calloc n size)))
-      (check (not (fx= p 0)) "calloc")
+      (check (not (ffi-ptr-null? p)) "calloc")
       p))
 
   ;; Release one native allocation.
-  (def release ((p i64)) -> void !ffi (c-free p))
+  (def release ((p int)) -> void !ffi (c-free p))
 
   ;; Check the pointer returned by each native byte operation.
-  (def copy! ((out i64) (src i64) (n i64)) -> bool !ffi
-    (check (fx= (c-memcpy out src n) out) "memcpy"))
+  (def copy! ((out int) (src int) (n i64)) -> bool !ffi
+    (check (= (c-memcpy out src n) out) "memcpy"))
 
   ;; Set exactly n bytes to a sentinel.
-  (def fill! ((out i64) (value i64) (n i64)) -> bool !ffi
-    (check (fx= (c-memset out value n) out) "memset"))
+  (def fill! ((out int) (value i64) (n i64)) -> bool !ffi
+    (check (= (c-memset out value n) out) "memset"))
 
   ;; Compare raw bytes, including independently allocated download buffers.
-  (def same-bytes? ((a i64) (b i64) (n i64)) -> bool !ffi
+  (def same-bytes? ((a int) (b int) (n i64)) -> bool !ffi
     (fx= (c-memcmp a b n) 0))
 
   ;; Read the suite's exact PTX text; the FFI marshaller supplies the terminating NUL.
@@ -66,17 +70,17 @@
   (def bits-f32 ((x i64)) -> f64 (f32-bits->f64 x))
 
   ;; Advance the original wrapping uint64 LCG in its own 8-byte slot.
-  (def next-u64 ((state i64)) -> int !ffi
+  (def next-u64 ((state int)) -> int !ffi
     (let ((x (u64+ (u64* (ffi-read-u64 state 0) 6364136223846793005) 1442695040888963407)))
       (ffi-write-u64 state 0 x)
       x))
 
   ;; The original LCG converts exactly the upper 53 bits to double.
-  (def random-f64 ((state i64)) -> f64 !ffi
+  (def random-f64 ((state int)) -> f64 !ffi
     (f64- (f64* (f64* (f64 (u64-shr (next-u64 state) 11)) 1.1102230246251565e-16) 2.0) 1.0))
 
   ;; DCN and TBE first round the unit sample and then multiply in FP32.
-  (def random-f32 ((state i64) (scale f64)) -> f64 !ffi
+  (def random-f32 ((state int) (scale f64)) -> f64 !ffi
     (f32-round (f64* (f32-round (random-f64 state)) scale)))
 
   ;; The fixture shape hash changes only the low 32 bits of the 64-bit seed.
@@ -105,13 +109,13 @@
       (bits-f32 (if (fx= e 0) s (fxor s (fxor (fxshl (fx+ e 112) 23) (fxshl (fxand h 1023) 13)))))))
 
   ;; Store to the exact wire layout and return the value represented by those bits.
-  (def pack-elem ((dt i64) (p i64) (i i64) (v f64)) -> f64 !ffi
+  (def pack-elem ((dt i64) (p int) (i i64) (v f64)) -> f64 !ffi
     (cond ((fx= dt 0) (ffi-write-f32 p (fx* i 4) v) (f32-round v))
           ((fx= dt 1) (let ((h (encode-bf16 v))) (ffi-write-u16 p (fx* i 2) h) (decode-bf16 h)))
           (t (let ((h (encode-f16 v))) (ffi-write-u16 p (fx* i 2) h) (decode-f16 h)))))
 
   ;; Decode one packed value, allowing the caller to impose its original NaN policy.
-  (def unpack-elem ((dt i64) (p i64) (i i64)) -> f64 !ffi
+  (def unpack-elem ((dt i64) (p int) (i i64)) -> f64 !ffi
     (cond ((fx= dt 0) (ffi-read-f32 p (fx* i 4)))
           ((fx= dt 1) (decode-bf16 (ffi-read-u16 p (fx* i 2))))
           (t (decode-f16 (ffi-read-u16 p (fx* i 2))))))
@@ -209,58 +213,58 @@
     (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (get cu "cuEventElapsedTime") out start stop))
 
   ;; Allocate a native scalar whose input value is specified by the case.
-  (def slot-u64 ((v int)) -> i64 !ffi
+  (def slot-u64 ((v int)) -> any !ffi
     (let ((p (alloc 8))) (ffi-write-u64 p 0 v) p))
 
   ;; Keep launch scalars at their required ABI width.
-  (def slot-i32 ((v i64)) -> i64 !ffi
+  (def slot-i32 ((v i64)) -> any !ffi
     (let ((p (alloc 4))) (ffi-write-i32 p 0 (narrow-s32 v)) p))
 
   ;; Preserve explicitly initialized FP32 input and event slots.
-  (def slot-f32 ((v f64)) -> i64 !ffi
+  (def slot-f32 ((v f64)) -> any !ffi
     (let ((p (alloc 4))) (ffi-write-f32 p 0 v) p))
 
   ;; Smoke test fixtures hold independently calculated values in native layout.
-  (def fixture-f32 ((values (list f64))) -> i64 !ffi
+  (def fixture-f32 ((values (list f64))) -> any !ffi
     (let ((p (alloc (fx* 4 (length values)))))
       (write-fixture-f32! p 0 values)
       p))
 
   ;; Write exactly one float per fixture element.
-  (def- write-fixture-f32! ((p i64) (i i64) (xs (list f64))) -> bool !ffi
+  (def- write-fixture-f32! ((p int) (i i64) (xs (list f64))) -> bool !ffi
     (if (null xs) t
       (progn (ffi-write-f32 p i (car xs)) (write-fixture-f32! p (fx+ i 4) (cdr xs)))))
 
   ;; Build a native int32 fixture without an unused tail or padding.
-  (def fixture-i32 ((values (list i64))) -> i64 !ffi
+  (def fixture-i32 ((values (list i64))) -> any !ffi
     (let ((p (alloc (fx* 4 (length values)))))
       (write-fixture-i32! p 0 values)
       p))
 
   ;; Write one int32 per fixture element.
-  (def- write-fixture-i32! ((p i64) (i i64) (xs (list i64))) -> bool !ffi
+  (def- write-fixture-i32! ((p int) (i i64) (xs (list i64))) -> bool !ffi
     (if (null xs) t
       (progn (ffi-write-i32 p i (car xs)) (write-fixture-i32! p (fx+ i 4) (cdr xs)))))
 
   ;; Build a byte-exact packed input fixture.
-  (def fixture-u8 ((values (list i64))) -> i64 !ffi
+  (def fixture-u8 ((values (list i64))) -> any !ffi
     (let ((p (alloc (length values))))
       (write-fixture-u8! p 0 values)
       p))
 
   ;; Write one byte per fixture element.
-  (def- write-fixture-u8! ((p i64) (i i64) (xs (list i64))) -> bool !ffi
+  (def- write-fixture-u8! ((p int) (i i64) (xs (list i64))) -> bool !ffi
     (if (null xs) t
       (progn (ffi-write-u8 p i (car xs)) (write-fixture-u8! p (fx+ i 1) (cdr xs)))))
 
   ;; Fill exactly the address vector space required by CUDA's launch ABI (64-bit hosts).
-  (def arg-array ((args (list i64))) -> i64 !ffi
+  (def arg-array ((args (list any))) -> any !ffi
     (let ((p (alloc (fx* 8 (length args)))))
       (write-args! p 0 args)
       p))
 
   ;; Store one native pointer per CUDA argument.
-  (def- write-args! ((p i64) (off i64) (args (list i64))) -> bool !ffi
+  (def- write-args! ((p int) (off i64) (args (list any))) -> bool !ffi
     (if (null args) t
       (progn
         (ffi-write-ptr p off (car args))
@@ -268,12 +272,12 @@
 
   ;; CUDA consumes an array of addresses, not an array of argument values.
   ;; Each pair describes a 4- or 8-byte input slot and its exact unsigned bits.
-  (def argument-pack ((words (list (pair i64 int)))) -> (pair i64 (list i64)) !ffi
+  (def argument-pack ((words (list (pair i64 int)))) -> (pair any (list any)) !ffi
     (let ((slots (make-slots words)))
       (cons (arg-array slots) slots)))
 
   ;; Allocate separately sized slots and preserve the caller's argument order.
-  (def- make-slots ((words (list (pair i64 int)))) -> (list i64) !ffi
+  (def- make-slots ((words (list (pair i64 int)))) -> (list any) !ffi
     (if (null words) nil
       (let* ((word (car words)) (size (car word)) (bits (cdr word)))
         (cons (if (fx= size 4) (slot-i32 (index bits))
@@ -281,12 +285,12 @@
               (make-slots (cdr words))))))
 
   ;; Release the address vector and all argument slots after the last submission.
-  (def release-pack! ((pack (pair i64 (list i64)))) -> bool !ffi
+  (def release-pack! ((pack (pair any (list any)))) -> bool !ffi
     (release (car pack))
     (release-slots! (cdr pack)))
 
   ;; Free one initialized input slot at a time.
-  (def- release-slots! ((slots (list i64))) -> bool !ffi
+  (def- release-slots! ((slots (list any))) -> bool !ffi
     (if (null slots) t (progn (release (car slots)) (release-slots! (cdr slots)))))
 
   ;; Run each destructive trap in a fresh process and never accept a signal as success.

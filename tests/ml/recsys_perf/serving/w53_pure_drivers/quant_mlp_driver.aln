@@ -1,0 +1,386 @@
+;;; Live GPU driver of m13_cr19_quant_mlp_test.aln for the fused W8A16 / W4A16 serving MLP kernels:
+;;;
+;;;   driver DIR [--sanitize]                       parity cases, then the benchmark and every trap child
+;;;   driver DIR --first N                          only the first N parity cases
+;;;   driver DIR --trap KERNEL TC BITS DTYPE MODE   one launch that must trap (mode 0: must not) in its own process
+;;;
+;;; DIR holds one KERNEL.ptx per kernel. Exit status 77 means that there is no usable CUDA device.
+
+(import cuda_api :as cu)
+(import cuda_oracle_support :as mem)
+(import str :as s)
+(import sh :as sh)
+
+(extern-c c-exp "exp" ((x f64)) -> f64)
+
+(type Lib (map str int))
+;; A host or device address: another name for int, which has any size. One with a tag in its top byte is above the 61 bits of an
+;; i64. The type checker refuses fx+ and fx= on a Ptr or int, but not on the any that mem/alloc and mem/zero-alloc return.
+(type Ptr int)
+
+;; A kernel of the family and one shape of it. dt is 0 for f32, 1 for bf16 and 2 for f16, act 0 for none, 1 for relu and
+;; 2 for silu. Flag bit 0 adds the bias and bit 1 the residual. pad-x, pad-w and pad-o misalign X, W and the output.
+(struct Case (kernel str) (tc i64) (bits i64) (dt i64) (act i64) (flags i64) (m i64) (n i64) (k i64)
+        (pad-x i64) (pad-w i64) (pad-o i64))
+(struct Kernel (module int) (function int))
+;; The arguments of a launch in kernel order (address and element count of X, W, qparams, bias, residual and output, then
+;; five u32 words) and its extents.
+(struct Launch (x Ptr) (lx int) (w Ptr) (lw int) (qp Ptr) (lqp int) (b Ptr) (lb int) (r Ptr) (lr int) (out Ptr) (lo int)
+        (m int) (n int) (k int) (act int) (flags int) (grid (list i64)) (block (list i64)))
+
+(def- elem-bytes ((dt i64)) -> i64 (if (fx= dt 0) 4 2))
+(def- row-bytes ((bits i64) (k i64)) -> i64 (if (fx= bits 4) (fx/ (fx+ k 1) 2) k))
+(def- bit? ((flags i64) (mask i64)) -> bool (not (fx= (fxand flags mask) 0)))
+(def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+(def- grid-of ((tc i64) (m i64) (n i64)) -> (list i64)
+  (if (fx= tc 1) (list (ceil-div n 32) (ceil-div m 64) 1) (list (ceil-div n 8) m 1)))
+
+(def- ok! ((what str) (rc i64)) -> bool (if (fx= rc 0) t (error (cat what " returned " (str rc)))))
+(def- free-all! ((lib Lib) (ps (list Ptr))) -> bool !ffi
+  (if (null ps) t (progn (ok! "cuMemFree" (cu/mem-free lib (car ps))) (free-all! lib (cdr ps)))))
+
+;; Loads DIR/NAME.ptx. An error names the kernel.
+(def- load-kernel! ((lib Lib) (dir str) (name str)) -> Kernel (!fs-ro !ffi)
+  (let* ((ptx (read-file (cat dir "/" name ".ptx"))) (m (cu/module-load lib ptx)))
+    (make-kernel m (cu/module-function lib m name))))
+
+;; The 17 argument cells of the launch behind the vector of their addresses, for mem/release-pack!.
+(def- argument-cells ((l Launch)) -> (pair Ptr (list Ptr)) !ffi
+  (mem/argument-pack
+    (list (cons 8 (launch-x l)) (cons 8 (launch-lx l)) (cons 8 (launch-w l)) (cons 8 (launch-lw l))
+          (cons 8 (launch-qp l)) (cons 8 (launch-lqp l)) (cons 8 (launch-b l)) (cons 8 (launch-lb l))
+          (cons 8 (launch-r l)) (cons 8 (launch-lr l)) (cons 8 (launch-out l)) (cons 8 (launch-lo l))
+          (cons 4 (launch-m l)) (cons 4 (launch-n l)) (cons 4 (launch-k l)) (cons 4 (launch-act l)) (cons 4 (launch-flags l)))))
+;; Submits the launch once and returns the status.
+(def- submit! ((lib Lib) (f int) (l Launch)) -> i64 !ffi
+  (let ((args (argument-cells l)))
+    (defer (mem/release-pack! args))
+    (cu/launch lib f (launch-grid l) (launch-block l) (car args))))
+
+;; ---- Parity with an FP64 reference ----
+
+;; Host copies of the inputs of a case.
+(struct Inputs (x Ptr) (w Ptr) (qp Ptr) (b Ptr) (r Ptr))
+
+(def- random-elems! ((p Ptr) (dt i64) (n i64) (rng Ptr) (scale f64) (i i64)) -> bool !ffi
+  (if (fx>= i n) t
+    (progn (mem/pack-elem dt p i (mem/random-f32 rng (mem/f32-round scale))) (random-elems! p dt n rng scale (fx+ i 1)))))
+(def- random-bytes! ((p Ptr) (n i64) (rng Ptr) (i i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (ffi-write-u8 p i (u64-shr (mem/next-u64 rng) 56)) (random-bytes! p n rng (fx+ i 1)))))
+
+;; Scale and offset, packed weights and bias of output columns j to n.
+(def- random-columns! ((c Case) (in Inputs) (rng Ptr) (j i64)) -> bool !ffi
+  (if (fx>= j (case-n c)) t
+    (let* ((q4 (fx= (case-bits c) 4)) (rb (row-bytes (case-bits c) (case-k c)))
+           (step (mem/f32-round (f64* (mem/f32-round (if q4 0.01 0.0005)) (f64 (u64-and (mem/next-u64 rng) 7))))))
+      (ffi-write-f32 (inputs-qp in) (fx* j 8) (mem/f32-round (f64+ (mem/f32-round (if q4 0.02 0.001)) step)))
+      (ffi-write-f32 (inputs-qp in) (fx+ (fx* j 8) 4) (mem/random-f32 rng (mem/f32-round 0.15)))
+      (random-bytes! (ffi-ptr-add (inputs-w in) (fx* j rb)) rb rng 0)
+      (mem/pack-elem (case-dt c) (inputs-b in) j (mem/random-f32 rng (mem/f32-round 0.3)))
+      (random-columns! c in rng (fx+ j 1)))))
+
+;; Fills all inputs from a generator that the shape seeds.
+(def- randomize! ((c Case) (in Inputs)) -> bool !ffi
+  (let* ((weigh (lambda ((xs (list i64)) (ws (list i64))) -> i64 (dot xs ws 0)))
+         (shape (weigh (list (case-tc c) (case-bits c) (case-dt c) (case-act c) (case-flags c) (case-m c) (case-n c)
+                             (case-k c) (case-pad-x c) (case-pad-w c) (case-pad-o c)) '(3 7 11 13 17 19 23 29 31 37 41)))
+         (rng (mem/slot-u64 (mem/seed-xor 11400714819323198485 shape))))
+    (defer (mem/release rng))
+    (random-elems! (inputs-x in) (case-dt c) (fx* (case-m c) (case-k c)) rng 0.5 0)
+    (random-columns! c in rng 0)
+    (random-elems! (inputs-r in) (case-dt c) (fx* (case-m c) (case-n c)) rng 0.3 0)))
+(def- dot ((xs (list i64)) (ws (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (dot (cdr xs) (cdr ws) (fx+ acc (fx* (car xs) (car ws))))))
+
+;; Weight k of the packed row at p.
+(def- weight ((p Ptr) (bits i64) (k i64)) -> i64 !ffi
+  (if (fx= bits 8) (ffi-read-u8 p k) (fxand (fxshr (ffi-read-u8 p (fx/ k 2)) (fx* 4 (fxand k 1))) 15)))
+(def- row-dot ((x Ptr) (w Ptr) (dt i64) (bits i64) (scale f64) (offset f64) (k i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k n) acc
+    (row-dot x w dt bits scale offset (fx+ k 1) n
+             (f64+ acc (f64* (mem/unpack-elem dt x k) (f64+ (f64* (f64 (weight w bits k)) scale) offset))))))
+
+;; FP64 value of output element (i, j).
+(def- expected ((c Case) (in Inputs) (i i64) (j i64)) -> f64 !ffi
+  (let* ((dt (case-dt c)) (k (case-k c)) (flags (case-flags c)) (qp (inputs-qp in))
+         (a (row-dot (ffi-ptr-add (inputs-x in) (fx* (fx* i k) (elem-bytes dt)))
+                     (ffi-ptr-add (inputs-w in) (fx* j (row-bytes (case-bits c) k))) dt (case-bits c)
+                     (ffi-read-f32 qp (fx* j 8)) (ffi-read-f32 qp (fx+ (fx* j 8) 4)) 0 k 0.0))
+         (b (if (bit? flags 1) (f64+ a (mem/unpack-elem dt (inputs-b in) j)) a))
+         (y (if (bit? flags 2) (f64+ b (mem/unpack-elem dt (inputs-r in) (fx+ (fx* i (case-n c)) j))) b)))
+    (case (case-act c)
+      ((1) (if (f64< y 0.0) 0.0 y))
+      ((2) (f64/ y (f64+ 1.0 (c-exp (f64- 0.0 y)))))
+      (else y))))
+
+;; First of the n bytes at p that isn't the guard byte, or -1.
+(def- broken-guard ((p Ptr) (n i64) (i i64)) -> i64 !ffi
+  (cond ((fx>= i n) -1) ((fx= (ffi-read-u8 p i) 165) (broken-guard p n (fx+ i 1))) (t i)))
+
+;; Number of failures (at most 1) among output elements e and up. A NaN is never within the tolerance.
+(def- mismatch ((c Case) (in Inputs) (out Ptr) (e i64)) -> i64 (!io !ffi)
+  (if (fx>= e (fx* (case-m c) (case-n c))) 0
+    (let* ((dt (case-dt c)) (i (fx/ e (case-n c))) (j (fxmod e (case-n c)))
+           (want (expected c in i j)) (got (mem/unpack-elem dt out e)) (err (f64-abs (f64- got want)))
+           (tol (case dt ((0) 2e-5) ((1) 3e-2) (else 1e-2))) (rtol (case dt ((0) 2e-5) ((1) 1.5e-2) (else 3e-3))))
+      (if (not (at-most? err (f64+ tol (f64* rtol (f64-abs want)))))
+        (progn (print-err (cat "FAIL " (case-kernel c) " M=" (str (case-m c)) " N=" (str (case-n c)) " K=" (str (case-k c))
+                               " (" (str i) "," (str j) ") got=" (str got) " exp=" (str want) " err=" (str err))) 1)
+        (mismatch c in out (fx+ e 1))))))
+(def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; False when either is a NaN.
+(def- at-most? ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+
+;; Checks the guard bands around the output at full + pre, then its values.
+(def- check-output ((c Case) (in Inputs) (full Ptr) (pre i64) (post i64)) -> i64 (!io !ffi)
+  (let* ((size (fx* (fx* (case-m c) (case-n c)) (elem-bytes (case-dt c)))) (out (ffi-ptr-add full pre)) (back (ffi-ptr-add out size))
+         (front-at (if (fx= post 0) -1 (broken-guard full pre 0))) (back-at (broken-guard back post 0)))
+    (cond
+      ((fx>= front-at 0) (print-err (cat "GUARD FRONT FAIL " (case-kernel c) " off=" (str front-at))) 1)
+      ((fx>= back-at 0) (print-err (cat "GUARD BACK FAIL " (case-kernel c) " off=" (str (fx+ (fx+ pre size) back-at)))) 1)
+      (t (mismatch c in out 0)))))
+
+;; Runs one case on exact-size buffers. The output starts as NaNs between 64-byte guard bands, which a sanitizer run
+;; leaves out so that its own bounds checks see the first stray byte. Returns the number of failures, 0 or 1.
+(def- parity! ((lib Lib) (dir str) (san bool) (c Case)) -> i64 (!io !fs-ro !ffi)
+  (let* ((kn (load-kernel! lib dir (case-kernel c))) (dt (case-dt c)) (eb (elem-bytes dt)) (n (case-n c))
+         (xn (fx* (case-m c) (case-k c))) (wn (fx* n (row-bytes (case-bits c) (case-k c)))) (on (fx* (case-m c) n))
+         (post (if san 0 64)) (pre (fx+ post (case-pad-o c))) (total (fx+ pre (fx+ (fx* on eb) post)))
+         (in (make-inputs (mem/zero-alloc xn eb) (mem/zero-alloc wn 1) (mem/zero-alloc (fx* n 2) 4) (mem/zero-alloc n eb)
+                          (mem/zero-alloc on eb)))
+         (host (mem/alloc total)))
+    (defer (mem/release (inputs-x in)) (mem/release (inputs-w in)) (mem/release (inputs-qp in)) (mem/release (inputs-b in))
+           (mem/release (inputs-r in)) (mem/release host))
+    (randomize! c in)
+    (mem/fill! host 165 total)
+    (mem/fill! (ffi-ptr-add host pre) 255 (fx* on eb))
+    (let* ((x0 (cu/mem-alloc lib (fx+ (fx* xn eb) (case-pad-x c)))) (w0 (cu/mem-alloc lib (fx+ wn (case-pad-w c))))
+           (qp (cu/mem-alloc lib (fx* n 8))) (b (cu/mem-alloc lib (fx* n eb))) (r (cu/mem-alloc lib (fx* on eb)))
+           (out0 (cu/mem-alloc lib total))
+           (x (ffi-ptr-add x0 (case-pad-x c))) (w (ffi-ptr-add w0 (case-pad-w c))) (bias (bit? (case-flags c) 1)) (res (bit? (case-flags c) 2)))
+      (ok! "upload x" (cu/upload lib x (inputs-x in) (fx* xn eb)))
+      (ok! "upload w" (cu/upload lib w (inputs-w in) wn))
+      (ok! "upload qparams" (cu/upload lib qp (inputs-qp in) (fx* n 8)))
+      (ok! "upload bias" (cu/upload lib b (inputs-b in) (fx* n eb)))
+      (ok! "upload residual" (cu/upload lib r (inputs-r in) (fx* on eb)))
+      (ok! "upload output" (cu/upload lib out0 host total))
+      (let* ((rc (submit! lib (kernel-function kn)
+                   (make-launch x xn w wn qp (fx* n 2) (if bias b 0) (if bias n 0) (if res r 0) (if res on 0)
+                                (ffi-ptr-add out0 pre) on (case-m c) n (case-k c) (case-act c) (case-flags c)
+                                (grid-of (case-tc c) (case-m c) n) '(128 1 1))))
+             (src (cu/ctx-sync lib)) (full (mem/alloc total)))
+        (defer (mem/release full))
+        (let ((bad (if (and (fx= rc 0) (fx= src 0))
+                     (progn (ok! "download" (cu/download lib full out0 total)) (check-output c in full pre post))
+                     (progn (print-err (cat "launch err " (case-kernel c) " rc=" (str rc) " src=" (str src))) 1))))
+          (free-all! lib (list x0 w0 qp b r out0))
+          (ok! "cuModuleUnload" (cu/module-unload lib (kernel-module kn)))
+          bad)))))
+
+;; Partial tiles, odd K, both activations, both optional inputs, and +2 and +4 byte misalignment on every kernel.
+(def- parity-cases () -> (list Case)
+  (list
+    (make-case "alien_qmlp_q8_gemv_bf16" 0 8 1 0 0   1  64 512 0 0 0)
+    (make-case "alien_qmlp_q8_gemv_f16"  0 8 2 1 1   7  15  13 2 1 2)
+    (make-case "alien_qmlp_q8_gemv_f32"  0 8 0 2 3   7 129 130 4 1 4)
+    (make-case "alien_qmlp_q4_gemv_bf16" 0 4 1 2 3   1  32  64 0 0 0)
+    (make-case "alien_qmlp_q4_gemv_f16"  0 4 2 0 2   1   1   1 2 1 2)
+    (make-case "alien_qmlp_q4_gemv_f32"  0 4 0 1 1  16  64 130 4 0 4)
+    (make-case "alien_qmlp_q8_tc_bf16"   1 8 1 0 0  16  32  64 0 0 0)
+    (make-case "alien_qmlp_q8_tc_bf16"   1 8 1 2 3  17  33 128 0 0 0)
+    (make-case "alien_qmlp_q8_tc_bf16"   1 8 1 2 3  65 129 130 2 1 2)
+    (make-case "alien_qmlp_q8_tc_f16"    1 8 2 1 1  32  64 512 0 0 0)
+    (make-case "alien_qmlp_q8_tc_f16"    1 8 2 1 1  17  33 128 0 0 0)
+    (make-case "alien_qmlp_q8_tc_f16"    1 8 2 2 3 128  15  13 2 3 2)
+    (make-case "alien_qmlp_q4_tc_bf16"   1 4 1 1 2  16  64 512 0 0 0)
+    (make-case "alien_qmlp_q4_tc_bf16"   1 4 1 0 2  17  33 128 0 0 0)
+    (make-case "alien_qmlp_q4_tc_bf16"   1 4 1 2 3  65  15  13 2 1 2)
+    (make-case "alien_qmlp_q4_tc_f16"    1 4 2 0 1  32 129  32 0 0 0)
+    (make-case "alien_qmlp_q4_tc_f16"    1 4 2 2 3  17  33 128 0 0 0)
+    (make-case "alien_qmlp_q4_tc_f16"    1 4 2 2 3 128 512 130 2 1 2)))
+(def- first-n ((n i64) (cs (list Case))) -> (list Case) (if (or (fx<= n 0) (null cs)) nil (cons (car cs) (first-n (fx- n 1) (cdr cs)))))
+(def- parity-all! ((lib Lib) (dir str) (san bool) (cs (list Case)) (bad i64)) -> i64 (!io !fs-ro !ffi)
+  (if (null cs) bad (parity-all! lib dir san (cdr cs) (fx+ bad (parity! lib dir san (car cs))))))
+
+;; ---- Launches that must trap ----
+
+;; The valid launch l with the one mistake of mode. Modes 3, 26 and 27 pair a dimension of 2^32 - 1 with lengths of 2^64 - 1,
+;; which only a guard without overflow refuses.
+(def- broken ((l Launch) (mode i64) (tc i64)) -> Launch !ffi
+  (let* ((g (launch-grid l)) (gx (nth 0 g)) (gy (nth 1 g)) (top 4294967295)
+         (all (lambda ((l Launch)) -> Launch
+                (let ((most 18446744073709551615))
+                  (launch-with-lx (launch-with-lw (launch-with-lqp (launch-with-lb (launch-with-lr
+                    (launch-with-lo l most) most) most) most) most) most)))))
+    (case mode
+      ((0) l)
+      ((1) (launch-with-m l 0))
+      ((2) (let ((big (launch-with-m l 65536))) (if (fx= tc 1) (launch-with-grid big (list gx 1024 1)) big)))
+      ((3) (launch-with-m (all l) top))
+      ((4) (launch-with-n l 0))       ((5) (launch-with-n l 65537))
+      ((6) (launch-with-k l 0))       ((7) (launch-with-k l 65537))
+      ((8) (launch-with-act l 3))     ((9) (launch-with-flags l 4))
+      ((10) (launch-with-lx l 1023))  ((11) (launch-with-lw l (- (launch-lw l) 1)))
+      ((12) (launch-with-lqp l 63))   ((13) (launch-with-lb l 31))
+      ((14) (launch-with-lr l 511))   ((15) (launch-with-lo l 511))
+      ((16) (launch-with-grid l (list (fx+ gx 1) gy 1)))
+      ((17) (launch-with-grid l (list gx (fx+ gy 1) 1)))
+      ((18) (launch-with-grid l (list gx gy 2)))
+      ((19) (launch-with-block l '(64 1 1)))
+      ((20) (launch-with-block l '(128 2 1)))
+      ((21) (launch-with-qp l (ffi-ptr-add (launch-qp l) 4)))
+      ((22) (launch-with-x l (ffi-ptr-add (launch-x l) 1)))
+      ((23) (launch-with-out l (ffi-ptr-add (launch-out l) 1)))
+      ((24) (launch-with-b l (ffi-ptr-add (launch-b l) 1)))
+      ((25) (launch-with-r l (ffi-ptr-add (launch-r l) 1)))
+      ((26) (launch-with-n (all l) top))
+      ((27) (launch-with-k (all l) top))
+      ((28) (launch-with-x l 0))      ((29) (launch-with-w l 0))
+      ((30) (launch-with-qp l 0))     ((31) (launch-with-out l 0))
+      ((32) (launch-with-b l 0))      ((33) (launch-with-r l 0))
+      (else (error (cat "unknown trap mode " (str mode)))))))
+
+;; Launches a 16 x 32 x 64 kernel with the mistake of mode in this process. Returns 0 when the driver reports status 719
+;; for the launch or at the next synchronization, or in mode 0 when it reports none.
+(def- trap! ((lib Lib) (dir str) (name str) (tc i64) (bits i64) (dt i64) (mode i64)) -> i64 (!fs-ro !ffi)
+  (let* ((kn (load-kernel! lib dir name)) (eb (elem-bytes dt)) (lw (fx* 32 (row-bytes bits 64)))
+         (x (cu/mem-alloc lib (fx+ (fx* 1024 eb) 8))) (w (cu/mem-alloc lib (fx+ lw 8))) (qp (cu/mem-alloc lib 264))
+         (b (cu/mem-alloc lib (fx+ (fx* 32 eb) 8))) (r (cu/mem-alloc lib (fx+ (fx* 512 eb) 8)))
+         (out (cu/mem-alloc lib (fx+ (fx* 512 eb) 8)))
+         (l (make-launch x 1024 w lw qp 64 b 32 r 512 out 512 16 32 64 0 3 (grid-of tc 16 32) '(128 1 1)))
+         (rc (submit! lib (kernel-function kn) (broken l mode tc))) (src (cu/ctx-sync lib)))
+    (if (if (fx= mode 0) (and (fx= rc 0) (fx= src 0)) (or (fx= rc 719) (fx= src 719))) 0 1)))
+
+;; A trap poisons its context for good, so each mode gets its own process.
+(def- trap-children! ((self str) (dir str) (name str) (rest (list str)) (modes (list i64)) (bad i64)) -> i64 (!io !exec)
+  (if (null modes) bad
+    (let ((rc (at (sh/exec-cmd (append (list self dir "--trap" name) rest (list (str (car modes)))) "") 0)))
+      (if (fx= rc 0) nil (print-err (cat "TRAP FAIL " name " mode=" (str (car modes)) " status=" (str rc))))
+      (trap-children! self dir name rest (cdr modes) (if (fx= rc 0) bad (fx+ bad 1))))))
+(def- upto ((a i64) (b i64)) -> (list i64) (if (fx> a b) nil (cons a (upto (fx+ a 1) b))))
+
+;; ---- Benchmark against cuBLASLt ----
+
+(def- (times! !e) ((n i64) (what str) (step (fn () i64 !e))) -> bool !e
+  (if (fx= n 0) t (progn (ok! what (step)) (times! (fx- n 1) what step))))
+
+;; Device microseconds per call of step, from events around 200 calls after 20 warm-up calls.
+(def- (timed! !e) ((lib Lib) (what str) (step (fn () i64 !e))) -> f64 (!ffi !e)
+  (times! 20 what step)
+  (ok! "cuCtxSynchronize" (cu/ctx-sync lib))
+  (let* ((e0 (cu/event-create lib)) (e1 (cu/event-create lib)) (ms (mem/slot-f32 0.0)))
+    (defer (mem/release ms))
+    (ok! "cuEventRecord" (cu/event-record lib e0))
+    (times! 200 what step)
+    (ok! "cuEventRecord" (cu/event-record lib e1))
+    (ok! "cuEventSynchronize" (cu/event-sync lib e1))
+    (ok! "cuEventElapsedTime" (cu/event-elapsed lib ms e0 e1))
+    (ok! "cuEventDestroy" (cu/event-destroy lib e0))
+    (ok! "cuEventDestroy" (cu/event-destroy lib e1))
+    (f64/ (f64* (ffi-read-f32 ms 0) 1000.0) 200.0)))
+
+;; Time of the silu kernel with bias for the weights at w.
+(def- time-kernel! ((lib Lib) (kn Kernel) (tc i64) (bits i64) (m i64) (n i64) (k i64) (x Ptr) (w Ptr) (qp Ptr) (b Ptr)
+                    (out Ptr)) -> f64 !ffi
+  (let* ((l (make-launch x (fx* m k) w (fx* n (row-bytes bits k)) qp (fx* n 2) b n 0 0 out (fx* m n) m n k 2 1
+                         (grid-of tc m n) '(128 1 1)))
+         (args (argument-cells l)))
+    (defer (mem/release-pack! args))
+    (timed! lib "cuLaunchKernel"
+      (lambda () (cu/launch lib (kernel-function kn) (launch-grid l) (launch-block l) (car args))))))
+
+;; Time of cuBLASLt for the same product with f16 weights: C[n,m] = W[k,n]^T @ X[k,m], column by column.
+(def- time-cublaslt! ((lib Lib) (lt Lib) (h int) (m i64) (n i64) (k i64) (x Ptr) (w Ptr) (out Ptr) (ws Ptr)) -> f64 !ffi
+  (let* ((desc (cu/desc-create lt 68 0)) (one (mem/slot-i32 1)) (scales (mem/fixture-f32 '(1.0 0.0))))
+    (defer (mem/release one) (mem/release scales))
+    (ok! "transpose A" (cu/desc-set lt desc 3 one 4))
+    (let* ((lw (cu/layout-create lt 2 k n k)) (lx (cu/layout-create lt 2 k m k))
+           (lo (cu/layout-create lt 2 n m n))
+           (us (timed! lib "cublasLtMatmul" (lambda () (cu/matmul lt h desc scales w lw x lx out lo ws 4194304)))))
+      (ok! "destroy layout" (cu/layout-destroy lt lw))
+      (ok! "destroy layout" (cu/layout-destroy lt lx))
+      (ok! "destroy layout" (cu/layout-destroy lt lo))
+      (ok! "destroy descriptor" (cu/desc-destroy lt desc))
+      us)))
+
+(def- us-text ((x f64)) -> str (s/pad-left (s/fmt-f64-2 x) 6 " "))
+;; Prints one line for an m x n x k layer of zeros. ks holds the W8 and W4 kernels for one row, then for tiles.
+(def- bench-shape! ((lib Lib) (lt (? Lib)) (h int) (ks (list Kernel)) (m i64) (n i64) (k i64)) -> bool (!io !ffi)
+  (let* ((tc (if (fx>= m 9) 1 0)) (zeros (mem/zero-alloc (fx* n k) 2))
+         (x (cu/mem-alloc lib (fx* (fx* m k) 2))) (w8 (cu/mem-alloc lib (fx* n k))) (w4 (cu/mem-alloc lib (fx* n (fx/ k 2))))
+         (w16 (cu/mem-alloc lib (fx* (fx* n k) 2))) (qp (cu/mem-alloc lib (fx* n 8))) (b (cu/mem-alloc lib (fx* n 2)))
+         (out (cu/mem-alloc lib (fx* (fx* m n) 2))) (ws (cu/mem-alloc lib 4194304)))
+    (defer (mem/release zeros))
+    (ok! "upload x" (cu/upload lib x zeros (fx* (fx* m k) 2)))
+    (ok! "upload w8" (cu/upload lib w8 zeros (fx* n k)))
+    (ok! "upload w4" (cu/upload lib w4 zeros (fx* n (fx/ k 2))))
+    (ok! "upload w16" (cu/upload lib w16 zeros (fx* (fx* n k) 2)))
+    (ok! "upload qparams" (cu/upload lib qp zeros (fx* n 8)))
+    (ok! "upload bias" (cu/upload lib b zeros (fx* n 2)))
+    (let* ((us8 (time-kernel! lib (nth (fx* tc 2) ks) tc 8 m n k x w8 qp b out))
+           (us4 (time-kernel! lib (nth (fx+ (fx* tc 2) 1) ks) tc 4 m n k x w4 qp b out))
+           (ref (if (null lt) 0.0 (time-cublaslt! lib lt h m n k x w16 out ws)))
+           (gain (lambda ((us f64)) -> str (if (null lt) "" (cat " (" (s/fmt-f64-2 (f64/ ref us)) "x)")))))
+      (print (cat "[BENCH] M=" (s/pad-left (str m) 3 " ") " N=" (s/pad-left (str n) 4 " ") " K=" (s/pad-left (str k) 4 " ")
+                  (if (fx= tc 1) " (TC): " " (GEMV): ") (if (null lt) "" (cat "cuBLASLt_f16=" (us-text ref) "us  "))
+                  "W8A16=" (us-text us8) "us" (gain us8) "  W4A16=" (us-text us4) "us" (gain us4))))
+    (free-all! lib (list x w8 w4 w16 qp b out ws))))
+
+;; Eight serving shapes, with cuBLASLt next to them where it is installed.
+(def- bench! ((lib Lib) (dir str)) -> bool (!io !fs-ro !ffi)
+  (let* ((found (cu/open-lib! '("libcublasLt.so.12" "libcublasLt.so") (cu/CUBLASLT)))
+         (lt (if (eq (car found) 'ok) (cdr found) nil)) (h (if (null lt) 0 (cu/lt-create lt)))
+         (ks (list (load-kernel! lib dir "alien_qmlp_q8_gemv_f16") (load-kernel! lib dir "alien_qmlp_q4_gemv_f16")
+                   (load-kernel! lib dir "alien_qmlp_q8_tc_f16") (load-kernel! lib dir "alien_qmlp_q4_tc_f16"))))
+    (bench-shapes! lib lt h ks '((1 2048) (16 2048) (64 2048) (256 2048) (1 4096) (16 4096) (64 4096) (256 4096)))
+    (unload-all! lib ks)
+    (if (null lt) t (progn (ok! "cublasLtDestroy" (cu/lt-destroy lt h)) (ok! "dlclose" (cu/close-lib! lt))))))
+(def- bench-shapes! ((lib Lib) (lt (? Lib)) (h int) (ks (list Kernel)) (shapes (list (list i64)))) -> bool (!io !ffi)
+  (if (null shapes) t
+    (progn (bench-shape! lib lt h ks (nth 0 (car shapes)) (nth 1 (car shapes)) (nth 1 (car shapes)))
+           (bench-shapes! lib lt h ks (cdr shapes)))))
+(def- unload-all! ((lib Lib) (ks (list Kernel))) -> bool !ffi
+  (if (null ks) t (progn (ok! "cuModuleUnload" (cu/module-unload lib (kernel-module (car ks)))) (unload-all! lib (cdr ks)))))
+
+;; ---- Command line ----
+
+(def- skip! ((why str)) -> i64 !io (print (cat "[SKIP] gpu_cr19_quant_mlp: " why)) 77)
+
+;; All parity cases, then without a sanitizer the tallest grid that CUDA allows, the benchmark and the trap children.
+(def- run-all! ((lib Lib) (ctx int) (self str) (dir str) (san bool)) -> i64 (!io !fs-ro !exec !ffi)
+  (let* ((bad (parity-all! lib dir san (parity-cases) 0)) (more (and (not san) (fx= bad 0)))
+         (tall (if more (parity! lib dir san (make-case "alien_qmlp_q8_gemv_bf16" 0 8 1 1 1 65535 1 16 0 0 0)) bad)))
+    (if (and more (fx= tall 0)) (bench! lib dir) nil)
+    (ok! "cuCtxDestroy" (cu/ctx-destroy lib ctx))
+    (let ((traps (if (and more (fx= tall 0))
+                   (fx+ (trap-children! self dir "alien_qmlp_q4_tc_f16" '("1" "4" "2") (upto 0 33) 0)
+                        (trap-children! self dir "alien_qmlp_q8_gemv_bf16" '("0" "8" "1")
+                                        '(0 1 2 3 10 16 19 21 26 27 28 29 30 31 32 33) 0)) tall)))
+      (if (fx= traps 0)
+        (progn (print (cat "[OK] cr19_quant_mlp_driver (" (if san "18" "19") "x NaN-prefill parity + partial-tile TC + "
+                           (if san "exact-size sanitize)"
+                             "M=65535 + guard-bands + 48x 719 traps + 2x OK controls + cuBLASLt bench)"))) 0)
+        1))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !ffi)
+  (let ((found (cu/open-lib! '("libcuda.so.1") (cu/CUDA))))
+    (if (eq (car found) 'err) (skip! (cdr found))
+      (progn (defer (cu/close-lib! (cdr found))) (run-with! (cdr found) (sys-argv))))))
+(def- run-with! ((lib Lib) (av (list str))) -> i64 (!io !fs-ro !exec !ffi)
+  (let* ((dir (nth 1 av)) (mode (if (fx> (length av) 2) (nth 2 av) ""))
+         (cell (mem/zero-alloc 1 8)) (word (lambda ((i i64)) -> i64 (or (s/parse-int-strict (nth i av)) -1))))
+    (defer (mem/release cell))
+    (cond
+      ((not (fx= (cu/init lib) 0)) (skip! "no CUDA GPU"))
+      ((not (fx= (cu/device-get lib cell 0) 0)) (skip! "no CUDA device"))
+      ((not (fx= (cu/ctx-create lib cell (ffi-read-i32 cell 0)) 0)) (skip! "no CUDA ctx"))
+      ((equal mode "--first")
+       (let* ((ctx (ffi-read-u64 cell 0)) (bad (parity-all! lib dir nil (first-n (word 3) (parity-cases)) 0)))
+         (ok! "cuCtxDestroy" (cu/ctx-destroy lib ctx))
+         (if (fx= bad 0) (progn (print (cat "[OK] first " (nth 3 av) " parity cases")) 0) 1)))
+      ((equal mode "--trap")
+       (let ((ctx (ffi-read-u64 cell 0)) (rc (trap! lib dir (nth 3 av) (word 4) (word 5) (word 6) (word 7))))
+         ;; The trap's own status is the one that counts, and it sticks to the context.
+         (cu/ctx-destroy lib ctx)
+         rc))
+      (t (run-all! lib (ffi-read-u64 cell 0) (nth 0 av) dir (equal mode "--sanitize"))))))

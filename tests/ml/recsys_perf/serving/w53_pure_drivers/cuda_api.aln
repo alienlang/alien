@@ -1,0 +1,95 @@
+;;; The CUDA Driver API and cuBLASLt entry points of quant_mlp_driver.aln, resolved at run time. Every handle and device
+;;; address is an unsigned 64-bit integer, so a tagged address with a top byte of 0xb4 passes through unchanged.
+
+(module cuda_api
+  (export open-lib! close-lib! CUDA CUBLASLT init device-get ctx-create ctx-destroy ctx-sync module-load module-function
+          module-unload mem-alloc mem-free upload download launch event-create event-destroy event-record event-sync
+          event-elapsed lt-create lt-destroy desc-create desc-destroy desc-set layout-create layout-destroy matmul)
+
+  (extern-c c-dlopen "dlopen" ((name c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Addresses of the functions of a library by name, and its own handle as "".
+  (type Lib (map str int))
+
+  (def CUDA () -> (list str)
+    '("cuInit" "cuDeviceGet" "cuCtxCreate_v2" "cuCtxDestroy_v2" "cuCtxSynchronize" "cuModuleLoadDataEx"
+      "cuModuleGetFunction" "cuModuleUnload" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2"
+      "cuLaunchKernel" "cuEventCreate" "cuEventDestroy_v2" "cuEventRecord" "cuEventSynchronize" "cuEventElapsedTime"))
+  (def CUBLASLT () -> (list str)
+    '("cublasLtCreate" "cublasLtDestroy" "cublasLtMatmulDescCreate" "cublasLtMatmulDescDestroy"
+      "cublasLtMatmulDescSetAttribute" "cublasLtMatrixLayoutCreate" "cublasLtMatrixLayoutDestroy" "cublasLtMatmul"))
+
+  ;; All of names from the first of files that loads, as (ok . lib), or (err . reason) that names what is missing.
+  (def open-lib! ((files (list str)) (names (list str))) -> (pair sym any) !ffi
+    (let ((lib (c-dlopen (car files) 2)))
+      (cond ((not (= lib 0)) (resolve lib (car files) names (put (map) "" lib)))
+            ((null (cdr files)) (cons 'err (cat (car files) " not found")))
+            (t (open-lib! (cdr files) names)))))
+  (def- resolve ((lib int) (file str) (names (list str)) (found Lib)) -> (pair sym any) !ffi
+    (if (null names) (cons 'ok found)
+      (let ((p (c-dlsym lib (car names))))
+        (if (= p 0) (progn (c-dlclose lib) (cons 'err (cat file " has no " (car names))))
+          (resolve lib file (cdr names) (put found (car names) p))))))
+
+  (def close-lib! ((lib Lib)) -> i64 !ffi (c-dlclose (get lib "")))
+
+  ;; Calls symbol of lib with arguments of the given C types and returns its signed status.
+  (defmacro api (lib symbol types &rest args) `(call-c-fn (c-fn ,types -> i32) (get ,lib ,symbol) ,@args))
+
+  ;; What call stores in a fresh 8-byte cell, whose address it gets. An error status ends the driver and names the call.
+  (def- (cell !e) ((what str) (call (fn (int) i64 !e))) -> int (!ffi !e)
+    (let ((out (c-malloc 8)))
+      (defer (c-free out))
+      (ffi-write-u64 out 0 0)
+      (let ((rc (call out)))
+        (if (fx= rc 0) (ffi-read-u64 out 0) (error (cat what " returned " (str rc)))))))
+
+  (def init ((lib Lib)) -> i64 !ffi (api lib "cuInit" (u32) 0))
+  (def device-get ((lib Lib) (out int) (ordinal i64)) -> i64 !ffi (api lib "cuDeviceGet" (c-ptr i32) out ordinal))
+  (def ctx-create ((lib Lib) (out int) (dev i64)) -> i64 !ffi (api lib "cuCtxCreate_v2" (c-ptr u32 i32) out 0 dev))
+  (def ctx-destroy ((lib Lib) (ctx int)) -> i64 !ffi (api lib "cuCtxDestroy_v2" (c-ptr) ctx))
+  (def ctx-sync ((lib Lib)) -> i64 !ffi (api lib "cuCtxSynchronize" ()))
+  (def module-load ((lib Lib) (ptx str)) -> int !ffi
+    (cell "cuModuleLoadDataEx"
+      (lambda ((out int)) (api lib "cuModuleLoadDataEx" (c-ptr c-str u32 c-ptr c-ptr) out ptx 0 0 0))))
+  (def module-function ((lib Lib) (m int) (name str)) -> int !ffi
+    (cell name (lambda ((out int)) (api lib "cuModuleGetFunction" (c-ptr c-ptr c-str) out m name))))
+  (def module-unload ((lib Lib) (m int)) -> i64 !ffi (api lib "cuModuleUnload" (c-ptr) m))
+  (def mem-alloc ((lib Lib) (n int)) -> int !ffi
+    (cell "cuMemAlloc_v2" (lambda ((out int)) (api lib "cuMemAlloc_v2" (c-ptr u64) out n))))
+  (def mem-free ((lib Lib) (p int)) -> i64 !ffi (api lib "cuMemFree_v2" (u64) p))
+  (def upload ((lib Lib) (dst int) (src int) (n int)) -> i64 !ffi (api lib "cuMemcpyHtoD_v2" (u64 c-ptr u64) dst src n))
+  (def download ((lib Lib) (dst int) (src int) (n int)) -> i64 !ffi (api lib "cuMemcpyDtoH_v2" (c-ptr u64 u64) dst src n))
+  ;; grid and block are lists of three extents, and args the address of the vector of argument addresses.
+  (def launch ((lib Lib) (f int) (grid (list i64)) (block (list i64)) (args int)) -> i64 !ffi
+    (api lib "cuLaunchKernel" (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) f (nth 0 grid) (nth 1 grid) (nth 2 grid)
+         (nth 0 block) (nth 1 block) (nth 2 block) 0 0 args 0))
+  (def event-create ((lib Lib)) -> int !ffi
+    (cell "cuEventCreate" (lambda ((out int)) (api lib "cuEventCreate" (c-ptr u32) out 0))))
+  (def event-destroy ((lib Lib) (e int)) -> i64 !ffi (api lib "cuEventDestroy_v2" (c-ptr) e))
+  (def event-record ((lib Lib) (e int)) -> i64 !ffi (api lib "cuEventRecord" (c-ptr c-ptr) e 0))
+  (def event-sync ((lib Lib) (e int)) -> i64 !ffi (api lib "cuEventSynchronize" (c-ptr) e))
+  (def event-elapsed ((lib Lib) (out int) (e0 int) (e1 int)) -> i64 !ffi
+    (api lib "cuEventElapsedTime" (c-ptr c-ptr c-ptr) out e0 e1))
+
+  (def lt-create ((lib Lib)) -> int !ffi (cell "cublasLtCreate" (lambda ((out int)) (api lib "cublasLtCreate" (c-ptr) out))))
+  (def lt-destroy ((lib Lib) (h int)) -> i64 !ffi (api lib "cublasLtDestroy" (c-ptr) h))
+  (def desc-create ((lib Lib) (compute i64) (scale i64)) -> int !ffi
+    (cell "cublasLtMatmulDescCreate"
+      (lambda ((out int)) (api lib "cublasLtMatmulDescCreate" (c-ptr i32 i32) out compute scale))))
+  (def desc-destroy ((lib Lib) (d int)) -> i64 !ffi (api lib "cublasLtMatmulDescDestroy" (c-ptr) d))
+  (def desc-set ((lib Lib) (d int) (attr i64) (p int) (n i64)) -> i64 !ffi
+    (api lib "cublasLtMatmulDescSetAttribute" (c-ptr i32 c-ptr u64) d attr p n))
+  (def layout-create ((lib Lib) (dtype i64) (rows i64) (cols i64) (ld i64)) -> int !ffi
+    (cell "cublasLtMatrixLayoutCreate"
+      (lambda ((out int)) (api lib "cublasLtMatrixLayoutCreate" (c-ptr i32 u64 u64 i64) out dtype rows cols ld))))
+  (def layout-destroy ((lib Lib) (l int)) -> i64 !ffi (api lib "cublasLtMatrixLayoutDestroy" (c-ptr) l))
+  ;; C = alpha * A @ B + beta * C on the default stream, with the heuristic algorithm. scales holds alpha and beta.
+  (def matmul ((lib Lib) (h int) (d int) (scales int) (a int) (la int) (b int) (lb int) (c int) (lc int) (ws int)
+               (n i64)) -> i64 !ffi
+    (api lib "cublasLtMatmul" (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr u64 c-ptr)
+         h d scales a la b lb (+ scales 4) c lc c lc 0 ws n 0)))

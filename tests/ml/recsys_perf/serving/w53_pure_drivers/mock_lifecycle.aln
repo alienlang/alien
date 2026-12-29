@@ -1,0 +1,197 @@
+;;; Checks that mock_cuda.als refuses every use of a handle or device address before it is made and after its end: a second
+;;; destroy, a use after destroy with the place taken again, and all that a destroyed context held. Each refused call sits
+;;; next to the same call on live handles, which must pass. With --held, the last block is still allocated when its context
+;;; ends, which must end the block, too. That leaves its host memory behind, so a Memcheck run goes without --held.
+;;;
+;;;   mock_lifecycle --cycles N    N contexts with the same calls, which must get the same handles, so 255 places aren't the limit
+;;;   mock_lifecycle --fill HOW    one memset, for a build on tagged_host.als: whole passes there, and lost (the address has no
+;;;                                tag), long (one byte too many) and freed must end the process
+
+(import cuda_api :as cu)
+(import cuda_oracle_support :as mem)
+
+(type Lib (map str int))
+;; A module and its function, two events, and a cuBLASLt session, descriptor and layout.
+(struct Handles (module int) (function int) (e0 int) (e1 int) (session int) (desc int) (layout int))
+
+(def- NAME () -> str "alien_qmlp_q8_gemv_f16")
+(def- ptx () -> str (cat ".entry " (NAME) "(" (params 17)))
+(def- params ((n i64)) -> str (if (fx= n 0) ")" (cat ".param .u64 p " (params (fx- n 1)))))
+
+(def- ok! ((what str) (rc i64)) -> i64 (if (fx= rc 0) 0 (error (cat what " returned " (str rc)))))
+;; Counts one refused call.
+(def- no! ((what str) (rc i64)) -> i64 (if (fx= rc 0) (error (cat what " passed")) 1))
+;; The same for a call that makes something and raises when it can't.
+(def- no-new! ((what str) (make (fn () int !ffi))) -> i64 (!ffi !try)
+  (if (eq (at (xa-try make) 0) 'err) 1 (error (cat what " passed"))))
+(def- sum ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (sum (cdr xs)))))
+
+(def- open! ((lib Lib)) -> Handles !ffi
+  (let ((m (cu/module-load lib (ptx))))
+    (make-handles m (cu/module-function lib m (NAME)) (cu/event-create lib) (cu/event-create lib) (cu/lt-create lib)
+                  (cu/desc-create lib 68 0) (cu/layout-create lib 2 1 1 1))))
+
+;; One 1 x 1 x 1 launch of f with every buffer in the block at p.
+(def- launch ((lib Lib) (f int) (p int)) -> i64 !ffi
+  (let ((args (mem/argument-pack (append (words p 6) (list (cons 4 1) (cons 4 1) (cons 4 1) (cons 4 0) (cons 4 0))))))
+    (defer (mem/release-pack! args))
+    (cu/launch lib f '(1 1 1) '(128 1 1) (car args))))
+(def- words ((p int) (n i64)) -> (list (pair i64 int))
+  (if (fx= n 0) nil (cons (cons 8 p) (cons (cons 8 2) (words p (fx- n 1))))))
+(def- matmul ((lib Lib) (host int) (h Handles) (p int)) -> i64 !ffi (multiply lib host (matmul-args h p) p))
+;; Session, descriptor, and address and layout of A, B, C and D. host holds alpha and beta, and p is the workspace.
+(def- matmul-args ((h Handles) (p int)) -> (list int)
+  (let ((l (handles-layout h))) (list (handles-session h) (handles-desc h) p l p l p l p l)))
+(def- multiply ((lib Lib) (host int) (a (list int)) (p int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr u64 c-ptr) -> i32)
+             (get lib "cublasLtMatmul") (nth 0 a) (nth 1 a) host (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) host (nth 6 a) (nth 7 a)
+             (nth 8 a) (nth 9 a) 0 p 8 0))
+;; Each of the ten handles and addresses in turn 4,096 too high, which is the next place of its kind, and then a workspace that
+;; ends behind its block. Counts the refused calls.
+(def- shifted-refused! ((lib Lib) (host int) (h Handles) (p int) (i i64)) -> i64 !ffi
+  (if (fx= i 10) (no! "matmul with a short workspace" (multiply lib host (matmul-args h p) (+ p 8)))
+    (fx+ (no! (cat "matmul with argument " (str i) " off by 4096") (multiply lib host (shift (matmul-args h p) i) p))
+         (shifted-refused! lib host h p (fx+ i 1)))))
+(def- shift ((xs (list int)) (i i64)) -> (list int)
+  (if (fx= i 0) (cons (+ (car xs) 4096) (cdr xs)) (cons (car xs) (shift (cdr xs) (fx- i 1)))))
+
+;; The calls that need a context but no handle.
+(def- without-context! ((lib Lib)) -> i64 (!ffi !try)
+  (sum (list (no! "sync without a context" (cu/ctx-sync lib))
+             (no-new! "allocation without a context" (lambda () (cu/mem-alloc lib 8)))
+             (no-new! "module without a context" (lambda () (cu/module-load lib (ptx))))
+             (no-new! "event without a context" (lambda () (cu/event-create lib)))
+             (no-new! "session without a context" (lambda () (cu/lt-create lib)))
+             (no-new! "descriptor without a context" (lambda () (cu/desc-create lib 68 0)))
+             (no-new! "layout without a context" (lambda () (cu/layout-create lib 2 1 1 1))))))
+
+(def- all-pass! ((lib Lib) (host int) (h Handles) (p int)) -> i64 !ffi
+  (ok! "upload" (cu/upload lib p host 8))
+  (ok! "download" (cu/download lib host p 8))
+  (ok! "launch" (launch lib (handles-function h) p))
+  (ok! "matmul" (matmul lib host h p))
+  (ok! "record" (cu/event-record lib (handles-e0 h)))
+  (ok! "event sync" (cu/event-sync lib (handles-e1 h)))
+  (ok! "elapsed" (cu/event-elapsed lib host (handles-e0 h) (handles-e1 h)))
+  (ok! "attribute" (cu/desc-set lib (handles-desc h) 3 host 4))
+  (ok! "sync" (cu/ctx-sync lib)))
+
+(def- block-refused! ((lib Lib) (host int) (h Handles) (p int)) -> i64 !ffi
+  (sum (list (no! "upload to a freed block" (cu/upload lib p host 8)) (no! "download from a freed block" (cu/download lib host p 8))
+             (no! "launch on a freed block" (launch lib (handles-function h) p))
+             (no! "matmul on a freed block" (matmul lib host h p)) (no! "second free" (cu/mem-free lib p)))))
+(def- module-refused! ((lib Lib) (h Handles) (p int)) -> i64 (!ffi !try)
+  (sum (list (no! "launch of an unloaded module" (launch lib (handles-function h) p))
+             (no-new! "function of an unloaded module" (lambda () (cu/module-function lib (handles-module h) (NAME))))
+             (no! "second unload" (cu/module-unload lib (handles-module h))))))
+;; e is destroyed and other isn't.
+(def- event-refused! ((lib Lib) (host int) (e int) (other int)) -> i64 !ffi
+  (sum (list (no! "record of a destroyed event" (cu/event-record lib e)) (no! "sync on a destroyed event" (cu/event-sync lib e))
+             (no! "elapsed from a destroyed event" (cu/event-elapsed lib host e other))
+             (no! "elapsed to a destroyed event" (cu/event-elapsed lib host other e))
+             (no! "second event destroy" (cu/event-destroy lib e)))))
+
+;; Ends one thing at a time, while everything else is live, and makes a new one in its place before the old one is used.
+(def- one-by-one! ((lib Lib) (host int) (h Handles) (p int)) -> i64 (!ffi !try)
+  (ok! "free" (cu/mem-free lib p))
+  (let* ((q (cu/mem-alloc lib 8))
+         (block (block-refused! lib host h p)))
+    (all-pass! lib host h q)
+    (ok! "unload" (cu/module-unload lib (handles-module h)))
+    ;; A new function takes the place of the old one, so that is tried before there is one, too.
+    (let* ((m (cu/module-load lib (ptx)))
+           (early (no! "launch after unload" (launch lib (handles-function h) q)))
+           (f (cu/module-function lib m (NAME)))
+           (module (fx+ early (module-refused! lib h q))))
+      (ok! "event destroy" (cu/event-destroy lib (handles-e0 h)))
+      (let* ((made (events! lib 7))
+             (event (event-refused! lib host (handles-e0 h) (handles-e1 h)))
+             (next (handles-with-e0 (handles-with-function (handles-with-module h m) f) (car made)))
+             (rest (fx+ (shifted-refused! lib host next q 0) (cublaslt! lib host next q))))
+        (ok! "free" (cu/mem-free lib q))
+        (sum (list block module event rest))))))
+;; n new events, which take every free place.
+(def- events! ((lib Lib) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (cons (cu/event-create lib) (events! lib (fx- n 1)))))
+(def- cublaslt! ((lib Lib) (host int) (h Handles) (p int)) -> i64 (!ffi !try)
+  (all-pass! lib host h p)
+  (ok! "layout destroy" (cu/layout-destroy lib (handles-layout h)))
+  (let* ((h2 (handles-with-layout h (cu/layout-create lib 2 1 1 1)))
+         (layout (fx+ (no! "matmul with a destroyed layout" (matmul lib host h p))
+                      (no! "second layout destroy" (cu/layout-destroy lib (handles-layout h))))))
+    (ok! "descriptor destroy" (cu/desc-destroy lib (handles-desc h)))
+    (let* ((h3 (handles-with-desc h2 (cu/desc-create lib 68 0)))
+           (desc (sum (list (no! "matmul with a destroyed descriptor" (matmul lib host h2 p))
+                            (no! "attribute of a destroyed descriptor" (cu/desc-set lib (handles-desc h) 3 host 4))
+                            (no! "second descriptor destroy" (cu/desc-destroy lib (handles-desc h)))))))
+      (ok! "session destroy" (cu/lt-destroy lib (handles-session h)))
+      (let* ((h4 (handles-with-session h3 (cu/lt-create lib)))
+             (session (fx+ (no! "matmul with a destroyed session" (matmul lib host h3 p))
+                           (no! "second session destroy" (cu/lt-destroy lib (handles-session h))))))
+        (all-pass! lib host h4 p)
+        (sum (list layout desc session))))))
+
+;; All that a destroyed context held, before or after there is a new one.
+(def- ended! ((lib Lib) (host int) (h Handles) (p int)) -> i64 (!ffi !try)
+  (sum (list (block-refused! lib host h p) (module-refused! lib h p) (event-refused! lib host (handles-e1 h) (handles-e1 h))
+             (no! "session of a destroyed context" (cu/lt-destroy lib (handles-session h)))
+             (no! "attribute of a destroyed context" (cu/desc-set lib (handles-desc h) 3 host 4))
+             (no! "descriptor of a destroyed context" (cu/desc-destroy lib (handles-desc h)))
+             (no! "layout of a destroyed context" (cu/layout-destroy lib (handles-layout h))))))
+
+(def- context! ((lib Lib) (cell int)) -> int !ffi (ok! "context" (cu/ctx-create lib cell 0)) (ffi-read-u64 cell 0))
+
+;; One context for 32 calls: 7 that need a context before there is one, everything once, and 5 more that must fail. Only the block
+;; is freed, so the end of the context has to clear the rest. Returns the context, the block and the handles.
+(def- cycle! ((lib Lib) (host int)) -> (list any) (!ffi !try)
+  (without-context! lib)
+  (let* ((c (context! lib host)) (h (open! lib)) (p (cu/mem-alloc lib 8)))
+    (all-pass! lib host h p)
+    (no! "context next to another" (cu/ctx-create lib host 0))
+    (no-new! "empty block" (lambda () (cu/mem-alloc lib 0)))
+    (no-new! "module without a kernel" (lambda () (cu/module-load lib "// no kernel")))
+    (no-new! "kernel without parameters" (lambda () (cu/module-load lib ".entry f")))
+    (no-new! "kernel with 16 parameters" (lambda () (cu/module-load lib (cat ".entry " (NAME) "(" (params 16)))))
+    (ok! "free" (cu/mem-free lib p))
+    (ok! "context destroy" (cu/ctx-destroy lib c))
+    (list c p h)))
+(def- cycles! ((lib Lib) (host int) (n i64) (before (? (list any)))) -> i64 (!ffi !try)
+  (if (fx= n 0) 0
+    (let ((made (cycle! lib host)))
+      (if (or (null before) (equal made before)) (cycles! lib host (fx- n 1) made)
+        (error (cat "a new context gave out " (format-sexp made) " and the one before " (format-sexp before)))))))
+
+(def- fill! ((how str)) -> i64 (!io !ffi)
+  (let ((p (mem/zero-alloc 1 8)))
+    (cond ((equal how "whole") (mem/fill! p 7 8) (mem/release p))
+          ((equal how "lost") (mem/fill! (u64-and p 72057594037927935) 7 8))
+          ((equal how "long") (mem/fill! p 7 9))
+          ((equal how "freed") (mem/release p) (mem/fill! p 7 8))
+          (t (error (cat "unknown fill " how))))
+    (print (cat "[OK] mock_lifecycle fill " how))
+    0))
+
+(def xa-cli-main () -> i64 (!io !ffi !try)
+  (let ((av (append (sys-argv) '("" ""))))
+    (cond ((equal (nth 1 av) "--fill") (fill! (nth 2 av)))
+          (t (with-library! (nth 1 av) (or (int (nth 2 av)) 0))))))
+(def- with-library! ((mode str) (n i64)) -> i64 (!io !ffi !try)
+  (let* ((lib (cdr (cu/open-lib! '("libcuda.so.1") (append (cu/CUDA) (cu/CUBLASLT))))) (host (mem/zero-alloc 1 8)))
+    (defer (mem/release host) (cu/close-lib! lib))
+    (if (equal mode "--cycles") (cycles! lib host n nil) (lifecycle! lib host (equal mode "--held")))))
+
+(def- lifecycle! ((lib Lib) (host int) (held bool)) -> i64 (!io !ffi !try)
+  (ok! "init" (cu/init lib))
+  (let* ((before (without-context! lib)) (c0 (context! lib host)) (h0 (open! lib)) (p0 (cu/mem-alloc lib 8)))
+    (all-pass! lib host h0 p0)
+    (let ((single (one-by-one! lib host h0 p0)))
+      (ok! "context destroy" (cu/ctx-destroy lib c0))
+      (let* ((after (without-context! lib)) (c1 (context! lib host)) (h1 (open! lib)) (p1 (cu/mem-alloc lib 8)))
+        (all-pass! lib host h1 p1)
+        (if held nil (ok! "free" (cu/mem-free lib p1)))
+        (ok! "context destroy" (cu/ctx-destroy lib c1))
+        ;; The new context gets the handle of the old one, but nothing else of it comes back.
+        (let* ((ended (fx+ (no! "second context destroy" (cu/ctx-destroy lib c1)) (ended! lib host h1 p1)))
+               (c2 (context! lib host)) (again (ended! lib host h1 p1)))
+          (ok! "context destroy" (cu/ctx-destroy lib c2))
+          (print (cat "[OK] mock_lifecycle " (str (sum (list before single after ended again))) " refused"))
+          0)))))

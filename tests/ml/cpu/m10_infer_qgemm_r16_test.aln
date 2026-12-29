@@ -12,7 +12,7 @@
 ;;;   5. Paged attention D=32 single-head & GQA-2 (accurate < 1e-5 vs f64, NaN fallback, 1T == 8T),
 ;;;      KV_POOL_APPLY uniqueness (3/12/64 stack & 65 bitset, BAD_ARGS & ALIAS_ERR), AVX-512 f32
 ;;;      comparisons (eq/ne/lt/le/gt/ge, vec & broadcast, NaN/-0/Inf), bool/f32 where, and rank-3 COPY_STRIDED.
-;;;   6. Direct leading+trailing PROT_NONE guard-page & FE_INVALID qNaN trapping C11 harness across
+;;;   6. Leading+trailing PROT_NONE guard pages & FE_INVALID qNaN trapping (w53_pure_drivers/guard_driver.aln) across
 ;;;      Q8_VNNI, Q4_G32, Q8_0, FP32 M=1..12, D=32 PAGED_ATTN, and EW_BINARY f32 cmp (GCC & Clang -Werror).
 ;;;
 ;;; Run from repo root:
@@ -25,7 +25,7 @@
 (import ml.bin_codec :as bc)
 (import ml.runtime :as rt)
 (import ml.quant :as qnt)
-(import ml.runtime_build :as rb)
+(import w53_pure_drivers.guard_build :as gb)
 (import ml_cpu_test_helpers :only (assert-true fabs))
 (import ml_cpu_num_pure_helpers :only (gen-loop))
 (import ml_cpu_pure_helpers :only (dot-f64-loop f64-list-max href iota make-seq-slots slice-loop))
@@ -811,215 +811,11 @@
       t)))
 
 ;; ---------------------------------------------------------------------------
-;; Section 6: PROT_NONE guard-page C11 harness across every optimized kernel
+;; Section 6: PROT_NONE guard pages around every tensor of every optimized kernel
 ;; ---------------------------------------------------------------------------
 
-;; C11 source that brackets every input/output buffer with leading AND trailing PROT_NONE guard
-;; pages (tested both left-aligned and right-aligned) and enables FE_INVALID trapping on qNaN cmps.
-(def- guard-harness-src () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <fenv.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <stdint.h>\n"
-    "#include <stdbool.h>\n"
-    "#include <string.h>\n"
-    "#include <math.h>\n"
-    "#include <sys/mman.h>\n"
-    "#include <unistd.h>\n"
-    "#include \"ext/ml/rt_common.h\"\n"
-    "#include \"ext/ml/rt_cpu_bf16.h\"\n"
-    "static uint8_t *g_guard_out = NULL;\n"
-    "static size_t g_guard_out_sz = 0;\n"
-    "static int g_guard_left = 0;\n"
-    "static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero,\n"
-    "                            uint64_t *out_h, char *errbuf, size_t errsz) {\n"
-    "    (void)errbuf; (void)errsz;\n"
-    "    size_t nb = (size_t)numel * rt_dtype_size(dt);\n"
-    "    if (nb > g_guard_out_sz) { fprintf(stderr, \"guard out too small\\n\"); abort(); }\n"
-    "    uint8_t *ptr = g_guard_left ? g_guard_out : (g_guard_out + (g_guard_out_sz - nb));\n"
-    "    if (zero && nb > 0) memset(ptr, 0, nb);\n"
-    "    st->slots[0].in_use = true; st->slots[0].dtype = dt;\n"
-    "    st->slots[0].numel = numel; st->slots[0].nbytes = nb; st->slots[0].host_ptr = ptr;\n"
-    "    if (out_h) *out_h = 1;\n"
-    "    return 0;\n"
-    "}\n"
-    "static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *errbuf, size_t errsz) {\n"
-    "    return rt_alloc_slot_ex(st, dt, numel, false, out_h, errbuf, errsz);\n"
-    "}\n"
-    "static void rt_free_slot_idx(RtState *st, int slot) { (void)st; (void)slot; }\n"
-    "static bool rt_read_file_all(int d, const char *n, uint8_t **b, size_t *l) { (void)d; (void)n; (void)b; (void)l; return false; }\n"
-    "static bool rt_write_file_all(int f, const void *b, size_t l) { (void)f; (void)b; (void)l; return false; }\n"
-    "static void rt_cuda_streams_sync_comm(RtState *st) { (void)st; }\n"
-    "static void rt_cuda_streams_shutdown(RtState *st) { (void)st; }\n"
-    "static bool rt_cuda_half_cast(RtState *st, RtDtype d, const RtSlot *s, uint64_t *o, char *ec, char *eb, size_t es) {\n"
-    "    (void)st; (void)d; (void)s; (void)o; (void)ec; (void)eb; (void)es; return false;\n"
-    "}\n"
-    "#include \"ext/ml/rt_ops.h\"\n"
-    "#include \"ext/ml/rt_gemm.h\"\n"
-    "typedef struct { void *base; size_t map_sz; void *ptr; } GuardBuf;\n"
-    "static GuardBuf guard_alloc(size_t nb, int align_left) {\n"
-    "    long ps = sysconf(_SC_PAGESIZE);\n"
-    "    size_t pg = (size_t)ps;\n"
-    "    size_t data_pages = (nb == 0 ? 1 : (nb + pg - 1) / pg);\n"
-    "    /* Layout: [leading PROT_NONE][data_pages RW][trailing PROT_NONE]. */\n"
-    "    size_t map_sz = (data_pages + 2) * pg;\n"
-    "    uint8_t *base = (uint8_t *)mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
-    "    if (base == MAP_FAILED) abort();\n"
-    "    if (mprotect(base, pg, PROT_NONE) != 0) abort();\n"
-    "    if (mprotect(base + (data_pages + 1) * pg, pg, PROT_NONE) != 0) abort();\n"
-    "    size_t off = align_left ? pg : ((data_pages + 1) * pg - nb);\n"
-    "    if (!align_left && nb >= 4 && (off & 3)) off &= ~(size_t)3;\n"
-    "    GuardBuf g = { base, map_sz, base + off };\n"
-    "    return g;\n"
-    "}\n"
-    "static void guard_free(GuardBuf g) { munmap(g.base, g.map_sz); }\n"
-    "static void fill_f32(float *p, int64_t n, uint32_t s) {\n"
-    "    for (int64_t i = 0; i < n; ++i) { s = s * 1664525u + 1013904223u; p[i] = ((float)(int32_t)(s >> 8) / 8388608.0f); }\n"
-    "}\n"
-    "static void test_qgemm_guard(RtState *st, const char *mode, int64_t m, int64_t n, int64_t k, int al) {\n"
-    "    int is_q4 = (mode[1] == '4');\n"
-    "    size_t anb = (size_t)(m * k) * sizeof(float);\n"
-    "    size_t qnb = is_q4 ? (size_t)(n * (k / 2)) : (size_t)(n * k);\n"
-    "    size_t snb = (is_q4 ? (size_t)(n * (k / 32)) : (size_t)n) * sizeof(float);\n"
-    "    size_t onb = (size_t)(m * n) * sizeof(float);\n"
-    "    GuardBuf ga = guard_alloc(anb, al), gq = guard_alloc(qnb, al), gs = guard_alloc(snb, al), go = guard_alloc(onb, al);\n"
-    "    fill_f32((float *)ga.ptr, m * k, (uint32_t)(m * 31 + n * 7 + k));\n"
-    "    uint8_t *qp = (uint8_t *)gq.ptr;\n"
-    "    for (size_t i = 0; i < qnb; ++i) qp[i] = (uint8_t)((i * 37 + 11) & 0xFF);\n"
-    "    float *sp = (float *)gs.ptr;\n"
-    "    for (size_t i = 0; i < snb / 4; ++i) sp[i] = 0.02f;\n"
-    "    g_guard_out = (uint8_t *)go.ptr; g_guard_out_sz = onb; g_guard_left = al;\n"
-    "    RtSlot sa = {0}, sq = {0}, ss = {0};\n"
-    "    sa.dtype = DT_F32; sa.numel = m * k; sa.host_ptr = ga.ptr;\n"
-    "    sq.dtype = DT_U8; sq.numel = (int64_t)qnb; sq.host_ptr = gq.ptr;\n"
-    "    ss.dtype = DT_F32; ss.numel = (int64_t)(snb / 4); ss.host_ptr = gs.ptr;\n"
-    "    uint64_t oh = 0; char ec[64] = {0}, eb[256] = {0};\n"
-    "    if (!rt_op_qgemm(st, mode, &sa, &sq, &ss, m, n, k, &oh, ec, eb, sizeof(eb))) {\n"
-    "        fprintf(stderr, \"guard qgemm %s %lldx%lldx%lld failed: %s %s\\n\", mode, (long long)m, (long long)n, (long long)k, ec, eb);\n"
-    "        abort();\n"
-    "    }\n"
-    "    guard_free(go); guard_free(gs); guard_free(gq); guard_free(ga);\n"
-    "}\n"
-    "static void test_fp32_guard(RtState *st, int64_t m, int64_t n, int64_t k, int al) {\n"
-    "    GuardBuf ga = guard_alloc((size_t)(m * k) * 4, al);\n"
-    "    GuardBuf gb = guard_alloc((size_t)(n * k) * 4, al);\n"
-    "    GuardBuf gc = guard_alloc((size_t)(m * n) * 4, al);\n"
-    "    fill_f32((float *)ga.ptr, m * k, (uint32_t)(m + n + k));\n"
-    "    fill_f32((float *)gb.ptr, n * k, (uint32_t)(m * 3 + n * 5 + k));\n"
-    "    if (!rt_gemm_dispatch(st, DT_F32, ga.ptr, gb.ptr, gc.ptr, m, n, k, false, true)) abort();\n"
-    "    guard_free(gc); guard_free(gb); guard_free(ga);\n"
-    "}\n"
-    "static void test_pa_guard(RtState *st, int64_t nh, int64_t nkv, int64_t S, int64_t D, int64_t klen, int al) {\n"
-    "    int64_t nblk = (klen + S - 1) / S;\n"
-    "    size_t qnb = (size_t)(nh * D) * 4, kvnb = (size_t)(nblk * nkv * S * D) * 4;\n"
-    "    GuardBuf gq = guard_alloc(qnb, al), gk = guard_alloc(kvnb, al), gv = guard_alloc(kvnb, al), go = guard_alloc(qnb, al);\n"
-    "    GuardBuf gbt = guard_alloc((size_t)nblk * 4, al), gql = guard_alloc(4, al), gsl = guard_alloc(4, al);\n"
-    "    fill_f32((float *)gq.ptr, nh * D, 77); fill_f32((float *)gk.ptr, nblk * nkv * S * D, 88); fill_f32((float *)gv.ptr, nblk * nkv * S * D, 99);\n"
-    "    for (int64_t i = 0; i < nblk; ++i) ((int32_t *)gbt.ptr)[i] = (int32_t)i;\n"
-    "    *(int32_t *)gql.ptr = 1; *(int32_t *)gsl.ptr = (int32_t)klen;\n"
-    "    g_guard_out = (uint8_t *)go.ptr; g_guard_out_sz = qnb; g_guard_left = al;\n"
-    "    RtSlot sq = {0}, sk = {0}, sv = {0}, sbt = {0}, sql = {0}, ssl = {0};\n"
-    "    sq.dtype = DT_F32; sq.numel = nh * D; sq.host_ptr = gq.ptr;\n"
-    "    sk.dtype = DT_F32; sk.numel = nblk * nkv * S * D; sk.host_ptr = gk.ptr;\n"
-    "    sk.is_kv_pool = true; sk.kv_meta.num_blocks = nblk; sk.kv_meta.n_kv_heads = nkv; sk.kv_meta.block_size = S; sk.kv_meta.head_dim = D;\n"
-    "    sv = sk; sv.host_ptr = gv.ptr;\n"
-    "    sbt.dtype = DT_I32; sbt.numel = nblk; sbt.host_ptr = gbt.ptr;\n"
-    "    sql.dtype = DT_I32; sql.numel = 1; sql.host_ptr = gql.ptr;\n"
-    "    ssl.dtype = DT_I32; ssl.numel = 1; ssl.host_ptr = gsl.ptr;\n"
-    "    uint64_t oh = 0; char ec[64] = {0}, eb[256] = {0};\n"
-    "    if (!rt_op_paged_attn(st, &sq, &sk, &sv, &sbt, &sql, &ssl, 1, nh, nkv, nblk, 1, 0.125f, &oh, ec, eb, sizeof(eb))) abort();\n"
-    "    guard_free(gsl); guard_free(gql); guard_free(gbt); guard_free(go); guard_free(gv); guard_free(gk); guard_free(gq);\n"
-    "}\n"
-    "static void test_qnan_cmp_traps(RtState *st, int al) {\n"
-    "    const int64_t N = 21;\n"
-    "    uint32_t qnan_bits = 0x7FC00001u, nqnan_bits = 0xFFC00002u;\n"
-    "    float qnan = 0.0f, nqnan = 0.0f;\n"
-    "    memcpy(&qnan, &qnan_bits, 4); memcpy(&nqnan, &nqnan_bits, 4);\n"
-    "    GuardBuf gx = guard_alloc((size_t)N * 4, al), gy = guard_alloc((size_t)N * 4, al);\n"
-    "    GuardBuf gsc = guard_alloc(4, al), go = guard_alloc((size_t)N, al);\n"
-    "    float *xs = (float *)gx.ptr, *ys = (float *)gy.ptr;\n"
-    "    float vals[6] = { -INFINITY, -3.5f, -0.0f, 0.0f, 3.5f, INFINITY };\n"
-    "    for (int64_t i = 0; i < N; ++i) {\n"
-    "        xs[i] = (i == 3 || i == 17) ? qnan : (i == 11 ? nqnan : vals[i % 6]);\n"
-    "        ys[i] = (i == 5 || i == 18) ? qnan : (i == 12 ? nqnan : vals[(i + 2) % 6]);\n"
-    "    }\n"
-    "    xs[2] = -0.0f; ys[2] = 0.0f; xs[16] = 0.0f; ys[16] = -0.0f;\n"
-    "    *(float *)gsc.ptr = qnan;\n"
-    "    g_guard_out = (uint8_t *)go.ptr; g_guard_out_sz = (size_t)N; g_guard_left = al;\n"
-    "    RtSlot sx = {0}, sy = {0}, ssc = {0};\n"
-    "    sx.dtype = DT_F32; sx.numel = N; sx.host_ptr = gx.ptr;\n"
-    "    sy.dtype = DT_F32; sy.numel = N; sy.host_ptr = gy.ptr;\n"
-    "    ssc.dtype = DT_F32; ssc.numel = 1; ssc.host_ptr = gsc.ptr;\n"
-    "    const char *ops[6] = {\"eq\", \"ne\", \"lt\", \"le\", \"gt\", \"ge\"};\n"
-    "    const RtSlot *lhs[3] = { &sx, &sx, &ssc }, *rhs[3] = { &sy, &ssc, &sy };\n"
-    "    feclearexcept(FE_ALL_EXCEPT);\n"
-    "    feenableexcept(FE_INVALID);\n"
-    "    for (int oi = 0; oi < 6; ++oi) for (int ci = 0; ci < 3; ++ci) {\n"
-    "        uint64_t oh = 0; char ec[64] = {0}, eb[256] = {0};\n"
-    "        if (!rt_op_ew_binary(st, ops[oi], lhs[ci], rhs[ci], &oh, ec, eb, sizeof(eb))) abort();\n"
-    "    }\n"
-    "    fedisableexcept(FE_INVALID);\n"
-    "    guard_free(go); guard_free(gsc); guard_free(gy); guard_free(gx);\n"
-    "}\n"
-    "int main(void) {\n"
-    "    RtState *st = (RtState *)calloc(1, sizeof(RtState));\n"
-    "    setenv(\"ALIEN_ML_THREADS\", \"4\", 1);\n"
-    "    rt_pool_init(&st->pool);\n"
-    "    int64_t ms[6] = {1, 2, 3, 4, 5, 7};\n"
-    "    int64_t ns[7] = {1, 3, 4, 7, 8, 9, 19};\n"
-    "    int64_t ks[7] = {1, 15, 16, 63, 64, 65, 129};\n"
-    "    for (int al = 0; al <= 1; ++al) {\n"
-    "        test_qnan_cmp_traps(st, al);\n"
-    "        for (int im = 0; im < 6; ++im) for (int in = 0; in < 7; ++in) for (int ik = 0; ik < 7; ++ik) {\n"
-    "            test_qgemm_guard(st, \"q8_vnni\", ms[im], ns[in], ks[ik], al);\n"
-    "            test_qgemm_guard(st, \"q8_0\",    ms[im], ns[in], ks[ik], al);\n"
-    "            test_fp32_guard(st, ms[im], ns[in], ks[ik], al);\n"
-    "        }\n"
-    "        test_qgemm_guard(st, \"q8_vnni\", 1, 13, 16449, al);\n"
-    "        test_qgemm_guard(st, \"q8_vnni\", 4, 9, 16449, al);\n"
-    "        test_qgemm_guard(st, \"q8_vnni\", 33, 9, 129, al);\n"
-    "        int64_t q4ks[4] = {32, 64, 4096, 4128};\n"
-    "        for (int im = 0; im < 6; ++im) for (int in = 0; in < 7; ++in) for (int ik = 0; ik < 4; ++ik)\n"
-    "            test_qgemm_guard(st, \"q4_g32\", ms[im], ns[in], q4ks[ik], al);\n"
-    "        test_fp32_guard(st, 6, 17, 65, al);\n"
-    "        test_fp32_guard(st, 8, 33, 129, al);\n"
-    "        test_fp32_guard(st, 12, 33, 65, al);\n"
-    "        int64_t klens[5] = {1, 3, 7, 8, 29};\n"
-    "        for (int i = 0; i < 5; ++i) {\n"
-    "            test_pa_guard(st, 4, 2, 8, 32, klens[i], al);\n"
-    "            test_pa_guard(st, 2, 2, 8, 32, klens[i], al);\n"
-    "            test_pa_guard(st, 4, 2, 16, 32, klens[i], al);\n"
-    "        }\n"
-    "    }\n"
-    "    rt_pool_destroy(&st->pool);\n"
-    "    free(st);\n"
-    "    printf(\"GUARD_PAGES_ALL_OK\\n\");\n"
-    "    return 0;\n"
-    "}\n"))
-
-;; Compiles and runs the leading+trailing PROT_NONE guard-page & FE_INVALID qNaN harness under cc.
-(def- run-guard-cc! ((tmp str) (label str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmp (cat "guard_test_" label ".c")))
-         (bin-path (sh/path-join tmp (cat "guard_test_" label)))
-         (_wr (write-file c-path (guard-harness-src)))
-         (fs (rb/w2-leaf-flags "." tmp))
-         (comp (sh/exec-cmd
-                 (append (list cc "-O2" "-std=c11" "-march=native" "-ffp-contract=off" "-pthread"
-                               "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." c-path)
-                         (append fs (list "-o" bin-path "-lm")))
-                 ""))
-         (_chk-c (assert-true (cat "guard compile (" label ") failed: " (at comp 2))
-                              (fx= (at comp 0) 0)))
-         (run (sh/exec-cmd (list bin-path) ""))
-         (_chk-r (assert-true (cat "guard run (" label ") failed: " (at run 2))
-                              (and (fx= (at run 0) 0)
-                                   (strx/contains (at run 1) "GUARD_PAGES_ALL_OK")))))
-    t))
-
-;; Compiles and runs the leading+trailing PROT_NONE + FE_INVALID qNaN harness under GCC and Clang (a missing clang is a
-;; [SKIP], and the [OK] line names only the compilers that ran).
+;; Runs the guard-page and FE_INVALID qNaN driver of w53_pure_drivers/ on the CPU kernels as GCC and Clang compile them (a missing
+;; clang is a [SKIP], and the [OK] line names only the compilers that ran).
 (def- test-section-guard-pages! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((g1 (sh/which "gcc"))
          (g2 (sh/which "cc"))
@@ -1031,15 +827,15 @@
          (clang-bin (cond ((and (stringp c1) (fx> (len c1) 0) (sh/file-p c1)) c1)
                           ((and (stringp c2) (fx> (len c2) 0) (sh/file-p c2)) c2)
                           (t "")))
-         (has-clang (fx> (len clang-bin) 0)))
-    (progn
-      (run-guard-cc! tmp "gcc" gcc-bin)
-      (if has-clang
-        (run-guard-cc! tmp "clang" clang-bin)
-        (print "[SKIP] Section 6 clang guard-page/qNaN checks: clang not found"))
-      (print (cat "  [OK] Section 6: leading+trailing PROT_NONE guard pages & FE_INVALID qNaN traps passed ("
-                  (if has-clang "GCC & Clang" "GCC only") ")"))
-      t)))
+         (has-clang (fx> (len clang-bin) 0))
+         (target (gb/guard-target)))
+    (if (null target) (print "[SKIP] Section 6 guard-page/qNaN checks: needs Linux on x86-64 or AArch64")
+      (progn
+        (gb/run-guards! tmp (str target) (cons (cons "gcc" gcc-bin) (if has-clang (list (cons "clang" clang-bin)) nil)))
+        (if has-clang nil (print "[SKIP] Section 6 clang guard-page/qNaN checks: clang not found"))
+        (print (cat "  [OK] Section 6: leading+trailing PROT_NONE guard pages & FE_INVALID qNaN traps passed ("
+                    (if has-clang "GCC & Clang" "GCC only") ")"))))
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point
