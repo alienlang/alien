@@ -690,8 +690,12 @@
     (cond ((null xs) nil)
           ((and (not (fx= (calevent-id ev) (calevent-id (car xs)))) (events-overlap? ev (car xs))) t)
           (t (cal-event-overlaps-list? ev (cdr xs)))))
+  ;; Only compare the candidate on a date on which it occurs.
   (def cal-event-has-conflict? ((st ClockCalEngine) (ev CalEvent) (y i64) (m i64) (d i64)) -> bool
-    (if (not (valid-civil-date? y m d)) nil (cal-event-overlaps-list? ev (cal-events-on-day st y m d))))
+    (and (valid-civil-date? y m d)
+         (let ((day (civil-to-days y m d)))
+           (and (event-occurs-on-day? ev day)
+                (cal-event-overlaps-list? ev (events-on-day (clockcalengine-events st) day))))))
 
   ;; Canonical deterministic state serialization and 56-bit / SHA-256 hashing (full and lock-redacted).
   (def- canon-alarms! ((as (vec Alarm)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
