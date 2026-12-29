@@ -3,6 +3,8 @@
 ;;; and matched-boundary turn latency benchmark for AlienTouch Backends #5
 ;;; (Swift 6) and #6 (Kotlin) vs AMBC v1 and C11 AOT.
 ;;; Emits bench/touch/results_native_codegen.json with zero internal paths.
+;;; Run by hand with both library roots:
+;;; build/alien-run --lib-dir lib --lib-dir tests/touch bench/touch/bench_native_codegen.aln [work_dir | --self-check]
 
 (import touch.layout_build :as layout-build)
 (import touch.aot_native_common :as nc)
@@ -532,7 +534,7 @@
                     (lambda ((dir str)) -> i64 (bench-main (list dir)))))
       ((equal args (list "--self-check")) (sh/with-temp-dir "touch-native-codegen-check" self-check))
       ((and (= (len args) 1) (> (len (car args)) 0) (not (= (byte (car args) 0) 45))) (bench-main args))
-      (t (progn (print-err "usage: bench_native_codegen.aln [work_dir | --self-check]") 2)))))
+      (t (progn (print-err "usage: build/alien-run --lib-dir lib --lib-dir tests/touch bench/touch/bench_native_codegen.aln [work_dir | --self-check]") 2)))))
 
 ;; Verify both C11/AMBC oracles with cc on two active turns, without Clang or mobile SDKs.
 (def- self-check ((dir str)) -> i64 (!io !fs !fs-ro !exec)

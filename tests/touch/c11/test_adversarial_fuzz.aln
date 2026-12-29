@@ -6,7 +6,7 @@
 (import touch_bc_builder :as bc)
 (import touch_ios_ffi :only (c-mock-new c-mock-free c-mock-init c-mock-get c-mock-find c-mock-view-str c-ios-create))
 
-;; iOS mock host FFI bindings (linked with ext/touch/ios/*.c + -DAM_TEST_WITH_IOS).
+;; iOS mock host FFI bindings (linked with the iOS test ABI objects).
 (extern-c c-ios-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
 (extern-c c-ios-apply "am_ios_host_apply_patch" ((h c-ptr) (pe c-ptr) (onr c-ptr)) -> i32)
 (extern-c c-ios-env-gen "am_ios_host_measure_env_gen" ((h c-ptr)) -> u32)

@@ -1881,7 +1881,7 @@
       (let* ((bin (cat dir "/test-touch-primitives"))
              (pr-o (cat dir "/touch_primitives_c.o"))
              (f0 (build-aln-obj "Touch primitives C11" "tests/touch/c11/test_touch_primitives_c.aln" "ffi,io,fs-ro,fs,try" pr-o))
-             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
              (srcs (cons pr-o (append (core-link dir) (ios-adapter dir) (test-abi dir '("ios")))))
              (compile (if (= f0 0)
                         (run "Compile C11 touch primitives and host snapshot capture" (append cpp (append srcs (list "-lm" "-o" bin))))
@@ -2005,7 +2005,7 @@
              (lv2e-o (cat dir "/layout_v2_e2e.o"))
              (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/c11/test_layout_v2_e2e.aln" "ffi,io,fs-ro,try" lv2e-o))
              (srcs (cons lv2e-o (append (core-link dir) (ios-adapter dir) (test-abi dir '("ios")))))
-             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DAM_TEST_WITH_IOS" "-Iext/touch/core" "-Iext/touch/ios"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
              (cmp (if (= e7 0)
                     (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
                       (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
