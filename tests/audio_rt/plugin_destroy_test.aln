@@ -1,0 +1,251 @@
+;;; tests/audio_rt/plugin_destroy_test.aln -- destroy of the CLAP adapter and the WASAPI shim while a callback that outlived
+;;; the stop timeout is still inside, or has just returned. `plugin_shim/destroy_driver.aln` parks audio pthreads inside the
+;;; real C shims and counts each block they own. The suite runs it plain, under ASan+UBSan with LeakSanitizer, and under
+;;; TSan. It then plants faults in private copies of the two C files, first of all the
+;;; destroy loops as they once shipped, which freed a context with a callback inside and leaked its buffers. A fault has to
+;;; fail the plain run by a named mismatch, and each sanitizer that can see it by the report named beside it.
+;;; Runs plain, ASan+UBSan+LSan, and TSan unconditionally by default (missing runtimes fail);
+;;; set ALIEN_AUDIO_RT_NO_SANITIZERS=1 explicitly to skip sanitizer modes on plain-only hosts.
+;;; every failed compile, link or run fails the suite.
+
+(import sh :as sh)
+(import str :as s)
+(import audio_rt_host_helpers :only (find-tool repo-root host-alien-target))
+(import audio_rt_pool_helpers :only (Job Done pool-by-label result-of all-passed))
+(import bridges.leaf_suite_helpers :only (alien-s-cmd driver-cmd c-cmd in-dir map-l count-p bad))
+
+;; ---- Planted faults ----
+;; Shim, name, first and last text of the region to replace ("" when the first is all of it), the replacement, and the
+;; runs that must fail: mode, cases ("all", or "late" for the late return alone) and the text of the report.
+(type Run (tuple str str str))
+(type Fault (tuple str str str str str (list Run)))
+
+(def- run ((mode str) (cases str) (report str)) -> Run (vec mode cases report))
+(def- fault ((shim str) (name str) (first str) (last str) (new str) (runs (list Run))) -> Fault (vec shim name first last new runs))
+(def- plain () -> Run (run "plain" "all" "MISMATCH "))
+(def- leak () -> Run (run "asan" "all" "LeakSanitizer: detected memory leaks"))
+(def- double () -> Run (run "asan" "all" "AddressSanitizer: attempting double-free"))
+(def- uaf () -> (list Run)
+  (list (plain) (run "asan" "all" "AddressSanitizer: heap-use-after-free") (run "tsan" "all" "WARNING: ThreadSanitizer: ")))
+
+;; Faults of the walk over the retired list, which reads the same in both files.
+(def- walk-faults ((shim str)) -> (list Fault)
+  (let ((check "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }"))
+    (list
+      (fault shim "busy context freed" check "" "" (uaf))
+      (fault shim "idle context kept" check "" "{ link = &r->retired_next; continue; }" (list (plain) (leak)))
+      (fault shim "walk ends at a busy context" check "" "if (!adsp_gate_close_and_wait(&r->gate, 0u)) break;" (list (plain)))
+      (fault shim "walk ends at the second busy context" check ""
+           (cat "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { if (link != &" (if (equal shim "clap") "ad" "sh")
+                "->retired_list) break; link = &r->retired_next; continue; }")
+           (list (plain)))
+      (fault shim "busy context forgotten" check ""
+           "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { *link = r->retired_next; continue; }"
+           (if (equal shim "clap") (uaf) (list (plain) (leak)))) ; An empty list lets the adapter go, too.
+      ;; Only a race detector can tell this one from the real check.
+      (fault shim "gate read without acquire" check ""
+           "if (__atomic_load_n(&r->gate.word, __ATOMIC_RELAXED) & ADSP_GATE_B) { link = &r->retired_next; continue; }"
+           (list (run "tsan" "late" "WARNING: ThreadSanitizer: data race"))))))
+
+;; The destroy loops as they shipped, then one fault for each release destroy makes and each owner it has to keep.
+(def- faults () -> (list Fault)
+  (append (list
+      (fault "clap" "shipped loop" "  for (struct adsp_active_ctx **link" "if (!ad->retired_list) free(ad);"
+           "  for (struct adsp_active_ctx *r = ad->retired_list, *nxt; r; r = nxt) { nxt = r->retired_next; free(r); }\n  free(ad);"
+           (cons (run "asan" "late" "LeakSanitizer: detected memory leaks") (uaf)))
+      (fault "wasapi" "shipped loop" "  for (struct adsp_wasapi_active_ctx **link" "adsp_slab_free(r, sizeof(*r), 0);\n  }"
+           "  for (struct adsp_wasapi_active_ctx *r = sh->retired_list, *nxt; r; r = nxt) {\n    nxt = r->retired_next; adsp_slab_free(r, sizeof(*r), 0);\n  }\n  sh->retired_list = NULL;"
+           (cons (run "asan" "late" "LeakSanitizer: detected memory leaks") (uaf)))
+      (fault "clap" "adapter freed under a callback" "if (!ad->retired_list) free(ad);" "" "free(ad);" (uaf))
+      (fault "clap" "adapter kept" "if (!ad->retired_list) free(ad);" "" "" (list (plain) (leak)))
+      (fault "clap" "buffers kept" "adsp_ctx_release(r); free(r);" "" "free(r);" (list (plain) (leak)))
+      (fault "clap" "context kept" "adsp_ctx_release(r); free(r);" "" "adsp_ctx_release(r);" (list (plain) (leak)))
+      (fault "clap" "slab freed twice" "ctx->slab_mlocked); ctx->slab = NULL;" "" "ctx->slab_mlocked);" (list (plain) (double)))
+      (fault "clap" "input scratch freed twice" "ctx->in_scratch_mem = NULL;" "" "" (list (plain) (double)))
+      (fault "clap" "output scratch freed twice" "ctx->out_scratch_mem = NULL;" "" "" (list (plain) (double)))
+      (fault "clap" "stop ignores its timeout" "ad->quiesce_timeout_ns) == 1)" "" "ad->quiesce_timeout_ns) >= 0)" (uaf))
+      (fault "wasapi" "buffers kept" "wasapi_free_ctx_bufs(r);" "" "" (list (plain) (leak)))
+      (fault "wasapi" "context kept" "adsp_slab_free(r, sizeof(*r), 0);" "" "" (list (plain) (leak)))
+      (fault "wasapi" "slab freed twice" "ctx->slab = NULL;" "" "" (list (plain) (double)))
+      (fault "wasapi" "samples freed twice" "ctx->out_chunk_buf = ctx->in_chunk_buf" "" "ctx->in_chunk_buf" (list (plain) (double)))
+      (fault "wasapi" "stop ignores its timeout" "if (q == 1) wasapi_free" "" "if (q >= 0) wasapi_free" (uaf)))
+    (append (walk-faults "clap") (walk-faults "wasapi"))))
+
+;; Replace the region a fault names. Its first text must name one place.
+(def- plant ((src str) (f Fault)) -> str
+  (let* ((first (at f 2)) (from (string-find src first 0)) (last (if (equal (at f 3) "") first (at f 3)))
+         (to (if (fx< from 0) -1 (string-find src last from))))
+    (if (or (fx< to 0) (fx>= (string-find src first (fx+ from 1)) 0))
+      (error (cat "[FAIL] plugin_destroy_test: " (at f 0) " fault doesn't name one place: " (at f 1)))
+      (cat (sub src 0 from) (at f 4) (sub src (fx+ to (len last)) (len src))))))
+
+;; ---- Builds ----
+(def- shim-src ((shim str)) -> str
+  (if (equal shim "clap") "ext/audio_rt/clap/adsp_clap_adapter.c" "ext/audio_rt/windows/adsp_wasapi.c"))
+
+;; Compiler flags of a mode.
+(def- mode-flags ((mode str)) -> (list str)
+  (cond ((equal mode "asan") (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+        ((equal mode "tsan") (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer"))
+        (t nil)))
+
+;; Each leaf the shims call, with the header its C file includes. The gate waits through the core leaves, so those have a
+;; copy whose atomics ThreadSanitizer can see.
+(def- leaf-job ((root str) (dir str) (tgt str) (path str) (out str) (flags (list str))) -> Job
+  (cons (cat "compile " out)
+        (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir") flags) tgt (sh/path-join root path)
+                     (sh/path-join dir (cat out ".o")) (list "--emit-header" (sh/path-join dir (cat out ".h"))))))
+(def- leaf-jobs ((root str) (dir str) (tgt str)) -> (list Job)
+  (list (leaf-job root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
+        (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s" (list "--allow-fp-simd"))
+        (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
+        (leaf-job root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" (list "--allow-fp-simd"))
+        (leaf-job root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil)
+        (leaf-job root dir tgt "ext/audio_rt/windows/adsp_wasapi_leaf_s.als" "adsp_wasapi_leaf_s" nil)))
+
+;; The driver, its bridge, and the bridge's atomics in both forms.
+(def- alien-jobs ((root str) (dir str) (tgt str)) -> (list Job)
+  (let* ((tests (sh/path-join root "tests/audio_rt")) (out (lambda ((n str)) -> str (sh/path-join dir n)))
+         (libs (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join tests "bridges") "-O2" "--strict-types" "--verify-ir"))
+         (atomics (lambda ((flags (list str)) (obj str)) -> Job
+                    (cons (cat "compile " obj)
+                          (alien-s-cmd root (append (list "--hidden" "-O2" "--allow-static-mut" "--verify-ir") flags) tgt
+                                       (sh/path-join tests "bridges/audio_bridge_atomic_s.aln") (out obj) nil)))))
+    (list (cons "compile driver" (driver-cmd root (append libs (list "--caps" "ffi,io")) tgt (sh/path-join tests "plugin_shim/destroy_driver.aln") (out "driver.o")))
+          (cons "compile bridge" (driver-cmd root (append libs (list "--lib" "--lib-prefix" "sdb_" "--caps" "ffi")) tgt
+                                             (sh/path-join tests "plugin_shim/destroy_bridge.aln") (out "bridge.o")))
+          (atomics nil "atomics.o") (atomics (list "--tsan-atomics") "atomics_tsan.o"))))
+
+;; Compile one C file for a mode with its allocator renamed to the bridge's ledger. `inc` is the folder of its headers.
+;; Under TSan the WASAPI shim uses its default Windows form, whose C copies of the leaves are instrumented. In the leaf
+;; object the release that ends a period would be invisible.
+(def- c-job ((cc str) (root str) (dir str) (mode str) (inc str) (src str) (obj str)) -> Job
+  (cons (cat "compile " obj)
+        (c-cmd cc (append (append (mode-flags mode) (if (and (equal mode "tsan") (s/ends-with inc "windows")) (list "-D_WIN32") nil))
+                          (list "-O2" "-pthread" "-Dcalloc=sd_calloc" "-Dposix_memalign=sd_posix_memalign" "-Dfree=sd_free"
+                                (cat "-I" (sh/path-join root inc)) (cat "-I" dir) "-c" src "-o" (sh/path-join dir obj))))))
+
+;; The four C files of a mode.
+(def- c-jobs ((cc str) (root str) (dir str) (mode str)) -> (list Job)
+  (map-l (lambda ((r (pair str str))) -> Job
+           (c-job cc root dir mode (sh/dirname (cdr r)) (sh/path-join root (cdr r)) (cat (car r) "-" mode ".o")))
+         (list (cons "gate" "ext/audio_rt/native/adsp_gate.c") (cons "fifo" "ext/audio_rt/native/adsp_fifo.c")
+               (cons "clap" (shim-src "clap")) (cons "wasapi" (shim-src "wasapi")))))
+
+;; Link the driver with the given CLAP and WASAPI objects.
+(def- link-job ((cc str) (dir str) (mode str) (clap str) (wasapi str) (bin str)) -> Job
+  (let ((x (if (equal mode "tsan") "_tsan.o" ".o")))
+    (cons (cat "link " bin)
+          (append (cons cc (mode-flags mode))
+                  (in-dir dir (list "driver.o" "bridge.o" (cat "atomics" x) (cat "gate-" mode ".o") (cat "fifo-" mode ".o") clap wasapi
+                                    "adsp_native_leaf_s.o" (cat "adsp_native_core_leaf_s" x) "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o" "adsp_wasapi_leaf_s.o"))
+                  (list "-pthread" "-lm" "-o" (sh/path-join dir bin))))))
+(def- live-link ((cc str) (dir str) (mode str)) -> Job
+  (link-job cc dir mode (cat "clap-" mode ".o") (cat "wasapi-" mode ".o") (cat "live-" mode)))
+
+;; Sanitizer options of every run. The caller's own must not turn a check off.
+(def- san-env () -> (list str)
+  (list "env" "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:exitcode=99" "LSAN_OPTIONS=exitcode=99"
+        "TSAN_OPTIONS=halt_on_error=1:exitcode=99" "UBSAN_OPTIONS=halt_on_error=1"))
+
+;; Run a binary for `rounds`.
+(def- run-job ((dir str) (what str) (mode str) (cases str) (bin str) (rounds str)) -> Job
+  (cons what (append (san-env) (list (sh/path-join dir bin) (if (equal mode "plain") "strict" "sanitize") rounds cases))))
+
+;; Run one stage, and say whether every job succeeded.
+(def- stage ((what str) (jobs (list Job))) -> bool (!io !fs-ro !exec !actors !try)
+  (all-passed (pool-by-label (cat "plugin_destroy_test " what) jobs nil) jobs))
+
+;; ---- Checks ----
+;; A live run ends with its last line and exit code 0.
+(def- live-ok ((done Done) (rounds str) (mode str)) -> bool !io
+  (let ((r (result-of done (cat "run " mode))))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "destroy cases passed: " rounds " rounds, 0 mismatches")))
+      (progn (print (cat "[OK] plugin_destroy_test (" mode ": " rounds " rounds of every CLAP and WASAPI case)")) t)
+      (bad (cat "[FAIL] plugin_destroy_test (" mode ") exit " (str (at r 0)) ":\n" (at r 1) (at r 2))))))
+
+;; One planted run: its fault's number, the fault and the run.
+(type Planted (tuple i64 Fault Run))
+(def- fault-obj ((p Planted)) -> str (cat "fault-" (str (at p 0)) "-" (at (at p 2) 0)))
+(def- fault-label ((p Planted)) -> str (cat (at (at p 1) 0) ": " (at (at p 1) 1) ", " (at (at p 2) 0) " " (at (at p 2) 1)))
+
+;; Each run of each fault whose mode this host can build.
+(def- planted ((fs (list Fault)) (i i64) (modes (list str))) -> (list Planted)
+  (if (null fs) nil
+    (append (map-l (lambda ((r Run)) -> Planted (vec i (car fs) r)) (runs-in (at (car fs) 5) modes)) (planted (cdr fs) (fx+ i 1) modes))))
+(def- runs-in ((rs (list Run)) (modes (list str))) -> (list Run)
+  (cond ((null rs) nil)
+        ((null (member (at (car rs) 0) modes)) (runs-in (cdr rs) modes))
+        (t (cons (car rs) (runs-in (cdr rs) modes)))))
+
+;; The runs that need a binary of their own. A fault's two runs in one mode share it, and stand next to each other.
+(def- builds ((ps (list Planted)) (last str)) -> (list Planted)
+  (cond ((null ps) nil)
+        ((equal (fault-obj (car ps)) last) (builds (cdr ps) last))
+        (t (cons (car ps) (builds (cdr ps) (fault-obj (car ps)))))))
+
+;; Compile and link a faulty copy in the shim's place.
+(def- fault-compile ((cc str) (root str) (dir str) (p Planted)) -> Job
+  (c-job cc root dir (at (at p 2) 0) (sh/dirname (shim-src (at (at p 1) 0))) (sh/path-join dir (cat "fault-" (str (at p 0)) ".c")) (cat (fault-obj p) ".o")))
+(def- fault-link ((cc str) (dir str) (p Planted)) -> Job
+  (let* ((mode (at (at p 2) 0)) (obj (cat (fault-obj p) ".o")) (clap? (equal (at (at p 1) 0) "clap")))
+    (link-job cc dir mode (if clap? obj (cat "clap-" mode ".o")) (if clap? (cat "wasapi-" mode ".o") obj) (fault-obj p))))
+
+;; A fault counts only when its run fails with the report it names. A plain run must name the faulty shim, too.
+(def- killed ((done Done) (p Planted)) -> bool !io
+  (let* ((r (result-of done (fault-label p))) (want (at p 2)) (is-plain (equal (at want 0) "plain")))
+    (or (and (fx= (at r 0) (if is-plain 1 99)) (s/contains (at r 2) (cat (at want 2) (if is-plain (cat (at (at p 1) 0) " ") ""))))
+        (bad (cat "[FAIL] plugin_destroy_test: fault survived (" (fault-label p) ") exit " (str (at r 0)) ":\n" (at r 1) (at r 2))))))
+
+;; Write, build and run every planted fault.
+(def- check-faults ((cc str) (root str) (dir str) (modes (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((fs (faults)) (ps (planted fs 0 modes)) (bs (builds ps "")))
+    (map-l (lambda ((p Planted)) -> bool
+             (write-file (sh/path-join dir (cat "fault-" (str (at p 0)) ".c"))
+                         (plant (read-file (sh/path-join root (shim-src (at (at p 1) 0)))) (at p 1))) t) ps)
+    (and (stage "fault compile" (map-l (lambda ((p Planted)) -> Job (fault-compile cc root dir p)) bs))
+         (stage "fault link" (map-l (lambda ((p Planted)) -> Job (fault-link cc dir p)) bs))
+         (let* ((jobs (map-l (lambda ((p Planted)) -> Job (run-job dir (fault-label p) (at (at p 2) 0) (at (at p 2) 1) (fault-obj p) "2")) ps))
+                (done (pool-by-label "plugin_destroy_test faults" jobs nil))
+                (n (count-p (lambda ((p Planted)) -> bool (killed done p)) ps)))
+           (and (fx= n (len ps))
+                (progn (print (cat "[OK] plugin_destroy_test (" (str (len fs)) " planted C faults, " (str n) " failing runs)")) t))))))
+
+;; Active build/run modes: plain, ASan+UBSan and TSan always run unless ALIEN_AUDIO_RT_NO_SANITIZERS=1 is set explicitly.
+(def- active-modes () -> (list str) (!io !exec)
+  (if (equal (or (sh/getenv "ALIEN_AUDIO_RT_NO_SANITIZERS") "") "1")
+    (progn (print "[SKIP] plugin_destroy_test: sanitizers skipped (ALIEN_AUDIO_RT_NO_SANITIZERS=1)") (list "plain"))
+    (list "plain" "asan" "tsan")))
+
+;; Live rounds to run, or "" when ADSP_DESTROY_ROUNDS isn't a decimal number from 1 to 999999.
+(def- live-rounds () -> str !exec
+  (let ((r (or (sh/getenv "ADSP_DESTROY_ROUNDS") "20")))
+    (if (and (s/digits-p r) (fx<= (len r) 6) (not (s/starts-with r "0")))
+      r
+      "")))
+
+;; Build every object once, run the live shims in each mode, then the faults.
+(def- run-in ((root str) (dir str) (cc str) (tgt str) (rounds str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((modes (active-modes)))
+    (if (and (stage "leaves" (append (alien-jobs root dir tgt) (leaf-jobs root dir tgt)))
+             (stage "compile" (flat-map (lambda ((m str)) -> (list Job) (c-jobs cc root dir m)) modes))
+             (stage "link" (map-l (lambda ((m str)) -> Job (live-link cc dir m)) modes)))
+      (let ((done (pool-by-label "plugin_destroy_test run"
+                    (map-l (lambda ((m str)) -> Job (run-job dir (cat "run " m) m "all" (cat "live-" m) rounds)) modes) nil)))
+        (if (and (fx= (count-p (lambda ((m str)) -> bool (live-ok done rounds m)) modes) (len modes)) (check-faults cc root dir modes)) 0 1))
+      1)))
+(def- flat-map ((f (fn (str) (list Job))) (xs (list str))) -> (list Job)
+  (if (null xs) nil (append (f (car xs)) (flat-map f (cdr xs)))))
+
+;; Entry point: 0 on pass.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tgt (host-alien-target)) (cc (or (find-tool "clang") (find-tool "gcc"))) (rounds (live-rounds)))
+    (cond
+      ((equal rounds "")
+       (print-err (cat "[FAIL] plugin_destroy_test: ADSP_DESTROY_ROUNDS must be a decimal number from 1 to 999999, got \""
+                       (or (sh/getenv "ADSP_DESTROY_ROUNDS") "") "\"")) 1)
+      ((or (not (s/ends-with tgt "-linux")) (null cc))
+       (print "[SKIP] plugin_destroy_test: needs a Linux host with clang or gcc") 0)
+      (t (sh/with-temp-dir "adsp-plugin-destroy"
+        (lambda ((tmp str)) -> i64
+          (run-in (repo-root) (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)) cc tgt rounds)))))))

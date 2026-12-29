@@ -1,12 +1,5 @@
-/* ext/audio_rt/windows/adsp_wasapi.h -- Windows WASAPI event-driven shared/exclusive real-time audio shim
- * over portable COM vtable structs (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.4).
- *
- * Reuses single-use per-start `struct adsp_gate` (retired-list UAF-free lifecycle) and
- * `struct adsp_spsc_fifo` (duplex float32 buffering), emits section 8.5 `capture_validity = 0.0f`
- * markers on `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`/`SILENT`, and slices into `<= _max_frames()`
- * chunks via `_process_interleaved`. Compiles cleanly in strict C11 on both Linux (mock COM harness)
- * and Windows (`_WIN32`).
- */
+/* ext/audio_rt/windows/adsp_wasapi.h -- Event-driven WASAPI shim, shared or exclusive, over COM vtable structs
+ * (Phase 3 design, section 4.4). Strict C11 on Windows, and on Linux with mock COM objects. */
 #ifndef ALIEN_AUDIO_RT_ADSP_WASAPI_H
 #define ALIEN_AUDIO_RT_ADSP_WASAPI_H
 
@@ -21,7 +14,7 @@
 extern "C" {
 #endif
 
-/* Windows WASAPI compatible share modes, buffer flags, and HRESULT status codes. */
+/* Share modes, buffer flags and HRESULTs, as in WASAPI. */
 #define ADSP_WASAPI_SHARE_SHARED    0u
 #define ADSP_WASAPI_SHARE_EXCLUSIVE 1u
 
@@ -72,7 +65,7 @@ struct adsp_wasapi_capture_client {
   const struct adsp_wasapi_capture_client_vtbl *lpVtbl;
 };
 
-/* Per-start WASAPI active context (retired-list UAF-free `adsp_gate` lifecycle). */
+/* State of one start, retired by stop and freed by destroy. */
 struct adsp_wasapi_active_ctx {
   struct adsp_gate gate;
   void *slab;
@@ -87,23 +80,23 @@ struct adsp_wasapi_active_ctx {
   uint32_t has_validity_ch;
   uint32_t buffer_frames;
 
-  /* SPSC duplex float32 FIFO for interleaved capture frames (plus optional validity flag channel). */
+  /* Interleaved capture frames, with the validity channel if there is one. */
   struct adsp_spsc_fifo cap_fifo;
   float *cap_fifo_mem;
 
   /* Preallocated chunk scratch for interleaved kernel I/O (`max_frames * channels`). */
   float *in_chunk_buf;
   float *out_chunk_buf;
-  float *cap_pack_buf; /* Scratch for packing capture samples + section 8.5 validity channel into FIFO. */
+  float *cap_pack_buf; /* Packs samples and validity for the FIFO. */
 
-  /* Observable diagnostic counters for the last pumped period. */
+  /* Counters of the last period. */
   uint32_t last_discontinuity_frames;
   uint32_t last_clean_frames;
 
   struct adsp_wasapi_active_ctx *retired_next;
 };
 
-/* WASAPI stream host manager wrapping COM client pointers + kernel vtable + retired contexts. */
+/* A stream: its kernel, COM clients and contexts. The caller owns it. */
 struct adsp_wasapi_shim {
   struct adsp_kernel_vtable vt;
   struct adsp_wasapi_audio_client *render_client_ctl;
@@ -130,19 +123,19 @@ int adsp_wasapi_init(struct adsp_wasapi_shim *sh,
                      uint32_t has_validity_ch,
                      uint64_t quiesce_timeout_ns);
 
-/* Start (or restart) WASAPI stream with fresh `adsp_wasapi_active_ctx`, aligned slab, and SPSC FIFO. */
+/* Start or restart the stream with a fresh context. Returns 1 on success, 0 on error. */
 int adsp_wasapi_start(struct adsp_wasapi_shim *sh, uint32_t sample_rate);
 
-/* Stop WASAPI stream quiescently via `adsp_gate_close_and_wait`, retiring the active context safely. */
+/* Stop the stream and retire its context. Returns 0 if a pump is still inside after the timeout. */
 int adsp_wasapi_stop(struct adsp_wasapi_shim *sh);
 
-/* Destroy WASAPI shim and free all retired context structs (call only after pump thread joins). */
+/* Stop, then free every retired context. Join the pump thread first. A pump still inside after `quiesce_timeout_ns` keeps
+ * its context on `retired_list`: until that is empty, keep the shim and COM clients, and call destroy again later. */
 void adsp_wasapi_destroy(struct adsp_wasapi_shim *sh);
 
-/* Real-time event-driven pump step: drains available capture packets into `cap_fifo` (flagging
- * `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY`/`SILENT` with section 8.5 `capture_validity = 0.0f`),
- * acquires available render buffer, slices into `<= _max_frames()` chunks via `_process_interleaved`,
- * and releases render buffer. Zero allocations, zero locks. Returns `ADSP_WASAPI_S_OK` or negative error. */
+/* One real-time period, without allocations or locks: drain capture packets into `cap_fifo`, marking flagged ones with
+ * section 8.5 `capture_validity = 0.0f`, then render in chunks of at most `_max_frames()` through `_process_interleaved`.
+ * Returns `ADSP_WASAPI_S_OK`, `ADSP_WASAPI_S_EMPTY` without room to render, or a negative error. */
 int32_t adsp_wasapi_pump_once(struct adsp_wasapi_shim *sh);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)

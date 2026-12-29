@@ -261,26 +261,25 @@ typedef struct clap_plugin_state {
 
 /* ---- ADSP CLAP Adapter API ---- */
 
-/* Optional test hook invoked immediately after loading `active_ctx` and BEFORE `adsp_gate_try_enter`
- * (NULL in production; enables deterministic paused load-before-enter race testing). */
+/* Test hook between the load of `active_ctx` and `adsp_gate_try_enter`, to pause a call there. NULL in production. */
 typedef void (*adsp_clap_load_hook_fn)(void *user);
 
-/* Create a CLAP plugin instance wrapping `(vt, desc, clap_desc)`. Caller owns via `plugin->destroy()`. */
+/* Create a CLAP plugin instance wrapping `(vt, desc, clap_desc)`. Caller owns via `plugin->destroy()`, which leaks what a
+ * process call uses that is still inside after `quiesce_timeout_ns`. `vt`'s code and `desc` must outlive that call. */
 const clap_plugin_t *adsp_clap_plugin_create(const struct adsp_kernel_vtable *vt,
                                              const struct adsp_plugin_desc *desc,
                                              const clap_plugin_descriptor_t *clap_desc,
                                              const clap_host_t *host,
                                              uint64_t quiesce_timeout_ns);
 
-/* Thread-safe off-thread parameter setter using the coherent `param_bits[64]`/`param_dirty_mask` protocol.
- * Returns 1 on success, 0 if `param_id` is not present in `desc->params`. */
+/* Set a parameter from any thread. Returns 1, or 0 if `param_id` is not in `desc->params`. */
 int adsp_clap_set_param_offthread(const clap_plugin_t *plugin, uint32_t param_id, double value);
 
-/* Inspect current `pending_note_off_mask` / `active_voice_mask` on the active context (diagnostic/test helper). */
+/* Voice masks of the active context, for tests and diagnostics. */
 uint64_t adsp_clap_get_pending_note_off_mask(const clap_plugin_t *plugin);
 uint64_t adsp_clap_get_active_voice_mask(const clap_plugin_t *plugin);
 
-/* Install optional deterministic paused load-before-enter hook (NULL in production). */
+/* Install the test hook. */
 void adsp_clap_set_load_hook(const clap_plugin_t *plugin, adsp_clap_load_hook_fn hook, void *user);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)

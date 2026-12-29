@@ -1,6 +1,5 @@
-/* ext/audio_rt/windows/adsp_wasapi.c -- Windows WASAPI event-driven shared/exclusive shim. COM and kernel calls,
- * allocation and sample copies stay here. Validation, buffer layout, gate admission, packet and gap accounting,
- * capture packing and chunk fixups are Typed Alien-S leaves (`adsp_wasapi_leaf_s.als`; Phase 3 Design section 4.4). */
+/* ext/audio_rt/windows/adsp_wasapi.c -- WASAPI shim (Phase 3 design, section 4.4). COM and kernel calls, allocation and
+ * sample copies stay here. State and decisions are Typed Alien-S leaves (`adsp_wasapi_leaf_s.als`). */
 #if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 #define ADSP_WIN32_INLINE_LEAVES 1 /* This shim's own leaves; a COFF object would replace them. */
 #endif
@@ -109,14 +108,15 @@ int adsp_wasapi_start(struct adsp_wasapi_shim *sh, uint32_t sample_rate) {
 void adsp_wasapi_destroy(struct adsp_wasapi_shim *sh) {
   if (!sh) return;
   (void)adsp_wasapi_stop(sh);
-  for (struct adsp_wasapi_active_ctx *r = sh->retired_list, *nxt; r; r = nxt) {
-    nxt = r->retired_next; adsp_slab_free(r, sizeof(*r), 0);
+  for (struct adsp_wasapi_active_ctx **link = &sh->retired_list, *r; (r = *link) != NULL;) {
+    /* No wait, but an acquire that pairs with the pump's exit. A context still busy stays listed with its buffers, a leak
+     * on purpose until a later destroy finds it idle: a free would be a use-after-free, more waiting could hang. */
+    if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }
+    *link = r->retired_next; wasapi_free_ctx_bufs(r); adsp_slab_free(r, sizeof(*r), 0);
   }
-  sh->retired_list = NULL;
 }
 
-/* Drain up to 16 pending WASAPI capture packets into `ctx->cap_fifo`, tagging every frame from a
- * `DATA_DISCONTINUITY`/`SILENT`/`TIMESTAMP_ERROR` packet with section 8.5 `capture_validity = 0.0f`. */
+/* Drain up to 16 capture packets into `ctx->cap_fifo`. Frames of a flagged packet get `capture_validity = 0.0f`. */
 static void wasapi_drain_capture(struct adsp_wasapi_shim *sh, struct adsp_wasapi_active_ctx *ctx) {
   struct adsp_wasapi_capture_client *cc = sh->capture_client;
   uint32_t ci = ctx->channels_in;

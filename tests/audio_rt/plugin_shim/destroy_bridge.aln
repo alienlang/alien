@@ -1,0 +1,182 @@
+;;; tests/audio_rt/plugin_shim/destroy_bridge.aln -- Pure-Alien bridge for destroy_driver.aln: a kernel that can hold its
+;;; caller inside process(), WASAPI mock clients, the audio pthreads, and a ledger of what the C shims allocate and free.
+;;; Built as a `--lib` object, so its callbacks can run on foreign threads. Threads meet on the Typed Alien-S atomics.
+;;; `plugin_destroy_test.aln` compiles the C shims with their calloc, posix_memalign and free renamed to the ledger's.
+
+(import driver_common :only (memory-api pthread-api kernel-vtable! start-thread join-thread def-c-fixture))
+
+(memory-api c-calloc c-free)
+(pthread-api c-create c-join)
+(extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (size u64)) -> i32)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-pump "adsp_wasapi_pump_once" ((sh c-ptr)) -> i32)
+(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
+(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
+(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+(extern-c ab-ld32-rlx "ab_ld32_rlx" ((p c-ptr)) -> i64)
+(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(extern-c ab-xadd32 "ab_xadd32_rlx" ((p c-ptr) (d i64)) -> i64)
+
+;; Context block: current slot @0, strict flag @8, ledger entries @12, live blocks @16 and bad frees @20, kernel vtable @64,
+;; COM vtables @208 (audio client) and @248 (render client), COM objects @272 and @288, plugin description @320, CLAP
+;; description @384, five 2 KiB slots @512, then the ledger @10752: 1024 entries of {negated address, bytes, live flag}.
+(defmacro slot-base () 512)
+(defmacro slot-size () 2048)
+(defmacro ledger () 10752)
+(defmacro block-bytes () 27136)
+
+;; A slot is one activation and its audio thread: parked @0, released @4, done @8, status @12, target kind @16, hold @20,
+;; stop @24, target @32, pthread @40, negated slab @48, clap_process_t @64, its two audio buffers @128 and @160, their
+;; channel pointers @192 and @200, 128 input samples @512 and 128 output samples @1024.
+(def- slot ((i i64)) -> int !ffi (+ (ab-ctx-get) (fx+ (slot-base) (fx* i (slot-size)))))
+
+;; ---- Ledger ----
+;; Addresses are stored negated, so the ledger can't hide a leaked block from LeakSanitizer. Only the control thread
+;; allocates or frees.
+(def- entry ((i i64)) -> int !ffi (+ (ab-ctx-get) (fx+ (ledger) (fx* i 16))))
+
+;; Add `d` to a counter of the block.
+(def- bump ((at i64) (d i64)) -> i64 !ffi
+  (let ((c (ab-ctx-get))) (ffi-write-i32 c at (fx+ (ffi-read-i32 c at) d)) 0))
+
+;; Enter a new block. A full ledger counts as a bad free, which fails the run.
+(def- note-alloc ((p int) (size int)) -> i64 !ffi
+  (let ((n (ffi-read-i32 (ab-ctx-get) 12)))
+    (cond ((= p 0) 0)
+          ((fx>= n 1024) (bump 20 1))
+          (t (ffi-write-i64 (entry n) 0 (- 0 p)) (ffi-write-i32 (entry n) 8 size) (ffi-write-i32 (entry n) 12 1)
+             (bump 12 1) (bump 16 1)))))
+
+;; Index of the live entry for the negated address `neg`, searching down from entry i, or -1.
+(def- find-live ((neg int) (i i64)) -> i64 !ffi
+  (cond ((fx< i 0) -1)
+        ((and (fx= (ffi-read-i32 (entry i) 12) 1) (= (ffi-read-i64 (entry i) 0) neg)) i)
+        (t (find-live neg (fx- i 1)))))
+(def- live-at ((neg int)) -> i64 !ffi (find-live neg (fx- (ffi-read-i32 (ab-ctx-get) 12) 1)))
+
+(def-c-fixture sd-calloc "sd_calloc" ((count u64) (size u64)) c-ptr !ffi
+  (let ((p (c-calloc count size))) (note-alloc p (* count size)) p))
+
+(def-c-fixture sd-memalign "sd_posix_memalign" ((out c-ptr) (align u64) (size u64)) i32 !ffi
+  (let ((rc (c-memalign out align size))) (if (fx= rc 0) (note-alloc (ffi-read-ptr out 0) size)) rc))
+
+;; A block that isn't live is a bad free. Under a sanitizer it goes to the real free too, whose report ends the run.
+(def-c-fixture sd-free "sd_free" ((p c-ptr)) void !ffi
+  (if (not (= p 0))
+    (let ((i (live-at (- 0 p))))
+      (if (fx< i 0)
+        (progn (bump 20 1) (if (fx= (ffi-read-i32 (ab-ctx-get) 8) 0) (c-free p)))
+        (progn (ffi-write-i32 (entry i) 12 0) (bump 16 -1) (c-free p)))))
+  0)
+
+;; Live blocks, bad frees, and whether the slab of slot `i` is still allocated.
+(def-c-fixture sd-live "sd_live" () i32 !ffi (ffi-read-i32 (ab-ctx-get) 16))
+(def-c-fixture sd-bad "sd_bad" () i32 !ffi (ffi-read-i32 (ab-ctx-get) 20))
+(def-c-fixture sd-slab-live "sd_slab_live" ((i i32)) i32 !ffi (if (fx< (live-at (ffi-read-i64 (slot i) 48)) 0) 0 1))
+
+;; ---- Kernel: one input, one output, 64 frames per chunk ----
+(def- k-0 () -> i64 0)
+(def- k-1 () -> i64 1)
+(def- k-hash () -> int 7)
+(def- k-16 () -> i64 16)
+(def- k-64 () -> i64 64)
+(def- k-128 () -> i64 128)
+(def- k-4096 () -> i64 4096)
+(def- k-param ((s int) (id i64) (v f64)) -> i64 0)
+(def- k-bulk ((s int) (id i64) (data int) (n i64)) -> i64 0)
+(def- k-prefault ((s int)) -> i64 0)
+(def- k-position ((s int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 0) 0)
+(def- k-push ((s int) (evs int) (n i64)) -> i64 0)
+
+;; Samples `i` to 63 of a slab: 100 for each slot, plus the index.
+(def- ramp ((p int) (base i64) (i i64)) -> i64 !ffi
+  (if (fx= i 64) 0 (progn (ffi-write-f32 p (fx* i 4) (f64 (fx+ base i))) (ramp p base (fx+ i 1)))))
+
+;; Tie the slab to the current slot and fill the samples it will render.
+(def- k-init ((s int) (rate i64)) -> i64 !ffi
+  (let ((r (ffi-read-ptr (ab-ctx-get) 0)))
+    (ffi-write-ptr s 0 r) (ffi-write-i64 r 48 (- 0 s))
+    (ramp (+ s 64) (fx* 100 (ffi-read-i32 r 28)) 0)))
+
+;; Yield until the word at `p` is set.
+(def- wait-set ((p int)) -> i64 !ffi (if (fx= (ab-ld32-acq p) 0) (progn (c-yield) (wait-set p)) 0))
+
+;; Render one chunk out of the slab through memcpy, which the sanitizers check. Hold 1 parks the first chunk until the
+;; control thread releases it. Hold 2 yields, so that a stop often finds the thread inside.
+(def- render ((s int) (out int) (n i64)) -> i64 !ffi
+  (let* ((r (ffi-read-ptr s 0)) (hold (ffi-read-i32 r 20)))
+    (cond ((fx= hold 1) (ffi-write-i32 r 20 0) (ab-st32-rel r 1) (wait-set (+ r 4)))
+          ((fx= hold 2) (c-yield))
+          (t 0))
+    (c-memcpy out (+ s 64) (fx* n 4))
+    0))
+(def- k-process ((s int) (ins int) (outs int) (n i64)) -> i64 !ffi (render s (ffi-read-ptr outs 0) n))
+(def- k-interleaved ((s int) (in int) (out int) (n i64)) -> i64 !ffi (render s out n))
+
+;; ---- WASAPI mock clients: 128 frames, render only ----
+(def- cb-size ((c int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 128) 0)
+(def- cb-ok ((c int)) -> i64 0)
+(def- cb-get ((c int) (n i64) (o int)) -> i64 !ffi (ffi-write-ptr o 0 (+ (ffi-read-ptr (ab-ctx-get) 0) 1024)) 0)
+(def- cb-release ((c int) (n i64) (flags i64)) -> i64 0)
+
+;; Fill in the vtables, the COM objects and a plugin description without parameters or notes.
+(def- build ((c int)) -> i64 !ffi
+  (kernel-vtable! (+ c 64) (k-1 k-hash k-4096 k-128 k-64 k-1 k-1 k-0 k-16)
+    (k-init k-param k-bulk k-bulk k-prefault k-position k-push k-process k-interleaved))
+  (ffi-write-ptr c 208 (ffi-callback cb-size ((c c-ptr) (o c-ptr)) -> i32))
+  (ffi-write-ptr c 224 (ffi-callback cb-ok ((c c-ptr)) -> i32))
+  (ffi-write-ptr c 232 (ffi-callback cb-ok ((c c-ptr)) -> i32))
+  (ffi-write-ptr c 248 (ffi-callback cb-get ((c c-ptr) (n u32) (o c-ptr)) -> i32))
+  (ffi-write-ptr c 256 (ffi-callback cb-release ((c c-ptr) (n u32) (flags u32)) -> i32))
+  (ffi-write-ptr c 272 (+ c 208)) (ffi-write-ptr c 288 (+ c 248))
+  (ffi-write-i32 c 320 1)
+  0)
+
+;; Allocate the block and return it. A strict run keeps bad frees away from the real free, to report them by itself.
+(def-c-fixture sd-open "sd_open" ((strict i32)) c-ptr !ffi
+  (let ((c (c-calloc 1 (block-bytes))))
+    (if (not (= c 0)) (progn (ab-ctx-set c) (ffi-write-i32 c 8 strict) (build c)))
+    c))
+(def-c-fixture sd-close "sd_close" () void !ffi (let ((c (ab-ctx-get))) (ab-ctx-set 0) (c-free c) 0))
+
+;; Clear the ledger once every block is gone.
+(def-c-fixture sd-reset "sd_reset" () void !ffi
+  (ffi-memset (entry 0) 0 (fx* 16 (ffi-read-i32 (ab-ctx-get) 12)))
+  (ffi-write-i32 (ab-ctx-get) 12 0) 0)
+
+;; Make slot `i` current for `target`, which is a CLAP plugin (kind 0) or a WASAPI shim (kind 1), and return it.
+(def-c-fixture sd-slot "sd_slot" ((i i32) (kind i32) (target c-ptr) (hold i32)) c-ptr !ffi
+  (let ((r (slot i)))
+    (ffi-memset r 0 (slot-size))
+    (ffi-write-i32 r 16 kind) (ffi-write-i32 r 20 hold) (ffi-write-i32 r 28 i) (ffi-write-ptr r 32 target)
+    (ffi-write-i32 r 72 128) (ffi-write-ptr r 88 (+ r 128)) (ffi-write-ptr r 96 (+ r 160))
+    (ffi-write-i32 r 104 1) (ffi-write-i32 r 108 1)
+    (ffi-write-ptr r 128 (+ r 192)) (ffi-write-i32 r 144 1) (ffi-write-ptr r 160 (+ r 200)) (ffi-write-i32 r 176 1)
+    (ffi-write-ptr r 192 (+ r 512)) (ffi-write-ptr r 200 (+ r 1024))
+    (ffi-write-ptr (ab-ctx-get) 0 r)
+    r))
+
+;; One period of 128 frames, and so two chunks. Returns what the shim returned.
+(def-c-fixture sd-period "sd_period" ((r c-ptr)) i32 !ffi
+  (let ((h (ffi-read-ptr r 32)))
+    (if (fx= (ffi-read-i32 r 16) 0) (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr h 72) h (+ r 64)) (c-pump h))))
+
+;; Periods until the stop word is set.
+(def- periods ((r int)) -> i64 !ffi (let ((st (sd-period r))) (if (fx= (ab-ld32-acq (+ r 24)) 0) (periods r) st)))
+
+;; Audio thread. `done` is relaxed on purpose: only the shim's own gate may order the callback before the frees.
+(def- audio-thread ((r int)) -> int !ffi
+  (ffi-write-i32 r 12 (periods r))
+  (ab-xadd32 (+ r 8) 1)
+  0)
+(def-c-fixture sd-spawn "sd_spawn" ((r c-ptr)) i32 !ffi (start-thread c-create r 40 audio-thread))
+(def-c-fixture sd-join "sd_join" ((r c-ptr)) i32 !ffi (join-thread c-join r 40))
+
+;; Wait until the thread is inside the kernel, or until it has made its last call. Returns 1 when it is parked.
+(def-c-fixture sd-wait-parked "sd_wait_parked" ((r c-ptr)) i32 !ffi
+  (cond ((not (fx= (ab-ld32-acq r) 0)) 1)
+        ((not (fx= (ab-ld32-rlx (+ r 8)) 0)) 0)
+        (t (c-yield) (sd-wait-parked r))))
+(def-c-fixture sd-wait-done "sd_wait_done" ((r c-ptr)) i32 !ffi
+  (if (fx= (ab-ld32-rlx (+ r 8)) 0) (progn (c-yield) (sd-wait-done r)) 1))
