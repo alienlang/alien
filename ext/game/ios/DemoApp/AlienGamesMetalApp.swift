@@ -1,5 +1,5 @@
 // ext/game/ios/DemoApp/AlienGamesMetalApp.swift -- Native UIKit + Apple Metal iOS .app
-// linking pure-Alien arm64 Hyperion 3D v2 directly via CAlienGameABI (zero WebView).
+// linking pure-Alien arm64 Hyperion 3D v2 directly via @_silgen_name (zero WebView).
 
 import UIKit
 import Metal

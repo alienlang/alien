@@ -38,7 +38,7 @@
         (make-HostModule "AlienDBMobile" ".swift" (list "AlienDBMobileCore") (list "-swift-version" "6"))
         (make-HostModule "AlienMedia" ".swift" (list "AlienMediaCore") (list "-enable-testing"))
         (make-HostModule "AlienMediaTests" ".swift" (list "AlienMediaCore" "AlienMedia") nil)
-        (make-HostModule "AlienGameHost" ".swift" (list "CAlienGameABI") nil) (make-HostModule "AmpkExample" ".swift" (list "Ampk") nil)
+        (make-HostModule "AlienGameHost" ".swift" nil nil) (make-HostModule "AmpkExample" ".swift" (list "Ampk") nil)
         (make-HostModule "swift-package" ".swift" nil nil) (make-HostModule "swift-apple" ".swift" nil nil)))
 
 ;; The names, each in dir, as sources of the module.
@@ -333,7 +333,6 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
 (def- swift-deps ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (progn (write-map wd "AlienDBMobileCore" (cat root "/ext/db_mobile/core") (list "adm_types.h" "adm_store.h" "adm_core.h"))
          (write-map wd "AlienMediaCore" (cat root "/ext/media_mobile/core") (list "amm_core.h"))
-         (write-map wd "CAlienGameABI" (cat root "/ext/game/native") (list "alien_game_abi.h"))
          (step "module map of Ampk" (list "ln" "-s" (cat root "/ext/ml_mobile") (cat wd "/Ampk")))))
 
 ;; The folder of the PackageDescription module, from the target information of the compiler.

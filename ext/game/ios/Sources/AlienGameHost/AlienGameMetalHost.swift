@@ -2,7 +2,33 @@
 // Thin AGDL v1 decoder & Metal/CoreAudio bridge for native arm64 iOS and macOS AlienGames builds.
 
 import Foundation
-import CAlienGameABI
+internal let AG_ABI_VERSION: Int32 = 1
+internal let AG_MAGIC_AGIN: UInt32 = 0x4E494741
+internal let AG_MAGIC_AGOV: UInt32 = 0x564F4741
+internal let AG_MAGIC_AGDL: UInt32 = 0x4C444741
+internal let AG_MAGIC_AGST: UInt32 = 0x54534741
+internal let AG_ERR_INTERNAL: Int32 = -1
+internal let AG_ERR_BAD_INPUT: Int32 = -2
+internal let AG_ERR_UNINIT: Int32 = -3
+internal let AG_ERR_LIMIT: Int32 = -4
+internal let AG_ERR_SCHEMA: Int32 = -5
+internal let AG_ERR_BUF_TOO_SMALL: Int32 = -6
+internal let AG_ERR_CORRUPT: Int32 = -7
+internal typealias MutB = UnsafeMutablePointer<UInt8>?
+internal typealias InB = UnsafePointer<UInt8>?
+@_silgen_name("alien_lib_init") func alien_lib_init() -> Int32
+@_silgen_name("ag_abi_version") func ag_abi_version() -> Int32
+@_silgen_name("ag_game_id") func ag_game_id(_ p: MutB, _ c: Int32) -> Int32
+@_silgen_name("ag_schema_hash") func ag_schema_hash(_ p: MutB, _ c: Int32) -> Int32
+@_silgen_name("ag_param_contract") func ag_param_contract(_ p: MutB, _ c: Int32) -> Int32
+@_silgen_name("ag_fixed_dt_us") func ag_fixed_dt_us() -> Int32
+@_silgen_name("ag_last_needed") func ag_last_needed() -> Int32
+@_silgen_name("ag_init") func ag_init(_ s: Int32, _ w: Int32, _ h: Int32) -> Int32
+@_silgen_name("ag_telemetry") func ag_telemetry(_ p: MutB, _ c: Int32) -> Int32
+@_silgen_name("ag_step") func ag_step(_ ip: InB, _ il: Int32, _ op: InB, _ ol: Int32, _ dt: Int32) -> Int32
+@_silgen_name("ag_render") func ag_render(_ p: MutB, _ c: Int32) -> Int32
+@_silgen_name("ag_snapshot") func ag_snapshot(_ p: MutB, _ c: Int32) -> Int32
+@_silgen_name("ag_restore") func ag_restore(_ p: InB, _ l: Int32) -> Int32
 
 public struct AgdlHeader {
     public let cmdCount: UInt32
