@@ -1,9 +1,9 @@
 ;;; tests/touch/c11/touch_abi.aln -- The C ABI facts that the Alien Touch tests rely on, as one table.
 ;;;
 ;;; The tests read and write AmApp, AmExecCtx and other engine structs directly, and call C functions through
-;;; their real signatures. The offsets, sizes, constants and signatures that they need for this come from this table, through
-;;; the macros below. ../touch_test_abi.c asserts the same rows against the headers with the compiler and flags that build it.
-;;; touch_abi_check.aln compares the table with the active assertions and compiles them in each supported mode.
+;;; their real signatures. The macros below use the native projection of ext/touch/core/am_layouts.als.
+;;; touch_abi_check.aln checks every projection row against the compiler's layouts and inspects live C headers
+;;; in each supported build mode. Protocol rows are also checked against touch.proto_ids.
 ;;;
 ;;; Types: u8 u16 i16 u32 i32 u64 i64 size f64 bool void, "Name" for a C type of that name, (enum "Name"), (* T),
 ;;; (*c T) for a pointer to const T, and (fn ret arg ...) for a function pointer.
@@ -18,6 +18,8 @@
   (def- engine-struct-rows () -> (list any)
     '(("AmArena" all 32
        ("base" 0 (* u8)) ("cap" 8 size) ("used" 16 size) ("arena_id" 24 u8))
+      ("AmObjHdr" all 8
+       ("kind_tag" 0 u8) ("arena_id" 1 u8) ("payload_len" 4 u32))
       ("AmApp" nil 197936
        ("magic" 0 u32) ("host_policy_mask" 4 u32) ("owner_tid" 8 size) ("busy" 16 u32) ("owns_slab" 20 bool) ("gc_runs" 40 u32)
        ("gc_compactions" 44 u32) ("cfg.tree_snapshot_bytes" 72 u32) ("cfg.patch_buf_bytes" 64 u32)
@@ -204,7 +206,15 @@
       ("AM_AMEV_REC_HDR_SIZE" phase0 44) ("AM_AMMQ_HDR_SIZE" phase0 24) ("AM_AMBC_HDR_SIZE" phase0 48)
       ("AM_BP_SCROLL_RESTORE" phase0 15) ("AM_PROP_SCROLL_CONTENT_H" phase0 17) ("AM_PROP_TEST_ID" phase0 105)
       ("AM_MAX_PRESENT_DEPTH" phase0 8) ("AM_PROP_SCALE_Q8" phase0 23)
-      ("AM_PROP_INPUT_TYPE" phase0 30) ("AM_PROP_RETURN_KEY" phase0 31)))
+      ("AM_PROP_INPUT_TYPE" phase0 30) ("AM_PROP_RETURN_KEY" phase0 31)
+      ("AM_PROFILE_LEGACY_V1" phase0 0) ("AM_PROFILE_WAVE3_V1" phase0 1)
+      ("AM_ERR_CANCELLED" phase0 -30) ("AM_ERR_UNAVAILABLE" phase0 -31)
+      ("AM_VIEW_NATIVE" phase0 12) ("AM_VIEW_KIND_COUNT" phase0 12) ("AM_VIEW_KIND_COUNT_UI" phase0 13)
+      ("AM_SHEET_TOP_MARGIN_Q4" phase0 864) ("AM_PROP_SHEET_DETENT" phase0 29)
+      ("AM_PROP_NATIVE_KIND" phase0 108) ("AM_PROP_NATIVE_CONFIG" phase0 109)
+      ("AM_EV_PINCH" phase0 15) ("AM_EV_PAN" phase0 16) ("AM_EV_DOUBLE_TAP" phase0 17)
+      ("AM_EV_NATIVE_EVENT" phase0 18) ("AM_EFF_NATIVE" phase0 6) ("AM_CAP_NATIVE" phase0 32)
+      ("AM_EV_LIFECYCLE" phase0 19)))
 
   ;; Rows (function condition ret arg ...).
   (def- fn-rows () -> (list any)
@@ -437,7 +447,7 @@
 
   ;; f, the address that am_t_fn found for name. 0 is an error unless the build leaves out a part that the function needs.
   (def built-fn ((name str) (f int) (needed i64) (left-out i64)) -> int
-    (if (and (= f 0) (fx= (fxand needed left-out) 0)) (error (cat "touch_test_abi.c: am_t_fn has no " name)) f))
+    (if (and (= f 0) (fx= (fxand needed left-out) 0)) (error (cat "Touch ABI: am_t_fn has no " name)) f))
 
   ;; (call-built finder "function" absent arg ...): calls that function through the address that (finder "function" needed)
   ;; gives, or evaluates absent in a build that leaves it out. A void call gives 0.

@@ -1,0 +1,197 @@
+;;; Compiler probes over existing headers and an empty C translation unit.
+(module abi_mods.header_facts
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+  (import abi_mods.debug_info :as dw)
+  (import abi_mods.layout_probe :as probe)
+  (export compile-info clang? preprocess prototypes constant macro-map expanded-macros)
+
+  ;; Use identical warnings and include search order for every query.
+  (def- command ((cc str) (flags (list str)) (opts (list str)) (input str)) -> (list str)
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fdiagnostics-color=never"
+                  "-Iext/touch/core" "-Iext/touch/ios")
+      flags opts (list "-x" "c" input)))
+
+  ;; Preprocess the flags and forced includes without supplying declarations or assertions.
+  (def preprocess ((cc str) (flags (list str)) (opts (list str))) -> str !exec
+    (probe/run (command cc flags (append (list "-E") opts) "/dev/null") ""))
+
+  ;; Reject lookalike driver names and use a real preprocessor identity test.
+  (def clang? ((cc str)) -> bool !exec
+    (let ((name (sh/basename cc)))
+      (and (not (s/contains name "++"))
+           (not (member name '("clang-cl" "clang-format" "clang-tidy" "clang-check" "clang-cpp")))
+           (member "#define __clang__ 1" (s/split-lines (preprocess cc nil (list "-dM")))) t)))
+
+  ;; All supported object formats can be read by LLVM's debug-info dumper.
+  (def- dwarf-tool ((cc str)) -> str (!fs-ro !exec)
+    (let* ((sibling (cat (sh/dirname cc) "/llvm-dwarfdump"))
+           (tool (or (sh/which "llvm-dwarfdump") (if (sh/safe-exe-p sibling) sibling nil)
+                     (sh/which "dwarfdump"))))
+      (or tool (error "Touch ABI requires llvm-dwarfdump or the LLVM dwarfdump shipped with Xcode"))))
+
+  ;; GCC omits calling conventions from both DWARF callbacks and auxiliary declarations.
+  ;; Touch declarations use only visibility annotations. Refuse new annotations rather
+  ;; than silently treating a foreign calling convention as the default C ABI.
+  (def- gcc-default-abi ((lines (list str)) (header str)) -> bool
+    (if (null lines) t
+      (let* ((line (s/trim (car lines))) (file (if (s/starts-with line "# ") (dw/between line "\"" "\"") ""))
+             (touch (s/starts-with header "ext/touch/"))
+             (text (s/replace-all line "__attribute__((visibility(\"hidden\")))" "")))
+        (cond ((not (equal file "")) (gcc-default-abi (cdr lines) file))
+              ((and touch (or (s/contains text "__attribute") (s/contains text "__declspec")
+                              (s/contains text "[[")
+                              (and (s/starts-with text "#pragma")
+                                   (not (member text '("#pragma GCC visibility push(hidden)" "#pragma GCC visibility pop"))))))
+               (error (cat "GCC ABI evidence cannot establish the calling convention in " header ": " line)))
+              (t (gcc-default-abi (cdr lines) header))))))
+
+  ;; Preserve unused types; GCC's auxiliary output lists declarations that never enter DWARF.
+  (def compile-info ((cc str) (clang bool) (flags (list str)) (stem str) (aux bool)) -> str (!exec !fs-ro)
+    (let ((obj (cat stem ".o")))
+      (if aux (gcc-default-abi (s/split-lines (preprocess cc flags nil)) "") nil)
+      (probe/run (command cc flags
+                   (append (list "-g" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-c" "-o" obj)
+                     (if clang (list "-fstandalone-debug") nil)
+                     (if aux (list "-aux-info" (cat stem ".aux")) nil)) "/dev/null") "")
+      (probe/run (list (dwarf-tool cc) "--debug-info" obj) "")))
+
+  ;; Find the start of the final identifier, even in GCC's attached pointer spellings.
+  (def- id-start ((x str) (end i64)) -> i64
+    (if (= end 0) 0
+      (let ((b (byte x (- end 1))))
+        (if (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90))
+                (and (>= b 97) (<= b 122)) (= b 95))
+          (id-start x (- end 1)) end))))
+
+  ;; Separate an identifier from its preceding type or AST location.
+  (def- split-id ((text str)) -> (pair str str)
+    (let* ((x (s/trim text)) (start (id-start x (len x))))
+      (cons (s/trim (sub x 0 start)) (sub x start (len x)))))
+
+  ;; The pinned functions have no function-pointer parameters. Unknown syntax never matches.
+  (def- args ((text str) (definition bool)) -> (list str)
+    (if (equal text "void") nil
+      (probe/each (lambda ((x str)) -> str (if definition (car (split-id x)) (s/trim x)))
+        (s/split-str text ","))))
+
+  ;; Read the full prototype, not the desugared type of an unrelated expression in the body.
+  (def- clang-fn ((node any)) -> any
+    (let* ((name (j/jget-str node "name" "")) (ty (j/jget-map node "type" (map)))
+           (sig (j/jget-str ty "qualType" "")) (open (string-find sig "(" 0))
+           (close (string-find sig ")" 0)))
+      (cond ((or (not (equal (j/jget-str node "kind" "") "FunctionDecl")) (not (s/starts-with name "am_"))) nil)
+            ((or (< open 0) (not (= close (- (len sig) 1)))) (list name sig nil))
+            (t (list name (s/trim (sub sig 0 open)) (args (sub sig (+ open 1) close) nil))))))
+
+  ;; A filtered Clang JSON dump is a stream of objects with unindented closing braces.
+  (def- clang-rows ((text str) (pos i64) (out (map str (list any)))) -> (map str (list any))
+    (let ((start (bytes-skip-ws text pos)))
+      (if (>= start (len text)) out
+        (let ((end (string-find text "\n}" start)))
+          (if (< end 0) (error "incomplete Clang JSON AST")
+            (let ((r (j/decode (sub text start (+ end 2)))))
+              (if (not (eq (car r) 'ok)) (error (cat "invalid Clang JSON AST: " (str (cdr r))))
+                (clang-rows text (+ end 2) (add-proto (clang-fn (cdr r)) out)))))))))
+
+  ;; GCC -aux-info marks definitions with F and includes their parameter names.
+  (def- gcc-fn ((line str)) -> any
+    (let* ((p (string-find line "*/ " 0)) (x (if (< p 0) "" (sub line (+ p 3) (len line))))
+           (open (string-find x " (" 0)) (defn (and (>= p 3) (= (byte line (- p 2)) 70))))
+      (if (< open 0) nil
+        (let* ((decl (split-id (sub x 0 open))) (name (cdr decl)) (ty (car decl))
+               (ret (cond ((s/starts-with ty "extern ") (sub ty 7 (len ty)))
+                          ((s/starts-with ty "static ") (sub ty 7 (len ty))) (t ty))))
+          (if (s/starts-with name "am_") (list name ret (args (dw/between x " (" ")") defn)) nil)))))
+
+  ;; Keep every declaration so the checker cannot hide a disagreeing redeclaration.
+  (def- add-proto ((r any) (out (map str (list any)))) -> (map str (list any))
+    (if (null r) out (put out (car r) (cons (cdr r) (get-or out (car r) nil)))))
+
+  ;; Consume only compiler-printed GCC declaration records.
+  (def- gcc-rows ((lines (list str)) (out (map str (list any)))) -> (map str (list any))
+    (if (null lines) out (gcc-rows (cdr lines) (add-proto (gcc-fn (car lines)) out))))
+
+  ;; Read frontend types, not source heuristics or symbols from the linker.
+  (def prototypes ((cc str) (clang bool) (flags (list str)) (stem str)) -> (map str (list any)) (!exec !fs-ro)
+    (if clang
+      (clang-rows
+        (probe/run (command cc flags '("-Xclang" "-ast-dump=json" "-Xclang" "-ast-dump-filter=am_" "-fsyntax-only") "/dev/null") "")
+        0 (map))
+      (gcc-rows (s/split-lines (read-file (cat stem ".aux"))) (map))))
+
+  ;; Read object-like macro definitions, leaving preprocessor function definitions out.
+  (def- macros ((lines (list str)) (out (map str str))) -> (map str str)
+    (if (null lines) out
+      (let* ((line (car lines)) (end (if (s/starts-with line "#define ") (string-find line " " 8) -1))
+             (name (if (< end 0) "" (sub line 8 end))))
+        (macros (cdr lines) (if (or (equal name "") (s/contains name "(")) out
+                              (put out name (s/trim (sub line (+ end 1) (len line)))))))))
+
+  ;; Separate preprocessor evidence from enum evidence.
+  (def macro-map ((cc str) (flags (list str))) -> (map str str) !exec
+    (macros (s/split-lines (preprocess cc flags (list "-dM"))) (map)))
+
+  ;; Send only marked identifiers, never declarations or preprocessing directives.
+  (def- query ((names (list str))) -> str
+    (if (null names) ""
+      (let ((name (car names)))
+        (if (or (equal name "") (not (= (id-start name (len name)) 0))
+                (and (>= (byte name 0) 48) (<= (byte name 0) 57)))
+          (error (cat "not a macro identifier: " name))
+          (cat "TOUCH_ABI_VALUE_" name " " name "\n" (query (cdr names)))))))
+
+  ;; Extract only marked responses. Missing lines are not a valid compiler result.
+  (def- values-from ((lines (list str)) (out (map str str))) -> (map str str)
+    (if (null lines) out
+      (let* ((line (car lines)) (end (if (s/starts-with line "TOUCH_ABI_VALUE_") (string-find line " " 16) -1)))
+        (values-from (cdr lines) (if (< end 0) out
+          (put out (sub line 16 end) (s/trim (sub line (+ end 1) (len line)))))))))
+
+  ;; Let the preprocessor itself expand aliases and stdint's target-specific suffix macros.
+  (def expanded-macros ((cc str) (flags (list str)) (names (list str))) -> (map str str) !exec
+    (values-from (s/split-lines (probe/run (command cc flags '("-E" "-P") "-") (query names))) (map)))
+
+  ;; The integer macros use decimal or hex and conventional case-consistent C suffixes.
+  (def- literal ((text str)) -> (? i64)
+    (let* ((x (string-downcase text))
+           (n (len x))
+           (suffix (cond ((or (s/ends-with x "ull") (s/ends-with x "llu")) 3)
+                         ((or (s/ends-with x "ul") (s/ends-with x "lu") (s/ends-with x "ll")) 2)
+                         ((or (s/ends-with x "u") (s/ends-with x "l")) 1) (t 0)))
+           (digits (sub x 0 (- n suffix))))
+      (if (or (s/contains text "lL") (s/contains text "Ll")
+              (and (> (len digits) 1) (s/starts-with digits "0") (not (s/starts-with digits "0x"))))
+        nil (dw/integer digits))))
+
+  ;; Accept only parenthesized literals and small nonnegative products from these headers.
+  (def- expression ((text str) (fuel i64)) -> (? i64)
+    (if (<= fuel 0) nil
+      (let* ((x (s/trim text)) (n (len x)) (next (- fuel 1)))
+        (cond ((equal x "") nil)
+              ((and (s/starts-with x "(") (s/ends-with x ")")) (expression (sub x 1 (- n 1)) next))
+              ((s/starts-with x "-") (let ((i (expression (sub x 1 n) next))) (if (null i) nil (- 0 i))))
+              ((s/contains x "<<") (shift (s/split-str x "<<") next))
+              ((s/contains x "*") (product (s/split-str x "*") next 1))
+              (t (literal x))))))
+
+  ;; Admit only nonnegative, representable literal shifts used by the layout limit macros.
+  (def- shift ((parts (list str)) (fuel i64)) -> (? i64)
+    (if (not (= (len parts) 2)) nil
+      (let ((value (expression (car parts) fuel)) (bits (expression (cadr parts) fuel)))
+        (if (or (null value) (null bits) (< value 0) (< bits 0) (> bits 58)
+                (> value (fxshr 288230376151711743 bits))) nil
+          (fxshl value bits)))))
+
+  ;; Limit products to signed int range so the accepted cases cannot overflow C arithmetic.
+  (def- product ((parts (list str)) (fuel i64) (acc i64)) -> (? i64)
+    (if (null parts) acc
+      (let ((v (expression (car parts) fuel)))
+        (if (or (null v) (< v 0) (> v 2147483647) (and (> v 0) (> acc (fx/ 2147483647 v)))) nil
+          (product (cdr parts) fuel (* acc v))))))
+
+  ;; Only an unchanged query token denotes an enum; a missing or invalid response fails.
+  (def constant ((m (map str str)) (info dw/Info) (name str)) -> (? i64)
+    (let ((value (get m name)))
+      (cond ((null value) nil) ((equal value name) (dw/enum-value info name)) (t (expression value 12))))))

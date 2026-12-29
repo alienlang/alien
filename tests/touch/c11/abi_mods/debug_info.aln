@@ -1,0 +1,204 @@
+;;; Read compiler-produced DWARF for header-only Touch ABI checks.
+(module abi_mods.debug_info
+  (import str :as s)
+  (export Info read-info named kind byte-size member-at value-type type-by-name enum-value integer between)
+
+  (defstruct Die (kind str) (attrs (map str str)))
+  (defstruct Info (nodes (map str Die)) (names (map str str)) (kids (map str (list str))))
+
+  ;; Read a delimited attribute, or return empty if either delimiter is absent.
+  (def between ((text str) (left str) (right str)) -> str
+    (let* ((p (string-find text left 0)) (lo (+ p (len left)))
+           (hi (if (< p 0) -1 (string-find text right lo))))
+      (if (< hi 0) "" (sub text lo hi))))
+
+  ;; Decode an unsigned integer of at most 15 hexadecimal digits.
+  (def- hex ((text str) (i i64) (v i64)) -> (? i64)
+    (if (= i (len text)) v
+      (let* ((c (byte text i))
+             (n (cond ((and (>= c 48) (<= c 57)) (- c 48))
+                      ((and (>= c 65) (<= c 70)) (- c 55))
+                      ((and (>= c 97) (<= c 102)) (- c 87)) (t -1))))
+        (if (< n 0) nil (hex text (+ i 1) (+ (* v 16) n))))))
+
+  ;; DWARF uses decimal and hexadecimal integers. Only accept a single integer token.
+  (def integer ((token str)) -> (? i64)
+    (cond ((and (> (len token) 2) (<= (len token) 17) (s/starts-with token "0x")) (hex token 2 0))
+          (t (s/parse-int-strict token))))
+
+  ;; Register a complete node and attach it to its immediate parent.
+  (def- add-node ((info Info) (id str) (tag str) (props (map str str)) (parent str)) -> Info
+    (if (equal id "") info
+      (let* ((name (between (get-or props "name" "") "\"" "\""))
+             (ns (Info-names info)) (ks (Info-kids info)))
+        (make-Info (put (Info-nodes info) id (make-Die tag props))
+          (if (and (not (equal name "")) (member tag '("typedef" "base_type" "structure_type" "enumerator")))
+            (put ns (cat tag ":" name) id) ns)
+          (put ks parent (cons id (get-or ks parent nil)))))))
+
+  ;; Whitespace after the DIE offset encodes depth in llvm-dwarfdump's default format.
+  (def- starts ((text str) (i i64)) -> i64
+    (if (and (< i (len text)) (= (byte text i) 32)) (starts text (+ i 1)) i))
+
+  ;; End a chain of siblings, retaining only ancestors of the new DIE.
+  (def- ancestors ((depth i64) (stack (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (or (null stack) (< (car (car stack)) depth)) stack (ancestors depth (cdr stack))))
+
+  ;; Read the tree in one pass. Offsets are object-local reference keys, not values.
+  (def- read-lines ((lines (list str)) (info Info) (stack (list (pair i64 str)))
+                     (id str) (tag str) (parent str) (props (map str str))) -> Info
+    (if (null lines) (add-node info id tag props parent)
+      (let* ((line (car lines)) (colon (if (s/starts-with line "0x") (string-find line ":" 0) -1))
+             (mark (if (< colon 0) -1 (starts line (+ colon 1)))))
+        (cond
+          ((and (>= mark 0) (string-eq-at line mark "DW_TAG_"))
+           (let* ((key (sub line 0 colon)) (depth (- mark colon)) (up (ancestors depth stack)))
+             (read-lines (cdr lines) (add-node info id tag props parent) (cons (cons depth key) up)
+               key (s/trim (sub line (+ mark 7) (len line))) (if up (cdr (car up)) "") (map))))
+          (t (let* ((trimmed (s/trim line)) (key (between trimmed "DW_AT_" "(")))
+               (read-lines (cdr lines) info stack id tag parent
+                 (if (or (equal id "") (not (s/starts-with trimmed "DW_AT_")) (equal key "")) props
+                   (put props (s/trim key) (sub trimmed (+ 6 (len key)) (len trimmed)))))))))))
+
+  ;; Parse DWARF from one translation unit. Missing rows are rejected by each caller.
+  (def read-info ((text str)) -> Info
+    (read-lines (s/split-lines text) (make-Info (map) (map) (map)) nil "" "" "" (map)))
+
+  ;; Resolve a DIE by tag and source name; resolve records through their typedef first.
+  (def named ((info Info) (tag str) (name str)) -> str
+    (get-or (Info-names info) (cat tag ":" name) ""))
+
+  ;; An absent node has an empty tag and no attributes, never a valid size or type.
+  (def die ((info Info) (id str)) -> Die (get-or (Info-nodes info) id (make-Die "" (map))))
+  (def kind ((info Info) (id str)) -> str (Die-kind (die info id)))
+  (def attr ((info Info) (id str) (key str)) -> str (get-or (Die-attrs (die info id)) key ""))
+
+  ;; Get the reference before the optional human-readable type name.
+  (def ref ((info Info) (id str)) -> str
+    (let* ((x (attr info id "type")) (p (string-find x " " 0)))
+      (if (equal x "") "" (sub x 1 (if (< p 0) (- (len x) 1) p)))))
+
+  ;; Preserve source order, including callback parameters and array dimensions.
+  (def children ((info Info) (id str)) -> (list str) (reverse (get-or (Info-kids info) id nil)))
+
+  ;; Get a parenthesized attribute, without interpreting it as source code.
+  (def- num ((info Info) (id str) (key str)) -> (? i64)
+    (integer (between (attr info id key) "(" ")")))
+
+  ;; A subrange is zero-based in C. Clang emits a count, GCC usually emits an upper bound.
+  (def- count-of ((info Info) (id str)) -> i64
+    (if (equal (kind info id) "subrange_type")
+      (or (num info id "count") (+ 1 (or (num info id "upper_bound") -1))) 0))
+
+  ;; Return the total number of elements under the given dimensions.
+  (def- extent ((info Info) (dims (list str))) -> i64
+    (if (null dims) 1 (* (count-of info (car dims)) (extent info (cdr dims)))))
+
+  ;; Size of a named or nested type, including complete arrays. Unknown sizes fail closed.
+  (def byte-size ((info Info) (id str) (ptr i64)) -> i64
+    (let ((tag (kind info id)))
+      (cond ((equal tag "pointer_type") ptr)
+            ((equal tag "array_type") (* (extent info (children info id)) (byte-size info (ref info id) ptr)))
+            ((member tag '("typedef" "const_type" "volatile_type" "atomic_type")) (byte-size info (ref info id) ptr))
+            (t (or (num info id "byte_size") -1)))))
+
+  ;; Find one direct member without confusing identically named neighboring records.
+  (def- find-field ((info Info) (ids (list str)) (name str)) -> str
+    (cond ((null ids) "")
+          ((and (equal (kind info (car ids)) "member")
+                (equal (between (attr info (car ids) "name") "\"" "\"") name)) (car ids))
+          (t (find-field info (cdr ids) name))))
+
+  ;; Unwrap typedefs for structural navigation, not for source type names.
+  (def- unalias ((info Info) (id str)) -> str
+    (if (equal (kind info id) "typedef") (unalias info (ref info id)) id))
+
+  ;; Consume each bracketed index, using the compiler's exact dimension and element stride.
+  (def- array-at ((info Info) (element str) (dims (list str)) (indexes (list str)) (off i64) (ptr i64))
+    -> (? (pair i64 str))
+    (cond ((null indexes) (if (null dims) (cons off element) nil))
+          ((null dims) nil)
+          (t (let ((i (integer (car indexes))) (n (count-of info (car dims)))
+                   (width (byte-size info element ptr)))
+               (if (and i (>= i 0) (< i n) (> width 0))
+                 (array-at info element (cdr dims) (cdr indexes)
+                   (+ off (* i width (extent info (cdr dims)))) ptr) nil)))))
+
+  ;; Resolve a dot path, including nested array elements, to its offset and actual type.
+  (def- path-at ((info Info) (root str) (parts (list str)) (off i64) (ptr i64)) -> (? (pair i64 str))
+    (if (null parts) (cons off root)
+      (let* ((step (s/split-str (s/replace-all (car parts) "]" "") "["))
+             (field (find-field info (children info (unalias info root)) (car step)))
+             (base (num info field "data_member_location")) (ty (ref info field)) (a (unalias info ty))
+             (item (cond ((or (null base) (not (equal (attr info field "bit_size") ""))) nil)
+                         ((null (cdr step)) (cons (+ off base) ty))
+                         ((equal (kind info a) "array_type")
+                          (array-at info (ref info a) (children info a) (cdr step) (+ off base) ptr))
+                         (t nil))))
+        (if item (path-at info (cdr item) (cdr parts) (car item) ptr) nil))))
+
+  ;; Get a scalar, record, or whole array member. DWARF omits no ordinary field offset.
+  (def member-at ((info Info) (root str) (path str) (ptr i64)) -> (? (pair i64 str))
+    (path-at info root (s/split-str path ".") 0 ptr))
+
+  ;; Keep C integer identities, not merely widths; GCC and Clang spell some differently.
+  (def- scalar-name ((x str)) -> str
+    (cond ((member x '("bool" "_Bool")) "_Bool")
+          ((member x '("short int" "signed short" "signed short int")) "short")
+          ((member x '("short unsigned int" "unsigned short int")) "unsigned short")
+          ((member x '("signed" "signed int")) "int") ((equal x "unsigned") "unsigned int")
+          ((member x '("long int" "signed long" "signed long int")) "long")
+          ((member x '("long unsigned int" "unsigned long int")) "unsigned long")
+          ((member x '("long long int" "signed long long" "signed long long int")) "long long")
+          ((member x '("long long unsigned int" "unsigned long long int")) "unsigned long long")
+          (t x)))
+
+  ;; Unnamed aggregate types take their identity from the typedef that names them.
+  (def- die-name ((info Info) (id str)) -> str (between (attr info id "name") "\"" "\""))
+
+  ;; A callback's ordered parameters include an explicit marker for variadic declarations.
+  (def- params ((info Info) (ids (list str))) -> (list any)
+    (cond ((null ids) nil)
+          ((equal (kind info (car ids)) "formal_parameter")
+           (cons (type-key info (ref info (car ids))) (params info (cdr ids))))
+          ((equal (kind info (car ids)) "unspecified_parameters") (cons 'variadic (params info (cdr ids))))
+          (t (cons 'unknown (params info (cdr ids))))))
+
+  ;; Canonical type identity, preserving pointer qualifiers and exact callback types.
+  (def type-key ((info Info) (id str)) -> any
+    (let ((tag (kind info id)) (target (ref info id)))
+      (cond ((equal tag "typedef")
+             (let ((base (unalias info id)))
+               (if (and (member (kind info base) '("structure_type" "enumeration_type")) (equal (die-name info base) ""))
+                 (list (kind info base) (die-name info id)) (type-key info target))))
+            ((equal tag "base_type") (scalar-name (die-name info id)))
+            ((member tag '("structure_type" "enumeration_type")) (list tag (die-name info id)))
+            ((equal tag "pointer_type") (list '* (if (equal target "") "void" (type-key info target))))
+            ((equal tag "const_type") (list 'const (if (equal target "") "void" (type-key info target))))
+            ((equal tag "volatile_type") (list 'volatile (type-key info target)))
+            ((equal tag "atomic_type") (list 'atomic (type-key info target)))
+            ((equal tag "restrict_type") (list 'restrict (type-key info target)))
+            ((equal tag "subroutine_type")
+             (let ((cc (attr info id "calling_convention"))
+                   (sig (cons 'fn (cons (if (equal target "") "void" (type-key info target)) (params info (children info id))))))
+               (if (member cc '("" "(DW_CC_normal)")) sig (list 'calling-convention cc sig))))
+            (t (list 'unknown tag)))))
+
+  ;; C generic selection strips an lvalue's top-level qualifiers, not its pointee's.
+  (def value-type ((info Info) (id str)) -> any
+    (let ((ty (type-key info id))) (unqualify ty)))
+
+  ;; Peel only top-level C qualifiers, retaining qualifiers below pointers.
+  (def- unqualify ((ty any)) -> any
+    (if (and (pairp ty) (member (car ty) '(const volatile atomic restrict))) (unqualify (cadr ty)) ty))
+
+  ;; Resolve a source type from the same compiler's typedefs and actual base types.
+  (def type-by-name ((info Info) (name str)) -> any
+    (let* ((td (named info "typedef" name)) (st (named info "structure_type" name))
+           (base (named info "base_type" name)))
+      (cond ((not (equal td "")) (type-key info td)) ((not (equal st "")) (type-key info st))
+            ((not (equal base "")) (type-key info base)) (t (scalar-name name)))))
+
+  ;; Fetch an evaluated C enumerator, including implicit values and negative values.
+  (def enum-value ((info Info) (name str)) -> (? i64)
+    (num info (named info "enumerator" name) "const_value")))

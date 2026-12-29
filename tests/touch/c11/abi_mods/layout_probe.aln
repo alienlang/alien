@@ -1,0 +1,31 @@
+;;; Build the compiler's existing layout inventory without writing C source.
+(module abi_mods.layout_probe
+  (import sh :as sh)
+  (import str :as s)
+  (export emit-layouts run each)
+
+  ;; Map a pure check or projection over the rows in source order.
+  (def (each a b) ((f (fn (a) b)) (rows (list a))) -> (list b)
+    (if (null rows) nil (cons (funcall f (car rows)) (each f (cdr rows)))))
+
+  ;; Keep command failure distinct from an empty compiler dump.
+  (def run ((argv (list str)) (input str)) -> str !exec
+    (let ((r (sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" "")) argv input)))
+      (if (= (at r 0) 0) (at r 1)
+        (error (cat (car argv) " failed: " (at r 1) (at r 2))))))
+
+  ;; AmBpOp lives with the standalone leaf that fills it, not with engine state.
+  (def- patch-op () -> str !fs-ro
+    (let* ((source (read-file "lib/touch/am_core_leaf_s.aln"))
+           (a (string-find source "(struct-layout AmBpOp " 0))
+           (b (if (< a 0) -1 (string-find source "\n\n" a))))
+      (if (< b 0) (error "missing AmBpOp layout") (sub source a b))))
+
+  ;; Use Alien's own sizeof/offsetof implementation and its existing header emitter.
+  (def emit-layouts ((dir str) (target str)) -> str (!exec !fs !fs-ro)
+    (let* ((src (cat dir "/layouts.als")) (hdr (cat dir "/layouts.h")))
+      (write-file src (cat (read-file "ext/touch/core/am_layouts.als") "\n" (patch-op)
+                            "\n(def engine_layout_probe () -> i64 (return (sizeof AmApp)))\n"))
+      (run (list "build/alien" "--alien-s" "--target" target "--file" src
+                 "--emit-struct-defs" "--emit-header" hdr "--out-obj" (cat dir "/layouts.o")) "")
+      hdr)))

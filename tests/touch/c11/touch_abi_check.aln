@@ -1,388 +1,420 @@
 #!/usr/bin/env alien-run
-;;; Compare the Alien ABI table against the shared, checked-in C assertions.
-;;; Each compiler preprocesses the active facts in all five build modes and
-;;; compiles the assertions. The fifth mode is the freestanding build the
-;;; parity drivers link; clang compiles it for AArch64 with stub shadows, gcc
-;;; for the host. Only negative controls feed edits to that same translation
-;;; unit through stdin. --facts verifies coverage without compiling.
+;;; Compare the native driver projection with Typed Alien-S and with live C headers.
+;;; Both compilers provide debug types and preprocessor values. Clang also provides
+;;; a typed AST, and GCC provides auxiliary declarations, including unused prototypes.
 
 (import sh :as sh)
 (import str :as s)
+(import abi_mods.debug_info :as dw)
+(import abi_mods.header_facts :as h)
+(import abi_mods.layout_probe :as probe)
+(import touch.wasm_abi :only (wasm-abi-rows))
 (import touch_abi :only (abi-table built-fn))
 (import uikit.ios_host_pins :only (pin-structs pin-consts))
 
-;; Map rows to facts and flatten the contribution of each struct.
-(def- each ((f (fn (any) any)) (xs (list any))) -> (list any)
-  (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
-(def- each-of ((f (fn (any) (list any))) (xs (list any))) -> (list any)
-  (if (null xs) nil (append (f (car xs)) (each-of f (cdr xs)))))
+;; A mismatch names a concrete ABI row and shows both independent values.
+(def- same ((name str) (want any) (got any)) -> i64 !io
+  (if (equal want got) 0
+    (progn (print-err (cat "[FAIL] " name ": expected " (str want) ", got " (str got))) 1)))
 
-;; Spell table types as they appear in the ABI assertions.
-(def- c-type ((x any)) -> str
-  (cond
-    ((stringp x) x)
-    ((not (pairp x)) (cond ((eq x 'size) "size_t") ((eq x 'f64) "double") (t (str x))))
-    ((eq (car x) 'enum) (nth 1 x))
-    ((eq (car x) '*) (let ((to (c-type (nth 1 x)))) (cat to (if (s/ends-with to "*") "*" " *"))))
-    ((eq (car x) '*c) (cat "const " (c-type (nth 1 x)) " *"))
-    ((eq (car x) 'fn) (cat (c-type (nth 1 x)) " (*)(" (c-types (cddr x)) ")"))
-    (t (error (cat "touch_abi_check: unknown type " (str x))))))
-(def- c-types ((xs (list any))) -> str (string-join (each c-type xs) ", "))
+;; Visit every row even if earlier checks failed.
+(def- sum-check ((f (fn (any) i64 (!io))) (xs (list any)) (bad i64)) -> i64 !io
+  (if (null xs) bad (sum-check f (cdr xs) (+ bad (funcall f (car xs))))))
 
-;; Pair the active build condition with the preprocessor's stringized assertion.
-(def- fact ((c any) (macro str) (args (list str))) -> any
-  (list c (cat "\"" macro " \" \"" (string-join args ", ") "\"")))
+;; Resolve a C typedef or a named struct; the Alien header emits lowercase tags.
+(def- record-id ((info dw/Info) (name str)) -> str
+  (let ((id (dw/named info "typedef" name)))
+    (if (equal id "") (dw/named info "structure_type" name) id)))
 
-;; A struct contributes its size, each member, and the width of each enum member.
-(def- struct-facts ((r any)) -> (list any)
-  (let ((name (car r)) (c (nth 1 r)))
-    (cons (fact c "S" (list name (str (nth 2 r))))
-      (each-of (lambda ((m any)) -> (list any)
-                 (let ((ty (nth 2 m)))
-                   (cons (fact c "M" (list name (car m) (str (nth 1 m)) (c-type ty)))
-                     (if (and (pairp ty) (eq (car ty) 'enum)) (list (fact c "S" (list (nth 1 ty) "4"))) nil))))
-        (cddr (cdr r))))))
+;; Translate the driver's type notation to the compiler's type identity, not just a width.
+(def- type-key ((info dw/Info) (x any) (alien bool)) -> any
+  (cond ((stringp x) (dw/type-by-name info (if (and alien (not (equal x "float"))) (string-downcase x) x)))
+        ((pairp x)
+         (cond ((eq (car x) '*) (list '* (type-key info (nth 1 x) alien)))
+               ((eq (car x) '*c) (list '* (list 'const (type-key info (nth 1 x) alien))))
+               ((eq (car x) 'fn) (list '* (cons 'fn (probe/each (lambda ((k any)) -> any (type-key info k alien)) (cdr x)))))
+               ((eq (car x) 'enum) (if alien (type-key info 'u32 t) (dw/type-by-name info (nth 1 x))))
+               (t (error (cat "unknown ABI type " (str x))))))
+        (t (dw/type-by-name info
+             (cond ((eq x 'size) "size_t") ((eq x 'f64) "double")
+                   ((eq x 'bool) (if alien "uint8_t" "_Bool")) ((eq x 'void) "void")
+                   ((member x '(u8 u16 u32 u64)) (cat "uint" (sub (str x) 1 (len (str x))) "_t"))
+                   ((member x '(i16 i32 i64)) (cat "int" (sub (str x) 1 (len (str x))) "_t"))
+                   (t (error (cat "unknown ABI scalar " (str x)))))))))
 
-;; Constants and signatures use the same build conditions as the struct rows.
-(def- const-fact ((r any)) -> any (fact (nth 1 r) "C" (list (car r) (str (nth 2 r)))))
-(def- fn-fact ((r any)) -> any (fact (nth 1 r) "FN" (list (car r) (c-types (cddr r)))))
-(def- facts ((tb any)) -> (list any)
-  (append (each-of struct-facts (nth 0 tb)) (each const-fact (nth 1 tb)) (each fn-fact (nth 2 tb))
-          (each-of struct-facts (pin-structs)) (each const-fact (pin-consts))))
+;; Both compiler frontends retain the spelling of typedefs in function signatures.
+(def- frontend-type ((info dw/Info) (text str)) -> any
+  (let ((ty (string-join (s/split-ws text) " ")))
+    (cond ((s/ends-with ty "*") (list '* (frontend-type info (sub ty 0 (- (len ty) 1)))))
+          ((s/starts-with ty "const ") (list 'const (frontend-type info (sub ty 6 (len ty)))))
+          ((s/starts-with ty "struct ") (dw/type-by-name info (sub ty 7 (len ty))))
+          (t (dw/type-by-name info ty)))))
 
-;; Build modes (label leaves-out flag ...), with bits 1 for dev-only parts and 2 for the VM.
-;; The freestanding mode is checked separately: clang cross-compiles for AArch64 with runtime stub shadows, gcc for the host.
-(def- modes () -> (list any)
-  '(("dev" 0) ("release" 1 "-DALIEN_TOUCH_RELEASE") ("AOT-only" 2 "-DALIEN_TOUCH_AOT_ONLY")
-    ("release AOT-only" 3 "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")))
+;; The projections differ only where Alien-S deliberately uses a different storage type.
+(def- member-type ((name str) (path str) (type any) (alien bool)) -> any
+  (cond ((not alien) type)
+        ((and (equal name "AmExecCtx") (equal path "app")) '(* void))
+        ((and (equal name "AmVNodeObj") (member path '("props" "binds" "children"))) (list '*c (nth 1 type)))
+        (t type)))
 
-;; True iff the full build has a row with this condition. Phase 0 is checked separately.
-(def- built? ((c any) (leaves-out i64)) -> bool
-  (let ((parts (cond ((or (null c) (eq c 'all)) 0) ((eq c 'dev) 1) ((eq c 'vm) 2) ((eq c 'both) 3) ((eq c 'phase0) 4)
-                     (t (error (cat "unknown condition " (str c)))))))
-    (fx= (fxand (fx+ leaves-out 4) parts) 0)))
+;; Alien-S flattens the animation array; C must still have the original two dimensions.
+(def- member-path ((name str) (path str) (alien bool)) -> str
+  (if (and alien (equal name "AmAnimEngine") (s/starts-with path "slots["))
+    (let* ((parts (s/split-str (s/replace-all path "]" "") "["))
+           (outer (dw/integer (nth 1 parts))) (inner (dw/integer (nth 2 parts))))
+      (if (and outer inner (<= 0 outer) (< outer 64) (<= 0 inner) (< inner 14))
+        (cat "slots[" (str (+ (* outer 14) inner)) "]") (error (cat "invalid animation slot " path))))
+    path))
 
-;; Locate facts missing from a build that needs them or present in a build that omits them.
-(def- misplaced ((fs (list any)) (leaves-out i64) (pp any)) -> (list any)
-  (if (null fs)
-    nil
-    (let* ((c (car (car fs))) (text (nth 1 (car fs))) (rest (misplaced (cdr fs) leaves-out pp)))
-      (if (and (eq (built? c leaves-out) (s/contains (at pp 0) text))
-               (eq (if (member c '(phase0 all)) t nil) (s/contains (at pp 1) text)))
-        rest
-        (cons text rest)))))
+;; Replay a member path through the compiler's nested types and array strides.
+(def- actual-member ((info dw/Info) (ptr i64) (alien bool) (name str) (id str) (path str)) -> any
+  (let ((got (dw/member-at info id (member-path name path alien) ptr)))
+    (if got (list (car got) (dw/value-type info (cdr got))) '(nil nil))))
 
-;; Compile or preprocess the tracked ABI file. Only fault replays substitute an edited copy.
-(def- abi-source () -> str "tests/touch/touch_test_abi.c")
-(def- cc-exec ((cc str) (flags (list str)) (args (list str)) (stdin str)) -> any !exec
-  (sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" ""))
-    (append (list cc "-fdiagnostics-color=never" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                  "-Iext/touch/core" "-Iext/touch/ios") flags args)
-    stdin))
-(def- run-cc ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
-  (cc-exec cc flags (if mutant (list "-x" "c" "-") (list (abi-source))) (or mutant "")))
+;; The projection's required offset and storage type, including the documented representations.
+(def- expected-member ((info dw/Info) (alien bool) (name str) (r any)) -> any
+  (list (nth 1 r) (type-key info (member-type name (car r) (nth 2 r) alien) alien)))
 
-;; Flags for the full build and for the standalone Phase 0 helper build.
-(def- full () -> (list str)
-  (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX"))
-(def- full-a64 () -> (list str)
-  (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX"))
-(def- phase0 () -> (list str) (list "-DAM_TEST_ONLY_PHASE0"))
-;; Reject tool basenames that are not a C compiler driver.
-(def- bad-c-driver-name? ((path str)) -> bool
-  (let ((b (sh/basename path)))
-    (or (s/contains b "++")
-        (s/starts-with b "clang-cl") (s/starts-with b "clang-format")
-        (s/starts-with b "clang-tidy") (s/starts-with b "clang-check")
-        (s/starts-with b "clang-cpp"))))
+;; Check both member facts independently so a size-preserving change is still diagnosed.
+(def- check-member ((info dw/Info) (ptr i64) (alien bool) (name str) (id str) (r any)) -> i64 !io
+  (let* ((path (car r)) (label (cat (if alien "Alien-S " "C ") name "." path))
+         (got (actual-member info ptr alien name id path)) (want (expected-member info alien name r)))
+    (+ (same (cat label " offset") (car want) (car got))
+       (same (cat label " type") (cadr want) (cadr got)))))
 
-;; True when cc is a real Clang C compiler driver (defines __clang__ for -x c).
-(def- is-clang? ((cc str)) -> bool !exec
-  (if (bad-c-driver-name? cc)
-    nil
-    (let ((r (sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" ""))
-                          (list cc "-dM" "-E" "-x" "c" "-") "")))
-      (and (fx= (at r 0) 0)
-           (member "#define __clang__ 1" (s/split-lines (at r 1)))
-           t))))
-(def- free-host-flags () -> (list str)
-  (list "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY" "-ffreestanding" "-fno-builtin" "-ffunction-sections"
-        "-fdata-sections" "-O2" "-include" "am_runtime.h" "-include" "am_aot_rt.h"))
-(def- compile ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
-  (run-cc cc (append flags (list "-fsyntax-only")) mutant))
+;; A native driver record is a projection, checked in full against the authoritative layouts.
+(def- check-record ((info dw/Info) (ptr i64) (alien bool) (r any)) -> i64 !io
+  (let* ((name (car r)) (id (record-id info (if alien (string-downcase name) name))))
+    (+ (same (cat (if alien "Alien-S sizeof " "C sizeof ") name) (nth 2 r) (dw/byte-size info id ptr))
+       (sum-check (lambda ((m any)) -> i64 (check-member info ptr alien name id m)) (cddr (cdr r)) 0))))
 
-;; Return the edited tracked source for one fault, rejecting stale mutation targets.
-(def- changed ((source str) (old str) (new str)) -> str
-  (let ((i (string-find source old 0)))
-    (if (fx< i 0) (error (cat "touch_abi_check: no " old " in the C assertions")) nil)
-    (cat (sub source 0 i) new (sub source (+ i (len old)) (len source)))))
+;; The C phase gates omit adapter rows; only full builds enforce production symbol absence.
+(def- built? ((condition any) (bits i64) (phase sym)) -> bool
+  (cond ((eq phase 'phase0) (member condition '(all phase0)))
+        ((eq condition 'phase0) nil)
+        ((or (null condition) (eq condition 'all)) t)
+        ((eq condition 'dev) (= (fxand bits 1) 0))
+        ((eq condition 'vm) (= (fxand bits 2) 0))
+        ((eq condition 'both) (= bits 0))
+        (t (error (cat "unknown ABI build condition " (str condition))))))
 
-;; Assertions #(full-build phase0-build) left by preprocessing; none when preprocessing fails.
-(def- active-with ((cc str) (fb (list str)) (flags (list str)) (mutant (? str))) -> any !exec
-  (let ((run (lambda ((build (list str))) -> str
-               (let ((r (run-cc cc (append build flags (list "-DAM_TEST_ABI_FACTS" "-E" "-P")) mutant)))
-                 (if (fx= (at r 0) 0) (at r 1) "")))))
-    (vec (run fb) (run (phase0)))))
-(def- active ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
-  (active-with cc (full) flags mutant))
+;; The animation-only adapter included only am_anim.h, including its Wasm-specific handle.
+(def- anim-record? ((name str)) -> bool
+  (member name '("AmAnimEngine" "AmAnimOut" "AmAnimHandle" "AmSpringConfig" "AmDecayConfig" "AmHeroRect")))
 
-;; Report the diagnostics of one check and return its failure count.
-(def- report ((what str) (xs (list any))) -> i64 !io
-  (print (cat (if (null xs) "[PASS] " "[FAIL] ") what (if (null xs) "" (cat ": " (str xs)))))
-  (if (null xs) 0 1))
-(def- diagnostics ((r any)) -> (list any) (if (fx= (at r 0) 0) nil (list (at r 2))))
+;; Select exactly the previously asserted rows for a given translation unit.
+(def- selected ((rows (list any)) (phase sym) (bits i64) (which sym)) -> (list any)
+  (if (null rows) nil
+    (let* ((r (car rows)) (keep (if (eq phase 'anim)
+                         (cond ((eq which 'record) (anim-record? (car r)))
+                               ((eq which 'fn) (s/starts-with (car r) "am_anim_")) (t nil))
+                         (built? (nth 1 r) bits phase)))
+           (tail (selected (cdr rows) phase bits which)))
+      (if keep (cons r tail) tail))))
 
-;; Verify every mode against the same fact table, then compile the real assertions in both builds.
-(def- check-modes ((cc str) (ms (list any)) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !exec)
-  (if (null ms)
-    bad
-    (let* ((m (car ms)) (what (cat " (" cc ", " (car m) ")")) (flags (cddr m)))
-      (check-modes cc (cdr ms) fs only-facts
-        (+ bad
-           (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
-             (misplaced fs (nth 1 m) (active cc flags nil)))
-           (if only-facts
-             0
-             (report (cat "the Touch ABI assertions hold" what)
-               (append (diagnostics (compile cc (append (full) flags) nil))
-                       (diagnostics (compile cc (append (phase0) flags) nil))))))))))
+;; Convert each frontend declaration to a canonical signature before comparing it.
+(def- actual-prototype ((info dw/Info) (sig any)) -> (list any)
+  (probe/each (lambda ((x str)) -> any (frontend-type info x)) (cons (car sig) (cadr sig))))
 
-;; Missing predefined macros for the freestanding mode, matched as whole lines in -dM -E output.
-(def- free-missing ((cc str) (flags (list str)) (needs (list any))) -> (list any) !exec
-  (let ((r (run-cc cc (append (full-a64) flags (list "-dM" "-E")) nil)))
-    (if (not (fx= (at r 0) 0)) (list (at r 2))
-      (let ((lines (s/split-lines (at r 1))))
-        (each-of (lambda ((p any)) -> (list any)
-                   (if (member (cat "#" "define " (car p) " " (cdr p)) lines) nil (list (cat (car p) "=" (cdr p)))))
-          needs)))))
+;; Decode exactly the types used by extern-abi and call-built.
+(def- expected-prototype ((info dw/Info) (types (list any))) -> (list any)
+  (probe/each (lambda ((x any)) -> any (type-key info x nil)) types))
 
-;; Preprocess am_runtime.h, am_aot_rt.h and the headers they include with this mode's flags and with -nostdlibinc; fail on error, empty output or drift.
-(def- free-header-diff ((cc str) (flags (list str)) (base (list str))) -> (list any) !exec
-  (let* ((pp (lambda ((fs (list str))) -> any (cc-exec cc fs (list "-E" "-P" "-x" "c" "/dev/null") "")))
-         (a (pp flags)) (b (pp (cons "-nostdlibinc" base))))
-    (cond ((not (fx= (at a 0) 0)) (list (at a 2))) ((not (fx= (at b 0) 0)) (list (at b 2)))
-          ((or (fx= (len (s/trim (at a 1))) 0) (fx= (len (s/trim (at b 1))) 0)) (list "empty preprocessed headers"))
-          ((equal (at a 1) (at b 1)) nil)
-          (t (list "am_runtime.h, am_aot_rt.h and the headers they include differ between this mode and -nostdlibinc")))))
+;; Check every declaration, including static-inline Phase 0 functions and conditional iOS entries.
+(def- check-fn ((info dw/Info) (decls (map str (list any))) (r any)) -> i64 !io
+  (let* ((name (car r)) (found (get-or decls name nil)) (want (expected-prototype info (cddr r))))
+    (if (null found) (same (cat "prototype " name) want nil)
+      (sum-check (lambda ((sig any)) -> i64 (same (cat "prototype " name) want (actual-prototype info sig))) found 0))))
 
-;; True when s contains an ESC [ CSI introducer.
-(def- has-csi? ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= (fx+ i 1) n) nil)
-    ((and (fx= (byte s i) 27) (fx= (byte s (fx+ i 1)) 91)) t)
-    (t (has-csi? s (fx+ i 1) n))))
+;; C enum identity and width are both significant for the fields and callbacks that use them.
+(def- check-enum-size ((info dw/Info) (name str) (ptr i64)) -> i64 !io
+  (+ (same (cat name " kind") (list "enumeration_type" name) (dw/type-by-name info name))
+     (same (cat "sizeof " name) 4 (dw/byte-size info (record-id info name) ptr))))
 
-;; Advance past CSI parameter/intermediate bytes (0x20..0x3f) and one final byte (0x40..0x7e).
-(def- skip-csi ((s str) (i i64) (n i64)) -> i64
-  (if (fx>= i n)
-    n
-    (let ((b (byte s i)))
-      (cond ((and (fx>= b 32) (fx<= b 63)) (skip-csi s (fx+ i 1) n))
-            ((and (fx>= b 64) (fx<= b 126)) (fx+ i 1))
-            (t i)))))
+;; These C sizeof assertions are layout facts on both sides, not protocol constants.
+(def- layout-value ((info dw/Info) (name str) (ptr i64) (alien bool)) -> (? i64)
+  (cond ((equal name "sizeof(void *)") ptr)
+        ((equal name "sizeof(bool)")
+         (let ((id (if alien (record-id info "uint8_t")
+                     (let ((b (dw/named info "base_type" "_Bool")))
+                       (if (equal b "") (dw/named info "base_type" "bool") b)))))
+           (dw/byte-size info id ptr)))
+        ((member name '("sizeof(((AmDevTape *)0)->ckpt_amst)" "sizeof(((AmDevTape *)0)->ev_buf)"))
+         (let* ((id (record-id info (if alien "amdevtape" "AmDevTape")))
+                (member (dw/member-at info id (if (s/contains name "ckpt_amst") "ckpt_amst" "ev_buf") ptr)))
+           (if member (dw/byte-size info (cdr member) ptr) nil)))
+        ((equal name "AM_PENDING_ASYNC_MAX")
+         (let* ((id (record-id info (if alien "amapp" "AmApp")))
+                (slot (dw/byte-size info (record-id info (if alien "amasyncslot" "AmAsyncSlot")) ptr))
+                (span (dw/member-at info id "pending_async" ptr)))
+           (if (and span (> slot 0)) (fx/ (dw/byte-size info (cdr span) ptr) slot) nil)))
+        (t nil)))
 
-;; Copy s without ANSI CSI escape sequences into sb in O(N) time.
-(def- strip-ansi-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let ((b (byte s i)))
-      (if (and (fx= b 27) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 91))
-        (strip-ansi-loop s (skip-csi s (fx+ i 2) n) n sb)
-        (strip-ansi-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+;; Only AM_PENDING_ASYNC_MAX needs both macro and layout evidence.
+(def- check-constant ((m (map str str)) (info dw/Info) (ptr i64) (r any)) -> i64 !io
+  (let* ((name (car r)) (want (nth 2 r)) (layout (layout-value info name ptr nil)))
+    (+ (if (s/starts-with name "sizeof(") 0 (same (cat "C constant " name) want (constant-value m info name)))
+       (if (or layout (s/starts-with name "sizeof(") (equal name "AM_PENDING_ASYNC_MAX"))
+         (same (cat "C layout " name) want layout) 0))))
 
-;; Strip ANSI CSI sequences when present, returning s unchanged otherwise.
-(def- strip-ansi ((s str)) -> str
-  (if (has-csi? s 0 (len s))
-    (strip-ansi-loop s 0 (len s) (strbuf-new (len s)))
-    s))
+;; Recognize the literal no-argument protocol definitions, without evaluating source text.
+(def- proto-defs ((forms (list any)) (out (map str i64))) -> (map str i64)
+  (if (null forms) out
+    (let ((r (car forms)))
+      (proto-defs (cdr forms)
+        (if (and (pairp r) (= (len r) 6) (eq (car r) 'def) (null (nth 2 r)) (integerp (nth 5 r)))
+          (put out (s/replace-all (str (cadr r)) "-" "_") (nth 5 r)) out)))))
 
-;; Build an ANSI CSI sequence ESC [ code for negative-control testing.
-(def- esc-csi ((code str)) -> str
-  (let (((sb !strbuf) (strbuf-new 8)))
-    (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! sb 27) 91) code))))
+;; These runtime implementation limits and tags have no protocol definition.
+(def- core-only? ((name str)) -> bool
+  (member name '("AM_AMST_MAX_BYTES" "AM_AMST_MAX_DEPTH" "AM_AMST_MAX_NODES" "AM_AMST_TYPE_ID" "AM_BC_MAX_ARITY"
+                 "AM_BC_MAX_BYTES" "AM_BC_MAX_CODE_WORDS" "AM_BC_MAX_CONSTS" "AM_BC_MAX_FNS" "AM_BC_MAX_LOCALS"
+                 "AM_BC_MAX_STR_POOL" "AM_BC_MAX_STRS" "AM_EFFECT_BUF_BYTES" "AM_EFFECT_TYPE_ID" "AM_EVENT_FIELD_COUNT"
+                 "AM_EVENT_TYPE_ID" "AM_MAX_FUEL_INSTR" "AM_MAX_WORK_UNITS" "AM_NIL" "AM_PATCH_BUF_BYTES"
+                 "AM_PENDING_ASYNC_MAX" "AM_STR_MAX_BYTES" "AM_TAG_PAIR" "AM_TAG_STRUCT" "AM_TAG_VNODE" "AM_TK_RELOAD"
+                 "AM_TN_ROW" "AM_TREE_SNAPSHOT_BYTES" "AM_USER_TYPE_ID_MAX" "AM_VN_FLAG_HAS_JUMP")))
 
-;; True when a diagnostic line reports the failed static assertion for label.
-(def- assert-line? ((lines (list str)) (unquoted str) (quoted str)) -> bool
-  (if (null lines) nil
-    (let ((line (s/trim (strip-ansi (car lines)))))
-      (or (and (s/contains line ": error: static assertion failed")
-               (or (s/ends-with line unquoted) (s/ends-with line quoted)))
-          (assert-line? (cdr lines) unquoted quoted)))))
-(def- assert-failed? ((r any) (label str)) -> bool
-  (and (not (fx= (at r 0) 0))
-       (assert-line? (s/split-lines (at r 2)) (cat ": " label) (cat ": \"" label "\""))))
+;; Index the independently pinned Wasm bridge values.
+(def- wasm-map ((rs (list (tuple str i64))) (out (map str i64))) -> (map str i64)
+  (if (null rs) out (wasm-map (cdr rs) (put out (at (car rs) 0) (at (car rs) 1)))))
 
-;; The freestanding build the parity drivers link: clang targets AArch64 (stub shadows on Linux, -arch arm64 on macOS), gcc the host.
-(def- check-freestanding ((cc str) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((clang (is-clang? cc))
-         (un (if clang (sh/exec-cmd (list "uname" "-s") "") (vec 0 "" "")))
-         (darwin (and clang (if (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")
-                              (error (cat "touch_abi_check: uname -s failed: " (at un 2))))))
-         (what (cat " (" cc ", " (if clang "freestanding AArch64" "freestanding host") ")"))
-         (needs (append (if clang (list (cons "__aarch64__" "1")) nil)
-                        (list (cons "__STDC_HOSTED__" "0") (cons "AM_NO_HOST_ALLOC" "1") (cons "ALIEN_TOUCH_AOT_ONLY" "1"))))
-         (ma (if (and clang (not darwin) (sh/dir-p "/usr/include/x86_64-linux-gnu"))
-               (list "-idirafter" "/usr/include/x86_64-linux-gnu") nil)))
-    (if clang nil (print (cat "[SKIP] the AArch64 declarations were not checked with " cc " because this needs clang")))
-    (sh/with-temp-dir "touch-abi"
-      (lambda ((dir str)) -> i64
-        (let* ((base (cond ((not clang) (free-host-flags))
-                           (darwin (append (list "-arch" "arm64" "-mno-outline-atomics") (free-host-flags)))
-                           (t (append (list "--target=aarch64-linux-gnu" "-mno-outline-atomics") (free-host-flags)))))
-               (flags (if (or (not clang) darwin) base
-                        (progn (if (not (sh/mkdir-p (cat dir "/bits"))) (error (cat "cannot create " dir "/bits")) nil)
-                               (if (not (sh/mkdir-p (cat dir "/gnu"))) (error (cat "cannot create " dir "/gnu")) nil)
-                               (write-file (cat dir "/bits/wordsize.h") "") (write-file (cat dir "/gnu/stubs.h") "")
-                               (append base (append (list "-isystem" dir "-D__WORDSIZE=64") ma))))))
-          (+ bad (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
-                   (misplaced fs 2 (active-with cc (full-a64) flags nil)))
-             (report (cat "the freestanding mode is proved by predefined macros" what) (free-missing cc flags needs))
-             (if only-facts 0
-               (+ (if clang (report (cat "am_runtime.h, am_aot_rt.h and the headers they include read the same as in a build without a C library" what)
-                              (free-header-diff cc flags base)) 0)
-                  (report (cat "the Touch ABI assertions hold" what)
-                    (append (diagnostics (compile cc (append (full-a64) flags) nil))
-                            (diagnostics (compile cc (append (phase0) flags) nil))))
-                  (let* ((d (car (drifts))) (dl (nth 3 d))
-                         (r (compile cc (append (full-a64) flags) (changed (read-file (abi-source)) (nth 1 d) (nth 2 d)))))
-                    (report (cat "a drifted assertion is rejected" what)
-                      (if (assert-failed? r dl) nil (list dl))))))))))))
+;; Compare both Alien protocol projections where they overlap. A removed protocol ID also fails.
+(def- check-proto ((rows (list any))) -> i64 (!fs-ro !io)
+  (let* ((proto (proto-defs (cddr (car (parse-lisp (read-file "lib/touch/proto_ids.aln")))) (map)))
+         (wasm (wasm-map (wasm-abi-rows) (map))))
+    (sum-check (lambda ((r any)) -> i64
+      (let* ((name (car r)) (want (nth 2 r)) (p (if (equal name "AM_IOS_MAX_PRESENT_DEPTH") "AM_MAX_PRESENT_DEPTH" name)))
+        (+ (if (or (s/starts-with name "sizeof(") (core-only? name)) 0 (same (cat "touch.proto_ids " p) want (get proto (string-downcase p))))
+           (if (has wasm name) (same (cat "touch.wasm_abi " name) want (get wasm name)) 0)))) rows 0)))
 
-;; Mutate assertion tokens in the checked-in ABI file and require the intended diagnostic.
-(def- drifts () -> (list any)
-  '((nil "turn.token, 195528" "turn.token, 195520" "AmApp.turn.token")
-    (nil "has_tree, 193360, bool" "has_tree, 193360, u8" "AmApp.has_tree")
-    (nil "M(AmExecCtx, trap, 108, i32)" "M(AmExecCtx, trap, 108, u32)" "AmExecCtx.trap")
-    (nil "code[1].strs, 193304, u64 *" "code[1].strs, 193304, u32 *" "AmApp.code[1].strs")
-    (nil "unset_prop, 80, i32 (*)(void *, u32, u16)" "unset_prop, 80, i32 (*)(void *, u32, u32)" "AMUIKitOps.unset_prop")
-    (nil "last_reload_seq, 48" "last_reload_seq, 40" "AmReloadAuth.last_reload_seq")
-    (nil "S(AmApp, 197936)" "S(AmApp, 197944)" "sizeof AmApp")
-    (nil "S(AmViewKind, 4)" "S(AmViewKind, 1)" "sizeof AmViewKind")
-    (nil "C(AM_ERR_BUSY, -21)" "C(AM_ERR_BUSY, -20)" "AM_ERR_BUSY")
-    (nil "fn_render_row, 56" "fn_migrate, 56" "AmAotVTable.fn_migrate")
-    (nil "count_only, 20" "count_only, 21" "AmPw.count_only")
-    (nil "->ckpt_amst), 65536" "->ckpt_amst), 65535" "ckpt_amst")
-    (nil "->ev_buf), 65536" "->ev_buf), 65537" "ev_buf")
-    (nil "FN(am_ios_host_tape_count, u32" "FN(am_ios_host_tape_count, i32" "am_ios_host_tape_count")
-    (("-DALIEN_TOUCH_RELEASE") "frame_arena_peak, 8, u32" "frame_arena_peak, 12, u32" "AmAppStats.frame_arena_peak")
-    (("-DALIEN_TOUCH_RELEASE") "has_url, 2, bool" "has_url, 2, u8" "AmNativeServiceArgs.has_url")
-    (("-DALIEN_TOUCH_RELEASE") "FN(am_pw_set_str, void, AmPw *, u32, u16, const u8 *, u16)"
-     "FN(am_pw_set_str, void, AmPw *, u32, u16, const u8 *, u32)" "am_pw_set_str")
-    (("-DALIEN_TOUCH_RELEASE") "FN(am_ios_host_load_bytecode, i32, AmIosHost *, const u8 *, size_t)"
-     "FN(am_ios_host_load_bytecode, i32, AmIosHost *, const u8 *)" "am_ios_host_load_bytecode")
-    (("-DALIEN_TOUCH_AOT_ONLY") "M(AmTNode, x, 44, i32)" "M(AmTNode, x, 44, u32)" "AmTNode.x")
-    (("-DALIEN_TOUCH_AOT_ONLY") "M(AmIosListWindow, scroll_gen, 56" "M(AmIosListWindow, scroll_gen, 60" "AmIosListWindow.scroll_gen")
-    (("-DALIEN_TOUCH_AOT_ONLY") "text_len, 7944" "text_len, 7952" "AmNativeServiceArgs.text_len")
-    (("-DAM_TEST_ONLY_PHASE0") "C(AM_SHEET_TOP_MARGIN_Q4, 864)" "C(AM_SHEET_TOP_MARGIN_Q4, 865)" "AM_SHEET_TOP_MARGIN_Q4")
-    (("-DAM_TEST_ONLY_PHASE0") "FN(am_mob_add, bool" "FN(am_mob_add, i32" "am_mob_add")
-    (nil "patch_len, 24, u32" "patch_len, 28, u32" "AmPatchEnvelope.patch_len")
-    (("-DALIEN_TOUCH_RELEASE") "item_h_q4, 16, i32" "item_h_q4, 16, u32" "AmIosListWindow.item_h_q4")
-    (nil "const AmPatchEnvelope *, bool *)" "const AmPatchEnvelope *, i32 *)" "am_ios_host_apply_patch")
-    (nil "set_prop_i32, 64, i32 (*)(void *, u32, u16, i32)" "set_prop_i32, 64, i32 (*)(void *, u32, u32, i32)"
-     "AMUIKitOps.set_prop_i32")
-    (nil "S(AmIosIndexEntry, 8)" "S(AmIosIndexEntry, 9)" "sizeof AmIosIndexEntry" ios-pins)
-    (nil "AmBpOp, h, 40, i32" "AmBpOp, h, 36, i32" "AmBpOp.h" ios-pins)
-    (nil "AmBpOp, w, 36, i32" "AmBpOp, w, 36, u32" "AmBpOp.w" ios-pins)
-    (nil "C(AM_EV_TAP, 2)" "C(AM_EV_TAP, 3)" "AM_EV_TAP" ios-pins)))
+;; Guard against silent coverage shrinkage and condition drift from the retired assertions.
+(def- counts ((records (list any)) (cs (list any)) (fns (list any)) (enums i64)) -> (list i64)
+  (list (+ (len records) enums)
+        (apply + (cons 0 (probe/each (lambda ((r any)) -> i64 (- (len r) 3)) records))) (len cs) (len fns)))
 
-;; For a fault in the pin header, inline the edited real header at its include site in the test translation unit.
-(def- drift-source ((source str) (d any)) -> str !fs-ro
-  (if (= (len d) 4) (changed source (nth 1 d) (nth 2 d))
-    (let* ((name "am_ios_leaf_s.h") (at-name (s/index-of source (cat "\"" name "\"")))
-           (at-line (if (null at-name) -1 (s/last-index-of (sub source 0 at-name) "\n"))))
-      (if (< at-line 0) (error (cat "touch_abi_check: no include for " name))
-        (changed source (sub source (+ at-line 1) (+ at-name (len name) 2))
-          (changed (read-file (cat "ext/touch/ios/" name)) (nth 1 d) (nth 2 d)))))))
+;; Refuse duplicate names that could otherwise hide a missing row behind an unchanged count.
+(def- unique? ((rs (list any)) (seen (map str bool))) -> bool
+  (or (null rs) (let ((name (car (car rs))))
+                  (and (not (has seen name)) (unique? (cdr rs) (put seen name t))))))
 
-;; True when a diagnostic line reports a failed static assertion containing label.
-(def- assert-contains? ((lines (list str)) (label str)) -> bool
-  (if (null lines) nil
-    (let ((line (s/trim (strip-ansi (car lines)))))
-      (or (and (s/contains line ": error: static assertion failed") (s/contains line label))
-          (assert-contains? (cdr lines) label)))))
-;; Return the labels of mutations the compiler missed or rejected for the wrong reason.
-(def- accepted ((cc str) (ds (list any)) (source str)) -> (list any) (!exec !fs-ro)
-  (if (null ds)
-    nil
-    (let* ((d (car ds)) (flags (car d)) (label (nth 3 d))
-           (r (compile cc (if (equal flags (phase0)) flags (append (full) flags)) (drift-source source d)))
-           (rest (accepted cc (cdr ds) source)))
-      (if (and (not (fx= (at r 0) 0)) (assert-contains? (s/split-lines (at r 2)) label)) rest (cons label rest)))))
+;; Each independent fact inventory is keyed without collisions.
+(def- check-unique ((tb any)) -> i64 !io
+  (+ (same "unique record names" t (unique? (nth 0 tb) (map)))
+     (same "unique constants" t (unique? (nth 1 tb) (map)))
+     (same "unique prototypes" t (unique? (nth 2 tb) (map)))
+     (sum-check (lambda ((r any)) -> i64
+                  (same (cat "unique members of " (car r)) t (unique? (cddr (cdr r)) (map)))) (nth 0 tb) 0)))
 
-;; Look up the table row used by a negative control, and optionally change its condition.
-(def- named ((n str) (xs (list any))) -> any
-  (cond ((null xs) (error (cat "touch_abi_check: no row " n))) ((equal (car (car xs)) n) (car xs))
-        (t (named n (cdr xs)))))
-(def- under ((r any) (c any)) -> any (cons (car r) (cons c (cddr r))))
+;; Exact baseline counts from preprocessing the former assertions, per active build.
+(def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
+  (cond ((eq phase 'phase0) '(2 7 42 33))
+        ((eq phase 'anim) (if wasm '(6 32 0 20) '(6 34 0 20)))
+        (t (nth bits '((52 362 56 73) (48 352 54 55) (52 362 56 64) (48 352 54 54))))))
 
-;; An unknown call-built name must fail during macro expansion, not at link or call time.
-(def- misspelled-call-fails? () -> bool (!exec !fs !fs-ro !try)
-  (sh/with-temp-dir "touch-abi"
-    (lambda ((dir str)) -> bool
-      (let ((file (cat dir "/call.aln")))
-        (write-file file (cat "(import touch_abi :only (call-built))\n(def- find ((n str) (k i64)) -> int 0)\n"
-                              "(def main () -> i64 (call-built find \"am_ios_host_tape_stopp\" 0 1))\n"))
-        (let ((r (sh/exec-cmd (list "build/alien" "--no-macro-cache" "--lib-dir" "tests/touch/c11" "--expand-macros" "--file" file) "")))
-          (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "no row am_ios_host_tape_stopp")))))))
+;; Each header is forced into the compiler's input in dependency order.
+(def- includes ((names (list str))) -> (list str)
+  (if (null names) nil (cons "-include" (cons (car names) (includes (cdr names))))))
 
-;; Check that table, preprocessor and macro faults fail closed, including omissions in the iOS smoke rows.
-(def- missed-faults ((cc str) (tb any) (source str)) -> (list any) (!exec !fs !fs-ro !try)
-  (let* ((dev (active cc nil nil)) (release (active cc (list "-DALIEN_TOUCH_RELEASE") nil))
-         (diff (named "am_ios_host_hot_reload_diff" (nth 2 tb))) (start (named "am_ios_host_tape_start" (nth 2 tb)))
-         (focused "C(AM_PROP_FOCUSED, 32)") (len-assert "M(AmPw, len, 12, u32)")
-         (without (lambda ((row any) (old str) (new str)) -> (list any)
-                    (misplaced (list row) 0 (active cc nil (changed source old new))))))
-    (each-of (lambda ((x any)) -> (list any) (if (cdr x) nil (list (car x))))
-      (list (cons "offset" (misplaced (struct-facts '("AmArena" nil 32 ("used" 8 size))) 0 dev))
-            (cons "misspelled name" (misplaced (list (fn-fact (cons "am_ios_host_hot_reload_dif" (cdr diff)))) 0 dev))
-            (cons "commented-out assertion"
-              (without (const-fact (named "AM_PROP_FOCUSED" (nth 1 tb))) focused (cat "/* " focused " */")))
-            (cons "extra Phase 0 assertion"
-              (without (const-fact (named "AM_ERR_BUSY" (nth 1 tb))) "C(AM_SHEET_TOP_MARGIN_Q4, 864)"
-                "C(AM_SHEET_TOP_MARGIN_Q4, 864) C(AM_ERR_BUSY, -21)"))
-            (cons "failed preprocessing"
-              (misplaced (list (const-fact (named "AM_PROP_FOCUSED" (nth 1 tb)))) 0
-                (active cc (list "-include" "/dev/null/no-header") nil)))
-            (cons "dropped AM_T_FN line" (without (fn-fact diff) "AM_T_FN(am_ios_host_hot_reload_diff," "//"))
-            (cons "dropped AmPw.len" (without (fact nil "M" '("AmPw" "len" "12" "u32")) len-assert ""))
-            (cons "unasserted member, constant and function"
-              (fx= (len (misplaced (list (fact nil "M" '("AmApp" "bogus_unasserted" "999999" "u32"))
-                                      (const-fact '("AM_BOGUS_SMOKE_CONST" nil 424242))
-                                      (fn-fact '("am_bogus_smoke_fn" nil i32 u32))) 0 dev)) 3))
-            (cons "condition too narrow" (misplaced (struct-facts (under (named "AmNativeServiceArgs" (nth 0 tb)) 'dev)) 1 release))
-            (cons "condition too wide" (misplaced (list (fn-fact (under start nil))) 1 release))
-            (cons "misspelled call" (misspelled-call-fails?))
-            (cons "ANSI-colored static assertion"
-              (let ((colored (cat (esc-csi "1m") "<stdin>:1:1: " (esc-csi "0m") (esc-csi "01;31m") (esc-csi "K")
-                                  "error: " (esc-csi "m") (esc-csi "K") (esc-csi "1m")
-                                  "static assertion failed: AmApp.turn.token" (esc-csi "0m") "\n")))
-                (and (assert-failed? (vec 1 "" colored) "AmApp.turn.token")
-                     (assert-contains? (s/split-lines colored) "AmApp.turn.token")
-                     (not (assert-failed? (vec 1 "" colored) "AmApp.has_tree")))))
-            (cons "absent function in a dev build" (eq (at (xa-try (lambda () -> int (built-fn "am_x" 0 3 0))) 0) 'err))
-            (cons "absent helper" (eq (at (xa-try (lambda () -> int (built-fn "am_x" 0 0 3))) 0) 'err))
-            (cons "function that a release build leaves out" (= (built-fn "am_x" 0 3 1) 0))))))
+;; Keep standalone Phase 0 and animation checks independent of the full runtime includes.
+(def- headers ((phase sym)) -> (list str)
+  (includes
+    (cond ((eq phase 'phase0) '("am_aot_rt.h" "am_arena.h")) ((eq phase 'anim) '("am_anim.h"))
+          (t '("am_aot_rt.h" "am_arena.h" "am_runtime.h" "am_ambp_stream.h" "am_layout_v2.h" "am_primitives.h"
+               "am_ios_reconciler.h" "am_ios_leaf_s.h" "am_anim.h")))))
 
-;; Run the comparison and, unless --facts was requested, the compiler and fault controls.
-(def- check-ccs ((ccs (list str)) (fs (list any)) (source str) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
-  (if (null ccs)
-    bad
-    (let ((cc (car ccs)))
-      (check-ccs (cdr ccs) fs source only-facts
-        (+ bad (if (null fs) (report "the Touch ABI table is not empty" (list (cat "fact count is " (str (len fs))))) 0)
-           (check-modes cc (modes) fs only-facts 0) (check-freestanding cc fs only-facts 0)
-           (if only-facts 0
-             (report (cat (str (len (drifts))) " drifted assertions are rejected (" cc ")") (accepted cc (drifts) source))))))))
+;; Replay the old bad assertions as altered facts against the same compiler evidence.
+(def- drift-rows ((phase sym) (bits i64)) -> (list any)
+  (cond ((and (eq phase 'phase0) (= bits 0))
+         '((value "AM_SHEET_TOP_MARGIN_Q4" 865) (fn "am_mob_add" i32 i64 i64 (* i64))))
+        ((not (eq phase 'full)) nil)
+        ((= bits 0)
+         '((member "AmApp" "turn.token" 195520 u64) (member "AmApp" "has_tree" 193360 u8)
+           (member "AmExecCtx" "trap" 108 u32) (member "AmApp" "code[1].strs" 193304 (* u32))
+           (member "AMUIKitOps" "unset_prop" 80 (fn i32 (* void) u32 u32))
+           (member "AmReloadAuth" "last_reload_seq" 40 u64) (size "AmApp" 197944) (size "AmViewKind" 1)
+           (value "AM_ERR_BUSY" -20) (member "AmAotVTable" "fn_migrate" 56 (fn i32 (* "AmExecCtx") u64 u64 (* u64)))
+           (member "AmPw" "count_only" 21 bool)
+           (layout "sizeof(((AmDevTape *)0)->ckpt_amst)" 65535) (layout "sizeof(((AmDevTape *)0)->ev_buf)" 65537)
+           (fn "am_ios_host_tape_count" i32 (*c "AmIosHost")) (member "AmPatchEnvelope" "patch_len" 28 u32)
+           (fn "am_ios_host_apply_patch" i32 (* "AmIosHost") (*c "AmPatchEnvelope") (* i32))
+           (member "AMUIKitOps" "set_prop_i32" 64 (fn i32 (* void) u32 u32 i32))
+           (size "AmIosIndexEntry" 9) (member "AmBpOp" "h" 36 i32) (member "AmBpOp" "w" 36 u32)
+           (value "AM_EV_TAP" 3)))
+        ((= bits 1)
+         '((member "AmAppStats" "frame_arena_peak" 12 u32) (member "AmNativeServiceArgs" "has_url" 2 u8)
+           (fn "am_pw_set_str" void (* "AmPw") u32 u16 (*c u8) u32)
+           (fn "am_ios_host_load_bytecode" i32 (* "AmIosHost") (*c u8))
+           (member "AmIosListWindow" "item_h_q4" 16 u32)))
+        ((= bits 2)
+         '((member "AmTNode" "x" 44 u32) (member "AmIosListWindow" "scroll_gen" 60 u32)
+           (member "AmNativeServiceArgs" "text_len" 7952 size)))
+        (t nil)))
 
-;; Exit nonzero if any declaration, compiled assertion, or negative control fails.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (only-facts (if (and args (equal (car args) "--facts")) t nil))
-         (ccs (if only-facts (cdr args) args)))
+;; A valid baseline must reject each mutated offset, size, type, value or prototype.
+(def- drift-rejected? ((info dw/Info) (ptr i64) (m (map str str)) (decls (map str (list any))) (r any)) -> bool
+  (let ((label (cadr r)) (wanted (nth 2 r)))
+    (cond ((eq (car r) 'member)
+           (let ((actual (actual-member info ptr nil label (record-id info label) wanted)))
+             (and (car actual) (not (equal actual (expected-member info nil label (cddr r)))))))
+          ((eq (car r) 'size) (let ((n (dw/byte-size info (record-id info label) ptr))) (and (> n 0) (not (= n wanted)))))
+          ((eq (car r) 'layout) (let ((n (layout-value info label ptr nil))) (and n (not (= n wanted)))))
+          ((eq (car r) 'value) (let ((n (h/constant m info label))) (and n (not (= n wanted)))))
+          ((eq (car r) 'fn)
+           (let ((found (get decls label)))
+             (and found (not (equal (expected-prototype info (cddr r)) (actual-prototype info (car found)))))))
+          (t (error "unknown ABI fault control")))))
+
+;; Check the selected fault cases only after the unmodified baseline succeeded.
+(def- drift-controls ((label str) (info dw/Info) (ptr i64) (m (map str str)) (decls (map str (list any))) (rows (list any)))
+  -> i64 !io
+  (if (null rows) 0
+    (let ((bad (sum-check (lambda ((r any)) -> i64
+                            (same (cat "reject mutated ABI fact " (str r)) t (drift-rejected? info ptr m decls r))) rows 0)))
+      (if (= bad 0) (print (cat "[PASS] " label ": " (str (len rows)) " mutated ABI facts rejected")) nil)
+      bad)))
+
+;; The two scaled iOS bounds are the only compound query names.
+(def- constant-name ((name str)) -> str
+  (cond ((equal name "AM_WINDOW_SPAN_MAX_PX * INT64_C(256)") "AM_WINDOW_SPAN_MAX_PX")
+        ((equal name "AM_PHYS_SCROLL_MAX_PX * INT64_C(256)") "AM_PHYS_SCROLL_MAX_PX") (t name)))
+
+;; Keep the pin header's scaled bounds checked against the live unscaled macros.
+(def- constant-value ((m (map str str)) (info dw/Info) (name str)) -> (? i64)
+  (let* ((base (constant-name name)) (value (h/constant m info base)))
+    (if (or (null value) (equal base name)) value (* value 256))))
+
+;; Only identifiers may be given to the preprocessor token query.
+(def- constant-names ((rs (list any))) -> (list str)
+  (cond ((null rs) nil) ((s/starts-with (car (car rs)) "sizeof(") (constant-names (cdr rs)))
+        (t (cons (constant-name (car (car rs))) (constant-names (cdr rs))))))
+
+;; Read actual C declarations and compare the selected baseline. No generated C is compiled.
+(def- check-c ((dir str) (cc str) (clang bool) (tb any) (label str) (flags (list str)) (phase sym) (bits i64) (wasm bool))
+  -> i64 (!exec !fs-ro !io)
+  (let* ((flags (append flags (headers phase))) (stem (cat dir "/c"))
+         (info (dw/read-info (h/compile-info cc clang flags stem (not clang))))
+         (decls (h/prototypes cc clang flags stem))
+         (rs (selected (nth 0 tb) phase bits 'record)) (cs (selected (nth 1 tb) phase bits 'constant))
+         (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs (if (eq phase 'full) (pin-consts) nil)))))
+         (m (h/expanded-macros cc flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
+         (fns (selected (nth 2 tb) phase bits 'fn)) (enums (if (eq phase 'full) 2 0))
+         (rs (if wasm (probe/each (lambda ((r any)) -> any (if (equal (car r) "AmAnimHandle") '("AmAnimHandle" nil 8) r)) rs) rs))
+         (actual (counts rs cs fns enums))
+         (bad (+ (same (cat label " row counts") (expected-counts phase bits wasm) actual)
+                 (same (cat label " pointer width") (if wasm 4 8) ptr)
+                 (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) rs 0)
+                 (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) cs 0)
+                 (sum-check (lambda ((r any)) -> i64 (check-fn info decls r)) fns 0)
+                 (if (eq phase 'full)
+                   (+ (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) (pin-structs) 0)
+                      (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) (pin-consts) 0)) 0)
+                 (if (= enums 0) 0 (+ (check-enum-size info "AmTurnState" ptr) (check-enum-size info "AmViewKind" ptr)))
+                 (if (eq phase 'full)
+                   (sum-check (lambda ((r any)) -> i64
+                     (if (and (member (nth 1 r) '(dev vm both)) (not (built? (nth 1 r) bits phase)))
+                       (same (cat "inactive prototype " (car r)) nil (get decls (car r))) 0)) (nth 2 tb) 0) 0))))
+    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") cc " " label ": " (str (apply + actual))
+                " rows (size/member/constant/prototype " (str actual) ")"))
+    (if (= bad 0)
+      (drift-controls (cat cc " " label) info ptr m decls
+        (append (drift-rows phase bits) (if (equal label "freestanding full") '((member "AmApp" "turn.token" 195520 u64)) nil)))
+      bad)))
+
+;; Verify the entire duplicate driver projection, including nested and indexed members.
+(def- check-alien ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((os (s/trim (probe/run '("uname" "-s") ""))) (arch (s/trim (probe/run '("uname" "-m") "")))
+         (target (cond ((equal os "Darwin") "aarch64-apple-darwin")
+                       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
+         (hdr (probe/emit-layouts dir target))
+         (info (dw/read-info (h/compile-info cc clang (list "-include" hdr) (cat dir "/alien") nil)))
+         (bad (+ (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
+                 (sum-check (lambda ((r any)) -> i64
+                   (let ((value (layout-value info (car r) 8 t)))
+                     (if value (same (cat "Alien-S layout " (car r)) (nth 2 r) value) 0))) (nth 1 tb) 0))))
+    (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") "native driver projection against am_layouts.als (" cc ")"))
+    bad))
+
+;; Preserve the original freestanding evidence, including the libc-independent header contents.
+(def- check-free ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((darwin (equal (s/trim (probe/run '("uname" "-s") "")) "Darwin"))
+         (target (cond ((not clang) nil) (darwin '("-arch" "arm64" "-mno-outline-atomics"))
+                       (t '("--target=aarch64-linux-gnu" "-mno-outline-atomics"))))
+         (base (append target '("-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY" "-ffreestanding" "-fno-builtin"
+                                "-ffunction-sections" "-fdata-sections" "-O2")))
+         (flags (if (or (not clang) darwin) base
+                  (progn (sh/mkdir-p (cat dir "/bits")) (sh/mkdir-p (cat dir "/gnu"))
+                    (write-file (cat dir "/bits/wordsize.h") "") (write-file (cat dir "/gnu/stubs.h") "")
+                    (append base (list "-isystem" dir "-D__WORDSIZE=64")
+                      (if (sh/dir-p "/usr/include/x86_64-linux-gnu") '("-idirafter" "/usr/include/x86_64-linux-gnu") nil)))))
+         (hs (includes '("am_runtime.h" "am_aot_rt.h")))
+         (m (h/macro-map cc (append flags hs))))
+    (+ (same "freestanding macros" '("0" "1" "1")
+         (list (get m "__STDC_HOSTED__") (get m "AM_NO_HOST_ALLOC") (get m "ALIEN_TOUCH_AOT_ONLY")))
+       (if clang
+         (let ((a (h/preprocess cc (append flags hs) '("-P")))
+               (b (h/preprocess cc (append (cons "-nostdlibinc" base) hs) '("-P"))))
+           (+ (same "freestanding AArch64 macro" "1" (get m "__aarch64__"))
+              (same "freestanding headers match -nostdlibinc" t (and (not (equal (s/trim a) "")) (equal a b)))))
+         (progn (print "[SKIP] freestanding AArch64 declarations: GCC checks the freestanding host ABI") 0))
+       (check-c dir cc clang tb "freestanding full" flags 'full 2 nil)
+       (check-c dir cc clang tb "freestanding Phase 0" flags 'phase0 2 nil))))
+
+;; Run the old dev/release/AOT matrix as well as standalone Phase 0 for each compiler.
+(def- hosted ((dir str) (cc str) (clang bool) (tb any) (bits i64)) -> i64 (!exec !fs-ro !io)
+  (if (> bits 3) 0
+    (let ((flags (append (if (= (fxand bits 1) 0) nil '("-DALIEN_TOUCH_RELEASE"))
+                         (if (= (fxand bits 2) 0) nil '("-DALIEN_TOUCH_AOT_ONLY"))))
+          (label (nth bits '("dev" "release" "AOT-only" "release AOT-only"))))
+      (+ (check-c dir cc clang tb label (cons "-D_GNU_SOURCE" flags) 'full bits nil)
+         (check-c dir cc clang tb (cat label " Phase 0") flags 'phase0 bits nil)
+         (hosted dir cc clang tb (+ bits 1))))))
+
+;; Animation uses both the native handle and the Wasm scalar ABI; GCC checks the native side too.
+(def- animation ((dir str) (cc str) (clang bool) (tb any)) -> i64 (!exec !fs-ro !io)
+  (+ (check-c dir cc clang tb "animation host" '("-Wpedantic") 'anim 0 nil)
+     (if clang
+       (+ (check-c dir cc clang tb "animation AArch64" '("--target=aarch64-linux-gnu" "-ffreestanding" "-Wpedantic") 'anim 0 nil)
+          (check-c dir cc clang tb "animation Wasm32" '("--target=wasm32" "-ffreestanding" "-Wpedantic") 'anim 0 t)) 0)))
+
+;; Keep omission checks for built-fn and a misspelled call-built macro expansion.
+(def- macro-controls ((dir str) (cc str)) -> i64 (!exec !fs !io !try)
+  (let ((file (cat dir "/call.aln")))
+    (write-file file (cat "(import touch_abi :only (call-built))\n(def- find ((n str) (k i64)) -> int 0)\n"
+                          "(def main () -> i64 (call-built find \"am_ios_host_tape_stopp\" 0 1))\n"))
+    (let ((r (sh/exec-cmd (list "build/alien" "--no-macro-cache" "--lib-dir" "tests/touch/c11" "--expand-macros" "--file" file) "")))
+      (+ (same "misspelled call-built" t (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "no row am_ios_host_tape_stopp")))
+         (same "failed preprocessing" 'err
+           (at (xa-try (lambda () -> str (h/preprocess cc '("-include" "/dev/null/no-header") '("-P")))) 0))
+         (same "absent dev function" 'err (at (xa-try (lambda () -> int (built-fn "am_x" 0 3 0))) 0))
+         (same "absent helper" 'err (at (xa-try (lambda () -> int (built-fn "am_x" 0 0 3))) 0))
+         (same "intentionally absent release function" 0 (built-fn "am_x" 0 3 1))))))
+
+;; Freestanding inspection checks the iOS headers without a local SDK or executable.
+(def- check-ccs ((dir str) (ccs (list str)) (tb any) (mode sym)) -> i64 (!exec !fs !fs-ro !io)
+  (if (null ccs) 0
+    (let* ((cc (car ccs)) (clang (h/clang? cc)))
+      (+ (cond ((eq mode 'anim) (+ (check-alien dir cc clang tb) (animation dir cc clang tb)))
+               ((eq mode 'dev) (+ (check-alien dir cc clang tb)
+                                 (check-c dir cc clang tb "dev" '("-D_GNU_SOURCE") 'full 0 nil)))
+               ((eq mode 'release) (+ (check-alien dir cc clang tb)
+                                     (check-c dir cc clang tb "release" '("-D_GNU_SOURCE" "-DALIEN_TOUCH_RELEASE") 'full 1 nil)))
+               (t (+ (check-alien dir cc clang tb) (hosted dir cc clang tb 0) (check-free dir cc clang tb)
+                     (animation dir cc clang tb)
+                     (if clang
+                       (check-c dir cc clang tb "iOS full" '("--target=arm64-apple-ios17.0" "-ffreestanding" "-DAM_NO_HOST_ALLOC") 'full 0 nil) 0))))
+         (check-ccs dir (cdr ccs) tb mode)))))
+
+;; --facts keeps the smoke runner interface. The compiler queries are themselves the facts check.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (flag (if (null args) "" (car args)))
+         (mode (cond ((equal flag "--animation") 'anim) ((equal flag "--dev") 'dev)
+                     ((equal flag "--release") 'release) ((equal flag "--facts") 'facts) (t 'all)))
+         (ccs (if (eq mode 'all) args (cdr args))) (tb (abi-table)))
     (if (null ccs)
-      (progn (print-err "usage: touch_abi_check.aln [--facts] <cc> ...") 2)
-      (let* ((tb (abi-table)) (source (if only-facts "" (read-file (abi-source))))
-             (bad (+ (check-ccs ccs (facts tb) source only-facts 0)
-                     (if only-facts 0
-                       (report "faults in the table, assertions, build conditions and function names are reported"
-                         (missed-faults (car ccs) tb source))))))
-        (if (fx= bad 0) 0 1)))))
+      (progn (print-err "usage: touch_abi_check.aln [--facts | --animation | --dev | --release] <cc> ...") 2)
+      (sh/with-temp-dir "touch-abi"
+        (lambda ((dir str)) -> i64
+          (let ((bad (+ (check-unique tb) (check-proto (nth 1 tb)) (check-ccs dir ccs tb mode)
+                        (if (eq mode 'all) (macro-controls dir (car ccs)) 0))))
+            (if (= bad 0) 0 1)))))))
