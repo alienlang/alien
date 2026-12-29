@@ -1833,21 +1833,39 @@
                          (ftmpl-rep-2n (strbuf-new n) s re (vec (at lits 0) (at lits 2) n0 n1) dp
                                        (fxor (fxshl flen 52) (if is0 (fxor st0 (fxshl q 26)) (fxor q (fxshl st0 26)))))))
                       (t (ftmpl-rep-lit3 (strbuf-new n) s re lit lmeta (at lits 0) (at lits 2) dp (fx- -1 st0) limit))))))))))
-  ;; General replacement path after template parsing: runs DFA/PikeVM search starting at q0 and expands template only for matches.
+  ;; Streams literal replacements of maximal class runs without allocating VM or DFA search memory.
+  (def- replace-class ((out !strbuf) (lut str) (s str) (rep str) (last i64) (st i64)) -> str
+    (let* ((n (len s)) (e (cls-skip-in-lut lut s (fx+ st 1) n)))
+      (if (fx> (fx+ (strbuf-len out) (fx+ (fx- st last) (len rep))) (max-str-bytes)) (str-limit-error)
+        (let* (((o1 !strbuf) (if (fx> st last) (strbuf-push-slice! out s last st) out))
+               ((o2 !strbuf) (strbuf-push-str! o1 rep))
+               ;; At e < n the byte at e is a nonmember, so the next run starts after it.
+               (nx (cls-skip-out lut 0 s (fx+ e 1) n)))
+          (if (fx>= nx n) (replace-tail s e o2) (replace-class o2 lut s rep e nx))))))
+  ;; General replacement after the existing prefilter and template parsing, starting at q0.
   (def- replace-general ((re Regex) (s str) (n i64) (template str) (parts (list Tp)) (q0 i64) (limit i64)) -> str
-    (bind ((cnt i64) (ltot i64) (nrefs i64)) (tmpl-stats parts (slot-count re) 0 0 0)
-      (let* ((k (if (fx> nrefs 0) (slot-count re) 2)) (sr (srch-for re s k)) (best (srch-best-off sr))
-             ((mem !i32-vec) (srch-search sr (srch-mem sr) q0 -1)))
-        (cond
-          ((fx= (at mem 2) 0) s)
-          ((fx> nrefs 0)
-           (bind ((lits (vec str)) (refs i64-vec)) (tmpl-fill parts k 0 (vec-make cnt "") (i64-vec-make cnt -1))
-             (replace-flat-loop sr mem s n best lits refs cnt ltot nrefs -1 -1 limit 0 0 (strbuf-new n))))
-          (t
-           (let* ((st (at mem best)) (e (at mem (fx+ best 1))) (rep (tmpl-rep template parts "")) (rl (len rep)) (olen1 (fx+ st rl)))
-             (if (fx> olen1 (max-str-bytes)) (str-limit-error)
-               (replace-rep-loop sr mem s n best rep rl e (if (fx= st e) e -1) (fx- limit 1) e olen1
-                 (strbuf-push-str! (if (fx> st 0) (strbuf-push-slice! (strbuf-new n) s 0 st) (strbuf-new n)) rep)))))))))
+    (let* ((cp (if (and (fx< limit 0) (null parts)) (regex-cls-plus re) -1))
+           ;; The compiler's class-run plans have one forward CLASS, interned at offset zero.
+           (lut (if (or (fx= cp 0) (fx= cp -2) (fx>= cp 1048576)) (regex-ctab re) "")))
+      (if (fx>= (len lut) 256)
+        ;; The prefilter found the first member, or returned 0 for an empty subject with a full class.
+        (cond ((fx>= q0 n) s)
+              ;; As in the general path, check the first append before reserving the buffer.
+              ((fx> (fx+ q0 (len template)) (max-str-bytes)) (str-limit-error))
+              (t (replace-class (strbuf-new n) lut s template 0 q0)))
+        (bind ((cnt i64) (ltot i64) (nrefs i64)) (tmpl-stats parts (slot-count re) 0 0 0)
+          (let* ((k (if (fx> nrefs 0) (slot-count re) 2)) (sr (srch-for re s k)) (best (srch-best-off sr))
+                 ((mem !i32-vec) (srch-search sr (srch-mem sr) q0 -1)))
+            (cond
+              ((fx= (at mem 2) 0) s)
+              ((fx> nrefs 0)
+               (bind ((lits (vec str)) (refs i64-vec)) (tmpl-fill parts k 0 (vec-make cnt "") (i64-vec-make cnt -1))
+                 (replace-flat-loop sr mem s n best lits refs cnt ltot nrefs -1 -1 limit 0 0 (strbuf-new n))))
+              (t
+               (let* ((st (at mem best)) (e (at mem (fx+ best 1))) (rep (tmpl-rep template parts "")) (rl (len rep)) (olen1 (fx+ st rl)))
+                 (if (fx> olen1 (max-str-bytes)) (str-limit-error)
+                   (replace-rep-loop sr mem s n best rep rl e (if (fx= st e) e -1) (fx- limit 1) e olen1
+                     (strbuf-push-str! (if (fx> st 0) (strbuf-push-slice! (strbuf-new n) s 0 st) (strbuf-new n)) rep)))))))))))
   ;; Replaces up to limit matches (limit < 0: all) of re in s by the expanded template; s itself when nothing matches.
   (def- replace-n ((re Regex) (s str) (template str) (limit i64)) -> str
     (if (or (fx= limit 0) (not (regex-ok? re))) s
