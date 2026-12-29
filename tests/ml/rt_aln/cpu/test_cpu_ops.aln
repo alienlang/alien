@@ -1129,6 +1129,68 @@
     (expect r (cat "MIN " x " 1") 8 '(2 64) (bf16-min-expected 128))
     (free! r x)))
 
+;; Row edges that the lane loop alone never sees: a middle-row NaN in BF16 MAX, a middle-row
+;; negative zero in BF16 MIN, and f32 SUMs whose f64 rounding matters. The shapes are
+;; 1x16x64, except the 2^24 accumulator-width case at 1x4x64, all keeping the row loop for
+;; BF16 MAX/MIN and for f32 SUM. A fold that skips the middle rows changes the first two,
+;; swapping MIN and MAX changes the second, and adding in reverse row order changes the
+;; 2^53 sum; the 2^24 case gives 2.0 in both orders and only checks accumulator width.
+(def- edge-nan-build ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (edge-nan-build (fx+ idx 1) n (cons (if (fx= idx 517) 32704 16256) acc))))
+
+(def- edge-zero-build ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (edge-zero-build (fx+ idx 1) n (cons (if (fx= idx 519) 32768 0) acc))))
+
+(def- edge-sum-build ((idx i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx n) (reverse acc)
+    (let ((row (fx/ idx 64)))
+      (edge-sum-build (fx+ idx 1) n
+                      (cons (cond ((fx= row 0) 9007199254740992.0)
+                                  ((fx= row 1) 1.0)
+                                  ((fx= row 2) (f64- 0.0 9007199254740992.0))
+                                  (t 0.0))
+                            acc)))))
+
+;; Four 64-wide rows holding 2^24, 1, 1 and -2^24. The row sum is 2.0 in binary64, but an
+;; f32 accumulator rounds the two ones away and gives 0.0.
+(def- edge-accum-build ((idx i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= idx n) (reverse acc)
+    (let ((row (fx/ idx 64)))
+      (edge-accum-build (fx+ idx 1) n
+                        (cons (cond ((fx= row 0) 16777216.0)
+                                    ((fx= row 1) 1.0)
+                                    ((fx= row 2) 1.0)
+                                    (t -16777216.0))
+                              acc)))))
+
+;; The only NaN sits at row 8 col 5, so only lane 5 of MAX is NaN and the rest stay 1.0.
+;; The only negative zero sits at row 8 col 7, so only lane 7 of MIN is negative zero.
+;; The SUM is (2^53 + 1) - 2^53 per lane, which is 0 when added in ascending row order
+;; because the +1 ties to even in binary64; reversed rows would give 1.
+(def- edge-nan-expected ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (edge-nan-expected (fx+ idx 1) n (cons (if (fx= idx 5) 32704 16256) acc))))
+
+(def- edge-zero-expected ((idx i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= idx n) (reverse acc)
+    (edge-zero-expected (fx+ idx 1) n (cons (if (fx= idx 7) 32768 0) acc))))
+
+(def- test-row-edges ((r Rig)) -> i64 (!ffi !dyn)
+  (let ((x (tensor r 8 '(1 16 64) (edge-nan-build 0 1024 nil))))
+    (expect r (cat "MAX " x " 1") 8 '(1 64) (edge-nan-expected 0 64 nil))
+    (free! r x))
+  (let ((x (tensor r 8 '(1 16 64) (edge-zero-build 0 1024 nil))))
+    (expect r (cat "MIN " x " 1") 8 '(1 64) (edge-zero-expected 0 64 nil))
+    (free! r x))
+  (let ((x (tensor r 0 '(1 16 64) (edge-sum-build 0 1024 nil))))
+    (expect r (cat "SUM " x " 1") 0 '(1 64) (repeat 64 0.0))
+    (free! r x))
+  (let ((x (tensor r 0 '(1 4 64) (edge-accum-build 0 256 nil))))
+    (expect r (cat "SUM " x " 1") 0 '(1 64) (repeat 64 2.0))
+    (free! r x)))
+
 ;; u8 arithmetic at the unsigned boundary: values at and above 128 must compare as unsigned, and
 ;; ADD must wrap at 256. A signed read would flip the high half of the range.
 (def- test-u8-edges ((r Rig)) -> i64 (!ffi !dyn)
@@ -1216,6 +1278,7 @@
     (group reg test-row-f64)
     (group reg test-row-bf16)
     (group reg test-row-bf16-mid)
+    (group reg test-row-edges)
     (group reg test-row-dispatch)
     (group reg test-mean-tile)
     (group reg test-u8-edges)
