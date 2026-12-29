@@ -64,10 +64,11 @@
            (fenv-native-cc "gcc" dir tgt e10s fobj fac gobj gac dobj dac hostile-src tier-in))))
 
   ;; One native fenv_test, dispatch_test, and guard_test build and run, or a SKIP line.
+  ;; The clang leg goes through tc/find-clang so MLM_CLANG governs every clang lookup in kernel_builds.
   (def- fenv-native-cc ((name str) (dir str) (tgt str) (e10s (list str)) (fobj str) (fac (vec any))
                         (gobj str) (gac (vec any)) (dobj str) (dac (vec any))
                         (hostile-src str) (tier-in (list str))) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cc (sh/sys-which name)))
+    (let ((cc (if (equal name "clang") (tc/find-clang) (sh/sys-which name))))
       (cond
         ((null cc) (skip (cat "FP environment, dispatch and guard tests " (cat name (cat ": " (cat name " not found"))))))
         ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
@@ -163,7 +164,7 @@
   ;; fenv_test on AArch64 for every tier, and dispatch under three CPU models, all under qemu-aarch64; or SKIP lines.
   (def run-a64-tests ((dir str) (fenv-src str) (hostile-src str) (dispatch-src str) (guard-src str)
                         (facts-src str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+    (let ((cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (skip "FP environment, dispatch and guard tests AArch64: clang not found"))
         ((null lld) (skip

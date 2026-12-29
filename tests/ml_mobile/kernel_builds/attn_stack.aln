@@ -70,7 +70,7 @@
   ;; for the libc. Returns failures and skip marks.
   (def run-attn-stack ((dir0 str) (stack-src str) (mem-src str) (io-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((dir (cat dir0 "/attn-stack")) (_ (sh/mkdir-p dir)) (src (cp/probe "attn" dir)) (tgt (tc/host-alien-target))
-           (san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+           (san (sp/probe-sanitizer-cc 'asan-ubsan nil)) (cl (tc/find-clang)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (fx+
         (cond
           ((not (s/ends-with tgt "-linux")) (skip "full attention stack host: measured on Linux only"))

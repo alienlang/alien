@@ -296,38 +296,46 @@
                (cons nil "")))))
 
   ;; Assert the extracted key= field equals want; returns failures (0 or 1).
+  ;; An empty want is skipped only when its reference was explicitly counted as FAILED;
+  ;; callers must count a zero-exit reference without a valid non-empty signature as FAILED.
   (def- check-field-result ((label str) (r (pair bool str)) (key str) (want str)) -> i64 !io
-    (if (not (car r))
-        1
-        (let ((got (extract-field (cdr r) key)))
-          (if (and (fx> (len want) 0) (equal got want))
-            0
-            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1)))))
+    (cond
+      ((fx= (len want) 0) 0)
+      ((not (car r)) 1)
+      (t
+       (let ((got (extract-field (cdr r) key)))
+         (if (equal got want)
+           0
+           (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
 
   ;; Run and validate a single hosted signature.
   (def check-field ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
     (check-field-result label (run-pass label argv) key want))
 
   ;; Run external tool and assert extracted key= field equals want; returns failures (0 or 1).
+  ;; An empty want means its reference run failed; skip without running so one fault stays one failure.
   (def check-field-ext ((label str) (argv (list str)) (key str) (want str)) -> i64 (!io !exec)
-    (let ((r (run-pass-ext label argv)))
-      (if (not (car r))
-        1
-        (let ((got (extract-field (cdr r) key)))
-          (if (and (fx> (len want) 0) (equal got want))
-            0
-            (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1))))))
+    (if (fx= (len want) 0)
+      0
+      (let ((r (run-pass-ext label argv)))
+        (if (not (car r))
+          1
+          (let ((got (extract-field (cdr r) key)))
+            (if (equal got want)
+              0
+              (progn (print-err (cat "[FAIL] " (cat label (cat ": " (cat key (cat got (cat " != " want))))))) 1)))))))
 
   ;; Check the Whisper sig=want and (when check-hot is true) hot_allocs=0: failures (0 or 1).
+  ;; An empty want means its reference run failed; skip so one fault stays one failure.
   (def- check-whisper-result ((label str) (r (pair bool str)) (want str) (check-hot bool)) -> i64 !io
     (cond
-        ((not (car r)) 1)
-        ((not (and (fx> (len want) 0) (equal (extract-field (cdr r) "sig=") want)))
-         (progn (print-err (cat "[FAIL] " (cat label (cat ": sig=" (cat (extract-field (cdr r) "sig=") (cat " != " want)))))) 1))
-        ((and check-hot (not (equal (extract-field (cdr r) "hot_allocs=") "0")))
-         (progn (print-err (cat "[FAIL] " (cat label (cat ": hot_allocs=" (extract-field (cdr r) "hot_allocs="))))) 1))
-        (t 0)))
-
+      ((fx= (len want) 0) 0)
+      ((not (car r)) 1)
+      ((not (equal (extract-field (cdr r) "sig=") want))
+       (progn (print-err (cat "[FAIL] " (cat label (cat ": sig=" (cat (extract-field (cdr r) "sig=") (cat " != " want)))))) 1))
+      ((and check-hot (not (equal (extract-field (cdr r) "hot_allocs=") "0")))
+       (progn (print-err (cat "[FAIL] " (cat label (cat ": hot_allocs=" (extract-field (cdr r) "hot_allocs="))))) 1))
+      (t 0)))
 
   ;; Each hosted test has an opaque id and a result file outside the nested pool, inside the suite's owned TMPDIR.
   (def- hosted-run-workers ((runs (list (pair str (list str)))) (dir str) (i i64)) -> (list pool/Worker) !io
@@ -338,23 +346,42 @@
                         (cdr (car runs))) 300000)
               (hosted-run-workers (cdr runs) dir (fx+ i 1))))))
 
+  ;; A result counts only with its ok marker: a worker that wrote output and exited 1 must not count as good.
+  ;; run-host-worker writes <path>.ok with 0 on success and 1 on failure; missing or non-zero rejects the result.
+  (def- hosted-run-ok-p ((dir str) (i i64)) -> bool !fs-ro
+    (let ((p (cat dir (cat "/run-" (cat (str i) ".ok")))))
+      (and (sh/file-p p) (equal (s/trim (read-file p)) "0"))))
+
+  ;; Whether every result in results is present and ok, for the fail-closed pool disagreement check.
+  (def- results-all-ok-p ((runs (list (pair str (list str)))) (results (map str (pair bool str)))) -> bool !fs-ro
+    (cond
+      ((null runs) t)
+      ((let ((v (get results (car (car runs))))) (and (not (null v)) (car v))) (results-all-ok-p (cdr runs) results))
+      (t nil)))
+
   ;; Read signatures only after the pool has accepted all bound final records. No failed or incomplete pool yields data.
+  ;; A worker that wrote output then exited 1 has a non-zero or missing ok marker and is rejected; other workers stay.
   (def- hosted-run-results ((runs (list (pair str (list str)))) (dir str) (i i64) (out (map str (pair bool str))))
       -> (map str (pair bool str)) !fs-ro
     (if (null runs) out
       (let ((path (cat dir "/run-" (str i))))
         (hosted-run-results (cdr runs) dir (fx+ i 1)
-          (put out (car (car runs)) (if (sh/file-p path) (cons t (read-file path)) (cons nil "")))))))
+          (put out (car (car runs))
+            (if (and (sh/file-p path) (hosted-run-ok-p dir i)) (cons t (read-file path)) (cons nil "")))))))
 
   ;; Run read-only hosted tests with ordered reporting and the enclosing suite's deadline and job budget.
+  ;; Collect each run's result independently: one failing run must not discard every other run's output.
+  ;; Pool failures are never discarded: when the pool reports failures but every marker claims success,
+  ;; the markers disagree with the pool and all results are rejected fail-closed.
   (def- hosted-runs ((jobs i64) (runs (list (pair str (list str)))))
       -> (map str (pair bool str)) (!io !fs !fs-ro !exec !actors !try)
     (sh/with-temp-dir-in (sh/getenv-or "TMPDIR" "/tmp") "mlm-speech-results"
       (lambda (dir)
         (let* ((workers (hosted-run-workers runs dir 0))
                (counts (pool/run-pool "speech hosted" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
-                         (lambda ((root str)) workers))))
-          (if (fx= (car counts) 0) (hosted-run-results runs dir 0 (map)) (map))))))
+                         (lambda ((root str)) workers)))
+               (results (hosted-run-results runs dir 0 (map))))
+          (if (and (fx> (car counts) 0) (results-all-ok-p runs results)) (map) results)))))
 
   ;; Adapt one compiler or hosted command to the canonical final-record protocol, never a shell supervisor.
   (def run-host-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -373,8 +400,15 @@
         (cond
           ((and (equal kind "compile") (not ok))
            (print-err (cat "[FAIL] speech compile " name ": missing object or compiler diagnostics (rc="
-                           (str (at r 0)) "): " (at r 1) (at r 2))))
-          (ok (if (equal kind "run") (write-file path (s/trim (at r 1))) nil)
+                           (str (at r 0)) "): " (at r 1) (at r 2)))
+           (if (sh/file-p path) (sh/rm-rf path) nil)
+           (write-file (cat path ".ok") "1"))
+          ((and (equal kind "run") (not ok))
+           (if (sh/file-p path) (sh/rm-rf path) nil)
+           (write-file (cat path ".ok") "1"))
+          (ok (if (equal kind "run")
+                (progn (write-file path (s/trim (at r 1))) (write-file (cat path ".ok") "0"))
+                (write-file (cat path ".ok") "0"))
               (print (cat "[PASS] speech " kind " " name))))
         (pool/finish id 0 (if ok 0 1)))))
 
@@ -387,16 +421,28 @@
     (let ((ps (s/split-char sig ":")))
       (if (fx>= (len ps) 4) (at ps 3) "")))
 
+  ;; Run one --full opt-level binary and check its sig; a failed run fails even when want is empty.
+  ;; An empty want is skipped only when its reference was counted as FAILED, but the run itself must still pass.
+  (def- check-opt-field ((label str) (argv (list str)) (want str)) -> i64 (!io !exec)
+    (let ((r (run-pass label argv)))
+      (cond
+        ((not (car r)) 1)
+        ((fx= (len want) 0) 0)
+        ((not (equal (extract-field (cdr r) "sig=") want))
+         (progn (print-err (cat "[FAIL] " (cat label (cat ": sig=" (cat (extract-field (cdr r) "sig=") (cat " != " want)))))) 1))
+        (t 0))))
+
   ;; Run --full opt-level parity (-O0, -O3, -Os) on Whisper E2E.
+  ;; PASS prints only when every -O* build and every run passed; a failed -O0 never prints PASS.
   (def- run-whisper-opts ((cl str) (rt-obj str) (dir str) (wen str) (wmu str) (s-en str) (s-mu str) (jobs i64))
     -> i64 (!io !fs-ro !fs !exec !actors !try)
     (let* ((b0 (build-speech-e2e-only cl "-O0" rt-obj dir "o0" jobs))
            (b3 (build-speech-e2e-only cl "-O3" rt-obj dir "o3" jobs))
            (bs (build-speech-e2e-only cl "-Os" rt-obj dir "os" jobs)))
       (if (and (car b0) (car b3) (car bs))
-        (let ((f (fx+ (check-field "whisper-en -O0" (list (cdr b0) "whisper-e2e" wen "2") "sig=" s-en)
-                      (fx+ (check-field "whisper-mu -O3" (list (cdr b3) "whisper-e2e" wmu "2") "sig=" s-mu)
-                           (check-field "whisper-en -Os" (list (cdr bs) "whisper-e2e" wen "2") "sig=" s-en)))))
+        (let ((f (fx+ (check-opt-field "whisper-en -O0" (list (cdr b0) "whisper-e2e" wen "2") s-en)
+                      (fx+ (check-opt-field "whisper-mu -O3" (list (cdr b3) "whisper-e2e" wmu "2") s-mu)
+                           (check-opt-field "whisper-en -Os" (list (cdr bs) "whisper-e2e" wen "2") s-en)))))
           (if (fx= f 0) (print "[PASS] speech opt-level parity: -O0, -O2, -O3, -Os bit-exact") nil)
           f)
         1)))
@@ -434,12 +480,23 @@
            (f-en (if (car r-en) (extract-field (cdr r-en) "fnv=") ""))
            (s-mu (if (car r-mu) (extract-field (cdr r-mu) "sig=") ""))
            (f-mu (if (car r-mu) (extract-field (cdr r-mu) "fnv=") ""))
-           (hot-ok (or (not audited) (and (equal (extract-field (cdr r-en) "hot_allocs=") "0")
-                                           (equal (extract-field (cdr r-mu) "hot_allocs=") "0"))))
-           (_h (if hot-ok nil (print-err "[FAIL] speech Whisper hot interval: encode/prefill/decode allocated or unchecked")))
+           ;; A reference that exits 0 without a valid non-empty sig counts as FAILED here;
+           ;; an empty want is skipped only when its reference was explicitly counted as FAILED.
+           ;; Each hot-alloc check is gated only on its own reference so one fault never drops the other.
+           (en-ok (and (car r-en) (not (fx= (len s-en) 0))))
+           (mu-ok (and (car r-mu) (not (fx= (len s-mu) 0))))
+           (_e (if (and (car r-en) (fx= (len s-en) 0))
+                 (print-err "[FAIL] speech Whisper-en reference: missing sig=") nil))
+           (_m (if (and (car r-mu) (fx= (len s-mu) 0))
+                 (print-err "[FAIL] speech Whisper-mu reference: missing sig=") nil))
+           (hot-en-ok (or (not audited) (not en-ok) (equal (extract-field (cdr r-en) "hot_allocs=") "0")))
+           (hot-mu-ok (or (not audited) (not mu-ok) (equal (extract-field (cdr r-mu) "hot_allocs=") "0")))
+           (_he (if hot-en-ok nil (print-err "[FAIL] speech Whisper-en hot interval: encode/prefill/decode allocated or unchecked")))
+           (_hm (if hot-mu-ok nil (print-err "[FAIL] speech Whisper-mu hot interval: encode/prefill/decode allocated or unchecked")))
            (f0 (tc/add-results
-                 (fx+ (fx+ (if (car r-en) 0 1) (if (car r-mu) 0 1)) (if hot-ok 0 1))
-                 (fx+ (check-golden "whisper-en" s-en (whisper-en-sig)) (check-golden "whisper-mu" s-mu (whisper-mu-sig)))))
+                 (fx+ (fx+ (if en-ok 0 1) (if mu-ok 0 1)) (fx+ (if hot-en-ok 0 1) (if hot-mu-ok 0 1)))
+                 (fx+ (if en-ok (check-golden "whisper-en" s-en (whisper-en-sig)) 0)
+                      (if mu-ok (check-golden "whisper-mu" s-mu (whisper-mu-sig)) 0))))
            (f1 (fx+ (check-whisper-result "whisper-en t=2" (hosted-result runs "whisper-en t=2") s-en audited)
                     (fx+ (check-whisper-result "whisper-en t=4" (hosted-result runs "whisper-en t=4") s-en audited)
                          (fx+ (check-whisper-result "whisper-mu t=2" (hosted-result runs "whisper-mu t=2") s-mu audited)
@@ -496,7 +553,7 @@
                                                        "/" (str (at r-ws6 0)) "/" (str (at r-wsm 0)) "/" (str (at r-wsd 0))
                                                        "/" (str (at r-wsa4 0)) "/" (str (at r-wsnt 0)))))
                         1))))
-           (f3 (if full (run-whisper-opts cl rt-obj dir wen wmu s-en s-mu jobs) 0))
+           (f3 (if (and full (or en-ok mu-ok)) (run-whisper-opts cl rt-obj dir wen wmu s-en s-mu jobs) 0))
            (tot (tc/add-results (fx+ f0 f1) (tc/add-results f2 (tc/add-results fu f3)))))
       (if (fx= (tc/fails-of tot) 0)
         (print (cat "[PASS] speech Whisper E2E parity: English-only (" (cat s-en (cat ") and multilingual (" (cat s-mu (cat ") bit-exact across threads 1/2/4, P>1 prefill==append (incl. forced timestamps), startofprev, mid-header reset, vad_step UNSUPPORTED, Clang/GCC and UBSan" (if audited ", 0 hot allocs on encode+decode" "")))))))
@@ -639,15 +696,19 @@
            (vsig (if (car rv1) (extract-field (cdr rv1) "sig=") ""))
            (v100 (if (car rv1) (extract-field (cdr rv1) "v100=") ""))
            (vfnv (if (car rv1) (extract-field (cdr rv1) "fnv100=") ""))
-           (vhot-ok (or (not (null gap)) (equal (extract-field (cdr rv1) "hot_allocs=") "0")))
+           ;; A reference that exits 0 without a valid non-empty sig counts as FAILED here.
+           (vad-ok (and (car rv1) (not (fx= (len vsig) 0))))
+           (_vs (if (and (car rv1) (fx= (len vsig) 0))
+                 (print-err "[FAIL] speech VAD reference: missing sig=") nil))
+           (vhot-ok (or (not vad-ok) (not (null gap)) (equal (extract-field (cdr rv1) "hot_allocs=") "0")))
            (_vh (if vhot-ok nil (print-err "[FAIL] speech VAD hot interval: hot_allocs != 0")))
            (fv2 (check-field-result "vad-e2e ubsan" (hosted-result runs "vad-e2e ubsan") "sig=" vsig))
            (fv3 (if has-gcc (check-field-result "vad-e2e gcc" (hosted-result runs "vad-e2e gcc") "sig=" vsig) 0))
            (sk-alloc (if (null gap) 0 (tc/skip (cat "speech VAD and Whisper zero-alloc: " gap))))
            (fails (fx+ (fx+ (fx+ fneg fpoi) (fx+ (if (car rd1) 0 1) (fx+ (if (car rd2) 0 1) (if (car rd3) 0 1))))
                        (fx+ (fx+ (if (car rs1) 0 1) (if (car rs2) 0 1))
-                            (fx+ (fx+ (if (car rv1) 0 1) (if vhot-ok 0 1)) (fx+ fv2 fv3))))))
-      (if (and (car rv1) vhot-ok (fx= fv2 0) (fx= fv3 0))
+                            (fx+ (fx+ (if vad-ok 0 1) (if vhot-ok 0 1)) (fx+ fv2 fv3))))))
+      (if (and vad-ok vhot-ok (fx= fv2 0) (fx= fv3 0))
         (print (cat "[PASS] speech Silero VAD E2E: 1000 steps + reset repeatability, biased/unbiased LSTM, failed-step state preservation"
                     (cat (if (null gap) ", 0 hot allocs" "") (cat " (sig=" (cat vsig ")")))))
         nil)

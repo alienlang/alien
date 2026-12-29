@@ -395,14 +395,21 @@
         ((fixnump n) (if (fx> n 0) n nil))
         (t 100))))
 
-  ;; Scan args for --jobs <n>: 0 when absent, -1 when malformed, the count otherwise.
-  (def- jobs-flag ((args (list str))) -> i64
+  ;; Scan args for --jobs <n> or --jobs=<n>: 0 when absent, -1 when malformed, the count otherwise.
+  ;; Last wins for both forms; any malformed value fails closed.
+  (def- jobs-flag ((args (list str))) -> i64 (jobs-flag-loop args 0))
+
+  ;; jobs-flag with the last valid count so far.
+  (def- jobs-flag-loop ((args (list str)) (last i64)) -> i64
     (cond
-      ((null args) 0)
+      ((null args) last)
       ((equal (car args) "--jobs")
        (let ((v (if (pairp (cdr args)) (parse-jobs (cadr args)) nil)))
-         (if (null v) -1 v)))
-      (t (jobs-flag (cdr args)))))
+         (if (null v) -1 (jobs-flag-loop (cdr (cdr args)) v))))
+      ((s/starts-with (car args) "--jobs=")
+       (let ((v (parse-jobs (sub (car args) 7 (len (car args))))))
+         (if (null v) -1 (jobs-flag-loop (cdr args) v))))
+      (t (jobs-flag-loop (cdr args) last))))
 
   ;; Read MLM_TEST_JOBS the same way, so a runner can bound the worker pool by environment.
   (def- jobs-env () -> i64 (!fs-ro !exec)
