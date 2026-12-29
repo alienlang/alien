@@ -62,34 +62,33 @@
                  (t (fx+ (tok-hash-words s 0 (fx- n 7) n)
                          (fx* (bytes-u56-at s (fx- n 7)) 54802606901941483)))))))
 
-  ;; Open-addressed token table ht (!i32-vec, 2 lanes per slot): ref 0 empty, +(i+1) a[i], -(j+1) b[j]; then hash30.
+  ;; Open-addressed token table ht (!i64-vec, 1 packed lane per slot): 0 empty, else (ref<<30)|hash30
+  ;; with ref +(i+1) for a[i] and -(j+1) for b[j].
   ;; The probe itself lives in intern-a and intern-b, for the proof reason intern-a gives.
 
-  ;; Inserts one (ref, h) pair into the fresh table ht2 during a rehash.
-  (def- ht-rehash-ins ((ht2 !i32-vec) (mask2 i64) (slot i64) (ref i64) (h i64)) -> !i32-vec
-    (let ((off (fxshl slot 1)))
-      (if (fx= (i32-vec-ref ht2 off) 0)
-        (i32-vec-set (i32-vec-set ht2 off ref) (fx+ off 1) h)
-        (ht-rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) ref h))))
+  ;; Inserts one packed (ref<<30 | hash30) lane into the fresh table ht2 during a rehash.
+  (def- ht-rehash-ins ((ht2 !i64-vec) (mask2 i64) (slot i64) (v i64)) -> !i64-vec
+    (if (fx= (i64-vec-ref ht2 slot) 0)
+      (i64-vec-set ht2 slot v)
+      (ht-rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) v)))
 
-  ;; Moves the pair at ht[off..off+2) into ht2 when the slot is live.
-  (def- ht-rehash-one ((ht2 !i32-vec) (ht i32-vec) (off i64) (mask2 i64)) -> !i32-vec
-    (let ((ref (i32-vec-ref ht off)))
-      (if (fx= ref 0)
+  ;; Moves the lane at ht[off] into ht2 when the slot is live.
+  (def- ht-rehash-one ((ht2 !i64-vec) (ht i64-vec) (off i64) (mask2 i64)) -> !i64-vec
+    (let ((v (i64-vec-ref ht off)))
+      (if (fx= v 0)
         ht2
-        (let ((h (i32-vec-ref ht (fx+ off 1))))
-          (ht-rehash-ins ht2 mask2 (fxand h mask2) ref h)))))
+        (ht-rehash-ins ht2 mask2 (fxand (fxand v 1073741823) mask2) v))))
 
-  ;; Moves every live pair of ht[off..end) into ht2, four slots at a time.
-  (def- ht-rehash-loop ((ht2 !i32-vec) (ht i32-vec) (off i64) (end i64) (mask2 i64)) -> !i32-vec
+  ;; Moves every live lane of ht[off..end) into ht2, four slots at a time.
+  (def- ht-rehash-loop ((ht2 !i64-vec) (ht i64-vec) (off i64) (end i64) (mask2 i64)) -> !i64-vec
     (cond
-      ((fx<= (fx+ off 8) end)
-       (let* (((t1 !i32-vec) (ht-rehash-one ht2 ht off mask2))
-              ((t2 !i32-vec) (ht-rehash-one t1 ht (fx+ off 2) mask2))
-              ((t3 !i32-vec) (ht-rehash-one t2 ht (fx+ off 4) mask2)))
-         (ht-rehash-loop (ht-rehash-one t3 ht (fx+ off 6) mask2) ht (fx+ off 8) end mask2)))
+      ((fx<= (fx+ off 4) end)
+       (let* (((t1 !i64-vec) (ht-rehash-one ht2 ht off mask2))
+              ((t2 !i64-vec) (ht-rehash-one t1 ht (fx+ off 1) mask2))
+              ((t3 !i64-vec) (ht-rehash-one t2 ht (fx+ off 2) mask2)))
+         (ht-rehash-loop (ht-rehash-one t3 ht (fx+ off 3) mask2) ht (fx+ off 4) end mask2)))
       ((fx>= off end) ht2)
-      (t (ht-rehash-loop (ht-rehash-one ht2 ht off mask2) ht (fx+ off 2) end mask2))))
+      (t (ht-rehash-loop (ht-rehash-one ht2 ht off mask2) ht (fx+ off 1) end mask2))))
 
   ;; Mask after a rehash: small tables quadruple, since rehashing a few hundred entries costs far
   ;; more in allocation than the table itself, and larger ones double to stay close to the distinct count.
@@ -98,26 +97,26 @@
       (fx- (if (fx< cap 16384) (fxshl cap 2) (fxshl cap 1)) 1)))
 
   ;; Grows the token table, so it starts small on repetitive inputs and grows with distinct tokens.
-  (def- ht-rehash ((ht i32-vec) (mask i64)) -> !i32-vec
-    (let ((cap (fx+ mask 1)) (m2 (grow-mask mask)))
-      (ht-rehash-loop (i32-vec-make (fxshl (fx+ m2 1) 1) 0) ht 0 (fxshl cap 1) m2)))
+  (def- ht-rehash ((ht i64-vec) (mask i64)) -> !i64-vec
+    (let* ((cap (fx+ mask 1)) (m2 (grow-mask mask)))
+      (ht-rehash-loop (i64-vec-make (fx+ m2 1) 0) ht 0 cap m2)))
 
   ;; Interns a[i..na) into the flat table ht and tail-calls intern-b when done. The probe for a
   ;; colliding token runs in this same loop (sl packs slot and the remaining budget, -1 when no
   ;; probe is live), because token-vector reads are not proven read-only leaves and a probe call
   ;; between writes would kill the in-place write proof. Self-recursion also keeps Wasm stack O(1).
   ;; @opt-hot
-  (def- intern-a ((a (vec str)) (b (vec str)) (i i64) (na i64) (nb i64) (ht !i32-vec) (mask i64) (next i64)
+  (def- intern-a ((a (vec str)) (b (vec str)) (i i64) (na i64) (nb i64) (ht !i64-vec) (mask i64) (next i64)
                   (out !i32-vec) (h i64) (sl i64)) -> !i32-vec
     (cond
       ((fx>= sl 0)
-       (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28)) (off (fxshl slot 1))
-              (ref (i32-vec-ref ht off)) (tok (vec-ref a i)))
+       (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28))
+              (v (i64-vec-ref ht slot)) (ref (fxshr v 30)) (tok (vec-ref a i)))
          (cond
-           ((fx= ref 0)
-            (intern-a a b (fx+ i 1) na nb (i32-vec-set (i32-vec-set ht off (fx+ i 1)) (fx+ off 1) h)
+           ((fx= v 0)
+            (intern-a a b (fx+ i 1) na nb (i64-vec-set ht slot (fx+ (fxshl (fx+ i 1) 30) h))
                       mask (fx+ next 1) (i32-vec-set out i next) 0 -1))
-           ((and (fx> ref 0) (fx<= ref na) (fx= (i32-vec-ref ht (fx+ off 1)) h)
+           ((and (fx> ref 0) (fx<= ref na) (fx= (fxand v 1073741823) h)
                  (let* ((sa (vec-ref a (fx- ref 1))) (la (string-length tok)))
                    (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
             (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- ref 1))) 0 -1))
@@ -130,22 +129,22 @@
       ((fx>= i na) (intern-b a b na nb 0 0 ht mask next out 0 -1))
       ((fx>= next (fxshr (fx+ mask 1) 1))
        (intern-a a b i na nb (ht-rehash ht mask) (grow-mask mask) next out 0 -1))
-      (t (let ((tok (vec-ref a i)))
-           (if (and (fx> i 0) (fx<= (string-length tok) 14)
-                    (let* ((pv (vec-ref a (fx- i 1))) (la (string-length tok)))
-                      (or (eq tok pv) (and (fx= la (string-length pv)) (str-eq-loop tok pv 0 la)))))
-             (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- i 1))) 0 -1)
-(let* ((hh (tok-hash tok)) (o0 (fxshl (fxand hh mask) 1)) (r0 (i32-vec-ref ht o0)))
-               (cond
-                 ((fx= r0 0)
-                  (intern-a a b (fx+ i 1) na nb (i32-vec-set (i32-vec-set ht o0 (fx+ i 1)) (fx+ o0 1) hh)
-                            mask (fx+ next 1) (i32-vec-set out i next) 0 -1))
-                 ((and (fx> r0 0) (fx<= r0 na) (fx= (i32-vec-ref ht (fx+ o0 1)) hh)
-                       (let* ((sa (vec-ref a (fx- r0 1))) (la (string-length tok)))
-                         (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
-                  (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- r0 1))) 0 -1))
-                 (t (intern-a a b i na nb ht mask next out hh
-                              (fxor (fxand (fx+ (fxand hh mask) 1) mask) (fxshl 95 28)))))))))))
+      (t
+       (let* ((tok (vec-ref a i))
+              (hh (tok-hash tok))
+              (o0 (fxand hh mask))
+              (v (i64-vec-ref ht o0))
+              (r0 (fxshr v 30)))
+         (cond
+           ((fx= v 0)
+            (intern-a a b (fx+ i 1) na nb (i64-vec-set ht o0 (fx+ (fxshl (fx+ i 1) 30) hh))
+                      mask (fx+ next 1) (i32-vec-set out i next) 0 -1))
+           ((and (fx> r0 0) (fx<= r0 na) (fx= (fxand v 1073741823) hh)
+                 (let* ((sa (vec-ref a (fx- r0 1))) (la (string-length tok)))
+                   (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
+            (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- r0 1))) 0 -1))
+           (t (intern-a a b i na nb ht mask next out hh
+                        (fxor (fxand (fx+ o0 1) mask) (fxshl 95 28)))))))))
 
   ;; Pure 7-byte-word string equality loop for equal-length strings a, b of length n (PWF-safe ro-fn).
   (def- str-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
@@ -157,18 +156,18 @@
   ;; Interns b[j..nb) using a sliding alignment offset against a to bypass table probes on unchanged
   ;; runs, with the collision probe in this same loop for the reason intern-a gives.
   ;; @opt-hot
-  (def- intern-b ((a (vec str)) (b (vec str)) (na i64) (nb i64) (j i64) (off i64) (ht !i32-vec) (mask i64)
+  (def- intern-b ((a (vec str)) (b (vec str)) (na i64) (nb i64) (j i64) (off i64) (ht !i64-vec) (mask i64)
                   (next i64) (out !i32-vec) (h i64) (sl i64)) -> !i32-vec
     (cond
       ((fx>= sl 0)
-       (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28)) (o2 (fxshl slot 1))
-              (ref (i32-vec-ref ht o2)) (tok (vec-ref b j)))
+       (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28))
+              (v (i64-vec-ref ht slot)) (ref (fxshr v 30)) (tok (vec-ref b j)))
          (cond
-           ((fx= ref 0)
+           ((fx= v 0)
             (intern-b a b na nb (fx+ j 1) off
-                      (i32-vec-set (i32-vec-set ht o2 (fx- 0 (fx+ j 1))) (fx+ o2 1) h)
+                      (i64-vec-set ht slot (fx+ (fxshl (fx- 0 (fx+ j 1)) 30) h))
                       mask (fx+ next 1) (i32-vec-set out (fx+ na j) next) 0 -1))
-           ((and (fx= (i32-vec-ref ht (fx+ o2 1)) h)
+           ((and (fx= (fxand v 1073741823) h)
                  (or (and (fx> ref 0) (fx<= ref na)
                           (let* ((sa (vec-ref a (fx- ref 1))) (la (string-length tok)))
                             (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
@@ -199,12 +198,14 @@
             (intern-b a b na nb (fx+ j 1) off ht mask next (i32-vec-set out (fx+ na j) (i32-vec-ref out ai)) 0 -1))
            ((fx>= next (fxshr (fx+ mask 1) 1))
             (intern-b a b na nb j off (ht-rehash ht mask) (grow-mask mask) next out 0 -1))
-(t (let* ((hh (tok-hash tok)) (o0 (fxshl (fxand hh mask) 1)) (r0 (i32-vec-ref ht o0)))
-                (if (fx= r0 0)
+           (t (let* ((hh (tok-hash tok))
+                     (o0 (fxand hh mask))
+                     (v (i64-vec-ref ht o0)))
+                (if (fx= v 0)
                   (intern-b a b na nb (fx+ j 1) off
-                            (i32-vec-set (i32-vec-set ht o0 (fx- 0 (fx+ j 1))) (fx+ o0 1) hh)
+                            (i64-vec-set ht o0 (fx+ (fxshl (fx- 0 (fx+ j 1)) 30) hh))
                             mask (fx+ next 1) (i32-vec-set out (fx+ na j) next) 0 -1)
-                  (intern-b a b na nb j off ht mask next out hh (fxor (fxand hh mask) (fxshl 96 28)))))))))))
+                  (intern-b a b na nb j off ht mask next out hh (fxor o0 (fxshl 96 28)))))))))))
 
   ;; Smallest power of two at least want, starting from c.
   (def- ht-cap ((c i64) (want i64)) -> i64
@@ -299,10 +300,14 @@
            (n (fx+ na nb)))
       (cond
         ((fx= n 0) (i32-vec-make 1 0))
+        ;; The packed lane (ref<<30 | hash30) needs |ref| below 2^30; beyond
+        ;; that the sort-based interning gives identical ids without packing.
+        ((or (fx>= na 1073741824) (fx>= nb 1073741824))
+         (intern-sorted a b na n (i32-vec-make (fx+ n 1) 0)))
         ;; The table starts small and grows only as distinct tokens cross half
         ;; its slots, so many copies of a few tokens stay cheap in memory.
         (t (let* ((cap (ht-cap 16 (_cu/imin n 256)))
-                  ((ids !i32-vec) (intern-a a b 0 na nb (i32-vec-make (fxshl cap 1) 0)
+                  ((ids !i32-vec) (intern-a a b 0 na nb (i64-vec-make cap 0)
                                             (fx- cap 1) 0 (i32-vec-make (fx+ n 1) 0) 0 -1)))
              (if (fx< (i32-vec-ref ids 0) 0) (intern-sorted a b na n ids) ids))))))
 

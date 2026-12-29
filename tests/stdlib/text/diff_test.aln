@@ -1101,6 +1101,9 @@
 (def- t-r2-boundaries ((f th/Tally)) -> th/Tally
   (let* ((a (r2-coll-vec 0 0 (vec-make 300 "")))
          (ids (dm/intern-all a a))
+         (ids1 (dm/intern-all (vec "a" "b" "c") (vec "x" "y" "x" "z" "y" "x")))
+         (ids2 (dm/intern-all (df/split-lines (mk-many-lines 0 300 nil (strbuf-new 16384)))
+                              (vec "novel0" "novel1" "novel2" "novel0" "novel2" "novel1")))
          (seq (r2-seq 0 20 -1 -1 (strbuf-new 256)))
          (pa (cat "xa\n" (r2-toks (list 0 2 4 6 8 10 12 14 15 13 11 9 7 5 3 1) (strbuf-new 256)) "ya\n"))
          (pb (cat "xb\n" (r2-toks (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) (strbuf-new 256)) "yb\n")))
@@ -1110,6 +1113,16 @@
       (th/ck "colliding tokens are 14 bytes" "14" (str (len (vec-ref a 0))))
       (th/ck "colliding tokens stay distinct" "300" (str (i32-vec-ref ids 600)))
       (th/ckb "colliding tokens keep first-occurrence ids" (r2-coll-ids? ids 0))
+      ;; Packed-lane identity: b-side repeats of tokens absent from a keep their first id,
+      ;; also after the table grows past its initial slots (300 distinct a tokens).
+      (th/ck "b-side repeats keep packed ids" "3,4,3,5,4,3,6"
+             (cat (str (i32-vec-ref ids1 3)) "," (str (i32-vec-ref ids1 4)) "," (str (i32-vec-ref ids1 5)) ","
+                  (str (i32-vec-ref ids1 6)) "," (str (i32-vec-ref ids1 7)) "," (str (i32-vec-ref ids1 8)) ","
+                  (str (i32-vec-ref ids1 9))))
+      (th/ck "b-side repeats keep packed ids after rehash" "300,301,302,300,302,301,303"
+             (cat (str (i32-vec-ref ids2 300)) "," (str (i32-vec-ref ids2 301)) "," (str (i32-vec-ref ids2 302)) ","
+                  (str (i32-vec-ref ids2 303)) "," (str (i32-vec-ref ids2 304)) "," (str (i32-vec-ref ids2 305)) ","
+                  (str (i32-vec-ref ids2 306))))
       (th/ck "gnu discard corpus digest" "35819811533369414" (str (r2-gnu-corpus (r2-pats) 42424242424242)))
       ;; A mark in the eighth pair of a chunk must stop same-run, whichever side carries it and
       ;; whether it is the first chunk or a later one.
