@@ -1,0 +1,186 @@
+;;; Session ledger and adapter boundary for the SHM binary port.
+;;; One serialized owner threads state through each call. Stale snapshots
+;;; are never replayed. The driver is never retained in state.
+;;; The shared-memory ring itself is owned by wire/shm_ring.aln. This
+;;; module keeps the session fields the dispatcher needs: cause, staged
+;;; state, capture state and the live tensor set. The real ring create,
+;;; wait, snapshot, publish and close live in dist_shm_bin_ring.aln.
+(module dist_shm_bin_state
+  (import dist_shm_bin_codec :as c)
+  (export ShmBinDriver capture-state shm-call Reply make-Reply reply-status
+    reply-value reply-cookie Step make-Step step-state step-status step-value
+    new-registry open-session gate lookup? fatal? poison
+    call! teardown-call! capture! shm-init! shm-mark-closed! shm-cleanup!
+    owned-add owned-remove owned-clear
+    invalid foreign stale poisoned capturing mismatch aborted malformed fallback)
+
+  ;; Status zero is success. The CUDA adapter reports raw CUresult values.
+  ;; POSIX, SHM framing and pure failures use separate negatives. A cookie
+  ;; is data only, including for mocks. The driver is never stored here.
+  (struct Reply (status int) (value any) (cookie map))
+  (trait (ShmBinDriver d !e)
+    ;; A read-only observation. A 900 reply refuses cleanly, never poisons.
+    (capture-state ((driver d) (cookie map)) -> Reply !e)
+    (shm-call ((driver d) (cookie map) (tag sym) (args vec)) -> Reply !e))
+  (struct Step (state map) (status int) (value any))
+
+  (def invalid () -> int -100)
+  (def foreign () -> int -101)
+  (def stale () -> int -102)
+  (def poisoned () -> int -103)
+  (def capturing () -> int -104)
+  (def mismatch () -> int -105)
+  (def aborted () -> int -106)
+  (def malformed () -> int -107)
+  (def fallback () -> int -108)
+
+  ;; The process router owns ONE registry, threading Step state on open.
+  ;; The exact counter never wraps inside a process.
+  (def new-registry () -> map (map 'next-id 1))
+  ;; Geometry lives in the session after a successful pure init. Before
+  ;; init the caps are 0 and the ring cannot serve. The ring value is nil
+  ;; here. The real ring bridge attaches its ShmRing later.
+  (def open-session ((registry map) (dir-fd int) (cookie map) (cause int)
+                     (is-cuda bool)) -> Step
+    (if (or (not (c/fd? dir-fd)) (not (>= cause 0))
+            (not (or is-cuda (equal is-cuda nil))))
+      (make-Step registry (invalid) nil)
+      (let ((id (get registry 'next-id)))
+        (make-Step (put registry 'next-id (+ id 1)) 0
+          (map 'id id 'cookie cookie 'dir-fd dir-fd 'ring nil 'cap 0
+            'req-cap 0 'resp-cap 0 'last-seq 0 'resp-len 0 'resp-seq 0
+            'last-resp "" 'cause cause 'closed nil 'active nil 'staged nil
+            'is-cuda is-cuda 'owned (map))))))
+  ;; A ticket carries a session id even when two sessions share raw fds.
+  (def gate ((st map) (owner any) (_closing bool)) -> int
+    (cond ((not (and (integerp owner) (> owner 0) (= owner (get st 'id)))) (foreign))
+      ((not (= (get st 'cause) 0)) (poisoned))
+      ((get st 'closed) (stale))
+      (t 0)))
+  (def lookup? ((st map) (owner any)) -> bool (= (gate st owner nil) 0))
+  ;; CUDA sticky fatals only. POSIX negatives never count, so EINTR (-4)
+  ;; can never read as CUDA 4. 704 and 713 stay ordinary by design.
+  (def fatal? ((rc int)) -> bool
+    (case (if (> rc 0) rc 0)
+      ((3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) t)
+      (else nil)))
+  ;; The first cause is retained forever. Later failures never overwrite it.
+  (def poison ((st map) (rc int)) -> map
+    (if (= (get st 'cause) 0) (put st 'cause rc) st))
+  (def- received ((st map) (r Reply)) -> Step
+    (let* ((rc (reply-status r)) (next (put st 'cookie (reply-cookie r))))
+      (make-Step (if (fatal? rc) (poison next rc) next) rc (reply-value r))))
+  (def- str? ((x any)) -> bool (stringp x))
+  (def- handle-arg? ((x any)) -> bool (c/handle? x))
+  ;; Second operand check at the primitive boundary. Handles never alias
+  ;; zero. Sizes are words. The ring file ops are not driver ops. The real
+  ;; ring goes through wire/shm_ring, so no file tag reaches here.
+  (def- primitive-operands? ((op sym) (v vec)) -> bool
+    (let ((n (len v)))
+      (case op
+        (tensor-alloc (and (= n 2) (integerp (at v 0)) (>= (at v 0) 0)
+                            (<= (at v 0) 9) (integerp (at v 1))
+                            (>= (at v 1) 0) (< (at v 1) (c/i64-end))))
+        (tensor-upload (and (= n 2) (handle-arg? (at v 0)) (str? (at v 1))))
+        (tensor-free (and (= n 1) (handle-arg? (at v 0))))
+        (cuda-sync (= n 0))
+        (tensor-download (and (= n 2) (handle-arg? (at v 0)) (c/word? (at v 1))))
+        (bulk-into (and (= n 1) (str? (at v 0))))
+        (bulk-append (and (= n 3) (str? (at v 0)) (handle-arg? (at v 1))
+                           (c/word? (at v 2))))
+        (text-call (and (= n 1) (str? (at v 0))))
+        (capture-abort (= n 0))
+        (else nil))))
+  ;; Adds a live handle. A duplicate add is a no-op so the set never grows
+  ;; with history, only with live tensors.
+  (def owned-add ((st map) (h int)) -> map
+    (if (or (not (c/handle? h)) (has (get st 'owned) h))
+      st (put st 'owned (put (get st 'owned) h t))))
+  ;; Removes a handle after a successful free. A missing handle is a no-op,
+  ;; so a free on an already deleted tensor stays silent.
+  (def owned-remove ((st map) (h int)) -> map
+    (if (not (c/handle? h))
+      st (put st 'owned (del (get st 'owned) h))))
+  ;; Clears the set. Cleanup calls this after it frees every live handle.
+  (def owned-clear ((st map)) -> map (put st 'owned (map)))
+  ;; Drops the handle from the set when a tensor-free call succeeded.
+  (def- after-free ((r Step) (tag sym) (args vec)) -> Step
+    (if (and (eq tag 'tensor-free) (= (step-status r) 0) (= (len args) 1))
+      (make-Step (owned-remove (step-state r) (at args 0)) (step-status r) (step-value r))
+      r))
+  ;; Central dispatcher: invalid operands never issue work. Poison and
+  ;; stale never issue work either. Per-call errors stay in this step.
+  (def (call! d !e :where (ShmBinDriver d !e))
+    ((d d) (st map) (tag sym) (args vec)) -> Step !e
+    (let ((rc (gate st (get st 'id) nil)))
+      (cond ((not (= rc 0)) (make-Step st rc nil))
+        ((not (primitive-operands? tag args)) (make-Step st (invalid) nil))
+        (t (after-free (received st (shm-call d (get st 'cookie) tag args)) tag args)))))
+  ;; Teardown ignores poison and closed state. Operands are still checked,
+  ;; so a bad handle can never reach the driver during cleanup.
+  (def (teardown-call! d !e :where (ShmBinDriver d !e))
+    ((d d) (st map) (tag sym) (args vec)) -> Step !e
+    (if (not (primitive-operands? tag args))
+      (make-Step st (invalid) nil)
+      (after-free (received st (shm-call d (get st 'cookie) tag args)) tag args)))
+  ;; Live capture observation. A 900 reply refuses cleanly as capturing.
+  ;; A fatal reply poisons through the shared boundary and never retries.
+  (def (capture! d !e :where (ShmBinDriver d !e)) ((d d) (st map)) -> Step !e
+    (let ((rc (gate st (get st 'id) nil)))
+      (cond ((not (= rc 0)) (make-Step st rc nil))
+        (t (let* ((r (received st (capture-state d (get st 'cookie))))
+                 (rs (step-status r)) (v (step-value r)))
+             (cond ((= rs 900) (make-Step (step-state r) (capturing) nil))
+               ((not (= rs 0)) r)
+               ((not (equal v 0)) (make-Step (step-state r) (capturing) nil))
+               (t (make-Step (step-state r) 0 nil))))))))
+  ;; Mark closed: the response echo keeps its low bits and gains the closed
+  ;; bit. A later publish preserves both, see serve publish.
+  (def shm-mark-closed! ((st map)) -> map
+    (let ((low (mod (get st 'resp-seq) 2147483648)))
+      (put (put st 'resp-seq (+ low 2147483648)) 'closed t)))
+  ;; Pure geometry init. The real ring is created by the ring bridge with
+  ;; O_EXCL, O_NOFOLLOW and 0600. This step only records the clamped caps
+  ;; so the dispatcher can clip and bound before any driver call. It never
+  ;; issues a driver call and never touches a file. Already initialised,
+  ;; poisoned or closed sessions are refused without a driver call.
+  (def (shm-init! d !e :where (ShmBinDriver d !e)) ((d d) (st map) (cap-req i64)) -> Step !e
+    (cond ((not (= (gate st (get st 'id) nil) 0))
+           (make-Step st (gate st (get st 'id) nil) nil))
+      ((get st 'closed)
+       (make-Step st (stale) nil))
+      ((get st 'active)
+       (make-Step st (invalid) nil))
+      ((not (integerp cap-req))
+       (make-Step st (invalid) nil))
+      (t (let ((cap (c/shm-clamp-cap cap-req)))
+           (make-Step (put (put (put (put st 'cap cap) 'req-cap cap)
+                                'resp-cap cap) 'active t) 0 nil)))))
+  ;; Every live owned handle is freed once, in sorted order. A handle the
+  ;; client already deleted answers stale or invalid and is ignored, so a
+  ;; second free never poisons the session or leaks a new error. The set is
+  ;; cleared even when a free fails, and the first real failure is kept.
+  (def- (free-owned! d !e :where (ShmBinDriver d !e))
+    ((d d) (st map) (xs list) (first int)) -> Step !e
+    (if (null xs)
+      (make-Step (owned-clear st) first nil)
+      (let* ((h (car xs)) (r (teardown-call! d st 'tensor-free (vec h)))
+             (rc (step-status r))
+             (real-first (cond ((not (= first 0)) first)
+                               ((or (= rc (stale)) (= rc (invalid))) 0)
+                               (t rc))))
+        (free-owned! d (owned-remove (step-state r) h) (cdr xs) real-first))))
+  ;; Pure cleanup frees live tensors and marks the session closed.
+  ;; The real ring close and unlink live in the ring bridge. A second call
+  ;; is silent. The first real failure is reported.
+  (def (shm-cleanup! d !e :where (ShmBinDriver d !e)) ((d d) (st map)) -> Step !e
+    (if (and (get st 'closed) (null (map-keys (get st 'owned))))
+      (make-Step st 0 nil)
+      (let* ((s1 (shm-mark-closed! st))
+             (keys (map-keys (get s1 'owned)))
+             (ordered (reverse-in-place-keys keys))
+             (fr (free-owned! d (put s1 'active nil) ordered 0)))
+        (make-Step (step-state fr) (step-status fr) nil))))
+  ;; Sorts keys into a stable list without a comparator. Handles are exact
+  ;; integers, so insertion order is enough for a deterministic sweep.
+  (def- reverse-in-place-keys ((xs list)) -> list (reverse xs)))

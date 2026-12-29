@@ -1,0 +1,205 @@
+;;; Pure-Alien port of ext/ml/rt_shm.h binary frames. No driver calls here.
+;;; The codec mirrors the pinned C header and w4d leaves byte for byte.
+;;; Ring layout, acquire, release, compare-and-swap sequence numbers,
+;;; the closed bit and wake-up live in wire/shm_ring.aln. The capacity
+;;; clamp below is the same pure arithmetic as wire.shm_ring, kept here
+;;; so the dispatcher stays pure and can run without FFI. The real ring
+;;; bridge uses the version in wire.shm_ring. Frame validation mirrors
+;;; w4d_shm_check_upload, w4d_shm_check_dl_req, w4d_shm_check_bulk and
+;;; w4d_shm_validate_text_line exactly, and the chained-reply parse
+;;; mirrors bio_as_parse_ok_first_handle.
+(module dist_shm_bin_codec
+  (export u64-end i64-end word? handle? fd? seq-mask
+    bin-upload bin-download bin-bulk bulk-read bin-ok bin-err bin-hdr
+    rpc-name no-upload-msg no-download-msg cap-note
+    index read-le push-le read-u32 read-u64
+    shm-clamp-cap dtype-width upload-capturable
+    UploadChk make-UploadChk uploadchk-code
+    uploadchk-dt uploadchk-numel uploadchk-expected check-upload
+    check-dl-req write-dl-hdr-check dl-hdr-bytes BulkChk make-BulkChk
+    bulkchk-code bulkchk-flen bulkchk-has-chain bulkchk-append-out check-bulk
+    validate-text-line fmt-ok-u64 append-cap-note write-text
+    parse-ok-first-handle)
+
+  ;; Exclusive bounds that work for the largest representable addresses.
+  (def u64-end () -> int 18446744073709551616)
+  (def i64-end () -> int 9223372036854775808)
+  ;; Full-width unsigned words, 0 allowed for lengths, never for live addresses.
+  (def word? ((x any)) -> bool (and (integerp x) (>= x 0) (< x (u64-end))))
+  ;; Opaque handles reject only 0. The high bit stays valid, never a sign test.
+  (def handle? ((x any)) -> bool (and (word? x) (> x 0)))
+  ;; Descriptor zero is valid. Only negative values are absent.
+  (def fd? ((x any)) -> bool (and (integerp x) (>= x 0) (< x 2147483648)))
+  ;; Sequence words are 31 bits. The closed bit never wraps into the count.
+  (def seq-mask () -> int 2147483647)
+
+  (def bin-upload () -> int 1)
+  (def bin-download () -> int 2)
+  (def bin-bulk () -> int 3)
+  (def bulk-read () -> int 1)
+  (def bin-ok () -> int 0)
+  (def bin-err () -> int 255)
+  (def bin-hdr () -> int 12)
+
+  ;; Fixed dir-relative ring file, never a nested path. The real file is
+  ;; created by wire/transport with O_CREAT, O_EXCL, O_NOFOLLOW and 0600.
+  (def rpc-name () -> str "rpc.shm")
+  (def no-upload-msg () -> str "upload too large to capture in a CUDA Graph (upload before CGRAPH_BEGIN)")
+  (def no-download-msg () -> str "download is not allowed during CUDA Graph capture")
+  ;; 29 bytes with a leading space, exactly the daemon note.
+  (def cap-note () -> str " (CUDA Graph capture aborted)")
+
+  ;; Bounded string indices stay inside the native string limit.
+  (def index ((x int)) -> i64
+    (if (fixnump x) x (error "dist_shm_bin string index out of range")))
+  ;; Fixed little-endian words without narrowing a 64-bit payload.
+  (def read-le ((buf str) (off int) (n int)) -> int
+    (if (= n 0) 0 (+ (byte buf (index off)) (* 256 (read-le buf (+ off 1) (- n 1))))))
+  (def push-le ((out !strbuf) (x int) (n int)) -> !strbuf
+    (if (= n 0) out
+      (let ((b (mod x 256))) (push-le (strbuf-push-byte! out (index b)) (/ (- x b) 256) (- n 1)))))
+  (def read-u32 ((buf str) (off int)) -> int (read-le buf off 4))
+  (def read-u64 ((buf str) (off int)) -> int (read-le buf off 8))
+  ;; 0 means the default, the rest lands in [64 KiB, 32 MiB] at 64 alignment.
+  ;; A negative request reads as the huge unsigned size the C cast makes.
+  ;; Mirrors shm-ring-clamp-cap. Kept pure so the dispatcher needs no FFI.
+  (def shm-clamp-cap ((cap-req i64)) -> i64
+    (let* ((want (if (fx= cap-req 0) 4194304 cap-req))
+           (clamped (cond ((fx< want 0) 33554432) ((fx< want 65536) 65536)
+                      ((fx> want 33554432) 33554432) (t want)))
+           (aligned (fxand (fx+ clamped 63) -64)))
+      (if (fx> aligned 33554432) 33554432 aligned)))
+
+  ;; RtDtype widths. Zero means unsupported, which never reaches a copy.
+  (def dtype-width ((dt int)) -> int
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (else 0)))
+  ;; Memset-capturable uploads: empty, 4B-aligned small, or tiny.
+  ;; Mirrors w4a_cg_upload_capturable in rt_cuda_graph_leaves.aln.
+  (def upload-capturable ((nbytes int)) -> bool
+    (cond ((= nbytes 0) t)
+      ((or (< nbytes 0) (not (integerp nbytes))) nil)
+      ((and (= (mod nbytes 4) 0) (<= nbytes 1024)) t)
+      ((<= nbytes 256) t)
+      (else nil)))
+
+  ;; Upload frame info decoded from the 12-byte private snapshot.
+  (struct UploadChk (code int) (dt int) (numel int) (expected int))
+  ;; 0 ok, -1 truncated, -2 bad dtype, -3 overflow, -4 size mismatch.
+  ;; Mirrors w4d_shm_check_upload.
+  (def check-upload ((head str) (req-len int)) -> UploadChk
+    (cond ((or (< (len head) 12) (< req-len 12) (> req-len 4294967295))
+           (make-UploadChk -1 0 0 0))
+      (t (let ((dt (byte head (index 1))))
+        (if (> dt 9) (make-UploadChk -2 0 0 0)
+          (let* ((dsz (dtype-width dt)) (num (read-u64 head 4)))
+            (cond ((or (> num 9223372036854775807) (> (* num dsz) 18446744073709551615))
+                   (make-UploadChk -3 0 0 0))
+              ((not (= (- req-len 12) (* num dsz)))
+               (make-UploadChk -4 0 0 0))
+              (t (make-UploadChk 0 dt num (* num dsz))))))))))
+  ;; Download requests are exactly 12 bytes holding one handle.
+  ;; Mirrors w4d_shm_check_dl_req. Callers must pass the real req_len,
+  ;; never a constant, so 5, 13 and 17 byte requests are refused.
+  (def check-dl-req ((head str) (req-len int)) -> (pair int int)
+    (if (or (< (len head) 12) (not (= req-len 12)))
+      (cons -1 0) (cons 0 (read-u64 head 4))))
+  ;; True when a response of cap bytes holds a 12-byte header plus nbytes.
+  ;; Mirrors w4d_shm_write_dl_hdr. A zero cap always refuses.
+  (def write-dl-hdr-check ((resp-cap int) (nbytes int)) -> int
+    (if (or (<= resp-cap 0) (< resp-cap 12) (not (word? nbytes)) (> nbytes (- resp-cap 12))) -1 12))
+  ;; 12-byte OK header: 4 zero bytes plus the payload length.
+  ;; Error replies never use this. They start with 0xFF, see exec dl-err.
+  (def dl-hdr-bytes ((nbytes int)) -> str
+    (let* (((b !strbuf) (push-le (strbuf-new 12) 0 4)))
+      (strbuf-to-str (push-le b nbytes 8))))
+
+  ;; Bulk frame info decoded from the 12-byte private snapshot.
+  (struct BulkChk (code int) (flen int) (has-chain int) (append-out int))
+  ;; 0 updated, 1 chained request only, -2 empty frame, -1 bad header.
+  ;; Mirrors w4d_shm_check_bulk.
+  (def check-bulk ((head str) (req-len int)) -> BulkChk
+    (cond ((or (< (len head) 12) (< req-len 12) (> req-len 4294967295))
+           (make-BulkChk -1 0 0 0))
+      (t (let ((flags (byte head (index 1))) (flen (read-u32 head 4))
+               (rsv (read-u32 head 8)))
+        (if (or (not (or (= flags 0) (= flags 1))) (not (= (byte head (index 2)) 0))
+                (not (= (byte head (index 3)) 0)) (not (= rsv 0))
+                (> flen (- req-len 12)))
+          (make-BulkChk -1 0 0 0)
+          (let* ((rem (- (- req-len 12) flen)) (hc (if (> rem 0) 1 0))
+                 (ao (mod flags 2)))
+            (if (= flen 0)
+              (if (> rem 0) (make-BulkChk 1 0 1 ao) (make-BulkChk -2 0 0 0))
+              (make-BulkChk 0 flen hc ao))))))))
+  ;; Strips one trailing LF, then scans with NUL over CR over LF priority.
+  ;; Mirrors w4d_shm_validate_text_line.
+  (def- scan-text-loop ((line str) (i int) (tlen int) (has-cr bool) (has-lf bool)) -> int
+    (if (= i tlen)
+      (cond
+        (has-cr -2)
+        (has-lf -3)
+        (t tlen))
+      (let ((b (byte line (index i))))
+        (cond
+          ((= b 0) -1)
+          ((= b 13) (scan-text-loop line (+ i 1) tlen t has-lf))
+          ((= b 10) (scan-text-loop line (+ i 1) tlen has-cr t))
+          (t (scan-text-loop line (+ i 1) tlen has-cr has-lf))))))
+  (def validate-text-line ((line str)) -> int
+    (let ((tlen (if (and (> (len line) 0) (= (byte line (index (- (len line) 1))) 10))
+                  (- (len line) 1) (len line))))
+      (scan-text-loop line 0 tlen nil nil)))
+  ;; Unsigned decimal reply, clipped to the exact cap prefix.
+  ;; Mirrors w4d_shm_fmt_ok_u64. A zero or negative cap yields no bytes.
+  (def fmt-ok-u64 ((h int) (cap int)) -> str
+    (if (<= cap 0) ""
+      (let ((full (cat "OK " (str h) "\n")))
+        (if (> (len full) cap) (sub full 0 (index cap)) full))))
+  ;; Appends the capture-abort note only when it fits whole.
+  ;; Mirrors w4d_shm_append_cap_note.
+  (def append-cap-note ((resp str) (cap int) (is-text bool)) -> str
+    (if (<= cap 0) resp
+      (let* ((n (len resp))
+             (body (if (and is-text (> n 0) (= (byte resp (index (- n 1))) 10)) (- n 1) n))
+             (need (+ body (+ 29 (if is-text 1 0)))))
+        (if (or (> need cap) (< need body) (> body cap)) resp
+          (cat (sub resp 0 (index body)) (cap-note) (if is-text "\n" ""))))))
+  ;; Clips an error line to the response capacity.
+  ;; A zero or negative cap yields no bytes.
+  (def write-text ((msg str) (cap int)) -> str
+    (cond
+      ((<= cap 0) "")
+      ((> (len msg) cap) (sub msg 0 (index cap)))
+      (t msg)))
+  ;; True for one ASCII digit byte.
+  (def- ascii-digit? ((b int)) -> bool (and (>= b 48) (<= b 57)))
+  ;; Skips the request id of an OK reply starting at i.
+  (def- skip-id ((resp str) (i int) (n int)) -> int
+    (if (or (>= i n) (not (ascii-digit? (byte resp (index i))))) i
+      (skip-id resp (+ i 1) n)))
+  ;; Parses the handle of an OK reply starting at i.
+  ;; Returns the handle, or 0 when no handle is present.
+  (def- parse-handle-from ((resp str) (i int) (n int) (acc int) (start int)) -> int
+    (cond
+      ((or (>= i n) (not (ascii-digit? (byte resp (index i)))))
+       (if (= i start)
+         0
+         (let ((delim (byte resp (index i))))
+           (if (and (or (= delim 32) (= delim 10)) (>= acc 0) (< acc (u64-end)))
+             acc
+             0))))
+      ((> acc 1844674407370955160) 0)
+      (t (parse-handle-from resp (+ i 1) n
+           (+ (* acc 10) (- (byte resp (index i)) 48)) start))))
+  ;; Parses "OK <id> <handle>[ end]" from a chained reply.
+  ;; Mirrors bio_as_parse_ok_first_handle. ERR lines, bare "OK <id>"
+  ;; without a handle, and handles past the 64 bit limit all yield 0.
+  (def parse-ok-first-handle ((resp str)) -> int
+    (let ((n (len resp)))
+      (if (or (< n 6) (not (equal (sub resp 0 2) "OK")) (not (= (byte resp (index 2)) 32))
+              (not (= (byte resp (index (- n 1))) 10)))
+        0
+        (let ((id-end (skip-id resp 3 n)))
+          (if (or (= id-end 3) (>= id-end n) (not (= (byte resp (index id-end)) 32)))
+            0
+            (parse-handle-from resp (+ id-end 1) n 0 (+ id-end 1))))))))
