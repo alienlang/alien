@@ -1,0 +1,178 @@
+#!/usr/bin/env alien-run
+;;; Scratch --lib-dir production mutation gate. ALL non-equivalent faults must
+;;; compile and fail an ordinary suite assertion; compiler failures never count.
+;;; No equivalence exclusions: at least 48 faults, 100% killed, zero survivors.
+;;; Also pins identical ALLOC_BYTES across 10,000 additional hot iterations in
+;;; -O1/-O2 GC64K binaries. Scratch modules never modify the production checkout.
+(import sh :as sh)
+(import str :as s)
+
+;; Original fault classes, updated to the explicit bounded fixnum implementation.
+(def- core-faults () -> (list (list str))
+  (list
+    (list "export flag" "(def FLAG_ALLOW_EXPORT_PREFIX () -> i64 1)" "(def FLAG_ALLOW_EXPORT_PREFIX () -> i64 2)")
+    (list "multiline flag" "(def FLAG_ALLOW_MULTILINE_QUOTED () -> i64 2)" "(def FLAG_ALLOW_MULTILINE_QUOTED () -> i64 1)")
+    (list "interpolation flag" "(def FLAG_ALLOW_INTERPOLATION () -> i64 4)" "(def FLAG_ALLOW_INTERPOLATION () -> i64 8)")
+    (list "BOM flag" "(def FLAG_ALLOW_UTF8_BOM () -> i64 8)" "(def FLAG_ALLOW_UTF8_BOM () -> i64 4)")
+    (list "duplicate flag" "(def FLAG_FORBID_DUPLICATE_KEYS () -> i64 16)" "(def FLAG_FORBID_DUPLICATE_KEYS () -> i64 8)")
+    (list "key underscore" "(or (= x 95) (and (>= x 65)" "(or (= x 94) (and (>= x 65)")
+    (list "key uppercase" "(<= x 90)" "(<= x 89)")
+    (list "key lowercase" "(<= x 122)" "(<= x 121)")
+    (list "key digits" "(and (>= x 48) (<= x 57))" "(and (>= x 49) (<= x 57))")
+    (list "space alphabet" "(def- ws? ((x i64)) -> bool (or (= x 32) (= x 9)))" "(def- ws? ((x i64)) -> bool (= x 32))")
+    (list "NUL validator" "(or (= x 0) (= x 127) (and (fx< x 32) (not (or (= x 9) (= x 10) (= x 13))))"
+      "(or (= x 127) (and (> x 0) (fx< x 32) (not (or (= x 9) (= x 10) (= x 13))))")
+    (list "CR validation" "(not (= (b v (fx+ p 1)) 10))" "(not (= (b v (fx+ p 1)) 13))")
+    (list "BOM signature" "(= (b v s) 239)" "(= (b v s) 238)")
+    (list "export signature" "(= (b v p) 101)" "(= (b v p) 100)")
+    (list "quote newline" "(and (or (= (b v p) 10) (= (b v p) 13)) (not (flag? f 2)))\n           (and"
+      "(and (or (= (b v p) 10) (= (b v p) 13)) (not (flag? f 4)))\n           (and")
+    (list "single literal" "(and (= q 34) (interpolation? v p e) (not (flag? f 4)))\n           (>= "
+      "(and (interpolation? v p e) (not (flag? f 4)))\n           (>= ")
+    (list "double n escape" "(or (= x 110) (= x 114)" "(or (= x 109) (= x 114)")
+    (list "double unknown escape" "((not (esc? (b v (fx+ p 1)))) (fx- -1 (fx+ p 1)))" "((not (esc? (b v (fx+ p 1)))) p)")
+    (list "bare quote" "((or (= (b v p) 34) (= (b v p) 39) (= (b v p) 96)) (fail m w -7 p))"
+      "((or (= (b v p) 39) (= (b v p) 96)) (fail m w -7 p))")
+    (list "bare backtick" "((or (= (b v p) 34) (= (b v p) 39) (= (b v p) 96)) (fail m w -7 p))"
+      "((or (= (b v p) 34) (= (b v p) 39)) (fail m w -7 p))")
+    (list "bare interpolation" "((and (interpolation? v p e) (not (flag? f 4))) (fail m w -9 p))"
+      "((and (interpolation? v p e) (not (flag? f 2))) (fail m w -9 p))")
+    (list "inline hash" "(and (fx< last p) (ws? (b v (fx- p 1))))" "(and (fx< last p) (= (b v (fx- p 1)) 9))")
+    (list "value trim" "(if (ws? (b v p)) last (fx+ p 1))" "(fx+ p 1)")
+    (list "equals required" "(not (= (b v eqp) 61))" "(not (= (b v eqp) 58))")
+    (list "first identifier" "((not (head? (b v s))) (fail m w -4 s))" "((not (key? (b v s))) (fail m w -4 s))")
+    (list "entry budget" "((>= count ec)" "((> count ec)")
+    (list "key budget" "(>= (fx- p s) cap)) (fx- -1 p))\n          ((<= fuel 0) e)"
+      "(> (fx- p s) cap)) (fx- -1 p))\n          ((<= fuel 0) e)")
+    (list "bare value budget" "(>= (fx- p s) cap)) (fail m w -12 (fx+ s cap)))"
+      "(> (fx- p s) cap)) (fail m w -12 (fx+ s cap)))")
+    (list "quote value budget" "(>= (fx- p s) cap)) (fx- -1 p))\n      ((and (= q 34)"
+      "(> (fx- p s) cap)) (fx- -1 p))\n      ((and (= q 34)")
+    (list "duplicate check" "((and (flag? f 16) (fx< ks e)" "((and (flag? f 8) (fx< ks e)")
+    (list "reset metadata" "(write-meta m w 0 0 0 0 0 0 0 0 rc off)" "(write-meta m w 1 0 0 0 0 0 0 0 rc off)")
+    (list "entry count" "(fx+ count 1) comments" "(fx+ count 2) comments")
+    (list "comment count" "vc count (fx+ comments 1) quoted" "vc count (fx+ comments 2) quoted")
+    (list "export count" "(fx+ exports (i64-vec-ref m1 7))" "(fx+ exports 0)")
+    (list "BOM metadata" "(has (if (bom? v s e) 1 0))" "(has (if (bom? v s e) 0 0))")
+    (list "absolute error" "0 0 f -6 (fx- -1 ce))" "0 0 f -6 0)")
+    (list "quote hash" "(or (<= x 32) (= x 35)" "(or (<= x 32) (= x 33)")
+    (list "quote apostrophe" "(= x 39) (= x 34) (= x 36)" "(= x 38) (= x 34) (= x 36)")
+    (list "quote dollar" "(= x 39) (= x 34) (= x 36)" "(= x 39) (= x 34) (= x 37)")
+    (list "escape dollar" "(or (= x 10) (= x 13) (= x 9) (= x 92) (= x 34) (= x 36))"
+      "(or (= x 10) (= x 13) (= x 9) (= x 92) (= x 34))")
+    (list "escape newline" "((= x 10) 110)" "((= x 10) 114)")
+    (list "escape carriage return" "((= x 13) 114)" "((= x 13) 110)")
+    (list "escape tab" "((= x 9) 116)" "((= x 9) 110)")
+    (list "line terminator" "(put o4 (fx- (fx+ w sz) 1) 10)" "(put o4 (fx- (fx+ w sz) 1) 13)")
+    (list "key separator" "(put (copy o w k kp kn) (fx+ w kn) 61)" "(put (copy o w k kp kn) (fx+ w kn) 58)")
+    (list "closing quote" "(put o3 (fx- (fx+ w sz) 2) 34)" "(put o3 (fx- (fx+ w sz) 2) 39)")
+    (list "emitter NUL" "((or (= (b v p) 0) (= (b v p) 127)\n               (and (fx< (b v p) 32) (not (or (= (b v p) 9) (= (b v p) 10) (= (b v p) 13)))))"
+      "((or (= (b v p) 127)\n               (and (> (b v p) 0) (fx< (b v p) 32) (not (or (= (b v p) 9) (= (b v p) 10) (= (b v p) 13)))))")
+    (list "wire size" "(extra (if (and (>= sz 0) (= (fxand sz 1) 1)) 4 2))" "(extra (if (and (>= sz 0) (= (fxand sz 1) 1)) 5 2))")))
+
+;; Boundary faults must be killed by real non-NUL subranges and R2 assertions.
+(def- boundary-faults () -> (list (list str))
+  (list
+    (list "export cut" "(>= (fx- e p) 7)" "(>= (fx- e p) 6)")
+    (list "BOM cut" "(>= (fx- e s) 3)" "(>= (fx- e s) 2)")
+    (list "CRLF cut" "(<= (fx- e p) 1) (not (= (b v (fx+ p 1)) 10))" "(<= (fx- e p) 0) (not (= (b v (fx+ p 1)) 10))")
+    (list "dollar cut" "(and (= (b v p) 36) (> (fx- e p) 1)" "(and (= (b v p) 36) (> (fx- e p) 0)")
+    (list "bare escape cut" "((<= (fx- e p) 1) (fail m w -8 e))" "((<= (fx- e p) 0) (fail m w -8 e))")
+    (list "escape budget classification" "(if (esc? (b v p)) -12 -8)" "(if (esc? (b v p)) -8 -12)")
+    (list "escape parity" "(escaped? v (fx- p 1) s (not odd))" "(escaped? v (fx- p 1) s odd)")
+    (list "escape precedence" "((not (esc? (b v (fx+ p 1)))) (fx- -1 (fx+ p 1)))\n             ((>= (fx+ (fx- p s) 1) cap)"
+      "((not (esc? (b v (fx+ p 1)))) (fx- -1 p))\n             ((>= (fx+ (fx- p s) 1) cap)")
+    (list "escaped dollar misclassified" "((and (= q 34) (escaped? v p s nil))" "((and (= q 34) nil)")
+    (list "export tab" "(= (b v (fx+ p 6)) 32)" "(ws? (b v (fx+ p 6)))")
+    (list "key at" "(or (= x 95) (and (>= x 65)" "(or (= x 64) (= x 95) (and (>= x 65)")
+    (list "key bracket" "(<= x 90)" "(<= x 91)")
+    (list "key brace" "(<= x 122)" "(<= x 123)")
+    (list "key slash" "(or (= x 95) (and (>= x 65)" "(or (= x 47) (= x 95) (and (>= x 65)")
+    (list "key colon" "(or (= x 95) (and (>= x 65)" "(or (= x 58) (= x 95) (and (>= x 65)")
+    (list "key backtick" "(or (= x 95) (and (>= x 65)" "(or (= x 96) (= x 95) (and (>= x 65)")
+    (list "key high bit" "(or (= x 95) (and (>= x 65)" "(or (>= x 128) (= x 95) (and (>= x 65)")
+    (list "double zero escape" "(or (= x 110) (= x 114)" "(or (= x 48) (= x 110) (= x 114)")
+    (list "bare n escape" "(or (= x 39) (= x 34) (= x 96)" "(or (= x 110) (= x 39) (= x 34) (= x 96)")
+    (list "bare t escape" "(or (= x 39) (= x 34) (= x 96)" "(or (= x 116) (= x 39) (= x 34) (= x 96)")
+    (list "writer CTL31" "(and (fx< (b v p) 32) (not (or (= (b v p) 9) (= (b v p) 10) (= (b v p) 13))))"
+      "(and (fx< (b v p) 31) (not (or (= (b v p) 9) (= (b v p) 10) (= (b v p) 13))))")
+    (list "prefix quoted escape" "(and (= phase 34) (= (b v p) 92) (> (fx- e p) 1))"
+      "(and (= phase 39) (= (b v p) 92) (> (fx- e p) 1))")
+    (list "prefix single multiline" "(or (= phase 34) (= phase 39))" "(= phase 34)")
+    (list "prefix double multiline" "(or (= phase 34) (= phase 39))" "(= phase 39)")
+    (list "prefix comment quotes" "(if (= (b v a) 35) 3 0)" "(if (= (b v a) 35) 34 0)")
+    (list "duplicate export key" "(k (if (export? v a e) (skip-ws v (fx+ a 7) e (fx- e (fx+ a 7))) a))" "(k a)")
+    (list "duplicate precedence" "((>= count ec)" "((and (>= count ec) (not (flag? f 16)))")
+    (list "duplicate offset" "(write-meta m 0 0 0 0 0 0 0 0 f -13 ks)" "(write-meta m 0 0 0 0 0 0 0 0 f -13 a)")
+    (list "CRLF next position" "((= (b v p) 13) (fx+ p 2))" "((= (b v p) 13) (fx+ p 1))")
+    (list "LF next position" "(t (fx+ p 1))))\n  ;; Store all ten" "(t (fx+ p 2))))\n  ;; Store all ten")
+    (list "inline comment cursor" "(mput (mput m (fx+ w 3) last) (fx+ w 5) (after-line v ce e))"
+      "(mput (mput m (fx+ w 3) last) (fx+ w 5) ce)")
+    (list "scanner EOF comment count" "(write-meta m w -1 -1 -1 -1 0 e comments 0 1 e)" "(write-meta m w -1 -1 -1 -1 0 e 0 0 1 e)")
+    (list "combined flags refusal" "(and (>= f 0) (<= f 31))" "(and (>= f 0) (<= f 30))")
+    (list "scanner applies duplicate bit" "(next v p e f (fx- e s) (fx- e s) 0 m w (fx- e p))"
+      "(if (flag? f 16) (fail m w -13 p) (next v p e f (fx- e s) (fx- e s) 0 m w (fx- e p)))")))
+
+;; Refuse missing or multi-site needles instead of silently testing a no-op.
+(def- patched ((src str) (old str) (new str)) -> str
+  (let ((p (string-find src old 0)))
+    (if (or (fx< p 0) (>= (string-find src old (fx+ p 1)) 0))
+      (error "mutation needle is not unique") (s/replace-all src old new))))
+;; Read a required GC metric and fail closed if the runtime omitted it.
+(def- metric ((out str)) -> i64
+  (let ((p (string-find out "ALLOC_BYTES=" 0)))
+    (if (fx< p 0) -1
+      (let* ((a (fx+ p 12)) (end (string-find out " " a))
+             (n (s/parse-uint (sub out a (if (fx< end 0) (len out) end)))))
+        (if (null n) -1 n)))))
+;; Compile and run one pristine contract-checked GC64K baseline.
+(def- gc-mode ((alien str) (repo str) (tmp str) (opt str)) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp (cat "gc" opt)))
+         (r (sh/exec-timeout 60 nil
+              (list alien opt "--no-cache" "--strict-types" "--caps" "none" "--check-contracts"
+                    "--lib-dir" (sh/path-join repo "lib") "--file"
+                    (sh/path-join repo "tests/stdlib/checked/data/dotenv_checked_test.aln") "--bin" bin) "")))
+    (if (not (= (at r 0) 0)) (progn (print-err (cat (at r 1) (at r 2))) 1)
+      (let* ((baseline (sh/exec-timeout 60 nil (list bin "--call" "main") ""))
+             (r0 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(0)") ""))
+             (r1 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe" "--args" "(10000)") ""))
+             (a0 (metric (cat (at r0 1) (at r0 2)))) (a1 (metric (cat (at r1 1) (at r1 2)))))
+        (if (and (= (at baseline 0) 0)
+                 (equal (s/trim (at baseline 1)) "\"DOTENV_CHECKED_OK ALL_TESTS_PASSED\"")
+                 (= (at r0 0) 0) (= (at r1 0) 0) (equal (s/trim (at r0 1)) "0")
+                 (equal (s/trim (at r1 1)) "0") (> a0 0) (= a0 a1))
+          (progn (print (cat "DOTENV_GC " opt " alloc0=" (str a0) " alloc10000=" (str a1) " delta=0 B")) 0)
+          (progn (print-err (cat "FAIL dotenv baseline/GC " opt " " (str a0) " -> " (str a1)
+                                "\n" (at baseline 1) (at baseline 2))) 1))))))
+;; One compiled production fault must trigger an ordinary suite assertion.
+(def- killed? ((alien str) (repo str) (tmp str) (src str) (fault (list str))) -> bool (!io !fs !exec)
+  (let* ((file (sh/path-join tmp "dotenv_checked.aln")) (bin (sh/path-join tmp "mutant"))
+         (_ (write-file file (patched src (nth 1 fault) (nth 2 fault))))
+         (r (sh/exec-timeout 60 nil (list alien "-O2" "--no-cache" "--strict-types" "--caps" "none"
+                    "--lib-dir" tmp "--file" (sh/path-join repo "tests/stdlib/checked/data/dotenv_checked_test.aln") "--bin" bin) "")))
+    (if (not (= (at r 0) 0))
+      (progn (print-err (cat "FAIL mutant compilation: " (car fault) "\n" (at r 1) (at r 2))) nil)
+      (let ((run (sh/exec-timeout 30 nil (list bin "--call" "main") "")))
+        (if (and (not (= (at run 0) 0)) (s/contains (cat (at run 1) (at run 2)) "FAIL "))
+          (progn (print (cat "KILLED " (car fault))) t)
+          (progn (print-err (cat "FAIL surviving mutant: " (car fault) "\n" (at run 1) (at run 2))) nil))))))
+;; Require 100% of the declared faults, with no silent exclusions or weak floor.
+(def- kill-loop ((alien str) (repo str) (tmp str) (src str) (fs (list (list str))) (kills i64) (misses i64)) -> i64 (!io !fs !exec)
+  (cond
+    ((null fs)
+     (let ((total (fx+ kills misses)))
+       (if (and (>= total 48) (= kills total) (= misses 0))
+         (progn (print (cat "DOTENV_MUTATIONS killed=" (str kills) "/" (str total) " (100%); exclusions=0")) 0)
+         (progn (print-err (cat "FAIL dotenv mutations killed=" (str kills) "/" (str total) " misses=" (str misses))) 1))))
+    ((killed? alien repo tmp src (car fs)) (kill-loop alien repo tmp src (cdr fs) (fx+ kills 1) misses))
+    (t (kill-loop alien repo tmp src (cdr fs) kills (fx+ misses 1)))))
+;; Runner supplies absolute compiler, repository and isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (not (= (len args) 3)) (progn (print-err "usage: run_dotenv_mutations.aln ALIEN REPO TMP") 2)
+      (let* ((alien (car args)) (repo (nth 1 args)) (tmp (sh/path-join (nth 2 args) "dotenv-mutations"))
+             (_ (sh/mkdir-p tmp))
+             (src (read-file (sh/path-join repo "lib/checked_data_mods/dotenv_checked.aln")))
+             (gc (fx+ (gc-mode alien repo tmp "-O1") (gc-mode alien repo tmp "-O2")))
+             (mut (if (= gc 0) (kill-loop alien repo tmp src (append (core-faults) (boundary-faults)) 0 0) 1)))
+        (if (= (fx+ gc mut) 0) (progn (print "DOTENV_EVIDENCE_OK") 0) 1)))))

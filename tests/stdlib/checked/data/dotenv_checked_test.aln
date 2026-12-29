@@ -1,0 +1,522 @@
+;;; Strict dotenv wire grammar, absolute offsets, untouched caller refusals,
+;;; scanner canaries, reusable metadata, independent canonical wire oracles,
+;;; decoded round trips and zero-GC hot-path probe. No effects or imports beyond
+;;; the production codec; mutation drivers must fail actual assertions.
+(import dotenv_checked :as dc)
+
+;; Numeric failures identify the exact assertion that kills a production mutant.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Boolean assertions do not allocate on the success path.
+(def- yes! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+;; Compare exact bytes, never pointer identity.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (yes! name (equal got want)))
+;; Build byte fixtures with an affine buffer, outside all GC probes.
+(def- bytes-loop ((s str) (p i64) (o !u8-vec)) -> !u8-vec
+  (if (>= p (len s)) o (bytes-loop s (fx+ p 1) (u8-vec-set o p (byte s p)))))
+;; Convert an independent string oracle to wire bytes.
+(def- bytes ((s str)) -> u8-vec (bytes-loop s 0 (u8-vec-make (len s) 0)))
+;; Freeze a wire span only in the allocating test shell.
+(def- text-loop ((v &u8-vec) (p i64) (e i64) (o !strbuf)) -> str
+  (if (>= p e) (strbuf-to-str o) (text-loop v (fx+ p 1) e (strbuf-push-byte! o (u8-vec-ref v p)))))
+;; Exact wire span text, including embedded control bytes.
+(def- text ((v &u8-vec) (p i64) (e i64)) -> str (text-loop v p e (strbuf-new (fx- e p))))
+;; Assert a whole metadata range is an unchanged canary or reset counter.
+(def- slots! ((m &i64-vec) (p i64) (e i64) (want i64)) -> i64
+  (if (>= p e) 0 (progn (eq! "meta slot" (i64-vec-ref m p) want) (slots! m (fx+ p 1) e want))))
+;; Every refused wire emission must leave every byte untouched.
+(def- canary! ((v &u8-vec) (p i64) (e i64)) -> i64
+  (if (>= p e) 0 (progn (eq! "wire canary" (u8-vec-ref v p) 170) (canary! v (fx+ p 1) e))))
+;; Validate a fixture under explicit budgets and flags.
+(def- rc ((s str) (ec i64) (kc i64) (vc i64) (f i64)) -> i64
+  (let ((v (bytes s))) (dc/dotenv-validate v 0 (u8-vec-len v) ec kc vc f)))
+;; Generous fixture budgets let the grammar decide.
+(def- ok ((s str) (f i64)) -> i64 (eq! "valid grammar" (rc s 100 100 1000 f) 0))
+;; Follow successful entries until the scanner reaches a grammar refusal.
+(def- scan-refusal ((v &u8-vec) (s i64) (e i64) (f i64) (m !i64-vec)) -> !i64-vec
+  (let (((a !i64-vec) (dc/dotenv-next-entry-into v s e f m 2)))
+    (if (= (i64-vec-ref a 10) 0)
+      (let ((np (i64-vec-ref a 7)))
+        (if (> np s) (scan-refusal v np e (fxand f 23) a) (error "FAIL scanner progress"))) a)))
+;; Every wire error is tested at zero/nonzero source start and scanner wp=2.
+;; Non-NUL prefix/suffix sentinels catch accidental reads beyond cut spans.
+(def- failure ((s str) (ec i64) (kc i64) (vc i64) (f i64) (code i64) (off i64)) -> i64
+  (let* ((v (bytes (cat "!" (bytes-byte 255) s "!")))
+         (e (fx+ 2 (len s)))
+         ((m !i64-vec) (dc/dotenv-validate-into v 2 e ec kc vc f (i64-vec-make 12 77))))
+    (progn
+      (eq! "refusal rc" (dc/dotenv-meta-rc m) code)
+      (eq! "absolute offset" (i64-vec-ref m 9) (fx+ 2 off))
+      (eq! "refusal flags" (i64-vec-ref m 7) f)
+      (slots! m 0 7 0) (slots! m 10 12 77)
+      (eq! "numeric refusal" (rc s ec kc vc f) code)
+      (yes! "invalid predicate" (not (dc/dotenv-valid? v 2 e ec kc vc f)))
+      (if (or (= code -10) (= code -11) (= code -12) (= code -13)) 0
+        (let (((scan !i64-vec) (scan-refusal v 2 e f (i64-vec-make 14 77))))
+          (progn (eq! "scanner refusal" (i64-vec-ref scan 10) code)
+                 (eq! "scanner offset" (i64-vec-ref scan 11) (fx+ 2 off))
+                 (slots! scan 0 2 77) (slots! scan 2 10 0) (slots! scan 12 14 77))))
+      0)))
+;; Independent scanner oracles use relative byte positions, raw text and cursors.
+(struct Span (key-off i64) (key str) (value-off i64) (width i64) (value str) (quote i64) (next i64))
+;; One regression table owns flags, raw-value budgets, refusals and scanner spans.
+(struct Row (name str) (wire str) (flags i64) (cap i64) (code i64) (off i64) (max-value i64) (spans (list Span)))
+;; Walk exact entry oracles, checking absolute spans, raw lengths/text and canaries.
+(def- scan-row-spans ((name str) (v &u8-vec) (start i64) (p i64) (end i64) (f i64) (xs (list Span))) -> i64
+  (if (null xs) p
+    (let* ((x (car xs))
+           ((m !i64-vec) (dc/dotenv-next-entry-into v p end f (i64-vec-make 14 77) 2)))
+      (progn
+        (eq! name (i64-vec-ref m 10) 0)
+        (eq! "row key start" (i64-vec-ref m 2) (fx+ start (span-key-off x)))
+        (eq! "row key end" (i64-vec-ref m 3) (fx+ start (fx+ (span-key-off x) (len (span-key x)))))
+        (str! "row key text" (text v (i64-vec-ref m 2) (i64-vec-ref m 3)) (span-key x))
+        (eq! "row value start" (i64-vec-ref m 4) (fx+ start (span-value-off x)))
+        (eq! "row value end" (i64-vec-ref m 5) (fx+ start (fx+ (span-value-off x) (span-width x))))
+        (eq! "row value length" (fx- (i64-vec-ref m 5) (i64-vec-ref m 4)) (span-width x))
+        (str! "row value text" (text v (i64-vec-ref m 4) (i64-vec-ref m 5)) (span-value x))
+        (eq! "row quote" (i64-vec-ref m 6) (span-quote x))
+        (eq! "row cursor" (i64-vec-ref m 7) (fx+ start (span-next x)))
+        (eq! "row scanner offset" (i64-vec-ref m 11) end)
+        (slots! m 0 2 77) (slots! m 12 14 77)
+        (scan-row-spans name v start (i64-vec-ref m 7) end (fxand f 23) (cdr xs))))))
+;; Run each row at start=0 and start=2; non-NUL sentinels surround the cut span.
+(def- row-at ((x Row) (start i64)) -> i64
+  (let* ((prefix (if (= start 0) "" (cat "!" (bytes-byte 255))))
+         (v (bytes (cat prefix (row-wire x) "!" (bytes-byte 254))))
+         (end (fx+ start (len (row-wire x))))
+         ((m !i64-vec) (dc/dotenv-validate-into v start end 100 100 (row-cap x) (row-flags x) (i64-vec-make 12 77)))
+         (p (scan-row-spans (row-name x) v start start end (row-flags x) (row-spans x))))
+    (progn
+      (eq! (row-name x) (dc/dotenv-meta-rc m) (row-code x))
+      (eq! "row absolute offset" (i64-vec-ref m 9) (fx+ start (row-off x)))
+      (eq! "row flags" (i64-vec-ref m 7) (row-flags x))
+      (eq! "row numeric" (dc/dotenv-validate v start end 100 100 (row-cap x) (row-flags x)) (row-code x))
+      (yes! "row predicate" (= (if (dc/dotenv-valid? v start end 100 100 (row-cap x) (row-flags x)) 1 0)
+                              (if (= (row-code x) 0) 1 0)))
+      (eq! "row greatest value length" (i64-vec-ref m 5) (row-max-value x))
+      (slots! m 10 12 77)
+      (if (= (row-code x) 0) (eq! "row entry count" (i64-vec-ref m 0) (len (row-spans x))) (slots! m 0 7 0))
+      (let* (((scan !i64-vec) (scan-refusal v p end (if (= p start) (row-flags x) (fxand (row-flags x) 23)) (i64-vec-make 14 77)))
+             (grammar-error (and (< (row-code x) 0) (not (or (= (row-code x) -12) (= (row-code x) -13))))))
+        (progn
+          (eq! "row scanner result" (i64-vec-ref scan 10) (if grammar-error (row-code x) 1))
+          (eq! "row scanner absolute offset" (i64-vec-ref scan 11) (if grammar-error (fx+ start (row-off x)) end))
+          (slots! scan 0 2 77) (slots! scan 12 14 77)
+          (if grammar-error (slots! scan 2 10 0) (progn (slots! scan 2 6 -1) (eq! "row EOF cursor" (i64-vec-ref scan 7) end)))))
+      0)))
+;; Every regression row must execute at both source starts, without exclusions.
+(def- rows ((xs (list Row))) -> i64
+  (if (null xs) 0 (progn (row-at (car xs) 0) (row-at (car xs) 2) (rows (cdr xs)))))
+;; Literal backslashes stay doubled in source; LF/TAB/CTL bytes are real bytes.
+(def- regressions () -> i64
+  (rows (list
+    (make-row "duplicate single literal backslash" "A='\\'\nB=1\nC='q'\nB=2" 16 100 -13 16 0
+      (list (make-span 0 "A" 3 1 "\\" 1 6) (make-span 6 "B" 8 1 "1" 0 10)
+            (make-span 10 "C" 13 1 "q" 1 16) (make-span 16 "B" 18 1 "2" 0 19)))
+    (make-row "duplicate bare escaped quote" "A=x\\'\nB=1\nB=2" 16 100 -13 10 0
+      (list (make-span 0 "A" 2 3 "x\\'" 0 6) (make-span 6 "B" 8 1 "1" 0 10) (make-span 10 "B" 12 1 "2" 0 13)))
+    (make-row "duplicate comment quote" "# A='\nB=1\nB=2" 16 100 -13 10 0
+      (list (make-span 6 "B" 8 1 "1" 0 10) (make-span 10 "B" 12 1 "2" 0 13)))
+    (make-row "multiline after tab" "A=\t'\nB=1\n'\nB=2" 18 100 0 14 5
+      (list (make-span 0 "A" 4 5 "\nB=1\n" 1 11) (make-span 11 "B" 13 1 "2" 0 14)))
+    (make-row "multiline after space" "A= '\nB=1\n'\nB=2" 18 100 0 14 5
+      (list (make-span 0 "A" 4 5 "\nB=1\n" 1 11) (make-span 11 "B" 13 1 "2" 0 14)))
+    (make-row "control after LF" (cat "\n" (bytes-byte 1)) 0 100 -6 1 0 nil)
+    (make-row "control quoted comment" (cat "A='x' #" (bytes-byte 1)) 0 100 -6 7 0 nil)
+    (make-row "control quoted tail" (cat "A='x'" (bytes-byte 1)) 0 100 -6 5 0 nil)
+    (make-row "control bare comment" (cat "A=x #" (bytes-byte 1)) 0 100 -6 5 0 nil)
+    (make-row "control before equals" (cat "A " (bytes-byte 1) "=x") 0 100 -6 2 0 nil)
+    (make-row "bare escaped hash limit" "A=\\#" 0 1 -12 3 0 (list (make-span 0 "A" 2 2 "\\#" 0 4)))
+    (make-row "single literal escape limit" "A='\\x'" 0 1 -12 4 0 (list (make-span 0 "A" 3 2 "\\x" 1 6)))
+    (make-row "escaped physical LF" "A=\"\\\nx\"" 0 100 -14 4 0 nil)
+    (make-row "escaped control" (cat "A=\"\\" (bytes-byte 1) "\"") 0 100 -6 4 0 nil)
+    (make-row "bare escaped TAB" "A=\\\t" 0 100 0 4 2 (list (make-span 0 "A" 2 2 "\\\t" 0 4)))
+    (make-row "escaped space preserves hash" "A=\\ #x" 0 100 0 6 4 (list (make-span 0 "A" 2 4 "\\ #x" 0 6)))
+    (make-row "escaped trailing space" "A=x\\ " 0 100 0 5 3 (list (make-span 0 "A" 2 3 "x\\ " 0 5)))
+    (make-row "greatest value not last" "A=xyz\nB=x" 0 100 0 9 3
+      (list (make-span 0 "A" 2 3 "xyz" 0 6) (make-span 6 "B" 8 1 "x" 0 9)))
+    (make-row "malformed BOM" (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 192) "A=x") 8 100 -4 0 0 nil))))
+;; Pin every public diagnostic, especially missing equals, against literal text.
+(def- diagnostics () -> i64
+  (progn
+    (str! "diagnostic 0" (dc/dotenv-err-msg 0) "ok")
+    (str! "diagnostic -1" (dc/dotenv-err-msg -1) "bad caller arguments")
+    (str! "diagnostic -2" (dc/dotenv-err-msg -2) "BOM forbidden")
+    (str! "diagnostic -3" (dc/dotenv-err-msg -3) "export forbidden")
+    (str! "diagnostic -4" (dc/dotenv-err-msg -4) "invalid key")
+    (str! "diagnostic -5" (dc/dotenv-err-msg -5) "missing equals")
+    (str! "diagnostic -6" (dc/dotenv-err-msg -6) "forbidden control or bare CR")
+    (str! "diagnostic -7" (dc/dotenv-err-msg -7) "invalid quote or tail")
+    (str! "diagnostic -8" (dc/dotenv-err-msg -8) "invalid escape")
+    (str! "diagnostic -9" (dc/dotenv-err-msg -9) "interpolation forbidden")
+    (str! "diagnostic -10" (dc/dotenv-err-msg -10) "entry budget exceeded")
+    (str! "diagnostic -11" (dc/dotenv-err-msg -11) "key budget exceeded")
+    (str! "diagnostic -12" (dc/dotenv-err-msg -12) "value budget exceeded")
+    (str! "diagnostic -13" (dc/dotenv-err-msg -13) "duplicate key")
+    (str! "diagnostic -14" (dc/dotenv-err-msg -14) "multiline forbidden")
+    0))
+;; Core identifier, whitespace, comment, quoting and escape grammar.
+(def- grammar () -> i64
+  (progn
+    (ok "" 0) (ok " \t\n\r\n# comment\n" 0)
+    (ok "_AZaz09=\nA=\nB=''\nC=\"\"" 0)
+    (ok " A \t=\t plain  \t# comment\nB=a#b\nC=# empty\n" 0)
+    (ok "A='literal \\ $VAR ${X} # `id` \"' # tail\n" 0)
+    (ok "A=\"a\\n\\r\\t\\\\\\\"\\$VAR\"\t# comment\r\n" 0)
+    (ok "A=a\\\"b\\'c\\`d\\$VAR\\#x\\\\z\\ y" 0)
+    (ok "export A=x\nexport   _B9='y'\n" 1)
+    (ok "export=ordinary\nexported=ordinary\n" 0)
+    (ok "A=$VAR\nB=${VAR}\nC=\"$VAR ${VAR}\"\n" 4)
+    (ok "A=$\nB=$9\nC=cost$-literal\n" 0)
+    (ok "A='line1\nline2'\nB=\"line1\r\nline2\"\n" 2)
+    (ok (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "A=x\n") 8)
+    (ok "A=1\nA=2\n" 0) (ok "A=1\na=2\n" 16)
+    (ok "A='x\nB=fake\ny'\nB=real\n" 18)
+    (ok "# A=fake\nA=real\n" 16)
+    (failure (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "A=x") 100 100 100 0 -2 0)
+    (failure "export A=x" 100 100 100 0 -3 0)
+    (failure "1BAD=x" 100 100 100 0 -4 0)
+    (failure "=x" 100 100 100 0 -4 0)
+    (failure "A-B=x" 100 100 100 0 -4 1)
+    (failure "A.B=x" 100 100 100 0 -4 1)
+    (failure "@=x" 100 100 100 0 -4 0) (failure "A@=x" 100 100 100 0 -4 1)
+    (failure "[=x" 100 100 100 0 -4 0) (failure "A[=x" 100 100 100 0 -4 1)
+    (failure "{=x" 100 100 100 0 -4 0) (failure "A{=x" 100 100 100 0 -4 1)
+    (failure "/=x" 100 100 100 0 -4 0) (failure "A/=x" 100 100 100 0 -4 1)
+    (failure ":=x" 100 100 100 0 -4 0) (failure "A:=x" 100 100 100 0 -4 1)
+    (failure "`=x" 100 100 100 0 -4 0) (failure "A`=x" 100 100 100 0 -4 1)
+    (failure (cat (bytes-byte 128) "=x") 100 100 100 0 -4 0)
+    (failure (cat "A" (bytes-byte 255) "=x") 100 100 100 0 -4 1)
+    (failure "export\tA=x" 100 100 100 1 -5 7)
+    (failure "A B=x" 100 100 100 0 -5 2)
+    (failure "A" 100 100 100 0 -5 1)
+    (failure "A\n" 100 100 100 0 -5 1)
+    (failure "export " 100 100 100 1 -4 7)
+    (failure (cat "A=" (bytes-byte 0)) 100 100 100 0 -6 2)
+    (failure (cat "A='a" (bytes-byte 0) "'") 100 100 100 0 -6 4)
+    (failure (cat "A=\"a" (bytes-byte 0) "\"") 100 100 100 0 -6 4)
+    (failure "A=x\r" 100 100 100 0 -6 3)
+    (failure (cat "# comment" (bytes-byte 1)) 100 100 100 0 -6 9)
+    (failure "A=un\"quoted" 100 100 100 0 -7 4)
+    (failure "A=un'quoted" 100 100 100 0 -7 4)
+    (failure "A=`id`" 100 100 100 0 -7 2)
+    (failure "A='unclosed" 100 100 100 0 -7 11)
+    (failure "A=\"unclosed" 100 100 100 0 -7 11)
+    (failure "A='x'bad" 100 100 100 0 -7 5)
+    (failure "A=\"x\" bad" 100 100 100 0 -7 6)
+    (failure "A=\"\\x\"" 100 100 100 0 -8 4)
+    (failure "A=\"\\'\"" 100 100 100 0 -8 4)
+    (failure "A=bad\\x" 100 100 100 0 -8 6)
+    (failure "A=\\n" 100 100 100 0 -8 3)
+    (failure "A=\\t" 100 100 100 0 -8 3)
+    (failure "A=\"\\0\"" 100 100 100 0 -8 4)
+    (failure "A=bad\\" 100 100 100 0 -8 6)
+    (failure "A=\"bad\\" 100 100 100 0 -7 7)
+    (failure "A=$VAR" 100 100 100 0 -9 2)
+    (failure "A=${VAR}" 100 100 100 0 -9 2)
+    (failure "A=\"$VAR\"" 100 100 100 0 -9 3)
+    (failure "A='a\nb'" 100 100 100 0 -14 4)
+    (failure "A=\"a\r\nb\"" 100 100 100 0 -14 4)
+    ;; No global prescan: a later NUL cannot replace an earlier syntax failure.
+    (failure (cat "1=x\nA=" (bytes-byte 0)) 100 100 100 0 -4 0)
+    (failure "A=\"\\x\"\n1BAD=x" 100 100 100 0 -8 4)
+    0))
+;; Count and raw-length budgets use max+1 boundaries, zero and extreme integers.
+(def- budgets () -> i64
+  (progn
+    (eq! "exact budgets" (rc "AB=xy\nCD='zw'\n" 2 2 2 0) 0)
+    (failure "AB=x" 1 1 10 0 -11 1)
+    (failure "A=xy" 1 1 1 0 -12 3)
+    (failure "A='xy'" 1 1 1 0 -12 4)
+    (failure "A=\"\\n\"" 1 1 1 0 -12 4)
+    (eq! "escape raw bytes" (rc "A=\"\\n\"" 1 1 2 0) 0)
+    (failure "A=\"\\x\"" 1 1 1 0 -8 4)
+    (failure "A=\"\\x\"" 1 1 2 0 -8 4)
+    (failure "A=\\x" 1 1 1 0 -8 3)
+    (failure "A=\\x" 1 1 2 0 -8 3)
+    (failure "A=\"\\$X\"" 1 1 1 0 -12 4)
+    (failure "A=\"\\$X\"" 1 1 2 0 -12 5)
+    (eq! "escaped dollar is not interpolation" (rc "A=\"\\$X\"" 1 1 3 0) 0)
+    (failure "A=\"\\$\"" 1 1 1 0 -12 4)
+    (eq! "escaped dollar exact budget" (rc "A=\"\\$\"" 1 1 2 0) 0)
+    (failure "A=\"\\\\$X\"" 1 1 2 0 -9 5)
+    (failure "A=\"\\\\\\$X\"" 1 1 3 0 -12 6)
+    (failure "A=\"\\\\\\x\"" 1 1 3 0 -8 6)
+    (failure "A=\"\\\\\\x\"" 1 1 4 0 -8 6)
+    (failure "A=\"x\\x\"" 1 1 2 0 -8 5)
+    (failure "A=\"x\\x\"" 1 1 3 0 -8 5)
+    (failure "A=\"\\\\\\\\$X\"" 1 1 4 0 -9 7)
+    (failure "A=\"x\\$X\"" 1 1 2 0 -12 5)
+    (failure "A=\"x\\$X\"" 1 1 3 0 -12 6)
+    (eq! "trim not budgeted" (rc "A=x   # tail\n" 1 1 1 0) 0)
+    (failure "A=x  y" 1 1 1 0 -12 3)
+    (failure "A=x\n# c\nB=y" 1 10 10 0 -10 8)
+    (failure "# c\nA=x" 0 10 10 0 -10 4)
+    (failure "A=x" 1 0 10 0 -11 0)
+    (failure "A=x" 1 10 0 0 -12 2)
+    (eq! "zero empty value" (rc "A=\nB=''\nC=\"\"" 3 1 0 0) 0)
+    (eq! "zero empty doc" (rc "# c\n\n" 0 0 0 0) 0)
+    (eq! "extreme budgets" (rc "A=x" 1152921504606846975 1152921504606846975 1152921504606846975 0) 0)
+    (failure "A=x\nA=y" 10 10 10 16 -13 4)
+    (failure "A=x\nexport A=y" 10 10 10 17 -13 11)
+    (failure "# c\nA=x\n# c\nA=y" 10 10 10 16 -13 12)
+    (ok "AA=x\nA=y\nAB=z\n" 16)
+    (ok "A=\\\"\\'\\\\\nB=real" 16)
+    (ok "A=\"\\\"\\\\\"\nB=real" 16)
+    (ok "# ' \" B=1\nA=x\nB=real" 16)
+    (ok "A='x' # \" B=1\nB=real" 16)
+    (ok "A=\"x\nB=1\ny\"\nB=real" 18)
+    (ok "A=\"x\\\"\nB=1\ny\"\nB=real" 18)
+    (failure "A='\\'\nA=2" 10 10 100 16 -13 6)
+    (failure "A=\"\\\"\\\\\"\nA=2" 10 10 100 16 -13 9)
+    (failure "A=\\\"\\'\\\\\nA=2" 10 10 100 16 -13 9)
+    (failure "A='x' # \"\nA=2" 10 10 100 16 -13 10)
+    (failure "export A=1\nA=2" 10 10 100 17 -13 11)
+    (failure "A=1\nA=\"\\x\"" 10 10 100 16 -13 4)
+    (failure "A=1\nA=2" 1 10 100 16 -10 4)
+    (failure "A=1\n1BAD=x" 1 10 100 16 -10 4)
+    (failure "A=1\nexport A=2" 1 10 100 16 -3 4)
+    (eq! "flag export" (dc/FLAG_ALLOW_EXPORT_PREFIX) 1)
+    (eq! "flag multiline" (dc/FLAG_ALLOW_MULTILINE_QUOTED) 2)
+    (eq! "flag interpolation" (dc/FLAG_ALLOW_INTERPOLATION) 4)
+    (eq! "flag BOM" (dc/FLAG_ALLOW_UTF8_BOM) 8)
+    (eq! "flag duplicate" (dc/FLAG_FORBID_DUPLICATE_KEYS) 16)
+    0))
+;; Caller refusals must not trip contracts or erase previous valid metadata.
+(def- bad-args ((s i64) (e i64) (ec i64) (kc i64) (vc i64) (f i64)) -> i64
+  (let* ((v (bytes "A=x"))
+         ((m !i64-vec) (dc/dotenv-validate-into v s e ec kc vc f (i64-vec-make 12 77))))
+    (progn (eq! "bad preflight" (dc/dotenv-validate-check v s e ec kc vc f 12) -1)
+           (eq! "bad numeric" (dc/dotenv-validate v s e ec kc vc f) -1)
+           (slots! m 0 12 77))))
+;; Check all short metadata lengths, for both streaming and whole-doc entrypoints.
+(def- shorts ((n i64)) -> i64
+  (if (>= n 10) 0
+    (let* ((v (bytes "A=x"))
+           ((m !i64-vec) (dc/dotenv-validate-into v 0 3 10 10 10 0 (i64-vec-make n 77)))
+           ((s !i64-vec) (dc/dotenv-next-entry-into v 0 3 0 (i64-vec-make n 77) 0)))
+      (progn (eq! "short preflight" (dc/dotenv-validate-check v 0 3 10 10 10 0 n) -1)
+             (eq! "short meta rc" (dc/dotenv-meta-rc m) -1)
+             (slots! m 0 n 77) (slots! s 0 n 77) (shorts (fx+ n 1))))))
+;; Scanner invalid ranges and wp never consume the destination canaries.
+(def- bad-scan ((s i64) (e i64) (f i64) (w i64)) -> i64
+  (let* ((v (bytes "A=x"))
+         ((m !i64-vec) (dc/dotenv-next-entry-into v s e f (i64-vec-make 12 77) w)))
+    (progn (eq! "scanner preflight" (dc/dotenv-next-entry-check v s e f 12 w) -1) (slots! m 0 12 77))))
+;; Explicit boundary caller suite, including extreme fixnum limits.
+(def- callers () -> i64
+  (progn
+    (bad-args -1 3 10 10 10 0) (bad-args 0 4 10 10 10 0) (bad-args 2 1 10 10 10 0)
+    (bad-args 0 3 -1 10 10 0) (bad-args 0 3 10 -1 10 0) (bad-args 0 3 10 10 -1 0)
+    (bad-args 0 3 10 10 10 32) (bad-args 0 3 10 10 10 -1)
+    (bad-args 1152921504606846975 1152921504606846975 10 10 10 0)
+    (bad-args -1152921504606846976 0 10 10 10 0)
+    (bad-scan 0 3 0 -1) (bad-scan 0 3 0 3) (bad-scan -1 3 0 0)
+    (bad-scan 0 4 0 0) (bad-scan 2 1 0 0) (bad-scan 0 3 32 0)
+    (bad-scan 0 3 0 1152921504606846975) (shorts 0)
+    0))
+;; Validate/scanner reuse cycles reset all ten slots on success and mid-refusal.
+(def- metadata () -> i64
+  (let* ((v (bytes (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)
+                       "# comment\nexport ABC='xy'\nB=\"z\"\n\nC=long\n")))
+         (n (u8-vec-len v))
+         ((a !i64-vec) (dc/dotenv-validate-into v 0 n 10 10 10 9 (i64-vec-make 12 77))))
+    (progn
+      (eq! "entries" (i64-vec-ref a 0) 3) (eq! "comments" (i64-vec-ref a 1) 1)
+      (eq! "quoted" (i64-vec-ref a 2) 2) (eq! "exports" (i64-vec-ref a 3) 1)
+      (eq! "max key" (i64-vec-ref a 4) 3) (eq! "max value" (i64-vec-ref a 5) 4)
+      (eq! "BOM" (i64-vec-ref a 6) 1) (eq! "flags" (i64-vec-ref a 7) 9)
+      (eq! "rc" (i64-vec-ref a 8) 0) (eq! "end" (i64-vec-ref a 9) n) (slots! a 10 12 77)
+      (let (((b !i64-vec) (dc/dotenv-validate-into (bytes "A=x\n1BAD=x") 0 10 10 10 10 0 a)))
+        (progn (eq! "reuse refusal" (i64-vec-ref b 8) -4) (slots! b 0 8 0)
+          (let (((c !i64-vec) (dc/dotenv-validate-into (bytes "") 0 0 0 0 0 0 b)))
+            (progn (slots! c 0 10 0) (slots! c 10 12 77)))))
+      0)))
+;; Scanner spans exclude quotes, preserve raw escapes and stop after one entry.
+(def- scanning () -> i64
+  (let* ((v (bytes "!!# c\n\nexport A = 'x y' # tail\r\nB=ab  # c\nC=\"\\n\"\n!"))
+         (end (fx- (u8-vec-len v) 1))
+         ((m !i64-vec) (dc/dotenv-next-entry-into v 2 end 1 (i64-vec-make 14 77) 2))
+         (np (i64-vec-ref m 7)))
+    (progn
+      (str! "scan key" (text v (i64-vec-ref m 2) (i64-vec-ref m 3)) "A")
+      (str! "scan literal" (text v (i64-vec-ref m 4) (i64-vec-ref m 5)) "x y")
+      (eq! "scan quote" (i64-vec-ref m 6) 1) (eq! "scan comments" (i64-vec-ref m 8) 1)
+      (eq! "scan export" (i64-vec-ref m 9) 1) (eq! "scan rc" (i64-vec-ref m 10) 0)
+      (slots! m 0 2 77) (slots! m 12 14 77)
+      (let* (((a !i64-vec) (dc/dotenv-next-entry-into v np end 0 m 2)) (ap (i64-vec-ref a 7)))
+        (progn (str! "scan bare" (text v (i64-vec-ref a 4) (i64-vec-ref a 5)) "ab")
+          (eq! "scan bare quote" (i64-vec-ref a 6) 0) (eq! "scan reset comments" (i64-vec-ref a 8) 0)
+          (let* (((b !i64-vec) (dc/dotenv-next-entry-into v ap end 0 a 2)) (bp (i64-vec-ref b 7)))
+            (progn (str! "scan raw escape" (text v (i64-vec-ref b 4) (i64-vec-ref b 5)) "\\n")
+              (eq! "scan double" (i64-vec-ref b 6) 2)
+              (let (((c !i64-vec) (dc/dotenv-next-entry-into v bp end 0 b 2)))
+                (progn (slots! c 2 6 -1) (eq! "scan EOF" (i64-vec-ref c 10) 1)
+                       (eq! "scan EOF pos" (i64-vec-ref c 7) end) (slots! c 0 2 77) (slots! c 12 14 77)))))))
+      0)))
+;; Validate a cut inside a larger non-NUL buffer, checking absolute EOF/refusal.
+(def- cut ((wire str) (s i64) (e i64) (f i64) (code i64) (off i64)) -> i64
+  (let* ((v (bytes (cat "!!" wire "!!")))
+         ((m !i64-vec) (dc/dotenv-validate-into v (fx+ 2 s) (fx+ 2 e) 10 100 100 f (dc/dotenv-meta-new))))
+    (progn (eq! (cat "cut rc " wire " " (str s) ":" (str e)) (dc/dotenv-meta-rc m) code)
+      (eq! "cut absolute offset" (i64-vec-ref m 9) (fx+ 2 off))
+      (let (((a !i64-vec) (scan-refusal v (fx+ 2 s) (fx+ 2 e) f (i64-vec-make 14 77))))
+        (progn (eq! "cut scanner rc" (i64-vec-ref a 10) (if (= code 0) 1 code))
+          (eq! "cut scanner offset" (i64-vec-ref a 11) (fx+ 2 off))
+          (slots! a 0 2 77) (slots! a 12 14 77))))))
+;; Every cut is adjacent to real syntax bytes, not an implicit NUL terminator.
+(def- cuts () -> i64
+  (let ((bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "A=x")))
+    (progn
+      (cut "export A=x" 0 3 1 -5 3) (cut "export A=x" 0 6 1 -5 6)
+      (cut "export A=x" 0 7 1 -4 7) (cut "export A=x" 3 10 0 -5 7)
+      (cut bom 0 1 8 -4 0) (cut bom 0 2 8 -4 0) (cut bom 1 6 8 -4 1)
+      (cut bom 2 6 8 -4 2) (cut bom 0 3 8 0 3) (cut bom 3 6 0 0 6)
+      (cut "A=x\r\nB=y" 0 4 0 -6 3) (cut "A=x\r\nB=y" 4 8 0 0 8)
+      (cut "A=$V=x" 0 3 0 0 3) (cut "A=$V=x" 3 6 0 0 6)
+      (cut "A=$V=x" 0 4 0 -9 2)
+      (cut "A=\\$V" 0 3 0 -8 3) (cut "A=\\$V" 0 4 0 0 4)
+      (cut "A=\\$V" 3 5 0 -4 3)
+      (cut "A=\"\\n\"" 0 4 0 -7 4) (cut "A=\"\\n\"" 0 5 0 -7 5)
+      (cut "A=\"\\n\"" 4 6 0 -4 5)
+      0)))
+;; All high-bit key bytes are invalid at both identifier positions.
+(def- high-keys ((x i64)) -> i64
+  (if (> x 255) 0
+    (progn (failure (cat (bytes-byte x) "=x") 10 10 10 0 -4 0)
+           (failure (cat "A" (bytes-byte x) "=x") 10 10 10 0 -4 1)
+           (high-keys (fx+ x 1)))))
+;; Exact scanner cursors after CRLF/comments and comment-only EOF counters.
+(def- cursors () -> i64
+  (let* ((v (bytes "!!A=x\r\nB=y # tail\r\n# eof!!")) (e (fx- (u8-vec-len v) 2))
+         ((a !i64-vec) (dc/dotenv-next-entry-into v 2 e 0 (dc/dotenv-meta-new) 0)))
+    (progn (eq! "next after CRLF" (i64-vec-ref a 5) 7)
+      (let (((b !i64-vec) (dc/dotenv-next-entry-into v 7 e 0 a 0)))
+        (progn (eq! "next after inline comment CRLF" (i64-vec-ref b 5) 19)
+          (let (((c !i64-vec) (dc/dotenv-next-entry-into v 19 e 0 b 0)))
+            (progn (eq! "comment EOF status" (i64-vec-ref c 8) 1)
+                   (eq! "comment EOF cursor" (i64-vec-ref c 5) e)
+                   (eq! "comment EOF count" (i64-vec-ref c 6) 1)))))
+      (let* ((only (bytes "!!# one\r\n# two!!")) (end (fx- (u8-vec-len only) 2))
+             ((m !i64-vec) (dc/dotenv-validate-into only 2 end 0 0 0 0 (dc/dotenv-meta-new))))
+        (progn (eq! "validator EOF comments" (i64-vec-ref m 1) 2)
+               (eq! "validator EOF comment rc" (i64-vec-ref m 8) 0)))
+      0)))
+;; Combined flags include multiline lookalikes, interpolation, BOM and exports.
+(def- combined () -> i64
+  (let* ((v (bytes (cat "!!" (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)
+                       "# first\nexport A=\"$V\nB=1\"\nB=2\n# eof!!")))
+         (e (fx- (u8-vec-len v) 2))
+         ((m !i64-vec) (dc/dotenv-validate-into v 2 e 2 1 100 31 (dc/dotenv-meta-new))))
+    (progn (eq! "all flags rc" (i64-vec-ref m 8) 0)
+      (eq! "all flags entries" (i64-vec-ref m 0) 2) (eq! "all flags comments" (i64-vec-ref m 1) 2)
+      (eq! "all flags quoted" (i64-vec-ref m 2) 1) (eq! "all flags exports" (i64-vec-ref m 3) 1)
+      (eq! "all flags BOM" (i64-vec-ref m 6) 1) (eq! "all flags stored" (i64-vec-ref m 7) 31)
+      (let* (((a !i64-vec) (dc/dotenv-next-entry-into v 2 e 31 m 0)) (np (i64-vec-ref a 5))
+             ((b !i64-vec) (dc/dotenv-next-entry-into v np e 23 a 0)))
+        (progn (eq! "drop BOM next rc" (i64-vec-ref b 8) 0)
+               (str! "drop BOM next key" (text v (i64-vec-ref b 0) (i64-vec-ref b 1)) "B")))
+      (let* ((dup (bytes "A=1\nA=2"))
+             ((a !i64-vec) (dc/dotenv-next-entry-into dup 4 7 16 (dc/dotenv-meta-new) 0)))
+        (eq! "scanner ignores validator duplicate flag" (i64-vec-ref a 8) 0))
+      0)))
+;; Independent decoder for canonical double-quoted escape bytes in round trips.
+(def- decoded-loop ((v &u8-vec) (p i64) (e i64) (q i64) (o !strbuf)) -> str
+  (cond
+    ((>= p e) (strbuf-to-str o))
+    ((and (= q 2) (= (u8-vec-ref v p) 92))
+     (let* ((x (u8-vec-ref v (fx+ p 1))) (c (case x (110 10) (114 13) (116 9) (else x))))
+       (decoded-loop v (fx+ p 2) e q (strbuf-push-byte! o c))))
+    (t (decoded-loop v (fx+ p 1) e q (strbuf-push-byte! o (u8-vec-ref v p))))))
+;; Oracle emission, exact-fit/nonzero source+destination, decoded idempotent round trip.
+(def- emitted ((value str) (wire str)) -> i64
+  (let* ((k (bytes "!KEY!")) (v (bytes (cat "!!" value "!")))
+         (sz (dc/dotenv-entry-wire-size k 1 3 v 2 (len value)))
+         ((o !u8-vec) (dc/dotenv-emit-entry-into (u8-vec-make (fx+ sz 4) 170) 2 k 1 3 v 2 (len value)))
+         ((m !i64-vec) (dc/dotenv-validate-into o 2 (fx+ 2 sz) 1 3 1000 0 (dc/dotenv-meta-new))))
+    (progn
+      (eq! "exact wire size" sz (len wire)) (str! "wire oracle" (text o 2 (fx+ 2 sz)) wire)
+      (canary! o 0 2) (canary! o (fx+ 2 sz) (fx+ 4 sz))
+      (eq! "roundtrip validate" (dc/dotenv-meta-rc m) 0)
+      (let* (((scan !i64-vec) (dc/dotenv-next-entry-into o 2 (fx+ 2 sz) 0 m 0))
+             (q (i64-vec-ref scan 4))
+             (decoded (decoded-loop o (i64-vec-ref scan 2) (i64-vec-ref scan 3) q (strbuf-new (len value))))
+             (dv (bytes decoded))
+             ((o2 !u8-vec) (dc/dotenv-emit-entry-into (u8-vec-make sz 170) 0 k 1 3 dv 0 (len decoded))))
+        (progn (str! "decoded value" decoded value) (str! "idempotent wire" (text o2 0 sz) wire)
+               (eq! "scan next" (i64-vec-ref scan 5) (fx+ 2 sz))))
+      (let (((fit !u8-vec) (dc/dotenv-emit-entry-into (u8-vec-make (fx+ 2 sz) 170) 2 k 1 3 v 2 (len value))))
+        (progn (str! "exact-fit" (text fit 2 (fx+ 2 sz)) wire) (canary! fit 0 2)))
+      (canary! (dc/dotenv-emit-entry-into (u8-vec-make (fx+ 1 sz) 170) 2 k 1 3 v 2 (len value)) 0 (fx+ 1 sz))
+      0)))
+;; Emitter refuses any invalid span/key/value/room before its first write.
+(def- no-emit ((key str) (kp i64) (kn i64) (value str) (vp i64) (vn i64) (wp i64)) -> i64
+  (let* ((k (bytes key)) (v (bytes value))
+         ((o !u8-vec) (dc/dotenv-emit-entry-into (u8-vec-make 32 170) wp k kp kn v vp vn)))
+    (progn (eq! "emit refusal preflight" (dc/dotenv-emit-entry-check 32 wp k kp kn v vp vn) -1)
+           (canary! o 0 32))))
+;; Every sensitive character gets a pinned wire oracle, not a production-derived expectation.
+(def- emitters () -> i64
+  (progn
+    (emitted "" "KEY=\n") (emitted "simple=ok;:/" "KEY=simple=ok;:/\n")
+    (emitted " leading " "KEY=\" leading \"\n") (emitted "a#b" "KEY=\"a#b\"\n")
+    (emitted "a'b" "KEY=\"a'b\"\n") (emitted "a\"b" "KEY=\"a\\\"b\"\n")
+    (emitted "a\\b" "KEY=\"a\\\\b\"\n")
+    (emitted "\\n" "KEY=\"\\\\n\"\n") (emitted "$VAR ${X}" "KEY=\"\\$VAR \\${X}\"\n") (emitted "$VAR" "KEY=\"\\$VAR\"\n")
+    (emitted "`id`" "KEY=\"`id`\"\n")
+    (emitted "val\nEVIL=1" "KEY=\"val\\nEVIL=1\"\n")
+    (emitted "a\r\nb\t" "KEY=\"a\\r\\nb\\t\"\n")
+    (emitted "$(touch bad); `id`\nEVIL=x" "KEY=\"\\$(touch bad); `id`\\nEVIL=x\"\n")
+    (emitted (cat (bytes-byte 195) (bytes-byte 169)) (cat "KEY=" (bytes-byte 195) (bytes-byte 169) "\n"))
+    (no-emit "1BAD" 0 4 "x" 0 1 2) (no-emit "" 0 0 "x" 0 1 2)
+    (no-emit "A-B" 0 3 "x" 0 1 2) (no-emit "A B" 0 3 "x" 0 1 2)
+    (no-emit "KEY" -1 3 "x" 0 1 2) (no-emit "KEY" 1 3 "x" 0 1 2)
+    (no-emit "KEY" 0 -1 "x" 0 1 2) (no-emit "KEY" 0 1152921504606846975 "x" 0 1 2)
+    (no-emit "KEY" 0 3 "x" -1 1 2) (no-emit "KEY" 0 3 "x" 1 1 2)
+    (no-emit "KEY" 0 3 "x" 0 -1 2) (no-emit "KEY" 0 3 "x" 0 1152921504606846975 2)
+    (no-emit "KEY" 0 3 "x" 0 1 -1) (no-emit "KEY" 0 3 "x" 0 1 32)
+    (no-emit "KEY" 0 3 "x" 0 1 1152921504606846975)
+    (no-emit "KEY" 0 3 (cat "x" (bytes-byte 0)) 0 2 2)
+    (no-emit "KEY" 0 3 (bytes-byte 1) 0 1 2)
+    (no-emit "KEY" 0 3 (bytes-byte 31) 0 1 2)
+    (eq! "CTL31 size" (dc/dotenv-entry-wire-size (bytes "KEY") 0 3 (bytes (bytes-byte 31)) 0 1) -1)
+    (no-emit "KEY" 0 3 (bytes-byte 127) 0 1 2)
+    (eq! "bad key size" (dc/dotenv-entry-wire-size (bytes "1BAD") 0 4 (bytes "x") 0 1) -1)
+    (eq! "NUL size" (dc/dotenv-entry-wire-size (bytes "KEY") 0 3 (bytes (bytes-byte 0)) 0 1) -1)
+    0))
+;; All byte controls and unclosed-quote boundaries are exercised without escaping errors.
+(def- controls ((x i64)) -> i64
+  (if (> x 127) 0
+    (progn
+      (if (or (= x 0) (= x 127) (and (fx< x 32) (not (or (= x 9) (= x 10) (= x 13)))))
+        (failure (cat "A=x" (bytes-byte x)) 10 10 10 0 -6 3) 0)
+      (controls (fx+ x 1)))))
+;; Hot loop covers successful/refused validation, streaming and canonical emission.
+(def- spin ((good &u8-vec) (bad &u8-vec) (key &u8-vec) (value &u8-vec)
+            (n i64) (m !i64-vec) (o !u8-vec)) -> i64
+  (if (<= n 0) 0
+    (let* (((a !i64-vec) (dc/dotenv-validate-into good 0 (u8-vec-len good) 10 10 100 17 m))
+           (ar (dc/dotenv-meta-rc a))
+           ((limited !i64-vec) (dc/dotenv-validate-into good 0 (u8-vec-len good) 10 10 1 17 a))
+           (lr (dc/dotenv-meta-rc limited))
+           ((b !i64-vec) (dc/dotenv-validate-into bad 0 (u8-vec-len bad) 10 10 1 0 limited))
+           (br (dc/dotenv-meta-rc b))
+           ((c !i64-vec) (dc/dotenv-next-entry-into good 0 (u8-vec-len good) 1 b 0))
+           (cr (dc/dotenv-meta-rc c))
+           ((d !u8-vec) (dc/dotenv-emit-entry-into o 2 key 0 (u8-vec-len key) value 0 (u8-vec-len value))))
+      (if (and (= ar 0) (= lr -12) (= br -8) (= cr 0)) (spin good bad key value (fx- n 1) c d) -1))))
+;; Compare --gc-stats for n=0 and n=10000, identical setup and scalar return.
+(def gc-probe ((n i64)) -> i64
+  (spin (bytes "# c\nexport A='x'\nB=\"\\n\\$VAR\"\n") (bytes "A=\"\\x\"")
+        (bytes "KEY") (bytes "x\nEVIL=1 $VAR \" \\") n (dc/dotenv-meta-new) (u8-vec-make 64 170)))
+;; One marker is shared by all runner modes and scratch production mutants.
+(def main () -> str
+  (progn (grammar) (budgets) (callers) (metadata) (scanning) (cuts) (high-keys 128)
+         (cursors) (combined) (emitters) (controls 0) (regressions) (diagnostics)
+         (eq! "zero-GC spin" (gc-probe 100) 0)
+         (str! "error diagnostic" (dc/dotenv-err-msg -14) "multiline forbidden")
+         (str! "unknown diagnostic" (dc/dotenv-err-msg 99) "unknown dotenv error"))
+  "DOTENV_CHECKED_OK ALL_TESTS_PASSED")
