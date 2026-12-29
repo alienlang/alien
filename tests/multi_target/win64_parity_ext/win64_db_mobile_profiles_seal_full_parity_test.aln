@@ -1,0 +1,579 @@
+;;; tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln -- profile_full_native and profile_seal_native print the
+;;; same bytes on Linux and Windows x64
+;;; Two drivers in fixtures/win64_db_mobile_profiles_seal_full_parity call the native C ABI of db_mobile.profile_full_native (profile level,
+;;; STATS reply with the PROFILE-FULL level field, poison, write + persisted publication, direct get/range bounds, short-capacity bias,
+;;; exact and len-1 capacity guards, and all eight ext/vec exports) and db_mobile.profile_seal_native (all eighteen adm_seal_* exports,
+;;; keyring refusal paths, manifest/segment/log/sync round trips, sealed-envelope digests, two-slot rollback refusal at non-zero
+;;; minimum generation, and exact and len-1 capacity guards). The seal library is compiled pure-Alien; the full library's five adm_host_*
+;;; seam symbols come from mock_host.aln, also pure Alien, so no C or copied lib source is needed. adm_serve_loop is not called here;
+;;; it is listed as Not covered in the suite header rather than claimed.
+;;; Fault receipts (single-line mutants of the lib, each failing a named driver check at Linux -O1 and -O2, except manifest salt length and sync salt length, which trap at the driver call boundary before any check prints): profile level swap, stats
+;;; profile constant, poison -7, short-capacity bias, range limit clamp, seal version, seal suite, ADME magic, keyring bad-db-id code, manifest
+;;; salt length, segment salt length, log-header first-lsn, and sync salt length. Not covered by a planted fault and asserted only by named
+;;; check lines in the drivers: span/nil-exception variants of is_magic and is_manifest, and the ext/vec exports by refusal code and receipt length.
+;;; Not covered: adm_serve_loop, every branch reachable only through it, manifest selection refusal paths beyond the non-zero minimum generation
+;;; rollback cases (including SealNoValidSlot vs SealBadHeader, SealSlotConflict, and slot sealed-flags checks), log-frame corrupt variants beyond
+;;; the two tampered cases (including log-frame header CRC, expected-LSN check, open EOF/short, and log-unseal lane variants such as generic-header
+;;; struct, salt rotation, seq mismatch, sequence and salt checks), sync direction variants beyond dir=2 and the flipped-tag case (including
+;;; sync-dir-valid-p and open group-id check), negative span, swapping the load and checkpoint host callbacks in full_driver, and any other branch
+;;; not named by a check line. This Not covered list names known gaps and may not be exhaustive.
+;;; Both drivers check every printed value against an answer computed where they run (constants plus independently rebuilt wire bytes), and this
+;;; suite additionally requires both transcripts to equal the embedded expected tables below (independent Python derivations, one check per line)
+;;; plus the exact line counts. Every output is then compared with the other three builds and refused when changed.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_db_mobile_profiles_seal_full_parity_test.aln [--no-skip]
+;;; Leave WINEPREFIX unset, so that the suite gets a prefix of its own.
+
+(import mt_test_helpers :only (tally3-check tally3-skip find-host-cc))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+(import result :as res)
+(import pe :as pe)
+
+;; Programs of this suite, and how many lines each prints before `complete`.
+;; Seal is first so the smaller seal program sets up the new Wine prefix in time; full runs warm after it.
+(def- programs () -> (list (pair str i64)) (list (cons "seal" 132) (cons "full" 139)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; True when out ends with the line `complete`, has it only there, and has exactly `want` lines before it. It prints a wrong number.
+(def- known-answers? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Exact expected transcript of the full driver at Linux -O1: every labeled VALUE below was derived
+;; independently in Python (hash functions, statistics and wire encodings), never copied from a run.
+(def- expected-full-a () -> str
+  (apply cat
+    (list
+"profile_level = 3\n"
+"open1_ok = 1\n"
+"stats_step = 63\n"
+"stats_len = 63\n"
+"stats_magic = 1380795457\n"
+"stats_len_field = 63\n"
+"stats_status = 0\n"
+"stats_body_len = 6\n"
+"stats_phase = 0\n"
+"stats_profile = 3\n"
+"stats_dur_mode = 0\n"
+"stats_dur_class = 0\n"
+"poll_step = 33\n"
+"poll_status = 0\n"
+"poll_len = 33\n"
+"bad_ptr = -2\n"
+"bad_len20 = -2\n"
+"bad_len21 = 73\n"
+"bad_len21_read = 73\n"
+"read_empty = -5\n"
+"write_uninit_status = 902\n"
+"exec_stats_len = 63\n"
+"exec_stats_body_len = 6\n"
+"exec_stats_status = 0\n"
+"exec_stats_profile = 3\n"
+"exec_stats_phase = 0\n"
+"exec_short = -127\n"
+"exec_short_read = 63\n"
+"exec_short_body_len = 6\n"
+"exec_short_bytes = (63 2414835595362396230)\n"
+"persist_failed_status = 0\n"
+"persist_failed_flag = 1\n"
+"poison_step = -7\n"
+"poison_read = -7\n"
+"close1 = 0\n"
+"close_again = -1\n"
+"open2_ok = 1\n"
+"create_status = 0\n"
+"write_status = 0\n"
+"write_lsn = 1\n"
+"persisted_status = 0\n"
+"persisted_published = 1\n"
+"stats_ready_phase = 4\n"
+"stats_ready_profile = 3\n"
+"stats_ready_dur_mode = 1\n"
+"stats_ready_dur_class = 1\n"
+"stats_ready_published = 1\n"
+"get20_len = 40\n"
+"get20_head = 519\n"
+"get20_bytes = (40 8459567186067228187)\n"
+"get20_pk = 20\n"
+"get20_title = 1:b\n"
+"getmiss_len = 7\n"
+"getmiss_bytes = (7 1937022300759039970)\n"
+"range_all_len = 107\n"
+"range_all_head = 775\n"
+"range_all_bytes = (107 9515374695984073400)\n"
+"range_all_pks = (10 20 30)\n"
+"range_lo20_len = 73\n"
+"range_lo20_bytes = (73 253490392932238409)\n"
+"range_lo20_pks = (20 30)\n"
+"range_hi20_len = 73\n"
+"range_hi20_bytes = (73 3832209070059766187)\n"
+"range_hi20_pks = (10 20)\n"
+"range_lim2_len = 73\n"
+"range_lim2_bytes = (73 3832209070059766187)\n"
+"range_lim2_pks = (10 20)\n"
+    )))
+
+(def- expected-full-b () -> str
+  (apply cat
+    (list
+"range_lim1_len = 39\n"
+"range_lim1_bytes = (39 4095825098182141147)\n"
+"range_lim1_pks = (10)\n"
+"range_lim0_len = 107\n"
+"range_lim0_bytes = (107 9515374695984073400)\n"
+"range_lohi_len = 39\n"
+"range_lohi_bytes = (39 12247221752328592634)\n"
+"range_narrow1_len = 39\n"
+"range_narrow1_bytes = (39 4095825098182141147)\n"
+"range_narrow1_pks = (10)\n"
+"range_narrow0_len = 107\n"
+"range_narrow0_bytes = (107 9515374695984073400)\n"
+"range_narrow0_pks = (10 20 30)\n"
+"get20_short = -104\n"
+"get20_full = 40\n"
+"get20_full_bytes = (40 8459567186067228187)\n"
+"range_short = -171\n"
+"range_full = 107\n"
+"range_full_bytes = (107 9515374695984073400)\n"
+"get_lenminus1 = -104\n"
+"get_lenminus1_guard = 90\n"
+"get_lenminus1_prefill = 65\n"
+"get_exact = 40\n"
+"get_exact_guard = 90\n"
+"get_exact_bytes = (40 8459567186067228187)\n"
+"range_lenminus1 = -171\n"
+"range_lenminus1_guard = 90\n"
+"range_lenminus1_prefill = 65\n"
+"range_exact = 107\n"
+"range_exact_guard = 90\n"
+"range_exact_bytes = (107 9515374695984073400)\n"
+"bad_tid = -10\n"
+"bad_tid_range = -10\n"
+"bad_bounds = -4\n"
+"bad_lim = -4\n"
+"op_get_status = 0\n"
+"op_get_found = 1\n"
+"op_get_pk = 20\n"
+"ext_load = -4\n"
+"ext_load_close = 0\n"
+"ckpt_attach = -4\n"
+"ckpt_attach_close = 0\n"
+"vec_bind_zero = -4\n"
+"vec_bind_zero_close = 0\n"
+"vec_bind_one = 0\n"
+"vec_bind_one_close = 0\n"
+"vec_reopen_ext = -2\n"
+"vec_reopen_ext_close = 0\n"
+"vec_reopen_heap = -1\n"
+"vec_reopen_heap_close = 0\n"
+"vec_rebuild = 67\n"
+"vec_rebuild_guard = 90\n"
+"vec_rebuild_short = -4\n"
+"vec_rebuild_short_guard = 90\n"
+"vec_rebuild_short_prefill = 65\n"
+"vec_rebuild_close = 0\n"
+"vec_drop = 64\n"
+"vec_drop_guard = 90\n"
+"vec_drop_short = -4\n"
+"vec_drop_short_guard = 90\n"
+"vec_drop_short_prefill = 65\n"
+"vec_drop_close = 0\n"
+"vec_export = -11\n"
+"vec_export_close = 0\n"
+"exec_lenminus1 = -209\n"
+"exec_lenminus1_guard = 90\n"
+"exec_lenminus1_prefill = 65\n"
+"exec_lenminus1_read = 145\n"
+"exec_lenminus1_bytes = (145 8355533829725221632)\n"
+"exec_exact = 145\n"
+"exec_exact_guard = 90\n"
+"close2 = 0\n"
+"complete\n"
+    )))
+
+(def- expected-full () -> str (cat (expected-full-a) (expected-full-b)))
+
+;; Exact expected transcript of the seal driver at Linux -O1: every labeled VALUE below was derived
+;; independently in Python (error codes from the ABI source, lengths from the envelope algebra), and the
+;; digests were cross-checked against byte dumps. The driver itself guarantees the digests are valid.
+(def- expected-seal-a () -> str
+  (apply cat
+    (list
+"version = 1\n"
+"suite = 1\n"
+"self_test = 0\n"
+"is_magic_adme = 1\n"
+"is_magic_admc = 0\n"
+"is_magic_small = 0\n"
+"is_magic_len4 = 1\n"
+"is_magic_null = -1\n"
+"is_manifest_zero = 0\n"
+"is_manifest_null = -1\n"
+"kr_bad_did = -6\n"
+"kr_sep = -2\n"
+"kr_no_sy = -3\n"
+"kr_zero_ar = -3\n"
+"kr_zero_sy = -3\n"
+"kr_null = -6\n"
+"kr_gid1_ok = 1\n"
+"kr_gid1_close = 0\n"
+"kr_gidmax_ok = 1\n"
+"kr_gidmax_close = 0\n"
+"keyring_ok = 1\n"
+"admn_len = 65536\n"
+"manifest_seal_len = 65536\n"
+"manifest_seal_bytes = (65536 6213910226663368180)\n"
+"manifest_is_manifest = 1\n"
+"manifest_is_magic = 0\n"
+"is_manifest_small = 0\n"
+"is_manifest_65535 = 0\n"
+"select_len = 65624\n"
+"select_slot = 0\n"
+"select_gen = 7\n"
+"select_cut = 10\n"
+"select_durable = 12\n"
+"select_nlogs = 1\n"
+"select_log_seq = 2\n"
+"select_log_salt = (24 7052845536396900328)\n"
+"select_log_first_lsn = 11\n"
+"select_log_replay_end = 0\n"
+"select_recovered_bytes = (65536 16539112928568046903)\n"
+"manifest_exact = 65536\n"
+"manifest_exact_guard = 90\n"
+"manifest_short = -105\n"
+"manifest_short_guard = 90\n"
+"manifest_short_prefill = 65\n"
+"dual_slot = 1\n"
+"dual_gen = 8\n"
+"dual_min8_slot = 1\n"
+"dual_min8_gen = 8\n"
+"dual_min9_rollback = -8\n"
+"rollback_min8 = -8\n"
+"select_exact = 65624\n"
+"select_exact_guard = 90\n"
+"select_short = -105\n"
+"select_short_guard = 90\n"
+"select_short_prefill = 65\n"
+"seg_seal_len = 284\n"
+"seg_seal_bytes = (284 5251372516452507192)\n"
+"seg_open_len = 184\n"
+"seg_pt_bytes = (184 12549293111648179455)\n"
+"seg_wrong_name = -14\n"
+"seg_bad_handle = -101\n"
+"seg_short_buf = -105\n"
+"seg_full_after_short = 284\n"
+"seg_seal_exact = 284\n"
+"seg_seal_exact_guard = 90\n"
+"seg_seal_short = -105\n"
+    )))
+
+(def- expected-seal-b () -> str
+  (apply cat
+    (list
+"seg_seal_short_guard = 90\n"
+"seg_seal_short_prefill = 65\n"
+"seg_open_exact = 184\n"
+"seg_open_exact_guard = 90\n"
+"seg_open_short = -105\n"
+"seg_open_short_guard = 90\n"
+"seg_open_short_prefill = 65\n"
+"log_hdr_len = 100\n"
+"log_hdr_seal_bytes = (100 8908351613951263058)\n"
+"log_hdr_open_len = 40\n"
+"log_hdr_seq = 2\n"
+"log_hdr_lsn = 11\n"
+"log_hdr_salt = (24 7052845536396900328)\n"
+"log_hdr_tampered = -13\n"
+"log_hdr_exact = 100\n"
+"log_hdr_exact_guard = 90\n"
+"log_hdr_short = -105\n"
+"log_hdr_short_guard = 90\n"
+"log_hdr_short_prefill = 65\n"
+"log_hdr_open_exact = 40\n"
+"log_hdr_open_exact_guard = 90\n"
+"log_hdr_open_short = -105\n"
+"log_hdr_open_short_guard = 90\n"
+"log_hdr_open_short_prefill = 65\n"
+"log_frame_len = 51\n"
+"log_frame_seal_bytes = (51 12149515183037875495)\n"
+"log_frame_op = 1\n"
+"log_frame_lsn = 11\n"
+"log_frame_end = 151\n"
+"log_frame_payload = 11:hello-frame\n"
+"log_frame_tampered = -13\n"
+"log_frame_exact = 51\n"
+"log_frame_exact_guard = 90\n"
+"log_frame_short = -105\n"
+"log_frame_short_guard = 90\n"
+"log_frame_short_prefill = 65\n"
+"log_frame_open_exact = 35\n"
+"log_frame_open_exact_guard = 90\n"
+"log_frame_open_short = -105\n"
+"log_frame_open_short_guard = 90\n"
+"log_frame_open_short_prefill = 65\n"
+"log_unseal_len = 113\n"
+"log_unseal_bytes = (113 5535088577158399002)\n"
+"log_unseal_exact = 113\n"
+"log_unseal_exact_guard = 90\n"
+"log_unseal_short = -105\n"
+"log_unseal_short_guard = 90\n"
+"log_unseal_short_prefill = 65\n"
+"sync_len = 132\n"
+"sync_seal_bytes = (132 7753155754018952032)\n"
+"sync_pt_bytes = (68 1122953385547535502)\n"
+"sync_bad_dir = -14\n"
+"sync_bad_exp = -7\n"
+"sync_exact = 132\n"
+"sync_exact_guard = 90\n"
+"sync_short = -105\n"
+"sync_short_guard = 90\n"
+"sync_short_prefill = 65\n"
+"sync_open_exact = 68\n"
+"sync_open_exact_guard = 90\n"
+"sync_open_short = -105\n"
+"sync_open_short_guard = 90\n"
+"sync_open_short_prefill = 65\n"
+"close = 0\n"
+"use_after_close = -101\n"
+"double_close = -101\n"
+"complete\n"
+    )))
+
+(def- expected-seal () -> str (cat (expected-seal-a) (expected-seal-b)))
+
+;; Expected transcript of a build by program title; "" for one the suite does not know.
+(def- expected-of ((name str)) -> str
+  (cond ((equal name "full") (expected-full)) ((equal name "seal") (expected-seal)) (t "")))
+
+;; Fixture directory of this suite.
+(def- fix-dir () -> str "tests/multi_target/fixtures/win64_db_mobile_profiles_seal_full_parity")
+
+;; Command to compile one object: --lib for the profile libraries, --lib-prefix host_ for the mock host,
+;; --out-obj for everything, so each compiles in isolation with its own prefix.
+(def- obj-cmd ((b h/Build) (out str) (entry str) (mode str) (fix str)) -> (list str)
+  (append
+    (list "build/alien" (h/build-opt b) "--lib-dir" "lib" "--lib-dir" fix)
+    (cond
+      ((equal mode "host") (list "--lib" "--lib-prefix" "host_"))
+      ((equal mode "lib") (list "--lib"))
+      (t nil))
+    (append (if (h/build-win b) (list "--target" "win64") nil)
+            (list "--out-obj" out "--file" entry))))
+
+;; Objects one build needs: full needs driver plus full library plus mock host, seal needs driver plus seal library.
+;; Compile jobs for one build, each with its own log base.
+(def- b-jobs ((env h/Env) (b h/Build)) -> (list h/Job)
+  (let ((fix (fix-dir)))
+    (if (equal (h/build-name b) "full")
+      (list
+       (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 300 (h/file-of env b ".cc-drv")
+         (obj-cmd b (h/file-of env b ".obj") (cat fix "/full_driver.aln") "plain" fix))
+       (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 300 (h/file-of env b ".cc-lib")
+         (obj-cmd b (h/file-of env b ".full.obj") "lib/db_mobile/profile_full_native.aln" "lib" fix))
+       (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 300 (h/file-of env b ".cc-mock")
+         (obj-cmd b (h/file-of env b ".mock.obj") (cat fix "/mock_host.aln") "host" fix)))
+      (list
+       (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 300 (h/file-of env b ".cc-drv")
+         (obj-cmd b (h/file-of env b ".obj") (cat fix "/seal_driver.aln") "plain" fix))
+       (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 300 (h/file-of env b ".cc-lib")
+         (obj-cmd b (h/file-of env b ".seal.obj") "lib/db_mobile/profile_seal_native.aln" "lib" fix))))))
+
+;; All compile jobs of all builds, in build order.
+(def- compile-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil (append (b-jobs env (car bs)) (compile-jobs env (cdr bs)))))
+
+;; Labels of every compile job, in the same order as compile-jobs.
+(def- compile-labels ((bs (list h/Build))) -> (list str)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (append (if (equal (h/build-name b) "full")
+                (list (cat (h/label b) " compiles driver") (cat (h/label b) " compiles full library") (cat (h/label b) " compiles mock host"))
+                (list (cat (h/label b) " compiles driver") (cat (h/label b) " compiles seal library")))
+              (compile-labels (cdr bs))))))
+
+;; Object files of every compile job, in the same order, for the COFF check.
+(def- compile-objects ((env h/Env) (bs (list h/Build))) -> (list str)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (append (if (equal (h/build-name b) "full")
+                (list (h/file-of env b ".obj") (h/file-of env b ".full.obj") (h/file-of env b ".mock.obj"))
+                (list (h/file-of env b ".obj") (h/file-of env b ".seal.obj")))
+              (compile-objects env (cdr bs))))))
+
+;; True for a Windows API name (capitalized) or Winsock name. Library and mock objects take only these as undefined.
+(def- win-api? ((name str)) -> bool
+  (let* ((bare (if (s/starts-with name "__imp_") (sub name 6 (len name)) name))
+         (c (if (equal bare "") 0 (byte bare 0))))
+    (or (and (fx>= c 65) (fx<= c 90))
+        (not (null (member bare (list "accept" "bind" "closesocket" "connect" "freeaddrinfo"
+                                      "getaddrinfo" "getpeername" "getsockname" "getsockopt"
+                                      "ioctlsocket" "listen" "recv" "recvfrom" "select"
+                                      "send" "sendto" "setsockopt" "shutdown" "socket"))))
+        (s/starts-with bare "adm_host_"))))
+
+;; Walk COFF symbols of a library or mock object: section numbers in range and undefined names are Windows APIs or the mock-host seam. No main is required.
+(def- coff-lib-syms-ok? ((syms (vec pe/PeCoffSym)) (i i64) (n i64)) -> bool
+  (if (fx>= i (len syms)) t
+    (let* ((s (at syms i))
+           (sec (pe/pecoffsym-section-number s))
+           (name (pe/pecoffsym-name s)))
+      (and (fx>= sec -2) (fx<= sec n)
+           (or (not (fx= sec 0)) (win-api? name))
+           (coff-lib-syms-ok? syms (fx+ i 1) n)))))
+
+;; True for an AMD64 COFF library or mock object (machine 0x8664, bounded sections, exact string table, Windows-only undefined). No main is required for --lib objects.
+(def- coff-lib-ok? ((obj str)) -> bool
+  (match (pe/pe-parse-coff-obj obj)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let* ((hd (pe/pefile-coff f))
+            (secs (pe/pefile-sections f))
+            (syms (pe/pecoffheader-symtab-ptr hd))
+            (nsyms (pe/pecoffheader-num-syms hd))
+            (strs (fx+ syms (fx* nsyms 18))))
+       (and (fx= (pe/pecoffheader-machine hd) 34404)
+            (fx<= (len secs) 96)
+            (fx> syms 0)
+            (fx<= (fx+ strs 4) (len obj))
+            (fx= (fx+ strs (bytes-u32-at obj strs)) (len obj))
+            (coff-lib-syms-ok? (pe/pefile-coff-syms f) 0 (len secs)))))))
+
+;; Check every compile result by its own label, and each Windows library or mock object for AMD64 COFF.
+(def- check-compiles ((st (list i64)) (env h/Env) (labels (list str)) (objs (list str)) (rs (list h/Run))) -> (list i64) (!io !fs-ro !try)
+  (if (null rs) st
+    (let* ((st1 (h/check-run st (car labels) (car rs)))
+           (is-win (s/contains (car objs) "-win."))
+           (is-lib (or (s/contains (car labels) "library") (s/contains (car labels) "mock")))
+           (st2 (if (and is-win is-lib (fx= (at (car rs) 0) 0))
+                  (tally3-check st1 (cat (car labels) " is an AMD64 COFF object") (coff-lib-ok? (sh/read-file-or (car objs) "")))
+                  st1)))
+      (check-compiles st2 env (cdr labels) (cdr objs) (cdr rs)))))
+
+;; Link command for the Linux programs: driver object, profile library object, mock host (full only).
+(def- link-linux-cmd ((env h/Env) (cc str) (b h/Build)) -> (list str)
+  (append (list cc "-o" (h/file-of env b ".exe") (h/file-of env b ".obj")
+                (if (equal (h/build-name b) "full") (h/file-of env b ".full.obj")
+                    (h/file-of env b ".seal.obj")))
+          (if (equal (h/build-name b) "full") (list (h/file-of env b ".mock.obj")) nil)))
+
+;; Jobs that link all Linux builds.
+(def- link-linux-jobs ((env h/Env) (cc str) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (cons (vec nil 120 (h/file-of env (car bs) ".lk") (link-linux-cmd env cc (car bs)))
+          (link-linux-jobs env cc (cdr bs)))))
+
+;; Files of one link: the wrapper takes obj exe plus the lib objects, while plain lld-link takes
+;; /out:exe plus obj plus lib objects plus the import libraries. Branching on the tools mirrors
+;; win64_parity_harness.link-all so both linker modes link 100%.
+(def- link-extra-objs ((env h/Env) (b h/Build)) -> (list str)
+  (if (equal (h/build-name b) "full") (list (h/file-of env b ".full.obj") (h/file-of env b ".mock.obj")) (list (h/file-of env b ".seal.obj"))))
+
+(def- link-win-cmd ((env h/Env) (tools h/Tools) (b h/Build)) -> (list str)
+  (let* ((obj (h/file-of env b ".obj")) (exe (h/file-of env b ".exe")) (extra (link-extra-objs env b)))
+    (if (null (h/tools-libs tools)) (append (h/tools-linker tools) (append (list obj exe) extra))
+      (append (h/tools-linker tools) (append extra (list (cat "/out:" exe) obj) (h/tools-libs tools))))))
+
+;; Jobs that link all Windows builds.
+(def- link-win-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (cons (vec nil 120 (h/file-of env (car bs) ".lk") (link-win-cmd env tools (car bs)))
+          (link-win-jobs env tools (cdr bs)))))
+
+;; Imported DLL names from i to the end, accumulated into acc.
+(def- dll-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) acc (dll-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; True when the linked Windows exe imports exactly kernel32.dll and ws2_32.dll, in any order.
+(def- exact-dlls? ((img str)) -> bool
+  (match (pe/pe-parse img)
+    ((res/Err _) nil)
+    ((res/Ok f) (equal (s/sort-strings (dll-names (pe/pefile-imports f) 0 nil)) (list "kernel32.dll" "ws2_32.dll")))))
+
+;; Check each linked Windows exe for AMD64 and the exact two-DLL allowlist.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (img (sh/read-file-or (h/file-of env b ".exe") ""))
+           (st1 (tally3-check st (cat (h/label b) " is an AMD64 program") (h/amd64-exe? img)))
+           (st2 (tally3-check st1 (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") (exact-dlls? img))))
+      (check-dlls st2 env (cdr bs)))))
+
+;; Commands that run the built programs, each with 120 seconds and output files of its own (the first Wine run creates the prefix).
+(def- run-jobs ((env h/Env) (vars h/Vars) (runner (list str)) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 120 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (run-jobs env vars runner (cdr bs))))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Negative controls: the deciding comparisons must refuse each changed output, and one with a byte more.
+(def- check-changed ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " is refused when its output is changed") (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))))))
+
+;; Negative control of the expected tables: mutating one line must refuse its own output.
+(def- check-table-same ((st (list i64)) (b h/Build)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " expected table mutation refused") (h/tampering-refused? (expected-of (h/title b)))))
+
+;; Keep the complete outputs of the Linux -O1 programs, checking line counts and the embedded tables.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs)))
+           (st0 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines") (known-answers? out (lines-of (programs) (h/title b)))))
+           (st1 (tally3-check st0 (cat (h/label b) " prints the expected table") (h/same? (expected-of (h/title b)) out)))
+           (st2 (check-table-same st1 b)))
+      (references (check-changed st2 b out) (cdr bs) (cdr rs) (put refs (h/title b) out)))))
+
+;; Every other build must print the bytes of its reference.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (out (clean-output b (car rs))) (st1 (tally3-check st (cat (h/label b) " prints the same bytes") (h/same? (get-or refs (h/title b) "") out))))
+      (comparisons (check-changed st1 b out) (cdr bs) (cdr rs) refs))))
+
+;; Check every link result.
+(def- check-links ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))) -> (list i64) !io
+  (if (null bs) st (check-links (h/check-run st (cat (h/label (car bs)) " links") (car rs)) (cdr bs) (cdr rs))))
+
+;; cc for the native link, or "" when it is not on PATH.
+(def- cc () -> str (!fs-ro !exec) (find-host-cc))
+
+;; Run the Windows programs. The first one runs alone, because it sets up the new prefix.
+(def- windows-runs ((st (list i64)) (env h/Env) (tools h/Tools) (wins (list h/Build)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (run-jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) wins)) (first (h/run-files env 1 (list (car jobs)))))
+    (comparisons st wins (append first (h/run-files env (h/compilers) (cdr jobs))) refs)))
+
+;; Compile everything, link and run the Linux programs, then link and run the Windows programs as far as the
+;; tools allow. Missing cc is a tally3-skip, which --no-skip turns into a failure.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (cc (cc))
+         (st (if (equal cc "") (tally3-skip (list 0 0 0) "cc not found" "cc")
+               (list 0 0 0))))
+    (if (fx> (nth 2 st) 0) st
+      (let* ((crs (h/run-files env (h/compilers) (compile-jobs env all)))
+             (st1 (check-compiles st env (compile-labels all) (compile-objects env all) crs)))
+        (if (fx> (nth 1 st1) 0) st1
+          (let* ((lrs (h/run-files env (h/compilers) (link-linux-jobs env cc (append l1 l2))))
+                 (st2 (check-links st1 (append l1 l2) lrs)))
+            (if (fx> (nth 1 st2) 0) st2
+              (let* ((ref (references st2 l1 (h/run-files env (h/compilers) (run-jobs env nil nil l1)) (map)))
+                     (st3 (comparisons (car ref) l2 (h/run-files env (h/compilers) (run-jobs env nil nil l2)) (cdr ref))))
+                (if (not (equal (h/tools-no-linker tools) "")) st3
+                  (let* ((lrs2 (h/run-files env (h/compilers) (link-win-jobs env tools wins)))
+                         (st4 (check-links st3 wins lrs2))
+                         (st5 (check-dlls st4 env wins)))
+                    (if (or (fx> (nth 1 st5) 0) (not (equal (h/tools-no-runner tools) ""))) st5 (windows-runs st5 env tools wins (cdr ref)))))))))))))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "") (h/suite-main "win64_db_mobile_profiles_seal_full_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_db_mobile_profiles_seal_full_parity: unset WINEPREFIX, so that the suite gets a prefix of its own") 1)))

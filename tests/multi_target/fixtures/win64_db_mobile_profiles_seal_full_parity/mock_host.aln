@@ -1,0 +1,17 @@
+;;; tests/multi_target/fixtures/win64_db_mobile_profiles_seal_full_parity/mock_host.aln
+;;; Pure-Alien mock host for profile_full_native.aln. Compiled with --lib --lib-prefix host_, it provides
+;;; the five adm_host_* C symbols that the native profile and its serve loop expect, in pure Alien, so no
+;;; C file, no CRT and no copied lib source is needed. The serve queue never delivers a command (wait
+;;; returns -1, pointers are null, post is a no-op) and one-use token binding is refused (0, never 1).
+;;; The aliased Alien names avoid colliding with the extern-c names inside the profile sources.
+
+(def mh-wait-cmd ((ctx int) (out int)) -> int (!ffi) -1)
+(export-c "adm_host_wait_cmd" mh-wait-cmd ((ctx c-ptr) (out c-ptr)) -> i32)
+(def mh-cmd-ptr ((ctx int)) -> int (!ffi) 0)
+(export-c "adm_host_cmd_ptr" mh-cmd-ptr ((ctx c-ptr)) -> c-ptr)
+(def mh-cmd-scratch ((ctx int)) -> int (!ffi) 0)
+(export-c "adm_host_cmd_scratch" mh-cmd-scratch ((ctx c-ptr)) -> c-ptr)
+(def mh-post-reply ((ctx int) (rc int)) -> int (!ffi) 0)
+(export-c "adm_host_post_reply" mh-post-reply ((ctx c-ptr) (rc i64)) -> i32)
+(def mh-vec-consume ((slot-tok i64) (inc-id i64) (meta-ptr int) (meta-len i64)) -> int (!ffi) 0)
+(export-c "adm_host_vec_consume_pending_bind" mh-vec-consume ((slot-tok i64) (inc-id i64) (meta-ptr c-ptr) (meta-len i64)) -> i32)
