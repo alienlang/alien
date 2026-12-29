@@ -72,13 +72,14 @@
   (def dan-op-fstats () -> i64 42)
   ;; Local BM25 top-k scored with coordinator-supplied global statistics.
   (def dan-op-fsearch () -> i64 43)
-  ;; Source of move id: drop the frozen interval, which the destination has confirmed to own (id, lo, hi).
+  ;; The messages of a move (50 to 55, 74) begin with its name: 48 bytes, see move-job-bytes in db.shard_move.
+  ;; Source: drop the frozen interval, which the destination has confirmed to own (name).
   (def dan-op-drop () -> i64 50)
-  ;; Abort move id at either side for good (id, lo, hi); refused with status 3 once it is committed here.
+  ;; Abort a move at either side for good (name, and u8 1 as the proof that a frozen source asks for); status 3 once it is committed here.
   (def dan-op-mig-abort () -> i64 55)
-  ;; Open move of this shard: u8 role (0 none), id, lo, hi, group of the other side. Needs an attached majority.
+  ;; Open move of this shard: u8 role (0 none), name. Needs an attached majority.
   (def dan-op-move-info () -> i64 73)
-  ;; Destination: forget the record of a decided move (id, lo, hi).
+  ;; Destination: forget the record of a decided move (name).
   (def dan-op-mig-close () -> i64 74)
   ;; Node identity, role, ownership, freeze, replication seq and table counts.
   (def dan-op-health () -> i64 56)
@@ -88,13 +89,13 @@
   (def dan-op-role () -> i64 58)
   ;; Fused hybrid first round: local vector top-k plus BM25 statistics (u32 k, f32 vector, term list).
   (def dan-op-hybrid () -> i64 44)
-  ;; Cursor page of a moved interval: lo, hi, u8 delta, u8 table, cursor pk, u32 byte budget, u8 begin tracking, move id.
+  ;; Cursor page of a moved interval: name, u8 delta, u8 table, cursor pk, u32 byte budget, u8 begin tracking.
   (def dan-op-page () -> i64 51)
-  ;; Durably stage one page of incoming rows (and delta deletes) at the destination: lo, hi, move id, source group, rows.
+  ;; Durably stage one page of incoming rows (and delta deletes) at the destination: name, rows.
   (def dan-op-import-page () -> i64 52)
-  ;; Freeze the interval at the source for the final delta: lo, hi, move id, destination group; replies rows and KV sum.
+  ;; Freeze the interval at the source for the final delta (name); replies rows and KV sum.
   (def dan-op-freeze () -> i64 53)
-  ;; Destination takes the interval over: move id, lo, hi, rows and KV sum it must hold (rows -1: only confirm).
+  ;; Destination takes the interval over: name, rows and KV sum it must hold (rows -1: only confirm).
   (def dan-op-mig-commit () -> i64 54)
   ;; Follower rejoin against the primary: u8 phase 0 snapshot, 1 page, 2 replay WAL tail and attach.
   (def dan-op-rejoin () -> i64 59)

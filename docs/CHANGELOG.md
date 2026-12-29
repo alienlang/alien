@@ -20,6 +20,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Shared UDP sockets keep every reader:** On the epoll backend, the UDP receives now sample the socket readiness epoch before trying the kernel, much as TCP accept already did. A reader that was still on its way to the reactor when a peer consumed the edge retries instead of timing out with its datagram queued.
 - **Touch layout ABI:** Native packages include the compiler-emitted Typed Alien-S layout header. The layout audit compares emitted record sizes, field offsets and widths against the C hosts, and the compatibility header retains the narrow C ABI and the Wasm build pins.
 
+- Fixed shard moves of the `ALNR` cluster that lost acknowledged writes or left two owners. A coordinator that got no reply to
+  `MIG_COMMIT` took the move for failed and undid it, although the destination already served the interval; after a coordinator
+  died there, the next move thawed the old source. A move is now a transaction decided by its destination, with durable records
+  at both shards. An unknown outcome keeps the source frozen, and the new `dist-alnr-move-recover` settles it. It reports nothing
+  left only when every shard has said so with a majority that answered just then, and when these shards have every key
+  exactly once; `dist-alnr-move-report` names what is left. Each move has a name of 16 random bytes, drawn once by its
+  coordinator and compared as a whole with its shards and interval, so what a shard says is always about this very move. A frozen
+  source thaws only after the destination has recorded an abort. The move messages changed, so stop the cluster and finish moves
+  before upgrading. `EXPORT` (48) and `IMPORT` (49), which had no caller, are gone. The functions that move need `!fs-ro` and `!try`.
 - **Linux system calls without C or libc:** Two Typed Alien-S files,
   [`linux_sys_x64.als`](../lib/os/linux_mods/linux_sys_x64.als) and
   [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als), export 41 system calls under the same `als_linux_*` names,

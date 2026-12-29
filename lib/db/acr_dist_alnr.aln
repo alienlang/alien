@@ -1132,12 +1132,14 @@ mk \"$2\" 1")
   ;; and the source is frozen, the error starts with "in doubt": clients of the interval get status 7 from the source until
   ;; dist-alnr-move-recover settled it.
   (def dist-alnr-move-paged ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64) (limit i64))
-      -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !fs-ro !actors)
+      -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!try !io !fs-ro !actors)
     (let* ((s2 (dist-alnr-refresh s)) (rs (route-gid (dansess-routes s2) src)) (rd (route-gid (dansess-routes s2) dst)))
       (cond
         ((or (null rs) (null rd)) (cons s2 (res/Err "unknown group")))
         ((null (move-ranges rs rd lo hi)) (cons s2 (res/Err "interval is not a movable edge")))
-        (t (move-with s2 rs rd (mv/make-movejob (sys-random-bytes 16) src dst lo hi) limit)))))
+        (t (match (res/from-try (xa-try (lambda () -> str (sys-random-bytes 16))))
+             ((res/Err _) (cons s2 (res/Err "the system gave no random bytes, so the move has not begun")))
+             ((res/Ok id) (move-with s2 rs rd (mv/make-movejob id src dst lo hi) limit)))))))
 
   ;; True when the group of route r has the whole interval of x, by what its primary says.
   (def- has-all? ((r (? DanRoute)) (x mv/MoveJob)) -> bool (and (not (null r)) (fx<= (danroute-lo r) (mv/movejob-lo x)) (fx<= (mv/movejob-hi x) (danroute-hi r))))
@@ -1232,19 +1234,18 @@ mk \"$2\" 1")
            (r (settle-all s4 (reverse (heard-jobs h)) (vec 0 0 g))) (s3 (dist-alnr-refresh (dansess-with-seeds (car r) (dansess-seeds s2)))) (x (cdr r)))
       (cons s3 (if (null (at x 2)) (vec (at x 0) (at x 1) (keys-left (by-lo (dansess-routes s3) (heard-heard h) nil) (if (dansess-hash s3) (fx- (dn/dan-hash-max) 1) (dbt/DB-I61-MAX)) -1 nil)) x))))
 
-  ;; Move [lo, hi] of src to dst in default 256 KiB pages; returns the verified (rows . KV sum) checksum, or (-1 . 0) when another
-  ;; coordinator made this very move.
-  (def dist-alnr-move ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !fs-ro !actors)
+  ;; Move [lo, hi] of src to dst in default 256 KiB pages; returns the verified (rows . KV sum) checksum.
+  (def dist-alnr-move ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!try !io !fs-ro !actors)
     (let ((m (dist-alnr-move-paged s src dst lo hi (dn/dan-page-limit))))
       (match (cdr m) ((res/Ok v) (cons (car m) (res/Ok (cons (at v 0) (at v 1))))) ((res/Err e) (cons (car m) (res/Err e))))))
 
   ;; Split: move the upper part [mid, hi] of group src to the empty group dst.
-  (def dist-alnr-split ((s DanSess) (src i64) (dst i64) (mid i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !fs-ro !actors)
+  (def dist-alnr-split ((s DanSess) (src i64) (dst i64) (mid i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!try !io !fs-ro !actors)
     (let* ((s2 (dist-alnr-refresh s)) (r (route-gid (dansess-routes s2) src)))
       (if (null r) (cons s2 (res/Err "unknown group")) (dist-alnr-move s2 src dst mid (danroute-hi r)))))
 
   ;; Merge: move the whole interval of group src into the adjacent group dst (src becomes empty).
-  (def dist-alnr-merge ((s DanSess) (src i64) (dst i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !fs-ro !actors)
+  (def dist-alnr-merge ((s DanSess) (src i64) (dst i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!try !io !fs-ro !actors)
     (let* ((s2 (dist-alnr-refresh s)) (r (route-gid (dansess-routes s2) src)))
       (if (null r) (cons s2 (res/Err "unknown group")) (dist-alnr-move s2 src dst (danroute-lo r) (danroute-hi r)))))
 

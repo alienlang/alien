@@ -112,7 +112,7 @@
 (def- report-by ((ports (list i64)) (hash bool)) -> (tuple i64 i64 (list str)) (!io !actors)
   (let* ((s (da/dist-alnr-session ports hash 80)) (r (da/dist-alnr-move-report s)) (_ (da/dist-alnr-close (car r)))) (cdr r)))
 ;; A public split of [MID, end] from group src into group dst: "ok" or its error.
-(def- split ((ports (list i64)) (src i64) (dst i64)) -> str (!io !fs-ro !actors)
+(def- split ((ports (list i64)) (src i64) (dst i64)) -> str (!try !io !fs-ro !actors)
   (let* ((s (da/dist-alnr-session ports nil 81)) (r (da/dist-alnr-split s src dst (MID))) (_ (da/dist-alnr-close (car r)))) (why (cdr r))))
 ;; True when nothing was settled and something is left: open moves, and shards that could not be asked.
 (def- stuck ((r (tuple i64 i64 i64))) -> bool (and (fx= (at r 0) 0) (fx= (at r 1) 0) (fx> (at r 2) 0)))
@@ -292,7 +292,12 @@
 ;; Phase 4: messages that come late, twice, or for the wrong move.
 (def- late-phase ((exe str) (base str)) -> bool (!io !fs-ro !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/t") 1 1 1 0 nil 1048575))) (src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst))
-         (_a (put! ps (K) 10)) (_4 (steps src dst 601 4 -1)))
+         (_a (put! ps (K) 10))
+         (_g (check "a move of other groups is refused also where its interval could move: nothing is reserved, copied or frozen"
+               (let ((up (lambda ((a i64) (b i64)) -> str (job 600 (MID) (dbt/DB-I61-MAX) a b))))
+                 (and (fx= (st-of src 53 (funcall up 2 1)) 2) (fx= (st-of src 53 (funcall up 1 0)) 2) (fx= (st-of dst 52 (cat (funcall up 0 2) (bytes-u32 0))) 2) (fx= (st-of dst 52 (cat (funcall up 1 0) (bytes-u32 0))) 2)
+                      (fx= (st-of src 51 (cat (funcall up 2 1) (bytes-byte 0) (bytes-byte 1) (dn/dan-i61 (dbt/DB-I61-MIN)) (bytes-u32 262144) (bytes-byte 1))) 2) (fx= (role-at src) 0) (fx= (role-at dst) 0) (fx= (get-at src (K)) 0)))))
+         (_4 (steps src dst 601 4 -1)))
     (and (check "MIG_COMMIT with another sum or row count is refused before it takes ownership"
            (and (fx= (st-of dst 54 (deciding 601 1 11)) 3) (fx= (st-of dst 54 (deciding 601 2 10)) 3) (fx= (get-at dst (K)) 6)))
          (check "a confirmation never commits" (and (fx= (st-of dst 54 (deciding 601 -1 0)) 3) (fx= (get-at dst (K)) 6)))
@@ -324,9 +329,8 @@
          (check "a move aborted before its first message arrived is refused when it arrives"
            (and (fx= (st-of dst 55 (named 606)) 0) (fx= (st-of dst 52 (cat (named 606) (bytes-u32 0))) 1) (fx= (st-of src 55 (named 607)) 0) (fx= (st-of src 53 (named 607)) 1)
                 (fx= (role-at src) 0) (fx= (role-at dst) 0)))
-         (check "no name, half a name and the name of a move of other groups are refused"
-           (and (fx= (st-of src 53 (named 0)) 2) (fx= (st-of dst 52 (cat (named 0) (bytes-u32 0))) 2) (fx= (st-of dst 55 (named 0)) 2) (fx= (st-of dst 55 (sub (named 608) 1 48)) 2) (fx= (st-of src 53 (job 608 (MID) (dbt/DB-I61-MAX) 2 1)) 2)
-                (fx= (st-of dst 52 (cat (job 608 (MID) (dbt/DB-I61-MAX) 0 2) (bytes-u32 0))) 2) (fx= (st-of src 53 (job 608 (MID) (dbt/DB-I61-MAX) 1 0)) 2)))
+         (check "no name and half a name are refused"
+           (and (fx= (st-of src 53 (named 0)) 2) (fx= (st-of dst 52 (cat (named 0) (bytes-u32 0))) 2) (fx= (st-of dst 55 (named 0)) 2) (fx= (st-of dst 55 (sub (named 608) 1 48)) 2)))
          (check "the messages of an older version are refused before they reserve or freeze anything"
            (and (fx= (st-of dst 52 (cat (iv) (bytes-u32 0))) 2) (fx= (st-of dst 52 (cat (iv) (dn/dan-i61 609) (dn/dan-i61 0) (bytes-u32 0))) 2) (fx= (st-of src 53 (iv)) 2) (fx= (st-of src 53 (cat (iv) (dn/dan-i61 609) (dn/dan-i61 1))) 2)
                 (fx= (st-of src 51 (cat (iv) (bytes-byte 0) (bytes-byte 1) (dn/dan-i61 (dbt/DB-I61-MIN)) (bytes-u32 262144) (bytes-byte 1))) 2) (fx= (role-at src) 0) (fx= (role-at dst) 0) (fx= (get-at dst (K)) 1)))
@@ -560,7 +564,7 @@
          (_m (must (match (move-as ps 2 1) ("ok" (res/Ok t)) (x (res/Err x))))) (_o (st-of (funcall p 1) 55 (job 702 (MID) top 1 2))) (e2 (move-as (list (aliased (funcall p 1) 702) (aliased (funcall p 3) 702)) 1 3)) (r4 (report ps))
          (_4 (check (cat "the same bytes with another partner are another move: " e2) (and (equal e2 "ok") (says r4 nil) (fx= (at r4 1) 0) (fx= (val ps (K)) 77) (fx= (get-at (funcall p 3) (K)) 0)))))
     (and (trackers (funcall p 3) (funcall p 1)) (check "twins cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 4)))))
-(def- move-as ((ports (list i64)) (src i64) (dst i64)) -> str (!io !fs-ro !actors)
+(def- move-as ((ports (list i64)) (src i64) (dst i64)) -> str (!try !io !fs-ro !actors)
   (let* ((s (da/dist-alnr-session ports nil 86)) (r (da/dist-alnr-move s src dst (MID) (dbt/DB-I61-MAX))) (_ (da/dist-alnr-close (car r)))) (why (cdr r))))
 ;; Two copies from the shard at src (group 3) with one id, to groups 1 and 2: the second takes the tracker, so the first gets no delta, which
 ;; would lack what was written before. A copy can't begin twice, and the end of another move doesn't end it.
@@ -570,7 +574,7 @@
          (e (byte (page-to src 709 1 nil) 0)) (_w (st-of src 55 (job 709 (MID) (dbt/DB-I61-MAX) 3 2))) (_x (st-of src 55 (job 710 (MID) (dbt/DB-I61-MAX) 3 1))) (f (byte (page-to src 709 1 nil) 0)))
     (check (cat "one id, two copies: " (str (list a b (byte fz 0) d1 c c2 self gone e f))) (and (equal (list a b (byte fz 0) d1 c c2 self gone e f) (list 0 0 0 3 0 3 2 2 0 3)) (fx= (get-at src (K)) 0)))))
 
-(def- twin ((src i64) (dst i64) (id i64)) -> str (!io !fs-ro !actors) (move-as (list (aliased src id) (aliased dst id)) 0 1))
+(def- twin ((src i64) (dst i64) (id i64)) -> str (!try !io !fs-ro !actors) (move-as (list (aliased src id) (aliased dst id)) 0 1))
 ;; Phase 6h: two coordinators have exactly the same move, down to the 16 bytes, as a repeated message or a recovery has it. The first is played by hand. The second fails, because the source is frozen or
 ;; the copy has begun, and it has never sent MIG_COMMIT. That must not count as proof that nobody did. 1. Both sides answer: it undoes the move for both.
 ;; 2. The destination doesn't answer it: the source stays frozen, and the first one still commits. 3. The first one commits while the second one
@@ -917,11 +921,31 @@
 ;; Suite Driver
 ;; ---------------------------------------------------------------------------
 
+(def- num-of ((x str)) -> i64 (num-from x 0 0))
+(def- num-from ((x str) (i i64) (v i64)) -> i64 (if (fx= i (len x)) v (num-from x (fx+ i 1) (fx+ (fx* v 10) (fx- (byte x i) 48)))))
+;; Child: with one session on the ports args, each of the four calls that move, and then a PUT. Prints what each says.
+(def- four-moves ((ports (list i64))) -> i64 (!io !fs-ro !actors !try)
+  (let* ((s (da/dist-alnr-session ports nil 90)) (a (da/dist-alnr-move s 0 1 (MID) (dbt/DB-I61-MAX))) (b (da/dist-alnr-move-paged (car a) 0 1 (MID) (dbt/DB-I61-MAX) 4096)) (c (da/dist-alnr-split (car b) 0 1 (MID))) (d (da/dist-alnr-merge (car c) 0 1))
+         (e (da/dist-alnr-put (car d) (K) 11)) (_ (da/dist-alnr-close (car e))) (say (lambda ((r (res/Result (pair i64 i64) str))) -> str (match r ((res/Ok _) "ok") ((res/Err x) x))))
+         (_p (print (cat "move: " (funcall say (cdr a)) "; paged: " (match (cdr b) ((res/Ok _) "ok") ((res/Err x) x)) "; split: " (funcall say (cdr c)) "; merge: " (funcall say (cdr d)) "; put: " (str (cdr e)))))) 0))
+;; The system gives no random bytes: each call returns an error and the session, nothing has begun, and the next move works. The start of the child
+;; draws random bytes too; how many calls that are is counted first.
+(def- count-of ((t1 str) (part str) (i i64) (n i64)) -> i64 (let ((j (string-find t1 part i))) (if (fx< j 0) n (count-of t1 part (fx+ j 1) (fx+ n 1)))))
+(def- no-random-phase ((exe str) (base str)) -> bool (!io !fs-ro !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/nr") 1 1 1 0 nil 1048575))) (src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (_a (put! ps (K) 10)) (trace (cat base "/nr.trace"))
+         (run (lambda ((inj str) (tail (list str))) -> (list str) (append (list "strace" "-f" "-o" trace "-e" inj exe "--call" "main" "--") tail)))
+         (idle (xa-try (lambda () (sys-exec (funcall run "trace=getrandom" (list "--four-moves")) "")))) (n (if (and (eq (vec-ref idle 0) 'ok) (fx= (car (vec-ref idle 1)) 0)) (count-of (read-file trace) "getrandom(" 0 0) -1)))
+    (and (if (fx< n 0) (progn (print "[SKIP] dist_alnr_move_test, no random bytes: strace not found or cannot trace") t)
+           (let* ((r (sys-exec (funcall run (cat "inject=getrandom:error=EPERM:when=" (str (fx+ n 1)) "+") (list "--four-moves" (str src) (str dst))) "")) (out (nth 1 r)) (no ": the system gave no random bytes, so the move has not begun; "))
+             (check (cat "without random bytes no move begins, and the session goes on: " out " " (nth 2 r))
+               (and (fx= (car r) 0) (fx= (count-of out no 0 0) 4) (fx>= (string-find out "; put: 0" 0) 0) (fx= (role-at src) 0) (fx= (role-at dst) 0) (fx= (get-at src (K)) 0) (fx= (val ps (K)) 11) (equal (split ps 0 1) "ok")))))
+         (check "no-random cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+
 ;; Every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (and (rules-phase) (stop-phase exe base 1) (lost-phase exe base) (early-phase exe base) (late-phase exe base) (beside-phase exe base)
        (majority-phase exe base) (left-case exe base 3) (left-case exe base 5) (left-case exe base 6) (down-case exe base 0 3 nil) (down-case exe base 0 3 t) (down-case exe base 0 5 t) (down-case exe base 1 3 nil) (down-case exe base 1 5 nil)
-       (down-case exe base 1 5 t) (mute-phase exe base) (unclosed-case exe base 2) (unclosed-case exe base 6) (silent-phase exe base) (ports-phase exe base) (old-primary-phase exe base) (minority-phase exe base nil) (minority-phase exe base t) (refused-phase exe base) (keys-phase exe base nil) (keys-phase exe base t) (half-phase exe base) (twins-phase exe base) (same-phase exe base) (late-twin-phase exe base) (fresh-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
+       (down-case exe base 1 5 t) (mute-phase exe base) (unclosed-case exe base 2) (unclosed-case exe base 6) (silent-phase exe base) (ports-phase exe base) (old-primary-phase exe base) (minority-phase exe base nil) (minority-phase exe base t) (refused-phase exe base) (keys-phase exe base nil) (keys-phase exe base t) (half-phase exe base) (twins-phase exe base) (same-phase exe base) (late-twin-phase exe base) (fresh-phase exe base) (no-random-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
        (outside-phase exe base nil) (outside-phase exe base t) (outside-stop-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
@@ -939,4 +963,6 @@
 ;; Shard node children and the suite share one binary.
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((args (cli-args)))
-    (if (da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)) (run-suite))))
+    (cond ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
+          ((and (not (null args)) (equal (car args) "--four-moves")) (if (null (cdr args)) 0 (four-moves (list (num-of (nth 1 args)) (num-of (nth 2 args))))))
+          (t (run-suite)))))

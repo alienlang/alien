@@ -153,7 +153,7 @@
       (vec-miss (car v) docs (fx+ q 1) (fx- left 1) (if (equal (pks (cdr v)) (pks (da/dist-alnr-oracle-vec docs qv 10))) bad (fx+ bad 1))))))
 
 ;; Run a paged move and report it; returns the session and (rows, sum, pages, bytes).
-(def- paged ((s da/DanSess) (label str) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair da/DanSess (tuple i64 i64 i64 i64)) (!io !fs-ro !actors)
+(def- paged ((s da/DanSess) (label str) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair da/DanSess (tuple i64 i64 i64 i64)) (!try !io !fs-ro !actors)
   (let* ((m (da/dist-alnr-move-paged s src dst lo hi (dn/dan-page-limit))) (v (must (cdr m)))
          (_ (check (cat label ": " (str (at v 0)) " rows (KV sum " (str (at v 1)) ") in " (str (at v 2)) " pages, "
                      (str (at v 3)) " bytes > 2 MiB with exact checksum")
