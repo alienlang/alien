@@ -101,123 +101,6 @@
     (check "rank 1 collective values"
       (equal (parse-lisp (read-file r1)) '((1 (30.0 40.0 70.0 80.0) (2.0 3.0 4.0 7.0) (1.0 2.0 10.0 20.0 300.0 400.0)))))))
 
-;; Fake CUDA driver validates real host wrappers without allocating multi-terabyte tensors.
-(def- harness () -> str
-  (cat "#define main rt_daemon_main\n"
-       "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n"
-       "#include <assert.h>\n"
-       "static unsigned expected_x, expected_y, expected_bx, expected_by = 1, seen;\n"
-       "static uint64_t expected_n;\n"
-       "static CUresult launch(CUfunction f, unsigned x, unsigned y, unsigned z,\n"
-       "                       unsigned bx, unsigned by, unsigned bz, unsigned smem,\n"
-       "                       CUstream stream, void **p, void **extra) {\n"
-       "  (void)f; (void)stream; assert(!extra && !smem);\n"
-       "  assert(x == expected_x && y == expected_y && bx == expected_bx && z == 1 && by == expected_by && bz == 1);\n"
-       "  if (expected_n) assert(*(uint64_t *)p[5] == expected_n);\n"
-       "  ++seen; return CUDA_SUCCESS;\n"
-       "}\n"
-       "static RtSlot slot(int64_t n, CUdeviceptr p) {\n"
-       "  return (RtSlot){.is_cuda = true, .dev_ptr = p, .dtype = DT_F32, .numel = n, .nbytes = (uint64_t)n * 4};\n"
-       "}\n"
-       "static void check_stride(const char *name) {\n"
-       "  const char *p = strstr(RT_CUDA_RECSYS_PTX, name); assert(p);\n"
-       "  const char *end = strchr(p, '}'); assert(end);\n"
-       "  const char *grid = strstr(p, \"%nctaid.x\"); assert(grid && grid < end);\n"
-       "  const char *m1 = strstr(grid, \"mul.wide.u32 \"), *m2 = strstr(grid, \"mul.lo.u64 \");\n"
-       "  const char *r0 = NULL;\n"
-       "  if (m1 && m1 < end && (!m2 || m2 >= end || m1 < m2)) r0 = m1 + 13;\n"
-       "  else if (m2 && m2 < end) r0 = m2 + 11;\n"
-       "  assert(r0);\n"
-       "  while (r0 < end && *r0 == ' ') r0++;\n"
-       "  const char *cm = strchr(r0, ','); assert(cm && cm < end && (size_t)(cm - r0) < 32);\n"
-       "  char treg[32]; size_t tl = (size_t)(cm - r0); memcpy(treg, r0, tl); treg[tl] = 0;\n"
-       "  char step[40]; snprintf(step, sizeof step, \", %s;\", treg);\n"
-       "  const char *nl = strchr(cm, '\\n');\n"
-       "  if (nl && nl + 1 < end) {\n"
-       "    const char *nx = nl + 1; while (nx < end && *nx == ' ') nx++;\n"
-       "    const char *nx_end = strchr(nx, '\\n'); if (!nx_end || nx_end > end) nx_end = end;\n"
-       "    if (strncmp(nx, \"mov.u64 \", 8) == 0) {\n"
-       "      const char *mc = strchr(nx + 8, ','), *mh = strstr(nx + 8, step);\n"
-       "      if (mc && mc < nx_end && mh && mh < nx_end && (size_t)(mc - (nx + 8)) < 32) {\n"
-       "        size_t vl = (size_t)(mc - (nx + 8)); memcpy(treg, nx + 8, vl); treg[vl] = 0;\n"
-       "        snprintf(step, sizeof step, \", %s;\", treg);\n"
-       "      }\n"
-       "    }\n"
-       "  }\n"
-       "  const char *test = strstr(p, \"setp.ge.u64\");\n"
-       "  if (!test || test >= end) test = strstr(p, \"setp.lt.u64\");\n"
-       "  const char *bra = strstr(p, \"bra L_\");\n"
-       "  const char *add = p; int found_stride_inc = 0;\n"
-       "  while ((add = strstr(add, \"add.u64 \")) != NULL && add < end) {\n"
-       "    const char *anl = strchr(add, '\\n'); if (!anl || anl > end) anl = end;\n"
-       "    const char *hit = strstr(add, step);\n"
-       "    if (hit && hit < anl) { found_stride_inc = 1; break; }\n"
-       "    add += 8;\n"
-       "  }\n"
-       "  assert(test && test < end && bra && bra < end && found_stride_inc);\n"
-       "}\n"
-       "int main(int argc, char **argv) {\n"
-       "  if (argc == 2 && strcmp(argv[1], \"--print-ptx\") == 0) return fputs(RT_CUDA_RECSYS_PTX, stdout) == EOF;\n"
-       "  if (argc > 1) return rt_daemon_main(argc, argv);\n"
-       "  char code[64], msg[256];\n"
-       "  RtState *st = calloc(1, sizeof *st); assert(st);\n"
-       "  st->is_cuda = st->cu.loaded = true; st->cu.recsys_mod = (CUmodule)st; st->cu.cuLaunchKernel = launch;\n"
-       "  assert(rt_cuda_grid_1d(0, 256) == 1 && rt_cuda_grid_1d(255, 256) == 1 && rt_cuda_grid_1d(257, 256) == 2);\n"
-       "  assert(rt_cuda_grid_1d((uint64_t)INT32_MAX * 256, 256) == INT32_MAX);\n"
-       "  assert(rt_cuda_grid_1d((uint64_t)INT32_MAX * 256 + 1, 256) == INT32_MAX);\n"
-       "  assert(rt_cuda_grid_1d(UINT64_MAX, 256) == INT32_MAX);\n"
-       "  expected_n = (UINT64_C(1) << 40) + 1; expected_x = 131072; expected_y = 1; expected_bx = 256;\n"
-       "  RtSlot x = slot(expected_n, 1), y = slot(expected_n, 2), z = slot(expected_n, 3);\n"
-       "  RtSlot v = slot(expected_n, 4), step = slot(4, 5);\n"
-       "  assert(rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &x, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &z, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, NAN, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, 0, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, -1.0f, 0, code, msg, sizeof msg));\n"
-       "  RtSlot bad_step = slot(1, 6);\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &x, &x, &x, &bad_step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0 && strstr(msg, \"step_buf\"));\n"
-       "  RtSlot sid = slot(1025, 7); sid.dtype = DT_I32;\n"
-       "  assert(!rt_recsys_hinge_fwd_bwd(st, &x, &y, &sid, &x, &step, 1025, 1.0f, code, msg, sizeof msg));\n"
-       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0);\n"
-       "  assert(!rt_recsys_hinge_fwd_bwd(st, &x, &y, &sid, &y, &step, 1025, 1.0f, code, msg, sizeof msg));\n"
-       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0);\n"
-       "  x.nbytes -= 4;\n"
-       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  x.numel = y.numel = z.numel = v.numel = 0;\n"
-       "  assert(rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
-       "  assert(seen == 1); expected_n = 0;\n"
-       "  const int b = 65536, c = 65537; int64_t n = (int64_t)b * c;\n"
-       "  x = slot(n, 1); y = slot(n, 2); z = slot(n, 3); v = slot(c, 4);\n"
-       "  expected_x = 16777472;\n"
-       "  assert(rt_recsys_bias_relu_fwd(st, &x, &v, &z, b, c, 1, code, msg, sizeof msg));\n"
-       "  st->deterministic = true; expected_x = (c + 31) / 32; expected_bx = 32; expected_by = 8;\n"
-       "  assert(rt_recsys_relu_bias_bwd(st, &x, &y, &z, &v, b, c, 1, code, msg, sizeof msg));\n"
-       "  x = slot(65536, 1); z = slot(n, 3); expected_x = 256; expected_bx = 256; expected_by = 1;\n"
-       "  assert(rt_recsys_copy_slice(st, true, &x, &z, b, c, 1, c-1, code, msg, sizeof msg));\n"
-       "  assert(rt_recsys_copy_slice(st, false, &z, &x, b, c, 1, c-1, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_copy_slice(st, true, &x, &z, INT_MAX, INT_MAX, INT_MAX, 0, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_copy_slice(st, true, &x, &z, b, c, 1, c, code, msg, sizeof msg));\n"
-       "  const int f = 65535, pairs = 2147385345;\n"
-       "  RtSlot af = slot(f, 1), dout = slot((int64_t)pairs + 1, 2), da = slot(f, 3);\n"
-       "  expected_x = 1; expected_y = f; expected_bx = 1;\n"
-       "  assert(rt_recsys_interact_bwd(st, &af, &dout, &da, 1, f, 1, pairs, code, msg, sizeof msg));\n"
-       "  assert(!rt_recsys_interact_bwd(st, &af, &dout, &da, 1, f+1, 1, pairs, code, msg, sizeof msg));\n"
-       "  uint64_t rows; int32_t nnz;\n"
-       "  RtSlot tbl = slot(f, 1), ro = slot(f, 2), ind = slot(1, 3), off = slot((int64_t)b*f+1, 4);\n"
-       "  ro.dtype = DT_I64; ro.nbytes *= 2; ind.dtype = off.dtype = DT_I32;\n"
-       "  assert(rt_rs_tbe_check(\"test\", &tbl, &ro, &ind, &off, &z, b, f, 1, 1024, c, 2, &rows, &nnz, code, msg, sizeof msg));\n"
-       "  const char *names[] = { \"alien_tbe_ht_clear(\", \"alien_tbe_dedup_insert(\", \"alien_tbe_dedup_lookup(\",\n"
-       "    \"alien_bias_relu_fwd_f32(\", \"alien_tbe_dedup_insert_det(\", \"alien_tbe_dedup_link_det(\",\n"
-       "    \"alien_copy_2d_to_3d_f32(\", \"alien_copy_3d_to_2d_f32(\",\n"
-       "    \"alien_copy_2d_slice_f32(\" };\n"
-       "  for (size_t i = 0; i < sizeof names / sizeof *names; ++i) check_stride(names[i]);\n"
-       "  assert(seen == 6 && st->cuda_launches == 6); free(st);\n"
-       "  return 0;\n"
-       "}\n"))
-
 ;; Checks extreme inputs and exact semantics with no dependency on CUDA or daemon state.
 (def- edge-cases! () -> bool !try
   (let* ((cfg (sample/make-samplingconfig 1e-320 1 0.8 0.1 1.0 0.0 0.0 5 nil nil))
@@ -279,26 +162,29 @@
         (and (fx= (spill-count (s/split-lines (at a 2)) 0) 22)
              (fx= (spill-count (s/split-lines (at b 2)) 0) 22))))))
 
-;; Build the host harness in a private directory and reuse its unmodified daemon entrypoint.
+;; Builds and runs a driver of tests/ml/session_drivers and returns one line for each run (run_driver.aln has the arguments).
+(def- run-driver! ((dir str) (args (list str))) -> str (!fs-ro !exec)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
+         (r (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir"
+                                       "tests/ml/w31_pure_drivers" "tests/ml/session_drivers/run_driver.aln" dir) args) "")))
+    (check (cat (car args) ": " (at r 1) (at r 2)) (fx= 0 (at r 0)))
+    (at r 1)))
+
+;; Runs the launch checks of recsys_launch.aln, assembles the kernels that it prints, and runs both ranks on the daemon that is
+;; linked from the same runtime object.
 (def- host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((pdir (sh/realpath dir))
          (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
          (_ov (check (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
-         (ov-flags (cdr ov))
-         (src (sh/path-join pdir "recsys-host.c"))
-         (bin (sh/path-join pdir "recsys-host"))
-         (_ (check "write C fixture" (sh/write-atomic src (harness) 384)))
-         (cc-out (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml" src)
-                                      (append ov-flags (list "-pthread" "-ldl" "-lm" "-o" bin))) "")))
-    (check (cat "C fixture build: " (at cc-out 2)) (fx= 0 (at cc-out 0)))
-    (let ((r (sh/exec-cmd (list bin) "")))
-      (check (cat "CUDA launch fixture: " (at r 2)) (fx= 0 (at r 0))))
-    (let ((ptxas (cuda-tools/resolve-cuda-tool "ptxas")))
-      (if (null ptxas)
-        (print "[SKIP] RecSys PTX assembly: ptxas not found")
-        (progn
-          (assemble-recsys! dir bin ptxas)
-          (print "[OK] 22 RecSys PTX kernels assembled for sm_80 and sm_90 with zero spills"))))
+         (bin (sh/path-join pdir "alien-ml-rt"))
+         (runs (run-driver! pdir (append (list "recsys_launch" "RECSYS_LAUNCH_OK checks=194" cc "" bin) (cdr ov))))
+         (ptxas (cuda-tools/resolve-cuda-tool "ptxas")))
+    (if (s/contains runs "memcheck") nil (print "[SKIP] CUDA launch geometry under Valgrind: valgrind not found"))
+    (if (null ptxas)
+      (print "[SKIP] RecSys PTX assembly: ptxas not found")
+      (progn
+        (assemble-recsys! dir (sh/path-join pdir "recsys_launch.aln.native") ptxas)
+        (print "[OK] 22 RecSys PTX kernels assembled for sm_80 and sm_90 with zero spills")))
     (live! dir bin)))
 
 ;; Dispatches --call main for both the supervisor and the explicitly selected rank worker.

@@ -1,0 +1,168 @@
+;;; Launch geometry and argument checks of the CUDA RecSys operations in the unmodified runtime, for tensors of up to several
+;;; terabytes that nobody allocates, and the 64-bit loops of the kernels it embeds. recsys/m9_recsys_r13_test.aln builds and
+;;; runs this and pins the number of checks. With the argument --print-ptx it prints the kernels instead.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import session_kit :as r)
+(import w50_c :as rt)
+
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+;; ---- Launch geometry ----
+
+;; Tallies 0 to 5 hold the number of launches, the grid and block sizes x and y of the next one, and the number of elements
+;; that its sixth argument must point to, unless that is 0.
+(def- expect-grid! ((x i64) (y i64) (bx i64) (by i64)) -> int !ffi
+  (k/tally! 1 x)
+  (k/tally! 2 y)
+  (k/tally! 3 bx)
+  (k/tally! 4 by))
+
+(def- stream () -> int !ffi (r/dev 32784))
+
+;; cuLaunchKernel.
+(def- on-launch ((_f int) (x int) (y int) (z int) (bx int) (by int) (bz int) (smem int) (s int) (args int) (extra int)) -> i64 !ffi
+  (k/hook-chk! "launch without shared memory or extra arguments" (and (= extra 0) (= smem 0) (= s (stream))))
+  (k/hook-chk! (cat "grid " (str (list x y z)) " of blocks " (str (list bx by bz)))
+    (and (= x (k/tally 1)) (= y (k/tally 2)) (= z 1) (= bx (k/tally 3)) (= by (k/tally 4)) (= bz 1)))
+  (k/hook-chk! "number of elements" (or (= (k/tally 5) 0) (= (ffi-read-u64 (ffi-read-ptr args 40) 0) (k/tally 5))))
+  (k/tally! 0 (+ (k/tally 0) 1))
+  0)
+
+;; A slot of n floats at address p.
+(def- slot ((n i64) (p i64)) -> int !ffi
+  (c/new "RtSlot" "is_cuda" 1 "dev_ptr" (r/dev p) "dtype" (c/enum "DT_F32") "numel" n "nbytes" (fx* n 4)))
+
+;; (accept st "what" (function argument ...)): the call, which also gets an error code and a message, must succeed.
+(defmacro accept (st what call)
+  `(r/accepts! ,what (lambda ((ec# int) (eb# int)) -> bool (,(car call) ,st ,@(cdr call) ec# eb# 256))))
+;; The same for a call that must fail as an invalid argument, with part in its message.
+(defmacro refuse (st what part call)
+  `(r/refuses-with! ,what "ERR_INVALID_ARG" ,part (lambda ((ec# int) (eb# int)) -> bool (,(car call) ,st ,@(cdr call) ec# eb# 256))))
+
+;; Grids never wrap: they end at INT32_MAX.
+(def- check-grid () -> bool !ffi
+  (k/each (row '((0 1) (255 1) (257 2) (549755813632 2147483647) (549755813633 2147483647) (18446744073709551615 2147483647)))
+    (k/chk! (cat "grid for " (str (car row))) (fx= (rt/rt_cuda_grid_1d (car row) 256) (nth 1 row)))))
+
+;; Adam on 2^40 + 1 elements, whose count does not fit 32 bits, and what it refuses.
+(def- check-adam ((st int)) -> bool !ffi
+  (let* ((n 1099511627777) (x (slot n 1)) (y (slot n 2)) (z (slot n 3)) (v (slot n 4)) (step (slot 4 5)) (short (slot 1 6))
+         (sid (c/fill! (slot 1025 7) "RtSlot" "dtype" (c/enum "DT_I32"))))
+    (expect-grid! 131072 1 256 1)
+    (k/tally! 5 n)
+    (accept st "Adam" (rt/rt_recsys_adam_step x y z v step 0.01 0.9 0.99 0.001 0.0 0))
+    (refuse st "parameters as step counter" "" (rt/rt_recsys_adam_step x y z v x 0.01 0.9 0.99 0.001 0.0 0))
+    (refuse st "one buffer for both moments" "" (rt/rt_recsys_adam_step x y z z step 0.01 0.9 0.99 0.001 0.0 0))
+    (refuse st "learning rate NaN" "" (rt/rt_recsys_adam_step x y z v step (k/nan) 0.9 0.99 0.001 0.0 0))
+    (refuse st "epsilon 0" "" (rt/rt_recsys_adam_step x y z v step 0.01 0.9 0.99 0.0 0.0 0))
+    (refuse st "negative weight decay" "" (rt/rt_recsys_adam_step x y z v step 0.01 0.9 0.99 0.001 -1.0 0))
+    (refuse st "step counter of one float" "step_buf" (rt/rt_recsys_adam_step x x x x short 0.01 0.9 0.99 0.001 0.0 0))
+    (refuse st "hinge gradient onto logits" "" (rt/rt_recsys_hinge_fwd_bwd x y sid x step 1025 1.0))
+    (refuse st "hinge gradient onto labels" "" (rt/rt_recsys_hinge_fwd_bwd x y sid y step 1025 1.0))
+    (c/put! x "RtSlot.nbytes" (- (c/get x "RtSlot.nbytes") 4))
+    (refuse st "parameters that are 4 bytes short" "" (rt/rt_recsys_adam_step x y z v step 0.01 0.9 0.99 0.001 0.0 0))
+    (k/each (e (list x y z v)) (c/put! e "RtSlot.numel" 0))
+    (accept st "Adam on nothing" (rt/rt_recsys_adam_step x y z v step 0.01 0.9 0.99 0.001 0.0 0))
+    (k/tally! 5 0)
+    (k/chk! "one launch" (= (k/tally 0) 1))))
+
+;; Element counts above 2^32, and extents whose products do not fit.
+(def- check-extents ((st int)) -> bool !ffi
+  (let* ((b 65536) (c 65537) (n (fx* b c)) (big 2147483647) (x (slot n 1)) (y (slot n 2)) (z (slot n 3)) (v (slot c 4))
+         (row (slot b 1)) (f 65535) (pairs 2147385345) (af (slot f 1)) (dout (slot (fx+ pairs 1) 2)) (da (slot f 3)))
+    (expect-grid! 16777472 1 256 1)
+    (accept st "bias and ReLU" (rt/rt_recsys_bias_relu_fwd x v z b c 1))
+    (c/put! st "RtState.deterministic" 1)
+    (expect-grid! 2049 1 32 8)
+    (accept st "gradient of bias and ReLU" (rt/rt_recsys_relu_bias_bwd x y z v b c 1))
+    (expect-grid! 256 1 256 1)
+    (accept st "copy into a slice" (rt/rt_recsys_copy_slice t row z b c 1 (fx- c 1)))
+    (accept st "copy out of a slice" (rt/rt_recsys_copy_slice nil z row b c 1 (fx- c 1)))
+    (refuse st "slice of huge extents" "" (rt/rt_recsys_copy_slice t row z big big big 0))
+    (refuse st "slice behind the last one" "" (rt/rt_recsys_copy_slice t row z b c 1 c))
+    (expect-grid! 1 f 1 1)
+    (accept st "gradient of interactions" (rt/rt_recsys_interact_bwd af dout da 1 f 1 pairs))
+    (refuse st "interactions with a wrong number of pairs" "" (rt/rt_recsys_interact_bwd af dout da 1 (fx+ f 1) 1 pairs))
+    (check-tables z b c f)))
+
+;; The embedding tables whose offsets alone have 2^32 - 2^16 + 1 elements.
+(def- check-tables ((z int) (b i64) (c i64) (f i64)) -> bool !ffi
+  (let ((i32 (c/enum "DT_I32")) (rows (k/dirty 8 (r/filler))) (nnz (k/dirty 4 (r/filler))))
+    (r/accepts! "embedding tables"
+      (lambda ((ec int) (eb int)) -> bool
+        (rt/rt_rs_tbe_check (k/cstr "test") (slot f 1) (c/fill! (slot f 2) "RtSlot" "dtype" (c/enum "DT_I64") "nbytes" (fx* f 8))
+                            (c/fill! (slot 1 3) "RtSlot" "dtype" i32) (c/fill! (slot (fx+ (fx* b f) 1) 4) "RtSlot" "dtype" i32) z
+                            b f 1 1024 c 2 rows nnz ec eb 256)))
+    (k/chk! "table rows and indices" (and (= (ffi-read-u64 rows 0) f) (fx= (k/i32-at nnz 0) 1)))))
+
+;; ---- Embedded kernels ----
+
+;; Text of the kernels.
+(def- kernels () -> str !ffi
+  (let* ((self (c-dlopen 0 2)) (p (c-dlsym self "w50_RT_CUDA_RECSYS_PTX")))
+    (k/chk! "the program exports the kernels" (and (not (= p 0)) (fx= (c-dlclose self) 0)))
+    (k/cstr-at p 16777216)))
+
+;; text from byte i on without leading spaces.
+(def- past-spaces ((text str) (i i64)) -> str
+  (if (and (fx< i (len text)) (fx= (byte text i) 32)) (past-spaces text (fx+ i 1)) (sub text i (len text))))
+;; text from the first part on, or nil.
+(def- from-part ((text str) (part str)) -> (? str)
+  (let ((i (string-find text part 0))) (if (fx< i 0) nil (sub text i (len text)))))
+;; The register at the start of text, which ends at a comma within 32 bytes, or nil.
+(def- register ((text str)) -> (? str)
+  (let ((i (string-find text "," 0))) (if (or (fx< i 0) (fx>= i 32)) nil (sub text 0 i))))
+
+;; Target register of the first product after the grid size in a kernel, the stride of its loop. When the next line only
+;; moves it, the target of that move.
+(def- stride-of ((kernel str)) -> (? str)
+  (let* ((grid (or (from-part kernel "%nctaid.x") "")) (wide (string-find grid "mul.wide.u32 " 0))
+         (low (string-find grid "mul.lo.u64 " 0))
+         (at (cond ((and (fx>= wide 0) (or (fx< low 0) (fx< wide low))) (fx+ wide 13)) ((fx>= low 0) (fx+ low 11)) (t (len grid))))
+         (args (past-spaces grid at)) (reg (register args)) (nl (string-find args "\n" 0))
+         (next (if (fx< nl 0) "" (car (s/split-lines (past-spaces args (fx+ nl 1))))))
+         (moved (if (s/starts-with next "mov.u64 ") (register (sub next 8 (len next))) nil)))
+    (if (and reg moved (s/contains next (cat ", " reg ";"))) moved reg)))
+
+;; Whether one of lines adds step.
+(def- adds? ((lines (list str)) (step str)) -> bool
+  (and (pairp lines) (or (s/contains (or (from-part (car lines) "add.u64 ") "") step) (adds? (cdr lines) step))))
+
+;; Kernel name counts its elements in 64 bits: it multiplies the grid size to a 64-bit stride, adds that stride, and compares
+;; the 64-bit sum before it branches back.
+(def- check-stride ((ptx str) (name str)) -> bool !ffi
+  (let* ((text (or (from-part ptx name) "")) (end (string-find text "}" 0)) (kernel (if (fx< end 0) "" (sub text 0 end)))
+         (reg (stride-of kernel)))
+    (k/chk! (cat name " has a 64-bit stride") (stringp reg))
+    (k/chk! (cat name " has a 64-bit loop")
+      (and (or (s/contains kernel "setp.ge.u64") (s/contains kernel "setp.lt.u64")) (s/contains kernel "bra L_")))
+    (k/chk! (cat name " adds its stride") (adds? (s/split-lines kernel) (cat ", " (or reg "?") ";")))))
+
+;; Every operation in each round, then the kernels.
+(def- check-all () -> bool !ffi
+  (check-grid)
+  (r/rounds!
+    (lambda () -> any
+      (k/tally! 0 0)
+      (let ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.recsys_mod" (r/dev 32800) "cu.stream" (stream))))
+        (c/hooks! st "RtState" "cu.cuLaunchKernel" on-launch)
+        (check-adam st)
+        (check-extents st)
+        (k/chk! "six launches" (and (= (k/tally 0) 6) (= (c/get st "RtState.cuda_launches") 6))))))
+  (let ((ptx (kernels)))
+    (k/each (name '("alien_tbe_ht_clear(" "alien_tbe_dedup_insert(" "alien_tbe_dedup_lookup(" "alien_bias_relu_fwd_f32("
+                    "alien_tbe_dedup_insert_det(" "alien_tbe_dedup_link_det(" "alien_copy_2d_to_3d_f32(" "alien_copy_3d_to_2d_f32("
+                    "alien_copy_2d_slice_f32("))
+      (check-stride ptx name)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0)))
+
+;; Checks everything, or prints the kernels.
+(def main () -> i64 (!io !ffi)
+  (if (equal (cdr (sys-argv)) '("--print-ptx")) (print (kernels))
+    (progn (check-all) (print (cat "RECSYS_LAUNCH_OK checks=" (str (k/checks))))))
+  0)

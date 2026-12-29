@@ -1,0 +1,58 @@
+;;; What the session drivers share: rounds with different device addresses and buffer contents, and the reply buffers of the
+;;; runtime. The setting of a round is in tallies of driver_kit.aln, so callbacks from C can read it too.
+
+(module session_kit
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export rounds! dev filler text accepts! refuses! refuses-with! refuses-with-text!)
+
+  ;; Bases of the device addresses and handles of each round: none, an ordinary address, and one with an ARM64 tag, 0xb4, in
+  ;; its top byte. A word with that tag is negative when it is read as signed, and no host address.
+  (def- bases () -> (list int) '(0 16384 12970366926827094016))
+
+  ;; Runs body once for each base. Buffers that the runtime must fill hold 0xa5 bytes in one round and 0xda bytes in the next,
+  ;; so a byte that it left out shows in both.
+  (def rounds! ((body (fn () any !ffi))) -> bool !ffi
+    (k/times (i 0 (len (bases)))
+      (k/tally! 40 i)
+      (k/tally! 41 (if (fx= (fxmod i 2) 0) 165 218))
+      (k/scope (body))))
+
+  ;; Device address or handle number n, which is below 65536, of this round.
+  (def dev ((n i64)) -> int !ffi (+ (nth (k/low32 (k/tally 40)) (bases)) n))
+
+  ;; What unwritten bytes hold in this round.
+  (def filler () -> i64 !ffi (k/low32 (k/tally 41)))
+
+  ;; Number of bytes before the first NUL among bytes i to n - 1 of p. A byte that the runtime did not write is an error.
+  (def- text-length ((what str) (p int) (i i64) (n i64)) -> i64 !ffi
+    (let ((c (if (fx< i n) (ffi-read-u8 p i) 255)))
+      (cond ((fx= c 0) i) ((fx< c 128) (text-length what p (fx+ i 1) n))
+            (t (error (cat "driver check failed: the text of " what " has no end"))))))
+
+  ;; The C string that the runtime left in the n bytes at p.
+  (def text ((what str) (p int) (n i64)) -> str !ffi (let ((m (text-length what p 0 n))) (if (fx= m 0) "" (ffi-read-str p m))))
+
+  ;; f with fresh blocks for an error code of 64 and a message of 256 bytes.
+  (def- with-reply ((f (fn (int int) any !ffi))) -> any !ffi (k/scope (f (k/dirty 64 (filler)) (k/dirty 256 (filler)))))
+
+  ;; Checks that call f succeeds.
+  (def accepts! ((what str) (f (fn (int int) bool !ffi))) -> bool !ffi (k/chk! what (with-reply f)))
+
+  ;; Checks that call f fails with this error code and a message that has part in it.
+  (def refuses-with! ((what str) (code str) (part str) (f (fn (int int) bool !ffi))) -> bool !ffi
+    (with-reply
+      (lambda ((c int) (m int)) -> any
+        (k/chk! (cat what " is refused") (not (f c m)))
+        (let ((got (text what c 64)) (msg (text what m 256)))
+          (k/chk! (cat what " gave " got " " msg) (and (equal got code) (not (equal msg "")) (s/contains msg part)))))))
+
+  ;; Checks that call f fails as an invalid argument.
+  (def refuses! ((what str) (f (fn (int int) bool !ffi))) -> bool !ffi (refuses-with! what "ERR_INVALID_ARG" "" f))
+
+  ;; Checks that call f, which has no error code, fails with a message.
+  (def refuses-with-text! ((what str) (f (fn (int) bool !ffi))) -> bool !ffi
+    (with-reply
+      (lambda ((_c int) (m int)) -> any
+        (k/chk! (cat what " is refused") (not (f m)))
+        (k/chk! (cat what " has a message") (not (equal (text what m 256) "")))))))

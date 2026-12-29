@@ -1,0 +1,40 @@
+;;; What each session driver needs of the C runtime: the C input that is compiled for it, and the structs, constants, functions
+;;; and data that it names. run_driver.aln reads the layouts and types of all of them from the debug information.
+
+(module driver_table
+  (import str :as s)
+  (export c-input structs constants functions data)
+
+  ;; Compiler arguments that name the C input.
+  (def c-input ((_driver str)) -> (list str)
+    '("ext/ml/alien_ml_rt.c"))
+
+  ;; Structs, each with those inside it. The first one tells which unit has the functions.
+  (def structs ((driver str)) -> (list str)
+    (if (equal driver "lt_stream_buffers") '("RtState" "struct RtCublasLt" "RtLtStreamBufs") '("RtState" "RtSlot")))
+
+  ;; Enumerators and integer macros.
+  (def constants ((driver str)) -> (list str)
+    (s/split-ws
+      (cond ((equal driver "graph_engine")
+             (cat "DT_F32 DT_I32 DT_I64 CU_STREAM_CAPTURE_MODE_THREAD_LOCAL RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED "
+                  "RT_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED"))
+            ((equal driver "recsys_launch") "DT_F32 DT_I32 DT_I64")
+            (t ""))))
+
+  ;; Static functions.
+  (def functions ((driver str)) -> (list str)
+    (s/split-ws
+      (cond ((equal driver "graph_engine")
+             (cat "rt_cgraph_begin rt_cgraph_end rt_cgraph_run rt_cgraph_free rt_cgraph_lookup_slot rt_cuda_upload_bytes_cap_safe "
+                  "rt_cuda_copy_into rt_recsys_bias_relu_fwd rt_recsys_copy_slice rt_recsys_copy_2d_slice rt_recsys_adam_advance "
+                  "rt_recsys_adam_step rt_cublas_gemm rt_cublas_bmm rt_cuda_ext_dispatch rt_make_handle"))
+            ((equal driver "recsys_launch")
+             (cat "rt_cuda_grid_1d rt_recsys_adam_step rt_recsys_hinge_fwd_bwd rt_recsys_bias_relu_fwd rt_recsys_relu_bias_bwd "
+                  "rt_recsys_copy_slice rt_recsys_interact_bwd rt_rs_tbe_check"))
+            ((equal driver "lt_stream_buffers")
+             "rt_lt_stream_bufs rt_lt_prepare_transpose rt_cublaslt_on_stream_free rt_cgraph_discard rt_cublaslt_shutdown")
+            (t (error (cat "no session driver is called " driver))))))
+
+  ;; Static data.
+  (def data ((driver str)) -> (list str) (if (equal driver "recsys_launch") '("RT_CUDA_RECSYS_PTX") nil)))

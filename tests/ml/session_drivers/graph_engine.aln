@@ -1,0 +1,235 @@
+;;; CUDA Graph capture, replay and teardown, and the launch and alias checks of the CUDA operations, in the unmodified runtime
+;;; against a fake driver. Each callback checks the handles it gets. A wrong one, or a call that the runtime must not make,
+;;; ends the process. gpu/m9_cudagraph_r12_test.aln builds and runs this and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import session_kit :as r)
+(import w50_c :as rt)
+
+;; Handles of the round. No two of them, and no device address, are equal.
+(def- stream () -> int !ffi (r/dev 32784))
+(def- recsys-module () -> int !ffi (r/dev 32800))
+(def- graph () -> int !ffi (r/dev 32816))
+(def- executable () -> int !ffi (r/dev 32832))
+
+;; Counters and switches of the fake driver, by name.
+(def- slot-of ((name any)) -> i64
+  (cdr (assoc name '((destroys . 0) (launches . 1) (fail-at . 2) (capture-invalid . 3) (fail-instantiate . 4) (memsets . 5)))))
+(defmacro ref (name) `(k/low32 (k/tally ,(slot-of name))))
+(defmacro set! (name v) `(k/tally! ,(slot-of name) ,v))
+
+;; ---- Fake driver ----
+
+(def- on-sync ((s int)) -> i64 !ffi (progn (k/hook-chk! "synchronized stream" (= s (stream))) 0))
+(def- on-begin ((s int) (mode int)) -> i64 !ffi
+  (k/hook-chk! "captured stream and mode" (and (= s (stream)) (= mode (c/enum "CU_STREAM_CAPTURE_MODE_THREAD_LOCAL"))))
+  0)
+;; Ends a capture without a graph while capture-invalid is on.
+(def- on-end ((s int) (out int)) -> i64 !ffi
+  (k/hook-chk! "stream of the ended capture" (= s (stream)))
+  (let ((bad (fx= (ref capture-invalid) 1)))
+    (ffi-write-ptr out 0 (if bad 0 (graph)))
+    (if bad (c/enum "RT_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED") 0)))
+(def- on-instantiate ((out int) (g int) (flags int)) -> i64 !ffi
+  (k/hook-chk! "instantiated graph and flags" (and (= g (graph)) (= flags 0)))
+  (let ((bad (fx= (ref fail-instantiate) 1)))
+    (ffi-write-ptr out 0 (if bad 0 (executable)))
+    (if bad 1 0)))
+(def- on-graph-destroy ((g int)) -> i64 !ffi (progn (k/hook-chk! "destroyed graph" (= g (graph))) 0))
+(def- on-exec-destroy ((e int)) -> i64 !ffi
+  (k/hook-chk! "destroyed executable graph" (= e (executable)))
+  (set! destroys (fx+ (ref destroys) 1))
+  0)
+;; Replay number fail-at fails.
+(def- on-graph-launch ((e int) (s int)) -> i64 !ffi
+  (k/hook-chk! "replayed graph and stream" (and (= e (executable)) (= s (stream))))
+  (set! launches (fx+ (ref launches) 1))
+  (if (fx= (ref launches) (ref fail-at)) 1 0))
+;; The upload of the bytes 0, 0x12, 0x34, 0x8a inside a capture becomes a memset of one word.
+(def- on-memset ((to int) (word int) (n int) (s int)) -> i64 !ffi
+  (k/hook-chk! "memset of the uploaded word" (and (= to (r/dev 256)) (= word 2318668288) (= n 1) (= s (stream))))
+  (set! memsets (fx+ (ref memsets) 1))
+  0)
+
+;; Calls that nothing here may lead to. C callers drop their arguments themselves, so none are declared.
+(def- never-upload () -> i64 !ffi (progn (k/hook-chk! "unexpected cuMemcpyHtoD_v2" nil) 1))
+(def- never-launch () -> i64 !ffi (progn (k/hook-chk! "unexpected cuLaunchKernel on rejected call" nil) 1))
+(def- never-gemm () -> i64 !ffi (progn (k/hook-chk! "unexpected cublasSgemm_v2 on aliased output" nil) 1))
+(def- never-bmm () -> i64 !ffi (progn (k/hook-chk! "unexpected cublasSgemmStridedBatched on aliased output" nil) 1))
+
+;; ---- Session ----
+
+;; Makes slot i a live CUDA slot of gen with n elements in nbytes bytes at address p.
+(def- slot! ((st int) (i i64) (gen i64) (p i64) (dtype i64) (n i64) (nbytes i64)) -> int !ffi
+  (c/fill! (k/fill-byte! (c/at st "RtState.slots" i) 0 (c/size "RtSlot")) "RtSlot" "in_use" 1 "is_cuda" 1 "gen" gen
+           "dev_ptr" (r/dev p) "dtype" dtype "numel" n "nbytes" nbytes))
+
+;; A session with one tensor, one pooled block and the fake driver.
+(def- session! () -> int !ffi
+  (k/times (i 0 6) (k/tally! i 0))
+  (let ((st (c/new "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" (stream) "cu.recsys_mod" (recsys-module) "cublas.loaded" 1
+                   "active_handles" 1 "last_new_slot" 1 "cu_pool[0].dev_ptr" (r/dev 512) "cu_pool[0].alloc_bytes" 256
+                   "cu_pool_len" 1 "cu_pool_bytes" 256)))
+    (slot! st 1 2 256 (c/enum "DT_F32") 4 16)
+    (c/hooks! st "RtState" "cu.cuStreamSynchronize" on-sync "cu.cuStreamBeginCapture_v2" on-begin "cu.cuStreamEndCapture" on-end
+              "cu.cuGraphInstantiateWithFlags" on-instantiate "cu.cuGraphDestroy" on-graph-destroy
+              "cu.cuGraphExecDestroy" on-exec-destroy "cu.cuGraphLaunch" on-graph-launch "cu.cuMemsetD32Async" on-memset)
+    (c/fill! st "RtState" "cu.cuMemcpyHtoD_v2" (ffi-callback never-upload () -> i32)
+             "cu.cuLaunchKernel" (ffi-callback never-launch () -> i32) "cublas.cublasSgemm_v2" (ffi-callback never-gemm () -> i32)
+             "cublas.cublasSgemmStridedBatched" (ffi-callback never-bmm () -> i32))))
+
+;; ---- Graph lifetimes ----
+
+(def- begin! ((st int)) -> bool !ffi
+  (r/accepts! "capture begins" (lambda ((ec int) (eb int)) -> bool (rt/rt_cgraph_begin st ec eb 256))))
+;; Ends the capture with a graph and returns its id.
+(def- end! ((st int)) -> i64 !ffi
+  (let ((out (k/buf 8)))
+    (r/accepts! "capture ends" (lambda ((ec int) (eb int)) -> bool
+                                       (let ((id (rt/rt_cgraph_end st ec eb 256))) (k/w! out 0 id) (fx> id 0))))
+    (k/wfx out 0)))
+;; Ends the capture without one.
+(def- end-fails! ((st int) (what str) (code str)) -> bool !ffi
+  (r/refuses-with! what code "" (lambda ((ec int) (eb int)) -> bool
+                                        (not (k/chk! what (fx= (rt/rt_cgraph_end st ec eb 256) -1))))))
+;; Calls for accepts! and refuses!: (free-graph st id), and (run-graph st id n), which replays it n times.
+(defmacro free-graph (st id) `(lambda ((ec# int) (eb# int)) -> bool (rt/rt_cgraph_free ,st ,id ec# eb# 256)))
+(defmacro run-graph (st id n) `(lambda ((ec# int) (eb# int)) -> bool (rt/rt_cgraph_run ,st ,id nil ,n nil ec# eb# 256)))
+
+;; Destroyed executable graphs and pooled blocks so far.
+(def- check-freed ((st int) (what str) (destroyed i64) (pooled i64)) -> bool !ffi
+  (k/chk! what (and (fx= (ref destroys) destroyed) (fx= (c/get st "RtState.cu_pool_len") pooled))))
+
+;; A graph takes the pool, replays, survives a capture that fails, goes stale with its tensor, and gives the pool back.
+;; Returns its id.
+(def- check-first-graph ((st int)) -> i64 !ffi
+  (begin! st)
+  (k/chk! "upload inside a capture" (fx= (rt/rt_cuda_upload_bytes_cap_safe st (r/dev 256) (k/u32s (list 2318668288)) 4) 0))
+  (k/chk! "the upload became one memset" (fx= (ref memsets) 1))
+  (let ((id (end! st)))
+    (check-freed st "the graph has the pooled block" 0 0)
+    (r/accepts! "8 replays" (run-graph st id 8))
+    (k/chk! "8 launches" (and (fx= (ref launches) 8) (= (c/get st "RtState.cuda_launches") 8)))
+    (r/refuses! "no replay" (run-graph st id 0))
+    (begin! st)
+    (r/refuses-with! "free inside a capture" "ERR_UNSUPPORTED" "" (free-graph st id))
+    (k/chk! "nothing destroyed" (fx= (ref destroys) 0))
+    (set! capture-invalid 1)
+    (end-fails! st "end of an invalidated capture" "ERR_CUDA")
+    (k/chk! "the session is not poisoned" (fx= (c/get st "RtState.poisoned") 0))
+    (set! capture-invalid 0)
+    (c/put! (c/at st "RtState.slots" 1) "RtSlot.gen" 3)
+    (c/put! st "RtState.cuda_reuses" (+ (c/get st "RtState.cuda_reuses") 1))
+    (r/refuses-with! "replay with a stale tensor" "ERR_STALE_HANDLE" "" (run-graph st id 1))
+    (k/chk! "still 8 launches" (fx= (ref launches) 8))
+    (r/accepts! "free of the graph" (free-graph st id))
+    (check-freed st "the pooled block is back" 1 1)
+    id))
+
+;; Captures that fail leave nothing behind. Returns the id of a new graph, which is not the old one.
+(def- check-failed-captures ((st int) (old i64)) -> i64 !ffi
+  (begin! st)
+  (set! fail-instantiate 1)
+  (end-fails! st "end without an executable graph" "ERR_CUDA")
+  (check-freed st "nothing kept without an executable graph" 1 1)
+  (set! fail-instantiate 0)
+  (begin! st)
+  (k/chk! "a large upload inside a capture" (fx= (rt/rt_cuda_upload_bytes_cap_safe st (r/dev 256) (k/zbuf 1028) 1028)
+                                                 (c/enum "RT_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED")))
+  (end-fails! st "end after a large upload" "ERR_CUDA")
+  (check-freed st "nothing kept after a large upload" 1 1)
+  (begin! st)
+  (let ((id (end! st)))
+    (k/chk! "a new id" (not (fx= id old)))
+    (r/refuses! "free of the old id" (free-graph st old))
+    (k/chk! "the new graph lives" (fx= (ref destroys) 1))
+    id))
+
+;; The second of 3 replays fails and poisons the session, which then keeps its graph.
+(def- check-poisoned ((st int) (id i64)) -> bool !ffi
+  (set! fail-at (fx+ (ref launches) 2))
+  (r/refuses-with! "replay that the driver fails" "ERR_SESSION_POISONED" "" (run-graph st id 3))
+  (k/chk! "the session is poisoned" (fx= (c/get st "RtState.poisoned") 1))
+  (k/chk! "one more launch" (= (c/get st "RtState.cuda_launches") 9))
+  (r/refuses-with! "free in a poisoned session" "ERR_SESSION_POISONED" "" (free-graph st id))
+  (check-freed st "a poisoned session destroys nothing" 1 0)
+  (let* ((i (rt/rt_cgraph_lookup_slot st id)) (g (c/at st "RtState.cgraphs" i)))
+    (k/chk! "the graph is still known" (fx> i 0))
+    (k/each (p (list (c/get g "RtCudaGraph.pinned_pool") (c/get g "RtCudaGraph.ref_handles") (c/get g "RtCudaGraph.owned")))
+      (k/take-back! p))
+    t))
+
+;; ---- Launch and alias checks ----
+
+;; A copy of slot 1 at address p.
+(def- like-slot-1 ((st int) (p i64) (dtype i64)) -> int !ffi
+  (c/fill! (k/copy! (k/buf (c/size "RtSlot")) (c/at st "RtState.slots" 1) (c/size "RtSlot")) "RtSlot" "dev_ptr" (r/dev p) "dtype" dtype))
+
+;; (refuse st "what" (function argument ...)): the call, which also gets an error code and a message, must fail.
+(defmacro refuse (st what call)
+  `(r/refuses! ,what (lambda ((ec# int) (eb# int)) -> bool (,(car call) ,st ,@(cdr call) ec# eb# 256))))
+;; The same for a function that has no error code.
+(defmacro refuse-product (st what call)
+  `(r/refuses-with-text! ,what (lambda ((eb# int)) -> bool (,(car call) ,st ,@(cdr call) eb# 256))))
+
+;; Wrong types, extents beyond int32_t, and outputs that overlap an input never reach the driver.
+(def- check-rejected ((st int)) -> bool !ffi
+  (let* ((f32 (c/enum "DT_F32")) (a (like-slot-1 st 256 f32)) (b (like-slot-1 st 512 (c/enum "DT_I32"))) (big 2147483647)
+         (m1 (like-slot-1 st 512 f32)) (m2 (like-slot-1 st 768 f32)) (m3 (like-slot-1 st 1024 f32)))
+    (refuse st "copy between types" (rt/rt_cuda_copy_into a b))
+    (refuse st "bias of a huge batch" (rt/rt_recsys_bias_relu_fwd a a b big big 1))
+    (refuse st "slice onto itself" (rt/rt_recsys_copy_slice t a a 1 2 2 0))
+    (refuse st "slice between types" (rt/rt_recsys_copy_slice t a b 1 2 2 0))
+    (refuse st "slice of two rows onto itself" (rt/rt_recsys_copy_slice t a a 2 2 2 0))
+    (refuse st "2D slice onto itself" (rt/rt_recsys_copy_2d_slice a a 1 2 0 2 0 2 1.0 nil))
+    (refuse st "scaled 2D slice out of range" (rt/rt_recsys_copy_2d_slice a a 1 2 0 2 1 2 1.0 t))
+    (refuse st "Adam step counter of 16 bytes" (rt/rt_recsys_adam_advance b 0.9 0.99))
+    (r/refuses-with! "Adam with one buffer as parameter and gradient" "ERR_INVALID_ARG" "distinct"
+      (lambda ((ec int) (eb int)) -> bool (rt/rt_recsys_adam_step st a a m1 m2 m3 0.01 0.9 0.99 1e-8 0.0 0 ec eb 256)))
+    (refuse-product st "product into its left factor" (rt/rt_cublas_gemm a m1 a 2 2 2 nil nil))
+    (refuse-product st "product into its right factor" (rt/rt_cublas_gemm a m1 m1 2 2 2 nil nil))
+    (refuse-product st "batched product into its left factor" (rt/rt_cublas_bmm a m1 a 1 2 2 2 nil nil))
+    (refuse-product st "batched product into its right factor" (rt/rt_cublas_bmm a m1 m1 1 2 2 2 nil nil))))
+
+;; Fills slots 2 to 11 of the session.
+(def- fill-slots! ((st int)) -> bool !ffi
+  (let ((f32 (c/enum "DT_F32")) (i32 (c/enum "DT_I32")) (i64 (c/enum "DT_I64")))
+    (k/each (row (list (list 2 512 f32 4 16) (list 3 768 i64 1 8) (list 4 1024 i32 1 4) (list 5 1280 i32 2 8) (list 6 1536 f32 4 16)
+                       (list 7 1792 i32 2 8) (list 8 2048 i32 2 8) (list 9 2304 i32 1 4) (list 10 2560 i32 1 4) (list 11 2816 f32 8 32)))
+      (slot! st (nth 0 row) 1 (nth 1 row) (nth 2 row) (nth 3 row) (nth 4 row)))))
+
+;; The token x of a request: a number i stands for the handle of slot i. Rounds with the filler 0xda leave it room.
+(def- token ((st int) (x any)) -> int !ffi
+  (let* ((s (if (stringp x) x (str (rt/rt_make_handle x (c/get (c/at st "RtState.slots" x) "RtSlot.gen")))))
+         (n (fx+ (len s) 1)) (p (k/dirty (if (fx= (r/filler) 165) n 32) (r/filler))))
+    (k/copy! p (k/cstr s) n)))
+
+;; Sends the request of verb with arguments args to the CUDA dispatcher, which must refuse it with part in the message.
+(def- refuse-request ((st int) (verb str) (args (list any)) (part str)) -> bool !ffi
+  (let* ((words (append (list "V1" "1" verb) args)) (pay (k/dirty 64 (r/filler)))
+         (toks (k/i64s (k/listing (lambda ((i i64)) -> any (token st (nth i words))) (len words)))))
+    (r/refuses-with! (cat verb " with aliased buffers") "ERR_INVALID_ARG" part
+      (lambda ((ec int) (eb int)) -> bool
+        (not (k/chk! verb (fx= (rt/rt_cuda_ext_dispatch st (k/cstr verb) toks (len words) pay 64 ec eb 256) -1)))))
+    (k/chk! (cat verb " has no payload") (equal (r/text "payload" pay 64) ""))))
+
+;; Requests whose outputs alias an input.
+(def- check-requests ((st int)) -> bool !ffi
+  (fill-slots! st)
+  (refuse-request st "GEMM_INTO" '(1 2 1 "2" "2" "2" "0" "0") "")
+  (refuse-request st "BMM_INTO" '(1 2 2 "1" "2" "2" "2" "0" "0") "")
+  (refuse-request st "TBE_BWD_ADAGRAD" '(1 2 3 4 5 6 7 7 8 9 10 11 "1" "1" "4" "1" "0" "0" "2" "2" "0.1" "0.01") "distinct")
+  (k/times (i 2 12) (c/put! (c/at st "RtState.slots" i) "RtSlot.in_use" 0)))
+
+;; One session in each round.
+(def main () -> i64 (!io !ffi)
+  (r/rounds!
+    (lambda () -> any
+      (let* ((st (session!)) (id (check-failed-captures st (check-first-graph st))))
+        (check-rejected st)
+        (check-requests st)
+        (check-poisoned st id))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "GRAPH_ENGINE_OK checks=" (str (k/checks))))
+  0)
