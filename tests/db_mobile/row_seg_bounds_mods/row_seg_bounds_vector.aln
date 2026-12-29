@@ -1,0 +1,113 @@
+;;; Last good builder values, tombstone tail and node degrees of a vector snapshot, and a chunk flush
+;;; without a valid id (groups 10 to 13 of row_seg_store_bounds_test.aln).
+(module row_seg_bounds_mods.row_seg_bounds_vector
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vs)
+  (import query.row_seg_view_checks :only (check-steps all-of rep-str u32s patch))
+  (import query.row_seg_view_fixtures :only (mk-row2))
+  (export g-builder-limits g-tombstone-tail g-node-degrees g-negative-chunk)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Vector snapshots
+  ;; ---------------------------------------------------------------------------
+
+  ;; VecErr code of a result, or 0 when it succeeded.
+  (def- (vec-code a) ((r (res/Result a vc/VecErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (vc/vec-err-code e))))
+
+  ;; Build an L2 index of the rows 0.0 to 2.0 with keys 1 to 3.
+  (def- build3 ((m i64) (ef i64)) -> (res/Result vs/AdmvIndex vc/VecErr)
+    (vs/admv-index-build 1 1 (vc/MetricL2) 1 m ef (vec 1 2 3) (vec (vec 0.0) (vec 1.0) (vec 2.0))
+                         (vec-make 3 (vc/make-vectoken 0 0))))
+
+  ;; Group 10: M = 255 and ef_construction = 65536 are the last good builder values. They reach the
+  ;; snapshot header, and the next value of either is a bad argument (1).
+  (def g-builder-limits () -> bool
+    (check-steps
+      (((res/Ok _) (vs/admv-index-new 1 1 (vc/MetricL2) 1 255 65536))
+       ((res/Ok ix) (build3 255 65536))
+       ((res/Ok hdr) (vs/admv-peek-header (vs/admv-encode ix))))
+      (and (fx= (vs/admvheader-m-param hdr) 255) (fx= (vs/admvheader-ef-con hdr) 65536)
+           (all-of (list (cons 256 65536) (cons 255 65537))
+             (lambda ((p (pair i64 i64)))
+               (and (fx= (vec-code (vs/admv-index-new 1 1 (vc/MetricL2) 1 (car p) (cdr p))) 1)
+                    (fx= (vec-code (build3 (car p) (cdr p))) 1)))))))
+
+  ;; Append the CRC32C of a snapshot body.
+  (def- seal ((body str)) -> str (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))
+
+  ;; The eager decoder and the view both open the snapshot with this many live rows, or both refuse
+  ;; it as a bad segment (6) when live is -1.
+  (def- opens-p ((raw str) (live i64)) -> bool
+    (all-of (list (vs/admv-decode-eager raw) (vs/admv-decode raw))
+      (lambda ((r (res/Result vs/AdmvIndex vc/VecErr)))
+        (if (fx< live 0)
+          (fx= (vec-code r) 6)
+          (match r ((res/Ok ix) (fx= (vs/admv-index-live-count ix) live)) ((res/Err _) nil))))))
+
+  ;; Group 11: three rows use three bits of the tombstone byte. The last of them deletes a row, but a
+  ;; bit after it is refused, even though the stored live count allows for one deleted row.
+  (def g-tombstone-tail () -> bool
+    (check-steps
+      (((res/Ok ix) (build3 4 16))
+       (:let ((raw (vs/admv-encode ix)) (toff (bytes-u32-at raw 60))
+              (two-live (patch (sub raw 0 (fx- (len raw) 4)) 44 (bytes-u32 2)))
+              (with-bit (lambda ((bit i64)) -> str
+                          (seal (patch two-live toff (bytes-byte (fxshl 1 bit)))))))))
+      (and (opens-p raw 3) (opens-p (with-bit 2) 2)
+           (all-of (list 3 4 7) (lambda (bit) (opens-p (with-bit bit) -1))))))
+
+  ;; The words lo to hi as a list.
+  (def- words ((lo i64) (hi i64)) -> (list i64) (if (fx> lo hi) nil (cons lo (words (fx+ lo 1) hi))))
+
+  ;; n copies of a word.
+  (def- same ((n i64) (word i64)) -> (list i64) (if (fx<= n 0) nil (cons word (same (fx- n 1) word))))
+
+  ;; Zero bytes up to the next multiple of eight.
+  (def- pad8 ((s str)) -> str (cat s (rep-str (bytes-byte 0) (fxand (fx- 0 (len s)) 7) "")))
+
+  ;; Offsets and neighbors of a layer with n lists, where the first node links to nodes 1 to degree.
+  (def- layer ((n i64) (degree i64)) -> str
+    (u32s (cons 0 (append (same n degree) (words 1 degree)))))
+
+  ;; Key records of rows i to n-1: key and empty token, or key and ordinal for the sorted table.
+  (def- keys ((i i64) (n i64) (sorted bool)) -> str
+    (if (fx>= i n) ""
+      (cat (u32s (cons (fx+ i 1) (cons 0 (if sorted (list i) (list 0 0 0 0)))))
+           (keys (fx+ i 1) n sorted))))
+
+  ;; A hand-written snapshot with M = 2 of eight equal one-lane L2 rows, all on level top (0 or 1),
+  ;; where node 0 has the given degrees on level 0 and level 1.
+  (def- star ((top i64) (degree0 i64) (degree1 i64)) -> str
+    (let* ((upper (fx* 8 top)) (lanes (u32s (same 8 1065353216)))
+           (graph (pad8 (cat (rep-str (bytes-byte top) 8 "") (layer 8 degree0)
+                             (layer upper degree1))))
+           (nodes (pad8 (cat (keys 0 8 nil) (keys 0 8 t))))
+           (goff (fx+ 80 (len lanes))) (poff (fx+ goff (len graph))) (toff (fx+ poff (len nodes))))
+      (seal (cat "ADMH" (u32s (list 1 1 1 1 0 2 16 top 0 8 8 80 goff poff toff 0 42 upper 0))
+                 lanes graph nodes (bytes-byte 0)))))
+
+  ;; Group 12: a node has at most 2 * M neighbors on level 0 and at most M above it. The limit itself
+  ;; opens on both levels, and one neighbor more is refused.
+  (def g-node-degrees () -> bool
+    (and (opens-p (star 0 4 0) 8) (opens-p (star 0 5 0) -1)
+         (opens-p (star 1 4 2) 8) (opens-p (star 1 4 3) -1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Overlay chunks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Open chunk slots with one row in the first slot.
+  (def- open-slots ((row dbt/DbRow)) -> (!vec (? dbt/DbRow)) (vec-set (vec-make 64 nil) 0 row))
+
+  ;; Group 13: a flush of an open chunk without a valid id leaves the overlay as it is, whatever its
+  ;; live and touch counts say. Chunk 0 is the control.
+  (def g-negative-chunk () -> bool
+    (let ((row (mk-row2 0 "a")))
+      (bind (d0 c0 y0) (cd/flush-open-cid 0 (open-slots row) nil 1 1 (map) (map) nil)
+        (bind (d1 c1 y1) (cd/flush-open-cid -1 (open-slots row) nil 1 1 (map) (map) nil)
+          (and (equal (get d0 0) row) (fx= (map-len c0) 0) (null y0)
+               (fx= (map-len d1) 0) (fx= (map-len c1) 0) (null y1)))))))

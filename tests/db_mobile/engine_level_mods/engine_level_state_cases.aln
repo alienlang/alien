@@ -1,0 +1,87 @@
+;;; Engine-level sessions on databases with search or vector state (group 2 of sync/engine_level_test.aln), and the
+;;; operations that stay free on databases without such state (group 3).
+(module engine_level_mods.engine_level_state_cases
+  (import result :as res)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.store :as st)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import db_mobile.sim :as sm)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import sync_fixtures :as f)
+  (import engine_level_device :only (Dev make-dev dev-fs dev-cs dev-prof dev-n DB ED FREE num after put-file cst rep
+                                     newest man ckpt open row put-row index hits local new-dev core-dev local-dev synced
+                                     local-indexed))
+  (import engine_level_sessions :only (ready eput ecode ckpt-refused refused-on))
+  (import engine_level_direct :only (remade))
+  (export index-cases free-cases)
+
+  ;; Newest manifest of fs with one structure of a kind and, when seg is given, one more segment.
+  (def- with-entry ((fs st/SimFs) (kind i64) (seg (? sg/SegEntry))) -> st/SimFs
+    (let* ((p (newest fs)) (m (sg/slotpick-manifest p)) (segs (sg/manifest-segs m)))
+      (st/sim-put-raw fs (DB) (ED) (cat "manifest." (num (sg/slotpick-slot p)))
+        (f/must "manifest" (sg/admn-encode (remade m (list (sg/make-structentry 1 1 kind t))
+                                                   (if (null seg) segs (append segs (list seg))) (sg/manifest-logs m)))) t)))
+
+  ;; Group 2: search and vector entries without sync state. Writes stay allowed; the index is rebuilt from the rows.
+  (def index-cases () -> bool
+    (let* ((d (ckpt (local-indexed))) (db (ready d)) (w (f/must "local write" (eput db 1 3 "alpha three")))
+           (o (index (open (after d (sm/simdb-fs w) 1)))) (n (fx+ (dev-n d) 1))
+           (plain (ckpt (put-row (open (new-dev (sc/PROFILE-CORE) 11 (list (local 1)))) 1 1 "a")))
+           (m (man (dev-fs plain))) (cut (sg/manifest-cut-lsn m))
+           (body (f/must "segment" (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-SEARCH) (sg/manifest-schema-fp m)
+                                                   (sg/manifest-schema-version m) 1 1 cut 4 9) "ADMF")))
+           (seg (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-9-3.adms" (len body)
+                                  (bytes-crc32c body 0 (fx- (len body) (sg/ADMS-TRAILER-BYTES))) cut 1 1))
+           (sfs (with-entry (dev-fs (put-file plain "seg-9-3.adms" body)) (sg/STRUCT-KIND-SEARCH) seg))
+           (vfs (with-entry (dev-fs plain) (sg/STRUCT-KIND-VECTOR) nil))
+           (at20 (lambda ((fs st/SimFs)) -> Dev (make-dev fs (dev-cs plain) (dev-prof plain) 20))))
+      (and (ckpt-refused "search definition" db n t) (ckpt-refused "search definition, after a write" w n t)
+           (f/chk "search: the row an engine-level session wrote is found" (fx= (hits o "alpha") 2))
+           (f/chk "search: the definition stays listed" (fx= (len (sg/manifest-structs (man (dev-fs (ckpt o))))) 1))
+           (refused-on "search segment" (at20 sfs) t)
+           (refused-on "vector structure" (at20 vfs) t))))
+
+  ;; Frames that belong to a session with sync are refused with 15, with and without rows; rows of a synced table or of a
+  ;; local one with a frame that cannot carry them are a bad argument (1), also for the session that owns the registers.
+  (def- sync-frames ((name str) (e en/Engine)) -> bool
+    (let* ((del (list (cd/OpDel 1 1))) (loc (list (cd/OpPut 5 (row (en/engine-pub-snap e) 5 8 "x"))))
+           (merge (f/must "frame" (sp/adsm-encode 0 (f/must "admw" (cd/admw-encode del)) nil (f/copies 48 32))))
+           (o (en/eng-owning-state e))
+           (go (lambda ((what str) (want i64) (x en/Engine) (op i64) (ops (list cd/WriteOp)) (pay str)) -> bool
+                 (f/want (cat what " " name) want (ecode (en/eng-stage-custom-frame x op ops pay t (FREE)))))))
+      (and (go "merge with rows" 15 e (lg/ADML-OP-SYNC-MERGE) del merge) (go "merge" 15 e (lg/ADML-OP-SYNC-MERGE) nil merge)
+           (go "group" 15 e (lg/ADML-OP-GROUP) nil "group") (go "owner: group" 0 o (lg/ADML-OP-GROUP) nil "group")
+           (go "owner: merge" 0 o (lg/ADML-OP-SYNC-MERGE) loc merge)
+           (go "group with rows" 1 e (lg/ADML-OP-GROUP) loc "group")
+           (go "marker with rows" 1 e (lg/ADML-OP-CHECKPOINT-MARKER) del "mark")
+           (go "owner: group with rows" 1 o (lg/ADML-OP-GROUP) loc "group")
+           (go "owner: marker with rows" 1 o (lg/ADML-OP-CHECKPOINT-MARKER) loc "mark"))))
+
+  ;; Group 3: databases without such state keep every engine-level operation.
+  (def free-cases () -> bool
+    (let* ((d (core-dev)) (n (dev-n d))
+           (a (f/must "synced table" (eput (ready d) 1 1 "first")))
+           (b (f/must "checkpoint" (sm/sim-db-checkpoint a (fx+ n 1) nil nil)))
+           (o (open (after d (sm/simdb-fs b) 2)))
+           (l (ckpt (put-row (open (local-dev)) 5 1 "a")))
+           (le (f/must "local" (eput (ready l) 5 2 "b"))) (e (sm/simdb-engine a))
+           (k (f/must "marker" (en/eng-stage-custom-frame e (lg/ADML-OP-CHECKPOINT-MARKER) nil "mark" t (FREE))))
+           (kl (en/stageresult-lsn k))
+           (ke (f/must "flush" (en/eng-on-flush-ok (f/must "append" (en/eng-on-append-ok (en/stageresult-engine k) kl)) kl))))
+      (and (f/chk "synced tables without sync state: rows get their first versions at the next open with sync"
+                  (match (sy/sync-replica-read-row (rep o) 1 1) ((res/Ok r) (not (null r))) ((res/Err _) nil)))
+           (f/chk "local tables: checkpoint and rotation" (and (res/ok-p (sm/sim-db-checkpoint le (fx+ (dev-n l) 1) nil nil))
+                                                             (res/ok-p (sm/sim-db-rotate le (fx+ (dev-n l) 1) "ROTSALT1" nil))))
+           (f/chk "a checkpoint marker is no sync state" (fx= (ecode (en/eng-ckpt-start ke 9 (FREE))) 0))
+           (sync-frames "without sync state" e) (sync-frames "with sync state" (sm/simdb-engine (ready (synced 1))))
+           (f/chk "status and text of the refusal"
+                  (and (fx= (sc/status-from-eng (en/EngProfileRequired)) 115)
+                       (string-eq-at (en/eng-err-msg (en/EngProfileRequired)) 6
+                                     "this database has sync, search or vector state; open it with that profile")
+                       (equal (ss/stepout-resp (ss/core-eng-fail (cst o) (en/EngProfileRequired)))
+                              (sc/mv-err-resp 115 "adms: open this database with its sync or index profile"))))))))

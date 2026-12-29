@@ -1,0 +1,146 @@
+;;; Recovered sync bindings, sync envelope limits, and exact proto and sync boundaries (groups 7 to 10 of
+;;; sync/engine_level_test.aln).
+(module engine_level_mods.engine_level_sync_cases
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_persist :as sp)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.step_codec :as sc)
+  (import sync_fixtures :as f)
+  (import engine_level_device :only (dev-fs eng man ckpt open table tables new-dev synced zeros))
+  (export g-recovered-binding g-sync-envelope-boundary g-sync-hdr-gap g-mutation-gaps)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Groups 7 and 8: recovered bindings and sync envelope limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Group 7: ADRG preserves its bind kind, and ADGP replay confirms at the durable frontier.
+  (def g-recovered-binding () -> bool
+    (let* ((d (ckpt (synced 1)))
+           (m (man (dev-fs d)))
+           (frontier (sg/manifest-durable-frontier m))
+           (rep (f/must "new replica" (sy/sync-replica-new 11 (tables) nil nil 1000)))
+           (pending (f/must "join" (sy/sync-join-group rep 77)))
+           (confirmed (f/must "confirm" (sy/sync-confirm-group pending)))
+           (restore (lambda ((r sy/SyncReplica)) -> sy/SyncReplica
+                      (let ((ckpt (f/must "decode ADRG" (sp/adrg-decode (f/must "encode ADRG" (sp/adrg-encode r))))))
+                        (f/must "restore ADRG" (sp/sync-restore-from-adrg rep ckpt nil)))))
+           (pay (f/must "group frame" (sp/adgp-encode 77)))
+           (replay (lambda ((lsn i64)) -> (? sy/SyncReplica)
+                     (f/must "replay ADGP" (sp/sync-drain-open (eng d) m (map) (map) rep
+                                           (list (cons (lg/ADML-OP-GROUP) (cons lsn pay)))))))
+           (at-frontier (replay frontier))
+           (past-frontier (replay (fx+ frontier 1))))
+      (and (fx> frontier 0)
+           (equal (sy/syncreplica-bind (restore pending)) (sy/BindPending 77))
+           (equal (sy/syncreplica-bind (restore confirmed)) (sy/BindConfirmed 77))
+           (not (null at-frontier)) (equal (sy/syncreplica-bind at-frontier) (sy/BindConfirmed 77))
+           (not (null past-frontier)) (equal (sy/syncreplica-bind past-frontier) (sy/BindPending 77)))))
+
+  ;; Group 8: only ADRG can encode these registers above the ADSM limit, and damaged ADSM aborts replay.
+  (def g-sync-envelope-boundary () -> bool
+    (let* ((mt (table 2 (val/SyncRow)))
+           (wide (val/make-mobiletable (val/mobiletable-schema mt) (vec 1 2)
+                   (vec (val/col-limit-none) (val/col-limit-bytes 920000)) (val/SyncRow) nil 0))
+           (rep (f/must "new replica" (sy/sync-replica-new 11 (list wide) nil nil 1000)))
+           (body (zeros 920000))
+           (write (lambda ((r sy/SyncReplica) (pk i64)) -> sy/SyncReplica
+                    (f/must "large row" (sy/sync-local-upsert-row r 2
+                                        (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText body))) 1))))
+           (full (write (write (write (write rep 1) 2) 3) 4))
+           (adrg (f/must "large ADRG accepted" (sp/adrg-encode full)))
+           (rows (sp/sync-extract-changed-rows rep full))
+           (fp (sy/syncreplica-schema-fp rep))
+           (bad-arg (match (sp/adgp-encode 0) ((res/Err e) e) (_ (error "invalid group ID accepted"))))
+           ;; Size of an ADSM envelope around n write bytes and no rows, or -1 when the encoder refuses it as too large.
+           (size-of (lambda ((n i64)) -> i64
+                      (match (sp/adsm-encode 0 (zeros n) nil fp)
+                        ((res/Ok b) (len b)) ((res/Err e) (if (equal e bad-arg) -1 -2)))))
+           (adsm (f/must "small ADSM" (sp/adsm-encode 0 "" nil fp)))
+           (d (open (new-dev (sc/PROFILE-CORE) 11 (tables))))
+           (damaged (list (cons (lg/ADML-OP-SYNC-MERGE) (cons 1 (sub adsm 0 (fx- (len adsm) 1)))))))
+      (and (fx> (len adrg) 3670000)
+           ;; Exactly 3,670,000 bytes fit, header included. One more does not.
+           (fx= (size-of 3669976) 3670000) (fx= (size-of 3669977) -1)
+           ;; ADRG has an eight-byte larger header. Pad the ADSM header so the two envelopes would have equal size.
+           (match (sp/adsm-encode 0 (zeros 8) rows fp) ((res/Err e) (equal e bad-arg)) (_ nil))
+           (match (sp/sync-drain-open (eng d) (man (dev-fs d)) (map) (map) rep damaged)
+             ((res/Err code) (fx= code (sc/status-from-eng (en/EngBadPayload))))
+             (_ nil)))))
+
+  ;; Group 9: mutation gap in the engine header lower bound, with a valid control beside the refusal.
+  ;; Group 0 is structurally invalid, so sync-respond stays silent (nil). More than DB-U60-MAX cannot be
+  ;; built as a fixnum because (fx+ u60 1) wraps, so the upper bound is proved on the wire instead.
+  (def g-sync-hdr-gap () -> bool
+    (let* ((u60 (dbt/DB-U60-MAX))
+           (rep0 (f/must "new replica" (sy/sync-replica-new 11 (tables) nil nil 1000)))
+           (pend (f/must "join" (sy/sync-join-group rep0 u60)))
+           (rep (f/must "confirm" (sy/sync-confirm-group pend)))
+           (fp (sy/syncreplica-schema-fp rep))
+           (h-ok (sy/make-syncmsghdr 1 u60 fp 1 1))
+           (h-bad (sy/make-syncmsghdr 1 0 fp 1 1))
+           (q-ok (sy/make-syncreq h-ok (list (sy/ReqRoots))))
+           (q-bad (sy/make-syncreq h-bad (list (sy/ReqRoots))))
+           (r-ok (sy/respondresult-resp (sy/sync-respond rep q-ok 1000 10000)))
+           (r-bad (sy/respondresult-resp (sy/sync-respond rep q-bad 1000 10000)))
+           (c-ok (if (null r-ok) -1 (sy/sync-resp-status-code (sy/syncresp-status r-ok)))))
+      (and (f/chk "u60 group max answers" (not (null r-ok)))
+           (f/want "u60 group max ok" 0 c-ok)
+           (f/chk "group 0 silent" (null r-bad)))))
+
+  ;; Sync error code of a result, or 0 when it succeeded.
+  (def- (sy-err a) ((r (res/Result a sy/SyncErr))) -> i64
+    (match r ((res/Ok _) 0) ((res/Err e) (sy/sync-err-code e))))
+
+  ;; Group 10: exact proto sizing and error text, plus sync heap, wire and guard boundaries.
+  ;; Every refusal or boundary sits beside the valid value that proves the setup itself works.
+  (def g-mutation-gaps () -> bool
+    (let* ((rep0 (f/must "new replica" (sy/sync-replica-new 11 (tables) nil nil 1000)))
+           (pend (f/must "join" (sy/sync-join-group rep0 77)))
+           (rep (f/must "confirm" (sy/sync-confirm-group pend)))
+           (st (get (sy/syncreplica-tables rep) 2))
+           (ver (f/version 1000 11))
+           (dead (f/gran-dead 1 ver))
+           (wide (f/gran-row 2 ver (vec (dbt/DbText (f/copies 120 200)))))
+           (cell-st (get (sy/syncreplica-tables rep) 1))
+           (one-cell (f/cell-row 3 ver (rg/LiveAlive) (put (map) 2 (f/val-reg ver (dbt/DbText "x")))))
+           (size-of (lambda ((n i64)) -> i64 (pr/mv-encoded-size (pr/MvBytes (zeros n))))))
+      (and
+        ;; The largest request body fills the message exactly; one more byte has no room.
+        (f/want "largest encoded body" 16777196 (size-of 16777191))
+        (f/want "one byte over the largest body" -2 (size-of 16777192))
+        ;; Invalid UTF-8 cannot be encoded, while the same shape with valid text can.
+        (f/chk "unencodable text" (match (pr/admq-encode 16 (pr/MvStr (bytes-byte 255)))
+                                    ((res/Err e) (and (fx= (pr/proto-err-code e) 16)
+                                                      (equal (pr/proto-err-msg e)
+                                                             "admp: body cannot be encoded")))
+                                    (_ nil)))
+        (f/chk "valid text encodes" (res/ok-p (pr/admq-encode 16 (pr/MvStr "x"))))
+        ;; A whole-row tombstone pays the 160-byte heap floor; a wide row pays its real size.
+        (f/want "tombstone heap floor" 224 (sy/sync-row-heap-bytes st dead))
+        (f/want "wide row heap" 317 (sy/sync-row-heap-bytes st wide))
+        ;; One cell row pays its 59 estimated bytes, the 42-byte cell charge, and 118 bytes for each
+        ;; of the two columns less 22 for the one register it holds.
+        (f/want "one cell row heap" 315 (sy/sync-row-heap-bytes cell-st one-cell))
+        ;; Exact response items on top of the 70-byte ADMC envelope.
+        (f/want "push-ok wire bytes" 79 (sy/sync-resp-wire-bytes (list (sy/AnsPushOk 2 1)) 70))
+        (f/want "retry wire bytes" 85
+                (sy/sync-resp-wire-bytes (list (sy/AnsRetry 4 2 (ft/prefix-root))) 70))
+        ;; A pass needs at least one round trip.
+        (f/want "one round trip starts" 0 (sy-err (sy/sync-pass-start rep "p" 77 1)))
+        (f/want "zero round trips" 1 (sy-err (sy/sync-pass-start rep "p" 77 0)))
+        ;; A pending binding confirms once, confirming the result again leaves it unchanged, and an
+        ;; unbound replica has nothing to confirm. Only a known table has a root.
+        (f/want "pending confirms" 0 (sy-err (sy/sync-confirm-group pend)))
+        (f/chk "confirmed confirms again unchanged"
+               (match (sy/sync-confirm-group rep) ((res/Ok r) (equal r rep)) (_ nil)))
+        (f/want "unbound confirm" 2 (sy-err (sy/sync-confirm-group rep0)))
+        (f/want "known root" 0 (sy-err (sy/sync-replica-root-summary rep 1)))
+        (f/want "unknown root" 13 (sy-err (sy/sync-replica-root-summary rep 999)))))))

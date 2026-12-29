@@ -1,0 +1,149 @@
+;;; Bounds of the header, directory, sweep and raw rows of a row segment (groups 1 to 5 of
+;;; row_seg_store_bounds_test.aln).
+(module row_seg_bounds_mods.row_seg_bounds_segments
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import query.row_seg_view_checks :only (all-of ok= bad-record-p ok-str rep-str u32s patch))
+  (import query.row_seg_view_fixtures :only (col table mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of
+                                             v2-of))
+  (import query.row_seg_view_lazy :only (lazy-view lazy-vc lazy-open))
+  (export g-packing g-smallest-data g-sweep-all-tables g-raw-columns g-largest-row)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Row segments: header, directory and sweep
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stored bytes of the table 2 row with key k and the one-byte tag "a".
+  (def- raw-row ((k i64)) -> str
+    (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 1) (u32s (list k 0)) (bytes-byte 4)
+         (u32s (list 1)) "a"))
+
+  ;; A payload of table 2 with keys 1 and 2 and the given stored rows. The gaps are zero bytes after
+  ;; the directory, before the keys and before the offsets, and every stored offset allows for them.
+  (def- forge ((r1 str) (r2 str) (after-dir i64) (before-keys i64) (before-offs i64)) -> str
+    (let* ((adsc (adsc-of (mk-tbl2 64))) (dir (fx+ 24 (len adsc)))
+           (top (fx+ (fx+ dir 24) after-dir)) (pks (fx+ top before-keys))
+           (offs (fx+ (fx+ pks 16) before-offs)) (d0 (fx+ offs 12))
+           (d1 (fx+ d0 (len r1))) (end (fx+ d1 (len r2))))
+      (cat "ADRS" (u32s (list 2 1 dir top (len adsc))) adsc (u32s (list 2 0 2 pks offs end))
+           (rep-str (bytes-byte 0) (fx+ after-dir before-keys) "") (u32s (list 1 0 2 0))
+           (rep-str (bytes-byte 0) before-offs "") (u32s (list d0 d1 end)) r1 r2)))
+
+  ;; Group 1: the header words and the packing of the sections. Without its own check, each gap
+  ;; would open as a segment with bytes that no field accounts for.
+  (def g-packing () -> bool
+    (let* ((r1 (raw-row 1)) (r2 (raw-row 2)) (good (forge r1 r2 0 0 0)))
+      (and (equal good (v2-of (adsc-of (mk-tbl2 64)) 2 (list (mk-row2 1 "a") (mk-row2 2 "a"))))
+           (res/ok-p (rsv/row-seg-open-view good))
+           (all-of (list (patch good 0 "ADRT") (patch good 4 (bytes-u32 3))
+                         (forge r1 r2 8 0 0) (forge r1 r2 0 8 0) (forge r1 r2 0 0 8))
+             (lambda (raw) (bad-record-p (rsv/row-seg-open-view raw)))))))
+
+  ;; Group 2: a row holds at least its two-byte column count, so two rows need four bytes of data.
+  (def g-smallest-data () -> bool
+    (let ((count (sub (u32s (list 0)) 0 2)))
+      (and (res/ok-p (rsv/row-seg-open-view (forge count count 0 0 0)))
+           (bad-record-p (rsv/row-seg-open-view (forge count (sub count 0 1) 0 0 0))))))
+
+  ;; True iff the checkpoint sweep of a lazy segment passes.
+  (def- sweep-ok ((pay str)) -> (? bool)
+    (let ((z (lazy-open pay nil)))
+      (if (null z)
+        nil
+        (let ((r (rsv/row-seg-verify-all-blocks-and-mono (lazy-view z) (lazy-vc z))))
+          (ok= (vv/vblkresult-val r) t)))))
+
+  ;; Group 3: the sweep reaches every table. A repeated key fails it in the first table and in the
+  ;; second one, and the lazy open itself accepts both segments.
+  (def g-sweep-all-tables () -> bool
+    (let* ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl1) (mk-tbl2 64)))))
+           (rows1 (list (mk-row1 1 1.0 t "a" nil) (mk-row1 2 2.0 t "b" nil)))
+           (rows2 (list (mk-row2 1 "a") (mk-row2 2 "b")))
+           (pay (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows1)
+                                                          (cd/make-adrstablerows 2 rows2)))))
+           (dir (bytes-u32-at pay 12)))
+      (and (sweep-ok pay)
+           (all-of (list 0 1)
+             (lambda (i)
+               (let* ((pks (bytes-u32-at pay (fx+ dir (fx+ 12 (fx* i 24)))))
+                      (bad (patch pay (fx+ pks 8) (u32s (list 1 0)))))
+                 (and (not (null (lazy-open bad nil))) (not (sweep-ok bad)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Row segments: raw rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Table 3 with a required name and an optional blob, neither with a width limit.
+  (def- raw-table () -> val/MobileTable
+    (let ((none (val/col-limit-none)))
+      (table 3 "raw" (list (col "name" 'str nil) (col "blob" 'bytes t)) (vec 1 2 3)
+             (vec none none none))))
+
+  ;; A row of table 3.
+  (def- raw3 ((k i64) (name dbt/DbVal) (blob dbt/DbVal)) -> dbt/DbRow
+    (dbt/make-dbrow k (vec (dbt/DbInt k) name blob)))
+
+  ;; Start of the only row of a one-table payload.
+  (def- row-start ((raw str)) -> i64
+    (bytes-u32-at raw (bytes-u32-at raw (fx+ (bytes-u32-at raw 12) 16))))
+
+  ;; Encoded bytes, or the reason why there are none.
+  (type Bytes (res/Result str cd/CodecErr))
+
+  ;; Read the only row, key 1 of table 3, without decoding it to a DbRow, as (reply . merges): the
+  ;; point reply, then the merges without and with another row.
+  (def- raw-reads ((raw str)) -> (pair Bytes (list Bytes))
+    (let ((merge (lambda ((vw rsv/RowSegView) (d (map i64 dbt/DbRow))) -> Bytes
+                   (rsv/row-seg-encode-merged (adsc-of (raw-table))
+                                              (list (rsv/make-rowsegsrc 3 vw d (map)))))))
+      (match (rsv/row-seg-open-view raw)
+        ((res/Err e) (cons (res/Err e) nil))
+        ((res/Ok vw)
+         (cons (rsv/row-seg-encode-get-at-span vw 3 1 (row-start raw) (len raw) (vv/vv-cache-new 1))
+               (list (merge vw (map))
+                     (merge vw (put (map) 2 (raw3 2 (dbt/DbText "b") (dbt/DbNull))))))))))
+
+  ;; All three reads accept the row, and the merge without another row keeps its bytes.
+  (def- raw-good-p ((raw str)) -> bool
+    (let ((r (raw-reads raw)))
+      (and (res/ok-p (car r)) (all-of (cdr r) (lambda (m) (res/ok-p m))) (ok= (car (cdr r)) raw))))
+
+  ;; All three reads refuse the row as a bad record, although the segment opens.
+  (def- raw-bad-p ((raw str)) -> bool
+    (let ((r (raw-reads raw)))
+      (and (bad-record-p (car r)) (all-of (cdr r) (lambda (m) (bad-record-p m))))))
+
+  ;; Payload of table 3 with one row.
+  (def- raw-of ((name dbt/DbVal) (blob dbt/DbVal)) -> str
+    (v2-of (adsc-of (raw-table)) 3 (list (raw3 1 name blob))))
+
+  ;; Group 4: the column count, NULL, the type tag and the text of a stored row. In the row (1 "a"
+  ;; "b") the count is at byte 0, the text at 16 and the tag of the blob at 17.
+  (def g-raw-columns () -> bool
+    (let* ((a (dbt/DbText "a")) (b (dbt/DbBytes "b")) (raw (raw-of a b)) (o (row-start raw))
+           (at-row (lambda ((off i64) (s str)) -> str (patch raw (fx+ o off) s)))
+           (accent (cat (bytes-byte 195) (bytes-byte 169))))
+      (and (raw-good-p raw) (raw-good-p (raw-of a (dbt/DbNull)))
+           (raw-good-p (raw-of (dbt/DbText accent) b))
+           ;; One column more or less than the schema, with the bytes of all three columns in place.
+           (all-of (list 2 4) (lambda (n) (raw-bad-p (at-row 0 (bytes-byte n)))))
+           (raw-bad-p (raw-of (dbt/DbNull) b))
+           ;; Tag 5 is the last one. The tags after it name no type.
+           (equal (at-row 17 (bytes-byte 5)) raw)
+           (all-of (list 6 7 255) (lambda (tag) (raw-bad-p (at-row 17 (bytes-byte tag)))))
+           ;; The point reply leaves text that isn't ASCII to the decoder, but a merge must check it.
+           (let ((r (raw-reads (at-row 16 (bytes-byte 255)))))
+             (and (ok= (car r) "") (all-of (cdr r) (lambda (m) (bad-record-p m))))))))
+
+  ;; Group 5: a row of exactly MAX-ROW-BYTES passes every raw read, and one byte more passes none.
+  ;; The row header takes 14 bytes, the key 9, the empty name 5, and the blob 5 beside its bytes.
+  (def g-largest-row () -> bool
+    (let* ((n (fx- (val/MAX-ROW-BYTES) 33)) (blob (rep-str "b" (fx+ n 1) ""))
+           (row (lambda ((k i64)) -> dbt/DbRow (raw3 1 (dbt/DbText "") (dbt/DbBytes (sub blob 0 k)))))
+           (raw (lambda ((k i64)) -> str (v2-of (adsc-of (raw-table)) 3 (list (row k))))))
+      (and (fx= (val/row-encoded-size (raw-table) (row n)) (val/MAX-ROW-BYTES))
+           (raw-good-p (raw n)) (raw-bad-p (raw (fx+ n 1)))))))
