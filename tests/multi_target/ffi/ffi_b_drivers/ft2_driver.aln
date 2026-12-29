@@ -1,0 +1,112 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/ft2_driver.aln -- Pure-Alien host driver for fast_tramp_v2_test.
+;;; Exercises every export of ft2-lib-src (0/2/6/8/12 params, fixnum/BigInt boundaries, unsigned c-ptr,
+;;; reentrant C -> Alien -> C -> Alien with >6 args and caught inner trap, fast-catch -> leaf/non-leaf clear,
+;;; 500k-call native C-ABI timing loop via ft2_bench.als, and thread_detach + shutdown lifecycle).
+;;; Every call here goes through a guard_* entry of asm_guards.aln, which fails the run if the export loses a
+;;; callee-saved register or the stack pointer; only the timing loop calls nl_p6 directly.
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+(extern-c sut-last-error "sut_last_error" () -> c-ptr)
+
+(extern-c leaf-inc "guard_leaf_inc" ((x i64)) -> i64)
+(extern-c nl-p0 "guard_nl_p0" () -> i64)
+(extern-c nl-p2-i64 "guard_nl_p2_i64" ((a i64) (b i64)) -> i64)
+(extern-c nl-u64-id "guard_nl_u64_id" ((x u64)) -> u64)
+(extern-c nl-cptr-id "guard_nl_cptr_id" ((p c-ptr)) -> c-ptr)
+(extern-c nl-p6 "guard_nl_p6" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+(extern-c nl-p8 "guard_nl_p8" ((a i64) (b i32) (c u32) (d bool) (s c-str) (u u64) (g i64) (h i64)) -> i64)
+(extern-c nl-p12 "guard_nl_p12"
+  ((g0 i64) (g1 i64) (g2 i64) (g3 i64) (g4 i64) (g5 i64) (g6 i64) (g7 i64)
+   (f0 f64) (f1 f32) (b0 bool) (f2 f64)) -> i64)
+(extern-c nl-trap "guard_nl_trap" ((tag i64)) -> i64)
+(extern-c nl-outer "guard_nl_outer" ((x i64)) -> i64)
+(extern-c ft2-bench-p6 "ft2_bench_p6" ((n i64) (init i64)) -> i64)
+
+;; Return the current SUT error string, or nil when alien_last_error() is NULL.
+(def- last-err-str () -> (? str) !ffi
+  (let ((p (sut-last-error)))
+    (if (= p 0) nil (ffi-read-cstr p 4096))))
+
+;; True when alien_last_error() is non-NULL and contains needle.
+(def- last-err-has? ((needle str)) -> bool !ffi
+  (let ((e (last-err-str)))
+    (and (stringp e) (fx>= (string-find e needle 0) 0))))
+
+;; Fail immediately with diagnostic label and current alien_last_error() text when ok is false.
+(def- chk! ((ok bool) (label str)) -> bool (!io !ffi)
+  (if ok
+    t
+    (let ((e (last-err-str)))
+      (print-err (cat "FAIL " label " (err=" (if (stringp e) e "NULL") ")"))
+      (error (cat "ft2 check failed: " label)))))
+
+;; Reentrant callback invoked from nl_outer: calls 8-arg nl_p8 and verifies alien_last_error() stays NULL.
+(def reent8 ((x int)) -> int !ffi
+  (let ((r (nl-p8 x -5 2147483648 t "hello" 100 7 8)))
+    (if (= (sut-last-error) 0) r -999999)))
+
+;; Reentrant callback invoked from nl_outer: triggers inner nl_trap, checks error, then clears via leaf_inc.
+(def reent-trap ((x int)) -> int !ffi
+  (let* ((_t (nl-trap x))
+         (has-boom (last-err-has? "ft2-boom-")))
+    (if (not has-boom)
+      -888888
+      (let ((ok (leaf-inc x)))
+        (if (= (sut-last-error) 0) ok -666666)))))
+
+(export-c "c_reent8" reent8 ((x i64)) -> i64)
+(export-c "c_reent_trap" reent-trap ((x i64)) -> i64)
+
+;; Format hundredths (ns * 100 rounded to integer) as "<whole>.<2-digits>".
+(def- fmt-centi ((centi i64)) -> str
+  (let* ((w (fx/ centi 100))
+         (f (fxmod centi 100)))
+    (cat (str w) "." (if (fx< f 10) (cat "0" (str f)) (str f)))))
+
+;; Run all 23 correctness/reentrancy/lifecycle checks plus the 500k-call nl_p6 microbenchmark.
+(def main () -> i64 (!io !ffi)
+  (let* ((b60 (* 1073741824 1073741824))
+         (i64-max (- (* b60 8) 1))
+         (i64-min (- 0 (* b60 8)))
+         (u64-max (- (* b60 16) 1))
+         ;; 0xdeadbeef12345678 = 3735928559 * 2^32 + 305419896
+         (cptr-magic (+ (* 3735928559 4294967296) 305419896))
+         ;; 10 + INT32_MIN + UINT32_MAX + 1 + 4 + 100 - 3 + 7
+         (exp-p8 (+ (+ (+ 10 -2147483648) (+ 4294967295 1)) (+ (+ 4 100) (+ -3 7))))
+         ;; (10 - 5 + 0x80000000 + 1 + 5 + 100 + 7 + 8) + 11
+         (exp-reent (+ (+ (- 10 5) (+ 2147483648 1)) (+ (+ 5 100) (+ 7 (+ 8 11))))))
+    (chk! (fx= (sut-init) 0) "alien_lib_init() == 0")
+    (chk! (and (= (nl-p0) 42) (= (sut-last-error) 0)) "nl_p0() == 42 && err == NULL")
+    (chk! (= (nl-p2-i64 10 20) 30) "nl_p2_i64(10, 20) == 30")
+    (chk! (and (= (nl-p2-i64 i64-max 0) i64-max) (= (sut-last-error) 0)) "nl_p2_i64(INT64_MAX, 0)")
+    (chk! (and (= (nl-p2-i64 i64-min 0) i64-min) (= (sut-last-error) 0)) "nl_p2_i64(INT64_MIN, 0)")
+    (chk! (and (= (nl-p2-i64 b60 -1) (- b60 1)) (= (sut-last-error) 0)) "nl_p2_i64(1<<60, -1)")
+    (chk! (and (= (nl-p2-i64 (- (- 0 b60) 1) 1) (- 0 b60)) (= (sut-last-error) 0)) "nl_p2_i64(-(1<<60)-1, 1)")
+    (chk! (and (= (nl-u64-id 0) 0) (= (nl-u64-id (- b60 1)) (- b60 1))) "nl_u64_id(0) && nl_u64_id((1<<60)-1)")
+    (chk! (and (= (nl-u64-id b60) b60) (= (nl-u64-id u64-max) u64-max)) "nl_u64_id(1<<60) && nl_u64_id(UINT64_MAX)")
+    (chk! (= (nl-cptr-id cptr-magic) cptr-magic) "nl_cptr_id(0xdeadbeef12345678ULL)")
+    (chk! (= (nl-p6 1 2 3 4 5 6) 21) "nl_p6(1..6) == 21")
+    (chk! (= (nl-p6 (- b60 6) 1 1 1 1 1) (- b60 1)) "nl_p6((1<<60)-6, 1..1)")
+    (chk! (= (nl-p8 10 -2147483648 4294967295 t "abcd" 100 -3 7) exp-p8) "nl_p8 mixed 8-arg")
+    (chk! (= (nl-p12 1 2 3 4 5 6 7 8 10.0 2.5 t 3.5) 53) "nl_p12 pos == 53")
+    (chk! (= (nl-p12 1 2 3 4 5 6 -7 -8 -1.0 0.5 nil 0.5) 6) "nl_p12 neg == 6")
+    (let ((r (nl-outer 10)))
+      (chk! (and (= r exp-reent) (= (sut-last-error) 0)) "nl_outer(10) reentrant"))
+    (nl-trap 77)
+    (chk! (last-err-has? "ft2-boom-77") "nl_trap(77) sets ft2-boom-77")
+    (chk! (and (= (leaf-inc 41) 42) (= (sut-last-error) 0)) "leaf_inc(41) clears last_error")
+    (nl-trap 88)
+    (chk! (last-err-has? "ft2-boom-88") "nl_trap(88) sets ft2-boom-88")
+    (chk! (and (= (nl-p0) 42) (= (sut-last-error) 0)) "nl_p0() clears last_error")
+    (let* ((w-sink (ft2-bench-p6 5000 0))
+           (t0 (sys-time-ns))
+           (sink (ft2-bench-p6 500000 w-sink))
+           (dt (let ((d (fx- (sys-time-ns) t0))) (if (fx< d 0) 0 d)))
+           (centi (fx/ (fx+ (fx* dt 100) 250000) 500000)))
+      (chk! (= sink 125019822500) "nl_p6 505k benchmark sink == 125019822500")
+      (print (cat "FT2_OK nl_p6=" (fmt-centi centi) " ns/call sink=" (str sink))))
+    (chk! (fx= (sut-detach) 0) "alien_lib_thread_detach() == 0")
+    (chk! (fx= (sut-shutdown) 0) "alien_lib_shutdown() == 0")
+    0))

@@ -1,0 +1,19 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/es_lib_driver.aln -- Pure-Alien host driver for the --lib lane of
+;;; externc_sandbox_hostclo_r16_test.aln (zero C). It calls the library
+;;; only through the callee-saved register guards of asm_guards.aln.
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+(extern-c alien-run-attacks "guard_alien_run_attacks" () -> i64)
+
+;; Initialize the SUT --lib runtime, run alien_run_attacks, print `rc <r>`, and detach + shut down cleanly.
+(def main () -> i64 (!io !ffi)
+  (if (not (fx= (sut-init) 0))
+    (progn (print "init failed") 3)
+    (let ((r (alien-run-attacks)))
+      (print (cat "rc " (str r)))
+      (cond
+        ((not (fx= (sut-detach) 0)) 4)
+        ((not (fx= (sut-shutdown) 0)) 5)
+        (t 0)))))

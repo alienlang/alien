@@ -23,6 +23,9 @@
 
 (import sh :as sh)
 (import str :as s)
+(import cabi_host_build :as hb)
+(import ffi.ffi_b_drivers.asm_guards :as ag)
+(import ffi.ffi_b_drivers.cc_kit :as fk)
 (import runner_fixtures :only (safe-home-glob safe-home-exe))
 (import mt_test_helpers :only (cstr env-file-or find-env-path-or-fallback rd-u16 rd-u32 rd-u64 wasm-uleb))
 
@@ -517,260 +520,56 @@
     "    (fx+ a (fx+ b (fx+ c d)))))\n"
     "(main)\n"))
 
-;; Part 1 of x86-64 C11 + pthread harness: headers, single-thread checks, high-bit u32 & BigInt i64, traps.
-(def- fa-x64-c-part1 () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-    "#include <pthread.h>\n#include <stdatomic.h>\n#include <limits.h>\n#include <sched.h>\n"
-    "#include \"fa_lib.h\"\n"
-    "#define CHK(c) do { if (!(c)) { fprintf(stderr, \"FAIL line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)\n"
-    "static int has_err(const char *sub) { const char *e = alien_last_error(); return e != NULL && strstr(e, sub) != NULL; }\n"
-    "static int test_basic_and_traps(void) {\n"
-    "  _Alignas(64) uint8_t buf[128]; memset(buf, 0, sizeof(buf));\n"
-    "  CHK(al_fence() == 1 && alien_last_error() == NULL);\n"
-    "  CHK(al_store_u32(buf, 8, 0x80000001LL) == 1);\n"
-    "  CHK(al_load_u32(buf, 8) == 0x80000001LL);\n"
-    "  CHK(al_cas_u32(buf, 8, 0x80000000LL, 0xFFFFFFFFLL) == 0x80000001LL);\n"
-    "  CHK(al_cas_u32(buf, 8, 0x80000001LL, 0xFFFFFFFELL) == 0x80000001LL);\n"
-    "  CHK(al_load_u32(buf, 8) == 0xFFFFFFFELL);\n"
-    "  CHK(al_xadd_u32(buf, 8, 5) == 0xFFFFFFFELL);\n"
-    "  CHK(al_load_u32(buf, 8) == 3LL);\n"
-    "  CHK(al_xadd_u32(buf, 8, -4) == 3LL);\n"
-    "  CHK(al_load_u32(buf, 8) == 0xFFFFFFFFLL);\n"
-    "  CHK(al_fc_xadd_u32(buf, 8, 2) == 0xFFFFFFFFLL);\n"
-    "  CHK(al_load_u32(buf, 8) == 1LL);\n"
-    "  /* Negative byte offset: (buf + 16) + (-8) == buf + 8 */\n"
-    "  CHK(al_load_u32(buf + 16, -8) == 1LL);\n"
-    "  /* 64-bit signed atomics including full 64-bit BigInt boundaries INT64_MIN/INT64_MAX */\n"
-    "  CHK(al_store_i64(buf, 32, INT64_MAX) == 1);\n"
-    "  CHK(al_load_i64(buf, 32) == INT64_MAX);\n"
-    "  CHK(al_cas_i64(buf, 32, 0, 123) == INT64_MAX);\n"
-    "  CHK(al_cas_i64(buf, 32, INT64_MAX, INT64_MIN) == INT64_MAX);\n"
-    "  CHK(al_load_i64(buf, 32) == INT64_MIN);\n"
-    "  CHK(al_xadd_i64(buf, 32, -1) == INT64_MIN);\n"
-    "  CHK(al_load_i64(buf, 32) == INT64_MAX);\n"
-    "  CHK(al_xadd_i64(buf, 32, 1) == INT64_MAX);\n"
-    "  CHK(al_load_i64(buf, 32) == INT64_MIN);\n"
-    "  CHK(al_store_i64(buf + 40, -8, 42) == 1 && al_load_i64(buf, 32) == 42);\n"
-    "  /* NULL traps caught cleanly by export-c :on-error */\n"
-    "  CHK(al_load_u32(NULL, 0) == -7777 && has_err(\"null pointer\"));\n"
-    "  CHK(al_store_u32(NULL, 0, 1) == -7777 && has_err(\"null pointer\"));\n"
-    "  CHK(al_cas_u32(NULL, 0, 0, 1) == -7777 && has_err(\"null pointer\"));\n"
-    "  CHK(al_xadd_u32(NULL, 0, 1) == -7777 && has_err(\"null pointer\"));\n"
-    "  CHK(al_load_i64(NULL, 0) == -9999 && has_err(\"null pointer\"));\n"
-    "  CHK(al_store_i64(NULL, 0, 1) == -9999 && has_err(\"null pointer\"));\n"
-    "  CHK(al_cas_i64(NULL, 0, 0, 1) == -9999 && has_err(\"null pointer\"));\n"
-    "  CHK(al_xadd_i64(NULL, 0, 1) == -9999 && has_err(\"null pointer\"));\n"
-    "  /* Misaligned traps (ptr & 3 != 0 for u32; ptr & 7 != 0 for i64; misaligned off) */\n"
-    "  CHK(al_load_u32(buf + 1, 0) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_load_u32(buf + 2, 0) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_load_u32(buf, 3) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_store_u32(buf + 1, 0, 7) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_cas_u32(buf + 2, 0, 0, 1) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_xadd_u32(buf + 3, 0, 1) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_load_i64(buf + 1, 0) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_store_i64(buf + 1, 0, 1) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_cas_i64(buf + 9, 0, 0, 1) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_xadd_i64(buf + 9, 0, 1) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_load_i64(buf + 4, 0) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_store_i64(buf, 4, 1) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_cas_i64(buf + 2, 0, 0, 1) == -9999 && has_err(\"unaligned\"));\n"
-    "  CHK(al_xadd_i64(buf + 4, 0, 1) == -9999 && has_err(\"unaligned\"));\n"
-    "  /* 4-cell MPSC u32 counter rollover check (must return full=0, never spin) */\n"
-    "  _Alignas(64) uint8_t rq[192 + 4 * 8]; memset(rq, 0, sizeof(rq));\n"
-    "  *(uint32_t *)(rq + 0) = 0xFFFFFFFEu; *(uint32_t *)(rq + 64) = 0xFFFFFFFEu; *(uint32_t *)(rq + 128) = 3u;\n"
-    "  for (uint32_t i = 0; i < 4; i++) { uint32_t p = 0xFFFFFFFEu + i; *(uint32_t *)(rq + 192 + (p & 3u) * 8) = p; }\n"
-    "  for (int i = 1; i <= 4; i++) CHK(al_mpsc_push(rq, i * 11) == 1);\n"
-    "  CHK(al_mpsc_push(rq, 999) == 0);\n"
-    "  for (int i = 1; i <= 4; i++) { int32_t ov = 0; CHK(al_mpsc_pop(rq, &ov) == 1 && ov == i * 11); }\n"
-    "  { int32_t ov = 0; CHK(al_mpsc_pop(rq, &ov) == 0); }\n"
-    "  /* Out-of-range u32 store/CAS traps */\n"
-    "  CHK(al_store_u32(buf, 8, -1) == -7777 && has_err(\"out of range\"));\n"
-    "  CHK(al_store_u32(buf, 8, 0x100000000LL) == -7777 && has_err(\"out of range\"));\n"
-    "  CHK(al_cas_u32(buf, 8, -1, 0) == -7777 && has_err(\"out of range\"));\n"
-    "  CHK(al_cas_u32(buf, 8, 1, 0x100000000LL) == -7777 && has_err(\"out of range\"));\n"
-    "  /* Valid call after traps clears alien_last_error */\n"
-    "  CHK(al_load_u32(buf, 8) == 1LL && alien_last_error() == NULL);\n"
-    "  /* ptr + (-ptr) == 0 null trap, high-bit BigInt misaligned trap, 64-bit wrap trap, BigInt delta */\n"
-    "  CHK(al_load_u32(buf, -(int64_t)(uintptr_t)buf) == -7777 && has_err(\"null pointer\"));\n"
-    "  CHK(al_load_u32((void *)(uintptr_t)0x8000000000000001ULL, 0) == -7777 && has_err(\"unaligned\"));\n"
-    "  CHK(al_load_i64((void *)(uintptr_t)0xFFFFFFFFFFFFFFF8ULL, 0) == -9999 && has_err(\"overflow\"));\n"
-    "  CHK(al_xadd_u32(buf, 8, (1LL << 62) + 3LL) == 1LL && al_load_u32(buf, 8) == 4LL);\n"
-    "  CHK(al_load_u32(buf, 8) == 4LL && alien_last_error() == NULL);\n"
-    "  return 0;\n}\n"))
+;; Exports the host drivers and pthread workers call through the callee-saved register guards of asm_guards.aln.
+(def- fa-guarded () -> (list str)
+  (append (list "al_load_u32" "al_store_u32" "al_cas_u32" "al_xadd_u32" "al_load_i64" "al_store_i64" "al_cas_i64" "al_xadd_i64"
+                "al_fence" "al_fc_xadd_u32" "al_spsc_push" "al_spsc_pop" "al_mpsc_push" "al_mpsc_pop" "al_cas_max_u32"
+                "al_stress_xadd_u32" "al_stress_xadd_i64")
+          (ag/lifecycle-names "")))
 
-;; Part 2 of x86-64 C11 + pthread harness: 4-thread xadd/CAS stress, SPSC ring buffer, MPSC queue.
-(def- fa-x64-c-part2 () -> str
-  (cat
-    "typedef struct { void *p32; void *p64; void *pmax; int tid; } StressArg;\n"
-    "static void *stress_worker(void *arg) {\n"
-    "  StressArg *a = (StressArg *)arg;\n"
-    "  al_stress_xadd_u32(a->p32, 50000);\n"
-    "  al_stress_xadd_i64(a->p64, 50000);\n"
-    "  for (int i = 1; i <= 5000; i++) al_cas_max_u32(a->pmax, (int64_t)(a->tid * 100000 + i));\n"
-    "  alien_lib_thread_detach(); return NULL;\n}\n"
-    "static void *spsc_producer(void *arg) {\n"
-    "  uint8_t *ring = (uint8_t *)arg;\n"
-    "  for (int i = 1; i <= 100000; i++) { while (al_spsc_push(ring, i) == 0) sched_yield(); }\n"
-    "  alien_lib_thread_detach(); return NULL;\n}\n"
-    "typedef struct { uint8_t *q; int tid; } MpscArg;\n"
-    "static void *mpsc_producer(void *arg) {\n"
-    "  MpscArg *a = (MpscArg *)arg;\n"
-    "  for (int i = 0; i < 10000; i++) {\n"
-    "    int32_t item = (a->tid << 16) | i;\n"
-    "    while (al_mpsc_push(a->q, item) == 0) sched_yield();\n"
-    "  }\n"
-    "  alien_lib_thread_detach(); return NULL;\n}\n"
-    "int main(void) {\n"
-    "  CHK(alien_lib_init() == 0);\n"
-    "  CHK(test_basic_and_traps() == 0);\n"
-    "  /* 1. 4-thread concurrent xadd-u32, xadd-i64, and CAS-max */\n"
-    "  _Alignas(64) uint32_t c32 = 0, cmax = 0; _Alignas(64) int64_t c64 = 0;\n"
-    "  pthread_t th[4]; StressArg sa[4];\n"
-    "  for (int i = 0; i < 4; i++) { sa[i] = (StressArg){ &c32, &c64, &cmax, i + 1 }; CHK(pthread_create(&th[i], NULL, stress_worker, &sa[i]) == 0); }\n"
-    "  for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);\n"
-    "  CHK(al_load_u32(&c32, 0) == 200000LL && al_load_i64(&c64, 0) == 200000LL && al_load_u32(&cmax, 0) == 405000LL);\n"
-    "  /* 2. Live 2-thread lock-free SPSC audio ring buffer (100,000 samples) */\n"
-    "  size_t rsz = 192 + 1024 * 4; uint8_t *ring = aligned_alloc(64, rsz); memset(ring, 0, rsz);\n"
-    "  *(uint32_t *)(ring + 128) = 1023u;\n"
-    "  pthread_t tp; CHK(pthread_create(&tp, NULL, spsc_producer, ring) == 0);\n"
-    "  int32_t sample = 0;\n"
-    "  for (int i = 1; i <= 100000; i++) { while (al_spsc_pop(ring, &sample) == 0) sched_yield(); CHK(sample == i); }\n"
-    "  pthread_join(tp, NULL); free(ring);\n"
-    "  /* 3. Live 5-thread lock-free MPSC queue (4 producers x 10,000 items = 40,000) */\n"
-    "  size_t qsz = 192 + 1024 * 8; uint8_t *mq = aligned_alloc(64, qsz); memset(mq, 0, qsz);\n"
-    "  *(uint32_t *)(mq + 128) = 1023u;\n"
-    "  for (uint32_t i = 0; i < 1024; i++) *(uint32_t *)(mq + 192 + i * 8) = i;\n"
-    "  pthread_t mp[4]; MpscArg ma[4];\n"
-    "  for (int i = 0; i < 4; i++) { ma[i] = (MpscArg){ mq, i }; CHK(pthread_create(&mp[i], NULL, mpsc_producer, &ma[i]) == 0); }\n"
-    "  int seen[4] = {0, 0, 0, 0}; int total = 0; int32_t item = 0;\n"
-    "  while (total < 40000) {\n"
-    "    if (al_mpsc_pop(mq, &item)) { int tid = item >> 16, seq = item & 0xFFFF; CHK(tid >= 0 && tid < 4 && seq == seen[tid]); seen[tid]++; total++; }\n"
-    "    else sched_yield();\n"
-    "  }\n"
-    "  for (int i = 0; i < 4; i++) { pthread_join(mp[i], NULL); CHK(seen[i] == 10000); }\n"
-    "  free(mq);\n"
-    "  CHK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0);\n"
-    "  puts(\"FFI_ATOMICS_X64_OK\"); return 0;\n}\n"))
-
-;; Part 1 of freestanding AArch64 C harness: TPIDR_EL0 multi-thread pthread shim, raw clone + futex join.
-(def- fa-a64-c-part1 () -> str
-  (cat
-    "typedef long i64; typedef unsigned long u64; typedef unsigned int u32; typedef int i32;\n"
-    "typedef struct { void *tls; void *stk_base; u64 stk_sz; volatile u32 ctid; void (*fn)(void*); void *arg; } Thr;\n"
-    "u64 entry_sp; static Thr main_thr; static Thr workers[4];\n"
-    "static unsigned char th_stks[4][262144] __attribute__((aligned(16)));\n"
-    "static inline Thr *cur_thr(void) { Thr *t; __asm__ volatile(\"mrs %0, tpidr_el0\":\"=r\"(t)); return t; }\n"
-    "static inline void set_thr(Thr *t) { __asm__ volatile(\"msr tpidr_el0, %0\"::\"r\"(t)); }\n"
-    "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n bl _boot\\n mov x8,#94\\n svc #0\\n\");\n"
-    "int main(void);\n"
-    "int _boot(void) {\n"
-    "  main_thr.stk_sz = 4ul << 20; main_thr.stk_base = (void*)((entry_sp & ~4095ul) - main_thr.stk_sz);\n"
-    "  set_thr(&main_thr); return main();\n}\n"
-    "u64 pthread_self(void) { return (u64)cur_thr(); }\n"
-    "int pthread_getattr_np(u64 t, void *a) { *(u64*)a = t; return 0; }\n"
-    "int pthread_attr_getstack(void *a, void **b, u64 *n) { Thr *t = (Thr*)(*(u64*)a); *b = t->stk_base; *n = t->stk_sz; return 0; }\n"
-    "int pthread_attr_destroy(void *a) { return 0; }\n"
-    "int pthread_key_create(unsigned *k, void(*d)(void*)) { *k = 0; return 0; }\n"
-    "int pthread_key_delete(unsigned k) { cur_thr()->tls = 0; return 0; }\n"
-    "void *pthread_getspecific(unsigned k) { return cur_thr()->tls; }\n"
-    "int pthread_setspecific(unsigned k, const void *p) { cur_thr()->tls = (void*)p; return 0; }\n"
-    "int pthread_join(u64 t, void **r) { if (r) *r = 0; return 0; }\n"
-    "static void raw_yield(void) { register u64 x8 __asm__(\"x8\") = 124; __asm__ volatile(\"svc #0\"::\"r\"(x8):\"x0\",\"memory\"); }\n"
-    "static void futex_wait(volatile u32 *u, u32 v) {\n"
-    "  struct { i64 s; i64 ns; } ts = { 0, 1000000 };\n"
-    "  register u64 x0 __asm__(\"x0\") = (u64)u, x1 __asm__(\"x1\") = 0, x2 __asm__(\"x2\") = v, x3 __asm__(\"x3\") = (u64)&ts, x8 __asm__(\"x8\") = 98;\n"
-    "  __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x8):\"memory\");\n}\n"
-    "__attribute__((used, noinline)) void thr_tramp(void) {\n"
-    "  Thr *t = cur_thr(); t->fn(t->arg);\n"
-    "  register u64 x0 __asm__(\"x0\") = 0, x8 __asm__(\"x8\") = 93;\n"
-    "  __asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));\n}\n"
-    "static i64 spawn_thr(Thr *t, void *stk_base, u64 stk_sz, void (*fn)(void*), void *arg) {\n"
-    "  t->tls = 0; t->stk_base = stk_base; t->stk_sz = stk_sz; t->ctid = 1; t->fn = fn; t->arg = arg;\n"
-    "  void *top = (unsigned char*)stk_base + stk_sz;\n"
-    "  register u64 x0 __asm__(\"x0\") = 0x2D0F00ul, x1 __asm__(\"x1\") = (u64)top, x2 __asm__(\"x2\") = 0;\n"
-    "  register u64 x3 __asm__(\"x3\") = (u64)t, x4 __asm__(\"x4\") = (u64)&t->ctid, x8 __asm__(\"x8\") = 220;\n"
-    "  __asm__ volatile(\"svc #0\\n cbnz x0, 1f\\n bl thr_tramp\\n 1:\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x4),\"r\"(x8):\"x30\",\"memory\");\n"
-    "  return (i64)x0;\n}\n"
-    "static void join_thr(Thr *t) { u32 v; while ((v = __atomic_load_n(&t->ctid, __ATOMIC_ACQUIRE)) != 0) futex_wait(&t->ctid, v); }\n"
-    "int alien_lib_init(void),alien_lib_shutdown(void),alien_lib_thread_detach(void);\n"
-    "const char *alien_last_error(void);\n"
-    "i64 al_load_u32(void*,i64),al_store_u32(void*,i64,i64),al_cas_u32(void*,i64,i64,i64),al_xadd_u32(void*,i64,i64);\n"
-    "i64 al_load_i64(void*,i64),al_store_i64(void*,i64,i64),al_cas_i64(void*,i64,i64,i64),al_xadd_i64(void*,i64,i64);\n"
-    "i64 al_fence(void),al_fc_xadd_u32(void*,i64,i64),al_cas_max_u32(void*,i64);\n"
-    "i64 al_stress_xadd_u32(void*,i64),al_stress_xadd_i64(void*,i64);\n"
-    "i32 al_spsc_push(void*,i32),al_spsc_pop(void*,void*),al_mpsc_push(void*,i32),al_mpsc_pop(void*,void*);\n"
-    "static void rep(const char *s, u64 n) { register u64 x0 __asm__(\"x0\")=1,x1 __asm__(\"x1\")=(u64)s,x2 __asm__(\"x2\")=n,x8 __asm__(\"x8\")=64; __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\"); }\n"
-    "static int sub_eq(const char *h, const char *n) { if(!h)return 0; for(u64 i=0;h[i];i++){u64 j=0;while(n[j]&&h[i+j]==n[j])j++;if(!n[j])return 1;} return 0; }\n"
-    "#define CHK(c) do { if (!(c)) { rep(#c \"\\n\", sizeof(#c)); return __LINE__; } } while (0)\n"))
-
-;; Part 2 of freestanding AArch64 C harness: single-thread parity + traps + 4-thread MTTCG contention stress.
-(def- fa-a64-c-part2 () -> str
-  (cat
-    "typedef struct { u32 *p32; i64 *p64; u32 *pmax; u32 *pfc; unsigned char *mq; int tid; } A64Arg;\n"
-    "static void a64_worker(void *vp) {\n"
-    "  A64Arg *a = (A64Arg*)vp;\n"
-    "  al_stress_xadd_u32(a->p32, 20000);\n"
-    "  al_stress_xadd_i64(a->p64, 20000);\n"
-    "  for (int i = 1; i <= 2000; i++) al_cas_max_u32(a->pmax, (i64)(a->tid * 100000 + i));\n"
-    "  for (int i = 0; i < 1000; i++) al_fc_xadd_u32(a->pfc, 0, 1);\n"
-    "  for (int i = 0; i < 1000; i++) { while (al_mpsc_push(a->mq, ((a->tid - 1) << 16) | i) == 0) raw_yield(); }\n"
-    "  alien_lib_thread_detach();\n}\n"
-    "int main(void) {\n"
-    "  _Alignas(64) unsigned char buf[128]; for (int i = 0; i < 128; i++) buf[i] = 0;\n"
-    "  CHK(alien_lib_init() == 0 && al_fence() == 1);\n"
-    "  CHK(al_store_u32(buf, 8, 0x80000005LL) == 1 && al_load_u32(buf, 8) == 0x80000005LL);\n"
-    "  CHK(al_cas_u32(buf, 8, 0x80000005LL, 0xFFFFFFFFLL) == 0x80000005LL);\n"
-    "  CHK(al_xadd_u32(buf, 8, 3) == 0xFFFFFFFFLL && al_load_u32(buf, 8) == 2LL);\n"
-    "  CHK(al_xadd_u32(buf, 8, -3) == 2LL && al_load_u32(buf, 8) == 0xFFFFFFFFLL);\n"
-    "  CHK(al_fc_xadd_u32(buf, 8, 1) == 0xFFFFFFFFLL && al_load_u32(buf, 8) == 0LL);\n"
-    "  CHK(al_cas_max_u32(buf + 8, 99) == 99 && al_cas_max_u32(buf + 8, 50) == 99);\n"
-    "  i64 imax = (i64)0x7FFFFFFFFFFFFFFFULL, imin = -imax - 1;\n"
-    "  CHK(al_store_i64(buf, 32, imax) == 1 && al_load_i64(buf, 32) == imax);\n"
-    "  CHK(al_cas_i64(buf, 32, imax, imin) == imax && al_load_i64(buf, 32) == imin);\n"
-    "  CHK(al_xadd_i64(buf, 32, -1) == imin && al_load_i64(buf, 32) == imax);\n"
-    "  /* SPSC ring round-trip */\n"
-    "  _Alignas(64) unsigned char ring[192 + 64 * 4]; for (int i = 0; i < (int)sizeof(ring); i++) ring[i] = 0;\n"
-    "  *(u32 *)(ring + 128) = 63u; i32 out = 0;\n"
-    "  for (i32 i = 1; i <= 50; i++) CHK(al_spsc_push(ring, i * 7) == 1);\n"
-    "  for (i32 i = 1; i <= 50; i++) { CHK(al_spsc_pop(ring, &out) == 1 && out == i * 7); }\n"
-    "  CHK(al_spsc_pop(ring, &out) == 0);\n"
-    "  /* NULL, misaligned, and out-of-range traps caught by export-c :on-error */\n"
-    "  CHK(al_load_u32(0, 0) == -7777 && sub_eq(alien_last_error(), \"null pointer\"));\n"
-    "  CHK(al_load_i64(0, 0) == -9999 && sub_eq(alien_last_error(), \"null pointer\"));\n"
-    "  CHK(al_load_u32(buf + 1, 0) == -7777 && sub_eq(alien_last_error(), \"unaligned\"));\n"
-    "  CHK(al_cas_u32(buf + 2, 0, 0, 1) == -7777 && sub_eq(alien_last_error(), \"unaligned\"));\n"
-    "  CHK(al_load_i64(buf + 1, 0) == -9999 && sub_eq(alien_last_error(), \"unaligned\"));\n"
-    "  CHK(al_xadd_i64(buf + 9, 0, 1) == -9999 && sub_eq(alien_last_error(), \"unaligned\"));\n"
-    "  CHK(al_load_i64(buf + 4, 0) == -9999 && sub_eq(alien_last_error(), \"unaligned\"));\n"
-    "  CHK(al_xadd_i64(buf + 4, 0, 1) == -9999 && sub_eq(alien_last_error(), \"unaligned\"));\n"
-    "  CHK(al_store_u32(buf, 8, -1) == -7777 && sub_eq(alien_last_error(), \"out of range\"));\n"
-    "  CHK(al_cas_u32(buf, 8, 0, 0x100000000LL) == -7777 && sub_eq(alien_last_error(), \"out of range\"));\n"
-    "  CHK(al_load_u32((void *)(u64)0xFFFFFFFFFFFFFFFCULL, 0) == -7777 && sub_eq(alien_last_error(), \"overflow\"));\n"
-    "  CHK(al_load_i64((void *)(u64)0xFFFFFFFFFFFFFFF8ULL, 0) == -9999 && sub_eq(alien_last_error(), \"overflow\"));\n"
-    "  CHK(al_load_u32(buf, 8) == 99 && alien_last_error() == 0);\n"
-    "  /* 4-thread MTTCG contention stress: xadd-u32, BigInt-boundary xadd-i64, CAS-max, closure xadd, MPSC */\n"
-    "  _Alignas(64) u32 c32 = 0, cmax = 0, cfc = 0;\n"
-    "  _Alignas(64) i64 c64 = imax - 40000;\n"
-    "  static _Alignas(64) unsigned char mq[192 + 512 * 8];\n"
-    "  for (int i = 0; i < (int)sizeof(mq); i++) mq[i] = 0;\n"
-    "  *(u32 *)(mq + 128) = 511u; for (u32 i = 0; i < 512; i++) *(u32 *)(mq + 192 + i * 8) = i;\n"
-    "  A64Arg args[4];\n"
-    "  for (int i = 0; i < 4; i++) {\n"
-    "    args[i] = (A64Arg){ &c32, &c64, &cmax, &cfc, mq, i + 1 };\n"
-    "    CHK(spawn_thr(&workers[i], th_stks[i], sizeof(th_stks[i]), a64_worker, &args[i]) > 0);\n"
-    "  }\n"
-    "  int seen[4] = {0, 0, 0, 0}; int total = 0; i32 item = 0;\n"
-    "  while (total < 4000) {\n"
-    "    if (al_mpsc_pop(mq, &item)) { int tid = item >> 16, seq = item & 0xFFFF; CHK(tid >= 0 && tid < 4 && seq == seen[tid]); seen[tid]++; total++; }\n"
-    "    else raw_yield();\n"
-    "  }\n"
-    "  for (int i = 0; i < 4; i++) { join_thr(&workers[i]); CHK(seen[i] == 1000); }\n"
-    "  CHK(al_load_u32(&c32, 0) == 80000LL && al_load_i64(&c64, 0) == imin + 39999);\n"
-    "  CHK(al_load_u32(&cmax, 0) == 402000LL && al_load_u32(&cfc, 0) == 4000LL);\n"
-    "  CHK(alien_lib_thread_detach() == 0 && alien_lib_shutdown() == 0);\n"
-    "  rep(\"FFI_ATOMICS_A64_OK\\n\", 19); return 0;\n}\n"))
+;; Precompile and IR-verify all Pure-Alien and Typed Alien-S host/worker objects across x86-64 and AArch64.
+(def- fa-build-host-objs ((alien str) (clang-argv (list str)) (wd str)) -> (vec str) (!io !fs !exec)
+  (let* ((wk-src "tests/multi_target/ffi/ffi_b_drivers/fa_workers.als")
+         (yd-src "tests/multi_target/ffi/ffi_b_drivers/fa_a64_yield.als")
+         (dx-src "tests/multi_target/ffi/ffi_b_drivers/fa_x64_driver.aln")
+         (da-src "tests/multi_target/ffi/ffi_b_drivers/fa_a64_driver.aln")
+         (wk-x64 (cat wd "/fa_wk_x64.o"))
+         (wk-a64 (cat wd "/fa_wk_a64.o"))
+         (yd-a64 (cat wd "/fa_yd_a64.o"))
+         (dx-x64 (cat wd "/fa_dx_x64.o"))
+         (dx-a64 (cat wd "/fa_dx_a64.o"))
+         (da-a64 (cat wd "/fa_da_a64.o"))
+         (da-x64 (cat wd "/fa_da_x64.o"))
+         (gd-x64 (cat wd "/fa_guard_x64.S"))
+         (gd-a64 (cat wd "/fa_guard_a64.S"))
+         (gd-a64-o (cat wd "/fa_guard_a64.o"))
+         (allow (cat "pthread_create:4:gpr:b1,sched_yield:0:gpr,sut_lib_thread_detach:0:gpr,"
+                     "guard_al_stress_xadd_u32:2:gpr,guard_al_stress_xadd_i64:2:gpr,guard_al_cas_max_u32:2:gpr,"
+                     "guard_al_fc_xadd_u32:3:gpr,guard_al_spsc_push:2:gpr,guard_al_mpsc_push:2:gpr")))
+    (fa-ok "verify-ir fa_workers.als x86-64-linux"
+      (list alien "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-static-mut"
+            "--allow-extern-leaf" allow "--verify-ir" "--file" wk-src "--out-obj" wk-x64))
+    (fa-ok "verify-ir fa_workers.als aarch64-linux"
+      (list alien "--alien-s" "--target" "aarch64-linux" "-O2" "--allow-static-mut"
+            "--allow-extern-leaf" allow "--verify-ir" "--file" wk-src "--out-obj" wk-a64))
+    (fa-ok "verify-ir fa_a64_yield.als aarch64-linux"
+      (list alien "--alien-s" "--target" "aarch64-linux" "-O2" "--allow-syscall"
+            "--verify-ir" "--file" yd-src "--out-obj" yd-a64))
+    (fa-ok "verify-ir fa_x64_driver.aln x86-64-linux & aarch64-linux"
+      (list alien "--target" "x86-64-linux" "-O2" "--caps" "io,ffi" "--verify-ir" "--file" dx-src "--out-obj" dx-x64))
+    (fa-ok "verify-ir fa_x64_driver.aln aarch64-linux"
+      (list alien "--target" "aarch64-linux" "-O2" "--caps" "io,ffi" "--verify-ir" "--file" dx-src "--out-obj" dx-a64))
+    (fa-ok "verify-ir fa_a64_driver.aln aarch64-linux"
+      (list alien "--target" "aarch64-linux" "-O2" "--caps" "io,ffi" "--verify-ir" "--file" da-src "--out-obj" da-a64))
+    (fa-ok "verify-ir fa_a64_driver.aln x86-64-linux"
+      (list alien "--target" "x86-64-linux" "-O2" "--caps" "io,ffi" "--verify-ir" "--file" da-src "--out-obj" da-x64))
+    (write-file gd-x64 (ag/guard-s "x86-64-linux" (fa-guarded)))
+    (write-file gd-a64 (ag/guard-s "aarch64-linux" (fa-guarded)))
+    (if (null clang-argv)
+      nil
+      (fa-ok "assemble AArch64 callee-saved register guards"
+        (append clang-argv (list "--target=aarch64-linux-gnu" "-c" gd-a64 "-o" gd-a64-o))))
+    (vec dx-x64 wk-x64 da-a64 wk-a64 yd-a64 gd-x64 gd-a64-o)))
 
 ;; Extra Wasm32 inline-lowering mutant pins appended inside `fa-wasm-js-src`:
 ;; 61-bit fixnum/BigInt boxing boundaries (`2^60`, `-2^60-1`), negative i64 fixnum stores (`-1`, `-2`),
@@ -1017,22 +816,31 @@
       (fa-check "x86-64 -O2 al_fence user body emits lock xchg fence, not mfence"
         (and (fa-x64-has-lock-op (fn-of "al_fence") "xchg") (not (s/contains (fn-of "al_fence") "mfence")))))))
 
-;; Phase 2: x86-64 native `--lib --caps ffi` compile (`--verify-ir`), user-body disasm audit, and live C11 + pthread suite.
-(def- fa-test-x64 ((alien str) (gcc (? str)) (od (? str)) (src str) (wd str) (opt (list str)) (tag str)) -> bool (!io !fs !exec)
+;; Phase 2: x86-64 native `--lib --caps ffi` compile (`--verify-ir`), user-body disasm audit, and live Pure-Alien + Alien-S pthread suite.
+(def- fa-test-x64 ((alien str) (cc-argv (list str)) (od (? str)) (hobjs (vec str))
+                   (src str) (wd str) (opt (list str)) (tag str)) -> bool (!io !fs !fs-ro !exec)
   (let ((obj (cat wd "/fa_x64_" tag ".o"))
         (hdr (cat wd "/fa_lib.h"))
-        (cpath (cat wd "/fa_x64.c"))
-        (exe (cat wd "/fa_x64_" tag)))
+        (exe (cat wd "/fa_x64_" tag))
+        (dx-o (at hobjs 0))
+        (wk-o (at hobjs 1)))
     (fa-ok (cat "x86-64 " tag " --lib --caps ffi --verify-ir compile")
-      (append (list alien "--file" src "--lib" "--caps" "ffi" "--verify-ir"
+      (append (list alien "--target" "x86-64-linux" "--file" src "--lib" "--caps" "ffi" "--verify-ir"
                     "--out-obj" obj "--emit-header" hdr) opt))
     (if (equal tag "O2") (fa-audit-x64-bodies od obj) t)
-    (if (null gcc)
-      (progn (print (cat "  [SKIP] x86-64 " tag " live pthread suite: gcc not found")) t)
+    (if (null cc-argv)
+      (progn (print (cat "  [SKIP] x86-64 " tag " live pthread suite: host C compiler not found")) t)
       (progn
-        (write-file cpath (cat (fa-x64-c-part1) (fa-x64-c-part2)))
-        (fa-ok (cat "x86-64 " tag " link C11 pthread harness")
-          (list gcc "-std=gnu11" "-O2" "-pthread" "-I" wd cpath obj "-lm" "-o" exe))
+        (if (equal tag "O2")
+          (fa-ok "x86-64 O2 emitted fa_lib.h passes -std=c99 -Wstrict-prototypes -Werror"
+            (append cc-argv (list "-x" "c" "-std=c99" "-Wall" "-Wstrict-prototypes" "-Werror" "-fsyntax-only" hdr)))
+          t)
+        (fa-ok (cat "x86-64 " tag " link Pure-Alien + Alien-S pthread harness")
+          (append cc-argv
+            (append (list "-O2" "-pthread" dx-o wk-o (at hobjs 5) obj)
+              (append (fk/defsym-sut-wl "guard_")
+                (append (fk/leafsig-wl-flags wk-o)
+                  (list "-lm" "-o" exe))))))
         (let ((out (fa-ok (cat "x86-64 " tag " live pthread SPSC/MPSC/CAS/XADD/traps") (list exe))))
           (fa-check (cat "x86-64 " tag " printed FFI_ATOMICS_X64_OK") (s/contains out "FFI_ATOMICS_X64_OK")))))))
 
@@ -1062,26 +870,26 @@
              (fx> (at xi64 10) 0) (fx> (at xi64 11) 0) (fx> (at xi64 13) 0))))))
 
 ;; Phase 3: AArch64 (`--a64-lse` and `--no-a64-lse`) `--verify-ir`, user-body opcode audit, and live MTTCG `qemu-aarch64` suite.
-(def- fa-test-a64 ((alien str) (clang (? str)) (lld (? str)) (qemu (? str)) (src str) (wd str)
-                   (opt-flag str) (lse-flag str) (expect-lse bool) (tag str)) -> bool (!io !fs !exec)
+(def- fa-test-a64 ((alien str) (a64-rt (? str)) (lld (? str)) (qemu (? str)) (hobjs (vec str))
+                   (src str) (wd str) (opt-flag str) (lse-flag str) (expect-lse bool) (tag str)) -> bool (!io !fs !fs-ro !exec)
   (let ((obj (cat wd "/fa_a64_" tag ".o"))
-        (cpath (cat wd "/fa_a64.c"))
-        (cobj (cat wd "/fa_a64_c_" tag ".o"))
-        (exe (cat wd "/fa_a64_" tag)))
+        (exe (cat wd "/fa_a64_" tag))
+        (da-o (at hobjs 2))
+        (wk-o (at hobjs 3))
+        (yd-o (at hobjs 4)))
     (fa-ok (cat "aarch64-linux " tag " --lib --caps ffi --verify-ir compile")
       (list alien "--target" "aarch64-linux" opt-flag lse-flag "--lib" "--caps" "ffi" "--verify-ir"
             "--file" src "--out-obj" obj))
     (fa-audit-a64-bodies obj expect-lse tag)
     (cond
-      ((or (null clang) (null lld) (null qemu))
+      ((or (null a64-rt) (null lld) (null qemu))
        (print (cat "  [SKIP] aarch64-linux " tag " live qemu-aarch64 run: clang/ld.lld/qemu-aarch64 not found")) t)
       (t
-       (write-file cpath (cat (fa-a64-c-part1) (fa-a64-c-part2)))
-       (fa-ok (cat "aarch64-linux " tag " compile freestanding MTTCG C harness")
-         (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" cpath "-o" cobj))
        (fa-ok (cat "aarch64-linux " tag " link static ELF with ld.lld")
-         (list lld "-static" "-o" exe cobj obj))
-       (let ((out (fa-ok (cat "aarch64-linux " tag " live 4-thread MTTCG qemu-aarch64 execution") (list qemu exe))))
+         (append (list lld "-static" "-o" exe a64-rt da-o wk-o yd-o (at hobjs 6) obj)
+           (append (fk/defsym-sut-lld "guard_") (fk/leafsig-lld-flags wk-o))))
+       (let ((out (fa-ok (cat "aarch64-linux " tag " live 4-thread MTTCG qemu-aarch64 execution")
+                    (list qemu "-cpu" (if expect-lse "max" "cortex-a57") exe))))
          (fa-check (cat "aarch64-linux " tag " printed FFI_ATOMICS_A64_OK") (s/contains out "FFI_ATOMICS_A64_OK")))))))
 
 ;; Audit Wasm32 user function bodies strictly excluding `rt_*` runtime routines for inline atomic memory opcodes.
@@ -1163,32 +971,46 @@
     (let ((out (fa-ok "x86-64 xa-try catches NULL/misaligned/range atomic traps" (list texe))))
       (fa-check "x86-64 xa-try printed XA_TRY_OK" (s/contains out "XA_TRY_OK")))))
 
+;; Build freestanding multi-thread AArch64 runtime object via cabi_host_build when clang + ld.lld are present.
+(def- fa-prep-a64-rt ((alien str) (clang-argv (list str)) (lld (? str)) (wd str)) -> (? str) (!io !fs-ro !exec)
+  (if (or (null clang-argv) (null lld) (not (null (cdr clang-argv))))
+    (if (or (null clang-argv) (null lld))
+      nil
+      (let* ((rt-o (cat wd "/fa_a64_rt.o"))
+             (r (hb/a64-rt-obj alien (car clang-argv) lld rt-o)))
+        (if (fx= (at r 0) 0) rt-o (error (cat "a64-rt-obj failed: " (at r 2))))))
+    (let* ((rt-o (cat wd "/fa_a64_rt.o"))
+           (r (hb/a64-rt-obj alien (car clang-argv) lld rt-o)))
+      (if (fx= (at r 0) 0) rt-o (error (cat "a64-rt-obj failed: " (at r 2)))))))
+
 ;; Entrypoint running all compile-time, standalone IRV, x86-64 pthread, AArch64 MTTCG QEMU, Wasm32 Node, and cross-target gates.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (env-file-or "ALIEN" "build/alien"))
          (aeval (env-file-or "ALIEN_EVAL" "build/alien-eval"))
          (irv (env-file-or "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
-         (gcc (find-env-path-or-fallback "GCC" "gcc" "/usr/bin/gcc"))
-         (clang (find-env-path-or-fallback "CLANG" "clang" ""))
+         (cc-argv (fk/resolve-host-cc "GCC"))
+         (clang-argv (fk/resolve-clang-argv cc-argv))
          (lld (fa-find-lld))
          (qemu (fa-find-qemu))
          (node (find-env-path-or-fallback "NODE" "node" "/usr/local/bin/node"))
-         (od (find-env-path-or-fallback "OBJDUMP" "objdump" "/usr/bin/objdump"))
-         (wd (sh/mktemp-dir "ffi-cptr-atomics"))
-         (src (cat wd "/fa_lib.aln")))
-    (print "=== Pure-Alien --lib --caps ffi Raw C-Pointer Atomics Multi-Target Suite ===")
-    (write-file src (fa-lib-src))
-    (fa-test-caps-and-eval alien aeval wd)
-    (fa-test-xa-try alien wd)
-    (fa-test-standalone-irv irv wd)
-    (fa-test-x64 alien gcc od src wd '("-O2") "O2")
-    (fa-test-x64 alien gcc nil src wd '("-O1") "O1")
-    (fa-test-x64 alien gcc nil src wd '("-Os") "Os")
-    (fa-test-x64 alien gcc nil src wd '("-O2" "--gc-size" "65536") "GC64K")
-    (fa-test-a64 alien clang lld qemu src wd "-O2" "--a64-lse" t "lse-O2")
-    (fa-test-a64 alien clang lld qemu src wd "-O2" "--no-a64-lse" nil "llsc-O2")
-    (fa-test-a64 alien clang lld qemu src wd "-Os" "--no-a64-lse" nil "llsc-Os")
-    (fa-test-wasm-and-cross alien node src wd)
-    (sh/rm-rf wd)
-    (print "[PASS] ffi_cptr_atomics_test: ALL CHECKS PASSED")
-    0))
+         (od (find-env-path-or-fallback "OBJDUMP" "objdump" "/usr/bin/objdump")))
+    (sh/with-temp-dir "ffi-cptr-atomics"
+      (lambda ((wd str))
+        (let ((src (cat wd "/fa_lib.aln")))
+          (print "=== Pure-Alien --lib --caps ffi Raw C-Pointer Atomics Multi-Target Suite ===")
+          (write-file src (fa-lib-src))
+          (fa-test-caps-and-eval alien aeval wd)
+          (fa-test-xa-try alien wd)
+          (fa-test-standalone-irv irv wd)
+          (let ((hobjs (fa-build-host-objs alien clang-argv wd))
+                (a64-rt (fa-prep-a64-rt alien clang-argv lld wd)))
+            (fa-test-x64 alien cc-argv od hobjs src wd '("-O2") "O2")
+            (fa-test-x64 alien cc-argv nil hobjs src wd '("-O1") "O1")
+            (fa-test-x64 alien cc-argv nil hobjs src wd '("-Os") "Os")
+            (fa-test-x64 alien cc-argv nil hobjs src wd '("-O2" "--gc-size" "65536") "GC64K")
+            (fa-test-a64 alien a64-rt lld qemu hobjs src wd "-O2" "--a64-lse" t "lse-O2")
+            (fa-test-a64 alien a64-rt lld qemu hobjs src wd "-O2" "--no-a64-lse" nil "llsc-O2")
+            (fa-test-a64 alien a64-rt lld qemu hobjs src wd "-Os" "--no-a64-lse" nil "llsc-Os")
+            (fa-test-wasm-and-cross alien node src wd)
+            (print "[PASS] ffi_cptr_atomics_test: ALL CHECKS PASSED")
+            0))))))

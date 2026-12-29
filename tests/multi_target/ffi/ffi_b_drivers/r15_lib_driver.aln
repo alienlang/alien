@@ -1,0 +1,481 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/r15_lib_driver.aln -- Unified Pure-Alien host driver for all --lib
+;;; and dlopen/dlclose hardening checks in e2e_mt_harden_r15_test (C1, H1, H3, H4, M2, M3, M4, M6, M7, MH, TR, IB).
+;;; Calls into the library go through the guard_* entries of asm_guards.aln, which check the callee-saved registers.
+
+(import str :as s)
+
+(extern-c sut-init "sut_lib_init" () -> i32)
+(extern-c sut-detach "sut_lib_thread_detach" () -> i32)
+(extern-c sut-shutdown "sut_lib_shutdown" () -> i32)
+(extern-c sut-last-error "sut_last_error" () -> c-ptr)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-usleep "usleep" ((usec u32)) -> i32)
+(extern-c c-alarm "alarm" ((sec u32)) -> u32)
+(extern-c c-pthread-join "pthread_join" ((th u64) (ret c-ptr)) -> i32)
+(extern-c c-raw-exit "quick_exit" ((code i32)) -> void)
+
+;; SUT exports across statically-linked --lib subtests (unused ones resolved to 0 via -Wl,--defsym per binary).
+(extern-c run-actors "guard_run_actors" ((k i64)) -> i64)
+(extern-c al-big "guard_al_big" ((x i64)) -> i64)
+(extern-c cr-find "guard_cr_find" ((k i64)) -> i64)
+(extern-c cr-f2 "guard_cr_f2" ((k i64)) -> i64)
+(extern-c al-boom "guard_al_boom" ((k i64)) -> i64)
+(extern-c al-ok "guard_al_ok" ((x i64)) -> i64)
+(extern-c al-deep "guard_al_deep" ((k i64)) -> i64)
+(extern-c al-inner "guard_al_inner" ((k i64)) -> i64)
+(extern-c al-outer "guard_al_outer" ((k i64)) -> i64)
+(extern-c al-rec "guard_al_rec" ((k i64)) -> i64)
+(extern-c al-k "guard_al_k" () -> i64)
+(extern-c al-chk "guard_al_chk" () -> i64)
+(extern-c al-len-of "guard_al_len_of" ((n i64)) -> i64)
+(extern-c al-bench "guard_al_bench" ((n i64)) -> i64)
+(extern-c al-cmp2 "guard_al_cmp2" ((k i64)) -> i64)
+(extern-c al-cmp-trap "guard_al_cmp_trap" ((k i64)) -> i64)
+(extern-c al-nested "guard_al_nested" ((n i64)) -> i64)
+(extern-c host-round "guard_host_round" ((k i64)) -> i64)
+(extern-c al-trap-bench "guard_al_trap_bench" ((n i64) (k i64) (m i64)) -> i64)
+(extern-c al-trap-rss "guard_al_trap_rss" ((n i64) (k i64)) -> i64)
+(extern-c al-actor-trap-bench "guard_al_actor_trap_bench" ((n i64) (k i64) (m i64)) -> i64)
+(extern-c al-actor-trap-rss "guard_al_actor_trap_rss" ((n i64) (k i64)) -> i64)
+
+;; Calls through dlsym pointers, by result type; guard_call_fn checks the callee-saved registers around each one.
+(extern-c guard-fn-i32 "guard_call_fn" ((f c-ptr)) -> i32)
+(extern-c guard-fn-ptr "guard_call_fn" ((f c-ptr)) -> c-ptr)
+(extern-c guard-fn-i64 "guard_call_fn" ((f c-ptr) (x i64)) -> i64)
+
+;; Typed Alien-S peer helpers from r15_peers.als.
+(extern-c r15-m4-calls "r15_m4_calls" () -> i64)
+(extern-c r15-m4-reent "r15_m4_reent" () -> i64)
+(extern-c r15-m4-msg "r15_m4_msg" () -> i64)
+(extern-c r15-mh-spawn "r15_mh_spawn" ((th-out c-ptr) (k i64)) -> i64)
+(extern-c r15-mh-fails "r15_mh_fails" () -> i64)
+(extern-c r15-exhaust-keys "r15_exhaust_keys" () -> i64)
+(extern-c r15-release-keys "r15_release_keys" () -> i64)
+(extern-c c-rss-kb-leaf "c_rss_kb" () -> i64)
+
+;; Read error text from a raw C string pointer, or "-" when NULL.
+(def- err-str-at ((ep int)) -> str !ffi
+  (if (= ep 0) "-" (let ((r (ffi-read-cstr ep 4096))) (if (stringp r) r "-"))))
+
+;; Fail immediately with message and current sut_last_error() when ok is false.
+(def- chk! ((ok bool) (label str)) -> bool (!io !ffi)
+  (if ok
+    t
+    (progn
+      (print (cat "CHECK FAILED: " label " (last error: " (err-str-at (sut-last-error)) ")"))
+      (error (cat "r15 check failed: " label)))))
+
+;; Count live OS threads of the current process via /proc/self/task.
+(def- count-threads-loop ((xs (list str)) (n i64)) -> i64
+  (cond
+    ((null xs) n)
+    ((and (fx> (len (car xs)) 0) (not (fx= (char-code-at (car xs) 0) 46)))
+     (count-threads-loop (cdr xs) (fx+ n 1)))
+    (t (count-threads-loop (cdr xs) n))))
+
+(def- count-threads () -> i64 !fs-ro
+  (count-threads-loop (sys-readdir "/proc/self/task") 0))
+
+;; Poll /proc/self/task for up to ~200 ms until thread count settles to want.
+(def- wait-threads-loop ((want i64) (i i64)) -> i64 (!fs-ro !ffi)
+  (let ((n (count-threads)))
+    (if (or (fx= n want) (fx>= i 200))
+      n
+      (progn (c-usleep 1000) (wait-threads-loop want (fx+ i 1))))))
+
+(def- wait-threads ((want i64)) -> i64 (!fs-ro !ffi)
+  (wait-threads-loop want 0))
+
+;; Count newline-terminated VMA rows in /proc/self/maps.
+(def- count-nl ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (count-nl txt (fx+ i 1) n (if (fx= (char-code-at txt i) 10) (fx+ acc 1) acc))))
+
+(def- count-maps () -> i64 !fs-ro
+  (let ((txt (read-file "/proc/self/maps")))
+    (count-nl txt 0 (len txt) 0)))
+
+(def- rss-kb-now () -> i64 !ffi (c-rss-kb-leaf))
+
+;; ---- Subtest C1: 10 rounds of 8 concurrent malloc/free pthreads ----
+(def- c1-loop ((r i64)) -> bool (!io !ffi)
+  (if (fx>= r 10)
+    t
+    (progn
+      (chk! (= (run-actors 20000) 8000160000) "run_actors(20000)")
+      (c1-loop (fx+ r 1)))))
+
+(def- run-c1 () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "c1 init")
+  (c1-loop 0)
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "c1 detach+shutdown")
+  (print "C1_OK")
+  0)
+
+;; ---- Subtest H1: 3 dlopen/dlclose cycles joining pool + parked actors ----
+(def- h1-cycle ((so-path str) (base i64) (cyc i64)) -> bool (!io !fs-ro !ffi)
+  (if (fx>= cyc 3)
+    t
+    (let* ((h (c-dlopen so-path 2))
+           (_ch (chk! (not (= h 0)) "h1 dlopen"))
+           (f-init (c-dlsym h "alien_lib_init"))
+           (f-shut (c-dlsym h "alien_lib_shutdown"))
+           (f-det (c-dlsym h "alien_lib_thread_detach"))
+           (f-ps (c-dlsym h "par_sum"))
+           (f-ra (c-dlsym h "run_actors"))
+           (f-sp (c-dlsym h "start_parked")))
+      (chk! (and (not (= f-init 0)) (not (= f-shut 0)) (not (= f-det 0))
+                 (not (= f-ps 0)) (not (= f-ra 0)) (not (= f-sp 0))) "h1 dlsym")
+      (chk! (fx= (guard-fn-i32 f-init) 0) "h1 init == 0")
+      (chk! (= (guard-fn-i64 f-ps 1000) 333833500) "h1 par_sum(1000)")
+      (chk! (= (guard-fn-i64 f-ra 10) 66) "h1 run_actors(10)")
+      (chk! (= (guard-fn-i64 f-sp 4) 0) "h1 start_parked(4)")
+      (chk! (fx> (count-threads) base) "h1 runtime threads started")
+      (chk! (fx= (guard-fn-i32 f-shut) -1) "h1 shutdown refuses while attached")
+      (chk! (fx= (guard-fn-i32 f-det) 0) "h1 detach == 0")
+      (chk! (fx= (guard-fn-i32 f-shut) 0) "h1 shutdown == 0")
+      (chk! (fx= (wait-threads base) base) "h1 threads joined")
+      (chk! (fx= (guard-fn-i32 f-init) -1) "h1 re-init after shutdown fails")
+      (chk! (fx= (c-dlclose h) 0) "h1 dlclose == 0")
+      (print (cat "cycle " (str cyc) " ok"))
+      (h1-cycle so-path base (fx+ cyc 1)))))
+
+(def- run-h1 ((so-path str)) -> i64 (!io !fs-ro !ffi)
+  (let ((base (count-threads)))
+    (h1-cycle so-path base 0)
+    (print "H1_OK")
+    0))
+
+;; ---- Subtest H3: BigInt literal inside --lib ----
+(def- run-h3 () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "h3 init")
+  (chk! (= (al-big 1) 30) "al_big(1) == 30")
+  (chk! (= (al-big 10) 31) "al_big(10) == 31")
+  (chk! (= (al-big -1) 31) "al_big(-1) == 31")
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "h3 detach+shutdown")
+  (print "H3_OK")
+  0)
+
+;; ---- Subtest H4: catch-return 10,000 iterations ----
+(def- h4-loop ((i i64)) -> bool (!io !ffi)
+  (if (fx>= i 10000)
+    t
+    (progn
+      (chk! (= (cr-find 2) 20) "cr_find(2)")
+      (chk! (= (cr-find 9) -1) "cr_find(9)")
+      (chk! (= (cr-f2 5) 100) "cr_f2(5)")
+      (chk! (= (cr-f2 1) 7) "cr_f2(1)")
+      (h4-loop (fx+ i 1)))))
+
+(def- run-h4 () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "h4 init")
+  (h4-loop 0)
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "h4 detach+shutdown")
+  (print "H4_OK")
+  0)
+
+;; ---- Subtest M2: 1023-byte error clamp x 200 ----
+(def- m2-loop ((i i64)) -> bool (!io !ffi)
+  (if (fx>= i 200)
+    t
+    (progn
+      (chk! (= (al-boom 9) 0) "al_boom(9)")
+      (let* ((ep (sut-last-error))
+             (es (if (= ep 0) "" (err-str-at ep))))
+        (chk! (and (not (= ep 0)) (fx= (len es) 1023) (s/contains es "abcdefgh")) "m2 clamp 1023"))
+      (chk! (= (al-deep i) (fx+ i 3)) "al_deep")
+      (chk! (= (al-ok i) (fx+ i 1)) "al_ok")
+      (chk! (= (sut-last-error) 0) "m2 err cleared")
+      (chk! (= (al-boom 1) 0) "al_boom(1)")
+      (let* ((ep2 (sut-last-error))
+             (es2 (if (= ep2 0) "" (err-str-at ep2))))
+        (chk! (and (not (= ep2 0)) (fx< (len es2) 1023) (s/contains es2 "abcdefghabcdefgh")) "m2 short boom"))
+      (m2-loop (fx+ i 1)))))
+
+(def- run-m2 () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "m2 init")
+  (m2-loop 0)
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "m2 detach+shutdown")
+  (print "M2_OK")
+  0)
+
+;; ---- Subtest M3: catch records across nested C->Alien callbacks ----
+(def- m3-loop1 ((i i64)) -> bool (!io !ffi)
+  (if (fx>= i 2000)
+    t
+    (progn
+      (chk! (= (al-outer 5) 1015) "al_outer(5)")
+      (chk! (= (al-inner 4) 12) "al_inner(4)")
+      (m3-loop1 (fx+ i 1)))))
+
+(def- m3-loop2 ((i i64)) -> bool (!io !ffi)
+  (if (fx>= i 50)
+    t
+    (progn
+      (chk! (= (al-rec 40) 41) "al_rec(40)")
+      (m3-loop2 (fx+ i 1)))))
+
+(def- run-m3 () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "m3 init")
+  (m3-loop1 0)
+  (m3-loop2 0)
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "m3 detach+shutdown")
+  (print "M3_OK")
+  0)
+
+;; ---- Subtest M4: re-entrant init fails closed without deadlock ----
+(def- run-m4 () -> i64 (!io !ffi)
+  (c-alarm 20)
+  (chk! (fx= (sut-init) 0) "m4 init")
+  (chk! (fx= (r15-m4-calls) 1) "m4 calls == 1")
+  (chk! (fx= (r15-m4-reent) 0) "m4 reent == 0")
+  (chk! (fx= (r15-m4-msg) 1) "m4 re-entrant error")
+  (chk! (= (al-k) 42) "m4 al_k() == 42")
+  (chk! (fx= (sut-init) 0) "m4 idempotent init == 0")
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "m4 detach+shutdown")
+  (print "M4_OK")
+  0)
+
+;; ---- Subtest M6: bool return low-byte narrowing ----
+(def- run-m6 () -> i64 (!io !ffi)
+  (chk! (fx= (sut-init) 0) "m6 init")
+  (chk! (= (al-chk) 10) "m6 al_chk() == 10")
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "m6 detach+shutdown")
+  (print "M6_OK")
+  0)
+
+;; ---- Subtest M7: c-str scratch arena, LIFO re-entry, 22k interior-NUL traps, and hot-path perf ----
+(def- m7-sizes ((xs (list i64))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (progn
+      (chk! (= (al-len-of (car xs)) (car xs)) "m7 al_len_of size")
+      (m7-sizes (cdr xs)))))
+
+(def- m7-trap-loop ((i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (progn
+      (chk! (= (al-cmp-trap (fxmod i 1500)) 0) "m7 al_cmp_trap")
+      (m7-trap-loop (fx+ i 1) n))))
+
+(def- m7-len-loop ((i i64) (n i64)) -> bool (!io !ffi)
+  (if (fx>= i n)
+    t
+    (let ((w (fxmod i 1100)))
+      (chk! (= (al-len-of w) w) "m7 post-trap al_len_of")
+      (m7-len-loop (fx+ i 1) n))))
+
+(def- m7-bench-best ((r i64) (n i64) (best i64)) -> i64 (!io !ffi)
+  (if (fx>= r 5)
+    best
+    (let* ((t0 (sys-time-ns))
+           (v (al-bench n))
+           (dt (fx- (sys-time-ns) t0)))
+      (chk! (= v (fx* n 32)) "m7 al_bench")
+      (m7-bench-best (fx+ r 1) n (if (fx< dt best) dt best)))))
+
+(def- run-m7 () -> i64 (!io !fs-ro !ffi)
+  (chk! (fx= (sut-init) 0) "m7 init")
+  (m7-sizes '(0 1 15 16 1022 1023 1024 1025 2047 4096 8000))
+  (chk! (and (= (al-cmp2 100) 11) (= (al-cmp2 1023) 11) (= (al-cmp2 1500) 11)) "m7 al_cmp2")
+  (chk! (and (= (al-nested 1000) 1017) (= (al-nested 1023) 1040) (= (al-nested 3000) 3017)) "m7 al_nested")
+  (chk! (= (al-cmp-trap 10) 0) "m7 al_cmp_trap(10)")
+  (chk! (s/contains (err-str-at (sut-last-error)) "interior NUL") "m7 interior NUL")
+  (m7-trap-loop 0 2000)
+  (let* ((maps0 (count-maps))
+         (_t (m7-trap-loop 0 20000))
+         (maps1 (count-maps)))
+    (chk! (fx<= maps1 (fx+ maps0 2)) "m7 no VMA leak across 20k traps"))
+  (m7-len-loop 0 2000)
+  (chk! (= (al-bench 1000) 32000) "m7 al_bench(1000)")
+  (let* ((n 200000)
+         (best (m7-bench-best 0 n 1000000000000000))
+         (dec-ns (fx/ (fx* best 10) n)))
+    (print (cat "cstr_ns_per_call=" (str (fx/ dec-ns 10)) "." (str (fxmod dec-ns 10))))
+    (chk! (fx< dec-ns 15000) "m7 best/n < 1500.0 ns"))
+  (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "m7 detach+shutdown")
+  (print "M7_OK")
+  0)
+
+;; ---- Subtest MH: 4 concurrent foreign OS pthreads + late reply + shutdown ----
+(def- mh-spawn-loop ((ths int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 4)
+    t
+    (progn
+      (chk! (fx= (r15-mh-spawn (+ ths (fx* i 8)) (fx+ i 1)) 0) "mh pthread_create")
+      (mh-spawn-loop ths (fx+ i 1)))))
+
+(def- mh-join-loop ((ths int) (i i64)) -> bool (!io !ffi)
+  (if (fx>= i 4)
+    t
+    (progn
+      (chk! (fx= (c-pthread-join (ffi-read-u64 ths (fx* i 8)) 0) 0) "mh pthread_join")
+      (mh-join-loop ths (fx+ i 1)))))
+
+(def- run-mh () -> i64 (!io !fs-ro !ffi)
+  (c-alarm 90)
+  (let ((base (count-threads))
+        (ths (ffi-alloc-buf 32)))
+    (ffi-memset ths 0 32)
+    (chk! (fx= (sut-init) 0) "mh init")
+    (mh-spawn-loop ths 0)
+    (mh-join-loop ths 0)
+    (ffi-free-buf ths 32)
+    (chk! (fx= (r15-mh-fails) 0) "mh g_fail == 0")
+    (c-usleep 100000)
+    (chk! (= (host-round 9) (+ (* 4000 9) 89446)) "mh host_round(9)")
+    (chk! (fx= (sut-detach) 0) "mh detach 1")
+    (chk! (= (host-round 11) (+ (* 4000 11) 89446)) "mh host_round(11)")
+    (chk! (fx= (sut-detach) 0) "mh detach 2")
+    (chk! (fx= (sut-shutdown) 0) "mh shutdown")
+    (chk! (fx= (wait-threads base) base) "mh threads back to base")
+    (print "MH_OK")
+    0))
+
+;; ---- Subtest TR: xa-try caught trap releases c-str scratch & mappings on host + actors ----
+(def- tr-best-loop ((actor-p bool) (r i64) (best i64)) -> i64 !ffi
+  (if (fx>= r 5)
+    best
+    (let ((t (if actor-p (al-actor-trap-bench 500 1000 200000) (al-trap-bench 500 1000 200000))))
+      (if (<= t 0)
+        1000000000000000
+        (tr-best-loop actor-p (fx+ r 1) (if (< t best) t best))))))
+
+(def- tr-actor-4 ((r i64)) -> bool (!io !ffi)
+  (if (fx>= r 4)
+    t
+    (progn
+      (chk! (< (al-actor-trap-rss 500 65536) 1000000000) "tr actor_trap_rss")
+      (tr-actor-4 (fx+ r 1)))))
+
+(def- run-tr () -> i64 (!io !fs-ro !ffi)
+  (chk! (fx= (sut-init) 0) "tr init")
+  (let* ((h-tot (tr-best-loop nil 0 1000000000000000))
+         (a-tot (tr-best-loop t 0 1000000000000000))
+         (h-dec (fx/ (fx* h-tot 10) 200000))
+         (a-dec (fx/ (fx* a-tot 10) 200000)))
+    (chk! (< (al-trap-rss 20 65536) 1000000000) "tr warmup trap_rss")
+    (let* ((host-rss (al-trap-rss 500 65536))
+           (actor-rss (al-actor-trap-rss 500 65536))
+           (r0 (rss-kb-now))
+           (_a4 (tr-actor-4 0))
+           (exit-rss (fx- (rss-kb-now) r0)))
+      (print (cat "host_ns=" (str (fx/ h-dec 10)) "." (str (fxmod h-dec 10))
+                  " actor_ns=" (str (fx/ a-dec 10)) "." (str (fxmod a-dec 10))
+                  " host_rss_kb=" (str host-rss) " actor_rss_kb=" (str actor-rss)
+                  " after_4_actor_exits_kb=" (str exit-rss)))
+      (chk! (fx< h-dec 1000) "tr host_ns < 100.0")
+      (chk! (fx< a-dec 1000) "tr actor_ns < 100.0")
+      (chk! (< host-rss 8192) "tr host_rss < 8192")
+      (chk! (< actor-rss 8192) "tr actor_rss < 8192")
+      (chk! (< exit-rss 8192) "tr exit_rss < 8192")
+      (chk! (and (fx= (sut-detach) 0) (fx= (sut-shutdown) 0)) "tr detach+shutdown")
+      (print "TRY_OK")
+      0)))
+
+;; ---- Subtest IB: failed init stops actors & pool before teardown x 3 dlopen cycles ----
+(def- ib-failed-case ((path str) (want str) (keyfail bool)) -> bool (!io !fs-ro !ffi)
+  (let* ((base (count-threads))
+         (_k1 (if keyfail (r15-exhaust-keys) 0))
+         (h (c-dlopen path 2))
+         (_ch (chk! (not (= h 0)) (cat "ib dlopen " path)))
+         (f-init (c-dlsym h "alien_lib_init"))
+         (f-shut (c-dlsym h "alien_lib_shutdown"))
+         (f-lerr (c-dlsym h "alien_last_error"))
+         (f-fn (c-dlsym h "ib_f")))
+    (chk! (and (not (= f-init 0)) (not (= f-shut 0)) (not (= f-lerr 0)) (not (= f-fn 0))) "ib dlsym")
+    (let* ((ir (guard-fn-i32 f-init))
+           (_k2 (if keyfail (r15-release-keys) 0))
+           (ep (guard-fn-ptr f-lerr))
+           (es (err-str-at ep))
+           (nt (wait-threads base)))
+      (chk! (fx= ir -1) "ib init == -1")
+      (chk! (and (not (= ep 0)) (s/contains es want)) (cat "ib last_error contains " want))
+      (chk! (fx= nt base) "ib failed init stopped runtime threads")
+      (chk! (= (guard-fn-i64 f-fn 1) 0) "ib export fails closed after failed init")
+      (chk! (fx= (guard-fn-i32 f-init) -1) "ib re-init after failure fails")
+      (chk! (fx= (guard-fn-i32 f-shut) 0) "ib shutdown 1 == 0")
+      (chk! (fx= (guard-fn-i32 f-shut) 0) "ib shutdown 2 == 0")
+      (chk! (fx= (c-dlclose h) 0) "ib dlclose == 0")
+      (chk! (fx= (wait-threads base) base) "ib no leaked threads after dlclose"))))
+
+(def- ib-3-cycles ((p1 str) (p2 str) (p3 str) (cyc i64)) -> bool (!io !fs-ro !ffi)
+  (if (fx>= cyc 3)
+    t
+    (progn
+      (ib-failed-case p1 "boom-in-init" nil)
+      (ib-failed-case p2 "boom-in-pool" nil)
+      (ib-failed-case p3 "initialization failed" t)
+      (ib-3-cycles p1 p2 p3 (fx+ cyc 1)))))
+
+(def- run-ib ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (c-alarm 120)
+  (chk! (fx>= (len args) 3) "ib expects 3 .so paths")
+  (let ((p1 (nth 0 args)) (p2 (nth 1 args)) (p3 (nth 2 args)))
+    (ib-3-cycles p1 p2 p3 0)
+    (let* ((base (count-threads))
+           (h (c-dlopen p3 2))
+           (_ch (chk! (not (= h 0)) "ib clean dlopen"))
+           (f-init (c-dlsym h "alien_lib_init"))
+           (f-shut (c-dlsym h "alien_lib_shutdown"))
+           (f-det (c-dlsym h "alien_lib_thread_detach"))
+           (f-fn (c-dlsym h "ib_f")))
+      (chk! (fx= (guard-fn-i32 f-init) 0) "ib clean init == 0")
+      (chk! (= (guard-fn-i64 f-fn 41) 42) "ib clean ib_f(41) == 42")
+      (chk! (fx> (count-threads) base) "ib clean threads running")
+      (chk! (and (fx= (guard-fn-i32 f-det) 0)
+                 (fx= (guard-fn-i32 f-shut) 0)) "ib clean detach+shutdown")
+      (chk! (fx= (c-dlclose h) 0) "ib clean dlclose")
+      (chk! (fx= (wait-threads base) base) "ib clean threads joined")
+      (print "IB_OK")
+      0)))
+
+;; ---- Subtest IB_STUCK: failed init with stuck spinning actor keeps globals & refuses shutdown ----
+(def- run-ib-stuck ((so-path str)) -> i64 (!io !fs-ro !ffi)
+  (c-alarm 60)
+  (let* ((base (count-threads))
+         (h (c-dlopen so-path 2))
+         (_ch (chk! (not (= h 0)) "ib_stuck dlopen"))
+         (f-init (c-dlsym h "alien_lib_init"))
+         (f-shut (c-dlsym h "alien_lib_shutdown"))
+         (f-lerr (c-dlsym h "alien_last_error"))
+         (f-fn (c-dlsym h "ib_f"))
+         (t0 (sys-time-ns))
+         (ir (guard-fn-i32 f-init))
+         (dt (fx- (sys-time-ns) t0))
+         (ep (guard-fn-ptr f-lerr))
+         (es (err-str-at ep)))
+    (chk! (and (fx= ir -1) (not (= ep 0)) (s/contains es "boom-stuck")) "ib_stuck init == -1 & boom-stuck")
+    (chk! (fx= (count-threads) (fx+ base 1)) "ib_stuck exactly 1 stuck actor alive")
+    (chk! (fx>= dt 4000000000) "ib_stuck rollback waited >= 4.0s")
+    (chk! (= (guard-fn-i64 f-fn 1) 0) "ib_stuck export fails closed")
+    (chk! (fx= (guard-fn-i32 f-shut) -1) "ib_stuck shutdown refuses with -1")
+    (chk! (and (= (guard-fn-i64 f-fn 1) 0)
+               (fx= (guard-fn-i32 f-init) -1)) "ib_stuck stays failed")
+    (print "IB_STUCK_OK")
+    (c-raw-exit 0)
+    0))
+
+;; Dispatch subtest selected by argv[1].
+(def main () -> i64 (!io !fs-ro !ffi !exec)
+  (let* ((args (cdr (sys-argv)))
+         (mode (if (null args) "" (car args)))
+         (rest (if (null args) nil (cdr args))))
+    (cond
+      ((equal mode "c1") (run-c1))
+      ((equal mode "h1") (run-h1 (if (null rest) "" (car rest))))
+      ((equal mode "h3") (run-h3))
+      ((equal mode "h4") (run-h4))
+      ((equal mode "m2") (run-m2))
+      ((equal mode "m3") (run-m3))
+      ((equal mode "m4") (run-m4))
+      ((equal mode "m6") (run-m6))
+      ((equal mode "m7") (run-m7))
+      ((equal mode "mh") (run-mh))
+      ((equal mode "tr") (run-tr))
+      ((equal mode "ib") (run-ib rest))
+      ((equal mode "ib_stuck") (run-ib-stuck (if (null rest) "" (car rest))))
+      (t (progn (print-err (cat "unknown r15 mode: " mode)) 2)))))

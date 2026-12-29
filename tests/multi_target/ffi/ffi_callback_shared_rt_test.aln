@@ -6,15 +6,21 @@
 ;;; .eh_frame checks on both architectures, shared trampoline size, and
 ;;; clean detach/shutdown after a callback raises an error.
 ;;;
-;;; The only embedded C/C++ in this file is the single x86-64 host below
-;;; (kept at most 30 clang-format lines, one statement per line). The
-;;; AArch64 host and pthread stubs are asm (see a64-host-s): Alien cannot
-;;; host them (pthread_*/main are reserved export names, RT init calls the
-;;; stubs before TC setup, and detach requires call depth 0).
+;;; Host assertions and lifecycle checks live in Pure Alien
+;;; (ffi_b_drivers/cb_shared_driver.aln). The only embedded C++ is the
+;;; 18-line exception-unwind boundary smoke below (one statement per line,
+;;; zero assertions) needed to exercise real Itanium C++ throw/catch across
+;;; ffi-callback and export-c .eh_frame unwinding. Exports and callbacks
+;;; are called through the asm_guards.aln entries, which check that every
+;;; callee-saved register and the stack pointer survive, also after a throw.
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (no-skip-strict-mode-p))
+(import ml.cabi_harness :as ch)
+(import ffi.ffi_b_drivers.asm_guards :as ag)
+(import ffi.ffi_b_drivers.cc_kit :as fk)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (env-nonempty first-exec no-skip-strict-mode-p))
 
 ;; Run one command, returning stdout or raising with stderr on failure.
 (def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
@@ -36,59 +42,75 @@
     (let ((i (string-find txt sub pos)))
       (if (fx< i 0) acc (count-sub txt sub (fx+ i (len sub)) (fx+ acc 1))))))
 
+;; Locate ld.lld via $LLD, PATH, or vetted $HOME/.local toolchains.
+(def- find-lld () -> (? str) (!fs-ro !exec)
+  (first-exec (list (sh/getenv "LLD") (sh/which "ld.lld")
+                    (safe-home-glob (list ".local/opt/*/bin/ld.lld" ".local/*/bin/ld.lld")))))
+
 ;; Assert `o` carries at least 4 __xa_exp_eh_ cleanup marks (2 exports +
 ;; 2 callbacks in cb-src) and a live .eh_frame section with FDE entries,
 ;; for architecture `arch`. Removing either stream's marks drops below 4.
-(def- check-eh-marks ((o str) (arch str)) -> nil (!io !exec !fs)
-  (let ((nm-out (must-run (list "nm" o) (cat "nm eh marks " arch))))
-    (assert-true (fx>= (count-sub nm-out "__xa_exp_eh_" 0 0) 4)
-      (cat arch ": need >=4 __xa_exp_eh_ marks (2 exports + 2 callbacks), got: " nm-out))
-    (assert-true (s/contains nm-out "rt_lib_export_eh_personality")
-      (cat arch ": rt_lib_export_eh_personality external missing: " nm-out)))
-  (let ((sec-out (must-run (list "readelf" "-S" o) (cat "readelf sections " arch))))
-    (assert-true (s/contains sec-out ".eh_frame")
-      (cat arch ": .eh_frame section missing: " sec-out)))
-  (let ((fr-out (must-run (list "readelf" "--debug-dump=frames" o) (cat "readelf frames " arch))))
-    (assert-true (s/contains fr-out "FDE")
-      (cat arch ": .eh_frame FDE entries missing: " fr-out)))
+(def- check-eh-marks ((nm-bin (? str)) (readelf-bin (? str)) (o str) (arch str)) -> nil (!io !exec !fs)
+  (if (null nm-bin)
+    (if (no-skip-strict-mode-p)
+      (error (cat arch ": nm missing under strict no-skip mode"))
+      (print (cat "  [SKIP] " arch " eh marks nm check: nm not found")))
+    (let ((nm-out (must-run (list nm-bin o) (cat "nm eh marks " arch))))
+      (assert-true (fx>= (count-sub nm-out "__xa_exp_eh_" 0 0) 4)
+        (cat arch ": need >=4 __xa_exp_eh_ marks (2 exports + 2 callbacks), got: " nm-out))
+      (assert-true (s/contains nm-out "rt_lib_export_eh_personality")
+        (cat arch ": rt_lib_export_eh_personality external missing: " nm-out))))
+  (if (null readelf-bin)
+    (if (no-skip-strict-mode-p)
+      (error (cat arch ": readelf missing under strict no-skip mode"))
+      (print (cat "  [SKIP] " arch " .eh_frame readelf check: readelf not found")))
+    (progn
+      (let ((sec-out (must-run (list readelf-bin "-S" o) (cat "readelf sections " arch))))
+        (assert-true (s/contains sec-out ".eh_frame")
+          (cat arch ": .eh_frame section missing: " sec-out)))
+      (let ((fr-out (must-run (list readelf-bin "--debug-dump=frames" o) (cat "readelf frames " arch))))
+        (assert-true (s/contains fr-out "FDE")
+          (cat arch ": .eh_frame FDE entries missing: " fr-out)))))
   nil)
 
 ;; Assert one built callbacks-only object wires error-handle poisoning:
 ;; rt_ffi_set_last_err_val_h present, never the plain non-h setter.
-(def- check-poison-obj ((o str) (label str)) -> nil (!io !exec !fs)
-  (let ((out (must-run (list "nm" o) (cat "nm poison " label))))
-    (assert-true (s/contains out "rt_ffi_set_last_err_val_h")
-      (cat label ": must reference rt_ffi_set_last_err_val_h: " out))
-    (assert-true (not (s/contains out "U rt_ffi_set_last_err_val\n"))
-      (cat label ": stale undefined non-h setter must not appear: " out)))
+(def- check-poison-obj ((nm-bin (? str)) (o str) (label str)) -> nil (!io !exec !fs)
+  (if (null nm-bin)
+    (if (no-skip-strict-mode-p)
+      (error (cat label ": nm missing under strict no-skip mode"))
+      (print (cat "  [SKIP] poison check " label ": nm not found")))
+    (let ((out (must-run (list nm-bin o) (cat "nm poison " label))))
+      (assert-true (s/contains out "rt_ffi_set_last_err_val_h")
+        (cat label ": must reference rt_ffi_set_last_err_val_h: " out))
+      (assert-true (not (s/contains out "U rt_ffi_set_last_err_val\n"))
+        (cat label ": stale undefined non-h setter must not appear: " out))))
   nil)
 
 ;; Build one callbacks-only shared AArch64 object with extra args and check poisoning.
-(def- poison-build ((tmp str) (src str) (o str) (extra (list str)) (label str)) -> nil (!io !exec !fs)
-  (must-run (append (list "build/alien" "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
-                         "--lib-shared-rt" "--verify-ir" "--file" src "--out-obj" o) extra)
+(def- poison-build ((alien str) (nm-bin (? str)) (src str) (o str) (extra (list str)) (label str)) -> nil (!io !exec !fs)
+  (must-run (append (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
+                          "--lib-shared-rt" "--verify-ir" "--file" src "--out-obj" o) extra)
     (cat "callbacks-only a64 verify " label))
-  (check-poison-obj o label)
+  (check-poison-obj nm-bin o label)
   nil)
 
 ;; Error-handle poisoning across stock, --lib-shared-rt, --acr and -Os objects.
-(def- test-poison-modes ((tmp str)) -> nil (!io !exec !fs)
+(def- test-poison-modes ((alien str) (nm-bin (? str)) (tmp str)) -> nil (!io !exec !fs)
   (let* ((src (cat tmp "/cbonly.aln"))
          (o-stock (cat tmp "/po_stock.o"))
          (o-shr (cat tmp "/po_shr.o"))
          (o-acr (cat tmp "/po_acr.o"))
          (o-os (cat tmp "/po_os.o")))
     (write-file src (cb-only-src))
-    ;; Stock standalone lib (no --lib-shared-rt, no --acr).
-    (must-run (list "build/alien" "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
+    (must-run (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
                     "--verify-ir" "--file" src "--out-obj" o-stock) "callbacks-only stock a64 verify")
-    (check-poison-obj o-stock "stock")
-    (poison-build tmp src o-shr nil "shared-rt")
-    ;; ACR object.
-    (must-run (list "build/alien" "--target" "aarch64-linux" "--acr" "--lib" "--lib-prefix" "m_"
+    (check-poison-obj nm-bin o-stock "stock")
+    (poison-build alien nm-bin src o-shr nil "shared-rt")
+    (must-run (list alien "--target" "aarch64-linux" "--acr" "--lib" "--lib-prefix" "m_"
                     "--file" src "--out-obj" o-acr) "callbacks-only acr a64 build")
-    (check-poison-obj o-acr "acr")
-    (poison-build tmp src o-os (list "-Os") "os")
+    (check-poison-obj nm-bin o-acr "acr")
+    (poison-build alien nm-bin src o-os (list "-Os") "os")
     nil))
 
 ;; Alien source for one ffi-callback module reused across shared and standalone builds.
@@ -118,88 +140,95 @@
        "    (let ((_t (ffi-handle-take h))) (error \"cb boom\"))))\n"
        "(def f-run () -> i64 !ffi (c-apply (ffi-callback boom ((a i64) (b i64)) -> i64) 30 12))\n"))
 
-;; The single embedded C/C++ snippet in this file: the x86-64 host.
-;; argv mode selects the module: normal expects exactly 624 (30*10+12, *2)
-;; and a real C++ throw unwinding through the callback into the catch;
-;; error mode expects exactly 0 (callback error, never the normal value)
-;; and no throw. First failing step wins; detach/shutdown 0 across re-init.
-(def- cb-host-c () -> str
+;; Minimal 18-line C++ exception-unwind boundary smoke (zero assertions; one statement per line).
+(def- cb-cxx-eh-smoke () -> str
   (cat "#include <cstdint>\n"
-       "#include <cstdio>\n"
        "#include <stdexcept>\n"
-       "extern \"C\" int64_t al_case(void), al_case2(void);\n"
-       "extern \"C\" int32_t m_alien_lib_init(void), m_alien_lib_thread_detach(void), m_alien_lib_shutdown(void);\n"
+       "extern \"C\" int64_t al_case2(void);\n"
+       "extern \"C\" int64_t guard_call_fn(int64_t (*fn)(int64_t, int64_t), int64_t x, int64_t y);\n"
        "extern \"C\" int64_t c_apply(int64_t (*fn)(int64_t, int64_t), int64_t x, int64_t y) {\n"
-       "  return y == 0 ? (fn(x, y), (throw std::runtime_error(\"u\"), 0)) : fn(x, y) * 2;\n"
+       "  int64_t r = guard_call_fn(fn, x, y);\n"
+       "  if (y == 0)\n"
+       "    throw std::runtime_error(\"u\");\n"
+       "  return r * 2;\n"
        "}\n"
-       "int main(int argc, char** argv) {\n"
-       "  int errp = argc > 1 && argv[1][0] == 'e', rc = m_alien_lib_init() ? 2 : 0, threw = 0;\n"
+       "/* C++ caller; calls al_case2 directly without an asm guard (matches base;\n"
+       " * unwinds through al_case2 on throw). */\n"
+       "extern \"C\" int64_t cxx_run_case2(void) {\n"
        "  try {\n"
-       "    int64_t v = al_case();\n"
-       "    rc = rc ? rc : (errp ? (v != 0 ? 3 : 0) : (v != 624 ? 3 : 0));\n"
        "    (void)al_case2();\n"
+       "    return 0;\n"
        "  } catch (const std::runtime_error&) {\n"
-       "    threw = 1;\n"
+       "    return 1;\n"
        "  }\n"
-       "  rc = rc ? rc : (errp ? (threw ? 4 : 0) : (!threw ? 4 : 0));\n"
-       "  rc = rc ? rc : (m_alien_lib_thread_detach() ? 5 : 0);\n"
-       "  rc = rc ? rc : (m_alien_lib_shutdown() ? 6 : 0);\n"
-       "  rc = rc ? rc : (m_alien_lib_init() ? 7 : 0);\n"
-       "  rc = rc ? rc : (m_alien_lib_thread_detach() ? 8 : 0);\n"
-       "  rc = rc ? rc : (m_alien_lib_shutdown() ? 9 : 0);\n"
-       "  return rc ? rc : (std::printf(\"CB_OK\\n\"), 0);\n"
        "}\n"))
 
-;; One x86-64 shared callback module verified, linked with alien_rt.o, and run
-;; live in both normal and C++ throw modes (single host binary, argv selects).
-(def- test-shared-live ((tmp str)) -> nil (!io !exec !fs)
+;; Compile Pure-Alien cb_shared_driver.aln with --verify-ir on both x86-64-linux and aarch64-linux.
+(def- build-cb-driver ((alien str) (tmp str)) -> str (!io !exec !fs)
+  (let ((drv-src "tests/multi_target/ffi/ffi_b_drivers/cb_shared_driver.aln")
+        (drv-x64 (cat tmp "/cb_drv_x64.o"))
+        (drv-a64 (cat tmp "/cb_drv_a64.o")))
+    (must-run (list alien "--target" "x86-64-linux" "-O2" "--caps" "io,ffi,exec" "--verify-ir"
+                    "--file" drv-src "--out-obj" drv-x64) "verify cb_shared_driver x86-64")
+    (must-run (list alien "--target" "aarch64-linux" "-O2" "--caps" "io,ffi,exec" "--verify-ir"
+                    "--file" drv-src "--out-obj" drv-a64) "verify cb_shared_driver aarch64")
+    drv-x64))
+
+;; Compile x86-64 shared callback objects + runtime regardless of host C/C++ compiler, then link & run when CC is present.
+(def- test-shared-x64-all ((alien str) (cc-argv (list str)) (nm-bin (? str)) (readelf-bin (? str))
+                           (drv-o str) (tmp str)) -> nil (!io !exec !fs)
   (let* ((src (cat tmp "/cb.aln"))
          (m-o (cat tmp "/m.o"))
          (rt-o (cat tmp "/rt.o"))
-         (h-c (cat tmp "/host.cpp"))
-         (exe (cat tmp "/cb_exe")))
+         (esrc (cat tmp "/cberr.aln"))
+         (me-o (cat tmp "/me.o"))
+         (rte-o (cat tmp "/rte.o")))
     (write-file src (cb-src))
-    (must-run (list "build/alien" "--target" "x86-64-linux" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
+    (must-run (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
                     "--verify-ir" "--file" src "--out-obj" m-o) "shared x86-64 verify")
-    (check-eh-marks m-o "x86-64")
-    (must-run (list "build/alien" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "-O2" "--rt-from" m-o
+    (check-eh-marks nm-bin readelf-bin m-o "x86-64")
+    (must-run (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "-O2" "--rt-from" m-o
                     "--out-obj" rt-o) "emit shared runtime")
-    (write-file h-c (cb-host-c))
-    (must-run (list "c++" "-O2" "-x" "c++" "-c" h-c "-o" (cat tmp "/host.o")) "compile shared host")
-    (must-run (list "c++" (cat tmp "/host.o") m-o rt-o "-o" exe "-pthread" "-lm") "link shared callback")
-    (let ((out (must-run (list exe) "run shared callback incl C++ throw unwind")))
-      (assert-true (s/contains out "CB_OK") (cat "shared live output missing marker: " out)))
-    nil))
-
-;; One x86-64 shared error-callback module run live with detach/shutdown checks.
-(def- test-shared-err-live ((tmp str)) -> nil (!io !exec !fs)
-  (let* ((src (cat tmp "/cberr.aln"))
-         (m-o (cat tmp "/me.o"))
-         (rt-o (cat tmp "/rte.o"))
-         (h-c (cat tmp "/host.cpp"))
-         (exe (cat tmp "/cberr_exe")))
-    (write-file src (cb-err-src))
-    (must-run (list "build/alien" "--target" "x86-64-linux" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
-                    "--verify-ir" "--file" src "--out-obj" m-o) "shared x86-64 err verify")
-    (must-run (list "build/alien" "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "-O2" "--rt-from" m-o
-                    "--out-obj" rt-o) "emit shared runtime err")
-    (write-file h-c (cb-host-c))
-    (must-run (list "c++" "-O2" "-x" "c++" "-c" h-c "-o" (cat tmp "/hoste.o")) "compile shared err host")
-    (must-run (list "c++" (cat tmp "/hoste.o") m-o rt-o "-o" exe "-pthread" "-lm") "link shared err callback")
-    (let ((out (must-run (list exe "err") "run shared err callback")))
-      (assert-true (s/contains out "CB_OK") (cat "err live output missing marker: " out)))
-    nil))
+    (write-file esrc (cb-err-src))
+    (must-run (list alien "--target" "x86-64-linux" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
+                    "--verify-ir" "--file" esrc "--out-obj" me-o) "shared x86-64 err verify")
+    (must-run (list alien "--target" "x86-64-linux" "--lib" "--emit-lib-rt" "-O2" "--rt-from" me-o
+                    "--out-obj" rte-o) "emit shared runtime err")
+    (if (null cc-argv)
+      (if (no-skip-strict-mode-p)
+        (error "x86-64 live: host C/C++ compiler missing under strict no-skip mode")
+        (progn
+          (print "  [SKIP] x86-64 live: host C/C++ compiler not found")
+          nil))
+      (let* ((eh-cc (cat tmp "/eh.cc"))
+             (eh-o (cat tmp "/eh.o"))
+             (guard-s (cat tmp "/cb_guard.S"))
+             (exe (cat tmp "/cb_exe"))
+             (eexe (cat tmp "/cberr_exe"))
+             (cxx-lib (if (equal (ch/host-target) "aarch64-apple-darwin") "-lc++" "-lstdc++")))
+        (write-file eh-cc (cb-cxx-eh-smoke))
+        (write-file guard-s (ag/guard-s "x86-64-linux" (append (list "al_case" "cxx_run_case2") (ag/lifecycle-names "m_"))))
+        (must-run (append cc-argv (list "-O2" "-x" "c++" "-c" eh-cc "-o" eh-o)) "compile C++ EH smoke")
+        (must-run (append cc-argv (list drv-o eh-o guard-s m-o rt-o "-o" exe cxx-lib "-pthread" "-lm"))
+          "link shared callback")
+        (let ((out (must-run (list exe) "run shared callback incl C++ throw unwind")))
+          (assert-true (s/contains out "CB_OK") (cat "shared live output missing marker: " out)))
+        (must-run (append cc-argv (list drv-o eh-o guard-s me-o rte-o "-o" eexe cxx-lib "-pthread" "-lm"))
+          "link shared err callback")
+        (let ((out2 (must-run (list eexe "err") "run shared err callback")))
+          (assert-true (s/contains out2 "CB_OK") (cat "err live output missing marker: " out2)))
+        nil))))
 
 ;; Shared callback objects for both AArch64 targets with verification.
-(def- test-shared-a64 ((tmp str)) -> nil (!io !exec !fs)
+(def- test-shared-a64 ((alien str) (nm-bin (? str)) (readelf-bin (? str)) (tmp str)) -> nil (!io !exec !fs)
   (let* ((src (cat tmp "/cb.aln"))
          (o-lin (cat tmp "/m_a64lin.o"))
          (o-dar (cat tmp "/m_a64dar.o")))
     (write-file src (cb-src))
-    (must-run (list "build/alien" "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
+    (must-run (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
                     "--verify-ir" "--file" src "--out-obj" o-lin) "shared a64-linux verify")
-    (check-eh-marks o-lin "aarch64")
-    (must-run (list "build/alien" "--target" "aarch64-apple-darwin" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
+    (check-eh-marks nm-bin readelf-bin o-lin "aarch64")
+    (must-run (list alien "--target" "aarch64-apple-darwin" "--lib" "--lib-prefix" "m_" "--lib-shared-rt"
                     "--verify-ir" "--file" src "--out-obj" o-dar) "shared a64-darwin verify")
     nil))
 
@@ -226,21 +255,25 @@
           -1)))))
 
 ;; AArch64 hosted callback trampolines share TC helpers and stay within the size cap.
-(def- test-a64-size ((tmp str)) -> nil (!io !exec !fs)
+(def- test-a64-size ((alien str) (readelf-bin (? str)) (tmp str)) -> nil (!io !exec !fs)
   (let* ((src (cat tmp "/cb.aln"))
          (o-lin (cat tmp "/s_a64lin.o"))
          (o-dar (cat tmp "/s_a64dar.o")))
     (write-file src (cb-src))
-    (must-run (list "build/alien" "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
+    (must-run (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
                     "--verify-ir" "--file" src "--out-obj" o-lin) "standalone a64-linux verify")
-    (must-run (list "build/alien" "--target" "aarch64-apple-darwin" "--lib" "--lib-prefix" "m_"
+    (must-run (list alien "--target" "aarch64-apple-darwin" "--lib" "--lib-prefix" "m_"
                     "--verify-ir" "--file" src "--out-obj" o-dar) "standalone a64-darwin verify")
-    (let* ((out (must-run (list "readelf" "-sW" o-lin) "readelf a64 object"))
-           (sz (readelf-size out "__alien_cb_0_add2")))
-      (assert-true (and (fx> sz 0) (fx<= sz 512))
-        (cat "AArch64 callback trampoline must stay <= 512 B, got " (str sz)))
-      (assert-true (s/contains out "__xa_a64_tramp_entry")
-        "shared AArch64 TC entry helper missing")))
+    (if (null readelf-bin)
+      (if (no-skip-strict-mode-p)
+        (error "a64 size check: readelf missing under strict no-skip mode")
+        (print "  [SKIP] a64 size check: readelf not found"))
+      (let* ((out (must-run (list readelf-bin "-sW" o-lin) "readelf a64 object"))
+             (sz (readelf-size out "__alien_cb_0_add2")))
+        (assert-true (and (fx> sz 0) (fx<= sz 512))
+          (cat "AArch64 callback trampoline must stay <= 512 B, got " (str sz)))
+        (assert-true (s/contains out "__xa_a64_tramp_entry")
+          "shared AArch64 TC entry helper missing"))))
   nil)
 
 ;; Freestanding _start: init the Alien host module, pass args to main, exit via SYS_exit.
@@ -262,7 +295,7 @@
 ;; any Alien frame violates. TLS keys are pool buffer addresses so
 ;; setspecific/getspecific round-trip through the key buffer itself.)
 (def- a64-host-s () -> str
-  (cat
+  (cat (ag/guard-s "aarch64-linux" (append (list "al_case") (ag/lifecycle-names "m_")))
        ".bss\n"
        ".align 3\n"
        "nk: .space 8\n"
@@ -292,17 +325,17 @@
        ".globl pthread_getspecific\npthread_getspecific: ldr x0, [x0]\n  ret\n"
        ".globl pthread_setspecific\npthread_setspecific: str x1, [x0]\n  mov x0, xzr\n  ret\n"
        ".globl c_apply\nc_apply:\n"
-       "  stp x29, x30, [sp, #-16]!\n  mov x3, x0\n  mov x0, x1\n  mov x1, x2\n"
-       "  blr x3\n  lsl x0, x0, #1\n  ldp x29, x30, [sp], #16\n  ret\n"
+       "  stp x29, x30, [sp, #-16]!\n"
+       "  bl guard_call_fn\n  lsl x0, x0, #1\n  ldp x29, x30, [sp], #16\n  ret\n"
        ".globl a64_main\na64_main:\n"
        "  stp x29, x30, [sp, #-16]!\n"
-       "  bl m_alien_lib_init\n  cmp x0, #0\n  b.ne f3\n"
-       "  bl al_case\n  cmp x0, #0\n  b.ne f9\n"
-       "  bl m_alien_lib_thread_detach\n  cmp x0, #0\n  b.ne f4\n"
-       "  bl m_alien_lib_shutdown\n  cmp x0, #0\n  b.ne f5\n"
-       "  bl m_alien_lib_init\n  cmp x0, #0\n  b.ne f6\n"
-       "  bl m_alien_lib_thread_detach\n  cmp x0, #0\n  b.ne f7\n"
-       "  bl m_alien_lib_shutdown\n  cmp x0, #0\n  b.ne f8\n"
+       "  bl guard_m_alien_lib_init\n  cmp x0, #0\n  b.ne f3\n"
+       "  bl guard_al_case\n  cmp x0, #0\n  b.ne f9\n"
+       "  bl guard_m_alien_lib_thread_detach\n  cmp x0, #0\n  b.ne f4\n"
+       "  bl guard_m_alien_lib_shutdown\n  cmp x0, #0\n  b.ne f5\n"
+       "  bl guard_m_alien_lib_init\n  cmp x0, #0\n  b.ne f6\n"
+       "  bl guard_m_alien_lib_thread_detach\n  cmp x0, #0\n  b.ne f7\n"
+       "  bl guard_m_alien_lib_shutdown\n  cmp x0, #0\n  b.ne f8\n"
        "  adrp x1, msg\n  add x1, x1, :lo12:msg\n  mov x0, #1\n  mov x2, #9\n"
        "  mov x8, #64\n  svc 0\n  mov x0, xzr\n  b done\n"
        "f3: mov x0, #3\n  b done\n"
@@ -318,53 +351,54 @@
 
 ;; Live AArch64 shared error-callback run under qemu-aarch64. Fails closed
 ;; (no skip) when ALIEN_NO_SKIP/--no-skip strict mode is active.
-(def- test-a64-live ((tmp str)) -> nil (!io !exec !fs)
-  (let* ((clang (sh/which "clang"))
-         (lld (sh/which "ld.lld"))
-         (qemu (sh/which "qemu-aarch64")))
-    (if (or (null clang) (null lld) (null qemu))
-      (if (no-skip-strict-mode-p)
-        (error "a64 live: clang/ld.lld/qemu-aarch64 missing under strict no-skip mode")
-        (progn
-          (print "  [SKIP] a64 live: clang/ld.lld/qemu-aarch64 not all present")
-          nil))
-      (let* ((src (cat tmp "/cberr.aln"))
-             (m-o (cat tmp "/ma64.o"))
-             (rt-o (cat tmp "/rta64.o"))
-             (start-s (cat tmp "/start.S"))
-             (host-s (cat tmp "/host.S"))
-             (start-o (cat tmp "/start.o"))
-             (host-o (cat tmp "/host.o"))
-             (exe (cat tmp "/cberr_a64_exe")))
-        (write-file src (cb-err-src))
-        (must-run (list "build/alien" "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
-                        "--lib-shared-rt" "--verify-ir" "--file" src "--out-obj" m-o)
-          "shared a64 err verify")
-        (must-run (list "build/alien" "--target" "aarch64-linux" "--lib" "--emit-lib-rt" "-O2"
-                        "--rt-from" m-o "--out-obj" rt-o) "emit shared a64 err runtime")
-        (write-file start-s (a64-start-s))
-        (write-file host-s (a64-host-s))
-        (must-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                        "-nostdlib" "-O2" "-c" start-s "-o" start-o) "compile a64 start")
-        (must-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                        "-nostdlib" "-O2" "-c" host-s "-o" host-o) "compile a64 host")
-        (must-run (list lld "-static" "-o" exe start-o host-o m-o rt-o) "link a64 live exe")
-        (let ((out (must-run (list "timeout" "60" qemu exe) "run a64 live under qemu")))
-          (assert-true (s/contains out "CBERR_OK") (cat "a64 live output missing marker: " out)))
-        nil))))
+(def- test-a64-live ((alien str) (clang-argv (list str)) (lld (? str)) (qemu (? str)) (tmp str)) -> nil (!io !exec !fs)
+  (if (or (null clang-argv) (null lld) (null qemu))
+    (if (no-skip-strict-mode-p)
+      (error "a64 live: clang/ld.lld/qemu-aarch64 missing under strict no-skip mode")
+      (progn
+        (print "  [SKIP] a64 live: clang/ld.lld/qemu-aarch64 not all present")
+        nil))
+    (let* ((src (cat tmp "/cberr.aln"))
+           (m-o (cat tmp "/ma64.o"))
+           (rt-o (cat tmp "/rta64.o"))
+           (start-s (cat tmp "/start.S"))
+           (host-s (cat tmp "/host.S"))
+           (start-o (cat tmp "/start.o"))
+           (host-o (cat tmp "/host.o"))
+           (exe (cat tmp "/cberr_a64_exe"))
+           (cfl (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c")))
+      (write-file src (cb-err-src))
+      (must-run (list alien "--target" "aarch64-linux" "--lib" "--lib-prefix" "m_"
+                      "--lib-shared-rt" "--verify-ir" "--file" src "--out-obj" m-o)
+        "shared a64 err verify")
+      (must-run (list alien "--target" "aarch64-linux" "--lib" "--emit-lib-rt" "-O2"
+                      "--rt-from" m-o "--out-obj" rt-o) "emit shared a64 err runtime")
+      (write-file start-s (a64-start-s))
+      (write-file host-s (a64-host-s))
+      (must-run (append clang-argv (append cfl (list start-s "-o" start-o))) "compile a64 start")
+      (must-run (append clang-argv (append cfl (list host-s "-o" host-o))) "compile a64 host")
+      (must-run (list lld "-static" "-o" exe start-o host-o m-o rt-o) "link a64 live exe")
+      (let ((out (must-run (list "timeout" "60" qemu exe) "run a64 live under qemu")))
+        (assert-true (s/contains out "CBERR_OK") (cat "a64 live output missing marker: " out)))
+      nil)))
 
-;; Entry point for alien-run: run every group in a fresh temporary directory.
-(def xa-cli-main () (!io !exec !fs !ffi !try)
-  (let* ((tmp-raw (must-run (list "mktemp" "-d" "/tmp/alien_ffics_XXXXXX") "mktemp"))
-         (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
-         (res (xa-try (lambda ()
-                        (test-shared-live tmp)
-                        (test-shared-err-live tmp)
-                        (test-shared-a64 tmp)
-                        (test-poison-modes tmp)
-                        (test-a64-size tmp)
-                        (test-a64-live tmp))))
-         (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
-    (if (eq (vec-ref res 0) 'err) (error (str (vec-ref res 1))) nil)
-    (print "PASS: ffi_callback_shared_rt_test")
-    0))
+;; Entry point for alien-run: resolve CC fail-closed, then run every group in a cleaned temporary directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (let* ((bdir (env-nonempty "BUILD" "build"))
+         (alien (sh/path-join bdir "alien"))
+         (cc-argv (fk/resolve-host-cc ""))
+         (clang-argv (fk/resolve-clang-argv cc-argv))
+         (lld (find-lld))
+         (qemu (sh/find-qemu-aarch64))
+         (nm-bin (first-exec (list (sh/which "nm") (sh/which "llvm-nm"))))
+         (readelf-bin (first-exec (list (sh/which "readelf") (sh/which "llvm-readelf")))))
+    (sh/with-temp-dir "alien_ffics_"
+      (lambda ((tmp str))
+        (let ((drv-o (build-cb-driver alien tmp)))
+          (test-shared-x64-all alien cc-argv nm-bin readelf-bin drv-o tmp)
+          (test-shared-a64 alien nm-bin readelf-bin tmp)
+          (test-poison-modes alien nm-bin tmp)
+          (test-a64-size alien readelf-bin tmp)
+          (test-a64-live alien clang-argv lld qemu tmp)
+          (print "PASS: ffi_callback_shared_rt_test")
+          0)))))

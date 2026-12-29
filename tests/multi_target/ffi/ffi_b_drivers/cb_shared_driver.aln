@@ -1,0 +1,61 @@
+;;; tests/multi_target/ffi/ffi_b_drivers/cb_shared_driver.aln -- Pure-Alien host driver for ffi_callback_shared_rt_test.
+;;; Drives m_alien_lib_init, al_case, cxx_run_case2 (real C++ throw/catch unwind boundary), m_alien_lib_thread_detach,
+;;; m_alien_lib_shutdown, and a full re-init/detach/shutdown cycle in both normal and callback-error modes.
+;;; Calls into the library go through the guard_* entries of asm_guards.aln, which check the callee-saved registers.
+
+(extern-c m-init "guard_m_alien_lib_init" () -> i32)
+(extern-c m-detach "guard_m_alien_lib_thread_detach" () -> i32)
+(extern-c m-shutdown "guard_m_alien_lib_shutdown" () -> i32)
+(extern-c al-case "guard_al_case" () -> i64)
+(extern-c cxx-run-case2 "guard_cxx_run_case2" () -> i64)
+
+;; True when CLI argv[1] selects callback-error mode (`err` / starts with 'e').
+(def- err-mode-p ((args (list str))) -> bool
+  (and (pairp args) (fx> (len (car args)) 0) (fx= (char-code-at (car args) 0) 101)))
+
+;; Run normal or error callback assertions and lifecycle re-init checks; return 0 on pass or failing step code 2..9.
+(def main () -> i64 (!io !ffi !exec)
+  (let* ((errp (err-mode-p (cdr (sys-argv))))
+         (rc0 (if (fx= (m-init) 0) 0 2))
+         (v (al-case))
+         (rc1
+           (cond
+             ((not (fx= rc0 0)) rc0)
+             (errp (if (fx= v 0) 0 3))
+             ((fx= v 624) 0)
+             (t 3)))
+         (threw (cxx-run-case2))
+         (rc2
+           (cond
+             ((not (fx= rc1 0)) rc1)
+             (errp (if (fx= threw 0) 0 4))
+             ((fx= threw 1) 0)
+             (t 4)))
+         (rc3
+           (cond
+             ((not (fx= rc2 0)) rc2)
+             ((fx= (m-detach) 0) 0)
+             (t 5)))
+         (rc4
+           (cond
+             ((not (fx= rc3 0)) rc3)
+             ((fx= (m-shutdown) 0) 0)
+             (t 6)))
+         (rc5
+           (cond
+             ((not (fx= rc4 0)) rc4)
+             ((fx= (m-init) 0) 0)
+             (t 7)))
+         (rc6
+           (cond
+             ((not (fx= rc5 0)) rc5)
+             ((fx= (m-detach) 0) 0)
+             (t 8)))
+         (rc7
+           (cond
+             ((not (fx= rc6 0)) rc6)
+             ((fx= (m-shutdown) 0) 0)
+             (t 9))))
+    (if (fx= rc7 0)
+      (progn (print "CB_OK") 0)
+      rc7)))
