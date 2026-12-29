@@ -408,7 +408,67 @@
        (near (xf/xf-blend-f32 1 4 1.0 3.0) 2.0 1.0e-6)
        (f64= (xf/xf-blend-f32 3 4 1.0 3.0) 3.0)))
 
+;; At the last frame the blend is exactly the target rounded to f32, whatever the source holds: a weight of 1 would turn an infinite
+;; or NaN source into NaN. Before the first frame it is the source. In between, weights and samples are rounded to f32 at each step.
+(def- t-xf-blend-ends () -> bool
+  (let ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)) (tenth (f64/ 13421773.0 134217728.0)))
+    (check-cases f64= xf/xf-blend-f32
+      (3 4 inf 3.0 3.0) (3 4 nan 3.0 3.0) (4 4 nan 3.0 3.0) (0 1 inf 3.0 3.0) (1023 1024 nan 3.0 3.0) (3 4 3.0 0.1 tenth) (0 0 3.0 0.1 tenth)
+      (2 4 1.0 3.0 2.5) (1022 1024 0.0 1024.0 1023.0) (-1 4 1.0 inf 1.0) (-1 4 1.0 nan 1.0) (-1 4 0.1 3.0 tenth)
+      (0 3 0.1 0.7 0.30000001192092896) (1 3 0.1 0.7 0.5) (0 7 0.1 0.7 0.18571428954601288) (0 6 -0.9 0.9 -0.5999999046325684))))
+
+;; A step with a load of bank b and state s in every operand of every expression and statement form that has one. Region "pp" and
+;; delay line "dl" stay as they are.
+(def- every-form ((b str) (s str)) -> ir/Step
+  (let* ((x (ld0 b)) (y (ld0 s)) (p (ld0 "pp")) (f (ir/TF32)) (i (ir/TI32)) (v (ir/TF32x4)) (n (ir/XLoad i b (ir/IVar "i"))) (m (ir/XLoad i s (ir/IConst 0)))
+         (lt (lambda ((l ir/Expr) (r ir/Expr)) -> ir/Expr (ir/XFCmp (ir/FLt) f l r)))
+         (put1 (lambda ((rn str) (e ir/Expr)) -> ir/Stmt (ir/SStore f rn (ir/IConst 0) e))))
+    (ir/make-step "f" (ir/SKBlock 4) 2 3
+      (list (letf "a" (fadd x y)) (letf "b" (fadd y p)) (letf "c" (ir/XFUn (ir/FAbs) f x)) (letf "d" (ir/XFma f x p y)) (letf "e" (ir/XFma f p y x))
+            (leti "g" (ir/XIBin (ir/IAddW) i n m)) (leti "h" (ir/XIUn (ir/IClz) i m)) (ir/SLet "k" (ir/TMask) (ir/XICmp (ir/ILtS) i n m))
+            (letf "l" (ir/XSelect f (lt x y) x y)) (letf "o" (ir/XGuard f x y)) (letf "q" (ir/XGuard f y x)) (letf "r" (ir/XCvt (ir/CvtS) i f n))
+            (ir/SLet "u" v (ir/XInsert v 1 (ir/XSplat v x) y)) (letf "w" (ir/XExtract f 2 (ir/XLoad v b (ir/IConst 0)))) (letf "z" (ir/XHadd f (ir/XLoad v s (ir/IConst 0))))
+            (letf "t" (ir/XDelayRead "dl" n)) (ir/SDelayWrite "dl" y) (ir/SSet "a" x) (put1 s x) (put1 b y) (put1 "pp" x) (ir/SOut 1 y)
+            (ir/SIf (lt x p) (list (put1 s p)) (list (ir/SOut 0 x))) (ir/SIf (lt p y) (list (ir/SOut 0 y)) (list (put1 b p)))
+            (ir/SFor "i" 2 (list (put1 s x) (ir/SOut 0 (ir/XFma f y x p)))) (ir/SLoopExit "i" 2 (lt y x) (list (put1 s y) (ir/SSet "a" x)))))))
+
+;; Substitution renames the bank and the state in every operand and nowhere else, both at once, and keeps the rest of the step.
+(def- t-subst-forms () -> bool
+  (let ((is (lambda ((b str) (s str) (tb str) (ts str)) -> bool (equal (xf/step-subst-regions (every-form b s) b tb s ts) (every-form tb ts)))))
+    (and (bool-cases is ("ba" "sa" "bt" "sb") ("ba" "sa" "sa" "ba") ("ba" "sa" "ba" "sa"))
+         (equal (xf/step-subst-regions (every-form "ba" "sa") "bx" "bt" "sx" "sb") (every-form "ba" "sa"))
+         (not (equal (every-form "ba" "sa") (every-form "bt" "sa"))) (not (equal (every-form "ba" "sa") (every-form "ba" "sb"))))))
+
+;; True when xs has exactly the names in ys, each once, in any order.
+(def- same-names ((xs (list str)) (ys (list str))) -> bool
+  (and (fx= (len xs) (len ys)) (subset-of xs ys) (subset-of ys xs)))
+;; True when every name in xs is in ys.
+(def- subset-of ((xs (list str)) (ys (list str))) -> bool (or (null xs) (and (not (null (member (car xs) ys))) (subset-of (cdr xs) ys))))
+
+;; A delay write alone and a delay read alone each count as delay use and as an access to the line's state, wherever they stand. The
+;; loads inside a stored value count as accesses of the storing step, next to the region it stores to.
+(def- t-access-alone () -> bool
+  (let* ((one (ir/XInt (ir/TI32) 1)) (zero (ir/XF32 0)) (rd (ir/XDelayRead "dl" one)) (test (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) zero))
+         (wr (lambda ((v ir/Expr)) -> ir/Stmt (ir/SDelayWrite "dl" v)))
+         (put1 (lambda ((rn str) (v ir/Expr)) -> ir/Stmt (ir/SStore (ir/TF32) rn (ir/IConst 0) v)))
+         (is (lambda ((body (list ir/Stmt)) (delay bool) (states (list str)) (bank bool)) -> bool
+               (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 body))
+                      (k (kern "kd" 16 1 1 4 8 8 32768 (append (list (reg "dl" (ir/EF32) 8 (ir/KState) "f") (reg "sa" (ir/EF32) 1 (ir/KState) "f")
+                                                                     (reg "sb" (ir/EF32) 1 (ir/KState) "f") (reg "pp" (ir/EF32) 1 (ir/KParam) "")) (bank-regs)) (list st))))
+                 (and (equal (xf/step-uses-delay st) delay) (same-names (xf/step-state-regions k st) states) (equal (xf/step-uses-region st "ba") bank)
+                      (equal (xf/bank-step-indices k "ba") (if bank (list 0) nil)) (equal (xf/any-other-step-uses-region (list st) "ba" -1 0) bank))))))
+    (bool-cases is
+      ((list (wr zero)) t (list "dl") nil) ((list (ir/SOut 0 rd)) t (list "dl") nil) ((list (wr rd)) t (list "dl") nil) (nil nil nil nil)
+      ((list (ir/SOut 0 zero) (ir/SFor "i" 2 (list (wr zero)))) t (list "dl") nil) ((list (ir/SIf test nil (list (wr zero)))) t (list "dl") nil)
+      ((list (ir/SLoopExit "i" 2 (ir/XFCmp (ir/FLt) (ir/TF32) zero rd) nil)) t (list "dl") nil) ((list (put1 "pp" (ir/XGuard (ir/TF32) rd zero))) t (list "dl") nil)
+      ((list (wr (ld0 "sa"))) t (list "dl" "sa") nil) ((list (wr (ld0 "ba"))) t (list "dl") t)
+      ((list (ir/SOut 0 (ir/XDelayRead "dl" (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (fadd (ld0 "sa") (ld0 "ba")))))) t (list "dl" "sa") t)
+      ((list (put1 "sa" (ld0 "ba"))) nil (list "sa") t) ((list (put1 "sa" (ld0 "sb"))) nil (list "sa" "sb") nil) ((list (put1 "sa" (ld0 "sa"))) nil (list "sa") nil)
+      ((list (put1 "pp" (ld0 "sb"))) nil (list "sb") nil) ((list (put1 "pp" (ir/XFma (ir/TF32) zero (ld0 "sa") (fadd (ld0 "sb") (ld0 "ba"))))) nil (list "sa" "sb") t)
+      ((list (put1 "ba" (ld0 "pp"))) nil nil t) ((list (ir/SFor "i" 2 (list (put1 "pp" (ir/XGuard (ir/TF32) (ld0 "ba") (ld0 "sa")))))) nil (list "sa") t))))
+
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-crossfade-core) (t-highq-and-phase2-order) (t-delayed-feedback-cycles)
-                    (t-negatives) (t-opt-licm) (t-xf-blend-bounds) (t-mutation-walls)) 1))
+                    (t-negatives) (t-opt-licm) (t-xf-blend-bounds) (t-mutation-walls)
+                    (t-xf-blend-ends) (t-subst-forms) (t-access-alone)) 1))
