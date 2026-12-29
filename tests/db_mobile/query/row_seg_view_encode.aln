@@ -29,6 +29,18 @@
       (cat "ADRS" (u32s (list 2 1 dir-off pk-off (len adsc))) adsc
            (u32s (list 1 0 1 pk-off (fx+ pk-off 8) dend 1 0 dstart dend)) row)))
 
+  ;; A delta-only row must sit under its own key. Key 5 encodes row 5 exactly, while rows 4
+  ;; and 6 under that key are bad arguments rather than segments whose directory and row
+  ;; column disagree.
+  (def- delta-key-ok ((adsc str)) -> bool
+    (let* ((row (mk-row1 5 1.0 t "x" nil))
+           (enc (lambda ((r dbt/DbRow)) -> (res/Result str cd/CodecErr)
+                  (rsv/row-seg-encode-merged
+                    adsc (list (rsv/make-rowsegsrc 1 nil (put (map) 5 r) (map)))))))
+      (and (ok= (enc row) (v2-of adsc 1 (list row)))
+           (all-of (list 4 6)
+             (lambda (k) (expect (res/Err (cd/CodecBadArg)) (enc (mk-row1 k 1.0 t "x" nil)) t))))))
+
   ;; Group 6: Wave M5 fused ADMS+ADRS checkpoint (delta-chunks, negative-PK sparse fallback, UTF-8 unchanged base,
   ;; forged-row rejection) AND fused adml-write-frame-encode bit-exact parity with lg/adml-frame-encode(admw-encode).
   (def g-m5-fused-ckpt-and-wal-parity () -> bool
@@ -41,6 +53,7 @@
               (ops (list (cd/OpPut 1 r-neg) (cd/OpPut 1 r1) (cd/OpPut 1 r2)))
               (frame (ok-str (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 42 (ok-str (cd/admw-encode ops)))))
               (delta (put (put (put (map) -7 r-neg) 1 r1) 2 r2))))
+       (:check (delta-key-ok adsc))
        (:check (fx> (len frame) 24))
        (:check (ok= (cd/adml-write-frame-encode "SALT0001" 42 ops (lg/ADML-MAX-FRAME-BYTES)) frame))
        ((res/Ok seg1) (ckpt adsc fp (rsv/make-ckpttablesrc 1 nil delta (map) (map)) 1 1 2 vc))
