@@ -1,0 +1,108 @@
+;;; tests/stdlib/formats/growth/arrow_cost.aln -- Cost functions of data.arrow_ipc for tests/stdlib/growth/growth_test.aln
+;;; arrow_ipc_scale_test.aln runs the same calls natively at their full size.
+(module growth.arrow_cost
+  (import data.arrow_ipc :as a)
+  (import data.arrow_ipc_meta :as m)
+  (import data.arrow_ipc_read :as rd)
+  (import data.arrow_ipc_write :as w)
+  (import data.flatbuffers :as fb)
+  (import formats_test_helpers :as th)
+  (import result :as r)
+  (export delta-chain written lz4-stream read-lz4 cursor-lz4 read-dict utf8-shared)
+
+  ;; The Ok payload of an array result, or an empty null array.
+  (def- arr ((x (r/Result m/Array str))) -> m/Array
+    (match x ((r/Ok v) v) (_ (m/make-array (m/TNull) -1 0 (m/empty-buf) (m/empty-buf) (m/empty-buf) (vec) nil))))
+
+  ;; k one-entry int32 chunks.
+  (def- chunk-list ((k i64) (acc (list m/Array))) -> (list m/Array)
+    (if (fx<= k 0) acc (chunk-list (fx- k 1) (cons (arr (w/int-array (m/TInt 32 t) (list k) nil)) acc))))
+
+  ;; A dictionary with k one-entry chunks (base plus k - 1 deltas) used by one batch.
+  (def delta-chain ((k i64)) -> (r/Result str str)
+    (let* ((chunks (chunk-list k nil)) (sc (w/schema (list (w/dict-field "d" (m/TInt 32 t) (m/TInt 32 t) 0 t nil)) nil))
+           (col (w/dict-array 0 (m/TInt 32 t) (list (fx- k 1)) nil chunks)))
+      (match col ((r/Ok c) (w/write-stream sc (list (w/batch 1 (list c))) (w/make-options -1 8 nil 67108864))) ((r/Err e) (r/Err e)))))
+
+  ;; Counts the batches a stream cursor returns.
+  (def- next-all ((st a/Stream) (count i64)) -> i64
+    (match (a/stream-next st) ((r/Ok x) (if (null (car x)) count (next-all (cdr x) (fx+ count 1)))) (_ -1)))
+
+  ;; What the writer makes of n one-row batches, each compressed as an LZ4 frame.
+  (def written ((n i64)) -> str
+    (let ((one (arr (w/int-array (m/TInt 32 t) (list 7) nil))) (sc (w/schema (list (w/field "x" (m/TInt 32 t) t nil)) nil)))
+      (match (w/write-stream sc (th/rep-list (w/batch 1 (list one)) n nil) (w/make-options 0 8 nil 67108864)) ((r/Ok s) s) (_ ""))))
+
+  ;; The same stream, made faster: the schema, n copies of the one batch message, and the 8 bytes of the end.
+  (def lz4-stream ((n i64)) -> str
+    (let* ((none (written 0)) (one (written 1)) (i (fx- (len none) 8)) (j (fx- (len one) 8)))
+      (cat (sub one 0 i) (th/rep (sub one i j) n) (sub one j (len one)))))
+
+  ;; Batches that read-stream finds in such a stream, which plans every message at once.
+  (def read-lz4 ((n i64) (run i64)) -> i64
+    (let ((s (lz4-stream n)))
+      (if (fx= run 0) (len s) (match (a/read-stream s) ((r/Ok tb) (len (a/table-batches tb))) (_ -1)))))
+  ;; Batches that a cursor finds, one message at a time.
+  (def cursor-lz4 ((n i64) (run i64)) -> i64
+    (let ((s (lz4-stream n)))
+      (if (fx= run 0) (len s) (match (a/stream-open s) ((r/Ok st) (next-all st 0)) (_ -1)))))
+
+  ;; Encapsulates a message with 8-byte metadata alignment for fast batch replication.
+  (def- enc-aligned ((x fb/Fb) (body str)) -> str
+    (match (fb/finish x)
+      ((r/Ok b)
+       (let* ((pad (fxand (fx- 0 (len b)) 7))
+              (pb (if (fx= pad 0) b (cat b (sub (bytes-u64 0) 0 pad)))))
+         (cat (bytes-u32 4294967295) (bytes-u32 (len pb)) pb body)))
+      (_ "")))
+
+  ;; Builds a stream with k dictionary chunks (1 int32 entry each, values 1..k) followed by nb 1-row batches referencing index k - 1.
+  (def- dict-many-stream ((k i64) (nb i64)) -> str
+    (match (delta-chain k)
+      ((r/Ok s1)
+       (let* ((prefix (sub s1 0 (fx- (len s1) 8)))
+              (rb (m/record-batch-fb 1 (list (cons 1 0)) (list (cons 0 0) (cons 0 4)) -1))
+              (rb-msg (enc-aligned (m/message-fb 3 rb 8 nil) (cat (bytes-u32 (fx- k 1)) (bytes-u32 0)))))
+         (cat prefix (th/rep rb-msg (fx- nb 1)) (bytes-u32 4294967295) (bytes-u32 0))))
+      (_ "")))
+
+  ;; Read nb one-row batches over a dictionary of k chunks. The result is the value of the first and the last row, k, or -1.
+  (def read-dict ((k i64) (nb i64) (run i64)) -> i64
+    (let ((s (dict-many-stream k nb)))
+      (if (fx= run 0) (len s)
+        (match (a/read-stream s)
+          ((r/Ok tb) (let ((bs (a/table-batches tb)))
+                       (if (and (fx= (len bs) nb) (fx= (dict-int (nth (fx- nb 1) bs)) k)) (dict-int (car bs)) -1)))
+          (_ -1)))))
+  ;; The dictionary value of row 0 of a batch, or -1.
+  (def- dict-int ((b m/Batch)) -> i64
+    (let ((d (a/dict-value (at (m/batch-columns b) 0) 0)))
+      (if (null d) -1 (let ((v (a/int-at (car d) (cdr d)))) (if (fixnump v) v -1)))))
+
+  ;; Builds 32-bit offsets 0, stride, 2*stride, ..., n*stride.
+  (def- mk-u32-stride-offs ((i i64) (n i64) (stride i64) (sb !strbuf)) -> str
+    (if (fx> i n) (strbuf-to-str sb) (mk-u32-stride-offs (fx+ i 1) n stride (strbuf-push-u32! sb (fx* i stride)))))
+
+  ;; Builds a TUtf8 array of rows copies of chunk, then last, inside a shared backing string with tail > span >= 4096.
+  (def- mk-shared-utf8-scale ((chunk str) (last str) (rows i64)) -> m/Array
+    (let* ((clen (len chunk)) (span (fx* rows clen))
+           (body (cat (th/rep-strbuf chunk (fx- rows 1) (strbuf-new span)) last))
+           (pad (bytes-from-tvec (u8-vec-make (fx+ span 4096) 65) 0 (fx+ span 4096)))
+           (backing (cat "HDR01234" body pad))
+           (offs (mk-u32-stride-offs 0 rows clen (strbuf-new (fx* (fx+ rows 1) 4)))))
+      (m/make-array (m/TUtf8) rows 0 (m/empty-buf) (m/make-buf offs 0 (len offs))
+                    (m/make-buf backing 8 span) (vec) nil)))
+
+  ;; Validate rows texts that share one backing string: a line of JSON when hostile is 0, else 64 quotes and a two-byte letter.
+  ;; Then validate them with a stray byte at the end of the last one. 1 when only the first array is accepted.
+  (def utf8-shared ((hostile i64) (rows i64) (run i64)) -> i64
+    (let* ((e-ac (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 169)))
+           (u-um (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 195) 188)))
+           (text (if (fx= hostile 1) (cat (th/rep-strbuf "\"" 64 (strbuf-new 64)) e-ac)
+                   (cat "{\"id\":123,\"name\":\"caf" e-ac "\"}\t\"M" u-um "nchen\"\n")))
+           (good (mk-shared-utf8-scale text text rows))
+           (bad (mk-shared-utf8-scale text (cat (sub text 0 (fx- (len text) 1)) (bytes-byte 195)) rows)))
+      (cond
+        ((fx= run 0) (fx+ (m/array-length good) (m/array-length bad)))
+        ((and (r/ok-p (rd/validate-array-full good)) (r/err-p (rd/validate-array-full bad))) 1)
+        (t -1)))))

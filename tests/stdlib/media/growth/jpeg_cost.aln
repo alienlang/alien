@@ -1,0 +1,32 @@
+;;; tests/stdlib/media/growth/jpeg_cost.aln -- Cost function of jpeg for tests/stdlib/growth/growth_test.aln
+(module growth.jpeg_cost
+  (import image :as img)
+  (import image_scale_mods.bench :only (make-multiscan-jpg))
+  (import image_scale_mods.helpers :only (unhex zeros))
+  (import jpeg :as jpeg)
+  (import result :as res)
+  (export multiscan)
+
+  ;; A grey 512x512 baseline JPEG with one full scan of 4,096 blocks and n small ones, and then one more small scan, which
+  ;; makes it blue. That scan has a table of its own with the DC categories 0 and 8. Its first block adds 240 to Cb, or 30 for
+  ;; each pixel, and the other 255 add nothing.
+  (def- picture ((n i64)) -> str
+    (let ((grey (make-multiscan-jpg n)))
+      (cat (sub grey 0 (fx- (len grey) 2)) (unhex "ffc4001500010100000000000000000000000000000008") (unhex "ffda0008010200003f00")
+           (unhex "bc") (zeros 64) (unhex "7f") (unhex "ffd9"))))
+
+  ;; The colour of pixel (x, y), as 65,536 r + 256 g + b.
+  (def- colour ((im img/Image) (x i64) (y i64)) -> i64
+    (fx+ (fx* 65536 (img/image-sample-at im x y 0)) (fx+ (fx* 256 (img/image-sample-at im x y 1)) (img/image-sample-at im x y 2))))
+
+  ;; That colour when 64 pixels from all parts of the picture have it, else -1.
+  (def- one-colour ((im img/Image) (i i64) (c i64)) -> i64
+    (cond ((fx= i 64) c)
+          ((fx= (colour im (fx* 73 (fxand i 7)) (fx* 73 (fxshr i 3))) c) (one-colour im (fx+ i 1) c))
+          (t -1)))
+
+  ;; Decode such a picture. The result is its colour.
+  (def multiscan ((n i64) (run i64)) -> i64
+    (let ((raw (picture n)))
+      (if (fx= run 0) (len raw)
+        (match (jpeg/jpeg-decode-image raw) ((res/Ok im) (one-colour im 0 (colour im 511 511))) ((res/Err _) -1))))))
