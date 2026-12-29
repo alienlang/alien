@@ -13,7 +13,7 @@
     dictgrpresult-sums dw-fast-dict-grp-slice dw-fast-dict-grp-merge dw-fast-dict-grp-finalize
     dw-fast-dict-cnt-finalize dw-fast-dict-like-cnt-slice dw-fast-dict-like-grp-slice dw-fast-band-merge-topn
     dw-fast-merge-topn-cands dw-fast-topn-cnt dw-fast-emit-topn-cnt dw-fast-band-merge-topn-cs
-    dw-fast-direct1-cnt-slice dw-fast-direct1-cs-slice Q6Mul2Plan dw-fast-match-q6-mul2 dw-fast-q6-mul2-slice
+    dw-fast-direct1-cs-slice Q6Mul2Plan dw-fast-match-q6-mul2 dw-fast-q6-mul2-slice
     dw-fast-fold-q6-partials dw-fast-direct-stripes-cs dw-fast-col-is-strdict-p dw-fast-f64-range-m1m-slice
     dw-fast-col-nonnull-p D2Q1Plan D2Q1Acc d2q1acc-cnt d2q1acc-stax dw-fast-plan-d2-q1 dw-fast-d2-q1-read-cols
     dw-fast-d2-q1-slice dw-fast-d2-q1-merge dw-fast-d2-q1-finalize)
@@ -369,29 +369,24 @@
 
   ;; Open-addressed probe loop with selection vector (self-tail across chunks -> O(1) Wasm32 stack!).
   ;; @opt-hot
-  (def- star-probe-chunk-sel ((ctx StarLoopCtx) (pk i64-vec) (pa f64-vec) (idx i32-vec) (i i64) (n i64)
+  (def- star-probe-chunk-sel ((ht FastStarHT) (items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64) (lk i64) (la i64)
+                              (hks i64-vec) (hsegs i32-vec) (hus u8-vec) (mask i64) (pk i64-vec) (pa f64-vec) (idx i32-vec) (i i64) (n i64)
                               (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
     (if (fx>= i n)
-      (let* ((ht (starloopctx-ht ctx)) (items (starloopctx-items ctx)) (hi (starloopctx-hi ctx))
-             (lk (starloopctx-lk ctx)) (la (starloopctx-la ctx))
-             (nx (star-next-chunk items (fx+ (starloopctx-lo ctx) 1) hi lk la t)))
+      (let* ((nx (star-next-chunk items (fx+ lo 1) hi lk la t)))
         (cond ((null nx) (cons cnts sums))
               ((fx< (vec-ref nx 0) 0) (star-probe-gen-lp ht items (fx- -1 (vec-ref nx 0)) hi lk la pk pa nil 0 0 cnts sums))
               (t (let ((nix (vec-ref nx 3)))
                    (if (null nix) (star-probe-gen-lp ht items (vec-ref nx 0) hi lk la pk pa nil 0 0 cnts sums)
-                     (star-probe-chunk-sel (make-starloopctx ht items (vec-ref nx 0) hi lk la)
-                                           (vec-ref nx 1) (vec-ref nx 2) nix 0 (vec-ref nx 4) cnts sums))))))
-      (let* ((ht (starloopctx-ht ctx)) (r (i32-vec-ref idx i)) (k (i64-vec-ref pk r))
-             (mask (faststarht-mask ht)) (sl (hash-slot k mask))
-             (hus (faststarht-used ht)) (hks (faststarht-keys ht)) (hsegs (faststarht-segs ht))
+                     (star-probe-chunk-sel ht items (vec-ref nx 0) hi lk la hks hsegs hus mask (vec-ref nx 1) (vec-ref nx 2) nix 0 (vec-ref nx 4) cnts sums))))))
+      (let* ((r (i32-vec-ref idx i)) (k (i64-vec-ref pk r))
+             (sl (hash-slot k mask))
              (seg (cond ((fx= (u8-vec-ref hus sl) 0) -1)
                         ((fx= (i64-vec-ref hks sl) k) (i32-vec-ref hsegs sl))
                         (t (star-probe-collide hks hsegs hus k (fxand (fx+ sl 1) mask) mask)))))
         (if (fx>= seg 0)
-          (star-probe-chunk-sel ctx pk pa idx (fx+ i 1) n
-                                (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1))
-                                (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref pa r))))
-          (star-probe-chunk-sel ctx pk pa idx (fx+ i 1) n cnts sums)))))
+          (star-probe-chunk-sel ht items lo hi lk la hks hsegs hus mask pk pa idx (fx+ i 1) n (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref pa r))))
+          (star-probe-chunk-sel ht items lo hi lk la hks hsegs hus mask pk pa idx (fx+ i 1) n cnts sums)))))
 
   (def- star-probe-slice-next ((ht FastStarHT) (items (pvec (pair c/DwChunk (? c/DwSelVec))))
                                (lo i64) (hi i64) (lk i64) (la i64)
@@ -418,7 +413,7 @@
                    (star-probe-all-hot ctx (faststarht-keys ht) (faststarht-segs ht) (faststarht-used ht)
                                        (faststarht-mask ht) pk pa 0 (c/dwchunk-rows ch) cnts sums))
                   (t
-                   (star-probe-chunk-sel ctx pk pa (c/dwselvec-idx sel) 0 (c/dwselvec-len sel) cnts sums))))
+                   (star-probe-chunk-sel ht items lo hi lk la (faststarht-keys ht) (faststarht-segs ht) (faststarht-used ht) (faststarht-mask ht) pk pa (c/dwselvec-idx sel) 0 (c/dwselvec-len sel) cnts sums))))
               (_ (star-probe-slice-next ht items (fx+ lo 1) hi lk la cnts sums))))
           (_ (star-probe-slice-next ht items (fx+ lo 1) hi lk la cnts sums))))))
 
@@ -479,9 +474,8 @@
   (def- remap-dict-lp ((ld (pvec str)) (i i64) (n i64) (gmap (map str i64)) (gdict (pvec str)) (rm !i32-vec))
                       -> (tuple i32-vec (map str i64) (pvec str))
     (if (fx>= i n) (vec rm gmap gdict)
-      (let ((st (pvec-ref ld i)))
-        (if (map-has gmap st)
-          (remap-dict-lp ld (fx+ i 1) n gmap gdict (i32-vec-set rm i (map-get-or gmap st 0)))
+      (let* ((st (pvec-ref ld i)) (old (map-get gmap st))) (if (not (null old))
+          (remap-dict-lp ld (fx+ i 1) n gmap gdict (i32-vec-set rm i old))
           (let ((gid (pvec-len gdict)))
             (remap-dict-lp ld (fx+ i 1) n (map-put gmap st gid) (pvec-push gdict st) (i32-vec-set rm i gid)))))))
 
@@ -560,8 +554,7 @@
                          (rm !i32-vec)) -> (tuple i32-vec (map str i64) (pvec str))
     (if (fx>= i n) (vec rm gmap gdict)
       (let* ((st (c/dw-col-str-at gcol i))
-             (has (map-has gmap st))
-             (gid (if has (map-get-or gmap st 0) (pvec-len gdict)))
+             (old (map-get gmap st)) (has (not (null old))) (gid (if has old (pvec-len gdict)))
              (gm1 (if has gmap (map-put gmap st gid)))
              (gd1 (if has gdict (pvec-push gdict st))))
         (remap-strcol-lp gcol (fx+ i 1) n gm1 gd1 (i32-vec-set rm i gid)))))
@@ -634,8 +627,9 @@
           (let* ((st (pvec-ref (dictgrpresult-dict src) i))
                  (ss (dictgrpresult-sums src))
                  (s0 (if (fx< i (f64-vec-len ss)) (f64-vec-ref ss i) 0.0))
-                 (has (map-has gmap st))
-                 (gid (if has (map-get-or gmap st 0) (pvec-len gdict)))
+                 (old (map-get gmap st))
+                 (has (not (null old)))
+                 (gid (if has old (pvec-len gdict)))
                  (gm1 (if has gmap (map-put gmap st gid)))
                  (gd1 (if has gdict (pvec-push gdict st))))
             (merge-dict-lp src (fx+ i 1) nd gm1 gd1
@@ -1120,10 +1114,13 @@
       (let ((gid (i32-vec-ref rm (i32-vec-ref gcodes i))))
         (dict-rm-all-cnt-row gcodes rm (fx+ i 1) n (i64-vec-set cnts gid (fx+ (i64-vec-ref cnts gid) 1))))))
 
-  ;; Chunk-local dictionary histogram via the native i32-vec-hist builtin, or nil when it would not pay off (dict larger
-  ;; than the chunk) or when some code is out of [0..nd) (the row loops then raise the usual bounds error).
+  ;; Chunk-local dictionary histogram via the native i32-vec-hist builtin, or nil when it would not pay off (chunks under
+  ;; 32 rows, or dict larger than a quarter of the chunk rows, or when some code is out of [0..nd) - the row loops then
+  ;; raise the usual bounds error). The 4x ratio is the measured break-even: near-equal cardinalities cost 1.16x to 2.04x.
+  ;; The 32 row floor is the measured crossover: density-passing chunks from 32 rows up win with the histogram, while
+  ;; tinier chunks and high-key chunks keep the row path.
   (def- dict-chunk-hist ((codes i32-vec) (nd i64) (nr i64)) -> (? i64-vec)
-    (if (or (fx<= nr 0) (fx> nd nr) (fx> nd 1048576))
+    (if (or (fx< nr 32) (fx> (fx* nd 4) nr) (fx> nd 1048576))
       nil
       (let* ((h (i32-vec-hist codes 0 nr nd)) (tot (i64-vec-sum h)))
         (if (and (fixnump tot) (fx= tot nr)) h nil))))
@@ -1209,52 +1206,6 @@
   ;; ---------------------------------------------------------------------------
   ;; 6. Compact Direct1 Slices + Band-Local Top-K for COUNT(*) and (COUNT, SUM) (W8A)
   ;; ---------------------------------------------------------------------------
-
-  ;; Unrolled 4x Direct1 i32/i64 count loops (min0==0 and offset variants, zero extra top-level defs).
-  (def- d1-cnt-i32-row0 ((kd i32-vec) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((k0 (i32-vec-ref kd i)) (k1 (i32-vec-ref kd (fx+ i 1))) (k2 (i32-vec-ref kd (fx+ i 2))) (k3 (i32-vec-ref kd (fx+ i 3)))
-              ((c1 !i32-vec) (i32-vec-set cnts k0 (fx+ (i32-vec-ref cnts k0) 1))) ((c2 !i32-vec) (i32-vec-set c1 k1 (fx+ (i32-vec-ref c1 k1) 1)))
-              ((c3 !i32-vec) (i32-vec-set c2 k2 (fx+ (i32-vec-ref c2 k2) 1))))
-         (d1-cnt-i32-row0 kd (fx+ i 4) n (i32-vec-set c3 k3 (fx+ (i32-vec-ref c3 k3) 1)))))
-      ((fx< i n) (let ((k (i32-vec-ref kd i))) (d1-cnt-i32-row0 kd (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1)))))
-      (t cnts)))
-  (def- d1-cnt-i32-row ((kd i32-vec) (min0 i64) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
-    (if (fx>= i n) cnts (let ((k (fx- (i32-vec-ref kd i) min0))) (d1-cnt-i32-row kd min0 (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
-  (def- d1-cnt-i64-row0 ((kd i64-vec) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let* ((k0 (i64-vec-ref kd i)) (k1 (i64-vec-ref kd (fx+ i 1))) (k2 (i64-vec-ref kd (fx+ i 2))) (k3 (i64-vec-ref kd (fx+ i 3)))
-              ((c1 !i32-vec) (i32-vec-set cnts k0 (fx+ (i32-vec-ref cnts k0) 1))) ((c2 !i32-vec) (i32-vec-set c1 k1 (fx+ (i32-vec-ref c1 k1) 1)))
-              ((c3 !i32-vec) (i32-vec-set c2 k2 (fx+ (i32-vec-ref c2 k2) 1))))
-         (d1-cnt-i64-row0 kd (fx+ i 4) n (i32-vec-set c3 k3 (fx+ (i32-vec-ref c3 k3) 1)))))
-      ((fx< i n) (let ((k (i64-vec-ref kd i))) (d1-cnt-i64-row0 kd (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1)))))
-      (t cnts)))
-  (def- d1-cnt-i64-row ((kd i64-vec) (min0 i64) (i i64) (n i64) (cnts !i32-vec)) -> !i32-vec
-    (if (fx>= i n) cnts (let ((k (fx- (i64-vec-ref kd i) min0))) (d1-cnt-i64-row kd min0 (fx+ i 1) n (i32-vec-set cnts k (fx+ (i32-vec-ref cnts k) 1))))))
-
-  ;; Reject slices that could overflow a signed count lane before updating any such lane.
-  (def- d1-cnt-chunks-lp ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
-                          (gcol i64) (min0 i64) (budget i64) (cnts !i32-vec)) -> !i32-vec
-    (if (fx>= lo hi) cnts
-      (let* ((ch (car (pvec-ref work lo))) (nr (c/dwchunk-rows ch)))
-        (if (fx> nr budget) (error "Direct1 count slice exceeds i32 row budget")
-          (let ((left (fx- budget nr)))
-            (match (pvec-ref (c/dwchunk-cols ch) gcol)
-              ((c/ChunkI32 kd _)
-               (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 left
-                                 (if (fx= min0 0) (d1-cnt-i32-row0 kd 0 nr cnts) (d1-cnt-i32-row kd min0 0 nr cnts))))
-              ((c/ChunkI64 kd _)
-               (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 left
-                                 (if (fx= min0 0) (d1-cnt-i64-row0 kd 0 nr cnts) (d1-cnt-i64-row kd min0 0 nr cnts))))
-              (_ (d1-cnt-chunks-lp work (fx+ lo 1) hi gcol min0 left cnts))))))))
-
-  ;; Compact 1-array Direct1 COUNT(*) over unfiltered work[lo..hi) into i32 per-slot counts (a quarter of the
-  ;; DwGrpResult RAM; callers only take this path for tables under 2^31 rows so no worker count can overflow).
-  (def dw-fast-direct1-cnt-slice ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
-                                  (gcol i64) (min0 i64) (span i64)) -> i32-vec
-    (d1-cnt-chunks-lp work lo hi gcol min0 2147483647 (i32-vec-make span 0)))
 
   ;; Self-tail leaf finding next ChunkI32+ChunkF64 item in [lo..hi); returns (lo, kd, fd, nr), (-1-lo ..) on mismatch, or nil.
   (def- d1-cs-next-i32 ((work (pvec (pair c/DwChunk (? p/DwPred)))) (lo i64) (hi i64)
