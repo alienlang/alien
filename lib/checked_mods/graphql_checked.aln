@@ -1,0 +1,997 @@
+;;; Pure, zero-GC GraphQL (October 2021) wire lexer, DoS-bounded structural validator,
+;;; and canonical string-literal escaper/emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports,
+;;; Lean-extractable style, Wasm32 `--wasm-no-tail-call` safe).
+;;; Honest Scope:
+;;;   - This module is a lexical + balanced-bracket + DoS-budget wire validator, NOT
+;;;     a full GraphQL grammar parser: inputs such as `123`, `{}`, or `{a:}` are
+;;;     accepted as lexically valid, bracket-balanced, budget-bounded token streams.
+;;;   - Strict UTF-8 validation over `buf[pos..end)`: accepts TAB(9), LF(10), CR(13),
+;;;     printable ASCII 32..126, and valid multi-byte RFC 3629 UTF-8 scalars; rejects
+;;;     overlong encodings, UTF-16 surrogates (U+D800..U+DFFF), codepoints > U+10FFFF,
+;;;     NUL(0), and forbidden ASCII controls outside TAB/LF/CR (including DEL 127).
+;;;   - When `skip-bom` is true, UTF-8 BOM (0xEF 0xBB 0xBF, U+FEFF) is skipped anywhere
+;;;     outside strings and comments per GraphQL October 2021 spec section 2.1.2; when
+;;;     false, a BOM outside strings/comments is rejected as an invalid token (-4).
+;;;   - GraphQL lexer primitives: names (`/[_A-Za-z][_0-9A-Za-z]*/`), ints/floats
+;;;     (rejecting leading zeros such as `01`, `-01`, `00`, missing fraction/exponent
+;;;     digits, trailing `.` or NameStart, and non-finite IEEE-754 binary64 floats
+;;;     using the exact 309-digit midpoint `(2^54 - 1) * 2^970`), single-line strings
+;;;     (rejecting unescaped CR/LF, invalid escape sequences, malformed `\u{...}`, and
+;;;     any surrogate in `\uXXXX` for fail-closed UTF-16 hardening; note
+;;;     `lib/query/graphql.aln` joins paired `\uD83D\uDE00`), block strings
+;;;     (`"""..."""` with `\"""` escapes), comments (`#...`), and punctuators
+;;;     (`! $ & ( ) ... : = @ [ ] { | }`).
+;;;   - DoS-bounded structural validator (`gql-validate-doc-into`, `gql-validate-doc`,
+;;;     `gql-valid-doc?`): configurable `max-depth` (balanced `{ }`, `( )`, `[ ]`
+;;;     stack stored in caller buffer slots `8..8+max-depth-1`, distinguishing selection
+;;;     sets, arg/var lists, list values/types, input objects, and SDL blocks),
+;;;     `max-tokens`, `max-directives` (counting both directive applications `@skip`
+;;;     and directive definitions `directive @auth`), `max-aliases`, `max-name-len`,
+;;;     and `max-string-len`. Rejects empty documents, mismatched or unclosed brackets,
+;;;     invalid tokens, depth bombs, alias/directive bombs, and token floods.
+;;;   - Canonical zero-GC `!u8-vec` string-literal escaper/emitter
+;;;     (`gql-string-wire-size`, `gql-emit-string-check`, `gql-emit-string-checked`).
+;;; Error codes (-1..-14):
+;;;   -1 bad args, bounds, caps, or undersized meta buffer (`< 8 + max-depth`)
+;;;   -2 invalid UTF-8, NUL, or forbidden control character outside TAB/LF/CR
+;;;   -3 empty document (whitespace, commas, comments, or BOM only)
+;;;   -4 invalid token or unexpected byte (including `.` or `..`)
+;;;   -5 invalid number (leading zero, malformed fraction/exponent, non-finite float)
+;;;   -6 invalid or unterminated string or block string (bad escape or surrogate)
+;;;   -7 mismatched or unclosed bracket (`{ }`, `( )`, `[ ]`)
+;;;   -8 max-depth exceeded
+;;;   -9 max-tokens exceeded
+;;;  -10 max-directives exceeded
+;;;  -11 max-aliases exceeded
+;;;  -12 max-name-len exceeded
+;;;  -13 max-string-len exceeded
+;;;  -14 destination buffer too small in emitter
+;;; Meta !i64-vec (`8 + max-depth` slots, reusable across calls with zero alloc):
+;;;   [0]=rc (avail>0 or -1..-13), [1]=tokens, [2]=max_depth_seen,
+;;;   [3]=directives, [4]=aliases, [5]=max_name_seen,
+;;;   [6]=max_str_seen, [7]=bom_skipped (1 only if BOM at start pos; later BOM gives 0),
+;;;   [8..8+max-depth-1]=internal bracket stack scratch.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module graphql_checked
+  (export gql-meta-len gql-meta-new gql-meta-rc gql-err-msg
+          gql-utf8-step gql-utf8-valid? gql-has-bom? gql-skip-bom
+          gql-name-start? gql-name-char? gql-digit? gql-punct-byte? gql-ws-byte?
+          gql-lex-comment gql-skip-ignored gql-lex-name gql-lex-number
+          gql-lex-string gql-lex-block-string gql-lex-punct
+          gql-validate-doc-into gql-validate-doc gql-valid-doc?
+          gql-string-wire-size gql-emit-string-check gql-emit-string-checked)
+
+  ;; 1. Bounds, Byte Helpers, Character Classes & 8-Slot Metadata
+
+  ;; Overflow-safe check that 0 <= pos <= end <= n.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Safe single-byte load from `&u8-vec`, returning 0 outside bounds.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec`, leaving buffer untouched OOB.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe slot load from `&i64-vec`, returning -1 outside bounds.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Safe slot store into affine `!i64-vec`, leaving vector untouched OOB.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Required `!i64-vec` length for `gql-validate-doc-into` (`8` metadata + `max-depth` stack).
+  (def gql-meta-len ((max-depth i64)) -> i64
+    (if (and (>= max-depth 1) (<= max-depth 4096)) (+ 8 max-depth) 0))
+
+  ;; Allocate a fresh reusable `8 + max-depth` metadata+stack buffer for `gql-validate-doc-into`.
+  (def gql-meta-new ((max-depth i64)) -> !i64-vec
+    (if (and (>= max-depth 1) (<= max-depth 4096))
+      (i64-vec-make (+ 8 max-depth) -1)
+      (i64-vec-make 0 -1)))
+
+  ;; Read status / validated byte count from meta[0] (-1 if fewer than 8 slots).
+  (def gql-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 8) -1 (get-i64 meta 0)))
+
+  ;; Overwrite all 8 metadata slots atomically when sufficiently sized.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64)
+                    (s4 i64) (s5 i64) (s6 i64) (s7 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      meta
+      (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+        4 s4) 5 s5) 6 s6) 7 s7)))
+
+  ;; Clear an undersized metadata buffer backwards to -1.
+  (def- clear-short-meta-loop ((meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) meta (clear-short-meta-loop (put-i64 meta (- rem 1) -1) (- rem 1))))
+
+  ;; Clear stale values from a metadata buffer shorter than 8 slots.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta n))))
+
+  ;; Record a negative failure code and clear all remaining metadata slots to -1.
+  (def- meta-fail ((meta !i64-vec) (err i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 8)
+      (clear-short-meta meta)
+      (meta-write meta err -1 -1 -1 -1 -1 -1 -1)))
+
+  ;; Human-readable diagnostic message for error codes -1..-14.
+  (def gql-err-msg ((rc i64)) -> str
+    (case rc
+      (-1 "graphql: bad args, bounds, caps, or undersized stack/meta")
+      (-2 "graphql: invalid UTF-8, NUL, or forbidden control character")
+      (-3 "graphql: empty document")
+      (-4 "graphql: invalid token or unexpected byte")
+      (-5 "graphql: invalid number")
+      (-6 "graphql: invalid or unterminated string")
+      (-7 "graphql: mismatched or unclosed bracket")
+      (-8 "graphql: document exceeds max-depth")
+      (-9 "graphql: document exceeds max-tokens")
+      (-10 "graphql: document exceeds max-directives")
+      (-11 "graphql: document exceeds max-aliases")
+      (-12 "graphql: name exceeds max-name-len")
+      (-13 "graphql: string exceeds max-string-len")
+      (-14 "graphql: destination buffer too small")
+      (else "graphql: malformed")))
+
+  ;; NameStart: '_' or ASCII letter A-Z / a-z.
+  (def gql-name-start? ((b i64)) -> bool
+    (or (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122))
+        (= b 95)))
+
+  ;; ASCII decimal digit 0-9.
+  (def gql-digit? ((b i64)) -> bool
+    (and (>= b 48) (<= b 57)))
+
+  ;; NameContinue: NameStart or ASCII decimal digit.
+  (def gql-name-char? ((b i64)) -> bool
+    (or (gql-name-start? b) (gql-digit? b)))
+
+  ;; True for GraphQL single-byte punctuators: ! $ & ( ) : = @ [ ] { | }.
+  (def gql-punct-byte? ((b i64)) -> bool
+    (case b
+      ((33 36 38 40 41 58 61 64 91 93 123 124 125) t)
+      (else nil)))
+
+  ;; True for ASCII Ignored whitespace/comma bytes: HT(9), LF(10), CR(13), SP(32), ','(44).
+  (def gql-ws-byte? ((b i64)) -> bool
+    (or (= b 9) (= b 10) (= b 13) (= b 32) (= b 44)))
+
+  ;; Decode one hex digit (0-9, A-F, a-f), or -1 otherwise.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  ;; Uppercase ASCII hex digit for nibble 0..15.
+  (def- hex-digit ((v i64)) -> i64
+    (let ((d (mod v 16)))
+      (if (< d 10) (+ 48 d) (+ 55 d))))
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; 2. Strict UTF-8 Validator & Optional Leading BOM
+
+  ;; True when buf[i] is inside [0, end) and within byte range [lo, hi].
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Strict UTF-8 byte width (1..4) of the scalar at buf[i..end), or 0 if invalid.
+  ;; Rejects NUL, ASCII controls outside TAB(9)/LF(10)/CR(13), DEL(127), overlongs,
+  ;; UTF-16 surrogates (U+D800..U+DFFF), and codepoints above U+10FFFF.
+  (def gql-utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128)
+           (if (or (= b 9) (= b 10) (= b 13) (and (>= b 32) (<= b 126))) 1 0))
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= 2 (- end i)) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= 3 (- end i))
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= 4 (- end i))
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Pure RFC 3629 UTF-8 step for string emission (permits control bytes for escaping).
+  (def- utf8-raw-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (if (< b 128) 1 (gql-utf8-step buf i end)))))
+
+  ;; Tail-recursive strict UTF-8 scan over buf[i..end).
+  (def- utf8-valid-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (gql-utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-valid-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True iff buf[pos..end) is valid strict UTF-8 with no NUL or forbidden controls.
+  (def gql-utf8-valid? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (not (check-bounds (u8-vec-len buf) pos end))
+      nil
+      (utf8-valid-loop buf pos end (- end pos))))
+
+  ;; True iff buf[pos..end) starts with the 3-byte UTF-8 BOM (0xEF 0xBB 0xBF).
+  (def gql-has-bom? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (check-bounds (u8-vec-len buf) pos end)
+         (<= 3 (- end pos))
+         (= (get-u8 buf pos) 239)
+         (= (get-u8 buf (+ pos 1)) 187)
+         (= (get-u8 buf (+ pos 2)) 191)))
+
+  ;; Skip a single leading UTF-8 BOM at pos if present; returns -1 on bad bounds.
+  (def gql-skip-bom ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((not (check-bounds (u8-vec-len buf) pos end)) -1)
+      ((gql-has-bom? buf pos end) (+ pos 3))
+      (t pos)))
+
+  ;; 3. Comment, Ignored, Name, Number, String, Block-String & Punctuator Lexers
+
+  ;; Scan comment body starting after '#' up to CR, LF, or end; returns -2 on bad UTF-8.
+  (def- lex-comment-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) end)
+      ((<= rem 0) -2)
+      (t
+       (let ((b (get-u8 buf i)))
+         (if (or (= b 10) (= b 13))
+           i
+           (let ((st (gql-utf8-step buf i end)))
+             (if (and (> st 0) (<= st (- end i)))
+               (lex-comment-loop buf (+ i st) end (- rem 1))
+               -2)))))))
+
+  ;; Lex a GraphQL comment `#...` at pos, stopping before CR/LF or end.
+  (def gql-lex-comment ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((not (check-bounds (u8-vec-len buf) pos end)) -1)
+      ((or (>= pos end) (not (= (get-u8 buf pos) 35))) -4)
+      (t (lex-comment-loop buf (+ pos 1) end (- end (+ pos 1))))))
+
+  ;; Skip Ignored text (SP, HT, LF, CR, ',', comments, and optional U+FEFF BOM).
+  (def- skip-ignored-loop ((buf &u8-vec) (i i64) (end i64) (skip-bom bool) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) end)
+      ((<= rem 0) -2)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((gql-ws-byte? b) (skip-ignored-loop buf (+ i 1) end skip-bom (- rem 1)))
+           ((= b 35)
+            (let ((ce (lex-comment-loop buf (+ i 1) end (- end (+ i 1)))))
+              (if (< ce 0) ce (skip-ignored-loop buf ce end skip-bom (- rem 1)))))
+           ((and skip-bom (gql-has-bom? buf i end))
+            (skip-ignored-loop buf (+ i 3) end skip-bom (- rem 1)))
+           (t i))))))
+
+  ;; Advance past Ignored tokens starting at pos; validates UTF-8 inside comments.
+  (def gql-skip-ignored ((buf &u8-vec) (pos i64) (end i64) (skip-bom bool)) -> i64
+    (if (not (check-bounds (u8-vec-len buf) pos end))
+      -1
+      (skip-ignored-loop buf pos end skip-bom (- end pos))))
+
+  ;; Advance through NameContinue characters `[A-Za-z0-9_]` starting at i.
+  (def- lex-name-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= rem 0)) i)
+      ((gql-name-char? (get-u8 buf i)) (lex-name-loop buf (+ i 1) end (- rem 1)))
+      (t i)))
+
+  ;; Lex a GraphQL Name token at pos enforcing max-name-len; returns end or negative code.
+  (def gql-lex-name ((buf &u8-vec) (pos i64) (end i64) (max-name-len i64)) -> i64
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (<= max-name-len 0)) -1)
+      ((or (>= pos end) (not (gql-name-start? (get-u8 buf pos)))) -4)
+      (t
+       (let ((ne (lex-name-loop buf (+ pos 1) end (- end (+ pos 1)))))
+         (if (> (- ne pos) max-name-len) -12 ne)))))
+
+  ;; Advance over ASCII decimal digits `[0-9]` starting at i.
+  (def- lex-digits-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= rem 0)) i)
+      ((gql-digit? (get-u8 buf i)) (lex-digits-loop buf (+ i 1) end (- rem 1)))
+      (t i)))
+
+  ;; Parse clamped unsigned exponent digits buf[i..end) into 0..1000000000.
+  (def- parse-exp-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= rem 0)) acc)
+      ((>= acc 100000000) 1000000000)
+      (t
+       (parse-exp-loop buf (+ i 1) end (+ (* acc 10) (- (get-u8 buf i) 48)) (- rem 1)))))
+
+  ;; Locate first non-zero digit in buf[i..j2) (skipping '.'); returns -1 if all zero.
+  (def- first-nz-pos ((buf &u8-vec) (i i64) (j2 i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i j2) (<= rem 0)) -1)
+      ((or (= (get-u8 buf i) 46) (= (get-u8 buf i) 48))
+       (first-nz-pos buf (+ i 1) j2 (- rem 1)))
+      (t i)))
+
+  ;; 15-digit chunks of the exact 309-digit IEEE-754 binary64 overflow midpoint (2^54 - 1) * 2^970.
+  ;; Chunk 20 holds the trailing 9 digits. Matches `lib/query/graphql.aln` exactly.
+  (def- inf-thresh-chunk ((idx i64)) -> i64
+    (case idx
+      (0 179769313486231)
+      (1 580793728971405)
+      (2 303415079934132)
+      (3 710037826936173)
+      (4 778980444968292)
+      (5 764750946649017)
+      (6 977587207096330)
+      (7 286416692887910)
+      (8 946555547851940)
+      (9 402630657488671)
+      (10 505820681908902)
+      (11 708383676273)
+      (12 854845817711531)
+      (13 764475730270069)
+      (14 855571366959622)
+      (15 842914819860834)
+      (16 936475292719074)
+      (17 168444365510704)
+      (18 342711559699508)
+      (19 93042880177904)
+      (20 174497792)
+      (else 0)))
+
+  ;; Exact integer power of ten `10^k` for `0 <= k <= 14`.
+  (def- pow10-small ((k i64)) -> i64
+    (case k
+      (0 1) (1 10) (2 100) (3 1000) (4 10000)
+      (5 100000) (6 1000000) (7 10000000) (8 100000000) (9 1000000000)
+      (10 10000000000) (11 100000000000) (12 1000000000000)
+      (13 10000000000000) (else 100000000000000)))
+
+  ;; Decimal digit (0..9) at index k (0..308) of `(2^54 - 1) * 2^970`.
+  (def- inf-thresh-digit ((k i64)) -> i64
+    (let* ((idx (/ k 15))
+           (off (mod k 15))
+           (width (if (= idx 20) 9 15))
+           (div (pow10-small (- (- width 1) off))))
+      (if (> div 0) (mod (/ (inf-thresh-chunk idx) div) 10) 0)))
+
+  ;; Compare significant decimal digits of buf[p..j2) (skipping '.', implicit trailing '0')
+  ;; against all 309 digits of `(2^54 - 1) * 2^970`; true iff strictly less (finite).
+  (def- below-thresh-loop ((buf &u8-vec) (p i64) (j2 i64) (k i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) nil)
+      ((>= k 309) nil)
+      ((and (< p j2) (= (get-u8 buf p) 46))
+       (below-thresh-loop buf (+ p 1) j2 k (- rem 1)))
+      (t
+       (let ((d (if (< p j2) (- (get-u8 buf p) 48) 0))
+             (td (inf-thresh-digit k)))
+         (cond
+           ((< d td) t)
+           ((> d td) nil)
+           (t (below-thresh-loop buf (+ p 1) j2 (+ k 1) (- rem 1))))))))
+
+  ;; Exact pure-integer IEEE-754 binary64 finiteness guard (matches `lib/query/graphql.aln`).
+  (def- finite-float? ((buf &u8-vec) (j0 i64) (j1 i64) (j2 i64) (exp i64)) -> bool
+    (let ((p (first-nz-pos buf j0 j2 (- j2 j0))))
+      (if (< p 0)
+        t
+        (let* ((dexp (if (< p j1) (- (- j1 1) p) (- j1 p)))
+               (e10 (+ dexp exp)))
+          (cond
+            ((< e10 308) t)
+            ((> e10 308) nil)
+            (t (below-thresh-loop buf p j2 0 310)))))))
+
+  ;; Lex optional exponent part starting at j2; returns end offset or -5.
+  (def- lex-num-exp ((buf &u8-vec) (j0 i64) (j1 i64) (j2 i64) (end i64)) -> i64
+    (let* ((k (+ j2 1))
+           (eneg (and (< k end) (= (get-u8 buf k) 45)))
+           (ed (if (and (< k end) (or (= (get-u8 buf k) 43) eneg)) (+ k 1) k)))
+      (if (or (>= ed end) (not (gql-digit? (get-u8 buf ed))))
+        -5
+        (let* ((j3 (lex-digits-loop buf (+ ed 1) end (- end (+ ed 1))))
+               (b3 (if (< j3 end) (get-u8 buf j3) -1)))
+          (cond
+            ((or (= b3 46) (gql-name-start? b3)) -5)
+            ((let ((ev (parse-exp-loop buf ed j3 0 (- j3 ed))))
+               (finite-float? buf j0 j1 j2 (if eneg (- 0 ev) ev)))
+             j3)
+            (t -5))))))
+
+  ;; Lex optional fractional and exponent parts after integer digits buf[j0..j1).
+  (def- lex-num-frac ((buf &u8-vec) (j0 i64) (j1 i64) (end i64)) -> i64
+    (let ((b1 (if (< j1 end) (get-u8 buf j1) -1)))
+      (cond
+        ((= b1 46)
+         (if (or (>= (+ j1 1) end) (not (gql-digit? (get-u8 buf (+ j1 1)))))
+           -5
+           (let* ((j2 (lex-digits-loop buf (+ j1 2) end (- end (+ j1 2))))
+                  (b2 (if (< j2 end) (get-u8 buf j2) -1)))
+             (cond
+               ((or (= b2 101) (= b2 69)) (lex-num-exp buf j0 j1 j2 end))
+               ((or (= b2 46) (gql-name-start? b2)) -5)
+               ((not (finite-float? buf j0 j1 j2 0)) -5)
+               (t j2)))))
+        ((or (= b1 101) (= b1 69)) (lex-num-exp buf j0 j1 j1 end))
+        ((gql-name-start? b1) -5)
+        (t j1))))
+
+  ;; Lex a GraphQL IntValue or FloatValue at pos.
+  ;; Rejects leading zeros (`01`, `-01`, `00`), missing digits, trailing `.`/NameStart,
+  ;; and non-finite floats with -5.
+  (def gql-lex-number ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((not (check-bounds (u8-vec-len buf) pos end)) -1)
+      ((>= pos end) -4)
+      (t
+       (let* ((b (get-u8 buf pos))
+              (j0 (if (= b 45) (+ pos 1) pos))
+              (b0 (if (< j0 end) (get-u8 buf j0) -1)))
+         (cond
+           ((= b0 48)
+            (if (and (< (+ j0 1) end) (gql-digit? (get-u8 buf (+ j0 1))))
+              -5
+              (lex-num-frac buf j0 (+ j0 1) end)))
+           ((gql-digit? b0)
+            (lex-num-frac buf j0 (lex-digits-loop buf (+ j0 1) end (- end (+ j0 1))) end))
+           (t -5))))))
+
+  ;; Decode 4 fixed hex digits at buf[i..i+4), or -1 if missing/non-hex.
+  (def- hex4-at ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (< (- end i) 4)
+      -1
+      (let ((a (hex-val (get-u8 buf i)))
+            (b (hex-val (get-u8 buf (+ i 1))))
+            (c (hex-val (get-u8 buf (+ i 2))))
+            (d (hex-val (get-u8 buf (+ i 3)))))
+        (if (or (< a 0) (< b 0) (< c 0) (< d 0))
+          -1
+          (+ (+ (* a 4096) (* b 256)) (+ (* c 16) d))))))
+
+  ;; True when v is a non-surrogate Unicode scalar value (0..D7FF or E000..10FFFF).
+  (def- scalar? ((v i64)) -> bool
+    (and (>= v 0) (or (<= v 55295) (and (>= v 57344) (<= v 1114111)))))
+
+  ;; Scan variable-width braced escape `\u{...}` starting at first hex digit k.
+  ;; Returns end offset (just past '}') or -6 on malformed/surrogate/out-of-range.
+  (def- lex-esc-braced ((buf &u8-vec) (k i64) (end i64) (v i64) (digits i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= k end) (<= rem 0)) -6)
+      (t
+       (let* ((b (get-u8 buf k))
+              (h (hex-val b)))
+         (cond
+           ((>= h 0)
+            (let ((nv (if (> v 1114111) v (+ (* v 16) h))))
+              (lex-esc-braced buf (+ k 1) end nv (+ digits 1) (- rem 1))))
+           ((and (= b 125) (> digits 0) (scalar? v)) (+ k 1))
+           (t -6))))))
+
+  ;; Validate escape sequence starting at backslash j; returns next offset or -6.
+  ;; Strictly rejects any surrogate codepoint (U+D800..U+DFFF) in `\uXXXX` and `\u{...}`.
+  (def- lex-escape-at ((buf &u8-vec) (j i64) (end i64)) -> i64
+    (if (>= (+ j 1) end)
+      -6
+      (let ((e (get-u8 buf (+ j 1))))
+        (case e
+          ((34 92 47 98 102 110 114 116) (+ j 2))
+          (117
+           (if (and (< (+ j 2) end) (= (get-u8 buf (+ j 2)) 123))
+             (lex-esc-braced buf (+ j 3) end 0 0 (- end (+ j 3)))
+             (let ((h (hex4-at buf (+ j 2) end)))
+               (if (scalar? h) (+ j 6) -6))))
+          (else -6)))))
+
+  ;; Scan single-line string body starting after opening quote; enforces max-string-len.
+  (def- lex-string-loop ((buf &u8-vec) (i i64) (start i64) (end i64)
+                         (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= rem 0)) -6)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 34) (if (> (- i start) max-len) -13 (+ i 1)))
+           ((or (= b 10) (= b 13)) -6)
+           ((= b 92)
+            (let ((nx (lex-escape-at buf i end)))
+              (cond
+                ((< nx 0) nx)
+                ((> (- nx start) max-len) -13)
+                (t (lex-string-loop buf nx start end max-len (- rem 1))))))
+           (t
+            (let ((st (gql-utf8-step buf i end)))
+              (cond
+                ((or (<= st 0) (> st (- end i))) -2)
+                ((> (- (+ i st) start) max-len) -13)
+                (t (lex-string-loop buf (+ i st) start end max-len (- rem 1)))))))))))
+
+  ;; True when buf[pos..end) starts with triple double-quotes `"""`.
+  (def- starts-triple-quote? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (<= 3 (- end pos))
+         (= (get-u8 buf pos) 34)
+         (= (get-u8 buf (+ pos 1)) 34)
+         (= (get-u8 buf (+ pos 2)) 34)))
+
+  ;; Lex a single-line GraphQL StringValue `"..."` at pos enforcing max-string-len.
+  ;; Rejects triple-quote start with -4, unescaped CR/LF or bad escapes/surrogates
+  ;; with -6, invalid UTF-8/controls with -2, and oversized body with -13.
+  (def gql-lex-string ((buf &u8-vec) (pos i64) (end i64) (max-string-len i64)) -> i64
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (< max-string-len 0)) -1)
+      ((or (>= pos end) (not (= (get-u8 buf pos) 34))) -4)
+      ((starts-triple-quote? buf pos end) -4)
+      (t (lex-string-loop buf (+ pos 1) (+ pos 1) end max-string-len (- end (+ pos 1))))))
+
+  ;; Scan block string body starting after opening `"""`; enforces max-string-len.
+  (def- lex-block-loop ((buf &u8-vec) (i i64) (start i64) (end i64)
+                        (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= rem 0)) -6)
+      ((starts-triple-quote? buf i end)
+       (if (> (- i start) max-len) -13 (+ i 3)))
+      ((and (= (get-u8 buf i) 92) (starts-triple-quote? buf (+ i 1) end))
+       (if (> (- (+ i 4) start) max-len)
+         -13
+         (lex-block-loop buf (+ i 4) start end max-len (- rem 1))))
+      (t
+       (let ((st (gql-utf8-step buf i end)))
+         (cond
+           ((or (<= st 0) (> st (- end i))) -2)
+           ((> (- (+ i st) start) max-len) -13)
+           (t (lex-block-loop buf (+ i st) start end max-len (- rem 1))))))))
+
+  ;; Lex a GraphQL BlockStringValue `"""..."""` at pos enforcing max-string-len.
+  (def gql-lex-block-string ((buf &u8-vec) (pos i64) (end i64) (max-string-len i64)) -> i64
+    (cond
+      ((or (not (check-bounds (u8-vec-len buf) pos end)) (< max-string-len 0)) -1)
+      ((not (starts-triple-quote? buf pos end)) -4)
+      (t (lex-block-loop buf (+ pos 3) (+ pos 3) end max-string-len (- end (+ pos 3))))))
+
+  ;; Lex a single-byte punctuator or three-byte spread `...` at pos; returns end or -4.
+  (def gql-lex-punct ((buf &u8-vec) (pos i64) (end i64)) -> i64
+    (cond
+      ((not (check-bounds (u8-vec-len buf) pos end)) -1)
+      ((>= pos end) -4)
+      (t
+       (let ((b (get-u8 buf pos)))
+         (cond
+           ((gql-punct-byte? b) (+ pos 1))
+           ((and (= b 46) (<= 3 (- end pos))
+                 (= (get-u8 buf (+ pos 1)) 46)
+                 (= (get-u8 buf (+ pos 2)) 46))
+            (+ pos 3))
+           (t -4))))))
+
+  ;; 4. DoS-Bounded Structural Document Validator
+
+  ;; Match exact ASCII bytes of keyword `id` over buf[s..e) (zero string indexing).
+  (def- kw-len ((id i64)) -> i64
+    (case id
+      (1 6) (2 6) (3 4) (4 9) (5 5) (6 4) (7 5) (8 9) (9 6)
+      (10 5) (11 8) (12 12) (13 8) (14 10) (15 2) (else 0)))
+
+  ;; Expected byte at index k of keyword `id` (1..15).
+  (def- kw-byte ((id i64) (k i64)) -> i64
+    (case id
+      ;; 1=schema 2=scalar 3=type 4=interface 5=union 6=enum 7=input 8=directive 9=extend
+      ;; 10=query 11=mutation 12=subscription 13=fragment 14=implements 15=on
+      (1 (case k (0 115) (1 99) (2 104) (3 101) (4 109) (5 97) (else -1)))
+      (2 (case k (0 115) (1 99) (2 97) (3 108) (4 97) (5 114) (else -1)))
+      (3 (case k (0 116) (1 121) (2 112) (3 101) (else -1)))
+      (4 (case k (0 105) (1 110) (2 116) (3 101) (4 114) (5 102) (6 97) (7 99) (8 101) (else -1)))
+      (5 (case k (0 117) (1 110) (2 105) (3 111) (4 110) (else -1)))
+      (6 (case k (0 101) (1 110) (2 117) (3 109) (else -1)))
+      (7 (case k (0 105) (1 110) (2 112) (3 117) (4 116) (else -1)))
+      (8 (case k (0 100) (1 105) (2 114) (3 101) (4 99) (5 116) (6 105) (7 118) (8 101) (else -1)))
+      (9 (case k (0 101) (1 120) (2 116) (3 101) (4 110) (5 100) (else -1)))
+      (10 (case k (0 113) (1 117) (2 101) (3 114) (4 121) (else -1)))
+      (11 (case k (0 109) (1 117) (2 116) (3 97) (4 116) (5 105) (6 111) (7 110) (else -1)))
+      (12 (case k (0 115) (1 117) (2 98) (3 115) (4 99) (5 114) (6 105) (7 112) (8 116) (9 105) (10 111) (11 110) (else -1)))
+      (13 (case k (0 102) (1 114) (2 97) (3 103) (4 109) (5 101) (6 110) (7 116) (else -1)))
+      (14 (case k (0 105) (1 109) (2 112) (3 108) (4 101) (5 109) (6 101) (7 110) (8 116) (9 115) (else -1)))
+      (15 (case k (0 111) (1 110) (else -1)))
+      (else -1)))
+
+  ;; Compare buf[s..s+n) against keyword `id`.
+  (def- kw-match-loop ((buf &u8-vec) (s i64) (id i64) (k i64) (n i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= k n) t)
+      ((<= rem 0) nil)
+      ((not (= (get-u8 buf (+ s k)) (kw-byte id k))) nil)
+      (t (kw-match-loop buf s id (+ k 1) n (- rem 1)))))
+
+  ;; True iff buf[s..e) equals keyword `id`.
+  (def- kw-eq? ((buf &u8-vec) (s i64) (e i64) (id i64)) -> bool
+    (let ((n (kw-len id)))
+      (and (= (- e s) n) (kw-match-loop buf s id 0 n n))))
+
+  ;; Classify top-level keyword:
+  ;;   1 = brace-bearing SDL (`schema`, `type`, `interface`, `enum`, `input`)
+  ;;   2 = `extend`
+  ;;   3 = executable (`query`, `mutation`, `subscription`, `fragment`)
+  ;;   4 = braceless SDL (`scalar`, `union`, `directive`)
+  ;;   5 = contextual name-introducer (`implements`, `on`)
+  ;;   0 = other Name
+  (def- top-kw-kind ((buf &u8-vec) (s i64) (e i64)) -> i64
+    (cond
+      ((or (kw-eq? buf s e 1) (kw-eq? buf s e 3)
+           (kw-eq? buf s e 4) (kw-eq? buf s e 6) (kw-eq? buf s e 7)) 1)
+      ((kw-eq? buf s e 9) 2)
+      ((or (kw-eq? buf s e 10) (kw-eq? buf s e 11) (kw-eq? buf s e 12) (kw-eq? buf s e 13)) 3)
+      ((or (kw-eq? buf s e 2) (kw-eq? buf s e 5) (kw-eq? buf s e 8)) 4)
+      ((or (kw-eq? buf s e 14) (kw-eq? buf s e 15)) 5)
+      (t 0)))
+
+  ;; Return bracket kind on top of stack inside `meta[8..]` (0 when depth == 0):
+  ;; 1=selection-set `{`, 2=`(`, 3=`[`, 4=input-obj `{`, 5=SDL `{`.
+  (def- stk-top ((meta &i64-vec) (depth i64)) -> i64
+    (if (<= depth 0) 0 (get-i64 meta (+ 8 (- depth 1)))))
+
+  ;; Choose `{` kind from enclosing context, SDL mode (0=exec, 1=brace-SDL, 2=braceless-SDL),
+  ;; and previous value delimiter (`:` or `=`).
+  (def- open-brace-kind ((meta &i64-vec) (depth i64) (sdl-mode i64) (prev-val-delim i64)) -> i64
+    (if (<= depth 0)
+      (if (= sdl-mode 1) 5 1)
+      (let ((top (stk-top meta depth)))
+        (cond
+          ((or (= top 2) (= top 3) (= top 4) (= top 5)) 4)
+          ((= prev-val-delim 1) 4)
+          (t 1)))))
+
+  ;; True iff closing byte cb matches stack kind top.
+  (def- close-matches? ((top i64) (cb i64)) -> bool
+    (cond
+      ((= cb 125) (or (= top 1) (= top 4) (= top 5)))
+      ((= cb 41) (= top 2))
+      ((= cb 93) (= top 3))
+      (t nil)))
+
+  ;; Main tail-recursive validator loop enforcing all structural and DoS limits.
+  ;; `meta[8..8+max-depth-1]` holds the bracket stack so callers reuse a single buffer.
+  (def- validate-loop ((buf &u8-vec) (i i64) (end i64) (avail i64) (skip-bom bool)
+                       (max-depth i64) (max-tokens i64) (max-dirs i64) (max-aliases i64)
+                       (max-name i64) (max-str i64)
+                       (depth i64) (mdepth i64) (toks i64) (dirs i64) (aliases i64)
+                       (mname i64) (mstr i64) (bom-flag i64)
+                       (sdl-mode i64) (expect-name i64) (prev-sel-name i64) (prev-val-delim i64)
+                       (meta !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (let ((p (gql-skip-ignored buf i end skip-bom)))
+      (cond
+        ((< p 0) (meta-fail meta p))
+        ((>= p end)
+         (cond
+           ((= toks 0) (meta-fail meta -3))
+           ((not (= depth 0)) (meta-fail meta -7))
+           (t (meta-write meta avail toks mdepth dirs aliases mname mstr bom-flag))))
+        ((<= rem 0) (meta-fail meta -9))
+        ((>= toks max-tokens) (meta-fail meta -9))
+        (t
+         (let ((b (get-u8 buf p)))
+           (cond
+             ;; Opening brackets: { ( [
+             ((or (= b 123) (= b 40) (= b 91))
+              (if (>= depth max-depth)
+                (meta-fail meta -8)
+                (let* ((kind (cond
+                               ((= b 123) (open-brace-kind meta depth sdl-mode prev-val-delim))
+                               ((= b 40) 2)
+                               (t 3)))
+                       (nsdl (if (and (= b 123) (= depth 0) (= sdl-mode 2)) 0 sdl-mode))
+                       (ndepth (+ depth 1))
+                       (nmd (imax mdepth ndepth)))
+                  (validate-loop buf (+ p 1) end avail skip-bom
+                                 max-depth max-tokens max-dirs max-aliases max-name max-str
+                                 ndepth nmd (+ toks 1) dirs aliases mname mstr bom-flag
+                                 nsdl 0 0 0 (put-i64 meta (+ 8 depth) kind) (- rem 1)))))
+             ;; Closing brackets: } ) ]
+             ((or (= b 125) (= b 41) (= b 93))
+              (if (or (<= depth 0) (not (close-matches? (stk-top meta depth) b)))
+                (meta-fail meta -7)
+                (let* ((ndepth (- depth 1))
+                       (nsdl (if (and (= ndepth 0) (= b 125)) 0 sdl-mode))
+                       (nexp (if (= ndepth 0) 0 expect-name)))
+                  (validate-loop buf (+ p 1) end avail skip-bom
+                                 max-depth max-tokens max-dirs max-aliases max-name max-str
+                                 ndepth mdepth (+ toks 1) dirs aliases mname mstr bom-flag
+                                 nsdl nexp 0 0 meta (- rem 1)))))
+             ;; Directive marker '@' (both applications and definitions count toward max-directives)
+             ((= b 64)
+              (let ((ndirs (+ dirs 1)))
+                (if (> ndirs max-dirs)
+                  (meta-fail meta -10)
+                  (let ((nexp (if (= depth 0) 1 expect-name)))
+                    (validate-loop buf (+ p 1) end avail skip-bom
+                                   max-depth max-tokens max-dirs max-aliases max-name max-str
+                                   depth mdepth (+ toks 1) ndirs aliases mname mstr bom-flag
+                                   sdl-mode nexp 0 0 meta (- rem 1))))))
+             ;; Colon ':' (alias when immediately after a Name inside a selection set)
+             ((= b 58)
+              (let ((naliases (if (= prev-sel-name 1) (+ aliases 1) aliases)))
+                (if (> naliases max-aliases)
+                  (meta-fail meta -11)
+                  (let ((nexp (if (= depth 0) 1 expect-name)))
+                    (validate-loop buf (+ p 1) end avail skip-bom
+                                   max-depth max-tokens max-dirs max-aliases max-name max-str
+                                   depth mdepth (+ toks 1) dirs naliases mname mstr bom-flag
+                                   sdl-mode nexp 0 1 meta (- rem 1))))))
+             ;; Equals '='
+             ((= b 61)
+              (let ((nexp (if (= depth 0) 1 expect-name)))
+                (validate-loop buf (+ p 1) end avail skip-bom
+                               max-depth max-tokens max-dirs max-aliases max-name max-str
+                               depth mdepth (+ toks 1) dirs aliases mname mstr bom-flag
+                               sdl-mode nexp 0 1 meta (- rem 1))))
+             ;; Name-continuing SDL separators '&' and '|'
+             ((or (= b 38) (= b 124))
+              (let ((nexp (if (= depth 0) 1 expect-name)))
+                (validate-loop buf (+ p 1) end avail skip-bom
+                               max-depth max-tokens max-dirs max-aliases max-name max-str
+                               depth mdepth (+ toks 1) dirs aliases mname mstr bom-flag
+                               sdl-mode nexp 0 0 meta (- rem 1))))
+             ;; Remaining single-byte punctuators and spread '...'
+             ((or (gql-punct-byte? b) (= b 46))
+              (let ((ne (gql-lex-punct buf p end)))
+                (if (< ne 0)
+                  (meta-fail meta ne)
+                  (validate-loop buf ne end avail skip-bom
+                                 max-depth max-tokens max-dirs max-aliases max-name max-str
+                                 depth mdepth (+ toks 1) dirs aliases mname mstr bom-flag
+                                 sdl-mode 0 0 0 meta (- rem 1)))))
+             ;; Name token
+             ((gql-name-start? b)
+              (let ((ne (gql-lex-name buf p end max-name)))
+                (if (< ne 0)
+                  (meta-fail meta ne)
+                  (let* ((nlen (- ne p))
+                         (nmname (imax mname nlen))
+                         (check-top (and (= depth 0) (= expect-name 0)))
+                         (kk (if check-top (top-kw-kind buf p ne) 0))
+                         (nsdl (cond
+                                 ((not check-top) sdl-mode)
+                                 ((= kk 1) 1)
+                                 ((= kk 2) 0)
+                                 ((= kk 3) 0)
+                                 ((= kk 4) 2)
+                                 (t sdl-mode)))
+                         (nexp (cond
+                                 ((not (= depth 0)) expect-name)
+                                 ((= expect-name 1) 0)
+                                 ((= kk 1) (if (kw-eq? buf p ne 1) 0 1))
+                                 ((= kk 2) 0)
+                                 ((or (= kk 3) (= kk 4) (= kk 5)) 1)
+                                 (t 0)))
+                         (nsel (if (and (> depth 0) (= (stk-top meta depth) 1)) 1 0)))
+                    (validate-loop buf ne end avail skip-bom
+                                   max-depth max-tokens max-dirs max-aliases max-name max-str
+                                   depth mdepth (+ toks 1) dirs aliases nmname mstr bom-flag
+                                   nsdl nexp nsel 0 meta (- rem 1))))))
+             ;; Number literal
+             ((or (gql-digit? b) (= b 45))
+              (let ((ne (gql-lex-number buf p end)))
+                (if (< ne 0)
+                  (meta-fail meta ne)
+                  (validate-loop buf ne end avail skip-bom
+                                 max-depth max-tokens max-dirs max-aliases max-name max-str
+                                 depth mdepth (+ toks 1) dirs aliases mname mstr bom-flag
+                                 sdl-mode 0 0 0 meta (- rem 1)))))
+             ;; String or block string literal
+             ((= b 34)
+              (let* ((is-blk (starts-triple-quote? buf p end))
+                     (ne (if is-blk
+                           (gql-lex-block-string buf p end max-str)
+                           (gql-lex-string buf p end max-str))))
+                (if (< ne 0)
+                  (meta-fail meta ne)
+                  (let* ((slen (if is-blk (- (- ne p) 6) (- (- ne p) 2)))
+                         (nmstr (imax mstr slen)))
+                    (validate-loop buf ne end avail skip-bom
+                                   max-depth max-tokens max-dirs max-aliases max-name max-str
+                                   depth mdepth (+ toks 1) dirs aliases mname nmstr bom-flag
+                                   sdl-mode 0 0 0 meta (- rem 1))))))
+             ;; Strict UTF-8 check to distinguish -2 (bad UTF-8/control) from -4 (invalid token)
+             (t
+              (meta-fail meta (if (= (gql-utf8-step buf p end) 0) -2 -4)))))))))
+
+  ;; Zero-alloc DoS-bounded structural GraphQL document validator.
+  ;; Caller supplies a single reusable `meta` buffer of length `>= 8 + max-depth`
+  ;; (see `gql-meta-len` / `gql-meta-new`), which is returned with slots `0..7` updated.
+  (def gql-validate-doc-into ((buf &u8-vec) (pos i64) (end i64) (skip-bom bool)
+                              (max-depth i64) (max-tokens i64) (max-directives i64)
+                              (max-aliases i64) (max-name-len i64) (max-string-len i64)
+                              (meta !i64-vec)) -> !i64-vec
+    (if (or (not (check-bounds (u8-vec-len buf) pos end))
+            (< max-depth 1) (> max-depth 4096)
+            (< max-tokens 1)
+            (< max-directives 0)
+            (< max-aliases 0)
+            (< max-name-len 1)
+            (< max-string-len 0)
+            (< (i64-vec-len meta) (+ 8 max-depth)))
+      (meta-fail meta -1)
+      (let* ((avail (- end pos))
+             (bom (if (and skip-bom (gql-has-bom? buf pos end)) 1 0))
+             (start (if (= bom 1) (+ pos 3) pos)))
+        (if (<= (- end start) 0)
+          (meta-fail meta -3)
+          (validate-loop buf start end avail skip-bom
+                         max-depth max-tokens max-directives max-aliases
+                         max-name-len max-string-len
+                         0 0 0 0 0 0 0 bom 0 0 0 0 meta (- end start))))))
+
+  ;; Convenience validator (skips BOM, allocates one bounded meta+stack buffer).
+  ;; Returns avail > 0 on success or negative error code -1..-13.
+  (def gql-validate-doc ((buf &u8-vec) (pos i64) (end i64)
+                         (max-depth i64) (max-tokens i64) (max-directives i64)
+                         (max-aliases i64) (max-name-len i64) (max-string-len i64)) -> i64
+    (if (or (< max-depth 1) (> max-depth 4096))
+      -1
+      (gql-meta-rc
+        (gql-validate-doc-into buf pos end t
+                               max-depth max-tokens max-directives max-aliases
+                               max-name-len max-string-len
+                               (gql-meta-new max-depth)))))
+
+  ;; Boolean convenience predicate returning true iff buf[pos..end) validates cleanly.
+  (def gql-valid-doc? ((buf &u8-vec) (pos i64) (end i64)
+                       (max-depth i64) (max-tokens i64) (max-directives i64)
+                       (max-aliases i64) (max-name-len i64) (max-string-len i64)) -> bool
+    (> (gql-validate-doc buf pos end max-depth max-tokens max-directives
+                         max-aliases max-name-len max-string-len) 0))
+
+  ;; 5. Canonical Zero-GC String-Literal Escaper & Emitter
+
+  ;; Encoded wire byte width of a single ASCII byte inside a GraphQL double-quoted string.
+  (def- ascii-esc-len ((b i64)) -> i64
+    (cond
+      ((or (= b 8) (= b 9) (= b 10) (= b 12) (= b 13) (= b 34) (= b 92)) 2)
+      ((or (< b 32) (= b 127)) 6)
+      (t 1)))
+
+  ;; Tail-recursive wire-size accumulator over src[i..end).
+  (def- str-wire-size-loop ((src &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) acc)
+      ((<= rem 0) -2)
+      (t
+       (let ((b (get-u8 src i)))
+         (if (< b 128)
+           (str-wire-size-loop src (+ i 1) end (+ acc (ascii-esc-len b)) (- rem 1))
+           (let ((st (utf8-raw-step src i end)))
+             (if (and (> st 0) (<= st (- end i)))
+               (str-wire-size-loop src (+ i st) end (+ acc st) (- rem 1))
+               -2)))))))
+
+  ;; Exact canonical wire byte length for emitting src[sp..sp+slen) as `"..."`.
+  ;; Returns >= 2 on valid UTF-8, -1 on bad bounds, -2 on invalid UTF-8/surrogates.
+  (def gql-string-wire-size ((src &u8-vec) (sp i64) (slen i64)) -> i64
+    (let ((n (u8-vec-len src)))
+      (if (or (< sp 0) (< slen 0) (> sp n) (> slen (- n sp)))
+        -1
+        (str-wire-size-loop src sp (+ sp slen) 2 slen))))
+
+  ;; Preflight check for gql-emit-string-checked: returns wire size, -1, -2, or -14.
+  (def gql-emit-string-check ((dst-len i64) (wp i64) (src &u8-vec) (sp i64) (slen i64)) -> i64
+    (cond
+      ((or (< dst-len 0) (< wp 0) (> wp dst-len)) -1)
+      (t
+       (let ((wsz (gql-string-wire-size src sp slen)))
+         (cond
+           ((< wsz 0) wsz)
+           ((> wsz (- dst-len wp)) -14)
+           (t wsz))))))
+
+  ;; Write `\u00XX` escape for ASCII control byte b into dst at wp.
+  (def- emit-u00xx ((dst !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 (put-u8 dst wp 92) (+ wp 1) 117)
+      (+ wp 2) 48) (+ wp 3) 48)
+      (+ wp 4) (hex-digit (/ b 16))) (+ wp 5) (hex-digit b)))
+
+  ;; Write escaped representation of ASCII byte b into dst at wp.
+  (def- emit-ascii-byte ((dst !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (case b
+      (8 (put-u8 (put-u8 dst wp 92) (+ wp 1) 98))
+      (9 (put-u8 (put-u8 dst wp 92) (+ wp 1) 116))
+      (10 (put-u8 (put-u8 dst wp 92) (+ wp 1) 110))
+      (12 (put-u8 (put-u8 dst wp 92) (+ wp 1) 102))
+      (13 (put-u8 (put-u8 dst wp 92) (+ wp 1) 114))
+      (34 (put-u8 (put-u8 dst wp 92) (+ wp 1) 34))
+      (92 (put-u8 (put-u8 dst wp 92) (+ wp 1) 92))
+      (else (if (or (< b 32) (= b 127))
+              (emit-u00xx dst wp b)
+              (put-u8 dst wp b)))))
+
+  ;; Copy k validated UTF-8 bytes from src[sp..sp+k) into dst[wp..wp+k).
+  (def- copy-span ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      dst
+      (copy-span (put-u8 dst wp (get-u8 src sp)) (+ wp 1) src (+ sp 1) (- rem 1))))
+
+  ;; Tail-recursive emitter loop over already-validated src[i..end).
+  (def- emit-str-loop ((dst !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((or (>= i end) (<= rem 0)) (put-u8 dst wp 34))
+      (t
+       (let ((b (get-u8 src i)))
+         (if (< b 128)
+           (emit-str-loop (emit-ascii-byte dst wp b) (+ wp (ascii-esc-len b))
+                          src (+ i 1) end (- rem 1))
+           (let ((st (utf8-raw-step src i end)))
+             (if (and (> st 0) (<= st (- end i)))
+               (emit-str-loop (copy-span dst wp src i st) (+ wp st)
+                              src (+ i st) end (- rem 1))
+               dst)))))))
+
+  ;; Zero-GC canonical GraphQL double-quoted string-literal emitter into dst[wp..wp+wsz).
+  ;; Leaves dst completely untouched on bad args (-1), invalid UTF-8 (-2), or short dst (-14).
+  (def gql-emit-string-checked ((dst !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64)) -> !u8-vec
+    (if (< (gql-emit-string-check (u8-vec-len dst) wp src sp slen) 0)
+      dst
+      (emit-str-loop (put-u8 dst wp 34) (+ wp 1) src sp (+ sp slen) slen))))
