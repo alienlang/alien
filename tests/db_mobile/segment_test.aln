@@ -461,8 +461,49 @@
          (err= (m-of (cons (sg/make-structentry 0 1 1 t) (dup-at (mk-structs 1 3 nil) 0)) sgs) 9)
          (null (sg/check-structs sts (map))) (null (sg/check-structs sts (map))))))
 
+;; Group 13: equal nonzero padding bytes in two words of one scanned block must not cancel out.
+(def- g-padding-pairs () -> bool
+  (let* ((m (base-manifest 5 2 2)) (s (admn m)))
+    (and (ok= (sg/admn-decode s) m)
+         (all-of (list (cons 232 239) (cons 246 253) (cons 232 246))
+           (lambda (row) (err= (sg/admn-decode (reseal (flip (flip s (car row)) (cdr row)))) 8))))))
+
+;; An ADMS v2 row segment around pay.
+(def- rows-v2 ((pay str)) -> str
+  (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 (len pay) 1)))
+    (ok-str (sg/adms-encode-v2 hdr pay))))
+
+;; Recompute the checksum over the header and the footer, at foff, of an ADMS v2 segment.
+(def- reseal-v2 ((raw str) (foff i64)) -> str
+  (let ((end (fx- (len raw) 4)))
+    (cat (sub raw 0 end) (bytes-u32 (crc32c-str (crc32c-str 0 raw 0 80) raw foff (fx- end foff))))))
+
+;; Group 14: a wrong block size, block count or reserved word in a v2 footer fails despite a good
+;; checksum.
+(def- g-adms-v2-footer-words () -> bool
+  (let* ((pay "v2payload") (raw (rows-v2 pay)) (foff (fx+ 80 (len pay))))
+    (and (equal (reseal-v2 raw foff) raw) (err= (sg/adms-decode raw) 0)
+         (all-of (list 4 8 12)
+           (lambda (row) (err= (sg/adms-decode (reseal-v2 (flip raw (fx+ foff row)) foff)) 5))))))
+
+;; Group 15: an eager v2 decode checks every payload block, not only the first.
+(def- g-adms-v2-every-block () -> bool
+  (let* ((n 131073) (pay (bytes-from-tvec (u8-vec-make n 65) 0 n)) (raw (rows-v2 pay)))
+    (and (ok-with (sg/adms-decode raw) (lambda (s) (equal (sg/segment-payload s) pay)))
+         (all-of (list 0 65536 131072)
+           (lambda (row) (err= (sg/adms-decode (flip raw (fx+ 80 row))) 4))))))
+
+;; Group 16: a segment without an owner carries no definition version, on encode and on decode.
+(def- g-adms-unowned-version () -> bool
+  (let* ((enc (lambda ((kind i64) (owner i64) (dv i64)) -> (res/Result str sg/SegErr)
+                (sg/adms-encode (sg/make-segheader kind (fp32) 1 owner dv 0 0 1) "")))
+         (raw (ok-str (enc 2 0 0))))
+    (and (err= (sg/adms-decode raw) 0) (err= (enc 4 7 1) 0) (err= (enc 2 0 1) 5)
+         (err= (sg/adms-decode (reseal (set-byte raw 52 1))) 5))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-names g-admn-roundtrip g-admn-select g-admn-reject g-adms g-hardening
                     g-admn-padding g-adms-v2-trailer g-adms-v2-block g-admn-prefix-length
-                    g-select-pairs g-far-duplicates) 1))
+                    g-select-pairs g-far-duplicates g-padding-pairs g-adms-v2-footer-words
+                    g-adms-v2-every-block g-adms-unowned-version) 1))
