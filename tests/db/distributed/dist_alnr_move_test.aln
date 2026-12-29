@@ -5,8 +5,9 @@
 ;;; that serves it, no acknowledged write disappears, and dist-alnr-move-recover brings it back into service. Phases: a
 ;;; coordinator that stops after each step (with and without kill -9 of both
 ;;; shards), lost messages and a destination that is gone, late and repeated messages, other moves beside an open one, a destination without a
-;;; majority and its failover, a freeze left by an older version, and the
-;;; records and rules of db.shard_move. Every shard is a process of this binary under one
+;;; majority and its failover, a freeze left by an older version, every record of
+;;; every table outside the moved interval on both sides (read from the data directories), and the records and rules of
+;;; db.shard_move. Every shard is a process of this binary under one
 ;;; mktemp -d root, removed on exit.
 (import result :as res)
 (import acr_net :as net)
@@ -339,13 +340,141 @@
     (check "old-data cluster clean shutdown" (fx= (da/dist-alnr-shutdown c4) 2))))
 
 ;; ---------------------------------------------------------------------------
+;; 3. Everything Outside the Moved Interval
+;; ---------------------------------------------------------------------------
+
+;; Tables of a closed node directory: element t maps the keys of table t to the canonical bytes of their rows.
+(def- tables-in ((dir str)) -> (vec (map i64 str)) (!fs !fs-ro !try)
+  (match (disk/disk-db-open-mode dir 0 0 (disk/DurableTier2Sync))
+    ((res/Err e) (error (dbt/db-err-msg e)))
+    ((res/Ok d)
+     (let* ((sn (disk/diskdb-snap d)) (none (map)) (v (vec none (tab sn 1) (tab sn 2) (tab sn 3) (tab sn 4) (tab sn 5) (tab sn 6))) (_ (disk/disk-db-close d))) v))))
+;; Rows of table t.
+(def- tab ((sn st/DbSnap) (t i64)) -> (map i64 str) (rows-map (st/db-pk-range sn t (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1) (map)))
+;; Key -> canonical bytes.
+(def- rows-map ((rs (list dbt/DbRow)) (m (map i64 str))) -> (map i64 str)
+  (if (null rs) m (rows-map (cdr rs) (put m (dbt/dbrow-pk (car rs)) (row-bytes (car rs))))))
+;; Canonical bytes of a row.
+(def- row-bytes ((r dbt/DbRow)) -> str (match (dbt/enc-dbrow 1 r) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+;; Integer column i of row bytes b.
+(def- col-of ((b str) (i i64)) -> i64 (match (dbt/dec-dbrow b) ((res/Ok p) (dn/int-at (cdr p) i)) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Kill every shard with kill -9, read its directory, and start it again: the cluster and the tables of groups g .. n-1.
+(def- look ((cl da/DanCluster) (dir str) (g i64) (n i64) (acc (list (vec (map i64 str))))) -> (pair da/DanCluster (list (vec (map i64 str)))) (!fs !fs-ro !try !exec)
+  (if (fx= g n) (cons cl (reverse acc))
+    (let* ((p (must-proc (da/dist-alnr-proc cl g 0))) (c (car (da/dist-alnr-kill9 cl g 0))) (t1 (tables-in (cat dir "/g" (str g) "r0")))) (look (must (da/dist-alnr-restart c p)) dir (fx+ g 1) n (cons t1 acc)))))
+
+;; First difference between two tables, "" when they are equal.
+(def- diff ((what str) (want (map i64 str)) (got (map i64 str))) -> str
+  (let ((a (lacking (map-keys want) want got)) (b (lacking (map-keys got) got want)))
+    (cond ((not (null a)) (cat what ": key " (str (car a)) " is gone or changed; ")) ((not (null b)) (cat what ": key " (str (car b)) " is new; ")) (t ""))))
+;; The first of ks whose row in a is not the row in b, as a list.
+(def- lacking ((ks (list i64)) (a (map i64 str)) (b (map i64 str))) -> (list i64)
+  (cond ((null ks) nil) ((and (has b (car ks)) (equal (get a (car ks)) (get b (car ks)))) (lacking (cdr ks) a b)) (t (list (car ks)))))
+;; Rows of m whose route key is in [lo, hi] (inside t) or is not, added to acc.
+(def- part ((ks (list i64)) (m (map i64 str)) (hash bool) (lo i64) (hi i64) (inside bool) (acc (map i64 str))) -> (map i64 str)
+  (if (null ks) acc
+    (let ((rk (dn/dan-route-key hash (car ks)))) (part (cdr ks) m hash lo hi inside (if (eq inside (and (fx<= lo rk) (fx<= rk hi))) (put acc (car ks) (get m (car ks))) acc)))))
+;; Differences of the ownership row: interval [lo, hi], no freeze, the same epoch and a higher sequence number.
+(def- own-diff ((what str) (a (vec (map i64 str))) (b (vec (map i64 str))) (lo i64) (hi i64)) -> str
+  (let ((x (get (at a 5) 0)) (y (get (at b 5) 0)))
+    (if (and (fx= (len (at b 5)) 1) (fx= (col-of y 1) lo) (fx= (col-of y 2) hi) (fx= (col-of y 3) 1) (fx= (col-of y 4) 0) (fx> (col-of y 5) (col-of x 5)) (fx= (col-of y 6) (col-of x 6))) ""
+      (cat what " owns " (str (col-of y 1)) " to " (str (col-of y 2)) ", freeze " (str (col-of y 3)) " to " (str (col-of y 4)) "; "))))
+;; Table 4 with one more row: the decision of the newest move, committed or aborted. id: its number, or 0 to take it from b.
+(def- decided ((a (map i64 str)) (b (map i64 str)) (id i64) (yes bool)) -> (map i64 str)
+  (let* ((k (if (fx> id 0) nil (lacking (map-keys b) b a))) (n (cond ((fx> id 0) id) ((null k) 1) (t (fx- (car k) (fx- (dbt/dbrow-pk (mv/move-decision-row 1 t)) 1))))))
+    (if (not (mv/move-id-p n)) a (let ((r (mv/move-decision-row n yes))) (put a (dbt/dbrow-pk r) (row-bytes r))))))
+;; Number of the newest move at a shard.
+(def- newest ((a (map i64 str)) (b (map i64 str))) -> i64 (let ((k (lacking (map-keys b) b a))) (if (null k) 0 (fx- (car k) (fx- (dbt/dbrow-pk (mv/move-decision-row 1 t)) 1)))))
+
+;; What is wrong after a move of [lo, hi] from src to dst (yes), or after one that was undone: s0, d0 are the tables before it and
+;; s1, d1 after it. sr and dr are the intervals that both own now.
+(def- wrong ((s0 (vec (map i64 str))) (d0 (vec (map i64 str))) (s1 (vec (map i64 str))) (d1 (vec (map i64 str))) (hash bool) (lo i64) (hi i64) (sr (pair i64 i64)) (dr (pair i64 i64)) (yes bool)) -> str
+  (let* ((keep (lambda ((t1 i64)) -> (map i64 str) (if yes (part (map-keys (at s0 t1)) (at s0 t1) hash lo hi nil (map)) (at s0 t1)))) (add (lambda ((t1 i64)) -> (map i64 str) (if yes (part (map-keys (at s0 t1)) (at s0 t1) hash lo hi t (at d0 t1)) (at d0 t1)))) (id (newest (at s0 4) (at s1 4))))
+    (cat (diff "source KV" (funcall keep 1) (at s1 1)) (diff "destination KV" (funcall add 1) (at d1 1)) (diff "source documents" (funcall keep 3) (at s1 3)) (diff "destination documents" (funcall add 3) (at d1 3))
+      (diff "source prepares" (at s0 2) (at s1 2)) (diff "destination prepares" (at d0 2) (at d1 2)) (diff "source decisions" (decided (at s0 4) (at s1 4) id yes) (at s1 4)) (diff "destination decisions" (decided (at d0 4) (at d1 4) id yes) (at d1 4))
+      (diff "source members" (at s0 6) (at s1 6)) (diff "destination members" (at d0 6) (at d1 6)) (own-diff "source" s0 s1 (car sr) (cdr sr)) (own-diff "destination" d0 d1 (car dr) (cdr dr)))))
+
+;; GET of every row that the directories have, in table t (1 KV, 3 documents), at the shard whose directory it is: the first key that
+;; isn't served, or "".
+(def- unserved ((ports (list i64)) (ts (list (vec (map i64 str)))) (t1 i64)) -> str !io
+  (if (null ts) "" (let ((k (first-unserved (car ports) t1 (map-keys (at (car ts) t1))))) (if (equal k "") (unserved (cdr ports) (cdr ts) t1) k))))
+;; The first of ks that the shard at port doesn't serve.
+(def- first-unserved ((port i64) (t1 i64) (ks (list i64))) -> str !io
+  (cond ((null ks) "") ((fx= (st-of port 2 (cat (bytes-u32 t1) (dn/dan-i61 (car ks)))) 0) (first-unserved port t1 (cdr ks))) (t (cat "key " (str (car ks)) " of table " (str t1) " is not served; "))))
+;; (SUM . COUNT) of the KV rows in the directories.
+(def- sum-in ((ts (list (vec (map i64 str)))) (acc (pair i64 i64))) -> (pair i64 i64) (if (null ts) acc (sum-in (cdr ts) (sum-tab (map-keys (at (car ts) 1)) (at (car ts) 1) acc))))
+;; Added over one table.
+(def- sum-tab ((ks (list i64)) (m (map i64 str)) (acc (pair i64 i64))) -> (pair i64 i64) (if (null ks) acc (sum-tab (cdr ks) m (cons (fx+ (car acc) (col-of (get m (car ks)) 1)) (fx+ (cdr acc) 1)))))
+
+;; Cluster, its directory, routing mode and the tables of all groups at the last look.
+(struct World (cl da/DanCluster) (dir str) (hash bool) (ts (list (vec (map i64 str)))))
+;; Ports of groups g .. n-1 in this order.
+(def- ports-in ((cl da/DanCluster) (g i64) (n i64)) -> (list i64) (if (fx= g n) nil (cons (port-of cl g 0) (ports-in cl (fx+ g 1) n))))
+;; Interval of group g in w.
+(def- owned ((w World) (g i64)) -> (pair i64 i64) (let ((r (get (at (nth g (world-ts w)) 5) 0))) (cons (col-of r 1) (col-of r 2))))
+;; w with its tables read again (and every shard killed and restarted).
+(def- renew ((w World)) -> World (!fs !fs-ro !try !exec) (let ((x (look (world-cl w) (world-dir w) 0 (len (world-ts w)) nil))) (world-with-ts (world-with-cl w (car x)) (cdr x))))
+;; Groups other than a and b are as they were.
+(def- others-same ((x (list (vec (map i64 str)))) (y (list (vec (map i64 str)))) (g i64) (a i64) (b i64)) -> bool (or (null x) (and (or (fx= g a) (fx= g b) (equal (car x) (car y))) (others-same (cdr x) (cdr y) (fx+ g 1) a b))))
+
+;; Check w1 against w after a move (yes) or an undone move of [lo, hi] from a to b.
+(def- judged ((label str) (w World) (w1 World) (a i64) (b i64) (lo i64) (hi i64) (yes bool)) -> World (!io !actors)
+  (let* ((oa (owned w a)) (ob (owned w b)) (x (world-ts w)) (y (world-ts w1)) (seeds (ports-in (world-cl w1) 0 (len y)))
+         (sr (if yes (mv/move-rest (car oa) (cdr oa) lo hi) oa)) (dr (if yes (mv/move-union (car ob) (cdr ob) lo hi) ob))
+         (bad (cat (wrong (nth a x) (nth b x) (nth a y) (nth b y) (world-hash w) lo hi sr dr yes) (if (others-same x y 0 a b) "" "another shard changed; ") (unserved seeds y 1) (unserved seeds y 3)))
+         (s (da/dist-alnr-session seeds (world-hash w) 82)) (g (da/dist-alnr-agg-sum s)) (_ (da/dist-alnr-close (car g))) (_c (check (cat label (if (equal bad "") ": every record is where it belongs, on disk and served" (cat ": " bad))) (and (equal bad "") (equal (cdr g) (sum-in y (cons 0 0))))))) w1))
+;; A public move of [lo, hi] from a to b.
+(def- moved ((label str) (w World) (a i64) (b i64) (lo i64) (hi i64)) -> World (!io !fs !fs-ro !actors !try !exec)
+  (let* ((s (da/dist-alnr-session (da/dancluster-seeds (world-cl w)) (world-hash w) 83)) (r (da/dist-alnr-move s a b lo hi)) (_ (da/dist-alnr-close (car r)))) (judged label w (renew (let ((_v (must (cdr r)))) w)) a b lo hi t)))
+
+;; Put rows (key i -> i + 7, some of them twice) and documents under keys ks.
+(def- fill ((s da/DanSess) (ks (list i64))) -> da/DanSess (!io !actors)
+  (if (null ks) s
+    (let* ((k (car ks)) (a (da/dist-alnr-put s k (fx+ 7 (fxmod k 1000)))) (b (if (fx= (fxmod k 3) 0) (da/dist-alnr-put (car a) k (fx+ 9 (fxmod k 1000))) a)) (d (da/dist-alnr-doc-put (car b) k (f32-vec-from-list (list 1.0 (f64 (fxmod k 7)))) (cat "document " (str k)))))
+      (if (and (fx= (cdr a) 0) (fx= (cdr b) 0) (fx= (cdr d) 0)) (fill (car d) (cdr ks)) (error (cat "could not fill key " (str k)))))))
+;; Leave the other kinds of records at group g: members, a commit decision of one write to key k, two abort fences, an abort of every
+;; attempt, and (held) a prepare that locks k.
+(def- mark ((cl da/DanCluster) (g i64) (k i64) (held bool)) -> bool !io
+  (let* ((p (port-of cl g 0)) (one (lambda ((x i64) (tag i64)) -> str (cat (dn/dan-i61 x) (dn/dan-i61 (dn/dan-prim-ref g tag)) (bytes-u32 1) (dn/dan-i61 k) (dn/dan-i61 -1) (dn/dan-i61 1)))) (two (lambda ((x i64) (tag i64)) -> str (cat (dn/dan-i61 x) (dn/dan-i61 tag))))
+         (sts (list (st-of p 62 (cat (dn/dan-i61 0) (bytes-u32 p) (dn/dan-enc-i61s (list p)))) (st-of p 37 (funcall one 9001 7)) (st-of p 34 (funcall two 9002 5)) (st-of p 34 (funcall two 9002 6)) (st-of p 34 (dn/dan-i61 9003)) (if held (st-of p 32 (funcall one 9004 8)) 0))))
+    (if (equal sts (list 0 0 0 0 0 0)) t (error (cat "could not mark group " (str g) ": " (str sts))))))
+;; A new world of groups 0 .. n-1.
+(def- world-of ((cl da/DanCluster) (dir str) (hash bool) (n i64)) -> World (!fs !fs-ro !try !exec) (let ((x (look cl dir 0 n nil))) (make-world (car x) dir hash (cdr x))))
+
+;; Phase 8: moves of both edges between shards that have rows, documents, members, decisions, fences and prepares of their own, up to an
+;; empty source, back, and through a spare shard; by key and by hash.
+(def- outside-phase ((exe str) (base str) (hash bool)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((dir (cat base (if hash "/wh" "/w"))) (h (if hash "by hash, " "")) (cl (must (da/dist-alnr-launch exe dir 3 1 1 0 hash 1048575))) (ks (if hash (upto 47 nil) (list 0 1 1000 90000 174762 349524 349525 349526 420000 524287 610000 699048 699049 699050 800000 900000 (dbt/DB-I61-MAX))))
+         (_s (da/dist-alnr-close (fill (da/dist-alnr-session (da/dancluster-seeds cl) hash 84) ks))) (_m (if hash t (and (mark cl 0 174762 t) (mark cl 1 524287 t) (mark cl 2 800000 t)))) (w0 (world-of cl dir hash 4))
+         (q (lambda ((w World) (g i64)) -> i64 (fx/ (fx- (cdr (owned w g)) (car (owned w g))) 4)))
+         (w1 (moved (cat h "upper edge") w0 1 2 (fx- (cdr (owned w0 1)) (funcall q w0 1)) (cdr (owned w0 1)))) (w2 (moved (cat h "lower edge") w1 1 0 (car (owned w1 1)) (fx+ (car (owned w1 1)) (funcall q w1 1))))
+         (w3 (moved (cat h "an interval without rows") w2 1 2 (fx- (cdr (owned w2 1)) 3) (cdr (owned w2 1)))) (_e (if hash t (fx= (st-of (port-of (world-cl w3) 1 0) 34 (cat (dn/dan-i61 9004) (dn/dan-i61 8))) 0))) (w4 (renew w3))
+         (w5 (moved (cat h "everything that is left, so that the source is empty") w4 1 0 (car (owned w4 1)) (cdr (owned w4 1)))) (cut (fx- (cdr (owned w5 0)) (funcall q w5 0))) (w6 (moved (cat h "back into the emptied shard") w5 0 1 cut (cdr (owned w5 0))))
+         (low (fx+ (car (owned w6 0)) (funcall q w6 0))) (w7 (moved (cat h "the interval with key 0 to a spare shard") w6 0 3 (car (owned w6 0)) low)) (w8 (moved (cat h "and back") w7 3 0 (car (owned w7 3)) low)))
+    (check (cat h "outside cluster clean shutdown") (fx= (da/dist-alnr-shutdown (world-cl w8)) 4))))
+;; 0 .. n.
+(def- upto ((n i64) (acc (list i64))) -> (list i64) (if (fx< n 0) acc (upto (fx- n 1) (cons n acc))))
+
+;; Phase 9: the coordinator stops after step n, recovery undoes or finishes the move, and nothing else has changed at either shard.
+(def- outside-stops ((w World) (n i64)) -> World (!io !fs !fs-ro !actors !try !exec)
+  (if (fx> n 5) w
+    (let* ((cl (world-cl w)) (_s (steps (port-of cl 1 0) (port-of cl 0 0) (fx+ 950 n) n -1)) (r (recover (da/dancluster-seeds cl))) (_r (check (cat "stop after step " (str n) " between shards with rows of their own is settled") (is3 r (if (fx= n 5) 1 0) (if (fx= n 5) 0 1) 0))))
+      (outside-stops (judged (cat "after step " (str n)) w (renew w) 1 0 (MID) (dbt/DB-I61-MAX) (fx= n 5)) (fx+ n 1)))))
+;; Group 1 gives its whole interval to group 0.
+(def- outside-stop-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((dir (cat base "/ws")) (cl (must (da/dist-alnr-launch exe dir 2 0 1 0 nil 1048575))) (_s (da/dist-alnr-close (fill (da/dist-alnr-session (da/dancluster-seeds cl) nil 85) (list 0 1 1000 300000 524287 524288 900000 (dbt/DB-I61-MAX)))))
+         (_m (and (mark cl 0 300000 t) (mark cl 1 900000 nil))) (w (outside-stops (world-of cl dir nil 2) 1)))
+    (check "outside-stop cluster clean shutdown" (fx= (da/dist-alnr-shutdown (world-cl w)) 2))))
+
+;; ---------------------------------------------------------------------------
 ;; Suite Driver
 ;; ---------------------------------------------------------------------------
 
 ;; Every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (and (stop-phase exe base 1) (lost-phase exe base) (early-phase exe base) (late-phase exe base) (beside-phase exe base)
-       (majority-phase exe base) (legacy-phase exe base) (rules-phase)))
+       (majority-phase exe base) (legacy-phase exe base) (outside-phase exe base nil) (outside-phase exe base t) (outside-stop-phase exe base) (rules-phase)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
