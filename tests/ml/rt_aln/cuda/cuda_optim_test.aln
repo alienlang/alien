@@ -172,6 +172,14 @@
     (okv st "ADAMW_STEP_GUARDED"
          (list (h w) (h g) (h m) (h v) (h flag) "0.1" "0.9" "0.999" "0.00000001" "0" "1"))
     (chk st "guarded adamw moved" (f64< (atf st w 0) 1.0))
+    (errv st "empty ref stale"
+          "ADAMW_STEP_GUARDED"
+          (list (h w) (h g) (h m) (h v) (h flag) "0.1" "0.9" "0.999" "0.00000001" "0" "h:")
+          "ERR_STALE_HANDLE")
+    (errv st "empty ref stale adagrad"
+          "ROWWISE_ADAGRAD_GUARDED"
+          (list (h w) (h g) (h w) (h flag) "1" "4" "0.1" "0" "0.001" "h:")
+          "ERR_STALE_HANDLE")
     (let ((sum (t! st 0 1 nil)))
       (okv st "ROWWISE_ADAGRAD_GUARDED"
            (list (h w) (h g) (h sum) (h flag) "1" "4" "0.1" "0" "0.001"))
@@ -786,6 +794,8 @@
     (chk st "second registration raises" (equal (at twice 0) 'err))
     (chk st "taken name raises" (equal (at taken 0) 'err))
     (chk st "foreign owner" (c/all? (foreign) (lambda (v) (null (o/cuda-optim-verb-owner v)))))
+    (chk st "owner symbol" (equal (o/cuda-optim-verb-owner (car ns)) 'cuda-optim))
+    (chk st "empty owner" (null (o/cuda-optim-verb-owner "")))
     (chk st "foreign dispatch" (none-run? st (foreign)))))
 ;; True when no name is answered.
 (def- none-run? ((st c/Rt) (vs any)) -> bool !ffi
