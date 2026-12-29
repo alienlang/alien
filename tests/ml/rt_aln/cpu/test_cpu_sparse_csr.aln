@@ -738,6 +738,11 @@
     (expect-err "handle at 2^60 is stale"
                 (call reg st "SPARSE_DENSE_TO_CSR" (list "1152921504606846976"))
                 "ERR_STALE_HANDLE")
+    ;; 2^60 - 1 is the largest handle that fits a 61-bit i64; no tensor has it, so it is
+    ;; not found, not stale.
+    (expect-err "handle at 2^60 - 1 is not found"
+                (call reg st "SPARSE_DENSE_TO_CSR" (list "1152921504606846975"))
+                "ERR_NOT_FOUND")
     (expect-err "huge handle with junk is malformed"
                 (call reg st "SPARSE_DENSE_TO_CSR" (list "1152921504606846976junk"))
                 "ERR_INVALID_ARG")
