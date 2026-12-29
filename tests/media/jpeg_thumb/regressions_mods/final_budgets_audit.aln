@@ -102,16 +102,16 @@
            ;; Finding #4: exact 3-DC-scan grayscale refinement budget (no 2-byte terminal marker double-charge).
            (jg0 (build-prog-dcref-gray 0 (jpg-sos '(1 1 0 1 63 0)) (bytes-of '(190 255 0 15 255 255)) (bytes-of '(255 217)))))
       ;; At 1/2 and 1/4 the cost depends on the SIMD IDCT. With it (ALIEN_NO_HW_MEDIA unset or 3) the probe and the whole-frame
-      ;; decoder charge. Without it (1 or 2, or no kernel) the header walk of the declined SIMD attempt is charged too, with 2,336 per
-      ;; Huffman table, and rows price each scan by its blocks and bytes. Each FF fill byte costs one unit on both paths.
-      ;; Clean work, SIMD / portable: 1a 21,778 / 25,960 at 1/2 and 21,634 / 25,816 at 1/4 (50 / 53 markers);
-      ;; 1b 19,195 / 23,364 at 1/2 and 19,051 / 23,220 at 1/4 (31 / 35 markers).
+      ;; decoder charge. Without it (1 or 2, or no kernel) the probe and the rows charge, and rows price each scan by its blocks and
+      ;; bytes. Both walk the header once after the probe, so both count the same markers. Each FF fill byte costs one unit on both.
+      ;; Clean work, SIMD / portable: 1a 21,778 / 22,744 at 1/2 and 21,634 / 22,600 at 1/4 (50 markers);
+      ;; 1b 19,195 / 17,534 at 1/2 and 19,051 / 17,390 at 1/4 (31 markers).
       (let ((fee (jpg/jpeg-marker-work)))
         (run-cases! check-added-work-by-path
-          (dc42-ff dc42-clean 2 lim (fx+ 8978 (fx* 50 fee)) (fx+ 12392 (fx* 53 fee)) 168000 "audit1a 42dc-ff")
-          (dc42-ff dc42-clean 4 lim (fx+ 8834 (fx* 50 fee)) (fx+ 12248 (fx* 53 fee)) 168000 "audit1a 42dc-ff")
-          (ac20-ff ac20-clean 2 lim (fx+ 11259 (fx* 31 fee)) (fx+ 14404 (fx* 35 fee)) 100000 "audit1b 20ac-ff")
-          (ac20-ff ac20-clean 4 lim (fx+ 11115 (fx* 31 fee)) (fx+ 14260 (fx* 35 fee)) 100000 "audit1b 20ac-ff")))
+          (dc42-ff dc42-clean 2 lim (fx+ 8978 (fx* 50 fee)) (fx+ 9944 (fx* 50 fee)) 168000 "audit1a 42dc-ff")
+          (dc42-ff dc42-clean 4 lim (fx+ 8834 (fx* 50 fee)) (fx+ 9800 (fx* 50 fee)) 168000 "audit1a 42dc-ff")
+          (ac20-ff ac20-clean 2 lim (fx+ 11259 (fx* 31 fee)) (fx+ 9598 (fx* 31 fee)) 100000 "audit1b 20ac-ff")
+          (ac20-ff ac20-clean 4 lim (fx+ 11115 (fx* 31 fee)) (fx+ 9454 (fx* 31 fee)) 100000 "audit1b 20ac-ff")))
       ;; These cost the same on every path. Clean: 6,006 (2a DC), 9,298 (2a AC), 8,866 (2b) and 10,124 (2b, one component per scan).
       ;; The added bytes bring each to 208,866 or more.
       (run-cases! check-added-work-err

@@ -22,14 +22,14 @@
   (def test-m1c-r6-non8-dc-budget () -> i64 (!io)
     (let* ((lim (img/image-default-limits))
            (raw (fx-s4-budget-420))
-           ;; The probe dispatches 6 markers, the full walk has 29, and the scalar quick exit walks 4 before the rows.
+           ;; The probe dispatches 6 markers and the one full walk 29, with and without SIMD.
            (hw (jcol/prog-idct-r5-hw-ok?)) (fee (jpg/jpeg-marker-work))
            (direct4 (fx+ 78400 (fx* 29 fee)))
-           (b4 (if hw (fx+ 78400 (fx* 35 fee)) (fx+ 117031 (fx* 39 fee))))
+           (b4 (if hw (fx+ 78400 (fx* 35 fee)) (fx+ 116854 (fx* 35 fee))))
            (pr4 (unwrap-ok (jth/jpeg-decode-scaled-work raw 4 lim b4) "s4_budget_420 s4 budget"))
            (im4 (car pr4))
            ;; At 1/2 the SIMD whole-frame decoder gives up at the end, and rows pay for that attempt too.
-           (b2 (if hw (fx+ 201544 (fx* 64 fee)) (fx+ 120487 (fx* 39 fee))))
+           (b2 (if hw (fx+ 201544 (fx* 64 fee)) (fx+ 120310 (fx* 35 fee))))
            (pr2 (unwrap-ok (jth/jpeg-decode-scaled-work raw 2 lim b2) "s4_budget_420 s2 budget"))
            (im2 (car pr2)))
       (check-img-dims im4 24 16 3 "s4_budget_420 s4 dims")

@@ -4,6 +4,7 @@
   (import result :as res)
   (import image :as img)
   (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
   (import jpeg_scan :as jscan)
   (import jpeg_thumb :as jth)
   (import jpeg_thumb_geom :as jtg)
@@ -112,13 +113,13 @@
         (for-vals! j ((cat head (cat (empty-ac-scans 1 40 3) eoi)) (cat head (cat (fresh-scans 1 63) eoi)))
           (check (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled j sc mb) "many scans in 1 MB") (unwrap-ok (jth/jpeg-decode-scaled j sc big) "many scans"))
                  (cat "many scans in 1 MB s" (str sc)))))
-      ;; Whole planes come after two walks that gave up: the SIMD decoder at the header, since it does not take this layout, and rows for want of room.
-      ;; The geometry probe and the three walks each pay for the DHT marker and bytes. The walks also build fifty tables.
+      ;; Whole planes come after walks that gave up: with SIMD its decoder at the header, since it does not take this layout, then rows for want of
+      ;; room. The geometry probe and each walk pay for the DHT marker and bytes, and each walk also builds fifty tables.
       ;; Rendering charges each component of the scaled output.
       (let* ((j (cat head (cat (fresh-scans 1 63) eoi))) (tabs (jpg-seg 196 (rep-str (cat (bytes-byte 16) (cat (bytes-byte 1) (rep-byte 16 0))) 50 (strbuf-new 1000))))
              (marker (fx+ (len tabs) (jpg/jpeg-marker-work)))
              (used (lambda ((d str) (sc i64)) -> i64 (match (jth/jpeg-decode-scaled-work d sc mb 536870912) ((res/Ok pr) (fx- 536870912 (cdr pr))) ((res/Err _) -1)))))
-        (check (fx= (fx- (funcall used (cat (sub j 0 2) (cat tabs (sub j 2 (len j)))) 2) (funcall used j 2)) (fx+ marker (fx* 3 (fx+ marker (fx* 50 2336))))) "whole planes pay for the walks before")
+        (check (fx= (fx- (funcall used (cat (sub j 0 2) (cat tabs (sub j 2 (len j)))) 2) (funcall used j 2)) (fx+ marker (fx* (if (jcol/prog-idct-r5-hw-ok?) 3 2) (fx+ marker (fx* 50 2336))))) "whole planes pay for the walks before")
         (check (fx= (fx- (funcall used j 2) (funcall used j 4)) (fx- (fx* 64 3) (fx* 16 3))) "whole planes pay for rendering")))
     0)
 

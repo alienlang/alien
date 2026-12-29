@@ -3,6 +3,7 @@
   (export eob-over-rst test-prog-rows-exact test-prog-rows-odd)
   (import image :as img)
   (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
   (import jpeg_thumb :as jth)
   (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err check-err-sub rep-byte rep-str
                                              jpg-seg bytes-of jpg-dqt16 jpg-dht jpg-dht-1 jpg-sof jpg-sos
@@ -82,9 +83,10 @@
         (check (fx= (fx- (row-spent (funcall put j422) 8) (row-spent j422 8)) (fx+ marker walk)) "tables at 1/8, one walk")
         (check (fx= (fx- (row-spent (funcall put stray) 8) (row-spent stray 8)) (fx+ marker (fx* 2 walk))) "tables at 1/8 after a stray RST, two walks")
         (check (fx= (fx- (row-spent (funcall put wide) 4) (row-spent wide 4)) (fx+ marker walk)) "tables at 1/4 by rows")
-        ;; At 1/2 these DC values leave the range of the SIMD IDCT, so the whole-frame decoder gives up at the very end; without SIMD it does at the header.
+        ;; At 1/2 these DC values leave the range of the SIMD IDCT, so the whole-frame decoder gives up at the very end.
+        ;; Without SIMD it does not start, and the rows make the only walk.
         (check (fx= (fx- (cdr (unwrap-ok (jth/jpeg-decode-scaled-work wide 2 big 536870912) "wide")) (cdr (unwrap-ok (jth/jpeg-decode-scaled-work (funcall put wide) 2 big 536870912) "wide with tables")))
-                    (fx+ marker (fx* 2 walk))) "tables at 1/2 after a whole-frame attempt")))
+                    (fx+ marker (fx* (if (jcol/prog-idct-r5-hw-ok?) 2 1) walk))) "tables at 1/2, a second walk only after a whole-frame attempt")))
     0)
 
 )
