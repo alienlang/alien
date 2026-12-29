@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/a64_audit_mods/far_object.aln -- far loop, object, C11 and entry negatives for a64_audit_test.aln.
 
 (module a64_audit_mods.far_object
-  (export t-neg-far-loop-exit t-checked-profile t-neg-object-rules t-neg-c11-rules t-neg-entry-roles)
+  (export fn-swap t-neg-far-loop-exit t-checked-profile t-neg-object-rules t-neg-c11-rules t-neg-entry-roles)
   (import result :as res)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
@@ -66,7 +66,7 @@
     (and (fx> (len mut) 64) (any-has (au/audit-a64-c11-macho p (om/PLAT-MACOS) mut) want)))
 
   ;; Replace the first `old-w` inside function `fn` of ELF64 `eb` with `new-w`, or "" when it is absent.
-  (def- fn-swap ((eb str) (fn str) (old-w i64) (new-w i64)) -> str
+  (def fn-swap ((eb str) (fn str) (old-w i64) (new-w i64)) -> str
     (let ((sp (elf-fn-span eb fn))) (if (or (equal eb "") (fx< (car sp) 0)) "" (patch-insn-in eb (car sp) (cdr sp) old-w new-w))))
 
   ;; Replace the first `old` in `bs` with the same-length `rep`, or "" when it is absent.
