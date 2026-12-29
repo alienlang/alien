@@ -22,7 +22,10 @@
 ;;;  13. A refused start and a cut are said on standard error.
 ;;;  14. Reading the log in pieces of any size gives the same as reading it at once, also when it is damaged or cut.
 ;;;  15. A replica with files takes a snapshot after 64 MiB of entries, one in memory only after 256 entries.
-;;;  16. A log that is missing or empty although the node has had a term is refused.
+;;;  16. A log that is missing, or has no whole record, although the node has had a term is refused.
+;;;  17. Two damaged places, with a truncation or a vote of the same term as the last record, are refused.
+;;;  18. A leader whose log is closed after a failed snapshot leaves its office, another server leads, and it doesn't stand for
+;;;      election itself. The only server of a cluster goes on for its readers.
 
 (import acr_raft :as raft)
 (import acr_raft_store :as rs)
@@ -246,6 +249,24 @@
     (random-damage dd (at p 0) (at p 1) 1 2000) (random-damage dd (at v 0) (at v 1) 5001 1000) (random-damage dd (at q 0) (at q 1) 9001 1500)
     (refused "three bytes that no append leaves" dd (cat (at p 0) "abc"))))
 
+;; Two damaged places. The first record seems to have 259 voters instead of 3, so that the rest looks like a part of it, and one
+;; more byte behind it is damaged, any one. The log ends with a truncation or with a vote in the term that the node has already.
+(def- two-places ((dir str) (w str) (i i64)) -> i64 (!fs !try)
+  (if (fx>= i (len w)) i
+    (progn (refused (cat "a first record that swallows the rest, and byte " (str i)) dir (flip (flip (flip w 10 8) 36 1) i 1)) (two-places dir w (fx+ i 1)))))
+(def- test-two-places ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/two")) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")) (st (open-store dir)) (me (self)) (dd (cat base "/places")) (_ (sys-mkdir dd))
+         (vote (lambda ((by (? i64))) -> bool (progn (send st (rs/StoreSaveMeta 0 2 by (list 0 1 2) (list 0 1 2) me)) (answer "a term" t)))))
+    (vote nil) (send st (rs/StoreAppend 0 (list (ent 2 1 'put "a" "1" "")) me)) (answer "entry 1" t)
+    (let ((o (len (read-file wal))))
+      (send st (rs/StoreAppend 0 (list (ent 2 2 'put "b" "2" "") (ent 2 3 'put "c" "3" "")) me)) (answer "entries 2 and 3" t)
+      (send st (rs/StoreTruncate 0 2 me)) (answer "a truncation" t)
+      (two-places dd (read-file wal) 62)
+      (vote 1) (close-store st)
+      ;; Entry 1 swallows the rest and has another checksum, and so has the record behind it. Only the vote is left.
+      (let* ((w (read-file wal)) (w1 (cat (sub w 0 o) (sub w (fx- (len w) 54) (len w)))) (a 62)) (check "the vote is the last record" (fx= (bytes-u32be-at w (fx- (len w) 54)) 46))
+        (refused "a vote in the same term behind a damaged entry" dd (flip (flip (flip w1 (fx+ a 1) 95) (fx+ a 4) 1) (fx+ a 35) 95))))))
+
 ;; What no start can tell apart: damage to the last record, which was acknowledged, that looks like an append which never
 ;; finished. The record is lost, and the start says that it has cut something off. This is a limit and not what one wants.
 (def- test-same-look ((dir str) (w str) (before (pair i64 Hist))) -> bool (!fs !try)
@@ -373,6 +394,12 @@
     (let ((c3 (raft/raft-cluster-start 1))) (check "in memory" (and (puts c3) (raft/raft-kv-put c3 "k" v 20000))) (check "in memory: no snapshot" (fx= (snap-of c3) 0)) (raft/raft-cluster-stop c3))))
 
 ;; A term is on disk in the log first. So a log that is missing or empty beside metadata with a term is lost, and not new.
+(def- parts-refused ((st (pid rs/RaftStoreMsg)) (wal str) (w str) (k i64)) -> bool (!fs !actors)
+  (or (fx>= k (len w))
+      (let* ((part (sub w 0 k)) (_ (put-file wal part)))
+        (init-is st (cat "and " (str k) " bytes, which is less than one record") nil)
+        (check "and no byte of them is cut off" (equal (read-file wal) part))
+        (parts-refused st wal w (fx+ k 1)))))
 (def- test-lost-log ((base str)) -> bool (!io !fs !actors !try)
   (let* ((dir (cat base "/lost")) (nd (rs/raft-store-node-dir dir 0)) (wal (cat nd "/wal.bin")) (st (open-store dir)) (me (self)))
     (send st (rs/StoreCloseNode 0 me)) (answer "close node 0" t)
@@ -383,6 +410,7 @@
       (put-file wal "") (init-is st "an empty log of a node with a term is refused" nil)
       (put-file wal (sub w 0 5)) (init-is st "and so is half a header" nil)
       (put-file wal (sub w 0 8)) (init-is st "and a header without a record" nil)
+      (parts-refused st wal w 9)
       (sys-rename wal (cat wal ".gone")) (init-is st "and a missing log" nil)
       (check "no new log is made" (null (sys-stat wal)))
       (put-file wal w) (init-is st "with its log it starts" t))
@@ -403,6 +431,35 @@
     (close-store st)
     (check "every acknowledged entry is there" (equal (at (hist-of (recover-ok "after a rename" nd)) 3) (show-all (append (e 2) (append (e 3) (e 4))) nil)))
     (let ((s2 (rs/raft-store-actor-start dir))) (send s2 (rs/StoreInitNode -1 (list 0 1 2) me)) (recv-match ((rs/StoreRecRes r) (check "a negative node id is refused" (match r ((Ok _) nil) ((Err _) t))))) (close-store s2))))
+
+;; Wait until a server of c other than old leads, ms milliseconds at most; it, or -1.
+(def- other-leader ((c raft/RaftCluster) (old i64) (ms i64)) -> i64 !actors
+  (let ((l (raft/raft-leader c))) (cond ((and (fx>= l 0) (not (fx= l old))) l) ((fx<= ms 0) -1) (t (progn (sleep-ms 20) (other-leader c old (fx- ms 20)))))))
+
+;; Close the log of server i: another file with the same content takes the place of wal.bin, and a snapshot can't replace it.
+(def- close-log-of ((c raft/RaftCluster) (dir str) (i i64)) -> str (!fs !actors)
+  (let* ((nd (rs/raft-store-node-dir dir i)) (wal (cat nd "/wal.bin")))
+    (put-file (cat nd "/other") (read-file wal)) (sys-rename (cat nd "/other") wal) (sys-mkdir (cat wal ".tmp"))
+    (check "a snapshot that fails" (not (raft/raft-snapshot c)))
+    wal))
+
+;; One failed write to the disk of a leader must not stop the cluster: see 18 above.
+(def- test-closed-leader ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/closed")) (c (raft/raft-start-persistent 3 dir)) (_ (check "write a" (raft/raft-kv-put c "a" "1" 9000))) (old (raft/raft-leader c)) (tm (raft/raftnodestate-term (state-of c old))) (tmp (cat (rs/raft-store-node-dir dir old) "/wal.bin.tmp")) (_t (sys-mkdir tmp))
+         (_1 (check "a snapshot that fails, and the log is still good" (not (raft/raft-snapshot c)))) (_s (sleep-ms 300)) (_2 (check "then the leader stays" (and (eq (raft/raftnodestate-role (state-of c old)) 'leader) (fx= (raft/raftnodestate-term (state-of c old)) tm)))) (_u (sys-rename tmp (cat tmp "0")))
+         (wal (close-log-of c dir old)) (new (other-leader c old 9000)))
+    (check "another server leads" (fx>= new 0)) (check "and takes writes" (raft/raft-kv-put c "b" "2" 9000))
+    (check "the old leader leads no more" (not (eq (raft/raftnodestate-role (state-of c old)) 'leader)))
+    (let* ((third (fx- 3 (fx+ old new))) (before (raft/raftnodestate-term (state-of c old))) (_k (raft/raft-kill-node c new)) (_s (sleep-ms 1500)) (st (state-of c old)))
+      (check "it doesn't stand for election" (and (eq (raft/raftnodestate-role st) 'follower) (fx= (raft/raftnodestate-term st) before)))
+      (check "so without it nobody has a majority" (not (eq (raft/raftnodestate-role (state-of c third)) 'leader)))
+      (sys-rename (cat wal ".tmp") (cat wal ".was")) (raft/raft-kill-node c old) (check "it starts again" (raft/raft-restart-node c old))
+      (check "and then there is a leader" (raft/raft-kv-put c "c" "3" 9000)) (check "with every value" (and (equal (raft/raft-kv-get c "a" 5000) "1") (equal (raft/raft-kv-get c "b" 5000) "2"))))
+    (raft/raft-cluster-stop c))
+  (let* ((dir (cat base "/closed1")) (c (raft/raft-start-persistent 1 dir)))
+    (check "write a" (raft/raft-kv-put c "a" "1" 9000)) (close-log-of c dir 0) (check "alone: no write" (not (raft/raft-kv-put c "a" "2" 1000))) (sleep-ms 300)
+    (check "alone: it can still be read" (equal (raft/raft-kv-get c "a" 3000) "1"))
+    (raft/raft-cluster-stop c)))
 
 ;; A second store on the same directory is refused while the first one has it open, and changes nothing. Reading it then
 ;; doesn't cut what the first one may be writing. Afterwards the directory is free again.
@@ -858,6 +915,8 @@
         (test-snapshot-by-size base)
         (test-lost-log base)
         (test-renamed base)
+        (test-two-places base)
+        (test-closed-leader base)
         (test-lock base)
         (test-votes base)
         (test-repair base)
@@ -868,5 +927,5 @@
         (all-small base 3)
         (all-ranges 0)
         (print (cat "PASS t96_acr_raft_wal: cuts=" (str (at n 0)) " flips=" (str (at n 1)) " moves=" (str (at n 2)) " windows=" (str (at n 3))
-                 " snapshots=4 sizes=ok full=ok fullcluster=ok noway=ok middle=4500 bysize=ok lost=ok renamed=ok lock=ok repair=ok failures=ok messages=ok seeds=300 small=162 ranges=4096"))
+                 " snapshots=4 sizes=ok full=ok fullcluster=ok noway=ok middle=4500 bysize=ok lost=ok renamed=ok places=ok closedleader=ok lock=ok repair=ok failures=ok messages=ok seeds=300 small=162 ranges=4096"))
         0))))

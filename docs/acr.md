@@ -40,7 +40,7 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
         says so on standard error and changes no file, since acknowledged entries can be behind it. The other nodes go on.
         Don't start with an empty directory: that node would have forgotten its vote. **To bring one refused node back** while
         the others have a leader:
-        1. Read any key with `raft-kv-get`. When it answers, ask `raft-leader`, and stop the cluster.
+        1. Read a key that you know is there with `raft-kv-get`. When its value comes, ask `raft-leader`, and stop the cluster.
         2. Move the directory of the refused node away, `node-2` for example, and keep it.
         3. Copy the whole directory of the leader to its place, `node-0` to `node-2` for example. Start the cluster.
       - A node can also refuse to start after a power cut, although nothing is lost: when an append broke off that had a whole
@@ -50,8 +50,12 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
         append is cut off although it was acknowledged: zeros from its checksum to the end of the file, or a file that
         has lost its end. The start says how many bytes it cuts off. After a normal stop there should be none, so take the
         message seriously then: the other nodes still have that write, as long as they have no damage too. The same goes for
-        damage with nothing but one truncation behind it, which a node writes when a new leader replaces its last entries: the
-        start cuts both off. Then entries that were replaced can come back on this node, until the leader replaces them again.
+        damage to the length and the checksum of one record with nothing but one truncation behind it, which a node writes when
+        a new leader replaces its last entries: the start cuts both off. Then entries that were replaced can come back on this
+        node, until the leader replaces them again. With more damage than that, a start can cut back to the first damaged record.
+      - When a node can't say any more what is in its `wal.bin`, after a disk error for example, it says so, writes nothing more
+        and doesn't lead: another server takes over. A cluster of one server can still be read. Stop the cluster and start it
+        again when the disk is well.
       - A node takes a snapshot by itself after 256 entries or 64 MiB of them. That shortens `wal.bin`, and holds up writes for
         a moment: 0.2 to 0.7 s with 60 MiB of data on a busy disk. A start reads a log of any length, in pieces, and says so
         when it takes more than 10 seconds.

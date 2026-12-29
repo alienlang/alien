@@ -128,6 +128,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     No node started with a log above 256 MiB. A start reads such a log in pieces now, and the cluster goes on.
   - A start that takes more than 10 seconds goes on and says so. The node used to stay down without a message.
   - A missing or empty `wal.bin` of a node that has had a term is refused. It was taken for a new log.
+  - A leader that can't write its log any more after a disk error leaves its office, and another server takes over. It used to
+    stay leader and refuse every write.
   - `raft-start-persistent` and `raft-store-actor-start` can write to standard error, so their callers need `!io`.
 - **ACR `try-spawn`:** The `__acr_rt_try_spawn` hook returns `nil` at the live actor limit so a caller can decline
   work without unwinding. It needs only `!actors`; ordinary `spawn` still raises at the limit.

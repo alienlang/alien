@@ -26,7 +26,7 @@
     RaftStoreMsg StoreInitNode StoreSaveMeta StoreAppend StoreTruncate StoreSaveSnap
     StoreCloseNode StoreShutdown
     voters-init voters-has voters-add voters-rem parse-node-id map-copy-range map-drop-range
-    raft-store-client-id raft-store-node-dir raft-store-recover-dir raft-store-recover-by raft-store-actor-start)
+    raft-store-closed raft-store-client-id raft-store-node-dir raft-store-recover-dir raft-store-recover-by raft-store-actor-start)
   (import result)
 
   ;; ---------------------------------------------------------------------------
@@ -559,25 +559,14 @@
             ((fx= typ 3) (and (fx= n 9) (fx>= (dec-u60 data (fx+ b0 1)) 0)))
             (t nil))))))
 
-  ;; Verify a contiguous chain of chained-CRC, structurally valid WAL frames from pos to exact EOF n.
-  ;; Returns (cons status remaining-crc-budget) where status is 'found, 'miss, or 'budget-exhausted.
-  (def- valid-frame-chain-p ((data str) (pos i64) (n i64) (prev-crc i64)
-                              (frames i64) (budget i64)) -> (pair sym i64)
-    (cond
-      ((fx= pos n) (cons (if (fx> frames 0) 'found 'miss) budget))
-      ((not (frame-header-plausible-p data pos n)) (cons 'miss budget))
-      (t
-       (let ((rlen (dec-u32 data pos)))
-         (if (fx< budget rlen)
-           (cons 'budget-exhausted 0)
-           (let* ((bstart (fx+ pos 8))
-                  (rend (fx+ bstart rlen))
-                  (rcrc (dec-u32 data (fx+ pos 4)))
-                  (budget1 (fx- budget (if (fx> rlen 0) rlen 1))))
-             (if (and (fx= (wal-body-crc-slice prev-crc rlen data bstart rend) rcrc)
-                      (valid-wal-body-p data bstart rend))
-               (valid-frame-chain-p data rend n rcrc (fx+ frames 1) budget1)
-               (cons 'miss budget1))))))))
+  ;; Whether the plausible frame at pos is whole and continues checksum prev-crc: (status . remaining-crc-budget), where status
+  ;; is 'found, 'miss or 'budget-exhausted. One such frame is enough, whatever is behind it: it was written after a record with
+  ;; that checksum, so that record was finished. A value can't hold one, since the checksum covers the value.
+  (def- next-frame-p ((data str) (pos i64) (prev-crc i64) (budget i64)) -> (pair sym i64)
+    (let* ((rlen (dec-u32 data pos)) (b (fx+ pos 8)) (e (fx+ b rlen)))
+      (cond ((fx< budget rlen) (cons 'budget-exhausted 0))
+            ((and (fx= (wal-body-crc-slice prev-crc rlen data b e) (dec-u32 data (fx+ pos 4))) (valid-wal-body-p data b e)) (cons 'found budget))
+            (t (cons 'miss (fx- budget rlen))))))
 
   ;; Whether the plausible frame at pos belongs to this log, without a word about the checksum in front of it, which can be
   ;; damaged: 'found when the frame behind it continues its checksum. The last frame has none behind it. Then a well-formed
@@ -591,13 +580,9 @@
                         (case (byte data b) (1 (fx>= (dec-u60 data (fx+ b 1)) tm)) (2 (fx> (dec-u32 data (fx+ b 1)) 0)) (else nil)))
                  'found 'miss) budget))
         ((not (frame-header-plausible-p data e n)) (cons 'miss budget))
-        (t (let ((rlen (dec-u32 data e)))
-             (cond ((fx< budget rlen) (cons 'budget-exhausted 0))
-                   ((and (fx= (wal-body-crc-slice (dec-u32 data (fx+ pos 4)) rlen data (fx+ e 8) (fx+ (fx+ e 8) rlen)) (dec-u32 data (fx+ e 4))) (valid-wal-body-p data (fx+ e 8) (fx+ (fx+ e 8) rlen))) (cons 'found budget))
-                   (t (cons 'miss (fx- budget rlen)))))))))
+        (t (next-frame-p data e (dec-u32 data (fx+ pos 4)) budget)))))
 
-  ;; Bounded forward scan for a chain of chained-CRC WAL frames that continues prev-crc and ends at exact EOF n, or for frames
-  ;; that linked-frame-p knows.
+  ;; Bounded forward scan for a frame that continues prev-crc, or for one that linked-frame-p knows.
   (def- has-valid-frame-after-loop ((data str) (pos i64) (n i64) (prev-crc i64) (tm i64)
                                     (crc-budget i64) (steps-left i64)) -> sym
     (cond
@@ -606,7 +591,7 @@
       ((not (frame-header-plausible-p data pos n))
        (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc tm crc-budget (fx- steps-left 1)))
       (t
-       (let* ((r1 (valid-frame-chain-p data pos n prev-crc 0 crc-budget)) (res (if (eq (car r1) 'miss) (linked-frame-p data pos n tm (cdr r1)) r1)))
+       (let* ((r1 (next-frame-p data pos prev-crc crc-budget)) (res (if (eq (car r1) 'miss) (linked-frame-p data pos n tm (cdr r1)) r1)))
          (cond
            ((eq (car res) 'found) 'found)
            ((eq (car res) 'budget-exhausted) 'budget-exhausted)
@@ -979,8 +964,6 @@
            (r (cond
                 ((and (fx< fd 0) (not (fx= fd -2))) (Err (cat "open failed (errno=" (str (fx- 0 fd)) "): " wal-path)))
                 ((fx< size 0) (Err (cat "fstat failed: " wal-path)))
-                ;; A term is in wal.bin before it is in meta.bin, so there was a log.
-                ((and (fx<= size 8) (fx> (at mp 0) 0)) (Err "wal.bin is missing or has no record, but meta.bin says that there was one, so entries are lost. No file is changed"))
                 ((fx= size 0) (Ok (vec acc0 nil 0 nil icrc)))
                 (t (match (read-part fd 0 (if (fx< size 8) size 8))
                      ((Err e) (Err e))
@@ -991,6 +974,8 @@
            (_ (if (fx< fd 0) 0 (fd-close fd))))
       (match r
         ((Err e) (Err e))
+        ;; A term is in wal.bin before it is in meta.bin, so there was a whole record.
+        ((Ok v) :when (and (fx<= (at v 2) 8) (fx> (at mp 0) 0)) (Err "wal.bin is missing or has no whole record, but meta.bin says that there was one, so entries are lost. No file is changed"))
         ((Ok v)
          (match (if (and (at v 3) cut) (truncate-wal-file wal-path (at v 2)) (Ok t))
            ((Err e) (Err e))
@@ -1025,6 +1010,12 @@
   (def- close-wal ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
     (let* ((h1 (close-fd h node-id)) (crcs (storehandles-crcs h1)))
       (if (has crcs node-id) (make-storehandles (storehandles-fds h1) (del crcs node-id)) h1)))
+
+  ;; What StoreAck says when the log of a node is closed until its next start. A replica that hears it can't lead.
+  (def raft-store-closed () -> str "the log is closed")
+  ;; The answer for node-id: ok, or that its log is closed, or why.
+  (def- ack-of ((h StoreHandles) (node-id i64) (ok bool) (why str)) -> RaftStoreReply
+    (StoreAck ok (cond (ok "") ((has (storehandles-fds h) node-id) why) (t (raft-store-closed)))))
 
   ;; Close everything of node-id. The lock goes last.
   (def- close-node-handle ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
@@ -1123,12 +1114,12 @@
                 (match (write-atomic ndir (cat ndir "/wal.bin") wbytes)
                   ;; An error can come behind the rename. Then the open log has no name any more, and nobody can say which of
                   ;; the two a start will find, so nothing may be acknowledged from here on.
-                  ((Err e) (send reply-to (StoreAck nil e)) (if (still-log-p (get (storehandles-fds h) node-id) ndir) h (give-up-log h node-id)))
+                  ((Err e) (let ((h1 (if (still-log-p (get (storehandles-fds h) node-id) ndir) h (give-up-log h node-id)))) (send reply-to (ack-of h1 node-id nil e)) h1))
                   ((Ok _)
                    (let ((new-fd (open-wal-append ndir)))
                      (if (fx< new-fd 0)
                        (let ((h0 (close-wal h node-id)))
-                         (send reply-to (StoreAck nil "reopen wal failed"))
+                         (send reply-to (ack-of h0 node-id nil ""))
                          h0)
                        (let ((h0 (close-wal h node-id)))
                          (send reply-to (StoreAck t ""))
@@ -1184,7 +1175,7 @@
          (send reply-to (StoreAck nil "the log is full"))
          (say-once h nid 1 (cat (raft-store-node-dir data-dir nid) "/wal.bin is full, so a leader with it takes no more writes. It can still be read and started")))
         (t (let ((res (append-entries h nid es)))
-             (send reply-to (StoreAck (car res) (if (car res) "" "wal-append failed")))
+             (send reply-to (ack-of (cdr res) nid (car res) "wal-append failed"))
              (cdr res))))))
 
   ;; Storage actor event loop owning all open WAL descriptors and chain CRCs for one persistent cluster.
@@ -1203,14 +1194,14 @@
                               (encode-meta-file term vf voters base-voters))
                        ((Ok _) t) ((Err _) nil))
                      nil)))
-         (send reply-to (StoreAck ok2 (if ok2 "" "save-meta failed")))
+         (send reply-to (ack-of h1 nid ok2 "save-meta failed"))
          (store-actor-loop data-dir h1)))
       ((StoreAppend nid entries reply-to) (store-actor-loop data-dir (handle-append data-dir h nid entries reply-to)))
       ((StoreTruncate nid keep-idx reply-to)
        (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
               (res (append-chained-frame h nid (encode-wal-truncate prev keep-idx)))
               (ok (car res)))
-         (send reply-to (StoreAck ok (if ok "" "wal-truncate failed")))
+         (send reply-to (ack-of (cdr res) nid ok "wal-truncate failed"))
          (store-actor-loop data-dir (cdr res))))
       ((StoreSaveSnap nid term vf voters sidx sterm svoters skv rem reply-to)
        (store-actor-loop data-dir

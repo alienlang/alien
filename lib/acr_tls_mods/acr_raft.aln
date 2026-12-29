@@ -544,52 +544,57 @@
       (drain-stale-ticks 256)
       rep))
 
-  ;; Extract boolean acknowledgement from a RaftStoreReply (nil on failure or timeout).
-  (def- store-ack-ok ((rep rs/RaftStoreReply)) -> bool (match rep ((rs/StoreAck ok _) ok) (_ nil)))
+  ;; Number of the next request to the store of rt.
+  (def- next-tok ((rt RaftNodeRt)) -> i64 (let ((n (raftnodert-store-seq rt))) (fx+ (if (fx< n 0) (fx- 0 n) n) 1)))
+  ;; Await answer tok of the store: rt with its number and whether it was yes. The number is negative while the log is closed.
+  (def- persisted ((rt RaftNodeRt) (tok i64)) -> (pair RaftNodeRt bool) !actors
+    (match (await-node-store tok 10000)
+      ((rs/StoreAck ok why) (cons (raftnodert-with-store-seq rt (if (equal why (rs/raft-store-closed)) (fx- 0 tok) tok)) ok))
+      (_ (cons (raftnodert-with-store-seq rt tok) nil))))
 
   ;; Persist hard state (term, voted-for, voters, immutable base-voters) synchronously; returns (cons rt ok).
   (def- persist-meta ((rt RaftNodeRt)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
       (if (null store) (cons rt t)
-        (let* ((st (raftnodert-st rt)) (tok (fx+ (raftnodert-store-seq rt) 1)) (me (self))
+        (let* ((st (raftnodert-st rt)) (tok (next-tok rt)) (me (self))
                (nid (raftnodestate-id st)) (term (raftnodestate-term st)) (vf (raftnodestate-voted-for st))
                (vs (raftnodert-voters rt)) (svs (raftnodert-snap-voters rt)))
           (spawn (lambda () (send store (rs/StoreSaveMeta nid term vf vs svs (self))) (store-await-forward me tok 10000)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
+          (persisted rt tok)))))
 
   ;; Persist appended log entries synchronously; returns (cons rt ok). client: a write that a full log may refuse.
   (def- persist-append ((rt RaftNodeRt) (es (list RaftLogEntry)) (client bool)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
       (if (or (null store) (null es)) (cons rt t)
-        (let ((tok (fx+ (raftnodert-store-seq rt) 1)) (nid (raftnodestate-id (raftnodert-st rt)))
+        (let ((tok (next-tok rt)) (nid (raftnodestate-id (raftnodert-st rt)))
               (ws (entries-to-wal es nil)) (me (self)))
           (spawn (lambda () (send store (rs/StoreAppend (if client (rs/raft-store-client-id nid) nid) ws (self))) (store-await-forward me tok 10000)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
+          (persisted rt tok)))))
 
   ;; Persist a conflict truncation record synchronously; returns (cons rt ok).
   (def- persist-truncate ((rt RaftNodeRt) (keep-idx i64)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
       (if (null store) (cons rt t)
-        (let ((tok (fx+ (raftnodert-store-seq rt) 1)) (nid (raftnodestate-id (raftnodert-st rt))) (me (self)))
+        (let ((tok (next-tok rt)) (nid (raftnodestate-id (raftnodert-st rt))) (me (self)))
           (spawn (lambda () (send store (rs/StoreTruncate nid keep-idx (self))) (store-await-forward me tok 10000)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
+          (persisted rt tok)))))
 
   ;; Persist snapshot + compacted WAL atomically; returns (cons rt ok).
   (def- persist-snap ((rt RaftNodeRt)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
       (if (null store) (cons rt t)
-        (let* ((st (raftnodert-st rt)) (tok (fx+ (raftnodert-store-seq rt) 1)) (me (self))
+        (let* ((st (raftnodert-st rt)) (tok (next-tok rt)) (me (self))
                (nid (raftnodestate-id st)) (term (raftnodestate-term st)) (vf (raftnodestate-voted-for st))
                (vs (raftnodert-voters rt)) (sidx (raftnodestate-snapshot-index st)) (sterm (raftnodestate-snapshot-term st))
                (svs (raftnodert-snap-voters rt)) (skv (raftnodestate-snapshot-kv st)) (rem (entries-to-wal (raft-log-entries st) nil)))
           (spawn (lambda () (send store (rs/StoreSaveSnap nid term vf vs sidx sterm svs skv rem (self))) (store-await-forward me tok 10000)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
+          (persisted rt tok)))))
 
   ;; Close a replica's WAL descriptor cleanly on crash simulation.
   (def- persist-close ((rt RaftNodeRt)) -> RaftNodeRt !actors
     (let ((store (raftnodert-store rt)))
       (if (null store) rt
-        (let ((tok (fx+ (raftnodert-store-seq rt) 1)) (nid (raftnodestate-id (raftnodert-st rt))) (me (self)))
+        (let ((tok (next-tok rt)) (nid (raftnodestate-id (raftnodert-st rt))) (me (self)))
           (spawn (lambda () (send store (rs/StoreCloseNode nid (self))) (store-await-forward me tok 10000)) nil)
           (await-node-store tok 10000)
           (raftnodert-with-store-seq rt tok)))))
@@ -601,7 +606,7 @@
     (let ((store (raftnodert-store rt)))
       (if (null store) (cons rt t)
         (let* ((nid (raftnodestate-id (raftnodert-st rt)))
-               (tok (fx+ (raftnodert-store-seq rt) 1))
+               (tok (next-tok rt))
                (rt0 (raftnodert-with-store-seq rt tok))
                (svs0 (raftnodert-snap-voters rt0)) (me (self)))
           (spawn (lambda () (send store (rs/StoreInitNode nid svs0 (self))) (store-await-forward me tok (START-MS))) nil)
@@ -1401,10 +1406,11 @@
            (lidle0 (raftnodert-leader-idle rt))
            (lidle (if (fx< lidle0 100) (fx+ lidle0 1) 100)))
       (case (raftnodestate-role st)
+        ;; A leader whose log is closed can write nothing more, but another server can. Alone it goes on, for its readers.
         ((leader)
          (let ((rt0 (raftnodert-with-leader-idle rt
                       (if (and (fx= (len vs) 1) (rs/voters-has vs (raftnodestate-id st))) 0 lidle))))
-           (leader-round rt0)))
+           (if (and (fx< (raftnodert-store-seq rt) 0) (fx> (len vs) 1)) (raftnodert-with-leader-hint (raftnodert-with-st rt0 (become-follower st)) -1) (leader-round rt0))))
         ((follower candidate)
           (let ((rt0 (raftnodert-with-leader-idle rt lidle)))
             (cond
