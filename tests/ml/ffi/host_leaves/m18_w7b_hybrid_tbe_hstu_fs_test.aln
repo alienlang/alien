@@ -1014,9 +1014,17 @@
     "  (print \"W7B_DIRECT_CABI_OK\") 0)"))
 
 ;; Production, plus only what no object symbol can reach: an always-inline update, the
-;; fork drop and dispatch entry points that compilers clone, and two global addresses.
+;; fork drop and dispatch entry points that compilers clone, and two global addresses. The main
+;; function is static, so the compiler drops what neither these functions nor the table at the end
+;; reach, which is most of the runtime. The table keeps prod-symbols, which the driver calls through
+;; their object symbols.
 (def- prod-wrapper () -> str
+  (cat (prod-source) "\n__attribute__((used)) static const void *const w7b_keep[] = {\n" (addresses (prod-symbols)) "};"))
+(def- addresses ((names (list str))) -> str
+  (if (null names) "" (cat "  (const void *)&" (car names) ",\n" (addresses (cdr names)))))
+(def- prod-source () -> str
   (lines!
+    "__attribute__((unused)) static int alien_ml_rt_disabled_main(int argc, char **argv);"
     "#define main alien_ml_rt_disabled_main"
     "#include \"ext/ml/alien_ml_rt.c\""
     "#undef main"
