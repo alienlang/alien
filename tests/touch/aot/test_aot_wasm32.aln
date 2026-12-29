@@ -740,6 +740,27 @@
       (assert-true (fx= edges 80)
                    (cat "88 helpers carry the pinned direct edge count, got " (str edges))))))
 
+;; n copies of e as the operands of an and, and 5 behind them.
+(def- copies ((n i64) (e str) (sb !strbuf)) -> str (if (fx= n 0) (strbuf-to-str sb) (copies (fx- n 1) e (strbuf-push-str! sb e))))
+(def- compile-wide ((n i64) (e str)) -> wa/WasmAotResult
+  (wa/aot-wasm32-compile-src
+    (cat "(def init () -> i64 0)\n(def- wide (k) (and" (copies n e (strbuf-new 4096)) " 5))\n"
+         "(def update ((s i64) (ev Event)) (cons (wide s) nil))\n(def view ((s i64)) (v-text 1 (default-style) \"ok\"))\n")))
+
+;; A function takes up to 50,000 parameters and locals and 65,535 blocks, and one more is an error in words. An operand that
+;; is no boolean takes a local and a block, a comparison only a block. The function has one parameter.
+(def- test-local-and-block-limits () -> bool !io
+  (let ((refused? (lambda ((r wa/WasmAotResult)) -> bool
+                    (and (fx= (wa/wasm-aot-err-code r) (pids/AM-ERR-VERIFY))
+                         (equal (wa/wasm-aot-err-msg r) "aot_wasm32: function wide needs more than 50000 locals or 65535 nested blocks")))))
+    (assert-true (wa/wasm-aot-ok? (compile-wide 4200 " k")) "4,200 locals")
+    (assert-true (wa/wasm-aot-ok? (compile-wide 49999 " k")) "50,000 locals")
+    (assert-true (funcall refused? (compile-wide 50000 " k")) "50,001 locals are refused")
+    (assert-true (funcall refused? (compile-wide 140000 " k")) "140,001 locals are refused")
+    (assert-true (wa/wasm-aot-ok? (compile-wide 65535 " (= k 0)")) "65,535 blocks")
+    (assert-true (funcall refused? (compile-wide 65536 " (= k 0)")) "65,536 blocks are refused")
+    (assert-true (funcall refused? (compile-wide 140000 " (= k 0)")) "140,000 blocks are refused")))
+
 ;; Entrypoint for test_aot_wasm32.
 (def main () -> i64 !io
   (progn
@@ -755,5 +776,6 @@
     (test-d219-wasm-contracts)
     (test-d219-bool-val-depth)
     (test-helper-closure)
+    (test-local-and-block-limits)
     (print "AOT_WASM32_TESTS_OK")
     0))
