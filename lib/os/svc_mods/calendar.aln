@@ -71,6 +71,10 @@
   (def MAX-TIMERS () -> i64 16)
   (def MAX-LAPS () -> i64 64)
   (def MAX-EVENTS () -> i64 128)
+  ;; Reserve the largest i64 as the exhausted next-id rather than overflowing or recycling.
+  (def- id-available? ((st ClockCalEngine)) -> bool
+    (let ((id (clockcalengine-next-id st)))
+      (and (fx> id 0) (fx< id 1152921504606846975))))
   (def MIN-YEAR () -> i64 -9999)
   (def MAX-YEAR () -> i64 9999)
   (def MIN-DAY-NUM () -> i64 -4371587)
@@ -385,7 +389,8 @@
   ;; Bounded alarm operations (max 32 alarms): add, remove, toggle, snooze, dismiss, and count.
   (def alarm-add ((st ClockCalEngine) (hour i64) (minute i64) (repeat-mask i64) (label str)) -> ClockCalEngine
     (let ((as (clockcalengine-alarms st)))
-      (if (or (fx>= (len as) (MAX-ALARMS)) (fx< hour 0) (fx> hour 23) (fx< minute 0) (fx> minute 59)) st
+      (if (or (not (id-available? st)) (fx>= (len as) (MAX-ALARMS))
+              (fx< hour 0) (fx> hour 23) (fx< minute 0) (fx> minute 59)) st
         (let* ((nid (clockcalengine-next-id st)) (cur-tz (clockcalengine-tz-offset-min st))
                (init? (clockcalengine-clock-init st))
                (seed-loc (if init? (fdiv (+ (clockcalengine-last-epoch-ms st) (* cur-tz 60000)) 60000) 0))
@@ -452,7 +457,8 @@
   ;; Bounded countdown timer operations (max 16 timers): add, remove, start, pause, toggle, and reset.
   (def timer-add ((st ClockCalEngine) (label str) (duration-ms i64)) -> ClockCalEngine
     (let ((ts (clockcalengine-timers st)))
-      (if (or (fx>= (len ts) (MAX-TIMERS)) (fx< duration-ms (MIN-DURATION-MS)) (fx> duration-ms (MAX-DURATION-MS))) st
+      (if (or (not (id-available? st)) (fx>= (len ts) (MAX-TIMERS))
+              (fx< duration-ms (MIN-DURATION-MS)) (fx> duration-ms (MAX-DURATION-MS))) st
         (let* ((nid (clockcalengine-next-id st))
                (tm (make-CountdownTimer nid (sanitize-ascii label 32) duration-ms duration-ms nil nil 0)))
           (clockcalengine-with-timers (clockcalengine-with-next-id st (+ nid 1)) (vec-push ts tm))))))
@@ -537,7 +543,7 @@
                   (color-tag i64)) -> ClockCalEngine
     (let ((es (clockcalengine-events st)))
       (cond
-        ((or (fx>= (len es) (MAX-EVENTS)) (not (valid-civil-date? y m d))
+        ((or (not (id-available? st)) (fx>= (len es) (MAX-EVENTS)) (not (valid-civil-date? y m d))
              (fx< start-min 0) (fx>= start-min 1440) (fx<= end-min start-min) (fx> end-min 1440)
              (fx< recur-kind 0) (fx> recur-kind 2)
              (and has-until (not (valid-civil-date? until-y until-m until-d)))) st)
