@@ -18,6 +18,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The server then doesn't start after a crash in the middle of a WAL write, or, once the WAL is above 256 MiB, even
   after a clean stop. The rows are still in the files, and the guide shows how to get them out. It also said that a
   graceful drain writes a checkpoint, which it doesn't.
+- Compiler regression gates retain full Havlak coverage after its flat-CSR rewrite by checking the exact two LICM
+  register-pressure diagnostics and the allocating `finder-make` PWF diagnostic; any new or changed fallback fails.
+  Wave 2 x86-64 pins preserve the outlined vector-length fixture with `--no-shake` and require exactly one entry
+  length load and a call-free hot loop, rather than failing when the default optimizer inlines the function.
 - `alien-render` applies explicit module exports to `def`, `def-`, `defun` and `defun-local` declarations across all
   nine foreign targets while annotations retain original source heads. Top-level visibility and source views stay
   unchanged. Visibility stays in immutable renderer scope state under a non-string key that cannot collide with

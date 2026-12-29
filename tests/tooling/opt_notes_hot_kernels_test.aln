@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/tooling/opt_notes_hot_kernels_test.aln -- Fail-closed --fail-on-opt-fallback regression gates on hot kernels
-;;; Locks in zero optimization bailouts across verified DSP, FFT, Opus, DB pager, RegCSV, Wasm, Havlak,
-;;; AlienFS, HNSW, and Parquet hot kernels (including imported library bodies),
+;;; Locks in zero optimization bailouts across verified DSP, FFT, Opus, DB pager, RegCSV, Wasm,
+;;; AlienFS, HNSW, and Parquet hot kernels (including imported library bodies), plus the exact full-module
+;;; Havlak census after its flat-CSR rewrite (47 zero-fallback functions and three guarded/cold diagnostics),
 ;;; plus targeted PWF/BW, >=64-fn M4b parallel ro-fns, GPT M1/M2, negative, and -O1/-O2/GC64K parity controls.
 
 (import sh :as sh)
@@ -37,8 +38,67 @@
     (reverse acc)
     (hk-make-jobs (cdr specs) (cons (vec (nth 0 (car specs)) (hk-build-cmd (car specs)) nil nil 90) acc))))
 
-;; Verify every parallel gate result `#(id rc stdout stderr ms)` exited 0 with valid JSON and zero bailouts.
-(def- hk-check-results ((specs (list (list any))) (results (list any)) (passed i64)) -> i64 !io
+;; Collect the exact full-module fallback census, rejecting duplicate function records rather than hiding them in a map.
+(def- hk-fallback-census ((notes vec) (i i64) (seen (map str any))) -> (map str any)
+  (if (fx>= i (vec-len notes))
+    seen
+    (let ((note (at notes i)))
+      (if (equal (get note "kind") "fallback")
+        (let ((fn (get note "function")))
+          (hk-assert (not (has seen fn)) (cat "duplicate Havlak fallback: " fn))
+          (hk-fallback-census notes (fx+ i 1)
+            (put seen fn (vec (get note "pass") (get note "reason_code") (get note "site") (get note "detail")))))
+        (hk-fallback-census notes (fx+ i 1) seen)))))
+
+;; The 2407ab0298 flat-CSR rewrite has the same three diagnostics with its parent compiler and the current one.
+;; Pin every function and site: never suppress a pass or allow an additional fallback anywhere in the module.
+(def- hk-check-havlak ((envelope (map str any))) -> bool
+  (let* ((notes (get envelope "opt_notes"))
+         (census (hk-fallback-census (get notes "notes") 0 (map)))
+         (expected
+           (put (put (put (map)
+             "cfg-to-csr" (vec "licm" "reg_pressure_cap" "ll4#entry_lf0"
+               "dropped=1,op=l.load,dst=l_537_lc0,gp_over=5,fp_over=-14"))
+             "csr-scatter" (vec "licm" "reg_pressure_cap" "entry_lf0"
+               "dropped=1,op=l.load,dst=l_107_lc0,gp_over=5,fp_over=-14"))
+             "find-loops-ecap" (vec "pwf" "proof_killed" "cth_1" "op=call,callee=finder-make"))))
+    (hk-assert (and (fx= (get notes "bailout_count") 3)
+                   (fx= (get notes "target_bailout_count") 3)
+                   (fx= (get notes "checked_functions") 50)
+                   (equal census expected))
+      (cat "Havlak full-module fallback census changed: " (str census)))
+    t))
+
+;; Locate a fallback record for the census fault controls, never mistaking an informational note for a fallback.
+(def- hk-first-fallback ((notes vec) (i i64)) -> i64
+  (cond
+    ((fx>= i (vec-len notes)) -1)
+    ((equal (get (at notes i) "kind") "fallback") i)
+    (t (hk-first-fallback notes (fx+ i 1)))))
+
+;; A mutated census must throw; an exception in the real gate still fails the suite through its outer xa-try.
+(def- hk-census-rejects ((notes (map str any))) -> bool !try
+  (let ((r (xa-try (lambda () (hk-check-havlak (put (map) "opt_notes" notes))))))
+    (not (eq (at r 0) 'ok))))
+
+;; Kill missing, new, duplicate, reclassified, moved-site and aggregate-count faults in the full-module Havlak pin.
+(def- hk-test-census-guards ((envelope (map str any))) -> bool !try
+  (let* ((opts (get envelope "opt_notes"))
+         (notes (get opts "notes"))
+         (i (hk-first-fallback notes 0))
+         (note (at notes i)))
+    (hk-assert
+      (and (hk-census-rejects (put opts "notes" (vec-set notes i (put note "kind" "info"))))
+           (hk-census-rejects (put opts "notes" (vec-set notes i (put note "function" "unexpected-function"))))
+           (hk-census-rejects (put opts "notes" (vec-append notes (vec note))))
+           (hk-census-rejects (put opts "notes" (vec-set notes i (put note "reason_code" "unexpected-reason"))))
+           (hk-census-rejects (put opts "notes" (vec-set notes i (put note "site" "unexpected-site"))))
+           (hk-census-rejects (put opts "bailout_count" 4)))
+      "Havlak census fault control escaped")
+    t))
+
+;; Verify every parallel gate result has valid JSON and zero bailouts, except Havlak's exact full-module census.
+(def- hk-check-results ((specs (list (list any))) (results (list any)) (passed i64)) -> i64 (!io !try)
   (if (or (null specs) (null results))
     passed
     (let* ((name (nth 0 (car specs)))
@@ -48,12 +108,18 @@
            (out (at res 2))
            (err (at res 3))
            (parsed (j/decode out)))
-      (hk-assert (fx= rc 0)
+      (hk-assert (fx= rc (if (equal name "awfy-havlak-all") 2 0))
                  (cat name " (" file ") failed --fail-on-opt-fallback with rc=" (str rc) " out=" out " err=" err))
       (hk-assert (and (pairp parsed) (eq (car parsed) 'ok)) (cat name ": invalid JSON envelope"))
-      (hk-assert (hk-has out "\"target_bailout_count\":0") (cat name ": expected target_bailout_count=0"))
-      (hk-assert (hk-has out "\"bailout_count\":0") (cat name ": expected bailout_count=0"))
-      (print (cat "[PASS] gate: " name " (" file ") -> 0 fallbacks"))
+      (if (equal name "awfy-havlak-all")
+        (progn
+          (hk-check-havlak (cdr parsed))
+          (hk-test-census-guards (cdr parsed))
+          (print (cat "[PASS] gate: " name " (" file ") -> 47 functions with 0 fallbacks; 3 exact guarded/cold diagnostics pinned; 6 census faults rejected")))
+        (progn
+          (hk-assert (hk-has out "\"target_bailout_count\":0") (cat name ": expected target_bailout_count=0"))
+          (hk-assert (hk-has out "\"bailout_count\":0") (cat name ": expected bailout_count=0"))
+          (print (cat "[PASS] gate: " name " (" file ") -> 0 fallbacks"))))
       (hk-check-results (cdr specs) (cdr results) (fx+ passed 1)))))
 
 ;; Hot-kernel regression gate matrix locking in verified PWF and BW root-cause fixes, including imported library bodies.
