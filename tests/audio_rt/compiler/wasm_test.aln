@@ -20,6 +20,7 @@
 (import audio_rt_test_helpers :only (has any-has))
 (import audio_rt_lower_helpers :only (must-lower))
 (import compiler.check_helpers :only (bool-cases fields= must-ok has-all bytes-of))
+(import compiler.fixture_bytes :only (push-repeat-byte!))
 
 ;; Check exact byte sequence equality between string `s` and expected byte list `bs`.
 (def- bytes-eq ((s str) (bs (list i64)) (i i64)) -> bool
@@ -355,6 +356,86 @@
         ((sec 5 (list 1 2 1 1))) ((sec 5 (list 1 4 1))) ((sec 14 nil)) ((sub ty 0 5))
         ((sec 11 (list 1 1 65 0 11 0))) ((sec 11 (list 1 0 65 0 11 1)))))))
 
+;; True when `xs` holds a `WiOp` with core opcode `want`.
+(def- has-op-in ((xs (list wd/WInsn)) (want i64)) -> bool
+  (cond ((null xs) nil) ((op-p (car xs) want) t) (t (has-op-in (cdr xs) want))))
+
+;; Find the `WasmData` at linear offset `want` in `ds`.
+(def- find-seg ((ds (list we/WasmData)) (want i64)) -> (? we/WasmData)
+  (cond ((null ds) nil) ((fx= (we/wasmdata-offset (car ds)) want) (car ds))
+        (t (find-seg (cdr ds) want))))
+
+;; Golden pins for type, section, export, layout, and the `ANDNOT` SIMD opcode the base table omitted.
+(def- t-wasm-const-pins () -> bool
+  (and (fields= ((we/WT-VOID) 64) ((we/WT-I32) 127) ((we/WT-I64) 126) ((we/WT-F32) 125)
+               ((we/WT-F64) 124) ((we/WT-V128) 123)
+               ((we/SEC-TYPE) 1) ((we/SEC-FUNC) 3) ((we/SEC-MEM) 5)
+               ((we/SEC-EXPORT) 7) ((we/SEC-CODE) 10) ((we/SEC-DATA) 11)
+               ((we/EXP-FUNC) 0) ((we/EXP-MEM) 2)
+               ((we/SIMD-V128-ANDNOT) 79))
+       (fields= ((wl/WASM-PAGE-BYTES) 65536) ((wl/WASM-GUARD-BYTES) 16)
+                ((wl/WASM-MAX-ADDR) 134217728) ((wl/WASM-MAX-PAGES) 2048) ((wl/WASM-MAX-ALIGN) 4096))))
+
+;; Extra emitter bytes and long-name LEB length the base suite never pinned.
+(def- t-wasm-encoding-pins () -> bool
+  (and (bytes-are (code-str (we/sb-i32-c! (strbuf-new 8) 0)) (list 65 0))
+       (bytes-are (code-str (we/sb-i32-c! (strbuf-new 8) -1)) (list 65 127))
+       (bytes-are (code-str (we/sb-i64-c! (strbuf-new 8) 0)) (list 66 0))
+       (bytes-are (code-str (we/sb-f32-c! (strbuf-new 8) 0)) (list 67 0 0 0 0))
+       (bytes-are (code-str (we/sb-f64-c! (strbuf-new 8) 0)) (list 68 0 0 0 0 0 0 0 0))
+       (bytes-are (code-str (we/sb-nop! (strbuf-new 8))) (list 1))
+       (bytes-are (code-str (we/sb-else! (strbuf-new 8))) (list 5))
+       (bytes-are (code-str (we/sb-end! (strbuf-new 8))) (list 11))
+       (bytes-are (code-str (we/sb-ret! (strbuf-new 8))) (list 15))
+       (bytes-are (code-str (we/sb-drop! (strbuf-new 8))) (list 26))
+       (bytes-are (code-str (we/sb-v128-c-u32x4! (strbuf-new 32) 1 2 3 4))
+                  (list 253 12 1 0 0 0 2 0 0 0 3 0 0 0 4 0 0 0))
+       ;; A 200-byte name prefixes as LEB128 200 == [200, 1], not one byte.
+       (bytes-are (sub (we/wasm-name (strbuf-to-str (push-repeat-byte! (strbuf-new 256) 97 200))) 0 2) (list 200 1))))
+
+;; Omitted SIMD decoder lanes: load/store-lane and splat-zero loads decode as unknown, 256 stays unknown.
+(def- t-wasm-dec-edges-extra () -> bool
+  (and (bool-cases decodes-to
+         ((list 253 84 0 0 99) (list (wd/WiUnknown 253)))
+         ((list 253 91 0 0 99) (list (wd/WiUnknown 253)))
+         ((list 253 92 0 0) (list (wd/WiUnknown 253)))
+         ((list 253 93 0 0) (list (wd/WiUnknown 253))))
+       (body-refused (list 253 84 64 0 99))))
+
+;; True when emitted `process` for fixture with expression `e` holds opcode `want` and never `ban`.
+(def- opcheck ((e ir/Expr) (want i64) (ban i64)) -> bool
+  (must-ok (ew/emit-wasm (fixture-prog "adsp_opcheck" nil e nil nil) nil)
+    (lambda ((bs str)) -> bool
+      (must-ok (wd/decode-module bs)
+        (lambda ((dm wd/DecMod)) -> bool
+          (let ((fn (nth-func (wd/decmod-funcs dm) (find-export-fn (wd/decmod-exports dm) "process"))))
+            (if (null fn) nil (let ((ins (wd/decfunc-insns fn)))
+                                 (and (has-op-in ins want) (not (has-op-in ins ban)))))))))))
+
+;; Operator emission: scalar `FAdd`/`FSub`/`FMul`/`FDiv` must land on distinct core opcodes.
+(def- t-wasm-op-emission () -> bool
+  (and (opcheck (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-ADD) (we/OP-F32-SUB))
+       (opcheck (ir/XFBin (ir/FSub) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-SUB) (we/OP-F32-ADD))
+       (opcheck (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-MUL) (we/OP-F32-DIV))
+       (opcheck (ir/XFBin (ir/FDiv) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)) (we/OP-F32-DIV) (we/OP-F32-MUL))))
+
+;; Param-meta (32 bytes) and bank-meta (16 bytes) segments carry exact lengths.
+(def- t-wasm-meta-strides ((p sc/Program)) -> bool
+  (let* ((wql (wl/wasm-layout-of p)) (ds (wl/wasm-const-datas p wql))
+         (po (wl/wasmmemlayout-param-meta-off wql)) (bo (wl/wasmmemlayout-bank-meta-off wql))
+         (np (len (sc/program-params p))) (nb (len (sc/program-banks p)))
+         (ps (find-seg ds po)) (bs (find-seg ds bo)))
+    (and (if (fx= np 0) (and (fx= po -1) (null ps)) (fx= (len (we/wasmdata-bytes (or ps (we/make-wasmdata 0 "")))) (fx* np 32)))
+         (if (fx= nb 0) (and (fx= bo -1) (null bs)) (fx= (len (we/wasmdata-bytes (or bs (we/make-wasmdata 0 "")))) (fx* nb 16)))
+         (fx= (wl/wasm-bank-l2p-addr wql 999) -1))))
+
+;; Layout ceiling and guard: total at the ceiling, page count over, and guard below must all fail.
+(def- t-wasm-layout-ceiling ((w wl/WasmMemLayout) (cb i64) (cby i64) (aux i64) (sby i64) (tot i64) (pgs i64)) -> bool
+  ;; Byte ceiling is isolated with pages at max (2048 covers 2^27), so only `tot < MAX-ADDR` fails.
+  (and (any-has (wl/wasm-layout-violations (must-lower (kw1/w1-gain-mix-graph nil)) (wml-with w cb cby aux sby (wl/WASM-MAX-ADDR) (wl/WASM-MAX-PAGES))) "2^27")
+       (any-has (wl/wasm-layout-violations (must-lower (kw1/w1-gain-mix-graph nil)) (wml-with w cb cby aux sby tot (fx+ (wl/WASM-MAX-PAGES) 1))) "page limit")
+       (any-has (wl/wasm-layout-violations (must-lower (kw1/w1-gain-mix-graph nil)) (wml-with w 8 cby aux sby tot pgs)) "const_base")))
+
 ;; Copy a layout while replacing only its const, aux, slab-size, total, and page fields.
 (def- wml-with ((w wl/WasmMemLayout) (cbase i64) (cbytes i64) (aux i64) (sbytes i64) (tot i64) (pgs i64))
     -> wl/WasmMemLayout
@@ -379,7 +460,9 @@
          (wml-bad-cbase (wml-with w 17 16 aux sby tot pgs))
          (wml-bad-aux (wml-with w cb 64 cb sby tot pgs))
          (wml-neg-slab (wml-with w cb cby aux -16 tot pgs))
-         (ok (and (opcodes-ok) (emitters-ok) (template-edges-ok) (insn-edges-ok) (sections-ok)
+         (ok (and (opcodes-ok) (emitters-ok) (template-edges-ok) (insn-edges-ok) (sections-ok) (t-wasm-const-pins) (t-wasm-encoding-pins)
+                  (t-wasm-dec-edges-extra) (t-wasm-op-emission) (t-wasm-meta-strides gm-u) (t-wasm-meta-strides bq-u)
+                  (t-wasm-layout-ceiling w cb cby aux sby tot pgs)
                   ;; Canonical LEB128 checks, including UINT32_MAX and the -1 guard.
                   (bool-cases (lambda ((v i64) (bs (list i64))) -> bool (bytes-are (we/u32-leb v) bs))
                     (0 (list 0)) (127 (list 127)) (128 (list 128 1)) (624485 (list 229 142 38))
