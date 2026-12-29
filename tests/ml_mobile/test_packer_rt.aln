@@ -13,6 +13,7 @@
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
+(import packer_boundaries :as pb)
 (import common.mlm_suite_pool :as pool)
 (import result :as res)
 (import sh :as sh)
@@ -23,6 +24,7 @@
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
         (cons "rt-al" (list "tests/ml_mobile/runtime/rt_runtime_alien.aln"))
+        (cons "packer-leaf-boundaries" (list "tests/ml_mobile/runtime/packer_leaf_boundaries.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "size-report-par" (list "tests/ml_mobile/test_size_report_par.aln"))
         (cons "models-json" (list "bench/ml_mobile/models.json"))))
@@ -1452,6 +1454,27 @@
       (t (print "[PASS] K-quant A8_256 (276 B) pack, 97-layer mixed-rep group planning, 8000-KV tail-rec merge sort, and out-dir refusal")
          0))))
 
+;; Compile and call the actual shipping validator module, not the older standalone slice leaves.
+(def- test-packer-leaf-boundaries ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (tc/find-clang) (sh/sys-which "cc"))) (tgt (tc/host-alien-target)))
+    (if (or (null cc) (equal tgt ""))
+      (progn (print (if (null cc) "[SKIP] packer leaf boundaries: clang and cc not found"
+                       "[SKIP] packer leaf boundaries: unsupported host target for Alien native object link"))
+             (tc/skip-mark))
+      (let* ((obj (tc/ship-validators tgt (cat dir "/ampk_validate_plan_s.o"))) (caller (cat dir "/packer_leaf_boundaries.o"))
+             (exe (cat dir "/packer_leaf_boundaries"))
+             (compiled (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                                         "--target" tgt "--file" (input-of "packer-leaf-boundaries") "--out-obj" caller) ""))
+             (linked (if (fx= (at compiled 0) 0) (sh/exec-cmd (list cc caller obj "-o" exe) "") compiled)))
+        (if (not (fx= (at linked 0) 0))
+          (progn (print-err (cat "[FAIL] packer leaf boundary build: " (at linked 1) (at linked 2))) 1)
+          (let ((r (sh/exec-cmd (list exe) "")))
+            (if (equal (at r 1) "") nil (print (s/trim-right (at r 1))))
+            (if (equal (at r 2) "") nil (print-err (s/trim-right (at r 2))))
+            (if (and (fx= (at r 0) 0)
+                     (equal (s/trim (at r 1)) "[PASS] packer leaf boundaries: strided overlap, 48-bit ends and workspace cap")) 0
+              (progn (print-err (cat "[FAIL] packer leaf boundaries: caller exited " (str (at r 0)))) 1))))))))
+
 ;; Preserve child diagnostics and verdicts on their original streams, counting only explicit skips.
 (def- report-size-lines ((lines (list str)) (err bool) (skips i64)) -> i64 !io
   (if (null lines) skips
@@ -1474,8 +1497,9 @@
           (cond
             ((and (equal id "checks") (null inputs))
              (let* ((gaps (test-planner-gaps))
-                    (fails (fx+ (car gaps) (fx+ (test-planner-numerics)
-                             (fx+ (test-models-json) (fx+ (test-stream-xxh64) (test-gguf-negatives)))))))
+                    (fails (fx+ (pb/run) (fx+ (test-packer-leaf-boundaries dir)
+                             (fx+ (car gaps) (fx+ (test-planner-numerics)
+                               (fx+ (test-models-json) (fx+ (test-stream-xxh64) (test-gguf-negatives)))))))))
                (fx+ fails (fx* (tc/skip-mark) (cdr gaps)))))
             ((and (equal id "size-report") (null inputs))
              (let* ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" (input-of "size-report-par")) ""))

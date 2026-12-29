@@ -1,0 +1,111 @@
+;;; Exact packer boundary witnesses. Expected layouts and wire limits are literal, not a shadow planner.
+(module packer_boundaries
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_plan_check :as pc)
+  (import ml_mobile.packer_plan :as pp)
+  (export run)
+
+  ;; Report actual integer values and continue so independent failures remain visible.
+  (def- expect-i64 ((label str) (got i64) (want i64)) -> i64 !io
+    (if (fx= got want) 0
+      (progn (print-err (cat "[FAIL] packer boundary " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Optional error strings preserve the distinction between success and rejection.
+  (def- expect-str ((label str) (got (? str)) (want (? str))) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] packer boundary " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Compare the complete integer layout, including region end and emitted ID order.
+  (def- expect-list ((label str) (got (list i64)) (want (list i64))) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] packer boundary " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Read the public placement result without treating a rejected plan as a layout.
+  (def- layout ((reqs (list pp/BufReq))) -> (list i64)
+    (let* ((r (pp/plan-static-buffers reqs)) (p (cdr (cdr r))))
+      (if (and (car r) (not (null p)))
+        (cons (pp/placedplan-region p) (offsets (pp/placedplan-buffers p))) (cons -1 nil))))
+
+  ;; Preserve emitted ID order when comparing the complete offset list.
+  (def- offsets ((bs (list af/AmpkBuffer))) -> (list i64)
+    (if (null bs) nil (cons (af/ampkbuffer-offset (car bs)) (offsets (cdr bs)))))
+
+  ;; Singleton alignment has no collision to hide a missing padded region end.
+  (def- singletons () -> i64 !io
+    (fx+ (expect-list "singleton 65 B / 64 B alignment" (layout (list (pp/make-bufreq 0 nil 65 6 0 0))) '(128 0))
+         (fx+ (expect-list "singleton exact 64 B" (layout (list (pp/make-bufreq 0 t 64 6 0 0))) '(64 0))
+              (expect-list "singleton maximum alignment" (layout (list (pp/make-bufreq 0 t 1 16 0 0))) '(65536 0)))))
+
+  ;; Inclusive live endpoints forbid reuse at time 2; time 3 is the first reusable instant.
+  (def- lifetimes () -> i64 !io
+    (fx+ (expect-list "tiny inclusive live endpoint" (layout (list (pp/make-bufreq 0 nil 64 6 0 2)
+                                                                 (pp/make-bufreq 1 nil 64 6 2 3))) '(128 0 64))
+      (fx+ (expect-list "tiny reversed inclusive live endpoint" (layout (list (pp/make-bufreq 0 nil 64 6 2 3)
+                                                                            (pp/make-bufreq 1 nil 64 6 0 2))) '(128 0 64))
+        (fx+ (expect-list "tiny expired interval reuse" (layout (list (pp/make-bufreq 0 nil 64 6 0 2)
+                                                                    (pp/make-bufreq 1 nil 64 6 3 3))) '(64 0 0))
+             (expect-list "persistent ignores live endpoints" (layout (list (pp/make-bufreq 0 t 64 6 0 0)
+                                                                           (pp/make-bufreq 1 nil 64 6 3 3))) '(128 0 64))))))
+
+  ;; A dead left block and live right block leave an exactly 64-byte gap at zero.
+  ;; Three requests select the list path; five select the vector path with no common live instant.
+  (def- touching-gap ((large bool)) -> (list i64)
+    (layout (append (list (pp/make-bufreq 0 nil 64 6 0 0) (pp/make-bufreq 1 nil 64 6 0 2)
+                         (pp/make-bufreq 2 nil 64 6 1 1))
+                    (if large (list (pp/make-bufreq 3 nil 64 6 3 3) (pp/make-bufreq 4 nil 64 6 4 4)) nil))))
+
+  ;; Invalid requests must return the documented error and no partially built plan.
+  (def- rejected ((label str) (req pp/BufReq) (why str)) -> i64 !io
+    (let ((r (pp/plan-static-buffers (list req))))
+      (fx+ (expect-list (cat label " rejection and empty plan")
+                       (list (if (car r) 1 0) (if (null (cdr (cdr r))) 1 0)) '(0 1))
+           (expect-str label (car (cdr r)) why))))
+
+  ;; Pin the exact 48-bit end, as well as overflow caused only by alignment headroom.
+  (def- request-limits () -> i64 !io
+    (fx+ (rejected "zero size" (pp/make-bufreq 0 nil 0 6 0 0) "buffer size out of range (1 .. 2^48-1)")
+      (fx+ (rejected "reversed live interval" (pp/make-bufreq 0 nil 64 6 2 1) "invalid buffer live interval")
+        (fx+ (expect-list "last representable byte" (layout (list (pp/make-bufreq 0 t 281474976710655 0 0 0))) '(281474976710655 0))
+          (rejected "alignment reaches 2^48" (pp/make-bufreq 0 t 281474976710655 6 0 0)
+                    "static slab region size overflows 2^48")))))
+
+  ;; Build count-limit fixtures by sharing immutable records; no weight allocation is involved.
+  (def- buffers ((n i64) (acc (list af/AmpkBuffer))) -> (list af/AmpkBuffer)
+    (if (fx= n 0) acc (buffers (fx- n 1) (cons (af/make-ampkbuffer nil 0 1 0) acc))))
+
+  ;; A u16 count accepts 65535 and rejects 65536 before any truncated header is emitted.
+  (def- wire-counts () -> i64 !io
+    (let* ((bs (buffers 65535 nil)) (over (cons (af/make-ampkbuffer nil 0 1 0) bs))
+           (wire (af/memplan-section 1 bs nil)))
+      (fx+ (if (fx< (len wire) 16)
+             (progn (print-err (cat "[FAIL] packer boundary MEMPLAN maximum count header: expected at least 16 bytes, got " (str (len wire)))) 1)
+             (expect-list "MEMPLAN maximum count header" (list (ad/u16 wire 8) (len wire)) '(65535 2097136)))
+        (fx+ (expect-str "MEMPLAN count overflow error" (af/memplan-error 1 over nil) "too many buffers or roles for their u16 counts")
+             (expect-i64 "MEMPLAN count overflow emits no bytes" (len (af/memplan-section 1 over nil)) 0)))))
+
+  ;; Offsets fit 48 bits, not the wider u64 field used to serialize them.
+  (def- wire-offsets () -> i64 !io
+    (let* ((good (list (af/make-ampkview 0 0 281474976710655 4 4 1)))
+           (bad (list (af/make-ampkview 0 0 281474976710656 4 4 1))))
+      (fx+ (expect-str "PLAN maximum view offset" (af/plan-error nil good nil) nil)
+           (expect-str "PLAN view offset overflow" (af/plan-error nil bad nil) "a view field does not fit its width"))))
+
+  ;; Only META is needed for role-size. Pin Q8 block scales, both K/V, layers, heads and source rows.
+  (def- kv-prefix ((fmt i64)) -> str
+    (bytes-concat (list (ad/zeros 676) (ad/le32 3) (ad/zeros 16) (ad/le32 2) (ad/le32 64)
+                        (ad/zeros 12) (ad/le32 fmt) (ad/zeros 8) (ad/le32 5) (ad/zeros 420))))
+
+  ;; Unequal nonunit dimensions make a dropped factor observable; Q8_0 uses 34 B per 32 values.
+  (def- kv-sizes () -> i64 !io
+    (fx+ (expect-i64 "Q8 KV-cache exact size" (pc/role-size (kv-prefix 8) 8) 4080)
+         (expect-i64 "F16 KV-cache exact size" (pc/role-size (kv-prefix 1) 8) 7680)))
+
+  ;; All checks run even after an earlier mismatch so each planted fault has its own diagnostic.
+  (def run () -> i64 !io
+    (let ((fails (fx+ (singletons) (fx+ (lifetimes) (fx+ (request-limits)
+                  (fx+ (expect-list "tiny exact transient gap" (touching-gap nil) '(128 0 64 0))
+                    (fx+ (expect-list "vector exact transient gap" (touching-gap t) '(128 0 64 0 0 0))
+                      (fx+ (wire-counts) (fx+ (wire-offsets) (kv-sizes))))))))))
+      (if (fx= fails 0) (print "[PASS] packer boundaries: exact padding, inclusive liveness, touching gaps, 48-bit limits, u16 counts and KV sizes") nil)
+      fails)))
