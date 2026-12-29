@@ -85,20 +85,40 @@
       (let ((new (cat under "w28_" (car names))))
         (cat "\t.globl " new "\n\t.set " new ", " under (car names) "\n" (aliases (cdr names) under)))))
 
-  ;; Compile the runtime under trapping UBSan and give its private entry points external linkage. Inlining
-  ;; stays off, or the single-caller shutdown functions would have no body of their own.
-  (def- build-runtime! ((ub (pair str (list str))) (obj str) (flags (list str)) (macho bool)) -> str !exec
-    (let ((asm (cat obj ".s")))
-      (step! "compile the runtime"
-             (append (list (car ub) "-std=c11" "-O1" "-g" "-fno-inline" "-ffp-contract=off" "-fno-fast-math"
-                           "-Wall" "-Wextra" "-Werror")
-                     (cdr ub) flags
-                     (list "-Dmain=rt_daemon_main" "-I." "-Iext/ml" "-S" "ext/ml/alien_ml_rt.c" "-o" asm)))
-      ;; The assembly text can be larger than an Alien string.
-      (step! "append aliases"
-             (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (aliases (private-syms) (if macho "_" "")) asm))
-      (step! "assemble the runtime" (list (car ub) "-c" asm "-o" obj))
-      obj))
+  ;; objcopy --redefine-sym arguments renaming each private symbol X to w28_X.
+  (def- redefine-args ((names (list str))) -> (list str)
+    (if (null names) nil
+      (append (list "--redefine-sym" (cat (car names) "=w28_" (car names))) (redefine-args (cdr names)))))
+
+  ;; objcopy --globalize-symbol arguments exposing each renamed w28_X symbol.
+  (def- globalize-args ((names (list str))) -> (list str)
+    (if (null names) nil
+      (cons (cat "--globalize-symbol=w28_" (car names)) (globalize-args (cdr names)))))
+
+  ;; Compile the runtime under trapping UBSan (-O1 keeps full UBSan including object-size; inlining stays off so
+  ;; single-caller shutdown functions keep bodies) and give its private entry points external w28_* linkage. On ELF
+  ;; with objcopy, compile directly with -c to .o and publish symbols in two objcopy passes (portable across GNU
+  ;; objcopy and llvm-objcopy), avoiding a ~200 MB .s text round-trip whose integrated-assembler pass stalls Clang 18;
+  ;; on macOS or without objcopy, append .globl/.set aliases to .s and assemble.
+  (def- build-runtime! ((ub (pair str (list str))) (obj str) (flags (list str)) (macho bool)) -> str (!fs-ro !exec)
+    (let ((oc (if macho nil (sh/which "objcopy")))
+          (base (append (list (car ub) "-std=c11" "-O1" "-g" "-fno-inline" "-ffp-contract=off" "-fno-fast-math"
+                              "-Wall" "-Wextra" "-Werror")
+                        (cdr ub) flags
+                        (list "-Dmain=rt_daemon_main" "-I." "-Iext/ml"))))
+      (if (stringp oc)
+        (progn
+          (step! "compile the runtime" (append base (list "-c" "ext/ml/alien_ml_rt.c" "-o" obj)))
+          (step! "rename runtime symbols" (cons (str oc) (append (redefine-args (private-syms)) (list obj))))
+          (step! "globalize runtime symbols" (cons (str oc) (append (globalize-args (private-syms)) (list obj))))
+          obj)
+        (let ((asm (cat obj ".s")))
+          (step! "compile the runtime" (append base (list "-S" "ext/ml/alien_ml_rt.c" "-o" asm)))
+          ;; The assembly text can be larger than an Alien string.
+          (step! "append aliases"
+                 (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (aliases (private-syms) (if macho "_" "")) asm))
+          (step! "assemble the runtime" (list (car ub) "-c" asm "-o" obj))
+          obj))))
 
   ;; Compile the shared trace_cell and frame_trace_driver objects once for reuse across plain and PTX traces.
   (def build-shared-trace-objs! ((alien str) (verifier str) (tmp str)) -> (pair str str) !exec
