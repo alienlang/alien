@@ -1,0 +1,67 @@
+;;; tests/ml/c_runtime/c_access.aln
+;;; Reads and writes structs of the C runtime by the names of their types and members. build_tool.aln writes the module c_facts with
+;;; the offset and size of every name that a program uses, so a name that the runtime does not have fails the build.
+;;; Members are read unsigned at their own width, and an address keeps all of its 64 bits.
+
+(module c_runtime.c_access
+  (import c_facts :only (c-facts))
+  (export size-of width-of const get get-int item put! global symbol load store! write-text! hook)
+  (import w18_pure_drivers.driver_kit :only (hook-chk!))
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+  ;; Number i of the fact called nm.
+  (def- fact ((nm any) (i i64)) -> int
+    (let ((r (assoc nm (c-facts)))) (if (null r) (error (cat "the C runtime has no " (str nm))) (nth i r))))
+
+  ;; (size-of "Type"): its bytes.
+  (defmacro size-of (nm) (fact nm 1))
+  ;; (width-of "Type.member"): the bytes of a member.
+  (defmacro width-of (nm) (fact nm 2))
+  ;; (const "NAME"): value of an enumerator.
+  (defmacro const (nm) (fact nm 1))
+  ;; (get p "Type.member"): that member of the struct at p, unsigned.
+  (defmacro get (p nm) (list 'load p (fact nm 1) (fact nm 2)))
+  ;; (get-int p "Type.member"): a member of type int.
+  (defmacro get-int (p nm) (if (= (fact nm 2) 4) (list 'ffi-read-i32 p (fact nm 1)) (error (cat (str nm) " is no int"))))
+  ;; (item p "Type.member" i): its address, or that of the element i places on. "Type.member[0]" is the first element of an array.
+  (defmacro item (p nm &rest i)
+    (if (null i) (list '+ p (fact nm 1)) (list '+ (list '+ p (fact nm 1)) (list '* (fact nm 2) (car i)))))
+  ;; (put! p "Type" "member" value ...): stores each value and gives p. A value may be negative.
+  (defmacro put! (p type &rest xs) (stored p type xs))
+  (def- stored ((p any) (type str) (xs (list any))) -> any
+    (if (null xs) p
+      (let ((nm (cat type "." (str (car xs))))) (stored (list 'store! p (fact nm 1) (fact nm 2) (nth 1 xs)) type (cdr (cdr xs))))))
+
+  ;; Loads w bytes at p + off.
+  (def load ((p int) (off i64) (w i64)) -> int !ffi
+    (case w
+      ((1) (ffi-read-u8 p off)) ((2) (ffi-read-u16 p off)) ((4) (ffi-read-u32 p off)) ((8) (ffi-read-u64 p off))
+      (else (error "c_access: the member is no number"))))
+  ;; Stores the low w bytes of v there and returns p.
+  (def store! ((p int) (off i64) (w i64) (v int)) -> int !ffi
+    (case w
+      ((1) (ffi-write-u8 p off (mod v 256)))
+      ((4) (ffi-write-i32 p off (if (> v 2147483647) (- v 4294967296) v)))
+      ((8) (ffi-write-u64 p off (u64 v)))
+      (else (error "c_access: the member is no number")))
+    p)
+
+  ;; Writes a C string into room bytes at p, and returns p.
+  (def write-text! ((p int) (room i64) (text str)) -> int !ffi
+    (hook-chk! (cat "room for " text) (fx< (len text) room))
+    (ffi-write-bytes p room text)
+    (ffi-write-u8 p (len text) 0)
+    p)
+
+  ;; Address of the symbol nm of this program, or 0.
+  (def symbol ((nm str)) -> int !ffi (c-dlsym (c-dlopen 0 2) nm))
+  ;; Address of variable prod_NAME of the runtime. A thread-local one belongs to the calling thread.
+  (def global ((nm str)) -> int !ffi
+    (let ((p (symbol nm))) (if (= p 0) (error (cat "the program does not export " nm)) p)))
+
+  ;; (hook f type ...): a C function pointer to the Alien function f with parameters of these types, which returns a status.
+  (defmacro hook (f &rest types) (list 'ffi-callback f (named types '(a b c d e f g h i j k l m n o p)) '-> 'i32))
+  (def- named ((types (list any)) (names (list any))) -> (list any)
+    (if (null types) nil (cons (list (car names) (car types)) (named (cdr types) (cdr names))))))

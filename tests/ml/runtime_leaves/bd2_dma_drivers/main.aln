@@ -1,0 +1,37 @@
+;;; Drives the SHM DMA paths of the C runtime, hashes every driver call and all memory of the reducers, and prints the number of calls and
+;;; the hash. m18_bd2_dma_ops_fs_test.aln builds and runs it and knows the hashes.
+;;; usage: main <first world size> <last world size> <rounds with a failing call, or 0> <whether to run the reducers> [tagged]
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import dma_state :as d)
+(import sweep :as sweep)
+(import reducers :as reducers)
+(import programs :as programs)
+(import events :as events)
+(import peers :as peers)
+
+(extern-c c-hash "dma_hash" () -> u64)
+(extern-c c-calls "dma_calls" () -> i64)
+(extern-c c-refused "dma_refused" () -> i64)
+
+(def- hex ((v int)) -> str
+  (let ((i (k/low32 (mod v 16)))) (cat (if (< v 16) "" (hex (/ v 16))) (sub "0123456789abcdef" i (fx+ i 1)))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (number (lambda ((i i64)) -> i64 (or (string-to-number (nth i av)) 0))) (lo (number 1)) (hi (number 2)) (rounds (number 3)))
+    (k/chk! "usage" (fx>= (len av) 5))
+    (k/scope
+      (d/make-cells!)
+      (let ((x (sweep/make-session! hi (if (equal (nth 5 av) "tagged") 180 0) (d/yes (fx> rounds 0)))))
+        (d/with-owner (sweep/sweep-st x) (lambda () -> any (k/times (_round 0 (if (fx= rounds 0) 1 rounds)) (sweep/sweep-worlds x lo hi))))
+        (if (fx= (number 4) 0) nil
+          (progn (k/times (w lo (fx+ hi 1)) (reducers/run-workers w)) (reducers/check-worker-faults)))
+        (k/times (w 2 9) (k/times (r 0 w) (programs/check-programs w r)))
+        (programs/check-bounds)
+        (events/check-exchange-errors-and-transfers)
+        (peers/check-peers)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (k/chk! "every driver call kept the rules" (fx= (c-refused) 0))
+    (print (cat "BD2 ops=" (str (c-calls)) " digest=" (s/pad-left (hex (c-hash)) 16 "0")))
+    0))

@@ -1,0 +1,40 @@
+;;; Traces rt_op_quant_matmul and the Q3 BF16 MoE verbs on a recording driver and checks the packed CPU GEMM engines.
+;;; usage: main <floating-point flags to check> [-v]     -v prints the trace
+;;; m18_gemm_qmm_dispatch_fs_test.aln builds and runs it and knows the digests.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import qmm_trace :as q)
+(import qmm_driver :as driver)
+(import qmm_session :as s)
+(import qmm_sections :as qmm)
+(import q3_section :as q3)
+(import gemm_section :as gemm)
+
+;; All sections, with plain handles or with tagged ones.
+(def- trace-all ((se s/Session) (tags i64)) -> any (!io !ffi)
+  (q/cell! 'tags tags)
+  (q/seed! 1)
+  (qmm/trace-launches se)
+  (qmm/trace-evictions se)
+  (qmm/trace-capture se)
+  (qmm/trace-refusals se)
+  (qmm/trace-cpu se)
+  (q3/trace-q3 se)
+  (s/fresh! se nil))
+
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((av (sys-argv)) (table (k/zbuf 32768)))
+      (q/cell! 'table table)
+      (q/cell! 'print (q/yes (equal (nth 2 av) "-v")))
+      (let ((se (s/make-session! (or (string-to-number (nth 1 av)) 0))))
+        (trace-all se 0)
+        (trace-all se 1)
+        (k/each (nm '("qm_w8a16_matmul" "qm_w8a8_dp4a_matmul" "qm_dequant_i32_bias" "qm_dyn_quant_row" "q3_moe_bf16_gate_up_silu"
+                                        "q3_moe_bf16_down_acc"))
+          (k/chk! (cat "kernel " nm " ran") (driver/ran? nm)))
+        (gemm/check-engines)
+        (s/end-session! se)
+        (driver/drop-text!))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  0)

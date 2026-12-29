@@ -1,0 +1,157 @@
+;;; A CUDA driver and cuBLASLt that record every call. Loads, lookups, launches, allocations, fills, synchronizations and cuBLASLt setup
+;;; calls are numbered, and the one whose number is in cell fail fails. Unloads, frees and destroys always work.
+
+(module qmm_driver
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import qmm_trace :as q)
+  (export install! install-lt! per-thread-stream ran? drop-text!)
+
+  (extern-c c-strlen "strlen" ((text c-ptr)) -> i64)
+
+  ;; ---- Handles ----
+
+  ;; The stream of a session, and the one value of a stream that is a flag and no handle.
+  (def- main-stream () -> int !ffi (q/tagged 48))
+  (def per-thread-stream () -> i64 2)
+  (def- stream-text ((s int)) -> str !ffi (q/pointer-text (if (= s (per-thread-stream)) s (q/address "stream" s))))
+  ;; Checks that handle v is the one with this number.
+  (def- handle! ((what str) (v int) (n i64)) -> bool !ffi (k/hook-chk! what (= (q/plain what v) n)))
+  ;; Counts a call that can fail and returns its status.
+  (def- step () -> i64 !ffi (if (= (q/cell! 'calls (+ (q/cell 'calls) 1)) (q/cell 'fail)) 700 0))
+  ;; Notes a call that can fail, and one that cannot.
+  (def- call ((text str)) -> i64 !ffi (q/note! text) (step))
+  (def- done ((text str)) -> i64 !ffi (q/note! text) 0)
+
+  ;; ---- Modules and kernels ----
+
+  ;; Frees the PTX text of the last module.
+  (def drop-text! () -> int !ffi (k/take-back! (q/cell 'ptx)) (q/cell! 'ptx 0))
+  ;; Keeps a copy of the PTX text, which has the parameter sizes of its kernels.
+  (def- on-load ((out int) (ptx int) (_n i64) (_opts int) (_vals int)) -> i64 !ffi
+    (let ((size (fx+ (c-strlen ptx) 1)))
+      (drop-text!)
+      (q/cell! 'ptx (k/copy! (k/given size) ptx size)))
+    (ffi-write-u64 out 0 (q/tagged 119))
+    (call " load"))
+  (def- on-unload ((m int)) -> i64 !ffi (done (cat " unload(" (q/pointer-text (q/plain "module" m)) ")")))
+
+  ;; Row i of the kernel table: a name of up to 63 bytes, the parameter sizes as digits, and whether the kernel ran.
+  (def- row ((i int)) -> int !ffi (+ (q/cell 'table) (* 128 i)))
+  (def- name-of ((r int)) -> str !ffi (k/cstr-at r 64))
+  (def- sizes-of ((r int)) -> str !ffi (k/cstr-at (+ r 64) 33))
+  ;; Position of a kernel in the table, or the number of kernels.
+  (def- find-row ((name str) (i int)) -> int !ffi
+    (if (or (= i (q/cell 'kernels)) (equal (name-of (row i)) name)) i (find-row name (+ i 1))))
+  ;; Sizes of the parameters that text declares between i and end.
+  (def- sizes ((text str) (i i64) (end i64)) -> str
+    (let ((at (string-find text ".param " i)))
+      (if (or (fx< at 0) (fx>= at end)) "" (cat (if (equal (sub text (fx+ at 9) (fx+ at 12)) "64 ") "8" "4") (sizes text (fx+ at 1) end)))))
+
+  ;; The first lookup of a kernel reads its declaration.
+  (def- on-function ((out int) (m int) (name-at int)) -> i64 !ffi
+    (let* ((name (k/cstr-at name-at 64)) (i (find-row name 0)) (_n (q/note! (cat " fn(" name ")"))))
+      (handle! "module" m 119)
+      (ffi-write-u64 out 0 (q/tagged (+ 1048576 i)))
+      (if (< i (q/cell 'kernels)) nil
+        (let* ((text (k/cstr-at (q/cell 'ptx) 16777216)) (at (string-find text (cat ".entry " name "(") 0))
+               (end (if (fx< at 0) -1 (string-find text ")" at))))
+          (k/hook-chk! (cat "declaration of " name) (and (fx> end 0) (< i 256)))
+          (c/write-text! (row i) 64 name)
+          (c/write-text! (+ (row i) 64) 33 (sizes text at end))
+          (q/cell! 'kernels (+ i 1))))
+      (step)))
+
+  ;; The parameters of a launch in hexadecimal. params has the host address of each one. A 64-bit value of 2^46 or more is a device
+  ;; address and has the tag of this run.
+  (def- parameters ((params int) (sizes str) (i i64)) -> str !ffi
+    (if (fx>= i (len sizes)) ""
+      (let* ((p (ffi-read-ptr params (fx* 8 i))) (v (if (fx= (byte sizes i) 56) (ffi-read-u64 p 0) (ffi-read-u32 p 0))))
+        (cat " " (q/hex (if (< v 70368744177664) v (q/plain "device address" v))) (parameters params sizes (fx+ i 1))))))
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int) (extra int)) -> i64 !ffi
+    (let* ((i (- (q/plain "kernel" f) 1048576)) (r (row i)))
+      (k/hook-chk! "launch of a kernel" (and (>= i 0) (< i (q/cell 'kernels)) (= extra 0)))
+      (ffi-write-u8 r 100 1)
+      (call (cat " " (name-of r) "(" (str gx) "," (str gy) "," (str gz) "/" (str bx) "," (str by) "," (str bz) " sm=" (str shared)
+                 " s=" (stream-text s) (parameters params (sizes-of r) 0) ")"))))
+  ;; Whether a kernel ran.
+  (def ran? ((name str)) -> bool !ffi
+    (let ((i (find-row name 0))) (and (< i (q/cell 'kernels)) (fx= (ffi-read-u8 (row i) 100) 1))))
+
+  ;; ---- Memory and streams ----
+
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi
+    (ffi-write-u64 out 0 (q/tagged (+ 87960930222080 (* 268435456 (q/cell! 'allocs (+ (q/cell 'allocs) 1))))))
+    (call (cat " alloc(" (str n) ")")))
+  (def- on-free ((p int)) -> i64 !ffi (done (cat " free(" (q/hex (q/plain "freed address" p)) ")")))
+  (def- on-fill ((p int) (v i64) (n int) (s int)) -> i64 !ffi
+    (call (cat " m8(" (q/hex (q/plain "filled address" p)) "," (str (k/low8 v)) "," (str n) "," (stream-text s) ")")))
+  (def- on-sync ((s int)) -> i64 !ffi (call (cat " sync(" (stream-text s) ")")))
+  ;; Whether the stream is in capture. A stream with a fault answers with an error.
+  (def- on-capturing ((_s int) (out int)) -> i64 !ffi
+    (let ((v (q/cell 'capture))) (ffi-write-i32 out 0 (q/yes (= v 1))) (if (= v 2) 999 0)))
+
+  ;; Puts the CUDA functions into session st.
+  (def install! ((st int)) -> int !ffi
+    (c/put! st "RtState"
+      "cu.stream" (main-stream)
+      "cu.cuModuleLoadDataEx" (c/hook on-load u64 u64 u32 u64 u64)
+      "cu.cuModuleUnload" (c/hook on-unload u64)
+      "cu.cuModuleGetFunction" (c/hook on-function u64 u64 u64)
+      "cu.cuLaunchKernel" (c/hook on-launch u64 u32 u32 u32 u32 u32 u32 u32 u64 u64 u64)
+      "cu.cuMemAlloc_v2" (c/hook on-alloc u64 u64)
+      "cu.cuMemFree_v2" (c/hook on-free u64)
+      "cu.cuStreamSynchronize" (c/hook on-sync u64)
+      "cu.cuMemsetD8Async" (c/hook on-fill u64 u32 u64 u64)
+      "cu.cuStreamIsCapturing" (c/hook on-capturing u64 u64)))
+
+  ;; ---- cuBLASLt ----
+
+  ;; Each layout gets its own number, so that the trace tells two of them apart wherever they go.
+  (def- layout ((l int)) -> int !ffi
+    (let ((id (- (q/plain "layout" l) 16896))) (k/hook-chk! "known layout" (and (> id 0) (<= id (q/cell 'layouts)))) id))
+  (def- context! ((h int) (op int)) -> bool !ffi (handle! "cuBLASLt handle" h 64) (handle! "operation" op 65))
+
+  (def- on-op ((out int) (compute i64) (type i64)) -> i64 !ffi
+    (ffi-write-u64 out 0 (q/tagged 65))
+    (call (cat " op(" (str compute) "," (str type) ")")))
+  (def- on-op-end ((op int)) -> i64 !ffi (done (cat " opd(" (q/pointer-text (q/plain "operation" op)) ")")))
+  ;; An attribute has up to 8 bytes that count.
+  (def- on-op-set ((op int) (attr i64) (p int) (n int)) -> i64 !ffi
+    (handle! "operation" op 65)
+    (call (cat " set(" (str attr) "," (q/hex (little-endian p (if (> n 8) 8 (k/low32 n)))) ")")))
+  (def- little-endian ((p int) (n i64)) -> int !ffi
+    (if (fx= n 0) 0 (+ (ffi-read-u8 p 0) (if (fx= n 1) 0 (* 256 (little-endian (+ p 1) (fx- n 1)))))))
+  (def- on-layout ((out int) (type i64) (rows int) (cols int) (ld int)) -> i64 !ffi
+    (let ((id (q/cell! 'layouts (+ (q/cell 'layouts) 1))))
+      (ffi-write-u64 out 0 (q/tagged (+ 16896 id)))
+      (call (cat " lay(" (str id) "," (str type) "," (str rows) "," (str cols) "," (str ld) ")"))))
+  (def- on-layout-end ((l int)) -> i64 !ffi (done (cat " layd(" (str (layout l)) ")")))
+  ;; Two algorithms: the first has an error state, and the second needs 64 bytes of workspace.
+  (def- on-heuristic ((h int) (op int) (a int) (b int) (x int) (d int) (pref int) (n i64) (out int) (count int)) -> i64 !ffi
+    (context! h op)
+    (handle! "preference" pref 68)
+    (k/hook-chk! "room for two algorithms" (fx>= n 2))
+    (k/fill-byte! out 0 (fx* n (c/size-of "RtLtHeuristic")))
+    (c/put! out "RtLtHeuristic" "state" 1)
+    (c/put! (+ out (c/size-of "RtLtHeuristic")) "RtLtHeuristic" "workspace_size" 64)
+    (ffi-write-i32 count 0 2)
+    (call (cat " heur(" (str n) "," (str (layout a)) "," (str (layout b)) "," (str (layout x)) "," (str (layout d)) ")")))
+  (def- on-matmul ((h int) (op int) (alpha int) (a int) (al int) (b int) (bl int) (beta int) (x int) (xl int) (d int) (dl int) (_algo int)
+                   (ws int) (n int) (s int)) -> i64 !ffi
+    (context! h op)
+    (call (cat " mm(" (str (ffi-read-i32 alpha 0)) "," (str (ffi-read-i32 beta 0)) "," (operand a al) "," (operand b bl) "," (operand x xl) ","
+               (operand d dl) "," (q/pointer-text (q/address "workspace" ws)) "," (str n) "," (stream-text s) ")")))
+  (def- operand ((p int) (l int)) -> str !ffi (cat (q/pointer-text (q/address "operand" p)) "," (str (layout l))))
+
+  ;; Fills the zeroed cuBLASLt state lt.
+  (def install-lt! ((lt int)) -> int !ffi
+    (c/put! lt "RtCublasLt"
+      "handle" (q/tagged 64) "pref" (q/tagged 68)
+      "op_create" (c/hook on-op u64 i32 i32)
+      "op_destroy" (c/hook on-op-end u64)
+      "op_set" (c/hook on-op-set u64 i32 u64 u64)
+      "layout_create" (c/hook on-layout u64 i32 u64 u64 i64)
+      "layout_destroy" (c/hook on-layout-end u64)
+      "heuristic" (c/hook on-heuristic u64 u64 u64 u64 u64 u64 u64 i32 u64 u64)
+      "matmul" (c/hook on-matmul u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64))))

@@ -1,0 +1,144 @@
+;;; Error classes of uneven exchanges, and what a context-parallel transfer waits for, records and stamps.
+
+(module events
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import dma_state :as d)
+  (export check-exchange-errors-and-transfers record-event wait-event)
+
+  (extern-c c-offset "dma_as_offset" ((kind i64) (w i64) (a i64) (b i64) (x i64)) -> i64)
+  (extern-c c-exchange "prod_rt_dist_all_to_all_v"
+    ((st c-ptr) (pg i32) (seq i64) (in u64) (n i32) (send c-ptr) (recv c-ptr) (out c-ptr) (code c-ptr) (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-exchange-quantized "prod_rt_dist_all_to_all_v_quant"
+    ((st c-ptr) (pg i32) (seq i64) (in u64) (mode i32) (row i64) (n i32) (send c-ptr) (recv c-ptr) (out c-ptr) (wire c-ptr) (code c-ptr) (msg c-ptr)
+     (room u64)) -> bool)
+  (extern-c c-context "prod_rt_dma_cp_xfer"
+    ((st c-ptr) (op i32) (pg i32) (a0 i32) (a1 i32) (wait i32) (done i32) (n i32) (tensors c-ptr) (verb c-ptr) (code c-ptr) (msg c-ptr) (room u64))
+    -> bool)
+  (extern-c c-dispatch "prod_rt_dma_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (words c-ptr) (n i32) (reply c-ptr) (room u64) (code c-ptr) (msg c-ptr) (msg-room u64)) -> i32)
+
+  ;; ---- A driver that lists its calls ----
+
+  ;; Adds (kind stream event address value) to the list. Kinds: wait, store, read, write, record, wait-event.
+  (def- kinds () -> (list sym) '(wait store read write record wait-event))
+  (def- push! ((kind i64) (s int) (e int) (a int) (v int)) -> i64 !ffi
+    (let ((n (k/low32 (d/cell 'event-count))))
+      (k/hook-chk! "room for calls" (fx< n 32))
+      (k/scope (k/copy! (d/cell-at 'events (fx* 5 n)) (k/i64s (list kind s e a v)) 40))
+      (d/cell! 'event-count (fx+ n 1))
+      0))
+  ;; Forgets all calls, and gives them as a list, each with the name of its kind.
+  (def- forget! () -> any !ffi (d/cell! 'event-count 0))
+  (def- calls () -> (list any) !ffi
+    (k/listing (lambda ((i i64)) -> any
+                 (let ((p (d/cell-at 'events (fx* 5 i))))
+                   (list (nth (k/low32 (d/u64-at p 0)) (kinds)) (d/u64-at p 1) (d/u64-at p 2) (d/u64-at p 3) (d/u64-at p 4))))
+               (k/low32 (d/cell 'event-count))))
+  (def- on-wait ((s int) (p int) (v int) (_flags i64)) -> i64 !ffi (push! 0 s 0 p v))
+  (def- on-store ((s int) (p int) (v int) (_flags i64)) -> i64 !ffi (push! 1 s 0 p v))
+  (def- on-read ((h int) (p int) (_n int) (s int)) -> i64 !ffi (push! 2 s 0 p h))
+  (def- on-write ((p int) (h int) (_n int) (s int)) -> i64 !ffi (push! 3 s 0 p h))
+  (def- on-record ((e int) (s int)) -> i64 !ffi (push! 4 s e 0 0))
+  (def- on-wait-event ((s int) (e int) (_flags i64)) -> i64 !ffi (push! 5 s e 0 0))
+  ;; cuEventRecord and cuStreamWaitEvent.
+  (def record-event () -> int !ffi (c/hook on-record u64 u64))
+  (def wait-event () -> int !ffi (c/hook on-wait-event u64 u64 u32))
+
+  ;; ---- Uneven exchanges ----
+
+  ;; Without NCCL's point-to-point functions an exchange fails with ERR_DIST_NCCL, but a wrong shape is an argument error before that.
+  (def- check-exchange-errors ((st int)) -> any !ffi
+    (let* ((e (d/errors)) (code (d/errors-code e)) (msg (d/errors-msg e)) (h (d/tensor! st 1 (c/const "DT_F32") 8 4 4096)) (out (k/zbuf 8))
+           (even (k/i64s '(4 4))) (short (k/i64s '(1 1))) (nccl (c/global "prod_g_nccl")) (send (c/get nccl "RtNcclApi.ncclSend")))
+      (c/put! nccl "RtNcclApi" "loaded" 1 "ncclSend" 0)
+      (d/failed-with! "exchange without NCCL functions" e (c-exchange st 1 1 h 2 even even out code msg 256) "ERR_DIST_NCCL")
+      (d/failed-with! "exchange of a wrong shape" e (c-exchange st 1 1 h 2 short even out code msg 256) "ERR_INVALID_ARG")
+      (d/failed-with! "quantized exchange of a wrong shape" e (c-exchange-quantized st 1 2 h 1 4 2 even even out 0 code msg 256) "ERR_INVALID_ARG")
+      (c/put! nccl "RtNcclApi" "ncclSend" send)))
+
+  ;; ---- Transfers ----
+
+  ;; Rank 1 of 2 on DMA channel 1 with areas of 4096 bytes in the zeroed mapping map. Its upload and download streams are 81 and 82.
+  (def- channel! ((st int) (map int)) -> int !ffi
+    (let ((ready (c/const "RT_DMA_READY")) (chan (+ (c/global "prod_g_dma") (c/size-of "RtDmaChan"))))
+      (c/put! (k/fill-byte! chan 0 (c/size-of "RtDmaChan")) "RtDmaChan"
+        "state" ready "cp_state" ready "gen" (d/u64-at (c/global "prod_g_dist_close_gen") 1) "st" st "W" 2 "rank" 1 "dev" (d/tagged 1879048192)
+        "cp_map" map "cp_kv_stride" 4096 "cp_dkv_stride" 4096 "s_cp_up" (d/tagged 81) "s_cp_dn" (d/tagged 82))))
+  (def- generations! ((chan int) (kv0 i64)) -> int !ffi
+    (c/put! chan "RtDmaChan" "cp_kv_gen[0]" kv0 "cp_kv_gen[1]" 3 "cp_dkv_seq" 1 "cp_dkv_job_gen" 1))
+  ;; Epoch of the last use of slot i.
+  (def- epoch ((st int) (i i64)) -> int !ffi (c/get (c/item st "RtState.slots[0]" i) "RtSlot.last_use_epoch"))
+  (def- unused! ((st int)) -> any !ffi (k/each (i '(10 11 12)) (c/put! (c/item st "RtState.slots[0]" i) "RtSlot" "last_use_epoch" 7)))
+
+  ;; Transfer op with arguments a0 and a1 must wait for event 225 first and record event 226 last, both on stream s. Only KV done (2),
+  ;; which copies nothing, leaves the events alone.
+  (def- check-events ((st int) (chan int) (e d/Errors) (op i64) (a0 i64) (a1 i64) (s i64)) -> any !ffi
+    (k/scope
+      (forget!)
+      (generations! chan (if (fx= op 0) 0 1))
+      (k/chk! (cat "transfer " (str op))
+        (c-context st op 1 a0 a1 1 2 (if (fx= op 2) 0 2) (k/i64s (list (d/handle-of 10) (d/handle-of 11))) (k/cstr "CP")
+                   (d/errors-code e) (d/errors-msg e) 256))
+      (let* ((xs (calls)) (n (len xs)) (stream (d/tagged s)))
+        (if (fx= op 2) (k/chk! "KV done only stores a counter" (and (fx= n 1) (eq (car (car xs)) 'store) (= (nth 1 (car xs)) stream)))
+          (progn
+            (k/chk! (cat "transfer " (str op) " has enough calls") (fx>= n 4))
+            (k/chk! (cat "transfer " (str op) " waits first") (equal (car xs) (list 'wait-event stream (d/tagged 225) 0 0)))
+            (k/chk! (cat "transfer " (str op) " records last") (equal (nth (fx- n 1) xs) (list 'record stream (d/tagged 226) 0 0))))))))
+
+  ;; SHM_CP_KV_GET of group 1 with these words after it: source, slot, event to wait for, event to record, count and handles.
+  (def- kv-get ((st int) (e d/Errors) (ws (list any))) -> i64 !ffi
+    (k/scope
+      (let ((line (append '("0" "SHM_CP_KV_GET" "" "1") ws)))
+        (c-dispatch st (k/cstr "SHM_CP_KV_GET") (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (str (nth i line)))) (len line))) (len line)
+                    (c/write-text! (k/dirty 64 90) 64 "") 64 (d/errors-code e) (d/errors-msg e) 256))))
+  ;; A refused request must not stamp the tensors behind the fault as used, and one with a bad source or event stamps none.
+  (def- check-stamps ((st int) (chan int) (map int) (e d/Errors)) -> any !ffi
+    (let ((h0 (d/handle-of 10)) (h1 (d/handle-of 11)) (h2 (d/handle-of 12)) (long (d/handle-of 13)))
+      (c/put! st "RtState" "comp_epoch" 42)
+      (generations! chan 0)
+      (unused! st)
+      (d/failed-with! "source 5" e (not (fx= (kv-get st e (list 5 1 1 2 2 h0 h1)) -1)) "ERR_INVALID_ARG")
+      (k/chk! "a bad source stamps nothing" (and (= (epoch st 10) 7) (= (epoch st 11) 7)))
+      (k/chk! "event 99" (fx= (kv-get st e (list 0 1 99 2 2 h0 h1)) -1))
+      (k/chk! "a bad event stamps nothing" (and (= (epoch st 10) 7) (= (epoch st 11) 7)))
+      (d/failed-with! "second tensor too long" e (not (fx= (kv-get st e (list 0 1 1 2 3 h0 long h2)) -1)) "ERR_INVALID_ARG")
+      (k/chk! "only tensors before the fault are stamped" (and (= (epoch st 10) 42) (= (epoch st 12) 7)))
+      (unused! st)
+      (forget!)
+      (k/chk! "valid request" (fx= (kv-get st e (list 0 1 1 2 2 h0 h1)) 1))
+      (k/chk! "a valid request stamps both" (and (= (epoch st 10) 42) (= (epoch st 11) 42)))
+      ;; It waits for slot 1 of source 0 and reads from that slot's area.
+      (let ((xs (calls)))
+        (k/chk! "calls of a valid request" (and (fx= (len xs) 5) (eq (car (car xs)) 'wait-event)))
+        (k/chk! "counter of slot 1" (equal (nth 1 xs) (list 'wait (d/tagged 82) 0 (d/tagged (fx+ 1879048192 512)) 3)))
+        (k/chk! "area of slot 1" (and (eq (car (nth 2 xs)) 'write) (= (nth 4 (nth 2 xs)) (+ map (c-offset 6 4096 0 1 0))))))))
+
+  ;; Transfers with the listing driver in place.
+  (def- check-transfers ((st int)) -> any !ffi
+    (let* ((map (k/zbuf 40960)) (chan (channel! st map)) (e (d/errors)) (f32 (c/const "DT_F32")) (hrg (c/global "prod_g_hrg"))
+           (wait (c/get hrg "g_hrg.wait64")) (store (c/get hrg "g_hrg.write64")))
+      (c/put! hrg "g_hrg" "wait64" (c/hook on-wait u64 u64 u64 u32) "write64" (c/hook on-store u64 u64 u64 u32))
+      (k/times (i 0 3) (d/tensor! st (fx+ 10 i) f32 64 4 (fx+ 32768 (fx* 4096 i))))
+      (d/tensor! st 13 f32 2048 4 45056)
+      (k/each (row '((0 0 0 81) (1 1 0 82) (2 1 0 82) (3 0 1 81) (4 0 0 82))) (check-events st chan e (car row) (nth 1 row) (nth 2 row) (nth 3 row)))
+      (check-stamps st chan map e)
+      (c/put! hrg "g_hrg" "wait64" wait "write64" store)
+      (k/fill-byte! chan 0 (c/size-of "RtDmaChan"))))
+
+  ;; Both on a session of its own as rank 1 of group 1, with recorded event 1 and free event 2.
+  (def check-exchange-errors-and-transfers () -> any !ffi
+    (k/scope
+      (let* ((st (k/zbuf (c/size-of "RtState"))) (streams (k/zbuf (c/size-of "RtCudaStreamsState"))))
+        (d/with-owner st
+          (lambda () -> any
+            (c/put! (d/session! st 145) "RtState" "streams_state" streams "has_user_streams" 1 "cu.cuMemcpyDtoHAsync_v2"
+                    (c/hook on-read u64 u64 u64 u64)
+              "cu.cuMemcpyHtoDAsync_v2" (c/hook on-write u64 u64 u64 u64) "cu.cuEventRecord" (record-event))
+            (c/put! streams "RtCudaStreamsState" "cuStreamWaitEvent" (wait-event) "events[1]" (d/tagged 225) "event_used[1]" 1 "event_recorded[1]" 1
+              "events[2]" (d/tagged 226) "event_used[2]" 1)
+            (let ((pg (d/group! st 1 1 2)))
+              (check-exchange-errors st)
+              (check-transfers st)
+              (k/fill-byte! pg 0 (c/size-of "RtDistGroup")))))))))

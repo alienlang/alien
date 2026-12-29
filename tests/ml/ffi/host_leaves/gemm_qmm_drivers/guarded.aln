@@ -1,0 +1,24 @@
+;;; Blocks that end at an unreadable page, so that an access behind one ends the program.
+
+(module guarded
+  (import w18_pure_drivers.driver_kit :as k)
+  (export guarded unguard!)
+
+  (extern-c c-page-size "getpagesize" () -> i32)
+  (extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+
+  ;; Bytes of the pages that hold n bytes.
+  (def- data-bytes ((n i64)) -> i64 !ffi (let ((page (c-page-size))) (fx* page (fx/ (fx- (fx+ n page) 1) page))))
+  ;; n undefined bytes.
+  (def guarded ((n i64)) -> int !ffi
+    (k/scope
+      (let* ((page (c-page-size)) (data (data-bytes n)) (out (k/zbuf 8)) (rc (c-memalign out page (fx+ data page))) (base (ffi-read-ptr out 0)))
+        (k/chk! "pages" (and (fx= rc 0) (fx= (c-mprotect (+ base data) page 0) 0)))
+        (+ base (fx- data n)))))
+  ;; Frees such a block.
+  (def unguard! ((p int) (n i64)) -> bool !ffi
+    (let* ((data (data-bytes n)) (base (- p (fx- data n))))
+      (k/chk! "the page is readable again" (fx= (c-mprotect (+ base data) (c-page-size) 3) 0))
+      (k/take-back! base)
+      t)))

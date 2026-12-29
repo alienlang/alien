@@ -1,0 +1,186 @@
+;;; Setup and teardown of peer-to-peer memory: shared host memory by name, device memory by handle, and the capture channel.
+
+(module peers
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import dma_state :as d)
+  (import peer_driver :as driver)
+  (export check-peers)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((nm c-str)) -> i32)
+  (extern-c c-shm-open "shm_open" ((nm c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-shm-unlink "shm_unlink" ((nm c-str)) -> i32)
+  (extern-c c-init-shm "prod_rt_p2p_ar_try_init_shm"
+    ((st c-ptr) (pg c-ptr) (geometry c-ptr) (enabled c-ptr) (code c-ptr) (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-create-shm "prod_rt_dist_shm_rank0_create"
+    ((prefix c-ptr) (pg i32) (nonce u64) (bytes u64) (head u64) (name c-ptr) (linked c-ptr) (map c-ptr)) -> bool)
+  (extern-c c-teardown "prod_rt_p2p_ar_teardown" ((st c-ptr) (pg c-ptr)) -> void)
+  (extern-c c-init "prod_rt_p2p_ar_init" ((st c-ptr) (pg i32) (bytes u64) (reply c-ptr) (room u64) (code c-ptr) (msg c-ptr) (msg-room u64)) -> bool)
+  (extern-c c-unload "prod_rt_p2p_ar_unload_mod" ((st c-ptr)) -> void)
+  (extern-c c-boot-id "prod_rt_dma_cap_read_boot_id" ((lo c-ptr) (hi c-ptr)) -> bool)
+  (extern-c c-cap-setup "prod_rt_dma_cap_setup" ((st c-ptr) (pg c-ptr) (cap c-ptr) (code c-ptr) (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-cap-free "prod_rt_dma_cap_free" ((st c-ptr) (pg i32)) -> bool)
+  (extern-c c-pool-drain "prod_rt_cu_pool_drain" ((st c-ptr) (trim bool) (count i64) (release bool)) -> u64)
+
+  ;; ---- Shared host memory ----
+
+  ;; Clears the driver's counters. peers says who answers its gathers, and vote what the other rank votes about the mapping.
+  (def- script! ((peers i64) (vote i64)) -> any !ffi
+    (k/each (nm '(gathers registered unregistered refuse-unregister)) (d/cell! nm 0))
+    (d/cell! 'my-vote 9)
+    (d/cell! 'peers peers)
+    (d/cell! 'peer-vote vote))
+  (struct Try (ok bool) (enabled? bool))
+  ;; Sets up 4096 shared bytes for group pg.
+  (def- try-shm! ((st int) (pg int) (e d/Errors)) -> Try !ffi
+    (k/scope
+      (let* ((geometry (c/put! (k/zbuf (c/size-of "RtP2pArGeom")) "RtP2pArGeom" "req_max_bytes" 4096 "sender_stride" 4096 "cta_stride" 512
+                                "total_bytes" 4096 "shm_bytes" 4096))
+             (enabled (k/dirty 1 90)) (ok (c-init-shm st pg geometry enabled (d/errors-code e) (d/errors-msg e) 256)) (flag (ffi-read-u8 enabled 0)))
+        (k/chk! "the setup says whether it is enabled" (fx< flag 2))
+        (make-try ok (fx= flag 1)))))
+  (def- shm-host ((pg int)) -> int !ffi (c/get pg "RtDistGroup.p2p_shm_host"))
+  ;; Creates a named segment and returns its name.
+  (def- segment! ((prefix str) (nonce int)) -> str !ffi
+    (k/scope
+      (let ((nm (k/dirty 64 90)) (linked (k/dirty 1 90)))
+        (k/chk! (cat "segment " prefix) (and (c-create-shm (k/cstr prefix) 1 nonce 4096 0 nm linked 0) (fx= (ffi-read-u8 linked 0) 1)))
+        (k/cstr-at nm 64))))
+  ;; What rank 0 sends as the name: bytes, with zeros up to 64.
+  (def- peer-name! ((bytes str)) -> any !ffi (ffi-write-bytes (k/fill-byte! (d/cell-at 'peer-name 0) 0 64) 64 bytes))
+
+  ;; As rank 0, whose peer cannot map the memory: 50 names with process, group, a random number that never repeats and a counter, and no
+  ;; segment left behind.
+  (def- check-names ((st int) (e d/Errors)) -> any !ffi
+    (check-name st e 50 nil))
+  (def- check-name ((st int) (e d/Errors) (n i64) (seen (list str))) -> any !ffi
+    (if (fx= n 0) nil
+      (let* ((_s (script! 1 0)) (r (try-shm! st (d/group! st 1 0 2) e)) (nm (k/cstr-at (d/cell-at 'my-name 0) 64)) (parts (s/split-str nm "-")))
+        (k/chk! "a peer's no turns shared memory off" (and (try-ok r) (not (try-enabled? r)) (= (d/cell 'gathers) 2)))
+        (k/chk! (cat "name " nm) (and (s/starts-with nm "/dev/shm/aln_p2p_") (fx= (len parts) 4) (s/digits-p (sub (car parts) 17 (len (car parts))))
+                                      (s/digits-p (nth 1 parts)) (s/digits-p (nth 2 parts)) (s/digits-p (nth 3 parts))))
+        (k/chk! "a new random number" (null (member (nth 2 parts) seen)))
+        (k/chk! "no segment left" (fx< (c-shm-open (sub nm 8 (len nm)) 0 0) 0))
+        (check-name st e (fx- n 1) (cons (nth 2 parts) seen)))))
+
+  ;; As rank 1, with a segment of rank 0 under the current name or the older one: mapped, registered, and released again.
+  (def- check-good-name ((st int) (e d/Errors) (prefix str) (nonce int) (dir str)) -> any !ffi
+    (let* ((nm (segment! prefix nonce)) (pg (d/group! st 1 1 2)))
+      (script! 2 1)
+      (peer-name! (cat dir nm))
+      (let ((r (try-shm! st pg e)))
+        (c-shm-unlink nm)
+        (k/chk! (cat "segment " prefix " is used") (and (try-ok r) (try-enabled? r) (= (d/cell 'gathers) 2) (= (d/cell 'my-vote) 1)
+                                                        (= (d/cell 'registered) 1)))
+        (k/chk! "the group has it" (and (= (c/get pg "RtDistGroup.p2p_ar_ready") 1) (= (c/get pg "RtDistGroup.p2p_is_shm") 1) (d/on? (shm-host pg))))
+        (c-teardown st pg)
+        (k/chk! "teardown releases it" (and (= (d/cell 'unregistered) 1) (= (shm-host pg) 0))))))
+  ;; Any other name is refused, but this rank still takes part in the vote. The names among nms for which that is not so:
+  (def- accepted ((st int) (e d/Errors) (nms (list str))) -> (list str) !ffi
+    (if (null nms) nil
+      (progn
+        (script! 2 1)
+        (peer-name! (car nms))
+        (let* ((r (try-shm! st (d/group! st 1 1 2) e))
+               (refused? (and (try-ok r) (not (try-enabled? r)) (= (d/cell 'registered) 0) (= (d/cell 'gathers) 2) (= (d/cell 'my-vote) 0)))
+               (more (accepted st e (cdr nms))))
+          (if refused? more (cons (car nms) more))))))
+  ;; The segment with another program's prefix goes before the check, so that a failure leaves none behind.
+  (def- check-bad-names ((st int) (e d/Errors)) -> any !ffi
+    (let* ((other (segment! "/alien-dma-" 777))
+           (bad (accepted st e (list "/etc/passwd" "/dev/shm/aln_p2p_../evil" other "/dev/shm/aln_p2p_" (cat "/alien-p2p-" (s/repeat "a" 53))))))
+      (c-shm-unlink other)
+      (k/chk! (cat "refused names, but not " (str bad)) (null bad))))
+
+  ;; Memory that the driver does not unregister stays with the group, and the session refuses to try again, even after someone clears its
+  ;; fault. Teardown releases the same memory later.
+  (def- check-stuck-memory ((st int) (e d/Errors)) -> any !ffi
+    (let ((pg (d/group! st 1 0 2)))
+      (script! 1 0)
+      (d/cell! 'refuse-unregister 1)
+      (let ((r (try-shm! st pg e)) (host (shm-host pg)))
+        (d/failed-with! "stuck memory" e (or (try-ok r) (try-enabled? r)) "ERR_SESSION_POISONED")
+        (k/chk! "session and group are faulted"
+          (and (= (c/get st "RtState.poisoned") 1) (= (c/get pg "RtDistGroup.aborted") 1) (= (c/get pg "RtDistGroup.p2p_ar_ready") 0)))
+        (k/chk! "the group keeps the memory"
+          (and (= (c/get pg "RtDistGroup.p2p_is_shm") 1) (d/on? host) (= (c/get pg "RtDistGroup.p2p_shm_bytes") 4096) (= (d/cell 'registered) 1)))
+        (k/times (i 0 4)
+          (if (fx= i 3) (c/put! st "RtState" "poisoned" 0) nil)
+          (d/failed-with! "another try" e (try-ok (try-shm! st pg e)) "ERR_SESSION_POISONED")
+          (k/chk! "another try registers nothing" (= (d/cell 'registered) 1)))
+        (c/put! st "RtState" "poisoned" 0)
+        (k/each (nm '(refuse-unregister unregistered last-unregistered)) (d/cell! nm 0))
+        (c-teardown st pg)
+        (k/chk! "teardown releases that memory" (and (= (d/cell 'unregistered) 1) (= (d/cell 'last-unregistered) host) (= (shm-host pg) 0))))))
+
+  ;; ---- Device memory ----
+
+  ;; Rank r of 3, where the memory of rank 2 cannot be opened (r = 1) or rank 2 votes no (r = 0). The runtime must free its own memory and
+  ;; close that of exactly the ranks it opened.
+  (def- check-partial-open ((st int) (e d/Errors) (r i64) (peers i64) (refuse i64) (opened (list i64))) -> any !ffi
+    (k/scope
+      (let ((pg (d/group! st 1 r 3)) (reply (c/write-text! (k/dirty 256 90) 256 "")))
+        (script! peers 0)
+        (c/put! st "RtState" "device_id" r)
+        (d/cell! 'refuse-open refuse)
+        (k/each (nm '(closes exported freed)) (d/cell! nm 0))
+        (k/chk! "setup falls back" (and (c-init st 1 4096 reply 256 (d/errors-code e) (d/errors-msg e) 256)
+                                        (= (c/get pg "RtDistGroup.p2p_ar_ready") 0)))
+        (k/chk! "the reply has an end" (fx>= (ffi-find-byte reply 0 256 0) 0))
+        (k/chk! "its own memory is freed" (and (d/on? (d/cell 'exported)) (= (d/cell 'freed) (d/cell 'exported))))
+        (k/chk! "number of closed peers" (= (d/cell 'closes) (len opened)))
+        (k/times (i 0 (len opened))
+          (k/chk! "closed peer" (= (ffi-read-u64 (d/cell-at 'closed i) 0) (d/tagged (fx+ 1431633920 (nth i opened)))))))))
+  (def- check-device-memory ((st int) (e d/Errors)) -> any !ffi
+    (d/cell! 'p2p-attribute 1)
+    (check-partial-open st e 1 3 3 '(0))
+    (check-partial-open st e 0 4 0 '(1 2))
+    (d/cell! 'p2p-attribute 0)
+    (c-unload st))
+
+  ;; ---- Capture channel ----
+
+  ;; Three votes, in order, and every kernel in its place. A system without a boot id cannot have such a channel.
+  (def- check-capture-setup ((st int) (e d/Errors)) -> any !ffi
+    (k/scope
+      (if (not (c-boot-id (k/buf 8) (k/buf 8))) nil
+        (let ((cap (k/fill-byte! (+ (c/global "prod_g_dma_cap") (c/size-of "RtDmaCap")) 0 (c/size-of "RtDmaCap"))) (pg (d/group! st 1 0 2)))
+          (k/each (nm '("ALIEN_ML_SHM_DMA_CAP" "CUDA_DEVICE_MAX_CONNECTIONS" "ALIEN_ML_SHM_DMA_FORCE")) (c-unsetenv nm))
+          (script! 5 0)
+          (k/fill-byte! (d/cell-at 'seen 0) 0 32)
+          (k/chk! (cat "capture setup " (d/code-of e)) (c-cap-setup st pg cap (d/errors-code e) (d/errors-msg e) 256))
+          (k/chk! "the channel is ready" (= (c/get cap "RtDmaCap.state") (c/const "RT_DMA_READY")))
+          (k/times (i 0 3) (k/chk! "phases in order" (= (ffi-read-u64 (d/cell-at 'seen i) 0) (fx+ i 1))))
+          (k/times (i 0 (len (driver/kernel-names)))
+            (k/chk! (cat "kernel " (nth i (driver/kernel-names))) (= (ffi-read-u64 (c/item cap "RtDmaCap.fn[0]" i) 0) (d/tagged (fx+ i 1)))))
+          (k/chk! "the channel is freed" (c-cap-free st 1))))))
+
+  ;; All of it on a session of its own, with the runtime's tables as they were afterwards.
+  (def check-peers () -> any !ffi
+    (k/scope
+      (let* ((st (k/zbuf (c/size-of "RtState"))) (library (c-dlopen 0 2)) (e (d/errors)) (p2p (c/global "prod_g_nccl_p2p"))
+             (os (c/global "prod_g_osg"))
+             (nccl (c/global "prod_g_nccl")) (p2p-n (c/size-of "RtNcclP2pApi")) (os-n (c/size-of "RtOsState"))
+             (gather (c/get nccl "RtNcclApi.ncclAllGather"))
+             (old-p2p (k/copy! (k/buf p2p-n) p2p p2p-n)) (old-os (k/copy! (k/buf os-n) os os-n)))
+        (k/chk! "the program as a library" (d/on? library))
+        (d/with-owner st
+          (lambda () -> any
+            (driver/install! st library)
+            (driver/install-peers! library)
+            (check-names st e)
+            (check-good-name st e "/aln_p2p_" 1311768467463790320 "/dev/shm")
+            (check-good-name st e "/alien-p2p-" 1311768467463790321 "")
+            (check-bad-names st e)
+            (check-stuck-memory st e)
+            (check-device-memory st e)
+            (check-capture-setup st e)
+            (c-pool-drain st nil 0 t)
+            (k/fill-byte! (+ (c/global "prod_g_dist_groups") (c/size-of "RtDistGroup")) 0 (c/size-of "RtDistGroup"))
+            (c/put! nccl "RtNcclApi" "ncclAllGather" gather)
+            (k/copy! p2p old-p2p p2p-n)
+            (k/copy! os old-os os-n)))
+        (c-dlclose library)))))

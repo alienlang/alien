@@ -1,0 +1,222 @@
+;;; An independent model of the reducer programs: exact waits, stores and element ranges for every rank, mode and size. Then short, null,
+;;; misshapen and overflowing requests to every program leaf.
+
+(module programs
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import dma_state :as d)
+  (export check-programs check-bounds)
+
+  (extern-c c-rs-work "dma_as_rs_work"
+    ((job c-ptr) (job-n i64) (i i64) (rank-world i64) (last c-ptr) (last-n i64) (ar c-ptr) (ar-n i64) (ops c-ptr) (ops-n i64) (src c-ptr) (src-n i64))
+    -> i64)
+  (extern-c c-cp-work "dma_as_cp_work"
+    ((job c-ptr) (job-n i64) (i i64) (rank-world i64) (kv i64) (dkv i64) (ops c-ptr) (ops-n i64)) -> i64)
+  (extern-c c-ops "dma_as_ops" ((run c-ptr) (run-n i64) (i i64) (ops c-ptr) (ops-n i64) (args c-ptr) (args-n i64)) -> i64)
+  (extern-c c-cp-ops "dma_as_cp_ops" ((run c-ptr) (run-n i64) (tensors c-ptr) (tensors-n i64) (ops c-ptr) (ops-n i64)) -> i64)
+  (extern-c c-timeout-ns "dma_as_tmo_ns" ((ms i64)) -> i64)
+  (extern-c c-row-blocks "dma_as_row_blocks" ((n i64)) -> i64)
+
+  ;; Checks a value, which may be outside the range of a small number.
+  (def- is! ((what str) (got int) (want int)) -> bool !ffi (k/chk! (cat what " is " (str got) ", want " (str want)) (= got want)))
+  (def- rank-of ((r i64) (w i64)) -> i64 (fx+ r (fx* 256 w)))
+
+  ;; ---- The model ----
+
+  ;; A step is (kind flag device-offset host-offset value). The kinds are 0 wait, 1 store, 2 reduce, 3 accumulate and 4 clear, and the flag
+  ;; says that a step overwrites its target.
+  (def- wait ((at i64) (v int)) -> (list int) (list 0 0 at 0 v))
+  (def- store ((at i64) (v int)) -> (list int) (list 1 0 at 0 v))
+  ;; The steps of the program of n operations at p, for which there was room for at most room.
+  (def- steps-of ((p int) (n i64) (room i64)) -> (list (list int)) !ffi
+    (k/chk! (cat "operations: " (str n)) (and (fx> n 0) (fx<= n room)))
+    (steps p n))
+  ;; The steps of n operations at p. A wait has a mask of ranks and counts as one step for each.
+  (def- steps ((p int) (n i64)) -> (list (list int)) !ffi
+    (if (fx< n 1) nil
+      (let* ((op (c/get-int p "DmaOp.op")) (flag (c/get-int p "DmaOp.s")) (dev (c/get p "DmaOp.dev")) (host (c/get p "DmaOp.host"))
+             (v (c/get p "DmaOp.n"))
+             (more (steps (+ p (c/size-of "DmaOp")) (fx- n 1))))
+        (if (fx= op 0) (append (waits flag dev host v 0) more) (cons (list op flag dev host v) more)))))
+  (def- waits ((flag i64) (dev int) (mask int) (v int) (q i64)) -> (list (list int))
+    (cond ((= mask 0) nil)
+          ((= (mod mask 2) 1) (cons (list 0 flag (+ dev (fx* 8 q)) 0 v) (waits flag dev (/ mask 2) v (fx+ q 1))))
+          (t (waits flag dev (/ mask 2) v (fx+ q 1)))))
+  ;; (f q) for each rank q of w.
+  (def- ranks ((w i64) (f (fn (i64) any !ffi))) -> (list any) !ffi (k/listing f w))
+
+  ;; ---- RS and AR jobs ----
+
+  ;; Where part q of w starts in n bytes that are cut at whole units.
+  (def- cut ((n i64) (unit i64) (q i64) (w i64)) -> i64 (fx* unit (fx/ (fx* (fx/ n unit) q) w)))
+  ;; Chunk i of a job of bytes in chunks: what rank r of w must do, and the slot's last generation and mode, which it updates.
+  (def- check-chunk ((w i64) (r i64) (job int) (i i64) (g i64) (last int) (ar int) (want-last int) (want-ar int)) -> any !ffi
+    (k/scope
+      (let* ((mode (c/get-int job "RtDmaRsJob.ar_mode")) (all? (not (fx= mode 0))) (chunk (c/get job "RtDmaRsJob.chunk_bytes"))
+             (slot (fxmod (fx- g 1) 8))
+             (left (- (c/get job "RtDmaRsJob.sh_bytes") (* i chunk))) (n (k/low32 (if (< left chunk) left chunk)))
+             (unit (if (fx>= n (fx* 64 w)) 64 16))
+             (lo (if all? (cut n unit r w) 0)) (hi (if (and all? (fx< (fx+ r 1) w)) (cut n unit (fx+ r 1) w) n))
+             (up (fx+ 8192 (fx* w 16777216))) (at-slot (fx+ (fx* slot 1048576) lo))
+             (out (fx+ up (fx+ (fx* 8388608 (fx+ (fx* w w) (if all? w r))) at-slot)))
+             (before (d/u64-at want-last slot)) (before-all? (fx= (ffi-read-u8 want-ar slot) 1)) (ops (k/buf 256)) (src (k/buf 72))
+             (count (c-rs-work job (c/size-of "RtDmaRsJob") i (rank-of r w) last 64 ar 8 ops 256 src 72))
+             (want (append
+                     (ranks w (lambda ((q i64)) -> any (wait (fx+ 128 (fx* 8 q)) g)))
+                     (if (= before (k/u64max)) nil
+                       (if (or all? before-all?) (ranks w (lambda ((q i64)) -> any (wait (fx+ 256 (fx* 8 q)) before)))
+                           (list (wait (fx+ 256 (fx* 8 r)) before))))
+                     (if (fx> hi lo) (list (list 2 0 0 out (fx/ (fx- hi lo) (if (= (c/get job "RtDmaRsJob.bf16") 1) 2 4)))) nil)
+                     (if all? nil (list (store (fx+ 384 (fx* 8 r)) g)))
+                     (list (store (fx+ 192 (fx* 8 r)) g))
+                     (ranks w (lambda ((q i64)) -> any (wait (fx+ 192 (fx* 8 q)) g)))
+                     (if all? (list (store (fx+ 384 (fx* 8 r)) g)) nil)
+                     (list (store (fx+ 320 (fx* 8 r)) (fx+ g 8))))))
+        (if (fx> hi lo)
+          (k/times (q 0 w) (is! "source offset" (d/u64-at src q) (fx+ up (fx+ (fx* 8388608 (fx+ (fx* w (if all? q r)) q)) at-slot))))
+          nil)
+        (ffi-write-u64 want-last (fx* 8 slot) g)
+        (ffi-write-u8 want-ar slot (d/yes all?))
+        (k/chk! (cat "program of chunk " (str i)) (equal (steps-of ops count 8) want))
+        (k/chk! "slot records" (and (k/same-bytes? last want-last 64) (k/same-bytes? ar want-ar 8))))))
+  ;; A job after others that left some slots unused and some in the other mode. The chunk after the last one has no program.
+  (def- check-job ((w i64) (r i64) (mode i64) (bf16 i64) (bytes i64) (first i64)) -> any !ffi
+    (k/scope
+      (let* ((chunk (if (fx= mode 0) 1048576 131072)) (chunks (fx/ (fx- (fx+ bytes chunk) 1) chunk)) (size (c/size-of "RtDmaRsJob"))
+             (job (c/put! (k/zbuf size) "RtDmaRsJob" "g0" first "n_chunks" chunks "sh_bytes" bytes "chunk_bytes" chunk "ar_mode" mode
+                          "bf16" bf16 "timeout_ms" 1))
+             (last (k/i64s (list 100 (k/u64max) 102 (k/u64max) 104 (k/u64max) 106 (k/u64max)))) (want-last (k/copy! (k/buf 64) last 64))
+             (ar (k/bytes-of (bytes-u64 72339069031481344))) (want-ar (k/copy! (k/buf 8) ar 8)))
+        (k/times (i 0 chunks) (check-chunk w r job i (fx+ first i) last ar want-last want-ar))
+        (is! "program after the last chunk" (c-rs-work job size chunks (rank-of r w) last 64 ar 8 (k/buf 256) 256 (k/buf 72) 72) 0))))
+
+  ;; ---- dKV jobs ----
+
+  ;; Step s of a job of n steps on units of 1000 floats. split? says that an earlier step already wrote the second half.
+  (def- check-step ((w i64) (r i64) (job int) (n i64) (gen i64) (base i64) (s i64) (split? bool)) -> bool !ffi
+    (k/scope
+      (let* ((kv 8192) (dkv 65536) (u 1000) (turn (fx+ base s)) (slot (fxmod turn 2)) (grads (fx* 2 (fx* w kv)))
+             (from (fx+ grads (fx* dkv (fx+ (fx* 2 r) slot))))
+             (to (fx+ grads (fx* dkv (fx+ (fx* 2 w) r)))) (half (fx* 8 u)) (split-now? (fx< (fxmod (fx+ r s) w) r)) (last? (fx= s n))
+             (ops (k/buf 224))
+             (count (c-cp-work job (c/size-of "RtDmaCpJob") (fx- s 1) (rank-of r w) kv dkv ops 224)) (place (fx* 8 (fx+ (fx* 8 slot) r))))
+        (k/chk! (cat "program of dKV step " (str s))
+          (equal (steps-of ops count 7)
+            (append
+              (if (and (fx= s 1) (fx> gen 1)) (list (wait (fx+ 1024 (fx* 8 r)) (fx- gen 1))) nil)
+              (list (wait (fx+ 704 place) turn) (list 3 (d/yes (fx= s 1)) to from (fx* 2 u)))
+              (if split-now? (list (list 3 (d/yes (not split?)) (fx+ to half) (fx+ from half) (fx* 2 u))) nil)
+              (list (store (fx+ 832 place) turn))
+              (if (and last? (fx> r 0) (not split?) (not split-now?)) (list (list 4 0 (fx+ to half) 0 half)) nil)
+              (if last? (list (store (fx+ 960 (fx* 8 r)) gen)) nil))))
+        (or split? split-now?))))
+  (def- check-steps ((w i64) (r i64) (job int) (n i64) (gen i64) (base i64) (s i64) (split? bool)) -> any !ffi
+    (if (fx<= s n) (check-steps w r job n gen base (fx+ s 1) (check-step w r job n gen base s split?))
+      (is! "dKV program after the last step" (k/scope (c-cp-work job (c/size-of "RtDmaCpJob") n (rank-of r w) 8192 65536 (k/buf 224) 224)) 0)))
+  (def- cp-job ((gen i64) (n i64) (unit i64) (base i64)) -> int !ffi
+    (c/put! (k/zbuf (c/size-of "RtDmaCpJob")) "RtDmaCpJob" "gen" gen "n_steps" n "unit_elems" unit "base_step_seq" base "timeout_ms" 1))
+
+  ;; All jobs of rank r of w.
+  (def check-programs ((w i64) (r i64)) -> any !ffi
+    (k/times (mode 0 3)
+      (k/times (bf16 0 2)
+        (k/times (z 0 6) (check-job w r mode bf16 (nth z '(16 48 4112 131072 1048576 655424)) (fx+ 200 z)))))
+    (k/times (n 1 w)
+      (k/times (gen 1 3) (k/times (base 0 2) (k/scope (check-steps w r (cp-job gen n 1000 base) n gen base 1 nil))))))
+
+  ;; ---- Bounds ----
+
+  (def- check-timeouts () -> any !ffi
+    (k/each (row (list '(0 60000000000) '(-7 60000000000) '(1234 1234000000) '(2592000000 2592000000000000) '(2592000001 2592000000000000)
+                       '(3000000000 2592000000000000) (list (k/imax) 2592000000000000)))
+      (is! (cat "timeout of " (str (car row)) " ms") (c-timeout-ns (car row)) (nth 1 row)))
+    (k/each (row '((0 1) (1 1) (108 108) (109 108))) (is! (cat "blocks for " (str (car row))) (c-row-blocks (car row)) (nth 1 row))))
+
+  ;; A collective of this kind of two ranks with a tensor of 4 MiB and 16 bytes.
+  (def- run-of ((kind i64)) -> int !ffi (c/put! (k/zbuf (c/size-of "DmaRun")) "DmaRun" "w" 2 "bytes" 4194320 "kind" kind))
+  ;; (refused! run "member" value ...): the run with these members has no program.
+  (defmacro refused! (run &rest xs) `(k/scope (is! ,(str (cons 'program xs)) (first-ops (c/put! ,run "DmaRun" ,@xs)) -1)))
+  (def- first-ops ((run int)) -> i64 !ffi (c-ops run 120 0 (k/buf 640) 640 (k/buf 1360) 1360))
+  (def- check-runs () -> any !ffi
+    (let* ((run (run-of 1)) (ops (k/buf 640)) (args (k/buf 1360)))
+      (is! "size of DmaRun" (c/size-of "DmaRun") 120)
+      (k/each (row '((0 6) (1 6) (2 262) (3 0) (-1 -1))) (is! (cat "chunk " (str (car row))) (c-ops run 120 (car row) ops 640 args 1360) (nth 1 row)))
+      (k/chk! "chunk INT64_MAX" (<= (c-ops run 120 (k/imax) ops 640 args 1360) 0))
+      (is! "null run" (c-ops 0 120 0 ops 640 args 1360) -1)
+      (is! "short run" (c-ops run 119 0 ops 640 args 1360) -1)
+      (is! "short operations" (c-ops run 120 0 ops 639 args 1360) -1)
+      (is! "short arguments" (c-ops run 120 0 ops 640 args 1359) -1)
+      (is! "null operations" (c-ops run 120 0 0 640 args 1360) -1)
+      (is! "null arguments" (c-ops run 120 0 ops 640 0 1360) -1)
+      (k/times (kind 0 3)
+        (refused! (run-of kind) "w" 1)
+        (refused! (run-of kind) "w" 9)
+        (refused! (run-of kind) "rank" 2)
+        (refused! (run-of kind) "rank" -1)
+        (refused! (run-of kind) "bytes" -1)
+        (refused! (run-of kind) "bytes" 9223372036854775807)
+        (refused! (run-of kind) "chunk" 2097153))
+      (refused! (run-of 3) "op" 0)
+      (refused! (run-of 2) "w" 3 "op" 0)))
+
+  ;; Context-parallel runs with two tensors of 16 bytes in areas of 4096. The leaf gets room for four tensors.
+  (def- check-cp-runs () -> any !ffi
+    (let* ((run (k/i64s '(1 0 2 4096 4096 0 1 2 0 0 1 1 1 1))) (tensors (k/i64s '(1 16 3 1 16 3 0 0 0 0 0 0))) (ops (k/buf 640)) (n (c/size-of "DmaCpRun")))
+      (is! "size of DmaCpRun" n 112)
+      (is! "KV get" (c-cp-ops run n tensors 96 ops 640) 3)
+      (is! "KV get with exact sizes" (c-cp-ops run n (k/copy! (k/buf 48) tensors 48) 48 (k/buf 384) 384) 3)
+      (is! "short tensors" (c-cp-ops run n tensors 47 ops 640) -1)
+      (is! "short run" (c-cp-ops run 111 tensors 96 ops 640) -1)
+      (is! "short operations" (c-cp-ops run n tensors 96 ops 383) -1)
+      (is! "null run" (c-cp-ops 0 n tensors 96 ops 640) -1)
+      (is! "null operations" (c-cp-ops run n tensors 96 0 384) -1)
+      (is! "KV done without tensors" (c-cp-ops (k/i64s '(2 0 2 4096 4096 0 0 0 0 0 1 1 1 1)) n 0 0 ops 640) 1)
+      (k/w! tensors 4 4081)
+      (is! "second tensor too long" (c-cp-ops run n tensors 96 ops 640) -17)
+      (k/w! tensors 2 2)
+      (is! "first tensor not on a device" (c-cp-ops run n tensors 96 ops 640) -16)
+      (is! "null tensors" (c-cp-ops run n 0 48 ops 640) -1)
+      (c/put! run "DmaCpRun" "gen[0]" 9223372036854775807)
+      (is! "last generation" (c-cp-ops run n tensors 96 ops 640) -1)))
+
+  ;; The worker programs for chunk or step i of rank and world rw = rank + 256 * world.
+  (def- ask-rs ((job int) (i i64) (rw i64)) -> i64 !ffi
+    (k/scope (c-rs-work job (c/size-of "RtDmaRsJob") i rw (k/zbuf 64) 64 (k/zbuf 8) 8 (k/buf 256) 256 (k/buf 72) 72)))
+  (def- ask-cp ((job int) (i i64) (rw i64)) -> i64 !ffi (k/scope (c-cp-work job (c/size-of "RtDmaCpJob") i rw 4096 4096 (k/buf 640) 640)))
+  (def- check-rs-worker () -> any !ffi
+    (let* ((last (k/zbuf 64)) (ar (k/zbuf 8)) (ops (k/buf 256)) (src (k/buf 72)) (n (c/size-of "RtDmaRsJob"))
+           (job (c/put! (k/zbuf n) "RtDmaRsJob" "g0" 1 "n_chunks" 1 "sh_bytes" 64 "chunk_bytes" 1048576 "timeout_ms" 1)))
+      (is! "null job" (c-rs-work 0 n 0 512 last 64 ar 8 ops 256 src 72) -1)
+      (is! "null slots" (c-rs-work job n 0 512 0 64 ar 8 ops 256 src 72) -1)
+      (is! "null modes" (c-rs-work job n 0 512 last 64 0 8 ops 256 src 72) -1)
+      (is! "null operations" (c-rs-work job n 0 512 last 64 ar 8 0 256 src 72) -1)
+      (is! "null sources" (c-rs-work job n 0 512 last 64 ar 8 ops 256 0 72) -1)
+      (k/chk! "first chunk" (> (ask-rs job 0 512) 0))
+      (k/each (row '((1 512 0) (-1 512 -1) (0 256 -1) (0 514 -1) (0 2304 -1) (0 66048 -1)))
+        (is! (cat "RS worker " (str row)) (ask-rs job (car row) (nth 1 row)) (nth 2 row)))
+      (c/put! job "RtDmaRsJob" "n_chunks" 2)
+      (is! "chunk without bytes" (ask-rs job 1 512) -1)
+      (c/put! job "RtDmaRsJob" "ar_mode" 3)
+      (is! "unknown mode" (ask-rs job 0 512) -1)
+      (c/put! job "RtDmaRsJob" "ar_mode" 0 "chunk_bytes" 1048577)
+      (is! "chunk too long" (ask-rs job 0 512) -1)
+      (c/put! job "RtDmaRsJob" "chunk_bytes" 1048576 "g0" 0)
+      (is! "generation 0" (ask-rs job 0 512) -1)))
+  (def- check-cp-worker () -> any !ffi
+    (let* ((ops (k/buf 640)) (n (c/size-of "RtDmaCpJob")) (job (cp-job 1 1 256 0)))
+      (is! "null job" (c-cp-work 0 n 0 512 4096 4096 ops 640) -1)
+      (is! "null operations" (c-cp-work job n 0 512 4096 4096 0 224) -1)
+      (k/chk! "first step" (> (ask-cp job 0 512) 0))
+      (k/each (row '((1 512 0) (0 256 -1) (0 514 -1))) (is! (cat "dKV worker " (str row)) (ask-cp job (car row) (nth 1 row)) (nth 2 row)))
+      (c/put! job "RtDmaCpJob" "unit_elems" 257)
+      (is! "unit too long" (ask-cp job 0 512) -1)
+      (c/put! job "RtDmaCpJob" "unit_elems" 1 "n_steps" 2)
+      (is! "more steps than peers" (ask-cp job 0 512) -1)
+      (c/put! job "RtDmaCpJob" "n_steps" 1 "gen" 0)
+      (is! "generation 0" (ask-cp job 0 512) -1)))
+  (def check-bounds () -> any !ffi
+    (check-timeouts)
+    (k/scope (check-runs))
+    (k/scope (check-cp-runs))
+    (k/scope (check-rs-worker))
+    (k/scope (check-cp-worker))))

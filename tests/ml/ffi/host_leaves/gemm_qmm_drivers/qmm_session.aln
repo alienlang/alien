@@ -1,0 +1,132 @@
+;;; A session of the C runtime for one case at a time, its tensors, and one traced QUANT_MATMUL call.
+
+(module qmm_session
+  (import w18_pure_drivers.driver_kit :as k)
+  (import c_runtime.c_access :as c)
+  (import qmm_trace :as q)
+  (import qmm_driver :as driver)
+  (export Session session-st make-session! end-session! fresh! first-slot slot tensor! operands call-quant-matmul quant-matmul! dtypes
+          with-messages errno-set! errno)
+
+  (extern-c c-shutdown "prod_rt_cublaslt_shutdown" ((st c-ptr)) -> void)
+  (extern-c c-dtype-size "prod_rt_dtype_size" ((dtype i32)) -> u64)
+  (extern-c c-quant-matmul "prod_rt_op_quant_matmul"
+    ((st c-ptr) (mode u32) (a c-ptr) (w c-ptr) (ws c-ptr) (as c-ptr) (bias c-ptr) (m i64) (n i64) (k i64) (out i32) (h c-ptr) (code c-ptr)
+     (msg c-ptr) (room u64)) -> bool)
+  (extern-c c-lookup "prod_rt_lookup_handle" ((st c-ptr) (h u64)) -> c-ptr)
+  (extern-c c-free-slot "prod_rt_free_slot_idx" ((st c-ptr) (slot i32)) -> void)
+  (extern-c c-pool-destroy "prod_rt_pool_destroy" ((pool c-ptr)) -> void)
+  (extern-c c-pool-drain "prod_rt_host_pool_drain" ((st c-ptr)) -> void)
+  (extern-c c-clear-flags "feclearexcept" ((flags i32)) -> i32)
+  (extern-c c-flags "fetestexcept" ((flags i32)) -> i32)
+
+  ;; The runtime's state, a cuBLASLt state for it, the address of errno, and the floating-point flags that a refused request must not
+  ;; raise. That is 0 when the compiler of the runtime does not promise to keep them.
+  (struct Session (st int) (lt int) (errno-at int) (flags i64))
+  (def make-session! ((flags i64)) -> Session !ffi
+    (let ((f (c/symbol "__errno_location")))
+      (make-session (k/zbuf (c/size-of "RtState")) (k/zbuf (c/size-of "RtCublasLt"))
+                    (call-c-fn (c-fn () -> c-ptr) (if (= f 0) (c/symbol "__error") f)) flags)))
+  ;; Frees what the runtime holds for it.
+  (def end-session! ((se Session)) -> i64 !ffi
+    (let ((st (session-st se)))
+      (fresh! se nil) (c-pool-destroy (c/item st "RtState.pool")) (c-pool-drain st) 0))
+
+  (def errno-set! ((se Session) (v i64)) -> any !ffi (ffi-write-i32 (session-errno-at se) 0 v))
+  (def errno ((se Session)) -> i64 !ffi (ffi-read-i32 (session-errno-at se) 0))
+
+  ;; Starts over, with a CUDA device or without.
+  (def fresh! ((se Session) (cuda? bool)) -> bool !ffi
+    (let* ((st (session-st se)) (lt (session-lt se)) (teardown (c/get st "RtState.cu.qm_teardown")) (cuda (q/yes cuda?)))
+      (if (= teardown 0) nil (call-c-fn (c-fn (c-ptr) -> void) teardown st))
+      (if (= (c/get st "RtState.cublaslt") lt) nil (c-shutdown st)) ; the runtime opens its own when a case clears the pointer
+      (k/fill-byte! (c/item st "RtState.cu") 0 (c/width-of "RtState.cu"))
+      (k/fill-byte! lt 0 (c/size-of "RtCublasLt"))
+      (k/fill-byte! (c/item st "RtState.cgraphs[0]" 1) 0 (c/width-of "RtState.cgraphs[0]"))
+      (k/fill-byte! (c/item st "RtState.slots") 0 (fx* 4096 (c/size-of "RtSlot")))
+      (k/fill-byte! (c/item st "RtState.cu_pool") 0 (c/width-of "RtState.cu_pool"))
+      (c/put! st "RtState" "cublaslt" 0 "cu_pool_len" 0 "cu_pool_bytes" 0 "free_slot_head" 0 "last_new_slot" 0 "is_cuda" cuda "cu.loaded" cuda
+              "poisoned" 0 "cuda_launches" 0 "cublas_calls" 0 "cuda_allocs" 0)
+      (c/write-text! (c/item st "RtState.sm_arch") (c/width-of "RtState.sm_arch") "sm_80")
+      (k/each (nm '(calls fail allocs layouts capture)) (q/cell! nm 0))
+      (if cuda? (progn (driver/install! st) (c/put! st "RtState" "cublaslt" (driver/install-lt! lt))) nil)
+      t))
+
+  ;; ---- Tensors ----
+
+  ;; float, half, bfloat16 and byte.
+  (def dtypes () -> (list i64) (list (c/const "DT_F32") (c/const "DT_F16") (c/const "DT_BF16") (c/const "DT_U8")))
+  ;; Tensor i of a case, in one of the slots from 2000 on.
+  (def first-slot () -> i64 2000)
+  (def slot ((se Session) (i i64)) -> int !ffi (c/item (session-st se) "RtState.slots[0]" (fx+ (first-slot) i)))
+  ;; Makes it a tensor of n elements in device memory and returns its slot.
+  (def tensor! ((se Session) (i i64) (dtype i64) (n int)) -> int !ffi
+    (let* ((s (k/fill-byte! (slot se i) 0 (c/size-of "RtSlot"))) (bytes (* n (c-dtype-size dtype))))
+      (c/put! s "RtSlot" "in_use" 1 "is_cuda" 1 "gen" 1 "numel" n "dtype" dtype "nbytes" bytes "alloc_bytes" bytes
+              "dev_ptr" (q/tagged (* 9007199254740992 (fx+ i 1))))))
+  ;; The operands A, W, w_scale, a_scale and bias of a request with dimensions M, N and K. A missing one is 0.
+  (def operands ((se Session) (mode i64) (dims (list int)) (dtype i64) (one-scale? bool) (bias? bool)) -> (list int) !ffi
+    (let* ((f32 (c/const "DT_F32")) (u8 (c/const "DT_U8")) (m (car dims)) (n (nth 1 dims)) (k (nth 2 dims)) (dynamic? (fx= mode 1)))
+      (list (tensor! se 0 (if dynamic? u8 dtype) (* m k))
+            (tensor! se 1 u8 (* n k))
+            (tensor! se 2 f32 n)
+            (if dynamic? (tensor! se 3 f32 (if one-scale? 1 m)) 0)
+            (if bias? (tensor! se 4 f32 n) 0))))
+
+  ;; Hash of a result tensor. Every NaN counts as the same value, because the payload depends on the compiler.
+  (def- result-hash ((s int)) -> int !ffi
+    (let* ((dtype (c/get-int s "RtSlot.dtype")) (wide (fx= dtype (c/const "DT_F32")))
+           (inf (cond (wide 2139095040) ((fx= dtype (c/const "DT_F16")) 31744) (t 32640)))
+           (nan (if wide 2143289344 (fx+ inf 1))))
+      (hash-from (c/get s "RtSlot.host_ptr") (if wide 4 2) inf nan 0 (k/low32 (c/get s "RtSlot.numel")) 14695981039346656037)))
+  (def- hash-from ((p int) (size i64) (inf i64) (nan i64) (i i64) (n i64) (h int)) -> int !ffi
+    (if (fx>= i n) h
+      (let* ((v (if (fx= size 4) (ffi-read-u32 p (fx* 4 i)) (ffi-read-u16 p (fx* 2 i)))) (sign (if (fx= size 4) 2147483648 32768)))
+        (hash-from p size inf nan (fx+ i 1) n (u64* (u64-xor h (if (fx> (fxmod v sign) inf) nan v)) 1099511628211)))))
+
+  ;; ---- Requests ----
+
+  ;; A buffer of n bytes that starts with text. The rest is not zero, so that a message without an end shows.
+  (def- message ((n i64) (text str)) -> int !ffi
+    (c/write-text! (k/dirty n 90) n text))
+  (def- text-of ((what str) (p int) (n i64)) -> str !ffi
+    (k/chk! (cat what " has an end") (fx>= (ffi-find-byte p 0 n 0) 0))
+    (k/cstr-at p n))
+  ;; Gives f buffers for an error code of 64 bytes and a message of n. Returns its result and "code|message".
+  (def with-messages ((n i64) (keep str) (f (fn (int int) any !ffi))) -> (list any) !ffi
+    (k/scope
+      (let* ((code (message 64 "")) (msg (message n keep)) (r (f code msg)))
+        (list r (cat (text-of "error code" code 64) "|" (text-of "error message" msg n))))))
+
+  ;; The runtime's function. st and h may be null.
+  (def call-quant-matmul ((st int) (mode i64) (xs (list int)) (dims (list int)) (out i64) (h int) (code int) (msg int) (room i64)) -> bool !ffi
+    (c-quant-matmul st mode (car xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (car dims) (nth 1 dims) (nth 2 dims) out h code msg room))
+
+  ;; One QUANT_MATMUL request in the trace: its arguments, the driver calls, the answer, errno and the counters.
+  (def quant-matmul! ((se Session) (mode i64) (xs (list int)) (dims (list int)) (out i64)) -> any !ffi
+    (q/cell! 'calls 0)
+    (q/note! (cat "qm" (str mode) " " (str (car dims)) " " (str (nth 1 dims)) " " (str (nth 2 dims)) " o" (str out) " f" (str (q/cell 'fail))
+                  " c" (str (if (= (q/cell 'capture) 2) -1 (q/cell 'capture))) " ->"))
+    (k/scope
+      (let* ((st (session-st se)) (h (k/i64s '(99))) (seen (k/buf 8))
+             (r (with-messages 512 "KEEP"
+                  (lambda ((code int) (msg int)) -> any
+                    (c-clear-flags (session-flags se))
+                    (errno-set! se 5)
+                    (let ((ok (call-quant-matmul st mode xs dims out h code msg 512)))
+                      (ffi-write-i32 seen 0 (errno se))
+                      (ffi-write-i32 seen 4 (c-flags (session-flags se)))
+                      ok))))
+             (ok (car r)) (handle (ffi-read-u64 h 0)))
+        (q/note! (cat " => " (str (q/yes ok)) " " (nth 1 r) " h" (str (q/yes (not (= handle 0)))) " n=" (str (c/get st "RtState.cuda_launches"))
+                      " b=" (str (c/get st "RtState.cublas_calls")) " a=" (str (c/get st "RtState.cuda_allocs"))
+                      " p" (str (c/get st "RtState.poisoned")) " e" (str (ffi-read-i32 seen 0))))
+        (if ok (finish-result! st handle) (k/chk! "a refused request raises no floating-point flag" (fx= (ffi-read-i32 seen 4) 0)))
+        (q/note! "\n"))))
+  ;; Notes the hash of a result in host memory, and frees the result.
+  (def- finish-result! ((st int) (handle int)) -> any !ffi
+    (let ((s (c-lookup st handle)))
+      (k/chk! "the result is a live tensor" (not (= s 0)))
+      (if (= (c/get st "RtState.is_cuda") 1) nil (q/note! (cat " " (hex16 (result-hash s)))))
+      (c-free-slot st (k/low32 (/ (- s (c/item st "RtState.slots")) (c/size-of "RtSlot"))))))
+  (def- hex16 ((v int)) -> str (let ((s (cat "000000000000000" (q/hex v)))) (sub s (fx- (len s) 16) (len s)))))
