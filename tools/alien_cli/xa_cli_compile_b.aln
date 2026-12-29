@@ -1527,7 +1527,10 @@
                            (if (or (fx>= np n) (xac-is-delim nc) (fx= nc 34) (fx= nc 124) (fx= nc 39) (fx= nc 96) (fx= nc 44))
                              (vec 'fallback nil nil nil)
                              (let* ((ne (bytes-scan-atom s np))
-                                    (npr (xac-parse-lisp (sub s np ne)))
+                                    ;; A bare dot splices the module tail; only the full reader can recover its name.
+                                    (npr (if (and (fx= (fx- ne np) 1) (fx= nc 46))
+                                           (cons nil nil)
+                                           (xac-parse-lisp (sub s np ne))))
                                     (msym (if (and (car npr) (pairp (cdr npr)) (null (cdr (cdr npr)))
                                                    (symbolp (car (cdr npr))) (not (null (car (cdr npr)))))
                                             (car (cdr npr))
