@@ -89,32 +89,17 @@
          (print (cat "[PASS] ptxas " arch ": " (str n) " plan_recsys entries, 0 stack, 0 spill, 0 warnings"))))
     t))
 
-;; Gate 1: extracts RT_CUDA_PLAN_RECSYS_PTX (RT_CUDA_PLAN_OPS_PTX_ONLY) and certifies it on four targets.
+;; Gate 1: extracts RT_CUDA_PLAN_RECSYS_PTX via the pure-Alien extractor and certifies it on four targets.
 (def- gate-ptx! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((cc (find-tool "CC" "/usr/bin/cc" "cc")) (ptxas (find-tool "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas" "ptxas")))
     (if (or (equal cc "") (equal ptxas ""))
       (print "[SKIP] plan_recsys ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
       (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-             (pdir (sh/realpath dir))
-             (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                              (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
-                                    "--out-dir" pdir "--only" "plan-ops") ""))
-             (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-             (src (sh/path-join pdir "ptx_extract.c")) (bin (sh/path-join pdir "ptx_extract")) (ptx (sh/path-join pdir "recsys.ptx"))
-             (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n#include <stdio.h>\n"
-                                           "#include \"rt_cuda_plan_ops.h\"\n"
-                                           "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n") 384))
-             (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
-             (_w2c (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
-             (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
-             (_w9c (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
-             (b (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                           (cat "-I" pdir) "-Iext/ml" src)
-                                     (append (cdr w2c) (append (cdr w9c) (list "-o" bin "-lm")))) ""))
-             (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-             (r (sh/exec-cmd (list bin) ""))
-             (text (at r 1))
-             (_o (sh/write-atomic ptx text 384))
+             (ptx (sh/path-join dir "recsys.ptx"))
+             (ex (sh/exec-cmd (list ar "--lib-dir" "lib" "--lib-dir" "tools/scripts/ptx"
+                                    "tests/ml/w31_pure_drivers/plan_recsys_ptx.aln" cc dir ptx) ""))
+             (_ex (check (cat "extract plan_recsys PTX: " (at ex 2)) (fx= 0 (at ex 0))))
+             (text (read-file ptx))
              (n (mh/count-sub text ".visible .entry" 0 0)))
         (check "plan_recsys PTX has the i32 / i64 CSR decode" (and (s/contains text "ld.global.s32") (s/contains text "cvt.s64.s32")
                                                                   (s/contains text "ld.global.nc.s32")))

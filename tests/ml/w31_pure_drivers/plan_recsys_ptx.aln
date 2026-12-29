@@ -1,0 +1,52 @@
+;;; tests/ml/w31_pure_drivers/plan_recsys_ptx.aln -- Extracts RT_CUDA_PLAN_RECSYS_PTX from
+;;; ext/ml/rt_cuda_plan_ops.h without compiling or linking any embedded C program.
+;;; Usage: alien-run --lib-dir lib --lib-dir tools/scripts/ptx
+;;;          tests/ml/w31_pure_drivers/plan_recsys_ptx.aln <cc> <work-dir> <out-ptx>
+
+(import ml.runtime_build :as rb)
+(import ptx_common :as pc)
+(import sh :as sh)
+(import str :as s)
+
+;; Keeps only -D preprocessor defines from a leaf-flags list.
+(def- keep-defines ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((s/starts-with (car xs) "-D") (keep-defines (cdr xs) (cons (car xs) acc)))
+    (t (keep-defines (cdr xs) acc))))
+
+;; Returns the PTX payload for array name from extracted (name . ptx) pairs, or errors when absent.
+(def- find-array ((arrs (list (pair str str))) (name str)) -> str
+  (cond
+    ((null arrs) (error (cat "plan_recsys_ptx: " name " missing from rt_cuda_plan_ops.h")))
+    ((equal (car (car arrs)) name) (cdr (car arrs)))
+    (t (find-array (cdr arrs) name))))
+
+;; Emits plan-ops PTX overlays, preprocesses rt_cuda_plan_ops.h directly, and writes RT_CUDA_PLAN_RECSYS_PTX to out.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv)))
+         (_argc (if (fx= (length av) 3) t (error "usage: plan_recsys_ptx.aln <cc> <work-dir> <out-ptx>")))
+         (cc (nth 0 av))
+         (pdir (sh/realpath (nth 1 av)))
+         (out (nth 2 av))
+         (ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
+               (if (stringp w) w (error "plan_recsys_ptx: alien-run not found"))))
+         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
+                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                                "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir "--only" "plan-ops")
+                          ""))
+         (_ov (if (fx= 0 (at ov 0)) t (error (cat "emit plan-ops PTX overlay: " (at ov 2)))))
+         (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
+         (_w2c (if (eq (car w2c) 'ok) t (error (cat "build common leaf: " (str (cdr w2c))))))
+         (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
+         (_w9c (if (eq (car w9c) 'ok) t (error (cat "build w9c leaf: " (str (cdr w9c))))))
+         (defs (append (keep-defines (cdr w2c) nil) (keep-defines (cdr w9c) nil)))
+         (cmd (append (list cc "-E" "-P" "-x" "c"
+                            "-DRT_CUDA_PLAN_OPS_PTX_ONLY=1" "-DALIEN_ML_HAVE_GENERATED_PTX")
+                      (append defs (list (cat "-I" pdir) "-Iext/ml" "ext/ml/rt_cuda_plan_ops.h"))))
+         (pp (sh/exec-cmd cmd ""))
+         (_pp (if (fx= 0 (at pp 0)) t (error (cat "preprocess rt_cuda_plan_ops.h: " (at pp 2)))))
+         (ptx (find-array (pc/extract-arrays (at pp 1)) "RT_CUDA_PLAN_RECSYS_PTX")))
+    (if (fx= (len ptx) 0) (error "plan_recsys_ptx: extracted RT_CUDA_PLAN_RECSYS_PTX is empty") t)
+    (if (sh/write-atomic out ptx 384) t (error (cat "plan_recsys_ptx: write failed: " out)))
+    0))
