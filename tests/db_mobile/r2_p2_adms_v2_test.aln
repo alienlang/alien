@@ -4,6 +4,7 @@
 ;;; degraded read-only quarantine, atomic action-30 reserve recomputation, root release before may_unmap,
 ;;; and published point reads before a checkpoint view, after opening it, and after WAL replay.
 ;;; Pure (--caps none --strict-types); runs natively AND on wasm32-wasi. Returns 0 on pass, else failing group #.
+(import result :as res)
 (import db_mobile.validate :as val)
 (import db_mobile.segment :as sg)
 (import db_mobile.admit :as ad)
@@ -138,6 +139,43 @@
       ;; Boundary: headroom above budget is invalid and reports -1.
       (fx= (ad/heap-used hl-bad) -1))))
 
+;; Segment error code of a result, or 0 when it succeeded.
+(def- (seg-err-of a) ((r (res/Result a sg/SegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+;; Replace byte i of raw with b.
+(def- seg-set-byte ((raw str) (i i64) (b i64)) -> str
+  (cat (sub raw 0 i) (bytes-byte b) (sub raw (fx+ i 1) (len raw))))
+
+;; Group 18: exact prefix, kind and envelope-length boundaries, each beside a valid control.
+(def- g18-segment-boundaries () -> bool
+  (let* ((m (sg/make-manifest 5 2 2 16777216 (fp32 68) 1 0 0 1 nil
+              (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 120 123456 0 0 0))
+              (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))))
+         (slot (must-ok "g18 slot" (sg/admn-encode m)))
+         (prefix (sub slot 0 232))
+         ;; The same prefix with generation zero in bytes 8 through 15.
+         (gen0 (cat (sub prefix 0 8) (rep-str (bytes-byte 0) 8 (strbuf-new 8)) (sub prefix 16 232)))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 69) 1 0 0 1 2 1))
+         (raw (must-ok "g18 segment" (sg/adms-encode hdr "hi"))))
+    (and
+      ;; The complete prefix decodes. A header alone is short, not a bad header.
+      (fx= (seg-err-of (sg/admn-decode-prefix prefix)) 0)
+      (fx= (seg-err-of (sg/admn-decode-prefix (sub slot 0 96))) 1)
+      ;; Generation zero is refused. Only the refusal counts here, because the prefix decoder folds
+      ;; it into the durability error while the full decoder calls it a bad header. An unknown
+      ;; version is refused too, and nothing past that check looks at the version bytes again.
+      (fx> (seg-err-of (sg/admn-decode-prefix gen0)) 0)
+      (fx> (seg-err-of (sg/admn-decode-prefix (seg-set-byte prefix 4 99))) 0)
+      ;; Kind 255 is a bad kind, while kind 256 is padding above the one-byte kind.
+      (fx= (seg-err-of (sg/adms-header-decode (sub raw 0 80))) 0)
+      (fx= (seg-err-of (sg/adms-header-decode (seg-set-byte raw 8 255))) 5)
+      (fx= (seg-err-of (sg/adms-header-decode (seg-set-byte (seg-set-byte raw 8 0) 9 1))) 8)
+      ;; Length is checked before magic, so 83 bad bytes are short rather than foreign.
+      (fx= (seg-err-of (sg/adms-validate-ext (ext-bytes-from-str raw))) 0)
+      (fx= (seg-err-of (sg/adms-validate-ext
+                         (ext-bytes-from-str (rep-str "X" 83 (strbuf-new 83))))) 1))))
+
 ;; Expand the ordered groups inline so a trap still reports main as its caller.
 (defmacro run-groups (code group &rest remaining)
   (if (not (and (fixnump code) (fx>= code 1)))
@@ -154,4 +192,5 @@
               g7-m5-session-lookup-and-fork-safety g8-direct-mv-transcode-and-prefix-decode
               g9-swapped-pk-fail-closed g10-snapshot-tables-parity g11-engine-point-reads
               g12-warm-and-eager-lookups g13-reads-across-blocks g14-verified-read-and-retention
-              g15-segment-sizing-and-flags g16-view-and-row-accounting g17-admission-rotation-and-heap))
+              g15-segment-sizing-and-flags g16-view-and-row-accounting g17-admission-rotation-and-heap
+              g18-segment-boundaries))
