@@ -62,7 +62,7 @@
          (match (kd/outbox-ack ob1 id)
            ((kd/OutboxAckOk ob2 _) (churn-enq-ack ob2 pfx (fx+ i 1) n))
            (_ ob1)))
-        (_ ob)))))
+        (_ (error (cat "[FAIL] test_data_outbox: churn enqueue " id)))))))
 
 ;; Test O(1) enqueue/ack, O(k) FIFO drain, invalid inputs, 256 cap, and 1,024-entry dedup eviction.
 (def- test-pure-outbox () -> i64 !io
@@ -95,6 +95,8 @@
          (ev-keep1024 (match (kd/outbox-enqueue ev1 "ev-1024" 1 1024 "put" "v") ((kd/OutboxDup _) t) (_ nil)))
          (ev-retry0 (match (kd/outbox-enqueue ev1 "ev-0" 1 0 "put" "retry") ((kd/OutboxOk _ _) t) (_ nil))))
     (chk (and bad-id bad-ctrl bad-kind dup-p dup-a miss-a fifo-ok hit-full
+              (fx= (kd/outbox-pending-count full) 256) (fx= (len (kd/outbox-drain full)) 256)
+              (fx= (kd/outboxstate-next-seq full) 257)
               ev-dup0 ev-keep1 ev-keep1024 ev-retry0 (fx= (kd/outbox-acked-count ev1) 1024))
          "pure OutboxState O(1) enqueue/ack, FIFO drain, 256 cap, 1024 eviction")))
 
@@ -143,6 +145,7 @@
                   (and (fx= (len ops) 1)
                        (equal (kd/outboxop-client-op-id (car ops)) "anchor-0")
                        (fx= (kd/outbox-pending-count ob1) 1)
+                       (fx= (kd/outboxstate-next-seq ob1) (fx+ n 2))
                        (fx= (kd/outbox-acked-count ob1) want-ack))))
                (_ nil)))
          (dt (fx- (sys-time-ns) t0)))

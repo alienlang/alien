@@ -179,7 +179,7 @@
     (chk (and (fx= (len dr) 60) (fx= (len ur) 20)
               (not (any-moved dr t 0)) (conserved dr 0) (not (js-truthy (get s3 "edTap")))
               (fx= (int (get s3 "downHo")) 960) (fx> (int (get s3 "downFs")) 0)
-              (not (any-moved ur t 0)) (not (any-header-moved ur 0)) (fx= (int (get s3 "upHo")) 960)
+              (not (any-moved ur t 0)) (conserved ur 0) (not (any-header-moved ur 0)) (fx= (int (get s3 "upHo")) 960)
               (fx> (int (get s3 "upFs")) 0) (fx< (int (get s3 "upFs")) (int (get s3 "downFs")))
               (fx= (int (get s3 "rstFs")) 0) (fx= (int (get s3 "rstHo")) 960)
               (equal (j/jget-str s3 "pullPhase" "") "ScrollChrome") (fx= (int (get s3 "pullFd")) 0)
@@ -346,7 +346,9 @@
   (if (fx>= i (len steps))
     t
     (let ((st (at steps i)))
-      (chk (and (fx= (int (get st "rc")) 2) (fx= (int (get st "flags")) 1) (fx= (int (get st "cmRc")) 0))
+      (chk (and (numberp (get st "rc")) (f64= (to-f64 (get st "rc")) 2.0)
+                (numberp (get st "flags")) (f64= (to-f64 (get st "flags")) 1.0)
+                (js-zero-p (get st "cmRc")))
            (cat "showcase step #" (str i) " failed"))
       (check-steps-ok steps (fx+ i 1)))))
 
@@ -427,9 +429,10 @@
 
 ;; Verify Suites 5..8 on the live compiled AOT showcase snapshots.
 (def- check-showcase ((sc (map str any)) (p0 i64)) -> i64 !io
-  (chk (and (fx= (int (get sc "initRc")) 0) (fx= (int (get sc "regRc")) 0)) "am_wasm_init/register_aot failed")
+  (chk (and (js-zero-p (get sc "initRc")) (js-zero-p (get sc "regRc"))) "am_wasm_init/register_aot failed")
   (chk (fx= (len (get sc "boundTargets")) 6) "expected 6 bound handler dispatches")
   (check-bound-targets (get sc "boundTargets") 0)
+  (chk (fx= (len (get sc "steps")) 7) "expected 7 showcase step statuses")
   (check-steps-ok (get sc "steps") 0)
   (let* ((feed (get sc "feed")) (ft (get feed "texts")) (fr (get feed "rects"))
          (fby (assert-layout-hit-test "Tab0-Feed" fr))
