@@ -48,8 +48,8 @@
 ;; 0. Shard-Side mTLS Config File (ownership, modes, symlinks, contents, atomic replacement)
 ;; ---------------------------------------------------------------------------
 
-;; Create cluster base dir with mode 0700 and return it: shards refuse a base that group or others can write, and the
-;; launcher would create it with the mode of the umask.
+;; Create cluster base dir with mode 0700 and return it (shards and launcher both refuse a base that group or
+;; others can write).
 (def- mk-base ((dir str)) -> str !exec (if (fx= (at (sys-exec (list "mkdir" "-m" "700" dir) "") 0) 0) dir (error (cat "mkdir failed: " dir))))
 
 ;; Run a helper command, raising when it fails.
