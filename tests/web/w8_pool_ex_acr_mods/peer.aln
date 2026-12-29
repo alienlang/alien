@@ -1,0 +1,69 @@
+;;; tests/web/w8_pool_ex_acr_mods/peer.aln -- scripted loopback peer.
+(module w8_pool_ex_acr_mods.peer
+  (export accept-loop)
+  (import acr_net :as net)
+  (import acr_http_parse :as hp)
+  (import w8_pool_ex_acr_mods.common :only (sleep-ms rep-str ok-wire CntMsg CntInc))
+
+  ;; Request path of a raw request head.
+  (def- req-path ((req str)) -> str
+    (let* ((a (string-find req " " 0)) (b (if (fx< a 0) -1 (string-find req " " (fx+ a 1)))))
+      (if (fx< b 0) "?" (sub req (fx+ a 1) b))))
+
+  ;; Write s one byte every gap-ms until the peer goes away or n bytes were sent.
+  (def- trickle ((fd i64) (s str) (i i64) (gap-ms i64)) -> bool (!io !actors)
+    (if (fx>= i (len s)) t
+      (let ((w (net/acr-tcp-write-opt fd (sub s i (fx+ i 1)) 500)))
+        (if (null w) nil (progn (sleep-ms gap-ms) (trickle fd s (fx+ i 1) gap-ms))))))
+
+  ;; The scripted answer for one request path (nil: never answer).
+  (def- script ((path str)) -> (? str)
+    (cond
+      ((equal path "/ok") (ok-wire))
+      ((equal path "/bighead") (cat "HTTP/1.1 200 OK\r\nX-Big: " (rep-str "b" 10000 nil) "\r\nContent-Length: 3\r\n\r\nbig"))
+      ((equal path "/bigbody") (cat "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" (rep-str "z" 100000 nil)))
+      ((equal path "/bigchunk") (cat "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n800\r\n" (rep-str "c" 2048 nil) "\r\n0\r\n\r\n"))
+      ((equal path "/chunked") "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
+      ((equal path "/interim")
+       (cat (rep-str (cat "HTTP/1.1 103 Early Hints\r\nLink: </" (rep-str "l" 900 nil) ">; rel=preload\r\n\r\n") 3 nil)
+            "HTTP/1.1 100 Continue\r\n\r\n" (ok-wire)))
+      ((equal path "/many-interim") (cat (rep-str "HTTP/1.1 100 Continue\r\n\r\n" 9 nil) (ok-wire)))
+      ((equal path "/switch") "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+      ((equal path "/eof-body") "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-eof")
+      ((equal path "/partial-head") "HTTP/1.1 200 OK\r\nContent-Len")
+      ((equal path "/partial-body") "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok")
+      ((equal path "/only-interim") "HTTP/1.1 100 Continue\r\n\r\n")
+      ((equal path "/connect-open") "HTTP/1.1 200 Connection Established\r\n\r\n")
+      ((equal path "/connect-ka") "HTTP/1.1 200 Connection Established\r\nConnection: keep-alive\r\n\r\n")
+      ((equal path "/connect-cl0") "HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+      ((equal path "/connect-te") "HTTP/1.1 200 Connection Established\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      ((equal path "/connect-407") "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nnope")
+      ((equal path "/204-cl") "HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n")
+      ((equal path "/204-te") "HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      (t nil)))
+
+  ;; Serve scripted requests on fd (keep-alive) until EOF; /slow never answers and /trickle trickles a head.
+  (def- conn-loop ((fd i64)) -> bool (!io !actors)
+    (let ((req (hp/read-header-block fd "" 65536 5000 0)))
+      (if (not (eq (at req 0) 'ok)) (net/acr-tcp-close fd)
+        (let* ((path (req-path (at req 1))) (w (script path)))
+          (cond
+            ((equal path "/slow") (sleep-ms 4000) (net/acr-tcp-close fd))
+            ((equal path "/trickle") (trickle fd "HTTP/1.1 200 OK\r\nX-Trickle: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n" 0 150) (net/acr-tcp-close fd))
+            ((equal path "/trickle-body")
+             (net/acr-tcp-write-opt fd "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n" 2000)
+             (trickle fd "0123456789012345678901234567890123456789" 0 150)
+             (net/acr-tcp-close fd))
+            ((null w) (net/acr-tcp-close fd))
+            ((or (equal path "/eof-body") (equal path "/partial-head") (equal path "/partial-body") (equal path "/only-interim"))
+             (net/acr-tcp-write-opt fd w 2000) (net/acr-tcp-close fd))
+            (t (net/acr-tcp-write-opt fd w 2000) (conn-loop fd)))))))
+
+  ;; Accept loop of the scripted peer.
+  (def accept-loop ((lfd i64) (cnt (pid CntMsg))) -> bool (!io !actors)
+    (let ((fd (net/acr-tcp-accept-opt lfd 200)))
+      (cond
+        ((not (null fd)) (send cnt (CntInc)) (spawn (lambda () (conn-loop fd)) nil) (accept-loop lfd cnt))
+        ((null (net/acr-tcp-read-opt lfd 0 0)) t)
+        (t (accept-loop lfd cnt)))))
+)

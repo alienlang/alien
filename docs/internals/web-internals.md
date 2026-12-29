@@ -80,7 +80,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/html_perf_test.aln --run main`
 - **[`auth_test`](../../tests/web/pure/auth_test.aln)**
   - **Covers:** HS256 JWT, CSRF tokens and middleware, PKCE, rate limiter
-  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/auth_test.aln --run main`
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/auth_test.aln --run main`
 - **[`upload_test`](../../tests/web/pure/upload_test.aln)**
   - **Covers:** Boundary grammar, limits, content-type allowlist, filename sanitization, 1-byte chunk splits, quoted `;` in parameter values, malformed-parameter smuggling
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/upload_test.aln --run main`

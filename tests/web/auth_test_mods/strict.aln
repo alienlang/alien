@@ -1,0 +1,145 @@
+;;; tests/web/auth_test_mods/strict.aln -- strict JOSE and verifier parity.
+(module auth_test_mods.strict
+  (export test-m4-jwt-strict test-hs256-verifier-parity)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import web.auth :as auth)
+  (import webauth :as webauth)
+  (import web_unit_helpers :only (chk))
+  (import auth_test_mods.common :only (dup-pow2 rep-str-auth forge-hs256))
+
+  ;; 9. M4 audit: strict JOSE parsing and canonical encodings. A non-canonical base64url signature, a lowercase alg,
+  ;; duplicate or string-typed claims and a forged MAC over a re-encoded payload are all rejected; an unknown header
+  ;; field (kid) never selects a key.
+  (def test-m4-jwt-strict () -> bool
+    (let* ((secret "0123456789abcdef0123456789abcdef")
+           (claims "{\"exp\":2000}")
+           (tok (match (auth/jwt-sign-hs256 secret claims) ((res/Ok tk) tk) ((res/Err e) (error e))))
+           (n (len tok))
+           (alt (cat (sub tok 0 (fx- n 1)) (bytes-byte (fx+ (byte tok (fx- n 1)) 1))))
+           (hdr (sub tok 0 (bytes-find-byte tok 0 46)))
+           (mint (lambda ((h str) (payload str)) -> str
+                   (let ((inp (cat h "." (crypto/base64url-nopad-encode payload))))
+                     (cat inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret inp))))))
+           (err-p (lambda ((tk str)) -> bool (match (auth/jwt-verify-hs256 secret tk 1500 nil nil) ((res/Err _) t) (_ nil)))))
+      (and
+        (chk "m4-jwt-noncanonical-sig-b64" (funcall err-p alt))
+        (chk "m4-jwt-lowercase-alg" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"hs256\"}") claims)))
+        (chk "m4-jwt-duplicate-exp" (funcall err-p (funcall mint hdr "{\"exp\":2000,\"exp\":9999999999}")))
+        (chk "m4-jwt-string-exp" (funcall err-p (funcall mint hdr "{\"exp\":\"9999999999\"}")))
+        (chk "m4-jwt-crit-header" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"crit\":[\"x\"]}") claims)))
+        ;; Wave 8C jwt_checked regressions: alg=none mixed-case, dup/non-string alg, non-canonical b64url, lone surrogate.
+        (chk "w8c-jwt-alg-none-mixed" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"NoNe\"}") claims)))
+        (chk "w8c-jwt-dup-alg" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"alg\":\"HS256\"}") claims)))
+        (chk "w8c-jwt-non-str-alg" (funcall err-p (funcall mint (crypto/base64url-nopad-encode "{\"alg\":256}") claims)))
+        (chk "w8c-jwt-noncanonical-hdr-b64"
+          (let* ((h0 (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"a\":12}"))
+                 (hl (len h0))
+                 (hbad (cat (sub h0 0 (fx- hl 1)) (bytes-byte (fx+ (byte h0 (fx- hl 1)) 1)))))
+            (funcall err-p (funcall mint hbad claims))))
+        (chk "w8c-jwt-lone-surrogate-payload"
+          (funcall err-p (funcall mint hdr "{\"exp\":2000,\"s\":\"\\uD800\"}")))
+        ;; Depth consistency: 32-nested-array claims (depth 33 <= 60) round-trip cleanly; >60 rejected by both sign & verify.
+        (chk "w8c-jwt-depth-32-roundtrip"
+          (let* ((open32 (rep-str-auth "[" 32 (strbuf-new 32)))
+                 (close32 (rep-str-auth "]" 32 (strbuf-new 32)))
+                 (c32 (cat "{\"exp\":2000,\"a\":" open32 "1" close32 "}")))
+            (match (auth/jwt-sign-hs256 secret c32)
+              ((res/Err _) nil)
+              ((res/Ok t32)
+               (match (auth/jwt-verify-hs256 secret t32 1500 nil nil)
+                 ((res/Ok p) (equal p c32))
+                 (_ nil))))))
+        (chk "w8c-jwt-depth-61-rejected"
+          (let* ((open61 (rep-str-auth "[" 61 (strbuf-new 61)))
+                 (close61 (rep-str-auth "]" 61 (strbuf-new 61)))
+                 (c61 (cat "{\"exp\":2000,\"a\":" open61 "1" close61 "}")))
+            (and (match (auth/jwt-sign-hs256 secret c61) ((res/Err _) t) (_ nil))
+                 (funcall err-p (funcall mint hdr c61)))))
+        (chk "m4-jwt-kid-ignored-same-key"
+          (match (auth/jwt-verify-hs256 secret (funcall mint (crypto/base64url-nopad-encode "{\"alg\":\"HS256\",\"kid\":\"../k\"}") claims)
+                   1500 nil nil)
+            ((res/Ok p) (equal p claims)) (_ nil)))
+        (chk "m4-jwt-other-key-rejected"
+          (match (auth/jwt-verify-hs256 "fedcba9876543210fedcba9876543210" tok 1500 nil nil) ((res/Err _) t) (_ nil)))
+        (chk "m4-csrf-noncanonical-mac"
+          (let* ((ctok (match (auth/csrf-token-make secret "s" "nonce-0123456789abcdef") ((res/Ok tk) tk) (_ "")))
+                 (m (len ctok))
+                 (bad (cat (sub ctok 0 (fx- m 1)) (bytes-byte (fx+ (byte ctok (fx- m 1)) 1)))))
+            (and (auth/csrf-verify secret "s" ctok ctok) (not (auth/csrf-verify secret "s" bad bad)))))
+        ;; Fast-path JWT scanner must reject raw invalid UTF-8 bytes in flat claims (falling back to json/parse-unique).
+        (chk "jwt-profile-rejects-invalid-utf8-sub"
+          (let* ((prof (mw/make-jwtprofile (mw/PinHs256) secret "https://iss" "app" 3600))
+                 (bad-ff (funcall mint hdr (cat "{\"iss\":\"https://iss\",\"aud\":\"app\",\"iat\":1500,\"sub\":\"u" (bytes-byte 255) "\",\"exp\":2000}")))
+                 (bad-sur (funcall mint hdr (cat "{\"iss\":\"https://iss\",\"aud\":\"app\",\"iat\":1500,\"sub\":\"u"
+                                                 (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\",\"exp\":2000}")))
+                 (ok-utf8 (funcall mint hdr (cat "{\"iss\":\"https://iss\",\"aud\":\"app\",\"iat\":1500,\"sub\":\"u"
+                                                 (bytes-byte 195) (bytes-byte 169) "\",\"exp\":2000}"))))
+            (and (match (mw/jwt-profile-verify prof bad-ff 1500) ((res/Err _) t) (_ nil))
+                 (match (mw/jwt-profile-verify prof bad-sur 1500) ((res/Err _) t) (_ nil))
+                 (match (mw/jwt-profile-verify prof ok-utf8 1500)
+                   ((res/Ok sub-v) (equal sub-v (cat "u" (bytes-byte 195) (bytes-byte 169))))
+                   (_ nil)))))
+        (chk "rl-forged-cfg-fails-closed-no-div0"
+          (let* ((rl-z (auth/make-ratelimiter (auth/make-ratelimitcfg 10 0 100) (map) 0 nil nil))
+                 (rl-big (auth/make-ratelimiter (auth/make-ratelimitcfg 100000000000000000 1 100) (map) 0 nil nil))
+                 (rl-neg (auth/make-ratelimiter (auth/make-ratelimitcfg 10 10 0) (map) 0 nil nil))
+                 (rz (auth/rate-limiter-check rl-z "k" 1000 11))
+                 (rb (auth/rate-limiter-check rl-big "k" 1000 1))
+                 (rn (auth/rate-limiter-check rl-neg "k" 1000 1)))
+            (and (not (auth/ratelimitres-allowed rz)) (fx= (auth/ratelimitres-retry-after-ms rz) 1000)
+                 (not (auth/ratelimitres-allowed rb))
+                 (not (auth/ratelimitres-allowed rn)))))
+        ;; Direct make-csrfcfg with mixed-case header name must match lowercase incoming request headers.
+        (chk "csrf-middleware-mixed-case-cfg-header"
+          (let* ((ctok (match (auth/csrf-token-make secret "sess-mc" "nonce-0123456789abcdef") ((res/Ok tk) tk) (_ "")))
+                 (cfg (auth/make-csrfcfg secret "csrf" "X-CSRF-Token" "https://app.example"))
+                 (wrap (auth/csrf-middleware cfg (lambda ((_r wt/WebReq)) -> (? str) "sess-mc")))
+                 (handler (funcall wrap (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok"))))
+                 (req (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" "app.example"
+                        (list (cons "origin" "https://app.example")
+                              (cons "cookie" (cat "csrf=" ctok))
+                              (cons "x-csrf-token" ctok))
+                        (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "r-mc"))
+                 (env (wt/make-reqenv 1500 1500000 "" nil "" "")))
+            (fx= (wt/webresp-status (funcall handler req env)) 200))))))
+
+  ;; Require both HS256 verifiers to give the expected verdict for a correctly signed token under each header.
+  (def- hs256-parity ((secret str) (hdrs (list str)) (accept bool)) -> bool
+    (or (null hdrs)
+        (let* ((pl "{\"sub\":\"u\",\"exp\":2000}") (tok (forge-hs256 secret (car hdrs) pl))
+               (ok-p (lambda ((r (res/Result str str))) -> bool (match r ((res/Ok p) (equal p pl)) ((res/Err _) nil)))))
+          (and (chk (cat "web.auth header " (car hdrs)) (eq accept (funcall ok-p (auth/jwt-verify-hs256 secret tok 1500 nil nil))))
+               (chk (cat "webauth header " (car hdrs)) (eq accept (funcall ok-p (webauth/jwt-verify-hs256 secret tok 1500))))
+               (hs256-parity secret (cdr hdrs) accept)))))
+
+  ;; 11. web.auth and webauth share one HS256 header policy (RFC 7515: unknown parameters ignored) and one secret policy.
+  (def test-hs256-verifier-parity () -> bool
+    (let* ((secret "0123456789abcdef0123456789abcdef") (zero32 (dup-pow2 (bytes-byte 0) 5)) (hdr "{\"alg\":\"HS256\"}")
+           (pl "{\"sub\":\"u\",\"exp\":2000}") (inner (forge-hs256 secret hdr pl))
+           (bad-p (lambda ((r (res/Result str str))) -> bool (match r ((res/Err _) t) (_ nil))))
+           (both-bad (lambda ((k str) (tok str)) -> bool
+                       (and (funcall bad-p (auth/jwt-verify-hs256 k tok 1500 nil nil)) (funcall bad-p (webauth/jwt-verify-hs256 k tok 1500))))))
+      (and
+        (hs256-parity secret
+          (list hdr "{\"alg\":\"HS256\",\"typ\":\"\"}" "{\"alg\":\"HS256\",\"typ\":\"at+jwt\"}" "{\"alg\":\"HS256\",\"cty\":\"\"}"
+                "{\"alg\":\"HS256\",\"cty\":\"text/jwt\"}" "{\"alg\":\"HS256\",\"cty\":\"application/jwe\"}" "{\"alg\":\"HS256\",\"kid\":\"\"}"
+                "{\"alg\":\"HS256\",\"kid\":\"my key\"}" (cat "{\"alg\":\"HS256\",\"kid\":\"" (dup-pow2 "k" 9) "\"}")
+                "{\"alg\":\"HS256\",\"enc\":\"A256GCM\",\"zip\":\"DEF\"}" "{\"alg\":\"HS256\",\"iv\":\"x\",\"tag\":\"x\",\"foo\":[1]}") t)
+        (hs256-parity secret
+          (list "{\"alg\":\"none\"}" "{\"alg\":\"HS512\"}" "{\"alg\":\"RS256\"}" "{\"typ\":\"JWT\"}" "{\"alg\":\"HS256\",\"crit\":[\"exp\"]}"
+                "{\"alg\":\"HS256\",\"crit\":[\"b64\"],\"b64\":false}" "{\"alg\":\"HS256\",\"b64\":false}" "{\"alg\":\"HS256\",\"b64\":true}"
+                "{\"alg\":\"HS256\",\"jku\":\"u\"}" "{\"alg\":\"HS256\",\"jwk\":{}}" "{\"alg\":\"HS256\",\"x5u\":\"u\"}" "{\"alg\":\"HS256\",\"x5c\":[]}"
+                "{\"alg\":\"HS256\",\"kid\":7}" "{\"alg\":\"HS256\",\"typ\":7}" "{\"alg\":\"HS256\",\"cty\":7}" "{\"alg\":\"HS256\",\"cty\":\"JWT\"}" "{\"alg\":\"HS256\",\"cty\":\"application/jwt\"}"
+                "{\"alg\":\"HS256\",\"cty\":null}"
+                "{\"alg\":\"HS256\",\"kid\":\"a\",\"\\u006bid\":\"b\"}" "{\"alg\":\"HS256\",\"x\":1,\"x\":1}"
+                (cat "{\"alg\":\"HS256\",\"x\":" (dup-pow2 "[" 6) (dup-pow2 "]" 6) "}")) nil)
+        (chk "both refuse an all-zero secret" (funcall both-bad zero32 (forge-hs256 zero32 hdr pl)))
+        (chk "both refuse a short secret" (funcall both-bad (sub secret 0 31) (forge-hs256 (sub secret 0 31) hdr pl)))
+        (chk "both refuse a signed nested JWT" (funcall both-bad secret (forge-hs256 secret hdr inner)))
+        (chk "both refuse a five-segment JWE" (funcall both-bad secret (cat (crypto/base64url-nopad-encode "{\"alg\":\"dir\",\"enc\":\"A256GCM\"}") "..AAAA.AAAA.AAAA")))
+        (chk "both refuse a header past the token limit"
+          (funcall both-bad secret (forge-hs256 secret (cat "{\"alg\":\"HS256\",\"kid\":\"" (dup-pow2 "k" 16) "\"}") pl))))))
+)

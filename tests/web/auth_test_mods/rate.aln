@@ -1,0 +1,131 @@
+;;; tests/web/auth_test_mods/rate.aln -- PKCE and token-bucket limiter.
+(module auth_test_mods.rate
+  (export test-pkce test-rate-limiter test-w4-ratelimit-csrf-pkce)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.auth :as auth)
+  (import web_unit_helpers :only (chk resp-hdr))
+  (import auth_test_mods.common :only (mk-req mk-env))
+
+  ;; 4. OAuth2 PKCE S256 RFC 7636 Appendix B test vector and charset/length checks.
+  (def test-pkce () -> bool
+    (let* ((rfc-v "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+           (rfc-c "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+           (too-short "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (bad-char "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjX+")
+           (v128 (cat rfc-v rfc-v (sub rfc-v 0 42)))
+           (v129 (cat v128 "a")))
+      (and
+        (chk "pkce-rfc7636-challenge"
+          (match (auth/pkce-code-challenge-s256 rfc-v)
+            ((res/Ok c) (equal c rfc-c))
+            (_ nil)))
+        (chk "pkce-verify-ok" (auth/pkce-verify-s256 rfc-v rfc-c))
+        (chk "pkce-verify-wrong" (not (auth/pkce-verify-s256 rfc-v "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN")))
+        (chk "pkce-reject-0" (not (auth/pkce-verifier-valid-p "")))
+      (chk "pkce-reject-42" (not (auth/pkce-verifier-valid-p too-short)))
+        (chk "pkce-reject-bad-char" (match (auth/pkce-code-challenge-s256 bad-char) ((res/Err _) t) (_ nil)))
+        (chk "pkce-accept-128" (auth/pkce-verifier-valid-p v128))
+        (chk "pkce-reject-129" (not (auth/pkce-verifier-valid-p v129))))))
+
+  ;; Insert n distinct keys into rl to verify bounded max-keys eviction invariant.
+  (def- flood-keys-loop ((rl auth/RateLimiter) (i i64) (n i64) (max-k i64)) -> bool
+    (if (fx>= i n)
+      (fx<= (len (auth/ratelimiter-buckets rl)) max-k)
+      (let* ((r (auth/rate-limiter-check rl (cat "ip-" (str i)) (fx+ 1000 (fx* i 10)) 1))
+             (rl1 (auth/ratelimitres-limiter r)))
+        (and (fx<= (len (auth/ratelimiter-buckets rl1)) max-k)
+             (flood-keys-loop rl1 (fx+ i 1) n max-k)))))
+
+  ;; 5. Deterministic token-bucket rate limiter, O(1) FIFO eviction, clock skew, and stateful 429 middleware tests.
+  (def test-rate-limiter () -> bool
+    (let ((bad-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 0 10 100)))
+          (too-many-keys (auth/rate-limiter-new (auth/make-ratelimitcfg 10 10 65537)))
+          (ok-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 2 2 3)))
+          (skew-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 1 1 8)))
+          (rot-cfg (auth/rate-limiter-new (auth/make-ratelimitcfg 1 1 500))))
+      (match ok-cfg
+        ((res/Err e) (chk (cat "rl-new-ok: " e) nil))
+        ((res/Ok rl0)
+         (let* ((r1 (auth/rate-limiter-check rl0 "k1" 1000 1))
+                (r2 (auth/rate-limiter-check (auth/ratelimitres-limiter r1) "k1" 1000 1))
+                (r3 (auth/rate-limiter-check (auth/ratelimitres-limiter r2) "k1" 1000 1))
+                ;; Refill 2 tokens/sec => 500ms grants 1 token!
+                (r4 (auth/rate-limiter-check (auth/ratelimitres-limiter r3) "k1" 1500 1))
+                ;; Clock skew backwards must not mint free tokens on return to original time
+                (skew-ok (match skew-cfg
+                           ((res/Ok srl0)
+                            (let* ((s1 (auth/rate-limiter-check srl0 "k" 10000 1))
+                                   (s2 (auth/rate-limiter-check (auth/ratelimitres-limiter s1) "k" 9000 1))
+                                   (s3 (auth/rate-limiter-check (auth/ratelimitres-limiter s2) "k" 10000 1))
+                                   (s4 (auth/rate-limiter-check (auth/ratelimitres-limiter s3) "k" 11000 1)))
+                              (and (auth/ratelimitres-allowed s1)
+                                   (not (auth/ratelimitres-allowed s2))
+                                   (not (auth/ratelimitres-allowed s3))
+                                   (auth/ratelimitres-allowed s4))))
+                           (_ nil)))
+                (rot-ok (match rot-cfg
+                          ((res/Ok rrl0) (flood-keys-loop rrl0 0 2000 500))
+                          (_ nil)))
+                ;; Send N+1 requests (capacity 2 -> 3 requests) through stateful rate-limit-middleware
+                (base-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "ok")))
+                (req (mk-req "GET" "/api" nil (wt/ReqEmpty)))
+                (mw-h (funcall (auth/rate-limit-middleware (lambda ((r wt/WebReq)) -> str (wt/webreq-peer-addr r)) 1) base-h))
+                (m1 (funcall mw-h rl0 req (mk-env 1000)))
+                (m2 (funcall mw-h (cdr m1) req (mk-env 1000)))
+                (m3 (funcall mw-h (cdr m2) req (mk-env 1000))))
+           (and
+             (chk "rl-reject-bad-cfg" (match bad-cfg ((res/Err _) t) (_ nil)))
+             (chk "rl-reject-max-keys-over-65536" (match too-many-keys ((res/Err _) t) (_ nil)))
+             (chk "rl-first-allowed" (and (auth/ratelimitres-allowed r1) (fx= (auth/ratelimitres-remaining r1) 1)))
+             (chk "rl-second-allowed" (and (auth/ratelimitres-allowed r2) (fx= (auth/ratelimitres-remaining r2) 0)))
+             (chk "rl-third-denied" (and (not (auth/ratelimitres-allowed r3)) (fx= (auth/ratelimitres-retry-after-ms r3) 500)))
+             (chk "rl-refill-500ms-allowed" (and (auth/ratelimitres-allowed r4) (fx= (auth/ratelimitres-remaining r4) 0)))
+             (chk "rl-clock-skew-no-free-tokens" skew-ok)
+             (chk "rl-bounded-fifo-eviction" (flood-keys-loop rl0 0 25 3))
+             (chk "rl-bounded-fifo-2000-keys" rot-ok)
+             (chk "rl-mw-req1-200" (and (fx= (wt/webresp-status (car m1)) 200)
+                                        (equal (resp-hdr (car m1) "x-ratelimit-remaining") "1")))
+             (chk "rl-mw-req2-200" (and (fx= (wt/webresp-status (car m2)) 200)
+                                        (equal (resp-hdr (car m2) "x-ratelimit-remaining") "0")))
+             (chk "rl-mw-req3-429" (and (fx= (wt/webresp-status (car m3)) 429)
+                                        (equal (resp-hdr (car m3) "retry-after") "1")
+                                        (equal (resp-hdr (car m3) "x-ratelimit-remaining") "0")))))))))
+
+  ;; 7. Wave-4 rate limiter overflow, clock and cost regressions plus CSRF/PKCE edge cases.
+  (def test-w4-ratelimit-csrf-pkce () -> bool
+    (let* ((rl0 (match (auth/rate-limiter-new (auth/make-ratelimitcfg 5 1 4)) ((res/Ok r) r) (_ (error "rl"))))
+           (big (auth/rate-limiter-check rl0 "k" 1000 1152921504606846975))
+           (huge1 (auth/rate-limiter-check rl0 "k" 1000 10000000000000000))
+           (over (auth/rate-limiter-check rl0 "k" 1000 6))
+           (neg (auth/rate-limiter-check rl0 "k" 1000 -7))
+           (e1 (auth/rate-limiter-check rl0 "k" -1152921504606846976 5))
+           (e2 (auth/rate-limiter-check (auth/ratelimitres-limiter e1) "k" 1152921504606846975 5))
+           (e3 (auth/rate-limiter-check (auth/ratelimitres-limiter e2) "k" -1152921504606846976 1))
+           (secret "fedcba9876543210fedcba9876543210")
+           (rfc-v "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+      (and
+        (chk "w4-rl-max-cost-no-wrap"
+          (and (not (auth/ratelimitres-allowed big)) (fx= (auth/ratelimitres-retry-after-ms big) 1000)
+               (fx= (auth/ratelimitres-remaining big) 5)))
+        (chk "w4-rl-1e16-cost-no-wrap"
+          (and (not (auth/ratelimitres-allowed huge1)) (fx= (auth/ratelimitres-retry-after-ms huge1) 1000)))
+        (chk "w4-rl-cost-over-cap-denied" (not (auth/ratelimitres-allowed over)))
+        (chk "w4-rl-negative-cost-free" (and (auth/ratelimitres-allowed neg) (fx= (auth/ratelimitres-remaining neg) 5)))
+        (chk "w4-rl-extreme-clock-no-trap"
+          (and (auth/ratelimitres-allowed e1) (fx= (auth/ratelimitres-remaining e1) 0)
+               (auth/ratelimitres-allowed e2) (fx= (auth/ratelimitres-remaining e2) 0)
+               (not (auth/ratelimitres-allowed e3))))
+        (chk "w4-csrf-empty-tokens" (not (auth/csrf-verify secret "s" "" "")))
+        (chk "w4-csrf-dot-only" (not (auth/csrf-verify secret "s" "." ".")))
+        (chk "w4-csrf-two-dots" (not (auth/csrf-verify secret "s" "a.b.c" "a.b.c")))
+        (chk "w4-csrf-short-nonce" (match (auth/csrf-token-make secret "s" "short") ((res/Err _) t) (_ nil)))
+        (chk "w4-pkce-43-ok" (auth/pkce-verifier-valid-p rfc-v))
+        (chk "w4-pkce-space" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) " "))))
+        (chk "w4-pkce-percent" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) "%"))))
+        (chk "w4-pkce-plus" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) "+"))))
+        (chk "w4-pkce-nul" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 42) (bytes-byte 0)))))
+        (chk "w4-pkce-utf8" (not (auth/pkce-verifier-valid-p (cat (sub rfc-v 0 41) (bytes-byte 195) (bytes-byte 169)))))
+        (chk "w4-pkce-empty-challenge" (not (auth/pkce-verify-s256 rfc-v "")))
+        (chk "w4-ct-eq-symmetric" (and (not (auth/auth-ct-eq "abc" "abd")) (not (auth/auth-ct-eq "abd" "abc")))))))
+)
