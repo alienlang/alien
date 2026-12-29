@@ -7,6 +7,7 @@
 # source-checks: bench/ml_mobile/apple_footprint_gate.als fmt,size
 # source-checks: bench/verify/ml_mobile/native_bounds_seed_s.als fmt,size
 # source-checks: tests/ml_mobile/harness/rt_math_simd.als fmt,size
+# source-checks: tests/ml_mobile/harness/w7_wasm_timers.als fmt,size
 # source-checks: examples/ml_mobile/android/ampk_jni_s.als fmt,size
 # source-checks: examples/ml_mobile/ios/ampk_timing_host_s.als fmt,size
 # source-checks: examples/ml_mobile/ios/ampk_timing_main.als fmt,size
@@ -248,6 +249,7 @@ tests/ml_mobile/harness/rt_w7_harness.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_pack.aln w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_audit.aln plan,wasm,w7_kernels,fmt,size
 tests/ml_mobile/w7_wasm_test.aln w7_kernels,fmt,size
+tests/ml_mobile/harness/w7_wasm_timers.als w7_kernels
 tests/ml_mobile/harness/w7_wasm_shim.mjs w7_kernels
 lib/ml_mobile/ref_numerics.aln pure,kernels,plan,runtime,packer,mobile,wasm,metal_host,speech,vision,w7_kernels,fmt
 lib/ml_mobile/kernels_q8.aln pure,w7_kernels,fmt

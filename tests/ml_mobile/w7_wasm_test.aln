@@ -4,6 +4,7 @@
   (import sjson :as j)
   (import str :as s)
   (import w7_pack :as pack)
+  (import w7_wasm_audit :as audit)
   (export run-w7-wasm bad-init-wasm)
 
   ;; Fail closed on malformed fixtures, engine output or arithmetic drift.
@@ -88,19 +89,19 @@
 
   ;; Timing operations that read at least one row per iteration; GEMV and noop accept m = 0.
   (def- timing-row-ops () -> (list str)
-    (list "copy" "copy_only" "cDot" "bench_resident" "dot_row" "dot_row_nocopy"))
+    (list "copy" "copy_only" "c_dot_row" "bench_resident" "dot_row" "dot_row_nocopy"))
 
   ;; Timing operations that validly accept m = 0.
-  (def- timing-zero-ops () -> (list str) (list "noop" "cGemv" "bench_gemv_resident" "gemv"))
+  (def- timing-zero-ops () -> (list str) (list "noop" "c_gemv" "bench_gemv_resident" "gemv"))
 
   ;; True when s appears in xs.
   (def- in-strs? ((s str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((equal s (car xs)) t) (t (in-strs? s (cdr xs)))))
 
-  ;; Alien timing policy: string op in timer table, valid 3-slot i32 capacities, overflow-safe
+  ;; Alien timing policy: string op in timer table, u32 iteration count, valid 3-slot i32 capacities, overflow-safe
   ;; payload/allocation bounds checked before every fx*, and m >= 1 for row operations.
   (def- timing-shape-ok? ((op any) (count i64) (m i64) (nb i64) (caps (vec i64)) (blen i64)) -> bool
-    (if (or (not (stringp op)) (not (fx= (len caps) 3)) (fx< count 0) (fx< m 0) (fx< nb 0)
+    (if (or (not (stringp op)) (not (fx= (len caps) 3)) (fx< count 0) (fx> count 4294967295) (fx< m 0) (fx< nb 0)
             (fx< blen 0) (fx> blen 2147483647))
       nil
       (let* ((c0 (at caps 0)) (c1 (at caps 1)) (c2 (at caps 2))
@@ -120,20 +121,20 @@
   ;; Build one policy-checked timing call for the bench payload (141,568 bytes).
   (def- timed ((op str) (count i64) (m i64) (nb i64) (mode i64) (caps (vec i64))) -> (vec any)
     (chk (timing-shape-ok? op count m nb caps 141568) (cat "invalid timing plan: " op))
-    (vec "time" (vec op count m nb mode)))
+    (vec "time" op count m nb mode))
 
   ;; The benchmark payload is 64 rows of 64 Q8_0 blocks followed by the A8 vector.
   (def- load-bench () -> (vec any) (vec "bench" 0 139264 141568))
 
-  ;; Warm up every Wasm export and JS timer loop before measured intervals, then reload clean bench inputs.
+  ;; Warm up every kernel, Wasm timing loop and the host copy before measured intervals, then reload clean bench inputs.
   (def- warmup ((c bool) (caps (vec i64))) -> (vec any)
     (vec (load-bench)
          (timed "noop" 5000 64 64 0 caps)
          (timed "copy_only" 200 64 64 0 caps)
-         (if c (timed "cDot" 200 64 64 0 caps) (vec "memory"))
+         (if c (timed "c_dot_row" 200 64 64 0 caps) (vec "memory"))
          (timed "bench_resident" 200 64 64 0 caps)
          (timed "bench_resident" 200 4 64 1 caps)
-         (if c (timed "cGemv" 5 64 64 0 caps) (vec "memory"))
+         (if c (timed "c_gemv" 5 64 64 0 caps) (vec "memory"))
          (timed "bench_gemv_resident" 5 64 64 0 caps)
          (timed "copy" 200 64 64 0 caps)
          (timed "dot_row" 200 64 64 0 caps)
@@ -141,19 +142,30 @@
          (timed "gemv" 5 64 64 0 caps)
          (load-bench)))
 
+  ;; Time a matrix product between a fill of its output with NaN and a read of that output. The read is a product of
+  ;; zero rows, which writes nothing.
+  (def- timed-gemv ((op str) (caps (vec i64))) -> (vec any)
+    (vec "batch" (vec (vec "fill" 64 2143289344) (timed op 50 64 64 0 caps) (vec "gemv" "gemv" 0 64 64))))
+
+  ;; Time the host copy over other operands (row 1 as the weights, row 2 as the activations), so that only the copy
+  ;; can put row 0 (544 words) and the activations (576 words) there. Then restore the inputs, C11's too.
+  (def- timed-copy ((caps (vec i64))) -> (vec any)
+    (vec "batch" (vec (vec "bench" 2176 4352 6656) (timed "copy" 2000 64 64 0 caps) (vec "operands" 544 576)
+                      (load-bench))))
+
   ;; Construct the host timing calls (unreported warmup first), keeping memory snapshots outside intervals.
   (def- timings ((c bool) (caps (vec i64))) -> (vec any)
     (vec (vec "batch" (warmup c caps))
          (timed "noop" 100000 64 64 0 caps)
-         (timed "copy" 2000 64 64 0 caps)
+         (timed-copy caps)
          (timed "copy_only" 2000 64 64 0 caps)
-         (if c (timed "cDot" 2000 64 64 0 caps) (vec "memory"))
+         (if c (timed "c_dot_row" 2000 64 64 0 caps) (vec "memory"))
          (timed "bench_resident" 2000 64 64 0 caps)
          (timed "bench_resident" 2000 4 64 1 caps)
          (vec "memory") (timed "dot_row" 2000 64 64 0 caps) (vec "memory")
          (timed "dot_row_nocopy" 2000 64 64 0 caps)
-         (if c (timed "cGemv" 50 64 64 0 caps) (vec "memory"))
-         (load-bench) (timed "bench_gemv_resident" 50 64 64 0 caps) (timed "gemv" 50 64 64 0 caps)))
+         (if c (timed "c_gemv" 50 64 64 0 caps) (vec "memory"))
+         (load-bench) (timed-gemv "bench_gemv_resident" caps) (timed-gemv "gemv" caps)))
 
   ;; Preserve the fourth sentinel word and exercise non-power-of-two wrap and stress in all three modes.
   (def- tail-calls () -> (vec any)
@@ -215,26 +227,44 @@
   (def- sum-ok ((words (vec i64)) (want f64)) -> bool
     (f64= (bits->f64 (+ (at words 0) (* 4294967296 (at words 1)))) want))
 
-  ;; Format a single measured interval using the iteration count supplied to hrtime's loop.
+  ;; Compare a count or byte total. It shows how far the loop counted, not that each iteration called its kernel.
+  (def- count-ok ((v (vec any)) (want i64)) -> bool (sum-ok (at v 1) (f64 want)))
+
+  ;; Format a single measured interval using the iteration count supplied to the timing loop.
   (def- report ((v (vec any)) (cmd (vec any)) (label str)) -> i64 !io
-    (let ((ns (at v 0)) (n (at (at cmd 1) 1)))
+    (let ((ns (at v 0)) (n (at cmd 2)))
       (print (cat "[BENCH] wasm_" label "=" (str (fx/ ns n)) " ns/op (total=" (str ns) " ns, iters=" (str n) ")"))
       0))
 
-  ;; Verify the warmup, crossing, resident, copy and wrap checks before publishing any benchmark lines.
-  (def- verify-bench ((b str) (p i64) (timed (vec any)) (tail (vec any)) (c bool) (caps (vec i64))) -> i64 !io
-    (let* ((cmd (timings c caps)) (full (sum-rows b p 64 0 2000 0.0)) (small (sum-rows b p 4 0 2000 0.0))
-           (wrap (sum-rows b p 3 0 7 0.0)) (z (at tail 1)))
+  ;; Verify the zero-width, m = 3 wrap and memory growth checks that need no timing loop.
+  (def- verify-tail ((b str) (p i64) (tail (vec any))) -> bool
+    (let ((wrap (sum-rows b p 3 0 7 0.0)) (z (at tail 1)))
+      (chk (and (equal (at z 0) 0) (equal (at z 1) (vec 0 0 0 3212836864))) "zero-width gemv_nocopy")
+      (chk (and (sum-ok (at tail 3) wrap) (sum-ok (at tail 4) wrap) (sum-ok (at tail 5) wrap)) "m=3 wrap")
+      (chk (fx= (at tail 6) (at tail 10)) "wasm memory grew during resident modes 0/1/2")))
+
+  ;; Verify the warmup, crossing, resident and copy checks before publishing any benchmark lines.
+  (def- verify-bench ((b str) (p i64) (bench str) (timed (vec any)) (c bool) (caps (vec i64))) -> i64 !io
+    (let* ((cmd (timings c caps)) (full (sum-rows b p 64 0 2000 0.0)) (products (sum-rows b p 64 0 3200 0.0))
+           (small (sum-rows b p 4 0 2000 0.0)) (copied (at timed 2)) (resident (at timed 13)) (gemv (at timed 14)))
       (chk (fx= (len (at timed 0)) 13) "wasm benchmark warmup batch incomplete")
       (chk (and (or (not c) (sum-ok (at (at timed 4) 1) full)) (sum-ok (at (at timed 5) 1) full)
                 (sum-ok (at (at timed 6) 1) small) (sum-ok (at (at timed 8) 1) full)
-                (sum-ok (at (at timed 10) 1) full)) "wasm benchmark dot sum diverged from reference")
+                (sum-ok (at (at timed 10) 1) full) (or (not c) (sum-ok (at (at timed 11) 1) products)))
+           "wasm benchmark dot sum diverged from reference")
+      ;; The noop returns i + 1. Each arena copy holds 4480 bytes. The resident GEMV returns its status. A loop could
+      ;; compute the first and third total without a call, and copy_only does not show its row. Modes 0 and 2 of
+      ;; bench_resident have equal sums, so the sums above do not tell them apart.
+      (chk (and (count-ok (at timed 1) 5000050000) (count-ok (at copied 1) 2000) (count-ok (at timed 3) 8960000)
+                (count-ok (at resident 1) 0) (count-ok (at gemv 1) 50)) "wasm timing loop returned a wrong count")
+      ;; The contents show that the last copy and matrix products were done, not how many came before them.
+      (chk (fx= (len (at copied 2)) 1120) "wasm host copy operands incomplete")
+      (verify-words (cat (sub bench 0 2176) (sub bench 139264 141568)) 0 (at copied 2) 0 4 nil "wasm host copy")
+      (verify-gemv b p 64 (at resident 2) "wasm bench_gemv_resident output")
+      (verify-gemv b p 64 (at gemv 2) "wasm gemv timing output")
       (chk (fx= (at timed 7) (at timed 9)) "wasm memory grew during arena dot loop")
-      (chk (and (equal (at z 0) 0) (equal (at z 1) (vec 0 0 0 3212836864))) "zero-width gemv_nocopy")
-      (chk (and (sum-ok (at tail 3) wrap) (sum-ok (at tail 4) wrap) (sum-ok (at tail 5) wrap)) "m=3 wrap")
-      (chk (fx= (at tail 6) (at tail 10)) "wasm memory grew during resident modes 0/1/2")
       (report (at timed 1) (at cmd 1) "call_crossing_noop")
-      (report (at timed 2) (at cmd 2) "host_to_linear_copy_k2048")
+      (report (at copied 1) (at (at (at cmd 2) 1) 1) "host_to_linear_copy_k2048")
       (report (at timed 3) (at cmd 3) "alien_internal_copy_k2048")
       (if c (report (at timed 4) (at cmd 4) "c11_simd128_dot_k2048") 0)
       (report (at timed 5) (at cmd 5) "alien_resident_u8_dot_k2048")
@@ -242,8 +272,8 @@
       (report (at timed 8) (at cmd 8) "alien_e2e_copy_dot_k2048")
       (report (at timed 10) (at cmd 10) "alien_e2e_nocopy_dot_k2048")
       (if c (report (at timed 11) (at cmd 11) "c11_simd128_gemv_64x2048") 0)
-      (report (at timed 13) (at cmd 13) "alien_resident_gemv_64x2048")
-      (report (at timed 14) (at cmd 14) "alien_e2e_copy_gemv_64x2048")))
+      (report (at resident 1) (at (at (at cmd 13) 1) 1) "alien_resident_gemv_64x2048")
+      (report (at gemv 1) (at (at (at cmd 14) 1) 1) "alien_e2e_copy_gemv_64x2048")))
 
   ;; True when any trimmed stderr line equals the Node ("Error: ...") or Bun ("error: ...") header.
   (def- has-error-line? ((lines (list str)) (want-node str) (want-bun str)) -> bool
@@ -264,7 +294,7 @@
       (sh/exec-cmd argv (cat (j/encode req) "\n"))))
 
   ;; One single-iteration timing call of op (accepts non-string op for negative policy probes).
-  (def- once ((op any) (m i64) (nb i64)) -> (vec any) (vec "time" (vec op 1 m nb 0)))
+  (def- once ((op any) (m i64) (nb i64)) -> (vec any) (vec "time" op 1 m nb 0))
 
   ;; Run raw calls through the shim and demand exit != 0 with exact thrown error header want; returns stderr.
   (def- reject-calls ((argv (list str)) (calls (vec any)) (caps any) (want str) (label str)) -> str !exec
@@ -272,6 +302,13 @@
       (chk (and (not (fx= (at r 0) 0)) (stderr-has-error? err want))
            (cat "expected '" want "' (" label "); got rc=" (str (at r 0)) " err=" err))
       err))
+
+  ;; Require a kernel name that is only a property of every JavaScript object to have no kernel. Both engines then
+  ;; report a TypeError, with different text after these words.
+  (def- reject-kernel ((argv (list str)) (call (vec any)) (caps any)) -> bool !exec
+    (let ((r (run-timing argv (vec call) caps)))
+      (chk (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "is not a function"))
+           (cat "expected a missing kernel for " (str call) "; got rc=" (str (at r 0)) " err=" (at r 2)))))
 
   ;; Reject one timing call with exact thrown error header want (not source context or trap); returns stderr.
   (def- reject-timing ((argv (list str)) (op any) (m i64) (nb i64) (caps any) (want str)) -> str !exec
@@ -286,10 +323,10 @@
   ;; The C11 memory must grow to the requested capacities: a 512 KiB weight buffer moves the activations past the
   ;; eight-page minimum, and 2^32 + 62 bytes exceed Wasm32. want is the reference dot of bench row 0.
   (def- check-c11-capacity ((argv (list str)) (want f64)) -> bool (!io !exec)
-    (let* ((r (run-timing argv (vec (load-bench) (once "cDot" 1 64)) (vec 524288 17280 256)))
+    (let* ((r (run-timing argv (vec (load-bench) (once "c_dot_row" 1 64)) (vec 524288 17280 256)))
            (_ (chk (fx= (at r 0) 0) (cat "large C11 capacity failed: " (at r 2)))))
       (chk (sum-ok (at (at (get (cdr (j/decode (at r 1))) "timing") 1) 1) want) "large C11 capacity dot sum"))
-    (reject-timing argv "cDot" 1 1 (vec 2147483647 2147483647 256) "C11 Wasm allocation failed")
+    (reject-timing argv "c_dot_row" 1 1 (vec 2147483647 2147483647 256) "C11 Wasm allocation failed")
     (print "[PASS] w7 wasm C11 memory grows with the capacities and reports a failed growth"))
 
   ;; Verify stderr error-header matching rejects Bun/Node source-context false positives and Alien timing
@@ -312,11 +349,12 @@
                 (not (timing-shape-ok? "unknown" 1 1 64 caps 141568))
                 (not (timing-shape-ok? "copy" 1 0 64 caps 141568))
                 (not (timing-shape-ok? "copy_only" 1 0 64 caps 141568))
-                (not (timing-shape-ok? "cDot" 1 0 64 caps 141568))
+                (not (timing-shape-ok? "c_dot_row" 1 0 64 caps 141568))
                 (not (timing-shape-ok? "bench_resident" 1 0 64 caps 141568))
                 (not (timing-shape-ok? "dot_row" 1 0 64 caps 141568))
                 (not (timing-shape-ok? "dot_row_nocopy" 1 0 64 caps 141568))
                 (not (timing-shape-ok? "gemv" -1 1 1 caps 141568))
+                (not (timing-shape-ok? "gemv" 4294967296 1 1 caps 141568))
                 (not (timing-shape-ok? "gemv" 1 -1 1 caps 141568))
                 (not (timing-shape-ok? "gemv" 1 1 -1 caps 141568))
                 (not (timing-shape-ok? "gemv" 1 1 1 caps -1))
@@ -331,8 +369,9 @@
                 (not (timing-shape-ok? "gemv" 1 1 100000000000000000 caps 141568))
                 (not (timing-shape-ok? "gemv" 1 1152921504606846975 1 caps 141568))
                 (not (timing-shape-ok? "gemv" 1 1000000000000000 64 (vec 200000 17280 2147483647) 141568))
+                (timing-shape-ok? "noop" 4294967295 0 64 caps 141568)
                 (timing-shape-ok? "noop" 1 0 64 caps 141568)
-                (timing-shape-ok? "cGemv" 1 0 64 caps 141568)
+                (timing-shape-ok? "c_gemv" 1 0 64 caps 141568)
                 (timing-shape-ok? "bench_gemv_resident" 1 0 64 caps 141568)
                 (timing-shape-ok? "gemv" 1 0 480 caps 141568))
            "timing policy self-check failed")))
@@ -344,20 +383,20 @@
            (cat "expected '" want "' without unreachable trap; got: " err))))
 
   ;; Run missing-export and nonzero-init regression modules under the active JS engine (with and without C11).
-  (def- check-init-rejections ((eng str) (shim str) (no-init str) (bad-init str) (c11 str) (bench str))
+  (def- check-init-rejections ((eng str) (shim str) (no-init str) (bad-init str) (c11 str) (bench str) (timers str))
     -> bool (!io !exec)
-    (reject-init (list eng shim no-init "-" bench) "missing alien_lib_init export")
-    (reject-init (list eng shim bad-init "-" bench) "alien_lib_init failed: 7")
+    (reject-init (list eng shim no-init "-" bench timers) "missing alien_lib_init export")
+    (reject-init (list eng shim bad-init "-" bench timers) "alien_lib_init failed: 7")
     (if (not (equal c11 "-"))
       (progn
-        (reject-init (list eng shim no-init c11 bench) "missing alien_lib_init export")
-        (reject-init (list eng shim bad-init c11 bench) "alien_lib_init failed: 7"))
+        (reject-init (list eng shim no-init c11 bench timers) "missing alien_lib_init export")
+        (reject-init (list eng shim bad-init c11 bench timers) "alien_lib_init failed: 7"))
       nil)
     (print "[PASS] w7 wasm rejected missing alien_lib_init and nonzero init before allocate/shutdown"))
 
   ;; Exercise non-string, prototype-key and unknown op dispatch rejections in both timers and top-level ops,
   ;; plus bench-payload overrun rejections.
-  (def- check-op-and-payload-rejections ((argv (list str)) (caps (vec i64))) -> bool !exec
+  (def- check-op-and-payload-rejections ((argv (list str)) (op str) (caps (vec i64))) -> bool !exec
     (let ((unk "unknown timing operation")
           (bad-call "unknown call operation")
           (pay "timing shape exceeds bench payload"))
@@ -381,29 +420,35 @@
       (reject-calls argv (vec (vec "toString")) caps bad-call "ops proto toString")
       (reject-calls argv (vec (vec "constructor")) caps bad-call "ops proto constructor")
       (reject-calls argv (vec (vec "unknown_call")) caps bad-call "ops unknown")
-      (reject-calls argv (vec (vec "time" 123)) caps unk "time non-array args")
-      (reject-calls argv (vec (vec "time" (vec "gemv" -1 1 1 0))) caps pay "n=-1")
-      (reject-calls argv (vec (vec "time" (vec "gemv" 1.5 1 1 0))) caps pay "n=1.5")
-      (reject-timing argv "gemv" -1 1 caps pay)
-      (reject-timing argv "gemv" 1 -1 caps pay)
-      (reject-timing argv "gemv" 0 3933 (vec 139264 200000 256) pay)
-      (reject-timing argv "gemv" 65 64 (vec 200000 17280 512) pay)
+      (reject-calls argv (vec (vec "time" 123)) caps unk "time without a shape")
+      (reject-calls argv (vec (vec "time" op -1 1 1 0)) caps pay "n=-1")
+      (reject-calls argv (vec (vec "time" op 1.5 1 1 0)) caps pay "n=1.5")
+      ;; The loops count in u32. The largest count passes this check and fails the next one.
+      (reject-calls argv (vec (vec "time" op 4294967296 1 1 0)) caps pay "n=2^32")
+      (reject-calls argv (vec (vec "time" op 4294967295 1 481 0)) caps "timing shape exceeds Wasm allocation" "n=2^32-1")
+      (reject-kernel argv (vec "dot" "toString" 1) caps)
+      (reject-kernel argv (vec "gemv" "constructor" 1 1 1) caps)
+      (reject-timing argv op -1 1 caps pay)
+      (reject-timing argv op 1 -1 caps pay)
+      (reject-timing argv op 0 3933 (vec 139264 200000 256) pay)
+      (reject-timing argv op 65 64 (vec 200000 17280 512) pay)
       t))
 
   ;; Reject oversized shapes, capacities that are not three i32 counts (2^32 + 1 would wrap to 1), a capacity the
   ;; Alien heap cannot supply (run without the C11 module, which sizes its memory first) and zero-row timing.
-  (def- check-rejections ((argv (list str)) (c bool)) -> bool (!io !exec)
-    (let ((caps (vec 139264 17280 256)) (big "timing shape exceeds Wasm allocation")
+  ;; Without the timing loops the shape probes use the host copy, which passes the same checks.
+  (def- check-rejections ((argv (list str)) (c bool) (loops bool)) -> bool (!io !exec)
+    (let ((op (if loops "gemv" "copy")) (caps (vec 139264 17280 256)) (big "timing shape exceeds Wasm allocation")
           (bad "invalid Wasm capacity")
-          (no-c11 (list (nth 0 argv) (nth 1 argv) (nth 2 argv) "-" (nth 4 argv))))
+          (no-c11 (list (nth 0 argv) (nth 1 argv) (nth 2 argv) "-" (nth 4 argv) (nth 5 argv))))
       (check-timing-policy)
-      (let ((e (reject-timing argv "gemv" 1 481 caps big)))
+      (let ((e (reject-timing argv op 1 481 caps big)))
         (chk (and (not (stderr-has-error? e "unknown timing operation"))
                   (not (stderr-has-error? e "row timing needs at least one row"))
                   (not (stderr-has-error? e "timing shape exceeds bench payload")))
              "live negative stderr probe false-matched source context"))
-      (reject-timing argv "gemv" 64 64 (vec 139263 17280 256) big)
-      (reject-timing argv "gemv" 65 1 caps big)
+      (reject-timing argv op 64 64 (vec 139263 17280 256) big)
+      (reject-timing argv op 65 1 caps big)
       (print "[PASS] w7 wasm timing rejected oversized activation, weight and output spans")
       (reject-timing argv "gemv" 1 1 (vec 4294967297 17280 256) bad)
       (reject-timing argv "gemv" 1 1 (vec 139264 4294967297 256) bad)
@@ -417,33 +462,39 @@
       (reject-timing no-c11 "gemv" 1 1 (vec 2147483647 17280 256) "Wasm allocation failed")
       ;; The second 128 MiB request gets NULL although memory already spans that many bytes.
       (reject-timing no-c11 "gemv" 1 1 (vec 134217728 134217728 256) "Wasm allocation failed")
-      (check-op-and-payload-rejections argv caps)
-      (reject-zero-rows argv (append (list "copy" "copy_only" "bench_resident" "dot_row" "dot_row_nocopy")
-                                     (if c (list "cDot") nil)) caps)
-      (chk (fx= (at (run-timing argv (vec (once "gemv" 0 480) (once "noop" 0 64)
-                                          (once "bench_gemv_resident" 0 64)
-                                          (if c (once "cGemv" 0 64) (vec "memory"))) caps) 0) 0)
-           "zero-row timing must accept gemv/noop/bench_gemv_resident/cGemv")
-      (print "[PASS] w7 wasm timing rejected bad ops, payloads, capacities, allocs and zero rows, accepted zero-row gemv")))
+      (check-op-and-payload-rejections argv op caps)
+      (reject-zero-rows argv (cons "copy" (if loops (list "copy_only" "bench_resident" "dot_row" "dot_row_nocopy") nil)) caps)
+      (reject-zero-rows argv (if (and c loops) (list "c_dot_row") nil) caps)
+      (chk (or (not loops) (fx= (at (run-timing argv (vec (once "gemv" 0 480) (once "noop" 0 64)
+                                                          (once "bench_gemv_resident" 0 64)
+                                                          (if c (once "c_gemv" 0 64) (vec "memory"))) caps) 0) 0))
+           "zero-row timing must accept gemv/noop/bench_gemv_resident/c_gemv")
+      (print (cat "[PASS] w7 wasm timing rejected bad ops, payloads, capacities, allocs and zero rows"
+                  (if loops ", accepted zero-row gemv" "")))))
+
+  ;; True when the module at path parses and has no imports, or when there is no module.
+  (def- no-imports? ((path str)) -> bool !fs-ro
+    (or (equal path "-") (equal (audit/wasm-imports-of (read-file path)) (cons t nil))))
 
   ;; Transfer the binary operands once, with a JSON call plan separate from the measured intervals.
-  (def- run ((argv (list str)) (b str) (c bool) (no-init str) (bad-init str)) -> i64 (!io !exec)
-    (let* ((caps (vec 139264 17280 256))
+  (def- run ((argv (list str)) (b str) (c bool) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec)
+    (let* ((caps (vec 139264 17280 256)) (loops (not (equal (nth 5 argv) "-")))
            (pl (plan b 24 0 c (vec-make 378 nil) (vec-make 378 nil) -1))
-           (req (map "cases" (at pl 0) "timing" (timings c caps) "tail" (tail-calls) "capacity" caps))
+           (req (map "cases" (at pl 0) "timing" (if loops (timings c caps) (vec)) "tail" (tail-calls) "capacity" caps))
            (r (sh/exec-cmd argv (bytes-concat (list (j/encode req) "\n" b))))
            (_ (chk (fx= (at r 0) 0) (cat "engine failed: " (at r 2))))
            (dec (j/decode (at r 1))) (doc (cdr dec)))
       (chk (eq (car dec) 'ok) "invalid engine JSON")
-      (check-init-rejections (nth 0 argv) (nth 1 argv) no-init bad-init (nth 3 argv) (nth 4 argv))
-      (check-rejections argv c)
-      (if c (check-c11-capacity argv (sum-rows b (at pl 2) 1 0 1 0.0)) nil)
-      (chk (and (equal (get doc "imports") 0) (equal (get doc "init") 0) (equal (get doc "maxNb") 480))
+      (check-init-rejections (nth 0 argv) (nth 1 argv) no-init bad-init (nth 3 argv) (nth 4 argv) (nth 5 argv))
+      (check-rejections argv c loops)
+      (if (and c loops) (check-c11-capacity argv (sum-rows b (at pl 2) 1 0 1 0.0)) nil)
+      (chk (and (no-imports? (nth 2 argv)) (equal (get doc "init") 0) (equal (get doc "maxNb") 480))
            "alien_w7.wasm imports/init/max_nb")
-      (chk (or (not c) (and (equal (get doc "cImports") 0) (j/jget-bool doc "hasDot" nil))) "C11 imports/export")
+      (chk (or (not c) (and (no-imports? (nth 3 argv)) (j/jget-bool doc "hasDot" nil))) "C11 imports/export")
       (chk (fx= (len (get doc "cases")) 378) "missing case results")
       (let ((counts (verify-cases b (at pl 1) (get doc "cases") c 0 0 0)))
-        (verify-bench b (at pl 2) (get doc "timing") (get doc "tail") c caps)
+        (verify-tail b (at pl 2) (get doc "tail"))
+        (if loops (verify-bench b (at pl 2) (read-file (nth 4 argv)) (get doc "timing") c caps) nil)
         (if c (print (cat "[PASS] w7 wasm32 c11 parity: " (str (cdr counts))
                           " bit-exact ULP=0 checks vs C11 ampk_tier_wasm.c SIMD128")) nil)
         (print (cat "[PASS] w7_wasm_test: " (str (fx+ (car counts) 4))
@@ -452,10 +503,10 @@
         0)))
 
   ;; Reject malformed files before running any host code.
-  (def run-w7-wasm ((eng str) (shim str) (al str) (c11 str) (canon str) (extra str) (bench str)
+  (def run-w7-wasm ((eng str) (shim str) (al str) (c11 str) (canon str) (extra str) (bench str) (timers str)
                     (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec !try)
     (let ((tr (xa-try (lambda ()
                         (chk (fx= (len (read-file bench)) 141568) "malformed bench bin length")
-                        (run (list eng shim al c11 bench) (fixtures (read-file canon) (read-file extra))
+                        (run (list eng shim al c11 bench timers) (fixtures (read-file canon) (read-file extra))
                              (not (equal c11 "-")) no-init bad-init)))))
       (if (eq (at tr 0) 'ok) (at tr 1) (progn (print-err (str (at tr 1))) 1)))))
