@@ -1775,10 +1775,11 @@
 ;; pauses, tight-loop `(191)`/align64 padding, labels, and every real instruction. A trap pause with no later
 ;; byte-emitting instruction stays, because the fatal backtrace scan needs its return address below the code
 ;; end when that trap ends the last function. Functions mixing short branches with tight alignment stay whole,
-;; because removing earlier bytes could grow a short branch that spans a retained alignment boundary.
+;; because removing earlier bytes could grow a short branch that spans a retained alignment boundary. The stripped
+;; MIR then goes through `xa-be-x64-host-squeeze`.
 (def xa-be-x64-host-strip (ir)
   (let ((sc (xa-be-x64-host-strip-scan ir 0 nil nil)))
-    (if (and (nth 1 sc) (nth 2 sc)) ir (xa-be-x64-host-strip-loop ir nil (nth 0 sc) nil))))
+    (if (and (nth 1 sc) (nth 2 sc)) ir (xa-be-x64-host-squeeze (xa-be-x64-host-strip-loop ir nil (nth 0 sc) nil)))))
 
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 (def xa-be-x64-zero-arg-trap-p (tgt)

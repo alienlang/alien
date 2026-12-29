@@ -1518,7 +1518,7 @@
 (def- xa-fs-a64-nops (k acc) (if (fx<= k 0) acc (xa-fs-a64-nops (fx- k 1) (cons '(nop) acc))))
 
 ;; Shift integer local labels in an x86-64 leaf IR list by `base` so sibling leaves never collide in `flat-ir`.
-(def- xa-fs-x64-shift-lbls (xs base acc)
+(def xa-fs-x64-shift-lbls (xs base acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (car ins))
@@ -1531,7 +1531,7 @@
       (xa-fs-x64-shift-lbls (cdr xs) base (cons ins1 acc)))))
 
 ;; Shift integer local labels in an AArch64 leaf IR list by `base` so sibling leaves never collide in `flat-ir`.
-(def- xa-fs-a64-shift-lbls (xs base acc)
+(def xa-fs-a64-shift-lbls (xs base acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (car ins))

@@ -2490,7 +2490,7 @@
         (xa-lrt-ubp-scan-guards blks (fx+ b 1) nb blkidx uses cand gmap b1m b2m pc2)))))
 
 ;; Record every variable from `ops` (including `blk-ref`/`sw-arm`) present in `cand` into `bad`.
-(def- xa-lrt-ubp-mark-bad-ops (ops cand bad)
+(def xa-lrt-ubp-mark-bad-ops (ops cand bad)
   (cond ((null ops) bad) ((not (pairp (car ops))) (xa-lrt-ubp-mark-bad-ops (cdr ops) cand bad))
         ((eq (car (car ops)) 'var)
          (let ((v (nth 1 (car ops))))

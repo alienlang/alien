@@ -206,6 +206,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and at least 5% less at `-Os`. The pass that shortens `-Os` bodies now also handles SIMD and runs at `-O2`, so the function
   shrinks by 21% at both levels. The repository's 94 leaf modules that build for `wasm32-none` shrink by 7.7% at `-O2` and 1.6%
   at `-Os`, and none grows. A bad pointer still traps, but it may trap before the loop, with the message `unreachable`.
+- **Smaller x86-64 compiler binary:** `.text` drops 1.78% (about 659 KB), back under its budget, with no
+  measurable change in compile time. A last pass over the compiler's own machine code lets neighbouring allocations share
+  one heap-pointer update, tests object kinds with shorter instructions, and clears stack slots on slow paths with
+  push and pop. Programs you compile are byte-identical. Fourteen duplicate helper functions are gone too, so the
+  AArch64 compiler stays the same size to within 0.01%.
 - Touch AMBS reassembly runs in a single freestanding Typed Alien-S object, with overlap-safe word copies and no Wasm32 shadow stack. The reconciliation suite pins both AMBS records and checks each AMBP header guard independently.
 
 - `alien-ir-verify` rejects oversized ELF function extents and tests longest-alias, nested-function and bounded Mach-O entry checks.

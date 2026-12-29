@@ -1347,20 +1347,13 @@
     ((null fns) nil)
     ((xa-air-ipa-loop-opt-p (car fns)) t)
     (t (xa-air-opt-par-any-loop-opt-p (cdr fns)))))
-;; Merge two `(idx . val)` lists sorted strictly ascending by fixnum `car`.
-(def- xa-air-opt-par-merge-idx2 (a b acc)
-  (cond
-    ((null a) (xa-rev-prepend acc b))
-    ((null b) (xa-rev-prepend acc a))
-    ((fx<= (car (car a)) (car (car b))) (xa-air-opt-par-merge-idx2 (cdr a) b (cons (car a) acc)))
-    (t (xa-air-opt-par-merge-idx2 a (cdr b) (cons (car b) acc)))))
 ;; Pairwise merge pass for bottom-up `idx`-ascending merge sort and k-way merge.
 (def- xa-air-opt-par-pass-idx (runs acc)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
     (t (xa-air-opt-par-pass-idx (cdr (cdr runs))
-         (cons (xa-air-opt-par-merge-idx2 (car runs) (car (cdr runs)) nil) acc)))))
+         (cons (xa-qs-pair-merge-asc (car runs) (car (cdr runs)) nil) acc)))))
 ;; Reduce `idx`-ascending lists into one `idx`-ascending list in O(n log k).
 (def xa-air-opt-par-merge-runs-idx (runs)
   (cond

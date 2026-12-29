@@ -939,25 +939,6 @@
                st)))
     (->> st1 (xa-be-a64-ec2 'bl lbl) (xa-be-a64-ec2 'brk 0))))
 
-;; Map an AIR trap kind (`type`, `bounds`, `div0`, `arity`, `overflow`, `cap`, `stack`, `fuel`, `oom`, etc.) to its runtime label.
-(def xa-be-a64-trap-label (kind)
-  (cond
-    ((equal kind "type") "rt_err_type")
-    ((equal kind "pair") "rt_err_pair")
-    ((equal kind "int") "rt_err_not_num")
-    ((equal kind "i64") "rt_err_i64_val")
-    ((equal kind "bounds") "rt_prim_oob")
-    ((equal kind "div0") "rt_div_zero")
-    ((equal kind "arity") "rt_err_arity")
-    ((equal kind "overflow") "rt_err_i64raw_ovf")
-    ((equal kind "cap") "rt_sb_cap_err")
-    ((equal kind "stack") "rt_sb_stack_err")
-    ((equal kind "fuel") "rt_sandbox_fuel_err")
-    ((equal kind "oom") "rt_gc_oom")
-    ((equal kind "match_arity") "rt_err_match_arity")
-    ((equal kind "match_fail") "rt_err_match_fail")
-    (t "rt_err_type")))
-
 ;; Lower all AIR block terminators (`jump`, `br` via `cbz`/`cbnz`, `switch`, `ret`, `tailcall/*`,
 ;; `h.catch-ret` with arena unwind, `trap`, and `unreachable`).
 (def- xa-be-a64-lower-term (bid term next-bid air-fn ctx st)
@@ -1106,8 +1087,8 @@
          ((and (equal kind "i64") (pairp (cdr args)))
           (->> st
             (xa-be-a64-load-op-gpr (nth 1 args) 0 loc-map vmap fr nil data-map)
-            (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr)))
-         (t (xa-be-a64-emit-trap-call (xa-be-a64-trap-label kind) fr st)))))
+            (xa-be-a64-emit-trap-call (xa-air-rt-trap-label kind) fr)))
+         (t (xa-be-a64-emit-trap-call (xa-air-rt-trap-label kind) fr st)))))
     ((equal opstr "unreachable")
      (if (and (pairp (car st)) (pairp (car (car st))) (eq (car (car (car st))) 'bl)
               (let ((tl (cadr (car (car st)))))

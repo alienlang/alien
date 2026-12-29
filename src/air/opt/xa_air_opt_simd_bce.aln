@@ -1006,20 +1006,12 @@
     (let* ((b (car bs)) (r (get rn b)))
       (xa-air-sbce-rn-runs (cdr bs) rn (cons (list (cons (if (numberp r) r 0) b)) acc)))))
 
-;; Tail-recursive merge of two ascending `(rpo-num . bid)` lists in O(|a| + |b|).
-(def- xa-air-sbce-rn-merge (a b acc)
-  (cond
-    ((null a) (xa-rev-prepend acc b))
-    ((null b) (xa-rev-prepend acc a))
-    ((fx<= (car (car a)) (car (car b))) (xa-air-sbce-rn-merge (cdr a) b (cons (car a) acc)))
-    (t (xa-air-sbce-rn-merge a (cdr b) (cons (car b) acc)))))
-
 ;; One bottom-up merge-sort pass combining adjacent sorted `(rpo-num . bid)` runs.
 (def- xa-air-sbce-rn-mpass (runs acc)
   (cond
     ((null runs) acc)
     ((null (cdr runs)) (cons (car runs) acc))
-    (t (xa-air-sbce-rn-mpass (cdr (cdr runs)) (cons (xa-air-sbce-rn-merge (car runs) (car (cdr runs)) nil) acc)))))
+    (t (xa-air-sbce-rn-mpass (cdr (cdr runs)) (cons (xa-qs-pair-merge-asc (car runs) (car (cdr runs)) nil) acc)))))
 
 ;; Tail-recursive bottom-up merge-sort driver collapsing `runs` into one sorted `(key . payload)` list.
 (def- xa-air-sbce-rn-msort (runs)

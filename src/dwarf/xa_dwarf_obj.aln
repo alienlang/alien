@@ -1093,7 +1093,7 @@
         (t (xa-dwo-m-pre-sp-clean-p (cdr evs)))))))
 
 ;; First prologue `stp x29, x30, [sp, #-N]!` event in `evs` (skipping closed call brackets marked kind 22), or nil.
-(def- xa-dwo-m-find-stp (evs)
+(def xa-dwo-m-find-stp (evs)
   (cond
     ((null evs) nil)
     ((let ((pk (cdr (car evs))))

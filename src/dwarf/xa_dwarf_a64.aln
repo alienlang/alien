@@ -191,23 +191,6 @@
         ((and (fx= k 2) (xa-dwa-cs-reg-p (cadr eff))) nil)
         (t (xa-dwa-pre-clean-p s off (fx+ i 4) end))))))
 
-;; First prologue `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`
-;; (skipping closed `stp; bl; ldp` call brackets marked with kind 22), or nil.
-(def- xa-dwa-find-stp (evs)
-  (cond
-    ((null evs) nil)
-    ((let ((pk (cdr (car evs))))
-       (and (fx= (xa-dwc-pk-kind pk) 19)
-            (fx> (xa-dwc-pk-arg pk) 0)
-            (fx= (fxand (xa-dwc-pk-arg pk) 7) 0)))
-     (let* ((r1 (cdr evs))
-            (r2 (if (pairp r1) (cdr r1) nil)))
-       (if (and (pairp r2) (fx= (xa-dwc-pk-kind (cdr (car r2))) 22)
-                (fx= (car (car r2)) (fx+ (car (car evs)) 8)))
-         (xa-dwa-find-stp (cdr r2))
-         (car evs))))
-    (t (xa-dwa-find-stp (cdr evs)))))
-
 ;; True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
 (def- xa-dwa-cs-slot-used-p (acc slot)
   (cond
@@ -285,7 +268,7 @@
 ;; Scan an AArch64 function `[off, off+fnlen)` for prologue callee-saved x19..x28 saves: `(saves . completing-offset)`
 ;; or nil when none exist or the prologue is unsafe.
 (def xa-dwa-cs-scan (s off fnlen evs tgts)
-  (let ((stp (xa-dwa-find-stp evs)))
+  (let ((stp (xa-dwo-m-find-stp evs)))
     (if (null stp)
       nil
       (let ((p0 (car stp))

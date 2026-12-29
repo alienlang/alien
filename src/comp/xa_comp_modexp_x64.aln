@@ -663,8 +663,8 @@
     (reverse acc)
     (let ((e (car sq-cnt))) (xa-qs-strip-counted (cdr sq-cnt) (cons (cons (nth 0 e) (nth 1 e)) acc)))))
 
-;; Merge two ascending `(key . val)` runs by fixnum `car`.
-(def- xa-qs-pair-merge-asc (a b acc)
+;; Merge two ascending `(key . val)` runs by fixnum `car`, stably, in O(|a| + |b|). Shared by every module that sorts pairs.
+(def xa-qs-pair-merge-asc (a b acc)
   (cond
     ((null a) (xa-rev-prepend acc b))
     ((null b) (xa-rev-prepend acc a))

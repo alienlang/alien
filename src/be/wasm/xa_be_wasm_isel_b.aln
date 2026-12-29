@@ -527,7 +527,7 @@
        (cons (xa-be-wasm-guard-ret tg 126 fx (cdr r2) (xa-obj-wasm-call-indirect (xa-be-wasm-clo-type) (car r2)))
              (cdr r2))))))
 ;; Map a trap kind to its runtime error routine.
-(def- xa-be-wasm-trap-fn (kind) (if (equal kind "user_str") "rt_wasm_error_str" (xa-be-a64-trap-label kind)))
+(def- xa-be-wasm-trap-fn (kind) (if (equal kind "user_str") "rt_wasm_error_str" (xa-air-rt-trap-label kind)))
 ;; Lower a block's terminator at the outer level of its structured body.
 (def xa-be-wasm-lower-term (tm bi fx mc acc)
   (let* ((op (str (xa-air-term-op tm))) (args (xa-air-term-args tm)))

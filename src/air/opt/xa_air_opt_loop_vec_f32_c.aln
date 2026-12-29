@@ -1003,15 +1003,6 @@
           (xa-air-r3du-promote blocks (fx+ b 1) nb bi pc tin tout it def-m len-m uc
             (if (null ex0) (put (put (put vt (car fg) t) (car fd) t) lnm t) vt) (cdr fl) ed1 hm1 bidx1 t))))))
 
-;; Append hoisted `sat_sub` instructions in `hm` into their dominating `len-m` blocks.
-(def- xa-air-r3du-ins-hm ((blocks vec) (b i64) (nb i64) hm acc)
-  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
-    (let* ((blk (vec-ref blocks b)) (hi (get hm b)) (iv (xa-air-blk-insts blk)))
-      (xa-air-r3du-ins-hm blocks (fx+ b 1) nb hm
-        (cons (if (null hi) blk
-                (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk)
-                  (xa-air-opt-licm-vec-append iv 0 (vec-len iv) (reverse hi) nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))) acc)))))
-
 ;; Look up proven `(x + k) <u lv` max offset `k` in 2-level window-fact map `wf` (`x -> (lv -> k)`), or nil.
 (def- xa-air-r3du-wf-get (wf (x str) (lv str))
   (let ((xm (if (null wf) nil (get wf x))))
@@ -1225,7 +1216,7 @@
                      (tin (nth 0 eu)) (tout (nth 1 eu))
                      (pr (xa-air-r3du-promote blocks 0 nb bi pc tin tout it def-m len-m uc vt 0 (map) (map) (map) nil))
                      (fn1 (if (not (nth 2 pr)) fn
-                            (xa-air-opt-rebuild-fn fn (xa-air-r3du-ins-hm (xa-air-r2-apply-edits blocks 0 nb (nth 0 pr) nil) 0 nb (nth 1 pr) nil))))
+                            (xa-air-opt-rebuild-fn fn (xa-air-r3hl-ins (xa-air-r2-apply-edits blocks 0 nb (nth 0 pr) nil) 0 nb (nth 1 pr) nil))))
                      (b1 (xa-air-fn-blocks fn1)) (vt1 (xa-air-fn-valtbl fn1)) (def1 (if (nth 2 pr) (xa-air-r4d3-all-defs b1 0 nb (map)) def-m))
                      (wr (xa-air-r3du-walk rpo b1 bi preds-m idom pc se-m it def1 len-m vt1 (map) (map) (map) (map) (map) nil)))
                 (if (and (not (nth 2 pr)) (not (cdr wr))) fn

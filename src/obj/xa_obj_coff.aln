@@ -27,19 +27,12 @@
       ((fx= n 8) s)
       ((fx> n 8) (sub s 0 8))
       (t (cat s (xa-obj-elf-zeros-str (fx- 8 n)))))))
-;; Merge two ascending `(off . bytes-str)` patch lists stably (preserving relative order on equal offsets).
-(def- xa-obj-coff-merge-pats (a b acc)
-  (cond
-    ((null a) (xa-rev-prepend acc b))
-    ((null b) (xa-rev-prepend acc a))
-    ((fx<= (car (car a)) (car (car b))) (xa-obj-coff-merge-pats (cdr a) b (cons (car a) acc)))
-    (t (xa-obj-coff-merge-pats a (cdr b) (cons (car b) acc)))))
 ;; Pairwise merge pass over sorted `(off . bytes-str)` patch runs.
 (def- xa-obj-coff-merge-pat-runs (runs acc)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (xa-obj-coff-merge-pat-runs (cddr runs) (cons (xa-obj-coff-merge-pats (car runs) (cadr runs) nil) acc)))))
+    (t (xa-obj-coff-merge-pat-runs (cddr runs) (cons (xa-qs-pair-merge-asc (car runs) (cadr runs) nil) acc)))))
 ;; Bottom-up merge-sort driver for `(off . bytes-str)` patch runs.
 (def- xa-obj-coff-sort-pat-runs (runs)
   (cond

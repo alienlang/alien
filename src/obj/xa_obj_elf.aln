@@ -673,15 +673,10 @@
                        (hi0 (fx+ tgt acc-w)) (hi1 (if (fx> hi0 send) hi0 send)) (hi (if (fx> hi1 data-sz) data-sz hi1)))
                   (xa-obj-ro-pin-rels (cdr rels) is-trel ts sym-off-m end-m data-sz (if (fx< lo hi) (cons (cons lo hi) pins) pins) m1))))))))))
 
-;; Merge two ascending `(lo . hi)` pin interval lists.
-(def- xa-obj-ro-merge-pins (a b acc)
-  (cond ((null a) (xa-rev-prepend acc b)) ((null b) (xa-rev-prepend acc a))
-        ((fx<= (car (car a)) (car (car b))) (xa-obj-ro-merge-pins (cdr a) b (cons (car a) acc)))
-        (t (xa-obj-ro-merge-pins a (cdr b) (cons (car b) acc)))))
 ;; Pairwise merge pass over sorted `(lo . hi)` pin interval runs.
 (def- xa-obj-ro-merge-pin-runs (runs acc)
   (cond ((null runs) (reverse acc)) ((null (cdr runs)) (reverse (cons (car runs) acc)))
-        (t (xa-obj-ro-merge-pin-runs (cdr (cdr runs)) (cons (xa-obj-ro-merge-pins (car runs) (car (cdr runs)) nil) acc)))))
+        (t (xa-obj-ro-merge-pin-runs (cdr (cdr runs)) (cons (xa-qs-pair-merge-asc (car runs) (car (cdr runs)) nil) acc)))))
 ;; Bottom-up O(P log P) merge sort of `(lo . hi)` pairs ascending by `lo`.
 (def xa-obj-ro-sort-pins (runs)
   (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (xa-obj-ro-sort-pins (xa-obj-ro-merge-pin-runs runs nil)))))
