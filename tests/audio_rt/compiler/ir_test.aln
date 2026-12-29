@@ -166,6 +166,24 @@
        (equal (ir/stepkind-name (ir/SKFrame)) "frame") (equal (ir/stepkind-name (ir/SKBlock 7)) "block 7")
        (equal (ir/stepkind-name (ir/SKControl 9)) "control 9") (equal (ir/stepkind-name (ir/SKEvent)) "event")))
 
+;; Group 8: slab and constant queries preserve declaration order, and find-region returns the first match.
+(def- t-region-order () -> bool
+  (let* ((s1 (ir/make-region "s1" (ir/EF32) 2 4 (ir/KState) "n"))
+         (c1 (ir/make-region "c1" (ir/EF32) 3 4 (ir/KConst) ""))
+         (s2 (ir/make-region "s2" (ir/EF32) 4 4 (ir/KState) "n"))
+         (c2 (ir/make-region "c2" (ir/EF64) 5 4 (ir/KConst) ""))
+         (p (ir/make-region "p" (ir/EF32) 1 4 (ir/KParam) ""))
+         (k (ir/make-kernel "k" 8 1 1 (list 48000) 4 4 2 nil 10000 (list s1 c1 s2 c2 p) nil))
+         (d1 (ir/make-region "dup" (ir/EF32) 2 4 (ir/KState) "n"))
+         (d2 (ir/make-region "dup" (ir/EF32) 99 4 (ir/KState) "n"))
+         (kd (ir/make-kernel "kd" 8 1 1 (list 48000) 4 4 2 nil 10000 (list d1 d2) nil)))
+    (and (equal (ir/kernel-slab-regions k) (list s1 s2 p))
+      (equal (ir/kernel-const-regions k) (list c1 c2))
+      (if-some (r (ir/kernel-find-region kd "dup"))
+        (fx= (ir/region-count r) 2)
+        nil))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-types) (t-elems) (t-regions) (t-vars) (t-kernel) (t-walk) (t-mutation-walls)) 1))
+  (first-fail (list (t-types) (t-elems) (t-regions) (t-vars) (t-kernel) (t-walk) (t-mutation-walls)
+                    (t-region-order)) 1))

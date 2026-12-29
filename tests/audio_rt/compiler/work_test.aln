@@ -166,7 +166,45 @@
          (fx= (len (wk/ceiling-violations-with-xf k (tm) (list 0))) 1)
          (fx= (len (wk/ceiling-violations-with-xf k (tm) (list 4 -8))) 1))))
 
+;; Group 10: every expression form and SSet is charged exactly, so dropping any one charge fails here.
+(def- t-expr-walls () -> bool
+  (let ((f (f32)) (i (ir/TI32)) (xx (x)) (z (ir/XF32 0)))
+    (and (= (wk/expr-cost (ir/XF64 2.5)) 0)
+         (= (wk/expr-cost (ir/XInt i 0)) 0)
+         (= (wk/expr-cost (ir/XGuard f xx xx)) 3)
+         (= (wk/expr-cost (ir/XGuard f z z)) 1)
+         (= (wk/expr-cost (ir/XFUn (ir/FNeg) f xx)) 2)
+         (= (wk/expr-cost (ir/XIUn (ir/INot) i xx)) 2)
+         (= (wk/expr-cost (ir/XIBin (ir/IAnd) i xx xx)) 3)
+         (= (wk/expr-cost (ir/XICmp (ir/IEqI) i xx xx)) 3)
+         (= (wk/expr-cost (ir/XCvt (ir/CvtS) i f xx)) 2)
+         (= (wk/expr-cost (ir/XSplat f xx)) 2)
+         (= (wk/expr-cost (ir/XExtract f 0 xx)) 2)
+         (= (wk/expr-cost (ir/XInsert f 0 xx xx)) 3)
+         (= (wk/expr-cost (ir/XHadd f xx)) 2)
+         (= (wk/expr-cost (ir/XDelayRead "d" xx)) 2)
+         (= (wk/stmts-cost (list (ir/SSet "v" z))) 0)
+         (= (wk/stmts-cost (list (ir/SSet "v" xx))) 1)
+         (= (wk/stmts-cost (list (ir/SSet "v" (ir/XFBin (ir/FMul) f xx (ir/XVar "g"))))) 2)
+         (= (wk/stmts-cost (list (ir/SSet "v" xx) (ir/SLet "w" f xx))) 2))))
+
+;; Group 11: trips-violations reports every bad loop in order, never just the first.
+(def- t-trips-multi () -> bool
+  (let ((c (ir/XFCmp (ir/FLt) (f32) (x) (ir/XF32 0))))
+    (and (equal (wk/trips-violations (list (ir/SFor "a" 0 nil) (ir/SFor "b" 0 nil)))
+                (list "loop 'a' has fewer than one iteration" "loop 'b' has fewer than one iteration"))
+         (equal (wk/trips-violations (list (ir/SLoopExit "a" 0 c nil) (ir/SFor "b" 0 nil)))
+                (list "loop 'a' has a trip limit below one" "loop 'b' has fewer than one iteration"))
+         (equal (wk/trips-violations (list (ir/SFor "a" 1 nil) (ir/SFor "b" 0 nil) (ir/SFor "c" -1 nil)))
+                (list "loop 'b' has fewer than one iteration" "loop 'c' has fewer than one iteration"))
+         (equal (wk/trips-violations (list (ir/SIf c (list (ir/SFor "z" 0 nil)) (list (ir/SFor "y" 0 nil)))))
+                (list "loop 'z' has fewer than one iteration" "loop 'y' has fewer than one iteration"))
+         (equal (wk/ceiling-violations (kern1 (list (ir/SFor "a" 0 nil) (ir/SFor "b" 0 nil)) 1000000) (tm))
+                (list "loop 'a' has fewer than one iteration" "loop 'b' has fewer than one iteration"))
+         (equal (wk/ceiling-violations (kern1 (list (ir/SIf c (list (ir/SFor "z" 0 nil)) (list (ir/SFor "y" 0 nil)))) 1000000) (tm))
+                (list "loop 'z' has fewer than one iteration" "loop 'y' has fewer than one iteration")))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-exprs) (t-stmts) (t-call) (t-ceiling) (t-exact) (t-deep-o1-stack) (t-runs-guards) (t-inputs)
-                    (t-xfade-segments)) 1))
+                    (t-xfade-segments) (t-expr-walls) (t-trips-multi)) 1))
