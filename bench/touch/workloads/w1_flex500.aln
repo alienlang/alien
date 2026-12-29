@@ -2,7 +2,7 @@
 ;;; Each tap increments the state counter, which drives per-card padding/width
 ;;; variation so layout + diff must re-run for every frame deterministically.
 ;;;
-;;; Normative make-style arg order (matches ext/touch/core/am_vm.c
+;;; Normative make-style arg order (matches ext/touch/core/am_rt_leaf_s.als
 ;;; vn_parse_style field layout exactly):
 ;;;   w, h, min_w, max_w, min_h, max_h,
 ;;;   pad_top, pad_right, pad_bot, pad_left, gap,

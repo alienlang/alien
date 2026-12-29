@@ -92,6 +92,7 @@
          (codec-leaf-o (cat (Tools-out ctx) "/am_codec_leaf_s_" tag ".o"))
          (runtime-leaf-o (cat (Tools-out ctx) "/am_runtime_leaf_s_" tag ".o"))
          (stream-o (cat (Tools-out ctx) "/am_ambp_stream_" tag ".o"))
+         (rt-leaf-o (cat (Tools-out ctx) "/am_rt_leaf_s_" tag ".o"))
          (rl-leaf-o (cat (Tools-out ctx) "/am_core_reload_leaf_s_" tag ".o"))
          (delta-o (cat (Tools-out ctx) "/am_reload_leaf_s_" tag ".o"))
          (rec-o (cat (Tools-out ctx) "/am_ios_reconciler_" tag ".o"))
@@ -152,6 +153,10 @@
                        (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
                              "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als"
                              "--out-obj" codec-leaf-o)))))
+         (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
+                       (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
+                             "-Os" "--verify-ir" "--file" "ext/touch/core/am_rt_leaf_s.als"
+                             "--out-obj" rt-leaf-o))))
          (_ (if release nil
               (checked (timed-command (Tools-timeout-bin ctx) "60"
                          (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
@@ -179,8 +184,8 @@
                              "-unexported_symbol" "_am_ios_s_*" "-o" comb-o rec-o host-o leaf-o))))
          (src (append (list stream-o)
                       (if release nil (list "ext/touch/core/am_reload.c" rl-leaf-o delta-o sim-symbols-o))
-                      (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"
-                            core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o runtime-leaf-o vm-leaf-o
+                      (list "ext/touch/core/am_runtime.c"
+                            core-leaf-o aot-leaf-o anim-leaf-o layout-leaf-o rec-leaf-o codec-leaf-o rt-leaf-o runtime-leaf-o vm-leaf-o
                             comb-o uikit-leaf-o nsv-o node-o app-o symbols-o))))
     (checked (timed-command (Tools-timeout-bin ctx) "180"
       (append (compiler-env ctx)

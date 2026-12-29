@@ -786,7 +786,7 @@
 
   ;; Lower MEMkStruct via am_rt_mk_struct with the computed runtime type_tag.
   ;; Event structs are host-created only: the AMBC VM traps MAKE_STRUCT on
-  ;; AM_EVENT_TYPE_ID (am_vm.c), so the AOT refuses to build one at all
+  ;; AM_EVENT_TYPE_ID (am_rt_leaf_s.als), so the AOT refuses to build one at all
   ;; instead of silently diverging from the VM (R15 M-2).
   (def- lower-mk-struct ((tidx i64) (cid i64) (args (list fe/MirExpr))
                          (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes

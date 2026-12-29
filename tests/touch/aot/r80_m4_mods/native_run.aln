@@ -29,7 +29,8 @@
            (ref (c11/aot-emit-c11 m "r80_c11"))
            (asm-obj (cat dir "/m5-arm.o")) (c-src (cat dir "/m5-c11.c")) (cases (cat dir "/m5-cases.o"))
            (support (cat dir "/m5-support.o")) (process (cat dir "/m5-process.o")) (arena (cat dir "/m5-arena.o"))
-           (leaf (cat dir "/m5-core-leaf.o")) (codec (cat dir "/m5-codec-leaf.o")) (bin (cat dir "/m5-run"))
+           (leaf (cat dir "/m5-core-leaf.o")) (codec (cat dir "/m5-codec-leaf.o"))
+           (rt (cat dir "/m5-rt-leaf.o")) (bin (cat dir "/m5-run"))
            (cflags (list limit "90" cc "--target=aarch64-linux-gnu" "-ffreestanding" "-O2" "-ffunction-sections" "-fdata-sections"
                          "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core")))
       (cond
@@ -41,6 +42,7 @@
          (write-file c-src (c11/aot-ok-c ref))
          (if (and (m5-leaf limit "lib/touch/am_core_aot_leaf_s.aln" leaf)
                   (m5-leaf limit "ext/touch/core/am_codec_leaf_s.als" codec)
+                  (m5-leaf limit "ext/touch/core/am_rt_leaf_s.als" rt)
                   (m5-leaf limit "tests/touch/aot/r80_m4_mods/native_leaf.als" support)
                   (m5-leaf limit "tests/touch/leaf_s/pure_drivers/native/a64_process.als" process)
                   (m5-run "cases" (list limit "90" "build/alien" "--target" "aarch64-linux" "-O2" "--strict-types" "--caps" "ffi,io"
@@ -53,8 +55,8 @@
                     (append cflags (list "-Dstatic=" "-Dinline=" "-x" "c" "-c" "ext/touch/core/am_arena.h" "-o" arena)))
                   (m5-run "link"
                     (append cflags (list (cat "--ld-path=" ld) "-nostdlib" "-static" "-Wl,--gc-sections" "-Wl,-e,main"
-                                         asm-obj cases support process arena leaf codec c-src
-                                         "ext/touch/core/am_vm.c" "ext/touch/core/am_runtime.c" "-o" bin)))
+                                         asm-obj cases support process arena leaf codec rt c-src
+                                         "ext/touch/core/am_runtime.c" "-o" bin)))
                   (m5-run "native/C11 parity" (list limit "90" qemu bin)))
            (progn (print "[PASS] M5/M7 native/C11 parity: allocation, provenance, traps, meters, div/mod and vector bytes") 0)
            1)))))

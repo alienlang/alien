@@ -256,7 +256,7 @@
                   nil))))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. AMBC v1 Decoded Representation & O(N) Load-Time Verifier (Matches am_vm.c)
+  ;; 3. AMBC v1 Decoded Representation & O(N) Load-Time Verifier (Matches am_vm_leaf_s.als)
   ;; ---------------------------------------------------------------------------
 
   ;; Decoded AMBC v1 function metadata table entry.
@@ -462,7 +462,7 @@
         (and (verify-fn-code-loop code (BcFn-pc-start f) f const-count fns fn-count)
              (verify-all-fns-loop code (fx+ fi 1) fn-count const-count fns)))))
 
-  ;; Full O(N) AMBC v1 load-time verifier matching ext/touch/core/am_vm.c am_bc_verify_sized_profile.
+  ;; Full O(N) AMBC v1 load-time verifier matching am_bc_verify_sized_profile and ext/touch/core/am_vm_leaf_s.als.
   (def ambc-verify ((buf str) (profile i64) (host-policy-mask i64)) -> (res/Result BcMod i64)
     (let ((blen (len buf)))
       (if (or (fx< blen 80) (fx> blen 4194304))
@@ -784,7 +784,7 @@
   ;; Fuel-metered structural equality over VmVal:
   ;; - Same-object O(1) fast path via eq
   ;; - Charges 1 fuel per visited node (returns AM-ERR-FUEL on exhaustion)
-  ;; - Iterates VmPair tails without incrementing depth (only head increments depth, matching am_vm.c)
+  ;; - Iterates VmPair tails without incrementing depth (only head increments depth, matching am_rt_leaf_s.als)
   ;; - Returns AM-ERR-STACK when nesting depth exceeds 64 (never silently nil).
   (def- vm-val-eq ((a VmVal) (b VmVal) (d i64) (fuel i64)) -> (res/Result (pair bool i64) i64)
     (cond

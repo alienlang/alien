@@ -1,0 +1,133 @@
+;;; Parts of test_vm_leaf_s that its value cases share: reports, build steps, and the audits of am_rt_leaf_s.als, whose
+;;; structs and constants must be those of the C headers.
+
+(module helpers.vm_support
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (export ok skip fail tier-dir first-failing leaf-names check-rt check-pins)
+  ;; Report one passed check.
+  (def ok ((msg str)) -> i64 !io
+    (progn (print (cat "[OK] test_vm_leaf_s " msg)) 0))
+
+  ;; Report one check whose tools are missing.
+  (def skip ((msg str)) -> i64 !io
+    (progn (print (cat "[SKIP] test_vm_leaf_s " msg)) 1))
+
+  ;; Report one failed check.
+  (def fail ((msg str)) -> i64 !io
+    (progn (print-err (cat "[FAIL] test_vm_leaf_s " msg)) -1))
+
+  ;; Per-tier output directory, so -O2 and -Os objects and headers never share a path.
+  (def tier-dir ((wd str) (o str)) -> str
+    (sh/path-join wd (if (equal o "-O2") "o2" "os")))
+
+  ;; The exact hidden symbols of the VM leaf, in source order.
+  (def leaf-names () -> (list str)
+    (list "am_vm_s_consts" "am_vm_s_verify" "am_vm_s_load" "am_vm_s_fill" "am_vm_s_run"))
+
+  ;; The exact hidden symbols of the value runtime leaf.
+  (def- rt-names () -> (list str)
+    (list "am_rt_enter_fn" "am_rt_leave_fn" "am_rt_charge_fuel" "am_rt_mk_str"
+          "am_rt_s_literals" "am_rt_const_str" "am_rt_const_str_reserve" "am_rt_str_cat"
+          "am_rt_str_slice" "am_rt_str_slice_floor" "am_rt_str_from_int" "am_rt_str_byte_len" "am_rt_str_codepoints"
+          "am_rt_str_eq" "am_rt_str_starts_with" "am_rt_mk_pair" "am_rt_car" "am_rt_cdr" "am_rt_vec_get" "am_rt_struct_get"
+          "am_rt_vec_len" "am_rt_mk_vec" "am_rt_vec_set" "am_rt_vec_push" "am_rt_vec_slice" "am_rt_mk_struct"
+          "am_rt_struct_tag_of" "am_rt_mk_vnode" "am_rt_s_native" "am_rt_mk_effect" "am_rt_val_eq" "am_rt_freeze"
+          "am_rt_s_data"))
+
+  ;; Shared-audit compile job of the runtime leaf at tier `o`: source, object stem, exact hidden leaf set and flags.
+  (def- rt-job ((root str) (o str)) -> (tuple str str (tuple str (list str)) (list str))
+    (vec (sh/path-join root "ext/touch/core/am_rt_leaf_s.als") "am_rt_leaf_s" (vec "am_rt_" (rt-names)) (list o "--emit-struct-defs")))
+
+  ;; Compile the runtime leaf for Wasm32 at tier `o`, whose shared audit admits no shadow stack, and require the strict
+  ;; capability-free audit with room for the one buffer of equality; returns the failure count.
+  (def- check-rt-wasm ((root str) (wd str) (o str)) -> i64 (!io !exec)
+    (let* ((obj (sh/path-join (tier-dir wd o) "am_rt_leaf_s_wasm32-none.o"))
+           (bad (first-failing
+                  (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" "wasm32-none" o "--verify-ir" "--emit-struct-defs"
+                              "--file" (sh/path-join root "ext/touch/core/am_rt_leaf_s.als") "--out-obj" obj
+                              "--emit-header" (sh/path-join (tier-dir wd o) "am_rt_leaf_s_wasm32-none.h"))
+                        (list (sh/path-join root "build/alien-ir-verify") "--target" "wasm32-none" "--strict-unpriv"
+                              "--max-stack-bytes" "8448" "--verify-wasm-fs" obj)))))
+      (if (null bad) 0 (progn (fail (cat "runtime leaf on Wasm32 " o ":\n" (at bad 1))) 1))))
+
+  ;; Compile and audit the runtime leaf at tier `o` for the seven native targets and Wasm32 (fresh outputs, no undefined
+  ;; symbol, only the strong hidden leaves), and read its AArch64 registers; returns the skip count or -1.
+  (def check-rt ((root str) (wd str) (o str)) -> i64 (!io !fs !exec !fs-ro)
+    (let* ((dir (tier-dir wd o)) (_ (sh/mkdir-p dir)) (natives (reverse (cdr (reverse (oa/target-specs)))))
+           (bad (+ (oa/run-targets (sh/path-join root "build/alien") (rt-job root o) dir natives 0) (check-rt-wasm root wd o)))
+           (regs (if (> bad 0) -1 (oa/check-a64-regs dir "am_rt_leaf_s"))))
+      (if (< regs 0) (fail (cat "runtime leaf audit at " o)) (progn (ok (cat "runtime leaf at " o ": 8 targets, exact hidden leaves")) regs))))
+
+  ;; First command in `cmds` that exits non-zero, as (argv output); nil when all succeed.
+  (def first-failing ((cmds (list (list str)))) -> (? (tuple (list str) str)) !exec
+    (if (null cmds) nil
+      (let ((r (sh/exec-cmd (car cmds) "")))
+        (if (= (at r 0) 0) (first-failing (cdr cmds)) (vec (car cmds) (cat (at r 1) (at r 2)))))))
+
+  ;; Compile the pins of `hdr-dir/am_runtime.h` against one emitted header. Returns the exit code, or -1 for a failure
+  ;; that is no static assertion.
+  (def- pins-in ((hdr-dir str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 !exec
+    (let ((r (sh/exec-cmd (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-Wno-unused-function" "-DAM_VM_PINS" (cat "-DAM_VM_FIELDS=" (str fields))
+                                (cat "-I" hdr-dir) "-include" hdr "-S" "-o" "/dev/null" "-x" "c"
+                                (sh/path-join hdr-dir "am_runtime.h")) "")))
+      (if (or (= (at r 0) 0) (s/contains (at r 2) "static assertion failed")) (at r 0) -1)))
+
+  (def- pins ((root str) (cc str) (triple str) (hdr str) (fields i64)) -> i64 !exec
+    (pins-in (sh/path-join root "ext/touch/core") cc triple hdr fields))
+
+  ;; Number of field offsets in an emitted header.
+  (def- offset-count ((hdr str)) -> i64 !fs-ro (- (len (s/split-str (read-file hdr) "_OFF_")) 1))
+
+  ;; The same for the runtime leaf with its text `old` replaced.
+  (def- edited-pins ((root str) (wd str) (cc str) (target str) (triple str) (old str) (new str)) -> i64 (!exec !fs !fs-ro)
+    (let* ((src (read-file (sh/path-join root "ext/touch/core/am_rt_leaf_s.als"))) (bad (sh/path-join wd "pins_bad.als")) (h (cat bad ".h")))
+      (if (not (= (len (s/split-str src old)) 2)) (error (cat "struct mutant needs one site: " old)))
+      (write-file bad (s/replace-all src old new))
+      (if (null (first-failing (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" target "-Os"
+                                           "--emit-struct-defs" "--file" bad "--emit-header" h "--out-obj" (cat bad ".o")))))
+        (pins root cc triple h (offset-count h)) -1)))
+
+  ;; Each protocol constant, range or admission edit in `ms` must fail AM_VM_PINS compilation.
+  (def- proto-pins-refused ((dir str) (proto str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs)
+    (if (null ms) t
+      (let ((old (car (car ms))) (new (cdr (car ms))))
+        (if (not (= (len (s/split-str proto old)) 2)) (error (cat "protocol mutant needs one site: " old)))
+        (write-file (sh/path-join dir "am_protocol.h") (s/replace-all proto old new))
+        (and (= (pins-in dir cc "x86_64-linux-gnu" hdr n) 1) (proto-pins-refused dir proto cc hdr n (cdr ms))))))
+
+  (def- check-proto-pins ((root str) (wd str) (cc str) (hdr str) (n i64)) -> bool (!exec !fs !fs-ro)
+    (let ((dir (sh/path-join wd "pin_core")) (src (sh/path-join root "ext/touch/core")))
+      (and (null (first-failing (list (list "cp" "-r" src dir))))
+           (proto-pins-refused dir (read-file (sh/path-join src "am_protocol.h")) cc hdr n
+             (list (cons "0, 255" "0, 256")
+                   (cons "MAX_LINES */\n        { 0, 2" "MAX_LINES */\n        { 0, 3")
+                   (cons "ZSTACK = 3,\n    AM_VIEW_TEXT = 4" "ZSTACK = 4,\n    AM_VIEW_TEXT = 3")
+                   (cons "SWIPE = 11" "SWIPE = 10")
+                   (cons "<= AM_EV_SCROLL" "<= AM_EV_NAV_POP")
+                   (cons "Z_INDEX = 9" "Z_INDEX = 99")
+                   (cons "EFF_LOG = 2" "EFF_LOG = 9")
+                   (cons "<= AM_PROP_IMAGE_PLACEHOLDER" "<= AM_PROP_IMAGE_URI"))))))
+
+  ;; On one target the structs match, and a missing pin, a wider field and one more field in the leaf do not.
+  (def- pin-target ((root str) (wd str) (cc str) (target str) (triple str)) -> bool (!exec !fs !fs-ro)
+    (let* ((hdr (sh/path-join (tier-dir wd "-Os") (cat "am_rt_leaf_s_" target ".h"))) (n (offset-count hdr)))
+      (and (= (pins root cc triple hdr n) 0) (= (pins root cc triple hdr (+ n 1)) 1)
+           (= (edited-pins root wd cc target triple "(aot_has_render_row u8)" "(aot_has_render_row u16)") 1)
+           (= (edited-pins root wd cc target triple "(unacked_effects u8) (profile u8))" "(unacked_effects u8) (profile u8) (extra u8))") 1))))
+
+  ;; The structs and constants of the leaves on 64-bit and 32-bit targets, and headers of the other pointer width.
+  (def check-pins ((root str) (wd str) (cc str)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((od (tier-dir wd "-Os")) (w32 (sh/path-join od "am_rt_leaf_s_wasm32-none.h")) (x64 (sh/path-join od "am_rt_leaf_s_x86-64-linux.h"))
+           (n (offset-count w32)))
+      (cond
+        ((not (pin-target root wd cc "x86-64-linux" "x86_64-linux-gnu")) (fail "struct pins on x86-64"))
+        ((not (pin-target root wd cc "aarch64-linux" "aarch64-linux-gnu")) (fail "struct pins on AArch64"))
+        ((not (pin-target root wd cc "wasm32-none" "wasm32")) (fail "struct pins on Wasm32"))
+        ((not (and (= (pins root cc "x86_64-linux-gnu" w32 n) 1) (= (pins root cc "wasm32" x64 n) 1)))
+         (fail "C structs of another pointer width passed the pins"))
+        ((not (check-proto-pins root wd cc x64 n)) (fail "protocol constant or predicate drift passed the pins"))
+        (t (ok (cat (str n) " struct fields and the constants of both leaves pinned to C on x86-64, AArch64 and Wasm32, 19/19 mismatches refused"))))))
+)

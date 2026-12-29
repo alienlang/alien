@@ -40,12 +40,12 @@
 ;; Compile the same verified host leaves as the Touch app, with VM and reload leaves only linked into AMBC.
 (def- leaf ((dir str) (target str) (opt str) (name str)) -> str (!io !exec)
   (let ((obj (cat dir "/" name ".o"))
-        (root (cond ((member name (list "am_layout_leaf_s" "am_reload_leaf_s" "am_reconcile_leaf_s" "am_vm_leaf_s"
+        (root (cond ((member name (list "am_rt_leaf_s" "am_layout_leaf_s" "am_reload_leaf_s" "am_reconcile_leaf_s" "am_vm_leaf_s"
                                         "am_codec_leaf_s" "am_ambp_stream")) "ext/touch/core/")
                     ((member name (list "am_native_service" "am_runtime_leaf_s")) "ext/touch/core/")
                     (t "lib/touch/"))))
-    (run (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" target (if (equal name "am_codec_leaf_s") "-Os" opt) "--verify-ir"
-               "--file" (cat root name (if (member name '("am_layout_leaf_s" "am_native_service" "am_reload_leaf_s" "am_vm_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s" "am_ambp_stream")) ".als" ".aln")) "--out-obj" obj)))
+    (run (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" target (if (or (equal name "am_codec_leaf_s") (equal name "am_rt_leaf_s")) "-Os" opt) "--verify-ir"
+               "--file" (cat root name (if (member name '("am_layout_leaf_s" "am_native_service" "am_reload_leaf_s" "am_rt_leaf_s" "am_vm_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s" "am_ambp_stream")) ".als" ".aln")) "--out-obj" obj)))
     obj))
 
 ;; Bind the existing single-app accessor to the browser vtable, not the counter fixture.
@@ -57,12 +57,12 @@
          (only (list "-DALIEN_TOUCH_AOT_ONLY" "-DAM_AOT_ONLY=1"))
          (common (append flags objects
                    (list (cat app "/aot/app.c")
-                         "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c" "ext/touch/ios/am_ios_reconciler.c"
+                         "ext/touch/core/am_runtime.c" "ext/touch/ios/am_ios_reconciler.c"
                          (leaf dir target opt "am_ios_leaf_s") (leaf dir target opt "am_native_service")
                          (leaf dir target opt "am_core_leaf_s") (leaf dir target opt "am_core_aot_leaf_s")
                          (leaf dir target opt "am_layout_leaf_s") (leaf dir target opt "am_reconcile_leaf_s")
-                         (leaf dir target opt "am_codec_leaf_s") (leaf dir target opt "am_runtime_leaf_s")
-                         (leaf dir target opt "am_ambp_stream")))))
+                         (leaf dir target opt "am_codec_leaf_s") (leaf dir target "-Os" "am_rt_leaf_s")
+                         (leaf dir target opt "am_runtime_leaf_s") (leaf dir target opt "am_ambp_stream")))))
     ;; Disable unrelated reload forwarders only in the test bridge. Audit the runtime
     ;; under AOT_ONLY alone so RELEASE cannot mask a missing AOT_ONLY guard.
     (run (append flags only (list "-DALIEN_TOUCH_RELEASE" "-c" bridge "-o" abi)))

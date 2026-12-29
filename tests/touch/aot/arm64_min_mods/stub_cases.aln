@@ -150,7 +150,7 @@
         (progn (print "[PASS] w20c ARM64 guards: direct-MIR entry arity & 19/26-bit branch and ADR bounds verified") 0)
         (progn (print "[FAIL] w20c ARM64 guards check failed") 1))))
 
-  ;; Verify __a64_cstr matches am_vm.c's exact nspaces==4 && spaces[3]==&slot->str_arena guard.
+  ;; Verify __a64_cstr matches am_rt_leaf_s.als's exact nspaces==4 && spaces[3]==&slot->str_arena guard.
   (def check-w392-cstr-guard () -> i64 (!io)
     (let* ((cs (stubs/emit-used-stubs (put (map) (stubs/STUB-CSTR) 1)))
            (ws (if (null cs) nil (stubs/stubchunk-words (car cs))))

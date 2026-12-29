@@ -392,7 +392,7 @@ extension " app-name "Runtime {\n  public static let propI32DefaultTable: [Swift
       if rc != AmStatus.ok { throw AlienTrap(rc) }\n    }
     return try mkStruct(ctx, (effectTypeId << 16) | Swift.UInt32(k), [payVal])\n  }\n}
 "))
-  ;; Emit vnParseStyle and mkVNode matching ext/touch/core/am_vm.c:441-518,630-960.
+  ;; Emit vnParseStyle and mkVNode matching am_rt_mk_vnode in ext/touch/core/am_rt_leaf_s.als.
   (def- swift-rt-mkvnode ((app-name str)) -> str
     (cat "
 extension " app-name "Runtime {\n  public static func vnParseStyle(_ v: AlienVal) throws -> AmLayoutStyle {

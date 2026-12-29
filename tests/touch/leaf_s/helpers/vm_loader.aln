@@ -56,9 +56,9 @@
             (if (= got (at r 1)) (run (cdr rs) map scratch view only)
               (progn (print (cat "VM LOAD FAIL " (str id))) id))))))))
 
-;; Heap runs let ASan observe production C accesses, so scratch and view come from malloc at their exact
-;; pinned sizes (AM_BC_VERIFY_SCRATCH and sizeof(AmBcView)) rather than from a slab with room around them.
-;; Ordinary runs retain the large inaccessible tail for the input.
+;; Heap runs let ASan observe the accesses of the C part (digest, schema and UTF-8), and guard pages those of the leaf.
+;; Scratch and view come from malloc at their exact pinned sizes (AM_BC_VERIFY_SCRATCH and sizeof(AmBcView)) rather than
+;; from a slab with room around them. Ordinary runs retain the large inaccessible tail for the input.
 (def main () -> i64 (!io !fs-ro !ffi)
   (let* ((args (cdr (sys-argv))) (b (read-file (car args))) (mode (cadr args))
          (only (if (equal mode "heap") 0 (string-to-number mode)))

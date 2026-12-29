@@ -1,0 +1,79 @@
+;;; Wasm32 leg of the value differential for test_vm_leaf_s: the calls that vm_wasm_value_plan.als plans, made under Node with
+;;; am_rt_leaf_s.als and with the last am_vm.c from Git.
+
+(module helpers.vm_wasm_values
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import helpers.vm_support :only (ok skip fail first-failing))
+  (import helpers.vm_history :only (old-core build-core))
+  (import helpers.vm_value_checks :only (build-leaf-mutant))
+  (export check-wasm-values)
+  ;; Programs of one run, and the digest and the number of successful calls that they give with the last am_vm.c.
+  (def- programs () -> str "6000")
+  (def- pin () -> str "298704829 492658")
+
+  ;; The planned calls by number: name and arguments, v for a value and p for 32 bits, and ! for no error cell. Prints the digest
+  ;; and the number of successes. A node holds addresses, so m must not depend on what is linked.
+  (def- host () -> str
+    (cat "const calls = ' mk_str:pp mk_pair:vv mk_vec:pp str_cat:vv str_slice:vvv str_slice_floor:vvv str_from_int:v str_byte_len:v '"
+         " + 'str_codepoints:v str_eq:vv str_starts_with:vv car:v cdr:v vec_get:vv vec_len:v vec_set:vvv vec_push:vv vec_slice:vvv '"
+         " + 'mk_struct:ppp struct_get:vp struct_tag_of:v mk_effect:vv val_eq:vv freeze:v charge_fuel:v! enter_fn:! val_eq:vv '"
+         " + 'mk_vnode:pp val_eq:vv mk_str:pp mk_vec:pp';\n"
+         "const x = new WebAssembly.Instance(new WebAssembly.Module(require('fs').readFileSync(process.argv[1])), {}).exports;\n"
+         "const m = 2097152, n = 1400000n;\nlet k;\n"
+         "x.plan_init(m, n, BigInt(m), BigInt(process.argv[2]));\n"
+         "while ((k = Number(x.plan_next(m, n))) !== 0) {\n"
+         "  const [name, types] = calls.split(' ')[k].split(':');\n"
+         "  const args = [...types.replace('!', '')].map((t, i) => {\n"
+         "    const v = x.plan_arg(m, n, BigInt(i)); return t === 'v' ? v : Number(BigInt.asIntN(32, v)); });\n"
+         "  if (!types.endsWith('!')) args.push(m + 8);\n"
+         "  x.plan_done(m, n, BigInt(x['am_rt_' + name](m + 256, ...args)));\n}\n"
+         "const r = x.plan_result(m, n);\nconsole.log(r % 2147483648n + ' ' + r / 2147483648n);\n"))
+
+  ;; Link the plan with objs and run it: what it printed, or the failure after "!".
+  (def- run-linked ((ld str) (node str) (wasm str) (objs (list str))) -> str !exec
+    (let ((bad (first-failing (list (append (list ld "--no-entry" "--gc-sections" "--export-all" "--stack-first" "--initial-memory=4194304" "-o" wasm) objs)))))
+      (if (not (null bad)) (cat "!" (at bad 1))
+        (let ((r (sh/exec-cmd (list "timeout" "120" node "-e" (host) wasm (programs)) "")))
+          (if (= (at r 0) 0) (s/trim (at r 1)) (cat "!" (at r 1) (at r 2)))))))
+
+  ;; Faults in what the leaf only does on Wasm32: (label none old new).
+  (def- mutants () -> (list (vec str))
+    (list (vec "maximum below minimum" "" "(if (and (< hi lo) (u<= (- i 8) 8)) (set! hi lo))" "")
+          (vec "address of the binds" "" "(ptr-put-u32! w 32 b)" "(ptr-put-u32! w 32 k)")
+          (vec "arena of an object" "" "(id i64 (if (= (sizeof AmWord) 4) (shr end 32)" "(id i64 (if (= (sizeof AmWord) 4) (+ (shr end 32) 1)")
+          (vec "room in an arena" "" "(cap i64 (if (= small 1) (ptr-load-u32 d 1)" "(cap i64 (if (= small 1) 1048576")))
+
+  ;; Each fault must change the digest, not just stop the build. Returns the number of the others.
+  (def- mutant-loop ((root str) (ld str) (node str) (dir str) (plan str) (src str) (ms (list (vec str))) (bad i64)) -> i64
+    (!io !fs !exec)
+    (if (null ms) bad
+      (let* ((obj (sh/path-join dir "mutant.o")) (log (build-leaf-mutant root "wasm32-none" "-Os" src (car ms) (sh/path-join dir "mutant.als") obj))
+             (r (if (equal log "") (run-linked ld node (sh/path-join dir "mutant.wasm") (list plan obj)) (pin))) (hit (not (equal r (pin)))))
+        (if (not hit) (fail (cat "Wasm32 mutant '" (at (car ms) 0) "' was not caught: " log)) 0)
+        (mutant-loop root ld node dir plan src (cdr ms) (if hit bad (+ bad 1))))))
+
+  ;; The leaf at -O2 and -Os against the pin, then the last am_vm.c, then the faults.
+  (def check-wasm-values ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")) (dir (sh/path-join wd "wasm_values")) (_ (sh/mkdir-p dir))
+           (plan (sh/path-join dir "plan.o")) (rt (sh/path-join root "ext/touch/core/am_rt_leaf_s.als"))
+           (leaf-cmd (lambda ((opt str) (src str) (obj str)) -> (list str)
+                       (list (sh/path-join root "build/alien") "--alien-s" "--target" "wasm32-none" opt "--verify-ir" "--file" src "--out-obj" obj))))
+      (if (or (null ld) (null node)) (skip "Wasm32 values: wasm-ld/node not found")
+        (let* ((bad (first-failing
+                      (list (funcall leaf-cmd "-O2" (sh/path-join root "tests/touch/leaf_s/helpers/vm_wasm_value_plan.als") plan)
+                            (funcall leaf-cmd "-O2" rt (sh/path-join dir "rt-O2.o")) (funcall leaf-cmd "-Os" rt (sh/path-join dir "rt-Os.o")))))
+               (o2 (if (null bad) (run-linked ld node (sh/path-join dir "o2.wasm") (list plan (sh/path-join dir "rt-O2.o"))) (cat "!" (at bad 1))))
+               (os (if (null bad) (run-linked ld node (sh/path-join dir "os.wasm") (list plan (sh/path-join dir "rt-Os.o"))) o2))
+               (old (old-core root wd))
+               (was (if (or (null old) (not (equal o2 (pin)))) o2
+                      (run-linked ld node (sh/path-join dir "old.wasm")
+                                  (cons plan (build-core root old (sh/path-join dir "old")
+                                               (list cc "--target=wasm32" "-O2" "-ffreestanding" "-ffunction-sections" "-DAM_NO_HOST_ALLOC") "wasm32-none"))))))
+          (cond ((not (and (equal o2 (pin)) (equal os (pin)))) (fail (cat "Wasm32 values at -O2 and -Os: " o2 ", " os)))
+                ((not (equal was (pin))) (fail (cat "Wasm32 values with am_vm.c: " was)))
+                ((> (mutant-loop root ld node dir plan (read-file rt) (mutants) 0) 0) -1)
+                (t (progn (ok (cat (programs) " programs on Wasm32 (Node) match the digest of the last am_vm.c, and 4 Wasm32 mutants do not"))
+                          (if (null old) (skip "am_vm.c on Wasm32: no Git history") 0))))))))
+)

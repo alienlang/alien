@@ -90,7 +90,7 @@
       (t (return (if (> a b) 9 17))))
     (return (if (or (< r -288230376151711744) (> r 288230376151711743)) -2 (* r 8)))))
 
-;; Reference primitives on decoded integers. 4 marks one that am_vm.c runs.
+;; Reference primitives on decoded integers. 4 marks one that am_rt_s_data runs.
 (def- ref-prim ((id i64) (x i64) (y i64) (z i64)) -> i64
   (let ((tag i64 (bit-and x 7)) (a i64 (/ x 8)) (b i64 (/ y 8)) (c i64 (/ z 8)))
     (cond
@@ -110,7 +110,7 @@
       ((< a b) (return y))
       (t (return (if (> a c) z x))))))
 
-;; Reference equality of integers and immediates. 4 marks a pointer operand, which am_vm.c compares.
+;; Reference equality of integers and immediates. 4 marks a pointer operand, which am_rt_s_data compares.
 (def- ref-eq ((x i64) (y i64)) -> i64
   (if (or (> (bit-and x 7) 1) (> (bit-and y 7) 1)) (return 4))
   (return (if (= (bit-xor x y) 0) 17 9)))

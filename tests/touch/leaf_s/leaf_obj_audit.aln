@@ -324,12 +324,14 @@
   (def protos ((prefix str) (txt str)) -> (list str)
     (protos-loop (cat "int64_t " prefix) (s/split-lines txt) "" nil))
 
+  ;; Prototypes in the hidden-visibility blocks of C text `c` from offset `from` on.
+  (def- hidden-protos ((prefix str) (c str) (from i64)) -> (list str)
+    (let* ((a (string-find c "#pragma GCC visibility push(hidden)" from))
+           (b (if (< a 0) -1 (string-find c "#pragma GCC visibility pop" a))))
+      (if (< b 0) nil (append (protos prefix (sub c a b)) (hidden-protos prefix c b)))))
+
   ;; Prototypes `c-file` declares between its hidden-visibility pragmas.
-  (def c-protos ((prefix str) (c-file str)) -> (list str) (!fs-ro)
-    (let* ((c (read-file c-file))
-           (a (string-find c "#pragma GCC visibility push(hidden)" 0))
-           (b (string-find c "#pragma GCC visibility pop" 0)))
-      (if (or (< a 0) (< b a)) nil (protos prefix (sub c a b)))))
+  (def c-protos ((prefix str) (c-file str)) -> (list str) (!fs-ro) (hidden-protos prefix (read-file c-file) 0))
 
   ;; First target in `specs` whose emitted header prototypes differ from `want` (nil when all match).
   (def header-drift ((job (tuple str str (tuple str (list str)) (list str))) (wd str)

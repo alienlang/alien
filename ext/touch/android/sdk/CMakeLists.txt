@@ -55,13 +55,14 @@ function(am_object key stem dir)
             message(FATAL_ERROR "ALIEN_COMPILER not found at '${ALIEN_COMPILER}'; build Alien or pass -DALIEN_TOUCH_${key}_OBJ=<path>.")
         endif()
         set(src "${dir}/${stem}.aln")
-        if(stem MATCHES "^am_(codec|layout|reconcile|reload|runtime|vm)_leaf_s$" OR stem STREQUAL "am_anim_abi" OR stem STREQUAL "am_ambp_stream")
+        if(stem MATCHES "^am_(codec|layout|reconcile|reload|rt|runtime|vm)_leaf_s$" OR stem STREQUAL "am_anim_abi" OR stem STREQUAL "am_ambp_stream")
             set(src "${dir}/${stem}.als")
         endif()
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
         set(deps "${src}" "${ALIEN_COMPILER}")
+        # The value runtime is the largest leaf and is built for size everywhere.
         set(opt -O2)
-        if(stem MATCHES "^am_(ambp_stream|codec_leaf_s)$") # -O2 is slower for the codec, see opt-flag in layout_build.aln.
+        if(stem MATCHES "^am_(ambp_stream|codec_leaf_s|rt_leaf_s)$") # -O2 is slower for the codec, see opt-flag in layout_build.aln.
             set(opt -Os)
         endif()
         set(flags --alien-s --hidden ${opt} --verify-ir ${ARGN})
@@ -92,8 +93,7 @@ set(core "${AM_ROOT}/core")
 set(touch "${ALIEN_REPO_ROOT}/lib/touch")
 add_library(alien_touch_jni SHARED
     "${AM_ROOT}/android/am_jni_bridge.c"
-    "${core}/am_runtime.c"
-    "${core}/am_vm.c")
+    "${core}/am_runtime.c")
 
 am_object(JNI_BRIDGE am_touch_jni_bridge "${AM_ROOT}/android")
 am_object(JNI_LEAF am_jni_leaf_s "${touch}")
@@ -103,6 +103,7 @@ am_object(CORE_AOT_LEAF am_core_aot_leaf_s "${touch}")
 am_object(ANIM_ABI am_anim_abi "${core}" --allow-fp-simd)
 am_object(LAYOUT_LEAF am_layout_leaf_s "${core}")
 am_object(CODEC_LEAF am_codec_leaf_s "${core}")
+am_object(RT_LEAF am_rt_leaf_s "${core}")
 am_object(RECONCILE_LEAF am_reconcile_leaf_s "${core}")
 am_object(RUNTIME_LEAF am_runtime_leaf_s "${core}")
 am_object(AMBS_STREAM am_ambp_stream "${core}")

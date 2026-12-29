@@ -13,11 +13,12 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `ext/touch/android/sdk/am_sdk_leaf_s.aln` (with `--allow-fp-simd`), `lib/touch/am_core_leaf_s.aln`,
   `lib/touch/am_core_aot_leaf_s.aln`, `ext/touch/core/am_anim_abi.als` (with `--allow-fp-simd`), `ext/touch/core/am_codec_leaf_s.als`,
   `ext/touch/core/am_layout_leaf_s.als`, `ext/touch/core/am_reconcile_leaf_s.als`,
-  `ext/touch/core/am_runtime_leaf_s.als`, `ext/touch/core/am_ambp_stream.als`, and (when `ALIEN_TOUCH_AOT_ONLY`
-  is `OFF`) `ext/touch/core/am_vm_leaf_s.als` via `ALIEN_COMPILER` by default. Every core link needs the
-  layout, reconciliation, runtime and AMBS stream objects (`--alien-s --hidden --verify-ir` for the target ABI,
-  with `-Os` for the stream and `-O2` for the other three). The codec is compiled at `-Os`, which is faster for it,
-  through `ext/touch/core/compile_layout.aln`, which joins it to `am_layouts.als` and needs `ALIEN_RUNNER`.
+  `ext/touch/core/am_rt_leaf_s.als`, `ext/touch/core/am_runtime_leaf_s.als`, `ext/touch/core/am_ambp_stream.als`, and
+  (when `ALIEN_TOUCH_AOT_ONLY` is `OFF`) `ext/touch/core/am_vm_leaf_s.als` via `ALIEN_COMPILER` by default. Every core link
+  needs the layout, reconciliation, value runtime, runtime and AMBS stream objects (`--alien-s --hidden --verify-ir` for
+  the target ABI, with `-Os` for the value runtime and the stream and `-O2` for the other three). The codec is compiled at
+  `-Os`, which is faster for it, through `ext/touch/core/compile_layout.aln`, which joins it to `am_layouts.als` and needs
+  `ALIEN_RUNNER`.
   Dev builds with `am_reload.c` also compile `lib/touch/am_core_reload_leaf_s.aln` and
   `ext/touch/core/am_reload_leaf_s.als`. For Android Studio / Gradle
   builds without a host compiler, precompile objects for the target ABI and pass
@@ -28,6 +29,7 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `-DALIEN_TOUCH_CODEC_LEAF_OBJ=/path/to/am_codec_leaf_s.o`,
   `-DALIEN_TOUCH_LAYOUT_LEAF_OBJ=/path/to/am_layout_leaf_s.o`,
   `-DALIEN_TOUCH_RECONCILE_LEAF_OBJ=/path/to/am_reconcile_leaf_s.o`,
+  `-DALIEN_TOUCH_RT_LEAF_OBJ=/path/to/am_rt_leaf_s.o`,
   `-DALIEN_TOUCH_RUNTIME_LEAF_OBJ=/path/to/am_runtime_leaf_s.o`, and
   `-DALIEN_TOUCH_AMBS_STREAM_OBJ=/path/to/am_ambp_stream.o` (plus
   `-DALIEN_TOUCH_VM_LEAF_OBJ=/path/to/am_vm_leaf_s.o` when `ALIEN_TOUCH_AOT_ONLY` is `OFF`, and

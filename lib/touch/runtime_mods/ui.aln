@@ -622,10 +622,10 @@
       0))
 
   ;; ---------------------------------------------------------------------------
-  ;; am_vm.c vn_parse_style admission (a profile-independent am_rt_mk_vnode rule)
+  ;; am_rt_leaf_s.als style-fits admission (a profile-independent am_rt_mk_vnode rule)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff every Style field is in the range am_vm.c vn_parse_style admits (else the node is INVALID): sizes in
+  ;; True iff every Style field is in the range am_rt_leaf_s.als style-fits admits (else the node is INVALID): sizes in
   ;; [0, 2^29-1] (AM_Q4_COORD_MAX), with -1 (auto) also allowed for w, h and basis, flex weights in [0, 4096],
   ;; align-items 0..3, justify 0..5, and align-self 0..3 or auto (255 as in C, or -1, which layout also accepts).
   ;; One destructuring match reads every field; bitwise OR masks prove non-negativity and upper bounds in minimal branches.

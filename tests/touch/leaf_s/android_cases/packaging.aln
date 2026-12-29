@@ -314,6 +314,13 @@
   (def- line-with ((ls (list str)) (prefix str)) -> str
     (cond ((null ls) "") ((s/starts-with (car ls) prefix) (car ls)) (t (line-with (cdr ls) prefix))))
 
+  ;; Names of the objects in a directory, and those of xs that a link line does not have. An object that is built but not
+  ;; linked leaves the library with undefined symbols.
+  (def- staged ((dir str)) -> (list str) !exec
+    (let ((xs (s/split-lines (s/trim (at (sh/exec-cmd (list "ls" dir) "") 1))))) (if (str-in-p "am_rt_leaf_s_android_arm64.o" xs) xs (list "am_rt_leaf_s"))))
+  (def- unlinked ((link str) (xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/contains link (cat "/" (car xs) " ")) (unlinked link (cdr xs))) (t (cons (car xs) (unlinked link (cdr xs))))))
+
   ;; `touch_cli pack --target android` (Android Studio export): the arm64-only CMake compiles
   ;; the hosted JNI object with the hidden leaf. Link them without an NDK and accept only the hosted pthread imports.
   (def- check-studio-export ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
@@ -333,6 +340,7 @@
                        (s/contains (line-with cm "target_compile_options(alientouch ") " -mno-outline-atomics")
                        (s/contains (line-with cm "target_link_libraries(alientouch ")
                                    "/am_android_leaf_s_android_arm64.o ")
+                       (null (unlinked (line-with cm "target_link_libraries(alientouch ") (staged (sh/path-join main "jni/alien_touch_runtime"))))
                        ;; Without the embed define the bridge holds no reference to the packed app, so
                        ;; --gc-sections dropped it and the AAR shipped a library with no app in it.
                        (s/contains (line-with cm "target_compile_definitions(alientouch ")
@@ -901,12 +909,23 @@
                              (cons "CORE_AOT" "core_aot") (cons "LAYOUT" "layout")
                              (cons "RECONCILE" "reconcile") (cons "RUNTIME" "runtime") (cons "VM" "vm") (cons "CODEC" "codec")
                              (cons "CORE_RELOAD" "core_reload") (cons "RELOAD" "reload")) nil))
-               (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk")
-                                   (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien")))
+               (rt (prebuilt-arg pd "ALIEN_TOUCH_RT_LEAF_OBJ" "am_rt_leaf_s.o"))
+               (bridge (prebuilt-arg pd "ALIEN_TOUCH_JNI_BRIDGE_OBJ" "am_touch_jni_bridge.o"))
+               ;; All prebuilt files but the value runtime, which also has to be built if only it is missing.
+               (but-rt (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") bridge)
+                             (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
+                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")))))
+               (no-alien (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien")))
+               (rt-dir (sh/path-join wd "cmake-rt"))
+               (rt-no (sh/exec-cmd (append but-rt (list "-B" (sh/path-join wd "cmake-rt-no") no-alien)) ""))
+               (rt-conf (sh/exec-cmd (append but-rt (list "-G" "Unix Makefiles" "-B" rt-dir (cat "-DALIEN_COMPILER=" (sh/path-join root "build/alien")))) ""))
+               (rt-made (if (not (= (at rt-conf 0) 0)) rt-conf
+                          ;; The top Makefile has no rule for the object of a custom command.
+                          (sh/exec-cmd (list "make" "-C" rt-dir "-f" "CMakeFiles/alien_touch_jni.dir/build.make" "VERBOSE=1" "am_rt_leaf_s.o") "")))
+               (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") no-alien rt)
                              (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
                                                 (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")))))
                (stream (prebuilt-arg pd "ALIEN_TOUCH_AMBS_STREAM_OBJ" "am_ambp_stream.o"))
-               (bridge (prebuilt-arg pd "ALIEN_TOUCH_JNI_BRIDGE_OBJ" "am_touch_jni_bridge.o"))
                (full (append base (list stream bridge)))
                (ok (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-ok"))) ""))
                (tc (android-toolchain wd))
@@ -931,6 +950,10 @@
              (log-fail (cat "test_android_leaf_s CMake without the AMBS object must fail closed:\n" (at no-stream 1) (at no-stream 2))))
             ((or (= (at old 0) 0) (not (s/contains (at old 2) "ALIEN_TOUCH_ANIM_LEAF_OBJ is retired")))
              (log-fail (cat "test_android_leaf_s CMake must refuse the retired animation object:\n" (at old 1) (at old 2))))
+            ((or (= (at rt-no 0) 0) (not (s/contains (at rt-no 2) "ALIEN_COMPILER not found")))
+             (log-fail (cat "test_android_leaf_s CMake without am_rt_leaf_s.o needs a compiler:\n" (at rt-no 1) (at rt-no 2))))
+            ((not (and (= (at rt-made 0) 0) (sh/file-p (sh/path-join rt-dir "am_rt_leaf_s.o")) (s/contains (at rt-made 1) " -Os --verify-ir ")))
+             (log-fail (cat "test_android_leaf_s CMake must build only am_rt_leaf_s, at -Os:\n" (at rt-made 1) (at rt-made 2))))
             ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (= (at rx 0) 0)
                        (not (s/contains (compile-commands x86) " -mno-outline-atomics "))))
              (log-fail (cat "test_android_leaf_s SDK CMake -mno-outline-atomics must be Android arm64 only:\n"

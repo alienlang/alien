@@ -752,6 +752,7 @@
       "lib/touch/layout_build.aln"
       "ext/touch/core/am_layout_leaf_s.als"
       "ext/touch/core/am_reconcile_leaf_s.als"
+      "ext/touch/core/am_rt_leaf_s.als"
       "ext/touch/core/am_runtime_leaf_s.als"
       "ext/touch/core/am_vm_leaf_s.als"
       "lib/touch/am_ios_leaf_s.aln"
@@ -823,6 +824,15 @@
       "tests/touch/leaf_s/test_reconcile_leaf_s.aln"
       "tests/touch/leaf_s/test_vm_leaf_s.aln"
       "tests/touch/leaf_s/helpers/vm_run_cases.als"
+      "tests/touch/leaf_s/helpers/vm_support.aln"
+      "tests/touch/leaf_s/helpers/vm_wasm_value_plan.als"
+      "tests/touch/leaf_s/helpers/vm_a64_memory.als"
+      "tests/touch/leaf_s/helpers/vm_value_checks.aln"
+      "tests/touch/leaf_s/helpers/vm_value_mutants.aln"
+      "tests/touch/leaf_s/helpers/vm_value_cases.aln"
+      "tests/touch/leaf_s/helpers/vm_tagged_checks.aln"
+      "tests/touch/leaf_s/helpers/vm_history.aln"
+      "tests/touch/leaf_s/helpers/vm_wasm_values.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln"
       "ext/touch/ios/sdk/objc_rt.aln"
@@ -1518,7 +1528,7 @@
 ;; Count SHA-256 input bytes at the original C call sites, in this test build only.
 (def- counted-reload-src ((dir str) (path str)) -> str (!fs !fs-ro)
   (let* ((reload (equal path "ext/touch/core/am_reload.c"))
-         (out (cat dir (if reload "/counted_am_reload.c" "/counted_am_vm.c")))
+         (out (cat dir (if reload "/counted_am_reload.c" "/counted_am_runtime.c")))
          (include "#include \"am_runtime.h\"\n")
          (counter (if reload
                     (cat "size_t hash_bytes;\nsize_t am_test_hash_count(void) { return hash_bytes; }\n"
@@ -1533,7 +1543,7 @@
 (def- counted-reload-link ((dir str) (paths (list str))) -> (list str) (!fs !fs-ro)
   (if (null paths) nil
     (let* ((path (car paths))
-           (src (if (or (equal path "ext/touch/core/am_reload.c") (equal path "ext/touch/core/am_vm.c"))
+           (src (if (or (equal path "ext/touch/core/am_reload.c") (equal path "ext/touch/core/am_runtime.c"))
                   (counted-reload-src dir path) path)))
       (cons src (counted-reload-link dir (cdr paths))))))
 
@@ -1866,10 +1876,10 @@
                      (append base (cons "-O2" (append core-ios (list aln-os abi-os "-lm" "-o" b-mx)))))
                 1))
          (r3 (if (= c3b 0) (run "Run mixed -O2/-Os AOT-only iOS host" (list b-mx)) c3b))
-         (fs-s (cat dir "/am_vm_fs.s"))
-         (c4 (run "Compile freestanding -Os -fno-builtin am_vm.c assembly"
+         (fs-s (cat dir "/am_runtime_fs.s"))
+         (c4 (run "Compile freestanding -Os -fno-builtin am_runtime.c assembly"
                   (append base (list "-Os" "-ffreestanding" "-fno-builtin" "-S"
-                                     "ext/touch/core/am_vm.c" "-o" fs-s))))
+                                     "ext/touch/core/am_runtime.c" "-o" fs-s))))
          (neg-ok (and (asm-has-libc-mem? "\tcall\tmemcpy@PLT\n")
                       (asm-has-libc-mem? "\tbl _memcpy\n")
                       (asm-has-libc-mem? "\tb\t_memcmp\n")
@@ -1886,7 +1896,7 @@
              ((= c4 0)
               (if (asm-has-libc-mem? (read-file fs-s))
                 (progn
-                  (print "[FAIL] freestanding -Os am_vm.c referenced libc memcpy/memcmp/memmove")
+                  (print "[FAIL] freestanding -Os am_runtime.c referenced libc memcpy/memcmp/memmove")
                   1)
                 0))
              (t c4))))
@@ -1905,9 +1915,9 @@
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS"
                         "-Iext/touch/core" "-Iext/touch/ios"))
-             ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
+             ;; Links am_rt_leaf_s.als without am_vm_leaf_s.als (0 VM verifier/interpreter)
              ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
-             (core-ios (append (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c")
+             (core-ios (append (list "ext/touch/core/am_runtime.c")
                                (append (core-leaf-objs dir) (ios-adapter dir))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))
              (compile (if (= f0 0)
@@ -1982,7 +1992,7 @@
                   (ent-o (cat dir "/entry.o"))
                   (aln-o (cat dir "/drv_aln.o"))
                   (c11-o (cat dir "/adv_c11.o"))
-                  (vm-o (cat dir "/am_vm.o"))
+                  (vm-o (cat dir "/am_rt_leaf_s_a64.o"))
                   (rt-o (cat dir "/am_runtime.o"))
                   (bin (cat dir "/test_arm64_struct_vec_parity"))
                   (prog (cat "(struct S1 (a i64))\n"
@@ -2063,8 +2073,9 @@
                           (append cflags (list "-c" c11-c "-o" c11-o)))
                         1))
                   (c3 (if (= c2 0)
-                        (run "Compile am_vm.c AOT helpers (AArch64)"
-                          (append cflags (list "-c" "ext/touch/core/am_vm.c" "-o" vm-o)))
+                        (run "Compile am_rt_leaf_s.als (AArch64)"
+                          (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
+                                "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" vm-o))
                         1))
                   (c5 (if (= c3 0)
                         (run "Compile am_runtime.c (AArch64)"

@@ -248,7 +248,7 @@
       ((and (not (fx= (ui/eventbind-handler-id (car bs)) 0)) (has-live-bind? (cdr bs) (ui/eventbind-ev-kind (car bs)))) t)
       (t (vnode-dups? nil nil (cdr bs)))))
 
-  ;; True iff kind may hold children (am_vm.c vn_is_container).
+  ;; True iff kind may hold children (am_rt_leaf_s.als am_rt_mk_vnode).
   (def- container-kind? ((kind i64)) -> bool
     (or (fx= kind (p/AM-VIEW-BOX)) (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK))
         (fx= kind (p/AM-VIEW-ZSTACK)) (fx= kind (p/AM-VIEW-SCROLL-VIEW))))

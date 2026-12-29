@@ -312,6 +312,7 @@
                                (vec "ext/touch/core/am_layout_leaf_s.als" "layout")
                                (vec "ext/touch/core/am_reconcile_leaf_s.als" "rec")
                                (vec "ext/touch/core/am_vm_leaf_s.als" "vm")
+                               (vec "ext/touch/core/am_rt_leaf_s.als" "rt")
                                (vec "ext/touch/core/am_codec_leaf_s.als" "codec")
                                (vec "ext/touch/core/am_runtime_leaf_s.als" "runtime")
                                (vec "ext/touch/core/am_ambp_stream.als" "stream")
@@ -326,7 +327,7 @@
           (result "published iOS manifest links an AMBC consumer in Release, with no reload" r
                   (and (= (at r 0) 0)
                        (equal (at ran 1) "[PASS] iOS package Release consumer\n")
-                       (= (len leaves) 10)
+                       (= (len leaves) 11)
                        (or (s/contains syms " T am_vm_invoke") (s/contains syms " T _am_vm_invoke"))
                        (or (s/contains syms " T am_ios_host_load_bytecode") (s/contains syms " T _am_ios_host_load_bytecode"))
                        (not (s/contains syms "am_ios_host_hot_reload_diff"))
@@ -393,6 +394,11 @@
                                              (append dm-base (list "-DDEBUG=" "-"))
                                              imp "module empty DEBUG hides reload"))))))
 
+  ;; Names of the objects in a directory, and whether the guide tells to link each of them.
+  (def- staged ((dir str)) -> (list str) !exec (s/split-lines (s/trim (at (sh/exec-cmd (list "ls" dir) "") 1))))
+  (def- names-all ((guide str) (xs (list str))) -> bool
+    (or (null xs) (and (s/contains guide (cat "`Artifacts/alien_touch_runtime/" (car xs) "`")) (names-all guide (cdr xs)))))
+
   ;; Pin the iOS packages to what real Xcode accepts. Neither package built before: Xcode found no
   ;; AlienTouchCore module in the generated one and the bridge could not see the host, while an umbrella
   ;; module over core/ pulled include fragments into the published one.
@@ -444,6 +450,8 @@
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_native_service_ios_arm64.o"))
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_uikit_node_index_ios_arm64.o"))
                           (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_ambp_stream_ios_arm64.o"))
+                          (sh/file-p (cat plain "/ios/Artifacts/alien_touch_runtime/am_rt_leaf_s_ios_arm64.o"))
+                          (names-all guide (staged (cat plain "/ios/Artifacts/alien_touch_runtime")))
                             (s/contains guide "GCC_OPTIMIZATION_LEVEL=z")
                             (s/contains spkg ".define(\"ALIEN_TOUCH_RELEASE\")")
                             (s/contains guide "@import AlienTouchCore;")
@@ -465,7 +473,7 @@
                            (s/contains published ".headerSearchPath(\"core\")")
                            (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
                            (equal (manifest-sources published)
-                                  (list "core/am_reload.c" "core/am_runtime.c" "core/am_vm.c"
+                                  (list "core/am_reload.c" "core/am_runtime.c"
                                         "ios/AMUIKitHost.m" "ios/am_ios_reconciler.c"))
                            (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))
                       "published iOS package drops reload in Release and carries no unsafe flags")))

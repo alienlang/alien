@@ -13,8 +13,7 @@
   ;; Keep the C11 kernel list explicit so unrelated files cannot enter a gate.
   (def core-srcs () -> (list str)
     (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c"
-          "ext/touch/core/am_vm.c"))
+          "ext/touch/core/am_runtime.c"))
 
   ;; Return the Java host sources in deterministic compiler order.
   (def java-srcs () -> (list str)
@@ -224,7 +223,8 @@
   (def core-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
     (let ((o (cat dir "/am_core_leaf_s.o")) (ao (cat dir "/am_core_aot_leaf_s.o"))
           (lo (cat dir "/am_layout_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o"))
-          (co (cat dir "/am_codec_leaf_s.o")) (rt (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o")))
+          (co (cat dir "/am_codec_leaf_s.o")) (rt-abi (cat dir "/am_rt_leaf_s.o"))
+          (rt (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o")))
       (if (sh/file-p o) nil
         (run "Compile core Typed Alien-S leaf"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
@@ -251,7 +251,11 @@
         (run "Compile AMBS exact C ABI Typed Alien-S module"
           (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
                 "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream)))
-      (list o ao lo rec co rt stream)))
+      (if (sh/file-p rt-abi) nil
+        (run "Compile value runtime Typed Alien-S leaf"
+          (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target) "-Os" "--verify-ir"
+                "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt-abi)))
+      (list o ao lo rec co rt-abi rt stream)))
 
   ;; Compile the dev-only authentication and delta validation leaves once per scratch dir.
   (def- core-reload-leaf-objs ((dir str)) -> (list str) (!io !exec !fs-ro)
@@ -276,7 +280,7 @@
                   "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" o))
           o))))
 
-  ;; Compile ext/touch/core/am_vm_leaf_s.als (am_vm.c AMBC verifier leaves) once per scratch dir for the host.
+  ;; Compile ext/touch/core/am_vm_leaf_s.als (AMBC verifier, loader and interpreter) once per scratch dir for the host.
   (def- vm-leaf-obj ((dir str)) -> str (!io !exec !fs-ro)
     (let ((o (cat dir "/am_vm_leaf_s.o")))
       (if (sh/file-p o) o
@@ -300,7 +304,7 @@
           ((s/ends-with (car srcs) "_reload_leaf_s.o") (release-srcs (cdr srcs)))
           (t (cons (car srcs) (release-srcs (cdr srcs))))))
 
-  ;; AOT-only hosts omit am_reload.c, its dev leaves and the am_vm.c verifier leaf (the verifier is compiled out).
+  ;; AOT-only hosts omit am_reload.c, its dev leaves and the bytecode VM object.
   (def aot-only-srcs ((srcs (list str))) -> (list str)
     (cond ((null srcs) nil)
           ((or (equal (car srcs) "ext/touch/core/am_reload.c") (s/ends-with (car srcs) "/am_vm_leaf_s.o"))
@@ -381,7 +385,6 @@
   (def- warning-units () -> (list (list str))
     (list (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
-          (list "ext/touch/core/am_vm.c")
           (list "ext/touch/ios/am_ios_reconciler.c")
           (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS"
                 "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")

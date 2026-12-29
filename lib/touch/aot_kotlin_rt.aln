@@ -249,7 +249,7 @@
     return AlienVal.BoolVal.of(st.tag == ((wantTid shl 16) or cid.toLong()))\n  }\n
   public fun freeze(v: AlienVal): AlienVal = v
 ")
-  ;; Emit iterative valEq with explicit heap stack, reference-identity shortcut, and depth 256 cap; Emit protocol property/event/effect admission tables and mkEffect with LF native payload separator; Emit vnParseStyle matching ext/touch/core/am_vm.c:441-518;
+  ;; Emit iterative valEq with explicit heap stack, reference-identity shortcut, and depth 256 cap; Emit protocol property/event/effect admission tables and mkEffect with LF native payload separator; Emit vnParseStyle matching check-style in ext/touch/core/am_rt_leaf_s.als;
   (def- kt-rt-valeq () -> str
     "
   private class EqFrame(val a: AlienVal, val b: AlienVal, val depth: Int)\n
@@ -351,7 +351,7 @@
     return AmLayoutStyle(w, h, minW, maxW, minH, maxH, pT, pR, pB, pL, gap,
       e[11].toInt(), e[12].toInt(), basis, e[14].toInt(), e[15].toInt(), e[16].toInt(), lf)\n  }
 ")
-  ;; Emit first half of mkVNode: prop and bind validation helpers; Emit mkVNode entrypoint matching ext/touch/core/am_vm.c:630-960;
+  ;; Emit first half of mkVNode: prop and bind validation helpers; Emit mkVNode entrypoint matching am_rt_mk_vnode in ext/touch/core/am_rt_leaf_s.als;
   (def- kt-rt-mkvnode-a () -> str
     "
   private class ParsedProps(val props: Array<PropEntry>, val fieldId: Long)\n

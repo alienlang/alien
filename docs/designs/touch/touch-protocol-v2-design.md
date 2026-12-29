@@ -42,7 +42,7 @@ layout_flags_valid(f) :=
 ### 1.2 Backward-Compatible `VNode` Style Encoding (17 or 18 `I_MOB` Elements)
 
 - Existing compiled `AMBC v1`, C11 AOT, Direct ARM64 AOT, and Direct Wasm32 AOT apps pass either `nil` (`default-style`) or a 17-element `vec` (`AM_VN_STYLE_FIELDS = 17`) to `MAKE_VNODE`.
-- `vn_parse_style` (`ext/touch/core/am_vm.c`) accepts:
+- `style-fits` (`ext/touch/core/am_rt_leaf_s.als`) accepts:
   - `AM_NIL` -> `vn_default_style` (`layout_flags = 0`)
   - `n == 17` -> legacy v1 style (`layout_flags = 0`, backward compatible)
   - `n == 18` -> Layout v2 style where `el[17]` is decoded into signed `int64_t v` via `am_val_get_i64` and validated strictly as `v >= 0 && v <= 63` (preventing negative signed-to-unsigned wrap) AND `(v & 3) <= 2 && ((v >> 2) & 7) <= 5` **before** casting to `uint8_t`; any out-of-range value or reserved bit fails closed with `AM_ERR_INVALID`.

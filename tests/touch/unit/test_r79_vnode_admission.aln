@@ -1,6 +1,6 @@
 ;;; tests/touch/unit/test_r79_vnode_admission.aln -- BugSwarm R79 (Opus-Rev2) touch/C core VNode admission parity.
 ;;;
-;;; am_vm.c am_rt_mk_vnode is the normative VNode admission of the am_vm and aot_c11 legs; the pure mirror (the
+;;; am_rt_leaf_s.als am_rt_mk_vnode is the normative VNode admission of the am_vm and aot_c11 legs; the pure mirror (the
 ;;; native_alien leg: lay/layout-tree then rec/reconcile-trees) skipped seven of its rules, so one view diverged:
 ;;; R79-1 duplicate prop ids, or duplicate event kinds among nonzero handlers, on one node are INVALID (the pure
 ;;;       sort kept the first entry);

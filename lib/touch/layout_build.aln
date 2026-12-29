@@ -13,9 +13,11 @@
   (def args ((root str) (cmd (list str))) -> (list str)
     (if (layout-source? cmd) (with-layouts root cmd) cmd))
 
-  ;; The faster optimization level for a leaf that ships in native code. At -O2 the compiler inlines a helper only into code
+  ;; The faster or smaller optimization level for a leaf that ships in native code. At -O2 the compiler inlines a helper only into code
   ;; with vectors, so the codec would make a call for each of its typed views, which takes up to twice as long as -Os.
-  (def opt-flag ((src str)) -> str (if (names? src "am_codec_leaf_s.als") "-Os" "-O2"))
+  ;; The value runtime is the largest leaf and is built for size everywhere.
+  (def opt-flag ((src str)) -> str
+    (if (or (names? src "am_codec_leaf_s.als") (names? src "am_rt_leaf_s.als")) "-Os" "-O2"))
 
   ;; Find the --file operand, not a similarly named output or unrelated option.
   (def- layout-source? ((args (list str))) -> bool

@@ -82,7 +82,7 @@
 (def- check ((clang str) (target str) (wasm bool)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list clang (cat "--target=" target) "-ffreestanding" "-std=c11" "-fsyntax-only"
                               "-Iext/touch/core" "-Xclang" "-fdump-record-layouts-complete"
-                              "ext/touch/core/am_vm.c") "")))
+                              "ext/touch/core/am_runtime.c") "")))
     (if (not (= (at r 0) 0)) (error (cat "clang cannot dump the layouts for " target ": " (at r 2))))
     (missing (layouts) wasm (dumped (s/split-lines (at r 1)) "" (map)))))
 
@@ -101,7 +101,7 @@
              (vec "examples/touch/touch_cli.aln" "(layout-build/opt-flag (at spec 0))")
              (vec "examples/alienpic/ios/build_ios_bundle.aln" "(layout-build/opt-flag src-rel)")
              (vec "bench/touch/bench_clean_aot_compile.aln" "\"--target\" tgt (layout-build/opt-flag src)")
-             (vec "ext/touch/android/sdk/CMakeLists.txt" "if(stem MATCHES \"^am_(ambp_stream|codec_leaf_s)$\")")))))
+             (vec "ext/touch/android/sdk/CMakeLists.txt" "if(stem MATCHES \"^am_(ambp_stream|codec_leaf_s|rt_leaf_s)$\")")))))
 
 ;; Entry point. CLANG names the compiler, and a host without one skips the layouts.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)

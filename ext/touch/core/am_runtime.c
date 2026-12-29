@@ -42,6 +42,7 @@ int64_t am_rt_s_slab_valid(const uint32_t *, const uint32_t *, int64_t);
 int64_t am_rt_s_slab_plan(IO, int64_t, const uint32_t *, int64_t, int64_t);
 int64_t am_rt_s_lists(IN, IO);
 int64_t am_rt_s_index(IO, IN, int64_t, int64_t, int64_t, IN);
+int32_t am_rt_s_native(const void *s, size_t n);
 #undef IN
 #undef IO
 #pragma GCC visibility pop
@@ -388,6 +389,117 @@ AM_WASM_NOINLINE static int turn_guard(AmApp *app, int op, uint64_t token, int m
 
 int am_app_guard_turn(AmApp *app) { return turn_guard(app, AM_GUARD_IDLE, 0, 0); }
 
+#ifndef AM_RT_AOT_ONLY
+/* ========================================================================= */
+/* Bytecode VM: the C checks and buffers around am_vm_leaf_s.als             */
+/* ========================================================================= */
+
+#pragma GCC visibility push(hidden)
+int64_t am_vm_s_load(const uint8_t *buf_base, int64_t buf_len, int64_t profile_caps, int64_t host_caps,
+                     uint8_t *seen_base, int64_t seen_len);
+int64_t am_vm_s_fill(const uint8_t *pool_base, int64_t pool_len, const uint8_t *strs_base, int64_t strs_len,
+                     uint8_t *out_base, int64_t out_len);
+int64_t am_vm_s_run(const uint8_t *body_base, int64_t body_len, int64_t nf, const uint8_t *consts_base, int64_t consts_len,
+                    uint8_t *regs_base, int64_t regs_len, uint8_t *st_base, int64_t st_len, uint8_t *work_base, int64_t work_len);
+int32_t am_rt_s_literals(void *arena, const void *entries, int64_t n, void *strs);
+int32_t am_rt_s_data(AmExecCtx *ctx, int64_t w, void *regs, uint32_t *err);
+#pragma GCC visibility pop
+
+int am_bc_verify_sized_profile(uint32_t profile, const uint8_t *buf, size_t len, uint32_t host_policy_mask,
+                               uint8_t *scratch, size_t scratch_bytes, AmBcView *out) {
+    uint8_t digest[AM_BC_SHA256_BYTES];
+    if (!am_profile_valid(profile)) return AM_ERR_INVALID;
+    if (buf == NULL || out == NULL || scratch == NULL || len < AM_AMBC_HDR_SIZE + sizeof(digest) || len > AM_BC_MAX_BYTES)
+        return AM_ERR_VERIFY;
+    am_sha256(buf, len - sizeof(digest), digest);
+    if (!am_ct_memeq(digest, buf + len - sizeof(digest), sizeof(digest))) return AM_ERR_VERIFY;
+    /* The offset of the function table, with every section in bounds, or a status. */
+    int64_t fns = am_vm_s_load(buf, (int64_t)len, am_profile_cap_mask(profile), host_policy_mask, scratch, (int64_t)scratch_bytes);
+    if (fns < 0) return (int)fns;
+    am_memcpy(&out->hdr, buf, sizeof(out->hdr));
+    out->consts = buf + AM_AMBC_HDR_SIZE;
+    out->str_entries = out->consts + AM_BC_CONST_WIRE_SIZE * out->hdr.const_count + 4U;
+    out->str_bytes = out->str_entries + AM_BC_STR_ENT_WIRE_SIZE * out->hdr.str_count;
+    out->str_pool_bytes = am_rd_u32(out->str_entries - 4U);
+    out->fn_table = buf + fns;
+    out->code = out->fn_table + AM_BC_FN_ENT_WIRE_SIZE * out->hdr.fn_count;
+    out->desc = out->code + 4U * out->hdr.code_words + 4U;
+    out->desc_len = am_rd_u32(out->desc - 4U);
+    for (const uint8_t *e = out->str_entries; e != out->str_bytes; e += AM_BC_STR_ENT_WIRE_SIZE)
+        if (!am_utf8_valid(out->str_bytes + am_rd_u32(e), am_rd_u32(e + 4))) return AM_ERR_VERIFY;
+    return am_schema_check(out->desc, out->desc_len) == AM_OK &&
+           am_schema_hash(out->desc, out->desc_len) == out->hdr.schema_hash ? AM_OK : AM_ERR_VERIFY;
+}
+
+int am_bc_verify_profile(uint32_t profile, const uint8_t *buf, size_t len, uint32_t mask, uint8_t *scratch, AmBcView *out) {
+    return am_bc_verify_sized_profile(profile, buf, len, mask, scratch, AM_BC_VERIFY_SCRATCH, out);
+}
+int am_bc_verify_sized(const uint8_t *buf, size_t len, uint32_t mask, uint8_t *scratch, size_t bytes, AmBcView *out) {
+    return am_bc_verify_sized_profile(AM_PROFILE_LEGACY_V1, buf, len, mask, scratch, bytes, out);
+}
+int am_bc_verify(const uint8_t *buf, size_t len, uint32_t mask, uint8_t *scratch, AmBcView *out) {
+    return am_bc_verify_profile(AM_PROFILE_LEGACY_V1, buf, len, mask, scratch, out);
+}
+
+int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len) {
+    const AmSlabConfig *cfg = &app->cfg;
+    AmBcView v;
+    if (slot->bc == NULL || slot->consts == NULL || slot->strs == NULL || app->verify_scratch == NULL) return AM_ERR_CAP_DENIED;
+    if (buf == NULL || len < AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES || len > cfg->bc_max_bytes) return AM_ERR_VERIFY;
+    /* The code that was here is gone once its bytes and strings are overwritten. */
+    slot->loaded = slot->is_aot = false;
+    slot->aot = NULL;
+    am_memcpy(slot->bc, buf, len);
+    int rc = am_bc_verify_sized_profile((uint32_t)app->profile, slot->bc, len, app->host_policy_mask, app->verify_scratch,
+                                        cfg->bc_verify_scratch_bytes, &v);
+    if (rc != AM_OK) return rc;
+    if (v.hdr.const_count > cfg->bc_max_consts || v.hdr.str_count > cfg->bc_max_strs) return AM_ERR_VERIFY;
+    am_arena_reset(&slot->str_arena);
+    rc = (int)am_rt_s_literals(&slot->str_arena, v.str_entries, v.hdr.str_count, slot->strs);
+    if (rc != AM_OK) return rc;
+    am_vm_s_fill(v.consts, (int64_t)v.hdr.const_count * 12, (const uint8_t *)slot->strs, (int64_t)v.hdr.str_count * 8,
+                 (uint8_t *)slot->consts, (int64_t)v.hdr.const_count * 8);
+    slot->hdr = v.hdr;
+    slot->fn_table = v.fn_table;
+    slot->code = v.code;
+    slot->desc = v.desc;
+    slot->desc_len = v.desc_len;
+    slot->cap_mask = v.hdr.cap_mask;
+    slot->schema_hash = v.hdr.schema_hash;
+    slot->bc_len = (uint32_t)len;
+    slot->loaded = true;
+    return AM_OK;
+}
+
+int am_vm_invoke(AmApp *app, AmCodeSlot *slot, AmExecCtx *ctx, uint16_t fn_idx, const AmVal *args, uint32_t argc, AmVal *out) {
+    /* A slot without bytecode may have no function table, and an offset from a null one is undefined. */
+    if (!slot->loaded || slot->is_aot || fn_idx >= slot->hdr.fn_count) return AM_ERR_INVALID;
+    const uint8_t *body = slot->fn_table, *f = body + AM_BC_FN_ENT_WIRE_SIZE * fn_idx;
+    if (argc != am_rd_u16(f + 8U)) return AM_ERR_INVALID;
+    int rc = am_rt_enter_fn(ctx);
+    if (rc != AM_OK) return rc;
+    AmVal *regs = app->vm_regs;
+    int64_t *st = app->vm_state, w = am_rd_u16(f + 10U); /* locals, then the instruction to run or a status */
+    uint32_t err;
+    /* Frame 0, then fuel, pc, the end of the saved frames, and bytes of locals with the next saved frame. */
+    for (int64_t i = 0; i < w; ++i) regs[i] = i < argc ? args[i] : AM_NIL;
+    st[0] = ctx->fuel;
+    st[1] = am_rd_u32(f);
+    st[2] = 32 + 16 * (int64_t)(AM_MAX_CALL_DEPTH - ctx->depth);
+    st[3] = w * 8 | INT64_C(32) << 32;
+    const int64_t nf = slot->hdr.fn_count, len = nf * AM_BC_FN_ENT_WIRE_SIZE + (int64_t)slot->hdr.code_words * 4;
+    do {
+        w = am_vm_s_run(body, len, nf, (const uint8_t *)slot->consts, (int64_t)slot->hdr.const_count * 8, (uint8_t *)regs,
+                        AM_VM_REG_WORDS * sizeof(AmVal), (uint8_t *)st, sizeof(app->vm_state), (uint8_t *)&ctx->work, 8);
+        /* am_rt_leaf_s.als runs an instruction on heap values, in the frame that starts at the byte offset in st[1]. */
+    } while (w > 0 && (w = (int)am_rt_s_data(ctx, w, regs + (st[1] >> 35), &err)) == AM_OK);
+    ctx->fuel = st[0];
+    ctx->depth -= 1U;
+    if (w == AM_OK) *out = regs[0];
+    return am_ctx_fail(ctx, (int)w);
+}
+#endif /* !AM_RT_AOT_ONLY */
+
 /* ========================================================================= */
 /* Execution context and engine dispatch                                     */
 /* Every engine entrypoint allocates only from the per-turn frame arena. The */
@@ -721,8 +833,11 @@ static int add_effect(AmApp *app, AmVal e) {
     if ((slot->cap_mask & cap) == 0U || (app->host_policy_mask & cap) == 0U) return AM_ERR_CAP_DENIED;
     const uint8_t *s; uint32_t l;
     if (!am_val_get_str(ctx, am_struct_fields(so)[0], &s, &l) || l > AM_STR_MAX_BYTES) return AM_ERR_INVALID;
-    int rc = kind == AM_EFF_NATIVE ? am_eff_native_validate_payload(s, l) : AM_OK;
-    if (rc != AM_OK) return rc;
+    int rc;
+    if (kind == AM_EFF_NATIVE) {
+        int frc = (int)am_rt_s_native(s, l);
+        if (frc != AM_OK) return frc;
+    }
     bool tracks = (cap & (AM_CAP_TIMER | AM_CAP_NET | AM_CAP_STORAGE | AM_CAP_NATIVE)) != 0U;
     if (t->staged_next_effect_id >= AM_ROLLOVER_LIMIT || t->staged_next_effect_id == 0U ||
         (tracks && t->pending_async_count >= AM_PENDING_ASYNC_MAX)) return AM_ERR_EFFECT_CAP;
