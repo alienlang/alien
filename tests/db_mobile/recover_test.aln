@@ -6,6 +6,7 @@
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
 (import db_mobile.recover :as rc)
+(import db_mobile.verified_view :as vv)
 
 ;; Unwrap a recovery step that must succeed; a refusal fails the suite outright instead of nesting every later check.
 (def- (must a) ((r (res/Result a rc/RecErr))) -> a
@@ -843,6 +844,50 @@
                  (or (Split-moved x)
                      (equal (filter-owned (rc/owned-segs segs structs nil)) (cdr (Split-keep x)))))))))))
 
+;; Group 26: constructed manifests must still report RecMissingFile for missing reserved slot names,
+;; preserve filename-derived maxima, and pin the empty ADRG v1 register-segment literal via manifest-kept.
+(def- g-inspect-reserved-and-adrg () -> bool
+  (let* ((gb (mk-genesis-seg 2 2 1048576 1))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" gb 0 0 0))
+         (rs (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-5-0.adms" 100 0 10 0 0))
+         (l1 (log-at 2 11 0))
+         (m-res-seg0 (manifest 1 (fp32 42) 1 10 10 2 nil (list gs (sg/make-segentry (sg/SEG-KIND-ROWS) "manifest.0" 100 0 10 0 0)) (list l1)))
+         (m-res-seg1 (manifest 1 (fp32 42) 1 10 10 2 nil (list gs (sg/make-segentry (sg/SEG-KIND-ROWS) "manifest.1" 100 0 10 0 0)) (list l1)))
+         (m-res-log0 (manifest 1 (fp32 42) 1 10 10 2 nil (list gs rs) (list (sg/make-logentry 2 "manifest.0" "SALT0002" 11 0))))
+         (m-res-log1 (manifest 1 (fp32 42) 1 10 10 2 nil (list gs rs) (list (sg/make-logentry 2 "manifest.1" "SALT0002" 11 0))))
+         (m-seg-log (manifest 1 (fp32 42) 1 10 10 2 nil (list gs (sg/make-segentry (sg/SEG-KIND-ROWS) "log-99.adml" 100 0 10 0 0)) (list l1)))
+         (m-log-hi (manifest 1 (fp32 42) 1 10 10 2 nil (list gs rs) (list (sg/make-logentry 2 "log-88.adml" "SALT0002" 11 0))))
+         (m-log-seg (manifest 1 (fp32 42) 1 10 10 2 nil (list gs rs) (list (sg/make-logentry 2 "seg-77-0.adms" "SALT0002" 11 0))))
+         (s-seg-log (must (rc/inspect-dir m-seg-log (list "genesis.adms" "log-99.adml" "log-2.adml") 10)))
+         (s-log-hi (must (rc/inspect-dir m-log-hi (list "genesis.adms" "seg-5-0.adms" "log-88.adml") 10)))
+         (s-log-seg (must (rc/inspect-dir m-log-seg (list "genesis.adms" "seg-5-0.adms" "seg-77-0.adms") 10)))
+         (s-res-ok (must (rc/inspect-dir m-res-seg0 (list "genesis.adms" "manifest.0" "log-2.adml") 10)))
+         (mk-reg-p (lambda ((tag str) (ver i64) (tail-byte i64)) -> str
+                     (strbuf-to-str (strbuf-push-byte!
+                                      (sg/push-zeros! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 32) tag) ver) 23)
+                                      tail-byte))))
+         (mk-reg-m (lambda ((payload str)) -> sg/Manifest
+                     (let* ((hdr (sg/make-segheader (sg/SEG-KIND-REGISTERS) (fp32 42) 1 0 0 10 32 5))
+                            (raw (match (sg/adms-encode hdr payload) ((res/Ok b) b) ((res/Err _) (error "adms-encode"))))
+                            (se (seg-entry (sg/SEG-KIND-REGISTERS) "seg-5-4.adms" raw 10 0 0)))
+                       (manifest 1 (fp32 42) 1 10 10 2 nil (list gs se) (list l1))))))
+    (and (err= (rc/inspect-dir m-res-seg0 (list "genesis.adms" "log-2.adml") 10) 5)
+         (err= (rc/inspect-dir m-res-seg1 (list "genesis.adms" "log-2.adml") 10) 5)
+         (err= (rc/inspect-dir m-res-log0 (list "genesis.adms" "seg-5-0.adms") 10) 5)
+         (err= (rc/inspect-dir m-res-log1 (list "genesis.adms" "seg-5-0.adms") 10) 5)
+         (null (rc/inspectsummary-suspect-higher-logs s-res-ok))
+         (null (rc/inspectsummary-obsolete-files s-res-ok))
+         (fx= (rc/inspectsummary-max-log-seq s-seg-log) 99)
+         (fx= (rc/inspectsummary-max-ckpt-id s-seg-log) 0)
+         (fx= (rc/inspectsummary-max-log-seq s-log-hi) 88)
+         (fx= (rc/inspectsummary-max-ckpt-id s-log-hi) 5)
+         (fx= (rc/inspectsummary-max-log-seq s-log-seg) 2)
+         (fx= (rc/inspectsummary-max-ckpt-id s-log-seg) 77)
+         (fx= (rc/manifest-kept (mk-reg-m (mk-reg-p "ADRG" 1 0))) 0)
+         (fx= (rc/manifest-kept (mk-reg-m (mk-reg-p "ADRH" 1 0))) (vv/KEPT-SYNC))
+         (fx= (rc/manifest-kept (mk-reg-m (mk-reg-p "ADRG" 2 0))) (vv/KEPT-SYNC))
+         (fx= (rc/manifest-kept (mk-reg-m (mk-reg-p "ADRG" 1 1))) (vv/KEPT-SYNC)))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -852,4 +897,4 @@
                     g-higher-log-limit g-owned-ckpt-id g-new-log-above-active
                     g-rotation-recorded-end g-checkpoint-segment-split g-replay-end-empty-logs
                     g-genesis-min-budget g-replay-end-sources g-higher-log-seq
-                    g-replaceable-byte-limit g-replaced-segs) 1))
+                    g-replaceable-byte-limit g-replaced-segs g-inspect-reserved-and-adrg) 1))

@@ -43,10 +43,10 @@
   (def U60-MAX () -> i64 1152921504606846975)
 
   ;; True iff n lies in the unsigned 60-bit domain [0, 2^60 - 1] without importing db.types.
-  (def u60-valid-p ((n i64)) -> bool
-    (and (fx>= n 0) (fx<= n (U60-MAX))))
+  (def u60-valid-p ((n i64)) -> bool (sl/dbm-u60-valid-p n))
 
-  ;; Manifest format version and fixed sizes.
+  ;; Manifest format version, little-endian magic, and fixed sizes.
+  (def- ADMN-MAGIC () -> i64 1313686593)
   (def ADMN-VERSION () -> i64 1)
   (def ADMN-SLOT-BYTES () -> i64 65536)
   (def- ADMN-HEADER-BYTES () -> i64 96)
@@ -232,24 +232,31 @@
   (def- read-u16 ((raw str) (off i64)) -> i64
     (bytes-u16-at raw off))
 
-  ;; Push n zero bytes into sb (28 B/iter unrolled via strbuf-push-u56!).
+  ;; Push n zero bytes into sb (7 B/iter via strbuf-push-u56!).
   (def push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (cond
-      ((fx>= n 28)
-       (push-zeros! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! (strbuf-push-u56! sb 0) 0) 0) 0)
-                    (fx- n 28)))
       ((fx>= n 7) (push-zeros! (strbuf-push-u56! sb 0) (fx- n 7)))
       ((fx<= n 0) sb)
       (t (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1)))))
 
-  ;; True iff every byte of raw[i..end) is 0x00 (28 B/iter unrolled via bytes-u56-at).
+  ;; Build a 4096-byte zero block in 6 doubling steps (vs 147 iterations at 28 B/iter); call with ("" 0).
+  (def- zero-chunk-4k ((s str) (n i64)) -> str
+    (cond
+      ((fx= n 0) (zero-chunk-4k (strbuf-to-str (push-zeros! (strbuf-new 64) 64)) 64))
+      ((fx>= n 4096) s)
+      (t (let* ((m (fx+ n n)) ((sb !strbuf) (strbuf-new m)))
+           (zero-chunk-4k (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb s) s)) m)))))
+
+  ;; True iff every byte of raw[i..end) is 0x00, advancing by 4 KiB SIMD string-eq-at blocks.
+  (def- all-zero-blk ((raw str) (i i64) (end i64) (blk str)) -> bool
+    (if (fx<= (fx+ i 4096) end)
+      (and (string-eq-at raw i blk) (all-zero-blk raw (fx+ i 4096) end blk))
+      (all-zero-p raw i end)))
+
+  ;; True iff every byte of raw[i..end) is 0x00 (4 KiB SIMD blocks for large spans, zero-alloc 7 B/iter otherwise).
   (def all-zero-p ((raw str) (i i64) (end i64)) -> bool
     (cond
-      ((fx<= (fx+ i 28) end)
-       (if (fx= (fxor (fxor (bytes-u56-at raw i) (bytes-u56-at raw (fx+ i 7)))
-                      (fxor (bytes-u56-at raw (fx+ i 14)) (bytes-u56-at raw (fx+ i 21)))) 0)
-         (all-zero-p raw (fx+ i 28) end)
-         nil))
+      ((fx<= (fx+ i 4096) end) (all-zero-blk raw i end (zero-chunk-4k "" 0)))
       ((fx<= (fx+ i 7) end)
        (if (fx= (bytes-u56-at raw i) 0) (all-zero-p raw (fx+ i 7) end) nil))
       ((fx>= i end) t)
@@ -446,7 +453,8 @@
              ((s2 !strbuf) (strbuf-push-u32! s1 (fxor (fxand (structentry-kind e) 255) (if (structentry-available e) 256 0)))))
         (push-structs! s2 (cdr xs)))))
 
-  ;; Push segment entries into sb (72 bytes each).
+  ;; Push segment entries into sb (72 bytes each). Callers must ensure 0 <= crc32c <= 4294967295
+  ;; (validated by check-segs/segs-ok-p) so the packed u64 leaves the trailing 4-byte padding zero.
   (def push-segs! ((sb !strbuf) (xs (list SegEntry))) -> !strbuf
     (if (null xs)
       sb
@@ -456,7 +464,7 @@
              ((s1 !strbuf) (strbuf-push-u32! sb (fxand (segentry-kind e) 255)))
              ((s2 !strbuf) (push-zeros! (strbuf-push-str! (strbuf-push-u16! s1 nlen) nm) (fx- 32 nlen)))
              ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u16! s2 0) (segentry-length e)))
-             ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s3 (segentry-crc32c e)) 0))
+             ((s4 !strbuf) (strbuf-push-u64! s3 (segentry-crc32c e)))
              ((s5 !strbuf) (strbuf-push-u64! s4 (segentry-cut-lsn e)))
              ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 (segentry-owner-id e)) (segentry-def-version e))))
         (push-segs! s6 (cdr xs)))))
@@ -493,7 +501,9 @@
                           (fx+ (fx* ns (ADMN-STRUCT-BYTES))
                                (fx+ (fx* ng (ADMN-SEG-BYTES)) (fx* nl (ADMN-LOG-BYTES))))))
                (pad (fx- (fx- (ADMN-SLOT-BYTES) 4) used))
-               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (ADMN-SLOT-BYTES)) "ADMN") (ADMN-VERSION)))
+               ;; Pack little-endian "ADMN" and ADMN-VERSION into one u64.
+               ((s0 !strbuf) (strbuf-push-u64! (strbuf-new (ADMN-SLOT-BYTES))
+                                               (fxor (ADMN-MAGIC) (fxshl (ADMN-VERSION) 32))))
                ((s1 !strbuf)
                 (strbuf-push-u32! (strbuf-push-u64! s0 (manifest-generation m))
                                   (fxor (manifest-dur-mode m) (fxor (fxshl (manifest-dur-class m) 8)
@@ -508,7 +518,7 @@
                ((s5 !strbuf) (push-logs! (push-segs! (push-structs! s4 (manifest-structs m)) (manifest-segs m))
                                        (manifest-logs m)))
                (crc (let ((body (strbuf-to-str s5))) (bytes-crc32c body 0 used)))
-               (chunk (strbuf-to-str (push-zeros! (strbuf-new 4096) 4096))))
+               (chunk (zero-chunk-4k "" 0)))
           (res/Ok (seal-slot! s5 chunk pad crc))))))
 
   ;; Decode n StructEntry records starting at off.
@@ -534,15 +544,16 @@
       (let ((k (at raw off)) (nlen (read-u16 raw (fx+ off 4))) (pad2 (read-u16 raw (fx+ off 38)))
             (ln (read-u60 raw (fx+ off 40))) (crc (bytes-u32-at raw (fx+ off 48)))
             (pad3 (bytes-u32-at raw (fx+ off 52))) (cut (read-u60 raw (fx+ off 56)))
-            (oid (bytes-u32-at raw (fx+ off 64))) (dv (bytes-u32-at raw (fx+ off 68))))
+            (oid (bytes-u32-at raw (fx+ off 64))) (dv (bytes-u32-at raw (fx+ off 68)))
+            (nm-off (fx+ off 6)))
         (cond
           ((or (not (fx= (fxshr (bytes-u32-at raw off) 8) 0)) (not (fx= pad2 0)) (not (fx= pad3 0)))
            (seg-err (SegBadPadding)))
           ((or (fx< nlen 1) (fx> nlen 32)) (seg-err (SegBadSeg)))
-          ((not (all-zero-p raw (fx+ (fx+ off 6) nlen) (fx+ off 38))) (seg-err (SegBadPadding)))
+          ((not (all-zero-p raw (fx+ nm-off nlen) (fx+ off 38))) (seg-err (SegBadPadding)))
           ((or (fx< ln 0) (fx< cut 0)) (seg-err (SegBadSeg)))
           (t (dec-segs-w raw (fx+ off (ADMN-SEG-BYTES)) (fx- n 1)
-                       (cons (make-segentry k (sub raw (fx+ off 6) (fx+ (fx+ off 6) nlen)) ln crc cut oid dv)
+                       (cons (make-segentry k (sub raw nm-off (fx+ nm-off nlen)) ln crc cut oid dv)
                              acc)))))))
 
   ;; Decode n LogEntry records starting at off.
@@ -551,12 +562,12 @@
       (res/Ok (reverse acc))
       (let ((sq (read-u60 raw off)) (salt (sub raw (fx+ off 8) (fx+ off 16)))
             (fl (read-u60 raw (fx+ off 16))) (re (read-u60 raw (fx+ off 24)))
-            (nlen (read-u16 raw (fx+ off 32))))
+            (nlen (read-u16 raw (fx+ off 32))) (nm-off (fx+ off 34)))
         (cond
           ((or (fx< sq 1) (fx< fl 1) (fx< re 0) (fx< nlen 1) (fx> nlen 30)) (seg-err (SegBadLog)))
-          ((not (all-zero-p raw (fx+ (fx+ off 34) nlen) (fx+ off 64))) (seg-err (SegBadPadding)))
+          ((not (all-zero-p raw (fx+ nm-off nlen) (fx+ off 64))) (seg-err (SegBadPadding)))
           (t (dec-logs raw (fx+ off (ADMN-LOG-BYTES)) (fx- n 1)
-                       (cons (make-logentry sq (sub raw (fx+ off 34) (fx+ (fx+ off 34) nlen)) salt fl re)
+                       (cons (make-logentry sq (sub raw nm-off (fx+ nm-off nlen)) salt fl re)
                              acc)))))))
 
   ;; Decode the shared ADMN body after the caller validates the slot or prefix envelope.
@@ -868,13 +879,7 @@
 
   ;; Decode a complete ADMS v1 or v2 segment, returning a zero-copy payload slice after eager validation.
   (def adms-decode-ext ((raw ext-bytes)) -> (res/Result SegmentExt SegErr)
-    (let ((n (ext-bytes-len raw)))
-      (if (fx< n (ADMS-MIN-BYTES))
-        (res/Err (SegBadLength))
-        (match (adms-header-decode-ext raw)
-          ((res/Err e) (res/Err e))
-          ((res/Ok hdr)
-           (let ((err (adms-body-error raw hdr n)))
-             (if (null err)
-               (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES) (segheader-payload-len hdr))))
-               (res/Err err)))))))))
+    (match (adms-validate-ext raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok hdr)
+       (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES) (segheader-payload-len hdr))))))))
