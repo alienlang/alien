@@ -643,14 +643,19 @@
     ((xal-kinds-all-real-p ks) 'bool)
     (t 'tbool)))
 
+;; Is a guard written with `∧`, `∨` and `¬`, which `omega` can read, and not with `&&`, `||` and `!`? Slot 21 of vt asks for
+;; it, see xal-open-self-call-p.
+(def- xal-prop-guard-p (prop-ctx vt)
+  (and (not (null prop-ctx)) (not (null (get vt 21)))))
+
 ;; Translates operands of `and`/`or` in typed mode, requiring every operand to be `'bool` or `'tbool`.
-;; With `and-p`, the facts of an operand hold for the operands after it.
-(def xal-typed-bool-operands (args vt tsigs tenv and-p ks ss)
+;; With `and-p`, the facts of an operand hold for the operands after it. With `prop`, operands are propositions.
+(def xal-typed-bool-operands (args vt tsigs tenv prop and-p ks ss)
   (if (null args)
     (cons t (vec (reverse ks) (reverse ss)))
-    (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'bool)))
+    (let ((r (xal-typed-expr (car args) vt tsigs tenv prop 'bool)))
       (if (xal-boolish-p r)
-        (xal-typed-bool-operands (cdr args) (if and-p (xal-vt-add-nz-from-pred (car args) vt) vt) tsigs tenv and-p
+        (xal-typed-bool-operands (cdr args) (if and-p (xal-vt-add-nz-from-pred (car args) vt) vt) tsigs tenv prop and-p
           (cons (car r) ks) (cons (cdr r) ss))
         (cons nil nil)))))
 
@@ -2561,11 +2566,12 @@
        ((xal-and-dep-p args vt tsigs)
         (xal-typed-and-dep args vt tsigs tenv))
        (t
-        (let ((ro (xal-typed-bool-operands args vt tsigs tenv (not (null (get vt 22))) nil nil)))
+        (let* ((prop (xal-prop-guard-p prop-ctx vt))
+               (ro (xal-typed-bool-operands args vt tsigs tenv prop (not (null (get vt 22))) nil nil)))
           (if (null (car ro))
             nil
             (cons (xal-andor-kind 'and (at (cdr ro) 0))
-                  (xal-fold-infix "&&" (cdr (at (cdr ro) 1)) (car (at (cdr ro) 1)))))))))
+                  (xal-fold-infix (if prop "∧" "&&") (cdr (at (cdr ro) 1)) (car (at (cdr ro) 1)))))))))
     ((eq hd 'or)
      (cond
        ((fx= len 0) (cons 'bool "false"))
@@ -2577,11 +2583,12 @@
        ((xal-expr-has-tsigs-call-p (cdr args) tsigs)
         (xal-typed-or-dep args vt tsigs tenv))
        (t
-        (let ((ro (xal-typed-bool-operands args vt tsigs tenv nil nil nil)))
+        (let* ((prop (xal-prop-guard-p prop-ctx vt))
+               (ro (xal-typed-bool-operands args vt tsigs tenv prop nil nil nil)))
           (if (null (car ro))
             nil
             (cons (xal-andor-kind 'or (at (cdr ro) 0))
-                  (xal-fold-infix "||" (cdr (at (cdr ro) 1)) (car (at (cdr ro) 1)))))))))
+                  (xal-fold-infix (if prop "∨" "||") (cdr (at (cdr ro) 1)) (car (at (cdr ro) 1)))))))))
     ((and (eq hd 'if) (fx= len 3))
      (let* ((cond-e (nth 0 args))
             (ov (xal-opt-if-var cond-e vt)))
@@ -2805,8 +2812,9 @@
          ((eq hd 'not)
           (if (not (fx= len 1))
             nil
-            (let ((r (xal-typed-expr (car args) vt tsigs tenv nil 'bool)))
+            (let* ((prop (xal-prop-guard-p prop-ctx vt))
+                   (r (xal-typed-expr (car args) vt tsigs tenv prop 'bool)))
               (if (xal-boolish-p r)
-                (cons 'bool (cat "(!" (cdr r) ")"))
+                (cons 'bool (if prop (cat "(¬ (" (cdr r) "))") (cat "(!" (cdr r) ")")))
                 nil))))
          (t (xal-lower-i64-vectors hd args len vt tsigs tenv nil prop-ctx expected-k vmap sop smap dmap)))))))

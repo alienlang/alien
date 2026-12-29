@@ -929,7 +929,47 @@
                     (car ms)
                     (cat "(" (xal-join ms ", ") ")"))))
         (cat "\ntermination_by " meas
-             "\ndecreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; omega)")))))
+             "\ndecreasing_by all_goals (try simp_wf); first | omega | "
+             (if (null (get vt 21)) "simp_all" "(simp_all; done)") " | (simp_all; omega)")))))
+
+;; Is a self-call of `nm` in `e` without a plain comparison on a `decreases` variable (the keys of `ms`) above it? Then its
+;; termination proof can need a fact from inside an `and` or `or`, and the function gets guards that `omega` can read. Other
+;; functions keep the text of the committed extractions.
+(def- xal-open-self-call-p (e nm ms)
+  (cond
+    ((or (not (pairp e)) (eq (car e) 'quote)) nil)
+    ((eq (car e) nm) t)
+    ((eq (car e) 'if) (xal-open-clauses-p (list (cdr e)) nm ms))
+    ((eq (car e) 'cond) (xal-open-clauses-p (cdr e) nm ms))
+    ((or (eq (car e) 'and) (eq (car e) 'or))
+     (or (xal-open-self-call-p (cadr e) nm ms)
+         (and (not (xal-measure-guard-p (cadr e) ms)) (pairp (cddr e))
+              (xal-open-self-call-p (cons 'and (cddr e)) nm ms))))
+    (t (xal-open-self-calls-p e nm ms))))
+
+;; The same for some element of a list.
+(def- xal-open-self-calls-p (es nm ms)
+  (and (pairp es) (or (xal-open-self-call-p (car es) nm ms) (xal-open-self-calls-p (cdr es) nm ms))))
+
+;; The same for clauses `(test body ...)`, where a test guards its body and the clauses after it.
+(def- xal-open-clauses-p (cls nm ms)
+  (and (pairp cls) (pairp (car cls))
+       (or (xal-open-self-call-p (car (car cls)) nm ms)
+           (and (not (xal-measure-guard-p (car (car cls)) ms))
+                (or (xal-open-self-calls-p (cdr (car cls)) nm ms) (xal-open-clauses-p (cdr cls) nm ms))))))
+
+;; Is `g` a comparison, or the `not` of one, that names a variable of `ms`?
+(def- xal-measure-guard-p (g ms)
+  (and (pairp g)
+       (if (and (eq (car g) 'not) (pairp (cdr g)))
+         (xal-measure-guard-p (cadr g) ms)
+         (and (symbolp (car g)) (not (null (xal-typed-cmp-op (car g)))) (xal-expr-mentions-any-sym-work (cdr g) ms)))))
+
+;; The parameters that the measures `decs` name, as a map.
+(def- xal-measure-vars (params decs acc)
+  (if (null params)
+    acc
+    (xal-measure-vars (cdr params) decs (if (xal-expr-mentions-sym-work decs (car params)) (put acc (car params) t) acc))))
 
 ;; Checks whether any parameter has an inductive `data` type, enabling structural recursion without `decreases`.
 (def xal-has-data-param-p (pkinds)
@@ -1073,7 +1113,10 @@
                                (cons t nil))))
                 (if (null (car rr-res))
                   (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
-                  (let* ((vt (xal-vt-add-nz-from-preds reqs vt0))
+                  (let* ((vt1 (xal-vt-add-nz-from-preds reqs vt0))
+                         (vt (if (and (not (null decs)) (xal-open-self-calls-p body nm (xal-measure-vars params decs (map))))
+                               (put vt1 21 t)
+                               vt1))
                          (tsigs-body (put tsigs nm (vec ret-k pkinds param-vlens ret-vlen
                                                         (xal-int-exact-type-p ret-ty))))
                          (bres (xal-typed-progn body vt tsigs-body tenv1 ret-k)))

@@ -2828,7 +2828,16 @@
     "(def and-same ((v u8-vec)) -> u8-vec (ensures (= (u8-vec-len result) (u8-vec-len v))) v)\n"
     "(def and-result-call ((v u8-vec)) -> u8-vec (requires (> (u8-vec-len v) 1)) (ensures (and (>= (u8-vec-ref (vec-tail v) 0) 0) (> (u8-vec-len (vec-tail result)) 0))) (and-same v))\n"
     "(def and-tail-req ((v u8-vec)) -> i64 (requires (and (> (u8-vec-len v) 1) (= (u8-vec-ref (vec-tail v) 0) 0) (> (u8-vec-len (vec-tail v)) 0))) 1)\n"
-    "(law and-tail-one () (and-tail (u8-vec-make 1 0)) nil) (law and-tail-hit () (and-tail (u8-vec-make 2 0)) t)\n"))
+    "(law and-tail-one () (and-tail (u8-vec-make 1 0)) nil) (law and-tail-hit () (and-tail (u8-vec-make 2 0)) t)\n"
+    ;; A self-call whose termination needs a fact from inside a guard: `and`, the rest of `or`, `not` in a `cond`, an operand
+    ;; that is a call, a checked op, a later operand of `or`, and a call of its own `requires` after a `let`.
+    "(def rec-and ((n i64) (k i64)) -> (i64 (>= result 0)) (requires (>= n 0)) (decreases n) (if (and (> n 0) (> k 1)) (rec-and (- n 1) k) n))\n"
+    "(def rec-or ((n i64) (k i64)) -> i64 (requires (>= n 0)) (decreases n) (if (or (<= n 0) (< k 1)) 0 (rec-or (- n 1) k)))\n"
+    "(def rec-not ((n i64) (b bool)) -> i64 (requires (>= n 0)) (decreases n) (cond ((not (and (> n 0) (not b))) 0) (t (rec-not (- n 1) b))))\n"
+    "(def rec-call ((v u8-vec) (n i64)) -> i64 (requires (>= n 0)) (decreases n) (if (and (> n 0) (and-tail v)) (rec-call v (- n 1)) 0))\n"
+    "(def rec-tail ((v u8-vec) (n i64)) -> i64 (requires (>= n 0)) (decreases n) (if (and (> n 0) (> (u8-vec-len v) 1) (= (u8-vec-ref (vec-tail v) 0) 0)) (rec-tail v (- n 1)) 0))\n"
+    "(def rec-late ((n i64) (k i64)) -> bool (requires (>= n 0)) (decreases n) (or (and (<= n 0) t) (> k 3) (rec-late (- n 1) k)))\n"
+    "(def rec-let ((n i64) (k i64)) -> i64 (requires (>= n 0)) (decreases n) (if (or (<= n 0) (< k 1)) 0 (let ((q (rec-or (- n 1) k))) (if (> q 1) 0 (rec-let (- n 1) q)))))\n"))
 
 ;; Types-audit negatives refused at extraction: equal/eq and two-unvalidated arithmetic on payloads/fields/bools,
 ;; catch-all arms and `len` on unvalidated values, compiler-split refinements mentioning `result` (V-03), literal
@@ -2898,7 +2907,14 @@
     "(data Tok (Num (n i64)) (NilTok)) (def f ((x Tok)) -> (i64 (= result 0)) (match x ((NilTok) 0) ((Num n) (if (> n 1152921504606846975) 1 0))))"
     "(def f ((x i64)) -> (i64 (= result x)) (decreases -1) x)"
     "(def f ((n i64)) -> (i64 (= result 0)) (decreases n) (if (<= n 0) 0 (f (- n 1))))"
-    "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"))
+    "(def f ((n i64)) -> i64 (requires (>= n 0)) (decreases (- n 10)) n)"
+    ;; Self-calls that the guard does not justify: n can be 0, only one side of `or` holds, no smaller argument, the other
+    ;; branch; and a false `ensures`.
+    "(def f ((n i64) (k i64)) -> i64 (requires (>= n 0)) (decreases n) (if (and (>= n 0) (> k 1)) (f (- n 1) k) 0))"
+    "(def f ((n i64) (k i64)) -> i64 (requires (>= n 0)) (decreases n) (if (or (> n 0) (> k 1)) (f (- n 1) k) 0))"
+    "(def f ((n i64) (k i64)) -> i64 (requires (>= n 0)) (decreases n) (if (and (> n 0) (> k 1)) (f n (- k 1)) 0))"
+    "(def f ((n i64) (k i64)) -> i64 (requires (>= n 0)) (decreases n) (if (and (> n 0) (> k 1)) 0 (f (- n 1) k)))"
+    "(def f ((n i64) (k i64)) -> (i64 (= result 1)) (requires (>= n 0)) (decreases n) (if (and (> n 0) (> k 1)) (f (- n 1) k) 0))"))
 
 ;; Emit a few independently extracted negatives under distinct namespaces with a single prelude import.
 ;; Record half-open source line spans; a missing extraction invalidates the batch, not a kernel result.
