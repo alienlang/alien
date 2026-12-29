@@ -300,18 +300,21 @@
     (same "destroy after allocation errors" (request st "DYN_EMB_DESTROY" (list h)) 0)))
 
 ;; True when bytes i..511 of the header still hold the fill pattern.
-(def- untouched? ((raw int) (i i64)) -> bool !ffi
-  (or (fx>= i 512) (and (fx= (ffi-read-u8 raw i) 90) (untouched? raw (fx+ i 1)))))
+(def- untouched? ((raw int) (i i64) (end i64)) -> bool !ffi
+  (or (fx>= i end) (and (fx= (ffi-read-u8 raw i) 90) (untouched? raw (fx+ i 1) end))))
 
-;; Table state lives outside the header region that IO modules own (bytes 192..511), so neither can clobber the other.
+;; Table state lives outside the header region that IO and rt_iface own (bytes 192..455 and 472..511),
+;; so neither can clobber the other. Words 456 and 464 are rt_iface's live/peak counters.
 (def- case-io-region ((st rt/RtState)) -> bool !ffi
   (let ((raw (rt/rtstate-raw st)))
-    (rt/rt-memset (ffi-ptr-add raw 192) 90 320)
+    (rt/rt-memset (ffi-ptr-add raw 192) 90 264)
+    (rt/rt-memset (ffi-ptr-add raw 472) 90 40)
     (let ((h (table st 1 1 "lru")))
       (same "live table survives IO state" (snapshot st h) (cons (list) (list)))
       (same "teardown beside IO state" (de/teardown-dyn-emb! st) 0)
-      (same "IO region is untouched" (untouched? raw 192) t)
-      (rt/rt-memset (ffi-ptr-add raw 192) 0 320)
+      (same "IO region is untouched" (and (untouched? raw 192 456) (untouched? raw 472 512)) t)
+      (rt/rt-memset (ffi-ptr-add raw 192) 0 264)
+      (rt/rt-memset (ffi-ptr-add raw 472) 0 40)
       t)))
 
 ;; Create the given number of tiny tables without allocating tensor slots.

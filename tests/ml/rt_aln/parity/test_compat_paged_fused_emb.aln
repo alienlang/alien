@@ -442,7 +442,7 @@
          (vals (ints e "i32" (list 0 1 2))) (off (ints e "i32" (list 0 3))))
     (check e (equal (bytes-of e ro) body) "a mapped table reads the file")
     (check e (equal (rt/tensorslot-shape ro-slot) (list 40)) "a mapped table is flat")
-    (check e (equal (used-words (rt/rtstate-raw (env-st e)) 120 nil) (list 344)) "the mmap ledger uses header word 344 and no other")
+    (check e (equal (used-words (rt/rtstate-raw (env-st e)) 120 nil) (list 344 456 464)) "the mmap ledger uses header word 344, and the live/peak counters use 456/464")
     (check e (rt/tensorslot-borrowed ro-slot) "read-only map is borrowed")
     (check e (rt/tensorslot-borrowed rw-slot) "writable map is borrowed")
     (let ((maps (s/split-lines (read-file "/proc/self/maps"))) (suffix (cat " " path)))
@@ -551,7 +551,7 @@
     ;; Ending one session, with a table still mapped, leaves the other alone.
     (ok a "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
     (check e (eq (car (pfe/compat-pfe-teardown! (env-st a))) 'ok) "end the first session")
-    (check e (null (used-words (rt/rtstate-raw (env-st a)) 120 nil)) "an ended session leaves no header word behind")
+    (check e (equal (used-words (rt/rtstate-raw (env-st a)) 120 nil) (list 456 464)) "an ended session leaves only the live/peak counters behind")
     (err a "ERR_INVALID_ARG" "TBE_MMAP_OPEN" (list "table.bin" "u8" "4"))
     (reads-own b "bbbb")
     (check e (eq (car (pfe/compat-pfe-teardown! (env-st b))) 'ok) "end the second session")

@@ -70,10 +70,8 @@
   (extern-c c-unlink "unlink" ((path c-str)) -> i32)
   (extern-c c-unlinkat "unlinkat" ((dirfd i32) (name c-str) (flags i32)) -> i32)
   (extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
-  ;; mmap and signal return i64 rather than a pointer, because MAP_FAILED and SIG_ERR are both -1. An
-  ;; unsigned pointer turns that small failure into a BigInt, and the fixnum comparison meant to clean up
-  ;; after it raises instead of running.
-  (extern-c c-mmap "mmap" ((addr i64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)
+  ;; mmap returns c-ptr to match cpu.rt_iface. signal stays i64 for SIG_ERR. Check MAP_FAILED as unsigned -1.
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
   (extern-c c-socket "socket" ((domain i32) (kind i32) (proto i32)) -> i32)
   (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (len u32)) -> i32)
@@ -552,7 +550,7 @@
                          ((or (fx< sz 0) (fx> sz max-bytes)) (blob-failed))
                          ((fx= sz 0) (make-wireblob 0 0))
                          (t (let ((p (c-mmap 0 sz 1 2 fd 0)))
-                              (if (fx<= p 0) (blob-failed) (make-wireblob p sz)))))))
+                              (if (or (= p 0) (= p 18446744073709551615)) (blob-failed) (make-wireblob p sz)))))))
             (c-close fd)
             blob)))))
 
@@ -576,8 +574,8 @@
   ;; name, leaving the directory as it was found.
   (def- shm-map ((dir-fd i64) (name str) (fd i64) (nbytes i64)) -> WireShm !ffi
     (let* ((ready (and (fx= (c-flock fd 6) 0) (fx= (c-ftruncate fd nbytes) 0)))
-           (p (if ready (c-mmap 0 nbytes 3 1 fd 0) -1)))
-      (if (fx<= p 0)
+           (p (if ready (c-mmap 0 nbytes 3 1 fd 0) 0)))
+      (if (or (= p 0) (= p 18446744073709551615))
         (progn (c-close fd) (c-unlinkat dir-fd name 0) (make-wireshm 0 -1 -1))
         (make-wireshm p nbytes fd))))
 
