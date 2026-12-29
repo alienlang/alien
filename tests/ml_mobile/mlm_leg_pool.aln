@@ -1,0 +1,229 @@
+;;; Bounded parallel legs for the ml_mobile suites that build one harness many ways. A suite keeps every
+;;; check in its own file and re-enters itself with --leg ID DIR ARGS..., so a leg runs exactly the code the
+;;; serial suite ran, only in a child process with its own scratch subdirectory. The parent then prints the
+;;; legs in the order it asks for, never in completion order, and folds each leg's encoded failure and skip
+;;; count into the suite total. A child that crashes, times out under its foreground timeout, or ends
+;;; without its result marker counts as a failure with its output shown. The per-leg timeout is 600s in
+;;; fast mode and 800s in full mode; MLM_LEG_TIMEOUT_SECS overrides it for fault tests. Each leg runs under
+;;; timeout --foreground through a POSIX supervisor that detaches the leg into its own session when setsid
+;;; is available (otherwise its own process group via verified set -m, so macOS runs legs with working
+;;; cleanup instead of failing every leg with setsid: command not found): a parent death by Ctrl-C,
+;;; SIGTERM delivered to the parent group, or an outer timeout kills every active leg tree, while a hung
+;;; leg alone still loses its whole subtree at its own deadline. The trap sends TERM and then KILL with no
+;;; graceful window, so flushed output from a grandchild can be cut off; the KILL only promises no
+;;; survivor, and a recycled group id in the same instant is accepted as negligible. The promise covers
+;;; direct suite runs under catchable signals (INT, TERM, HUP) only: uncatchable SIGKILL to the supervisor
+;;; leaves the leg tree running, and Ctrl-C sent to the outer runner (run_ml_mobile_tests.aln) rather than
+;;; to this supervisor is not covered.
+
+(module mlm_leg_pool
+  (import sh :as sh)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+  (export leg-jobs leg-dir run-legs fold-legs fold-leg add-counts leg-extra leg-count leg-of finish-leg slice-of)
+
+  ;; Decode an unsigned decimal field only if it fits the fixnum operations used by the pool.
+  (def- parse-count ((raw str)) -> (? i64)
+    (let ((n (s/parse-uint raw))) (if (fixnump n) n nil)))
+
+  ;; Parallel width inside one suite. The domain runner already runs suites side by side, so the default
+  ;; stays at eight workers however wide the host is; MLM_LEG_JOBS picks 1..16 explicitly, and 1 restores
+  ;; the old serial walk through the same code.
+  (def leg-jobs () -> i64 (!fs-ro !exec)
+    (let ((raw (sh/getenv "MLM_LEG_JOBS")))
+      (if (null raw)
+        (let ((nc (sh/nproc))) (cond ((fx< nc 1) 1) ((fx> nc 8) 8) (t nc)))
+        (let ((n (parse-count raw)))
+          (cond
+            ((or (null n) (fx= n 0))
+             (error (cat "[FAIL] MLM_LEG_JOBS must be a positive integer in fixnum range, got " raw)))
+            ((fx> n 16) 16)
+            (t n))))))
+
+  ;; Leave room for the two-second kill grace beneath the domain runner's 1800s cap. With legs running in
+  ;; parallel, one stage's wall time is bounded by one leg plus grace, so two sequential stages stay below
+  ;; the cap; with MLM_LEG_JOBS=1 they stack serially and the override must shrink the per-leg bound.
+  (def- leg-timeout ((full bool)) -> i64 (!fs-ro !exec)
+    (let ((raw (sh/getenv "MLM_LEG_TIMEOUT_SECS")))
+      (if (null raw)
+        (if full 800 600)
+        (let ((n (parse-count raw)))
+          (if (or (null n) (fx< n 1) (fx> n 1797))
+            (error (cat "[FAIL] MLM_LEG_TIMEOUT_SECS must be 1..1797 seconds, got " raw))
+            n)))))
+
+  ;; The private scratch subdirectory of leg id under the suite's fresh run directory.
+  (def leg-dir ((root str) (id str)) -> str (cat root (cat "/leg-" id)))
+
+  ;; Element range [lo, hi) of xs, in order. Mutation tables split through this, so contiguous slices over
+  ;; the whole range cover every mutant exactly once.
+  (def (slice-of a) ((xs (list a)) (lo i64) (hi i64)) -> (list a)
+    (slice-loop xs 0 lo hi nil))
+
+  ;; slice-of with its running index and reversed accumulator.
+  (def- (slice-loop a) ((xs (list a)) (i i64) (lo i64) (hi i64) (acc (list a))) -> (list a)
+    (cond
+      ((or (null xs) (fx>= i hi)) (reverse acc))
+      ((fx< i lo) (slice-loop (cdr xs) (fx+ i 1) lo hi acc))
+      (t (slice-loop (cdr xs) (fx+ i 1) lo hi (cons (car xs) acc)))))
+
+  ;; The marker a leg child prints last: its encoded failures and skips, plus one extra count a suite may
+  ;; need for its summary line (shard replays, for example).
+  (def- marker () -> str "@@MLM-LEG@@")
+
+  ;; End a leg child: print the result marker and exit 0 exactly when nothing failed.
+  (def finish-leg ((r (pair i64 i64))) -> i64 !io
+    (print (cat (marker) (cat " " (cat (str (car r)) (cat " " (str (cdr r)))))))
+    (if (fx= (tc/fails-of (car r)) 0) 0 1))
+
+  ;; POSIX supervisor that keeps the leg in its own new session via setsid, so the leg owns a sub-group
+  ;; without job control: it launches the leg detached with stdin from /dev/null, and on TERM, INT or HUP
+  ;; it kills that sub-group (never kill -TERM -- -$pid, which dash rejects). It ports the race-free
+  ;; supervisor contract of lib/devtools_mods/proc_group.aln (supervisor-sh): traps only record the
+  ;; signal, a polling loop notices it after a short startup backoff (0.005s for the first four polls,
+  ;; then 0.1s) instead of a blocking wait, and teardown
+  ;; kills the child pid directly while no group named by the child pid exists yet (between the
+  ;; fork and the setsid(2) completing, when the group does not exist and kill -TERM -$pid would fail
+  ;; with ESRCH) and promotes to a group kill once the child owns its group, then escalates TERM then
+  ;; KILL until both are gone. When no setsid is on PATH (macOS), it falls back to verified set -m process-group
+  ;; isolation (Mode 3 in proc_group.aln) instead of failing every leg with setsid: command not found.
+  (def- leg-supervisor () -> str
+    (cat "pid=; _sig=0; _sn=0; _rc=0; _waited=0;"
+         " trap '_sig=1; _sn=$((_sn+1))' HUP; trap '_sig=2; _sn=$((_sn+1))' INT; trap '_sig=15; _sn=$((_sn+1))' TERM;"
+         " _proc=0; if [ -r /proc/self/stat ]; then _x=; read -r _x _ < /proc/self/stat 2>/dev/null || _x=;"
+         " if [ \"$_x\" = \"$$\" ]; then _proc=1; fi; fi;"
+         " _pid_live_p() { if [ \"$_proc\" = 1 ]; then [ -r \"/proc/$1/stat\" ] || return 1;"
+         " _st=; read -r _st < \"/proc/$1/stat\" 2>/dev/null || return 1;"
+         " case \"$_st\" in *\") Z\"*|*\") X\"*|*\") x\"*\*) return 1 ;; esac; kill -0 \"$1\" 2>/dev/null;"
+         " else kill -0 \"$1\" 2>/dev/null; fi; };"
+         " _nap() { sleep 0.005 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1; };"
+         " _k=0; _pause() { _k=$((_k+1)); if [ \"$_k\" -le 4 ]; then sleep 0.005 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1;"
+         " else sleep 0.1 2>/dev/null || [ \"$_sig\" != 0 ] || sleep 1; fi; };"
+         " _teardown() { _i=0; while [ \"$_i\" -lt 50 ]; do _a=0; _g=0;"
+         " _pid_live_p \"$pid\" && _a=1; kill -0 -\"$pid\" 2>/dev/null && _g=1;"
+         " if [ \"$_a\" = 0 ] && [ \"$_g\" = 0 ]; then break; fi;"
+         " if [ \"$_g\" = 1 ]; then kill -TERM -\"$pid\" 2>/dev/null; kill -KILL -\"$pid\" 2>/dev/null;"
+         " else kill -TERM \"$pid\" 2>/dev/null; kill -KILL \"$pid\" 2>/dev/null; fi; _nap; _i=$((_i+1)); done; };"
+         " _exit_sig() { _c=$((128+_sig)); _teardown; if [ \"$_waited\" = 0 ]; then wait \"$pid\" 2>/dev/null; _waited=1; fi; exit \"$_c\"; };"
+         " if [ \"$_sig\" != 0 ]; then exit $((128+_sig)); fi;"
+         " if command -v setsid >/dev/null 2>&1; then setsid \"$@\" </dev/null & pid=$!;"
+         " else set -m 2>/dev/null || exit 97; \"$@\" </dev/null & pid=$!; set +m 2>/dev/null || :; fi;"
+         " if [ \"$_sig\" != 0 ]; then _exit_sig; fi;"
+         " while _s=$_sn; _pid_live_p \"$pid\"; do if [ \"$_s\" != 0 ]; then _exit_sig; fi; _pause; done;"
+         " if [ \"$_sig\" != 0 ]; then _exit_sig; fi;"
+         " wait \"$pid\" 2>/dev/null; _rc=$?; _waited=1;"
+         " if [ \"$_sig\" != 0 ]; then _exit_sig; fi;"
+         " _teardown; exit \"$_rc\""))
+
+  ;; One leg argv under a foreground timeout: the timeout stays in the parent group so Ctrl-C and group
+  ;; SIGTERM reach it, and the supervisor owns a sub-group so its own deadline still kills the full tree.
+  (def- leg-argv ((tbin (? str)) (secs i64) (id str) (dir str) (script str) (args (list str))) -> (list str)
+    (let ((actual (append (list "build/alien-run" "--lib-dir" "lib" script "--leg" id dir) args))
+          (tb (if (null tbin) "timeout" tbin)))
+      (append (list tb "--foreground" "-k" "2" "--" (str secs) "/bin/sh" "-c" (leg-supervisor) "_") actual)))
+
+  ;; Job specs for sh/run-parallel, creating each leg's subdirectory first. Duplicate ids would share a
+  ;; directory, so they are an error rather than a race. The specs carry no sh timeout: the foreground
+  ;; timeout in each argv enforces the per-leg bound.
+  (def- leg-specs ((tbin (? str)) (script str) (root str) (secs i64)
+                  (specs (list (pair str (list str)))) (seen (list str)))
+    -> (list (vec any)) !fs
+    (if (null specs)
+      nil
+      (let* ((id (car (car specs))) (dir (leg-dir root id)))
+        (if (member id seen) (error (cat "duplicate ml_mobile leg " id)) nil)
+        (sh/mkdir-p dir)
+        (cons (vec id (leg-argv tbin secs id dir script (cdr (car specs))) nil nil nil)
+              (leg-specs tbin script root secs (cdr specs) (cons id seen))))))
+
+  ;; Run legs (id . args) of script through a bounded pool; results come back in submission order as
+  ;; #(id encoded extra stdout-lines stderr-lines ok why), with the marker already stripped.
+  (def run-legs ((script str) (root str) (full bool) (specs (list (pair str (list str)))))
+    -> (list (vec any)) (!io !fs !fs-ro !exec !actors !try)
+    (parse-results (sh/run-parallel (leg-jobs)
+                                    (leg-specs (sh/find-timeout) script root (leg-timeout full) specs nil))))
+
+  ;; Validate each raw #(id rc out err ms) result in order.
+  (def- parse-results ((rs (list (vec any)))) -> (list (vec any))
+    (if (null rs) nil (cons (parse-result (car rs)) (parse-results (cdr rs)))))
+
+  ;; Accept one final marker with two valid counts and a matching exit status. Each leg is bounded to
+  ;; 65,535 failures, 65,535 skips and a 65,535 extra: wider counts would let summed packed results
+  ;; carry failure bits into the skip bits or wrap a fixnum, for example a saturated failure count plus
+  ;; one more failure, or a marker that overflows the skip field.
+  ;; A protocol failure discards both counts and preserves all captured output for diagnosis.
+  (def- parse-result ((r (vec any))) -> (vec any)
+    (let* ((id (at r 0)) (rc (at r 1)) (lines (s/split-lines (at r 2))) (errs (s/split-lines (at r 3)))
+           (rev (reverse lines)) (last (if (null rev) "" (car rev)))
+           (toks (s/split-char last " "))
+           (marked (equal (car toks) (marker)))
+           (fields (and marked (fx= (len toks) 3)))
+           (enc (if fields (parse-count (cadr toks)) nil))
+           (extra (if fields (parse-count (at toks 2)) nil))
+           (body (if marked (reverse (cdr rev)) lines))
+           (why (cond
+                  ((fx= rc 124) "timed out")
+                  ((fx= rc 137) "was killed (possible timeout)")
+                  ((not marked) "ended without its final result marker")
+                  ((or (null enc) (null extra)) "printed a malformed result marker")
+                  ((or (fx> (tc/fails-of enc) 65535) (fx> (tc/skips-of enc) 65535)
+                       (fx> extra 65535)) "printed a malformed result marker")
+                  ((marker-among body) "printed its result marker more than once")
+                  ((not (fx= rc (if (fx= (tc/fails-of enc) 0) 0 1))) "exit status disagrees with its failure count")
+                  (t ""))))
+      (if (equal why "")
+        (vec id enc extra body errs t "")
+        (vec id 1 0 lines errs nil (cat why " (rc=" (str rc) ")")))))
+
+  ;; Whether any line carries the leg marker anywhere on the line, so a marker printed mid-line on an
+  ;; earlier line still counts as a second marker.
+  (def- marker-among ((lines (list str))) -> bool
+    (and (pairp lines) (or (s/contains (car lines) (marker)) (marker-among (cdr lines)))))
+
+  ;; The result of leg id, so a suite can submit its longest legs first and still print in serial order.
+  (def leg-of ((rs (list (vec any))) (id str)) -> (vec any)
+    (cond ((null rs) (error (cat "no ml_mobile leg result for " id)))
+          ((equal (at (car rs) 0) id) (car rs))
+          (t (leg-of (cdr rs) id))))
+
+  ;; The encoded failures and skips a leg reported, before folding prints it.
+  (def leg-count ((r (vec any))) -> i64 (at r 1))
+
+  ;; The extra count a leg reported, for a parent summary line.
+  (def leg-extra ((r (vec any))) -> i64 (at r 2))
+
+  ;; Print one leg's captured output and verdict, then return the validated encoded count.
+  (def fold-leg ((r (vec any))) -> i64 !io
+    (echo (at r 3) nil)
+    (echo (at r 4) t)
+    (if (at r 5) nil (print-err (cat "[FAIL] ml_mobile leg " (at r 0) " " (at r 6))))
+    (leg-count r))
+
+  ;; Clamp a summed count at 1,048,575 (the full 20-bit field), so sums never carry or wrap.
+  (def- clamp20 ((v i64)) -> i64
+    (if (fx> v 1048575) 1048575 v))
+
+  ;; Saturating sum of two encoded counts: add the failure lanes and the skip lanes separately, clamping
+  ;; each at 1,048,575 so a saturated lane plus one more stays saturated instead of carrying or wrapping.
+  (def add-counts ((a i64) (b i64)) -> i64
+    (let ((f (clamp20 (fx+ (tc/fails-of a) (tc/fails-of b))))
+          (k (clamp20 (fx+ (tc/skips-of a) (tc/skips-of b)))))
+      (fx+ f (fx* k 1048576))))
+
+  ;; Sum failures and skips of legs already printed with add-counts, so a valid multi-leg total can never
+  ;; carry into the other field, wrap to exit 0, or overflow a fixnum.
+  (def- fold-legs-acc ((rs (list (vec any))) (acc i64)) -> i64 !io
+    (if (null rs)
+      acc
+      (fold-legs-acc (cdr rs) (add-counts acc (fold-leg (car rs))))))
+
+  ;; Print legs in list order and sum their encoded counts. Suites pass the order the serial walk printed,
+  ;; even when a barrier ran some legs in a later stage.
+  (def fold-legs ((rs (list (vec any)))) -> i64 !io
+    (fold-legs-acc rs 0))
+
+  ;; Print captured lines to one stream.
+  (def- echo ((lines (list str)) (err bool)) -> bool !io
+    (if (null lines)
+      t
+      (progn (if err (print-err (car lines)) (print (car lines))) (echo (cdr lines) err)))))

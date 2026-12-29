@@ -7,6 +7,9 @@
 ;;; ampk_validate_plan_s.als, ampk_view_s.aln and ampk_plan_s.aln.
 ;;; Usage: test_plan.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_plan.aln --emit DIR   (writes DIR/plan_fixtures.bin and DIR/plan_expected.txt)
+;;; The view, compiler, target, mutation and shard arms run as bounded parallel legs (mlm_leg_pool.aln,
+;;; MLM_LEG_JOBS), each in its own scratch subdirectory; output and counts keep the serial order. --leg is
+;;; the parent's re-entry.
 
 (import sh :as sh)
 (import str :as s)
@@ -17,6 +20,7 @@
 (import ml_mobile.ampk_plan_ops_check :as poc)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
+(import mlm_leg_pool :as pool)
 (import mlm_fixture_lib :as fx)
 (import mlm_plan_cases :as pc3)
 (import mlm_view :as view)
@@ -24,7 +28,8 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
+  (list (cons "self" (list "tests/ml_mobile/test_plan.aln"))
+        (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "format-wasm" (list "tests/ml_mobile/harness/rt_format_wasm.aln"))
@@ -390,32 +395,33 @@
               (m (fx/mutate part (fx/xs s1) (len part))) (pl (if mem (at q 2) m)) (mp (if mem m (at q 3))))
          (random-plan-fixtures (cdr bases) all-bases (fx- n 1) (fx/xs (fx/xs s1)) (cons (fx/fx-plan (at q 0) (at q 1) pl mp) acc))))))
 
-;; Full-tier 50,000 random plan mutants in five shards of 10,000 under MemoryMax=4G when systemd-run is present.
-(def- run-plan-shards ((dir str) (bin-dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cap (tc/memory-cap)) (cap-skip (if (null cap) (tc/skip "plan mutants memory cap: systemd-run --user is unavailable, so the shards run uncapped") 0))
-         (res (shards-loop (fx/valid-packages) 0 5 dir bin-dir cap 0 0)) (bad (car res)) (ran (cdr res)) (fails (tc/fails-of bad)))
-    (cond
-      ((fx= ran 0) (fx+ cap-skip (fx+ bad (tc/skip "plan mutants replay: no C harness was built to replay the 50,000 plan mutants"))))
-      ((fx= fails 0)
-       (progn (print (cat "[PASS] plan mutants: 50000 random plan mutants (" (cat (str ran) " shard replays), the C validator and the Alien checker agree on every one")))
-              (fx+ cap-skip bad)))
-      (t (fx+ cap-skip bad)))))
+;; One shard of the full-tier 50,000 random plan mutants: it writes its own 10,000 fixtures in its leg
+;; directory and replays them through every harness stage one built, under MemoryMax=4G when the parent
+;; found systemd-run. Returns (fails+skips . executed harness replays).
+(def- run-shard ((k i64) (dir str) (capped bool) (bins (list str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((cap (if capped (tc/memory-cap) nil))
+         (_ (if (and capped (null cap)) (error "plan shard lost its memory cap") nil))
+         (valid (fx/valid-packages))
+         (fxs (random-plan-fixtures valid valid 10000 (fx+ 1000003 (fx* k 7919)) nil))
+         (fix (cat dir (cat "/plan_shard_" (cat (str k) ".bin")))) (exp (cat dir (cat "/plan_shard_" (cat (str k) ".txt"))))
+         (want (fx/write-fixtures fxs fix exp))
+         (r0 (shard-run (at bins 0) fix want k "clang-O2" cap))
+         (r1 (shard-run (at bins 1) fix want k "gcc-O2" cap))
+         (r2 (shard-run (at bins 2) fix want k "trapping UBSan" cap))
+         (r3 (shard-run (at bins 3) fix want k "ASan+UBSan" cap))
+         (r4 (shard-run (at bins 4) fix want k "Alien-S archive" cap)))
+    (cons (pool/add-counts (car r4) (pool/add-counts (pool/add-counts (car r0) (car r1)) (pool/add-counts (car r2) (car r3))))
+          (fx+ (cdr r4) (fx+ (fx+ (cdr r0) (cdr r1)) (fx+ (cdr r2) (cdr r3)))))))
 
-;; Shards k .. n - 1; returns (combined fails+skips . executed shard replays).
-(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (bin-dir str) (cap (list str)) (acc i64) (ran i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
-  (if (fx>= k n)
-    (cons acc ran)
-    (let* ((fxs (random-plan-fixtures valid valid 10000 (fx+ 1000003 (fx* k 7919)) nil))
-           (fix (cat dir (cat "/plan_shard_" (cat (str k) ".bin")))) (exp (cat dir (cat "/plan_shard_" (cat (str k) ".txt"))))
-           (want (fx/write-fixtures fxs fix exp))
-           (r0 (shard-run (cat bin-dir "/plan-clang-O2") fix want k "clang-O2" cap))
-           (r1 (shard-run (cat bin-dir "/plan-gcc-O2") fix want k "gcc-O2" cap))
-           (r2 (shard-run (cat bin-dir "/plan-ubsan") fix want k "trapping UBSan" cap))
-           (r3 (shard-run (cat bin-dir "/plan-asan") fix want k "ASan+UBSan" cap))
-           (r4 (shard-run (cat dir "/plan-archive") fix want k "Alien-S archive" cap))
-           (bad (fx+ (car r4) (fx+ (fx+ (car r0) (car r1)) (fx+ (car r2) (car r3)))))
-           (done (fx+ (cdr r4) (fx+ (fx+ (cdr r0) (cdr r1)) (fx+ (cdr r2) (cdr r3))))))
-      (shards-loop valid (fx+ k 1) n dir bin-dir cap (fx+ acc bad) (fx+ ran done)))))
+;; The shard summary the parent prints after folding every shard leg; ran is the executed replay count
+;; and cap-skip is the memory-cap skip it already printed where the serial walk printed it.
+(def- shard-summary ((bad i64) (ran i64) (cap-skip i64)) -> i64 !io
+  (cond
+    ((fx= ran 0) (pool/add-counts cap-skip (pool/add-counts bad (tc/skip "plan mutants replay: no C harness was built to replay the 50,000 plan mutants"))))
+    ((fx= (tc/fails-of bad) 0)
+     (progn (print (cat "[PASS] plan mutants: 50000 random plan mutants (" (cat (str ran) " shard replays), the C validator and the Alien checker agree on every one")))
+            (pool/add-counts cap-skip bad)))
+    (t (pool/add-counts cap-skip bad))))
 
 ;; One shard under one harness build; returns (fails-or-skip . 1 if executed else 0).
 (def- shard-run ((bin str) (fix str) (want (list str)) (k i64) (label str) (cap (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -521,10 +527,10 @@
         (t (error (cat "scratch mutant did not report a mismatch: " old)))))))
 
 ;; Scratch probes exercise synthetic KV limits; the fixture replay checks both program rule and location.
-(def- probe-boundaries ((dir str) (hosted (list str)) (fix str) (expected str)) -> i64 (!io !fs !fs-ro !exec)
+(def- probe-boundaries ((dir str) (oracle-dir str) (hosted (list str)) (fix str) (expected str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cc (sh/which "clang")))
     (if (or (null cc) (equal (tc/host-alien-target) "")) (tc/skip "PLAN probes: clang or native target unavailable")
-      (let* ((rt (list (cat dir "/oracle.o")))
+      (let* ((rt (list (cat oracle-dir "/oracle.o")))
              (objs (fx/companions cc hosted dir)) (args (list fix expected))
              (bad (+ (probe cc dir rt nil "(<= kind 2)" "(< kind 2)")
                      (probe cc dir rt nil "(* 34 dim)" "(* 32 dim)")
@@ -533,19 +539,22 @@
         (if (fx= bad 0) (print "[PASS] PLAN: 4 KV and program boundary mutants killed") nil)
         bad))))
 
-;; Build and run every plan, plan-ops and entry-point mutation; returns failures.
-(def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((gc (sh/sys-which "gcc")) (cc (if (null gc) (sh/sys-which "clang") gc)))
-    (if (null cc)
-      (tc/skip "plan mutation self-check: no gcc or clang")
-      (let* ((objs (fx/companions cc (inputs-of "format-hosted") dir))
-             (bad (fx+ (fx/run-mutants "plan" cc objs 2 (abi-mutations) fix expected dir)
-                       (fx/run-mutants "plan" cc objs 1 (plan-ops-mutations) fix expected dir)))
-             (tot (fx+ (len (abi-mutations)) (len (plan-ops-mutations)))))
-        (if (fx= bad 0)
-          (print (cat "[PASS] plan mutation self-check: every one of " (cat (str tot) " plan validator mutations changes a verdict")))
-          nil)
-        bad))))
+;; The compiler mutation legs use, when the host has one.
+(def- mutation-cc () -> (? str) !exec
+  (let ((gc (sh/sys-which "gcc"))) (if (null gc) (sh/sys-which "clang") gc)))
+
+;; The mutation compiler inside a leg; the parent only submits mutation legs when one exists.
+(def- need-mutation-cc () -> str !exec
+  (let ((cc (mutation-cc))) (if (null cc) (error "plan mutation leg without gcc or clang") cc)))
+
+;; How many mutants the self-check covers, for the parent's summary line.
+(def- mutation-total () -> i64
+  (+ (len (abi-mutations)) (len (plan-ops-mutations))))
+
+;; One shard [lo, hi) of one validator part, with its own companions in its own directory.
+(def- run-mut-shard ((cc str) (fix str) (expected str) (dir str) (part i64) (ms (list (pair str str))))
+  -> i64 (!io !fs !fs-ro !exec)
+  (fx/run-mutants "plan" cc (fx/companions cc (inputs-of "format-hosted") dir) part ms fix expected dir))
 
 ;;; ---- Entry ----
 
@@ -568,9 +577,117 @@
   (let ((rd (sh/resolve-scratch-dir base "run")))
     (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 
+;; One parallel leg, re-entered by the parent as --leg ID DIR TIER FIX EXPECTED [ARGS...]. The leg reads
+;; the parent's fixtures and expected verdicts (shards write their own) and builds only in its directory.
+(def- run-leg ((args (list str))) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((id (car args)) (dir (cadr args)) (full (equal (at args 2) "--full"))
+         (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
+         (fix (at args 3)) (expected (at args 4)) (hosted (inputs-of "format-hosted")))
+    (cond
+      ((s/starts-with id "shard")
+       (pool/finish-leg (run-shard (s/parse-int-strict (at args 5)) dir (equal (at args 6) "capped")
+                                   (list (at args 7) (at args 8) (at args 9) (at args 10) (at args 11)))))
+      (t (let* ((want (s/split-lines (read-file expected)))
+                (r (cond
+                     ((equal id "views") (view/run dir (input-of "view-oracle") full hosted fix expected))
+                     ((equal id "probes") (probe-boundaries dir (at args 5) hosted fix expected))
+                     ((equal id "archive") (fx/run-archive "plan" hosted fix want dir))
+                     ((equal id "valgrind") (view/valgrind (at args 5) fix expected))
+                     ((equal id "pure") (pool/add-counts (pool/add-counts (check-kind-sets) (pool/add-counts (check-role-sizes) (check-constants)))
+                                             (pool/add-counts (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0))))
+                     ((or (equal id "clang") (equal id "gcc")) (fx/run-native "plan" id opts hosted fix want dir))
+                     ((equal id "ubsan") (fx/run-ubsan "plan" hosted fix want dir))
+                     ((equal id "asan") (fx/run-asan "plan" hosted fix want dir))
+                     ((equal id "aarch64") (fx/run-aarch64 "plan" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir))
+                     ((equal id "wasm") (fx/run-wasm "plan" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir))
+                     ((s/starts-with id "mut-a")
+                      (run-mut-shard (need-mutation-cc) fix expected dir 2
+                                     (pool/slice-of (abi-mutations) (s/parse-int-strict (at args 5))
+                                                    (s/parse-int-strict (at args 6)))))
+                     ((s/starts-with id "mut-b")
+                      (run-mut-shard (need-mutation-cc) fix expected dir 1
+                                     (pool/slice-of (plan-ops-mutations) (s/parse-int-strict (at args 5))
+                                                    (s/parse-int-strict (at args 6)))))
+                     (t (error (cat "unknown plan leg " id))))))
+           (pool/finish-leg (cons r 0)))))))
+
+;; Contiguous mutant shards, one per pool worker, under PREFIX, so the shards visit each mutant exactly once.
+(def- mutation-specs ((prefix str) (shared (list str)) (k i64) (n i64) (total i64)) -> (list (pair str (list str)))
+  (if (fx>= k n)
+    nil
+    (cons (cons (cat prefix (str k))
+                (append shared (list (str (fx/ (fx* k total) n)) (str (fx/ (fx* (fx+ k 1) total) n)))))
+          (mutation-specs prefix shared (fx+ k 1) n total))))
+
+;; The five full-tier shard legs, each replaying through the harnesses stage one built.
+(def- shard-specs ((shared (list str)) (k i64) (capped bool) (bins (list str))) -> (list (pair str (list str)))
+  (if (fx>= k 5)
+    nil
+    (cons (cons (cat "shard" (str k)) (append shared (cons (str k) (cons (if capped "capped" "uncapped") bins))))
+          (shard-specs shared (fx+ k 1) capped bins))))
+
+;; Results of legs with ids PREFIX0..PREFIX(n-1), in that order.
+(def- numbered-results ((rs (list (vec any))) (prefix str) (k i64) (n i64)) -> (list (vec any))
+  (if (fx>= k n) nil (cons (pool/leg-of rs (cat prefix (str k))) (numbered-results rs prefix (fx+ k 1) n))))
+
+;; The replay count of shard legs.
+(def- shard-ran ((rs (list (vec any)))) -> i64
+  (if (null rs) 0 (fx+ (pool/leg-extra (car rs)) (shard-ran (cdr rs)))))
+
+;; Every arm over the parent's fixtures. Stage one runs the view oracle, the compiler and target arms and
+;; the mutation shards side by side; the probes, Valgrind and the full-tier shards reuse binaries stage
+;; one built, so they run after that barrier, and the parent prints every leg in the serial order.
+(def- run-arms ((full bool) (dir str) (fix str) (expected str)) -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (let* ((script (input-of "self"))
+         (shared (list (if full "--full" "--fast") fix expected))
+         (cc (mutation-cc))
+         (nshards (if (null cc) 0 (pool/leg-jobs)))
+         (mut-specs (if (null cc) nil (append (mutation-specs "mut-a" shared 0 nshards (len (abi-mutations)))
+                                              (mutation-specs "mut-b" shared 0 nshards (len (plan-ops-mutations))))))
+         (stage1 (pool/run-legs script dir full
+                                (append (cons (cons "views" shared) mut-specs)
+                                        (list (cons "aarch64" shared) (cons "wasm" shared) (cons "archive" shared)
+                                              (cons "asan" shared) (cons "clang" shared) (cons "gcc" shared)
+                                              (cons "ubsan" shared) (cons "pure" shared)))))
+         (capped (not (null (tc/memory-cap))))
+         (bins (list (cat (pool/leg-dir dir "clang") "/plan-clang-O2") (cat (pool/leg-dir dir "gcc") "/plan-gcc-O2")
+                     (cat (pool/leg-dir dir "ubsan") "/plan-ubsan") (cat (pool/leg-dir dir "asan") "/plan-asan")
+                     (cat (pool/leg-dir dir "archive") "/plan-archive")))
+         (want-vg (and full (fx= (pool/leg-count (pool/leg-of stage1 "archive")) 0)))
+         (stage2-specs (append (if full (list (cons "probes" (append shared (list (pool/leg-dir dir "views"))))) nil)
+                               (append (if want-vg (list (cons "valgrind" (append shared (list (at bins 4))))) nil)
+                                       (if full (shard-specs shared 0 capped bins) nil))))
+         (stage2 (if (null stage2-specs) nil (pool/run-legs script dir full stage2-specs)))
+         (head (pool/add-counts (pool/fold-leg (pool/leg-of stage1 "views"))
+                    (pool/add-counts (if full (pool/fold-leg (pool/leg-of stage2 "probes")) 0)
+                         (pool/add-counts (pool/fold-leg (pool/leg-of stage1 "archive"))
+                              (pool/add-counts (if want-vg (pool/fold-leg (pool/leg-of stage2 "valgrind")) 0)
+                                   (pool/fold-legs (list (pool/leg-of stage1 "pure") (pool/leg-of stage1 "clang")
+                                                         (pool/leg-of stage1 "gcc") (pool/leg-of stage1 "ubsan")
+                                                         (pool/leg-of stage1 "asan") (pool/leg-of stage1 "aarch64")
+                                                         (pool/leg-of stage1 "wasm"))))))))
+         (mut (if (null cc)
+                (tc/skip "plan mutation self-check: no gcc or clang")
+                (let ((bad (pool/fold-legs (append (numbered-results stage1 "mut-a" 0 nshards)
+                                                   (numbered-results stage1 "mut-b" 0 nshards)))))
+                  (if (fx= bad 0)
+                    (print (cat "[PASS] plan mutation self-check: every one of "
+                                (cat (str (mutation-total)) " plan validator mutations changes a verdict")))
+                    nil)
+                  bad)))
+         (shards (if (not full)
+                   (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)")
+                   (let* ((cap-skip (if capped 0 (tc/skip "plan mutants memory cap: systemd-run --user is unavailable, so the shards run uncapped")))
+                          (rs (numbered-results stage2 "shard" 0 5)) (bad (pool/fold-legs rs)))
+                     (shard-summary bad (shard-ran rs) cap-skip)))))
+    (pool/add-counts (pool/add-counts head mut) shards)))
+
 ;; Entry: --emit DIR writes the plan fixtures for tests/tooling/run_sanitizers_test.aln; otherwise run the full plan suite.
-(def- run-cli () -> i64 (!io !exec !fs !fs-ro)
-  (let* ((args (cdr (sys-argv)))
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (let ((args0 (cdr (sys-argv))))
+    (if (and (pairp args0) (equal (car args0) "--leg"))
+      (run-leg (cdr args0))
+      (let* ((args args0)
          (emit (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or emit full (equal (car args) "--fast"))) (cdr args) args))
@@ -585,39 +702,23 @@
          (expected (cat dir "/plan_expected.txt"))
          (want (fx/write-fixtures fxs fix expected)))
     (if emit
-      (let ((bad (fx+ (fx/check-valid "plan" (fx/valid-packages) 0) (fx/check-cases "plan" cases))))
+      (let ((bad (pool/add-counts (fx/check-valid "plan" (fx/valid-packages) 0) (fx/check-cases "plan" cases))))
         (if (fx= bad 0)
           (progn (print (cat "[PASS] plan fixtures written: " (cat (str (len want)) (cat " records in " dir)))) 0)
           (progn (print-err (cat "[FAIL] plan fixtures: " (cat (str bad) " expectation(s) failed, so the verdicts were not confirmed"))) 1)))
       (let* ((_i (print (cat "[INFO] " (cat (str (len (fx/valid-packages))) (cat " valid packages, " (cat (str (len cases)) (cat " targeted plan cases, "
                                      (cat (str nrand) " random plan mutants"))))))))
-             (expect-fails (fx+ (fx/check-valid "plan" (fx/valid-packages) 0)
-                                (fx+ (fx/check-cases "plan" cases) (check-plan-ops-short-guards))))
+             (expect-fails (pool/add-counts (fx/check-valid "plan" (fx/valid-packages) 0)
+                                (pool/add-counts (fx/check-cases "plan" cases) (check-plan-ops-short-guards))))
              (_e (if (fx= expect-fails 0) (print "[PASS] plan expectations: every valid package accepted, every plan case gives its written rule (Alien checker)") nil))
-             (hosted (inputs-of "format-hosted"))
-             (bin-dir (cat dir "/bins"))
-             (_cln (sh/rm-rf bin-dir))
-             (_mkb (sh/mkdir-p bin-dir))
-             (views (view/run bin-dir (input-of "view-oracle") full hosted fix expected))
-             (probes (if full (probe-boundaries bin-dir hosted fix expected) 0))
-             (archive (fx/run-archive "plan" hosted fix want dir))
-             (vg (if (and full (fx= archive 0)) (view/valgrind (cat dir "/plan-archive") fix expected) 0))
-             (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
-             (total (fx+ (fx+ (fx+ (fx+ expect-fails (check-kind-sets)) (fx+ (check-role-sizes) (check-constants)))
-                              (fx+ (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0)))
-                         (fx+ (fx+ (fx/run-native "plan" "clang" opts hosted fix want bin-dir) (fx/run-native "plan" "gcc" opts hosted fix want bin-dir))
-                              (fx+ (fx+ (fx/run-ubsan "plan" hosted fix want bin-dir) (fx/run-asan "plan" hosted fix want bin-dir))
-                                   (fx+ (fx+ (fx/run-aarch64 "plan" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir)
-                                             (fx/run-wasm "plan" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir))
-                                        (fx+ (fx+ (run-mutations fix expected dir) (fx+ archive vg))
-                                             (if full (run-plan-shards dir bin-dir) (tc/skip "plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
-             (fails (tc/fails-of (+ total views probes)))
-             (skips (tc/skips-of (+ total views probes))))
+             (total (pool/add-counts expect-fails (run-arms full dir fix expected)))
+             (fails (tc/fails-of total))
+             (skips (tc/skips-of total)))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] plan: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] plan: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
-          (t (print "[PASS] plan: both checkers agree on every fixture, 0 skipped") 0))))))
+          (t (print "[PASS] plan: both checkers agree on every fixture, 0 skipped") 0))))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors)
   (if (abi/layouts-ok-p "") (run-cli) 1))

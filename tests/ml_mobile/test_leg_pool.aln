@@ -1,0 +1,366 @@
+#!/usr/bin/env alien-run
+;;; Exercise the real child protocol used by the ml_mobile leg pool.
+
+(import sh :as sh)
+(import str :as s)
+(import mlm_leg_pool :as pool)
+(import mlm_test_common :as tc)
+
+;; One child fixture. Print a breadcrumb before producing a marker or dying.
+(def- fixture ((id str) (dir str)) -> i64 (!io !fs !exec)
+  (print (cat "pool fixture " id))
+  (cond
+    ((equal id "negative-one") (print "@@MLM-LEG@@ -1 7") 1)
+    ((equal id "negative-two") (print "@@MLM-LEG@@ -2 7") 1)
+    ((equal id "negative-extra") (print "@@MLM-LEG@@ 1048576 -1") 0)
+    ((equal id "oversized-count") (print "@@MLM-LEG@@ 99999999999999999999999999 7") 1)
+    ((equal id "oversized-extra") (print "@@MLM-LEG@@ 1048576 99999999999999999999999999") 0)
+    ((equal id "malformed") (print "@@MLM-LEG@@ 1048576 7 stray") 0)
+    ((equal id "missing") 0)
+    ((equal id "duplicate") (print "@@MLM-LEG@@ 0 0") (pool/finish-leg (cons 1048576 7)))
+    ((equal id "mid-marker") (print "sees @@MLM-LEG@@ in the middle") (pool/finish-leg (cons 0 0)))
+    ((equal id "runaway-fails") (print "@@MLM-LEG@@ 65536 0") 1)
+    ((equal id "runaway-skips") (print "@@MLM-LEG@@ 68719476736 0") 0)
+    ((equal id "runaway-extra") (print "@@MLM-LEG@@ 0 65536") 0)
+    ((equal id "repro-big-fails") (print "@@MLM-LEG@@ 1048575 0") 1)
+    ((equal id "repro-plain") (pool/finish-leg (cons 1 0)))
+    ((equal id "paired-a") (pool/finish-leg (cons (fx+ 65535 (fx* 65535 1048576)) 65535)))
+    ((equal id "paired-b") (pool/finish-leg (cons (fx+ 65535 (fx* 65535 1048576)) 65535)))
+    ((equal id "killed") (sh/exec-cmd (list "sh" "-c" "kill -9 $$") "") 137)
+    ((equal id "crashed") (error "injected child crash"))
+    ((equal id "mismatch") (print "@@MLM-LEG@@ 1048576 7") 1)
+    ((equal id "hang")
+     (write-file (cat dir "/entered") "hanging fixture entered\n")
+     (sh/exec-cmd (list "sh" "-c" "echo $$ > \"$1\"; exec sleep 25" "sh" (cat dir "/sleep.pid")) "") 0)
+    ((equal id "orphan-bg")
+     (write-file (cat dir "/entered") "orphan fixture entered\n")
+     (sh/exec-cmd (list "rm" "-f" (cat dir "/bg.pid")) "")
+     (sh/exec-cmd (list "sh" "-c" "sleep 25 </dev/null >/dev/null 2>&1 & echo $! > \"$1\"" "sh" (cat dir "/bg.pid")) "")
+     (pool/finish-leg (cons 0 0)))
+    ((equal id "valid") (pool/finish-leg (cons 1048577 7)))
+    (t (error (cat "unknown pool fixture " id)))))
+
+;; Build a real pool request for each fixture.
+(def- fixture-specs ((ids (list str))) -> (list (pair str (list str)))
+  (if (null ids) nil (cons (cons (car ids) nil) (fixture-specs (cdr ids)))))
+
+;; Every invalid result must reset both fields, carry ok=nil with a non-empty reason, and keep the
+;; child's stdout. The rc=124 ("timed out") and rc=137 ("was killed") reasons are asserted in hang-check.
+(def- invalid-results-ok-p ((rs (list (vec any))) (ids (list str))) -> bool
+  (if (null ids)
+    t
+    (let* ((id (car ids)) (r (pool/leg-of rs id)))
+      (and (fx= (pool/leg-count r) 1) (fx= (pool/leg-extra r) 0)
+           (null (at r 5)) (not (equal (at r 6) ""))
+           (member (cat "pool fixture " id) (at r 3))
+           (invalid-results-ok-p rs (cdr ids))))))
+
+;; One synthetic validated result vec for fold checks, without spawning a child. Its captured output is
+;; empty so fold checks stay silent: --self-test emits only summary lines on success.
+(def- synth ((id str) (enc i64) (extra i64) (ok bool) (why str)) -> (vec any)
+  (vec id enc extra nil nil ok why))
+
+;; fold-leg and fold-legs on good, bad, mixed, huge-count and paired-failure inputs. Synthetics use
+;; ok=t and empty output so folding them prints nothing; the invalid-leg message itself is proven by the
+;; --probe check in --self-test. The 17 paired huge legs (65,535 failures each) must saturate at
+;; fails=skips=1,048,575, never wrap to skips or 0. Raw legs are summed with add-counts, not folded, so
+;; real fixture breadcrumbs stay out of --self-test output.
+(def- fold-checks ((rs (list (vec any)))) -> bool !io
+  (let* ((big (fx+ 65535 (fx* 65535 1048576)))
+         (good (synth "good" 1048577 7 t ""))
+         (bad (synth "bad" 1 0 t ""))
+         (huge (synth "huge" big 65535 t ""))
+         (g (pool/fold-legs (list good)))
+         (b (pool/fold-legs (list bad)))
+         (m (pool/fold-legs (list good bad)))
+         (h (pool/fold-legs (list huge)))
+         (p1 (synth "p1" big 65535 t "")) (p2 (synth "p2" big 65535 t ""))
+         (p3 (synth "p3" big 65535 t "")) (p4 (synth "p4" big 65535 t ""))
+         (p5 (synth "p5" big 65535 t "")) (p6 (synth "p6" big 65535 t ""))
+         (p7 (synth "p7" big 65535 t "")) (p8 (synth "p8" big 65535 t ""))
+         (p9 (synth "p9" big 65535 t "")) (p10 (synth "p10" big 65535 t ""))
+         (p11 (synth "p11" big 65535 t "")) (p12 (synth "p12" big 65535 t ""))
+         (p13 (synth "p13" big 65535 t "")) (p14 (synth "p14" big 65535 t ""))
+         (p15 (synth "p15" big 65535 t "")) (p16 (synth "p16" big 65535 t ""))
+         (p17 (synth "p17" big 65535 t ""))
+         (ps (pool/fold-legs (list p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 p16 p17)))
+         (paired (pool/add-counts (pool/leg-count (pool/leg-of rs "paired-a"))
+                                  (pool/leg-count (pool/leg-of rs "paired-b"))))
+         (sat-f (pool/add-counts 1048575 1))
+         (sat-k (pool/add-counts (fx* 1048575 1048576) 1048576))
+         (mixed (pool/add-counts 1048575 1048576)))
+    (and (fx= g 1048577) (fx= b 1) (fx= m 1048578) (fx= h big)
+         (fx= (pool/fold-leg good) 1048577) (fx= (pool/fold-leg bad) 1)
+         (fx= paired (fx+ 131070 (fx* 131070 1048576)))
+         (fx= (tc/fails-of ps) 1048575) (fx= (tc/skips-of ps) 1048575)
+         (fx= sat-f 1048575) (fx= (tc/fails-of sat-f) 1048575) (fx= (tc/skips-of sat-f) 0)
+         (fx= (tc/fails-of sat-k) 0) (fx= (tc/skips-of sat-k) 1048575)
+         (fx= (tc/fails-of mixed) 1048575) (fx= (tc/skips-of mixed) 1))))
+
+;; Whether a live pid (kill -0 succeeded) is gone anyway: state Z is gone, and a command name that is no
+;; longer sleep means the id was recycled after the real sleep exited, which also counts as gone. A
+;; failed ps (nonzero status) or empty output never counts as gone: an empty state would look like no
+;; process, so both ps calls must succeed with non-empty stdout first.
+(def- pid-alive-gone-p ((pid str)) -> bool !exec
+  (let* ((r1 (sh/exec-cmd (list "ps" "-o" "state=" "-p" pid) ""))
+         (r2 (sh/exec-cmd (list "ps" "-o" "comm=" "-p" pid) ""))
+         (st (s/trim (at r1 1))) (cm (s/trim (at r2 1))))
+    (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+         (not (equal st "")) (not (equal cm ""))
+         (or (s/starts-with st "Z") (not (s/contains cm "sleep"))))))
+
+;; Whether pid (decimal process id text) is gone: a zombie counts as gone so non-reaping containers pass,
+;; kill -0 failing without EPERM counts as gone while EPERM (for example PID 1, which this process may
+;; probe but never own) never does, and empty, unparsable or PID 1 never counts as gone (compared as the
+;; parsed integer, so "01" is refused cleanly too). Only this run's own sleep pid is probed, so
+;; concurrent self-tests never mask a real leak.
+(def- pid-gone-p ((pid str)) -> bool (!fs-ro !exec)
+  (let ((n (s/parse-pos-int pid)))
+    (cond
+      ((null n) nil)
+      ((fx= n 1) nil)
+      (t (let* ((r (sh/exec-cmd (list "kill" "-0" pid) ""))
+                (rc (at r 0)) (err (at r 2)))
+           (if (fx= rc 0)
+             (pid-alive-gone-p pid)
+             (and (not (s/contains err "Operation not permitted"))
+                  (not (s/contains err "Permission denied"))
+                  (not (sh/file-p (cat "/proc/" (cat pid "/cmdline")))))))))))
+
+;; The hang (timeout, rc=124) and killed (rc=137) legs: both fail closed, keep their breadcrumbs, and
+;; leave no sleep process behind. Stale breadcrumb files are removed first so a leftover from an earlier
+;; run cannot pass this check, and the wall time must stay under eight seconds (the hang sleeps far
+;; longer), so a missing trap kill that let the sleep run out cannot pass. The hang fixture records its
+;; exact sleep pid inside its private leg directory, and only that pid is checked. Runs under
+;; MLM_LEG_TIMEOUT_SECS=1, re-entered from --self-test.
+(def- hang-check ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((entered-path (cat (pool/leg-dir dir "hang") "/entered"))
+         (pid-path (cat (pool/leg-dir dir "hang") "/sleep.pid"))
+         (_ (sh/exec-cmd (list "rm" "-f" entered-path pid-path) ""))
+         (t0 (sys-time-ns))
+         (rs (pool/run-legs script dir nil (fixture-specs (list "hang" "killed"))))
+         (t1 (sys-time-ns))
+         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (h (pool/leg-of rs "hang")) (k (pool/leg-of rs "killed"))
+         (entered (sh/file-p entered-path))
+         (pid (s/trim (sh/read-file-or pid-path "")))
+         (gone (and (not (null (s/parse-pos-int pid))) (pid-gone-p pid)))
+         (ok (and (null (at h 5)) (fx= (pool/leg-count h) 1) (fx= (pool/leg-extra h) 0)
+                  (s/contains (at h 6) "timed out") entered gone (fx< dt 8000)
+                  (null (at k 5)) (fx= (pool/leg-count k) 1) (fx= (pool/leg-extra k) 0)
+                  (s/contains (at k 6) "was killed"))))
+    (if ok
+      (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                          "timed-out and killed legs fail closed with no leftover sleep")) 0)
+      (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool hang-check") 1))))
+
+;; One hanging leg for the outside-cancellation check: the parent wraps this process in an outer
+;; timeout, so the run only returns if the leg somehow finishes on its own first.
+(def- cancel-run ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((rs (pool/run-legs script dir nil (fixture-specs (list "hang")))))
+    (pool/fold-legs rs)
+    1))
+
+;; Whether pid is gone, polling briefly for a dying supervisor tree to finish teardown: the outer
+;; timeout returns as soon as its own child dies, which can beat the supervisor's group kill by a few
+;; milliseconds under load, so the check waits up to about a second for the recorded sleep to vanish
+;; instead of sampling once. A supervisor that never kills still fails after the wait.
+(def- wait-gone-p ((pid str) (tries i64)) -> bool (!fs-ro !exec)
+  (cond
+    ((pid-gone-p pid) t)
+    ((fx<= tries 0) nil)
+    (t (progn (sh/exec-cmd (list "sleep" "0.05") "") (wait-gone-p pid (fx- tries 1))))))
+
+;; Outside cancellation: the hanging leg above runs with a fifteen second inner timeout inside an
+;; outer two second timeout; the outer must report 124 within five seconds and the recorded leg sleep
+;; pid must be gone, which only holds when the outer group signal reaches the supervisor and its trap
+;; kills the leg tree. Dropping timeout --foreground breaks this, because the supervisor then sits in
+;; its own group outside the outer signal.
+(def- cancel-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cdir (cat dir "/cancel"))
+         (entered-path (cat (pool/leg-dir cdir "hang") "/entered"))
+         (pid-path (cat (pool/leg-dir cdir "hang") "/sleep.pid"))
+         (_ (sh/exec-cmd (list "rm" "-f" entered-path pid-path) ""))
+         (t0 (sys-time-ns))
+         (r (sh/exec-env (list (cons "MLM_LEG_TIMEOUT_SECS" "15"))
+                         (list "timeout" "-k" "2" "2"
+                               "build/alien-run" "--lib-dir" "lib" script "--cancel" script cdir) ""))
+         (t1 (sys-time-ns))
+         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (entered (sh/file-p entered-path))
+         (pid (s/trim (sh/read-file-or pid-path "")))
+         (gone (and (not (null (s/parse-pos-int pid))) (wait-gone-p pid 20)))
+         (ok (and (fx= (at r 0) 124) (fx< dt 5000) entered gone)))
+    (if ok
+      t
+      (progn (print-err "[FAIL] ml_mobile leg pool outside-cancellation")
+             ;; A failed negative run must never leak its sleep: kill the recorded pid directly so the
+             ;; self-test itself cannot leave a sleep 25 behind for the next run to mistake.
+             (if (not (null (s/parse-pos-int pid))) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
+             nil))))
+
+;; A leg that leaves a background child alive after normal exit: the orphan-bg fixture records its
+;; background sleep pid, prints a valid marker and exits 0, so the run only passes when the
+;; supervisor's final teardown after normal exit kills the group. A leaked sleep fails after a 1s poll,
+;; and a failed run kills the recorded pid so it cannot leak into the next run.
+(def- orphan-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((entered-path (cat (pool/leg-dir dir "orphan-bg") "/entered"))
+         (bg-path (cat (pool/leg-dir dir "orphan-bg") "/bg.pid"))
+         (_ (sh/exec-cmd (list "rm" "-f" entered-path bg-path) ""))
+         (rs (pool/run-legs script dir nil (fixture-specs (list "orphan-bg"))))
+         (o (pool/leg-of rs "orphan-bg"))
+         (entered (sh/file-p entered-path))
+         (bgpid (s/trim (sh/read-file-or bg-path "")))
+         (gone (and (not (null (s/parse-pos-int bgpid))) (wait-gone-p bgpid 20)))
+         (ok (and (at o 5) (fx= (pool/leg-count o) 0) (fx= (pool/leg-extra o) 0) entered gone)))
+    (if ok
+      (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                         "background child after normal exit is reaped")) t)
+      (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool orphan-check")
+             (if (not (null (s/parse-pos-int bgpid))) (sh/exec-cmd (list "kill" "-KILL" bgpid) "") nil)
+             nil))))
+
+;; Child for the no-setsid fallback check: valid must pass and hang must time out with no leftover
+;; sleep, both under a PATH with no setsid. Runs under MLM_LEG_TIMEOUT_SECS=1 from no-setsid-check.
+(def- no-setsid-run ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((rs (pool/run-legs script dir nil (fixture-specs (list "valid" "hang"))))
+         (v (pool/leg-of rs "valid")) (h (pool/leg-of rs "hang"))
+         (pid-path (cat (pool/leg-dir dir "hang") "/sleep.pid"))
+         (pid (s/trim (sh/read-file-or pid-path "")))
+         (gone (and (not (null (s/parse-pos-int pid))) (wait-gone-p pid 20)))
+         (ok (and (at v 5) (fx= (pool/leg-count v) 1048577) (fx= (pool/leg-extra v) 7)
+                  (null (at h 5)) (fx= (pool/leg-count h) 1)
+                  (s/contains (at h 6) "timed out") gone)))
+    (if ok
+      (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                         "legs run without setsid via process-group fallback")) 0)
+      (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool no-setsid-run")
+             (if (not (null (s/parse-pos-int pid))) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
+             1))))
+
+;; Parent for the no-setsid check: builds a PATH with symlinks to every /usr/bin and /bin entry
+;; except setsid, then runs no-setsid-run under it. A supervisor that always requires setsid fails
+;; the valid leg with command not found, so only the verified set -m fallback passes. The bindir is
+;; removed after the run so the scratch keeps no 1,300 symlinks.
+(def- no-setsid-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((bindir (cat dir "/no-setsid-bin"))
+         (cdir (cat dir "/no-setsid-run"))
+         (_mkdir (sh/mkdir-p bindir))
+         (setup (sh/exec-cmd (list "sh" "-c"
+                                   "for f in /usr/bin/* /bin/*; do [ -e \"$f\" ] || continue; b=$(basename \"$f\"); if [ \"$b\" = setsid ]; then continue; fi; if [ ! -e \"$1/$b\" ]; then ln -s \"$f\" \"$1/$b\" 2>/dev/null; fi; done; [ ! -e \"$1/setsid\" ]"
+                                   "sh" bindir) ""))
+         (_mkdir2 (sh/mkdir-p cdir))
+         (t0 (sys-time-ns))
+         (r (sh/exec-env (list (cons "PATH" bindir) (cons "MLM_LEG_TIMEOUT_SECS" "1"))
+                         (list "build/alien-run" "--lib-dir" "lib" script "--no-setsid" script cdir) ""))
+         (t1 (sys-time-ns))
+         (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+         (_cleanup (sh/exec-cmd (list "rm" "-rf" bindir) ""))
+         (ok (and (fx= (at setup 0) 0) (fx= (at r 0) 0) (fx< dt 60000)
+                  (s/contains (at r 1) "legs run without setsid"))))
+    (if ok
+      (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                         "no-setsid parent check (minimal PATH fallback)")) t)
+      (progn (print-err "[FAIL] ml_mobile leg pool no-setsid-check")
+             (if (not (equal (at r 1) "")) (print-err (s/rstrip-nl (at r 1))) nil)
+             (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) nil)
+             (if (not (fx= (at setup 0) 0)) (print-err "[FAIL] minimal PATH setup left setsid visible") nil)
+             nil))))
+
+;; Slowed session start interrupted by SIGINT: a setsid wrapper sleeps 2s before exec'ing the real
+;; setsid, so an outer INT at 1s lands in the fork-to-setsid window where no group named by the child
+;; pid exists yet. Only teardown that kills the child pid directly (not a group kill that would fail
+;; with ESRCH) stops the wrapper before the leg starts. The parent reuses the --cancel child, waits 3s
+;; past the wrapper delay so a leaked leg is provable, and requires the outer 124 plus no entered file
+;; (or a gone pid). A failed run kills the recorded pid so it cannot leak. Skips without system setsid.
+(def- slow-start-check ((script str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (not (sh/exec-p "/usr/bin/setsid"))
+    (progn (print "[SKIP] ml_mobile leg pool self-test: slowed session start (no system setsid)") t)
+    (let* ((wrapper (cat dir "/slow-setsid-bin"))
+           (cdir (cat dir "/slow-start"))
+           (_mkdir (sh/mkdir-p wrapper))
+           (wpath (cat wrapper "/setsid"))
+           (_w (write-file wpath "#!/bin/sh\nsleep 2\nexec /usr/bin/setsid \"$@\"\n"))
+           (_c (sh/chmod 493 wpath))
+           (entered-path (cat (pool/leg-dir cdir "hang") "/entered"))
+           (pid-path (cat (pool/leg-dir cdir "hang") "/sleep.pid"))
+           (_rm (sh/exec-cmd (list "rm" "-f" entered-path pid-path) ""))
+           (_mkdir2 (sh/mkdir-p cdir))
+           (old-path (or (sh/getenv "PATH") ""))
+           (new-path (if (equal old-path "") wrapper (cat wrapper (cat ":" old-path))))
+           (t0 (sys-time-ns))
+           (r (sh/exec-env (list (cons "PATH" new-path) (cons "MLM_LEG_TIMEOUT_SECS" "15"))
+                           (list "timeout" "-k" "2" "-s" "INT" "1"
+                                 "build/alien-run" "--lib-dir" "lib" script "--cancel" script cdir) ""))
+           (t1 (sys-time-ns))
+           (dt (if (> t1 t0) (/ (- t1 t0) 1000000) 0))
+           (_wait (sh/exec-cmd (list "sleep" "3") ""))
+           (entered (sh/file-p entered-path))
+           (pid (s/trim (sh/read-file-or pid-path "")))
+           (gone (and (not (null (s/parse-pos-int pid))) (wait-gone-p pid 20)))
+           (no-leg (or (not entered) (not (sh/file-p pid-path)) gone))
+           (ok (and (fx= (at r 0) 124) (fx< dt 6000) no-leg))
+           (_cleanup (sh/exec-cmd (list "rm" "-rf" wrapper) "")))
+      (if ok
+        (progn (print (cat "[PASS] ml_mobile leg pool self-test: "
+                           "slowed session start killed by SIGINT before setsid")) t)
+        (progn (print-err "[FAIL] ml_mobile leg pool slowed-session-start")
+               (if (not (null (s/parse-pos-int pid))) (sh/exec-cmd (list "kill" "-KILL" pid) "") nil)
+               nil)))))
+
+;; Exercise invalid markers through real children, alongside an ordinary failure with skips. The
+;; timeout and kill legs run in a child process under MLM_LEG_TIMEOUT_SECS=1; the fold and probe
+;; checks prove folding, saturation and the failure message through real children.
+(def- self-test ((script str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ids (list "negative-one" "negative-two" "negative-extra" "oversized-count" "oversized-extra"
+                    "malformed" "missing" "duplicate" "mid-marker" "runaway-fails" "runaway-skips"
+                    "runaway-extra" "repro-big-fails" "crashed" "mismatch"))
+         (specs (fixture-specs (append ids (list "valid" "repro-plain" "paired-a" "paired-b"))))
+         (rs (pool/run-legs script dir nil specs))
+         (valid (pool/leg-of rs "valid"))
+         (repro-big (pool/leg-of rs "repro-big-fails"))
+         (repro-plain (pool/leg-of rs "repro-plain"))
+         (probe-r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script "--probe" script
+                                     (pool/leg-dir dir "probe") "malformed") ""))
+         (probe-ok (and (s/contains (at probe-r 2) "[FAIL] ml_mobile leg")
+                        (not (fx= (at probe-r 0) 0))
+                        (s/contains (at probe-r 1) "fails=1")))
+         (hang-r (sh/exec-env (list (cons "MLM_LEG_TIMEOUT_SECS" "1"))
+                              (list "build/alien-run" "--lib-dir" "lib" script "--hang" script
+                                    (cat dir "/hang")) ""))
+         (cancel-ok (cancel-check script dir))
+         (orphan-ok (orphan-check script dir))
+         (no-setsid-ok (no-setsid-check script dir))
+         (slow-ok (slow-start-check script dir))
+         (ok (and (fx= (pool/leg-count valid) 1048577) (fx= (pool/leg-extra valid) 7)
+                  (invalid-results-ok-p rs ids)
+                  (fx= (pool/leg-count repro-big) 1) (fx= (pool/leg-extra repro-big) 0)
+                  (fx= (pool/leg-count repro-plain) 1) (fx= (pool/leg-extra repro-plain) 0)
+                  (fx= (pool/add-counts 0 (pool/leg-count repro-plain)) 1)
+                  (fold-checks rs) probe-ok (fx= (at hang-r 0) 0) cancel-ok orphan-ok no-setsid-ok slow-ok)))
+    (if (not (equal (at hang-r 1) "")) (print (s/rstrip-nl (at hang-r 1))) nil)
+    (if (not (equal (at hang-r 2) "")) (print-err (s/rstrip-nl (at hang-r 2))) nil)
+    (if ok
+      (progn (print "[PASS] ml_mobile leg pool self-test: malformed markers and crashed children fail closed") 0)
+      (progn (pool/fold-legs rs) (print-err "[FAIL] ml_mobile leg pool self-test") 1))))
+
+;; Expose the production fold and exit status for a single selected fault.
+(def- probe ((script str) (dir str) (id str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((r (car (pool/run-legs script dir nil (list (cons id nil)))))
+         (n (pool/fold-leg r))
+         (fails (tc/fails-of n)))
+    (print (cat id " fails=" (str fails) " skips=" (str (tc/skips-of n)) " extra=" (str (pool/leg-extra r))))
+    (if (fx= fails 0) 0 1)))
+
+;; Usage: test_leg_pool.aln --self-test SCRIPT SCRATCH, --hang SCRIPT SCRATCH,
+;; --cancel SCRIPT SCRATCH, --no-setsid SCRIPT SCRATCH, or --probe SCRIPT SCRATCH ID.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal (car args) "--leg") (fixture (cadr args) (at args 2)))
+      ((equal (car args) "--self-test") (self-test (cadr args) (at args 2)))
+      ((equal (car args) "--hang") (hang-check (cadr args) (at args 2)))
+      ((equal (car args) "--cancel") (cancel-run (cadr args) (at args 2)))
+      ((equal (car args) "--no-setsid") (no-setsid-run (cadr args) (at args 2)))
+      ((equal (car args) "--probe") (probe (cadr args) (at args 2) (at args 3)))
+      (t (error "expected --self-test or --probe")))))
