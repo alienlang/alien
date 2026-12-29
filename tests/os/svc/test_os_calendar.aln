@@ -343,6 +343,26 @@
     (need (not (cal/cal-event-has-conflict? st ev 2026 4 4)) "expired candidate cannot conflict")
     2))
 
+;; Reject invalid event inputs and keep only the first 40 printable ASCII title bytes.
+(def- test-event-inputs () -> i64
+  (let* ((st (cal/engine-init 0 0))
+         (add (lambda ((y i64) (m i64) (d i64) (start i64) (end i64))
+                (cal/event-add st "Invalid" y m d start end (cal/RECUR-NONE) 0 nil 0 0 0 0)))
+         (ascii "0123456789012345678901234567890123456789")
+         (bad (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255)))
+         (updated (cal/event-add st (cat bad ascii ascii ascii) -9999 1 1 1439 1440
+                                 (cal/RECUR-DAILY) 0 nil 0 0 0 0))
+         (ev (at (cal/clockcalengine-events updated) 0)))
+    (need (and (equal (add 2023 2 29 0 1) st) (equal (add 2024 13 1 0 1) st)
+               (equal (add 2024 1 0 0 1) st)) "invalid event dates are rejected")
+    (need (and (equal (add -10000 1 1 0 1) st) (equal (add 10000 1 1 0 1) st))
+          "event years outside civil bounds are rejected")
+    (need (and (equal (add 2024 1 1 1439 1) st) (equal (add 2024 1 1 1439 1441) st))
+          "events cannot cross midnight or end before their start")
+    (need (and (equal (cal/calevent-title ev) ascii) (= (cal/calevent-end-min ev) 1440))
+          "long title is sanitized and midnight is a valid exclusive end")
+    4))
+
 ;; Add n overlapping recurring and one-off events around March 2026.
 (def- add-mixed-events ((st cal/ClockCalEngine) (i i64) (n i64)) -> cal/ClockCalEngine
   (if (fx>= i n) st
@@ -422,7 +442,8 @@
          (cb (test-alarm-civil-boundary))
          (ci (test-id-exhaustion))
          (cc (test-candidate-conflict))
-         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc)))
+         (cv (test-event-inputs))
+         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc cv)))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
