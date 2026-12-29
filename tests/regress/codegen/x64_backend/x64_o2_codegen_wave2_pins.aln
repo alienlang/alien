@@ -37,7 +37,23 @@
   (let ((n (len s)))
     (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
 
+;; Count non-overlapping disassembly patterns without depending on code addresses or destination registers.
+(def- dis-count ((txt str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((i (string-find txt needle pos)))
+    (if (fx< i 0) n (dis-count txt needle (fx+ i (len needle)) (fx+ n 1)))))
+
+;; Require one entry length load, not one on each trip, and a call-free hot loop with a backward conditional branch.
+(def- hoisted-veclen-p ((txt str)) -> bool
+  (let* ((needle "mov    0x3(%rdi)")
+         (load (string-find txt needle 0))
+         (ret (string-find txt "\tret" 0)))
+    (and (fx>= load 0) (fx< load 80) (fx> ret load)
+         (fx< (string-find txt needle (fx+ load (len needle))) 0)
+         (not (has-str (sub txt 0 ret) "\tcall"))
+         (has-str (sub txt load ret) "\tjl "))))
+
 ;; Check `objdump -d` and `--emit-air-l` on the five sibling Wave 2 regression fixtures.
+;; Keep the codegen fixture's private exports with --no-shake: post-loop inlining may otherwise remove loop-veclen.
 (def main () (!exec !io !fs)
   (let* ((cli "./build/alien")
          (md (sys-exec (list "mktemp" "-d") ""))
@@ -48,12 +64,15 @@
          (tmp1 (cat td "/p1"))
          (tmp2 (cat td "/p2"))
          (tmp3 (cat td "/p3"))
+         (tmp4 (cat td "/p4"))
          (b1 (sys-exec (list cli "--file" "tests/regress/codegen/x64_backend/x64_o2_movzwq_bswap_sib.aln" "--O2" "-g" "--bin" tmp1) ""))
          (b2 (sys-exec (list cli "--file" "tests/regress/o/o2_vectorize_and_strings/o2_map_get_inline_fix_str.aln" "--O2" "-g" "--bin" tmp2) ""))
-         (b3 (sys-exec (list cli "--file" "tests/regress/o/o2_ranges_and_loops/o2_licm_veclen_vecsum.aln" "--O2" "-g" "--bin" tmp3) ""))
+         (b3 (sys-exec (list cli "--file" "tests/regress/o/o2_ranges_and_loops/o2_licm_veclen_vecsum.aln" "--O2" "-g" "--no-shake" "--bin" tmp3) ""))
+         (b4 (sys-exec (list cli "--file" "tests/regress/o/o2_ranges_and_loops/o2_licm_veclen_vecsum.aln" "--O2" "-g" "--bin" tmp4) ""))
          (d1 (sys-exec (list "objdump" "-d" tmp1) ""))
          (d2 (sys-exec (list "objdump" "-d" tmp2) ""))
          (d3 (sys-exec (list "objdump" "-d" tmp3) ""))
+         (d4 (sys-exec (list "objdump" "-d" tmp4) ""))
          (ru16 (dis-fn (nth 1 d1) "read-u16-str"))
          (ru16v (dis-fn (nth 1 d1) "read-u16-vec"))
          (rbe (dis-fn (nth 1 d1) "read-be-str"))
@@ -67,12 +86,14 @@
          (bce-air (air-fn (nth 1 air2) "hash-step16"))
          (vsum-air (air-fn (nth 1 air3) "loop-i64-sum"))
          (vmut-air (air-fn (nth 1 air3) "loop-mut-sum"))
-         (vlen-dis (dis-fn (nth 1 d3) "loop-veclen")))
+         (vlen-dis (dis-fn (nth 1 d3) "loop-veclen"))
+         (vlen-default (dis-fn (nth 1 d4) "loop-veclen"))
+         (main-default (dis-fn-one (nth 1 d4) "main")))
     (sys-exec (list "rm" "-rf" td) "")
     (list
       (and (fx= (nth 0 md) 0) (fx= (nth 0 air1) 0) (fx= (nth 0 air2) 0) (fx= (nth 0 air3) 0)
-           (fx= (nth 0 b1) 0) (fx= (nth 0 b2) 0) (fx= (nth 0 b3) 0)
-           (fx= (nth 0 d1) 0) (fx= (nth 0 d2) 0) (fx= (nth 0 d3) 0))
+           (fx= (nth 0 b1) 0) (fx= (nth 0 b2) 0) (fx= (nth 0 b3) 0) (fx= (nth 0 b4) 0)
+           (fx= (nth 0 d1) 0) (fx= (nth 0 d2) 0) (fx= (nth 0 d3) 0) (fx= (nth 0 d4) 0))
       (and (has-str ru16 "movzwq") (not (has-str ru16 "movswq")))
       (and (has-str ru16v "movzwq") (not (has-str ru16v "movswq")))
       (and (has-str rbe "bswap") (has-str sww "bswap") (has-str swp "bswap")
@@ -84,4 +105,11 @@
            (not (has-str gstr "movsbq")) (not (has-str gstr "movslq")))
       (and (has-str vsum-air "_vg") (has-str vsum-air "vsum_e") (has-str vsum-air "vsum_h")
            (not (has-str vmut-air "vsum_h")) (not (has-str vmut-air "vsum_e")))
-      (has-str vlen-dis "mov    0x3(%rdi)"))))
+      (and (hoisted-veclen-p vlen-dis)
+           (not (hoisted-veclen-p ""))
+           (not (hoisted-veclen-p (cat vlen-dis "\n\tmov    0x3(%rdi),%r8")))
+           (not (hoisted-veclen-p (cat "\tcall   unexpected\n" vlen-dis)))
+           (equal vlen-default "") (fx> (len main-default) 0)
+           (fx= (dis-count main-default "imul   $0x8," 0 0) 3)
+           (not (has-str main-default "<loop-veclen"))
+           (not (has-str main-default "rt_b_i64_vec_len"))))))
