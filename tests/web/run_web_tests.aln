@@ -67,7 +67,7 @@
   (list "server/w8_compress_acr_test.aln" "server/w8_compress_acr_test.aln -O1"))
 
 ;; Number of suites of each mode. Change it together with the lists below: a suite that disappears by mistake stops the run.
-(def- suite-count ((full bool)) -> i64 (if full 116 108))
+(def- suite-count ((full bool)) -> i64 (if full 118 110))
 
 ;; Files that run in more than one variant: what a variant adds to the name of its suite, and the files that have it. The
 ;; number of suites stays the same when one variant takes the place of another, so the variants are listed here by name.
@@ -79,7 +79,7 @@
                     "pure/wh_guard_width_test" "pure/header_guard_boundary_test" "pure/wh_guard_boundary_test"
                     "fuzz/fuzz_w8_hostile_test" "pure/w7_cache_ratelimit_pure_test" "pure/h1_engine_test"
                     "gates/w7_static_gates_test" "gates/w8_verify_neg_test" "server/web_life_test"
-                    "server/w7_compress_acr_test" "server/w8_compress_acr_test" "w75_transport_rfc_test"
+                    "server/w7_compress_acr_test" "server/w8_compress_acr_test" "server/w8_tls_asset_acr_test" "w75_transport_rfc_test"
                     "server/head_error_test" "server/head_error_acr_test"
                     "server/w8_pool_ex_acr_test" "server/w8_client_acr_test" "server/w7_cache_ratelimit_acr_test"
                     "fuzz/fuzz_w7_adversarial_test"))
@@ -226,8 +226,10 @@
         (acr-job root "server/proxy_unified_test" "main" "PASS proxy_unified_test")
         (acr-job root "server/w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
         (aln-job-opt root "server/w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
-        (aln-job root "server/w8_compress_acr_test" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
+        (acr-job root "server/w8_compress_acr_test" "main" "PASS w8_compress_acr_test")
         (aln-job-opt root "server/w8_compress_acr_test" "-O1" (list "--acr") "main" "PASS w8_compress_acr_test" nil 180)
+        (acr-job root "server/w8_tls_asset_acr_test" "main" "PASS w8_tls_asset_acr_test")
+        (aln-job-opt root "server/w8_tls_asset_acr_test" "-O1" (list "--acr") "main" "PASS w8_tls_asset_acr_test" nil 120)
         (acr-job root "w75_transport_rfc_test" "main" "PASS w75_transport_rfc_test")
         (aln-job-opt root "w75_transport_rfc_test" "-O1" (list "--acr") "main" "PASS w75_transport_rfc_test" nil 180)
         (aln-job root "server/head_error_test" (list "--acr") "main" "PASS head_error_test" nil 180)
@@ -367,8 +369,9 @@
         (vec "server/w8_pool_ex_acr_test.aln -O1" 4 14) (vec "server/perf_http_alnr_test.aln" 3 14)
         (vec "server/web_life_test.aln" 13 8) (vec "server/web_life_test.aln -O1" 5 8)
         (vec "server/proxy_unified_test.aln" 27 6) (vec "server/w7_compress_acr_test.aln" 12 6)
-        (vec "server/w7_compress_acr_test.aln -O1" 5 6) (vec "server/w8_compress_acr_test.aln" 28 0)
-        (vec "server/w8_compress_acr_test.aln -O1" 14 0) (vec "server/r101_web_typing_regress_test.aln" 17 2)
+        (vec "server/w7_compress_acr_test.aln -O1" 5 6) (vec "server/w8_compress_acr_test.aln" 18 0)
+        (vec "server/w8_tls_asset_acr_test.aln" 15 1) (vec "server/w8_tls_asset_acr_test.aln -O1" 6 1)
+        (vec "server/w8_compress_acr_test.aln -O1" 9 0) (vec "server/r101_web_typing_regress_test.aln" 17 2)
         (vec "server/r101_h3_target_regress_test.aln" 17 1) (vec "fuzz/fuzz_w7_adversarial_test.aln" 21 3)
         (vec "fuzz/fuzz_w7_adversarial_test.aln -O1" 8 3) (vec "server/w7_cache_ratelimit_acr_test.aln" 11 1)
         (vec "server/w7_cache_ratelimit_acr_test.aln -O1" 6 1) (vec "tls_perf_test.aln" 12 2)

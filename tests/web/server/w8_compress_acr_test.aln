@@ -1,17 +1,16 @@
 ;;; tests/web/server/w8_compress_acr_test.aln -- ACR integration suite for RFC 7932 Brotli vectors, verified br,
 ;;; 32 MiB O(1)-memory sidecar generation & admission, adversarial sidecar rejections, and real web.server serving.
+;;; w8_tls_asset_acr_test.aln has the check of the TLS frontend, because -O2 needs as long for the TLS modules as for all of this.
 
 (import result :as res)
 (import crypto :as c)
 (import acr_net :as net)
-(import acr_tls :as tls)
 (import deflate :as df)
 (import brotli :as br)
 (import brotli_xform :as bx)
 (import web.types :as wt)
 (import web.http_cond :as hc)
 (import web.server :as srv)
-(import web.tls_split :as tsplit)
 (import web.static_bundle :as sb)
 (import web.compress_core :as cc)
 (import web.compress_static :as cstat)
@@ -386,28 +385,6 @@
          (chk "stale sidecar after identity edit rejected" (match r-stale ((res/Err _) t) (_ nil)))
          (chk "cross-directory sidecar rejected" (match r-cross ((res/Err _) t) (_ nil))))))
 
-;; Verify TLS 1.3 frontend answers 501 Not Implemented for RespAssetId manifest sidecars (§6.5).
-(def- test-tls-asset-501 ((b sb/StaticBundle)) -> bool (!io !fs-ro !actors !try)
-  (let* ((ck (tls/acr-tls-self-signed-cert))
-         (cert (car ck)) (key (cdr ck))
-         (pub0 (tls/acr-tls-cert-pubkey cert))
-         (pub (if (null pub0) "" pub0)))
-    (match (tsplit/tls-web-server-start 0 1 cert key (sb/static-bundle-handler b))
-      ((res/Err msg) (error (cat "FAIL: tls start: " msg)))
-      ((res/Ok ts)
-       (let* ((port (tsplit/tls-web-server-port ts))
-              (conn (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000))
-              (ok (if (null conn) nil
-                    (let ((c1 (tls/acr-tls-write conn
-                                "GET /public/asset.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
-                      (if (null c1) nil
-                        (let ((rd (tls/acr-tls-read c1 5000)))
-                          (if (null rd) nil
-                            (progn (tls/acr-tls-close (car rd))
-                                   (status-p (cdr rd) 501)))))))))
-         (tsplit/tls-web-server-stop ts)
-         (chk "TLS frontend answers 501 on RespAssetId manifest sidecar" ok))))))
-
 ;; Compile-time affine uniqueness negative test: reusing a consumed CStream handle must fail compilation.
 (def- test-cstream-uniqueness-negative ((root str)) -> bool (!fs !exec !try)
   (let* ((src-path (cat root "/neg_uniq.aln"))
@@ -521,8 +498,7 @@
                    (and (status-p r-br 200) (equal (wire-field r-br "content-encoding") "br")
                         (equal (resp-body r-br) br-bytes)))
               (chk "opt-in br POST request decoded on server"
-                   (and (status-p r-post 200) (equal (resp-body r-post) br-plain)))
-              (test-tls-asset-501 b5)))))))
+                   (and (status-p r-post 200) (equal (resp-body r-post) br-plain)))))))))
 
 ;; Run all Wave 8 E2 ACR integration checks in an isolated temp directory.
 (def main () -> str (!io !fs-ro !fs !exec !actors !try)
