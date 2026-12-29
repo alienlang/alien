@@ -389,8 +389,9 @@
 ;;;         (tests/stdlib/text/peg_test.aln, deterministic digest parity across -O1/-O2/GC64K/AArch64), FastPlan
 ;;;         optimization/security regressions (tests/stdlib/text/peg_opt_regress_test.aln across -O1/-O2/GC64K/AArch64/
 ;;;         Wasm32 compact with --verify-ir & strict marker checks), and crafted hostile + 80,000-mutant fuzz suite.
-;;;   scicomp  num.sparse, num.ode and num.interp (and their submodules) zero-caps strict compiles, the pure suite
-;;;         (tests/stdlib/math/scicomp_test.aln) and the adversarial-review regressions (tests/stdlib/math/scicomp_regress_test.aln,
+;;;   scicomp  num.sparse, num.ode and num.interp (and their submodules) zero-caps strict front-end checks
+;;;         (--caps none --strict-types --check-only), then the pure suite (tests/stdlib/math/scicomp_test.aln)
+;;;         and the adversarial-review regressions (tests/stdlib/math/scicomp_regress_test.aln,
 ;;;         22 checks) in every mode and AArch64 -O2 under qemu-aarch64, the 56,000-case hostile fuzz
 ;;;         (tests/stdlib/math/scicomp_fuzz_test.aln: 0 raises, PEAK_LIVE <= 256 MiB, -O2 and -O2 GC64K), one bit-identical
 ;;;         output digest across -O1, -O2, -O1/-O2 GC64K and AArch64 -O2, and the live SciPy differential oracle
@@ -1014,6 +1015,29 @@
     (if (and (fx> (len dir) 0) (alone-file-p file (alone-files)))
       (alone-queue-modes repo-dir alien label file extra marker modes dir tally)
       (run-modes-call repo-dir alien label file extra "main" nil marker modes tally))))
+
+;; Runs file's main in -O1 modes with extra (shared binaries, as run-modes does) and in -O2 modes from one
+;; -O2 --bin build carrying extra plus opt-flags. The CLI forbids --fail-on-opt-fallback with --run, so the -O2
+;; build runs without --run and both -O2 runs execute the binary with --call. --fast runs only the -O2 pair,
+;; matching all-modes. A fallback fails the build (exit 2, no binary) and therefore both -O2 modes.
+(def run-modes-o2opt (repo-dir alien tmp-dir label file extra opt-flags marker tally) (!io !fs-ro !exec !try)
+  (let* ((t1 (run-modes repo-dir alien label file extra marker
+                        (if (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1") nil (list 'o1 'o1gc)) tally))
+         (bin (sh/path-join tmp-dir (cat (sh/basename file) "_o2opt")))
+         (res (sh/exec-in-dir repo-dir nil
+                (append (list alien "-O2") (append extra (append opt-flags
+                                                                 (list "--lib-dir" "lib" "--file" file "--bin" bin)))) "")))
+    (if (or (not (fx= (at res 0) 0)) (not (sh/file-p bin)))
+      (let* ((out (cat (at res 1) (at res 2)))
+             (t2 (progn (print (cat "[FAIL] " label " -O2: build with " (str opt-flags) " exited "
+                                    (str (at res 0))))
+                        (if (fx> (len out) 0) (print (s/rstrip-nl out)) nil)
+                        (cons (car t1) (fx+ (cdr t1) 1))))
+             (t3 (progn (print (cat "[FAIL] " label " -O2 GC64K: -O2 build with " (str opt-flags) " failed"))
+                        (cons (car t2) (fx+ (cdr t2) 1)))))
+        t3)
+      (let ((t2 (run-marker-check repo-dir (cat label " -O2") (list bin "--call" "main") nil marker t1)))
+        (run-marker-check repo-dir (cat label " -O2 GC64K") (list bin "--call" "main" "--gc-size" "65536") nil marker t2)))))
 
 ;; Timing files that run alone. The pool runs more compiler threads than a CI runner has CPUs, so inside it these files
 ;; fail without any slowdown in the code. A file belongs here when a native CI run took it over its limit or a clock
@@ -4282,14 +4306,15 @@
             (list qemu bin "--call" "main" "--" "5000") nil "H2WS_HOSTILE_OK ALL_TESTS_PASSED" t1)
           t1)))))
 
-;; Compiles each named lib module with --caps none --strict-types -O2.
+;; Front-end checks each named lib module with --caps none --strict-types --check-only (no -O2 codegen here;
+;; -O2 codegen of every module is covered transitively by the suite --bin builds below). Unreached exports
+;; are still type/cap-checked.
 (def- scicomp-compiles ((repo-dir str) (alien str) (tmp-dir str) (mods (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
   (if (null mods)
     tally
     (scicomp-compiles repo-dir alien tmp-dir (cdr mods)
-      (run-marker-check repo-dir (cat (car mods) " compiles with --caps none --strict-types -O2")
-        (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path (car mods))
-              "--bin" (sh/path-join tmp-dir (cat (car mods) "_core")))
+      (run-marker-check repo-dir (cat (car mods) " compiles with --caps none --strict-types (--check-only)")
+        (list alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" (lib-mod-path (car mods)))
         nil nil tally))))
 
 ;; Trimmed stdout of one digest run, or "" when it failed.
@@ -6551,29 +6576,28 @@
       (ra run-modes "peg_r76 UTF-8-safe quote clipping, missing-arrow quote, literal step overrun --strict-types --caps try"
         "tests/stdlib/text/peg_r76_regress_test.aln" ("--strict-types" "--caps" "try") "PEG_R76_OK ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "peg_r76" "tests/stdlib/text/peg_r76_regress_test.aln" "try")))
-    ;; Section scicomp: zero-caps strict compiles of num.sparse, num.ode and num.interp and their submodules, the pure
-    ;; suite in every mode and on AArch64, the hostile fuzz, the cross-build digest parity and the live SciPy oracle.
+    ;; Section scicomp: per-module --caps none --strict-types front-end checks (unreached exports still
+    ;; type/cap-checked; -O2 codegen covered transitively by the suite builds below), the pure suite in every
+    ;; mode and on AArch64, the hostile fuzz, the cross-build digest parity and the live SciPy oracle.
+    ;; The -O2 suite builds carry the --opt-notes --fail-on-opt-fallback gates for poisson-fill, the 4 sparse
+    ;; and 8 interp_quad kernels instead of duplicate -O2 --check-only builds.
     (sec "scicomp" '((rat scicomp-compiles
                        ("num.sparse" "num.sparse_core" "num.sparse_spmm" "num.sparse_iter" "num.ode" "num.ode_core" "num.ode_rk" "num.ode_stiff" "num.interp"
                          "num.interp_spline" "num.interp_grid" "num.interp_quad"))
-      (r run-marker-check "sparse_core poisson-fill -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "num.sparse_core/poisson-fill" "--lib-dir" "lib" "--file" "lib/num/sparse_core.aln") nil nil)
-      (r run-marker-check "scicomp sparse hot kernels -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "num.sparse/i32-sub-diff"
-          "--opt-notes-fn" "num.sparse/i32-or-all" "--opt-notes-fn" "num.sparse/stencil5-neg1" "--opt-notes-fn" "num.sparse/fast-spmv-par-into"
-          "--lib-dir" "lib" "--file" "tests/stdlib/math/scicomp_test.aln") nil nil)
-      (r run-marker-check "scicomp interp_quad hot kernels -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "num.interp_quad/quad-hdr-finish!" "--opt-notes-fn" "num.interp_quad/hdr-resum-both!" "--opt-notes-fn" "num.interp_quad/quad-hdr-set-out!"
-          "--opt-notes-fn" "num.interp_quad/gk15-floor-ra" "--opt-notes-fn" "num.interp_quad/quad-hdr-sift-down" "--opt-notes-fn"
-          "num.interp_quad/quad-hdr-sift-up" "--opt-notes-fn" "num.interp_quad/quad-hdr-st-fixup!" "--opt-notes-fn" "num.interp_quad/fill-xs-avx!"
-          "--lib-dir" "lib" "--file" "tests/stdlib/math/quad_avx_opt_test.aln") nil nil)
-      (ra run-modes "quad_avx_opt edge/boundary/sign/stall/NaN/Inf --strict-types --caps none" "tests/stdlib/math/quad_avx_opt_test.aln" strict
-        "QUAD_AVX_OPT_OK ALL_TESTS_PASSED QUAD_AVX_OPT_DIGEST=8976952723754457333" all)
+      (rat run-modes-o2opt "quad_avx_opt edge/boundary/sign/stall/NaN/Inf --strict-types --caps none" "tests/stdlib/math/quad_avx_opt_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "num.interp_quad/quad-hdr-finish!" "--opt-notes-fn"
+          "num.interp_quad/hdr-resum-both!" "--opt-notes-fn" "num.interp_quad/quad-hdr-set-out!" "--opt-notes-fn"
+          "num.interp_quad/gk15-floor-ra" "--opt-notes-fn" "num.interp_quad/quad-hdr-sift-down" "--opt-notes-fn"
+          "num.interp_quad/quad-hdr-sift-up" "--opt-notes-fn" "num.interp_quad/quad-hdr-st-fixup!" "--opt-notes-fn"
+          "num.interp_quad/fill-xs-avx!")
+        "QUAD_AVX_OPT_OK ALL_TESTS_PASSED QUAD_AVX_OPT_DIGEST=8976952723754457333")
       (rat run-pure-a64 "quad_avx_opt" "tests/stdlib/math/quad_avx_opt_test.aln")
       (rat run-pure-wasm32-compact "quad_avx_opt" "tests/stdlib/math/quad_avx_opt_test.aln")
-      (ra run-modes "scicomp --strict-types --caps none" "tests/stdlib/math/scicomp_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-o2opt "scicomp --strict-types --caps none" "tests/stdlib/math/scicomp_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "num.sparse/i32-sub-diff" "--opt-notes-fn"
+          "num.sparse/i32-or-all" "--opt-notes-fn" "num.sparse/stencil5-neg1" "--opt-notes-fn"
+          "num.sparse/fast-spmv-par-into" "--opt-notes-fn" "num.sparse_core/poisson-fill")
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "scicomp" "tests/stdlib/math/scicomp_test.aln")
       (ra run-modes "scicomp_regress adversarial-review regressions --strict-types --caps none" "tests/stdlib/math/scicomp_regress_test.aln" strict
         "SCICOMP_REGRESS_OK" all)
