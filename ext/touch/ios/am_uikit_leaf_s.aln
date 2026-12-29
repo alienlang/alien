@@ -7,15 +7,11 @@
 ;;; Every FP leaf stays flat (no FP value held across `call-leaf`) so x86-64 `--verify-ir` passes on all targets.
 
 ;; CGFloat points -> Q4 units with C `llround` (ties away from zero); NaN -> 0, out-of-range saturates to i32.
+;; Rounds in integers: d counts half units, truncated, so (d + (d < 0 ? 0 : 1)) >> 1 rounds a tie away from zero.
 (def am_uikit_s_q4 ((x f64)) -> i64
-  (let ((u f64 (f64* x 16.0)))
-    (if (= (f64-ne u u) 1) (return 0))
-    (if (= (f64-ge u 2147483647.0) 1) (return 2147483647))
-    (if (= (f64-le u -2147483648.0) 1) (return -2147483648))
-    (let* ((ti i64 (f64->i64 u)) (fr f64 (f64- u (i64->f64 ti))))
-      (if (= (f64-ge fr 0.5) 1) (return (+ ti 1)))
-      (if (= (f64-le fr -0.5) 1) (return (- ti 1)))
-      (return ti))))
+  (if (= (f64-ne x x) 1) (return 0))
+  (let ((d i64 (f64->i64 (f64-min (f64-max (f64* x 32.0) -4294967296.0) 4294967294.0))))
+    (return (sar (+ (+ d 1) (sar d 63)) 1))))
 
 ;; Font weight (100..900) -> index into {Light, Regular, Medium, Semibold, Bold, Heavy}.
 (def am_uikit_s_weight_idx ((w i64)) -> i64
@@ -40,18 +36,15 @@
 (def am_uikit_s_img_magic_ok ((d (slice u8))) -> i64
   (let ((n i64 (len d)) (off i64 8))
     (if (or (slice-null? d) (< n 16)) (return 0))
-    (if (and (= (at d 0) 255) (= (at d 1) 216) (= (at d 2) 255)) (return 1))
-    (if (not (and (= (at d 0) 137) (= (at d 1) 80) (= (at d 2) 78) (= (at d 3) 71)
-                  (= (at d 4) 13) (= (at d 5) 10) (= (at d 6) 26) (= (at d 7) 10)))
-      (return 0))
+    ;; Little-endian words: FF D8 FF, the 8-byte PNG signature, then a big-endian length and a type per chunk.
+    (let ((w i64 (load-u64 d 0)))
+      (if (= (bit-and w 16777215) 16767231) (return 1))
+      (if (!= w 727905341920923785) (return 0)))
     (while (<= 12 (- n off))
-      (let* ((clen i64 (bit-or (bit-or (shl (at d off) 24) (shl (at d (+ off 1)) 16))
-                               (bit-or (shl (at d (+ off 2)) 8) (at d (+ off 3)))))
-             (ty i64 (bit-or (bit-or (shl (at d (+ off 4)) 24) (shl (at d (+ off 5)) 16))
-                             (bit-or (shl (at d (+ off 6)) 8) (at d (+ off 7))))))
-        ;; Chunk types acTL / IDAT / IEND as big-endian u32.
-        (if (= ty 1633899596) (return 0))
-        (if (or (= ty 1229209940) (= ty 1229278788)) (return 1))
+      (let* ((w i64 (load-u64 d off)) (clen i64 (shr (bswap64 w) 32)) (ty i64 (shr w 32)))
+        ;; acTL / IDAT / IEND.
+        (if (= ty 1280598881) (return 0))
+        (if (or (= ty 1413563465) (= ty 1145980233)) (return 1))
         (if (> (+ clen 12) (- n off)) (return 0))
         (set! off (+ off (+ clen 12)))))
     (return 0)))
@@ -74,28 +67,25 @@
   (let* ((l f64 (ptr-load-f64 last 0)) (d f64 (f64* (f64- ts l) 1000000.0)))
     (ptr-put-f64! last 0 ts)
     (if (or (= (f64-gt l 0.0) 0) (= (f64-gt ts l) 0)) (return 8333))
-    (if (= (f64-lt d 1000.0) 1) (set! d 1000.0))
-    (if (= (f64-gt d 33333.0) 1) (set! d 33333.0))
-    (return (f64->i64 d))))
+    (return (f64->i64 (f64-min (f64-max d 1000.0) 33333.0)))))
 
 ;; Visual-prop animation plan. flags: 1=skip, 2=color/alpha, 4=reduce motion. out[3]={dur_s, stiffness, damping}.
 ;; Returns 0 apply immediately, 1 critically-shaped spring, 2 linear curve, 3 ease-in-out curve (-1 on NULL out).
 (def am_uikit_s_anim_plan ((dur_ms i64) (curve i64) (flags i64) (out (ptr f64 mut))) -> i64
   (if (ptr-null? out) (return -1))
-  (let ((ms i64 dur_ms) (c i64 curve) (color i64 (bit-and flags 2)))
+  (let ((ms i64 dur_ms) (color i64 (bit-and flags 2)))
     (if (or (!= (bit-and flags 1) 0) (<= ms 0)) (return 0))
     (if (!= (bit-and flags 4) 0)
       (progn (if (= color 0) (return 0)) (if (> ms 150) (set! ms 150))))
     (let ((dur f64 (f64/ (i64->f64 ms) 1000.0)))
       (ptr-put-f64! out 0 dur)
-      (if (and (!= color 0) (or (= c 2) (= c 3))) (set! c 1))
-      (if (or (= c 2) (= c 3))
-        (let* ((zeta f64 (if (= c 3) 0.62 0.86))
-               (omega f64 (f64/ (f64* 2.0 3.141592653589793) (f64-max 0.016 dur))))
+      ;; omega = 2 pi / max(0.016, dur); the damping is 2 zeta omega, with zeta 0.86 (curve 2) or 0.62 (3).
+      (if (and (= color 0) (or (= curve 2) (= curve 3)))
+        (let ((omega f64 (f64/ 6.283185307179586 (f64-max 0.016 dur))))
           (ptr-put-f64! out 1 (f64* omega omega))
-          (ptr-put-f64! out 2 (f64* (f64* 2.0 zeta) omega))
+          (ptr-put-f64! out 2 (f64* (if (= curve 3) 1.24 1.72) omega))
           (return 1)))
-      (return (if (= c 0) 2 3)))))
+      (return (if (= curve 0) 2 3)))))
 
 ;; Docked keyboard bottom occlusion in points: max(0, view_h - kb_y) when the frame spans the width and bottom.
 (def am_uikit_s_kb_inset ((view_w f64) (view_h f64) (kb_y f64) (kb_w f64) (kb_h f64)) -> f64
@@ -121,18 +111,14 @@
 (def am_uikit_s_nav_plan ((es (ptr u32)) (depth i64) (old_ids (ptr u32)) (old_n i64) (id_n i64) (sheets i64)) -> i64
   (if (or (< depth 0) (> depth 255) (< old_n 0) (< id_n old_n) (!= sheets 0)) (return 0))
   (if (or (and (> depth 0) (ptr-null? es)) (and (> old_n 0) (ptr-null? old_ids))) (return 0))
-  (let ((i i64 0) (lim i64 (if (< depth old_n) depth old_n)))
-    (while (< i lim)
-      (if (or (!= (ptr-load-u32 old_ids i) (ptr-load-u32 es (shl i 3)))
-              (!= (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255) 1))
+  (if (= old_n 0) (return 0))
+  (let ((i i64 0))
+    (while (< i depth)
+      (if (or (!= (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255) 1)
+              (and (< i old_n) (!= (ptr-load-u32 old_ids i) (ptr-load-u32 es (shl i 3)))))
         (return 0))
       (set! i (+ i 1)))
-    (if (> old_n depth) (return 2))
-    (if (= old_n 0) (return 0))
-    (while (< i depth)
-      (if (!= (bit-and (ptr-load-u32 es (+ (shl i 3) 2)) 255) 1) (return 0))
-      (set! i (+ i 1)))
-    (return 1)))
+    (return (if (> old_n depth) 2 1))))
 
 ;; ui_present plan for es[depth] (AmIosPresentation, as am_uikit_s_nav_plan) over the old_n current entries with screen
 ;; ids old_ids[0..min(old_n, 8)). flags: 1 host animations on, 2 native sheets eligible (UI v1 profile with a window),
@@ -165,16 +151,15 @@
 ;; `chrome:*` role -> id (bits 0..7: 1 root .. 11 heart_burst, 0 unknown) | traits: 0x100 owns background,
 ;; 0x200 owns border, 0x400 tinted (tab/chip active), 0x800 never clips, 0x1000 tap pop.
 (def am_uikit_s_chrome_bits ((r (slice u8))) -> i64
-  (let ((n i64 (len r)) (w0 i64 0) (w1 i64 0) (i i64 7))
+  (let ((n i64 (len r)) (w0 i64 0) (w1 i64 0))
     (if (or (slice-null? r) (< n 8) (> n 23)) (return 0))
     (if (not (and (= (at r 0) 99) (= (at r 1) 104) (= (at r 2) 114) (= (at r 3) 111)
                   (= (at r 4) 109) (= (at r 5) 101) (= (at r 6) 58)))
       (return 0))
-    (while (< i n)
-      (if (< i 15)
-        (set! w0 (bit-or w0 (shl (at r i) (shl (- i 7) 3))))
-        (set! w1 (bit-or w1 (shl (at r i) (shl (- i 15) 3)))))
-      (set! i (+ i 1)))
+    ;; The last eight bytes hold a whole short suffix, else its tail word; shift counts are modulo 64.
+    (progn
+      (set! w0 (shr (load-u64 r (- n 8)) (shl (- 7 n) 3)))
+      (if (> n 15) (progn (set! w1 w0) (set! w0 (load-u64 r 7)))))
     (let ((sl i64 (- n 7)))
       ;; Suffix words are little-endian ASCII ("root" = 0x746f6f72, ...).
       (if (and (= sl 4) (= w0 1953460082)) (return 2049))
@@ -192,8 +177,7 @@
 
 ;; Little-endian u32 of b[off..off + 4) (the caller bounds-checks off).
 (def- am_uikit_rd_u32 ((b (slice u8)) (off i64)) -> i64
-  (return (bit-or (bit-or (at b off) (shl (at b (+ off 1)) 8))
-                  (bit-or (shl (at b (+ off 2)) 16) (shl (at b (+ off 3)) 24)))))
+  (return (load-u32 b off)))
 
 ;; Match TouchKit: trim JSON whitespace, accept up to eight decimal digits, clamp at one day.
 ;; Invalid timers still need an asynchronous zero-delay receipt to retire their pending id.
@@ -211,10 +195,9 @@
 ;; Exact ASCII styles: light (also the TouchKit fallback), medium, heavy, selection.
 (def- am_uikit_haptic ((b (slice u8)) (p i64) (n i64)) -> i64
   (if (and (!= n 5) (!= n 6) (!= n 9)) (return 0))
-  (let ((i i64 0) (word i64 0))
-    (while (and (< i n) (< i 8))
-      (set! word (bit-or word (shl (at b (+ p i)) (* 8 i))))
-      (set! i (+ i 1)))
+  ;; The first min(n, 8) bytes, zero-extended, from two overlapping loads.
+  (let* ((k i64 (if (< n 8) (- n 4) 4))
+         (word i64 (bit-or (load-u32 b p) (shl (load-u32 b (+ p k)) (shl k 3)))))
     (cond
       ((and (= n 6) (= word 120351046788461)) (return 1))
       ((and (= n 5) (= word 521677137256)) (return 2))
@@ -232,16 +215,17 @@
     (if (= pos 0)
       (progn
         (if (< n 16) (return -1))
-        (ptr-put-i64! cur 5 (call-leaf am_uikit_rd_u32 b 12))
+        (ptr-put-i64! cur 5 (load-u32 b 12))
         (ptr-put-i64! cur 6 (call-leaf am_uikit_rd_u32 b 8))
         (ptr-put-i64! cur 0 16)
         (set! pos 16)))
     (if (<= (ptr-load-i64 cur 5) 0) (return -1))
     (ptr-put-i64! cur 5 (- (ptr-load-i64 cur 5) 1))
     (if (or (< pos 16) (> pos n) (> 8 (- n pos))) (return -1))
-    (let* ((eid i64 (call-leaf am_uikit_rd_u32 b pos))
-           (kind i64 (at b (+ pos 4)))
-           (plen i64 (bit-or (at b (+ pos 6)) (shl (at b (+ pos 7)) 8)))
+    (let* ((w i64 (load-u64 b pos))
+           (eid i64 (bit-and w 4294967295))
+           (kind i64 (bit-and (shr w 32) 255))
+           (plen i64 (shr w 48))
            (p i64 (+ pos 8)))
       (if (> plen (- n p)) (return -1))
       (ptr-put-i64! cur 0 (+ p plen))
@@ -269,22 +253,12 @@
         (rh i64 0))
     (while (< k 2)
       (if (= k 1) (set! v (if (and (!= max_lines 0) (= (f64-gt h cap) 1)) cap h)))
-      (let ((c f64 v)
-            (q i64 0))
-        (if (and (= (f64-eq (f64- v v) 0.0) 1) (= (f64-lt (f64-abs v) 4503599627370496.0) 1))
-          (let ((tf f64 (i64->f64 (f64->i64 v))))
-            (set! c (if (= (f64-gt v tf) 1) (f64+ tf 1.0) tf))))
-        (let ((u f64 (f64* c 16.0)))
-          (if (= (f64-ge u 2147483647.0) 1) (set! q 2147483647))
-          (if (= (f64-le u -2147483648.0) 1) (set! q -2147483648))
-          (if (and (= (f64-lt u 2147483647.0) 1) (= (f64-gt u -2147483648.0) 1))
-            (let* ((ti i64 (f64->i64 u))
-                   (fr f64 (f64- u (i64->f64 ti))))
-              (set! q
-                (cond
-                  ((= (f64-ge fr 0.5) 1) (+ ti 1))
-                  ((= (f64-le fr -0.5) 1) (- ti 1))
-                  (t ti))))))
+      (let ((q i64 0))
+        (if (= (f64-eq v v) 1)
+          ;; +-2^27 points is where Q4 saturates; below it a ceiled value times 16 is exact and never rounds.
+          (let* ((c f64 (f64-min (f64-max v -134217728.0) 134217728.0)) (ti i64 (f64->i64 c)))
+            (set! q (shl (+ ti (f64-gt c (i64->f64 ti))) 4))
+            (if (> q 2147483647) (set! q 2147483647))))
         (if (= k 0) (set! rw (if (< max_w q) max_w q)) (set! rh q)))
       (set! k (+ k 1)))
     (return (bit-or (shl (bit-and rw 4294967295) 32) (bit-and rh 4294967295)))))
@@ -293,15 +267,18 @@
 (def am_uikit_s_photo_key ((k (slice u8))) -> i64
   (let ((n i64 (len k)) (v i64 0) (i i64 6))
     (if (or (slice-null? k) (< n 7) (> n 15)) (return -1))
-    (if (not (and (= (at k 0) 112) (= (at k 1) 104) (= (at k 2) 111) (= (at k 3) 116)
-                  (= (at k 4) 111) (= (at k 5) 95)))
-      (return -1))
+    ;; "phot" and "oto_", little-endian.
+    (if (or (!= (load-u32 k 0) 1953458288) (!= (load-u32 k 2) 1601139823)) (return -1))
     (while (< i n)
       (let ((c i64 (at k i)))
         (if (or (< c 48) (> c 57)) (return -1))
         (set! v (+ (* v 10) (- c 48))))
       (set! i (+ i 1)))
     (return (bit-or (bit-or v (shl (- n 6) 32)) (if (and (>= n 8) (= (at k 6) 48)) 1099511627776 0)))))
+
+;; Small UIKit enum plans by sel, as rows of nibbles: x = 0..7 selects its nibble, and any other x shares the default at
+;; nibble 0. am_uikit_s_ui_enum spells out sel 2 and 5, whose values are wider.
+(const-table AM_ENUM_ROWS (array u32 7) (0x210 0x11111021 0 0x76490 0x11332101 0 0x22222712))
 
 ;; UIKit enum plans (values pinned by AMUIKitHost.m _Static_asserts). sel 0: AM text align -> NSTextAlignment;
 ;; 1: AM image fit -> UIViewContentMode; 2: AM_INPUT_* -> UIKeyboardType | secure << 8 | no-autocorrect << 9;
@@ -310,20 +287,16 @@
 ;; 6: AM_SHEET_DETENT_* -> 1 medium | 2 large | 4 select medium (unknown -> large). Unknown sel -> -1.
 (def am_uikit_s_ui_enum ((sel i64) (x i64)) -> i64
   (cond
-    ((= sel 0) (return (cond ((= x 1) 1) ((= x 2) 2) (t 0))))
-    ((= sel 1) (return (cond ((= x 1) 2) ((= x 2) 0) (t 1))))
     ((= sel 2)
      (return (cond ((= x 1) 519) ((= x 2) 4) ((= x 3) 10) ((= x 4) 768) (t 0))))
-    ((= sel 3) (return (cond ((= x 1) 9) ((= x 2) 4) ((= x 3) 6) ((= x 4) 7) (t 0))))
-    ((= sel 4) (return (cond ((= x 1) 0) ((= x 3) 2) ((or (= x 4) (= x 5)) 3) (t 1))))
     ((= sel 5)
      ;; dx/dy +-1024 as u16 two's complement: 0xFC00 = -1024, 0x0400 = 1024.
      (return (cond ((= x 2) (bit-or 1 (shl 64512 8)))
                    ((= x 4) (bit-or 3 (shl 64512 24)))
                    ((= x 8) (bit-or 4 (shl 1024 24)))
                    (t (bit-or 2 (shl 1024 8))))))
-    ((= sel 6) (return (cond ((= x 1) 1) ((= x 2) 7) (t 2))))
-    (t (return -1))))
+    ((or (< sel 0) (> sel 6)) (return -1)))
+  (return (bit-and (shr (table-ref AM_ENUM_ROWS sel) (if (u< x 8) (shl x 2) 0)) 15)))
 
 ;; UITextField edit revision: base = max(text_rev, local_rev) as u32. base >= AM_ROLLOVER_LIMIT - 2 -> -1 (reset);
 ;; UTF-8 length outside [0, min(UINT16_MAX, AM_EVENT_BUF_MAX_BYTES - AMEV hdr - rec hdr)] -> 0; else even
@@ -333,29 +306,26 @@
          (b i64 (bit-and local_rev 4294967295))
          (base i64 (if (> a b) a b)))
     (if (>= base 4294967038) (return -1))
-    (if (or (< len 0) (> len 65535) (> len 1048512)) (return 0))
+    (if (or (< len 0) (> len 65535)) (return 0))
     (return (bit-and (+ base 2) 4294967294))))
 
 ;; Non-chrome `a11y_role` -> trait row: 1 button, 2 image, 3 header, 4 link, 5 text, 6 progress/progressbar
 ;; (UpdatesFrequently), 7 search, 0 none. NULL or > 11 bytes -> 0. Words are little-endian ASCII.
 (def am_uikit_s_a11y_role ((s (slice u8))) -> i64
-  (let ((n i64 (len s)) (w0 i64 0) (w1 i64 0) (i i64 0))
+  (let ((n i64 (len s)))
     (if (or (slice-null? s) (< n 4) (> n 11)) (return 0))
-    (while (< i n)
-      (if (< i 8)
-        (set! w0 (bit-or w0 (shl (at s i) (shl i 3))))
-        (set! w1 (bit-or w1 (shl (at s i) (shl (- i 8) 3)))))
-      (set! i (+ i 1)))
-    (cond
-      ((and (= n 6) (= w0 121424974214498)) (return 1))
-      ((and (= n 5) (= w0 435526135145)) (return 2))
-      ((and (= n 6) (= w0 125779801367912)) (return 3))
-      ((and (= n 4) (= w0 1802398060)) (return 4))
-      ((and (= n 4) (= w0 1954047348)) (return 5))
-      ((and (= n 8) (= w0 8319104478719472240)) (return 6))
-      ((and (= n 11) (= w0 8319104478719472240) (= w1 7496034)) (return 6))
-      ((and (= n 6) (= w0 114776330036595)) (return 7))
-      (t (return 0)))))
+    ;; The first min(n, 8) bytes, zero-extended, from two overlapping loads.
+    (let* ((k i64 (if (< n 8) (- n 4) 4))
+           (w0 i64 (bit-or (load-u32 s 0) (shl (load-u32 s k) (shl k 3)))))
+      (cond
+        ((= n 6)
+         (return (cond ((= w0 121424974214498) 1) ((= w0 125779801367912) 3) ((= w0 114776330036595) 7) (t 0))))
+        ((= n 5) (return (if (= w0 435526135145) 2 0)))
+        ((= n 4) (return (cond ((= w0 1802398060) 4) ((= w0 1954047348) 5) (t 0))))
+        ;; "progress", alone or with a tail that ends in "sbar".
+        ((!= w0 8319104478719472240) (return 0))
+        ((or (= n 8) (and (= n 11) (= (load-u32 s 7) 1918984819))) (return 6))
+        (t (return 0))))))
 
 ;; Bit 0: VoiceOver stop. The rest is this subtree's weight in its parent: bit 1 forbids grouping by an ancestor,
 ;; bit 33 marks passive stops (text, icon label) that only a tappable ancestor may group. `nested` sums the child
@@ -419,12 +389,9 @@
 ;; Raw deep-link `absoluteString` split: requires the "https://" prefix and none of ?#%@:\ after it. Returns the
 ;; first '/' offset (host = [8, off)), the length when there is no path, or -1 to reject.
 (def am_uikit_s_deep_link ((r (slice u8))) -> i64
-  (let ((n i64 (len r)) (w0 i64 0) (i i64 0) (sl i64 -1))
+  (let ((n i64 (len r)) (i i64 8) (sl i64 -1))
     (if (or (slice-null? r) (< n 8)) (return -1))
-    (while (< i 8)
-      (set! w0 (bit-or w0 (shl (at r i) (shl i 3))))
-      (set! i (+ i 1)))
-    (if (!= w0 3400000511170344040) (return -1))
+    (if (!= (load-u64 r 0) 3400000511170344040) (return -1))
     (while (< i n)
       (let ((c i64 (at r i)))
         (if (or (= c 63) (= c 35) (= c 37) (= c 64) (= c 58) (= c 92)) (return -1))
@@ -499,29 +466,37 @@
        (return (bit-or 45 (shl 1 24))))
       (t (return -1)))))
 
+;; Phase-2 whole-point constants for io[0..7], one row per kind: slot 2 holds the horizontal inset of the title (kinds 1
+;; and 2), and am_uikit_pres_kids overwrites every slot that depends on the bounds.
+(const-table AM_PRES_KIDS (array u8 24)
+  (72 0 144 56 8 8 64 40
+   20 8 100 44 0 8 72 44
+   20 12 0 44 20 188 0 40))
+
 ;; ui_present child spec, phase 2 (io[0..1] = real container bounds W, H; io[2] = phase-1 alert width): io[0..3]
 ;; title label, io[4..7] dismiss button, io[8..11] presented body (0, top, W, max(0, H - top - bottom)).
 (def- am_uikit_pres_kids ((kind i64) (io (ptr f64 mut))) -> i64
   (let* ((w f64 (ptr-load-f64 io 0))
          (h f64 (ptr-load-f64 io 1))
          (aw f64 (f64- (ptr-load-f64 io 2) 40.0))
-         (bt f64 (if (= kind 3) 52.0 0.0))
-         (bh f64 (f64- (f64- h 56.0) bt))
-         (lw f64 (cond ((= kind 1) (f64- w 144.0)) ((= kind 2) (f64- w 100.0)) (t aw)))
-         (dx f64 (f64- w 80.0)))
+         (bh f64 (f64- h 56.0))
+         (row i64 (shl (- kind 1) 3))
+         (k i64 0))
     (if (or (< kind 1) (> kind 3)) (return -1))
-    (ptr-put-f64! io 0 (if (= kind 1) 72.0 20.0))
-    (ptr-put-f64! io 1 (cond ((= kind 1) 0.0) ((= kind 2) 8.0) (t 12.0)))
-    (ptr-put-f64! io 2 (if (and (!= kind 3) (= (f64-lt 0.0 lw) 0)) 0.0 lw))
-    (ptr-put-f64! io 3 (if (= kind 1) 56.0 44.0))
-    (ptr-put-f64! io 4 (cond ((= kind 1) 8.0) ((= kind 2) (if (= (f64-lt 0.0 dx) 1) dx 0.0)) (t 20.0)))
-    (ptr-put-f64! io 5 (if (= kind 3) 188.0 8.0))
-    (ptr-put-f64! io 6 (cond ((= kind 1) 64.0) ((= kind 2) 72.0) (t aw)))
-    (ptr-put-f64! io 7 (if (= kind 2) 44.0 40.0))
+    (while (< k 8)
+      (ptr-put-f64! io k (i64->f64 (table-ref AM_PRES_KIDS (+ row k))))
+      (set! k (+ k 1)))
+    (if (= kind 3)
+      (progn
+        (ptr-put-f64! io 2 aw)
+        (ptr-put-f64! io 6 aw)
+        (set! bh (f64- bh 52.0)))
+      (ptr-put-f64! io 2 (f64-max (f64- w (if (= kind 1) 144.0 100.0)) 0.0)))
+    (if (= kind 2) (ptr-put-f64! io 4 (f64-max (f64- w 80.0) 0.0)))
     (ptr-put-f64! io 8 0.0)
     (ptr-put-f64! io 9 56.0)
     (ptr-put-f64! io 10 w)
-    (ptr-put-f64! io 11 (if (= (f64-lt 0.0 bh) 1) bh 0.0))
+    (ptr-put-f64! io 11 (f64-max bh 0.0))
     (return 0)))
 
 ;; ui_present layout dispatcher: kind 1..3 runs the phase-1 card spec, kind | 16 the phase-2 child spec over a
@@ -570,15 +545,15 @@
          (h f64 (f32->f64 (ptr-load-f32 hr 3)))
          (r f64 (f32->f64 (ptr-load-f32 hr 4)))
          (o f64 (f32->f64 (ptr-load-f32 hr 5)))
-         (hw f64 (if (= (f64-lt 0.0 w) 1) w 0.0))
-         (hh f64 (if (= (f64-lt 0.0 h) 1) h 0.0))
-         (m f64 (if (= (f64-lt 1.0 o) 1) 1.0 o)))
+         (z f64 (bits->f64 0)) ;; 0.0, held in a register
+         (hw f64 (f64-max w z))
+         (hh f64 (f64-max h z)))
     (ptr-put-f64! out 0 hw)
     (ptr-put-f64! out 1 hh)
     (ptr-put-f64! out 2 (f64+ (f32->f64 (ptr-load-f32 hr 0)) (f64* hw 0.5)))
     (ptr-put-f64! out 3 (f64+ (f32->f64 (ptr-load-f32 hr 1)) (f64* hh 0.5)))
-    (ptr-put-f64! out 4 (if (= (f64-lt 0.0 r) 1) r 0.0))
-    (ptr-put-f64! out 5 (if (= (f64-lt 0.0 m) 1) m 0.0))
+    (ptr-put-f64! out 4 (f64-max r z))
+    (ptr-put-f64! out 5 (f64-max (f64-min 1.0 o) z))
     (return 0)))
 
 ;; applyFrame bounds + center over io[6]: in {layout x, y, w, h, safe top (0 unless presented)}, out {bounds w, h,
@@ -598,18 +573,18 @@
       (ptr-put-f64! io 1 h)
       (ptr-put-f64! io 2 (f64+ x (f64* w 0.5)))
       (ptr-put-f64! io 3 (f64+ y (f64* h 0.5)))
-      (ptr-put-f64! io 4 (if (= (f64-lt 0.0 mx) 1) mx 0.0))
-      (ptr-put-f64! io 5 (if (= (f64-lt 0.0 my) 1) my 0.0))
+      (ptr-put-f64! io 4 (f64-max mx 0.0))
+      (ptr-put-f64! io 5 (f64-max my 0.0))
       (return 0))))
 
 ;; am_uikit_build_transform operands of the AM_PROP translate / rotate / scale values: out[4] = {tx / 16, ty / 16,
 ;; (rot / 16) * (M_PI / 180) radians, scale / 256} as CGFloat. NULL out -> -1.
 (def am_uikit_s_xform ((tx i64) (ty i64) (rot i64) (sc i64) (out (ptr f64 mut))) -> i64
   (if (ptr-null? out) (return -1))
-  (ptr-put-f64! out 0 (f64/ (i64->f64 tx) 16.0))
-  (ptr-put-f64! out 1 (f64/ (i64->f64 ty) 16.0))
-  (ptr-put-f64! out 2 (f64* (f64/ (i64->f64 rot) 16.0) (f64/ 3.141592653589793 180.0)))
-  (ptr-put-f64! out 3 (f64/ (i64->f64 sc) 256.0))
+  (ptr-put-f64! out 0 (f64* (i64->f64 tx) 0.0625))
+  (ptr-put-f64! out 1 (f64* (i64->f64 ty) 0.0625))
+  (ptr-put-f64! out 2 (f64* (f64* (i64->f64 rot) 0.0625) (f64/ 3.141592653589793 180.0)))
+  (ptr-put-f64! out 3 (f64* (i64->f64 sc) 0.00390625))
   (return 0))
 
 ;; photoAssetCache() decoded-bitmap cost: trunc(w * h * scale * scale * 4) bytes (left-to-right, as the replaced
@@ -625,21 +600,17 @@
 (def am_uikit_s_q4_vec ((in (ptr f64)) (out (ptr u32 mut)) (n i64)) -> i64
   (if (or (< n 0) (> n 64)) (return -1))
   (if (and (> n 0) (or (ptr-null? in) (ptr-null? out))) (return -1))
-  (let ((i i64 0))
+  ;; bits->f64 keeps the bounds -2^32 and 2^32 - 2 (half units) and the scale 32 in registers across the loop.
+  (let ((i i64 0)
+        (lo f64 (bits->f64 -4472074429978902528))
+        (hi f64 (bits->f64 4751297606871678976))
+        (sc f64 (bits->f64 4629700416936869888)))
     (while (< i n)
-      (let ((u f64 (f64* (ptr-load-f64 in i) 16.0))
+      (let ((x f64 (ptr-load-f64 in i))
             (q i64 0))
-        (cond
-          ((= (f64-ne u u) 1) (set! q 0))
-          ((= (f64-ge u 2147483647.0) 1) (set! q 2147483647))
-          ((= (f64-le u -2147483648.0) 1) (set! q -2147483648))
-          (t
-           (let* ((ti i64 (f64->i64 u)) (fr f64 (f64- u (i64->f64 ti))))
-             (set! q
-               (cond
-                 ((= (f64-ge fr 0.5) 1) (+ ti 1))
-                 ((= (f64-le fr -0.5) 1) (- ti 1))
-                 (t ti))))))
+        (if (= (f64-eq x x) 1)
+          (let ((d i64 (f64->i64 (f64-min (f64-max (f64* x sc) lo) hi))))
+            (set! q (sar (+ (+ d 1) (sar d 63)) 1))))
         (ptr-put-u32! out i (bit-and q 4294967295)))
       (set! i (+ i 1)))
     (return n)))
@@ -652,11 +623,9 @@
   (if (ptr-null? st) (return -1))
   (let* ((e i64 (bit-and ep 4294967295))
          (seq i64 (if (= e (bit-and (ptr-load-i64 st 0) 4294967295)) (bit-and (ptr-load-i64 st 1) 4294967295) 0))
-         (d i64 (cond
-                  ((and (< vh 0) (> ch (+ 9223372036854775807 vh))) 9223372036854775807)
-                  ((and (> vh 0) (< ch (+ (- -9223372036854775807 1) vh))) (- -9223372036854775807 1))
-                  (t (- ch vh))))
-         (hi i64 (if (> d 0) d 0)))
+         (d i64 (- ch vh))
+         ;; With ch > vh the exact difference is positive, so a negative d is an overflow.
+         (hi i64 (cond ((<= ch vh) 0) ((< d 0) 9223372036854775807) (t d))))
     (ptr-put-i64! st 0 e)
     (ptr-put-i64! st 1 seq)
     (if (>= seq 4294967039) (return -1))
@@ -682,10 +651,13 @@
 ;; sync blur layout. A shadow color also applies the radius and offset. Bad id / dark flag or NULL out -> -1.
 (def am_uikit_s_chrome_style ((id i64) (dark i64) (out (ptr f64 mut))) -> i64
   (if (or (ptr-null? out) (< id 1) (> id 11) (< dark 0) (> dark 1)) (return -1))
-  (let ((k i64 1))
-    (while (< k 7)
-      (ptr-put-f64! out k 0.0)
-      (set! k (+ k 1)))
+  (let ((z f64 (bits->f64 0))) ;; 0.0, held in a register
+    (ptr-put-f64! out 1 z)
+    (ptr-put-f64! out 2 z)
+    (ptr-put-f64! out 3 z)
+    (ptr-put-f64! out 4 z)
+    (ptr-put-f64! out 5 z)
+    (ptr-put-f64! out 6 z)
     (ptr-put-f64! out 0 (if (= id 5) 0.15 1.0))
     (cond
       ((= id 1) (return 32768))
@@ -711,8 +683,8 @@
        ;; Shadowed: 3 tabbar (black .14 / 14 / 4), 9 fab (systemBlue .30 / 10 / 4), 10 light card (black .06 / 10 / 3,
        ;; border w 0), 11 heart_burst (black .42 / 10 / 4).
        (ptr-put-f64! out 3 (cond ((= id 3) 0.14) ((= id 9) 0.30) ((= id 10) 0.06) (t 0.42)))
-       (ptr-put-f64! out 4 (if (= id 3) 14.0 10.0))
-       (ptr-put-f64! out 5 (if (= id 10) 3.0 4.0))
+       (ptr-put-f64! out 4 (i64->f64 (if (= id 3) 14 10)))
+       (ptr-put-f64! out 5 (i64->f64 (if (= id 10) 3 4)))
        (return
          (cond
            ((= id 3) (bit-or (bit-or 1 (shl 6 6)) (bit-or (shl 1 9) (bit-or 4096 (bit-or 32768 65536)))))
@@ -734,29 +706,27 @@
          (si i64 (bit-and (shr w 24) 255))
          (hi i64 (shl si 1))
          (v i64 (ptr-load-u32 rec 2))
-         (sv i64 (if (>= v 2147483648) (- v 4294967296) v))
+         (sv i64 (sar (shl v 32) 32))
          (mask i64 (ptr-load-i64 st 0))
-         (bit i64 (if (< si 64) (shl 1 si) 0))
-         (hero i64 (if (= (bit-and mask bit) 0) 0 1)))
-    (ptr-put-i64! st 1
-      (if (< si 64) (bit-or (ptr-load-u16 hs hi) (shl (ptr-load-u16 hs (+ hi 1)) 16)) 65535))
-    (if (and (!= (bit-and (shr w 16) 255) 0) (< si 64))
+         (bit i64 (if (< si 64) (shl 1 si) 0)))
+    (if (= bit 0) (ptr-put-i64! st 1 65535)
       (progn
-        (ptr-put-u16! hs hi 65535)
-        (ptr-put-u16! hs (+ hi 1) 0)
-        (ptr-put-i64! st 0 (bit-and mask (bit-xor bit -1)))))
+        (ptr-put-i64! st 1 (bit-or (ptr-load-u16 hs hi) (shl (ptr-load-u16 hs (+ hi 1)) 16)))
+        (if (!= (bit-and (shr w 16) 255) 0)
+          (progn
+            (ptr-put-u16! hs hi 65535)
+            (ptr-put-u16! hs (+ hi 1) 0)
+            (ptr-put-i64! st 0 (bit-and mask (bit-xor bit -1)))))))
     (cond
       ((= kind 8)
-       (let ((a f64 (f64/ (i64->f64 sv) 256.0)))
-         (ptr-put-f64! dv 0 (cond ((= (f64-lt a 0.0) 1) 0.0) ((= (f64-gt a 1.0) 1) 1.0) (t a)))
-         (return 1)))
+       (ptr-put-f64! dv 0 (f64-max (f64-min (f64* (i64->f64 sv) 0.00390625) 1.0) 0.0))
+       (return 1))
       ((= kind 5)
-       (let ((r f64 (f64/ (i64->f64 sv) 16.0)))
-         (ptr-put-f64! dv 0 (if (= (f64-lt r 0.0) 1) 0.0 r))
-         (return 2)))
+       (ptr-put-f64! dv 0 (f64-max (f64* (i64->f64 sv) 0.0625) 0.0))
+       (return 2))
       ((= kind 23) (ptr-put-u32! xf 0 (if (< sv 1) 1 v)) (return 3))
       ((and (>= kind 24) (<= kind 26)) (ptr-put-u32! xf (- kind 23) v) (return 3))
-      ((and (= kind 32) (= hero 1)) (ptr-put-f64! dv 0 (f64/ (i64->f64 sv) 256.0)) (return 4))
+      ((and (= kind 32) (!= (bit-and mask bit) 0)) (ptr-put-f64! dv 0 (f64* (i64->f64 sv) 0.00390625)) (return 4))
       (t (return 0)))))
 
 ;; AmViewKind traits and ui_create plan (values pinned by AMUIKitHost.m _Static_asserts): 1 font-bearing (text,
@@ -821,16 +791,14 @@
     ((= op 1)
      (let ((i i64 0))
        (while (< i 33)
-         (ptr-put-u32! st i
-           (cond
-             ((or (= i 2) (= i 8)) 255)
-             ((= i 3) 224)
-             ((= i 4) 400)
-             ((= i 11) 1)
-             ((= i 21) 2)
-             ((= i 23) 256)
-             (t 0)))
+         (ptr-put-u32! st i (cond ((= i 21) 2) (t 0)))
          (set! i (+ i 1))))
+     (ptr-put-u32! st 2 255)
+     (ptr-put-u32! st 3 224)
+     (ptr-put-u32! st 4 400)
+     (ptr-put-u32! st 8 255)
+     (ptr-put-u32! st 11 1)
+     (ptr-put-u32! st 23 256)
      (return 0))
     ((= op 3)
      (return (if (and (= (ptr-load-u32 st 23) 256) (= (ptr-load-u32 st 24) 0) (= (ptr-load-u32 st 25) 0)
@@ -860,8 +828,9 @@
   (if (= op 0)
     (let ((i i64 0))
       (while (< i 128)
-        (ptr-put-u16! hs i (if (= (bit-and i 1) 0) 65535 0))
-        (set! i (+ i 1)))
+        (ptr-put-u16! hs i 65535)
+        (ptr-put-u16! hs (+ i 1) 0)
+        (set! i (+ i 2)))
       (ptr-put-i64! st 0 0)
       (return 0)))
   (if (ptr-null? h) (return -1))
@@ -879,20 +848,32 @@
 ;; 2 set the scale now | 4 animate to the target scale (0 none); NULL out or a bad phase -> -1.
 (def am_uikit_s_press_plan ((phase i64) (flags i64) (out (ptr f64 mut))) -> i64
   (if (or (ptr-null? out) (< phase 0) (> phase 2)) (return -1))
-  (let ((rm i64 (bit-and flags 1)) (app i64 (bit-and flags 2)) (op i64 (bit-and flags 4)) (a i64 0))
-    (ptr-put-f64! out 0 (if (= phase 0) 0.65 1.0))
-    (ptr-put-f64! out 1 (if (= phase 2) 0.94 1.0))
-    (ptr-put-f64! out 2 (if (= phase 0) 0.96 1.0))
-    (ptr-put-f64! out 3 (if (= phase 0) 0.09 0.24))
-    (ptr-put-f64! out 4 (cond ((= phase 0) 0.0) ((= phase 1) 0.72) (t 0.65)))
-    (ptr-put-f64! out 5 (cond ((= phase 0) 0.0) ((= phase 1) 0.4) (t 0.5)))
+  (let ((rm i64 (bit-and flags 1)) (app i64 (bit-and flags 2)) (op i64 (bit-and flags 4)) (a i64 0) (go i64 4)
+        (one f64 (bits->f64 4607182418800017408))) ;; 1.0, held in a register
+    (ptr-put-f64! out 0 one)
+    (ptr-put-f64! out 1 one)
+    (ptr-put-f64! out 2 one)
+    (ptr-put-f64! out 3 0.24)
     (cond
-      ((= phase 0) (if (!= rm 0) (return (if (= op 0) 1 0))))
+      ((= phase 0)
+       (ptr-put-f64! out 0 0.65)
+       (ptr-put-f64! out 2 0.96)
+       (ptr-put-f64! out 3 0.09)
+       (ptr-put-f64! out 4 0.0)
+       (ptr-put-f64! out 5 0.0)
+       (if (!= rm 0) (return (if (= op 0) 1 0))))
       ((= phase 1)
+       (ptr-put-f64! out 4 0.72)
+       (ptr-put-f64! out 5 0.4)
        (if (and (= op 0) (!= (bit-and flags 8) 0)) (set! a 1))
        (if (!= rm 0) (return (if (= app 0) (bit-or a 2) a))))
-      (t (if (or (= (bit-and flags 16) 0) (!= rm 0)) (return 0))))
-    (return (if (!= app 0) a (bit-or a (if (= phase 2) 6 4))))))
+      (t
+       (ptr-put-f64! out 1 0.94)
+       (ptr-put-f64! out 4 0.65)
+       (ptr-put-f64! out 5 0.5)
+       (if (or (= (bit-and flags 16) 0) (!= rm 0)) (return 0))
+       (set! go 6)))
+    (return (if (!= app 0) a (bit-or a go)))))
 
 ;; Read press eligibility from the committed props and the post-event node (image or tap-pop chrome).
 ;; f: reduce motion 1, transform animation 2, non-unit alpha 8. ps[33] and out[6] must be disjoint.
@@ -914,10 +895,10 @@
   (ptr-put-f64! out 0 (if (= ev 17) 2.0 1.0))
   (ptr-put-f64! out 1 0.5)
   (ptr-put-f64! out 2 8.0)
+  (ptr-put-f64! out 6 8.0)
   (ptr-put-f64! out 3 2.0)
   (ptr-put-f64! out 4 1.0)
   (ptr-put-f64! out 5 4.0)
-  (ptr-put-f64! out 6 8.0)
   ;; The kind_bits_v2 call comes last: no pointer or FP value stays live across call-leaf (x86-64 --verify-ir).
   (let ((tap i64 (if (= ev 2) (bit-and (call-leaf am_uikit_s_kind_bits_v2 kind) 8) 0)))
     (cond
@@ -947,34 +928,22 @@
 (def- am_uikit_vel_at ((gv (ptr f64)) (k i64)) -> i64
   (let ((v f64 (ptr-load-f64 gv k)) (r i64 0))
     (if (= (f64-eq (f64- v v) 0.0) 1)
-      (let* ((c f64 (cond ((= (f64-lt v -32767.0) 1) -32767.0) ((= (f64-gt v 32767.0) 1) 32767.0) (t v)))
-             (ti i64 (f64->i64 c))
-             (fr f64 (f64- c (i64->f64 ti))))
-        (set! r (cond ((= (f64-ge fr 0.5) 1) (+ ti 1)) ((= (f64-le fr -0.5) 1) (- ti 1)) (t ti)))))
+      (let ((d i64 (f64->i64 (f64-min (f64-max (f64+ v v) -65534.0) 65534.0))))
+        (set! r (sar (+ (+ d 1) (sar d 63)) 1))))
     (return (bit-and r 65535))))
 
 ;; Pinch scale Q8: a begin stores clampFinite(gv[6], 0.01, 1000, 1) as the start scale gv[7] and pins 1.0;
-;; else gv[6] / start with both clamped to [0.01, 1000] (non-finite scale -> start, start -> 1). Q8 clamps [16, 4096].
+;; else gv[6] / start with both clamped to [0.01, 1000] (non-finite scale -> 1.0, start -> 1). Q8 clamps [16, 4096].
 (def- am_uikit_pinch_at ((gv (ptr f64 mut)) (begin i64)) -> i64
-  (let ((st f64 (ptr-load-f64 gv 7)) (sc f64 (ptr-load-f64 gv 6)) (rel f64 1.0))
-    (if (!= begin 0)
-      (progn
-        (set! st (cond ((= (f64-eq (f64- sc sc) 0.0) 0) 1.0) ((= (f64-lt sc 0.01) 1) 0.01)
-                       ((= (f64-gt sc 1000.0) 1) 1000.0) (t sc)))
-        (ptr-put-f64! gv 7 st)))
-    (if (= (f64-eq (f64- st st) 0.0) 0) (set! st 1.0))
-    (if (= (f64-lt st 0.01) 1) (set! st 0.01))
-    (if (= (f64-gt st 1000.0) 1) (set! st 1000.0))
-    (if (= (f64-eq (f64- sc sc) 0.0) 0) (set! sc st))
-    (if (= (f64-lt sc 0.01) 1) (set! sc 0.01))
-    (if (= (f64-gt sc 1000.0) 1) (set! sc 1000.0))
-    (if (= begin 0) (set! rel (f64/ sc st)))
-    (let ((u f64 (f64* rel 256.0)))
-      (if (= (f64-eq (f64- u u) 0.0) 0) (set! u 256.0))
-      (if (= (f64-lt u 16.0) 1) (set! u 16.0))
-      (if (= (f64-gt u 4096.0) 1) (set! u 4096.0))
-      (let* ((ti i64 (f64->i64 u)) (fr f64 (f64- u (i64->f64 ti))) (r i64 (if (= (f64-ge fr 0.5) 1) (+ ti 1) ti)))
-        (return r)))))
+  (let* ((st f64 (ptr-load-f64 gv 7))
+         (sc f64 (ptr-load-f64 gv 6))
+         (fin i64 (f64-eq (f64- sc sc) 0.0))
+         (c f64 (f64-min (f64-max sc 0.01) 1000.0)))
+    (if (!= begin 0) (ptr-put-f64! gv 7 (if (= fin 1) c 1.0)))
+    (if (or (!= begin 0) (= fin 0)) (return 256))
+    (set! st (if (= (f64-eq (f64- st st) 0.0) 1) (f64-min (f64-max st 0.01) 1000.0) 1.0))
+    (let ((d i64 (f64->i64 (f64-min (f64-max (f64* (f64/ c st) 512.0) 32.0) 8192.0))))
+      (return (shr (+ d 1) 1)))))
 
 ;; Stores the AMEV record args {a0, a1, a2, a4} (low 32 bits each) into q[0..3].
 (def- am_uikit_args4 ((q (ptr u32 mut)) (a0 i64) (a1 i64) (a2 i64) (a4 i64)) -> i64
@@ -1038,18 +1007,14 @@
 
 ;; Saturating a + b (no signed-overflow wrap).
 (def- am_uikit_sat_add ((a i64) (b i64)) -> i64
-  (cond
-    ((and (> b 0) (> a (- 9223372036854775807 b))) (return 9223372036854775807))
-    ((and (< b 0) (< a (- (- -9223372036854775807 1) b))) (return (- -9223372036854775807 1)))
-    (t (return (+ a b)))))
+  (let ((s i64 (+ a b)))
+    (return (if (< (bit-and (bit-xor a s) (bit-xor b s)) 0) (bit-xor (sar a 63) 9223372036854775807) s))))
 
 ;; clamp(base + off, 0, max(0, content - viewport)) with exact saturating arithmetic (scroll offset -> logical y map).
 (def- am_uikit_clamp_y ((base i64) (off i64) (content i64) (vp i64)) -> i64
-  (let* ((hi0 i64 (cond
-                    ((and (< vp 0) (> content (+ 9223372036854775807 vp))) 9223372036854775807)
-                    ((and (> vp 0) (< content (+ (- -9223372036854775807 1) vp))) (- -9223372036854775807 1))
-                    (t (- content vp))))
-         (hi i64 (if (> hi0 0) hi0 0))
+  (let* ((d i64 (- content vp))
+         ;; With content > vp the exact difference is positive, so a negative d is an overflow.
+         (hi i64 (cond ((<= content vp) 0) ((< d 0) 9223372036854775807) (t d)))
          (y i64 (call-leaf am_uikit_sat_add base off)))
     (return (cond ((< y 0) 0) ((> y hi) hi) (t y)))))
 
@@ -1138,11 +1103,10 @@
          (ih i64 (bit-and (ptr-load-i64 w 2) 4294967295))
          (n i64 (bit-and (- (bit-and (shr w1 32) 4294967295) (bit-and w1 4294967295)) 4294967295))
          (span i64 (* n (if (>= ih 2147483648) (- ih 4294967296) ih)))
-         (v0 i64 (bit-and (shr a 8) 4294967295))
-         (vp i64 (if (>= v0 2147483648) (- v0 4294967296) v0))
+         (vp i64 (sar (shl a 24) 32))
          (y i64 (call-leaf am_uikit_clamp_y base oy ch vp))
          (ye i64 (call-leaf am_uikit_sat_add y vp))
-         (ns i64 (cond ((< y 0) 0) ((> y ch) ch) (t y)))
+         (ns i64 (if (> y ch) ch y))
          (ne i64 (cond ((< ye 0) 0) ((> ye ch) ch) (t ye)))
          (be i64 (call-leaf am_uikit_sat_add base sp))
          (we i64 (call-leaf am_uikit_sat_add org span)))
@@ -1226,10 +1190,7 @@
       (set! nd (+ nd 1)))
     (let* ((n i64 (+ 6 (if (> pad nd) pad nd))) (i i64 (- n 1)) (x i64 v))
       (if (or (> pad 15) (> n (len out))) (return -1))
-      (put! out 0 112)
-      (put! out 1 104)
-      (put! out 2 111)
-      (put! out 3 116)
+      (put-u32! out 0 1953458288)
       (put! out 4 111)
       (put! out 5 95)
       (while (>= i 6)
@@ -1279,30 +1240,26 @@ expand=arrow.up.left.and.arrow.down.right
     (if (or (slice-null? out) (< n 0) (and (> n 0) (slice-null? name)) (< burst 0) (> burst 1)) (return -1))
     (while (and (< i tn) (< vs 0))
       (let ((e i64 i) (k i64 0))
-        (while (and (< e tn) (!= (at AM_SF_TAB e) 10)) (set! e (+ e 1)))
+        (while (!= (at AM_SF_TAB e) 10) (set! e (+ e 1))) ;; every row ends in LF
         (while (and (< k n) (< (+ i k) e) (= (at AM_SF_TAB (+ i k)) (at name k))) (set! k (+ k 1)))
         ;; A row matches only when all n name bytes equal its key and the next table byte is the '=' separator.
         (if (and (= k n) (< (+ i n) e) (= (at AM_SF_TAB (+ i n)) 61))
           (progn (set! vs (+ (+ i n) 1)) (set! sl (- e vs))))
         (set! i (+ e 1))))
     (if (or (> sl 247) (> (+ sl 8) (len out))) (return -1))
-    (put! out 0 115)
-    (put! out 1 102)
+    (put-u16! out 0 26227)
     (put! out 2 58)
     (while (< j sl)
       (put! out (+ 3 j) (if (< vs 0) (at name j) (at AM_SF_TAB (+ vs j))))
       (set! j (+ j 1)))
     (let* ((p i64 (+ 3 sl))
-           (fill i64 (if (and (>= sl 5) (= (at out (- p 5)) 46) (= (at out (- p 4)) 102) (= (at out (- p 3)) 105)
-                              (= (at out (- p 2)) 108) (= (at out (- p 1)) 108))
+           (fill i64 (if (and (>= sl 5) (= (at out (- p 5)) 46) (= (load-u32 out (- p 4)) 1819044198))
                        1
                        0))
            (pt i64 (if (= burst 1) 68 20))
            (wt i64 (+ 5 fill)))
-      (put! out p 58)
-      (put! out (+ p 1) (+ 48 (/ pt 10)))
-      (put! out (+ p 2) (+ 48 (mod pt 10)))
-      (put! out (+ p 3) 58)
+      ;; ":68:" or ":20:", little-endian.
+      (put-u32! out p (if (= burst 1) 976762426 976237114))
       (put! out (+ p 4) (+ 48 wt))
       (return (bit-or (bit-or (+ p 5) (shl sl 8)) (bit-or (shl wt 16) (shl pt 24)))))))
 
@@ -1314,16 +1271,19 @@ expand=arrow.up.left.and.arrow.down.right
 ;; -1 on a NULL o, flags outside 0..7 or tx outside 0..255.
 (def am_uikit_s_nav_anim ((flags i64) (tx i64) (width f64) (o (ptr f64 mut))) -> i64
   (if (or (ptr-null? o) (< flags 0) (> flags 7) (< tx 0) (> tx 255)) (return -1))
-  (let ((k i64 0) (pop i64 (bit-and flags 1)) (par f64 (f64* (f64-neg width) 0.24)))
+  (let ((k i64 2) (pop i64 (bit-and flags 1)) (par f64 (f64* (f64-neg width) 0.24))
+        (z f64 (bits->f64 0))) ;; 0.0, held in a register
+    (ptr-put-f64! o 0 1.0)
+    (ptr-put-f64! o 1 1.0)
     (while (< k 11)
-      (ptr-put-f64! o k (if (< k 2) 1.0 0.0))
+      (ptr-put-f64! o k z)
       (set! k (+ k 1)))
     (if (or (!= (bit-and flags 6) 0) (= tx 0)) (return 0))
     (ptr-put-f64! o 6 (cond ((= pop 1) 0.30) ((= tx 1) 0.22) (t 0.34)))
     (ptr-put-f64! o 7 (cond ((= pop 1) 0.94) ((= tx 1) 0.0) (t 0.92)))
     (cond
       ((and (= pop 0) (= tx 1))
-       (ptr-put-f64! o 0 0.0)
+       (ptr-put-f64! o 0 z)
        (return (bit-or (bit-or 1 2) (bit-or 32 256))))
       ((= pop 0)
        (ptr-put-f64! o 2 width)
@@ -1333,7 +1293,7 @@ expand=arrow.up.left.and.arrow.down.right
        (ptr-put-f64! o 10 -6.0)
        (return (bit-or (bit-or 1 4) (bit-or 8 (bit-or 64 128)))))
       ((= tx 1)
-       (ptr-put-f64! o 1 0.0)
+       (ptr-put-f64! o 1 z)
        (return (bit-or 1 (bit-or 32 128))))
       (t
        (ptr-put-f64! o 3 width)
@@ -1493,12 +1453,16 @@ expand=arrow.up.left.and.arrow.down.right
   (ptr-put-f64! st 4 (f64* (ptr-load-f64 st 4) alpha))
   (if (or (!= (bit-and flags 1) 0) (= (f64-gt (ptr-load-f64 st 4) 0.01) 0)) (return -1))
   (if (!= (bit-and flags 2) 0)
-    (let* ((x f64 (if (= (f64-gt (ptr-load-f64 anc 0) (ptr-load-f64 st 0)) 1) (ptr-load-f64 anc 0) (ptr-load-f64 st 0)))
-           (y f64 (if (= (f64-gt (ptr-load-f64 anc 1) (ptr-load-f64 st 1)) 1) (ptr-load-f64 anc 1) (ptr-load-f64 st 1)))
-           (r0 f64 (f64+ (ptr-load-f64 st 0) (ptr-load-f64 st 2)))
-           (r1 f64 (f64+ (ptr-load-f64 anc 0) (ptr-load-f64 anc 2)))
-           (b0 f64 (f64+ (ptr-load-f64 st 1) (ptr-load-f64 st 3)))
-           (b1 f64 (f64+ (ptr-load-f64 anc 1) (ptr-load-f64 anc 3))))
+    (let* ((sx f64 (ptr-load-f64 st 0))
+           (ax f64 (ptr-load-f64 anc 0))
+           (sy f64 (ptr-load-f64 st 1))
+           (ay f64 (ptr-load-f64 anc 1))
+           (x f64 (if (= (f64-gt (ptr-load-f64 anc 0) (ptr-load-f64 st 0)) 1) ax sx))
+           (y f64 (f64-max ay sy))
+           (r0 f64 (f64+ sx (ptr-load-f64 st 2)))
+           (r1 f64 (f64+ ax (ptr-load-f64 anc 2)))
+           (b0 f64 (f64+ sy (ptr-load-f64 st 3)))
+           (b1 f64 (f64+ ay (ptr-load-f64 anc 3))))
       (ptr-put-f64! st 0 x)
       (ptr-put-f64! st 1 y)
       (ptr-put-f64! st 2 (f64- (if (= (f64-lt r1 r0) 1) r1 r0) x))
