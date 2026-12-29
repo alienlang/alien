@@ -132,6 +132,9 @@
     "      ((not (fx= (byte e-list 18) 62)) (error \"r16: bad x64 e_machine\"))\n"
     "      ((not (fx= (byte e-a64 18) 183)) (error \"r16: bad a64 e_machine\"))\n"
     "      ((fx< (string-find e-glob g-code 0) 0) (error \"r16: a64 pair did not reach the global-only symbol\"))\n"
+    ;; The writer sorts the byte ranges that must stay in .data. Four ranges, two with the same start, need every merge step.
+    "      ((not (equal (xa-obj-ro-sort-pins (list (list (cons 8 12)) (list (cons 0 4)) (list (cons 8 9)) (list (cons 4 6))))\n"
+    "                   (list (cons 0 4) (cons 4 6) (cons 8 12) (cons 8 9)))) (error \"r16: pinned data ranges are not sorted\"))\n"
     "      (t \"R16_ELF_STREAM_UNIT_OK\"))))\n"
     "(def r16-dup-str (s k)\n"
     "  (if (fx<= k 0) s (r16-dup-str (cat s s) (fx- k 1))))\n"
@@ -275,7 +278,8 @@
          (base-src (cat dws-stubs (read-file "src/ir/xa_ir_asm.aln") "\n" (read-file "src/ir/xa_ir_asm_enc.aln") "\n"
                         (read-file "src/ir/xa_ir_asm_enc_p3.aln") "\n"
                         (read-file "src/obj/xa_obj_elf.aln") "\n"
-                        (def-text (read-file "src/obj/xa_obj_fs_static.aln") "xa-obj-elf-add-glob-text-locs")))
+                        (def-text (read-file "src/obj/xa_obj_fs_static.aln") "xa-obj-elf-add-glob-text-locs") "\n"
+                        (def-text (read-file "src/comp/xa_comp_modexp_x64.aln") "xa-qs-pair-merge-asc")))
          (_w (write-file unit-src
                (cat base-src "\n" (elf-unit-script-body)
                     "\n(def main () !io (print (r16-check-elf-stream)) 0)\n"
