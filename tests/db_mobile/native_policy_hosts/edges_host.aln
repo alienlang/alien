@@ -1,0 +1,271 @@
+;;; tests/db_mobile/native_policy_hosts/edges_host.aln -- Limits of the core leaves and of three calls of adm_core.c.
+;;;
+;;; The runner compiles the unmodified core at -O0 and makes deliver_pump_resp global with objcopy. The leaves, the locks
+;;; and the owner checks are the real ones, and each check keeps the number the runner pins. A check asks for a valid
+;;; answer at a limit and then changes one condition, so a refusal has that condition as its only cause.
+;;;
+;;; An ask- function fills its output with the guard byte, stores the one number that the check varies, and calls. Every
+;;; byte that a call must leave alone therefore still holds CCh. Every function that this host calls has an ABI row. Its
+;;; blocks live until the process ends.
+
+(import adm_test_ffi :as tf)
+(import adm_abi :only (abi-const abi-extern abi-off))
+(import policy_common :as pc)
+
+(abi-extern c-log-seqs "adm_s_extract_admn_log_seqs")
+(abi-extern c-man-salts "adm_s_seal_build_man_salts")
+(abi-extern c-frame-req "adm_s_seal_pack_frame_req")
+(abi-extern c-open-man "adm_s_seal_parse_open_man")
+(abi-extern c-receipt "adm_s_parse_vec_receipt")
+(abi-extern c-seal-req "adm_s_seal_pack_req")
+(abi-extern c-candidate "adm_s_suspect_log_next_cand")
+(abi-extern c-set-mmap "adm_shell_set_mmap_enabled")
+(abi-extern c-mmap-on "adm_shell_mmap_enabled")
+(abi-extern c-generation "adm_db_manifest_generation")
+(abi-extern c-deliver "deliver_pump_resp")
+(abi-extern c-read-reply "adm_db_read_response")
+
+;; Stores the 64-bit words xs from offset off of p on, and returns p.
+(def- words! ((p int) (off i64) (xs (list int))) -> int !ffi
+  (if (null xs) p (progn (pc/put-le64 p off (car xs)) (words! p (fx+ off 8) (cdr xs)))))
+
+;; A block of just the words xs.
+(def- words ((xs (list int))) -> int !ffi (words! (tf/xalloc (fx* 8 (len xs))) 0 xs))
+
+;; True iff the 64-bit words from offset off of p on are xs.
+(def- words-p ((p int) (off i64) (xs (list int))) -> bool !ffi
+  (or (null xs) (and (= (pc/get-le64 p off) (car xs)) (words-p p (fx+ off 8) (cdr xs)))))
+
+;; Stores the numbers i to n from offset off of p on, step bytes apart, and returns p.
+(def- column! ((p int) (off i64) (step i64) (i i64) (n i64)) -> int !ffi
+  (if (fx> i n) p (progn (pc/put-le64 p off i) (column! p (fx+ off step) step (fx+ i 1) n))))
+
+;; True iff the numbers i to n stand from offset off of p on, step bytes apart.
+(def- column-p ((p int) (off i64) (step i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx> i n) (and (= (pc/get-le64 p off) i) (column-p p (fx+ off step) step (fx+ i 1) n))))
+
+;; Stores n rows of k words, step bytes apart, from offset off of p on. Word j of row i is 100 * j + i; j starts at 0, i at 1.
+(def- rows! ((p int) (off i64) (step i64) (k i64) (n i64)) -> int !ffi
+  (if (fx= k 0)
+    p
+    (let ((j (fx- k 1)))
+      (column! p (fx+ off (fx* 8 j)) step (fx+ (fx* 100 j) 1) (fx+ (fx* 100 j) n))
+      (rows! p off step j n))))
+
+;; True iff the first k words of the n rows at p, step bytes apart, are those that rows! stores.
+(def- rows-p ((p int) (step i64) (k i64) (n i64)) -> bool !ffi
+  (or (fx= k 0)
+      (let ((j (fx- k 1)))
+        (and (column-p p (fx* 8 j) step (fx+ (fx* 100 j) 1) (fx+ (fx* 100 j) n)) (rows-p p step j n)))))
+
+;; Fills the n bytes at p like the guard behind them.
+(def- blank! ((p int) (n i64)) -> i64 !ffi (tf/mem-set p 204 n))
+
+;; True iff a call wrote only the first used of the n bytes at p, and nothing behind them.
+(def- rest-blank-p ((p int) (used i64) (n i64)) -> bool !ffi
+  (pc/filled-p (ffi-ptr-add p used) (fx+ (fx- n used) (pc/guard-size))))
+
+;; The log sequences of manifest slot mb, whose log count becomes n.
+(def- ask-log-seqs ((mb int) (out int) (n i64)) -> int !ffi
+  (blank! out 128)
+  (ffi-write-u8 mb 92 n)
+  (c-log-seqs mb 65536 out))
+
+;; A manifest slot of 16 logs, for which its callers have room, and of 1; then of 17 and of none, as check 92.
+(def- check-log-seqs () -> i64 !ffi
+  (let ((mb (column! (tf/xalloc 65536) 96 64 1 17)) (out (pc/out-new 128)))
+    (if (and (= (ask-log-seqs mb out 16) 16) (column-p out 0 8 1 16) (rest-blank-p out 128 128)
+             (= (ask-log-seqs mb out 1) 1) (words-p out 0 '(1)) (rest-blank-p out 8 128)
+             (= (ask-log-seqs mb out 17) -1) (rest-blank-p out 0 128)
+             (= (ask-log-seqs mb out 0) -1) (rest-blank-p out 0 128))
+      0
+      92)))
+
+;; The salts for a manifest that lists the first n of the logs 1 to 17, out of a table that counts have logs. The output has
+;; the callers' room for 16 pairs, or room for 17 when n is 17, so that only the count is wrong.
+(def- ask-man-salts ((logs int) (seqs int) (meta int) (out int) (have i64) (n i64)) -> int !ffi
+  (blank! out 544)
+  (words! meta 0 (list have n 17))
+  (c-man-salts logs 768 seqs meta out (if (fx= n 17) 544 512)))
+
+;; The salts of 16 logs and of 1; then a manifest of 17, whose last log is the new one, one of none, and a table that counts
+;; 17 logs in the room of 16, as check 93.
+(def- check-man-salts () -> i64 !ffi
+  (let ((logs (rows! (tf/xalloc 768) 0 48 4 16)) (seqs (column! (tf/xalloc 136) 0 8 1 17)) (meta (tf/xalloc 24))
+        (out (pc/out-new 544)))
+    (if (and (= (ask-man-salts logs seqs meta out 16 16) 16) (rows-p out 32 4 16) (rest-blank-p out 512 544)
+             (= (ask-man-salts logs seqs meta out 1 1) 1) (rows-p out 32 4 1) (rest-blank-p out 32 544)
+             (= (ask-man-salts logs seqs meta out 16 17) -2) (rest-blank-p out 0 544)
+             (= (ask-man-salts logs seqs meta out 1 0) -2) (rest-blank-p out 0 544)
+             (= (ask-man-salts logs seqs meta out 17 16) -2) (rest-blank-p out 0 544))
+      0
+      93)))
+
+;; The request that seals frame at offset 100 of log 3, which expects LSN lsn next.
+(def- ask-frame ((frame int) (meta int) (req int) (lsn i64)) -> int !ffi
+  (blank! req 56)
+  (words! meta 0 (list lsn 3 100))
+  (c-frame-req frame 28 meta req 56))
+
+;; A frame with the LSN that the log expects; then the same frame one LSN too late and one too early, as check 94. The caller
+;; has stored the salt in bytes 8 to 31 of the request, so the leaf must not write them.
+(def- check-frame () -> i64 !ffi
+  (let ((frame (tf/xalloc 28)) (meta (tf/xalloc 24)) (req (pc/out-new 56)))
+    (pc/put-le32 frame 0 4) (pc/put-le32 frame 4 1) (pc/put-le64 frame 8 55) (pc/put-le32 frame 20 67305985)
+    (if (and (= (ask-frame frame meta req 55) 56) (words-p req 0 '(3)) (pc/filled-p (ffi-ptr-add req 8) 24)
+             (words-p req 32 '(100 55)) (= (pc/get-le32 req 48) 1) (= (pc/get-le32 req 52) 67305985)
+             (rest-blank-p req 56 56)
+             (= (ask-frame frame meta req 54) -1) (rest-blank-p req 0 56)
+             (= (ask-frame frame meta req 56) -1) (rest-blank-p req 0 56))
+      0
+      94)))
+
+;; Parses the opened manifest man as one of n logs, at exactly the length that such a manifest has. The table has the database's
+;; room for 16 logs, or room for 17 when n is 17, so that only the count is wrong.
+(def- ask-open-man ((man int) (logs int) (meta int) (n i64)) -> int !ffi
+  (blank! logs 816)
+  (blank! meta 48)
+  (words! man 32 (list n))
+  (c-open-man man (fx+ 65576 (fx* 48 n)) logs (if (fx= n 17) 816 768) meta))
+
+;; An opened manifest of 16 logs, which fill the table of the database, and of 2; then of 17, as check 95. The logs ascend, as
+;; the validator requires, so what the leaf does with a log that is listed twice stays open.
+(def- check-open-man () -> i64 !ffi
+  (let ((man (rows! (words! (tf/xalloc 66392) 0 '(1 7 9 8)) 40 48 6 17)) (logs (pc/out-new 816)) (meta (pc/out-new 48)))
+    (if (and (= (ask-open-man man logs meta 16) 16) (words-p meta 0 '(1 7 9 8 16 808)) (fx= (pc/guarded meta 48 1) 0)
+             (rows-p logs 48 6 16) (rest-blank-p logs 768 816)
+             (= (ask-open-man man logs meta 2) 2) (words-p meta 0 '(1 7 9 8 2 136)) (fx= (pc/guarded meta 48 1) 0)
+             (rows-p logs 48 6 2) (rest-blank-p logs 96 816)
+             (= (ask-open-man man logs meta 17) -1) (rest-blank-p meta 0 48) (rest-blank-p logs 0 816))
+      0
+      95)))
+
+;; Parses the rebuild receipt body with a count of n shards.
+(def- ask-receipt ((body int) (out int) (n int)) -> int !ffi
+  (blank! out 32)
+  (pc/put-le64 body 6 n)
+  (c-receipt body 31 1 out))
+
+;; The receipt of a rebuild with as many shards as a uint32_t can count; then with one more, as check 96. The words of a refused
+;; receipt mean nothing, so the check asks only that they stay in their block.
+(def- check-receipt () -> i64 !ffi
+  (let ((body (tf/xalloc 31)) (out (pc/out-new 32)))
+    (pc/write-bytes body 0 (tf/bytes-of (list 7 3 0 0 0 3 0 0 0 0 0 0 0 0 3 5 0 0 0 0 0 0 0 5 3 0 0 0)))
+    (pc/write-bytes body 28 "old")
+    (if (and (= (ask-receipt body out 4294967295) 1) (words-p out 0 '(4294967295 5 28 3))
+             (= (ask-receipt body out 4294967296) 0) (fx= (pc/guarded out 32 1) 0))
+      0
+      96)))
+
+;; The head of the request that seals a manifest of n logs.
+(def- ask-man-head ((req int) (cnt int) (salt int) (n i64)) -> int !ffi
+  (blank! req 66108)
+  (words! cnt 0 (list n))
+  (c-seal-req req 66108 2 cnt salt 24))
+
+;; The head for 16 logs, the most there can be; then for 17 and for -1, as check 97. The request has room for 17, so only the
+;; count is wrong. Its caller stores the pairs and the slot behind the 28 bytes of the head.
+(def- check-man-head () -> i64 !ffi
+  (let ((req (pc/out-new 66108)) (cnt (tf/xalloc 8)) (salt (words '(11 12 13))))
+    (if (and (= (ask-man-head req cnt salt 16) 28) (words-p req 0 '(11 12 13)) (= (pc/get-le32 req 24) 16)
+             (rest-blank-p req 28 66108)
+             (= (ask-man-head req cnt salt 17) -1) (rest-blank-p req 0 66108)
+             (= (ask-man-head req cnt salt -1) -1) (rest-blank-p req 0 66108))
+      0
+      97)))
+
+;; Looks for a frame in the suspect log, whose only one gets operation op.
+(def- ask-candidate ((log int) (out int) (op i64)) -> int !ffi
+  (blank! out 32)
+  (pc/put-le32 log 40 op)
+  (c-candidate log 60 36 out))
+
+;; A suspect log whose only frame has the last operation, 5, and the first, 1; then 6 and 0, as check 98.
+(def- check-candidate () -> i64 !ffi
+  (let ((log (tf/xalloc 60)) (out (pc/out-new 32)))
+    (pc/put-le64 log 44 1) (pc/put-le32 log 52 71) (pc/put-le32 log 56 72)
+    (if (and (= (ask-candidate log out 5) 1) (words-p out 0 '(36 0 71 72)) (rest-blank-p out 32 32)
+             (= (ask-candidate log out 1) 1) (words-p out 0 '(36 0 71 72)) (rest-blank-p out 32 32)
+             (= (ask-candidate log out 6) 0) (rest-blank-p out 0 32)
+             (= (ask-candidate log out 0) 0) (rest-blank-p out 0 32))
+      0
+      98)))
+
+;; Mapping can be turned on in a shell that calls the engine directly; then not in one that queues, as check 99.
+(def- check-mmap () -> i64 !ffi
+  (let ((direct (pc/shell-new)) (queued (pc/shell-new)))
+    (pc/shell-flag! direct (tf/host-pick (abi-off "AdmShell" "use_r1_direct")) t)
+    (if (and (fx= (c-set-mmap direct t) 0) (c-mmap-on direct)
+             (fx= (c-set-mmap queued t) 0) (not (c-mmap-on queued)))
+      0
+      99)))
+
+;; The mutex of database db.
+(def- op-mu ((db int)) -> int !ffi (ffi-ptr-add db (tf/host-pick (abi-off "AdmDbHandle" "op_mu"))))
+
+;; A live database at generation 99 whose started shell sh this thread owns, with its mutex initialized.
+(def- live-db ((sh int)) -> int !ffi
+  (let ((db (pc/db-new sh)))
+    (pc/shell-owned! sh)
+    (pc/shell-flag! sh (tf/host-pick (abi-off "AdmShell" "thread_started")) t)
+    (ffi-write-i64 db (tf/host-pick (abi-off "AdmDbHandle" "engine_handle")) 1)
+    (ffi-write-u64 db (tf/host-pick (abi-off "AdmDbHandle" "manifest_gen")) 99)
+    (if (fx= (pc/mu-init (op-mu db)) 0) db (error "edges host: op_mu cannot be initialized"))))
+
+;; Gives shell sh, which this thread owns, to a thread that is not this one: a pthread_t is an address, and the next one.
+(def- disown! ((sh int)) -> i64 !ffi
+  (let ((off (tf/host-pick (abi-off "AdmShell" "owner_tid"))))
+    (ffi-write-u64 sh off (+ (ffi-read-u64 sh off) 1))
+    0))
+
+;; Reads the generation of db into the word at out, which holds 7 before.
+(def- ask-generation ((db int) (out int)) -> i64 !ffi
+  (words! out 0 '(7))
+  (c-generation db out))
+
+;; The owner of a direct shell reads the generation; then another thread, which is refused in a direct shell and reads it in
+;; one that queues, as check 100.
+(def- check-generation () -> i64 !ffi
+  (let* ((sh (pc/shell-new)) (db (live-db sh)) (out (pc/out-new 8))
+         (ok (and (fx= (ask-generation db out) 0) (words-p out 0 '(99))
+                  (progn (disown! sh) (fx= (ask-generation db out) (abi-const "ADM_ERR_LOCKED"))) (words-p out 0 '(7))
+                  (progn (pc/shell-flag! sh (tf/host-pick (abi-off "AdmShell" "use_r1_direct")) nil)
+                         (pc/shell-flag! sh (tf/host-pick (abi-off "AdmShell" "direct_caller_mode")) nil)
+                         (fx= (ask-generation db out) 0))
+                  (words-p out 0 '(99)) (fx= (pc/guarded out 8 1) 0))))
+    (pc/mu-destroy (op-mu db))
+    (if ok 0 100)))
+
+;; Delivers the 21-byte reply src into the room bytes at dst, and its length into the word at n.
+(def- ask-deliver ((db int) (src int) (dst int) (room i64) (n int)) -> i64 !ffi
+  (blank! dst 21)
+  (words! n 0 '(0))
+  (c-deliver db src 21 dst room n))
+
+;; Reads the reply that db keeps, in the same way.
+(def- ask-kept ((db int) (dst int) (n int)) -> i64 !ffi
+  (blank! dst 21)
+  (words! n 0 '(0))
+  (c-read-reply db dst 21 n))
+
+;; A reply that just fits is delivered. With one byte less room it is kept for the next read, and a later reply that fits drops
+;; the kept one, as check 101.
+(def- check-deliver () -> i64 !ffi
+  (let* ((db (live-db (pc/shell-new))) (old (tf/xalloc-bytes "a reply of 21 bytes.."))
+         (new (tf/xalloc-bytes "the reply behind it.."))
+         (n (pc/out-new 8)) (dst (pc/out-new 21)) (full (abi-const "ADM_ERR_CAPACITY_EXCEEDED"))
+         (ok (and (fx= (ask-deliver db old dst 21 n) 0) (words-p n 0 '(21)) (tf/mem-eq dst old 21)
+                  (fx= (ask-deliver db old dst 20 n) full) (words-p n 0 '(21)) (rest-blank-p dst 0 21)
+                  (fx= (ask-kept db dst n) 0) (words-p n 0 '(21)) (tf/mem-eq dst old 21)
+                  (fx= (ask-deliver db old dst 20 n) full)
+                  (fx= (ask-deliver db new dst 21 n) 0) (words-p n 0 '(21)) (tf/mem-eq dst new 21)
+                  (= (ffi-read-ptr db (tf/host-pick (abi-off "AdmDbHandle" "pending_pump_resp"))) 0)
+                  (fx= (pc/guarded dst 21 1) 0) (fx= (pc/guarded n 8 1) 0))))
+    (pc/mu-destroy (op-mu db))
+    (if ok 0 101)))
+
+;; Runs the checks and prints the line the runner pins.
+(def main () -> i64 (!io !ffi)
+  (pc/verdict "edges"
+              (pc/first-failure (check-log-seqs) (check-man-salts) (check-frame) (check-open-man) (check-receipt)
+                                (check-man-head) (check-candidate) (check-mmap) (check-generation) (check-deliver))))
