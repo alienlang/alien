@@ -636,6 +636,10 @@
     (rect-field-loop fp eng cfg bad good o 2139095040 0 0)
     (rect-field-loop fp eng cfg bad good o -8388608 0 0)
     (rect-field-loop fp eng cfg bad good o 2139095039 1 0)
+    ;; Check the probe's value independently of hardware flags, which Valgrind may omit.
+    (check! fp (and (f64= (c-overflow-probe 1.5) 384.0) (f64= (c-overflow-probe -3.0) -768.0)
+                    (f64> (c-overflow-probe 1.7976931348623157e308) 1.7976931348623157e308))
+            "runtime overflow probe multiplies by 256")
     (let* ((max-f64 1.7976931348623157e308) (overflow (c-fe-overflow))
            (h (c-anim-sp-start eng 1 0 1 max-f64 0.0 max-f64 cfg))
            (_ (c-fe-clear overflow)) (_ (c-overflow-probe max-f64)) (sets-overflow (c-fe-test overflow)))

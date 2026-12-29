@@ -1,0 +1,162 @@
+#!/usr/bin/env alien-run
+;;; Build and exercise the platform ABI, then plant five independent faults in scratch copies.
+(import abi_objs :as abi)
+(import sh :as sh)
+(import str :as s)
+(import abi_mods.debug_info :as dw)
+(import abi_mods.header_facts :as h)
+(import abi_mods.layout_probe :as probe)
+(import valgrind_support :as vgs)
+
+;; Preserve compiler output on every failure, including cross-compilation.
+(def- check ((label str) (r (tuple i64 str str))) -> i64 !io
+  (if (= (at r 0) 0) (progn (print (cat "PASS " label)) 0)
+    (progn (print-err (cat "FAIL " label "\n" (at r 1) (at r 2))) 1)))
+
+;; Check the very same Linux ABI facts with live compiler evidence from system headers.
+(def- constant-rows () -> (list (pair str i64))
+  (list (cons "AF_INET" 2) (cons "SOCK_STREAM" 1) (cons "SOCK_CLOEXEC" 524288)
+        (cons "SOL_SOCKET" 1) (cons "SO_RCVBUF" 8) (cons "SO_REUSEADDR" 2) (cons "SO_LINGER" 13)
+        (cons "IPPROTO_TCP" 6) (cons "TCP_NODELAY" 1) (cons "O_NONBLOCK" 2048) (cons "O_CLOEXEC" 524288)
+        (cons "O_RDONLY" 0) (cons "F_GETFL" 3) (cons "F_SETFL" 4) (cons "EAGAIN" 11) (cons "EWOULDBLOCK" 11)
+        (cons "EINTR" 4) (cons "SIGPIPE" 13) (cons "CLOCK_MONOTONIC" 1)))
+
+;; Linux fcntl headers use unsuffixed octal words. Keep their parser bounded; the shared
+;; evaluator handles the remaining literal, macro alias and enum cases.
+(def- octal ((word str) (i i64) (acc i64)) -> (? i64)
+  (if (= i (len word)) acc
+    (let ((d (- (byte word i) 48)))
+      (if (and (>= d 0) (< d 8)) (octal word (+ i 1) (+ (* acc 8) d)) nil))))
+
+(def- read-value ((info dw/Info) (expanded (map str str)) (name str)) -> (? i64)
+  (let ((word (get-or expanded name "")))
+    (if (and (> (len word) 1) (<= (len word) 11) (s/starts-with word "0")
+             (not (s/starts-with (string-downcase word) "0x")))
+      (octal word 1 0)
+      (h/constant expanded info name))))
+
+(def- same-pin ((name str) (want i64) (got (? i64))) -> i64 !io
+  (if (equal want got) 0
+    (progn (print-err (cat "FAIL Linux ABI " name ": expected " (str want) ", got " (str got))) 1)))
+
+(def- check-fields ((info dw/Info) (id str) (name str) (rows (list (pair str i64)))) -> i64 !io
+  (if (null rows) 0
+    (let* ((row (car rows)) (m (dw/member-at info id (car row) 8)))
+      (+ (same-pin (cat name "." (car row)) (cdr row) (if m (car m) nil))
+         (check-fields info id name (cdr rows))))))
+
+(def- check-record ((info dw/Info) (name str) (n i64) (rows (list (pair str i64)))) -> i64 !io
+  (let ((id (dw/named info "structure_type" name)))
+    (+ (same-pin name n (dw/byte-size info id 8)) (check-fields info id name rows))))
+
+(def- check-constants ((info dw/Info) (expanded (map str str)) (rows (list (pair str i64)))) -> i64 !io
+  (if (null rows) 0
+    (let ((row (car rows)))
+      (+ (same-pin (car row) (cdr row) (read-value info expanded (car row)))
+         (check-constants info expanded (cdr rows))))))
+
+(def- header-pins ((cc str) (dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((flags (list "-D_GNU_SOURCE" "-include" "sys/socket.h" "-include" "netinet/in.h" "-include" "netinet/tcp.h"
+                      "-include" "poll.h" "-include" "time.h" "-include" "errno.h" "-include" "signal.h"
+                      "-include" "fcntl.h" "-include" "stddef.h" "-include" "pthread.h"))
+         (info (dw/read-info (h/compile-info cc t flags (cat dir "/posix-header-pins") nil)))
+         (rows (constant-rows))
+         (expanded (h/expanded-macros cc flags (probe/each (lambda ((r (pair str i64))) -> str (car r)) rows)))
+         (bad (+ (check-constants info expanded rows)
+                 (same-pin "pthread_t" 8 (dw/byte-size info (dw/named info "typedef" "pthread_t") 8))
+                 (check-record info "sockaddr_in" 16 (list (cons "sin_family" 0) (cons "sin_port" 2) (cons "sin_addr" 4)))
+                 (check-record info "linger" 8 (list (cons "l_linger" 4)))
+                 (check-record info "timespec" 16 (list (cons "tv_nsec" 8)))
+                 (check-record info "pollfd" 8 (list (cons "events" 4) (cons "revents" 6))))))
+    (if (= bad 0) (print "PASS Linux socket constants and layouts against system headers") nil)
+    bad))
+
+;; Compile the test caller independently of the object whose faults it must detect.
+(def- caller ((args (list str)) (obj str)) -> i64 (!io !exec)
+  (check (sh/basename (nth 3 args))
+    (sh/exec-cmd (append (list "./build/alien" "--target" "x86-64-linux" "--strict-types") args (list "--out-obj" obj)) "")))
+
+;; All mutated source is Alien-S and must pass the same IR verification as the real object.
+(def- leaf ((src str) (obj str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (list "./build/alien" "--target" "x86-64-linux" "--allow-extern-c" "--verify-ir"
+                    "--hidden" "-O2" "--file" src "--out-obj" obj) ""))
+
+;; Link and run one independent contract caller, bounded even if a fault loops forever.
+(def- link-run ((cc str) (obj str) (test str) (extra (list str)) (bin str)) -> (tuple i64 str str) !exec
+  (let ((r (sh/exec-cmd (append (list cc test obj) extra (list "-pthread" "-o" bin)) "")))
+    (if (= (at r 0) 0)
+      (let ((r (sh/exec-timeout 10 nil (list bin) ""))) (vec (at r 0) (at r 1) (at r 2))) r)))
+
+;; A mutant counts only when it compiled and its assigned assertion, not an incidental crash, failed.
+(def- fault ((cc str) (dir str) (name str) (source str) (old str) (new str)
+             (test str) (extra (list str)) (expected str)) -> i64 (!io !exec !fs-ro !fs-rw)
+  (let* ((src (read-file source)) (changed (s/replace-all src old new))
+         (copy (cat dir "/" name ".als")) (obj (cat dir "/" name ".o"))
+         (bin (cat dir "/" name)))
+    (if (equal src changed) (error (cat "fault did not change source: " name)) nil)
+    (write-file copy changed)
+    (let ((b (leaf copy obj)))
+      (if (not (= (at b 0) 0)) (check (cat "mutant compile " name) b)
+        (let ((r (link-run cc obj test extra bin)))
+          (write-file (cat bin ".log") (cat (at r 1) (at r 2)))
+          (if (and (not (= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) expected))
+            (progn (print (cat "CAUGHT " name ": " expected)) 0)
+            (progn (print-err (cat "SURVIVED " name " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) 1)))))))
+
+;; Live Valgrind runs complement the deterministic missing-join result check.
+(def- valgrind ((bin str)) -> i64 (!io !exec !fs-ro)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg) (progn (print "[SKIP] POSIX/thread Valgrind: valgrind not found") 77)
+      (let* ((argv (vgs/valgrind-argv vg (sh/dirname bin) (list "--error-exitcode=97" "--leak-check=full" bin)))
+             (r (sh/exec-timeout 60 nil argv ""))
+             (v (vec (at r 0) (at r 1) (at r 2))))
+        (check (cat "Valgrind " bin) v)))))
+
+;; Build the production profile in both formats, then select the objects for the independent test binaries.
+(def- object-named ((paths (list str)) (name str)) -> str
+  (cond
+    ((null paths) (error (cat "ABI builder did not return " name)))
+    ((equal (sh/basename (car paths)) name) (car paths))
+    (t (object-named (cdr paths) name))))
+
+;; Pin, cross-compile, run controls, then require each of the five injected faults to be caught.
+(def- run-all ((cc str) (dir str)) -> i64 (!io !exec !fs-ro !fs-rw !fs)
+  (let* ((modes '("pthread" "posix"))
+         (objs (abi/objects modes "x86-64-linux" dir))
+         (apple (abi/objects (cons "release" modes) "aarch64-apple-darwin" dir))
+         (pobj (object-named objs "posix.o")) (tobj (object-named objs "thread.o"))
+         (psrc (cat (sh/dirname pobj) "/posix.als")) (tsrc (cat (sh/dirname tobj) "/thread.als"))
+         (_ (object-named apple "posix.o")) (_ (object-named apple "thread.o"))
+         (_ (print "PASS Linux and Apple POSIX/thread object compilation and IR verification"))
+         (ptest (cat dir "/posix-test.o")) (ttest (cat dir "/thread-test.o"))
+         (stub (cat dir "/thread-stub.o"))
+         (p (+ (header-pins cc dir)
+               (caller (list "--caps" "ffi,io,fs-ro" "--file" "tests/touch/c11/posix_tests/test_posix_abi.aln") ptest)
+               (caller (list "--caps" "ffi,io" "--file" "tests/touch/c11/posix_tests/test_thread_abi.aln") ttest)
+               (check "Delayed worker boundary" (leaf "tests/touch/c11/posix_tests/thread_stub.als" stub)))))
+    (if (not (= p 0)) 1
+      (let* ((pr (check "Live Linux socket contracts" (link-run cc pobj ptest nil (cat dir "/posix-test"))))
+             (tr (check "Live delayed worker join" (link-run cc tobj ttest (list stub) (cat dir "/thread-test")))))
+        (if (not (= (+ pr tr) 0)) 1
+          (let ((bad (+
+                 (valgrind (cat dir "/posix-test")) (valgrind (cat dir "/thread-test"))
+                 (fault cc dir "wrong-option" psrc "(def- tp-rcvbuf () -> i32 (return 8))"
+                   "(def- tp-rcvbuf () -> i32 (return 7))" ptest nil "FAIL SO_RCVBUF option value")
+                 (fault cc dir "missing-close" psrc "(progn (p-close fd) (return -1))"
+                   "(return -1)" ptest nil "FAIL failed connect closes descriptor")
+                 (fault cc dir "wrong-byte-order" psrc
+                   "(field-put! TestSockaddr port a (call-leaf tp-swap16 port))"
+                   "(field-put! TestSockaddr port a (bit-and port 65535))" ptest nil "FAIL dial network byte order and accept")
+                 (fault cc dir "no-join" tsrc "(t-join thread 0)" "0"
+                   ttest (list stub) "FAIL delayed worker must join before copying results")
+                 (fault cc dir "ignored-errno" psrc "(return (ptr-load-i32 (tp-errno-address) 0))"
+                   "(return 0)" ptest nil "FAIL errno propagated"))))
+            (if (= bad 0) (progn (print "PASS_POSIX_FAULTS 5/5") 0) 1)))))))
+
+;; The runner is Linux-only; Apple compilation is explicitly not an Apple runtime test.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !fs)
+  (let* ((args (cdr (sys-argv))) (dir (if (= (len args) 1) (car args) "/tmp/touch-posix-tests"))
+         (cc (sh/which "clang")))
+    (if (or (null cc) (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux")))
+      (progn (print "[SKIP] Linux POSIX fault suite: requires Linux and clang") 77)
+      (progn (sh/mkdir-p dir) (run-all cc dir)))))

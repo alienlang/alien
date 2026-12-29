@@ -1,0 +1,69 @@
+;;; Native socket contract tests, linked only with the Typed Alien-S POSIX object and libc.
+(extern-c p-now "am_t_posix_ns_now" () -> i64)
+(extern-c p-listen "am_t_posix_listen_loopback" ((out c-ptr)) -> i32)
+(extern-c p-dial "am_t_posix_dial" ((port u32) (rcvbuf i32)) -> i32)
+(extern-c p-accept "am_t_posix_accept" ((fd i32) (ms i32)) -> i32)
+(extern-c p-rst "am_t_posix_set_rst" ((fd i32)) -> void)
+(extern-c p-read "am_t_posix_read" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c p-write "am_t_posix_write" ((fd i32) (b c-ptr) (n u64)) -> i64)
+(extern-c p-errno "am_t_posix_errno" () -> i32)
+(extern-c p-ignore "am_t_posix_ignore_sigpipe" () -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-flags "fcntl" ((fd i32) (cmd i32) (arg i32)) -> i32)
+(extern-c c-option "getsockopt" ((fd i32) (level i32) (opt i32) (out c-ptr) (n c-ptr)) -> i32)
+(extern-c c-malloc "calloc" ((n u64) (w u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Fail at the named contract, so a fault cannot pass on a later incidental error.
+(def- require ((ok bool) (label str)) -> i64 !io
+  (if ok (progn (print (cat "PASS " label)) 0) (error (cat "FAIL " label))))
+
+;; Failed connects must release every descriptor, not merely return -1.
+(def- failed-connects ((i i64)) -> i64 !ffi
+  (if (= i 0) 0 (progn (p-dial 0 0) (failed-connects (- i 1)))))
+
+;; Probe receive sizing and abortive-close options independently with getsockopt.
+(def- check-options ((fd i64) (scratch int)) -> i64 (!io !ffi)
+  (let ((np (+ scratch 8)))
+    (ffi-write-i32 np 0 4)
+    (require (= (c-option fd 1 8 scratch np) 0) "SO_RCVBUF query")
+    (require (= (ffi-read-i32 scratch 0) 16384) "SO_RCVBUF option value")
+    (p-rst fd)
+    (ffi-write-i32 np 0 8)
+    (require (= (c-option fd 1 13 scratch np) 0) "SO_LINGER query")
+    (require (and (= (ffi-read-i32 scratch 0) 1) (= (ffi-read-i32 scratch 4) 0)) "SO_LINGER option value")
+    0))
+
+;; Exclude byte-symmetric ephemeral ports, so a missing byte swap is always observable.
+(def- listen-distinct-port ((out int)) -> i64 !ffi
+  (let* ((fd (p-listen out)) (port (ffi-read-u32 out 0)))
+    (if (and (>= fd 0) (= (fxand port 255) (fxshr port 8)))
+      (progn (c-close fd) (listen-distinct-port out)) fd)))
+
+;; Clock, byte order, socket flags, options, data transfer, error propagation and cleanup.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let* ((b (c-malloc 32 1)) (t0 (p-now)) (lfd (listen-distinct-port b)) (port (ffi-read-u32 b 0)))
+    (p-ignore)
+    (require (> t0 0) "monotonic clock")
+    (require (= (p-read -1 b 1) -1) "invalid read returns error")
+    (require (= (p-errno) 9) "errno propagated")
+    (require (and (>= lfd 0) (> port 0) (< port 65536)) "loopback listen host-order port")
+    (let* ((fl (c-flags lfd 3 0)) (before (p-now)) (none (p-accept lfd 25)) (after (p-now)))
+      (require (and (= none -1) (>= (- after before) 20000000) (< (- after before) 2000000000)) "accept bounded timeout")
+      (require (= (c-flags lfd 3 0) fl) "listener flags restored after timeout"))
+    (let* ((fd (p-dial port 8192)) (peer (p-accept lfd 1000)))
+      (require (and (>= fd 0) (>= peer 0)) "dial network byte order and accept")
+      (require (= (fxand (c-flags peer 3 0) 2048) 0) "accepted socket is blocking")
+      (check-options fd b)
+      (ffi-write-u8 b 0 173)
+      (require (= (p-write fd b 1) 1) "socket write")
+      (require (= (p-read peer (+ b 16) 1) 1) "socket read")
+      (require (= (ffi-read-u8 b 16) 173) "socket payload")
+      (c-close fd) (c-close peer))
+    (c-close lfd)
+    (let ((before (len (sys-readdir "/proc/self/fd"))))
+      (failed-connects 32)
+      (require (= (len (sys-readdir "/proc/self/fd")) before) "failed connect closes descriptor"))
+    (c-free b)
+    (print "PASS_POSIX_ABI")
+    0))

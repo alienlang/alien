@@ -1,9 +1,9 @@
 ;;; tests/touch/c11/test_phase0_c.aln -- Pure-Alien Phase 0 frozen C11 contract tests
-;;; and golden vectors (standalone header-only mode with -DAM_TEST_ONLY_PHASE0).
+;;; and golden vectors, calling the shipped Typed Alien-S leaves through native ABI adapters.
 
 (import touch_abi :only (abi-const call-built built-fn))
 
-;; Libc, and the C side of the test (tests/touch/touch_test_abi.c, no am_*.c dependency).
+;; Libc and the Typed Alien-S test adapters, with no am_*.c dependency.
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fn-named "am_t_fn" ((name c-str)) -> c-ptr)
@@ -22,7 +22,7 @@
 (def- need! ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_phase0_c: " msg)) (error msg))))
 
-;; Address of the static inline helper of that name, and (p0 "helper" arg ...), which calls it with its own C signature.
+;; Check the pinned signatures through the real lookup, including the private profile helpers.
 (def- p0-fn ((name str) (needed i64)) -> int !ffi (built-fn name (c-fn-named name) needed 0))
 (defmacro p0 (name &rest args) `(call-built p0-fn ,name nil ,@args))
 
@@ -74,6 +74,11 @@
                 "shl58")
     (need! (and (fx= (p0 "am_mob_shl" 1 57 rp) 0) (fx= (ffi-read-i64-fx rp 0) 144115188075855872)) "shl57")
     (need! (and (fx= (p0 "am_mob_shl" 1 -1 rp) -4) (fx= (p0 "am_mob_shl" 1 59 rp) -4)) "shl shift")
+    (need! (and (fx= (p0 "am_mob_shl" 0 576460752303423488 rp) -4)
+                (fx= (p0 "am_mob_shr_arith" 0 -9223372036854775808 rp) -4)
+                (fx= (p0 "am_mob_shr_log" 0 576460752303423488 rp) -4)
+                (fx= (p0 "am_mob_shl" (fx+ imax 1) 576460752303423488 rp) -2)
+                (fx= (ffi-read-i64-fx rp 0) 144115188075855872)) "wide shift counts and untouched output")
     (need! (and (fx= (p0 "am_mob_shr_arith" -1 1 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)
                 (fx= (p0 "am_mob_shr_arith" -3 1 rp) 0) (fx= (ffi-read-i64-fx rp 0) -2)) "shra1")
     (need! (and (fx= (p0 "am_mob_shr_arith" imin 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) -1)
@@ -101,9 +106,11 @@
                                   176 3 97 163 150 23 122 156 180 16 255 97 242 0 21 173)))
          (exp-hmac (mk-bytes (list 91 220 193 70 191 96 117 78 106 4 36 38 8 149 117 199
                                    90 0 63 8 157 39 57 131 157 236 88 185 100 236 56 67)))
-         (abc (mk-str-buf "abc"))
+         (abc (mk-str-buf "abc")) (abz (mk-str-buf "abz"))
          (jefe (mk-str-buf "Jefe"))
          (wdyw (mk-str-buf "what do ya want for nothing?")))
+    (need! (and (fx= (p0-ct-memeq 0 0 0) 1) (fx= (p0-ct-memeq abc abc 3) 1)
+                (fx= (p0-ct-memeq abc b1 2) 0) (fx= (p0-ct-memeq abc abz 2) 1) (fx= (p0-ct-memeq abc abz 3) 0)) "constant-time compare accepts equality and rejects mismatch")
     (need! (and (fx= (p0-utf8-valid s-nul 7) 1) (fx= (p0-utf8-cps s-nul 7) 4)) "utf8 valid")
     (need! (and (fx= (p0-utf8-valid b1 2) 0) (fx= (p0-utf8-valid b2 3) 0) (fx= (p0-utf8-valid b3 3) 0)) "utf8 bad")
     (p0-sha256 abc 3 dig)
@@ -136,8 +143,24 @@
                   (= (p0 "am_arena_alloc_obj" ok-ar 2 4294967289) 0) (= (p0 "am_arena_alloc_obj_uninit" ok-ar 2 4294967289) 0)
                   (= (ffi-read-u64 ok-ar 16) 0))
              "arena wrap")
+      ;; Test successful allocation too: uninitialized payload, canonical header, zero-filled object, and raw alignment.
+      (ffi-write-u64 abuf 8 11936128518282651045)
+      (p0 "am_arena_init" ok-ar abuf 64 5)
+      (need! (and (= (ffi-read-ptr ok-ar 0) abuf) (= (ffi-read-u64 ok-ar 8) 64)
+                  (= (ffi-read-u64 ok-ar 16) 0) (= (ffi-read-u8 ok-ar 24) 5)) "arena init")
+      (let ((obj (p0 "am_arena_alloc_obj_uninit" ok-ar 2 9)))
+        (need! (and (= obj abuf) (= (ffi-read-u8 obj 0) 2) (= (ffi-read-u8 obj 1) 5)
+                    (= (ffi-read-u32 obj 4) 9) (= (ffi-read-u8 obj 8) 165)
+                    (= (ffi-read-u64 ok-ar 16) 24)) "uninitialized object header and payload"))
+      (ffi-write-u64 abuf 32 11936128518282651045)
+      (let ((obj (p0 "am_arena_alloc_obj" ok-ar 4 8)))
+        (need! (and (= obj (+ abuf 24)) (= (ffi-read-u8 obj 0) 4) (= (ffi-read-u8 obj 1) 5)
+                    (= (ffi-read-u64 obj 8) 0) (= (ffi-read-u64 ok-ar 16) 40)) "zero-filled object"))
+      (need! (and (= (p0 "am_arena_alloc_raw" ok-ar 3) (+ abuf 40)) (= (ffi-read-u64 ok-ar 16) 48)) "raw alignment")
+      (need! (and (= (p0 "am_arena_alloc_raw" ok-ar 18446744073709551615) 0)
+                  (= (ffi-read-u64 ok-ar 16) 48)) "raw alignment wrap")
       (c-free ok-ar) (c-free bad-used) (c-free bad-base) (c-free abuf))
-    (c-free wdyw) (c-free jefe) (c-free abc) (c-free exp-hmac) (c-free exp-sha)
+    (c-free wdyw) (c-free jefe) (c-free abz) (c-free abc) (c-free exp-hmac) (c-free exp-sha)
     (c-free buf) (c-free dig) (c-free b3) (c-free b2) (c-free b1) (c-free s-nul)
     0))
 
@@ -277,8 +300,8 @@
   (if (null rs)
     0
     (let* ((r (car rs)) (id (at r 0)) (lo (at r 1)) (hi (at r 2)))
-      (need! (and (not (p0 "am_prop_i32_valid" id (fx- lo 1))) (p0 "am_prop_i32_valid" id lo)
-                  (p0 "am_prop_i32_valid" id hi) (not (p0 "am_prop_i32_valid" id (fx+ hi 1))))
+      (need! (and (or (fx= lo -2147483648) (not (p0 "am_prop_i32_valid" id (fx- lo 1)))) (p0 "am_prop_i32_valid" id lo)
+                  (p0 "am_prop_i32_valid" id hi) (or (fx= hi 2147483647) (not (p0 "am_prop_i32_valid" id (fx+ hi 1)))))
              (cat "prop range " (str id)))
       (check-prop-ranges (cdr rs)))))
 
@@ -322,7 +345,8 @@
     (need! (and (fx= (p0 "am_profile_cap_mask" 0) 31) (fx= (p0 "am_profile_cap_mask" 1) 31)
                 (fx= (p0 "am_profile_cap_mask" 2) 63)) "cap_mask")
     (check-prop-ranges
-      (list (vec 30 0 4) (vec 31 0 4) (vec 32 0 1) (vec 23 16 4096)
+      (list (vec 13 -2147483648 2147483647) (vec 17 0 536870911)
+            (vec 30 0 4) (vec 31 0 4) (vec 32 0 1) (vec 23 16 4096)
             (vec 26 -5760 5760) (vec 27 0 10000) (vec 28 0 3) (vec 29 0 2)))))
 
 ;; (dump-ids "CONSTANT" ...): prints each as CONSTANT=value.

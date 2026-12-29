@@ -1,0 +1,16 @@
+;;; Native x86-64 fenv control. The main animation suite also checks probe values under Valgrind, where flags may be absent.
+(extern-c probe-mask "am_t_anim_fe_overflow" () -> i32)
+(extern-c probe-value "am_t_anim_overflow_probe" ((value f64)) -> f64)
+(extern-c clear-flags "feclearexcept" ((mask i32)) -> i32)
+(extern-c test-flags "fetestexcept" ((mask i32)) -> i32)
+
+;; An independent ABI expectation catches a wrong constant as well as a removed or changed multiplication.
+(def main () -> i64 (!io !ffi)
+  (if (not (= (probe-mask) 8)) (error "[FAIL] x86-64 FE_OVERFLOW mask") nil)
+  (clear-flags 8)
+  (if (not (and (f64= (probe-value 1.5) 384.0) (f64= (probe-value -3.0) -768.0)
+                (f64> (probe-value 1.7976931348623157e308) 1.7976931348623157e308)))
+    (error "[FAIL] runtime multiplication value") nil)
+  (if (not (= (test-flags 8) 8)) (error "[FAIL] multiplication did not set hardware overflow") nil)
+  (print "[PASS] native probe: exact values, FE_OVERFLOW=8 and hardware overflow flag")
+  0)

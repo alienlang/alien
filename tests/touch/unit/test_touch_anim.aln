@@ -1,4 +1,5 @@
 #!/usr/bin/env alien-run
+(import abi_objs :as abi)
 ;;; tests/touch/unit/test_touch_anim.aln -- Pure-Alien lib/touch/runtime_mods/anim.aln unit tests,
 ;;; the native engine under test_anim_engine.aln, its symbols, registers and ABI on every target, and the engine at work
 ;;; on Wasm32, on AArch64 under QEMU and inside alien_touch_vm.wasm.
@@ -311,16 +312,18 @@
       (let* ((p (+ a (+ (len name) 2))) (start (+ 1 (or (s/last-index-of (sub txt 0 a) "\n") -1))))
         (cons (s/trim (sub txt start a)) (param-types (s/split-str (sub txt p (string-find txt ")" p)) ",")))))))
 
-;; Compare the exact types after accounting for the documented C convenience types, pinned by _Generic below.
+;; Compare the exact types after accounting for the C convenience types pinned by touch_abi_check.aln.
 (def- check-signatures ((label str) (want str) (got str) (names (list str))) -> i64
   (if (null names) 0
     (let ((a (leaf-types (signature want (car names)))) (b (signature got (car names))))
       (check (and (not (null a)) (equal a b)) (cat label ": " (car names) " is " (str b) ", expected " (str a)))
       (check-signatures label want got (cdr names)))))
 
-;; The compiler-checked typed declarations and layout assertions live in the checked-in C ABI test.
-(def- abi-test-c () -> str "tests/touch/touch_test_abi.c")
-(def- abi-test-flags () -> (list str) (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM" "-Iext/touch/core"))
+;; Compare live animation declarations and layouts without linking the floating-point helpers.
+(def- verify-animation-abi ((cc str)) -> i64 !exec
+  (must (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" "--animation" cc)
+    "animation header ABI")
+  0)
 
 ;; Check the syntax of `file` with each set of flags.
 (def- check-syntax ((cc str) (flags (list (list str))) (file str)) -> i64 !exec
@@ -346,14 +349,13 @@
     (print (cat "[PASS] animation engine " opt ": 20 hidden entry points, zero undefined symbols and exact headers on 8 targets"))
     (let ((r (oa/check-a64-regs dir stem))) (check (>= r 0) "reserved registers") r)))
 
-;; Compile the shared C assertions on all three ABIs and co-include the actual XCFramework header.
+;; Compare all three ABIs and co-include the actual XCFramework and animation headers.
 (def- check-targets ((dir str) (cc str)) -> i64 (!io !fs-ro !exec)
-  (let* ((hdr (cat dir "/am_core_leaf_s.h")) (flags (append (list "-std=c11" "-Wpedantic") (abi-test-flags))))
+  (let ((hdr (cat dir "/am_core_leaf_s.h")))
     (must (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/touch/ios/build_leaf_xcframework.aln" "--headers-only" hdr)
           "XCFramework header generator")
-    (check-syntax cc (list (append flags (list "-include" hdr))
-                           (append flags (list "--target=wasm32" "-ffreestanding"))
-                           (append flags (list "--target=aarch64-linux-gnu" "-ffreestanding"))) (abi-test-c))
+    (verify-animation-abi cc)
+    (check-syntax cc (list (list "-std=c11" "-Wpedantic" "-include" hdr "-include" "am_anim.h" "-x" "c")) "/dev/null")
     (print "[PASS] animation C11 layout and function types on 3 ABIs; XCFramework and animation headers co-include")
     (+ (check-profile dir cc "-O2") (check-profile dir cc "-Os"))))
 
@@ -602,22 +604,23 @@
         0))))
 
 ;; Link, run and check the native C ABI suite under the chosen C compiler's UBSan instrumentation.
-(def- check-native-bin ((cc str) (engine str) (obj str) (bin str)) -> i64 (!exec !io)
+(def- check-native-bin ((cc str) (engine str) (obj str) (bin str) (probes (list str))) -> i64 (!exec !io)
   (must (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-undefined-trap-on-error")
-                (append (abi-test-flags) (list (abi-test-c) obj engine "-lm" "-o" bin))) "C ABI link")
+                probes (list obj engine "-lm" "-o" bin)) "C ABI link")
   (let ((out (s/trim (must (list bin) "test_anim_engine"))))
     (check (equal out "[PASS] test_anim_engine: all native physics checks passed (sizeof(AmAnimEngine)=7192 B)")
            (cat "unexpected test_anim_engine output: " out))
     (print out))
   0)
 
-;; GCC must also compile the C ABI assertions, link the objects and run the suite.
-(def- check-gcc ((dir str) (engine str) (obj str)) -> i64 (!io !fs-ro !exec)
+;; GCC must also inspect the native ABI, link the objects and run the suite.
+(def- check-gcc ((dir str) (engine str) (obj str) (probes (list str))) -> i64 (!io !fs-ro !exec)
   (let ((gcc (sh/which "gcc")))
     (if (or (null gcc) (s/contains (must (list gcc "--version") "GCC identification") "clang"))
       (skipped "animation C ABI GCC compile/link/run: GCC not found")
       (progn
-        (check-native-bin gcc engine obj (cat dir "/test_anim_gcc"))
+        (verify-animation-abi gcc)
+        (check-native-bin gcc engine obj (cat dir "/test_anim_gcc") probes)
         (print "[PASS] animation C ABI GCC compile, link and run")
         0))))
 
@@ -628,13 +631,14 @@
       (sh/with-temp-dir "touch-anim"
         (lambda ((dir str)) -> i64
           (let* ((target (anim-host-target)) (eng (cat dir "/am_anim_abi.o"))
-                 (obj (cat dir "/test_anim_engine.o")) (bin (cat dir "/test_anim_engine")))
+                 (obj (cat dir "/test_anim_engine.o")) (bin (cat dir "/test_anim_engine"))
+                 (probes (abi/objects '("only-anim" "anim") target dir)))
             (must (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" target "-O2"
                         "--verify-ir" "--file" (engine-src) "--out-obj" eng) "native engine object")
             (must (list "build/alien" "--target" target "--no-macro-cache" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
                         "-O2" "--file" "tests/touch/c11/test_anim_engine.aln" "--out-obj" obj) "native suite object")
-            (check-native-bin cc eng obj bin)
-            (+ (check-gcc dir eng obj) (check-targets dir cc) (check-mix dir cc) (check-vm dir bin))))))))
+            (check-native-bin cc eng obj bin probes)
+            (+ (check-gcc dir eng obj probes) (check-targets dir cc) (check-mix dir cc) (check-vm dir bin))))))))
 
 ;; Entry point: verify pure-Alien lib/touch/runtime_mods/anim.aln and the native engine.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
