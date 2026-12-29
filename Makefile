@@ -4341,7 +4341,7 @@ verify-net-pkt-checked: build/alien-compiler build/alien build/alien-lean build/
 	./bench/verify/net_pkt_checked/test-net-pkt-mutants.aln --lean "$$LEAN_BIN" --jobs $(NET_PKT_MUTANT_JOBS) --fuzz-iters 500000
 
 # PostgreSQL v3 framing, encoder and admission-policy contracts.
-PGWIRE_MUTANT_JOBS ?= 2
+PGWIRE_MUTANT_JOBS ?= 4
 PGWIRE_CHECKED_LEAN_FILES := bench/verify/pgwire_checked/PgwireCheckedExtracted.lean bench/verify/pgwire_checked/PgwireCheckedProof.lean
 verify-pgwire-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
@@ -4425,7 +4425,7 @@ verify-tiff-checked: build/alien-compiler build/alien build/alien-lean build/ali
 
 # MQTT 3.1.1 / 5.0: strict framing, allocation probes, typed extraction, kernel and runtime mutation checks.
 MQTT_CHECKED_LEAN_FILES := bench/verify/mqtt_checked/MqttCheckedExtracted.lean bench/verify/mqtt_checked/MqttCheckedProof.lean
-MQTT_MUTANT_JOBS ?= 2
+MQTT_MUTANT_JOBS ?= 4
 verify-mqtt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -4457,7 +4457,7 @@ verify-mqtt-checked: build/alien-compiler build/alien build/alien-lean build/ali
 PARQUET_CHECKED_LEAN_FILES := bench/verify/parquet_checked/ParquetCheckedExtracted.lean bench/verify/parquet_checked/ParquetCheckedProof.lean
 
 # Recheck the committed Arrow files, extraction, proofs, 100 direct kills and 500K + 2.4K + 10K fuzz cases.
-PARQUET_MUTANT_JOBS ?= 2
+PARQUET_MUTANT_JOBS ?= 4
 verify-parquet-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -4513,7 +4513,7 @@ verify-ebml-checked: build/alien-compiler build/alien build/alien-lean build/ali
 
 # Fixed-length RESP2 and RESP3 pipelines, canonical encoder images and real production mutations.
 RESP_CHECKED_LEAN_FILES := bench/verify/resp_checked/RespCheckedExtracted.lean bench/verify/resp_checked/RespCheckedProof.lean
-RESP_MUTANT_JOBS ?= 2
+RESP_MUTANT_JOBS ?= 4
 verify-resp-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-$$(command -v lean || true)}"; \
@@ -4574,7 +4574,7 @@ verify-arrow-ipc-checked: build/alien-compiler build/alien build/alien-lean buil
 
 # MySQL and MariaDB packets, sequence runs, encoder round trips and real production mutations.
 MYSQL_CHECKED_LEAN_FILES := bench/verify/mysql_checked/MysqlCheckedExtracted.lean bench/verify/mysql_checked/MysqlCheckedProof.lean
-MYSQL_MUTANT_JOBS ?= 2
+MYSQL_MUTANT_JOBS ?= 4
 verify-mysql-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \

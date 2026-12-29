@@ -25,6 +25,7 @@
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import devtools.mod_path :as mp)
+(import judged :as ju)
 (import sh :as sh)
 (import str :as s)
 (import parquet_checked :as pq)
@@ -1293,11 +1294,11 @@
     ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
     (else (parse-lean-arg (cdr args)))))
 
-;; Clamp parallel worker count to at most two Lean processes.
+;; Clamp parallel worker count to at most four Lean processes.
 (def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+  (cond ((fx< j 1) 1) ((fx> j 4) 4) (t j)))
 
-;; Determine parallel mutant worker count from --jobs CLI flag or CPU count.
+;; Determine parallel mutant worker count from the --jobs flag, or else from PARQUET_MUTANT_JOBS.
 (def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
   (cond
     ((null args)
@@ -1567,12 +1568,14 @@
     xs
     (drop-n (cdr xs) (fx- n 1))))
 
-;; Compile isolated controls and verify proof kills in bounded parallel batches.
+;; Compile isolated controls and verify proof kills in bounded parallel batches. Returns the number of failures and the names
+;; of all killed mutants with those in names.
 (def- run-proof-batches ((dir str) (base-dir str) (alien str) (alien-lean str) (lean-bin str)
                          (roots str) (proof-file str) (thm-idx (map str (pair i64 i64)))
-                         (jobs i64) (done i64) (total i64) (ms (list (list str)))) -> i64 (!io !fs !exec !actors !try)
+                         (jobs i64) (done i64) (total i64) (ms (list (list str))) (fails i64) (names (list str)))
+    -> (pair i64 (list str)) (!io !fs !exec !actors !try)
   (if (null ms)
-    0
+    (cons fails names)
     (let* ((chunk (take-n ms jobs))
            (cn (length chunk))
            (next-done (fx+ done cn))
@@ -1581,15 +1584,16 @@
       (if (fx> f-oln 0)
         (progn
           (print (cat "[BATCH] " (str next-done) "/" (str total) " pin control failed (" (str f-oln) " failures)"))
-          f-oln)
+          (cons (fx+ fails f-oln) names))
         (let* ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
                (f-prf (check-proof-kills proof-file thm-idx chunk r-prf)))
           (print (cat "[BATCH] " (str next-done) "/" (str total) " mutants verified (" (str f-prf) " failures)"))
-          (fx+ f-prf (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs next-done total (drop-n ms jobs))))))))
+          (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs next-done total (drop-n ms jobs)
+            (fx+ fails f-prf) (if (fx= f-prf 0) (append (ju/result-names r-prf) names) names)))))))
 
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
+;; Execute all 4 parallel mutant phases inside a temp workspace and return the number of failures and of judged mutants.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
+                        (proof-file str) (jobs i64)) -> (pair i64 i64) (!io !fs !exec !actors !try)
   (let* ((ms (parquet-mutants))
          (n-ms (length ms))
          (src (sh/read-file-or "lib/checked_mods/parquet_checked.aln" ""))
@@ -1597,32 +1601,36 @@
          (thm-idx (index-thm-spans lines))
          (all-idx (index-thm-spans (s/split-lines (s/replace-all proof "private theorem " "theorem ")))))
     (if (not (validate-mutant-catalog ms thm-idx src))
-      1
+      (cons 1 0)
       (sh/with-temp-dir "parquet-mutants"
         (lambda ((dir str))
           (let ((base-dir (sh/path-join dir "base")))
             (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
+              (cons 1 0)
               (let ((f-prep (prep-all-mutants dir ms)))
                 (if (fx> f-prep 0)
-                  f-prep
+                  (cons f-prep 0)
                   (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
                          (f-exp (check-all-rc0 "expand" n-ms r-exp)))
                     (if (fx> f-exp 0)
-                      f-exp
+                      (cons f-exp 0)
                       (progn
                         (print (cat "[INFO] expanded " (str n-ms) "/" (str n-ms) " mutants"))
                         (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
                                (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
                           (if (fx> f-ext 0)
-                            f-ext
+                            (cons f-ext 0)
                             (progn
                               (print (cat "[INFO] extracted " (str n-ms) "/" (str n-ms) " mutants; verifying in batches of " (str jobs)))
                               (if (prepare-pins dir ms thm-idx
                                     (typed-blocks (s/split-str (sh/read-file-or "bench/verify/parquet_checked/ParquetCheckedExtracted.lean" "") "\n\n") nil)
                                     lines (proof-helpers lines lines all-idx nil))
-                                (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs 0 n-ms ms)
-                                1))))))))))))))))
+                                (let* ((r (run-proof-batches dir base-dir alien alien-lean lean-bin roots proof-file thm-idx jobs 0 n-ms ms 0 nil))
+                                       (err (ju/judged-err (ju/first-names ms) (cdr r))))
+                                  (cond ((fx> (car r) 0) (cons (car r) 0))
+                                        ((equal err "") (cons 0 (length (cdr r))))
+                                        (t (progn (print-err (cat "[FAIL] parquet mutants: " err)) (cons 1 0)))))
+                                (cons 1 0)))))))))))))))))
 
 ;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
@@ -1632,7 +1640,7 @@
          (fuzz-iters (parse-fuzz-iters-arg args))
          (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
     (cond
-      ((not (diagnostic-tests?)) (progn (print-err "[FAIL] diagnostic self-tests") 1))
+      ((not (and (diagnostic-tests?) (ju/batch-control-p))) (progn (print-err "[FAIL] diagnostic or batch self-tests") 1))
       ((not (fx= fuzz-rc 0)) fuzz-rc)
       (fuzz-only 0)
       (else
@@ -1657,10 +1665,10 @@
            ((not (fx= (at r-ver 0) 0))
             (progn (print-err (cat "[FAIL] parquet mutants: lean not usable: " (at r-ver 2))) 1))
            (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
+            (let ((r (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
+              (if (fx= (car r) 0)
                 (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
+                  (print (cat "[PASS] all " (str (cdr r)) "/" (str (length ms))
                               " direct kills, 0 resource failures, 0 inherited kills across "
                               (str (count-unique-targets ms (make-map) 0)) "/" (str (expected-public-theorems))
                               " public companion theorems on "

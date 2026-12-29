@@ -4149,7 +4149,7 @@ the approved recovery process.
   - **Files:** 2
   - **Public Theorems:** 56
   - **Total Theorems:** 60
-  - **Make Target / Notes:** `make verify-mqtt-checked MQTT_MUTANT_JOBS=2` checks all 76 typed
+  - **Make Target / Notes:** `make verify-mqtt-checked MQTT_MUTANT_JOBS=4` checks all 76 typed
     roots of [`lib/checked_net_mods/mqtt_checked.aln`](../lib/checked_net_mods/mqtt_checked.aln), 10 generated fuel bounds,
     11 representation bridges and 35 public companion theorems (39 including private helpers).
     These include the 65,535-byte scan budget for plain, UTF-8-checked topics, symbolic frame
@@ -4229,7 +4229,7 @@ the approved recovery process.
   - **Files:** 2
   - **Public Theorems:** 53
   - **Total Theorems:** 78
-  - **Make Target / Notes:** `make verify-resp-checked RESP_MUTANT_JOBS=2` verifies 64 typed roots from
+  - **Make Target / Notes:** `make verify-resp-checked RESP_MUTANT_JOBS=4` verifies 64 typed roots from
     [`lib/checked_net_mods/resp_checked.aln`](../lib/checked_net_mods/resp_checked.aln) with Lean 4.36.0. The proofs concern the typed
     definitions, not machine code.
   - **Production guarantees:** the 43 public / 68 total theorems of
@@ -4294,7 +4294,7 @@ the approved recovery process.
   - **Files:** 2
   - **Public Theorems:** 72
   - **Total Theorems:** 170
-  - **Make Target / Notes:** `make verify-mysql-checked MYSQL_MUTANT_JOBS=1` verifies 83 typed roots from
+  - **Make Target / Notes:** `make verify-mysql-checked MYSQL_MUTANT_JOBS=4` verifies 83 typed roots from
     [`lib/checked_mods/mysql_checked.aln`](../lib/checked_mods/mysql_checked.aln) with Lean 4.36.0. The proofs concern the typed
     definitions, not machine code.
   - **Production guarantees:** the 61 public / 159 total theorems of
