@@ -889,6 +889,72 @@ With `--allow-fp-simd`, leaves for ELF x86-64 targets (`x86-64-linux`, `x86-64-l
 reference over ties, NaNs, infinities and subnormals, runs the dot product in a masked tail, spilled kernels and a leaf
 that needs VNNI as well, and refuses each feature under the other's proof.
 
+### AArch64 NEON, DotProd and I8MM operations
+
+These `v128` operations each compile to one AArch64 instruction under `--allow-fp-simd`, plus register copies and spills
+where allocation needs them. A halfword lane in `v16..v31` also needs a broadcast before it, because lane forms only reach
+`v0..v15`. They fill the gaps that quantized matrix kernels hit: summing and converting rows without leaving the vector
+registers, unpacking nibbles, and multiplying 2x8 by 8x2 byte matrices.
+
+```lisp
+(def tile_i8mm ((o (ptr u8 mut)) (a (ptr u8)) (b (ptr u8)) (n i64)) -> i64 (attrs a64-i8mm)
+  (let ((acc i32x4 (v128-splat-i32 0)) (i i64 0))
+    (while (< i n)
+      (set! acc (v128-smmla-i8->i32 acc (load-v128 a i) (load-v128 b i)))
+      (set! i (+ i 16)))
+    (put-v128! o 0 acc))
+  (return 0))
+
+(def tile ((o (ptr u8 mut)) (a (ptr u8)) (b (ptr u8)) (n i64)) -> i64
+  (if (cpu-has-a64-i8mm) (return (call-leaf tile_i8mm o a b n)))
+  (return 1))
+```
+
+- **Matrix multiply:** `(v128-smmla-i8->i32 acc a b)` reads `a` and `b` as two rows of eight signed bytes and adds the four
+  row-by-row dot products to the lanes of `acc`, modulo 2^32: `a0*b0`, `a0*b1`, `a1*b0`, `a1*b1`. It is one SMMLA in a leaf
+  that names I8MM, by `(attrs a64-i8mm)` or a `(cpu-has-a64-i8mm)` check, and in every leaf under `--a64-i8mm`. Any other
+  leaf gets the portable form, on every target.
+- **Pairwise:** `v128-addp-i16`, `v128-saddlp-{i8->i16,i16->i32}`, and `(v128-sadalp-i16->i32 acc a)`.
+- **Narrowing:** `v128-narrow-{i32->i16,i16->u8}` and `(v128-shrn-u32->i16 a 1..16)` keep the low bits of each lane without
+  saturating, and clear the upper half.
+- **Shifts:** `(v128-u8x16-{shl,shr} a 0..7)`, `(v128-u8x16-shift a counts)`, whose signed byte counts shift left, or right
+  when negative, `(v128-u8x16-sli a b 0..7)` and `(v128-u32x4-sli a b 0..31)`, which keep the low bits of `a` below the
+  shifted `b`, and `(v128-u8x16-usra a b 1..8)`.
+- **Multiply-accumulate:** `v128-{mla,mls}-i32`, `(v128-mla-lane-i32 acc a b 0..3)`, `v128-smlal-{lo,hi}-i16->i32`,
+  `(v128-smlal-lane-{lo,hi}-i16->i32 acc a b 0..7)`, `(v128-mull-lane-{lo,hi}-i16->i32 a b 0..7)`, and
+  `(v128-fmul-lane-f32 a b 0..3)`. Integer lanes wrap.
+- **Permutes:** `v128-uzp{1,2}-i32` and `(v128-ext-u8 a b 0..15)`, which takes 16 bytes of `a` then `b` from that offset.
+- **Other names:** `v128-addp-i32`, `v128-u32x4-shr` and `v128-i32x4-sar` are the portable `v128-i32x4-addp`,
+  `v128-i32x4-lshr` and `v128-i32x4-ashr`. The operations above, apart from the matrix multiply, are errors outside AArch64
+  rather than slow emulations.
+- **CPU checks:** `(cpu-has-a64-dotprod)` and `(cpu-has-a64-i8mm)` read `ID_AA64ISAR0_EL1` and `ID_AA64ISAR1_EL1`. Linux and
+  Android emulate that read for user code since Linux 4.11, which costs a trap, so check once outside a hot loop. Older
+  kernels stop the process instead. Apple systems do not allow the read, so the compiler rejects the checks there. Query
+  `hw.optional.arm.FEAT_I8MM` in the caller and use a contract.
+- **Guards:** in a leaf that names I8MM, the matrix multiply must sit where the check proved the feature on every path, or the
+  leaf must be marked `(attrs a64-i8mm)`. Otherwise it is an error, not a fallback, so call another leaf for the portable form.
+  Calls to a leaf marked `(attrs a64-i8mm)` or `(attrs a64-dotprod)` need the same proof, imports state the same contract,
+  and `--emit-header` names the requirement for C callers. The compiler checks all of this before it inlines a helper.
+  A `const-ptr-table` may hold marked leaves, and the code that calls through it must check the CPU.
+- **Module flags:** `--a64-i8mm` proves I8MM and `--a64-dotprod` proves DotProd in the whole module, next to any checks and
+  contracts. Neither feature proves the other, so `--a64-i8mm` leaves the guards of `sdot` and `udot` in force.
+- **Saved results prove nothing:** branch on the check itself, as `(if (cpu-has-a64-i8mm) ...)` does, alone or inside `and`.
+  A result kept in an `i64` for a later block, such as a loop body, or read more than once proves nothing to the compiler
+  or to `--verify-ir`. SMMLA behind it is an error, and dot products keep the baseline sequence. To check once for a whole
+  loop, put the loop inside the `if`, or move it to a leaf with a contract as `tile` does above.
+- **Dot products:** `v128-sdot-i8->i32` and `v128-udot-u8->i32` need no guard. Where DotProd is proven they become one `sdot`
+  or `udot`, and elsewhere they keep the baseline sequence, so one object can hold both.
+- **Verification:** `--verify-ir` proves each guard again from the machine IR, checks every operand, and decodes the same
+  instructions from the staged ELF or Mach-O object, which must match in order, registers and immediates.
+  The backend also stops with an error if one of its passes puts anything between a check and the branch it proves.
+
+[`als_a64_dotprod_i8mm_test.aln`](../tests/multi_target/alien_s/als_a64_dotprod_i8mm_test.aln) compares every operation with a
+scalar reference at `-O1`, `-O2` and `-Os`, with spilled operands and chained accumulators, and runs the baseline
+operations on a Cortex-A53 model, which has neither extension. It also runs the portable integer lanes on x86-64 and in
+Wasm, and checks at each level that the compiler and the verifier agree on saved, spilled and direct CPU checks, also in
+kernels that use `f32` parameters or `f32x4` sums next to the check. It covers each combination of the module flag, contracts
+and checks, helpers that `-O2` inlines, and loops whose bounds checks it hoists.
+
 ### AArch64 Intrinsics
 
 - **Allowlisted System Registers (`(a64-mrs REG)` -> `i64`, `(a64-msr! REG val)`):** Enforced fail-closed at both expansion time and in `alien-ir-verify` (case-insensitive matching; unlisted registers or invalid directions are rejected):
@@ -1096,7 +1162,9 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
         modulo 2^32. Portable code and baseline AArch64 require no DotProd extension.
         `--a64-dotprod` enables `SDOT` and `UDOT` in code generation and verification. For
         runtime dispatch, the host can select that object using the Linux `AT_HWCAP`
-        `ASIMDDP` bit. The default `--no-a64-dotprod` keeps the object baseline-compatible.
+        `ASIMDDP` bit, or one leaf can use
+        [`(cpu-has-a64-dotprod)`](#aarch64-neon-dotprod-and-i8mm-operations). The default `--no-a64-dotprod` keeps
+        every unguarded dot product baseline-compatible.
         The compiler rejects combining the two DotProd flags.
       - Pairwise int8 dot products: `(v128-sdot-pairs-i8->i32 acc a b)` and
         `(v128-udot-pairs-u8->i32 acc a b)` add byte products `2k`, `2k+1`, `2k+8` and `2k+9` to lane `k`,

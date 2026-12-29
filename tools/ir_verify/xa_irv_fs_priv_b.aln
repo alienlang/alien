@@ -1182,11 +1182,11 @@
         (cat "freestanding --verify-elf-mir rejects unauthenticated MIR jump tables in " (str (nth 0 fe)))
         (xav-s3-jtbl-err (cdr fns))))))
 
-;; Verify MIR dump `root` under `rt-tbls`, then require the freestanding ELF image `elf` to hold its exact encoding. The AVX2 and
-;; AVX-512 rules run first: verification sees the instructions they model, and the encoder sees the original ones without the
+;; Verify MIR dump `root` under `rt-tbls`, then require the freestanding ELF image `elf` to hold its exact encoding. The CPU
+;; feature rules run first: verification sees the instructions they model, and the encoder sees the original ones without the
 ;; contract rows. The `(abi-table ...)` of a module with 32-bit C types comes last in the dump. It is checked and taken off here.
 (def xav-fs-elf-bind-form-rt ((elf str) dump (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
-  (let* ((ab (xab-split dump)) (root (car ab)) (v5 (xav-simd-prelude root (xav-rt-cli-target rt-tbls) rt-tbls t))
+  (let* ((ab (xab-split dump)) (root (car ab)) (v5 (xav-simd-any-prelude root (xav-rt-cli-target rt-tbls) rt-tbls t nil))
          (ae (if (equal (at v5 1) "") (xab-audit (car (xav-sd-split (car (xav-arr-split-meta (at v5 0))))) (cdr ab) (xav-rt-ext-leaves rt-tbls) nil) nil)))
     (cond ((stringp ae) ae) ((equal (at v5 1) "") (xav-fs-elf-bind-core elf (if (null (at v5 2)) root (xav-simd-strip-contracts root)) (at v5 0) comp td (append rt-tbls (at v5 2))))
       (t (at v5 1)))))

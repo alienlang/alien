@@ -1755,7 +1755,7 @@
            (_b (if (pairp body) t (error "Alien-S: missing body statements after (attrs ...)")))
            (avx-p (xa-air-rt-in-list-p 'avx2-fma as))
            (pr (xa-fs-p3-check-def-attrs (if avx-p (xa-fs-p3-drop-sym as 'avx2-fma nil) as) nil nil nil))
-           (_v (if (and (nth 0 pr) (fx> (xa-s3-v512-tail-bits tail) 0)) (error "Alien-S: (attrs avx512) cannot be combined with an isr or fpu-state-transfer leaf") t)))
+           (_v (if (and (nth 0 pr) (fx> (xa-s3-v512-tail-bits tail) 0)) (error (cat "Alien-S: (attrs " (xa-v5-bits-nm (xa-s3-v512-tail-bits tail)) ") cannot be combined with an isr or fpu-state-transfer leaf")) t)))
       (cond
         ((and (nth 0 pr) (not (null (nth 1 pr)))) (error "Alien-S: (attrs isr) cannot be combined with (max-depth N)"))
         ((and avx-p (nth 0 pr)) (error "Alien-S: (attrs avx2-fma) cannot be combined with isr, hw-isr or fpu-state-transfer"))
@@ -2533,11 +2533,13 @@
 ;; `-O2` helper inlining on the unoptimized module, so the ordinary passes then see through the call. Returns
 ;; `(cons lmod leaves)`, unchanged when no private helper qualifies. On x86-64 the `(attrs avx2-fma)` markers become function
 ;; attributes first: an inlined marker would make its caller promise AVX2 too. Inlining also removes the contract calls that the
-;; CPU-feature checks look for, so a module that uses AVX2 or AVX-512 has to pass them without inlining first.
-(def xa-fs-p3-inline-o2 (m0 leaves addr-set isa-k ext-leaves)
+;; CPU-feature checks look for, and puts a helper's code behind the checks of its caller, so a module that uses AVX2, AVX-512,
+;; AArch64 DotProd or I8MM has to pass them without inlining first, as at `-O1` and `-Os`. `base` holds the AArch64 features that
+;; module flags prove.
+(def xa-fs-p3-inline-o2 (m0 leaves addr-set isa-k ext-leaves base)
   (let* ((x64-p (eq isa-k 'x64)) (m (if x64-p (xa-s3-v256-pre-mod m0) m0)) (r (xa-air-opt-l-inline-fs-mod m leaves addr-set nil isa-k))
-         (_g (if (and x64-p (nth 2 r) (xa-s3-v512-guarded-p (xa-air-mod-funcs m) ext-leaves))
-               (xa-s3-v512-audit-mod (xa-fs-opt-lmod-pub m t nil t nil) ext-leaves) t)))
+         (_g (if (and (not (eq isa-k 'wasm)) (nth 2 r) (or (xa-s3-v512-guarded-p (xa-air-mod-funcs m) ext-leaves) (and (not x64-p) (xa-s3-neon-guarded-p (xa-air-mod-funcs m)))))
+               (let ((om (xa-fs-opt-lmod-pub m t nil x64-p nil))) (if x64-p (xa-s3-v512-audit-mod om ext-leaves) (xa-s3-neon-audit-mod om ext-leaves base))) t)))
     (cons (nth 0 r) (nth 1 r))))
 
 ;; Run freestanding `-Os` cost-gated small `def-` inlining + verification/audit + backend compilation

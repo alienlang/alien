@@ -972,7 +972,7 @@
            (next-body (if (and isr-p (pairp body-xs) (eq xs body-xs)) nil body-xs))
            (_op-ok
              (cond
-               ((xa-fs-a64-op-base-p op) t)
+               ((or (xa-fs-a64-op-base-p op) (and allow-fp (not isr-p) (xa-s3-neon-a64-id-read-p ins))) t)
                ((and (cdr hw) (not isr-p) (equal ins '(svc 0))) t)
                ((case op ((crc32cb crc32ch crc32cw crc32cx) t) (else nil))
                 (if (car hw) t
@@ -2062,7 +2062,8 @@
          (get opts "rodata-addr") eb-specs (get opts "rodata-phys-addr") (not (null (get opts "smap")))
          (not (null (get opts "tsan-atomics"))) (not (null (get opts "allow-wasm-atomics")))
          (not (null (get opts "emit-leaf-sigs")))
-         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")) (get opts "a64-dotprod") (xa-fs-ec-validate-opt opts td is-wasm has-obj has-elf has-bin))))
+         (reverse (if (has opts "allow-extern-object-rev") (get opts "allow-extern-object-rev") nil)) (xa-fs-coff-parse-exports (get opts "export-dll")) (get opts "a64-dotprod") (xa-fs-ec-validate-opt opts td is-wasm has-obj has-elf has-bin)
+         (xa-s3-neon-base-bits opts))))
 
 ;; Compile AArch64 AIR-L functions sequentially without IPRA so every `call-leaf` preserves strict AAPCS64 call-clobbers.
 (def- xa-fs-a64-compile-fns (funcs lmap cmod target acc)
@@ -2076,7 +2077,7 @@
 
 ;; Compile AIR-L module `lmod` through the x86-64 or AArch64 backend, audit final MIR, layout, and encode.
 (def- xa-fs-compile-backend (lmod0 leaves priv-m cfg ro-pack ext-leaves ext-set)
-  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (if w64 (xa-w64-tag-mod lmod0 ext-leaves) (xa-s3-v512-audit-mod lmod0 ext-leaves)))
+  (let* ((w64 (and (xa-w64-td-p (vec-ref cfg 0)) (xa-w64-chk-leaves leaves))) (lmod (cond (w64 (xa-w64-tag-mod lmod0 ext-leaves)) ((vec-ref cfg 2) (xa-s3-v512-audit-mod lmod0 ext-leaves)) (t (xa-s3-neon-audit-mod lmod0 ext-leaves (vec-ref cfg 49)))))
          (pmode (if (fx> (xa-list-len ro-pack) 4) (xa-fs-s3-probe-mode (vec-ref (nth 4 ro-pack) 0)) nil)) (isa (vec-ref cfg 1)) (is-x64 (vec-ref cfg 2)) (leaf-align (vec-ref cfg 12))
          (trap-mode (vec-ref cfg 13)) (trap-sym (vec-ref cfg 14))
          (o2-p (vec-ref cfg 15)) (allow-priv (vec-ref cfg 16)) (allow-fp (vec-ref cfg 17))
@@ -2579,7 +2580,7 @@
          (routines (xa-s3-v512-add-probe (car exp-r) pmode)) (cg-info (cdr exp-r))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
-         (inl0 (if (and o2-p (not opt-size)) (xa-fs-p3-inline-o2 (if is-wasm m0 (xa-fs-s3-mark-tracked m0 sctx structs leaves)) leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves) (cons m0 leaves)))
+         (inl0 (if (and o2-p (not opt-size)) (xa-fs-p3-inline-o2 (if is-wasm m0 (xa-fs-s3-mark-tracked m0 sctx structs leaves)) leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves (vec-ref cfg 49)) (cons m0 leaves)))
          (leaves (cdr inl0)) (lmodr (xa-fs-opt-lmod-raw (car inl0) o2-p opt-size is-x64 (xa-fs-s3-wasm-cfg is-wasm leaves cfg))) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
          (vr (xa-air-verify-mod-driver-opts lmod0 t nil (cdr hw)))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))

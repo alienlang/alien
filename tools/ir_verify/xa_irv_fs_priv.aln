@@ -2339,8 +2339,9 @@
 ;; Independently verify the exact native lane operation signatures.
 (def xav-air-neon-typing-err ((dsts xai-str-pair-list) args (val-ty xai-str-str-map)) -> (? str)
   (let* ((tag (xav-air-nth-opnd args 0))
-         (sig (if (xav-air-sym-opnd-p tag) (xav-air-neon-sig (xav-air-id (nth 1 tag))) nil)))
-    (if (and (pairp sig) (null (xav-air-dst1-err dsts (car sig) "v.neon")) (xav-air-neon-args-ok-p (cdr args) (cdr sig) val-ty))
+         (kind (if (xav-air-sym-opnd-p tag) (xav-air-id (nth 1 tag)) "")) (sig (xav-air-neon-sig kind)) (tbl (xav-nx-air-sig kind)))
+    (if (or (and (pairp sig) (null (xav-air-dst1-err dsts (car sig) "v.neon")) (xav-air-neon-args-ok-p (cdr args) (cdr sig) val-ty))
+            (and (pairp tbl) (null (xav-air-dst1-err dsts (car tbl) "v.neon")) (xav-nx-air-args-ok-p (cdr args) (nth 1 tbl) (nth 2 tbl) (nth 3 tbl) val-ty)))
       nil
       "invalid v.neon operands or result")))
 

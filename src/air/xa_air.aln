@@ -835,7 +835,7 @@
                  ((or (equal op "v.select") (equal op "v.sdot") (equal op "v.shuf32")) '("l" "op" 3 3 0 0))
                  ((equal op "v.sqrt") '("l" "op" 1 1 0 0)) (t nil)))
       (97 (if (or (equal op "v.add") (equal op "v.and")) '("l" "op" 2 2 0 0) nil))
-      (110 (if (equal op "v.neon") '("l" "op" 2 4 0 0) nil))
+      (110 (if (equal op "v.neon") '("l" "op" 2 5 0 0) nil))
       (109 (cond ((equal op "v.maskz") (xa-s3-v512-air-op-info op)) ((or (equal op "v.mul") (equal op "v.min") (equal op "v.max")
                       (equal op "v.mull.lo") (equal op "v.mull.hi")) '("l" "op" 2 2 0 0))
                  ((equal op "v.movemask") '("l" "op" 1 2 0 0)) (t nil)))
