@@ -3,6 +3,7 @@
 
 (import data.yaml :as y)
 (import data.yaml_lex :as lex)
+(import data.yaml_scalar :as codec)
 (import json :as j)
 (import result :as res)
 (import formats_test_helpers :as th)
@@ -1777,6 +1778,86 @@
 (def- mk-int-pairs ((ks (list str)) (acc (list (pair str y/YVal)))) -> (list (pair str y/YVal))
   (if (null ks) (reverse acc) (mk-int-pairs (cdr ks) (cons (cons (car ks) (y/YInt (len (car ks)))) acc))))
 
+;; Values that the fast parser hands to a general scanner: folded text with deeper lines, header comments, keep chomping,
+;; indent digits, text that goes on below its line, and tabs or breaks that only the exact parent column can judge.
+(def- wide-values () -> (list str)
+  (list ">-\n    a\n      b\n    c" ">\n    a\n\n      b\n\n" "|+\n    a\n\n" "|  # note\n    a" ">-  # note\n    a\n    b" "|2\n    a" "|-1\n   a" ">-\n\n    a\n      b" ">-\n   \n"
+        ">\n    a\n     b\n  \tc" ">\n    a\n     b\n   \tc" ">\n    a\n     b\n\tc" ">\n    a\n     b\n   c" ">\n    a\n     b\n c" "|+\n   a\n  b" "|+\n  a" ">+\n a\n  b" "| x\n    a"
+        "w\n    x" "w\n\n\n    x  y # note" "w\n    x: y" "w\n    x:" "w # note\n    x" "w\n   \tx" "w\n  \tx" "w\n\tx" "w\n   x\n  y" "w\n x" "1\n    2" "true\n\n    x" "~\n    # note" "-1\n    - 2" "w\n    'x'\n    &y *z"))
+
+;; Compares both parsers on each value as a first or later entry, nested, in an item, and as a document.
+(def- wide-value-tests ((vs (list str)) (opts y/YamlOpts)) -> bool
+  (or (null vs)
+      (let ((v (car vs)))
+        (and (agree? (cat "k: " v "\n") opts) (agree? (cat "o:\n  k: " v "\n  z: 1\np: 2\n") opts) (agree? (cat "o:\n  j: 1\n  k: " v "\nq: " v) opts) (agree? (cat "o: &a\n  k: " v "\nz: *a\n") opts)
+             (agree? (cat "- " v "\n- z\n") opts) (agree? (cat "- a\n- b\n- " v "\n- z\n") opts) (agree? (cat "o:\n  - a: " v "\n  - " v "\n  -   " v "\n") opts)
+             (agree? (cat v "\n") opts) (agree? (cat "x\n--- " v "\n---\n" v) opts) (wide-value-tests (cdr vs) opts)))))
+
+;; Lines of a plain sequence: runs of one-line scalars and the items or siblings that end a run.
+(def- item-run-tests ((ends (list str)) (ind str)) -> bool
+  (or (null ends)
+      (let* ((e (car ends)) (run (cat ind "- a b\n" ind "- 12\n" ind "- 'q'\n" ind "- \"e\\n\"\n" ind "- null\n" ind "- 1.5 # c\n" ind "- -7\n")) (d (cat "k:\n" run ind e "\n" run "z: 1\n")))
+        (and (agree? d (y/yaml-default-opts)) (agree? (cat "k:\n" run ind e) (y/yaml-default-opts)) (agree? (cat run ind e "\n" run) (y/yaml-default-opts)) (item-run-tests (cdr ends) ind)))))
+
+;; A chain of anchors of 16 and more nodes, whose metrics the parser reuses, before aliases in every position.
+(def- anchor-chain () -> str
+  (cat "a: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 0, x, y, z, text of thirty-two bytes in all.., [q]]\nb: &b [*a, *a]\nc: &c\n  k: *b\n  l: {m: *a, n: &d [[*b]]}\n"
+       "e: &e\n  - *c\n  - k: *d\n    <<: *c\nf: [*e, &g {h: *e}, *g]\n"))
+
+;; Sweeps node, byte, and depth limits over the anchor chain, so each reused count, size, and height is exact.
+(def- anchor-chain-tests ((k i64)) -> bool
+  (or (fx> k 1500)
+      (and (agree? (anchor-chain) (y/yaml-opts 100000 64 1000 k 10 t)) (or (fx< k 280) (equal (outcome (y/yaml-parse-all-opts (anchor-chain) (y/yaml-opts k 64 1000 5000 10 t)))
+                                         (outcome (y/yaml-parse-all-opts (cat "%YAML 1.2\n---\n" (anchor-chain)) (y/yaml-opts k 64 1000 5000 10 t)))))
+           (agree? (anchor-chain) (y/yaml-opts 100000 (fxand k 31) 1000 5000 10 (fx= (fxand k 32) 0))) (anchor-chain-tests (fx+ k 7)))))
+
+;; Splits s into 8-byte keys with values, in order.
+(def- keys8 ((s str)) -> (list (pair str y/YVal))
+  (if (fx< (len s) 8) nil (cons (cons (sub s 0 8) (y/YInt (len s))) (keys8 (sub s 8 (len s))))))
+
+;; Counts the leading entries of kvs whose keys differ from all keys before them, which seen holds.
+(def- naive-uniq ((kvs (list (pair str y/YVal))) (seen (list str)) (i i64)) -> i64
+  (if (or (null kvs) (member (car (car kvs)) seen)) i (naive-uniq (cdr kvs) (cons (car (car kvs)) seen) (fx+ i 1))))
+
+;; Checks both ways to count the entries before the first repeated key against naive-uniq, and the emitters that rely on them.
+(def- uniq-agrees? ((kvs (list (pair str y/YVal)))) -> bool
+  (let ((want (naive-uniq kvs nil 0)))
+    (and (fx= (codec/uniq-count kvs kvs 0 (vec-make 128 nil) 128 0) want) (fx= (codec/uniq-map kvs 0 (map)) want)
+         (if (fx= want (len kvs)) (and (match (y/yaml-emit (y/YMap kvs)) ((res/Ok s) (ok-yval? (y/yaml-parse s) (y/YMap kvs))) (_ nil)) (res/ok-p (y/yaml-to-json-str (y/YMap kvs))))
+           (and (err-has? (y/yaml-emit (y/YMap kvs)) "duplicate mapping key on emit") (err-has? (y/yaml-to-json-str (y/YMap kvs)) "duplicate mapping key for JSON"))))))
+
+;; The 33 first keys share one slot of the plain key table and one slot of the salted table that a last key selects, so
+;; both tables of the emitters, and the one of the parser, give up and the seeded map decides. The second document ends with a repeated key.
+(def- crafted-key-tests () -> bool
+  (let ((c33 (cat "Ecu2tofbvkc8wdDvAj19f29DkBMqf7zP8WqyyfOzDnrgse4VyKbTGkWrFZgJuQucGtvASXb2cyzNl3StmgtdfU4OlJB0dSJrJwHx80KbYx2GtdlS6FaemwLvn5SxkbJu"
+                  "I23Xh28C4EDH7ZW1j51lfl1ZNpW6OliNlT4xtvSSlLRjnqYOmJ5HGACUrw4Fe6M87Ko8EY512KJdCKR8FkeMcm5cGi0WZBhMnEIweHt1vOUvr4XoONGK5B1Uzea5LmTTy9kpSeID")))
+    (and (uniq-agrees? (keys8 (cat c33 "qgoj9nFr"))) (uniq-agrees? (keys8 (cat c33 "XZ3v8n3xEcu2tofb"))) (uniq-agrees? (keys8 c33)) (uniq-agrees? (keys8 (cat c33 "Ecu2tofb")))
+         (uniq-agrees? (keys8 (cat c33 (sub c33 256 264) "Ecu2tofb"))) (uniq-agrees? (keys8 (sub c33 0 128))) (uniq-agrees? (keys8 (cat (sub c33 0 128) "Ecu2tofb"))) (uniq-agrees? (keys8 (cat (sub c33 0 120) "Ecu2tofb")))
+         (agree? (cat (mk-rows 0 33 (lambda ((i i64)) -> str (cat (sub c33 (fx* i 8) (fx+ 8 (fx* i 8))) ": 1\n")) "") "Ecu2tofb: 2\nz: 3\n") (y/yaml-default-opts))
+         (agree? (cat "m: {" (mk-rows 0 33 (lambda ((i i64)) -> str (cat (sub c33 (fx* i 8) (fx+ 8 (fx* i 8))) ": 1, ")) "") "z: 3, Ecu2tofb: 2}\n") (y/yaml-default-opts))
+         (agree? (cat (mk-rows 0 33 (lambda ((i i64)) -> str (cat (sub c33 (fx* i 8) (fx+ 8 (fx* i 8))) ": 1\n")) "") "Ecu2tofb: 2\nz: 3\n") (y/yamlopts-with-reject-duplicate-keys (y/yaml-default-opts) nil)))))
+
+;; Pins the exact byte charge of folded text next to aliases that make the text larger than its source.
+(def- wide-charge-tests () -> bool
+  (let* ((al (cat "b: &b " (th/rep "x" 300) "\n")) (src (cat al "l:\n- *b\n- *b\n")))
+    (and (fx= (min-bytes (cat src "k: some\n  text\n  here\nz: yy\n") 600) (fx+ 906 14)) (fx= (min-bytes (cat src "k: >\n  some\n    text\nz: yy\n") 600) (fx+ 906 12)))))
+
+;; Sweeps node limits over folded text and item runs.
+(def- folded-node-limits ((k i64)) -> bool
+  (or (fx> k 16)
+      (let ((d "a: x\n  y\nb:\n  - 1\n  - s\n  - 'q'\n  - x\n    y\n  - 2\nc: >\n  t\n    u\nd: x\n  y\n"))
+        (and (agree? d (y/yaml-opts 100000 64 k 1000 10 t)) (agree? d (y/yaml-opts 100000 64 1000 k 10 t)) (folded-node-limits (fx+ k 1))))))
+
+;; Runs the groups above, and JSON text indented by tabs.
+(def- wide-fast-path-tests () -> bool
+  (and (wide-value-tests (wide-values) (y/yaml-default-opts)) (wide-value-tests (wide-values) (y/yaml-opts 100000 3 9 9 2 nil))
+       (item-run-tests (list "- a: 1" "- a:b" "- 'x': 1" "- x\n     y" "- - x" "-" "-  x" "- [1]" "- *q" "- 99999999999999999999" "- 'x\n    y'" "- |\n    x" "x: 1" "# c\n" "- \"\\q\"" "-\tx" "- #c" "---") "")
+       (item-run-tests (list "- a: 1" "- x\n    y" "- x\n   y" "- 'x' y" "- y #c" "  - x" "- @" "-x" "- a\n- c") "  ") (item-run-tests (list "- a: 1" "- x\n   y" "- x\n     y" "-x") "   ")
+       (anchor-chain-tests 0) (crafted-key-tests) (wide-charge-tests) (folded-node-limits 0)
+       (ok-yval? (y/yaml-parse "{\n\t\"a\": [\n\t\t1,\n\t\t\"b\"\t\n\t],\n \t\"c\"\t:\t{}\n}\n")
+                 (y/YMap (list (cons "a" (y/YSeq (list (y/YInt 1) (y/YStr "b")))) (cons "c" (y/YMap nil)))))
+       (agree? "a: [1,\n\t2,\n---\n3]\n" (y/yaml-default-opts)) (agree? "a: [1,\t# c\n\t2]\nb: {a:\t1}\n" (y/yaml-default-opts))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
@@ -1831,5 +1912,6 @@
       ((not (emit-name-tests 1 32)) "FAIL: emit-name")
       ((not (emit-layout-tests)) "FAIL: emit-layout")
       ((not (json-key-order-tests)) "FAIL: json-key-order")
+      ((not (wide-fast-path-tests)) "FAIL: wide-fast-path")
       ((not (and (y/yaml-equal? dag40 dag40) (not (y/yaml-equal? dag40 (mk-yaml-dag 40 (y/YInt 2)))))) "FAIL: dag-equal")
       (t "ALL_TESTS_PASSED"))))
