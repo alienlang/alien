@@ -28,7 +28,7 @@
     (call "lib/db/acr_dist_alnr_node.aln" cdc-read
       ((and (fx> (nodest-rf s) 1) (not (quorum-p s))) (reply 4 "")))
     (call "lib/db/acr_dist_alnr_node.aln" snap-read
-      (if (and (fx= op 35) (not (quorum-p s))) (reply 4 "") _)))
+      (if (and (or (fx= op 35) (fx= op 73)) (not (quorum-p s))) (reply 4 "") _)))
   (root "db.acr_dist_alnr_node/rep-status"
     (call "lib/db/acr_dist_alnr_node.aln" group-add
       ((PlanReply st payload) (group-rep g (if repl 4 (rep-status s op st)) payload)))

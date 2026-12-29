@@ -46,8 +46,8 @@
   (def move-open-row ((m ShardMove)) -> dbt/DbRow
     (row3 (open-key) (shardmove-id m)
       (cat (bytes-byte (shardmove-role m)) (wr (shardmove-lo m)) (wr (shardmove-hi m)) (wr (shardmove-peer m)))))
-  ;; Row that decides move id: committed or aborted.
-  (def move-decision-row ((id i64) (committed bool)) -> dbt/DbRow (row3 (decision-key id) (if committed 1 0) ""))
+  ;; Row that decides move id of [lo, hi]: committed or aborted.
+  (def move-decision-row ((id i64) (lo i64) (hi i64) (committed bool)) -> dbt/DbRow (row3 (decision-key id) (if committed 1 0) (cat (wr lo) (wr hi))))
 
   ;; Integer column 1 of a row.
   (def- num-at ((r dbt/DbRow)) -> i64 (match (vec-get-or (dbt/dbrow-vals r) 1 (dbt/DbNull)) ((dbt/DbInt n) n) (_ -1)))
@@ -62,9 +62,14 @@
        (match (vec-get-or (dbt/dbrow-vals r) 2 (dbt/DbNull))
          ((dbt/DbBytes b) (make-shardmove (num-at r) (byte b 0) (rd b 1) (rd b 9) (rd b 17)))
          (_ (error "shard move: bad record"))))))
-  ;; Decision of move id at a node snapshot: 1 committed, 0 aborted, -1 none.
-  (def move-decision ((snap st/DbSnap) (id i64)) -> i64
-    (match (st/db-snap-get snap 4 (decision-key id)) ((res/Ok r) (num-at r)) ((res/Err _) -1)))
+  ;; Decision of move id of [lo, hi] at a node snapshot: 1 committed, 0 aborted, -1 none, 2 the id belongs to a move of another
+  ;; interval, about which nothing is said.
+  (def move-decision ((snap st/DbSnap) (id i64) (lo i64) (hi i64)) -> i64
+    (match (st/db-snap-get snap 4 (decision-key id))
+      ((res/Err _) -1)
+      ((res/Ok r)
+       (match (vec-get-or (dbt/dbrow-vals r) 2 (dbt/DbNull))
+         ((dbt/DbBytes b) (if (and (fx= (rd b 0) lo) (fx= (rd b 8) hi)) (num-at r) 2)) (_ (error "shard move: bad record"))))))
 
   ;; True when m is exactly the move id of [lo, hi] in this role.
   (def move-is-p ((m (? ShardMove)) (id i64) (role i64) (lo i64) (hi i64)) -> bool
@@ -78,7 +83,8 @@
     (if (fx> olo ohi) (cons lo hi) (cons (if (fx< lo olo) lo olo) (if (fx> hi ohi) hi ohi))))
 
   ;; What a coordinator may do after the destination answered its request to abort: 0 thaw the source, 1 finish the move
-  ;; once the destination confirmed the commit, -1 leave the source frozen. No answer is never taken for "not committed":
+  ;; once the destination confirmed the commit, 2 nothing, because the id belongs to an earlier move (committed, although this
+  ;; coordinator never sent MIG_COMMIT), -1 leave the source frozen. No answer is never taken for "not committed":
   ;; without a recorded abort (0) the source is thawed only if this coordinator never sent MIG_COMMIT (sent nil).
   (def move-settle-next ((status i64) (sent bool)) -> i64
-    (cond ((fx= status 0) 0) ((fx= status 3) 1) (sent -1) (t 0))))
+    (cond ((fx= status 0) 0) ((fx= status 3) (if sent 1 2)) (sent -1) (t 0))))
