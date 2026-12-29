@@ -1,0 +1,69 @@
+;;; Two private functions of ext/ml/alien_ml_rt.c: the scan for the parameters of a PTX kernel, which must not find one inside
+;;; a quoted string, and the words of this processor that name a file in the cache of native kernels.
+;;;
+;;;   ptx_entry_probe FACTS TARGET
+;;;
+;;; C functions: rt_ptx_entry_param_count rt_isa_fingerprint
+;;; C names: RtIsaFingerprint
+;;; C fields: RtIsaFingerprint nwords words words[0]
+
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c param-count "c_rt_ptx_entry_param_count" ((ptx c-str) (name c-str)) -> i32)
+(extern-c fingerprint "c_rt_isa_fingerprint" ((fp c-ptr)) -> void)
+(extern-c c-cpuid "probe_cpuid" ((fn i64) (sub i64) (regs c-ptr) (n i64)) -> i64)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; Two parameters; a comment in front of the name; the name in a quoted file name with an escaped quote; another name.
+(def- check-entries () -> bool !ffi
+  (let ((two ".version 7.0\n.target sm_80\n.visible .entry k_a(\n  .param .u64 p0,\n  .param .u32 p1\n)\n{ ret; }\n")
+        (comment ".visible .entry/*c*/k_a(\n  .param .u64 p0\n)\n{ ret; }\n")
+        (quoted (cat ".file 1 \"x\\\".entry k_a(.param .u64 a, .param .u64 b, .param .u64 c)\"\n"
+                     ".visible .entry k_a(\n  .param .u64 p0\n)\n{ ret; }\n"))
+        (other ".visible .entry k_b(\n  .param .u64 p0\n)\n{ ret; }\n"))
+    (x/want! ((param-count two "k_a") 2) ((param-count comment "k_a") 1) ((param-count quoted "k_a") 1)
+             ((param-count other "k_a") -1))))
+
+;; The registers EAX, EBX, ECX and EDX of CPUID leaf fn, subleaf sub.
+(def- cpuid ((fn i64) (sub i64)) -> (list i64) !ffi
+  (k/scope (let ((p (k/buf 16))) (c-cpuid fn sub p 16) (list (k/w32 p 0) (k/w32 p 1) (k/w32 p 2) (k/w32 p 3)))))
+
+;; n words of the fingerprint at fp from word i on, which it must have.
+(def- words-at ((fp int) (i i64) (n i64)) -> (list any) !ffi
+  (k/chk! (cat "the fingerprint has " (str (fx+ i n)) " words") (<= (fx+ i n) (c/get fp "RtIsaFingerprint.nwords")))
+  (k/listing (lambda ((j i64)) -> any (k/w32 (c/addr fp "RtIsaFingerprint.words") (fx+ i j))) n))
+
+;; Leaves 0 and 1 without the APIC number, then those of leaves 7, 13, 36 and 0x80000001 that this processor has.
+(def- check-x86 ((fp int)) -> bool !ffi
+  (let* ((basic (cpuid 0 0)) (top (car basic)) (one (cpuid 1 0)) (seven (if (fx>= top 7) (cpuid 7 0) nil))
+         (more (and seven (fx>= (car seven) 1))) (at (fx+ 10 (fx+ (if seven 4 0) (if more 4 0))))
+         (last (fx+ at (fx+ (if (fx>= top 13) 1 0) (if (fx>= top 36) 2 0)))) (high (x/hx "80000001")))
+    (k/chk! "at least 11 words" (>= (c/get fp "RtIsaFingerprint.nwords") 11))
+    (x/want! ((words-at fp 0 5) (cons (x/hx "86") basic)) ((words-at fp 5 3) (list (nth 0 one) (nth 2 one) (nth 3 one))))
+    (if seven (x/want! ((words-at fp 10 4) seven)) nil)
+    (if more (x/want! ((words-at fp 14 4) (cpuid 7 1))) nil)
+    (if (fx>= (car (cpuid (x/hx "80000000") 0)) high)
+      (let ((extended (cpuid high 0))) (x/want! ((words-at fp (fx+ last 1) 2) (list (nth 2 extended) (nth 3 extended)))))
+      t)))
+
+;; The auxiliary vector's AT_HWCAP (16) and AT_HWCAP2 (26). Only Linux has getauxval.
+(def- hwcap ((kind i64)) -> int !ffi (call-c-fn (c-fn (u64) -> u64) (c-dlsym 0 "getauxval") kind))
+(def- check-arm ((fp int)) -> bool !ffi
+  (let ((ws (words-at fp 0 5)))
+    (x/want! ((c/get fp "RtIsaFingerprint.nwords") 5) ((nth 0 ws) (x/hx "a64"))
+             ((x/word64 (nth 2 ws) (nth 1 ws)) (hwcap 16)) ((x/word64 (nth 4 ws) (nth 3 ws)) (hwcap 26)))))
+
+;; Runs both checks. A fingerprint is dirty before the call.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (check-entries)
+    (let* ((fp (k/dirty (c/size "RtIsaFingerprint") 165)) (target (nth 2 (sys-argv))) (_f (fingerprint fp))
+           (n (c/get fp "RtIsaFingerprint.nwords")))
+      (k/chk! "a word count from 1 to 32"
+              (and (> n 0) (<= n (/ (c/size "RtIsaFingerprint.words") (c/size "RtIsaFingerprint.words[0]")))))
+      (cond ((equal target "x86-64-linux") (check-x86 fp)) ((equal target "aarch64-linux") (check-arm fp)) (t nil))))
+  (print "PASS ptx_entry_probe")
+  0)

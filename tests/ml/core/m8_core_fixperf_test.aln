@@ -31,6 +31,7 @@
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.runtime_build :as rb)
+(import ml.cabi_harness :as ch)
 (import ml.nn :as nn)
 (import ml.autograd :as ag)
 (import ml.lora :as lora)
@@ -47,6 +48,7 @@
 (import ml.gpu_bank_check :as gbc)
 (import ml.fuse :as fu)
 (import ml.fuse_rt :as frt)
+(import valgrind_support :as vgs)
 (import ml_core_pure_helpers :only (bytes-to-list det-zero f32v->list))
 
 ;; ---------------------------------------------------------------------------
@@ -138,24 +140,42 @@
 (def- i32v-list ((v i32-vec)) -> (list i64)
   (i32v-loop v (fx- (i32-vec-len v) 1) nil))
 
-;; Builds a tiny C launcher that sets one environment variable and execs rt-bin (zero-shell).
-(def- build-env-launcher! ((tmpdir str) (name str) (rt-bin str) (env-lines str)) -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   env-lines
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_w (sh/write-atomic c-path src 384))
-         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build " name ": " (at res 2)) (fx= (at res 0) 0))
-    bin-path))
+;; Builds program out from driver nm of tests/ml/c_abi_drivers without a C file. c-flags name the C headers that it needs.
+(def- build-driver! ((out str) (nm str) (c-flags (list str)) (link (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                      "--lib-dir" "tests/ml/ffi"
+                                      "tests/ml/c_abi_drivers/build_driver.aln" out
+                                      (cat "tests/ml/c_abi_drivers/" nm ".aln") "--cc" "cc" "--c")
+                                c-flags (list "--link") link) "")))
+    (assert-eq (cat "build " nm ": " (at r 1) (at r 2)) 0 (at r 0))
+    out))
+
+;; Builds probe nm, runs it with its file of C facts and args, and again under Memcheck where Valgrind exists.
+(def- run-probe! ((msg str) (tmpdir str) (nm str) (c-flags (list str)) (link (list str)) (args (list str))) -> bool
+      (!io !fs-ro !exec)
+  (let* ((bin (build-driver! (sh/path-join tmpdir nm) nm (append (list "-std=c11" "-O1" "-I." "-Iext/ml") c-flags) link))
+         (argv (cons bin (cons (cat bin ".facts") args))) (vg (sh/which "valgrind"))
+         (check (lambda ((how str) (argv (list str))) -> bool
+                  (let ((r (sh/exec-cmd argv "")))
+                    (assert-eq (cat msg how ": " (at r 2)) (list 0 (cat "PASS " nm "\n")) (list (at r 0) (at r 1)))))))
+    (check "" argv)
+    (if (null vg) (print (cat "  [INFO] valgrind not found: no Memcheck run of " nm))
+      (check ", under Memcheck"
+        (vgs/valgrind-argv vg tmpdir
+          (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                                                   "--show-leak-kinds=all") argv))))
+    t))
+
+;; Those of leaf flags that are for the compiler, or else the objects.
+(def- leaf-flags ((xs (list str)) (compiler bool)) -> (list str)
+  (cond ((null xs) nil) ((equal (s/starts-with (car xs) "-") compiler) (cons (car xs) (leaf-flags (cdr xs) compiler)))
+        (t (leaf-flags (cdr xs) compiler))))
+
+;; Makes program name in tmpdir, which sets the variables env, each NAME=VALUE, and then becomes rt-bin (zero-shell).
+(def- build-env-launcher! ((tmpdir str) (name str) (rt-bin str) (env (list str))) -> str (!fs !fs-ro !exec !try)
+  (let ((bin-path (sh/path-join tmpdir name)))
+    (sh/write-atomic (cat bin-path ".env") (cat (string-join (cons rt-bin env) "\n") "\n") 384)
+    (build-driver! bin-path "env_launcher" nil nil)))
 
 ;; Uploads a float list to sess as dtype dt and returns the handle.
 (def- upload-floats! ((sess rt/RtSession) (dt sym) (xs (list f64))) -> i64 (!io !fs !net !try)
@@ -224,9 +244,8 @@
   (print "[1/9] Column-sharded decode/skinny GEMM parity + ALIEN_ML_THREADS clamp...")
   (let* ((rt-bin (assert-ok "build daemon" (rt/rt-build-daemon "." nil)))
          (abs-bin (let ((ap (sh/abs-path rt-bin))) (if (null ap) rt-bin ap)))
-         (l-one (build-env-launcher! tmpdir "rt_threads_1" abs-bin "    setenv(\"ALIEN_ML_THREADS\", \"1\", 1);\n"))
-         (l-big (build-env-launcher! tmpdir "rt_threads_big" abs-bin
-                                     "    setenv(\"ALIEN_ML_THREADS\", \"4294967297\", 1);\n"))
+         (l-one (build-env-launcher! tmpdir "rt_threads_1" abs-bin (list "ALIEN_ML_THREADS=1")))
+         (l-big (build-env-launcher! tmpdir "rt_threads_big" abs-bin (list "ALIEN_ML_THREADS=4294967297")))
          (s-1 (assert-ok "start 1-thread daemon" (rt/rt-start l-one "cpu")))
          (s-mt (assert-ok "start clamped daemon" (rt/rt-start l-big "cpu")))
          (i1 (assert-ok "info 1-thread" (rt/rt-info s-1)))
@@ -464,29 +483,12 @@
 ;; Verifies keyword-named kernels load through the .entry-checking mock and the mock rejects mismatches.
 (def- test-kernel-name-sanitize! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[4/9] T-H4 runtime/ptx_emit kernel-name sanitization on .entry-checking mock CUDA...")
-  (let* ((probe-c (sh/path-join tmpdir "mock_entry_probe.c"))
-         (probe-bin (sh/path-join tmpdir "mock_entry_probe"))
-         (src (cat "#include \"ext/ml/mock_libcuda.c\"\n"
-                   "int main(void) {\n"
-                   "  const char *img = \".version 7.0\\n.target sm_80\\n// .entry ghost() { ret; }\\n.visible .entry/* comment */\\n k_cp/* args */(\\n  .param .u64 p\\n)\\n{ ret; }\\n\";\n"
-                   "  CUmodule m = NULL; CUfunction f = NULL;\n"
-                   "  if (cuModuleLoadDataEx(&m, img, 0, NULL, NULL) != CUDA_SUCCESS) return 1;\n"
-                   "  if (cuModuleGetFunction(&f, m, \"k_cp\") != CUDA_SUCCESS) return 2;\n"
-                   "  if (cuModuleGetFunction(&f, m, \"cp\") != CUDA_ERROR_NOT_FOUND) return 3;\n"
-                   "  if (cuModuleGetFunction(&f, m, \"k_c\") != CUDA_ERROR_NOT_FOUND) return 4;\n"
-                   "  if (cuModuleGetFunction(&f, m, \"ghost\") != CUDA_ERROR_NOT_FOUND) return 5;\n"
-                   "  if (cuModuleUnload(m) != CUDA_SUCCESS) return 6;\n"
-                   "  return 0;\n"
-                   "}\n"))
-         (cu-fs-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
+  (let* ((cu-fs-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
          (rcu (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
-         (_rcu (assert-eq (cat "build mock_libcuda_fs.o: " (at rcu 2)) 0 (at rcu 0)))
-         (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror"
-                                probe-c cu-fs-o "-o" probe-bin "-lm") "")))
-    (assert-eq (cat "compile mock .entry probe: " (at cc 2)) 0 (at cc 0))
-    (assert-eq "mock cuModuleGetFunction checks .entry names" 0 (at (sh/exec-cmd (list probe-bin) "") 0)))
+                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") "")))
+    (assert-eq (cat "build mock_libcuda_fs.o: " (at rcu 2)) 0 (at rcu 0))
+    (run-probe! "mock cuModuleGetFunction checks .entry names" tmpdir "mock_entry_probe"
+                (list "-include" "ext/ml/mock_libcuda.c") (list cu-fs-o) nil))
   (assert-eq "ptx_emit sanitizes cp" "k_cp" (pe/sanitize-kernel-name "cp"))
   (assert-eq "ptx_emit sanitizes mma" "k_mma" (pe/sanitize-kernel-name "mma"))
   (assert-eq "ptx_emit keeps ordinary names" "my_kernel" (pe/sanitize-kernel-name "my-kernel"))
@@ -498,9 +500,8 @@
                                   (sh/path-join tmpdir "mock_libcuda_fs.o") "-lm") ""))
          (_c (assert-eq (cat "build mock libcuda: " (at r-cu 2)) 0 (at r-cu 0)))
          (launcher (build-env-launcher! tmpdir "rt_mock_cuda" abs-bin
-                                        (cat "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                                             "    setenv(\"ALIEN_ML_NO_CUBLAS\", \"1\", 1);\n"
-                                             "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n")))
+                                        (list "ALIEN_ML_ALLOW_MOCK=1" "ALIEN_ML_NO_CUBLAS=1"
+                                              (cat "ALIEN_ML_CUDA_LIB=" cuda-so))))
          (sess (assert-ok "start mock cuda" (rt/rt-start launcher "cuda")))
          (k-cp (assert-ok "verify cp" (gv/verify-kernel (assert-ok "parse cp" (fe/parse-kernel (named-copy-kernel 'cp))))))
          (k-mma (assert-ok "verify mma" (gv/verify-kernel (assert-ok "parse mma" (fe/parse-kernel (named-copy-kernel 'mma)))))))
@@ -716,39 +717,12 @@
                   (shp/shape-matmul '(1073741824 1) '(1 1073741824)) "output shape overflow")
   (assert-err-has "shape-matmul rejects negative dims" (shp/shape-matmul '(-1 3) '(3 4)) "invalid input shape")
   (assert-eq "shape-matmul batched ok" '(ok (5 2 4) (5) 2 3 4) (shp/shape-matmul '(5 2 3) '(3 4)))
-  (let* ((probe-c (sh/path-join tmpdir "cublas_k0_probe.c"))
-         (probe-bin (sh/path-join tmpdir "cublas_k0_probe"))
-         (fs-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
+  (let* ((fs-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
          (rf (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
-         (_rf (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0)))
-         (src (cat "#include \"ext/ml/mock_libcublas.c\"\n"
-                   "#include <math.h>\n"
-                   "int main(void) {\n"
-                   "  cublasHandle_t h = NULL;\n"
-                   "  if (cublasCreate_v2(&h) != CUBLAS_STATUS_SUCCESS) return 1;\n"
-                   "  float A[1] = {1.0f}, B[1] = {1.0f};\n"
-                   "  float C[4] = {1.0f, 2.0f, 3.0f, 4.0f};\n"
-                   "  float an = NAN, b0 = 0.0f, b2 = 2.0f;\n"
-                   "  if (cublasSgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &an, A, 2, B, 1, &b2, C, 2) != CUBLAS_STATUS_SUCCESS) return 2;\n"
-                   "  if (C[0] != 2.0f || C[1] != 4.0f || C[2] != 6.0f || C[3] != 8.0f) return 3;\n"
-                   "  if (cublasSgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &an, A, 2, B, 1, &b0, C, 2) != CUBLAS_STATUS_SUCCESS) return 4;\n"
-                   "  for (int i = 0; i < 4; ++i) if (C[i] != 0.0f) return 5;\n"
-                   "  double D[4] = {1.0, 2.0, 3.0, 4.0}, Ad[1] = {1.0}, Bd[1] = {1.0};\n"
-                   "  double dan = NAN, db2 = 2.0;\n"
-                   "  if (cublasDgemm_v2(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &dan, Ad, 2, Bd, 1, &db2, D, 2) != CUBLAS_STATUS_SUCCESS) return 6;\n"
-                   "  if (D[0] != 2.0 || D[3] != 8.0) return 7;\n"
-                   "  uint16_t Ch[4] = {0x3c00u, 0x3c00u, 0x3c00u, 0x3c00u}, Ah[1] = {0x3c00u}, Bh[1] = {0x3c00u};\n"
-                   "  if (cublasGemmEx(h, CUBLAS_OP_N, CUBLAS_OP_N, 2, 2, 0, &an, Ah, CUDA_R_16F, 2, Bh, CUDA_R_16F, 1, &b0, Ch, CUDA_R_16F, 2, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) return 8;\n"
-                   "  for (int i = 0; i < 4; ++i) if (Ch[i] != 0u) return 9;\n"
-                   "  if (cublasDestroy_v2(h) != CUBLAS_STATUS_SUCCESS) return 10;\n"
-                   "  return 0;\n"
-                   "}\n"))
-         (_w (write-file probe-c src))
-         (cc (sh/exec-cmd (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Werror"
-                                probe-c fs-o "-o" probe-bin "-lm") "")))
-    (assert-eq (cat "compile cuBLAS k==0 probe: " (at cc 2)) 0 (at cc 0))
-    (assert-eq "mock cuBLAS k==0 with NaN alpha computes C = beta * C" 0 (at (sh/exec-cmd (list probe-bin) "") 0)))
+                                "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") "")))
+    (assert-eq (cat "build mock_libcublas_fs.o: " (at rf 2)) 0 (at rf 0))
+    (run-probe! "mock cuBLAS k==0 with NaN alpha computes C = beta * C" tmpdir "cublas_k0_probe"
+                (list "-include" "ext/ml/mock_libcublas.c") (list fs-o) nil))
   t)
 
 ;; ---------------------------------------------------------------------------
@@ -1148,58 +1122,25 @@
       (assert-eq "no leaked handles" "0" (map-get-or info "active_handles" "")))
     (assert-ok "stop" (rt/rt-stop sess)))
   ;; PTX .entry parameter scan (escaped quotes, comments after .entry) and the native ISA cache fingerprint.
-  (let* ((probe-c (sh/path-join tmpdir "ptx_entry_probe.c"))
-         (probe-bin (sh/path-join tmpdir "ptx_entry_probe"))
-         (src (cat "#define main alien_ml_rt_daemon_main\n"
-                   "#include \"ext/ml/alien_ml_rt.c\"\n"
-                   "#undef main\n"
-                   "int main(void) {\n"
-                   "    const char *p1 = \".version 7.0\\n.target sm_80\\n.visible .entry k_a(\\n  .param .u64 p0,\\n  .param .u32 p1\\n)\\n{ ret; }\\n\";\n"
-                   "    const char *p2 = \".visible .entry/*c*/k_a(\\n  .param .u64 p0\\n)\\n{ ret; }\\n\";\n"
-                   "    const char *p3 = \".file 1 \\\"x\\\\\\\".entry k_a(.param .u64 a, .param .u64 b, .param .u64 c)\\\"\\n.visible .entry k_a(\\n  .param .u64 p0\\n)\\n{ ret; }\\n\";\n"
-                   "    const char *p4 = \".visible .entry k_b(\\n  .param .u64 p0\\n)\\n{ ret; }\\n\";\n"
-                   "    if (rt_ptx_entry_param_count(p1, \"k_a\") != 2) return 1;\n"
-                   "    if (rt_ptx_entry_param_count(p2, \"k_a\") != 1) return 2;\n"
-                   "    if (rt_ptx_entry_param_count(p3, \"k_a\") != 1) return 3;\n"
-                   "    if (rt_ptx_entry_param_count(p4, \"k_a\") != -1) return 4;\n"
-                   "    RtIsaFingerprint fp;\n"
-                   "    rt_isa_fingerprint(&fp);\n"
-                   "    if (fp.nwords <= 0 || fp.nwords > (int)(sizeof(fp.words) / sizeof(fp.words[0]))) return 5;\n"
-                   "#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))\n"
-                   "    unsigned int a, b, c, d;\n"
-                   "    __cpuid(0, a, b, c, d);\n"
-                   "    if (fp.nwords < 11 || fp.words[0] != 0x86u || fp.words[1] != a || fp.words[2] != b || fp.words[3] != c || fp.words[4] != d) return 6;\n"
-                   "    if (!__get_cpuid(1, &a, &b, &c, &d) || fp.words[5] != a || fp.words[6] != c || fp.words[7] != d) return 7;\n"
-                   "    int i = 10;\n"
-                   "    if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) {\n"
-                   "        if (fp.nwords < i + 4 || fp.words[i] != a || fp.words[i+1] != b || fp.words[i+2] != c || fp.words[i+3] != d) return 8;\n"
-                   "        i += 4;\n"
-                   "        if (a >= 1) {\n"
-                   "            __cpuid_count(7, 1, a, b, c, d);\n"
-                   "            if (fp.nwords < i + 4 || fp.words[i] != a || fp.words[i+1] != b || fp.words[i+2] != c || fp.words[i+3] != d) return 9;\n"
-                   "            i += 4;\n"
-                   "        }\n"
-                   "    }\n"
-                   "    if (fp.words[1] >= 0xDu) ++i;\n"
-                   "    if (fp.words[1] >= 0x24u) i += 2;\n"
-                   "    if (__get_cpuid(0x80000001u, &a, &b, &c, &d) &&\n"
-                   "        (fp.nwords < i + 3 || fp.words[i+1] != c || fp.words[i+2] != d)) return 10;\n"
-                   "#elif defined(__aarch64__) && defined(__linux__)\n"
-                   "    if (fp.nwords != 5 || fp.words[0] != 0xa64u ||\n"
-                   "        ((uint64_t)fp.words[2] << 32 | fp.words[1]) != getauxval(AT_HWCAP) ||\n"
-                   "        ((uint64_t)fp.words[4] << 32 | fp.words[3]) != getauxval(AT_HWCAP2)) return 11;\n"
-                   "#endif\n"
-                   "    return 0;\n"
-                   "}\n"))
-         (_w (write-file probe-c src))
-         (w2f (rb/w2-leaf-flags "." tmpdir))
-         (cc (sh/exec-cmd (append (list "cc" "-std=c11" "-O1" "-I." "-Iext/ml" "-Wall" "-Wextra" "-Wno-unused-function"
-                                        probe-c)
-                                  w2f (list "-o" probe-bin "-pthread" "-ldl" "-lm")) "")))
-    (assert-eq (cat "compile PTX entry probe: " (at cc 2)) 0 (at cc 0))
-    (assert-eq "PTX .entry scan: escaped quotes, trailing comments, missing entry, ISA fingerprint" 0
-               (at (sh/exec-cmd (list probe-bin) "") 0)))
+  (let ((w2f (rb/w2-leaf-flags "." tmpdir)) (target (ch/host-target)))
+    (run-probe! "PTX .entry scan: escaped quotes, trailing comments, missing entry, ISA fingerprint" tmpdir
+                "ptx_entry_probe"
+      (append (leaf-flags w2f t) (list "-Dmain=alien_ml_rt_daemon_main" "-include" "ext/ml/alien_ml_rt.c"))
+      (append (leaf-flags w2f nil) (list (cpuid-input! tmpdir target))) (list target)))
   t)
+
+;; Linker input for probe_cpuid: the instruction on x86-64, and nothing behind the name elsewhere.
+(def- cpuid-input! ((tmpdir str) (target str)) -> str !exec
+  (cond
+    ((equal target "x86-64-linux")
+     (let* ((obj (sh/path-join tmpdir "cpuid.o"))
+            (r (sh/exec-cmd (list "./build/alien" "--target" "x86-64-none" "--allow-priv-isa" "-O2" "--verify-ir" "--file"
+                                  "tests/ml/c_abi_drivers/cpuid.als"
+                                  "--out-obj" obj) "")))
+       (assert-eq (cat "build cpuid.o: " (at r 2)) 0 (at r 0))
+       obj))
+    ((s/ends-with target "-darwin") "-Wl,-U,_probe_cpuid")
+    (t "-Wl,--defsym=probe_cpuid=0")))
 
 ;; ---------------------------------------------------------------------------
 ;; Main
