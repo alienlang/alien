@@ -1,0 +1,255 @@
+;;; tests/ml/rt_aln/cuda_video_dit/vdit_mock.aln -- Logging driver for the parity test of the VD_ verbs.
+;;;
+;;; The driver plays the CUDA and cuBLASLt side for cuda_core_vision and writes every effect to one log in call order. The C oracle
+;;; of the test writes the same text from its own driver tables, so equal logs mean equal driver calls. Items follow " ; ":
+;;;   M load module    N unload    T name attribute value    L name grid block shared parameters    A bytes allocated
+;;;   F buffer freed   Y wait      U place bytes hash        D place bytes                          W path bytes hash
+;;;   H count operation (candidates asked)    B place (bias bound again)    X operation | operands | algorithm workspace
+;;;   E0 E1 timer start and stop              Z operation destroyed         J tensors joined to the graph
+;;; A place is @tensor+bytes, P for memory that the driver handed out, or hexadecimal. Parameters are places, u or f and
+;;; hexadecimal bits, or bSIZE:HASH for a struct.
+;;;
+;;; Seventy tensors of 2^26 elements exist: a letter for the dtype (b bf16, h f16, f f32, i i32, l i64, u u8, w u32) and a digit.
+
+(module vdit_mock
+  (import cuda_core_vision :as v)
+  (import cuda_core_vision_ctx :as x)
+  (import cuda_core_vision_plan :as p)
+  (import str :as s)
+  (export Sim start run-line down command)
+
+  ;; Driver state: settings by name, tensors by handle, the reversed log, library operations by number, the next free address and
+  ;; the handles that joined the graph during this call.
+  (struct Sim (env any) (slots any) (log (list str)) (ops any) (next int) (held (list int)))
+
+  ;; Dtype letter, dtype code and element bytes, ten tensors each.
+  (def- letters () -> (list any) '(("b" 8 2) ("h" 7 2) ("f" 0 4) ("i" 2 4) ("l" 4 8) ("u" 9 1) ("w" 3 4)))
+  ;; Bytes between the starts of two tensors.
+  (def- stride () -> int 68719476736)
+  ;; Handle of tensor k. The upper bits are set, so a handle that is cut to 63 bits or read as signed is not found.
+  (def- handle ((k int)) -> int (+ 13835058055282163712 k))
+
+  ;; All tensors as a map from handle to slot; base is added to every address, and each has n elements.
+  (def- all-slots ((k any) (base int) (n int) (m any)) -> any
+    (if (>= k 70)
+      m
+      (let* ((l (nth (/ k 10) (letters))) (nb (* n (nth 2 l))))
+        (all-slots (+ k 1) base n (put m (handle k) (x/make-ccvslot (handle k) (+ base (* (stride) (+ k 1))) n nb nb (nth 1 l) t nil))))))
+
+  ;; Settings of a loaded device: three candidates, of which the last needs too much workspace, and no injected failure.
+  (def- defaults () -> any
+    (put (put (put (put (put (put (put (put (map) 'is-cuda t) 'loaded t) 'sm-arch "sm_90") 'context 17) 'lt-ready t) 'lt-present t)
+              'offers '((0 4096 32) (0 0 33) (0 1099511627776 34))) 'stat 0))
+  ;; A driver that has loaded nothing.
+  (def- new-sim () -> Sim (make-sim (defaults) (all-slots 0 0 67108864 (map)) nil (map) 70368744177664 nil))
+
+  ;; Appends one item to the log.
+  (def- note ((u Sim) (t0 str)) -> Sim (sim-with-log u (cons (cat " ; " t0) (sim-log u))))
+  ;; Changes one setting.
+  (def- setting ((u Sim) (k any) (x0 any)) -> Sim (sim-with-env u (put (sim-env u) k x0)))
+  ;; Reads one setting.
+  (def- look ((u Sim) (k any)) -> any (get-or (sim-env u) k nil))
+
+  ;; Lowercase hexadecimal text of a non-negative integer.
+  (def- hex ((n any)) -> str (if (< n 16) (sub "0123456789abcdef" n (+ n 1)) (cat (hex (/ n 16)) (hex (mod n 16)))))
+  ;; Polynomial hash of the bytes of s as eight hexadecimal digits.
+  (def- digest ((t0 str)) -> str (let ((h (hex (roll t0 0 7)))) (cat (sub "00000000" (len h) 8) h)))
+  (def- roll ((t0 str) (i i64) (h i64)) -> i64 (if (fx>= i (len t0)) h (roll t0 (fx+ i 1) (fxmod (fx+ (fx* h 16777619) (byte t0 i)) 2147483647))))
+  ;; Canonical f32 bits for hashing: every NaN maps to 0x7fc00000, safe across x86-64 and ARM64.
+  (def- canon ((b i64)) -> i64
+    (if (and (fx= (fxand b 2139095040) 2139095040) (not (fx= (fxand b 8388607) 0))) 2143289344 b))
+
+  ;; Little-endian 32-bit word i of a byte string.
+  (def- word-at ((s str) (i i64)) -> i64 (let ((o (fx* 4 i))) (fx+ (fx+ (byte s o) (fxshl (byte s (fx+ o 1)) 8)) (fx+ (fxshl (byte s (fx+ o 2)) 16) (fxshl (byte s (fx+ o 3)) 24)))))
+  ;; The 64-byte by-value solver struct of VD_UNIPC: twelve f32 fields, then cfg, corr and the two orders, each at most 2.
+  (def- uni-struct? ((s str)) -> bool (and (fx= (len s) 64) (fx< (word-at s 12) 3) (fx< (word-at s 13) 3) (fx< (word-at s 14) 3) (fx< (word-at s 15) 3)))
+  ;; The solver struct with each NaN f32 field mapped to 0x7fc00000: libm may leave either NaN sign in a field (neg of logf's
+  ;; NaN), and the C driver and this one must agree on the hash of the struct whatever the machine.
+  (def- canon-uni-fields ((s str) (i i64) (acc str)) -> str
+    (if (fx>= i 16) acc (canon-uni-fields s (fx+ i 1) (cat acc (bytes-u32 (if (fx< i 12) (canon (word-at s i)) (word-at s i)))))))
+  (def- canon-uni ((s str)) -> str (canon-uni-fields s 0 ""))
+
+  ;; Name of tensor k.
+  (def- name-of ((k any)) -> str (cat (car (nth (/ k 10) (letters))) (str (mod k 10))))
+  ;; Text of an address or 64-bit integer; a caret marks the upper half of the address space.
+  (def- place ((q any)) -> str
+    (cond
+      ((>= q 9223372036854775808) (cat "^" (place (- q 9223372036854775808))))
+      ((< q (stride)) (hex q))
+      ((>= q (* 71 (stride))) "P")
+      (t (let ((o (mod q (stride)))) (cat "@" (name-of (- (/ q (stride)) 1)) (if (= o 0) "" (cat "+" (str o))))))))
+
+  ;; (f x) of every x, each after a blank.
+  (def- texts ((f (fn (any) str)) (xs (list any))) -> str (if (null xs) "" (cat " " (f (car xs)) (texts f (cdr xs)))))
+  ;; Text of a launch parameter.
+  (def- cell ((c any)) -> str
+    (case (car c)
+      ((p q) (place (cdr c)))
+      (u (cat "u" (hex (cdr c))))
+      (f (cat "f" (hex (canon (mod (cdr c) 4294967296)))))
+      (else (if (uni-struct? (cdr c)) (cat "b64:" (digest (canon-uni (cdr c)))) (cat "b" (str (len (cdr c))) ":" (digest (cdr c)))))))
+
+  ;; Text of library operation (spec bias): attributes, then the four layouts.
+  (def- op-text ((o any)) -> str
+    (match o
+      ((list (list ct ta tb ep _ald ls) bias)
+       (cat (str ct) " 3=" (hex ta) " 4=" (hex tb) " 7=" (hex ep) (if (= bias 0) "" (cat " 8=" (place bias))) " |"
+            (texts (lambda (l) (string-join (each-str l) ":")) (list (nth 0 ls) (nth 1 ls) (nth 2 ls) (nth 2 ls)))))
+      (_ "?")))
+  (def- each-str ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (each-str (cdr xs)))))
+
+  ;; Code of an injected failure of operation op, or 0. Setting fails holds (name calls-to-go code) entries.
+  (def- failing ((u Sim) (op any)) -> (pair any Sim) (let ((r (count-down (look u 'fails) op nil))) (cons (car r) (setting u 'fails (cdr r)))))
+  (def- count-down ((fs (list any)) (op any) (acc (list any))) -> (pair any (list any))
+    (cond
+      ((null fs) (cons 0 (reverse acc)))
+      ((not (equal (car (car fs)) (str op))) (count-down (cdr fs) op (cons (car fs) acc)))
+      (t (let* ((f (car fs)) (k (nth 1 f)) (rest (append (reverse acc) (cons (list (car f) (- k 1) (nth 2 f)) (cdr fs))))) (if (= k 0) (cons (nth 2 f) rest) (cons 0 rest))))))
+
+  ;; Bytes that the device returns: 512 blocks of six statistics for a comparison, else a pattern that depends on the tensor.
+  (def- device-bytes ((u Sim) (q any) (n any)) -> str
+    (strbuf-to-str (if (= n 24576) (stat-loop (look u 'stat) 0 (strbuf-new 24592)) (image-loop (* 5 (/ (mod q 9223372036854775808) (stride))) 0 n (strbuf-new (fx+ n 16))))))
+  (def- image-loop ((a any) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (image-loop a (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx+ (fx* i 73) (fx* (fxshr i 5) 19)) a) 255)))))
+  (def- stat-loop ((m i64) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i 3072)
+      sb
+      (let ((b (f64->bits (stat-value m i (fxmod i 6) (f64+ (f64* (f64 (fxmod (fx* i 37) 97)) 0.25) 0.125)))))
+        (stat-loop m (fx+ i 1) (strbuf-push-u32! (strbuf-push-u32! sb (mod b 4294967296)) (/ b 4294967296))))))
+  ;; Statistic i in column c of variant m: zero blocks, missing norms, NaN and infinite maxima, small and negative values.
+  (def- stat-value ((m i64) (i i64) (c i64) (x0 f64)) -> f64
+    (case m
+      (1 0.0)
+      (2 (if (or (fx= c 5) (fx= c 3)) 0.0 x0))
+      (3 (if (and (fx= c 2) (fx= (fxmod i 5) 0)) (bits->f64 9221120237041090560) x0))
+      (4 (if (fx= i 602) (bits->f64 9218868437227405312) x0))
+      (5 (f64* x0 0.0000001))
+      (6 (if (fx= c 3) (f64- 0.0 x0) x0))
+      (7 (if (fx= c 4) 0.0 x0))
+      (8 (if (fx= c 0) 0.0 x0))
+      (9 (if (fx= i 0) (bits->f64 9221120237041090560) x0))
+      (else x0)))
+
+  ;; Next reading of the timer: setting times is a ring of milliseconds.
+  (def- reading ((u Sim)) -> (pair any Sim)
+    (let ((ts (look u 'times)) (i (or (look u 'reads) 0))) (cons (if ts (f32-round (nth (mod i (length ts)) ts)) 1.0) (setting u 'reads (+ i 1)))))
+
+  ;; First n elements.
+  (def- take-n ((xs (list any)) (n any)) -> (list any) (if (or (null xs) (<= n 0)) nil (cons (car xs) (take-n (cdr xs) (- n 1)))))
+
+  ;; Log item t0, then the code of operation op.
+  (def- coded ((u Sim) (op any) (t0 str)) -> (pair any Sim) (failing (note u t0) op))
+
+  ;; Operations of the CUDA driver.
+  (def- device-op ((u Sim) (op sym) (a (list any))) -> (pair any Sim)
+    (let ((a0 (if a (car a) nil)))
+      (case op
+        (lookup (cons (get-or (sim-slots u) a0 nil) u))
+        (load-module (let ((r (coded u 'load "M"))) (cons (cons (car r) 119) (cdr r))))
+        (get-fn (let ((r (failing u 'fn))) (cons (cons (car r) (cadr a)) (cdr r))))
+        (unload-module (cons nil (note u "N")))
+        (fn-attr (coded u 'attr (cat "T " a0 " " (str (nth 1 a)) " " (str (nth 2 a)))))
+        (launch (coded u 'launch (cat "L " a0 (texts str (take-n (cdr a) 7)) (texts cell (nth 8 a)))))
+        (upload (coded u 'upload (cat "U " (place a0) " " (str (len (cadr a))) " " (digest (cadr a)))))
+        (download (let ((r (coded u 'download (cat "D " (place a0) " " (str (cadr a)))))) (cons (cons (car r) (if (= (car r) 0) (device-bytes u a0 (cadr a)) "")) (cdr r))))
+        (alloc (let ((r (coded u 'alloc (cat "A " (str a0)))) (q (sim-next u))) (if (= (car r) 0) (cons q (sim-with-next (cdr r) (+ q (* 2097152 (+ 2 (/ a0 2097152)))))) (cons nil (cdr r)))))
+        (free (cons nil (note u (cat "F " (place a0)))))
+        (sync (coded u 'sync "Y"))
+        (poison (cons nil (setting u 'poisoned t)))
+        (retain (cons nil (sim-with-held u (append a0 (sim-held u)))))
+        (write-file (cons nil (note u (cat "W " a0 " " (str (len (cadr a))) " " (digest (cadr a))))))
+        (count (cons nil u))
+        (else (library-op u op a)))))
+
+  ;; Operations of the product library and of its timer.
+  (def- library-op ((u Sim) (op sym) (a (list any))) -> (pair any Sim)
+    (let ((a0 (if a (car a) nil)))
+      (case op
+        (lt-workspace (cons (cons 545460846592 33554432) u))
+        (lt-create (let* ((r (failing u 'lt-create)) (n (+ 1 (length (map-keys (sim-ops u)))))) (if (= (car r) 0) (cons (cons 0 n) (sim-with-ops (cdr r) (put (sim-ops u) n (list a0 (cadr a))))) (cons (cons (car r) nil) (cdr r)))))
+        (lt-candidates (let ((r (coded u 'lt-candidates (cat "H " (str (nth 3 a)) " " (op-text (get (sim-ops u) a0)))))) (cons (cons (car r) (if (= (car r) 0) (take-n (look u 'offers) (nth 3 a)) nil)) (cdr r))))
+        (lt-bind (let ((w (sim-with-ops u (put (sim-ops u) a0 (list (car (get (sim-ops u) a0)) (cadr a)))))) (coded w 'bind (cat "B " (place (cadr a))))))
+        (lt-matmul
+          (match a
+            ((list o x0 y c d al be alg wp bytes)
+             (coded u 'lt-matmul
+                    (cat "X " (op-text (get (sim-ops u) o)) " | " (place x0) " " (place y) " " (place c) " " (place d) " " (hex (canon (f64->f32-bits al))) " " (hex (canon (f64->f32-bits be))) " | " (str alg) " ws" (str bytes)
+                         (if (= wp 545460846592) "" " wrong workspace"))))
+            (_ (error "vdit_mock: malformed product"))))
+        (lt-destroy (cons nil (note u "Z")))
+        (timer-start (coded u 'timer-start "E0"))
+        (timer-stop (let ((r (coded u 'timer-stop "E1"))) (if (= (car r) 0) (reading (cdr r)) (cons nil (cdr r)))))
+        (else (error (cat "vdit_mock: unknown operation " (str op)))))))
+
+  ;; The driver as the runtime sees it.
+  (impl (x/CcvDriver Sim)
+    (def ccv-env ((u Sim) (k any)) -> any (look u k))
+    (def ccv-op ((u Sim) (op sym) (a (list any))) -> (pair any Sim) (device-op u op a))
+    (def ccv-ptx ((_u Sim) (k sym)) -> str (cat "ptx " (str k))))
+
+  ;; ------------------------------------------------------------------ calls
+
+  ;; Pieces of t0 between separators c.
+  (def- words ((t0 str) (c str)) -> (list str) (s/split-str t0 c))
+
+  ;; Number of the tensor that token w names, or nil: a dtype letter and a digit, then nothing or an offset.
+  (def- tensor-in ((w str) (ls (list any)) (k any)) -> any
+    (cond
+      ((or (null ls) (fx< (len w) 2)) nil)
+      ((string-eq-at w 0 (car (car ls))) (if (and (fx>= (byte w 1) 48) (fx<= (byte w 1) 57) (or (fx= (len w) 2) (fx= (byte w 2) 43))) (+ k (- (byte w 1) 48)) nil))
+      (t (tensor-in w (cdr ls) (+ k 10)))))
+  ;; The words with handles in the place of tensor names.
+  (def- resolved ((ws (list str))) -> (list str)
+    (if (null ws) nil (let* ((w (car ws)) (k (tensor-in w (letters) 0))) (cons (if k (cat (str (handle k)) (sub w 2 (len w))) w) (resolved (cdr ws))))))
+
+  ;; Item J of the tensors that joined the graph, each once in the order of the tensors.
+  (def- joined ((hs (list int)) (k any)) -> str (if (>= k 70) "" (cat (if (member (handle k) hs) (cat " " (name-of k)) "") (joined hs (+ k 1)))))
+
+  ;; Text of a reply.
+  (def- reply-text ((r any)) -> str
+    (cond ((null r) "NONE") ((eq (car r) 'err) (cat "ERR " (car (cdr r)) " " (cdr (cdr r)))) ((equal (cdr r) "") "OK") (t (cat "OK " (cdr r)))))
+
+  ;; The log as text, and the context with an empty one.
+  (def- flush ((c (x/Ctx Sim)) (head str)) -> (values str (x/Ctx Sim))
+    (let* ((u (v/cuda-core-vision-user c)) (j (joined (sim-held u) 0)))
+      (values (cat head (string-join (reverse (sim-log u)) "") (if (equal j "") "" (cat " ; J" j))) (v/cuda-core-vision-with-user c (sim-with-held (sim-with-log u nil) nil)))))
+
+  ;; Runs one call: its reply with the log of its driver work, and the next context. A call that raises an error reads RAISED and
+  ;; leaves the context as it was.
+  (def run-line ((c (x/Ctx Sim)) (line str)) -> (values str (x/Ctx Sim)) !try
+    (let* ((ws (words line " ")) (r (xa-try (lambda () (bind (r c2) (v/cuda-core-vision-try-dispatch c (car ws) (apply vec (resolved (cdr ws)))) (cons r c2))))))
+      (if (eq (at r 0) 'ok) (flush (cdr (at r 1)) (reply-text (car (at r 1)))) (values (cat "RAISED " (s/trim (str (at r 1)))) c))))
+  ;; A session on a device that has loaded nothing.
+  (def start () -> (x/Ctx Sim) (v/make-cuda-core-vision-ctx (new-sim)))
+
+  ;; The context with driver setting k changed to x0.
+  (def- changed ((c (x/Ctx Sim)) (k any) (x0 any)) -> (x/Ctx Sim) (v/cuda-core-vision-with-user c (setting (v/cuda-core-vision-user c) k x0)))
+  ;; Candidates written as state:bytes:algorithm, up to the first malformed one.
+  (def- offers ((ts (list str))) -> (list any)
+    (if (null ts) nil (let ((q (words (car ts) ":"))) (if (fx= (length q) 3) (cons (list (s/parse-int-strict (nth 0 q)) (s/parse-int-strict (nth 1 q)) (s/parse-int-strict (nth 2 q))) (offers (cdr ts))) nil))))
+  ;; Milliseconds written as decimal numbers.
+  (def- millis ((ts (list str))) -> (list any) (if (null ts) nil (cons (or (p/parse-f64 (car ts)) 0.0) (millis (cdr ts)))))
+
+  ;; Runs one command of vdit_cases, except !down.
+  (def command ((c (x/Ctx Sim)) (line str)) -> (x/Ctx Sim)
+    (let* ((ws (words line " ")) (a (car ws)) (b (if (cdr ws) (cadr ws) "")) (on (if (equal b "1") t nil)) (u (v/cuda-core-vision-user c)))
+      (cond
+        ((equal a "!new") (start))
+        ((equal a "!cap") (changed c 'capturing on))
+        ((equal a "!narrow") (changed c "env:ALIEN_VD_CONV_NARROW" (if on "1" nil)))
+        ((equal a "!arch") (changed c 'sm-arch b))
+        ((equal a "!cuda") (changed c 'is-cuda on))
+        ((equal a "!loaded") (changed c 'loaded on))
+        ((equal a "!mock") (changed c 'is-mock on))
+        ((equal a "!lt") (changed c 'lt-ready on))
+        ((equal a "!stat") (changed c 'stat (s/parse-int-strict b)))
+        ((equal a "!large") (v/cuda-core-vision-with-user c (sim-with-slots u (all-slots 0 0 (if on 8589934592 67108864) (map)))))
+        ((equal a "!high") (v/cuda-core-vision-with-user c (sim-with-slots u (all-slots 0 (if on 9223372036854775808 0) 67108864 (map)))))
+        ((equal a "!ok") (changed c 'fails nil))
+        ((equal a "!fail") (let ((q (words (nth 2 ws) ":"))) (changed c 'fails (append (look u 'fails) (list (list b (s/parse-int-strict (car q)) (s/parse-int-strict (cadr q))))))))
+        ((equal a "!offers") (changed c 'offers (offers (words b ","))))
+        ((equal a "!times") (changed (changed c 'reads 0) 'times (millis (words b ","))))
+        (t (error (cat "vdit_mock: unknown command " line))))))
+
+  ;; Ends the session: the log of what was released.
+  (def down ((c (x/Ctx Sim))) -> (values str (x/Ctx Sim)) (flush (v/cuda-core-vision-shutdown! c) "DOWN")))

@@ -1153,7 +1153,7 @@
   (def- vd-unipc ((ts (list any)) (p (list any)) (fs (list any))) -> any
     (match (list ts p)
       ((list (list pr x m0 m1 last m2 out) (list ldp c nt h w b steps k))
-       (let* ((n (* c nt h w)) (g (car fs)) (sh (cadr fs)) (po (cons pr (+ (* (- (* b (/ n (* 4 c))) 1) ldp) (* 4 c)))) (state (all-of (list x m0 m1 last m2) n)))
+       (let* ((n (* c nt h w)) (g (car fs)) (sh (cadr fs)) (po (if (> c 0) (cons pr (+ (* (- (* b (/ n (* 4 c))) 1) ldp) (* 4 c))) (cons pr 0))) (state (all-of (list x m0 m1 last m2) n)))
          (and g sh (in? ldp 1 (i32-max)) (in? c 1 65536) (in? nt 1 65536) (in? h 1 65536) (div? h 2) (in? w 1 65536) (div? w 2) (in? b 1 2) (in? steps 1 1000)
               (in? k 0 (- steps 1)) (>= ldp (* 4 c)) (< n 1099511627776) (vd? pr nil '(8) (cdr po))
               (vd? x nil '(0) n) (vd? m0 nil '(0) n) (vd? m1 nil '(0) n) (vd? last nil '(0) n) (vd? m2 nil '(0) n) (vd? out nil '(8) n) (apart? (cons out n) (cons po state))
@@ -1357,7 +1357,9 @@
 
   ;; The solver divides differences of nearly equal logarithms, so one unit in the last place of logf or expm1f moves r0 by up
   ;; to 8e-4. These two functions therefore repeat the steps of the C library (glibc 2.39 with fused multiply-add) and not
-  ;; the correctly rounded ones of f32_math: they give the same bits for every binary32 argument.
+  ;; the correctly rounded ones of f32_math. They give the same bits for every finite positive binary32 argument; for a
+  ;; negative, zero or NaN input they follow the C library's choice of result and sign, which IEEE-754 leaves open, so the
+  ;; caller must not rely on those bits across platforms.
 
   ;; Reciprocal and logarithm of the 16 intervals of c-logf.
   (def- log-table () -> (vec f64)
@@ -1370,6 +1372,7 @@
   ;; Natural logarithm of a binary32 value as the C library computes it.
   (def c-logf ((x f64)) -> f64
     (cond
+      ((not (f64= x x)) (bits->f64 (u64-or (u64-and (f64->bits x) 9223372036854775808) 9221120237041090560)))
       ((not (f64> x 0.0)) (if (f64= x 0.0) (bits->f64 18442240474082181120) (bits->f64 9221120237041090560)))
       ((not (fin? x)) x)
       (t (let* ((low (f64< x 1.1754943508222875e-38)) (ix (if low (fx- (f64->f32-bits (f64* x 8388608.0)) 192937984) (f64->f32-bits x))) (d (fx- ix 1060306944)) (i (fx* 2 (fxand (fxshr d 19) 15))) (k (fxshr d 23))
