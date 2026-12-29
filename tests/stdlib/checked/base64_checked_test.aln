@@ -1,0 +1,534 @@
+;;; Tests for lib/checked_mods/base64_checked.aln: strict RFC 4648 Base64, Base64url and Base32 validation, decoding
+;;; and encoding.
+;;; - RFC 4648 section 10 vectors, every error code with exact absolute offsets and every slot of the reused meta
+;;; - every symbol in every partial quantum (all unused-bit variants) and every byte value in every position
+;;; - all 37449 texts of up to 5 characters over 8 bytes in all 24 flag sets, with verdict and bytes taken from
+;;;   data independent of the module (algorithms base64) and offsets checked against the prefixes of the text
+;;; - encode, validate, decode round trips for lengths 0..67 and all byte values, exact fit, canaries, reuse
+;;; `gc-probe-0` and `gc-probe-10000` must report the same ALLOC_BYTES (checked by tests/run_pkg_test.aln).
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import base64_checked :as bc)
+(import base64 :as b64)
+(import base32 :as b32)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Helpers. codec is 64 or 32.
+;; ---------------------------------------------------------------------------
+
+;; Fail loudly unless got equals want.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless ok holds.
+(def- ok! ((name str) (ok bool)) -> i64 (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless two byte strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy s into out from wp on.
+(def- put-str ((out !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+  (if (>= i (len s)) out (put-str (u8-vec-set out (+ wp i) (byte s i)) wp s (+ i 1))))
+
+;; Bytes of before, s and after in one buffer.
+(def- frame ((before str) (s str) (after str)) -> u8-vec
+  (let* ((n (+ (len before) (+ (len s) (len after))))
+         ((v !u8-vec) (put-str (u8-vec-make n 0) 0 before 0))
+         ((v !u8-vec) (put-str v (len before) s 0)))
+    (put-str v (+ (len before) (len s)) after 0)))
+
+;; The bytes of s alone.
+(def- u8s ((s str)) -> u8-vec (frame "" s ""))
+
+;; Append v[i..e) to sb.
+(def- text-loop ((v &u8-vec) (i i64) (e i64) (sb !strbuf)) -> str
+  (if (>= i e) (strbuf-to-str sb) (text-loop v (+ i 1) e (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; v[p..e) as a string.
+(def- text-of ((v &u8-vec) (p i64) (e i64)) -> str (text-loop v p e (strbuf-new (- e p))))
+
+;; Character i of s as a string.
+(def- char-of ((s str) (i i64)) -> str (sub s i (+ i 1)))
+
+;; Codec-independent entry points.
+(def- validate-into ((c i64) (buf &u8-vec) (s i64) (e i64) (fl i64) (m !i64-vec)) -> !i64-vec
+  (if (= c 32) (bc/b32-validate-into buf s e fl m) (bc/b64-validate-into buf s e fl m)))
+(def- validate ((c i64) (buf &u8-vec) (s i64) (e i64) (fl i64)) -> i64
+  (if (= c 32) (bc/b32-validate buf s e fl) (bc/b64-validate buf s e fl)))
+(def- valid? ((c i64) (buf &u8-vec) (s i64) (e i64) (fl i64)) -> bool
+  (if (= c 32) (bc/b32-valid? buf s e fl) (bc/b64-valid? buf s e fl)))
+(def- decoded-size ((c i64) (buf &u8-vec) (s i64) (e i64) (fl i64)) -> i64
+  (if (= c 32) (bc/b32-decoded-size buf s e fl) (bc/b64-decoded-size buf s e fl)))
+(def- decode-into ((c i64) (out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64) (fl i64)) -> !u8-vec
+  (if (= c 32) (bc/b32-decode-into out wp src sp n fl) (bc/b64-decode-into out wp src sp n fl)))
+(def- encoded-size ((c i64) (n i64) (fl i64)) -> i64
+  (if (= c 32) (bc/b32-encoded-size n fl) (bc/b64-encoded-size n fl)))
+(def- encode-into ((c i64) (out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (n i64) (fl i64)) -> !u8-vec
+  (if (= c 32) (bc/b32-encode-into out wp src sp n fl) (bc/b64-encode-into out wp src sp n fl)))
+
+;; True when slots i..n of m all hold v.
+(def- all-slots? ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
+  (or (>= i n) (and (= (i64-vec-ref m i) v) (all-slots? m (+ i 1) n v))))
+
+;; A string of n bytes 0xAA.
+(def- canary ((n i64)) -> str (text-of (u8-vec-make n 170) 0 n))
+
+;; Decode text at wp 2 of a canary buffer with room bytes free after it, and return the whole buffer.
+(def- decode-at ((c i64) (fl i64) (before str) (text str) (room i64)) -> str
+  (let* ((n (+ room 5))
+         (src (frame before text "A"))
+         ((out !u8-vec) (decode-into c (u8-vec-make (- n 3) 170) 2 src (len before) (len text) fl)))
+    (text-of out 0 (- n 3))))
+
+;; Expect text to fail with code at offset off within it. The text sits between a `=` and an `A`, so a read outside the
+;; span changes the verdict. Meta has 13 slots of 77, and those from 10 on must stay.
+(def- bad ((c i64) (fl i64) (text str) (code i64) (off i64)) -> i64
+  (let* ((name (cat "bad " (str c) "/" (str fl) " [" text "]"))
+         (buf (frame "Zg=" text "A"))
+         (e (+ 3 (len text)))
+         ((m !i64-vec) (validate-into c buf 3 e fl (i64-vec-make 13 77))))
+    (progn
+      (eq! (cat name " meta code") (i64-vec-ref m 0) code)
+      (eq! (cat name " rc") (bc/b64-meta-rc m) code)
+      (eq! (cat name " offset") (i64-vec-ref m 1) (+ 3 off))
+      (ok! (cat name " slots 2..9 reset") (all-slots? m 2 10 -1))
+      (ok! (cat name " slots 10.. kept") (all-slots? m 10 13 77))
+      (eq! (cat name " validate") (validate c buf 3 e fl) code)
+      (eq! (cat name " validate at 0") (validate c (u8s text) 0 (len text) fl) code)
+      (ok! (cat name " valid?") (not (valid? c buf 3 e fl)))
+      (eq! (cat name " size") (decoded-size c buf 3 e fl) code)
+      (str! (cat name " canary") (decode-at c fl "Zg=" text (+ 9 (len text))) (canary (+ 11 (len text)))))))
+
+;; Expect text to decode to want with the given padding, whitespace and canonical figures.
+(def- good ((c i64) (fl i64) (text str) (want str) (pads i64) (ws i64) (canon i64)) -> i64
+  (let* ((name (cat "good " (str c) "/" (str fl) " [" text "]"))
+         (buf (frame "Zg=" text "A"))
+         (e (+ 3 (len text)))
+         (size (len want))
+         (syms (- (- (len text) pads) ws))
+         (qs (if (= c 32) 8 4))
+         ((m !i64-vec) (validate-into c buf 3 e fl (i64-vec-make 11 77))))
+    (progn
+      (eq! (cat name " rc") (bc/b64-meta-rc m) 0)
+      (eq! (cat name " code") (i64-vec-ref m 0) 0)
+      (eq! (cat name " offset") (i64-vec-ref m 1) -1)
+      (eq! (cat name " bytes") (i64-vec-ref m 2) size)
+      (eq! (cat name " quanta") (i64-vec-ref m 3) (/ (+ syms (- qs 1)) qs))
+      (eq! (cat name " pads") (i64-vec-ref m 4) pads)
+      (eq! (cat name " ws") (i64-vec-ref m 5) ws)
+      (eq! (cat name " canonical") (i64-vec-ref m 6) canon)
+      (eq! (cat name " symbols") (i64-vec-ref m 7) syms)
+      (eq! (cat name " flags") (i64-vec-ref m 8) fl)
+      (eq! (cat name " span") (i64-vec-ref m 9) (len text))
+      (eq! (cat name " slot 10 kept") (i64-vec-ref m 10) 77)
+      (eq! (cat name " validate") (validate c buf 3 e fl) 0)
+      (ok! (cat name " valid?") (valid? c buf 3 e fl))
+      (eq! (cat name " size") (decoded-size c buf 3 e fl) size)
+      (str! (cat name " exact fit") (decode-at c fl "Zg=" text size) (cat (canary 2) want))
+      (str! (cat name " room left") (decode-at c fl "Zg=" text (+ size 3)) (cat (canary 2) want (canary 3)))
+      (if (= size 0) 0 (str! (cat name " one short") (decode-at c fl "Zg=" text (- size 1)) (canary (+ size 1)))))))
+
+;; Encode data at sp 2 to wp 3 of a buffer with extra bytes after the output, and return the whole buffer.
+(def- encode-at ((c i64) (fl i64) (data str) (extra i64)) -> str
+  (let* ((size (encoded-size c (len data) fl))
+         (n (+ size (+ 3 extra)))
+         ((out !u8-vec) (encode-into c (u8-vec-make n 170) 3 (frame "xx" data "yy") 2 (len data) fl)))
+    (text-of out 0 n)))
+
+;; Expect data to encode to exactly text, at an exact fit, with room left, and not at all one byte short.
+(def- enc ((c i64) (fl i64) (data str) (text str)) -> i64
+  (let ((name (cat "enc " (str c) "/" (str fl) " [" text "]")))
+    (progn
+      (eq! (cat name " size") (encoded-size c (len data) fl) (len text))
+      (str! (cat name " exact fit") (encode-at c fl data 0) (cat (canary 3) text))
+      (str! (cat name " room left") (encode-at c fl data 2) (cat (canary 3) text (canary 2)))
+      (if (equal data "") 0
+        (str! (cat name " one short") (encode-at c fl data -1) (canary (+ 2 (len text))))))))
+
+;; ---------------------------------------------------------------------------
+;; Fixed cases
+;; ---------------------------------------------------------------------------
+
+;; One RFC 4648 section 10 row in each padding mode.
+(def- rfc-row ((c i64) (data str) (text str) (pads i64)) -> i64
+  (let ((bare (sub text 0 (- (len text) pads))))
+    (progn
+      (enc c 0 data text) (enc c 4 data text) (enc c 20 data text) (enc c 24 data text) (enc c 2 data bare) (enc c 18 data bare)
+      (good c 0 text data pads 0 1) (good c 16 text data pads 0 1) (good c 4 text data pads 0 1)
+      (good c 2 bare data 0 0 1) (good c 4 bare data 0 0 1) (good c 20 bare data 0 0 1)
+      (if (= pads 0) 0
+        (progn (bad c 0 bare -6 (len bare)) (bad c 24 bare -6 (len bare)) (bad c 2 text -5 (len bare)))))))
+
+;; RFC 4648 section 10 vectors for Base64 and Base32.
+(def- test-rfc () -> i64
+  (progn
+    (rfc-row 64 "" "" 0) (rfc-row 64 "f" "Zg==" 2) (rfc-row 64 "fo" "Zm8=" 1) (rfc-row 64 "foo" "Zm9v" 0)
+    (rfc-row 64 "foob" "Zm9vYg==" 2) (rfc-row 64 "fooba" "Zm9vYmE=" 1) (rfc-row 64 "foobar" "Zm9vYmFy" 0)
+    (rfc-row 32 "" "" 0) (rfc-row 32 "f" "MY======" 6) (rfc-row 32 "fo" "MZXQ====" 4)
+    (rfc-row 32 "foo" "MZXW6===" 3) (rfc-row 32 "foob" "MZXW6YQ=" 1) (rfc-row 32 "fooba" "MZXW6YTB" 0)
+    (rfc-row 32 "foobar" "MZXW6YTBOI======" 6)))
+
+;; Both Base64 alphabets, and the refusal of each one's symbols by the other.
+(def- test-alphabets () -> i64
+  (let ((hi (text-of (u8s (bytes-concat (list (bytes-byte 251) (bytes-byte 239) (bytes-byte 255)))) 0 3)))
+    (progn
+      (good 64 0 "++//" hi 0 0 1) (good 64 1 "--__" hi 0 0 1) (enc 64 0 hi "++//") (enc 64 1 hi "--__")
+      (enc 64 3 (sub hi 0 1) "-w") (good 64 19 "-w" (sub hi 0 1) 0 0 1)
+      (bad 64 0 "AA-A" -2 2) (bad 64 0 "AAA_" -2 3) (bad 64 1 "AA+A" -2 2) (bad 64 1 "AAA/" -2 3)
+      (bad 32 0 "MZXW6YTb" -2 7) (bad 32 0 "MZXW6YT1" -2 7) (bad 32 0 "MZXW6YT8" -2 7) (bad 32 0 "0ZXW6YTB" -2 0))))
+
+;; Every error code with its offset, and which of two faults wins.
+(def- test-errors () -> i64
+  (progn
+    ;; -2: any byte outside the alphabet, with whitespace only under flag 8.
+    (bad 64 0 "Zm9v!" -2 4) (bad 64 0 "Zm 9v" -2 2) (bad 64 0 "Zm9v\n" -2 4) (bad 64 8 (cat "Zm9v" (bytes-byte 11)) -2 4)
+    (bad 64 8 (cat "Zm9v" (bytes-byte 12)) -2 4) (bad 64 8 "!Zm9v?" -2 0) (bad 64 0 (cat "Zm" (bytes-byte 0) "v") -2 2)
+    (bad 64 0 (cat "Zm" (bytes-byte 128) "v") -2 2) (bad 64 8 (cat "Zm9" (bytes-byte 255)) -2 3)
+    ;; -3: impossible symbol counts at the end.
+    (bad 64 0 "A" -3 1) (bad 64 2 "Zm9vA" -3 5) (bad 64 4 "Zm9vA" -3 5) (bad 64 16 "B" -3 1) (bad 64 8 "A \n" -3 3)
+    (bad 32 0 "M" -3 1) (bad 32 2 "MZX" -3 3) (bad 32 4 "MZXW6Y" -3 6) (bad 32 2 "MZXW6YTBA" -3 9)
+    ;; -4: padding that cannot start here.
+    (bad 64 0 "=" -4 0) (bad 64 0 "====" -4 0) (bad 64 0 "A===" -4 1) (bad 64 4 "Zm9v=" -4 4) (bad 64 8 " =" -4 1)
+    (bad 64 0 "Zm9v====" -4 4) (bad 32 0 "M=======" -4 1) (bad 32 0 "MZX=====" -4 3) (bad 32 0 "MZXW6Y==" -4 6)
+    (bad 32 0 "MZXW6YTB========" -4 8)
+    ;; -5: any padding under flag 2, wherever it stands.
+    (bad 64 2 "Zg==" -5 2) (bad 64 2 "=" -5 0) (bad 64 2 "Zm9v=" -5 4) (bad 64 18 "AB==" -5 2) (bad 64 18 "AB" -8 1) (bad 32 2 "MY======" -5 2)
+    ;; -6: padding missing or cut short.
+    (bad 64 0 "Zg" -6 2) (bad 64 0 "Zm8" -6 3) (bad 64 0 "Zg=" -6 3) (bad 64 4 "Zg=" -6 3) (bad 64 8 "Zg= \n" -6 5)
+    (bad 32 0 "MY=====" -6 7) (bad 32 4 "MZXQ===" -6 7) (bad 32 4 "MZXW6==" -6 7)
+    ;; -7: data in or after padding.
+    (bad 64 0 "Zg==Zg==" -7 4) (bad 64 0 "Zg=A" -7 3) (bad 64 0 "Zg===" -7 4) (bad 64 0 "Zm8==" -7 4)
+    (bad 64 0 "Zm8=Zm9v" -7 4) (bad 64 0 "Zg==\n" -7 4) (bad 64 8 "Zg= =\nA" -7 6) (bad 64 8 "Zg= !" -7 4)
+    (bad 64 0 (cat "Zg==" (bytes-byte 0)) -7 4) (bad 64 0 "Zg= =" -7 3) (bad 32 0 "MY====A=" -7 6) (bad 32 0 "MZXW6YQ==" -7 8)
+    ;; -8: unused bits, ahead of later padding faults and behind earlier bytes.
+    (bad 64 16 "AB==" -8 1) (bad 64 16 "AAB=" -8 2) (bad 64 16 "Zm9vZh==" -8 5) (bad 64 16 "AB" -8 1) (bad 64 16 "AB=" -8 1)
+    (bad 64 16 "AB=C" -8 1) (bad 64 16 "AB===" -8 1) (bad 64 24 " A\tB = = " -8 3) (bad 64 18 "AAB" -8 2) (bad 64 20 "AAB" -8 2)
+    (bad 64 16 "AB!=" -2 2) (bad 64 16 "AA=B" -7 3) (bad 32 16 "MZ======" -8 1) (bad 32 16 "MZXR====" -8 3)
+    (bad 32 16 "MZXW7===" -8 4) (bad 32 16 "MZXW6YR=" -8 6) (bad 32 18 "MZ" -8 1) (bad 32 20 "MZ" -8 1)
+    ;; A fault after 96 decoded bytes, with room for all of them: nothing is written.
+    (bad 64 16 (cat (text-of (u8-vec-make 128 65) 0 128) "!") -2 128) (bad 32 16 (cat (text-of (u8-vec-make 128 65) 0 128) "!") -2 128)))
+
+;; Put each skipped byte at every offset p.. of text, also inside and after its padding.
+(def- ws-sweep ((c i64) (text str) (data str) (pads i64) (p i64)) -> i64
+  (if (> p (len text)) 0
+    (let ((a (sub text 0 p)) (z (sub text p (len text))))
+      (progn (good c 8 (cat a " " z) data pads 1 1) (good c 8 (cat a "\t" z) data pads 1 1) (good c 8 (cat a "\r" z) data pads 1 1)
+             (good c 8 (cat a "\n" z) data pads 1 1) (good c 24 (cat a "\r" z) data pads 1 1) (good c 24 (cat a " \t\n" z) data pads 3 1)
+             (ws-sweep c text data pads (+ p 1))))))
+
+;; Accepted texts: noncanonical bits without flag 16, and whitespace in every place under flag 8.
+(def- test-accepts () -> i64
+  (let ((z (bytes-byte 0)))
+    (progn
+      (good 64 0 "AB==" z 2 0 0) (good 64 0 "AAB=" (cat z z) 1 0 0) (good 64 0 "AA==" z 2 0 1) (good 64 0 "AAA=" (cat z z) 1 0 1)
+      (good 64 2 "AB" z 0 0 0) (good 64 4 "AAB" (cat z z) 0 0 0) (good 64 16 "AAAB" (cat z z (bytes-byte 1)) 0 0 1)
+      (good 64 8 " \t\r\n" "" 0 4 1) (good 64 24 "\nZ g\r= =\t" "f" 2 5 1) (good 64 10 "Zm9v\r\nYg\r\n" "foob" 0 4 1)
+      (good 64 8 " Zm9v " "foo" 0 2 1) (good 64 12 "Z h" "f" 0 1 0) (good 32 8 "MZXW 6=\n==" "foo" 3 2 1)
+      (good 32 0 "MZ======" "f" 6 0 0) (good 32 0 "MZXR====" "fo" 4 0 0) (good 32 0 "MZXW7===" "foo" 3 0 0)
+      (good 32 0 "MZXW6YR=" "foob" 1 0 0) (good 32 2 "MZ" "f" 0 0 0) (good 32 8 " \t" "" 0 2 1)
+      (ws-sweep 64 "Zm9vZg==" "foof" 2 0) (ws-sweep 64 "Zm8=" "fo" 1 0) (ws-sweep 32 "MY======" "f" 6 0)
+      (ws-sweep 32 "MZXW6YTBMZXQ====" "foobafo" 4 0))))
+
+;; ---------------------------------------------------------------------------
+;; Arguments
+;; ---------------------------------------------------------------------------
+
+;; Expect bad arguments: -1 from every reader, a cleared meta and an unchanged destination.
+(def- args! ((name str) (c i64) (n i64) (s i64) (e i64) (fl i64)) -> i64
+  (let* ((buf (u8-vec-make n 65))
+         ((m !i64-vec) (validate-into c buf s e fl (i64-vec-make 11 77))))
+    (progn
+      (ok! (cat name " meta") (all-slots? m 0 10 -1)) (eq! (cat name " slot 10 kept") (i64-vec-ref m 10) 77) (eq! (cat name " rc") (bc/b64-meta-rc m) -1)
+      (eq! (cat name " validate") (validate c buf s e fl) -1) (eq! (cat name " size") (decoded-size c buf s e fl) -1)
+      (ok! (cat name " valid?") (not (valid? c buf s e fl))))))
+
+;; Every size of meta below 10 slots is filled with -1 and refused, for valid input too.
+(def- short-meta ((c i64) (text str) (fl i64) (n i64)) -> i64
+  (if (>= n 10) 0
+    (let (((m !i64-vec) (validate-into c (u8s text) 0 (len text) fl (i64-vec-make n 77))))
+      (progn (ok! (cat "short meta " (str c) " " (str n)) (all-slots? m 0 n -1)) (eq! "short meta rc" (bc/b64-meta-rc m) -1)
+             (short-meta c text fl (+ n 1))))))
+
+;; Expect a decode and an encode with these arguments to leave a 12-byte buffer alone.
+(def- writers! ((name str) (c i64) (wp i64) (sp i64) (n i64) (fl i64)) -> i64
+  (let* ((src (u8s "AAAAAAAA"))
+         ((d !u8-vec) (decode-into c (u8-vec-make 12 170) wp src sp n fl))
+         ((e !u8-vec) (encode-into c (u8-vec-make 12 170) wp src sp n fl)))
+    (progn (str! (cat name " decode") (text-of d 0 12) (canary 12)) (str! (cat name " encode") (text-of e 0 12) (canary 12)))))
+
+;; Bad spans, flags and write positions, up to the ends of the integer range.
+(def- test-args ((c i64) (hi i64) (lo i64)) -> i64
+  (progn
+    (args! "start<0" c 8 -1 8 0) (args! "end>len" c 8 0 9 0) (args! "start>end" c 8 5 4 0) (args! "start>len" c 8 9 9 0)
+    (args! "start min" c 8 lo 8 0) (args! "end max" c 8 0 hi 0) (args! "both max" c 8 hi hi 0) (args! "end<0" c 8 0 -1 0)
+    (args! "min..max" c 8 lo hi 0) (args! "end min" c 8 0 lo 0)
+    (args! "flag 32" c 8 0 8 32) (args! "flag -1" c 8 0 8 -1) (args! "flags 2+4" c 8 0 8 6) (args! "flags 31" c 8 0 8 31)
+    (args! "flags max" c 8 0 8 hi) (args! "flags min" c 8 0 8 lo)
+    (writers! "wp<0" c -1 0 8 0) (writers! "wp>len" c 13 0 8 0) (writers! "wp max" c hi 0 8 0) (writers! "wp min" c lo 0 8 0)
+    (writers! "sp<0" c 0 -1 8 0) (writers! "sp>len" c 0 9 0 0) (writers! "sp max" c 0 hi 8 0) (writers! "n<0" c 0 0 -1 0)
+    (writers! "n>len" c 0 0 9 0) (writers! "sp+n>len" c 0 1 8 0) (writers! "n max" c 0 1 hi 0) (writers! "n min" c 0 0 lo 0)
+    (writers! "flags 32" c 0 0 8 32) (writers! "flags 6" c 0 0 8 6) (writers! "no room" c 9 0 8 0)
+    (eq! "size n<0" (encoded-size c -1 0) -1) (eq! "size n min" (encoded-size c lo 0) -1) (eq! "size n max" (encoded-size c hi 0) -1)
+    (eq! "size above 2^50" (encoded-size c 1125899906842625 0) -1) (eq! "size flags" (encoded-size c 1 32) -1)
+    (eq! "size flags 6" (encoded-size c 1 6) -1)))
+
+;; The flag rules in plain numbers for fl..80: 0..31 without 6, 7, 14, 15, 22, 23, 30, 31, and only even ones for Base32.
+;; A set that is refused is refused by every entry point, and an accepted one encodes the byte 251 as its bits say.
+(def- flag-sweep ((fl i64)) -> i64
+  (if (> fl 80) 0
+    (let* ((ok64 (and (>= fl 0) (< fl 32) (not (member (mod fl 8) '(6 7))))) (ok32 (and ok64 (= (mod fl 2) 0)))
+           (bare (member (mod fl 8) '(2 3))) (name (cat "flags " (str fl))) (d (bytes-byte 251)))
+      (progn
+        (ok! (cat name " b64") (= (if (bc/b64-flags-valid? fl) 1 0) (if ok64 1 0)))
+        (ok! (cat name " b32") (= (if (bc/b32-flags-valid? fl) 1 0) (if ok32 1 0)))
+        (if ok64 (enc 64 fl d (cat (if (= (mod fl 2) 1) "-w" "+w") (if bare "" "==")))
+          (progn (args! name 64 8 0 8 fl) (writers! name 64 0 0 8 fl) (eq! (cat name " size") (bc/b64-encoded-size 1 fl) -1)))
+        (if ok32 (enc 32 fl d (cat "7M" (if bare "" "======")))
+          (progn (args! name 32 8 0 8 fl) (writers! name 32 0 0 8 fl) (eq! (cat name " size32") (bc/b32-encoded-size 1 fl) -1)))
+        (flag-sweep (+ fl 1))))))
+
+;; Flags, the largest sizes, and a zero-length write at the very end.
+(def- test-flags-and-sizes () -> i64
+  (progn
+    (eq! "flag bits" (+ (bc/B64-FLAG-URL-SAFE) (+ (* 10 (bc/B64-FLAG-NO-PAD)) (+ (* 100 (bc/B64-FLAG-OPTIONAL-PAD))
+      (+ (* 1000 (bc/B64-FLAG-ALLOW-WS)) (* 10000 (bc/B64-FLAG-STRICT-BITS)))))) 168421)
+    (flag-sweep -80)
+        (eq! "2^50 padded" (bc/b64-encoded-size 1125899906842624 0) 1501199875790168)
+    (eq! "2^50 bare" (bc/b64-encoded-size 1125899906842624 2) 1501199875790166)
+    (eq! "2^50 b32 padded" (bc/b32-encoded-size 1125899906842624 0) 1801439850948200)
+    (eq! "2^50 b32 bare" (bc/b32-encoded-size 1125899906842624 2) 1801439850948199)
+    (let (((m !i64-vec) (bc/b64-meta-new)))
+      (progn (eq! "meta len" (i64-vec-len m) 10) (ok! "meta new" (all-slots? m 0 10 -1))
+             (eq! "meta rc new" (bc/b64-meta-rc m) -1) (eq! "meta rc >0" (bc/b64-meta-rc (i64-vec-make 10 5)) -1)
+             (eq! "meta rc short" (bc/b64-meta-rc (i64-vec-make 9 0)) -1)
+             (eq! "meta rc 0" (bc/b64-meta-rc (i64-vec-make 10 0)) 0)))
+    (eq! "empty at end" (bc/b64-validate (u8s "!!") 2 2 0) 0)
+    (str! "empty write" (text-of (bc/b64-decode-into (u8-vec-make 2 170) 2 (u8s "!") 1 0 0) 0 2) (canary 2))))
+
+;; One meta through success, failure, bad arguments and success again: no slot survives.
+(def- test-reuse () -> i64
+  (let* ((a (u8s "Zm9v Yg==")) (b (u8s "Zm!v"))
+         ((m !i64-vec) (bc/b64-validate-into a 0 9 8 (bc/b64-meta-new)))
+         (r1 (+ (* 1000 (i64-vec-ref m 2)) (+ (* 100 (i64-vec-ref m 3)) (+ (* 10 (i64-vec-ref m 4)) (i64-vec-ref m 5)))))
+         ((m !i64-vec) (bc/b64-validate-into b 0 4 0 m))
+         (r2 (and (= (i64-vec-ref m 0) -2) (= (i64-vec-ref m 1) 2) (all-slots? m 2 10 -1)))
+         ((m !i64-vec) (bc/b64-validate-into a 0 10 8 m))
+         (r3 (all-slots? m 0 10 -1))
+         ((m !i64-vec) (bc/b64-validate-into b 0 0 0 m)))
+    (progn (eq! "reuse ok" r1 4221) (ok! "reuse error" r2) (ok! "reuse bad args" r3)
+           (ok! "reuse empty" (and (all-slots? m 2 6 0) (= (i64-vec-ref m 0) 0) (= (i64-vec-ref m 1) -1)
+                                   (= (i64-vec-ref m 6) 1) (all-slots? m 7 10 0))))))
+
+;; ---------------------------------------------------------------------------
+;; Exhaustive sweeps
+;; ---------------------------------------------------------------------------
+
+;; The alphabets, written out.
+(def- alpha ((c i64) (fl i64)) -> str
+  (if (= c 32) "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    (cat "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" (if (= (mod fl 2) 1) "-_" "+/"))))
+
+;; Try symbol i.. as the last of the tail after prefix, whose unused bits span step values: exactly the multiples of step
+;; are canonical. pad is its padding. Without flag 16 all are accepted, and each decodes as its canonical neighbour.
+(def- tail-sweep ((c i64) (prefix str) (pad str) (step i64) (i i64)) -> i64
+  (let ((a (alpha c 0)))
+    (if (>= i (len a)) 0
+      (let* ((text (cat prefix (char-of a i) pad)) (canon (= (mod i step) 0))
+             (near (cat prefix (char-of a (- i (mod i step))) pad)) (room (/ (* (len prefix) (if (= c 32) 5 6)) 8)))
+        (progn
+          (eq! (cat "tail lax " text) (validate c (u8s text) 0 (len text) 0) 0)
+          (eq! (cat "tail strict " text) (validate c (u8s text) 0 (len text) 16) (if canon 0 -8))
+          (str! (cat "tail bytes " text) (decode-at c 0 "" text (+ room 1)) (decode-at c 16 "" near (+ room 1)))
+          (tail-sweep c prefix pad step (+ i 1)))))))
+
+;; All unused-bit variants of every partial quantum of both codecs.
+(def- test-tails () -> i64
+  (progn (tail-sweep 64 "A" "==" 16 0) (tail-sweep 64 "Zm" "=" 4 0) (tail-sweep 64 "Zm9vZ" "==" 16 0)
+         (tail-sweep 32 "M" "======" 4 0) (tail-sweep 32 "MZX" "====" 16 0) (tail-sweep 32 "MZXW" "===" 2 0)
+         (tail-sweep 32 "MZXW6Y" "=" 8 0)))
+
+;; Position of byte b in a, or -1.
+(def- index-of ((a str) (b i64) (i i64)) -> i64
+  (cond ((>= i (len a)) -1) ((= (byte a i) b) i) (t (index-of a b (+ i 1)))))
+
+;; Put every byte value at offset p of a whole quantum: only alphabet bytes pass, with the value of their position.
+(def- byte-sweep ((c i64) (fl i64) (p i64) (b i64)) -> i64
+  (if (> b 255) 0
+    (let* ((q (if (= c 32) "AAAAAAAA" "AAAA")) (nq (len q)) (w (if (= c 32) 5 6))
+           (text (cat (sub q 0 p) (bytes-byte b) (sub q (+ p 1) nq)))
+           (v (index-of (alpha c fl) b 0)) (rc (validate c (u8s text) 0 nq fl))
+           (sh (* w (- (- nq 1) p))) (whole (cat (canary 2) (be-bytes (if (< v 0) 0 (fxshl v sh)) (/ (* nq w) 8) ""))))
+      (progn
+        (cond
+          ((>= v 0) (progn (eq! (cat "symbol " (str b)) rc 0) (str! (cat "value " (str b)) (decode-at c fl "" text (/ (* nq w) 8)) whole)))
+          ((= b 61) (eq! (cat "= at " (str p)) rc (cond ((< p 2) -4) ((< p (- nq 1)) -7) (t 0))))
+          (t (bad c fl text -2 p)))
+        (byte-sweep c fl p (+ b 1))))))
+
+;; The low n bytes of x in big-endian order, before acc.
+(def- be-bytes ((x i64) (n i64) (acc str)) -> str
+  (if (= n 0) acc (be-bytes (/ x 256) (- n 1) (cat (bytes-byte (mod x 256)) acc))))
+
+;; Every byte value in the first, second and last places of a quantum, in each alphabet.
+(def- test-bytes () -> i64
+  (progn (byte-sweep 64 0 0 0) (byte-sweep 64 0 1 0) (byte-sweep 64 0 2 0) (byte-sweep 64 0 3 0) (byte-sweep 64 1 0 0)
+         (byte-sweep 64 1 3 0) (byte-sweep 32 0 0 0) (byte-sweep 32 0 1 0) (byte-sweep 32 0 4 0) (byte-sweep 32 0 7 0)))
+
+;; ---------------------------------------------------------------------------
+;; Differential parity
+;; ---------------------------------------------------------------------------
+
+;; s without its spaces.
+(def- no-spaces ((s str) (i i64) (acc str)) -> str
+  (cond ((>= i (len s)) acc) ((= (byte s i) 32) (no-spaces s (+ i 1) acc)) (t (no-spaces s (+ i 1) (cat acc (char-of s i))))))
+
+;; s with the last symbol of a partial quantum rounded down to its canonical neighbour. Of the sweep symbols only B (1), E (4)
+;; and the URL-safe `-` (62) have low bits set.
+(def- round-tail ((s str) (url bool)) -> str
+  (let* ((n (index-of (cat s "=") 61 0)) (k (mod n 4)) (l (if (> n 0) (byte s (- n 1)) 0))
+         (to (cond
+               ((= k 2) (cond ((or (= l 66) (= l 69)) "A") ((and url (= l 45)) "w") (t "")))
+               ((= k 3) (cond ((= l 66) "A") ((and url (= l 45)) "8") (t "")))
+               (t ""))))
+    (if (equal to "") s (cat (sub s 0 (- n 1)) to (sub s n (len s))))))
+
+;; What algorithms base64 decodes text to under fl, or "!" when it refuses. It is strict and knows one padding mode per
+;; function, so spaces, unused bits and optional padding are first reduced to what it reads.
+(def- oracle ((text str) (fl i64)) -> str
+  (let* ((a (if (= (mod (/ fl 8) 2) 1) (no-spaces text 0 "") text))
+         (s (if (>= fl 16) a (round-tail a (= (mod fl 2) 1))))
+         (padded (if (= (mod fl 2) 1) (b64/base64url-decode s) (b64/base64-decode s)))
+         (bare
+           (cond
+             ((= (mod fl 2) 1) (b64/base64url-nopad-decode s))
+             ((>= (index-of s 45 0) 0) (res/Err "alphabet"))
+             (t (b64/base64url-nopad-decode s))))
+         (mode (mod (/ fl 2) 4)))
+    (res/result-unwrap-or (if (= mode 1) bare (if (and (= mode 2) (res/ok-p bare)) bare padded)) "!")))
+
+;; True for the codes that one byte of the text decides.
+(def- at-byte? ((code i64)) -> bool (or (= code -2) (= code -4) (= code -5) (= code -7)))
+
+;; Compare one text in one flag set. A fault at a byte must be reported from the prefix that ends with it and from no
+;; shorter one; the other faults are reported at the end or at the last symbol before it. Returns 1, plus 2^32 when valid.
+(def- compare ((text str) (fl i64)) -> i64
+  (let* ((buf (u8s text)) (n (len text)) (want (oracle text fl)) (name (cat (str fl) " [" text "]"))
+         ((m !i64-vec) (bc/b64-validate-into buf 0 n fl (bc/b64-meta-new)))
+         (code (i64-vec-ref m 0)) (off (i64-vec-ref m 1)))
+    (progn
+      (cond
+        ((= code 0) (str! (cat "parity " name) (decode-at 64 fl "" text (i64-vec-ref m 2)) (cat (canary 2) want)))
+        (t (str! (cat "refusal " name) "!" want)))
+      (cond
+        ((= code 0) 0)
+        ((at-byte? code)
+         (progn (eq! (cat "prefix " name) (bc/b64-validate buf 0 (+ off 1) fl) code)
+                (ok! (cat "first " name) (not (at-byte? (bc/b64-validate buf 0 off fl))))))
+        ((= code -8)
+         (ok! (cat "last symbol " name) (and (>= (index-of "BE-" (byte text off) 0) 0) (or (= off (- n 1))
+           (>= (index-of "= " (byte text (+ off 1)) 0) 0)))))
+        (t (eq! (cat "end " name) off n)))
+      (if (= code 0) 4294967297 1))))
+
+;; Compare text in flag sets fl..31 and add up the results.
+(def- compare-flags ((text str) (fl i64) (acc i64)) -> i64
+  (cond ((> fl 31) acc) ((= (mod (/ fl 2) 4) 3) (compare-flags text (+ fl 1) acc))
+        (t (compare-flags text (+ fl 1) (+ acc (compare text fl))))))
+
+;; The k characters of number x in base 8 over the sweep bytes.
+(def- nth-text ((x i64) (k i64) (acc str)) -> str
+  (if (= k 0) acc (nth-text (/ x 8) (- k 1) (cat (char-of "ABEQ-= !" (mod x 8)) acc))))
+
+;; Compare every stride-th text of k characters from number x on and add up the results.
+(def- sweep ((x i64) (total i64) (k i64) (stride i64) (acc i64)) -> i64
+  (if (>= x total) acc (sweep (+ x stride) total k stride (compare-flags (nth-text x k "") 0 acc))))
+
+;; Every text of up to 5 characters, and a spread of those with 6 and 7. The totals show that nothing was left out.
+(def- test-parity () -> i64
+  (let* ((full (->> 0 (sweep 0 1 0 1) (sweep 0 8 1 1) (sweep 0 64 2 1) (sweep 0 512 3 1) (sweep 0 4096 4 1) (sweep 0 32768 5 1)))
+         (more (->> 0 (sweep 0 262144 6 97) (sweep 0 2097152 7 1009))))
+    (progn (eq! "texts" (mod full 4294967296) 898776) (eq! "valid" (/ full 4294967296) 54742)
+           (eq! "long texts" (mod more 4294967296) 114768) (eq! "long valid" (/ more 4294967296) 3644))))
+
+;; n bytes of a sequence that starts at x and visits all 256 values.
+(def- data-of ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (= n 0) (strbuf-to-str sb) (data-of (- n 1) (mod (+ (* x 5) 1) 256) (strbuf-push-byte! sb x))))
+
+;; Encode, compare with the string codec, validate and decode one byte string in one flag set.
+(def- trip ((c i64) (fl i64) (data str) (want str)) -> i64
+  (let ((pads (- (len want) (let ((p (index-of want 61 0))) (if (< p 0) (len want) p)))))
+    (progn (enc c fl data want) (good c fl want data pads 0 1))))
+
+;; Lengths n..67 against algorithms base64 and base32, starting each at another byte value.
+(def- test-trips ((n i64)) -> i64
+  (if (> n 67) 0
+    (let ((d (data-of n (mod (* n 37) 256) (strbuf-new n))))
+      (progn
+        (trip 64 16 d (b64/base64-encode d)) (trip 64 17 d (b64/base64url-encode d)) (trip 64 19 d (b64/base64url-nopad-encode d))
+        (trip 32 16 d (b32/base32-encode-ct d t)) (trip 32 18 d (b32/base32-encode-ct d nil))
+        (test-trips (+ n 1))))))
+
+;; All 256 byte values one by one, and all in one string.
+(def- test-values ((b i64)) -> i64
+  (if (> b 255)
+    (let ((d (data-of 256 0 (strbuf-new 256)))) (progn (trip 64 16 d (b64/base64-encode d)) (trip 32 16 d (b32/base32-encode-ct d t))))
+    (let ((d (bytes-byte b)))
+      (progn (trip 64 16 d (b64/base64-encode d)) (trip 32 18 d (b32/base32-encode-ct d nil)) (test-values (+ b 1))))))
+
+;; A long text: linear work in constant stack, also in compact Wasm without tail calls.
+(def- test-long () -> i64
+  (let* ((n 150000) (src (u8-vec-make n 77)) (size (bc/b64-encoded-size n 16))
+         ((e !u8-vec) (bc/b64-encode-into (u8-vec-make size 0) 0 src 0 n 16))
+         ((d !u8-vec) (bc/b64-decode-into (u8-vec-make n 0) 0 e 0 size 16)))
+    (progn (eq! "long size" (bc/b64-decoded-size e 0 size 16) n) (str! "long bytes" (text-of d 0 n) (text-of src 0 n)))))
+
+;; ---------------------------------------------------------------------------
+;; Allocation probe
+;; ---------------------------------------------------------------------------
+
+;; Every reader of both codecs on one valid text with 6 bytes and one invalid text; 0 when every result is right.
+(def- probe-readers ((txt &u8-vec) (t32 &u8-vec) (junk &u8-vec) (fl i64)) -> i64
+  (+ (+ (+ (bc/b64-validate txt 0 8 fl) (bc/b32-validate t32 0 16 fl)) (+ (+ (bc/b64-validate junk 0 4 fl) 8) (+ (bc/b32-validate junk 0 4 fl) 8)))
+     (+ (+ (+ (- (bc/b64-decoded-size txt 0 8 fl) 6) (- (bc/b32-decoded-size t32 0 16 fl) 6))
+           (+ (- (bc/b64-encoded-size 6 fl) 8) (- (bc/b32-encoded-size 6 fl) 16)))
+        (if (and (bc/b64-valid? txt 0 8 fl) (bc/b32-valid? t32 0 16 fl) (not (bc/b64-valid? junk 0 4 fl)) (not (bc/b32-valid? junk 0 4 fl))
+                 (bc/b64-flags-valid? fl) (bc/b32-flags-valid? fl)
+                 (= fl (bc/B64-FLAG-STRICT-BITS)) (= (bc/B64-FLAG-URL-SAFE) 1) (= (bc/B64-FLAG-NO-PAD) 2)
+                 (= (bc/B64-FLAG-OPTIONAL-PAD) 4) (= (bc/B64-FLAG-ALLOW-WS) 8))
+          0 1000))))
+
+;; Run every public function except b64-meta-new, which allocates by contract, n times over the same buffers, on valid and
+;; invalid text; 0 when every result is right.
+(def- probe-loop ((n i64) (txt u8-vec) (t32 u8-vec) (junk u8-vec) (m !i64-vec) (d !u8-vec) (e !u8-vec) (acc i64)) -> i64
+  (if (= n 0)
+    (if (and (equal (text-of d 0 6) "foobar") (equal (text-of e 0 8) "Zm9vYmFy")) acc -1)
+    (let* (((m !i64-vec) (bc/b64-validate-into txt 0 8 16 m)) (r1 (- (i64-vec-ref m 2) 6))
+           ((m !i64-vec) (bc/b64-validate-into junk 0 4 16 m)) (r2 (+ (bc/b64-meta-rc m) 8))
+           ((m !i64-vec) (bc/b32-validate-into t32 0 16 16 m)) (r3 (- (i64-vec-ref m 2) 6))
+           ((m !i64-vec) (bc/b32-validate-into junk 0 4 16 m)) (r4 (+ (bc/b64-meta-rc m) 8))
+           (r5 (probe-readers txt t32 junk 16))
+           ((d !u8-vec) (bc/b64-decode-into (bc/b32-decode-into d 0 t32 0 16 0) 0 txt 0 8 0))
+           ((d !u8-vec) (bc/b64-decode-into (bc/b32-decode-into d 0 junk 0 4 16) 0 junk 0 4 16))
+           ((e !u8-vec) (bc/b64-encode-into (bc/b32-encode-into e 0 d 0 6 0) 0 d 0 6 0)))
+      (probe-loop (- n 1) txt t32 junk m d e (+ acc (+ (+ r1 r2) (+ (+ r3 r4) r5)))))))
+
+;; Set up the buffers and run n rounds.
+(def- probe ((n i64)) -> str
+  (let ((r (probe-loop n (u8s "Zm9vYmFy") (u8s "MZXW6YTBOI======") (u8s "AB==") (bc/b64-meta-new)
+                       (put-str (u8-vec-make 6 0) 0 "foobar" 0) (put-str (u8-vec-make 16 0) 0 "Zm9vYmFy" 0) 0)))
+    (if (= r 0) "BASE64_CHECKED_ALLOC_OK" (error (cat "FAIL probe " (str r))))))
+
+;; Zero and 10000 rounds: the difference of their ALLOC_BYTES is what the rounds allocate.
+(def gc-probe-0 () -> str (probe 0))
+(def gc-probe-10000 () -> str (probe 10000))
+
+;; Run every group and return the success marker.
+(def main () -> str
+  (progn
+    (test-rfc) (test-alphabets) (test-errors) (test-accepts) (short-meta 64 "Zg==" 0 0) (short-meta 64 "Zg==" 16 0) (short-meta 32 "MY======" 0 0)
+    (short-meta 32 "MY======" 16 0) (test-flags-and-sizes) (test-reuse)
+    (test-args 64 1152921504606846975 -1152921504606846976) (test-args 32 1152921504606846975 -1152921504606846976)
+    (test-tails) (test-bytes) (test-trips 0) (test-values 0) (test-long) (test-parity)
+    (str! "probe" (gc-probe-10000) "BASE64_CHECKED_ALLOC_OK")
+    "BASE64_CHECKED_OK ALL_TESTS_PASSED"))
