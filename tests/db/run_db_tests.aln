@@ -35,7 +35,8 @@
     t
     (progn (print (cat "[FAIL] " name)) nil)))
 
-;; n letters. The string doubles up to n, so a power of two makes nothing longer than n.
+;; n letters. The string doubles until it has n or more, so it grows past n unless n is the length of s times a power of
+;; two, as it is below: 4 MiB from 8 letters.
 (def- letters ((n i64) (s str)) -> str (if (>= (len s) n) (sub s 0 n) (letters n (cat s s))))
 
 ;; The size limits of strings and encoded rows (4 MiB each) and the largest u60, at the limit and one past it.

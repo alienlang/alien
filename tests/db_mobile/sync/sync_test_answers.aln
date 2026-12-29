@@ -83,6 +83,14 @@
   (def- put-depth-2 ((r sy/SyncReplica) (n i64)) -> sy/SyncReplica
     (if (fx<= n 0) r (put-depth-2 (put-under r (fx- n 1)) (fx- n 1))))
 
+  ;; True when the items ask for the children of exactly these prefixes of table 1, in this order.
+  (def- asks-children-p ((items (list sy/SyncReqItem)) (prefs (list ft/Prefix))) -> bool
+    (match items
+      ((cons (sy/ReqChildren 1 p) more)
+       (and (not (null prefs)) (fx= (ft/prefix-depth p) (ft/prefix-depth (car prefs)))
+            (fx= (rg/mixedkey-cmp (ft/prefix-key p) (ft/prefix-key (car prefs))) 0) (asks-children-p more (cdr prefs))))
+      (_ (and (null items) (null prefs)))))
+
   ;; Group 6d: 17 subtrees of depth 2 differ, 16 under digit 0 and one under digit 1. One request asks for 16 of them.
   ;; With three under digit 0 and digit 1 put off, that one waits at depth 1: a request asks for one depth only.
   (def g-batch-limit () -> bool
@@ -101,8 +109,8 @@
       (and (f/want "subtrees of depth 1 in one request" 2 (len (asks top)))
            (f/want "depth of the next request" 2 (children-depth deep))
            (f/want "16 of 17 subtrees in one request" 16 (len (asks deep)))
-           (f/want "depth of the request while one of depth 1 waits" 2 (children-depth mixed))
-           (f/want "subtrees of depth 2 only" 3 (len (asks mixed))))))
+           (f/chk "while digit 1 waits at depth 1, the next request asks for 0.0, 0.1 and 0.2"
+             (asks-children-p (asks mixed) (f/tabulate 0 2 (lambda ((i i64)) -> ft/Prefix (child (child root 0) i))))))))
 
   ;; Rows of the ReqPush a step asks for first, or -1 when it asks for something else.
   (def- push-len ((st sy/PassStep)) -> i64
