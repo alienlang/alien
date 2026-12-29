@@ -1265,7 +1265,7 @@
 (def xav-a64-step-dyn-al ((ins list) (st vec) (nc xai-int-int-map) (wmask i64) (ctx vec)
                           (fn-entries xai-str-set) (local-lbls xai-str-set) (t2-in-b i64) (strict-p bool) (fn-name str) (idx i64)) -> xai-int-int-map
   (let ((op (car ins)) (sm (and (fx> (vec-len ctx) 14) (vecp (at ctx 14)))))
-    (if (and (not (has nc 15031)) (or (not sm) (not (or (eq op 'add-r) (eq op 'add-ext) (eq op 'adr-lbl))))) nc
+    (if (and (not (has nc 15031)) (or (not sm) (not (or (eq op 'add-r) (eq op 'add-ext) (eq op 'add-r-lsl) (eq op 'adr-lbl))))) nc
       (let* ((dm (if (or (eq op 'bl) (eq op 'blr)) (fxor wmask 524287) wmask)) (rd (if (pairp (cdr ins)) (xav-i1 ins) -1))
              (c1a (if (or (not (has nc 15031)) (fx= dm 0)) nc (xav-a64-dyn-al-del nc dm 0)))
              (c1b (if (or (not (has c1a 15031)) (fx= dm 0)) c1a

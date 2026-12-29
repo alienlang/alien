@@ -1397,17 +1397,18 @@
        (fixnump (xav-i2 ins)) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 28)
        (fx= (get-or sp-off (fx+ 300 (xav-i2 ins)) 0) -281474976710665)))
 
-;; Propagate `xbx_dr_*` raw `.rodata` marker `-281474976710665` across `add-r`/`add-ext` in `a64-alien-s` summary pass.
+;; Propagate the raw `.rodata` marker across `add-r`, `add-ext` and scalar-offset `add-r-lsl` in the Alien-S summary.
 (def xav-a64-sa-step-ro-dr-alu2 ((op sym) (d i64) s1 s2 (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64)
                                  (spm i64) (tcm i64) sp-off so1)
-  (if (or (null sp-off) (not (or (eq op 'add-r) (eq op 'add-ext))) (not (fixnump d)) (fx< d 0) (fx>= d 28)
+  (if (or (null sp-off) (not (or (eq op 'add-r) (eq op 'add-ext) (eq op 'add-r-lsl))) (not (fixnump d)) (fx< d 0) (fx>= d 28)
           (not (fixnump s1)) (not (fixnump s2)) (fx< s1 0) (fx>= s1 28) (fx< s2 0) (fx>= s2 28))
     so1
     (let ((r1 (fx= (get-or sp-off (fx+ 300 s1) 0) -281474976710665))
           (r2 (fx= (get-or sp-off (fx+ 300 s2) 0) -281474976710665))
           (st-m (fxor (fxand spm 2147483647) (fxand tcm 1073741823))))
+      ;; The shifted operand must be a scalar, never the table address.
       (if (or (and r1 (fx= (xav-a64-p-get s2 p0 p1 p2 p3 p4 p5) 0) (fx= (fxand st-m (xav-bit s2)) 0))
-              (and r2 (fx= (xav-a64-p-get s1 p0 p1 p2 p3 p4 p5) 0) (fx= (fxand st-m (xav-bit s1)) 0)))
+              (and (not (eq op 'add-r-lsl)) r2 (fx= (xav-a64-p-get s1 p0 p1 p2 p3 p4 p5) 0) (fx= (fxand st-m (xav-bit s1)) 0)))
         (put (if (null so1) (map) so1) (fx+ 300 d) -281474976710665)
         so1))))
 
@@ -1485,16 +1486,22 @@
                    (let ((rn (xav-i2 ins)) (k (xav-i3 ins)))
                      (and (fixnump rn) (fx>= rn 0) (fx< rn 28) (not (fx= (fxand ro0 (xav-bit rn)) 0))
                           (fixnump k) (fx>= k 0) (fx<= k 1048576))))
-                  ((or (eq op 'add-r) (eq op 'add-ext))
-                   (let* ((rn (xav-i2 ins)) (rm (xav-i3 ins))
+                  ((or (eq op 'add-r) (eq op 'add-ext) (eq op 'add-r-lsl))
+                   (let* ((rn (xav-i2 ins)) (rm (xav-i3 ins)) (lsl (eq op 'add-r-lsl))
+                          (sh (if lsl (xav-i4 ins) 0))
                           (ok-off (lambda ((r i64)) -> bool
                                     (let ((rb (xav-bit r)))
                                       (and (not (xav-a64-frame-ptr-reg-p r st)) (fx= (fxand sa-all rb) 0) (fx= (fxand mp0 rb) 0)
                                            (or (not (fx= (fxand um rb) 0))
                                                (and (has (at st 13) r) (let ((v (get (at st 13) r))) (and (fx>= v 0) (fx<= v 1048576))))))))))
                      (and (fixnump rn) (fixnump rm) (fx>= rn 0) (fx< rn 28) (fx>= rm 0) (fx< rm 28)
-                          (or (and (not (fx= (fxand ro0 (xav-bit rn)) 0)) (ok-off rm))
-                              (and (not (fx= (fxand ro0 (xav-bit rm)) 0)) (ok-off rn))))))
+                          (or (and (not (fx= (fxand ro0 (xav-bit rn)) 0)) (ok-off rm)
+                                   (or (not lsl)
+                                       ;; Bound the scaled non-negative offset before shifting, so it cannot wrap.
+                                       (and (fixnump sh) (fx>= sh 0) (fx<= sh 20)
+                                            (let ((mx (xav-a64-dyn-ub-mx rm st)))
+                                              (and (fx>= mx 0) (fx<= mx (fxshr 1048576 sh)))))))
+                              (and (not lsl) (not (fx= (fxand ro0 (xav-bit rm)) 0)) (ok-off rn))))))
                   (t nil))))
          (ro1 (if set-p (fxor ro-k (xav-bit rd)) ro-k))
          (ro2 (if (and pair (fx< (xav-i2 ins) 28) (not (fx= (fxand slots (xav-a64-ro-slot (fx+ off 8))) 0)))
