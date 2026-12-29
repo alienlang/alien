@@ -204,9 +204,60 @@
   (let ((r (umbi-wave (umbi-mem-forms 6 6 10))))
     (umbi-check (car r) (cat "a wave of 288 MiB failed in the sandbox: " (str (cdr r))))))
 
+;; Run a macro body under the direct evaluator with just a caller-supplied list operand.
+(def- umbi-vec-host (body xs)
+  (let ((env (xa-fev-build-env-raw (list (list 'defmacro 'umbi-vec '(xs) body)) nil nil)))
+    (if env (xa-fev-call-macro "umbi-vec" (list xs) 1 env 20000 1048576) nil)))
+
+;; Vector construction is metered, respects shadowing, and does not confuse user data with an interpreter closure.
+(def- umbi-vec-parity ()
+  (let* ((xs '(__fev_clo nil "x" nil 9))
+         (r (umbi-vec-host '(let ((v (apply vec xs))) (list (len v) (at v 0) (at v 4))) xs))
+         (empty (umbi-vec-host '(len (apply vec xs)) nil))
+         (body '(apply vec xs)))
+    (umbi-check (and r (equal (nth 1 r) '(5 __fev_clo 9)) empty (equal (nth 1 empty) 0))
+      "direct apply vec changed empty-vector or ordinary vector values")
+    (umbi-check (null (umbi-vec-host '(let ((vec (lambda (x) x))) (apply vec xs)) xs))
+      "direct apply vec ignored a shadowed vec")
+    (umbi-check (null (umbi-vec-host body '(1 . 2))) "direct apply vec accepted an improper list")
+    (umbi-check (and (null (xa-fev-safe-vec-from-list xs 17 4096))
+                     (null (xa-fev-safe-vec-from-list xs 4096 288))
+                     (null (xa-fev-safe-vec-from-list (umbi-repeat 1025 1 nil) 20000 1048576)))
+      "direct apply vec bypassed fuel, allocation, or length caps")))
+
+;; Pin the predecessor's packed bytes, including first-use order, repeated codes and distinct symbol/string atoms.
+(def- umbi-packed-bytes ()
+  (let* ((forms '((routine "rt_x" () -> (i64) (attrs noguard) (ret (+ 1 zz))) (zz "zz" 42 42 nil)))
+         (p (xa-air-rt-pack forms)) (args (list (list 'quote forms)))
+         (fast (xa-fev-rt-pack args 65536 1048576)))
+    (umbi-check (equal p '(("rt_x" zz "zz" 42) . "*;cf#G$/%HI%2&97cg(cgchcici#")) "packed runtime bytes changed")
+    (umbi-check (equal (xa-air-rt-unpack (xa-air-rt-pack-own-text (car p) nil) (cdr p)) forms)
+      "packed runtime bytes no longer round-trip")
+    (umbi-check (and fast (equal (nth 1 fast) (xa-air-rt-pack-result forms p))) "native codec changed the expansion")
+    (umbi-check (and (null (xa-fev-rt-pack args 8 1048576)) (null (xa-fev-rt-pack args 65536 4096)))
+      "native codec bypassed a budget")
+    (let* ((wide '((9223372036854775807 "9223372036854775807" 9223372036854775807)))
+           (r (xa-fev-rt-pack (list (list 'quote wide)) 65536 1048576)))
+      (umbi-check (and r (equal (nth 1 r) (xa-air-rt-pack-result wide (xa-air-rt-pack wide))))
+        "native codec aliased integer and text keys"))))
+
+;; The codec name and arity alone do not select the native implementation.
+(def- umbi-packed-shadow () !try
+  (let* ((ready '((defmacro xa-air-rt-packed (src) (list 'quote 713))))
+         (env (xa-fev-build-env ready nil ready))
+         (result (if env (xa-fev-call-macro "xa-air-rt-packed" '((quote ((routine "rt_x")))) 1 env 65536 1048576) nil)))
+    (umbi-check (and result (equal (nth 1 result) '(quote 713))) "native codec replaced another macro")))
+
+;; A stale codec signature preserves semantics but sends every runtime table back to the interpreter.
+(def- umbi-packed-signature () (!fs-ro !try)
+  (let* ((forms (xa-std-parse-lisp (read-file "build/xa_compiler_all.aln")))
+         (plan (cdr (xa-umac-plan-pass-lazy forms nil nil)))
+         (env (xa-fev-build-env (nth 0 plan) (nth 1 plan) (nth 12 plan))))
+    (umbi-check (and env (vecp (nth 3 (get (cdr env) "xa-air-rt-packed")))) "native codec signature no longer matches")))
+
 ;; Exercise two and three batches, exact bytes, hygiene, warm fuel/OOM enforcement, descriptor authentication,
-;; in-process waves, host `nth` parity and the memory caps of the host path.
-(def umac-batch-image-selftest () (!jit !io !fs !try)
+;; in-process waves, host `nth` and `apply vec` parity, packed bytes, and the memory caps of the host path.
+(def umac-batch-image-selftest () (!jit !io !fs !fs-ro !try)
   (let ((_a (umbi-case 520)) (_b (umbi-case 1100)) (_c (umbi-limits)) (_d (umbi-isolation)) (_e (umbi-in-process)) (_f (umbi-nth-end))
-        (_g (umbi-mem-caps)))
-    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory, isolation, in-process waves, host nth and host memory caps") 0))
+        (_g (umbi-mem-caps)) (_h (umbi-vec-parity)) (_i (umbi-packed-bytes)) (_j (umbi-packed-shadow)) (_k (umbi-packed-signature)))
+    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory, isolation, in-process waves, host nth, host apply vec, packed bytes and host memory caps") 0))

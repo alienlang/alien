@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Per-module compiler build:** Declare the AArch64 ACR object writers' `!try` effects so `compiler-fast` can compile them.
+- **Compiler macro expansion:** The host evaluator now packs runtime tables with a bounded native codec instead of
+  interpreting the codec for every table. It checks the prepared macro and helpers before selecting the native path.
+  The packed bytes, round-trip check, and macro allocation limits are unchanged.
 - The Typed Alien-S verifier checks the full outgoing C stack argument window at the highest possible stack pointer
   after frame realignment. The x86-64 and AArch64 checks use byte counts for both direct calls and callbacks.
 - On x86-64 and AArch64, a leaf's transitive write summary must prove an argument read-only before it can take a

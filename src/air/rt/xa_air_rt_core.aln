@@ -108,33 +108,37 @@
     ((fx< k 92) (cat (xa-air-rt-pack-chr 10) (xa-air-rt-pack-chr k)))
     (t (error "xa-air-rt-packed: list too long"))))
 
-;; Number the atoms `xs` in order into the text-keyed map `m`, starting at `i`.
+;; Number the atoms `xs` in order into `m`, starting at `i`. Cache the encoded bytes, not just the index.
 (def- xa-air-rt-pack-number (xs (i i64) m)
-  (if (null xs) m (xa-air-rt-pack-number (cdr xs) (fx+ i 1) (put m (xa-air-rt-pack-atom-text (car xs)) i))))
+  (if (null xs) m (xa-air-rt-pack-number (cdr xs) (fx+ i 1) (put m (car xs) (xa-air-rt-pack-idx i)))))
 
-;; Encode the items `xs` and the pending tails `stk`: `m` numbers the `n` known atoms, `own` holds the table's own
-;; atoms in reverse, and `out` the encoded pieces in reverse. Returns `(own-atoms . body)`.
-(def- xa-air-rt-pack-loop (xs stk m (n i64) own out)
+;; Encode `xs` and the pending tails `stk`. `m` maps atoms to their codes, `own` holds the table's own atoms in reverse,
+;; and `out` holds the encoded pieces in reverse. Format and validate each own atom once, not at every occurrence.
+(def- xa-air-rt-pack-loop (xs stk m (n i64) own out (lim i64))
   (cond
     ((pairp xs)
      (let ((x (car xs)))
        (cond
-         ((null x) (xa-air-rt-pack-loop (cdr xs) stk m n own (cons (xa-air-rt-pack-chr 0) out)))
+         ((null x) (xa-air-rt-pack-loop (cdr xs) stk m n own (cons (xa-air-rt-pack-chr 0) out) lim))
          ((pairp x)
-          (xa-air-rt-pack-loop x (cons (cdr xs) stk) m n own (cons (xa-air-rt-pack-open (xa-list-len x)) out)))
+          (xa-air-rt-pack-loop x (cons (cdr xs) stk) m n own (cons (xa-air-rt-pack-open (xa-list-len x)) out) lim))
          (t
-          (let* ((k (xa-air-rt-pack-atom-text x)) (hit (get m k)))
-            (if (null hit)
-              (xa-air-rt-pack-loop (cdr xs) stk (put m k n) (fx+ n 1) (cons x own) (cons (xa-air-rt-pack-idx n) out))
-              (xa-air-rt-pack-loop (cdr xs) stk m n own (cons (xa-air-rt-pack-idx hit) out))))))))
+          (let ((hit (get m x)))
+            (cond
+              (hit (xa-air-rt-pack-loop (cdr xs) stk m n own (cons hit out) lim))
+              ((fx>= n lim) nil)
+              (t
+               (let ((code (xa-air-rt-pack-idx n)))
+                 (xa-air-rt-pack-loop (cdr xs) stk (put m x code) (fx+ n 1) (cons x own) (cons code out) lim)))))))))
     ((not (null xs)) (error "xa-air-rt-packed: dotted pair is not supported"))
-    ((pairp stk) (xa-air-rt-pack-loop (car stk) (cdr stk) m n own out))
+    ((pairp stk) (xa-air-rt-pack-loop (car stk) (cdr stk) m n own out lim))
     (t (cons (reverse own) (bytes-concat (reverse out))))))
 
 ;; Pack the proper list `forms` into `(own-atoms . body)`.
-(def xa-air-rt-pack (forms)
-  (let ((voc (xa-air-rt-pack-vocab)))
-    (xa-air-rt-pack-loop forms nil (xa-air-rt-pack-number voc 0 (map)) (xa-list-len voc) nil nil)))
+(def- xa-air-rt-pack (forms)
+  (let* ((voc (xa-air-rt-pack-vocab))
+         (p (xa-air-rt-pack-loop forms nil (xa-air-rt-pack-number voc 0 (map)) (xa-list-len voc) nil nil 2629)))
+    (if p p (error "xa-air-rt-packed: too many atoms"))))
 
 ;; Decode codes `i..n` of `s`: `k` items are still missing from the current list, whose items so far are `acc` in
 ;; reverse, and `stk` holds a `(k . acc)` pair for every enclosing list. The outermost list ends with the string.
@@ -168,16 +172,20 @@
     (xa-air-rt-pack-own-text (cdr xs)
       (cons (xa-air-rt-pack-atom-text (car xs)) (if (null acc) nil (cons " " acc))))))
 
-;; Pack a quoted list of forms at compile time into an `xa-air-rt-unpack` call. Each expansion decodes its own body
-;; and compares the result with the source, so a table that does not survive the trip fails the build. The macro and its
-;; helpers use only the builtins of the direct host evaluator (no `vec`, no `string-join`, hence the list of atoms here):
-;; one unsupported helper sends the compiler's whole macro wave through the sandbox JIT a second time.
-(defmacro xa-air-rt-packed (src)
-  (let* ((forms (if (and (pairp src) (eq (car src) 'quote)) (car (cdr src)) nil))
-         (p (if (pairp forms) (xa-air-rt-pack forms) (error "xa-air-rt-packed: expected a quoted list"))))
-    (if (equal (xa-air-rt-unpack-loop (cdr p) 0 (len (cdr p)) (xa-append-fast (xa-air-rt-pack-vocab) (car p)) -1 nil nil) forms)
-      (list 'xa-air-rt-unpack (xa-air-rt-pack-own-text (car p) nil) (cdr p))
+;; Each expansion compares its decoded body to the source, so a table that does not survive the trip fails the build.
+(def- xa-air-rt-pack-result (forms p)
+  (let ((own (xa-air-rt-pack-own-text (car p) nil))
+        (tbl (apply vec (xa-append-fast (xa-air-rt-pack-vocab) (car p)))))
+    (if (equal (xa-air-rt-unpack-loop (cdr p) 0 (len (cdr p)) tbl -1 nil nil) forms)
+      (list 'xa-air-rt-unpack own (cdr p))
       (error "xa-air-rt-packed: table does not round-trip"))))
+
+;; Pack a quoted list of forms at compile time into an `xa-air-rt-unpack` call.
+(defmacro xa-air-rt-packed (src)
+  (let ((forms (if (and (pairp src) (eq (car src) 'quote)) (car (cdr src)) nil)))
+    (if (pairp forms)
+      (xa-air-rt-pack-result forms (xa-air-rt-pack forms))
+      (error "xa-air-rt-packed: expected a quoted list"))))
 
 ;; Core I/O and error-trap routines rt_write_all through rt_fatal_str (part 1 of 4 of xa-air-rt-core-io-err-routines).
 (def- xa-air-rt-core-io-err-part-1 ()
