@@ -894,17 +894,17 @@
            (cond
              ((and (not (null prev-pk)) (fx<= spk prev-pk)) (vblk-bad vw vc1 d1))
              ((fx> spk hi-pk) (range-done vc1 d1 (take-rows dks delta hi-pk limit skips left acc)))
+             ((and (not (null dks)) (fx<= (car dks) spk))
+              (let ((dr (get delta (car dks))) (eq? (fx= (car dks) spk)))
+                (merge-range-loop-vc vw td nrows pk-off (if eq? (fx+ idx 1) idx) (cdr dks) delta tombs hi-pk (fx- limit 1)
+                                     max-skips skips (if eq? spk prev-pk)
+                                     (cons dr acc) vc1 d1 (fx- left (row-vals-enc-size dr)))))
              ((has tombs spk)
               (let ((ns (fx+ skips 1)))
                 (if (fx> ns max-skips)
                   (range-done vc1 d1 (cons nil (cons -1 left)))
                   (merge-range-loop-vc vw td nrows pk-off (fx+ idx 1) dks delta tombs hi-pk limit
                                        max-skips ns spk acc vc1 d1 left))))
-             ((and (not (null dks)) (fx<= (car dks) spk))
-              (let ((dr (get delta (car dks))) (eq? (fx= (car dks) spk)))
-                (merge-range-loop-vc vw td nrows pk-off (if eq? (fx+ idx 1) idx) (cdr dks) delta tombs hi-pk (fx- limit 1)
-                                     max-skips skips (if eq? spk prev-pk)
-                                     (cons dr acc) vc1 d1 (fx- left (row-vals-enc-size dr)))))
              (t
               (with-row-span o0 o1 vc2 d2 vw td idx vc1 d1
                 (let ((rem (fx- left (fx- o1 o0))))

@@ -105,26 +105,27 @@
     (and (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "id" 1 0 r) 9)
          (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "ix" 1 0 r) -1))))
 
-;; Each integer limit is inclusive; changing only the value across it must fail.
+;; Each integer limit on column 1 is inclusive; changing only that value across it must fail.
 (def- fast-int-range () -> bool
-  (let ((cs (list (dbt/make-coldef "v" 'i64 nil "")))
-        (ls (vec (val/col-limit-int-range -5 9)))
-        (r (lambda ((n i64)) -> dbt/DbRow (dbt/make-dbrow 0 (vec (dbt/DbInt n))))))
-    (and (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r -5)) 9)
-         (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r -6)) -1)
-         (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r 9)) 9)
-         (fx= (cd/fast-validate-row-enc-bytes cs ls -1 "" 1 0 (r 10)) -1))))
+  (let ((cs (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")))
+        (ls (vec (val/col-limit-none) (val/col-limit-int-range -5 9)))
+        (r (lambda ((n i64)) -> dbt/DbRow (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbInt n))))))
+    (and (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "id" 2 0 (r -5)) 18)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "id" 2 0 (r -6)) -1)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "id" 2 0 (r 9)) 18)
+         (fx= (cd/fast-validate-row-enc-bytes cs ls 0 "id" 2 0 (r 10)) -1))))
 
-;; Boolean and byte values must match their column's type, independently of PK checks.
+;; Boolean and byte values in column 1 must match that column's type, with a valid PK in column 0.
 (def- fast-types () -> bool
-  (let ((ls (vec (val/col-limit-none)))
-        (b (dbt/make-dbrow 0 (vec (dbt/DbBool t))))
-        (s (dbt/make-dbrow 0 (vec (dbt/DbBytes "x"))))
-        (cs (lambda ((ty sym)) -> (list dbt/ColDef) (list (dbt/make-coldef "v" ty nil "")))))
-    (and (fx= (cd/fast-validate-row-enc-bytes (cs 'bool) ls -1 "" 1 0 b) 2)
-         (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls -1 "" 1 0 b) -1)
-         (fx= (cd/fast-validate-row-enc-bytes (cs 'bytes) ls -1 "" 1 0 s) 6)
-         (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls -1 "" 1 0 s) -1))))
+  (let ((ls (vec (val/col-limit-none) (val/col-limit-none)))
+        (b (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbBool t))))
+        (s (dbt/make-dbrow 0 (vec (dbt/DbInt 0) (dbt/DbBytes "x"))))
+        (cs (lambda ((ty sym)) -> (list dbt/ColDef)
+              (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" ty nil "")))))
+    (and (fx= (cd/fast-validate-row-enc-bytes (cs 'bool) ls 0 "id" 2 0 b) 11)
+         (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls 0 "id" 2 0 b) -1)
+         (fx= (cd/fast-validate-row-enc-bytes (cs 'bytes) ls 0 "id" 2 0 s) 15)
+         (fx= (cd/fast-validate-row-enc-bytes (cs 'i64) ls 0 "id" 2 0 s) -1))))
 
 ;; Encode the empty schema at the requested valid version; a failed fixture cannot satisfy a control.
 (def- schema ((ver i64)) -> str
