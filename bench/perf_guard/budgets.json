@@ -116,7 +116,7 @@
     "tests/touch/unit/desktop_host_mods/support.aln": "38e04bad21bae811f8d10dc823ee3c7c02479430ed63fe09e267590f43b5f52d",
     "tests/touch/unit/test_ambp_stream.aln": "28fda7caab97dfad7d5ce85175bd29cb876fc69a10d7232c487bd9327fb409e2",
     "tests/touch/unit/test_desktop_host.aln": "773848ef79767188fe60f5ddd67d65616fea72fd34ee188dd1f0f820a8bafef3",
-    "tests/touch/unit/test_touch_layout_v2.aln": "c69da4e38c4992b05d531f9e6e4ced2ff0c69880befefd38971212c6e42f1d05",
+    "tests/touch/unit/test_touch_layout_v2.aln": "286a69dd7542e9332e443a57ee32f23cd3894d8047a95e53698f826f01b13b47",
     "tools/scripts/perf_guard/catalog.aln": "01a405af437e0a50ba6cb337cad5f9663e6c327e16c494b1e95c222a05392d2d"
   },
   "debts": [],
