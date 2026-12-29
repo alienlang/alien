@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **`--verify-ir` is fast again for Typed Alien-S on x86-64.** The proofs behind callbacks, pointer tables and computed buffer
+  addresses had made every leaf two to three times slower to verify, even a leaf that uses none of them. Such a leaf now passes
+  without these proofs, and any other is verified in full as before. What is accepted and what each error says stay the same.
+  A loop with 800 compare arms verifies about ten times faster.
 - XAO interface extraction checks reserved names before export visibility, without treating unexpanded macro
   arguments as code. Macro-free modules receive one frontend scan; expanded macro results still get shape checks.
 - AArch64 IR verification preserves read-only table provenance through a scaled integer offset, so loaded table

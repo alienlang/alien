@@ -628,7 +628,7 @@
         (list "a64-neg-isr" "a64" a64-neg-isr rt-ec nil "isr")
         (list "a64-neg-neon" "a64" a64-neg-neon rt-ec-fp nil "call-clobbered NEON/FP")
         (list "a64-neg-q8" "a64" a64-neg-q8 rt-ec-fp nil "upper 64 bits")
-        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame")) (append (xav-extc-form-rows) (append (xav-extc-lane-rows) (xav-extc-r0-rows)))))
+        (list "a64-neg-fp-arg" "a64" a64-neg-fp-arg rt-ec nil "non-alloca frame")) (append (xav-extc-form-rows) (append (xav-extc-lane-rows) (append (xav-ln-rows) (xav-extc-r0-rows))))))
       0)))
 
 ;; Reserved prefixes, `:variadic` markers, `al`, and extra call forms `v@k` of the `extern-c` trailer.

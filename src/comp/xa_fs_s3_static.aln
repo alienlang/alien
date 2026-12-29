@@ -2235,8 +2235,9 @@
     (let ((x (car stk)))
       (cond
         ((not (pairp x)) (xa-fs-s3-raw-ops-p (cdr stk)))
-        ((xa-air-rt-in-list-p (car x) '(xa-s-ptr-load-ex xa-s-ptr-put-ex xa-s-ptr-step xa-s-ptr-align-chk xa-s-call-ext xa-s-sptr-load xa-s-sptr-put xa-s-sptr-step
-                                         xa-s-sptr-align-chk xa-s-ptr-diff xa-s-ptr-tbl-set xa-s-spill-store alloca-aligned)) t)
+        ((and (symbolp (car x))
+              (xa-air-rt-in-list-p (car x) '(xa-s-ptr-load-ex xa-s-ptr-put-ex xa-s-ptr-step xa-s-ptr-align-chk xa-s-call-ext xa-s-sptr-load xa-s-sptr-put xa-s-sptr-step
+                                             xa-s-sptr-align-chk xa-s-ptr-diff xa-s-ptr-tbl-set xa-s-spill-store alloca-aligned))) t)
         (t (xa-fs-s3-raw-ops-p (cons (car x) (cons (cdr x) (cdr stk)))))))))
 ;; Add the local leaves that lowered routine worklist `stk` of leaf `fn` calls or takes the address of to undirected graph `g`.
 (def- xa-fs-s3-raw-edges (stk fn g)
@@ -2250,18 +2251,22 @@
                          (t nil))))
           (xa-fs-s3-raw-edges (cons hd (cons (cdr x) (cdr stk))) fn
             (if (null nm) g (let ((g1 (put g fn (cons nm (xa-fs-s3-mget g fn nil))))) (put g1 nm (cons fn (xa-fs-s3-mget g1 nm nil)))))))))))
-(def- xa-fs-s3-raw-scan (rs seeds g)
-  (if (null rs) (cons seeds g)
-    (let* ((r (car rs)) (fn (if (stringp (nth 1 r)) (nth 1 r) (symbol-to-string (nth 1 r)))) (body (cdr (cdr (cdr r)))))
-      (xa-fs-s3-raw-scan (cdr rs) (if (xa-fs-s3-raw-ops-p body) (cons fn seeds) seeds) (xa-fs-s3-raw-edges body fn g)))))
+;; Leaves in `rs` with a raw-pointer operation of their own.
+(def- xa-fs-s3-raw-seeds (rs seeds)
+  (if (null rs) seeds
+    (xa-fs-s3-raw-seeds (cdr rs) (if (xa-fs-s3-raw-ops-p (cdr (cdr (cdr (car rs))))) (cons (xa-fs-s3-raw-name (car rs)) seeds) seeds))))
+(def- xa-fs-s3-raw-name (r) (if (stringp (nth 1 r)) (nth 1 r) (symbol-to-string (nth 1 r))))
+(def- xa-fs-s3-raw-graph (rs g)
+  (if (null rs) g (xa-fs-s3-raw-graph (cdr rs) (xa-fs-s3-raw-edges (cdr (cdr (cdr (car rs)))) (xa-fs-s3-raw-name (car rs)) g))))
 (def- xa-fs-s3-raw-close (wl g m)
   (cond ((null wl) m) ((has m (car wl)) (xa-fs-s3-raw-close (cdr wl) g m))
         (t (xa-fs-s3-raw-close (xa-rev-prepend (xa-fs-s3-mget g (car wl) nil) (cdr wl)) g (put m (car wl) t)))))
 ;; Static context `sctx` with the set of leaves that use raw pointers, directly or through a call, as last element.
 (def xa-fs-s3-with-raw-leaves (sctx routines)
   (if (not (vecp sctx)) sctx
-    (let ((sc (xa-fs-s3-raw-scan routines nil (map))))
-      (xa-air-list-to-vec (append (xa-be-x64-vec-to-list sctx) (list (list 'raw-leaves (xa-fs-s3-raw-close (car sc) (cdr sc) (map)))))))))
+    (let ((seeds (xa-fs-s3-raw-seeds routines nil)))
+      (xa-air-list-to-vec (append (xa-be-x64-vec-to-list sctx)
+                                  (list (list 'raw-leaves (if (null seeds) (map) (xa-fs-s3-raw-close seeds (xa-fs-s3-raw-graph routines (map)) (map))))))))))
 ;; Leaves `leaves` as the struct-array metadata describes them: one with raw pointers is marked and has only number parameters.
 (def xa-fs-s3-mask-raw-leaves (leaves sctx acc)
   (let* ((n (if (vecp sctx) (vec-len sctx) 0)) (e (if (fx> n 0) (vec-ref sctx (fx- n 1)) nil))

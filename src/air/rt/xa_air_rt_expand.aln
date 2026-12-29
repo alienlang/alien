@@ -191,22 +191,22 @@
 (def xa-air-rt-s-fact-add-all (fs xs)
   (if (null xs) fs
     (xa-air-rt-s-fact-add-all (xa-air-rt-s-fact-add fs (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs))) (cdr xs))))
-;; Bellman-Ford relaxation loop over fact list `fs` using one in-place linear `(dist !map)` (nil on negative cycle).
-(def- xa-air-rt-s-dists-loop (fs cs (dist !map) changed (rounds i64))
+;; Bellman-Ford loop over `fs` with one in-place `(dist !map)`. A shortest path meets no atom twice, so a change in pass `n` >= reached atoms is a negative cycle (nil).
+(def- xa-air-rt-s-dists-loop (fs cs (dist !map) changed (n i64))
   (if (null cs)
     (cond
       ((not changed) dist)
-      ((fx<= rounds 0) nil)
-      (t (xa-air-rt-s-dists-loop fs fs dist nil (fx- rounds 1))))
+      ((fx>= n (map-len dist)) nil)
+      (t (xa-air-rt-s-dists-loop fs fs dist nil (fx+ n 1))))
     (let* ((c (car cs)) (db (get dist (cadr c))))
       (if (null db)
-        (xa-air-rt-s-dists-loop fs (cdr cs) dist changed rounds)
+        (xa-air-rt-s-dists-loop fs (cdr cs) dist changed n)
         (let* ((a (car c)) (nd (+ db (nth 2 c))) (da (get dist a)))
           (if (or (null da) (< nd da))
-            (xa-air-rt-s-dists-loop fs (cdr cs) (put dist a nd) t rounds)
-            (xa-air-rt-s-dists-loop fs (cdr cs) dist changed rounds)))))))
+            (xa-air-rt-s-dists-loop fs (cdr cs) (put dist a nd) t n)
+            (xa-air-rt-s-dists-loop fs (cdr cs) dist changed n)))))))
 ;; Maps each atom x reachable from src to the tightest c with x - src <= c, or nil when the facts contradict.
-(def- xa-air-rt-s-dists (fs src) (xa-air-rt-s-dists-loop fs fs (put (map) src 0) nil (xa-list-len fs)))
+(def- xa-air-rt-s-dists (fs src) (xa-air-rt-s-dists-loop fs fs (put (map) src 0) nil 1))
 ;; Returns the tightest derivable c with a - b <= c, or nil when unbounded or contradictory.
 (def xa-air-rt-s-bound (fs a b)
   (if (equal a b) 0 (let ((d (xa-air-rt-s-dists fs b))) (if (null d) nil (get d a)))))
@@ -2785,7 +2785,7 @@
          (_ptcyc (xa-fs-p3-chk-pt-no-cyc forms (nth 3 cg) (nth 2 cg)))
          (syncs (nth 0 cg))
          (sctx1 (xa-fs-s3-with-psums sctx defs ftbl)))
-    (cons (xa-fs-p3-check-cb-lbufs (xa-air-rt-s-expand-defs defs stbl ftbl syncs extc-m ctbl lmap opt-size allow-extc allow-sys sctx1 nil)) cg)))
+    (cons (xa-fs-p3-check-cb-lbufs (xa-air-rt-s-expand-defs defs stbl ftbl syncs extc-m ctbl lmap opt-size allow-extc allow-sys sctx1 nil) allow-extc) cg)))
 (def- xa-air-rt-s-expand-mod-full-st-p3 (forms opt-size allow-extc allow-fp allow-br allow-sys sctx)
   (xa-air-rt-s-expand-mod-full-ro-st-p3 forms opt-size (xa-air-rt-s-collect-rodata forms) allow-extc allow-fp allow-br allow-sys sctx nil))
 (def- xa-air-rt-s-expand-mod-ro-st-p3 (forms opt-size ro allow-br allow-sys sctx w64)

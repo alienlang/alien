@@ -1705,7 +1705,7 @@
                              (equal (xav-amir-pflags-err ins (at st 13) fn-name idx) "")))
                     (and (fx= (fxand (at st 13) 1008806316530991104) 0)
                          (not (xav-amir-sys-flags-on-p (at st 10)))
-                         (or (and (or (fx= op 10) (fx= op 22)) (not (xav-rt-raw-s-p rt-tbls))) (fx= op 13) (fx= op 28))
+                         (or (and (or (fx= op 10) (fx= op 22)) (not (xav-rt-lanes-p rt-tbls))) (fx= op 13) (fx= op 28))
                          (not (and (not (fx= (xav-cd-dead (at st 13)) 0))
                                    (xav-rt-syscall-dataflow-p rt-tbls)))
                          (not (xav-amir-nhr-flag-read-p ins op rt-tbls fn-name)))))
@@ -1821,7 +1821,7 @@
 ;; Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
 ;; Propagate outgoing edge states into `in-states` (`!vec` of length `nb + 2`: `0..nb-1` = block states, `nb` = worklist,
 ;; `nb+1` = error string or nil) in O(1) per edge with zero map allocations.
-(def xav-amir-prop-edges ((edges xai-edge-list) (in-states (!vec any)) (nb i64) (wl xai-int-list) (fn-name str) (raw-s-p bool)) -> (!vec any)
+(def xav-amir-prop-edges ((edges xai-edge-list) (in-states (!vec any)) (nb i64) (wl xai-int-list) (fn-name str) (raw-s-p bool) (lanes bool)) -> (!vec any)
   (if (null edges)
     (put (put in-states nb wl) (fx+ nb 1) nil)
     (let* ((e (car edges))
@@ -1830,17 +1830,17 @@
            (old (at in-states tgt)))
       (cond
         ((null old)
-         (xav-amir-prop-edges (cdr edges) (put in-states tgt st) nb (cons tgt wl) fn-name raw-s-p))
+         (xav-amir-prop-edges (cdr edges) (put in-states tgt st) nb (xav-wl-add tgt wl (and raw-s-p (not lanes))) fn-name raw-s-p lanes))
         ((eq old st)
-         (xav-amir-prop-edges (cdr edges) in-states nb wl fn-name raw-s-p))
+         (xav-amir-prop-edges (cdr edges) in-states nb wl fn-name raw-s-p lanes))
         (t
-         (bind (ok mrg) (xav-amir-st-merge old st fn-name tgt raw-s-p)
+         (bind (ok mrg) (xav-amir-st-merge old st fn-name tgt raw-s-p lanes)
            (cond
              ((null ok) (put (put in-states nb wl) (fx+ nb 1) mrg))
              ((xav-amir-st-eq-p old mrg)
-              (xav-amir-prop-edges (cdr edges) in-states nb wl fn-name raw-s-p))
+              (xav-amir-prop-edges (cdr edges) in-states nb wl fn-name raw-s-p lanes))
              (t
-              (xav-amir-prop-edges (cdr edges) (put in-states tgt mrg) nb (cons tgt wl) fn-name raw-s-p)))))))))
+              (xav-amir-prop-edges (cdr edges) (put in-states tgt mrg) nb (xav-wl-add tgt wl (and raw-s-p (not lanes))) fn-name raw-s-p lanes)))))))))
 
 ;; Recognize AIR switch jump-table dispatch:
 ;;   (15 base "xjtbl_<id>") (44 dst base idx) [<=3 non-dst-writing reloads] (60 dst)
@@ -2234,7 +2234,7 @@
                                            (if (fx< t2-blk 0) e1 (xav-amir-mark-t2-edges e1 t2-blk t2-m nil)))))))
                         (zsp (if (mapp (at bcache2 nb)) (xav-amir-zinit-lookup (at bcache2 nb) b out-st rt-tbls fn-name) nil))
                         (nz-edges1 (if (null zsp) nz-edges0 (xav-amir-cut-us-edges nz-edges0 nb1 (car zsp) (cdr zsp) nil)))
-                        (nz-edges (if (xav-rt-raw-s-p rt-tbls) (xav-amir-mark-s-nn-edges nz-edges1 imap s e l2b nb1) nz-edges1))
+                        (nz-edges (if (xav-rt-lanes-p rt-tbls) (xav-amir-mark-s-nn-edges nz-edges1 imap s e l2b nb1) nz-edges1))
                         (all-edges
                           (if (xav-fpm-bare-p (at out-st 10))
                             (if (null cedges) nz-edges (xav-append-fast nz-edges cedges))
@@ -2251,7 +2251,7 @@
                         (ee (if (fx= (fxand need 4) 0) "" (xav-amir-entry-edges-err all-edges))))
                    (if (not (equal ee ""))
                      (values nil (cat fn-name "@" (str (fx- e 1)) ": " ee))
-                     (let* (((is2 (!vec any)) (xav-amir-prop-edges all-edges in-states nb rem fn-name (xav-rt-raw-s-p rt-tbls)))
+                     (let* (((is2 (!vec any)) (xav-amir-prop-edges all-edges in-states nb rem fn-name (xav-rt-raw-s-p rt-tbls) (xav-rt-lanes-p rt-tbls)))
                             (err-p (at is2 (fx+ nb 1))))
                        (if (not (null err-p))
                          (values nil err-p)
@@ -2297,25 +2297,28 @@
 ;; the block count `nb` (64 visits per block over a base of 40000), as the unwritten-byte sets (fpm key 40) of a large
 ;; frame can widen a block's entry state many times (a 22,255-instruction -O2 function needs 53,049 visits).
 ;; Allocate fresh `!vec` state table of size `nb + 2` seeded with entry state `st0` at block 0.
-(def- xav-amir-init-in-vec ((nb i64) (st0 xai-amir-st)) -> (!vec any)
+(def xav-amir-init-in-vec ((nb i64) (st0 xai-amir-st)) -> (!vec any)
   (let (((v (!vec any)) (vec-make (fx+ nb 2) nil)))
     (put v 0 st0)))
 
-;; Run the MIR CFG worklist verifier for one function, retrying without the stack-read guard to preserve diagnostic priority.
+;; Run the MIR CFG worklist verifier for one function, retrying without the stack-read guard to preserve diagnostic priority. A raw leaf
+;; that passes without permission lanes (xav-amir-wl-no-lanes-p) is done; otherwise that pass decides nothing.
 (def- xav-amir-wl-run ((nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map)
                        (st0 xai-amir-st) (fn-name str) meta-ngc (rt-tbls any) (code-lbls xai-str-set) (has-jt bool)
                        (jtbl-map xai-jtbl-map) (jspan-map xai-str-int-map) (eq-m map) (need i64))
   (let ((fuel (fx+ 40000 (fx* 64 nb)))
         (zmap (if (xav-rt-raw-s-p rt-tbls) (xav-amir-precompute-zinit imap bmap l2b nb) nil))
         (need0 (if (xav-rt-tbl rt-tbls 17 nil) (fxor need 8) need)))
-    (bind (ok msg) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b (xav-amir-init-in-vec nb st0) fn-name meta-ngc rt-tbls code-lbls has-jt
-                     jtbl-map jspan-map (map) fuel eq-m need0 (put (vec-make (fx+ nb 1) nil) nb zmap))
-      (cond
-        (ok (values t msg))
-        (t
-         (bind (ok2 msg2) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b (xav-amir-init-in-vec nb st0) fn-name meta-ngc rt-tbls code-lbls has-jt
-                            jtbl-map jspan-map (map) fuel eq-m (fxor need 8) (put (vec-make (fx+ nb 1) nil) nb zmap))
-           (values nil (if ok2 msg msg2))))))))
+    (if (xav-amir-wl-no-lanes-p nb bmap imap llist l2b st0 fn-name meta-ngc rt-tbls code-lbls has-jt jtbl-map jspan-map eq-m need fuel zmap)
+      (values t "OK")
+      (bind (ok msg) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b (xav-amir-init-in-vec nb st0) fn-name meta-ngc rt-tbls code-lbls has-jt
+                       jtbl-map jspan-map (map) fuel eq-m need0 (put (vec-make (fx+ nb 1) nil) nb zmap))
+        (cond
+          (ok (values t msg))
+          (t
+           (bind (ok2 msg2) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b (xav-amir-init-in-vec nb st0) fn-name meta-ngc rt-tbls code-lbls has-jt
+                              jtbl-map jspan-map (map) fuel eq-m (fxor need 8) (put (vec-make (fx+ nb 1) nil) nb zmap))
+             (values nil (if ok2 msg msg2)))))))))
 
 ;; Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
 ;; passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
@@ -2328,7 +2331,7 @@
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
 ;; Populate per-function cached slots `18..20` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`) and `25` (`rmv-ex`)
 ;; Also preserve the raw-S summaries at slot 27, the opt-in syscall dataflow policy at slot 29 and the Win64 stack objects
-;; at slot 39.
+;; at slot 39. Slot 40 is set only in a pass without permission lanes (tools/ir_verify/fs/xa_irv_fs_lanes.aln).
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil)) (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
          (rm (xav-rt-tbl rt-tbls 16 nil)) (in-rm (and (not (null rm)) (has rm fn-name)))
@@ -2343,10 +2346,10 @@
          (objm (xav-rt-w64-objs rt-tbls)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4) mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
-           (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14) t2m rm (at rt-tbls 17) in-nhr in-rm t2b (at rt-tbls 21) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extcs alec extm fpam afp fpdef objm)
+           (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14) t2m rm (at rt-tbls 17) in-nhr in-rm t2b (at rt-tbls 21) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extcs alec extm fpam afp fpdef objm nil)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map)) (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr
            (xav-rt-tbl rt-tbls 6 nil) (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil) (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil)
-           (xav-rt-tbl rt-tbls 12 nil) mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil) in-nhr in-rm t2b (xav-rt-tbl rt-tbls 21 nil) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extcs alec extm fpam afp fpdef objm))))
+           (xav-rt-tbl rt-tbls 12 nil) mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil) in-nhr in-rm t2b (xav-rt-tbl rt-tbls 21 nil) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extcs alec extm fpam afp fpdef objm nil))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))

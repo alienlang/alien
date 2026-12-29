@@ -910,11 +910,13 @@
       (cond
         ((fx> pk-ld 0)
          (let* ((d (xav-i1 ins)) (lo (xav-s3-sps-lo pk-ld)) (hi (xav-s3-sps-hi pk-ld)) (va (xav-s3-sps-va pk-ld))
-                (f1 (if (fx= lo hi)
-                      (let* ((dm0 (get-or fpm-out 48 nil)) (dm1 (if (and (mapp dm0) (has dm0 d)) (del dm0 d) dm0))
-                             (fa (put fpm-out d lo)))
-                        (cond ((not (mapp dm1)) fa) ((fx= (map-len dm1) 0) (del fa 48)) (t (put fa 48 dm1))))
-                      (put (put fpm-out d 'raw) 48 (put (if (mapp (get-or fpm-out 48 nil)) (get fpm-out 48) (map)) d (cons lo hi))))))
+                (f1 (cond
+                      ((not (xav-rt-lanes-p rt-tbls)) (put fpm-out d (if (fx= lo hi) lo 'raw)))
+                      ((fx= lo hi)
+                       (let* ((dm0 (get-or fpm-out 48 nil)) (dm1 (if (and (mapp dm0) (has dm0 d)) (del dm0 d) dm0))
+                              (fa (put fpm-out d lo)))
+                         (cond ((not (mapp dm1)) fa) ((fx= (map-len dm1) 0) (del fa 48)) (t (put fa 48 dm1)))))
+                      (t (put (put fpm-out d 'raw) 48 (put (if (mapp (get-or fpm-out 48 nil)) (get fpm-out 48) (map)) d (cons lo hi)))))))
            (xav-x64-s3-set-reg-al f1 d va)))
         ((or (fx= op 9) (fx= op 59))
          (if (not has-m) fpm-out
