@@ -181,7 +181,7 @@
           #("stop of a manual unit" "(if (and (= action 2)" "(if (and (>= action 1)")
           #("stop error" "(!= (stop-unit unit_handle) 0)) (return -1))" "(!= (stop-unit unit_handle) 0)) (return -2))")
           #("uninitialize result" "(return (if (= (uninitialize-unit unit_handle) 0) 0 -2))" "(uninitialize-unit unit_handle)\n    (return 0)")
-          #("disposal without a unit" "(or (= unit_handle 0) (= (dispose-unit unit_handle) 0))" "(= (dispose-unit unit_handle) 0)")
+          #("disposal without a unit" "(or (= unit_handle 0) (= (dispose-unit unit_handle) 0))" "(and (!= unit_handle 0) (= (dispose-unit unit_handle) 0))")
           #("disposal result" "(or (= unit_handle 0) (= (dispose-unit unit_handle) 0))" "(or (= unit_handle 0) (!= (dispose-unit unit_handle) 12345))")))
 
   ;; One fault for each check and store of the two exported functions.

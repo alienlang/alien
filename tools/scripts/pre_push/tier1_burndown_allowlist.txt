@@ -20,8 +20,6 @@ ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln
 ext/audio_rt/android/adsp_aaudio_duplex.c
 ext/audio_rt/android/adsp_aaudio_duplex.h
 ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln
-ext/audio_rt/android/adsp_aaudio_host.c
-ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln
 ext/audio_rt/android/adsp_oboe_host.hpp
 ext/audio_rt/android/adsp_oboe_host_leaf_s.aln
 ext/audio_rt/apple/adsp_auv3.h
@@ -35,8 +33,6 @@ ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln
 ext/audio_rt/apple/adsp_coreaudio_duplex.c
 ext/audio_rt/apple/adsp_coreaudio_duplex.h
 ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln
-ext/audio_rt/apple/adsp_coreaudio_host.c
-ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln
 ext/audio_rt/clap/adsp_clap_adapter.c
 ext/audio_rt/clap/adsp_clap_adapter.h
 ext/audio_rt/clap/adsp_clap_leaf_s.aln
