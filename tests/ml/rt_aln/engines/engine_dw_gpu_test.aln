@@ -1294,6 +1294,9 @@
        (same "reversed span" (p/dw-dense-span 5 4 10) -1)
        (same "extreme span" (p/dw-dense-span -9223372036854775808 9223372036854775807 100) -1)
        (same "span of u64" (p/dw-dense-span 18446744073709551610 18446744073709551615 9) 6)
+       (same "next pow2"
+             (list (p/dw-next-pow2 0) (p/dw-next-pow2 1) (p/dw-next-pow2 2) (p/dw-next-pow2 3) (p/dw-next-pow2 16))
+             (list 1 1 2 4 16))
        (same "tail mask" (p/dw-mask-tail (u32-vec (list 4294967295 4294967295)) 33) (u32-vec (list 4294967295 1)))
        (same "whole words" (p/dw-mask-tail (u32-vec (list 4294967295)) 32) (u32-vec (list 4294967295)))
        (chk "scale limits"
