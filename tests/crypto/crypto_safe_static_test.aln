@@ -143,7 +143,7 @@
 (def- bundle-paths () -> (list str)
   (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
         "lib/crypto.aln" "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
-        "lib/crypto_aes_ct.aln" "lib/crypto_hpke.aln" "lib/crypto_mldsa_ntt.aln" "lib/crypto_mldsa.aln"))
+        "lib/crypto_aes_ct.aln" "lib/secret_mods/secret_slots.aln" "lib/crypto_hpke.aln" "lib/crypto_mldsa_ntt.aln" "lib/crypto_mldsa.aln"))
 
 ;; Concatenate the library sources.
 (def- bundle ((paths (list str))) -> str !fs-ro
