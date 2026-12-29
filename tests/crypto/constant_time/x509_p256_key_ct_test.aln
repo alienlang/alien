@@ -12,7 +12,7 @@
 ;;;      or big-integer arithmetic outside the OID decoder. The checker cannot mark one field of a string as secret, so it
 ;;;      also reports the header parsing there, which only reads tags and lengths.
 ;;;    lib/x509.aln must name p256-public-key once, in x509/p256-key-at, because a second call beside it looks the same above.
-;;;    Ten mutants must fail on both targets.
+;;;    Eleven mutants must fail on both targets.
 ;;; PEM decoding is outside this suite.
 
 (import crypto :as crypto)
@@ -105,26 +105,43 @@
           (fx+ (pub-check "shortened public key rejected" (sub pub 0 64) bad)
             (pub-check "empty public key rejected" "" bad)))))))
 
-;; Program that reaches the loader, so that the checked functions are compiled.
-(def- probe-src () -> str
+;; Program for case `k` that reaches the loader and embeds `(case-<k>)` in the compiled `.airdump` data table.
+(def- probe-src ((k i64)) -> str
   (cat "(import x509 :as x)\n(import result :as r)\n"
-       "(def main () -> i64 (match (x/pkcs8-parse-der \"0\") ((r/Ok _) 1) ((r/Err e) (len e))))\n"))
+       "(def main () -> i64 (match (x/pkcs8-parse-der \"(case-" (str k) ")\") ((r/Ok _) 1) ((r/Err e) (len e))))\n"))
 
-;; One library to check: want-ok for the shipped loader, or a mutant that must be refused.
-(struct Case (label str) (lib-dir str) (want-ok bool))
+;; One library to check: want-ok for the shipped loader, or a mutant refused with optional required -O1/-O2 reasons and expected missing functions.
+(struct Case (label str) (lib-dir str) (want-ok bool) (want-o1 str) (want-o2 str) (missing-ok (list str)))
 
 ;; What the checker reported for one library, target and optimization level: steps that passed, the functions with a level A
 ;; (key-a) or level B (key-b) violation when the scalar is secret, and with the whole DER secret the functions with a
 ;; violation (der-fns) and those that do big-integer arithmetic (der-big).
 (struct Report (steps i64) (key-a (list str)) (key-b (list str)) (der-fns (list str)) (der-big (list str)))
 
-;; Function named by a checker line "violation: [A] <fn>: ..." or "violation: [B] <fn> (...", or "" for any other line.
-(def- violating-fn ((line str)) -> str
+;; Scan `-O2` AIR dump `s` from `from` for `(func __ipa_<id> ... (ipa-owner "<orig>")` headers before `(block `.
+(def- scan-ipa-owners ((s str) (from i64) (acc (map str str))) -> (map str str)
+  (let ((i (string-find s "(func __ipa_" from)))
+    (if (fx< i 0)
+      acc
+      (let* ((ns (fx+ i 6))
+             (ne (string-find s " " ns))
+             (blk (if (fx< ne 0) -1 (string-find s "(block " ne)))
+             (io (if (fx< blk 0) -1 (string-find s "(ipa-owner \"" ne))))
+        (if (or (fx< ne 0) (fx< blk 0) (fx< io 0) (fx>= io blk))
+          (scan-ipa-owners s (fx+ i 6) acc)
+          (let* ((os (fx+ io 12)) (oe (string-find s "\"" os)))
+            (if (or (fx< oe 0) (fx>= oe blk))
+              (scan-ipa-owners s (fx+ i 6) acc)
+              (scan-ipa-owners s oe (put acc (sub s ns ne) (sub s os oe))))))))))
+
+;; Function named by a checker line "violation: [A] <fn>: ..." or "violation: [B] <fn> (...", resolving `__ipa_*` via `owners`.
+(def- violating-fn ((line str) (owners (map str str))) -> str
   (let ((i (string-find line "violation: [" 0)))
     (if (fx< i 0)
       ""
-      (let* ((st (fx+ i 15)) (e (string-find line " " st)) (name (sub line st (if (fx< e 0) (len line) e))))
-        (if (s/ends-with name ":") (sub name 0 (fx- (len name) 1)) name)))))
+      (let* ((st (fx+ i 15)) (e (string-find line " " st)) (raw (sub line st (if (fx< e 0) (len line) e)))
+             (name (if (s/ends-with raw ":") (sub raw 0 (fx- (len raw) 1)) raw)))
+        (get-or owners name name)))))
 
 ;; True when line names one of the runtime helpers that big-integer arithmetic calls.
 (def- big-int-call? ((line str) (helpers (list str))) -> bool
@@ -143,22 +160,22 @@
 
 ;; Fold the checker output for optimization level opt, such as "-O1", into rp. Each "CT-CHECK PASS" or "CT-CHECK FAIL" line
 ;; starts the section of one function, sec.
-(def- read-report ((lines (list str)) (opt str) (sec str) (rp Report)) -> Report
+(def- read-report ((lines (list str)) (opt str) (owners (map str str)) (sec str) (rp Report)) -> Report
   (if (null lines)
     rp
-    (let* ((ln (car lines)) (f (violating-fn ln)) (ours (s/contains ln (cat " opt=" opt " "))))
+    (let* ((ln (car lines)) (f (violating-fn ln owners)) (ours (s/contains ln (cat " opt=" opt " "))))
       (cond
         ((s/starts-with ln "CT-CHECK PASS")
-         (read-report (cdr lines) opt ""
+         (read-report (cdr lines) opt owners ""
            (if ours
              (make-report (fx+ (report-steps rp) 1) (report-key-a rp) (report-key-b rp) (report-der-fns rp) (report-der-big rp))
              rp)))
         ((s/starts-with ln "CT-CHECK FAIL")
-         (read-report (cdr lines) opt
+         (read-report (cdr lines) opt owners
            (cond ((not ours) "") ((s/contains ln " fn=x509/p256-key-at ") "key") ((s/contains ln " fn=x509/parse-sec1-p256 ") "der") (t ""))
            rp))
-        ((equal f "") (read-report (cdr lines) opt sec rp))
-        (t (read-report (cdr lines) opt sec (add-violation rp sec ln f)))))))
+        ((equal f "") (read-report (cdr lines) opt owners sec rp))
+        (t (read-report (cdr lines) opt owners sec (add-violation rp sec ln f)))))))
 
 ;; First name outside allowed, or "".
 (def- outside ((names (list str)) (allowed (list str))) -> str
@@ -175,8 +192,14 @@
     ((or (s/starts-with (car names) "asn1/") (s/starts-with (car names) "__air_lam_asn1/")) (outside-asn1 (cdr names)))
     (t (car names))))
 
-;; Why a loader with this report is not constant-time, or "" when every rule holds.
-(def- problem ((rp Report)) -> str
+;; Why a loader with this report at optimization level opt is not constant-time, or "" when every rule holds.
+;; At -O2, IPA return-splitting specializes crypto_p256/p256-public-key into an __ipa_ret_<n> clone carrying
+;; (ipa-owner "crypto_p256/p256-public-key") in the checked dump, and inlining folds the four-line private wrapper
+;; x509/p256-key-at into x509/parse-sec1-p256. Accepting crypto_p256/p256-public-key in der-fns at -O2 stays tight
+;; because x509.aln names p256-public-key only once (inside p256-key-at, checked by ncalls == 1): parse-sec1-p256
+;; cannot reach p256-public-key except through p256-key-at (an extra call beside p256-key-at raises ncalls to 2 as in
+;; m9, while bypassing p256-key-at fails -O1 where p256-key-at is not inlined as in m8).
+(def- problem ((rp Report) (opt str)) -> str
   (let ((a (outside (report-key-a rp) (list "crypto_p256/p256-public-key")))
         (b (outside (report-key-b rp) (list "x509/p256-key-at" "crypto_p256/p256-public-key")))
         (xc (with-prefix (report-der-fns rp) "x509_crypto/")) (big (outside-asn1 (report-der-big rp))))
@@ -188,63 +211,356 @@
       ((not (equal b "")) (cat "p256-key-at: the scalar affects " b))
       ((not (equal xc "")) (cat "parse-sec1-p256: key bytes reach " xc))
       ((not (equal big "")) (cat "parse-sec1-p256: big-integer arithmetic in " big))
-      ((not (member "x509/p256-key-at" (report-der-fns rp))) "parse-sec1-p256 does not use p256-key-at")
+      ((not (or (member "x509/p256-key-at" (report-der-fns rp))
+                (and (equal opt "-O2") (member "crypto_p256/p256-public-key" (report-der-fns rp)))))
+       "parse-sec1-p256 does not use p256-key-at")
       ((not (member "x509/pad-scalar32" (report-der-fns rp))) "parse-sec1-p256 does not use pad-scalar32")
       ((not (member "crypto/ct-eq" (report-der-fns rp))) "parse-sec1-p256 does not compare the public key with crypto/ct-eq")
       (t ""))))
 
 ;; problem for level opt of the checker output out, naming the level.
-(def- level-problem ((out str) (opt str)) -> str
-  (let ((p (problem (read-report (s/split-lines out) opt "" (make-report 0 nil nil nil nil))))) (if (equal p "") "" (cat opt ": " p))))
+(def- level-problem ((out str) (opt str) (owners (map str str))) -> str
+  (let ((p (problem (read-report (s/split-lines out) opt owners "" (make-report 0 nil nil nil nil)) opt)))
+    (if (equal p "") "" (cat opt ": " p))))
 
 ;; Why the checker run with this stdout and stderr does not show a constant-time loader, or "".
-(def- run-problem ((out str) (err str)) -> str
-  (let ((p1 (level-problem out "-O1")))
+(def- run-problem ((out str) (err str) (owners (map str str))) -> str
+  (let ((p1 (level-problem out "-O1" (map))))
     (cond
       ((not (s/contains out "CT-CHECK SUMMARY")) (cat "the checker did not finish: " out err))
       ((or (s/contains out "function not found") (s/contains err "function not found")) "the checker did not find every function")
-      ((equal p1 "") (level-problem out "-O2"))
+      ((equal p1 "") (level-problem out "-O2" owners))
       (t p1))))
 
 ;; Number of times needle occurs in s.
 (def- count-of ((s str) (needle str) (from i64) (n i64)) -> i64
   (let ((i (string-find s needle from))) (if (fx< i 0) n (count-of s needle (fx+ i (len needle)) (fx+ n 1)))))
 
-;; Checker job for one case and target, as a sh/run-parallel spec whose id is (label want-ok . calls of p256-public-key).
-(def- job ((ivf str) (comp str) (dir str) (c Case) (target str)) -> any !fs-ro
-  (vec (cons (cat (case-label c) " " target)
-             (cons (case-want-ok c) (count-of (read-file (sh/path-join (case-lib-dir c) (mp/locate-in (case-lib-dir c) "x509.aln"))) "p256-public-key" 0 0)))
-    (list ivf "--compiler" comp "--target" target "--lib-dir" (case-lib-dir c) "--lib-dir" "lib" "--file" (cat dir "/probe.aln")
-          "--ct-check" (cat "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s,"
-                            "x509/p256-key-at:0s,x509/parse-sec1-p256:0s"))
-    nil nil 900))
-
-;; Jobs for every case on x86-64 and on AArch64.
-(def- jobs ((ivf str) (comp str) (dir str) (cs (list Case)) (acc (list any))) -> (list any) !fs-ro
+;; Expand jobs across `cs`, writing a case-specific probe `p_<k>.aln` for each case `k`.
+(def- expand-jobs ((cli str) (comp str) (dir str) (cs (list Case)) (k i64) (acc (list any))) -> (list any) !fs
   (if (null cs)
-    (reverse acc)
-    (jobs ivf comp dir (cdr cs)
-      (cons (job ivf comp dir (car cs) "aarch64-linux") (cons (job ivf comp dir (car cs) "x86-64-linux") acc)))))
+    acc
+    (let* ((ks (str k))
+           (c (car cs))
+           (pp (cat dir "/p_" ks ".aln"))
+           (_w (write-file pp (probe-src k))))
+      (expand-jobs cli comp dir (cdr cs) (fx+ k 1)
+        (append acc
+          (list (vec (cat "exp|" ks)
+                     (list cli "--compiler" comp "--lib-dir" (case-lib-dir c) "--lib-dir" "lib"
+                           "--file" pp "--expand-macros" "--out" (cat dir "/e_" ks ".aln"))
+                     nil nil 300)))))))
 
-;; Whether run-problem refuses two changed copies of the output of an accepted run: one without results for -O2, and one that
-;; also reports a function as not found.
-(def- judges-all? ((out str) (err str)) -> bool
-  (and (not (equal (run-problem (s/replace-all out " opt=-O2 " " opt=-O3 ") err) ""))
-       (not (equal (run-problem (cat out "  error: function not found: x509/p256-key-at\n") err) ""))))
+;; Dump jobs across `cs` for cases whose `--expand-macros` step succeeded with non-empty output.
+(def- dump-jobs ((comp str) (dir str) (cs (list Case)) (k i64) (emap (map str (tuple i64 str str i64))) (acc (list any))) -> (list any) !fs-ro
+  (if (null cs)
+    acc
+    (let* ((ks (str k))
+           (ep (cat dir "/e_" ks ".aln"))
+           (er (get-or emap (cat "exp|" ks) (vec -1 "" "" 0)))
+           (p (cat dir "/d_" ks))
+           (jobs (if (not (and (fx= (at er 0) 0) (file-nonempty-p ep)))
+                   nil
+                   (list (vec (cat "dmp|" ks "|x64|O1") (list comp "--call" "xa-dump-air-mir-to" "--aln-file-arg" ep "--arg" (cat p "_x64_o1.airdump")) nil nil 600)
+                         (vec (cat "dmp|" ks "|x64|O2") (list comp "--call" "xa-dump-air-mir-o2-to" "--aln-file-arg" ep "--arg" (cat p "_x64_o2.airdump")) nil nil 600)
+                         (vec (cat "dmp|" ks "|a64|O1") (list comp "--call" "xa-dump-air-a64-mir-tgt-to" "--aln-file-arg" ep "--arg" (cat p "_a64_o1.airdump") "--arg" "aarch64-linux" "--arg" "") nil nil 600)
+                         (vec (cat "dmp|" ks "|a64|O2") (list comp "--call" "xa-dump-air-a64-mir-o2-tgt-to" "--aln-file-arg" ep "--arg" (cat p "_a64_o2.airdump") "--arg" "aarch64-linux" "--arg" "") nil nil 600)))))
+      (dump-jobs comp dir (cdr cs) (fx+ k 1) emap (append acc jobs)))))
 
-;; Judge every result and count failures. A run that did not finish is a failure, also for a mutant.
-(def- judge ((rs (list any)) (fails i64)) -> i64 !io
-  (if (null rs)
+;; True when `--expand-macros` and both dump commands for `(k, arch-key)` exited 0 and wrote non-empty files.
+(def- prep-ran-p ((dir str) (k i64) (arch-key str) (pmap (map str (tuple i64 str str i64)))) -> bool !fs-ro
+  (let* ((ks (str k))
+         (er (get-or pmap (cat "exp|" ks) (vec -1 "" "" 0)))
+         (d1 (get-or pmap (cat "dmp|" ks "|" arch-key "|O1") (vec -1 "" "" 0)))
+         (d2 (get-or pmap (cat "dmp|" ks "|" arch-key "|O2") (vec -1 "" "" 0))))
+    (and (fx= (at er 0) 0) (file-nonempty-p (cat dir "/e_" ks ".aln"))
+         (fx= (at d1 0) 0) (file-nonempty-p (cat dir "/d_" ks "_" arch-key "_o1.airdump"))
+         (fx= (at d2 0) 0) (file-nonempty-p (cat dir "/d_" ks "_" arch-key "_o2.airdump")))))
+
+;; Verify jobs across `cs` for `(case, target)` pairs whose preparation steps produced non-empty dumps.
+(def- check-jobs ((ivf str) (dir str) (spec str) (cs (list Case)) (k i64) (pmap (map str (tuple i64 str str i64))) (acc (list any))) -> (list any) !fs-ro
+  (if (null cs)
+    acc
+    (let* ((ks (str k))
+           (p (cat dir "/d_" ks))
+           (x-ok (prep-ran-p dir k "x64" pmap))
+           (a-ok (prep-ran-p dir k "a64" pmap))
+           (jobs (append
+                   (if x-ok
+                     (list (vec (cat "chk|" ks "|x64|O1") (list ivf "--air-file" (cat p "_x64_o1.airdump") "--ct-check" spec) nil nil 600)
+                           (vec (cat "chk|" ks "|x64|O2") (list ivf "--air-file" (cat p "_x64_o2.airdump") "--ct-check" spec) nil nil 600))
+                     nil)
+                   (if a-ok
+                     (list (vec (cat "chk|" ks "|a64|O1") (list ivf "--air-file" (cat p "_a64_o1.airdump") "--ct-check" spec) nil nil 600)
+                           (vec (cat "chk|" ks "|a64|O2") (list ivf "--air-file" (cat p "_a64_o2.airdump") "--ct-check" spec) nil nil 600))
+                     nil))))
+      (check-jobs ivf dir spec (cdr cs) (fx+ k 1) pmap (append acc jobs)))))
+
+;; Expected `(spec . fn)` pairs that every `-O1` and `-O2` report must contain once.
+(def- expected-sections () -> (list (pair str str))
+  (list (cons "x509/pad-scalar32:0s" "x509/pad-scalar32")
+        (cons "crypto_p256/sn-in-range:0s" "crypto_p256/sn-in-range")
+        (cons "crypto_p256/p256-public-key-core:0s" "crypto_p256/p256-public-key-core")
+        (cons "x509/p256-key-at:0s" "x509/p256-key-at")
+        (cons "x509/parse-sec1-p256:0s" "x509/parse-sec1-p256")))
+
+;; Matching function name if raw `--air-file` line `ln` is a well-formed `[dump]` header for `isa` among `secs`, else `""`.
+(def- match-section-hdr ((ln str) (isa str) (secs (list (pair str str)))) -> str
+  (if (null secs)
+    ""
+    (let ((sp (car (car secs))) (fn-s (cdr (car secs))))
+      (if (and (or (s/starts-with ln (cat "CT-CHECK PASS [dump] " sp " levelA=pass levelB=pass "))
+                   (s/starts-with ln (cat "CT-CHECK FAIL [dump] " sp " levelA=")))
+               (s/ends-with ln (cat " isa=" isa " opt=dump fn=" fn-s " secret=#0:str"))
+               (not (s/contains ln "error:"))
+               (not (s/contains ln "parse error")))
+        fn-s
+        (match-section-hdr ln isa (cdr secs))))))
+
+;; Clip `txt` to at most `lim` bytes with `"..."` when longer.
+(def- clip ((txt str) (lim i64)) -> str
+  (if (fx<= (len txt) lim) txt (cat (sub txt 0 lim) "...")))
+
+;; Walk raw `--air-file` lines of one level, rejecting malformed/wrong-target headers and unexpected errors, returning `(err . count)`.
+(def- scan-level-lines ((lines (list str)) (isa str) (opt str) (missing-ok (list str)) (cur-fn str) (n i64)) -> (pair str i64)
+  (if (null lines)
+    (cons "" n)
+    (let ((ln (car lines)))
+      (cond
+        ((equal ln "") (scan-level-lines (cdr lines) isa opt missing-ok cur-fn n))
+        ((s/starts-with ln "CT-CHECK SUMMARY ") (scan-level-lines (cdr lines) isa opt missing-ok "" n))
+        ((s/starts-with ln "CT-CHECK ")
+         (let ((fn-s (match-section-hdr ln isa (expected-sections))))
+           (if (equal fn-s "")
+             (cons (cat opt ": malformed or wrong-target section header: " (clip ln 200)) n)
+             (scan-level-lines (cdr lines) isa opt missing-ok fn-s (fx+ n 1)))))
+        ((or (s/contains ln "error:") (s/contains ln "parse error") (s/contains ln "IR-VERIFY failed"))
+         (if (and (not (equal cur-fn "")) (not (null (member cur-fn missing-ok)))
+                  (equal (s/trim ln) (cat "error: function not found: " cur-fn)))
+           (scan-level-lines (cdr lines) isa opt missing-ok cur-fn n)
+           (cons (cat opt ": checker error" (if (equal cur-fn "") "" (cat " in " cur-fn)) ": " (clip (s/trim ln) 200)) n)))
+        (t (scan-level-lines (cdr lines) isa opt missing-ok cur-fn n))))))
+
+;; Count matching well-formed raw `[dump]` headers for `(sp . fn-s)` in `lines`.
+(def- count-section-hdr ((lines (list str)) (isa str) (sp str) (fn-s str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((ln (car lines)))
+      (count-section-hdr (cdr lines) isa sp fn-s
+        (if (and (or (s/starts-with ln (cat "CT-CHECK PASS [dump] " sp " levelA=pass levelB=pass "))
+                     (s/starts-with ln (cat "CT-CHECK FAIL [dump] " sp " levelA=")))
+                 (s/ends-with ln (cat " isa=" isa " opt=dump fn=" fn-s " secret=#0:str")))
+          (fx+ acc 1)
+          acc)))))
+
+;; Non-empty error if any expected section in `secs` is missing or duplicated in raw `lines`.
+(def- sections-once-problem ((lines (list str)) (isa str) (opt str) (secs (list (pair str str)))) -> str
+  (if (null secs)
+    ""
+    (let* ((sp (car (car secs)))
+           (fn-s (cdr (car secs)))
+           (cnt (count-section-hdr lines isa sp fn-s 0)))
+      (cond
+        ((fx= cnt 0) (cat opt ": missing section " fn-s " for isa=" isa))
+        ((fx> cnt 1) (cat opt ": duplicate section " fn-s " (" (str cnt) " copies)"))
+        (t (sections-once-problem lines isa opt (cdr secs)))))))
+
+;; Verify exit status, timeout exit code (`124`/`137`), stderr, summary, and raw 5-section completeness for checker run `r`.
+(def- level-complete-problem ((r (tuple i64 str str i64)) (opt str) (isa str) (missing-ok (list str))) -> str
+  (let* ((rc (at r 0))
+         (raw (at r 1))
+         (err (at r 2))
+         (lines (s/split-lines raw))
+         (sc (scan-level-lines lines isa opt missing-ok "" 0))
+         (sec-p (if (equal (car sc) "") (sections-once-problem lines isa opt (expected-sections)) (car sc))))
+    (cond
+      ((or (fx= rc 124) (fx= rc 137)) (cat "checker " opt " timed out (exit " (str rc) ")"))
+      ((not (or (fx= rc 0) (fx= rc 1))) (cat "checker " opt " failed (exit " (str rc) "): " (step-detail r)))
+      ((not (equal (s/trim err) "")) (cat "checker " opt " wrote stderr: " (clip (s/trim err) 400)))
+      ((not (equal sec-p "")) sec-p)
+      ((not (fx= (cdr sc) 5)) (cat opt ": " (str (cdr sc)) " section headers instead of 5"))
+      ((and (fx= rc 0)
+            (not (s/contains raw "CT-CHECK SUMMARY PASS: 5 of 5 checks passed, 0 failed (isa=from dump, dump, Level A AIR-L + Level B post-RA MIR)")))
+       (cat "checker " opt " exited 0 without 5/5 summary pass"))
+      ((and (fx= rc 1)
+            (not (and (s/contains raw "CT-CHECK SUMMARY FAIL: ")
+                      (s/contains raw " of 5 checks passed, ")
+                      (s/contains raw " failed (isa=from dump, dump, Level A AIR-L + Level B post-RA MIR)"))))
+       (cat "checker " opt " did not finish all 5 checks: " (step-detail r)))
+      (t ""))))
+
+;; Index `sh/run-parallel` results into `id -> #(rc stdout stderr dt-ms)`.
+(def- index-runs ((rs (list any)) (acc (map str (tuple i64 str str i64)))) -> (map str (tuple i64 str str i64))
+  (if (null rs) acc (let ((r (car rs))) (index-runs (cdr rs) (put acc (at r 0) (vec (at r 1) (at r 2) (at r 3) (at r 4)))))))
+
+;; True when `path` exists on disk and contains at least one byte.
+(def- file-nonempty-p ((path str)) -> bool !fs-ro
+  (and (sh/exists-p path) (fx> (len (read-file path)) 0)))
+
+;; Single-line snippet (capped at 400 characters) of a failed subprocess's stdout + stderr.
+(def- step-detail ((r (tuple i64 str str i64))) -> str
+  (let* ((flat (s/replace-all (s/trim (cat (at r 1) " " (at r 2))) "\n" " | "))
+         (n (len flat)))
+    (if (fx<= n 400) flat (cat (sub flat 0 400) "..."))))
+
+;; First line of `s` (up to `\n`), without splitting the rest of a multi-megabyte dump.
+(def- first-line ((s str)) -> str
+  (let ((nl (string-find s "\n" 0)))
+    (sub s 0 (if (fx< nl 0) (len s) nl))))
+
+;; Exact first-line root header emitted by the compiler dump helper for `(arch-key, opt)`.
+(def- expected-dump-hdr ((arch-key str) (opt str)) -> str
+  (cond
+    ((and (equal arch-key "x64") (equal opt "-O1")) "(xa-air-mir-dump-v2 \"air\"")
+    ((and (equal arch-key "x64") (equal opt "-O2")) "(xa-air-mir-dump-v2 \"air-o2\"")
+    ((and (equal arch-key "a64") (equal opt "-O1")) "(xa-air-a64-mir-dump-v2 \"a64\"")
+    (t "(xa-air-a64-mir-dump-v2 \"a64-o2\"")))
+
+;; Human-readable target and optimization level named by dump first line `hdr`.
+(def- describe-dump-hdr ((hdr str)) -> str
+  (cond
+    ((equal hdr "(xa-air-mir-dump-v2 \"air\"") "x86-64 -O1 (air)")
+    ((equal hdr "(xa-air-mir-dump-v2 \"air-o2\"") "x86-64 -O2 (air-o2)")
+    ((equal hdr "(xa-air-a64-mir-dump-v2 \"a64\"") "aarch64 -O1 (a64)")
+    ((equal hdr "(xa-air-a64-mir-dump-v2 \"a64-o2\"") "aarch64 -O2 (a64-o2)")
+    (t (clip hdr 80))))
+
+;; Verify from the dump file `path` itself that it has the exact target/level header for `(arch-key, opt)` and case marker `(case-<k>)`.
+(def- dump-file-problem ((path str) (k i64) (arch-key str) (opt str)) -> str !fs-ro
+  (if (not (sh/exists-p path))
+    (cat "dump " opt " missing")
+    (let ((raw (read-file path)))
+      (if (fx= (len raw) 0)
+        (cat "dump " opt " missing or empty")
+        (let ((hdr (first-line raw))
+              (want (expected-dump-hdr arch-key opt))
+              (marker (cat "\"(case-" (str k) ")\"")))
+          (cond
+            ((not (equal hdr want))
+             (cat "slot " opt " has dump for " (describe-dump-hdr hdr) ", expected " (describe-dump-hdr want)))
+            ((and (equal arch-key "a64") (not (s/contains raw "(a64-target \"aarch64-linux\"")))
+             (cat "slot " opt " AArch64 dump missing aarch64-linux target tag"))
+            ((not (s/contains raw marker))
+             (cat "slot " opt " dump belongs to another case (missing (case-" (str k) "))"))
+            (t "")))))))
+
+;; Non-empty step failure message when `--expand-macros` or `-O1`/`-O2` dump failed, timed out, or wrote the wrong file/level/target.
+(def- prep-problem ((dir str) (k i64) (arch-key str) (pmap (map str (tuple i64 str str i64)))) -> str !fs-ro
+  (let* ((ks (str k))
+         (ep (cat dir "/e_" ks ".aln"))
+         (o1p (cat dir "/d_" ks "_" arch-key "_o1.airdump"))
+         (o2p (cat dir "/d_" ks "_" arch-key "_o2.airdump"))
+         (er (get-or pmap (cat "exp|" ks) (vec -1 "" "not run" 0)))
+         (d1 (get-or pmap (cat "dmp|" ks "|" arch-key "|O1") (vec -1 "" "not run" 0)))
+         (d2 (get-or pmap (cat "dmp|" ks "|" arch-key "|O2") (vec -1 "" "not run" 0))))
+    (cond
+      ((or (fx= (at er 0) 124) (fx= (at er 0) 137)) (cat "--expand-macros timed out (exit " (str (at er 0)) ")"))
+      ((not (fx= (at er 0) 0)) (cat "--expand-macros failed (exit " (str (at er 0)) "): " (step-detail er)))
+      ((not (file-nonempty-p ep)) "--expand-macros output missing or empty")
+      ((not (s/contains (read-file ep) (cat "\"(case-" ks ")\""))) (cat "--expand-macros output missing (case-" ks ")"))
+      ((or (fx= (at d1 0) 124) (fx= (at d1 0) 137)) (cat "dump -O1 timed out (exit " (str (at d1 0)) ")"))
+      ((not (fx= (at d1 0) 0)) (cat "dump -O1 failed (exit " (str (at d1 0)) "): " (step-detail d1)))
+      ((or (fx= (at d2 0) 124) (fx= (at d2 0) 137)) (cat "dump -O2 timed out (exit " (str (at d2 0)) ")"))
+      ((not (fx= (at d2 0) 0)) (cat "dump -O2 failed (exit " (str (at d2 0)) "): " (step-detail d2)))
+      (t (let ((dp1 (dump-file-problem o1p k arch-key "-O1")))
+           (if (not (equal dp1 "")) dp1 (dump-file-problem o2p k arch-key "-O2")))))))
+
+;; Retag `--air-file` `[dump]` headers to `tag` and `opt` so `-O1` and `-O2` sections combine in one report.
+(def- retag-dump ((out str) (tag str) (opt str)) -> str
+  (let ((s1 (s/replace-all out "CT-CHECK PASS [dump] " (cat "CT-CHECK PASS [" tag "] "))))
+    (s/replace-all (s/replace-all s1 "CT-CHECK FAIL [dump] " (cat "CT-CHECK FAIL [" tag "] ")) " opt=dump " (cat " opt=" opt " "))))
+
+;; Constructed `-O1`/`-O2` report + dump self-check for `scan-ipa-owners` (independent of whether the compiler splits today).
+(def- ipa-owner-self-ok? () -> bool
+  (let* ((dump (cat "(air-module m\n"
+                    "  (func __ipa_ret_42 (params (p str)) (ipa-owner \"crypto_p256/p256-public-key\") (block entry (ret 0)))\n"
+                    "  (func __ipa_ret_77 (params (p str)) (block entry (ipa-owner \"crypto_p256/p256-public-key\") (ret 0))))\n"))
+         (owners (scan-ipa-owners dump 0 (map)))
+         (mk-lvl (lambda ((opt str) (pk-fn str) (der-pk str)) -> str
+                   (cat "CT-CHECK PASS [t] x509/pad-scalar32:0s opt=" opt " fn=x509/pad-scalar32 secret=#0:str\n"
+                        "CT-CHECK PASS [t] crypto_p256/sn-in-range:0s opt=" opt " fn=crypto_p256/sn-in-range secret=#0:str\n"
+                        "CT-CHECK PASS [t] crypto_p256/p256-public-key-core:0s opt=" opt " fn=crypto_p256/p256-public-key-core secret=#0:str\n"
+                        "CT-CHECK FAIL [t] x509/p256-key-at:0s opt=" opt " fn=x509/p256-key-at secret=#0:str\n"
+                        "  violation: [A] " pk-fn ": block b: secret branch condition\n"
+                        "  violation: [B] " pk-fn " (xfn_1): inst 1: secret branch\n"
+                        "CT-CHECK FAIL [t] x509/parse-sec1-p256:0s opt=" opt " fn=x509/parse-sec1-p256 secret=#0:str\n"
+                        "  violation: [A] " der-pk ": block b: secret branch condition\n"
+                        "  violation: [A] x509/pad-scalar32: block b: secret branch condition\n"
+                        "  violation: [A] crypto/ct-eq: block b: secret branch condition\n")))
+         (out (cat (funcall mk-lvl "-O1" "crypto_p256/p256-public-key" "x509/p256-key-at")
+                   (funcall mk-lvl "-O2" "__ipa_ret_42" "__ipa_ret_42")
+                   "CT-CHECK SUMMARY FAIL\n")))
+    (and (equal (run-problem out "" owners) "")
+         (equal (run-problem out "" (map)) "-O2: p256-key-at: secret-dependent step in __ipa_ret_42")
+         (equal (run-problem (s/replace-all out "__ipa_ret_42" "__ipa_ret_77") "" owners)
+                "-O2: p256-key-at: secret-dependent step in __ipa_ret_77")
+         (equal (run-problem out "" (put (map) "__ipa_ret_42" "x509/wrong-owner"))
+                "-O2: p256-key-at: secret-dependent step in x509/wrong-owner"))))
+
+;; Whether run-problem refuses missing -O2 results, a missing function, and an `__ipa_ret_<n>` without an `ipa-owner` in the dump.
+(def- judges-all? ((out str) (err str) (owners (map str str))) -> bool
+  (let ((unowned (s/replace-all out " opt=-O2 fn=x509/p256-key-at secret=#0:str\n"
+                   (cat " opt=-O2 fn=x509/p256-key-at secret=#0:str\n"
+                        "  violation: [A] __ipa_ret_999999: block b: secret branch condition\n"))))
+    (and (not (equal (run-problem (s/replace-all out " opt=-O2 " " opt=-O3 ") err owners) ""))
+         (not (equal (run-problem (cat out "  error: function not found: x509/p256-key-at\n") err owners) ""))
+         (equal (run-problem unowned err owners) "-O2: p256-key-at: secret-dependent step in __ipa_ret_999999")
+         (ipa-owner-self-ok?))))
+
+;; Judge one `(case, target)` pair against the exact `.airdump` files checked by `alien-ir-verify --air-file`.
+(def- judge-one ((dir str) (c Case) (k i64) (arch-key str) (target str) (pmap (map str (tuple i64 str str i64))) (rmap (map str (tuple i64 str str i64)))) -> i64 (!io !fs-ro)
+  (let ((prep (prep-problem dir k arch-key pmap)))
+    (if (not (equal prep ""))
+      (progn (print (cat "[FAIL] " (case-label c) " " target ": " prep)) 1)
+      (let* ((r1 (get-or rmap (cat "chk|" (str k) "|" arch-key "|O1") (vec -1 "" "missing O1 run" 0)))
+             (r2 (get-or rmap (cat "chk|" (str k) "|" arch-key "|O2") (vec -1 "" "missing O2 run" 0)))
+             (tag1 (if (equal arch-key "a64") "a64-O1" "O1"))
+             (tag2 (if (equal arch-key "a64") "a64-O2" "O2"))
+             (isa (if (equal arch-key "a64") "aarch64" "x86-64"))
+             (c1 (level-complete-problem r1 "-O1" isa (case-missing-ok c)))
+             (c2 (level-complete-problem r2 "-O2" isa (case-missing-ok c)))
+             (comp-err (if (not (equal c1 "")) c1 c2)))
+        (if (not (equal comp-err ""))
+          (progn (print (cat "[FAIL] " (case-label c) " " target ": " comp-err)) 1)
+          (let* ((out1 (retag-dump (at r1 1) tag1 "-O1"))
+                 (out2 (retag-dump (at r2 1) tag2 "-O2"))
+                 (o2p (cat dir "/d_" (str k) "_" arch-key "_o2.airdump"))
+                 (owners (scan-ipa-owners (read-file o2p) 0 (map)))
+                 (out (cat out1 out2))
+                 (err (cat (at r1 2) (at r2 2)))
+                 (xp (let ((cand (cat (case-lib-dir c) "/x509.aln")))
+                       (if (sh/exists-p cand) cand (sh/path-join "lib" (mp/locate-in "lib" "x509.aln")))))
+                 (ncalls (count-of (read-file xp) "p256-public-key" 0 0))
+                 (want-ok (case-want-ok c))
+                 (w1 (case-want-o1 c))
+                 (w2 (case-want-o2 c))
+                 (p1 (level-problem out "-O1" (map)))
+                 (p2 (level-problem out "-O2" owners))
+                 (p0 (run-problem out err owners))
+                 (p (cond
+                      ((not (equal p0 "")) p0)
+                      ((not (fx= ncalls 1)) "x509.aln names p256-public-key outside p256-key-at")
+                      ((not (judges-all? out err owners)) "a missing -O2 result, missing function or unowned __ipa_ret_ clone would not be noticed")
+                      (t "")))
+                 (o1-ok (or (equal w1 "") (equal p1 w1)))
+                 (o2-ok (or (equal w2 "") (equal p2 w2)))
+                 (ok (and (eq (equal p "") want-ok) o1-ok o2-ok))
+                 (shown (cond
+                          ((not o1-ok) (cat "expected " w1 ", got " (if (equal p1 "") "pass" p1)))
+                          ((not o2-ok) (cat "expected " w2 ", got " (if (equal p2 "") "pass" p2)))
+                          ((and (not (equal w1 "")) (not (equal w2 ""))) (cat p1 "; " p2))
+                          ((not (equal w2 "")) p2)
+                          (t p))))
+            (print (cat (if ok "[PASS] " "[FAIL] ") (case-label c) " " target (cond ((and ok want-ok) "") (ok (cat " (" shown ")")) (t (cat ": " shown)))))
+            (if ok 0 1)))))))
+
+;; Judge every case on `x86-64-linux` and `aarch64-linux` and count failures.
+(def- judge-cases ((dir str) (cs (list Case)) (k i64) (pmap (map str (tuple i64 str str i64))) (rmap (map str (tuple i64 str str i64))) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null cs)
     fails
-    (let* ((r (car rs)) (id (at r 0)) (want-ok (cadr id)) (ran (s/contains (at r 2) "CT-CHECK SUMMARY")) (p0 (run-problem (at r 2) (at r 3)))
-           (p (cond
-                ((not (equal p0 "")) p0)
-                ((not (fx= (cddr id) 1)) "x509.aln names p256-public-key outside p256-key-at")
-                ((not (judges-all? (at r 2) (at r 3))) "a missing -O2 result or function would not be noticed")
-                (t "")))
-           (ok (and ran (eq (equal p "") want-ok))))
-      (print (cat (if ok "[PASS] " "[FAIL] ") (car id) (cond ((and ok want-ok) "") (ok (cat " (" p ")")) (t (cat ": " p)))))
-      (judge (cdr rs) (if ok fails (fx+ fails 1))))))
+    (let ((f1 (judge-one dir (car cs) k "x64" "x86-64-linux" pmap rmap))
+          (f2 (judge-one dir (car cs) k "a64" "aarch64-linux" pmap rmap)))
+      (judge-cases dir (cdr cs) (fx+ k 1) pmap rmap (fx+ fails (fx+ f1 f2))))))
 
 ;; src with the only occurrence of old replaced by new.
 (def- swap-once ((src str) (old str) (new str) (label str)) -> str
@@ -258,11 +574,24 @@
   (let ((d (cat dir "/" name)))
     (sh/mkdir-p d)
     (write-file (cat d "/x509.aln") (swap-once (swap-once (read-file "lib/pki_mods/x509.aln") old1 new1 label) old2 new2 label))
-    (make-case (cat "mutant refused: " label) d nil)))
+    (make-case (cat "mutant refused: " label) d nil "" "" nil)))
 
 ;; mutant2 with one replacement.
 (def- mutant ((dir str) (name str) (old str) (new str) (label str)) -> Case (!fs !fs-ro)
   (mutant2 dir name old new "(module x509" "(module x509" label))
+
+;; Mutant whose dead helper(s) `missing-ok` may be shaken from the dump and reported as `function not found`.
+(def- mutant-missing ((dir str) (name str) (old str) (new str) (label str) (missing-ok (list str))) -> Case (!fs !fs-ro)
+  (let ((c (mutant dir name old new label)))
+    (make-case (case-label c) (case-lib-dir c) nil "" "" missing-ok)))
+
+;; Write a mutated copy of `mod-file` into `dir/name` requiring exact `-O1` failure `want-o1` and `-O2` failure `want-o2`.
+(def- mod-mutant-both ((dir str) (name str) (mod-file str) (old str) (new str) (label str) (want-o1 str) (want-o2 str)) -> Case (!fs !fs-ro)
+  (let ((d (cat dir "/" name))
+        (rel (mp/locate-in "lib" mod-file)))
+    (sh/mkdir-p d)
+    (write-file (cat d "/" mod-file) (swap-once (read-file (sh/path-join "lib" rel)) old new label))
+    (make-case (cat "mutant refused: " label) d nil want-o1 want-o2 nil)))
 
 ;; Definition of a big integer read from s[i..e) with ordinary arithmetic, for mutants that do not use x509_crypto.
 (def- local-int () -> str
@@ -275,28 +604,38 @@
 ;; Load tests, then the constant-time checks when the tools are built.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let ((f0 (fx+ (load-tests) (pub-tests)))
+        (cli (sh/realpath-existing "build/alien"))
         (ivf (sh/realpath-existing "build/alien-ir-verify"))
-        (comp (sh/realpath-existing "build/alien-compiler")))
+        (comp (sh/realpath-existing "build/alien-compiler"))
+        (tbin (sh/find-timeout)))
     (cond
       ((not (fx= f0 0)) 1)
-      ((or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
-       (print "[SKIP] x509_p256_key_ct_test: build/alien-ir-verify or build/alien-compiler not found") 0)
+      ((or (null cli) (null ivf) (null comp) (not (sh/safe-exe-p cli)) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
+       (print "[SKIP] x509_p256_key_ct_test: build/alien, build/alien-ir-verify or build/alien-compiler not found") 0)
+      ((null tbin)
+       (print "[SKIP] x509_p256_key_ct_test: timeout not found") 0)
       (t
        (sh/with-temp-dir "x509-p256-ct"
          (lambda ((dir str)) -> i64
-           (let* ((_w (write-file (cat dir "/probe.aln") (probe-src)))
+           (let* ((spec (cat "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s,"
+                             "x509/p256-key-at:0s,x509/parse-sec1-p256:0s"))
                   (site "(p256-key-at der (tlv-val-start ktlv) (tlv-val-end ktlv))")
                   (pad "(strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve))")
                   (pad-call "(let ((priv32 (pad-scalar32 s vs ve)))")
                   (join "  (def- p256-key-at (")
                   (derive "(match (xcrypto/p256-public-key d) ((r/Err e) (r/Err e)) ((r/Ok pub) (r/Ok (cons d pub))))")
+                  (pk-def (cat "  (def p256-public-key ((priv32 str)) -> (r/Result str str)\n"
+                               "    (cond\n"
+                               "      ((not (fx= (len priv32) 32)) (r/Err \"x509_crypto: P-256 private key must be 32 bytes\"))\n"
+                               "      ((not (sn-in-range priv32)) (r/Err \"x509_crypto: P-256 private scalar out of range\"))"))
                   (cases (list
-                           (make-case "P-256 key load" "lib" t)
+                           (make-case "P-256 key load" "lib" t "" "" nil)
                            (mutant dir "m1" pad (via-int "(sub s vs ve)") "big integer in the padding")
                            (mutant dir "m2" pad-call (cat "(let ((priv32 " (via-int "(pad-scalar32 s vs ve)") "))")
                              "big integer after the padding")
-                           (mutant dir "m3" site (cat "(let ((d " (via-int "(sub der (tlv-val-start ktlv) (tlv-val-end ktlv))") ")) " derive ")")
-                             "big integer in the parser, helper unused")
+                           (mutant-missing dir "m3" site (cat "(let ((d " (via-int "(sub der (tlv-val-start ktlv) (tlv-val-end ktlv))") ")) " derive ")")
+                             "big integer in the parser, helper unused"
+                             (list "x509/pad-scalar32" "x509/p256-key-at"))
                            (mutant dir "m4" site
                              (cat "(match " site " ((r/Err e) (r/Err e)) ((r/Ok kp) (let ((d " (via-int "(car kp)") ")) " derive ")))")
                              "big integer in the parser after the helper")
@@ -307,13 +646,25 @@
                            (mutant2 dir "m7" join (cat (local-int) join) site
                              (cat "(if (= (acc-int der (tlv-val-start ktlv) (tlv-val-end ktlv) 0) 77) (r/Err \"x\") " site ")")
                              "local big-integer code in the parser")
-                           (mutant dir "m8" site (cat "(let ((d (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv)))) " derive ")")
-                             "parser derives the public key itself, helper unused")
+                           (mutant-missing dir "m8" site (cat "(let ((d (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv)))) " derive ")")
+                             "parser derives the public key itself, helper unused"
+                             (list "x509/p256-key-at"))
                            (mutant dir "m9" site
                              (cat "(match (xcrypto/p256-public-key (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv))) ((r/Err e) (r/Err e)) ((r/Ok _) " site "))")
                              "parser derives the public key itself and uses the helper")
-                           (mutant dir "m10" "(if (crypto/ct-eq raw-pub pub)" "(if (equal raw-pub pub)" "public key compared with equal")))
-                  (fails (judge (sh/run-parallel 5 (jobs ivf comp dir cases nil)) 0)))
+                           (mutant dir "m10" "(if (crypto/ct-eq raw-pub pub)" "(if (equal raw-pub pub)" "public key compared with equal")
+                           (mod-mutant-both dir "m11" "crypto_p256.aln" pk-def
+                             (cat "  (def p256-public-key ((priv32 str)) -> (r/Result str str)\n"
+                                  "    (cond\n"
+                                  "      ((not (fx= (len priv32) 32)) (r/Err \"x509_crypto: P-256 private key must be 32 bytes\"))\n"
+                                  "      ((or (fx= (byte priv32 0) 255) (not (sn-in-range priv32))) (r/Err \"x509_crypto: P-256 private scalar out of range\"))")
+                             "second secret branch in p256-public-key"
+                             "-O1: p256-key-at: 2 instead of 1 accept branch in p256-public-key"
+                             "-O2: p256-key-at: 2 instead of 1 accept branch in p256-public-key")))
+                  (emap (index-runs (sh/run-parallel 12 (expand-jobs cli comp dir cases 0 nil)) (map)))
+                  (pmap (index-runs (sh/run-parallel 12 (dump-jobs comp dir cases 0 emap nil)) emap))
+                  (rmap (index-runs (sh/run-parallel 12 (check-jobs ivf dir spec cases 0 pmap nil)) (map)))
+                  (fails (judge-cases dir cases 0 pmap rmap 0)))
              (if (fx= fails 0)
                (progn (print "X509_P256_KEY_CT_PASSED") 0)
                1))))))))
