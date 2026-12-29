@@ -7,7 +7,33 @@
 (import sh :as sh)
 (import pe :as pe)
 (import result :as res)
+(import ml.cabi_harness :as ch)
 (import mt_test_helpers :only (combined-out env-nonempty sh-single-quote))
+
+;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed under --no-skip, or when
+;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI is set to any non-empty value other than "0", so CI=1 and CI=true both count).
+(def ws-strict-p () (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Probe the resolved `cc` argv: 0 = broken. The full argv runs `--version`, so `clang --bogus-flag` can't pass
+;; on its first word and `/usr/bin/env clang` probes the compiler it wraps.
+(def ws-cc-probe ((cc (list str))) -> i64 (!io !fs !exec !try)
+  (if (null cc) -1
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (if (not (fx= (at r 0) 0)) 0 2))))
+
+;; True when CC is configured but cannot even run: fail closed immediately.
+(def ws-cc-broken-p ((cc (list str))) -> bool (!io !fs !exec !try)
+  (let ((raw (sh/getenv "CC")))
+    (and (stringp raw) (fx> (len raw) 0) (fx= (ws-cc-probe cc) 0))))
+
+;; Single-quote every word of the resolved cc argv for POSIX sh embedding.
+(def ws-sh-quote-argv ((argv (list str))) -> (list str)
+  (if (null argv) nil (cons (sh-single-quote (car argv)) (ws-sh-quote-argv (cdr argv)))))
 
 ;; Print [PASS] or [FAIL] for one named check and accumulate the running failure count.
 (def chk (ok label fail) !io
@@ -50,8 +76,10 @@
     (write-file stub-path script)
     (sh/chmod "755" stub-path)))
 
-;; Write a POSIX shell stub compiler that emits a real C object file via host cc -c -fPIC at --out-obj.
-(def write-real-obj-stub (stub-path log-path c-src-path) (!fs !exec)
+;; Write a POSIX shell stub compiler that emits a real C object file at --out-obj using the
+;; resolved cc argv (CC, else cc/gcc/clang), single-quoted word by word so flags with spaces
+;; survive; a broken CC then fails the link loudly instead of silently skipping.
+(def write-real-obj-stub (stub-path log-path c-src-path cc) (!fs !exec)
   (let ((script
           (cat "#!/bin/sh\n"
                "set -eu\n"
@@ -63,7 +91,7 @@
                "  if [ \"$prev\" = \"--out-obj\" ]; then out=\"$a\"; fi\n"
                "  prev=\"$a\"\n"
                "done\n"
-               "cc -c -fPIC -x c " (sh-single-quote c-src-path) " -o \"$out\"\n")))
+               (string-join (ws-sh-quote-argv cc) " ") " -c -fPIC -x c " (sh-single-quote c-src-path) " -o \"$out\"\n")))
     (write-file stub-path script)
     (sh/chmod "755" stub-path)))
 
@@ -372,14 +400,19 @@
              (cons (list "--compiler" stub "--out-obj" src "--file" src) "--out-obj aliases a compiler input"))))
     (run-reject-cases alien cases env-base fail)))
 
-;; Group 6: verify --link-exe, --link-shared, and --link-staticlib with real host cc/ar (skipped if absent).
-(def run-link-helpers-group (alien src tdir env-base fail) (!io !fs !exec)
-  (let* ((has-cc (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v cc >/dev/null 2>&1") "") 0) 0))
+;; Group 6: verify --link-exe, --link-shared, and --link-staticlib with the resolved
+;; cc argv, host `cc` (invoked internally by alien --link-exe/--link-shared), and host ar
+;; (skipped by name if absent, failed under --no-skip).
+(def run-link-helpers-group (alien src tdir env-base cc strict fail) (!io !fs !exec)
+  (let* ((has-cc (not (null cc)))
+         (has-host-cc (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v cc >/dev/null 2>&1") "") 0) 0))
          (has-ar (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v ar >/dev/null 2>&1") "") 0) 0)))
     (if (not (and has-cc has-ar))
-      (progn
-        (print "[SKIP] --link-exe/--link-shared/--link-staticlib live host tests: cc or ar not found")
-        fail)
+      (if strict
+        (chk nil "--link-exe/--link-shared/--link-staticlib live host tests require CC and ar under --no-skip" fail)
+        (progn
+          (print "[SKIP] --link-exe/--link-shared/--link-staticlib live host tests: CC or ar not found")
+          fail))
       (let* ((exe-c (sh/path-join tdir "exe_stub.c"))
              (lib-c (sh/path-join tdir "lib_stub.c"))
              (exe-stub (sh/path-join tdir "stub_exe_comp.sh"))
@@ -388,28 +421,34 @@
              (lib-log (sh/path-join tdir "lib_argv.log"))
              (_we (write-file exe-c "#include <stdio.h>\nint main(void){puts(\"ws5b-link-ok\");return 0;}\n"))
              (_wl (write-file lib-c "int ws5b_add(int a, int b){return a + b;}\n"))
-             (_se (write-real-obj-stub exe-stub exe-log exe-c))
-             (_sl (write-real-obj-stub lib-stub lib-log lib-c))
+             (_se (write-real-obj-stub exe-stub exe-log exe-c cc))
+             (_sl (write-real-obj-stub lib-stub lib-log lib-c cc))
              (out-exe (sh/path-join tdir "out_app"))
              (out-so (sh/path-join tdir "libout.so"))
              (out-a (sh/path-join tdir "libout.a"))
-             (r1 (sh/exec-env env-base
-                   (list alien "--compiler" exe-stub "--link-exe" out-exe "--link-dir" tdir "--link-lib" "m" "--file" src) ""))
-             (r1-run (if (fx= (at r1 0) 0) (sh/exec-cmd (list out-exe) "") (vec 1 "" "")))
-             (f1 (chk (and (fx= (at r1 0) 0)
-                           (sh/exec-p out-exe)
-                           (fx= (at r1-run 0) 0)
-                           (s/contains (at r1-run 1) "ws5b-link-ok"))
-                      "--link-exe builds runnable binary with --link-dir and --link-lib"
-                      fail))
-             (r2 (sh/exec-env env-base
-                   (list alien "--compiler" lib-stub "--link-shared" out-so "--file" src) ""))
-             (lines2 (if (fx= (at r2 0) 0) (s/split-lines (read-file lib-log)) nil))
-             (f2 (chk (and (fx= (at r2 0) 0)
-                           (sh/file-p out-so)
-                           (has-exact-line lines2 "--lib"))
-                      "--link-shared implies --lib and produces shared library"
-                      f1))
+             (f2 (if (not has-host-cc)
+                   (if strict
+                     (chk nil "--link-exe/--link-shared live host tests require host cc under --no-skip" fail)
+                     (progn
+                       (print "[SKIP] --link-exe/--link-shared live host tests: host cc not found")
+                       fail))
+                   (let* ((r1 (sh/exec-env env-base
+                                (list alien "--compiler" exe-stub "--link-exe" out-exe "--link-dir" tdir "--link-lib" "m" "--file" src) ""))
+                          (r1-run (if (fx= (at r1 0) 0) (sh/exec-cmd (list out-exe) "") (vec 1 "" "")))
+                          (f1 (chk (and (fx= (at r1 0) 0)
+                                        (sh/exec-p out-exe)
+                                        (fx= (at r1-run 0) 0)
+                                        (equal (s/trim (at r1-run 1)) "ws5b-link-ok"))
+                                   "--link-exe builds runnable binary with --link-dir and --link-lib"
+                                   fail))
+                          (r2 (sh/exec-env env-base
+                                (list alien "--compiler" lib-stub "--link-shared" out-so "--file" src) ""))
+                          (lines2 (if (fx= (at r2 0) 0) (s/split-lines (read-file lib-log)) nil)))
+                     (chk (and (fx= (at r2 0) 0)
+                               (sh/file-p out-so)
+                               (has-exact-line lines2 "--lib"))
+                          "--link-shared implies --lib and produces shared library"
+                          f1))))
              (r3 (sh/exec-env env-base
                    (list alien "--compiler" lib-stub "--link-staticlib" out-a "--file" src) ""))
              (lines3 (if (fx= (at r3 0) 0) (s/split-lines (read-file lib-log)) nil)))
@@ -719,32 +758,43 @@
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
          (bin-dir (let ((rp (sh/realpath b-env))) (if (null rp) (sh/abs-path b-env) rp)))
-         (tdir (sh/mktemp-dir "ws5b_cli")))
-    (if (or (null bin-dir) (null tdir))
-      (progn
-        (print-err "FAIL: could not initialize build dir or temp dir")
-        1)
-      (let* ((alien (sh/path-join bin-dir "alien"))
-             (src (sh/path-join tdir "sample.aln"))
-             (stub (sh/path-join tdir "stub_comp.sh"))
-             (log-path (sh/path-join tdir "argv.log"))
-             (env-base nil)
-             (_ws (write-file src "(def main () 42)\n"))
-             (_st (write-stub-compiler stub log-path))
-             (f1 (run-help-group alien env-base 0))
-             (f2 (run-target-and-forwarding-group alien stub log-path src tdir env-base f1))
-             (f3 (run-arg-validation-group alien src tdir env-base f2))
-             (f4 (run-conflict-group alien src tdir env-base f3))
-             (f5 (run-path-guards-group alien stub src tdir env-base f4))
-             (f6 (run-link-helpers-group alien src tdir env-base f5))
-             (f6a (run-win64-ignored-group alien stub src tdir env-base (run-win64-link-argv-group alien stub src tdir env-base f6)))
-             (f6b (run-win64-duplicate-group alien stub src tdir env-base f6a))
-             (f7 (run-win64-builtin-group alien tdir env-base (run-win64-link-groups alien stub tdir env-base f6b)))
-             (_rm (sh/rm-rf tdir)))
-        (if (fx= f7 0)
-          (progn
-            (print "ALL WS-5B CLI CHECKS PASSED")
-            0)
-          (progn
-            (print-err (cat "WS-5B CLI CHECKS FAILED: " (str f7) " failure(s)"))
-            1))))))
+         ;; The compiler resolves before any temp dir exists, because ch/cc-command throws on a missing,
+         ;; malformed, or empty CC (`CC=` is "invalid CC: empty compiler command", not a PATH fallback).
+         (cc (ch/cc-command))
+         (strict (ws-strict-p)))
+    (cond
+      ((ws-cc-broken-p cc)
+       (progn (print-err "WS-5B CLI CHECKS FAILED: configured CC cannot run") 1))
+      ((null bin-dir)
+       (progn (print-err "FAIL: could not initialize build dir or temp dir") 1))
+      (t
+       (let ((tdir (sh/mktemp-dir "ws5b_cli")))
+         (if (null tdir)
+           (progn (print-err "FAIL: could not initialize build dir or temp dir") 1)
+           (let* ((alien (sh/path-join bin-dir "alien"))
+                  (src (sh/path-join tdir "sample.aln"))
+                  (stub (sh/path-join tdir "stub_comp.sh"))
+                  (log-path (sh/path-join tdir "argv.log"))
+                  (env-base nil))
+          ;; Zero-C leak discipline: the temp dir is always removed (try/finally),
+          ;; including on failure, so no temp dir ever leaks.
+          (unwind-protect
+          (let* ((_ws (write-file src "(def main () 42)\n"))
+                 (_st (write-stub-compiler stub log-path))
+                 (f1 (run-help-group alien env-base 0))
+                 (f2 (run-target-and-forwarding-group alien stub log-path src tdir env-base f1))
+                 (f3 (run-arg-validation-group alien src tdir env-base f2))
+                 (f4 (run-conflict-group alien src tdir env-base f3))
+                 (f5 (run-path-guards-group alien stub src tdir env-base f4))
+                 (f6 (run-link-helpers-group alien src tdir env-base cc strict f5))
+                 (f6a (run-win64-ignored-group alien stub src tdir env-base (run-win64-link-argv-group alien stub src tdir env-base f6)))
+                 (f6b (run-win64-duplicate-group alien stub src tdir env-base f6a))
+                 (f7 (run-win64-builtin-group alien tdir env-base (run-win64-link-groups alien stub tdir env-base f6b))))
+            (if (fx= f7 0)
+              (progn
+                (print "ALL WS-5B CLI CHECKS PASSED")
+                0)
+              (progn
+                (print-err (cat "WS-5B CLI CHECKS FAILED: " (str f7) " failure(s)"))
+                1)))
+          (sh/rm-rf tdir)))))))))

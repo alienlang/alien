@@ -6,7 +6,7 @@
 (module cabi_host_build
   (import sh :as sh)
   (import str :as s)
-  (export x64-rt-obj w64-link w64-run a64-rt-obj a64-w4b-host a64-w4b-exe a64-w4b-run)
+  (export x64-rt-obj w64-link w64-run a64-rt-obj a64-w4b-host a64-w4b-host-argv a64-w4b-exe a64-w4b-run)
 
   (type CmdResult (vec any))
 
@@ -23,8 +23,8 @@
   (def- als-cmd ((alien str) (tgt str) (name str) (out str)) -> (list any)
     (list alien "--target" tgt "-O2" "--allow-static-mut" "--allow-syscall" "--trap-mode" "inline" "--verify-ir"
           "--out-obj" out "--file" (cat (fix) "/hosts/" name)))
-  (def- asm-cmd ((clang str) (defs (list str)) (name str) (out str)) -> (list any)
-    (append (list clang "--target=aarch64-linux-gnu" "-c" (cat (fix) "/" name) "-o" out) defs))
+  (def- asm-cmd ((clang (list str)) (defs (list str)) (name str) (out str)) -> (list any)
+    (append (append clang (list "--target=aarch64-linux-gnu" "-c" (cat (fix) "/" name) "-o" out)) defs))
   (def- join-cmd ((lld str) (out str) (objs (list str))) -> (list any) (append (list lld "-r" "-o" out) objs))
 
   ;; Build the x86-64 platform object out.
@@ -66,8 +66,8 @@
 
   ;; Build _start, threads, TLS and the signal probe into the single object out.
   (def a64-rt-obj ((alien str) (clang str) (lld str) (out str)) -> CmdResult (!fs-ro !exec)
-    (a64-rt alien clang lld nil out))
-  (def- a64-rt ((alien str) (clang str) (lld str) (defs (list str)) (out str)) -> CmdResult (!fs-ro !exec)
+    (a64-rt alien (list clang) lld nil out))
+  (def- a64-rt ((alien str) (clang (list str)) (lld str) (defs (list str)) (out str)) -> CmdResult (!fs-ro !exec)
     (let ((a (cat out ".S.o")) (b (cat out ".als.o")) (c (cat out ".sig.o")))
       (run-all (list (asm-cmd clang (cons "-DA64_HOST_RT" defs) "cs_a64.S" a) (a64-als alien "a64_host_rt.als" b)
                      (a64-als alien "a64_sig_probe.als" c)
@@ -79,6 +79,11 @@
   ;; base.page object goes in between. Only the first prefix probes thread functions and destructors. The second enters them
   ;; right at the top of their stack, as the C host did, because a probe frame there would absorb a load from far too high.
   (def a64-w4b-host ((alien str) (clang str) (lld str) (base str)) -> CmdResult (!fs-ro !exec)
+    (a64-w4b-host-argv alien (list clang) lld base))
+
+  ;; Same Wave 4B host, with the cross compiler as a full argv (a configured CC verbatim, wrappers and flags included),
+  ;; so no assembly step ever truncates it to its first word.
+  (def a64-w4b-host-argv ((alien str) (clang (list str)) (lld str) (base str)) -> CmdResult (!fs-ro !exec)
     (let ((rt (cat base ".rt.o")) (h (cat base ".host.o")) (raw (cat base ".raw.o")) (st (cat base ".st.o")) (cs (cat base ".cs.o"))
           (live (list "-DW4B_LIVE")))
       (run-all

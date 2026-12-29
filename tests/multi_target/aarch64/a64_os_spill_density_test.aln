@@ -12,6 +12,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 
 ;; Print PASS or abort immediately with a diagnostic.
 (def- sp-chk ((label str) (ok bool)) -> bool !io
@@ -24,13 +25,42 @@
       (progn (sp-chk label t) (cat (at r 1) (at r 2)))
       (error (cat "  [FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
 
-;; True when missing host tools must fail closed.
+;; True when missing host tools must fail closed: --no-skip, or ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI set to
+;; any non-empty value other than "0" (so CI=1 and CI=true both count).
 (def- sp-no-skip-p () -> bool (!io !exec)
   (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
     (or (not (null (member "--no-skip" (sys-argv))))
         (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
         (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
         (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Probe the resolved `cc` argv: -1 = absent, 0 = broken, 1 = runs but not Clang-compatible, 2 = Clang-compatible.
+;; The full argv goes to `--version` (never just its first word, and never a path substring), so `/usr/bin/env clang`
+;; reads as Clang and `clang --bogus-flag` reads as broken instead of passing on the strength of its first word.
+(def- sp-cc-probe ((cc (list str))) -> i64 (!io !exec !try)
+  (if (null cc)
+    -1
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (cond
+        ((not (fx= (at r 0) 0)) 0)
+        ((or (s/contains (at r 1) "clang") (s/contains (at r 1) "Clang")) 2)
+        (t 1)))))
+
+;; True when CC is configured but names a compiler that cannot even run: fail closed
+;; immediately, even if the cross-toolchain checks would otherwise skip.
+(def- sp-cc-broken-p ((cc (list str))) -> bool (!io !exec !try)
+  (let ((raw (sh/getenv "CC")))
+    (and (stringp raw) (fx> (len raw) 0) (fx= (sp-cc-probe cc) 0))))
+
+;; Resolve the cross (aarch64 `--target=`) C compiler argv. A Clang-compatible or broken CC is honored verbatim,
+;; as the full argv (broken then fails loudly, never getting masked by a fallback). A CC that runs but can't take
+;; `--target=` (gcc), or no CC at all, falls back to suite clang discovery; nil only when there's no clang either.
+(def- sp-cross-clang ((cc (list str)) (fallback str)) -> (list str) (!io !exec !try)
+  (let ((p (sp-cc-probe cc)))
+    (cond
+      ((or (fx= p 2) (fx= p 0)) cc)
+      ((fx= (len fallback) 0) nil)
+      (t (list fallback)))))
 
 ;; Probe a host binary on PATH, then /opt/llvm/bin.
 (def- sp-tool ((name str)) -> str (!exec !fs-ro)
@@ -265,7 +295,7 @@
     "(export-c \"sp_sum6\" sp-sum6 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n")))
 
 ;; Compile and run Suite A under one opt/ISA pair, returning the stdout checksum line.
-(def- sp-run-suite-a ((alien str) (clang str) (lld str) (qemu str) (d str) (tag str) (opt str) (lse str)) -> str (!io !fs !exec)
+(def- sp-run-suite-a ((alien str) (clang (list str)) (lld str) (qemu str) (d str) (tag str) (opt str) (lse str)) -> str (!io !fs !exec)
   (let* ((obj (cat d "/sp_" tag ".o"))
          (exe (cat d "/sp_" tag ".elf"))
          (drv (cat d "/drv_" tag ".o")))
@@ -273,8 +303,8 @@
       (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--allow-crc32" "--target" "aarch64-none" opt lse "--verify-ir"
             "--trap-mode" "sym:sp_trap" "--file" (cat d "/sp.aln") "--out-obj" obj "--emit-header" (cat d "/sp.h")))
     (sp-ok (cat "A(" tag "): compile C driver")
-      (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-O2" "-I" d
-            "-c" (cat d "/drv.c") "-o" drv))
+      (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-O2" "-I" d
+                          "-c" (cat d "/drv.c") "-o" drv)))
     (sp-ok (cat "A(" tag "): link freestanding elf")
       (list lld "-nostdlib" "-static" "-e" "_start" drv obj "-o" exe))
     (s/trim (sp-ok (cat "A(" tag "): run qemu-aarch64") (list qemu exe)))))
@@ -519,7 +549,7 @@
     "}\n")))
 
 ;; Run Suite D: Round-2/3 soundness pins (x64 & AArch64 -O1/-O2/-Os/GC64K parity + live svc/H1/H2/M1/M2/adc).
-(def- sp-run-suite-d ((alien str) (stbin str) (clang str) (lld str) (objdump str) (qemu str) (d str)) -> bool (!io !fs !exec)
+(def- sp-run-suite-d ((alien str) (stbin str) (clang (list str)) (lld str) (objdump str) (qemu str) (d str)) -> bool (!io !fs !exec)
   (let* ((src (cat d "/r2_reg.aln"))
          (x2 (cat d "/r2_x64_o2")) (xs (cat d "/r2_x64_os"))
          (a1 (cat d "/r2_a64_o1")) (a2 (cat d "/r2_a64_o2")) (as (cat d "/r2_a64_os")) (ag (cat d "/r2_a64_gc"))
@@ -559,7 +589,7 @@
         (and (s/contains dsvc "\tsvc\t#0") (s/contains dsvc "[x29,"))))
     (write-file (cat d "/r2_svc_drv.c") (sp-r2-svc-drv))
     (sp-ok "D: compile svc+r3/r4 C driver"
-      (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-O2" "-c" (cat d "/r2_svc_drv.c") "-o" sdrv))
+      (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-O2" "-c" (cat d "/r2_svc_drv.c") "-o" sdrv)))
     (sp-ok "D: link svc+r3/r4 freestanding elf" (list lld "-nostdlib" "-static" "-e" "_start" sdrv sobj robj "-o" sexe))
     (let ((osvc (s/trim (sp-ok "D: qemu aarch64 r2_svc_spill + frame-alias/call-escape/reentry pins" (list qemu sexe)))))
       (sp-chk (cat "D: live svc+frame-alias+call-escape+reentry failmask=" osvc " == 0") (equal osvc "0")))))
@@ -568,31 +598,38 @@
   (let* ((alien (sp-bin "ALIEN_BIN" "./build/alien"))
          (irv (sp-bin "ALIEN_IR_VERIFY" "./build/alien-ir-verify"))
          (stbin (sp-bin "ALIEN_SELFTEST" "./build/alien-compiler-selftest"))
-         (clang (sp-tool "clang"))
+         ;; The compiler resolves before any temp dir exists, because ch/cc-command throws on a missing,
+         ;; malformed, or empty CC (`CC=` isn't a PATH fallback).
+         (cc (ch/cc-command))
+         (clang (sp-cross-clang cc (sp-tool "clang")))
          (lld (sp-tool "ld.lld"))
          (objdump (sp-tool "llvm-objdump"))
          (sz-bin (sp-tool "llvm-size"))
          (qemu (sp-tool "qemu-aarch64")))
-    (if (or (fx= (len clang) 0) (fx= (len lld) 0) (fx= (len objdump) 0) (fx= (len sz-bin) 0) (fx= (len qemu) 0))
-      (if (sp-no-skip-p)
-        (error "a64_os_spill_density_test: missing required host tool (clang/ld.lld/llvm-objdump/llvm-size/qemu-aarch64)")
-        (progn (print "[SKIP] a64_os_spill_density_test: missing host cross-tools") 0))
-      (let ((d (sh/mktemp-dir "a64_os_spill_test")))
-        (unwind-protect
-          (progn
-            (print "=== AArch64 -Os Spill-Density, Remat, Addressing & Peephole Suite ===")
-            (write-file (cat d "/sp.aln") (sp-alien-s-src))
-            (write-file (cat d "/drv.c") (sp-driver-src))
-            (let* ((r-o1 (sp-run-suite-a alien clang lld qemu d "o1" "-O1" "--no-a64-lse"))
-                   (r-o2 (sp-run-suite-a alien clang lld qemu d "o2" "-O2" "--no-a64-lse"))
-                   (r-os (sp-run-suite-a alien clang lld qemu d "os" "-Os" "--no-a64-lse"))
-                   (r-lse (sp-run-suite-a alien clang lld qemu d "os_lse" "-Os" "--a64-lse")))
-              (sp-chk (cat "A: qemu-aarch64 semantic parity (-O1=" r-o1 " == -O2 == -Os == -Os+LSE)")
-                (and (fx> (len r-o1) 0) (equal r-o1 r-o2) (equal r-o1 r-os) (equal r-o1 r-lse))))
-            (sp-check-disasm objdump (cat d "/sp_os.o"))
-            (sp-run-suite-b alien irv objdump qemu d)
-            (sp-run-suite-c alien sz-bin objdump d)
-            (sp-run-suite-d alien stbin clang lld objdump qemu d)
-            (print "=== a64_os_spill_density_test: ALL PASSED ===")
-            0)
-          (sh/rm-rf d))))))
+    (cond
+      ((sp-cc-broken-p cc)
+       (error "a64_os_spill_density_test: configured CC cannot run"))
+      ((or (null clang) (fx= (len lld) 0) (fx= (len objdump) 0) (fx= (len sz-bin) 0) (fx= (len qemu) 0))
+       (if (sp-no-skip-p)
+         (error "a64_os_spill_density_test: missing required host tool (a --target-capable C compiler/ld.lld/llvm-objdump/llvm-size/qemu-aarch64)")
+         (progn (print "[SKIP] a64_os_spill_density_test: missing host cross-tools") 0)))
+      (t
+       (let ((d (sh/mktemp-dir "a64_os_spill_test")))
+         (unwind-protect
+           (progn
+             (print "=== AArch64 -Os Spill-Density, Remat, Addressing & Peephole Suite ===")
+             (write-file (cat d "/sp.aln") (sp-alien-s-src))
+             (write-file (cat d "/drv.c") (sp-driver-src))
+             (let* ((r-o1 (sp-run-suite-a alien clang lld qemu d "o1" "-O1" "--no-a64-lse"))
+                    (r-o2 (sp-run-suite-a alien clang lld qemu d "o2" "-O2" "--no-a64-lse"))
+                    (r-os (sp-run-suite-a alien clang lld qemu d "os" "-Os" "--no-a64-lse"))
+                    (r-lse (sp-run-suite-a alien clang lld qemu d "os_lse" "-Os" "--a64-lse")))
+               (sp-chk (cat "A: qemu-aarch64 semantic parity (-O1=" r-o1 " == -O2 == -Os == -Os+LSE)")
+                 (and (fx> (len r-o1) 0) (equal r-o1 r-o2) (equal r-o1 r-os) (equal r-o1 r-lse))))
+             (sp-check-disasm objdump (cat d "/sp_os.o"))
+             (sp-run-suite-b alien irv objdump qemu d)
+             (sp-run-suite-c alien sz-bin objdump d)
+             (sp-run-suite-d alien stbin clang lld objdump qemu d)
+             (print "=== a64_os_spill_density_test: ALL PASSED ===")
+             0)
+           (sh/rm-rf d)))))))
