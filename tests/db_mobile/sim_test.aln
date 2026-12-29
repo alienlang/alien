@@ -12,12 +12,16 @@
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 ;;; The groups live in step_cases/sim_*.aln.
 
-(import step_cases.sim_modes :only (g-modes-and-ro g-reopen-conflicting-options))
-(import step_cases.sim_checkpoints :only (g-ckpt-rotate-and-obsolete g-migration-and-12-logs))
-(import step_cases.sim_faults :only (g-faults-recovery-crashes-and-guards))
+(import step_cases.sim_modes :only (g-modes-and-ro g-reopen-conflicting-options
+    g-torn-at-zero))
+(import step_cases.sim_checkpoints :only (g-ckpt-rotate-and-obsolete g-migration-and-12-logs
+    g-finish-open-fence g-interrupted-rotation))
+(import step_cases.sim_faults :only (g-faults-recovery-crashes-and-guards
+    g-second-higher-log g-unreadable-log g-segment-flush-fault))
 (import step_cases.sim_fuzz :only (g-fuzz-oracle))
 (import step_cases.sim_fence :only (g-r2-regressions))
-(import step_cases.sim_space :only (g-create-space-boundary g-create-negative-free g-crash-credit-overflow))
+(import step_cases.sim_space :only (g-create-space-boundary g-create-negative-free
+    g-crash-credit-overflow g-rotate-space-boundary))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -28,4 +32,6 @@
   (run-groups (list g-modes-and-ro g-ckpt-rotate-and-obsolete g-migration-and-12-logs
                     g-faults-recovery-crashes-and-guards g-fuzz-oracle g-r2-regressions
                     g-create-space-boundary g-create-negative-free g-reopen-conflicting-options
-                    g-crash-credit-overflow) 1))
+                    g-crash-credit-overflow g-rotate-space-boundary g-second-higher-log
+                    g-unreadable-log g-torn-at-zero g-finish-open-fence g-segment-flush-fault
+                    g-interrupted-rotation) 1))

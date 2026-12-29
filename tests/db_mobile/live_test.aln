@@ -260,7 +260,37 @@
          (err= (lv/live-subscribe fr (list 1) nil 0 "x") 3)
          (err= (lv/live-subscribe fr nil nil 0 "x") 3))))
 
+;; A registry whose only subscription has these targets, at snapshot 1.
+(def- one-sub ((tids (list i64)) (structs (list i64))) -> lv/LiveRegistry
+  (lv/subresult-registry (must (lv/live-subscribe (must (lv/live-empty 1)) tids structs 1 "a"))))
+
+;; Group 8: a write to more tables than one subscription may name still finds the last of them.
+(def- g-wide-write () -> bool
+  (let* ((r (one-sub (list 1) nil))
+         (write (lambda ((ids (list i64))) -> lv/LiveRegistry (lv/live-invalidate-tables r 2 ids))))
+    (and (equal (lv/live-dirty-ids (write (list 3 1))) (list 1))
+         (equal (lv/live-dirty-ids (write (reverse (mk-id-range 1 70 nil)))) (list 1))
+         (eq (write (reverse (mk-id-range 2 70 nil))) r))))
+
+;; Group 9: repeats of one target don't use up the cap on distinct ones, so a later one is kept.
+(def- g-repeated-targets () -> bool
+  (all-of (list (list 5 2) (rep-id 5 65 (list 2)))
+    (lambda (ids)
+      (let* ((r (one-sub ids ids)) (s (sub-of r 1)))
+        (and (equal (lv/subscription-target-tids s) (list 2 5))
+             (equal (lv/subscription-target-structs s) (list 2 5))
+             (equal (lv/live-dirty-ids (lv/live-invalidate-tables r 2 (list 2))) (list 1)))))))
+
+;; Group 10: a negative target ID is a bad argument, alone or after a valid one.
+(def- g-negative-targets () -> bool
+  (let ((r (must (lv/live-empty 1))))
+    (all-of (list (cons (list 1) 0) (cons (list 1 2) 0) (cons (list -1) 1) (cons (list 1 -1) 1))
+      (lambda (row)
+        (and (err= (lv/live-subscribe r (car row) nil 0 "x") (cdr row))
+             (err= (lv/live-subscribe r nil (car row) 0 "x") (cdr row)))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
-                    g-visible-bytes g-noop-invalidate g-mutation-gaps) 1))
+                    g-visible-bytes g-noop-invalidate g-mutation-gaps
+                    g-wide-write g-repeated-targets g-negative-targets) 1))

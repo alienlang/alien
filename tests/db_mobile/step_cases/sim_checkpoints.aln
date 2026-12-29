@@ -8,9 +8,11 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.sim :as sm)
-  (import step_cases.sim_kit :only (steps chk err= fresh new put-op commit put-txt rotate ckpt reopen crash seed
-      exists-p absent-p all-absent-p row-vals txt= cycle-12-logs))
-  (export g-ckpt-rotate-and-obsolete g-migration-and-12-logs)
+  (import step_cases.sim_kit :only (steps chk err= fresh new put-op commit put-txt rotate ckpt
+      reopen crash seed exists-p absent-p all-absent-p row-vals txt= cycle-12-logs
+      lost reopen-with))
+  (export g-ckpt-rotate-and-obsolete g-migration-and-12-logs
+      g-finish-open-fence g-interrupted-rotation)
 
   ;; True iff row pk has exact column count want.
   (def- ncols= ((d sm/SimDb) (pk i64) (want i64)) -> bool
@@ -93,4 +95,38 @@
                  ;; Step-4 fence checkpoint compacted the 13-log chain down to 1 active log; 13th commit succeeds!
                  (:check (fx= (len (en/engine-listed-logs (sm/simdb-engine d12))) 1))
                  (d13 (put-txt d12 13 "13")))
-                (and (txt= d13 1 "1") (txt= d13 12 "12") (txt= d13 13 "13")))))))
+                (and (txt= d13 1 "1") (txt= d13 12 "12") (txt= d13 13 "13"))))))
+
+  ;; Group 15: leaving the open phase takes the fence checkpoint after a rebuild migration,
+  ;; else none.
+  (def g-finish-open-fence () -> bool
+    (steps ((:let ed "0000000000000099")
+            (d0 (new (fresh "fence") "fence" ed 8388608))
+            (d1 (put-txt d0 1 "old"))
+            (dr (crash d1 t 2 "SALT0002"))
+            (plain (sm/sim-db-finish-open dr))
+            (:check (fx= (en/engine-cut-lsn (sm/simdb-engine plain)) 0))
+            (:let col (dbt/make-coldef "tag" 'str t ""))
+            (dm (sm/sim-db-migrate-add-col dr 1 col 3 (val/col-limit-bytes 32)))
+            (done (sm/sim-db-finish-open dm))
+            (:let e (sm/simdb-engine done)))
+      (and (not (en/engine-rebuild-fence-pending e)) (fx= (en/engine-cut-lsn e) 2)
+           (fx= (en/engine-last-ckpt-id e) 1) (exists-p (sm/simdb-fs done) "fence" ed "seg-1-0.adms")
+           (ncols= done 1 3))))
+
+  ;; Group 17: a rotation stopped before its manifest leaves an unlisted log, which
+  ;; recovery deletes.
+  (def g-interrupted-rotation () -> bool
+    (steps ((:let ed "00000000000000a1")
+            (d0 (new (fresh "stop") "stop" ed 8388608))
+            (d1 (put-txt d0 1 "kept"))
+            (full (rotate d1 2 "SALT0002"))
+            (:check (exists-p (sm/simdb-fs full) "stop" ed "manifest.1"))
+            (part (sm/sim-db-rotate d1 2 "SALT0002" t))
+            (:check (absent-p (sm/simdb-fs part) "stop" ed "manifest.1"))
+            (:check (fx= (en/engine-manifest-gen (sm/simdb-engine part)) 1))
+            (:let disk (lost part))
+            (:check (exists-p disk "stop" ed "log-2.adml"))
+            (dr (reopen-with disk "stop" (sm/simdb-free-bytes part) 3 "SALT0003" 0 nil t)))
+      (and (txt= dr 1 "kept") (fx= (en/engine-manifest-gen (sm/simdb-engine dr)) 2)
+           (absent-p (sm/simdb-fs dr) "stop" ed "log-2.adml")))))
