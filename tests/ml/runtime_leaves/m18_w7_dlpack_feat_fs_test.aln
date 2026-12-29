@@ -22,6 +22,7 @@
 ;;;           no-pool, >2^28 bounds, and 20,480-pool. The driver is session_drivers/w7_session_driver.aln,
 ;;;           which reaches the library's static functions by name; Memcheck repeats what it can follow.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -1124,8 +1125,9 @@
          (o2-obj (sh/path-join tmp "prod_lib_o2.o"))
          (nat-obj (sh/path-join tmp "prod_lib_nat.o"))
          (live-cc (if (stringp cl) (str cl) cc))
+         (nat-fl (ch/clang-native-flags (list live-cc)))
          (j-o2 (vec "prod_o2" (append (list live-cc "-O2") prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" o2-obj)) nil nil nil))
-         (j-nat (vec "prod_nat" (append (list live-cc "-O2" "-march=native") prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" nat-obj)) nil nil nil))
+         (j-nat (vec "prod_nat" (append (cons live-cc (cons "-O2" nat-fl)) prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" nat-obj)) nil nil nil))
          (base-jobs (if x64 (list j-o2 j-nat) (list j-o2)))
          (dep-objs (resolve-gate4-deps! tmp))
          (rt-o (sh/path-join tmp "ubsan_rt.o"))

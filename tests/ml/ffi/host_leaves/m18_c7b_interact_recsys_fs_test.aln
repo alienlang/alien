@@ -23,6 +23,7 @@
 ;;;           and live alien-recsys-e2e --self-test-cpu & nonexistent path-aliasing CLI check.
 ;;;   Gate 5: planted faults in the report packing leaves; the Gate 3 oracle must reject every one.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -1306,7 +1307,7 @@
            (legs4
              (if (stringp clang)
                (progn
-                 (run-fptrap-one! (str clang) (list "-march=native") "clang_native" tmp info i-o host-flags has-fe)
+                 (run-fptrap-one! (str clang) (ch/clang-native-flags (list (str clang))) "clang_native" tmp info i-o host-flags has-fe)
                  (if has-avx2
                    (progn
                      (run-fptrap-one! (str clang) (list "-mavx2" "-mno-avx512f") "clang_avx2" tmp info i-o host-flags has-fe)

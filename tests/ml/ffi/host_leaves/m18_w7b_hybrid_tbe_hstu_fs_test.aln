@@ -18,6 +18,7 @@
 ;;;      - Clang -fsanitize=undefined -fsanitize-trap=undefined -O1 -g -Wall -Wextra -Werror
 ;;;      - Valgrind Memcheck (--leak-check=full, 0 errors, 0 definite/indirect leaks)
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -1300,7 +1301,8 @@
            (progn (run-variant! (str gcc) (str oc) tmp "w7b_native_gcc" (list "-O3" "-march=native")
                     overlay drv "gcc native" "[OK] gcc -O3 -march=native production, Alien driver") t) t)
          (if (stringp clang)
-           (progn (run-variant! (str clang) (str oc) tmp "w7b_native_clang" (list "-O3" "-march=native")
+           (progn (run-variant! (str clang) (str oc) tmp "w7b_native_clang"
+                    (cons "-O3" (ch/clang-native-flags (list (str clang))))
                     overlay drv "clang native" "[OK] clang -O3 -march=native production, Alien driver") t) t)
          t)))))
 
