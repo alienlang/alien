@@ -1,0 +1,669 @@
+;;; Comprehensive tests for lib/checked_mods/utf8_checked.aln (strict RFC 3629 UTF-8
+;;; validator/inspector, zero-GC single-codepoint decoder, and WHATWG U+FFFD sanitizer).
+;;; Covers:
+;;; - all RFC 3629 / Markus Kuhn boundary vectors (1/2/3/4-byte, overlongs, surrogates, >U+10FFFF)
+;;; - all policy flags (NUL, BOM, CTRL, all 66 Unicode noncharacters)
+;;; - nonzero start/wp slicing, sentinel canaries, and full 10-slot meta checks for -1..-11
+;;; - meta reuse/reset and left-to-right first-failure priority
+;;; - utf8-decode-at zero-GC exact (cp, len) and (err, 0) checks
+;;; - WHATWG maximal-subpart U+FFFD sanitizer vectors, BOM stripping, exact-fit, round-trip
+;;; - differential parity against lib/unicode_mods/unicode_utf8.aln (crafted + PRNG fuzz)
+;;; - zero-alloc gc-probe across 10,000 iterations
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import utf8_checked :as uc)
+(import unicode_utf8 :as ref)
+(import result :as res)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean `ok` is true for test `name`.
+(def- true! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Build a `!u8-vec` from a list of byte values.
+(def- bytes-loop ((xs (list i64)) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (null xs)
+    v
+    (bytes-loop (cdr xs) (fx+ i 1) (u8-vec-set v i (car xs)))))
+
+;; Convert a list of byte values into a `u8-vec`.
+(def- bytes ((xs (list i64))) -> u8-vec
+  (let ((n (length xs)))
+    (bytes-loop xs 0 (u8-vec-make n 0))))
+
+;; Copy `v[lo..hi)` bytes into a `!strbuf` and return as a byte string.
+(def- vec->str-loop ((v &u8-vec) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (vec->str-loop v (fx+ i 1) end (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[lo..hi)` to a raw byte string for differential parity vs `unicode_utf8`.
+(def- vec->str ((v &u8-vec) (lo i64) (hi i64)) -> str
+  (vec->str-loop v lo hi (strbuf-new (fx- hi lo))))
+
+;; Fill `dst[0..n)` with byte `b`.
+(def- fill-u8 ((dst !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) dst (fill-u8 (u8-vec-set dst i b) (fx+ i 1) n b)))
+
+;; Copy `src[0..n)` into `dst[off..off+n)`.
+(def- blit-u8 ((src &u8-vec) (dst !u8-vec) (off i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    dst
+    (blit-u8 src (u8-vec-set dst (fx+ off i) (u8-vec-ref src i)) off (fx+ i 1) n)))
+
+;; Wrap `xs` with `pre` leading and `post` trailing invalid `0xFF` sentinel bytes.
+(def- wrap-ff ((pre i64) (xs (list i64)) (post i64)) -> u8-vec
+  (let* ((inner (bytes xs))
+         (n (u8-vec-len inner))
+         (tot (fx+ pre (fx+ n post)))
+         ((v0 !u8-vec) (fill-u8 (u8-vec-make tot 255) 0 tot 255)))
+    (blit-u8 inner v0 pre 0 n)))
+
+;; True iff all bytes in `v[lo..hi)` equal `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; True iff `a[aoff..aoff+n)` equals `b[boff..boff+n)`.
+(def- slice-eq? ((a &u8-vec) (aoff i64) (b &u8-vec) (boff i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref a (fx+ aoff i)) (u8-vec-ref b (fx+ boff i)))
+     (slice-eq? a aoff b boff (fx+ i 1) n))
+    (t nil)))
+
+;; Assert all 10 slots of metadata vector `m`.
+(def- check-meta ((name str) (m &i64-vec)
+                  (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                  (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> i64
+  (progn
+    (eq! (cat name ".prefix") (i64-vec-ref m 0) s0)
+    (eq! (cat name ".scalars") (i64-vec-ref m 1) s1)
+    (eq! (cat name ".utf16") (i64-vec-ref m 2) s2)
+    (eq! (cat name ".ascii") (i64-vec-ref m 3) s3)
+    (eq! (cat name ".bom") (i64-vec-ref m 4) s4)
+    (eq! (cat name ".maxcp") (i64-vec-ref m 5) s5)
+    (eq! (cat name ".n4") (i64-vec-ref m 6) s6)
+    (eq! (cat name ".flags") (i64-vec-ref m 7) s7)
+    (eq! (cat name ".rc") (i64-vec-ref m 8) s8)
+    (eq! (cat name ".off") (i64-vec-ref m 9) s9)))
+
+;; Assert `xs` passes validation with exact 10-slot metadata values.
+(def- ok-vec ((name str) (xs (list i64)) (flags i64)
+              (scalars i64) (utf16 i64) (ascii i64) (bom i64) (maxcp i64) (n4 i64)) -> i64
+  (let* ((v (bytes xs))
+         (n (u8-vec-len v))
+         ((m !i64-vec) (uc/utf8-validate-into v 0 n flags (uc/utf8-meta-new))))
+    (progn
+      (check-meta name m n scalars utf16 ascii bom maxcp n4 flags 0 -1)
+      (true! (cat name ".valid?") (uc/utf8-valid? v 0 n flags)))))
+
+;; Assert `xs` fails validation with exact error code `err` at relative offset `rel-off`,
+;; both at `start=0` and wrapped inside `0xFF` sentinels at `start=7`.
+(def- err-vec ((name str) (xs (list i64)) (flags i64) (err i64) (rel-off i64)) -> i64
+  (let* ((v (bytes xs))
+         (n (u8-vec-len v))
+         (w (wrap-ff 7 xs 5))
+         ((m0 !i64-vec) (uc/utf8-validate-into v 0 n flags (uc/utf8-meta-new)))
+         ((mw !i64-vec) (uc/utf8-validate-into w 7 (fx+ 7 n) flags (uc/utf8-meta-new))))
+    (progn
+      (eq! (cat name ".rc0") (uc/utf8-meta-rc m0) err)
+      (eq! (cat name ".off0") (i64-vec-ref m0 9) rel-off)
+      (eq! (cat name ".pre0") (i64-vec-ref m0 0) rel-off)
+      (eq! (cat name ".rcw") (uc/utf8-meta-rc mw) err)
+      (eq! (cat name ".offw") (i64-vec-ref mw 9) (fx+ 7 rel-off))
+      (eq! (cat name ".prew") (i64-vec-ref mw 0) rel-off)
+      (eq! (cat name ".flags") (i64-vec-ref mw 7) flags)
+      (true! (cat name ".!valid?") (not (uc/utf8-valid? v 0 n flags))))))
+
+;; Assert `utf8-decode-at` on `xs` returns exact `(want-cp, want-len)`.
+(def- dec-ok ((name str) (xs (list i64)) (want-cp i64) (want-len i64)) -> i64
+  (let* ((v (bytes xs))
+         (d (uc/utf8-decode-at v 0 (u8-vec-len v))))
+    (progn
+      (eq! (cat name ".cp") (uc/utf8-decode-cp d) want-cp)
+      (eq! (cat name ".len") (uc/utf8-decode-len d) want-len))))
+
+;; Assert `utf8-decode-at` on `xs` fails with exact `(want-err, 0)`.
+(def- dec-err ((name str) (xs (list i64)) (want-err i64)) -> i64
+  (let* ((v (bytes xs))
+         (d (uc/utf8-decode-at v 0 (u8-vec-len v))))
+    (progn
+      (eq! (cat name ".err") (uc/utf8-decode-cp d) want-err)
+      (eq! (cat name ".len") (uc/utf8-decode-len d) 0))))
+
+;; Encode scalar `cp` (3- or 4-byte) into a fresh `u8-vec` for exhaustive nonchar sweeps.
+(def- encode-cp ((cp i64)) -> u8-vec
+  (cond
+    ((fx< cp 65536)
+     (bytes (list (fxor 224 (fxshr cp 12))
+                  (fxor 128 (fxand (fxshr cp 6) 63))
+                  (fxor 128 (fxand cp 63)))))
+    (t
+     (bytes (list (fxor 240 (fxshr cp 18))
+                  (fxor 128 (fxand (fxshr cp 12) 63))
+                  (fxor 128 (fxand (fxshr cp 6) 63))
+                  (fxor 128 (fxand cp 63)))))))
+
+;; ============================================================================
+;; 1. Valid RFC 3629 Boundaries & Fast ASCII Scan
+;; ============================================================================
+
+;; Test valid empty, 1/2/3/4-byte boundary scalars, and long ASCII fast-path.
+(def- test-valid-boundaries () -> i64
+  (progn
+    ;; Empty slice
+    (ok-vec "empty" nil 0 0 0 1 0 -1 0)
+    ;; 1-byte boundaries
+    (ok-vec "nul" (list 0) 0 1 1 1 0 0 0)
+    (ok-vec "ht-lf-cr" (list 9 10 13) 0 3 3 1 0 13 0)
+    (ok-vec "space-tilde" (list 32 65 126) 0 3 3 1 0 126 0)
+    (ok-vec "del" (list 127) 0 1 1 1 0 127 0)
+    ;; Long ASCII crossing `max-cp >= 127` fast path (DEL followed by 20 ASCII bytes)
+    (ok-vec "fast-ascii"
+            (list 127 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116)
+            0 21 21 1 0 127 0)
+    ;; 2-byte boundaries
+    (ok-vec "u0080" (list 194 128) 0 1 1 0 0 128 0)
+    (ok-vec "u009f" (list 194 159) 0 1 1 0 0 159 0)
+    (ok-vec "u00a0" (list 194 160) 0 1 1 0 0 160 0)
+    (ok-vec "u07ff" (list 223 191) 0 1 1 0 0 2047 0)
+    ;; 3-byte boundaries (including surrogate neighbors and BOM)
+    (ok-vec "u0800" (list 224 160 128) 0 1 1 0 0 2048 0)
+    (ok-vec "ud7ff" (list 237 159 191) 0 1 1 0 0 55295 0)
+    (ok-vec "ue000" (list 238 128 128) 0 1 1 0 0 57344 0)
+    (ok-vec "ufdcf" (list 239 183 143) 0 1 1 0 0 64975 0)
+    (ok-vec "ufdd0" (list 239 183 144) 0 1 1 0 0 64976 0)
+    (ok-vec "ufdef" (list 239 183 175) 0 1 1 0 0 65007 0)
+    (ok-vec "ufdf0" (list 239 183 176) 0 1 1 0 0 65008 0)
+    (ok-vec "ufeff-bom" (list 239 187 191 65) 0 2 2 0 1 65279 0)
+    (ok-vec "ufffd" (list 239 191 189) 0 1 1 0 0 65533 0)
+    (ok-vec "ufffe" (list 239 191 190) 0 1 1 0 0 65534 0)
+    (ok-vec "uffff" (list 239 191 191) 0 1 1 0 0 65535 0)
+    ;; 4-byte boundaries (supplementary => 2 UTF-16 code units each)
+    (ok-vec "u10000" (list 240 144 128 128) 0 1 2 0 0 65536 1)
+    (ok-vec "u3ffff" (list 240 191 191 191) 0 1 2 0 0 262143 1)
+    (ok-vec "u40000" (list 241 128 128 128) 0 1 2 0 0 262144 1)
+    (ok-vec "ufffff" (list 243 191 191 191) 0 1 2 0 0 1048575 1)
+    (ok-vec "u100000" (list 244 128 128 128) 0 1 2 0 0 1048576 1)
+    (ok-vec "u10ffff" (list 244 143 191 191) 0 1 2 0 0 1114111 1)
+    ;; Mixed 1+2+3+4 byte string: "A" + U+00E9 + U+20AC + U+1F600 + "Z"
+    (ok-vec "mixed"
+            (list 65 195 169 226 130 172 240 159 152 128 90)
+            0 5 6 0 0 128512 1)
+    ;; Mixed with leading BOM + two 4-byte chars
+    (ok-vec "bom-mixed"
+            (list 239 187 191 240 159 152 128 65 244 143 191 191)
+            0 4 6 0 1 1114111 2)))
+
+;; ============================================================================
+;; 2. All Syntax Error Codes (-2..-8) & Markus Kuhn Vectors
+;; ============================================================================
+
+;; Test unexpected continuation (-2) and invalid lead bytes (-3).
+(def- test-err-cont-and-lead () -> i64
+  (progn
+    (err-vec "cont-80" (list 128) 0 -2 0)
+    (err-vec "cont-9f" (list 159) 0 -2 0)
+    (err-vec "cont-a0" (list 160) 0 -2 0)
+    (err-vec "cont-bf" (list 191) 0 -2 0)
+    (err-vec "cont-after-ok" (list 65 66 128) 0 -2 2)
+    (err-vec "lead-c0" (list 192 128) 0 -3 0)
+    (err-vec "lead-c0-af" (list 192 175) 0 -3 0)
+    (err-vec "lead-c1" (list 193 191) 0 -3 0)
+    (err-vec "lead-f5" (list 245 128 128 128) 0 -3 0)
+    (err-vec "lead-f6" (list 246) 0 -3 0)
+    (err-vec "lead-f8" (list 248) 0 -3 0)
+    (err-vec "lead-fc" (list 252) 0 -3 0)
+    (err-vec "lead-fd" (list 253) 0 -3 0)
+    (err-vec "lead-fe" (list 254) 0 -3 0)
+    (err-vec "lead-ff" (list 255) 0 -3 0)))
+
+;; Test overlong (-4), surrogate (-5), and above-U+10FFFF (-6) boundary vectors.
+(def- test-err-overlong-surr-range () -> i64
+  (progn
+    ;; Overlong 3-byte
+    (err-vec "ovl3-8080" (list 224 128 128) 0 -4 0)
+    (err-vec "ovl3-80af" (list 224 128 175) 0 -4 0)
+    (err-vec "ovl3-9fbf" (list 224 159 191) 0 -4 0)
+    (err-vec "ovl3-short" (list 224 159) 0 -4 0)
+    ;; Overlong 4-byte
+    (err-vec "ovl4-808080" (list 240 128 128 128) 0 -4 0)
+    (err-vec "ovl4-8080af" (list 240 128 128 175) 0 -4 0)
+    (err-vec "ovl4-8fbfbf" (list 240 143 191 191) 0 -4 0)
+    (err-vec "ovl4-short" (list 240 143) 0 -4 0)
+    ;; UTF-16 surrogates U+D800..U+DFFF
+    (err-vec "surr-d800" (list 237 160 128) 0 -5 0)
+    (err-vec "surr-dbff" (list 237 175 191) 0 -5 0)
+    (err-vec "surr-dc00" (list 237 176 128) 0 -5 0)
+    (err-vec "surr-dfff" (list 237 191 191) 0 -5 0)
+    (err-vec "surr-short" (list 237 160) 0 -5 0)
+    ;; Above U+10FFFF
+    (err-vec "gt-110000" (list 244 144 128 128) 0 -6 0)
+    (err-vec "gt-f49fbfbf" (list 244 159 191 191) 0 -6 0)
+    (err-vec "gt-f4bfbfbf" (list 244 191 191 191) 0 -6 0)
+    (err-vec "gt-short" (list 244 144) 0 -6 0)))
+
+;; Test truncated sequences at `end` (-7) and bad continuations mid-sequence (-8).
+(def- test-err-trunc-and-badcont () -> i64
+  (progn
+    ;; Truncated (-7)
+    (err-vec "tr2-c2" (list 194) 0 -7 0)
+    (err-vec "tr2-df" (list 223) 0 -7 0)
+    (err-vec "tr3-e0" (list 224) 0 -7 0)
+    (err-vec "tr3-e0a0" (list 224 160) 0 -7 0)
+    (err-vec "tr3-e1" (list 225) 0 -7 0)
+    (err-vec "tr3-e180" (list 225 128) 0 -7 0)
+    (err-vec "tr3-ed" (list 237) 0 -7 0)
+    (err-vec "tr3-ed9f" (list 237 159) 0 -7 0)
+    (err-vec "tr3-efbf" (list 239 191) 0 -7 0)
+    (err-vec "tr4-f0" (list 240) 0 -7 0)
+    (err-vec "tr4-f090" (list 240 144) 0 -7 0)
+    (err-vec "tr4-f09080" (list 240 144 128) 0 -7 0)
+    (err-vec "tr4-f18080" (list 241 128 128) 0 -7 0)
+    (err-vec "tr4-f48f" (list 244 143) 0 -7 0)
+    (err-vec "tr4-f48fbf" (list 244 143 191) 0 -7 0)
+    ;; Bad continuation mid-sequence (-8)
+    (err-vec "bc2-41" (list 194 65) 0 -8 0)
+    (err-vec "bc2-7f" (list 194 127) 0 -8 0)
+    (err-vec "bc2-c0" (list 223 192) 0 -8 0)
+    (err-vec "bc3-e0-c1" (list 224 65 128) 0 -8 0)
+    (err-vec "bc3-e0-c2" (list 224 160 65) 0 -8 0)
+    (err-vec "bc3-e1-c1" (list 225 65 128) 0 -8 0)
+    (err-vec "bc3-e1-7f" (list 225 128 127) 0 -8 0)
+    (err-vec "bc3-e1-c2" (list 225 128 194) 0 -8 0)
+    (err-vec "bc3-ed-c1" (list 237 65 128) 0 -8 0)
+    (err-vec "bc3-ed-c2" (list 237 159 192) 0 -8 0)
+    (err-vec "bc3-ef-c2" (list 239 191 255) 0 -8 0)
+    (err-vec "bc4-f0-c1" (list 240 65 128 128) 0 -8 0)
+    (err-vec "bc4-f0-c2" (list 240 144 65 128) 0 -8 0)
+    (err-vec "bc4-f0-c3" (list 240 144 128 65) 0 -8 0)
+    (err-vec "bc4-f1-c1" (list 241 65 128 128) 0 -8 0)
+    (err-vec "bc4-f1-c2" (list 241 128 65 128) 0 -8 0)
+    (err-vec "bc4-f1-c2-3b" (list 241 128 65) 0 -8 0)
+    (err-vec "bc4-f1-7f" (list 241 128 128 127) 0 -8 0)
+    (err-vec "bc4-f1-c3" (list 241 128 128 65) 0 -8 0)
+    (err-vec "bc4-f4-c1" (list 244 65 128 128) 0 -8 0)
+    (err-vec "bc4-f4-c2" (list 244 143 65 128) 0 -8 0)
+    (err-vec "bc4-f4-c3" (list 244 143 128 65) 0 -8 0)))
+
+;; ============================================================================
+;; 3. Policy Flags (-9, -10, -11) & Exhaustive Noncharacter Sweep
+;; ============================================================================
+
+;; Exhaustively reject U+FDD0..U+FDEF under `FLAG_FORBID_NONCHAR`.
+(def- check-fdd0-loop ((cp i64)) -> i64
+  (if (fx> cp 65007)
+    0
+    (let ((v (encode-cp cp)))
+      (progn
+        (eq! "fdd0-reject" (uc/utf8-validate v 0 (u8-vec-len v) (uc/FLAG_FORBID_NONCHAR)) -11)
+        (eq! "fdd0-allow" (uc/utf8-validate v 0 (u8-vec-len v) (uc/FLAG_NONE)) 0)
+        (check-fdd0-loop (fx+ cp 1))))))
+
+;; Exhaustively reject U+xxFFFE and U+xxFFFF across planes 0..16 under `FLAG_FORBID_NONCHAR`.
+(def- check-planes-loop ((plane i64)) -> i64
+  (if (fx> plane 16)
+    0
+    (let* ((base (fxshl plane 16))
+           (v-ok (encode-cp (fx+ base 65533)))
+           (v-fe (encode-cp (fx+ base 65534)))
+           (v-ff (encode-cp (fx+ base 65535))))
+      (progn
+        (eq! "plane-fffd-ok" (uc/utf8-validate v-ok 0 (u8-vec-len v-ok) (uc/FLAG_FORBID_NONCHAR)) 0)
+        (eq! "plane-fffe-err" (uc/utf8-validate v-fe 0 (u8-vec-len v-fe) (uc/FLAG_FORBID_NONCHAR)) -11)
+        (eq! "plane-ffff-err" (uc/utf8-validate v-ff 0 (u8-vec-len v-ff) (uc/FLAG_FORBID_NONCHAR)) -11)
+        (eq! "plane-fffe-allow" (uc/utf8-validate v-fe 0 (u8-vec-len v-fe) 0) 0)
+        (check-planes-loop (fx+ plane 1))))))
+
+;; Test NUL (-9), BOM (-10), CTRL (-11), and all 66 Unicode noncharacters (-11).
+(def- test-policy-flags () -> i64
+  (let ((fn (uc/FLAG_FORBID_NUL))
+        (fb (uc/FLAG_FORBID_BOM))
+        (fc (uc/FLAG_FORBID_CTRL))
+        (fxn (uc/FLAG_FORBID_NONCHAR)))
+    (progn
+      ;; NUL (-9), priority over CTRL, and after non-ASCII (`max-cp >= 127` fast-path guard)
+      (err-vec "nul-forbid" (list 65 0 66) fn -9 1)
+      (err-vec "nul-after-nonascii" (list 195 169 0) fn -9 2)
+      (err-vec "nul-prio-ctrl" (list 0) (fxor fn fc) -9 0)
+      (err-vec "nul-as-ctrl" (list 0) fc -11 0)
+      ;; BOM (-10) at start only
+      (err-vec "bom-forbid" (list 239 187 191 65) fb -10 0)
+      (let* ((w (wrap-ff 5 (list 239 187 191 65) 3))
+             ((m !i64-vec) (uc/utf8-validate-into w 5 9 fb (uc/utf8-meta-new))))
+        (check-meta "bom-slice-meta" m 0 0 0 1 1 -1 0 fb -10 5))
+      ;; EF BB cut directly before BF in a larger buffer must NOT match BOM
+      (let* ((bom-src (bytes (list 239 187 191 65)))
+             ((m !i64-vec) (uc/utf8-validate-into bom-src 0 2 fb (uc/utf8-meta-new))))
+        (check-meta "bom-cut-before-bf" m 0 0 0 1 0 -1 0 fb -7 0))
+      ;; EF BB BF FF: leading BOM flag preserved on later syntax error; FLAG_FORBID_BOM wins
+      (let* ((bom-ff (bytes (list 239 187 191 255)))
+             ((m !i64-vec) (uc/utf8-validate-into bom-ff 0 4 0 (uc/utf8-meta-new))))
+        (check-meta "bom-then-ff" m 3 1 1 0 1 65279 0 0 -3 3))
+      (err-vec "bom-forbid-then-ff" (list 239 187 191 255) fb -10 0)
+      (ok-vec "bom-nonlead-ok" (list 65 239 187 191) fb 2 2 0 0 65279 0)
+      (err-vec "bom-trunc-wins" (list 239 187) fb -7 0)
+      ;; CTRL (-11): allow HT/LF/CR/0x20/0x7E/U+00A0, reject C0/DEL/C1
+      (ok-vec "ctrl-allowed" (list 9 10 13 32 126 194 160) fc 6 6 0 0 160 0)
+      (err-vec "ctrl-01" (list 1) fc -11 0)
+      (err-vec "ctrl-08" (list 8) fc -11 0)
+      (err-vec "ctrl-0b" (list 11) fc -11 0)
+      (err-vec "ctrl-0c" (list 12) fc -11 0)
+      (err-vec "ctrl-0e" (list 14) fc -11 0)
+      (err-vec "ctrl-1f" (list 31) fc -11 0)
+      (err-vec "ctrl-7f" (list 127) fc -11 0)
+      (err-vec "ctrl-c1-80" (list 65 194 128) fc -11 1)
+      (err-vec "ctrl-c1-9f" (list 194 159) fc -11 0)
+      ;; Noncharacters exhaustive (32 BMP + 34 plane ends = 66)
+      (check-fdd0-loop 64976)
+      (check-planes-loop 0)
+      ;; Neighbors around U+FDD0..U+FDEF allowed
+      (ok-vec "fdcf-ok" (list 239 183 143) fxn 1 1 0 0 64975 0)
+      (ok-vec "fdf0-ok" (list 239 183 176) fxn 1 1 0 0 65008 0)
+      ;; Left-to-right first failure wins
+      (err-vec "ltr-ovl-before-cont" (list 65 224 128 128 128) 0 -4 1)
+      (err-vec "ltr-nul-before-lead" (list 0 255) (fxor fn fc) -9 0))))
+
+;; ============================================================================
+;; 4. Bad Args, Short Meta Canary, Reuse & Reset
+;; ============================================================================
+
+;; Test bad caller bounds, unknown flags, short meta canary, and full 10-slot reuse/reset.
+(def- test-bounds-and-reuse () -> i64
+  (let* ((v (bytes (list 65 195 169 240 159 152 128)))
+         (n (u8-vec-len v))
+         ((short9 !i64-vec) (i64-vec-make 9 777))
+         ((short0 !i64-vec) (i64-vec-make 0 0))
+         ((m !i64-vec) (uc/utf8-meta-new)))
+    (progn
+      ;; Short meta untouched & rc == -1
+      (let (((s9 !i64-vec) (uc/utf8-validate-into v 0 n 0 short9))
+            ((s0 !i64-vec) (uc/utf8-validate-into v 0 n 0 short0)))
+        (progn
+          (eq! "short9-rc" (uc/utf8-meta-rc s9) -1)
+          (eq! "short9-canary" (i64-vec-ref s9 0) 777)
+          (eq! "short9-canary8" (i64-vec-ref s9 8) 777)
+          (eq! "short0-rc" (uc/utf8-meta-rc s0) -1)))
+      ;; Bad bounds and unknown flags
+      (eq! "neg-start" (uc/utf8-validate v -1 n 0) -1)
+      (eq! "end-gt-len" (uc/utf8-validate v 0 (fx+ n 1) 0) -1)
+      (eq! "start-gt-end" (uc/utf8-validate v 4 3 0) -1)
+      (eq! "neg-flags" (uc/utf8-validate v 0 n -1) -1)
+      (eq! "unknown-flag-16" (uc/utf8-validate v 0 n 16) -1)
+      (eq! "unknown-flag-255" (uc/utf8-validate v 0 n 255) -1)
+      ;; Reuse: valid -> mid-failure -> bad args -> empty -> valid (full reset every time)
+      (let* ((bad (bytes (list 65 237 160 128)))
+             ((m1 !i64-vec) (uc/utf8-validate-into v 0 n 0 m)))
+        (progn
+          (check-meta "reuse-1" m1 7 3 4 0 0 128512 1 0 0 -1)
+          (let (((m2 !i64-vec) (uc/utf8-validate-into bad 0 4 0 m1)))
+            (progn
+              (check-meta "reuse-2" m2 1 1 1 1 0 65 0 0 -5 1)
+              (let (((m3 !i64-vec) (uc/utf8-validate-into v -1 n 3 m2)))
+                (progn
+                  (check-meta "reuse-3" m3 0 0 0 0 0 -1 0 3 -1 -1)
+                  (let (((m4 !i64-vec) (uc/utf8-validate-into v 2 2 0 m3)))
+                    (check-meta "reuse-4" m4 0 0 0 1 0 -1 0 0 0 -1)))))))))))
+
+;; ============================================================================
+;; 5. Single-Codepoint Decoder `utf8-decode-at`
+;; ============================================================================
+
+;; Test `utf8-decode-at` valid boundaries, bad bounds, and error codes -2..-8.
+(def- test-decode-at () -> i64
+  (let ((v (bytes (list 65 195 169))))
+    (progn
+      (dec-ok "d-0" (list 0) 0 1)
+      (dec-ok "d-7f" (list 127) 127 1)
+      (dec-ok "d-80" (list 194 128) 128 2)
+      (dec-ok "d-7ff" (list 223 191) 2047 2)
+      (dec-ok "d-800" (list 224 160 128) 2048 3)
+      (dec-ok "d-d7ff" (list 237 159 191) 55295 3)
+      (dec-ok "d-e000" (list 238 128 128) 57344 3)
+      (dec-ok "d-ffff" (list 239 191 191) 65535 3)
+      (dec-ok "d-10000" (list 240 144 128 128) 65536 4)
+      (dec-ok "d-10ffff" (list 244 143 191 191) 1114111 4)
+      ;; Nonzero offset inside multi-codepoint buffer
+      (let ((d (uc/utf8-decode-at v 1 3)))
+        (progn
+          (eq! "d-off-cp" (uc/utf8-decode-cp d) 233)
+          (eq! "d-off-len" (uc/utf8-decode-len d) 2)))
+      ;; Bad bounds
+      (eq! "d-neg-pos" (uc/utf8-decode-at v -1 3) -1)
+      (eq! "d-empty" (uc/utf8-decode-at v 2 2) -1)
+      (eq! "d-end-oob" (uc/utf8-decode-at v 0 4) -1)
+      ;; All decode error codes
+      (dec-err "d-e2" (list 128) -2)
+      (dec-err "d-e3-c0" (list 192 128) -3)
+      (dec-err "d-e3-f5" (list 245 128 128 128) -3)
+      (dec-err "d-e4-e0" (list 224 159 191) -4)
+      (dec-err "d-e4-f0" (list 240 143 191 191) -4)
+      (dec-err "d-e5" (list 237 160 128) -5)
+      (dec-err "d-e6" (list 244 144 128 128) -6)
+      (dec-err "d-e7" (list 225 128) -7)
+      (dec-err "d-e8" (list 225 128 65) -8)
+      (dec-err "d-e8-f1-80-A" (list 241 128 65) -8))))
+
+;; ============================================================================
+;; 6. WHATWG Maximal-Subpart U+FFFD Sanitizer & Exact-Fit Canaries
+;; ============================================================================
+
+;; Verify exact sanitized bytes, exact-fit room check, untouched canary on overflow,
+;; and round-trip validity under `utf8-validate`.
+(def- check-san ((name str) (in-xs (list i64)) (flags i64) (want-xs (list i64))) -> i64
+  (let* ((src (bytes in-xs))
+         (slen (u8-vec-len src))
+         (want (bytes want-xs))
+         (wlen (u8-vec-len want))
+         (sz (uc/utf8-sanitize-wire-size src 0 slen flags))
+         ;; Exact-fit with 2-byte canary prefix and 2-byte canary suffix
+         ((out0 !u8-vec) (fill-u8 (u8-vec-make (fx+ wlen 4) 171) 0 (fx+ wlen 4) 171))
+         ((out1 !u8-vec) (uc/utf8-sanitize-into out0 2 src 0 slen flags))
+         ;; Room-1 refusal test (must leave buffer untouched)
+         ((tight0 !u8-vec) (if (fx> wlen 0)
+                             (fill-u8 (u8-vec-make (fx- wlen 1) 205) 0 (fx- wlen 1) 205)
+                             (u8-vec-make 0 0))))
+    (progn
+      (eq! (cat name ".sz") sz wlen)
+      (true! (cat name ".pre-canary") (all-byte? out1 0 2 171))
+      (true! (cat name ".post-canary") (all-byte? out1 (fx+ 2 wlen) (fx+ 4 wlen) 171))
+      (true! (cat name ".bytes") (slice-eq? out1 2 want 0 0 wlen))
+      (eq! (cat name ".roundtrip") (uc/utf8-validate out1 2 (fx+ 2 wlen) 0) 0)
+      (if (fx> wlen 0)
+        (let (((tight1 !u8-vec) (uc/utf8-sanitize-into tight0 0 src 0 slen flags)))
+          (true! (cat name ".room-1-untouched") (all-byte? tight1 0 (fx- wlen 1) 205)))
+        0))))
+
+;; Test Unicode Table 3-8 / WHATWG maximal-subpart U+FFFD vectors, BOM strip, and bad args.
+(def- test-sanitizer () -> i64
+  (let ((fffd (list 239 191 189)))
+    (progn
+      ;; Unicode Table 3-8: 61 F1 80 80 E1 80 C2 62 80 63 80 BF 64 -> 6 replacements
+      (check-san "tbl3-8"
+                 (list 97 241 128 128 225 128 194 98 128 99 128 191 100)
+                 0
+                 (append (list 97)
+                         (append fffd (append fffd (append fffd
+                         (append (list 98)
+                         (append fffd
+                         (append (list 99)
+                         (append fffd (append fffd (list 100)))))))))))
+      ;; Overlongs -> per-byte U+FFFD
+      (check-san "ovl2" (list 192 175) 0 (append fffd fffd))
+      (check-san "ovl3" (list 224 159 191) 0 (append fffd (append fffd fffd)))
+      (check-san "ovl4" (list 240 128 128 175) 0 (append fffd (append fffd (append fffd fffd))))
+      ;; Surrogates -> 3x U+FFFD
+      (check-san "surr-d800" (list 237 160 128) 0 (append fffd (append fffd fffd)))
+      (check-san "surr-dfff" (list 237 191 191) 0 (append fffd (append fffd fffd)))
+      ;; >U+10FFFF -> 4x U+FFFD
+      (check-san "gt-10ffff" (list 244 144 128 128) 0 (append fffd (append fffd (append fffd fffd))))
+      ;; Valid 2/3-byte prefix followed by ASCII recovery
+      (check-san "e1-80-A" (list 225 128 65) 0 (append fffd (list 65)))
+      (check-san "f1-80-A" (list 241 128 65) 0 (append fffd (list 65)))
+      (check-san "f1-80-80-A" (list 241 128 128 65) 0 (append fffd (list 65)))
+      (check-san "f1-80-A-80" (list 241 128 65 128) 0 (append fffd (append (list 65) fffd)))
+      ;; Valid passthrough & BOM strip (single leading BOM only)
+      (check-san "valid-pass" (list 65 195 169 240 159 152 128) 0 (list 65 195 169 240 159 152 128))
+      (check-san "strip-bom-one"
+                 (list 239 187 191 239 187 191 65)
+                 (uc/SAN_FLAG_STRIP_BOM)
+                 (list 239 187 191 65))
+      (check-san "strip-bom-ff" (list 239 187 191 255) (uc/SAN_FLAG_STRIP_BOM) fffd)
+      (check-san "keep-bom-ff"
+                 (list 239 187 191 255)
+                 0
+                 (append (list 239 187 191) fffd))
+      (check-san "keep-bom" (list 239 187 191 65) 0 (list 239 187 191 65))
+      ;; EF BB cut directly before BF in a larger buffer must NOT strip a BOM
+      (let* ((bom-src (bytes (list 239 187 191 65)))
+             (cut-sz (uc/utf8-sanitize-wire-size bom-src 0 2 (uc/SAN_FLAG_STRIP_BOM)))
+             ((cut-out0 !u8-vec) (fill-u8 (u8-vec-make 3 90) 0 3 90))
+             ((cut-out1 !u8-vec) (uc/utf8-sanitize-into cut-out0 0 bom-src 0 2 (uc/SAN_FLAG_STRIP_BOM))))
+        (progn
+          (eq! "san-bom-cut-sz" cut-sz 3)
+          (true! "san-bom-cut-fffd" (slice-eq? cut-out1 0 (bytes fffd) 0 0 3))))
+      ;; Bad args leave destination untouched
+      (let* ((src (wrap-ff 3 (list 65 66) 2))
+             ((dst !u8-vec) (fill-u8 (u8-vec-make 8 90) 0 8 90)))
+        (progn
+          (eq! "san-neg-sp" (uc/utf8-sanitize-wire-size src -1 5 0) -1)
+          (eq! "san-end-oob" (uc/utf8-sanitize-wire-size src 0 8 0) -1)
+          (eq! "san-sp-gt-end" (uc/utf8-sanitize-wire-size src 4 3 0) -1)
+          (eq! "san-bad-flag" (uc/utf8-sanitize-wire-size src 0 5 2) -1)
+          (let* (((d1 !u8-vec) (uc/utf8-sanitize-into dst -1 src 3 5 0))
+                 ((d2 !u8-vec) (uc/utf8-sanitize-into d1 9 src 3 5 0))
+                 ((d3 !u8-vec) (uc/utf8-sanitize-into d2 8 src 3 5 0))
+                 ((d4 !u8-vec) (uc/utf8-sanitize-into d3 0 src 3 5 2))
+                 ((d5 !u8-vec) (uc/utf8-sanitize-into d4 0 src -1 5 0)))
+            (progn
+              (true! "san-bad-untouched" (all-byte? d5 0 8 90))
+              ;; Nonzero sp + nonzero wp valid slice copy
+              (let* (((d6 !u8-vec) (uc/utf8-sanitize-into d5 4 src 3 5 0)))
+                (progn
+                  (true! "san-slice-pre" (all-byte? d6 0 4 90))
+                  (eq! "san-slice-a" (u8-vec-ref d6 4) 65)
+                  (eq! "san-slice-b" (u8-vec-ref d6 5) 66)
+                  (true! "san-slice-post" (all-byte? d6 6 8 90)))))))))))
+
+;; ============================================================================
+;; 7. Differential Parity vs `lib/unicode_mods/unicode_utf8.aln` (Fuzz)
+;; ============================================================================
+
+;; Simple deterministic xorshift32 step for reproducible differential fuzzing.
+(def- rng-next ((s i64)) -> i64
+  (let* ((s1 (fxand (fxor s (fxshl s 13)) 2147483647))
+         (s2 (fxand (fxor s1 (fxshr s1 17)) 2147483647)))
+    (fxand (fxor s2 (fxshl s2 5)) 2147483647)))
+
+;; Fill `v[0..n)` with biased UTF-8-like bytes covering ASCII, conts, leads, and edges.
+(def- gen-buf-loop ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n)
+    v
+    (let* ((s1 (rng-next seed))
+           (bucket (mod s1 8))
+           (b (cond
+                ((fx= bucket 0) (mod (fxshr s1 3) 128))
+                ((fx= bucket 1) (fx+ 128 (mod (fxshr s1 3) 64)))
+                ((fx= bucket 2) (fx+ 192 (mod (fxshr s1 3) 32)))
+                ((fx= bucket 3) (fx+ 224 (mod (fxshr s1 3) 16)))
+                ((fx= bucket 4) (fx+ 240 (mod (fxshr s1 3) 16)))
+                (t (mod (fxshr s1 3) 256)))))
+      (gen-buf-loop (u8-vec-set v i b) (fx+ i 1) n s1))))
+
+;; Verify exact parity between `utf8_checked` and `unicode_utf8` on valid/decode/sanitize.
+(def- parity-one ((v &u8-vec) (tag str)) -> i64
+  (let* ((n (u8-vec-len v))
+         (s (vec->str v 0 n))
+         (ok-new (uc/utf8-valid? v 0 n 0))
+         (ok-ref (fx= (ref/valid-to s 0 n) n))
+         (san-sz (uc/utf8-sanitize-wire-size v 0 n 0))
+         ((out !u8-vec) (uc/utf8-sanitize-into (u8-vec-make san-sz 0) 0 v 0 n 0))
+         (san-new (vec->str out 0 san-sz)))
+    (progn
+      (true! (cat tag ".valid-parity") (equal ok-new ok-ref))
+      ;; Check decode-at parity at offset 0 when non-empty
+      (if (fx> n 0)
+        (let ((d-new (uc/utf8-decode-at v 0 n))
+              (d-ref (ref/dec s 0 n)))
+          (if (fx>= d-ref 0)
+            (eq! (cat tag ".dec-eq") d-new d-ref)
+            (true! (cat tag ".dec-err") (fx< d-new 0))))
+        0)
+      ;; Sanitized output matches `unicode_utf8/sanitize` byte-for-byte and re-validates
+      (match (ref/sanitize s)
+        ((res/Ok ref-san)
+         (progn
+           (true! (cat tag ".san-parity") (equal san-new ref-san))
+           (eq! (cat tag ".san-reval") (uc/utf8-validate out 0 san-sz 0) 0)))
+        ((res/Err _) (progn (error (cat "FAIL " tag ": unexpected ref/sanitize Err")) 0))))))
+
+;; Run 500 deterministic PRNG differential fuzz cases against `unicode_utf8`.
+(def- test-parity-fuzz ((k i64) (seed i64)) -> i64
+  (if (fx>= k 500)
+    0
+    (let* ((s1 (rng-next seed))
+           (n (mod s1 33))
+           (v (gen-buf-loop (u8-vec-make n 0) 0 n s1)))
+      (progn
+        (parity-one v (cat "fuzz-" (str k)))
+        (test-parity-fuzz (fx+ k 1) s1)))))
+
+;; ============================================================================
+;; 8. Diagnostics & Zero-Alloc GC Probe
+;; ============================================================================
+
+;; Verify `utf8-err-msg` returns non-empty distinct strings for 0 and -1..-11.
+(def- test-err-msgs () -> i64
+  (let ((c 0))
+    (progn
+      (eq! "msg-0" (if (fx> (len (uc/utf8-err-msg c)) 0) 1 0) 1)
+      (true! "msg-neg1-neg2" (not (equal (uc/utf8-err-msg -1) (uc/utf8-err-msg -2))))
+      (true! "msg-neg3-neg4" (not (equal (uc/utf8-err-msg -3) (uc/utf8-err-msg -4))))
+      (true! "msg-neg5-neg6" (not (equal (uc/utf8-err-msg -5) (uc/utf8-err-msg -6))))
+      (true! "msg-neg7-neg8" (not (equal (uc/utf8-err-msg -7) (uc/utf8-err-msg -8))))
+      (true! "msg-neg9-neg10" (not (equal (uc/utf8-err-msg -9) (uc/utf8-err-msg -10))))
+      (true! "msg-neg11-unk" (not (equal (uc/utf8-err-msg -11) (uc/utf8-err-msg -99)))))))
+
+;; Zero-alloc spin loop reusing caller `meta` and `out` buffers.
+(def- probe-loop ((i i64) (n i64) (src &u8-vec) (bad &u8-vec)
+                  (meta !i64-vec) (out !u8-vec) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* (((m1 !i64-vec) (uc/utf8-validate-into src 0 (u8-vec-len src) 15 meta))
+           (rc (uc/utf8-meta-rc m1))
+           (d (uc/utf8-decode-at src 0 (u8-vec-len src)))
+           ((o1 !u8-vec) (uc/utf8-sanitize-into out 0 bad 0 (u8-vec-len bad) 0)))
+      (probe-loop (fx+ i 1) n src bad m1 o1
+                  (fx+ acc (fx+ rc (uc/utf8-decode-len d)))))))
+
+;; Steady-state zero-alloc GC probe entrypoint (0 B delta across `n` calls).
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (bytes (list 65 195 169 226 130 172 240 159 152 128 90)))
+         (bad (bytes (list 97 241 128 128 225 128 194 98 128 99 128 191 100)))
+         (sz (uc/utf8-sanitize-wire-size bad 0 (u8-vec-len bad) 0))
+         ((meta !i64-vec) (uc/utf8-meta-new))
+         ((out !u8-vec) (u8-vec-make sz 0)))
+    (probe-loop 0 n src bad meta out 0)))
+
+;; Entry point executing all conformance, boundary, policy, sanitizer, parity, and reuse checks.
+(def main () -> str
+  (progn
+    (test-valid-boundaries)
+    (test-err-cont-and-lead)
+    (test-err-overlong-surr-range)
+    (test-err-trunc-and-badcont)
+    (test-policy-flags)
+    (test-bounds-and-reuse)
+    (test-decode-at)
+    (test-sanitizer)
+    (test-parity-fuzz 0 123456789)
+    (test-err-msgs)
+    (eq! "gc-probe-1000" (gc-probe 1000) 1000)
+    "UTF8_CHECKED_OK ALL_TESTS_PASSED"))
