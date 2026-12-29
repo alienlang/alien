@@ -228,7 +228,49 @@
      (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 negq))) "offline-outbox: corrupt frame: inconsistent checkpoint")
      (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongs))) "offline-outbox: corrupt frame: inconsistent checkpoint")
      (corrupt-is (cat fresh-wal (f/ok (adml/adml-frame-encode "ADML0001" 5 1 wrongm))) "offline-outbox: corrupt frame: inconsistent checkpoint"))))
+;; At equal versions the bytewise larger value wins in either order, by its first differing byte or
+;; by length when the other value is its prefix.
+(def- wins? ((hi str) (lo str)) -> bool
+  (let ((a (mo/make-lwwentry (f/stamp 1) hi)) (b (mo/make-lwwentry (f/stamp 1) lo)))
+    (and (equal (mo/lww-entry-join a b) a) (equal (mo/lww-entry-join b a) a))))
+(def- ties () -> bool (and (wins? "aaaaabaa" "aaaaaaab") (wins? "aa" "a")))
+;; Names are checked eight bytes at a time: '~' passes and DEL fails. A leading ':' fails too.
+(def- name-edges () -> bool
+  (let ((want "offline-outbox: bad arg: device-id: 1..40 printable ASCII bytes, no ':'"))
+    (and (f/ok? (mo/mo-init "abcdefg~" 1 "ADML0001"))
+         (err-is want (mo/mo-init (cat "abcdefg" (f/one 127)) 1 "ADML0001"))
+         (err-is want (mo/mo-init ":abcdef" 1 "ADML0001")))))
+;; Acknowledging the middle operation keeps both neighbours linked for whichever ack comes next.
+(def- op-ids ((ops (list mo/QueuedOp))) -> (list str)
+  (if (null ops) nil (cons (mo/queuedop-op-id (car ops)) (op-ids (cdr ops)))))
+(def- middle-ack () -> bool
+  (let* ((st (f/push (f/push (f/push (f/fresh) "one") "two") "three")) (mid (f/ack st "two" 1)))
+    (and (equal (op-ids (mo/mo-pending-ops st)) (list "one" "two" "three"))
+         (equal (op-ids (mo/mo-pending-ops mid)) (list "one" "three"))
+         (equal (op-ids (mo/mo-pending-ops (f/ack mid "one" 2))) (list "three")))))
+;; A full queue knows a retry but refuses a new ID. A stale receive still clears quarantine.
+(def- reports () -> bool
+  (let* ((full (fill (f/fresh) 0)) (far (f/remote (f/fresh) "k" (f/stamp 9999999) "far" 101 10))
+         (stale (f/ok (mo/mo-merge-remote-lww far "k" (f/stamp 1) "x" 200 10))))
+    (and (not (cdr (f/ok (mo/mo-enqueue-op full "0" "k" "g" 1 "p"))))
+         (err-is "offline-outbox: pending outbox full" (mo/mo-enqueue-op full "new" "k" "g" 1 "p"))
+         (mo/mobileoutbox-quarantined far) (not (cdr stale))
+         (not (mo/mobileoutbox-quarantined (car stale))))))
+;; A checkpoint may span frames, but no event may precede it or interrupt it before its seal.
+(def- log-of ((op1 i64) (body1 str) (op2 i64) (body2 str)) -> str
+  (cat (f/wal (f/fresh)) (f/ok (adml/adml-frame-encode "ADML0001" op1 1 body1))
+       (f/ok (adml/adml-frame-encode "ADML0001" op2 2 body2))))
+(def- frame-order () -> bool
+  (let* ((level "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}") (seq "{\"t\":\"seq\",\"q\":1}")
+         (head "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":")
+         (none (cat head "0}")) (one (cat head "1}"))
+         (want "offline-outbox: corrupt frame: invalid checkpoint order or UTF-8"))
+    (and (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001" (log-of 5 none 3 seq)))
+         (corrupt-is (log-of 3 seq 5 none) want)
+         (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001" (log-of 5 level 5 one)))
+         (corrupt-is (log-of 5 level 3 seq) want))))
 ;; The runner checks the printed result, not just the process exit code. Code 8 was never a group here.
 ;; Deterministic runs first so its checkpoints do not sit above ceiling's warm Wasm32 old-space high-water.
 (def main () -> i64 (f/groups (13 deterministic) (1 clocks) (2 levels) (3 collisions) (4 durability) (5 malformed) (6 bounds)
-    (7 ceiling) (9 names) (10 generated) (11 strict) (12 injective) (14 mutation-gaps)))
+    (7 ceiling) (9 names) (10 generated) (11 strict) (12 injective) (14 mutation-gaps)
+    (15 ties) (16 name-edges) (17 middle-ack) (18 reports) (19 frame-order)))
