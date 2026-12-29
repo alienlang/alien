@@ -7,7 +7,7 @@
   (import audio_rt.obj_elf :as oe)
   (import bridges.leaf_suite_helpers :only (map-l))
   (import audio_rt_host_helpers :only (find-qemu find-root-at check-clang-layouts))
-  (import fuzz_ir_mods.fuzz_contracts :only (check-bounds-contract check-ir-contract check-layout-contract check-step-contract))
+  (import fuzz_ir_mods.fuzz_contracts :only (check-bounds-contract check-conv-float-positions check-cvt-huge-contract check-ir-contract check-layout-contract check-step-contract check-store-contract))
   (import fuzz_ir_mods.fuzz_emit :only (FuzzGen boundary-source compile-driver fuzz-js-drv gen-all-loop fuzzgen-a64 fuzzgen-c11 fuzzgen-wf fuzzgen-wu stimuli))
   (export run-in)
 
@@ -83,6 +83,9 @@
     (check-layout-contract)
     (check-ir-contract)
     (check-step-contract)
+    (check-store-contract)
+    (check-conv-float-positions)
+    (check-cvt-huge-contract)
     (check-bounds-contract)
     (let* ((n 24)
            (gen (gen-all-loop 0 n 314159265 tdir nil nil nil nil))
