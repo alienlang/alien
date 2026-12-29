@@ -1065,6 +1065,81 @@
       (chk "42 and 43 records" (and (fx= (sz w-42) 42) (fx= (sz w-43) 43) (parity-wire? w-42) (parity-wire? w-43)))
       (chk "42 records with a trailing byte" (dec-err-eq? (cat w-42 "z") "dns: trailing bytes after DNS message")))))
 
+;; Address records owned by the question: bit k of mask picks AAAA over A for record k, for n records.
+(def- addr-run ((mask i64) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (addr-run (fxshr mask 1) (fx- n 1)
+      (cat acc (if (fx= (fxand mask 1) 0) (mk-rr (be16 49164) 1 1 (fx+ 4294967000 n) (be32 (fx+ 3232235776 n)))
+                 (mk-rr (be16 49164) 28 1 n (cat (be32 536939960) (be32 n) (be32 0) (be32 4294967295))))))))
+
+;; Compressed encoding of m under max-bytes n gives want, and one byte less gives the cap error.
+(def- comp-cap-ok? ((m dns/DnsMessage) (want str)) -> bool
+  (let ((d (dns/dns-default-opts)) (n (len want)))
+    (and (match (dns/dns-encode-compressed-opts m (dns/dnsopts-with-max-bytes d n)) ((res/Ok w) (equal w want)) ((res/Err _) nil))
+         (match (dns/dns-encode-compressed-opts m (dns/dnsopts-with-max-bytes d (fx- n 1)))
+           ((res/Err e) (equal e "dns: encoded message exceeds max-bytes")) ((res/Ok _) nil)))))
+
+;; A reply made only of address records decodes like the slow path and encodes back to the same compressed bytes.
+(def- addr-reply-ok? ((qname str) (mask i64) (n i64)) -> bool
+  (let ((w (cat (be16 7) (be16 33152) (be16 1) (be16 n) (be32 0) qname (be16 1) (be16 1) (addr-run mask n ""))))
+    (and (parity-wire? w) (match (dns/dns-decode w) ((res/Ok m) (comp-cap-ok? m w)) ((res/Err _) nil)))))
+
+;; Runs addr-reply-ok? for every A and AAAA mix of 1..5 records.
+(def- addr-mixes-ok? ((qname str) (n i64) (mask i64)) -> bool
+  (cond ((fx> n 5) t)
+        ((fx>= mask (fxshl 1 n)) (addr-mixes-ok? qname (fx+ n 1) 0))
+        (t (and (addr-reply-ok? qname mask n) (addr-mixes-ok? qname n (fx+ mask 1))))))
+
+;; Flips every single bit of w in turn, from bit i on, and compares the fast and slow decoders.
+(def- bit-flips-ok? ((w str) (i i64)) -> bool
+  (let ((k (fxshr i 3)))
+    (if (fx>= k (len w)) t
+      (and (parity-wire? (cat (sub w 0 k) (bytes-byte (fxxor (byte w k) (fxshl 1 (fxand i 7)))) (sub w (fx+ k 1) (len w))))
+           (bit-flips-ok? w (fx+ i 1))))))
+
+;; Compares the fast and slow decoders on every prefix of w up to n bytes.
+(def- cuts-ok? ((w str) (n i64)) -> bool (if (fx< n 0) t (and (parity-wire? (sub w 0 n)) (cuts-ok? w (fx- n 1)))))
+
+;; True when both encoders report an invalid message.
+(def- both-invalid? ((m dns/DnsMessage)) -> bool
+  (let ((inv "dns: message must be a valid DnsMessage value"))
+    (and (match (dns/dns-encode m) ((res/Err e) (equal e inv)) ((res/Ok _) nil))
+         (match (dns/dns-encode-compressed m) ((res/Err e) (equal e inv)) ((res/Ok _) nil)))))
+
+;; Replies of address records only, which have direct decode and encode paths: every near miss of one A reply, all short
+;; A and AAAA mixes at exact caps, equal owner names in separate objects, and forged records.
+(def- test-address-replies ((fails (list str))) -> (list str)
+  (let* ((q3 (cat (lbl "www") (lbl "example") (lbl "com") (bytes-byte 0))) (l63 (lbl (rep "a" 63)))
+         (q255 (cat l63 l63 l63 (lbl (rep "b" 61)) (bytes-byte 0)))
+         (w1 (cat (be16 7) (be16 33152) (be16 1) (be16 1) (be32 0) q3 (be16 1) (be16 1) (addr-run 0 1 "")))
+         (m1 (res/ok-val (dns/dns-decode w1))) (h1 (dns/dnsmessage-header m1)) (r1 (car (dns/dnsmessage-answers m1)))
+         (r6 (res/ok-val (dns/dns-rr "www.example.com" 28 1 60 (res/ok-val (dns/dns-rdata-aaaa "2001:db8::1")))))
+         (q (res/ok-val (dns/dns-make-query 7 "www.example.com" 1 1)))
+         (own (lambda ((nm str)) (res/ok-val (dns/dns-rr nm 1 1 4294967001 (res/ok-val (dns/dns-rdata-a "192.168.1.1"))))))
+         (built (lambda ((nm str)) (res/ok-val (dns/dns-encode-compressed (res/ok-val (dns/dns-make-response q 0 t (list (own nm)) nil nil))))))
+         (with-rr (lambda ((rr dns/DnsRR)) (vput m1 3 (list rr)))))
+    (->> fails
+      (chk "address mixes at exact caps (3 labels)" (addr-mixes-ok? q3 1 0))
+      (chk "address mixes at exact caps (1 label, 6 labels)" (and (addr-mixes-ok? (cat (lbl "a") (bytes-byte 0)) 1 0) (addr-mixes-ok? (cat (lbl "a") (lbl "b") (lbl "c") (lbl "d") (lbl "e") (lbl "f") (bytes-byte 0)) 1 0)))
+      (chk "address mixes at exact caps (255-byte name)" (addr-mixes-ok? q255 1 0))
+      (chk "40 address records past the short-section limit" (addr-reply-ok? q3 733007751850 40))
+      (chk "root question and root owner encode as single zero bytes"
+           (match (dns/dns-decode (cat (be16 7) (be16 33152) (be16 1) (be16 1) (be32 0) (bytes-byte 0) (be16 1) (be16 1) (mk-rr (bytes-byte 0) 1 1 5 "abcd")))
+             ((res/Ok m) (match (dns/dns-encode-compressed m) ((res/Ok w) (and (fx= (len w) 32) (fx= (byte w 17) 0))) ((res/Err _) nil))) ((res/Err _) nil)))
+      (chk "root question with a pointer owner" (parity-wire? (cat (sub w1 0 12) (bytes-byte 0) (sub w1 29 (len w1)))))
+      (chk "one A reply: every bit flip" (bit-flips-ok? w1 0))
+      (chk "one A reply: every prefix" (cuts-ok? w1 (len w1)))
+      (chk "one A reply: extra byte" (and (parity-wire? (cat w1 (bytes-byte 0))) (dec-err-eq? (cat w1 "x") "dns: trailing bytes after DNS message")))
+      (chk "equal owner in its own object is a whole-name pointer" (equal (sub (built "www.example.com") 12 49) (sub w1 12 49)))
+      (chk "owner in other case is a pointer, other owner is not" (and (fx= (len (built "WWW.example.com")) 49) (fx= (len (built "www.example.org")) 64)))
+      (chk "forged one A reply: count, extra record, sections"
+           (and (both-invalid? (vput m1 1 (vput h1 2 65538))) (both-invalid? (vput m1 3 (list r1 r1))) (both-invalid? (vput m1 4 (list r1))) (both-invalid? (vput m1 5 (list r1)))
+                (both-invalid? (vput m1 3 (as-any (cons r1 7)))) (both-invalid? (vput m1 3 nil))))
+      (chk "forged one A record: type, TTL, owner, address"
+           (and (both-invalid? (with-rr (vput r1 2 1835009))) (both-invalid? (with-rr (vput r1 3 4294967296))) (both-invalid? (with-rr (vput r1 3 -1)))
+                (both-invalid? (with-rr (vput r1 1 (vput (dns/dnsrr-name r1) 1 (cat (lbl "www") "x"))))) (both-invalid? (with-rr (vput r1 4 (dns/dnsrr-rdata r6))))
+                (both-invalid? (with-rr (vput r1 4 (vput (dns/dnsrr-rdata r1) 1 "abc")))) (both-invalid? (with-rr (vput r6 4 (vput (dns/dnsrr-rdata r6) 1 "abcd")))))))))
+
 ;; Runs all fast-path oracle, boundary, forged-error-order, R3/R4/R5/R6 mutant guard, and differential fuzz checks.
 (def main () -> str
   (let ((fails (->> nil
@@ -1080,5 +1155,6 @@
                  (test-r5-enc-survivors)
                  (test-r6-final-pins)
                  (test-pointer-owners)
+                 (test-address-replies)
                  (test-diff-fuzz 0 1024))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "dns_fastpath_fuzz failed: " (car fails))))))
