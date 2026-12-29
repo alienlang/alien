@@ -157,6 +157,21 @@
   ;; Drops trailing SP and HTAB from s[lo, hi), returning immediately on non-whitespace bytes (inlines cleanly).
   (def- trim-ws ((s str) (lo i64) (hi i64)) -> i64
     (if (and (fx> hi lo) (_cu/ws-byte-p (byte s (fx- hi 1)))) (trim-ws-loop s lo (fx- hi 1)) hi))
+  ;; Scans a media-type suffix eight bytes at a time. SP xor HTAB is 41. The low bit in each lane
+  ;; selects the expected xor with SP without inter-lane carries; the highest differing byte ends the prefix.
+  (def- trim-mt-run ((s str) (lo i64) (hi i64)) -> i64
+    (let ((i (fx- hi 8)))
+      (cond ((fx< i lo) (trim-ws-loop s lo hi))
+            (t (let* ((w (bytes-u64-at s i))
+                      (bad (u64-xor (u64-xor w 2314885530818453536) (u64* (u64-and w 72340172838076673) 41))))
+                 (if (u64= bad 0) (trim-mt-run s lo i) (fx- hi (fxshr (i64-clz bad) 3))))))))
+  ;; Keeps the no-padding exit and the scalar loop for short media types. QP still uses trim-ws.
+  (def- trim-mt ((s str) (lo i64) (hi i64)) -> i64
+    (let ((j (fx- hi 1)))
+      (cond ((fx< j lo) hi)
+            ((not (_cu/ws-byte-p (byte s j))) hi)
+            ((fx< j 64) (trim-ws-loop s lo j))
+            (t (trim-mt-run s lo j)))))
   ;; Tight zero-frame 4-byte 1-branch 256B LUT token scanner with bit-6 uppercase tracking (zero SWAR false-stops on '-', '.', digits).
   (def- token-end-case ((s str) (i i64) (end i64) (up i64)) -> (values i64 bool)
     (let ((lut (mime-lut-str)))
@@ -587,7 +602,7 @@
              (let ((fm (fast-mt-parse s n)))
                (if (not (null fm)) (res/Ok fm)
                  (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
-                   (head-at s 0 (trim-ws s 0 n) -1 0)
+                   (head-at s 0 (trim-mt s 0 n) -1 0)
                    (cond ((not ok) (fail err))
                          ((or (null ps) (fx<= n 8000)) (res/Ok (make-mediatype kind subt ps)))
                          (t (mt-make kind subt ps)))))))))))
@@ -963,6 +978,16 @@
   ;; True when no parameter name holds "*", so no RFC 8187 or RFC 2231 decoding is needed.
   (def- starless? ((ps (list (pair str str)))) -> bool
     (or (null ps) (and (fx< (bytes-find-byte (car (car ps)) 0 42) 0) (starless? (cdr ps)))))
+  ;; Decodes starred parameters, checking continuation names before decoding values.
+  (def- extended-params ((ps (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (match (collect-conts ps (make-map))
+      ((res/Err e) (res/Err e))
+      ((res/Ok conts) (decode-params ps conts nil (make-map)))))
+  ;; Resolves starred parameters and checks the formatted size without reparsing the header text.
+  (def- decode-disposition ((kind str) (ps (list (pair str str)))) -> (res/Result Disposition str)
+    (match (extended-params ps)
+      ((res/Ok dps) (cd-make kind dps))
+      ((res/Err e) (res/Err e))))
   ;; Parses an RFC 6266 value with RFC 8187 ext values and RFC 2231 continuations into decoded parameters.
   (def (content-disposition-parse a) ((input a)) -> (res/Result Disposition str)
     (cond
@@ -974,10 +999,10 @@
              (cond
                ((not ok) (fail err))
                ((starless? ps) (if (or (null ps) (fx<= (len s) 8000)) (res/Ok (make-disposition kind ps)) (cd-make kind ps)))
-               (t (match (collect-conts ps (make-map))
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok conts)
-                     (match (decode-params ps conts nil (make-map)) ((res/Ok dps) (cd-make kind dps)) ((res/Err e) (res/Err e))))))))))))
+               ;; Match here so -Os can specialize the public parser's Result for callers that unpack it.
+               (t (match (extended-params ps)
+                    ((res/Ok dps) (cd-make kind dps))
+                    ((res/Err e) (res/Err e))))))))))
   ;; Builds a validated disposition; a parameter named "name*" holds a UTF-8 value emitted in RFC 8187 form.
   (def (content-disposition-new a b) ((kind a) (params b)) -> (res/Result Disposition str)
     (match (check-token kind "disposition type")
@@ -1477,22 +1502,24 @@
                                 (bind ((v2lo i64) (v2hi i64) (v2nx i64)) (fast-disp-val cd (skip-ws cd (fx+ eq2 1) end) end)
                                   (if (or (fx< v2lo 0) (fx< (skip-ws cd v2nx end) end)) (values 0 nil nil)
                                     (values 1 (sub cd v1lo v1hi) (sub cd v2lo v2hi)))))))))))))))))))
+  ;; Builds a part from decoded parameters, preferring filename* even when its value is empty.
+  (def- part-with-disposition ((hs (list (pair str str))) (ctv (? str)) (body str) (r (res/Result Disposition str))) -> (res/Result Part str)
+    (match r
+      ((res/Err e) (res/Err e))
+      ((res/Ok d)
+       (let* ((ps (disposition-params d)) (nm (assoc-str ps "name")) (ext (assoc-str ps "filename*")))
+         (res/Ok (make-part hs nm (if (not (null ext)) ext (assoc-str ps "filename")) ctv body))))))
   ;; Cold fallback for non-standard/RFC-2231/>8000B Content-Disposition headers (kept out-of-line so parts-at stays compact!).
   (def- parsed-part-slow ((hs (list (pair str str))) (cd str) (ctv (? str)) (body str) (end i64)) -> (res/Result Part str)
     (cond
       ((fx< end -1) (parsed-part-slow hs cd ctv body end))
       ((fx>= end 0)
-       (bind ((ok bool) (err str) (_pos i64) (_kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
+       (bind ((ok bool) (err str) (_pos i64) (kind str) (_subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
          (head-at cd 0 end -1 2)
          (cond ((not ok) (fail err))
                ((starless? ps) (res/Ok (make-part hs (assoc-str ps "name") (assoc-str ps "filename") ctv body)))
-               (t (parsed-part-slow hs cd ctv body -1)))))
-      (t
-       (match (content-disposition-parse cd)
-         ((res/Err e) (res/Err e))
-         ((res/Ok d)
-          (let* ((ps (disposition-params d)) (nm (assoc-str ps "name")) (fx (assoc-str ps "filename*")))
-            (res/Ok (make-part hs nm (if (not (null fx)) fx (assoc-str ps "filename")) ctv body))))))))
+               (t (part-with-disposition hs ctv body (decode-disposition kind ps))))))
+      (t (part-with-disposition hs ctv body (content-disposition-parse cd)))))
   ;; Builds a parsed part without Result wrapping on the fast path, returning (values (? Part) err); hs values are already trimmed.
   (def- parsed-part-mv ((hs (list (pair str str))) (body str)) -> (values (? Part) str)
     (let ((cd (assoc-str hs "content-disposition")) (ctv (assoc-str hs "content-type")))
