@@ -34,8 +34,10 @@
 ;;; ERR_UNSUPPORTED via cpu-miss? plus unported-verb?.
 ;;; CLI parsing and READY formatting reuse submods_daemon_cli. GPU backends
 ;;; are refused loudly and never fall back to CPU. --backend cpu --device 1
-;;; and ALIEN_ML_TF32=1 are accepted on CPU. TMPDIR with whitespace or a
-;;; missing TMPDIR fails exit 1 before staging.
+;;; and ALIEN_ML_TF32=1 are accepted on CPU. The session base is an absolute
+;;; ALIEN_ML_TMPDIR, else /dev/shm with at least 64 MiB available, else an
+;;; absolute TMPDIR, else /tmp; only the chosen base is checked for whitespace
+;;; and existence, so an unused bad TMPDIR never stops the daemon.
 
 (import cpu.rt_iface :as rt)
 (import cpu.static_dispatch :as cpud)
@@ -81,6 +83,7 @@
 (extern-c c-rename "rename" ((old c-str) (new c-str)) -> i32)
 (extern-c c-getpid "getpid" () -> i32)
 (extern-c c-getuid "getuid" () -> u32)
+(extern-c c-statvfs "statvfs" ((path c-str) (buf c-ptr)) -> i32)
 
 ;; Locked V1 line cap including LF. Matches daemon-max-line-bytes.
 (def- max-line () -> i64 16777216)
@@ -908,19 +911,32 @@
 (def- has-ws? ((v (? str))) -> bool
   (and (stringp v) (has-ws-loop v 0 (len v))))
 
-;; Check TMPDIR shape and existence. Returns an exit code or nil to continue.
-(def- check-tmpdir ((cfg d/DaemonCfg)) -> (? i64) (!fs-ro !exec !io)
-  (let ((a (d/daemoncfg-tmpdir cfg)) (b (sh/getenv "TMPDIR")))
-    (cond
-      ((has-ws? a)
-        (progn (print-err "[alien-ml-rt] ALIEN_ML_TMPDIR contains whitespace\n") 1))
-      ((has-ws? b)
-        (progn (print-err "[alien-ml-rt] TMPDIR contains whitespace\n") 1))
-      ((and (stringp a) (fx> (len a) 0) (null (sys-lstat a)))
-        (progn (print-err "[alien-ml-rt] ALIEN_ML_TMPDIR does not exist\n") 1))
-      ((and (stringp b) (fx> (len b) 0) (null (sys-lstat b)))
-        (progn (print-err "[alien-ml-rt] TMPDIR does not exist\n") 1))
-      (t nil))))
+;; Bytes available on /dev/shm via statvfs, or 0 when unavailable.
+;; Matches C rt_create_session_dir layout (f_frsize at 8, f_bavail at 32).
+(def- dev-shm-avail () -> int !ffi
+  (let ((b (c-malloc 256)))
+    (if (= b 0)
+      0
+      (let ((rc (c-statvfs "/dev/shm" b)))
+        (if (not (fx= rc 0))
+          (progn (c-free b) 0)
+          (let ((fr (ffi-read-u64 b 8)) (av (ffi-read-u64 b 32)))
+            (progn (c-free b)
+              (if (or (<= fr 0) (<= av 0))
+                0
+                (* av fr)))))))))
+
+;; Checks the one base that choose-session-base already picked, and no other directory.
+;; READY is whitespace separated, so a chosen base holding whitespace can't be announced, while a
+;; missing or whitespace TMPDIR that lost to ALIEN_ML_TMPDIR or /dev/shm is never looked at here.
+;; Returns an exit code, or nil to continue.
+(def- check-tmpdir ((base str)) -> (? i64) (!fs-ro !io)
+  (cond
+    ((has-ws? base)
+      (progn (print-err "[alien-ml-rt] session base contains whitespace\n") 1))
+    ((null (sys-lstat base))
+      (progn (print-err "[alien-ml-rt] session base does not exist\n") 1))
+    (t nil)))
 
 ;; True when n starts with the exact session prefix, trailing dot required
 ;; so alien-ml-rt-results and similar neighbours are never touched.
@@ -1007,13 +1023,14 @@
     0
     (progn (sweep-one base (car entries)) (sweep-base-loop base (cdr entries) (fx+ n 1)))))
 
-;; Bases to sweep: /tmp, /dev/shm, TMPDIR, ALIEN_ML_TMPDIR.
+;; Bases to sweep: /tmp, /dev/shm, and TMPDIR and ALIEN_ML_TMPDIR where they are absolute. A relative value counts as
+;; unset, so it never names a directory below the working directory.
 (def- sweep-bases ((cfg d/DaemonCfg)) -> (list str) (!exec)
   (let ((a (d/daemoncfg-tmpdir cfg))
       (b (sh/getenv "TMPDIR")))
     (let* ((bases (list "/tmp" "/dev/shm"))
-        (bases (if (and (stringp a) (fx> (len a) 0)) (cons a bases) bases)))
-      (if (and (stringp b) (fx> (len b) 0)) (cons b bases) bases))))
+        (bases (if (d/absolute-path-p a) (cons (or a "") bases) bases)))
+      (if (d/absolute-path-p b) (cons (or b "") bases) bases))))
 
 ;; Sweep every base once, before staging, like C rt_sweep_stale_dirs.
 (def- sweep-stale-dirs ((cfg d/DaemonCfg)) -> i64 (!ffi !fs-ro !exec)
@@ -1027,7 +1044,7 @@
 
 ;; Accept TF32 on CPU and never let a pool warning bypass checks.
 (def- serve-cpu ((cfg d/DaemonCfg)) -> i64 (!actors !ffi !try !fs !fs-ro !exec !io)
-  (let ((bad (check-tmpdir cfg)))
+  (let* ((base (session-base cfg)) (bad (check-tmpdir base)))
     (if (not (null bad))
       bad
       (let ((warn (d/daemoncfg-pool-env-warning cfg)))
@@ -1039,15 +1056,13 @@
                 (if (fx< sfd 0)
                   (progn (print-err "[alien-ml-rt] failed to set up signal handling\n") 1)
                   (progn (sweep-stale-dirs cfg)
-                    (serve-staged cfg sfd)))))))))))
+                    (serve-staged cfg sfd base)))))))))))
 
-;; Choose the base directory for a session: cfg tmpdir, else TMPDIR, else /tmp.
-(def- session-base ((cfg d/DaemonCfg)) -> str !exec
-  (let ((a (d/daemoncfg-tmpdir cfg)) (b (sh/getenv "TMPDIR")))
-    (cond
-      ((and (stringp a) (fx> (len a) 0)) a)
-      ((and (stringp b) (fx> (len b) 0)) b)
-      (t "/tmp"))))
+;; Measures /dev/shm once and lets the pure selector pick the session base from that reading.
+;; The result travels to serve-staged unchanged, so validation and staging can never disagree
+;; when free space crosses the threshold between two readings.
+(def- session-base ((cfg d/DaemonCfg)) -> str (!ffi !exec)
+  (d/choose-session-base (dev-shm-avail) (d/daemoncfg-tmpdir cfg) (sh/getenv "TMPDIR")))
 
 ;; Generate a short fixed-width 8-char hex nonce from getentropy for staging
 ;; uniqueness. Always 8 lowercase hex chars (4 bytes) so a 64-70 char TMPDIR
@@ -1096,11 +1111,11 @@
           (staging-try base (staging-nonce)))))))
 
 ;; Create the staged session dir under the chosen base and serve it.
-(def- serve-staged ((cfg d/DaemonCfg) (sfd i64)) -> i64 (!actors !ffi !try !fs !fs-ro !exec !io)
-  (let* ((base (session-base cfg))
-      (staged (create-staged-dir base)))
+(def- serve-staged ((cfg d/DaemonCfg) (sfd i64) (base str)) -> i64 (!actors !ffi !try !fs !fs-ro !exec !io)
+  (let ((staged (create-staged-dir base)))
     (if (or (null (car staged)) (fx< (cdr staged) 0))
-      (progn (if (fx>= sfd 0) (c-close sfd) nil) 1)
+      (progn (print-err "[alien-ml-rt] session dir failed\n")
+        (if (fx>= sfd 0) (c-close sfd) nil) 1)
       (let* ((dir (car staged))
           (sock (cat (or dir "") "/rt.sock")))
         (if (fx> (len sock) 107)

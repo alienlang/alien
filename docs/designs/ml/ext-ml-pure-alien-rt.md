@@ -250,7 +250,14 @@ Large families split into topic folders named after the family, so `cuda/` doesn
   `--backend cpu --device 1` and `ALIEN_ML_TF32=1` are accepted, a malformed
   `ALIEN_ML_CU_POOL_MAX_MB` warns without bypassing checks, at most `253` args per line (`256` tokens
   with the V1 header) for standard verbs including `CKPT_LOAD`, and up to `4096` tokens for `CKPT_SAVE`
-  (300+ tensors), and `TMPDIR` with whitespace or a missing path exits `1` before mkdir.
+  (300+ tensors). The session directory follows one fixed order: an absolute `ALIEN_ML_TMPDIR` wins
+  first, because it's the daemon's explicit override; otherwise `/dev/shm` when `statvfs` reports at
+  least `64` MiB (`67108864` bytes) available, which is C's rule; then an absolute `TMPDIR`; and finally
+  `/tmp`. Relative and empty environment values count as unset. The daemon validates only the directory
+  it chose, so a missing or whitespace `TMPDIR` can't stop a start that `ALIEN_ML_TMPDIR` or a roomy
+  `/dev/shm` already settled, while whitespace or a missing path in the chosen base still exits `1`
+  before mkdir. When staging the session directory itself fails, the daemon prints `session dir failed`
+  and exits `1`, as C does.
   The builder still names one missing entry point, `bridge/libalien_ml_rt_exports.aln`, and fails closed without it, so the shared artifact still does not build today.
 - In `core/`: `core/checked_size.aln`, `core/path_guard.aln`, `core/state_anchor.als`, `core/dlpack_deleter.als`,
   `core/sigbus_guard.als`, and the other modules section 3.3 names. The Typed Alien-S objects land in Phase 1,

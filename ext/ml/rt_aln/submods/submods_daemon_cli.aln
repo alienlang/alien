@@ -71,7 +71,7 @@
     daemon-max-verb-bytes daemon-listen-backlog daemon-socket-mode
     daemon-session-dir-mode daemon-shm-default-cap daemon-exact-policy daemon-standalone-policy
     daemon-exact-transport daemon-parse-cli daemon-parse-standalone-cli daemon-help-text
-    daemon-version-text daemon-parse-bounded-u64 daemon-sock-path-ok
+    daemon-version-text daemon-parse-bounded-u64 absolute-path-p choose-session-base daemon-sock-path-ok
     daemon-ready-line daemon-backend-failure daemon-empty-session daemon-empty-endpoint
     daemon-ok-reply daemon-err-reply daemon-verb-ok daemon-parse-header daemon-clean-wire
     daemon-fmt-ok daemon-fmt-err daemon-capture-note daemon-frame-new daemon-frame-feed
@@ -404,6 +404,20 @@
              ((res/Err e) (res/Err e))
              ((res/Ok spec) (res/Ok (make-daemonstandalone 'serve c spec)))))))))
 
+  ;; True only for a non-empty absolute path, as in C's tmp[0] == '/' test. Relative and empty
+  ;; environment values count as unset, so the socket path in READY always stays absolute.
+  (def absolute-path-p ((path (? str))) -> bool
+    (and (stringp path) (fx> (len path) 0) (fx= (byte path 0) 47)))
+  ;; Picks the session base and nothing else; the caller measures /dev/shm and validates only the result.
+  ;; An absolute ALIEN_ML_TMPDIR always wins, because it's the daemon's explicit override. Otherwise C's
+  ;; rule applies: /dev/shm at 64 MiB (67108864 bytes) or more available, else an absolute TMPDIR, else /tmp.
+  (def choose-session-base
+      ((free-bytes int) (alien-ml-tmpdir (? str)) (tmpdir (? str))) -> str
+    (cond
+      ((absolute-path-p alien-ml-tmpdir) (or alien-ml-tmpdir ""))
+      ((>= free-bytes 67108864) "/dev/shm")
+      ((absolute-path-p tmpdir) (or tmpdir ""))
+      (t "/tmp")))
   ;; sockaddr_un needs a terminating NUL, so equality with its capacity is already too long.
   (def daemon-sock-path-ok ((policy DaemonPolicy) (path str)) -> bool
     (and (fx> (len path) 0) (fx< (len path) (daemonpolicy-sun-path-cap policy))))
