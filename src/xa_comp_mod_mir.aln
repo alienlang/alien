@@ -1515,7 +1515,7 @@
       (label "rt_peer_buckets") (zero-bytes 2048) (label "rt_conn_pend") (zero-bytes 2048) (label "rt_hs_slots") (zero-bytes 256)
       (label "rt_unix_fd_tab") (zero-bytes 32768) (label "rt_shm_tab") (zero-bytes 2048)
       (label "rt_proc_tab") (zero-bytes 2048) (label "rt_mmap_tab") (zero-bytes 8208) (label "rt_uring_tab") (zero-bytes 8208)
-      (label "rt_slab_pool") (zero-bytes 544)
+      (label "rt_slab_pool") (zero-bytes 144)
       (xa-air-m4b-rt-otel-bss-onto otel-p)
       (xa-air-m4b-rt-shani-onto live-lbls) (align8))
     xa-air-m4b-rt-data-scalars

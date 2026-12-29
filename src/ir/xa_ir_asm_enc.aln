@@ -2126,7 +2126,7 @@
 ;; initialized records, or members of a range traversed through start/end labels.
 (def- xa-rt-bss-buffer-p (lbl)
   (xa-set-has lbl
-    " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_slab_pool rt_otel_bss xa_qs_cells "))
+    " rt_actor_buckets rt_pool_l0_inline_job rt_pool_l1_inline_job rt_peer_buckets rt_conn_pend rt_hs_slots rt_unix_fd_tab rt_shm_tab rt_proc_tab rt_mmap_tab rt_uring_tab rt_pal_futex_table rt_lib_init_errbuf rt_lib_leaf_gate rt_lib_pool_thr rt_lib_fork_state rt_slab_pool rt_otel_bss xa_qs_cells "))
 ;; Recognize an optional alignment before the next object in either target's data IR.
 (def- xa-rt-bss-next-label-p (forms label-op)
   (let ((op (caar forms)))
@@ -2135,17 +2135,27 @@
              (eq (car (cadr forms)) label-op)))))
 ;; Collect NOBITS offsets without encoding zero bytes. Only remove whole aligned-size runs,
 ;; so every remaining directive sees the same offset modulo the strongest data alignment (16).
+;; `rt_lib_fork_state` (56 B, 8-aligned atomics, first record at +32 via the single `fs` base
+;; + immediate offset, zero extra relocations) is the one exception: it sits after every `align16`
+;; RT `.bss` buffer at the end of the runtime tail on ELF/Mach-O/`--emit-lib-rt` (on Windows COFF the
+;; 8 KiB Win32 futex table follows it instead); `xa_qs_cells` user data can follow in the same
+;; split (padded to 16) and the separate user-split base is aligned after the runtime end, so a
+;; future `align16` buffer always lands `0 mod 16` on every target (ELF, Mach-O, `--emit-lib-rt`, COFF).
 (def- xa-rt-bss-split-loop (forms label-op zero-op acc size labels)
   (if (null forms)
     (cons (reverse acc) (cons size (reverse labels)))
     (let* ((f (car forms))
            (rem (cdr forms))
            (z (car rem))
-           (n (if (and (eq (car f) label-op) (eq (car z) zero-op)) (nth 1 z) 0)))
-      (if (and (fx> n 0) (fx= (fxand n 15) 0) (xa-rt-bss-buffer-p (nth 1 f))
+           (n (if (and (eq (car f) label-op) (eq (car z) zero-op)) (nth 1 z) 0))
+           (is-fork (and (fx> n 0) (equal (nth 1 f) "rt_lib_fork_state")))
+           (at-size (if (and (not is-fork) (not (fx= (fxand size 15) 0))) (fx+ size (xa-align16-pad size)) size)))
+      (if (and (fx> n 0) (or (fx= (fxand n 15) 0)
+                           (and is-fork (fx= (fxand n 7) 0)))
+               (xa-rt-bss-buffer-p (nth 1 f))
                (not (eq (caar acc) label-op)) (xa-rt-bss-next-label-p (cdr rem) label-op))
-        (xa-rt-bss-split-loop (cdr rem) label-op zero-op acc (fx+ size n)
-          (cons (cons (nth 1 f) size) labels))
+        (xa-rt-bss-split-loop (cdr rem) label-op zero-op acc (fx+ at-size n)
+          (cons (cons (nth 1 f) at-size) labels))
         (xa-rt-bss-split-loop rem label-op zero-op (cons f acc) size labels)))))
 ;; Partition the runtime data IR before layout, returning (file-forms bss-size . bss-label-offsets).
 (def xa-rt-bss-split (forms label-op zero-op) (xa-rt-bss-split-loop forms label-op zero-op nil 0 nil))

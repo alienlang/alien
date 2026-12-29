@@ -675,6 +675,157 @@
                    (str (car iwc)) " B loop=" (str (cdr iwc)) " vs O2=" (str (car io2)) " B loop=" (str (cdr io2)) ")")
         (and (fx> (car iwc) 0) (cdr iwc) (not (cdr io2)) (fx< (car iwc) (car io2)))))))
 
+;; R3 regression guard for `comp-a64-lib-data-24b` (R2 Medium M1: a separate `.bss` symbol added 2
+;; relocations, growing unchanged `-Os --lib` objects and `leaf.rela`): the 56 B `rt_lib_fork_state`
+;; (first record at +32 via the single `fs` base + immediate offset, zero extra relocations) stays
+;; prunable in `.bss` after every `align16` RT buffer; `xa_qs_cells` user data can follow (padded to 16,
+;; separate user split stays aligned). Final `--lib` objects keep `.data`, `.rela.text` and total size at
+;; or below the parent, `--acr --lib` `.bss` stays pruned, and Apple `rt_pal_futex_table` stays `0 mod 16`.
+(def- os-lib56-parse-dec ((s str) (i i64) (acc i64) (any bool)) -> i64
+  (if (fx>= i (len s))
+    (if any acc -1)
+    (let ((c (char-code-at s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (os-lib56-parse-dec s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (any acc)
+        (t (os-lib56-parse-dec s (fx+ i 1) acc nil))))))
+
+(def- os-lib56-off-after ((s str) (pat str)) -> i64
+  (let ((p (string-find s pat 0)))
+    (if (fx< p 0) -1
+      (os-lib56-parse-dec s (fx+ p (len pat)) 0 nil))))
+
+(def- os-lib56-sec-size-loop ((lines (list str)) (sec str)) -> i64
+  (if (null lines) -1
+    (let ((toks (s/split-ws (car lines))))
+      (if (and (fx>= (len toks) 7) (equal (nth 2 toks) sec))
+        (os-parse-hex (nth 6 toks) 0 0)
+        (os-lib56-sec-size-loop (cdr lines) sec)))))
+
+(def- os-lib56-sec-size ((rs str) (sec str)) -> i64
+  (os-lib56-sec-size-loop (s/split-lines rs) sec))
+
+(def- os-lib56-sec-align-loop ((lines (list str)) (sec str)) -> i64
+  (if (null lines) -1
+    (let ((toks (s/split-ws (car lines))))
+      (if (and (fx>= (len toks) 12) (equal (nth 2 toks) sec))
+        (os-lib56-parse-dec (nth 11 toks) 0 0 nil)
+        (os-lib56-sec-align-loop (cdr lines) sec)))))
+
+(def- os-lib56-sec-align ((rs str) (sec str)) -> i64
+  (os-lib56-sec-align-loop (s/split-lines rs) sec))
+
+(def- os-lib56-sym-val-loop ((lines (list str)) (sym str)) -> i64
+  (if (null lines) -1
+    (let ((toks (s/split-ws (car lines))))
+      (if (and (fx>= (len toks) 8) (equal (nth 7 toks) sym))
+        (os-parse-hex (nth 1 toks) 0 0)
+        (os-lib56-sym-val-loop (cdr lines) sym)))))
+
+(def- os-lib56-sym-val ((rs str) (sym str)) -> i64
+  (os-lib56-sym-val-loop (s/split-lines rs) sym))
+
+(def- os-lib56-sym-size-loop ((lines (list str)) (sym str)) -> i64
+  (if (null lines) -1
+    (let ((toks (s/split-ws (car lines))))
+      (if (and (fx>= (len toks) 8) (equal (nth 7 toks) sym))
+        (os-lib56-parse-dec (nth 2 toks) 0 0 nil)
+        (os-lib56-sym-size-loop (cdr lines) sym)))))
+
+(def- os-lib56-sym-size ((rs str) (sym str)) -> i64
+  (os-lib56-sym-size-loop (s/split-lines rs) sym))
+
+(def- os-lib56-sym-ndx-loop ((lines (list str)) (sym str)) -> i64
+  (if (null lines) -1
+    (let ((toks (s/split-ws (car lines))))
+      (if (and (fx>= (len toks) 8) (equal (nth 7 toks) sym))
+        (os-lib56-parse-dec (nth 6 toks) 0 0 nil)
+        (os-lib56-sym-ndx-loop (cdr lines) sym)))))
+
+(def- os-lib56-sym-ndx ((rs str) (sym str)) -> i64
+  (os-lib56-sym-ndx-loop (s/split-lines rs) sym))
+
+(def- os-check-lib-data-24b-r3 ((dir str) (alien str) (comp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pal (os-run (list comp "--call" "xa-be-a64-rt-data-pal" "--args" "(t)")))
+         (pf (string-find pal "rt_pal_futex_table" 0))
+         (pk (string-find pal "rt_lib_fork_state" 0))
+         (pk2 (string-find pal "rt_lib_fork_first_rec" 0))
+         (syn (os-run (list comp "--call" "xa-rt-bss-split" "--args"
+                              "(((lbl \"a\") (zeros 16) (align16) (lbl \"rt_pal_futex_table\") (zeros 32) (align8) (lbl \"rt_lib_fork_state\") (zeros 56)) lbl zeros)")))
+         (fk56 (string-find syn "(zeros 56)" 0))
+         (fk32 (string-find syn "(zeros 32)" 0))
+         (foff (os-lib56-off-after syn "rt_pal_futex_table\" . "))
+         (koff (os-lib56-off-after syn "rt_lib_fork_state\" . "))
+         (syn2 (os-run (list comp "--call" "xa-rt-bss-split" "--args"
+                               "(((lbl \"a\") (zeros 16) (align16) (lbl \"rt_pal_futex_table\") (zeros 32) (align8) (lbl \"rt_lib_fork_state\") (zeros 56) (align16) (lbl \"xa_qs_cells\") (zeros 32)) lbl zeros)")))
+         (qoff (os-lib56-off-after syn2 "xa_qs_cells\" . ")))
+    (os-chk "M1: no separate rt_lib_fork_first_rec symbol in AArch64 PAL IR (single base + offset, zero relocs)"
+      (fx< pk2 0))
+    (os-chk "M1: xa-rt-bss-split moves 56 B rt_lib_fork_state to .bss (no (zeros 56) left in file forms)"
+      (fx< fk56 0))
+    (os-chk "M1: synthetic split also moves the 32 B futex stand-in to .bss (no (zeros 32) left)"
+      (fx< fk32 0))
+    (os-chk "M2: xa-be-a64-rt-data-pal (apple) places rt_lib_fork_state after rt_pal_futex_table"
+      (and (fx>= pf 0) (fx>= pk 0) (fx< pf pk)))
+    (os-chk (cat "M2: synthetic split keeps rt_pal_futex_table 0 mod 16 (off=" (str foff) ")")
+      (and (fx>= foff 0) (fx= (fxand foff 15) 0)))
+    (os-chk (cat "M1: synthetic fork-state offset is 8-aligned for atomics (off=" (str koff) ")")
+      (and (fx>= koff 0) (fx= (fxand koff 7) 0)))
+    (os-chk (cat "M2: xa_qs_cells can follow the 56 B record padded to 16 (off=" (str qoff) ")")
+      (and (fx>= qoff 0) (fx= (fxand qoff 15) 0)))
+    (let ((re (os-tool '("readelf" "llvm-readelf") '("/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf"))))
+      (if (null re) (progn (print "  [SKIP] R3 final-object .data/.rela/.bss checks (no readelf/llvm-readelf)") t)
+        (let* ((o (cat dir "/lib56_pc.o"))
+               (_ (os-run (list alien "-Os" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
+                                      "--lib-dir" "lib" "--target" "aarch64-linux-android"
+                                      "--file" "tests/multi_target/fixtures/leaf_cabi/pc.aln" "--out-obj" o)))
+               (rs (os-run (list re "-S" "-W" o)))
+               (dsz (os-lib56-sec-size rs ".data"))
+               (rsz (os-lib56-sec-size rs ".rela.text"))
+               (tot (sh/file-size o))
+               (syms (os-run (list re "-s" "-W" o)))
+               (fval (os-lib56-sym-val syms "rt_lib_fork_state"))
+               (fndx (os-lib56-sym-ndx syms "rt_lib_fork_state"))
+               (ffirst (string-find syms "rt_lib_fork_first_rec" 0))
+               (gval (os-lib56-sym-val syms "rt_lib_leaf_gate"))
+               (gndx (os-lib56-sym-ndx syms "rt_lib_leaf_gate"))
+               (balign (os-lib56-sec-align rs ".bss")))
+          (os-chk (cat "M1: pc -Os --lib .data <= 392 B (R2 win intact, got " (str dsz) ")")
+            (and (fx>= dsz 0) (fx<= dsz 392)))
+          (os-chk (cat "M1: pc -Os --lib .rela.text <= parent 12024 B (got " (str rsz) ")")
+            (and (fx>= rsz 0) (fx<= rsz 12024)))
+          (os-chk (cat "M1: pc -Os --lib total obj <= parent 100584 B (got " (str tot) ")")
+            (<= tot 100584))
+          (os-chk "M1: final pc object has no separate rt_lib_fork_first_rec symbol"
+            (fx< ffirst 0))
+          (os-chk (cat "M1: final rt_lib_fork_state lives in .bss (ndx 3) 0 mod 16 (val=" (str fval) ")")
+            (and (fx= fndx 3) (fx>= fval 0) (fx= (fxand fval 15) 0)))
+          (os-chk (cat "M1: final rt_lib_leaf_gate lives in .bss (ndx 3) 0 mod 8 (val=" (str gval) ")")
+            (and (fx= gndx 3) (fx>= gval 0) (fx= (fxand gval 7) 0)))
+          (os-chk (cat "M1: 16 B leaf gate ends where fork state begins (gval=" (str gval) " fval=" (str fval) ")")
+            (and (fx>= gval 0) (fx>= fval 0) (fx= (fx+ gval 16) fval)))
+          (os-chk (cat "M1: final .bss section alignment keeps 8-byte atomics safe (align=" (str balign) ")")
+            (fx>= balign 8))
+          (let* ((lo (cat dir "/lib56_leaf.o"))
+                 (_l (os-run (list alien "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"
+                                          "--lib-dir" "lib" "--target" "aarch64-linux"
+                                          "--file" "bench/leaf_cabi/kernels.aln" "--out-obj" lo)))
+                 (lrs (os-run (list re "-S" "-W" lo)))
+                 (ldsz (os-lib56-sec-size lrs ".data"))
+                 (lrsz (os-lib56-sec-size lrs ".rela.text")))
+            (os-chk (cat "M1: leaf -O2 --lib .data <= 736 B (got " (str ldsz) ")")
+              (and (fx>= ldsz 0) (fx<= ldsz 736)))
+            (os-chk (cat "M1: leaf -O2 --lib .rela.text <= parent 11160 B (got " (str lrsz) ")")
+              (and (fx>= lrsz 0) (fx<= lrsz 11160)))
+            (let* ((ao (cat dir "/lib56_acr.o"))
+                   (_a (os-run (list alien "-O2" "--acr" "--lib" "--lib-dir" "lib" "--target" "aarch64-linux"
+                                            "--file" "tests/multi_target/fixtures/leaf_cabi/pc.aln" "--out-obj" ao)))
+                   (ars (os-run (list re "-S" "-W" ao)))
+                   (absz (os-lib56-sec-size ars ".bss")))
+              (os-chk (cat "M1: --acr --lib pruned .bss is 29560 B (R4 base 29504 + live 56 B fork state, got " (str absz) ")")
+                (fx= absz 29560)))))))))
+
 ;; Count the exact little-endian encoding of `str x16, [x28, #216]` at instruction boundaries.
 (def- os-mv-publish-loop ((b str) (p i64) (end i64) (acc i64)) -> i64
   (if (fx> (fx+ p 4) end) acc
@@ -1401,6 +1552,7 @@
          (dir (sh/mktemp-dir "a64-os-size-tramp")))
     (print "=== AArch64 -Os Code-Size & Outlined Trampoline Suite ===")
     (os-check-direct-pass-gates dir alien comp)
+    (os-check-lib-data-24b-r3 dir alien comp)
     (os-check-a64-tramps dir alien nm)
     (os-check-leaf-and-standalone dir alien nm)
     (os-check-ptw-and-shrink dir alien nm)

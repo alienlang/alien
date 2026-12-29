@@ -1132,11 +1132,14 @@
   ))
 
 ;; Bounded process-wide large-slab reuse pool: intrusive list with one entry per slab size (<= 64 groups), guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
-;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head, [32]=ngroups (<= 64),
+;; Layout of rt_slab_pool (144 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head, [32]=ngroups (<= 64),
 ;; [40]=bytes of the one oversized slab outside `cap`, or 0 (inside exclusively owned dead slabs: [m+0]=next group,
 ;; [m+8]=bytes, [m+24]=prev_same, [m+32]=tail_same on group head, [m+40]=next_same),
 ;; [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get),
 ;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1, and by rt_lib_do_init in --lib builds).
+;; Only bytes [0,136) are ever touched (highest live word at [128,136)); the former 408 B tail [136,544) held no
+;; inline group array (groups are heap slabs on the intrusive list) and is removed. 144 stays 0 mod 16 and the
+;; 400 B cut is 0 mod 16, so every later `.bss` offset keeps its alignment.
 ;; cnt is strictly bounded (<=2400, <=72 MiB single-thread/--lib/apple + 1 oversized slot <=128 MiB, <=193 MiB static multicore).
 ;; The list holds <= 64 distinct size groups, most recently freed size in front; same-size slabs form a doubly-linked
 ;; chain behind their group head (LIFO pop on take for cache warmth, O(1) FIFO pop at tail_same on cap eviction).

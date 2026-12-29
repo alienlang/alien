@@ -319,9 +319,11 @@
 ;;   rt_proc_lock, rt_mmap_tab, rt_uring_tab, rt_d_sslot_hdr, bit 3 of rt_ext_bytes_state, the ext-bytes registry (+16),
 ;;   rt_d_ffi_slab_state, rt_perm_lock, rt_slab_pool, rt_otel_bss (+320), and the 64 Darwin futex buckets.
 ;; The only other lock that the child can need, the monitor lock (+48) of the forking thread's own actor, is reset there.
-;; `rt_lib_fork_state`: +0 lifecycle lock, +8 registered (2: the image also stays loaded for good), +16 thread inside the
-;; bracket, +24 L0 scratch whose slab lock the bracket holds, +32 first record of a registering thread: its kernel thread
-;; id or 0 (+0), the next record (+8) and its step (+16): 0 new, 1 warming up malloc, 2 inside pthread_atfork.
+;; `rt_lib_fork_state` (56 bytes, NOBITS via `xa-rt-bss-split`, 8-aligned atomics): +0 lifecycle lock, +8 registered
+;; (2: the image also stays loaded for good), +16 thread inside the bracket, +24 L0 scratch whose slab lock the
+;; bracket holds, +32 first record of a registering thread: its kernel thread id or 0 (+0), the next record (+8)
+;; and its step (+16): 0 new, 1 warming up malloc, 2 inside pthread_atfork. The record is addressed as the single
+;; `fs` base + immediate 32, so no separate symbol and zero extra relocations.
 
 ;; Prepend one statement per lock of `locks` (names, or address forms) to the reversed list `acc`, and return the list in
 ;; order. A statement takes its lock when the variable `op` is 0, else releases it.

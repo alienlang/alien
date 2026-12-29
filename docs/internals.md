@@ -867,9 +867,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1668)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1671)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1681) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1684) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -884,7 +884,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Programs whose
   startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program,
   or 4+ MiB of constants) prefault growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1729)); on Linux x86-64/AArch64, bulk
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1732)); on Linux x86-64/AArch64, bulk
   virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L316)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
   via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
@@ -906,7 +906,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   (`64 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1147): normal cap of 2400 slabs /
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1150): normal cap of 2400 slabs /
   `<= 72 MiB` single-threaded (and `--lib`/Apple), mixed cap `<= 128 MiB` when holding at most one oversized
   slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 2400 slabs / `<= 193 MiB` static
   multicore when `rt_pool_nworkers > 0`, whatever their sizes. The list holds at most 64 distinct size groups
@@ -920,7 +920,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   static Path C major GC after a `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap
   (`72 MiB` single-threaded, `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS
   major sweep does not perform that drain), or Linux/Apple `ENOMEM` for valid sizes).
-  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1185) allocates non-moving slabs
+  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1188) allocates non-moving slabs
   directly both for `pmap-vec` workers (`64 KiB..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE` so parallel workers fault under per-VMA locks without `mmap_lock`
   serialization or sparse RSS blowup, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take` in
@@ -1034,8 +1034,8 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 
 Outside sandboxes, [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) is arbitrarily nestable (`TC+320 == 3`) on both targets (the x86-64 unwind trampoline in [`src/xa_comp_mod.aln`](../src/xa_comp_mod.aln), AArch64 in [`src/be/a64/xa_be_a64.aln`](../src/be/a64/xa_be_a64.aln)), coordinated with the runtime's sandbox/unwind layer ([`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)):
 
-- **Per-frame TC save/restore**: Each [`rt_b_xa_try`](../src/be/a64/xa_be_a64_prog_a.aln#L373) frame stack-saves and restores the enclosing unwind and runtime slots on both normal return and error catch:
-  - Trap and unwind slots: `TC+320` (active trap/sandbox mode), `TC+344..392` (host `fp`/`sp`, unwind target [`rt_try_catch`](../src/be/a64/xa_be_a64_prog_a.aln#L417), and callee-saved register slots), `TC+208`/`TC+224` (`catch-return` barrier chain), `TC+496` (capability mask), and `TC+504` (stack red-zone limit).
+- **Per-frame TC save/restore**: Each [`rt_b_xa_try`](../src/be/a64/xa_be_a64_prog_a.aln#L378) frame stack-saves and restores the enclosing unwind and runtime slots on both normal return and error catch:
+  - Trap and unwind slots: `TC+320` (active trap/sandbox mode), `TC+344..392` (host `fp`/`sp`, unwind target [`rt_try_catch`](../src/be/a64/xa_be_a64_prog_a.aln#L422), and callee-saved register slots), `TC+208`/`TC+224` (`catch-return` barrier chain), `TC+496` (capability mask), and `TC+504` (stack red-zone limit).
   - Sandbox and JIT slots: `TC+63400` (sandbox [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sorter pointer) and `TC+63408` (per-try JIT arena chain stop pointer).
   - Arena and GC slots: `TC+65496` (arena stack top, unwound on error via [`rt_arena_unwind_to`](../src/air/rt/xa_air_rt_core.aln#L325)) and `TC+65528` / `TC+69656..69696` (evacuation budget & parallel-job tracking).
 - **GC-safe callee-saved root reload**: Because allocations or Cheney collections may run inside the `xa-try` thunk before an error unwinds, the catch path reloads GC-updated callee-saved roots from the rooted `rt_b_xa_try` stack frame rather than relying on stale pre-call register copies.
