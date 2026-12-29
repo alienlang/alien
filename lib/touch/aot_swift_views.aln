@@ -686,8 +686,8 @@ fileprivate struct `LazyRowCell: View {\n  let store: `Store\n  let listId: Swif
                                          expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me)\n          }\n        }\n      ))
       Group { if tgTitle.isEmpty { tg.labelsHidden() } else { tg } }\n      .disabled(!tgEnabled)\n" "")
                 (if (nf/mf-has-vnode? mf 11) "    case 11: Spacer()\n" "")
-                (if has-nat "    case 12:\n      let nkind = Self.strProp(vn, 108); let ncfg = Self.strProp(vn, 109)\n      nativeSlot.makeNativeView(kind: nkind, config: ncfg, wireId: wireId) { code, payload in
-        if let hid = Self.handlerOf(vn, 18) {\n          store.dispatchNativeEvent(wireId: wireId, handlerId: hid, code: code, payload: payload, viewEpoch: ve,
+                (if has-nat "    case 12:\n      let nkind = Self.strProp(vn, 108); let ncfg = Self.strProp(vn, 109)\n      nativeSlot.makeNativeView(kind: nkind, config: ncfg, wireId: wireId) { code, a1, a2, payload in
+        if let hid = Self.handlerOf(vn, 18) {\n          store.dispatchNativeEvent(wireId: wireId, handlerId: hid, code: code, arg1: a1, arg2: a2, payload: payload, viewEpoch: ve,
                                     expectedRev: nil, expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me)\n        }\n      }\n" "")
                 "    default: EmptyView()\n    }\n"
                 (if has-slide "    }\n" "")

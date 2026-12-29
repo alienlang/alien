@@ -198,7 +198,7 @@
          "      if let mg = mountGen ?? self.active" short "MountGen[" id-var "] { self.observed" short
          "MountGen[" id-var "] = mg }\n      if let prev = self." rep-field "[" id-var "], prev == clamped { return }\n"
          pre-apply "      let ve = self.snapshot.viewEpoch\n      let rc = self.applyRecords([" app-name
-         "Runtime.AmEvRec(kind: 6, targetNodeId: " target-id ", handlerId: handlerId,\n        timestampMs: 0, arg0: clamped, arg1: 0, arg1U: 0, arg2: "
+         "Runtime.AmEvRec(kind: 6, targetNodeId: " target-id ", handlerId: handlerId,\n        arg0: clamped, arg1: 0, arg1U: 0, arg2: "
          arg2-expr ",\n        arg3U: ve, arg4U: " arg4-expr ", auxSeq: " aux-expr ", strBytes: [])], flags: 0, bumpMount: false)\n      if rc == "
          app-name "Runtime.AmStatus.ok {\n        if clearPending {\n          if let pj = self.pending" short
          "Jump.removeValue(forKey: " id-var "), pj.jumpSeq > (self.lastApplied" short "JumpSeq[" id-var
@@ -222,7 +222,7 @@
            "    let ve = viewEpoch ?? snapshot.viewEpoch\n"
            "    let binc = expectedBindInc ?? (rowInstanceId.flatMap { rowMounts[$0]?.nodeBindInc[wireId] } ?? baseBindInc[wireId])\n"
            "    enqueueEvent(" app-name "Runtime.AmEvRec(kind: " kind-str ", targetNodeId: wireId, handlerId: handlerId,\n"
-           "      timestampMs: 0, arg0: " arg0-str ", arg1: 0, arg1U: 0, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),\n"
+           "      arg0: " arg0-str ", arg1: 0, arg1U: 0, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),\n"
            (swift-enqueue-tail "expectedRev" "") "  }\n")))
 
   ;; Emit paired Kotlin mark*Mounted or seed*RestoreQ4 methods for Lazy or ScrollView.

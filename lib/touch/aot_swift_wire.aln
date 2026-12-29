@@ -315,7 +315,7 @@
     public let kind: Swift.UInt8
     public let targetNodeId: Swift.UInt32
     public let handlerId: Swift.UInt32
-    public let timestampMs: Swift.UInt32
+    public var timestampMs: Swift.UInt32 = 0
     public let arg0: Swift.Int64
     public let arg1: Swift.Int32
     public let arg1U: Swift.UInt32

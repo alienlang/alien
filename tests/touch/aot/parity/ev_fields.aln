@@ -1,0 +1,299 @@
+;;; tests/touch/aot/parity/ev_fields.aln -- Emitted event-record field parity for
+;;; NATIVE_EVENT(18) across the Swift and Kotlin builders.
+;;;
+;;; The engine contract (ext/touch/core/am_codec_leaf_s.als `event`, checked by
+;;; tests/touch/unit/test_wave3_amev_validation.aln) leaves NATIVE_EVENT arg1
+;;; and arg2 free for two caller int parameters. The Swift generator used to
+;;; drop both (hard zeros); the slot now carries (code, arg1, arg2, payload)
+;;; with arg1 as UInt32, matching the handwritten bridge, and Kotlin masks to
+;;; the same u32 bits. iOS and web order are covered at run time by
+;;; tests/touch/ios_host/tree_probe.aln ("an event") and
+;;; tests/web/slice_w_host_test.aln ("exact NATIVE_EVENT + bind_gen").
+;;;
+;;; This test interprets the records the generators emit: it parses the slot
+;;; values out of the emitted kind-18 constructors and compares them as data,
+;;; so a repair that only moved text around (or a planted fault that puts the
+;;; zeros back) fails here. Runs with no Swift/Kotlin toolchain.
+;;;
+;;; Usage:
+;;;   build/alien-run --no-cache --lib-dir lib --lib-dir tests/touch
+;;;     --lib-dir tests/touch/aot tests/touch/aot/parity/ev_fields.aln
+
+(import parity.assertions)
+(import parity.probes)
+(import arm64_min_mods.support :only (sum-fails))
+(import str :as s)
+
+;; Probe app: one NATIVE view bound to event 18; update observes arg1+arg2.
+(def- probe-src () -> str
+  (cat "(caps timer native)\n"
+       "(struct State (n i64))\n"
+       "(def init () -> State (make-State 0))\n"
+       "(def update ((s State) (ev Event)) -> (pair State (list Effect))\n"
+       "  (cons (make-State (+ (ev-arg1 ev) (ev-arg2 ev))) nil))\n"
+       "(def view ((s State)) -> VNode\n"
+       "  (v-node 12 1 (vec (make-prop 108 \"db_bridge\") (make-prop 109 \"cfg\")) (vec (make-bind 18 80)) nil (default-style) nil))\n"))
+
+;; Text between the first MARK at/after the SKIP-th ANCHOR occurrence and the
+;; next comma. Empty string when either is missing, so callers fail closed.
+(def- slot-after-n ((hay str) (anchor str) (mark str) (skip i64)) -> str
+  (let* ((a (nth-idx hay anchor 0 skip)))
+    (if (< a 0)
+      ""
+      (let* ((m (str-find-idx hay mark (+ a (len anchor)))))
+        (if (< m 0)
+          ""
+          (let* ((e (str-find-idx hay "," (+ m (len mark)))))
+            (if (< e 0) "" (sub hay (+ m (len mark)) e))))))))
+
+;; Index of the SKIP-th occurrence (0-based) of NEEDLE at/after I, or -1.
+(def- nth-idx ((hay str) (needle str) (i i64) (skip i64)) -> i64
+  (let* ((a (str-find-idx hay needle i)))
+    (cond ((< a 0) -1)
+          ((= skip 0) a)
+          (t (nth-idx hay needle (+ a (len needle)) (- skip 1))))))
+
+;; Text between the first MARK at/after the first ANCHOR and the next comma.
+(def- slot-after ((hay str) (anchor str) (mark str)) -> str
+  (slot-after-n hay anchor mark 0))
+
+;; Expect the kind-18 Swift record to deliver the caller params: code in
+;; arg0, arg1 in arg1U (arg1 itself never reaches the wire), arg2, text.
+(def- sw-kind18-fields ((sw str)) -> i64 !io
+  (let* ((a0 (slot-after sw "AmEvRec(kind: 18," "arg0: "))
+        (a1u (slot-after sw "AmEvRec(kind: 18," "arg1U: "))
+        (a2 (slot-after sw "AmEvRec(kind: 18," "arg2: "))
+        (tx (slot-after sw "AmEvRec(kind: 18," "strBytes: ")))
+    (if (and (equal a0 "Swift.Int64(code)")
+             (equal a1u "arg1")
+             (equal a2 "arg2")
+             (equal tx "bs)"))
+      0
+      (progn
+        (print-err (cat "[FAIL] ev-fields swift native slots: got arg0=\"" a0
+                        "\" arg1U=\"" a1u "\" arg2=\"" a2 "\" text=\"" tx "\""))
+        1))))
+
+;; Text between the first START at/after the first ANCHOR and the next END.
+(def- between-after ((hay str) (anchor str) (start str) (end str)) -> str
+  (let* ((a (str-find-idx hay anchor 0)))
+    (if (< a 0)
+      ""
+      (let* ((s (str-find-idx hay start (+ a (len anchor)))))
+        (if (< s 0)
+          ""
+          (let* ((e (str-find-idx hay end (+ s (len start)))))
+            (if (< e 0) "" (sub hay (+ s (len start)) e))))))))
+
+;; Expect the slot protocol and the view call site to carry all four values,
+;; and the call to forward each closure value to its own parameter.
+(def- sw-native-plumbing ((sw str)) -> i64 !io
+  (let* ((emit4 (str-contains? sw "emitEvent: @escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void"))
+        (emit2 (str-contains? sw "(Swift.Int32, Swift.String) -> Void"))
+        (params (between-after sw "makeNativeView(kind: nkind, config: ncfg" ") {" " in"))
+        (fwd (between-after sw "store.dispatchNativeEvent(wireId: wireId, handlerId: hid" "code: " ", payload: ")))
+    (if (and emit4 (not emit2) (equal params " code, a1, a2, payload")
+             (equal fwd "code, arg1: a1, arg2: a2"))
+      0
+      (progn
+        (print-err (cat "[FAIL] ev-fields swift native plumbing: emit4=" (str emit4)
+                        " stale-emit2=" (str emit2) " call-params=\"" params "\" call-fwd=\"" fwd "\""))
+        1))))
+
+;; Expect the Kotlin kind-18 dispatch to pass a1/a2 through (regression guard).
+(def- kt-kind18-fields ((kt str)) -> i64 !io
+  (let* ((a1 (slot-after kt "dispatchUI(18" "arg1 = "))
+        (a2 (slot-after kt "dispatchUI(18" "arg2 = ")))
+    (if (and (equal a1 "a1.toLong()") (equal a2 "a2")
+             (str-contains? kt "onNativeEvent: (Int, Int, Int, String)"))
+      0
+      (progn
+        (print-err (cat "[FAIL] ev-fields kotlin native arg1/arg2: got arg1=\"" a1
+                        "\" arg2=\"" a2 "\""))
+        1))))
+
+;; Expect the emitted Kotlin runtime to mask arg1 to u32 bits, so values
+;; above 2^31 arrive as the same u32 the Swift slot carries.
+(def- kt-arg1-mask ((rt str)) -> i64 !io
+  (if (str-contains? rt "val a1u = a1 and 0xFFFFFFFFL")
+    0
+    (progn (print-err "[FAIL] ev-fields kotlin arg1 u32 mask missing") 1)))
+
+;; ---- Emitted-struct constructor checks (Swift memberwise-init rules) ----
+;; A let with a value is not a parameter of the memberwise initializer, so a
+;; call that passes it is an "extra argument" error; a var with a value is
+;; an optional parameter in declaration order. For every constructed call the
+;; labels must name stored properties in declaration order, required ones
+;; all present. Only pure-property structs are listed; structs with an
+;; explicit init (RevisionSnapshot, WireTree, WireScreen) are not checked.
+;; Assumes call arguments carry no string literals or depth-0 ternaries.
+;; Trim leading spaces.
+(def- trim-left ((s str)) -> str
+  (cond
+    ((equal s "") "")
+    ((str-contains? " \n\t\r" (sub s 0 1)) (trim-left (sub s 1 (len s))))
+    (t s)))
+(def- trim-right ((s str)) -> str
+  (cond
+    ((equal s "") "")
+    ((str-contains? " \n\t\r" (sub s (- (len s) 1) (len s))) (trim-right (sub s 0 (- (len s) 1))))
+    (t s)))
+;; True iff trimmed line starts with WORD plus space or end.
+(def- starts-word ((line str) (word str)) -> bool
+  (let* ((t (trim-left line)))
+    (and (>= (len t) (len word))
+         (equal (sub t 0 (len word)) word)
+         (or (= (len t) (len word)) (equal (sub t (len word) (+ (len word) 1)) " ")))))
+;; Drop one access modifier.
+(def- strip-access ((t str)) -> str
+  (cond ((starts-word t "public") (trim-left (sub t 6 (len t))))
+        ((starts-word t "fileprivate") (trim-left (sub t 11 (len t))))
+        ((starts-word t "private") (trim-left (sub t 7 (len t))))
+        ((starts-word t "internal") (trim-left (sub t 8 (len t))))
+        (t t)))
+;; Name up to the first space, colon or paren.
+(def- head-name ((s str)) -> str
+  (sub s 0 (name-end s 0)))
+(def- name-end ((s str) (i i64)) -> i64
+  (if (>= i (len s)) i
+    (let ((c (sub s i (+ i 1))))
+      (if (or (equal c " ") (equal c ":") (equal c "(")) i
+        (name-end s (+ i 1))))))
+;; Encode one property line: "L/V name", "LD/VD name" (has value),
+;; "SKIP" (blank), "END" (closing brace), "" (anything else: fail closed).
+(def- prop-of ((line str)) -> str
+  (let* ((t (strip-access (trim-left line))))
+    (cond
+      ((equal t "") "SKIP")
+      ((equal (sub t 0 1) "}") "END")
+      ((starts-word t "let")
+       (let* ((rest (trim-left (sub t 3 (len t)))) (nm (head-name rest)))
+         (if (equal nm "") ""
+           (if (= (str-find-idx rest "=" 0) -1) (cat "L " nm) (cat "LD " nm)))))
+      ((starts-word t "var")
+       (let* ((rest (trim-left (sub t 3 (len t)))) (nm (head-name rest)))
+         (if (equal nm "") ""
+           (if (= (str-find-idx rest "=" 0) -1) (cat "V " nm) (cat "VD " nm)))))
+      (t ""))))
+(def- prop-name ((p str)) -> str (sub p (+ (str-find-idx p " " 0) 1) (len p)))
+(def- is-defaulted ((p str)) -> bool
+  (or (equal (sub p 0 2) "LD") (equal (sub p 0 2) "VD")))
+(def- is-excluded ((p str)) -> bool (equal (sub p 0 2) "LD"))
+;; Property lines from I until the closing brace; nil when a line is foreign.
+(def- body-props ((lines (list str)) (i i64) (acc (list str))) -> (? (list str))
+  (if (>= i (len lines)) nil
+    (let ((p (prop-of (at lines i))))
+      (cond
+        ((equal p "END") (reverse acc))
+        ((equal p "SKIP") (body-props lines (+ i 1) acc))
+        ((equal p "") nil)
+        (t (body-props lines (+ i 1) (cons p acc)))))))
+(def- find-line ((lines (list str)) (needle str) (i i64)) -> i64
+  (cond
+    ((>= i (len lines)) -1)
+    ((str-contains? (at lines i) needle) i)
+    (t (find-line lines needle (+ i 1)))))
+;; True iff single-char C names a word character.
+(def- is-name-char ((c str)) -> bool
+  (str-contains? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" c))
+;; Label of a segment: trimmed text before its first colon.
+(def- label-of ((seg str)) -> str
+  (trim-right (trim-left (label-raw seg))))
+(def- label-raw ((seg str)) -> str
+  (let ((c (str-find-idx seg ":" 0)))
+    (if (< c 0) seg (trim-left (sub seg 0 c)))))
+;; Labels of the call opening at O (index of "("); unterminated text fails.
+(def- call-labels ((hay str) (o i64)) -> (list str)
+  (labels-loop hay (+ o 1) 0 "" nil))
+(def- labels-loop ((hay str) (i i64) (depth i64) (seg str) (acc (list str))) -> (list str)
+  (if (>= i (len hay)) (cons "UNTERMINATED" acc)
+    (let ((c (sub hay i (+ i 1))))
+      (cond
+        ((or (equal c "(") (equal c "[") (equal c "{"))
+         (labels-loop hay (+ i 1) (+ depth 1) (cat seg c) acc))
+        ((or (equal c ")") (equal c "]") (equal c "}"))
+         (if (= depth 0)
+           (reverse (cons (label-of seg) acc))
+           (labels-loop hay (+ i 1) (- depth 1) (cat seg c) acc)))
+        ((and (equal c ",") (= depth 0)) (labels-loop hay (+ i 1) 0 "" (cons (label-of seg) acc)))
+        (t (labels-loop hay (+ i 1) depth (cat seg c) acc))))))
+;; Missing required property, or "" when complete.
+(def- missing-of ((props (list str))) -> str
+  (cond
+    ((null props) "")
+    ((is-defaulted (car props)) (missing-of (cdr props)))
+    (t (cat "missing " (prop-name (car props))))))
+;; Walk labels against props in order; "" when they agree, else a reason.
+(def- walk-labels ((props (list str)) (labs (list str))) -> str
+  (cond
+    ((null labs) (missing-of props))
+    ((null props) (cat "unknown label " (car labs)))
+    ((equal (prop-name (car props)) (car labs))
+     (if (is-excluded (car props)) (cat "extra argument " (car labs))
+       (walk-labels (cdr props) (cdr labs))))
+    ((is-defaulted (car props)) (walk-labels (cdr props) labs))
+    (t (cat "missing " (prop-name (car props)) " before " (car labs)))))
+;; Check every NAME( call in hay; return the failure count.
+(def- check-calls ((hay str) (name str) (props (list str)) (from i64) (n i64)) -> i64 !io
+  (let ((a (str-find-idx hay (cat name "(") from)))
+    (cond
+      ((< a 0) 0)
+      ((and (> a 0) (is-name-char (sub hay (- a 1) a)))
+       (check-calls hay name props (+ a 1) n))
+      (t
+       (let ((why (walk-labels props (call-labels hay (+ a (len name))))))
+         (if (equal why "")
+           (check-calls hay name props (+ a 1) (+ n 1))
+           (progn
+             (print-err (cat "[FAIL] ev-fields struct " name " call " (str n) ": " why))
+             (+ 1 (check-calls hay name props (+ a 1) (+ n 1))))))))))
+;; Check one struct's declaration and all its constructed calls.
+(def- check-struct ((sw str) (name str)) -> i64 !io
+  (let* ((lines (s/split-lines sw))
+         (li (find-line lines (cat "struct " name) 0)))
+    (if (< li 0)
+      (progn (print-err (cat "[FAIL] ev-fields struct " name ": declaration missing")) 1)
+      (let ((props (body-props lines (+ li 1) nil)))
+        (if (null props)
+          (progn (print-err (cat "[FAIL] ev-fields struct " name ": body not plain properties")) 1)
+          (check-calls sw name props 0 0))))))
+;; The memberwise structs the generated Store constructs.
+(def- struct-checks ((sw str)) -> i64 !io
+  (sum-fails (list
+    (check-struct sw "AmEvRec")
+    (check-struct sw "AmEvHdr")
+    (check-struct sw "BindKey")
+    (check-struct sw "GestureKey")
+    (check-struct sw "ActiveGesture")
+    (check-struct sw "RowMountState")
+    (check-struct sw "DismissReconcile")
+    (check-struct sw "PendingJump")
+    (check-struct sw "StaleJumpEntry")
+    (check-struct sw "QueuedEvent"))))
+;; Run every field check; return the number of failures.
+(def check-ev-field-parity () -> i64 (!io !fs !fs-ro)
+  (let* ((sw (sw-emit-ui (probe-src) "EvN" 2))
+         (fs (kt-emit-ui (probe-src) "EvN" "ev.n"))
+         (kt (find-kt-content fs "EvNUi.kt"))
+         (rt (find-kt-content fs "EvNRuntime.kt"))
+         (f1 (sw-kind18-fields sw))
+         (f2 (sw-native-plumbing sw))
+         (f3 (if (equal kt "") 1 (kt-kind18-fields kt))))
+    (if (equal kt "")
+      (print-err "[FAIL] ev-fields kotlin emission empty"))
+    (let* ((f4 (if (equal rt "") 1 (kt-arg1-mask rt))))
+      (if (equal rt "")
+        (print-err "[FAIL] ev-fields kotlin runtime emission empty"))
+      (let ((f5 (struct-checks sw)))
+        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+
+;; Entry point: exit 0 on all-pass.
+(def main () -> i64 (!io !fs !fs-ro)
+  (let ((f (check-ev-field-parity)))
+    (if (= f 0)
+      (progn (print "[PASS] ev-fields: emitted event-record slots match the contract") 0)
+      (progn (print-err (cat "[FAIL] ev-fields: " (str f) " failing check(s)")) 1))))
+
+;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (main))

@@ -255,7 +255,7 @@ extension " app-name "Store {
         return rowInstanceId.flatMap { self.rowMounts[$0]?.perBindInc[bk] } ?? self.basePerBindInc[bk]\n      }\n      if let th = toggleHandlerId {
         let v: Swift.UInt32 = checked ? 1 : 0; let ve = viewEpoch ?? self.snapshot.viewEpoch\n        guard ve == self.snapshot.viewEpoch,
               wt0.vnode.binds.contains(where: { $0.evKind == 5 && $0.handlerId == th }) else { return }\n        let revBefore = self.snapshot.revision
-        let rc = self.applyRecords([" rt "AmEvRec(kind: 5, targetNodeId: wireId, handlerId: th,\n          timestampMs: 0, arg0: 0, arg1: Swift.Int32(bitPattern: v), arg1U: v, arg2: 0,
+        let rc = self.applyRecords([" rt "AmEvRec(kind: 5, targetNodeId: wireId, handlerId: th,\n          arg0: 0, arg1: Swift.Int32(bitPattern: v), arg1U: v, arg2: 0,
           arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: [])], flags: 0, bumpMount: false)\n        if rc != " rt "AmStatus.ok || self.snapshot.revision == revBefore { return }\n      }\n      if let tapH = tapHandlerId {
         let bk = BindKey(wireId: wireId, evKind: 2, handlerId: tapH)\n        let curTapPer: Swift.UInt64?\n        if let rid = rowInstanceId {
           _ = self.syncRowBindings(rowInstanceId: rid)\n          guard let rm = self.rowMounts[rid], self.activeListIds.contains(rm.listId) else { return }
@@ -265,21 +265,21 @@ extension " app-name "Store {
               self.liveWireIds.contains(wireId), self.isCommittedNodeEnabled(wireId),\n              let wt = self.committedWireMap[wireId],
               wt.vnode.binds.contains(where: { $0.evKind == 2 && $0.handlerId == tapH }) else { return }\n        let ve2 = self.snapshot.viewEpoch
         _ = self.applyRecords([" rt "AmEvRec(kind: 2, targetNodeId: wireId, handlerId: tapH,
-          timestampMs: 0, arg0: 0, arg1: 0, arg1U: 0, arg2: 0, arg3U: ve2, arg4U: 0, auxSeq: 0, strBytes: [])],\n          flags: 0, bumpMount: false)\n      }
+          arg0: 0, arg1: 0, arg1U: 0, arg2: 0, arg3U: ve2, arg4U: 0, auxSeq: 0, strBytes: [])],\n          flags: 0, bumpMount: false)\n      }
     }\n  }\n
   public func dispatchToggle(wireId: Swift.UInt32, handlerId: Swift.UInt32, checked: Swift.Bool,
                              viewEpoch: Swift.UInt32? = nil, expectedRev: Swift.UInt64? = nil,\n                             expectedCodeEpoch: Swift.UInt32? = nil,
                              rowInstanceId: Swift.UInt64? = nil, expectedBindInc: Swift.UInt64? = nil,
                              expectedMountEpoch: Swift.UInt64? = nil) {\n    guard wireId != 0 else { return }\n" (sw-bind-epochs) "    let v: Swift.UInt32 = checked ? 1 : 0
     enqueueEvent(" rt "AmEvRec(kind: 5, targetNodeId: wireId, handlerId: handlerId,
-      timestampMs: 0, arg0: 0, arg1: Swift.Int32(bitPattern: v), arg1U: v, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),\n" (eu/swift-enqueue-tail "expectedRev" "") "  }\n
+      arg0: 0, arg1: Swift.Int32(bitPattern: v), arg1U: v, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),\n" (eu/swift-enqueue-tail "expectedRev" "") "  }\n
   public func dispatchTextChange(wireId: Swift.UInt32, handlerId: Swift.UInt32, text: Swift.String,
                                  rev: Swift.UInt32? = nil, viewEpoch: Swift.UInt32? = nil,\n                                 expectedCodeEpoch: Swift.UInt32? = nil,
                                  rowInstanceId: Swift.UInt64? = nil, expectedBindInc: Swift.UInt64? = nil,
                                  expectedMountEpoch: Swift.UInt64? = nil) {\n    guard wireId != 0 else { return }\n    let bs = Swift.Array(text.utf8)
     guard bs.count <= " rt "strMaxBytes, " rt "utf8Valid(bs) else { return }\n    let nextR: Swift.UInt32\n    if let r = rev { nextR = r } else {\n      let cur = textRevs[wireId] ?? 0
       nextR = cur + 2; textRevs[wireId] = nextR\n    }\n" (sw-bind-epochs) "    enqueueEvent(" rt "AmEvRec(kind: 4, targetNodeId: wireId, handlerId: handlerId,
-      timestampMs: 0, arg0: 0, arg1: Swift.Int32(bitPattern: nextR), arg1U: nextR, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: bs),\n" (eu/swift-enqueue-tail "nil" "") "  }\n}\n")))
+      arg0: 0, arg1: Swift.Int32(bitPattern: nextR), arg1U: nextR, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: bs),\n" (eu/swift-enqueue-tail "nil" "") "  }\n}\n")))
   ;; Emit gesture, refresh, native, navigation, and timer dispatchers on Store.
   (def- swift-ui-store-dispatch-c ((app-name str)) -> str
     (cat "\nextension " app-name "Store {\n" (eu/swift-simple-dispatch app-name "dispatchLongPress" "3" "0") "\n  public func dispatchGesture(kind: Swift.UInt8, wireId: Swift.UInt32, handlerId: Swift.UInt32,
@@ -291,30 +291,30 @@ extension " app-name "Store {
     guard wireId != 0 && (kind == 3 || kind == 11 || kind == 15 || kind == 16 || kind == 17) else { return }\n" (sw-bind-epochs) "    let bk = BindKey(wireId: wireId, evKind: kind, handlerId: handlerId)
     let perBinc = rowInstanceId.flatMap { rowMounts[$0]?.perBindInc[bk] } ?? basePerBindInc[bk]
     let expRev: Swift.UInt64? = (kind == 11 || kind == 15 || kind == 16) ? nil : expectedRev\n    enqueueEvent(" app-name "Runtime.AmEvRec(kind: kind, targetNodeId: wireId, handlerId: handlerId,
-      timestampMs: 0, arg0: arg0, arg1: arg1, arg1U: Swift.UInt32(bitPattern: arg1), arg2: arg2,\n      arg3U: ve, arg4U: arg4, auxSeq: 0, strBytes: []),\n" (eu/swift-enqueue-tail "expRev" ", expectedPerBindInc: perBinc") "  }\n\n"
-      (eu/swift-simple-dispatch app-name "dispatchRefresh" "12" "1024") "\n  public func dispatchNativeEvent(wireId: Swift.UInt32, handlerId: Swift.UInt32, code: Swift.Int32, payload: Swift.String,
+      arg0: arg0, arg1: arg1, arg1U: Swift.UInt32(bitPattern: arg1), arg2: arg2,\n      arg3U: ve, arg4U: arg4, auxSeq: 0, strBytes: []),\n" (eu/swift-enqueue-tail "expRev" ", expectedPerBindInc: perBinc") "  }\n\n"
+      (eu/swift-simple-dispatch app-name "dispatchRefresh" "12" "1024") "\n  public func dispatchNativeEvent(wireId: Swift.UInt32, handlerId: Swift.UInt32, code: Swift.Int32, arg1: Swift.UInt32, arg2: Swift.Int32, payload: Swift.String,
                                   viewEpoch: Swift.UInt32? = nil, expectedRev: Swift.UInt64? = nil,
                                   expectedCodeEpoch: Swift.UInt32? = nil,
                                   rowInstanceId: Swift.UInt64? = nil, expectedBindInc: Swift.UInt64? = nil,
                                   expectedMountEpoch: Swift.UInt64? = nil) {\n    guard wireId != 0 else { return }\n    let bs = Swift.Array(payload.utf8)
     guard bs.count <= 4096 && !bs.contains(0) && " app-name "Runtime.utf8Valid(bs) else { return }\n" (sw-bind-epochs) "    enqueueEvent(" app-name "Runtime.AmEvRec(kind: 18, targetNodeId: wireId, handlerId: handlerId,
-      timestampMs: 0, arg0: Swift.Int64(code), arg1: 0, arg1U: 0, arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: bs),\n" (eu/swift-enqueue-tail "expectedRev" "") "  }\n
+      arg0: Swift.Int64(code), arg1: Swift.Int32(bitPattern: arg1), arg1U: arg1, arg2: arg2, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: bs),\n" (eu/swift-enqueue-tail "expectedRev" "") "  }\n
   public func dispatchNavPop(depth: Swift.Int32, viewEpoch: Swift.UInt32? = nil,
                              expectedRev: Swift.UInt64? = nil, expectedCodeEpoch: Swift.UInt32? = nil) {
     let ve = viewEpoch ?? snapshot.viewEpoch; let rev = expectedRev ?? snapshot.revision\n    enqueueEvent(" app-name "Runtime.AmEvRec(kind: 7, targetNodeId: 0, handlerId: 0,
-      timestampMs: 0, arg0: 0, arg1: depth, arg1U: Swift.UInt32(bitPattern: depth), arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),
+      arg0: 0, arg1: depth, arg1U: Swift.UInt32(bitPattern: depth), arg2: 0, arg3U: ve, arg4U: 0, auxSeq: 0, strBytes: []),
       receipt: nil, expectedRev: rev, expectedCodeEpoch: expectedCodeEpoch ?? snapshot.codeEpoch,\n      rowInstanceId: nil, expectedBindInc: nil)\n  }\n
   public func dismissCommittedScreen(screenId: Swift.UInt32, rootWireId: Swift.UInt32,
                                      expectedRev: Swift.UInt64, expectedCodeEpoch: Swift.UInt32,
                                      attemptKey: Swift.String? = nil) {
     let akey = attemptKey ?? \"\\(screenId):\\(rootWireId):\\(expectedRev):\\(snapshot.modalReopenTick)\"
     guard !handledDismissKeys.contains(akey) else { return }\n    handledDismissKeys.insert(akey)
-    let depth = Swift.Int32(Swift.max(0, snapshot.screens.count - 1))\n    let rec = " app-name "Runtime.AmEvRec(kind: 7, targetNodeId: 0, handlerId: 0,\n      timestampMs: 0, arg0: 0, arg1: depth, arg1U: Swift.UInt32(bitPattern: depth), arg2: 0,
+    let depth = Swift.Int32(Swift.max(0, snapshot.screens.count - 1))\n    let rec = " app-name "Runtime.AmEvRec(kind: 7, targetNodeId: 0, handlerId: 0,\n      arg0: 0, arg1: depth, arg1U: Swift.UInt32(bitPattern: depth), arg2: 0,
       arg3U: snapshot.viewEpoch, arg4U: 0, auxSeq: 0, strBytes: [])
     enqueueEvent(rec, receipt: nil, expectedRev: expectedRev, expectedCodeEpoch: expectedCodeEpoch,\n      rowInstanceId: nil, expectedBindInc: nil,
       dismissReconcile: DismissReconcile(screenId: screenId, rootWireId: rootWireId))\n  }\n
   public func fireTimer(receipt: " app-name "EffectReceipt) -> Swift.Bool {\n    guard receipt.storeInstanceId == storeInstanceId, receipt.receiptGen == receiptGen,
-          receipt.completionKind == 8, receipt.codeEpoch == snapshot.codeEpoch,\n          pendingReceipts.contains(receipt) else { return false }\n    enqueueEvent(" app-name "Runtime.AmEvRec(kind: 8, targetNodeId: 0, handlerId: 0,\n      timestampMs: 0, arg0: 0, arg1: Swift.Int32(bitPattern: receipt.effectId), arg1U: receipt.effectId,
+          receipt.completionKind == 8, receipt.codeEpoch == snapshot.codeEpoch,\n          pendingReceipts.contains(receipt) else { return false }\n    enqueueEvent(" app-name "Runtime.AmEvRec(kind: 8, targetNodeId: 0, handlerId: 0,\n      arg0: 0, arg1: Swift.Int32(bitPattern: receipt.effectId), arg1U: receipt.effectId,
       arg2: 0, arg3U: receipt.codeEpoch, arg4U: 0, auxSeq: 0, strBytes: []),
       receipt: receipt, expectedRev: nil, expectedCodeEpoch: receipt.codeEpoch, rowInstanceId: nil, expectedBindInc: nil)\n    return true\n  }\n}\n"))
   ;; Emit Store effect completion, migration, FIFO drain, and snapshot publication.
@@ -375,7 +375,7 @@ extension " app-name "Store {
         let canDispatch = (q.expectedCodeEpoch == nil || q.expectedCodeEpoch == snapshot.codeEpoch)
           && (q.expectedRev == nil || q.expectedRev == snapshot.revision)
           && (snapshot.screens.last?.screenId == dr.screenId && snapshot.screens.last?.root.wireId == dr.rootWireId)\n        if canDispatch {
-          let dep = Swift.Int32(Swift.max(0, snapshot.screens.count - 1))\n          let popRec = " app-name "Runtime.AmEvRec(kind: 7, targetNodeId: 0, handlerId: 0, timestampMs: 0,\n            arg0: 0, arg1: dep, arg1U: Swift.UInt32(bitPattern: dep), arg2: 0,
+          let dep = Swift.Int32(Swift.max(0, snapshot.screens.count - 1))\n          let popRec = " app-name "Runtime.AmEvRec(kind: 7, targetNodeId: 0, handlerId: 0,\n            arg0: 0, arg1: dep, arg1U: Swift.UInt32(bitPattern: dep), arg2: 0,
             arg3U: snapshot.viewEpoch, arg4U: 0, auxSeq: 0, strBytes: [])\n          _ = applyRecords([popRec], flags: 0, bumpMount: false)\n        }
         reconcileModalTop(dr)\n        continue\n      }\n      if let ce = q.expectedCodeEpoch, ce != snapshot.codeEpoch { continue }
       if let em = q.expectedMountEpoch, em != snapshot.mountEpoch { continue }\n      if let er = q.expectedRev, er != snapshot.revision { continue }
@@ -497,7 +497,7 @@ extension " app-name "Store {
             && g.codeEpoch == snapNow.codeEpoch && g.mountEpoch == snapNow.mountEpoch)\n          canCancel = (liveWireIds.contains(k.wireId) && existOk
             && g.codeEpoch == snapNow.codeEpoch && g.mountEpoch == snapNow.mountEpoch)\n        }
         if !liveOnActive { lostK = k; lostG = g; sendCancel = canCancel; break }\n      }\n      guard let k = lostK else { break }
-      activeGestures.removeValue(forKey: k)\n      if sendCancel, let g = lostG {\n        let rec = " app-name "Runtime.AmEvRec(kind: k.kind, targetNodeId: k.wireId, handlerId: k.handlerId,\n          timestampMs: 0, arg0: g.arg0, arg1: g.arg1, arg1U: g.arg1U, arg2: g.arg2,
+      activeGestures.removeValue(forKey: k)\n      if sendCancel, let g = lostG {\n        let rec = " app-name "Runtime.AmEvRec(kind: k.kind, targetNodeId: k.wireId, handlerId: k.handlerId,\n          arg0: g.arg0, arg1: g.arg1, arg1U: g.arg1U, arg2: g.arg2,
           arg3U: session.viewEpoch, arg4U: 3, auxSeq: 0, strBytes: [])\n        _ = applyRecords([rec], flags: 0, bumpMount: false)\n      }\n    }\n  }\n}\n"))
   ;; Emit reusable opt-in SwiftUI directional slide-in pane host (tab-bar order + reduced motion + RTL).
   (def- swift-ui-slide-pane ((app-name str)) -> str
