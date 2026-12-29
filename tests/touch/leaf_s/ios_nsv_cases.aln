@@ -1,10 +1,12 @@
-;;; Drive the shared native-service JSON scanner with hostile strings: escapes, malformed UTF-8,
-;;; truncation and caps. A failed check exits with its id. test_ios_leaf_s.aln builds, links and mutates it.
+;;; Drive the shared native-service whitespace and JSON string scanners with hostile inputs:
+;;; escapes, UTF-8 boundaries, surrogates, truncation, caps, null spans and cursor invariants.
+;;; A failed check exits with its id. test_ios_leaf_s.aln builds, links and mutates it.
 
+(extern-c c-ws "am_nsv_ws" ((s c-ptr) (len i64) (i i64)) -> i64)
 (extern-c c-str "am_nsv_string"
   ((s c-ptr) (len i64) (out c-ptr) (cap i64) (io c-ptr)) -> i64)
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-exit "exit" ((code i32)) -> void)
 
 ;; Regions: input, decoded output and the io scratch.
@@ -27,7 +29,7 @@
 ;; Decode a string at a cap; io sits in scratch.
 (def- dec ((a int) (x str) (cap i64)) -> i64 !ffi
   (progn
-    (c-memset (out a) 238 8192) (ffi-write-i64 (scratch a) 0 0) (ffi-write-i64 (scratch a) 8 777)
+    (fill (out a) 0 128 238) (ffi-write-i64 (scratch a) 0 0) (ffi-write-i64 (scratch a) 8 777)
     (c-str (inp a) (put-str (inp a) x 0) (out a) cap (scratch a))))
 (def- dec-raw ((a int) (xs (list i64)) (cap i64)) -> i64 !ffi
   (progn
@@ -44,6 +46,44 @@
       (and (progn (ffi-write-i64 (scratch a) 0 0) (= (c-str (inp a) i (out a) 64 (scratch a)) 0))
            (prefixes a n (+ i 1)))))
 
+;; Direct JSON whitespace cursor checks: RFC 8259 bytes only, plus null and cursor bounds.
+(def- ws-cases ((a int)) -> i64 (!io !ffi)
+  (let ((n (put-bytes (inp a) (list 32 9 10 13 123 32 11 32 12 32 0 160) 0)))
+    (ck! 32 (and (= (c-ws (inp a) n 0) 4)
+                 (= (c-ws (inp a) n 2) 4)
+                 (= (c-ws (inp a) 4 0) 4)
+                 (= (c-ws (inp a) n 5) 6)
+                 (= (c-ws (inp a) n 7) 8)
+                 (= (c-ws (inp a) n 9) 10)
+                 (= (c-ws (inp a) n 11) 11)
+                 (= (c-ws 0 10 3) 3)
+                 (= (c-ws (inp a) n -5) -5)
+                 (= (c-ws (inp a) 4 9) 9)
+                 (= (c-ws (inp a) -3 0) 0)))))
+
+;; Null pointers, negative cursors/caps and null output span on non-empty vs empty strings.
+(def- guard-cases ((a int)) -> i64 (!io !ffi)
+  (progn
+    (put-str (inp a) "\"a\"" 0)
+    (ffi-write-i64 (scratch a) 0 0) (ffi-write-i64 (scratch a) 8 777)
+    (ck! 33 (and (= (c-str 0 3 (out a) 64 (scratch a)) 0)
+                 (= (ffi-read-i64 (scratch a) 8) 777)
+                 (= (c-str (inp a) 3 (out a) 64 0) 0)
+                 (= (c-str (inp a) 3 0 64 (scratch a)) 0)
+                 (= (ffi-read-i64 (scratch a) 0) 0) (= (ffi-read-i64 (scratch a) 8) 777)
+                 (progn (ffi-write-i64 (scratch a) 0 -1)
+                        (= (c-str (inp a) 3 (out a) 64 (scratch a)) 0))
+                 (= (ffi-read-i64 (scratch a) 0) -1) (= (ffi-read-i64 (scratch a) 8) 777)
+                 (progn (ffi-write-i64 (scratch a) 0 0)
+                        (= (c-str (inp a) 3 (out a) -1 (scratch a)) 0))
+                 (= (ffi-read-i64 (scratch a) 8) 777)
+                 (progn (put-str (inp a) "\"\"" 0) (ffi-write-i64 (scratch a) 0 0)
+                        (= (c-str (inp a) 2 (out a) -1 (scratch a)) 0))
+                 (= (ffi-read-i64 (scratch a) 8) 777)
+                 (progn (put-str (inp a) "\"\"" 0) (ffi-write-i64 (scratch a) 0 0)
+                        (= (c-str (inp a) 2 0 64 (scratch a)) 1))
+                 (= (ffi-read-i64 (scratch a) 0) 2) (= (ffi-read-i64 (scratch a) 8) 0)))))
+
 ;; Escapes, UTF-8, truncation and caps.
 (def- str-cases ((a int)) -> i64 (!io !ffi)
   (progn
@@ -52,27 +92,55 @@
     (ck! 10 (and (= (dec a "\"\\u0041\\u00e9\\u20ac\\ud83d\\ude00\"" 64) 1)
                  (= (ffi-read-i64 (scratch a) 8) 10)
                  (out-is a (list 65 195 169 226 130 172 240 159 152 128) 0)
-                 (= (ffi-read-i64 (scratch a) 0) 32)))
-    (ck! 29 (and (= (dec a "\"\\udc00\"" 64) 0) (= (ffi-read-u8 (out a) 0) 238)))
-    (ck! 11 (decs a (list "\"\\u0000\"" "\"\\ud800\"" "\"\\udc00\"" "\"\\ud800\\u0041\""
-                          "\"\\udc00\\ud800\"" "\"\\ud83dX\"" "\"\\ud83d\\n\"" "\"\\ud83dXude00\"" "\"\\ud83d\\xde00\"" "\"\\ud83d\\\\\"" "\"\\x\"" "\"\\u00g0\"" "\"\\u0\"") 0))
+                 (= (ffi-read-i64 (scratch a) 0) 32)
+                 (= (dec a "\"\\u007f\\u0080\\u07ff\\u0800\\ud7ff\\ue000\\uD800\\uDC00\\uDBFF\\uDFFF\"" 64) 1)
+                 (= (ffi-read-i64 (scratch a) 8) 22)
+                 (out-is a (list 127 194 128 223 191 224 160 128 237 159 191 238 128 128
+                                 240 144 128 128 244 143 191 191) 0)))
+    (ck! 29 (and (= (dec a "\"\\udc00\"" 64) 0) (= (dec a "\"\\udfff\"" 64) 0)
+                 (= (ffi-read-u8 (out a) 0) 238)))
+    (ck! 11 (decs a (list "\"\\u0000\"" "\"\\ud800\"" "\"\\udbff\"" "\"\\udc00\"" "\"\\ud800\\u0041\""
+                          "\"\\ud800\\udbff\"" "\"\\ud800\\ue000\"" "\"\\udc00\\ud800\""
+                          "\"\\ud83dX\"" "\"\\ud83d\\n\"" "\"\\ud83dXude00\"" "\"\\ud83d\\xde00\""
+                          "\"\\ud83d\\\\\"" "\"\\a\"" "\"\\c\"" "\"\\e\"" "\"\\g\"" "\"\\s\""
+                          "\"\\v\"" "\"\\'\"" "\"\\x\"" "\"\\u00/0\"" "\"\\u00:0\""
+                          "\"\\u00g0\"" "\"\\u00G0\"" "\"\\u0\"") 0))
     (ck! 12 (and (= (dec-raw a (list 34 195 169 226 130 172 240 159 152 128 34) 64) 1)
+                 (= (dec-raw a (list 34 0 34) 64) 0)
                  (= (dec-raw a (list 34 1 34) 64) 0) (= (dec-raw a (list 34 31 34) 64) 0)
-                 (= (dec-raw a (list 34 127 34) 64) 1)))
-    (ck! 13 (and (= (dec-raw a (list 34 192 128 34) 64) 0) (= (dec-raw a (list 34 237 160 128 34) 64) 0)
-                 (= (dec-raw a (list 34 244 144 128 128 34) 64) 0)
+                 (= (dec-raw a (list 34 32 34) 64) 1) (= (dec-raw a (list 34 127 34) 64) 1)))
+    (ck! 13 (and (= (dec-raw a (list 34 192 128 34) 64) 0)
+                 (= (dec-raw a (list 34 193 191 34) 64) 0)
+                 (= (dec-raw a (list 34 194 128 34) 64) 1)
+                 (= (dec-raw a (list 34 223 191 34) 64) 1)
+                 (= (dec-raw a (list 34 224 159 128 34) 64) 0)
+                 (= (dec-raw a (list 34 224 160 128 34) 64) 1)
+                 (= (dec-raw a (list 34 237 159 191 34) 64) 1)
+                 (= (dec-raw a (list 34 237 160 128 34) 64) 0)
                  (= (dec-raw a (list 34 240 128 128 128 34) 64) 0)
+                 (= (dec-raw a (list 34 240 143 191 191 34) 64) 0)
+                 (= (dec-raw a (list 34 240 144 128 128 34) 64) 1)
+                 (= (dec-raw a (list 34 244 143 191 191 34) 64) 1)
+                 (= (dec-raw a (list 34 244 144 128 128 34) 64) 0)
+                 (= (dec-raw a (list 34 245 128 128 128 34) 64) 0)
                  (= (dec-raw a (list 34 255 34) 64) 0) (= (dec-raw a (list 34 128 34) 64) 0)
-                 (= (dec-raw a (list 34 244 143 191 191 34) 64) 1)))
+                 (= (dec-raw a (list 34 194 34) 64) 0)
+                 (= (dec-raw a (list 34 224 160 34) 64) 0)
+                 (= (dec-raw a (list 34 240 144 128 34) 64) 0)
+                 (= (dec-raw a (list 34 194 65 34) 64) 0)
+                 (= (dec-raw a (list 34 224 160 192 34) 64) 0)
+                 (= (dec-raw a (list 34 240 144 128 63 34) 64) 0)))
     (let ((n (put-str (inp a) "\"a\\ud83d\\ude00\\u00e9z\"" 0)))
       (ck! 14 (and (prefixes a n 0)
                    (progn (ffi-write-i64 (scratch a) 0 0)
                           (= (c-str (inp a) n (out a) 64 (scratch a)) 1)))))
     (put-str (inp a) "\"\\u0041\"" 0)
-    (ck! 30 (progn (c-memset (out a) 238 64) (ffi-write-i64 (scratch a) 0 0)
+    (ck! 30 (progn (fill (out a) 0 64 238) (ffi-write-i64 (scratch a) 0 0)
                    (and (= (c-str (inp a) 6 (out a) 64 (scratch a)) 0) (= (ffi-read-u8 (out a) 0) 238))))
     (ck! 15 (and (= (dec a "\"\\ud83d\\ude00\"" 4) 1) (= (dec a "\"\\ud83d\\ude00\"" 3) 0)
                  (= (ffi-read-i64 (scratch a) 0) 0) (= (ffi-read-i64 (scratch a) 8) 777)
+                 (= (dec a "\"\\u20ac\"" 3) 1) (= (dec a "\"\\u20ac\"" 2) 0)
+                 (= (dec a "\"\\u00e9\"" 2) 1) (= (dec a "\"\\u00e9\"" 1) 0)
                  (= (dec a "\"abc\"" 3) 1) (= (dec a "\"abc\"" 2) 0) (= (dec a "\"\"" 0) 1)))
     ;; A string need not start at zero, and a non-quote is not a string.
     (ck! 16 (and (progn (put-str (inp a) "  \"xy\" tail" 0) (ffi-write-i64 (scratch a) 0 2)
@@ -82,7 +150,11 @@
                    (and (= (c-str (inp a) 2 0 0 (scratch a)) 1) (= (ffi-read-i64 (scratch a) 8) 0))))))
 
 (def main () -> i64 (!io !ffi)
-  (let ((a (c-calloc 1 524288)))
+  (let ((a (c-malloc 524288)))
     (str-cases a)
+    (ws-cases a)
+    (guard-cases a)
+    (c-free a)
     (print "[OK] test_ios_leaf_s native-service strings: escapes, UTF-8, truncation and caps")
+    (c-exit 0)
     0))
