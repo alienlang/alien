@@ -8,8 +8,6 @@
   (export test-switched! test-lifetimes!)
 
   (def- cells () -> list '((resets 1)))
-  (def- in? ((k sym) (ks (list sym))) -> bool (not (null (member k ks))))
-  (def- bit ((b bool)) -> i64 (if b 1 0))
   (def- all-reduce () -> str "DIST_P2P_ALLREDUCE")
 
   (on-call on-gen-reset ((p int) (v i64) (n int) (s int))

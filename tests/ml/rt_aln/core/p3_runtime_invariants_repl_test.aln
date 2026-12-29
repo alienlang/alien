@@ -36,9 +36,8 @@
 ;;; - m18_ann_awq_load_steps_fs_test.aln and m18_w10d_cuda_shampoo_cg_fs_test.aln:
 ;;;   no replacement of their ANN/AWQ loader or Shampoo/CUDA graph driver-call checks here.
 ;;; Helpers with no standalone replacement: m18_w10a_abi_harness.aln, m18_w10a_obj_verify.aln,
-;;; m18_w8d_captured_replay_helpers.aln, m18_w8d_event_helpers.aln, m18_w8d_gap_helpers.aln,
-;;; m18_w8d_gap_policy_s.aln, m18_w8d_slice_helpers.aln, m18_w8d_slice_policy_s.aln,
-;;; m18_w8d_teardown_helpers.aln, ml_root_str_effect_helpers.aln.
+;;; m18_w8d_gap_policy_s.aln, m18_w8d_slice_policy_s.aln, m18_w8d_teardown_helpers.aln,
+;;; ml_root_str_effect_helpers.aln.
 ;;; All legacy object export/relocation/liveness audits, C ABI shims, sanitizer/guard-page probes,
 ;;; physical-GPU parity and driver failure/lifetime checks remain legacy until Phase-3 cutover.
 ;;; This host suite supplies no evidence that those checks are redundant or safe to delete.

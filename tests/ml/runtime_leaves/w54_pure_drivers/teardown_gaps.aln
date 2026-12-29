@@ -1,0 +1,361 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_gaps.aln -- All-to-all requests, setup exchanges, preflights and
+;;; barriers that fail or stall: the runtime drains what it launched, or poisons the session, before it releases a
+;;; buffer or replies. The scenarios and what they must give are in ../m18_w8d_gap_policy_s.aln, and this file runs them
+;;; and writes down what happens.
+
+(module w54_pure_drivers.teardown_gaps
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs :only (capture-end! replay-request free-graph-buffers!))
+  (import w54_pure_drivers.teardown_model)
+  (export test-gaps!)
+
+  (extern-c gap-count "w8d_gap_case_count" () -> i64)
+  (extern-c gap-case "w8d_gap_case_spec" ((i i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c gap-verdict "w8d_gap_check_verdict" ((spec c-ptr) (spec-n i64) (seen c-ptr) (seen-n i64)) -> i64)
+  (extern-c c-query "ev_query" ((s u64)) -> i32)
+  (extern-c c-abort "ev_abort" ((comm u64)) -> i32)
+  (extern-c c-aligned "aligned_alloc" ((alignment u64) (n u64)) -> c-ptr)
+
+  ;; The scenario: which call fails, and how the launched work ends. Then
+  ;;   whether the call under test runs, its launches, and tensors in the pool and in use at the last one;
+  ;;   sends and receives of an open group, with their stream and communicator;
+  ;;   device and host buffers, the bytes of each kind, and the buffers of the host that were released, also while the
+  ;;   group was busy;
+  ;;   stages that the setup of a capture channel took from the heap, freed, and freed while the group was busy.
+  (def- cells () -> list
+    '((failing 1) (ending 1) (in-target 1) (sent 1) (pool-length 1) (handles 1)
+      (pending 1) (pending-stream 1) (pending-comm 1) (buffers 64) (buffer-count 1) (device-bytes 1) (host-bytes 1)
+      (host-released 1) (host-hot 1) (stages 8) (stage-count 1) (stage-released 1) (stage-hot 1)))
+  (def- fails-at? ((step i64)) -> bool !ffi (fx= (var failing) step))
+  (def- nccl-error () -> i64 3)
+
+  ;;; Memory. Device buffers are memory of the host, so that copies are real.
+
+  ;; Bytes that one scenario may take from the driver for the device, and as many for the host, where a buffer counts in
+  ;; whole blocks of 64 and an empty one as a block; and bytes that a rank may give to an all-gather.
+  (def- memory-limit () -> i64 16384)
+  (def- gather-limit () -> i64 4096)
+  (def- grown ((used i64) (n int) (what str)) -> i64 !ffi
+    (let ((end (fx+ used (if (= n 0) 64 (fx* 64 (fx/ (fx+ (small n) 63) 64))))))
+      (chk (fx<= end (memory-limit)) (cat what " memory: " (str end) " bytes of " (str (memory-limit))))
+      end))
+  (def- buffer! ((out int) (n int)) -> i64 !ffi
+    (let* ((bytes (if (= n 0) 64 n)) (p (c-aligned 64 bytes)) (i (var buffer-count)))
+      (chk (not (= p 0)) "out of memory")
+      (fill! p 0 (small bytes))
+      (g! (buffers i) p)
+      (inc! buffer-count)
+      (st-u64 out 0 p)
+      0))
+  (def- device-buffer! ((out int) (n int)) -> i64 !ffi
+    (var! device-bytes (grown (var device-bytes) n "device"))
+    (buffer! out n))
+  (def- host-buffer! ((out int) (n int)) -> i64 !ffi
+    (var! host-bytes (grown (var host-bytes) n "host"))
+    (buffer! out n))
+  (on-call on-buffer ((out int) (n int)) (device-buffer! out n))
+  (on-call on-host-buffer ((out int) (n int) (_flags i64)) (host-buffer! out n))
+  (on-call on-host-release ((_p int)) (inc! host-released) (if (busy?) (inc! host-hot) 0) 0)
+  (def- on-heap ((p int) (n int) (size int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (if (and (fx= (var in-target) 1) (= n 6) (= size (macro "RT_DMA_REC_BYTES")) (fx< (var stage-count) 8))
+        (progn (g! (stages (var stage-count)) p) (inc! stage-count))
+        0)
+      0))
+  (def- on-heap-free ((p int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (if (= p 0) t
+        (each (i 0 (var stage-count))
+          (if (= (g stages i) p)
+            (progn (g! (stages i) 0) (inc! stage-released) (if (busy?) (inc! stage-hot) 0))
+            0)))
+      0))
+  (def- watch-heap! ((on bool)) -> bool !ffi
+    (g! probe_on_calloc (if on (ffi-callback on-heap ((p c-ptr) (n u64) (size u64)) -> i32) 0)
+        probe_on_free (if on (ffi-callback on-heap-free ((p c-ptr)) -> i32) 0)))
+  (def- release-buffers! () -> bool !ffi
+    (each (i 0 (var buffer-count)) (release (g buffers i)))
+    (each (i 0 (var stage-count)) (release (g stages i)))
+    (var! buffer-count 0 stage-count 0))
+
+  ;;; Copies: step 1 is the upload and step 3 the download.
+  (def- copy-step! ((step i64) (dest int) (source int) (n int)) -> i64 !ffi
+    (if (fails-at? step) (driver-error) (progn (copy! dest source (small n)) 0)))
+  (def- queued-step! ((step i64) (dest int) (source int) (n int) (s int) (ms i64)) -> i64 !ffi
+    (let ((rc (copy-step! step dest source n))) (if (fx= rc 0) (run! s ms (runs) 1) t) rc))
+  (on-call on-upload-now ((dest int) (source int) (n int)) (copy-step! 1 dest source n))
+  (on-call on-download-now ((dest int) (source int) (n int)) (copy-step! 3 dest source n))
+  (on-call on-upload-queued ((dest int) (source int) (n int) (s int)) (queued-step! 1 dest source n s 3))
+  (on-call on-download-queued ((dest int) (source int) (n int) (s int)) (queued-step! 3 dest source n s 1))
+
+  ;;; Launches. Step 2 fails after the work is queued, and step 5 before.
+
+  (def- ending-mode () -> i64 !ffi (case (var ending) (1 (stuck)) ((2 5) (dead)) (t (runs))))
+  (def- launch-target! ((comm int) (s int)) -> i64 !ffi
+    (inc! sent)
+    (var! pool-length (rd (current-session) RtState.cu_pool_len) handles (rd (current-session) RtState.active_handles))
+    (cond ((fails-at? 5) (nccl-error))
+          (t (run! s 25 (ending-mode) (small comm)) (if (fails-at? 2) (nccl-error) 0))))
+  ;; Both ranks give the same data, which may be in the buffer of the result.
+  (on-call on-all-gather ((source int) (dest int) (n int) (dtype i64) (comm int) (s int))
+    (let* ((bytes (fx* (small n) (if (fx= dtype (enum ncclUint8)) 1 4)))
+           (_fits (chk (fx<= bytes (gather-limit)) (cat "all-gather: " (str bytes) " bytes of " (str (gather-limit)))))
+           (data (copied source bytes)))
+      (each (i 0 2) (copy! (+ dest (fx* i bytes)) data bytes))
+      (release data)
+      (if (fx= (var in-target) 1) (launch-target! comm s) (progn (run! s 1 (runs) (small comm)) 0))))
+  (def- transfer! ((comm int) (s int)) -> i64 !ffi
+    (var! pending-stream (small s) pending-comm (small comm))
+    (inc! pending)
+    (inc! sent)
+    0)
+  (on-call on-send ((_source int) (_n int) (_dtype i64) (_rank i64) (comm int) (s int)) (transfer! comm s))
+  (on-call on-receive ((_dest int) (_n int) (_dtype i64) (_rank i64) (comm int) (s int))
+    (if (and (fails-at? 4) (fx> (var pending) 0)) (nccl-error) (transfer! comm s)))
+
+  (on-call on-faulty-query ((s int)) (if (fx= (c-query s) 0) 0 (driver-error)))
+  ;; Ends 3 and 5 have no cuStreamQuery, and 4 has one that fails while the stream is busy.
+  (def- spoil-query! () -> bool !ffi
+    (case (var ending)
+      ((3 5) (on! (p2p) RtNcclP2pApi.cuStreamQuery nil))
+      (4 (on! (p2p) RtNcclP2pApi.cuStreamQuery on-faulty-query))
+      (t t)))
+  (on-call on-group-start () (var! pending 0) 0)
+  (on-call on-target-group-start () (spoil-query!) (var! pending 0) 0)
+  (on-call on-group-end ()
+    (if (fx> (var pending) 0) (run! (var pending-stream) 25 (ending-mode) (var pending-comm)) t)
+    (var! pending 0)
+    (if (fails-at? 2) (nccl-error) 0))
+
+  ;; A slot that is back in the pool or free while the group is busy was released too early. The pool need not call the
+  ;; driver, so this looks at every abort and query.
+  (def- check-slots! () -> bool !ffi
+    (let ((st (current-session)))
+      (if (and (fx> (var sent) 0)
+            (fx= (rd st RtState.is_cuda) 1)
+            (busy?)
+            (or (fx> (rd st RtState.cu_pool_len) (var pool-length)) (fx< (rd st RtState.active_handles) (var handles))))
+        (model! (early-releases) (fx+ (faults (early-releases)) 1))
+        t)))
+  (on-call on-watched-abort ((comm int)) (check-slots!) (c-abort comm))
+  (on-call on-watched-query ((s int)) (check-slots!) (c-query s))
+  (on-call on-clear ((_p int) (_v i64) (_n int) (s int)) (run! s 1 (runs) 1) 0)
+  (on-call on-target-reduce ((_source int) (_dest int) (_n int) (_dtype i64) (_op i64) (comm int) (s int))
+    (spoil-query!)
+    (launch-target! comm s))
+
+  ;;; Sessions.
+
+  ;; Code of a reply, or of the error code of a function, in the scenarios.
+  (def- code-of ((reply str)) -> i64
+    (cond ((equal reply "") 5) ((equal reply "OK") 0) ((says? reply "ERR_DIST_NCCL") 1) ((says? reply "ERR_CUDA") 2)
+          ((says? reply "ERR_SESSION_POISONED") 3) ((says? reply "ERR_DIST_GROUP_ABORTED") 4)
+          ((and (says? reply "OK 81") (not (says? reply "ERR_"))) 0) (t 5)))
+  ;; (outcome (call function argument ...)) is that code for a function of the runtime, which writes its error code.
+  (defmacro outcome (c)
+    `(with-bufs ((code 64) (text 256))
+       (st-u8 code 0 0) (if ,(append c '(code text 256)) 0 (code-of (text-at code)))))
+
+  (def- open-gap! ((ss int) (reply int)) -> int !ffi
+    (let ((st (model-session! ss reply)))
+      (each (i 0 2) (wr! (group i) RtDistGroup.rank 1 RtDistGroup.bf16_send_buf 0))
+      (on! st RtState.cu.cuMemAlloc_v2 on-buffer RtState.cu.cuMemcpyHtoD_v2 on-upload-now
+           RtState.cu.cuMemcpyDtoH_v2 on-download-now)
+      (wr! st RtState.active_handles 2 RtState.last_new_slot 2)
+      (on! (nccl) RtNcclApi.ncclAllGather on-all-gather RtNcclApi.ncclGroupStart on-group-start
+           RtNcclApi.ncclGroupEnd on-group-end RtNcclApi.ncclSend on-send RtNcclApi.ncclRecv on-receive)
+      (wr! (osg) RtOsState.tried 1)
+      (st-u8 (ref "&g_hrg.tried") 0 1)
+      (on! (osg) RtOsState.cuMemHostAlloc on-host-buffer RtOsState.cuMemFreeHost on-host-release)
+      (fill! (ref "g_hr") 0 (const RtHrChan.size))
+      (fill! (ref "g_dma") 0 (const RtDmaChan.size))
+      (var! buffer-count 0 device-bytes 0 host-bytes 0 stage-count 0 stage-hot 0 stage-released 0 host-hot 0
+            host-released 0 in-target 0 sent 0 pending 0)
+      st))
+
+  ;; A failed all-to-all aborts its group, so a graph of that group is refused before its launch.
+  (def- run-captured! ((seen int)) -> bool !ffi
+    (let* ((ss (record RtCudaStreamsState)) (reply (alloc 1024)) (st (open-gap! ss reply)))
+      (wr! st RtState.cu.cuStreamBeginCapture_v2 (leaf "ev_cap_begin") RtState.cu.cuStreamEndCapture (leaf "graph_end")
+           RtState.cu.cuGraphInstantiateWithFlags (leaf "ev_cap_inst") RtState.cu.cuGraphLaunch (leaf "ev_cap_glaunch")
+           RtState.cu.cuGraphDestroy (leaf "graph_free") RtState.cu.cuGraphExecDestroy (leaf "graph_exec_free"))
+      (model! (graphs) 0)
+      (expect-wire! st "CGRAPH_BEGIN" "")
+      (collective! st 0 5)
+      (let ((id (capture-end! st)))
+        (forget-launches!)
+        (var! failing 2 ending 0)
+        (let* ((code (code-of (wire! st (cat "DIST_ALL_TO_ALL 0 1 " (handle 1))))) (before (launched (stream session)))
+               (again (code-of (wire! st (replay-request id 1)))))
+          (words! seen (list code again 0 0 0 (rd st RtState.poisoned) 0 0 0 0 0 1 0 0 0
+                             (fx- (launched (stream session)) before)))))
+      (var! failing 0)
+      (watch-heap! nil)
+      (free-graph-buffers! st)
+      (end-model! st)
+      (release-buffers!)
+      (release ss reply)))
+
+  ;;; Calls under test, by kind of scenario and variant. Each returns its code.
+
+  ;; A direct preflight, an all-reduce that allocates its output, and a barrier.
+  (def- run-collective! ((st int) (kind i64) (variant i64)) -> i64 !ffi
+    (let ((abort (rd (p2p) RtNcclP2pApi.ncclCommAbort)) (query (rd (p2p) RtNcclP2pApi.cuStreamQuery))
+          (reduce (rd (nccl) RtNcclApi.ncclAllReduce)))
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort on-watched-abort RtNcclP2pApi.cuStreamQuery on-watched-query)
+      (on! (nccl) RtNcclApi.ncclAllReduce on-target-reduce)
+      (on! st RtState.cu.cuMemsetD32Async on-clear)
+      (var! in-target (bit (fx= kind 3)))
+      (if (fx= kind 3) (spoil-query!) t)
+      (if (fails-at? 2) (env! "ALIEN_ML_NCCL_TIMEOUT_MS" "60000") t)
+      (let ((code (case variant
+                    (0 (let* ((schedule (record DistPreflight DistPreflight.op_code 5 DistPreflight.seq_num 1))
+                              (code (outcome (call "dist_nccl_preflight" st (group 0) schedule t 0))))
+                         (release schedule)
+                         code))
+                    (1 (with-bufs ((op 4) (out 8))
+                         (text! op 4 "sum")
+                         (st-u64 out 0 0)
+                         (outcome (call "rt_dist_allreduce_into" st 0 1 op (call "rt_make_handle" 1 1) 0 out))))
+                    (t (outcome (call "rt_dist_barrier" st 0 1))))))
+        (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+        (wr! (p2p) RtNcclP2pApi.ncclCommAbort abort RtNcclP2pApi.cuStreamQuery query)
+        (wr! (nccl) RtNcclApi.ncclAllReduce reduce)
+        code)))
+
+  ;; An all-to-all of a whole tensor, of counts, of quantized counts, or without the wire, whose reply can hide the
+  ;; code. A tiny pool shows a release that comes too early to the driver. It would also synchronize for room, and so
+  ;; hide that nobody waited, so work that just runs and work of a sibling keep the usual pool.
+  (def- run-all-to-all! ((st int) (variant i64) (small-pool bool)) -> i64 !ffi
+    (on! (nccl) RtNcclApi.ncclGroupStart on-target-group-start)
+    (if small-pool (wr! st RtState.cu_pool_cap_bytes 1) t)
+    (case variant
+      (3 (with-bufs ((out 8)) (st-u64 out 0 0)
+           (outcome (call "rt_dist_all_to_all" st 0 1 (call "rt_make_handle" 1 1) out))))
+      (0 (code-of (wire! st (cat "DIST_ALL_TO_ALL 0 1 " (handle 1)))))
+      (1 (code-of (wire! st (cat "DIST_ALL_TO_ALL_V 0 1 " (handle 1) " 2 8 8 8 8"))))
+      (t (code-of (wire! st (cat "DIST_ALLTOALLV_QUANT 0 1 " (handle 1) " f32 0 2 8 8 8 8"))))))
+
+  ;; The runtime only looks whether these are there. A call fails.
+  (on-call on-registration ((_p int) (_n int) (_flags i64)) 1)
+  (on-call on-registration-end ((_p int)) 1)
+  (on-call on-device-address ((_out int) (_p int) (_flags i64)) 1)
+  (def- on-value ((_s int) (_p int) (_v int) (_flags i64)) -> i64 (!io !ffi !try) (driver-call 1))
+  (def- set-up-dma! ((st int)) -> i64 !ffi
+    (let ((hook (ffi-callback on-value ((s c-ptr) (p u64) (v u64) (flags u32)) -> i32)))
+      (st-u64 (ref "&g_hrg.wait64") 0 hook)
+      (st-u64 (ref "&g_hrg.write64") 0 hook)
+      (on! (osg) RtOsState.cuMemHostRegister on-registration RtOsState.cuMemHostUnregister on-registration-end
+           RtOsState.cuMemHostGetDevicePointer on-device-address)
+      (let ((code (outcome (call "rt_dma_setup" st (group 0) (ref "g_dma")))))
+        (st-u64 (ref "&g_hrg.wait64") 0 0)
+        (st-u64 (ref "&g_hrg.write64") 0 0)
+        (on! (osg) RtOsState.cuMemHostRegister nil RtOsState.cuMemHostUnregister nil
+             RtOsState.cuMemHostGetDevicePointer nil)
+        code)))
+  (def- gather-setup! ((st int)) -> i64 !ffi
+    (let ((record (zalloc (macro "RT_OS_REC"))))
+      (wr! (osg) RtOsState.st st)
+      (device-buffer! (addr (osg) RtOsState.gscratch) (fx* (macro "RT_OS_REC") (fx+ (macro "RT_OS_MAX_WORLD") 1)))
+      (host-buffer! (addr (osg) RtOsState.gstage) (macro "RT_OS_HCTL_BYTES"))
+      (let ((code (outcome (call "rt_os_allgather" st (group 0) record))))
+        (wr! (osg) RtOsState.gscratch 0 RtOsState.gstage 0)
+        (release record)
+        code)))
+  ;; The all-gather in the setup of the capture channel, of the host reduction, of the DMA channel and of the one-shot
+  ;; collectives.
+  (def- run-setup! ((st int) (variant i64)) -> i64 !ffi
+    (on! st RtState.cu.cuMemcpyHtoDAsync_v2 on-upload-queued RtState.cu.cuMemcpyDtoHAsync_v2 on-download-queued)
+    (var! in-target 1)
+    (spoil-query!)
+    (case variant
+      (0 (code-of (wire! st (sum-request "NCCL_ALLREDUCE_CAPTURE" 0 1 2))))
+      (1 (outcome (call "rt_hr_setup" st (group 0) (ref "g_hr"))))
+      (2 (set-up-dma! st))
+      (t (gather-setup! st))))
+
+  ;; Moves tensors 1 and 2 to memory of the host, which is returned.
+  (def- without-cuda! ((st int)) -> (list int) !ffi
+    (let ((a (zalloc 64)) (b (zalloc 64)))
+      (wr! st RtState.is_cuda 0 RtState.cu.loaded 0)
+      (each (i 1 3)
+        (wr! (addr st RtState.slots i) RtSlot.is_cuda 0 RtSlot.dev_ptr 0 RtSlot.host_ptr (if (fx= i 1) a b)))
+      (list a b)))
+  ;; Frees the tensors of the host that the runtime made, and then those two.
+  (def- free-tensors! ((st int) (own (list int))) -> bool !ffi
+    (each (i 1 (fx+ (rd st RtState.last_new_slot) 1))
+      (let* ((s (addr st RtState.slots i)) (p (rd s RtSlot.host_ptr)))
+        (if (or (fx= (rd s RtSlot.in_use) 0) (or (= p 0) (member p own))) t (release p))))
+    (if (null own) t (release (nth 0 own) (nth 1 own))))
+
+  (def- numbers-at ((p int) (n i64)) -> (list i64) !ffi
+    (if (fx= n 0) nil (cons (small (ld-i64 p 0)) (numbers-at (+ p 8) (fx- n 1)))))
+  (def- judge! ((i i64) (spec int) (seen int)) -> bool !ffi
+    (let ((bad (gap-verdict spec 64 seen 128)))
+      (chk (fx= bad 0) (cat "gap " (str i) " " (str (numbers-at spec 8)) ": mask 0x" (hex (unsigned bad)) ", saw "
+                            (str (numbers-at seen 16))))))
+
+  (def- session-busy () -> i64 !ffi (bit (tail-busy? (stream session))))
+
+  ;; Runs scenario i and writes the 16 words that the policy checks.
+  (def- run-gap! ((i i64) (spec int) (seen int)) -> bool !ffi
+    (let* ((ss (record RtCudaStreamsState)) (reply (alloc 1024)) (st (open-gap! ss reply))
+           (peer (group-snapshot (group 1)))
+           (words (numbers-at spec 8)) (kind (nth 0 words)) (variant (nth 1 words)) (cpu (fx= (nth 4 words) 1))
+           (sibling (fx= (nth 5 words) 1))
+           (start (clock)))
+      (var! failing (nth 2 words) ending (nth 3 words))
+      (if sibling (run! (stream user3) 60 (runs) 2) t)
+      (let* ((own (if cpu (without-cuda! st) nil))
+             (tight (and (not sibling) (fx> (var failing) 0) (fx> (var ending) 0)))
+             (code (case kind (0 (run-all-to-all! st variant tight))
+                     (1 (run-setup! st variant)) (t (run-collective! st kind variant)))))
+        (if cpu (forget-launches!) t)
+        (let* ((took (- (clock) start)) (busy (session-busy)) (poisoned (rd st RtState.poisoned))
+               (kept (and (or (not sibling) (tail-busy? (stream user3))) (peer-kept? peer)))
+               (aborted (aborted-at 1)) (coll (fx>= kind 3))
+               (released (if coll (ld-i64 (ref "&g_rt_teardown_deadline_ms") 0) (var releases)))
+               (freed (if coll (fx- (rd st RtState.active_handles) 2) (var stage-released)))
+               (host (if coll (if (fx= aborted 0) -1 (- (clock) aborted)) (var host-released))))
+          (var! in-target 0 failing 0)
+          (let ((ended (code-of (wire! st "DIST_DESTROY 0"))))
+            (words! seen
+              (list code ended took busy (session-busy) poisoned (rd st RtState.poisoned) (faults (early-releases))
+                    (var host-hot) (var stage-hot) (faults (hangs)) (bit kept) released freed host
+                    (if (fx= kind 1) (var stage-count) (var sent))))))
+        (judge! i spec seen)
+        (if (and (fx= (rd st RtState.poisoned) 0) (not cpu)) ;; The peer can go on.
+          (progn (expect-wire! st "STREAM_SET 2" "") (collective! st 1 5))
+          t)
+        (watch-heap! nil)
+        (free-tensors! st own))
+      (call "rt_host_pool_drain" st)
+      (end-model! st)
+      (release-buffers!)
+      (release peer ss reply)))
+
+  (def- check-gap! ((i i64)) -> bool !ffi
+    (let ((spec (zalloc 64)) (seen (alloc 128)))
+      (chk (fx= (gap-case i spec 64) 0) "scenario of a gap")
+      (watch-heap! t)
+      (if (= (ld-i64 spec 0) 2) (progn (run-captured! seen) (judge! i spec seen)) (run-gap! i spec seen))
+      (release spec seen)))
+
+  (def test-gaps! () -> bool !ffi
+    (env! "ALIEN_ML_DIST_FAST_EXCHANGE" "0")
+    (env! "ALIEN_ML_SHM_DMA_FORCE" "1")
+    (env! "CUDA_DEVICE_MAX_CONNECTIONS" nil)
+    (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+    (each (i 0 (gap-count)) (check-gap! i))
+    (env! "ALIEN_ML_DIST_FAST_EXCHANGE" nil)
+    (env! "ALIEN_ML_SHM_DMA_FORCE" nil)
+    (on! (nccl) RtNcclApi.ncclGroupStart nil RtNcclApi.ncclGroupEnd nil RtNcclApi.ncclSend nil RtNcclApi.ncclRecv nil)
+    (on! (p2p) RtNcclP2pApi.cuStreamQuery nil RtNcclP2pApi.cuEventQuery nil)
+    (wr! (osg) RtOsState.tried 0 RtOsState.gscratch 0 RtOsState.gstage 0 RtOsState.st 0)
+    (on! (osg) RtOsState.cuMemHostAlloc nil RtOsState.cuMemFreeHost nil)
+    (fill! (ref "&g_hrg") 0 (macro "sizeof(g_hrg)"))
+    (fill! (ref "g_hr") 0 (const RtHrChan.size))
+    (fill! (ref "g_dma") 0 (const RtDmaChan.size))
+    (fill! (ref "g_dma_cap") 0 (const RtDmaCap.size))
+    (close-tests!)))

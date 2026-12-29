@@ -1,0 +1,419 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_replay.aln -- Lifetimes of captured NCCL replays: they drain
+;;; before a group is destroyed, and a graph that captured a group that was destroyed, made again or aborted is refused
+;;; before its launch.
+
+(module w54_pure_drivers.teardown_replay
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs)
+  (export test-replay! test-generations! test-replay-errors! test-capture-owners!)
+
+  ;;; Life of a graph on the wire: capture, replay on other streams, destroy, refuse, free and capture again.
+
+  ;; Request, route and tensors of the captured collective. The last two take the peer-to-peer arena.
+  (def- collectives () -> list
+    '(("NCCL_ALLREDUCE_CAPTURE" "nccl" 1 2) ("NCCL_ALLGATHER_CAPTURE" "nccl" 1 3)
+      ("NCCL_REDUCESCATTER_CAPTURE" "nccl" 3 1) ("DIST_P2P_ALLREDUCE" "nccl" 1 2)
+      ("NCCL_ALLREDUCE_CAPTURE" "p2p" 1 2) ("DIST_P2P_ALLREDUCE" "p2p" 1 2)))
+  (def- replay-cases () -> (list sym)
+    '(switched comm two-streams stuck synced sync-fault plain sibling both aborted reused))
+  (def- collect-group! ((st int) (c list) (pg i64)) -> bool !ffi
+    (collect! st (nth 0 c) pg (nth 2 c) (nth 3 c) (nth 1 c)))
+
+  ;; Gives group i an arena, with event 20 + i.
+  (def- arena! ((i i64)) -> bool !ffi
+    (wr! (group i) RtDistGroup.p2p_ar_ready 1 RtDistGroup.p2p_max_bytes 4096 RtDistGroup.p2p_cta_stride 4096
+         RtDistGroup.p2p_self_ptr (dev 123) RtDistGroup.p2p_order_ev (fx+ 20 i)))
+
+  (on-call on-gone-peer ((_st int) (_abort i64) (_waited i64) (_code int) (_text int) (_n int)) 0)
+  ;; A replay whose synchronization finds that the peers are gone.
+  (def- faulty-sync! ((st int) (id i64)) -> bool !ffi
+    (let* ((sync (ref "&g_rt_dist_sync_comm_fn")) (saved (ld-u64 sync 0)))
+      (expect-wire! st "STREAM_SET 1" "")
+      (var! (delay (stream user1)) 45)
+      (st-u64 sync 0 (ffi-callback on-gone-peer ((st c-ptr) (abort u32) (waited u32) (code c-ptr) (text c-ptr) (n u64))
+                                   -> i32))
+      (chk (says? (wire! st (replay-request id 1)) "ERR_SESSION_POISONED") "synchronized replay without peers")
+      (chk (and (fx= (var launches (stream user1)) 1) (fx= (rd st RtState.poisoned) 0)) "one launch, no poison")
+      (st-u64 sync 0 saved)))
+
+  ;; Replays graph id as the case says. Returns the ms until the group is idle.
+  (def- replays! ((k sym) (st int) (id i64) (arena bool)) -> i64 !ffi
+    (let ((run! (lambda ((sid i64) (ms i64)) -> bool (replay! st id sid ms 0))))
+      (case k
+        ((switched reused both) (run! 1 45) 45)
+        (comm (run! -1 45) 45)
+        (two-streams (run! 1 20) (run! 2 45) 45)
+        (stuck (run! 1 -2) 100)
+        ((plain sibling) (run! 1 45) 0)
+        (synced
+          (on! st RtState.cu.cuStreamSynchronize on-stream-done)
+          (replay! st id 1 45 1)
+          (each (i 0 2) (chk (fx= (rd (group i) RtDistGroup.fallback_streams) 0) "synchronized replay is forgotten"))
+          (var! (launches (stream user1)) 0)
+          (if arena t (launch! st 1 1 200 "DIST_P2P_ALLREDUCE" "nccl"))
+          0)
+        (sync-fault (faulty-sync! st id) 45)
+        (t ;; aborted
+          (call "rt_nccl_abort_comm" (group 0))
+          (refused! st id 0)
+          (refused! st id 1)
+          (var! g_r6_abort_cnt 0 abort_mask 0)
+          0))))
+
+  ;; After the teardown: graphs of the group are refused, also when a new group has its number, and those of others
+  ;; still run.
+  (def- check-after! ((k sym) (st int) (id i64) (c list)) -> bool !ffi
+    (let ((pg (group 0)) (peer (group 1)) (other (in? k '(plain sibling))))
+      (if (eq k 'reused)
+        (progn (copy! pg peer (const RtDistGroup.size))
+               (wr! pg RtDistGroup.pg_id 0 RtDistGroup.nccl_comm 3 RtDistGroup.fallback_streams 0))
+        t)
+      (if other (replay! st id 0 0 0) (progn (refused! st id 0) (refused! st id 1)))
+      (var! (ready (stream user1)) 0)
+      (on! st RtState.cu.cuStreamSynchronize on-sync-ok)
+      (if (eq k 'sibling) (chk (fx= (rd peer RtDistGroup.fallback_streams) 3) "streams of the sibling") t)
+      (free-graph! st id)
+      (chk (and (fx= (var graphs) 0) (fx= (rd st RtState.live_cgraph_count) 0)) "the graph is gone")
+      (if (eq k 'reused)
+        (progn ;; A new capture in the same slot belongs to the new group.
+          (expect-wire! st "CGRAPH_BEGIN" "")
+          (collect-group! st c 0)
+          (let ((again (capture-end! st)))
+            (replay! st again 2 5 0)
+            (chk (fx= (rd pg RtDistGroup.fallback_streams) 4) "stream of the new graph")
+            (var! (ready (stream user2)) 0)
+            (free-graph! st again)))
+        t)))
+
+  (def- check-replay! ((c list) (k sym) (arena bool)) -> bool !ffi
+    (with-session (st ss reply 2 100)
+      (let ((pg (group 0)) (peer (group 1)))
+        (graph-driver! st)
+        (on! st RtState.cu.cuEventRecord on-record RtState.cu.cuStreamWaitEvent on-event-wait
+             RtState.cu.cuEventDestroy_v2 on-event-free)
+        (on! (nccl) RtNcclApi.ncclAllReduce on-node RtNcclApi.ncclAllGather on-gather-node
+             RtNcclApi.ncclReduceScatter on-node)
+        (slot! st 3 32 (dev 196608))
+        (wr! st RtState.active_handles 3 RtState.last_new_slot 3)
+        (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+        (each (i 0 2) (wr! (group i) RtDistGroup.bf16_send_buf 0) (if arena (arena! i) t))
+        (expect-wire! st "CGRAPH_BEGIN" "")
+        (if (eq k 'plain) t (collect-group! st c (bit (eq k 'sibling))))
+        (if (eq k 'both) (collect-group! st c 1) t)
+        (let* ((id (capture-end! st))
+               (_idle (chk (and (fx= (var launches (stream session)) 0) (fx= (rd pg RtDistGroup.fallback_streams) 0)
+                                (fx= (rd peer RtDistGroup.fallback_streams) 0)
+                                (fx= (rd pg RtDistGroup.p2p_has_last_stream) 0)) "a capture launches nothing"))
+               (ms (replays! k st id arena)) (stuck (eq k 'stuck))
+               ;; Pending work of a sibling is never joined: the communicator is aborted, not destroyed.
+               (busy (or (in? k '(plain sibling)) (and (eq k 'synced) (not arena))))
+               (label (lambda ((what str)) -> str (cat "replay " (nth 0 c) " " (nth 1 c) " " (str k) ": " what))))
+          (expect-wire! st "STREAM_SET 0" "")
+          (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+          (fill! (cell polls) 0 (fx* 8 (streams)))
+          (if (eq k 'plain)
+            (chk (and (fx= (rd pg RtDistGroup.fallback_streams) 0) (fx= (var launches (stream user1)) 1))
+                 (label "a graph without the group"))
+            t)
+          (if arena (wr! pg RtDistGroup.world_size 1) t) ;; The barrier of the peers isn't under test.
+          (wire! st "DIST_DESTROY 0")
+          (chk (says? (text-at reply) (if stuck "ERR_SESSION_POISONED" "OK 81")) (label (text-at reply)))
+          (chk (fx= (elapsed) ms) (label (cat "wait of " (str (elapsed)) " ms")))
+          (chk (and (fx= (var destroyed_early) 0) (fx= (var early) 0) (fx= (var g_r6_sync_cnt) 0)
+                    (fx= (rd st RtState.poisoned) (bit stuck))) (label "early release, blocking call or poison"))
+          (chk (and (fx= (var abort_mask) (bit (or stuck busy))) (fx= (rd pg RtDistGroup.active) 0)
+                    (fx= (rd peer RtDistGroup.aborted) 0)) (label "aborts"))
+          (chk (fx= (var g_r6_destroy_cnt) (bit (not (or stuck (or busy (eq k 'aborted)))))) (label "communicators"))
+          (case k
+            (two-streams (chk (and (fx> (var polls (stream user1)) 0) (fx> (var polls (stream user2)) 0))
+                              (label "polls of both streams")))
+            ;; It asks whether the device is busy and doesn't drain it.
+            (plain (chk (fx= (var polls (stream user1)) 1) (label "one poll")))
+            (t t))
+          (if stuck t (check-after! k st id c))))
+      (free-graph-buffers! st)))
+
+  ;; Any replay orders behind, and marks, every group with a live arena, so plain and sibling need none.
+  (def test-replay! () -> bool !ffi
+    (each (v 0 (length (collectives)))
+      (each (i 0 (length (replay-cases)))
+        (let ((k (nth i (replay-cases))))
+          (if (and (fx>= v 4) (in? k '(plain sibling))) t
+              (check-replay! (nth v (collectives)) k (fx>= v 4))))))
+    (close-graphs!))
+
+  ;;; Generations of DMA channels and membership of groups in the records of graphs.
+
+  ;; (asks? (call function argument ...)) adds room for an error code and text, the variables code and text.
+  (defmacro asks? (c) (append c '(code text 256)))
+  (def- says-code? ((code int) (want str)) -> bool !ffi (equal (text-at code) want))
+  (defmacro with-errors (&rest body)
+    `(let* ((code (alloc 64)) (text (alloc 256))) ,@body (release code text)))
+  (def- capturing! ((st int) (slot i64)) -> bool !ffi
+    (wr! st RtState.cu.capturing_gid slot RtState.cu.is_capturing (bit (fx> slot 0))))
+  (def- all-members () -> i64 4294967295)
+  (def- highest () -> int 18446744073709551615)
+  (def- dma-gen ((g int) (i i64)) -> int !ffi (rd g RtCudaGraph.dma_gen i))
+
+  ;; One channel: recorded, replayed, and refused when its generation differs only in the high half.
+  (def- check-channel! ((st int) (g int) (c int) (code int) (text int)) -> bool !ffi
+    (let ((pg (group 0)) (s (stream user1)))
+      (chk (asks? (call "rt_dma_cap_record_order" st pg c s)) "record the channel")
+      (chk (and (fx= (rd g RtCudaGraph.dma_pg_mask) 1) (= (dma-gen g 0) 7) (fx= (rd c RtDmaCap.has_ev_done) 0))
+           "record of the channel")
+      (wr! st RtState.cu.is_capturing 0)
+      (chk (asks? (call "rt_dma_cap_graph_validate" st 1)) "graph of the channel")
+      (chk (and (asks? (call "rt_dma_cap_graph_post_launch" st 1 s)) (fx= (rd c RtDmaCap.has_ev_done) 1))
+           "event of a launch")
+      (on! st RtState.cu.cuStreamWaitEvent on-event-wait)
+      (chk (asks? (call "rt_dma_cap_graph_wait_ev" st 1 s)) "wait for the last launch")
+      (chk (fx= (rd pg RtDistGroup.fallback_streams) 0) "a channel is no member")
+      (wr! c RtDmaCap.dma_gen (+ (rd c RtDmaCap.dma_gen) 4294967296))
+      (chk (and (not (asks? (call "rt_dma_cap_graph_validate" st 1))) (says-code? code "ERR_DIST_INVALID"))
+           "other generation")
+      (call "rt_dma_cap_graph_release" st 1)
+      (chk (asks? (call "rt_dma_cap_graph_validate" st 1)) "released graph")))
+
+  ;; All 16 groups with channels and communicators in one graph.
+  (def- check-members! ((st int) (g int) (code int) (text int)) -> bool !ffi
+    (let ((s (stream user1)) (first (group 0)))
+      (wr! st RtState.cu.is_capturing 1)
+      (each (i 0 16)
+        (let ((pg (group i)) (c (capture-channel i)))
+          (if (fx= i 0) t (progn (copy! pg first (const RtDistGroup.size))
+                                 (copy! c (capture-channel 0) (const RtDmaCap.size))))
+          (wr! pg RtDistGroup.pg_id i)
+          (wr! c RtDmaCap.dma_gen (- (highest) i))
+          (chk (asks? (call "rt_dma_cap_record_order" st pg c s)) "record a channel")
+          (chk (asks? (call "rt_nccl_before_launch" st pg)) "record a communicator")
+          (chk (= (dma-gen g i) (- (highest) i)) "generation of a member")))
+      (chk (fx= (rd g RtCudaGraph.dma_pg_mask) (all-members)) "32 members")
+      (wr! st RtState.cu.is_capturing 0)
+      (chk (asks? (call "rt_dma_cap_graph_validate" st 1)) "graph of 32 members")
+      (chk (asks? (call "rt_dma_cap_graph_wait_ev" st 1 s)) "replay of 32 members")
+      (each (i 0 16) (chk (not (= (call "rt_fallback_bits" (group i) s) 0)) "stream of a replay"))
+      (call "rt_p2p_ar_on_stream_sync" s)
+      (each (i 0 16) (chk (fx= (rd (group i) RtDistGroup.fallback_streams) 0) "synchronized stream"))))
+
+  ;; The last slot and slots out of range, a group without its owner, and revocation in another session.
+  (def- check-slots! ((st int) (g int) (last i64) (code int) (text int)) -> bool !ffi
+    (chk (not (asks? (call "rt_dma_cap_graph_wait_ev" st -1 0))) "slot -1")
+    (chk (not (asks? (call "rt_dma_cap_graph_validate" st (fx+ last 1)))) "slot after the last")
+    (wr! (graph st last) RtCudaGraph.dma_pg_mask 2147483648)
+    (wr! (group 15) RtDistGroup.owner 0)
+    (chk (not (asks? (call "rt_dma_cap_graph_validate" st last))) "group of nobody")
+    (wr! (group 15) RtDistGroup.owner st)
+    (chk (asks? (call "rt_dma_cap_graph_validate" st last)) "group of the session")
+    (let ((other (record RtState)))
+      (copy! (graph other 1) g (const RtCudaGraph.size))
+      (call "rt_revoke_captures" other 15)
+      (chk (and (= (dma-gen (graph other 1) 15) 0) (asks? (call "rt_dma_cap_graph_validate" st 1)))
+           "revoked in one session")
+      (release other)))
+
+  ;; A group that is made again during a capture doesn't adopt the nodes of the one before.
+  (def- check-revoked! ((st int) (code int) (text int)) -> bool !ffi
+    (let ((pg (group 0)))
+      (wr! st RtState.cu.is_capturing 1)
+      (call "rt_revoke_captures" st 0)
+      (chk (asks? (call "rt_nccl_before_launch" st pg)) "communicator of the new group")
+      (chk (asks? (call "rt_dma_cap_record_order" st pg (capture-channel 0) (stream user1))) "channel of the new group")
+      (chk (not (asks? (call "rt_capture_group" st 16 0 nil))) "group 16")
+      (wr! st RtState.cu.capturing_gid (const RtState.cgraphs.len))
+      (chk (not (asks? (call "rt_nccl_before_launch" st pg))) "capture in the slot after the last")
+      (wr! st RtState.cu.capturing_gid 0)
+      (chk (not (asks? (call "rt_nccl_before_launch" st pg))) "capture in slot 0")
+      (wr! st RtState.cu.is_capturing 0)
+      (chk (and (fx= (rd pg RtDistGroup.fallback_streams) 0) (not (asks? (call "rt_dma_cap_graph_validate" st 1)))
+                (says-code? code "ERR_DIST_GROUP_ABORTED")) "nodes of the group before")))
+
+  ;; The generation of a group ends at the highest number, and the slot is taken for good.
+  (def- check-last-generation! ((st int) (last i64) (code int) (text int)) -> bool !ffi
+    (let* ((pg (group 15)) (gen (close-gen-at 15)) (saved (ld-u64 gen 0)))
+      (st-u64 gen 0 (- (highest) 1))
+      (call "rt_dist_close_group_rc" st pg t)
+      (chk (and (fx= (rd pg RtDistGroup.active) 0) (= (ld-u64 gen 0) (highest)) (call "rt_dist_slot_taken" 15))
+           "highest generation")
+      (st-u64 gen 0 saved)
+      (wr! pg RtDistGroup.active 1 RtDistGroup.owner st)
+      (chk (not (asks? (call "rt_dma_cap_graph_validate" st last))) "graph of a closed group")
+      (call "rt_dma_cap_graph_release" st last)
+      (chk (asks? (call "rt_dma_cap_graph_validate" st last)) "released graph of a closed group")))
+
+  (def- owned-group! ((i i64) (owner int)) -> bool !ffi
+    (assign! (group i) RtDistGroup RtDistGroup.active 1 RtDistGroup.is_nccl 1 RtDistGroup.pg_id i
+             RtDistGroup.owner owner RtDistGroup.send_fd -1 RtDistGroup.recv_fd -1))
+
+  (def test-generations! () -> bool !ffi
+    (let* ((st (record RtState)) (ctl (zalloc (capture-size))) (g (graph st 1))
+           (last (fx- (const RtState.cgraphs.len) 1)))
+      (owned-group! 0 st)
+      (st-u64 (ref "&g_rt_reg_owner") 0 st)
+      (on! st RtState.cu.cuEventRecord on-record)
+      (capturing! st 1)
+      (with-errors
+        (check-channel! st g (capture-channel! 0 st ctl 7) code text)
+        (check-members! st g code text)
+        (check-slots! st g last code text)
+        (check-revoked! st code text)
+        (fill! (capture-channel 0) 0 (macro "sizeof(g_dma_cap)"))
+        (check-last-generation! st last code text))
+      (st-u64 (ref "&g_rt_reg_owner") 0 0)
+      (fill! (group 0) 0 (all-groups))
+      (release ctl st)))
+
+  ;;; Replays that fail: a driver error can leave a part of a repeated launch running, and a failed record of the event
+  ;;; comes even later.
+
+  (def- error-cases () -> (list sym) '(first second record adopted null-stream epoch arena))
+  (on-call on-failed-record ((e int) (s int))
+    (chk (and (not (= e 0)) (not (= s 0))) "failed record of an event")
+    (driver-error))
+
+  (def- check-group-again! ((k sym) (st int) (id i64)) -> bool !ffi
+    (let ((pg (group 0)))
+      (wr! pg RtDistGroup.world_size 1)
+      (expect-wire! st (if (eq k 'epoch) "DIST_ABORT_EPOCH" "DIST_P2P_AR_FREE 0") "")
+      (wr! pg RtDistGroup.active 1 RtDistGroup.aborted 0 RtDistGroup.nccl_comm 3)
+      (refused! st id 0)))
+
+  ;; Replays on user stream 1, a stream of the caller or the null stream, and counts what was launched.
+  (def- check-launches! ((k sym) (st int) (id i64)) -> bool !ffi
+    (expect-wire! st "STREAM_SET 1" "")
+    (if (in? k '(adopted null-stream)) (caller-stream! st (if (eq k 'adopted) (stream last) 0)) t)
+    (let* ((s (small (rd st RtState.cu.stream))) (poisoned (in? k '(first second record)))
+           (ctl (if (eq k 'record) (zalloc (capture-size)) 0))
+           (cmd (cat (replay-request id 0) " " (if (eq k 'second) "3" "1"))))
+      (var! (delay s) 42)
+      (if (eq k 'record)
+        (let ((g (graph st (graph-slot st id))))
+               (wr! g RtCudaGraph.dma_pg_mask (fxor (rd g RtCudaGraph.dma_pg_mask) 1) (RtCudaGraph.dma_gen 0) 17)
+               (capture-channel! 0 st ctl 17)
+               (on! st RtState.cu.cuEventRecord on-failed-record))
+        t)
+      (var! submits 0 fail-at (case k (first 1) (second 2) (t 3)))
+      (if (eq k 'null-stream)
+        (progn ;; The request refuses a null handle, so the hooks around a launch run on their own.
+          (chk (and (fx= s 0) (says? (wire! st cmd) "ERR_INVALID_ARG") (fx= (var submits) 0))
+               "graph on the null stream")
+          (let ((slot (graph-slot st id)))
+            (chk (call "rt_dma_cap_graph_wait_ev" st slot 0 0 0 0) "tracking of the null stream")
+            (chk (fx= (call-field st RtState.cu.cuGraphLaunch (rd (graph st slot) RtCudaGraph.exec) 0) 0)
+                 "launch on the null stream")))
+        (let ((reply (wire! st cmd)))
+          (chk (says? reply (if poisoned "ERR_SESSION_POISONED" "OK 81")) (cat "replay error " (str k) ": " reply))))
+      (chk (and (fx= (rd st RtState.poisoned) (bit poisoned)) (not (= (call "rt_fallback_bits" (group 0) s) 0)))
+           (cat "replay error " (str k) ": poison or tracking"))
+      (chk (and (fx= (var submits) (if (eq k 'second) 2 1)) (fx= (var launches s) (bit (not (eq k 'first)))))
+           (cat "replay error " (str k) ": launches"))
+      (if (eq k 'record) (progn (fill! (capture-channel 0) 0 (const RtDmaCap.size)) (release ctl)) t)
+      (if (in? k '(adopted null-stream))
+        (progn
+          (caller-stream! st -1)
+          (expect-wire! st "DIST_DESTROY 0" "")
+          (chk (and (fx= (var destroyed_early) 0) (fx= (elapsed) 42) (fx> (var polls s) 0))
+               (cat "replay error " (str k) ": teardown")))
+        t)
+      (var! fail-at 0)))
+
+  (def- check-replay-error! ((k sym)) -> bool !ffi
+    (with-session (st ss reply 1 100)
+      (let ((pg (group 0)) (arena (eq k 'arena)))
+        (wr! pg RtDistGroup.bf16_send_buf 0)
+        (graph-driver! st)
+        (on! st RtState.cu.cuLaunchKernel on-kernel)
+        (on! (nccl) RtNcclApi.ncclAllReduce on-node)
+        (wr! st RtState.active_handles 2 RtState.last_new_slot 2)
+        (if (eq k 'epoch) (progn (wr! pg RtDistGroup.owner 0) (st-u64 (ref "&g_rt_reg_owner") 0 0)) t)
+        (if arena
+          (progn (wr! pg RtDistGroup.p2p_ar_ready 1 RtDistGroup.p2p_max_bytes 4096 RtDistGroup.p2p_cta_stride 4096
+                      RtDistGroup.p2p_self_ptr (dev 123))
+                 (on! st RtState.cu.cuLaunchKernel on-kernel-node))
+          t)
+        (let ((id (capture! st "NCCL_ALLREDUCE_CAPTURE" 0 1 2 (if arena "p2p" "nccl"))))
+          (if (in? k '(epoch arena)) (check-group-again! k st id) (check-launches! k st id))))
+      (free-graph-buffers! st)))
+
+  (def test-replay-errors! () -> bool !ffi
+    (each (i 0 (length (error-cases))) (check-replay-error! (nth i (error-cases))))
+    (close-graphs!))
+
+  ;;; Two sessions capture in the same slot, and then the number of a group changes hands before the old graph is freed.
+
+  ;; Who may record a member: only the session that owns the group, during its capture, with the generation 0.
+  (def- check-recorders! ((a int) (b int) (s i64) (code int) (text int)) -> bool !ffi
+    (let ((pg (group 0)))
+      (chk (asks? (call "rt_capture_group" a 0 0 t)) "record of the owner")
+      (chk (asks? (call "rt_nccl_before_launch" a pg)) "NCCL after P2P")
+      (chk (and (not (asks? (call "rt_capture_group" b 0 0 t))) (fx= (rd (graph b s) RtCudaGraph.dma_pg_mask) 0))
+           "record of another session")
+      (chk (not (asks? (call "rt_capture_group" a 15 0 t))) "group of another session")
+      (chk (not (asks? (call "rt_capture_group" 0 0 0 t))) "record without a session")
+      (chk (not (asks? (call "rt_capture_group" a 4294967295 0 t))) "record of group UINT_MAX")
+      (chk (not (asks? (call "rt_capture_group" a 0 1 t))) "record with a generation")
+      (wr! pg RtDistGroup.active 0)
+      (chk (not (asks? (call "rt_capture_group" a 0 0 t))) "record of an inactive group")
+      (wr! pg RtDistGroup.active 1)
+      (chk (not (asks? (call "rt_dma_cap_graph_validate" 0 s))) "graph without a session")
+      (call "rt_dma_cap_graph_release" a -1)
+      (call "rt_dma_cap_graph_release" a (fx+ s 1))
+      t))
+
+  ;; Session b takes group 0 over. The graph of a stays refused, and that of b needs both of its arenas.
+  (def- check-new-owner! ((a int) (b int) (s i64) (code int) (text int)) -> bool !ffi
+    (let* ((pg (group 0)) (other (group 15)) (owner (ref "&g_rt_reg_owner"))
+           (valid? (lambda ((st int)) -> bool (asks? (call "rt_dma_cap_graph_validate" st s)))))
+      (wr! a RtState.cu.is_capturing 0)
+      (st-u64 owner 0 b)
+      (chk (asks? (call "rt_capture_group" b 15 0 t)) "record of the second session")
+      (chk (not (valid? a)) "graph of a session that isn't current")
+      (chk (fx= (call "rt_dist_close_group_rc" a pg t) 0) "close for a session that isn't current")
+      (copy! pg other (const RtDistGroup.size))
+      (wr! pg RtDistGroup.pg_id 0)
+      (chk (asks? (call "rt_nccl_before_launch" b pg)) "communicator of the new owner")
+      (call "rt_revoke_captures_ex" b 0 t) ;; Its node takes no arena, and nor does it inherit one.
+      (chk (valid? b) "graph without an arena")
+      (chk (asks? (call "rt_capture_group" b 0 0 t)) "arena of the new owner")
+      (wr! b RtState.cu.is_capturing 0)
+      (chk (and (not (asks? (call "rt_dma_cap_graph_wait_ev" a s (stream user1))))
+                (fx= (rd pg RtDistGroup.fallback_streams) 0))
+           "replay of the old owner")
+      (call "rt_dma_cap_graph_release" a s)
+      (wr! pg RtDistGroup.p2p_ar_ready 0)
+      (chk (not (valid? b)) "first arena is gone")
+      (wr! pg RtDistGroup.p2p_ar_ready 1)
+      (wr! other RtDistGroup.p2p_ar_ready 0)
+      (chk (not (valid? b)) "second arena is gone")
+      (wr! other RtDistGroup.p2p_ar_ready 1)
+      (chk (valid? b) "both arenas are back")
+      (st-u64 owner 0 a)
+      (call "rt_revoke_captures_ex" b 15 t)
+      (st-u64 owner 0 b)
+      (chk (and (not (valid? b)) (= (dma-gen (graph b s) 15) 0)) "arena revoked for a session that isn't current")
+      (call "rt_dma_cap_graph_release" b s)
+      t))
+
+  (def test-capture-owners! () -> bool !ffi
+    (let* ((a (record RtState)) (b (record RtState)) (s (fx- (const RtState.cgraphs.len) 1)) (pg (group 0)))
+      (owned-group! 0 a)
+      (owned-group! 15 b)
+      (each (i 0 2) (wr! (group (fx* 15 i)) RtDistGroup.p2p_ar_ready 1))
+      (capturing! a s)
+      (capturing! b s)
+      (st-u64 (ref "&g_rt_reg_owner") 0 a)
+      (with-errors
+        (check-recorders! a b s code text)
+        (check-new-owner! a b s code text)
+        ;; The daemon has no owner, which doesn't stand for any session.
+        (st-u64 (ref "&g_rt_reg_owner") 0 0)
+        (wr! pg RtDistGroup.owner 0)
+        (st-u64 (ref "&g_wire_st") 0 a)
+        (each (i 0 2) (wr! (if (fx= i 0) a b) RtState.cu.is_capturing 1))
+        (chk (not (asks? (call "rt_capture_group" b 0 0 t))) "record of another session of the daemon")
+        (chk (asks? (call "rt_capture_group" a 0 0 t)) "record of the daemon")
+        (call "rt_revoke_captures_ex" a 0 t)
+        (chk (not (asks? (call "rt_dma_cap_graph_validate" a s))) "revoked graph of the daemon"))
+      (st-u64 (ref "&g_wire_st") 0 0)
+      (fill! (group 0) 0 (all-groups))
+      (release a b))))

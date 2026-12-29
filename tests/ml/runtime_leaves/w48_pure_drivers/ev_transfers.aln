@@ -100,7 +100,7 @@
         (small-model! st)
         (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.p2p_ok" 1)
         (p2p-functions! (not (null pack)))
-        (if pack (hook! st "cuLaunchKernel" "c_mr_fail_launch") nil)
+        (if pack (hook! st "cuLaunchKernel" "launch_failure") nil)
         (ev! op-ms 25)
         (ev! op-mode (if hangs (STUCK) (RUNS)))
         (wire! st (cond (mig "LLAMA3_MIG_SEND 0 1 0 16 5 bulk 0") (pack "LLAMA3_KV_SEND 0 1 0 16 5 bulk")

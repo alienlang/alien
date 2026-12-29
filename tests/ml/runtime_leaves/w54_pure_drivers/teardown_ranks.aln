@@ -1,0 +1,271 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_ranks.aln -- Closing the capture channel, whose control page all
+;;; ranks map. A clean close stores STOP there, but a fault of a kernel or launch stays, whoever comes first. STOP
+;;; refuses new launches and replays, and doesn't undo what is complete.
+
+(module w54_pure_drivers.teardown_ranks
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs)
+  (export test-close-race! test-ranks! test-close-order! map-twice! on-launch-failure on-failed-destroy)
+
+  (extern-c c-memfd "memfd_create" ((name c-str) (flags u32)) -> i32)
+  (extern-c c-truncate "ftruncate" ((fd i32) (n i64)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-thread "pthread_create" ((id c-ptr) (attributes c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((id u64) (result c-ptr)) -> i32)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c release-store! "w54_release" ((p c-ptr) (v u64)) -> i64)
+  (extern-c watchdog! "w54_watchdog" ((page c-ptr)) -> i64)
+
+  ;; The page that a peer closes during the next launch, and the one that a kernel faults while its stream drains.
+  (def- cells () -> list '((closing-page 1) (draining-page 1)))
+  (def- fault () -> i64 !ffi (macro "RT_DMA_CAP_FAULT"))
+  (def- stop () -> i64 !ffi (macro "RT_DMA_CAP_STOP"))
+  (def- flag ((page int)) -> i64 !ffi (rd page RtDmaCapCtl.abort_flag))
+
+  ;; Two addresses of the same zeroed n bytes, as (a b).
+  (def map-twice! ((n i64)) -> (list int) !ffi
+    (let* ((fd (c-memfd "teardown" 0)) (_sized (chk (and (fx>= fd 0) (fx= (c-truncate fd n) 0)) "shared memory"))
+           (map (lambda () -> int (c-mmap 0 n (macro "PROT_READ | PROT_WRITE") (macro "MAP_SHARED") fd 0)))
+           (a (map)) (b (map)))
+      (c-close fd)
+      (chk (and (< a 18446744073709551615) (< b 18446744073709551615) (not (= a b))) "shared mappings")
+      (list a b)))
+  ;; A channel that has only its page.
+  (def- bare-channel ((page int)) -> int !ffi (record RtDmaCap RtDmaCap.map page))
+  (def- close-page! ((page int)) -> bool !ffi
+    (let ((c (bare-channel page))) (call "rt_dma_cap_begin_close" c) (release c)))
+
+  ;;; Two closers, and in the last phase a kernel that faults, at the same time in threads. The first phase starts
+  ;;; without a fault and the second with one. A close that looks at the flag and then stores STOP loses a fault only if
+  ;;; that comes in between, a few ns after the start, so the kernel comes a little later in each race.
+  (def- races () -> i64 256)
+
+  ;; Argument of a thread of teardown_worker.als: the channel, or 0 for the kernel, the page, the start, the delay after
+  ;; it, the result, and whether it is ready.
+  (def- racer ((channel int) (page int) (go int) (late i64)) -> int !ffi
+    (let ((r (alloc 48))) (words! r (list channel page go late 2 0)) r))
+  (def- saw-fault ((racer int)) -> int !ffi (ld-u64 racer 32))
+  (def- start! ((arg int)) -> int !ffi
+    (with-bufs ((id 8))
+      (chk (fx= (c-thread id 0 (c-dlsym 0 "w54_racer") arg) 0) "pthread_create")
+      (ld-u64 id 0)))
+  (def- await-ready! ((racer int)) -> bool !ffi (if (= (ld-u64 racer 40) 1) t (await-ready! racer)))
+  (def- finish! ((id int)) -> bool !ffi (chk (fx= (c-join id 0) 0) "pthread_join"))
+
+  (def- check-race! ((phase i64) (late i64) (a int) (b int)) -> bool !ffi
+    (let* ((faulted (fx> phase 0)) (kernel (fx= phase 2)) (go (zalloc 8)) (ca (bare-channel a)) (cb (bare-channel b))
+           (ra (racer ca a go 0)) (rb (racer cb b go 0)) (rk (racer 0 a go late)))
+      (release-store! (addr a RtDmaCapCtl.abort_flag) (if (fx= phase 1) (fault) 0))
+      (let* ((ta (start! ra)) (tb (start! rb)) (tk (if kernel (start! rk) 0)))
+        (await-ready! ra)
+        (await-ready! rb)
+        (if kernel (await-ready! rk) t)
+        (release-store! go 1)
+        (finish! ta)
+        (finish! tb)
+        (if kernel (finish! tk)
+          (chk (and (= (saw-fault ra) (bit faulted)) (= (saw-fault rb) (bit faulted))) "race: what the closers saw")))
+      (chk (fx= (flag a) (if faulted (fault) (stop))) (cat "race: phase " (str phase) " ends with " (str (flag a))))
+      (call "rt_dma_cap_begin_close" cb)
+      (chk (equal (call "rt_dma_cap_faulted" cb) faulted) "race: a late close")
+      (release go ca cb ra rb rk)))
+
+  (def test-close-race! () -> bool !ffi
+    (chk (= (addr 0 RtDmaCapCtl.abort_flag) 4096) "the flag that the emitted watchdog stores")
+    (let* ((pages (map-twice! (capture-size))) (a (nth 0 pages)) (b (nth 1 pages)))
+      (each (phase 0 3) (each (try 0 (races)) (check-race! phase try a b)))
+      (unmap! a (capture-size))
+      (unmap! b (capture-size))))
+
+  ;;; Two ranks close one after the other.
+
+  (def- rank-cases () -> (list sym)
+    '(clean faulted fault-between fault-in-drain sync-after replay-after launch-after interrupted poisoned launch-race))
+
+  (def on-launch-failure ((_f int) (_gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_s int)
+                          (_params int) (_extra int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (let ((page (g closing-page)))
+        (if (= page 0) t
+          (progn (close-page! page) (chk (fx= (flag page) (stop)) "the peer closes") (g! closing-page 0))))
+      (driver-error)))
+  (export-c "launch_failure" on-launch-failure
+            ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                                (s c-ptr) (params c-ptr) (extra c-ptr)) -> i32)
+  (def on-drain-fault ((s int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (if (and (= s (stream up)) (not (= (g draining-page) 0)))
+          (progn (watchdog! (g draining-page)) (g! draining-page 0)) t)
+      (on-query s)))
+
+  (def- rank-session! ((st int) (rank i64) (page int)) -> bool !ffi
+    (wr! (group 0) RtDistGroup.rank rank RtDistGroup.bf16_send_buf 0)
+    (wr! (capture-channel! 0 st page 7) RtDmaCap.tried 1 RtDmaCap.W 2 RtDmaCap.rank rank RtDmaCap.gen (close-gen 0)
+         RtDmaCap.cfg_has_min_bytes 1 RtDmaCap.bytes (capture-size) RtDmaCap.dev_seq (dev 888) RtDmaCap.ev_done 0
+         RtDmaCap.s_up (stream up) RtDmaCap.s_dn (stream down)))
+  (def- capture-sum () -> str !ffi (sum-request "NCCL_ALLREDUCE_CAPTURE" 0 1 2))
+  (def- communicator! ((aborts i64) (destroys i64) (what str)) -> bool !ffi
+    (chk (and (fx= (var abort_mask) aborts) (fx= (var g_r6_destroy_cnt) destroys)) (cat what ": communicator")))
+
+  ;; A rank whose kernel or peer had a fault finds out at the next synchronization.
+  (def- check-interrupted! ((k sym) (st int) (page int)) -> bool !ffi
+    (if (eq k 'interrupted)
+      (progn (chk (fx= (flag page) (stop)) "interrupted: the peer has closed")
+             (watchdog! page)) ;; A GPU wait that isn't met turns STOP into FAULT.
+      t)
+    (chk (says? (wire! st "SYNC") "ERR_DIST_TIMEOUT") "interrupted: synchronization")
+    (communicator! 1 0 "interrupted")
+    (chk (says? (wire! st "DIST_DESTROY 0") "ERR_DIST_TIMEOUT") "interrupted: teardown")
+    (communicator! 1 0 "interrupted teardown"))
+
+  ;; After the close of a peer a rank still synchronizes, but may not replay or launch.
+  (def- check-after-close! ((k sym) (st int) (page int)) -> bool !ffi
+    (chk (fx= (flag page) (stop)) "the peer has closed")
+    (case k
+      (sync-after
+        (expect-wire! st "SYNC" "")
+        (communicator! 0 0 "synchronization after a close")
+        (expect-wire! st "DIST_DESTROY 0" "")
+        (communicator! 0 1 "teardown after a close"))
+      (t
+        (if (eq k 'replay-after)
+          (with-bufs ((code 64) (text 256))
+            (wr! (graph st 5) RtCudaGraph.dma_pg_mask 1 (RtCudaGraph.dma_gen 0) 7)
+            (chk (and (not (call "rt_dma_cap_graph_validate" st 5 code text 256))
+                      (equal (text-at code) "ERR_DIST_TIMEOUT") (fx= (var abort_mask) 1)) "replay after a close"))
+          (progn
+            (on! st RtState.cu.cuLaunchKernel on-launch-failure)
+            (chk (and (says? (wire! st (capture-sum)) "ERR_DIST_TIMEOUT") (fx= (rd (group 0) RtDistGroup.aborted) 1))
+                 "launch after a close")))
+        (chk (fx= (flag page) (stop)) "a refusal is no fault")
+        (wire! st "DIST_DESTROY 0")
+        (chk (and (fx= (var g_r6_destroy_cnt) 0) (fx= (rd st RtState.poisoned) 0)) "teardown after a refusal"))))
+
+  ;; The peer closes between the abort check of rank 0 and its failed launch.
+  (def- check-launch-race! ((st int) (rank i64) (a int) (b int)) -> bool !ffi
+    (if (fx= rank 0)
+      (progn
+        (g! closing-page b)
+        (on! st RtState.cu.cuLaunchKernel on-launch-failure)
+        (chk (says? (wire! st (capture-sum)) "ERR_CUDA") "launch race: failure")
+        (chk (and (= (g closing-page) 0) (fx= (flag a) (fault))) "launch race: fault over stop"))
+      t)
+    (chk (says? (wire! st "DIST_DESTROY 0") "ERR_DIST_TIMEOUT") "launch race: teardown")
+    (communicator! 1 0 "launch race")
+    (chk (fx= (rd st RtState.poisoned) 0) "launch race: poison"))
+
+  ;; A kernel that is past its abort check can fault after the first rank stops, or while it drains.
+  (def- check-close! ((k sym) (st int) (rank i64) (b int)) -> bool !ffi
+    (let ((late (and (eq k 'fault-between) (fx= rank 1)))
+          (drain (eq k 'fault-in-drain)))
+      (if late (watchdog! b) 0)
+      (if (and drain (fx= rank 0))
+        (progn (g! draining-page b) (on! (p2p) RtNcclP2pApi.cuStreamQuery on-drain-fault))
+        t)
+      (let ((bad (or (eq k 'faulted) drain late))
+            (label (cat "close " (str k) ", rank " (str rank))))
+        (chk (says? (wire! st "DIST_DESTROY 0") (if bad "ERR_DIST_TIMEOUT" "OK 81")) label)
+        (communicator! (bit bad) (bit (not bad)) label)
+        (chk (and (fx= (rd st RtState.poisoned) 0) (fx= (var releases) 1) (= (g draining-page) 0))
+             (cat label ": state"))
+        (chk (or (fx= rank 1) (fx= (flag b) (if bad (fault) (stop)))) (cat label ": flag")))))
+
+  (def- check-rank! ((k sym) (rank i64) (a int) (b int)) -> bool !ffi
+    (with-session (st ss reply 1 60)
+      (rank-session! st rank (if (fx= rank 0) a b))
+      (cond ((and (eq k 'poisoned) (fx= rank 0))
+             (wr! st RtState.poisoned 1)
+             (wr! (capture-channel 0) RtDmaCap.reg 1)
+             (chk (and (not (call "rt_dma_cap_free" st 0)) (fx= (flag b) (fault))) "close of a poisoned session")
+             (unmap! a (capture-size)))
+            ((and (in? k '(interrupted poisoned)) (fx= rank 1)) (check-interrupted! k st b))
+            ((and (in? k '(sync-after replay-after launch-after)) (fx= rank 1)) (check-after-close! k st b))
+            ((eq k 'launch-race) (check-launch-race! st rank a b))
+            (t (check-close! k st rank b)))))
+
+  (def test-ranks! () -> bool !ffi
+    (g! closing-page 0 draining-page 0)
+    (each (i 0 (length (rank-cases)))
+      (let* ((k (nth i (rank-cases))) (pages (map-twice! (capture-size))) (a (nth 0 pages)) (b (nth 1 pages)))
+        (if (eq k 'faulted) (watchdog! a) 0)
+        (each (rank 0 2) (check-rank! k rank a b))))
+    (close-tests!)
+    (fill! (group 0) 0 (all-groups)))
+
+  ;;; The channel drains its own work before the runtime asks whether the device is busy, so that a clean teardown
+  ;;; destroys the communicator. All parts of a group close even if the first one fails.
+
+  (def- order-cases () -> (list sym)
+    '(eager-user eager-session graph-only destroy-fails destroy-fails-below-zero peer-busy other-stream two-channels))
+  (def on-failed-destroy ((comm int)) -> i64 (!io !ffi !try)
+    (driver-call (on-close comm) 2))
+  (on-call on-negative-destroy ((comm int)) (on-close comm) -3)
+
+  (def- order-work! ((k sym) (st int)) -> bool !ffi
+    (let ((run! (lambda ((cmd str)) -> bool
+                  (var! (delay (stream user1)) 25)
+                  (expect-wire! st cmd "")
+                  (expect-wire! st "STREAM_SET 0" ""))))
+      (case k
+        ((eager-user destroy-fails peer-busy other-stream) (expect-wire! st "STREAM_SET 1" "") (run! (capture-sum)))
+        (eager-session (var! (delay (stream session)) 25) (expect-wire! st (capture-sum) ""))
+        (graph-only
+          (expect-wire! st "STREAM_SET 1" "")
+          (expect-wire! st "CGRAPH_BEGIN" "")
+          (expect-wire! st (capture-sum) "")
+          (run! (replay-request (capture-end! st) 0)))
+        (two-channels
+          (assign! (ref "g_dma") RtDmaChan RtDmaChan.st st RtDmaChan.state (enum RT_DMA_READY) RtDmaChan.W 2
+                   RtDmaChan.map (map! (const RtDmaCtl.size)) RtDmaChan.bytes (const RtDmaCtl.size)
+                   RtDmaChan.scratch (dev 987) RtDmaChan.rs_fault 1))
+        (t t))
+      (case k
+        (destroy-fails (on! (nccl) RtNcclApi.ncclCommDestroy on-failed-destroy))
+        (destroy-fails-below-zero (on! (nccl) RtNcclApi.ncclCommDestroy on-negative-destroy))
+        (peer-busy (launch! st 2 1 200 "DIST_P2P_ALLREDUCE" "nccl") (expect-wire! st "STREAM_SET 0" ""))
+        (other-stream (var! (ready (stream user3)) 200))
+        (t t))))
+
+  (def- check-order! ((k sym)) -> bool !ffi
+    (let* ((groups (if (in? k '(peer-busy two-channels)) 2 1)) (aborts (in? k '(peer-busy other-stream two-channels)))
+           (failing (in? k '(destroy-fails destroy-fails-below-zero))) (dma (ref "g_dma"))
+           (label (lambda ((what str)) -> str (cat "order " (str k) ": " what))))
+      (with-session (st ss reply groups 60)
+        (wr! ss (RtCudaStreamsState.stream_used 4) 0)
+        (each (i 0 groups) (wr! (group i) RtDistGroup.bf16_send_buf 0))
+        (graph-driver! st)
+        (on! st RtState.cu.cuEventRecord on-timed-record RtState.cu.cuStreamWaitEvent on-event-wait
+             RtState.cu.cuEventDestroy_v2 on-event-free)
+        (on! (p2p) RtNcclP2pApi.cuEventQuery on-timed-query)
+        (var! event-at 0)
+        (fill! dma 0 (const RtDmaChan.size))
+        (fill! (capture-channel 0) 0 (const RtDmaCap.size))
+        (if (eq k 'destroy-fails-below-zero) t (rank-session! st 0 (map! (capture-size))))
+        (wr! (capture-channel 0) RtDmaCap.ev_done (if (eq k 'destroy-fails-below-zero) 0 (event)))
+        (order-work! k st)
+        (wire! st "DIST_DESTROY 0")
+        (chk (says? (text-at reply) (case k (two-channels "ERR_DIST_TIMEOUT")
+                                      (destroy-fails "ncclCommDestroy failed (2)")
+                                      (destroy-fails-below-zero "ncclCommDestroy failed (1)") (t "OK 81")))
+             (label (text-at reply)))
+        (chk (or (not failing) (says? (text-at reply) "ERR_DIST_NCCL")) (label "error code"))
+        (chk (and (fx= (elapsed) (if (in? k '(destroy-fails-below-zero two-channels)) 0 25))
+                  (fx= (rd st RtState.poisoned) 0)) (label "wait"))
+        (communicator! (bit aborts) (bit (not aborts)) (label "teardown"))
+        (chk (and (= (rd (capture-channel 0) RtDmaCap.dma_gen) 0) (= (rd (capture-channel 0) RtDmaCap.map) 0))
+             (label "capture channel"))
+        (chk (or (not (eq k 'two-channels)) (and (fx= (var releases) 2) (= (rd dma RtDmaChan.map) 0)))
+             (label "DMA channel"))
+        (if (eq k 'peer-busy)
+          (progn (chk (fx= (rd (group 1) RtDistGroup.active) 1) (label "peer"))
+                 (launch! st 2 1 20 "DIST_P2P_ALLREDUCE" "nccl"))
+          t)
+        (free-graph-buffers! st))))
+
+  (def test-close-order! () -> bool !ffi
+    (each (i 0 (length (order-cases))) (check-order! (nth i (order-cases))))
+    (close-tests!)
+    (on! (p2p) RtNcclP2pApi.cuEventQuery nil)
+    (fill! (group 0) 0 (all-groups))))

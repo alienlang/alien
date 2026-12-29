@@ -1,13 +1,12 @@
 ;;; Streams, events and NCCL communicators on a virtual clock, for the shared-tail probes of the teardown suite. The C
-;;; runtime calls the ev_* leaves through its driver tables, and the gap and slice probes, which are C, call some of
-;;; them directly.
+;;; runtime calls the ev_* leaves through its driver tables, and the gap and slice probes call some of them directly.
 ;;;
 ;;; A stream runs its operations in order. An operation takes a time, or is stuck until its communicator is aborted,
 ;;; or never ends. An event remembers the last operation of its stream. All operations are in one log in the order of
 ;;; their launch, so one pass over it gives every start and end.
 
-(extern-leaf c_rpc_abort "c_rpc_abort" ((comm i64)) -> i64)
-(extern-leaf c_count_destroy "c_stub_nccl_destroy_cnt" ((comm i64)) -> i64)
+(extern-leaf c_rpc_abort "rpc_abort" ((comm i64)) -> i64)
+(extern-leaf c_count_destroy "count_destroy" ((comm i64)) -> i64)
 (extern-leaf c_abort "abort" () -> i64)
 
 ;; An operation: its stream (-1 once the probe cleared the stream), its place there, and 1 plus the log index of the
@@ -18,11 +17,11 @@
 (static-i64 n_ops 0)
 (static-buf events 2048 :align 8)       ; for each of 128 events: 1 once recorded, and the operation like after
 
-;; What the C probes and the drivers read and write too. ev_kit.aln has the names of the variables. A C compiler may
-;; rely on the alignment of 16 bytes that the x86-64 ABI gives large arrays.
-(static-buf ev_qn 384 :align 16 :export)
-(static-buf ev_comm_ab 32 :align 16 :export)
-(static-buf ev_vars 256 :align 16 :export)
+;; Operations of each stream, when each communicator was aborted, and the variables that the drivers read and write too,
+;; whose names are in ev_kit.aln.
+(static-buf ev_qn 384 :align 8)
+(static-buf ev_comm_ab 32 :align 8)
+(static-buf ev_vars 256 :align 8)
 (struct-layout Vars
   (op_ms i64) (gn i64) (early_free i64) (early_stream i64) (hang i64) (dangling i64) (op_mode i64) (op_comm i64)
   (dead_s i64)
@@ -35,7 +34,7 @@
 
 (static-buf ends 384 :align 8)          ; end of each stream while settle runs
 
-;; Addresses of the clock and of two counters of the C probes, and of the runtime's pointers to the control words.
+;; Addresses of the clock and of two counters of teardown_script.aln, and of the runtime's pointers to the control words.
 (static-i64 clock 0)
 (static-i64 releases 0)
 (static-i64 stream_destroys 0)
@@ -71,6 +70,10 @@
 (def ev_get ((i i64)) -> i64 (return (call-leaf var (shl i 3))))
 (def ev_set ((i i64) (v i64)) -> i64 (return (call-leaf set_var (shl i 3) v)))
 (def ev_depth ((s i64)) -> i64 (return (call-leaf depth s)))
+;; Empties all streams.
+(def ev_forget () -> i64
+  (slice-memset! ev_qn 0 0 384)
+  (return 0))
 ;; When communicator c was aborted, by ncclCommAbort or with kernel 1 through its control word. 0 if it wasn't.
 (def ev_aborted_at ((c i64) (kernel i64)) -> i64
   (return (if (= kernel 1) (load-u64 ctrl_aborted (shl c 3)) (load-u64 ev_comm_ab (shl c 3)))))

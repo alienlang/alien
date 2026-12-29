@@ -18,11 +18,11 @@
 
   (extern-c c-write "write" ((fd i32) (s c-str) (n u64)) -> i64)
   (extern-c c-abort "abort" () -> void)
-  (extern-c c-wire "c_wire" ((st c-ptr) (cmd c-str)) -> c-ptr)
-  (extern-c c-expect "c_expect_wire" ((st c-ptr) (cmd c-str) (want c-str)) -> void)
-  (extern-c c-session "c_rpc_session" ((ss c-ptr) (reply c-ptr) (groups i32) (cap i32)) -> c-ptr)
-  (extern-c caller-stream "c_caller_stream" ((st c-ptr) (id i32)) -> void)
-  (extern-c probe-free "c_probe_free" ((p c-ptr)) -> void)
+  (extern-c c-wire "wire" ((st c-ptr) (cmd c-str)) -> c-ptr)
+  (extern-c c-expect "expect_wire" ((st c-ptr) (cmd c-str) (want c-str)) -> void)
+  (extern-c c-session "rpc_session" ((ss c-ptr) (reply c-ptr) (groups i32) (cap i32)) -> c-ptr)
+  (extern-c caller-stream "caller_stream" ((st c-ptr) (id i32)) -> void)
+  (extern-c probe-free "probe_free" ((p c-ptr)) -> void)
   (extern-c scratch-free "c_rt_session_scratch_free" ((st c-ptr)) -> void)
   (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
   (extern-c c-fallback "c_rt_fallback_bits" ((pg c-ptr) (stream c-ptr)) -> c-ptr)
@@ -74,7 +74,7 @@
   (defmacro ev (nm) `(var-get ,(var-index nm 0 (vars))))
   (defmacro ev! (nm v) `(var-set! ,(var-index nm 0 (vars)) ,v))
 
-  ;; Streams of the C probes and the one that the caller brings, and how an operation runs.
+  ;; Streams of the probes and the one that the caller brings, and how an operation runs.
   (def SESSION () -> i64 1)
   (def SHARED () -> i64 4)
   (def USER1 () -> i64 9)
@@ -103,7 +103,7 @@
 
   ;; ---- Sessions ----
 
-  ;; A session of rpc_session in the C probes, with this model behind it. Each group may wait cap ms, or 30 s for the
+  ;; A session of teardown_script.aln with this model behind it. Each group may wait cap ms, or 30 s for the
   ;; peers.
   (def raw-session ((ss int) (reply int) (cap i64) (groups i64)) -> int !ffi
     (model-bind (c/global "rpc_ms") (c/global "releases") (c/global "stream_destroys")

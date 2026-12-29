@@ -1,6 +1,6 @@
-;;; Shared-tail probes of the teardown suite as a library for the C harness: closing a group waits for the work of
-;;; that group and no other, on streams that several groups, graphs and callers share. The C code of the gap and slice
-;;; probes uses the same sessions.
+;;; Shared-tail probes of the teardown suite as a library for its driver, ../w54_pure_drivers/teardown_driver.aln:
+;;; closing a group waits for the work of that group and no other, on streams that several groups, graphs and callers
+;;; share. The gap and slice probes of the driver use the same sessions.
 ;;; Leaves: event_model.als
 
 (import w18_pure_drivers.driver_kit :as k)
@@ -25,8 +25,8 @@
   (ffi-memset (group 0) 0 (fx* 2 (c/size "RtDistGroup")))
   0)
 
-;; Runs every probe. A check that fails ends the program, and so does an error, which C would only see as another
-;; result.
+;; Runs every probe. A check that fails ends the program, and so does an error, which the driver would only see as
+;; another result.
 (def- run-probes () -> i64 (!ffi !try)
   (let ((r (xa-try (lambda () -> bool
                      (k/scope (check-order) (check-fences) (check-drains) (check-lanes) (check-transfers))
@@ -36,7 +36,7 @@
     1))
 (export-c "w48_shared_tail" run-probes () -> i32)
 
-;; Fixtures for the C probes.
+;; Fixtures for the gap and slice probes.
 (export-c "ev_session" raw-session ((ss c-ptr) (reply c-ptr) (cap i32) (groups i32)) -> c-ptr)
 (export-c "ev_allreduce" allreduce! ((st c-ptr) (pg i32) (ms i32) (mode i32)) -> i64)
 (export-c "ev_cleanup" cleanup! ((st c-ptr)) -> i64)

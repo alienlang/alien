@@ -3,22 +3,16 @@
 ;;; suite. Verifies H1 (rt_nccl_abort_comm quarantines instead of calling blocking ncclCommDestroy when ncclCommAbort is
 ;;; NULL), single absolute teardown deadlines, bounded wait clamps, and all 3 teardown entry points (rt_dist_destroy,
 ;;; rt_dist_cleanup_all, rt_dist_cleanup_owner) under Clang -O2 trapping UBSan (-Werror) and Valgrind Memcheck. The
-;;; probes are an Alien program (w54_pure_drivers/teardown_driver.aln) in one image with ext/ml/alien_ml_rt.c. It also
-;;; runs the C probes of the m18_w8d_*_helpers modules, on the same scripted driver, and the shared-tail probes, which
-;;; are an Alien library in that image (w48_pure_drivers/shared_tail.aln).
+;;; probes are an Alien program (w54_pure_drivers/teardown_driver.aln) in one image with ext/ml/alien_ml_rt.c. The
+;;; shared-tail probes are an Alien library in that image (w48_pure_drivers/shared_tail.aln).
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
-(import m18_w8d_captured_replay_helpers :only (c-probe-captured))
-(import m18_w8d_teardown_helpers :only (c-probe-ownership run-dma-wait-fault-ptx-test!))
-(import m18_w8d_event_helpers :only (c-probe-shared-tail shared-tail-driver))
-(import m18_w8d_gap_helpers :only (c-probe-gap-regressions))
-(import m18_w8d_slice_helpers :only (c-probe-slice-regressions))
+(import m18_w8d_teardown_helpers :only (run-dma-wait-fault-ptx-test!))
 (import w54_pure_drivers.driver_build :as db)
 (import w54_pure_drivers.dwarf_layout :as dwarf)
-(import w54_pure_drivers.teardown_c_lines :only (c-lines shared-tail-lines shared-tail-links))
 
 ;; Fails closed with label when ok is false.
 (def- check! ((label str) (ok bool)) -> bool !io
@@ -54,7 +48,8 @@
 (def- build-shared-tail! ((dir str) (cc str) (flags (list str))) -> (list str) (!io !fs !fs-ro !exec)
   (let* ((sub (sh/path-join dir "shared_tail"))
          (_m (sh/mkdir-p sub))
-         (r (run-build (append (list "driver" sub "lib" cc (shared-tail-driver) "--" "-std=c11" "-I." "-Iext/ml")
+         (r (run-build (append (list "driver" sub "lib" cc "tests/ml/runtime_leaves/w48_pure_drivers/shared_tail.aln" "--"
+                                     "-std=c11" "-I." "-Iext/ml")
                                flags (list "-include" "ext/ml/alien_ml_rt.c"))))
          (out (s/trim (at r 1))))
     (check! (cat "build of the shared-tail probes: " out (at r 2)) (and (fx= (at r 0) 0) (not (equal out ""))))
@@ -63,16 +58,26 @@
 (def- in-dir ((names (list str))) -> (list str)
   (if (null names) nil (cons (cat "tests/ml/runtime_leaves/w54_pure_drivers/" (car names)) (in-dir (cdr names)))))
 
-;; The probe program. Its clock, sleeps and heap are those of probe_clock.als.
+;; The probe program. Its clock, sleeps and heap are those of probe_clock.als, and its threads those of
+;; teardown_worker.als.
 (def- probes ((dir str) (target str)) -> db/Driver
   (db/make-driver "w8d_td" dir target "tests/ml/runtime_leaves"
-    (in-dir '("teardown_driver.aln" "teardown_script.aln" "teardown_isolation.aln" "teardown_switched.aln"
-              "teardown_channels.aln"
-              "teardown_deadlines.aln"))
-    (in-dir '("probe_clock.als w54_entry:1 clock_gettime:2 nanosleep:2 calloc:2 free:1 probe_tell_tick:0 probe_tell_calloc:3 probe_tell_free:1"))
-    (append (c-lines) (list (c-probe-ownership) (c-probe-captured) (c-probe-shared-tail) (c-probe-gap-regressions)
-                            (c-probe-slice-regressions))
-            (shared-tail-lines))))
+    (in-dir '("teardown_driver.aln" "teardown_script.aln" "teardown_graphs.aln" "teardown_isolation.aln"
+              "teardown_switched.aln" "teardown_owners.aln" "teardown_replay.aln" "teardown_events.aln"
+              "teardown_split.aln" "teardown_unrelated.aln" "teardown_channels.aln" "teardown_deadlines.aln"
+              "teardown_faults.aln" "teardown_ranks.aln" "teardown_egress.aln" "teardown_model.aln"
+              "teardown_gaps.aln" "teardown_slices.aln"))
+    (in-dir '("probe_clock.als w54_entry:1 clock_gettime:2 nanosleep:2 calloc:2 free:1 probe_tell_tick:0 probe_tell_calloc:3 probe_tell_free:1"
+              "teardown_worker.als c_rt_dma_cap_begin_close:1 c_rt_dma_cap_faulted:1"))
+    (append (worker-imports) (shared-tail-imports))))
+;; What teardown_worker.als and the shared-tail probes use of the runtime, and of the state of the driver.
+(def- worker-imports () -> (list str) '("rt_dma_cap_begin_close" "rt_dma_cap_faulted"))
+(def- shared-tail-imports () -> (list str)
+  '("rpc_ms" "releases" "stream_destroys" "abort_mask" "g_r6_abort_cnt" "g_r6_destroy_cnt"
+    "g_wire_st" "g_rt_reg_owner" "g_rt_teardown_deadline_ms" "g_nccl" "g_nccl_p2p" "g_nccl_comm_stream_active"
+    "g_dist_groups" "g_fallback" "g_detached" "g_dma_cap" "g_fx" "g_kvx" "rt_make_handle" "rt_fallback_bits"
+    "rt_session_scratch_free" "rt_dma_ar_async" "rt_ep8t_alltoallv" "rt_kvx_cleanup" "rt_kvx_p2p"
+    "rt_kvx_try_dispatch" "rt_kvx_wait_stream" "rt_mig_cleanup" "rt_mig_nccl_xfer" "rt_streams_lane_allreduce_range"))
 (def- probe-flags () -> (list str)
   '("-O2" "-Wno-unused-function" "-Dcalloc(n,m)=probe_calloc(n,m)" "-Dfree(p)=probe_free(p)"
     "-Dclock_gettime=probe_clock" "-Dnanosleep=probe_sleep"))
@@ -94,9 +99,9 @@
 (def- run-teardown-probes! ((cc str) (dir str) (target str) (defs (list str)) (objs (list str)) (tail (list str)))
       -> bool (!io !fs !fs-ro !exec !try)
   (dwarf/self-test! cc dir target)
-  (let* ((objs (append tail (append (shared-tail-links) (append objs
+  (let* ((objs (append tail (append objs
                  (list (compile-policy! dir target "m18_w8d_gap_policy_s")
-                       (compile-policy! dir target "m18_w8d_slice_policy_s"))))))
+                       (compile-policy! dir target "m18_w8d_slice_policy_s")))))
          (clang (sh/which "clang"))
          (vg (sh/which "valgrind"))
          (driver (probes dir target))

@@ -3,7 +3,7 @@
 ;;;
 ;;; Compiled via `alien --alien-s --hidden -O2 --verify-ir --out-obj` (0 UND, STV_HIDDEN) and linked into
 ;;; m18_w8d_teardown_probes_test.aln. All scenario encoding, expected error codes, poison rules, and
-;;; invariant checks live here; the C harness provides only a thin ABI adapter over the shared mock controls.
+;;; invariant checks live here; w54_pure_drivers/teardown_gaps.aln runs the scenarios and records observations.
 ;;;
 ;;; Encodings (all i64):
 ;;;   kind: 0=A2A, 1=SETUP_AG, 2=CAPTURED_A2A, 3=PREFLIGHT, 4=EXEC

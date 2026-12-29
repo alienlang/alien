@@ -1,0 +1,210 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_egress.aln -- The end of a zero-copy collective, whose result a
+;;; peer still reads from the control page after this rank is done. The teardown waits for the peers within its budget
+;;; and then faults the page, so that a kernel that waits for a dead peer can leave before memory goes.
+
+(module w54_pure_drivers.teardown_egress
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs)
+  (import w54_pure_drivers.teardown_owners :only (on-unregister-page))
+  (import w54_pure_drivers.teardown_ranks :only (map-twice!))
+  (export test-egress!)
+
+  ;; Number of the case, the page as the peer sees it, queries of the event and how often it was done, streams
+  ;; destroyed, and the ms at which the driver saw the fault, or -1.
+  (def- cells () -> list '((egress 1) (peer-page 1) (queries 1) (successes 1) (drops 1) (fault-ms 1)))
+
+  ;; From dead on no peer arrives, and only a fault ends the kernel.
+  (def- cases () -> (list sym)
+    '(pending ready stuck fails no-event faulted late-fault zero-copy pipelined catch-up-zero-copy catch-up-pipelined
+      side-stream aborted-idle dead dead-replay dead-aborted dead-epoch nested nested-late grace-fails tiny))
+  (def- case-now () -> sym !ffi (nth (count egress) (cases)))
+  (def- dead-cases () -> (list sym) '(dead dead-replay dead-aborted dead-epoch nested nested-late grace-fails tiny))
+  ;; When the kernel sees the fault and when the teardown of a dead case ends.
+  (def- dead-times ((k sym)) -> (list i64)
+    (case k ((dead dead-replay) '(4995 4997)) ((dead-aborted dead-epoch) '(0 2)) (nested '(5 9)) (nested-late '(5 10))
+      (grace-fails '(4995 4995)) (t '(2 3))))
+
+  ;; Generations on the page: those of the zero-copy kernels, by unit and rank, and of the ranks that have read them,
+  ;; and those of the pipelined ones, by slot and rank. Each has a cache line of its own.
+  (def- line ((row int) (rank i64)) -> int !ffi
+    (+ row (fx* (within rank (const RtDmaCapCtl.zc_rank_dn.len) "rank") (const RtDmaCapCtl.zc_rank_dn.item))))
+  (def- zero-copy-up ((rank i64)) -> int !ffi (line (addr (g peer-page) RtDmaCapCtl.zc_up 0) rank))
+  (def- zero-copy-down ((rank i64)) -> int !ffi (addr (g peer-page) RtDmaCapCtl.zc_rank_dn rank))
+  (def- pipelined-up ((rank i64)) -> int !ffi (line (addr (g peer-page) RtDmaCapCtl.up 3) rank))
+  (def- pipelined-down ((rank i64)) -> int !ffi (line (addr (g peer-page) RtDmaCapCtl.dn 3) rank))
+  (def- flag () -> i64 !ffi (rd (g peer-page) RtDmaCapCtl.abort_flag))
+  (def- fault () -> i64 !ffi (macro "RT_DMA_CAP_FAULT"))
+
+  ;; Rank 2 catches up at 50 ms.
+  (on-call on-sleep ()
+    (chk (and (fx= (flag) 0) (fx<= (elapsed) 50)) "a peer that reads isn't faulted")
+    (if (fx= (elapsed) 50)
+      (progn (chk (fx= (var successes) 1) "the peer reads after the event")
+             (if (eq (case-now) 'catch-up-zero-copy) (st-u64 (zero-copy-down 2) 0 7) (st-u64 (pipelined-down 2) 0 5))
+             (g! rpc_tick 0))
+      t)
+    0)
+  (on-call on-stream-drop ((s int))
+    (if (= s (stream target)) t
+      (progn (chk (and (not (fx= (flag) 0)) (or (fx> (var successes) 0) (eq (case-now) 'no-event)))
+                  "stream destroyed early")
+             (inc! drops)))
+    0)
+
+  ;; The event of a kernel that waits for a dead or stuck peer. A fault is what lets it leave, 2 ms later.
+  (def- dead-event! ((k sym) (e int)) -> i64 (!io !ffi !try)
+    (if (in? k '(dead-aborted dead-epoch))
+      (chk (or (fx= (var queries) 1) (fx= (flag) (fault))) "an aborted group is faulted after one query")
+      t)
+    (cond ((fx= (flag) 0) (not-ready))
+          (t (chk (fx= (flag) (fault)) "the page isn't stopped while a kernel waits")
+             (let ((first (fx< (var fault-ms) 0)))
+               (if first (var! fault-ms (small (elapsed))) t)
+               (cond ((and first (eq k 'grace-fails)) (driver-error))
+                     (t (chk (not (eq k 'grace-fails)) "query after a failed one")
+                        (if (and first (not (eq k 'stuck)))
+                          (var! event-at (fx+ (var fault-ms) 2) (ready (stream user1)) (fx+ (var fault-ms) 2))
+                          t)
+                        (event-result! k e)))))))
+  ;; Asks the event. When it is done, so is this rank, and its peer may read.
+  (def- event-result! ((k sym) (e int)) -> i64 (!io !ffi !try)
+    (cond ((not (fx= (on-timed-query e) (success)))
+           ;; Rank 1 has arrived, but would leave without a result if it were cancelled now.
+           (chk (or (not (eq k 'pending)) (and (= (ld-u64 (zero-copy-up 0) 0) 0) (= (ld-u64 (zero-copy-up 1) 0) 1)))
+                "arrivals during the wait")
+           (not-ready))
+          (t (if (eq k 'pending) (st-u64 (zero-copy-up 0) 0 1) t)
+             (if (in? k '(pending ready))
+               (progn (chk (and (not (= (ld-u64 (zero-copy-up 0) 0) 0)) (not (= (ld-u64 (zero-copy-up 1) 0) 0)))
+                           "arrivals at the end")
+                      (each (rank 0 2) (st-u64 (zero-copy-down rank) 0 1)))
+               t)
+             (if (eq k 'late-fault) (wr! (g peer-page) RtDmaCapCtl.abort_flag 1) t)
+             (inc! successes)
+             (success))))
+  (on-call on-egress-query ((e int))
+    (let ((k (case-now)))
+      (chk (and (= e (event)) (fx= (var successes) 0) (not (eq k 'no-event))) "query of the event")
+      (inc! queries)
+      (cond ((or (eq k 'stuck) (in? k (dead-cases))) (dead-event! k e))
+            (t (chk (fx= (flag) (if (eq k 'faulted) (fault) 0)) "the page is untouched while the event is pending")
+               (if (eq k 'fails) (progn (chk (fx= (var queries) 1) "query after a failed one") (driver-error))
+                   (event-result! k e))))))
+
+  ;;; Before the teardown.
+
+  ;; An all-gather as a captured graph that runs ms on user stream 1.
+  (def- replayed-gather! ((k sym) (st int) (ms i64)) -> bool !ffi
+    (each (i 1 3)
+      (wr! (addr st RtState.slots i) RtSlot.numel (fx* 8192 i) RtSlot.nbytes (fx* 32768 i)
+           RtSlot.alloc_bytes (fx* 32768 i)))
+    (expect-wire! st "STREAM_SET 1" "")
+    (expect-wire! st "CGRAPH_BEGIN" "")
+    (expect-wire! st (cat "NCCL_ALLGATHER_CAPTURE 0 " (handle 1) " " (handle 2)) "")
+    (let ((id (capture-end! st)))
+      (var! (delay (stream user1)) ms)
+      (expect-wire! st (cat (replay-request id 0) " 1") ""))
+    (chk (and (fx= (var launches (stream user1)) 1) (fx= (rd (capture-channel 0) RtDmaCap.has_ev_done) 1)
+              (fx= (rd (group 0) RtDistGroup.fallback_streams) 0)) "replay of a gather")
+    (expect-wire! st "STREAM_SET 0" "")
+    (st-u64 (zero-copy-up 1) 0 (bit (not (eq k 'dead-replay))))
+    (st-u64 (zero-copy-up 0) 0 (bit (eq k 'ready)))
+    (st-u64 (zero-copy-down 0) 0 (bit (eq k 'ready))))
+
+  ;; A page after a collective, whose event is done after ms. With three ranks, rank 2 missed the last arrival of
+  ;; rank 1: all have arrived, but it hasn't read the result.
+  (def- finished-page! ((k sym) (world i64) (ms i64)) -> bool !ffi
+    (wr! (capture-channel 0) RtDmaCap.has_ev_done (bit (not (eq k 'no-event))))
+    (var! event-at ms)
+    (case k
+      (faulted (wr! (g peer-page) RtDmaCapCtl.abort_flag 1))
+      (aborted-idle (each (rank 0 2) (st-u64 (zero-copy-down rank) 0 7)) (call "rt_nccl_abort_comm" (group 0)) t)
+      (side-stream (var! (ready (stream down)) 80))
+      (t t))
+    (each (rank 0 (if (fx= world 3) 3 0))
+      (let ((behind (bit (fx= rank 2))))
+        (if (in? k '(zero-copy catch-up-zero-copy))
+          (progn (st-u64 (zero-copy-up rank) 0 7) (st-u64 (zero-copy-down rank) 0 (fx- 7 behind)))
+          (progn (st-u64 (pipelined-up rank) 0 5) (st-u64 (pipelined-down rank) 0 (fx- 5 behind)))))))
+
+  (def- egress-work! ((k sym) (st int) (world i64) (ms i64)) -> bool !ffi
+    (cond ((in? k '(pending ready dead-replay)) (replayed-gather! k st ms))
+          ((or (eq k 'stuck) (in? k (dead-cases)))
+           (launch! st 1 0 ms "NCCL_ALLREDUCE_CAPTURE" "shm_dma")
+           (expect-wire! st "STREAM_SET 0" "")
+           (case k
+             (dead-aborted (call "rt_nccl_abort_comm" (group 0)) t)
+             (nested (var! (ready (stream down)) 9))
+             (nested-late (var! (ready (stream down)) 11))
+             (t t)))
+          (t (finished-page! k world ms))))
+
+  (def- open-egress! ((k sym) (st int) (world i64) (local int)) -> bool !ffi
+    (wr! (group 0) RtDistGroup.world_size world RtDistGroup.bf16_send_buf 0)
+    (var! queries 0 successes 0 drops 0 fault-ms -1 event-at 0)
+    (wr! (capture-channel! 0 st local 9) RtDmaCap.tried 1 RtDmaCap.W world RtDmaCap.rank 0 RtDmaCap.gen (close-gen 0)
+         RtDmaCap.cfg_has_min_bytes 1 RtDmaCap.cfg_zc_ctas 1 RtDmaCap.bytes (capture-size) RtDmaCap.reg 1
+         RtDmaCap.dev_seq (dev 888) RtDmaCap.s_up (stream up) RtDmaCap.s_dn (stream down))
+    (g! page local unregistered-at 0 unregister-fails 0)
+    (graph-driver! st)
+    (on! (osg) RtOsState.cuMemHostUnregister on-unregister-page)
+    (on! (p2p) RtNcclP2pApi.cuEventQuery on-egress-query)
+    (on! st RtState.cu.cuStreamDestroy_v2 on-stream-drop RtState.cu.cuEventRecord on-timed-record
+         RtState.cu.cuStreamWaitEvent on-event-wait RtState.cu.cuEventDestroy_v2 on-event-free))
+
+  ;;; Checks. Without an outer deadline the budget is 60 ms, and 30 s with a dead peer.
+
+  (def- check-egress! ((i i64)) -> bool !ffi
+    (g! egress i)
+    (let* ((k (nth i (cases))) (world (if (in? k '(zero-copy pipelined catch-up-zero-copy catch-up-pipelined)) 3 2))
+           (catch-up (in? k '(catch-up-zero-copy catch-up-pipelined))) (dead (in? k (dead-cases)))
+           (poison (in? k '(stuck fails side-stream nested-late grace-fails tiny)))
+           (faulted (or dead (in? k '(faulted late-fault zero-copy pipelined))))
+           (ms (cond ((eq k 'pending) 55) ((or dead (eq k 'stuck)) -2) ((or (eq k 'side-stream) (fx= world 3)) 40)
+                     (t 0)))
+           (outer (case k (tiny 1003) ((nested nested-late) 1010) (t 0)))
+           (deadline (ref "&g_rt_teardown_deadline_ms")) (pages (map-twice! (capture-size))) (local (nth 0 pages))
+           (label (lambda ((what str)) -> str (cat "egress " (str k) ": " what))))
+      (with-session (st ss reply 1 (if dead 30000 60))
+        (g! peer-page (nth 1 pages))
+        (open-egress! k st world local)
+        (egress-work! k st world ms)
+        (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+        (if catch-up (g! rpc_tick (ffi-callback on-sleep () -> i32)) t)
+        (st-i64 deadline 0 outer)
+        (wire! st (if (eq k 'dead-epoch) "DIST_ABORT_EPOCH" "DIST_DESTROY 0"))
+        (chk (and (= (ld-i64 deadline 0) outer) (fx= (rd (group 0) RtDistGroup.active) 0)
+                  (= (rd (capture-channel 0) RtDmaCap.map) 0)) (label "outer deadline, group or channel"))
+        (st-i64 deadline 0 0)
+        (chk (says? (text-at reply) (cond (poison "ERR_SESSION_POISONED") ((eq k 'dead-epoch) "OK 81 1 0")
+                                          (faulted "ERR_DIST_TIMEOUT") (t "OK 81"))) (label (text-at reply)))
+        (chk (and (= (g rpc_tick) 0) (fx= (rd st RtState.poisoned) (bit poison))) (label "poison"))
+        (let ((took (elapsed)) (times (dead-times k)))
+          (if (and dead (not poison)) (expect-wire! st "STREAM_GET" " 0") t)
+          (chk (fx= took (cond (dead (nth 1 times)) (catch-up 50) ((or (fx= world 3) (in? k '(stuck side-stream))) 60)
+                               (t ms)))
+               (label (cat "wait of " (str took) " ms")))
+          (chk (or (not (or dead (eq k 'stuck))) (fx= (var fault-ms) (if dead (nth 0 times) 55)))
+               (label (cat "fault at " (str (var fault-ms)) " ms"))))
+        (chk (fx= (var g_r6_sync_cnt) (bit (eq k 'dead-epoch))) (label "blocking synchronization"))
+        (chk (equal (fx> (var queries) 0) (not (eq k 'no-event))) (label "queries"))
+        (chk (fx= (var successes) (bit (not (in? k '(no-event stuck fails grace-fails tiny))))) (label "event"))
+        (chk (fx= (flag) (if (or faulted (in? k '(stuck fails))) (fault) (macro "RT_DMA_CAP_STOP"))) (label "flag"))
+        (chk (and (fx= (var early) 0) (fx= (var destroyed_early) 0) (fx= (var drops) (if poison 0 2)))
+             (label "streams"))
+        (chk (and (fx= (var abort_mask) (bit (or poison (or faulted (eq k 'aborted-idle)))))
+                  (fx= (var g_r6_destroy_cnt) (bit (fx= (var abort_mask) 0)))) (label "communicator"))
+        (chk (and (fx= (var releases) (bit (not poison))) (= (g unregistered-at) (if poison 0 (clock))))
+             (label "releases"))
+        (if poison (unmap! local (capture-size)) t)
+        (unmap! (nth 1 pages) (capture-size))
+        (free-graph-buffers! st))))
+
+  (def test-egress! () -> bool !ffi
+    (each (i 0 (length (cases))) (check-egress! i))
+    (g! page 0 peer-page 0)
+    (on! (osg) RtOsState.cuMemHostUnregister nil)
+    (on! (p2p) RtNcclP2pApi.cuEventQuery nil)
+    (close-tests!)
+    (fill! (group 0) 0 (all-groups))))
