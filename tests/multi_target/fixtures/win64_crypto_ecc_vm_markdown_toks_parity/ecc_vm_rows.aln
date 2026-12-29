@@ -1,0 +1,179 @@
+;;; Print instruction words, block offsets, program ranges and assembled bytes.
+(import crypto_ecc_vm :as vm)
+(import observe :as obs)
+(import str :as s)
+
+;; A named list of instruction words or data slots.
+(type Group (pair sym (list int)))
+
+;; Assemble the program and show each output byte.
+(def- code-hex ((progs (list Group)) (blocks (list Group))) -> str
+  (s/bytes-to-hex (vm/ecc-assemble progs blocks)))
+
+;; Show the encoded word and its bytes after relocation by one base slot.
+(def- op-row ((op sym)) -> nil (!io !try)
+  (obs/row (cat "op-" (str op))
+    (lambda () (let ((w (vm/ecc-w 1 op 4660 22136 2748 90 165)))
+                 (cat (str w) ":" (code-hex (list (cons 'only (list w))) nil))))))
+
+;; Visit the mnemonics in opcode order.
+(def- op-rows ((ops (list sym))) -> nil (!io !try)
+  (if (null ops) nil (progn (op-row (car ops)) (op-rows (cdr ops)))))
+
+;; Encode one word with distinct neighbor fields.
+(def- word ((name str) (f int) (d int) (a int) (b int) (c int) (e int)) -> nil (!io !try)
+  (obs/row name (lambda () (str (vm/ecc-w f 'cneg d a b c e)))))
+
+;; Move each field to both ends of its range and one step beyond.
+(def- field-rows () -> nil (!io !try)
+  (word "f-below" -1 21 22 23 24 25)
+  (word "f-zero" 0 21 22 23 24 25)
+  (word "f-cap" 1 21 22 23 24 25)
+  (word "f-above" 2 21 22 23 24 25)
+  (word "d-below" 1 -1 22 23 24 25)
+  (word "d-zero" 1 0 22 23 24 25)
+  (word "d-cap" 1 8191 22 23 24 25)
+  (word "d-above" 1 8192 22 23 24 25)
+  (word "a-below" 1 21 -1 23 24 25)
+  (word "a-zero" 1 21 0 23 24 25)
+  (word "a-cap" 1 21 65535 23 24 25)
+  (word "a-above" 1 21 65536 23 24 25)
+  (word "b-below" 1 21 22 -1 24 25)
+  (word "b-zero" 1 21 22 0 24 25)
+  (word "b-cap" 1 21 22 8191 24 25)
+  (word "b-above" 1 21 22 8192 24 25)
+  (word "c-below" 1 21 22 23 -1 25)
+  (word "c-zero" 1 21 22 23 0 25)
+  (word "c-cap" 1 21 22 23 255 25)
+  (word "c-above" 1 21 22 23 256 25)
+  (word "e-below" 1 21 22 23 24 -1)
+  (word "e-zero" 1 21 22 23 24 0)
+  (word "e-cap" 1 21 22 23 24 255)
+  (word "e-above" 1 21 22 23 24 256))
+
+;; Blocks of three, zero, two and one slots.
+(def- tables () -> (list Group)
+  (list (cons 'alpha (list 11 12 13)) (cons 'empty nil) (cons 'gamma (list 21 22)) (cons 'delta (list 31))))
+
+;; Find the first slot of a block.
+(def- block ((name str) (key sym) (blocks (list Group))) -> nil (!io !try)
+  (obs/row name (lambda () (str (vm/ecc-block-at key blocks)))))
+
+;; Look up each position, an absent name and a repeated name.
+(def- block-rows () -> nil (!io !try)
+  (block "block-first" 'alpha (tables))
+  (block "block-empty" 'empty (tables))
+  (block "block-after-empty" 'gamma (tables))
+  (block "block-last" 'delta (tables))
+  (block "block-unknown" 'omega (tables))
+  (block "block-none" 'alpha nil)
+  (block "block-repeated" 'alpha (append (tables) (list (cons 'delta nil)))))
+
+;; Build n distinct words whose fields never need relocation.
+(def- words ((n int) (acc (list int))) -> (list int)
+  (if (= n 0) acc (words (- n 1) (cons (vm/ecc-w 0 'mul n (+ n 1) (+ n 2) 3 4) acc))))
+
+;; Programs that end at instruction 4095 and one instruction later.
+(def- long-programs () -> (list Group)
+  (list (cons 'body (words 4000 nil)) (cons 'tail (words 95 nil)) (cons 'extra (words 1 nil))))
+
+;; Select one end of a program range.
+(def- range ((name str) (progs (list Group)) (key sym) (k int)) -> nil (!io !try)
+  (obs/row name (lambda () (str (vm/ecc-range progs key k)))))
+
+;; Read both ends of each range and pass invalid selectors and names.
+(def- range-rows () -> nil (!io !try)
+  (range "range-first-lo" (tables) 'alpha 0)
+  (range "range-first-hi" (tables) 'alpha 1)
+  (range "range-empty-lo" (tables) 'empty 0)
+  (range "range-empty-hi" (tables) 'empty 1)
+  (range "range-middle-lo" (tables) 'gamma 0)
+  (range "range-middle-hi" (tables) 'gamma 1)
+  (range "range-last-lo" (tables) 'delta 0)
+  (range "range-last-hi" (tables) 'delta 1)
+  (range "range-selector-below" (tables) 'gamma -1)
+  (range "range-selector-above" (tables) 'gamma 2)
+  (range "range-unknown" (tables) 'omega 0)
+  (range "range-repeated" (append (tables) (list (cons 'alpha nil))) 'gamma 0)
+  (range "range-end-4095" (long-programs) 'tail 1)
+  (range "range-end-4096" (long-programs) 'extra 1)
+  (range "range-end-4096-lo" (long-programs) 'extra 0))
+
+;; Assemble and show the complete output.
+(def- code ((name str) (progs (list Group)) (blocks (list Group))) -> nil (!io !try)
+  (obs/row name (lambda () (code-hex progs blocks))))
+
+;; One slot with thirty-two different bytes.
+(def- slot () -> int 14528991250861404666834535435384615765856667510756806797353855100662256435713)
+
+;; One lookup word followed by n plain words and a data slot.
+(def- padded ((name str) (n int)) -> nil (!io !try)
+  (code name (list (cons 'main (cons (vm/ecc-w 1 'lookup 5 6 7 8 9) (words n nil)))) (list (cons 'data (list (slot))))))
+
+;; Cover each remainder of the instruction count and both sides of a full line.
+(def- padding-rows () -> nil (!io !try)
+  (code "pad-0" nil (list (cons 'data (list (slot)))))
+  (padded "pad-1" 0)
+  (padded "pad-2" 1)
+  (padded "pad-3" 2)
+  (padded "pad-4" 3)
+  (padded "pad-5" 4)
+  (code "code-empty" nil nil)
+  (code "code-order"
+        (list (cons 'one (list (vm/ecc-w 0 'ldc 1 2 0 0 0))) (cons 'two (list (vm/ecc-w 1 'comb 3 4 5 6 7) (vm/ecc-w 0 'copy 8 9 10 11 12))))
+        (list (cons 'data (list 1 (slot))) (cons 'none nil) (cons 'more (list 2)))))
+
+;; Relocate one block index by one or two base slots.
+(def- index-row ((name str) (op sym) (a int) (n int)) -> nil (!io !try)
+  (code name (list (cons 'main (cons (vm/ecc-w 0 op 1 a 2 3 4) (words n nil)))) nil))
+
+;; Assemble a program with a single raw word.
+(def- raw ((name str) (w int)) -> nil (!io !try) (code name (list (cons 'main (list w))) nil))
+
+;; Assemble a single raw data slot.
+(def- data ((name str) (v int)) -> nil (!io !try) (code name nil (list (cons 'data (list v)))))
+
+;; Put indices, words, slots and the instruction count on both sides of their limits.
+(def- limit-rows () -> nil (!io !try)
+  (index-row "index-65535" 'ldc 65534 0)
+  (index-row "index-65536" 'ldc 65535 0)
+  (index-row "index-two-65535" 'straus 65533 4)
+  (index-row "index-two-65536" 'straus 65534 4)
+  (index-row "index-fixed-65535" 'copy 65535 0)
+  (raw "word-below" -1)
+  (raw "word-zero" 0)
+  (raw "word-cap" 18446744073709551615)
+  (raw "word-above" 18446744073709551616)
+  (raw "word-far-above" 18446744073709551621)
+  (data "slot-below" -1)
+  (data "slot-zero" 0)
+  (data "slot-high-limb" 6277101735386680763835789423207666416102355444464034512896)
+  (data "slot-cap" 115792089237316195423570985008687907853269984665640564039457584007913129639935)
+  (data "slot-above" 115792089237316195423570985008687907853269984665640564039457584007913129639936)
+  (data "slot-far-above" 115792089237316195423570985008687907853269984665640564039457584007913129639941)
+  (obs/row "count-4095" (lambda () (obs/digest (vm/ecc-assemble (list (cons 'main (words 4095 nil))) (list (cons 'data (list (slot))))))))
+  (obs/row "count-4096" (lambda () (obs/digest (vm/ecc-assemble (list (cons 'main (words 4096 nil))) (list (cons 'data (list (slot)))))))))
+
+;; A program assembled during macro expansion.
+(defmacro fixed-program ()
+  (vm/ecc-assemble (list (cons 'main (list (vm/ecc-w 1 'ldc 7 0 0 4 0) (vm/ecc-w 1 'sqr 8 7 6 0 0)))) (list (cons 'data '(258 772)))))
+
+;; Refuse repeated names and accept a name shared by a program and a block.
+(def- name-rows () -> nil (!io !try)
+  (code "names-shared" (list (cons 'same '(1))) (list (cons 'same '(2))))
+  (code "names-program" (list (cons 'same '(1)) (cons 'other nil) (cons 'same nil)) nil)
+  (code "names-block" nil (list (cons 'same '(1)) (cons 'other nil) (cons 'same nil)))
+  (obs/row "macro-time" (lambda () (s/bytes-to-hex (fixed-program)))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 (!io !try)
+  (op-rows '(mul sqr add sub cswap cmov pack unpack ldc lookup copy cneg pdbl pmadd invn straus comb p384-mul p384-sqr p384-add
+             p384-sub p384-pack p384-unpack p384-cmov p384-mulp p384-isz p256-vmul5 p256-inv x25519-ladder unknown))
+  (field-rows)
+  (block-rows)
+  (range-rows)
+  (padding-rows)
+  (limit-rows)
+  (name-rows)
+  (print "complete")
+  0)
