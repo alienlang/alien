@@ -1014,8 +1014,10 @@
         (cons (nth 3 (xa-air-rt-s-slice (car args) env)) acc) acc))))
 
 ;; Reject a `local-buf` that reaches a non-`:borrowed` callback parameter through slice parameters of local leaves. Returns `routines`.
-(def xa-fs-p3-check-cb-lbufs (routines)
-  (let ((r (xa-fs-p3-cbl-routines routines (map) nil))) (if (null (cdr r)) routines (xa-fs-p3-cbl-spread (cdr r) (car r) (map) routines))))
+;; Without `allow-extc` (`--allow-extern-c`) no leaf can call a callback, so there is nothing to find.
+(def xa-fs-p3-check-cb-lbufs (routines allow-extc)
+  (let ((r (if allow-extc (xa-fs-p3-cbl-routines routines (map) nil) '(nil))))
+    (if (null (cdr r)) routines (xa-fs-p3-cbl-spread (cdr r) (car r) (map) routines))))
 
 ;; `(cons callers seeds)` of all routines: `callers["callee#i"]` lists `(caller . source)` for each slice base passed as word `i`, and
 ;; `seeds` lists the parameter words handed to a callback that may keep them. A source is a parameter word `"fn#i"`, or `""` for a `local-buf`.
@@ -1137,7 +1139,7 @@
     (let ((x (car stk)) (rest (cdr stk)))
       (cond
         ((not (pairp x)) (xa-fs-routines-raw-ptr-stk rest heads))
-        ((xa-air-rt-in-list-p (car x) heads) t)
+        ((and (symbolp (car x)) (xa-air-rt-in-list-p (car x) heads)) t)
         (t (xa-fs-routines-raw-ptr-stk (cons (car x) (cons (cdr x) rest)) heads))))))
 
 ;; Append `(raw-pointer-ops)` to the MIR dump at `path` in `outs` when `routines` contain raw pointer operations, whose addresses a

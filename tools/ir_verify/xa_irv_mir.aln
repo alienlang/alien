@@ -1665,7 +1665,7 @@
 ;; Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots and the catch
 ;; records this function installed (fpm key 35) MUST match! The dirty bits (448) and the freed-header flag (32768, set
 ;; by `mov rsp, rbp`) join by union.
-(def xav-amir-st-merge ((old xai-amir-st) (new xai-amir-st) (fn-name str) (blk i64) (raw-s-p bool)) -> (values bool any)
+(def xav-amir-st-merge ((old xai-amir-st) (new xai-amir-st) (fn-name str) (blk i64) (raw-s-p bool) (lanes bool)) -> (values bool any)
   (let ((rsp1 (at old 0)) (rsp2 (at new 0))
         (ns1 (at old 1))  (ns2 (at new 1))
         (fl1 (at old 2))  (fl2 (at new 2))
@@ -1712,10 +1712,10 @@
               (dl-p (and raw-s-p (xav-flag-pm fl1 1) (not (eq fpm1 fpm2))))
               (fpm1 (if dl-p (xav-x64-s3-drop-dead-al fpm1 (xav-cd-dead (at new 13)) (at old 7) rsp1 0) fpm1))
               (fpm2 (if dl-p (xav-x64-s3-drop-dead-al fpm2 (xav-cd-dead (at old 13)) (at old 7) rsp1 0) fpm2))
-              (mfpm0 (xav-fpm-merge fpm1 fpm2 raw-s-p))
+              (mfpm0 (xav-fpm-merge fpm1 fpm2 lanes))
               (mcd (xav-cd-join (at old 13) (at new 13))))
          (bind (mub mum) (xav-ubnd-merge (at old 11) (at old 12) (at new 11) (at new 12))
-           (let ((mfpm (if (not raw-s-p) mfpm0 (xav-amir-merge-nn49 mfpm0 fpm1 fpm2 (at old 12) (at new 12) mum))))
+           (let ((mfpm (if (not lanes) mfpm0 (xav-amir-merge-nn49 mfpm0 fpm1 fpm2 (at old 12) (at new 12) mum))))
              (bind (mca mcb mcm mce) (xav-amir-cfi-join old new)
                (if (and (fx= mns ns1) (fx= mfl fl1) (fx= mam (at old 3)) (fx= mb1 (at old 4))
                         (fx= mvk (at old 5)) (fx= maux (at old 8)) (fx= mnfx (at old 9))

@@ -281,7 +281,8 @@
 (def xav-x64-own-args ((f xai-fp-map) tgt (rt-tbls any) (rsp i64) (framed bool) (fn-name str) (idx i64)) -> xai-fp-map
   (let* ((ss (xav-rt-tbl rt-tbls 27 nil)) (n (if (and (vecp ss) (fx> (vec-len ss) 8)) (xav-s-own-words (at ss 8) tgt fn-name idx) 0)))
     (if (fx= n 0) f
-      (let* ((lim (if framed -16 0)) (f1 (if (fx< n 0) (xav-x64-s-forget-slots f) (xav-x64-own-store f rsp framed 0 n))) (e0 (if (fx< n 0) lim (fx+ rsp (fx* 8 n)))))
+      (let* ((lim (if framed -16 0)) (e0 (if (fx< n 0) lim (fx+ rsp (fx* 8 n))))
+             (f1 (cond ((not (xav-rt-lanes-p rt-tbls)) f) ((fx< n 0) (xav-x64-s-forget-slots f)) (t (xav-x64-own-store f rsp framed 0 n)))))
         (bind (lo hi) (xav-x64-s3-al-inval-span f 4 rsp e0)
           (let ((f2 (xav-fpm-us-put f1 (xav-us-add (xav-fpm-us f1) lo (if (fx> hi lim) lim hi) nil))))
             (if (fx= (get-or f 68 0) 0) f2 (put f2 71 (xav-us-add (get-or f1 71 (xav-fpm-us f1)) rsp e0 nil)))))))))
@@ -2086,7 +2087,7 @@
                        (xav-amir-nz-step ins prev-ins op wmask fpm
                          (xav-amir-hp-step ins op wmask r12-borrowed-p fpm fpm1u))))))
          (fpm1h (let ((f0 (if raw-s
-                            (xav-amir-fpm-step-xmm fpm (xav-amir-dyn-al-step ins prev-ins op rsp framed fpm fpm1h0 (at st 11) (at st 12) rmask wmask t2-in t)
+                            (xav-amir-fpm-step-xmm fpm (xav-amir-dyn-al-step ins prev-ins op rsp framed fpm fpm1h0 (at st 11) (at st 12) rmask wmask t2-in (xav-rt-lanes-p rt-tbls))
                               ins op base disp width rsp framed)
                             fpm1h0)))
                   (if (and (fx= op 53) (xav-rt-syscall-dataflow-p rt-tbls)) (put f0 75 1) f0)))

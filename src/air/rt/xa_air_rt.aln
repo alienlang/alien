@@ -37,8 +37,10 @@
 (def- xa-air-rt-ge4-p (x)
   (and (pairp x) (let ((t1 (cdr x))) (and (pairp t1) (let ((t2 (cdr t1))) (and (pairp t2) (pairp (cdr t2))))))))
 
-;; Tail-recursive equality membership check for small Stage-0 slot-ID and symbol lists.
-(def xa-air-rt-in-list-p (x xs) (cond ((null xs) nil) ((equal x (car xs)) t) (t (xa-air-rt-in-list-p x (cdr xs)))))
+;; Tail-recursive equality membership check for small Stage-0 slot-ID and symbol lists. Symbols are interned, so identity decides for them.
+(def xa-air-rt-in-list-p (x xs)
+  (cond ((null xs) nil) ((symbolp x) (xa-air-rt-in-syms-p x xs)) ((equal x (car xs)) t) (t (xa-air-rt-in-list-p x (cdr xs)))))
+(def- xa-air-rt-in-syms-p (x xs) (cond ((null xs) nil) ((eq x (car xs)) t) (t (xa-air-rt-in-syms-p x (cdr xs)))))
 
 ;;; ============================================================================
 ;;; 1. State Vector (7-slot hot + 12-slot cold) & Low-Level SSA Block/Value Builders

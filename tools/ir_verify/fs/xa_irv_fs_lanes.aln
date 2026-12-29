@@ -1,0 +1,56 @@
+;;; Permission lanes of raw x86-64 leaves, and the first pass that leaves them out.
+;;; Companion shard concatenated right after tools/ir_verify/fs/xa_irv_fs_p3_c.aln in Makefile IR_VERIFY_MODULES.
+;;;
+;;; The dataflow of a raw leaf (`x64-alien-s`) keeps two sorts of facts in the frame map `fpm`.
+;;;
+;;; Restrictions say what a register or a frame byte may hold: frame, label and `.rodata` marks (keys 0..31, 36, 37, 47), stack pointers in
+;;; the frame (67), realignment (68, 69), unwritten bytes (40, 71), and stale flags and vector registers (52, 75, 83). A check fails because
+;;; one of them is there. They are followed in every pass.
+;;;
+;;; Permission lanes say what has been proven: spans inside stack buffers (48, 50, 51), signs and bounds (49, 61, 62, 64, 70, 76), callbacks
+;;; and checked indexes (60, 65, 80, 81), what the frame words hold of these (53, 63, 66, 79, 84), relations between registers (54, 58, 59,
+;;; 73, 74, 82, 86) and stray buffer addresses (85). A check reads a missing one as "not proven", so a fact there can only admit code that
+;;; would fail without it. Key 84 and the taint bits of keys 53, 60 and 80 restrict nothing but other lanes.
+;;;
+;;; Most leaves need no lane at all, and following them costs more than everything else. So `xav-amir-wl-run` first verifies a raw leaf with
+;;; every lane empty (`rt-tbls` slot 40). All checks run, on facts that are never stronger than those of the full pass, so a leaf that passes
+;;; is proven. A leaf that does not is verified again from the start with the lanes on, and only that pass can reject it and word the error.
+;;;
+;;; The argument needs each lane to stay empty, since nothing would end a fact when its register is written. `xav-rt-lanes-p` guards every
+;;; place that adds one: the entry state, the instruction, call and edge steps, the join, and the reload of a spilled buffer address.
+
+;; True when the current pass follows the permission lanes: a raw leaf outside its first pass.
+(def xav-rt-lanes-p (rt-tbls) -> bool
+  (and (xav-rt-raw-s-p rt-tbls) (null (xav-rt-tbl rt-tbls 40 nil))))
+
+;; Entry state `st0` without lanes: the callback, base and length facts that `xav-amir-fxpar-in0` gives the argument registers.
+(def xav-amir-no-lanes-in0 ((st0 xai-amir-st)) -> xai-amir-st
+  (put st0 10 (del (del (del (at st0 10) 60) 80) 81)))
+
+;; True when no instruction of `imap[i, n)` is an indirect call. One needs a proven callback, so a pass without lanes always fails at it.
+(def xav-amir-no-call-r-p ((imap xai-inst-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((fx= (car (at imap i)) 59) nil) (t (xav-amir-no-call-r-p imap (fx+ i 1) n))))
+
+;; True when the raw leaf of `xav-amir-wl-run` passes every check without permission lanes. False says nothing about it: the caller then runs
+;; the pass with lanes. Diagnostic runs (`rt-tbls` slot 17) go straight to that one.
+(def xav-amir-wl-no-lanes-p ((nb i64) (bmap xai-blk-vec) (imap xai-inst-vec) (llist list) (l2b xai-str-int-map) (st0 xai-amir-st) (fn-name str)
+                             meta-ngc (rt-tbls any) (code-lbls xai-str-set) (has-jt bool) (jtbl-map xai-jtbl-map) (jspan-map xai-str-int-map)
+                             (eq-m map) (need i64) (fuel i64) zmap) -> bool
+  (if (or (not (xav-rt-lanes-p rt-tbls)) (not (null (xav-rt-tbl rt-tbls 17 nil))) (not (xav-amir-no-call-r-p imap 0 (vec-len imap)))) nil
+    (bind (ok _msg) (xav-amir-wl-loop (list 0) nb bmap imap llist l2b (xav-amir-init-in-vec nb (xav-amir-no-lanes-in0 st0)) fn-name meta-ngc
+                      (put rt-tbls 40 t) code-lbls has-jt jtbl-map jspan-map (map) fuel eq-m need (put (vec-make (fx+ nb 1) nil) nb zmap))
+      ok)))
+
+;; Worklist `wl` with block `b` added. The pass without lanes (`sorted`) runs the pending block that comes first in the code, so a join runs
+;; once its earlier predecessors have, and an inner loop settles before the code behind it. A block that waits already is not added twice.
+;; Any other pass keeps the last-in-first-out order, which decides the error that a leaf with several is rejected with.
+(def xav-wl-add ((b i64) (wl xai-int-list) (sorted bool)) -> xai-int-list
+  (if sorted (xav-wl-insert b wl 64) (cons b wl)))
+
+;; `wl` with `b` before the first larger block, looking at `n` blocks at most: a branch with very many targets must not make this quadratic,
+;; and a block that is added twice or late only runs once more.
+(def- xav-wl-insert ((b i64) (wl xai-int-list) (n i64)) -> xai-int-list
+  (cond
+    ((or (null wl) (fx= n 0) (fx< b (car wl))) (cons b wl))
+    ((fx= b (car wl)) wl)
+    (t (cons (car wl) (xav-wl-insert b (cdr wl) (fx- n 1))))))

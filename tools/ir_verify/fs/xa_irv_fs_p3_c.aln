@@ -1799,8 +1799,10 @@
          (f1 (cond ((fx= mp cur) mfpm) ((fx= mp 0) (del mfpm 49)) (t (put mfpm 49 mp)))))
     (xav-amir-s-ext-merge f1 fpm1 fpm2)))
 
-;; Clear clobbered mask `wcall` from x86-64 `fpm[48..57]` across a call that returns results in the GPRs of `rets`.
+;; Clear clobbered mask `wcall` from x86-64 `fpm[48..57]` across a call that returns results in the GPRs of `rets`. Without permission
+;; lanes only the stack words that the callee owns change.
 (def xav-amir-dyn-al-call ((fpm xai-fp-map) (pre-fpm xai-fp-map) (wcall i64) (rets i64) tgt (rt-tbls any) (rsp i64) (framed bool) (fn-name str) (idx i64)) -> xai-fp-map
+  (if (not (xav-rt-lanes-p rt-tbls)) (xav-x64-own-args fpm tgt rt-tbls rsp framed fn-name idx)
   (let* ((kp (fxxor (fxand wcall 65535) 65535))
          (f1 (if (has fpm 49) (let ((n (fxand (get fpm 49) (fxor kp (fxor (fxshl kp 16) (fxshl kp 32)))))) (if (fx= n 0) (del fpm 49) (put fpm 49 n))) fpm))
          (dm (if (has f1 48) (xav-amir-dm-del (get f1 48) wcall 0) nil))
@@ -1815,7 +1817,7 @@
                                 (fxshl (fxand (fxand (fxshr w70 32) 65535) kp) 32))))
                  (if (fx= sw 0) (del f4 70) (put f4 70 sw)))
                f4)))
-    (xav-x64-own-args (xav-amir-s-ext-call (xav-x64-s3-stray-kill f5 wcall) pre-fpm wcall rets tgt rt-tbls rsp framed fn-name idx) tgt rt-tbls rsp framed fn-name idx)))
+    (xav-x64-own-args (xav-amir-s-ext-call (xav-x64-s3-stray-kill f5 wcall) pre-fpm wcall rets tgt rt-tbls rsp framed fn-name idx) tgt rt-tbls rsp framed fn-name idx))))
 
 ;;; ---- x86-64 raw-s interval lane (`fpm[62]`: reg/slot -> exclusive unsigned upper bound in `1..2^50`; `fpm[76]`: `a -> mask` of `b` with `a >=s b`) ----
 

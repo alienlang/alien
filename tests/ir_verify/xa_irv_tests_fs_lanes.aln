@@ -1,0 +1,115 @@
+;;; tests/ir_verify/xa_irv_tests_fs_lanes.aln -- The pass of raw x86-64 leaves without permission lanes (tools/ir_verify/fs/xa_irv_fs_lanes.aln).
+;;; Concatenated right after tests/ir_verify/xa_irv_tests_fs_ffi.aln in Makefile IR_VERIFY_MODULES.
+;;; Rows `(name insts first ok message)`: `first` says whether that pass alone proves the leaf, `ok` whether the verifier accepts it, and
+;;; `message` names the violation. A leaf that is wrong must fail both, and one that needs a lane must fail only the first.
+
+;; Runtime tables of a closed raw module under `--allow-extern-c` (slot 34) whose leaves make no calls.
+(def- xav-ln-rt () -> vec
+  (let ((e (map)))
+    (vec e e e e e e t e e e e e e e t e e nil nil nil 0 nil e e e 0 e (vec e e e) e nil nil e e e t nil nil nil nil nil nil)))
+
+;; True when the pass without lanes proves the leaf `xfn:f` with instructions `insts` in at most `visits` block runs per block.
+(def- xav-ln-first-p ((insts list) (visits i64)) -> bool
+  (let* ((ix (xav-index-fn insts)) (n (nth 0 ix)) (imap (nth 1 ix)) (bmap (nth 2 ix)) (nb (nth 3 ix)) (l2b (nth 4 ix)) (ll (nth 5 ix)) (rt (xav-ln-rt))
+         (in0 (xav-amir-fxpar-in0 rt "xfn:f" 0 2048 nil nil)))
+    (xav-amir-wl-no-lanes-p nb bmap imap ll l2b (put in0 10 (put (at in0 10) 75 1)) "xfn:f" 0 rt (put (map) "xfn:f" t) nil (map) (map)
+      (xav-amir-copy-eq n nb bmap imap ll l2b "xfn:f" nil (map)) 1 (fx* visits nb) (xav-amir-precompute-zinit imap bmap l2b nb))))
+
+;; `body` in a frame of 48 bytes, behind the entry label.
+(def- xav-ln-fr ((body list)) -> list (cons '(0 "xfn:f") (xav-raw-fr body 48)))
+
+;; A loop over `n` compare arms that each load another constant, so every arm changes the facts of `rax` at the join behind it.
+(def- xav-ln-arms ((k i64) (n i64) (acc list)) -> list
+  (if (fx>= k n) acc
+    (xav-ln-arms (fx+ k 1) n (cons (list 0 (fx+ 10 k)) (cons (list 4 0 k) (cons (list 5 "ne" (fx+ 10 k)) (cons (list 10 1 k) acc)))))))
+(def- xav-ln-loop ((n i64)) -> list
+  (append '((0 "xfn:f") (4 1 0) (4 0 0) (0 1) (10 1 64) (5 "ge" 2))
+    (append (reverse (xav-ln-arms 0 n nil)) '((11 1 1) (7 1) (0 2) (21)))))
+
+;; `n` forward branches whose targets all wait at once, in code order, before the first of them runs; the last target starts with `last`.
+(def- xav-ln-arms-to ((k i64) (n i64) (acc list)) -> list (if (fx>= k n) acc (xav-ln-arms-to (fx+ k 1) n (cons (list 5 "e" (fx+ 10 k)) (cons (list 10 6 k) acc)))))
+(def- xav-ln-targets ((k i64) (n i64) (last list) (acc list)) -> list
+  (if (fx>= k n) acc
+    (xav-ln-targets (fx+ k 1) n last (append '((21) (4 0 0)) (append (if (fx= k (fx- n 1)) last nil) (cons (list 0 (fx+ 10 k)) acc))))))
+(def- xav-ln-fan ((n i64) (last list)) -> list
+  (cons '(0 "xfn:f") (append (reverse (xav-ln-arms-to 0 n nil)) (append '((4 0 1) (21)) (reverse (xav-ln-targets 0 n last nil))))))
+
+;; `rcx` addresses a table of two words at `[rbp - 40]` and `rdx` a buffer at `[rbp - 24]`; `r8` addresses a word of the table that a checked
+;; index selects, which only the lane of buffer spans (`fpm[48]`) can tell.
+(def- xav-ln-table () -> list '((4 9 0) (3 5 -40 9) (3 5 -32 9) (3 5 -24 9) (14 1 5 -40) (14 2 5 -24)))
+(def- xav-ln-slot () -> list (append (xav-ln-table) '((10 7 2) (5 "ae" "rt_prim_oob") (148 8 1 7 3 0))))
+;; `rcx` addresses the first or the second word of the table.
+(def- xav-ln-two () -> list (append (xav-ln-table) '((28 6 6) (5 "e" 1) (14 1 5 -32) (0 1))))
+
+(def- xav-ln-table-rows () -> list
+  (list
+    ;; No lane is needed: straight-line code, a constant slot, and an index with an unsigned check.
+    (list "leaf" '((0 "xfn:f") (1 0 7) (23 0 6) (21)) t t "")
+    (list "loop" (xav-ln-loop 6) t t "")
+    (list "many-targets" (xav-ln-fan 70 nil) t t "")
+    (list "frame-word" (xav-ln-fr '((3 5 -16 7) (2 0 5 -16))) t t "")
+    (list "constant-slot" (xav-ln-fr (append (xav-ln-table) '((3 1 8 9) (2 0 1 8)))) t t "")
+    (list "checked-index" (xav-ln-fr (append (xav-ln-table) '((10 7 2) (5 "ae" "rt_prim_oob") (45 1 7 9 0) (44 0 1 7 0)))) t t "")
+    (list "slot-of-table" (xav-ln-fr (append (xav-ln-table) '((3 1 8 2) (4 0 0)))) t t "")
+    (list "rodata-read" '((0 "xfn:f") (15 1 "xbx_dr_0") (2 0 1 0) (21)) t t "")
+    ;; A lane is needed: the address of a selected word, one of two addresses, and an index with signed checks.
+    (list "selected-word" (xav-ln-fr (append (xav-ln-slot) '((3 8 0 9) (2 0 8 0)))) nil t "")
+    (list "one-of-two-addresses" (xav-ln-fr (append (xav-ln-two) '((3 1 0 9) (4 0 0)))) nil t "")
+    (list "signed-index" (xav-ln-fr (append (xav-ln-table) '((28 7 7) (5 "s" "rt_prim_oob") (10 7 2) (5 "ge" "rt_prim_oob") (45 1 7 9 0) (4 0 0)))) nil t "")
+    ;; A stack address leaves the leaf: through a parameter, as the result, by a push, and out of the table by a reload.
+    (list "stack-address-stored" (xav-ln-fr '((14 1 5 -32) (3 7 0 1) (4 0 0))) nil nil "frame-derived address escapes through a memory store")
+    (list "stack-address-on-one-path" (xav-ln-fr '((4 1 0) (28 6 6) (5 "e" 1) (14 1 5 -32) (0 1) (3 7 0 1) (4 0 0))) nil nil "frame-derived address escapes")
+    (list "stack-address-in-loop" (xav-ln-fr '((4 1 0) (0 1) (3 7 0 1) (14 1 5 -32) (12 6 1) (5 "ne" 1) (4 0 0))) nil nil "frame-derived address escapes")
+    (list "stack-address-in-last-target" (xav-ln-fan 70 '((3 7 0 4))) nil nil "frame-derived address escapes")
+    (list "stack-address-returned" (xav-ln-fr '((14 0 5 -32))) nil nil "frame pointer")
+    (list "stack-address-pushed" (xav-ln-fr '((14 1 5 -32) (18 1) (19 1) (4 0 0))) nil nil "frame-derived address escapes through push")
+    (list "stack-address-reloaded" (xav-ln-fr (append (xav-ln-table) '((3 1 8 2) (2 0 1 8)))) nil nil "frame pointer")
+    ;; A write to constant data, a constant address in the frame, and a write behind a join with one.
+    (list "rodata-write" '((0 "xfn:f") (15 1 "xbx_dr_0") (4 2 1) (3 1 0 2) (4 0 0) (21)) nil nil "store through a read-only .rodata address")
+    (list "rodata-write-on-one-path" '((0 "xfn:f") (1 1 7) (28 6 6) (5 "e" 1) (15 1 "xbx_dr_0") (0 1) (4 2 1) (3 1 0 2) (4 0 0) (21)) nil nil
+          "store through a read-only .rodata address")
+    (list "rodata-address-stored" '((0 "xfn:f") (15 1 "xbx_dr_0") (3 7 0 1) (4 0 0) (21)) nil nil "read-only .rodata address escapes register file")
+    ;; A word outside the table: a constant slot in the frame header, an index with a weak or no check, and a selected word past the end.
+    (list "slot-in-header" (xav-ln-fr (append (xav-ln-table) '((3 1 32 2) (4 0 0)))) nil nil "protected frame header")
+    (list "index-too-large" (xav-ln-fr (append (xav-ln-table) '((10 7 8) (5 "ae" "rt_prim_oob") (45 1 7 9 0) (4 0 0)))) nil nil "forbidden SIB store via rcx")
+    (list "index-unchecked" (xav-ln-fr (append (xav-ln-table) '((45 1 7 9 0) (4 0 0)))) nil nil "forbidden SIB store via rcx")
+    (list "selected-word-moved" (xav-ln-fr (append (xav-ln-slot) '((11 8 32) (3 8 0 9) (4 0 0)))) nil nil "unknown offset")
+    ;; The span of a selected word ends when its register gets an unknown offset, and it does not survive a spill. Nor may a join of two
+    ;; addresses, or the reload of a word that holds one of two, start a span in the pass that has none, as nothing there would end it.
+    (list "selected-word-changed" (xav-ln-fr (append (xav-ln-slot) '((23 8 6) (3 8 0 9) (4 0 0)))) nil nil "unknown offset")
+    (list "one-of-two-addresses-changed" (xav-ln-fr (append (xav-ln-two) '((23 1 6) (3 1 0 9) (4 0 0)))) nil nil "unknown offset")
+    (list "selected-word-spilled" (xav-ln-fr (append (xav-ln-slot) '((3 5 -48 8) (4 8 0) (2 8 5 -48) (3 8 0 9) (4 0 0)))) nil nil "unknown offset")
+    (list "one-of-two-addresses-spilled"
+          (xav-ln-fr (append (xav-ln-table) '((28 6 6) (5 "e" 1) (3 5 -48 1) (7 2) (0 1) (14 10 5 -32) (3 5 -48 10) (0 2) (2 8 5 -48) (3 8 0 9) (4 0 0))))
+          nil nil "unknown offset")
+    ;; Bytes that the leaf never wrote.
+    (list "unwritten-word" (xav-ln-fr '((2 0 5 -16))) nil nil "not written")
+    (list "unwritten-on-one-path" (xav-ln-fr '((28 6 6) (5 "e" 1) (3 5 -16 7) (0 1) (2 0 5 -16))) nil nil "not written")))
+
+;; The rows for `xav-extc-run-cases`, which checks the whole verifier.
+(def xav-ln-rows () -> list
+  (let ((e (xav-ln-err (xav-ln-table-rows))))
+    (cons (list (cat "lanes " e) "x64" (xav-ln-dump '((0 "xfn:f") (4 0 0) (21))) (xav-ln-cli) (equal e "") "") (xav-ln-cases (xav-ln-table-rows) nil))))
+(def- xav-ln-cases ((rs list) (acc list)) -> list
+  (if (null rs) (reverse acc)
+    (let ((r (car rs))) (xav-ln-cases (cdr rs) (cons (list (cat "lanes-" (nth 0 r)) "x64" (xav-ln-dump (nth 1 r)) (xav-ln-cli) (nth 3 r) (nth 4 r)) acc)))))
+(def- xav-ln-dump ((insts list)) -> list (xav-raw-x64 (list (list "xfn:f" 0 0 t insts nil)) nil))
+(def- xav-ln-cli () -> list (xav-rt-with-allow-extern-c (xav-make-rt-tables-opts t)))
+
+;; Permission facts after a call of a C function that owns two stack words and returns a proven callback, from none: 2 for the callback
+;; (`fpm[80]`) plus 1 for the word that a register now equals (`fpm[54]`). A pass with `no-lanes` must add neither.
+(def- xav-ln-call-facts ((no-lanes bool)) -> i64
+  (let* ((c-args (vec (put (map) "c_cb" 2560) nil (map) 6)) (ss (vec (map) (map) (map) nil nil nil nil nil (put (put (map) "xfn:f" (put (map) 3 t)) "\nc-args" c-args)))
+         (f (xav-amir-dyn-al-call (map) (map) 4039 0 "c_cb" (put (put (xav-ln-rt) 27 ss) 40 no-lanes) -48 t "xfn:f" 3)))
+    (fxor (if (has f 80) 2 0) (if (has f 54) 1 0))))
+
+;; "" or the first leaf about which the pass without lanes says something else than its row. The long loop bounds the block runs: a worklist
+;; in last-in-first-out order needs more of them for each arm, and so executes almost five times the instructions for 800 arms.
+(def- xav-ln-err ((rs list)) -> str
+  (if (null rs)
+    (cond ((not (xav-ln-first-p (xav-ln-loop 200) 4)) "a loop with 200 arms takes more than 4 runs per block")
+          ((not (fx= (map-len (at (xav-amir-no-lanes-in0 (xav-amir-fxpar-in0 (xav-ln-rt) "xfn:f" 0 2048 nil nil)) 10)) 0)) "the entry state without lanes has a fact")
+          ((not (and (fx= (xav-ln-call-facts t) 0) (fx= (xav-ln-call-facts nil) 3))) "a call must add its facts in the pass with lanes only")
+          (t ""))
+    (let ((r (car rs)))
+      (if (eq (xav-ln-first-p (nth 1 r) 64) (nth 2 r)) (xav-ln-err (cdr rs)) (cat "the first pass is wrong about " (nth 0 r))))))

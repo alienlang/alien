@@ -2408,6 +2408,9 @@
          (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p nil (vec-ref cfg 34) nil)) outs) outs)))
     (reverse outs)))
 
+;; True when top-level `forms` declare an `extern-leaf`. Only then does scanning for them need the layout hashes of all structs.
+(def- xa-fs-any-extern-leaf-p (forms)
+  (cond ((null forms) nil) ((and (pairp (car forms)) (eq (car (car forms)) 'extern-leaf)) t) (t (xa-fs-any-extern-leaf-p (cdr forms)))))
 ;; Main freestanding compiler CLI entrypoint (`x86-64-none`, `aarch64-none`, `aarch64-apple-none`, `wasm32-none`).
 (def xa-fs-compile-cli (av) (!io !fs !try)
   (let* ((opts (xa-fs-parse-cli av (map)))
@@ -2430,7 +2433,7 @@
          (leaves (nth 1 meta))
          (ext-m (nth 2 meta))
          (ext-cfg (cons allow-extc ext-m))
-         (ext-leaves (xa-fs-scan-ext-leaves-stbl forms allow-fp (xa-fs-structs-to-stbl structs (map)) (xa-w64-td-p td) nil))
+         (ext-leaves (if (xa-fs-any-extern-leaf-p forms) (xa-fs-scan-ext-leaves-stbl forms allow-fp (xa-fs-structs-to-stbl structs (map)) (xa-w64-td-p td) nil) nil))
          (_exmod (xa-fs-s3-chk-ext-modules ext-leaves is-wasm))
          (_exout (if (and (pairp ext-leaves)
                           (or (not (stringp (vec-ref cfg 4))) (stringp (vec-ref cfg 5)) (stringp (vec-ref cfg 6))))
@@ -2478,7 +2481,8 @@
                  (xa-fs-build-wasm-outputs cfg structs leaves-f cres)
                  (xa-fs-build-outputs cfg structs leaves-f (xa-air-mod-funcs lmod) (nth 0 cres) (nth 1 cres) (nth 2 cres) (nth 3 cres) ro-pack (nth 4 cres) (nth 5 cres) ext-recs (nth 6 cres) ext-leaves (nth 7 cres)
                    (xa-fs-s3-with-raw-leaves sctx routines))))
-         (staged (xa-fs-stage-files (if (stringp (get opts "emit-mir")) (xa-fs-mir-mark-ptr-ops outs (get opts "emit-mir") routines) outs) (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
+         ;; `_srchk` has shown that there are none when it ran.
+         (staged (xa-fs-stage-files (if (and (stringp (get opts "emit-mir")) (or allow-extc (null (get opts "verify-ir")))) (xa-fs-mir-mark-ptr-ops outs (get opts "emit-mir") routines) outs) (sub (xa-xif-sha256-hex (sys-random-bytes 16)) 0 16) 0 nil))
          (_pub (xa-fs-publish-staged staged)))
     0))
 
