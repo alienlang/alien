@@ -49,9 +49,9 @@
   (defmacro aa-duplex-counters-api ()
     '(progn
        (extern-c read-result "adsp_s_aa_duplex_read_result"
-         ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (got i64) (asked i64)) -> i64)
+         ((ctx c-ptr) (len i64) (fifo c-ptr) (flen i64) (acct c-ptr) (alen i64) (got i32) (asked i32) (drain i32)) -> i32)
        (extern-c complete "adsp_s_aa_duplex_complete"
-         ((acct c-ptr) (alen i64) (stats c-ptr) (slen i64) (frames i64) (done i64) (pushed i64)) -> i64)))
+         ((acct c-ptr) (alen i64) (stats c-ptr) (slen i64) (frames u32) (done u32) (pushed u32)) -> void)))
 
   ;; Bind the context slot and acquire/release operations from the atomic test object.
   (defmacro atomic-context-api ()

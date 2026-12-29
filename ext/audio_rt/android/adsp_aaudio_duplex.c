@@ -1,4 +1,4 @@
-/* Android AAudio duplex boundary for SDK/kernel calls, allocation, gates and SPSC I/O. */
+/* Android AAudio duplex boundary for SDK/kernel calls, allocation, gate entry and exit, and the far-end and send FIFOs. */
 #include "adsp_aaudio_duplex.h"
 #include <adsp_aaudio_duplex_leaf_s.h>
 #include <adsp_shim_leaf_s.h>
@@ -10,18 +10,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
-                   sizeof(struct adsp_spsc_fifo) == 384 &&
-                   offsetof(struct adsp_spsc_fifo, buf) == 0 &&
-                   offsetof(struct adsp_spsc_fifo, cap_frames) == 8 &&
-                   offsetof(struct adsp_spsc_fifo, chans) == 12 &&
-                   offsetof(struct adsp_spsc_fifo, mask) == 16 &&
-                   ADSP_DEFAULT_H_MAX == 4096u && ADSP_AA_MAX_CHANS == 32u,
-               "adsp_aaudio_duplex ABI layout/constant mismatch");
+_Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 && ADSP_GATE_GAP == 4u && ADSP_AA_STOP == 1 && ADSP_AA_CONTINUE == 0 &&
+  ADSP_DEFAULT_H_MAX == 4096u && ADSP_AA_MAX_CHANS == 32u, "adsp_aaudio_duplex ABI constant mismatch");
 /* The generated header must give every leaf field the offset C gives it. */
 #define BUF(i, f) ADSP_OFFSET(aa_duplex_ctx, f, duplex_ctx_OFF_scratch + 8 * (i))
 _Static_assert(
-  ADSP_SHIM_LAYOUT && ADSP_LEAF_LAYOUT && ADSP_SIZED(aa_duplex_account, duplex_account) && ADSP_SIZED(aa_input_ops, input_ops) &&
+  ADSP_SHIM_LAYOUT && ADSP_LEAF_LAYOUT && ADSP_SIZED(spsc_fifo, spsc_fifo) && ADSP_SIZED(spsc_fifo, shimfifo) &&
+  ADSP_SAME4(spsc_fifo, spsc_fifo, buf, cap_frames, chans, mask) && ADSP_SAME4(spsc_fifo, shimfifo, buf, cap_frames, chans, mask) &&
+  ADSP_SAME(spsc_fifo, spsc_fifo, wr_idx) && ADSP_SAME(spsc_fifo, spsc_fifo, rd_idx) && ADSP_SIZED(aa_duplex_account, duplex_account) && ADSP_SIZED(aa_input_ops, input_ops) &&
   ADSP_SIZED(aa_duplex_ctx, duplex_ctx) && ADSP_SIZED(aa_duplex_pair_ops, pair_ops) && ADSP_SIZED(aa_duplex_manager, duplex_manager) &&
   ADSP_SAME8(aa_duplex_account, duplex_account, handoff_frames, kernel_attempted_frames, kernel_ok_frames, speaker_frames, zero_filled_frames, repeated_frames, dropped_frames, discarded_resync_frames) &&
   ADSP_SAME4(aa_duplex_account, duplex_account, resync_events, xrun_delta_sum, far_end_underflows, send_drops) &&
@@ -41,22 +37,8 @@ _Static_assert(
 
 #define CTX_BYTES(ctx) (uint8_t *)(ctx), sizeof(*(ctx))
 #define OPTIONAL_BYTES(ptr) (uint8_t *)(ptr), (ptr) ? sizeof(*(ptr)) : 0
-#define SAMPLE_BITS(ptr) (uint32_t *)(void *)(ptr)
-/* These adjacent words form the shared xrun leaf's little-endian state. */
-#define XRUN_STATE(ctx) (uint64_t *)(void *)&(ctx)->last_xrun_count
 enum { DUPLEX_BUFS = 10 }; /* read_ilv_buf to last_cap_fr, pinned above. */
-
-static int aa_dup_fifo_ok(const struct adsp_spsc_fifo *f, uint32_t chans, uint32_t lo, uint32_t hi) {
-  uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE);
-  uint32_t rd = __atomic_load_n(&f->rd_idx, __ATOMIC_ACQUIRE);
-  return (int)adsp_s_sh_fifo_ok((const uint8_t *)f, sizeof(*f), chans,
-        adsp_pack_u32(wr, rd), lo, hi);
-}
-
-static inline int32_t duplex_stop(struct adsp_aa_duplex_ctx *ctx) {
-  __atomic_store_n(&ctx->teardown_req, 1u, __ATOMIC_RELEASE);
-  return ADSP_AA_STOP;
-}
+enum { DUPLEX_UNREADY = 3 }; /* Follows the adsp_gate_decision values. */
 
 int adsp_aa_duplex_ctx_init(struct adsp_aa_duplex_ctx *ctx, const struct adsp_kernel_vtable *vt, void *slab,
                             uint32_t sample_rate, uint32_t h_max, uint32_t cap_chans, uint32_t far_chans,
@@ -71,16 +53,8 @@ int adsp_aa_duplex_ctx_init(struct adsp_aa_duplex_ctx *ctx, const struct adsp_ke
                     (uintptr_t)acct};
   if (!ctx || !adsp_s_aa_duplex_args_ok(OPTIONAL_BYTES(in_ops), px) || !adsp_validate_kernel_vtable(vt, h_max)) return -1;
   int64_t dims = adsp_s_aa_duplex_dims(cap_chans, far_chans, spk_chans, send_chans);
-  if (dims < 0 ||
-      !adsp_s_sh_duplex_cfg_ok(dims, adsp_pack_u32(vt->channels_in(), vt->channels_out()), h_max, sample_rate, input_capacity) ||
-      !adsp_s_aa_duplex_fifos_distinct(px) ||
-      !aa_dup_fifo_ok(cap_fifo, cap_chans, fifo_low_water, fifo_high_water) ||
-      !aa_dup_fifo_ok(far_fifo, far_chans, 0u, 0u) || !aa_dup_fifo_ok(send_fifo, send_chans, 0u, 0u)) return -1;
-  (void)adsp_s_sh_aa_dup_ctx_init((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),
-        (const uint8_t *)in_ops, sizeof(*in_ops), px, dims,
-        adsp_pack_u32(h_max, input_capacity),
-        adsp_pack_u32(fifo_low_water, fifo_high_water),
-        adsp_pack_u32(vt->max_frames(), sample_rate));
+  if (dims < 0 || !adsp_s_aa_duplex_setup(CTX_BYTES(ctx), CTX_BYTES(vt), CTX_BYTES(in_ops), px, dims, vt->channels_in(),
+        vt->channels_out(), h_max, sample_rate, input_capacity, fifo_low_water, fifo_high_water, vt->max_frames())) return -1;
 
   for (int64_t i = 0; i < DUPLEX_BUFS; i++) {
     void *buf = calloc((size_t)adsp_s_aa_duplex_buf_samples(CTX_BYTES(ctx), i), sizeof(float));
@@ -89,7 +63,7 @@ int adsp_aa_duplex_ctx_init(struct adsp_aa_duplex_ctx *ctx, const struct adsp_ke
   }
   if (in_ops->get_xrun_count) {
     int32_t probe = in_ops->get_xrun_count(in_ops->user, in_stream);
-    adsp_s_aa_duplex_xrun(XRUN_STATE(ctx), OPTIONAL_BYTES(acct), probe, 1);
+    adsp_s_aa_duplex_xrun(CTX_BYTES(ctx), OPTIONAL_BYTES(acct), probe, 1);
   }
   adsp_gate_publish_ready(&ctx->gate);
   return 0;
@@ -101,102 +75,68 @@ void adsp_aa_duplex_ctx_destroy(struct adsp_aa_duplex_ctx *ctx) {
   memset(ctx, 0, sizeof(*ctx));
 }
 
-/* One nonblocking read. An error requests teardown first. A drain read is only counted, so the leaf gets no context. */
-static int64_t duplex_read(struct adsp_aa_duplex_ctx *ctx, int32_t ask, int drain) {
+/* One nonblocking read into the capture FIFO. A drain read is only counted. */
+static int32_t duplex_read(struct adsp_aa_duplex_ctx *ctx, int32_t ask, int drain) {
   int32_t got = ctx->in_ops.read_nonblocking(ctx->in_ops.user, ctx->in_stream, ctx->read_ilv_buf, ask);
-  if (got < 0) duplex_stop(ctx);
-  return adsp_s_aa_duplex_read_result(drain ? NULL : (uint8_t *)ctx, drain ? 0 : sizeof(*ctx), OPTIONAL_BYTES(ctx->acct), got, ask);
+  return adsp_s_aa_duplex_read_result(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), got, ask, drain);
 }
 
 static int drain_on_xrun(struct adsp_aa_duplex_ctx *ctx) {
-  uint32_t backlog = adsp_fifo_pop(ctx->cap_fifo, NULL, adsp_fifo_avail_read(ctx->cap_fifo)), rem = ctx->input_capacity;
-  adsp_s_aa_duplex_read_result(NULL, 0, OPTIONAL_BYTES(ctx->acct), backlog, backlog);
-  int64_t used = 1;
+  adsp_s_aa_duplex_resync(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct));
+  uint32_t rem = ctx->input_capacity;
+  int32_t used = 1;
   for (uint32_t reads = 0; used > 0; ++reads) {
-    int32_t ask = (int32_t)adsp_s_aa_duplex_ask(rem, ctx->h_max, reads);
+    int32_t ask = adsp_s_aa_duplex_ask(rem, ctx->h_max, reads);
     if (ask == 0) break;
     used = duplex_read(ctx, ask, 1);
     rem -= (uint32_t)used;
   }
-  adsp_s_aa_duplex_gap(CTX_BYTES(ctx));
   return used < 0;
 }
 
 int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio_data, int32_t num_frames) {
   ADSP_RT_SCOPE_ENTER();
-  if (!ctx || !adsp_gate_is_ready(&ctx->gate)) {
-    if (ctx && ctx->stats) adsp_stat_add(&ctx->stats->callbacks_rejected_unready, 1u);
-    int32_t r = ctx ? duplex_stop(ctx) : ADSP_AA_STOP;
-    ADSP_RT_SCOPE_LEAVE(); return r;
-  }
-  uint32_t h_max = ctx->h_max;
-  int val_err = (int)adsp_s_sh_aa_validate_cb(num_frames, h_max, (int64_t)(uintptr_t)audio_data);
-  int took_gap = 0;
-  enum adsp_gate_decision enter = adsp_gate_try_enter(&ctx->gate, &took_gap);
-  int64_t act = adsp_s_sh_aa_dup_cb_gate((uint8_t *)ctx->stats, ctx->stats ? sizeof(*ctx->stats) : 0,
-        (uint32_t *)audio_data, enter, val_err,
-        adsp_pack_u32(num_frames > 0 ? num_frames : 0, ctx->spk_chans));
-  int64_t skip = adsp_s_aa_duplex_admit(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->stats), act, val_err, num_frames, took_gap);
-  if (skip) { /* 1 stop, 2 gap, 4 admitted, 8 rejected */
-    if (skip & 2) adsp_gate_mark_gap(&ctx->gate);
-    int32_t r = (skip & 1) ? duplex_stop(ctx) : ADSP_AA_CONTINUE;
+  int took_gap = 0, gate = DUPLEX_UNREADY;
+  if (ctx && adsp_gate_is_ready(&ctx->gate)) gate = (int)adsp_gate_try_enter(&ctx->gate, &took_gap);
+  struct adsp_shim_stats *stats = ctx ? ctx->stats : NULL;
+  int32_t skip = adsp_s_aa_duplex_admit(OPTIONAL_BYTES(ctx), OPTIONAL_BYTES(stats), audio_data, gate, num_frames, took_gap);
+  if (skip) { /* 1 stop, 4 admitted, 8 rejected */
     if (skip & 4) adsp_gate_exit(&ctx->gate);
-    ADSP_RT_SCOPE_LEAVE(); return r;
+    ADSP_RT_SCOPE_LEAVE(); return skip & ADSP_AA_STOP;
   }
   uint32_t frames = (uint32_t)num_frames;
-  if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);
+  adsp_shim_stats_record_frames(stats, frames);
   if (ctx->test_hook) ctx->test_hook(ctx, ctx->test_hook_user, ADSP_AA_DUPLEX_HOOK_BEFORE_READ);
 
-  int32_t ask = (int32_t)adsp_s_aa_duplex_ask(adsp_fifo_avail_write(ctx->cap_fifo), h_max, 0);
-  int64_t used = ask > 0 ? duplex_read(ctx, ask, 0) : 0;
-  if (used > 0) adsp_fifo_push(ctx->cap_fifo, ctx->read_ilv_buf, (uint32_t)used);
-  int input_disconn = used < 0;
+  int32_t ask = adsp_s_aa_duplex_ask(adsp_fifo_avail_write(ctx->cap_fifo), ctx->h_max, 0);
+  int input_disconn = ask > 0 && duplex_read(ctx, ask, 0) < 0;
   if (!input_disconn && ctx->in_ops.get_xrun_count) {
     int32_t count = ctx->in_ops.get_xrun_count(ctx->in_ops.user, ctx->in_stream);
-    if (adsp_s_aa_duplex_xrun(XRUN_STATE(ctx), OPTIONAL_BYTES(ctx->acct), count, 0) > 0)
+    if (adsp_s_aa_duplex_xrun(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct), count, 0) > 0)
       input_disconn = drain_on_xrun(ctx);
   }
-
-  int64_t got = -1, out_pos = 0;
-  if (!input_disconn) {
-    int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),
+  int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),
                                          (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);
-    if (plan & 1) adsp_fifo_pop(ctx->cap_fifo, NULL, 1u);
-    if (plan & 3) out_pos = adsp_s_aa_duplex_capture_start(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct),
-        SAMPLE_BITS(ctx->cap_ilv_buf), SAMPLE_BITS(ctx->last_cap_fr), plan);
-    got = adsp_fifo_pop(ctx->cap_fifo, ctx->cap_ilv_buf + (size_t)out_pos * ctx->cap_chans,
-        (uint32_t)((uint64_t)plan >> 32));
-  }
-  adsp_s_aa_duplex_capture_end(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct), SAMPLE_BITS(ctx->cap_ilv_buf),
-      SAMPLE_BITS(ctx->last_cap_fr), SAMPLE_BITS(ctx->val_buf), SAMPLE_BITS(ctx->cap_buf), frames, got, out_pos);
+  adsp_s_aa_duplex_capture(CTX_BYTES(ctx), CTX_BYTES(ctx->cap_fifo), OPTIONAL_BYTES(ctx->acct), frames, input_disconn ? -1 : plan);
 
   uint32_t got_far = adsp_fifo_pop(ctx->far_fifo, ctx->far_ilv_buf, frames);
-  adsp_s_sh_dup_far_finish(SAMPLE_BITS(ctx->far_ilv_buf), SAMPLE_BITS(ctx->far_buf), OPTIONAL_BYTES(ctx->acct),
-      adsp_pack_u32(frames, got_far), adsp_pack_u32(ctx->far_chans, h_max),
-      offsetof(struct adsp_aa_duplex_account, far_end_underflows));
+  adsp_s_aa_duplex_far(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct), frames, got_far);
 
   uint32_t done = 0u;
   const float *in_ptrs[ADSP_AA_MAX_CHANS];
   float *out_ptrs[ADSP_AA_MAX_CHANS];
   while (done < frames) {
-    uint32_t chunk = (uint32_t)adsp_s_aa_duplex_chunk(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct),
+    uint32_t chunk = adsp_s_aa_duplex_chunk(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->acct),
         (uint64_t *)(void *)in_ptrs, (uint64_t *)(void *)out_ptrs, done, frames);
     if (ctx->vt.process(ctx->slab, in_ptrs, out_ptrs, chunk) != 0) {
-      adsp_gate_mark_gap(&ctx->gate);
-      adsp_s_aa_duplex_chunk_error(CTX_BYTES(ctx), OPTIONAL_BYTES(ctx->stats), SAMPLE_BITS(ctx->spk_buf), done, frames);
+      adsp_s_aa_duplex_chunk_error(CTX_BYTES(ctx), OPTIONAL_BYTES(stats), done, frames);
       break;
     }
     done += chunk;
   }
-  adsp_s_sh_interleave((uint32_t *)audio_data, SAMPLE_BITS(ctx->spk_buf),
-      adsp_pack_u32(ctx->spk_chans, h_max), frames);
-  uint32_t pushed = 0;
-  if (done > 0u) {
-    adsp_s_sh_interleave(SAMPLE_BITS(ctx->send_ilv_buf), SAMPLE_BITS(ctx->send_buf),
-        adsp_pack_u32(ctx->send_chans, h_max), done);
-    pushed = adsp_fifo_push(ctx->send_fifo, ctx->send_ilv_buf, done);
-  }
-  adsp_s_aa_duplex_complete(OPTIONAL_BYTES(ctx->acct), OPTIONAL_BYTES(ctx->stats), frames, done, pushed);
+  adsp_s_aa_duplex_output(CTX_BYTES(ctx), audio_data, frames, done);
+  uint32_t pushed = adsp_fifo_push(ctx->send_fifo, ctx->send_ilv_buf, done);
+  adsp_s_aa_duplex_complete(OPTIONAL_BYTES(ctx->acct), OPTIONAL_BYTES(stats), frames, done, pushed);
   adsp_gate_exit(&ctx->gate); ADSP_RT_SCOPE_LEAVE();
   return input_disconn ? ADSP_AA_STOP : ADSP_AA_CONTINUE;
 }
@@ -208,13 +148,13 @@ static int close_stream(struct adsp_aa_duplex_manager *mgr, void **stream) {
 }
 
 int adsp_aa_duplex_manager_stop_pair(struct adsp_aa_duplex_manager *mgr, uint64_t timeout_ns) {
-  int64_t ready = adsp_s_aa_duplex_stop_ready(OPTIONAL_BYTES(mgr));
-  if (ready <= 0) return (int)ready;
-  if (!adsp_producer_pause_and_wait(&mgr->prod_gate, timeout_ns)) return (int)adsp_s_aa_duplex_mgr_fail(CTX_BYTES(mgr), -5);
-  if (!adsp_gate_close_and_wait(&mgr->active_ctx->gate, timeout_ns)) return (int)adsp_s_aa_duplex_mgr_fail(CTX_BYTES(mgr), -1);
+  int32_t ready = adsp_s_aa_duplex_stop_ready(OPTIONAL_BYTES(mgr));
+  if (ready <= 0) return ready;
+  if (!adsp_producer_pause_and_wait(&mgr->prod_gate, timeout_ns)) return adsp_s_aa_duplex_mgr_fail(CTX_BYTES(mgr), -5);
+  if (!adsp_gate_close_and_wait(&mgr->active_ctx->gate, timeout_ns)) return adsp_s_aa_duplex_mgr_fail(CTX_BYTES(mgr), -1);
   int open = close_stream(mgr, &mgr->active_out_stream);
   open += close_stream(mgr, &mgr->active_in_stream);
-  if (open) return (int)adsp_s_aa_duplex_mgr_fail(CTX_BYTES(mgr), -2);
+  if (open) return adsp_s_aa_duplex_mgr_fail(CTX_BYTES(mgr), -2);
   adsp_aa_duplex_ctx_destroy(mgr->active_ctx);
   if (mgr->active_ctx_owned) free(mgr->active_ctx);
   mgr->active_ctx = NULL; mgr->active_ctx_owned = 0;

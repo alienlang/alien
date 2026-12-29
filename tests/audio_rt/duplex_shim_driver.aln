@@ -721,6 +721,36 @@
                 (chk (aa-failed-close 4369 4369 0 slab mi cf ff sf stats acct obs) "aa failed input close keeps input and context"))))
           "test_aaudio_teardown_gate (empty callbacks leave gate and RT scope, close order, failed closes)")))))
 
+;; Compare n samples with `gain` times the mock input's source from frame `pos` on.
+(def- source-run-p ((p int) (mi int) (pos i64) (gain f64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n)
+      (and (= (ffi-read-f32 p (fx* i 4)) (f64* gain (ffi-read-f32 mi (fx+ 40 (fx* (fx+ pos i) 4)))))
+           (source-run-p p mi pos gain (fx+ i 1) n))))
+
+;; Send 100-frame blocks of the source through both inputs. The spy kernel returns far end on the speaker and half
+;; of the capture on the send bus, so both outputs show every sample that crossed the shim.
+(def- aa-sample-loop ((ctx int) (mi int) (ff int) (sf int) (spk int) (out int) (k i64)) -> bool !ffi
+  (or (fx>= k 24)
+      (let ((pos (fx* k 100)))
+        (b-aa-mock-set mi 1 100)
+        (and (fx= (c-fifo-push ff (+ mi 40 (* pos 4)) 100) 100) (zeros? (b-aa-cb-rt ctx spk 100))
+             (fx= (c-fifo-pop sf out 100) 100) (source-run-p spk mi pos 1.0 0 100) (source-run-p out mi pos 0.5 0 100)
+             (aa-sample-loop ctx mi ff sf spk out (fx+ k 1))))))
+
+;; Test 8: every capture and far-end sample arrives in order. 100 doesn't divide the 1024-frame rings, so reads and
+;; writes are split at the end of each ring twice.
+(def- test-aaudio-sample-path () -> i64 (!io !ffi)
+  (with-duplex slab cf ff sf ready
+    (with-mem ((mi (b-aa-mock-new 0)) (ctx (b-new 5)) (acct (b-new 4)) ((spk out) 128 4))
+      (suite-status
+        (if (not (and ready (live? mi ctx acct spk out)
+                      (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 0 0 cf ff sf 0 acct 1))))
+          (chk nil "aa sample path setup")
+          (let ((ok (aa-sample-loop ctx mi ff sf spk out 0)))
+            (c-aa-destroy ctx)
+            (chk ok "aa samples cross the capture ring intact")))
+        "test_aaudio_sample_path (2400 capture and far-end samples across two ring wraps)"))))
+
 ;; Exercise both real constructors for one pair, destroying each successful context.
 (def- check-pack-case ((k i64) (vt int) (slab int) (aa int) (ca int) (ops int)
                        (cf int) (ff int) (sf int)) -> i64 (!io !ffi)
@@ -747,10 +777,11 @@
         (chk nil "channel-count packing setup"))
       "test_duplex_channel_packing (three bad pairs and positive control on both constructors)")))
 
-;; Run all eight certification suites with the linked native adapters.
+;; Run all nine certification suites with the linked native adapters.
 (def main () -> i64 (!io !ffi)
   (if (fx= (b-setup (if (= (c-getenv "ALIEN_DUPLEX_REQUIRE_RT") 0) 0 1)) 0)
     (chk nil "initialize native vtables and requested RT interposer")
     (let ((fails (total (test-channel-packing) (test-spsc-fifo-stress) (test-coreaudio-duplex) (test-aaudio-accounting)
-                        (test-aaudio-hardening) (test-duplex-guard-pins) (test-h3-m2-m5) (test-aaudio-teardown-gate))))
+                        (test-aaudio-hardening) (test-duplex-guard-pins) (test-h3-m2-m5) (test-aaudio-teardown-gate)
+                        (test-aaudio-sample-path))))
       (if (fx= fails 0) (progn (print "ALL DUPLEX SHIM TESTS PASSED!") 0) 1))))

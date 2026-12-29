@@ -782,7 +782,7 @@
     (let* ((jobs (append (alien-jobs root tmp target cxx glibc) (inline-jobs clang root tmp rows)))
            (built (all-passed (pool-by-label "native_shim_test compile" jobs nil) jobs))
            (dup (compile-aa-duplex-leaf root tmp target
-                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s")))
+                  (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als") "adsp_aaudio_duplex_leaf_s")))
       (and built (not (null dup)) (promote-inlines objcopy tmp rows)
            (audit-cb-s-obj (sh/path-join tmp "audio_test_cb_s.o")) (audit-headers clang root tmp)
            (build-interposer clang root tmp so)))
