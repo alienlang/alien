@@ -162,7 +162,8 @@
        (check-abi "primary fallback" (ip-chain top 0) 0)
        (check-abi "secondary fallback" (ip-chain 0 top) 5)
        (check-abi "clock errno" (ip-clock -1 top 38) top)
-       (check-abi "unsigned copy length" (ip-copy -1 size) size))))
+       (check-abi "unsigned copy length" (ip-copy -1 size) size)
+       (check-abi "unsigned copy length small" (ip-copy -1 1) 1))))
 
 ;; Run the same 3,000 xorshift64 inputs with small-size bias and injected zero clock values.
 (def- check-fuzz ((i i64) (seed int) (cases i64)) -> i64 !ffi

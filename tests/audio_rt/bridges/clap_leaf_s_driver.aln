@@ -433,8 +433,8 @@
                     (cond ((or (fx<= n 256) (not map?)) 0) ((fx> n 2048) (fx+ 2048 (fxshl 1 32))) (t n))) "suffix plan"))
       (actions g bs (fx+ i 1)))))
 
-;; Counts filled with 0xb4000000 in the high word still use uint32_t, while a
-;; state stream's signed 64-bit byte offset keeps it.
+;; Counts with a positive high word (0x0001000000000000) still use uint32_t, while a stream offset near
+;; 0x11ffffffe keeps full signed 64-bit width.
 (def- scalar-abi-edges ((g int)) -> i64 (!io !ffi)
   (let ((channel-high 281474976710656) ; 0x0001000000000000 makes a signed comparison exceed 32
         (high (u64->i64 12970366926827028480)))
@@ -457,11 +457,18 @@
                 (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
                 (= (get64 q 3) guard)) "packed queue and initial cursor")
     (chk g (= (chunk-due ts 12 q 24 3 8 first 24) (+ (* 3 4294967296) (* 3 65536) 2)) "packed continuation cursor")
-    (chk g (= (chunk-due ts 12 q 24 3 8 (* 4 4294967296) 1) 0) "cursor count past capacity")
-    (chk g (= (chunk-due ts 12 q 24 3 8 (+ (* 3 4294967296) (* 4 65536)) 24) 0) "cursor start past count")
+    (chk g (and (= (chunk-due ts 12 q 24 3 8 (* 4 4294967296) 1) 0)
+                (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
+                (= (get64 q 3) guard)) "cursor count past capacity")
+    (chk g (and (= (chunk-due ts 12 q 24 3 8 (+ (* 3 4294967296) (* 4 65536)) 24) 0)
+                (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
+                (= (get64 q 3) guard)) "cursor start past count")
     (chk g (and (= (chunk-due ts 12 q 24 3 8 first 0) 0)
                 (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
-                (= (get64 q 3) guard)) "nonpositive chunk end")))
+                (= (get64 q 3) guard)) "nonpositive chunk end")
+    (chk g (and (= (chunk-due ts 12 q 24 3 8 first -1) 0)
+                (= (get64 q 0) 256) (= (get64 q 1) 258) (= (get64 q 2) 513)
+                (= (get64 q 3) guard)) "negative chunk end")))
 
 ;; Entry point: the header's four extension names arrive as arguments.
 (def main () -> i64 (!io !ffi)

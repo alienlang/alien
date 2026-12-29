@@ -40,8 +40,8 @@ Because Windows cannot consume Typed Alien-S `.obj` files today:
 
 - The public shim headers carry inline C copies of the 39 leaves from
   [`lib/audio_rt/adsp_native_leaf_s.aln`](../../../lib/audio_rt/adsp_native_leaf_s.aln), split by the shim that calls
-  them, the 11 core leaves, plus the 7 WASAPI/CLAP leaves from the 21-leaf
-  [`ext/audio_rt/native/adsp_plugin_leaf_s.aln`](../../../ext/audio_rt/native/adsp_plugin_leaf_s.aln). The copies sit
+  them, the 11 core leaves, plus the 17 WASAPI leaves from
+  [`ext/audio_rt/windows/adsp_wasapi_leaf_s.als`](../../../ext/audio_rt/windows/adsp_wasapi_leaf_s.als). The CLAP header still carries leaf copies as test fixtures; the adapter links objects on every target. The copies sit
   behind `#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)`, and only each shim's own C file defines that
   macro, so a plain include of a public header stays clean C++17. Other targets link the Typed Alien-S objects and
   include the headers the compiler generates for them with `--emit-header`, so no checked-in header repeats a leaf
@@ -129,12 +129,12 @@ given without a file name refer to the `.c` file of the pair:
     [`ext/audio_rt/native/adsp_native_core_leaf_s.als`](../../../ext/audio_rt/native/adsp_native_core_leaf_s.als),
     which own the crossfade blend and the real-time entry state machine. The rack no longer has an optional
     shim-leaf configuration or a GNU inline assembly fallback, because those leaves aren't optional anymore.
-  - Each of those headers ends with the `ADSP_WIN32_INLINE_LEAVES` inline C copies of the leaves its C file calls, and the CLAP and
-    WASAPI headers do the same for their 7 plugin leaves. Together they duplicate all 39 leaves from
+  - Each of those headers ends with the `ADSP_WIN32_INLINE_LEAVES` inline C copies of the leaves its C file calls, and the
+    WASAPI header does the same for its 17 leaves from `adsp_wasapi_leaf_s.als`. Together they duplicate all 39 leaves from
     `lib/audio_rt/adsp_native_leaf_s.aln`, the 11 core leaves, (up to 6 integer/pointer arguments, `ctz64`, 64-bit
-    acquire/release/fetch-add atomics, and volatile page-prefault stores) and the WASAPI/CLAP part of the 21-leaf
-    `ext/audio_rt/native/adsp_plugin_leaf_s.aln` (including unboxed `f64` parameters and returns). Note:
-    `ext/audio_rt/apple/adsp_auv3_render_c.c` needs the other 14 plugin leaves, so it always includes the
+    acquire/release/fetch-add atomics, and volatile page-prefault stores) and the 17 leaves from
+    `ext/audio_rt/windows/adsp_wasapi_leaf_s.als`. The CLAP header still carries leaf copies as test fixtures; the adapter links objects on every target. Note:
+    `ext/audio_rt/apple/adsp_auv3_render_c.c` needs the plugin leaves, so it always includes the
     generated `adsp_plugin_leaf_s.h` and links the object.
 - **CLAP v1.2 plugin adapter (2 files, `1,100` lines):**
   - [`ext/audio_rt/clap/adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c) (`503` lines) and
