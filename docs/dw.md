@@ -210,9 +210,14 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
       A table that still has delete vectors is refused then; it starts again when the disk can be written.
     - A flush writes the whole table as one new version. A change of a row or a new row at the end builds one chunk of 2,048 rows again; a deleted row, or a new one in the middle, all chunks behind it.
       With many such changes in a large table, choose a higher `flush-every`.
-    - After a refused push, for example on a full disk, the actor answers every other push, flush and query with an error that names the refused transaction, so that no answer hides the missing
+    - The files know only the key column, and AlienDB finds a row by its row key. Deletes and changes are safe in a table whose key column is an integer that holds the row key in every row. There a row
+      with another key value is refused with the names of the table and the row, like any refused push.
+    - All other tables, such as one with a text key, are not kept right by changes: use them for tables that only grow, and start the table again after any other change. A delete is refused by name. But an
+      update that changes the key value leaves the old row, and a new row with the key value of another one replaces it, both without an error. Other updates are right, at the price that a flush looks up
+      every row and the next start writes the table once. A start refuses two rows with the same key value, or a row without one, and names them.
+    - After a refused push, for example on a full disk, the actor answers every other push, flush and query, and a request for its stats, with an error that names the refused transaction, so that no answer hides the missing
       change. Send the same transaction again. When it can't be accepted, start the table again from the current database. When only a flush failed, its changes are still in memory, and the next flush writes them.
-    - One actor owns a table. When a second one writes the same table, the next flush of the first fails with a conflict.
+    - One actor owns a table. When a second one writes the same table, the next flush of the first fails with a conflict, unless both wrote the same rows.
     - The table remembers `source-id` and `incarnation`, not which database it came from. A different database with the same two numbers, the same schema and a transaction number that is not lower
       replaces the rows without a warning. Give each database its own `source-id` or its own warehouse directory.
     - `mvc-dw-durable-start` of AlienMVC takes the transaction number from the files, because its own numbers don't come from the database. The table then follows the snapshot, also one with older rows.

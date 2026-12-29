@@ -11,7 +11,7 @@
   (export
     dw-db-map-schema
     dw-db-ingest-snap
-    DwCdcOp CdcPut CdcDel
+    DwCdcOp CdcPut CdcDel CdcPutRow CdcDelRow
     DwCdcEvent make-dwcdcevent dwcdcevent-tx-id dwcdcevent-seq dwcdcevent-op
     DwCdcTx make-dwcdctx dwcdctx-prev-tx dwcdctx-tx-id dwcdctx-events
     DwCdcRow make-dwcdcrow dwcdcrow-row dwcdcrow-tx-id dwcdcrow-seq
@@ -26,6 +26,11 @@
   (import dw.schema :as s)
   (import dw.column :as c)
   (import dw.format :as f)
+
+  ;; Sequence Result bindings, returning the first Err unchanged.
+  (defmacro try-ok (bs body)
+    (if (null bs) body
+      `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (try-ok ,(cdr bs) ,body)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 1. AlienDB Schema & Snapshot Baseline Ingest
@@ -174,6 +179,17 @@
          (let* ((n (if (fx> left 2048) 2048 left)) (ch (c/make-dwchunk n (chunk-cols (s/dwschema-cols sc) rows n 0 (pvec-empty)))))
            (build-table tbl sc (drop-rows rows n) (fx- left n) (pvec-push chs ch) sts))))))
 
+  ;; Which of rows can't have its key in the warehouse: the first without a valid key, or with the key of an earlier one. seen has the row
+  ;; keys by key bytes. AlienDB takes such rows, since it finds them by their row keys.
+  (def- name-bad-key ((sc s/DwSchema) (rows (list dbt/DbRow)) (seen (!map str i64))) -> str
+    (if (null rows) ""
+      (let* ((vs (dbt/dbrow-vals (car rows))) (k (dbt/dbrow-pk (car rows))))
+        (match (f/dw-pk-encode-canonical sc (map-dbrow-vals vs 0 (len vs) (pvec-empty)))
+          ((res/Err _) (cat " (row key " (str k) ")"))
+          ((res/Ok pk)
+           (let ((o (get seen pk)))
+             (if (null o) (name-bad-key sc (cdr rows) (put seen pk k)) (cat " (row keys " (str o) " and " (str k) ")"))))))))
+
   ;; Ingest an immutable AlienDB DbSnap table into a DwTable with baseline PK validation & atomic snap.tx_id!
   (def dw-db-ingest-snap ((sbbf-t i64-vec) (snap dbst/DbSnap) (table-name str))
                          -> (res/Result (pair c/DwTable i64) s/DwErr)
@@ -189,6 +205,7 @@
             (match (if (and (fx>= pk 0) (pks-ascend-p db-rows pk (s/dw-schema-col-count dw-sc) t 0))
                      (res/Ok t)
                      (dw-cdc-validate-baseline-pks dw-sc (map-dbrows-loop db-rows (pvec-empty))))
+              ((res/Err (s/DwErrInvalidArg w)) (res/Err (s/DwErrInvalidArg (cat w " in table " (s/dwschema-name dw-sc) (name-bad-key dw-sc db-rows (make-map))))))
               ((res/Err e) (res/Err e))
               ((res/Ok _)
                (res/Ok (cons (build-table sbbf-t dw-sc db-rows (length db-rows) (pvec-empty) (pvec-empty))
@@ -198,10 +215,23 @@
   ;; 2. Transaction-Framed CDC Fence, Upsert Supersession & Delete-Vector Merge
   ;; ---------------------------------------------------------------------------
 
-  ;; CDC operation inside a committed transaction.
+  ;; CDC operation inside a committed transaction. The last two come from AlienDB and carry its row key, which the table doesn't have. A
+  ;; delete by row key is only possible where the key column is an integer, and right only where it holds the row key.
   (data DwCdcOp
     (CdcPut (row (pvec s/DwVal)))
-    (CdcDel (pk-bytes str)))
+    (CdcDel (pk-bytes str))
+    (CdcPutRow (row-key i64) (row (pvec s/DwVal)))
+    (CdcDelRow (row-key i64)))
+
+  ;; op with the key bytes of the table sc instead of a row key.
+  (def- keyed-op ((sc s/DwSchema) (op DwCdcOp)) -> (res/Result DwCdcOp s/DwErr)
+    (match op
+      ((CdcPutRow _ r) (res/Ok (CdcPut r)))
+      ((CdcDelRow k)
+       (if (and (fx= (pvec-len (s/dwschema-pk-cols sc)) 1) (fx>= (int-pk-col sc) 0))
+         (res/Ok (CdcDel (cat (bytes-byte 1) (bytes-byte 0) (bytes-u64 k))))
+         (res/Err (s/DwErrUnsupported (cat "delete of the row with row key " (str k) " in table " (s/dwschema-name sc) ": its key column is not an integer, so the row can't be found")))))
+      (_ (res/Ok op))))
 
   ;; Single CDC event tagged with (tx_id >= 1, seq >= 1).
   (struct DwCdcEvent
@@ -344,14 +374,14 @@
     (if (null evs)
       (res/Ok by-pk)
       (let* ((ev (car evs))
-             (sq (dwcdcevent-seq ev))
-             (op (dwcdcevent-op ev)))
+             (sq (dwcdcevent-seq ev)))
         (cond
           ((or (not (fx= (dwcdcevent-tx-id ev) tx-id)) (fx< sq 1) (fx> sq (s/DW-U56-MAX)))
            (res/Err (s/DwErrOverflow "CDC event tx_id/seq invalid")))
           ((has seen-seq sq)
            (res/Err (s/DwErrInvalidArg "duplicate CDC seq within transaction")))
           (t
+           (try-ok ((op (keyed-op sc (dwcdcevent-op ev))))
            (let ((pk-res (match op
                            ((CdcPut r)
                             (let ((nc (s/dw-schema-col-count sc)))
@@ -365,13 +395,14 @@
                                      ((res/Ok _) (res/Ok pk))))))))
                            ((CdcDel pk) (match (f/dw-pk-decode-verify sc pk)
                                           ((res/Err e) (res/Err e))
-                                          ((res/Ok _) (res/Ok pk)))))))
+                                          ((res/Ok _) (res/Ok pk))))
+                           (_ (res/Err (s/DwErrInvalidArg "CDC row key without a key column"))))))
              (match pk-res
                ((res/Err e) (res/Err e))
                ((res/Ok pk)
                 (let ((prev (get by-pk pk)))
                   (collapse-tx-events sc tx-id (cdr evs) (put seen-seq sq t)
-                    (if (or (null prev) (fx> sq (car prev))) (put by-pk pk (cons sq op)) by-pk)))))))))))
+                    (if (or (null prev) (fx> sq (car prev))) (put by-pk pk (cons sq op)) by-pk))))))))))))
 
   ;; Emit final delta rows + sorted ALNDVD1 delete entries from collapsed PK map (in map-keys sorted order!).
   ;; Put at (tx, max_seq) emits BOTH delta row (tx, max_seq) AND supersession tombstone (tx, max_seq - 1)!
@@ -390,7 +421,7 @@
            (emit-collapsed-loop (cdr ks) tx-id by-pk
                                 (cons (make-dwcdcrow r tx-id max-seq) rows-acc)
                                 (pvec-push dels-acc (f/make-dwdelentry pk tx-id (fx- max-seq 1)))))
-          ((CdcDel _)
+          (_
            (emit-collapsed-loop (cdr ks) tx-id by-pk
                                 rows-acc
                                 (pvec-push dels-acc (f/make-dwdelentry pk tx-id max-seq))))))))

@@ -100,7 +100,9 @@
     (flush-every i64)
     (total-flushes i64)
     (last-ingest-ns i64)
-    (refused (? HtapRefused)))
+    (refused (? HtapRefused))
+    ;; Does the key column hold the row key of AlienDB in every row? Only then a delete by row key finds its row.
+    (row-keys bool))
 
   ;; Join directory and child path.
   (def- pjoin ((a str) (b str)) -> str (cat a "/" b))
@@ -136,27 +138,52 @@
                           (htapdurablest-warehouse-dir dst) tdir v1 src-id inc-id new-ver
                           0 (htapdurablest-flush-every dst)
                           (fx+ (htapdurablest-total-flushes dst) 1)
-                          (htapdurablest-last-ingest-ns dst) nil)))
+                          (htapdurablest-last-ingest-ns dst) nil (htapdurablest-row-keys dst))))
                ((res/Err e)
                 ;; Reconcile post-rename failure (e.g. fsync-dir error after v_{N+1} landed on disk):
-                ;; if head is now prev_v + 1 with matching (src-id, inc-id, ltx), adopt it cleanly!
+                ;; if head is now prev_v + 1 with matching (src-id, inc-id, ltx) and our own stripes, adopt it cleanly! Another actor can
+                ;; have written the same number with other rows.
                 (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
                   ((res/Ok hm)
                    (if (and (fx= (f/dwmanifest-version hm) (fx+ prev-v 1))
                             (fx= (f/dwmanifest-source-id hm) src-id)
                             (fx= (f/dwmanifest-incarnation hm) inc-id)
-                            (fx= (f/dwmanifest-last-tx-id hm) ltx))
+                            (fx= (f/dwmanifest-last-tx-id hm) ltx)
+                            (st/dw-manifest-holds-p tdir hm stripes (f/CODEC-LZ4)))
                      (res/Ok (make-htapdurablest
                                (htapdurablest-warehouse-dir dst) tdir v1 src-id inc-id
                                (f/dwmanifest-version hm) 0 (htapdurablest-flush-every dst)
                                (fx+ (htapdurablest-total-flushes dst) 1)
-                               (htapdurablest-last-ingest-ns dst) nil))
+                               (htapdurablest-last-ingest-ns dst) nil (htapdurablest-row-keys dst)))
                      (res/Err (err-str e))))
                   ((res/Err _) (res/Err (err-str e))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Tail-Recursive Actor Event Loop
   ;; ---------------------------------------------------------------------------
+
+  ;; Are a and b the same down to the bits of their floats? For equal, a NaN differs from itself.
+  (def- same-val-p ((a s/DwVal) (b s/DwVal)) -> bool
+    (match a
+      ((s/DwValF64 x) (match b ((s/DwValF64 y) (= (f64->bits x) (f64->bits y))) (_ nil)))
+      ((s/DwValF32 x) (match b ((s/DwValF32 y) (= (f64->bits x) (f64->bits y))) (_ nil)))
+      (_ (equal a b))))
+  (def- same-vals-p ((a (pvec s/DwVal)) (b (pvec s/DwVal)) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (same-val-p (pvec-ref a i) (pvec-ref b i)) (same-vals-p a b (fx+ i 1) n))))
+  (def- same-events-p ((a (list dwb/DwCdcEvent)) (b (list dwb/DwCdcEvent))) -> bool
+    (if (or (null a) (null b)) (and (null a) (null b))
+      (let ((x (car a)) (y (car b)))
+        (and (fx= (dwb/dwcdcevent-tx-id x) (dwb/dwcdcevent-tx-id y)) (fx= (dwb/dwcdcevent-seq x) (dwb/dwcdcevent-seq y))
+             (match (dwb/dwcdcevent-op x)
+               ((dwb/CdcPut r) (match (dwb/dwcdcevent-op y) ((dwb/CdcPut q) (and (fx= (pvec-len r) (pvec-len q)) (same-vals-p r q 0 (pvec-len r)))) (_ nil)))
+               ((dwb/CdcDel k) (match (dwb/dwcdcevent-op y) ((dwb/CdcDel j) (equal k j)) (_ nil)))
+               ((dwb/CdcPutRow k r) (match (dwb/dwcdcevent-op y) ((dwb/CdcPutRow j q) (and (= k j) (fx= (pvec-len r) (pvec-len q)) (same-vals-p r q 0 (pvec-len r)))) (_ nil)))
+               ((dwb/CdcDelRow k) (match (dwb/dwcdcevent-op y) ((dwb/CdcDelRow j) (= k j)) (_ nil))))
+             (same-events-p (cdr a) (cdr b))))))
+  ;; Is b the transaction a, sent once more?
+  (def- same-tx-p ((a dwb/DwCdcTx) (b dwb/DwCdcTx)) -> bool
+    (and (fx= (dwb/dwcdctx-prev-tx a) (dwb/dwcdctx-prev-tx b)) (fx= (dwb/dwcdctx-tx-id a) (dwb/dwcdctx-tx-id b))
+         (same-events-p (dwb/dwcdctx-events a) (dwb/dwcdctx-events b))))
 
   ;; What every call answers while a refused transaction is missing in dst, or nil. A caller could take the next good answer as proof
   ;; that the change arrived, and AlienMVC would give its number to the next transaction.
@@ -170,14 +197,32 @@
   (def- with-refused ((dst HtapDurableSt) (tx dwb/DwCdcTx) (why str)) -> HtapDurableSt
     (make-htapdurablest (htapdurablest-warehouse-dir dst) (htapdurablest-tdir dst) (htapdurablest-view dst) (htapdurablest-source-id dst)
                         (htapdurablest-incarnation dst) (htapdurablest-manifest-ver dst) (htapdurablest-pending-txs dst) (htapdurablest-flush-every dst)
-                        (htapdurablest-total-flushes dst) (htapdurablest-last-ingest-ns dst) (make-htaprefused tx why)))
+                        (htapdurablest-total-flushes dst) (htapdurablest-last-ingest-ns dst) (make-htaprefused tx why) (htapdurablest-row-keys dst)))
 
   ;; Process one HtapPushTx command. While a transaction is refused, only that one is taken, or one that is already applied.
   (def- handle-push-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
     (let ((r (htapdurablest-refused dst)))
-      (if (or (null r) (equal tx (htaprefused-tx r)) (fx<= (dwb/dwcdctx-tx-id tx) (dbdw/htapview-last-tx-id (htapdurablest-view dst))))
+      (if (or (null r) (same-tx-p tx (htaprefused-tx r)) (fx<= (dwb/dwcdctx-tx-id tx) (dbdw/htapview-last-tx-id (htapdurablest-view dst))))
         (push-tx dst tx)
         (cons dst (HtapErrMsg (or (refusal dst) ""))))))
+
+  ;; What events do to a table in which column c holds the row key in every row (ok), and which has rows already unless empty is set.
+  (struct RowKeys (ok bool) (why (? str)))
+  ;; why names a change that would end up wrong in the files, for which only the values of column c count: a delete by row key where column c can
+  ;; hold something else, and a row with another value than its row key where all have had it so far. That one replaces a row with this value, or
+  ;; it is a changed row whose old one stays. A table that starts with such rows takes them, since they can't be told from others.
+  (def- tx-row-keys ((events (list dwb/DwCdcEvent)) (c i64) (ok bool) (empty bool)) -> RowKeys
+    (if (null events) (make-rowkeys ok nil)
+      (match (dwb/dwcdcevent-op (car events))
+        ((dwb/CdcPutRow k r)
+         (let ((same (match (pvec-ref r c) ((s/DwValI64 x) (= x k)) (_ nil))))
+           (if (and ok (not same) (not empty))
+             (make-rowkeys ok (cat "the row with row key " (str k) " has the key value " (s/dw-val-to-str (pvec-ref r c)) ", while all rows so far have their row key there"))
+             (tx-row-keys (cdr events) c (and ok same) nil))))
+        ((dwb/CdcDelRow k)
+         (if ok (tx-row-keys (cdr events) c ok empty)
+           (make-rowkeys ok (cat "delete of the row with row key " (str k) ", but the key column doesn't hold the row key in every row"))))
+        (_ (tx-row-keys (cdr events) c ok empty)))))
 
   ;; Apply tx, ignoring idempotent duplicates and rolling back on auto-flush failure.
   (def- push-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
@@ -186,13 +231,19 @@
       (match (dbdw/htap-apply-cdc-tx (htapdurablest-view dst) tx)
         ;; After a gap the caller has to send the transactions in between first, so this one is not missing yet.
         ((res/Err (s/DwErrCdcGap g)) (cons dst (HtapErrMsg (err-str (s/DwErrCdcGap g)))))
-        ((res/Err e) (cons (with-refused dst tx (err-str e)) (HtapErrMsg (err-str e))))
+        ;; A number that is already applied can't be missing, and it must not replace the refused transaction that is.
+        ((res/Err e) (cons (if (fx> (dwb/dwcdctx-tx-id tx) prev-tx) (with-refused dst tx (err-str e)) dst) (HtapErrMsg (err-str e))))
         ((res/Ok v1)
-         (let ((new-tx (dbdw/htapview-last-tx-id v1)))
-           (if (fx= new-tx prev-tx)
+         (let* ((new-tx (dbdw/htapview-last-tx-id v1)) (sc (c/dwtable-schema (dbdw/htapview-dw-table v1)))
+                (keys (tx-row-keys (dwb/dwcdctx-events tx) (pvec-ref (s/dwschema-pk-cols sc) 0) (htapdurablest-row-keys dst)
+                                   (and (fx= (c/dwtable-total-rows (dbdw/htapview-dw-table v1)) 0) (null (dbdw/htapview-pending-cdc-rows (htapdurablest-view dst)))))))
+           (cond
              ;; Idempotent duplicate/already-applied tx: do NOT bump pending-txs or trigger spurious flush!
-             (cons dst (HtapOkTx new-tx))
-             (let* ((dt (fx- (sys-time-ns) t0))
+             ((fx= new-tx prev-tx) (cons dst (HtapOkTx new-tx)))
+             ((not (null (rowkeys-why keys)))
+              (let ((why (cat "table " (s/dwschema-name sc) ": " (or (rowkeys-why keys) "") ", so the files can't follow")))
+                (cons (with-refused dst tx why) (HtapErrMsg why))))
+             (t (let* ((dt (fx- (sys-time-ns) t0))
                     (pt (fx+ (htapdurablest-pending-txs dst) 1))
                     (dst1 (make-htapdurablest
                             (htapdurablest-warehouse-dir dst)
@@ -204,7 +255,7 @@
                             pt
                             (htapdurablest-flush-every dst)
                             (htapdurablest-total-flushes dst)
-                            dt nil))
+                            dt nil (rowkeys-ok keys)))
                     (fe (htapdurablest-flush-every dst1)))
                (if (and (fx> fe 0) (fx>= pt fe))
                  (match (flush-durable-m2 dst1)
@@ -213,7 +264,7 @@
                     (cons (with-refused dst tx msg) (HtapErrMsg msg)))
                    ((res/Ok dst2)
                     (cons dst2 (HtapOkTx (dbdw/htapview-last-tx-id (htapdurablest-view dst2))))))
-                 (cons dst1 (HtapOkTx new-tx))))))))))
+                 (cons dst1 (HtapOkTx new-tx)))))))))))
 
   ;; Process one HtapFlushNow command, returning updated actor state and manifest version reply.
   (def- handle-flush-now ((dst HtapDurableSt)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
@@ -239,13 +290,15 @@
 
   ;; Snapshot current HTAP actor telemetry & durability watermarks into a DwHtapReply.
   (def- handle-get-stats ((dst HtapDurableSt)) -> DwHtapReply
-    (HtapOkStats
-      (make-dwhtapstats
-        (dbdw/htapview-last-tx-id (htapdurablest-view dst))
-        (htapdurablest-manifest-ver dst)
-        (htapdurablest-pending-txs dst)
-        (htapdurablest-total-flushes dst)
-        (htapdurablest-last-ingest-ns dst))))
+    (let ((no (refusal dst)))
+      (if (not (null no)) (HtapErrMsg no)
+        (HtapOkStats
+          (make-dwhtapstats
+            (dbdw/htapview-last-tx-id (htapdurablest-view dst))
+            (htapdurablest-manifest-ver dst)
+            (htapdurablest-pending-txs dst)
+            (htapdurablest-total-flushes dst)
+            (htapdurablest-last-ingest-ns dst))))))
 
   ;; Main actor loop processing live CDC ingestions, durable M2 flushes, and concurrent HTAP queries.
   (def- htap-durable-loop ((me (pid DwHtapCmd)) (dst HtapDurableSt)) -> i64 (!fs !fs-ro !io !actors !try)
@@ -308,8 +361,8 @@
   ;;   though the actor may still finish the queued operation (ambiguous outcome). Retry behavior:
   ;;   push-tx ignores already-applied transactions (tx_id <= last_tx_id, returning current
   ;;   last_tx_id without bumping pending_txs or re-flushing, and rolls back if auto-flush fails);
-  ;;   after a refused push, other pushes, flush and queries return an error that names the refused
-  ;;   transaction until the same one is accepted (stats and stop still work);
+  ;;   after a refused push, other pushes, flush, queries and stats return an error that names the refused
+  ;;   transaction until the same one is accepted (stop still works);
   ;;   flush short-circuits when pending_txs == 0; query-agg/query-count/stats are read-only;
   ;;   stop is terminal and does not auto-flush pending in-memory txs (call flush first for
   ;;   durability before shutdown; once stopped, subsequent RPCs time out cleanly).
@@ -460,7 +513,8 @@
             ((res/Err e) (res/Err e))
             ((res/Ok ver0)
              (let* ((st0 (make-htapdurablest warehouse-dir (pjoin warehouse-dir table-name) view0 source-id incarnation ver0
-                                             0 flush-every 0 0 nil))
+                                             0 flush-every 0 0 nil
+                                             (dbdw/htap-row-keys-p snap table-id)))
                     (apid (spawn (lambda ((init HtapDurableSt)) -> i64
                                    (htap-durable-loop (self) init))
                                  (list st0))))

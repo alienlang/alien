@@ -1628,7 +1628,7 @@
 
 ;; Repeated keys fail with the error of the full validation.
 (def- ingest-dup () -> bool
-  (match (car (ingest-n 3 9 0)) ((res/Err e) (equal (s/dw-err-msg e) "invalid-arg: duplicate PK in baseline snapshot")) (_ nil)))
+  (match (car (ingest-n 3 9 0)) ((res/Err e) (equal (s/dw-err-msg e) "invalid-arg: duplicate PK in baseline snapshot in table o (row keys 1 and 2)")) (_ nil)))
 
 ;; Table of n rows (id i64, emb f32[1]) in chunks of 100 rows with ids below mi and scores below ms. The scores include
 ;; NaNs for an odd ms > 2 and ascend for ms = 40000000.

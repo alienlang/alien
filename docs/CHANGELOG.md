@@ -176,9 +176,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Explicit module exports expose `def-` and `defun-local` at XAO and interface boundaries without changing whole-program roots or binary bytes. Provider signature edits invalidate cached callers, old scanner caches rescan, and exported constrained generics retain their templates.
 - A durable HTAP table with more than 2,048 rows could not be flushed any more after an update or a delete. `dw-htap-durable-flush` or the push that triggered the flush failed with "non-canonical
   chunk grid", and the files kept the old rows until the next start. Such changes are now written.
+- In a durable HTAP table whose key column is not an integer, an update left the old row beside the new one. It now replaces the row. A delete in such a table, or in one whose integer
+  key is not the row key, could get lost while push and flush said ok. It is now refused by name, and so is a row whose key value is not its row
+  key in a table where all others are ([details](dw.md)).
 - With AlienMVC (`mvc-dw-durable-start`) a durable table that had once written a change could not be started again in its directory; the start was refused as behind the files. The table now starts and
   follows the snapshot of the database.
-- After a refused push, the actor of a durable HTAP table answers every other push, flush and query with an error that names the refused transaction, until that one is accepted or the table is started
+- After a refused push, the actor of a durable HTAP table answers every other push, flush, query and stats request with an error that names the refused transaction, until that one is accepted or the table is started
   again. Before, a later flush could say ok, and with AlienMVC the next change took the place of the refused one.
 - A durable HTAP table (`dw-htap-durable-start`, `mvc-dw-durable-start`) could keep the rows of an old history on disk when its database had been restored and had reached the same
   transaction number again. A flush and `dw-verify-table!` didn't notice it. The start now compares the files with the database and writes the whole table again when they differ. An unchanged
