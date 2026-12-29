@@ -96,8 +96,7 @@
         (cat (we/u32-leb (len out)) out))))
 
   ;; Apply instruction-stream peepholes to a list of length-prefixed function bodies.
-  (def peephole-bodies ((bs (list str)) (fn-err i64)) -> (list str)
-    (peephole-bodies-loop bs fn-err nil))
+  (def peephole-bodies ((bs (list str)) (fn-err i64)) -> (list str) (peephole-bodies-loop bs fn-err nil))
 
   (def- peephole-bodies-loop ((bs (list str)) (fn-err i64) (acc (list str))) -> (list str)
     (if (null bs)
@@ -174,13 +173,16 @@
                ((b !strbuf) (if (fx< i off) (strbuf-push-slice! buf s i off) buf)))
           (relocate s (cdr sites) (skip-leb s off) ids (we/sb-u32! b nid))))))
 
+  ;; A live body cannot be empty, or a caller reached a helper the emitter never built.
+  (def- live-body ((s str)) -> str (if (fx<= (len s) 0) (error "aot_wasm32: live function has no body") s))
+
   ;; Select and relocate bodies, updating the length LEB after call compaction.
   (def- pick-bodies ((bs (list str)) (i i64) (nimp i64) (edges (vec (list (pair i64 i64))))
                      (ids i64-vec) (acc (list str))) -> (list str)
     (cond
       ((null bs) (reverse acc))
       ((not (live-id? ids i)) (pick-bodies (cdr bs) (fx+ i 1) nimp edges ids acc))
-      (t (let* ((s (car bs))
+      (t (let* ((s (live-body (car bs)))
                 (b (relocate s (at edges (fx- i nimp)) (skip-leb s 0) ids (strbuf-new (len s)))))
            (pick-bodies (cdr bs) (fx+ i 1) nimp edges ids (cons (cat (we/u32-leb (len b)) b) acc))))))
 
@@ -191,9 +193,7 @@
 
   ;; Translate all exported roots to the compact index space, mapping unassigned ids to dead-id.
   (def- remap-exports ((xs (list i64)) (ids i64-vec) (acc (list i64))) -> (list i64)
-    (if (null xs)
-      (reverse acc)
-      (remap-exports (cdr xs) ids (cons (lookup-id ids (car xs)) acc))))
+    (if (null xs) (reverse acc) (remap-exports (cdr xs) ids (cons (lookup-id ids (car xs)) acc))))
 
   ;; Strip unused defined and imported functions without changing external ABI.
   (def link-fns ((imps (list str)) (types (list str)) (bodies (list str)) (roots (list i64))) -> WasmLink
