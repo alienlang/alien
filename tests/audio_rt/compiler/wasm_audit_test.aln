@@ -1,14 +1,15 @@
 ;;; tests/audio_rt/compiler/wasm_audit_test.aln -- pure tests of audio_rt.wasm_dec, audio_rt.wasm_audit, and
 ;;; audio_rt.manifest WasmBundle (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.6, 6.5, and 6.6).
 ;;; Verifies positive section 6.5/6.6 audits across all 4 Wave 1 unfused kernels (both unshared and shared)
-;;; plus a division/SIMD kernel, WasmBundle SHA-256 manifest verification, and 34 single-mutation negative
-;;; controls asserting exact rejection causes.
+;;; plus a division/SIMD kernel, WasmBundle SHA-256 manifest verification, single-mutation negative controls
+;;; asserting exact rejection causes, and small decoded bodies whose complete refusal list is compared.
 ;;; Runs under --caps none --strict-types; prints 0 on pass.
 
 (import result :as res)
 (import audio_rt.ir :as ir)
 (import audio_rt.layout :as lay)
 (import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
 (import audio_rt.graph :as gr)
 (import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
@@ -36,11 +37,18 @@
       ""
       (cat (sub s 0 idx) rep (sub s (fx+ idx (len old)) (len s))))))
 
-;; Rebuild a valid wasm binary after replacing exact raw code body bytes of function `fidx` with `new-body`
-;; (re-framing the Code section length and body length cleanly so `wasm_dec` parses it cleanly).
-(def- patch-func-body ((bin str) (fidx i64) (extra-prefix str)) -> str
-  ;; Locate Code section (id=10) by scanning top-level sections from offset 8.
-  (patch-in-sections bin 8 (len bin) fidx extra-prefix))
+;; Rewrite the raw body of function `fidx` with `f`, framing the body and the Code section again.
+(def- map-func-body ((bin str) (fidx i64) (f (fn (str) str))) -> str
+  (map-sec bin 8 10 (lambda ((pay str)) -> str (map-code-payload pay fidx f))))
+
+;; Insert the instructions `extra` right after the locals header of function `fidx`.
+(def- patch-func-body ((bin str) (fidx i64) (extra str)) -> str
+  (map-func-body bin fidx (lambda ((body str)) -> str
+    (let ((off (skip-locals-hdr body 0))) (cat (sub body 0 off) extra (sub body off (len body)))))))
+
+;; Replace the whole body of function `fidx` by `insns` without extra locals.
+(def- set-func-body ((bin str) (fidx i64) (insns str)) -> str
+  (map-func-body bin fidx (lambda ((_ str)) -> str (cat (bytes-of (list 0)) insns))))
 
 ;; Inject builder-produced instructions at the start of a function body.
 (def- inj ((bin str) (fidx i64) (sb !strbuf)) -> str (patch-func-body bin fidx (strbuf-to-str sb)))
@@ -53,40 +61,29 @@
       (cons acc2 (fx+ p 1))
       (rd-u32-simple s (fx+ p 1) (fx+ shift 7) acc2))))
 
-;; Walk sections to find Code section (10) and prepend `extra-prefix` instructions to function `fidx`.
-(def- patch-in-sections ((s str) (p i64) (n i64) (fidx i64) (extra str)) -> str
-  (if (fx>= p n) ""
-    (let* ((sid (byte s p))
-           (lp (rd-u32-simple s (fx+ p 1) 0 0))
-           (slen (car lp))
-           (body-st (cdr lp))
-           (body-en (fx+ body-st slen)))
-      (if (fx= sid 10)
-        (let ((new-sec (patch-code-payload (sub s body-st body-en) fidx extra)))
-          (cat (sub s 0 p) (we/wasm-sec 10 new-sec) (sub s body-en n)))
-        (patch-in-sections s body-en n fidx extra)))))
+;; Rewrite the payload of the first section `sid` at or after `p` with `f` (returns `""` if there is none).
+(def- map-sec ((s str) (p i64) (sid i64) (f (fn (str) str))) -> str
+  (if (fx>= p (len s)) ""
+    (let* ((lp (rd-u32-simple s (fx+ p 1) 0 0)) (st (cdr lp)) (en (fx+ st (car lp))))
+      (if (fx= (byte s p) sid)
+        (cat (sub s 0 p) (we/wasm-sec sid (f (sub s st en))) (sub s en (len s)))
+        (map-sec s en sid f)))))
 
-;; Patch function `fidx` inside Code section payload `pay` by inserting `extra` right after its locals header.
-(def- patch-code-payload ((pay str) (fidx i64) (extra str)) -> str
-  (let* ((cp (rd-u32-simple pay 0 0 0))
-         (cnt (car cp)))
-    (cat (we/u32-leb cnt) (patch-fn-loop pay (cdr cp) (len pay) 0 fidx extra ""))))
+;; Rewrite body `fidx` inside Code section payload `pay`.
+(def- map-code-payload ((pay str) (fidx i64) (f (fn (str) str))) -> str
+  (let ((cp (rd-u32-simple pay 0 0 0)))
+    (cat (we/u32-leb (car cp)) (map-fn-loop pay (cdr cp) (len pay) 0 fidx f ""))))
 
-;; Iterate over function bodies in Code section payload, patching body `fidx`.
-(def- patch-fn-loop ((pay str) (p i64) (n i64) (i i64) (target i64) (extra str) (acc str)) -> str
+;; Iterate over function bodies in Code section payload, rewriting body `target`.
+(def- map-fn-loop ((pay str) (p i64) (n i64) (i i64) (target i64) (f (fn (str) str)) (acc str)) -> str
   (if (fx>= p n) acc
     (let* ((lp (rd-u32-simple pay p 0 0))
-           (sz (car lp))
            (st (cdr lp))
-           (en (fx+ st sz))
-           (chunk
-             (if (fx= i target)
-               (let* ((body (sub pay st en))
-                      (ins-off (skip-locals-hdr body 0))
-                      (new-body (cat (sub body 0 ins-off) extra (sub body ins-off (len body)))))
-                 (cat (we/u32-leb (len new-body)) new-body))
-               (sub pay p en))))
-      (patch-fn-loop pay en n (fx+ i 1) target extra (cat acc chunk)))))
+           (en (fx+ st (car lp)))
+           (chunk (if (fx= i target)
+                    (let ((body (f (sub pay st en)))) (cat (we/u32-leb (len body)) body))
+                    (sub pay p en))))
+      (map-fn-loop pay en n (fx+ i 1) target f (cat acc chunk)))))
 
 ;; Skip the RLE locals header of an encoded function body, returning offset of first instruction byte.
 (def- skip-locals-hdr ((body str) (p i64)) -> i64
@@ -457,6 +454,617 @@
       ((res/Err e) (has e "50000"))
       ((res/Ok _) nil))))
 
+;; `n` zero samples onto `acc`.
+(def- zeros ((n i64) (acc (list ev/Val))) -> (list ev/Val) (if (fx<= n 0) acc (zeros (fx- n 1) (cons (ev/VF 0.0) acc))))
+
+;; Build a kernel with one parameter, one table and one bank, so every entry has something to do.
+;; The table has `tlen` samples and the constant region `clen`.
+(def- role-program ((latency i64) (tlen i64) (clen i64)) -> sc/Program
+  (let* ((f32 (ir/TF32))
+         (reg (lambda ((nm str) (n i64) (kd ir/RKind) (owner str)) -> ir/Region (ir/make-region nm (ir/EF32) n 16 kd owner)))
+         (regs (list (reg "pr" 1 (ir/KParam) "") (reg "tb" (fx+ tlen 2) (ir/KTable) "")
+                     (reg "ba" 5 (ir/KBank) "") (reg "bt" 5 (ir/KBank) "") (reg "bp" 5 (ir/KBank) "") (reg "bs" 5 (ir/KStage) "")
+                     (reg "st0" 8 (ir/KState) "n0") (reg "kc" clen (ir/KConst) "")))
+         (st (ir/make-step "n0" (ir/SKFrame) 1 1
+               (list (ir/SOut 0 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XLoad f32 "pr" (ir/IConst 0)))))))
+         (k (ir/make-kernel "adsp_role_u" 64 1 1 (list 48000) 4 8 8 nil 67108864 regs (list st))))
+    (sc/program-build k latency (list (sc/make-paramspec 0 "g0" "pr" 0 -4.0 4.0 1.5 t 0.0))
+                      (list (sc/make-tablespec 0 "tb0" "tb" tlen 2 nil))
+                      (list (sc/make-bankspec 0 "eq0" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t (list 4 3 2 1 0)
+                                              (list 1.0 0.0 0.0 0.0 0.0) (list "st0") 0 0))
+                      nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil (list (sc/make-constinit "kc" (zeros clen nil))) nil)))
+
+;; One-instruction bodies, joined with `append`. `w-load` drops its result, and `w-store` writes a zero.
+(def- w-con ((u i64)) -> (list wd/WInsn) (list (wd/WiI32Const u u)))
+(def- w-get ((k i64)) -> (list wd/WInsn) (list (wd/WiLocalGet k)))
+(def- w-set ((k i64)) -> (list wd/WInsn) (list (wd/WiLocalSet k)))
+(def- w-op ((o i64)) -> (list wd/WInsn) (list (wd/WiOp o)))
+(def- w-add () -> (list wd/WInsn) (w-op (we/OP-I32-ADD)))
+(def- w-block () -> (list wd/WInsn) (list (wd/WiBlock (we/WT-VOID))))
+(def- w-loop () -> (list wd/WInsn) (list (wd/WiLoop (we/WT-VOID))))
+(def- w-if () -> (list wd/WInsn) (list (wd/WiIf (we/WT-VOID))))
+(def- w-else () -> (list wd/WInsn) (list (wd/WiElse)))
+(def- w-end () -> (list wd/WInsn) (list (wd/WiEnd)))
+(def- w-br ((d i64)) -> (list wd/WInsn) (list (wd/WiBr d)))
+(def- w-brif ((d i64)) -> (list wd/WInsn) (list (wd/WiBrIf d)))
+(def- w-load ((al i64) (off i64) (w i64)) -> (list wd/WInsn) (list (wd/WiMemLoad 40 al off w) (wd/WiDrop)))
+(def- w-store ((off i64)) -> (list wd/WInsn) (list (wd/WiI32Const 0 0) (wd/WiMemStore 54 2 off 4)))
+(def- w-atomic ((al i64) (off i64)) -> (list wd/WInsn) (list (wd/WiAtomicLoad al off) (wd/WiDrop)))
+
+;; Store a zero to the static address `u`.
+(def- w-put ((u i64)) -> (list wd/WInsn) (append (w-con 0) (w-store u)))
+
+;; `local.get 0; i32.const m; i32.and`: an offset proven to lie in `0..m`.
+(def- w-mask ((m i64)) -> (list wd/WInsn) (append (w-get 0) (w-con m) (w-op (we/OP-I32-AND))))
+
+;; Pointer `u + local 0`, whose provenance is the region based at `u`.
+(def- w-ptr ((u i64)) -> (list wd/WInsn) (append (w-con u) (w-get 0) (w-add)))
+
+;; Audit body `xs; i32.const 0; end` of entry `nm`, which has 4 locals.
+(def- flow-of ((p sc/Program) (wml wl/WasmMemLayout) (shared bool) (nm str) (xs (list wd/WInsn))) -> waf/FlowRes
+  (let ((v (insns->vec (append xs (w-con 0) (w-end))))) (waf/audit-fn-flow nm v (len v) 4 p wml shared)))
+
+;; Prefix every message with the entry name that a refusal must carry.
+(def- named ((nm str) (msgs (list str))) -> (list str)
+  (if (null msgs) nil (cons (cat nm ": " (car msgs)) (named nm (cdr msgs)))))
+
+;; The complete refusal list of body `xs` is exactly `want`; nil means the body is accepted.
+(def- flow-is ((p sc/Program) (wml wl/WasmMemLayout) (shared bool) (nm str) (xs (list wd/WInsn)) (want (list str))) -> bool
+  (equal (waf/flowres-errs (flow-of p wml shared nm xs)) (named nm want)))
+
+;; Refusal of a store whose address has no proven origin.
+(def- unproven () -> (list str) (list "unproven dynamic store with base offset 0 < slab_base"))
+
+;; Slab address of region `rn`.
+(def- addr ((p sc/Program) (wml wl/WasmMemLayout) (rn str)) -> i64 (wl/wasm-region-addr p wml rn))
+
+;; Loop tables, frame depth, exits and back-edge counts.
+(def- test-flow-frames ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0"))
+         (is (lambda ((nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil nm xs want)))
+         (keep (append (w-con w) (w-set 1) (w-loop) (w-get 1) (w-store 0)))
+         ;; A loop with two exits and two back edges, which only `process` may have, and only once.
+         (two-backs (append (w-block) (w-loop) (w-get 0) (w-brif 1) (w-get 0) (w-if) (w-br 1) (w-end) (w-br 0) (w-end) (w-end)))
+         (three-backs (append (w-block) (w-loop) (w-get 0) (w-brif 1) (w-get 0) (w-if) (w-br 1) (w-end)
+                              (w-get 0) (w-if) (w-br 1) (w-end) (w-br 0) (w-end) (w-end))))
+    (bool-cases is
+      ;; A pointer that the loop never writes stays proven inside it, even when a later instruction writes the local.
+      ("process" (append keep (w-end) (w-con 0) (w-set 1)) nil)
+      ("process" (append keep (w-block) (w-end) (w-end) (w-con 0) (w-set 1)) nil)
+      ;; A write anywhere in the loop, also after an inner block, removes the origin from its first instruction on.
+      ("process" (append keep (w-get 0) (w-set 1) (w-end)) (unproven))
+      ("process" (append keep (w-block) (w-end) (w-get 0) (w-set 1) (w-end)) (unproven))
+      ;; A branch out of an inner block does not leave the loop. A `return` does.
+      ("process" (append (w-loop) (w-block) (w-get 0) (w-brif 0) (w-end) (w-br 0) (w-end))
+                 (list "loop has backward branch without any exit branch (unbounded)"))
+      ("process" (append (w-loop) (w-get 0) (w-if) (w-con 0) (list (wd/WiReturn)) (w-end) (w-br 0) (w-end)) nil)
+      ("process" two-backs nil)
+      ("process" (append two-backs two-backs) (list "loop has 2 backward branches"))
+      ("process" three-backs (list "loop has 3 backward branches"))
+      ("ring_push_n" two-backs (list "loop has 2 backward branches"))
+      ("process" (w-br 9) (list "branch target depth out of range"))
+      ("process" (append (w-block) (w-else) (w-end)) (list "misplaced 'else'"))
+      ("process" (w-block) (list "unclosed control frame at end of function"))
+      ;; A frame restores the operands below it, and `if` and `br_if` take one condition.
+      ("process" (append (w-con w) (w-block) (w-br 0) (w-get 0) (w-end) (w-store 0)) nil)
+      ("process" (append (w-con w) (w-get 0) (w-if) (w-end) (w-store 0)) nil)
+      ("process" (append (w-block) (w-con w) (w-get 0) (w-brif 0) (w-store 0) (w-end)) nil)
+      ;; The result of a block has no origin.
+      ("process" (append (list (wd/WiBlock (we/WT-I32))) (w-con w) (w-end) (w-store 0)) (unproven)))))
+
+;; The release store of each entry must be unique, last, reachable and outside every frame.
+(def- test-flow-release ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml))
+         (pos (w-put (fx+ sb (lay/HDR-POS-OFF)))) (prod (w-put (fx+ sb (lay/HDR-PROD-OFF)))) (ini (w-put (fx+ sb (lay/HDR-INIT-OFF))))
+         (state (w-put (addr p wml "st0"))) (slot (w-put (addr p wml (sc/program-ring p))))
+         (is (lambda ((nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil nm xs want))))
+    (bool-cases is
+      ("process" (append state pos) nil)
+      ("process" (append (w-block) pos (w-end)) (list "pos publish store must be unconditional at top level"))
+      ("process" (append (w-get 0) (w-if) pos (w-end)) (list "pos publish store must be unconditional at top level"))
+      ("process" (append (w-con 0) (w-br 0) pos) (list "pos publish store must be unconditional at top level"))
+      ("process" (append pos state) (list "store occurs after pos release write"))
+      ("process" (append pos pos) (list "store occurs after pos release write" "duplicate pos publish store"))
+      ("ring_push_n" (append slot prod) nil)
+      ("ring_push_n" (append (w-block) prod (w-end)) (list "prod publish store must be unconditional at top level"))
+      ("ring_push_n" (append prod slot) (list "store occurs after prod release write"))
+      ("init" (append state ini) nil)
+      ("init" (append (w-block) ini (w-end)) (list "HDR-INIT-OFF store must be unconditional at top level"))
+      ("init" (append ini state) (list "store occurs after HDR-INIT-OFF release write")))))
+
+;; `position` only reads the header, it and `param_set` have no loops, and each entry writes only its own regions.
+(def- test-flow-roles ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml)) (send (fx+ sb (wl/wasmmemlayout-slab-bytes wml)))
+         (st0 (addr p wml "st0")) (pr (addr p wml "pr")) (tb (addr p wml "tb")) (ba (addr p wml "ba"))
+         (ring (addr p wml (sc/program-ring p))) (prod (fx+ sb (lay/HDR-PROD-OFF)))
+         (is (lambda ((nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil nm xs want)))
+         (get-at (lambda ((u i64)) -> (list wd/WInsn) (append (w-con 0) (w-load 2 u 4))))
+         (outside (lambda ((nm str) (u i64)) -> bool
+           (flow-is p wml nil nm (w-put u)
+                    (list (cat "static store [" (str u) "," (str (fx+ u 4)) ") outside permitted entry write regions"))))))
+    (and
+      (bool-cases is
+        ("position" (get-at (fx+ sb 380)) nil)
+        ("position" (get-at (fx+ sb 384)) (list "position must only read slab header"))
+        ("position" (get-at 16) (list "position must only read slab header"))
+        ("position" (w-put prod) (list "position must not perform memory stores"))
+        ("position" (append (w-loop) (w-end)) (list "loop disallowed in loop-free entry"))
+        ("param_set" (append (w-loop) (w-end)) (list "loop disallowed in loop-free entry"))
+        ("ring_push_n" (append (w-loop) (w-end) (get-at st0)) nil)
+        ("param_set" (w-put pr) nil) ("table_commit" (w-put tb) nil) ("ring_push_n" (w-put ring) nil)
+        ("bank_commit" (append (w-put ba) (w-put st0) (w-put (addr p wml (sc/program-sched p)))) nil))
+      (bool-cases outside
+        ("param_set" st0) ("table_commit" ba) ("bank_commit" pr) ("bank_commit" tb) ("abi_version" st0)
+        ("ring_push_n" st0) ("ring_push_n" (fx+ prod 4)) ("ring_push_n" (fx+ ring (fx* 24 16)))
+        ("process" prod) ("process" send) ("init" send))
+      (is "ring_push_n" (append (w-con 0) (w-con 0) (list (wd/WiMemStore 55 2 prod 8)))
+          (list (cat "static store [" (str prod) "," (str (fx+ prod 8)) ") outside permitted entry write regions"))))))
+
+;; A loop forgets each local that it writes, whatever else is live and however the local got its value.
+(def- test-flow-loop-writes ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0"))
+         (is (lambda ((xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil "process" xs want)))
+         (good (lambda ((k i64)) -> (list wd/WInsn) (append (w-con w) (w-set k)))) (lost (lambda ((k i64)) -> (list wd/WInsn) (append (w-get 0) (w-set k))))
+         ;; Use local `k` as an address in a loop that then writes it.
+         (loop-on (lambda ((k i64)) -> (list wd/WInsn) (append (w-loop) (w-get k) (w-store 0) (lost k) (w-end)))))
+    (bool-cases is
+      ;; The other local is written only after the loop.
+      ((append (good 1) (good 2) (loop-on 1) (lost 2)) (unproven))
+      ((append (good 1) (good 2) (loop-on 2) (lost 1)) (unproven))
+      ;; The other local has already lost its origin.
+      ((append (good 1) (good 2) (lost 1) (loop-on 2)) (unproven))
+      ;; Only one arm writes the same value again before the loop.
+      ((append (good 1) (w-get 0) (w-if) (w-else) (good 1) (w-end) (loop-on 1)) (unproven))
+      ((append (good 1) (w-get 0) (w-if) (w-else) (good 1) (w-end) (w-loop) (w-end) (loop-on 1)) (unproven))
+      ;; A bound from a comparison is forgotten too.
+      ((append (w-block) (w-get 0) (w-con 8) (w-op (we/OP-I32-GE-U)) (w-brif 0)
+               (w-loop) (w-get 0) (w-con w) (w-add) (w-store 0) (w-get 1) (w-set 0) (w-end) (w-end)) (unproven)))))
+
+;; A local loses its old origin on every path that can give it another value.
+(def- test-flow-origin ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0"))
+         (is (lambda ((xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil "process" xs want)))
+         (good (append (w-con w) (w-set 1))) (lost (append (w-get 0) (w-set 1))) (use (append (w-get 1) (w-store 0))))
+    (bool-cases is
+      ((append good use) nil)
+      ((append good lost use) (unproven))
+      ((append good (w-get 0) (list (wd/WiLocalTee 1) (wd/WiDrop)) use) (unproven))
+      ((append lost (w-con w) (list (wd/WiLocalTee 1) (wd/WiDrop)) use) nil)
+      ;; An `if` without `else` keeps only what holds when it is skipped.
+      ((append (w-get 0) (w-if) good (w-end) use) (unproven))
+      ((append good (w-get 0) (w-if) lost (w-end) use) (unproven))
+      ((append good (w-get 0) (w-if) (w-con w) (w-set 2) (w-end) use) nil)
+      ;; `else` starts from the state before the `if`, and is reachable even when the first arm leaves.
+      ((append (w-get 0) (w-if) good (w-else) use (w-end)) (unproven))
+      ((append good (w-get 0) (w-if) (w-br 0) (w-else) lost (w-end) use) (unproven))
+      ;; A branch out of a block carries its own value of the local.
+      ((append lost (w-block) (w-get 0) (w-brif 0) good (w-end) use) (unproven))
+      ;; Unreachable writes do not give an origin.
+      ((append (w-block) (w-br 0) good use (w-end)) (unproven)))))
+
+;; Address arithmetic keeps an origin or a bound only where the wrapped 32-bit result has one.
+(def- test-flow-transfer ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0")) (end (fx+ w 32)) (pm (wl/wasmmemlayout-param-meta-off wml)) (ring (addr p wml (sc/program-ring p)))
+         (is (lambda ((xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml nil "process" xs want)))
+         (at-end (lambda ((off i64)) -> (list wd/WInsn) (w-load 0 off 4)))
+         (past (lambda ((off i64)) -> (list str)
+                 (list (cat "bounded dynamic access [" (str off) "," (str (fx+ end 1)) ") exceeds target region bounds"))))
+         (ro (list "static store targets read-only constant/metadata area [0, slab_base) at offset 16"))
+         ;; After the exit `local 0 <cmp> 8`, use local 0 as an index below `end`.
+         (narrowed (lambda ((cmp i64) (tail (list wd/WInsn))) -> (list wd/WInsn)
+                     (append (w-block) (w-get 0) (w-con 8) (w-op cmp) (w-brif 0) (w-get 0) tail (w-end))))
+         (as-ptr (append (w-con w) (w-add) (w-store 0)))
+         ;; The audit looks up regions only for a body that can bound an offset, so these bodies also hold a mask.
+         (masked (append (w-mask 7) (list (wd/WiDrop))))
+         ;; The result of any operator but `add`, `mul`, `and` and `shl` has no origin.
+         (opaque (lambda ((o i64)) -> bool
+                   (flow-is p wml nil "process" (append (w-con w) (w-con 4) (w-op o) (w-store 0)) (unproven))))
+         (signed (lambda ((cmp i64)) -> bool (flow-is p wml nil "process" (append masked (narrowed cmp as-ptr)) (unproven)))))
+    (and
+      (bool-cases is
+        ((append (w-con (fx- w 8)) (w-con 8) (w-add) (w-store 0)) nil)
+        ((append (w-mask 7) (w-con w) (w-add) (w-store 0)) nil)
+        ((append (w-mask 7) (w-con (fx+ w 4)) (w-add) (w-store 0)) (unproven))
+        ((append (w-mask 32) (w-con w) (w-add) (w-store 0)) (unproven))
+        ;; `select` joins only exact region bases.
+        ((append (w-con ring) (w-con ring) (w-get 0) (list (wd/WiSelect)) (w-store 0)) nil)
+        ((append (w-con (fx+ ring 4)) (w-con ring) (w-get 0) (list (wd/WiSelect)) (w-store 0)) (unproven))
+        ((append masked (w-get 0) (w-con 7) (w-op (we/OP-I32-OR)) (w-con w) (w-add) (w-store 0)) (unproven))
+        ((append (w-con (fx+ w 3)) (w-con 4294967292) (w-op (we/OP-I32-AND)) (w-store 0)) nil)
+        ;; Constant products and shifts wrap at 2^32, and a shift by 32 or more is not modeled.
+        ((append (w-con 65536) (w-con 65536) (w-op (we/OP-I32-MUL)) (w-store 16)) ro)
+        ((append (w-con 1073741825) (w-con 2) (w-op (we/OP-I32-SHL)) (w-store 12)) ro)
+        ((append (w-con w) (w-con 32) (w-op (we/OP-I32-SHL)) (w-store 0)) (unproven))
+        ;; Bounds are exact: the last byte of the region is in, the next one is out.
+        ((append (w-mask 7) (at-end (fx- end 11))) nil)
+        ((append (w-mask 7) (at-end (fx- end 10))) (past (fx- end 10)))
+        ((append (w-mask 7) (w-con 3) (w-op (we/OP-I32-MUL)) (at-end (fx- end 24))) (past (fx- end 24)))
+        ((append (w-con 3) (w-mask 7) (w-op (we/OP-I32-MUL)) (at-end (fx- end 24))) (past (fx- end 24)))
+        ((append (w-mask 4294967295) (w-con 3) (w-op (we/OP-I32-MUL)) (w-store 0)) (unproven))
+        ((narrowed (we/OP-I32-GE-U) (at-end (fx- end 11))) nil)
+        ((narrowed (we/OP-I32-GE-U) (at-end (fx- end 10))) (past (fx- end 10)))
+        ((narrowed (we/OP-I32-GT-U) (at-end (fx- end 11))) (past (fx- end 11)))
+        ((narrowed (we/OP-I32-GE-U) as-ptr) nil)
+        ;; A comparison with another local is no bound.
+        ((append (w-block) (w-get 0) (w-get 3) (w-op (we/OP-I32-GE-U)) (w-brif 0) (w-get 0) as-ptr (w-end)) (unproven))
+        ;; Only an exact 32-bit read at a record base gives the parameter destination.
+        ((append (w-ptr pm) (list (wd/WiMemLoad 40 2 0 4)) (w-store 0)) nil)
+        ((append (w-ptr pm) (list (wd/WiMemLoad 47 1 0 2)) (w-store 0)) (unproven))
+        ((append (w-ptr pm) (list (wd/WiMemLoad 40 2 4 4)) (w-store 0)) (unproven)))
+      (bool-cases opaque ((we/OP-I32-SUB)) ((we/OP-I32-DIV-S)) ((we/OP-I32-REM-S)) ((we/OP-I32-REM-U)) ((we/OP-I32-OR))
+                         ((we/OP-I32-XOR)) ((we/OP-I32-SHR-S)) ((we/OP-I32-SHR-U)) ((we/OP-I32-EQ)))
+      ;; No other comparison bounds the local.
+      (bool-cases signed ((we/OP-I32-GE-S)) ((we/OP-I32-GT-S)) ((we/OP-I32-LT-S)) ((we/OP-I32-LT-U)) ((we/OP-I32-LE-S))
+                         ((we/OP-I32-LE-U)) ((we/OP-I32-EQ)) ((we/OP-I32-NE))))))
+
+;; Operand count of opcode `x` in rows `(lo hi count)`, or 0 when no row holds it.
+(def- arity-in ((x i64) (rows (list (tuple i64 i64 i64)))) -> i64
+  (cond ((null rows) 0)
+        ((and (fx>= x (at (car rows) 0)) (fx<= x (at (car rows) 1))) (at (car rows) 2))
+        (t (arity-in x (cdr rows)))))
+
+;; Every permitted scalar opcode with its operand count, by opcode number. 110 (`i32.div_u`) and all others are refused.
+(def- core-arity () -> (list (tuple i64 i64 i64))
+  (list (vec 69 69 1) (vec 70 79 2) (vec 80 80 1) (vec 81 102 2) (vec 103 103 1) (vec 106 109 2) (vec 111 118 2) (vec 121 121 1)
+        (vec 124 126 2) (vec 131 136 2) (vec 139 140 1) (vec 145 145 1) (vec 146 149 2) (vec 153 154 1) (vec 159 159 1)
+        (vec 160 163 2) (vec 167 167 1) (vec 172 173 1) (vec 178 191 1) (vec 193 193 1)))
+
+;; Every permitted SIMD128 operation without immediates, by sub-opcode.
+(def- simd-arity () -> (list (tuple i64 i64 i64))
+  (list (vec 16 20 1) (vec 45 45 2) (vec 47 48 2) (vec 51 52 2) (vec 55 55 2) (vec 57 58 2) (vec 61 62 2) (vec 65 76 2)
+        (vec 77 77 1) (vec 78 81 2) (vec 82 82 3) (vec 142 143 2) (vec 145 146 2) (vec 149 149 2) (vec 174 174 2) (vec 177 177 2)
+        (vec 181 181 2) (vec 224 225 1) (vec 227 227 1) (vec 228 231 2) (vec 234 235 2) (vec 236 237 1) (vec 239 239 1)
+        (vec 240 243 2) (vec 246 247 2)))
+
+;; Lane operations as `(sub sub count)`, for a lane below `lane-count`.
+(def- lane-arity () -> (list (tuple i64 i64 i64))
+  (list (vec 24 24 1) (vec 26 26 2) (vec 27 27 1) (vec 28 28 2) (vec 29 29 1) (vec 30 30 2) (vec 31 31 1) (vec 32 32 2)
+        (vec 33 33 1) (vec 34 34 2)))
+
+;; Number of lanes that lane operation `sub` can address.
+(def- lane-count ((sub i64)) -> i64 (cond ((fx<= sub 26) 8) ((or (fx<= sub 28) (fx= sub 31) (fx= sub 32)) 4) (t 2)))
+
+;; `ins` takes exactly `k` operands and leaves one, so the address below them is still on the stack; `k` 0 means refused.
+(def- arity-ok ((p sc/Program) (wml wl/WasmMemLayout) (ins wd/WInsn) (k i64) (msg str)) -> bool
+  (let ((args (lambda ((j i64)) -> (list wd/WInsn) (if (fx<= j k) (list (wd/WiF32Const 0)) nil)))
+        (w (addr p wml "st0")))
+    (flow-is p wml nil "process"
+      (append (w-con w) (args 1) (args 2) (args 3) (list ins) (if (fx= k 0) nil (list (wd/WiDrop))) (w-store 0))
+      (if (fx= k 0) (list msg) nil))))
+
+;; Opcodes `x..255` of the scalar and SIMD128 spaces are accepted with the right operand count or refused by number.
+(def- opcodes-ok ((p sc/Program) (wml wl/WasmMemLayout) (x i64)) -> bool
+  (or (fx> x 255)
+      (and (arity-ok p wml (wd/WiOp x) (arity-in x (core-arity)) (cat "forbidden core opcode " (str x)))
+           (arity-ok p wml (wd/WiSimdOp x) (arity-in x (simd-arity)) (cat "disallowed SIMD128 sub-opcode " (str x)))
+           (opcodes-ok p wml (fx+ x 1)))))
+
+;; Lane operations `sub..36` with lanes `lane..17`.
+(def- lanes-ok ((p sc/Program) (wml wl/WasmMemLayout) (sub i64) (lane i64)) -> bool
+  (cond ((fx> sub 36) t)
+        ((fx> lane 17) (lanes-ok p wml (fx+ sub 1) 0))
+        (t (and (arity-ok p wml (wd/WiSimdLane sub lane) (if (fx< lane (lane-count sub)) (arity-in sub (lane-arity)) 0)
+                          (cat "disallowed SIMD128 lane op/index " (str sub) "/" (str lane)))
+                (lanes-ok p wml sub (fx+ lane 1))))))
+
+;; Compare every opcode with the tables above. Of the saturating truncations only the signed i32 ones (0, 2) are allowed.
+(def- test-flow-opcodes ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let ((sat (lambda ((sub i64) (k i64)) -> bool
+               (arity-ok p wml (wd/WiTruncSat sub) k (cat "disallowed 0xFC sub-opcode " (str sub))))))
+    (and (opcodes-ok p wml 0) (lanes-ok p wml 20 0)
+         (bool-cases sat (0 1) (1 0) (2 1) (3 0) (4 0) (5 0) (6 0) (7 0)))))
+
+;; Each instruction outside the subset is refused by name and changes nothing.
+(def- test-flow-refused-insns ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let ((bad (lambda ((ins wd/WInsn) (msg str)) -> bool (flow-is p wml nil "process" (list ins) (list msg)))))
+    (bool-cases bad
+      ((wd/WiLocalGet 4) "local.get index out of range") ((wd/WiLocalSet 4) "local.set index out of range")
+      ((wd/WiLocalTee 4) "local.tee index out of range") ((wd/WiLocalGet -1) "local.get index out of range")
+      ((wd/WiUnreachable) "forbidden 'unreachable' instruction") ((wd/WiCallIndirect) "forbidden 'call_indirect' instruction")
+      ((wd/WiCall 3) "forbidden 'call' instruction (entries must be leaf)") ((wd/WiBrTable) "forbidden 'br_table' indirect branch")
+      ((wd/WiGlobalOp 35) "forbidden global access") ((wd/WiMemSize) "forbidden 'memory.size' instruction")
+      ((wd/WiMemGrow) "forbidden 'memory.grow' instruction") ((wd/WiAtomicOther 30) "forbidden atomic sub-opcode 30")
+      ((wd/WiUnknown 6) "unknown or disallowed opcode byte 6"))))
+
+;; Pointers with a region: extent, atomicity, entry permissions and host staging.
+(def- test-flow-pointers ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((ring (w-ptr (addr p wml (sc/program-ring p)))) (mb (w-ptr (wl/wasmmemlayout-mailbox-off wml)))
+         (pm (w-ptr (wl/wasmmemlayout-param-meta-off wml))) (dst (append pm (list (wd/WiMemLoad 40 2 0 4))))
+         (past (list "pointer access + offset exceeds target region bounds"))
+         (is (lambda ((shared bool) (nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml shared nm xs want))))
+    (bool-cases is
+      (nil "ring_push_n" (append ring (w-store 0)) nil)
+      (nil "param_set" (append ring (w-store 0)) (list "computed-pointer store outside permitted entry write regions"))
+      (nil "ring_push_n" (append mb (w-load 2 0 4)) nil)
+      (nil "process" (append mb (w-load 2 0 4)) (list "process computed-pointer load reads host staging"))
+      (nil "ring_push_n" (append ring (w-load 2 380 4)) nil)
+      (nil "ring_push_n" (append ring (w-load 2 384 4)) past)
+      ;; The program has one 32-byte parameter record and one 16-byte bank record.
+      (nil "ring_push_n" (append pm (w-load 2 32 4)) past)
+      (nil "ring_push_n" (append (w-ptr (wl/wasmmemlayout-bank-meta-off wml)) (w-load 2 16 4)) past)
+      (nil "ring_push_n" (append mb (w-load 2 (wl/wasmmemlayout-mailbox-bytes wml) 4)) past)
+      (t "ring_push_n" (append ring (w-atomic 2 0)) (list "atomic access must use static base 0"))
+      (nil "param_set" (append dst (w-store 0)) nil)
+      (nil "param_set" (append dst (w-store 4)) (list "param_meta dst access must use offset 0"))
+      (nil "ring_push_n" (append dst (w-store 0)) (list "param_meta dst store disallowed in this entry"))
+      (t "param_set" (append dst (w-atomic 2 0)) (list "atomic access must use static base 0")))))
+
+;; Offsets with a proven bound: every byte that the bound allows is checked.
+(def- test-flow-bounds ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml)) (send (fx+ sb (wl/wasmmemlayout-slab-bytes wml)))
+         (w (addr p wml "st0")) (top (fx* (wl/wasmmemlayout-pages wml) (wl/WASM-PAGE-BYTES))) (near (fx- top 8))
+         (is (lambda ((shared bool) (nm str) (xs (list wd/WInsn)) (want (list str))) -> bool
+               (flow-is p wml shared nm (append (w-mask 7) xs) want))))
+    (bool-cases is
+      (t "process" (w-atomic 2 w) (list "atomic access must use static base 0"))
+      (nil "ring_push_n" (w-load 2 near 4)
+           (list (cat "bounded dynamic access [" (str near) "," (str (fx+ near 11)) ") out of memory bounds")))
+      (nil "process" (w-load 2 (fx+ w 2) 4) (list (cat "bounded dynamic access base " (str (fx+ w 2)) " is not aligned to 4")))
+      (t "ring_push_n" (w-load 2 (fx+ sb 120) 4) (list "plain bounded access overlaps header atomic word in shared module"))
+      (nil "process" (w-store 16) (list "bounded store targets read-only area [0, slab_base)"))
+      (nil "param_set" (w-store w)
+           (list (cat "bounded store [" (str w) "," (str (fx+ w 11)) ") outside permitted entry write regions")))
+      (nil "process" (w-load 2 send 4) (list "process bounded load reads host staging")))))
+
+;; Addresses without any proof: only the static offset can be checked.
+(def- test-flow-unknown ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((send (fx+ (wl/wasmmemlayout-slab-base wml) (wl/wasmmemlayout-slab-bytes wml))) (w (addr p wml "st0"))
+         (top (fx* (wl/wasmmemlayout-pages wml) (wl/WASM-PAGE-BYTES)))
+         (is (lambda ((shared bool) (nm str) (xs (list wd/WInsn)) (want (list str))) -> bool
+               (flow-is p wml shared nm (append (w-get 0) xs) want))))
+    (bool-cases is
+      (t "process" (w-atomic 2 w) (list "atomic access must use static base 0"))
+      (nil "ring_push_n" (w-load 1 (fx- top 2) 4) (list (cat "dynamic memory base offset " (str (fx- top 2)) " out of memory bounds")))
+      (nil "process" (w-load 2 (fx+ w 2) 4) (list (cat "dynamic region base offset " (str (fx+ w 2)) " is not aligned to 4")))
+      (nil "ring_push_n" (w-store w) (list (cat "dynamic store base " (str w) " outside permitted entry write regions")))
+      (nil "process" (w-load 2 send 4) (list "process dynamic load reads host staging")))))
+
+;; Static addresses: whole-access bounds, alignment of the sum, the exact atomic words and the end of the slab.
+(def- test-flow-static ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml)) (send (fx+ sb (wl/wasmmemlayout-slab-bytes wml)))
+         (top (fx* (wl/wasmmemlayout-pages wml) (wl/WASM-PAGE-BYTES))) (w (addr p wml "st0"))
+         (is (lambda ((shared bool) (nm str) (xs (list wd/WInsn)) (want (list str))) -> bool (flow-is p wml shared nm xs want)))
+         (shared-plain (lambda ((off i64)) -> bool
+           (flow-is p wml t "process" (append (w-con 0) (w-load 2 (fx+ sb off) 4))
+                    (list (cat "plain non-atomic access overlaps header atomic word in shared module (offset=" (str (fx+ sb off)) ")")))))
+         (outside-words (lambda ((off i64)) -> bool
+           (flow-is p wml t "process" (append (w-con 0) (w-atomic 2 (fx+ sb off)))
+                    (list (cat "atomic access outside the 3 header atomic words (offset=" (str (fx+ sb off)) ")")))))
+         (staging (list "process must not read host staging areas >= slab_end")))
+    (and
+      (bool-cases shared-plain ((lay/HDR-PROD-OFF)) ((lay/HDR-CONS-OFF)) ((lay/HDR-POS-OFF)))
+      (bool-cases outside-words ((lay/HDR-MAGIC-OFF)) ((lay/HDR-INIT-OFF)) (132) (264))
+      (bool-cases is
+        (nil "ring_push_n" (append (w-con (fx- top 2)) (w-load 1 0 4))
+             (list (cat "static memory access [" (str (fx- top 2)) "," (str (fx+ top 2)) ") out of memory bounds")))
+        (nil "process" (append (w-con (fx+ w 1)) (w-load 2 0 4))
+             (list (cat "static memory access at offset " (str (fx+ w 1)) " is not aligned to 4")))
+        (nil "process" (append (w-con (fx- send 4)) (w-load 2 0 4)) nil)
+        (nil "process" (append (w-con (fx- send 2)) (w-load 1 0 4)) staging)
+        (nil "process" (append (w-con send) (w-load 2 0 4)) staging)
+        (t "process" (append (w-con 0) (w-atomic 2 (fx+ sb (lay/HDR-PROD-OFF)))) nil)
+        (t "process" (append (w-con 0) (w-atomic 1 (fx+ sb (lay/HDR-PROD-OFF)))) (list "atomic alignment must be 2 (4 bytes)"))
+        (nil "process" (append (w-con 0) (w-atomic 2 (fx+ sb (lay/HDR-PROD-OFF))))
+             (list "atomic load present in unshared wasm32 module"))
+        (nil "process" (append (w-con 0) (w-con 0) (list (wd/WiAtomicStore 2 (fx+ sb (lay/HDR-CONS-OFF)))))
+             (list "atomic store present in unshared wasm32 module"))
+        ;; A vector store is checked over its 16 bytes.
+        (nil "process" (append (w-con 0) (list (wd/WiSimdConst) (wd/WiSimdStore 4 16)))
+             (list "static store targets read-only constant/metadata area [0, slab_base) at offset 16"))
+        (nil "process" (append (w-con (fx- send 8)) (list (wd/WiSimdConst) (wd/WiSimdStore 3 0)))
+             (list (cat "static store [" (str (fx- send 8)) "," (str (fx+ send 8)) ") outside permitted entry write regions")))))))
+
+;; For every access width the natural alignment is accepted, and twice that is refused.
+(def- test-flow-width ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((w (addr p wml "st0"))
+         (is (lambda ((width i64) (al i64)) -> bool
+               (and (flow-is p wml nil "process" (append (w-con w) (w-load al 0 width)) nil)
+                    (flow-is p wml nil "process" (append (w-con w) (w-load (fx+ al 1) 0 width))
+                             (list (cat "memory access alignment 2^" (str (fx+ al 1)) " exceeds natural width " (str width))))))))
+    (bool-cases is (1 0) (2 1) (4 2) (8 3) (16 4))))
+
+;; Observations of `fr`, in the order of its fields.
+(def- flags-of ((fr waf/FlowRes)) -> (list bool)
+  (list (waf/flowres-prod-ld fr) (waf/flowres-prod-st fr) (waf/flowres-cons-ld fr) (waf/flowres-cons-st fr)
+        (waf/flowres-pos-ld fr) (waf/flowres-pos-st fr) (waf/flowres-saw-magic fr) (waf/flowres-saw-init fr)
+        (waf/flowres-saw-pm fr) (waf/flowres-saw-ts fr) (waf/flowres-saw-bs fr) (waf/flowres-saw-l2p fr)
+        (waf/flowres-saw-hdr-check fr)))
+
+;; Only observation `want`, counting from `i`, is set; -1 means none.
+(def- only-flag ((fs (list bool)) (i i64) (want i64)) -> bool
+  (or (null fs) (and (equal (not (not (car fs))) (fx= i want)) (only-flag (cdr fs) (fx+ i 1) want))))
+
+;; Each access sets exactly its own observation, so a load can't stand for a store or one word for another.
+(def- test-flow-flags ((p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml))
+         (is (lambda ((xs (list wd/WInsn)) (want i64)) -> bool (only-flag (flags-of (flow-of p wml nil "init" xs)) 0 want)))
+         (rd (lambda ((off i64)) -> (list wd/WInsn) (append (w-con 0) (w-load 2 off 4)))))
+    (bool-cases is
+      ((rd (fx+ sb (lay/HDR-PROD-OFF))) 0) ((w-put (fx+ sb (lay/HDR-PROD-OFF))) 1)
+      ((rd (fx+ sb (lay/HDR-CONS-OFF))) 2) ((w-put (fx+ sb (lay/HDR-CONS-OFF))) 3)
+      ((rd (fx+ sb (lay/HDR-POS-OFF))) 4) ((w-put (fx+ sb (lay/HDR-POS-OFF))) 5)
+      ((rd (fx+ sb (lay/HDR-MAGIC-OFF))) 12) ((w-put (fx+ sb (lay/HDR-MAGIC-OFF))) 6)
+      ((rd (fx+ sb (lay/HDR-INIT-OFF))) -1) ((w-put (fx+ sb (lay/HDR-INIT-OFF))) 7)
+      ((append (w-ptr (wl/wasmmemlayout-param-meta-off wml)) (w-load 2 0 4)) 8)
+      ((rd (wl/wasm-table-stage-addr wml 0)) 9) ((rd (wl/wasm-bank-stage-addr wml 0)) 10) ((rd (wl/wasm-bank-l2p-addr wml 0)) 11)
+      ((rd (addr p wml "st0")) -1) ((w-put (addr p wml "st0")) -1))))
+
+;; Raw static 32-bit load or store at `off`.
+(def- raw-ld ((off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-ld! 2 off) (we/sb-drop!))))
+(def- raw-st ((off i64)) -> str (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! 0) (we/sb-i32-c! 0) (we/sb-i32-st! 2 off))))
+
+;; Concatenate `xs` except the item at `skip`.
+(def- join-but ((xs (list str)) (i i64) (skip i64)) -> str
+  (if (null xs) "" (cat (if (fx= i skip) "" (car xs)) (join-but (cdr xs) (fx+ i 1) skip))))
+
+;; Audit messages of `bin` with the body of entry `fidx` replaced by `code; i32.const 0; end`.
+(def- audit-with ((p sc/Program) (bin str) (fidx i64) (code str)) -> (list str)
+  (wa/audit-wasm p nil (set-func-body bin fidx (cat code (bytes-of (list 65 0 11))))))
+
+;; Dropping any one of the accesses `need`, from index `i` on, gives the role refusal `msg`.
+(def- each-needed ((p sc/Program) (bin str) (fidx i64) (need (list str)) (i i64) (msg str)) -> bool
+  (or (fx>= i (len need))
+      (and (any-has (audit-with p bin fidx (join-but need 0 i)) msg) (each-needed p bin fidx need (fx+ i 1) msg))))
+
+;; Each entry must make all of its characteristic accesses, and a commit must not touch the other kind of staging.
+(def- test-entry-roles ((p sc/Program) (bin str) (wml wl/WasmMemLayout)) -> bool
+  (let* ((sb (wl/wasmmemlayout-slab-base wml)) (magic (raw-ld (fx+ sb (lay/HDR-MAGIC-OFF))))
+         (prod (fx+ sb (lay/HDR-PROD-OFF))) (cons-w (fx+ sb (lay/HDR-CONS-OFF))) (pos (fx+ sb (lay/HDR-POS-OFF)))
+         (ts (raw-ld (wl/wasm-table-stage-addr wml 0))) (bs (raw-ld (wl/wasm-bank-stage-addr wml 0)))
+         (l2p (raw-ld (wl/wasm-bank-l2p-addr wml 0)))
+         (pm (strbuf-to-str (-> (strbuf-new 16) (we/sb-i32-c! (wl/wasmmemlayout-param-meta-off wml)) (we/sb-lget! 0)
+                                (we/sb-op! (we/OP-I32-ADD)) (we/sb-i32-ld! 2 0) (we/sb-drop!))))
+         (needs (lambda ((fidx i64) (need (list str)) (msg str)) -> bool
+                  (and (null (audit-with p bin fidx (join-but need 0 -1))) (each-needed p bin fidx need 0 msg)))))
+    (and
+      (bool-cases needs
+        (14 (list (raw-st sb) (raw-st prod) (raw-st cons-w) (raw-st pos) (raw-st (fx+ sb (lay/HDR-INIT-OFF))))
+            "init must write magic, prod/cons/pos, and final HDR-INIT-OFF")
+        (15 (list magic pm) "param_set must verify slab header and read param_meta")
+        (16 (list magic ts) "table_commit body does not match table_stage commit role")
+        (17 (list magic bs l2p) "bank_commit body does not match bank_stage commit role")
+        (18 (list magic (raw-ld pos)) "position must verify slab header and read HDR-POS-OFF")
+        (19 (list magic (raw-ld cons-w) (raw-st prod)) "ring_push_n must check header, read cons, and publish prod")
+        (20 (list magic (raw-ld prod) (raw-st cons-w) (raw-st pos))
+            "process must check header, read prod, and publish cons and pos"))
+      (any-has (audit-with p bin 16 (cat magic ts bs)) "table_commit body does not match table_stage commit role")
+      (any-has (audit-with p bin 17 (cat magic bs l2p ts)) "bank_commit body does not match bank_stage commit role")
+      ;; `table_commit` has two parameters and no other local here.
+      (any-has (audit-with p bin 16 (bytes-of (list 32 2 26))) "table_commit: local.get index out of range"))))
+
+;; Encode data segments `ds` as a Data section.
+(def- data-sec ((ds (list we/WasmData))) -> str
+  (let ((sec (we/encode-module nil nil 1 nil nil ds)) (base (len (we/encode-module nil nil 1 nil nil nil))))
+    (sub sec base (len sec))))
+
+;; Memory limits, the certified data segments, and the number of functions are all exact.
+(def- test-module-shell ((p sc/Program) (bin str) (wml wl/WasmMemLayout)) -> bool
+  (let* ((pgs (wl/wasmmemlayout-pages wml)) (ds (wl/wasm-const-datas p wml)) (d (car ds))
+         (off (we/wasmdata-offset d)) (bs (we/wasmdata-bytes d)) (n (len bs))
+         (with-data (lambda ((ds2 (list we/WasmData))) -> str (patch-sec bin 11 nil (data-sec ds2))))
+         (flipped (cat (sub bs 0 (fx- n 1)) (bytes-of (list (fxand (fx+ (byte bs (fx- n 1)) 1) 255)))))
+         (data-msg "active data segments do not match certified constant/metadata layout"))
+    (and (null (wa/audit-wasm p nil bin)) (null (wa/audit-wasm p nil (with-data ds)))
+      (bool-cases neg-rejects
+        (p nil (patch-sec bin 5 nil (mem-sec (fx- pgs 1) pgs)) "memory declaration mismatch")
+        (p nil (patch-sec bin 5 nil (we/wasm-sec 5 (cat (bytes-of (list 2 1)) (we/u32-leb pgs) (we/u32-leb pgs) (bytes-of (list 1))
+                                                        (we/u32-leb pgs) (we/u32-leb pgs)))) "memory declaration mismatch")
+        (p nil (with-data (cdr ds)) data-msg)
+        (p nil (with-data (reverse (cdr (reverse ds)))) data-msg)
+        (p nil (with-data (append ds (list (we/make-wasmdata 0 "x")))) data-msg)
+        (p nil (with-data (cons (we/make-wasmdata (fx+ off 1) bs) (cdr ds))) data-msg)
+        (p nil (with-data (cons (we/make-wasmdata off flipped) (cdr ds))) data-msg)
+        (p nil (cat bin (we/wasm-sec 0 (we/wasm-name "x"))) "forbidden section id 0 present")
+        ;; A 22nd type index without a body.
+        (p nil (map-sec bin 8 3 (lambda ((pay str)) -> str (cat (bytes-of (list 22)) (sub pay 1 (len pay)) (bytes-of (list 0)))))
+           "function section and code section must define exactly the 21 ABI entries"))
+      (any-has (wa/audit-wasm (role-program -1 16 4) nil bin) "invalid program: ")
+      ;; A valid program whose table and its host staging area together exceed the address ceiling.
+      (any-has (wa/audit-wasm (role-program 0 16776400 1024) nil bin) "invalid wasm layout: "))))
+
+;; The export table names each entry once, with its kind, body and signature.
+(def- test-exports ((p sc/Program) (bin str)) -> bool
+  (let* ((mem (cat (we/wasm-name "memory") (bytes-of (list 2 0)))) (pos (export-ref "position" 18))
+         (one-more (map-sec bin 8 7 (lambda ((pay str)) -> str
+                     (cat (bytes-of (list 23)) (sub pay 1 (len pay)) (export-ref "extra" 18)))))
+         (renamed (lambda ((old str) (new str)) -> str
+                    (map-sec bin 8 7 (lambda ((pay str)) -> str (replace-once pay old new)))))
+         ;; Give `position` the type of another entry.
+         (typed-as (lambda ((other i64)) -> str
+                     (map-sec bin 8 3 (lambda ((pay str)) -> str
+                       (cat (sub pay 0 19) (sub pay (fx+ other 1) (fx+ other 2)) (sub pay 20 (len pay))))))))
+    (bool-cases neg-rejects
+      (p nil one-more "must export exactly 22 unique entries")
+      (p nil (renamed pos (export-ref "init" 18)) "must export exactly 22 unique entries")
+      (p nil (renamed pos (export-ref "positiom" 18)) "missing required export 'position'")
+      (p nil (renamed pos (cat (we/wasm-name "position") (bytes-of (list 2 0)))) "export 'position' is not a function")
+      (p nil (renamed mem (cat (we/wasm-name "memorz") (bytes-of (list 2 0)))) "missing or invalid 'memory' export")
+      (p nil (renamed mem (export-ref "memory" 0)) "missing or invalid 'memory' export")
+      (p nil (renamed mem (cat (we/wasm-name "memory") (bytes-of (list 2 1)))) "missing or invalid 'memory' export")
+      ;; `init` takes a parameter that `position` lacks, and `layout_hash` returns i64.
+      (p nil (typed-as 14) "export 'position' has wrong WebAssembly type signature")
+      (p nil (typed-as 1) "export 'position' has wrong WebAssembly type signature"))))
+
+;; Each entry `names`, from function `i` on, must return its certified constant.
+(def- const-getters-ok ((p sc/Program) (bin str) (names (list str)) (i i64)) -> bool
+  (or (null names)
+      (and (neg-rejects p nil (set-func-body bin i (bytes-of (list 65 127 11)))
+                        (cat "entry '" (car names) "' body does not match constant i32 getter ("))
+           (const-getters-ok p bin (cdr names) (fx+ i 1)))))
+
+;; Getter bodies are compared exactly: value, stage id, stage offset, and nothing after the end.
+(def- test-getters ((p sc/Program) (bin str) (wml wl/WasmMemLayout)) -> bool
+  (let* ((swap (lambda ((fidx i64) (old str) (new str)) -> str
+                 (map-func-body bin fidx (lambda ((body str)) -> str (replace-once body old new)))))
+         (off-bytes (lambda ((off i64)) -> str (cat (bytes-of (list 65)) (we/s32-leb off))))
+         (stage (lambda ((fidx i64) (off i64) (msg str)) -> bool
+                  (bool-cases neg-rejects
+                    (p nil (swap fidx (bytes-of (list 65 0 70)) (bytes-of (list 65 1 70))) msg)
+                    (p nil (swap fidx (off-bytes off) (off-bytes (fx+ off 16))) msg)
+                    (p nil (map-func-body bin fidx (lambda ((body str)) -> str (cat body (bytes-of (list 1))))) msg)))))
+    (and (const-getters-ok p bin (list "abi_version") 0)
+         (const-getters-ok p bin (list "slab_offset" "slab_bytes" "max_frames" "channels_in" "channels_out" "latency_frames"
+                                       "ring_capacity" "mailbox_offset") 2)
+         (neg-rejects p nil (set-func-body bin 1 (bytes-of (list 66 0 11))) "entry 'layout_hash' body does not match constant i64 getter")
+         (neg-rejects p nil (set-func-body bin 10 (bytes-of (list 65 127 11))) "io_in_offset body does not match certified input")
+         (neg-rejects p nil (set-func-body bin 11 (bytes-of (list 65 127 11))) "io_out_offset body does not match certified output")
+         (stage 12 (wl/wasm-table-stage-addr wml 0) "table_stage_offset body does not match certified table stage getter")
+         (stage 13 (wl/wasm-bank-stage-addr wml 0) "bank_stage_offset body does not match certified bank stage getter"))))
+
+;; The guarded signed division of locals `a` by `b`, one string per instruction. `ovf` is the overflow result and `o` the opcode.
+(def- divrem-body ((a i64) (b i64) (ovf str) (o i64)) -> (list str)
+  (let ((ga (bytes-of (list 32 a))) (gb (bytes-of (list 32 b))) (low (we/s32-leb -2147483648)) (c (bytes-of (list 65))))
+    (list gb (bytes-of (list 69)) (bytes-of (list 4 127)) (bytes-of (list 65 0)) (bytes-of (list 5))
+          ga (cat c low) (bytes-of (list 70)) gb (bytes-of (list 65 127)) (bytes-of (list 70)) (bytes-of (list 113))
+          (bytes-of (list 4 127)) ovf (bytes-of (list 5)) ga gb (bytes-of (list o 11 11 26)))))
+
+;; Replace item `i` of `xs` by `x`.
+(def- with-item ((xs (list str)) (i i64) (x str)) -> (list str)
+  (if (fx= i 0) (cons x (cdr xs)) (cons (car xs) (with-item (cdr xs) (fx- i 1) x))))
+
+;; Each instruction of the guard is needed: changing any one of them refuses the division it protects.
+(def- test-divrem-guards ((p sc/Program) (bin str)) -> bool
+  (let* ((low (cat (bytes-of (list 65)) (we/s32-leb -2147483648))) (zero (bytes-of (list 65 0)))
+         (good (divrem-body 0 1 low 109))
+         (msg "table_commit: unguarded or altered i32.div_s at insn #17")
+         (refused (lambda ((xs (list str)) (want str)) -> bool (any-has (audit-with p bin 16 (join-but xs 0 -1)) want)))
+         (accepted (lambda ((xs (list str))) -> bool (not (any-has (audit-with p bin 16 (join-but xs 0 -1)) "unguarded"))))
+         (altered (lambda ((i i64) (bs (list i64))) -> bool (refused (with-item good i (bytes-of bs)) msg))))
+    (and (accepted good) (accepted (divrem-body 0 1 zero 111))
+      (bool-cases altered
+        (0 (list 32 0)) (1 (list 103)) (2 (list 4 64)) (3 (list 65 1)) (4 (list 1)) (5 (list 32 1)) (6 (list 65 0)) (7 (list 71))
+        (8 (list 32 0)) (9 (list 65 0)) (10 (list 71)) (11 (list 114)) (12 (list 4 64)) (13 (list 65 0)) (14 (list 1)))
+      (bool-cases refused
+        ;; A divisor that is also the dividend, a missing first instruction, and the overflow result of the other operation.
+        ((divrem-body 1 1 low 109) msg)
+        ((cdr good) "table_commit: unguarded or altered i32.div_s at insn #16")
+        ((divrem-body 0 1 low 111) "table_commit: unguarded or altered i32.rem_s at insn #17")
+        ;; Every bad division is reported, not only one of them.
+        ((append (with-item good 6 zero) (list low (bytes-of (list 26))) (with-item good 6 zero)) msg)
+        ((append (with-item good 6 zero) (list low (bytes-of (list 26))) (with-item good 6 zero))
+         "table_commit: unguarded or altered i32.div_s at insn #40")))))
+
+;; `i32.rem_u` needs a zero test of its divisor at most 11 instructions back, in the same block, with no write between.
+(def- test-remu-guards ((p sc/Program) (bin str)) -> bool
+  (let* ((test (lambda ((guard (list i64)) (between (list i64)) (divisor (list i64))) -> (list str)
+                 (audit-with p bin 16 (cat (bytes-of guard) (bytes-of between) (bytes-of (list 32 0)) (bytes-of divisor)
+                                           (bytes-of (list 112 26))))))
+         (guard (list 32 1 69 13 0)) (nops (list 1 1 1 1 1 1 1 1 1 1))
+         (ok (lambda ((between (list i64))) -> bool (not (any-has (test guard between (list 32 1)) "i32.rem_u"))))
+         (bad (lambda ((g (list i64)) (between (list i64)) (divisor (list i64)) (n i64)) -> bool
+                (any-has (test g between divisor) (cat "table_commit: unguarded i32.rem_u at insn #" (str n))))))
+    (and (ok nil) (ok nops) (ok (list 32 0 33 0))
+      (bool-cases bad
+        (guard (cons 1 nops) (list 32 1) 16)
+        ;; Another local, another test, a test without a branch, and a divisor that is not a local.
+        ((list 32 0 69 13 0) nil (list 32 1) 5) ((list 32 1 103 13 0) nil (list 32 1) 5) ((list 32 1 69 26) nil (list 32 1) 5)
+        ((list 65 5 69 13 0) nil (list 65 5) 5)
+        ;; A write to the divisor by `local.set` or `local.tee`.
+        (guard (list 32 0 33 1) (list 32 1) 7) (guard (list 32 0 34 1 26) (list 32 1) 8)
+        ;; A frame boundary: block, loop, if, else, end.
+        (guard (list 2 64) (list 32 1) 6) (guard (list 3 64) (list 32 1) 6) (guard (list 4 64) (list 32 1) 6)
+        (guard (list 5) (list 32 1) 6) (guard (list 11) (list 32 1) 6)))))
+
 ;; True when a freshly emitted module passes the full audit.
 (def- audit-ok ((p sc/Program) (shared bool)) -> bool (null (wa/audit-wasm p shared (must-emit p shared))))
 
@@ -477,6 +1085,9 @@
          (sv (must-lower (kw1/w2-svf16-graph nil)))
          (dl (must-lower (kw1/w1-delay-graph nil)))
          (dv (div-simd-program))
+         (rp (role-program 0 16 4))
+         (rp-u (must-emit rp nil))
+         (wml (wl/wasm-layout-of rp))
          (dv-u (must-emit dv nil))
          (dv-s (must-emit dv t))
          (pat-div (bytes-of (list 32 1 32 2 109)))
@@ -508,5 +1119,25 @@
         (test-hostile-o1-stack-and-linear-flow gm (wl/wasm-layout-of gm))
         (test-wasm-dec-locals-bomb)
         (prefixes-refused dv dv-u (fx- (len dv-u) 1))
-        (checked-profile-refused bq-f dv-u))
+        (checked-profile-refused bq-f dv-u)
+        (test-flow-frames rp wml)
+        (test-flow-release rp wml)
+        (test-flow-roles rp wml)
+        (test-flow-loop-writes rp wml)
+        (test-flow-origin rp wml)
+        (test-flow-transfer rp wml)
+        (test-flow-opcodes rp wml)
+        (test-flow-refused-insns rp wml)
+        (test-flow-pointers rp wml)
+        (test-flow-bounds rp wml)
+        (test-flow-unknown rp wml)
+        (test-flow-static rp wml)
+        (test-flow-width rp wml)
+        (test-flow-flags rp wml)
+        (test-entry-roles rp rp-u wml)
+        (test-module-shell rp rp-u wml)
+        (test-exports rp rp-u)
+        (test-getters rp rp-u wml)
+        (test-divrem-guards rp rp-u)
+        (test-remu-guards rp rp-u))
       1)))

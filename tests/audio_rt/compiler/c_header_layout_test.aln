@@ -19,10 +19,13 @@
 ;; Job for one pooled subprocess.
 (def- chl-mk ((x (vec any))) -> SubJob (job (at x 0) (at x 2) nil))
 
-;; Require one pooled subprocess to have succeeded, with `chl-run`'s exact error text on failure.
-(def- chl-check ((x (vec any)) (r Out)) -> i64
-  (if (fx= (at r 0) 0) 0
-    (error (cat (car (at x 2)) " failed for " (at x 1) "\n" (at r 2) (at r 1)))))
+;; Standard output of a command that succeeded, or an error with its exit code and both streams.
+(def- chl-output ((argv (list str)) (context str) (r Out)) -> str
+  (if (fx= (at r 0) 0) (at r 1)
+    (error (cat (car argv) " failed for " context " (" (str (at r 0)) ")\n" (at r 2) (at r 1)))))
+
+;; Require one pooled subprocess to have succeeded.
+(def- chl-check ((x (vec any)) (r Out)) -> i64 (progn (chl-output (at x 2) (at x 1) r) 0))
 
 ;; Generate the existing Typed Alien-S bridge headers used by the compiled C sources, in one pool.
 (def- chl-generate-headers ((root str) (dir str) (sources (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
@@ -44,11 +47,6 @@
                          (if (equal name "adsp_coreaudio_core_leaf_s") (cdr (chl-host/ca-core-leaf-flags)) nil))))
       (chl-header-specs root dir (cdr sources) (cons (chl-pool-spec source source argv) acc)))))
 
-;; Argv that `layout/compile-object` runs for source to obj with flags, without duplicating its flags.
-;; All paths here are absolute, so the helper's dash guard leaves them unchanged.
-(def- chl-compile-argv ((cc str) (source str) (obj str) (flags (list str))) -> (list str)
-  (cons cc (append flags (list "-g" "-c" source "-o" obj))))
-
 ;; Compile the four audio C objects in one pool, then link the same objects in a second pool.
 ;; Each object is still read back with `layout/read-layouts` in order afterwards.
 (def- chl-test-objects ((cc str) (root str) (dir str)
@@ -69,7 +67,7 @@
            (obj (chl-sh/path-join dir (cat stem ".o"))))
       (chl-object-compile-specs cc root dir (cdr specs)
                                 (cons (chl-pool-spec stem source
-                                                     (chl-compile-argv cc source obj (list "-std=c11" "-fPIC" (cat "-I" dir))))
+                                                     (layout/compile-argv cc source obj (list "-std=c11" "-fPIC" (cat "-I" dir))))
                                       acc)))))
 
 ;; Link specs for the four audio objects.
@@ -93,9 +91,7 @@
 
 ;; Invoke a test build tool and preserve its diagnostics.
 (def- chl-run ((argv (list str)) (context str)) -> str !exec
-  (let ((r (chl-sh/exec-cmd argv "")))
-    (if (fx= (at r 0) 0) (at r 1)
-      (error (cat (car argv) " failed for " context "\n" (at r 2) (at r 1))))))
+  (chl-output argv context (chl-sh/exec-cmd argv "")))
 
 ;; Return the paths in declaration order for the field-name assertion.
 (def- field-paths ((fields (list any))) -> (list str)
@@ -152,13 +148,13 @@
 (def- chl-compile-dwarf-fixtures ((cc str) (dir str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
   (pool-check chl-mk chl-check
               (list (chl-pool-spec "dwarf-4" "/dev/null"
-                                   (chl-compile-argv cc "/dev/null" (chl-sh/path-join dir "layout-4.o")
-                                                     (list "-x" "c" "-gdwarf-4" "-fno-eliminate-unused-debug-types"
-                                                           "-include" "linux/hdreg.h" "-include" "dirent.h")))
+                                   (layout/compile-argv cc "/dev/null" (chl-sh/path-join dir "layout-4.o")
+                                                        (list "-x" "c" "-gdwarf-4" "-fno-eliminate-unused-debug-types"
+                                                              "-include" "linux/hdreg.h" "-include" "dirent.h")))
                     (chl-pool-spec "dwarf-5" "/dev/null"
-                                   (chl-compile-argv cc "/dev/null" (chl-sh/path-join dir "layout-5.o")
-                                                     (list "-x" "c" "-gdwarf-5" "-fno-eliminate-unused-debug-types"
-                                                           "-include" "linux/hdreg.h" "-include" "dirent.h")))))
+                                   (layout/compile-argv cc "/dev/null" (chl-sh/path-join dir "layout-5.o")
+                                                        (list "-x" "c" "-gdwarf-5" "-fno-eliminate-unused-debug-types"
+                                                              "-include" "linux/hdreg.h" "-include" "dirent.h")))))
   (list (chl-sh/path-join dir "layout-4.o") (chl-sh/path-join dir "layout-5.o")))
 
 ;; Pin a union bit-field and one at a nonzero byte offset in an outer struct.
