@@ -1,0 +1,72 @@
+(import dw_gpu_engine_ptx_core :as ptx)
+(import observe :as o)
+
+;; Print length, line count, and three 32-bit digests for one PTX string.
+(def- drow ((name str) (text str)) -> any !io
+  (let* ((n (len text))
+         (ln (o/line-count text))
+         (fnv (o/fnv1a32-range text 0 n 2166136261))
+         (djb (o/djb2-range text 0 n 5381))
+         (crc (fxxor (o/crc32-range text 0 n 4294967295) 4294967295)))
+    (print (cat name "=" (str n) ":" (str ln) ":" (o/hex-u32 fnv) ":" (o/hex-u32 djb) ":" (o/hex-u32 crc)))))
+
+;; Emit 2048-byte chunk digests for a large PTX string.
+(def- chunk-loop ((prefix str) (text str) (off i64) (idx i64)) -> any !io
+  (let ((n (len text)))
+    (if (fx>= off n) 0
+      (let* ((hi (if (fx< (fx+ off 2048) n) (fx+ off 2048) n))
+             (fnv (o/fnv1a32-range text off hi 2166136261))
+             (crc (fxxor (o/crc32-range text off hi 4294967295) 4294967295)))
+        (progn
+          (print (cat prefix "_" (str idx) "=" (str off) ":" (str (fx- hi off)) ":" (o/hex-u32 fnv) ":" (o/hex-u32 crc)))
+          (chunk-loop prefix text hi (fx+ idx 1)))))))
+
+;; Emit exact PTX header rows for target selection.
+(def- run-headers () -> any !io
+  (progn
+    (drow "hdr_sm80" (ptx/dw-ptx-header "sm_80"))
+    (drow "hdr_sm86" (ptx/dw-ptx-header "sm_86"))
+    (drow "hdr_sm89" (ptx/dw-ptx-header "sm_89"))
+    (drow "hdr_sm90" (ptx/dw-ptx-header "sm_90"))
+    (drow "hdr_sm90a" (ptx/dw-ptx-header "sm_90a"))
+    (drow "hdr_sm90a_sp" (ptx/dw-ptx-header "sm_90a "))
+    (drow "hdr_sm90a_up" (ptx/dw-ptx-header "SM_90A"))
+    (drow "hdr_empty" (ptx/dw-ptx-header ""))))
+
+;; Emit warp-sum helper rows across distinct register names.
+(def- run-warp-sums () -> any !io
+  (progn
+    (drow "ws_f32_0" (ptx/dw-ptx-warp-sum-f32 "%f0" "%f2"))
+    (drow "ws_f32_1" (ptx/dw-ptx-warp-sum-f32 "%sum" "%shf"))
+    (drow "ws_f64_0" (ptx/dw-ptx-warp-sum-f64 "%d0" "%d3" "%t0" "%t1" "%t2" "%t3"))
+    (drow "ws_f64_1" (ptx/dw-ptx-warp-sum-f64 "%da" "%db" "%r0" "%r1" "%r2" "%r3"))
+    (drow "ws_u32_0" (ptx/dw-ptx-warp-sum-u32 "%r0" "%tmp"))
+    (drow "ws_u32_1" (ptx/dw-ptx-warp-sum-u32 "%cnt" "%sh"))))
+
+;; Emit 64-bit hash-mixer helper rows across distinct register names.
+(def- run-mix64 () -> any !io
+  (progn
+    (drow "mix_loc_0" (ptx/dw-ptx-mix64-local "%dst" "%k" "%seed" "%tmp"))
+    (drow "mix_loc_1" (ptx/dw-ptx-mix64-local "%h" "%x" "%s" "%t"))
+    (drow "mix_0" (ptx/dw-ptx-mix64 "%dst" "%k" "%seed" "%tmp"))
+    (drow "mix_1" (ptx/dw-ptx-mix64 "%h" "%x" "%s" "%t"))))
+
+;; Emit digests for device helpers and core entry kernels.
+(def- run-kernels () -> any !io
+  (let ((core (ptx/dw-ptx-core-kernels)))
+    (progn
+      (drow "load_vec_f32" (ptx/dw-ptx-load-vec-f32))
+      (drow "cand_better" (ptx/dw-ptx-cand-better))
+      (drow "blk_excl_scan_256" (ptx/dw-ptx-blk-excl-scan-256))
+      (drow "core_kernels" core)
+      (chunk-loop "core_chunk" core 0 0))))
+
+;; Run all PTX core generator rows and terminate with complete.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (run-headers)
+    (run-warp-sums)
+    (run-mix64)
+    (run-kernels)
+    (print "complete")
+    0))
