@@ -905,7 +905,7 @@ theorem net_pkt_validate_ipv4_errors_universal
               simp only [show ¬ (avail < 20) by omega, hv, decide_true, Bool.not_true, Bool.false_eq_true,
                          hlen_ok, hcs_false, hopt8, hopt5, hf4_false, hmf, hmod, decide_false,
                          Bool.not_false, Bool.and_self, ↓reduceDIte]
-              repeat (first | rfl | split)
+              repeat (first | with_reducible rfl | split)
             · intro hmfok
               have hmf_false : (decide (aFxAndInt (aFxShrInt (net_pkt_checked_get_be16_typed buf (off + l3_off + 6)) 13) 1 = 1) &&
                   !(decide (Int.fmod (net_pkt_checked_get_be16_typed buf (off + l3_off + 2) -
@@ -923,7 +923,7 @@ theorem net_pkt_validate_ipv4_errors_universal
                              (net_pkt_checked_get_be16_typed buf (off + l3_off + 2) -
                                aFxAndInt (net_pkt_checked_get_u8_typed buf (off + l3_off)) 15 * 4) > 65535) = true by
                              simp only [decide_eq_true_eq]; exact hov, ↓reduceDIte]
-                split <;> rfl
+                split <;> with_reducible rfl
               · intro hovok hp6 hfo1
                 have hov_false : ((decide (aFxAndInt (aFxShrInt (net_pkt_checked_get_be16_typed buf (off + l3_off + 6)) 13) 1 = 1) ||
                     !(decide (aFxAndInt (net_pkt_checked_get_be16_typed buf (off + l3_off + 6)) 8191 = 0))) &&
@@ -938,7 +938,7 @@ theorem net_pkt_validate_ipv4_errors_universal
                 simp only [show ¬ (avail < 20) by omega, hv, decide_true, Bool.not_true, Bool.false_eq_true,
                            hlen_ok, hcs_false, hopt8, hopt5, hf4_false, hmf_false, hov_false,
                            hp6, hfo1, Bool.and_self, ↓reduceDIte]
-                repeat (first | rfl | split)
+                repeat (first | with_reducible rfl | split)
 
 theorem net_pkt_validate_ipv4_dispatch_universal
     (buf mt : List Int) (off l3_off avail vlans flags max_tcp_opts max_pay : Int)
@@ -1712,9 +1712,9 @@ private theorem finish_pkt_payload_bounds
     net_pkt_checked_net_pkt_meta_rc_typed res = 0 → metaBoundsOk res slen := by
   dsimp only; unfold net_pkt_checked_finish_pkt_typed
   split
-  · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt (-10) (by omega))
+  · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
   · split
-    · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt (-11) (by omega))
+    · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
     · intro _
       unfold metaBoundsOk
       rw [meta_write_get_i64 mt hm _ _ _ _ _ _ _ _ _ _ 4 (by omega) (by omega),
@@ -1887,9 +1887,7 @@ private theorem walk_ipv6_ext_loop_payload_bounds
           split
           · exact finish_pkt_payload_bounds _ _ _ _ _ _ _ _ _ _ _ _ _ slen mt hm
               h0 (by omega) (by omega) (by omega) (by omega)
-          · exact ih (cur + 8) (net_pkt_checked_get_u8_typed buf cur) (ext_cnt + 1)
-              (net_pkt_checked_ipv6_ext_mark_seen_typed 44 seen (Int.fmod (net_pkt_checked_get_be16_typed buf (cur + 2)) 2))
-              (rem - 1) (by omega) (by omega) (by omega) (by omega)
+          · exact ih _ _ _ _ (rem - 1) (by omega) (by omega) (by omega) (by omega)
       · split
         · rename_i herr; intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
         · rename_i hok
@@ -1905,10 +1903,7 @@ private theorem walk_ipv6_ext_loop_payload_bounds
             split at hok; · omega
             split at hok; · omega
             omega
-          exact ih (cur + (net_pkt_checked_get_u8_typed buf (cur + 1) + 1) * 8)
-            (net_pkt_checked_get_u8_typed buf cur) (ext_cnt + 1)
-            (net_pkt_checked_ipv6_ext_mark_seen_typed nh seen 0)
-            (rem - 1) (by omega) (by omega) (by omega) (by omega)
+          exact ih _ _ _ _ (rem - 1) (by omega) (by omega) (by omega) (by omega)
 
 private theorem validate_ipv4_payload_bounds
     (buf mt : List Int) (off l3_off avail vlans flags max_tcp_opts max_pay slen : Int)
@@ -2017,12 +2012,12 @@ private theorem validate_ipv6_payload_bounds
     net_pkt_checked_net_pkt_meta_rc_typed res = 0 → metaBoundsOk res slen := by
   dsimp only; unfold net_pkt_checked_validate_ipv6_typed
   split
-  · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt (-2) (by omega))
+  · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
   · dsimp only
     split
-    · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt (-3) (by omega))
+    · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
     · split
-      · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt (-4) (by omega))
+      · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
       · rename_i hp
         have hpb := get_be16_bounds buf (off + l3_off + 4)
         exact walk_ipv6_ext_loop_payload_bounds buf mt off l3_off
@@ -2046,7 +2041,7 @@ private theorem dispatch_eth_l3_payload_bounds
   · split
     · exact validate_ipv6_payload_bounds buf mt off l3_off (slen - l3_off) vlans flags max_ext max_tcp_opts max_pay slen
         hm h0 (by omega)
-    · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt (-2) (by omega))
+    · intro hrc; exact absurd hrc (meta_fail_rc_ne_zero mt _ (by omega))
 
 private theorem validate_eth_payload_bounds
     (buf mt : List Int) (off slen flags max_ext max_tcp_opts max_pay : Int)
@@ -2391,6 +2386,7 @@ private theorem write_ipv4_hdr_fields (dst : List Int) (p3 tot_len src_ip dst_ip
         put_be32_get_ne _ _ (p3 + 10) _ (by omega) (by omega) (by omega) (by omega),
         put_be32_get_ne _ _ (p3 + 10 + 1) _ (by omega) (by omega) (by omega) (by omega),
         put_be32_get_ne _ _ (p3 + 10 + 1) _ (by omega) (by omega) (by omega) (by omega)]
+    rw [show 50449 + tot_len + (src_ip / 65536 + src_ip % 65536) + (dst_ip / 65536 + dst_ip % 65536) = base from rfl]
     exact put_be16_get_be16 _ (p3 + 10) (net_pkt_checked_csum_fold_typed base) (by omega)
       (by rw [put_u8_len, put_u8_len, put_be16_len, put_be16_len, put_be16_len, put_u8_len, put_u8_len]; omega)
       hcs_b.1 hcs_b.2

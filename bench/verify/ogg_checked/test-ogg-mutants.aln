@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Real-production mutant testing + 500,000-iteration decorrelated differential/property
 ;;; fuzzer for lib/ogg_checked.aln (Ogg RFC 3533 page framing, MSB-first CRC-32 0x04C11DB7,
 ;;; BOS/EOS/sequence/granule/lacing anti-CVE validator, and canonical single-page encoder).
@@ -27,6 +27,7 @@
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
+(import verify_mutants :as vm)
 (import ogg_checked :as o)
 
 ;; ============================================================================
@@ -93,29 +94,6 @@
 (def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
   (let ((sp (get idx target-thm)))
     (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
-(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len st))
-    (if seen acc -1)
-    (let ((c (byte st i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; True when Lean diagnostic reports a genuine proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (and (s/starts-with ln pfx) (fx>= (string-find ln ": error:" 0) 0)
-               (fx< (string-find ln "linter." 0) 0) (fx< (string-find ln "unused" 0) 0)
-               (fx< (string-find ln "heartbeat" 0) 0) (fx< (string-find ln "maximum recursion" 0) 0)
-               (fx< (string-find ln "unknown module" 0) 0) (fx< (string-find ln "no such file" 0) 0))
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
 
 ;; Copy required production lib/*.aln modules into a scratch directory.
 (def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
@@ -799,6 +777,20 @@
 
 (def- expected-theorem-count () -> i64 24)
 
+;; Mutants that break only a lemma of their target, each with a call and its right value, which the mutant must change. The call
+;; is one of a public function, or reads one element of its result.
+(def- lemma-witnesses () -> (list (list str))
+  (list
+    (list "O87_enc_magic_80"
+      "ogg_checked_get_u8_typed (ogg_checked_ogg_encode_page_into_typed 6 1000 0 7 0 [1, 2, 3, 4] 0 4 (List.replicate 40 0) 0) 0" "79")
+    (list "O88_enc_ver_1"
+      "ogg_checked_get_u8_typed (ogg_checked_ogg_encode_page_into_typed 6 1000 0 7 0 [1, 2, 3, 4] 0 4 (List.replicate 40 0) 0) 4" "0")
+    (list "O89_enc_serial_plus1"
+      "ogg_checked_get_u8_typed (ogg_checked_ogg_encode_page_into_typed 6 1000 0 7 0 [1, 2, 3, 4] 0 4 (List.replicate 40 0) 0) 14" "7")
+    (list "O90_enc_last_lace_0"
+      "ogg_checked_get_u8_typed (ogg_checked_ogg_encode_page_into_typed 6 1000 0 7 0 [1, 2, 3, 4] 0 4 (List.replicate 40 0) 0) 27" "4")
+    (list "O98_loop_err_force_neg1" "ogg_checked_ogg_validate_typed (List.replicate 28 0) 0 28 0 16 1024" "-2")))
+
 ;; O(M) duplicate-ID check via (map str bool).
 (def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
   (if (null ms)
@@ -839,7 +831,8 @@
         (exp-t (expected-theorem-count))
         (dup (find-dup-id ms (make-map)))
         (dup-n (find-dup-needle ms (make-map)))
-        (miss (find-missing-target ms thm-idx)))
+        (miss (find-missing-target ms thm-idx))
+        (bad-w (vm/witness-list-error (lemma-witnesses) ms nil)))
     (cond
       ((not (fx= cnt exp))
        (progn (print-err (cat "[FAIL] ogg mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
@@ -851,6 +844,7 @@
        (progn (print-err (cat "[FAIL] ogg mutants: duplicate needle at " dup-n)) nil))
       ((fx> (len miss) 0)
        (progn (print-err (cat "[FAIL] ogg mutants: target theorem not public in proof file: " miss)) nil))
+      ((fx> (len bad-w) 0) (progn (print-err (cat "[FAIL] ogg mutants: " bad-w)) nil))
       (t t))))
 
 ;; ============================================================================
@@ -891,24 +885,24 @@
 ;; and verify OggCheckedProof.lean compiles cleanly.
 (def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
   (let* ((lp (cat "LEAN_PATH=" base-dir))
-         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+         (r0 (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" lp lean-bin "-DwarningAsError=true"
                                 "-o" (sh/path-join base-dir "AlienPrelude.olean")
                                 "bench/verify/AlienPrelude.lean") ""))
          (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" lp lean-bin "-DwarningAsError=true"
                                   "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
                                   "bench/verify/AlienTypedPrelude.lean") "")
                r0))
          (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" lp lean-bin "-DwarningAsError=true"
                                   "-o" (sh/path-join base-dir "OggCheckedExtracted.olean")
                                   "bench/verify/ogg_checked/OggCheckedExtracted.lean") "")
                r1))
          (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" lp lean-bin "-DwarningAsError=true"
                                   proof-file) "")
                r2)))
-    (if (fx= (at r3 0) 0)
+    (if (vm/clean-control? (at r3 0) (cat (at r3 1) (at r3 2)))
       (progn (print "[PASS] positive control: unmutated OggCheckedProof.lean compiles cleanly") t)
       (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
 
@@ -950,7 +944,7 @@
            (expanded (sh/path-join mdir "OggCheckedExtracted.expanded.aln"))
            (ext-lean (sh/path-join mdir "OggCheckedExtracted.lean"))
            (ext-oln (sh/path-join moln "OggCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
+           (lp (vm/lean-env (cat moln ":" base-dir)))
            (spec (cond
                    ((fx= phase 0)
                     (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
@@ -983,8 +977,8 @@
     (check-all-rc0-loop phase-name rs)))
 
 ;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
+(def- check-proof-kills-loop ((lean-bin str) (dir str) (proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                              (rs (list (tuple str i64 str str i64)))) -> i64 (!io !fs !exec !try)
   (if (or (null ms) (null rs))
     0
     (let* ((m (car ms))
@@ -993,29 +987,32 @@
            (lib-file (nth 1 m))
            (target-thm (nth 2 m))
            (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3)))
-           (hit (diag-hits-target-error? (s/split-lines diag) (cat proof-file ":") (car span) (cdr span))))
+           (diag (cat (at r 2) (at r 3))))
+      (bind ((evidence str) (problem str))
+        (vm/judge-mutant lean-bin (sh/path-join dir "base") (sh/path-join dir label) "OggCheckedExtracted" proof-file
+                         (vm/make-ThmSpan (car span) -1 (cdr span) -1) target-thm label (at r 1) diag (lemma-witnesses))
       (fx+
         (cond
           ((fx< (car span) 0)
            (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
           ((fx= (at r 1) 0)
            (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not hit)
-           (progn (print-err (cat "[FAIL] mutant " label " did not fail inside public theorem " target-thm
+          ((not (equal problem ""))
+           (progn (print-err (cat "[FAIL] mutant " label " " problem ". Target " target-thm
                                   " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
           (else
            (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
+                              " (" lib-file " -> re-extracted -> proof rejected)"
+                              (if (s/starts-with evidence "through a lemma") " through a lemma, with a witness" ""))) 0)))
+        (check-proof-kills-loop lean-bin dir proof-file thm-idx (cdr ms) (cdr rs)))))))
 
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
+(def- check-proof-kills ((lean-bin str) (dir str) (proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
+                         (rs (list (tuple str i64 str str i64)))) -> i64 (!io !fs !exec !try)
   (if (not (fx= (length rs) (length ms)))
     (progn
       (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
       1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
+    (check-proof-kills-loop lean-bin dir proof-file thm-idx ms rs)))
 
 ;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
 (def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
@@ -1046,7 +1043,7 @@
                             (if (fx> f-oln 0)
                               f-oln
                               (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills proof-file thm-idx ms r-prf)))))))))))))))))
+                                (check-proof-kills lean-bin dir proof-file thm-idx ms r-prf)))))))))))))))))
 
 ;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)

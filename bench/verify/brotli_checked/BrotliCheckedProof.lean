@@ -1153,7 +1153,7 @@ theorem brotli_validate_comp_hdr_sound (buf : List Int) (bp end_bit : Int) :
   · intro hlt; unfold brotli_checked_validate_comp_hdr_typed; simp only [hlt, ↓reduceDIte]
   · intro hgt; unfold brotli_checked_validate_comp_hdr_typed
     simp only [show ¬ (brotli_checked_varu8_val_typed buf bp end_bit < 0) by omega, hgt, ↓reduceDIte]
-    split <;> simp_all
+    split <;> rename_i h <;> simp only [h, ↓reduceIte]
   · intro h1 hlt; unfold brotli_checked_validate_comp_hdr_typed
     simp only [h1, show ¬ ((1 : Int) < 0) by omega, show ¬ ((1 : Int) > 1) by omega, hlt, ↓reduceDIte]
   · intro h1 hgt; unfold brotli_checked_validate_comp_hdr_typed
@@ -1168,7 +1168,7 @@ theorem brotli_validate_comp_hdr_sound (buf : List Int) (bp end_bit : Int) :
                show ¬ (brotli_checked_varu8_val_typed buf (bp + brotli_checked_varu8_bits_typed buf bp +
                  brotli_checked_varu8_bits_typed buf (bp + brotli_checked_varu8_bits_typed buf bp)) end_bit < 0) by omega,
                hgt, ↓reduceDIte]
-    split <;> simp_all
+    split <;> rename_i h <;> simp only [h, ↓reduceIte]
   · intro h1 h2 h3 h8; unfold brotli_checked_validate_comp_hdr_typed
     simp only [h1, h2, h3, show ¬ ((1 : Int) < 0) by omega, show ¬ ((1 : Int) > 1) by omega, h8, ↓reduceDIte]
   · intro h1 h2 h3 h8 hlt; unfold brotli_checked_validate_comp_hdr_typed

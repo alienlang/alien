@@ -70,7 +70,7 @@ private theorem meta_write_rc (mt : List Int) (hm : 10 <= aI64VecLenTyped mt)
 
 private theorem meta_fail_rc_typed (mt : List Int) (e : Int) (hm : 10 <= aI64VecLenTyped mt) :
     ogg_checked_ogg_meta_rc_typed (ogg_checked_meta_fail_typed mt e) = e := by
-  unfold ogg_checked_meta_fail_typed; exact meta_write_rc mt hm _ _ _ _ _ _ _ _ _ _
+  rw [ogg_checked_meta_fail_typed, meta_write_rc mt hm]
 
 private theorem meta_fail_ref_tail (mt : List Int) (e : Int) (hm : 10 <= aI64VecLenTyped mt)
     (j : Int) (hj1 : 1 <= j) (hj10 : j < 10) :
@@ -1493,11 +1493,7 @@ private theorem ogg_crc32_page_u32 (buf : List Int) (pos page_len : Int)
   unfold ogg_checked_ogg_crc32_page_typed
   simp only [hsp, Bool.not_true, show ¬ (page_len < 27) by omega,
              decide_false, Bool.or_self, Bool.false_eq_true, ↓reduceDIte]
-  have hs := ogg_crc32_step_u32
-    (ogg_checked_ogg_crc32_step_typed (ogg_checked_ogg_crc32_step_typed
-      (ogg_checked_ogg_crc32_step_typed
-        (ogg_checked_crc32_range_loop_typed buf pos (pos + 22) 0 22 (by omega)) 0) 0) 0) 0
-  exact crc32_range_loop_u32 buf (pos + 26) (pos + page_len) _ (page_len - 26) (by omega) hs.1 hs.2
+  exact crc32_range_loop_u32 _ _ _ _ _ _ (ogg_crc32_step_u32 _ _).1 (ogg_crc32_step_u32 _ _).2
 
 private theorem u8Make_len (n v : Int) (hn : 0 ≤ n) :
     aU8VecLenTyped (aU8VecMakeTyped n v) = n := by
@@ -1839,10 +1835,11 @@ private theorem encode_page_into_fields
         (decide (payload_len < 0))) || (decide (payload_len > 65025))) = false := by
       rw [hchk]; simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
     rw [dite_eq_right_of_eq_false (eq_false (by rw [hno]; decide))]
-    change ogg_checked_put_le32_typed d4 (wp + 22)
-      (ogg_checked_ogg_crc32_page_typed d4 wp
-        (ogg_checked_ogg_encode_page_check_typed htype gran_lo gran_hi serial seqno
-          (aU8VecLenTyped payload) src_off payload_len (aU8VecLenTyped dst) wp)) = out
+    with_reducible
+      change ogg_checked_put_le32_typed d4 (wp + 22)
+        (ogg_checked_ogg_crc32_page_typed d4 wp
+          (ogg_checked_ogg_encode_page_check_typed htype gran_lo gran_hi serial seqno
+            (aU8VecLenTyped payload) src_off payload_len (aU8VecLenTyped dst) wp)) = out
     rw [hchk]
   have hd0_len : aU8VecLenTyped d0 = aU8VecLenTyped dst :=
     (put_u8_len _ _ _).trans ((put_u8_len _ _ _).trans ((put_u8_len _ _ _).trans
@@ -2398,7 +2395,8 @@ private theorem validate_page0_fail (buf : List Int) (off len flags max_pages ma
       off (off + len) flags 0 0 0 0 0 0 0 0 0).1 (by omega)
   simp only [hstop, show ¬ ((0 : Int) > 0) by omega, show ¬ ((0 : Int) < 0) by omega,
              show ¬ (max_pages + 1 ≤ 0) by omega, Int.sub_self, hone, herr, ↓reduceDIte]
-  exact meta_fail_rc_typed _ err (by decide)
+  rw [meta_fail_rc_typed _ err]
+  decide
 
 /-- 20. Concrete Ogg MSB-first CRC-32 (`0x04C11DB7`, init `0`, xorout `0`) witness:
     `"123456789"` hashes to `0x89A1897F` (`2309065087`), and modifying checksum bytes
