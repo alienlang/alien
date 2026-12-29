@@ -1,13 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/unit/test_native_feature_shaking.aln -- Which presentation hosts the SwiftUI and Compose emitters keep.
 ;;; It compares emitted source text, so it needs no swiftc or kotlinc. The examples must drop the hosts of kinds that no
-;;; page can have, and small apps check that a kind is kept whenever a page could have it.
+;;; page can have, and small apps check that a kind is kept whenever a page could have it. It also runs programs that
+;;; define `cat` and other builtins again, which must still get the whole Kotlin runtime core.
 
 (import touch.aot_kotlin :as kt)
+(import touch.aot_kotlin_rt :as krt)
 (import touch.aot_native_common :as nc)
 (import touch.aot_native_features :as nf)
 (import touch.aot_swift :as sw)
 (import touch.fe :as fe)
+(import sh :as sh)
 (import str :as s)
 
 ;; Fail immediately with message msg when condition ok is false.
@@ -151,10 +154,48 @@
       (progn (check (fx= got mask) (cat nm ": presentation mask " (str got) ", want " (str mask)))
         (check-hosts (emit-ui src nm) nm mask) (check-probes (cdr ps))))))
 
+;; Definitions that hide builtins from every module of the program that holds them.
+(def- shadow-defs () -> (list str)
+  (list "(def cat ((a str) (b str)) -> str \"X\")\n"
+    "(def cat ((a str) (b str) (c str) (d str) (e str) (f str)) -> str \"MARKER-10B\")\n"
+    (cat "(def list ((a str)) -> i64 7)\n(def cons ((a str) (b str)) -> i64 7)\n"
+      "(def append ((a str) (b str)) -> i64 7)\n(def bytes-concat ((a str)) -> str \"X\")\n")))
+
+;; Run argv, check that it exits with 0, and return what it prints.
+(def- run-out ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (progn (check (= (at r 0) 0) (cat label ": " (at r 2))) (at r 1))))
+
+;; Build src, a program that prints want, at each level of opts and run it.
+(def- check-levels ((src str) (bin str) (def-src str) (want str) (opts (list str))) -> i64 !exec
+  (if (null opts) 0
+    (let ((label (cat (car opts) " " def-src)))
+      (progn (run-out (list "build/alien" "--lib-dir" "lib" (car opts) "--file" src "--bin" bin) label)
+        (check (equal (run-out (list bin "--call" "main") label) want) (cat label "wrong Kotlin runtime core"))
+        (check-levels src bin def-src want (cdr opts))))))
+
+;; Check that each program of defs prints the core body and its only part as this program sees them, when it is compiled
+;; and in alien-eval, which gets the module text in front because it has no library path.
+(def- check-shadowed ((dir str) (defs (list str))) -> i64 (!fs !fs-ro !exec !try)
+  (if (null defs) 0
+    (let* ((core (krt/emit-kotlin-rt-core "S")) (want (cat core (string-join (krt/kotlin-rt-core-parts "S") "") "0\n"))
+           (src (cat "(import touch.aot_kotlin_rt :as krt)\n" (car defs)
+                  "(def main () -> i64 !io (progn (write-stdout (krt/emit-kotlin-rt-core \"S\"))\n"
+                  "  (write-stdout (car (krt/kotlin-rt-core-parts \"S\"))) 0))\n"))
+           (one (sh/path-join dir "one.aln")) (all (sh/path-join dir "all.aln")))
+      (progn (check (s/contains core "public object AmStatus {") "no Kotlin runtime core")
+        (check (and (sh/write-atomic one src 420) (sh/write-atomic all (cat (read-file "lib/touch/aot_kotlin_rt.aln") src) 420)) "write")
+        (check-levels one (sh/path-join dir "bin") (car defs) want (list "-O1" "-O2" "-Os"))
+        (check (equal (run-out (list "build/alien-eval" "--eval-file" all "--call" "main") (car defs)) want)
+          (cat "alien-eval " (car defs) "wrong Kotlin runtime core"))
+        (check-shadowed dir (cdr defs))))))
+
 ;; Run every check, and stop at the first one that fails.
-(def xa-cli-main () -> i64 (!io !fs-ro)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (progn (check-probes (fallback-probes)) (check-call-index -1) (check-call-index 1)
     (check-examples) (check-probes (exact-probes)) (check-probes (unknown-probes))
     (print
       (cat "[PASS] native feature shaking: examples, helper pages, both hosts; eight fallback arms: "
-        "non-vec, depth >12, nil, tuple length !=4, constant kind outside 1..3, view vec length <2, vnode page, other expression")) 0))
+        "non-vec, depth >12, nil, tuple length !=4, constant kind outside 1..3, view vec length <2, vnode page, other expression"))
+    (print "[PASS] native feature shaking: presentation hosts of the examples, pages from helpers and unknown kinds")
+    (sh/with-temp-dir "kotlin-rt-shadow" (lambda ((dir str)) (check-shadowed dir (shadow-defs))))
+    (print "[PASS] Kotlin runtime core in programs that define cat, list, cons, append and bytes-concat again") 0))
