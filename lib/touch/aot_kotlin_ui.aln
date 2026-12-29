@@ -475,7 +475,7 @@ public typealias ~NativeViewSlot =
     if (bs.size > ~Runtime.STR_MAX_BYTES) return ~Runtime.AmStatus.ERR_INVALID
     var rc = ~Runtime.AmStatus.OK\n    enqueueDrain {\n      val key = ~Runtime.PendingAsyncKey(9, receipt.effectId)\n      if (receipt.storeInstanceId != storeInstanceId || receipt.receiptGen != receiptGen ||
         receipt.codeEpoch != committedCodeEpoch || !pendingAsync.contains(key)) {\n        return@enqueueDrain\n      }
-      rc = executeEventTurn(9, 0L, 0L, status.toLong(), receipt.effectId, 0, committedCodeEpoch, 0L, payload, key, (vpLeft != 0 || vpRight != 0 || vpKb != 0))\n    }
+      rc = executeEventTurn(9, 0L, 0L, 0L, receipt.effectId, status, committedCodeEpoch, 0L, payload, key, (vpLeft != 0 || vpRight != 0 || vpKb != 0))\n    }
     return rc\n  }\n"))
   ;; Emit StateHolder executeEventTurn, migrateFromSnapshot, resetStore, and ViewModel wrapper.
   (def- kt-ui-holder-c ((tl kuc/KtParts)) -> kuc/KtParts

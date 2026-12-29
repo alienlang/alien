@@ -325,8 +325,8 @@ extension " app-name "Store {
           receipt.completionKind == 9, receipt.codeEpoch == snapshot.codeEpoch,\n          pendingReceipts.contains(receipt) else { return false }
     let bs = Swift.Array(payload.utf8)\n    guard bs.count <= " app-name "Runtime.strMaxBytes, " app-name "Runtime.utf8Valid(bs) else { return false }
     enqueueEvent(" app-name "Runtime.AmEvRec(kind: 9, targetNodeId: 0, handlerId: 0,
-      timestampMs: 0, arg0: Swift.Int64(status), arg1: Swift.Int32(bitPattern: receipt.effectId), arg1U: receipt.effectId,
-      arg2: 0, arg3U: receipt.codeEpoch, arg4U: 0, auxSeq: 0, strBytes: bs),
+      timestampMs: 0, arg0: 0, arg1: Swift.Int32(bitPattern: receipt.effectId), arg1U: receipt.effectId,
+      arg2: status, arg3U: receipt.codeEpoch, arg4U: 0, auxSeq: 0, strBytes: bs),
       receipt: receipt, expectedRev: nil, expectedCodeEpoch: receipt.codeEpoch, rowInstanceId: nil, expectedBindInc: nil)\n    return true\n  }\n
   fileprivate func resetScrollAuthorityForMountBump() {\n    scrollSeqByList.removeAll(); lastReportedScrollQ4.removeAll(); observedLazyMountGen.removeAll()
     activeLazyMountGen.removeAll(); pendingLazyJump.removeAll(); staleLazyJumpQ4s.removeAll()

@@ -754,6 +754,54 @@
       (sw-run-noop-probe swiftc d "obs_atom" "ObsAtom" obs-src obs-main "atomic Observation + FIFO drain")
       (kt-run-holder-probe kotlinc java-bin (cat d "/kt_r4") "PfR4Kt" "com.shake.pfr4" pf-src t kdrv
                            "R4 noop receipt & viewport parity")
+      (check-effect-status d swiftc kotlinc java-bin)
+      0))
+
+  ;; A failed effect must reach update as a failure. EV_EFFECT_RESULT carries the effect id in arg1, the status in
+  ;; arg2 and the code epoch in arg3, and arg0 stays 0. The app below turns the fields it gets into the total of its
+  ;; list, 500 + arg2 + 10 * arg0, so a status of -31 shows 469 only when completeEffect puts it in arg2; a status
+  ;; in arg0 would show 190. Both generated stores run it here. The noop stores build no event at all, because an
+  ;; app without an update has nothing to tell, so they have no field to check.
+  (def- check-effect-status ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (lines!
+                  "(caps storage)"
+                  "(struct State (n i64))"
+                  "(def init () -> State (make-State 7))"
+                  "(def update ((st State) (ev Event)) -> (pair State (list Effect))"
+                  "  (cond ((= (ev-kind ev) 7) (cons st (list (make-effect 5 \"k\"))))"
+                  "    ((= (ev-kind ev) 9) (cons (make-State (+ 500 (+ (ev-arg2 ev) (* 10 (ev-arg0 ev))))) nil))"
+                  "    (t (cons st nil))))"
+                  "(def view ((st State)) -> VNode (v-lazy-list 1 (default-style) 42 (State-n st) 640 2 4 0 0 0))"
+                  "(def render-row ((st State) (lid i64) (idx i64)) (v-text (+ 10 idx) (default-style) \"r\"))"))
+           (sw-main (lines!
+                      "@main struct EffStMain {"
+                      "  @MainActor static func main() {"
+                      "    let st = EffStStore()"
+                      "    precondition(st.snapshot.revision == 1 && st.snapshot.mainRoot?.vnode.lazyTotal == 7)"
+                      "    var receipt: EffStEffectReceipt? = nil"
+                      "    st.onEffects = { pairs in receipt = pairs.first?.1 }"
+                      "    st.dispatchNavPop(depth: 0)"
+                      "    precondition(receipt != nil)"
+                      "    precondition(st.completeEffect(receipt: receipt!, status: -31, payload: \"x\"))"
+                      "    precondition(st.snapshot.mainRoot?.vnode.lazyTotal == 469)"
+                      "  }"
+                      "}"))
+           (kt-main (lines!
+                      "package com.shake.effst"
+                      "fun main() {"
+                      "  EffStStateHolder().use { h ->"
+                      "    check(h.snapshot.value.tree.mainRoot!!.lazyTotal == 7L)"
+                      "    check(h.dispatchUI(7, 0L, 0L) == 0)"
+                      "    val receipt = h.snapshot.value.pendingEffects.single().receipt!!"
+                      "    check(h.completeEffect(receipt, -31, \"x\") == 0)"
+                      "    check(h.snapshot.value.tree.mainRoot!!.lazyTotal == 469L)"
+                      "  }"
+                      "}")))
+      (sw-compile-run swiftc d "eff_status"
+        (cat (extract-swift-store-shim (sw-emit-ui src "EffSt" 2) "EffSt") "\n" sw-main) nil
+        "Swift completeEffect status in arg2")
+      (kt-run-holder-probe kotlinc java-bin (cat d "/kt_eff_status") "EffSt" "com.shake.effst" src nil kt-main
+                           "Kotlin completeEffect status in arg2")
       0))
 
   ;; Verify Wave-2 Round-3 guarantees: Swift Observation reentrancy guard, layout overflow parity,
