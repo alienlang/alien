@@ -37,9 +37,13 @@
   (struct Writer (open bool) (ops (list str)) (total i64) (cap i64) (err str)
                  (font i64) (size f64) (y f64) (leading f64) (doc WDoc))
   ;; Builds the per-font width tables (WinAnsi codes, built-in codes for Symbol and ZapfDingbats).
-  (def- all-widths () -> (vec i64-vec) (apply vec (aw-loop 13 nil)))
-  (def- aw-loop ((i i64) (acc (list i64-vec))) -> (list i64-vec)
-    (if (fx< i 0) acc (aw-loop (fx- i 1) (cons (pa/writer-widths i) acc))))
+  ;; The Courier faces have one table, and so has each upright Helvetica face with its oblique.
+  (def- all-widths () -> (vec i64-vec)
+    (let ((c (pa/writer-widths 0)) (h (pa/writer-widths 4)) (b (pa/writer-widths 5)))
+      (apply vec (aw-loop 13 (list c c c c h b h b) nil))))
+  ;; The tables of the fonts from 8 to i, after the ones in shared.
+  (def- aw-loop ((i i64) (shared (list i64-vec)) (acc (list i64-vec))) -> (list i64-vec)
+    (if (fx< i 8) (append shared acc) (aw-loop (fx- i 1) shared (cons (pa/writer-widths i) acc))))
   ;; Effective output cap derived once from lim (capped 64 KiB below the 64 MiB string limit).
   (def- lim-out-cap ((lim po/Limits)) -> i64
     (let ((m (po/limits-max-output lim))) (if (fx< m 67043328) m 67043328)))
