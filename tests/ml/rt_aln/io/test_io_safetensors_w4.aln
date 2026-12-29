@@ -109,7 +109,7 @@
            ((value f64) (f64* (f64 (fx- (nibble cd i) 8)) scale))
            ((want f64) (weight-ref r c)) ((bound f64) (f64* 0.5 scale)))
       (check! (f64= scale (f64 (amp r (fx- (fx* (fx+ 1 (fx/ c g)) g) 1)))) "scale per group")
-      (check! (and (not (f64< value (f64- want bound))) (not (f64> value (f64+ want bound)))) "dequantization bound")
+      (check! (and (or (f64< (f64- want bound) value) (f64= (f64- want bound) value)) (or (f64< value (f64+ want bound)) (f64= value (f64+ want bound)))) "dequantization bound")
       (if (fx= r 1) (check! (fx= (nibble cd i) 8) "zero row code") t)
       (check-dequant! cd sc half g (fx+ i 1)))))
 

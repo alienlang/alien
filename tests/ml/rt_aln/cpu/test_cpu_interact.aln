@@ -36,7 +36,7 @@
 (def- close-loop ((where str) (a (list f64)) (b (list f64)) (i i64) (tol f64)) -> i64
   (cond
     ((null a) i)
-    ((and (not (null b)) (not (f64> (fabs (f64- (car a) (car b))) tol)))
+    ((and (not (null b)) (let ((d (fabs (f64- (car a) (car b))))) (or (f64< d tol) (f64= d tol))))
      (close-loop where (cdr a) (cdr b) (fx+ i 1) tol))
     (t
      (error (cat "FAIL: " where " at " (str i) " got " (format-sexp (car a))
@@ -283,7 +283,7 @@
            (fd (f64/ (f64- plus minus) (f64* 2.0 eps))))
       (need! (cat "dot finite difference " (format-sexp cfg) " at " (str p)
                   " got " (format-sexp (nth p grad)) " fd " (format-sexp fd))
-             (not (f64> (fabs (f64- (nth p grad) fd)) 0.00000001)))
+             (let ((d (fabs (f64- (nth p grad) fd)))) (or (f64< d 0.00000001) (f64= d 0.00000001))))
       (dot-fd-loop c dense sparse dout grad cfg (fx+ p 1)))))
 
 ;; Runs a full dot gradient check for one configuration.
@@ -389,7 +389,7 @@
            (fd (f64/ (f64- plus minus) (f64* 2.0 eps))))
       (need! (cat verb " finite difference at " (str p) " got " (format-sexp (nth p grad))
                   " fd " (format-sexp fd))
-             (not (f64> (fabs (f64- (nth p grad) fd)) 0.00000001)))
+             (let ((d (fabs (f64- (nth p grad) fd)))) (or (f64< d 0.00000001) (f64= d 0.00000001))))
       (cross-fd-loop c verb ins dout grad nb nd (fx+ p 1)))))
 
 ;; Runs hand, f32, absent-bias, and finite-difference cross checks.
