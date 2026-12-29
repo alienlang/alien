@@ -19,6 +19,9 @@
              (x c-ptr) (x-n i64) (cls c-ptr) (cls-n i64) (out c-ptr) (out-n i64)
              (lut c-ptr) (lut-n i64) (sin i64) (sout i64)) -> i64)
 
+  (extern-c c-enc-spans "ampk_enc_spans"
+            ((tensors c-ptr) (plan c-ptr) (mem c-ptr) (weights c-ptr) (r2 c-ptr) (k i64) (spans c-ptr)) -> c-ptr)
+
   (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
   (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
   (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
@@ -702,6 +705,40 @@
              (out-ok (offset-op-ok e vs ints pp c oi (fx+ oo 4) (nth 5 c))))
         (check-view-offsets (cdr cs) e vs ints pp (and ok fits in-ok out-ok)))))
 
+  ;; True when span k at p is (at, room, stride, rows).
+  (def- span-ok ((p int) (k i64) (at int) (room i64) (stride i64) (rows i64)) -> bool !ffi
+    (let ((s (ffi-ptr-add p (fx* 32 k))))
+      (and (= (ffi-read-ptr s 0) at) (fx= (ffi-read-i64 s 8) room) (fx= (ffi-read-i64 s 16) stride) (fx= (ffi-read-i64 s 24) rows))))
+
+  ;; Copy the words of the PLAN record at p from word i on to the record after it.
+  (def- move-record ((p int) (i i64)) -> i64 !ffi
+    (if (fx>= i 16) 0
+      (progn (md/wr-u32 p (fx+ 64 (fx* 4 i)) (ffi-read-u32 p (fx* 4 i))) (move-record p (fx+ i 1)))))
+
+  ;; Resolve the second of two PLAN records: a strided buffer view that starts inside its buffer, a slice of the second
+  ;; tensor and a single row, which the format stores with zero rows. The spans past its three operands stay untouched, and the
+  ;; first record, all ones, is never read.
+  (def- check-operands ((e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
+    (vis-init e 7 1 1 5 2 1 32 5)
+    (let* ((_ (md/mini-add-buf e 64 0)) (b1 (md/mini-add-buf e 128 pp)) (buf (ffi-read-ptr pp 0))
+           (b2 (md/mini-add-buf e 64 pp)) (one (ffi-read-ptr pp 0)) (_1 (md/mini-add-ten e (md/k-dt-f32) 4 1 16 0))
+           (t1 (md/mini-add-ten e (md/k-dt-f32) 4 3 48 pp)) (ten (ffi-read-ptr pp 0)) (m (md/mini-model e))
+           (plan (ffi-read-ptr m 2128)) (v0 (offset-view e b1 24)) (v1 (md/tview e t1 3 16)) (v2 (md/bview e b2 1 20))
+           (rec (ffi-ptr-add plan (fx+ 32 (fx* 32 (fx+ v2 1))))) (out (fc/xalloc 256)))
+      (ffi-write-i64 (ffi-ptr-add plan (fx+ 32 (fx* 32 v1))) 8 16)
+      (md/fill-bytes out 165 256)
+      (md/write-u32-3 vs v0 v1 v2)
+      (md/write-u32-6 ints 7 0 0 0 0 0)
+      (let ((ok (and (fx= (md/mini-write-op e (op-cls-prepend) 4 3 vs ints 0) 1)
+                     (progn (move-record rec 0) (ffi-memset rec 255 64)
+                            (= (c-enc-spans (ffi-read-ptr m 2120) plan (ffi-read-ptr m 2136) (ffi-read-ptr m 48) (ffi-read-ptr m 2144) 1 out)
+                        (ffi-ptr-add rec 64)))
+                     (span-ok out 0 (ffi-ptr-add buf 24) 104 20 2) (span-ok out 1 (ffi-ptr-add ten 16) 32 16 3)
+                     (span-ok out 2 one 64 20 1) (sentinel-ok out 96 256))))
+        (fc/xfree out)
+        (if ok (progn (print "[PASS] vision operand spans: buffer, tensor and single-row views of the second record") t)
+          (progn (print-err "[FAIL] vision operand spans") nil)))))
+
   ;; Map the largest region a validated package may have. Only the pages of the 8191 rows are ever touched.
   (def- check-sparse-region ((e int) (vs int) (ints int) (pp int)) -> bool (!io !ffi)
     (let* ((n (fx* 2 (fx* (sparse-rows) (sparse-stride)))) (mac (fc/is-darwin-p))
@@ -779,6 +816,7 @@
                         (progn (print-err "[FAIL] vision diff-ops invalid COUNT header") 1))
                        ((not (and (check-admit (admit-cases) t) (check-vision-boundaries)
                                   (check-view-offsets (offset-cases) env vs ints pp t)
+                                  (check-operands env vs ints pp)
                                   (check-sparse-region env vs ints pp))) 1)
                        ((run-cases-loop 0 cnt buf blen cur okp env vs ints pp)
                         (progn (print (bytes-concat (list "[PASS] vision diff-ops: " (str cnt) " cases bit-exact with ref_vision.aln"))) 0))

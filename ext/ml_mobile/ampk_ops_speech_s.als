@@ -11,7 +11,7 @@
 
 ;; One decoded op. Must match ampk_speech_op in ampk_run.c. `mode` is 1 for serial items, 2 for the pool and 3 for
 ;; an encoder op that C runs, or 4 for a serial single-row convolution. The bridge treats 4 like 1.
-;; `phase` is 1 while MEL_LOG still needs its second pass. kv is the byte offset of
+;; `phase` is 1 while MEL_LOG still needs its second pass, and decoding an op clears it. kv is the byte offset of
 ;; ENCODER_KV in the arena, or -1 without one. kv_size is the length of that role in bytes.
 (struct-layout Op
   (op u32) (flags u32) (mode u32) (phase u32) (items u32) (floor u32) (kv u64) (kv_size u64)
@@ -489,6 +489,7 @@
          (o i64 (+ v0 (+ (* 4 (bit-and (ptr-load-u64 plan 1) 0xffffffff)) (* 8 index))))
          (tag i64 (ptr-load-u64 plan o)) (op i64 (bit-and tag 0xffff)) (n i64 (bit-and (shr tag 32) 255))
          (bit i64 (shl 1 (bit-and op 63))))
+    (field-put! Op phase s 0 0)
     (if (or (> op 34) (> n 6)) (return 4))
     ;; Bit i allows op i: REFLECT_PAD and CONV1D in both programs, RELU, SIGMOID, COPY, CONCAT, MAGNITUDE and LSTM in
     ;; VAD_STEP, and STFT_POWER, MEL_LOG and CROSS_KV in AUDIO_ENCODE, which leaves the rest to the C encoder ops.

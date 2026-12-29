@@ -9,10 +9,6 @@ AMPK_INTERNAL int64_t /* A slice is a base and a length. */
     ampk_tok_e9_build_vocab_idx(AMPK_RO /* section */, AMPK_RW /* context */, AMPK_RW /* index */, AMPK_RW /* stack */),
     ampk_tok_s_encode(AMPK_RO /* context */, AMPK_RO /* section */, AMPK_RO /* trie */, AMPK_RO /* index */, AMPK_RW /* scratch */, AMPK_RO /* text */, AMPK_RW /* out */, int64_t flags);
 
-static int ampk_set_listed_err(ampk_err *e, int code, const char *list, int64_t i) { /* message i of a NUL-separated list */
-    while (i-- > 0) while (*list++) {}
-    return ampk_set_err(e, code, list);
-}
 int ampk_validate_tokenizer(const ampk_prefix_info *pi, const uint8_t *sec, uint64_t sec_size, uint8_t *rank_bmp, uint64_t rank_bmp_size,
                             uint8_t *trie_mem, uint64_t trie_size, ampk_tok_info *out, ampk_err *e) {
     static const char errors[] =
