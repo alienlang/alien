@@ -84,9 +84,19 @@
 ;;; the first load alone.
 ;;;
 ;;; Three rules hold for every operation that can reach the driver, and this
-;;; file enforces them in one place, driver-refusal. A poisoned session runs
-;;; none of them, not even a free. A required handle, stream or address of 0
-;;; never leaves this file. A success that carries handle 0 is a failure.
+;;; file enforces them in one place, driver-refusal. Gated driver operations
+;;; refuse on a poisoned session through driver-refusal, and some verbs
+;;; refuse during a capture while others (SP24_GEMM_BF16, DSTC_ROUTE,
+;;; Q3_MOE_BF16_GATE_UP_SILU) are built to launch inside a capture, so a
+;;; driver must expect calls while capturing. Internal same-verb cleanup
+;;; (`tensor-cleanup-free!`) may be called on a poisoned or capturing
+;;; session; the driver must then retain/park the memory (as C
+;;; `rt_cuda_free_dev` / `rt_cgraph_park_free` does) and must NOT call
+;;; `cuMemFree` to return memory to the device while GPU work may still be
+;;; running or capturing. Retained/parked memory must not be handed out
+;;; again while GPU work or a capture still uses it. A required handle,
+;;; stream or address of 0 never leaves this file. A success that carries
+;;; handle 0 is a failure.
 ;;;
 ;;; Module state lives behind `state-get` and `state-put!` instead of in
 ;;; globals. The session owns that store, which keeps two sessions from
@@ -103,7 +113,7 @@
           rt-is-mock rt-poisoned-p rt-poison! rt-stream rt-active-stream-id
           rt-sm-arch rt-device-props sm80-plus-p st-cuda-ok-p
           state-get state-put! env-get
-          tensor-get tensor-alloc! tensor-free! ws-acquire! ws-release!
+          tensor-get tensor-alloc! tensor-cleanup-free! ws-acquire! ws-release!
           memset! memcpy-d2d! read-i32s write-i32s! read-bytes
           write-bytes! stream-sync! capture-slots!
           ptx-fn! launch! launch-named! set-fn-attr!
@@ -339,9 +349,22 @@
   (def (tensor-alloc! rt !e :where (MoeDriver rt !e)) ((st rt) (dtype any) (numel any)) -> any !e
     (ctx-call st 'rt-tensor-alloc! (list dtype numel)))
 
-  ;; Frees a tensor the handler allocated, ignoring null handles.
-  (def (tensor-free! rt !e :where (MoeDriver rt !e)) ((st rt) (handle any)) -> any !e
-    (if (not (null-p handle)) (ctx-or st 'rt-tensor-free! (list handle) nil) nil))
+  ;; Teardown frees a tensor owned by the aborting verb even after the session
+  ;; was poisoned or while it is capturing, delegating directly to the driver
+  ;; rather than through driver-refusal or ctx-call. Internal same-verb cleanup
+  ;; (`tensor-cleanup-free!`) may be called on a poisoned or capturing session;
+  ;; the driver must then retain/park the memory (as C `rt_cuda_free_dev` /
+  ;; `rt_cgraph_park_free` does) and must NOT call `cuMemFree` to return memory
+  ;; to the device while GPU work may still be running or capturing.
+  ;; Retained/parked memory must not be handed out again while GPU work or a
+  ;; capture still uses it. Routing this through driver-refusal would strand
+  ;; every tensor the aborting verb owned: after a poisoned sync the outputs
+  ;; would leak. Null handles stay ignored, and a driver without the operation
+  ;; skips the free.
+  (def (tensor-cleanup-free! rt !e :where (MoeDriver rt !e)) ((st rt) (handle any)) -> any !e
+    (if (and (not (null-p handle)) (moe-has st 'rt-tensor-free!))
+      (moe-op st 'rt-tensor-free! (list handle))
+      nil))
 
   ;; Acquires scratch, cached under a key or temporary for the empty key.
   (def (ws-acquire! rt !e :where (MoeDriver rt !e)) ((st rt) (key any) (bytes any)) -> any !e

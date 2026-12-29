@@ -1,0 +1,904 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_moe --lib-dir ext/ml/rt_aln/cuda_attn --lib-dir tests/ml/rt_aln/cuda_moe_oracle
+;;; tests/ml/rt_aln/cuda_moe_oracle/cuda_moe_oracle_test.aln -- Independent
+;;; differential parity of the Pure-Alien MOE and DSTC verbs against the
+;;; C oracles rt_cuda_moe.h and rt_cuda_moe_w4_tc.h (leaves w2gm, w8e,
+;;; w5a). Each case compares the reply and the driver-log tape with the
+;;; captured C ground truth in cuda_moe_oracle_data.aln, across routing,
+;;; moves, grouped products, whole layers, EP faults, W4 tensor cores,
+;;; boundaries, driver failures, capture, poison and teardown.
+(import cuda_moe :as m)
+(import cuda_moe_ctx :as c)
+(import cuda_moe_oracle_data :as o)
+(import sh :as sh)
+
+(def- db-read (path) -> any (!io !fs !fs-ro !dyn)
+  (let ((s (read-file path)))
+    (if (= (len s) 0) nil (at (parse-lisp s) 0))))
+
+(def- db-write! (path db) -> any (!io !fs !fs-ro !dyn) (write-file path (format-sexp db)))
+
+(def- db-get (path key default) -> any (!io !fs !fs-ro !dyn)
+  (let ((hit (assoc key (db-read path))))
+    (if hit (cdr hit) default)))
+
+(def- db-put! (path key value) -> any (!io !fs !fs-ro !dyn)
+  (db-write! path
+             (cons (cons key value)
+                   (fold (lambda (a kv)
+                           (if (eq (car kv) key) a (append a (list kv))))
+                         nil (db-read path)))))
+
+(def- fold (f acc xs) -> any (!io !fs !fs-ro !dyn)
+  (if (null xs) acc (fold f (funcall f acc (car xs)) (cdr xs))))
+
+(def- db-log! (path key item) -> any (!io !fs !fs-ro !dyn)
+  (db-put! path key (append (db-get path key nil) (list item))))
+
+(def- mock-alloc! (path dt numel) -> any (!io !fs !fs-ro !dyn)
+  (let* ((h (+ (db-get path 'next-handle 1152921504606846976) 1))
+         (ptr (db-get path 'next-ptr 4611686018428436480))
+         (nbytes (* numel (c/dtype-size dt)))
+         (slot (c/make-slot h dt numel nbytes (list numel) t 0 ptr nil)))
+    (db-put! path 'next-handle h)
+    (db-put! path 'next-ptr (+ ptr (c/round-up (if (> nbytes 0) nbytes 256) 256) 256))
+    (db-log! path 'slots slot)
+    slot))
+
+(def- add! (path dt numel) -> any (!io !fs !fs-ro !dyn) (str (c/slot-handle (mock-alloc! path dt numel))))
+
+(def- find-slot (path h) -> any (!io !fs !fs-ro !dyn)
+  (fold (lambda (a s) (if (= (c/slot-handle s) h) s a))
+        nil (db-get path 'slots nil)))
+
+(def- queue-read! (path values) -> any (!io !fs !fs-ro !dyn) (db-log! path 'reads values))
+
+(def- launches (path) -> any (!io !fs !fs-ro !dyn) (db-get path 'launches nil))
+
+(struct MockRt (path str) (lacks list))
+
+(def- mock (path config) -> MockRt (!io !fs !fs-ro !dyn)
+  (progn (db-write! path (list (cons 'config config)))
+         (make-mockrt path '(dist-abort-comm! cublaslt-gemm!))))
+
+(impl (c/MoeDriver MockRt (!io !fs !fs-ro !dyn))
+  (def moe-op ((x MockRt) (op sym) (args any)) -> any (!io !fs !fs-ro !dyn)
+    (mock-op (mockrt-path x) op args))
+  (def moe-has ((x MockRt) (op sym)) -> bool (null (member op (mockrt-lacks x)))))
+
+(def- mock-op (path op args) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    ;; Teardown frees reach the mock after a poison even though normal frees
+    ;; never do: the context blocks those, while tensor-cleanup-free! calls
+    ;; the driver directly the way rt_moe_drop does in C.
+    (if (and (driver-op-p op) (not (eq op 'rt-tensor-free!)))
+      (must (cat "driver call on a poisoned session: " (str op)) (not (db-get path 'poisoned nil)))
+      nil)
+    (let ((f (if (or (driver-op-p op) (member op '(dist-preflight! dist-clear-preflight!))) (next-fault! path op) nil)))
+      (cond ((null f) (mock-run path op args))
+            (t (if (or (and (= (len f) 2) (equal (at f 0) "ERR_SESSION_POISONED")) (and (>= (len f) 3) (at f 2))) (db-put! path 'poisoned t) nil)
+               (c/err-result (at f 0) (at f 1)))))))
+
+;; Plans the outcome of the next calls of an operation, in order: nil lets a
+;; call through and (code message) makes it fail. A two-element
+;; ERR_SESSION_POISONED fault poisons the mock like the real driver; a
+;; three-element fault poisons only when its third element is truthy, so a
+;; nil third element returns the code while the flag stays false and the
+;; module under test must set it.
+(def- plan-faults! (path op outcomes) -> any (!io !fs !fs-ro !dyn)
+  (db-put! path 'faults (cons (cons op outcomes) (without op (db-get path 'faults nil)))))
+
+(def- next-fault! (path op) -> any (!io !fs !fs-ro !dyn)
+  (let* ((all (db-get path 'faults nil)) (plan (db-field all op)))
+    (if (null plan)
+      nil
+      (progn (db-put! path 'faults (cons (cons op (cdr plan)) (without op all))) (car plan)))))
+
+;; Tells whether every planned outcome was used, so a fault cannot be
+;; missed while the checks pass.
+(def- faults-used-p (path) -> any (!io !fs !fs-ro !dyn)
+  (c/all-p (lambda (kv) (null (cdr kv))) (db-get path 'faults nil)))
+
+(def- db-field (kvs key) -> any
+  (cond ((null kvs) nil)
+        ((eq (car (car kvs)) key) (cdr (car kvs)))
+        (t (db-field (cdr kvs) key))))
+
+(def- driver-op-p (op) -> any
+  (or (c/prefix-p (str op) "cu") (c/prefix-p (str op) "nccl-all") (c/prefix-p (str op) "st-upload")
+      (member op '(rt-tensor-alloc! rt-tensor-free! rt-ws-acquire! rt-ws-release! ptx-get-fn! ptx-set-fn-attr! launch-ptx!
+                   capture-slots!))))
+
+(def- must (msg ok) -> any (if ok t (error (cat "cuda_moe_oracle_test: " msg))))
+
+(def- owned! (path what a n) -> any (!io !fs !fs-ro !dyn)
+  (let ((in (lambda (lo size) (and (>= a lo) (<= (+ a n) (+ lo size))))))
+    (must (cat what " leaves its buffer: " (str a) " + " (str n))
+          (and (> a 0) (>= n 0)
+               (or (c/any-p (lambda (s) (in (c/slot-dev-ptr s) (c/slot-nbytes s))) (db-get path 'slots nil))
+                   (c/any-p (lambda (w) (in (at w 0) (at w 1))) (db-get path 'ws-live nil)))))))
+
+(def- gemm! (path s) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (c/map-list (lambda (k) (owned! path (cat "GEMM operand " (str k)) (c/spec-get s k) 1)) '(a b c))
+    (must "GEMM shape" (c/all-p (lambda (k) (> (c/spec-get s k) 0)) '(m n k)))
+    (db-log! path 'gemms (at s 0))))
+
+(def- mock-run (path op args) -> any (!io !fs !fs-ro !dyn)
+  (case op
+    (rt-is-cuda (cfg path 'cuda t))
+    (rt-cuda-loaded (cfg path 'cuda t))
+    (rt-capturing (cfg path 'capturing nil))
+    (rt-capture-aborted (cfg path 'aborted nil))
+    (rt-is-mock nil)
+    (rt-poisoned? (db-get path 'poisoned nil))
+    (rt-poison! (db-put! path 'poisoned t))
+    (rt-stream (cfg path 'stream 7))
+    (rt-active-stream-id (cfg path 'stream-id 0))
+    (rt-sm-arch (cfg path 'arch "sm_90"))
+    (rt-device-props (cfg path 'props (list 9 0 132 233472)))
+    (rt-cublas-loaded t)
+    (rt-cublas-batched (cfg path 'batched t))
+    (rt-deterministic (cfg path 'det nil))
+    (dist-preflight-entered (db-get path 'preflight nil))
+    (dist-clear-preflight! (progn (db-put! path 'preflight nil) (c/ok-result nil)))
+    (state-get
+     (progn (db-log! path 'state-gets (at args 0))
+            (let ((hit (assoc (at args 0) (db-get path 'state nil))))
+              (if hit (cdr hit) (at args 1)))))
+    (state-put!
+     (db-put! path 'state
+              (cons (cons (at args 0) (at args 1))
+                    (without (at args 0) (db-get path 'state nil)))))
+    (env-get
+     (let ((hit (assoc (sym (at args 0)) (cfg path 'env nil))))
+       (if hit (cdr hit) nil)))
+    ;; The live-slot law, as cmn_as_live_slot spells it: slot 15 bits and
+    ;; generation 45 bits, and a handle whose slot or generation is zero is
+    ;; never live. That makes handle 2^63 stale, exactly as the shipped C
+    ;; lookup has it, with zero launches.
+    (rt-tensor-get (progn (must "lookup of handle 0" (> (at args 0) 0))
+                          (if (or (= (mod (at args 0) 32768) 0)
+                                  (and (> (at args 0) 0) (< (at args 0) 32768)))
+                            nil
+                            (find-slot path (at args 0)))))
+    (rt-tensor-alloc!
+      (cond
+        ((cfg path 'null-tensor nil)
+         (c/ok-result (c/make-slot (cfg path 'null-tensor nil) (at args 0) (at args 1) 0 nil t 0 0 nil)))
+        ((cfg path 'oom nil) (c/err-result "ERR_OOM" "mock out of memory"))
+        (t (c/ok-result (mock-alloc! path (at args 0) (at args 1))))))
+    (rt-tensor-free!
+     (progn (must "freed tensor is live" (find-slot path (at args 0)))
+            (db-put! path 'slots
+                     (drop-slot (at args 0) (db-get path 'slots nil)))
+            t))
+    (rt-ws-acquire!
+     (let ((ptr (db-get path 'next-ptr 4611686018428436480)) (bytes (at args 1)))
+       (must "scratch size" (> bytes 0))
+       (db-log! path 'ws-live (list ptr bytes))
+       (db-put! path 'next-ptr
+                (+ ptr (c/round-up (if (> bytes 0) bytes 256) 256) 256))
+       (db-log! path 'ws (list (at args 0) bytes ptr))
+       (c/ok-result ptr)))
+    (rt-ws-release!
+     (let ((live (db-get path 'ws-live nil)) (it (list (at args 1) (at args 2))))
+       (must "released scratch is live" (member it live))
+       (db-put! path 'ws-live (fold (lambda (a x) (if (equal x it) a (append a (list x)))) nil live))
+       (db-log! path 'ws-freed (at args 1))
+       t))
+    (else (mock-driver path op args))))
+
+(def- without (key kvs) -> any
+  (cond ((null kvs) nil)
+        ((eq (car (car kvs)) key) (without key (cdr kvs)))
+        (t (cons (car kvs) (without key (cdr kvs))))))
+
+(def- drop-slot (h slots) -> any
+  (cond ((null slots) nil)
+        ((= (c/slot-handle (car slots)) h) (drop-slot h (cdr slots)))
+        (t (cons (car slots) (drop-slot h (cdr slots))))))
+
+(def- log-ok! (path key item) -> any (!io !fs !fs-ro !dyn)
+  (progn (db-log! path key item) (c/ok-result nil)))
+
+(def- mock-fn! (path key name) -> any (!io !fs !fs-ro !dyn)
+  (let* ((fns (db-get path 'fns nil)) (id (+ 4611686018427387904 (len fns))))
+    (db-log! path 'fns (list id key name))
+    (c/ok-result id)))
+
+(def- find-fn (id fns) -> any
+  (cond ((null fns) (error (cat "cuda_moe_oracle_test: unknown function " (str id))))
+        ((= (at (car fns) 0) id) (car fns))
+        (t (find-fn id (cdr fns)))))
+
+(def- allow-end-p (path a) -> any (!io !fs !fs-ro !dyn)
+  (or (c/any-p (lambda (s) (and (>= a (c/slot-dev-ptr s)) (<= a (+ (c/slot-dev-ptr s) (c/slot-nbytes s))))) (db-get path 'slots nil))
+      (c/any-p (lambda (w) (and (>= a (at w 0)) (<= a (+ (at w 0) (at w 1))))) (db-get path 'ws-live nil))))
+
+(def- mock-launch! (path args) -> any (!io !fs !fs-ro !dyn)
+  (let* ((row (find-fn (at args 0) (db-get path 'fns nil)))
+         (name (at row 2)))
+    (c/map-list (lambda (q)
+                  (if (and (eq (car q) 'ptr) (not (= (at q 1) 0)))
+                    (must (cat "argument of " name " leaves its buffer: " (str (at q 1)))
+                          (allow-end-p path (at q 1)))
+                    nil))
+                (at args 9))
+    (db-log! path 'launches
+             (list name (at args 1) (at args 2) (at args 3) (at args 4) (format-sexp (at args 9))))
+    (if (cfg path 'launch-fails nil)
+      (c/err-result "ERR_CUDA" "mock launch failure")
+      (c/ok-result nil))))
+
+(def- mock-driver (path op args) -> any (!io !fs !fs-ro !dyn)
+  (case op
+    (ptx-get-fn! (mock-fn! path (at args 0) (at args 1)))
+    (ptx-set-fn-attr!
+     (progn (find-fn (at args 0) (db-get path 'fns nil)) (log-ok! path 'attrs args)))
+    (launch-ptx! (mock-launch! path args))
+    (cu-memset!
+     (progn (owned! path "memset" (at args 0) (at args 1)) (log-ok! path 'memsets args)))
+    (cu-memcpy-d2d!
+     (progn (owned! path "copy target" (at args 0) (at args 2)) (owned! path "copy source" (at args 1) (at args 2)) (log-ok! path 'copies args)))
+    (cu-read-i32s
+     (let* ((_o (owned! path "readback" (at args 0) (* 4 (at args 1)))) (q (db-get path 'reads nil)))
+       (if (null q)
+         (c/ok-result (c/map-list (lambda (i) 0) (c/iota (at args 1))))
+         (progn (db-put! path 'reads (cdr q)) (c/ok-result (car q))))))
+    (cu-write-i32s!
+     (progn (owned! path "upload" (at args 0) (* 4 (len (at args 1)))) (log-ok! path 'uploads args)))
+    (cu-stream-sync! (progn (db-log! path 'syncs 1) (c/ok-result nil)))
+    (capture-slots! (c/ok-result nil))
+    (cu-a2a-elapsed-ms (c/ok-result 0.0))
+    (cublas-gemm! (progn (gemm! path (at args 0)) (log-ok! path 'gemms (at args 0))))
+    (cublas-gemm-batched!
+     (progn (c/map-list (lambda (q) (gemm! path q)) (c/spec-get (at args 0) 'ops)) (log-ok! path 'batched-gemms (at args 0))))
+    (nccl-group
+     (let ((g (cfg path 'group nil)))
+       (if g (c/ok-result g) (c/err-result "ERR_NOT_FOUND" "no such group"))))
+    (nccl-allgather! (progn (live-pair! path (at args 0)) (exchange! path 'allgather (at args 0))))
+    (nccl-alltoall! (progn (live-pair! path (at args 0)) (exchange! path 'alltoall (at args 0))))
+    (nccl-alltoallv! (log-ok! path 'collectives (list 'alltoallv (at args 0))))
+    (dist-preflight! (exchange! path 'preflight (at args 0)))
+    (dist-join-poisoned!
+     (progn (must "the exchange flag is clear at a poisoned join" (not (db-get path 'preflight nil)))
+            (log-ok! path 'collectives (list 'join-poisoned (at args 0)))))
+    (dist-abort-comm! (log-ok! path 'collectives (list 'abort-comm (at args 0))))
+    (dist-begin-collective! nil)
+    (dist-end-collective! nil)
+    (dist-abort-consistent!
+     (log-ok! path 'collectives (list 'abort (at args 0))))
+    (st-file (cfg path 'file "mock-file"))
+    (st-lookup nil)
+    (st-upload! (log-ok! path 'st-uploads (list 'flat (at args 0))))
+    (st-upload-strided! (log-ok! path 'st-uploads (list 'strided (at args 0))))
+    (st-note-loaded! (db-log! path 'loaded (at args 1)))
+    (else (error (cat "cuda_moe_oracle_test: unknown operation " (str op))))))
+
+(def- exchange! (path kind s) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (db-put! path 'preflight t)
+    (db-log! path 'collectives (list kind s))
+    (c/ok-result nil)))
+
+(def- live-pair! (path s) -> any (!io !fs !fs-ro !dyn)
+  (must "collective buffers"
+        (and (find-slot path (c/spec-get s 'send)) (find-slot path (c/spec-get s 'recv))
+             (not (= (c/spec-get s 'send) (c/spec-get s 'recv))))))
+
+(def- cfg (path key default) -> any (!io !fs !fs-ro !dyn)
+  (let ((hit (assoc key (db-get path 'config nil))))
+    (if hit (cdr hit) default)))
+
+(def- check! (path name ok) -> any (!io !fs !fs-ro !dyn)
+  (let ((log (cat (dir-of path (- (len path) 1)) "/checks")))
+    (if ok
+      (db-put! log 'passed (+ (db-get log 'passed 0) 1))
+      (db-log! log 'failed name))))
+
+(def- dir-of (path i) -> any
+  (if (= (byte path i) 47) (sub path 0 i) (dir-of path (- i 1))))
+
+(def- run ((st MockRt) (verb any) (args any)) -> any (!io !fs !fs-ro !dyn)
+  (m/cuda-moe-try-dispatch
+    st verb (c/map-list (lambda (a) (if (stringp a) a (str a))) args)))
+
+(def- words (s) -> any (!io !fs !fs-ro !dyn) (words-go s 0 0 nil))
+
+(def- words-go (s i start acc) -> any (!io !fs !fs-ro !dyn)
+  (cond
+    ((>= i (len s))
+     (append (reverse acc) (if (< start (len s)) (list (sub s start (len s))) nil)))
+    ((= (byte s i) 32)
+     (words-go s (+ i 1) (+ i 1) (if (< start i) (cons (sub s start i) acc) acc)))
+    (t (words-go s (+ i 1) start acc))))
+
+(def- oracle-want (name) -> any (get-or (o/oracle-data) name nil))
+
+;; Rows in the deliberate-difference table, never C ground truth.
+(def- contract-want (name) -> any (get-or (o/oracle-contract) name nil))
+
+(def- format-launches (path) -> any (!io !fs !fs-ro !dyn)
+  (c/join-strs
+    (c/map-list (lambda (l)
+                  (cat (at l 0) ":" (str (at l 1)) "," (str (at l 2)) "," (str (at l 3)) "," (str (at l 4)) ":" (at l 5)))
+                (launches path))
+    ","))
+
+(def- format-colls (path) -> any (!io !fs !fs-ro !dyn)
+  (c/join-strs
+    (c/map-list (lambda (q) (cat "coll:" (str (at q 0)) ":" (str (c/spec-get (at q 1) 'seq))))
+                (db-get path 'collectives nil))
+    ","))
+
+(def- format-reply (verb r) -> any (!io !fs !fs-ro !dyn)
+  (cond
+    ((c/err-p r)
+     (cat "ERR:" (c/rterr-code (cdr r)) ":" (c/rterr-msg (cdr r))))
+    ((equal verb "DSTC_COUNT") (cat "OK:" (cdr r)))
+    (t (cat "OK:" (str (len (words (cdr r))))))))
+
+(def- check-oracle! (path name verb r) -> any (!io !fs !fs-ro !dyn)
+  (let* ((want (oracle-want name))
+         (got-reply (format-reply verb r))
+         (got-tape (format-launches path))
+         (got-coll (format-colls path))
+         (want-coll (if (>= (len want) 3) (at want 2) "")))
+    (check! path (cat name " reply") (equal got-reply (at want 0)))
+    (check! path (cat name " tape") (equal got-tape (at want 1)))
+    (check! path (cat name " coll") (equal got-coll want-coll))))
+
+;; The same full comparison against the deliberate-difference table.
+(def- check-contract! (path name verb r) -> any (!io !fs !fs-ro !dyn)
+  (let* ((want (contract-want name))
+         (got-reply (format-reply verb r))
+         (got-tape (format-launches path))
+         (got-coll (format-colls path))
+         (want-coll (if (>= (len want) 3) (at want 2) "")))
+    (check! path (cat name " reply") (equal got-reply (at want 0)))
+    (check! path (cat name " tape") (equal got-tape (at want 1)))
+    (check! path (cat name " coll") (equal got-coll want-coll))))
+
+(def- set-cfg! (path key value) -> any (!io !fs !fs-ro !dyn)
+  (db-put! path 'config (cons (cons key value) (without key (db-get path 'config nil)))))
+
+(def- run-dstc-gu (path st x pgu sgu ids offs pairs inter T I D E K) -> any (!io !fs !fs-ro !dyn)
+  (run st "DSTC_MOE_GU" (list x pgu sgu ids offs pairs inter T I D E K)))
+
+(def- run-dstc-dn (path st inter pdn sdn ids wts offs pairs dtmp out T D I E K) -> any (!io !fs !fs-ro !dyn)
+  (run st "DSTC_MOE_DN" (list inter pdn sdn ids wts offs pairs dtmp out T D I E K)))
+
+(def- run-route-bwd (path st hs T E K aux) -> any (!io !fs !fs-ro !dyn)
+  (run st "MOE_ROUTER_BWD" (append hs (list T E K aux))))
+
+(def- fresh-moe (dir name) -> any (!io !fs !fs-ro !dyn)
+  (let ((path (cat dir "/" name)))
+    (list path (mock path nil))))
+
+;; Direct router-backward inputs without a routing pass, so a parse
+;; failure leaves an empty tape. Caller names the exact sizes.
+(def- router-direct (path T E K) -> any (!io !fs !fs-ro !dyn)
+  (list (add! path (c/DT-F32) (* T E))
+        (add! path (c/DT-I32) (* T K))
+        (add! path (c/DT-F32) (* T K))
+        (add! path (c/DT-I32) E)
+        (add! path (c/DT-F32) (* T K))))
+
+;; One direct router-backward case on a fresh session.
+(def- router-direct-case (dir name T E K aux) -> any (!io !fs !fs-ro !dyn)
+  (let* ((q (fresh-moe dir name)) (path (at q 0)) (st (at q 1))
+         (hs (router-direct path T E K)))
+    (check-oracle! path name "MOE_ROUTER_BWD" (run-route-bwd path st hs T E K aux))))
+
+(def- ep-counts (e d f k dt) -> any (!io !fs !fs-ro !dyn)
+  (fold (lambda (acc rank)
+          (append acc (list e d f k dt)
+                  (c/map-list (lambda (i) 2) (c/iota e))
+                  (c/map-list (lambda (i) 0) (c/iota (- 128 e)))))
+        nil (c/iota 4)))
+
+;; One shutdown over two live scratch buffers and non-default state.
+;; Healthy frees both buffers and resets the state; poisoned skips the
+;; teardown entirely (unsafe on a poisoned stream: no lookups, no frees)
+;; and still resets the state.
+(def- shutdown-case ((dir str) (name str) (poisoned any) (want-freed i64) (want-gets i64)) -> any (!io !fs !fs-ro !dyn)
+  (let* ((p (cat dir "/" name)) (st (mock p nil)))
+    (db-log! p 'ws-live (list 1111 4096))
+    (db-log! p 'ws-live (list 2222 8192))
+    (db-put! p 'state
+             (list (cons 'ep8-bufs (list (list "ep8-scr-0" 1111 4096)))
+                   (cons 'sp24-ctx (list 128 1 2222 2048))
+                   (cons 'moe-loaded t)
+                   (cons 'moe-ep-next 5)))
+    (if poisoned (db-put! p 'poisoned t) nil)
+    (check! p (cat name " returns") (eq (m/cuda-moe-shutdown! st) t))
+    (check! p (cat name " frees the scratch it may")
+            (= (len (db-get p 'ws-freed nil)) want-freed))
+    (check! p (cat name " reads caches only when it frees")
+            (= (len (db-get p 'state-gets nil)) want-gets))
+    (check! p (cat name " resets the loaded flag")
+            (null (db-field (db-get p 'state nil) 'moe-loaded)))
+    (check! p (cat name " resets the sequence")
+            (= (db-field (db-get p 'state nil) 'moe-ep-next) -1))
+    (check! p (cat name " resets the buffer state")
+            (null (db-field (db-get p 'state nil) 'ep8-bufs)))))
+
+(def- main-cases (dir) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    ;; Routing happy paths and shapes.
+    (let* ((q (fresh-moe dir "moe-route-ok")) (path (at q 0)) (lg (add! path (c/DT-F32) 16)))
+      (check-oracle! path "moe-route-ok" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+    (let* ((q (fresh-moe dir "moe-route-zero")) (path (at q 0)) (lg (add! path (c/DT-F32) 0)))
+      (check-oracle! path "moe-route-zero" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 0 4 2))))
+    (let* ((q (fresh-moe dir "moe-route-bf16")) (path (at q 0)) (lg (add! path (c/DT-BF16) 16)))
+      (check-oracle! path "moe-route-bf16" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+    (c/map-list
+      (lambda (row)
+        (let* ((name (at row 0)) (q (fresh-moe dir name)) (path (at q 0))
+               (T (at row 1)) (E (at row 2)) (K (at row 3)))
+          (let ((lg (if (and (>= T 0) (>= E 0) (<= (* (if (>= T 0) T 0) (if (>= E 0) E 0)) 1048576))
+                      (add! path (c/DT-F32) (* (if (>= T 0) T 0) (if (>= E 0) E 0)))
+                      (add! path (c/DT-F32) 16))))
+            (check-oracle! path name "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg T E K))))))
+      (list (list "moe-route-bad-T" -1 4 2)
+            (list "moe-route-bad-E0" 4 0 1)
+            (list "moe-route-bad-E129" 4 129 1)
+            (list "moe-route-bad-K0" 4 4 0)
+            (list "moe-route-bad-K9" 4 4 9)
+            (list "moe-route-bad-KgtE" 4 4 5)
+            (list "moe-route-bad-overflow" 1073741824 128 2)))
+    ;; Stale, exact-size, capture, no-CUDA, arity.
+    (let* ((p (cat dir "/moe-route-stale")) (st (mock p nil)))
+      (check-oracle! p "moe-route-stale" "MOE_ROUTER_TOPK" (run st "MOE_ROUTER_TOPK" (list 999999 4 4 2))))
+    (let* ((q (fresh-moe dir "moe-route-size")) (path (at q 0)) (x (add! path (c/DT-F32) 512)))
+      (check-oracle! path "moe-route-size" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list x 4 4 2))))
+    (let* ((q (fresh-moe dir "moe-route-capture")) (path (at q 0)) (lg (add! path (c/DT-F32) 16)))
+      (set-cfg! path 'capturing t)
+      (check-oracle! path "moe-route-capture" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+    (let* ((p (cat dir "/moe-route-nocuda")) (st (mock p (list (cons 'cuda nil)))))
+      (check-oracle! p "moe-route-nocuda" "MOE_ROUTER_TOPK" (run st "MOE_ROUTER_TOPK" (list 1 4 4 2))))
+    (let* ((q (fresh-moe dir "moe-route-parse")) (path (at q 0)) (lg (add! path (c/DT-F32) 16)))
+      (check-oracle! path "moe-route-parse" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4))))
+    ;; Moves.
+    (let* ((q (fresh-moe dir "moe-moves")) (path (at q 0)) (st (at q 1))
+           (lg (add! path (c/DT-F32) 16))
+           (route (words (cdr (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)))))
+           (x (add! path (c/DT-F32) 512)))
+      (check-oracle! path "moe-permute-ok" "MOE_PERMUTE_FWD" (run st "MOE_PERMUTE_FWD" (list x (at route 5) 4 2 128)))
+      (check-oracle! path "moe-permute-bad-dim" "MOE_PERMUTE_FWD" (run st "MOE_PERMUTE_FWD" (list x (at route 5) 4 2 0)))
+      (let ((sorted (words (cdr (run st "MOE_PERMUTE_FWD" (list x (at route 5) 4 2 128))))))
+        (check-oracle! path "moe-combine-ok" "MOE_UNPERMUTE_COMBINE" (run st "MOE_UNPERMUTE_COMBINE" (list (at sorted 0) (at route 5) (at route 1) 4 2 128)))
+        (c/map-list
+          (lambda (row)
+            (check-oracle! path (at row 0) (at row 1) (run st (at row 1) (at row 2))))
+          (list (list "moe-unperm-ok" "MOE_UNPERMUTE_BWD" (list x (at sorted 0) (at route 5) (at route 1) 4 2 128))))))
+    ;; Router backward: happy, non-finite spellings and F32 range.
+    (let* ((q (fresh-moe dir "moe-rb")) (path (at q 0)) (st (at q 1))
+           (lg (add! path (c/DT-F32) 16))
+           (route (words (cdr (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)))))
+           (hs (list (at route 2) (at route 0) (at route 1) (at route 3) (at route 1))))
+      (check-oracle! path "moe-router-bwd-ok" "MOE_ROUTER_BWD" (run-route-bwd path st hs 4 4 2 "0.01"))
+      (c/map-list
+        (lambda (row)
+          (check-oracle! path (at row 0) "MOE_ROUTER_BWD" (run-route-bwd path st hs 4 4 2 (at row 1))))
+        (list (list "moe-router-bwd-nan" "nan")
+              (list "moe-router-bwd-NAN" "NAN")
+              (list "moe-router-bwd-inf" "inf")
+              (list "moe-router-bwd-Infinity" "Infinity")
+              (list "moe-router-bwd-neg-inf" "-Infinity")
+              (list "moe-router-bwd-overflow" "1e300")
+              (list "moe-router-bwd-underflow" "1e-50")
+              (list "moe-router-bwd-tiny" "1e-400")
+              (list "moe-router-bwd-subnormal" "1e-45"))))
+    ;; Grouped and whole layer happy paths and dimension errors.
+    (let* ((q (fresh-moe dir "moe-grouped-ok")) (path (at q 0)) (st (at q 1))
+           (x (add! path (c/DT-F32) 1024)) (offs (add! path (c/DT-I32) 5))
+           (gu (add! path (c/DT-F32) 131072)) (dn (add! path (c/DT-F32) 65536)))
+      (queue-read! path (list 0 2 4 6 8))
+      (check-oracle! path "moe-grouped-ok" "MOE_GROUPED_GEMM_F32" (run st "MOE_GROUPED_GEMM_F32" (list x offs gu dn 8 4 128 128))))
+    (let* ((q (fresh-moe dir "moe-grouped-bad")) (path (at q 0)) (st (at q 1))
+           (x (add! path (c/DT-F32) 1024)) (offs (add! path (c/DT-I32) 5))
+           (gu (add! path (c/DT-F32) 131072)) (dn (add! path (c/DT-F32) 65536)))
+      (check-oracle! path "moe-grouped-bad" "MOE_GROUPED_GEMM_F32" (run st "MOE_GROUPED_GEMM_F32" (list x offs gu dn -1 4 128 128))))
+    (let* ((q (fresh-moe dir "moe-grouped-hidden-max")) (path (at q 0)) (st (at q 1))
+           (x (add! path (c/DT-F32) 1024)) (offs (add! path (c/DT-I32) 5))
+           (gu (add! path (c/DT-F32) 131072)) (dn (add! path (c/DT-F32) 65536)))
+      (check-oracle! path "moe-grouped-hidden-max" "MOE_GROUPED_GEMM_F32" (run st "MOE_GROUPED_GEMM_F32" (list x offs gu dn 1 1 1 1073741824))))
+    (let* ((q (fresh-moe dir "moe-forward-ok")) (path (at q 0)) (st (at q 1))
+           (lx (add! path (c/DT-BF16) 512)) (lg (add! path (c/DT-BF16) 16))
+           (lgu (add! path (c/DT-BF16) 131072)) (ldn (add! path (c/DT-BF16) 65536)))
+      (queue-read! path (list 0 2 4 6 8))
+      (check-oracle! path "moe-forward-ok" "MOE_FORWARD" (run st "MOE_FORWARD" (list "bf16" lx lg lgu ldn 4 4 2 128 128))))
+    (let* ((q (fresh-moe dir "moe-forward-bad")) (path (at q 0)) (st (at q 1))
+           (lx (add! path (c/DT-BF16) 512)) (lg (add! path (c/DT-BF16) 16))
+           (lgu (add! path (c/DT-BF16) 131072)) (ldn (add! path (c/DT-BF16) 65536)))
+      (check-oracle! path "moe-forward-bad" "MOE_FORWARD" (run st "MOE_FORWARD" (list "bf16" lx lg lgu ldn 4 4 9 128 128))))
+    (let* ((q (fresh-moe dir "moe-forward-overflow")) (path (at q 0)) (st (at q 1))
+           (lx (add! path (c/DT-BF16) 512)) (lg (add! path (c/DT-BF16) 16))
+           (lgu (add! path (c/DT-BF16) 131072)) (ldn (add! path (c/DT-BF16) 65536)))
+      (check-oracle! path "moe-forward-overflow" "MOE_FORWARD" (run st "MOE_FORWARD" (list "bf16" lx lg lgu ldn 268435455 128 8 1073741823 1073741823))))
+    ;; Large route that hits the grid cap, and four-rank EP with faults.
+    (let* ((q (fresh-moe dir "moe-route-large")) (path (at q 0)) (lg (add! path (c/DT-F32) 33554432)))
+      (check-oracle! path "moe-route-large" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 8388608 4 2))))
+    (let* ((p (cat dir "/moe-ep-ok")) (st (mock p (list (cons 'group (list (cons 'world 4) (cons 'rank 0) (cons 'comm 1))))))
+           (x (add! p (c/DT-BF16) 512)) (lg (add! p (c/DT-BF16) 16))
+           (gu (add! p (c/DT-BF16) 32768)) (dn (add! p (c/DT-BF16) 16384)))
+      (queue-read! p (ep-counts 4 128 128 2 8))
+      (check-oracle! p "moe-ep-ok" "MOE_EP_FORWARD" (run st "MOE_EP_FORWARD" (list 0 100 x lg gu dn 4 4 2 128 128))))
+    (let* ((p (cat dir "/moe-ep-pre")) (st (mock p (list (cons 'group (list (cons 'world 4) (cons 'rank 0) (cons 'comm 1))))))
+           (x (add! p (c/DT-BF16) 512)) (lg (add! p (c/DT-BF16) 16))
+           (gu (add! p (c/DT-BF16) 32768)) (dn (add! p (c/DT-BF16) 16384)))
+      (run st "MOE_EP_FAULT" (list "pre"))
+      (queue-read! p (ep-counts 4 128 128 2 8))
+      (check-oracle! p "moe-ep-pre" "MOE_EP_FORWARD" (run st "MOE_EP_FORWARD" (list 0 100 x lg gu dn 4 4 2 128 128))))
+    (let* ((p (cat dir "/moe-ep-dispatch")) (st (mock p (list (cons 'group (list (cons 'world 4) (cons 'rank 0) (cons 'comm 1))))))
+           (x (add! p (c/DT-BF16) 512)) (lg (add! p (c/DT-BF16) 16))
+           (gu (add! p (c/DT-BF16) 32768)) (dn (add! p (c/DT-BF16) 16384)))
+      (run st "MOE_EP_FAULT" (list "dispatch"))
+      (queue-read! p (ep-counts 4 128 128 2 8))
+      (check-oracle! p "moe-ep-dispatch" "MOE_EP_FORWARD" (run st "MOE_EP_FORWARD" (list 0 100 x lg gu dn 4 4 2 128 128))))
+    ;; Fault arming and misuse.
+    (let* ((p (cat dir "/moe-fault-arm")) (st (mock p nil)))
+      (check-oracle! p "moe-fault-arm" "MOE_EP_FAULT" (run st "MOE_EP_FAULT" (list "pre"))))
+    (let* ((p (cat dir "/moe-fault-bad")) (st (mock p nil)))
+      (check-oracle! p "moe-fault-bad" "MOE_EP_FAULT" (run st "MOE_EP_FAULT" (list "bogus"))))
+    ;; Driver failures, capture, no-CUDA and poison for MOE. The launch,
+    ;; memory and completion texts differ from the shipped C only by the
+    ;; numeric status suffix the C appends, so they check the
+    ;; deliberate-difference table, never C ground truth.
+    (let* ((q (fresh-moe dir "moe-launch-fails")) (path (at q 0)) (lg (add! path (c/DT-F32) 16)))
+      (set-cfg! path 'launch-fails t)
+      (check-contract! path "moe-launch-fails" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+    (let* ((q (fresh-moe dir "moe-oom")) (path (at q 0)) (lg (add! path (c/DT-F32) 16)))
+      (set-cfg! path 'oom t)
+      (check-contract! path "moe-oom" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+    (let* ((q (fresh-moe dir "moe-sync-fails")) (path (at q 0)) (lg (add! path (c/DT-F32) 16)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+      (check-contract! path "moe-sync-fails" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 4 4 2)))
+      (check! path "moe-sync-fails poisons like C" (db-get path 'poisoned nil)))
+    ;; A failed completion sync poisons and wins over an earlier launch or
+    ;; bad-argument error, and the next verb on the dead session answers the
+    ;; same code.
+    (let* ((q (fresh-moe dir "moe-sync-launch")) (path (at q 0)) (st (at q 1)) (lg (add! path (c/DT-F32) 16)))
+      (set-cfg! path 'launch-fails t)
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-sync-launch reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE completion failed")))
+        (check! path "moe-sync-launch fired" (faults-used-p path))
+        (check! path "moe-sync-launch poisoned" (db-get path 'poisoned nil)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-sync-launch next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))))
+    (let* ((q (fresh-moe dir "moe-sync-badarg")) (path (at q 0)) (st (at q 1)) (lg (add! path (c/DT-F32) 16)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 9 4 2))))
+        (check! path "moe-sync-badarg reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE completion failed")))
+        (check! path "moe-sync-badarg fired" (faults-used-p path))
+        (check! path "moe-sync-badarg poisoned" (db-get path 'poisoned nil)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-sync-badarg next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))))
+    ;; A timeout whose drain poisons wins over an earlier bad-argument
+    ;; error. The driver sets the poison flag while returning
+    ;; ERR_DIST_TIMEOUT, so the session is dead and the reply is
+    ;; ERR_SESSION_POISONED.
+    (let* ((q (fresh-moe dir "moe-sync-timeout-poison")) (path (at q 0)) (st (at q 1)) (lg (add! path (c/DT-F32) 16)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_DIST_TIMEOUT" "driver text" t)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 9 4 2))))
+        (check! path "moe-sync-timeout-poison reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE completion failed")))
+        (check! path "moe-sync-timeout-poison fired" (faults-used-p path))
+        (check! path "moe-sync-timeout-poison poisoned" (db-get path 'poisoned nil)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-sync-timeout-poison next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))))
+    ;; A healthy timeout preserves ERR_DIST_TIMEOUT and keeps the session.
+    (let* ((q (fresh-moe dir "moe-sync-timeout-healthy")) (path (at q 0)) (st (at q 1)) (lg (add! path (c/DT-F32) 16)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_DIST_TIMEOUT" "driver text")))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-sync-timeout-healthy reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_DIST_TIMEOUT") (equal (c/rterr-msg (cdr r)) "driver text")))
+        (check! path "moe-sync-timeout-healthy fired" (faults-used-p path))
+        (check! path "moe-sync-timeout-healthy healthy" (null (db-get path 'poisoned nil))))
+      (check! path "moe-sync-timeout-healthy next ok" (c/ok-p (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)))))
+    ;; A healthy timeout keeps an earlier verb error, as the C finish does.
+    (let* ((q (fresh-moe dir "moe-sync-timeout-badarg")) (path (at q 0)) (st (at q 1)) (lg (add! path (c/DT-F32) 16)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_DIST_TIMEOUT" "driver text")))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 9 4 2))))
+        (check! path "moe-sync-timeout-badarg reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_INVALID_ARG") (equal (c/rterr-msg (cdr r)) "MoE tensor dtype, device, or size mismatch")))
+        (check! path "moe-sync-timeout-badarg fired" (faults-used-p path))
+        (check! path "moe-sync-timeout-badarg healthy" (null (db-get path 'poisoned nil)))))
+    ;; Tensor teardown delegates to the driver even when poisoned or
+    ;; capturing. Routing it through driver-refusal or skipping it would
+    ;; strand the tensor, so the slot count must fall to zero. Retained /
+    ;; parked memory must not be handed out again while GPU work or a
+    ;; capture still uses it.
+    (let* ((p (cat dir "/cleanup-poison"))
+           (st (mock p nil))
+           (slot (mock-alloc! p (c/DT-F32) 16)))
+      (db-put! p 'poisoned t)
+      (c/tensor-cleanup-free! st (c/slot-handle slot))
+      (check! p "cleanup poisoned frees" (= (len (db-get p 'slots nil)) 0)))
+    (let* ((p (cat dir "/cleanup-capture"))
+           (st (mock p nil))
+           (slot (mock-alloc! p (c/DT-F32) 16)))
+      (set-cfg! p 'capturing t)
+      (c/tensor-cleanup-free! st (c/slot-handle slot))
+      (check! p "cleanup capturing frees" (= (len (db-get p 'slots nil)) 0)))
+    ;; Every output and internal tensor of the aborting verb is freed exactly
+    ;; once even when a failed offset or completion sync poisons inside the
+    ;; driver. A whole f32 layer leaves only its four inputs live.
+    (let* ((q (fresh-moe dir "moe-forward-cleanup")) (path (at q 0)) (st (at q 1))
+           (lx (add! path (c/DT-F32) 512)) (lg (add! path (c/DT-F32) 16))
+           (lgu (add! path (c/DT-F32) 131072)) (ldn (add! path (c/DT-F32) 65536)))
+      (check! path "moe-forward-cleanup starts with four live" (= (len (db-get path 'slots nil)) 4))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+      (let ((r (run st "MOE_FORWARD" (list "f32" lx lg lgu ldn 4 4 2 128 128))))
+        (check! path "moe-forward-cleanup reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE offset synchronization failed")))
+        (check! path "moe-forward-cleanup fired" (faults-used-p path))
+        (check! path "moe-forward-cleanup poisoned" (db-get path 'poisoned nil))
+        (check! path "moe-forward-cleanup leaves four live" (= (len (db-get path 'slots nil)) 4)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-forward-cleanup next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))))
+    (let* ((q (fresh-moe dir "moe-forward-driver")) (path (at q 0)) (st (at q 1))
+           (lx (add! path (c/DT-F32) 512)) (lg (add! path (c/DT-F32) 16))
+           (lgu (add! path (c/DT-F32) 131072)) (ldn (add! path (c/DT-F32) 65536)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_SESSION_POISONED" "driver text")))
+      (let ((r (run st "MOE_FORWARD" (list "f32" lx lg lgu ldn 4 4 2 128 128))))
+        (check! path "moe-forward-driver reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE offset synchronization failed")))
+        (check! path "moe-forward-driver fired" (faults-used-p path))
+        (check! path "moe-forward-driver poisoned" (db-get path 'poisoned nil))
+        (check! path "moe-forward-driver leaves four live" (= (len (db-get path 'slots nil)) 4)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-forward-driver next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))))
+    (let* ((q (fresh-moe dir "moe-route-driver")) (path (at q 0)) (st (at q 1)) (lg (add! path (c/DT-F32) 16)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_SESSION_POISONED" "driver text")))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-route-driver reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE completion failed")))
+        (check! path "moe-route-driver fired" (faults-used-p path))
+        (check! path "moe-route-driver poisoned" (db-get path 'poisoned nil))
+        (check! path "moe-route-driver leaves one live" (= (len (db-get path 'slots nil)) 1)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-route-driver next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))))
+    ;; A completion sync that returns ERR_SESSION_POISONED while the session
+    ;; flag is still false must poison the session in the module, so the next
+    ;; verb is refused with no driver call. The fault carries an explicit nil
+    ;; poison flag, so the mock returns the code without poisoning itself and
+    ;; only the module can set the flag.
+    (let* ((q (fresh-moe dir "moe-route-sync-poison-code"))
+           (path (at q 0))
+           (st (at q 1))
+           (lg (add! path (c/DT-F32) 16)))
+      (check! path "moe-route-sync-poison-code starts false" (null (db-get path 'poisoned nil)))
+      (plan-faults! path 'cu-stream-sync! (list (list "ERR_SESSION_POISONED" "driver text" nil)))
+      (let ((r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-route-sync-poison-code reply" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "MoE completion failed")))
+        (check! path "moe-route-sync-poison-code fired" (faults-used-p path))
+        (check! path "moe-route-sync-poison-code poisoned" (db-get path 'poisoned nil))
+        (check! path "moe-route-sync-poison-code leaves one live" (= (len (db-get path 'slots nil)) 1)))
+      (let* ((before-launches (launches path))
+             (before-fns (db-get path 'fns nil))
+             (before-syncs (db-get path 'syncs nil))
+             (before-slots (db-get path 'slots nil))
+             (before-coll (db-get path 'collectives nil))
+             (r (run st "MOE_ROUTER_TOPK" (list lg 4 4 2))))
+        (check! path "moe-route-sync-poison-code next" (and (c/err-p r) (equal (c/rterr-code (cdr r)) "ERR_SESSION_POISONED") (equal (c/rterr-msg (cdr r)) "session is poisoned")))
+        (check! path "moe-route-sync-poison-code next calls no driver" (and (equal (launches path) before-launches) (equal (db-get path 'fns nil) before-fns) (equal (db-get path 'syncs nil) before-syncs) (equal (db-get path 'slots nil) before-slots) (equal (db-get path 'collectives nil) before-coll)))))
+    ;; Missing verbs: permute backward, grouped BF16 and both backward
+    ;; grouped forms, with fresh sessions so tapes stand alone.
+    (let* ((q (fresh-moe dir "moe-permute-bwd"))
+           (path (at q 0))
+           (st (at q 1))
+           (lg (add! path (c/DT-F32) 16))
+           (route (words (cdr (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)))))
+           (x (add! path (c/DT-F32) 512))
+           (sorted (words (cdr (run st "MOE_PERMUTE_FWD" (list x (at route 5) 4 2 128))))))
+      (check-oracle! path "moe-permute-bwd" "MOE_PERMUTE_BWD"
+                     (run st "MOE_PERMUTE_BWD" (list (at sorted 0) (at route 5) 4 2 128))))
+    (let* ((q (fresh-moe dir "moe-grouped-bf16")) (path (at q 0)) (st (at q 1))
+           (x (add! path (c/DT-BF16) 1024)) (offs (add! path (c/DT-I32) 5))
+           (gu (add! path (c/DT-BF16) 131072)) (dn (add! path (c/DT-BF16) 65536)))
+      (queue-read! path (list 0 2 4 6 8))
+      (check-oracle! path "moe-grouped-bf16" "MOE_GROUPED_GEMM_BF16"
+                     (run st "MOE_GROUPED_GEMM_BF16" (list x offs gu dn 8 4 128 128))))
+    (let* ((q (fresh-moe dir "moe-grouped-bwd-f32")) (path (at q 0)) (st (at q 1))
+           (d (add! path (c/DT-F32) 1024)) (x (add! path (c/DT-F32) 1024))
+           (offs (add! path (c/DT-I32) 5)) (gu (add! path (c/DT-F32) 131072))
+           (dn (add! path (c/DT-F32) 65536)))
+      (queue-read! path (list 0 2 4 6 8))
+      (check-oracle! path "moe-grouped-bwd-f32" "MOE_GROUPED_GEMM_BWD_F32"
+                     (run st "MOE_GROUPED_GEMM_BWD_F32" (list d x offs gu dn 8 4 128 128))))
+    (let* ((q (fresh-moe dir "moe-grouped-bwd-bf16")) (path (at q 0)) (st (at q 1))
+           (d (add! path (c/DT-BF16) 1024)) (x (add! path (c/DT-BF16) 1024))
+           (offs (add! path (c/DT-I32) 5)) (gu (add! path (c/DT-BF16) 131072))
+           (dn (add! path (c/DT-BF16) 65536)))
+      (queue-read! path (list 0 2 4 6 8))
+      (check-oracle! path "moe-grouped-bwd-bf16" "MOE_GROUPED_GEMM_BWD_BF16"
+                     (run st "MOE_GROUPED_GEMM_BWD_BF16" (list d x offs gu dn 8 4 128 128))))
+    ;; F32 boundaries for the auxiliary scalar: exact range limits,
+    ;; subnormal edges, payload spellings and hex forms.
+    (c/map-list
+      (lambda (row) (router-direct-case dir (at row 0) (at row 1) (at row 2) (at row 3) (at row 4)))
+      (list (list "moe-router-fltmax" 4 4 2 "3.4028235677973366e38")
+            (list "moe-router-fltmax-over" 4 4 2 "3.4028236e38")
+            (list "moe-router-submin" 4 4 2 "7.0064923216240854e-46")
+            (list "moe-router-underflow-min" 4 4 2 "2.5e-46")
+            (list "moe-router-nan-ok" 4 4 2 "nan(ok_1)")
+            (list "moe-router-nan-bad" 4 4 2 "nan(a-b)")
+            (list "moe-router-hexbits" 4 4 2 "0x3f800000")
+            (list "moe-router-hexfloat" 4 4 2 "0x1p3")
+            (list "moe-router-1e30" 4 4 2 "1e30")
+            (list "moe-router-t3" 3 4 1 "0.001")))
+    ;; Genuine high-bit handles: the slot generators reach bit 62 and 63.
+    (let* ((p (cat dir "/moe-route-bit62")) (st (mock p nil)))
+      (db-put! p 'next-handle 9223372036854775806)
+      (let ((lg (add! p (c/DT-F32) 16)))
+        (check-oracle! p "moe-route-bit62" "MOE_ROUTER_TOPK" (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)))))
+    (let* ((p (cat dir "/moe-route-bit63")) (st (mock p nil)))
+      (db-put! p 'next-handle 9223372036854775807)
+      (let ((lg (add! p (c/DT-F32) 16)))
+        (check-oracle! p "moe-route-bit63" "MOE_ROUTER_TOPK" (run st "MOE_ROUTER_TOPK" (list lg 4 4 2)))))
+    ;; Poison and teardown: a poisoned session refuses without a call,
+    ;; and shutdown only forgets the records.
+    (let* ((p (cat dir "/moe-poison")) (st (mock p nil)))
+      (db-put! p 'poisoned t)
+      (check-oracle! p "moe-poison" "MOE_ROUTER_TOPK" (run st "MOE_ROUTER_TOPK" (list 1 4 4 2)))
+      (check! p "poison shutdown returns" (eq (m/cuda-moe-shutdown! st) t))
+      (check! p "poison shutdown launches nothing" (null (launches p)))
+      (check! p "poison calls no collective" (null (db-get p 'collectives nil))))
+    ;; Router-backward auxiliaries the shipped parser decides tight:
+    ;; quiet-NaN raw bits, a true zero, a leading plus, either case of
+    ;; hex prefix or digits, a 9 character token, hex underflow edges,
+    ;; and the rounded topk scale.
+    (router-direct-case dir "moe-router-hexnan" 4 4 2 "0x7fc00000")
+    (router-direct-case dir "moe-router-zero" 4 4 2 "0")
+    (router-direct-case dir "moe-router-plusinf" 4 4 2 "+inf")
+    (router-direct-case dir "moe-router-plusnan" 4 4 2 "+nan")
+    (router-direct-case dir "moe-router-hexbits-X" 4 4 2 "0X3f800000")
+    (router-direct-case dir "moe-router-hexbits-upper" 4 4 2 "0x3F800000")
+    (router-direct-case dir "moe-router-hex9" 4 4 2 "0x3f80000")
+    (router-direct-case dir "moe-router-hexunder-a" 4 4 2 "0xfp-200")
+    (router-direct-case dir "moe-router-hexunder-e" 4 4 2 "0x0ep-200")
+    (let* ((q (fresh-moe dir "moe-route-scale")) (path (at q 0)) (lg (add! path (c/DT-F32) 40)))
+      (check-oracle! path "moe-route-scale" "MOE_ROUTER_TOPK" (run (at q 1) "MOE_ROUTER_TOPK" (list lg 10 4 2))))
+    ;; A router-backward launch failure drops its output tensor, so no
+    ;; tensor leaks past the error.
+    (let* ((q (fresh-moe dir "moe-router-bwd-leak")) (path (at q 0)) (st (at q 1))
+           (hs (router-direct path 4 4 2)))
+      (set-cfg! path 'launch-fails t)
+      (check! path "router backward launch fails"
+              (c/err-p (run-route-bwd path st hs 4 4 2 "0.01")))
+      (check! path "router backward frees its output" (= (len (db-get path 'slots nil)) 5))
+      (check! path "router backward fires its launch" (= (len (launches path)) 1)))
+    ;; Shutdown with live buffers: healthy frees the scratch and resets
+    ;; the state; poisoned skips the frees and still resets the state.
+    (shutdown-case dir "moe-shutdown-clean" nil 2 3)
+    (shutdown-case dir "moe-shutdown-poison" t 0 0)))
+
+(def- dstc-cases (dir) -> any (!io !fs !fs-ro !dyn)
+  (progn
+    (let* ((p (cat dir "/dstc-prepare")) (st (mock p nil)))
+      (check-oracle! p "dstc-prepare" "DSTC_PREPARE" (run st "DSTC_PREPARE" nil)))
+    (let* ((p (cat dir "/dstc-count-zero")) (st (mock p nil)))
+      (check-oracle! p "dstc-count-zero" "DSTC_COUNT" (run st "DSTC_COUNT" nil)))
+    ;; n8 decode shape.
+    (let* ((p (cat dir "/dstc-gu-n8")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (check-oracle! p "dstc-gu-n8" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 256 256 4 2)))
+    ;; n32 prefill shape.
+    (let* ((p (cat dir "/dstc-gu-n32")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 16384)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 128))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 128))
+           (inter (add! p (c/DT-BF16) 32768)))
+      (check-oracle! p "dstc-gu-n32" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 64 256 256 4 2)))
+    (let* ((p (cat dir "/dstc-gu-n32-mid")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 6144)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 48))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 48))
+           (inter (add! p (c/DT-BF16) 12288)))
+      (check-oracle! p "dstc-gu-n32-mid" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 24 256 256 4 2)))
+    ;; Split-K shape: D=2048, sparse pairs.
+    (let* ((p (cat dir "/dstc-gu-sk2")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 2048)) (pgu (add! p (c/DT-U32) 131072))
+           (sgu (add! p (c/DT-F32) 8192)) (ids (add! p (c/DT-I32) 1))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 1))
+           (inter (add! p (c/DT-BF16) 64)))
+      (check-oracle! p "dstc-gu-sk2" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 1 64 2048 4 1)))
+    ;; Bad dims, short slots, aliasing.
+    (let* ((p (cat dir "/dstc-gu-bad-I")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (check-oracle! p "dstc-gu-bad-I" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 200 256 4 2)))
+    (let* ((p (cat dir "/dstc-gu-bad-I96")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (check-oracle! p "dstc-gu-bad-I96" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 96 256 4 2)))
+    (let* ((p (cat dir "/dstc-gu-bad-D")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (check-oracle! p "dstc-gu-bad-D" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 256 200 4 2)))
+    (let* ((p (cat dir "/dstc-gu-size")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 16)) (pgu (add! p (c/DT-U32) 16))
+           (sgu (add! p (c/DT-F32) 16)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (check-oracle! p "dstc-gu-size" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 256 256 4 2)))
+    (let* ((p (cat dir "/dstc-gu-alias")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16)))
+      (check-oracle! p "dstc-gu-alias" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs x 8 256 256 4 2)))
+    ;; Down n8 and general any-I.
+    (let* ((p (cat dir "/dstc-dn-n8")) (st (mock p nil))
+           (inter (add! p (c/DT-BF16) 4096)) (pdn (add! p (c/DT-U32) 32768))
+           (sdn (add! p (c/DT-F32) 2048)) (ids (add! p (c/DT-I32) 16))
+           (wts (add! p (c/DT-F32) 16)) (offs (add! p (c/DT-I32) 5))
+           (pairs (add! p (c/DT-I32) 16)) (dtmp (add! p (c/DT-F32) 4096))
+           (out (add! p (c/DT-BF16) 2048)))
+      (check-oracle! p "dstc-dn-n8" "DSTC_MOE_DN" (run-dstc-dn p st inter pdn sdn ids wts offs pairs dtmp out 8 256 256 4 2)))
+    (let* ((p (cat dir "/dstc-dn-any")) (st (mock p nil))
+           (inter (add! p (c/DT-BF16) 12288)) (pdn (add! p (c/DT-U32) 98304))
+           (sdn (add! p (c/DT-F32) 6144)) (ids (add! p (c/DT-I32) 16))
+           (wts (add! p (c/DT-F32) 16)) (offs (add! p (c/DT-I32) 5))
+           (pairs (add! p (c/DT-I32) 16)) (dtmp (add! p (c/DT-F32) 4096))
+           (out (add! p (c/DT-BF16) 2048)))
+      (check-oracle! p "dstc-dn-any" "DSTC_MOE_DN" (run-dstc-dn p st inter pdn sdn ids wts offs pairs dtmp out 8 256 768 4 2)))
+    (let* ((p (cat dir "/dstc-dn-bad")) (st (mock p nil))
+           (inter (add! p (c/DT-BF16) 4096)) (pdn (add! p (c/DT-U32) 32768))
+           (sdn (add! p (c/DT-F32) 2048)) (ids (add! p (c/DT-I32) 16))
+           (wts (add! p (c/DT-F32) 16)) (offs (add! p (c/DT-I32) 5))
+           (pairs (add! p (c/DT-I32) 16)) (dtmp (add! p (c/DT-F32) 4096))
+           (out (add! p (c/DT-BF16) 2048)))
+      (check-oracle! p "dstc-dn-bad" "DSTC_MOE_DN" (run-dstc-dn p st inter pdn sdn ids wts offs pairs dtmp out 8 200 256 4 2)))
+    ;; Routing.
+    (let* ((p (cat dir "/dstc-route-ok")) (st (mock p nil))
+           (logits (add! p (c/DT-F32) 32)) (bias (add! p (c/DT-F32) 8))
+           (ids (add! p (c/DT-I32) 8)) (wts (add! p (c/DT-F32) 8)))
+      (check-oracle! p "dstc-route-ok" "DSTC_ROUTE" (run st "DSTC_ROUTE" (list logits bias ids wts 4 8 2 2 2 1 "1.0"))))
+    (let* ((p (cat dir "/dstc-route-bad")) (st (mock p nil))
+           (logits (add! p (c/DT-F32) 32)) (bias (add! p (c/DT-F32) 8))
+           (ids (add! p (c/DT-I32) 8)) (wts (add! p (c/DT-F32) 8)))
+      (check-oracle! p "dstc-route-bad-groups" "DSTC_ROUTE" (run st "DSTC_ROUTE" (list logits bias ids wts 4 8 3 2 2 1 "1.0")))
+      (check-oracle! p "dstc-route-bad-single-group" "DSTC_ROUTE" (run st "DSTC_ROUTE" (list logits bias ids wts 4 8 8 2 2 1 "1.0")))
+      (check-oracle! p "dstc-route-bad-rscale" "DSTC_ROUTE" (run st "DSTC_ROUTE" (list logits bias ids wts 4 8 2 2 2 1 "0")))
+      (let* ((small (add! p (c/DT-F32) 4)))
+        (check-oracle! p "dstc-route-size" "DSTC_ROUTE" (run st "DSTC_ROUTE" (list small bias ids wts 4 8 2 2 2 1 "1.0"))))
+      nil)
+    ;; Launch failure, capture refusal, console guard.
+    (let* ((p (cat dir "/dstc-launch-fails")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (set-cfg! p 'launch-fails t)
+      (check-contract! p "dstc-launch-fails" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 256 256 4 2)))
+    (let* ((p (cat dir "/dstc-capture")) (st (mock p nil))
+           (x (add! p (c/DT-BF16) 4096)) (pgu (add! p (c/DT-U32) 65536))
+           (sgu (add! p (c/DT-F32) 4096)) (ids (add! p (c/DT-I32) 16))
+           (offs (add! p (c/DT-I32) 5)) (pairs (add! p (c/DT-I32) 16))
+           (inter (add! p (c/DT-BF16) 4096)))
+      (set-cfg! p 'capturing t)
+      (check-oracle! p "dstc-capture" "DSTC_MOE_GU" (run-dstc-gu p st x pgu sgu ids offs pairs inter 8 256 256 4 2)))
+    (let* ((p (cat dir "/dstc-nocuda")) (st (mock p (list (cons 'cuda nil)))))
+      (check-oracle! p "dstc-nocuda" "DSTC_MOE_GU" (run st "DSTC_MOE_GU" (list 0 0 0 0 0 0 0 1 64 128 1 1))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !dyn)
+  (sh/with-temp-dir "cuda_moe_oracle_test"
+    (lambda ((d str)) -> i64
+      (progn
+        (db-write! (cat d "/checks") nil)
+        (main-cases d)
+        (dstc-cases d)
+        (let ((failed (db-get (cat d "/checks") 'failed nil))
+              (passed (db-get (cat d "/checks") 'passed 0)))
+          (if (null failed)
+            (progn (print (cat "PASS cuda_moe_oracle_test: " (str passed) " checks\n")) 0)
+            (progn (print (cat "FAIL cuda_moe_oracle_test: " (str passed)
+                               " passed, failures:"))
+                   (print failed)
+                   1)))))))

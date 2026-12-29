@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_moe
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_moe --lib-dir ext/ml/rt_aln/cuda_attn
 ;;; tests/ml/rt_aln/cuda/cuda_moe_test.aln -- Mock-driver tests for the Pure-Alien
 ;;; CUDA MoE, expert-parallel training and 2:4 sparse runtime.
 ;;;
@@ -17,7 +17,13 @@
 ;;; know, on handle 0, on a function, tensor or scratch buffer that is not
 ;;; live, on a fill or copy that leaves its buffer, on a block that is not
 ;;; one-dimensional, on a poisoned join while the flag of an earlier collective
-;;; is still set, and on any driver call after the session was poisoned.
+;;; is still set, and on any driver call after the session was poisoned. Internal
+;;; same-verb cleanup (`tensor-cleanup-free!`) may be called on a poisoned or
+;;; capturing session; the driver must then retain/park the memory (as C
+;;; `rt_cuda_free_dev` / `rt_cgraph_park_free` does) and must NOT call
+;;; `cuMemFree` to return memory to the device while GPU work may still be
+;;; running or capturing. Retained/parked memory must not be handed out again
+;;; while GPU work or a capture still uses it.
 ;;; Handles start at 2^60 and addresses at 2^62, so no path may assume that
 ;;; one fits a 61-bit fixnum.
 ;;;
@@ -211,7 +217,10 @@
 ;; Session flags, module state, tensors and scratch; the rest are driver calls.
 (def- mock-op (path op args) -> any (!io !fs !fs-ro !dyn)
   (progn
-    (if (driver-op-p op)
+    ;; Teardown frees reach the mock after a poison even though normal frees
+    ;; never do: the context blocks those, while tensor-cleanup-free! calls
+    ;; the driver directly the way rt_moe_drop does in C.
+    (if (and (driver-op-p op) (not (eq op 'rt-tensor-free!)))
       (must (cat "driver call on a poisoned session: " (str op)) (not (db-get path 'poisoned nil)))
       nil)
     (let ((f (if (or (driver-op-p op) (member op '(dist-preflight! dist-clear-preflight!))) (next-fault! path op) nil)))
@@ -1433,9 +1442,11 @@
       '((t 0) (t 1) (nil 0) (nil 1) (nil 2)))))
 
 ;; M1. A synchronization or synchronous copy that fails with a collective
-;; timeout keeps that code and its text, and one that poisoned the session
-;; says so. Any other failure is ERR_CUDA. The rows name the operation that
-;; fails, how many calls pass before it, and the text of this module.
+;; timeout keeps that code and keeps the session healthy. A failed stream
+;; synchronization poisons the session, the way rt_cuda_sync does in the
+;; C runtime, so it answers ERR_SESSION_POISONED. Any other copy failure
+;; is ERR_CUDA. The rows name the operation that fails, how many calls
+;; pass before it, and the text of this module.
 (def- case-sync-codes (dir) -> any (!io !fs !fs-ro !dyn)
   (c/map-list
     (lambda (row)
@@ -1446,12 +1457,14 @@
                  (args (if ep (at q 1)
                          (append (add-all! path (list (list (c/DT-F32) 1024) (list (c/DT-I32) 5) (list (c/DT-F32) 131072) (list (c/DT-F32) 65536)))
                                  (list 8 4 128 128))))
+                 (syncp (eq (at row 2) 'cu-stream-sync!))
+                 (want (if (and syncp (not (equal code "ERR_DIST_TIMEOUT"))) "ERR_SESSION_POISONED" code))
                  (before (live-count path)))
             (if (eq (at row 2) 'cu-read-i32s) nil
               (queue-read! path (if ep (ep-counts 4 128 128 2 8) (list 0 2 4 6 8))))
             (plan-faults! path (at row 2) (append (c/map-list (lambda (i) nil) (c/iota (at row 3))) (list (list code "driver text"))))
             (expect-err! path name (run (at q 0) (if ep "MOE_EP_FORWARD" "MOE_GROUPED_GEMM_F32") args)
-                         code (if (equal code "ERR_DIST_TIMEOUT") "driver text" (at row 4)))
+                         want (if (equal code "ERR_DIST_TIMEOUT") "driver text" (at row 4)))
             (check! path (cat name " fired") (faults-used-p path))
             (check! path (cat name " joins its peers")
                     (equal (c/map-list (lambda (x) (at x 1)) (keep-joins (exchanges path))) (at row 5)))
@@ -1479,6 +1492,54 @@
     (expect-err! path "an earlier error outlives a timeout" (run st "MOE_ROUTER_TOPK" (list x 9 4 2)) "ERR_INVALID_ARG"
                  "MoE tensor dtype, device, or size mismatch")
     (check! path "an earlier error synchronizes" (faults-used-p path))))
+
+;; A failed completion synchronization poisons the session and wins over an
+;; earlier verb error, launch or bad argument, the way rt_moe_finish does
+;; in C. The next verb on the dead session answers the same code.
+(def- case-sync-override (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/sync-launch")) (st (mock path nil)) (x (add! path (c/DT-F32) 16)))
+    (set-cfg! path 'launch-fails t)
+    (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+    (expect-err! path "launch plus sync poisons" (run st "MOE_ROUTER_TOPK" (list x 4 4 2)) "ERR_SESSION_POISONED" "MoE completion failed")
+    (check! path "launch plus sync fired" (faults-used-p path))
+    (check! path "launch plus sync poisoned" (db-get path 'poisoned nil))
+    (expect-err! path "next verb after launch sync" (run st "MOE_ROUTER_TOPK" (list x 4 4 2)) "ERR_SESSION_POISONED" "session is poisoned"))
+  (let* ((path (cat dir "/sync-badarg")) (st (mock path nil)) (x (add! path (c/DT-F32) 16)))
+    (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+    (expect-err! path "bad arg plus sync poisons" (run st "MOE_ROUTER_TOPK" (list x 9 4 2)) "ERR_SESSION_POISONED" "MoE completion failed")
+    (check! path "bad arg plus sync fired" (faults-used-p path))
+    (check! path "bad arg plus sync poisoned" (db-get path 'poisoned nil))
+    (expect-err! path "next verb after bad-arg sync" (run st "MOE_ROUTER_TOPK" (list x 4 4 2)) "ERR_SESSION_POISONED" "session is poisoned")))
+
+;; Every output and internal tensor of the aborting verb is freed exactly
+;; once even when the session is poisoned inside a failed offset or
+;; completion synchronization, the way rt_moe_drop does in C. A whole
+;; layer with its first sync failing leaves only its four inputs live.
+(def- case-forward-cleanup (dir) -> any (!io !fs !fs-ro !dyn)
+  (let* ((path (cat dir "/forward-cleanup")) (st (mock path nil))
+         (hs (add-all! path (list (list (c/DT-F32) 512) (list (c/DT-F32) 16) (list (c/DT-F32) 131072) (list (c/DT-F32) 65536)))))
+    (check! path "forward starts with four live" (= (live-count path) 4))
+    (plan-faults! path 'cu-stream-sync! (list (list "ERR_CUDA" "driver text")))
+    (expect-err! path "forward offset sync poisons" (run st "MOE_FORWARD" (append (list "f32") hs (list 4 4 2 128 128))) "ERR_SESSION_POISONED" "MoE offset synchronization failed")
+    (check! path "forward sync fired" (faults-used-p path))
+    (check! path "forward is poisoned" (db-get path 'poisoned nil))
+    (check! path "forward leaves four live" (= (live-count path) 4))
+    (expect-err! path "next verb after forward" (run st "MOE_ROUTER_TOPK" (list (at hs 1) 4 4 2)) "ERR_SESSION_POISONED" "session is poisoned"))
+  (let* ((path (cat dir "/forward-driver-poison")) (st (mock path nil))
+         (hs (add-all! path (list (list (c/DT-F32) 512) (list (c/DT-F32) 16) (list (c/DT-F32) 131072) (list (c/DT-F32) 65536)))))
+    (plan-faults! path 'cu-stream-sync! (list (list "ERR_SESSION_POISONED" "driver text")))
+    (expect-err! path "forward driver poison inside sync" (run st "MOE_FORWARD" (append (list "f32") hs (list 4 4 2 128 128))) "ERR_SESSION_POISONED" "MoE offset synchronization failed")
+    (check! path "forward driver sync fired" (faults-used-p path))
+    (check! path "forward driver is poisoned" (db-get path 'poisoned nil))
+    (check! path "forward driver leaves four live" (= (live-count path) 4))
+    (expect-err! path "next verb after driver poison" (run st "MOE_ROUTER_TOPK" (list (at hs 1) 4 4 2)) "ERR_SESSION_POISONED" "session is poisoned"))
+  (let* ((path (cat dir "/route-driver-poison")) (st (mock path nil)) (x (add! path (c/DT-F32) 16)))
+    (plan-faults! path 'cu-stream-sync! (list (list "ERR_SESSION_POISONED" "driver text")))
+    (expect-err! path "route driver poison inside sync" (run st "MOE_ROUTER_TOPK" (list x 4 4 2)) "ERR_SESSION_POISONED" "MoE completion failed")
+    (check! path "route driver sync fired" (faults-used-p path))
+    (check! path "route driver is poisoned" (db-get path 'poisoned nil))
+    (check! path "route driver leaves one live" (= (live-count path) 1))
+    (expect-err! path "next verb after route driver poison" (run st "MOE_ROUTER_TOPK" (list x 4 4 2)) "ERR_SESSION_POISONED" "session is poisoned")))
 
 ;; M3. Pinning capture slots on a poisoned session is an error, with and
 ;; without the operation in the driver, and never reaches the driver. A verb
@@ -1710,7 +1771,7 @@
     (moe "fill" 3 "t26+262144 131072")
     (moe "fill" 4 "t27+131072 65536")
     (moe "moe_unperm_bwd_f32x4" 0 "t2 t11 t8 t4 t14 t15 8 2 128")
-    (moe "moe_router_bwd" 0 "t5 t3 t4 t6 t4 t16 4 4 2 0.00125")
+    (moe "moe_router_bwd" 0 "t5 t3 t4 t6 t4 t16 4 4 2 0.0012499999720603228")
     (moe "gemm" 0 "t17 t19 t23 (2 256 128 nil t 1.0 0.0)")
     (moe "gemm" 1 "t17+1024 t19+131072 t23+2048 (2 256 128 nil t 1.0 0.0)")
     (moe "moe_swiglu_f32" 0 "t23 t24 1024 128")
@@ -1836,6 +1897,8 @@
     (case-loaders dir)
     (case-sync-codes dir)
     (case-sync-order dir)
+    (case-sync-override dir)
+    (case-forward-cleanup dir)
     (case-capture dir)
     (case-load-once dir)
     (case-alias dir)

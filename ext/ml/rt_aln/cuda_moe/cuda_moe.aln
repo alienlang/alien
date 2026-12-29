@@ -21,6 +21,7 @@
 (module cuda_moe
   (import cuda_moe_ctx :as c)
   (import cuda_moe_serving :as s)
+  (import cuda_attn_ctx :as a)
   (export cuda-moe-verb-names cuda-moe-try-dispatch cuda-moe-register-verbs!
           cuda-moe-shutdown! cuda-moe-verb-tag cuda-moe-verb-p
           moe-verb-names ep8-verb-names)
@@ -172,13 +173,11 @@
           (progn (moe-drop-slots! st acc) r)
           (moe-alloc-go! st (cdr specs) (cons (cdr r) acc))))))
 
-  ;; Releases tensors by slot, skipping absent ones.
+  ;; Releases tensors by slot, skipping absent ones. Cleanup frees bypass the
+  ;; poison guard, so a session poisoned by a failed synchronization (inside
+  ;; the driver or here) still drops every tensor the aborting verb owned.
   (def- (moe-drop-slots! rt !e :where (c/MoeDriver rt !e)) ((st rt) (slots any)) -> any !e
-    (or (c/bad-each (lambda (s) (progn (if s (c/tensor-free! st (c/slot-handle s)) nil) (c/ok-result nil))) slots) (c/ok-result nil)))
-
-  ;; Releases tensors by handle.
-  (def- (moe-drop-handles! rt !e :where (c/MoeDriver rt !e)) ((st rt) (hs any)) -> any !e
-    (or (c/bad-each (lambda (h) (progn (c/tensor-free! st h) (c/ok-result nil))) hs) (c/ok-result nil)))
+    (or (c/bad-each (lambda (s) (progn (if s (c/tensor-cleanup-free! st (c/slot-handle s)) nil) (c/ok-result nil))) slots) (c/ok-result nil)))
 
   ;; Router shape: experts and top-k are small, tokens may be zero.
   (def- moe-route-shape-p (tokens experts topk) -> any
@@ -224,7 +223,8 @@
         (let* ((dev (cdr outs))
                (p (c/map-list c/slot-dev-ptr dev))
                (scale (if (and (> tt 0) (> kk 0))
-                        (f64/ (f64 ee) (f64* (f64 tt) (f64* (f64 tt) (f64 kk))))
+                        (a/f32-of (f64/ (f64 ee)
+                                         (f64* (f64 tt) (f64* (f64 tt) (f64 kk)))))
                         0.0))
                (r (or (c/bad (moe-ensure! st)) (c/bad (if (= (* ee 4) 0) (c/ok-result "")
                                 (let ((z (c/memset! st (at p 3) (* ee 4))))
@@ -363,8 +363,8 @@
           (moe-err slots)
           (let* ((outs (moe-alloc-all! st (list (list (c/DT-F32) (* tt ee)))))
                  (scale (if (and (> tt 0) (> kk 0))
-                          (f64/ (f64* aux (f64 ee))
-                                (f64* (f64 tt) (f64* (f64 tt) (f64 kk))))
+                          (a/f32-of (f64/ (f64* aux (f64 ee))
+                                           (f64* (f64 tt) (f64* (f64 tt) (f64 kk)))))
                           0.0)))
             (if (c/err-p outs)
               outs
@@ -394,7 +394,8 @@
                             (c/read-i32s st (c/slot-dev-ptr s) (+ experts 1)))))
                   (cond
                     ((c/err-p sync)
-                     (c/sync-err st sync "MoE offset synchronization failed"))
+                     (progn (moe-sync-poison! st sync)
+                            (c/sync-err st sync "MoE offset synchronization failed")))
                     ((c/err-p r) (c/sync-err st r "MoE offset copy failed"))
                     ((or (not (= (at (cdr r) 0) 0))
                          (not (= (at (cdr r) experts) rows)))
@@ -1135,20 +1136,49 @@
                                   (if route route nil)))
       done))
 
+  ;; Poisons the session when a C-style stream synchronization fails, the
+  ;; way rt_cuda_sync does in the C runtime: a collective timeout keeps the
+  ;; session healthy so the caller may retry, anything else poisons it.
+  (def- (moe-sync-poison! rt !e :where (c/MoeDriver rt !e)) ((st rt) (r any)) -> any !e
+    (if (or (equal (c/rterr-code (cdr r)) "ERR_DIST_TIMEOUT")
+            (c/rt-poisoned-p st))
+      nil
+      (c/rt-poison! st)))
+
   ;; Completion: poison wins, then a synchronization every verb pays so the
-  ;; next call can't recycle a released allocation on another stream. An
-  ;; earlier error keeps its own message, and a collective timeout or a
-  ;; poisoned session keeps its code.
+  ;; next call can't recycle a released allocation on another stream. Every
+  ;; failed synchronization except a healthy timeout poisons the session.
+  ;; A failure poisons inside the sync, the way rt_cuda_sync does in the C
+  ;; runtime, and answers ERR_SESSION_POISONED even when the verb had
+  ;; already failed, so a dead session never hides behind the earlier error.
+  ;; The poison flag is read before the timeout code: a wait that timed out
+  ;; and whose drain then failed to settle poisons while returning
+  ;; ERR_DIST_TIMEOUT, and the caller sees ERR_SESSION_POISONED. A
+  ;; collective timeout that did not poison keeps its code and leaves the
+  ;; session healthy. Returns (done sync): moe-answer! drops the outputs
+  ;; through the cleanup free path, which succeeds after the poison, the
+  ;; way rt_moe_drop does in C.
   (def- (moe-finish! rt !e :where (c/MoeDriver rt !e)) ((st rt) (r any)) -> any !e
     (cond
       ((c/rt-poisoned-p st)
-       (if (c/ok-p r)
-         (c/err-result "ERR_SESSION_POISONED" "session is poisoned")
-         r))
+       (list (if (c/ok-p r)
+                 (c/err-result "ERR_SESSION_POISONED" "session is poisoned")
+                 r)
+             nil))
       (t (let ((sync (c/stream-sync! st)))
-           (if (and (c/err-p sync) (or (c/ok-p r) (c/rt-poisoned-p st)))
-             (c/sync-err st sync "MoE completion failed")
-             r)))))
+           (list (if (c/err-p sync)
+                     (let ((code (c/rterr-code (cdr sync))))
+                       (cond ((or (c/rt-poisoned-p st) (equal code "ERR_SESSION_POISONED"))
+                              (progn (if (and (equal code "ERR_SESSION_POISONED") (not (c/rt-poisoned-p st)))
+                                         (c/rt-poison! st)
+                                         nil)
+                                     (c/err-result "ERR_SESSION_POISONED" "MoE completion failed")))
+                             ((equal code "ERR_DIST_TIMEOUT")
+                              (if (c/ok-p r) (c/sync-err st sync "MoE completion failed") r))
+                             (t (progn (moe-sync-poison! st sync)
+                                       (c/err-result "ERR_SESSION_POISONED" "MoE completion failed")))))
+                     r)
+                 sync)))))
 
   ;; Aborts the communicator of a group, so its peers fail instead of waiting
   ;; for this rank. A driver without this operation leaves them to their
@@ -1174,14 +1204,138 @@
         (t (c/dist-join-poisoned! st (list (cons 'group-id pg-id)
                                            (cons 'seq next)))))))
 
-  ;; The auxiliary scalar, which may spell a non-finite value: that parses,
-  ;; then fails the router-backward check rather than the parse.
+  ;; Case-insensitive ASCII equality of two strings the same length.
+  (def- moe-ci-eq-p (a b) -> any
+    (if (or (not (= (len a) (len b))) (< (len a) 0))
+      nil
+      (moe-ci-eq-go a b 0 (len a))))
+
+  ;; Bytes from i on, skipping case. The loop ends proved.
+  (def- moe-ci-eq-go (a b i n) -> any
+    (if (= i n)
+      t
+      (let* ((ca (byte a i)) (cb (byte b i))
+             (la (if (and (>= ca 65) (<= ca 90)) (+ ca 32) ca))
+             (lb (if (and (>= cb 65) (<= cb 90)) (+ cb 32) cb)))
+        (if (= la lb) (moe-ci-eq-go a b (+ i 1) n) nil))))
+
+  ;; True when tok spells a non-finite value the way strtof does: an
+  ;; optional sign, then nan, inf or infinity case-insensitively, with an
+  ;; optional parenthesised tail for nan carrying only word characters.
+  ;; This check only tells a spelled infinity or not-a-number apart from
+  ;; a numeric overflow. Numbers are parsed by a/parse-f32 (canonical
+  ;; single-rounding binary32), never by a local decimal scan.
+  (def- moe-nonfinite-spelled-p (tok) -> any
+    (let* ((n (len tok))
+           (s0 (if (> n 0) (byte tok 0) 0))
+           (start (if (or (= s0 43) (= s0 45)) 1 0))
+           (body (if (> n start) (sub tok start n) "")))
+      (or (moe-ci-eq-p body "nan")
+          (moe-nan-tail-p body)
+          (moe-ci-eq-p body "inf")
+          (moe-ci-eq-p body "infinity"))))
+
+  ;; True for a nan whose parenthesised tail holds only [A-Za-z0-9_] or is
+  ;; empty, as strtof and cuda_attn_ctx special-float allow. A dash in the
+  ;; payload (nan(a-b)) is not a word character, so it is a parse failure.
+  (def- moe-nan-tail-p (tok) -> any
+    (let ((n (len tok)))
+      (and (>= n 5)
+           (moe-ci-eq-p (sub tok 0 3) "nan")
+           (= (byte tok 3) 40)
+           (= (byte tok (- n 1)) 41)
+           (moe-word-p tok 4 (- n 1)))))
+
+  ;; True when tok[i..end) holds only letters, digits and underscores.
+  (def- moe-word-p (tok i end) -> any
+    (if (>= i end)
+      t
+      (let ((b (byte tok i)))
+        (if (or (and (>= b 48) (<= b 57))
+                (= b 95)
+                (and (>= (u64-or b 32) 97) (<= (u64-or b 32) 122)))
+          (moe-word-p tok (+ i 1) end)
+          nil))))
+
+  ;; True when the token mantissa has a nonzero hex or decimal digit. A
+  ;; zero mantissa is a true zero even with an exponent, while a nonzero
+  ;; mantissa that parsed to zero has underflowed past the least subnormal.
+  ;; Used only when the canonical parser already returned zero.
+  (def- moe-nonzero-mantissa-p (tok) -> any
+    (moe-nonzero-scan tok 0 (len tok) (moe-hex-prefix-p tok) nil))
+
+  ;; True when tok carries a 0x hex prefix after an optional sign.
+  (def- moe-hex-prefix-p (tok) -> any
+    (let* ((n (len tok))
+           (s0 (if (> n 0) (byte tok 0) 0))
+           (i (if (or (= s0 43) (= s0 45)) 1 0)))
+      (and (> n (+ i 1))
+           (= (byte tok i) 48)
+           (or (= (byte tok (+ i 1)) 120) (= (byte tok (+ i 1)) 88)))))
+
+  ;; Scans to the exponent, remembering whether a digit was nonzero. A
+  ;; hexadecimal token ends its mantissa at p, a decimal one at e.
+  (def- moe-nonzero-scan (tok i n hex seen) -> any
+    (cond ((>= i n) seen)
+          ((and hex (or (= (byte tok i) 112) (= (byte tok i) 80))) seen)
+          ((and (not hex) (or (= (byte tok i) 101) (= (byte tok i) 69))) seen)
+          (t (let ((b (byte tok i)))
+               (moe-nonzero-scan tok (+ i 1) n hex
+                                 (or seen
+                                     (and (>= b 49) (<= b 57))
+                                     (and hex
+                                          (or (and (>= b 97) (<= b 102))
+                                              (and (>= b 65) (<= b 70))))))))))
+
+  ;; Value of one hexadecimal digit, or -1 for another byte.
+  (def- moe-hex-val (b) -> any
+    (cond ((and (>= b 48) (<= b 57)) (- b 48))
+          ((and (>= b 97) (<= b 102)) (- b 87))
+          ((and (>= b 65) (<= b 70)) (- b 55))
+          (t -1)))
+
+  ;; The binary32 bits of a full-width hex token (0x plus 8 hex digits),
+  ;; or nil for any other token. This mirrors the leaf fast path in
+  ;; rt_common_leaves: 0x3f800000 is 1.0, while 0x1p3 is a hex float.
+  (def- moe-aux-bits (tok) -> any
+    (if (and (= (len tok) 10)
+             (= (byte tok 0) 48)
+             (or (= (byte tok 1) 120) (= (byte tok 1) 88)))
+      (moe-bits-go tok 2 10 0)
+      nil))
+
+  ;; Accumulates eight hex digits into bits, or nil on a bad digit.
+  (def- moe-bits-go (tok i n acc) -> any
+    (if (>= i n)
+      acc
+      (let ((d (moe-hex-val (byte tok i))))
+        (if (< d 0)
+          nil
+          (moe-bits-go tok (+ i 1) n (+ (* acc 16) d))))))
+
+  ;; The auxiliary scalar as rt_parse_scalar_val sees it for DT_F32.
+  ;; A full-width hex token is its own bits; every other token is parsed
+  ;; once by the canonical a/parse-f32 (single rounding to binary32, hex
+  ;; floats and nan payloads included). A malformed token, a numeric
+  ;; overflow to infinity, or a nonzero mantissa rounding to zero is a
+  ;; parse failure. A spelled non-finite value parses, then fails the
+  ;; router-backward finiteness check instead.
   (def- moe-aux (tok) -> any
-    (cond ((c/parse-f64 tok) (list (c/parse-f64 tok) t))
-          ((or (equal tok "nan") (equal tok "inf") (equal tok "-inf")
-               (equal tok "+inf") (equal tok "NaN") (equal tok "Inf"))
-           (list 0.0 nil))
-          (t nil)))
+    (let ((bits (moe-aux-bits tok)))
+      (if (null bits)
+        (let ((v (a/parse-f32 tok)))
+          (cond ((null v) nil)
+                ((a/f32-finite-p v)
+                 (if (and (f64= v 0.0) (moe-nonzero-mantissa-p tok))
+                   nil
+                   (list v t)))
+                (t (if (moe-nonfinite-spelled-p tok)
+                       (list 0.0 nil)
+                       nil))))
+        (let ((v (f32-bits->f64 bits)))
+          (if (a/f32-finite-p v)
+            (list v t)
+            (list 0.0 nil))))))
 
   ;; Handles and shape for a standard verb, all or nothing. Handles must be
   ;; nonzero on the wire even where the kernel would accept null internally.
@@ -1224,11 +1378,14 @@
                                          (at sh 2) (at sh 3))))))
           (moe-answer! st r)))))
 
-  ;; Synchronizes and turns output slots into the handle payload.
+  ;; Turns the completion into the handle payload. Outputs are dropped
+  ;; through the cleanup free path after a failed synchronization has
+  ;; poisoned the session, matching the C dispatch tail.
   (def- (moe-answer! rt !e :where (c/MoeDriver rt !e)) ((st rt) (r any)) -> any !e
-    (let ((done (moe-finish! st r)))
+    (let* ((f (moe-finish! st r)) (done (at f 0)))
       (if (c/err-p done)
-        (progn (if (c/ok-p r) (moe-drop-slots! st (cdr r)) nil) done)
+        (progn (if (c/ok-p r) (moe-drop-slots! st (cdr r)) nil)
+               done)
         (c/ok-result (c/join-ints (c/map-list c/slot-handle (cdr r)))))))
 
   ;; Verb table: operation, inputs, shape fields, outputs and dtype.
