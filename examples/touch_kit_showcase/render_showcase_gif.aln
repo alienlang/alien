@@ -892,10 +892,10 @@
                                           "--out-obj" layout-o) ""))
              (_layout (need (= (at layout-r 0) 0) (cat "am_layout_leaf_s compile failed:\n" (at layout-r 2))))
              (df-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt
-                                      "-Os" "--verify-ir" "--file" (cat core "/am_reload_leaf_s.als")
+                                      (layout-build/opt-flag (cat core "/am_reload_leaf_s.als")) "--verify-ir" "--file" (cat core "/am_reload_leaf_s.als")
                                       "--out-obj" delta-o) ""))
              (_dfok (need (= (at df-r 0) 0) (cat "am_reload_leaf_s compile failed:\n" (at df-r 2))))
-             (hf-r (sh/exec-cmd (layout-build/args root (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt "-O2"
+             (hf-r (sh/exec-cmd (layout-build/args root (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt (layout-build/opt-flag (cat core "/am_reload_s.als"))
                                       "--verify-ir" "--file" (cat core "/am_reload_s.als") "--out-obj" reload-o)) ""))
              (_hfok (need (= (at hf-r 0) 0) (cat "am_reload_s compile failed:\n" (at hf-r 2))))
              (vf-r (sh/exec-cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" htgt

@@ -46,7 +46,7 @@
                                         "am_codec_leaf_s" "am_ambp_stream" "am_reload_s" "am_reload_auth_s")) "ext/touch/core/")
                     ((member name (list "am_native_service" "am_runtime_leaf_s")) "ext/touch/core/")
                     (t "lib/touch/"))))
-    (run (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" target (if (or (equal name "am_codec_leaf_s") (equal name "am_rt_leaf_s")) "-Os" opt) "--verify-ir" "--file"
+    (run (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" target (if (or (equal name "am_codec_leaf_s") (equal name "am_rt_leaf_s") (equal name "am_reload_leaf_s") (equal name "am_reload_s") (equal name "am_reload_auth_s")) (layout-build/opt-flag (cat name ".als")) opt) "--verify-ir" "--file"
                        (cat root name (if (member name '("am_layout_leaf_s" "am_native_service" "am_reload_leaf_s" "am_rt_leaf_s" "am_vm_leaf_s" "am_codec_leaf_s" "am_reconcile_leaf_s" "am_runtime_leaf_s" "am_ambp_stream" "am_reload_s"
                                                          "am_reload_auth_s")) ".als" ".aln")) "--out-obj" obj)))
     obj))
@@ -76,9 +76,9 @@
               (fx>= (string-find syms "am_dev_tape_" 0) 0) (fx>= (string-find syms "am_app_hot_reload" 0) 0))
         (error "AOT-only symbol audit failed: missing vtable or forbidden VM/reload/tape symbol") nil))
     (expect (list aot) "[PASS] C11 AOT-ONLY native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")
-    (run (append common ambc-bridge (list (cadr hosts) (leaf dir target "-O2" "am_reload_s") (leaf dir target "-O2" "am_reload_auth_s")
+    (run (append common ambc-bridge (list (cadr hosts) (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_s.als") "am_reload_s") (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als") "am_reload_auth_s")
                               (leaf dir target opt "am_core_reload_leaf_s")
-                              (leaf dir target "-Os" "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
+                              (leaf dir target (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "am_reload_leaf_s") (leaf dir target opt "am_vm_leaf_s")
                               "-lm" "-lpthread" "-o" vm)))
     (expect (list vm (cat app "/vm/app.ambc")) "[PASS] AMBC native mock V17 (+ shared web_v17 AOT engine): mount and 36 committed inputs")))
 

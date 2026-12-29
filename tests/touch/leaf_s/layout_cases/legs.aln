@@ -69,7 +69,7 @@
     (if (null stems) nil
       (let ((obj (cat dir "/" (car stems) ".o")))
         (oa/need-absent (list obj))
-        (need-run (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
+        (need-run (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" target (layout-build/opt-flag (cat "ext/touch/core/" (car stems) ".als")) "--verify-ir"
                         "--file" (cat "ext/touch/core/" (car stems) ".als") "--out-obj" obj)) 0)
         (need-written (list obj))
         (cons obj (reload-hosts (cdr stems) target dir)))))

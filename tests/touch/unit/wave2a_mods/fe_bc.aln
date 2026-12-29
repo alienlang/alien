@@ -12,7 +12,7 @@
 
   ;; Compile a dev-only reload object that calls the C runtime.
   (def- reload-obj ((tgt str) (stem str) (obj str)) -> (list any) !exec
-    (sys-exec (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+    (sys-exec (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag (cat "ext/touch/core/" stem ".als")) "--verify-ir"
                                            "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj)) ""))
 
   ;; Compile the Pure-Alien VM driver and Typed Alien-S leaves, then run.

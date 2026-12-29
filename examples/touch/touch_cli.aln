@@ -484,9 +484,9 @@
                                     "--android-api" "29" "-O2" "--verify-ir"
                                     "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
                          (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                                    "--android-api" "29" "-Os" "--verify-ir"
+                                    "--android-api" "29" (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir"
                                     "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
-                         (run (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29" "-O2"
+                         (run (layout-build/args "." (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android" "--android-api" "29" (layout-build/opt-flag "ext/touch/core/am_reload_s.als")
                                     "--verify-ir" "--file" "ext/touch/core/am_reload_s.als" "--out-obj" reload-o)))))))
          (args
            (append (list cc "-shared" "-fPIC" "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"

@@ -830,7 +830,7 @@
 (def- reload-host-cmd ((tgt (list str)) (stem str) (obj str)) -> (list str)
   (layout-build/args "."
     (append (list "build/alien" "--alien-s" "--hidden") tgt
-            (list "-O2" "--verify-ir" "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj))))
+            (list (layout-build/opt-flag (cat "ext/touch/core/" stem ".als")) "--verify-ir" "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj))))
 
 ;; Leaf objects of a from-scratch build in `d`.
 (def- full-leaf-objs ((d str) (release bool)) -> (list str)
@@ -1689,7 +1689,7 @@
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
                  "alien-s am_core_reload_leaf_s ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o)
+                       (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o)
                  "alien-s AMDP leaf ios arm64")
       (must-exec (reload-host-cmd (list "--target" "aarch64-apple-ios" "--minos" "17.0") "am_reload_s" reload-o)
                  "alien-s am_reload_s ios arm64")
@@ -1796,7 +1796,7 @@
          (rl-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
          (delta-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
+                          (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
          (an-cmd (list "build/alien" "--alien-s" "--hidden" "--allow-fp-simd" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_abi.als" "--out-obj" an-o))
          (layout-cmd (kernel-cmd "aarch64-apple-ios" "layout" layout-o))

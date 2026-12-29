@@ -62,9 +62,9 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
      `-Os --file ext/touch/core/am_reload_leaf_s.als --out-obj /tmp/am_reload_leaf_s.o`.
    - `am_reload_s.o` and `am_reload_auth_s.o` for dev builds only. They use the layouts in `am_layouts.als` and call
      the C runtime, so put `build/alien-run --lib-dir lib ext/touch/core/compile_layout.aln ext/touch/core/am_layouts.als`
-     in front of the command above and add
+     in front of the command above, use `-Os` in place of `-O2`, and add
      `--allow-extern-c --file ext/touch/core/am_reload_s.als --out-obj /tmp/am_reload_s.o`. Do the same for
-     `am_reload_auth_s`.
+     `am_reload_auth_s`. Like `am_reload_leaf_s.o`, both build at `-Os`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
    - `am_uikit_node_index.o` and `am_native_service.o`, from `ext/touch/ios/am_uikit_node_index.als` and

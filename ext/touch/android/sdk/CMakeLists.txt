@@ -60,9 +60,9 @@ function(am_object key stem dir)
         endif()
         set(obj "${CMAKE_CURRENT_BINARY_DIR}/${stem}.o")
         set(deps "${src}" "${ALIEN_COMPILER}")
-        # The value runtime is the largest leaf and is built for size everywhere.
+        # The value runtime is the largest leaf and is built for size everywhere. The reload is a dev-only tool built for size too.
         set(opt -O2)
-        if(stem MATCHES "^am_(ambp_stream|codec_leaf_s|rt_leaf_s)$") # -O2 is slower for the codec, see opt-flag in layout_build.aln.
+        if(stem MATCHES "^am_(ambp_stream|codec_leaf_s|rt_leaf_s|reload_leaf_s|reload_s|reload_auth_s)$") # -O2 is slower for the codec, see opt-flag in layout_build.aln.
             set(opt -Os)
         endif()
         set(flags --alien-s --hidden ${opt} --verify-ir ${ARGN})

@@ -59,9 +59,9 @@
         (vec "ext/touch/core/am_reconcile_leaf_s.als" "am_reconcile_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_runtime_leaf_s.als" "am_runtime_leaf_s" (list "--hidden" "-O2"))
         (vec "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload_leaf_s" (list "--hidden" "-O2"))
-        (vec "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s" (list "--hidden" "-Os"))
-        (vec "ext/touch/core/am_reload_s.als" "am_reload_s" (list "--hidden" "-O2"))
-        (vec "ext/touch/core/am_reload_auth_s.als" "am_reload_auth_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s" (list "--hidden" (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als")))
+        (vec "ext/touch/core/am_reload_s.als" "am_reload_s" (list "--hidden" (layout-build/opt-flag "ext/touch/core/am_reload_s.als")))
+        (vec "ext/touch/core/am_reload_auth_s.als" "am_reload_auth_s" (list "--hidden" (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als")))
         (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/android/am_android_leaf_s.aln" "am_android_leaf_s" (list "--hidden" "--allow-static-mut" "-O2"))))
 

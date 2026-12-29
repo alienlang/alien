@@ -445,7 +445,8 @@
 (def- leaf-objs ((dir str) (htgt str) (opt str) (leaves (list str))) -> (list str) !exec
   (if (null leaves) nil
     (let* ((obj (cat dir "/" (sh/basename (car leaves)) ".o"))
-           (r (sh/exec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" htgt opt "--verify-ir"
+           (lvl (if (or (s/ends-with (car leaves) "/am_reload_s.als") (s/ends-with (car leaves) "/am_reload_leaf_s.als") (s/ends-with (car leaves) "/am_reload_auth_s.als")) (layout-build/opt-flag (car leaves)) opt))
+           (r (sh/exec-cmd (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" htgt lvl "--verify-ir"
                                  "--file" (car leaves) "--out-obj" obj)) "")))
       (require (at r 2) (= (at r 0) 0))
       (cons obj (leaf-objs dir htgt opt (cdr leaves))))))

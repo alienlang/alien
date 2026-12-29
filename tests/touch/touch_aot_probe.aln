@@ -90,17 +90,17 @@
                        "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj" lay-o)))
            (f6 (if with-reload
                  (run-step quiet "am_reload_leaf_s build"
-                   (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                   (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir"
                          "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
                  0))
            (fh (if with-reload
                  (run-step quiet "am_reload_s build"
-                   (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                   (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag "ext/touch/core/am_reload_s.als") "--verify-ir"
                          "--file" "ext/touch/core/am_reload_s.als" "--out-obj" (car (reload-host-objs delta-o)))))
                  0))
            (fa (if with-reload
                  (run-step quiet "am_reload_auth_s build"
-                   (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                   (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als") "--verify-ir"
                          "--file" "ext/touch/core/am_reload_auth_s.als" "--out-obj" (car (cdr (reload-host-objs delta-o))))))
                  0))
            (f7 (run-step quiet "am_vm_leaf_s build"

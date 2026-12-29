@@ -420,10 +420,13 @@
             "--file" "bench/touch/edit_reload_host.aln" "--out-obj" host-o)
       "compile edit_reload_host")
     (let ((leaves (build-reload-leaves work-dir tgt
-                    '(("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2") ("am_core_reload" "lib/touch" "-O2")
-                      ("am_layout" "ext/touch/core" "-O2") ("am_reload" "ext/touch/core" "-Os") ("am_reload_s" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
-                      ("am_vm" "ext/touch/core" "-O2") ("am_rt" "ext/touch/core" "-Os") ("am_codec" "ext/touch/core" "-Os") ("am_runtime" "ext/touch/core" "-O2")
-                      ("am_ambp_stream" "ext/touch/core" "-Os")) nil)))
+                    (list (list "am_core" "lib/touch" "-O2") (list "am_core_aot" "lib/touch" "-O2") (list "am_core_reload" "lib/touch" "-O2")
+                      (list "am_layout" "ext/touch/core" "-O2")
+                      (list "am_reload" "ext/touch/core" (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als"))
+                      (list "am_reload_s" "ext/touch/core" (layout-build/opt-flag "ext/touch/core/am_reload_s.als"))
+                      (list "am_reconcile" "ext/touch/core" "-O2")
+                      (list "am_vm" "ext/touch/core" "-O2") (list "am_rt" "ext/touch/core" "-Os") (list "am_codec" "ext/touch/core" "-Os")
+                      (list "am_runtime" "ext/touch/core" "-O2") (list "am_ambp_stream" "ext/touch/core" "-Os")) nil)))
       (must-exec-to 30
         (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Iext/touch/core" host-o slab-o clock-o
                       "ext/touch/core/am_runtime.c")

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; ext/touch/ios/build_leaf_xcframework.aln -- Builds 2-slice Apple AlienTouchIosLeafS.xcframework.
-;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim, both with --alien-s --hidden --verify-ir and -O2. The codec and
-;;; value runtime take -Os (opt-flag in lib/touch/layout_build.aln). Only the FP am_uikit_leaf_s.aln and
+;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim, both with --alien-s --hidden --verify-ir and -O2. The codec,
+;;; value runtime and the three reload objects take -Os (opt-flag in lib/touch/layout_build.aln). Only the FP am_uikit_leaf_s.aln and
 ;;; am_anim_abi.als add --allow-fp-simd, the integer-only leaves stay GPR-only.
 ;;; The C-ABI am_ios_host.als and am_ios_host_dev.als instead use -Os --allow-extern-c, without --hidden.
 ;;; AlienTouchIosLeafS bundles the UIKit host of ios/host and the reconciler, UIKit projection and registry, native-service leaves and the opt-in TouchKit.

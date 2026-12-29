@@ -231,11 +231,13 @@
   (let ((tgt (host-target)))
     (if (and (not (equal tgt ""))
              (build-ios-leaves (host-alien) tgt out-dir
-               '(("am_ios" "lib/touch" "-O2") ("am_core" "lib/touch" "-O2") ("am_core_aot" "lib/touch" "-O2")
-                 ("am_core_reload" "lib/touch" "-O2") ("am_layout" "ext/touch/core" "-O2") ("am_reconcile" "ext/touch/core" "-O2")
-                 ("am_reload" "ext/touch/core" "-Os") ("am_reload_s" "ext/touch/core" "-O2")
-                 ("am_reload_auth_s" "ext/touch/core" "-O2") ("am_vm" "ext/touch/core" "-O2") ("am_codec" "ext/touch/core" "-Os")
-                 ("am_rt" "ext/touch/core" "-Os") ("am_runtime" "ext/touch/core" "-O2") ("am_ambp_stream" "ext/touch/core" "-Os"))))
+               (list (list "am_ios" "lib/touch" "-O2") (list "am_core" "lib/touch" "-O2") (list "am_core_aot" "lib/touch" "-O2")
+                 (list "am_core_reload" "lib/touch" "-O2") (list "am_layout" "ext/touch/core" "-O2") (list "am_reconcile" "ext/touch/core" "-O2")
+                 (list "am_reload" "ext/touch/core" (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als"))
+                 (list "am_reload_s" "ext/touch/core" (layout-build/opt-flag "ext/touch/core/am_reload_s.als"))
+                 (list "am_reload_auth_s" "ext/touch/core" (layout-build/opt-flag "ext/touch/core/am_reload_auth_s.als"))
+                 (list "am_vm" "ext/touch/core" "-O2") (list "am_codec" "ext/touch/core" "-Os")
+                 (list "am_rt" "ext/touch/core" "-Os") (list "am_runtime" "ext/touch/core" "-O2") (list "am_ambp_stream" "ext/touch/core" "-Os"))))
       (progn (ib/build-host (host-alien) "." (list "--target" tgt) out-dir ".o" t) (cat out-dir "/am_ios_leaf_s.o")) nil)))
 
 ;; Helper `core-c-srcs`.

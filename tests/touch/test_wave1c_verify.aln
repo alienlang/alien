@@ -187,7 +187,7 @@
 
 ;; Compile a reload object that calls the C runtime.
 (def- build-reload-host ((tgt str) (src str) (obj str)) -> i64 !exec
-  (let ((r (sh/exec-cmd (layout-build/with-layouts "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--allow-extern-c" "--verify-ir"
+  (let ((r (sh/exec-cmd (layout-build/with-layouts "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag src) "--allow-extern-c" "--verify-ir"
                               "--file" src "--out-obj" obj)) "")))
     (check (= (at r 0) 0) (cat "Wave 1C " src " compile failed: " (at r 1) (at r 2)))))
 
@@ -232,7 +232,7 @@
          (yf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2"
                                 "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.als" "--out-obj" lay-o) ""))
          (_ (check (= (at yf 0) 0) (cat "Wave 1C am_layout_leaf_s compile failed: " (at yf 2))))
-         (df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+         (df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt (layout-build/opt-flag "ext/touch/core/am_reload_leaf_s.als") "--verify-ir"
                                 "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
          (_ (check (= (at df 0) 0) (cat "Wave 1C am_reload_leaf_s compile failed: " (at df 2))))
          (vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
