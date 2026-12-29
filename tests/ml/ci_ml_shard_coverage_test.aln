@@ -1009,9 +1009,174 @@
           (target-delegates-domain-p root-mk "test-ml-vulkan" "vulkan"))
     t))
 
+;; True when byte b is an Alien reader delimiter that ends a bare atom (matches ci_coverage.aln lisp-delim-p).
+(def- guard-lisp-delim-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 34) (fx= b 39)
+      (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))
+
+;; Strip `#!` (line 1) and `;...` comments while preserving exact 1-indexed line numbers and raw strings
+;; (including strings containing `..` and `\n` escapes). Consumes token-start `|...|` symbols as spaces +
+;; preserved newlines (escape-aware), while preserving bare atoms like `'a|b`.
+;; Modes: 0=delim/token-start, 1=in-string, 2=in-comment, 3=in-bar-sym, 4=in-bare-atom.
+(def- strip-guard-comments-loop ((src str) (i i64) (n i64) (seg i64) (mode i64) (esc bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse (if (and (not (fx= mode 2)) (not (fx= mode 3)) (fx> i seg))
+                            (cons (sub src seg i) acc) acc)) "")
+    (let ((b (byte src i)))
+      (cond
+        ((fx= mode 2)
+         (if (fx= b 10)
+           (strip-guard-comments-loop src (fx+ i 1) n i 0 nil acc)
+           (strip-guard-comments-loop src (fx+ i 1) n seg 2 nil acc)))
+        ((fx= mode 1)
+         (cond
+           (esc (strip-guard-comments-loop src (fx+ i 1) n seg 1 nil acc))
+           ((fx= b 92) (strip-guard-comments-loop src (fx+ i 1) n seg 1 t acc))
+           ((fx= b 34) (strip-guard-comments-loop src (fx+ i 1) n seg 0 nil acc))
+           (t (strip-guard-comments-loop src (fx+ i 1) n seg 1 nil acc))))
+        ((fx= mode 3)
+         (cond
+           (esc (strip-guard-comments-loop src (fx+ i 1) n seg 3 nil (if (fx= b 10) (cons "\n" acc) acc)))
+           ((fx= b 92) (strip-guard-comments-loop src (fx+ i 1) n seg 3 t acc))
+           ((fx= b 124) (strip-guard-comments-loop src (fx+ i 1) n (fx+ i 1) 0 nil (cons " " acc)))
+           ((fx= b 10) (strip-guard-comments-loop src (fx+ i 1) n seg 3 nil (cons "\n" acc)))
+           (t (strip-guard-comments-loop src (fx+ i 1) n seg 3 nil acc))))
+        ((fx= b 59)
+         (strip-guard-comments-loop src (fx+ i 1) n i 2 nil
+                                    (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+        ((fx= b 34)
+         (strip-guard-comments-loop src (fx+ i 1) n seg 1 nil acc))
+        ((and (fx= mode 0) (fx= b 124))
+         (strip-guard-comments-loop src (fx+ i 1) n (fx+ i 1) 3 nil
+                                    (if (fx> i seg) (cons (sub src seg i) acc) acc)))
+        ((and (fx= b 44) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 64))
+         (strip-guard-comments-loop src (fx+ i 2) n seg 0 nil acc))
+        ((guard-lisp-delim-p b)
+         (strip-guard-comments-loop src (fx+ i 1) n seg 0 nil acc))
+        (t
+         (strip-guard-comments-loop src (fx+ i 1) n seg 4 nil acc))))))
+
+;; Strip `#!` (line 1) and `;...` comments from Alien source, keeping exact line numbers and string bytes.
+(def- strip-guard-comments ((src str)) -> str
+  (let ((n (len src)))
+    (if (and (fx>= n 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))
+      (strip-guard-comments-loop src 2 n 2 2 nil nil)
+      (strip-guard-comments-loop src 0 n 0 0 nil nil))))
+
+;; True when byte b is an ASCII letter ('A'..'Z' or 'a'..'z').
+(def- ascii-letter-p ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+;; True when `needle` occurs in `s` starting at or after `from` without an ASCII letter immediately before it.
+(def- has-nonletter-prefix-substr? ((s str) (needle str) (from i64)) -> bool
+  (let ((hit (string-find s needle from)))
+    (cond
+      ((fx< hit 0) nil)
+      ((or (fx= hit 0) (not (ascii-letter-p (byte s (fx- hit 1))))) t)
+      (t (has-nonletter-prefix-substr? s needle (fx+ hit 1))))))
+
+;; Return first 1-indexed line in comment-stripped source containing bare/common-split `-femit-all-decls`
+;; (`femit-all`, or `all-decls` not immediately preceded by an ASCII letter) outside `clang-emit-all-decls-flags`.
+;; Other arbitrary splits (such as per-character splits) are not searched.
+(def- find-bare-emit-all-decls-line ((lines (list str)) (ln i64)) -> i64
+  (if (null lines) 0
+    (let ((cleaned (s/replace-all (car lines) "clang-emit-all-decls-flags" "")))
+      (if (or (s/contains cleaned "femit-all")
+              (has-nonletter-prefix-substr? cleaned "all-decls" 0))
+        ln
+        (find-bare-emit-all-decls-line (cdr lines) (fx+ ln 1))))))
+
+;; Strip Alien comments while preserving line numbers and scan for bare/common-split emit-all-decls.
+(def- scan-emit-all-decls-src ((src str)) -> i64
+  (if (and (not (s/contains src "femit-all")) (not (s/contains src "all-decls")))
+    0
+    (find-bare-emit-all-decls-line (s/split-lines (strip-guard-comments src)) 1)))
+
+;; Self-test the bare emit-all-decls guard on synthetic positive and negative inputs so a no-op guard fails loudly.
+(def- check-emit-all-decls-guard-self-test! () -> bool (!io)
+  (chk! "guard catches bare -femit-all-decls"
+        (fx= (scan-emit-all-decls-src "(def x () \"-femit-all-decls\")\n") 1))
+  (chk! "guard catches split -femit- + all-decls"
+        (fx= (scan-emit-all-decls-src "(def x () (cat \"-femit-\" \"all-decls\"))\n") 1))
+  (chk! "guard catches split -femit-all- + decls"
+        (fx= (scan-emit-all-decls-src "(def x () (cat \"-femit-all-\" \"decls\"))\n") 1))
+  (chk! "guard catches split -femit-all + -decls"
+        (fx= (scan-emit-all-decls-src "(def x () (cat \"-femit-all\" \"-decls\"))\n") 1))
+  (chk! "guard catches flag in string containing .."
+        (fx= (scan-emit-all-decls-src "(def x () \"clang -femit-all-decls -I../ -c x.c\")\n") 1))
+  (chk! "guard catches flag in multi-line string after ;"
+        (fx= (scan-emit-all-decls-src "(def x () \"foo;\nbar -femit-all-decls\")\n") 2))
+  (chk! "guard catches flag after |a;b| symbol"
+        (fx= (scan-emit-all-decls-src "(def |a;b| () \"-femit-all-decls\")\n") 1))
+  (chk! "guard catches flag after |a\"b| symbol"
+        (fx= (scan-emit-all-decls-src "(def |a\"b| () \"-femit-all-decls\")\n") 1))
+  (chk! "guard catches flag after bare atom 'a|b"
+        (fx= (scan-emit-all-decls-src "(def x () (list 'a|b \"-femit-all-decls\"))\n") 1))
+  (chk! "guard catches flag after ,@|a;b|"
+        (fx= (scan-emit-all-decls-src "`(,@|a;b| \"-femit-all-decls\")\n") 1))
+  (chk! "guard catches flag after bare atom 'a[|b"
+        (fx= (scan-emit-all-decls-src "(list 'a[|b \"-femit-all-decls\")\n") 1))
+  (chk! "guard catches flag after escaped quote in string"
+        (fx= (scan-emit-all-decls-src "(list \"a\\\";b\" \"-femit-all-decls\")\n") 1))
+  (chk! "guard catches flag after escaped bar in |a\\|;b|"
+        (fx= (scan-emit-all-decls-src "(def |a\\|;b| () \"-femit-all-decls\")\n") 1))
+  (chk! "guard ignores flag on #! shebang line"
+        (fx= (scan-emit-all-decls-src "#!/usr/bin/env -S alien-run -femit-all-decls\n(def x () 1)\n") 0))
+  (chk! "guard catches all-decls after rejected hit install-decls on same line"
+        (fx= (scan-emit-all-decls-src "(def x () (list install-decls \"all-decls\"))\n") 1))
+  (chk! "guard catches all-decls at start of line"
+        (fx= (scan-emit-all-decls-src "all-decls\n") 1))
+  (chk! "guard keeps exact line after #!, multi-line |...| and escaped \\n"
+        (fx= (scan-emit-all-decls-src "#!/usr/bin/env alien-run\n(def |a\n;b| () \"x\\ny\")\n\"-femit-all-decls\"\n") 4))
+  (chk! "guard allows ch/clang-emit-all-decls-flags"
+        (fx= (scan-emit-all-decls-src "(ch/clang-emit-all-decls-flags cc nil)\n") 0))
+  (chk! "guard ignores ; comment mentioning -femit-all-decls"
+        (fx= (scan-emit-all-decls-src ";; -femit-all-decls\n(def x () 1)\n") 0))
+  (chk! "guard allows identifier install-decls"
+        (fx= (scan-emit-all-decls-src "(def install-decls () 1)\n") 0))
+  (chk! "guard allows uppercase-prefixed identifier Xall-decls"
+        (fx= (scan-emit-all-decls-src "(def Xall-decls () 1)\n") 0))
+  t)
+
+;; Collect all `.aln` file paths under `dir` recursively.
+(def- collect-aln-files ((dir str) (acc (list str))) -> (list str) (!fs-ro)
+  (let ((ents (sys-readdir dir)))
+    (if (null ents) acc (collect-aln-files-ents dir ents acc))))
+
+(def- collect-aln-files-ents ((dir str) (ents (list str)) (acc (list str))) -> (list str) (!fs-ro)
+  (if (null ents) acc
+    (let* ((name (car ents))
+           (full (cat dir "/" name))
+           (st (sys-lstat full))
+           (next (cond
+                   ((or (equal name ".") (equal name "..") (null st)) acc)
+                   ((sh/dir-p full) (collect-aln-files full acc))
+                   ((and (sh/file-p full) (s/ends-with name ".aln")) (cons full acc))
+                   (t acc))))
+      (collect-aln-files-ents dir (cdr ents) next))))
+
+;; Verify zero `.aln` files under `tests/ml/` pass bare or common-split `-femit-all-decls` (every Clang
+;; emit-all-decls site must route through `ml.cabi_harness/clang-emit-all-decls-flags` for Clang 17/18 AMX safety).
+(def- check-no-bare-emit-all-decls-files! ((files (list str))) -> bool (!io !fs-ro)
+  (if (null files) t
+    (let ((path (car files)))
+      (if (equal path "tests/ml/ci_ml_shard_coverage_test.aln")
+        (check-no-bare-emit-all-decls-files! (cdr files))
+        (let ((bad (scan-emit-all-decls-src (read-file path))))
+          (chk! (cat path ":" (str bad) " uses bare/split emit-all-decls; use ml.cabi_harness/clang-emit-all-decls-flags")
+                (fx= bad 0))
+          (check-no-bare-emit-all-decls-files! (cdr files)))))))
+
+(def- check-no-bare-emit-all-decls! () -> bool (!io !fs-ro)
+  (check-emit-all-decls-guard-self-test!)
+  (let ((files (collect-aln-files "tests/ml" nil)))
+    (chk! "tests/ml/.aln scan returned non-empty list" (fx> (len files) 0))
+    (check-no-bare-emit-all-decls-files! files)))
+
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (check-workflow!)
   (check-shard10-targets!)
+  (check-no-bare-emit-all-decls!)
   (print "CI_ML_SHARD_COVERAGE_OK")
   0)
