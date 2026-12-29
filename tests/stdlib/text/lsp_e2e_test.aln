@@ -509,6 +509,47 @@
   (append (if (sh/file-p "/usr/bin/timeout") nil (list "/usr/bin/timeout"))
           (if (or (sh/file-p "/usr/bin/head") (sh/file-p "/bin/head")) nil (list "head"))))
 
+;; Repeats string s k times by doubling (O(log k) concat depth).
+(def- rep-str ((s str) (k i64)) -> str
+  (cond ((fx<= k 0) "") ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep-str (cat s s) (fxshr k 1)))
+    (t (cat s (rep-str (cat s s) (fxshr k 1))))))
+
+;; True when thunk f raises the exact 64 MiB string-length error.
+(def- raises-str-limit? ((label str) (f (fn () i64))) -> bool !try
+  (let* ((want "String length limit exceeded (limit 67108864 bytes)\n")
+         (res (xa-try f))
+         (msg (if (eq (at res 0) 'err) (str (at res 1)) "")))
+    (check label (and (eq (at res 0) 'err) (equal msg want)) (cat "got=" (format-sexp res)))))
+
+;; Pins the exact 64 MiB (67,108,864 B) limit and M3 consecutive-escape check in json-encode and json-quote.
+(def str-limit-checks () -> bool !try
+  (let* ((ok-plain (rep-str "abcdefgh" 8388607))
+         (bad-plain (cat ok-plain "x"))
+         (ok-esc (cat ok-plain "1234\""))
+         (bad-esc (cat ok-esc "x"))
+         (ctl-11m (rep-str (bytes-byte 1) 11184811))
+         (ctl-44m (rep-str (bytes-byte 1) 44739244)))
+    (and
+      (check "JObj 67108864 pass" (= (len (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr ok-plain)))))) 67108864) "len mismatch")
+      (raises-str-limit? "JObj 67108865 fail" (lambda () -> i64 (len (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr bad-plain))))))))
+      (check "json-quote escaped 67108864 pass" (= (len (lsp/json-quote ok-esc)) 67108864) "len mismatch")
+      (raises-str-limit? "json-quote escaped 67108865 fail" (lambda () -> i64 (len (lsp/json-quote bad-esc))))
+      (raises-str-limit? "json-quote M3 consecutive escapes" (lambda () -> i64 (len (lsp/json-quote ctl-44m))))
+      (raises-str-limit? "JObj je-jsl M3 consecutive escapes" (lambda () -> i64 (len (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr ctl-11m)))))))))))
+
+;; Chunked escaped and raw-number pieces checked at the exact 64 MiB boundary (runtime join also enforces 64 MiB).
+(def str-limit-chunked-checks () -> bool !try
+  (let* ((ok-ctl (cat (rep-str (bytes-byte 1) 11184809) "ab"))
+         (bad-ctl (cat ok-ctl "x"))
+         (ok-raw (rep-str "1" 67108858))
+         (bad-raw (cat ok-raw "1")))
+    (and
+      (check "JObj chunked escaped 67108864 pass" (= (len (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr ok-ctl)))))) 67108864) "len mismatch")
+      (raises-str-limit? "JObj chunked escaped 67108865 fail" (lambda () -> i64 (len (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr bad-ctl))))))))
+      (check "JObj raw 67108864 pass" (= (len (lsp/json-encode (lsp/JObj (list (cons "n" (lsp/JNum ok-raw)))))) 67108864) "len mismatch")
+      (raises-str-limit? "JObj raw 67108865 fail" (lambda () -> i64 (len (lsp/json-encode (lsp/JObj (list (cons "n" (lsp/JNum bad-raw)))))))))))
+
 ;; Suite entry: run from the repository root. build/alien-fmt is a required native tool (built by make tools), so its
 ;; absence fails; a missing optional host tool declares a whole-suite skip (tk/skip-suite!) and returns no pass marker,
 ;; and a failed session exits nonzero.
@@ -528,6 +569,6 @@
          (check "build server" (and (= (nth 0 bo) 0) (> (len bin) 0)) (cut (nth 2 bo)))
          (check "temporary directory" (stringp tmp) "mktemp failed")
          (let ((ok (and (live-session bin repo tmp) (alien-h-session bin) (alien-h-scratch-session bin tmp) (interactive bin) (review-session bin tmp) (bigline-session bin) (smuggle-session bin tmp) (rev4-session bin tmp) (sol2-r65-session bin tmp)
-                        (med2-session bin repo tmp) (refs-linear-session bin) (cli-modes repo tmp))))
+                        (med2-session bin repo tmp) (refs-linear-session bin) (cli-modes repo tmp) (str-limit-checks) (str-limit-chunked-checks))))
            (sh/rm-rf tmp)
            (if ok "ALL_TESTS_PASSED" (error "exp_lsp_e2e: FAILED (see the failed checks above)"))))))))
