@@ -158,8 +158,10 @@
     (fx+ (chk (and (fx= cx 0) (fx<= sx 86000)) (cat "ml.math_pure x86-64 --lib -Os <= 86 KB (" (str sx) " B)"))
          (fx+ (chk (and (fx= ca 0) (fx<= sa 70000)) (cat "ml.math_pure android a64 --lib -Os <= 70 KB (" (str sa) " B)"))
               (fx+ (chk (and (fx= ci 0) (fx<= si 64000)) (cat "ml.math_pure ios a64 --lib -Os <= 64 KB (" (str si) " B)"))
-                   (fx+ (chk (and (fx= cns 0) (fx> ro-def 0) (fx= ro-def ro-ns))
-                             (cat "ml.math_pure --no-shake dead LUTs shaken (.rodata " (str ro-ns) " == " (str ro-def) " B)"))
+                   ;; The shipped (default) library shakes every unreachable imported table; --no-shake is the
+                   ;; documented opt-out that retains the whole imported closure, so it must stay larger.
+                   (fx+ (chk (and (fx= cns 0) (fx> ro-def 0) (fx<= ro-def 6248) (fx> ro-ns ro-def))
+                             (cat "ml.math_pure dead LUTs shaken by default (.rodata " (str ro-def) " <= 6248 B; --no-shake retains " (str ro-ns) " B)"))
                         (chk (null la) (cat "ml.math_pure a64 zero soft-FMA leaks: " (string-join la ",")))))))))
 
 ;; Check section 4: `-Os -g` preserves `rt_print_backtrace` while stripped `-Os` shakes it out (self-contained).

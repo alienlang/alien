@@ -141,7 +141,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   run. The sandbox freeze test now distinguishes an out-of-memory trap at the first send from failures during setup.
 - **Borrowed tail calls and native libraries:** Borrow metadata no longer prevents tail-call inlining or mutual recursion
   from becoming a loop, and is not emitted in AIR-L. Native `export-c` libraries honor `--no-shake`; callback-only
-  libraries use the ordinary Alien export roots when shaking.
+  libraries use the ordinary Alien export roots when shaking. An explicit `(export ...)` list still drops unexported
+  definitions in every mode, and the default `-Os --lib` keeps shaking unreachable imported tables (the `ml.math_pure`
+  floor stays at 6,248 B of `.rodata`).
 
 - **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
   limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
