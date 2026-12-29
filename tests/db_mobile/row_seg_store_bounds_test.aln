@@ -1,0 +1,345 @@
+;;; Bounds that no other pure suite pins: the header, directory and raw rows of a row segment, the
+;;; order of simulated editions, the destroy gate, unknown boots and a grown first log, the last
+;;; good builder values, tombstone tail and node degrees of a vector snapshot, and a chunk flush
+;;; without a valid id.
+;;; Every refusal sits beside a valid control that differs in one field.
+;;; Pure (--caps none --strict-types). Prints 0, or the 1-based index of the first failing group.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.log :as lg)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.store :as st)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vs)
+(import query.row_seg_view_checks :only (check-steps all-of ok= bad-record-p ok-str rep-str u32s
+    patch))
+(import query.row_seg_view_fixtures :only (col table mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of
+    v2-of))
+(import query.row_seg_view_lazy :only (lazy-view lazy-vc lazy-open))
+(import step_cases.store_kit :only (steps ed1 mk-slot created stable native-fs create seed drop))
+
+;; ---------------------------------------------------------------------------
+;; Row segments: header, directory and sweep
+;; ---------------------------------------------------------------------------
+
+;; Stored bytes of the table 2 row with key k and the one-byte tag "a".
+(def- raw-row ((k i64)) -> str
+  (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 1) (u32s (list k 0)) (bytes-byte 4)
+       (u32s (list 1)) "a"))
+
+;; A payload of table 2 with keys 1 and 2 and the given stored rows. The gaps are zero bytes after
+;; the directory, before the keys and before the offsets, and every stored offset allows for them.
+(def- forge ((r1 str) (r2 str) (after-dir i64) (before-keys i64) (before-offs i64)) -> str
+  (let* ((adsc (adsc-of (mk-tbl2 64))) (dir (fx+ 24 (len adsc)))
+         (top (fx+ (fx+ dir 24) after-dir)) (pks (fx+ top before-keys))
+         (offs (fx+ (fx+ pks 16) before-offs)) (d0 (fx+ offs 12))
+         (d1 (fx+ d0 (len r1))) (end (fx+ d1 (len r2))))
+    (cat "ADRS" (u32s (list 2 1 dir top (len adsc))) adsc (u32s (list 2 0 2 pks offs end))
+         (rep-str (bytes-byte 0) (fx+ after-dir before-keys) "") (u32s (list 1 0 2 0))
+         (rep-str (bytes-byte 0) before-offs "") (u32s (list d0 d1 end)) r1 r2)))
+
+;; Group 1: the header words and the packing of the sections. Without its own check, each gap
+;; would open as a segment with bytes that no field accounts for.
+(def- g-packing () -> bool
+  (let* ((r1 (raw-row 1)) (r2 (raw-row 2)) (good (forge r1 r2 0 0 0)))
+    (and (equal good (v2-of (adsc-of (mk-tbl2 64)) 2 (list (mk-row2 1 "a") (mk-row2 2 "a"))))
+         (res/ok-p (rsv/row-seg-open-view good))
+         (all-of (list (patch good 0 "ADRT") (patch good 4 (bytes-u32 3))
+                       (forge r1 r2 8 0 0) (forge r1 r2 0 8 0) (forge r1 r2 0 0 8))
+           (lambda (raw) (bad-record-p (rsv/row-seg-open-view raw)))))))
+
+;; Group 2: a row holds at least its two-byte column count, so two rows need four bytes of data.
+(def- g-smallest-data () -> bool
+  (let ((count (sub (u32s (list 0)) 0 2)))
+    (and (res/ok-p (rsv/row-seg-open-view (forge count count 0 0 0)))
+         (bad-record-p (rsv/row-seg-open-view (forge count (sub count 0 1) 0 0 0))))))
+
+;; True iff the checkpoint sweep of a lazy segment passes.
+(def- sweep-ok ((pay str)) -> (? bool)
+  (let ((z (lazy-open pay nil)))
+    (if (null z)
+      nil
+      (let ((r (rsv/row-seg-verify-all-blocks-and-mono (lazy-view z) (lazy-vc z))))
+        (ok= (vv/vblkresult-val r) t)))))
+
+;; Group 3: the sweep reaches every table. A repeated key fails it in the first table and in the
+;; second one, and the lazy open itself accepts both segments.
+(def- g-sweep-all-tables () -> bool
+  (let* ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl1) (mk-tbl2 64)))))
+         (rows1 (list (mk-row1 1 1.0 t "a" nil) (mk-row1 2 2.0 t "b" nil)))
+         (rows2 (list (mk-row2 1 "a") (mk-row2 2 "b")))
+         (pay (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows1)
+                                                        (cd/make-adrstablerows 2 rows2)))))
+         (dir (bytes-u32-at pay 12)))
+    (and (sweep-ok pay)
+         (all-of (list 0 1)
+           (lambda (i)
+             (let* ((pks (bytes-u32-at pay (fx+ dir (fx+ 12 (fx* i 24)))))
+                    (bad (patch pay (fx+ pks 8) (u32s (list 1 0)))))
+               (and (not (null (lazy-open bad nil))) (not (sweep-ok bad)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Row segments: raw rows
+;; ---------------------------------------------------------------------------
+
+;; Table 3 with a required name and an optional blob, neither with a width limit.
+(def- raw-table () -> val/MobileTable
+  (let ((none (val/col-limit-none)))
+    (table 3 "raw" (list (col "name" 'str nil) (col "blob" 'bytes t)) (vec 1 2 3)
+           (vec none none none))))
+
+;; A row of table 3.
+(def- raw3 ((k i64) (name dbt/DbVal) (blob dbt/DbVal)) -> dbt/DbRow
+  (dbt/make-dbrow k (vec (dbt/DbInt k) name blob)))
+
+;; Start of the only row of a one-table payload.
+(def- row-start ((raw str)) -> i64
+  (bytes-u32-at raw (bytes-u32-at raw (fx+ (bytes-u32-at raw 12) 16))))
+
+;; Encoded bytes, or the reason why there are none.
+(type Bytes (res/Result str cd/CodecErr))
+
+;; Read the only row, key 1 of table 3, without decoding it to a DbRow, as (reply . merges): the
+;; point reply, then the merges without and with another row.
+(def- raw-reads ((raw str)) -> (pair Bytes (list Bytes))
+  (let ((merge (lambda ((vw rsv/RowSegView) (d (map i64 dbt/DbRow))) -> Bytes
+                 (rsv/row-seg-encode-merged (adsc-of (raw-table))
+                                            (list (rsv/make-rowsegsrc 3 vw d (map)))))))
+    (match (rsv/row-seg-open-view raw)
+      ((res/Err e) (cons (res/Err e) nil))
+      ((res/Ok vw)
+       (cons (rsv/row-seg-encode-get-at-span vw 3 1 (row-start raw) (len raw) (vv/vv-cache-new 1))
+             (list (merge vw (map))
+                   (merge vw (put (map) 2 (raw3 2 (dbt/DbText "b") (dbt/DbNull))))))))))
+
+;; All three reads accept the row, and the merge without another row keeps its bytes.
+(def- raw-good-p ((raw str)) -> bool
+  (let ((r (raw-reads raw)))
+    (and (res/ok-p (car r)) (all-of (cdr r) (lambda (m) (res/ok-p m))) (ok= (car (cdr r)) raw))))
+
+;; All three reads refuse the row as a bad record, although the segment opens.
+(def- raw-bad-p ((raw str)) -> bool
+  (let ((r (raw-reads raw)))
+    (and (bad-record-p (car r)) (all-of (cdr r) (lambda (m) (bad-record-p m))))))
+
+;; Payload of table 3 with one row.
+(def- raw-of ((name dbt/DbVal) (blob dbt/DbVal)) -> str
+  (v2-of (adsc-of (raw-table)) 3 (list (raw3 1 name blob))))
+
+;; Group 4: the column count, NULL, the type tag and the text of a stored row. In the row (1 "a"
+;; "b") the count is at byte 0, the text at 16 and the tag of the blob at 17.
+(def- g-raw-columns () -> bool
+  (let* ((a (dbt/DbText "a")) (b (dbt/DbBytes "b")) (raw (raw-of a b)) (o (row-start raw))
+         (at-row (lambda ((off i64) (s str)) -> str (patch raw (fx+ o off) s)))
+         (accent (cat (bytes-byte 195) (bytes-byte 169))))
+    (and (raw-good-p raw) (raw-good-p (raw-of a (dbt/DbNull)))
+         (raw-good-p (raw-of (dbt/DbText accent) b))
+         ;; One column more or less than the schema, with the bytes of all three columns in place.
+         (all-of (list 2 4) (lambda (n) (raw-bad-p (at-row 0 (bytes-byte n)))))
+         (raw-bad-p (raw-of (dbt/DbNull) b))
+         ;; Tag 5 is the last one. The tags after it name no type.
+         (equal (at-row 17 (bytes-byte 5)) raw)
+         (all-of (list 6 7 255) (lambda (tag) (raw-bad-p (at-row 17 (bytes-byte tag)))))
+         ;; The point reply leaves text that isn't ASCII to the decoder, but a merge must check it.
+         (let ((r (raw-reads (at-row 16 (bytes-byte 255)))))
+           (and (ok= (car r) "") (all-of (cdr r) (lambda (m) (bad-record-p m))))))))
+
+;; Group 5: a row of exactly MAX-ROW-BYTES passes every raw read, and one byte more passes none.
+;; The row header takes 14 bytes, the key 9, the empty name 5, and the blob 5 beside its bytes.
+(def- g-largest-row () -> bool
+  (let* ((n (fx- (val/MAX-ROW-BYTES) 33)) (blob (rep-str "b" (fx+ n 1) ""))
+         (row (lambda ((k i64)) -> dbt/DbRow (raw3 1 (dbt/DbText "") (dbt/DbBytes (sub blob 0 k)))))
+         (raw (lambda ((k i64)) -> str (v2-of (adsc-of (raw-table)) 3 (list (row k))))))
+    (and (fx= (val/row-encoded-size (raw-table) (row n)) (val/MAX-ROW-BYTES))
+         (raw-good-p (raw n)) (raw-bad-p (raw (fx+ n 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Storage adapter
+;; ---------------------------------------------------------------------------
+
+;; An edition id from its first four digits and its last one.
+(def- ed ((head str) (tail str)) -> str (cat head "00000000000" tail))
+
+;; Put one file into each listed edition of "notes".
+(def- with-files ((fs st/SimFs) (eds (list str))) -> st/SimFs
+  (if (null eds) fs (with-files (seed fs "notes" (car eds) "genesis.adms" "x") (cdr eds))))
+
+;; Make the listing of each listed edition of "notes" unreadable.
+(def- with-unreadable ((fs st/SimFs) (eds (list str))) -> st/SimFs
+  (if (null eds) fs
+    (with-unreadable (st/sim-set-unreadable fs "notes" (car eds) "." t) (cdr eds))))
+
+;; Group 6: editions with files come first, then those known only from an unreadable entry, each
+;; part ascending. The ids interleave, two of them are in both sets, one pair differs only in its
+;; last digit, and 1001 and 2000 would swap if their bytes were compared from the last one.
+(def- g-edition-order () -> bool
+  (let* ((files (list (ed "0002" "0") (ed "1001" "0") (ed "1001" "2") (ed "3000" "0")))
+         (hidden (list (ed "0000" "0") (ed "0001" "0") (ed "0003" "0") (ed "1001" "1")
+                       (ed "2000" "0")))
+         (fs (with-files (native-fs 2 "boot-1") files))
+         (both (cons (ed "1001" "0") (cons (ed "3000" "0") hidden))))
+    (and (equal (st/sim-editions-for-name fs "notes") files)
+         (equal (st/sim-editions-for-name (with-unreadable (native-fs 2 "boot-1") hidden) "notes")
+                hidden)
+         (equal (st/sim-editions-for-name (with-unreadable fs both) "notes")
+                (append files hidden)))))
+
+;; True iff a term-safe adapter on a power-safe device destroys the edition at (mode . cls).
+(def- gate-p ((cre st/ReadVal) (stb st/ReadVal) (slot0 st/ReadVal) (slot1 st/ReadVal)
+              (mode i64) (cls i64)) -> bool
+  (steps ((g (st/destroy-gate-class (ed1) "db1" 1 2 (st/ReadAbsent) cre stb slot0 slot1)))
+    (and (fx= (st/gatespec-mode g) mode) (fx= (st/gatespec-cls g) cls))))
+
+;; Group 7: the gate takes the strongest of the records and the slots. A power-safe record isn't
+;; weakened by a term-safe slot, the stable record counts alone, and the stronger mode wins within
+;; one class. An unreadable slot leaves the gate of the record as it is.
+(def- g-mixed-gate () -> bool
+  (let* ((a (st/ReadAbsent)) (u (st/ReadUnreadable))
+         (cre (lambda ((m i64) (c i64)) -> st/ReadVal (st/ReadOk (created "db1" (ed1) m c))))
+         (stb (st/ReadOk (stable "db1" (ed1) 2 2)))
+         (slot (lambda ((m i64) (c i64)) -> st/ReadVal (st/ReadOk (mk-slot 1 m c 1048576)))))
+    (and (gate-p a a (slot 1 1) a 1 1) (gate-p (cre 2 2) a (slot 1 1) a 2 2)
+         (gate-p (cre 1 1) a (slot 2 2) a 2 2) (gate-p a stb (slot 1 1) a 2 2)
+         (gate-p (cre 1 1) a (slot 2 1) a 2 1) (gate-p (cre 2 1) a (slot 1 1) a 2 1)
+         ;; Without a readable slot, a record that isn't mode none asks for the adapter's own class.
+         (gate-p (cre 2 2) a a a 2 1)
+         (gate-p (cre 2 2) a u a 2 2) (gate-p (cre 2 2) a a u 2 2)
+         (gate-p (cre 1 1) a u a 1 1) (gate-p (cre 1 1) a a u 1 1)
+         (gate-p a a u a 2 2) (gate-p a a a u 2 2))))
+
+;; Group 8: a marker of boot 1 is stale in boot 2 only if the adapter knows that this is boot 2.
+(def- g-unknown-boot () -> bool
+  (steps ((raw (st/admf-encode (st/make-writefailedrec t "boot-1" (ed1) "notes")))
+          (:let intent (lambda ((known bool)) -> bool
+                         (st/intent-failed-active-p ".intent-failed-boot-1" known "boot-2")))
+          (:let failed (lambda ((known bool)) -> bool
+                         (st/write-failed-quarantined-p (st/ReadOk raw) (ed1) "notes" known
+                                                        "boot-2"))))
+    (and (not (intent t)) (intent nil) (not (failed t)) (failed nil))))
+
+;; Group 9: without .stable, a first log longer than its header is evidence of use, so the edition
+;; is corrupt (5). A log of only the header leaves it unstable (4).
+(def- g-grown-first-log () -> bool
+  (steps ((live (create (native-fs 2 "boot-1") "notes" (ed1) 2 2))
+          (:let fs (drop live "notes" (ed1) ".stable"))
+          (hdr (lg/adml-header-encode 1 "SALT0001" 1))
+          (:let state (lambda ((log str)) -> i64
+                        (let ((grown (seed fs "notes" (ed1) "log-1.adml" log)))
+                          (st/ed-state-code (st/sim-classify grown "notes" (ed1)))))))
+    (and (fx= (state hdr) 4) (fx= (state (cat hdr "x")) 5))))
+
+;; ---------------------------------------------------------------------------
+;; Vector snapshots
+;; ---------------------------------------------------------------------------
+
+;; VecErr code of a result, or 0 when it succeeded.
+(def- (vec-code a) ((r (res/Result a vc/VecErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (vc/vec-err-code e))))
+
+;; Build an L2 index of the rows 0.0 to 2.0 with keys 1 to 3.
+(def- build3 ((m i64) (ef i64)) -> (res/Result vs/AdmvIndex vc/VecErr)
+  (vs/admv-index-build 1 1 (vc/MetricL2) 1 m ef (vec 1 2 3) (vec (vec 0.0) (vec 1.0) (vec 2.0))
+                       (vec-make 3 (vc/make-vectoken 0 0))))
+
+;; Group 10: M = 255 and ef_construction = 65536 are the last good builder values. They reach the
+;; snapshot header, and the next value of either is a bad argument (1).
+(def- g-builder-limits () -> bool
+  (check-steps
+    (((res/Ok _) (vs/admv-index-new 1 1 (vc/MetricL2) 1 255 65536))
+     ((res/Ok ix) (build3 255 65536))
+     ((res/Ok hdr) (vs/admv-peek-header (vs/admv-encode ix))))
+    (and (fx= (vs/admvheader-m-param hdr) 255) (fx= (vs/admvheader-ef-con hdr) 65536)
+         (all-of (list (cons 256 65536) (cons 255 65537))
+           (lambda ((p (pair i64 i64)))
+             (and (fx= (vec-code (vs/admv-index-new 1 1 (vc/MetricL2) 1 (car p) (cdr p))) 1)
+                  (fx= (vec-code (build3 (car p) (cdr p))) 1)))))))
+
+;; Append the CRC32C of a snapshot body.
+(def- seal ((body str)) -> str (cat body (bytes-u32 (bytes-crc32c body 0 (len body)))))
+
+;; The eager decoder and the view both open the snapshot with this many live rows, or both refuse
+;; it as a bad segment (6) when live is -1.
+(def- opens-p ((raw str) (live i64)) -> bool
+  (all-of (list (vs/admv-decode-eager raw) (vs/admv-decode raw))
+    (lambda ((r (res/Result vs/AdmvIndex vc/VecErr)))
+      (if (fx< live 0)
+        (fx= (vec-code r) 6)
+        (match r ((res/Ok ix) (fx= (vs/admv-index-live-count ix) live)) ((res/Err _) nil))))))
+
+;; Group 11: three rows use three bits of the tombstone byte. The last of them deletes a row, but a
+;; bit after it is refused, even though the stored live count allows for one deleted row.
+(def- g-tombstone-tail () -> bool
+  (check-steps
+    (((res/Ok ix) (build3 4 16))
+     (:let ((raw (vs/admv-encode ix)) (toff (bytes-u32-at raw 60))
+            (two-live (patch (sub raw 0 (fx- (len raw) 4)) 44 (bytes-u32 2)))
+            (with-bit (lambda ((bit i64)) -> str
+                        (seal (patch two-live toff (bytes-byte (fxshl 1 bit)))))))))
+    (and (opens-p raw 3) (opens-p (with-bit 2) 2)
+         (all-of (list 3 4 7) (lambda (bit) (opens-p (with-bit bit) -1))))))
+
+;; The words lo to hi as a list.
+(def- words ((lo i64) (hi i64)) -> (list i64) (if (fx> lo hi) nil (cons lo (words (fx+ lo 1) hi))))
+
+;; n copies of a word.
+(def- same ((n i64) (word i64)) -> (list i64) (if (fx<= n 0) nil (cons word (same (fx- n 1) word))))
+
+;; Zero bytes up to the next multiple of eight.
+(def- pad8 ((s str)) -> str (cat s (rep-str (bytes-byte 0) (fxand (fx- 0 (len s)) 7) "")))
+
+;; Offsets and neighbors of a layer with n lists, where the first node links to nodes 1 to degree.
+(def- layer ((n i64) (degree i64)) -> str
+  (u32s (cons 0 (append (same n degree) (words 1 degree)))))
+
+;; Key records of rows i to n-1: key and empty token, or key and ordinal for the sorted table.
+(def- keys ((i i64) (n i64) (sorted bool)) -> str
+  (if (fx>= i n) ""
+    (cat (u32s (cons (fx+ i 1) (cons 0 (if sorted (list i) (list 0 0 0 0)))))
+         (keys (fx+ i 1) n sorted))))
+
+;; A hand-written snapshot with M = 2 of eight equal one-lane L2 rows, all on level top (0 or 1),
+;; where node 0 has the given degrees on level 0 and level 1.
+(def- star ((top i64) (degree0 i64) (degree1 i64)) -> str
+  (let* ((upper (fx* 8 top)) (lanes (u32s (same 8 1065353216)))
+         (graph (pad8 (cat (rep-str (bytes-byte top) 8 "") (layer 8 degree0)
+                           (layer upper degree1))))
+         (nodes (pad8 (cat (keys 0 8 nil) (keys 0 8 t))))
+         (goff (fx+ 80 (len lanes))) (poff (fx+ goff (len graph))) (toff (fx+ poff (len nodes))))
+    (seal (cat "ADMH" (u32s (list 1 1 1 1 0 2 16 top 0 8 8 80 goff poff toff 0 42 upper 0))
+               lanes graph nodes (bytes-byte 0)))))
+
+;; Group 12: a node has at most 2 * M neighbors on level 0 and at most M above it. The limit itself
+;; opens on both levels, and one neighbor more is refused.
+(def- g-node-degrees () -> bool
+  (and (opens-p (star 0 4 0) 8) (opens-p (star 0 5 0) -1)
+       (opens-p (star 1 4 2) 8) (opens-p (star 1 4 3) -1)))
+
+;; ---------------------------------------------------------------------------
+;; Overlay chunks
+;; ---------------------------------------------------------------------------
+
+;; Open chunk slots with one row in the first slot.
+(def- open-slots ((row dbt/DbRow)) -> (!vec (? dbt/DbRow)) (vec-set (vec-make 64 nil) 0 row))
+
+;; Group 13: a flush of an open chunk without a valid id leaves the overlay as it is, whatever its
+;; live and touch counts say. Chunk 0 is the control.
+(def- g-negative-chunk () -> bool
+  (let ((row (mk-row2 0 "a")))
+    (bind (d0 c0 y0) (cd/flush-open-cid 0 (open-slots row) nil 1 1 (map) (map) nil)
+      (bind (d1 c1 y1) (cd/flush-open-cid -1 (open-slots row) nil 1 1 (map) (map) nil)
+        (and (equal (get d0 0) row) (fx= (map-len c0) 0) (null y0)
+             (fx= (map-len d1) 0) (fx= (map-len c1) 0) (null y1))))))
+
+;; Run the groups in order. Return 0 or the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; Return 0 when all groups pass, else the index of the first failing one.
+(def main () -> i64
+  (run-groups (list g-packing g-smallest-data g-sweep-all-tables g-raw-columns g-largest-row
+                    g-edition-order g-mixed-gate g-unknown-boot g-grown-first-log
+                    g-builder-limits g-tombstone-tail g-node-degrees g-negative-chunk) 1))
