@@ -1,0 +1,146 @@
+;;; tests/web/webhook_pure_test_mods/common.aln -- Shared webhook fixtures for webhook_pure_test.aln.
+
+(module webhook_pure_test_mods.common
+  (export chk rep-str active-key previous-key single-keys rotated-keys old-keys sign-ok sign-err-is verify-err-is url-err-is url-ok ips-err-is must-cidr ip-allowed-p ip-table-ok rep-answer mk-req req-err-is dedup-new-p dedup-dup-p dedup-rej-p retry-after-is opt-ip-width opt-ip-format redirect-ok-p redirect-err-is)
+  (import result :as res)
+  (import cidr :as cidr)
+  (import web.webhook_core :as wh)
+  (import web.types :as wt)
+
+  ;; Fail loudly with a named label when an expectation is false.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Build a string of n copies of one byte without allocating intermediate strings.
+  (def- rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; Build a repeated byte string starting from a fresh buffer.
+  (def rep-str ((b i64) (n i64)) -> str
+    (rep-byte b n (strbuf-new n)))
+
+  ;; A 32 byte active key used by most signing fixtures.
+  (def active-key () -> str
+    "0123456789abcdef0123456789abcdef")
+
+  ;; A distinct 32 byte key used as the previous key in rotation fixtures.
+  (def previous-key () -> str
+    "fedcba9876543210fedcba9876543210")
+
+  ;; Build a key set with no previous key.
+  (def single-keys () -> wh/WebhookKeySet
+    (wh/make-webhookkeyset (active-key) nil 0))
+
+  ;; Build a key set whose previous key expires at the given time.
+  (def rotated-keys ((expires i64)) -> wh/WebhookKeySet
+    (wh/make-webhookkeyset (active-key) (previous-key) expires))
+
+  ;; Build a key set whose active key is the old previous key.
+  (def old-keys () -> wh/WebhookKeySet
+    (wh/make-webhookkeyset (previous-key) nil 0))
+
+  ;; Sign and unwrap the result, failing the test on any unexpected rejection.
+  (def sign-ok ((keys wh/WebhookKeySet) (id str) (unix i64) (payload str) (metadata (? str))) -> str
+    (match (wh/webhook-sign keys id unix payload metadata)
+      ((res/Ok sig) sig)
+      ((res/Err _) (error "FAIL: sign-ok rejected a valid input"))))
+
+  ;; Check that signing fails with one named error.
+  (def sign-err-is ((keys wh/WebhookKeySet) (id str) (unix i64) (payload str) (metadata (? str)) (want wh/WebhookError)) -> bool
+    (match (wh/webhook-sign keys id unix payload metadata)
+      ((res/Err e) (equal e want))
+      (_ nil)))
+
+  ;; Check that signature verification fails with one named error.
+  (def verify-err-is ((keys wh/WebhookKeySet) (cfg wh/WebhookVerifyCfg) (now i64) (id str) (sig str) (payload str) (metadata (? str)) (want wh/WebhookError)) -> bool
+    (match (wh/webhook-verify-signature keys cfg now id sig payload metadata)
+      ((res/Err e) (equal e want))
+      (_ nil)))
+
+  ;; Check that URL validation fails with one named error.
+  (def url-err-is ((policy wh/SsrfPolicy) (url str) (want wh/WebhookError)) -> bool
+    (match (wh/webhook-validate-url policy url)
+      ((res/Err e) (equal e want))
+      (_ nil)))
+
+  ;; Validate a URL and unwrap it, failing the test on any unexpected rejection.
+  (def url-ok ((policy wh/SsrfPolicy) (url str)) -> wh/WebhookUrl
+    (match (wh/webhook-validate-url policy url)
+      ((res/Ok v) v)
+      ((res/Err _) (error (cat "FAIL: url-ok rejected " url)))))
+
+  ;; Check that resolved address validation fails with one named error.
+  (def ips-err-is ((policy wh/SsrfPolicy) (answers (list str)) (want wh/WebhookError)) -> bool
+    (match (wh/webhook-validate-resolved-ips policy answers)
+      ((res/Err e) (equal e want))
+      (_ nil)))
+
+  ;; Parse an IP literal and unwrap it, failing the test on any parse error.
+  (def- must-ip ((s str)) -> cidr/IpAddr
+    (match (cidr/ip-parse s)
+      ((res/Ok ip) ip)
+      ((res/Err _) (error (cat "FAIL: must-ip could not parse " s)))))
+
+  ;; Parse a CIDR and unwrap it, failing the test on any parse error.
+  (def must-cidr ((s str)) -> cidr/Cidr
+    (match (cidr/cidr-parse s)
+      ((res/Ok net) net)
+      ((res/Err _) (error (cat "FAIL: must-cidr could not parse " s)))))
+
+  ;; Check whether one literal address passes the SSRF policy.
+  (def ip-allowed-p ((policy wh/SsrfPolicy) (s str)) -> bool
+    (wh/webhook-ssrf-ip-allowed-p policy (must-ip s)))
+
+  ;; Check every expected IP outcome in a table of address and allowed flag pairs.
+  (def ip-table-ok ((policy wh/SsrfPolicy) (rows (list (pair str bool)))) -> bool
+    (if (null rows) t
+      (and (equal (ip-allowed-p policy (car (car rows))) (cdr (car rows)))
+           (ip-table-ok policy (cdr rows)))))
+
+  ;; Build a list holding n copies of one DNS answer string.
+  (def rep-answer ((s str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (rep-answer s (fx- n 1) (cons s acc))))
+
+  ;; Build a synthetic request carrying the given headers and body.
+  (def mk-req ((hdrs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) "POST" "/hook" "" "example.com" hdrs (vec) body "10.0.0.1" "" 0 "req-1"))
+
+  ;; Check that request verification fails with one named error.
+  (def req-err-is ((keys wh/WebhookKeySet) (cfg wh/WebhookVerifyCfg) (now i64) (req wt/WebReq) (metadata (? str)) (want wh/WebhookError)) -> bool
+    (match (wh/webhook-verify-request keys cfg now req metadata)
+      ((res/Err e) (equal e want))
+      (_ nil)))
+
+  ;; Check whether a dedup step produced the New decision.
+  (def dedup-new-p ((step (pair wh/WebhookDedupDecision wh/WebhookDedupCache))) -> bool
+    (match (car step) ((wh/WebhookNew) t) (_ nil)))
+
+  ;; Check whether a dedup step produced the Duplicate decision.
+  (def dedup-dup-p ((step (pair wh/WebhookDedupDecision wh/WebhookDedupCache))) -> bool
+    (match (car step) ((wh/WebhookDuplicate) t) (_ nil)))
+
+  ;; Check whether a dedup step produced the Rejected decision.
+  (def dedup-rej-p ((step (pair wh/WebhookDedupDecision wh/WebhookDedupCache))) -> bool
+    (match (car step) ((wh/WebhookDedupRejected) t) (_ nil)))
+
+  ;; Check whether retry-after parsing yields exactly one expected value.
+  (def retry-after-is ((s str) (want i64)) -> bool
+    (let ((v (wh/webhook-retry-after-secs s)))
+      (if (null v) nil (fx= v want))))
+
+  ;; Report the width of an optional IP literal, or -1 when no literal is present.
+  (def opt-ip-width ((ip (? cidr/IpAddr))) -> i64
+    (if (null ip) -1 (cidr/ipaddr-width ip)))
+
+  ;; Format an optional IP literal, or an empty string when no literal is present.
+  (def opt-ip-format ((ip (? cidr/IpAddr))) -> str
+    (if (null ip) "" (cidr/ip-format ip)))
+
+  ;; Check whether a redirect location resolves successfully for one origin.
+  (def redirect-ok-p ((policy wh/SsrfPolicy) (from wh/WebhookUrl) (loc str)) -> bool
+    (match (wh/webhook-redirect-url policy from loc) ((res/Ok _) t) (_ nil)))
+
+  ;; Check whether a redirect location fails with one named error for one origin.
+  (def redirect-err-is ((policy wh/SsrfPolicy) (from wh/WebhookUrl) (loc str) (want wh/WebhookError)) -> bool
+    (match (wh/webhook-redirect-url policy from loc) ((res/Err e) (equal e want)) (_ nil)))
+)

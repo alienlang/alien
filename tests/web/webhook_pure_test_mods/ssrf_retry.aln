@@ -1,0 +1,113 @@
+;;; tests/web/webhook_pure_test_mods/ssrf_retry.aln -- SSRF, resolved-IP and path metrics for webhook_pure_test.aln.
+
+(module webhook_pure_test_mods.ssrf_retry
+  (export test-ssrf-ips test-extra-blocked test-resolved-ips test-retry-after test-backoff)
+  (import result :as res)
+  (import cidr :as cidr)
+  (import web.webhook_core :as wh)
+  (import webhook_pure_test_mods.common :only (chk ips-err-is must-cidr ip-allowed-p ip-table-ok rep-answer retry-after-is))
+
+  ;; SSRF classification permits only the exact global class, including mapped addresses.
+  (def test-ssrf-ips () -> bool
+    (let ((policy (wh/webhook-default-ssrf-policy)))
+      (and (chk "ssrf-global-corpus"
+             (ip-table-ok policy (list (cons "8.8.8.8" t) (cons "1.1.1.1" t) (cons "93.184.216.34" t) (cons "172.32.0.1" t) (cons "2001:4860:4860::8888" t) (cons "::ffff:8.8.8.8" t))))
+           (chk "ssrf-loopback-corpus"
+             (ip-table-ok policy (list (cons "127.0.0.1" nil) (cons "127.0.0.2" nil) (cons "127.53.0.1" nil) (cons "::1" nil) (cons "::ffff:127.0.0.1" nil))))
+           (chk "ssrf-private-corpus"
+             (ip-table-ok policy (list (cons "10.0.0.1" nil) (cons "172.16.0.1" nil) (cons "172.31.255.255" nil) (cons "192.168.1.1" nil) (cons "fc00::1" nil) (cons "fd12::1" nil))))
+           (chk "ssrf-special-corpus"
+             (ip-table-ok policy (list (cons "0.0.0.0" nil) (cons "0.1.2.3" nil) (cons "::" nil) (cons "255.255.255.255" nil) (cons "240.0.0.1" nil) (cons "169.254.1.1" nil) (cons "fe80::1" nil) (cons "100.64.0.1" nil) (cons "100.127.255.255" nil))))
+           (chk "ssrf-multicast-corpus"
+             (ip-table-ok policy (list (cons "224.0.0.1" nil) (cons "239.1.1.1" nil) (cons "ff02::1" nil))))
+           (chk "ssrf-special-purpose-corpus"
+             (ip-table-ok policy (list (cons "192.0.2.1" nil) (cons "198.51.100.1" nil) (cons "203.0.113.1" nil) (cons "198.18.0.1" nil) (cons "2001:db8::1" nil) (cons "192.0.0.1" nil) (cons "192.0.0.9" nil) (cons "192.31.196.1" nil) (cons "2001:30::1" nil) (cons "100::1" nil) (cons "5f00::1" nil))))
+           (chk "ssrf-transition-corpus"
+             (ip-table-ok policy (list (cons "64:ff9b::8.8.8.8" nil) (cons "64:ff9b::127.0.0.1" nil) (cons "2002::1" nil) (cons "2001::1" nil) (cons "fec0::1" nil)))))))
+
+  ;; Extra blocked CIDRs are checked against both raw and unwrapped addresses.
+  (def test-extra-blocked () -> bool
+    (let* ((v4-block (wh/make-ssrfpolicy nil (list 443) (list (must-cidr "8.8.8.0/24")) 0 nil))
+           (v6-block (wh/make-ssrfpolicy nil (list 443) (list (must-cidr "::ffff:808:808/128")) 0 nil))
+           (loop-policy (wh/make-ssrfpolicy t (list 80 443) nil 0 t))
+           (http-only (wh/make-ssrfpolicy t (list 80 443) nil 0 nil))
+           (loop-only (wh/make-ssrfpolicy nil (list 443) nil 0 t)))
+      (and (chk "extra-block-v4" (not (ip-allowed-p v4-block "8.8.8.8")))
+           (chk "second denylist entry applies"
+                (not (ip-allowed-p (wh/make-ssrfpolicy nil (list 443)
+                       (list (must-cidr "1.1.1.0/24") (must-cidr "8.8.8.0/24")) 0 nil) "::ffff:8.8.8.8")))
+           (chk "extra-block-v4-other" (ip-allowed-p v4-block "8.8.4.4"))
+           (chk "extra-block-mapped-by-v4" (not (ip-allowed-p v4-block "::ffff:8.8.8.8")))
+           (chk "extra-block-mapped-by-v6" (not (ip-allowed-p v6-block "::ffff:8.8.8.8")))
+           (chk "extra-block-v6-other" (ip-allowed-p v6-block "8.8.4.4"))
+           (chk "extra-block-v6-mapped-other" (ip-allowed-p v6-block "::ffff:8.8.4.4"))
+           (chk "loopback-gate-allows-v4" (ip-allowed-p loop-policy "127.0.0.1"))
+           (chk "loopback-gate-allows-v6" (ip-allowed-p loop-policy "::1"))
+           (chk "loopback-gate-allows-mapped" (ip-allowed-p loop-policy "::ffff:127.0.0.1"))
+           (chk "loopback-gate-keeps-global" (ip-allowed-p loop-policy "8.8.8.8"))
+           (chk "loopback-gate-keeps-private-blocked" (not (ip-allowed-p loop-policy "10.0.0.1")))
+           (chk "loopback-gate-requires-http" (not (ip-allowed-p loop-only "127.0.0.1")))
+           (chk "loopback-gate-requires-loopback-flag" (not (ip-allowed-p http-only "127.0.0.1")))
+           (chk "loopback-default-blocked" (not (ip-allowed-p (wh/webhook-default-ssrf-policy) "127.0.0.1"))))))
+
+  ;; DNS answer validation is all or fail, bounded at 16 answers, and never truncates.
+  (def test-resolved-ips () -> bool
+    (let* ((policy (wh/webhook-default-ssrf-policy))
+           (sixteen (rep-answer "8.8.8.8" 16 nil))
+           (seventeen (rep-answer "8.8.8.8" 17 nil)))
+      (and (chk "resolved-empty-dns" (ips-err-is policy nil (wh/WebhookErrDnsFailed)))
+           (chk "resolved-sixteen-ok" (match (wh/webhook-validate-resolved-ips policy sixteen) ((res/Ok ips) (fx= (len ips) 16)) (_ nil)))
+           (chk "resolved-seventeen-dns" (ips-err-is policy seventeen (wh/WebhookErrDnsFailed)))
+           (chk "resolved-seventeen-mixed-dns" (ips-err-is policy (cons "127.0.0.1" sixteen) (wh/WebhookErrDnsFailed)))
+           (chk "resolved-global-ok" (match (wh/webhook-validate-resolved-ips policy (list "8.8.8.8" "1.1.1.1")) ((res/Ok ips) (and (fx= (len ips) 2) (equal (cidr/ip-format (at ips 0)) "8.8.8.8") (equal (cidr/ip-format (at ips 1)) "1.1.1.1"))) (_ nil)))
+           (chk "resolved-private-blocked" (ips-err-is policy (list "8.8.8.8" "10.0.0.1") (wh/WebhookErrSsrfBlocked)))
+           (chk "resolved-mapped-private-blocked" (ips-err-is policy (list "::ffff:10.0.0.1") (wh/WebhookErrSsrfBlocked)))
+           (chk "resolved-mapped-global-ok" (match (wh/webhook-validate-resolved-ips policy (list "::ffff:8.8.8.8")) ((res/Ok ips) (fx= (len ips) 1)) (_ nil)))
+           (chk "resolved-bad-string-blocked" (ips-err-is policy (list "not-an-ip") (wh/WebhookErrSsrfBlocked)))
+           (chk "resolved-bad-among-good-blocked" (ips-err-is policy (list "8.8.8.8" "not-an-ip") (wh/WebhookErrSsrfBlocked)))
+           (chk "resolved-nat64-blocked" (ips-err-is policy (list "64:ff9b::8.8.8.8") (wh/WebhookErrSsrfBlocked))))))
+
+  ;; Retry-After parsing reads delay seconds only, saturating at the fixnum ceiling.
+  (def test-retry-after () -> bool
+    (and (chk "retry-after-empty" (null (wh/webhook-retry-after-secs "")))
+         (chk "retry-after-zero" (retry-after-is "0" 0))
+         (chk "retry-after-five" (retry-after-is "5" 5))
+         (chk "retry-after-leading-zero" (retry-after-is "05" 5))
+         (chk "retry-after-leading-zeros" (retry-after-is "007" 7))
+         (chk "retry-after-trailing" (null (wh/webhook-retry-after-secs "5 ")))
+         (chk "retry-after-space" (null (wh/webhook-retry-after-secs " 5")))
+         (chk "retry-after-plus" (null (wh/webhook-retry-after-secs "+5")))
+         (chk "retry-after-negative" (null (wh/webhook-retry-after-secs "-1")))
+         (chk "retry-after-alpha" (null (wh/webhook-retry-after-secs "12a")))
+         (chk "retry-after-date" (null (wh/webhook-retry-after-secs "Wed, 21 Oct 2015 07:28:00 GMT")))
+         (chk "retry-after-max" (retry-after-is "1152921504606846975" 1152921504606846975))
+         (chk "retry-after-saturates" (retry-after-is "999999999999999999999999999999" 1152921504606846975))
+         (chk "retry-after-overflow-saturates" (retry-after-is "1152921504606846976" 1152921504606846975))))
+
+  ;; Exponential backoff uses full jitter, caps each ceiling, and never overflows.
+  (def test-backoff () -> bool
+    (let ((half 576460752303423488) (maxv 1152921504606846975))
+      (and (chk "backoff-attempt0-half" (fx= (wh/webhook-backoff-ms 0 100 1000 half nil) 50))
+           (chk "backoff-attempt1-half" (fx= (wh/webhook-backoff-ms 1 100 1000 half nil) 100))
+           (chk "backoff-attempt2-half" (fx= (wh/webhook-backoff-ms 2 100 1000 half nil) 200))
+           (chk "backoff-attempt3-half" (fx= (wh/webhook-backoff-ms 3 100 1000 half nil) 400))
+           (chk "backoff-cap-half" (fx= (wh/webhook-backoff-ms 10 100 1000 half nil) 500))
+           (chk "backoff-cap-odd" (fx= (wh/webhook-backoff-ms 10 100 251 half nil) 126))
+           (chk "backoff-draw-max" (fx= (wh/webhook-backoff-ms 2 100 1000 maxv nil) 400))
+           (chk "backoff-draw-zero" (fx= (wh/webhook-backoff-ms 2 100 1000 0 nil) 0))
+           (chk "backoff-draw-one" (fx= (wh/webhook-backoff-ms 0 100 1000 1 nil) 0))
+           (chk "backoff-negative-attempt" (fx= (wh/webhook-backoff-ms -1 100 1000 half nil) 50))
+           (chk "backoff-base-zero" (fx= (wh/webhook-backoff-ms 2 0 1000 half nil) 0))
+           (chk "backoff-base-negative" (fx= (wh/webhook-backoff-ms 2 -5 1000 half nil) 0))
+           (chk "backoff-draw-negative" (fx= (wh/webhook-backoff-ms 2 100 1000 -1 nil) 0))
+           (chk "backoff-cap-zero" (fx= (wh/webhook-backoff-ms 2 100 0 half nil) 0))
+           (chk "backoff-cap-negative" (fx= (wh/webhook-backoff-ms 2 100 -1 half nil) 0))
+           (chk "backoff-huge-cap" (fx= (wh/webhook-backoff-ms 100 1000 maxv maxv nil) maxv))
+           (chk "backoff-huge-base" (fx= (wh/webhook-backoff-ms 100 maxv maxv maxv nil) maxv))
+           (chk "backoff-retry-after" (fx= (wh/webhook-backoff-ms 2 100 10000 half 5) 5000))
+           (chk "backoff-retry-after-cap" (fx= (wh/webhook-backoff-ms 2 100 10000 half 20) 10000))
+           (chk "backoff-retry-after-zero" (fx= (wh/webhook-backoff-ms 2 100 10000 half 0) 0))
+           (chk "backoff-retry-after-negative" (fx= (wh/webhook-backoff-ms 2 100 10000 half -3) 0))
+           (chk "backoff-retry-after-overrides-invalid" (fx= (wh/webhook-backoff-ms 2 0 10000 -1 5) 5000))
+           (chk "backoff-retry-after-huge" (fx= (wh/webhook-backoff-ms 2 100 10000 half maxv) 10000)))))
+)

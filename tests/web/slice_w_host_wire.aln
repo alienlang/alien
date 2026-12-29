@@ -263,7 +263,7 @@
                                 (list "slice_w_host_shim.mjs" "web_test_helpers.aln"
                                       "host_wire/slice_w_host_ops_a.aln" "host_wire/slice_w_host_ops_b.aln"
                                       "host_wire/slice_w_host_ops_c.aln" "host_wire/slice_w_host_ops_d.aln"
-                                      "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_test.aln") nil)))
+                                      "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_dev_sw_mods/modal_scroll.aln" "slice_w_host_dev_sw_mods/dev_core.aln" "slice_w_host_dev_sw_mods/dev_recovery_a.aln" "slice_w_host_dev_sw_mods/dev_recovery_b.aln" "slice_w_host_dev_sw_mods/sw.aln" "slice_w_host_test.aln") nil)))
            (sz-paths (append (prefix-dir web core nil) (prefix-dir web shell-fs nil)))
            (sz-r (at (run-shim node-bin (list (cat "{\"op\":\"gz_sizes\",\"paths\":" (j/encode (h/slist-to-vec sz-paths (vec))) "}"))) 0))
            (sz-vec (j/jget-vec sz-r "files" (vec)))

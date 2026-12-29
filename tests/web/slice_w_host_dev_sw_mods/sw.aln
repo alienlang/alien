@@ -1,0 +1,142 @@
+;;; tests/web/slice_w_host_dev_sw_mods/sw.aln -- Service worker state machine checks for slice_w_host_dev_sw.aln.
+
+(module slice_w_host_dev_sw_mods.sw
+  (export run-sw-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; Assert s matches ^alienpic-rel-<gen>-[0-9a-f]{16}$.
+  (def- chk-gen-cache-name ((nm str) (g str) (label str)) -> bool
+    (let ((pfx (cat "alienpic-rel-" g "-")))
+      (w/chk (and (s/starts-with nm pfx) (fx= (len nm) (fx+ (len pfx) 16))
+                  (h/lower-hex-p nm (len pfx) (len nm))) (cat label " gen_cache: " nm))))
+
+  ;; Build release files JSON object and Pure-Alien SHA-256 manifest JSON object for generation g.
+  (def- sw-rel-json ((g str)) -> (pair str str)
+    (let* ((idx (cat "<html><meta name=\"alien-gen\" content=\"" g "\"><body>" g "</body></html>"))
+           (app (cat "export default \"" g "\";")) (ak (cat "./v/" g "/app.mjs")))
+      (cons (cat "{\"./index.html\":" (j/encode idx) "," (j/encode ak) ":" (j/encode app) "}")
+            (cat "{\"gen\":" (j/encode g) ",\"files\":{\"./index.html\":" (j/encode (s/bytes-to-hex (sha256 idx)))
+                 "," (j/encode ak) ":" (j/encode (s/bytes-to-hex (sha256 app))) "}}"))))
+  ;; Build sw deploy action JSON for id, gen, and optional prev id.
+  (def- sw-dep ((id str) (g str) (prev str)) -> str
+    (let ((p (sw-rel-json g)))
+      (cat "{\"k\":\"deploy\",\"id\":" (j/encode id) ",\"gen\":" (j/encode g)
+           (if (fx> (len prev) 0) (cat ",\"prev\":" (j/encode prev)) "") ",\"files\":" (car p) ",\"manifest\":" (cdr p) "}")))
+  ;; Build sw worker mk action JSON.
+  (def- sw-mk ((id str) (g str)) -> str (cat "{\"k\":\"mk\",\"id\":" (j/encode id) ",\"gen\":" (j/encode g) ",\"manifest\":" (cdr (sw-rel-json g)) "}"))
+  ;; Build sw publish action JSON.
+  (def- sw-pub ((g str)) -> str (cat "{\"k\":\"pub\",\"files\":" (car (sw-rel-json g)) "}"))
+  ;; Build sw ALIEN_PIN_GEN message action JSON.
+  (def- sw-pin ((id str) (cid str) (g str)) -> str
+    (cat "{\"k\":\"msg\",\"id\":" (j/encode id) ",\"cid\":" (j/encode cid) ",\"data\":{\"type\":\"ALIEN_PIN_GEN\",\"gen\":" (j/encode g) "}}"))
+  ;; Build sw get action JSON for id, rel, and cid.
+  (def- sw-get ((id str) (rel str) (cid str)) -> str
+    (cat "{\"k\":\"get\",\"id\":" (j/encode id) ",\"rel\":" (j/encode rel) ",\"cid\":" (j/encode cid) "}"))
+
+  ;; Run first 6 sw.js tests and return dynamic pass count.
+  (def- run-sw-part-a ((node-bin str)) -> i64 !exec
+    (let* ((g1 "aaaaaaaaaaa1") (g2 "bbbbbbbbbbb2") (g3 "ccccccccccc3")
+           (r (w/run-shim node-bin (list
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-pub g1) "," (sw-mk "a" g1) ",{\"k\":\"reg\",\"id\":\"a\",\"inst\":true},{\"k\":\"inst\",\"id\":\"a\"},{\"k\":\"snap\"},{\"k\":\"reg\",\"id\":\"a\",\"inst\":false},{\"k\":\"act\",\"id\":\"a\"},{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"offline\",\"v\":true}," (sw-mk "b" g1) ",{\"k\":\"reg\",\"id\":\"b\",\"inst\":true},{\"k\":\"inst\",\"id\":\"b\"},{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"offline\",\"v\":true},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"tab1\"},"
+                     (sw-get "a" (cat "./v/" g1 "/app.mjs") "tab1") ",{\"k\":\"snap\"}," (sw-get "a" (cat "./v/" g2 "/app.mjs") "tab1") ","
+                     (sw-get "a" "./v/NOTAGEN/app.mjs" "tab1") "," (sw-get "a" "./v/ABCDEFabcdef/x" "tab1") ",{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"clients\",\"v\":[\"keep\",\"t\"]},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"keep\"},"
+                     (sw-dep "b" g2 "a") ",{\"k\":\"get2\",\"id\":\"b\",\"rel1\":\"./v/" g1 "/app.mjs\",\"rel2\":\"./v/" g2 "/app.mjs\",\"cid\":\"t\"},{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"clients\",\"v\":[\"tab1\"]},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"tab1\"},"
+                     (sw-dep "b" g2 "a") "," (sw-dep "c" g3 "b") ",{\"k\":\"offline\",\"v\":true}," (sw-get "c" (cat "./v/" g1 "/app.mjs") "tab1") ",{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-pub g2) "," (sw-mk "b" g2)
+                     ",{\"k\":\"reg\",\"id\":\"a\",\"wait\":true},{\"k\":\"reg\",\"id\":\"b\",\"inst\":true},{\"k\":\"inst\",\"id\":\"b\"},{\"k\":\"reg\",\"id\":\"b\",\"inst\":false,\"wait\":true},{\"k\":\"clients\",\"v\":[\"x\",\"y\",\"z\"]},"
+                     (sw-pin "a" "x" g1) "," (sw-pin "a" "y" g1) ",{\"k\":\"pin_pt\",\"cid\":\"z\",\"gen\":\"" g2 "\"}," (sw-pin "a" "z" g1)
+                     ",{\"k\":\"msg\",\"id\":\"a\",\"cid\":\"x\",\"data\":{\"type\":\"ALIEN_ACTIVATE_UPDATE\"}},{\"k\":\"snap\",\"id\":\"a\"}]}"))))
+           (s1 (j/jget-vec (at r 1) "rets" (vec))) (s1a (j/jget-map (at s1 1) "st" (map))) (s1b-sn (at s1 2)) (s1b (j/jget-map s1b-sn "st" (map)))
+           (s2 (j/jget-map (at (j/jget-vec (at r 3) "rets" (vec)) 1) "st" (map))) (s3 (j/jget-vec (at r 5) "rets" (vec)))
+           (s4 (j/jget-vec (at r 7) "rets" (vec))) (s5 (j/jget-vec (at r 9) "rets" (vec))) (s6 (at (j/jget-vec (at r 11) "rets" (vec)) 1)))
+      (w/t-sum (list
+        (let* ((pg1 (j/jget-map (j/jget-map s1a "pending_gen" (map)) g1 (map))) (stg (j/jget-str pg1 "stageName" ""))
+               (gc1 (j/jget-str (j/jget-map s1b "gen_cache" (map)) g1 "")) (ce1 (j/jget-map (j/jget-map s1b-sn "cacheEntries" (map)) gc1 (map))))
+          (chk-gen-cache-name stg g1 "sw1 stageName")
+          (w/chk (and (j/jget-bool pg1 "ready" nil) (not (has s1a "ready")) (equal gc1 stg)
+                      (equal (s/sort-strings (map-keys s1b)) (list "activated_gens" "client_pin" "gen_cache" "pending_gen"))
+                      (h/jvec-has (j/jget-vec s1b "activated_gens" (vec)) g1 0)
+                      (equal (j/jget-str ce1 "index.html" "") (cat "<html><meta name=\"alien-gen\" content=\"" g1 "\"><body>" g1 "</body></html>"))
+                      (equal (j/jget-str ce1 (cat "v/" g1 "/app.mjs") "") (cat "export default \"" g1 "\";"))) "sw1") 1)
+        (let ((pg2 (j/jget-map (j/jget-map s2 "pending_gen" (map)) g1 (map))))
+          (h/chk-bools pg2 (list "ready" "wasActive") nil "sw2") 1)
+        (let ((pin3a (j/jget-map (j/jget-map (j/jget-map (at s3 2) "st" (map)) "client_pin" (map)) "tab1" (map)))
+              (pin3b (j/jget-map (j/jget-map (j/jget-map (at s3 6) "st" (map)) "client_pin" (map)) "tab1" (map))))
+          (w/chk (and (fx= (at (at s3 0) 0) 200) (fx= (at (at s3 1) 0) 200) (fx= (at (at s3 3) 0) 503) (fx= (at (at s3 4) 0) 503)
+                      (fx= (at (at s3 5) 0) 503) (fx= (len (j/jget-vec (at s3 2) "stores" (vec))) (len (j/jget-vec (at s3 6) "stores" (vec))))
+                      (equal (j/jget-str pin3a "gen" "") g1) (fx> (j/jget-int pin3a "ts" 0) 0) (equal (j/jget-str pin3a "mode" "") "cached")
+                      (equal (j/jget-str pin3b "gen" "") g1) (fx= (j/jget-int pin3b "ts" -1) (j/jget-int pin3a "ts" -2))
+                      (equal (j/jget-str pin3b "mode" "") "cached")) "sw3") 1)
+        (let ((p4 (at s4 1)))
+          (w/chk (or (and (fx= (at p4 0) 200) (fx= (at p4 1) 503)) (and (fx= (at p4 0) 503) (fx= (at p4 1) 200))) "sw4 CAS") 1)
+        (let ((gc5 (j/jget-map (j/jget-map (at s5 2) "st" (map)) "gen_cache" (map))))
+          (w/chk (and (fx= (at (at s5 1) 0) 200) (has gc5 g1) (not (has gc5 g2))) "sw5") 1)
+        (let* ((st6 (j/jget-map s6 "st" (map))) (pins6 (j/jget-map st6 "client_pin" (map)))
+               (px (j/jget-map pins6 "x" (map))) (pz (j/jget-map pins6 "z" (map))))
+          (w/chk (and (j/jget-bool s6 "skipped" nil) (j/jget-bool (j/jget-map (j/jget-map st6 "pending_gen" (map)) g2 (map)) "ready" nil)
+                      (has (j/jget-map st6 "gen_cache" (map)) g2) (equal (j/jget-str px "gen" "") g1) (equal (j/jget-str px "mode" "") "cached")
+                      (equal (j/jget-str pz "gen" "") g2) (equal (j/jget-str pz "mode" "") "passthrough")) "sw6") 1)) 0)))
+
+  ;; Run remaining 7 sw.js tests and return dynamic pass count.
+  (def- run-sw-part-b ((node-bin str)) -> i64 !exec
+    (let* ((g1 "aaaaaaaaaaa1") (g2 "bbbbbbbbbbb2") (g3 "ccccccccccc3")
+           (r (w/run-shim node-bin (list
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-dep "b" g2 "a") "," (sw-pub g1) "," (sw-mk "bk" g1)
+                     ",{\"k\":\"reg\",\"id\":\"b\",\"inst\":true},{\"k\":\"inst\",\"id\":\"bk\"},{\"k\":\"reg\",\"id\":\"b\",\"inst\":false,\"wait\":true},{\"k\":\"adv\",\"ms\":172800000},{\"k\":\"clients\",\"v\":[]},"
+                     (sw-pin "b" "p" g2) ",{\"k\":\"offline\",\"v\":true},{\"k\":\"reg\",\"id\":\"bk\",\"inst\":false},{\"k\":\"reg\",\"id\":\"b\",\"wait\":false},{\"k\":\"act\",\"id\":\"bk\"},{\"k\":\"nav\",\"id\":\"bk\",\"cid\":\"n\"},{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"del_key\",\"gen\":\"" g1 "\",\"rel\":\"index.html\"},{\"k\":\"net\",\"rel\":\"v/" g1 "/app.mjs\",\"body\":\"tampered\"}," (sw-mk "re" g1) ",{\"k\":\"inst\",\"id\":\"re\"},{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-pub g2) "," (sw-mk "b" g2)
+                     ",{\"k\":\"pause_net\",\"at\":2},{\"k\":\"inst_bg\",\"id\":\"b\"},{\"k\":\"adv\",\"ms\":86400001},{\"k\":\"clients\",\"v\":[]}," (sw-pin "a" "q" g1) ",{\"k\":\"rel_net\"},{\"k\":\"inst_await\"},{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"del_cache\",\"gen\":\"" g1 "\"}," (sw-pub g2)
+                     ",{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"t2\"}," (sw-get "a" (cat "./v/" g2 "/app.mjs") "t2") ",{\"k\":\"snap\"}," (sw-mk "b" g2)
+                     ",{\"k\":\"inst\",\"id\":\"b\"},{\"k\":\"del_cache\",\"gen\":\"" g2 "\"}," (sw-get "a" (cat "./v/" g2 "/app.mjs") "t2")
+                     ",{\"k\":\"act\",\"id\":\"b\"},{\"k\":\"net\",\"rel\":\"v/" g2 "/app.mjs\",\"body\":\"tampered\"}," (sw-get "b" (cat "./v/" g2 "/app.mjs") "t2") ","
+                     (sw-pub g2) "," (sw-mk "fr" g2) ",{\"k\":\"inst\",\"id\":\"fr\"},{\"k\":\"act\",\"id\":\"fr\"},{\"k\":\"offline\",\"v\":true}," (sw-get "fr" (cat "./v/" g2 "/app.mjs") "t2") ",{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") "," (sw-dep "b" g2 "a") ",{\"k\":\"offline\",\"v\":true},"
+                     (sw-get "b" (cat "./v/" g2 "/app.mjs") "") "," (sw-get "b" (cat "./v/" g1 "/app.mjs") "")
+                     ",{\"k\":\"put_stage\",\"name\":\"alienpic-rel-" g3 "-1111111111111111\",\"rel\":\"v/" g3 "/app.mjs\",\"body\":\"leak\"},{\"k\":\"clr_match\"},"
+                     (sw-get "b" (cat "./v/" g3 "/app.mjs") "t9") ",{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"clients\",\"v\":[\"keep\"]},{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"keep\"},"
+                     (sw-dep "b" g2 "a") ",{\"k\":\"clients\",\"v\":[\"stranger\"]},{\"k\":\"adv\",\"ms\":31000},{\"k\":\"clr_del\"}," (sw-pin "b" "other" g2)
+                     ",{\"k\":\"snap\"},{\"k\":\"watch_del\",\"gen\":\"" g1 "\"}," (sw-pin "b" "stranger" g2) ",{\"k\":\"snap\"}]}")
+                "{\"op\":\"sw_world\"}"
+                (cat "{\"op\":\"sw_act\",\"acts\":[" (sw-dep "a" g1 "") ",{\"k\":\"nav\",\"id\":\"a\",\"cid\":\"nav1\"},{\"k\":\"clients\",\"v\":[]},"
+                     (sw-dep "b" g2 "a") ",{\"k\":\"snap\"},{\"k\":\"adv\",\"ms\":30001}," (sw-pin "b" "late" g2) ",{\"k\":\"snap\"}]}"))))
+           (s7 (j/jget-vec (at r 1) "rets" (vec))) (s8 (j/jget-vec (at r 3) "rets" (vec))) (s9 (j/jget-vec (at r 5) "rets" (vec)))
+           (s10 (j/jget-vec (at r 7) "rets" (vec))) (s11 (j/jget-vec (at r 9) "rets" (vec))) (s12a (j/jget-vec (at r 11) "rets" (vec))) (s12b (j/jget-vec (at r 13) "rets" (vec))))
+      (w/t-sum (list
+        (progn (w/chk-eq-i (at (at s7 1) 0) 200 "sw7") 1)
+        (progn (w/chk (and (s/starts-with (str (at s8 0)) "err:") (h/jvec-has (j/jget-vec (j/jget-map (at s8 1) "st" (map)) "activated_gens" (vec)) g1 0)) "sw8") 1)
+        (progn (w/chk (and (equal (str (at s9 0)) "reservation lost") (not (has (j/jget-map (j/jget-map (at s9 1) "st" (map)) "gen_cache" (map)) g2))) "sw9") 1)
+        (progn (w/chk (and (fx= (at (at s10 0) 0) 200) (fx= (j/jget-int (at s10 2) "updates" 0) 1) (fx= (at (at s10 5) 0) 503) (fx= (at (at s10 7) 0) 200)
+                           (equal (j/jget-str (j/jget-map (j/jget-map (j/jget-map (at s10 8) "st" (map)) "client_pin" (map)) "t2" (map)) "mode" "") "cached")) "sw10") 1)
+        (progn (w/chk (and (fx= (at (at s11 0) 0) 200) (fx= (at (at s11 1) 0) 503) (fx= (at (at s11 2) 0) 503)
+                           (not (h/jvec-any-sub (j/jget-vec (at s11 3) "matchCalls" (vec)) g3 0))) "sw11") 1)
+        (progn (w/chk (and (fx= (len (j/jget-vec (at s12a 1) "deletes" (vec))) 0) (fx>= (len (j/jget-vec (at s12a 2) "delOrder" (vec))) 1)
+                           (j/json-null-p (at (j/jget-vec (at s12a 2) "delOrder" (vec)) 0))) "sw12a") 1)
+        (progn (w/chk (and (has (j/jget-map (j/jget-map (at s12b 1) "st" (map)) "gen_cache" (map)) g1)
+                           (not (has (j/jget-map (j/jget-map (at s12b 2) "st" (map)) "gen_cache" (map)) g1))) "sw12b") 1)) 0)))
+
+  ;; Run all 13 sw.js state-machine tests and return dynamic pass count.
+  (def run-sw-tests ((node-bin str)) -> i64 !exec
+    (fx+ (run-sw-part-a node-bin) (run-sw-part-b node-bin)))
+)

@@ -1,0 +1,138 @@
+;;; tests/web/slice_w_host_dev_sw_mods/modal_scroll.aln -- Modal, scroll and animation checks for slice_w_host_dev_sw.aln.
+
+(module slice_w_host_dev_sw_mods.modal_scroll
+  (export run-modal-tests run-scroll-anim-measure-tests)
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; Run all 7 ModalHistory tests through the shared bridge and return the pass count.
+  (def run-modal-tests ((node-bin str)) -> i64 !exec
+    (let* ((r (w/run-shim node-bin (list
+                "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1}]}"
+                "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"set\",\"n\":0}]}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\",\"declines\":true}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":2},{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"set\",\"n\":1},{\"k\":\"pop\",\"i\":1}]}"
+                "{\"op\":\"mh_new\"}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"},{\"k\":\"set\",\"n\":1},{\"k\":\"set\",\"n\":0},{\"k\":\"settle\"},{\"k\":\"pop\",\"i\":1}]}"
+                "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\",\"entries\":[{\"amModal\":true,\"hostId\":\"OLD\",\"markerSeq\":4}],\"cleanup\":true}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"}]}"
+                "{\"op\":\"mh_new\",\"count\":1,\"i\":1,\"entries\":[{\"amBase\":true,\"hostId\":\"OLD\"},{\"amModal\":true,\"hostId\":\"OLD\",\"markerSeq\":9}]}"
+                "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"}]}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"back\"},{\"k\":\"settle\"}]}"
+                "{\"op\":\"mh_new\",\"count\":1,\"entries\":[{\"app\":1}]}" "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"resume\"}]}"
+                "{\"op\":\"mh_act\",\"acts\":[{\"k\":\"back\"},{\"k\":\"settle\"}]}")))
+           (m1a (at r 1)) (m1b (at r 2)) (m1c (at r 3)) (m2 (at r 5)) (m3d (at r 7)) (m3s (at r 9)) (m4 (at r 11))
+           (m5 (at r 13)) (m6a (at r 15)) (m6b (at r 16)) (m7a (at r 18)) (m7b1 (at r 20)) (m7b2 (at r 21)) (m7c1 (at r 23)) (m7c2 (at r 24)))
+      (w/t-sum (list
+        (let* ((ents (j/jget-vec m1a "entries" (vec)))
+               (_ (w/chk-eq-i (len ents) 2 "mh1 entries"))
+               (e0 (at ents 0)) (st1 (j/jget-map m1a "state" (map))))
+          (w/chk (and (j/jget-bool e0 "amBase" nil) (equal (j/jget-str e0 "hostId" "") "H1")
+                      (j/jget-bool st1 "amModal" nil) (not (j/jget-bool st1 "amBase" t))
+                      (equal (j/jget-str st1 "hostId" "") "H1") (fx= (j/jget-int st1 "markerSeq" 0) 1)
+                      (fx= (h/jvec-count (j/jget-vec m1b "log" (vec)) "back" 0 0) 1) (j/jget-bool m1b "cleanup" nil)
+                      (not (j/jget-bool m1c "cleanup" t)) (fx= (j/jget-int m1c "active" -1) 0) (fx= (j/jget-int m1c "pops" -1) 0)) "mh1") 1)
+        (progn (w/chk (and (fx= (j/jget-int m2 "pops" 0) 1) (fx= (j/jget-int m2 "count" -1) 0)
+                           (fx= (h/jvec-count (j/jget-vec m2 "log" (vec)) "back" 0 0) 1) (fx= (j/jget-int m2 "active" -1) 0)) "mh2") 1)
+        (progn (w/chk (and (fx= (j/jget-int m3d "pops" 0) 1) (fx> (j/jget-int m3d "active" 0) 0) (j/jget-bool (j/jget-map m3d "state" (map)) "amModal" nil)
+                           (fx= (j/jget-int m3s "count" 0) 1) (fx> (j/jget-int m3s "active" 0) 0) (j/jget-bool (j/jget-map m3s "state" (map)) "amModal" nil)) "mh3") 1)
+        (progn (w/chk (and (fx= (j/jget-int m4 "i" -1) 0) (j/jget-bool (j/jget-map m4 "state" (map)) "amBase" nil)
+                           (fx= (h/jvec-count (j/jget-vec m4 "log" (vec)) "push" 0 0) 1)
+                           (fx= (j/jget-int m4 "active" -1) 0) (not (j/jget-bool m4 "cleanup" t))) "mh4") 1)
+        (progn (w/chk (and (fx= (len (j/jget-vec m5 "entries" (vec))) 2) (fx> (j/jget-int m5 "active" 0) 1)
+                           (fx= (j/jget-int (j/jget-map m5 "state" (map)) "markerSeq" 0) (j/jget-int m5 "active" -1))) "mh5") 1)
+        (let ((l6 (j/jget-vec m6a "log" (vec))))
+          (w/chk (and (fx> (len l6) 0) (equal (str (at l6 (fx- (len l6) 1))) "back")
+                      (fx= (j/jget-int m6a "pops" -1) 0) (j/jget-bool m6a "cleanup" nil) (not (j/jget-bool m6b "cleanup" t))) "mh6") 1)
+        (let ((st7a (j/jget-map m7a "state" (map))) (st7b (j/jget-map m7b1 "state" (map))) (e7c0 (at (j/jget-vec m7c1 "entries" (vec)) 0)))
+          (w/chk (and (not (j/jget-bool m7a "cleanup" t)) (not (j/jget-bool st7a "amModal" t)) (fx= (j/jget-int st7a "markerSeq" -1) 0)
+                      (fx= (len (j/jget-vec m7a "entries" (vec))) 1) (fx= (len (j/jget-vec m7b1 "entries" (vec))) 2)
+                      (equal (j/jget-str st7b "hostId" "") "H1") (fx= (j/jget-int st7b "markerSeq" 0) (j/jget-int m7b1 "active" -1))
+                      (fx= (j/jget-int m7b2 "pops" 0) 1) (fx= (len (j/jget-vec m7c1 "entries" (vec))) 2)
+                      (fx= (j/jget-int e7c0 "app" 0) 1) (j/jget-bool e7c0 "amBase" nil) (fx= (j/jget-int m7c2 "pops" 0) 1)) "mh7") 1)) 0)))
+
+  ;; Assert scroll/sheet math and TextMeasurer wrap/pin/watch results and return dynamic pass count.
+  (def- verify-scroll-and-measure ((ss any) (ms any)) -> i64
+    (let ((ml (j/jget-int ss "ml" 0)) (mp (j/jget-int ss "mp" 0)) (hi (j/jget-map ms "hi" (map))))
+      (w/t-sum (list
+        (progn (h/chk-ints ss (list (cons "s10k" 3400000) (cons "sMax" (j/jget-int ss "maxC" -1)) (cons "f0" 0)
+                                    (cons "fm" mp) (cons "fz" 0) (cons "ibVal" ml) (cons "i0" 0) (cons "imidVal" (fx/ ml 2)) (cons "iz" 0)) "scroll") 1)
+        (progn (w/chk-eq-i (fx- 800 (j/jget-int ss "g0h" 0)) 101 "sheet large top")
+               (h/chk-ints ss (list (cons "g0l" 699) (cons "g1h" 350)) "sheet")
+               (w/chk (and (s/starts-with (j/jget-str ss "sp" "") "linear(0, ") (s/ends-with (j/jget-str ss "sp" "") ", 1)")) "spring") 1)
+        (progn (h/chk-svec (j/jget-vec ms "w1" (vec)) (list "hello" "world") 0 "w1")
+               (h/chk-svec (j/jget-vec ms "w2" (vec)) (list "abcd" "efgh" "ij") 0 "w2")
+               (h/chk-svec (j/jget-vec ms "nw0" (vec)) (list "a b c") 0 "nw0")
+               (h/chk-svec (j/jget-vec ms "nwm" (vec)) (list "a b c") 0 "nwm")
+               (h/chk-svec (j/jget-vec ms "nl" (vec)) (list "a" "" "b") 0 "nl")
+               (h/chk-svec (j/jget-vec ms "frLines" (vec)) (list "hello" "world") 0 "frLines")
+               (h/chk-ints ms (list (cons "ml" 2) (cons "lh224" 280) (cons "lh300" 375) (cons "frMax" 768) (cons "mqN" 2)) "meas")
+               (h/chk-ints hi (list (cons "wQ4" 256) (cons "hQ4" 280)) "meas.hi")
+               (h/chk-bools ms (list "zwj" "pinSame" "mqOff") (list "has10") "meas")
+               (h/chk-strs ms (list (cons "pinLine0" "hello world") (cons "mq1" "(resolution: 2dppx)")) "meas")
+               (w/chk (and (s/starts-with (j/jget-str ms "fcss" "") "700 14px -apple-system") (fx= (len (j/jget-vec ms "why" (vec))) 3)) "meas extra") 1)) 0)))
+
+  ;; Run scroll math, LazyList, scaled LazyList, sheet, 3 WAAPI animation tests, and 3+1 measure tests.
+  (def run-scroll-anim-measure-tests ((node-bin str) (root str)) -> (pair i64 i64) (!io !exec)
+    (let* ((ll-tree (w/ambp 1 1 1 (list (w/op-create 1 9) (w/op-create 2 0) (w/op-root 1) (w/op-insert 1 2 0)
+                                        (w/op-frame 1 0 0 6400 12800) (w/op-frame 2 0 0 6400 5440) (w/op-list 1 7 10000 0 10 5440 0 0 0))))
+           (sc-tree (w/ambp 1 1 1 (list (w/op-create 1 9) (w/op-root 1) (w/op-frame 1 0 0 6400 12800) (w/op-list 1 3 16000000 0 10 256 0 0 0))))
+           (sh-tree (w/ambp 1 1 1 (list (w/op-create 1 0) (w/op-create 5 1) (w/op-root 1) (w/op-present (list (vec 0 5 2 "Photo")))
+                                        (w/op-i32 5 29 1) (w/op-frame 1 0 0 6400 12800) (w/op-frame 5 0 0 6400 10000))))
+           (rp-tree (w/base-tree 1 (list (w/op-create 4 0) (w/op-insert 1 4 2) (w/op-frame 4 0 0 3200 3200))))
+           (p-anim-op (w/ambp 0 1 2 (list (w/op-i32 2 23 512) (w/op-i32 2 27 260) (w/op-i32 2 1 128))))
+           (r (w/run-shim node-bin (list
+                "{\"op\":\"misc\",\"kind\":\"scroll_sheet\"}"
+                (cat "{\"op\":\"misc\",\"kind\":\"meas\",\"ammqHex\":" (j/encode (w/ammq 1 1 1536 "hello world")) "}")
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode ll-tree) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":1,\"clientH\":800,\"scrollTop\":1000},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-scroll-to 1 32000 1)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode sc-tree) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":1,\"clientH\":800,\"scrollH\":4194304,\"scrollTop\":4193503.5},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"},{\"k\":\"raf\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"set_el\",\"id\":1,\"scrollTop\":1000},{\"k\":\"disp\",\"id\":1,\"t\":\"scroll\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode sh-tree) "}") "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 (list (w/op-i32 2 23 512) (w/op-i32 2 27 260) (w/op-i32 2 28 2)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-anim-op) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-i32 2 27 0) (w/op-i32 2 23 256)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode rp-tree) "}")
+                (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-anim-op) "},{\"patch\":" (j/encode (w/ambp 0 1 3 (list (w/op-remove 1 2) (w/op-insert 4 2 0) (w/op-i32 2 23 256) (w/op-i32 2 1 200)))) "}]}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"},{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
+                (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (w/base-tree 1 nil)) "}")
+                "{\"op\":\"h_act\",\"acts\":[{\"k\":\"vp\",\"incEnv\":true},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}")))
+           (ll1 (at r 4)) (ll2 (at r 7)) (sc1 (at r 10)) (sc2 (at r 12)) (shs (at r 14)) (an1 (at r 18)) (an0 (at r 22)) (arp (at r 26)) (mvp (at r 29))
+           (n1 (w/t-sum (list
+                 (let* ((e1 (j/jget-map (j/jget-map ll1 "els" (map)) "1" (map))) (b1 (j/jget-vec ll1 "batches" (vec)))
+                        (rec1 (at (j/jget-vec (at b1 (fx- (len b1) 1)) "recs" (vec)) 0)))
+                   (w/chk (and (equal (j/jget-str (j/jget-map e1 "attrs" (map)) "role" "") "list") (equal (j/jget-str e1 "trackH" "") "3400000px")
+                               (fx= (j/jget-int rec1 "arg0" 0) 16000) (fx= (len (j/jget-vec ll2 "batches" (vec))) (fx+ (len b1) 1))) "LazyList") 1)
+                 (let* ((sb1 (j/jget-vec sc1 "batches" (vec))) (srec (at (j/jget-vec (at sb1 (fx- (len sb1) 1)) "recs" (vec)) 0))
+                        (tx1 (j/jget-str (j/jget-map (j/jget-map sc1 "els" (map)) "1" (map)) "winTx" ""))
+                        (tx2 (j/jget-str (j/jget-map (j/jget-map sc2 "els" (map)) "1" (map)) "winTx" "")))
+                   (w/chk (and (fx= (j/jget-int srec "arg0" 0) (fx- (fx* 16000000 256) 12800)) (s/starts-with tx1 "translate3d(0, ") (not (equal tx1 tx2))) "scaled LazyList") 1)
+                 (let ((lay0 (at (j/jget-vec shs "layers" (vec)) 0)))
+                   (h/chk-strs lay0 (list (cons "role" "dialog") (cons "ovY" "auto") (cons "bot" "0")) "sheet") 1)
+                 (progn (w/chk-eq-s (j/jget-str (j/jget-map (j/jget-map (j/jget-map an1 "els" (map)) "2" (map)) "style" (map)) "transform" "") "translate3d(0px, 0px, 0) rotate(0deg) scale(2)" "WAAPI") 1)
+                 (let ((e20 (j/jget-map (j/jget-map an0 "els" (map)) "2" (map))))
+                   (w/chk (and (fx= (len (j/jget-vec e20 "anims" (vec))) 2) (j/jget-bool e20 "animNull" nil)
+                               (equal (j/jget-str (at (j/jget-vec e20 "anims" (vec)) 0) "ps" "") "idle")) "duration=0 cancel") 1)
+                 (let ((e2r (j/jget-map (j/jget-map arp "els" (map)) "2" (map))) (e4r (j/jget-map (j/jget-map arp "els" (map)) "4" (map))))
+                   (w/chk (and (fx= (len (j/jget-vec e2r "anims" (vec))) 2) (equal (j/jget-str (at (j/jget-vec e2r "anims" (vec)) 0) "ps" "") "idle")
+                               (fx= (at (j/jget-vec e4r "boxKids" (vec)) 0) 2)) "reparent cancel") 1)
+                 (progn (w/chk-eq-i (j/jget-int (at (j/jget-vec (at (j/jget-vec mvp "batches" (vec)) 1) "recs" (vec)) 0) "aux" 0) 2 "VIEWPORT aux_seq") 1))
+                 (verify-scroll-and-measure (at r 0) (at r 1))))
+           (code (cat "import(" (j/encode (sh/path-join root "ext/touch/web/am_web_measure.mjs"))
+                      ").then((M)=>{const m=new M.TextMeasurer({ctx:{measureText:(s)=>({width:[...s].length*8})}});"
+                      "const f=\"\\u{1F468}\\u200D\\u{1F469}\";process.stdout.write(JSON.stringify(m.wrap(\"ab\"+f+\"cd\",224,400,384).lines));})"))
+           (pr (sh/exec-cmd (list node-bin "-e" code) "")))
+      (if (fx= (at pr 0) 0)
+        (progn (w/chk (s/contains (at pr 1) (w/bytes-of (list 240 159 145 168 226 128 141 240 159 145 169))) "Intl.Segmenter ZWJ") (w/t-pass (cons n1 0)))
+        (w/t-skip (cons n1 0) "Intl.Segmenter grapheme wrap" (cat "node probe exited " (str (at pr 0)))))))
+)
