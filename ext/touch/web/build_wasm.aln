@@ -944,11 +944,14 @@
       0)))
 
 ;; True when dir is not a default directory of the shipped files: that of this checkout or of the working directory, or
-;; any build/wasm, which can be that of another checkout. All are compared by their resolved paths. A path that does not
-;; resolve, because its parent is missing, is refused too.
+;; any build/wasm, which can be that of another checkout. All are compared by their resolved paths, in lower case, so a
+;; folder the disk spells build/WASM is refused too. A path that does not resolve, because its parent is missing, is
+;; refused too.
 (def- test-dir? ((dir str) (root str)) -> bool !exec
-  (let ((real (or (sh/realpath dir) "")))
-    (not (or (s/ends-with real "/build/wasm") (includes real (list "" (or (sh/realpath (cat root "/build/wasm")) "") (or (sh/realpath "build/wasm") "")))))))
+  (let ((real (bytes-ascii-downcase (or (sh/realpath dir) ""))))
+    (not (or (s/ends-with real "/build/wasm")
+             (includes real (list "" (bytes-ascii-downcase (or (sh/realpath (cat root "/build/wasm")) ""))
+                                (bytes-ascii-downcase (or (sh/realpath "build/wasm") ""))))))))
 
 ;; CLI uses the script location so it can build from outside the repo root. A last argument --test-no-search skips the size
 ;; search, for tests that build many faulty engines. It needs an --out-dir that is not the default directory of the
