@@ -8,7 +8,9 @@
   (import cpu.rt_iface :as rt)
   (import ml.bin_codec :as bc)
   (import ml.math_pure :as math)
-  (export register-moe-ssm-verbs!)
+  (export register-moe-ssm-verbs! verb-tag tag-name dispatch-tag
+          handle-gate handle-scatter handle-combine handle-swiglu handle-mamba
+          handle-delta handle-append handle-decode)
 
   ;; Short-circuit the frozen (ok . value) / (err . RtErr) ABI without translating errors.
   (defmacro with-ok (bindings &rest body)
@@ -835,13 +837,37 @@
           ((aliases? out (list q kc vc bt lens)) (rt/err-val "ERR_INVALID_ARG" "decode output aliases an input"))
           (t (checked-decode! st args out q kc vc bt lens))))))
 
-  ;; Register exact spellings; storing effectful handlers requires dynamic capability.
-  (def register-moe-ssm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((r1 (rt/verb-register! reg "MOE_TOPK_GATE" handle-gate))
-           (r2 (rt/verb-register! r1 "MOE_SCATTER_TOKENS" handle-scatter))
-           (r3 (rt/verb-register! r2 "MOE_COMBINE_EXPERTS" handle-combine))
-           (r4 (rt/verb-register! r3 "MOE_SWIGLU_EXPERTS" handle-swiglu))
-           (r5 (rt/verb-register! r4 "SSM_MAMBA2_STEP" handle-mamba))
-           (r6 (rt/verb-register! r5 "SSM_DELTANET_STEP" handle-delta))
-           (r7 (rt/verb-register! r6 "PAGED_KV_APPEND" handle-append)))
-      (rt/verb-register! r7 "PAGED_ATTN_DECODE" handle-decode))))
+  ;; Exact MoE/SSM tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 12 ,mode ,key
+       ("MOE_TOPK_GATE" (handle-gate ,st ,args))
+       ("MOE_SCATTER_TOKENS" (handle-scatter ,st ,args))
+       ("MOE_COMBINE_EXPERTS" (handle-combine ,st ,args))
+       ("MOE_SWIGLU_EXPERTS" (handle-swiglu ,st ,args))
+       ("SSM_MAMBA2_STEP" (handle-mamba ,st ,args))
+       ("SSM_DELTANET_STEP" (handle-delta ,st ,args))
+       ("PAGED_KV_APPEND" (handle-append ,st ,args))
+       ("PAGED_ATTN_DECODE" (handle-decode ,st ,args))))
+
+  ;; Resolve an exact MoE/SSM verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected MoE/SSM handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Register exact spellings without taking ownership of the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-moe-ssm-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "MOE_TOPK_GATE" handle-gate))
+            (r2# (rt/verb-register! r1# "MOE_SCATTER_TOKENS" handle-scatter))
+            (r3# (rt/verb-register! r2# "MOE_COMBINE_EXPERTS" handle-combine))
+            (r4# (rt/verb-register! r3# "MOE_SWIGLU_EXPERTS" handle-swiglu))
+            (r5# (rt/verb-register! r4# "SSM_MAMBA2_STEP" handle-mamba))
+            (r6# (rt/verb-register! r5# "SSM_DELTANET_STEP" handle-delta))
+            (r7# (rt/verb-register! r6# "PAGED_KV_APPEND" handle-append)))
+       (rt/verb-register! r7# "PAGED_ATTN_DECODE" handle-decode))))

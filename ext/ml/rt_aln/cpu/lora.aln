@@ -27,7 +27,8 @@
 (module cpu.lora
   (import cpu.rt_iface :as rt)
   (import macros :as m)
-  (export register-lora-verbs!)
+  (export register-lora-verbs! verb-tag tag-name dispatch-tag
+          lora-fwd lora-bwd lora-merge lora-unmerge lora-multi-fwd dora-fwd)
 
   ;; Distinguish malformed arguments from tensor layout or dtype errors.
   (def- invalid ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
@@ -439,11 +440,33 @@
                  (y (host-arg st args 5 "y")) (alpha (alpha-arg args 6)))
         (dora-slots st x w a b mags y alpha))))
 
-  ;; Install the six CPU PEFT verbs without changing the frozen registry ABI.
-  (def register-lora-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((reg (rt/verb-register! reg "LORA_FWD" lora-fwd))
-           (reg (rt/verb-register! reg "LORA_BWD" lora-bwd))
-           (reg (rt/verb-register! reg "LORA_MERGE" lora-merge))
-           (reg (rt/verb-register! reg "LORA_UNMERGE" lora-unmerge))
-           (reg (rt/verb-register! reg "LORA_MULTI_FWD" lora-multi-fwd)))
-      (rt/verb-register! reg "DORA_FWD" dora-fwd))))
+  ;; Exact PEFT tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 11 ,mode ,key
+       ("LORA_FWD" (lora-fwd ,st ,args))
+       ("LORA_BWD" (lora-bwd ,st ,args))
+       ("LORA_MERGE" (lora-merge ,st ,args))
+       ("LORA_UNMERGE" (lora-unmerge ,st ,args))
+       ("LORA_MULTI_FWD" (lora-multi-fwd ,st ,args))
+       ("DORA_FWD" (dora-fwd ,st ,args))))
+
+  ;; Resolve an exact PEFT verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected PEFT handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Install the six CPU PEFT verbs without taking ownership of the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-lora-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "LORA_FWD" lora-fwd))
+            (r2# (rt/verb-register! r1# "LORA_BWD" lora-bwd))
+            (r3# (rt/verb-register! r2# "LORA_MERGE" lora-merge))
+            (r4# (rt/verb-register! r3# "LORA_UNMERGE" lora-unmerge))
+            (r5# (rt/verb-register! r4# "LORA_MULTI_FWD" lora-multi-fwd)))
+       (rt/verb-register! r5# "DORA_FWD" dora-fwd))))

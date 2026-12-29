@@ -9,7 +9,7 @@
 (def- ok ((r (pair sym any))) -> any
   (if (eq (car r) 'ok) (cdr r) (error (cat (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
 
-;; Touch all eight numeric tag branches in the same binary, without initializing a registry.
+;; Touch all eighteen numeric tag branches in the same binary, without initializing a registry.
 (def- check-owners ((st rt/RtState) (names (list str))) -> i64 (!actors !ffi !try)
   (if (null names) 0
     (let* ((name (car names)) (tag (cpu/cpu-verb-tag name)) (r (cpu/cpu-dispatch-tag st tag nil)))
@@ -42,7 +42,36 @@
       (error "CAST PTX is missing its vector conversion") 0)
     (check-owners st '("CPU_BF16_GEMM" "CPU_BF16_GEMM_FAST" "FP8_GEMM_CPU" "CPU_MT_TBE_FWD"
                        "ADD" "QUANT_INT4_GEMM" "TBE_FWD" "CPU_GET_THREADS"))
+    (check-owners st '("MATMUL" "GEMM" "BMM" "GEMV" "CPU_GEMM_F32" "CPU_GEMM_F64" "CPU_GEMM_PACK"
+                       "CPU_GEMM_PACKED" "TRANSPOSE_2D"
+                       "CPU_RMSNORM_FWD" "CPU_RMSNORM_BWD" "CPU_RMSNORM_BWD_DX" "CPU_RMSNORM_BWD_DW"
+                       "CPU_LAYERNORM_FWD" "CPU_LAYERNORM_BWD" "CPU_LAYERNORM_BWD_DX" "CPU_SOFTMAX_FWD"
+                       "CPU_SOFTMAX_BWD" "CPU_CROSS_ENTROPY_FWD" "CPU_CROSS_ENTROPY_BWD" "CPU_CE_FWD"
+                       "CPU_CE_BWD" "CPU_GELU_FWD" "CPU_GELU_TANH_FWD" "CPU_GELU_BWD" "CPU_SILU_FWD"
+                       "CPU_SILU_BWD" "CPU_SWIGLU_FWD" "CPU_SWIGLU_BWD" "CPU_SWIGLU_BWD_GATE"
+                       "CPU_SWIGLU_BWD_UP" "CPU_RELU_BWD" "CPU_BIAS_ADD" "CPU_ELEMWISE_CHAIN"
+                       "CPU_STRIDED_GATHER" "CPU_ADAMW_STEP" "CPU_SDPA_FWD" "CPU_SDPA_BWD"
+                       "CPU_SDPA_BWD_Q" "CPU_SDPA_BWD_KV" "CPU_LLAMA_BLOCK_FWD"
+                       "LORA_FWD" "LORA_BWD" "LORA_MERGE" "LORA_UNMERGE" "LORA_MULTI_FWD" "DORA_FWD"
+                       "MOE_TOPK_GATE" "MOE_SCATTER_TOKENS" "MOE_COMBINE_EXPERTS" "MOE_SWIGLU_EXPERTS"
+                       "SSM_MAMBA2_STEP" "SSM_DELTANET_STEP" "PAGED_KV_APPEND" "PAGED_ATTN_DECODE"
+                       "INTERACT_DOT_FWD" "INTERACT_DOT_BWD" "INTERACT_CROSS_FWD" "INTERACT_CROSS_BWD"
+                       "INTERACT_CROSS_V1_FWD" "INTERACT_CROSS_V1_BWD" "INTERACT_POOL_FWD"
+                       "INTERACT_POOL_BWD" "INTERACT_CONCAT_FWD" "INTERACT_CONCAT_BWD"
+                       "INTERACT_GATHER_FWD" "INTERACT_GATHER_BWD" "INTERACT_GATHER_DOT_FWD"
+                       "INTERACT_GATHER_DOT_BWD" "HSTU_FWD" "HSTU_BWD" "HSTU_JAGGED_TO_PADDED"
+                       "HSTU_PADDED_TO_JAGGED" "HSTU_REL_BIAS" "LINALG_CHOLESKY"
+                       "LINALG_TRIANGULAR_SOLVE" "LINALG_LU_SOLVE" "LINALG_INV" "LINALG_QR" "LINALG_EIGH"
+                       "LINALG_SVD" "LINALG_DET" "LINALG_TRACE" "FFT_1D" "IFFT_1D" "RFFT_1D" "IRFFT_1D"
+                       "STFT_1D" "HASH_IDS" "HASH_BYTES" "HASH_BUCKET" "HASHED_CROSS" "VOCAB_BUILD"
+                       "VOCAB_REMAP" "VOCAB_LOOKUP" "DENSE_TRANSFORM" "DENSE_STATS"
+                       "QUANTILE_BOUNDARIES" "LIST_SLICE" "LOAD_FEATURE" "DYN_EMB_CREATE"
+                       "DYN_EMB_DESTROY" "DYN_EMB_FREE" "DYN_EMB_LOOKUP" "DYN_EMB_INSERT" "DYN_EMB_IMPORT"
+                       "DYN_EMB_UPDATE_ADAGRAD" "DYN_EMB_BWD_ADAGRAD" "DYN_EMB_EVICT" "DYN_EMB_STATS"
+                       "DYN_EMB_EXPORT" "DYN_EMB_TEARDOWN_ALL" "ANN_PQ_CREATE" "ANN_PQ_TRAIN"
+                       "ANN_PQ_ADD" "ANN_PQ_SEARCH" "ANN_PQ_SEARCH_FILTERED" "ANN_PQ_COUNT"
+                       "ANN_PQ_DELETE" "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE"))
     (check-mt st)
     (rt/rt-state-destroy! st)
-    (print "[PASS] CPU/PTX co-link: all eight static CPU families, no legacy registry")
+    (print "[PASS] CPU/PTX co-link: all eighteen static CPU families routed without !dyn; no legacy registry")
     0))
