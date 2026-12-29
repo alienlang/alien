@@ -14,5 +14,5 @@ make bootstrap
 
 Additional `stage0_vm` CLI modes and precedence:
 - `stage0_vm [--gc-stress] [--verify-stage1] [--jobs N|auto] [--bootstrap-entry <fn>] --bootstrap <build/xa_compiler_all.aln> <out_bin>` (default Stage-1 entry `xa-compile-air-m4b-elf-packed`, default jobs `auto` bounded by CPU affinity, a host-RAM heuristic of ~512 MiB per worker, and 64; automatic sizing is a host-RAM heuristic rather than an enforced memory limit, so set `ALIEN_STAGE0_JOBS` explicitly on memory-constrained runners; CLI flags override env vars `ALIEN_BOOTSTRAP_ENTRY=<fn>`, `ALIEN_VERIFY_STAGE1=1`, and `ALIEN_STAGE0_JOBS=N|auto`; in Stage-0 `i64-vec-make` caps vector length at 67,108,864 elements).
-- `stage0_vm [--gc-stress] --self-test` (runs the built-in VM core, macro, reader, codec, parallel `pmap`, and negative self-test suite).
+- `stage0_vm [--gc-stress] --self-test` (runs the VM core and macro programs `tests/stage0/stage0_selftest_{core,macros}.aln`, so start it from the repo root, then the built-in reader, codec, parallel `pmap`, and negative self-test suite).
 - `stage0_vm [--gc-stress] [--jobs N|auto] <file.aln> [expr] [-- args...]` (standalone runner mode; defaults to serial `1` job unless `--jobs` or `ALIEN_STAGE0_JOBS` is set, with `--jobs` taking precedence).
