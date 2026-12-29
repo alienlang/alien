@@ -22,8 +22,40 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import runner_fixtures :only (count-substr-from))
 (import mt_test_helpers :only (alloc-bytes check-ok disasm-fn-slice line1 skip-tool))
+
+;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed under --no-skip, or when
+;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI is set to any non-empty value other than "0", so CI=1 and CI=true both
+;; count) and Clang detection via `--version` output, never via a path substring.
+;; Probe the resolved `cc` argv: -1 = absent, 0 = broken (e.g. /bin/false), 1 = runs but not Clang-compatible,
+;; 2 = Clang-compatible. The full argv goes to `--version`, so `/usr/bin/env clang` reads as Clang and
+;; `clang --bogus-flag` reads as broken instead of passing on its first word.
+(def- fmt-cc-probe ((cc (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null cc)
+    -1
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (cond
+        ((not (fx= (at r 0) 0)) 0)
+        ((or (s/contains (at r 1) "clang") (s/contains (at r 1) "Clang")) 2)
+        (t 1)))))
+
+;; True when CC is configured but names a compiler that cannot even run: fail closed
+;; immediately, even if the C-dependent checks would otherwise skip.
+(def- fmt-cc-broken-p ((cc (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((raw (sh/getenv "CC")))
+    (and (stringp raw) (fx> (len raw) 0) (fx= (fmt-cc-probe cc) 0))))
+(def- fmt-require ((label str) (tool str) (strict bool)) -> bool !io
+  (if strict
+    (check-ok (cat label " requires " tool " under --no-skip") nil)
+    (skip-tool label tool)))
+(def- fmt-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
 
 ;; The three regression sources and their expected-line files.
 (def- fmt-srcs () -> (list str)
@@ -47,13 +79,13 @@
            (fmt-run-all (cdr srcs) opt target pfx tmp)))))
 
 ;; Lane 1: x86-64 Linux at `opt`: expected lines, then minsd / maxsd in a -g build of the min/max source.
-(def- fmt-lane-x64 ((opt str) (tmp str) (od (? str))) -> bool (!io !fs-ro !exec !try)
+(def- fmt-lane-x64 ((opt str) (tmp str) (od (? str)) (strict bool)) -> bool (!io !fs-ro !exec !try)
   (let* ((runs (check-ok (cat "f64 min/max/cvt/cc: x86-64 " opt " regression sources print their expected lines")
                  (fmt-run-all (fmt-srcs) opt nil nil tmp)))
          (gbin (cat tmp "/mm_g" opt))
          (gc (sh/exec-cmd (list "./build/alien" opt "-g" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln" "--bin" gbin) "")))
     (if (null od)
-      (and runs (skip-tool (cat "f64 min/max: x86-64 " opt " minsd/maxsd") "objdump"))
+      (and runs (fmt-require (cat "f64 min/max: x86-64 " opt " minsd/maxsd") "objdump" strict))
       (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" gbin) ""))
              (dis (at d 1))
              (k (fx+ (count-substr-from dis "minsd" 0 0) (count-substr-from dis "maxsd" 0 0))))
@@ -222,9 +254,9 @@
 ;; and 128-bit SSE2 xmm: 1/1 zmm + 2/2 ymm + 3/3 xmm minpd/maxpd = 6/6 total, with all 12 scalar minsd/maxsd paired
 ;; around horizontal-reduction unpckhpd strictly outside every backward-branch loop while the scalar tail keeps predicted
 ;; branches), and psor-sweep keeps its predictable branch.
-(def- fmt-lane-shapes ((tmp str) (od (? str))) -> bool (!io !exec)
+(def- fmt-lane-shapes ((tmp str) (od (? str)) (strict bool)) -> bool (!io !exec)
   (if (null od)
-    (skip-tool "f64 min/max: branchy-bench select shapes" "objdump")
+    (fmt-require "f64 min/max: branchy-bench select shapes" "objdump" strict)
     (let* ((bin (cat tmp "/branchy_g"))
            (c (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--strict-types" "--file" "bench/f64_branchy_bench.aln"
                                  "--bin" bin) ""))
@@ -304,10 +336,10 @@
          (if (= (at d 0) 0) d (fmt-a64-dis (cdr ods) bin))))))
 
 ;; Lane 3: AArch64 under qemu: expected lines at -O1 / -O2 and fcsel for the min/max source.
-(def- fmt-lane-a64 ((tmp str) (od (? str))) -> bool (!io !fs-ro !exec !try)
+(def- fmt-lane-a64 ((tmp str) (od (? str)) (strict bool)) -> bool (!io !fs-ro !exec !try)
   (let ((qemu (sh/find-qemu-aarch64)))
     (if (null qemu)
-      (skip-tool "f64 min/max/cvt/cc: AArch64 -O1/-O2 regression sources" "qemu-aarch64")
+      (fmt-require "f64 min/max/cvt/cc: AArch64 -O1/-O2 regression sources" "qemu-aarch64" strict)
       (let* ((o1 (check-ok "f64 min/max/cvt/cc: AArch64 -O1 regression sources print their expected lines"
                    (fmt-run-all (fmt-srcs) "-O1" "aarch64-linux" (list qemu) tmp)))
              (o2 (check-ok "f64 min/max/cvt/cc: AArch64 -O2 regression sources print their expected lines"
@@ -316,7 +348,7 @@
              (d (fmt-a64-dis (list "/usr/local/bin/objdump" od "/usr/bin/aarch64-linux-gnu-objdump") bin)))
         (and o1 o2
              (if (null d)
-               (skip-tool "f64 min/max: AArch64 fcsel" "AArch64-capable objdump")
+               (fmt-require "f64 min/max: AArch64 fcsel" "AArch64-capable objdump" strict)
                (check-ok (cat "f64 min/max: AArch64 fused shapes are fcmp + fcsel ("
                                (str (count-substr-from (at d 1) "fcsel\td" 0 0)) ")")
                  (fx>= (count-substr-from (at d 1) "fcsel\td" 0 0) 5))))))))
@@ -339,7 +371,7 @@
           (fmt-has-grid-mm-p dis (if hdr e nl)))))))
 
 ;; Lane 4: Windows x64 COFF objects: minsd / maxsd, and many-parameter calls compile.
-(def- fmt-lane-win64 ((tmp str) (od (? str))) -> bool (!io !exec)
+(def- fmt-lane-win64 ((tmp str) (od (? str)) (strict bool)) -> bool (!io !exec)
   (let* ((mo (cat tmp "/mm_w64.obj"))
          (co (cat tmp "/cc_w64.obj"))
          (c1 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln"
@@ -348,7 +380,7 @@
                                 "--out-obj" co) ""))
          (built (check-ok "f64 min/max/cc: Windows x64 COFF objects compile" (and (= (at c1 0) 0) (= (at c2 0) 0)))))
     (if (null od)
-      (and built (skip-tool "f64 min/max/cc: Windows x64 disassembly" "objdump"))
+      (and built (fmt-require "f64 min/max/cc: Windows x64 disassembly" "objdump" strict))
       (let* ((d1 (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" mo) "") 1))
              (kmin (count-substr-from d1 "minsd" 0 0))
              (kmax (count-substr-from d1 "maxsd" 0 0))
@@ -379,30 +411,35 @@
        "  printf(\"%lld\\n\", (long long)fmm_run(20000));\n"
        "  if (alien_lib_thread_detach() != 0) return 2;\n  if (alien_lib_shutdown() != 0) return 3;\n  return 0;\n}\n"))
 
-;; Output of the --lib object for `target` at `opt` linked with gcc, or nil on any failure.
-(def- fmt-lib-run ((gcc str) (target str) (opt str) (tmp str)) -> (? str) !exec
+;; Output of the --lib object for `target` at `opt` linked with the resolved `cc` argv, or nil on any failure.
+;; The resolved cc-command argv (CC, else cc/gcc/clang) is passed verbatim to the link step, so a broken
+;; CC such as /bin/false fails loudly here instead of silently skipping.
+(def- fmt-lib-run ((cc (list str)) (target str) (opt str) (tmp str)) -> (? str) !exec
   (let* ((obj (cat tmp "/lib_" target opt ".o"))
          (exe (cat tmp "/lib_" target opt))
          (c (sh/exec-cmd (list "./build/alien" opt "--target" target "--lib" "--file" (cat tmp "/lib.aln") "--out-obj" obj) ""))
          (g (if (= (at c 0) 0)
-              (sh/exec-cmd (list gcc "-O2" "-Wall" "-Wextra" "-Werror" (cat tmp "/drv.c") obj "-lpthread" "-o" exe) "")
+              (sh/exec-cmd (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" (cat tmp "/drv.c") obj "-lpthread" "-o" exe)) "")
               c))
          (r (if (= (at g 0) 0) (sh/exec-cmd (list exe) "") g)))
     (if (= (at r 0) 0) (line1 (at r 1)) nil)))
 
 ;; Lane 5: x86-64 Linux and Android x64 (tc-r15) --lib objects agree at -O1 and -O2.
-(def- fmt-lane-lib ((tmp str)) -> bool (!io !fs !exec)
-  (let ((gcc (sh/which "gcc")))
-    (if (null gcc)
-      (skip-tool "f64 min/max/cc: x86-64 Linux and Android x64 --lib objects" "gcc")
-      (let* ((_s (write-file (cat tmp "/lib.aln") (fmt-lib-src)))
-             (_d (write-file (cat tmp "/drv.c") (fmt-drv-src)))
-             (l1 (fmt-lib-run gcc "x86-64-linux" "-O1" tmp))
-             (l2 (fmt-lib-run gcc "x86-64-linux" "-O2" tmp))
-             (a1 (fmt-lib-run gcc "x86-64-linux-android" "-O1" tmp))
-             (a2 (fmt-lib-run gcc "x86-64-linux-android" "-O2" tmp)))
-        (check-ok (cat "f64 min/max/cc: x86-64 Linux and Android x64 (tc-r15) --lib -O1/-O2 agree (" (str l1) ")")
-          (and (not (null l1)) (equal l1 l2) (equal l1 a1) (equal l1 a2)))))))
+;; `cc` is the ch/cc-command argv resolved once in xa-cli-main (nil only when CC is unset and no
+;; compiler is on PATH); a configured-but-broken CC fails the link loudly, never skipping.
+(def- fmt-lane-lib ((tmp str) (cc (list str)) (strict bool)) -> bool (!io !fs !exec)
+  (if (null cc)
+    (if strict
+      (check-ok "f64 min/max/cc: x86-64 Linux and Android x64 --lib objects require a C compiler under --no-skip" nil)
+      (skip-tool "f64 min/max/cc: x86-64 Linux and Android x64 --lib objects" "CC (cc/gcc/clang)"))
+    (let* ((_s (write-file (cat tmp "/lib.aln") (fmt-lib-src)))
+           (_d (write-file (cat tmp "/drv.c") (fmt-drv-src)))
+           (l1 (fmt-lib-run cc "x86-64-linux" "-O1" tmp))
+           (l2 (fmt-lib-run cc "x86-64-linux" "-O2" tmp))
+           (a1 (fmt-lib-run cc "x86-64-linux-android" "-O1" tmp))
+           (a2 (fmt-lib-run cc "x86-64-linux-android" "-O2" tmp)))
+      (check-ok (cat "f64 min/max/cc: x86-64 Linux and Android x64 (tc-r15) --lib -O1/-O2 agree (" (str l1) ")")
+        (and (not (null l1)) (equal l1 l2) (equal l1 a1) (equal l1 a2))))))
 
 ;; Constant-time probe sources of lane 7: `ct_pub` selects public operands next to secret data flow, `ct_sec` selects
 ;; a secret-derived operand.
@@ -468,15 +505,24 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (sh/exec-p "./build/alien"))
     (progn (print "[FAIL] f64 min/max/cvt test requires build/alien") 1)
-    (let* ((tmp (sh/mktemp-dir "f64_minmax_cvt"))
-           (od (sh/which "objdump"))
-           (r1 (fmt-lane-x64 "-O1" tmp od))
-           (r2 (and (fmt-lane-x64 "-O2" tmp od) (fmt-lane-shapes tmp od)))
-           (r3 (fmt-lane-alloc tmp))
-           (r4 (fmt-lane-a64 tmp od))
-           (r5 (fmt-lane-win64 tmp od))
-           (r6 (fmt-lane-lib tmp))
-           (r7 (fmt-lane-irv (fmt-srcs)))
-           (r8 (fmt-lane-consumers tmp)))
-      (sh/rm-rf tmp)
-      (if (and r1 r2 r3 r4 r5 r6 r7 r8) 0 1))))
+    ;; The compiler resolves before any temp dir exists, because ch/cc-command throws on a missing,
+    ;; malformed, or empty CC (`CC=` is "invalid CC: empty compiler command", not a PATH fallback).
+    (let* ((od (sh/which "objdump"))
+           (cc (ch/cc-command))
+           (strict (fmt-strict-p)))
+      (if (fmt-cc-broken-p cc)
+        (progn (print "[FAIL] f64 min/max/cvt test: configured CC cannot run") 1)
+        (let ((tmp (sh/mktemp-dir "f64_minmax_cvt")))
+          (if (null tmp)
+            (progn (print "[FAIL] f64 min/max/cvt test could not create a temp dir") 1)
+         (unwind-protect
+           (let* ((r1 (fmt-lane-x64 "-O1" tmp od strict))
+                  (r2 (and (fmt-lane-x64 "-O2" tmp od strict) (fmt-lane-shapes tmp od strict)))
+                  (r3 (fmt-lane-alloc tmp))
+                  (r4 (fmt-lane-a64 tmp od strict))
+                  (r5 (fmt-lane-win64 tmp od strict))
+                  (r6 (fmt-lane-lib tmp cc strict))
+                  (r7 (fmt-lane-irv (fmt-srcs)))
+                  (r8 (fmt-lane-consumers tmp)))
+             (if (and r1 r2 r3 r4 r5 r6 r7 r8) 0 1))
+           (sh/rm-rf tmp))))))))

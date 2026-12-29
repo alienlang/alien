@@ -21,6 +21,7 @@
 (import result :as r)
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import cabi_host_build :as hb)
 (import runner_fixtures :only (count-substr-from))
 (import mt_test_helpers :only (disasm-fn-slice rd-u32))
@@ -38,6 +39,50 @@
     (if (fx= rc 0)
       (at r 1)
       (error (cat "cmd failed (" (str rc) "): " (string-join argv " ") "\n" (at r 1) "\n" (at r 2))))))
+
+;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed under --no-skip, or when
+;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI is set to any non-empty value other than "0", so CI=1 and CI=true both count).
+(def- os-no-skip-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Probe the resolved `cc` argv: -1 = absent, 0 = broken, 1 = runs but not Clang-compatible, 2 = Clang-compatible.
+;; The full argv goes to `--version` (never just its first word, and never a path substring), so `/usr/bin/env clang`
+;; reads as Clang and `clang --bogus-flag` reads as broken instead of passing on the strength of its first word.
+(def- os-cc-probe ((cc (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null cc)
+    -1
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (cond
+        ((not (fx= (at r 0) 0)) 0)
+        ((or (s/contains (at r 1) "clang") (s/contains (at r 1) "Clang")) 2)
+        (t 1)))))
+
+;; Resolve the cross (aarch64 `--target=`) C compiler argv. A Clang-compatible or broken CC is honored verbatim, as
+;; the full argv (broken then fails loudly, never getting masked by a fallback). A CC that runs but can't take
+;; `--target=` (gcc), or no CC at all, falls back to suite clang discovery, so installed clang still runs the live
+;; AArch64 checks under `CC=gcc`; nil only when there's no clang either, and callers skip or fail on that.
+(def- os-cross-cc ((cc (list str)) (fallback (or str nil))) -> (list str) (!io !fs !fs-ro !exec !try)
+  (let ((p (os-cc-probe cc)))
+    (cond
+      ((or (fx= p 2) (fx= p 0)) cc)
+      ((null fallback) nil)
+      (t (list fallback)))))
+
+;; True when CC is configured but names a compiler that cannot even run: fail closed
+;; immediately, even if the C-dependent checks would otherwise skip.
+(def- os-cc-broken-p ((cc (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((raw (sh/getenv "CC")))
+    (and (stringp raw) (fx> (len raw) 0) (fx= (os-cc-probe cc) 0))))
+
+;; Missing-tool gate: print [SKIP] and pass in normal mode, abort non-zero in strict mode.
+(def- os-skip-or-fail ((label str) (strict bool)) -> bool (!io !exec)
+  (if strict
+    (error (cat "FAIL (strict): " label " (missing required tool)"))
+    (progn (print (cat "  [SKIP] " label)) t)))
 
 ;; Resolve an optional binary from PATH or fallback absolute paths.
 (def- os-tool ((names (list str)) (fallbacks (list str))) -> (or str nil) (!io !fs-ro !exec)
@@ -169,7 +214,7 @@
            (not (s/contains f-ca "W29=undefined"))))))
 
 ;; Live qemu-aarch64 Wave 4B `-Os` trampoline suite (LL/SC, LSE, GC64K, DWARF CFI verify, and size shrink).
-(def- os-check-a64-tramps ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-a64-tramps ((dir str) (alien str) (nm (or str nil)) (xc (list str)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((fix "tests/multi_target/fixtures/leaf_cabi")
          (src (cat fix "/w4b_a64.aln"))
          (o-o2 (cat dir "/w4b_o2.o"))
@@ -180,7 +225,7 @@
          (o-ios (cat dir "/w4b_ios_g.o"))
          (oc (os-tool '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy")))
          (od (os-tool '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump")))
-         (clang (os-tool '("clang") '("/usr/bin/clang")))
+         (clang xc)
          (lld (os-tool '("ld.lld") '("/usr/bin/ld.lld")))
          (qemu (sh/find-qemu-aarch64))
          (dw (os-tool '("llvm-dwarfdump") '("/opt/llvm/bin/llvm-dwarfdump"))))
@@ -226,11 +271,11 @@
       t)
     (if (and (not (null oc)) (not (null od)) (not (null clang)) (not (null lld)) (not (null qemu)))
       (let ((base (cat dir "/host_w4b_a64")))
-        (os-ok (hb/a64-w4b-host alien clang lld base) "host_w4b_a64 build")
+        (os-ok (hb/a64-w4b-host-argv alien clang lld base) "host_w4b_a64 build")
         (os-run-w4b-variant (list oc od lld base) (list qemu) o-llsc "llsc")
         (os-run-w4b-variant (list oc od lld base) (list qemu "-cpu" "max") o-lse "lse")
         (os-run-w4b-variant (list oc od lld base) (list qemu) o-gc "gc64k"))
-      (progn (print "  [SKIP] live qemu-aarch64 -Os trampoline host (missing clang/ld.lld/llvm-objcopy/llvm-objdump/qemu-aarch64)") t))))
+      (os-skip-or-fail "live qemu-aarch64 -Os trampoline host (missing a --target-capable C compiler/ld.lld/llvm-objcopy/llvm-objdump/qemu-aarch64)" strict))))
 
 ;; Stop with the command output unless result r of cabi_host_build is a success.
 (def- os-ok ((r any) (what str)) -> bool !io
@@ -246,7 +291,7 @@
       (os-chk (cat "live qemu-aarch64 -Os (" tag ") multi-thread + reentry + trap + cleanup passes") (equal (at r 0) 0)))))
 
 ;; Dead-helper pruning (zero-export object omits all `__xa_a64_tramp_*` helpers) + live standalone (`lib-p=nil`) -Os run.
-(def- os-check-leaf-and-standalone ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-leaf-and-standalone ((dir str) (alien str) (nm (or str nil)) (xc (list str)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ns (cat dir "/no_export.aln"))
          (no (cat dir "/no_export_a64.o"))
          (ls (cat dir "/pure_leaf.aln"))
@@ -256,7 +301,7 @@
          (so (cat dir "/sa_os_a64.o"))
          (sco (cat dir "/sa_os_c.o"))
          (sexe (cat dir "/sa_os_a64.elf"))
-         (clang (os-tool '("clang") '("/usr/bin/clang")))
+         (clang xc)
          (lld (os-tool '("ld.lld") '("/usr/bin/ld.lld")))
          (qemu (sh/find-qemu-aarch64)))
     (write-file ns "(def helper-add ((x i64)) -> i64 (fx+ x 1))\n")
@@ -307,15 +352,17 @@
         (os-chk "standalone AArch64 -Os export-c emits outlined shared helpers"
           (and (s/contains s "__xa_a64_tramp_enter_os") (s/contains s "__xa_a64_tramp_catch_os"))))
       t)
+    ;; The live run is the check, so a missing cross tool skips it by name (strict: fails). It must never degrade
+    ;; into a compile-only [PASS] that reads as though normal, trap, and post-trap calls actually ran.
     (if (and (not (null clang)) (not (null lld)) (not (null qemu)))
       (progn
-        (os-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                      "-nostdlib" "-O2" "-c" sc "-o" sco))
+        (os-run (append clang (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
+                                    "-nostdlib" "-O2" "-c" sc "-o" sco)))
         (os-run (list lld "-static" "-e" "_start" "-o" sexe sco so))
         (let ((out (s/trim (os-run (list qemu sexe)))))
           (os-chk (cat "standalone (lib-p=nil) AArch64 -Os live normal + trap (-99) + post-trap (" out ")")
             (equal out "12101012"))))
-      (os-chk "standalone (non---lib) AArch64 -Os export-c compiles with --verify-ir" (sh/file-p so)))))
+      (os-skip-or-fail "standalone (non---lib) AArch64 -Os live qemu C driver (missing a --target-capable C compiler/ld.lld/qemu-aarch64)" strict))))
 
 ;; Verify PTW twin gating, PWF chain gating, constant-trip non-unrolling (`r2u-rounds`), independent Wasm flags,
 ;; and `-Os == -O2` runtime parity across x86-64 and AArch64.
@@ -971,9 +1018,8 @@
            (s/contains hvc-rb "(lbl \".L1\")") (s/contains hvc-rb "(lbl \".L2\")")))))
 
 ;; Wave B2 AArch64 --lib export/BTBL2 shaking, deep-frame epilogue merge, and -Os non-loop direct rt_alloc guard.
-(def- os-check-wave-b2-exports ((dir str) (alien str) (nm (? str))) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-wave-b2-exports ((dir str) (alien str) (nm (? str)) (cc (list str)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((readelf (os-tool '("readelf" "llvm-readelf") '("/usr/bin/readelf" "/opt/llvm/bin/llvm-readelf")))
-         (cc (os-tool '("cc" "gcc" "clang") '("/usr/bin/cc" "/usr/bin/gcc" "/usr/bin/clang")))
          (src (cat dir "/b2_exp.aln"))
          (o-os (cat dir "/b2_exp_os.o"))
          (o-osg (cat dir "/b2_exp_osg.o"))
@@ -1014,7 +1060,7 @@
                (not (s/contains n-o2-nl " xclo_1\n")) (not (s/contains n-o2-nl " xclo_3\n"))
                (not (s/contains n-o2-nl " xclo_lam_f1_1\n"))
                (s/contains n-o2-nl " xclo_2\n") (s/contains n-o2-nl " xclo_lam_f3_0\n"))))
-      (progn (print "  [SKIP] Wave B2 nm xen_*/xclo_* check (no nm/llvm-nm)") t))
+      (os-skip-or-fail "Wave B2 nm xen_*/xclo_* check (no nm/llvm-nm)" strict))
     (if (not (null readelf))
       (let* ((r-os (os-run (list readelf "-rW" o-os)))
              (r-osg (os-run (list readelf "-rW" o-osg)))
@@ -1033,29 +1079,32 @@
                (s/contains rd-osg ".data +") (not (s/contains rd-os ".data +"))
                (s/contains d-osg "43415442") (not (s/contains d-os "43415442"))
                (s/contains d-os "00000000 00000000 00000000 00000000"))))
-      (progn (print "  [SKIP] Wave B2 readelf .rela.data/BTBL2 check (no readelf)") t))
-    (if (not (null cc))
-      (progn
-        (os-run (list alien "--lib" "-Os" "--target" "x86-64-linux" "--file" src "--out-obj" x-os))
-        (os-run (list alien "--lib" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" x-o2))
-        (write-file h-c
-          (cat "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
-               "extern int32_t alien_lib_init(void); extern int32_t alien_lib_shutdown(void);\n"
-               "extern const char *alien_last_error(void); extern int64_t c_call_bad(int64_t f);\n"
-               "int main(void) { if (alien_lib_init() != 0) return 1;\n"
-               "  if (c_call_bad(0) != 15) return 2;\n"
-               "  if (c_call_bad(1) != 0) return 3;\n"
-               "  const char *e = alien_last_error(); if (!e) return 4;\n"
-               "  printf(\"%s\\n\", e); alien_lib_shutdown(); return 0; }\n"))
-        (os-run (list cc "-O2" h-c x-os "-lpthread" "-lm" "-o" b-os))
-        (os-run (list cc "-O2" h-c x-o2 "-lpthread" "-lm" "-o" b-o2))
-        (let ((e-os (s/trim (os-run (list b-os))))
-              (e-o2 (s/trim (os-run (list b-o2)))))
-          (os-chk (cat "Live --lib -Os arity error cleanly falls back to 'function' (" e-os ")")
-            (s/contains e-os "Arity mismatch: function expects 2"))
-          (os-chk (cat "Live --lib -O2 preserves live closure name via rt_clo_name (" e-o2 ")")
-            (s/contains e-o2 "Arity mismatch: f-live expects 2"))))
-      (progn (print "  [SKIP] Wave B2 live rt_clo_name C host (no cc)") t))))
+      (os-skip-or-fail "Wave B2 readelf .rela.data/BTBL2 check (no readelf)" strict))
+    (cond
+      ((not (null cc))
+       (progn
+         (os-run (list alien "--lib" "-Os" "--target" "x86-64-linux" "--file" src "--out-obj" x-os))
+         (os-run (list alien "--lib" "-O2" "--target" "x86-64-linux" "--file" src "--out-obj" x-o2))
+         (write-file h-c
+           (cat "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n"
+                "extern int32_t alien_lib_init(void); extern int32_t alien_lib_shutdown(void);\n"
+                "extern const char *alien_last_error(void); extern int64_t c_call_bad(int64_t f);\n"
+                "int main(void) { if (alien_lib_init() != 0) return 1;\n"
+                "  if (c_call_bad(0) != 15) return 2;\n"
+                "  if (c_call_bad(1) != 0) return 3;\n"
+                "  const char *e = alien_last_error(); if (!e) return 4;\n"
+                "  printf(\"%s\\n\", e); alien_lib_shutdown(); return 0; }\n"))
+         (os-run (append cc (list "-O2" h-c x-os "-lpthread" "-lm" "-o" b-os)))
+         (os-run (append cc (list "-O2" h-c x-o2 "-lpthread" "-lm" "-o" b-o2)))
+         (let ((e-os (s/trim (os-run (list b-os))))
+               (e-o2 (s/trim (os-run (list b-o2)))))
+           (os-chk (cat "Live --lib -Os arity error cleanly falls back to 'function' (" e-os ")")
+             (s/contains e-os "Arity mismatch: function expects 2"))
+           (os-chk (cat "Live --lib -O2 preserves live closure name via rt_clo_name (" e-o2 ")")
+             (s/contains e-o2 "Arity mismatch: f-live expects 2")))))
+      (strict
+       (os-skip-or-fail "Wave B2 live rt_clo_name C host (missing CC)" strict))
+      (t (progn (print "  [SKIP] Wave B2 live rt_clo_name C host (no cc)") t)))))
 
 ;; Verify AArch64 deep-frame epilogue merge (+ negative control) and -Os direct non-loop vs loop/nested-loop rt_alloc lowering.
 (def- os-check-wave-b2-a64-body ((dir str) (alien str) (comp str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -1234,35 +1283,36 @@
         (t nil)))
 
 ;; Optional live AArch64 freestanding C-host run under qemu-aarch64 (uses `A64_CLANG` / `clang` + `ld.lld` or `-fuse-ld=lld`).
-(def- os-check-r1c-a64-live ((dir str) (o-a64-s str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-r1c-a64-live ((dir str) (o-a64-s str) (xc (list str)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((env-c (sh/getenv "A64_CLANG"))
-         (a64-cc (if (and (stringp env-c) (fx> (len env-c) 0)) env-c (os-tool '("clang") '("/usr/bin/clang"))))
+         (a64-cc (if (and (stringp env-c) (fx> (len env-c) 0)) (list env-c) xc))
          (lld (os-tool '("ld.lld") '("/usr/bin/ld.lld" "/opt/llvm/bin/ld.lld")))
          (qemu (sh/find-qemu-aarch64)))
     (if (or (null a64-cc) (null qemu))
-      (progn (print "  [SKIP] AArch64 --lib -Os live qemu C-host (no clang/qemu-aarch64)") t)
+      (if strict
+        (os-skip-or-fail "AArch64 --lib -Os live qemu C-host (missing a --target-capable C compiler/qemu-aarch64)" strict)
+        (progn (print "  [SKIP] AArch64 --lib -Os live qemu C-host (no clang/qemu-aarch64)") t))
       (let ((hc (cat dir "/r1c_a64_host.c"))
             (ho (cat dir "/r1c_a64_host.o"))
             (hb (cat dir "/r1c_a64_host")))
         (write-file hc (os-r1c-a64-host))
         (let ((r (if (not (null lld))
                    (progn
-                     (os-run (list a64-cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" hc "-o" ho))
+                     (os-run (append a64-cc (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" hc "-o" ho)))
                      (os-run (list lld "-static" "-o" hb ho o-a64-s))
                      (vec 0 "" ""))
-                   (sh/exec-cmd (list a64-cc "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                                      "-nostdlib" "-nostartfiles" "-no-pie" "-fuse-ld=lld" "-Wl,--no-dynamic-linker"
-                                      "-O2" hc o-a64-s "-o" hb) ""))))
+                   (sh/exec-cmd (append a64-cc (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
+                                                     "-nostdlib" "-nostartfiles" "-no-pie" "-fuse-ld=lld" "-Wl,--no-dynamic-linker"
+                                                     "-O2" hc o-a64-s "-o" hb)) ""))))
           (if (not (fx= (at r 0) 0))
-            (progn (print "  [SKIP] AArch64 --lib -Os live qemu C-host (lld unavailable)") t)
+            (os-skip-or-fail "AArch64 --lib -Os live qemu C-host (lld unavailable)" strict)
             (os-chk "AArch64 --lib -Os live qemu-aarch64 C-host boundary parity (<,<=,>,>=,=, const-left, nonzero)"
               (equal (s/trim (os-run (list qemu hb))) "R1C_A64_OK"))))))))
 
 ;; Section 7: `-Os` vs `-O2` TC-free leaf C-ABI parity across `<`, `<=`, `>`, `>=`, `=`, const-on-left, nonzero consts,
 ;; and `i64`/`c-ptr`/`u64`/`int` signatures (x86-64 + AArch64 `--verify-ir` + live x86-64 & qemu-aarch64 C hosts).
-(def- os-check-r1c-leaf-os ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-r1c-leaf-os ((dir str) (alien str) (nm (or str nil)) (cc (list str)) (xc (list str)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((src (cat dir "/r1c_leaf.aln"))
-        (cc (os-tool '("cc" "clang" "gcc") '("/usr/bin/cc" "/usr/bin/gcc")))
         (o-x64-s (cat dir "/r1c_x64_os.o"))
         (o-x64-2 (cat dir "/r1c_x64_o2.o"))
         (o-a64-s (cat dir "/r1c_a64_os.o"))
@@ -1280,24 +1330,27 @@
           (os-has-all-fast-p (os-run (list nm o-x64-s)) syms))
         (os-chk "AArch64 --lib -Os emits TC-free xa_lf_fast_* for all 19 R1c comparison exports"
           (os-has-all-fast-p (os-run (list nm o-a64-s)) syms)))
-      (progn (print "  [SKIP] r1c nm check (no nm)") t))
-    (if (not (null cc))
-      (let ((hc (cat dir "/r1c_host.c"))
-            (hb (cat dir "/r1c_host")))
-        (write-file hc
-          (cat "#include <stdint.h>\n#include <stdio.h>\n"
-               "typedef int64_t i64; typedef uint64_t u64;\n"
-               (os-r1c-c-checks)
-               "int main(void) { int rc = run_checks(); if (rc == 0) puts(\"R1C_HOST_OK\"); return rc; }\n"))
-        (os-run (list cc hc o-x64-s "-o" hb "-lpthread" "-lm"))
-        (os-chk "x86-64 --lib -Os live C-host boundary parity (<,<=,>,>=,=, const-left, nonzero)"
-          (equal (s/trim (os-run (list hb))) "R1C_HOST_OK")))
-      (progn (print "  [SKIP] r1c live x86-64 C-host check (no cc)") t))
-    (os-check-r1c-a64-live dir o-a64-s)))
+      (os-skip-or-fail "r1c nm check (no nm)" strict))
+    (cond
+      ((not (null cc))
+       (let ((hc (cat dir "/r1c_host.c"))
+             (hb (cat dir "/r1c_host")))
+         (write-file hc
+           (cat "#include <stdint.h>\n#include <stdio.h>\n"
+                "typedef int64_t i64; typedef uint64_t u64;\n"
+                (os-r1c-c-checks)
+                "int main(void) { int rc = run_checks(); if (rc == 0) puts(\"R1C_HOST_OK\"); return rc; }\n"))
+         (os-run (append cc (list hc o-x64-s "-o" hb "-lpthread" "-lm")))
+         (os-chk "x86-64 --lib -Os live C-host boundary parity (<,<=,>,>=,=, const-left, nonzero)"
+           (equal (s/trim (os-run (list hb))) "R1C_HOST_OK"))))
+      (strict
+       (os-skip-or-fail "r1c live x86-64 C-host check (missing CC)" strict))
+      (t (progn (print "  [SKIP] r1c live x86-64 C-host check (no cc)") t)))
+    (os-check-r1c-a64-live dir o-a64-s xc strict)))
 
 ;; Section 8: AArch64 NEON JPEG/color leaves (`rt_r5_jdec_hw`, `rt_r5_color_hw`) gate unrolled/stack-LUT fast paths
 ;; on `(not os-p)` so `-Os` stays compact (`>= 5000 B` jdec & `>= 2500 B` color savings, bounded `-Os` sizes) with `-O2 == -Os` bit-exact `hw=1` parity.
-(def- os-check-a64-r5-jpeg-os-gate ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-a64-r5-jpeg-os-gate ((dir str) (alien str) (nm (or str nil)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((jobj-o2 (cat dir "/jpeg_only_o2.o"))
          (jobj-os (cat dir "/jpeg_only_os.o"))
          (jelf-o2 (cat dir "/r5_jdec_o2"))
@@ -1323,7 +1376,7 @@
           (and (fx> cl2 0) (fx> cls 0) (fx<= cls 5000) (fx>= (fx- cl2 cls) 2500)))
         (os-chk (cat "AArch64 rt_r5_idct8x8_hw keeps compact <= 1700 B (O2=" (str id2) " Os=" (str ids) ")")
           (and (fx> id2 0) (fx<= id2 1700) (fx<= ids id2) (fx>= ids 1200))))
-      (progn (print "  [SKIP] a64 r5 jpeg leaf symbol-size check: nm not found") t))
+      (os-skip-or-fail "a64 r5 jpeg leaf symbol-size check: nm not found" strict))
     (os-run (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--lib-dir" "lib"
                   "--file" "tests/media/r5_m1i_jdec_test.aln" "--out-elf" jelf-o2))
     (os-run (list alien "-Os" "--verify-ir" "--target" "aarch64-linux" "--lib-dir" "lib"
@@ -1342,7 +1395,7 @@
                (s/contains out-os "R5_M1I_JDEC hw=1")
                (s/contains out-o2 "MEDIA_R5_M1I_JDEC_OK")
                (equal out-o2 out-os))))
-      (progn (print "  [SKIP] a64 r5 jpeg -O2/-Os live parity: qemu-aarch64 not found") t))))
+      (os-skip-or-fail "a64 r5 jpeg -O2/-Os live parity: qemu-aarch64 not found" strict))))
 
 ;; Parse `GC_COLLECTIONS=<n>` from `--gc-stats` stderr, returning `<n>` or `-1` if absent.
 (def- os-gc-collections ((txt str)) -> i64
@@ -1448,7 +1501,7 @@
 ;; on both GC64K legs) + AArch64/Wasm32 `-Os` pin across BigInt `(u64-and x 7)` mask safety, checked ADT
 ;; wrong-variant trapping, refined-alias `match` after `quote` symbol, typed `f64` `l.fmin`/`l.fmax`, list-backed
 ;; AIR backend helpers, plus Wasm32 and x86-64 `-Os < -O2` size checks.
-(def- os-check-opt-size-and-o1-fastpaths ((dir str) (alien str) (comp str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
+(def- os-check-opt-size-and-o1-fastpaths ((dir str) (alien str) (comp str) (nm (or str nil)) (strict bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (cat dir "/opt_size_o1_pin.aln"))
          (b-o0 (cat dir "/pin_o0")) (b-o1 (cat dir "/pin_o1")) (b-o2 (cat dir "/pin_o2"))
          (b-os (cat dir "/pin_os")) (b-gc2 (cat dir "/pin_gc_o2")) (b-gcs (cat dir "/pin_gc_os"))
@@ -1533,7 +1586,7 @@
       (if (not (null qemu))
         (let ((oa (s/trim (os-run (list qemu b-a64 "--call" "main")))))
           (os-chk (cat "AArch64 -Os live qemu-aarch64 exact parity: " oa) (equal oa want)))
-        (progn (print "  [SKIP] AArch64 -Os live qemu-aarch64 parity: qemu-aarch64 not found") t))
+        (os-skip-or-fail "AArch64 -Os live qemu-aarch64 parity: qemu-aarch64 not found" strict))
       (os-chk (cat "Wasm32 -Os shrinks checked-ADT + loop-helper module vs -O2 (" (str ws2) " -> " (str wss) " B)")
         (and (fx> ws2 0) (fx< wss ws2)))
       (if (not (null nm))
@@ -1541,7 +1594,7 @@
               (us (os-user-xfn-bytes (os-run (list nm "--print-size" o-os)))))
           (os-chk (cat "x86-64 -Os shrinks user xfn_* bytes vs -O2 (" (str u2) " -> " (str us) " B)")
             (and (fx> u2 0) (fx< us u2))))
-        (progn (print "  [SKIP] x86-64 -Os user xfn_* size check: nm not found") t)))))
+        (os-skip-or-fail "x86-64 -Os user xfn_* size check: nm not found" strict)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
@@ -1549,21 +1602,32 @@
          (alien (cat (sh/abs-path build) "/alien"))
          (comp (cat (sh/abs-path build) "/alien-compiler"))
          (nm (os-tool '("llvm-nm" "nm") '("/opt/llvm/bin/llvm-nm" "/usr/local/bin/nm" "/usr/bin/nm")))
-         (dir (sh/mktemp-dir "a64-os-size-tramp")))
-    (print "=== AArch64 -Os Code-Size & Outlined Trampoline Suite ===")
-    (os-check-direct-pass-gates dir alien comp)
-    (os-check-lib-data-24b-r3 dir alien comp)
-    (os-check-a64-tramps dir alien nm)
-    (os-check-leaf-and-standalone dir alien nm)
-    (os-check-ptw-and-shrink dir alien nm)
-    (os-check-alpha-splice-dyn dir alien nm)
-    (os-check-wave-b1-a64-size dir alien comp)
-    (os-check-wave-b1-flag-guards comp)
-    (os-check-wave-b2-exports dir alien nm)
-    (os-check-wave-b2-a64-body dir alien comp)
-    (os-check-r1c-leaf-os dir alien nm)
-    (os-check-a64-r5-jpeg-os-gate dir alien nm)
-    (os-check-opt-size-and-o1-fastpaths dir alien comp nm)
-    (sh/rm-rf dir)
-    (print "=== a64_os_size_and_tramp_test: ALL PASSED ===")
-    0))
+         ;; Resolve (and probe) the compiler before any temp dir exists: ch/cc-command throws on a missing,
+         ;; malformed, or empty CC (`CC=` is "invalid CC: empty compiler command", not a PATH fallback).
+         (cc (ch/cc-command))
+         (strict (os-no-skip-p))
+         (xc (os-cross-cc cc (os-tool '("clang") '("/usr/bin/clang")))))
+    (if (os-cc-broken-p cc)
+      (progn (print "[FAIL] a64_os_size_and_tramp_test: configured CC cannot run") 1)
+      (let ((dir (sh/mktemp-dir "a64-os-size-tramp")))
+        (if (null dir)
+          (progn (print "[FAIL] a64_os_size_and_tramp_test: could not create a temp dir") 1)
+       (unwind-protect
+       (progn
+         (print "=== AArch64 -Os Code-Size & Outlined Trampoline Suite ===")
+         (os-check-direct-pass-gates dir alien comp)
+         (os-check-lib-data-24b-r3 dir alien comp)
+         (os-check-a64-tramps dir alien nm xc strict)
+         (os-check-leaf-and-standalone dir alien nm xc strict)
+         (os-check-ptw-and-shrink dir alien nm)
+         (os-check-alpha-splice-dyn dir alien nm)
+         (os-check-wave-b1-a64-size dir alien comp)
+         (os-check-wave-b1-flag-guards comp)
+         (os-check-wave-b2-exports dir alien nm cc strict)
+         (os-check-wave-b2-a64-body dir alien comp)
+         (os-check-r1c-leaf-os dir alien nm cc xc strict)
+         (os-check-a64-r5-jpeg-os-gate dir alien nm strict)
+         (os-check-opt-size-and-o1-fastpaths dir alien comp nm strict)
+         (print "=== a64_os_size_and_tramp_test: ALL PASSED ===")
+         0)
+       (sh/rm-rf dir)))))))

@@ -12,8 +12,55 @@
 
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import runner_fixtures :only (count-substr-from wasi-runner-js))
 (import mt_test_helpers :only (air-fn-slice ck400 exec-argv find-js-rt find-qemu first-line join-path safe-override))
+
+;; Zero-C CC hygiene: strict skip discipline (missing required tools fail closed under --no-skip, or when
+;; ALIEN_NO_SKIP / ALIEN_STRICT_TESTS / CI is set to any non-empty value other than "0", so CI=1 and CI=true both
+;; count). Clang is detected via `--version` output, never via a path substring. Note: this suite keeps zero C++
+;; lines (no rival C++ baseline exists here); the C ABI drivers below are fixtures compiled
+;; with the resolved cc-command argv, never with ad-hoc `sh/which "gcc"` probing.
+(def- zc-strict-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Probe the resolved `cc` argv: -1 = absent, 0 = broken (e.g. /bin/false), 1 = runs but isn't Clang-compatible,
+;; 2 = Clang-compatible. The full argv goes to `--version`, so `/usr/bin/env clang` reads as Clang and
+;; `clang --bogus-flag` reads as broken instead of passing on its first word.
+(def- zc-cc-probe ((cc (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null cc)
+    -1
+    (let ((r (sh/exec-cmd (append cc (list "--version")) "")))
+      (cond
+        ((not (fx= (at r 0) 0)) 0)
+        ((or (s/contains (at r 1) "clang") (s/contains (at r 1) "Clang")) 2)
+        (t 1)))))
+
+;; Resolve the cross (aarch64 `--target=`) C compiler argv. A Clang-compatible or broken CC is honored verbatim,
+;; as the full argv (broken then fails loudly, never getting masked by a fallback). A CC that runs but can't take
+;; `--target=` (gcc), or no CC at all, falls back to suite clang discovery; nil only when there's no clang either.
+(def- zc-cross-cc ((cc (list str)) (fallback (? str))) -> (list str) (!io !fs !fs-ro !exec !try)
+  (let ((p (zc-cc-probe cc)))
+    (cond
+      ((or (fx= p 2) (fx= p 0)) cc)
+      ((null fallback) nil)
+      (t (list fallback)))))
+
+;; True when CC is configured but names a compiler that cannot even run: fail closed
+;; immediately, even if the C-dependent checks would otherwise skip.
+(def- zc-cc-broken-p ((cc (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((raw (sh/getenv "CC")))
+    (and (stringp raw) (fx> (len raw) 0) (fx= (zc-cc-probe cc) 0))))
+
+;; Missing-required-tool gate: skip with a message in normal mode, count a failure in strict mode.
+(def- zc-missing ((label str) (tool str) (fail i64) (strict bool)) -> i64 !io
+  (if strict
+    (fx+ fail (ck400 nil (cat label " requires " tool " under --no-skip") ""))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) fail)))
 
 ;; Extract exit status from a `sys-exec` result list.
 (def- sh-rc ((r (list any))) -> i64 (car r))
@@ -408,7 +455,7 @@
         (cat "o1=" want " o2=" (s/trim (sh-out e2)) " air=" (s/trunc s-nm 240 "...")))))
 
 ;; Test 2: fxmul IR/disasm (`--verify-ir`, 0 `and $-8` in call-free loops) + cross-target `-O1`/`-O2`/`GC64K` parity.
-(def- test-fxmul-suite ((alien str) (wd str) (qemu (? str)) (node (? str)) (bun (? str)) (runner str)) -> i64 (!io !fs !exec)
+(def- test-fxmul-suite ((alien str) (wd str) (qemu (? str)) (node (? str)) (bun (? str)) (runner str) (strict bool)) -> i64 (!io !fs !exec)
   (let* ((src (join-path wd "fxmul.aln")) (_w (write-file src (fxmul-fixture)))
          (o2-obj (join-path wd "fxmul_o2.o")) (a64-obj (join-path wd "fxmul_a64.o"))
          (b-o1 (join-path wd "fxmul_o1")) (b-o2 (join-path wd "fxmul_o2")) (b-gc (join-path wd "fxmul_gc"))
@@ -419,7 +466,7 @@
                  "fxmul --verify-ir (x86-64 + AArch64)" (cat (sh-err r-vo) (sh-err r-va))))
          (objd (sh/which "objdump"))
          (f1 (if (null objd)
-               (progn (print "[SKIP] fxmul disasm pin: objdump not found") f0)
+               (zc-missing "fxmul disasm pin" "objdump" f0 strict)
                (let* ((rd (exec-argv (list objd "-d" o2-obj)))
                       (d (sh-out rd))
                       (n-and (count-xfn-and8 d 0 0)))
@@ -439,7 +486,7 @@
                          "fxmul x86-64 -O1 == -O2 == GC64K parity"
                          (cat "o1=" want " o2=" (s/trim (sh-out e2)) " gc=" (s/trim (sh-out e3))))))
          (f3 (if (null qemu)
-               (progn (print "[SKIP] fxmul AArch64 exec: qemu-aarch64 not found") f2)
+               (zc-missing "fxmul AArch64 exec" "qemu-aarch64" f2 strict)
                (let* ((ra (exec-argv (list alien "--file" src "-O2" "--target" "aarch64-linux" "--bin" b-a64)))
                       (ea (if (fx= (sh-rc ra) 0) (exec-argv (list qemu b-a64 "--call" "main")) ra)))
                  (fx+ f2 (ck400 (and (fx= (sh-rc ea) 0) (equal want (first-line (sh-out ea))))
@@ -459,7 +506,7 @@
     f6))
 
 ;; Test 3: MV `bytes-u{16,32,64}-at` + cross-module `may-trap` leaf inlining + `xa-try` trap-order parity.
-(def- test-cid-trap-suite ((alien str) (wd str) (qemu (? str)) (node (? str)) (bun (? str)) (runner str)) -> i64 (!io !fs !exec)
+(def- test-cid-trap-suite ((alien str) (wd str) (qemu (? str)) (node (? str)) (bun (? str)) (runner str) (strict bool)) -> i64 (!io !fs !exec)
   (let* ((src (join-path wd "cid_trap.aln")) (_w (write-file src (cid-trap-fixture)))
          (airl (join-path wd "cid_trap.airl"))
          (b-o1 (join-path wd "cid_o1")) (b-o2 (join-path wd "cid_o2")) (b-os (join-path wd "cid_os")) (b-gc (join-path wd "cid_gc"))
@@ -489,7 +536,7 @@
                          "cid+trap x86-64 -O1 == -O2 (--verify-ir) == -Os == GC64K trap-order parity"
                          (cat "o1=" want " o2=" (s/trim (sh-out e2)) " os=" (s/trim (sh-out e3)) " gc=" (s/trim (sh-out e4))))))
          (f2 (if (null qemu)
-               (progn (print "[SKIP] cid+trap AArch64 exec: qemu-aarch64 not found") f1)
+               (zc-missing "cid+trap AArch64 exec" "qemu-aarch64" f1 strict)
                (let* ((ra (exec-argv (list alien "--file" src "-O2" "--target" "aarch64-linux" "--verify-ir" "--bin" b-a64)))
                       (ea (if (fx= (sh-rc ra) 0) (exec-argv (list qemu b-a64 "--call" "main")) ra)))
                  (fx+ f1 (ck400 (and (fx= (sh-rc ea) 0) (equal want (first-line (sh-out ea))))
@@ -508,34 +555,34 @@
                              "cid+trap Wasm32 Bun parity" (cat "got=" (s/trim (sh-out eb)) " err=" (sh-err eb))))))))
     f5))
 
-;; Compile, link with `gcc`, and execute one x86-64 C-ABI high-arity leaf variant; returns `(cons ok out)`.
-(def- run-cabi-x64-arm ((alien str) (gcc str) (src str) (drv str) (wd str) (tag str) (flags (list str))) -> (pair bool str) (!io !exec)
+;; Compile, link with the resolved `cc` argv, and execute one x86-64 C-ABI high-arity leaf variant;
+;; returns `(cons ok out)`. The cc-command argv is passed verbatim so a broken CC fails loudly.
+(def- run-cabi-x64-arm ((alien str) (cc (list str)) (src str) (drv str) (wd str) (tag str) (flags (list str))) -> (pair bool str) (!io !exec)
   (let* ((obj (join-path wd (cat "cabi_" (cat tag ".o"))))
          (exe (join-path wd (cat "cabi_" tag)))
          (rc (exec-argv (append (list alien "--file" src "--lib") (append flags (list "--out-obj" obj))))))
     (if (not (fx= (sh-rc rc) 0))
       (cons nil (cat "compile failed: " (sh-err rc)))
-      (let ((rl (exec-argv (list gcc "-O2" "-Werror=shift-negative-value" drv obj "-o" exe "-lpthread" "-lm"))))
+      (let ((rl (exec-argv (append cc (list "-O2" "-Werror=shift-negative-value" drv obj "-o" exe "-lpthread" "-lm")))))
         (if (not (fx= (sh-rc rl) 0))
           (cons nil (cat "link failed: " (sh-err rl)))
           (let ((re (exec-argv (list exe))))
             (if (fx= (sh-rc re) 0) (cons t (s/trim (sh-out re))) (cons nil (cat "exec failed: " (sh-err re))))))))))
 
 ;; Test 4: High-arity (8, 10, 12 arg) C-ABI leaf entry-guard fusion (`gs` & `r15` x86-64 + AArch64, `-O1`/`-O2`/`-Os`).
-(def- test-cabi-hi-suite ((alien str) (wd str) (qemu (? str))) -> i64 (!io !fs !exec)
+(def- test-cabi-hi-suite ((alien str) (wd str) (qemu (? str)) (cc (list str)) (xc (list str)) (strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (join-path wd "cabi_hi.aln")) (_w1 (write-file src (cabi-hi-fixture)))
          (drv (join-path wd "cabi_hi.c")) (_w2 (write-file drv (cabi-hi-driver-c)))
          (o-gs (join-path wd "cabi_o2_gs.o")) (o-r15 (join-path wd "cabi_o2_r15.o")) (o-a64 (join-path wd "cabi_a64.o"))
          (r-a64 (exec-argv (list alien "--file" src "-O2" "--lib" "--target" "aarch64-linux" "--out-obj" o-a64)))
          (f0 (ck400 (fx= (sh-rc r-a64) 0) "cabi high-arity (8/10/12) AArch64 compile" (sh-err r-a64)))
-         (gcc (sh/which "gcc"))
          (objd (sh/which "objdump"))
-         (f1 (if (null gcc)
-               (progn (print "[SKIP] cabi high-arity x86-64 exec: gcc not found") f0)
-               (let* ((a-o2 (run-cabi-x64-arm alien gcc src drv wd "o2_gs" (list "-O2")))
-                      (a-o1 (run-cabi-x64-arm alien gcc src drv wd "o1_gs" (list "-O1")))
-                      (a-os (run-cabi-x64-arm alien gcc src drv wd "os_gs" (list "-Os")))
-                      (a-r15 (run-cabi-x64-arm alien gcc src drv wd "o2_r15" (list "-O2" "--lib-tc=r15")))
+         (f1 (if (null cc)
+               (zc-missing "cabi high-arity x86-64 exec" "CC (cc/gcc/clang)" f0 strict)
+               (let* ((a-o2 (run-cabi-x64-arm alien cc src drv wd "o2_gs" (list "-O2")))
+                      (a-o1 (run-cabi-x64-arm alien cc src drv wd "o1_gs" (list "-O1")))
+                      (a-os (run-cabi-x64-arm alien cc src drv wd "os_gs" (list "-Os")))
+                      (a-r15 (run-cabi-x64-arm alien cc src drv wd "o2_r15" (list "-O2" "--lib-tc=r15")))
                       (want "156,-99,144115188075855978,121,-77,-77,231,288230376151711974,-77")
                       (fa (fx+ f0 (ck400 (and (car a-o2) (car a-o1) (car a-os) (car a-r15)
                                            (equal (cdr a-o2) want) (equal (cdr a-o1) want)
@@ -543,7 +590,7 @@
                                       "cabi high-arity (8/10/12) x86-64 gs(-O1/-O2/-Os) & r15(-O2) valid+overflow parity"
                                       (cat "o2=" (cdr a-o2) " o1=" (cdr a-o1) " os=" (cdr a-os) " r15=" (cdr a-r15))))))
                  (if (null objd)
-                   (progn (print "[SKIP] cabi high-arity disasm pin: objdump not found") fa)
+                   (zc-missing "cabi high-arity disasm pin" "objdump" fa strict)
                    (let* ((dg (exec-argv (list objd "-d" o-gs))) (dr (exec-argv (list objd "-d" o-r15)))
                           (s10g (disasm-fn-slice (sh-out dg) "hi_leaf_10"))
                           (s10r (disasm-fn-slice (sh-out dr) "hi_leaf_10"))
@@ -553,14 +600,13 @@
                                       (fx>= ng 2) (fx<= ng 4) (fx>= nr 2) (fx<= nr 4))
                                  "cabi hi_leaf_10 fused entry guards (<= 4 jne on gs & r15)"
                                  (cat "gs_jne=" (str ng) " r15_jne=" (str nr)))))))))
-         (clang (sh/which "clang"))
          (lld (find-lld))
-         (f2 (if (or (null clang) (null lld) (null qemu))
-               (progn (print "[SKIP] cabi high-arity AArch64 exec: clang, ld.lld, or qemu-aarch64 not found") f1)
+         (f2 (if (or (null xc) (null lld) (null qemu))
+               (zc-missing "cabi high-arity AArch64 exec" "a --target-capable C compiler, ld.lld, or qemu-aarch64" f1 strict)
                (let* ((drv-a64 (join-path wd "cabi_hi_a64.c")) (_wa (write-file drv-a64 (cabi-hi-driver-a64-c)))
                       (drv-o (join-path wd "cabi_hi_a64_drv.o")) (exe (join-path wd "cabi_a64_exe"))
-                      (rc1 (exec-argv (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                                         "-nostdlib" "-Werror=shift-negative-value" "-O2" "-c" drv-a64 "-o" drv-o)))
+                      (rc1 (exec-argv (append xc (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
+                                         "-nostdlib" "-Werror=shift-negative-value" "-O2" "-c" drv-a64 "-o" drv-o))))
                       (rl (if (fx= (sh-rc rc1) 0) (exec-argv (list lld "-static" drv-o o-a64 "-o" exe)) rc1))
                       (re (if (fx= (sh-rc rl) 0) (exec-argv (list qemu exe)) rl)))
                  (fx+ f1 (ck400 (fx= (sh-rc re) 0)
@@ -569,7 +615,7 @@
     f2))
 
 ;; Test 5: R1W safepoint negative pins (`h.clo.new` + `with-arena` MUST keep `and $-8` and pass `--verify-ir`).
-(def- test-r1w-safepoint-neg-suite ((alien str) (wd str)) -> i64 (!io !fs !exec)
+(def- test-r1w-safepoint-neg-suite ((alien str) (wd str) (strict bool)) -> i64 (!io !fs !exec)
   (let* ((src (join-path wd "r1w_neg.aln")) (_w (write-file src (r1w-safepoint-neg-fixture)))
          (o2-obj (join-path wd "r1w_neg_o2.o")) (a64-obj (join-path wd "r1w_neg_a64.o"))
          (b-o1 (join-path wd "r1w_neg_o1")) (b-o2 (join-path wd "r1w_neg_o2")) (b-gc (join-path wd "r1w_neg_gc"))
@@ -580,7 +626,7 @@
                  (cat (sh-err r-vo) (sh-err r-va))))
          (objd (sh/which "objdump"))
          (f1 (if (null objd)
-               (progn (print "[SKIP] r1w safepoint neg disasm pin: objdump not found") f0)
+               (zc-missing "r1w safepoint neg disasm pin" "objdump" f0 strict)
                (let* ((rd (exec-argv (list objd "-d" o2-obj))) (d (sh-out rd))
                       (n-and (count-xfn-and8 d 0 0)))
                  (fx+ f0 (ck400 (and (fx= (sh-rc rd) 0) (fx>= n-and 2))
@@ -844,20 +890,30 @@
                  " r1=" (str (sh-rc r1)) " r2=" (str (sh-rc r2)) " err=" (cat (sh-err r1) (sh-err r2))))))))
 
 ;; Entry point: run all 10 optimization regression suites in an isolated temp directory.
+;; The C compiler argv is resolved once via ch/cc-command (CC, else cc/gcc/clang): nil only
+;; when CC is unset and no compiler exists on PATH (C-dependent checks then skip, or fail
+;; under --no-skip); a configured-but-broken CC fails loudly, and resolution happens before the temp dir
+;; exists because a missing, malformed, or empty CC throws (`CC=` isn't a PATH fallback). The aarch64 cross
+;; compiler honors a Clang-compatible CC as its full argv and otherwise falls back to suite clang discovery.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien "build/alien")
          (qemu (find-qemu))
          (node (find-js-rt "ALIEN_NODE" "node"))
-         (bun (find-js-rt "ALIEN_BUN" "bun")))
-    (sh/with-temp-dir "oss-cpp-headroom-"
+         (bun (find-js-rt "ALIEN_BUN" "bun"))
+         (cc (ch/cc-command))
+         (strict (zc-strict-p))
+         (xc (zc-cross-cc cc (sh/which "clang"))))
+    (if (zc-cc-broken-p cc)
+      (progn (print "[FAIL] oss_cpp_headroom_opt_test: configured CC cannot run") 1)
+      (sh/with-temp-dir "oss-cpp-headroom-"
       (lambda (wd)
         (let* ((runner (join-path wd "wasi_run.mjs"))
                (_wr (write-file runner (wasi-runner-js)))
                (f1 (test-dm-phi-tag0-unit wd))
-               (f2 (test-fxmul-suite alien wd qemu node bun runner))
-               (f3 (test-cid-trap-suite alien wd qemu node bun runner))
-               (f4 (test-cabi-hi-suite alien wd qemu))
-               (f5 (test-r1w-safepoint-neg-suite alien wd))
+               (f2 (test-fxmul-suite alien wd qemu node bun runner strict))
+               (f3 (test-cid-trap-suite alien wd qemu node bun runner strict))
+               (f4 (test-cabi-hi-suite alien wd qemu cc xc strict))
+               (f5 (test-r1w-safepoint-neg-suite alien wd strict))
                (f6 (test-r1w-ext-neg-unit wd))
                (f7 (test-name-invariant-mv-inline alien wd))
                (f8 (test-dm-lor-e2e alien wd))
@@ -865,4 +921,4 @@
                (f10 (test-idx-ovf-pass-unit wd))
                (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ (fx+ f7 f8) (fx+ f9 f10))))))
           (print (cat "oss_cpp_headroom_opt_test: " (if (fx= tot 0) "ALL PASS" (cat (str tot) " FAILURE(S)"))))
-          (if (fx= tot 0) 0 1))))))
+          (if (fx= tot 0) 0 1)))))))
