@@ -264,7 +264,21 @@
         (cons ch co)
         (cons (ops/freeze-u8-local (read-chunk-span chunks pos (u8-vec-make n 0) 0 n)) 0))))
 
+  ;; Maps filter type ft (0..4) to its unfilter kernel: on the first row Up copies (0) and Average/Paeth use 5/6.
+  (def- unfilter-flt ((ft i64) (has-prev bool)) -> i64
+    (cond ((fx= ft 1) 1) ((fx= ft 2) (if has-prev 2 0)) ((fx= ft 3) (if has-prev 3 5)) ((fx= ft 4) (if has-prev 4 6)) (t 0)))
+
+  ;; SIMD unfilter of one chunked row via the R5 kernel into a two-row buffer (prev copied to the first half).
+  ;; bpp must be in the R5 set (1,2,3,4,6,8); callers fall back to unfilt-paeth otherwise.
+  (def- unfilt-simd ((prev u8-vec) (has-prev bool) (src u8-vec) (soff i64) (rb i64) (bpp i64) (ft i64)) -> !u8-vec
+    (let* ((flt (unfilter-flt ft has-prev))
+           ((dst0 !u8-vec) (u8-vec-make (fxshl rb 1) 0))
+           ((dst1 !u8-vec) (if has-prev (u8-vec-copy dst0 0 prev 0 rb) dst0)))
+      (u8-vec-png-unfilter-row flt bpp dst1 rb src soff dst1 0 rb)))
+
   ;; Unfilters one scanline from 32 KiB chunks into a fresh u8-vec of length rb using previous unfiltered row prev.
+  ;; Filtered rows use the SIMD kernel (two-row buffer, copied out) instead of the scalar loop;
+  ;; rows too wide for a two-row buffer keep the scalar unfilt-paeth fallback.
   (def- unfilter-one-row ((chunks (vec u8-vec)) (pos i64) (prev u8-vec) (has-prev bool) (rb i64)
                           (bpp i64)) -> (res/Result u8-vec str)
     (let ((ft (chunk-byte chunks pos)))
@@ -274,9 +288,13 @@
                (src (car rr))
                (soff (cdr rr))
                ((dst0 !u8-vec) (u8-vec-make rb 0))
-               ((d1 !u8-vec) (if (fx= ft 0)
-                               (copy-u8-range dst0 0 src soff rb)
-                               (unfilt-paeth dst0 prev has-prev src soff 0 rb bpp ft))))
+               ((d1 !u8-vec)
+                 (cond
+                   ((fx= ft 0) (copy-u8-range dst0 0 src soff rb))
+                   ((and (fx<= (fxshl rb 1) (ops/max-u8-vec-bytes))
+                         (or (fx= bpp 1) (fx= bpp 2) (fx= bpp 3) (fx= bpp 4) (fx= bpp 6) (fx= bpp 8)))
+                    (u8-vec-copy dst0 0 (unfilt-simd prev has-prev src soff rb bpp ft) rb rb))
+                   (t (unfilt-paeth dst0 prev has-prev src soff 0 rb bpp ft)))))
           (res/Ok (ops/freeze-u8-local d1))))))
 
   ;; Validates that every sub-byte palette index in u8-vec row[0..rem) is strictly below plte-n.
