@@ -412,7 +412,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   compares the good one, the WAL and the whole tree before it writes, and refuses the file if they contradict each other.
   It used to write a wrong row count, and once a page could be read again, a bulk load removed all rows of a table that
   counted as empty. A repair that is stopped starts again at the next open, and buffered puts of an older WAL don't go over
-  a newer tree. A WAL with wrong records under a right checksum no longer makes `pager-open` raise
+  a newer tree: such files are refused. A WAL with wrong records under a right checksum no longer makes `pager-open` raise
   ([details](db.md#damaged-meta-pages-dbpager)).
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The

@@ -15,7 +15,7 @@
   (export
     pager-batch-order batch-order-sa fixp layout-word layout-ok-p page-crc page-seal page-valid-p words-fix-p meta-page
     meta-page-gen meta-seq meta-fields-ok-p scan-hops zero-p unformatted-p pread-or-nil ring-pwrite ordered-frames pwrite-pages ensure-dir bulk-levels run-end run-asc-p strict-asc-p batch-check bulk-check
-    page-rec-p rec-row-delta rec-min-words stage-size stage-scan stage-scan-gen stage-scan-lsn dir-store dir-fsync page-image page-image-u8
+    page-rec-p rec-row-delta rec-min-words stage-size stage-scan stage-scan-gen dir-store dir-fsync page-image page-image-u8
     meta-rec-ok-p state-dir open-params wal-has-valid-block-after-p)
 
   ;; Read proven-fixnum word i of i64-vec v without cold BigInt-boxing fallback.
@@ -394,34 +394,26 @@
   ;; The write-buffer puts (record type 15) past LSN ckpt that follow the last flush marker (type 16) in the CRC-valid
   ;; WAL blocks of [0, size) matching generation gen, oldest first, as (keys . values), or nil on I/O or framing error.
   (def stage-scan-gen ((wfd i64) (size i64) (ckpt i64) (gen i64)) -> (? (pair i64-vec i64-vec)) (!fs-ro !try)
-    (stage-pairs wfd size ckpt gen nil))
-
-  ;; The same puts as (keys . LSNs of their records).
-  (def stage-scan-lsn ((wfd i64) (size i64) (ckpt i64) (gen i64)) -> (? (pair i64-vec i64-vec)) (!fs-ro !try)
-    (stage-pairs wfd size ckpt gen t))
-
-  ;; (keys . values), or with lsns the keys and LSNs, of stage-scan-gen.
-  (def- stage-pairs ((wfd i64) (size i64) (ckpt i64) (gen i64) (lsns bool)) -> (? (pair i64-vec i64-vec)) (!fs-ro !try)
     (let ((r (stage-blocks wfd 0 size ckpt gen nil)))
       (if (not (car r))
         nil
         (let* ((ps (cdr r)) (n (len ps)))
-          (stage-fill ps lsns (i64-vec-make n 0) (i64-vec-make n 0) (fx- n 1))))))
+          (stage-fill ps (i64-vec-make n 0) (i64-vec-make n 0) (fx- n 1))))))
 
   ;; stage-scan for generation 0 (compatibility wrapper).
   (def stage-scan ((wfd i64) (size i64) (ckpt i64)) -> (? (pair i64-vec i64-vec)) (!fs-ro !try)
     (stage-scan-gen wfd size ckpt 0))
 
-  ;; Store the puts of ps (key, value, LSN; newest first) at indices i, i - 1, .. of ks and vs: values, or with lsns LSNs.
-  (def- stage-fill ((ps (list (tuple i64 i64 i64))) (lsns bool) (ks !i64-vec) (vs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
+  ;; Store the pairs of ps (newest first) at indices i, i - 1, .. of ks and vs.
+  (def- stage-fill ((ps (list (pair i64 i64))) (ks !i64-vec) (vs !i64-vec) (i i64)) -> (pair i64-vec i64-vec)
     (if (null ps)
       (cons ks vs)
-      (stage-fill (cdr ps) lsns (i64-vec-set ks i (at (car ps) 0)) (i64-vec-set vs i (if lsns (at (car ps) 2) (at (car ps) 1))) (fx- i 1))))
+      (stage-fill (cdr ps) (i64-vec-set ks i (car (car ps))) (i64-vec-set vs i (cdr (car ps))) (fx- i 1))))
 
   ;; stage-scan over the blocks from byte off (acc newest first); returns (t . acc) at EOF size, or (nil . nil) on any
   ;; read failure, short read, generation mismatch, or malformed block inside [0, size).
-  (def- stage-blocks ((wfd i64) (off i64) (size i64) (ckpt i64) (gen i64) (acc (list (tuple i64 i64 i64))))
-      -> (pair bool (list (tuple i64 i64 i64))) (!fs-ro !try)
+  (def- stage-blocks ((wfd i64) (off i64) (size i64) (ckpt i64) (gen i64) (acc (list (pair i64 i64))))
+      -> (pair bool (list (pair i64 i64))) (!fs-ro !try)
     (if (fx= off size)
       (cons t acc)
       (let* ((hr (if (fx<= (fx+ off 32) size) (pread-or-nil wfd 32 off) nil))
@@ -499,7 +491,7 @@
         (wal-has-valid-loop wfd pos size gen min-lsn cap 4096))))
 
   ;; Collect the buffered puts of one block payload p (nw words) from word w, failing closed on non-fixnum words.
-  (def- stage-recs ((p str) (w i64) (nw i64) (ckpt i64) (acc (list (tuple i64 i64 i64)))) -> (pair bool (list (tuple i64 i64 i64)))
+  (def- stage-recs ((p str) (w i64) (nw i64) (ckpt i64) (acc (list (pair i64 i64)))) -> (pair bool (list (pair i64 i64)))
     (if (fx>= w nw)
       (cons t acc)
       (let ((h0 (bytes-i64-at p (fx* w 8))))
@@ -514,7 +506,7 @@
                      (v0 (bytes-i64-at p (fx+ (fx* w 8) 32))))
                  (if (not (and (fixnump lsn0) (fixnump k0) (fixnump v0)))
                    (cons nil nil)
-                   (stage-recs p (fx+ w sz) nw ckpt (if (fx> lsn0 ckpt) (cons (vec k0 v0 lsn0) acc) acc)))))
+                   (stage-recs p (fx+ w sz) nw ckpt (if (fx> lsn0 ckpt) (cons (cons k0 v0) acc) acc)))))
               ((and (fx= ty 16) (fx>= sz 5))
                (let ((lsn0 (bytes-i64-at p (fx+ (fx* w 8) 8))))
                  (if (not (fixnump lsn0))
