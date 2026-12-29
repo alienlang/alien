@@ -858,14 +858,15 @@
   (def- text-field ((d Doc) (o po/Obj) (key str)) -> (? str)
     (decode-field-obj (resolve-dict d (po/dict-get-or-null o key))))
 
-  ;; The standard Info fields that are present, as (key . value) pairs.
+  ;; The standard Info fields that are present, as (key . value) pairs; resolve the shared dictionary once, without stream payloads.
   (def metadata ((d Doc)) -> (list (pair str str))
-    (md-loop d (list "Title" "Author" "Subject" "Keywords" "Creator" "Producer" "CreationDate" "ModDate") nil))
+    (md-loop d (resolve-dict d (po/dict-get-or-null (doc-trailer d) "Info"))
+             (list "Title" "Author" "Subject" "Keywords" "Creator" "Producer" "CreationDate" "ModDate") nil))
 
-  ;; Collects present fields.
-  (def- md-loop ((d Doc) (ks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  ;; Collects present fields from the already resolved Info dictionary, retaining field order and text limits.
+  (def- md-loop ((d Doc) (info po/Obj) (ks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null ks) (reverse acc)
-      (let ((v (info-field d (car ks)))) (md-loop d (cdr ks) (if (null v) acc (cons (cons (car ks) v) acc))))))
+      (let ((v (text-field d info (car ks)))) (md-loop d info (cdr ks) (if (null v) acc (cons (cons (car ks) v) acc))))))
 
   ;; Images
 
