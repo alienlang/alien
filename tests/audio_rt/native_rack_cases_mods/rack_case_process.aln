@@ -1,0 +1,119 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_process.aln -- swap-rack cases for blocks and fades.
+
+(module native_rack_cases_mods.rack_case_process
+  (export case-process)
+
+  ;; The real-time path.
+  (def case-process () -> (list any)
+    '((def- entry-calls ((f Fix) (n i64)) -> (list any)
+        (list (list 'proc-validate (Fix-r f) 496 (Fix-ip f) (Fix-op f) n) (list 'proc-begin (Fix-r f) 496)))
+      ;; The calls that fill the outputs from `src`, or zero them when it is 0.
+      (def- fill-calls ((op int) (src int) (n i64)) -> (list any) !ffi
+        (fill-rows op src n 0))
+      (def- fill-rows ((op int) (src int) (n i64) (c i64)) -> (list any) !ffi
+        (if (= c 4) nil
+          (cons (list 'move-words (ffi-read-ptr op (* c 8)) 0 (if (= src 0) 0 (ffi-read-ptr src (* c 8))) 0 n) (fill-rows op src n (+ c 1)))))
+
+      ;; A block from either slot, at one frame and at the most allowed. Any status but 0 silences it and counts.
+      (def- process-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (dotimes (i 12)
+            (let* ((act (mod i 2)) (n (at (vec 1 64 33) (mod i 3))) (slab (slab-at r act)) (rc (at (vec 0 -5 3) (/ i 4))) (errors (ffi-read-i64 r 488)))
+              (ffi-memset (Fix-out f) 90 2048)
+              (state! r act (at (vec 0 3 0) (mod i 3)))
+              (cfg! 'rcs (put (map) slab rc))
+              (want "process status" i (rack-process r (Fix-ip f) (Fix-op f) n) rc)
+              (want-calls "process calls" i
+                (append (entry-calls f n)
+                        (cons (list 'k-process slab (Fix-ip f) (Fix-op f) n)
+                              (if (= rc 0) nil (append (fill-calls (Fix-op f) 0 n) (list (list 'count-event r 496 488)))))))
+              (want-level "process audio" i f (cond ((not (= rc 0)) 0) ((= act 0) 2) (t 12)) n)
+              (want "process tail" i (words (Fix-out f) (* n 4) 1) (list 1515870810))
+              (want "process counters" i (list (ffi-read-i64 r 480) (ffi-read-i64 r 488)) (list (+ i 1) (if (= rc 0) errors (+ errors 1))))))))
+
+      ;; Blocks that are refused: none, one frame too many, no output row, a missing channel, and no input row.
+      (def- refused-blocks () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)) (op (Fix-op f)) (row1 (ffi-read-ptr op 8)))
+          (dotimes (i 5)
+            (let ((n (at (vec 0 65 64 64 64) i)) (ins (if (= i 4) 0 (Fix-ip f))) (outs (if (= i 2) 0 op)))
+              (ffi-memset (Fix-out f) 90 2048)
+              (if (= i 3) (ffi-write-ptr op 8 0) 0)
+              (want "refused block" i (rack-process r ins outs n) (if (= i 0) 0 -2))
+              (want-calls "refused block calls" i
+                (cons (list 'proc-validate r 496 ins outs n) (if (< i 3) nil (fill-calls op 0 n))))
+              (want "refused block audio" i (words (Fix-out f) 0 64) (if (< i 3) (words (Fix-out f) 512 64) (levels 0 64)))
+              (ffi-write-ptr op 8 row1)))
+          (want "refused block control" 0 (list (control r) (counters r)) (list (list 0 0 0 0 0 1 0 0 0 0) (list 0 0 0 0 4)))
+          ;; The checks before never ask to silence a missing row or an empty block. If they did, nothing may be written.
+          (cfg! 'plan '(proc-validate -1 -1))
+          (want "silence nothing" 0 (rack-process r (Fix-ip f) 0 64) -2)
+          (want-calls "silence nothing calls" 0 (list (list 'proc-validate r 496 (Fix-ip f) 0 64)))
+          (want "silence nothing" 1 (rack-process r (Fix-ip f) op 0) -2)
+          (want-calls "silence nothing calls" 1 (list (list 'proc-validate r 496 (Fix-ip f) op 0)))))
+
+      ;; One block of a fade from slot `act`, after `pos` of `total` frames. The new kernel runs first, into the fade buffers.
+      (def- fade-block ((f Fix) (act i64) (pos i64) (total i64) (n i64)) -> i64 !ffi
+        (let* ((r (Fix-r f)) (rows (ffi-read-ptr r 408)) (left (- total pos)) (fade (if (< n left) n left))
+               (inv (round32 (f64/ 1.0 (f64 (+ total 1))))) (old (if (= act 0) 2 12)) (new (- 14 old)) (id (+ (* act 1000) pos)))
+          (ffi-memset (Fix-out f) 90 2048)
+          (want "fade status" id (rack-process r (Fix-ip f) (Fix-op f) n) 0)
+          (want-calls "fade calls" id
+            (append (entry-calls f n)
+              (list (list 'k-process (slab-at r (- 1 act)) (Fix-ip f) rows n) (list 'k-process (slab-at r act) (Fix-ip f) (Fix-op f) n)
+                    (list 'fade-step r 496 0 0 n) (list 'blend (Fix-op f) rows (+ (* fade 4294967296) pos 16) total n 4)
+                    (list 'fade-done r 496 fade))))
+          (want-atomics "fade atomics" id (if (= fade left) (list (list 416 (- 1 act) 3) '(420 3 3)) nil))
+          (dotimes (c 4)
+            (want "fade audio" id (audio (Fix-out f) c n) (fade-levels (f64 (+ old c)) (f64 (+ new c)) inv pos total n)))
+          (want "fade progress" id (list (ffi-read-i32 r 416) (ffi-read-i32 r 420) (ffi-read-i32 r 444) (ffi-read-i32 r 448))
+                (if (= fade left) (list (- 1 act) 3 total total) (list act 2 total (+ pos n))))))
+      ;; Smoothstep from level a to b over the frames after `pos`, and b once the fade is over.
+      (def- fade-levels ((a f64) (b f64) (inv f64) (pos i64) (total i64) (n i64)) -> (list any)
+        (if (= n 0) nil
+          (cons (f64->f32-bits (if (< pos total) (mix a b (weight (+ pos 1) inv)) b)) (fade-levels a b inv (+ pos 1) total (- n 1)))))
+
+      ;; Whole fades in both directions, split into blocks of 1, 35 and 64 frames, then one that ends inside a block, and
+      ;; an instant swap.
+      (def- fade-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (dotimes (act 2)
+            (want "fade commit" act (rack-commit-warm r 100) 0)
+            (cfg! 'log nil)
+            (cfg! 'atomics nil)
+            (fade-block f act 0 100 1)
+            ;; Only the total taken at the start counts from here.
+            (ffi-write-i32 r 428 7)
+            (fade-block f act 1 100 35)
+            (fade-block f act 36 100 64)
+            (want "fade counters" act (counters r) (list (+ 1 (* act 3)) 0 (+ 100 (* act 110)) (+ 3 (* act 5)) 0))
+            (if (= act 1) 0
+              (progn (want "fade back" 0 (rack-commit-warm r 0) 0)
+                     (cfg! 'log nil)
+                     (want "instant swap" 0 (rack-process r (Fix-ip f) (Fix-op f) 8) 0)
+                     (want-calls "instant swap calls" 0 (append (entry-calls f 8) (list (list 'k-process (slab-at r 0) (Fix-ip f) (Fix-op f) 8))))
+                     (want "short fade commit" 0 (rack-commit-warm r 10) 0)
+                     (cfg! 'log nil)
+                     (cfg! 'atomics nil)
+                     (fade-block f 0 0 10 64))))
+          (want "fade generations" 0 (ffi-read-i32 r 424) 4)))
+
+      ;; A kernel that fails in a fade ends it: the other one plays on, or both are silenced and the old status returned.
+      (def- fade-failures () -> i64 !ffi
+        (dotimes (i 6)
+          (let* ((f (boot 640)) (r (Fix-r f)) (rows (ffi-read-ptr r 408)) (act (mod i 2)) (how (/ i 2)) (old (at (vec 0 -5 -5) how)) (new (at (vec -7 0 -7) how))
+                 (old-slab (slab-at r act)) (new-slab (slab-at r (- 1 act))) (level (if (= act 0) 2 12)))
+            (ffi-write-i32 r 432 act)
+            (state! r act 0)
+            (want "failed fade commit" i (rack-commit r 100) 0)
+            (cfg! 'log nil)
+            (cfg! 'atomics nil)
+            (cfg! 'rcs (put (put (map) old-slab old) new-slab new))
+            (want "failed fade status" i (rack-process r (Fix-ip f) (Fix-op f) 64) (if (= how 2) -5 0))
+            (want-calls "failed fade calls" i
+              (append (entry-calls f 64)
+                (append (list (list 'k-process new-slab (Fix-ip f) rows 64) (list 'k-process old-slab (Fix-ip f) (Fix-op f) 64) (list 'fade-step r 496 old new 64))
+                        (if (= how 0) nil (fill-calls (Fix-op f) (if (= how 1) rows 0) 64)))))
+            (want-atomics "failed fade atomics" i (list (list 416 (if (= how 1) (- 1 act) act) 3) '(420 3 3)))
+            (want-level "failed fade audio" i f (at (vec level (- 14 level) 0) how) 64)
+            (want "failed fade control" i (control r) (list (if (= how 1) (- 1 act) act) 3 1 100 act 0 0 100 0 0))
+            (want "failed fade counters" i (counters r) (list (if (= how 1) 1 0) 1 0 1 (if (= how 2) 1 0)))))))))

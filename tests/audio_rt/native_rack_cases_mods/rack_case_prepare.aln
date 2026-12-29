@@ -1,0 +1,103 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_prepare.aln -- swap-rack cases for prepare and prepare_param.
+
+(module native_rack_cases_mods.rack_case_prepare
+  (export case-prepare)
+
+  ;; Prepare and prepare_param: their calls, what a failed kernel leaves, and every refusal.
+  (def case-prepare () -> (list any)
+    '((def- prepare-calls ((r int) (v int) (state i64)) -> (list any)
+        (list (list 'vtable-ok v 4096) (list 'ctrl-standby r 496 (prepare-flags state) 48000 256)))
+      (def- prepare-cases () -> i64 !ffi
+        (let* ((f (boot 0)) (r (Fix-r f)) (w (Fix-w f)))
+          (want "prepare status" 0 (rack-prepare r w 48000) 0)
+          (want-calls "prepare calls" 0
+            (append (prepare-calls r w 0) (append (list (pause-call r)) (append (start-calls r 1 640 128) (list (resume-call r))))))
+          (want "prepare slot" 0 (slot-words r 1) (list (slab-mem) 640 640 128 5 48000 256 1 4 1))
+          (want "prepare vtable" 0 (longs r 192 18) (longs w 0 18))
+          (want "prepare control" 0 (control r) (list 0 0 0 0 0 1 0 0 0 0))
+          ;; The standby slot is not ready while its kernel starts again.
+          (want "prepare again" 0 (rack-prepare r w 48000) 0)
+          (want-calls "prepare again calls" 0
+            (append (prepare-calls r w 0)
+                    (list (pause-call r) (list 'slot-begin (slot r 1) 192 640 128) (list 'c-memset (slab-mem) 0 640)
+                          (list 'k-init (slab-mem) 48000 0 t) (list 'k-prefault (slab-mem)) (resume-call r))))))
+
+      ;; A kernel that fails to start leaves the standby slot unusable, with the entry points of the kernel before it, and
+      ;; the producer running.
+      (def- prepare-failures () -> i64 !ffi
+        (dotimes (i 2)
+          (let* ((f (boot 640)) (r (Fix-r f)) (slab (slab-at r 1)))
+            (cfg! (if (= i 0) 'init-rc 'prefault-rc) (at (vec -9 -4) i))
+            (want "prepare failure" i (rack-prepare r (Fix-v f) 48000) (at (vec -9 -4) i))
+            (want-calls "prepare failure calls" i
+              (append (prepare-calls r (Fix-v f) 0)
+                      (append (list (pause-call r) (list 'slot-begin (slot r 1) 192 640 128) (list 'c-memset slab 0 640) (list 'k-init slab 48000 0 t))
+                              (append (if (= i 0) nil (list (list 'k-prefault slab))) (list (resume-call r))))))
+            (want "prepare failure slot" i (slot-words r 1) (list slab 640 640 128 5 48000 256 1 4 0))
+            (want "prepare failure vtable" i (longs r 192 18) (longs (Fix-w f) 0 18))
+            (want "prepare failure control" i (control r) (list 0 0 0 0 0 0 0 0 0 0)))))
+
+      ;; Refusals in their order: a failed rack before a missing kernel, and channel counts above 256 as 65535.
+      (def- prepare-refusals () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)) (w (Fix-w f)) (busy (control r)))
+          (want "prepare no kernel" 0 (rack-prepare r 0 48000) -2)
+          (want-calls "prepare no kernel calls" 0 nil)
+          (ffi-write-i32 r 440 1)
+          (want "prepare failed rack" 0 (rack-prepare r 0 48000) -7)
+          (want-calls "prepare failed rack calls" 0 nil)
+          (ffi-write-i32 r 440 0)
+          (cfg! 'abi 2)
+          (want "prepare bad kernel" 0 (rack-prepare r w 48000) -2)
+          (want-calls "prepare bad kernel calls" 0 (list (list 'vtable-ok w 4096)))
+          (cfg! 'abi 1)
+          (dotimes (i 6)
+            (let ((in (at (vec 256 257 1 1 1 1) i)) (out (at (vec 4 4 256 257 4 4) i)) (rate (if (= i 4) 44100 48000)) (frames (if (= i 5) 63 256)))
+              (cfg! 'in in)
+              (cfg! 'out out)
+              (cfg! 'frames frames)
+              (want "prepare mismatch" i (rack-prepare r w rate) (if (= i 4) -6 -2))
+              (want-calls "prepare mismatch calls" i
+                (list (list 'vtable-ok w 4096)
+                      (list 'ctrl-standby r 496 (+ 2 (* 65536 (if (= i 1) 65535 in)) (* 4294967296 (if (= i 3) 65535 out))) rate frames)))))
+          (cfg! 'frames 256)
+          (cfg! 'plan '(producer-pause 0))
+          (want "prepare timeout" 0 (rack-prepare r w 48000) -7)
+          (want-calls "prepare timeout calls" 0 (append (prepare-calls r w 0) (list (pause-call r))))
+          (want "prepare refusal control" 0 (control r) busy)
+          (state! r 0 1)
+          (want "prepare in flight" 0 (rack-prepare r w 48000) -3)
+          (want-calls "prepare in flight calls" 0 (prepare-calls r w 1))))
+
+      ;; A finished swap is reclaimed first, so the retired slot becomes the standby. If it can't be, prepare reports a full rack.
+      (def- prepare-reclaims () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)) (w (Fix-w f)) (slab (slab-at r 0)))
+          (state! r 1 3)
+          (cfg! 'plan '(reclaim-apply 0))
+          (want "prepare stuck swap" 0 (rack-prepare r w 48000) -3)
+          (want-calls "prepare stuck swap calls" 0
+            (append (prepare-calls r w 3) (list (list 'reclaim-apply r 496 1) (cadr (prepare-calls r w 3)))))
+          (want "prepare reclaim" 0 (rack-prepare r w 48000) 0)
+          (want-calls "prepare reclaim calls" 0
+            (append (prepare-calls r w 3)
+                    (list (list 'reclaim-apply r 496 1) (cadr (prepare-calls r w 0)) (pause-call r) (list 'slot-begin r 192 640 128)
+                          (list 'c-memset slab 0 640) (list 'k-init slab 48000 0 t) (list 'k-prefault slab) (resume-call r))))
+          (want-atomics "prepare reclaim atomics" 0
+            '((420 2) (420 2) (416 2) (420 2) (420 2) (420 2) (416 2) (420 0 3) (420 2)))
+          (want "prepare reclaim control" 0 (control r) (list 1 0 0 0 1 1 0 0 0 0))))
+
+      ;; prepare_param sets the standby kernel of either slot, and passes its status on.
+      (def- param-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (dotimes (i 2)
+            (let ((slab (slab-at r (- 1 i))))
+              (ffi-write-i32 r 432 i)
+              (cfg! 'rcs (put (map) slab -5))
+              (want "param status" i (rack-param r 7 0.5) -5)
+              (want-calls "param calls" i
+                (list (list 'ctrl-standby r 496 0 0 0) (pause-call r) (list 'k-param slab 7 1056964608) (resume-call r)))))
+          (cfg! 'plan '(producer-pause 0))
+          (want "param timeout" 0 (rack-param r 7 0.5) -7)
+          (want-calls "param timeout calls" 0 (list (list 'ctrl-standby r 496 0 0 0) (pause-call r)))
+          (state! r 1 2)
+          (want "param in flight" 0 (rack-param r 7 0.5) -3)
+          (want-calls "param in flight calls" 0 (list (list 'ctrl-standby r 496 512 0 0))))))))

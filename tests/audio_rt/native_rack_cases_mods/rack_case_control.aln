@@ -1,0 +1,96 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_control.aln -- swap-rack cases for commit, abort, reclaim, free_standby and destroy.
+
+(module native_rack_cases_mods.rack_case_control
+  (export case-control)
+
+  ;; The calls that publish, take back and finish a swap, and those that free memory.
+  (def case-control () -> (list any)
+    '((def- commit-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (ffi-write-i32 r 424 4294967295)
+          (want "commit status" 0 (rack-commit r 480000) 0)
+          (want-calls "commit calls" 0 (list (list 'commit-prep r 496 480000 0 0 0)))
+          (want-atomics "commit atomics" 0 '((420 2) (424 1 0) (420 1 3)))
+          (want "commit control" 0 (control r) (list 0 1 0 480000 0 0 0 0 0 0))
+          (want "commit in flight" 0 (rack-commit r 3) -3)
+          (want-calls "commit in flight calls" 0 (list (list 'commit-prep r 496 3 0 1 0)))
+          (want "commit refusal control" 0 (control r) (list 0 1 0 480000 0 0 0 0 0 0))
+          (want "abort status" 0 (rack-abort r) 0)
+          (want-calls "abort calls" 0 (list (list 'abort-pending r 496)))
+          (want "abort control" 0 (control r) (list 0 0 0 480000 0 1 0 0 0 0))
+          (want "abort nothing" 0 (rack-abort r) -3)
+          (want-calls "abort nothing calls" 0 (list (list 'abort-pending r 496)))
+          (want "commit too long" 0 (rack-commit r 480001) -2)
+          (want "commit too long control" 0 (control r) (list 0 0 0 480000 0 1 0 0 0 0))
+          (cfg! 'log nil)
+          (cfg! 'atomics nil)
+          ;; A cold commit doesn't reclaim a finished swap, but a warm one does, for the slot that is active by now.
+          (state! r 1 3)
+          (want "commit unreclaimed" 0 (rack-commit r 5) -3)
+          (want-calls "commit unreclaimed calls" 0 (list (list 'commit-prep r 496 5 0 3 0)))
+          (want-atomics "commit unreclaimed atomics" 0 '((420 2)))
+          (want "warm status" 0 (rack-commit-warm r 9) 0)
+          (want-atomics "warm atomics" 0 '((420 2) (416 2) (424 1 0) (420 1 3)))
+          (want-calls "warm calls" 0 (list (list 'commit-prep r 496 9 1 3 1)))
+          (want "warm control" 0 (control r) (list 1 1 1 9 1 0 0 0 0 0))
+          (state! r 1 0)
+          (want "warm idle status" 0 (rack-commit-warm r 0) 0)
+          (want-calls "warm idle calls" 0 (list (list 'commit-prep r 496 0 1 0 0)))
+          (want "warm idle control" 0 (control r) (list 1 1 2 0 1 0 0 0 0 0))))
+
+      ;; Only a finished swap is reclaimed, and one that can't be stays finished.
+      (def- reclaim-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (dotimes (st 3)
+            (state! r 0 st)
+            (want "reclaim nothing" st (rack-reclaim r) 0)
+            (want-calls "reclaim nothing calls" st nil)
+            (want "reclaim nothing state" st (ffi-read-i32 r 420) st))
+          (dotimes (act 2)
+            (state! r act 3)
+            (cfg! 'plan '(reclaim-apply 0))
+            (want "reclaim refused" act (rack-reclaim r) 0)
+            (want-calls "reclaim refused calls" act (list (list 'reclaim-apply r 496 act)))
+            (want "reclaim refused state" act (ffi-read-i32 r 420) 3)
+            (cfg! 'atomics nil)
+            (want "reclaim status" act (rack-reclaim r) 1)
+            (want-atomics "reclaim atomics" act '((420 2) (416 2) (420 0 3)))
+            (want-calls "reclaim calls" act (list (list 'reclaim-apply r 496 act)))
+            (want "reclaim control" act (control r) (list act 0 0 0 act 1 0 0 0 0)))))
+
+      ;; free_standby empties the standby slot of either side, after reclaiming, unless a swap is in flight or the producer busy.
+      (def- free-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)) (slab0 (slab-at r 0)) (slab1 (slab-at r 1)))
+          (cfg! 'plan '(producer-pause 0))
+          (want "free timeout" 0 (rack-free-standby r) -7)
+          (want-calls "free timeout calls" 0 (list (list 'ctrl-standby r 496 1 0 0) (pause-call r)))
+          (want "free timeout control" 0 (control r) (list 0 0 0 0 0 1 0 0 0 0))
+          (state! r 0 2)
+          (want "free in flight" 0 (rack-free-standby r) -3)
+          (want-calls "free in flight calls" 0 (list (list 'ctrl-standby r 496 513 0 0)))
+          (state! r 1 3)
+          (want "free status" 0 (rack-free-standby r) 0)
+          (want-calls "free calls" 0
+            (list (list 'reclaim-apply r 496 1) (list 'ctrl-standby r 496 1 0 0) (pause-call r) (list 'slab-free slab0 640 5)
+                  (list 'c-memset r 0 192) (resume-call r)))
+          (want "free slot" 0 (longs r 0 24) (longs (aligned 192) 0 24))
+          (want "free other slot" 0 (slot-words r 1) (list slab1 640 640 128 5 48000 256 1 4 1))
+          (want "free control" 0 (control r) (list 1 0 0 0 1 0 0 0 0 0))))
+
+      ;; Destroy frees both slots and the buffers, once. A busy producer makes it give up for good.
+      (def- destroy-cases () -> i64 !ffi
+        (let* ((f (boot 128)) (r (Fix-r f)) (slab0 (slab-at r 0)) (slab1 (slab-at r 1)) (buf (ffi-read-ptr r 400)) (ptrs (ffi-read-ptr r 408)))
+          (want "destroy status" 0 (rack-destroy r) 0)
+          (want-calls "destroy calls" 0
+            (list (pause-call r) (list 'slab-free slab0 640 5) (list 'c-memset r 0 192) (list 'slab-free slab1 128 5) (list 'c-memset (slot r 1) 0 192)
+                  (list 'c-free buf) (list 'c-free ptrs) (list 'c-memset r 0 496)))
+          (want "destroy rack" 0 (longs r 0 62) (longs (aligned 496) 0 62)))
+        (let* ((f (boot 640)) (r (Fix-r f)) (slots (longs r 0 52)))
+          (cfg! 'plan '(producer-pause 0))
+          (want "destroy timeout" 0 (rack-destroy r) -7)
+          (want-calls "destroy timeout calls" 0 (list (pause-call r)))
+          (want "destroy timeout control" 0 (control r) (list 0 0 0 0 0 1 1 0 0 0))
+          (want "destroy failed rack" 0 (rack-destroy r) -7)
+          (want-calls "destroy failed rack calls" 0 nil)
+          (want "destroy failed control" 0 (control r) (list 0 0 0 0 0 1 1 0 0 0))
+          (want "destroy failed slots" 0 (longs r 0 52) slots))))))

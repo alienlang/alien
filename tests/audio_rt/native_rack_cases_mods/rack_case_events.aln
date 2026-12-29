@@ -1,0 +1,78 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_events.aln -- swap-rack cases for events and missing racks, and the driver's main.
+
+(module native_rack_cases_mods.rack_case_events
+  (export case-events)
+
+  ;; The producer's side, and calls without a rack.
+  (def case-events () -> (list any)
+    '((def- push-calls ((f Fix) (act i64) (state i64) (n i64) (both bool)) -> (list any) !ffi
+        (let* ((r (Fix-r f)) (gate (ffi-ptr-add r 452)))
+          (append (list (list 'producer-enter gate) (list 'k-push (slab-at r act) (Fix-ev f) n) (list 'push-fanout r 496 state act))
+                  (append (if both (list (list 'k-push (slab-at r (- 1 act)) (Fix-ev f) n)) nil) (list (list 'producer-leave gate))))))
+
+      ;; Events reach both slots exactly while a swap is in flight, and the active slot's error wins.
+      (def- push-cases () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (dotimes (i 32)
+            (let* ((act (mod i 2)) (state (mod (/ i 2) 4)) (both (or (= state 1) (= state 2))) (old (if (< i 16) 0 -5)) (new (if (< (mod i 16) 8) 0 -7)))
+              (state! r act state)
+              (cfg! 'rcs (put (put (map) (slab-at r act) old) (slab-at r (- 1 act)) new))
+              (want "push status" i (rack-push r (Fix-ev f) 3) (cond ((not (= old 0)) old) (both new) (t 0)))
+              (want-calls "push calls" i (push-calls f act state 3 both))
+              (want-atomics "push atomics" i '((420 2) (416 2)))
+              (want "push gate" i (ffi-read-i32 r 452) 0)))))
+
+      ;; An empty batch passes even without events, and a paused producer is told to retry. A rack that isn't running,
+      ;; or events that are missing, are errors.
+      (def- push-refusals () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (want "push empty" 0 (rack-push r (Fix-ev f) 0) 0)
+          (want "push empty" 1 (rack-push r 0 0) 0)
+          (want "push no events" 0 (rack-push r 0 1) -2)
+          (want-calls "push refusal calls" 0 nil)
+          (ffi-write-i32 r 452 2)
+          (want "push paused" 0 (rack-push r (Fix-ev f) 1) -3)
+          (want-calls "push paused calls" 0 (list (list 'producer-enter (ffi-ptr-add r 452))))
+          (want "push paused gate" 0 (ffi-read-i32 r 452) 2)
+          (ffi-write-i32 r 452 0)
+          (ffi-write-i32 r 384 0)
+          (want "push stopped rack" 0 (rack-push r (Fix-ev f) 0) -2)
+          (want "push stopped rack" 1 (rack-push r (Fix-ev f) 1) -2)
+          (want-calls "push refusal calls" 1 nil)))
+
+      ;; Every function refuses a missing rack without calling anything.
+      (def- null-cases () -> i64 !ffi
+        (let* ((f (fixture)) (v (Fix-v f)))
+          (want "null rack" 0 (list (rack-init 0 v 48000 64) (rack-prepare 0 v 48000) (rack-param 0 1 1.0) (rack-commit 0 0) (rack-commit-warm 0 0)
+                                    (rack-abort 0) (rack-reclaim 0) (rack-free-standby 0) (rack-process 0 (Fix-ip f) (Fix-op f) 1)
+                                    (rack-push 0 (Fix-ev f) 1) (rack-destroy 0))
+                (list -2 -2 -2 -2 -2 -2 0 -2 -2 -2 -2))
+          (want-calls "null rack calls" 0 nil)))
+
+      (def main () -> i64 (!io !ffi)
+        (ffi-state-set (map 'hooked (not (null (cdr (sys-argv))))))
+        (group "null rack" null-cases)
+        (group "init" init-cases)
+        (group "init refusal" init-refusals)
+        (group "init failure" init-failures)
+        (group "prepare" prepare-cases)
+        (group "resize" resize-cases)
+        (group "stale slot" stale-cases)
+        (group "unlocked slab" unlocked-cases)
+        (group "standby error" standby-errors)
+        (group "prepare failure" prepare-failures)
+        (group "prepare refusal" prepare-refusals)
+        (group "prepare reclaim" prepare-reclaims)
+        (group "param" param-cases)
+        (group "commit" commit-cases)
+        (group "reclaim" reclaim-cases)
+        (group "free" free-cases)
+        (group "destroy" destroy-cases)
+        (group "process" process-cases)
+        (group "refused block" refused-blocks)
+        (group "fade" fade-cases)
+        (group "failed fade" fade-failures)
+        (group "push" push-cases)
+        (group "push refusal" push-refusals)
+        (print "native core parity ok")
+        0))))
