@@ -31,7 +31,13 @@
     (list
       (list "ADSP_ABI_VERSION_V1 = 1u" "ADSP_OK = 0" "ADSP_GATE_B = (1u << 0)" "ADSP_GATE_C = (1u << 1)"
             "ADSP_GATE_GAP = (1u << 2)" "ADSP_PROD_ACTIVE = (1u << 0)"
-            "adsp_shim_stats_init: void (struct adsp_shim_stats *)" "adsp_gate_publish_ready: void (struct adsp_gate *)"
+            "adsp_shim_stats_init: void (struct adsp_shim_stats *)"
+            "adsp_gate_stats_init: void (struct adsp_shim_stats *)"
+            "adsp_gate_stats_init -> adsp_shim_stats_init: void (struct adsp_shim_stats *)"
+            "adsp_shim_stats_record_frames: void (struct adsp_shim_stats *, uint32_t)"
+            "adsp_gate_stats_record: void (struct adsp_shim_stats *, uint32_t)"
+            "adsp_gate_stats_record -> adsp_shim_stats_record_frames: void (struct adsp_shim_stats *, uint32_t)"
+            "adsp_gate_publish_ready: void (struct adsp_gate *)"
             "adsp_gate_open: int (struct adsp_gate *)")
       (record-pins "adsp_gate" 12 (list (cons "uint32_t word" 0)))
       (record-pins "adsp_producer_gate" 4 (list (cons "uint32_t word" 0)))
@@ -239,6 +245,8 @@
     (let ((n (s/parse-uint text))) (if (null n) "?" (str (fx+ n shift)))))
 
   ;; The facts of one file-scope entry: a record's size and direct fields, or the type of a function or typedef.
+  ;; A function with an __asm__ linkage label answers under its C name, its linkage symbol, and one bound
+  ;; pin holding both names with the signature, so a swapped or retargeted label cannot pass as a set.
   (def- die-facts ((index (map str (list die))) (dies (list die)) (shift i64)) -> (list str)
     (let* ((d (car dies)) (tag (at d 2)) (name (attr d "DW_AT_name")))
       (cond ((or (not (= (at d 0) 1)) (not (s/starts-with name "adsp_"))) nil)
@@ -248,7 +256,11 @@
                            (cat name " " (moved (attr m "DW_AT_data_member_location") shift) " "
                                 (type-text index (attr m "DW_AT_type") "") " " (attr m "DW_AT_name")))
                          (children (cdr dies) 1 "(DW_TAG_member)"))))
-            ((equal tag "(DW_TAG_subprogram)") (list (cat name ": " (function-text index dies ""))))
+            ((equal tag "(DW_TAG_subprogram)")
+             (let ((sig (function-text index dies "")) (link (attr d "DW_AT_linkage_name")))
+               (if (and (not (equal link "")) (not (equal link name)) (s/starts-with link "adsp_"))
+                 (list (cat name ": " sig) (cat link ": " sig) (cat name " -> " link ": " sig))
+                 (list (cat name ": " sig)))))
             ((equal tag "(DW_TAG_typedef)") (list (cat name ": " (type-text index (attr d "DW_AT_type") ""))))
             (t nil))))
 
