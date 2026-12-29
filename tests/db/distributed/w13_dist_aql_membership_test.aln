@@ -1120,7 +1120,7 @@
         (match r
           ((res/Err e) (error e))
           ((res/Ok _)
-           (let* ((_p (check "zero lingering shard processes (pgrep)" (fx= left 0)))
+           (let* ((_p (check "zero lingering shard processes" (fx= left 0)))
                   (_d (check "scratch directory removed" (and (fx= (at rm 0) 0) (null (sys-lstat base)))))
                   (_ (print "[PASS] ALL W13 DISTRIBUTED AQL / ROLLING MEMBERSHIP CHECKS PASSED")))
              0)))))))

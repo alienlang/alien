@@ -959,14 +959,14 @@
     (if (null me) -1 (zombie-count-cmd (list "ps" "-o" "stat=" "--ppid" me)))))
 
 ;; True when every node dir listed in names under base has zero lingering processes.
-(def- all-gone-p ((base str) (names (list str))) -> bool (!exec !try)
+(def- all-gone-p ((base str) (names (list str))) -> bool (!fs-ro !exec !try)
   (or (null names)
-      (and (fx= (da/dist-alnr-lingering (re-esc-from (cat base "/" (car names)) 0 nil)) 0)
+      (and (fx= (da/dist-alnr-lingering (cat base "/" (car names))) 0)
            (all-gone-p base (cdr names)))))
 
-;; Count processes whose command line literally contains needle (handles +, space, etc.).
-(def- lingering-lit ((needle str)) -> i64 (!exec !try)
-  (da/dist-alnr-lingering (re-esc-from needle 0 nil)))
+;; Count processes whose command line has the path needle.
+(def- lingering-lit ((needle str)) -> i64 (!fs-ro !exec !try)
+  (da/dist-alnr-lingering needle))
 
 ;; Result sent back by one concurrent launch worker.
 (data RaceRes (RaceRes (id i64) (ok bool)))
@@ -1244,13 +1244,14 @@
 
 ;; Verify a failed launch kills and reaps only processes it started (including a non-READY node and its timeout
 ;; wrapper) while leaving an unrelated bystander whose command line contains the unique base path alive.
+;; The bystander waits with read, a builtin: a shell that starts sleep is two processes with one command line for a moment.
 (def- bystander-phase ((exe str) (d str)) -> bool (!fs !fs-ro !io !actors !try !exec)
   (let* ((bby (cat d "/by1"))
          (btgt (cat d "/by_t"))
          (_m1 (sh-run (list "mkdir" "-m" "700" bby)))
          (_m2 (sh-run (list "mkdir" "-m" "700" btgt)))
          (_ln (sh-run (list "ln" "-s" btgt (cat bby "/g0r0"))))
-         (bh (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; sleep 120; :" "by" bby)))
+         (bh (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; read x; :" "by" bby)))
          (bpid (let ((l (proc-read-line bh))) (if (null l) "" l)))
          (pg1-pre (lingering-lit bby))
          ;; Follower g0r1 starts, then primary g0r0 is refused by the symlink; only g0r1 may be killed.
@@ -1262,7 +1263,7 @@
          ;; Refusal before the first spawn (symlink base) must kill nothing.
          (bsym (cat d "/by3"))
          (_ls (sh-run (list "ln" "-s" btgt bsym)))
-         (bh3 (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; sleep 120; :" "by" bsym)))
+         (bh3 (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; read x; :" "by" bsym)))
          (bpid3 (let ((l (proc-read-line bh3))) (if (null l) "" l)))
          (pg3-pre (lingering-lit bsym))
          (err3 (launch-err-has (da/dist-alnr-launch exe bsym 1 0 1 1 nil 1024) "data directory is a symlink:"))
@@ -1275,7 +1276,7 @@
          (_mh (sh-run (list "mkdir" "-m" "700" bhang)))
          (_wh (write-file hscr "#!/bin/sh\necho 'FAIL boom'\nsleep 120\n"))
          (_ch (sh-run (list "chmod" "755" hscr)))
-         (bh2 (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; sleep 120; :" "by" bhang)))
+         (bh2 (proc-spawn-pgrp (list "/bin/sh" "-c" "echo $$; read x; :" "by" bhang)))
          (bpid2 (let ((l (proc-read-line bh2))) (if (null l) "" l)))
          (pg2-pre (lingering-lit bhang))
          (err2 (launch-err-has (da/dist-alnr-launch hscr bhang 1 0 1 1 nil 1024) "boom"))
@@ -1432,8 +1433,20 @@
           (or (cdr okcl) is-root))))
 
 ;; Run every phase; returns (ok . skipped), propagating skips from dir-mode-phase and the four strace phases.
+;; A process with the arguments xs that ends when its stdin does.
+(def- idle ((xs (list str))) -> i64 !exec (proc-spawn (append (list "/bin/sh" "-c" "echo up; read x; exit 0" "sh") xs)))
+;; dist-alnr-lingering takes a path literally, and finds it as a whole or as the beginning of a longer one. One process has two such paths and
+;; one a path in the middle of an argument; both count once each, and are gone after their end.
+(def- lingering-phase ((base str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((p (cat base "/a.b+c [x]"))
+         (h (idle (list (cat p "/g0r10") (cat p "/g0r2/wal")))) (h2 (idle (list (cat "--dirs=" p "/g0r35," p "/g0r3") "x"))) (_u (list (proc-read-line h) (proc-read-line h2)))
+         (ns (list (da/dist-alnr-lingering p) (da/dist-alnr-lingering (cat p "/g0r10")) (da/dist-alnr-lingering (cat p "/g0r1")) (da/dist-alnr-lingering (cat p "/g0r2")) (da/dist-alnr-lingering (cat p "/g0r3")) (da/dist-alnr-lingering (cat base "/a.b+c [x")) (da/dist-alnr-lingering (cat base "/aXb+c [x]")) (da/dist-alnr-lingering (cat base "/a.b"))))
+         (_w (list (proc-wait h) (proc-wait h2))) (after (da/dist-alnr-lingering p)))
+    (check (cat "lingering processes are found by their path, taken literally: " (str ns) ", then " (str after)) (and (equal ns (list 2 1 0 1 1 0 0 0)) (fx= after 0)))))
+
 (def- run-all ((exe str) (base str)) -> (pair bool bool) (!fs !fs-ro !io !actors !try !exec)
   (let* ((rt (recovery-table (list 0 1 2 4) (list 0 1 2 3 4)))
+         (lp (lingering-phase base))
          (dm (dir-mode-phase exe base))
          (ca (cluster-a exe base))
          (cb (cluster-b exe base))
@@ -1446,7 +1459,7 @@
          (fr (fence-reply-phase exe base))
          (fp (fulldisk-primary-phase exe base))
          (fd (fdatasync-race-phase exe base)))
-    (cons (and rt (car dm) ca cb cc rf (car df) sp (car rv) dw fr (car fp) (car fd))
+    (cons (and rt lp (car dm) ca cb cc rf (car df) sp (car rv) dw fr (car fp) (car fd))
           (or (cdr dm) (cdr df) (cdr rv) (cdr fp) (cdr fd)))))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
@@ -1467,7 +1480,7 @@
                      (r (res/from-try (xa-try (lambda () -> (pair bool bool) (run-all (sys-readlink "/proc/self/exe") base)))))
                      (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" "--" pat) ""))))
                      (_n (nap 200))
-                     (left (da/dist-alnr-lingering pat))
+                     (left (da/dist-alnr-lingering base))
                      (rm (sys-exec (list "rm" "-rf" "--" base) "")))
                 (match r
                   ((res/Err e) (error e))

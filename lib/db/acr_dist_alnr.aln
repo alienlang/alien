@@ -375,13 +375,13 @@ mk \"$2\" 1")
           ((and (fx= (danproc-gid (car ps)) gid) (fx= (danproc-rep (car ps)) rep)) (drop-proc (cdr ps) gid rep acc))
           (t (drop-proc (cdr ps) gid rep (cons (car ps) acc)))))
 
-  ;; SIGKILL one replica process and reap it; returns the cluster without it and the exit status (137 expected).
-  ;; Uses the validated decimal pid (2..4194304 from parse-ready) rather than proc-kill-pgrp because w14 expects
-  ;; /bin/kill's timing for an already-pipelined secondary COMMIT before shard 1 dies.
+  ;; SIGKILL one replica process and reap it; returns the cluster without it and the exit status (137 expected). The kill goes to the
+  ;; process group of its handle, which nobody else can have before the wait. Its pid could belong to another process by now.
+  ;; It is there at once: what a session has sent without waiting for the answer can be lost with the node.
   (def dist-alnr-kill9 ((cl DanCluster) (gid i64) (rep i64)) -> (pair DanCluster i64) (!exec !try)
     (let ((p (dist-alnr-proc cl gid rep)))
       (if (null p) (cons cl -1)
-        (let* ((_k (xa-try (lambda () (sys-exec (list "/bin/kill" "-9" (danproc-pid p)) ""))))
+        (let* ((_k (xa-try (lambda () (proc-kill-pgrp (danproc-handle p)))))
                (rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle p)))))))
           (cons (dancluster-with-procs cl (drop-proc (dancluster-procs cl) gid rep nil))
             (match rc ((res/Ok n) n) ((res/Err _) -1)))))))
@@ -402,17 +402,21 @@ mk \"$2\" 1")
       (let ((rc (res/from-try (xa-try (lambda () -> i64 (proc-wait (danproc-handle (car ps))))))))
         (reap (cdr ps) (match rc ((res/Ok 0) (fx+ ok 1)) (_ ok))))))
 
-  ;; Count newline bytes of s from i.
-  (def- newlines ((s str) (i i64) (n i64)) -> i64
-    (let ((j (string-find s "\n" i))) (if (fx< j 0) n (newlines s (fx+ j 1) (fx+ n 1)))))
-
-  ;; Number of processes whose command line still mentions base (0 after a clean shutdown).
-  (def dist-alnr-lingering ((base str)) -> i64 (!exec !try)
-    (match (res/from-try (xa-try (lambda () -> i64
-                                  (let* ((v (sys-exec (list "pgrep" "-f" base) "")) ((out str) (at v 1)))
-                                    (if (fx= (at v 0) 0) (newlines out 0 0) 0)))))
-      ((res/Ok n) n)
-      ((res/Err _) -1)))
+  ;; Number of processes with base in their command line, as a path of its own or the beginning of one (0 after a clean shutdown).
+  ;; base is taken literally: /a/g0r1 is not in /a/g0r10. -1 when the system doesn't show its processes in /proc.
+  (def dist-alnr-lingering ((base str)) -> i64 (!fs-ro !try)
+    (let ((x (sys-readdir-result "/proc"))) (if (or (fixnump x) (null (sys-lstat "/proc/self"))) -1 (count-in x base 0))))
+  (def- count-in ((names (list str)) (base str) (n i64)) -> i64 (!fs-ro !try)
+    (if (null names) n
+      (let ((x (car names)))
+        (count-in (cdr names) base
+          (if (or (fx< (byte x 0) 48) (fx> (byte x 0) 57)) n
+            ;; A process that has ended meanwhile can't be read, and is not there.
+            (match (res/from-try (xa-try (lambda () -> str (read-file (cat "/proc/" x "/cmdline"))))) ((res/Err _) n) ((res/Ok c) (if (has-path? c base 0) (fx+ n 1) n))))))))
+  ;; True when s, from i on, has path followed by "/", by the end of its argument (a zero byte) or by the end of s.
+  (def- has-path? ((s str) (path str) (i i64)) -> bool
+    (let* ((j (string-find s path i)) (e (fx+ j (len path))))
+      (and (fx>= j 0) (or (fx= e (len s)) (fx= (byte s e) 0) (fx= (byte s e) 47) (has-path? s path (fx+ j 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Sessions, Health & Routing

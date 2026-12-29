@@ -517,13 +517,18 @@
 
 ;; Pipelined-session regression: after a transfer the session owes the secondary participant's COMMIT reply; once
 ;; that node was SIGKILLed and restarted on its port, the session's next PUT to it must reconnect and succeed instead
-;; of reporting LOST for a request no node received.
+;; of reporting LOST for a request no node received. The kill comes only when the COMMIT has arrived: it is not acknowledged to
+;; the session, and a node that dies before has only the prepare.
+(def- intents-gone ((port i64) (tries i64)) -> bool (!io !actors)
+  (let ((h (da/dist-alnr-health port)))
+    (cond ((and (not (null h)) (fx= (da/danhealth-intents h) 0)) t) ((fx<= tries 0) nil) (t (recv-match ((:after 10) (intents-gone port (fx- tries 1))))))))
 (def- piped-check ((cl da/DanCluster) (s da/DanSess)) -> (pair da/DanCluster da/DanSess) (!io !actors !exec !try)
   (let* ((a (da/dist-alnr-put s 11 1000))
          (b (da/dist-alnr-put (car a) 600013 1000))
          (t1 (da/dist-alnr-transfer (car b) 11 600013 5))
          (_t (check "cross-shard transfer committed (secondary COMMIT pipelined)" (match (cdr t1) ((da/TxCommitted _) t) (_ nil))))
          (old (primary-of (da/dancluster-procs cl) 1))
+         (_i (check "the secondary has the pipelined COMMIT" (intents-gone (da/danproc-port old) 500)))
          (k (da/dist-alnr-kill9 cl 1 (da/danproc-rep old)))
          (r (must (da/dist-alnr-restart (car k) old)))
          (p (da/dist-alnr-put (car t1) 600099 77))
@@ -726,7 +731,7 @@
         (match r
           ((res/Err e) (error e))
           ((res/Ok _)
-           (let* ((_p (check "zero lingering shard processes (pgrep)" (fx= left 0)))
+           (let* ((_p (check "zero lingering shard processes" (fx= left 0)))
                   (_d (check "scratch directory removed" (and (fx= (at rm 0) 0) (null (sys-lstat base)))))
                   (_ (print "[PASS] ALL W14 DISTRIBUTED JOIN / SECONDARY INDEX / CHANGE STREAM CHECKS PASSED")))
              0)))))))
