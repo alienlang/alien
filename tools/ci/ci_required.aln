@@ -63,7 +63,15 @@
   ;; Accepted SHA-256 digests of that whole job, comments included. Its other steps decide which suites and tools the runner
   ;; finds, so they are pinned too. The pre-push gate judges a commit with the pins of `origin/main`: land a new pin first.
   (def- mt-job-pins () -> (list str)
-    (list "e07f819c8909244cdc0951de07c376d73e38a132eebc9b120cd46f5318706c94"))
+    (list "e07f819c8909244cdc0951de07c376d73e38a132eebc9b120cd46f5318706c94" "e803c8eab709685d83001c37931b7b39f5254e32d8e4b82d65a1c080c9d1d8d5"))
+
+  ;; Jobs that install their packages beside their checkout and have no pin of their whole text, each with the accepted SHA-256
+  ;; digests of its start: every line down to the end of its step `Install host tools`, comments included. That step waits for the
+  ;; install, and what stands above it decides what it reads and which programs it runs. The steps below it may change freely.
+  ;; Land a new digest first, as for `mt-job-pins`.
+  (def- start-pins () -> (list (list str))
+    (list (list "core-and-mt" "0f687ca384955a5e4e3d462f5d1b1e72dfccf8f3c36442db76727e6ce7f0c2f2" "8454be8055b9a13e02540bcaee366fa2d040873a230ba6033ee466b43bf5d1ff")
+          (list "linux-perf-guard-opt-hot" "5ebdeef1cc26abacf0ac687c26026d038fcfc8c40466e9e5ffb0cee24c7eba4b" "c8f023e826e72dc737d49283107ed5fa2bef77cb689a3316a3d96373fb014c17")))
 
   ;; True for a blank line or a comment.
   (def- idle-line-p ((ln str)) -> bool (let ((tr (s/trim ln))) (or (fx= (len tr) 0) (fx= (at tr 0) 35))))
@@ -218,6 +226,33 @@
           (append (cov/check-parts-once (mt-job) (mt-shards) got nil)
             (cov/job-pin-errs yml (mt-job) "the multi-target suites" pins))))))
 
+  ;; The lines ls of a job in two parts: down to the end of its step `Install host tools`, or none without it, and the lines below.
+  ;; Blank lines and comments behind that step belong to the next one, unless a key of the step follows them.
+  (def- start-parts ((ls (list str)) (found bool) (idle (list str)) (acc (list str))) -> (pair (list str) (list str))
+    (cond
+      ((and found (or (null ls) (s/starts-with (car ls) "      - "))) (cons (reverse acc) ls))
+      ((null ls) (cons nil nil))
+      ((and found (idle-line-p (car ls))) (start-parts (cdr ls) t (cons (car ls) idle) acc))
+      (t (start-parts (cdr ls) (or found (s/starts-with (car ls) "      - name: Install host tools")) nil (cons (car ls) (append idle acc))))))
+
+  ;; First of the lines ls that is neither idle nor in a step, such as `env:` or `if:` of the job behind its steps, or nil.
+  (def- job-key-line ((ls (list str))) -> (? str)
+    (cond ((null ls) nil)
+          ((or (idle-line-p (car ls)) (fx>= (cov/leading-spaces (car ls) 0 (len (car ls))) 6)) (job-key-line (cdr ls)))
+          (t (car ls))))
+
+  ;; Problems with the jobs of pins in the workflow yml. Those that yml does not have are the business of required-commands.
+  (def- start-errs ((yml str) (pins (list (list str)))) -> (list str)
+    (if (null pins) nil
+      (let* ((job (car (car pins))) (parts (start-parts (s/split-char (cov/whole-job-text yml job) 10) nil nil nil))
+             (h (crypto/sha256-hex (string-join (car parts) "\n"))) (key (job-key-line (cdr parts))) (rest (start-errs yml (cdr pins))))
+        (cond
+          ((null (car parts)) (cons (cat "the job " job " has no step `Install host tools`") rest))
+          ((null (member h (cdr (car pins))))
+           (cons (cat "the job " job " changed above the end of its step `Install host tools`: check that this step still fails without every package, then set the pin to " h) rest))
+          ((not (null key)) (cons (cat "the job " job " has a key behind its steps: " (s/trim key)) rest))
+          (t rest)))))
+
   ;; Problems with the commands that jobs of multi-target.yml must keep.
   (def check-required-commands ((yml str)) -> (list str) (required-errs yml (required-commands)))
 
@@ -291,7 +326,7 @@
 
   ;; Problems with the required commands in the workflow yml and with their recipes in the Makefile text mk.
   (def check-required ((mk str) (yml str)) -> (list str)
-    (append (check-required-commands yml) (append (mt-errs yml (mt-job-pins)) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil))))
+    (append (check-required-commands yml) (append (append (start-errs yml (start-pins)) (mt-errs yml (mt-job-pins))) (recipe-errs (required-recipes) (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) nil))))
 
 
   ;; Number of rows (label from to want) whose verdict on the workflow with `from` replaced by `to` is not want.
@@ -429,6 +464,40 @@
         (print-err (cat "[FAIL] multi-target suites self-test: " (str bad) " of " n " cases failed")))
       bad))
 
+  ;; A job with the step that start-pins is about, a step above it and one below.
+  (def- st-start-yml () -> str
+    (cat "jobs:\n  a-job:\n    runs-on: x\n    steps:\n      - name: Start\n        run: start\n\n      # above\n      - name: Install host tools (all)\n        shell: bash\n"
+         "        run: |\n          wait\n\n      # below\n      - name: Tests\n        run: make x\n  other:\n    steps:\n      - run: make y\n"))
+
+  ;; Changes of that workflow: (from to error). Without an error, the change is free.
+  (def- start-faults () -> (list (list str))
+    (let ((pin "the job a-job changed above") (key "has a key behind its steps") (tests "      - name: Tests\n") (wait "          wait\n") (last "        run: make x\n"))
+      (list
+        (list "make x" "make z" "") (list "# below" "# further below" "") (list tests (cat "      - run: more\n" tests) "") (list "make y" "make z" "") (list last (cat last "      # end\n") "")
+        (list "start\n" "true\n" pin) (list "# above" "# note" pin) (list "    runs-on: x\n" "    runs-on: x\n    if: false\n" pin) (list "    runs-on: x\n" "    runs-on: x\n    env:\n      SHELLOPTS: noexec\n" pin)
+        (list "      - name: Install" "      - run: echo SHELLOPTS=noexec >> $GITHUB_ENV\n      - name: Install" pin) (list "        shell: bash\n" "        shell: bash\n        env: {PATH: x}\n" pin)
+        (list wait "          wait || true\n" pin) (list wait (cat wait "        if: false\n") pin) (list tests (cat "        continue-on-error: true\n" tests) pin)
+        (list "  other:\n" "  a-job:\n    if: false\n  other:\n" "a-job") (list last (cat last "    env:\n      SHELLOPTS: noexec\n") key) (list last (cat last "    \"if\": false\n") key)
+        (list "Install host tools" "Install tools" "has no step") (list "  a-job:\n" "  b-job:\n" "has no step"))))
+
+  ;; Number of those changes that are not judged as they say, added to fails.
+  (def- start-cases ((rows (list (list str))) (yml str) (pins (list (list str))) (fails i64)) -> i64 !io
+    (if (null rows) fails
+      (let* ((r (car rows)) (from (nth 0 r)) (want (nth 2 r)) (errs (start-errs (s/replace-all yml from (nth 1 r)) pins)))
+        (start-cases (cdr rows) yml pins
+          (cov/st-assert (and (s/contains yml from) (if (equal want "") (null errs) (reports-p errs want))) (cat "start of a job: '" from "' -> '" (nth 1 r) "' must report '" want "'") fails)))))
+
+  ;; Self-test of start-pins. The last two cases ask check-required itself, so they fail when it does not use the pins any more.
+  (def- start-self-test () -> i64 !io
+    (let* ((yml (st-start-yml)) (rows (start-faults)) (pins (list (list "a-job" "x" (crypto/sha256-hex (string-join (car (start-parts (s/split-char (cov/whole-job-text yml "a-job") 10) nil nil nil)) "\n")))))
+           (f1 (cov/st-assert (null (start-errs yml pins)) "the start of a job that did not change passes" 0)) (f2 (start-cases rows yml pins f1))
+           (real (lambda ((job str)) -> bool (reports-p (check-required "" (s/replace-all yml "a-job" job)) (cat "the job " job " changed above"))))
+           (f3 (cov/st-assert (real "core-and-mt") "check-required looks at the start of core-and-mt" f2))
+           (bad (cov/st-assert (real "linux-perf-guard-opt-hot") "check-required looks at the start of linux-perf-guard-opt-hot" f3)) (n (str (fx+ 3 (length rows)))))
+      (if (fx= bad 0) (print (cat "[PASS] start of jobs self-test: " n "/" n " cases passed"))
+        (print-err (cat "[FAIL] start of jobs self-test: " (str bad) " of " n " cases failed")))
+      bad))
+
   ;; Rule text of keep-me in the Makefile mk.
   (def- st-rule-text ((mk str)) -> str (rule-text (cov/join-mk-cont-loop (s/split-lines mk) nil nil nil) "keep-me" 0 nil nil nil))
 
@@ -477,4 +546,4 @@
       bad))
 
   ;; Self-tests of the required commands and recipes. Returns the number of failed cases.
-  (def run-self-test () -> i64 !io (fx+ (run-required-self-test) (fx+ (mt-self-test) (run-recipe-self-test)))))
+  (def run-self-test () -> i64 !io (fx+ (run-required-self-test) (fx+ (fx+ (mt-self-test) (start-self-test)) (run-recipe-self-test)))))
