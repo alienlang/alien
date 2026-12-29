@@ -34,14 +34,14 @@
           session-create! session-create-begin! session-create-finish! session-create-abort!
           session-enter! session-leave!
           session-destroy! session-destroy-begin! session-destroy-finish!
-          pin-new! pin-delete!)
+          pin-new! pin-delete! free-fn)
 
   (extern-c c-getpid "getpid" () -> i32)
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
-  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
   (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
   (extern-c c-key-create "pthread_key_create" ((key c-ptr) (destructor c-ptr)) -> i32)
   (extern-c c-key-delete "pthread_key_delete" ((key u32)) -> i32)
   (extern-c c-getspecific "pthread_getspecific" ((key u32)) -> c-ptr)
@@ -181,6 +181,22 @@
   (def- stamp! ((g i64) (p i64)) -> i64 !ffi (progn (wr! p 0 (rd g (g-pid))) (wr! p 8 (rd g (g-gen)))))
   (def- stamp-at? ((g i64) (p i64)) -> bool !ffi (owned? g (rd p 0) (rd p 8)))
 
+  ;; True on macOS and iOS, where RTLD_DEFAULT differs from Linux and Android. Compares the six sysname
+  ;; bytes at offset 0 ("Darwin" = 68 97 114 119 105 110) directly, matching core.c_abi_gate and cpu.buf_arena.
+  (def- darwin-host? () -> bool !ffi
+    (let* ((b (c-calloc 1 2048))
+           (yes (and (not (= b 0)) (fx= (c-uname b) 0)
+                     (fx= (ffi-read-u32 b 0) 2003984708) (fx= (ffi-read-u16 b 4) 28265))))
+      (c-free b)
+      yes))
+
+  ;; RTLD_DEFAULT for dlsym: -2 on Darwin, 0 on Linux, musl and Android. The free destructor resolves here.
+  (def- rtld-default () -> int !ffi
+    (if (darwin-host?) 18446744073709551614 0))
+
+  ;; Address of free resolved via RTLD_DEFAULT, the destructor guard-open registers. Exported for the exact pointer test.
+  (def free-fn () -> int !ffi (c-dlsym (rtld-default) "free"))
+
   ;;; ---- Opening ----
 
   ;; Undoes a failed open: deletes the first keys pthread_key_t of g, frees g and returns 0.
@@ -195,7 +211,7 @@
   ;; runtime, and register the fork handlers right after it.
   (def guard-open () -> i64 !ffi (guard-open-with (make-guardfns 0 0 0)))
   (def guard-open-with ((fns GuardFns)) -> i64 !ffi
-    (let* ((self (c-dlopen 0 1)) (free-fn (if (= self 0) 0 (c-dlsym self "free"))) (g (c-calloc 1 (guard-bytes))))
+    (let* ((free-fn (free-fn)) (g (c-calloc 1 (guard-bytes))))
       (cond ((= g 0) 0)
             ((or (= free-fn 0) (not (fx= (c-key-create (+ g (g-key)) free-fn) 0))) (open-failed! g 0))
             ((not (fx= (c-key-create (+ g (g-tid-key)) 0) 0)) (open-failed! g 1))
