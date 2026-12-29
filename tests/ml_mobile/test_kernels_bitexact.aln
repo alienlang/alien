@@ -51,6 +51,7 @@
         (cons "numerics" (list "tests/ml_mobile/harness/rt_numerics_scalar.als"))
         (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_kernels_harness.aln"))
+        (cons "neon-boundaries" (list "tests/ml_mobile/kernels_bitexact/neon_boundaries.aln"))
         (cons "harness-wasm-aln" (list "tests/ml_mobile/harness/rt_kernels_wasm.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/wasm_harness.js"))))
 
@@ -118,7 +119,7 @@
               ((equal check "wasm") (kh/run-wasm inputs (arg 0) (arg 1) dir vec-path))
               ((equal check "ubsan") (kh/run-ubsan-trap inputs dir vec-path))
               ((equal check "ubsan-mutant") (kh/run-ubsan-mutant inputs dir vec-path))
-              ((equal check "aarch64") (kh/run-aarch64 inputs (arg 0) dir vec-path))
+              ((equal check "aarch64") (kh/run-aarch64 inputs (arg 0) dir vec-path (input-of "neon-boundaries")))
               ((equal check "aarch64-ubsan") (kh/run-aarch64-ubsan inputs dir vec-path))
               (t (error (cat "unknown kernels check " check))))))
     (pool/finish id (tc/skips-of r) (tc/fails-of r))))

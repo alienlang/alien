@@ -281,14 +281,34 @@
   (def a64-skip () -> str (!fs-ro !exec) (at (a64-tools) 3))
 
   ;; Every AArch64 tier under qemu-aarch64 (-cpu max) at one optimization level, or a SKIP line. -O2 adds
-  ;; run-aarch64-extras.
-  (def run-aarch64 ((inputs HarnessInputs) (opt str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  ;; the extra vector replays and the direct leaf boundaries.
+  (def run-aarch64 ((inputs HarnessInputs) (opt str) (dir str) (vec-path (pair str str)) (boundaries str))
+    -> i64 (!io !fs !fs-ro !exec)
     (let* ((ts (a64-tools)) (qemu (at ts 2)) (bin (cat dir "/harness-a64" opt)))
       (if (not (equal (at ts 3) ""))
         (tc/skip (cat "bit-exact kernels AArch64 clang" opt ": " (at ts 3)))
-        (fx+ (run-a64-tiers (cat "clang" opt) (build-a64 inputs (at ts 0) (at ts 1) opt bin) (list qemu "-cpu" "max" bin) vec-path
-                            (a64-tiers) nil)
-             (if (equal opt "-O2") (run-aarch64-extras qemu bin dir vec-path) 0)))))
+        (let ((c (build-a64 inputs (at ts 0) (at ts 1) opt bin)))
+          (+ (run-a64-tiers (cat "clang" opt) c (list qemu "-cpu" "max" bin) vec-path (a64-tiers) nil)
+             (if (and (equal opt "-O2") (fx= (at c 0) 0))
+               (+ (run-aarch64-extras qemu bin dir vec-path) (run-neon-boundaries inputs ts dir boundaries)) 0))))))
+
+  ;; Link the direct tests against the same NEON/DotProd production object as the vector harness.
+  (def- run-neon-boundaries ((inputs HarnessInputs) (ts (tuple str str str str)) (dir str) (src str))
+    -> i64 (!io !exec)
+    (let* ((obj (cat dir "/neon-boundaries.o")) (bin (cat dir "/neon-boundaries"))
+           (c (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (HarnessInputs-native-aln inputs))
+                                "-O2" "--strict-types" "--verify-ir" "--caps" "ffi" "--target" "aarch64-linux"
+                                "--file" src "--out-obj" obj) ""))
+           (link (if (not (fx= (at c 0) 0)) c
+                   (sh/exec-cmd (append (list (at ts 0) "--target=aarch64-linux-gnu" "-nostdlib" "-static"
+                                              (cat "--ld-path=" (at ts 1)) "-o" bin obj (cat dir "/kha64_ampk_scalar_s.o"))
+                                        (tc/nolibc-objs-with-clang (at ts 0) (HarnessInputs-mem inputs) (HarnessInputs-io inputs) dir)) ""))))
+      (if (not (fx= (at link 0) 0))
+        (progn (print-err (cat "[FAIL] NEON/DotProd leaf boundaries build: " (at link 1) (at link 2))) 1)
+        (let* ((r (sh/exec-cmd (list (at ts 2) "-cpu" "cortex-a76" bin) ""))
+               (ok (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] NEON/DotProd leaf boundaries\n") (equal (at r 2) ""))))
+          (if ok (progn (print (s-trim (at r 1))) 0)
+            (progn (print-err (cat "[FAIL] NEON/DotProd leaf boundaries (rc=" (str (at r 0)) ")\n" (at r 1) (at r 2))) 1))))))
 
   ;; The -O2 AArch64 harness once more with a hostile caller environment, on the malformed and NaN records, and on the
   ;; named CPU models (scalar and NEON on cortex-a53, DotProd on cortex-a76), where an instruction outside a tier's

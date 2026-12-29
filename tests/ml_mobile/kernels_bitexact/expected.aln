@@ -92,7 +92,8 @@
                        (if (not (equal opt "-O2")) nil
                          (append (runs n (cat label ", hostile caller environment") tiers t t) (negatives "aarch64 qemu harness")
                                  (runs n (cat label " on cortex-a53 (no DotProd)") (list "scalar" "neon") nil t)
-                                 (runs n (cat label " on cortex-a76 (DotProd, no I8MM)") (list "dotprod") nil t)))))))
+                                 (runs n (cat label " on cortex-a76 (DotProd, no I8MM)") (list "dotprod") nil t)
+                                 (list (pass "NEON/DotProd leaf boundaries"))))))))
 
   ;; One wasm32 tier at one level under each engine. A missing engine is a skip of the main build, SIMD128 at -O2, which
   ;; also takes the replays, the malformed files and the signaling NaN records.
