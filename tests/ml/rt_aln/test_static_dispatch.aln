@@ -142,7 +142,8 @@
 ;; No module installs a SHUTDOWN handler, so what it reaches is ERR_UNKNOWN_VERB.
 (def- test-gate () -> i64 (!ffi !try)
   (let ((st (rt/rt-state-new 1))
-        (odd (list "" "NO_SUCH_VERB" "gguf_open" "GGUF_OPEN " "GGUF_" "ST_" "SAFETENSORS_" "-1" "301")))
+        (odd (list "" "NO_SUCH_VERB" "gguf_open" "GGUF_OPEN " "GGUF_" "ST_" "SAFETENSORS_" "-1" "301"
+                   "wire_frame_encode" "wire_frame_decode" "wire_parse_f64" "WIRE_FRAME_ENCODE " " WIRE_FRAME_ENCODE")))
     (all-rejected st "ERR_UNKNOWN_VERB" "" (cons "SHUTDOWN" odd))
     (rt/rt-set-poisoned! st)
     (all-rejected st "ERR_SESSION_POISONED" "session poisoned: "
