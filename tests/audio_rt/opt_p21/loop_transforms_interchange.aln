@@ -7,8 +7,9 @@
   (import audio_rt.opt_licm :as opt)
   (import audio_rt.kernels_w1 :as kw1)
   (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.check :as chk)
   (import opt_p21.fixtures :as fx)
-  (export test-positives test-neg-biased-seed test-neg-intervening-sset test-neg-outer-carry test-neg-sibling-sfor test-neg-overlap test-neg-kstate-promo test-neg-shadowing mk-kern)
+  (export test-positives test-neg-biased-seed test-neg-intervening-sset test-neg-outer-carry test-neg-sibling-sfor test-neg-overlap test-neg-kstate-promo test-neg-shadowing test-tail-refusal mk-kern)
 
   ;; Build minimal 1-step kernel with 1 `KState` array `st` (64 f32) and step body `ss`.
   (def mk-kern ((ss (list ir/Stmt))) -> ir/Kernel
@@ -118,5 +119,86 @@
                           (list (ir/SLet "vg" i32 (ir/XInt i32 0))
                                 (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "st" (ir/IVar "vg"))))))))))
       (need-rejected-interchange bd-vn "shadowing SLet vn rejected")))
+
+  ;; Tail contract of `step-match-sfor-interchange`: a trailing `SOut` over pure expressions (XVar, constants,
+  ;; XFBin, XSelect, XGuard) is accepted, while lane extraction (XExtract, nested, inside a bin/select, or of a
+  ;; well-typed vector operand such as a splat, a vector binop, or a hoisted `TF32x4` `XVar`), region loads (XLoad),
+  ;; inputs (XIn), and variables outside the accumulator set are refused. `allowed` is the accumulator names plus the
+  ;; `SLet` names of the `hoist` argument, so a name in `allowed` alone does not legalize extraction. The lane cases
+  ;; pin `tail-expr-ok-p`: widening it with `XExtract(XSplat(acc))`, `XExtract(XVar)`, or `XVar` of any name must flip
+  ;; these to a failure. The `XIn` case uses a kernel with one input port, so it is refused only for the disallowed
+  ;; tail input read and not for a missing input port.
+  (def test-tail-refusal () -> i64
+    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+           ;; Valid interchange body over `vg` (swap `st[vg]` with itself, accumulate `x`): only the tail decides.
+           (lbody (list (ir/SLet "x" f32 (ir/XLoad f32 "st" (ir/IVar "vg")))
+                        (ir/SStore f32 "st" (ir/IVar "vg") (ir/XVar "x"))
+                        (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XVar "x")))))
+           (loop1 (ir/SFor "vg" 4 lbody))
+           (with-tail (lambda ((tail ir/Expr)) -> (list ir/Stmt)
+                         (list (ir/SLet "acc" f32 (ir/XF32 0)) loop1 (ir/SOut 0 tail))))
+           (matched-p (lambda ((ss (list ir/Stmt))) -> bool
+                         (not (null (opt/step-match-sfor-interchange (mk-kern ss) 1 nil ss)))))
+           ;; The matcher with `v` as a hoisted `SLet` of the `hoist` argument, so `allowed` holds a `TF32x4` name.
+           ;; `kern-h` carries the same binding in the kernel's step body, so it passes `kernel-check-violations`.
+           (v-bind (ir/SLet "v" v4 (ir/XSplat v4 (ir/XF32 0))))
+           (kern-h (lambda ((ss (list ir/Stmt))) -> ir/Kernel
+                      (ir/make-kernel "adsp_t_sfi" 128 0 1 (list 48000) 6 8 4 t 65536
+                        (list (ir/make-region "st" (ir/EF32) 64 16 (ir/KState) "t"))
+                        (list (ir/make-step "t" (ir/SKFrame) 0 1 (append (list v-bind) ss))))))
+           (matched-h (lambda ((ss (list ir/Stmt))) -> bool
+                         (not (null (opt/step-match-sfor-interchange (funcall kern-h ss) 1 (list v-bind) ss)))))
+           ;; The matcher over a kernel with one input port, for the `XIn` tail case only.
+           (matched-p1 (lambda ((ss (list ir/Stmt))) -> bool
+                          (not (null (opt/step-match-sfor-interchange
+                            (ir/make-kernel "adsp_t_sfi" 128 1 1 (list 48000) 6 8 4 t 65536
+                              (list (ir/make-region "st" (ir/EF32) 64 16 (ir/KState) "t"))
+                              (list (ir/make-step "t" (ir/SKFrame) 1 1 ss)))
+                            1 nil ss)))))
+           ;; Accepted pure tails, all built only from `acc` and constants.
+           (ok-var (funcall with-tail (ir/XVar "acc")))
+           (ok-bin (funcall with-tail (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XF32 0))))
+           (ok-sel (funcall with-tail (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar "acc") (ir/XF32 0)) (ir/XVar "acc") (ir/XF32 0))))
+           (ok-grd (funcall with-tail (ir/XGuard f32 (ir/XVar "acc") (ir/XF32 0))))
+           (_a1 (fx/need (funcall matched-p ok-var) "tail XVar must be accepted"))
+           (_a2 (fx/need (funcall matched-p ok-bin) "tail XFBin must be accepted"))
+           (_a3 (fx/need (funcall matched-p ok-sel) "tail XSelect must be accepted"))
+           (_a4 (fx/need (funcall matched-p ok-grd) "tail XGuard must be accepted"))
+           ;; Refused tails: plain and nested lane extraction, extraction inside a bin/select, load, and input.
+           (bad-extract (funcall with-tail (ir/XExtract v4 0 (ir/XVar "acc"))))
+           (bad-nested (funcall with-tail (ir/XExtract v4 1 (ir/XExtract v4 0 (ir/XVar "acc")))))
+           (bad-bin (funcall with-tail (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XVar "acc")) (ir/XF32 0))))
+           (bad-sel (funcall with-tail (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar "acc") (ir/XF32 0)) (ir/XExtract v4 2 (ir/XVar "acc")) (ir/XF32 0))))
+           ;; Well-typed vector operands: extraction from a splat and from a vector binop of splats, plus binop and
+           ;; select wraps of the splat extraction, so widening `tail-expr-ok-p` for `XExtract(XSplat(acc))` fails.
+           (bad-extract-splat (funcall with-tail (ir/XExtract v4 0 (ir/XSplat v4 (ir/XVar "acc")))))
+           (bad-extract-vec-bin (funcall with-tail (ir/XExtract v4 0 (ir/XFBin (ir/FAdd) v4 (ir/XSplat v4 (ir/XVar "acc")) (ir/XSplat v4 (ir/XF32 0))))))
+           (bad-bin-splat (funcall with-tail (ir/XFBin (ir/FAdd) f32 (ir/XExtract v4 0 (ir/XSplat v4 (ir/XVar "acc"))) (ir/XF32 0))))
+           (bad-sel-splat (funcall with-tail (ir/XSelect f32 (ir/XFCmp (ir/FEq) f32 (ir/XVar "acc") (ir/XF32 0)) (ir/XExtract v4 1 (ir/XSplat v4 (ir/XVar "acc"))) (ir/XF32 0))))
+           ;; A variable outside the accumulator set (`allowed` is just `acc` here) is refused, alone and in a binop.
+           (bad-var (funcall with-tail (ir/XVar "bogus")))
+           (bad-bin-var (funcall with-tail (ir/XFBin (ir/FAdd) f32 (ir/XVar "bogus") (ir/XF32 0))))
+           ;; A hoisted `TF32x4` `XVar` operand, extracted with the variable name in `allowed` (via the `hoist`
+           ;; `SLet` and the kernel body), so widening `tail-expr-ok-p` for `XExtract(XVar)` fails.
+           (bad-xvar-allowed (funcall with-tail (ir/XExtract v4 0 (ir/XVar "v"))))
+           ;; The matched-h kernel is fully valid under `audio_rt.check` (nothing is read unbound).
+           (kern-h-ok (null (chk/kernel-check-violations (funcall kern-h bad-xvar-allowed))))
+           (bad-load (funcall with-tail (ir/XLoad f32 "st" (ir/IConst 0))))
+           (bad-in (funcall with-tail (ir/XIn 0)))
+           (_r1 (fx/need (not (funcall matched-p bad-extract)) "tail XExtract must be refused"))
+           (_r2 (fx/need (not (funcall matched-p bad-nested)) "nested tail XExtract must be refused"))
+           (_r3 (fx/need (not (funcall matched-p bad-bin)) "tail XFBin of XExtract must be refused"))
+           (_r4 (fx/need (not (funcall matched-p bad-sel)) "tail XSelect of XExtract must be refused"))
+           (_r5 (fx/need (not (funcall matched-p bad-load)) "tail XLoad must be refused"))
+           (_r6 (fx/need (not (funcall matched-p1 bad-in)) "tail XIn must be refused"))
+           (_r7 (fx/need (not (funcall matched-p bad-extract-splat)) "tail XExtract of XSplat must be refused"))
+           (_r8 (fx/need (not (funcall matched-p bad-extract-vec-bin)) "tail XExtract of a vector XFBin must be refused"))
+           (_r9 (fx/need (not (funcall matched-p bad-bin-splat)) "tail XFBin of XExtract of XSplat must be refused"))
+           (_r10 (fx/need (not (funcall matched-p bad-sel-splat)) "tail XSelect of XExtract of XSplat must be refused"))
+           (_r11 (fx/need (not (funcall matched-p bad-var)) "tail XVar of a non-accumulator must be refused"))
+           (_r12 (fx/need (not (funcall matched-p bad-bin-var)) "tail XFBin of a non-accumulator must be refused"))
+           (_r13 (fx/need (not (funcall matched-h bad-xvar-allowed)) "tail XExtract of an allowed TF32x4 XVar must be refused"))
+           (_c1 (fx/need kern-h-ok "the matched-h kernel must pass kernel-check-violations")))
+      0))
 
 )

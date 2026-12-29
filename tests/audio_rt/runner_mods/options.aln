@@ -4,7 +4,10 @@
 
   (type art-env (list (pair str str)))
 
-  (type art-job (tuple str (list str) (? art-env) str i64))
+  ;; Job timeout-secs is nil: each suite enforces its own 300s limit via the trap wrapper's plain `timeout` (see
+  ;; make-job), so no second runner-side timer runs; the wrapper stops that timeout with `TERM` when a group signal
+  ;; arrives, and the timeout sends TERM to the suite's group.
+  (type art-job (tuple str (list str) (? art-env) str (? i64)))
 
   (type art-result (tuple str i64 str str i64))
 
