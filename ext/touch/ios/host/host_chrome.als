@@ -5,10 +5,11 @@
 
 ;; The UIColor of a color code of the style leaf. A system color stays dynamic: it follows light and dark.
 (def- chrome-rgba ((s (ptr Host)) (code i64) (alpha f64)) -> i64
-  (let* ((sel i64 (cond ((= code 1) (field-get Host clear_color s)) ((= code 2) (field-get Host system_blue_color s))
+  (let* ((class i64 (field-get Host class_uicolor s))
+         (sel i64 (cond ((= code 1) (field-get Host clear_color s)) ((= code 2) (field-get Host system_blue_color s))
                        ((= code 3) (field-get Host secondary_system_fill_color s)) ((= code 4) (field-get Host white_color s))
                        ((= code 5) (field-get Host separator_color s)) (t (field-get Host black_color s))))
-         (color0 i64 (call-leaf send (field-get Host class_uicolor s) sel)))
+         (color0 i64 (call-leaf send class sel)))
     (return (if (= (f64-lt alpha 1.0) 1) (call-leaf send-f color0 (field-get Host color_with_alpha_component s) alpha) color0))))
 
 ;; The CGColor lives as long as the UIColor, which the pool keeps until UIKit has it.
@@ -66,9 +67,9 @@
     (return (call-leaf send-1 (call-leaf send (field-get Host class_uivisual_effect_view s) (field-get Host alloc s))
               (field-get Host init_with_effect s) effect))))
 
-;; Projects the layer style of n's role. blur is a new blur view for it, or 0 if the role needs none or already has its own.
-(def- chrome-style ((n (ptr Node mut)) (dark i64) (blur i64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf host-of n)))
+;; Projects the layer style of the node at at-n. s is its host or null. blur is its new blur view, or 0 if it needs none or has its own.
+(def- chrome-style ((s (ptr Host)) (at-n i64) (dark i64) (blur i64)) -> i64
+  (let ((n (ptr Node mut) (call-leaf to-node at-n)))
     (if (ptr-null? s) (return 0))
     (alloca-fixed row (array f64 7)
       (let ((f i64 (l_chrome_style (call-leaf chrome-id n) dark row)))
@@ -115,7 +116,7 @@
     (while (>= i 0)
       (let ((n (ptr Node mut) (call-leaf to-node (call-leaf entry-node s i))))
         (if (and (not (ptr-null? n)) (= (call-leaf chrome-id n) 10))
-          (progn (call-leaf node-retain n) (call-leaf chrome-style n dark 0) (call-leaf node-release n))))
+          (progn (call-leaf node-retain n) (call-leaf chrome-style s (ptr-addr n) dark 0) (call-leaf node-release n))))
       (set! i (call-leaf registry-next s (+ i 1))))
     (return 0)))
 
@@ -179,8 +180,8 @@
     (return 0)))
 
 ;; A burst symbol covered the image of n: shows that again, from its source, or else the placeholder. The NSData keeps the bytes alive.
-(def- chrome-uncover ((s (ptr Host)) (n0 i64) (view i64)) -> i64
-  (let* ((n (ptr Node mut) (call-leaf to-node n0))
+(def- chrome-uncover ((s (ptr Host)) (n (ptr Node)) (view i64)) -> i64
+  (let* ((n0 i64 (ptr-addr n))
          (data i64 (c_retain (call-leaf send-1 (field-get Node source n) (field-get Host data_using_encoding s) 4)))
          (rc i64 0))
     (call-leaf send-1 view (field-get Host set_image s) 0)
@@ -188,7 +189,7 @@
     (c_release data)
     (if (and (= (ptr-addr (call-leaf find-serial s (field-get Node id n) (field-get Node serial n))) n0)
              (= (call-leaf send view (field-get Host image s)) 0))
-      (call-leaf host_image_placeholder n))
+      (call-leaf host_image_placeholder (call-leaf to-node n0)))
     (return rc)))
 
 ;; Gives the layer the node's own radius and border again, and the class's defaults for everything else.
@@ -211,9 +212,8 @@
 
 ;; Clears the role. -1 if the replay of a covered image destroyed the node, and -7 without a view to read the class's defaults from.
 ;; The replay sets the clipping of a photo, which is not what the app last asked for: its value comes back after it.
-(def- chrome-clear-held ((s (ptr Host mut)) (n0 i64)) -> i64
-  ;; n0 is an address because two independently writable typed pointers may alias.
-  (let* ((n (ptr Node mut) (call-leaf to-node n0)) (old i64 (field-get Node chrome_bits n)) (clips i64 (field-get Node clips n))
+(def- chrome-clear-held ((n (ptr Node mut)) (n0 i64)) -> i64
+  (let* ((s (ptr Host mut) (call-leaf host-of n)) (old i64 (field-get Node chrome_bits n)) (clips i64 (field-get Node clips n))
          (v i64 (field-get Node view n)) (d i64 (call-leaf unused-like s v)) (rc i64 0))
     (if (= d 0) (return -7))
     (call-leaf send (field-get Node blur n) (field-get Host remove_from_superview s))
@@ -222,7 +222,7 @@
     (field-put! Node chrome_bits n 0) (field-put! Node tinted n 0)
     (call-leaf send-1 v (field-get Host set_background_color s)
       (if (= (call-leaf prop-set n 1) 0) (call-leaf send d (field-get Host background_color s)) (call-leaf color s (call-leaf prop n 1))))
-    (if (and (= (bit-and old 255) 11) (= (field-get Node kind n) 7)) (set! rc (call-leaf chrome-uncover s n0 v)))
+    (if (and (= (bit-and old 255) 11) (= (field-get Node kind n) 7)) (set! rc (call-leaf chrome-uncover s n v)))
     (if (!= (ptr-addr (call-leaf find-serial s (field-get Node id n) (field-get Node serial n))) n0) (return -1))
     (field-put! Node clips n clips)
     (call-leaf chrome-reset-layer s n0 v (call-leaf send d (field-get Host layer s)))
@@ -239,7 +239,7 @@
     (if (ptr-null? s) (return -1))
     (let ((controller i64 (call-leaf host-hold s)))
       (call-leaf node-retain n)
-      (let ((rc i64 (call-leaf chrome-clear-held s (ptr-addr n))))
+      (let ((rc i64 (call-leaf chrome-clear-held n (ptr-addr n))))
         (call-leaf node-release n)
         (call-leaf let-go controller)
         (return rc)))))
@@ -266,7 +266,7 @@
         (if (= rc 0) (progn (c_store (ptr-field Node chrome_role n) role) (field-put! Node chrome_bits n cb)))))
     (if (= rc 0)
       (progn
-        (call-leaf chrome-style n dark blur)
+        (call-leaf chrome-style (call-leaf host-of n) (ptr-addr n) dark blur)
         (if (and (= (bit-and cb 255) 1) (!= (call-leaf prop-set n 1) 0))
           (let ((want i64 (l_rgba_dark (call-leaf prop n 1)))) (set! rc (call-leaf host_chrome_root_theme n want))))
         (if (and (= (bit-and cb 255) 11) (= (field-get Node kind n) 7))

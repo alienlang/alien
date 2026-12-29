@@ -22,7 +22,7 @@
     (if (= link 0) (return -1))
     (if (!= (bit-and (call-leaf send-1 link (field-get Host responds_to_selector s) rate) 255) 0)
       (call-leaf send-f32x3 (ptr-addr s) link rate 60.0 120.0 120.0))
-    (ptr-put-f64! (ptr-field Host anim_last s) 0 0.0)
+    (field-put! Host anim_last s 0)
     (c_store (ptr-field Host display_link s) link)
     (call-leaf send-2 link (field-get Host add_to_run_loop_for_mode s)
       (call-leaf send (field-get Host class_nsrun_loop s) (field-get Host main_run_loop s)) (field-get Host common_modes s))
@@ -31,7 +31,7 @@
 ;; Stops the clock. The link lets go of its context.
 (def- host_anim_stop ((s (ptr Host mut))) -> i64
   (call-leaf send (field-get Host display_link s) (field-get Host invalidate s))
-  (ptr-put-f64! (ptr-field Host anim_last s) 0 0.0)
+  (field-put! Host anim_last s 0)
   (c_store (ptr-field Host display_link s) 0)
   (return 0))
 
@@ -52,14 +52,13 @@
 
 ;; 1 while n is a node of the host and view is its view. The caller holds n, which keeps the view.
 (def- anim-owns ((n (ptr Node)) (view i64)) -> i64 (return (if (= (field-get Node view n) view) (call-leaf tree-has n) 0)))
-(def- write-radius ((n (ptr Node)) (s0 i64) (view i64) (x f64)) -> i64
-  (let* ((s (ptr Host mut) (call-leaf to-host s0)) (layer i64 (call-leaf send view (field-get Host layer s))))
+(def- write-radius ((n (ptr Node)) (s (ptr Host)) (view i64) (x f64)) -> i64
+  (let ((layer i64 (call-leaf send view (field-get Host layer s))))
     (if (= (call-leaf anim-owns n view) 1) (call-leaf send-f layer (field-get Host set_corner_radius s) x))
     (return 0)))
 ;; Applies the geometry of a hero slot. In flight the engine has it. A settled slot is already free, so the last frame comes
 ;; from the rects kept at the start.
-(def- write-hero ((n (ptr Node mut)) (s0 i64) (view i64) (slot i64) (progress f64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf to-host s0)))
+(def- write-hero ((n (ptr Node)) (s (ptr Host)) (view i64) (slot i64) (progress f64)) -> i64
   (if (u> slot 63) (return 0))
   (alloca-fixed rect (array f32 6)
     (alloca-fixed g (array f64 6)
@@ -72,10 +71,10 @@
       (if (= (call-leaf anim-owns n view) 0) (return 0))
       (call-leaf send-f2 view (field-get Host set_center s) (ptr-load-f64 g 2) (ptr-load-f64 g 3))
       (if (= (call-leaf anim-owns n view) 0) (return 0))
-      (call-leaf write-radius n (ptr-addr s) view (ptr-load-f64 g 4))
+      (call-leaf write-radius n s view (ptr-load-f64 g 4))
       (if (= (call-leaf anim-owns n view) 0) (return 0))
       (call-leaf send-f view (field-get Host set_alpha s) (ptr-load-f64 g 5))
-      (return 0)))))
+      (return 0))))
 
 ;; A record names its node by id only. An earlier write of the same tick can put a new node under that id, which the values are not for.
 (def- anim-serial ((s (ptr Host)) (i i64)) -> i64 (return (field-at Host anim_serials s i)))
@@ -97,9 +96,9 @@
         (call-leaf node-retain n)
         (cond
           ((= act 1) (call-leaf send-f view (field-get Host set_alpha s) (ptr-load-f64 value 0)))
-          ((= act 2) (call-leaf write-radius n (ptr-addr s) view (ptr-load-f64 value 0)))
+          ((= act 2) (call-leaf write-radius n s view (ptr-load-f64 value 0)))
           ((= act 3) (alloca-fixed six (array f64 6) (call-leaf node-xform n six) (call-leaf set-transform s view six)))
-          ((= act 4) (call-leaf write-hero n (ptr-addr s) view slot (ptr-load-f64 value 0))))
+          ((= act 4) (call-leaf write-hero n s view slot (ptr-load-f64 value 0))))
         (l_prop_state (ptr-field Node props_mask n) 4 act 0)
         (return (call-leaf node-release n))))))
 
@@ -163,16 +162,11 @@
   (let ((s (ptr Host mut) (call-leaf physics-state self)))
     (if (or (ptr-null? s) (ptr-null? from) (ptr-null? to))
       (return 65535))
-    ;; The engine gets copies: the compiler wants typed pointers of known origin here.
-    (alloca-fixed a (array f32 6)
-      (alloca-fixed z (array f32 6)
-        (let ((i i64 0))
-          (while (< i 6) (ptr-put-f32! a i (ptr-load-f32 from i)) (ptr-put-f32! z i (ptr-load-f32 to i)) (set! i (+ i 1))))
-        (let* ((h i64 (e_anim_hero (call-leaf ready s) 7192 (bit-and id 4294967295) a 24 z 24 0.0 0.0 1.0 (call-leaf hero-config s stiffness damping) 40)) (at0 i64 (* (bit-and h 65535) (sizeof HeroRect))))
-          (if (!= (call-leaf record-slot s h 2) 1) (return h))
-          (c_memcpy (+ (+ (ptr-addr s) (offsetof Host hero_from)) at0) (ptr-addr from) 24)
-          (c_memcpy (+ (+ (ptr-addr s) (offsetof Host hero_to)) at0) (ptr-addr to) 24)
-          (return (call-leaf run-handle s h)))))))
+    (let* ((h i64 (e_anim_hero (call-leaf ready s) 7192 (bit-and id 4294967295) from 24 to 24 0.0 0.0 1.0 (call-leaf hero-config s stiffness damping) 40)) (at0 i64 (* (bit-and h 65535) (sizeof HeroRect))))
+      (if (!= (call-leaf record-slot s h 2) 1) (return h))
+      (c_memcpy (+ (+ (ptr-addr s) (offsetof Host hero_from)) at0) (ptr-addr from) 24)
+      (c_memcpy (+ (+ (ptr-addr s) (offsetof Host hero_to)) at0) (ptr-addr to) 24)
+      (return (call-leaf run-handle s h)))))
 
 (def- on-retarget ((self i64) (cmd i64) (handle i64) (to f64)) -> i64
   (let ((s (ptr Host mut) (call-leaf physics-state self)))
