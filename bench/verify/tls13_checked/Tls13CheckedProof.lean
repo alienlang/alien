@@ -577,7 +577,8 @@ def Tls13ValidExtension (buf : List Int) (etype dstart dend ctx : Int) : Prop :=
   let llen := aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1); dstart + 2 + llen = dend /\
   Tls13ValidKeyShareChEntries buf (dstart + 2) dend [] else if ctx = 2 then dend - dstart >= 5 /\
   let kxlen := aU8VecRefTyped buf (dstart + 2) * 256 + aU8VecRefTyped buf (dstart + 3); 1 <= kxlen /\ dstart + 4 + kxlen
-  = dend else if ctx = 3 then dend - dstart = 2 else False else True
+  = dend else if ctx = 3 then dend - dstart = 2 else False else if etype = 42 then if ctx = 5 then dend - dstart = 4
+  else dend - dstart = 0 else True
 /-- RFC 8446 extension vector: no duplicates, context-aware bodies, CH `pre_shared_key` (0x0029) MUST be last,
     and CH/SH/HRR (`ctx <= 3`) MUST contain `supported_versions` (0x002b). -/
 inductive Tls13ValidExtStream (buf : List Int) (ctx : Int) : Int -> Int -> List Int -> Bool -> Prop where
@@ -1146,7 +1147,12 @@ theorem tls13_validate_ext_body_sound (buf : List Int) (etype dstart dend ctx : 
   by_cases h51 : etype = 51
   . subst h51; simp only [Int.reduceEq, reduceDIte, reduceIte] at hok |-
     exact (tls13_validate_key_share_sound buf dstart dend ctx hok).2.2.2
-  simp only [h0, h13, h16, h41, h43, h51, reduceIte]
+  by_cases h42 : etype = 42
+  . subst h42; simp only [h0, h13, h16, h41, h43, h51, Int.reduceEq, reduceDIte, reduceIte] at hok |-
+    by_cases hc5 : ctx = 5
+    . subst hc5; simp only [reduceDIte, reduceIte, decide_eq_true_eq] at hok |-; omega
+    . simp only [hc5, reduceDIte, reduceIte, decide_eq_true_eq] at hok |-; omega
+  simp only [h0, h13, h16, h41, h43, h51, h42, reduceIte]
 /-- Parsed prefix of extension headers in `buf[p..stop)` whose types form `es`. -/
 inductive ExtChain (buf : List Int) : Int -> Int -> List Int -> Prop where
   | nil (p : Int) : ExtChain buf p p []

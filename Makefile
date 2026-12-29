@@ -3498,7 +3498,7 @@ verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/ali
 TLS13_CHECKED_LEAN_FILES := bench/verify/tls13_checked/Tls13CheckedExtracted.lean bench/verify/tls13_checked/Tls13CheckedProof.lean
 TLS13_MUTANT_JOBS ?= 12
 
-# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 103 real-production mutants).
+# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 107 real-production mutants).
 verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
