@@ -1,0 +1,149 @@
+;;; tests/audio_rt/a64_enc_clang_mods/a64_clang_neg.aln -- negative encoder rejection and edge tests for a64_enc_clang_test.aln.
+
+(module a64_enc_clang_mods.a64_clang_neg
+  (export run-neg-enc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_buf :as buf)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import a64_enc_clang_mods.a64_clang_common :only (err-rc test-linux-svc0))
+
+  ;; True when evaluating `th` raises an error.
+  (def- must-throw ((th (fn () i64))) -> bool !try
+    (not (eq (at (xa-try th) 0) 'ok)))
+
+  ;; A two-argument encoder must throw; its constant arguments are evaluated first, the encoder under `!try`.
+  (def- bad2 ((f (fn (i64 i64) i64)) (a i64) (b i64)) -> bool !try
+    (must-throw (lambda () -> i64 (funcall f a b))))
+
+  ;; A three-argument encoder must throw, on the same terms as `bad2`.
+  (def- bad3 ((f (fn (i64 i64 i64) i64)) (a i64) (b i64) (c i64)) -> bool !try
+    (must-throw (lambda () -> i64 (funcall f a b c))))
+
+  ;; A four-argument encoder must throw, on the same terms as `bad2`.
+  (def- bad4 ((f (fn (i64 i64 i64 i64) i64)) (a i64) (b i64) (c i64) (d i64)) -> bool !try
+    (must-throw (lambda () -> i64 (funcall f a b c d))))
+
+  ;; A five-argument encoder must throw, on the same terms as `bad2`.
+  (def- bad5 ((f (fn (i64 i64 i64 i64 i64) i64)) (a i64) (b i64) (c i64) (d i64) (e i64)) -> bool !try
+    (must-throw (lambda () -> i64 (funcall f a b c d e))))
+
+  ;; True when evaluating `th` raises exactly the error `want`.
+  (def- refuses ((want str) (th (fn () i64))) -> bool !try
+    (let ((r (xa-try th))) (and (eq (at r 0) 'err) (equal (str (at r 1)) want))))
+
+  ;; The first operand past each row of `golden-limits` must be refused by the check of that field.
+  (def- run-limit-refusals () -> bool !try
+    (and
+      (refuses "a64_enc: uimm12 out of range: 4096" (lambda () -> i64 (enc/enc-ldr-imm 1 1 2 32768)))
+      (refuses "a64_enc: and-imm-mask k out of range: 64" (lambda () -> i64 (enc/enc-and-imm-mask 1 3 4 64)))
+      (refuses "a64_enc: simm19 out of range: 262144" (lambda () -> i64 (enc/enc-cbz 0 5 262144)))
+      (refuses "a64_enc: simm19 out of range: -262145" (lambda () -> i64 (enc/enc-cbz 1 6 -262145)))
+      (refuses "a64_enc: simm19 out of range: 262144" (lambda () -> i64 (enc/enc-cbnz 1 7 262144)))
+      (refuses "a64_enc: simm19 out of range: -262145" (lambda () -> i64 (enc/enc-cbnz 0 8 -262145)))
+      (refuses "a64_enc: simm21 out of range: 1048576" (lambda () -> i64 (enc/enc-adrp 9 1048576)))
+      (refuses "a64_enc: simm21 out of range: -1048577" (lambda () -> i64 (enc/enc-adrp 10 -1048577)))
+      (refuses "a64_enc: movz hw out of range: 4" (lambda () -> i64 (enc/enc-movz 1 11 5 4)))))
+
+  ;; The first aligned offsets outside the signed imm7 range must be rejected.
+  (def- bad-pair-offsets ((f (fn (i64 i64 i64 i64) i64))) -> bool !try
+    (and (bad4 f 0 1 (enc/REG-SP) -520)
+         (bad4 f 0 1 (enc/REG-SP) 512)))
+
+  ;; Out-of-range operands must fail before producing an instruction with overlapping fields.
+  (def- run-edge-rejections () -> bool !try
+    (and
+      (must-throw (lambda () -> i64 (enc/enc-ret -1)))
+      (must-throw (lambda () -> i64 (enc/enc-ret 33)))
+      (bad3 enc/enc-vfadd-4s -1 0 1)
+      (bad4 enc/enc-add-reg 2 0 1 2)
+      (bad2 enc/enc-bcond -1 0)
+      (must-throw (lambda () -> i64 (enc/enc-b 33554432)))
+      (bad2 enc/enc-adrp 0 1048576)
+      (bad2 enc/enc-bcond 0 262144)
+      (bad-pair-offsets enc/enc-stp-off)
+      (bad-pair-offsets enc/enc-ldp-off)
+      (bad-pair-offsets enc/enc-stp-pre)
+      (bad-pair-offsets enc/enc-ldp-post)
+      (bad-pair-offsets enc/enc-stp-d-off)
+      (bad-pair-offsets enc/enc-ldp-d-off)
+      (bad4 enc/enc-movz 1 0 1 -1)
+      (bad5 enc/enc-add-imm 1 0 1 1 -1)
+      (bad5 enc/enc-add-imm 1 0 1 1 2)
+      (bad5 enc/enc-add-lsl 0 0 1 2 -1)
+      (bad5 enc/enc-add-lsl 0 0 1 2 32)
+      (bad5 enc/enc-sub-lsl 1 0 1 2 64)
+      (bad4 enc/enc-and-imm-mask 1 0 1 0)
+      (bad5 enc/enc-ubfm 0 0 1 -1 0)
+      (bad5 enc/enc-ubfm 0 0 1 32 0)
+      (bad5 enc/enc-sbfm 1 0 1 64 0)
+      (bad5 enc/enc-ubfm 0 0 1 0 -1)
+      (bad5 enc/enc-ubfm 0 0 1 0 32)
+      (bad5 enc/enc-sbfm 1 0 1 0 64)
+      (bad4 enc/enc-stp-d-off 0 1 (enc/REG-SP) 4)
+      (bad4 enc/enc-ldp-d-off 0 1 (enc/REG-SP) 4)))
+
+  ;; Binary32 exponent endpoints are representable; fractional low bits, zero and non-finite values are not.
+  (def- run-fp-immediate-edges () -> bool
+    (and
+      (fx= (enc/f32-to-imm8 1040187392) 64)
+      (fx= (enc/f32-to-imm8 1098907648) 48)
+      (fx= (enc/f32-to-imm8 1106771968) 63)
+      (fx= (enc/f32-to-imm8 3187671040) 192)
+      (fx= (enc/f32-to-imm8 1065353217) -1)
+      (fx= (enc/f32-to-imm8 1065615360) -1) ;; 0x3F840000 sets bit 18, the highest must-be-zero bit.
+      (fx= (enc/f32-to-imm8 1031798784) -1)
+      (fx= (enc/f32-to-imm8 1107296256) -1)
+      (fx= (enc/f32-to-imm8 0) -1)
+      (fx= (enc/f32-to-imm8 2147483648) -1)
+      (fx= (enc/f32-to-imm8 2139095040) -1)
+      (fx= (enc/f32-to-imm8 2143289344) -1)))
+
+  ;; A malformed text buffer must return its diagnostic rather than reading past the last complete word.
+  (def- text-error-is ((code str) (want str)) -> bool !try
+    (let ((r (xa-try (lambda () -> str (or (enc/a64-text-forbidden-err code) "")))))
+      (and (eq (at r 0) 'ok) (equal (at r 1) want))))
+
+  ;; Patching preserves surrounding words, refuses unaligned offsets, and scans the complete text.
+  (def- run-text-edges () -> bool !try
+    (let* ((nop (enc/enc-nop))
+           (code (strbuf-to-str (enc/emit-insns! (strbuf-new 16) (list nop nop nop))))
+           (patched (enc/patch-u32 code 4 (enc/enc-ret 30))))
+      (and
+        (equal (sub patched 0 4) (sub code 0 4))
+        (fx= (u32-at patched 4) (enc/enc-ret 30))
+        (equal (sub patched 8 12) (sub code 8 12))
+        (must-throw (lambda () -> i64 (len (enc/patch-u32 code -4 nop))))
+        (must-throw (lambda () -> i64 (len (enc/patch-u32 code 1 nop))))
+        (must-throw (lambda () -> i64 (len (enc/patch-u32 code 12 nop))))
+        (null (enc/a64-text-forbidden-err code))
+        (text-error-is (cat code "x") "text length not 4-byte aligned")
+        (equal (enc/a64-text-forbidden-err (enc/patch-u32 code 8 (test-linux-svc0)))
+               "forbidden exception/trap instruction (svc/hvc/smc/brk/hlt) at .text+8"))))
+
+  ;; Test 2: negative `!try` encoder checks (`x18`, SP/ZR role separation, `cset` AL/NV, UNPREDICTABLE pairs, bounds).
+  (def run-neg-enc () -> i64 (!io !try)
+    (let ((ok (and (run-edge-rejections) (run-limit-refusals) (run-fp-immediate-edges) (run-text-edges)
+                   ;; x18 forbidden
+                   (bad4 enc/enc-add-reg 1 18 0 1) (bad4 enc/enc-add-reg 1 0 18 1) (bad4 enc/enc-ldr-imm 0 18 0 0)
+                   ;; Distinct REG-SP (32) vs REG-ZR (31) role checks! (32-bit WSP forbidden)
+                   (bad5 enc/enc-add-imm 1 (enc/REG-ZR) 0 8 0) (bad5 enc/enc-add-imm 0 (enc/REG-SP) 0 8 0)
+                   (bad4 enc/enc-ldr-imm 1 0 (enc/REG-ZR) 0) (bad4 enc/enc-add-reg 1 (enc/REG-SP) 0 1)
+                   (bad4 enc/enc-orr-reg 1 0 (enc/REG-SP) 1) (bad2 enc/enc-fmov-x-to-d 0 (enc/REG-SP))
+                   (bad4 enc/enc-and-imm-mask 0 (enc/REG-ZR) 2 6) (bad4 enc/enc-and-imm-mask 1 (enc/REG-SP) 2 6)
+                   (must-throw (lambda () -> i64 (enc/enc-ret (enc/REG-ZR))))
+                   (must-throw (lambda () -> i64 (enc/enc-ret (enc/REG-SP))))
+                   ;; Condition code bounds: cset rejects CC-AL (14) & NV (15); csel/bcond/fcsel reject NV (15)!
+                   (bad3 enc/enc-cset 1 0 (enc/CC-AL)) (bad3 enc/enc-cset 0 0 15) (bad5 enc/enc-csel 1 0 1 2 15)
+                   (bad2 enc/enc-bcond 15 1) (bad4 enc/enc-fcsel-s 0 1 2 15) (bad4 enc/enc-fcsel-d 0 1 2 15)
+                   ;; CONSTRAINED UNPREDICTABLE load/store pairs!
+                   (bad4 enc/enc-ldp-off 1 1 (enc/REG-SP) 0) (bad4 enc/enc-ldp-d-off 8 8 (enc/REG-SP) 0)
+                   (bad4 enc/enc-stp-pre 1 2 1 -16) (bad4 enc/enc-stp-pre 1 2 2 -16) (bad4 enc/enc-ldp-post 1 2 2 16)
+                   ;; Immediate, alignment, width & lane edges
+                   (bad4 enc/enc-ldr-imm 0 1 2 2) (bad4 enc/enc-ldr-imm 0 1 2 -4)
+                   (bad4 enc/enc-ldr-fp-imm 16 0 1 8) (bad4 enc/enc-stp-pre 29 30 (enc/REG-SP) -4)
+                   (bad5 enc/enc-add-imm 1 0 1 4096 0)
+                   (bad4 enc/enc-movz 0 0 1 2) (bad4 enc/enc-and-imm-mask 0 1 2 32)
+                   (bad3 enc/enc-vdup-4s-elem 0 1 4) (bad3 enc/enc-vumov-d 0 1 2) (bad3 enc/enc-vins-h-gpr 0 8 1)
+                   (bad3 enc/enc-vfadd-4s 32 0 1)
+                   (must-throw (lambda () -> i64 (buf/buf-off (buf/b-add-off (buf/buf-new) 0 1 16777216 (enc/REG-ZR))))))))
+      (if ok 0 (err-rc "[FAIL] a64_enc negative rejection test failed" 1)))))

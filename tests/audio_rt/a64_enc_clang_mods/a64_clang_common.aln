@@ -1,0 +1,74 @@
+;;; tests/audio_rt/a64_enc_clang_mods/a64_clang_common.aln -- shared helpers for a64_enc_clang_test.aln.
+
+(module a64_enc_clang_mods.a64_clang_common
+  (export test-linux-svc0 cstr-at clang-assemble probe-clang-target find-a64-objdump
+          say-rc err-rc insns-bs tbl-load tbl-rels)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.obj_elf :as oe)
+
+  ;; Test-only Linux `svc #0` word (`0xD4000001`), intentionally excluded from production `audio_rt.a64_enc`.
+  (def test-linux-svc0 () -> i64 3556769793)
+
+  ;; Read NUL-terminated C string from byte string `bs` starting at `off`.
+  (def cstr-at ((bs str) (off i64) (cur i64)) -> str
+    (if (or (fx>= cur (len bs)) (fx= (byte bs cur) 0))
+      (sub bs off cur)
+      (cstr-at bs off (fx+ cur 1))))
+
+  ;; Write and assemble a fixture, leaving `<stem>.o` beside its source on success.
+  (def clang-assemble ((cc str) (triple str) (stem str) (src str) (flags (list str))) -> (tuple i64 str str) (!fs !exec)
+    (let ((asm-p (cat stem ".s")))
+      (write-file asm-p src)
+      (sh/exec-cmd (append (list cc (cat "--target=" triple)) (append flags (list "-c" asm-p "-o" (cat stem ".o")))) "")))
+
+  ;; Probe whether `cc` supports `triple` by assembling a `nop`.
+  (def probe-clang-target ((cc str) (triple str) (tdir str) (tag str)) -> bool (!fs !exec)
+    (fx= (at (clang-assemble cc triple (sh/path-join tdir (cat "probe_" tag)) ".text\n  nop\n" nil) 0) 0))
+
+  ;; Find an AArch64-capable `objdump` by verifying it disassembles a 4-byte AArch64 `nop` `.o`.
+  (def- try-a64-objdump ((cands (list (? str))) (nop-obj str)) -> (? str) (!fs-ro !exec)
+    (if (null cands) nil
+      (let ((b (car cands)))
+        (if (or (null b) (not (sh/file-p b)))
+          (try-a64-objdump (cdr cands) nop-obj)
+          (let ((r (sh/exec-cmd (list b "-d" nop-obj) "")))
+            (if (and (fx= (at r 0) 0) (s/contains (at r 1) "nop"))
+              b
+              (try-a64-objdump (cdr cands) nop-obj)))))))
+
+  ;; Probe candidate AArch64 disassemblers in priority order without hardcoding x86-only `/usr/bin/objdump`.
+  (def find-a64-objdump ((tdir str)) -> (? str) (!fs !fs-ro !exec)
+    (let* ((nop-code (strbuf-to-str (enc/emit-u32! (strbuf-new 4) (enc/enc-nop))))
+           (nop-p (sh/path-join tdir "probe_nop.o")))
+      (match (oe/emit-elf64-reloc nop-code "" 16 (list (oe/make-objsym "adsp_nop" (oe/SEC-TEXT) 0 4 t)) nil)
+        ((res/Err _) nil)
+        ((res/Ok bs)
+         (progn
+           (write-file nop-p bs)
+           (try-a64-objdump
+             (list (sh/which "aarch64-linux-gnu-objdump")
+                   (sh/which "llvm-objdump")
+                   "/usr/local/bin/objdump"
+                   (sh/which "objdump"))
+             nop-p))))))
+
+  ;; Print a status line and return its result code.
+  (def say-rc ((m str) (n i64)) -> i64 !io (progn (print m) n))
+
+  ;; Print a failure line to stderr and return its result code.
+  (def err-rc ((m str) (n i64)) -> i64 !io (progn (print-err m) n))
+
+  ;; Encode an instruction list as little-endian words.
+  (def insns-bs ((ws (list i64))) -> str (strbuf-to-str (enc/emit-insns! (strbuf-new 256) ws)))
+
+  ;; The ADRP/ADD pair and 128-bit vector load from a relocated table, shared by the ELF, qemu and Mach-O fixtures.
+  (def tbl-load () -> (list i64)
+    (list (enc/enc-adrp 9 0) (enc/enc-add-imm 1 9 9 0 0) (enc/enc-ldr-fp-imm 16 0 9 0)))
+
+  ;; HI21/LO12 relocations for `tbl-load` against `sym`.
+  (def tbl-rels ((sym str)) -> (list oe/ObjReloc)
+    (list (oe/make-objreloc 0 sym (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+          (oe/make-objreloc 4 sym (oe/R-AARCH64-ADD-ABS-LO12-NC) 0))))

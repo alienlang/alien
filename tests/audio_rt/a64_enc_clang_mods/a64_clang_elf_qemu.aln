@@ -1,0 +1,108 @@
+;;; tests/audio_rt/a64_enc_clang_mods/a64_clang_elf_qemu.aln -- ELF64 ET_REL tool checks, ET_EXEC headers, and qemu-aarch64 execution for a64_enc_clang_test.aln.
+
+(module a64_enc_clang_mods.a64_clang_elf_qemu
+  (export run-elf-tool-check run-exec-headers run-qemu-exec)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.obj_elf :as oe)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import compiler.check_helpers :only (fields= u16-at u64-at has-all))
+  (import a64_enc_clang_mods.a64_clang_common :only (err-rc insns-bs say-rc tbl-load tbl-rels test-linux-svc0))
+
+  ;; Four little-endian f32 lanes.
+  (def- f32-vec ((a f64) (b f64) (c f64) (d f64)) -> str
+    (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-push-f32! (strbuf-new 16) a) b) c) d)))
+
+  ;; Test 3: `readelf -aW` (checking stderr for zero warnings) + AArch64 `objdump -dr` verification of `obj_elf`.
+  (def run-elf-tool-check ((tdir str) (od-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((re-bin (sh/which "readelf")))
+      (if (null re-bin)
+        (say-rc "[SKIP] a64_enc_clang_test (readelf): readelf not found" 0)
+        (let* ((code (insns-bs (append (tbl-load) (list (enc/enc-vfmla-4s 0 0 0) (enc/enc-ldar-w 10 0)
+                                                          (enc/enc-stlr-w 10 0) (enc/enc-ret (enc/REG-LR))))))
+               (ro (f32-vec 1.5 -2.25 3.5 4.0))
+               (syms (list (oe/make-objsym "adsp_probe_fn" (oe/SEC-TEXT) 0 (len code) t)
+                           (oe/make-objsym ".Lconst0" (oe/SEC-RODATA) 0 16 nil)))
+               (obj-p (sh/path-join tdir "adsp_probe.o")))
+          (match (oe/emit-elf64-reloc code ro 16 syms (tbl-rels ".Lconst0"))
+            ((res/Err m) (progn (print-err (cat "[FAIL] emit-elf64-reloc: " m)) 1))
+            ((res/Ok bs)
+              (progn
+                (write-file obj-p bs)
+                (let* ((r1 (sh/exec-cmd (list re-bin "-aW" obj-p) ""))
+                       (o1 (at r1 1))
+                       (e1 (at r1 2)))
+                  (cond
+                    ((not (and (fx= (at r1 0) 0) (not (s/contains e1 "Warning"))
+                               (has-all o1 (list "AArch64" ".note.GNU-stack" "$x" "$d" "HIDDEN"
+                                                 "adsp_probe_fn" "R_AARCH64_ADR_PREL_PG_HI21" "R_AARCH64_ADD_ABS_LO12_NC"))
+                               (not (s/contains o1 ".eh_frame"))))
+                     (progn (print-err (cat "[FAIL] readelf -aW check failed:\n" o1 "\nstderr=" e1)) 1))
+                    ((null od-bin) (say-rc "[SKIP] a64_enc_clang_test (objdump -dr): AArch64-capable objdump not found" 0))
+                    (t
+                     (let* ((r2 (sh/exec-cmd (list od-bin "-dr" obj-p) ""))
+                            (o2 (at r2 1)))
+                       (if (and (fx= (at r2 0) 0) (has-all o2 (list "fmla" "ldar" "stlr")))
+                         (progn (print "[OK] obj_elf ET_REL verified by readelf -aW (0 warnings) + objdump -dr") 0)
+                         (progn (print-err (cat "[FAIL] objdump -dr check failed:\n" o2)) 1)))))))))))))
+
+  ;; True when the 56-byte `Elf64_Phdr` at `o` holds the given type, flags, offset, address, file and memory size, and alignment.
+  (def- phdr= ((bs str) (o i64) (ty i64) (fl i64) (off i64) (va i64) (fsz i64) (msz i64) (al i64)) -> bool
+    (fields= ((u32-at bs o) ty) ((u32-at bs (fx+ o 4)) fl) ((u64-at bs (fx+ o 8)) off) ((u64-at bs (fx+ o 16)) va)
+             ((u64-at bs (fx+ o 32)) fsz) ((u64-at bs (fx+ o 40)) msz) ((u64-at bs (fx+ o 48)) al)))
+
+  ;; Program headers of an `ET_EXEC` with one `ret`, 16 constant bytes, and a data segment (3 bytes in the file, 12288 in
+  ;; memory) or none. The code starts at the next multiple of 16 after the 64-byte ELF header and the 56-byte program
+  ;; headers: 64 + 3 * 56 -> 240, or 64 + 2 * 56 = 176. The constants start at 256 or 192. No segment may be both writable
+  ;; (PF_W = 2) and executable (PF_X = 1), and PT_GNU_STACK (0x6474E551) must not be executable.
+  (def run-exec-headers () -> i64 !io
+    (let* ((emit (lambda ((init str) (msz i64)) -> (res/Result str str)
+                   (oe/emit-elf64-exec (insns-bs (list (enc/enc-ret 30))) 0 (f32-vec 1.0 2.0 3.0 4.0) 16 nil nil 5242880 init msz)))
+           (ok (match (emit "abc" 12288)
+                 ((res/Err _) nil)
+                 ((res/Ok a)
+                  (match (emit "" 0)
+                    ((res/Err _) nil)
+                    ((res/Ok b)
+                     (and (fields= ((u64-at a 24) 4194544) ((u64-at a 32) 64) ((u16-at a 54) 56) ((u16-at a 56) 3))
+                          (phdr= a 64 1 5 0 4194304 272 272 65536) (phdr= a 120 1 6 65536 5242880 3 12288 65536)
+                          (phdr= a 176 1685382481 6 0 0 0 0 16)
+                          (fields= ((u64-at b 24) 4194480) ((u64-at b 32) 64) ((u16-at b 54) 56) ((u16-at b 56) 2))
+                          (phdr= b 64 1 5 0 4194304 208 208 65536) (phdr= b 120 1685382481 6 0 0 0 0 16))))))))
+      (if ok (say-rc "[OK] obj_elf ET_EXEC program headers: code R+X, data R+W, stack R+W" 0)
+        (err-rc "[FAIL] obj_elf ET_EXEC program headers" 1))))
+
+  ;; Test 4: emit a freestanding Linux AArch64 `ET_EXEC` via `obj_elf/emit-elf64-exec`, run it LIVE under
+  ;; `qemu-aarch64`, and verify exact 20-byte stdout from NEON `fmla` on `.rodata` + `stlr`/`ldar`!
+  (def run-qemu-exec ((tdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if-some (qemu (sh/which "qemu-aarch64"))
+        (let* ((code (insns-bs (append (tbl-load)
+                                       (list (enc/enc-vorr-16b 1 0 0) (enc/enc-vfmla-4s 1 0 0) (enc/enc-movz 1 10 80 1) ;; x10 = 0x500000
+                                             (enc/enc-str-fp-imm 16 1 10 0) (enc/enc-movz 0 11 22136 0)
+                                             (enc/enc-movk 0 11 4660 1) (enc/enc-add-imm 1 12 10 64 0)
+                                             (enc/enc-stlr-w 11 12) (enc/enc-ldar-w 13 12)
+                                             (enc/enc-str-imm 0 13 10 16) (enc/enc-movz 1 0 1 0)
+                                             (enc/enc-orr-reg 1 1 (enc/REG-ZR) 10) (enc/enc-movz 1 2 20 0)
+                                             (enc/enc-movz 1 8 64 0) (test-linux-svc0) (enc/enc-movz 1 0 0 0)
+                                             (enc/enc-movz 1 8 94 0) (test-linux-svc0)))))
+               (ro (f32-vec 1.5 -2.25 3.5 4.0))
+               (syms (list (oe/make-objsym ".Lvec" (oe/SEC-RODATA) 0 16 nil)))
+               (exe-p (sh/path-join tdir "a64_neon_live"))
+               (want (cat (f32-vec 3.75 2.8125 15.75 20.0) (insns-bs (list 305419896)))))
+          (match (oe/emit-elf64-exec code 0 ro 16 syms (tbl-rels ".Lvec") 5242880 "" 4096)
+            ((res/Err m) (progn (print-err (cat "[FAIL] emit-elf64-exec: " m)) 1))
+            ((res/Ok bs)
+             (progn
+               (write-file exe-p bs)
+               (let ((ch (sh/exec-cmd (list "chmod" "+x" exe-p) "")))
+                 (if (not (fx= (at ch 0) 0))
+                   (progn (print-err (cat "[FAIL] chmod +x failed: " (at ch 2))) 1)
+                   (let* ((r (sh/exec-cmd (list qemu exe-p) ""))
+                          (out (at r 1)))
+                     (if (and (fx= (at r 0) 0) (equal out want))
+                       (progn (print "[OK] obj_elf ET_EXEC live on qemu-aarch64: NEON fmla + adrp/add + ldar/stlr bit-exact") 0)
+                       (err-rc (cat "[FAIL] qemu-aarch64 live run rc=" (str (at r 0))
+                                    " outlen=" (str (len out)) " err=" (at r 2)) 1)))))))))
+      (say-rc "[SKIP] a64_enc_clang_test (qemu-aarch64): qemu-aarch64 not found" 0))))
