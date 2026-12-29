@@ -1336,6 +1336,7 @@
     (same "bytes in names" (map-list (lambda (b) (p/hr-name-ok (cat "/alien-hr-1" (bytes-byte b) "2"))) '(0 9 10 27 31 32 33 126 127 128 200 255) nil) '(nil nil nil nil nil nil t t nil nil nil nil))
     (same "blanks and bytes from 128 in names" (map-list (lambda (s) (p/hr-name-ok s)) (list "/alien-hr- 1" "/alien-hr-1 " (cat "/alien-hr-1" (bytes-byte 195) (bytes-byte 169)) "/alien-hr-0-18446744073709551615-9") nil) '(nil nil nil t))
     (same "a negative operation is a mismatch on the ring" (list (p/relay-vote (p/make-pf 0 1 1 4 0 0) (p/make-pf 0 -1 1 0 0 0) 0 1 3 0 t) (p/relay-vote (p/make-pf 0 -1 1 0 0 0) (p/make-pf 0 1 1 4 0 0) 4 1 3 0 t)) '(nil nil))
+    (same "gap group boundary 16" (let ((rt (d/dist-group-set (d/dist-nccl-init-state (map ':owner 0)) 16 (map ':active t ':owner 0)))) (d/dist-group-live rt 16)) nil)
     (same "the abort word lies between the records and the slots" (list (p/hr-offset 'abort 0 0) (fx+ 64 (loose (p/hr-offset 'record 3 7))) (p/hr-offset 'slot 0 0)) '(2560 2560 4096))
     (same "shares cover the chunk" (map-list (lambda (i) (p/hr-part 0 1000 2 i)) '(0 1 2) nil) '((0 . 384) (384 . 704) (704 . 1000))) (same "names" (map-list (lambda (s) (p/hr-name-ok s)) '("/alien-hr-1" "/alien-hr-" "/alien-hr-a/b" "/other") nil) '(t nil nil nil)))))
 
