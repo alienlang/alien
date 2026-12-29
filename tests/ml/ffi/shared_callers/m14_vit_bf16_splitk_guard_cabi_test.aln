@@ -4,225 +4,135 @@
 ;;; original assertion label). All mock cuBLASLt, CUDA event, and clock behavior lives in the Typed
 ;;; Alien-S leaves of tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln. This driver also holds the wiring:
 ;;; the callbacks the runtime calls, the state and slot setup, and the entry and algo blocks.
+;;; tests/ml/whitebox_drivers/vit_guard.aln builds it. The module w50_c binds the runtime's static functions,
+;;; and c_struct.aln reads and writes its structs, both from the debug information of the runtime under test.
 
 (import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import w50_c :as rt)
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-;; The runtime and the mock leaves. The runner compiles ext/ml/alien_ml_rt.c as a library with its own
-;; compiler and flags, together with the generated header of m14_vit_splitk_mock_s.aln, and exposes their
-;; functions through vitg_test_fn. vitg_test_vals holds the clock hook, this driver's two mock words and the
-;; shared RtCublasLt; vitg_test_consts carries every size and offset below from that same compilation, so
-;; this driver assumes no layout of its own:
-;;   0 sizeof RtState, 1 cublaslt, 2 cu.is_capturing, 3 cu.loaded, 4 cu.cuEventRecord,
-;;   5 cu.cuEventSynchronize, 6 cu.cuEventElapsedTime, 7 slots, 8 sizeof RtCublasLt, 9 algo_cfg_get,
-;;   10 matmul, 11 sizeof RtSlot, 12 in_use, 13 gen, 14 is_cuda, 15 dtype, 16 numel, 17 nbytes, 18 dev_ptr,
-;;   19 sizeof VtGemmEntry, 20 algo, 21 algo_ws, 22 sizeof RtLtAlgo, 23 DT_F32
-(extern-c vitg-fn "vitg_test_fn" ((i i32)) -> c-ptr)
-(extern-c vitg-consts "vitg_test_consts" () -> c-ptr)
-(extern-c vitg-vals "vitg_test_vals" () -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
 
-;; Size or offset i of vitg_test_consts, and data address i of vitg_test_vals (0 clock hook, 1 mock words, 2 lt).
-(def- k ((i i64)) -> i64 !ffi (ffi-read-i64 (vitg-consts) (fx* i 8)))
-(def- val ((i i64)) -> int !ffi (ffi-read-u64 (vitg-vals) (fx* i 8)))
+;; The Typed Alien-S mock leaves over the 112-byte mock block m.
+(extern-c vitm-cfg "vitm_cfg" ((m c-ptr) (mn i64) (t i64) (b c-ptr) (n i64) (w c-ptr)) -> i64)
+(extern-c vitm-clk "vitm_clk" ((m c-ptr) (mn i64)) -> i64)
+(extern-c vitm-mm "vitm_mm" ((m c-ptr) (mn i64) (a c-ptr)) -> i64)
+(extern-c vitm-rec "vitm_rec" ((m c-ptr) (mn i64)) -> i64)
+(extern-c vitm-sync "vitm_sync" ((m c-ptr) (mn i64)) -> i64)
+(extern-c vitm-elapsed "vitm_elapsed" ((m c-ptr) (mn i64) (ms c-ptr)) -> i64)
 
-;; The bound mock block and its length, kept where the driver callbacks can reach them.
-(def- mock () -> int !ffi (ffi-read-u64 (val 1) 0))
-(def- mock-n () -> int !ffi (ffi-read-i64 (val 1) 8))
+;; What the driver callbacks must reach: the mock block, the shared RtCublasLt, and the base of the device addresses
+;; and handles that the runtime gets. They are all zero, ordinary, or have the ARM64 tag 0xb4 in their top byte. The two
+;; blocks are heap addresses, which may have a tag too, so they are read without a sign.
+(def- mock () -> int !ffi (k/address 0))
+(def- lt () -> int !ffi (k/address 1))
+(def- base () -> int !ffi (nth (k/low32 (k/tally 2)) (list 0 16384 (tagged))))
 
-;; rt_vit_bf16_bad_splitk, rt_vit_gemm and rt_slot_handle.
-(def- rt-bad-splitk ((lt int) (a int) (dt i64)) -> bool !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr i32) -> bool) (vitg-fn 0) lt a dt))
-(def- rt-gemm ((st int) (t int) (nt i64) (ec int) (eb int) (n int)) -> bool !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr c-ptr u64) -> bool) (vitg-fn 1) st t nt ec eb n))
-(def- rt-slot-handle ((st int) (s int)) -> int !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> u64) (vitg-fn 2) st s))
+;; 0xb400000000010000: an ordinary address with the ARM64 tag 0xb4.
+(def- tagged () -> int (+ (u64-shl 180 56) 65536))
 
-;; rt_vit_gemm_time over zero device pointers and NULL events, as the cases drive it.
-(def- rt-gemm-time ((st int) (e int) (a int) (reps i64) (bail f64) (dl int) (to int)) -> f64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 u64 u64 u64 u64 c-ptr c-ptr i32 f32 i64 c-ptr) -> f32) (vitg-fn 3)
-             st e a 0 0 0 0 0 0 0 reps bail dl to))
+;; Whether both block addresses come back unchanged with that tag. Nothing here follows a tagged address, so this holds on
+;; every host.
+(def- tags-kept? () -> bool !ffi
+  (let* ((m (mock)) (l (lt)) (want (list (+ (tagged) (mod m 72057594037927936)) (+ (tagged) (mod l 72057594037927936)))))
+    (k/tally! 0 (nth 0 want))
+    (k/tally! 1 (nth 1 want))
+    (let ((got (list (mock) (lt))))
+      (k/tally! 0 m)
+      (k/tally! 1 l)
+      (and (equal got want) (= (mock) m) (= (lt) l)))))
 
-;; rt_vit_retime_finalists over the same zero pointers and NULL events.
-(def- rt-retime ((st int) (e int) (keep int) (kw int) (f int) (dl int)) -> bool !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr i32 u64 u64 u64 u64 c-ptr c-ptr i64 c-ptr) -> void) (vitg-fn 4)
-             st e keep kw f 2 0 0 0 0 0 0 dl (+ f 8))
-  t)
-
-;; The Typed Alien-S mock leaves over the bound block.
-(def- vitm-cfg ((t i64) (b int) (n int) (w int)) -> int !ffi
-  (call-c-fn (c-fn (c-ptr i64 i64 c-ptr i64 c-ptr) -> i64) (vitg-fn 5) (mock) (mock-n) t b n w))
-(def- vitm-clk () -> int !ffi (call-c-fn (c-fn (c-ptr i64) -> i64) (vitg-fn 6) (mock) (mock-n)))
-(def- vitm-mm ((a int)) -> int !ffi (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i64) (vitg-fn 7) (mock) (mock-n) a))
-(def- vitm-rec () -> int !ffi (call-c-fn (c-fn (c-ptr i64) -> i64) (vitg-fn 8) (mock) (mock-n)))
-(def- vitm-sync () -> int !ffi (call-c-fn (c-fn (c-ptr i64) -> i64) (vitg-fn 9) (mock) (mock-n)))
-(def- vitm-elapsed ((ms int)) -> int !ffi
-  (call-c-fn (c-fn (c-ptr i64 c-ptr) -> i64) (vitg-fn 10) (mock) (mock-n) ms))
+;; Device address or handle number i above the base: operands a, b, d and the workspace are 0 to 3, events 4 and 5,
+;; the stream 6 and the cuBLASLt handle 7.
+(def- dev ((i i64)) -> int !ffi (if (= (base) 0) 0 (+ (base) (fx* i 65536))))
 
 ;; Narrows a mock status; a value outside the fixnum range becomes an error code, never success.
 (def- to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 1))
 
 ;; cuBLASLt algo config getter the runtime calls: the leaf answers, and sizeWritten only moves on success.
-(def cb-cfg ((a int) (t i64) (b int) (n int) (w int)) -> i64 !ffi
-  (let* ((written (c-calloc 1 8))
-         (r (vitm-cfg t b (if (> n 9223372036854775807) -1 n) (if (= w 0) 0 written))))
-    (if (and (not (= w 0)) (= r 0)) (ffi-write-u64 w 0 (ffi-read-u64 written 0)) nil)
-    (c-free written)
-    (to-i64 r)))
-
-;; The simulated clock the runtime reads through rt_vit_clock_fn.
-(def cb-clk () -> int !ffi (vitm-clk))
-
-;; cuBLASLt matmul: sixteen arguments, of which only the algo matters to the mock.
-(def cb-mm ((h int) (o int) (al int) (a int) (ad int) (b int) (bd int) (be int) (c int) (cd int) (d int) (dd int)
-            (g int) (ws int) (wsb int) (s int)) -> i64 !ffi
-  (to-i64 (vitm-mm g)))
-
-;; CUDA event record, synchronize and elapsed time; a NULL elapsed pointer is CUDA error 1.
-(def cb-er ((e int) (s int)) -> i64 !ffi (to-i64 (vitm-rec)))
-(def cb-es ((e int)) -> i64 !ffi (to-i64 (vitm-sync)))
-(def cb-ee ((ms int) (a int) (b int)) -> i64 !ffi
-  (if (= ms 0)
-    1
-    (let* ((u (c-calloc 1 4)) (r (vitm-elapsed u)))
-      (ffi-write-u16 ms 0 (ffi-read-u16 u 0))
-      (ffi-write-u16 ms 2 (ffi-read-u16 u 2))
-      (c-free u)
+(def- cb-cfg ((a int) (t i64) (b int) (n int) (w int)) -> i64 !ffi
+  (k/scope
+    (let* ((written (k/zbuf 8)) (r (vitm-cfg (mock) 112 t b (if (> n 9223372036854775807) -1 n) (if (= w 0) 0 written))))
+      (if (and (not (= w 0)) (= r 0)) (ffi-write-u64 w 0 (ffi-read-u64 written 0)) nil)
       (to-i64 r))))
 
-;; Addresses of those callbacks, in the exact shapes the runtime's function pointers declare.
-(def- cfg-fn () -> int !ffi (ffi-callback cb-cfg ((a c-ptr) (t i32) (b c-ptr) (n u64) (w c-ptr)) -> i32))
-(def- clk-fn () -> int !ffi (ffi-callback cb-clk () -> i64))
-(def- mm-fn () -> int !ffi
-  (ffi-callback cb-mm ((h c-ptr) (o c-ptr) (al c-ptr) (a c-ptr) (ad c-ptr) (b c-ptr) (bd c-ptr) (be c-ptr) (c c-ptr)
-                       (cd c-ptr) (d c-ptr) (dd c-ptr) (g c-ptr) (ws c-ptr) (wsb u64) (s c-ptr)) -> i32))
-(def- er-fn () -> int !ffi (ffi-callback cb-er ((e c-ptr) (s c-ptr)) -> i32))
-(def- es-fn () -> int !ffi (ffi-callback cb-es ((e c-ptr)) -> i32))
-(def- ee-fn () -> int !ffi (ffi-callback cb-ee ((ms c-ptr) (a c-ptr) (b c-ptr)) -> i32))
+;; The simulated clock the runtime reads through rt_vit_clock_fn.
+(def- cb-clk () -> int !ffi (vitm-clk (mock) 112))
 
-;; Zeroes n bytes at p.
-(def- zero! ((p int) (n i64)) -> bool !ffi (ffi-memset p 0 n) t)
+;; cuBLASLt matmul. The runtime computes d = b * a, so its operands arrive in that order, and d is input and output.
+(def- cb-mm ((h int) (_op int) (alpha int) (b int) (_lb int) (a int) (_la int) (beta int) (d int) (_ld int) (out int) (_lo int)
+             (algo int) (ws int) (n int) (s int)) -> i64 !ffi
+  (k/hook-chk! "matmul handle and stream" (and (= h (dev 7)) (= s (dev 6))))
+  (k/hook-chk! "matmul operands" (and (= a (dev 0)) (= b (dev 1)) (= d (dev 2)) (= out (dev 2))))
+  (k/hook-chk! "matmul workspace" (= ws (if (= n 0) 0 (dev 3))))
+  (k/hook-chk! "matmul scalars" (and (f64= (ffi-read-f32 alpha 0) 1.0) (f64= (ffi-read-f32 beta 0) 0.0)))
+  (to-i64 (vitm-mm (mock) 112 algo)))
 
-;; Binds the 112-byte mock block and a fresh RtCublasLt holding the callbacks mode selects; -1 unless the
-;; block, its length and mode are exactly as the cases supply them.
-(def- vitg-bind ((m int) (n int) (mode i64)) -> i64 !ffi
-  (if (or (= m 0) (not (= n 112)) (not (fx= (fxand mode -4) 0)))
-    -1
-    (progn
-      (ffi-write-u64 (val 1) 0 m)
-      (ffi-write-i64 (val 1) 8 n)
-      (zero! (val 2) (k 8))
-      (ffi-write-u64 (val 2) (k 9) (if (fx= (fxand mode 1) 0) 0 (cfg-fn)))
-      (ffi-write-u64 (val 2) (k 10) (if (fx= (fxand mode 2) 0) 0 (mm-fn)))
-      0)))
+;; CUDA event record, synchronize and elapsed time; a NULL elapsed pointer is CUDA error 1.
+(def- cb-er ((e int) (s int)) -> i64 !ffi
+  (k/hook-chk! "recorded event and stream" (and (or (= e (dev 4)) (= e (dev 5))) (= s (dev 6))))
+  (to-i64 (vitm-rec (mock) 112)))
+(def- cb-es ((e int)) -> i64 !ffi (k/hook-chk! "synchronized event" (= e (dev 5))) (to-i64 (vitm-sync (mock) 112)))
+(def- cb-ee ((ms int) (a int) (b int)) -> i64 !ffi
+  (k/hook-chk! "timed events" (and (= a (dev 4)) (= b (dev 5))))
+  (if (= ms 0) 1 (to-i64 (vitm-elapsed (mock) 112 ms))))
 
-;; rt_vit_bf16_bad_splitk over a zeroed algo, with a NULL lt when nlt is nonzero.
-(def- vitg-bad-splitk ((nlt i64) (dt i64)) -> i64 !ffi
-  (let* ((a (c-calloc 1 (k 22))) (r (if (rt-bad-splitk (if (fx= nlt 0) (val 2) 0) a dt) 1 0)))
-    (c-free a)
-    r))
+;; Fills the shared RtCublasLt with the callbacks mode selects: bit 0 algo_cfg_get, bit 1 matmul.
+(def- bind! ((mode i64)) -> int !ffi
+  (c/fill! (k/fill-byte! (lt) 0 (c/size "struct RtCublasLt")) "struct RtCublasLt" "handle" (dev 7))
+  (if (fx= (fxand mode 1) 0) 0 (c/hooks! (lt) "struct RtCublasLt" "algo_cfg_get" cb-cfg))
+  (if (fx= (fxand mode 2) 0) 0 (c/hooks! (lt) "struct RtCublasLt" "matmul" cb-mm)))
 
-;; Reconfigures (or allocates) the state from fl: 1 lt, 2 capturing, 4 loaded, 8 event callbacks.
-(def- vitg-state ((st int) (fl i64)) -> int !ffi
-  (let ((p (if (= st 0) (c-calloc 1 (k 0)) st)))
-    (if (or (not (fx= (fxand fl -16) 0)) (= p 0))
-      0
-      (progn
-        (ffi-write-u64 p (k 1) (if (fx= (fxand fl 1) 0) 0 (val 2)))
-        (ffi-write-u8 p (k 2) (if (fx= (fxand fl 2) 0) 0 1))
-        (ffi-write-u8 p (k 3) (if (fx= (fxand fl 4) 0) 0 1))
-        (ffi-write-u64 p (k 4) (if (fx= (fxand fl 8) 0) 0 (er-fn)))
-        (ffi-write-u64 p (k 5) (if (fx= (fxand fl 8) 0) 0 (es-fn)))
-        (ffi-write-u64 p (k 6) (if (fx= (fxand fl 8) 0) 0 (ee-fn)))
-        p))))
+;; Reconfigures the shared RtState from fl: 1 lt, 2 capturing, 4 loaded, 8 event callbacks.
+(def- state! ((st int) (fl i64)) -> int !ffi
+  (let ((flag (lambda ((bit i64)) -> i64 (if (fx= (fxand fl bit) 0) 0 1))))
+    (c/fill! st "RtState" "cublaslt" (if (fx= (flag 1) 0) 0 (lt)) "cu.is_capturing" (flag 2) "cu.loaded" (flag 4)
+             "cu.stream" (dev 6) "cu.cuEventRecord" 0 "cu.cuEventSynchronize" 0 "cu.cuEventElapsedTime" 0)
+    (if (fx= (flag 8) 0) st
+      (c/hooks! st "RtState" "cu.cuEventRecord" cb-er "cu.cuEventSynchronize" cb-es "cu.cuEventElapsedTime" cb-ee))))
 
-;; Probe bits: 1 lt preserved, 2 config getter preserved, 4 lt NULL; -1 for a NULL state.
-(def- vitg-probe ((st int)) -> i64 !ffi
-  (if (= st 0)
-    -1
-    (fxor (if (= (ffi-read-u64 st (k 1)) (val 2)) 1 0)
-          (fxor (if (= (ffi-read-u64 (val 2) (k 9)) (cfg-fn)) 2 0)
-                (if (= (ffi-read-u64 st (k 1)) 0) 4 0)))))
+;; Probe bits: 1 lt preserved, 2 config getter preserved, 4 lt NULL.
+(def- probe! ((st int) (getter int)) -> i64 !ffi
+  (let ((p (c/get st "RtState.cublaslt")))
+    (fxor (if (= p (lt)) 1 0) (fxor (if (= (c/get (lt) "struct RtCublasLt.algo_cfg_get") getter) 2 0) (if (= p 0) 4 0)))))
 
-;; rt_vit_gemm on exactly 15 tokens; -1 for any other shape.
-(def- vitg-gemm ((st int) (t int) (nt i64) (ec int) (eb int) (ebsz int)) -> i64 !ffi
-  (if (or (= st 0) (= t 0) (= ec 0) (= eb 0) (not (fx= nt 15)) (= ebsz 0))
-    -1
-    (if (rt-gemm st t nt ec eb ebsz) 1 0)))
-
-;; A live f32 CUDA slot i of 65536 elements at its fake device address, and its handle; 0 outside 1..6.
-(def- vitg-slot ((st int) (i i64)) -> int !ffi
-  (if (or (= st 0) (fx< i 1) (fx> i 6))
-    0
-    (let ((s (+ st (k 7) (fx* i (k 11)))))
-      (zero! s (k 11))
-      (ffi-write-u8 s (k 12) 1)
-      (ffi-write-u64 s (k 13) 1)
-      (ffi-write-u8 s (k 14) 1)
-      (ffi-write-i32 s (k 15) (k 23))
-      (ffi-write-i64 s (k 16) 65536)
-      (ffi-write-u64 s (k 17) 262144)
-      (ffi-write-u64 s (k 18) (+ 16777216 (fx* i 1048576)))
-      (rt-slot-handle st s))))
+;; A live f32 CUDA slot i of 65536 elements at its fake device address, and its handle.
+(def- slot! ((st int) (i i64) (from int)) -> int !ffi
+  (let ((s (c/at st "RtState.slots" i)))
+    (k/fill-byte! s 0 (c/size "RtSlot"))
+    (rt/rt_slot_handle st
+      (c/fill! s "RtSlot" "in_use" 1 "gen" 1 "is_cuda" 1 "dtype" (c/enum "DT_F32") "numel" 65536 "nbytes" 262144
+               "dev_ptr" (+ from (fx* i 1048576))))))
 
 ;; Installs the simulated clock for one call and always restores the real one afterwards.
 (def- with-clock! ((f (fn () any !ffi))) -> any !ffi
-  (ffi-write-u64 (val 0) 0 (clk-fn))
-  (let ((r (f)))
-    (ffi-write-u64 (val 0) 0 0)
-    r))
+  (let ((hook (c-dlsym 0 "w50_rt_vit_clock_fn")))
+    (k/chk! "clock hook" (and (not (= hook 0)) (= (ffi-read-u64 hook 0) 0)))
+    (ffi-write-u64 hook 0 (ffi-callback cb-clk () -> i64))
+    (let ((r (f)))
+      (ffi-write-u64 hook 0 0)
+      r)))
 
-;; rt_vit_gemm_time over a zeroed entry and algo; oms takes the ms, the result says whether it timed out.
-(def- vitg-time ((st int) (reps i64) (bail f64) (dl int) (oms int)) -> i64 !ffi
-  (if (or (= st 0) (= oms 0) (fx< reps 1))
-    -1
-    (let* ((e (c-calloc 1 (k 19))) (a (c-calloc 1 (k 22))) (to (c-calloc 1 1))
-           (r (with-clock! (lambda () -> any (rt-gemm-time st e a reps bail dl to)))))
-      (ffi-write-f64 oms 0 r)
-      (let ((timed (ffi-read-u8 to 0)))
-        (c-free e)
-        (c-free a)
-        (c-free to)
-        (if (fx= timed 0) 0 1)))))
-
-;; rt_vit_retime_finalists. io holds keep tags (0..1), keep workspaces (2..3) and the incumbent tag and
-;; workspace (4..5, in and out); f holds keep ms (0..1) and best (2, in and out).
-(def- vitg-retime ((st int) (io int) (f int) (dl int)) -> i64 !ffi
-  (if (or (= st 0) (= io 0) (= f 0))
-    -1
-    (let ((e (c-calloc 1 (k 19))) (keep (c-calloc 2 (k 22))) (kw (c-calloc 2 8)))
-      (ffi-write-u64 kw 0 (ffi-read-u64 io 16))
-      (ffi-write-u64 kw 8 (ffi-read-u64 io 24))
-      (ffi-write-u64 keep 0 (ffi-read-u64 io 0))
-      (ffi-write-u64 keep (k 22) (ffi-read-u64 io 8))
-      (ffi-write-u64 e (k 20) (ffi-read-u64 io 32))
-      (ffi-write-u64 e (k 21) (ffi-read-u64 io 40))
-      (with-clock! (lambda () -> any (rt-retime st e keep kw f dl)))
-      (ffi-write-u64 io 32 (ffi-read-u64 e (k 20)))
-      (ffi-write-u64 io 40 (ffi-read-u64 e (k 21)))
-      (c-free e)
-      (c-free keep)
-      (c-free kw)
-      0)))
-
-;; Native scratch buffers shared by every case (mock block, retime io, f32 triple, error and argv buffers).
-(struct VitBufs (m int) (io int) (f int) (ec int) (eb int) (tb int) (out int))
+;; Buffers shared by every case: the mock block, the error code and message, and the token block.
+(struct VitBufs (m int) (ec int) (eb int) (tb int))
 
 ;; Retime outcome: installed incumbent tag and workspace, best ms, launches, and launches after deadline.
 (struct VitRetime (tag int) (ws int) (best f64) (mm int) (mma int))
 
-;; Fail-closed boolean assertion helper matching the original C test diagnostics.
-(def- expect-eq! ((name str) (got bool) (want bool)) -> bool !io
-  (if (eq got want)
-    t
-    (progn
-      (print-err (cat "[FAIL] " name ": got=" (if got "1" "0") " want=" (if want "1" "0")))
-      (error name))))
+;; Counted boolean assertion that ends the driver with the case's name.
+(def- expect-eq! ((name str) (got bool) (want bool)) -> bool !ffi
+  (k/chk! (cat name ": got=" (if got "1" "0") " want=" (if want "1" "0")) (eq got want)))
 
-;; Checked zeroed calloc failing closed on OOM.
-(def- alloc! ((n i64) (what str)) -> int (!io !ffi)
-  (let ((p (c-calloc n 1)))
-    (expect-eq! (cat "calloc_" what) (not (= p 0)) t)
-    p))
+;; Fills the n bytes at p with 0xa5 and 0xda in turn, so that nothing left there from before looks like a result.
+(def- stale! ((p int) (n i64)) -> int !ffi
+  (let ((byte (if (= (k/tally 3) 165) 218 165))) (k/tally! 3 byte) (k/fill-byte! p byte n)))
+
+;; The text that the runtime wrote to the n bytes at p, which must end inside them.
+(def- text-at ((p int) (n i64)) -> str !ffi
+  (let* ((s (ffi-read-str p n)) (z (bytes-find-byte s 0 0)))
+    (k/chk! "terminated text" (fx>= z 0))
+    (sub s 0 z)))
 
 ;; True iff x is IEEE-754 +Inf or -Inf.
 (def- inf-p ((x f64)) -> bool
@@ -232,22 +142,6 @@
 (def- near-p ((x f64) (y f64)) -> bool
   (let ((d (f64- x y)))
     (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 0.0001)))
-
-;; Binds the 112-byte mock block with mode bit 0 (algo_cfg_get) and bit 1 (matmul), failing closed.
-(def- bind! ((b VitBufs) (mode i64)) -> bool (!io !ffi)
-  (expect-eq! "mock_bind" (fx= (vitg-bind (vitbufs-m b) 112 mode) 0) t))
-
-;; Reconfigures (or allocates when st is 0) the shared RtState: 1 lt, 2 capturing, 4 loaded, 8 events.
-(def- state! ((st int) (fl i64)) -> int (!io !ffi)
-  (let ((p (vitg-state st fl)))
-    (expect-eq! "rt_state" (not (= p 0)) t)
-    p))
-
-;; Reads RtState probe bits (1 lt preserved, 2 sentinel preserved, 4 lt NULL), failing closed on -1.
-(def- probe! ((st int)) -> i64 (!io !ffi)
-  (let ((p (vitg-probe st)))
-    (expect-eq! "rt_state_probe" (fx>= p 0) t)
-    p))
 
 ;; Writes the simulated clock, deadline, failing tag, and elapsed-ms mock words and zeroes the counters.
 (def- clock! ((b VitBufs) (now i64) (step i64) (sstep i64) (dl i64) (ftag i64) (ems f64)) -> bool !ffi
@@ -265,19 +159,19 @@
 
 ;; Runs rt_vit_bf16_bad_splitk() for BF16/F32 dt against the mocked splitK/reduction attribute getter.
 (def- splitk! ((b VitBufs) (nlt i64) (nfn i64) (dt i64) (sk i64) (red i64) (sks i64) (reds i64) (skw i64) (redw i64))
-    -> bool (!io !ffi)
+    -> bool !ffi
   (let ((m (vitbufs-m b)))
-    (bind! b (if (fx= nfn 0) 1 0))
+    (bind! (if (fx= nfn 0) 1 0))
     (ffi-write-u64 m 64 sk)
     (ffi-write-u64 m 72 red)
     (ffi-write-u64 m 80 sks)
     (ffi-write-u64 m 88 reds)
     (ffi-write-u64 m 96 skw)
     (ffi-write-u64 m 104 redw)
-    (not (fx= (vitg-bad-splitk nlt dt) 0))))
+    (k/scope (rt/rt_vit_bf16_bad_splitk (if (fx= nlt 0) (lt) 0) (k/zbuf (c/size "RtLtAlgo")) dt))))
 
 ;; Cases 1-11: rt_vit_bf16_bad_splitk() fail-closed and reduction-scheme gating (F32 0, BF16 8; red 1/2/4).
-(def- run-bad-splitk-cases! ((b VitBufs)) -> bool (!io !ffi)
+(def- run-bad-splitk-cases! ((b VitBufs)) -> bool !ffi
   ;; 1. Non-BF16 output is never rejected even if lt is NULL.
   (expect-eq! "f32_null_lt" (splitk! b 1 0 0 0 0 0 0 4 4) nil)
   ;; 2-3. Missing lt or missing algo_cfg_get fails closed for BF16 output.
@@ -301,7 +195,7 @@
   (expect-eq! "bf16_red_short" (splitk! b 0 0 8 4 2 0 0 4 2) t))
 
 ;; Copies NUL-terminated tokens (< 32 bytes each, at most 15) into the argv block: pointers at 0, text at 120.
-(def- put-toks! ((tb int) (xs (list str)) (i i64)) -> i64 (!io !ffi)
+(def- put-toks! ((tb int) (xs (list str)) (i i64)) -> i64 !ffi
   (if (null xs)
     i
     (let* ((tok (car xs))
@@ -313,24 +207,23 @@
       (ffi-write-ptr tb (fx* i 8) p)
       (put-toks! tb (cdr xs) (fx+ i 1)))))
 
-;; Runs rt_vit_gemm() on 15 tokens with cleared buffers; returns (ok errcode errbuf).
-(def- gemm! ((b VitBufs) (st int) (toks (list str))) -> (list any) (!io !ffi)
+;; Runs rt_vit_gemm() on 15 tokens with stale buffers; returns (ok errcode errbuf).
+(def- gemm! ((b VitBufs) (st int) (toks (list str))) -> (list any) !ffi
   (expect-eq! "vit_gemm_15_tokens" (fx= (put-toks! (vitbufs-tb b) toks 0) 15) t)
-  (ffi-write-u8 (vitbufs-ec b) 0 0)
-  (ffi-write-u8 (vitbufs-eb b) 0 0)
-  (let ((ok (not (fx= (vitg-gemm st (vitbufs-tb b) 15 (vitbufs-ec b) (vitbufs-eb b) 256) 0))))
-    (list ok (or (ffi-read-cstr (vitbufs-ec b) 64) "") (or (ffi-read-cstr (vitbufs-eb b) 256) ""))))
+  (let ((ok (rt/rt_vit_gemm st (vitbufs-tb b) 15 (stale! (vitbufs-ec b) 64) (stale! (vitbufs-eb b) 256) 256)))
+    (list ok (text-at (vitbufs-ec b) 64) (text-at (vitbufs-eb b) 256))))
 
 ;; Case 12 tokens: a malformed VIT_GEMM request with zero handles.
 (def- null-gemm-toks () -> (list str)
   (list "CALL" "1" "VIT_GEMM" "0" "0" "0" "0" "0" "0" "16" "16" "16" "0" "0" "none"))
 
 ;; Tail-recursive 3x check of failed rt_vit_gemm() in non-capturing mode with an existing st->cublaslt.
-(def- run-gemm-lt-loop! ((b VitBufs) (st int) (rep i64)) -> bool (!io !ffi)
+(def- run-gemm-lt-loop! ((b VitBufs) (st int) (rep i64)) -> bool !ffi
   (if (fx>= rep 3)
     t
-    (let ((r (gemm! b st (null-gemm-toks)))
-          (pr (probe! st)))
+    (let* ((getter (c/get (lt) "struct RtCublasLt.algo_cfg_get"))
+           (r (gemm! b st (null-gemm-toks)))
+           (pr (probe! st getter)))
       (expect-eq! "vit_gemm_existing_lt_fails_closed" (nth 0 r) nil)
       (expect-eq! "vit_gemm_existing_lt_errcode" (equal (nth 1 r) "ERR_UNSUPPORTED") t)
       (expect-eq! "vit_gemm_existing_lt_ptr_preserved" (fx= (fxand pr 1) 1) t)
@@ -339,32 +232,34 @@
       (run-gemm-lt-loop! b st (fx+ rep 1)))))
 
 ;; Cases 12-13: rt_vit_gemm() preserves st->cublaslt and restricts the capture hint to capturing mode.
-(def- run-gemm-lt-cases! ((b VitBufs) (st int)) -> bool (!io !ffi)
-  (bind! b 1)
+(def- run-gemm-lt-cases! ((b VitBufs) (st int)) -> bool !ffi
+  (bind! 1)
   (run-gemm-lt-loop! b (state! st 1) 0)
   (let ((r (gemm! b (state! st 3) (null-gemm-toks))))
     (expect-eq! "vit_gemm_capturing_fails_closed" (nth 0 r) nil)
     (expect-eq! "vit_gemm_capturing_errcode" (equal (nth 1 r) "ERR_UNSUPPORTED") t)
     (expect-eq! "vit_gemm_capturing_has_capture_msg" (s/contains (nth 2 r) "CUDA Graph capture") t)
-    (expect-eq! "vit_gemm_capturing_ptr_preserved" (fx= (fxand (probe! st) 1) 1) t)))
+    (expect-eq! "vit_gemm_capturing_ptr_preserved" (fx= (fxand (probe! st 0) 1) 1) t)))
 
 ;; Runs rt_vit_gemm_time() and asserts inf, timed_out, zero-after (skipped when its label is ""), and launches.
 (def- check-gemm-time! ((b VitBufs) (st int) (lbl (list str)) (now i64) (step i64) (sstep i64) (dl i64) (ems f64)
                         (reps i64) (bail f64) (want-to bool) (want-mm i64))
-    -> bool (!io !ffi)
+    -> bool !ffi
   (clock! b now step sstep dl 0 ems)
-  (let* ((to (vitg-time st reps bail dl (vitbufs-out b)))
-         (m (vitbufs-m b)))
-    (expect-eq! (cat (nth 0 lbl) "_ok") (fx>= to 0) t)
-    (expect-eq! (nth 0 lbl) (inf-p (ffi-read-f64 (vitbufs-out b) 0)) t)
-    (expect-eq! (nth 1 lbl) (fx= to 1) want-to)
-    (if (equal (nth 2 lbl) "") t (expect-eq! (nth 2 lbl) (= (ffi-read-i64 m 40) 0) t))
-    (expect-eq! (nth 3 lbl) (= (ffi-read-i64 m 32) want-mm) t)))
+  (k/scope
+    (let* ((m (vitbufs-m b)) (to (stale! (k/buf 1) 1)) (e (k/zbuf (c/size "VtGemmEntry"))) (a (k/zbuf (c/size "RtLtAlgo")))
+           (ms (with-clock! (lambda () -> any
+                              (rt/rt_vit_gemm_time st e a (if (= (base) 0) 0 4096) (dev 0) (dev 1) (dev 2) (dev 3) (dev 4) (dev 5)
+                                                   reps bail dl to)))))
+      (expect-eq! (nth 0 lbl) (inf-p ms) t)
+      (k/chk! (nth 1 lbl) (fx= (ffi-read-u8 to 0) (if want-to 1 0)))
+      (if (equal (nth 2 lbl) "") t (expect-eq! (nth 2 lbl) (= (ffi-read-u64 m 40) 0) t))
+      (expect-eq! (nth 3 lbl) (= (ffi-read-u64 m 32) want-mm) t))))
 
 ;; Cases 14-15: rt_vit_gemm_time() warmup-2, timed-loop, pre-expired, and screening bail/sync deadline gates.
-(def- run-gemm-time-cases! ((b VitBufs) (st int)) -> bool (!io !ffi)
+(def- run-gemm-time-cases! ((b VitBufs) (st int)) -> bool !ffi
   (let ((t0 1000000000))
-    (bind! b 2)
+    (bind! 2)
     (state! st 11)
     ;; 14a. Warmup-2 deadline gate: step crosses deadline right after warmup 1 -> 1 launch, 0 after.
     (check-gemm-time! b st (list "gemm_time_w2_inf" "gemm_time_w2_timed_out" "gemm_time_w2_zero_after"
@@ -393,26 +288,21 @@
 
 ;; Runs rt_vit_retime_finalists() on keep = (k0t k1t k0w k1w), incumbent (inct incw), f32 (k0m k1m best).
 (def- retime! ((b VitBufs) (st int) (keep (list i64)) (inct i64) (incw i64) (k0m f64) (k1m f64) (best f64))
-    -> VitRetime (!io !ffi)
-  (let ((io (vitbufs-io b))
-        (f (vitbufs-f b))
-        (m (vitbufs-m b)))
-    (ffi-write-u64 io 0 (nth 0 keep))
-    (ffi-write-u64 io 8 (nth 1 keep))
-    (ffi-write-u64 io 16 (nth 2 keep))
-    (ffi-write-u64 io 24 (nth 3 keep))
-    (ffi-write-u64 io 32 inct)
-    (ffi-write-u64 io 40 incw)
-    (ffi-write-f32 f 0 k0m)
-    (ffi-write-f32 f 4 k1m)
-    (ffi-write-f32 f 8 best)
-    (expect-eq! "retime_ok" (fx= (vitg-retime st io f (ffi-read-i64 m 24)) 0) t)
-    (make-vitretime (ffi-read-u64 io 32) (ffi-read-u64 io 40) (ffi-read-f32 f 8)
-                    (ffi-read-i64 m 32) (ffi-read-i64 m 40))))
+    -> VitRetime !ffi
+  (k/scope
+    (let* ((m (vitbufs-m b)) (keeps (k/zbuf (fx* 2 (c/size "RtLtAlgo")))) (out (k/f32s (list best)))
+           (e (c/new "VtGemmEntry" "algo.data[0]" inct "algo_ws" incw)))
+      (c/put! keeps "RtLtAlgo.data[0]" (nth 0 keep))
+      (c/put! (+ keeps (c/size "RtLtAlgo")) "RtLtAlgo.data[0]" (nth 1 keep))
+      (with-clock! (lambda () -> any
+                     (rt/rt_vit_retime_finalists st e keeps (k/i64s (cddr keep)) (k/f32s (list k0m k1m)) 2 (dev 0) (dev 1) (dev 2)
+                                                 (dev 3) (dev 4) (dev 5) (ffi-read-i64 m 24) out)))
+      (make-vitretime (c/get e "VtGemmEntry.algo.data[0]") (c/get e "VtGemmEntry.algo_ws") (ffi-read-f32 out 0)
+                      (ffi-read-u64 m 32) (ffi-read-u64 m 40)))))
 
 ;; Cases 16-18: finalist deadline expiry, cuBLAS err 13 skip, and the !any_retimed guard (tags 0x1111, 0x2222,
 ;; heuristic 0x9999).
-(def- run-retime-cases-a! ((b VitBufs) (st int)) -> bool (!io !ffi)
+(def- run-retime-cases-a! ((b VitBufs) (st int)) -> bool !ffi
   (let* ((t1 4369) (t2 8738) (th 39321) (t0 1000000000) (keep (list t1 t2 128 256)))
     ;; 16a. Deadline fires during keep[0] retiming -> falls back to valid screened keep[0].
     (clock! b t0 40000000 0 (fx+ t0 50000000) 0 1.0)
@@ -445,7 +335,7 @@
       (expect-eq! "retime_any_retimed_zero_after" (= (vitretime-mma r) 0) t))))
 
 ;; Cases 19-20: failed incumbent invalidation, best-retimed fallback, and pre-expired keep_ms[0] < best bounds.
-(def- run-retime-cases-b! ((b VitBufs) (st int)) -> bool (!io !ffi)
+(def- run-retime-cases-b! ((b VitBufs) (st int)) -> bool !ffi
   (let ((t1 4369) (t2 8738) (th 39321) (t0 1000000000))
     ;; 19a. Incumbent == keep[0] fails (err 13); keep[1] retimes at 0.50 ms and replaces the stale incumbent.
     (clock! b t0 1000000 0 (fx+ t0 500000000) t1 3.5)
@@ -478,7 +368,7 @@
       (expect-eq! "retime_preexpired_keep0_slower_best" (near-p (vitretime-best r) 0.80) t))))
 
 ;; Tail-recursive check across the 3 disallowed FP32 GELU/dGELU epilogues (aux handle "0" for gelu_bias).
-(def- run-fp32-ep-loop! ((b VitBufs) (st int) (ids (list str)) (eps (list str))) -> bool (!io !ffi)
+(def- run-fp32-ep-loop! ((b VitBufs) (st int) (ids (list str)) (eps (list str))) -> bool !ffi
   (if (null eps)
     t
     (let* ((ep (car eps))
@@ -488,24 +378,26 @@
       (expect-eq! ep (nth 0 r) nil)
       (expect-eq! "fp32_epilogue_err_unsupported" (equal (nth 1 r) "ERR_UNSUPPORTED") t)
       (expect-eq! "fp32_epilogue_msg_disallowed" (s/contains (nth 2 r) "disallowed") t)
-      (expect-eq! "fp32_epilogue_no_cublaslt_init" (fx= (fxand (probe! st) 4) 4) t)
+      (expect-eq! "fp32_epilogue_no_cublaslt_init" (fx= (fxand (probe! st 0) 4) 4) t)
       (run-fp32-ep-loop! b st ids (cdr eps)))))
 
-;; Builds decimal handle strings for live F32 CUDA slots i..6, failing closed on a zero handle.
-(def- slot-ids! ((st int) (i i64)) -> (list str) (!io !ffi)
+;; Decimal handles of live F32 CUDA slots i to 6, whose device addresses count up from the given one.
+(def- slot-ids! ((st int) (i i64) (from int)) -> (list str) !ffi
   (if (fx> i 6)
     nil
-    (let ((h (vitg-slot st i)))
+    (let ((h (slot! st i from)))
       (expect-eq! "fp32_epilogue_slot_handle" (not (= h 0)) t)
-      (cons (str h) (slot-ids! st (fx+ i 1))))))
+      (cons (str h) (slot-ids! st (fx+ i 1) from)))))
 
-;; Case 21: rt_vit_gemm() rejects FP32 GELU/dGELU epilogues with ERR_UNSUPPORTED before lazy cuBLASLt init.
-(def- run-fp32-epilogue-cases! ((b VitBufs) (st int)) -> bool (!io !ffi)
+;; Case 21: rt_vit_gemm() rejects FP32 GELU/dGELU epilogues with ERR_UNSUPPORTED before lazy cuBLASLt init, for
+;; ordinary and for ARM64 tagged device addresses.
+(def- run-fp32-epilogue-cases! ((b VitBufs) (st int)) -> bool !ffi
   (state! st 12)
-  (run-fp32-ep-loop! b st (slot-ids! st 1) (list "gelu_bias" "gelu_aux_bias" "dgelu_bgrad")))
+  (k/each (from (list 16777216 (tagged)))
+    (run-fp32-ep-loop! b st (slot-ids! st 1 from) (list "gelu_bias" "gelu_aux_bias" "dgelu_bgrad"))))
 
 ;; Case 22: incumbent == keep[0] fails AND the deadline interrupts before keep[1] -> screened keep[1] (0.35 ms).
-(def- run-retime-case-22! ((b VitBufs) (st int)) -> bool (!io !ffi)
+(def- run-retime-case-22! ((b VitBufs) (st int)) -> bool !ffi
   (let ((t1 4369) (t2 8738) (t0 1000000000))
     (state! st 13)
     (clock! b t0 60000000 0 (fx+ t0 50000000) t1 3.5)
@@ -515,25 +407,26 @@
       (expect-eq! "retime_incumbent_fail_deadline_best_035" (near-p (vitretime-best r) 0.35) t)
       (expect-eq! "retime_incumbent_fail_deadline_zero_after" (= (vitretime-mma r) 0) t))))
 
-;; Frees every native scratch pointer in ps.
-(def- free-all! ((ps (list int))) -> bool !ffi
-  (if (null ps)
-    t
-    (progn (c-free (car ps)) (free-all! (cdr ps)))))
-
-;; Entry point running all 22 fail-closed ViT split-K, deadline, incumbent, and FP32-epilogue guard cases.
+;; Entry point running all 22 fail-closed ViT split-K, deadline, incumbent, and FP32-epilogue guard cases. The cases
+;; that time products run with zero, ordinary and ARM64 tagged device addresses.
 (def main () -> i64 (!io !ffi)
-  (let* ((b (make-vitbufs (alloc! 112 "mock") (alloc! 48 "io") (alloc! 12 "f") (alloc! 64 "ec") (alloc! 256 "eb")
-                          (alloc! 600 "toks") (alloc! 8 "out")))
-         (st (state! 0 0)))
-    (run-bad-splitk-cases! b)
-    (run-gemm-lt-cases! b st)
-    (run-gemm-time-cases! b st)
-    (run-retime-cases-a! b st)
-    (run-retime-cases-b! b st)
-    (run-fp32-epilogue-cases! b st)
-    (run-retime-case-22! b st)
-    (c-free st)
-    (free-all! (list (vitbufs-m b) (vitbufs-io b) (vitbufs-f b) (vitbufs-ec b) (vitbufs-eb b) (vitbufs-tb b) (vitbufs-out b)))
-    (print "[PASS] rt_vit_bf16_bad_splitk: all 22 fail-closed, cublaslt-preserve, incumbent, deadline & FP32-epilogue cases verified")
-    0))
+  (k/scope
+    (let ((b (make-vitbufs (k/tally! 0 (k/zbuf 112)) (k/buf 64) (k/buf 256) (k/buf 600))) (st (k/zbuf (c/size "RtState"))))
+      (k/tally! 1 (k/zbuf (c/size "struct RtCublasLt")))
+      (k/chk! "numbers that the cases and the mock spell out"
+        (equal (list (c/enum "DT_F32") (c/enum "DT_BF16") (c/enum "RT_LT_ALGO_SPLITK_NUM") (c/enum "RT_LT_ALGO_REDUCTION_SCHEME"))
+               (list 0 8 2 3)))
+      (k/chk! "tagged addresses of the mock and cuBLASLt blocks" (tags-kept?))
+      (run-bad-splitk-cases! b)
+      (run-gemm-lt-cases! b st)
+      (k/each (from (list 0 1 2))
+        (k/tally! 2 from)
+        (run-gemm-time-cases! b st)
+        (run-retime-cases-a! b st)
+        (run-retime-cases-b! b st)
+        (run-retime-case-22! b st))
+      (k/tally! 2 0)
+      (run-fp32-epilogue-cases! b st)))
+  (print (cat "[PASS] rt_vit_bf16_bad_splitk: all 22 fail-closed, cublaslt-preserve, incumbent, deadline & "
+              "FP32-epilogue cases verified, checks=" (str (k/checks))))
+  0)

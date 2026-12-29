@@ -10,7 +10,8 @@
 (extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
 (extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
 (extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
-(extern-c qd-rpc-thread "qd_rpc_on_worker_thread" ((st c-ptr) (cmd c-str) (out c-ptr) (ocap u64)) -> i32)
+;; Makes the call that an 8-word job block describes on a thread of its own: see whitebox_drivers/rpc_thread.als.
+(extern-c rpc-on-thread "rpc_on_thread" ((job c-ptr)) -> i64)
 
 ;; Fail-closed assertion helper.
 (def- check! ((ok bool) (msg str)) -> bool !io
@@ -43,14 +44,14 @@
   (let* ((n (len cmd))
          (cb (alloc! (fx+ n 1) 1 "cmd")))
     (ffi-write-bytes cb n cmd)
+    (ffi-memset ob 218 512)
+    (ffi-memset olen 218 8)
     (let ((rc (ffi-rpc st cb n ob 511 olen)))
       (c-free cb)
-      (if (not (fx= rc 0))
+      (if (not (and (fx= rc 0) (< (ffi-read-u64 olen 0) 512)))
         0
-        (let* ((on (ffi-read-i64-fx olen 0))
-               (cap (if (fx< on 511) on 511))
-               (resp (if (fx> cap 0) (ffi-read-str ob cap) "")))
-          (if (not (s/starts-with resp "OK "))
+        (let ((resp (ffi-read-str ob (ffi-read-u64 olen 0))))
+          (if (or (not (s/starts-with resp "OK ")) (fx>= (bytes-find-byte resp 0 0) 0))
             0
             (let ((sp (string-find resp " " 3)))
               (if (fx< sp 0)
@@ -60,6 +61,28 @@
                        (tok (if (fx>= sp2 0) (sub tail 0 sp2) tail))
                        (v (s/parse-int-strict tok)))
                   (if (null v) 0 v))))))))))
+
+;; Runs cmd on a new thread that ends right after it, with every byte of the 512-byte reply buffer ob and of the length
+;; olen set to stale before. The runtime writes exactly the reply, whose length must fit and which holds no NUL. Returns it.
+(def- rpc-on-thread! ((st int) (cmd str) (ob int) (olen int) (stale i64)) -> str (!io !ffi)
+  (let* ((n (len cmd)) (cb (alloc! (fx+ n 1) 1 "cmd")) (job (alloc! 8 8 "job")))
+    (ffi-write-bytes cb n cmd)
+    (ffi-memset ob stale 512)
+    (ffi-memset olen stale 8)
+    (ffi-write-u64 job 0 st)
+    (ffi-write-u64 job 8 cb)
+    (ffi-write-u64 job 16 n)
+    (ffi-write-u64 job 24 ob)
+    (ffi-write-u64 job 32 511)
+    (ffi-write-u64 job 40 olen)
+    (ffi-write-u64 job 48 (+ 4294967295 1))
+    (check! (fx= (rpc-on-thread job) 0) "start and join the worker thread")
+    (check! (= (ffi-read-u64 job 48) 0) (cat "status on the worker thread: " (str (ffi-read-u64 job 48))))
+    (let* ((got (ffi-read-u64 olen 0)) (_fits (check! (< got 511) (cat "reply length " (str got)))) (reply (ffi-read-str ob got)))
+      (check! (and (fx= (ffi-read-u8 ob got) stale) (fx< (bytes-find-byte reply 0 0) 0)) "a reply of exactly its length")
+      (c-free cb)
+      (c-free job)
+      reply)))
 
 ;; Exercises one cross-thread QGEMM ggml_q8_0 RPC and destroys the session cleanly.
 (def xa-cli-main () -> i64 (!io !ffi)
@@ -82,10 +105,8 @@
              (qs (rpc-handle! st (cat "V1 3 QD_PACK_S ggml_q8_0 " (str raw) " 16 64 0") ob olen)))
         (check! (and (not (= raw 0)) (not (= qw 0)) (not (= qs 0))) "quantize and pack handles")
         (let* ((qcmd (cat "V1 4 QGEMM ggml_q8_0 " (str hx) " " (str qw) " " (str qs) " 1 16 64"))
-               (rc (qd-rpc-thread st qcmd ob 512))
-               (resp (or (ffi-read-cstr ob 512) "")))
-          (check! (and (fx= rc 0) (s/starts-with resp "OK 4 "))
-                  (cat "QGEMM on worker thread failed: " resp))))
+               (resp (rpc-on-thread! st qcmd ob olen 165)))
+          (check! (s/starts-with resp "OK 4 ") (cat "QGEMM on worker thread failed: " resp))))
       (check! (fx= (ffi-destroy st) 0) "alien_ml_ffi_destroy")
       (c-free w) (c-free x) (c-free hs) (c-free ob) (c-free olen))
     (print "M14_QD_FFI_LEAK_OK")
