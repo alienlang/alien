@@ -1,0 +1,86 @@
+;;; tests/ml/runtime_leaves/session_drivers/build.aln
+;;; Builds and runs the drivers in this directory: leaf drivers, which call freestanding leaves through their C ABI, and session
+;;; drivers, which also reach the private state of the C runtime. The runtime is the unmodified library source, ext/ml/alien_ml_rt_lib.c
+;;; or the copy with packed kernels that `make ml-runtime` derives from it. Its struct layouts, constants and static functions come from its own DWARF and macros through tests/ml/w31_pure_drivers/bridge_table.aln.
+
+(module session_drivers.build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (export host-target must-run! object! leaf-object! driver! runtime-argv bridge-table! run-driver! memcheck-driver!)
+
+  ;; Directories of the shared driver modules, of these drivers, and of the bridge to C state.
+  (def- root () -> str "tests/ml/runtime_leaves")
+  (def- here () -> str (cat (root) "/session_drivers/"))
+  (def- bridge () -> str "tests/ml/w31_pure_drivers")
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (str (at r 1)) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler's name for this host.
+  (def host-target () -> str !exec
+    (let ((host (s/trim (must-run! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux")
+            ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin")
+            (t (error (cat "[REFUSED] no Alien object target for " host))))))
+  (def- darwin? () -> bool !exec (s/ends-with (host-target) "-darwin"))
+
+  ;; The Alien tool nm of this tree, or of PATH.
+  (def- tool ((nm str)) -> str (!fs-ro !exec)
+    (let ((own (cat "build/" nm))) (if (sh/file-p own) own (str (or (sh/which nm) (error (cat nm " not found")))))))
+
+  ;; Compiles src to dir/<file name>.o for this host with flags, and verifies the machine code. Returns the object.
+  (def object! ((dir str) (src str) (flags (list str))) -> str (!fs-ro !exec)
+    (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))))
+      (must-run! (cat "compile " src)
+        (append (list (tool "alien") "--target" (host-target) "-O2" "--verify-ir") flags (list "--file" src "--out-obj" obj)))
+      obj))
+  ;; The same for a Typed Alien-S file.
+  (def leaf-object! ((dir str) (src str)) -> str (!fs-ro !exec) (object! dir src (list "--alien-s" "--allow-static-mut")))
+
+  ;; Links driver name.aln with link, which are objects and linker flags, to dir/name. Returns the program.
+  (def driver! ((cc str) (dir str) (name str) (link (list str))) -> str (!fs-ro !exec)
+    (let* ((exe (sh/path-join dir name)) (lib (lambda ((p str)) -> str (leaf-object! dir p)))
+           (main (object! dir (cat (here) name ".aln") (list "--lib-dir" "lib" "--lib-dir" (root) "--lib-dir" (bridge)))))
+      (must-run! (cat "link " name)
+        (append (list cc main (lib (cat (root) "/w18_pure_drivers/driver_state.als")) (lib (cat (root) "/w46_pure_drivers/fuzz_state.als"))
+                      (lib (cat (bridge) "/c_bridge.als")))
+                link (list "-o" exe "-pthread" "-ldl" "-lm")))
+      exe))
+
+  ;; Command that compiles the runtime library src with flags to obj. Every static function keeps the calling convention of the C ABI
+  ;; at -O1: none is inlined, and GCC may not change parameters or registers of private functions. GCC's flow warnings guess wrong
+  ;; without inlining, so only Clang warns here; the suites also compile the same sources with GCC's warnings as errors.
+  (def runtime-argv ((cc str) (src str) (flags (list str)) (obj str)) -> (list str) !exec
+    (append (list cc "-O1" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-fno-inline")
+            (if (s/contains (must-run! "compiler version" (list cc "--version")) "clang")
+              (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-function")
+              (list "-w" "-fno-ipa-sra" "-fno-ipa-ra" "-fno-ipa-cp" "-fno-ipa-icf"))
+            flags (list "-c" src "-o" obj)))
+
+  ;; Writes the bridge table called names for program exe, whose runtime object rt cc compiled from src with flags. Returns its path.
+  ;; The Darwin linker leaves the DWARF in the object.
+  (def bridge-table! ((cc str) (dir str) (names str) (exe str) (rt str) (src str) (flags (list str))) -> str (!fs !fs-ro !exec)
+    (let ((macros (sh/path-join dir (cat names ".macros"))) (out (sh/path-join dir (cat names ".bridge"))))
+      (write-file macros (must-run! "list the macros of the runtime" (append (list cc) flags (list "-E" "-dM" src))))
+      (must-run! (cat "bridge table " names)
+        (list (tool "alien-run") "--lib-dir" "lib" "--lib-dir" (bridge) (cat (bridge) "/bridge_table.aln") names exe (if (darwin?) rt exe) macros out))
+      out))
+
+  ;; Runs argv. Its last line must be want.
+  (def run-driver! ((argv (list str)) (want str)) -> bool !exec
+    (let ((lines (reverse (s/split-lines (s/trim (must-run! (string-join argv " ") argv))))))
+      (if (and (pairp lines) (equal (car lines) want)) t
+        (error (cat (string-join argv " ") " ended with '" (if (null lines) "" (car lines)) "', want '" want "'")))))
+
+  ;; The same under Memcheck: no error, and no block of any kind left. False when Valgrind is missing.
+  (def memcheck-driver! ((dir str) (argv (list str)) (want str)) -> bool (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (run-driver! (vgs/valgrind-argv (str vg) dir
+                       (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
+                                     "--track-origins=yes") argv))
+                     want)))))

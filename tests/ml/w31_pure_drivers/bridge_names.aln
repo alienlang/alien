@@ -447,6 +447,42 @@
             "spans[134].src" "spans[134].bytes")
       (list "RtS8MoeOp"
             "op" "c" "a" "b" "d" "e" "f" "g")))
+  ;; Constants, sizes and functions of the feature preprocessing and DLPack session driver.
+  (def- w7-keys () -> (list str)
+    (append (list "POP_FILL" "RT_DLPACK_RUN_CG_PATCH" "DT_F32" "RT_FFI_F64" "RT_FFI_I64" "RT_FFI_DEVICE_CPU" "RT_FFI_E_POISONED"
+                  "FE_TONEAREST" "FE_DOWNWARD" "FE_INEXACT" "FE_ALL_EXCEPT" "SIGFPE" "PROT_READ" "PROT_WRITE"
+                  "MAP_PRIVATE" "MAP_ANONYMOUS" "MAP_NORESERVE" "CUDA_ERROR_UNKNOWN")
+            (wrap "sizeof(" (list "RtState" "RtCompiledPlan" "RtDlpackScratch" "RtPlanOp" "FpRpc" "RtDLManagedTensor" "CudaPoolEntry") ")")
+            (wrap "fn:" (list "dlp_apply_plan_policy" "ffi_enter" "ffi_leave" "fp_exec" "fp_verb" "rt_lookup_handle" "rt_alloc_slot_ex") "")))
+
+  ;; Fields of that driver.
+  (def- w7-fields () -> (list (list str))
+    (list
+      (list "RtState"
+            "is_cuda" "is_inproc" "poisoned" "pool.initialized" "pool.nthreads" "slots" "cu.loaded" "cu.stream" "cu.cuStreamSynchronize"
+            "cu.cuStreamBeginCapture_v2" "cu.cuStreamEndCapture" "cu.cuGraphInstantiateWithFlags" "cu.cuGraphLaunch" "cu.cuGraphDestroy"
+            "cu.cuGraphExecDestroy" "cu.cuMemcpyDtoDAsync_v2" "cu.cuMemFree_v2")
+      (list "RtCompiledPlan"
+            "n_ops" "ops" "cgraph_enable" "cg_patch_enable" "cg_patch_release" "cg_captured" "cg_exec" "cg_async_pending" "cg_async_stream")
+      (list "RtPlanOp"
+            "kind")
+      (list "RtSlot"
+            "host_ptr" "numel")
+      (list "FpRpc"
+            "st" "out" "code" "err" "errsz")
+      (list "RtDLManagedTensor"
+            "dl_tensor.data" "dl_tensor.device.device_type" "dl_tensor.ndim" "dl_tensor.dtype.code" "dl_tensor.dtype.bits"
+            "dl_tensor.dtype.lanes" "dl_tensor.shape" "dl_tensor.byte_offset")
+      (list "CudaPoolEntry"
+            "alloc_bytes" "dev_ptr")))
+
+  ;; Names of the skinny GEMM and AWQ session driver.
+  (def- w8f-keys () -> (list str)
+    (append (list "sizeof(RtState)" "RtSkinnyCtx.mod_swiglu" "RtSkinnyCtx.swiglu_load_error")
+            (wrap "fn:" (list "rt_sk_swiglu_ctx" "rt_cuda_awq_try_dispatch" "rt_cuda_pretrain_try_dispatch" "rt_awq_load_safetensors"
+                              "rt_awq_load_symgptq_w4" "rt_awq_load_symgptq_moe_w4" "rt_st_side_take") "")
+            (wrap "RtState." (list "is_cuda" "sm_arch" "cu.loaded" "cu.is_mock" "cu.is_capturing" "cu.skinny" "cu.cuModuleLoadDataEx"
+                                   "cu.cuModuleGetFunction" "cu.cuModuleUnload" "cu.cuDeviceGetAttribute" "cu.cuFuncSetAttribute") "")))
 
   ;; Prefixes and suffixes every name.
   (def- wrap ((pre str) (xs (list str)) (post str)) -> (list str)
@@ -470,4 +506,7 @@
       ((equal nm "m19-bf16") (cons "sizeof(RtBf16GemmScratch)" (names-of "m19"))) ; a type of AVX-512 BF16 builds
       ((member nm (list "m20-dma" "m20-ws" "m20-sess"))
        (let ((suite (sub nm 4 (len nm)))) (append (m20-keys suite) (paths (m20-fields suite)))))
+      ((equal nm "w7-session") (append (w7-keys) (paths (w7-fields))))
+      ((equal nm "w7-session-x86") (append (list "sizeof(fenv_t)" "fenv_t.__mxcsr") (names-of "w7-session")))
+      ((equal nm "w8f-session") (w8f-keys))
       (t (error (cat "no bridge table is named " nm))))))
