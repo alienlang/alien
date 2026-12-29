@@ -96,16 +96,13 @@
 
 ;; ---- Slots ----
 
-;; Byte offset of slot i, or of the slot in handle i, in an engine.
-(def- slot-offset ((i i64)) -> i64
-  (return (+ 24 (* (bit-and i 63) 112))))
-
 ;; Byte offset of the running slot that handle h names, or -1. A kind other than 0 must match as well.
 (def- slot-at ((eng (slice u8)) (h i64) (kind i64)) -> i64
   (if (or (slice-null? eng) (< (len eng) 7192) (>= (bit-and h 0xffff) 64)) (return -1))
-  (if (= (bit-and (shr (load-u64 eng 0) h) 1) 0) (return -1))
-  (let ((off i64 (call-leaf slot-offset h)) (generation i64 (bit-and (shr h 16) 0xffff)))
-    (slice-sub s eng off 112)
+  (slice-sub fixed eng 0 7192)
+  (if (= (bit-and (shr (load-u64 fixed 0) h) 1) 0) (return -1))
+  (let ((off i64 (+ 24 (* (bit-and h 63) 112))) (generation i64 (bit-and (shr h 16) 0xffff)))
+    (slice-sub s fixed off 112)
     (if (or (= generation 0) (!= (load-u16 s 28) generation)
             (and (!= kind 0) (!= (at s 30) kind))) (return -1))
     (return off)))
@@ -115,38 +112,45 @@
   (slice-sub fixed s 0 112)
   (let* ((g i64 (load-u16 fixed 28))
          (next i64 (if (= g 65535) 1 (+ g 1))))
-    (put-u16! fixed 28 next)
+    (put-u16! fixed 28 (bit-and next 0xffff))
     (return next)))
 
 ;; Free running slot i. Its new generation makes every handle to it stale.
 (def- release ((eng (slice u8 mut)) (i i64)) -> i64
-  (let ((n i64 (load-u32 eng 20)))
-    (if (> n 0) (put-u32! eng 20 (- n 1))))
-  (put-u64! eng 0 (bit-and (load-u64 eng 0) (bit-not (shl 1 i))))
-  (slice-sub s eng (call-leaf slot-offset i) 112)
+  (slice-sub fixed eng 0 7192)
+  (let ((n i64 (load-u32 fixed 20)))
+    (if (> n 0) (put-u32! fixed 20 (bit-and (- n 1) 0xffffffff))))
+  (put-u64! fixed 0 (bit-and (load-u64 fixed 0) (bit-not (shl 1 i))))
+  (slice-sub s fixed (+ 24 (* (bit-and i 63) 112)) 112)
   (put! s 30 0)
   (return (call-leaf renew s)))
 
 ;; Claim the lowest free slot for a motion from pos to target. Returns its handle, or 65535 when all 64 run.
 (def- claim ((eng (slice u8 mut)) (node_id i64) (kind i64) (prop_kind i64) (value_format i64) (flags i64)
              (pos f64) (vel f64) (target f64)) -> i64
-  (let* ((mask i64 (load-u64 eng 0))
+  (slice-sub fixed eng 0 7192)
+  (let* ((mask i64 (load-u64 fixed 0))
          (i i64 (ctz (bit-not mask))))
     (if (>= i 64) (return 65535))
-    (put-u64! eng 0 (bit-or mask (shl 1 i)))
-    (put-u32! eng 20 (+ (load-u32 eng 20) 1))
-    (slice-sub s eng (call-leaf slot-offset i) 112)
+    (put-u64! fixed 0 (bit-or mask (shl 1 i)))
+    (put-u32! fixed 20 (bit-and (+ (load-u32 fixed 20) 1) 0xffffffff))
+    (slice-sub s fixed (+ 24 (* (bit-and i 63) 112)) 112)
     (put-f64! s 0 pos)
     (put-f64! s 8 vel)
     (put-f64! s 16 target)
     (put-u32! s 24 (bit-and node_id 0xffffffff))
     (put-u32! s 30 (bit-or kind (bit-or (shl (bit-and prop_kind 255) 8)
-                         (bit-or (shl (bit-and value_format 255) 16) (shl flags 24)))))
+                         (bit-or (shl (bit-and value_format 255) 16) (shl (bit-and flags 255) 24)))))
     (return (bit-or i (shl (call-leaf renew s) 16)))))
 
-;; Store src at byte `at` of what the slot of handle h keeps for its kind.
+;; Store src at byte `at` of what the slot of handle h keeps for its kind; n is a multiple of 8 up to 48 - at.
 (def- keep ((eng (slice u8 mut)) (h i64) (at i64) (src (slice u8)) (n i64)) -> i64
-  (slice-memcpy! eng (+ (call-leaf slot-offset h) (+ 40 at)) src 0 n)
+  (slice-sub fixed eng 0 7192)
+  (slice-sub s fixed (+ 64 (* (bit-and h 63) 112)) 48)
+  (let ((i i64 0))
+    (while (< i n)
+      (put-u64! s (+ at i) (load-u64 src i))
+      (set! i (+ i 8))))
   (return h))
 
 ;; ---- Motion. Narrow each validated slot to its fixed span once for all of its field accesses. ----
@@ -207,16 +211,17 @@
          (w0 f64 (f64-sqrt (f64/ k m)))
          (gamma f64 (f64/ (f64* 0.5 c) m)))
     (if (= (f64-gt dt 0.0) 0)
-      (return (if (= (call-leaf at-rest x0 v0 pos_eps vel_eps) 1) (call-leaf settle fixed target) 0)))
-    (if (or (= (call-leaf finite w0) 0) (= (f64-gt w0 0.0) 0) (= (call-leaf finite gamma) 0))
-      (return (call-leaf settle fixed target)))
-    (let-mv ((x f64) (v f64)) (call-leaf spring-solve x0 v0 w0 gamma k c dt)
-      (if (or (= (call-leaf at-rest x v pos_eps vel_eps) 1)
-              (= (call-leaf finite (f64+ target x)) 0) (= (call-leaf finite v) 0))
-        (return (call-leaf settle fixed target)))
-      (put-f64! fixed 0 (f64+ target x))
-      (put-f64! fixed 8 v)
-      (return 0))))
+      (if (= (call-leaf at-rest x0 v0 pos_eps vel_eps) 0) (return 0))
+      (if (and (= (call-leaf finite w0) 1) (= (f64-gt w0 0.0) 1) (= (call-leaf finite gamma) 1))
+        (let-mv ((x f64) (v f64)) (call-leaf spring-solve x0 v0 w0 gamma k c dt)
+          (let ((pos f64 (f64+ target x)))
+            (if (and (= (call-leaf at-rest x v pos_eps vel_eps) 0)
+                     (= (call-leaf finite pos) 1) (= (call-leaf finite v) 1))
+              (progn
+                (put-f64! fixed 0 pos)
+                (put-f64! fixed 8 v)
+                (return 0)))))))
+    (return (call-leaf settle fixed target))))
 
 ;; Rubber-band displacement for a drag of `offset` past an edge: odd, increasing, and always short of dim.
 (def am_anim_rubber_band ((offset f64) (dim f64) (coeff f64)) -> f64
@@ -294,8 +299,12 @@
 ;; Clear an engine. A nonzero next_gen tells a host that it has done this.
 (def am_anim_s_init ((eng (slice u8 mut))) -> i64
   (if (or (slice-null? eng) (< (len eng) 7192)) (return -1))
-  (slice-memset! eng 0 0 7192)
-  (put-u32! eng 16 1)
+  (slice-sub fixed eng 0 7192)
+  (let ((i i64 0))
+    (while (< i 7192)
+      (put-u64! fixed i 0)
+      (set! i (+ i 8))))
+  (put-u32! fixed 16 1)
   (return 0))
 
 ;; Number of running animations.
@@ -330,12 +339,13 @@
 ;; Store preset 0 to 3 in the order of the table, and the first one for any other number.
 (def am_anim_s_spring_preset ((preset i64) (cfg (slice u8 mut))) -> i64
   (if (or (slice-null? cfg) (< (len cfg) 40)) (return -1))
+  (slice-sub fixed cfg 0 40)
   (let ((i i64 (if (u< preset 4) (* preset 2) 0)))
-    (put-f64! cfg 0 (i64->f64 (at PRESETS i)))
-    (put-f64! cfg 8 (i64->f64 (at PRESETS (+ i 1))))
-    (put-f64! cfg 16 1.0)
-    (put-f64! cfg 24 0.01)
-    (put-f64! cfg 32 0.01)
+    (put-f64! fixed 0 (i64->f64 (at PRESETS i)))
+    (put-f64! fixed 8 (i64->f64 (at PRESETS (+ i 1))))
+    (put-f64! fixed 16 1.0)
+    (put-f64! fixed 24 0.01)
+    (put-f64! fixed 32 0.01)
     (return 0)))
 
 ;; Positive f64 bit patterns below 1.0 are exactly the valid rates. Do not compare a signaling NaN as a float.
@@ -345,14 +355,14 @@
 ;; Store an unbounded fling with this decay rate, or the iOS normal rate if it's invalid.
 (def am_anim_s_decay_default ((decel f64) (cfg (slice u8 mut))) -> i64
   (if (or (slice-null? cfg) (< (len cfg) 56)) (return -1))
-  (put-f64! cfg 0 (if (= (call-leaf rate-ok decel) 1) decel 0.998))
-  (put-f64! cfg 8 1.0)
-  (put-f64! cfg 16 0.0)
-  (put-f64! cfg 24 0.0)
-  (put-f64! cfg 32 400.0)
-  (put-f64! cfg 40 0.55)
-  (put! cfg 48 0)
-  (put! cfg 49 1)
+  (slice-sub fixed cfg 0 56)
+  (put-f64! fixed 0 (if (= (call-leaf rate-ok decel) 1) decel 0.998))
+  (put-f64! fixed 8 1.0)
+  (put-f64! fixed 16 0.0)
+  (put-f64! fixed 24 0.0)
+  (put-f64! fixed 32 400.0)
+  (put-f64! fixed 40 0.55)
+  (put-u16! fixed 48 256)
   (return 0))
 
 ;; Where a free fling comes to rest.
@@ -389,31 +399,35 @@
 ;; 1 when a rect is present and all six fields are finite.
 (def- rect-ok ((r (slice u8))) -> i64
   (if (or (slice-null? r) (< (len r) 24)) (return 0))
+  (slice-sub fixed r 0 24)
   (let ((i i64 0))
     (while (< i 24)
-      (if (= (bit-and (load-u32 r i) 0x7f800000) 0x7f800000) (return 0))
+      (if (= (bit-and (load-u32 fixed i) 0x7f800000) 0x7f800000) (return 0))
       (set! i (+ i 4)))
     (return 1)))
 
 ;; Interpolate one validated field. The offset chooses the coordinate, size or opacity clamp.
 (def- hero-field ((from (slice u8)) (to (slice u8)) (i i64) (frac f64)) -> f32
-  (let* ((x f64 (f32->f64 (load-f32 from i)))
-         (y f64 (f64+ x (f64* (f64- (f32->f64 (load-f32 to i)) x) frac))))
+  (slice-sub a from 0 24)
+  (slice-sub b to 0 24)
+  (let* ((x f64 (f32->f64 (load-f32 a (bit-and i 31))))
+         (y f64 (f64+ x (f64* (f64- (f32->f64 (load-f32 b (bit-and i 31))) x) frac))))
     (return (f64->f32 (f64-min (f64-max y (if (< i 8) -3.4e38 0.0)) (if (= i 20) 1.0 3.4e38))))))
 
 ;; Store the rect at `progress` from one rect to another, which a spring may overshoot by up to half. Sizes stay at or
 ;; above 0 and opacity within 0..1. Invalid inputs store zeros; invalid output views are left untouched.
 (def am_anim_s_hero_eval ((from (slice u8)) (to (slice u8)) (progress f64) (out (slice u8 mut))) -> i64
   (if (or (slice-null? out) (< (len out) 24)) (return 0))
+  (slice-sub fixed out 0 24)
   (if (or (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0) (= (call-leaf finite progress) 0))
-    (progn (put-u64! out 0 0) (put-u64! out 8 0) (put-u64! out 16 0) (return 0)))
+    (progn (put-u64! fixed 0 0) (put-u64! fixed 8 0) (put-u64! fixed 16 0) (return 0)))
   ;; Read every field before storing anything in `out`, which may overlap either input.
   (let* ((frac f64 (f64-min (f64-max progress -0.5) 1.5))
          (x f32 (call-leaf hero-field from to 0 frac)) (y f32 (call-leaf hero-field from to 4 frac))
          (w f32 (call-leaf hero-field from to 8 frac)) (h f32 (call-leaf hero-field from to 12 frac))
          (r f32 (call-leaf hero-field from to 16 frac)) (o f32 (call-leaf hero-field from to 20 frac)))
-    (put-f32! out 0 x) (put-f32! out 4 y) (put-f32! out 8 w) (put-f32! out 12 h)
-    (put-f32! out 16 r) (put-f32! out 20 o)
+    (put-f32! fixed 0 x) (put-f32! fixed 4 y) (put-f32! fixed 8 w) (put-f32! fixed 12 h)
+    (put-f32! fixed 16 r) (put-f32! fixed 20 o)
     (return 1)))
 
 ;; Store the current rect of a running hero transition. Returns 0, storing nothing, for any other handle.
@@ -431,19 +445,18 @@
 ;; 1 when a spring is finite, with positive stiffness and mass and nothing negative, and stays so per unit of mass.
 (def- spring-ok ((cfg (slice u8))) -> i64
   (if (or (slice-null? cfg) (< (len cfg) 40)) (return 0))
-  (let ((k f64 (load-f64 cfg 0))
-        (c f64 (load-f64 cfg 8))
-        (m f64 (load-f64 cfg 16))
-        (pe f64 (load-f64 cfg 24))
-        (ve f64 (load-f64 cfg 32)))
-    (if (or (= (call-leaf finite k) 0) (= (call-leaf finite c) 0) (= (call-leaf finite m) 0)
-            (= (call-leaf finite pe) 0) (= (call-leaf finite ve) 0)) (return 0))
-    (if (or (= (f64-gt k 0.0) 0) (= (f64-ge c 0.0) 0) (= (f64-gt m 0.0) 0)
-            (= (f64-ge pe 0.0) 0) (= (f64-ge ve 0.0) 0)) (return 0))
+  (slice-sub fixed cfg 0 40)
+  (let ((i i64 0))
+    (while (< i 40)
+      (let ((v f64 (load-f64 fixed i)))
+        (if (or (= (call-leaf finite v) 0) (= (f64-ge v 0.0) 0)) (return 0)))
+      (set! i (+ i 8))))
+  (let ((k f64 (load-f64 fixed 0)) (m f64 (load-f64 fixed 16)))
+    (if (or (= (f64-gt k 0.0) 0) (= (f64-gt m 0.0) 0)) (return 0))
     ;; Halve c first: c / m can overflow where c / 2m does not.
     (let ((km f64 (f64/ k m)))
       (return (if (and (= (f64-gt km 0.0) 1) (= (call-leaf finite km) 1)
-                       (= (call-leaf finite (f64/ (f64* 0.5 c) m)) 1)) 1 0)))))
+                       (= (call-leaf finite (f64/ (f64* 0.5 (load-f64 fixed 8)) m)) 1)) 1 0)))))
 
 ;; 1 when an engine is present and the three numbers are finite.
 (def- start-ok ((eng (slice u8)) (a f64) (b f64) (c f64)) -> i64
@@ -461,22 +474,25 @@
 (def am_anim_s_spring_retarget ((eng (slice u8 mut)) (h i64) (target f64)) -> i64
   (let ((off i64 (call-leaf slot-at eng h 1)))
     (if (or (< off 0) (= (call-leaf finite target) 0)) (return 0))
-    (put-f64! eng (+ off 16) target)
+    (slice-sub fixed eng 0 7192)
+    (slice-sub s fixed (+ 24 (* (bit-and h 63) 112)) 112)
+    (put-f64! s 16 target)
     (return 1)))
 
 ;; 1 when a fling's rate, speed limit and, if it has them, bounds and rubber band are valid.
 (def- decay-ok ((cfg (slice u8))) -> i64
   (if (or (slice-null? cfg) (< (len cfg) 56)) (return 0))
-  (let ((ve f64 (load-f64 cfg 8))
-        (lo f64 (load-f64 cfg 16))
-        (hi f64 (load-f64 cfg 24))
-        (dim f64 (load-f64 cfg 32))
-        (coeff f64 (load-f64 cfg 40)))
-    (if (or (= (call-leaf rate-ok (load-f64 cfg 0)) 0)
+  (slice-sub fixed cfg 0 56)
+  (let ((ve f64 (load-f64 fixed 8))
+        (lo f64 (load-f64 fixed 16))
+        (hi f64 (load-f64 fixed 24))
+        (dim f64 (load-f64 fixed 32))
+        (coeff f64 (load-f64 fixed 40)))
+    (if (or (= (call-leaf rate-ok (load-f64 fixed 0)) 0)
             (= (call-leaf finite ve) 0) (= (f64-ge ve 0.0) 0)) (return 0))
-    (if (= (at cfg 48) 0) (return 1))
+    (if (= (at fixed 48) 0) (return 1))
     (if (or (= (call-leaf finite lo) 0) (= (call-leaf finite hi) 0) (= (f64-le lo hi) 0)) (return 0))
-    (if (= (at cfg 49) 0) (return 1))
+    (if (= (at fixed 49) 0) (return 1))
     (return (if (and (= (call-leaf finite dim) 1) (= (f64-gt dim 0.0) 1)
                      (= (call-leaf finite coeff) 1) (= (f64-gt coeff 0.0) 1)) 1 0))))
 
@@ -517,11 +533,12 @@
                          (progress f64) (vel f64) (target f64) (cfg (slice u8))) -> i64
   (if (or (= (call-leaf start-ok eng progress vel target) 0) (= (call-leaf spring-ok cfg) 0)
           (= (call-leaf rect-ok from) 0) (= (call-leaf rect-ok to) 0)) (return 65535))
-  (let ((k f64 (load-f64 cfg 0))
-        (c f64 (load-f64 cfg 8))
-        (m f64 (load-f64 cfg 16))
-        (pe f64 (load-f64 cfg 24))
-        (ve f64 (load-f64 cfg 32)))
+  (slice-sub c0 cfg 0 40)
+  (let ((k f64 (load-f64 c0 0))
+        (c f64 (load-f64 c0 8))
+        (m f64 (load-f64 c0 16))
+        (pe f64 (load-f64 c0 24))
+        (ve f64 (load-f64 c0 32)))
     (if (or (= (call-leaf moderate k) 0) (= (call-leaf moderate m) 0) (= (f64-le c 1.0e18) 0)
             (= (f64-le pe 1.0e18) 0) (= (f64-le ve 1.0e18) 0)) (return 65535))
     ;; AM_ANIM_PROP_HERO_PROGRESS_Q8 is 32, and progress is always Q8.
@@ -529,7 +546,8 @@
       (if (= h 65535) (return h))
       (call-leaf keep eng h 0 from 24)
       (call-leaf keep eng h 24 to 24)
-      (slice-sub s eng (call-leaf slot-offset h) 112)
+      (slice-sub fixed eng 0 7192)
+      (slice-sub s fixed (+ 24 (* (bit-and h 63) 112)) 112)
       (put-f32! s 88 (f64->f32 k))
       (put-f32! s 92 (f64->f32 c))
       (put-f32! s 96 (f64->f32 m))
@@ -557,7 +575,8 @@
 ;; once its last record is out, so one that didn't fit reports its rest on a later tick.
 (def am_anim_s_tick ((eng (slice u8 mut)) (dt_us i64) (out (slice u8 mut))) -> i64
   (if (or (slice-null? eng) (< (len eng) 7192)) (return 0))
-  (let ((mask i64 (load-u64 eng 0))
+  (slice-sub fixed eng 0 7192)
+  (let ((mask i64 (load-u64 fixed 0))
         (dt f64 (f64-min (f64* (i64->f64 (bit-and dt_us 0xffffffff)) 1.0e-6) 60.0))
         (n i64 0))
     (if (= mask 0) (return 0))
@@ -565,30 +584,31 @@
       (let ((i i64 (ctz mask))
             (o i64 (* n 12))
             (rest i64 0))
-        (slice-sub s eng (call-leaf slot-offset i) 112)
+        (slice-sub s fixed (+ 24 (* (bit-and i 63) 112)) 112)
         (set! rest (call-leaf slot-step s dt))
         (set! mask (bit-and mask (- mask 1)))
         (if (>= rest 0)
           (cond
             ((slice-null? out) (set! n (+ n 1)))
-            ((> (+ o 12) (len out)) (set! rest 0))
+            ((or (< (len out) 12) (u> o (- (len out) 12))) (set! rest 0))
             (t
              (progn
                (slice-sub r out o 12)
                (put-u32! r 0 (load-u32 s 24))
-               (put-u32! r 4 (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))))
+               (put-u32! r 4 (bit-and (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))) 0xffffffff))
                ;; put-u32! traps on a negative number.
                (put-u32! r 8 (bit-and (call-leaf am_anim_s_to_fixed (call-leaf display-pos s) (at s 32)) 0xffffffff))
                (set! n (+ n 1))))))
-        (if (!= rest 0) (call-leaf release eng i))))
-    (put-u64! eng 8 (+ (load-u64 eng 8) 1))
+        (if (!= rest 0) (call-leaf release fixed i))))
+    (put-u64! fixed 8 (+ (load-u64 fixed 8) 1))
     (return n)))
 
 ;; am_anim_s_tick for a host that only starts springs, with the same records and result. It reaches no fling or hero
 ;; code, so the browser link drops that code. A slot of any other kind is freed without a record, as an unknown one is.
 (def am_anim_s_tick_spring ((eng (slice u8 mut)) (dt_us i64) (out (slice u8 mut))) -> i64
   (if (or (slice-null? eng) (< (len eng) 7192)) (return 0))
-  (let ((mask i64 (load-u64 eng 0))
+  (slice-sub fixed eng 0 7192)
+  (let ((mask i64 (load-u64 fixed 0))
         (dt f64 (f64-min (f64* (i64->f64 (bit-and dt_us 0xffffffff)) 1.0e-6) 60.0))
         (n i64 0))
     (if (= mask 0) (return 0))
@@ -596,7 +616,7 @@
       (let ((i i64 (ctz mask))
             (o i64 (* n 12))
             (rest i64 -1))
-        (slice-sub s eng (call-leaf slot-offset i) 112)
+        (slice-sub s fixed (+ 24 (* (bit-and i 63) 112)) 112)
         (if (= (at s 30) 1)
           (set! rest (call-leaf spring-step s (load-f64 s 40) (load-f64 s 48) (load-f64 s 56) (load-f64 s 64)
                                 (load-f64 s 72) dt)))
@@ -604,14 +624,14 @@
         (if (>= rest 0)
           (cond
             ((slice-null? out) (set! n (+ n 1)))
-            ((> (+ o 12) (len out)) (set! rest 0))
+            ((or (< (len out) 12) (u> o (- (len out) 12))) (set! rest 0))
             (t
              (progn
                (slice-sub r out o 12)
                (put-u32! r 0 (load-u32 s 24))
-               (put-u32! r 4 (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))))
+               (put-u32! r 4 (bit-and (bit-or (load-u16 s 31) (bit-or (shl rest 16) (shl i 24))) 0xffffffff))
                (put-u32! r 8 (bit-and (call-leaf am_anim_s_to_fixed (load-f64 s 0) (at s 32)) 0xffffffff))
                (set! n (+ n 1))))))
-        (if (!= rest 0) (call-leaf release eng i))))
-    (put-u64! eng 8 (+ (load-u64 eng 8) 1))
+        (if (!= rest 0) (call-leaf release fixed i))))
+    (put-u64! fixed 8 (+ (load-u64 fixed 8) 1))
     (return n)))
