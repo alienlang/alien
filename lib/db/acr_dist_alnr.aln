@@ -37,7 +37,7 @@
     dist-alnr-in-doubt
     dist-alnr-doc-put dist-alnr-vec-search dist-alnr-fts-search dist-alnr-hybrid
     dist-alnr-oracle-vec dist-alnr-oracle-fts dist-alnr-oracle-hybrid
-    dist-alnr-move dist-alnr-move-paged dist-alnr-move-recover dist-alnr-split dist-alnr-merge
+    dist-alnr-move dist-alnr-move-paged dist-alnr-move-report dist-alnr-move-recover dist-alnr-split dist-alnr-merge
     dist-alnr-promote-to dist-alnr-rejoin dist-alnr-stats dist-alnr-followers dist-alnr-wait-followers dist-alnr-reap-online
     dist-alnr-members dist-alnr-add-replica dist-alnr-remove-replica)
 
@@ -1023,32 +1023,27 @@ mk \"$2\" 1")
                      (t nil))))
       (if (or (null ns) (null nd)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
 
-  ;; One move: id, group ids of both sides and the interval.
-  (struct MoveJob (id i64) (src i64) (dst i64) (lo i64) (hi i64))
-
-  ;; Body that names job x at either side: id, lo, hi.
-  (def- job-body ((x MoveJob)) -> str (cat (dn/dan-i61 (movejob-id x)) (span (movejob-lo x) (movejob-hi x))))
   ;; Body that opens job x at one side: lo, hi, id, group of the other side.
-  (def- job-open ((x MoveJob) (peer i64)) -> str (cat (span (movejob-lo x) (movejob-hi x)) (dn/dan-i61 (movejob-id x)) (dn/dan-i61 peer)))
+  (def- job-open ((x mv/MoveJob) (peer i64)) -> str (cat (span (mv/movejob-lo x) (mv/movejob-hi x)) (dn/dan-i61 (mv/movejob-id x)) (dn/dan-i61 peer)))
 
   ;; Stream copy (or, once frozen, delta) pages of job x from rs into rd until the last page; returns the running
   ;; (pages . bytes) totals. Every page is one durable, replicated IMPORT_PAGE transaction at the destination.
-  (def- ship-pages ((s DanSess) (rs DanRoute) (rd DanRoute) (x MoveJob) (delta bool) (begin bool) (tid i64) (cur i64)
+  (def- ship-pages ((s DanSess) (rs DanRoute) (rd DanRoute) (x mv/MoveJob) (delta bool) (begin bool) (tid i64) (cur i64)
                     (limit i64) (tot (pair i64 i64))) -> (pair DanSess (res/Result (pair i64 i64) str)) !io
-    (let* ((pb (cat (span (movejob-lo x) (movejob-hi x)) (bytes-byte (if delta 1 0)) (bytes-byte tid) (dn/dan-i61 cur) (bytes-u32 limit)
-                 (bytes-byte (if begin 1 0)) (dn/dan-i61 (movejob-id x))))
+    (let* ((pb (cat (span (mv/movejob-lo x) (mv/movejob-hi x)) (bytes-byte (if delta 1 0)) (bytes-byte tid) (dn/dan-i61 cur) (bytes-u32 limit)
+                 (bytes-byte (if begin 1 0)) (dn/dan-i61 (mv/movejob-id x)) (dn/dan-i61 (mv/movejob-dst x))))
            (c (call-port s (danroute-port rs) 51 pb)) (r (cdr c)))
       (if (or (not (fx= (byte r 0) 0)) (fx< (len r) 15)) (cons (car c) (res/Err (cat "page export failed: " (str (byte r 0)))))
         (let* ((im (if (fx= (bytes-u32-at r 11) 0) (cons (car c) (bytes-byte 0))
-                     (call-port (car c) (danroute-port rd) 52 (cat (job-open x (movejob-src x)) (sub r 11 (len r))))))
+                     (call-port (car c) (danroute-port rd) 52 (cat (job-open x (mv/movejob-src x)) (sub r 11 (len r))))))
                (next (cons (fx+ (car tot) 1) (fx+ (cdr tot) (len r)))))
           (cond ((not (fx= (byte (cdr im) 0) 0)) (cons (car im) (res/Err (cat "page import failed: " (str (byte (cdr im) 0))))))
                 ((fx= (byte r 1) 1) (cons (car im) (res/Ok next)))
                 (t (ship-pages (car im) rs rd x delta nil (byte r 2) (dn/dan-rd-i61 r 3) limit next)))))))
 
   ;; What is known about a move that is being settled. dst: -1 nothing, 0 aborted and 1 committed at the destination, both held by
-  ;; a majority, 2 its id belongs to an earlier move. src: the source has thawed or dropped the interval, or was never asked for
-  ;; it. shut: the destination has forgotten the move.
+  ;; a majority, 2 its id belongs to another move there, so nothing of this one is or can come there. src: the source has thawed
+  ;; or dropped the interval, or has nothing of the move. shut: the destination has forgotten the move.
   (struct Settling (dst i64) (src bool) (shut bool))
   ;; Settling begins without any knowledge; before stage 2 the source has nothing of the move.
   (def- unsettled ((stage i64)) -> Settling (make-settling -1 (fx< stage 2) nil))
@@ -1067,26 +1062,26 @@ mk \"$2\" 1")
 
   ;; Final step once the delta landed: the destination checks that it holds the (rows . KV sum) of the frozen source and
   ;; takes ownership; then the source drops the interval, and the destination may forget the move.
-  (def- move-commit ((s DanSess) (rs DanRoute) (rd DanRoute) (x MoveJob) (want (pair i64 i64)) (tot (pair i64 i64))) -> (pair DanSess MoveEnd) !io
+  (def- move-commit ((s DanSess) (rs DanRoute) (rd DanRoute) (x mv/MoveJob) (want (pair i64 i64)) (tot (pair i64 i64))) -> (pair DanSess MoveEnd) !io
     (let* ((out (move-out (car want) (cdr want) (car tot) (cdr tot)))
-           (mc (tx-call s rd 54 (cat (job-body x) (span (car want) (cdr want))))) (st (cdr mc)))
+           (mc (tx-call s rd 54 (cat (mv/move-job-bytes x) (span (car want) (cdr want))))) (st (cdr mc)))
       (if (not (fx= st 0)) (cons (car mc) (MoveFailed (cat "commit failed: " (str st)) (if (commit-unknown-p st) 3 2) (unsettled 3) out))
-        (let ((dr (tx-call (car mc) rs 50 (job-body x))))
+        (let ((dr (tx-call (car mc) rs 50 (mv/move-job-bytes x))))
           (if (not (fx= (cdr dr) 0)) (cons (car dr) (MoveFailed (cat "drop failed: " (str (cdr dr))) 3 (make-settling 1 nil nil) out))
-            (let ((cl (tx-call (car dr) rd 74 (job-body x))))
+            (let ((cl (tx-call (car dr) rd 74 (mv/move-job-bytes x))))
               (cons (car cl) (if (fx= (cdr cl) 0) (MoveDone out) (MoveFailed (cat "close failed: " (str (cdr cl))) 3 (make-settling 1 t nil) out)))))))))
 
   ;; Reserve the incoming interval at the destination, copy pages under the source's dirty tracker while writers continue,
   ;; freeze the source (fixing its (rows . KV sum)), ship the tracked delta, then commit. A reservation refused with 3 is aborted
   ;; as well: that clears one that an older version left without a record.
-  (def- move-run ((s DanSess) (rs DanRoute) (rd DanRoute) (x MoveJob) (limit i64)) -> (pair DanSess MoveEnd) (!io !actors)
-    (let ((rv (tx-call s rd 52 (cat (job-open x (movejob-src x)) (bytes-u32 0)))))
+  (def- move-run ((s DanSess) (rs DanRoute) (rd DanRoute) (x mv/MoveJob) (limit i64)) -> (pair DanSess MoveEnd) (!io !actors)
+    (let ((rv (tx-call s rd 52 (cat (job-open x (mv/movejob-src x)) (bytes-u32 0)))))
       (if (not (fx= (cdr rv) 0)) (cons (car rv) (unsent (cat "reserve failed: " (str (cdr rv))) (if (or (fx= (cdr rv) (LOST)) (fx= (cdr rv) 3) (fx= (cdr rv) 4)) 1 0)))
         (let ((cp (ship-pages (car rv) rs rd x nil t 1 (dbt/DB-I61-MIN) limit (cons 0 0))))
           (match (cdr cp)
             ((res/Err e) (cons (car cp) (unsent e 2)))
             ((res/Ok t1)
-             (let ((fz (freeze-retry (car cp) rs (job-open x (movejob-dst x)) 2000)))
+             (let ((fz (freeze-retry (car cp) rs (job-open x (mv/movejob-dst x)) 2000)))
                (if (not (and (fx= (len (cdr fz)) 17) (fx= (byte (cdr fz) 0) 0))) (cons (car fz) (unsent (cat "freeze failed: " (str (byte (cdr fz) 0))) 2))
                  (let ((dl (ship-pages (car fz) rs rd x t nil 1 (dbt/DB-I61-MIN) limit t1)))
                    (match (cdr dl)
@@ -1097,37 +1092,48 @@ mk \"$2\" 1")
   (def- gid-call ((s DanSess) (gid i64) (op i64) (body str)) -> (pair DanSess i64) !io
     (let ((r (route-gid (dansess-routes s) gid))) (if (null r) (cons s (NOT-SENT)) (tx-call s r op body))))
 
+  ;; MIG_ABORT for the move with the name b to the primary of group gid: its status, or MOVE-USED when a majority there says that
+  ;; another move has its id.
+  (def- abort-call ((s DanSess) (gid i64) (b str)) -> (pair DanSess i64) !io
+    (let ((r (route-gid (dansess-routes s) gid)))
+      (if (null r) (cons s (NOT-SENT))
+        (let* ((c (call-port s (danroute-port r) 55 b)) (a (cdr c)) (st (byte a 0)))
+          (cons (car c) (if (and (fx= st 0) (fx= (len a) 2) (fx= (byte a 1) (mv/MOVE-USED))) (mv/MOVE-USED) st))))))
+
   ;; One round for job x of a coordinator that got as far as stage. The request to abort comes first: once a majority recorded
   ;; it, a MIG_COMMIT that is still on its way is refused. A commit counts only when the destination confirms it in a write of
-  ;; its own. What a side has confirmed is not asked again. A source that calls a move committed whose MIG_COMMIT was never sent
-  ;; means an earlier move with this id, and has nothing of this one.
-  (def- settle-round ((s DanSess) (x MoveJob) (stage i64) (k Settling)) -> (pair DanSess Settling) !io
-    (let* ((b (job-body x)) (sent (fx>= stage 3)) (d (movejob-dst x)) (known (fx>= (settling-dst k) 0))
-           (ab (if known (cons s 0) (gid-call s d 55 b))) (next (if known -1 (mv/move-settle-next (cdr ab) sent)))
+  ;; its own. What a side has confirmed is not asked again. A side where another move has the id has nothing of this one; so has
+  ;; a source that calls a move committed whose MIG_COMMIT was never sent.
+  (def- settle-round ((s DanSess) (x mv/MoveJob) (stage i64) (k Settling)) -> (pair DanSess Settling) !io
+    (let* ((b (mv/move-job-bytes x)) (sent (fx>= stage 3)) (d (mv/movejob-dst x)) (known (fx>= (settling-dst k) 0))
+           (ab (if known (cons s 0) (abort-call s d b))) (next (if known -1 (mv/move-settle-next (cdr ab) sent)))
            (ok (if (fx= next 1) (gid-call (car ab) d 54 (cat b (span -1 0))) (cons (car ab) 0)))
            (dst (cond (known (settling-dst k)) ((fx= next 2) 2) ((fx= next 1) (if (fx= (cdr ok) 0) 1 -1)) ((fx= (cdr ab) 0) 0) (t -1)))
-           (op (cond ((or (settling-src k) (fx= dst 2)) 0) ((fx= dst 1) 50) ((or (fx= dst 0) (not sent)) 55) (t 0)))
-           (sr (if (fx= op 0) (cons (car ok) -1) (gid-call (car ok) (movejob-src x) op b))) (src (or (settling-src k) (fx= dst 2) (fx= (cdr sr) 0) (and (not sent) (fx= (cdr sr) 3))))
+           (op (cond ((settling-src k) 0) ((fx= dst 1) 50) ((or (fx= dst 0) (fx= dst 2) (not sent)) 55) (t 0)))
+           (sr (cond ((fx= op 0) (cons (car ok) -1)) ((fx= op 55) (abort-call (car ok) (mv/movejob-src x) b)) (t (gid-call (car ok) (mv/movejob-src x) op b))))
+           (src (or (settling-src k) (fx= (cdr sr) 0) (and (fx= op 55) (or (fx= (cdr sr) (mv/MOVE-USED)) (and (not sent) (fx= (cdr sr) 3))))))
            (sh (if (and src (or (fx= dst 0) (fx= dst 1)) (not (settling-shut k))) (gid-call (car sr) d 74 b) (cons (car sr) -1))))
       (cons (car sh) (make-settling dst src (or (settling-shut k) (fx= dst 2) (fx= (cdr sh) 0))))))
 
   ;; Settle job x, looking for the current primaries again (every 50 ms) while something is missing. Returns 0 undone, 1 finished,
-  ;; 2 undone at the source but the destination could not be told, 3 committed but not dropped at the source, 4 the id was
-  ;; used by an earlier move and nothing was done, 5 undone and 6 finished but the destination still remembers it, -1 in doubt:
-  ;; the source keeps its freeze.
-  (def- settle ((s DanSess) (x MoveJob) (stage i64) (k Settling) (tries i64)) -> (pair DanSess i64) (!io !actors)
+  ;; 2 undone at the source but the destination could not be told, 3 committed but not dropped at the source, 5 undone and 6
+  ;; finished but the destination still remembers it, -1 in doubt: the source keeps its freeze.
+  (def- settle ((s DanSess) (x mv/MoveJob) (stage i64) (k Settling) (tries i64)) -> (pair DanSess i64) (!io !actors)
     (let* ((r (settle-round (dist-alnr-refresh s) x stage k)) (k2 (cdr r)) (d (settling-dst k2)) (src (settling-src k2)))
-      (cond ((fx= d 2) (cons (car r) 4))
-            ((and src (settling-shut k2)) (cons (car r) d))
+      (cond ((and src (settling-shut k2)) (cons (car r) (if (fx= d 1) 1 0)))
             ((fx> tries 0) (settle (pause (car r) 50) x stage k2 (fx- tries 1)))
             (t (cons (car r) (cond ((and src (fx>= d 0)) (fx+ 5 d)) (src 2) ((fx= d 1) 3) (t -1)))))))
 
+  ;; How a move that settled as end stands, "" for undone.
+  (def- end-text ((end i64)) -> str
+    (cond ((fx= end 0) "") ((fx= end 2) "undone, but the destination could not be told and may keep a reservation")
+          ((fx= end 3) "committed, but the source still holds the interval")
+          ((fx= end 5) "undone, but the destination still has a record of it") ((fx= end 6) "finished, but the destination still has a record of it") (t "in doubt")))
+  ;; True when a side refused the move because its id was used before.
+  (def- id-used-p ((why str)) -> bool (or (equal why "reserve failed: 1") (equal why "freeze failed: 1")))
   ;; Error text of a move that failed with why and settled as end.
   (def- move-why ((why str) (end i64)) -> str
-    (cat (cond ((fx= end 0) "") ((fx= end 2) "undone, but the destination could not be told and may keep a reservation: ")
-               ((fx= end 3) "committed, but the source still holds the interval: ") ((fx= end 4) "nothing was moved, the id of the move was used before: ")
-               ((fx= end 5) "undone, but the destination still has a record of it: ") (t "in doubt: "))
-      why (if (or (fx= end 0) (fx= end 4)) "" "; run dist-alnr-move-recover")))
+    (if (fx= end 0) (if (id-used-p why) (cat why ", another move has used its id") why) (cat (end-text end) ": " why "; run dist-alnr-move-recover")))
 
   ;; Cursor-paginated online move of the edge interval [lo, hi] of group src into group dst (empty or adjacent) with
   ;; pages of at most limit bytes: (rows, KV sum, pages, bytes shipped). Writers keep writing to the source during
@@ -1141,73 +1147,97 @@ mk \"$2\" 1")
       (cond
         ((or (null rs) (null rd)) (cons s2 (res/Err "unknown group")))
         ((null (move-ranges rs rd lo hi)) (cons s2 (res/Err "interval is not a movable edge")))
-        (t (move-with s2 rs rd (make-movejob 0 src dst lo hi) limit 3)))))
+        (t (move-with s2 rs rd (mv/make-movejob 0 src dst lo hi) limit 3)))))
 
   ;; Run job x0 under a new id. A side refuses an id that an earlier move has used (1); then what was begun is undone and another
   ;; id is tried. Ok means that this move has committed: MIG_COMMIT was sent, and the destination confirmed it.
-  (def- move-with ((s DanSess) (rs DanRoute) (rd DanRoute) (x0 MoveJob) (limit i64) (tries i64)) -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
-    (let* ((n (next-txid s)) (now (net/acr-monotonic-ns)) (x (movejob-with-id x0 (mv/move-new-id (cat (str (cdr n)) ":" (str now)) now))) (m (move-run (car n) rs rd x limit)))
+  (def- move-with ((s DanSess) (rs DanRoute) (rd DanRoute) (x0 mv/MoveJob) (limit i64) (tries i64)) -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
+    (let* ((n (next-txid s)) (now (net/acr-monotonic-ns)) (x (mv/movejob-with-id x0 (mv/move-new-id (cat (str (cdr n)) ":" (str now)) now))) (m (move-run (car n) rs rd x limit)))
       (match (cdr m)
         ((MoveDone v) (cons (dist-alnr-refresh (car m)) (res/Ok v)))
         ((MoveFailed why stage k v)
          (let* ((e (if (fx= stage 0) (cons (car m) 0) (settle (car m) x stage k 40))) (end (cdr e)))
            (cond ((and (fx= stage 3) (or (fx= end 1) (fx= end 6))) (cons (dist-alnr-refresh (car e)) (res/Ok v)))
-                 ((and (fx= end 0) (fx> tries 0) (or (equal why "reserve failed: 1") (equal why "freeze failed: 1"))) (move-with (car e) rs rd x0 limit (fx- tries 1)))
+                 ((and (fx= end 0) (fx> tries 0) (id-used-p why)) (move-with (car e) rs rd x0 limit (fx- tries 1)))
                  (t (cons (dist-alnr-refresh (car e)) (res/Err (move-why why end))))))))))
 
-  ;; Open moves that the primaries of rs report, each once, and how many primaries gave no answer that a majority backs. A freeze
-  ;; without a record has id 0.
-  (def- open-jobs ((s DanSess) (rs (list DanRoute)) (seen (map i64 bool)) (acc (list MoveJob)) (mute i64)) -> (tuple DanSess (list MoveJob) i64) !io
-    (if (null rs) (vec s (reverse acc) mute)
-      (let* ((c0 (call-port s (danroute-port (car rs)) 73 "")) (c (if (fx= (byte (cdr c0) 0) (LOST)) (call-port (car c0) (danroute-port (car rs)) 73 "") c0)) (r (cdr c)) (heard (and (fx= (len r) 34) (fx= (byte r 0) 0))))
-        (if (or (not heard) (fx= (byte r 1) 0)) (open-jobs (car c) (cdr rs) seen acc (if heard mute (fx+ mute 1)))
-          (let* ((id (dn/dan-rd-i61 r 2)) (g (danroute-gid (car rs))) (peer (dn/dan-rd-i61 r 26)) (from (fx= (byte r 1) (mv/MOVE-SOURCE))))
-            (if (and (fx> id 0) (has seen id)) (open-jobs (car c) (cdr rs) seen acc mute)
-              (open-jobs (car c) (cdr rs) (put seen id t)
-                (cons (make-movejob id (if from g peer) (if from peer g) (dn/dan-rd-i61 r 10) (dn/dan-rd-i61 r 18)) acc) mute)))))))
+  ;; What a recovery hears from the groups. jobs: the open moves, each once, newest first; a freeze without a record has id 0. heard: ports
+  ;; of the primaries that answered with a majority. good: their groups. named: the ports of the replicas of these groups. why: what a
+  ;; primary without a majority answered, by group. mute: the ports of those.
+  (struct Heard (jobs (list mv/MoveJob)) (heard (map i64 bool)) (good (map i64 bool)) (named (map i64 bool)) (why (map i64 str)) (mute (map i64 bool)))
+  (def- put-all ((m (map i64 bool)) (xs (list i64))) -> (map i64 bool) (if (null xs) m (put-all (put m (car xs) t) (cdr xs))))
+  ;; Ask every primary of rs for its open move. The question is a write that changes nothing: 0 says that a majority of the
+  ;; members, as this primary knows them, acknowledged it just now. A primary that is outdated or alone can't get that.
+  (def- ask-groups ((s DanSess) (rs (list DanRoute)) (seen (map str bool)) (h Heard)) -> (pair DanSess Heard) !io
+    (if (null rs) (cons s h)
+      (let* ((port (danroute-port (car rs))) (g (danroute-gid (car rs))) (c0 (call-port s port 73 "")) (c (if (fx= (byte (cdr c0) 0) (LOST)) (call-port (car c0) port 73 "") c0)) (r (cdr c)))
+        (if (not (and (fx= (len r) 34) (fx= (byte r 0) 0)))
+          (ask-groups (car c) (cdr rs) seen
+            (heard-with-why (heard-with-mute h (put (heard-mute h) port t)) (put (heard-why h) g (if (fx= (byte r 0) (LOST)) (cat "its primary at port " (str port) " gives no answer") (cat "its primary at port " (str port) " has no majority of its replicas (status " (str (byte r 0)) ")")))))
+          (let* ((mr (ctl-call port 68 (bytes-byte 1))) (m (if (null mr) nil (dec-members mr))) (role (byte r 1)) (peer (dn/dan-rd-i61 r 26)) (from (not (fx= role (mv/MOVE-DEST))))
+                 (x (mv/make-movejob (dn/dan-rd-i61 r 2) (if from g peer) (if from peer g) (dn/dan-rd-i61 r 10) (dn/dan-rd-i61 r 18))) (key (mv/move-job-bytes x))
+                 (new (and (fx> role 0) (or (fx= (mv/movejob-id x) 0) (not (has seen key))))))
+            (ask-groups (car c) (cdr rs) (if new (put seen key t) seen)
+              (make-heard (if new (cons x (heard-jobs h)) (heard-jobs h)) (put (heard-heard h) port t) (put (heard-good h) g t)
+                          (put-all (put (heard-named h) port t) (if (null m) nil (danmembers-ports m))) (heard-why h) (heard-mute h))))))))
 
-  ;; Shards that s can't ask: groups of which a replica answers but none leads, and one more when fewer of the ports are explained by
-  ;; dead replicas of the groups that answer than don't answer. sizes: group -> members that have not answered yet; dead: ports
-  ;; without an answer.
-  (def- unheard ((ports (list i64)) (rs (list DanRoute)) (sizes (map i64 i64)) (dead i64)) -> i64 !io
-    (if (null ports)
-      (leaderless (map-keys sizes) rs sizes dead 0)
-      (let ((h (dist-alnr-health (car ports))))
-        (if (null h)
-          (unheard (cdr ports) rs sizes (fx+ dead 1))
-          (let* ((g (danhealth-gid h))
-                 (m (if (has sizes g) nil (dist-alnr-members (car ports))))
-                 (left
-                   (cond
-                     ((has sizes g) (get sizes g))
-                     ((null m) 1)
-                     (t (danmembers-rf m)))))
-            (unheard (cdr ports) rs (put sizes g (fx- left 1)) dead))))))
-  ;; Count the groups of gs that have no primary in rs; n: how many so far.
-  (def- leaderless ((gs (list i64)) (rs (list DanRoute)) (sizes (map i64 i64)) (dead i64) (n i64)) -> i64
-    (if (null gs) (if (fx> dead 0) (fx+ n 1) n)
-      (let ((gone (get sizes (car gs)))) (leaderless (cdr gs) rs sizes (if (fx> gone 0) (fx- dead gone) dead) (if (null (route-gid rs (car gs))) (fx+ n 1) n)))))
+  ;; A text for each port that doesn't answer and that no group which answered names as a replica: it can belong to any group. alive:
+  ;; the groups of the ports that answer, for groups-left.
+  (def- ports-left ((ports (list i64)) (h Heard) (alive (map i64 bool)) (acc (list str))) -> (pair (map i64 bool) (list str)) !io
+    (if (null ports) (cons alive acc)
+      (let ((x (dist-alnr-health (car ports))))
+        (cond ((not (null x)) (ports-left (cdr ports) h (put alive (danhealth-gid x) t) acc))
+              ((has (heard-named h) (car ports)) (ports-left (cdr ports) h alive acc))
+              (t (ports-left (cdr ports) h alive (cons (cat "port " (str (car ports)) ": no answer, and no group that answered has it as a replica") acc)))))))
+  ;; A text for each of the groups gs that did not answer through a primary with a majority.
+  (def- groups-left ((gs (list i64)) (h Heard) (acc (list str))) -> (list str)
+    (cond ((null gs) acc) ((has (heard-good h) (car gs)) (groups-left (cdr gs) h acc))
+          (t (groups-left (cdr gs) h (cons (cat "group " (str (car gs)) ": " (get-or (heard-why h) (car gs) "none of its replicas is the primary")) acc)))))
 
-  ;; Counts (finished, undone, left) as a typed tuple.
-  (def- counts ((a i64) (b i64) (c i64)) -> (tuple i64 i64 i64) (vec a b c))
+  ;; Routes that hold keys, from primaries that answered, by their lower ends.
+  (def- by-lo ((rs (list DanRoute)) (heard (map i64 bool)) (acc (list DanRoute))) -> (list DanRoute)
+    (cond ((null rs) acc) ((or (not (has heard (danroute-port (car rs)))) (fx> (danroute-lo (car rs)) (danroute-hi (car rs)))) (by-lo (cdr rs) heard acc)) (t (by-lo (cdr rs) heard (lo-into (car rs) acc nil)))))
+  (def- lo-into ((r DanRoute) (rs (list DanRoute)) (pre (list DanRoute))) -> (list DanRoute)
+    (if (or (null rs) (fx<= (danroute-lo r) (danroute-lo (car rs)))) (rev-routes pre (cons r rs)) (lo-into r (cdr rs) (cons (car rs) pre))))
+  (def- rev-routes ((xs (list DanRoute)) (acc (list DanRoute))) -> (list DanRoute) (if (null xs) acc (rev-routes (cdr xs) (cons (car xs) acc))))
+  ;; A text for each part of the keys 0 .. end that no group of rs has or that two have: then a group is on no list, or an interval is
+  ;; lost. last: the last key looked at. The end is that of all keys or of the hash space.
+  (def- keys-left ((rs (list DanRoute)) (last i64) (acc (list str))) -> (list str)
+    (cond ((null rs) (if (or (fx= last (dbt/DB-I61-MAX)) (fx= last (fx- (dn/dan-hash-max) 1))) acc (cons (cat "keys from " (str (fx+ last 1)) " on: no group that answered has them") acc)))
+          (t (let* ((r (car rs)) (lo (danroute-lo r)) (hi (danroute-hi r)) (top (if (fx> hi last) hi last)))
+               (keys-left (cdr rs) top
+                 (cond ((and (fx< last 0) (fx<= lo 0)) acc) ((fx<= lo last) (cons (cat "keys from " (str lo) " on: group " (str (danroute-gid r)) " and another one both have them") acc))
+                       ((fx> (fx- lo 1) last) (cons (cat "keys " (str (fx+ last 1)) " to " (str (fx- lo 1)) ": no group that answered has them") acc)) (t acc)))))))
 
-  ;; Settle jobs, counting (finished, undone, left).
-  (def- settle-all ((s DanSess) (xs (list MoveJob)) (acc (tuple i64 i64 i64))) -> (pair DanSess (tuple i64 i64 i64)) (!io !actors)
+  ;; Settle jobs: (finished, undone, a text for each that is left).
+  (def- settle-all ((s DanSess) (xs (list mv/MoveJob)) (acc (tuple i64 i64 (list str)))) -> (pair DanSess (tuple i64 i64 (list str))) (!io !actors)
     (if (null xs) (cons s acc)
-      (let* ((r (if (fx= (movejob-id (car xs)) 0) (cons s -1) (settle s (car xs) 3 (unsettled 3) 4))) (e (cdr r)))
+      (let* ((x (car xs)) (old (fx= (mv/movejob-id x) 0)) (r (if old (cons s -1) (settle s x 3 (unsettled 3) 4))) (e (cdr r)))
         (settle-all (car r) (cdr xs)
-          (cond ((fx= e 1) (counts (fx+ (at acc 0) 1) (at acc 1) (at acc 2))) ((fx= e 0) (counts (at acc 0) (fx+ (at acc 1) 1) (at acc 2)))
-                (t (counts (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))))))
+          (cond ((fx= e 1) (vec (fx+ (at acc 0) 1) (at acc 1) (at acc 2))) ((fx= e 0) (vec (at acc 0) (fx+ (at acc 1) 1) (at acc 2)))
+                (t (vec (at acc 0) (at acc 1)
+                     (cons (if old (cat "group " (str (mv/movejob-src x)) ": an older version left " (str (mv/movejob-lo x)) " to " (str (mv/movejob-hi x)) " frozen without a record")
+                             (cat "move " (str (mv/movejob-id x)) " of " (str (mv/movejob-lo x)) " to " (str (mv/movejob-hi x)) " from group " (str (mv/movejob-src x)) " to group " (str (mv/movejob-dst x)) ": " (end-text e))) (at acc 2)))))))))
 
   ;; The way out after a move that is in doubt or whose coordinator died: settle every open move by the decision of its
-  ;; destination and return (finished, undone, left). left is 0 only when every shard on the port list of s has answered, backed by
-  ;; a majority of its replicas, and nothing is open any more; else it counts the moves that could not be settled and the
-  ;; shards that could not be asked. Then run it again later; an interval in doubt stays frozen until then. A move that is
-  ;; still running is undone or finished as well, and its coordinator reports that. (0, 0, 0) means that no move is open, not
-  ;; that every key has an owner.
+  ;; destination and return (finished, undone, left). left is 0 only when each group of the port list of s has answered through a
+  ;; primary, with a majority of its replicas that acknowledged the question just now, when no move is open any more, and when these
+  ;; groups have every key exactly once. dist-alnr-move-report says what is left. Then run it again later; an interval in
+  ;; doubt stays frozen until then. A move that is still running is undone or finished as well, and its coordinator reports that. A
+  ;; group without keys that is on no list, and that no other one names, can't be missed.
   (def dist-alnr-move-recover ((s DanSess)) -> (pair DanSess (tuple i64 i64 i64)) (!io !actors)
-    (let* ((s2 (dist-alnr-refresh s)) (rs (dansess-routes s2)) (o (open-jobs s2 rs (map) nil 0)) (gone (unheard (dansess-seeds s2) rs (map) 0)) (r (settle-all (at o 0) (at o 1) (counts 0 0 (fx+ (at o 2) gone)))))
-      (cons (dist-alnr-refresh (car r)) (cdr r))))
+    (let* ((r (dist-alnr-move-report s)) (x (cdr r))) (cons (car r) (vec (at x 0) (at x 1) (length (at x 2))))))
+
+  ;; xs without those in m.
+  (def- without ((xs (list i64)) (m (map i64 bool)) (acc (list i64))) -> (list i64) (cond ((null xs) (reverse acc)) ((has m (car xs)) (without (cdr xs) m acc)) (t (without (cdr xs) m (cons (car xs) acc)))))
+  ;; dist-alnr-move-recover with a text for each thing that is left: a move, a group that could not be asked, a port, or keys. A
+  ;; primary without a majority is not asked to settle anything: an outdated one can stand before the real one on the list.
+  (def dist-alnr-move-report ((s DanSess)) -> (pair DanSess (tuple i64 i64 (list str))) (!io !actors)
+    (let* ((s2 (dist-alnr-refresh s)) (a (ask-groups s2 (dansess-routes s2) (map) (make-heard nil (map) (map) (map) (map) (map)))) (h (cdr a))
+           (p (ports-left (dansess-seeds s2) h (map) nil)) (g (groups-left (map-keys (car p)) h (cdr p)))
+           (s4 (dansess-with-seeds (car a) (without (dansess-seeds s2) (heard-mute h) nil)))
+           (r (settle-all s4 (reverse (heard-jobs h)) (vec 0 0 g))) (s3 (dist-alnr-refresh (dansess-with-seeds (car r) (dansess-seeds s2)))) (x (cdr r)))
+      (cons s3 (if (null (at x 2)) (vec (at x 0) (at x 1) (keys-left (by-lo (dansess-routes s3) (heard-heard h) nil) -1 nil)) x))))
 
   ;; Move [lo, hi] of src to dst in default 256 KiB pages; returns the verified (rows . KV sum) checksum.
   (def dist-alnr-move ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !actors)

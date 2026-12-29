@@ -47,7 +47,7 @@
                "is also used in lib/db/acr_dist_alnr.aln dead-a")
           (vec "db-protocol" node "(pg/quorum-p (len (nodest-fols s)) (nodest-rf s))" "(fx> (fx* 2 (fx+ 1 (len (nodest-fols s)))) (nodest-rf s))" "quorum-p: expected 1 use")
           (vec "db-protocol" node "(pg/reply-status op status (if" "(pg/reply-status status op (if" "rep-status: expected 1 use")
-          (vec "db-protocol" node "(if (and (or (fx= op 35) (fx= op 73)) (not (quorum-p s)))" "(if (and (or (fx= op 35) (fx= op 73)) (null (nodest-fols s)))" "snap-read: expected 1 use")
+          (vec "db-protocol" node "(if (and (fx= op 35) (not (quorum-p s)))" "(if (and (fx= op 35) (null (nodest-fols s)))" "snap-read: expected 1 use")
           (vec "db-page-layout" "lib/db/pager_gap.aln" "(wb/layout-word n start)" "(fx+ (fx+ (fx+ 80 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))" "set-count: expected 1 use")
           (vec "dw-zone" "lib/dw/exec_stream.aln" "(s/DwValI64 ts-lo) (s/DwValI64 ts-hi)" "(s/DwValI64 (fx+ ts-lo 1)) (s/DwValI64 ts-hi)" "q1-zone-prune-p: expected 1 use")
           (vec "dw-zone" "lib/dw/query_dsl.aln" "(nrng (dw-zone-all-in-range (pvec-ref (c/dwstripe-zones st) key-col) 0 (fx- cap 1)))" "(nrng (dw-zone-all-in-range (pvec-ref (c/dwstripe-zones st) key-col) 0 cap))" "qdg-fast-driver: expected 1 use")
