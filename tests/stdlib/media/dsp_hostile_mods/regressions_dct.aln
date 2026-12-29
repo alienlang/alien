@@ -1,0 +1,110 @@
+;;; Bitwise DCT representation regressions: direct-index oracle, compact and materialized paths, DC and strips.
+;;; Run through dsp_hostile_test.aln so the package runner also executes these checks.
+
+(module dsp_hostile_mods.regressions_dct
+  (export reg-dct2)
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import num.dsp_core :as dc)
+  (import num.dsp_spectral :as dsx)
+
+  ;; Checks exact IEEE-754 output bits, not a tolerance or a rounded decimal rendering.
+  (def- bits? ((a f64-vec) (b f64-vec) (i i64)) -> bool
+    (cond ((fx>= i (f64-vec-len a)) (fx= (f64-vec-len a) (f64-vec-len b)))
+          ((u64= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (bits? a b (fx+ i 1)))
+          (t nil)))
+
+  ;; Independent direct-index oracle: no periodic table, phase recurrence, frame reuse or basis allocation.
+  ;; Fold lanes into the original four stripes; the last n mod 4 lanes all belong to stripe zero.
+  (def- ref-dot ((d f64-vec) (off i64) (n i64) (k i64) (i i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (if (fx>= i n) (f64+ (f64+ s0 s1) (f64+ s2 s3))
+      (let* ((q (fxmod (fx* k (fx+ (fx* 2 i) 1)) (fx* 4 n)))
+             (basis (if (fx= k 0) (f64sqrt (f64/ 1.0 (f64 n)))
+                      (f64* (f64sqrt (f64/ 2.0 (f64 n)))
+                            (mp/cos (f64* (f64 q) (f64/ (dc/dsp-pi) (f64 (fx* 2 n))))))))
+             (v (f64* basis (f64-vec-ref d (fx+ off i))))
+             (stripe (if (fx>= i (fxand n -4)) 0 (fxand i 3))))
+        (ref-dot d off n k (fx+ i 1) (if (fx= stripe 0) (f64+ s0 v) s0)
+                 (if (fx= stripe 1) (f64+ s1 v) s1) (if (fx= stripe 2) (f64+ s2 v) s2)
+                 (if (fx= stripe 3) (f64+ s3 v) s3)))))
+
+  ;; Checks every coefficient of every frame, including all four scalar-tail lengths and wrapping phases.
+  (def- check-lanes ((got f64-vec) (d f64-vec) (rows i64) (n i64) (nk i64) (j i64)) -> bool
+    (if (fx>= j (fx* rows nk)) t
+      (and (u64= (f64->bits (f64-vec-ref got j))
+                 (f64->bits (ref-dot d (fx* (fx/ j nk) n) n (fxmod j nk) 0 0.0 0.0 0.0 0.0)))
+           (check-lanes got d rows n nk (fx+ j 1)))))
+
+  ;; Varying, constant, adjacent-equal, late-changing, subnormal and mixed signed-zero frame families.
+  (def- data-loop ((d !f64-vec) (i i64) (total i64) (n i64) (kind i64)) -> !f64-vec
+    (if (fx>= i total) d
+      (let* ((r (fx/ i n)) (c (fxmod i n))
+             (v (cond ((fx= kind 1) -0.375)
+                      ((fx= kind 2) (f64/ (f64 (fx- (fxmod (fx* c 37) 127) 63)) 64.0))
+                      ((fx= kind 3) (if (fx= c (fx- n 1)) (f64 r) 0.125))
+                      ((fx= kind 4) (if (fx= (fxand i 1) 0) 5.0e-324 -5.0e-324))
+                      ((fx= kind 5) (if (fx= (fxand (fx+ r c) 1) 0) -0.0 0.0))
+                      (t (f64/ (f64 (fx- (fxmod (fx+ (fx* c 37) (fx* r 19)) 127) 63)) 64.0)))))
+        (data-loop (f64-vec-set d i v) (fx+ i 1) total n kind))))
+
+  ;; Forges a record field through an erased view, including shapes no public constructor can produce.
+  (def- (forge-put a b) ((x a) (i i64) (v b)) -> a
+    (let ((z (if (eq 0 1) (vec) x))) (put z i v)))
+
+  ;; Uses a public frame as the type witness; its constructor is intentionally not a public export.
+  (def- frames ((rows i64) (n i64) (d f64-vec)) -> dsx/DspFrames
+    (match (dsx/dsp-stft-power (f64-vec-make 1 1.0) 32 32)
+      ((res/Err e) (error e))
+      ((res/Ok f) (forge-put (forge-put (forge-put f 1 rows) 2 n) 3 d))))
+
+  ;; Both public entry points must preserve the shape and agree with the independent oracle exactly.
+  (def- check-shape ((rows i64) (n i64) (nk i64) (kind i64)) -> bool
+    (let* ((d (data-loop (f64-vec-make (fx* rows n) 0.0) 0 (fx* rows n) n kind))
+           (f (frames rows n d)))
+      (match (dsx/dsp-dct2-ortho f nk)
+        ((res/Err _) nil)
+        ((res/Ok out)
+         (and (fx= (dsx/dspframes-rows out) rows) (fx= (dsx/dspframes-cols out) nk)
+              (check-lanes (dsx/dspframes-data out) d rows n nk 0)
+              (match (dsx/dsp-mfcc-from-db f nk)
+                ((res/Err _) nil) ((res/Ok mf) (bits? (dsx/dspframes-data out) (dsx/dspframes-data mf) 0))))))))
+
+  ;; Exercises both sides of compact eligibility: 4096 lanes, four rows, and eight coefficients.
+  (def- boundaries ((kind i64)) -> bool
+    (if (fx>= kind 6) t
+      (and (check-shape 1 1 1 kind) (check-shape 3 7 7 kind)
+           (check-shape 1 63 63 kind) (check-shape 1 64 64 kind)
+           (check-shape 1 315 13 kind) (check-shape 1 316 13 kind)
+           (check-shape 1 2048 2 kind) (check-shape 1 129 3 kind) (check-shape 1 129 4 kind)
+           (check-shape 1 65 65 kind) (check-shape 2 66 64 kind) (check-shape 2 67 64 kind)
+           (check-shape 4 257 16 kind) (check-shape 5 257 16 kind)
+           (check-shape 1 586 7 kind) (check-shape 1 512 8 kind)
+           (check-shape 16 257 16 kind) (check-shape 17 257 16 kind)
+           (check-shape 16 273 15 kind) (check-shape 16 256 16 kind)
+           (check-shape 4 129 1 kind) (check-shape 3 513 8 kind)
+           (boundaries (fx+ kind 1)))))
+
+  ;; Compares exact refusal text, also when several invalid conditions compete.
+  (def- err? ((rows i64) (n i64) (d f64-vec) (nk i64) (want str)) -> bool
+    (match (dsx/dsp-dct2-ortho (frames rows n d) nk)
+      ((res/Err e) (equal e want)) ((res/Ok _) nil)))
+
+  ;; Keep original validation before all fast paths, including unused-AC/DC-only and basis-cap refusals.
+  (def- errors () -> bool
+    (let ((nan (f64-vec-make 1 (f64 "nan"))) (inf (f64-vec-make 1 (f64 "inf"))))
+      (and (err? 0 1 nan 0 "dsp: frames shape mismatch")
+           (err? 1 1 nan 0 "dsp: coefficient count must be in [1, cols]")
+           (err? 1 1 nan 1 "dsp: frames contain NaN or Inf")
+           (err? 1 1 inf 1 "dsp: frames contain NaN or Inf")
+           (err? 1 1 (f64-vec-make 1 (f64 "-inf")) 1 "dsp: frames contain NaN or Inf")
+           (err? 1 1 (f64-vec-make 0 0.0) 1 "dsp: frames shape mismatch")
+           (err? 1 7 (f64-vec-make 7 0.0) 8 "dsp: coefficient count must be in [1, cols]")
+           (err? 1 65 (f64-vec-make 65 1.7e308) 65 "dsp: numerical overflow")
+           (err? 1 65 (f64-vec-make 65 1.7e308) 1 "dsp: numerical overflow")
+           (err? 1 8193 (f64-vec-make 8193 0.0) 4096 "dsp: dct basis exceeds limit")
+           (err? 1 8388609 (f64-vec-make 8388609 0.0) 1 "dsp: dct basis exceeds limit")
+           (err? 8193 512 (f64-vec-make 4194816 0.0) 512 "dsp: work exceeds limit"))))
+
+  ;; Public regression entry: full path matrix, a real parallel strip, and exact validation ordering.
+  (def reg-dct2 () -> bool
+    (and (boundaries 0) (check-shape 64 129 128 0) (check-shape 64 129 128 2) (errors))))
