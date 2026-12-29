@@ -134,10 +134,11 @@
 (def- distinct ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) acc (distinct (cdr xs) (if (member (car xs) acc) acc (cons (car xs) acc)))))
 
-;; Prebuilt and cached daemons, the C runtime and unstaged files are not inputs, so they cannot make a build look fresh.
+;; Prebuilt and cached daemons, other files of ext/ml/ and unstaged files are not inputs, so they cannot make a build
+;; look fresh.
 (def- ignored-paths () -> (list str)
   '("build/alien_ml_rt" "build/alien-ml-rt" "ext/ml/build/alien-ml-rt" "ext/ml/build/alien-ml-rt-native"
-    "ext/ml/build/alien-ml-rt-asan" "ext/ml/rt_daemon.c" "ext/ml/rt_aln/wire/old_leaves.als" "ext/ml/kernels/gemm.aln"
+    "ext/ml/build/alien-ml-rt-asan" "ext/ml/rt_daemon.txt" "ext/ml/rt_aln/wire/old_leaves.als" "ext/ml/kernels/gemm.aln"
     "ext/ml/kernels/emit_root.als" "lib/os/x.aln" "lib/ml/notes.md" "lib/acr_mods.txt"))
 
 ;; A file that is not an input leaves the key alone when added and when edited.

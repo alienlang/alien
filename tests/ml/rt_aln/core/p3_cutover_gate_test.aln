@@ -1,0 +1,1396 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/core/p3_cutover_gate_test.aln -- Tests of tools/scripts/check-ml-phase3-cutover.aln.
+;;; Runner: alien-run
+;;;
+;;; Each fixture case changes one file in a fresh copy of a small tree in private scratch, then
+;;; compares the exit code and the exact violation line. One tree is as before the bulk deletion of
+;;; the legacy runtime and one is as after it. The tree after it has the real SDK adapters, their
+;;; Alien helpers, the shader emitters and the sdk-adapters target of ext/ml/Makefile from this checkout, so its strict
+;;; cases run the real builds.
+;;; The last cases run all modes on this checkout and compare totals with those that find and grep
+;;; give. They hold before and after the deletion.
+;;; Names of planted leaf files are built from parts, so that the checker does not take this file
+;;; for a test that needs them.
+;;; Run with: ./build/alien-run --lib-dir lib tests/ml/rt_aln/core/p3_cutover_gate_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checker under test, relative to the checkout.
+(def- tool-rel () -> str "tools/scripts/check-ml-phase3-cutover.aln")
+
+;; Walks up from dir to the checkout that holds the checker.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir (tool-rel))) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Path of a built tool, or its bare name when the checkout has no build.
+(def- built ((repo str) (nm str)) -> str !fs-ro
+  (let ((p (sh/path-join repo (cat "build/" nm)))) (if (sh/exec-p p) p nm)))
+
+;; Selects an independently compiled checker when supplied, so every negative case runs under each build mode. That
+;; one can't find the tools of this checkout from its own path. A run-bin other than "" is the runner that it must
+;; use, with the alien beside it, so that no case which writes to its tools can reach those of this checkout.
+(def- tool-with ((repo str) (run-bin str)) -> (list str) (!fs-ro !exec)
+  (let* ((bin (sh/getenv "P3_CUTOVER_GATE_BIN")) (own (equal run-bin ""))
+         (vars (list (cat "ALIEN_BIN=" (if own (built repo "alien") (sh/path-join (sh/dirname run-bin) "alien")))
+                     (cat "ALIEN_RUN_BIN=" (if own (built repo "alien-run") run-bin)))))
+    (append (if (and own (null bin)) nil (cons "env" vars))
+            (if (null bin)
+              (list (built repo "alien-run") "--lib-dir" (sh/path-join repo "lib") (sh/path-join repo (tool-rel)))
+              (list bin)))))
+
+;; The checker with the tools of this checkout.
+(def- tool-command ((repo str)) -> (list str) (!fs-ro !exec) (tool-with repo ""))
+
+;; Runs the checker and returns #(exit-code stdout stderr).
+(def- run-tool ((repo str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (append (tool-command repo) args) ""))
+
+;; Prints one outcome, with the output of the checker on a failure. Returns #(checks failures).
+(def- report ((label str) (ok bool) (r (tuple i64 str str))) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) (cons 1 0))
+    (progn
+      (print-err (cat "  [FAIL] " label ": rc=" (str (at r 0)) "\n" (at r 1) "\n" (at r 2)))
+      (cons 1 1))))
+
+;; Adds two outcomes.
+(def- plus ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64)
+  (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
+
+;; True when text has this exact line.
+(def- has-line ((text str) (line str)) -> bool (s/contains (cat "\n" text "\n") (cat "\n" line "\n")))
+
+;; Writes one file of a tree, with its parent folders.
+(def- put-file ((root str) (rel str) (body str)) -> bool (!fs !fs-ro !try)
+  (let ((p (sh/path-join root rel)))
+    (sh/mkdir-p (sh/dirname p))
+    (sh/write-atomic p body 420)))
+
+;; Writes a list of (path . body) files.
+(def- put-files ((root str) (fs (list (pair str str)))) -> bool (!fs !fs-ro !try)
+  (if (null fs)
+    t
+    (progn (put-file root (car (car fs)) (cdr (car fs))) (put-files root (cdr fs)))))
+
+;; Writes n small Alien files whose names start with prefix.
+(def- put-many ((root str) (prefix str) (n i64)) -> bool (!fs !fs-ro !try)
+  (if (fx<= n 0)
+    t
+    (progn (put-file root (cat prefix (str n) ".aln") "(def f () 1)\n") (put-many root prefix (fx- n 1)))))
+
+;; Path of a file in ext/ml/.
+(def- ext ((nm str)) -> str (cat "ext/ml/" nm))
+
+;; Path of a leaf file in ext/ml/kernels/.
+(def- leaf ((stem str)) -> str (cat (ext "kernels/") stem "_leaves" ".aln"))
+
+;; Path of the leaf build script that the deletion takes along.
+(def- lib-builder () -> str (cat (ext "build_rt_lib") "_leaves" ".aln"))
+
+;; Path of the leaf build script that stays.
+(def- fs-builder () -> str "ext/ml/kernels/build_fs_leaf_obj.aln")
+
+;; The files that stay, with 3 emitters. Bodies have distinct sizes, so a file in the wrong class
+;; changes the byte totals. Text that only mentions a leaf file is not a use of it.
+(def- kept-files () -> (list (pair str str))
+  (list (cons "Makefile" "all:\n")
+        (cons (ext "rt_metal_ops.m") "#include \"rt_metal_ops.h\"\n#import <Metal/Metal.h>\n")
+        (cons (ext "rt_metal_ops.h") "#include <stdint.h>\nextern int64_t mtl_f(int64_t n);\n")
+        (cons (ext "rt_vulkan_ops.c") "#include \"rt_vulkan_ops.h\"\n#include \"rt_vulkan_spirv.h\"\n")
+        (cons (ext "rt_vulkan_ops.h") "// rt_a.h\nextern int vk_ok(void);\n")
+        (cons (ext "rt_vulkan_spirv.h")
+              "#ifdef RT_SPV_HAVE_GEN\n#include \"rt_vulkan_spirv_gen.h\"\n#endif\nextern int spv_ok(void);\n")
+        (cons (fs-builder) "cccc")
+        (cons (ext "kernels/emit_core.aln") "e")
+        (cons (ext "kernels/emit_core_mods/emit_leaf_util.aln") "ff")
+        (cons (ext "fsm/emit_fsm.aln") "gggg")
+        (cons (ext "Makefile") "all:\n\t@true\n")
+        (cons (ext "build/rt_x.o") "skipped")
+        (cons (ext "rt_aln/README") "r")
+        (cons (ext "rt_aln/core/error.aln")
+              (cat "#!/usr/bin/env alien-run\n;; Replaces rt_x_leaves" ".aln.\n"
+                   "(module error (import sh :as rt_x_leaves)\n"
+                   "  (def f () \"see rt_x_leaves" ".aln for details\"))\n"))
+        (cons (ext "rt_aln/core/abi.als") "(def leavesque ((n i64)) -> i64 n)\n")))
+
+;; The files that the deletion takes: 5 C files and 3 leaf files.
+(def- legacy-files () -> (list (pair str str))
+  (list (cons (ext "rt_a.c") "1")
+        (cons (ext "rt_a.h") "22")
+        (cons (ext "serve/b.cpp") "4444")
+        (cons (ext "serve/c.m") "88888888")
+        (cons (ext "serve/d.mm") "1234567890123456")
+        (cons (leaf "rt_x") "a")
+        (cons (cat (ext "kernels/rt_y_leaves_b") ".aln") "bb")
+        (cons (lib-builder) "dddddddd")))
+
+;; A tree with every class, as before the deletion.
+(def- clean-tree ((root str)) -> str (!fs !fs-ro !try)
+  (put-files root (kept-files))
+  (put-files root (legacy-files))
+  root)
+
+;; Paths below dir in repo that a find expression selects.
+(def- found ((repo str) (dir str) (expr (list str))) -> (list str) !exec
+  (let ((r (sh/exec-in-dir repo nil (append (list "find" dir "-type" "f") expr) "")))
+    (if (fx= (at r 0) 0) (s/split-lines (s/trim (at r 1))) (error (cat "cannot list " dir)))))
+
+;; A clean tree with a stub for every runtime source of this checkout, which --check-rt-aln wants.
+(def- rt-tree ((repo str) (root str)) -> str (!fs !fs-ro !exec !try)
+  (put-discovered root (found repo "ext/ml/rt_aln" (list "-name" "*.al[ns]")))
+  (clean-tree root))
+
+;; Runs one mode on a tree. A want line of "" means that the tree is clean.
+(def- check-mode ((repo str) (mode str) (label str) (tree str) (want str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((r (run-tool repo (list "--root" tree mode))))
+    (report label
+            (if (equal want "")
+              (and (fx= (at r 0) 0) (s/contains (cat "\n" (at r 1)) (cat "\n[PASS] check-ml-phase3-cutover " mode)) (equal (at r 2) ""))
+              (and (fx= (at r 0) 1) (has-line (at r 2) (cat "[FAIL] " want))
+                   (if (equal mode "--strict-post-cutover")
+                     (s/contains (at r 2) "violation(s)")
+                     (has-line (at r 2) (cat "[FAIL] check-ml-phase3-cutover " mode ": 1 violation(s)")))
+                   (not (s/contains (at r 1) "[PASS]"))))
+            r)))
+
+;; Runs --check-rt-aln on a tree.
+(def- check-tree ((repo str) (label str) (tree str) (want str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (check-mode repo "--check-rt-aln" label tree want))
+
+;; Folder in which most cases plant their file.
+(def- core () -> str (ext "rt_aln/core/"))
+
+;; Cases that plant one C-family file in the runtime.
+(def- c-cases ((names (list str)) (acc (list (vec str)))) -> (list (vec str))
+  (if (null names)
+    acc
+    (let ((rel (cat (core) (car names))))
+      (c-cases (cdr names)
+               (cons (vec (cat "C-family file " (car names)) rel "int x;\n" (cat "[RT-ALN-C-FILE] " rel)) acc)))))
+
+;; A case whose source imports leaf module m.
+(def- imp ((label str) (nm str) (body str) (m str)) -> (vec str)
+  (vec label (cat (core) nm) body (cat "[RT-ALN-LEAVES-IMPORT] " (core) nm " imports " m)))
+
+;; Files that must break the check when planted: #(label path body violation).
+(def- planted-cases () -> (list (vec str))
+  (let ((u (cat (core) "u.aln")))
+    (append
+      (c-cases (list "x.c" "x.h" "x.m" "x.mm" "x.cpp" "x.C" "x.hpp" "x.cuh") nil)
+      (list
+        (imp "import of a leaf module" "u.aln" "(import rt_x_leaves :as l)\n" "rt_x_leaves")
+        (imp "import inside a module" "u.aln" "(module u (import rt_x_leaves))\n" "rt_x_leaves")
+        (imp "import by dotted name" "u.aln" "(import ml.kernels.rt_x_leaves :as l)\n" "ml.kernels.rt_x_leaves")
+        (imp "import of a split leaf module" "u.aln" "(import rt_y_leaves_b :as l)\n" "rt_y_leaves_b")
+        (imp "import of the leaf build script that stays" "u.aln" "(import ml.build_fs_leaf_obj :as b)\n"
+             "ml.build_fs_leaf_obj")
+        (imp "import from Typed Alien-S" "u.als" "(import rt_x_leaves)\n" "rt_x_leaves")
+        (imp "import through a quoted symbol" "u.aln" "(import |rt_x_leaves|)\n" "rt_x_leaves")
+        (vec "leaf file loaded by path" u (cat "(def srcs () '#((\"" (leaf "rt_x") "\" \"a\")))\n")
+             (cat "[RT-ALN-LEAVES-PATH] " u " names " (leaf "rt_x")))
+        (vec "leaf build script loaded by path" u (cat "(def f () \"" (fs-builder) "\")\n")
+             (cat "[RT-ALN-LEAVES-PATH] " u " names " (fs-builder)))
+        (vec "source that does not parse" u "(def f () 1\n"
+             (cat "[RT-ALN-PARSE] " u ": Unclosed '(' or '#(' or dangling quote"))
+        (vec "C file in a build folder of the runtime" (ext "rt_aln/build/x.c") "int x;\n"
+             (cat "[RT-ALN-C-FILE] " (ext "rt_aln/build/x.c")))
+        (vec "SDK adapter that includes a deleted header" (ext "rt_vulkan_ops.h") "# include \"../ml/rt_a.h\"\n"
+             (cat "[SDK-INCLUDE] " (ext "rt_vulkan_ops.h") " includes " (ext "rt_a.h")))
+        (vec "SDK adapter that includes a deleted header by <>" (ext "rt_metal_ops.m") "#import <rt_a.h>\n"
+             (cat "[SDK-INCLUDE] " (ext "rt_metal_ops.m") " includes " (ext "rt_a.h")))
+        (vec "emitter with the name of a leaf file" (leaf "emit_core_mods/emit_q") "q\n"
+             (cat "[EMITTER-OVERLAP] " (leaf "emit_core_mods/emit_q")))))))
+
+;; Plants each file in its own clean tree and checks the one violation it causes.
+(def- run-planted ((repo str) (work str) (cases (list (vec str))) (i i64) (acc (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (null cases)
+    acc
+    (let* ((c (car cases)) (tree (rt-tree repo (sh/path-join work (cat "p" (str i))))))
+      (put-file tree (at c 1) (at c 2))
+      (run-planted repo work (cdr cases) (fx+ i 1) (plus acc (check-tree repo (at c 0) tree (at c 3)))))))
+
+;; The clean tree, the file cap per directory, and trees without a usable runtime.
+(def- tree-cases ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((clean (rt-tree repo (sh/path-join work "clean")))
+         (cap50 (rt-tree repo (sh/path-join work "cap50")))
+         (cap51 (rt-tree repo (sh/path-join work "cap51")))
+         (link (rt-tree repo (sh/path-join work "link")))
+         (empty (sh/path-join work "empty")))
+    (put-many cap50 (ext "rt_aln/ops/m") 50)
+    (put-many cap50 (ext "rt_aln/ops/more/m") 50)
+    (put-many cap51 (ext "rt_aln/ops/m") 51)
+    (put-file empty (ext "rt_a.c") "1")
+    (sh/exec-cmd (list "ln" "-s" "../../rt_a.c" (sh/path-join link "ext/ml/rt_aln/core/x.aln")) "")
+    (plus
+      (plus (check-tree repo "clean tree" clean "")
+            (check-tree repo "50 files in a directory and 50 below it" cap50 ""))
+      (plus
+        (check-tree repo "51 files in a directory" cap51
+                    "[RT-ALN-DIR-CAP] ext/ml/rt_aln/ops has 51 files (maximum 50)")
+        (plus
+          (check-tree repo "symbolic link in the runtime" link "[SYMLINK] ext/ml/rt_aln/core/x.aln")
+          (check-tree repo "tree without a runtime" empty "[RT-ALN-EMPTY] no Alien source in ext/ml/rt_aln"))))))
+
+;; A wrong command line exits 2 and says why.
+(def- usage-case ((repo str) (label str) (args (list str)) (want str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((r (run-tool repo args)))
+    (report label (and (fx= (at r 0) 2) (s/contains (at r 2) want)) r)))
+
+;; Exact totals of the clean tree, an overlap in the report, and wrong command lines.
+(def- report-cases ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (clean-tree (sh/path-join work "report")))
+         (r (run-tool repo (list "--root" tree "--report")))
+         (want (cat "legacy_c files=5 bytes=31\nlegacy_leaves files=3 bytes=11\n"
+                    "retained_emitters files=3 bytes=7\nretained_sdk files=5 bytes=281\n"
+                    "retained_build files=1 bytes=4\n"
+                    "pure_alien_rt files=2 bytes=179\nrt_aln_other files=1 bytes=1\nother files=2 bytes=19\n"
+                    "deletion_candidates files=8 bytes=42\ntotal files=22 bytes=533\nemitter_overlaps=0\n"
+                    "sdk_leaf_dependencies=0\ncheckout_references=1\n"
+                    "[CHECKOUT-REFERENCE] ext/ml/rt_aln/core/error.aln needs rt_x_leaves" ".aln\n"
+                    "[PASS] check-ml-phase3-cutover --report: every file has one class\n"))
+         (same (run-tool repo (list "--report" "--root" tree)))
+         (over (progn (put-file tree (leaf "emit_q") "q")
+                      (run-tool repo (list "--root" tree "--report"))))
+         (none (run-tool repo (list "--root" (sh/path-join work "absent") "--report"))))
+    (plus
+      (plus (report "report gives exact totals" (and (fx= (at r 0) 0) (equal (at r 1) want)) r)
+            (report "argument order does not change the report" (equal (at r 1) (at same 1)) same))
+      (plus
+        (plus (report "report fails on an emitter overlap"
+                      (and (fx= (at over 0) 1) (has-line (at over 1) "emitter_overlaps=1")
+                           (has-line (at over 2) (cat "[FAIL] [EMITTER-OVERLAP] " (leaf "emit_q"))))
+                      over)
+              (report "report fails without ext/ml"
+                      (and (fx= (at none 0) 1) (s/contains (at none 2) "[IO] no directory ext/ml")) none))
+        (plus (usage-case repo "no mode is a usage error" (list "--root" tree) "pass at least one mode")
+              (plus (usage-case repo "unknown argument" (list "--reprot") "unknown argument: --reprot")
+                    (usage-case repo "missing value after --root" (list "--root" "--report")
+                                "missing value after --root")))))))
+
+;; Path of the SPIR-V verifier leaves below a root.
+(def- spirv-leaves () -> str (leaf "emit_vision_mods/vulkan_spirv"))
+
+;; The SPIR-V verifier leaves count as a leaf file, although an emitter folder holds them, and the
+;; report says that an adapter needs them. The emitter beside them is kept.
+(def- spirv-case ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((tree (rt-tree repo (sh/path-join work "spirv"))))
+    (put-files tree
+      (list (cons (spirv-leaves) "(def xa-src () '((def spv_as_verify_flow ((n i64)) -> i64 n) (def spv_as_verify_layout () 1)))\n")
+            (cons (ext "kernels/emit_vision_mods/emit_vulkan_spirv.aln") "e")))
+    (let ((r (run-tool repo (list "--root" tree "--report" "--check-rt-aln"))))
+      (report "SPIR-V verifier leaves are a leaf file that an adapter needs"
+              (and (fx= (at r 0) 0) (has-line (at r 1) "legacy_leaves files=4 bytes=106")
+                   (has-line (at r 1) "retained_emitters files=4 bytes=8")
+                   (has-line (at r 1) "sdk_leaf_dependencies=1")
+                   (has-line (at r 1) (cat "note: deletion candidate in an emitter folder: " (spirv-leaves)))
+                   (has-line (at r 1) (cat "note: deletion candidate defines 2 functions of the SDK adapters: "
+                                           (spirv-leaves))))
+              r))))
+
+;; Source of a function that returns the string x.
+(def- quotes ((x str)) -> str (cat "(def f () \"" x "\")\n"))
+
+;; Adds one test of each class to a clean tree. Two folders hold a test with the same name.
+(def- test-tree ((root str)) -> str (!fs !fs-ro !try)
+  (clean-tree root)
+  (put-files root
+    (list (cons "lib/ml/bridge.aln" (quotes (leaf "rt_x")))
+          (cons "tests/ml/a_test.aln" (quotes (cat "cp " (leaf "rt_x") " $1")))
+          (cons "tests/ml/d/help.aln" (cat "(def f () '#(\"kernels/rt_y_leaves_b" ".aln\"))\n"))
+          (cons "tests/ml/b_test.aln" "(import c_mid :as c)\n")
+          (cons "tests/ml/c_mid.aln" "(module c_mid (import help :as h))\n")
+          (cons "tests/ml/imp_test.aln" "(import ml.kernels.rt_x_leaves :as l)\n")
+          (cons "tests/ml/script_test.aln" (quotes (lib-builder)))
+          (cons "tests/ml/builder_test.aln" (quotes (fs-builder)))
+          (cons "tests/ml/gen.py" (cat "open('" (leaf "rt_x") "')\n"))
+          (cons "tests/ml/split_test.aln" (cat "(import emit_core :as e)\n" (quotes (cat "rt_x_leaves" ".aln"))))
+          (cons "tests/ml/e/twin.aln" (quotes (cat "rt_x_leaves" ".aln")))
+          (cons "tests/ml/g/twin.aln" "(def f () 1)\n")
+          (cons "tests/ml/run_all.aln" (cat (quotes "a_test") (quotes (cat "rt_x_leaves" ".aln"))))
+          (cons "tests/ml/README.md" (cat "Reads rt_x_leaves" ".aln.\n"))
+          (cons "tests/ml/c_test.aln" (quotes "#include \\\"rt_a.h\\\""))
+          (cons "tests/ml/obj_test.aln" (quotes "rt_x_leaves.o"))
+          (cons "tests/ml/bridge_test.aln" "(import ml.bridge :as b)\n")
+          (cons "tests/ml/sdk_test.aln" (quotes (ext "rt_vulkan_ops.h")))
+          (cons "tests/ml/own_test.aln" (cat ";; Replaces rt_x_leaves" ".aln.\n" (quotes "/tmp/new_leaves.aln")))))
+  root)
+
+;; The class and dangling lines that --check-tests prints for the test tree.
+(def- test-lines () -> str
+  (cat "companions files=9 bytes=353\ntests_total files=18 bytes=671\ndangling_references=1\n"
+       "companion_delete tests/ml/a_test.aln\ncompanion_delete tests/ml/b_test.aln\n"
+       "companion_delete tests/ml/c_mid.aln\ncompanion_delete tests/ml/d/help.aln\n"
+       "companion_delete tests/ml/e/twin.aln\ncompanion_delete tests/ml/gen.py\n"
+       "companion_delete tests/ml/imp_test.aln\ncompanion_delete tests/ml/script_test.aln\n"
+       "companion_edit tests/ml/README.md\ncompanion_edit tests/ml/run_all.aln\n"
+       "companion_split tests/ml/split_test.aln\nlegacy_c_tests tests/ml/c_test.aln\n"
+       "review tests/ml/bridge_test.aln\nreview tests/ml/obj_test.aln\n"
+       "dangling tests/ml/run_all.aln names tests/ml/a_test.aln\n"
+       "[PASS] check-ml-phase3-cutover --check-tests: every test has one class\n"))
+
+;; Runs --check-tests on a copy of the test tree with one more file.
+(def- tests-planted ((repo str) (work str) (nm str) (label str) (body str) (want str))
+  -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((tree (test-tree (sh/path-join work nm))))
+    (put-file tree "tests/ml/new_test.aln" body)
+    (check-mode repo "--check-tests" label tree want)))
+
+;; Source of a test helper that writes the module nm when it runs, in one of 3 forms. The name is an argument, so that the
+;; checker takes this file for no generator.
+(def- generator ((form str) (nm str)) -> str
+  (let ((file (cat nm ".aln")) (head "(import sh :as sh)\n(def f ((dir str)) !fs "))
+    (cond
+      ((equal form "direct") (cat head "(write-file (sh/path-join dir \"" file "\") \"(def g () 1)\"))\n"))
+      ((equal form "bound") (cat head "(let ((p (cat dir \"/\" \"" file "\"))) (sh/write-atomic p \"(def g () 1)\" 420)))\n"))
+      (t (cat head "(print (sh/path-join dir \"" file "\")))\n")))))
+
+;; Helpers beside or above an importer in tests/ml/: #(label form module-written importer module-imported ok).
+(def- generator-rows () -> (list (tuple str str str str str bool))
+  (let ((new (cat "w99" "_leaves")) (gone (cat "ad_cupti" "_leaves")) (rt (cat "rt_w99" "_leaves")) (u "tests/ml/gen/use.aln"))
+    (list
+      (vec "a module that a helper beside the test writes" "direct" new u new t)
+      (vec "a module that a helper writes to a path in a variable" "bound" new u new t)
+      (vec "a module that a helper above the test writes" "direct" new "tests/ml/gen/drivers/use.aln" new t)
+      (vec "a module that a helper writes, with a name like those of the runtime leaves" "direct" rt u rt t)
+      (vec "a module that only a helper in another folder writes" "direct" new "tests/ml/gen2/use.aln" new nil)
+      (vec "a module that a helper names but does not write" "named" new u new nil)
+      (vec "a module that no helper writes, beside a helper that writes another" "direct" new u (cat "w98" "_leaves") nil)
+      (vec "a dotted module name, which a generated file can't have" "direct" new u (cat "ml.kernels." new) nil)
+      (vec "a deleted module, although a helper writes one with its name" "direct" gone u gone nil))))
+
+;; Runs --check-tests on each row. When the import is not ok, it must fail, and nothing but such an import may.
+(def- generator-cases ((repo str) (work str) (rows (list (tuple str str str str str bool))) (i i64) (acc (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (null rows)
+    acc
+    (let* ((c (car rows)) (tree (test-tree (sh/path-join work (cat "gen" (str i))))) (nm (at c 4)))
+      (put-file tree "tests/ml/gen/driver_build.aln" (generator (at c 1) (at c 2)))
+      (put-file tree (at c 3) (cat "(import " nm " :as l)\n"))
+      (let* ((r (run-tool repo (list "--root" tree "--check-tests"))) (want (cat "[FAIL] [TEST-DANGLING] " (at c 3) " needs " nm ", which does not exist")))
+        (generator-cases repo work (cdr rows) (fx+ i 1)
+          (plus acc (report (cat "generated modules: " (at c 0))
+                            (if (at c 5)
+                              (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                              (and (fx= (at r 0) 1) (has-line (at r 2) want))) r)))))))
+
+;; Classes of tests, imports of two files with one name, and tests that need a missing leaf source.
+(def- test-cases ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((r (run-tool repo (list "--root" (test-tree (sh/path-join work "tests")) "--check-tests")))
+         (twin (test-tree (sh/path-join work "twin")))
+         (tw (progn (put-file twin "tests/ml/new_test.aln" "(import twin)\n")
+                    (run-tool repo (list "--root" twin "--check-tests"))))
+         (dang "[TEST-DANGLING] tests/ml/new_test.aln needs "))
+    (plus
+      (plus (report "each test gets its class" (and (fx= (at r 0) 0) (s/ends-with (at r 1) (test-lines))) r)
+            (report "an import of a shared name counts for each file with it"
+                    (has-line (at tw 1) "companion_delete tests/ml/new_test.aln") tw))
+      (plus
+        (plus (tests-planted repo work "t1" "test names a leaf source that does not exist"
+                             (quotes (leaf "rt_gone")) (cat dang "rt_gone_leaves" ".aln, which does not exist"))
+              (tests-planted repo work "t2" "test imports a leaf module that does not exist"
+                             "(import rt_gone_leaves :as g)\n" (cat dang "rt_gone_leaves, which does not exist")))
+        (plus (tests-planted repo work "t3" "test that does not parse" "(def f () 1\n"
+                             "[TEST-PARSE] tests/ml/new_test.aln: Unclosed '(' or '#(' or dangling quote")
+              (check-mode repo "--check-tests" "tree without tests/ml" (clean-tree (sh/path-join work "t4"))
+                          "[IO] cannot list tests/ml (error -2)"))))))
+
+;; Source of a module with one function, named after its file.
+(def- stub-module ((rel str)) -> str
+  (let ((nm (sh/basename rel)))
+    (cat "(module " (sub nm 0 (fx- (len nm) 4)) " (export f) (def f () -> i64 1))\n")))
+
+;; Writes independent fixture paths discovered from repo; .als files get valid Typed Alien-S stubs.
+(def- put-discovered ((root str) (rels (list str))) -> bool (!fs !fs-ro !try)
+  (if (null rels) t
+    (let ((rel (car rels)))
+      (put-file root rel
+                (if (s/ends-with rel ".als") "(def f ((n i64)) -> i64 (return n))\n" (stub-module rel)))
+      (put-discovered root (cdr rels)))))
+
+;; The runtime source that is Typed Alien-S although its suffix is .aln.
+(def- bridge-storage () -> str (ext "rt_aln/bridge/libalien_ml_rt_storage.aln"))
+
+;; The files that the SDK build reads, taken from this checkout.
+(def- sdk-inputs () -> (list str)
+  (list "rt_metal_ops.m" "rt_metal_ops.h" "rt_vulkan_ops.c" "rt_vulkan_ops.h" "rt_vulkan_spirv.h"
+        "rt_aln/core/vulkan_as_helpers.als" "rt_aln/core/metal_as_helpers.als" "kernels/TOPIC-FOLDERS"
+        "kernels/emit_shaders_cli.aln" "kernels/emit_llm_mods/emit_ml_ptx_path.aln" "kernels/emit_llm_mods/emit_metal_msl.aln"
+        "kernels/emit_vision_mods/emit_vulkan_spirv.aln" "kernels/emit_vision_mods/emit_vulkan_spirv_core.aln"))
+
+;; Copies those files from repo.
+(def- put-real ((repo str) (root str) (names (list str))) -> bool (!fs !fs-ro !try)
+  (if (null names) t
+    (progn (put-file root (ext (car names)) (read-file (sh/path-join repo (ext (car names)))))
+           (put-real repo root (cdr names)))))
+
+;; Copies files from repo, by their paths from its top.
+(def- put-same ((repo str) (root str) (rels (list str))) -> bool (!fs !fs-ro !try)
+  (if (null rels) t
+    (progn (put-file root (car rels) (read-file (sh/path-join repo (car rels)))) (put-same repo root (cdr rels)))))
+
+;; The real ext/ml/Makefile without its other targets, which still name files that the deletion takes: the variables at
+;; its top and the whole sdk-adapters section at its end.
+(def- sdk-makefile ((repo str)) -> str !fs-ro
+  (let* ((src (read-file (sh/path-join repo (ext "Makefile")))) (top (string-find src "\nW4_FLAGS := " 0))
+         (from (string-find src "\n# The SDK adapters that stay" 0)))
+    (if (or (fx< top 0) (fx< from top) (not (s/contains (sub src from (len src)) "\nsdk-adapters: $(SDK_LIBS)\n")))
+      (error "ext/ml/Makefile no longer has its sdk-adapters section at the end")
+      (cat (sub src 0 top) "\n" (sub src from (len src))))))
+
+;; What --check-rt-aln prints before the path of a runtime file that its manifest does not list.
+(def- unlisted-note () -> str "note: not in the runtime manifest, which --strict-post-cutover requires: ")
+
+;; The runtime files of this checkout that the manifest does not list yet. Strict mode rejects them, so the tree after
+;; the deletion leaves them out. A change that adds a runtime file therefore can't break this test.
+(def- unlisted ((repo str)) -> (list str) (!fs-ro !exec)
+  (let ((pre (unlisted-note)))
+    (foldl (lambda ((acc (list str)) (l str)) -> (list str) (if (s/starts-with l pre) (cons (sub l (len pre) (len l)) acc) acc))
+           nil (s/split-lines (at (run-tool repo (list "--root" repo "--check-rt-aln")) 1)))))
+
+;; A valid post-cutover tree has the real emitters, every listed runtime source, SDK adapters, tests, and docs.
+(def- post-tree ((repo str) (root str)) -> str (!fs !fs-ro !exec !try)
+  (put-files root (kept-files))
+  (sh/exec-cmd (list "rm" (sh/path-join root (ext "kernels/emit_core.aln"))
+                    (sh/path-join root (ext "kernels/emit_core_mods/emit_leaf_util.aln"))
+                    (sh/path-join root (ext "fsm/emit_fsm.aln"))
+                    (sh/path-join root (ext "rt_aln/README"))
+                    (sh/path-join root (ext "rt_aln/core/error.aln"))
+                    (sh/path-join root (ext "rt_aln/core/abi.als"))) "")
+  (put-discovered root (found repo "ext/ml" (list "-name" "emit_*.aln")))
+  (let ((skip (unlisted repo)))
+    (put-discovered root
+      (foldl (lambda ((acc (list str)) (rel str)) -> (list str) (if (member rel skip) acc (cons rel acc)))
+             nil (found repo "ext/ml/rt_aln" (list "-name" "*.al[ns]")))))
+  (put-real repo root (sdk-inputs))
+  (put-same repo root (list "lib/sh.aln" "lib/str.aln" (bridge-storage)))
+  (put-files root
+    (list (cons (ext "Makefile") (sdk-makefile repo))
+          (cons (fs-builder) "(def f () 1)\n")
+          (cons (ext "kernels/emit_ptx_common.aln")
+                "(module emit_ptx_common (export c-escape-ptx) (def c-escape-ptx ((ptx str) (sym str)) -> str ptx))\n")
+          (cons (ext "kernels/emit_core_mods/emit_cublaslt_fp8_ptx.aln")
+                (cat "(module emit_cublaslt_fp8_ptx (import emit_ptx_common :as pc) (export f)\n"
+                     "  (def f ((p str)) -> str (pc/c-escape-ptx p \"s\")))\n"))
+          (cons (ext "dw_gpu/ok.aln") "(def f () 1)\n")
+          (cons "tests/ml/ok_test.aln" (cat (quotes (fs-builder)) (quotes "/tmp/new_leaves.aln") (quotes (ext "w.c"))))
+          (cons "tests/ml/rt_aln/ok_test.aln" (quotes (ext "rt_vulkan_ops.h")))
+          (cons "docs/ok.md" (cat "[a](../" (ext "rt_vulkan_ops.h") "#L1)\n"
+                                 "[dir](../" (ext "dw_gpu/") ")\n"
+                                 "[dir2](../" (ext "dw_gpu") ")\n"
+                                 "[c](<../tests/ml/ok_test.aln> \"t\").\n"))))
+  root)
+
+;; Changes that must break the strict check: #(label path body violation). A body of nil deletes the
+;; file.
+(def- strict-cases () -> (list (vec any))
+  (let ((left "left in ext/ml/, first ")
+        (gone ", which does not exist")
+        (t1 "tests/ml/new_test.aln")
+        (t2 "tests/ml/rt_aln/new_test.aln")
+        (emit (ext "kernels/emit_ptx_common.aln")))
+    (list
+      (vec "one stray C file" (ext "rt_a.c") "1" (cat "[LEGACY-C] 1 C files " left (ext "rt_a.c")))
+      (vec "one stray header in a folder" (ext "serve/x.hpp") "1" (cat "[LEGACY-C] 1 C files " left (ext "serve/x.hpp")))
+      (vec "one stray leaf file" (leaf "rt_x") "1" (cat "[LEGACY-LEAVES] 1 leaf files " left (leaf "rt_x")))
+      (vec "one stray leaf build script" (lib-builder) "1" (cat "[LEGACY-LEAVES] 1 leaf files " left (lib-builder)))
+      (vec "one leaf file moved into the runtime" (ext "rt_aln/core/q_leaves_b.aln") "(def f () 1)\n"
+           (cat "[LEGACY-LEAVES] 1 leaf files " left (ext "rt_aln/core/q_leaves_b.aln")))
+      (vec "one missing emitter" emit nil (cat "[RETAINED-LOST] " emit " is missing or empty"))
+      (vec "one empty emitter" emit "" (cat "[RETAINED-LOST] " emit " is missing or empty"))
+      (vec "one emitter too many" (ext "kernels/emit_new.aln") "1"
+           (cat "[EMITTER-UNEXPECTED] " (ext "kernels/emit_new.aln")))
+      (vec "one missing SDK adapter" (ext "rt_metal_ops.m") nil
+           (cat "[RETAINED-LOST] " (ext "rt_metal_ops.m") " is missing or empty"))
+      (vec "one empty SDK header" (ext "rt_vulkan_spirv.h") ""
+           (cat "[RETAINED-LOST] " (ext "rt_vulkan_spirv.h") " is missing or empty"))
+      (vec "the leaf build script that stays is missing" (fs-builder) nil
+           (cat "[RETAINED-LOST] " (fs-builder) " is missing or empty"))
+      (vec "a test names a deleted leaf file by path" t1 (quotes (leaf "rt_x"))
+           (cat "[TEST-DANGLING] " t1 " needs rt_x_leaves" ".aln" gone))
+      (vec "a test names a deleted leaf file by its bare name" t1 (quotes (cat "rt_x_leaves" ".aln"))
+           (cat "[TEST-DANGLING] " t1 " needs rt_x_leaves" ".aln" gone))
+      (vec "a test imports a deleted leaf module" t1 "(import ml.kernels.rt_x_leaves :as l)\n"
+           (cat "[TEST-DANGLING] " t1 " needs ml.kernels.rt_x_leaves" gone))
+      (vec "a test of the runtime names a deleted header" t2 (quotes (ext "rt_a.h"))
+           (cat "[TEST-DANGLING] " t2 " needs rt_a.h" gone))
+      (vec "a document links to a deleted header" "docs/d/new.md" (cat "[x](../../" (ext "rt_a.h") "#L7)\n")
+           (cat "[DOC-LINK] docs/d/new.md links to " (ext "rt_a.h") gone))
+      (vec "a document links to a deleted test" "docs/new.md" "[`x`](../tests/ml/a_test.aln)\n"
+           (cat "[DOC-LINK] docs/new.md links to tests/ml/a_test.aln" gone))
+      (vec "a document in ext/ml/ links to its neighbor" (ext "README.md") "[x](rt\\_a.h \"t\")\n"
+           (cat "[DOC-LINK] " (ext "README.md") " links to " (ext "rt_a.h") gone))
+      (vec "a root document links by reference" "AGENTS.md" (cat "[x][y]\n\n[y]: <" (ext "rt_a.h") ">\n")
+           (cat "[DOC-LINK] AGENTS.md links to " (ext "rt_a.h") gone))
+      (vec "a document links by HTML attribute" "docs/new.md" (cat "<a href=\"/" (ext "rt_a.h") "?x\">x</a>\n")
+           (cat "[DOC-LINK] docs/new.md links to " (ext "rt_a.h") gone))
+      (vec "a test that does not parse" t1 "(def f () 1\n"
+           (cat "[TEST-PARSE] " t1 ": Unclosed '(' or '#(' or dangling quote")))))
+
+;; The strict changes in the form of the later cases, each with the whole violation line.
+(def- strict-as-cases ((cases (list (vec any))) (acc (list (vec str)))) -> (list (vec str))
+  (if (null cases)
+    (reverse acc)
+    (let ((c (car cases)))
+      (strict-as-cases (cdr cases)
+        (cons (vec (cat "strict: " (at c 0)) (if (null (at c 2)) "rm" "put") (at c 1) (or (at c 2) "")
+                   (cat (at c 3) "\n") "--strict-post-cutover") acc)))))
+
+;; The strict check on the trees as before and after the deletion. The clean tree has 3 emitters.
+(def- strict-trees ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((post (post-tree repo (sh/path-join work "post")))
+         (pre (run-tool repo (list "--root" (test-tree (sh/path-join work "pre")) "--strict-post-cutover")))
+         (one (run-tool repo (list "--root" post "--strict-post-cutover")))
+         (want (cat "[PASS] check-ml-phase3-cutover --strict-post-cutover: 0 legacy C files, 0 leaf files, 289 emitters,"
+                    " 5 SDK adapter files, build_fs_leaf_obj.aln, 0 dangling test references, 0 dead links in 1 documents; real"
+                    " builds: 2 Makefiles parsed, "))
+         (cases (run-cases repo work post "strict-" (strict-as-cases (strict-cases) nil))))
+    (plus
+      (plus cases
+            (report "strict: the tree after the deletion passes" (and (fx= (at one 0) 0) (s/starts-with (at one 1) want)) one))
+      (report "strict: the tree before the deletion fails with the number of files left"
+                (and (fx= (at pre 0) 1) (equal (at pre 1) "")
+                     (has-line (at pre 2) (cat "[FAIL] [LEGACY-C] 5 C files left in ext/ml/, first " (ext "rt_a.c")))
+                     (has-line (at pre 2) (cat "[FAIL] [LEGACY-LEAVES] 3 leaf files left in ext/ml/, first " (lib-builder)))
+                     (s/contains (at pre 2) "violation(s)"))
+                pre))))
+
+;; Builds a deleted leaf name from parts; the regression suite itself must not depend on that source.
+(def- inventory-leaf () -> str (cat "ad_cupti" "_leaves" ".aln"))
+
+;; Builds a known deleted C basename without making this suite a caller of it.
+(def- inventory-c () -> str (cat "rt_" "ops.h"))
+
+;; H1-H3 and M1-M8 cases: #(label action path body expected-fragment mode). Each gets an isolated post tree.
+(def- r2-cases () -> (list (vec str))
+  (let ((strict "--strict-post-cutover") (emit (ext "kernels/emit_ptx_common.aln")))
+    (list
+      (vec "H1: deleted replacement runtime" "rm-dir" (ext "rt_aln") "" "[RT-ALN-EMPTY]" strict)
+      (vec "H1: empty replacement runtime" "empty-dir" (ext "rt_aln") "" "[MIN-FILES] ext/ml/rt_aln" strict)
+      (vec "H1: a required runtime file cannot be dropped" "rm" (ext "rt_aln/core/exact_f32_parse.aln") ""
+           "[RETAINED-LOST] ext/ml/rt_aln/core/exact_f32_parse.aln" strict)
+      (vec "M1: a runtime file in a topic folder cannot be dropped" "rm" (ext "rt_aln/cpu/simd/simd_v512_fft.als") ""
+           "[RETAINED-LOST] ext/ml/rt_aln/cpu/simd/simd_v512_fft.als" strict)
+      (vec "M1: a Typed Alien-S source with the suffix .aln is compiled as such" "put" (bridge-storage)
+           "(static-i64 root 0 :atomic)\n(def f () -> i64 (return (static-atomic-load-acq gone)))\n"
+           (cat "[ALIEN-CHECK] " (bridge-storage) ": ") strict)
+      (vec "H1: deleted vulkan_as_helpers.als" "rm" (ext "rt_aln/core/vulkan_as_helpers.als") ""
+           "[RETAINED-LOST] ext/ml/rt_aln/core/vulkan_as_helpers.als" strict)
+      (vec "H1: deleted metal_as_helpers.als" "rm" (ext "rt_aln/core/metal_as_helpers.als") ""
+           "[RETAINED-LOST] ext/ml/rt_aln/core/metal_as_helpers.als" strict)
+      (vec "H1: deleted root Makefile" "rm" "Makefile" "" "[RETAINED-LOST] Makefile" strict)
+      (vec "H1: deleted ext/ml/Makefile" "rm" (ext "Makefile") "" "[RETAINED-LOST] ext/ml/Makefile" strict)
+      (vec "H2: hollowed emit_ptx_common drops c-escape-ptx" "put" (ext "kernels/emit_ptx_common.aln")
+           "(module emit_ptx_common (export other) (def other ((x i64)) -> i64 x))\n" "[ALIEN-CHECK]" strict)
+      (vec "H2: invalid Typed Alien-S helper" "put" (ext "rt_aln/core/vulkan_as_helpers.als")
+           "(def f ((n i64)) -> i64 n)\n" "[ALIEN-CHECK]" strict)
+      (vec "H2: corrupted SDK C file fails the SDK build" "put" (ext "rt_vulkan_ops.c") "!\n" "[SDK-BUILD]" strict)
+      (vec "H2: corrupted ext/ml/Makefile fails make -n" "put" (ext "Makefile") "!\n" "[MAKE-CHECK]" strict)
+      (vec "H3: SDK #include of missing rt_gone.h" "put" (ext "rt_vulkan_ops.c")
+           "#include \"rt_gone.h\"\nextern int vk_f(void);\n" "[SDK-INCLUDE]" strict)
+      (vec "H3: Makefile uses deleted *_leaves.aln glob" "put" "Makefile" "all:\n\t@ls ext/ml/*_leaves.aln\n"
+           "[CHECKOUT-REFERENCE] Makefile uses deleted *_leaves.aln glob" strict)
+      (vec "H3: Makefile references deleted leaf .o target" "put" "Makefile"
+           (cat "all: ext/ml/build/" (sub (inventory-leaf) 0 (fx- (len (inventory-leaf)) 4)) ".o\n")
+           "[CHECKOUT-REFERENCE] Makefile needs" strict)
+      (vec "H3: leaf file in rt_core_mods is rejected" "put"
+           (cat (ext "kernels/rt_core_mods/foo") "_leaves" ".aln") "(def f () 1)\n" "[LEGACY-LEAVES]" strict)
+      (vec "H4: href with spaces around equals" "put" "docs/new.md"
+           (cat "<a href = \"/" (ext "gone.h") "\">x</a>\n")
+           (cat "[DOC-LINK] docs/new.md links to " (ext "gone.h")) strict)
+      (vec "H4: unquoted href attribute" "put" "docs/new.md"
+           (cat "<a href=../" (ext "gone.h") ">x</a>\n")
+           (cat "[DOC-LINK] docs/new.md links to " (ext "gone.h")) strict)
+      (vec "H4: multi-line Markdown link target" "put" "docs/new.md"
+           (cat "[x](\n  ../" (ext "gone.h") "\n)\n")
+           (cat "[DOC-LINK] docs/new.md links to " (ext "gone.h")) strict)
+      (vec "M1: disallowed .c.in file under ext/ml/" "put" (ext "x.c.in") "int x;\n" "[UNEXPECTED-EXT-ML]" strict)
+      (vec "M1: disallowed .c.orig file under ext/ml/" "put" (ext "x.c.orig") "int x;\n" "[UNEXPECTED-EXT-ML]" strict)
+      (vec "M1: disallowed .c~ file under ext/ml/" "put" (ext "x.c~") "int x;\n" "[UNEXPECTED-EXT-ML]" strict)
+      (vec "M1: disallowed .aln.txt file under ext/ml/" "put" (ext "x.aln.txt") "x\n" "[UNEXPECTED-EXT-ML]" strict)
+      (vec "M1: numbered leaf file with digit suffix" "put" (cat (ext "rt_lea") "ves" "2.aln") "(def f () 1)\n"
+           "[LEGACY-LEAVES]" strict)
+      (vec "H1: runtime parse failure in strict" "put" (ext "rt_aln/core/error.aln") "(def f () 1\n" "[RT-ALN-PARSE]" strict)
+      (vec "H1: runtime still imports deleted leaves" "put" (ext "rt_aln/core/error.aln")
+           (cat "(import " (sub (inventory-leaf) 0 (fx- (len (inventory-leaf)) 4)) ")\n") "[RT-ALN-LEAVES-IMPORT]" strict)
+      (vec "H1: deleted tests directory" "rm-dir" "tests/ml" "" "[REQUIRED-DIR] tests/ml" strict)
+      (vec "H1: empty tests directory" "empty-dir" "tests/ml" "" "[MIN-FILES] tests/ml" strict)
+      (vec "H1: deleted docs directory" "rm-dir" "docs" "" "[REQUIRED-DIR] docs" strict)
+      (vec "H1: empty docs directory" "empty-dir" "docs" "" "[MIN-FILES] docs" strict)
+      (vec "H1: symlinked tests directory" "symlink-dir" "tests/ml" "" "[REQUIRED-DIR] tests/ml" strict)
+      (vec "H1: symlinked docs directory" "symlink-dir" "docs" "" "[REQUIRED-DIR] docs" strict)
+      (vec "H2: real emitter replaced by one-byte fake" "swap" emit "1" (cat "[RETAINED-LOST] " emit) strict)
+      (vec "H2: retained emitter is one-byte placeholder" "put" emit "1" "[RETAINED-INVALID]" strict)
+      (vec "H2: retained emitter is malformed" "put" emit "(def f () 1\n" "[RETAINED-INVALID]" strict)
+      (vec "H3: root Makefile includes deleted input" "put" "Makefile" (cat "include ext/ml/kernels/" (inventory-c) "\n")
+           "[CHECKOUT-REFERENCE] Makefile needs" strict)
+      (vec "H3: ML Makefile includes deleted input" "put" (ext "Makefile") (cat "include kernels/" (inventory-c) "\n")
+           "[CHECKOUT-REFERENCE] ext/ml/Makefile needs" strict)
+      (vec "H3: workflow refers to deleted input" "put" ".github/workflows/ml.yml" (cat "run: cat ext/ml/kernels/" (inventory-c) "\n")
+           "[CHECKOUT-REFERENCE] .github/workflows/ml.yml needs" strict)
+      (vec "H3: non-ML library loads deleted leaves" "put" "lib/other.aln" (quotes (inventory-leaf))
+           "[CHECKOUT-REFERENCE] lib/other.aln needs" strict)
+      (vec "H3: tool imports deleted leaf module" "put" "tools/check.aln"
+           (cat "(import " (sub (inventory-leaf) 0 (fx- (len (inventory-leaf)) 4)) ")\n")
+           "[CHECKOUT-REFERENCE] tools/check.aln needs" strict)
+      (vec "H3: retained SDK includes deleted header by basename" "put" (ext "rt_metal_ops.h")
+           (cat "#include <" (inventory-c) ">\n") "[CHECKOUT-REFERENCE] ext/ml/rt_metal_ops.h needs" strict)
+      (vec "H3: other retained ML source names a deleted input" "put" (ext "kept.aln") (quotes (inventory-leaf))
+           "[CHECKOUT-REFERENCE] ext/ml/kept.aln needs" strict)
+      (vec "H3: root document references deleted input" "put" "NOTES.MD" (inventory-leaf)
+           "[CHECKOUT-REFERENCE] NOTES.MD needs" strict)
+      (vec "M1: unreadable retained emitter" "unreadable" emit "" (cat "[IO] cannot read " emit) strict)
+      (vec "M1: unreadable retained builder" "unreadable" (fs-builder) "" (cat "[IO] cannot read " (fs-builder)) strict)
+      (vec "M1: unreadable retained SDK" "unreadable" (ext "rt_metal_ops.m") "" "[IO] cannot read ext/ml/rt_metal_ops.m" strict)
+      (vec "M2: multiple spaces after reference definition" "put" "docs/new.md" (cat "[x]:     ../" (ext "gone.h") "\n")
+           (cat "[DOC-LINK] docs/new.md links to " (ext "gone.h")) strict)
+      (vec "M2: single-quoted HTML link" "put" "docs/new.md" (cat "<a href='/" (ext "gone.h") "'>x</a>\n")
+           (cat "[DOC-LINK] docs/new.md links to " (ext "gone.h")) strict)
+      (vec "M2: uppercase HREF and extension" "put" "docs/new.MD" (cat "<a HREF='/" (ext "gone.h") "'>x</a>\n")
+           (cat "[DOC-LINK] docs/new.MD links to " (ext "gone.h")) strict)
+      (vec "M2: root CONTRIBUTING link" "put" "CONTRIBUTING.md" (cat "[x](" (ext "gone.h") ")\n")
+           (cat "[DOC-LINK] CONTRIBUTING.md links to " (ext "gone.h")) strict)
+      (vec "M2: directory substituted for a linked file" "file-dir" (ext "rt_vulkan_ops.h") ""
+           "[DOC-LINK] docs/ok.md links to ext/ml/rt_vulkan_ops.h" strict)
+      (vec "M3: unreadable docs subdirectory" "deny-dir" "docs/hidden" "" "[IO] cannot list docs/hidden" strict)
+      (vec "M3: unreadable docs build subdirectory" "deny-dir" "docs/build" "" "[IO] cannot list docs/build" strict)
+      (vec "M5: check-tests without ext/ml" "rm-dir" "ext/ml" "" "[IO] no directory ext/ml" "--check-tests")
+      (vec "M6: alternate cp suffix" "put" (ext "x.cp") "1" "[LEGACY-C]" strict)
+      (vec "M6: alternate c++ suffix" "put" (ext "x.c++") "1" "[LEGACY-C]" strict)
+      (vec "M6: alternate h++ suffix" "put" (ext "x.h++") "1" "[LEGACY-C]" strict)
+      (vec "M6: Metal source in mixed case" "put" (ext "x.MeTaL") "1" "[LEGACY-C]" strict)
+      (vec "M6: C backup file" "put" (ext "x.c.bak") "1" "[LEGACY-C]" strict)
+      (vec "M6: uppercase leaf suffix" "put" (ext "x_LEAVES.ALN") "(def f () 1)\n" "[LEGACY-LEAVES]" strict)
+      (vec "M6: bare leaves module" "put" (ext "leaves.aln") "(def f () 1)\n" "[LEGACY-LEAVES]" strict)
+      (vec "M6: legacy source under ML build" "put" (ext "build/nested/x.c") "1" "[LEGACY-C]" strict)
+      (vec "M6: legacy source under ML cache" "put" (ext "__pycache__/nested/x.cp") "1" "[LEGACY-C]" strict)
+      (vec "M6: leaf module under ML build" "put" (ext "build/nested/leaves.aln") "(def f () 1)\n" "[LEGACY-LEAVES]" strict)
+      (vec "M6: leaf module under ML cache" "put" (ext "__pycache__/nested/x_LEAVES.ALN") "(def f () 1)\n" "[LEGACY-LEAVES]" strict)
+      (vec "M8: overlay basename in a wrong directory is not exempt" "put" "tests/ml/rt_aln/new_test.aln"
+           (quotes (ext "wrong/rt_metal_msl_gen.h")) "[TEST-DANGLING] tests/ml/rt_aln/new_test.aln needs" strict)
+      (vec "M7: deleted non-rt leaf named bare" "put" "tests/ml/new_test.aln" (quotes (inventory-leaf))
+           "[TEST-DANGLING] tests/ml/new_test.aln needs" strict)
+      (vec "M7: deleted non-rt split leaf named bare" "put" "tests/ml/new_test.aln"
+           (quotes (cat "w5a_cuda_plan" "_leaves" ".aln")) "[TEST-DANGLING] tests/ml/new_test.aln needs" strict)
+      (vec "M8: deleted header beside the generated overlay is still banned" "put" "tests/ml/rt_aln/new_test.aln"
+           (quotes (cat (ext "build/") (inventory-c))) "[TEST-DANGLING] tests/ml/rt_aln/new_test.aln needs" strict))))
+
+;; Performs one filesystem fault. All paths belong to a disposable copy of the valid fixture.
+(def- mutate-r2 ((tree str) (c (vec str))) -> nil (!fs !fs-ro !exec !try)
+  (let* ((action (at c 1)) (rel (at c 2)) (p (sh/path-join tree rel)))
+    (cond
+      ((equal action "put") (put-file tree rel (at c 3)))
+      ((equal action "add") (put-file tree rel (cat (read-file p) (at c 3))))
+      ((equal action "sub")
+       (let ((nl (string-find (at c 3) "\n" 0)))
+         (put-file tree rel (patched tree rel (sub (at c 3) 0 nl) (sub (at c 3) (fx+ nl 1) (len (at c 3)))))))
+      ((equal action "rm") (sh/exec-cmd (list "rm" p) ""))
+      ((member action (list "rm-dir" "empty-dir" "symlink-dir"))
+       (sh/exec-cmd (list "rm" "-rf" p) "")
+       (cond ((equal action "empty-dir") (sh/mkdir-p p))
+             ((equal action "symlink-dir")
+              (put-file tree "link-target/ok.aln" "(def f () 1)\n")
+              (sh/exec-cmd (list "ln" "-s" (sh/path-join tree "link-target") p) ""))))
+      ((equal action "file-dir") (sh/exec-cmd (list "rm" p) "") (sh/mkdir-p p))
+      ((equal action "deny-dir") (put-file tree (cat rel "/secret.md") "secret\n")
+       (sh/exec-cmd (list "chmod" "000" p) ""))
+      ((equal action "unreadable") (sh/exec-cmd (list "chmod" "000" p) ""))
+      ((equal action "swap") (sh/exec-cmd (list "rm" p) "") (put-file tree (ext "kernels/emit_fake.aln") (at c 3)))
+      (t (error (cat "unknown fixture action " action))))
+    nil))
+
+;; Outcome of one run: a case with a want text must fail with it, and one with "" must pass in silence.
+(def- judge ((label str) (want str) (r (tuple i64 str str))) -> (pair i64 i64) !io
+  (report label
+          (if (equal want "")
+            (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS]") (equal (at r 2) ""))
+            (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[FAIL] " want)) (not (s/contains (at r 1) "[PASS]"))))
+          r))
+
+;; Job specs of the checker, as sh/run-parallel takes them.
+(type Specs (list (tuple str (list str) (? (list (pair str str))) str (? i64))))
+
+;; Copies the tree after the deletion once for each case and makes its change.
+(def- case-specs ((repo str) (work str) (post str) (prefix str) (cases (list (vec str))) (i i64) (acc Specs))
+  -> Specs (!io !fs !fs-ro !exec !actors !try)
+  (if (null cases)
+    (reverse acc)
+    (let* ((c (car cases)) (tree (sh/path-join work (cat prefix (str i)))))
+      (sh/copy-tree post tree)
+      (mutate-r2 tree c)
+      (case-specs repo work post prefix (cdr cases) (fx+ i 1)
+        (cons (vec tree (append (tool-command repo) (list "--root" tree (at c 5))) nil repo nil) acc)))))
+
+;; Reports each run beside its case.
+(def- judge-all ((cases (list (vec str))) (runs (list (tuple str i64 str str i64))) (acc (pair i64 i64))) -> (pair i64 i64) !io
+  (if (or (null cases) (null runs))
+    acc
+    (let ((r (car runs)))
+      (judge-all (cdr cases) (cdr runs)
+        (plus acc (judge (at (car cases) 0) (at (car cases) 4) (vec (at r 1) (at r 2) (at r 3))))))))
+
+;; Runs cases #(label action path body want mode), each on its own copy of the tree after the deletion. Every fault
+;; must fail by itself and name the violated rule.
+(def- run-cases ((repo str) (work str) (post str) (prefix str) (cases (list (vec str)))) -> (pair i64 i64)
+  (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (case-specs repo work post prefix cases 0 nil)) (runs (sh/run-parallel (sh/nproc) specs)))
+    (sh/exec-cmd (list "sh" "-c" "chmod -R u+rwX \"$1\"/\"$2\"* && rm -rf \"$1\"/\"$2\"*" "sh" work prefix) "")
+    (judge-all cases runs (cons 0 0))))
+
+;; Changes a source so that text old becomes new. The old text must be there.
+(def- patched ((root str) (rel str) (old str) (new str)) -> str !fs-ro
+  (let ((src (read-file (sh/path-join root rel))))
+    (if (s/contains src old) (s/replace-all src old new) (error (cat "fixture lacks " old " in " rel)))))
+
+;; Path of this test in a checkout.
+(def- tests-self () -> str "tests/ml/rt_aln/core/p3_cutover_gate_test.aln")
+
+;; Faults that only the real builds or the path scan find: #(label action path body want mode). The action "sub"
+;; replaces the text before the first newline of its body by the text after it, and "add" appends its body.
+(def- r4-cases () -> (list (vec str))
+  (let ((strict "--strict-post-cutover") (lv (cat "_lea" "ves")) (gone ", which does not exist")
+        (old (cat "tests/ml/m18_w7_dlpack" "_feat_fs_test.aln")) (hdr (ext "gone.h")) (hy (ext "my-kernels/gone.h"))
+        (avail "bool rt_vulkan_is_available(void)") (mtl-avail "bool rt_metal_is_available(void)")
+        (build "[SDK-BUILD] make -C ext/ml sdk-adapters: exit 2 ")
+        (built-hdr "(def f () (cat \"ext/ml/rt_\" \"ops.h\"))\n")
+        (built-leaf (cat "(def f () (cat \"ext/ml/kernels/rt_ops_plan\" \"" (cat "_lea" "ves") ".aln\"))\n"))
+        (no-def (lambda ((what str) (f str)) -> str (cat "[SDK-SYMBOLS] " what " does not define " f ", which the "))))
+    (list
+      (vec "H1: a root Makefile that make can't parse" "put" "Makefile" "!\n" "[MAKE-CHECK] Makefile: " strict)
+      (vec "H1: a root Makefile that runs a deleted test" "put" "Makefile"
+           (cat "all:\n\t@build/alien-run --lib-dir lib " old "\n") (cat "[CHECKOUT-REFERENCE] Makefile needs " old gone) strict)
+      (vec "H1: a deleted file behind a variable" "put" "Makefile" "D := ext/ml\nall:\n\t@cat $(D)/kernels/gone.aln\n"
+           (cat "[CHECKOUT-REFERENCE] Makefile needs ext/ml/kernels/gone.aln" gone) strict)
+      (vec "H1: a prerequisite that only make can expand" "put" "Makefile" "N := gone\nall: $(patsubst %,ext/ml/kernels/%.aln,$(N))\n"
+           (cat "[MAKE-CHECK] Makefile has a prerequisite ext/ml/kernels/gone.aln" gone) strict)
+      (vec "H1: the ML Makefile includes a missing file" "put" (ext "Makefile") "include gone.mk\nall:\n" "[MAKE-CHECK] ext/ml/Makefile: " strict)
+      (vec "H1: a package Makefile that make can't parse" "put" (ext "serve/Makefile") "ifeq (a,b)\n" "[MAKE-CHECK] ext/ml/serve/Makefile: " strict)
+      (vec "H1: a GNUmakefile, which make prefers, that make can't parse" "put" "GNUmakefile" "!\n" "[MAKE-CHECK] GNUmakefile: " strict)
+      (vec "H2: an emitter calls a function that does not exist" "put" (ext "kernels/emit_core_mods/emit_ann.aln")
+           "(module emit_ann (export f) (def f () -> i64 1) (def- g () -> i64 (no-such-fn 1)))\n"
+           "[ALIEN-CHECK] ext/ml/kernels/emit_core_mods/emit_ann.aln: LispError: Unbound variable: no-such-fn" strict)
+      (vec "H2: a runtime module calls a function that does not exist" "put" (ext "rt_aln/cpu/ops.aln")
+           "(module ops (export f) (def f () -> i64 (no-such-fn 1)))\n"
+           "[ALIEN-CHECK] ext/ml/rt_aln/cpu/ops.aln: LispError: Unbound variable: no-such-fn" strict)
+      (vec "H2: a runtime module that binds C has a type error" "put" (ext "rt_aln/cpu/ops.aln")
+           "(module ops (extern-c c-abs \"abs\" ((n i32)) -> i32) (export f) (def f () -> i64 (fx+ (c-abs 1) \"x\")))\n"
+           "[ALIEN-CHECK] ext/ml/rt_aln/cpu/ops.aln: " strict)
+      (vec "H2: a kept program imports a module that does not exist" "put" (ext "dw_gpu/ok.aln") "(import no_such_mod :as n)\n(def f () 1)\n"
+           "[ALIEN-CHECK] ext/ml/dw_gpu/ok.aln: " strict)
+      (vec "H2: garbage in rt_metal_ops.m" "put" (ext "rt_metal_ops.m") "#include \"rt_metal_ops.h\"\n!!! not C\n"
+           (cat build "rt_metal_ops.m:") strict)
+      (vec "H2: garbage in the Apple branch of rt_metal_ops.m" "sub" (ext "rt_metal_ops.m")
+           "static void rt_metal_set_err(\ngarbage words here static void rt_metal_set_err(" "[SDK-SYNTAX] ext/ml/rt_metal_ops.m" strict)
+      (vec "H2: stray bytes after a function in the Apple branch of rt_metal_ops.m" "sub" (ext "rt_metal_ops.m")
+           "bool rt_metal_is_available(void) {\n!!!\nbool rt_metal_is_available(void) {" (cat build "rt_metal_ops.m:") strict)
+      (vec "H2: an unclosed block in the Apple branch of rt_metal_ops.m" "sub" (ext "rt_metal_ops.m")
+           "    [cmd commit]; [cmd waitUntilCompleted];\n    { [cmd commit];" "[SDK-SYNTAX] ext/ml/rt_metal_ops.m" strict)
+      (vec "H2: garbage in rt_vulkan_spirv.h" "add" (ext "rt_vulkan_spirv.h") "!!!\n" (cat build "rt_vulkan_spirv.h:") strict)
+      (vec "H2: the Makefile hides every symbol of the libraries" "sub" (ext "Makefile")
+           "SDK_CFLAGS ?= -O2\nSDK_CFLAGS ?= -O2 -fvisibility=hidden" (funcall no-def "libalien_ml_vulkan" "rt_vulkan_add_f32") strict)
+      (vec "H2: the Makefile no longer builds the Metal library" "sub" (ext "Makefile")
+           "sdk-adapters: $(SDK_LIBS)\nsdk-adapters: $(firstword $(SDK_LIBS))" "[SDK-SYMBOLS] nm of libalien_ml_metal: exit " strict)
+      (vec "H2: the Vulkan helper vkops_copy_err is gone" "sub" (ext "rt_aln/core/vulkan_as_helpers.als")
+           "vkops_copy_err\nvkops_copy_err2" build strict)
+      (vec "H2: a helper that only macOS calls is gone" "sub" (ext "rt_aln/core/metal_as_helpers.als")
+           "mtl_as_round_alloc\nmtl_as_round_alloc2" (funcall no-def (ext "rt_aln/core/metal_as_helpers.als") "mtl_as_round_alloc") strict)
+      (vec "H1: a public Vulkan function loses its definition" "sub" (ext "rt_vulkan_ops.c")
+           "rt_vulkan_add_f32(\nrt_vulkan_add_f32_renamed(" (funcall no-def "libalien_ml_vulkan" "rt_vulkan_add_f32") strict)
+      (vec "H2: a public Metal function loses its definition, although the header has a stub of it" "sub" (ext "rt_metal_ops.m")
+           (cat mtl-avail " {\nbool rt_metal_is_available_renamed(void) {") (funcall no-def "libalien_ml_metal" "rt_metal_is_available") strict)
+      (vec "H1: a public Vulkan function is only a variable" "sub" (ext "rt_vulkan_ops.c")
+           "RtVulkanStatus rt_vulkan_add_f32(\nint rt_vulkan_add_f32_data __asm__(\"rt_vulkan_add_f32\") = 1;\nRtVulkanStatus rt_vulkan_add_f32_renamed("
+           (funcall no-def "libalien_ml_vulkan" "rt_vulkan_add_f32") strict)
+      (vec "H1: a public Metal function that only its own file can call" "sub" (ext "rt_metal_ops.m")
+           (cat mtl-avail " {\n__attribute__((visibility(\"hidden\"))) " mtl-avail " {")
+           (funcall no-def "libalien_ml_metal" "rt_metal_is_available") strict)
+      (vec "M1: a helper that the contract does not list" "add" (ext "rt_aln/core/metal_as_helpers.als")
+           "\n(def mtl_as_extra ((n i64)) -> i64 (return n))\n"
+           (cat "[SDK-SYMBOLS] " (ext "rt_aln/core/metal_as_helpers.als") " defines mtl_as_extra, which the ") strict)
+      (vec "M1: a public function that the contract does not list" "sub" (ext "rt_vulkan_ops.c")
+           (cat avail " {\nint rt_vulkan_extra(void);\nint rt_vulkan_extra(void) { return 1; }\n" avail " {")
+           "[SDK-SYMBOLS] libalien_ml_vulkan defines rt_vulkan_extra, which the " strict)
+      (vec "M1: a Vulkan function that its header declares under another name" "sub" (ext "rt_vulkan_ops.h")
+           "rt_vulkan_add_f32(\nrt_vulkan_add_f32_renamed(" "[SDK-SYNTAX] ext/ml/rt_vulkan_ops.c against its header: " strict)
+      (vec "M1: a Metal function that its header declares under another name" "sub" (ext "rt_metal_ops.h")
+           (cat mtl-avail ";\nbool rt_metal_is_available_renamed(void);") "[SDK-SYNTAX] ext/ml/rt_metal_ops.m against its header: " strict)
+      (vec "H1: an adapter calls a function that no object defines" "sub" (ext "rt_vulkan_ops.c")
+           (cat avail " {\nint rt_hidden(void);\nint rt_calls_hidden(void) { return rt_hidden(); }\n" avail " {")
+           build strict)
+      (vec "H1: a kept header that does not compile" "sub" (ext "rt_vulkan_ops.h")
+           (cat avail ";\n" avail "; int rt_vulkan_bad(RtGone *p);") (cat build "rt_vulkan_ops.h:") strict)
+      (vec "H1: a kept header that compiles only after another one" "add" (ext "rt_vulkan_spirv.h")
+           "static inline RtVulkanStatus rt_spv_status(RtVulkanStatus s) { return s; }\n" "[SDK-SYNTAX] ext/ml/rt_vulkan_spirv.h: " strict)
+      (vec "H1: a broken stub that only callers off macOS see" "sub" (ext "rt_metal_ops.h")
+           (cat "static inline " mtl-avail " { return false; }\nstatic inline " mtl-avail " { return rt_gone; }")
+           "[SDK-SYNTAX] ext/ml/rt_metal_ops.h: " strict)
+      (vec "L1: valid declarations of any shape pass" "sub" (ext "rt_vulkan_ops.h")
+           (cat avail ";\nextern const int rt_vulkan_n, rt_vulkan_t[2]; __attribute__((aligned(8))) extern const int rt_vulkan_m;\n"
+                "bool (rt_vulkan_is_available)(void) __attribute__((unused)), ((rt_vulkan_is_available))(void);\n"
+                "extern bool\nrt_vulkan_is_available(void), (*rt_vulkan_hook)(void); int (*rt_vulkan_pick(void))(void);") "" strict)
+      (vec "M1: extern before a public Vulkan function" "sub" (ext "rt_vulkan_ops.h") (cat avail ";\nextern " avail ";") "" strict)
+      (vec "M1: extern before a function that only macOS and the adapter see" "sub" (ext "rt_metal_ops.h")
+           (cat mtl-avail ";\nextern " mtl-avail ";") "" strict)
+      (vec "M1: a function that rt_metal_ops.h declares extern only for macOS" "sub" (ext "rt_metal_ops.h")
+           (cat mtl-avail ";\n" mtl-avail ";\n#if defined(__APPLE__)\nextern bool rt_metal_apple_only(void);\n#endif") "" strict)
+      (vec "L1: a kept header that is valid C only without the prototypes for macOS" "sub" (ext "rt_metal_ops.h")
+           (cat mtl-avail ";\n" mtl-avail "; int rt_metal_bad(RtGone *p);") (cat build "rt_metal_ops.h:") strict)
+      (vec "H2: the shader emitter fails when it runs" "put" (ext "kernels/emit_shaders_cli.aln")
+           "(def xa-cli-main () -> i64 3)\n" (cat build "make: *** [") strict)
+      (vec "M1: a percent-encoded link to a missing file" "put" "docs/new.md" "[x](../ext/%6dl/gone.h)\n"
+           (cat "[DOC-LINK] docs/new.md links to " hdr gone) strict)
+      (vec "M1: a link with a character reference to a missing file" "put" "docs/new.md" "<a href=\"../ext/&#109;l/gone.h\">x</a>\n"
+           (cat "[DOC-LINK] docs/new.md links to " hdr gone) strict)
+      (vec "M2: a backup source with a harmless suffix in the build folder" "put" (ext "build/rt_a.c.orig.txt") "int x;\n"
+           "[UNEXPECTED-EXT-ML] ext/ml/build/rt_a.c.orig.txt" strict)
+      (vec "M2: a text file in the build folder" "put" (ext "build/notes.txt") "x\n" "[UNEXPECTED-EXT-ML] ext/ml/build/notes.txt" strict)
+      (vec "M2: a source in the build folder" "put" (ext "build/rt_a.c") "int x;\n" "[LEGACY-C] 1 C files left" strict)
+      (vec "M2: a backup in the packed overlay" "put" (ext "build/ptx_z/rt_a.c.bak") "int x;\n" "[LEGACY-C] 1 C files left" strict)
+      (vec "M3: a folder whose name ends like the build folder" "put" "lib/a.aln" (quotes (ext "not-generated/rt_metal_msl_gen.h"))
+           "[CHECKOUT-REFERENCE] lib/a.aln needs rt_metal_msl_gen.h" strict)
+      (vec "M3: a folder with a hyphen" "put" ".github/workflows/a.yml" (cat "run: cc -Iext/ml/my-kernels " hy "\n")
+           (cat "[CHECKOUT-REFERENCE] .github/workflows/a.yml needs " hy) strict)
+      (vec "M3: a deleted path built with cat" "put" "lib/ml/build.aln" (cat "(def f () (cat \"ext/ml/kernels/rt_ops_plan\" \"" lv ".aln\"))\n")
+           (cat "[CHECKOUT-REFERENCE] lib/ml/build.aln needs rt_ops_plan" lv ".aln") strict)
+      (vec "M3: a missing header path built with cat" "put" "tools/build.aln" "(def f () (cat \"ext/\" \"ml/my-kernels/\" \"gone.h\"))\n"
+           "[CHECKOUT-REFERENCE] tools/build.aln needs gone.h" strict)
+      (vec "M2: a test of the ML suite builds the path of a deleted header" "put" "tests/ml/new_test.aln" built-hdr
+           (cat "[CHECKOUT-REFERENCE] tests/ml/new_test.aln needs " (inventory-c)) strict)
+      (vec "M2: a test of the ML suite builds the path of a deleted leaf file" "put" "tests/ml/new_test.aln" built-leaf
+           (cat "[CHECKOUT-REFERENCE] tests/ml/new_test.aln needs rt_ops_plan" lv ".aln") strict)
+      (vec "M2: a test outside the ML suite builds the path of a deleted header" "put" "tests/tooling/new_test.aln" built-hdr
+           (cat "[CHECKOUT-REFERENCE] tests/tooling/new_test.aln needs " (inventory-c)) strict)
+      (vec "M2: a test outside the ML suite builds the path of a deleted leaf file" "put" "tests/tooling/new_test.aln" built-leaf
+           (cat "[CHECKOUT-REFERENCE] tests/tooling/new_test.aln needs rt_ops_plan" lv ".aln") strict)
+      (vec "M2: a test builds the path of a leaf file that never existed" "put" "tests/ml/new_test.aln"
+           (cat "(def f () (cat \"ext/ml/kernels/gone\" \"" lv ".aln\"))\n")
+           (cat "[CHECKOUT-REFERENCE] tests/ml/new_test.aln needs gone" lv ".aln") strict)
+      (vec "M2: a fixture name that only another test may build" "put" "tests/ml/rt_aln/core/other_gate_test.aln" built-hdr
+           (cat "[CHECKOUT-REFERENCE] tests/ml/rt_aln/core/other_gate_test.aln needs " (inventory-c)) strict)
+      (vec "M2: the gate test builds a name that is not one of its fixtures" "put" (tests-self) built-leaf
+           (cat "[CHECKOUT-REFERENCE] " (tests-self) " needs rt_ops_plan" lv ".aln") strict)
+      (vec "M3: a deleted path built with path-join" "put" "tools/build.aln"
+           (cat "(import sh :as sh)\n(def f ((r str)) (sh/path-join r (sh/path-join \"ext/ml/kernels\" (cat \"rt_ops_plan\" \"" lv "\" \".aln\"))))\n")
+           (cat "[CHECKOUT-REFERENCE] tools/build.aln needs rt_ops_plan" lv ".aln") strict)
+      (vec "M3: a deleted path built in Python" "put" "tools/build.py" (cat "p = 'ext/ml/kernels/rt_ops_plan' + '" lv ".aln'\n")
+           (cat "[CHECKOUT-REFERENCE] tools/build.py needs rt_ops_plan" lv ".aln") strict)
+      (vec "M4: another package that builds from a deleted ML file" "put" "ext/other/Makefile"
+           (cat "x.o: ../ml/kernels/rt_ops_plan" lv ".aln\n") (cat "[CHECKOUT-REFERENCE] ext/other/Makefile needs rt_ops_plan" lv ".aln") strict)
+      (vec "M4: a glob of deleted files in the ML Makefile" "put" (ext "Makefile") (cat "all:\n\t@ls kernels/*" lv ".aln\n")
+           "[CHECKOUT-REFERENCE] ext/ml/Makefile uses deleted *_leaves.aln glob" strict)
+      (vec "M5: an unreadable file in a checked folder" "unreadable" "docs/ok.md" "" "[IO] cannot read docs/ok.md" strict))))
+
+;; Names of the daemon and its sidecars in a build folder. They are put together here, because the lint of
+;; p3_m12_m15_invariants_repl_test.aln lets no test that doesn't build the daemon name its path. Nothing here runs one.
+(def- daemon-outputs () -> (list str)
+  (foldl (lambda ((acc (list str)) (end str)) -> (list str) (cons (cat "alien-ml" end) acc)) nil
+         (list "-rt" "-rt-native" "-rt-pure" "-rt.pure.sha256" "-rt.pure.lock")))
+
+;; Trees that must pass: #(label files), all with the checks of strict mode.
+(def- r4-passing () -> (list (pair str (list (pair str str))))
+  (let ((lv (cat "_lea" "ves")) (o "ext/other/"))
+    (list
+      (cons "M1: percent-encoded links to files that exist"
+            (list (cons "docs/new.md" "[a](../ext/ml/rt_vulkan%5fops.h) <a href='../ext/%6d&#108;/rt_metal_ops.h'>b</a>\n")))
+      (cons "M2: outputs of a real ML build"
+            (foldl (lambda ((acc (list (pair str str))) (nm str)) -> (list (pair str str)) (cons (cons (ext (cat "build/" nm)) "x") acc)) nil
+              (append (daemon-outputs) (list
+                    "libalien_ml_rt.so" "libalien_ml_rt_asan.so" "libalien_ml_rt.dylib" "libml_fs_leaves.a" ".gen_ptx_stamp" ".pack_mode"
+                    ".rt_src.sha256" "rt_cuda_hopper_soc_ptx.c" "rt_cuda_ann_ptx.h" "rt_dw_stream_ptx_gen.h" "rt_vulkan_spirv_gen.h"
+                    (cat "rt_ann" lv ".o") (cat "rt_ann" lv ".o.sha256") (cat "rt_ann" lv ".o.lock") "rt_ann.d" "ptx_z/.stamp"
+                    "ptx_z/MANIFEST.txt" (cat "ptx_z/alien_ml" "_rt.c") (cat "ptx_z/" (inventory-c)) "ptx_z/rt_metal_ops.m" "w2_leaves/rt_hstu_ops.o"
+                    "cpu_leaves/207880d67a32/MANIFEST" "sdk-adapters/.sdk_config.stamp" "sdk-adapters/vulkan_as_helpers.o"))))
+      (cons "M4: another package with files of the same names"
+            (list (cons (cat o "Makefile")
+                        (cat "OBJ := build/rt_ops_plan" lv ".o\nall: $(OBJ)\n$(OBJ): rt_ops_plan" lv ".aln\n\t@echo $(wildcard *" lv ".aln)\n"))
+                  (cons (cat o "rt_ops_plan" lv ".aln") "(def f () 1)\n")
+                  (cons (cat o "use.aln") (quotes (cat "rt_ops_plan" lv ".aln")))
+                  (cons "Makefile" (cat "O := ext/other\nall:\n\t@echo see https://example.com/ext/ml/build/rt_ops_plan" lv ".o\n"
+                                        "$(O)/build/rt_ops_plan" lv ".o: $(O)/rt_ops_plan" lv ".aln\n\t@true\n"))))
+      (cons "names that the deletion can't take: a suffix filter, runtime paths and emitters"
+            (list (cons (ext "rt_aln/builder/abba_stats.aln")
+                        (cat "(module abba_stats (export f) (def f ((n str)) -> i64 (if (equal n \"" lv ".aln\") 1 0)))\n"))
+                  (cons "tests/ml/rt_aln/filter_test.aln"
+                        (cat (quotes (ext "rt_aln/nested/legacy.h")) (quotes (cat (ext "rt_aln/nested/legacy") lv ".aln"))
+                             (quotes (cat (ext "kernels/topic/emit_legacy") lv ".aln"))))))
+      (cons "M2: the gate test builds the name of a header for its fixtures"
+            (list (cons (tests-self) "(def f () (cat \"ext/ml/rt_\" \"ops.h\"))\n")))
+      (cons "M5: changelog entries and ordinary notes"
+            (list (cons "docs/changelog/2026-12-18.md" (cat "Removed ext/ml/kernels/rt_ops_plan" lv ".aln and `ext/ml/" (inventory-c) "`.\n"))
+                  (cons (ext "README.md") (cat "# ML\n\nThe runtime is in [rt_aln](rt_aln/cpu/ops.aln). It replaced " (inventory-c) ".\n"))
+                  (cons (ext "kernels/NOTES.md") "Emitters write PTX. See [the CLI](emit_shaders_cli.aln).\n")
+                  (cons (ext "rt_aln/README.md") "Notes.\n")
+                  (cons "docs/links.md" "[a](https://example.com/ext/ml/gone.h) [b](../ext/ml/) [c](ok.md)\n"))))))
+
+;; Copies the tree for each passing case and adds its files.
+(def- passing-specs ((repo str) (work str) (post str) (cases (list (pair str (list (pair str str))))) (i i64) (acc Specs))
+  -> Specs (!io !fs !fs-ro !exec !actors !try)
+  (if (null cases)
+    (reverse acc)
+    (let ((tree (sh/path-join work (cat "ok-" (str i)))))
+      (sh/copy-tree post tree)
+      (put-files tree (cdr (car cases)))
+      (passing-specs repo work post (cdr cases) (fx+ i 1)
+        (cons (vec tree (append (tool-command repo) (list "--root" tree "--strict-post-cutover")) nil repo nil) acc)))))
+
+;; Lists the files of a tree with their sizes and times.
+(def- listing ((tree str)) -> str !exec
+  (at (sh/exec-in-dir tree nil (list "sh" "-c" "find . | sort | xargs ls -ld") "") 1))
+
+;; M6: make runs a recipe line that starts with + even with -n or -q, and it remakes an included file. Neither may
+;; touch the checkout, and the first may not run at all.
+(def- plus-recipe-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((tree (sh/path-join work "plus")) (out (sh/path-join work "plus-ran")))
+    (sh/copy-tree post tree)
+    (put-file tree "Makefile" (cat "all:\n\t+touch pwned " out "\n\t@$(MAKE) again\nagain:\n\t+touch pwned2\n"
+                                   "include made.mk\nmade.mk:\n\ttouch made.mk\n"))
+    (put-file tree (ext "Makefile") (cat (sdk-makefile repo) "\n.DEFAULT:\n\t+touch pwned3 " out "\nall:\n\t+touch pwned4 " out "\n"))
+    (let* ((before (listing tree)) (r (run-tool repo (list "--root" tree "--strict-post-cutover"))))
+      (report "M6: recipe lines with + do not run, and an included file is remade only in the scratch copy"
+              (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS]") (equal before (listing tree)) (not (sh/exists-p out))) r))))
+
+;; The part of the real Makefile of ext/ml/moe/ that make evaluates while it parses: it runs
+;; ../../../build/alien-run on moe_deps.aln and stops when that fails. The rules below it still name leaf files.
+(def- moe-makefile ((repo str)) -> str !fs-ro
+  (let* ((src (read-file (sh/path-join repo (ext "moe/Makefile")))) (cut (string-find src "\nSO_ARCH := " 0)))
+    (if (or (fx< cut 0) (not (s/contains src "?= ../../../build/alien-run\n")) (not (s/contains src "MOE_ENG_RAW := ")))
+      (error "ext/ml/moe/Makefile no longer runs ../../../build/alien-run while make parses it")
+      (cat (string-join (without-lines (s/split-lines (sub src 0 cut)) "HOPPER_DRV" nil) "\n") "\nall: $(MOE_ENG_CLOSURE)\n"))))
+
+;; The lines without a mark, in order.
+(def- without-lines ((lines (list str)) (mark str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (without-lines (cdr lines) mark (if (s/contains (car lines) mark) acc (cons (car lines) acc)))))
+
+;; Names below ext/ml/ of the kept sources of ext/ml/moe/, without the emitter, which the tree has already.
+(def- moe-sources ((repo str)) -> (list str) !exec
+  (let ((r (sh/exec-in-dir (sh/path-join repo "ext/ml") nil
+                           (list "find" "moe" "-name" "*.aln" "!" "-name" "emit_*" "!" "-name" "*_leaves*") "")))
+    (s/split-lines (s/trim (at r 1)))))
+
+;; The library files that those sources need, with the list of the folders that hold modules.
+(def- moe-libs ((repo str)) -> (list str) !exec
+  (let ((r (sh/exec-in-dir repo nil
+             (list "find" "lib" "lib/ptx_mods" "lib/ml/gpu_mods" "lib/ml/ptx_mods" "lib/ml/bin_codec.aln" "lib/ml/gpu_ir.aln" "lib/ml/num.aln"
+                   "lib/devtools/mod_path.aln" "-maxdepth" "1" "-type" "f" "!" "-name" "*.md") "")))
+    (s/split-lines (s/trim (at r 1)))))
+
+;; Runs the checker without the variables that name the tools of a Makefile. The Alien library is that of repo.
+(def- run-no-vars ((repo str) (run-bin str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (append (list "env" "-u" "ALIEN" "-u" "ALIEN_RUN" "-u" "ALIEN_IR_VERIFY"
+                             (cat "ALIEN_BIN=" (built repo "alien")) (cat "ALIEN_LIB_DIR=" (sh/path-join repo "lib")))
+                       (append (tool-with repo run-bin) args)) ""))
+
+;; H1: Makefiles that run ../../../build/alien-run while make parses them, first with the tools that the checker uses
+;; and then with those in the build/ of the checkout. What they write to build/ stays out of the checkout.
+(def- parse-tool-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (sh/path-join work "parse-tool")) (own (sh/path-join work "parse-own")) (args (list "--strict-post-cutover"))
+         (mk (cat "R := $(shell ../../../build/alien-run --help >/dev/null 2>&1 && touch ../../../build/made && echo ok)\n"
+                  "ifneq ($(R),ok)\n$(error build/alien-run did not run)\nendif\nall:\n")))
+    (sh/copy-tree post tree)
+    (put-real repo tree (moe-sources repo))
+    (put-same repo tree (moe-libs repo))
+    (put-file tree (ext "moe/Makefile") (moe-makefile repo))
+    (put-file tree (ext "serve/Makefile") mk)
+    (sh/copy-tree tree own)
+    (sh/mkdir-p (sh/path-join own "build"))
+    (sh/exec-cmd (list "sh" "-c" "for t in alien alien-compiler alien-run; do ln -s \"$(command -v \"$1/$t\" || command -v \"$t\")\" \"$2/build/$t\"; done"
+                       "sh" (sh/path-join repo "build") own) "")
+    (let* ((r (run-no-vars repo "" (append (list "--root" tree) args)))
+           (before (listing own)) (r2 (run-no-vars repo "" (append (list "--root" own) args))) (same (equal before (listing own)))
+           (r3 (progn (sh/exec-cmd (list "ln" "-sf" "/bin/false" (sh/path-join own "build/alien-run")) "")
+                      (run-no-vars repo (sh/path-join own "build/alien-run") (append (list "--root" own) args)))))
+      (plus (judge "H1: the real AlienMoE Makefile runs ../../../build/alien-run while it is parsed, without ALIEN_RUN" "" r)
+            (plus (report "H1: the same with the tools in the build/ of the checkout, which stays unchanged"
+                          (and (fx= (at r2 0) 0) (s/starts-with (at r2 1) "[PASS]") (equal (at r2 2) "") same) r2)
+                  (report "H1: a Makefile whose build/alien-run fails while it is parsed"
+                          (and (fx= (at r3 0) 1) (s/contains (at r3 2) "[FAIL] [MAKE-CHECK] ext/ml/moe/Makefile: ")
+                               (s/contains (at r3 2) "[FAIL] [MAKE-CHECK] ext/ml/serve/Makefile: ")) r3))))))
+
+;; Copies programs of this checkout to the folder dir, each under the name after the colon.
+(def- copy-programs ((repo str) (dir str) (names (list str))) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
+  (sh/mkdir-p dir)
+  (sh/exec-cmd (append (list "sh" "-c" (cat "b=$1; d=$2; shift 2; for n in \"$@\"; do s=${n%%:*}; p=$(command -v \"$b/$s\" || command -v \"$s\") && "
+                                            "cp -p \"$p\" \"$d/${n##*:}\" && chmod 0755 \"$d/${n##*:}\" || exit 1; done")
+                             "sh" (sh/path-join repo "build") dir) names) ""))
+
+;; Makes a folder of tools outside every checkout: programs in bin/, and in lib/ the two modules that the shader
+;; emitters import. The compiler refuses a linked lib/.
+(def- tool-home ((repo str) (home str) (names (list str))) -> (tuple i64 str str) (!fs !fs-ro !exec !try)
+  (put-files home (list (cons "lib/sh.aln" (read-file (sh/path-join repo "lib/sh.aln")))
+                        (cons "lib/str.aln" (read-file (sh/path-join repo "lib/str.aln")))))
+  (copy-programs repo (sh/path-join home "bin") names))
+
+;; Checksum, mode and time of each file in a folder.
+(def- sums ((dir str)) -> str !exec
+  (at (sh/exec-in-dir dir nil (list "sh" "-c" "cksum -- * && ls -l") "") 1))
+
+;; M1: a Makefile that overwrites ../../../build/alien-run, and the runners that the environment names, while make parses
+;; it. It stops unless the first write took effect, so a pass shows that a real write went to the scratch copy. The
+;; programs of the checkout, and those outside it that $ALIEN_RUN_BIN and $ALIEN_RUN name, keep every byte.
+(def- overwrite-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (sh/path-join work "overwrite")) (build (sh/path-join tree "build")) (ext-bin (sh/path-join work "overwrite-home/bin"))
+         (progs (list "alien:alien" "alien-compiler:alien-compiler" "alien-ir-verify:alien-ir-verify" "alien-run:alien-run")))
+    (sh/copy-tree post tree)
+    (put-file tree (ext "serve/Makefile")
+              (cat "R := ../../../build/alien-run\n"
+                   "W := $(shell for f in $(R) \"$(ALIEN_RUN_BIN)\" \"$(ALIEN_RUN)\" \"$(ALIEN_BIN)\"; do "
+                   "if [ -f \"$$f\" ]; then chmod u+w \"$$f\"; echo broken > \"$$f\"; fi; done; cat $(R))\n"
+                   "ifneq ($(W),broken)\n$(error the write did not take effect)\nendif\nall:\n"))
+    (let* ((c1 (copy-programs repo build progs)) (c2 (tool-home repo (sh/path-join work "overwrite-home") progs))
+           (b1 (sums build)) (b2 (sums ext-bin)) (run (sh/path-join ext-bin "alien-run"))
+           (r (sh/exec-cmd (append (list "env" (cat "ALIEN_RUN=" run)) (append (tool-with repo run) (list "--root" tree "--strict-post-cutover"))) ""))
+           (same (sh/exec-cmd (list "cmp" (sh/path-join build "alien-run") (built repo "alien-run")) "")))
+      (report "M1: a Makefile that overwrites ../../../build/alien-run while it is parsed changes only the scratch copy"
+              (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS]") (equal (at r 2) "")
+                   (not (equal b1 "")) (equal b1 (sums build)) (equal b2 (sums ext-bin))
+                   (or (fx= (at same 0) 0) (not (sh/exec-p (sh/path-join repo "build/alien-run")))))
+              r))))
+
+;; Runs the strict checks from the folder work with a relative path in $ALIEN_RUN_BIN.
+(def- run-renamed ((repo str) (work str) (root str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-in-dir work nil (append (tool-with repo "renamed-home/bin/my-runner") (list "--root" root "--strict-post-cutover")) ""))
+
+;; L2: $ALIEN_RUN_BIN is a relative path to a runner with a name of its own. The checkout has no build/, or one with a
+;; broken alien-run. A Makefile finds the runner under both names.
+(def- renamed-runner-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (sh/path-join work "renamed")) (own (sh/path-join work "renamed-own"))
+         (c (tool-home repo (sh/path-join work "renamed-home") (list "alien:alien" "alien-compiler:alien-compiler" "alien-ir-verify:alien-ir-verify" "alien-run:my-runner"))))
+    (sh/copy-tree post tree)
+    (put-file tree (ext "serve/Makefile")
+              (cat "R := $(shell cd ../../../build && ./my-runner --help >/dev/null 2>&1 && ./alien-run --help >/dev/null 2>&1 && "
+                   "cmp my-runner alien-run && \"$(ALIEN_RUN_BIN)\" --help >/dev/null 2>&1 && echo ok)\n"
+                   "ifneq ($(R),ok)\n$(error no runner in build/)\nendif\nall:\n"))
+    (sh/copy-tree tree own)
+    (sh/mkdir-p (sh/path-join own "build"))
+    (sh/exec-cmd (list "ln" "-s" "/bin/false" (sh/path-join own "build/alien-run")) "")
+    (plus (judge "L2: ALIEN_RUN_BIN is a relative path to a renamed runner" "" (if (fx= (at c 0) 0) (run-renamed repo work tree) c))
+          (judge "L2: such a runner takes the place of the alien-run in the build/ of the checkout" "" (run-renamed repo work own)))))
+
+;; H1: the checker writes no C source. A compiler that logs its arguments sees only the adapter as a .c file, by its
+;; path from the checkout or, when make runs it, from ext/ml/, and the scratch folder, which the last call lists, holds no other one.
+(def- no-c-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((log (sh/path-join work "cc.log")) (cc (sh/path-join work "logging-cc")) (tmp (sh/path-join work "cc-tmp")))
+    (sh/mkdir-p tmp)
+    (sh/write-atomic cc (cat "#!/bin/sh\nprintf '%s\\n' \"$@\" | grep '[.]c$' >> '" log "'\nfind '" tmp "' -name '*.c' | sed 's|.*/tree/||' >> '" log
+                             "'\nexec cc \"$@\"\n") 493)
+    (let* ((r (sh/exec-cmd (append (list "env" (cat "CC=" cc) (cat "TMPDIR=" tmp)) (append (tool-command repo) (list "--root" post "--strict-post-cutover"))) ""))
+           (seen (sh/exec-cmd (list "sort" "-u" log) "")))
+      (report "H1: the only C source that is compiled or present is rt_vulkan_ops.c"
+              (and (fx= (at r 0) 0) (equal (at seen 1) (cat (ext "rt_vulkan_ops.c") "\nrt_vulkan_ops.c\n"))) (if (fx= (at r 0) 0) seen r)))))
+
+;; M3: strict mode wants exactly the listed runtime files, while --check-rt-aln wants the listed ones and only notes others.
+(def- manifest-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (sh/path-join work "manifest")) (x1 (ext "rt_aln/cpu/new_ops.aln")) (x2 (ext "rt_aln/cpu/simd/new_simd.als"))
+         (lost (ext "rt_aln/cpu/ops.aln")) (check (list "--root" tree "--check-rt-aln")))
+    (sh/copy-tree post tree)
+    (put-discovered tree (list x1 x2))
+    (let* ((strict (run-tool repo (list "--root" tree "--strict-post-cutover"))) (r (run-tool repo check))
+           (gone (progn (sh/exec-cmd (list "rm" (sh/path-join tree lost)) "") (run-tool repo check)))
+           (hollow (progn (put-file tree lost "") (run-tool repo check))) (want (cat "[FAIL] [RETAINED-LOST] " lost " is missing or empty")))
+      (plus
+        (plus (report "M3: strict mode rejects each runtime file that is not listed, and nothing else"
+                      (and (fx= (at strict 0) 1) (not (s/contains (at strict 1) "[PASS]"))
+                           (equal (at strict 2) (cat "[FAIL] [RT-ALN-UNEXPECTED] " x1 "\n[FAIL] [RT-ALN-UNEXPECTED] " x2
+                                                     "\n[FAIL] check-ml-phase3-cutover --strict-post-cutover: 2 violation(s)\n"))) strict)
+              (report "M3: --check-rt-aln accepts the same files and names them"
+                      (and (fx= (at r 0) 0) (equal (at r 2) "") (has-line (at r 1) (cat (unlisted-note) x1)) (has-line (at r 1) (cat (unlisted-note) x2))
+                           (s/contains (at r 1) "\n[PASS] check-ml-phase3-cutover --check-rt-aln: ")) r))
+        (plus (report "M3: --check-rt-aln fails without a listed file" (and (fx= (at gone 0) 1) (has-line (at gone 2) want)) gone)
+              (report "M3: --check-rt-aln fails on an empty listed file" (and (fx= (at hollow 0) 1) (has-line (at hollow 2) want)) hollow))))))
+
+;; M5: scratch files outside the checked paths may be unreadable, and links there may be broken.
+(def- scratch-file-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((tree (sh/path-join work "unread")))
+    (sh/copy-tree post tree)
+    (put-files tree (list (cons "scratch.tmp" "x") (cons "out/log.txt" "x") (cons "out/deep/a.txt" "x")))
+    (sh/exec-in-dir tree nil (list "sh" "-c" "ln -s nowhere out/link; chmod 000 scratch.tmp out/log.txt out/deep") "")
+    (let ((r (run-tool repo (list "--root" tree "--strict-post-cutover"))))
+      (sh/exec-cmd (list "chmod" "-R" "u+rwX" tree) "")
+      (judge "M5: unreadable scratch files outside the checked paths" "" r))))
+
+;; Runs the checker with extra environment settings.
+(def- run-env ((repo str) (sets (list str)) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (append (cons "env" sets) (append (tool-command repo) args)) ""))
+
+;; A compiler that warns as clang does: clang itself, or without it a stand-in that rejects a header when nothing turns
+;; off the warning of a static inline function without a call.
+(def- clang-like ((work str)) -> str (!fs !exec !try)
+  (or (sh/which "clang")
+      (let ((p (sh/path-join work "clang-like")))
+        (sh/write-atomic p (cat "#!/bin/sh\ncase \"$*\" in\n*-Wno-unused-function*) ;;\n"
+                                "*-fsyntax-only*.h) echo 'error: unused function' >&2; exit 1 ;;\nesac\nexec cc \"$@\"\n") 493)
+        p)))
+
+;; Builds the libraries of a tree with make -C ext/ml sdk-adapters and CFLAGS=-fvisibility=hidden, and lists the
+;; functions that the Vulkan library exports.
+(def- hidden-build ((repo str) (tree str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-cmd (list "env" "MAKEFLAGS=" "CFLAGS=-fvisibility=hidden" "sh" "-c"
+                     (cat "make -C \"$1/ext/ml\" sdk-adapters SDK_OUT=build/hidden ALIEN=\"$2\" ALIEN_RUN=\"$3\" >&2 || exit 1\n"
+                          "s=$(nm -g -P \"$1\"/ext/ml/build/hidden/libalien_ml_vulkan.*) || exit 1\nprintf '%s\\n' \"$s\" | grep 'rt_vulkan_.* T '\nexit 0")
+                     "sh" tree (built repo "alien") (built repo "alien-run")) ""))
+
+;; The SDK build is that of ext/ml/Makefile, with the compiler and the flags of the caller, and nm must succeed.
+(def- sdk-env-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (list "--root" post "--strict-post-cutover")) (tree (sh/path-join work "hidden")) (nm (sh/path-join work "failing-nm"))
+         (cc (clang-like work)) (spaced (sh/path-join work "a b")))
+    (sh/copy-tree post tree)
+    (sh/mkdir-p spaced)
+    (sh/write-atomic nm "#!/bin/sh\nnm \"$@\"\nexit 3\n" 493)
+    (let ((hid (hidden-build repo tree)))
+      (plus
+        (plus (judge (cat "H1: strict mode with CC=" (sh/basename cc)) "" (run-env repo (list (cat "CC=" cc)) args))
+              (judge "H1: strict mode with a scratch folder whose path has a space" "" (run-env repo (list (cat "TMPDIR=" spaced)) args)))
+        (plus (plus (report "H2: make builds the libraries with CFLAGS=-fvisibility=hidden, and they export nothing"
+                            (and (fx= (at hid 0) 0) (equal (at hid 1) "")) hid)
+                    (judge "H2: strict mode with CFLAGS=-fvisibility=hidden"
+                           "[SDK-SYMBOLS] libalien_ml_vulkan does not define rt_vulkan_add_f32, which the "
+                           (run-env repo (list "CFLAGS=-fvisibility=hidden") args)))
+              (judge "L1: an nm that lists every symbol and then fails"
+                     (cat "[SDK-SYMBOLS] nm of " (ext "rt_aln/core/vulkan_as_helpers.als") ": exit 3") (run-env repo (list (cat "NM=" nm)) args)))))))
+
+;; H3: a missing tool fails strict mode, and only a dry run may go on without it, never with [PASS].
+(def- r4-tool-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((none "/nonexistent/tool") (args (list "--root" post "--strict-post-cutover"))
+         (bin (sh/path-join work "gate-alone"))
+         (b (sh/exec-cmd (list (built repo "alien") "--lib-dir" (sh/path-join repo "lib") "--file" (sh/path-join repo (tool-rel))
+                               "--link-exe" bin) ""))
+         (bare (list "env" "-u" "ALIEN_BIN" "-u" "ALIEN_RUN_BIN" "-u" "ALIEN_SCRIPT_PATH" "PATH=/usr/bin:/bin" (cat "HOME=" work) bin))
+         (alone (sh/exec-in-dir post nil (append bare args) ""))
+         (dry (sh/exec-in-dir post nil (append bare (append args (list "--dry-run"))) ""))
+         (bad (sh/path-join work "dry-bad"))
+         (full (run-tool repo (append args (list "--dry-run")))))
+    (sh/copy-tree post bad)
+    (put-file bad (ext "rt_a.c") "1")
+    (let ((dry-bad (sh/exec-in-dir bad nil (append bare (list "--root" bad "--strict-post-cutover" "--dry-run")) "")))
+      (plus
+        (plus (judge "H3: strict mode without the Alien compiler" "[TOOL-MISSING] alien not found" (run-tool repo (append args (list "--alien" none))))
+              (plus (judge "H3: strict mode without a C compiler" "[TOOL-MISSING] cc not found" (run-env repo (list (cat "CC=" none)) args))
+                    (plus (judge "H3: strict mode without make" "[TOOL-MISSING] make not found" (run-env repo (list (cat "MAKE=" none)) args))
+                          (judge "H3: strict mode without nm" "[TOOL-MISSING] nm not found" (run-env repo (list (cat "NM=" none)) args)))))
+        (plus (plus (judge "H3: strict mode where no Alien tool is installed" "[TOOL-MISSING] alien-run not found" (if (fx= (at b 0) 0) alone b))
+                    (report "H3: a dry run names the skipped checks and prints no PASS"
+                            (and (fx= (at dry 0) 0) (s/contains (at dry 1) "[SKIP] alien not found") (s/contains (at dry 1) "[DRY-RUN]")
+                                 (not (s/contains (at dry 1) "[PASS]"))) dry))
+              (plus (judge "H3: a dry run still fails on a violation" "[LEGACY-C] 1 C files left" dry-bad)
+                    (judge "H3: a dry run with every tool runs every check" "" full)))))))
+
+;; H1: a helper that only the Apple branch calls moves to the source of the other library, and its declaration goes on
+;; in a second line. Each source still compiles and both libraries still link on Linux.
+(def- moved-helper-case ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (sh/path-join work "moved")) (mtl (ext "rt_aln/core/metal_as_helpers.als")) (vk (ext "rt_aln/core/vulkan_as_helpers.als"))
+         (src (read-file (sh/path-join post mtl))) (from (string-find src "(def mtl_as_round_alloc " 0)) (to (string-find src "\n\n" from))
+         (body (sub src from to)))
+    (sh/copy-tree post tree)
+    (put-file tree mtl (cat (sub src 0 from) (sub src to (len src))))
+    (put-file tree vk (cat (read-file (sh/path-join post vk)) "\n" body "\n"))
+    (put-file tree (ext "rt_metal_ops.m")
+              (patched tree (ext "rt_metal_ops.m") "extern int64_t mtl_as_round_alloc(" "extern int64_t\nmtl_as_round_alloc("))
+    (let ((r (run-tool repo (list "--root" tree "--strict-post-cutover"))))
+      (plus (judge "H1: a Metal helper in the Vulkan source is missing in its own library, also when its declaration has two lines"
+                   (cat "[SDK-SYMBOLS] " mtl " does not define mtl_as_round_alloc, which the ") r)
+            (judge "H1: and the contract of the other library does not list it"
+                   (cat "[SDK-SYMBOLS] " vk " defines mtl_as_round_alloc, which the ") r)))))
+
+;; Runs the passing trees and the cases that look at the tree afterwards.
+(def- r4-positives ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((runs (sh/run-parallel (sh/nproc) (passing-specs repo work post (r4-passing) 0 nil)))
+         (cases (reverse (foldl (lambda ((acc (list (vec str))) (c (pair str (list (pair str str))))) -> (list (vec str))
+                                  (cons (vec (car c) "" "" "" "") acc)) nil (r4-passing)))))
+    (plus (judge-all cases runs (cons 0 0))
+          (plus (plus (manifest-cases repo work post) (plus (plus-recipe-case repo work post) (scratch-file-case repo work post)))
+                (plus (plus (parse-tool-cases repo work post) (overwrite-case repo work post))
+                      (plus (renamed-runner-cases repo work post) (plus (no-c-case repo work post) (moved-helper-case repo work post))))))))
+
+;; Tail-folds a list.
+(def- (foldl a b) ((f (fn (a b) a)) (acc a) (xs (list b))) -> a
+  (if (null xs) acc (foldl f (funcall f acc (car xs)) (cdr xs))))
+
+;; M4/M8/M3/H3-noise positive cases: relative root, generated overlay, CHANGELOG/comments/URLs/unrelated/binary.
+(def- r2-positive-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (sh/path-join work "relative")))
+    (sh/copy-tree post tree)
+    (put-file tree (ext "build/rt_metal_msl_gen.h") "static const char *msl = \"msl\";\n")
+    (put-file tree "tests/ml/rt_aln/generated_test.aln" (quotes (ext "build/rt_metal_msl_gen.h")))
+    (put-file tree "docs/CHANGELOG.md" (cat "Removed " (inventory-leaf) " and " (inventory-c) ".\n"))
+    (put-file tree "Makefile" (cat "# removed " (inventory-leaf) " and " (inventory-c) "\nall:\n"))
+    (put-file tree "docs/urls.md" (cat "See https://example.com/" (inventory-leaf) " and http://x/" (inventory-c) "\n"))
+    (put-file tree (cat "ext/other/" "rt_com" "mon.h") "extern int other_common(void);\n")
+    (put-file tree "ext/other/use.c" (cat "#include \"" "rt_com" "mon.h\"\nextern int other_use(void);\n"))
+    (put-file tree "docs/img.gif" (cat "GIF89a " (inventory-leaf) "\n"))
+    (let* ((args (append (tool-command repo) (list "--root" "." "--strict-post-cutover")))
+           (ok (sh/exec-in-dir tree nil args ""))
+           (rep (run-tool repo (list "--root" tree "--report")))
+           (clean (report "M4/M8/H3: relative root, overlay, CHANGELOG, comments, URLs, unrelated pkg, and gif pass"
+                          (and (fx= (at ok 0) 0) (equal (at ok 2) "")
+                               (fx= (at rep 0) 0) (has-line (at rep 1) "legacy_c files=0 bytes=0")) ok)))
+      (sh/exec-cmd (list "rm" "-rf" (sh/path-join tree "docs")) "")
+      (let ((bad (sh/exec-in-dir tree nil args "")))
+        (plus clean (report "M4: relative root must not hide a missing directory"
+                            (and (fx= (at bad 0) 1) (s/contains (at bad 2) "[REQUIRED-DIR] docs")) bad))))))
+
+;; M5: on a post-cutover tree with 0 legacy C and 0 leaf files, strict MUST exit 0 (dead link must fail).
+(def- m5-cases ((repo str) (work str) (post str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((clean-tree-p (sh/path-join work "m5-clean"))
+         (bad-tree-p (sh/path-join work "m5-dead")))
+    (sh/copy-tree post clean-tree-p)
+    (sh/copy-tree post bad-tree-p)
+    (put-file bad-tree-p "docs/dead.md" (cat "[dead](../" (ext "gone.h") ")\n"))
+    (let ((ok (run-tool repo (list "--root" clean-tree-p "--strict-post-cutover")))
+          (bad (run-tool repo (list "--root" bad-tree-p "--strict-post-cutover"))))
+      (plus (report "M5: live-strict-ok-p accepts exit 0 on clean post-cutover tree"
+                    (live-strict-ok-p 0 0 ok) ok)
+            (report "M5: live-strict-ok-p rejects exit 1 from a single dead link"
+                    (and (fx= (at bad 0) 1) (not (live-strict-ok-p 0 0 bad))) bad)))))
+
+;; H3 also requires honest pre-cutover reporting without rejecting live references before deletion.
+(def- r2-pre-report ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tree (clean-tree (sh/path-join work "r2-pre-report"))))
+    (put-file tree "Makefile" (cat "include " (ext "rt_a.h") "\n"))
+    (let ((r (run-tool repo (list "--root" tree "--report"))))
+      (report "H3: live pre-cutover reference is reported honestly"
+              (and (fx= (at r 0) 0) (has-line (at r 1) "[CHECKOUT-REFERENCE] Makefile needs rt_a.h")) r))))
+
+;; Runs the blocker regressions, a clean replay, and positive retained-output/relative-root cases.
+(def- r2-tests ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((post (sh/path-join work "post")))
+    (plus (plus (run-cases repo work post "r2-" (r2-cases)) (run-cases repo work post "r4-" (r4-cases)))
+          (plus (plus (r2-positive-cases repo work post) (plus (r4-positives repo work post) (plus (r4-tool-cases repo work post) (sdk-env-cases repo work post))))
+                (plus (m5-cases repo work post) (r2-pre-report repo work))))))
+
+;; Builds the checker with each set of flags and runs all modes on both trees. The output must be that
+;; of the first run.
+(def- build-cases ((repo str) (work str) (flags (list (list str))) (want str) (acc (pair i64 i64)))
+  -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (null flags)
+    acc
+    (let* ((bin (sh/path-join work "gate.bin"))
+           (b (sh/exec-cmd (append (cons (built repo "alien") (car flags))
+                                   (list "--lib-dir" (sh/path-join repo "lib") "--lib-dir" (sh/path-join repo "tools/scripts")
+                                         "--file" (sh/path-join repo (tool-rel)) "--link-exe" bin)) ""))
+           (args (list "--report" "--check-rt-aln" "--check-tests" "--strict-post-cutover"))
+           (r1 (sh/exec-cmd (append (list bin "--root" (sh/path-join work "pre")) args) ""))
+           (r2 (sh/exec-cmd (append (list bin "--root" (sh/path-join work "post")) args) ""))
+           (got (cat (str (at r1 0)) (at r1 1) (at r1 2) (str (at r2 0)) (at r2 1) (at r2 2))))
+      (build-cases repo work (cdr flags) (if (equal want "") got want)
+        (plus acc
+          (report (cat "same output when built with " (string-join (car flags) " "))
+                  (and (fx= (at b 0) 0) (fx= (at r1 0) 1) (fx= (at r2 0) 0) (or (equal want "") (equal got want)))
+                  (if (fx= (at b 0) 0) r2 b)))))))
+
+;; Counts the files that a find expression selects, and their bytes, as a line of the report.
+(def- oracle-line ((repo str) (label str) (expr str)) -> str !exec
+  (let* ((sel (cat "cd \"$1\" && find ext/ml \\( -path ext/ml/rt_aln \\)"
+                   " -prune -o -path ext/ml/build -prune -o -type f " expr))
+         (n (sh/exec-cmd (list "sh" "-c" (cat sel " -print | wc -l") "sh" repo) ""))
+         (b (sh/exec-cmd (list "sh" "-c" (cat sel " -exec cat {} + | wc -c") "sh" repo) "")))
+    (cat label " files=" (s/trim (at n 1)) " bytes=" (s/trim (at b 1)))))
+
+;; Compares one line of report r with the independent count.
+(def- oracle-case ((repo str) (r (tuple i64 str str)) (label str) (expr str)) -> (pair i64 i64) (!io !exec)
+  (let ((want (oracle-line repo label expr)))
+    (report (cat "this checkout: " want) (has-line (at r 1) want) r)))
+
+;; The integer after key in a report, or -1.
+(def- count-after ((text str) (key str)) -> i64
+  (let ((i (string-find text key 0)))
+    (if (fx< i 0)
+      -1
+      (let ((from (fx+ i (len key))))
+        (or (s/parse-int-strict (sub text from (string-find text " " from))) -1)))))
+
+;; Strict verdict rule: when both legacy counts are 0, strict MUST exit 0 with no stderr.
+(def- live-strict-ok-p ((c i64) (l i64) (r (tuple i64 str str))) -> bool
+  (and (fx>= c 0) (fx>= l 0)
+       (if (and (fx= c 0) (fx= l 0))
+         (and (fx= (at r 0) 0) (equal (at r 2) "") (s/starts-with (at r 1) "[PASS]"))
+         (and (fx= (at r 0) 1)
+              (if (fx= c 0)
+                (not (s/contains (at r 2) "[LEGACY-C]"))
+                (s/contains (at r 2) (cat "[LEGACY-C] " (str c) " C files left in ext/ml/")))
+              (if (fx= l 0)
+                (not (s/contains (at r 2) "[LEGACY-LEAVES]"))
+                (s/contains (at r 2) (cat "[LEGACY-LEAVES] " (str l) " leaf files left in ext/ml/")))))))
+
+;; The strict check on this checkout reports the same numbers of legacy files as the report, or exits 0 at zero.
+;; While legacy files are left it must fail anyway, so it runs without the compiler, whose checks take a minute.
+(def- live-strict ((repo str) (rep (tuple i64 str str))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((c (count-after (at rep 1) "legacy_c files="))
+         (l (count-after (at rep 1) "legacy_leaves files="))
+         (args (list "--root" repo "--strict-post-cutover"))
+         (r (run-tool repo (if (fx= (fx+ c l) 0) args (append args (list "--alien" "/nonexistent/alien"))))))
+    (report (cat "this checkout: strict check finds " (str c) " C files and " (str l) " leaf files")
+            (live-strict-ok-p c l r)
+            r)))
+
+;; The report on this checkout agrees with find and wc for each class that the cutover touches.
+(def- repo-cases ((repo str)) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((r (run-tool repo (list "--root" repo "--report")))
+         (leaf-x "\\( -name '*_leaves.aln' -o -name '*_leaves_*.aln' \\) ! -name 'emit_*'")
+         (c-x (cat "\\( -name '*.c' -o -name '*.h' -o -name '*.m' -o -name '*.mm' -o -name '*.cpp' \\)"
+                   " ! -path 'ext/ml/rt_metal_ops.[hm]' ! -path 'ext/ml/rt_vulkan_ops.[ch]'"
+                   " ! -path ext/ml/rt_vulkan_spirv.h")))
+    (plus
+      (plus (report "this checkout: report passes with no overlap"
+                    (and (fx= (at r 0) 0) (has-line (at r 1) "emitter_overlaps=0")) r)
+            (plus (report "this checkout: the leaf build script stays"
+                          (has-line (at r 1) (oracle-line repo "retained_build" "-name build_fs_leaf_obj.aln")) r)
+                  (live-strict repo r)))
+      (plus (oracle-case repo r "legacy_c" c-x)
+            (plus (oracle-case repo r "legacy_leaves" leaf-x)
+                  (oracle-case repo r "retained_emitters" "-name 'emit_*.aln'"))))))
+
+;; Counts the tests under tests/ml/ that hold the name of a leaf source outside a full-line comment. The
+;; count is 0 after the deletion.
+(def- grep-count ((repo str)) -> i64 !exec
+  (let ((r (sh/exec-cmd
+             (list "sh" "-c"
+                   (cat "cd \"$1\" && pat=$(find ext/ml \\( -name '*_leaves.aln' -o -name '*_leaves_*.aln' \\)"
+                        " ! -path 'ext/ml/build/*' ! -name 'emit_*' |"
+                        " sed 's|.*/||; s|[.]|[.]|' | paste -sd '|' -) &&"
+                        " if [ -z \"$pat\" ]; then echo 0; else"
+                        " find tests/ml -name '*.aln' ! -name 'run_ml_tests.aln' ! -name 'run_cpu_fuzz.aln'"
+                        " -exec grep -hEHv '^ *;' {} + | grep -E \"[:/\\\" ]($pat)\" | cut -d: -f1 | sort -u | wc -l; fi")
+                   "sh" repo) "")))
+    (or (s/parse-int-strict (s/trim (at r 1))) -1)))
+
+;; Checks on this checkout: the runtime stands alone, each direct companion is found, and this file is not
+;; one of the tests that the deletion affects. --check-tests must pass while there are companions. After
+;; the deletion it may fail until the last test is edited, but then it says why.
+(def- live-cases ((repo str)) -> (pair i64 i64) (!io !fs-ro !exec !try)
+  (let* ((c (run-tool repo (list "--root" repo "--check-rt-aln")))
+         (t1 (run-tool repo (list "--root" repo "--check-tests")))
+         (n (grep-count repo)))
+    (plus (report "this checkout: the runtime passes" (fx= (at c 0) 0) c)
+          (report (cat "this checkout: at least " (str n) " companions, as grep finds")
+                  (and (or (fx= (at t1 0) 0) (and (fx= n 0) (s/contains (at t1 2) "[TEST-DANGLING]")))
+                       (not (s/contains (cat (at t1 1) (at t1 2)) "p3_cutover_gate_test.aln"))
+                       (fx>= n 0) (fx>= (count-after (at t1 1) "\ncompanions files=") n))
+                  t1))))
+
+;; Runs every group of cases in the scratch folder work.
+(def- run-all ((repo str) (work str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (plus
+    (plus (tree-cases repo work) (run-planted repo work (planted-cases) 0 (cons 0 0)))
+    (plus
+      (plus (report-cases repo work) (plus (spirv-case repo work) (plus (test-cases repo work) (generator-cases repo work (generator-rows) 0 (cons 0 0)))))
+      (plus
+        (plus (strict-trees repo work)
+              (build-cases repo work (list (list "-O2") (list "-O1") (list "-O1" "--gc-size" "65536")) "" (cons 0 0)))
+        (plus (r2-tests repo work) (plus (repo-cases repo) (live-cases repo)))))))
+
+;; Entry point: runs every case in private scratch and prints the number of checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((sc (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (repo (or (if (null sc) nil (find-root (sh/dirname sc))) (find-root (sh/cwd)))))
+    (if (null repo)
+      (progn (print-err "[FAIL] p3_cutover_gate_test: could not find the checkout") 1)
+      (let* ((c (sh/with-temp-dir "ml-phase3-cutover"
+                  (lambda ((work str)) -> (pair i64 i64) (run-all repo work))))
+             (n (str (car c))))
+        (if (fx= (cdr c) 0)
+          (progn (print (cat "[PASS] p3_cutover_gate_test: ALL PASSED (" n " checks)")) 0)
+          (progn (print (cat "[FAIL] p3_cutover_gate_test: " (str (cdr c)) " of " n " checks FAILED")) 1))))))
