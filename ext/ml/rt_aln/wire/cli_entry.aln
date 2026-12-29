@@ -760,11 +760,14 @@
       (unlock-and-serve dir sock cfg (at lr 1) sfd lfd))))
 
 ;; True on aarch64, from machine at offset 260 of struct utsname.
-;; Uses ffi-ptr-add never fx+ so tagged ARM64 MTE/TBI pointers are safe.
+;; Uses ffi-ptr-add never fx+ so tagged ARM64 MTE/TBI pointers are safe. The
+;; allocation is checked before uname runs, so a failed malloc never reaches
+;; libc as a null buffer.
 (def- host-aarch64? () -> bool !ffi
-  (let* ((ub (c-malloc 1024)) (rc (c-uname ub)))
+  (let ((ub (c-malloc 1024)))
     (if (= ub 0) nil
-      (let ((m (if (fx= rc 0) (ffi-read-cstr (ffi-ptr-add ub 260) 65) "")))
+      (let* ((rc (c-uname ub))
+             (m (if (fx= rc 0) (ffi-read-cstr (ffi-ptr-add ub 260) 65) "")))
         (progn (c-free ub) (equal m "aarch64"))))))
 
 ;; Open flags for one job. x86-64 and aarch64 agree on O_CREAT 64, O_EXCL 128,
