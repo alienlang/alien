@@ -34,6 +34,7 @@
       (cons "core-and-mt" "build/alien-test --only 0 --dir src")
       (cons "core-and-mt" "make air-m2-selftest")
       (cons "core-and-mt" "make templates-check")
+      (cons "core-and-mt" "build/alien-runner -j 4 quick")
       (cons "core-and-mt" "make test-umac-batch-image")
       (cons "core-and-mt" "make examples")
       (cons "core-and-mt" "make check-test-hygiene")

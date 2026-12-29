@@ -11,6 +11,8 @@
           xrt-safe-home-p xrt-augment-path xrt-detect-affinity-cpus
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files xrt-fmt-exceptions
           xrt-fmt-job xrt-fmt-self-test
+          xrt-quick-checks xrt-quick-problem xrt-quick-limit xrt-quick-jobs xrt-quick-gap xrt-jobs-named xrt-quick-self-test
+          xrt-quick-stand-in xrt-quick-log xrt-quick-meet xrt-quick-empty-repo xrt-quick-failed
           xrt-wave1-lib-jobs xrt-compression-manifest xrt-a64-mt-manifest xrt-topic-sources)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
@@ -592,6 +594,137 @@
                   (if (not (null online))
                     (xrt-intersect-cpu-ranges allowed online 0)
                     (xrt-sum-cpu-ranges allowed 0))))))))))
+
+  ;; Fast checks that no other CI job runs, by their names in the job table of `test`. CI runs them as one gate with
+  ;; `alien-runner -j 4 quick`. This is the only list, and xrt-quick-problem pins how many it holds.
+  (def xrt-quick-checks () -> (list str)
+    (list "stage0_vm --self-test" "alien-runner summary-selftest" "actor-oom-isolation" "tls-layout-sandbox" "node-auth-negative"
+          "alien-opt --self-test" "alien-verify --self-test" "alien-fmt --self-test" "alien-air-eval --self-test"
+          "alien --reader-self-test" "run_verify --summary-selftest" "loop-bce-eq-ct-o2 (x64)" "loop-bce-eq-ct-o2 (a64)"
+          "no-duplicate-toplevel-defs" "assemble-atomicity" "pkg-selection" "loc_hygiene_test" "rt-fd-fchmod-test" "rt-proc-pgrp-test"
+          "check_ml_rt_size_test" "rebench_wip_test"))
+
+  ;; Why the names xs are not the 21 different quick checks, or "".
+  (def xrt-quick-problem ((xs (list str))) -> str
+    (let ((n (length xs)) (u (length (s/uniq-sorted (s/sort-strings xs)))))
+      (cond ((not (fx= n 21)) (cat "the list of quick checks has " (str n) " names, want 21"))
+            ((not (fx= u n)) "the list of quick checks has a name twice")
+            (t ""))))
+
+  ;; Seconds that one quick check may take. With 21 checks, four at a time, all of them end within (20 / 4 + 1) * 60 = 360 s,
+  ;; also if every one hangs. The gate in the workflow has 400 s, so it always gets to name them.
+  (def xrt-quick-limit () -> i64 60)
+
+  ;; Command jobs that start the runner self once for each of names in the checkout repo, for at most limit seconds.
+  (def xrt-quick-jobs ((self str) (repo str) (names (list str)) (limit i64) acc)
+    (if (null names) (reverse acc)
+      (xrt-quick-jobs self repo (cdr names) limit
+        (cons (vec 'cmd (car names) "" (vec (list self "-j" "1" "--only" (car names) "test") nil repo limit)) acc))))
+
+  ;; The only lines with SKIP that a quick check may print: these parts need Lean, which the job of the gate does not have.
+  ;; rt-proc-pgrp-test skips a part without python3 or where seccomp filters are forbidden. GitHub's runner has both, so a skip
+  ;; there is a change that someone should see, and stays red.
+  (def- quick-skips ((name str)) -> (list str)
+    (cond ((equal name "alien-opt --self-test")
+           (list "[SKIP] r3-live-module-lean-kernel: lean not found" "[SKIP] opt-e2e-lean-kernel: lean not found"
+                 "[SKIP] t9b-f2-lean-kernel-router-let: lean not found"))
+          ((equal name "run_verify --summary-selftest")
+           (list "[SKIP] pattern-def explicit-binder live Lean kernel self-test: lean not found"
+                 "[PASS-WITH-SKIPS] run_verify.aln summary-selftest (lean not found; live Lean checks skipped)"))
+          (t nil)))
+
+  ;; Why the quick check name did not pass although it exited 0 with the output lines, or nil. The words FAIL and SKIP count
+  ;; anywhere in a line, so colours or other brackets do not hide them. Small letters do not count, because good lines have
+  ;; "0 failed" and names with "skips". A check that says only "not run" or "failed: x" and exits 0 passes; none does that today.
+  (def- quick-gap-loop ((lines (list str)) (ok (list str))) -> (? str)
+    (cond ((null lines) nil)
+          ((s/contains (car lines) "FAIL") (cat "exit code 0, but a failure in the output: " (car lines)))
+          ((and (s/contains (car lines) "SKIP") (null (member (car lines) ok))) (cat "a skip that is not allowed: " (car lines)))
+          (t (quick-gap-loop (cdr lines) ok))))
+
+  ;; How a line of a constant-time check starts that passed at both levels, in AIR-L and in machine code: each of the functions
+  ;; fs at each of the -O levels opts.
+  (def- ct-wants ((opts (list str)) (fs (list str)) (acc (list str))) -> (list str)
+    (cond ((null opts) (reverse acc)) ((null fs) (ct-wants (cdr opts) (ct-functions) acc))
+          (t (ct-wants opts (cdr fs) (cons (cat "CT-CHECK PASS [" (car opts) "] " (car fs) ":0s levelA=pass levelB=pass ") acc)))))
+  (def- ct-functions () -> (list str) (list "ct-load-fold" "ct-load-fold-ne" "ct-load-fold-swap"))
+
+  ;; Lines that the quick check name must print. A loop-bce check also passes when a dump has lost one level, and says so only
+  ;; as "levelB=skipped", so each of its functions must have both.
+  (def- quick-wants ((name str)) -> (list str)
+    (cond ((equal name "loop-bce-eq-ct-o2 (x64)") (ct-wants (list "O1" "O2") (ct-functions) nil))
+          ((equal name "loop-bce-eq-ct-o2 (a64)") (ct-wants (list "a64-O1" "a64-O2") (ct-functions) nil))
+          (t nil)))
+
+  (def- starts-any ((lines (list str)) (want str)) -> bool (and (pairp lines) (or (s/starts-with (car lines) want) (starts-any (cdr lines) want))))
+  ;; The first of wants with which none of lines starts, or nil.
+  (def- quick-missing ((wants (list str)) (lines (list str))) -> (? str)
+    (cond ((null wants) nil) ((starts-any lines (car wants)) (quick-missing (cdr wants) lines)) (t (car wants))))
+
+  ;; Why the quick check name with the output out is no pass although it exited 0, or nil. Other jobs have no such rule.
+  (def xrt-quick-gap ((name str) (out str)) -> (? str)
+    (if (null (member name (xrt-quick-checks))) nil
+      (let* ((lines (s/split-lines out)) (miss (quick-missing (quick-wants name) lines)))
+        (if (null miss) (quick-gap-loop lines (quick-skips name)) (cat "exit code 0, but no line starts with: " miss)))))
+
+  ;; Jobs of js whose name, the second field, is label.
+  (def xrt-jobs-named (js (label str) acc)
+    (if (null js) (reverse acc) (xrt-jobs-named (cdr js) label (if (equal (at (car js) 1) label) (cons (car js) acc) acc))))
+
+  ;; Name of the first of these rules that does not hold, or nil.
+  (def xrt-quick-self-test () -> (? str)
+    (let* ((xs (xrt-quick-checks)) (js (list (vec 'cmd "a") (vec 'cmd "b") (vec 'cmd "a"))) (opt "alien-opt --self-test") (esc (bytes-byte 27))
+           (lean "[SKIP] opt-e2e-lean-kernel: lean not found") (red (lambda ((n str) (o str)) -> bool (stringp (xrt-quick-gap n (cat "ok\n" o "\nok\n")))))
+           (x64 "loop-bce-eq-ct-o2 (x64)") (a64 "loop-bce-eq-ct-o2 (a64)") (cx (string-join (quick-wants x64) "\n")) (ca (string-join (quick-wants a64) "\n"))
+           (last "O2] ct-load-fold-swap:0s levelA=pass levelB=pass "))
+      (cond ((not (equal (xrt-quick-problem xs) "")) (xrt-quick-problem xs))
+            ((equal (xrt-quick-problem (cdr xs)) "") "a missing quick check is not noticed")
+            ((equal (xrt-quick-problem (cons (car xs) (cons (car xs) (cddr xs)))) "") "a quick check listed twice is not noticed")
+            ((not (and (fx>= (xrt-quick-limit) 30) (fx<= (fx* (fx+ (fx/ (fx+ (length xs) 2) 4) 1) (xrt-quick-limit)) 360))) "a quick check has less than 30 s, or their limits add up to more than 360 s")
+            ((not (equal (list (length (xrt-jobs-named js "a" nil)) (length (xrt-jobs-named js "b" nil)) (length (xrt-jobs-named js "" nil))) '(2 1 0)))
+             "jobs are not found by their exact name")
+            ((or (funcall red opt "all good, 0 failed") (funcall red opt lean) (funcall red "other-job" "[FAIL] x")) "a good quick check, or another job, is refused")
+            ((not (and (funcall red opt "[FAIL] x") (funcall red opt "FAILED: 1") (funcall red opt (cat esc "[31m[FAIL]" esc "[0m x")))) "a failure line is not noticed")
+            ((not (and (funcall red opt "[SKIP] x: gcc not found") (funcall red opt (cat esc "[33m[SKIP]" esc "[0m x")) (funcall red opt "[PASS-WITH-SKIPS] x")
+                       (funcall red opt "[SKIP] make: lean not found") (funcall red opt (cat lean ", and more")) (funcall red "pkg-selection" lean)))
+             "a skip that is not allowed is not noticed")
+            ((or (funcall red x64 cx) (funcall red a64 ca)) "a full constant-time check is refused")
+            ((not (and (funcall red x64 (s/replace-all cx last "O2] ct-load-fold-swap:0s levelA=pass levelB=skipped "))
+                       (funcall red a64 (s/replace-all ca last "O2] ct-load-fold-swap:0s levelA=skipped levelB=pass "))
+                       (funcall red x64 (s/replace-all cx last "O2] ct-load-fold:0s levelA=pass levelB=pass ")) (funcall red a64 cx) (funcall red x64 ca) (funcall red a64 "")))
+             "a constant-time check without one of its functions or levels is not noticed")
+            (t nil))))
+
+  ;; Write the script dir/name, a stand-in for the runner. It notes its arguments and its time limit in dir/quick.log, then runs
+  ;; the `case` arms for the check it was asked for. Its parent is `timeout -k 2 -- LIMIT ...`.
+  (def xrt-quick-stand-in ((dir str) (name str) (arms str)) -> str (!fs !fs-ro !exec)
+    (let ((p (sh/path-join dir name)))
+      (progn (write-file p (cat "#!/bin/sh\nl=$(ps -o args= -p \"$PPID\" | sed -n 's/.* -k 2 -- \\([0-9]*\\) .*/\\1/p')\necho \"$* $l\" >> '" dir
+                                "/quick.log'\ncase \"$4\" in " arms " esac\n"))
+             (sh/chmod "0755" p) p)))
+
+  ;; The lines of quick.log, in any order, when `quick` starts each of names once.
+  (def xrt-quick-log ((names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (s/sort-strings acc) (xrt-quick-log (cdr names) (cons (cat "-j 1 --only " (car names) " test " (str (xrt-quick-limit))) acc))))
+
+  ;; `case` arms with which the first three checks wait for the fourth, and fail after 10 s. That needs four at a time.
+  (def xrt-quick-meet ((names (list str)) (dir str)) -> str
+    (cat "'" (nth 0 names) "'|'" (nth 1 names) "'|'" (nth 2 names) "') i=0; until [ -e '" dir "/fourth' ]; do i=$((i+1)); [ $i -lt 200 ] || exit 4; sleep 0.05; done;; '"
+      (nth 3 names) "') : > '" dir "/fourth';;"))
+
+  ;; Make in dir what the runner knows a checkout by, but no sources, and in build/ a script that does nothing for each of bins.
+  (def xrt-quick-empty-repo ((dir str) (bins (list str))) -> str (!fs !fs-ro !exec)
+    (progn (sh/mkdir-p (sh/path-join dir "src")) (sh/mkdir-p (sh/path-join dir "tools")) (sh/mkdir-p (sh/path-join dir "build"))
+           (write-file (sh/path-join dir "Makefile") "") (write-file (sh/path-join dir "tools/xa_cli.aln") "") (write-file (sh/path-join dir "tools/xa_run_tests.aln") "")
+           (empty-tools (sh/path-join dir "build") bins) dir))
+  (def- empty-tools ((dir str) (bins (list str))) -> nil (!fs !fs-ro !exec)
+    (if (null bins) nil
+      (let ((p (sh/path-join dir (car bins)))) (progn (write-file p "#!/bin/sh\nexit 0\n") (sh/chmod "0755" p) (empty-tools dir (cdr bins))))))
+
+  ;; The sorted names below "FAILED steps:" in the output of the runner.
+  (def xrt-quick-failed ((out str)) -> (list str)
+    (let* ((h "FAILED steps:\n") (i (string-find out h 0)))
+      (if (fx< i 0) nil (s/sort-strings (s/split-lines (s/replace-all (s/trim (sub out (fx+ i (len h)) (len out))) "\n  " "\n"))))))
 
   ;; True iff `sys-lstat` of `p` succeeds with exact file-type mode bits `want` (16384 dir, 32768 regular file).
   (def xrt-lstat-kind-p (p want) (!fs-ro !try)
