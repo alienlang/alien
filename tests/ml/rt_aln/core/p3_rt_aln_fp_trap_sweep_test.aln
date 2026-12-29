@@ -60,6 +60,8 @@
 (import ml.math_pure :as mp)
 (import f32_math :as fm)
 (import cuda_numeric :as cn)
+(import cuda_shampoo_core :as sc)
+(import engine_rocm_abi :as ra)
 (import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
@@ -399,6 +401,49 @@
                  (chk "control: child of fork exits via SIGFPE"
                    (and (fx= w pid) (fx= (fxand st 127) 8))))))))))))
 
+;; Classification and ordered bounds must reject signaling NaNs before comparing
+;; while accepting either infinity; absolute value clears the sign of zero
+;; without arithmetic on NaN payloads.
+(def- numeric-edges! ((m Masks)) -> i64 (!io !ffi)
+  (sum-fails
+    (list
+      (probe-bool! m "shampoo finite rejects signaling NaN"
+        (lambda () -> bool (not (sc/finite? (bits->f64 9218868437227405313)))))
+      (probe-bool! m "shampoo lower bound rejects signaling NaN"
+        (lambda () -> bool
+          (and (not (sc/f64>= (bits->f64 9218868437227405313) 0.0))
+               (not (sc/f64>= 0.0 (bits->f64 9218868437227405313))))))
+      (probe-bool! m "shampoo upper bound rejects signaling NaN"
+        (lambda () -> bool
+          (and (not (sc/f64<= 0.0 (bits->f64 18442240474082181121)))
+               (not (sc/f64<= (bits->f64 18442240474082181121) 0.0)))))
+      (probe-bool! m "shampoo lower bound accepts infinities"
+        (lambda () -> bool
+          (and (sc/f64>= (POS) (POS))
+               (sc/f64>= (NEG) (NEG))
+               (sc/f64>= (POS) 1.5)
+               (sc/f64>= 1.5 (NEG))
+               (sc/f64>= (POS) (NEG))
+               (not (sc/f64>= (NEG) (POS))))))
+      (probe-bool! m "shampoo upper bound accepts infinities"
+        (lambda () -> bool
+          (and (sc/f64<= (POS) (POS))
+               (sc/f64<= (NEG) (NEG))
+               (sc/f64<= 1.5 (POS))
+               (sc/f64<= (NEG) 1.5)
+               (sc/f64<= (NEG) (POS))
+               (not (sc/f64<= (POS) (NEG))))))
+      (probe-bool! m "ROCm FP8 admission rejects signaling NaN"
+        (lambda () -> bool
+          (not (ra/rocm-fp8-gemm-valid 28 28 0 0 (bits->f64 9218868437227405313) nil))))
+      (probe-bool! m "shampoo abs clears negative zero"
+        (lambda () -> bool
+          (u64= (f64->bits (sc/absf (bits->f64 9223372036854775808))) 0)))
+      (probe-bool! m "shampoo abs clears negative signaling NaN sign"
+        (lambda () -> bool
+          (u64= (f64->bits (sc/absf (bits->f64 18442240474082181121))) 9218868437227405313))))
+    0))
+
 ;; Repository root forwarded from the parent to a child (""/unset outside it).
 (def- repo-path () -> str !exec (or (sh/getenv "FP_TRAP_IN_CHILD_DIR") ""))
 
@@ -488,7 +533,7 @@
          (rt (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln") "ext/ml/rt_aln"))
          (cuda (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda") "ext/ml/rt_aln/cuda"))
          (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln") "tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"))
-         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" (sh/path-join rt "cuda_shampoo") "--lib-dir" (sh/path-join rt "engines") "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
          (build (sh/exec-cmd argv "")))
     (if (not (fx= (at build 0) 0))
       (progn (print (cat "FAIL " label " child build: " (at build 1) (at build 2))) 1)
@@ -542,7 +587,7 @@
 (def- run-all! ((m Masks) (ap str)) -> i64 (!io !ffi !exec !fs-ro !try)
   (fx+ (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
                         (control-fork-sigfpe! m) (constants-clean! m) (math-pure! m) (f32-math! m) (cuda-numeric! m)
-                        (vector-probes! m) (armed-survives! m)
+                        (vector-probes! m) (numeric-edges! m) (armed-survives! m)
                         (sources-clean!))
                        0)
        (child-spawn! ap)))

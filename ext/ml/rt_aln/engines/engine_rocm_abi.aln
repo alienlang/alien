@@ -22,8 +22,8 @@
           rocm-hip-ver-ok rocm-hiprtc-ver-ok rocm-hipblaslt-ver-ok rocm-rocblas-ver-ok
           rocm-rccl-ver-ok rocm-arch-admitted rocm-arch-uses-fnuz rocm-arch-base
           rocm-ocp-e4m3-to-fnuz rocm-fnuz-e4m3-to-ocp rocm-ocp-e5m2-to-fnuz rocm-fnuz-e5m2-to-ocp
-          rocm-f32-bits-to-bf16 rocm-bf16-to-f32-bits rocm-fp8-gemm-valid rocm-fp32-neg-inf
-          rocm-fp16-neg-inf rocm-bf16-neg-inf rocm-span-check rocm-spans-overlap rocm-safe-mul
+          rocm-f32-bits-to-bf16 rocm-bf16-to-f32-bits rocm-fp8-gemm-valid
+          rocm-span-check rocm-spans-overlap rocm-safe-mul
           rocm-cap-ok rocm-handle-ok rocm-stream-ok rocm-sticky-fatal rocm-hip-status
           rocm-verb-count rocm-verb-name-at rocm-verb-disp-at rocm-verb-wired-at rocm-verb-index
           rocm-verb-lookup rocm-verb-wired rocm-verb-allowed-in-capture rocm-manifest-sorted
@@ -131,12 +131,6 @@
 
   ;; ---- codecs ----
 
-  ;; fp32 -Inf bits.
-  (def rocm-fp32-neg-inf () -> i64 4286578688)
-  ;; fp16 -Inf bits.
-  (def rocm-fp16-neg-inf () -> i64 64512)
-  ;; bf16 -Inf bits.
-  (def rocm-bf16-neg-inf () -> i64 65408)
   ;; OCP E4M3FN to FNUZ: signed zero collapses and NaN becomes 0x80.
   (def rocm-ocp-e4m3-to-fnuz ((b i64)) -> i64
     (let ((u (fxand b 255)))
@@ -171,7 +165,7 @@
     (and (or (and (ocp-dt a) (ocp-dt b)) (and (fnuz-dt a) (fnuz-dt b)))
          (not (and (or (fx= a 29) (fx= a 1001)) (or (fx= b 29) (fx= b 1001))))
          (not (or (ocp-dt bias) (fnuz-dt bias))) (fx>= epi 0) (fx<= epi 5)
-         (f64= alpha alpha)
+         (u64< (u64-and (f64->bits alpha) 9223372036854775807) 9218868437227405312)
          (let ((mag (if (f64< alpha 0.0) (f64- 0.0 alpha) alpha))
                (lim (if transcode 8.5070586659632215e+37 3.4028234663852886e+38)))
            (or (f64< mag lim) (f64= mag lim)))))

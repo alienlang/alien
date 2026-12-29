@@ -32,20 +32,23 @@
 
   ;; Full-width bit operations are restricted to bounded wire metadata.
   (def bit-and ((a int) (b int)) -> int (u64-and a b))
-  ;; Ordered float comparisons reject NaN as well as out-of-range values.
-  (def f64>= ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+  ;; Check NaN bits before ordered comparisons, which otherwise trap on signaling NaNs.
+  (def f64>= ((a f64) (b f64)) -> bool
+    (and (u64<= (u64-and (f64->bits a) 9223372036854775807) 9218868437227405312)
+         (u64<= (u64-and (f64->bits b) 9223372036854775807) 9218868437227405312)
+         (or (f64> a b) (f64= a b))))
   ;; Ordered float upper bound.
-  (def f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  (def f64<= ((a f64) (b f64)) -> bool (f64>= b a))
   ;; Scalar minimum uses ordinary exact numeric comparison.
   (def min ((a int) (b int)) -> int (if (< a b) a b))
   ;; Scalar maximum chooses the second operand on ties.
   (def max ((a int) (b int)) -> int (if (> a b) a b))
   ;; Reject NaN and either infinity without depending on truthiness of numbers.
-  (def finite? ((x f64)) -> bool (and (f64= x x) (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312)))
+  (def finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
   ;; Round exactly once at an F32 storage or arithmetic boundary.
   (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
-  ;; Absolute value preserves finite positive arguments.
-  (def absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Clear only the sign bit, including negative zero and signaling NaN payloads.
+  (def absf ((x f64)) -> f64 (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
   ;; Integer powers use bounded logarithmic recursion, including u64 step indexes.
   (def powi ((x f64) (n int)) -> f64
     (cond ((= n 0) 1.0) ((= (mod n 2) 0) (powi (f64* x x) (/ n 2)))

@@ -114,10 +114,14 @@
          (c1 (same! "C plan sizes" (list (p/plan-sizes 1 8 128 1) (p/plan-sizes 1048576 4294967288 128 1)) (list (list 1 1 1) (list 1 33554432 1048576))))
          (c2 (same! "C f32 GEMM rows" (list (gemm-ok? 65535) (gemm-ok? 65536)) (list t nil)))
          (c3 (same! "C f16 widening" (list (m/f16->f32-bits 31744) (m/f16->f32-bits 32256) (m/f16->f32-bits 0)) (list 2139095040 2143289344 0)))
+         (c4 (same! "C f16 subnormal and signed zero bits"
+                    (list (m/f16->f32-bits 1) (m/f16->f32-bits 1023)
+                          (m/f16->f32-bits 32769) (m/f16->f32-bits 32768))
+                    (list 864026624 947896320 3011510272 2147483648)))
          (e1 (same! "Alien range end" (m/range-ok? 18446744073709551600 16) t))
          (e2 (same! "Alien range over" (m/range-ok? 18446744073709551600 17) nil))
          (total (+ a1 a2 a3 a4 a5 a6 a7 b1 b2 b3 b4 b5 b5a b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18
-                 b19 b20 b21 c1 c2 c3 e1 e2)))
-    (print (cat "cuda_awq_gptq_oracle: 34 checks in four groups"))
+                 b19 b20 b21 c1 c2 c3 c4 e1 e2)))
+    (print (cat "cuda_awq_gptq_oracle: 35 checks in four groups"))
     (print (cat "[PASS] cuda_awq_gptq_oracle_test: " (str total) " checks passed"))
     0))
