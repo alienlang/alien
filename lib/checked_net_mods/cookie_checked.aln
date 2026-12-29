@@ -1,0 +1,478 @@
+;;; Strict RFC 6265 Cookie and Set-Cookie wire codec. Zero imports, O(n) time.
+;;; The -into APIs allocate nothing: validators return (values rc meta), emitters
+;;; return (values new-wp dst), with negative status on refusal. Wrappers allocate
+;;; a single 12-slot metadata vector. All source spans are [start,end).
+;;; For recycling ! buffers use the affine-return -meta-into/-buffer-into variants;
+;;; multi-value binders cannot preserve affine ownership in the language.
+;;; Bad caller bounds/caps or short meta return -1 without touching the destination.
+;;; Status/multi-value scalar arguments follow the language's 61-bit ABI.
+;;; Affine -meta-into calls also safely reject u64-derived INT64_MAX bounds; use
+;;; nonnegative in-range budgets. Wire Max-Age checks the full signed i64 range.
+;;; Wire failures reset all 12 slots, then set rc and absolute error offset.
+;;; Meta: [0] rc, [1] absolute error offset (-1 on success), [2] pairs,
+;;; [3] attrs, [4..5] first name span, [6..7] first value span (without quotes),
+;;; [8] security bits, [9] quoted value, [10] consumed bytes, [11] reserved (0).
+;;; Bits: Secure=1, HttpOnly=2, SameSite=4, Partitioned=8, __Host-=16,
+;;; __Secure-=32, SameSite=None=64. Prefixes match ASCII case-insensitively;
+;;; Set-Cookie prefix rules always apply. Strict also requires Secure for
+;;; SameSite=None and Partitioned, and refuses numeric or 0x-prefixed final
+;;; Domain labels (including decimal, octal and hex IPv4 spellings). Duplicate
+;;; standard attrs and unknown attrs are refused (a strict standard-only profile).
+;;; Path must start with '/' and have no leading/trailing SP or HTAB; internal
+;;; SP (0x20) is allowed, but internal HTAB (0x09) returns -7. Canonical emission
+;;; changes only attribute names and SameSite case, not Domain=.EXAMPLE.com or
+;;; Max-Age=00005. Callers must still
+;;; check Domain against the request host and public suffixes (e.g. Domain=com),
+;;; and apply their transport, origin and cookie-jar policy.
+;;; Errors: -1 args, -2 max-len, -3 max-pairs, -4 name, -5 missing '=',
+;;; -6 value, -7 separator/attribute, -8 max-attrs, -9 Expires, -10 Max-Age,
+;;; -11 Domain, -12 Path, -13 SameSite, -14 security/prefix policy.
+;;; After argument checks, an overlength span returns -2 at start+max-len
+;;; before syntax/policy checks; otherwise errors are left-to-right. A trailing
+;;; '; ' reports the separator's space (a=b; : offset 4), not the missing attr.
+;;; Expires accepts only IMF-fixdate, with real Gregorian date and weekday;
+;;; seconds 00..59, years 1601..9999. Max-Age accepts optional '-' and digits,
+;;; including zero/leading zeros, with full signed i64 bounds.
+(module cookie_checked
+  (export cookie-meta-new cookie-header-meta-into set-cookie-meta-into
+          cookie-validate-header-into set-cookie-validate-into
+          cookie-header-valid? set-cookie-valid? cookie-pair-wire-size
+          cookie-emit-pair-into cookie-emit-pair-buffer-into set-cookie-wire-size
+          set-cookie-emit-into set-cookie-emit-buffer-into)
+
+  ;; Check before subtraction or addressing; no overflowing start+length checks.
+  (def- bounds? ((n i64) (s i64) (e i64)) -> bool
+    (and (>= s 0) (<= s e) (<= e n)))
+
+  ;; Check a destination span without adding an untrusted write cursor.
+  (def- fits? ((n i64) (p i64) (k i64)) -> bool
+    (and (>= p 0) (<= p n) (>= k 0) (<= k (fx- n p))))
+
+  ;; Safe byte access also protects scanner helpers under checked contracts.
+  (def- at ((b &u8-vec) (p i64)) -> i64
+    (if (and (fx>= p 0) (fx< p (u8-vec-len b))) (u8-vec-ref b p) -1))
+
+  ;; ASCII decimal classifier.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+
+  ;; ASCII letter classifier.
+  (def- alpha? ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; RFC 9110 token octet, shared by cookie names and attribute names.
+  (def- token? ((c i64)) -> bool
+    (or (alpha? c) (digit? c)
+        (case c ((33 35 36 37 38 39 42 43 45 46 94 95 96 124 126) t) (else nil))))
+
+  ;; RFC 6265 cookie-octet, excluding quotes, commas, semicolons and backslash.
+  (def- octet? ((c i64)) -> bool
+    (and (fx>= c 33) (fx<= c 126) (not (fx= c 34)) (not (fx= c 44))
+         (not (fx= c 59)) (not (fx= c 92))))
+
+  ;; Case fold only ASCII; no locale or allocation.
+  (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; Compare a wire span to a fixed literal without allocating substrings.
+  (def- lit-loop ((b &u8-vec) (s i64) (v str) (i i64) (fold bool)) -> bool
+    (cond ((fx>= i (len v)) t)
+          ((if fold (fx= (lower (at b (fx+ s i))) (lower (byte v i)))
+                    (fx= (at b (fx+ s i)) (byte v i)))
+           (lit-loop b s v (fx+ i 1) fold))
+          (t nil)))
+
+  ;; Length equality prevents attribute/prefix suffix bypasses.
+  (def- lit? ((b &u8-vec) (s i64) (e i64) (v str) (fold bool)) -> bool
+    (and (fx= (fx- e s) (len v)) (lit-loop b s v 0 fold)))
+
+  ;; Stop at the first non-token byte, including '=' or end.
+  (def- name-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p e)))
+    (ensures (and (fx>= result p) (fx<= result e)))
+    (decreases (fx- e p))
+    (if (and (fx< p e) (token? (at b p))) (name-end b (fx+ p 1) e) p))
+
+  ;; Scan a value; quoted strings permit only cookie-octets inside the quotes.
+  (def- value-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p e)))
+    (ensures (and (fx>= result p) (fx<= result e)))
+    (decreases (fx- e p))
+    (if (and (fx< p e) (octet? (at b p))) (value-end b (fx+ p 1) e) p))
+
+  ;; Parse one pair, preserving the first invalid byte and raw name/value spans.
+  (def- pair-scan ((b &u8-vec) (s i64) (e i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (let ((n (name-end b s e)))
+      (cond
+        ((fx= n s) (values -4 s s n n n 0))
+        ((or (fx= n e) (not (fx= (at b n) 61)))
+         (values (if (or (fx= n e) (fx= (at b n) 59)) -5 -4) n n n n n 0))
+        (t
+         (let* ((v (fx+ n 1)) (q (if (and (fx< v e) (fx= (at b v) 34)) 1 0))
+                (a (fx+ v q)) (z (value-end b a e)))
+           (cond
+             ((and (fx= q 1) (or (fx= z e) (not (fx= (at b z) 34))))
+              (values -6 z z n a z q))
+             (t
+              (let ((p (fx+ z q)))
+                (if (and (fx< p e) (not (fx= (at b p) 59)))
+                  (values -6 p p n a z q)
+                  (values 0 p p n a z q))))))))))
+
+  ;; Fresh reusable storage; allocation is confined to convenience entrypoints.
+  (def cookie-meta-new () -> !i64-vec (i64-vec-make 12 0))
+
+  ;; Reset exactly the public slots, preserving caller canaries after slot 11.
+  (def- reset ((m !i64-vec) (i i64)) -> !i64-vec
+    (requires (and (fx>= (i64-vec-len m) 12) (fx>= i 0) (fx<= i 12)))
+    (decreases (fx- 12 i))
+    (if (fx>= i 12) m (reset (i64-vec-set m i 0) (fx+ i 1))))
+
+  ;; A wire refusal never exposes stale or partially parsed metadata.
+  (def- fail ((m !i64-vec) (rc i64) (p i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (reset m 0) 0 rc) 1 p))
+
+  ;; Capture only the first pair, including ASCII case-insensitive prefix bits.
+  (def- first-pair ((b &u8-vec) (s i64) (n i64) (v i64) (z i64) (q i64) (m !i64-vec)) -> !i64-vec
+    (let ((f (cond ((and (fx>= (fx- n s) 7) (lit-loop b s "__Host-" 0 t)) 16)
+                   ((and (fx>= (fx- n s) 9) (lit-loop b s "__Secure-" 0 t)) 32)
+                   (t 0))))
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set m 4 s) 5 n) 6 v) 7 z) 8 f) 9 q)))
+
+  ;; Only exact '; ' separators are accepted, with no empty trailing pair/attr.
+  (def- separator? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (and (fx>= (fx- e p) 3) (fx= (at b p) 59) (fx= (at b (fx+ p 1)) 32)))
+
+  ;; Finish successful validation with an absolute success offset and byte count.
+  (def- finish ((m !i64-vec) (s i64) (e i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set m 1 -1) 10 (fx- e s)))
+
+  ;; Request loop consumes each pair once and checks the pair budget before scanning.
+  (def- header-loop ((b &u8-vec) (p i64) (s i64) (e i64)
+                     (max-pairs i64) (count i64) (m !i64-vec)) -> !i64-vec
+    (if (fx>= count max-pairs) (fail m -3 p)
+      (bind ((rc i64) (err i64) (next i64) (n i64) (v i64) (z i64) (q i64)) (pair-scan b p e)
+        (if (fx< rc 0) (fail m rc err)
+          (let* (((m1 !i64-vec) (if (fx= count 0) (first-pair b p n v z q m) m))
+                 ((m2 !i64-vec) (i64-vec-set m1 2 (fx+ count 1))))
+            (cond ((fx= next e) (finish m2 s e))
+                  ((not (separator? b next e)) (fail m2 -7 (fx+ next 1)))
+                  (t (header-loop b (fx+ next 2) s e max-pairs (fx+ count 1) m2))))))))
+
+  ;; Validate request header with inclusive nonnegative budgets and untouched bad args.
+  (def cookie-validate-header-into ((b &u8-vec) (s i64) (e i64) (max-pairs i64)
+                                   (max-len i64) (m !i64-vec)) -> (values i64 i64-vec)
+    (if (or (not (bounds? (u8-vec-len b) s e)) (fx< max-pairs 0) (fx< max-len 0)
+            (fx< (i64-vec-len m) 12)) (values -1 m)
+      (let (((out !i64-vec) (cookie-header-meta-into b s e max-pairs max-len m)))
+        (values (i64-vec-ref out 0) out))))
+
+  ;; Narrow only after full-integer bounds checks; the fallback never addresses
+  ;; a buffer and also prevents implicit i64 guards on unboxed u64 callers.
+  (def- narrow ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; Affine-return variant preserves ownership for repeated valid-argument calls.
+  ;; Invalid arguments leave meta unchanged; use the status API to distinguish -1.
+  (def cookie-header-meta-into ((b &u8-vec) (s int) (e int) (max-pairs int)
+                                (max-len int) (m !i64-vec)) -> !i64-vec
+    (if (or (not (fixnump s)) (not (fixnump e)) (not (fixnump max-pairs)) (not (fixnump max-len))
+            (not (bounds? (u8-vec-len b) s e)) (fx< max-pairs 0) (fx< max-len 0)
+            (fx< (i64-vec-len m) 12)) m
+      (let ((start (narrow s)) (end (narrow e)) (pairs (narrow max-pairs)) (limit (narrow max-len)))
+        (if (fx> (fx- end start) limit) (fail m -2 (fx+ start limit))
+          (header-loop b start start end pairs 0 (reset m 0))))))
+
+  ;; Convenience request predicate; use -into for allocation-free repeated validation.
+  (def cookie-header-valid? ((b &u8-vec) (s i64) (e i64) (max-pairs i64) (max-len i64)) -> bool
+    (bind ((rc i64) (m i64-vec)) (cookie-validate-header-into b s e max-pairs max-len (cookie-meta-new))
+      (fx= rc 0)))
+
+  ;; Identify standard attributes in constant bounded time, case-insensitively.
+  (def- attr-id ((b &u8-vec) (s i64) (e i64)) -> i64
+    (cond ((lit? b s e "Expires" t) 1) ((lit? b s e "Max-Age" t) 2)
+          ((lit? b s e "Domain" t) 4) ((lit? b s e "Path" t) 8)
+          ((lit? b s e "Secure" t) 16) ((lit? b s e "HttpOnly" t) 32)
+          ((lit? b s e "SameSite" t) 64) ((lit? b s e "Partitioned" t) 128) (t 0)))
+
+  ;; An attribute ends at semicolon, never swallowing a CR/LF or non-ASCII byte.
+  (def- attr-end ((b &u8-vec) (p i64) (e i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p e)))
+    (ensures (and (fx>= result p) (fx<= result e)))
+    (decreases (fx- e p))
+    (if (and (fx< p e) (fx>= (at b p) 32) (fx<= (at b p) 126) (not (fx= (at b p) 59)))
+      (attr-end b (fx+ p 1) e) p))
+
+  ;; Lexicographic significant digits enforce full i64 bounds without ever boxing
+  ;; a large accumulator or multiplying into overflow (including at -O1).
+  (def- age-loop ((b &u8-vec) (p i64) (e i64) (count i64) (cmp i64) (neg bool)) -> i64
+    (requires (and (fx>= p 0) (fx<= p e) (fx>= count 0) (fx<= count 19)))
+    (decreases (fx- e p))
+    (cond ((fx= p e) -1)
+          ((not (digit? (at b p))) p)
+          ((and (fx= count 0) (fx= (at b p) 48)) (age-loop b (fx+ p 1) e 0 0 neg))
+          ((fx>= count 19) p)
+          (t (let* ((bound (byte (if neg "9223372036854775808" "9223372036854775807") count))
+                    (next (if (fx= cmp 0) (cond ((fx< (at b p) bound) -1) ((fx> (at b p) bound) 1) (t 0)) cmp)))
+               (if (and (fx= count 18) (fx> next 0)) p
+                 (age-loop b (fx+ p 1) e (fx+ count 1) next neg))))))
+
+  ;; Reject empty and sign-only Max-Age, plus all junk or i64 overflow.
+  (def- age-error ((b &u8-vec) (s i64) (e i64)) -> i64
+    (let* ((neg (and (fx< s e) (fx= (at b s) 45))) (p (if neg (fx+ s 1) s)))
+      (if (fx= p e) p (age-loop b p e 0 0 neg))))
+
+  ;; LDH labels must start/end alphanumeric, each <=63, total <=253 after dot.
+  (def- domain-loop ((b &u8-vec) (p i64) (e i64) (count i64) (last i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p e) (fx>= count 0) (fx<= count 63)))
+    (decreases (fx- e p))
+    (cond ((fx= p e) (if (or (fx= count 0) (fx= last 45)) p -1))
+          ((fx= (at b p) 46)
+           (if (or (fx= count 0) (fx= last 45)) p (domain-loop b (fx+ p 1) e 0 46)))
+          ((or (alpha? (at b p)) (digit? (at b p)) (and (fx> count 0) (fx= (at b p) 45)))
+           (if (fx>= count 63) p (domain-loop b (fx+ p 1) e (fx+ count 1) (at b p))))
+          (t p)))
+
+  ;; An all-numeric final label includes IPv4 addresses, even invalid dotted quads.
+  (def- numeric-tld-error ((b &u8-vec) (p i64) (s i64)) -> i64
+    (cond ((fx< p s) s)
+          ((fx= (at b p) 46) (fx+ p 1))
+          ((digit? (at b p)) (numeric-tld-error b (fx- p 1) s))
+          (t -1)))
+
+  ;; Find the final label without allocating; domains are already LDH-validated.
+  (def- final-label ((b &u8-vec) (p i64) (s i64)) -> i64
+    (cond ((fx< p s) s) ((fx= (at b p) 46) (fx+ p 1))
+          (t (final-label b (fx- p 1) s))))
+
+  ;; The browser security parser treats any 0x-prefixed numeric-host label as
+  ;; an IP candidate, even malformed hex. Refuse that final-label superset too.
+  (def- hex-tld-error ((b &u8-vec) (s i64) (e i64)) -> i64
+    (let ((p (final-label b (fx- e 1) s)))
+      (if (and (fx>= (fx- e p) 2) (fx= (at b p) 48)
+               (fx= (lower (at b (fx+ p 1))) 120)) p -1)))
+
+  ;; A single optional leading dot is not counted in the DNS length limit.
+  ;; Numeric and 0x-prefixed final labels cover all browser IPv4 spellings.
+  (def- domain-error ((b &u8-vec) (s i64) (e i64) (strict bool)) -> i64
+    (let* ((p (if (and (fx< s e) (fx= (at b s) 46)) (fx+ s 1) s))
+           (lim (if (fx> (fx- e p) 253) (fx+ p 253) e))
+           (err (domain-loop b p lim 0 0)))
+      (cond ((fx>= err 0) err) ((fx< lim e) lim)
+            (strict (let ((num (numeric-tld-error b (fx- e 1) p)))
+                      (if (fx>= num 0) num (hex-tld-error b p e)))) (t -1))))
+
+  ;; Read a fixed two-digit date field after the grammar check.
+  (def- dec2 ((b &u8-vec) (p i64)) -> i64 (fx+ (fx* (fx- (at b p) 48) 10) (fx- (at b (fx+ p 1)) 48)))
+
+  ;; Month lookup uses fixed literals, with exact IMF-fixdate case.
+  (def- month ((b &u8-vec) (p i64) (m i64)) -> i64
+    (cond ((fx> m 12) 0)
+          ((lit-loop b p (case m (1 "Jan") (2 "Feb") (3 "Mar") (4 "Apr") (5 "May") (6 "Jun")
+            (7 "Jul") (8 "Aug") (9 "Sep") (10 "Oct") (11 "Nov") (else "Dec")) 0 nil) m)
+          (t (month b p (fx+ m 1)))))
+
+  ;; Weekday index Sunday=0, matching the Gregorian congruence below.
+  (def- weekday ((b &u8-vec) (p i64) (d i64)) -> i64
+    (cond ((fx> d 6) -1)
+          ((lit-loop b p (case d (0 "Sun") (1 "Mon") (2 "Tue") (3 "Wed") (4 "Thu") (5 "Fri") (else "Sat")) 0 nil) d)
+          (t (weekday b p (fx+ d 1)))))
+
+  ;; Exact punctuation/digit grammar yields the first mismatching date byte.
+  (def- date-grammar ((b &u8-vec) (s i64) (i i64)) -> i64
+    (if (fx>= i 29) -1
+      (let ((c (at b (fx+ s i))))
+        (if (case i
+              ((4 7 11 16 25) (fx= c 32)) (3 (fx= c 44)) ((19 22) (fx= c 58))
+              ((5 6 12 13 14 15 17 18 20 21 23 24) (digit? c))
+              (26 (fx= c 71)) (27 (fx= c 77)) (28 (fx= c 84)) (else (alpha? c)))
+          (date-grammar b s (fx+ i 1)) (fx+ s i)))))
+
+  ;; Validate real Gregorian day/time and weekday, not merely a date-shaped string.
+  (def- date-error ((b &u8-vec) (s i64) (e i64)) -> i64
+    (if (not (fx= (fx- e s) 29)) s
+      (let ((g (date-grammar b s 0)))
+        (if (fx>= g 0) g
+          (let* ((mo (month b (fx+ s 8) 1)) (wd (weekday b s 0)) (d (dec2 b (fx+ s 5)))
+                 (y (fx+ (fx* (dec2 b (fx+ s 12)) 100) (dec2 b (fx+ s 14))))
+                 (leap (and (fx= (fxmod y 4) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
+                 (days (case mo (2 (if leap 29 28)) ((4 6 9 11) 30) (else 31)))
+                 (yy (if (fx< mo 3) (fx- y 1) y))
+                 (shift (case mo (1 0) (2 3) (3 2) (4 5) (5 0) (6 3) (7 5) (8 1) (9 4) (10 6) (11 2) (else 4)))
+                 (actual (fxmod (fx+ (fx- (fx+ yy (fx/ yy 4)) (fx/ yy 100)) (fx+ (fx/ yy 400) (fx+ shift d))) 7)))
+            (cond ((fx< wd 0) s) ((or (fx< d 1) (fx> d 31)) (fx+ s 5))
+                  ((and (fx> mo 0) (fx> d days)) (fx+ s 5))
+                  ((fx= mo 0) (fx+ s 8)) ((fx< y 1601) (fx+ s 12))
+                  ((fx> (dec2 b (fx+ s 17)) 23) (fx+ s 17))
+                  ((fx> (dec2 b (fx+ s 20)) 59) (fx+ s 20))
+                  ((fx> (dec2 b (fx+ s 23)) 59) (fx+ s 23))
+                  ((not (fx= wd actual)) s) (t -1)))))))
+
+  ;; Check empty/first/last bytes for RFC 6265 path scope, shared by validators
+  ;; and writers; RFC 6265bis browsers may drop attribute values over 1024 bytes,
+  ;; so a longer Path may not survive unchanged.
+  (def- path-error ((b &u8-vec) (s i64) (e i64)) -> i64
+    (cond ((or (fx= s e) (not (fx= (at b s) 47))) s)
+          ((or (fx= (at b (fx- e 1)) 32) (fx= (at b (fx- e 1)) 9)) (fx- e 1))
+          (t -1)))
+
+  ;; Attribute-specific validation returns exact error and offset, or flag updates.
+  (def- attr-check ((b &u8-vec) (id i64) (n i64) (v i64) (z i64) (eq bool) (strict bool)) -> (values i64 i64 i64)
+    (cond
+      ((or (fx= id 16) (fx= id 32) (fx= id 128))
+       (if eq (values -7 n 0) (values 0 z (case id (16 1) (32 2) (else 8)))))
+      ((not eq) (values -7 n 0))
+      ((fx= id 1) (let ((err (date-error b v z))) (values (if (fx< err 0) 0 -9) err 0)))
+      ((fx= id 2) (let ((err (age-error b v z))) (values (if (fx< err 0) 0 -10) err 0)))
+      ((fx= id 4) (let ((err (domain-error b v z strict))) (values (if (fx< err 0) 0 -11) err 0)))
+      ((fx= id 8) (let ((err (path-error b v z))) (values (if (fx< err 0) 0 -12) err 0)))
+      ((fx= id 64) (cond ((lit? b v z "None" t) (values 0 z 68))
+                         ((or (lit? b v z "Lax" t) (lit? b v z "Strict" t)) (values 0 z 4))
+                         (t (values -13 v 0))))
+      (t (values -7 n 0))))
+
+  ;; Policy is deferred until all attributes are known, so Secure may appear last.
+  (def- secure-finish ((m !i64-vec) (s i64) (e i64) (strict bool)
+                       (seen i64) (root bool)) -> !i64-vec
+    (let ((f (i64-vec-ref m 8)))
+      (cond ((and (not (fx= (fxand f 48) 0)) (fx= (fxand f 1) 0)) (fail m -14 e))
+            ((and (not (fx= (fxand f 16) 0)) (or (not root) (not (fx= (fxand seen 4) 0)))) (fail m -14 e))
+            ((and strict (not (fx= (fxand f 72) 0)) (fx= (fxand f 1) 0)) (fail m -14 e))
+            (t (finish m s e)))))
+
+  ;; Response attributes are scanned once, with a fixed duplicate bitset.
+  (def- attrs-loop ((b &u8-vec) (p i64) (s i64) (e i64) (max-attrs i64)
+                    (strict bool) (seen i64) (root bool) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= p e) (secure-finish m s e strict seen root))
+      ((not (separator? b p e)) (fail m -7 (fx+ p 1)))
+      ((fx>= (i64-vec-ref m 3) max-attrs) (fail m -8 (fx+ p 2)))
+      (t
+       (let* ((a (fx+ p 2)) (n (name-end b a e)) (id (attr-id b a n))
+              (eq (and (fx< n e) (fx= (at b n) 61))) (v (if eq (fx+ n 1) n))
+              (z (attr-end b v e)))
+         (cond ((or (fx= id 0) (not (fx= (fxand seen id) 0))) (fail m -7 a))
+               ((and (not eq) (fx< n e) (not (fx= (at b n) 59))) (fail m -7 n))
+               (t
+                (bind ((rc i64) (err i64) (bits i64)) (attr-check b id n v z eq strict)
+                  (cond ((fx< rc 0) (fail m rc err))
+                        ((and (fx< z e) (not (fx= (at b z) 59))) (fail m -7 z))
+                        (t (attrs-loop b z s e max-attrs strict (fxor seen id)
+                             (or root (and (fx= id 8) (lit? b v z "/" nil)))
+                             (let ((count (fx+ (i64-vec-ref m 3) 1)) (flags (fxor (i64-vec-ref m 8) bits)))
+                               (i64-vec-set (i64-vec-set m 3 count) 8 flags))))))))))))
+
+  ;; Response validation accepts one pair plus bounded standard attributes.
+  (def set-cookie-validate-into ((b &u8-vec) (s i64) (e i64) (max-attrs i64)
+                                (max-len i64) (strict bool) (m !i64-vec)) -> (values i64 i64-vec)
+    (if (or (not (bounds? (u8-vec-len b) s e)) (fx< max-attrs 0) (fx< max-len 0)
+            (fx< (i64-vec-len m) 12)) (values -1 m)
+      (let (((out !i64-vec) (set-cookie-meta-into b s e max-attrs max-len strict m)))
+        (values (i64-vec-ref out 0) out))))
+
+  ;; Affine-return response variant shares the exact status API production logic.
+  (def set-cookie-meta-into ((b &u8-vec) (s int) (e int) (max-attrs int)
+                            (max-len int) (strict bool) (m !i64-vec)) -> !i64-vec
+    (if (or (not (fixnump s)) (not (fixnump e)) (not (fixnump max-attrs)) (not (fixnump max-len))
+            (not (bounds? (u8-vec-len b) s e)) (fx< max-attrs 0) (fx< max-len 0)
+            (fx< (i64-vec-len m) 12)) m
+      (let ((start (narrow s)) (end (narrow e)) (attrs (narrow max-attrs)) (limit (narrow max-len)))
+        (if (fx> (fx- end start) limit) (fail m -2 (fx+ start limit))
+          (let (((m0 !i64-vec) (reset m 0)))
+            (bind ((rc i64) (err i64) (p i64) (n i64) (v i64) (z i64) (q i64)) (pair-scan b start end)
+              (if (fx< rc 0) (fail m0 rc err)
+                (attrs-loop b p start end attrs strict 0 nil
+                  (i64-vec-set (first-pair b start n v z q m0) 2 1)))))))))
+
+  ;; Convenience response predicate; strict security policy is caller-selectable.
+  (def set-cookie-valid? ((b &u8-vec) (s i64) (e i64) (max-attrs i64) (max-len i64) (strict bool)) -> bool
+    (bind ((rc i64) (m i64-vec)) (set-cookie-validate-into b s e max-attrs max-len strict (cookie-meta-new))
+      (fx= rc 0)))
+
+  ;; Validate raw name/value inputs and predict canonical pair bytes (optional quotes).
+  (def cookie-pair-wire-size ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (quoted bool)) -> i64
+    (if (or (not (bounds? (u8-vec-len b) ns ne)) (not (bounds? (u8-vec-len b) vs ve))
+            (fx= ns ne) (not (fx= (name-end b ns ne) ne)) (not (fx= (value-end b vs ve) ve))) -1
+      (let ((n (fx- ne ns)) (v (fx- ve vs)) (extra (if quoted 3 1)))
+        (if (or (fx> n (fx- 1152921504606846975 v))
+                (fx> (fx+ n v) (fx- 1152921504606846975 extra))) -1 (fx+ (fx+ n v) extra)))))
+
+  ;; Copy a prevalidated source span; self-tail recursion has constant stack.
+  (def- copy ((b &u8-vec) (s i64) (e i64) (d !u8-vec) (p i64)) -> !u8-vec
+    (requires (and (bounds? (u8-vec-len b) s e) (fits? (u8-vec-len d) p (fx- e s))))
+    (decreases (fx- e s))
+    (if (fx>= s e) d (copy b (fx+ s 1) e (u8-vec-set d p (at b s)) (fx+ p 1))))
+
+  ;; Status-return pair emitter: bad args and short buffers report -1 unchanged.
+  (def cookie-emit-pair-into ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64)
+                             (quoted bool) (d !u8-vec) (wp i64)) -> (values i64 u8-vec)
+    (let ((size (cookie-pair-wire-size b ns ne vs ve quoted)))
+      (if (not (fits? (u8-vec-len d) wp size)) (values -1 d)
+        (values (fx+ wp size) (cookie-emit-pair-buffer-into b ns ne vs ve quoted d wp)))))
+
+  ;; Affine-return variant permits destination recycling after complete preflight.
+  (def cookie-emit-pair-buffer-into ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64)
+                             (quoted bool) (d !u8-vec) (wp i64)) -> !u8-vec
+    (let ((size (cookie-pair-wire-size b ns ne vs ve quoted)))
+      (if (not (fits? (u8-vec-len d) wp size)) d
+        (let* ((p (fx+ wp (fx- ne ns))) ((d1 !u8-vec) (u8-vec-set (copy b ns ne d wp) p 61))
+               (v (fx+ p (if quoted 2 1))) ((d2 !u8-vec) (if quoted (u8-vec-set d1 (fx+ p 1) 34) d1))
+               ((d3 !u8-vec) (copy b vs ve d2 v)))
+          (if quoted (u8-vec-set d3 (fx+ v (fx- ve vs)) 34) d3)))))
+
+  ;; Allocation-free response validation for sizing/emission uses scalar state only.
+  (def- size-attrs ((b &u8-vec) (p i64) (e i64) (cap i64) (strict bool)
+                    (seen i64) (flags i64) (root bool)) -> bool
+    (cond ((fx= p e) (and (or (fx= (fxand flags 48) 0) (not (fx= (fxand flags 1) 0)))
+                     (or (fx= (fxand flags 16) 0) (and root (fx= (fxand seen 4) 0)))
+                     (or (not strict) (fx= (fxand flags 72) 0) (not (fx= (fxand flags 1) 0)))))
+          ((or (fx<= cap 0) (not (separator? b p e))) nil)
+          (t (let* ((a (fx+ p 2)) (n (name-end b a e)) (id (attr-id b a n))
+                    (eq (and (fx< n e) (fx= (at b n) 61))) (v (if eq (fx+ n 1) n)) (z (attr-end b v e)))
+               (if (or (fx= id 0) (not (fx= (fxand seen id) 0))
+                       (and (not eq) (fx< n e) (not (fx= (at b n) 59)))
+                       (and (fx< z e) (not (fx= (at b z) 59)))) nil
+                 (bind ((rc i64) (err i64) (bits i64)) (attr-check b id n v z eq strict)
+                   (and (fx= rc 0) (size-attrs b z e (fx- cap 1) strict (fxor seen id) (fxor flags bits)
+                     (or root (and (fx= id 8) (lit? b v z "/" nil)))))))))))
+
+  ;; Canonical response has the same byte length: names and SameSite only change case.
+  (def set-cookie-wire-size ((b &u8-vec) (s i64) (e i64) (max-attrs i64) (max-len i64) (strict bool)) -> i64
+    (if (or (not (bounds? (u8-vec-len b) s e)) (fx< max-attrs 0) (fx< max-len 0) (fx> (fx- e s) max-len)) -1
+      (bind ((rc i64) (err i64) (p i64) (n i64) (v i64) (z i64) (q i64)) (pair-scan b s e)
+        (let ((flags (cond ((and (fx>= (fx- n s) 7) (lit-loop b s "__Host-" 0 t)) 16)
+                          ((and (fx>= (fx- n s) 9) (lit-loop b s "__Secure-" 0 t)) 32) (t 0))))
+          (if (and (fx= rc 0) (size-attrs b p e max-attrs strict 0 flags nil)) (fx- e s) -1)))))
+
+  ;; Emit a fixed canonical ASCII literal into a preflighted destination.
+  (def- put-lit ((d !u8-vec) (p i64) (v str) (i i64)) -> !u8-vec
+    (if (fx>= i (len v)) d (put-lit (u8-vec-set d (fx+ p i) (byte v i)) p v (fx+ i 1))))
+
+  ;; Canonical spellings are bounded literals, never copied from untrusted names.
+  (def- attr-name ((id i64)) -> str
+    (case id (1 "Expires") (2 "Max-Age") (4 "Domain") (8 "Path") (16 "Secure")
+      (32 "HttpOnly") (64 "SameSite") (else "Partitioned")))
+
+  ;; Copy validated attributes, replacing standard names and SameSite value case.
+  (def- emit-attrs ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx= p e) d
+      (let* ((a (fx+ p 2)) (n (name-end b a e)) (id (attr-id b a n))
+             (eq (and (fx< n e) (fx= (at b n) 61))) (v (if eq (fx+ n 1) n)) (z (attr-end b v e))
+             ((d1 !u8-vec) (put-lit (u8-vec-set (u8-vec-set d wp 59) (fx+ wp 1) 32) (fx+ wp 2) (attr-name id) 0))
+             (vp (fx+ wp (fx- v p))) ((d2 !u8-vec) (if eq (u8-vec-set d1 (fx- vp 1) 61) d1))
+             ((d3 !u8-vec) (if (fx= id 64) (put-lit d2 vp (cond ((lit? b v z "None" t) "None")
+                      ((lit? b v z "Lax" t) "Lax") (t "Strict")) 0) (copy b v z d2 vp))))
+        (emit-attrs b z e d3 (fx+ wp (fx- z p))))))
+
+  ;; Whole-wire status emitter shares the affine production implementation.
+  (def set-cookie-emit-into ((b &u8-vec) (s i64) (e i64) (max-attrs i64) (max-len i64)
+                            (strict bool) (d !u8-vec) (wp i64)) -> (values i64 u8-vec)
+    (let ((size (set-cookie-wire-size b s e max-attrs max-len strict)))
+      (if (not (fits? (u8-vec-len d) wp size)) (values -1 d)
+        (values (fx+ wp size) (set-cookie-emit-buffer-into b s e max-attrs max-len strict d wp)))))
+
+  ;; Affine-return response emitter; invalid input never writes a prefix.
+  (def set-cookie-emit-buffer-into ((b &u8-vec) (s i64) (e i64) (max-attrs i64) (max-len i64)
+                            (strict bool) (d !u8-vec) (wp i64)) -> !u8-vec
+    (let ((size (set-cookie-wire-size b s e max-attrs max-len strict)))
+      (if (not (fits? (u8-vec-len d) wp size)) d
+        (bind ((rc i64) (err i64) (p i64) (n i64) (v i64) (z i64) (q i64)) (pair-scan b s e)
+          (emit-attrs b p e (copy b s p d wp) (fx+ wp (fx- p s))))))))
