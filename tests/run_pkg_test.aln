@@ -2245,6 +2245,7 @@
     ((equal name "cidr_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
     ((equal name "utf8_checked") '(("1" "gc-probe" "--args" "(1)") ("9999" "gc-probe" "--args" "(9999)")))
     ((equal name "json_pointer_checked") '(("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"JSON_POINTER_CHECKED_ALLOC_OK\"" "gc-probe-10000")))
+    ((equal name "yaml_checked") '(("228" "gc-probe-1") ("4560000" "gc-probe-many") ("228" "gc-probe" "--args" "(1)")))
     ((equal name "base64_checked") '(("\"BASE64_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"BASE64_CHECKED_ALLOC_OK\"" "gc-probe-10000")))
     (t (let ((row (checked-codec-spec name
                     '(("gzip_checked" "95" "949905") ("zstd_checked" "266" "2659734")
