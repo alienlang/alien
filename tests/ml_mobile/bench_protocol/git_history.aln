@@ -438,6 +438,7 @@
 
   ;; Check signed repairs in the shared history `gctx`: a signature that cannot be checked is refused, and an archive
   ;; that git fails to read is not taken for a missing one, which would let a repair replace a healthy archive.
+  ;; A bad repo-config gpg.ssh.program does not break verification: -c pins the real ssh-keygen.
   (def- check-signed-repair-faults ((gen-bin str) (bin str) (gctx (map str any))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((repo (get gctx "repo"))
            (rep-evs (vec (get gctx "e0") (get gctx "e1") (get gctx "e-rep")))
@@ -458,7 +459,7 @@
       (fxs/checks!
         (:ok "git-signed-repair" r-ok)
         (:expr (check-refused "git-signed-repair-verify-fault" r-verify "injected git fault"))
-        (:expr (check-refused "git-signed-repair-broken-signer" r-signer "failed git verify-commit"))
+        (:ok "git-signed-repair-broken-signer" r-signer)
         (:expr (check-refused "git-signed-repair-archive-fault" r-archive "injected git fault")))))
 
   ;; Copy the tree `src` to `dst`, `.git` included.
@@ -508,7 +509,7 @@
                       (s/contains (at r-shallow 1) "over 1 commit(s) and 1 cohort log(s)"))
                  (cat "depth-1 clone refused: " (at r-shallow 1) (at r-shallow 2)))))))
 
-  ;; Check that a real `git clone --bare` of a history with an unsigned repair is refused, never skipped. A bare
+  ;; Check that a real `git clone --bare` of a history with an unsigned repair is refused without a skip. A bare
   ;; repository has no `.git` entry. The bench tree is put into it, and below it, so that only the history can fail.
   (def- check-bare-clones ((gen-bin str) (repo str) (e0 (map str any)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (fxs/with-paths! scratch ((src "git_bare_source") (bare "git_bare_clone") (bad-head "git_bare_bad_head")
@@ -658,6 +659,162 @@
         nil)
       tot))
 
+  ;; GIT_* isolation: poisoned outer GIT_DIR/GIT_WORK_TREE must not redirect
+  ;; the inner verification. Clean inner passes and tampered inner fails under
+  ;; BOTH --verify-git-history and --check --repo-only; GIT_FOO-BAR=1 runs
+  ;; through --check stay clean-pass and tamper-fail without a history skip.
+  ;; A rightly signed repair still passes under GIT_CONFIG poison (the -c pin
+  ;; wins) while an attacker-signed repair still fails under GIT_CONFIG plus
+  ;; include.path poison. Failures name only variables.
+  (def check-git-env-isolation ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((inner "git_iso_inner") (outer "git_iso_outer")
+                              (signed "git_iso_signed") (iso-key "git_iso_key")
+                              (atk-key "git_iso_atk") (fake-ok "git_iso_fake_ok")
+                              (evil-cfg "git_iso_evil.cfg") (pgp-sign "git_iso_pgp_sign")
+                              (pgp-verify "git_iso_pgp_verify"))
+      (let* ((bdir (sh/path-join inner "bench/ml_mobile"))
+             (adir (sh/path-join inner "bench/ml_mobile/archive_linux"))
+             (ghdir (sh/path-join inner ".github"))
+             (cpath (sh/path-join inner "bench/ml_mobile/cohorts_linux.json"))
+             (s-bdir (sh/path-join signed "bench/ml_mobile"))
+             (s-adir (sh/path-join signed "bench/ml_mobile/archive_linux"))
+             (s-ghdir (sh/path-join signed ".github"))
+             (s-cpath (sh/path-join signed "bench/ml_mobile/cohorts_linux.json"))
+             (_ (sh/mkdir-p adir))
+             (_ (sh/mkdir-p ghdir))
+             (_ (git-init-repo! inner))
+             (_ (git-init-repo! outer))
+             (_ (write-file (sh/path-join outer "evil.txt") "evil outer\n"))
+             (_ (git-seq! outer ("add" "-A") ("commit" "-m" "outer dummy")))
+             (_ (write-file (sh/path-join inner ".github/ALLOWED_SIGNERS")
+                            (read-file ".github/ALLOWED_SIGNERS")))
+             (c0 (fb/mk-verified-corpus 4 4 4))
+             (m0 (fb/base-models-pins))
+             (_ (fxs/write-json (sh/path-join bdir "corpus.json") c0))
+             (_ (fxs/write-json (sh/path-join bdir "models.json") m0))
+             (bsha (fxs/write-bundle adir "b1.json" c0 m0))
+             (a1 (fxs/mk-dec-a "ia1" "matched" 100000000))
+             (c1 (fxs/mk-dec-c "ic1" "matched" 120000000 "matched_to_row_id" "ia1"))
+             (e0 (fxs/ev-reg (fb/jn) "G1" "decode" 1 (list "s1") a1 c1 "archive_linux/b1.json" bsha))
+             (_ (fxs/write-json cpath (fxs/jobj! "events" (vec e0))))
+             (_ (git-commit! inner "base"))
+             (base-sha (git-head inner))
+             (e1 (fxs/ev-start (get e0 "entry_sha256") "G1" "decode" "s1" "n1" "1000" (get a1 "engine_sha256")))
+             (_ (fxs/write-json cpath (fxs/jobj! "events" (vec e0 e1))))
+             (_ (git-commit! inner "append start"))
+             (outer-git (sh/path-join outer ".git"))
+             (poison (list (cons "GIT_DIR" outer-git)
+                           (cons "GIT_WORK_TREE" outer)
+                           (cons "GIT_INDEX_FILE" (sh/path-join outer-git "index"))
+                           (cons "GIT_COMMON_DIR" outer-git)
+                           (cons "GIT_OBJECT_DIRECTORY" (sh/path-join outer-git "objects"))))
+             (r-clean-v (sh/exec-env poison (list gen-bin "--verify-git-history" base-sha "--root" inner) ""))
+             (r-clean-c (sh/exec-env poison (list gen-bin "--check" "--repo-only" "--root" inner) ""))
+             (r-clean-foo-c
+               (sh/exec-cmd (list "env" (cat "GIT_DIR=" outer-git) (cat "GIT_WORK_TREE=" outer)
+                                  "GIT_FOO-BAR=1" gen-bin "--check" "--repo-only"
+                                  "--root" inner) ""))
+             (rn-sha (fxs/write-note adir "rn.json" "r" "lost"))
+             (e-rep (fxs/ev-repair (get e1 "entry_sha256") (get e0 "entry_sha256")
+                                   "archive-lost" "archive_linux/rn.json" rn-sha))
+             (_ (stage-repair-files! adir cpath (vec e0 e1 e-rep) t))
+             (_ (git-commit! inner "unsigned repair"))
+             (r-tamper-v (sh/exec-env poison (list gen-bin "--verify-git-history" base-sha "--root" inner) ""))
+             (r-tamper-c (sh/exec-env poison (list gen-bin "--check" "--repo-only" "--root" inner) ""))
+             (r-tamper-foo
+               (sh/exec-cmd (list "env" (cat "GIT_DIR=" outer-git) (cat "GIT_WORK_TREE=" outer)
+                                  "GIT_FOO-BAR=1" gen-bin "--verify-git-history" base-sha
+                                  "--root" inner) ""))
+             (r-tamper-foo-c
+               (sh/exec-cmd (list "env" (cat "GIT_DIR=" outer-git) (cat "GIT_WORK_TREE=" outer)
+                                  "GIT_FOO-BAR=1" gen-bin "--check" "--repo-only"
+                                  "--root" inner) ""))
+             (_ (sh/mkdir-p s-adir))
+             (_ (sh/mkdir-p s-ghdir))
+             (_ (git-init-repo! signed))
+             (pub (ssh-keygen-pub! iso-key))
+             (_ (write-file (sh/path-join s-ghdir "ALLOWED_SIGNERS")
+                            (signer-line "test@example.com" pub)))
+             (_ (fxs/write-json (sh/path-join s-bdir "corpus.json") c0))
+             (_ (fxs/write-json (sh/path-join s-bdir "models.json") m0))
+             (_ (fxs/write-bundle s-adir "b1.json" c0 m0))
+             (_ (fxs/write-json s-cpath (fxs/jobj! "events" (vec e0))))
+             (_ (git-commit! signed "base"))
+             (s-base-sha (git-head signed))
+             (_ (fxs/write-json s-cpath (fxs/jobj! "events" (vec e0 e1))))
+             (_ (git-commit! signed "append start"))
+             (s-clean-sha (git-head signed))
+             (_ (write-file fake-ok "#!/bin/sh\necho 'Good \"git\" signature for test@example.com with ED25519 key SHA256:fake'\nexit 0\n"))
+             (_ (sh/exec-cmd (list "chmod" "+x" fake-ok) ""))
+             (_ (write-file evil-cfg (cat "[gpg \"ssh\"]\n\tprogram = " fake-ok "\n")))
+             (s-rn-sha (fxs/write-note s-adir "rn.json" "r" "lost"))
+             (s-e-rep (fxs/ev-repair (get e1 "entry_sha256") (get e0 "entry_sha256")
+                                     "archive-lost" "archive_linux/rn.json" s-rn-sha))
+             (s-rep-evs (vec e0 e1 s-e-rep))
+             (_ (stage-repair-files! s-adir s-cpath s-rep-evs t))
+             (_ (git-commit-signed! signed iso-key "signed repair missing archive"))
+             (poison-right (append poison
+                                   (list (cons "GIT_CONFIG_COUNT" "1")
+                                         (cons "GIT_CONFIG_KEY_0" "gpg.ssh.program")
+                                         (cons "GIT_CONFIG_VALUE_0" "/nonexistent-w150-ssh-keygen"))))
+             (r-signed-v (sh/exec-env poison-right (list gen-bin "--verify-git-history" s-base-sha "--root" signed) ""))
+             (_ (git-reset! signed s-clean-sha))
+             (_ (ssh-keygen-pub! atk-key))
+             (_ (stage-repair-files! s-adir s-cpath s-rep-evs t))
+             (_ (git-commit-signed! signed atk-key "attacker signed repair"))
+             (poison-atk (append poison
+                                 (list (cons "GIT_CONFIG_COUNT" "2")
+                                       (cons "GIT_CONFIG_KEY_0" "include.path")
+                                       (cons "GIT_CONFIG_VALUE_0" evil-cfg)
+                                       (cons "GIT_CONFIG_KEY_1" "gpg.ssh.program")
+                                       (cons "GIT_CONFIG_VALUE_1" fake-ok))))
+             (r-atk-v (sh/exec-env poison-atk (list gen-bin "--verify-git-history" s-base-sha "--root" signed) ""))
+             ;; No --check here: it is anchor-rooted and synthetic signers never match
+             ;; the anchor, so it would fail for anchor reasons and prove nothing.
+             ;; PGP repair: git picks its verifier from the gpgsig header, not
+             ;; gpg.format. The fake emits real SIG_ID/GOODSIG/VALIDSIG/TRUST lines
+             ;; that raw git verify-commit accepts (exit 0) with defences absent,
+             ;; so the SSH header gate must refuse it. The -c gpg.program and
+             ;; gpg.x509.program pins are defense-in-depth; refusal names the header reason.
+             (_ (write-file pgp-sign "#!/bin/sh\necho '[GNUPG:] SIG_CREATED D 1 8 00 1234567890 DEADBEEF' >&2\necho '-----BEGIN PGP SIGNATURE-----'\necho\necho fake-pgp-signature\necho '-----END PGP SIGNATURE-----'\n"))
+             (_ (sh/exec-cmd (list "chmod" "+x" pgp-sign) ""))
+             (_ (write-file pgp-verify "#!/bin/sh\ncat >/dev/null\necho '[GNUPG:] SIG_ID 4Bv9x7y2z0 2026-12-29 1798553809'\necho '[GNUPG:] GOODSIG 1234567890ABCDEF Test <test@example.com>'\necho '[GNUPG:] VALIDSIG 1234567890ABCDEF1234567890ABCDEF12345678'\necho '[GNUPG:] TRUST_FULLY 0 pgp'\nexit 0\n"))
+             (_ (sh/exec-cmd (list "chmod" "+x" pgp-verify) ""))
+             (_ (git-reset! signed s-clean-sha))
+             (_ (stage-repair-files! s-adir s-cpath s-rep-evs t))
+             (_ (git-seq! signed ("add" "-A")
+                                 ("-c" "gpg.format=openpgp" "-c" (cat "gpg.program=" pgp-sign)
+                                  "-c" "user.signingkey=DEADBEEF" "commit" "-S" "-m" "pgp signed repair")))
+             (poison-pgp (append poison
+                                 (list (cons "GIT_CONFIG_COUNT" "1")
+                                       (cons "GIT_CONFIG_KEY_0" "gpg.program")
+                                       (cons "GIT_CONFIG_VALUE_0" pgp-verify))))
+             (r-pgp-v (sh/exec-env poison-pgp (list gen-bin "--verify-git-history" s-base-sha "--root" signed) "")))
+        (fxs/checks!
+          (:ok "iso-clean-verify-pass" r-clean-v "inner clean must PASS with outer GIT_DIR poison: ")
+          (:ok "iso-clean-check-pass" r-clean-c "inner clean must PASS --check --repo-only with poison: ")
+          (:fail "iso-tamper-verify-rej" r-tamper-v "inner unsigned repair must FAIL with poison!")
+          (:fail "iso-tamper-check-rej" r-tamper-c "inner tampered must FAIL --check --repo-only with poison!")
+          (:true "iso-clean-foo-check-pass"
+                 (and (fx= (at r-clean-foo-c 0) 0)
+                      (not (s/contains (at r-clean-foo-c 1) "[SKIP] git-history")))
+                 (cat "clean with GIT_FOO-BAR=1 must PASS --check without skip, got rc=" (str (at r-clean-foo-c 0))))
+          (:true "iso-tamper-foo-rej"
+                 (and (not (fx= (at r-tamper-foo 0) 0))
+                      (not (s/contains (at r-tamper-foo 1) "[SKIP] git-history")))
+                 (cat "tampered with GIT_FOO-BAR=1 must FAIL, got rc=" (str (at r-tamper-foo 0))))
+          (:true "iso-tamper-foo-check-rej"
+                 (and (not (fx= (at r-tamper-foo-c 0) 0))
+                      (not (s/contains (at r-tamper-foo-c 1) "[SKIP] git-history")))
+                 (cat "tampered --check with GIT_FOO-BAR=1 must FAIL without skip, got rc=" (str (at r-tamper-foo-c 0))))
+          (:ok "iso-signed-verify-pass" r-signed-v "rightly signed repair must PASS under GIT_CONFIG poison: ")
+          (:fail "iso-attacker-verify-rej" r-atk-v "attacker signed repair must FAIL under include.path poison!")
+          (:true "iso-pgp-repair-rej"
+                 (and (not (fx= (at r-pgp-v 0) 0))
+                      (or (s/contains (at r-pgp-v 1) "not an SSH signature")
+                          (s/contains (at r-pgp-v 2) "not an SSH signature")))
+                 (cat "PGP-signed repair must FAIL via SSH header gate, got rc=" (str (at r-pgp-v 0))))))))
+
   ;; Test BP-09/22/23/24/29/31/33/34/35/38 --verify-git-history with git/ssh-keygen preflight!
   (def check-git-history-bp09 ((gen-bin str) (gen-src str) (pmods (list str)) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (cond
@@ -717,6 +874,7 @@
                   (tot (fxs/checks!
                          (:expr (check-git-history-r2-attacks gen-bin gen-src pmods scratch gctx))
                          (:expr (check-git-history-faults gen-bin gen-src pmods scratch gctx))
+                         (:expr (check-git-env-isolation gen-bin scratch))
                          (:ok "bp09-append-only-ok" r-ok)
                          (:fail "bp09-unsigned-repair-rej" r-unsig "unsigned repair accepted!")
                          (:ok "bp09-signed-repair-ok" r-sig-ok)
@@ -724,6 +882,6 @@
                          (:fail "bp09-history-rewrite-rej" r-rew "history rewrite accepted!"))))
              (if (fx= tot 0)
                (print (cat "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, "
-                           "BP-22/23/24/31/33/34/35/38 attacks, & git failures (63 tests)"))
+                           "BP-22/23/24/31/33/34/35/38 attacks, & git failures"))
                nil)
              tot)))))))

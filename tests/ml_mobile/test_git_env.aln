@@ -1,0 +1,428 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_git_env.aln -- Mutant-killing tests for devtools.git_env.
+;;;
+;;; Each check supplies its own GIT_DIR/GIT_WORK_TREE poison where it
+;;; matters and exercises the production ge/git-exec-cmd entry point
+;;; (directly or via a poisoned child). Checks that need no poison run the
+;;; scrubber with zero GIT_* set and still prove safe-PATH resolution. The
+;;; strace check preflights strace via sh/which (SKIP when absent), runs
+;;; strace -f -v -s 4096 -e trace=execve, parses only the argv array of
+;;; each execve line, checks both a GIT_* secret and a non-GIT_* secret,
+;;; and SKIPPs (never FAILs) when strace cannot trace due to ptrace denial.
+;;; The safe-path test plants an executable in CWD under PATH=.:./::/usr/bin:/bin
+;;; and proves it never runs. The =-in-path test proves sh/exec-env nice -n 0 --
+;;; runs programs whose path contains `=`. Failures print ONLY variable names.
+;;; Usage: test_git_env.aln [--fast|--full] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+(import devtools.git_env :as ge)
+
+;; The test files this suite executes, by group. The manifest audit
+;; (tools/scripts/check-test-hygiene.aln) reads only this table.
+(def- suite-inputs () -> (list (pair str (list str)))
+  (list (cons "git-env" (list "tests/ml_mobile/test_git_env.aln"))))
+
+;; The files of one input group; an unknown group yields no files.
+(def- group-files ((groups (list (pair str (list str)))) (g str)) -> (list str)
+  (cond
+    ((null groups) nil)
+    ((equal (car (car groups)) g) (cdr (car groups)))
+    (t (group-files (cdr groups) g))))
+
+;; The single file of a one-file group, or "" when missing.
+(def- input-of ((g str)) -> str
+  (let* ((fs (group-files (suite-inputs) g))
+         (f (if (null fs) "" (car fs))))
+    f))
+
+;; Print PASS/FAIL for one check and return 0 on pass or 1 on fail.
+(def- verdict ((name str) (ok bool) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] git_env " name)) 0)
+    (progn (print-err (cat "[FAIL] git_env " name ": " detail)) 1)))
+
+;; Names from list that appear as `NAME=` in `out` (names only, never values).
+(def- leaked-loop ((out str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (leaked-loop out (cdr names)
+                 (if (s/contains out (cat (car names) "="))
+                   (cons (car names) acc)
+                   acc))))
+
+;; Absolute repo root of this process (for safe-path child launches).
+(def- repo-root () -> (? str) (!fs-ro !exec)
+  (let ((r (sh/realpath ".")))
+    (if (stringp r) r nil)))
+
+;; Absolute build/alien-run path under `r` (for chdir launches).
+(def- alien-run-abs ((r str)) -> str (cat r "/build/alien-run"))
+
+;; Absolute lib dir under `r`.
+(def- lib-abs ((r str)) -> str (cat r "/lib"))
+
+;; Absolute path of this test file under `r`.
+(def- self-abs ((r str)) -> str (cat r "/" (input-of "git-env")))
+
+;; Launch the child env-check with every expected GIT_* name poisoned.
+(def- expected-scrub-names () -> (list str)
+  (list "GIT_DIR" "GIT_WORK_TREE" "GIT_INDEX_FILE" "GIT_OBJECT_DIRECTORY"
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES" "GIT_COMMON_DIR" "GIT_NAMESPACE"
+        "GIT_SUPER_PREFIX" "GIT_PREFIX" "GIT_CONFIG" "GIT_CONFIG_NOSYSTEM"
+        "GIT_EXEC_PATH" "GIT_TEMPLATE_DIR" "GIT_GRAFT_FILE" "GIT_REPLACE_REF_BASE"
+        "GIT_NO_REPLACE_OBJECTS" "GIT_SHALLOW_FILE" "GIT_EXTERNAL_DIFF"
+        "GIT_DIFF_OPTS" "GIT_ATTR_NOSYSTEM" "GIT_CEILING_DIRECTORIES"
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM" "GIT_LITERAL_PATHSPECS"
+        "GIT_GLOB_PATHSPECS" "GIT_NOGLOB_PATHSPECS" "GIT_ICASE_PATHSPECS"
+        "GIT_QUARANTINE_PATH" "GIT_IMPLICIT_WORK_TREE" "GIT_ATTR_GLOBAL"
+        "GIT_ATTR_SYSTEM" "GIT_ATTR_SOURCE" "GIT_TRACE" "GIT_TRACE2"
+        "GIT_TRACE2_EVENT" "GIT_TRACE2_PERF" "GIT_TRACE_SETUP" "GIT_TRACE_REFS"
+        "GIT_TRACE_PERFORMANCE" "GIT_TRACE_PACK_ACCESS" "GIT_TRACE_PACKET"
+        "GIT_TRACE_PACKFILE" "GIT_TRACE_FSMONITOR" "GIT_TRACE_SHALLOW"
+        "GIT_TRACE_BARE" "GIT_TRACE_CURL" "GIT_TRACE_WORKING_TREE_ENCODING"))
+
+;; Build `NAME=poison` assignments for every name in `names`.
+(def- names-poison-loop ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (names-poison-loop (cdr names)
+                       (cons (cat (car names) "=w150-trap") acc))))
+
+;; Launch the child env-check with every expected name poisoned plus canary.
+(def- run-poisoned-env ((extra (list str))) -> (vec any) (!io !exec)
+  (let* ((self (input-of "git-env"))
+         (poison (append (list "env" "CANARY_PRESERVE=preserved-123")
+                         (names-poison-loop (expected-scrub-names) nil))))
+    (sh/exec-cmd (append poison (append extra (list "build/alien-run" "--lib-dir" "lib" self
+                                                    "--child-env-check"))) "")))
+
+;; Child mode: print `env` via the production scrubber (parent poisons GIT_*).
+(def- run-child-env-check () -> i64 (!io !exec)
+  (let ((r (ge/git-exec-cmd (list "env") "")))
+    (progn (print (at r 1)) (at r 0))))
+
+;; Child mode: run bare `w90evil` via the scrubber (safe-path target).
+(def- run-child-safe-path () -> i64 (!io !exec)
+  (let ((r (ge/git-exec-cmd (list "w90evil") "")))
+    (progn (print (at r 1)) (at r 0))))
+
+;; Child mode: run the `=`-in-path program via the scrubber.
+(def- run-child-eq-path ((p str)) -> i64 (!io !exec)
+  (let ((r (ge/git-exec-cmd (list p) "")))
+    (progn (print (at r 1)) (at r 0))))
+
+;; Child mode: run a missing binary via the scrubber (must yield 127).
+(def- run-child-missing () -> i64 (!io !exec)
+  (let ((r (ge/git-exec-cmd (list "definitely-missing-w90-xyz") "")))
+    (progn (print (at r 1)) (at r 0))))
+
+;; Child mode: run bare `w150bare` via the scrubber (absolute-PATH target).
+(def- run-child-bare-path () -> i64 (!io !exec)
+  (let ((r (ge/git-exec-cmd (list "w150bare") "")))
+    (progn (print (at r 1)) (at r 0))))
+
+;; True when `name` occurs as the car of any pair in `ps`.
+(def- has-pair-name? ((ps (list (pair str (? str)))) (name str)) -> bool
+  (cond
+    ((null ps) nil)
+    ((equal (car (car ps)) name) t)
+    (t (has-pair-name? (cdr ps) name))))
+
+;; True when every name in `names` occurs in `ps`.
+(def- all-names-present? ((ps (list (pair str (? str)))) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((has-pair-name? ps (car names)) (all-names-present? ps (cdr names)))
+    (t nil)))
+
+;; True when every pair in `ps` unsets (value nil).
+(def- all-pairs-nil? ((ps (list (pair str (? str))))) -> bool
+  (cond
+    ((null ps) t)
+    ((null (cdr (car ps))) (all-pairs-nil? (cdr ps)))
+    (t nil)))
+
+;; The fixed 46-name list is non-empty, every entry unsets (nil value), and
+;; every expected name occurs exactly as listed (renaming any entry fails).
+(def- check-scrub-pairs-fixed () -> i64 !io
+  (let* ((ps (ge/git-scrub-pairs))
+         (want (expected-scrub-names)))
+    (verdict "scrub-pairs-fixed"
+      (and (fx= (len ps) 46)
+           (fx= (len ps) (len want))
+           (fx> (len ps) 0)
+           (equal (car (car ps)) "GIT_DIR")
+           (null (cdr (car ps)))
+           (all-pairs-nil? ps)
+           (all-names-present? ps want))
+      "git-scrub-pairs is not the fixed 46-name unset list")))
+
+;; Scrubber strips every expected name and keeps PATH and the canary.
+(def- check-scrub-strips () -> i64 (!io !exec)
+  (let* ((child (run-poisoned-env nil))
+         (out (at child 1))
+         (leaked (leaked-loop out (expected-scrub-names) nil))
+         (ok (and (fx= (at child 0) 0) (null leaked)
+                  (s/contains out "PATH=") (s/contains out "CANARY_PRESERVE=preserved-123"))))
+    (verdict "scrub-strips" ok
+      (if (null leaked) (cat "rc=" (str (at child 0)))
+        (cat "leaked: " (string-join leaked ","))))))
+
+;; Non-identifier GIT_FOO-BAR=1 runs without refusal and GIT_DIR still stripped.
+(def- check-foo-bar-no-refuse () -> i64 (!io !exec)
+  (let* ((self (input-of "git-env"))
+         (child (sh/exec-cmd (list "env" "GIT_DIR=/tmp/w90-trap-git" "GIT_WORK_TREE=/tmp/w90-trap-git"
+                                   "GIT_FOO-BAR=1" "build/alien-run" "--lib-dir" "lib" self
+                                   "--child-env-check") ""))
+         (out (at child 1)))
+    (verdict "foo-bar-no-refuse"
+      (and (fx= (at child 0) 0)
+           (not (s/contains out "GIT_DIR="))
+           (not (s/contains out "GIT_WORK_TREE=")))
+      (cat "GIT_FOO-BAR=1 refused or GIT_DIR leaked rc=" (str (at child 0))))))
+
+;; Many inherited GIT_* vars (500) still run and are scrubbed.
+(def- many-poison-loop ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 500)
+    acc
+    (many-poison-loop (fx+ i 1) (cons (cat "GIT_MANY_" (str i) "=v" (str i)) acc))))
+
+(def- check-many-vars-no-refuse () -> i64 (!io !exec)
+  (let* ((self (input-of "git-env"))
+         (many (reverse (many-poison-loop 0 nil)))
+         (poison (append (list "env" "GIT_DIR=/tmp/w90-trap-git" "GIT_WORK_TREE=/tmp/w90-trap-git")
+                         many))
+         (child (sh/exec-cmd (append poison (list "build/alien-run" "--lib-dir" "lib" self
+                                                  "--child-env-check")) "")))
+    (verdict "many-vars-no-refuse"
+      (and (fx= (at child 0) 0) (not (s/contains (at child 1) "GIT_DIR=")))
+      (cat "500 vars refused or leaked rc=" (str (at child 0))))))
+
+;; Safe-directory config survives: config channels are kept while GIT_DIR strips.
+(def- check-safe-directory-preserved () -> i64 (!io !exec)
+  (let* ((self (input-of "git-env"))
+         (child (sh/exec-cmd (list "env" "GIT_DIR=/tmp/w90-trap-git" "GIT_WORK_TREE=/tmp/w90-trap-git"
+                                   "GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=safe.directory"
+                                   "GIT_CONFIG_VALUE_0=/tmp"
+                                   "GIT_CONFIG_GLOBAL=/tmp/w150-global"
+                                   "GIT_CONFIG_SYSTEM=/tmp/w150-system"
+                                   "GIT_CONFIG_PARAMETERS='safe.directory=/tmp'"
+                                   "build/alien-run" "--lib-dir" "lib" self
+                                   "--child-env-check") ""))
+         (out (at child 1)))
+    (verdict "safe-directory-preserved"
+      (and (fx= (at child 0) 0)
+           (s/contains out "GIT_CONFIG_COUNT=1")
+           (s/contains out "GIT_CONFIG_KEY_0=safe.directory")
+           (s/contains out "GIT_CONFIG_VALUE_0=/tmp")
+           (s/contains out "GIT_CONFIG_GLOBAL=/tmp/w150-global")
+           (s/contains out "GIT_CONFIG_SYSTEM=/tmp/w150-system")
+           (s/contains out "GIT_CONFIG_PARAMETERS=")
+           (not (s/contains out "GIT_DIR="))
+           (not (s/contains out "GIT_WORK_TREE=")))
+      "safe.directory config did not survive scrub")))
+
+;; A missing binary yields 127 through the scrubber (fail-closed, never hang).
+(def- check-missing-127 () -> i64 (!io !exec)
+  (let* ((self (input-of "git-env"))
+         (child (sh/exec-cmd (list "env" "GIT_DIR=/tmp/w90-trap-git" "GIT_WORK_TREE=/tmp/w90-trap-git"
+                                   "build/alien-run" "--lib-dir" "lib" self "--child-missing") "")))
+    (verdict "missing-127"
+      (fx= (at child 0) 127)
+      (cat "missing binary rc is " (str (at child 0))))))
+
+;; The argv portion of one strace execve line (before the envp array).
+(def- execve-argv-portion ((line str)) -> str
+  (let* ((i1 (s/index-of line "], ["))
+         (i2 (s/index-of line "], {"))
+         (i (cond ((and (fx>= i1 0) (fx>= i2 0)) (if (fx< i1 i2) i1 i2))
+                  ((fx>= i1 0) i1)
+                  (t i2))))
+    (if (fx< i 0) line (sub line 0 i))))
+
+;; True when any execve argv portion in `log` contains `secret`.
+(def- execve-leak-loop ((lines (list str)) (secret str)) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/contains (car lines) "execve(")
+     (if (s/contains (execve-argv-portion (car lines)) secret)
+       t
+       (execve-leak-loop (cdr lines) secret)))
+    (t (execve-leak-loop (cdr lines) secret))))
+
+;; Count execve lines in `log` (vacuous-pass guard).
+(def- execve-count-loop ((lines (list str)) (n i64)) -> i64
+  (cond
+    ((null lines) n)
+    ((s/contains (car lines) "execve(") (execve-count-loop (cdr lines) (fx+ n 1)))
+    (t (execve-count-loop (cdr lines) n))))
+
+;; True when a -v -s 4096 argv portion shows the full `env -u ...` scrub line.
+(def- env-u-line-present? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/contains (car lines) "execve(")
+     (let ((argv (execve-argv-portion (car lines))))
+       (if (and (s/contains argv "/usr/bin/env") (s/contains argv "-u")
+                (s/contains argv "GIT_DIR")
+                (s/contains argv "GIT_TRACE_WORKING_TREE_ENCODING") (s/contains argv "--"))
+         t
+         (env-u-line-present? (cdr lines)))))
+    (t (env-u-line-present? (cdr lines)))))
+
+;; True when strace output names a ptrace denial (cannot trace at all).
+(def- strace-ptrace-denied? ((out str) (err str)) -> bool
+  (or (s/contains out "Operation not permitted") (s/contains err "Operation not permitted")
+      (s/contains out "ptrace") (s/contains err "ptrace")
+      (s/contains out "EPERM") (s/contains err "EPERM")))
+
+;; Strace argv-leak proof: argv portions are free of both secrets (argv-only).
+(def- check-strace-no-argv-secret ((scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((strace (sh/which "strace")))
+    (if (null strace)
+      (progn (print "[SKIP] git_env strace-argv-leak: strace not found") 2)
+      (let* ((sp strace)
+             (secret "w150-git-secret-7c3e9a")
+             (plain "w150-plain-secret-4d2f1b")
+             (log (sh/path-join scratch "strace.log"))
+             (self (input-of "git-env"))
+             (_ (sh/exec-cmd (list "rm" "-f" log) ""))
+             (r (sh/exec-env (list (cons "GIT_DIR" secret) (cons "GIT_WORK_TREE" secret)
+                                   (cons "W150_PLAIN_SECRET" plain))
+                            (list sp "-f" "-v" "-s" "4096" "-e" "trace=execve" "-o" log "build/alien-run"
+                                  "--lib-dir" "lib" self "--child-env-check") "")))
+        (cond
+          ((and (not (fx= (at r 0) 0)) (strace-ptrace-denied? (at r 1) (at r 2)))
+           (progn (print "[SKIP] git_env strace-argv-leak: strace cannot trace (ptrace denied)") 2))
+          ((not (sh/file-p log))
+           (verdict "strace-argv-leak" nil (cat "strace produced no log rc=" (str (at r 0)))))
+          (t
+           (let* ((logtxt (read-file log))
+                  (lines (s/split-lines logtxt))
+                  (n (execve-count-loop lines 0))
+                  (leak (execve-leak-loop lines secret))
+                  (leak-plain (execve-leak-loop lines plain))
+                  (scrubbed (env-u-line-present? lines)))
+             (verdict "strace-argv-leak"
+               (and (fx> n 0) (fx= (at r 0) 0) (not leak) (not leak-plain) scrubbed)
+               (cond
+                 ((not (fx= (at r 0) 0)) (cat "traced child rc=" (str (at r 0))))
+                 ((not scrubbed) "scrubber env -u line missing or truncated in strace log")
+                 (leak "GIT_* secret value in execve argv")
+                 (leak-plain "non-GIT_* secret value in execve argv")
+                 (t "no execve lines captured"))))))))))
+
+;; The planted CWD binary records execution by writing its marker.
+(def- check-safe-path ((scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (repo-root))
+         (root-s (if (null root) "" root))
+         (td (sh/path-join scratch "cwdplant"))
+         (marker (sh/path-join td "marker.txt"))
+         (evil (sh/path-join td "w90evil"))
+         (_ (sh/mkdir-p td))
+         (_ (sh/exec-cmd (list "rm" "-f" marker) ""))
+         (_ (write-file evil (cat "#!/bin/sh\ntouch " marker "\nexit 99\n")))
+         (_ (sh/exec-cmd (list "chmod" "+x" evil) ""))
+         (r (sh/exec-in-dir td (list (cons "PATH" ".:./::/usr/bin:/bin"))
+                            (list (alien-run-abs root-s) "--lib-dir" (lib-abs root-s)
+                                  (self-abs root-s) "--child-safe-path") "")))
+    (verdict "safe-path"
+      (and (fx= (at r 0) 127) (not (sh/file-p marker)))
+      (cat "CWD binary ran or wrong rc=" (str (at r 0)) " marker=" (if (sh/file-p marker) "present" "absent")))))
+
+;; A program whose absolute path contains `=` runs via nice -n 0 --.
+(def- check-eq-path ((scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((td (sh/path-join scratch "my=dir"))
+         (prog (sh/path-join td "prog"))
+         (self (input-of "git-env"))
+         (_ (sh/mkdir-p td))
+         (_ (write-file prog (cat "#!/bin/sh\nif [ -n \"$GIT_DIR\" ]; then printf 'leaked\\n'; exit 99; fi\nprintf 'hello-eq\\n'\nexit 0\n")))
+         (_ (sh/exec-cmd (list "chmod" "+x" prog) ""))
+         (child (sh/exec-cmd (list "env" "GIT_DIR=/tmp/w90-trap-git" "GIT_WORK_TREE=/tmp/w90-trap-git"
+                                   "build/alien-run" "--lib-dir" "lib" self "--child-eq-path" prog) "")))
+    (verdict "eq-in-path"
+      (and (fx= (at child 0) 0) (s/contains (at child 1) "hello-eq")
+           (not (s/contains (at child 1) "leaked")))
+      (cat "=-in-path failed or GIT_DIR leaked rc=" (str (at child 0))))))
+
+;; A bare binary in a non-system absolute PATH dir runs with zero GIT_* set.
+(def- check-bare-path-abs ((scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (repo-root))
+         (root-s (if (null root) "" root))
+         (td (sh/path-join scratch "bareabs"))
+         (prog (sh/path-join td "w150bare"))
+         (_ (sh/mkdir-p td))
+         (_ (write-file prog (cat "#!/bin/sh\nprintf 'hello-bare\\n'\nexit 0\n")))
+         (_ (sh/exec-cmd (list "chmod" "+x" prog) ""))
+         (r (sh/exec-in-dir td (list (cons "PATH" td))
+                            (list (alien-run-abs root-s) "--lib-dir" (lib-abs root-s)
+                                  (self-abs root-s) "--child-bare-path") "")))
+    (verdict "bare-path-abs"
+      (and (fx= (at r 0) 0) (s/contains (at r 1) "hello-bare"))
+      (cat "absolute-PATH bare binary failed rc=" (str (at r 0))))))
+
+;; Self-file input exists (suite-inputs wiring proof).
+(def- check-self-input () -> i64 (!io !fs-ro)
+  (verdict "self-input" (not (equal (input-of "git-env") "")) "missing self input"))
+
+;; Run all checks inside the private subdir; nonzero exit on any failure.
+(def- run-all ((scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((f1 (check-scrub-pairs-fixed))
+         (f2 (check-scrub-strips))
+         (f3 (check-foo-bar-no-refuse))
+         (f4 (check-many-vars-no-refuse))
+         (f5 (check-safe-directory-preserved))
+         (f6 (check-missing-127))
+         (f7 (check-strace-no-argv-secret scratch))
+         (f8 (check-safe-path scratch))
+         (f9 (check-eq-path scratch))
+         (f10 (check-self-input))
+         (f11 (check-bare-path-abs scratch))
+         (s1 (fx+ f1 f2))
+         (s2 (fx+ s1 f3))
+         (s3 (fx+ s2 f4))
+         (s4 (fx+ s3 f5))
+         (s5 (fx+ s4 f6))
+         (s6 (fx+ s5 (if (fx= f7 1) 1 0)))
+         (s7 (fx+ s6 f8))
+         (s8 (fx+ s7 f9))
+         (fails (fx+ s8 (fx+ f10 f11))))
+    (cond
+      ((not (fx= fails 0)) (progn (print-err (cat "[FAIL] git_env: " (str fails) " check(s) failed")) 1))
+      ((fx= f7 2) (progn (print "[PASS-WITH-SKIPS] git_env: scrub, safe-path, eq-path, bare-path (strace skipped)") 0))
+      (t (progn (print "[PASS] git_env: scrub, strace, safe-path, eq-path, bare-path") 0)))))
+
+;; Parse CLI args: [--fast|--full] SCRATCH_DIR, or a --child-* mode.
+(def- parse-args ((args (list str)) (scratch (? str)) (mode (? str)) (arg (? str))) -> (vec any)
+  (cond
+    ((null args) (vec (and (null mode) (not (null scratch))) scratch mode arg))
+    ((equal (car args) "--child-env-check") (vec t scratch "env" nil))
+    ((equal (car args) "--child-safe-path") (vec t scratch "safepath" nil))
+    ((equal (car args) "--child-missing") (vec t scratch "missing" nil))
+    ((equal (car args) "--child-bare-path") (vec t scratch "barepath" nil))
+    ((equal (car args) "--child-eq-path")
+     (if (null (cdr args)) (vec nil scratch nil nil)
+       (vec t scratch "eqpath" (cadr args))))
+    ((or (equal (car args) "--fast") (equal (car args) "--full"))
+     (parse-args (cdr args) scratch mode arg))
+    ((s/starts-with (car args) "-") (vec nil scratch nil nil))
+    ((not (null scratch)) (vec nil scratch nil nil))
+    (t (parse-args (cdr args) (car args) mode arg))))
+
+;; CLI: child mode, else a unique subdir inside SCRATCH_DIR (auto-cleaned).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((p (parse-args (cdr (sys-argv)) nil nil nil)))
+    (cond
+      ((equal (at p 2) "env") (run-child-env-check))
+      ((equal (at p 2) "safepath") (run-child-safe-path))
+      ((equal (at p 2) "missing") (run-child-missing))
+      ((equal (at p 2) "barepath") (run-child-bare-path))
+      ((equal (at p 2) "eqpath")
+       (if (null (at p 3)) (progn (print-err "eqpath missing arg") 2)
+         (run-child-eq-path (at p 3))))
+      ((not (at p 0))
+       (progn (print-err "usage: test_git_env.aln [--fast|--full] SCRATCH_DIR") 2))
+      (t (progn (sh/mkdir-p (at p 1))
+                (sh/with-temp-dir-in (at p 1) "git-env"
+                  (lambda (d) (run-all d))))))))
