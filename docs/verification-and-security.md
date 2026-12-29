@@ -786,7 +786,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     shadow-stack certificate, and `O(R + S)` relocation binding
     ([details](cli-and-tooling.md#freestanding-wasm32-verification)).
 - **Live Opt-Cert gate**: Verifies live Lean 4 [`AlienOptCert`](../tools/opt/xa_opt_lean.aln#L934) optimization certificates emitted by `alien-opt --emit-lean-proof`.
-- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L262) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2428)** instruction for instruction. This source comparison runs on every host. The [comparison below](#bounded-core-model-comparisons) also covers the installed filter.
+- **Live `seccomp-bpf` Bytecode Parity gate**: Verifies that the 35-instruction filter built by the portable runtime routine [`rt_build_seccomp_bpf`](../src/xa_air_rt_w2_sb.aln#L147) (its x86-64 arm in [`src/xa_air_rt_w2_sb.aln`](../src/xa_air_rt_w2_sb.aln)) matches Lean 4 **[Invariant 9](../bench/verify/alien_security_invariants.lean#L2428)** instruction for instruction. This source comparison runs on every host. The [comparison below](#bounded-core-model-comparisons) also covers the installed filter.
 - **FP state and control**: For a cached x86-64 FPU profile, the verifier checks the private storage records,
   single probe writer, and absence of CPU probes in every transfer leaf of the module. For AArch64 FPSIMD transfers,
   it checks buffer guards, exact offsets and widths, all 16 `q` pairs once each with FPSR and FPCR on every path, FPCR
