@@ -1,15 +1,11 @@
-/* ext/audio_rt/native/adsp_gate.h -- shared lock-free callback gate, producer pause/resume handshake,
- * kernel ABI vtable, and relaxed atomic shim telemetry (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 8.1, 8.2, 8.6).
- *
- * Uses compiler __atomic_* builtins directly so the header compiles identically in strict C11 and C++17
- * (required by both CoreAudio/AAudio C shims and the Oboe C++ comparator host).
- */
+/* Lock-free callback/producer gates, kernel vtable and relaxed telemetry.
+ * Compiler atomics keep the public header compatible with C11 and C++17. */
 #ifndef ALIEN_AUDIO_RT_ADSP_GATE_H
 #define ALIEN_AUDIO_RT_ADSP_GATE_H
 
 #include <stddef.h>
 #include <stdint.h>
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 #include <string.h>
 #endif
 
@@ -26,13 +22,7 @@ extern "C" {
 #define ADSP_DEFAULT_H_MAX 4096u
 #define ADSP_KERNEL_MAX_FRAMES_CEIL 4096u
 
-/* Single atomic callback gate bits (section 8.6).
- * States ignoring GAP:
- *   OPEN    : !C && !B
- *   BUSY    :  B && !C
- *   CLOSING :  B &&  C
- *   CLOSED  :  C && !B
- */
+/* Ignoring GAP: OPEN=!C&&!B, BUSY=B&&!C, CLOSING=B&&C, CLOSED=C&&!B. */
 #define ADSP_GATE_B   (1u << 0)
 #define ADSP_GATE_C   (1u << 1)
 #define ADSP_GATE_GAP (1u << 2)
@@ -72,8 +62,7 @@ struct adsp_kernel_vtable {
     p##_init, p##_param_set, p##_table_set, p##_bank_set, p##_prefault, \
     p##_position, p##_ring_push_n, p##_process, p##_process_interleaved }
 
-/* Single-context lock-free callback gate (section 8.6).
- * Every restart allocates a fresh context; a closed gate is never reopened. */
+/* Each restart needs a fresh context; a closed gate is never reopened. */
 struct adsp_gate {
   uint32_t word;        /* Atomic gate word (B | C | GAP). */
   uint32_t ready;       /* Atomic ready publication word (0 until metadata initialized). */
@@ -105,7 +94,7 @@ struct adsp_shim_stats {
   uint32_t max_callback_frames;
 };
 
-/* Mobile Typed Alien-S leaves access these fields by byte offset. */
+/* Leaf layout pins. */
 #define ADSP_OFFSET(type, field, offset) (offsetof(struct adsp_##type, field) == (offset))
 #define ADSP_SHIM_LAYOUT (sizeof(struct adsp_gate) == 12 && sizeof(struct adsp_kernel_vtable) == 144 && \
   ADSP_OFFSET(gate, word, 0) && ADSP_OFFSET(gate, ready, 4) && ADSP_OFFSET(gate, ever_opened, 8) && \
@@ -115,7 +104,7 @@ struct adsp_shim_stats {
   ADSP_OFFSET(shim_stats, callbacks_oversized, 32) && ADSP_OFFSET(shim_stats, callbacks_bad_buffers, 40) && \
   ADSP_OFFSET(shim_stats, gap_frames_marked, 64))
 
-/* Check C structs against the _SIZEOF and _OFF_ macros a generated leaf header defines for its layouts. */
+/* Compare C layouts with generated leaf macros. */
 #define ADSP_SIZED(T, L) (sizeof(struct adsp_##T) == L##_SIZEOF)
 #define ADSP_SAME(T, L, f) ADSP_OFFSET(T, f, L##_OFF_##f)
 #define ADSP_SAME4(T, L, a, b, c, d) (ADSP_SAME(T, L, a) && ADSP_SAME(T, L, b) && ADSP_SAME(T, L, c) && ADSP_SAME(T, L, d))
@@ -127,14 +116,13 @@ struct adsp_shim_stats {
   ADSP_SAME(shim_stats, shim_stats, max_callback_frames))
 
 #ifndef __cplusplus
-/* The generated C leaf ABI takes i64, even when the high word sets bit 63. */
+/* Pack unsigned words into the leaf's signed ABI. */
 static inline int64_t adsp_pack_u32(uint32_t lo, uint32_t hi) {
   return (int64_t)((uint64_t)lo | ((uint64_t)hi << 32));
 }
 #endif
 
-/* Optional RT-interposer callback hooks for Linux/macOS/Android-emu testing. The header itself
- * is included above, outside any linkage block. */
+/* The optional RT interposer is included outside the linkage block. */
 #ifdef ADSP_USE_RT_INTERPOSE
 #define ADSP_RT_SCOPE_ENTER() adsp_rt_enter_callback()
 #define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()
@@ -150,17 +138,17 @@ static inline void adsp_gate_init(struct adsp_gate *g) {
   g->ever_opened = 0u;
 }
 
-/* Publish immutable stream-lifetime validation metadata before registering OS callback. */
+/* Publish immutable metadata before registering the OS callback. */
 static inline void adsp_gate_publish_ready(struct adsp_gate *g) {
   __atomic_store_n(&g->ready, 1u, __ATOMIC_RELEASE);
 }
 
-/* Acquire ready word as the first operation of every callback. */
+/* First callback operation: acquire readiness. */
 static inline int adsp_gate_is_ready(const struct adsp_gate *g) {
   return __atomic_load_n(&g->ready, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
 }
 
-/* Open gate as the final step of start: release store of OPEN | GAP (fails if already opened/retired). */
+/* Final start step: release OPEN | GAP; reject opened/retired gates. */
 static inline int adsp_gate_open(struct adsp_gate *g) {
   if (g->ever_opened != 0u) return 0;
   g->ever_opened = 1u;
@@ -168,10 +156,8 @@ static inline int adsp_gate_open(struct adsp_gate *g) {
   return 1;
 }
 
-/* Callback entry CAS loop (section 8.6):
- * - On OPEN: swaps to BUSY (acquire), takes old GAP in *out_gap, returns ADSP_GATE_ADMITTED.
- * - On BUSY/CLOSING: atomically ORs GAP unless C is set, returns ADSP_GATE_HELD.
- * - On CLOSED: returns ADSP_GATE_CLOSED without touching slab. */
+/* OPEN: acquire BUSY and report old GAP. BUSY/CLOSING: set GAP unless closed, report HELD.
+ * CLOSED: reject without touching slab. */
 static inline enum adsp_gate_decision adsp_gate_try_enter(struct adsp_gate *g, int *out_gap) {
   uint32_t cur = __atomic_load_n(&g->word, __ATOMIC_RELAXED);
   for (;;) {
@@ -197,75 +183,76 @@ static inline enum adsp_gate_decision adsp_gate_try_enter(struct adsp_gate *g, i
   }
 }
 
-/* Mark GAP while holding B (e.g. failed check, oversized slice, negative chunk status, or 0-frame jump). */
+/* Mark GAP while holding B after a failed check or discontinuity. */
 static inline void adsp_gate_mark_gap(struct adsp_gate *g) {
   (void)__atomic_fetch_or(&g->word, ADSP_GATE_GAP, __ATOMIC_RELAXED);
 }
 
-/* Exit admitted callback: single release fetch-and clearing B (leaves OPEN or CLOSED, preserves GAP/C). */
+/* Release B on callback exit, preserving GAP/C. */
 static inline void adsp_gate_exit(struct adsp_gate *g) {
   (void)__atomic_fetch_and(&g->word, ~ADSP_GATE_B, __ATOMIC_RELEASE);
 }
 
-/* Check whether C is already set (relaxed control-thread check for retired-context teardown requests). */
+/* Acquire the retired-context close request. */
 static inline int adsp_gate_is_closed_req(const struct adsp_gate *g) {
   return (__atomic_load_n(&g->word, __ATOMIC_ACQUIRE) & ADSP_GATE_C) != 0u ? 1 : 0;
 }
 
-/* Relaxed atomic counter increment helper. */
+/* Relaxed increment. */
 static inline void adsp_stat_inc(uint64_t *ctr) {
   (void)__atomic_fetch_add(ctr, 1u, __ATOMIC_RELAXED);
 }
 
-/* Relaxed atomic counter add helper. */
+/* Relaxed add. */
 static inline void adsp_stat_add(uint64_t *ctr, uint64_t n) {
   (void)__atomic_fetch_add(ctr, n, __ATOMIC_RELAXED);
 }
 
-/* Initialize shim statistics structure (min_callback_frames = UINT32_MAX until first admitted call). */
-void adsp_shim_stats_init(struct adsp_shim_stats *st);
+#if (!defined(_WIN32) || !defined(ADSP_WIN32_INLINE_LEAVES) || defined(ADSP_USE_WIN64_COFF_OBJ)) && __has_include(<adsp_native_core_leaf_s.h>)
+/* Declare the word views first so either header include order works. */
+#include <adsp_native_core_leaf_s.h>
+#ifndef __cplusplus
+#define ADSP_GATE_SIG(f, ...) __builtin_types_compatible_p(__typeof__(&adsp_##f), __VA_ARGS__)
+_Static_assert(ADSP_GATE_SIG(shim_stats_record_frames, void (*)(uint32_t *, uint32_t)) && ADSP_GATE_SIG(producer_try_enter, int32_t (*)(uint32_t *)) &&
+  ADSP_GATE_SIG(shim_stats_init, void (*)(uint32_t *)) && ADSP_GATE_SIG(producer_gate_init, void (*)(uint32_t *)) &&
+  ADSP_GATE_SIG(producer_leave, void (*)(uint32_t *)) && ADSP_GATE_SIG(producer_resume, void (*)(uint32_t *)), "adsp_gate ABI mismatch");
+#undef ADSP_GATE_SIG
+#endif
+#define adsp_shim_stats_init adsp_gate_stats_init
+#define adsp_shim_stats_record_frames adsp_gate_stats_record
+#define adsp_producer_gate_init adsp_gate_producer_init
+#define adsp_producer_try_enter adsp_gate_producer_enter
+#define adsp_producer_leave adsp_gate_producer_leave
+#define adsp_producer_resume adsp_gate_producer_resume
+#define ADSP_GATE_PREFIX_(prefix) #prefix
+#define ADSP_GATE_PREFIX(prefix) ADSP_GATE_PREFIX_(prefix)
+#define ADSP_GATE_LINK(name) __asm__(ADSP_GATE_PREFIX(__USER_LABEL_PREFIX__) #name) __attribute__((visibility("default")))
+#else
+#define ADSP_GATE_LINK(name)
+#endif
 
-/* Record observed callback frame count range using lock-free relaxed CAS. */
-void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames);
+void adsp_shim_stats_init(struct adsp_shim_stats *st) ADSP_GATE_LINK(adsp_shim_stats_init); /* Clear; min starts at UINT32_MAX. */
+void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames) ADSP_GATE_LINK(adsp_shim_stats_record_frames); /* Relaxed extrema CAS. */
 
-/* Monotonic nanosecond clock for bounded control-thread quiescence waits. */
-uint64_t adsp_monotonic_ns(void);
+uint64_t adsp_monotonic_ns(void); /* Bounded waits' monotonic clock. */
+int adsp_gate_close_and_wait(struct adsp_gate *g, uint64_t timeout_ns); /* acq_rel close, acquire poll; timeout (0): retain context/slab, stop restarts. */
 
-/* Control-thread close: atomic fetch_or(C, acq_rel) then acquire poll until B == 0 within timeout_ns.
- * Returns 1 when quiescent, 0 on timeout (non-quiescent: caller must keep context/slab alive and stop restarts). */
-int adsp_gate_close_and_wait(struct adsp_gate *g, uint64_t timeout_ns);
+void adsp_producer_gate_init(struct adsp_producer_gate *pg) ADSP_GATE_LINK(adsp_producer_gate_init); /* Unpaused, inactive. */
+int adsp_producer_try_enter(struct adsp_producer_gate *pg) ADSP_GATE_LINK(adsp_producer_try_enter); /* Acquire entry (1); paused/active (0). */
+void adsp_producer_leave(struct adsp_producer_gate *pg) ADSP_GATE_LINK(adsp_producer_leave); /* Release ACTIVE. */
+int adsp_producer_pause_and_wait(struct adsp_producer_gate *pg, uint64_t timeout_ns); /* Pause; quiescent (1), timeout (0). */
+void adsp_producer_resume(struct adsp_producer_gate *pg) ADSP_GATE_LINK(adsp_producer_resume); /* Release PAUSE_REQ after setup. */
+#undef ADSP_GATE_LINK
+#undef ADSP_GATE_PREFIX
+#undef ADSP_GATE_PREFIX_
+int adsp_validate_kernel_vtable(const struct adsp_kernel_vtable *vt, uint32_t h_max); /* ABI 1, frames [1,4096], slab metrics, all pointers. */
 
-/* Initialize producer handshake gate in unpaused, inactive state. */
-void adsp_producer_gate_init(struct adsp_producer_gate *pg);
+void *adsp_slab_alloc(uint32_t slab_bytes, uint32_t slab_align, int *out_mlocked); /* Align, zero-prefault, try mlock; NULL on failure. */
+void adsp_slab_free(void *slab, uint32_t slab_bytes, int mlocked); /* Free allocated slab. */
 
-/* Producer attempts to enter ring_push_n/position section; returns 1 if admitted, 0 if pause requested. */
-int adsp_producer_try_enter(struct adsp_producer_gate *pg);
-
-/* Producer leaves ring_push_n/position section (release ordering). */
-void adsp_producer_leave(struct adsp_producer_gate *pg);
-
-/* Control thread requests producer pause and waits until no producer is active (1 = quiescent, 0 = timeout). */
-int adsp_producer_pause_and_wait(struct adsp_producer_gate *pg, uint64_t timeout_ns);
-
-/* Control thread resumes producer after setup completes (release ordering). */
-void adsp_producer_resume(struct adsp_producer_gate *pg);
-
-/* Validate kernel vtable invariants (abi_version == 1, 1 <= max_frames <= 4096, valid slab align/bytes). */
-int adsp_validate_kernel_vtable(const struct adsp_kernel_vtable *vt, uint32_t h_max);
-
-/* Allocate, align, zero-prefault, and best-effort mlock a kernel slab. Returns NULL on failure. */
-void *adsp_slab_alloc(uint32_t slab_bytes, uint32_t slab_align, int *out_mlocked);
-
-/* Free a slab allocated by adsp_slab_alloc(). */
-void adsp_slab_free(void *slab, uint32_t slab_bytes, int mlocked);
-
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
-/* Inline copies of the Typed Alien-S leaves this header's C file calls, plus the byte-access
- * helpers the hot-swap, CLAP and WASAPI copies share. Windows links no leaf object unless
- * ADSP_USE_WIN64_COFF_OBJ is set; every other target links the object and includes the header
- * the compiler generates for it instead. Only a shim's own C file (and the tests that exercise
- * these copies) defines ADSP_WIN32_INLINE_LEAVES, so a plain include of this public header stays
- * clean C++17. These copies go away with that object. */
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES) && !defined(ADSP_USE_WIN64_COFF_OBJ)
+/* Non-COFF Windows copies: shim C files opt in; plain C++17 includes stay clean.
+ * COFF and other targets link leaves instead. Shared byte helpers also serve CLAP/WASAPI. */
 #ifndef ADSP_S_W32_U32_HELPERS
 #define ADSP_S_W32_U32_HELPERS
 #if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -287,10 +274,6 @@ static inline int adsp_s_w32_nz64(const uint8_t *p, uint64_t n) {
 }
 static inline uint32_t adsp_plg_w32_ru32(const uint8_t *p, size_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
 static inline void adsp_plg_w32_wu32(uint8_t *p, size_t o, uint32_t v) { memcpy(p + o, &v, 4); }
-static inline int64_t adsp_s_shim_stats_init(uint8_t *st, int64_t sl) {
-  if (sl < 96) return -1;
-  memset(st, 0, 96); adsp_s_w32_wu32(st, 88, 0xFFFFFFFFu); return 0;
-}
 static inline int64_t adsp_s_wait_backoff_ns(int64_t s, int64_t n, int64_t to, int64_t it) {
   uint64_t us = (uint64_t)s, un = (uint64_t)n, ut = (uint64_t)to, ui = (uint64_t)it;
   if (ut == 0u || (us > 0u && un >= us && (un - us) >= ut) || ((us == 0u || un < us) && ui >= 2048u)) return 0;
@@ -316,22 +299,6 @@ static inline int64_t adsp_s_core_monotonic_ns(int64_t a, int64_t b, int64_t is_
   if (!is_qpc) return (int64_t)((uint64_t)a * 1000000000ull + (uint64_t)b);
   if (b <= 0) return 0;
   return (int64_t)(((uint64_t)a / b) * 1000000000ull + (((uint64_t)a % b) * 1000000000ull) / b);
-}
-static inline int64_t adsp_s_core_stats_record(uint8_t *st, int64_t sl, int64_t frames) {
-  if (!st || sl < 96) return 0;
-  uint32_t fr = (uint32_t)frames, *mn = (uint32_t *)(st + 88), *mx = (uint32_t *)(st + 92);
-  uint32_t cur = __atomic_load_n(mn, __ATOMIC_RELAXED);
-  while (fr < cur && !__atomic_compare_exchange_n(mn, &cur, fr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-  cur = __atomic_load_n(mx, __ATOMIC_RELAXED);
-  while (fr > cur && !__atomic_compare_exchange_n(mx, &cur, fr, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
-  return 0;
-}
-static inline int64_t adsp_s_core_producer_try_enter(uint8_t *pg, int64_t pl) {
-  if (!pg || pl < 4) return 0;
-  uint32_t cur = __atomic_load_n((uint32_t *)pg, __ATOMIC_RELAXED);
-  while ((cur & 3u) == 0u)
-    if (__atomic_compare_exchange_n((uint32_t *)pg, &cur, cur | 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
-  return 0;
 }
 #endif /* _WIN32 && ADSP_WIN32_INLINE_LEAVES */
 

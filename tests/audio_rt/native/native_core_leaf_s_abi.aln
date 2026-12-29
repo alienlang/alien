@@ -64,7 +64,6 @@
           (cons "adsp_slab_free" "void (*)(void *, uint32_t, int)")
           (cons "adsp_s_core_fifo_plan" "int64_t (*)(const uint8_t *, int64_t, const float *, uint32_t, uint32_t, int64_t *)")
           (cons "adsp_s_core_fifo_commit" "void (*)(uint32_t *, uint32_t)")
-          (cons "adsp_s_core_producer_update" "void (*)(uint8_t *, int64_t, uint32_t)")
           (cons "adsp_s_core_wait_step" "int32_t (*)(uint32_t *, uint32_t, uint32_t, uint32_t)")))
 
   ;; Use C's type relation on declarations, preserving pointee and result types.
@@ -74,7 +73,7 @@
 
   ;; Source-derived record checks plus the original host ABI constants and alignments.
   (def- declarations () -> str
-    (cat "#include \"adsp_fifo.h\"\n#include \"adsp_gate.h\"\n#include \"source_core.h\"\n#include \"source_native.h\"\n"
+    (cat "#include \"adsp_fifo.h\"\n#include \"adsp_gate.h\"\n#include \"source_native.h\"\n"
          (layouts (records)) (signatures (prototypes))
          (assertion "__builtin_types_compatible_p(__typeof__(((struct adsp_kernel_vtable *)0)->abi_version), uint32_t (*)(void))")
          (assertion "_Alignof(struct adsp_spsc_fifo) == 128 && _Alignof(struct adsp_shim_stats) == 8")
@@ -158,16 +157,16 @@
     (let* ((inc (sh/path-join dir "abi/native")) (base (sh/path-join dir "abi"))
            (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")))
       (and (sh/mkdir-p inc)
-           (compile-leaf root leaf tgt (list "--emit-struct-defs") (sh/path-join dir "source_core.o") (sh/path-join dir "source_core.h"))
-           (compile-leaf root native tgt (list "--emit-struct-defs") (sh/path-join dir "source_native.o") (sh/path-join dir "source_native.h"))
+           (compile-leaf root leaf tgt (list "--emit-struct-defs") (sh/path-join base "source_core.o") (sh/path-join base "adsp_native_core_leaf_s.h"))
+           (compile-leaf root native tgt (list "--emit-struct-defs") (sh/path-join base "source_native.o") (sh/path-join base "source_native.h"))
            (progn
              (write-file (sh/path-join base "adsp_abi.h") (read-file (sh/path-join root "ext/audio_rt/adsp_abi.h")))
              (write-file (sh/path-join inc "adsp_gate.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_gate.h")))
              (write-file (sh/path-join inc "adsp_fifo.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")))
-             (let ((r (compile-declarations cc dir inc)))
+             (let ((r (compile-declarations cc base inc)))
                (or (fx= (at r 0) 0) (progn (print-err (at r 2)) nil))))
-           (reject-mutations cc root dir inc (mutations))
-           (reject-leaf-mutations cc root dir inc tgt (read-file leaf) "source_core.h" (leaf-mutations))
-           (reject-leaf-mutations cc root dir inc tgt (read-file native) "source_native.h" (native-mutations))
+           (reject-mutations cc root base inc (mutations))
+           (reject-leaf-mutations cc root base inc tgt (read-file leaf) "adsp_native_core_leaf_s.h" (leaf-mutations))
+           (reject-leaf-mutations cc root base inc tgt (read-file native) "source_native.h" (native-mutations))
            (check-packed-fifo root dir)
            (progn (print "[OK] native source ABI: 4 records and 38 fields in each leaf header; declaration and packing mutants rejected") t)))))

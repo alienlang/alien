@@ -65,8 +65,8 @@
            "(atomic-store-u32! f (offsetof NativeFifo wr_idx) 0 :release)")
       (vec "blend-tail" "blend sample bits" "(ptr-put-f32! out f (ptr-load-f32 xf f))" "(ptr-put-f32! out f (ptr-load-f32 xf fade))")
       (vec "ns-scale" "timespec conversion" "(* a 1000000000)" "(* a 999999999)")
-      (vec "stats-min" "stats extremes" "(atomic-cas-u32! st (offsetof ShimStats min_callback_frames) cur fr :relaxed)"
-           "(atomic-cas-u32! st (offsetof ShimStats max_callback_frames) cur fr :relaxed)")
+      (vec "stats-min" "stats extremes" "(atomic-cas-u32! st (shr (offsetof ShimStats min_callback_frames) 2) cur frames :relaxed)"
+           "(atomic-cas-u32! st (shr (offsetof ShimStats max_callback_frames) 2) cur frames :relaxed)")
       (vec "producer-bit" "producer gate word" "(bit-or cur 1)" "(bit-or cur 2)")
       (vec "u32-move-short" "word move contents" "(while (< i count)" "(while (< i (- count 1))")
       (vec "slot-align" "slot reuse" "(!= (bit-and slab (- need_a 1)) 0)" "(!= (bit-and slab need_a) 0)")
@@ -106,7 +106,7 @@
   ;; Planted wrapper faults use minimal edits to temporary copies of the actual C units. The rack's are in the Windows file.
   (def c-mutants () -> (list (vec str))
     (list (vec "producer-release-bit" "producer release" "leaf"
-               "(if (= op 1) -2 -3)" "(if (= op 1) -3 -3)")
+               "(atomic-fetch-and-u32! pg 0 -2 :release)" "(atomic-fetch-and-u32! pg 0 -3 :release)")
           (vec "wait-request-bit" "producer pause" "leaf"
                "(atomic-fetch-or-u32! word 0 set_bit :acq-rel)" "(atomic-fetch-or-u32! word 0 wait_bit :acq-rel)")
           (vec "fifo-null-src" "null FIFO source" "leaf" "(and (= pop 0) (ptr-null? ext))" "(and (= pop 1) (ptr-null? ext))")

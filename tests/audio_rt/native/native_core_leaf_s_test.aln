@@ -13,6 +13,7 @@
 (import native.native_core_leaf_s_abi :only (check-abi))
 (import native.native_core_leaf_s_rack :only (rack-obj fallback-obj build-rack build-fallback check-mingw check-cases check-trace))
 (import native.native_core_leaf_s_windows :only (check-windows))
+(import native.gate.native_core_leaf_s_gate :only (check-gate))
 
 ;; Host target for the object the harness links, or "" when this host can't run one.
 (def- host-target () -> str !exec
@@ -37,10 +38,11 @@
              (check-trace cc root dir tgt)
              (check-cases cc root dir tgt)
              (check-windows cc root dir tgt)
+             (check-gate cc root dir tgt leaf)
              (run-mutants cc root dir tgt (read-file leaf) (mutants))
              (run-c-mutants cc root dir (rack-obj dir) (c-mutants))
              (check-order root dir tgt leaf))
-        (progn (print "[OK] native_core_leaf_s_test (5 verified targets; 14 leaf and 10 integration mutants rejected)") 0)
+        (progn (print "[OK] native_core_leaf_s_test completed (see individual PASS/SKIP results)") 0)
         (progn (print-err "[FAIL] native_core_leaf_s_test") 1))))
 
 ;; Entry point for the effectful audio_rt runner.

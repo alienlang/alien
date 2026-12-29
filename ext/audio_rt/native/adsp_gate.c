@@ -27,9 +27,34 @@
 #endif
 _Static_assert(ADSP_SHIM_LAYOUT && _Alignof(struct adsp_shim_stats) == 8 &&
   ADSP_OFFSET(shim_stats, min_callback_frames, 88) && ADSP_OFFSET(shim_stats, max_callback_frames, 92) &&
-  sizeof(struct adsp_producer_gate) == 4 && ADSP_PROD_ACTIVE == 1u && ADSP_PROD_PAUSE_REQ == 2u, "adsp_gate ABI mismatch");
-void adsp_shim_stats_init(struct adsp_shim_stats *st) { if (st) adsp_s_shim_stats_init((uint8_t *)st, sizeof(*st)); }
-void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames) { if (st) adsp_s_core_stats_record((uint8_t *)st, sizeof(*st), frames); }
+  sizeof(struct adsp_producer_gate) == 4 && ADSP_PROD_ACTIVE == 1u && ADSP_PROD_PAUSE_REQ == 2u
+#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
+  && ADSP_SIZED(shim_stats, shimstats) && ADSP_SAME(shim_stats, shimstats, min_callback_frames)
+  && ADSP_SAME(shim_stats, shimstats, max_callback_frames)
+  && ADSP_SIZED(producer_gate, producergate) && ADSP_SAME(producer_gate, producergate, word)
+#endif
+  , "adsp_gate ABI mismatch");
+#if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
+void adsp_shim_stats_init(struct adsp_shim_stats *st) { if (st) { memset(st, 0, sizeof(*st)); st->min_callback_frames = UINT32_MAX; } }
+void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames) {
+  if (!st) return;
+  uint32_t *mn = &st->min_callback_frames, *mx = &st->max_callback_frames;
+  uint32_t cur = __atomic_load_n(mn, __ATOMIC_RELAXED);
+  while (frames < cur && !__atomic_compare_exchange_n(mn, &cur, frames, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+  cur = __atomic_load_n(mx, __ATOMIC_RELAXED);
+  while (frames > cur && !__atomic_compare_exchange_n(mx, &cur, frames, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+void adsp_producer_gate_init(struct adsp_producer_gate *pg) { if (pg) __atomic_store_n(&pg->word, 0u, __ATOMIC_RELAXED); }
+int adsp_producer_try_enter(struct adsp_producer_gate *pg) {
+  if (!pg) return 0;
+  uint32_t cur = __atomic_load_n(&pg->word, __ATOMIC_RELAXED);
+  while ((cur & (ADSP_PROD_ACTIVE | ADSP_PROD_PAUSE_REQ)) == 0u)
+    if (__atomic_compare_exchange_n(&pg->word, &cur, cur | ADSP_PROD_ACTIVE, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 1;
+  return 0;
+}
+void adsp_producer_leave(struct adsp_producer_gate *pg) { if (pg) __atomic_fetch_and(&pg->word, ~ADSP_PROD_ACTIVE, __ATOMIC_RELEASE); }
+void adsp_producer_resume(struct adsp_producer_gate *pg) { if (pg) __atomic_fetch_and(&pg->word, ~ADSP_PROD_PAUSE_REQ, __ATOMIC_RELEASE); }
+#endif
 uint64_t adsp_monotonic_ns(void) {
 #ifdef _WIN32
   LARGE_INTEGER freq, ctr;
@@ -62,16 +87,7 @@ static int adsp_wait_bit_clear(uint32_t *word, uint32_t set_bit, uint32_t wait_b
   }
 }
 int adsp_gate_close_and_wait(struct adsp_gate *g, uint64_t timeout_ns) { return g ? adsp_wait_bit_clear(&g->word, ADSP_GATE_C, ADSP_GATE_B, timeout_ns) : 0; }
-#if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
-#define PRODUCER_UPDATE(pg, op) ((op) == 0 ? (void)__atomic_store_n(&(pg)->word, 0u, __ATOMIC_RELAXED) : (void)__atomic_fetch_and(&(pg)->word, (op) == 1 ? ~ADSP_PROD_ACTIVE : ~ADSP_PROD_PAUSE_REQ, __ATOMIC_RELEASE))
-#else
-#define PRODUCER_UPDATE(pg, op) adsp_s_core_producer_update((uint8_t *)(pg), sizeof(*(pg)), op)
-#endif
-void adsp_producer_gate_init(struct adsp_producer_gate *pg) { if (pg) PRODUCER_UPDATE(pg, 0); }
-int adsp_producer_try_enter(struct adsp_producer_gate *pg) { return pg ? (int)adsp_s_core_producer_try_enter((uint8_t *)pg, sizeof(*pg)) : 0; }
-void adsp_producer_leave(struct adsp_producer_gate *pg) { if (pg) PRODUCER_UPDATE(pg, 1); }
 int adsp_producer_pause_and_wait(struct adsp_producer_gate *pg, uint64_t t) { return pg ? adsp_wait_bit_clear(&pg->word, ADSP_PROD_PAUSE_REQ, ADSP_PROD_ACTIVE, t) : 0; }
-void adsp_producer_resume(struct adsp_producer_gate *pg) { if (pg) PRODUCER_UPDATE(pg, 2); }
 int adsp_validate_kernel_vtable(const struct adsp_kernel_vtable *vt, uint32_t h_max) {
   if (!vt || !adsp_s_vtable_ptrs_ok((const uint8_t *)vt, sizeof(*vt), h_max)) return 0;
   if (vt->abi_version() != ADSP_ABI_VERSION_V1) return 0;

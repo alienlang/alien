@@ -19,8 +19,8 @@
 
   ;; The leaves the core object has to define, all of them hidden.
   (def- core-syms () -> (list str)
-    (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_monotonic_ns" "adsp_s_core_stats_record"
-          "adsp_s_core_producer_try_enter" "adsp_s_core_producer_update" "adsp_s_core_wait_step"
+    (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_monotonic_ns"
+          "adsp_s_core_wait_step"
           "adsp_s_core_fifo_plan" "adsp_s_core_fifo_commit" "adsp_s_core_swap_u32_move" "adsp_s_core_swap_slot_begin"
           "adsp_s_core_swap_abort" "adsp_s_core_swap_push_fanout" "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin"))
 
@@ -103,10 +103,13 @@
            (compile-leaf root leaf "aarch64-linux" nil (sh/path-join dir "core_a64.o") hdr)
            (compile-leaf root leaf "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "core_android.o") hdr)
            (compile-leaf root leaf "aarch64-apple-darwin" (list "--minos" "14.0") (sh/path-join dir "core_macos.o") hdr)
-           (compile-leaf root leaf "x86-64-windows" nil (sh/path-join dir "core_coff.o") hdr)
+           (compile-leaf root leaf "aarch64-apple-ios" (list "--minos" "17.0") (sh/path-join dir "core_ios.o") hdr)
+           (compile-leaf root leaf "x86-64-windows" nil (sh/path-join dir "core_win64.o") hdr)
            (compile-leaf root leaf tgt nil (sh/path-join dir "core_host.o") hdr)
            (compile-leaf root (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln") tgt nil (sh/path-join dir "native_host.o")
                          (sh/path-join dir "adsp_native_leaf_s.h"))
+           (audit-obj (sh/path-join dir "core_x64.o"))
+           (audit-obj (sh/path-join dir "core_a64.o"))
            (audit-obj (sh/path-join dir "core_android.o"))
            (or (not (s/contains tgt "linux")) (audit-obj (sh/path-join dir "core_host.o"))))))
 

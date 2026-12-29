@@ -60,8 +60,8 @@
     '((extern-c fifo-avail "adsp_s_core_fifo_avail" ((p c-ptr) (n i64) (write i64)) -> i64)
       (extern-c fifo-clear "adsp_s_core_fifo_clear" ((p c-ptr) (n i64) (release i64)) -> i64)
       (extern-c clock-convert "adsp_s_core_monotonic_ns" ((a i64) (b i64) (qpc i64)) -> i64)
-      (extern-c stats-record "adsp_s_core_stats_record" ((p c-ptr) (n i64) (nf i64)) -> i64)
-      (extern-c producer-enter "adsp_s_core_producer_try_enter" ((p c-ptr) (n i64)) -> i64)
+      (extern-c stats-record "adsp_shim_stats_record_frames" ((p c-ptr) (nf u32)) -> void)
+      (extern-c producer-enter "adsp_producer_try_enter" ((p c-ptr)) -> i32)
       (extern-c word-move "adsp_s_core_swap_u32_move" ((d c-ptr) (di i64) (s c-ptr) (si i64) (n i64)) -> i64)
       (extern-c slot-begin "adsp_s_core_swap_slot_begin" ((p c-ptr) (n i64) (bytes i64) (align i64)) -> i64)
       (extern-c rack-abort-addr "lh_target" () -> c-ptr)
@@ -106,7 +106,7 @@
         (if (= k 9) 0
           (let* ((fr (cond ((= k 0) 0) ((= k 1) 4294967295) (t (random32 state))))
                  (lo (if (< low fr) low fr)) (hi (if (> high fr) high fr)))
-            (stats-record st 96 fr)
+            (stats-record st fr)
             (check (and (= (ffi-read-u32 st 88) lo) (= (ffi-read-u32 st 92) hi)) "stats extremes" i)
             (stats-samples state st i (+ k 1) lo hi))))
 
@@ -128,7 +128,7 @@
           (let* ((word (fxshr (mod (* i 2654435761) 4294967296) 3))
                  (admit (if (= (fxand word 3) 0) 1 0)))
             (ffi-write-i32 st 0 word)
-            (check (= (producer-enter st 4) admit) "producer admission" i)
+            (check (= (producer-enter st) admit) "producer admission" i)
             (check (= (ffi-read-u32 st 0) (fxor word admit)) "producer gate word" i)))
         0)
 

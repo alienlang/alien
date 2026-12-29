@@ -8,7 +8,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 #include <string.h>
 #endif
 
@@ -184,7 +184,7 @@ int32_t adsp_swap_rack_push_events(struct adsp_swap_rack *r, const struct adsp_e
  * and intentionally leaks slabs/buffers rather than risking use-after-free per design doc section 8.6). */
 int adsp_swap_rack_destroy(struct adsp_swap_rack *r);
 
-#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES) && !defined(ADSP_USE_WIN64_COFF_OBJ)
 /* Inline copies of the Typed Alien-S hot-swap leaves; see adsp_gate.h for why Windows needs them. */
 static inline int64_t adsp_s_swap_init_check(int64_t sr, int64_t mf, int64_t vmf, int64_t ci, int64_t co) {
   return (sr > 0 && mf > 0 && mf <= 4096 && vmf >= mf && co > 0 && co <= 256 && ci >= 0 && ci <= 256) ? 1 : 0;

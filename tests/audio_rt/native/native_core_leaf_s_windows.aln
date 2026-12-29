@@ -5,6 +5,7 @@
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
   (import native.native_core_leaf_s_host :only (ok run-driver))
+  (import native.gate.native_core_leaf_s_fallback :only (compile-fallback))
   (export check-windows)
 
   ;; Select the Windows leaf configuration without changing the headers' inline linkage.
@@ -18,7 +19,7 @@
             (list "-include" (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")
                   "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h"))))
 
-  ;; Link and exercise the header object without adding a C translation unit to call it.
+  ;; Link the inline header object and the production objectless Windows gate.
   (def- windows-parity ((cc str) (root str) (dir str) (dialect str) (flags (list str)) (tag str) (tgt str)) -> bool (!io !exec)
     (let ((obj (sh/path-join dir (cat tag ".o"))))
       (and (ok (cat "compile " tag)
@@ -26,7 +27,7 @@
                        (append flags (list "-Dstatic=" "-Dinline=" "-O2" "-Wall" "-Wextra" "-Werror"
                                            "-fstrict-aliasing" "-ffunction-sections" "-c" "/dev/null" "-o" obj))))
            (run-driver cc dir tag (list (if (s/contains tgt "darwin") "-Wl,-dead_strip" "-Wl,--gc-sections")
-                                   (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") obj) ""))))
+                                   (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") (sh/path-join dir "fallback_gate.o") obj) ""))))
 
   ;; Extract one LLVM IR definition with its body, including load/store alias metadata.
   (def- ir-definition ((ir str) (sym str)) -> str
@@ -167,7 +168,8 @@
   (def check-windows ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
     (let ((clang (find-tool "clang")) (cxx (find-tool "clang++")) (gcc (find-tool "gcc"))
           (fma (and (equal tgt "x86-64-linux") (s/contains (read-file "/proc/cpuinfo") " fma"))))
-      (and (check-header-smoke cc root dir fma)
+      (and (compile-fallback cc root dir)
+           (check-header-smoke cc root dir fma)
            (check-header-mutants clang gcc root dir tgt fma)
            (windows-parity cc root dir "c11" (list "-ffp-contract=off") "windows_c11" tgt)
            (if clang (header-audit clang root)
