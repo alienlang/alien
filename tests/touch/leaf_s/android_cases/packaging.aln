@@ -365,13 +365,19 @@
                                (check-real-link "generated Studio CMake" wd (cmake-link-args cm (cat main "/cpp"))
                                                 (cat main "/cpp/alientouch.map") nil "")))))))))
 
-  ;; With no NDK sysroot, allow only the hosted runtime's explicit Bionic imports and the four JNI exports.
+  ;; Android hosted --lib objects register fork handlers only through __register_atfork, never pthread_atfork.
+  ;; Keep exact import names so pthread_atfork, unexpected imports/exports and lookalikes stay refused.
+  (def- studio-imports () -> (list str)
+    (list "pthread_attr_destroy" "pthread_attr_getstack" "pthread_getattr_np" "pthread_getspecific"
+          "pthread_key_create" "pthread_key_delete" "pthread_self" "pthread_setspecific"
+          "__register_atfork"))
+
+  ;; With no NDK sysroot, allow only the hosted runtime's explicit pthread imports and the four JNI exports.
   (def- check-studio-symbols ((re str) (so str)) -> i64 (!io !exec)
     (let* ((r (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
-           (android (list "pthread_attr_destroy" "pthread_attr_getstack" "pthread_getattr_np" "pthread_getspecific"
-                          "pthread_key_create" "pthread_key_delete" "pthread_self" "pthread_setspecific"))
-           (diag (studio-symbol-diag (s/split-lines (at r 1)) (jni-syms (canonical-leaf-natives)) android)))
-      (gate! (and (= (at r 0) 0) (equal diag "")) "(Studio JNI: only hosted pthread imports)"
+           (diag (studio-symbol-diag (s/split-lines (at r 1)) (jni-syms (canonical-leaf-natives)) (studio-imports))))
+      (gate! (and (= (at r 0) 0) (equal diag ""))
+             "(Studio JNI: only allowed Android runtime imports, __register_atfork not pthread_atfork)"
              (cat "unexpected Studio JNI symbol: " diag (at r 2)))))
 
   ;; Reject all extra exports and all imports except the Android runtime allowlist above.
@@ -382,6 +388,40 @@
                             (s/digits-p (sub (at ts 0) 0 (- (len (at ts 0)) 1)))) (at ts 7) "")))
         (if (or (equal name "") (str-in-p name (if (equal (at ts 6) "UND") imports exports)))
           (studio-symbol-diag (cdr lines) exports imports) name))))
+
+  ;; Evaluate each planted row against the clean table without changing the scanner or its allowlist.
+  (def- studio-fault-cases ((faults (list (vec str))) (clean (list str)) (exports (list str)) (imports (list str)))
+      -> (list (vec str))
+    (if (null faults) nil
+      (let ((c (car faults)))
+        (cons (vec (at c 0) (studio-symbol-diag
+                             (append clean (list (dyn-row 5 "FUNC" "GLOBAL" (at c 1) (at c 2)))) exports imports)
+                   (at c 2))
+              (studio-fault-cases (cdr faults) clean exports imports)))))
+
+  ;; Plant refused imports and exports in the same scanner and allowlist used by check-studio-symbols.
+  ;; Only __register_atfork passes for Android fork registration; pthread_atfork and suffix lookalikes fail.
+  (def- check-studio-symbol-cases () -> i64 !io
+    (let* ((exports (jni-syms (canonical-leaf-natives))) (imports (studio-imports))
+           (clean (list (dyn-row 0 "NOTYPE" "LOCAL" "UND" "")
+                        (dyn-row 1 "FUNC" "GLOBAL" "11" (car exports))
+                        (dyn-row 2 "NOTYPE" "WEAK" "UND" "pthread_self")
+                        (dyn-row 3 "NOTYPE" "WEAK" "UND" "__register_atfork")))
+           (faults (list (vec "pthread_atfork import" "UND" "pthread_atfork")
+                         (vec "unknown import" "UND" "unknown_studio_symbol")
+                         (vec "pthread lookalike" "UND" "pthread_atfork_extra")
+                         (vec "register lookalike" "UND" "__register_atfork_extra")
+                         (vec "unknown export" "11" "unknown_studio_symbol")
+                         (vec "pthread export" "11" "pthread_atfork")
+                         (vec "register export" "11" "__register_atfork")
+                         (vec "JNI import" "UND" (car exports))))
+           (cases (cons (vec "hosted pthread imports" (studio-symbol-diag clean exports imports) "")
+                        (studio-fault-cases faults clean exports imports)))
+           (err (run-expect-cases cases)))
+      (gate! (equal err "")
+             (cat "(Studio symbol audit: only __register_atfork accepted for Android fork registration; "
+                  "pthread_atfork and 7 other unexpected import/export/lookalike faults rejected)")
+             (cat "test_android_leaf_s Studio symbol audit: " err))))
 
   ;; The link options of the generated CMakeLists.txt as one command line, with its source directory filled in.
   (def- cmake-link-args ((cm (list str)) (dir str)) -> (list str)
@@ -836,7 +876,7 @@
 
   ;; touch_cli wiring gate: export audit table, source wiring, Studio CMake probe, and the SDK-gated APK link.
   (def run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
-    (chain-ok! (check-publish-operation-parser) (check-export-audit-cases) (check-cli-wiring root)
+    (chain-ok! (check-publish-operation-parser) (check-export-audit-cases) (check-studio-symbol-cases) (check-cli-wiring root)
                (check-studio-export root wd re) (check-studio-cmake-abi wd) (check-fake-apk root wd) (check-apk-jar wd)
                (check-apk-export root wd re)))
 
