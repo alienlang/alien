@@ -13,11 +13,33 @@
 ;;; adm_s_verify_sealed_inner_v1, adm_s_ptr_table_op (tagged i64
 ;;; handle), adm_jni_s_seal_plan, adm_jni_s_wipe_aligned both paths,
 ;;; and the host-codec plus adm_codec_s CRC and validity ffi paths.
+;;; Two forked children then check the wipe contract. With span tp+1 but
+;;; an aligned start, the first u64 store must kill the child by the
+;;; target's trap signal (SIGILL from ud2 on x86-64, SIGTRAP from brk on
+;;; AArch64): a normal exit or another signal fails. That child's page is
+;;; shared with the parent, which then checks that no byte changed before
+;;; the trap. With an aligned span the child must clear exactly its bytes
+;;; and leave both neighbors alone; only then does it exit with proof code
+;;; 42, so an early exit 0 fails. Each child first sets RLIMIT_CORE to 0,
+;;; so the planned trap leaves no core file. A failed mmap, fork, setrlimit
+;;; or waitpid fails the check, except that a waitpid interrupted by a
+;;; signal is retried. A stopped child is killed and reaped, and fails.
 ;;; The store and core leaves also pass the IR verifier for
 ;;; wasm32-none. On x86-64 Linux the driver installs the TBI
 ;;; emulation handlers; on aarch64 Linux it runs under hardware TBI
 ;;; with no handlers. Word 12 is strict tagged on aarch64 and allows
 ;;; the documented x86-64 emulation alias only on x86-64 Linux.
+;;;
+;;; Every host also cross-compiles the aarch64-linux objects and driver.
+;;; When qemu-aarch64, aarch64-linux-gnu-ld and an AArch64 glibc sysroot
+;;; are all present, it links the driver and runs it under qemu-aarch64
+;;; -cpu max, which ignores the top byte like the hardware. A sysroot
+;;; is usable when one of its lib and usr/lib holds crt1.o, crti.o, crtn.o
+;;; and libc.so, and one of them, the same or the other, holds
+;;; ld-linux-aarch64.so.1 and libc.so.6. The search tries
+;;; /usr/aarch64-linux-gnu, then its sys-root. To use another sysroot,
+;;; set ALIEN_A64_SYSROOT to its absolute path: only that one is tried,
+;;; and the test fails if it is relative or not usable.
 ;;;
 ;;; Run: build/alien-run --lib-dir lib tests/db_mobile/host/tagged_ptr_test.aln
 
@@ -144,6 +166,101 @@
     "                            (= (ffi-read-u64 io 0) 9)) 0 1)))\n"
     "             (ffi-free-buf io 24)\n"
     "             f))))\n"))
+
+;; The forked-child part of the driver.
+;; Its trap signal is SIGILL (4) on x86-64 and SIGTRAP (5) on AArch64.
+(def- driver-src-fork ((x86 bool)) -> str
+  (cat
+    "\n"
+    "(extern-c c-fork \"fork\" () -> i32)\n"
+    "(extern-c c-waitpid \"waitpid\" ((pid i32) (st c-ptr) (opts i32)) -> i32)\n"
+    "(extern-c c-setrlimit \"setrlimit\" ((res i32) (lim c-ptr)) -> i32)\n"
+    "(extern-c c-kill \"kill\" ((pid i32) (sig i32)) -> i32)\n"
+    "(extern-c c-mmap \"mmap\" "
+    "((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)\n"
+    "(extern-c c-munmap \"munmap\" ((addr c-ptr) (n u64)) -> i32)\n"
+    "(extern-c c-errno \"__errno_location\" () -> c-ptr)\n"
+    "(extern-c c-exit \"_exit\" ((code i32)) -> void)\n"
+    "\n"
+    ";; The signal that a failed alignment check raises on this target.\n"
+    "(def- trap-sig () -> i64 " (if x86 "4" "5") ")\n"
+    "\n"
+    ";; Set RLIMIT_CORE (4) to zero; true on success.\n"
+    "(def- no-core () -> bool !ffi\n"
+    "  (let ((lim (ffi-alloc-buf 16)))\n"
+    "    (ffi-write-u64 lim 0 0)\n"
+    "    (ffi-write-u64 lim 8 0)\n"
+    "    (let ((rc (c-setrlimit 4 lim)))\n"
+    "      (ffi-free-buf lim 16)\n"
+    "      (fx= rc 0))))\n"
+    "\n"
+    ";; True when waitpid result r is a failure with errno EINTR (4).\n"
+    "(def- interrupted ((r i64)) -> bool !ffi\n"
+    "  (and (fx= r -1) (fx= (ffi-read-u32 (c-errno) 0) 4)))\n"
+    "\n"
+    ";; Reap a killed child, retrying on EINTR.\n"
+    "(def- reap ((pid i64) (st int)) -> i64 !ffi\n"
+    "  (if (interrupted (c-waitpid pid st 0)) (reap pid st) -1))\n"
+    "\n"
+    ";; Wait for pid and return its raw status, retrying on EINTR. WUNTRACED\n"
+    ";; (2) also reports a stop, whose low status byte is 127. A stopped child\n"
+    ";; or another waitpid error gets SIGKILL (9) and a reap, and returns -1.\n"
+    "(def- wait-child ((pid i64) (st int)) -> i64 !ffi\n"
+    "  (let ((r (c-waitpid pid st 2)))\n"
+    "    (cond ((interrupted r) (wait-child pid st))\n"
+    "          ((and (fx= r pid) (not (fx= (fxand (ffi-read-u32 st 0) 255) 127)))\n"
+    "           (ffi-read-u32 st 0))\n"
+    "          (t (progn (c-kill pid 9) (reap pid st))))))\n"
+    "\n"
+    ";; Misaligned span, aligned start: must trap. Returning is a normal exit.\n"
+    "(def- child-trap ((buf int) (tp int)) -> i64 !ffi\n"
+    "  (progn (leaf-wipe-al (ffi-ptr-add tp 1) 64 tp) 0))\n"
+    "\n"
+    ";; Wipe [16, 77) of 128 bytes: seven u64 stores and a five-byte tail.\n"
+    ";; 42 = every byte verified, 1 = wrong count or a byte left, 3 = a neighbor changed.\n"
+    "(def- child-exact ((buf int) (tp int)) -> i64 !ffi\n"
+    "  (progn (fill buf 128 165 0)\n"
+    "         (let* ((p (ffi-ptr-add tp 16)) (n (leaf-wipe-al p 61 p)))\n"
+    "           (cond ((not (and (fx= n 61) (fx= (bad-count buf 77 0 16 0) 0))) 1)\n"
+    "                 ((not (and (fx= (bad-count buf 16 165 0 0) 0)\n"
+    "                            (fx= (bad-count buf 128 165 77 0) 0))) 3)\n"
+    "                 (t 42)))))\n"
+    "\n"
+    ";; Fork, run one child body and return its raw wait status, or -1 when\n"
+    ";; fork or waitpid fails or the child stops. The child exits 2 when setrlimit fails.\n"
+    "(def- run-child ((buf int) (tp int) (trap bool)) -> i64 !ffi\n"
+    "  (let ((pid (c-fork)))\n"
+    "    (cond ((fx< pid 0) -1)\n"
+    "          ((fx= pid 0)\n"
+    "           (progn (c-exit (cond ((not (no-core)) 2)\n"
+    "                                (trap (child-trap buf tp))\n"
+    "                                (t (child-exact buf tp))))\n"
+    "                  -1))\n"
+    "          (t (let* ((st (ffi-alloc-buf 8))\n"
+    "                    (v (wait-child pid st)))\n"
+    "               (ffi-free-buf st 8)\n"
+    "               v)))))\n"
+    "\n"
+    ";; The low seven status bits hold the fatal signal and are 0 after an\n"
+    ";; exit; bits 8 to 15 hold the exit code. Bit 7 only reports a core dump.\n"
+    ";; The trap child gets a MAP_SHARED|MAP_ANONYMOUS (33) page, so a byte\n"
+    ";; that it changes before the trap is visible here.\n"
+    "(def- check-wipe-fork ((buf int) (tp int)) -> i64 (!io !ffi)\n"
+    "  (let ((m (c-mmap 0 4096 3 33 -1 0)))\n"
+    "    (if (= m 18446744073709551615)\n"
+    "      (progn (print-err \"wipe children: mmap failed\") 1)\n"
+    "      (progn\n"
+    "        (fill m 4096 165 0)\n"
+    "        (let* ((s1 (run-child m (+ m (tag)) t))\n"
+    "               (dirty (bad-count m 4096 165 0 0))\n"
+    "               (s2 (run-child buf tp nil)))\n"
+    "          (c-munmap m 4096)\n"
+    "          (if (and (fx>= s1 0) (fx= (fxand s1 127) (trap-sig)) (fx= dirty 0)\n"
+    "                   (fx= s2 (fx* 42 256))) 0\n"
+    "            (progn (print-err (cat \"wipe children: misaligned status \" (str s1)\n"
+    "                                   \", bytes changed \" (str dirty)\n"
+    "                                   \", aligned status \" (str s2)))\n"
+    "                   1)))))))\n"))
 
 ;; Part B of the driver: the shell-leaf and host-codec checks, the run entry, and main.
 (def- driver-src-b ((x86 bool)) -> str
@@ -294,7 +411,8 @@
         "                                                     (fx+ (check-seal buf tp)\n"
         "                                                          (fx+ (check-wipe buf tp)\n"
         "                                                               (fx+ (check-codec buf tp)"
-        "                                                                    (check-tscodec buf tp)))))))))))))\n"
+        "          (fx+ (check-tscodec buf tp)\n"
+        "               (check-wipe-fork buf tp))))))))))))))\n"
         "            (ffi-free-buf buf 256)\n"
         "            f)))))\n")
       (cat
@@ -311,19 +429,20 @@
         "                                                 (fx+ (check-seal buf tp)\n"
         "                                                      (fx+ (check-wipe buf tp)\n"
         "                                                           (fx+ (check-codec buf tp)"
-        "                                                               (check-tscodec buf tp)))))))))))))\n"
+        "          (fx+ (check-tscodec buf tp)\n"
+        "               (check-wipe-fork buf tp))))))))))))))\n"
         "        (ffi-free-buf buf 256)\n"
         "        f))))\n"))
     "\n"
-    ";; Entry point; 11 checks in total.\n"
+    ";; Entry point; 12 checks in total.\n"
     "(def xa-cli-main () -> i64 (!io !ffi !dyn)\n"
     "  (let ((fails (run-checks)))\n"
     "    (if (fx= fails 0)\n"
-    "      (progn (print \"[PASS] tagged_ptr: 11 checks\") 0)\n"
-    "      (progn (print-err (cat \"[FAIL] tagged_ptr: \" (str fails) \" of 11 failures\")) 1))))\n"))
+    "      (progn (print \"[PASS] tagged_ptr: 12 checks\") 0)\n"
+    "      (progn (print-err (cat \"[FAIL] tagged_ptr: \" (str fails) \" of 12 failures\")) 1))))\n"))
 
 ;; The full driver source for the host target.
-(def- driver-src ((x86 bool)) -> str (cat (driver-src-a) (driver-src-b x86)))
+(def- driver-src ((x86 bool)) -> str (cat (driver-src-a) (driver-src-fork x86) (driver-src-b x86)))
 
 ;; Locate the host CRT startup objects together in a conventional library directory.
 (def- startup-dir ((dirs (list str))) -> (? str) !fs-ro
@@ -333,6 +452,32 @@
               (sh/file-p (sh/path-join (car dirs) "crtn.o")))
          (car dirs))
         (t (startup-dir (cdr dirs)))))
+
+;; True when dir holds every named file.
+(def- has-all ((dir str) (names (list str))) -> bool !fs-ro
+  (or (null names)
+      (and (sh/file-p (sh/path-join dir (car names))) (has-all dir (cdr names)))))
+
+;; The first of root's lib and usr/lib that holds every named file.
+(def- lib-with ((root str) (names (list str))) -> (? str) !fs-ro
+  (let ((a (sh/path-join root "lib")) (b (sh/path-join root "usr/lib")))
+    (cond ((has-all a names) a) ((has-all b names) b) (t nil))))
+
+;; The first usable AArch64 sysroot as (root crt-dir runtime-dir), or nil.
+(def- find-sysroot ((roots (list str))) -> (list str) !fs-ro
+  (if (null roots) nil
+    (let ((crt (lib-with (car roots) (list "crt1.o" "crti.o" "crtn.o" "libc.so")))
+          (run (lib-with (car roots) (list "ld-linux-aarch64.so.1" "libc.so.6"))))
+      (if (or (null crt) (null run)) (find-sysroot (cdr roots)) (list (car roots) crt run)))))
+
+;; The --sysroot value for the linker, which prepends it to the absolute paths
+;; in the libc.so script. Debian's cross libc already names the full installed
+;; path there, so prepending root would double it: use / for that layout.
+(def- link-root ((root str) (crt str) (run str)) -> str (!fs-ro !exec)
+  (let* ((txt (read-file (sh/path-join crt "libc.so")))
+         (r (sh/exec-cmd (list "realpath" run) ""))
+         (real (if (fx= (at r 0) 0) (s/trim (at r 1)) run)))
+    (if (or (s/contains txt (cat run "/")) (s/contains txt (cat real "/"))) "/" root)))
 
 ;; Build the leaves, the shipped codec, the reference codec and the driver; link and run.
 ;; The x86-64 TBI fault handlers compile only for x86-64-linux; aarch64 runs direct.
@@ -376,6 +521,7 @@
 ;; Always cross-build the AArch64 leaves, the shipped codec and the
 ;; generated driver, and run the binary under qemu-aarch64 only when
 ;; the emulator and a usable AArch64 link sysroot are both present.
+;; A set ALIEN_A64_SYSROOT replaces the search and must be usable.
 (def- check-a64-emu ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib"))
          (core (sh/path-join wd "a64_core.o")) (store (sh/path-join wd "a64_store.o"))
@@ -391,35 +537,41 @@
                  (list alien "--target" "aarch64-linux" "--strict-types"
                        "-O2" "--lib-dir" lib "--file" drv-file "--out-obj" drv)))
         (let* ((qemu (sh/which "qemu-aarch64")) (ld (sh/which "aarch64-linux-gnu-ld"))
-               (crt (startup-dir (list "/usr/aarch64-linux-gnu/lib"
-                                       "/usr/aarch64-linux-gnu/sys-root/lib"
-                                       "/usr/aarch64-linux-gnu/sys-root/usr/lib"))))
-          (if (or (null qemu) (null ld) (null crt))
-            (progn (print "[OK] tagged_ptr aarch64-linux objects+driver cross-compile (no qemu/sysroot)") t)
-            (let* ((loader (sh/path-join crt "ld-linux-aarch64.so.1"))
-                   (sysroot (sh/dirname crt)))
-              (if (not (sh/file-p loader))
-                (progn (print "[OK] tagged_ptr aarch64-linux objects+driver cross-compile (no qemu/sysroot)") t)
-                (and (ok "a64-reference"
+               (own (sh/getenv-or "ALIEN_A64_SYSROOT" "")) (forced (not (equal own "")))
+               (sys (find-sysroot (cond ((not forced) (list "/usr/aarch64-linux-gnu"
+                                                            "/usr/aarch64-linux-gnu/sys-root"))
+                                        ((s/starts-with own "/") (list own))
+                                        (t nil))))
+               (usable (not (null sys))))
+          (cond
+            ((and forced (not usable))
+             (progn (print-err (cat "[FAIL] tagged_ptr: unusable or relative ALIEN_A64_SYSROOT=" own)) nil))
+            ((or (null qemu) (null ld) (not usable))
+             (progn (print "[OK] tagged_ptr aarch64-linux objects+driver cross-compile (no qemu/sysroot)") t))
+            (t (and (ok "a64-reference"
                          (list alien "--target" "aarch64-linux" "--strict-types"
                                "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
                                "--lib-dir" lib "--file"
                                (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                                "--out-obj" ref))
-                     (ok "a64-link"
-                         (list ld "-z" "noexecstack" "--dynamic-linker" loader "-L" crt
-                               "-E" "-o" exe (sh/path-join crt "crt1.o")
-                               (sh/path-join crt "crti.o") drv core store shell codecs ref
-                               "-lm" "-lpthread" "-lc" (sh/path-join crt "crtn.o")))
-                     (let ((r (sh/exec-cmd (list qemu "-cpu" "max" "-L" sysroot exe) "")))
+                     (let* ((sroot (at sys 0)) (crt (at sys 1)) (rt (at sys 2)))
+                       (ok "a64-link"
+                           (list ld (cat "--sysroot=" (link-root sroot crt rt))
+                                 "-z" "noexecstack" "--dynamic-linker"
+                                 (sh/path-join rt "ld-linux-aarch64.so.1")
+                                 "-L" crt "-L" rt "-rpath" rt "-E" "-o" exe
+                                 (sh/path-join crt "crt1.o") (sh/path-join crt "crti.o")
+                                 drv core store shell codecs ref
+                                 "-lm" "-lpthread" "-lc" (sh/path-join crt "crtn.o"))))
+                     (let ((r (sh/exec-cmd (list qemu "-cpu" "max" "-L" (at sys 0) exe) "")))
                        (if (and (fx= (at r 0) 0)
                                 (s/starts-with (at r 1) "[PASS] tagged_ptr: "))
-                         (progn (print "[OK] tagged_ptr aarch64-linux qemu run: 11 checks") t)
+                         (progn (print "[OK] tagged_ptr aarch64-linux qemu run: 12 checks") t)
                          (progn
                            (print-err
                             (cat "[FAIL] tagged_ptr a64 qemu rc=" (str (at r 0)) ":\n"
                                  (at r 1) (at r 2)))
-                           nil))))))))
+                           nil)))))))
         nil)))
 
 ;; Build and run the suite for the host target, when the linker, loader and CRT are present.
