@@ -158,7 +158,8 @@
 
   ;; Refuse a slice without geometry.
   (def- no-slice ((status i64)) -> Part (make-Part status 0 0 0))
-  ;; A zero count means the whole tensor and then permits no offsets.
+  ;; A zero count means the whole tensor and then permits no offsets. Byte overflow covers
+  ;; every element-to-byte product and the file position, like ckpt_as_plan_slice.
   (def plan-slice ((d (? Desc)) (dtype int) (numel int) (dst int) (src int) (count int) (base int)) -> Part
     (if (null d) (no-slice 1)
       (let ((n (if (= count 0) (Desc-numel d) count)) (es (dtype-bytes dtype)))
@@ -166,7 +167,8 @@
           ((not (= dtype (Desc-dtype d))) (no-slice 2))
           ((and (= count 0) (or (> src 0) (> dst 0) (not (= numel (Desc-numel d))))) (no-slice 3))
           ((or (> (+ src n) (Desc-numel d)) (> (+ dst n) numel)) (no-slice 4))
-          ((not (u64-p (* dst es))) (no-slice 5))
+          ((or (= es 0) (not (u64-p (* dst es))) (not (u64-p (* src es))) (not (u64-p (* n es)))
+              (not (u64-p (+ base (+ (Desc-start d) (* src es)))))) (no-slice 5))
           (t (make-Part 0 (* n es) (* dst es) (+ base (+ (Desc-start d) (* src es)))))))))
   ;; Smaller exact integer.
   (def- lo ((a int) (b int)) -> int (if (< a b) a b))
