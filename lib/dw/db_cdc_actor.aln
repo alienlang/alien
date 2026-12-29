@@ -322,6 +322,7 @@
 
   ;; Bootstrap a durable Zero-ETL AlienDB HTAP CDC actor backed by an ALNDWC1 LOCK-MODE-M2 table.
   ;; Validates table-name, lineage (source-id/incarnation >= 1), and flush-every >= 0 before touching disk!
+  ;; An existing table is replaced by the rows of snap. A snapshot behind the table and another lineage are refused.
   (def dw-htap-durable-start ((warehouse-dir str) (table-name str) (snap dbst/DbSnap) (table-id i64)
                               (source-id i64) (incarnation i64) (flush-every i64))
                               -> (res/Result (pid DwHtapCmd) s/DwErr) (!fs !fs-ro !io !actors !try)
@@ -371,12 +372,12 @@
                                 (res/Err (s/DwErrConflict "persisted HTAP table (source_id, incarnation) lineage mismatch")))
                                ((fx< vtx (f/dwmanifest-last-tx-id m))
                                 (res/Err (s/DwErrConflict "AlienDB snapshot tx_id is behind persisted HTAP manifest last_tx_id")))
-                               ((or (fx> vtx (f/dwmanifest-last-tx-id m))
-                                    (fx> (pvec-len (f/dwmanifest-deletes m)) 0))
+                               ;; Write the table also when the numbers are equal. A restored database counts on from an
+                               ;; earlier number and can reach this one with other rows, and nothing in the manifest shows it.
+                               (t
                                 (st/dw-commit-cdc-compact!
                                   warehouse-dir tdir (f/LOCK-MODE-M2) hv (c/dwtable-stripes tbl0)
-                                  (f/CODEC-LZ4) t source-id incarnation vtx))
-                               (t (res/Ok hv)))))))))))
+                                  (f/CODEC-LZ4) t source-id incarnation vtx)))))))))))
             (match init-res
               ((res/Err e) (res/Err e))
               ((res/Ok ver0)
