@@ -1,0 +1,50 @@
+(import data.protobuf_num :as pb)
+
+;; Show signed narrowing, the two words, and the ZigZag operations on the same input.
+(def- integer-rows ((ns (list i64))) -> i64 !io
+  (if (null ns) 0
+    (let ((n (car ns)))
+      (print (cat "integer-" (str n) "=" (if (pb/int32? n) "1" "0") ":"
+             (str (pb/lo32-of n)) ":" (str (pb/hi32-of n)) ":" (str (pb/s32 n)) ":"
+             (str (pb/zz32 n)) ":" (str (pb/unzz32 n))))
+      (integer-rows (cdr ns)))))
+
+;; Show clamp and word extraction at values that do not fit in a machine word.
+(def- wide-row ((name str) (n int) (ceiling i64)) -> i64 !io
+  (print (cat name "=" (str (pb/clamp-lim n ceiling)) ":" (str (pb/lo32-of n)) ":" (str (pb/hi32-of n))))
+  0)
+
+;; Probe the fixed/scientific thresholds with the same digits on both sides.
+(def- layout-rows ((ps (list i64))) -> i64 !io
+  (if (null ps) 0
+    (let ((p (car ps)))
+      (print (cat "point-" (str p) "=" (pb/repr-layout nil "375" p) ":" (pb/repr-layout t "375" p)))
+      (layout-rows (cdr ps)))))
+
+;; Preserve the widened bit pattern as well as the shortest decimal rendering.
+(def- float-rows ((bs (list i64))) -> i64 !io
+  (if (null bs) 0
+    (let ((b (car bs)))
+      (print (cat "float32-" (str b) "=" (str (f64->bits (pb/f32-of-bits b))) ":" (pb/float-text b)))
+      (float-rows (cdr bs)))))
+
+;; Emit the transcript in input order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (integer-rows
+    (list -4294967297 -4294967296 -2147483650 -2147483649 -2147483648 -2147483647 -129 -128 -2 -1
+          0 1 2 127 128 2147483646 2147483647 2147483648 2147483649 4294967295 4294967296
+          4294967297 81985529216486895 -81985529216486895))
+  (wide-row "clamp-below-zero" -1 257)
+  (wide-row "clamp-zero" 0 257)
+  (wide-row "clamp-in-range" 193 257)
+  (wide-row "clamp-exact" 257 257)
+  (wide-row "clamp-over" 258 257)
+  (wide-row "wide-positive" 1208935047292036979474160 257)
+  (wide-row "wide-negative" -1208935047292036979474160 257)
+  (layout-rows (list -9 -6 -5 -4 -3 -2 -1 0 1 2 3 4 14 15 16 17 18 105))
+  (float-rows
+    (list 0 2147483648 1 2 8388607 8388608 8388609 260046848 1036831949 1065353215
+          1065353216 1065353217 1067320913 1075838976 1092616192 1266679807 1266679808
+          2139095039 2139095040 2139095041 2143289344 3212836865 3223322624 4286578688 4290772993))
+  (print "complete")
+  0)
