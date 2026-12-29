@@ -450,6 +450,113 @@
         (same "capture launch unprepared"
               (e/rocmans-rc (mask16 (sess (mock-with-capture (mock) 1)))) -10))))))
 
+;; ---- grid roundup and extreme dimensions ----
+;;
+;; Every launch cap runs before the grid is built, and the roundups themselves subtract before they divide,
+;; so counts at either end of the i64 range can't wrap into a small grid. The refusal rows also require no
+;; driver traffic at all, which keeps a wrapped dimension from hiding behind a later capacity error.
+
+;; Status and driver-call count of a refused launch.
+(def- refused ((r (e/RocmAns Mock))) -> (list i64) (list (e/rocmans-rc r) (len (ops (sx r)))))
+;; Grid of launch i in a session's trace.
+(def- grid-of ((r (e/RocmAns Mock)) (i i64)) -> (list i64) (e/rocmcall-grid (nth i (launches (sx r)))))
+;; GEMV with n output rows, one column and room for every span.
+(def- gemv-n ((n i64)) -> (e/RocmAns Mock)
+  (e/rocm-serve-gemv (sess (mock)) 1099511627776 9223372036854775807 2199023255552 9223372036854775807
+                     4398046511104 9223372036854775807 n 1 0))
+;; Flash attention whose only large dimension is the longest sequence.
+(def- flash-ms ((ms i64)) -> (e/RocmAns Mock)
+  (e/rocm-embed-flash (sess (mock)) (p 1) (p 2) (p 3) 9223372036854775807 (p 4) 9223372036854775807
+                      (p 5) 9223372036854775807 (p 6) 1 1 ms 1 1 0.1 0 0))
+
+;; Extreme dimensions refuse locally for every launcher, and grids stay exact on both sides of each
+;; roundup boundary the dimension-cap rows below don't already pin.
+(def- test-grid-roundup () -> i64
+  (let ((m 1152921504606846975) (lo -1152921504606846976) (s (sess (mock))) (c 9223372036854775807))
+    (tally (list
+      (same "fsm and argmax extremes refuse with no calls"
+            (list (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 m 8192 0))
+                  (refused (e/rocm-fsm-mask-fp16 s (p 1) c (p 40) c 1 (fx- m 1) 8192 0))
+                  (refused (e/rocm-fsm-mask-bf16 s (p 1) c (p 40) c m 64 2 0))
+                  (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 64 m 0))
+                  (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 lo 8192 0))
+                  (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c lo 64 2 0))
+                  (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 262145 8193 0))
+                  (refused (e/rocm-fsm-argmax-fp16 s (p 1) c (p 40) c m m 0))
+                  (refused (e/rocm-fsm-argmax-fp16 s (p 1) c (p 40) c lo 64 0))
+                  (refused (e/rocm-fsm-argmax-fp16 s (p 1) c (p 40) c 1 lo 0)))
+            '((-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0)))
+      (same "rmsnorm, pool and lookup extremes refuse with no calls"
+            (list (refused (e/rocm-embed-rmsnorm s (p 1) c (p 40) c (p 80) c m 64 0.1 0))
+                  (refused (e/rocm-embed-rmsnorm s (p 1) c (p 40) c (p 80) c lo 64 0.1 0))
+                  (refused (e/rocm-embed-rmsnorm s (p 1) c (p 40) c (p 80) c 1 lo 0.1 0))
+                  (refused (e/rocm-serve-rmsnorm s (p 1) c (p 40) c (p 80) c 1 m 0.1 0))
+                  (refused (e/rocm-serve-rmsnorm s (p 1) c (p 40) c (p 80) c lo 64 0.1 0))
+                  (refused (e/rocm-serve-rmsnorm s (p 1) c (p 40) c (p 80) c 1 lo 0.1 0))
+                  (refused (e/rocm-embed-pool s (p 1) c (p 40) c (p 80) c m 1 64 0 0 0))
+                  (refused (e/rocm-embed-pool s (p 1) c (p 40) c (p 80) c lo 1 64 0 0 0))
+                  (refused (e/rocm-embed-pool s (p 1) c (p 40) c (p 80) c 1 lo 64 0 0 0))
+                  (refused (e/rocm-embed-pool s (p 1) c (p 40) c (p 80) c 1 1 lo 0 0 0))
+                  (refused (e/rocm-serve-embed-lookup s (p 1) c (p 40) c (p 80) c m 64 1024 0))
+                  (refused (e/rocm-serve-embed-lookup s (p 1) c (p 40) c (p 80) c 1 64 m 0))
+                  (refused (e/rocm-serve-embed-lookup s (p 1) c (p 40) c (p 80) c 1 m 1024 0))
+                  (refused (e/rocm-serve-embed-lookup s (p 1) c (p 40) c (p 80) c lo 64 1024 0))
+                  (refused (e/rocm-serve-embed-lookup s (p 1) c (p 40) c (p 80) c 1 lo 1024 0))
+                  (refused (e/rocm-serve-embed-lookup s (p 1) c (p 40) c (p 80) c 1 64 lo 0)))
+            '((-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0)))
+      (same "gemv and flash extremes refuse with no calls"
+            (list (refused (e/rocm-serve-gemv s (p 1) c (p 40) c (p 80) c m 64 0))
+                  (refused (e/rocm-serve-gemv s (p 1) c (p 40) c (p 80) c (fx- m 2) 64 0))
+                  (refused (e/rocm-serve-gemv s (p 1) c (p 40) c (p 80) c 128 m 0))
+                  (refused (e/rocm-serve-gemv s (p 1) c (p 40) c (p 80) c m m 0))
+                  (refused (e/rocm-serve-gemv s (p 1) c (p 40) c (p 80) c lo 64 0))
+                  (refused (e/rocm-serve-gemv s (p 1) c (p 40) c (p 80) c 128 lo 0))
+                  (refused (flash-ms m)) (refused (flash-ms lo))
+                  (refused (e/rocm-embed-flash s (p 1) (p 40) (p 80) c (p 120) c (p 160) c (p 200)
+                                               1 1 32 m 1 0.1 0 0))
+                  (refused (e/rocm-embed-flash s (p 1) (p 40) (p 80) c (p 120) c (p 160) c (p 200)
+                                               m m 32 1 m 0.1 0 0))
+                  (refused (e/rocm-embed-flash s (p 1) (p 40) (p 80) c (p 120) c (p 160) c (p 200)
+                                               lo 1 32 1 1 0.1 0 0))
+                  (refused (e/rocm-embed-flash s (p 1) (p 40) (p 80) c (p 120) c (p 160) c (p 200)
+                                               1 lo 32 1 1 0.1 0 0))
+                  (refused (e/rocm-embed-flash s (p 1) (p 40) (p 80) c (p 120) c (p 160) c (p 200)
+                                               1 1 32 lo 1 0.1 0 0))
+                  (refused (e/rocm-embed-flash s (p 1) (p 40) (p 80) c (p 120) c (p 160) c (p 200)
+                                               1 1 32 1 lo 0.1 0 0)))
+            '((-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0)))
+      (same "decode products that would overflow or pass the grid refuse with no calls"
+            (list (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c m 1 1 64 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c 1 m 1 64 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c 1 m m 64 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c
+                                                      1073741824 1073741824 1 64 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c 1 1 1 m 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c 1 1 1 64 lo 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c 1 1 1 lo 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c 1 1 -1 64 64 0.1 0))
+                  (refused (e/rocm-serve-decode-attn s (p 1) c (p 40) (p 80) c (p 120) c lo 1 1 64 64 0.1 0)))
+            '((-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0) (-1 0)))
+      (same "fsm word count rounds up exactly"
+            (list (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 1025 32 0))
+                  (refused (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 33 1 0))
+                  (grid-of (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 32 1 0) 0))
+            '((-1 0) (-1 0) (1 1 1)))
+      (same "fsm grids at the vocabulary cap and each vector boundary"
+            (list (grid-of (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 262144 8192 0) 0)
+                  (grid-of (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 1025 33 0) 0)
+                  (grid-of (e/rocm-fsm-mask-fp32 s (p 1) c (p 40) c 1 1024 32 0) 0)
+                  (grid-of (e/rocm-fsm-mask-fp16 s (p 1) c (p 40) c 1 2049 65 0) 0)
+                  (grid-of (e/rocm-fsm-mask-fp16 s (p 1) c (p 40) c 1 2048 64 0) 0))
+            '((256 1 1) (2 1 1) (1 1 1) (2 1 1) (1 1 1)))
+      (same "flash grid at the top roundup boundary"
+            (list (grid-of (flash-ms 268435425) 1) (grid-of (flash-ms 268435424) 1))
+            '((16777215 1 1) (16777214 1 1)))
+      (same "gemv grids at the top roundup boundary and a small one"
+            (list (grid-of (gemv-n 67108857) 0) (grid-of (gemv-n 67108856) 0)
+                  (grid-of (gemv-n 5) 0) (grid-of (gemv-n 4) 0))
+            '((16777215 1 1) (16777214 1 1) (2 1 1) (1 1 1)))))))
+
 ;; Memory, resources, drain-before-free, taint, fork and close.
 (def- test-memory () -> i64
   (let* ((a1 (e/rocm-malloc (sess (mock)) 4096)) (x1 (sx a1)) (ptr (e/rocmans-handle a1))
@@ -954,7 +1061,8 @@
          (regressions (fx+ (fx+ (test-close-allocs) (test-close-modules))
                            (fx+ (test-image-release) (test-fault-boundaries))))
          (guards (fx+ (fx+ (test-launch-overlaps) (test-duplicate-handle))
-                      (fx+ (test-graph-destroy-drain-order) (test-dimension-caps))))
+                      (fx+ (test-graph-destroy-drain-order)
+                           (fx+ (test-dimension-caps) (test-grid-roundup)))))
          (r (e/rocm-init-device (e/rocm-session-new (make-iomock 0) 1 1) 0)))
     (chk "io driver init" (and (fx= (e/rocmans-rc r) 0)
                                (fx= (iomock-n (e/rocmsession-world (e/rocmans-session r))) 5)))

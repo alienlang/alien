@@ -731,6 +731,9 @@
   ;; True when any output overlaps any input.
   (def- outs-overlap ((outs (list Span)) (ins (list Span))) -> bool
     (and (not (null outs)) (or (out-overlaps (car outs) ins) (outs-overlap (cdr outs) ins))))
+  ;; Ceiling division for a positive count, or 0. Subtracting first keeps the roundup exact at the top of
+  ;; the i64 range, so a grid or word count never depends on a distant dimension cap staying where it is.
+  (def- ceil-div ((n i64) (d i64)) -> i64 (if (fx<= n 0) 0 (fx+ (fx/ (fx- n 1) d) 1)))
   ;; Product of dimensions, or -1 as soon as one step leaves the cap.
   (def- mul3 ((x i64) (y i64) (z i64)) -> i64 (a/rocm-safe-mul (a/rocm-safe-mul x y) z))
   ;; True when every capacity covers its need, in (need cap) pairs.
@@ -775,7 +778,7 @@
        (mcap int) (batch i64) (vocab i64) (words i64) (stream int)) -> (RocmAns w) !e
     (cond
       ((or (fx<= batch 0) (fx> batch 65535) (fx<= vocab 0) (fx> vocab 262144)
-           (fx< words (fxshr (fx+ vocab 31) 5)) (fx> words 8192))
+           (fx< words (ceil-div vocab 32)) (fx> words 8192))
        (launch-if x -1 1 slot stream nil 256 nil))
       (t (let* ((tot (a/rocm-safe-mul batch vocab)) (mtot (a/rocm-safe-mul batch words))
                 (lb (a/rocm-safe-mul tot elem)) (mb (a/rocm-safe-mul mtot 4))
@@ -786,7 +789,7 @@
                           ((or (not (= (mod logits elem) 0)) (not (= (mod mask 4) 0))) -16)
                           (t (checked (list ls ms) (list ls) (list ms))))))
            (launch-if x rc 1 slot stream
-                      (list (fx/ (fx+ (fx/ (fx+ vocab (fx- vec-w 1)) vec-w) 255) 256) batch 1) 256
+                      (list (ceil-div (ceil-div vocab vec-w) 256) batch 1) 256
                       (list logits mask batch vocab words))))))
   ;; Applies a u32 bitmask to fp32 logits.
   (def (rocm-fsm-mask-fp32 w !e :where (RocmDriver w !e))
@@ -868,7 +871,7 @@
              (first (launch-if x rc 2 15 stream (list 1 1 1) 64 (list cu b total max-seqlen err))))
         (if (not (fx= (rocmans-rc first) 0))
           first
-          (launch-if (rocmans-session first) 0 2 13 stream (list (fx/ (fx+ max-seqlen 15) 16) h b) 256
+          (launch-if (rocmans-session first) 0 2 13 stream (list (ceil-div max-seqlen 16) h b) 256
                   (list q k v o cu b h max-seqlen total d (f64->f32-bits scale) causal err))))))
   ;; Mean, last or cls pooling with optional L2 normalization.
   (def (rocm-embed-pool w !e :where (RocmDriver w !e))
@@ -912,7 +915,7 @@
              (rc (if (or (fx<= wb 0) (fx<= xb 0) (fx<= yb 0)
                          (not (caps-ok (list we k n) (list wcap icap ocap))))
                    -15 (checked (list xs ws os) (list os) (list ws xs)))))
-        (launch-if x rc 3 18 stream (list (fx/ (fx+ n 3) 4) 1 1) 256 (list in wgt out n k)))))
+        (launch-if x rc 3 18 stream (list (ceil-div n 4) 1 1) 256 (list in wgt out n k)))))
   ;; Grouped-query decode attention. Head divisibility and the grid bound come before capacity, as in C.
   (def (rocm-serve-decode-attn w !e :where (RocmDriver w !e))
       ((x (RocmSession w)) (q int) (qcap int) (k int) (v int) (kv-cap int) (o int) (ocap int)
