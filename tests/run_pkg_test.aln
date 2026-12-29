@@ -125,7 +125,9 @@
 ;;;            64 KiB ceiling and 16 MB rejection heap bound (tests/stdlib/net/uri_mem_test.aln, each case under --gc-stats,
 ;;;            PEAK_LIVE <= 96 MiB, -O1/-O2), and uri_checked conformance across -O1/-O2/GC64K, -O2
 ;;;            --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-;;;   msgpack  msgpack pure MessagePack v5 and json bridge, including AArch64 and native scale/bomb gates.
+;;;   msgpack  msgpack pure MessagePack v5 and json bridge, including AArch64, native scale/bomb gates and the descending
+;;;            two-entry map re-encode bound (ALLOC_BYTES <= 4 MiB; 17 to 77 MB without the direct tape path),
+;;;            and 100 JSON conversions of forged tapes with excess text in 5 s (minutes if it is scanned again for every item).
 ;;;   protobuf protobuf pure Protocol Buffers v3 wire codec, schema-guided dynamic messages, deterministic encoder and
 ;;;            text format (--strict-types --caps none) and its google.protobuf/protoc conformance pins
 ;;;            (tests/stdlib/codec/protobuf_conformance_test.aln), both also AArch64 -O2 under qemu-aarch64, depth/length/size bomb
@@ -5824,6 +5826,10 @@
       (rat run-pure-a64 "msgpack" "tests/stdlib/codec/msgpack_test.aln") (rat run-pure-wasm32 "msgpack" "tests/stdlib/codec/msgpack_test.aln")
       (ra run-modes "msgpack native scale and bomb rejection" "tests/stdlib/codec/msgpack_scale_test.aln" ("--strict-types" "--caps" "io")
         "MSGPACK_SCALE_OK" (o2))
+      (rat run-peak-live-cases "msgpack descending pair-map re-encode" "tests/stdlib/codec/msgpack_test.aln" strict ("pair-map-allocs")
+        "PAIR_MAP_ALLOCS_OK" (mem 16777216 4194304 0) (o1 o2))
+      (rat run-peak-live-cases "msgpack forged oversized text to JSON" "tests/stdlib/codec/msgpack_test.aln" strict ("forged-text-time")
+        "FORGED_TEXT_TIME_OK" (lim 16777216 16777216 0 5) (o1 o2))
       (ra run-modes "msgpack_checked --strict-types --caps none" "tests/stdlib/codec/msgpack_checked_test.aln" strict
         "MSGPACK_CHECKED_OK all256+utf8+canon+nan+diff+enc ALL_TESTS_PASSED" all)
       (ra run-opt-fallback-check "msgpack_checked -O2 --fail-on-opt-fallback" "tests/stdlib/codec/msgpack_checked_test.aln" nil)
