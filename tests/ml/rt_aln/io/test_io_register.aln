@@ -269,6 +269,45 @@
          (frame (dispatch r st "WIRE_FRAME_DECODE" (list raw))))
     (check (equal (wire/wireframe-payload frame) "ping") "wire round trip")))
 
+;; A malformed path must receive the lexical error, not an OS lookup failure.
+(def- lexical-refusal ((r (pair sym any)) (label str)) -> bool
+  (and (refused r "ERR_INVALID_ARG" label)
+       (check (equal (rt/rterr-msg (cdr r)) "invalid confined path: use a file name without '..', control bytes or a directory suffix")
+              (cat label ": wrong path diagnostic: " (rt/rterr-msg (cdr r))))))
+
+;; Isolate total path length from component length using redundant separators.
+(def- path-boundaries ((root str)) -> bool (!ffi !fs)
+  (let* ((leaf (s/repeat "p" 255)) (full (cat root "/" leaf))
+         (path (cat root (s/repeat "/" (fx- 4095 (len full))) "/" leaf)))
+    (write-file full "boundary")
+    (pg/path-guard-close-fd! (need (pg/path-guard-open-read full) "255-byte path component"))
+    (lexical-refusal (pg/path-guard-open-read (cat full "p")) "256-byte path component")
+    (pg/path-guard-close-fd! (need (pg/path-guard-open-read path) "4095-byte lexical path"))
+    (lexical-refusal (pg/path-guard-open-read (cat "/" path)) "4096-byte lexical path")))
+
+;; A directory suffix, a lone dot and an empty path are lexical failures, not lookups.
+(def- path-suffixes ((root str)) -> bool (!ffi !fs)
+  (let ((ok (cat root "/ok")))
+    (write-file ok "ok")
+    (pg/path-guard-close-fd! (need (pg/path-guard-open-read ok) "plain file"))
+    (lexical-refusal (pg/path-guard-open-read (cat ok "/")) "trailing slash")
+    (lexical-refusal (pg/path-guard-open-read ".") "lone dot")
+    (lexical-refusal (pg/path-guard-open-read "") "empty path")))
+
+;; Pad the root list, not a root: /etc stays valid unless the entire list is refused.
+(def- root-list-boundary () -> bool !ffi
+  (let ((roots (cat "/etc" (s/repeat ":" 4091))))
+    (unwind-protect
+      (progn
+        (check (fx= (t-setenv "ALIEN_ML_PATH_ROOTS" roots 1) 0) "set 4095-byte root list")
+        (pg/path-guard-close-fd! (need (pg/path-guard-open-read "/etc/passwd") "4095-byte root list"))
+        (check (fx= (t-setenv "ALIEN_ML_PATH_ROOTS" (cat roots ":") 1) 0) "set 4096-byte root list")
+        (let ((r (pg/path-guard-open-read "/etc/passwd")))
+          (and (refused r "ERR_INVALID_ARG" "4096-byte root list")
+               (check (equal (rt/rterr-msg (cdr r)) "path is outside allowed roots or names a reserved location or dot-file")
+                      "4096-byte root list: wrong path diagnostic"))))
+      (t-unsetenv "ALIEN_ML_PATH_ROOTS"))))
+
 ;; Teardown must close handles left open through both GGUF and the ST alias.
 (def- suite ((root str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
   (dolist (name (list "TMPDIR" "ALIEN_ML_PATH_ROOTS"))
@@ -290,6 +329,9 @@
         (print "[PASS] teardown: poisoned state closes every descriptor, and a failed step is retried")
         (write-file (cat root "/vocab.json") "{\"a\":0}")
         (reserved-names r st root h)
+        (path-boundaries root)
+        (path-suffixes root)
+        (root-list-boundary)
         (without-session r st root h)
         (shared-dirs r st root h)
         (print "[PASS] path policy: reserved names, no working-directory fallback, shared directories and /tmp")

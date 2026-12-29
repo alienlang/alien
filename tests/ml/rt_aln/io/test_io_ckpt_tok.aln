@@ -332,13 +332,38 @@
       (value "close distinct merge pairs" (cdr (tcall ctx r st "TOK_CLOSE" (list id))))
       0)))
 
-;; Loads the model n more times and returns the context.
-(def- load-more! ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (paths (list str)) (n i64)) -> tok/TokenizerIo
-  (!ffi !dyn !fs !fs-ro !try)
-  (if (= n 0) ctx
-    (let ((loaded (tcall ctx r st "TOK_LOAD_BPE" paths)))
-      (value "load another BPE" (cdr loaded))
-      (load-more! (car loaded) r st paths (- n 1)))))
+;; Loads the model with this verb until the handle of that number, checks each handle, and returns the context.
+(def- load-more! ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (verb str) (paths (list str)) (id i64) (last i64))
+  -> tok/TokenizerIo (!ffi !dyn !fs !fs-ro !try)
+  (if (fx> id last) ctx
+    (let ((loaded (tcall ctx r st verb paths)))
+      (check (cat verb " returns handle " (str id)) (= (value verb (cdr loaded)) id))
+      (load-more! (car loaded) r st verb paths (fx+ id 1) last))))
+
+;; A full context refuses another load and stays as it is, with no handle used.
+(def- check-full! ((full tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (verb str) (paths (list str))) -> tok/TokenizerIo (!ffi !dyn !fs !fs-ro !try)
+  (let ((more (tcall full r st verb paths)))
+    (expect-limit "ERR_OOM" "tokenizer context is full" (cdr more))
+    (check "a refused load keeps the context" (equal (car more) full))
+    full))
+
+;; Closes this model of a full context, checks that it is gone, and loads the next model into the free place. Only one
+;; place was free, so the context is full again.
+(def- replace-model! ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (verb str) (paths (list str)) (old str) (next i64))
+  -> tok/TokenizerIo (!ffi !dyn !fs !fs-ro !try)
+  (let ((closed (tcall ctx r st "TOK_CLOSE" (list old))))
+    (value (cat "close tokenizer " old) (cdr closed))
+    (expect-err "ERR_NOT_FOUND" (cdr (tcall (car closed) r st "TOK_VOCAB_SIZE" (list old))))
+    (check-full! (load-more! (car closed) r st verb paths next next) r st verb paths)))
+
+;; A context holds 16 live models. The last one works, a refused load changes nothing and uses no handle, and
+;; closing the newest or the oldest one makes room again.
+(def- test-live-limit ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (verb str) (paths (list str)) (first i64) (vocab i64))
+  -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((full (check-full! (load-more! ctx r st verb paths first 16) r st verb paths)))
+    (check "tokenizer 16 is usable" (= (value "vocab of tokenizer 16" (cdr (tcall full r st "TOK_VOCAB_SIZE" (list "16")))) vocab))
+    (replace-model! (replace-model! full r st verb paths "16" 17) r st verb paths "1" 18)
+    0))
 
 ;; The largest text, token count, decoded text and number of open tokenizers, and one more of each. A ranked model encodes
 ;; the empty text too.
@@ -359,12 +384,7 @@
     (expect-limit "ERR_INVALID_ARG" "token count exceeds slot or decoder limit" (cdr (tcall ctx r st "TOK_DECODE" (list id h (str (+ mib 1))))))
     (check "decode 16 MiB" (equal (value "decode 16 MiB" (cdr (tcall ctx r st "TOK_DECODE" (list id long-ids (str 4096))))) (s/repeat text 16)))
     (expect-limit "ERR_INVALID_ARG" "decoded text exceeds byte limit" (cdr (tcall ctx r st "TOK_DECODE" (list id long-ids (str 4097)))))
-    (let* ((full (load-more! ctx r st paths 15)) (more (tcall full r st "TOK_LOAD_BPE" paths)))
-      (expect-limit "ERR_OOM" "tokenizer context is full" (cdr more))
-      (let ((closed (tcall (car more) r st "TOK_CLOSE" (list id))))
-        (value "close one of 16" (cdr closed))
-        (load-more! (car closed) r st paths 1)
-        0))))
+    (test-live-limit ctx r st "TOK_LOAD_BPE" paths 2 2)))
 
 ;; The ranked fixture has sparse IDs, binary tokens and competing adjacent pairs.
 (def- test-ranked ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
@@ -474,6 +494,27 @@
         (fd-close fd)))
     0))
 
+;; Rank 8 is the widest accepted descriptor; rank 9 is refused.
+(def- test-ckpt-rank-bounds ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((path (cat dir "/manifest-rank"))
+         (a (value "rank source" (rt/rt-tensor-alloc! st (rt/DT-F64) (list 0) nil)))
+         (handle (str (rt/tensorslot-handle a))))
+    (value "save rank checkpoint" (ccall r st "CKPT_SAVE" (list path "7" "1" "m" handle)))
+    (let ((fd (fd-open path 2 0)))
+      (check "open rank checkpoint" (>= fd 0))
+      (unwind-protect
+        (progn
+          (patch-manifest fd 45 (bytes-u32 8))
+          (patch-manifest fd 65 (cat (bytes-u64 0) (bytes-u64 2) (bytes-u64 3) (bytes-u64 4)
+                                     (bytes-u64 5) (bytes-u64 6) (bytes-u64 7) (bytes-u64 8)))
+          (check "rank 8 shape"
+            (equal (get (car (get (value "rank 8 manifest" (ccall r st "CKPT_MANIFEST" (list path))) "tensors")) "shape")
+                   (list 0 2 3 4 5 6 7 8)))
+          (patch-manifest fd 45 (bytes-u32 9))
+          (expect-limit "ERR_CKPT_FORMAT" "invalid or truncated checkpoint tensor descriptor" (ccall r st "CKPT_MANIFEST" (list path))))
+        (fd-close fd)))
+    0))
+
 ;; Empty vocabularies and token IDs above INT32_MAX are both malformed models.
 (def- test-vocab-bounds ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
   (let ((vp (cat dir "/bounds.json")) (mp (cat dir "/bounds.txt")))
@@ -482,6 +523,31 @@
     (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
     (write-file vp "{\"a\":0,\"aa\":2147483648}")
     (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    0))
+
+;; Pad an otherwise valid row by one byte, without changing either field.
+(def- test-tokenizer-line-limits ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let* ((vp (cat dir "/limits.json")) (mp (cat dir "/limits.txt")) (rp (cat dir "/limits.tiktoken"))
+         (ctx (tok/tokenizer-io-new)) (fmt "ERR_TOKENIZER_FORMAT") (row (cat "YQ== 0" (s/repeat " " 16410)))
+         (header (cat "#version:" (s/repeat " " 16407))))
+    (write-file rp (cat row "\n"))
+    (value "load 16416-byte rank row" (cdr (tcall ctx r st "TOK_LOAD_TIKTOKEN" (list rp))))
+    (write-file rp (cat row " \n"))
+    (expect-limit fmt "invalid tiktoken row" (cdr (tcall ctx r st "TOK_LOAD_TIKTOKEN" (list rp))))
+    (write-file rp "YQ== 0\n")
+    (test-live-limit ctx r st "TOK_LOAD_TIKTOKEN" (list rp) 1 1)
+    (write-file vp "{\"a\":0,\"b\":1,\"ab\":2}")
+    (write-file mp (cat "a b" (s/repeat " " 16413) "\n"))
+    (let* ((loaded (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))) (id (str (value "load 16416-byte merge row" (cdr loaded))))
+           (dst (value "merged token slot" (rt/rt-tensor-alloc! st (rt/DT-I32) (list 2) nil)))
+           (enc (value "encode ab" (cdr (tcall (car loaded) r st "TOK_ENCODE" (list id "i32" "ab" (str (rt/tensorslot-handle dst))))))))
+      (check "the longest merge row is used" (and (= (get enc "count") 1) (= (ffi-read-i32 (rt/tensorslot-host-ptr dst) 0) 2))))
+    (write-file mp (cat "a b" (s/repeat " " 16414) "\n"))
+    (expect-limit fmt "invalid BPE merge row" (cdr (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))))
+    (write-file mp (cat header "\na b\n"))
+    (value "load 16416-byte version row" (cdr (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))))
+    (write-file mp (cat header " \na b\n"))
+    (expect-limit fmt "invalid BPE merge row" (cdr (tcall ctx r st "TOK_LOAD_BPE" (list vp mp))))
     0))
 
 ;; Uncovered: the same handle saved twice in one call writes both slots.
@@ -507,6 +573,7 @@
         (test-bulk-chunks r st dir)
         (test-checkpoint r st dir)
         (test-manifest-guards r st dir)
+        (test-ckpt-rank-bounds r st dir)
         (test-bulk-cap r st dir)
         (test-dense-bpe r st dir)
         (test-4096-token r st dir)
@@ -518,6 +585,7 @@
         (test-vocab-bounds r st dir)
         (test-ranked (test-bpe r st dir) r st dir)
         (test-rank-bounds r st dir)
+        (test-tokenizer-line-limits r st dir)
         (test-uncovered r st dir)
         (test-poisoned r st dir))
       (rt/rt-state-destroy! st))))
