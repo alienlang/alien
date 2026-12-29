@@ -16,7 +16,6 @@
     wasm-const-datas)
 
   (import audio_rt.ir :as ir)
-  (import macros :only (->))
   (import common_util :as _cu)
   (import audio_rt.layout :as lay)
   (import audio_rt.eval :as ev)
@@ -103,23 +102,43 @@
       (make-wasmmemlayout cbase cbytes aux-end pm-off bm-off sbase sbytes mb-off mb-bytes
                           (car ts-pr) (car bs-pr) (car l2p-pr) tot pgs)))
 
-  ;; Verify one half-open span against the other segments; do not recompute its endpoints in the loop.
-  (def- seg-disjoint-all ((lo i64) (hi i64) (rest (list we/WasmData))) -> bool
+  ;; True when the half-open span `[lo, hi)` is disjoint from every `(offset . length)` in `rest`.
+  (def- span-disjoint-all ((lo i64) (hi i64) (rest (list (pair i64 i64)))) -> bool
     (or (null rest)
-        (let* ((b (car rest)) (b0 (we/wasmdata-offset b)))
-          (and (or (fx<= hi b0) (fx<= (fx+ b0 (len (we/wasmdata-bytes b))) lo))
-               (seg-disjoint-all lo hi (cdr rest))))))
+        (let ((b0 (car (car rest))))
+          (and (or (fx<= hi b0) (fx<= (fx+ b0 (cdr (car rest))) lo)) (span-disjoint-all lo hi (cdr rest))))))
 
-  ;; True when all active data segments lie inside `[16, sbase)` with positive length and pairwise disjointness.
-  (def- datas-valid ((ds (list we/WasmData)) (sbase i64)) -> bool
-    (if (null ds)
-      t
-      (let* ((d (car ds))
-             (o (we/wasmdata-offset d))
-             (n (len (we/wasmdata-bytes d))))
-        (and (fx>= o (WASM-GUARD-BYTES)) (fx> n 0) (fx<= (fx+ o n) sbase)
-             (seg-disjoint-all o (fx+ o n) (cdr ds))
-             (datas-valid (cdr ds) sbase)))))
+  ;; True when all data spans lie inside `[16, sbase)` with positive length and pairwise disjointness.
+  (def- spans-valid ((ss (list (pair i64 i64))) (sbase i64)) -> bool
+    (or (null ss)
+        (let* ((o (car (car ss))) (n (cdr (car ss))) (hi (fx+ o n)))
+          (and (fx>= o (WASM-GUARD-BYTES)) (fx> n 0) (fx<= hi sbase) (span-disjoint-all o hi (cdr ss))
+               (spans-valid (cdr ss) sbase)))))
+
+  ;; Prepend the data span of every `ConstInit` region that `const-init-datas` emits.
+  (def- const-init-spans ((p sc/Program) (wl WasmMemLayout) (cs (list sc/ConstInit)) (acc (list (pair i64 i64))))
+      -> (list (pair i64 i64))
+    (if (null cs) acc
+      (let* ((rn (sc/constinit-region (car cs))) (r (ir/kernel-find-region (sc/program-kernel p) rn)) (addr (wasm-region-addr p wl rn)))
+        (const-init-spans p wl (cdr cs)
+          (if (or (null r) (fx< addr 0)) acc
+            (cons (cons addr (fx* (len (sc/constinit-values (car cs))) (ir/elem-bytes (ir/region-elem r)))) acc))))))
+
+  ;; Prepend the data span of every bank `log_to_phys` table.
+  (def- bank-l2p-spans ((wl WasmMemLayout) (bs (list sc/BankSpec)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null bs) acc
+      (bank-l2p-spans wl (cdr bs)
+        (cons (cons (wasm-bank-l2p-addr wl (sc/bankspec-id (car bs))) (fx* 4 (len (sc/bankspec-log-to-phys (car bs))))) acc))))
+
+  ;; Prepend the span of an `n`-byte metadata table at `off`, unless it is empty or has no address.
+  (def- meta-span ((off i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx= n 0) (fx< off 0)) acc (cons (cons off n) acc)))
+
+  ;; `(offset . length)` of every segment of `wasm-const-datas`, last one first, without encoding any bytes.
+  (def- data-spans ((p sc/Program) (wl WasmMemLayout)) -> (list (pair i64 i64))
+    (meta-span (wasmmemlayout-bank-meta-off wl) (fx* 16 (len (sc/program-banks p)))
+      (meta-span (wasmmemlayout-param-meta-off wl) (fx* 32 (len (sc/program-params p)))
+        (bank-l2p-spans wl (sc/program-banks p) (const-init-spans p wl (sc/program-consts p) nil)))))
 
   ;; Expand ordered checks without introducing a list of predicates or allocating on success.
   (def- layout-checks (checks)
@@ -131,12 +150,8 @@
   ;; Keep each layout condition next to its stable diagnostic.
   (defmacro layout-errs (&rest checks) (layout-checks checks))
 
-  ;; Validate `wml` against `p`'s layout and wasm32 section 6.2/6.5 limits before emitting bytecode.
-  (def wasm-layout-violations ((p sc/Program) (wml WasmMemLayout)) -> (list str)
-    (wasm-layout-errors p wml (wasm-const-datas p wml)))
-
-  ;; `wasm-layout-violations` for a caller that already holds `ds`, the data segments of `p` under `wml`.
-  (def wasm-layout-errors ((p sc/Program) (wml WasmMemLayout) (ds (list we/WasmData))) -> (list str)
+  ;; Check `wml` against `p`'s layout and the wasm32 section 6.2/6.5 limits, given `ds`, the `(offset . length)` of every data segment.
+  (def- layout-span-errors ((p sc/Program) (wml WasmMemLayout) (ds (list (pair i64 i64)))) -> (list str)
     (let* ((l (sc/program-layout p))
            (ca (lay/layout-const-align l)) (sa (lay/layout-slab-align l))
            (cbase (wasmmemlayout-const-base wml)) (cbytes (wasmmemlayout-const-bytes wml))
@@ -165,8 +180,21 @@
         ((and (fx< tot (WASM-MAX-ADDR)) (fx>= pgs 1) (fx<= pgs (WASM-MAX-PAGES))
                (fx<= tot (fx* pgs (WASM-PAGE-BYTES))))
          "wasm32 memory layout exceeds 2^27 byte address ceiling or page limit")
-        ((datas-valid ds sb)
+        ((spans-valid ds sb)
          "wasm32 active data segments overlap or extend outside [16, slab_base)"))))
+
+  ;; Validate `wml` against `p` before emitting bytecode, without encoding any data segment.
+  (def wasm-layout-violations ((p sc/Program) (wml WasmMemLayout)) -> (list str)
+    (layout-span-errors p wml (data-spans p wml)))
+
+  ;; Prepend the `(offset . length)` of every encoded segment in `ds`.
+  (def- segment-spans ((ds (list we/WasmData)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ds) acc
+      (segment-spans (cdr ds) (cons (cons (we/wasmdata-offset (car ds)) (len (we/wasmdata-bytes (car ds)))) acc))))
+
+  ;; `wasm-layout-violations` for a caller that already holds `ds`, the data segments of `p` under `wml`.
+  (def wasm-layout-errors ((p sc/Program) (wml WasmMemLayout) (ds (list we/WasmData))) -> (list str)
+    (layout-span-errors p wml (segment-spans ds nil)))
 
   ;; Lookup an id -> byte-offset association list, returning -1 when absent.
   (def- assoc-off ((xs (list (pair i64 i64))) (id i64)) -> i64
@@ -204,18 +232,27 @@
   (def wasm-bank-l2p-addr ((wl WasmMemLayout) (bid i64)) -> i64
     (assoc-off (wasmmemlayout-bank-l2p wl) bid))
 
-  ;; Push little-endian bytes for one `ev/Val` according to element type `el`.
-  (def- sb-val-elem! ((sb !strbuf) (el ir/Elem) (v ev/Val)) -> !strbuf
-    (match el
-      ((ir/EF32) (strbuf-push-f32! sb (match v ((ev/VF x) x) (_ 0.0))))
-      ((ir/EF64) (strbuf-push-f64! sb (match v ((ev/VF x) x) (_ 0.0))))
-      ((ir/EI32) (strbuf-push-u32! sb (match v ((ev/VI x) x) (_ 0))))
-      ((ir/EI64) (strbuf-push-u64! sb (match v ((ev/VI x) x) (_ 0))))
-      ((ir/EI16) (strbuf-push-u16! sb (match v ((ev/VI x) x) (_ 0))))))
+  ;; Encode `f32` elements, the bulk of constant data with `i32`, without dispatching on the element type for each.
+  (def- enc-f32-vals! ((sb !strbuf) (vs (list ev/Val))) -> !strbuf
+    (if (null vs) sb (enc-f32-vals! (strbuf-push-f32! sb (match (car vs) ((ev/VF x) x) (_ 0.0))) (cdr vs))))
 
-  ;; Encode all elements of a `ConstInit` list into raw little-endian bytes.
+  ;; Encode `i32` elements.
+  (def- enc-i32-vals! ((sb !strbuf) (vs (list ev/Val))) -> !strbuf
+    (if (null vs) sb (enc-i32-vals! (strbuf-push-u32! sb (match (car vs) ((ev/VI x) x) (_ 0))) (cdr vs))))
+
+  ;; Encode all elements of a `ConstInit` list of element type `el` into raw little-endian bytes.
   (def- enc-const-vals! ((sb !strbuf) (el ir/Elem) (vs (list ev/Val))) -> !strbuf
-    (if (null vs) sb (enc-const-vals! (sb-val-elem! sb el (car vs)) el (cdr vs))))
+    (match el
+      ((ir/EF32) (enc-f32-vals! sb vs))
+      ((ir/EI32) (enc-i32-vals! sb vs))
+      (_ (if (null vs) sb
+           (let ((v (car vs)))
+             (enc-const-vals!
+               (match el
+                 ((ir/EF64) (strbuf-push-f64! sb (match v ((ev/VF x) x) (_ 0.0))))
+                 ((ir/EI64) (strbuf-push-u64! sb (match v ((ev/VI x) x) (_ 0))))
+                 (_ (strbuf-push-u16! sb (match v ((ev/VI x) x) (_ 0)))))
+               el (cdr vs)))))))
 
   ;; Build active Data segments for every `ConstInit` region.
   (def- const-init-datas ((p sc/Program) (wl WasmMemLayout) (cs (list sc/ConstInit)) (acc (list we/WasmData)))
@@ -234,7 +271,7 @@
 
   ;; Encode a list of `i64` u32 indices into raw little-endian u32 bytes.
   (def- enc-u32-list! ((sb !strbuf) (xs (list i64))) -> !strbuf
-    (if (null xs) sb (enc-u32-list! (we/sb-u32-le! sb (car xs)) (cdr xs))))
+    (if (null xs) sb (enc-u32-list! (strbuf-push-u32! sb (car xs)) (cdr xs))))
 
   ;; Build active Data segments for read-only bank `log_to_phys` tables.
   (def- bank-l2p-datas ((wl WasmMemLayout) (bs (list sc/BankSpec)) (acc (list we/WasmData))) -> (list we/WasmData)
@@ -246,36 +283,42 @@
                                                 (sc/bankspec-log-to-phys b)))))
         (bank-l2p-datas wl (cdr bs) (cons (we/make-wasmdata addr raw) acc)))))
 
-  ;; Encode 32-byte parameter metadata records `(dst_addr:u32, is_f32:u32, lo:f64, hi:f64, def:f64)`.
-  (def- enc-param-meta! ((sb !strbuf) (p sc/Program) (wl WasmMemLayout) (ps (list sc/ParamSpec))) -> !strbuf
+  ;; Encode 32-byte parameter metadata records `(dst_addr:u32, is_f32:u32, lo:f64, hi:f64, def:f64)`; `base` is the address of the previous record's region `rn`.
+  (def- enc-param-meta! ((sb !strbuf) (p sc/Program) (wl WasmMemLayout) (rn (? str)) (base i64) (ps (list sc/ParamSpec))) -> !strbuf
     (if (null ps) sb
-      (let* ((pr (car ps))
-             (eb (if (sc/paramspec-f32-p pr) 4 8))
-             (dst (fx+ (wasm-region-addr p wl (sc/paramspec-region pr)) (fx* (sc/paramspec-index pr) eb)))
-             (is-f32 (if (sc/paramspec-f32-p pr) 1 0)))
-        (enc-param-meta! (-> sb (we/sb-u32-le! dst) (we/sb-u32-le! is-f32)
-                             (strbuf-push-f64! (sc/paramspec-lo pr)) (strbuf-push-f64! (sc/paramspec-hi pr))
-                             (strbuf-push-f64! (sc/paramspec-def pr))) p wl (cdr ps)))))
+      (let* ((pr (car ps)) (prn (sc/paramspec-region pr)) (f32p (sc/paramspec-f32-p pr))
+             (addr (if (equal prn rn) base (wasm-region-addr p wl prn))))
+        (enc-param-meta!
+          (strbuf-push-f64!
+            (strbuf-push-f64!
+              (strbuf-push-f64!
+                (we/sb-u32-le! (we/sb-u32-le! sb (fx+ addr (fx* (sc/paramspec-index pr) (if f32p 4 8)))) (if f32p 1 0))
+                (sc/paramspec-lo pr))
+              (sc/paramspec-hi pr))
+            (sc/paramspec-def pr))
+          p wl prn addr (cdr ps)))))
 
-  ;; Count and serialize a metadata section only when its layout reserves an address.
-  (defmacro metadata-datas (off entries width write &rest args)
-    `(if (or (null ,entries) (fx< ,off 0)) nil
-       (list (we/make-wasmdata ,off (strbuf-to-str (,write (strbuf-new (fx* (len ,entries) ,width)) ,@args ,entries))))))
-
-  ;; Single active parameter metadata Data segment, omitted on empty layouts.
+  ;; Single active parameter metadata Data segment, omitted when empty or when the layout reserves no address.
   (def- param-meta-datas ((p sc/Program) (wl WasmMemLayout)) -> (list we/WasmData)
-    (metadata-datas (wasmmemlayout-param-meta-off wl) (sc/program-params p) 32 enc-param-meta! p wl))
+    (let ((off (wasmmemlayout-param-meta-off wl)) (ps (sc/program-params p)))
+      (if (or (null ps) (fx< off 0)) nil
+        (list (we/make-wasmdata off (strbuf-to-str (enc-param-meta! (strbuf-new (fx* (len ps) 32)) p wl nil -1 ps)))))))
 
   ;; Encode 16-byte bank metadata records `(size:u32, unit_size:u32, partial_p:u32, pad:u32)`.
   (def- enc-bank-meta! ((sb !strbuf) (bs (list sc/BankSpec))) -> !strbuf
     (if (null bs) sb
       (let ((b (car bs)))
-        (enc-bank-meta! (-> sb (we/sb-u32-le! (sc/bankspec-size b)) (we/sb-u32-le! (sc/bankspec-unit-size b))
-                            (we/sb-u32-le! (if (sc/bankspec-partial-p b) 1 0)) (we/sb-u32-le! 0)) (cdr bs)))))
+        (enc-bank-meta!
+          (we/sb-u32-le!
+            (we/sb-u32-le! (we/sb-u32-le! (we/sb-u32-le! sb (sc/bankspec-size b)) (sc/bankspec-unit-size b)) (if (sc/bankspec-partial-p b) 1 0))
+            0)
+          (cdr bs)))))
 
-  ;; Single active bank metadata Data segment, omitted on empty layouts.
+  ;; Single active bank metadata Data segment, omitted when empty or when the layout reserves no address.
   (def- bank-meta-datas ((p sc/Program) (wl WasmMemLayout)) -> (list we/WasmData)
-    (metadata-datas (wasmmemlayout-bank-meta-off wl) (sc/program-banks p) 16 enc-bank-meta!))
+    (let ((off (wasmmemlayout-bank-meta-off wl)) (bs (sc/program-banks p)))
+      (if (or (null bs) (fx< off 0)) nil
+        (list (we/make-wasmdata off (strbuf-to-str (enc-bank-meta! (strbuf-new (fx* (len bs) 16)) bs)))))))
 
   ;; All active Data segments for `p` (all strictly inside `[16, slab_base)` and pairwise disjoint).
   (def wasm-const-datas ((p sc/Program) (wl WasmMemLayout)) -> (list we/WasmData)
