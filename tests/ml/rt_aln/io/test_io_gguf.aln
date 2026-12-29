@@ -449,6 +449,25 @@
             (cons "partial quantized row" (file-data (cat one (entry "x" 2 (cat (bytes-u64 16) (bytes-u64 2)) 2 0)) data))
             (cons "unknown tensor dtype" (file-data (cat one (entry "x" 1 (bytes-u64 1) 99 0)) data))))))
 
+;; Size limits need exact diagnostics: hostile counts are refused either way,
+;; so the message (not just the ERR_GGUF_FORMAT code) pins the intended guard.
+(def- expect-count-limit ((st rt/RtState) (nbytes str) (path str) (label str)) -> i64 (!ffi !try !fs-rw)
+  (bytes-write-file nbytes path 384)
+  (let ((r (gg/open-verb st (list path))))
+    (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_GGUF_FORMAT")
+                (equal (rt/rterr-msg (cdr r)) "invalid GGUF tensor or metadata count"))
+           label)))
+
+(def- test-size-limits ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let ((z (bytes-u64 0)))
+    (expect-count-limit st (cat "GGUF" (bytes-u32 3) (bytes-u64 1048577) z) path "tensor count above 1048576")
+    (expect-count-limit st (cat "GGUF" (bytes-u32 3) z (bytes-u64 1048577)) path "metadata count above 1048576")
+    (let ((longname (bytes-concat (repeat-word (bytes-byte 97) 65536 nil))))
+      (bytes-write-file (file-data (cat (hdr 3 1 0) (entry longname 1 (bytes-u64 1) 0 0))
+                      (bytes-concat (repeat-word z 16 nil))) path 384)
+      (expect-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" "tensor name above 65535 bytes"))
+    0))
+
 ;; Writer validation must fail before replacing a previously valid file.
 (def- save-errors ((st rt/RtState) (path str)) -> i64 !ffi
   (need (gg/save-verb st (list path)) "empty save")
@@ -521,6 +540,7 @@
     (typed-fixtures st path nil)
     (typed-fixtures st path t)
     (malformed st path)
+    (test-size-limits st path)
     (save-errors st path)
     (streaming st path)
     (poisoned st path)

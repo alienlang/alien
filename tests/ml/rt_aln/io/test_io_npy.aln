@@ -121,7 +121,13 @@
     (bad-npy reg st path (npy-fixture (dict-text "<f8" "False" "(1152921504606846975,)") "" 2 64) "ERR_SHAPE" "byte size overflow")
     (bad-npy reg st path (npy-fixture "{'descr':'|u1','descr':'|u1','fortran_order':False,'shape':()}" "a" 1 64)
              "ERR_FORMAT" "duplicate descr")
-    (bad-npy reg st path (cat (sub good 0 (fx- n 2)) " a") "ERR_FORMAT" "missing header newline")))
+    (bad-npy reg st path (cat (sub good 0 (fx- n 2)) " a") "ERR_FORMAT" "missing header newline")
+    (bad-npy reg st path (npy-fixture (dict-text "|u1" "False" "(1,)") "a" 4 64) "ERR_FORMAT" "unsupported major NPY version")
+    (let ((wire (cat (bytes-byte 147) "NUMPY" (bytes-byte 2) (bytes-byte 0) (bytes-u32 0) "abcd")))
+      (write-file path wire)
+      (let ((resp (rt/verb-dispatch reg st "NPY_INFO" (list path))))
+        (reject resp "ERR_FORMAT" "zero NPY header length")
+        (check "invalid NPY header length" (rt/rterr-msg (cdr resp)) "zero NPY header length detail")))))
 
 ;; Load an independent wire fixture, checking the reported disk layout and canonical slot.
 (def- check-fixture ((reg rt/VerbRegistry) (st rt/RtState) (path str) (wire str) (disk-n i64) (fortran bool)
