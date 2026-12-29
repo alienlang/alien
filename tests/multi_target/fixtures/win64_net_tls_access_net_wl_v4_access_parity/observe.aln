@@ -1,0 +1,16 @@
+(module observe
+  (export show-b show-i emit-b emit-i)
+
+  ;; Format a boolean as 1 or 0 for compact row transcripts.
+  (def show-b ((x bool)) -> str (if x "1" "0"))
+
+  ;; Format an integer as decimal text.
+  (def show-i ((x i64)) -> str (str x))
+
+  ;; Print one key=value row carrying a boolean outcome.
+  (def emit-b ((k str) (v bool)) -> i64 !io
+    (progn (print (cat k "=" (show-b v))) 0))
+
+  ;; Print one key=value row carrying an integer outcome.
+  (def emit-i ((k str) (v i64)) -> i64 !io
+    (progn (print (cat k "=" (show-i v))) 0)))
