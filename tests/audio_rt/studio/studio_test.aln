@@ -10,11 +10,92 @@
 (import wav :as wav)
 (import flac :as flac)
 (import audio_rt.manifest :as mf)
+(import audio_rt.midi_ump :as midi)
+(import audio_rt.nodes_studio :as nst)
+(import audio_rt.sched :as sc)
+(import audio_rt_ref_helpers :only (start setp run-block near-abs))
 (import audio_rt_host_helpers :only (repo-root))
-(import bridges.leaf_suite_helpers :only (need! plant! each all-p first-p))
+(import bridges.leaf_suite_helpers :only (need! plant! each all-p first-p map-l range-l))
 
 ;; Fail loudly when `ok` is false.
 (def- assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] studio_test: " msg)))
+
+;; Exact protocol endpoints catch divisor drift that approximate audio checks can miss.
+(def- test-midi-wire-contracts () -> i64
+  (assert-true (and (f64= (midi/midi2-vel16-norm 65535) 1.0)
+                    (f64= (midi/midi2-vel16-norm 65536) 0.0)
+                    (f64= (midi/midi2-u32-norm -1) 1.0)
+                    (f64= (midi/midi2-pb32-norm 0) -1.0)
+                    (f64= (midi/midi2-pb32-norm 2147483648) 0.0)
+                    (f64= (midi/midi2-pb32-norm 4294967295) 1.0)
+                    (f64= (midi/midi1-pb14-norm 0) -1.0)
+                    (f64= (midi/midi1-pb14-norm 8192) 0.0)
+                    (f64= (midi/midi1-pb14-norm 16383) 1.0))
+               "MIDI normalized endpoints and unsigned masks")
+  (let ((on (midi/MidiNoteOn 0 0 60 1.0 127)) (off (midi/MidiNoteOff 0 0 61 0.0 0)))
+    (assert-true (equal (cdr (midi/midi1-parse-bytes (midi/midi1-init) (list 144 60 248 127 61 0)))
+                        (list (midi/MidiRealtime 248) on off))
+                 "MIDI realtime preserves pending data and running status; zero velocity releases")
+    (assert-true (equal (cdr (midi/midi1-parse-bytes (midi/midi1-init) (list 144 60 127 240 1 247 61 40)))
+                        (list on)) "SysEx end must not revive running status")
+    (assert-true (equal (cdr (midi/midi1-parse-bytes (midi/midi1-init) (list 144 60 127 247 61 40)))
+                        (list on)) "stray SysEx end must clear running status"))
+  (let ((on (midi/MidiNoteOn 5 2 60 1.0 127))
+        (next (midi/MidiNoteOn 0 0 62 (f64/ 64.0 127.0) 64)))
+    (assert-true (equal (midi/ump-parse-words (list 630340735 546324032)) (list on next))
+                 "UMP preserves group, channel, full velocity, and event order")
+    (assert-true (equal (midi/ump-parse-words (list 1167211520 0))
+                        (list (midi/MidiNoteOn 5 2 60 0.0 0))) "MIDI 2 zero velocity remains Note On")
+    (assert-true (equal (midi/ump-parse-words (list 1342177280 0 0 546324032 630340735)) (list on))
+                 "unknown four-word UMP packet must not decode its payload")
+    (assert-true (null (midi/ump-parse-words (list 1167211520))) "truncated MIDI 2 packet is ignored"))
+  0)
+
+;; Delayed releases cannot kill a replacement voice, and expression defaults stay group-local.
+(def- test-midi-voice-lifecycle () -> i64
+  (let* ((first (car (midi/mpe-note-on (midi/mpe-init 1) 0 2 60 0.8)))
+         (old (or (midi/mpe-translate-note-off first 0 2 60) (error "missing first release")))
+         (stolen (car (midi/mpe-note-on first 0 2 61 0.7)))
+         (stale (midi/mpe-apply-release stolen old)))
+    (assert-true (and (not (cdr stale)) (fx= (midi/mpe-find-voice (car stale) 0 2 61) 0))
+                 "stale release must preserve the replacement voice")
+    (let* ((live (or (midi/mpe-translate-note-off (car stale) 0 2 61) (error "missing live release")))
+           (released (midi/mpe-apply-release (car stale) live)))
+      (assert-true (and (cdr released) (fx= (midi/mpe-find-voice (car released) 0 2 61) -1)
+                        (not (cdr (midi/mpe-apply-release (car released) live))))
+                   "current release applies once")))
+  (let* ((bent (car (midi/mpe-process-event (midi/mpe-init 2) (midi/MidiPitchBend 3 2 0.75 0))))
+         (other (midi/mpe-note-on bent 4 2 60 0.5))
+         (own (midi/mpe-note-on (car other) 3 2 60 0.5)))
+    (assert-true (equal (cdr other) (list (midi/VoiceTrigger 0 1 60 0.5 0.0 0.0 0.0)))
+                 "pitch defaults cannot leak to the same channel in another group")
+    (assert-true (equal (cdr own) (list (midi/VoiceTrigger 1 1 60 0.5 0.75 0.0 0.0)))
+                 "pitch defaults reach the owning group"))
+  0)
+
+;; Fresh delay lines expose the dry mix; a half-sample impulse checks both fractional taps.
+(def- test-studio-delay-contracts () -> i64
+  (each (lambda ((fused bool)) -> bool
+          (progn
+            (each (lambda ((p sc/Program)) -> bool
+                    (let* ((o (run-block p (start p 48000) (list (list 0.25) (list -0.5)) 1))
+                           (l (nth 0 (sc/schedout-outs o))) (r (nth 1 (sc/schedout-outs o))))
+                      (assert-true (and (near-abs (car l) 0.125 0.000001) (near-abs (car r) -0.25 0.000001))
+                                   "chorus and flanger default dry mix preserves independent stereo") t))
+                  (list (nst/chorus-program 48000 fused) (nst/flanger-program 48000 fused)))
+            (let* ((p (nst/chorus-program 48000 fused))
+                   (st (setp p (start p 48000) (list (cons 1 0.0) (cons 2 1.2604166666666667)
+                                                    (cons 3 0.0) (cons 4 1.0))))
+                   (zeros (map-l (lambda ((i i64)) -> f64 0.0) (range-l 127)))
+                   (o (run-block p st (list (cons 1.0 zeros) (cons -0.75 zeros)) 128))
+                   (l (nth 0 (sc/schedout-outs o))) (r (nth 1 (sc/schedout-outs o))))
+              (assert-true (and (near-abs (nth 59 l) 0.0 0.00001)
+                                (near-abs (nth 60 l) 0.5 0.00001) (near-abs (nth 61 l) 0.5 0.00001)
+                                (near-abs (nth 62 l) 0.0 0.00001)
+                                (near-abs (nth 60 r) -0.375 0.00001) (near-abs (nth 61 r) -0.375 0.00001))
+                           "wet half-sample delay splits one impulse across exactly two adjacent samples"))
+            t)) (list nil t))
+  0)
 
 ;; Run an executable Alien script inside `root` via `build/alien-run --lib-dir lib`.
 (def- run-script ((root str) (script-rel str) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec !try)
@@ -798,6 +879,9 @@
 
 ;; Suite entry point (for `alien --run main`).
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (test-midi-wire-contracts)
+  (test-midi-voice-lifecycle)
+  (test-studio-delay-contracts)
   (let ((root (repo-root)))
     (sh/with-temp-dir "audio_rt_studio"
       (lambda ((tdir str)) -> i64 (run-all root tdir)))))

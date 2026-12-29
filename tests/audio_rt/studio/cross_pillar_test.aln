@@ -275,8 +275,49 @@
 (def- step ((label str) (gb omb/OsMediaGateBroker) (ev omb/OsMediaBrokerEvent)) -> omb/OsMediaGateStepOut
   (unwrap (cat label " failed: ") (omb/os-media-broker-step-publish gb ev)))
 
+;; Assemble a snapshot with distinct identity fields so a missing guard has a unique witness.
+(def- snapshot-fixture ((v (vec i64)) (valid bool) (rail bool)) -> omb/PermitShmSnapshot
+  (omb/make-permitshmsnapshot (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)
+                              (at v 5) (at v 6) (at v 7) (at v 8) valid rail))
+
+;; Check each snapshot guard independently, including inclusive block expiry and timestamp bounds.
+(def- test-snapshot-boundaries () -> i64
+  (let* ((v (vec 8 11 (osm/SENSOR-MIC) 23 31 41 51 100 7))
+         (ident (osm/make-sampleidentity 11 51 1 23 31 41 1 1 80 20))
+         (snap (snapshot-fixture v t t))
+         (check (lambda ((q omb/PermitShmSnapshot) (now i64) (block i64)) -> bool
+                  (omb/os-media-snapshot-valid-p q ident now block))))
+    (need (and (check snap 80 20) (check snap 0 20) (check snap 99 1))
+          "valid snapshot accepts timestamp zero and a block ending exactly at expiry")
+    (each (lambda ((i i64)) -> bool
+            (progn (need (not (check (snapshot-fixture (vec-set v i (fx+ (at v i) 1)) t t) 80 20))
+                         (cat "snapshot must reject independent sequence/identity mismatch at field " (str i))) t))
+          (range-l 7))
+    (need (not (check (snapshot-fixture v nil t) 80 20)) "snapshot valid flag is required independently")
+    (need (not (check (snapshot-fixture v t nil) 80 20)) "snapshot rail flag is required independently")
+    (each (lambda ((row (vec i64))) -> bool
+            (progn (need (not (check snap (at row 0) (at row 1)))
+                         (cat "snapshot rejects invalid time/block " (str row))) t))
+          (list (vec 81 20) (vec 100 1) (vec -1 20) (vec 80 0) (vec 80 -1)))
+    (let* ((limit 4503599627370495) (high (snapshot-fixture (vec-set v 7 limit) t t)))
+      (need (check high (fx- limit 20) 20) "maximum timestamp block ending at expiry is valid")
+      (need (and (not (check high (fx- limit 19) 20))
+                 (not (check high limit 1)) (not (check high 0 (fx+ limit 1))))
+            "snapshot rejects overflowing or out-of-domain timestamp sums"))
+    (let* ((p (osm/make-capturepermit 11 (osm/SENSOR-MIC) 23 31 41 51 100 7 t 1 1 8))
+           (hw (osm/make-sensorhwstate (osm/SENSOR-MIC) (osm/SENSOR-ON) 41 0 80 0 nil t
+                                       1 nil 0 (osm/LED-HARDWIRED) t 20 t 0)))
+      (need (omb/os-media-permit-check p 8 8 0 ident hw 80 20) "permit block ending exactly at expiry is valid")
+      (need (and (not (omb/os-media-permit-check p 8 8 0 ident hw 81 20))
+                 (not (omb/os-media-permit-check p 8 8 0 ident hw 80 0))
+                 (not (omb/os-media-permit-check p 8 10 0 ident hw 80 20))
+                 (not (omb/os-media-permit-check p 8 8 65 ident hw 80 20)))
+            "permit rejects expiry overrun, zero block, changed seqlock, and exhausted retries")))
+  0)
+
 ;; Test 3: the opaque broker lifecycle, permit checks, and AArch64/Wasm audits on both kernels.
 (def- test-os-media-bridge-pure () -> i64 !io
+  (test-snapshot-boundaries)
   (let* ((gb0 (unwrap "broker-new failed: " (omb/os-media-gate-broker-new 1 1 (osm/LED-HARDWIRED) t t 10 20 t 1 t)))
          (_m (need (and (mixer-levels-ok t) (mixer-levels-ok nil)) "mixer must give both sides their own sources, levels and shared limiter"))
          (_1 (need (not (omb/os-media-gate-broker-valid-p gb0)) "boot snapshot must be revoked"))
