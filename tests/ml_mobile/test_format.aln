@@ -11,11 +11,15 @@
 ;;; natively at every level, under trapping UBSan and ASan+UBSan, on AArch64 under qemu and on wasm32 under node
 ;;; and bun; every source mutation in the tables below, of ext/ml_mobile/ampk_validate_plan_s.als and
 ;;; ext/ml_mobile/ampk_view_s.aln, must change some verdict; and leading/trailing guard canaries must fault.
-;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
+;;; Usage: test_format.aln [--fast|--full] [--jobs N] SCRATCH_DIR
 ;;;        test_format.aln --emit DIR   (writes DIR/format_fixtures.bin and DIR/format_expected.txt)
-;;; The compiler, target and mutation arms run as bounded parallel legs (mlm_leg_pool.aln, MLM_LEG_JOBS),
-;;; each in its own scratch subdirectory; output and counts keep the serial order. --leg is the parent's re-entry.
+;;; The compiler, target and mutation arms run as workers of the canonical shared pool
+;;; (tests/ml_mobile/common/mlm_suite_pool.aln), each in its own scratch subdirectory; output and counts
+;;; keep the serial order. --worker is the parent's re-entry.
 
+(import common.mlm_harness :as h)
+(import common.mlm_suite_pool :as pool)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import compress_xxh :as xx)
@@ -24,7 +28,6 @@
 (import ml_mobile.ampk_check :as ac)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
-(import mlm_leg_pool :as pool)
 (import mlm_xxh64 :as xh)
 (import mlm_fixture_lib :as fx)
 
@@ -708,15 +711,15 @@
     (if (null cl)
       (tc/skip "format guard canaries: clang not found")
       (let* ((bin (cat dir "/format-canary")) (c (fx/build-hosted cl (list "-O2") (inputs-of "format-hosted") bin))
-             (native (if (fx= (at c 0) 0) (pool/add-counts (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
-                                               (pool/add-counts (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail"))
+             (native (if (fx= (at c 0) 0) (add-enc (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
+                                               (add-enc (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail"))
                                                                (run-unreadable "native" dir (list bin))))
                        (progn (print-err (cat "[FAIL] format guard canaries build: " (at c 2))) 1))))
-        (pool/add-counts native
+        (add-enc native
              (if (or (null lld) (null qemu) (not (sh/file-p a64)))
                (tc/skip "format guard canaries AArch64: ld.lld, qemu-aarch64 or the AArch64 harness missing")
-               (pool/add-counts (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
-                    (pool/add-counts (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail"))
+               (add-enc (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
+                    (add-enc (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail"))
                                       (run-unreadable "aarch64" dir (list qemu "-cpu" "max" a64))))))))))
 
 ;; Source mutations of the prefix and TENSORS entry points in ext/ml_mobile/ampk_validate_plan_s.als.
@@ -860,9 +863,33 @@
 ;; One shard [lo, hi) of one validator part, with its own companions in its own directory.
 (def- run-mut-shard ((cc str) (fix str) (expected str) (dir str) (part i64) (ms (list (pair str str))))
   -> i64 (!io !fs !fs-ro !exec)
-  (fx/run-mutants "format" cc (fx/companions cc (inputs-of "format-hosted") dir) part ms fix expected dir))
+  (let ((bad (fx/run-mutants "format" cc (fx/companions cc (inputs-of "format-hosted") dir) part ms fix expected dir)))
+    (if (fx= bad 0) (print (cat "[PASS] format mutation shard: every one of " (cat (str (len ms)) " mutants in this shard changes a verdict"))) nil)
+    bad))
 
 ;;; ---- Entry ----
+
+;; Saturating sum of two encoded tc counts: add the failure lanes and the skip lanes separately, clamping
+;; each at 1,048,575 so a saturated lane plus one more stays saturated instead of carrying or wrapping.
+(def- add-enc ((a i64) (b i64)) -> i64
+  (let ((f (fx+ (tc/fails-of a) (tc/fails-of b)))
+        (k (fx+ (tc/skips-of a) (tc/skips-of b))))
+    (fx+ (if (fx> f 1048575) 1048575 f) (fx* (if (fx> k 1048575) 1048575 k) 1048576))))
+
+;; The (fails . skips) tally of one encoded tc count.
+(def- enc-pair ((r i64)) -> (pair i64 i64) (cons (tc/fails-of r) (tc/skips-of r)))
+
+;; Element range [lo, hi) of xs, in order, so the mutant shards together visit each mutant exactly once.
+(def- mut-slice ((xs (list (pair str str))) (lo i64) (hi i64)) -> (list (pair str str))
+  (mut-slice-loop xs 0 lo hi nil))
+
+;; mut-slice with its running index and reversed accumulator.
+(def- mut-slice-loop ((xs (list (pair str str))) (i i64) (lo i64) (hi i64) (acc (list (pair str str))))
+    -> (list (pair str str))
+  (cond
+    ((or (null xs) (fx>= i hi)) (reverse acc))
+    ((fx< i lo) (mut-slice-loop (cdr xs) (fx+ i 1) lo hi acc))
+    (t (mut-slice-loop (cdr xs) (fx+ i 1) lo hi (cons (car xs) acc)))))
 
 ;; Every container fixture: the valid packages, the targeted container cases and n random container mutants.
 (def- all-fixtures ((cases (list fx/Case)) (n i64)) -> (list fx/Fixture) !io
@@ -875,18 +902,18 @@
   (let ((rd (sh/resolve-scratch-dir base "run")))
     (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 
-;; One parallel leg, re-entered by the parent as --leg ID DIR TIER FIX EXPECTED [ARGS...]. The leg reads
+;; One pool worker, re-entered by the parent as --worker ID DIR TIER FIX EXPECTED [ARGS...]. The worker reads
 ;; the parent's fixtures and expected verdicts and builds only inside its own directory.
-(def- run-leg ((args (list str))) -> i64 (!io !exec !fs !fs-ro)
+(def- run-worker ((args (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((id (car args)) (dir (cadr args)) (opts (if (equal (at args 2) "--full") (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
          (fix (at args 3)) (expected (at args 4)) (want (s/split-lines (read-file expected)))
          (hosted (inputs-of "format-hosted"))
          (r (cond
               ((equal id "xxh") (xh/native dir (input-of "xxh-probe")))
-              ((equal id "pure") (pool/add-counts (check-constants)
-                                                  (pool/add-counts (pool/add-counts (pool/add-counts (check-golden) (pool/add-counts (check-layout-rules) (check-libref-format-boundaries)))
-                                                                                         (check-adversarial-tail))
-                                                                 (check-refusals (refusals) 0))))
+              ((equal id "pure") (add-enc (add-enc (add-enc (check-constants) (check-golden))
+                                          (add-enc (add-enc (check-layout-rules) (check-libref-format-boundaries))
+                                                   (check-adversarial-tail)))
+                                          (check-refusals (refusals) 0)))
               ((or (equal id "clang") (equal id "gcc")) (fx/run-native "format" id opts hosted fix want dir))
               ((equal id "ubsan") (fx/run-ubsan "format" hosted fix want dir))
               ((equal id "asan") (fx/run-asan "format" hosted fix want dir))
@@ -896,12 +923,12 @@
               ((equal id "archive") (fx/run-archive "format" hosted fix want dir))
               ((s/starts-with id "mut-a")
                (run-mut-shard (need-mutation-cc) fix expected dir 0
-                              (pool/slice-of (leaf-mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
+                              (mut-slice (leaf-mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
               ((s/starts-with id "mut-b")
                (run-mut-shard (need-mutation-cc) fix expected dir 2
-                              (pool/slice-of (mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
-              (t (error (cat "unknown format leg " id))))))
-    (pool/finish-leg (cons r 0))))
+                              (mut-slice (mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
+              (t (error (cat "unknown format worker " id))))))
+    (pool/finish id (tc/skips-of r) (tc/fails-of r))))
 
 ;; Contiguous mutant shards, one per pool worker, under PREFIX.
 (def- mutation-specs ((prefix str) (shared (list str)) (k i64) (n i64) (total i64)) -> (list (pair str (list str)))
@@ -911,49 +938,89 @@
                 (append shared (list (str (fx/ (fx* k total) n)) (str (fx/ (fx* (fx+ k 1) total) n)))))
           (mutation-specs prefix shared (fx+ k 1) n total))))
 
-;; Shard results with ids PREFIX0..PREFIX(n-1), in that order.
-(def- numbered-results ((rs (list (vec any))) (prefix str) (k i64) (n i64)) -> (list (vec any))
-  (if (fx>= k n) nil (cons (pool/leg-of rs (cat prefix (str k))) (numbered-results rs prefix (fx+ k 1) n))))
+;; The private scratch subdirectory of worker id under the suite's fresh run directory.
+(def- wk-dir ((root str) (id str)) -> str (cat root (cat "/wk-" id)))
 
-;; Every arm over the parent's fixtures. The mutation shards and the slow target arms go into the pool
-;; first; the guard canaries reuse the AArch64 harness, so they run after that barrier, and the parent
-;; prints every leg where the serial walk printed it.
-(def- run-arms ((full bool) (dir str) (fix str) (expected str)) -> i64 (!io !exec !fs !fs-ro !try !actors)
+;; One worker: a re-entry of this suite as --worker ID DIR TIER FIX EXPECTED [ARGS...].
+(def- worker-spec ((script str) (dir str) (id str) (args (list str))) -> pool/Worker
+  (pool/make-worker id id
+                    (append (list "build/alien-run" "--lib-dir" "lib" script "--worker" id (wk-dir dir id)) args)
+                    0))
+
+;; Workers for (id . args) specs, in submission order.
+(def- workers-of ((script str) (dir str) (specs (list (pair str (list str))))) -> (list pool/Worker)
+  (if (null specs)
+    nil
+    (cons (worker-spec script dir (car (car specs)) (cdr (car specs)))
+          (workers-of script dir (cdr specs)))))
+
+;; Create every worker's scratch subdirectory before the pool starts.
+(def- make-dirs ((root str) (specs (list (pair str (list str))))) -> bool !fs
+  (if (null specs)
+    t
+    (and (sh/mkdir-p (wk-dir root (car (car specs)))) (make-dirs root (cdr specs)))))
+
+;; Monotonic time in milliseconds, for the one suite deadline every stage shares.
+(def- now-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
+
+;; Run one stage of workers at the job budget inside the shared end time; returns (fails . skips). Each
+;; stage gets what is left of the suite deadline, so a late-stage hang is always named by its own workers
+;; before the outer cap. A stage with too little left to name its workers fails by name without starting them.
+(def- run-stage ((suite str) (jobs i64) (dir str) (script str) (specs (list (pair str (list str)))) (end i64))
+    -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (null specs)
+    (cons 0 0)
+    (let ((left (fx- end (now-ms))))
+      (if (fx< left (fx+ (pool/default-grace-ms) 1500))
+        (progn (print-err (cat "[FAIL] " (cat suite (cat " stage: pool deadline exhausted before it could start")))) (cons 1 0))
+        (progn (make-dirs dir specs)
+               (pool/run-pool suite dir jobs left (pool/default-grace-ms)
+                              (lambda ((root str)) (workers-of script dir specs))))))))
+
+;; Every arm over the parent's fixtures. The mutation shards share the first stage, so the parent prints
+;; the mutation summary from that stage's tally; the guard canaries reuse the AArch64 harness, so they
+;; run only when that stage is green, after the first barrier. The pool prints every stage in submission
+;; order. All stages share the one suite deadline, which starts at --jobs parsing in the entry point.
+(def- run-arms ((full bool) (jobs i64) (dir str) (fix str) (expected str) (end i64))
+    -> (pair i64 i64) (!io !exec !fs !fs-ro !try !actors)
   (let* ((script (input-of "self"))
          (shared (list (if full "--full" "--fast") fix expected))
          (cc (mutation-cc))
-         (nshards (if (null cc) 0 (pool/leg-jobs)))
+         (nshards (if (null cc) 0 4))
          (mut-specs (if (null cc) nil (append (mutation-specs "mut-a" shared 0 nshards (len (leaf-mutations)))
                                               (mutation-specs "mut-b" shared 0 nshards (len (mutations))))))
-         (stage1 (pool/run-legs script dir full
-                                (append mut-specs
-                                        (list (cons "aarch64" shared) (cons "wasm" shared) (cons "archive" shared)
-                                              (cons "asan" shared) (cons "clang" shared) (cons "gcc" shared)
-                                              (cons "ubsan" shared) (cons "xxh" shared) (cons "pure" shared)))))
-         (stage2 (pool/run-legs script dir full
-                                (list (cons "canaries" (append shared (list (cat (pool/leg-dir dir "aarch64") "/format-a64")))))))
-         (head (pool/fold-legs (list (pool/leg-of stage1 "xxh") (pool/leg-of stage1 "pure")
-                                     (pool/leg-of stage1 "clang") (pool/leg-of stage1 "gcc")
-                                     (pool/leg-of stage1 "ubsan") (pool/leg-of stage1 "asan")
-                                     (pool/leg-of stage1 "aarch64") (car stage2) (pool/leg-of stage1 "wasm"))))
-         (mut (if (null cc)
-                (tc/skip "format mutation self-check: no gcc or clang")
-                (let ((bad (pool/fold-legs (append (numbered-results stage1 "mut-a" 0 nshards)
-                                                   (numbered-results stage1 "mut-b" 0 nshards)))))
-                  (if (fx= bad 0)
-                    (print (cat "[PASS] format mutation self-check: every one of "
-                                (cat (str (mutation-total)) " container validator mutations changes a verdict")))
-                    nil)
-                  bad))))
-    (pool/add-counts (pool/add-counts head mut) (pool/fold-leg (pool/leg-of stage1 "archive")))))
+         ;; One stage runs every check that does not reuse stage one's binaries: the xxh64 check, the
+         ;; pure checks, the compiler and target arms, the archive build and the mutation shards side by
+         ;; side, worker order (hence stdout order) independent of finish order.
+         (stage1 (run-stage "format" jobs dir script (append (list (cons "xxh" shared) (cons "pure" shared)
+                                                                   (cons "clang" shared) (cons "gcc" shared)
+                                                                   (cons "ubsan" shared) (cons "asan" shared)
+                                                                   (cons "aarch64" shared) (cons "wasm" shared)
+                                                                   (cons "archive" shared))
+                                                          mut-specs)
+                                  end))
+         ;; The guard canaries reuse the AArch64 harness stage one built, so they run only when that stage
+         ;; is green, after that barrier, never merely because the harness file exists. A failed stage one
+         ;; names by [INFO] why the canaries did not run instead of omitting them silently.
+         (canaries
+           (if (fx= (car stage1) 0)
+             (run-stage "format" jobs dir script
+                        (list (cons "canaries" (append shared (list (cat (wk-dir dir "aarch64") "/format-a64")))))
+                        end)
+             (progn (print "[INFO] format guard canaries: stage one failed, so the canaries did not run") (cons 0 0))))
+         (mut-tally (if (null cc)
+                      (enc-pair (tc/skip "format mutation self-check: no gcc or clang"))
+                      (progn (if (fx= (car stage1) 0)
+                                 (print (cat "[PASS] format mutation self-check: every one of "
+                                             (cat (str (mutation-total)) " container validator mutations changes a verdict")))
+                                 nil)
+                             (cons 0 0)))))
+    (h/add-counts (h/add-counts stage1 canaries) mut-tally)))
 
 ;; Entry: --emit DIR writes the container fixtures for tests/tooling/run_sanitizers_test.aln; otherwise run the full suite.
-(def- run-cli () -> i64 (!io !exec !fs !fs-ro !try !actors)
-  (let ((args0 (cdr (sys-argv))))
-    (if (and (pairp args0) (equal (car args0) "--leg"))
-      (run-leg (cdr args0))
-      (let* ((args args0)
-         (emit (and (pairp args) (equal (car args) "--emit")))
+;; END is the one suite deadline, taken at --jobs parsing so the ABI check and the fixture work share it.
+(def- run-cli ((jobs i64) (args (list str)) (end i64)) -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (let* ((emit (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or emit full (equal (car args) "--fast"))) (cdr args) args))
          (dir0 (if (null rest) "/tmp/ampk-format" (car rest)))
@@ -967,22 +1034,32 @@
          (expected (cat dir "/format_expected.txt"))
          (want (fx/write-fixtures fxs fix expected)))
     (if emit
-      (let ((bad (pool/add-counts (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases))))
+      (let ((bad (add-enc (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases))))
         (if (fx= bad 0)
           (progn (print (cat "[PASS] format fixtures written: " (cat (str (len want)) (cat " records in " dir)))) 0)
           (progn (print-err (cat "[FAIL] format fixtures: " (cat (str bad) " expectation(s) failed, so the verdicts were not confirmed"))) 1)))
       (let* ((_i (print (cat "[INFO] " (cat (str (len (fx/valid-packages))) (cat " valid packages, " (cat (str (len cases)) (cat " targeted container cases, "
                                      (cat (str nrand) " random container mutants"))))))))
-             (expect-fails (pool/add-counts (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases)))
-             (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every container case gives its written rule (Alien checker)") nil))
-             (total (pool/add-counts expect-fails (run-arms full dir fix expected)))
-             (fails (tc/fails-of total))
-             (skips (tc/skips-of total)))
+             (expect-fails (enc-pair (add-enc (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases))))
+             (_e (if (fx= (car expect-fails) 0) (print "[PASS] format expectations: every valid package accepted, every container case gives its written rule (Alien checker)") nil))
+             (total (h/add-counts expect-fails (run-arms full jobs dir fix expected end)))
+             (fails (car total))
+             (skips (cdr total)))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] format: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] format: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
-          (t (print "[PASS] format: both checkers agree on every fixture, 0 skipped") 0))))))))
+          (t (print "[PASS] format: both checkers agree on every fixture, 0 skipped") 0))))))
 
-;; Refuse to run with a harness literal that differs from the headers.
+;; Refuse to run with a harness literal that differs from the headers. Workers never run the ABI check, so
+;; its skips cannot leak into their verdicts; the parent parses --jobs before that check, so a bad limit
+;; exits before any scratch is created. The suite deadline starts right after --jobs is parsed, before the
+;; ABI check and the fixture work, so slow ABI or fixture setup consumes part of the shared budget and a hang in any subsequent pool worker stage is still named before the outer runner cuts the suite.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors)
-  (if (abi/layouts-ok-p "") (run-cli) 1))
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (equal (car args) "--worker"))
+      (run-worker (cdr args))
+      (match (pool/parse-jobs args 4)
+        ((res/Err e) (progn (print-err (cat "test_format: " e)) 2))
+        ((res/Ok parsed)
+         (let ((end (fx+ (now-ms) (pool/max-deadline-ms))))
+           (if (abi/layouts-ok-p "") (run-cli (car parsed) (cdr parsed) end) 1)))))))

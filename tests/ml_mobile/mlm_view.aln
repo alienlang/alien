@@ -524,7 +524,8 @@
           (let* ((result (checked (list bin)))
                  (count (executed-count result)))
             (if (not (s/ends-with (s/trim result) "view oracle passed")) (error "view oracle failed")
-              (print (s/trim result)))
+              (progn (print (car (s/split-lines (s/trim result))))
+                     (print "[INFO] view oracle passed")))
             (let* ((guards (list (cons "(> nb 1024)) 8" "(>= nb 1024)) 8") (cons "(shr buf 3)" "(shr buf 4)")
                                  (cons "(u> off (- region sz))" "(u>= off (- region sz))")))
                    (one (lambda ((part i64) (scope str) (ms (list (pair str str))) (n i64)) -> i64
