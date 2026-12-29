@@ -1,0 +1,85 @@
+;;; tests/web/bench_playground_runner_mods/bench_bridge.aln -- bench_bridge helper.
+
+(module bench_playground_runner_mods.bench_bridge
+  (export check-bridge)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx Out chk pass has-text src work ctx-node ctx-dir))
+
+
+  ;; ---- JavaScript bridge ----
+
+  ;; True when every line of text from pos has at most 120 columns. n counts them and may not pass 80.
+  (def- lines-ok ((text str) (pos i64) (n i64)) -> bool !io
+    (let ((end (string-find text "\n" pos)))
+      (if (fx< end 0)
+        (chk (and (fx= pos (len text)) (fx<= n 80)) "bridge must have at most 80 lines and end with a newline")
+        (and (chk (fx<= (fx- end pos) 120) "bridge line is over 120 columns") (lines-ok text (fx+ end 1) (fx+ n 1))))))
+
+  ;; True when text has none of the words.
+  (def- lacks-all ((text str) (words (list str))) -> bool !io
+    (or (null words)
+        (and (chk (not (has-text text (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
+             (lacks-all text (cdr words)))))
+
+  ;; Text of a job with these packs and arms, given as JSON.
+  (def- job-of ((packs str) (arms str)) -> str
+    (cat "{\"dist\":\"dist\",\"wasm\":[],\"gzip\":[],\"packs\":" packs ",\"arms\":" arms "}"))
+
+  ;; Run the bridge on a job in the work directory. The result goes to bridge.json.
+  (def- run-bridge ((ctx Ctx) (job str)) -> Out (!io !fs !fs-ro !exec)
+    (progn
+      (sys-unlink (work ctx "bridge.json"))
+      (write-file (work ctx "job.json") job)
+      (sh/exec-in-dir (ctx-dir ctx) nil
+        (list "timeout" "60" (ctx-node ctx) (src ctx "bench/playground/run_bench.mjs") "job.json" "bridge.json") "")))
+
+  ;; Require that the bridge refuses each job with an error that has the word.
+  (def- refuse-jobs ((ctx Ctx) (jobs (list str)) (word str)) -> bool (!io !fs !fs-ro !exec)
+    (or (null jobs)
+        (let ((r (run-bridge ctx (car jobs))))
+          (and (chk (and (fx= (at r 0) 1) (has-text (at r 2) (cat "TypeError: " word))
+                         (not (sh/exists-p (work ctx "bridge.json"))))
+                    (cat "bridge accepted " (car jobs) ": " (at r 2)))
+               (refuse-jobs ctx (cdr jobs) word)))))
+
+  ;; Snapshot arm with these counts, given as JSON.
+  (def- snapshot-arm ((warmup str) (runs str)) -> str
+    (cat "{\"kind\":\"snapshot\",\"kernel\":\"alien_os.wasm\",\"files\":[],\"warmup\":" warmup ",\"runs\":" runs "}"))
+
+  ;; Jobs with one arm each.
+  (def- jobs-of ((arms (list str))) -> (list str)
+    (if (null arms) nil (cons (job-of "[]" (cat "[" (car arms) "]")) (jobs-of (cdr arms)))))
+
+  ;; Counts that the bridge must accept: the largest one, and either one alone.
+  (def- check-counts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let ((r (run-bridge ctx (job-of "[]" (cat "[" (snapshot-arm "1" "0") "," (snapshot-arm "0" "10000") "]")))))
+      (chk (fx= (at r 0) 0) (cat "bridge refused good counts: " (at r 2)))))
+
+  ;; The bridge stays small, parses, holds no statistics or checks of answers, and refuses malformed jobs.
+  (def check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (src ctx "bench/playground/run_bench.mjs"))
+           (text (read-file path))
+           (parsed (sh/exec-timeout 60 nil (list (ctx-node ctx) "--check" path) ""))
+           (more (sh/exec-timeout 60 nil (list (ctx-node ctx) path "a" "b" "c") "")))
+      (and (lines-ok text 0 0)
+           (lacks-all text (list "sort" "toFixed" "median" "console." "process.env" "--out" "--merge" "status ===" "MiB"))
+           (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+           (chk (and (fx= (at more 0) 1) (has-text (at more 2) "usage: run_bench.mjs")) "bridge accepted 3 arguments")
+           (refuse-jobs ctx
+             (list (job-of "[]" "\"\"") (job-of "\"\"" "[]") (job-of "[]" "{}") (job-of "{}" "[]") (job-of "[]" "null"))
+             "bad job")
+           (refuse-jobs ctx
+             (jobs-of
+               (list "{\"kind\":\"constructor\",\"warmup\":1,\"runs\":1}"
+                      "{\"kind\":\"__proto__\",\"warmup\":1,\"runs\":1}"
+                     "{\"kind\":\"toString\",\"warmup\":1,\"runs\":1}" "{\"kind\":[\"snapshot\"],\"warmup\":1,\"runs\":1}"
+                     "{\"warmup\":1,\"runs\":1}" "null" "\"snapshot\"" (snapshot-arm "\"1\"" "1") (snapshot-arm "1" "1.5")
+                     (snapshot-arm "1" "null") (snapshot-arm "1" "-1") (snapshot-arm "-1" "1") (snapshot-arm "-1" "2")
+                     (snapshot-arm "0" "0") (snapshot-arm "1" "9007199254740991") (snapshot-arm "9007199254740991" "1")
+                     (snapshot-arm "1" "10001") (snapshot-arm "10001" "1")
+                     "{\"kind\":\"snapshot\",\"warmup\":1}" "{\"kind\":\"snapshot\",\"runs\":1}"))
+             "bad arm")
+           (check-counts ctx)
+           (pass "bridge is small, free of statistics and checks of answers, and refuses malformed jobs"))))
+)

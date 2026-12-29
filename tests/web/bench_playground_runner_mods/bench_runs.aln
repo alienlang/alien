@@ -1,0 +1,54 @@
+;;; tests/web/bench_playground_runner_mods/bench_runs.aln -- bench_runs helper.
+
+(module bench_playground_runner_mods.bench_runs
+  (export base-env run inside bench old-bench calculated expect-report merge-args same-file)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx Out EnvPairs work home has-text chk ctx-dir))
+
+
+  ;; ---- Runs ----
+
+  ;; Environment of a run: no script path and an absolute temporary directory, because ours may be relative.
+  (def base-env ((ctx Ctx)) -> EnvPairs
+    (list (cons "ALIEN_SCRIPT_PATH" nil) (cons "NODE_OPTIONS" nil) (cons "FAULT" nil) (cons "TRACE" nil)
+          (cons "TMPDIR" (work ctx "tmp"))))
+
+  ;; Run the compiled benchmark elf from dir. more overrides the environment.
+  (def run ((ctx Ctx) (elf str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+    (sh/exec-in-dir dir (append (base-env ctx) more) (append (list "timeout" "-k" "5" "--" "120" elf) args) ""))
+
+  ;; Compiled benchmark inside the stand-in checkout.
+  (def inside ((ctx Ctx)) -> str (home ctx "build/run_bench"))
+
+  ;; Run the benchmark in the work directory.
+  (def bench ((ctx Ctx) (more EnvPairs) (args (list str))) -> Out !exec (run ctx (inside ctx) (ctx-dir ctx) more args))
+
+  ;; Run the replaced runner in the work directory with an engine there.
+  (def old-bench ((ctx Ctx) (engine str) (more EnvPairs) (args (list str))) -> Out !exec
+    (run ctx (work ctx engine) (ctx-dir ctx) more (cons "old_run_bench.mjs" args)))
+
+  ;; Report that the independent calculation gives for a playground on an engine, both in the work directory. - stands for
+  ;; no file.
+  (def calculated ((ctx Ctx) (engine str) (dist str) (merge str) (browser str)) -> str !exec
+    (let ((r (run ctx (work ctx engine) (ctx-dir ctx) nil (list "report.mjs" dist merge browser))))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "report calculation: " (at r 2))))))
+
+  ;; True when a passing run was silent on stderr, apart from the shell's warning about a locale the host lacks.
+  (def- quiet-p ((err str)) -> bool (or (equal err "") (has-text err "setlocale: LC_ALL: cannot change locale")))
+
+  ;; Require a passing run that printed want and nothing else.
+  (def expect-report ((label str) (r Out) (want str)) -> bool !io
+    (and (chk (and (fx= (at r 0) 0) (quiet-p (at r 2))) (cat label ": exit " (str (at r 0)) ": " (at r 2)))
+         (chk (equal (at r 1) want) (cat label ": report differs, got\n" (at r 1) "want\n" want))))
+
+  ;; ---- Reports ----
+
+  ;; Options for an earlier report and a browser report, where - stands for none.
+  (def merge-args ((merge str) (browser str)) -> (list str)
+    (append (if (equal merge "-") nil (list "--merge" merge))
+            (if (equal browser "-") nil (list "--browser-report" browser))))
+
+  ;; True when two files in the work directory are equal.
+  (def same-file ((ctx Ctx) (a str) (b str)) -> bool !fs-ro (equal (read-file (work ctx a)) (read-file (work ctx b))))
+)

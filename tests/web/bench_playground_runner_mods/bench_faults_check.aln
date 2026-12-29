@@ -1,0 +1,86 @@
+;;; tests/web/bench_playground_runner_mods/bench_faults_check.aln -- bench_faults_check helper.
+
+(module bench_playground_runner_mods.bench_faults_check
+  (export write-fault-files refused run-faults run-answer-faults check-usage check-help)
+
+  (import bench_playground_runner_mods.bench_core :only (Ctx Out chk pass has-text work shell ctx-node))
+  (import bench_playground_runner_mods.bench_playground :only (script fixed-engine))
+  (import bench_playground_runner_mods.bench_runs :only (bench))
+  (import bench_playground_runner_mods.bench_faults :only (Fault fault-command fault-args fault-want zeros))
+
+
+  ;; Engine whose result a sed command changes.
+  (def- editing-engine ((ctx Ctx) (name str) (command str)) -> bool (!io !fs !exec)
+    (fixed-engine ctx name (ctx-node ctx) (cat "sed -i '" command "' result.json")))
+
+  ;; Write the inputs and engines that faults name. An engine's extra lines run in the directory with result.json.
+  (def write-fault-files ((ctx Ctx)) -> bool (!io !fs !exec)
+    (let ((first-time "s/\"elapsed\":\\[[^,]*/\"elapsed\":[") (huge (cat "1" (zeros 350))))
+      (write-file (work ctx "twice.json") "{\"runtimes\":{\"a\":{\"b\":1},\"a\":{\"b\":1}}}")
+      (write-file (work ctx "list.json") "[]")
+      (write-file (work ctx "number.json") "{\"runtimes\":{\"a\":1}}")
+      (write-file (work ctx "negative.json") "{\"runtimes\":{\"a\":{\"compiler_ambc_ms\":-7}}}")
+      (write-file (work ctx "text.json") "{\"runtimes\":{\"a\":{\"llm_minigpt_tok_per_sec\":\"NaN\"}}}")
+      (write-file (work ctx "null.json") "{\"runtimes\":{\"a\":{\"os_snapshot_10dom_ms\":null}}}")
+      (write-file (work ctx "over.json") (cat "{\"runtimes\":{\"a\":{\"x\":" huge "}}}"))
+      (write-file (work ctx "under.json") (cat "{\"runtimes\":{\"a\":{\"x\":-" huge "}}}"))
+      (and (shell ctx "mkfifo fifo && ln -s earlier.json link")
+           (fixed-engine ctx "exits" (ctx-node ctx) "echo broken >&2\nexit 7")
+           (fixed-engine ctx "hangs" (ctx-node ctx) "exit 124")
+           (script (work ctx "silent") "exit 0")
+           (fixed-engine ctx "pipes" (ctx-node ctx) "rm result.json && mkfifo result.json")
+           (fixed-engine ctx "garbles" (ctx-node ctx) "echo x >>result.json")
+           (editing-engine ctx "negative" (cat first-time "-1/"))
+           (editing-engine ctx "nan" (cat first-time "null/"))
+           (editing-engine ctx "infinite" (cat first-time "1e999/"))
+           (editing-engine ctx "over" (cat first-time huge "/"))
+           (editing-engine ctx "under" (cat first-time "-" huge "/"))
+           (editing-engine ctx "untimed" "s/\"elapsed\":\\[\\],//")
+           (editing-engine ctx "memory" "s/\"memory_bytes\":1048576/\"memory_bytes\":65536/")
+           (editing-engine ctx "imports" "s/\"imports\":0/\"imports\":3/")
+           (editing-engine ctx "fewer" "s/\"elapsed\":\\[[^,]*,/\"elapsed\":[/"))))
+
+  ;; Require that a run failed with exit 1, the error want and no report.
+  (def refused ((label str) (r Out) (want str)) -> bool !io
+    (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 "[FAIL] run_bench: ")
+              (has-text (at r 2) want))
+         (cat label ": wanted '" want "', got exit " (str (at r 0)) ": " (at r 1) (at r 2))))
+
+  ;; Require that each fault is refused, leaves an earlier output file alone and leaves nothing in TMPDIR.
+  (def run-faults ((ctx Ctx) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null fs)
+      (pass (cat (str n) " faults in files, options and engines are refused"))
+      (let* ((f (car fs)) (args (fault-args f)) (command (if (equal (fault-command f) "") ":" (fault-command f)))
+             (label (cat command " " (string-join args " ")))
+             (engine (if (member "--engine" args) nil (list "--engine" "./fixed-node")))
+             (out (if (member "--out" args) nil (list "--out" "out.json"))))
+        (write-file (work ctx "out.json") "earlier")
+        (and (shell ctx (cat "rm -rf bad && cp -r dist bad && { " command "; }"))
+             (refused label (bench ctx nil (append engine (append out (cons "bad" args)))) (fault-want f))
+             (chk (equal (read-file (work ctx "out.json")) "earlier") (cat label ": wrote a report"))
+             (chk (null (sys-readdir (work ctx "tmp"))) (cat label ": left files in TMPDIR"))
+             (run-faults ctx (cdr fs) (fx+ n 1))))))
+
+  ;; Require that one wrong answer in any warmup or timed call fails the run.
+  (def run-answer-faults ((ctx Ctx) (fs (list (pair str str)))) -> bool (!io !exec)
+    (if (null fs)
+      (pass "one wrong answer in any arm fails the run")
+      (and (refused (car (car fs))
+                    (bench ctx (list (cons "FAULT" (car (car fs)))) (list "--engine" "./fixed-node" "dist"))
+                    (cdr (car fs)))
+           (run-answer-faults ctx (cdr fs)))))
+
+  ;; Require exit 2, usage on stderr and an empty stdout for each command line.
+  (def check-usage ((ctx Ctx) (args (list (list str)))) -> bool (!io !exec)
+    (if (null args)
+      (pass "bad command lines exit 2")
+      (let ((r (bench ctx nil (car args))))
+        (and (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (has-text (at r 2) "usage: run_bench.aln"))
+                  (cat "bad command line accepted: " (string-join (car args) " ")))
+             (check-usage ctx (cdr args))))))
+
+  ;; --help prints the usage and exits 0.
+  (def check-help ((ctx Ctx)) -> bool (!io !exec)
+    (let ((r (bench ctx nil (list "--help"))))
+      (chk (and (fx= (at r 0) 0) (has-text (at r 1) "usage: run_bench.aln") (equal (at r 2) "")) "--help")))
+)

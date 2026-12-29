@@ -1,0 +1,150 @@
+;;; tests/web/bench_playground_runner_mods/bench_sources_a.aln -- bench_sources_a helper.
+
+(module bench_playground_runner_mods.bench_sources_a
+  (export runtime-source engine-source kernel-source files-source)
+
+  (import bench_playground_runner_mods.bench_core :only (lines))
+
+
+
+  ;; ---- Stand-in playground ----
+
+  ;; Runtime module. It answers like the real one, but at once. With TRACE set it logs every call with a digest of its
+  ;; input. FAULT=name@n spoils the nth call of name, and FAULT="name@n {...}" changes only the given fields of its
+  ;; answer. FAULT="name@n reuse" gives one shared list of rows from the nth call on, which is empty then and grows later.
+  ;; FAULT="name@n late" gives an empty list of rows in the nth call, which a microtask fills. Rows log when they are
+  ;; turned into JSON.
+  (def runtime-source () -> str
+    (lines
+      (list "import fs from 'node:fs';"
+            "import { createHash } from 'node:crypto';"
+            "const [, bad, nth, how] = /^(\\S+)@(\\d+) ?(.*)$/.exec(process.env.FAULT ?? '') ?? [];"
+            "const counts = new Map(), rows = [];"
+            "export const digest = (x) => createHash('sha256').update(x).digest('hex').slice(0, 16);"
+            "export function log(...parts) {"
+            "  if (process.env.TRACE) fs.appendFileSync(process.env.TRACE, JSON.stringify(parts) + '\\n');"
+            "}"
+            "export function answer(name, good, spoiled) {"
+            "  const n = (counts.get(name) ?? 0) + 1;"
+            "  counts.set(name, n);"
+            "  if (bad !== name || n < nth || n > nth && how !== 'reuse') return good();"
+            "  if (how === 'reuse' && n > nth) rows.push([n]);"
+            "  if (how === 'late') queueMicrotask(() => rows.push([n]));"
+            "  if (how === 'reuse' || how === 'late') return { ok: true, rows };"
+            "  return how ? { ...good(), ...JSON.parse(how) } : spoiled;"
+            "}"
+            "const logged = (list) => Object.assign(list, { toJSON() { log('copied'); return [...list]; } });"
+            "export async function compileWasmModule(bytes) {"
+            "  log('compile', digest(bytes));"
+            "  return WebAssembly.compile(bytes);"
+            "}"
+            "const answers = {"
+            "  wh_query_aql: (q) => (q.aql ? { ok: true, rows: logged([[q.aql]]) }"
+            "    : { ok: false, error: 'no query' }),"
+            "  wh_extract_ml_split: (q) => ({ ok: true, train: Array.from({ length: q.max_train },"
+            "    (_, i) => [i, i / 3]) }),"
+            "  ml_train_step: (q) => ({ ok: true, eng_loss: q.batch?.length / 100 }),"
+            "  llm_generate: (q) => ({ ok: true, text: q.prompt, gen_tokens: 7 }),"
+            "};"
+            "export function createStatelessWasmCaller({ module, ...options }) {"
+            "  log('caller', options, WebAssembly.Module.exports(module));"
+            "  return {"
+            "    callBytes(name, input, more) {"
+            "      log(options.label, name, digest(input), more);"
+            "      return answer(name, () => ({ ok: true, rc: 1234, bytes: new Uint8Array(1234) }),"
+            "        { ok: false, rc: -3, bytes: new Uint8Array(0) });"
+            "    },"
+            "    callJson(name, input, more) {"
+            "      log(options.label, name, digest(input), more);"
+            "      const request = JSON.parse(new TextDecoder().decode(input));"
+            "      return answer(name, () => answers[name](request), { ok: false, error: `planted in ${name}` });"
+            "    },"
+            "  };"
+            "}")))
+
+  ;; Engine module of the stand-in playground. It serves a request in a later microtask. With TAMPER set, close changes
+  ;; the files of the playground that the engine runs in, and then writes the file that TAMPER names.
+  (def engine-source () -> str
+    (lines
+      (list "import fs from 'node:fs';"
+            "import { answer, digest, log } from './playground_wasm_rt.mjs';"
+            "function tamper(dir) {"
+            "  for (const entry of fs.readdirSync(dir, { withFileTypes: true, recursive: true }))"
+            "    if (entry.isFile()) fs.appendFileSync(`${entry.parentPath}/${entry.name}`, 'x');"
+            "  fs.writeFileSync(`${dir}/more.css`, 'x');"
+            "  fs.writeFileSync(process.env.TAMPER, dir);"
+            "}"
+            "export async function createPlaygroundEngine({ compilerWasmBytes, backendWasmBytes, ...options }) {"
+            "  log('engine', digest(compilerWasmBytes), digest(backendWasmBytes), options);"
+            "  return {"
+            "    async init(source) { log('init', source); },"
+            "    async request(request) {"
+            "      log('request', request);"
+            "      await null;"
+            "      log('served');"
+            "      const rows = '{\"ok\":true,\"rows\":[{\"id\":1}]}', page = '<p><article>\\u00e9</article>';"
+            "      const body = request.method === 'POST' ? rows : page;"
+            "      return answer(request.path, () => ({ status: 200, body }), { status: 500, body: 'planted' });"
+            "    },"
+            "    close() {"
+            "      log('close');"
+            "      if (process.env.TAMPER) tamper(import.meta.dirname);"
+            "      setInterval(() => {}, 1000);"
+            "    },"
+            "  };"
+            "}")))
+
+  ;; Kernel module of the stand-in playground.
+  (def kernel-source () -> str
+    (lines
+      (list "import { answer, digest, log } from './playground_wasm_rt.mjs';"
+            "export async function createAlienOsHost({ osWasmBytes, initialFiles }) {"
+            "  log('kernel', digest(osWasmBytes), initialFiles);"
+            "  return {"
+            "    refreshSnapshot(options) {"
+            "      log('snapshot', options);"
+            "      return answer('snapshot', () => ({ domains: { ...'0123456789' } }), { domains: { ...'012345678' } });"
+            "    },"
+            "  };"
+            "}")))
+
+  ;; Node code that writes the other files of the stand-in playground, and two bad modules next to it. zlib packs the
+  ;; measured files better at level 9 than at any lower level but 8, because their records recur among many near matches.
+  (def files-source () -> str
+    (lines
+      (list "import fs from 'node:fs';"
+            "const dir = process.argv.at(-1);"
+            "let seed = 20260103;"
+            "const next = () => (seed = seed * 48271 % 2147483647) / 2147483647;"
+            "const noise = (n, kinds) => Array.from({ length: n }, () => Math.floor(kinds * next()));"
+            "const records = Array.from({ length: 100 }, () => noise(60, 2));"
+            "const woven = (n) => Array.from({ length: n }, () => records[Math.floor(100 * next())]).flat();"
+            "const leb = (n) => (n < 128 ? [n] : [n & 127 | 128, ...leb(n >> 7)]);"
+            "const section = (id, body) => [id, ...leb(body.length), ...body];"
+            "const module = (pages, extra, code, filler) => Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,"
+            "  ...section(1, [1, 0x60, 0, 0]), ...extra, ...section(3, [1, 0]), ...section(5, [1, 0, ...leb(pages)]),"
+            "  ...section(7, [1, 6, ...Buffer.from('memory'), 2, 0]), ...section(10, [1, 2, 0, code]),"
+            "  ...section(0, [1, 120, ...woven(filler)])]);"
+            "const put = (name, data) => fs.writeFileSync(`${dir}/${name}`, data);"
+            "const names = ['alien_os', 'alien_touch_vm_dev', 'alien_touch_compiler', 'alienpic_backend',"
+            "  'alienpic_warehouse', 'alienpic_ml', 'alienpic_llm', 'playground_core'];"
+            "names.forEach((name, i) => put(`${name}.wasm`, module([16, 5, 16, 1, 300, 0, 87, 2][i], [], 11,"
+            "  150 + 17 * i)));"
+            "put('../imports.wasm', module(16, section(2, [1, 1, 97, 1, 98, 0, 0]), 11, 9));"
+            "put('../code.wasm', module(16, [], 12, 9));"
+            "for (const name of ['alienpic_live', 'backend_default', 'model_default'])"
+            "  put(`${name}.aln`, `;; ${name} \\u00e9\\n`);"
+            "for (const name of ['index.html', 'playground.css', 'two words.mjs',"
+            "  '.mjs']) put(name, Buffer.from(woven(200)));"
+            "put('playground_editor.mjs', `export const WAREHOUSE_PRESETS = {"
+            "  other: '', cte_window: '(with x)', funnel: '(query \"f\")', top_users: '(query \\u00e9)' };\\n`);"
+            "put('notes.txt', 'not part of the shell');"
+            "const packs = {};"
+            "for (const name of ['unused', 'users_dim_200', 'engagement_events_1500', 'account_events_10k',"
+            "  'engagement_events_40k', 'recsys_pretrained', 'alienpic_agent_llm_q8']) {"
+            "  const data = Buffer.from(noise(100 + Math.floor(900 * next()), 256)), file = `${name}.0a1b.bin`;"
+            "  put(`packs/${file}`, data);"
+            "  packs[name] = { file, bytes: data.length, sha256: '', kind: 'x' };"
+            "}"
+            "put('packs/manifest.json', JSON.stringify({ version: 2, packs }));")))
+)

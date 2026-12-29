@@ -1,0 +1,132 @@
+;;; tests/web/bench_playground_runner_mods/bench_faults.aln -- bench_faults helper.
+
+(module bench_playground_runner_mods.bench_faults
+  (export Fault make-fault fault-command fault-args fault-want spoiled-files file-faults option-faults engine-faults zeros answer-faults bad-lines)
+
+  (import bench_playground_runner_mods.bench_core :only (quoted))
+
+
+  ;; ---- Faults ----
+
+  ;; Run that must fail: a shell command that changes the copy "bad" of the playground, more arguments, and the error.
+  (struct Fault (command str) (args (list str)) (want str))
+
+  ;; Text after each of the ways to spoil the file called name.
+  (def spoiled-files ((names (list str))) -> (list Fault)
+    (if (null names)
+      nil
+      (let* ((file (quoted (cat "bad/" (car names)))) (want (cat "missing or not a regular file: bad/" (car names)))
+             (spoil (lambda ((command str)) -> Fault (make-fault (cat "rm " file command) nil want))))
+        (append (list (spoil "")
+                      (spoil (cat " && mkfifo " file))
+                      (spoil (cat " && ln -s /dev/zero " file))
+                      (spoil (cat " && cp dist/index.html bad/real && ln -s \"$PWD/bad/real\" " file))
+                      (spoil (cat " && mkdir " file)))
+                (spoiled-files (cdr names))))))
+
+  ;; Faults of the files in the playground.
+  (def file-faults () -> (list Fault)
+    (let ((manifest "bad/packs/manifest.json") (irregular "missing or not a regular file: bad/"))
+      (list (make-fault "rm -r bad" nil "not a directory: bad")
+            (make-fault "mkfifo bad/more.mjs" nil (cat irregular "more.mjs"))
+            (make-fault "truncate -s 67108865 bad/big.css" nil "larger than 64 MiB: bad/big.css")
+            (make-fault "cp imports.wasm bad/alienpic_llm.wasm" nil "alienpic_llm.wasm has 1 unexpected Wasm imports")
+            (make-fault "cp code.wasm bad/alien_touch_vm_dev.wasm" nil "CompileError")
+            (make-fault "echo text >bad/alien_os.wasm" nil "alien_os.wasm: wasm-strict: truncated header")
+            (make-fault "head -c 900 dist/alien_os.wasm >bad/alien_os.wasm" nil
+                        "alien_os.wasm: wasm-strict: malformed section")
+            (make-fault "echo '(' >>bad/playground_engine.mjs" nil "SyntaxError")
+            (make-fault "sed -i 's/funnel/tunnel/' bad/playground_editor.mjs" nil "wh_query_aql failed: no query")
+            (make-fault "printf x >>bad/packs/unused.0a1b.bin" nil "packs/manifest.json: unused has ")
+            (make-fault (cat "echo '{\"packs\":' >" manifest) nil "packs/manifest.json: sjson: ")
+            (make-fault (cat "echo '{\"packs\":[]}' >" manifest) nil "packs must be a non-empty object")
+            (make-fault (cat "sed -i 's/\"unused\"/\"users_dim_200\"/' " manifest) nil "duplicate object key")
+            (make-fault (cat "sed -i 's/\"users_dim_200\"/\"users\"/' " manifest) nil "missing pack users_dim_200")
+            (make-fault (cat "sed -i 's/\"unused.0a1b/\"..\\/unused.0a1b/' " manifest) nil
+                        "unused: file must be a plain file name"))))
+
+  ;; Faults of the files that options name.
+  (def option-faults () -> (list Fault)
+    (let ((merge (lambda ((name str) (want str)) -> Fault (make-fault "" (list "--merge" name) want)))
+          (irregular "missing or not a regular file: "))
+      (list (merge "absent" (cat irregular "absent"))
+            (merge "fifo" (cat irregular "fifo"))
+            (merge "/dev/zero" (cat irregular "/dev/zero"))
+            (merge "link" (cat irregular "link"))
+            (merge "dist" (cat irregular "dist"))
+            (merge "clock.cjs" "--merge clock.cjs: sjson: ")
+            (merge "twice.json" "--merge twice.json: sjson: duplicate object key")
+            (merge "list.json" "--merge: not a report")
+            (merge "number.json" "--merge: runtime a is not an object with metrics")
+            (merge "negative.json" "--merge: runtime a: compiler_ambc_ms is not a non-negative number: -7")
+            (merge "text.json" "--merge: runtime a: llm_minigpt_tok_per_sec is not a non-negative number: \"NaN\"")
+            (merge "null.json" "--merge: runtime a: os_snapshot_10dom_ms is not a non-negative number: null")
+            (merge "over.json" "--merge over.json: whole number overflows f64 range")
+            (merge "under.json" "--merge under.json: whole number overflows f64 range")
+            (make-fault "" (list "--browser-report" "over.json")
+                        "--browser-report over.json: whole number overflows f64 range")
+            (make-fault "" (list "--browser-report" "under.json")
+                        "--browser-report under.json: whole number overflows f64 range")
+            (make-fault "" (list "--browser-report" "absent") (cat irregular "absent"))
+            (make-fault "" (list "--browser-report" "/dev/zero") (cat irregular "/dev/zero"))
+            (make-fault "" (list "--browser-report" "clock.cjs") "--browser-report clock.cjs: sjson: ")
+            (make-fault "" (list "--out" "fifo") "--out is not a regular file: fifo")
+            (make-fault "" (list "--out" "/dev/null") "--out is not a regular file: /dev/null")
+            (make-fault "" (list "--out" "link") "--out is not a regular file: link")
+            (make-fault "" (list "--out" "dist") "--out is not a regular file: dist")
+            (make-fault "" (list "--out" "dist/index.html/x") "cannot write dist/index.html/x"))))
+
+  ;; Engines that fail or tamper with their result.
+  (def engine-faults () -> (list Fault)
+    (let ((engine (lambda ((name str) (want str)) -> Fault (make-fault "" (list "--engine" name) want))))
+      (list (engine "./absent" "engine not found: ./absent")
+            (engine "no-such-engine" "engine not found: no-such-engine")
+            (engine "./clock.cjs" "engine not found: ./clock.cjs")
+            (engine "./exits" "broken")
+            (engine "./hangs" "timed out after 600 s: ")
+            (engine "./silent" "missing or not a regular file: ")
+            (engine "./pipes" "missing or not a regular file: ")
+            (engine "./garbles" "engine result: sjson: ")
+            (engine "./negative" "compiler_ambc_ms: engine reported a negative or non-finite time")
+            (engine "./nan" "compiler_ambc_ms: engine reported a negative or non-finite time")
+            (engine "./infinite" "engine result: sjson: number overflows f64 range")
+            (engine "./over" "engine result: whole number overflows f64 range")
+            (engine "./under" "engine result: whole number overflows f64 range")
+            (engine "./untimed" "engine reported no list of times")
+            (engine "./memory" "alien_os.wasm starts with 65536 bytes of memory, but its file says 1048576")
+            (engine "./imports" "alien_os.wasm has 3 unexpected Wasm imports")
+            (engine "./fewer" "compiler_ambc_ms: engine made the wrong number of calls"))))
+
+  ;; n zeros.
+  (def zeros ((n i64)) -> str (if (fx= n 0) "" (cat "0" (zeros (fx- n 1)))))
+
+  ;; Wrong answers from the playground, by call, with the error of each.
+  (def answer-faults () -> (list (pair str str))
+    (list (cons "ambc_compile@1" "compiler_ambc_ms: ambc_compile failed rc=-3 with 0 bytes")
+          (cons "ambc_compile@6" "compiler_ambc_ms: ambc_compile failed rc=-3 with 0 bytes")
+          (cons "ambc_compile@2 {\"ok\":\"false\",\"rc\":-3}"
+                "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+          (cons "ambc_compile@2 {\"ok\":\"true\"}" "compiler_ambc_ms: ambc_compile failed rc=1234 with 1234 bytes")
+          (cons "ambc_compile@2 {\"rc\":-3}" "compiler_ambc_ms: ambc_compile failed rc=-3 with 1234 bytes")
+          (cons "/api/aql@8" "backend_aql_ms: backend aql failed: 500 status: planted")
+          (cons "/p/24@1" "backend_ssr_ms: backend ssr failed: 500")
+          (cons "wh_query_aql@1" "warehouse_40k_funnel_cold_ms: wh_query_aql failed: planted in wh_query_aql")
+          (cons "wh_query_aql@3" "warehouse_40k_cte_window_cold_ms: wh_query_aql failed: planted in wh_query_aql")
+          (cons "wh_query_aql@21" "warehouse_40k_cte_window_ms: wh_query_aql failed: planted in wh_query_aql")
+          (cons "wh_extract_ml_split@1" "wh_extract_ml_split failed: planted")
+          (cons "wh_extract_ml_split@1 {\"train\":[[1,2]]}" "wh_extract_ml_split gave 1 training rows, fewer than 48")
+          (cons "ml_train_step@4" "ml_dcnv2_step48_ms: ml_train_step failed: planted")
+          (cons "llm_generate@1" "llm_minigpt_gen_cold_ms: llm_generate failed: planted")
+          (cons "llm_generate@7" "llm_minigpt_gen_ms: llm_generate failed: planted")
+          (cons "llm_generate@3 {\"gen_tokens\":1234}" "llm_minigpt_gen_ms: llm_generate returned gen_tokens 1234")
+          (cons "llm_generate@1 {\"gen_tokens\":0}" "llm_minigpt_gen_cold_ms: llm_generate returned gen_tokens 0")
+          (cons "snapshot@10" "os_snapshot_10dom_ms: expected 10 OS domains, got 9")))
+
+  ;; Command lines to refuse.
+  (def bad-lines () -> (list (list str))
+    (list (list "--bogus") (list "dist" "--out") (list "dist" "--out=x.json") (list "dist" "--merge" "")
+          (list "dist" "dist") (list "--engine" "node" "--engine" "bun" "dist") (list "") (list "dist" "-x")
+          (list "--self-test" "x") (list "--out" "--bogus" "dist") (list "--merge" "--out" "dist")
+          (list "--browser-report" "--merge" "dist") (list "--engine" "--bogus" "dist") (list "--out" "--" "dist")
+          (list "--help" "--bogus") (list "--bogus" "--help") (list "--help" "--out") (list "dist" "--" "-x")))
+)

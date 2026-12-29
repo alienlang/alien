@@ -1,0 +1,81 @@
+;;; tests/web/bench_playground_runner_mods/bench_copies.aln -- bench_copies helper.
+
+(module bench_playground_runner_mods.bench_copies
+  (export check-hangs check-controls)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx Out chk pass home src work swap-all quoted shell ctx-dir))
+  (import bench_playground_runner_mods.bench_builds :only (pure-modules))
+  (import bench_playground_runner_mods.bench_playground :only (script))
+  (import bench_playground_runner_mods.bench_runs :only (run))
+  (import bench_playground_runner_mods.bench_faults_check :only (refused))
+
+
+  ;; ---- Changed copies of the benchmark ----
+
+  ;; Copy the sources called names into the directory to.
+  (def- copy-sources ((ctx Ctx) (to str) (names (list str))) -> bool (!fs !fs-ro)
+    (or (null names)
+        (let ((file (cat (car names) ".aln")))
+          (write-file (sh/path-join to file) (read-file (src ctx (cat "bench/playground/" file))))
+          (copy-sources ctx to (cdr names)))))
+
+  ;; Compile a copy of the benchmark in which old, which must occur once in the source called file, is new. The program
+  ;; goes to build/name in the stand-in checkout.
+  (def- changed-build ((ctx Ctx) (name str) (file str) (old str) (new str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((text (read-file (src ctx (cat "bench/playground/" file)))) (dir (work ctx name)))
+      (sh/mkdir-p dir)
+      (copy-sources ctx dir (cons "run_bench" (pure-modules)))
+      (write-file (sh/path-join dir file) (swap-all text old new 0))
+      (let* ((pos (string-find text old 0))
+             (r (sh/exec-timeout 200 nil
+                  (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--file" (sh/path-join dir "run_bench.aln")
+                        "--out-elf" (home ctx (cat "build/" name))) "")))
+        (and (chk (and (fx>= pos 0) (fx< (string-find text old (fx+ pos 1)) 0)) (cat file " must have one " old))
+             (chk (fx= (at r 0) 0) (cat name ": " (at r 1) (at r 2)))))))
+
+  ;; Engine in the work directory that is a shell script with a child, which sleeps for a minute and has its process
+  ;; number in name.pid. The script runs the line before first. The child holds no pipe, so nothing waits for it if it survives.
+  (def- sleeping-engine ((ctx Ctx) (name str) (before str)) -> bool (!io !fs !exec)
+    (script (work ctx name)
+      (cat before "\nsleep 60 >/dev/null 2>&1 &\necho $! >" (quoted (work ctx (cat name ".pid"))) "\nwait\nexit 1")))
+
+  ;; Require that the process whose number is in name.pid ends within 5 seconds, and end it if not.
+  (def- check-gone ((ctx Ctx) (name str)) -> bool (!io !exec)
+    (shell ctx (cat "pid=$(cat " name ".pid) && i=0 && while kill -0 $pid 2>/dev/null; do i=$((i + 1)); "
+                    "[ $i -lt 50 ] || { kill -9 $pid; echo " name " left its child running >&2; exit 1; }; "
+                    "sleep 0.1; done")))
+
+  ;; Run the copy of the benchmark whose limit is 2 seconds.
+  (def- hang ((ctx Ctx) (engine str)) -> Out !exec
+    (run ctx (home ctx "build/short_limit") (ctx-dir ctx) nil (list "--engine" engine "dist")))
+
+  ;; With a limit of 2 seconds, a sleeping engine is stopped, together with its child when it is a shell script, and also
+  ;; when both ignore SIGTERM.
+  (def check-hangs ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (and (changed-build ctx "short_limit" "run_bench.aln" "(def- time-limit () -> str \"600\")"
+                        "(def- time-limit () -> str \"2\")")
+         (script (work ctx "sleeps") "exec sleep 60")
+         (sleeping-engine ctx "wraps" ":")
+         (sleeping-engine ctx "ignores" "trap '' TERM")
+         (refused "sleeping engine" (hang ctx "./sleeps") "timed out after 2 s: ")
+         (refused "sleeping child of an engine" (hang ctx "./wraps") "timed out after 2 s: ")
+         (check-gone ctx "wraps")
+         (refused "engine that ignores SIGTERM" (hang ctx "./ignores") "exit 137 from ")
+         (check-gone ctx "ignores")
+         (chk (null (sys-readdir (work ctx "tmp"))) "a hanging engine left files in TMPDIR")
+         (pass "a hanging engine is stopped with its children")))
+
+  ;; Require that the copy of the benchmark with a failing control refuses the command line args.
+  (def- broken ((ctx Ctx) (args (list str))) -> bool (!io !exec)
+    (refused (cat (car args) " with a failed control") (run ctx (home ctx "build/broken") (ctx-dir ctx) nil args)
+             "[FAIL] run_bench: self-test "))
+
+  ;; Every mode stops when a control fails: here the median is the smallest time.
+  (def check-controls ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (and (changed-build ctx "broken" "pg_bench_plan.aln" "(fx/ (len times) 2)" "0")
+         (broken ctx (list "--help"))
+         (broken ctx (list "--self-test"))
+         (broken ctx (list "--engine" "./fixed-node" "dist"))
+         (pass "a failed control stops the program in every mode")))
+)

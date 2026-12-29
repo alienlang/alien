@@ -1,0 +1,60 @@
+;;; tests/web/bench_playground_runner_mods/bench_core.aln -- bench_core helper.
+
+(module bench_playground_runner_mods.bench_core
+  (export Ctx make-ctx ctx-root ctx-elf ctx-node ctx-dir ctx-home Out EnvPairs chk pass skip has-text swap-all quoted lines src home work node-code shell)
+
+  (import sh :as sh)
+
+
+  ;; Shared paths: checkout, compiled benchmark, Node, private work directory and stand-in checkout.
+  (struct Ctx (root str) (elf str) (node str) (dir str) (home str))
+
+  ;; Exit status, stdout and stderr.
+  (type Out (tuple i64 str str))
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Report a failed condition and return it.
+  (def chk ((ok bool) (msg str)) -> bool !io (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+  ;; Print a passing line.
+  (def pass ((msg str)) -> bool !io (progn (print (cat "[PASS] bench_playground_runner: " msg)) t))
+
+  ;; Print a skipped check.
+  (def skip ((msg str)) -> bool !io (progn (print (cat "[SKIP] bench_playground_runner: " msg)) t))
+
+  ;; True when s contains needle.
+  (def has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+  ;; Replace every occurrence of old in s from pos.
+  (def swap-all ((s str) (old str) (new str) (pos i64)) -> str
+    (let ((hit (string-find s old pos)))
+      (if (fx< hit 0)
+        s
+        (swap-all (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))) old new (fx+ hit (len new))))))
+
+  ;; Shell word that stands for s, so that a path may hold spaces and quotes.
+  (def quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+
+  ;; Lines of a JavaScript, Alien or shell text.
+  (def lines ((ls (list str))) -> str (cat (string-join ls "\n") "\n"))
+
+  ;; Path of a file under the checkout.
+  (def src ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-root ctx) name))
+
+  ;; Path of a file under the stand-in checkout.
+  (def home ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-home ctx) name))
+
+  ;; Path of a file in the work directory.
+  (def work ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-dir ctx) name))
+
+  ;; Run Node code with arguments and stdin.
+  (def node-code ((ctx Ctx) (code str) (args (list str)) (input str)) -> Out (!fs-ro !exec)
+    (sh/exec-timeout 120 nil (append (list (ctx-node ctx) "--input-type=module" "-e" code "--") args) input))
+
+  ;; Run a shell command in the work directory, which must succeed.
+  (def shell ((ctx Ctx) (command str)) -> bool (!io !exec)
+    (let ((r (sh/exec-in-dir (ctx-dir ctx) nil (list "/bin/sh" "-c" command) "")))
+      (chk (fx= (at r 0) 0) (cat command ": " (at r 2)))))
+)

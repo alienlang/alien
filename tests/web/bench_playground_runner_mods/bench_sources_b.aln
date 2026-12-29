@@ -1,0 +1,110 @@
+;;; tests/web/bench_playground_runner_mods/bench_sources_b.aln -- bench_sources_b helper.
+
+(module bench_playground_runner_mods.bench_sources_b
+  (export clock-source turn-clock-source trace-source report-source)
+
+  (import bench_playground_runner_mods.bench_core :only (lines))
+
+
+  ;; Clock for engine and calculation: each pair of readings is 0.05 to 200 ms apart, in a fixed pseudo-random order. With
+  ;; TRACE set it logs every reading between the calls.
+  (def clock-source () -> str
+    (lines
+      (list "let state = 12345n, now = 1000, inside = false;"
+            "const next = () => {"
+            "  state = BigInt.asUintN(64, state * 6364136223846793005n + 1442695040888963407n);"
+            "  return Number(state >> 11n) / 2 ** 53;"
+            "};"
+            "performance.now = () => {"
+            "  now += inside ? 0.05 + 200 * next() ** 4 : next();"
+            "  inside = !inside;"
+            "  if (process.env.TRACE) require('node:fs').appendFileSync(process.env.TRACE, '[\"now\"]\\n');"
+            "  return now;"
+            "};")))
+
+  ;; Clock that gains 1 ms with each reading and 1000 ms whenever microtasks run.
+  (def turn-clock-source () -> str
+    (lines
+      (list "let now = 0, waiting = false;"
+            "performance.now = () => {"
+            "  if (!waiting) queueMicrotask(() => { now += 1000; waiting = false; });"
+            "  waiting = true;"
+            "  return now += 1;"
+            "};")))
+
+  ;; JavaScript program that prints one letter per line of a trace, and the letters that a right run gives. | is a reading
+  ;; of the clock, c a new caller, x a call of a module, j the copy of its rows, q a request, s its answer and n a
+  ;; snapshot. m, e, i, k and . are compiled modules, the start, source and end of the engine, and the kernel.
+  (def trace-source () -> str
+    (lines
+      (list "import fs from 'node:fs';"
+            "const letters = { now: '|', caller: 'c', copied: 'j', request: 'q', served: 's', snapshot: 'n',"
+            "  compile: 'm', engine: 'e', init: 'i', close: '.', kernel: 'k' };"
+            "const got = fs.readFileSync(process.argv.at(-1), 'utf8').trimEnd().split('\\n')"
+            "  .map((line) => letters[JSON.parse(line)[0]] ?? 'x').join('');"
+            "const arm = (call, runs, copy = '') => call + copy + `|${call}|${copy}`.repeat(runs);"
+            "const want = 'mc' + arm('x', 5) + 'ei' + arm('qs', 7).repeat(2) + 'mc' + '|cx|j'.repeat(3)"
+            "  + arm('x', 5, 'j').repeat(3) + 'x' + 'mc' + arm('x', 5) + 'mc|cx|' + arm('x', 5) + 'k'"
+            "  + arm('n', 9) + '.';"
+            "console.log(got === want ? 'same' : `got  ${got}\\nwant ${want}`);")))
+
+  ;; JavaScript program that works out the report for the fixed clock. Arguments: playground, earlier report and browser
+  ;; report, where - stands for none.
+  (def report-source () -> str
+    (lines
+      (list "import fs from 'node:fs';"
+            "import zlib from 'node:zlib';"
+            "const [dist, merge, browser] = process.argv.slice(2);"
+            "const { bun, node } = process.versions, runtime = bun ? `bun-${bun}` : `node-v${node}`;"
+            "const read = (name) => fs.readFileSync(`${dist}/${name}`),"
+            "  json = (path) => JSON.parse(fs.readFileSync(path, 'utf8'));"
+            "const gz = (name) => zlib.gzipSync(read(name), { level: 9 }).length,"
+            "  sum = (list) => list.reduce((a, b) => a + b, 0);"
+            "const at6 = (name) => zlib.gzipSync(read(name), { level: 6 }).length;"
+            "const ms = {};"
+            "for (const [name, runs] of [['compiler_ambc', 5], ['backend_aql', 7], ['backend_ssr', 7],"
+            "  ['warehouse_40k_funnel_cold', 1], ['warehouse_40k_join_cold', 1], ['warehouse_40k_cte_window_cold', 1],"
+            "  ['warehouse_40k_funnel', 5], ['warehouse_40k_join', 5], ['warehouse_40k_cte_window', 5],"
+            "    ['ml_dcnv2_step48', 5],"
+            "  ['llm_minigpt_gen_cold', 1], ['llm_minigpt_gen', 5], ['os_snapshot_10dom', 9]]) {"
+            "  const times = Array.from({ length: runs },"
+            "    () => { const start = performance.now(); return performance.now() - start; });"
+            "  ms[name] = +times.sort((a, b) => a - b)[runs >> 1].toFixed(2);"
+            "}"
+            "const metrics = { runtime };"
+            "const put = (...names) => names.forEach((name) => { metrics[`${name}_ms`] = ms[name]; });"
+            "put('compiler_ambc');"
+            "metrics.compiler_ambc_bytes = 1234;"
+            "put('backend_aql', 'backend_ssr', 'warehouse_40k_funnel', 'warehouse_40k_join', 'warehouse_40k_cte_window',"
+            "  'warehouse_40k_funnel_cold', 'warehouse_40k_join_cold', 'warehouse_40k_cte_window_cold',"
+            "    'ml_dcnv2_step48',"
+            "  'llm_minigpt_gen', 'llm_minigpt_gen_cold');"
+            "metrics.llm_minigpt_tokens = 7;"
+            "metrics.llm_minigpt_tok_per_sec = +(7000 / Math.max(0.1, ms.llm_minigpt_gen)).toFixed(1);"
+            "put('os_snapshot_10dom');"
+            "const pages = { alien_os: 16, alien_touch_vm_dev: 5, alien_touch_compiler: 16, alienpic_backend: 1,"
+            "  alienpic_warehouse: 300, alienpic_ml: 0, alienpic_llm: 87 };"
+            "const files = Object.keys(pages).map((name) => `${name}.wasm`), mib = (n) => +(n / 16).toFixed(2);"
+            "const shell = fs.readdirSync(dist).filter((name) => /\\.(html|css|mjs)$/.test(name));"
+            "for (const list of [files, shell])"
+            "  if (sum(list.map(gz)) >= sum(list.map(at6))) throw Error('level 9 does not show in the sizes');"
+            "console.log(JSON.stringify({"
+            "  schema_version: 1,"
+            "  opt_level: '-O1 --verify-ir --wasm-strip --wasm-min-pages 16 (eager: '"
+            "    + '--wasm-compact --wasm-stack-size 512; warehouse/ml: --wasm-compact --wasm-stack-size 256; '"
+            "    + 'llm: --wasm-stack-size 256)',"
+            "  bundle_sizes: {"
+            "    wasm_modules: Object.fromEntries(files.map((name) => [name, { raw_bytes: read(name).length,"
+            "      gz9_bytes: gz(name),"
+            "      init_ram_mib: mib(pages[name.slice(0, -5)]), imports: 0 }])),"
+            "    wasm_total_raw_bytes: sum(files.map((name) => read(name).length)),"
+            "    wasm_total_gz9_bytes: sum(files.map(gz)),"
+            "    wasm_total_init_ram_mib: mib(sum(Object.values(pages))),"
+            "    web_shell_raw_bytes: sum(shell.map((name) => read(name).length)),"
+            "    web_shell_gz9_bytes: sum(shell.map(gz)),"
+            "    packs_total_bytes: sum(Object.values(json(`${dist}/packs/manifest.json`).packs).map((p) => p.bytes)),"
+            "  },"
+            "  runtimes: { ...(merge === '-' ? {} : json(merge).runtimes), [runtime]: metrics },"
+            "  ...(browser === '-' ? {} : { browser_validation: json(browser) }),"
+            "}, null, 2) + '\\n');")))
+)

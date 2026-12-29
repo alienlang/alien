@@ -1,0 +1,116 @@
+;;; tests/web/bench_playground_runner_mods/bench_starts.aln -- bench_starts helper.
+
+(module bench_playground_runner_mods.bench_starts
+  (export check-starts check-files climb)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx chk pass skip has-text src home work shell ctx-root ctx-elf ctx-dir ctx-home))
+  (import bench_playground_runner_mods.bench_runs :only (base-env run inside bench calculated expect-report))
+  (import bench_playground_runner_mods.bench_faults_check :only (refused))
+
+
+  ;; ---- Starts ----
+
+  ;; Nearest directory at or above dir that holds file, or nil.
+  (def climb ((dir str) (file str)) -> (? str) !fs-ro
+    (cond ((sh/file-p (sh/path-join dir file)) dir)
+          ((equal (sh/dirname dir) dir) nil)
+          (t (climb (sh/dirname dir) file))))
+
+  ;; A copy outside of any checkout says so, unless a script path names the checkout. This needs a work directory that is
+  ;; not itself in a checkout, and writes nowhere else.
+  (def- check-outside ((ctx Ctx) (args (list str)) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((real (or (sh/realpath-existing (ctx-dir ctx)) (ctx-dir ctx))) (copy (work ctx "outside")))
+      (if (not (null (climb real "bench/playground/run_bench.aln")))
+        (skip "copy outside of any checkout: TMPDIR is inside one")
+        (let* ((copied (sh/cp-file (ctx-elf ctx) copy))
+               (lost (run ctx copy "/" nil args))
+               (script (list (cons "ALIEN_SCRIPT_PATH" (home ctx "bench/playground/run_bench.aln"))))
+               (named (run ctx copy "/" script args)))
+          (and (chk copied "copy out of the checkout")
+               (chk (and (fx= (at lost 0) 1) (has-text (at lost 2) "no Alien checkout")) "ran without a checkout")
+               (expect-report "script path" named want))))))
+
+  ;; With /tmp read-only, a run whose TMPDIR is elsewhere still passes.
+  (def- check-tmp ((ctx Ctx) (args (list str)) (want str)) -> bool (!io !fs-ro !exec)
+    (let ((ro (list "unshare" "-Urm" "/bin/sh" "-c"
+                    "mount -t tmpfs -o ro tmpfs /tmp && ! touch /tmp/x 2>/dev/null && exec \"$@\"" "sh")))
+      (cond
+        ((or (string-eq-at (ctx-dir ctx) 0 "/tmp/") (string-eq-at (ctx-root ctx) 0 "/tmp/"))
+         (skip "read-only /tmp: the suite itself runs there"))
+        ((not (fx= (at (sh/exec-cmd (append ro (list "true")) "") 0) 0)) (skip "read-only /tmp: no user namespaces"))
+        (t (and (expect-report "read-only /tmp"
+                  (sh/exec-in-dir "/" (base-env ctx)
+                    (append (append (list "timeout" "-k" "5" "--" "120") ro) (cons (inside ctx) args)) "") want)
+                (pass "nothing is written to /tmp when TMPDIR is elsewhere"))))))
+
+  ;; The program finds the bridge from any directory, whatever locale, temporary directory and foreign script path it
+  ;; gets, and leaves nothing behind.
+  (def check-starts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((args (list "--engine" (work ctx "fixed-node") (work ctx "dist")))
+           (want (calculated ctx "fixed-node" "dist" "-" "-")))
+      (and (expect-report "checkout root" (run ctx (inside ctx) (ctx-home ctx) nil args) want)
+           (expect-report "file system root" (run ctx (inside ctx) "/" nil args) want)
+           (expect-report "subdirectory, foreign script path"
+             (run ctx (inside ctx) (home ctx "bench/playground/deep")
+                  (list (cons "ALIEN_SCRIPT_PATH" "/nonexistent/bench/ml/run_bench.aln")) args) want)
+           (expect-report "German locale"
+             (run ctx (inside ctx) "/" (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "de")) args) want)
+           (expect-report "relative TMPDIR with a space"
+             (run ctx (inside ctx) (home ctx "build") (list (cons "TMPDIR" "../rel space")) args) want)
+           (expect-report "absolute TMPDIR with a space"
+             (run ctx (inside ctx) "/" (list (cons "TMPDIR" (home ctx "rel space"))) args) want)
+           (chk (and (null (sys-readdir (home ctx "rel space"))) (null (sys-readdir (work ctx "tmp"))))
+                "the benchmark left files in TMPDIR")
+           (expect-report "relative paths" (bench ctx nil (list "./dist/" "--engine" "./fixed-node")) want)
+           (shell ctx "cp -r dist ./-dist")
+           (expect-report "directory after --" (bench ctx nil (list "--engine" "./fixed-node" "--" "-dist")) want)
+           (check-outside ctx args want)
+           (check-tmp ctx args want)
+           (expect-report "alien-run"
+             (sh/exec-in-dir (src ctx "bench") (base-env ctx)
+               (append (list "timeout" "-k" "5" "--" "200" "../build/alien-run" "--no-cache" "--lib-dir" "../lib"
+                             "playground/run_bench.aln") args) "") want)
+           (pass "the benchmark starts from any directory, locale and TMPDIR"))))
+
+  ;; ---- Files ----
+
+  ;; The engine may change the playground it runs in, which is a copy: the caller's files stay as they are.
+  (def- check-copy ((ctx Ctx) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (and (shell ctx "rm -rf own before && cp -r dist own && cp -r own before")
+         (expect-report "tampering engine"
+           (bench ctx (list (cons "TAMPER" (work ctx "tampered"))) (list "--engine" "./fixed-node" "own")) want)
+         (chk (sh/file-p (work ctx "tampered")) "the engine did not tamper with its playground")
+         (shell ctx "diff -r own before")
+         (pass "the engine runs on a private copy")))
+
+  ;; --out replaces the file in one step. Another link to the earlier file keeps its text, and so does the file itself
+  ;; when its directory is read-only, where writing into it would still work.
+  (def- check-atomic ((ctx Ctx) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((args (list "--engine" "./fixed-node" "dist" "--out")) (user (sh/exec-timeout 60 nil (list "id" "-u") "")))
+      (and (shell ctx "mkdir ro && printf earlier >ro/out.json && printf earlier >new.json && ln new.json kept.json")
+           (expect-report "linked output" (bench ctx nil (append args (list "new.json"))) want)
+           (chk (equal (cat (read-file (work ctx "new.json")) "\n") want) "--out differs from stdout")
+           (chk (equal (read-file (work ctx "kept.json")) "earlier") "--out was written in place")
+           (if (equal (at user 1) "0\n")
+             (skip "output in a read-only directory: root may write there")
+             (and (shell ctx "chmod 555 ro")
+                  (refused "output in a read-only directory" (bench ctx nil (append args (list "ro/out.json")))
+                           "cannot write ro/out.json")
+                  (chk (equal (read-file (work ctx "ro/out.json")) "earlier") "a failed write changed the output file")
+                  (shell ctx "chmod 755 ro")))
+           (pass "--out replaces a file in one step or leaves it alone"))))
+
+  ;; A file of exactly 64 MiB is read. The faults have one that is a byte larger.
+  (def- check-limit ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+    (and (shell ctx "rm -rf own && cp -r dist own && truncate -s 67108864 own/big.css")
+         (expect-report "file of 64 MiB" (bench ctx nil (list "--engine" "./fixed-node" "own"))
+                        (calculated ctx "fixed-node" "own" "-" "-"))
+         (shell ctx "rm -rf own")
+         (pass "a file of exactly 64 MiB is read")))
+
+  ;; Checks of reading and writing.
+  (def check-files ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let ((want (calculated ctx "fixed-node" "dist" "-" "-")))
+      (and (check-copy ctx want) (check-atomic ctx want) (check-limit ctx))))
+)

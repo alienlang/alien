@@ -1,0 +1,56 @@
+;;; tests/web/desktop_media_v2_mods/desktop_core.aln -- desktop_core helper.
+
+(module desktop_media_v2_mods.desktop_core
+  (export mk-permit clk-opts pin-opts mk-stream gum-one mk-wkl-cb mk-ctx-cb)
+
+  (import web_bridge :as b)
+
+  ;; Construct a base V2 permit map expression for sensor s with optional overrides.
+  (def mk-permit ((s-expr any) (ov (list any))) -> any
+    (let ((base (b/jmap (list
+      (cons "unlocked" 1) (cons "framedRo" 0) (cons "quarantined" 0)
+      (cons "permitSeqlockOk" 1) (cons "permitValid" 1)
+      (cons "permitBoot" 7) (cons "liveBoot" 7) (cons "permitSensor" s-expr)
+      (cons "permitSess" 11) (cons "liveSess" 11) (cons "permitSessEp" 1) (cons "liveSessEp" 1)
+      (cons "permitDispEp" 2) (cons "liveDispEp" 2) (cons "permitRevGen" 3) (cons "liveRevGen" 3)
+      (cons "permitPowerEp" 4) (cons "livePowerEp" 4) (cons "permitExpiresMs" 10000) (cons "viewQualified" 1)))))
+      (if (null ov) base (b/jspread (list base (b/jmap ov))))))
+
+  ;; Build clock option pairs bound to FakeClock env var clk-name.
+  (def clk-opts ((clk str)) -> (list any)
+    (list (cons "nowMs" (b/rp (list clk "nowMs")))
+          (cons "scheduleTimer" (b/rp (list clk "scheduleTimer")))
+          (cons "clearTimer" (b/rp (list clk "clearTimer")))))
+
+  ;; Build pinned worklet fetch/blob options using init env vars wklPin & wklBytes.
+  (def pin-opts () -> (list any)
+    (list (cons "expectedWorkletSha256" (b/r "wklPin"))
+          (cons "fetchFn" (b/jafn nil nil (b/jmap (list (cons "ok" (b/jt)) (cons "arrayBuffer" (b/jafn nil nil (b/ab (b/r "wklBytes"))))))))
+          (cons "createBlobUrl" (b/jfn nil nil (b/jmap (list (cons "url" "blob:pinned-worklet") (cons "revoke" (b/jf))))))))
+
+  ;; Build a MediaStream wrapper expression around track list expr.
+  (def mk-stream ((tracks-expr any)) -> any
+    (b/jmap (list (cons "getTracks" (b/jfn nil nil (b/jslice tracks-expr 0 (b/jundef)))))))
+
+  ;; Build an async getUserMedia returning a single fresh mock track of kind.
+  (def gum-one ((kind str)) -> any
+    (b/jafn nil (list (b/s-mk "_tr" "mock_audio_track" (b/jmap (list (cons "kind" kind)))))
+      (mk-stream (b/jlist (list (b/r "_tr"))))))
+
+  ;; Build createWorkletNode callback invoking mock_worklet (optionally storing into out-var or pushing to arr-var).
+  (def mk-wkl-cb ((store-var str) (push-arr str) (extra-steps (list any))) -> any
+    (b/jfn (list "_c" "_n" "o")
+      (append
+        (list (b/s-mk "_wn" "mock_worklet" (b/jmap (list
+                (cons "WorkletCreditController" (b/rp (list "dw" "WorkletCreditController")))
+                (cons "credits" (b/rp (list "dw" "UI_PCM_WORKLET_CREDITS")))
+                (cons "epoch" (b/rp (list "o" "processorOptions" "epoch")))))))
+        (if (equal store-var "") nil (list (b/s-mut store-var (b/r "_wn"))))
+        (if (equal push-arr "") nil (list (b/s-push push-arr (b/r "_wn"))))
+        extra-steps)
+      (b/r "_wn")))
+
+  ;; Build createAudioContext callback creating a default mock_audio_ctx with opts.
+  (def mk-ctx-cb ((opts (list any))) -> any
+    (b/jfn nil (list (b/s-mk "_cx" "mock_audio_ctx" (b/jmap opts))) (b/r "_cx")))
+)

@@ -1,0 +1,144 @@
+;;; tests/web/bench_playground_runner_mods/bench_reports.aln -- bench_reports helper.
+
+(module bench_playground_runner_mods.bench_reports
+  (export check-reports)
+
+  (import sh :as sh)
+  (import sjson :as j)
+  (import bench_playground_runner_mods.bench_core :only (Ctx chk pass skip has-text swap-all work ctx-root ctx-node))
+  (import bench_playground_runner_mods.bench_runs :only (bench old-bench calculated expect-report merge-args same-file))
+  (import bench_playground_runner_mods.bench_playground :only (clocked-engine fixed-engine))
+  (import bench_playground_runner_mods.bench_faults_check :only (refused))
+
+
+  ;; Require that a trace shows the right calls, each new caller and each reading of the clock in the right place.
+  (def- check-trace ((ctx Ctx) (label str) (trace str)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 60 nil (list (ctx-node ctx) (work ctx "trace.mjs") (work ctx trace)) "")))
+      (chk (equal (at r 1) "same\n") (cat label ": calls or clock readings are wrong\n" (at r 1) (at r 2)))))
+
+  ;; Compare one report with the calculation and, when old, with the replaced runner. Both must also write the file that
+  ;; --out names, make the same calls with the same inputs in the same order and read the clock between the same calls.
+  ;; Only the new one copies answers.
+  (def- check-report ((ctx Ctx) (engine str) (old bool) (merge str) (browser str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((want (calculated ctx engine "dist" merge browser))
+           (more (merge-args merge browser))
+           (label (cat engine " " (string-join more " ")))
+           (_c (progn (sys-unlink (work ctx "new.trace")) (sys-unlink (work ctx "old.trace"))))
+           (r (bench ctx (list (cons "TRACE" (work ctx "new.trace")))
+                     (append (list "--engine" (cat "./" engine) "--out" "made/up/new.json" "dist") more))))
+      (and (expect-report label r want)
+           (check-trace ctx label "new.trace")
+           (chk (equal (cat (read-file (work ctx "made/up/new.json")) "\n") want)
+                (cat label ": --out differs from stdout"))
+           (or (not old)
+               (let ((o (old-bench ctx engine (list (cons "TRACE" (work ctx "old.trace")))
+                                   (append (list "dist" "--out" "made/old.json") more))))
+                 (and (expect-report (cat label " in the replaced runner") o want)
+                      (chk (same-file ctx "made/up/new.json" "made/old.json")
+                           (cat label ": --out differs from the replaced runner"))
+                      (chk (equal (swap-all (read-file (work ctx "new.trace")) "[\"copied\"]\n" "" 0)
+                                  (read-file (work ctx "old.trace")))
+                           (cat label ": calls differ from the replaced runner"))))))))
+
+  ;; An earlier report with the runtime called label among others, numbers in unusual forms and names that are array
+  ;; indices.
+  (def- earlier-report ((label str)) -> str
+    (cat "{\"schema_version\":1,\"bundle_sizes\":null,\"runtimes\":{"
+         "\"z-1\":{\"runtime\":\"z-1\",\"b\":1.50,\"a\":-0,\"c\":1E3,\"backend_ssr_ms\":0.50,\"backend_aql_ms\":0},\n"
+         (j/encode label) ":{\"old\":1},\"a \\u00e9\\\"\":{\"x\":[ ],\"y\":{\"k\":[1,{}]},\"n\":null,\"t\":0.1e-6},"
+         "\"12\":{\"b\":{\"10\":1,\"9\":2,\"09\":3}},\"4\":{\"-1\":1,\"0\":2}},"
+         "\"browser_validation\":{\"dropped\":true}}\r\n"))
+
+  ;; Reports on one engine: alone, merged, with a browser report, and merged into the file that is written.
+  (def check-reports-on ((ctx Ctx) (engine str) (label str) (old bool)) -> bool (!io !fs !fs-ro !exec)
+    (progn
+      (write-file (work ctx "earlier.json") (earlier-report label))
+      (write-file (work ctx "browser.json")
+        " {\"engine\":\"W\\u00e9\",\"sizes\":[[390,844]],\"auc\":0.8410,\"2\":1,\"1\":{\"z\":1,\"0\":2}}")
+      (write-file (work ctx "same.json") (earlier-report "other"))
+      (let ((want (calculated ctx engine "dist" "same.json" "-")))
+        (and (check-report ctx engine old "-" "-")
+             (check-report ctx engine old "earlier.json" "-")
+             (check-report ctx engine old "earlier.json" "browser.json")
+             (expect-report "same file"
+               (bench ctx nil (list "dist" "--engine" (cat "./" engine) "--merge" "same.json" "--out" "same.json")) want)
+             (chk (equal (cat (read-file (work ctx "same.json")) "\n") want) "report not merged into its own file")
+             (pass (cat "reports on " label " match the calculation"
+                        (if old " and the replaced runner, with the same calls" "")))))))
+
+  ;; True when the report out gives value for each of the metrics.
+  (def- metrics-are ((out str) (names (list str)) (value str)) -> bool
+    (or (null names)
+        (let ((line (cat "\"" (car names) "\": " value)))
+          (and (or (has-text out (cat line ",\n")) (has-text out (cat line "\n"))) (metrics-are out (cdr names) value)))))
+
+  ;; With a clock that gains 1000 ms whenever microtasks run, only requests, which are asynchronous, may take that long.
+  ;; The replaced runner timed the cold calls like that, but awaited the answers of the warm ones.
+  (def- check-turns ((ctx Ctx) (engine str) (old bool)) -> bool (!io !fs-ro !exec)
+    (let ((async (list "backend_aql_ms" "backend_ssr_ms"))
+          (cold (list "warehouse_40k_funnel_cold_ms" "warehouse_40k_join_cold_ms" "warehouse_40k_cte_window_cold_ms"
+                      "llm_minigpt_gen_cold_ms"))
+          (warm (list "compiler_ambc_ms" "warehouse_40k_funnel_ms" "warehouse_40k_join_ms" "warehouse_40k_cte_window_ms"
+                      "ml_dcnv2_step48_ms" "llm_minigpt_gen_ms" "os_snapshot_10dom_ms"))
+          (r (bench ctx nil (list "--engine" (cat "./" engine) "dist"))))
+      (and (chk (and (fx= (at r 0) 0) (metrics-are (at r 1) async "1001") (metrics-are (at r 1) cold "1")
+                     (metrics-are (at r 1) warm "1"))
+                (cat engine ": microtasks are timed wrongly\n" (at r 1) (at r 2)))
+           (or (not old)
+               (let ((o (old-bench ctx engine nil (list "dist"))))
+                 (chk (and (fx= (at o 0) 0) (metrics-are (at o 1) async "1001") (metrics-are (at o 1) cold "1")
+                           (metrics-are (at o 1) warm "1001"))
+                      (cat engine ": the replaced runner times microtasks otherwise\n" (at o 1) (at o 2)))))
+           (pass (cat "calls without a promise are timed without microtasks on " engine)))))
+
+  ;; A list of rows that is empty when its call returns and grows later must not hide the empty answer: with later calls,
+  ;; or in a microtask after a warmup call, which is the 4th, or a timed one.
+  (def- check-reuse ((ctx Ctx) (engine str) (faults (list str))) -> bool (!io !exec)
+    (if (null faults)
+      (pass (cat "an answer is copied before the next call and any microtask on " engine))
+      (and (refused (cat (car faults) " on " engine)
+                    (bench ctx (list (cons "FAULT" (car faults))) (list "--engine" (cat "./" engine) "dist"))
+                    "warehouse_40k_funnel_ms: wh_query_aql failed")
+           (check-reuse ctx engine (cdr faults)))))
+
+  ;; Checks of the bridge's loop on one engine.
+  (def- check-loop ((ctx Ctx) (name str) (exe str) (old bool)) -> bool (!io !fs !fs-ro !exec)
+    (and (clocked-engine ctx (cat "turns-" name) exe "turns.cjs" "")
+         (check-turns ctx (cat "turns-" name) old)
+         (check-reuse ctx (cat "fixed-" name)
+                      (list "wh_query_aql@4 reuse" "wh_query_aql@4 late" "wh_query_aql@5 late"))))
+
+  ;; Write the runner that run_bench.aln replaced. A shallow clone may lack it.
+  (def- fetch-old ((ctx Ctx)) -> bool (!fs !fs-ro !exec)
+    (let ((r (sh/exec-timeout 60 nil
+               (list "git" "-C" (ctx-root ctx) "cat-file" "blob" "97024af333b20b70d1969e7486fb403cf359624d") "")))
+      (if (fx= (at r 0) 0) (progn (write-file (work ctx "old_run_bench.mjs") (at r 1)) t) nil)))
+
+  ;; Output of a version command without its line break and leading "v".
+  (def- version-of ((exe str)) -> str (!fs-ro !exec)
+    (let* ((r (sh/exec-timeout 60 nil (list exe "--version") "")) (text (at r 1)) (end (fx- (len text) 1)))
+      (if (string-eq-at text 0 "v") (sub text 1 end) (sub text 0 end))))
+
+  ;; Reports on the built playground in dist equal those of the replaced runner.
+  (def- check-built ((ctx Ctx) (engine str) (dist str)) -> bool (!io !fs !fs-ro !exec)
+    (let ((o (old-bench ctx engine nil (list dist "--merge" "earlier.json"))))
+      (and (chk (fx= (at o 0) 0) (cat "replaced runner on " dist ": " (at o 2)))
+           (expect-report (cat engine " on " dist)
+                          (bench ctx nil (list "--engine" (cat "./" engine) "--merge" "earlier.json" dist)) (at o 1))
+           (pass (cat "report of " engine " on the built playground is that of the replaced runner")))))
+
+  ;; Reports on Node, and on Bun when present.
+  (def- check-reports ((ctx Ctx) (dist (? str))) -> bool (!io !fs !fs-ro !exec)
+    (let ((old (fetch-old ctx)) (bun (sh/which "bun")))
+      (and (or old (skip "comparison with the replaced runner: git object not found"))
+           (or (not (null dist)) (skip "built playground: no <dist-dir> given"))
+           (check-reports-on ctx "fixed-node" (cat "node-v" (version-of (ctx-node ctx))) old)
+           (check-loop ctx "node" (ctx-node ctx) old)
+           (or (null dist) (not old) (check-built ctx "fixed-node" dist))
+           (if (null bun)
+             (skip "bun not found")
+             (and (fixed-engine ctx "fixed-bun" bun "")
+                  (check-reports-on ctx "fixed-bun" (cat "bun-" (version-of bun)) old)
+                  (check-loop ctx "bun" bun old)
+                  (or (null dist) (not old) (check-built ctx "fixed-bun" dist)))))))
+)

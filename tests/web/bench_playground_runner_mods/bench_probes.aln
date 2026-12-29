@@ -1,0 +1,173 @@
+;;; tests/web/bench_playground_runner_mods/bench_probes.aln -- bench_probes helper.
+
+(module bench_playground_runner_mods.bench_probes
+  (export check-pure)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx chk pass src work lines ctx-node))
+
+
+  ;; ---- Pure modules against Node ----
+
+  ;; Program that prints what the pure modules make of a file. "n" prints rounded numbers, given as the bits of doubles.
+  ;; "j" prints JSON texts, each before a byte 255, on one line and indented. "w" prints the pages of modules, each
+  ;; after its size in 4 bytes.
+  (def- probe-source () -> str
+    (lines
+      (list "(import result :as res)"
+            "(import pg_bench_json :as pj)"
+            "(import pg_bench_wasm :as pw)"
+            ";; One double per line."
+            "(def- numbers ((s str) (i i64)) -> i64 !io"
+            "  (if (fx>= i (len s)) 0"
+            "    (let ((x (bytes-f64-at s i)))"
+            "      (print (cat (pj/compact (pj/fixed x 2)) \" \" (pj/compact (pj/fixed x 1))))"
+            "      (numbers s (fx+ i 8)))))"
+            ";; Every text up to a byte 255."
+            "(def- texts ((s str) (i i64)) -> i64 !io"
+            "  (let ((end (bytes-find-byte s i 255)))"
+            "    (if (fx< end 0) 0"
+            "      (progn"
+            "        (match (pj/parse-json (sub s i end) \"json\")"
+            "          ((res/Err _) (print \"error\"))"
+            "          ((res/Ok v) (print (cat (pj/compact v) \"\\n\" (pj/pretty v)))))"
+            "        (texts s (fx+ end 1))))))"
+            ";; Every module."
+            "(def- modules ((s str) (i i64)) -> i64 !io"
+            "  (if (fx>= i (len s)) 0"
+            "    (let* ((from (fx+ i 4)) (end (fx+ from (bytes-u32-at s i))))"
+            "      (match (pw/initial-pages \"m\" (sub s from end))"
+            "        ((res/Err e) (print (if (fx>= (string-find e \"unexpected\" 0) 0) \"imports\" \"error\")))"
+            "        ((res/Ok n) (print (str n))))"
+            "      (modules s end))))"
+            "(def xa-cli-main () -> i64 (!io !fs-ro)"
+            "  (let ((s (read-file (nth 2 (sys-argv)))) (what (nth 1 (sys-argv))))"
+            "    (cond ((equal what \"n\") (numbers s 0)) ((equal what \"j\") (texts s 0)) (t (modules s 0)))))")))
+
+  ;; Node code that writes the inputs of the probe to files, or checks its output on stdin: arguments are the kind and,
+  ;; to write, a file name.
+  (def- oracle-source () -> str
+    (lines
+      (list "import fs from 'node:fs';"
+            "let seed = 20260102;"
+            "const next = () => (seed = seed * 48271 % 2147483647) / 2147483647, below = (n) => Math.floor(n * next());"
+            "const pick = (list) => list[below(list.length)];"
+            "const [kind, file] = process.argv.slice(-2);"
+            "const numbers = [0, -0, 5e-324, 0.005, 0.015, 0.05, 0.25, 1.005, 2.675, 0.1 + 0.2,"
+            "  2 ** 53, 2 ** 53 - 1, 1e21,"
+            "  Number.MAX_VALUE, 0.0049999999999999996, 2 ** 52 - 0.5, 2 ** 51 + 0.25];"
+            "for (let i = 0; i < 2000; i++) numbers.push(below(2000001) / 200, below(2000001) / 1024, next() * 100,"
+            "  2 ** (2000 * next() - 1000) * (1 + next()));"
+            "const texts = ['a', 'z z', '\\\\n\\\\t\\\\b\\\\f\\\\r', '\\\\u001f\\\\u007F', '\\\\\"\\\\\\\\\\\\/',"
+            "  '\\u00e9\\u2028', '\\\\ud83d\\\\ude00', '', '\\u{1f600}',"
+            "  '__proto__', 'constructor', ',]}:'];"
+            "const plain = ['0', '-0', '1.0', '1.50', '1E+2', '1e-7', '123456789012345678901', '-0.0000012',"
+            "  '4.35', '1e21', 'true', 'false', 'null', '{}', '[ ]'];"
+            "const space = () => pick(['', '', ' ', '\\n\\t', '\\r\\n']);"
+            "const gap = (s) => space() + s + space();"
+            "function value(depth) {"
+            "  if (depth === 0 || next() < 0.3) return gap(next() < 0.4 ? `\"${pick(texts)}\"` : pick(plain));"
+            "  const items = Array.from({ length: below(5) }, (_, i) => [i, value(depth - 1)]);"
+            "  if (next() < 0.5) return gap(`[${items.map(([, v]) => v).join(',') || space()}]`);"
+            "  const index = (i) => pick([i, 10 + i, 90 - i, 4294967293 + i, `0${i}`, -1 - i, `${i}.5`]);"
+            "  const key = (i) => (next() < 0.5 ? index(i) : pick(texts) + 'k'.repeat(i + 1));"
+            "  return gap(`{${items.map(([i, v]) => gap(`\"${key(i)}\"`)"
+            "    + ':' + v).join(',')}}`);"
+            "}"
+            "const documents = Array.from({ length: 1500 }, () => value(5));"
+            "documents.push('[1,]', '{\"a\":1,\"a\":2}', '[1e999]', '\"\\\\ud800\"', '[01]',"
+            "  '{\"a\":1}}', 'nul', '', '[\"\\n\"]', `[1${'0'.repeat(350)}]`, `{\"a\":-1${'0'.repeat(350)}}`,"
+            "  '{\"z\":1,\"2\":2,\"1\":3,\"01\":4}', `1${'0'.repeat(308)}`,"
+            "  `{${Array.from({ length: 3000 }, (_, i) => `\"${(i * 7919 % 3001) * 1431655}\":${i}`)}}`);"
+            "const leb = (n, wide) => (n < 128 ? (wide ? [n | 128, 0] : [n]) : [n & 127 | 128, ...leb(n >> 7, wide)]);"
+            "const name = (s) => [s.length, ...Buffer.from(s)];"
+            "const section = (id, body) => [id, ...leb(body.length, next() < 0.3), ...body];"
+            "const modules = [], importing = new Set();"
+            "const several = new Set(); // memories, which engines accept and the benchmark refuses"
+            "for (let i = 0; i < 1500; i++) {"
+            "  const imports = pick([null, 0, 0, 0, 0, 1]), memories = pick([1, 1, 1, 1, 0, 2]),"
+            "    pages = pick([0, 1, 16, 87, 300]);"
+            "  // Shapes that engines refuse: bytes after a section's entries, exports of unknown kinds, bad maximum."
+            "  const flaw = next() < 0.2 ? pick(['imports', 'exports', 'kind', 'over', pages ? 'below' : 'kind'])"
+            "    : '';"
+            "  const top = { below: pages - 1, over: 65537 }[flaw] ?? pick([pages + below(9), 65536]);"
+            "  const limits = () => (['over', 'below'].includes(flaw) || next() < 0.5"
+            "    ? [1, ...leb(pages), ...leb(top)] : [0, ...leb(pages, next() < 0.5)]);"
+            "  const exports = pick([[['memory', 2, 0]], [['f', 0, 0], ['memory', 2, 0]],"
+            "    [['memory', 2, 0], ['f', 0, 0]],"
+            "    [['memory', 0, 0]], [['mem', 2, 0]], []]);"
+            "  const body = [section(1, [1, 0x60, 0, 0]),"
+            "    ...(imports === null ? [] : [section(2, imports ? [1, ...name('a'), ...name('b'), 0, 0]"
+            "      : flaw === 'imports' ? [0, 0] : [0])]),"
+            "    section(3, [1, 0]),"
+            "      ...(memories ? [section(5, [memories, ...Array(memories).fill().flatMap(limits)])] : []),"
+            "    ...(next() < 0.3 ? [section(0, [...name('note'), 5, 3, 1, 0, 9])] : []),"
+            "    section(7, [exports.length + (flaw === 'kind'), ...exports.flatMap(([n, k, x]) => [...name(n), k, x]),"
+            "      ...(flaw === 'kind' ? [...name('odd'), 5, 0] : flaw === 'exports' ? [0] : [])]),"
+            "    section(10, [1, 2, 0, 11])].flat();"
+            "  const bytes = [0, 97, 115, 109, 1, 0, 0, 0, ...body];"
+            "  const cut = next() < 0.05;"
+            "  modules.push(Uint8Array.from(cut ? bytes.slice(0, -1 - below(3)) : bytes));"
+            "  if (imports && !cut) importing.add(modules.at(-1));"
+            "  if (memories > 1) several.add(modules.at(-1));"
+            "}"
+            "function pagesOf(bytes) {"
+            "  let module;"
+            "  if (importing.has(bytes)) return 'imports';"
+            "  try { module = new WebAssembly.Module(bytes); } catch { return 'error'; }"
+            "  const { memory } = new WebAssembly.Instance(module).exports;"
+            "  return memory instanceof WebAssembly.Memory && !several.has(bytes)"
+            "    ? String(memory.buffer.byteLength / 65536) : 'error';"
+            "}"
+            "function json(text) {"
+            "  try {"
+            "    const v = JSON.parse(text);"
+            "    if (/1e999|10{350}|ud800\"|\"a\":1,\"a\"/.test(text)) return 'error';"
+            "    return `${JSON.stringify(v)}\\n${JSON.stringify(v, null, 2)}`;"
+            "  } catch { return 'error'; }"
+            "}"
+            "const size = (n) => Buffer.from(Uint32Array.of(n).buffer), end = Buffer.from([255]);"
+            "const kinds = {"
+            "  n: [() => Float64Array.from(numbers),"
+            "    () => numbers.map((x) => [2, 1].map((d) => JSON.stringify(+x.toFixed(d))).join(' '))],"
+            "  j: [() => Buffer.concat(documents.flatMap((s) => [Buffer.from(s), end])), () => documents.map(json)],"
+            "  w: [() => Buffer.concat(modules.flatMap((m) => [size(m.length), m])), () => modules.map(pagesOf)],"
+            "};"
+            "const [input, answers] = kinds[kind] ?? kinds[file];"
+            "if (kinds[kind]) fs.writeFileSync(file, input());"
+            "else {"
+            "  const want = answers(), got = fs.readFileSync(0, 'utf8');"
+            "  const valid = want.filter((s) => !/^[ei]/.test(s)).length;"
+            "  if (got === want.join('\\n') + '\\n') console.log(`${want.length} cases, ${valid} valid`);"
+            "  else {"
+            "    const a = want.join('\\n').split('\\n'), b = got.split('\\n'), i = a.findIndex((s, k) => s !== b[k]);"
+            "    console.log(`line ${i}: got ${b[i]}, want ${a[i]}`);"
+            "  }"
+            "}")))
+
+  ;; Compare the probe with an engine on one kind of input and require the summary want.
+  (def- compare ((ctx Ctx) (exe str) (kind str) (want str)) -> bool (!io !fs-ro !exec)
+    (let* ((data (work ctx "probe.bin"))
+           (oracle (work ctx "oracle.mjs"))
+           (made (sh/exec-timeout 120 nil (list exe oracle kind data) ""))
+           (r (sh/exec-timeout 120 nil (list (work ctx "probe") kind data) ""))
+           (o (sh/exec-timeout 120 nil (list exe oracle "check" kind) (at r 1))))
+      (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "probe " kind ": " (at made 2) (at r 2)))
+           (chk (equal (at o 1) (cat want "\n")) (cat "probe " kind " differs from " exe ": " (at o 1) (at o 2))))))
+
+  ;; Rounded numbers, JSON text and module reading agree with Node, and the first two with Bun when present.
+  (def check-pure ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((_w (write-file (work ctx "probe.aln") (probe-source)))
+           (_o (write-file (work ctx "oracle.mjs") (oracle-source)))
+           (bun (sh/which "bun"))
+           (r (sh/exec-timeout 200 nil
+                (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--lib-dir" (src ctx "bench/playground") "-O2"
+                      "--file" (work ctx "probe.aln") "--out-elf" (work ctx "probe")) "")))
+      (and (chk (fx= (at r 0) 0) (cat "probe: " (at r 1) (at r 2)))
+           (compare ctx (ctx-node ctx) "n" "8017 cases, 8017 valid")
+           (compare ctx (ctx-node ctx) "j" "1514 cases, 1503 valid")
+           (compare ctx (ctx-node ctx) "w" "1500 cases, 328 valid")
+           (or (null bun)
+               (and (compare ctx bun "n" "8017 cases, 8017 valid") (compare ctx bun "j" "1514 cases, 1503 valid")))
+           (pass "numbers, JSON documents and Wasm modules read and print as in the engines"))))
+)
