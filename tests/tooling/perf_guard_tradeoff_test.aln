@@ -3,9 +3,11 @@
 ;;; Covers compiler_size .loc/Debt-Bank split, waived Rule 2b/3 blo-db retention,
 ;;; parse-dec-f64 300-digit precision and malformed decimals, fmt-f64-2/3 fixnum and
 ;;; negative-zero and half-up rounding guards, f64-log-ratio precision and invalid inputs,
-;;; two-bucket error retention, reviewer canonicalization and panel enforcement, and the checked-in list of Tier 1 files.
+;;; two-bucket error retention, reviewer canonicalization and panel enforcement, the checked-in list of Tier 1 files,
+;;; and that a ratchet keeps every field of budgets.json.
 
 (import sh :as sh)
+(import sjson :as js)
 (import str :as s)
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
@@ -1163,6 +1165,41 @@
       (chk (equal bad "")
         (cat "Tier 1 list: Tier 1 without being listed: " bad)))))
 
+;; What differs between the JSON values a and b, as paths below `at`, before acc. Each field is compared, so a lost one is named.
+(def- json-diffs ((where str) (a any) (b any) (acc (list str))) -> (list str)
+  (cond
+    ((and (mapp a) (mapp b)) (map-fold (lambda ((e (list str)) (k str) (_v any)) -> (list str)
+       (cond ((not (has a k)) (cons (cat where "." k " is new") e)) ((not (has b k)) (cons (cat where "." k " is lost") e)) (t (json-diffs (cat where "." k) (get a k) (get b k) e))))
+       acc (map-fold (lambda ((m any) (k str) (_v any)) -> any (put m k t)) a b)))
+    ((and (vecp a) (vecp b) (fx= (len a) (len b))) (json-vec-diffs where a b 0 acc))
+    ((equal (js/encode a) (js/encode b)) acc)
+    (t (cons (cat where " differs") acc))))
+(def- json-vec-diffs ((where str) (a any) (b any) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len a)) acc (json-vec-diffs where a b (fx+ i 1) (json-diffs (cat where "[" (str i) "]") (at a i) (at b i) acc))))
+
+;; `make check-perf-guard RATCHET=1` writes budgets.json anew. The checked-in file and one with fields that the tool does not know must keep all of them.
+(def- test-emit-keeps-fields ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((b (cdr (js/decode (read-file "bench/perf_guard/budgets.json"))))
+         (extra "\"zz\": [1, null, {\"b\": true, \"a\": 1.5}], \"note \\\"q\\\"\": \"x\\ny\"")
+         (x (cdr (js/decode (cat "{\"schema\": \"alien-perf-guard/v3\", \"notes\": [], \"tolerance_bp\": {}, \"ratchet_floor_bp\": {}, \"abs_limit_bytes\": {}, \"workloads\": {}, \"goals\": {}, \"sizes\": {}, "
+              "\"debts\": [{\"metric\": \"m\", \"since\": \"s\", \"owner\": \"o\", \"reason\": \"r\", \"expires\": \"e\", " extra "}], \"raises\": [{\"metric\": \"m\", \"old\": 1, \"new\": 2, \"reason\": \"r\", \"approver\": \"a\", " extra "}], "
+              "\"profiles\": [{\"host\": \"h\", \"metrics\": {\"compile.hello_o1_x64.insns\": 3000}, " extra "}, {\"host\": \"h2\", \"metrics\": {}, " extra "}]}"))))
+         (diffs (lambda ((v any)) -> (list str) (json-diffs "" v (cdr (js/decode (pgv/emit-budgets v))) nil)))
+         (d1 (funcall diffs b)) (d2 (funcall diffs x)))
+    (->> fails
+      (chk (and (mapp b) (fx> (len (js/jget-vec b "raises" (vec))) 0) (null d1)) (cat "emit-budgets changes budgets.json: " (string-join d1 ", ")))
+      (chk (and (mapp x) (null d2)) (cat "emit-budgets loses unknown fields: " (string-join d2 ", ")))
+      (test-ratchet-keeps-fields x))))
+
+;; The real ratchet, with its file swap, on the budgets x: a faster run on host h lowers its one metric and changes nothing else.
+(def- test-ratchet-keeps-fields ((x any) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (not (pgv/cas-tools-ok-p)) (progn (print "[SKIP] ratchet of a budgets file: flock, sha256sum, cut or mv not found") fails)
+    (let* ((td (sh/mktemp-dir "pg-tftest-ratchet-")) (p (cat td "/b.json")) (_w (sh/write-atomic p (pgv/emit-budgets x) nil))
+           (rc (pgv/maybe-ratchet t p "h" 3 0 nil (list (vec "compile.hello_o1_x64.insns" "compile_insns" 1000 3000 3150 "IMPROVED" -6666 3)) nil nil t t nil nil))
+           (d (json-diffs "" x (cdr (js/decode (read-file p))) nil)) (_rm (sh/rm-rf td)))
+      (chk (and (fx= rc 0) (equal d (list ".profiles[0].metrics.compile.hello_o1_x64.insns differs")))
+        (cat "a ratchet must change one metric only, rc " (str rc) ": " (string-join d ", ")) fails))))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -1189,6 +1226,7 @@
         test-size-tier-split
         test-r3-crypto-move-and-trailer-hardening
         test-provider-fallback
+        test-emit-keeps-fields
         test-tier1-list))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
