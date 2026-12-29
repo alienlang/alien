@@ -1,0 +1,272 @@
+;;; Direct compiled checks for the scalar kernels and the Metal metadata leaves at boundaries that the
+;;; package-level suites cannot reach: both sides of the f32 dot length cap, ignored row-kernel
+;;; returns, unsigned wraps in the plan gate and init buffers, and the full stats and argmax records.
+;;; Every buffer ends flush against a PROT_NONE guard page, so reading or writing one byte too far faults
+;;; instead of passing quietly. Expectations are worked out here, never read from the leaves under test.
+
+(import rt_io :only (x-guarded x-guarded-free))
+
+(extern-c dot-f32 "ampk_dot_f32_scalar" ((x c-ptr) (y c-ptr) (n u64)) -> f64)
+(extern-c dot-q8-l1 "ampk_dot_q8_0_l1_a8_32_scalar" ((w c-ptr) (sc c-ptr) (a c-ptr) (n u64) (out c-ptr)) -> u64)
+(extern-c dot-q8-l2 "ampk_dot_q8_0_l2_a8_32_scalar" ((w c-ptr) (sc c-ptr) (a c-ptr) (m u64) (n u64) (out c-ptr)) -> u64)
+(extern-c dot-q4k-mt "ampk_dot_q4_k_mt_a8_256_scalar"
+  ((h c-ptr) (hs u64) (q c-ptr) (qs u64) (a c-ptr) (m u64) (n u64) (out c-ptr)) -> u64)
+(extern-c dot-q6k-mt "ampk_dot_q6_k_mt_a8_256_scalar"
+  ((h c-ptr) (hs u64) (q c-ptr) (qs u64) (a c-ptr) (m u64) (n u64) (out c-ptr)) -> u64)
+(extern-c plan-gate "ampk_mtl_plan_gate"
+  ((m c-ptr) (ml i64) (p c-ptr) (pl i64) (t c-ptr) (tl i64) (e c-ptr) (el i64) (d c-ptr) (dl i64)
+   (eff i64) (s0 i64) (sc i64) (r4 u64) (r5 u64) (w u64)) -> i64)
+(extern-c init-bufs "ampk_mtl_init_check_bufs" ((t c-ptr) (tl i64) (lio c-ptr) (ll i64) (r5 u64) (mx u64)) -> i64)
+(extern-c plan-reason "ampk_mtl_plan_reason" ((m c-ptr) (e c-ptr) (d c-ptr)) -> i64)
+(extern-c stats-get "ampk_metal_open_stats_get" ((m c-ptr) (out c-ptr)) -> i64)
+(extern-c sample-argmax "ampk_mtl_sample_argmax" ((m c-ptr) (ctrl c-ptr) (tok c-ptr)) -> i64)
+
+;; Name each failed property, while still running the checks after it.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] scalar/meta adversarial: " name)) 1)))
+
+;; Float results arrive as f64, whose low half holds the binary32 word without any format conversion.
+;; rt_f32_abi.aln explains why the native ABIs allow this.
+(def- f32-word ((r f64)) -> i64 (mod (f64->bits r) 4294967296))
+
+;; Release guarded buffers in the order given, skipping the ones that could not be mapped.
+(def- free-bufs ((ps (list (pair int i64)))) -> i64 !ffi
+  (if (null ps) 0 (progn (x-guarded-free (car (car ps)) (cdr (car ps)) 0) (free-bufs (cdr ps)))))
+
+;; Whether every allocation in the list succeeded, checked before any of them is touched.
+(def- allocated ((ps (list (pair int i64)))) -> bool
+  (or (null ps) (and (not (= (car (car ps)) 0)) (allocated (cdr ps)))))
+
+;; Whether bytes i..n of p all hold v.
+(def- all-byte ((p int) (i i64) (n i64) (v i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) v) (all-byte p (fx+ i 1) n v))))
+
+;; Write (offset . word) fields of a record.
+(def- put-words ((p int) (fs (list (pair i64 i64)))) -> i64 !ffi
+  (if (null fs) 0 (progn (ffi-write-i32 p (car (car fs)) (cdr (car fs))) (put-words p (cdr fs)))))
+
+;; The five records of one plan-gate call: META, PLAN, TENSORS, the envelope and the demand.
+(struct GateBufs (m int) (p int) (t int) (e int) (d int))
+
+;; The gate buffers at their exact sizes, for allocation checks and release.
+(def- gate-parts ((g GateBufs)) -> (list (pair int i64))
+  (list (cons (GateBufs-m g) 512) (cons (GateBufs-p g) 112) (cons (GateBufs-t g) 80)
+        (cons (GateBufs-e g) 48) (cons (GateBufs-d g) 48)))
+
+;; One valid text plan with a single op: no programs, one view of a Q8_0 tensor, and a generous envelope.
+;; Field offsets follow the layouts that mlm_abi_pins.aln pins; each case then patches only what it studies.
+(def- gate-reset ((g GateBufs)) -> i64 !ffi
+  (ffi-memset (GateBufs-m g) 0 512)
+  (ffi-memset (GateBufs-p g) 0 112)
+  (ffi-memset (GateBufs-t g) 0 80)
+  (ffi-memset (GateBufs-e g) 255 48)
+  (ffi-memset (GateBufs-d g) 165 48)
+  (put-words (GateBufs-m g) (list (cons 0 1) (cons 44 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                                  (cons 64 16) (cons 72 7) (cons 76 1)))
+  (put-words (GateBufs-p g) (list (cons 4 1) (cons 8 1) (cons 16 2147483648) (cons 40 16) (cons 48 7)))
+  (put-words (GateBufs-t g) (list (cons 0 1) (cons 20 8) (cons 32 32))))
+
+;; Run the gate over the reset plan with the caller's context, scratch and weight extents.
+(def- gate-call ((g GateBufs) (eff i64) (r5 int) (w int)) -> i64 !ffi
+  (plan-gate (GateBufs-m g) 512 (GateBufs-p g) 112 (GateBufs-t g) 80 (GateBufs-e g) 48 (GateBufs-d g) 48
+             eff 0 1 0 r5 w))
+
+;; An effective context of 2^64-1 and a weight extent that wraps to zero. Both are unsigned quantities,
+;; so a signed comparison would let each one through and report an eligible plan.
+(def- gate-unsigned ((g GateBufs)) -> i64 (!io !ffi)
+  (gate-reset g)
+  (let ((eff (and (fx= (gate-call g -1 1 1) 10) (all-byte (GateBufs-d g) 0 48 165)
+                  (fx= (gate-call g 1048577 1 1) 10) (fx= (gate-call g 1 1 1) 0))))
+    (gate-reset g)
+    (fx+ (check "plan gate unsigned effective context" eff)
+         (check "plan gate weight extent wrap"
+                (and (fx= (gate-call g 1 18446744073709551615 1) 17) (all-byte (GateBufs-d g) 0 48 165)
+                     (fx= (gate-call g 1 281474976710655 1) 17) (fx= (gate-call g 1 281474976710654 1) 0))))))
+
+;; The demand's span count is the u32 field of spans plus one. At 2^32-1 spans it wraps that field to
+;; zero, even though the envelope check still sees the full count and rejects the plan.
+(def- gate-span-demand ((g GateBufs)) -> i64 (!io !ffi)
+  (gate-reset g)
+  (ffi-write-i32 (GateBufs-t g) 4 4294967295)
+  (check "plan gate span count demand mask"
+         (and (fx= (gate-call g 1 1 1) 16) (= (ffi-read-u64 (GateBufs-d g) 24) 0)
+              (fx= (ffi-read-u32 (GateBufs-d g) 0) 7) (fx= (ffi-read-u32 (GateBufs-d g) 40) 12))))
+
+;; A matrix op over no rows still demands a grid of one threadgroup, so an envelope that allows no
+;; grid at all rejects it rather than treating the demand as free.
+(def- gate-grid-floor ((g GateBufs)) -> i64 (!io !ffi)
+  (gate-reset g)
+  (put-words (GateBufs-p g) (list (cons 40 0) (cons 48 6)))
+  (ffi-write-i32 (GateBufs-e g) 12 0)
+  (check "plan gate grid floor"
+         (and (fx= (gate-call g 1 1 1) 14) (fx= (ffi-read-u32 (GateBufs-d g) 12) 1)
+              (fx= (ffi-read-u32 (GateBufs-d g) 8) 3) (fx= (ffi-read-u32 (GateBufs-d g) 4) 1))))
+
+;; Every low matrix dtype from 0 through 32. The random gate oracle draws only a handful of the
+;; rejected values, so most of the table's empty slots have never been asked about.
+(def- gate-dtypes ((g GateBufs) (dt i64)) -> bool !ffi
+  (if (fx> dt 32) t
+    (progn (gate-reset g)
+           (ffi-write-i32 (GateBufs-p g) 48 6)
+           (ffi-write-i32 (GateBufs-t g) 20 dt)
+           (and (fx= (gate-call g 1 1 1) (if (member dt (list 2 8 12 14)) 0 9))
+                (or (member dt (list 2 8 12 14)) (all-byte (GateBufs-d g) 0 48 165))
+                (gate-dtypes g (fx+ dt 1))))))
+
+;; Only flag bit 2 gives a norm its bias binding. The neighbouring bits are other flags, and the
+;; oracle's flags of 0..15 cannot tell bit 2 apart from the wider mask that also holds bit 4.
+(def- gate-bias-flags ((g GateBufs) (fs (list (pair i64 i64)))) -> bool !ffi
+  (if (null fs) t
+    (progn (gate-reset g)
+           (put-words (GateBufs-p g) (list (cons 48 (fx+ 3 (fx* (car (car fs)) 65536))) (cons 80 32)))
+           (and (fx= (gate-call g 1 1 1) 0) (fx= (ffi-read-u32 (GateBufs-d g) 8) (cdr (car fs)))
+                (gate-bias-flags g (cdr fs))))))
+
+;; The plan-gate properties over one set of guarded records.
+(def- gate-cases () -> i64 (!io !ffi)
+  (let* ((g (make-GateBufs (x-guarded 512) (x-guarded 112) (x-guarded 80) (x-guarded 48) (x-guarded 48)))
+         (fails (if (allocated (gate-parts g))
+                  (+ (gate-unsigned g) (gate-span-demand g) (gate-grid-floor g)
+                     (check "plan gate matrix dtype table" (gate-dtypes g 0))
+                     (check "plan gate bias flag bit"
+                            (gate-bias-flags g (list (cons 0 3) (cons 4 4) (cons 16 3) (cons 20 4)
+                                                     (cons 256 3) (cons 260 4)))))
+                  (check "plan gate allocation" nil))))
+    (free-bufs (gate-parts g))
+    fails))
+
+;; The f32 dot cap itself runs, and one element past it is refused as +0 without reading the row.
+;; The mapping really holds that many elements, with a unit first lane, so the two sides of the
+;; comparison give one and zero rather than faulting on a short buffer.
+(def- scalar-dot-cap () -> i64 (!io !ffi)
+  (let* ((n 268435457) (bytes (fx* n 4)) (x (x-guarded bytes)) (ps (list (cons x bytes)))
+         (fails (if (not (allocated ps)) (check "dot_f32 cap allocation" nil)
+                  (progn (ffi-write-i32 x 0 1065353216)
+                         (check "dot_f32 length cap"
+                                (and (fx= (f32-word (dot-f32 x x 268435456)) 1065353216)
+                                     (fx= (f32-word (dot-f32 x x n)) 0)
+                                     (fx= (f32-word (dot-f32 x x (fx+ n 1))) 0)))))))
+    (free-bufs ps)
+    fails))
+
+;; Every caller in the tree ignores what the row and multi-token kernels return. Empty calls pin
+;; the return and the zeroed outputs together, with the inputs sitting on guard pages.
+(def- scalar-returns () -> i64 (!io !ffi)
+  (let* ((g (x-guarded 0)) (o4 (x-guarded 16)) (o16 (x-guarded 64)) (ok (x-guarded 12))
+         (ps (list (cons ok 12) (cons o16 64) (cons o4 16) (cons g 0)))
+         (fails (if (not (allocated ps)) (check "scalar return allocation" nil)
+                  (progn
+                    (ffi-memset o4 165 16)
+                    (ffi-memset o16 165 64)
+                    (ffi-memset ok 165 12)
+                    (let* ((l1 (dot-q8-l1 g g g 0 o4)) (l2 (dot-q8-l2 g g g 2 0 o16))
+                           (k4 (dot-q4k-mt g 16 g 128 g 3 0 ok))
+                           (rows (and (= l1 0) (= l2 0) (all-byte o4 0 16 0) (all-byte o16 0 64 0)))
+                           (first (and (= k4 0) (all-byte ok 0 12 0))))
+                      (ffi-memset ok 165 12)
+                      (fx+ (check "row kernel return" rows)
+                           (check "K multi-token return"
+                                  (and first (= (dot-q6k-mt g 18 g 192 g 3 0 ok) 0) (all-byte ok 0 12 0)))))))))
+    (free-bufs ps)
+    fails))
+
+;; The init allowance pair: fifteen bytes of it are not the pair at all, and a mapped size near
+;; 2^64 must not wrap the sum back under the 48-bit ceiling. Two spans follow the header.
+(def- init-buf-cases () -> i64 (!io !ffi)
+  (let* ((t (x-guarded 48)) (lio (x-guarded 16)) (ps (list (cons lio 16) (cons t 48)))
+         (fails (if (not (allocated ps)) (check "init buffer allocation" nil)
+                  (progn
+                    (ffi-memset t 0 48)
+                    (ffi-write-i32 t 4 2)
+                    (ffi-write-u64 t 24 64)
+                    (ffi-write-u64 t 40 32)
+                    (ffi-write-u64 lio 0 281474976710656)
+                    (ffi-write-u64 lio 8 1)
+                    (let* ((short (and (fx= (init-bufs t 48 lio 15 64 0) 0)
+                                       (= (ffi-read-u64 lio 0) 281474976710656) (= (ffi-read-u64 lio 8) 1)
+                                       (fx= (init-bufs t 48 lio 16 64 0) 27)))
+                           (_ (progn (ffi-write-u64 lio 0 1) (ffi-write-u64 lio 8 18446744073709551615)))
+                           (wrap (and (fx= (init-bufs t 48 lio 16 64 18446744073709551615) 27)
+                                      (= (ffi-read-u64 lio 0) 1) (= (ffi-read-u64 lio 8) 18446744073709551615)))
+                           (_ (ffi-write-u64 lio 8 2))
+                           (fits (and (fx= (init-bufs t 48 lio 16 64 18446744073709551615) 0)
+                                      (= (ffi-read-u64 lio 0) 3))))
+                      (fx+ (check "init buffers short allowance slice" short)
+                           (check "init buffers mapped allowance wrap" (and wrap fits))))))))
+    (free-bufs ps)
+    fails))
+
+;; The plan reason clears the whole demand before it looks at anything else. A rejected call
+;; therefore hands back six zero words, not whatever the caller left in the buffer.
+(def- plan-reason-clear () -> i64 (!io !ffi)
+  (let* ((e (x-guarded 48)) (d (x-guarded 48)) (ps (list (cons d 48) (cons e 48)))
+         (fails (if (not (allocated ps)) (check "plan reason allocation" nil)
+                  (progn (ffi-memset e 255 48)
+                         (ffi-memset d 165 48)
+                         (let ((missing (and (fx= (plan-reason 0 e d) 1) (all-byte d 0 48 0))))
+                           (ffi-memset d 165 48)
+                           (check "plan reason demand clear"
+                                  (and missing (fx= (plan-reason e 0 d) 1) (all-byte d 0 48 0))))))))
+    (free-bufs ps)
+    fails))
+
+;; Thirteen distinct stats words ending flush against the guard. Open-level tests read only the
+;; first few fields, so a copy that stopped early would otherwise look exactly the same.
+(def- stats-words ((m int) (i i64)) -> i64 !ffi
+  (if (fx>= i 13) 0
+    (progn (ffi-write-u64 m (fx+ 3672 (fx* i 8)) (+ 1099511627776 i)) (stats-words m (fx+ i 1)))))
+
+;; Whether out holds the thirteen words stats-words wrote.
+(def- stats-match ((out int) (i i64)) -> bool !ffi
+  (or (fx>= i 13) (and (= (ffi-read-u64 out (fx* i 8)) (+ 1099511627776 i)) (stats-match out (fx+ i 1)))))
+
+;; The full stats copy, plus the null arguments that the C callers never pass.
+(def- stats-cases () -> i64 (!io !ffi)
+  (let* ((m (x-guarded 3776)) (out (x-guarded 104)) (ps (list (cons out 104) (cons m 3776)))
+         (fails (if (not (allocated ps)) (check "stats allocation" nil)
+                  (progn (ffi-memset m 165 3776)
+                         (stats-words m 0)
+                         (ffi-memset out 165 104)
+                         (let ((full (and (fx= (stats-get m out) 0) (stats-match out 0))))
+                           (ffi-memset out 165 104)
+                           (check "stats copy full record"
+                                  (and full (fx= (stats-get 0 out) 1) (all-byte out 0 104 165)
+                                       (fx= (stats-get m 0) 1))))))))
+    (free-bufs ps)
+    fails))
+
+;; The emulated argmax writes the index and value words of the control block and leaves the rest
+;; alone. The command tests read the token, which a wrong control offset would not disturb.
+(def- argmax-cases () -> i64 (!io !ffi)
+  (let* ((m (x-guarded 2328)) (meta (x-guarded 68)) (logits (x-guarded 12))
+         (ctrl (x-guarded 64)) (tok (x-guarded 4))
+         (ps (list (cons tok 4) (cons ctrl 64) (cons logits 12) (cons meta 68) (cons m 2328)))
+         (fails (if (not (allocated ps)) (check "argmax allocation" nil)
+                  (progn
+                    (ffi-memset m 0 2328)
+                    (ffi-memset meta 0 68)
+                    (ffi-write-ptr m 672 meta)
+                    (ffi-write-ptr m 2208 logits)
+                    (ffi-write-u64 m 2320 12)
+                    (ffi-write-i32 meta 64 3)
+                    (put-words logits (list (cons 0 2147483648) (cons 4 1065353216) (cons 8 1056964608)))
+                    (ffi-memset ctrl 165 64)
+                    (ffi-write-i32 tok 0 -1)
+                    (let* ((picked (and (fx= (sample-argmax m ctrl tok) 0) (fx= (ffi-read-i32 tok 0) 1)
+                                        (fx= (ffi-read-u32 ctrl 4) 1) (fx= (ffi-read-u32 ctrl 8) 1065353216)
+                                        (all-byte ctrl 0 4 165) (all-byte ctrl 12 64 165)))
+                           (_ (progn (ffi-write-i32 logits 8 2143289344) (ffi-memset ctrl 165 64)
+                                     (ffi-write-i32 tok 0 -1)))
+                           (bad (and (fx= (sample-argmax m ctrl tok) 5) (fx= (ffi-read-i32 tok 0) -1)
+                                     (all-byte ctrl 0 64 165))))
+                      (check "argmax control index" (and picked bad)))))))
+    (free-bufs ps)
+    fails))
+
+;; Every property runs even when an earlier one fails, so one build names all of its regressions.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((fails (+ (scalar-dot-cap) (scalar-returns) (gate-cases)
+                  (init-buf-cases) (plan-reason-clear) (stats-cases) (argmax-cases))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] scalar/meta adversarial: dot cap, row returns, unsigned gate wraps, full records") 0)
+      1)))
