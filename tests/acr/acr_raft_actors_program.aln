@@ -8,10 +8,12 @@
 ;;;   2. A follower that takes entries acknowledges exactly the ones that it was sent.
 ;;;   3. A leader is announced only in its own term, and a new term starts without a vote.
 ;;;   4. A confirmed write is committed, and a read returns the value after every write confirmed before it was asked.
+;;;   5. A leader whose store says that its log is closed leaves its office at the next tick, whatever the store says after that.
 ;;; What this process does not play is the router's own work: partitions, chaos settings and the leader cache (t35).
 
 (import acr_raft :as raft)
 (import acr_raft_wire :as rw)
+(import acr_raft_store :as rs)
 (import acr_raft_checks :as ck)
 
 ;; One message in flight.
@@ -315,6 +317,33 @@
       (and (raft/raft-majority m m) (not (raft/raft-majority (fx/ m 2) m)) (raft/raft-majority (fx+ (fx/ m 2) 1) m)
            (not (raft/raft-majority 3 m)) (raft/raft-majority m 3)))))
 
+;; A store that refuses one append after the other, with the reasons whys.
+(def- refusing-store ((whys (list str))) -> bool !actors
+  (or (null whys)
+      (recv-match ((rs/StoreAppend _ _ reply-to) (send reply-to (rs/StoreAck nil (car whys))) (refusing-store (cdr whys))) ((:after 5000) nil))))
+
+;; Role after a tick of a leader of three whose store has refused a write for each of whys. The tick comes behind the
+;; answers to all of them, since a replica drops the ticks that come while it waits for its store.
+(def- role-after ((whys (list str))) -> raft/RaftRole !actors
+  (let* ((me (self)) (vs (list 0 1 2)) (st (raft/raft-make-node 0 3 'leader 0 (list (raft/make-raftlogentry 3 1 (vec 'noop "" "" ""))) 1 0 0))
+         (rt (raft/make-raftnodert st 3 me (make-map) 0 1 (make-map) (make-map) 0 nil nil nil 0 0 nil vs vs 0 (spawn refusing-store (list whys)) 0)) (p (spawn raft/node-loop (list rt))))
+    (send-writes p whys) (send p (raft/NodeTick)) (send p (raft/NodeInspect me 99))
+    (let ((role (role-said))) (progn (send p (raft/NodeCrash me 98)) (send p (raft/NodeStop)) role))))
+(def- send-writes ((p (pid raft/RaftNodeMsg)) (whys (list str))) -> bool !actors
+  (or (null whys) (progn (send p (raft/NodeClient (self) 1 (raft/ClientWrite (vec 'put "k" "1" "")))) (ck/check "a refused write isn't confirmed" (refused-p)) (send-writes p (cdr whys)))))
+(def- refused-p () -> bool !actors
+  (recv-match ((raft/RaftReply _ res) (match res ((raft/ResBool ok) (not ok)) (_ nil))) ((:after 5000) nil)))
+(def- role-said () -> raft/RaftRole !actors
+  (recv-match
+    ((raft/RaftReply r res) (match res ((raft/ResState st) (if (null st) (error "raft FAIL: no state") (raft/raftnodestate-role st))) (_ (role-said))))
+    ((raft/RouterRpc _ _ _) (role-said)) ((raft/RouterRole _ _ _) (role-said)) ((:after 5000) (error "raft FAIL: a leader with a refusing store does not answer"))))
+(def- test-closed-log () -> bool !actors
+  (let ((closed (rs/raft-store-closed)))
+    (ck/check "a leader stays when its store refuses writes for another reason" (eq (role-after (list "the log is full" "store timeout")) 'leader))
+    (ck/check "a leader without a log leaves its office" (eq (role-after (list closed)) 'follower))
+    (ck/check "also when the store says something else after that" (eq (role-after (list closed "store timeout" "an entry is too long")) 'follower))
+    (ck/check "also when it has said something else before" (eq (role-after (list "store timeout" closed)) 'follower))))
+
 ;; Entry point: k schedules of len0 steps on n replicas, which reach at least the totals least, and the single cases.
 (def main ((n i64) (k i64) (len0 i64) (least (list i64))) -> i64 (!io !actors)
   (test-old-replies)
@@ -322,6 +351,7 @@
   (test-commit-bound)
   (test-committed-stays)
   (test-majority)
+  (test-closed-log)
   (let ((a (runs k n len0 (list 0 0 0 0 0 0))))
     (print (cat (str n) " replicas: leaders, commits, cut logs, snapshots, writes, reads = " (str a)))
     (ck/check "the schedules reach what the checks are about" (reach a least))
