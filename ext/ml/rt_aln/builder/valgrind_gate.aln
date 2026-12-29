@@ -437,12 +437,14 @@
 
   ;; Reads the reports until every process has ended, and returns the run without its output. A process whose parent has
   ;; ended becomes a child of the gate. So when the run has to stop, killing all children again and again, for at most 10
-  ;; seconds, reaches the processes of every group and session.
+  ;; seconds, reaches the processes of every group and session. The signalfd drain runs before reaping so a child that
+  ;; exits before or during the drain is always reaped before polling, and its SIGCHLD cannot be consumed between
+  ;; reaping and polling, which would lose the wakeup and sleep to the deadline.
   (def- follow ((w Watch) (parts (list str)) (rc i64) (stopped str) (deadline i64)) -> Run (!io !fs-ro !ffi !try)
     (let* ((part (read-part w)) (read (if (equal part "") parts (cons part parts)))
-           (left (reap w rc)) (signal (stop-signal w)) (now (sys-time-ns)) (late (and (cdr left) (fx>= now deadline)))
-           (why (cond ((not (equal stopped "")) stopped)
-                      ((fx> signal 0) (cat (by-signal) (str signal)))
+           (signal (stop-signal w)) (left (reap w rc)) (now (sys-time-ns)) (late (and (cdr left) (fx>= now deadline)))
+           (why (cond ((fx> signal 0) (cat (by-signal) (str signal)))
+                      ((not (equal stopped "")) stopped)
                       (late "time limit exceeded")
                       (t ""))))
       (cond

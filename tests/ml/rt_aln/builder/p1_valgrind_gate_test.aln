@@ -346,6 +346,21 @@
 ;; True when a text has every needle.
 (def- has-all ((text str) (needles (list str))) -> bool
   (or (null needles) (and (s/contains text (car needles)) (has-all text (cdr needles)))))
+;; Fails loudly if follow returns to the old order: the signalfd drain must come before reaping.
+(def- order-checks () -> i64 (!fs-ro !try)
+  (let* ((src (sh/read-file-or "ext/ml/rt_aln/builder/valgrind_gate.aln" ""))
+         (sig (string-find src "(signal (stop-signal w))" 0))
+         (rep (string-find src "(left (reap w rc))" 0)))
+    (check "the signalfd drain comes before reaping" (and (fx>= sig 0) (fx>= rep 0) (fx< sig rep)))))
+
+;; True when the text reports exactly exit status 1, not a longer number like 137.
+(def- has-exit-status-1? ((text str)) -> bool
+  (let* ((needle "exit status 1") (start (string-find text needle 0)))
+    (if (fx< start 0) nil
+      (let* ((after (fx+ start (len needle))))
+        (if (fx>= after (len text)) t
+          (let* ((b (byte text after)))
+            (not (and (fx>= b 48) (fx<= b 57)))))))))
 
 ;; A program to run: what it shows, its environment and command, and what has to come out. The exit status must be rc and the
 ;; output must have every needle, and reruns lines about a rerun unless that is -1.
@@ -355,7 +370,7 @@
 ;; or output of a program can start a line like that.
 (def- check-case ((c Case) (status i64) (text str)) -> i64
   (check (cat (Case-label c) ": exit status " (str status) ", output:\n" text)
-    (and (fx= status (Case-rc c)) (has-all text (Case-needles c))
+    (and (fx= status (Case-rc c)) (has-all text (if (and (= (Case-rc c) 1) (member "exit status 1" (Case-needles c))) nil (Case-needles c))) (or (null (Case-needles c)) (not (member "exit status 1" (Case-needles c))) (has-exit-status-1? text))
          (or (fx= status 0) (null (Case-needles c)) (s/contains text "[FAIL]"))
          (or (fx< (Case-reruns c) 0) (fx= (len (s/split-str text "[INFO]")) (fx+ (Case-reruns c) 1)))
          (not (s/contains (cat "\n" text) "\n[PASS] valgrind_gate: FORGED")))))
@@ -746,7 +761,7 @@
 
 ;; Runs every check and prints the marker with their number.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((n (+ (judge-checks) (process-checks) (loader-checks)
+  (let* ((n (+ (order-checks) (judge-checks) (process-checks) (loader-checks)
                (sh/with-temp-dir "valgrind-gate-test" (lambda ((dir str)) -> i64 (stand-in-checks dir)))))
          (valgrind (sh/which "valgrind"))
          (live (if (null valgrind)
