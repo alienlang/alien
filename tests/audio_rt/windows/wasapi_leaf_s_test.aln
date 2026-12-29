@@ -5,6 +5,7 @@
 ;;; Prints [SKIP] for a missing tool and 0 on pass.
 
 (import sh :as sh)
+(import audio_rt_pool_helpers :only (SubJob Out job pool-check))
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root find-qemu))
 (import bridges.leaf_suite_helpers :only (each host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! in-dir))
@@ -161,13 +162,32 @@
   (or (not (equal (first-diff (golden) (s/split-lines (s/trim out))) "")) (error (cat "[FAIL] wasapi_leaf_s_test: survived fault: " (at f 0)))))
 
 ;; Every leaf fault must build, run cleanly and change the trace.
-(def- kill-leaf-faults ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!fs !exec)
-  (each (lambda ((f (vec str))) -> bool
-          (let ((src (sh/path-join dir "fault.als")) (out (sh/path-join dir "fault")))
-            (write-file src (plant text f))
-            (compile-leaf root src tgt "-O2" out (cat out ".h"))
-            (check-killed f (trace dir cc (sh/path-join dir "shim.o") (cat out ".o") (sh/path-join dir "fault.bin")))))
-        (leaf-faults)))
+(def- kill-leaf-faults ((root str) (dir str) (cc str) (tgt str) (text str)) -> bool (!fs !fs-ro !exec !io !actors !try)
+  (let ((rows (leaf-faults))
+        (stem (lambda ((f (vec str))) -> str (sh/path-join dir (cat "fault-" (at f 0))))))
+    ;; Every mutant owns its source, MIR, header, object and executable in the enclosing temp directory.
+    (each (lambda ((f (vec str))) -> bool (progn (write-file (cat (stem f) ".als") (plant text f)) t)) rows)
+    (pool-check
+      (lambda ((f (vec str))) -> SubJob
+        (job (at f 0) (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir") tgt
+                                  (cat (stem f) ".als") (cat (stem f) ".o")
+                                  (append (list "--emit-mir" (cat (stem f) ".mir") "--emit-header" (cat (stem f) ".h"))
+                                          (if (equal tgt "x86-64-windows") nil (list "--hidden")))) nil))
+      (lambda ((f (vec str)) (r Out)) -> i64
+        (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] wasapi_leaf_s_test (compile " (sh/basename (cat (stem f) ".als"))
+                                         " for " tgt " -O2):\n" (at r 1) (at r 2))))) rows)
+    (pool-check
+      (lambda ((f (vec str))) -> SubJob
+        (job (at f 0) (append (list cc) (in-dir dir (list "driver.o" "gate.o" "fifo.o" "native.o" "core.o"))
+                             (list (sh/path-join dir "shim.o") (cat (stem f) ".o") "-lm" "-o" (cat (stem f) ".bin"))) nil))
+      (lambda ((f (vec str)) (r Out)) -> i64
+        (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] wasapi_leaf_s_test (link " (stem f) ".bin):\n" (at r 1) (at r 2))))) rows)
+    (pool-check
+      (lambda ((f (vec str))) -> SubJob (job (at f 0) (list (cat (stem f) ".bin")) nil))
+      (lambda ((f (vec str)) (r Out)) -> i64
+        (if (not (fx= (at r 0) 0)) (error (cat "[FAIL] wasapi_leaf_s_test (run " (stem f) ".bin):\n" (at r 1) (at r 2))) 0)
+        (check-killed f (at r 1)) 0) rows)
+    t))
 
 ;; Layout faults that move the gate, every COM slot the leaves read, and fields throughout the context.
 (def- layout-faults () -> (list (vec str))
@@ -285,7 +305,7 @@
   (compile-shim root dir cc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.c") (sh/path-join dir "shim_copies.o") (list "-D_WIN32")))
 
 ;; Trace the shim over the leaf object of each optimization level, then over the C copies, and plant the faults.
-(def- run-host ((root str) (dir str) (cc str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-host ((root str) (dir str) (cc str) (tgt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((bin (sh/path-join dir "trace")) (inc (sh/path-join root "ext/audio_rt/windows/adsp_wasapi.h")))
     (build-host root dir cc tgt)
     (each (lambda ((opt str)) -> bool
@@ -303,7 +323,7 @@
     t))
 
 ;; Audit every target first, then trace and plant faults where the host and compiler allow.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (repo-root)) (tgt (host-target nil)) (cc (or (find-tool "clang") (find-tool "gcc"))))
     (sh/with-temp-dir "adsp-wasapi-leaf"
       (lambda ((tmp str)) -> i64

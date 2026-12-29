@@ -5,9 +5,10 @@
 
 (import audio_rt_host_helpers :only (compile-aa-duplex-leaf find-tool repo-root))
 (import sh :as sh)
+(import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
 (import str :as s)
 (import bridges.c_header_layout :as layout)
-(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd plant! plant-once all-p bad))
+(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd plant! plant-once all-p bad map-l))
 
 ;; Captures build failures distinctly from a rejected mutant.
 (def- command-ok ((cmd (list str))) -> bool (!io !exec)
@@ -114,7 +115,7 @@
           (bad (cat "[FAIL] duplex parity (" name ") exit " (str (at r 0)) ": " out (at r 2))))))))
 
 ;; Compile each altered source with the same verification as the unmodified leaf.
-(def- check-mutants ((root str) (dir str) (target str) (cc str) (src str) (pre str) (xs (list (list str)))) -> bool (!io !fs !exec)
+(def- check-race-mutants ((root str) (dir str) (target str) (cc str) (src str) (pre str) (xs (list (list str)))) -> bool (!io !fs !exec)
   (all-p
     (lambda ((m (list str))) -> bool
       (let ((path (sh/path-join dir "mutant.als")))
@@ -124,8 +125,65 @@
                    (check-run cc dir obj (car m) pre) nil))
           (bad (cat "[FAIL] nonunique mutation site: " (car m)))))) xs))
 
+;; Match the shared duplex compiler's ABI allowlist for both build and strict object replay.
+(def- duplex-options ((target str)) -> (list str)
+  (let ((allow (s/join-nonempty
+                    (list "adsp_s_sh_aa_dup_xrun_step:2:gpr:0"
+                          "adsp_s_sh_copy_u32:5:gpr:0" "adsp_s_sh_aa_dup_cap_finish:8:gpr:0"
+                          "adsp_s_sh_aa_dup_cap_disconn:5:gpr:0" "adsp_s_sh_deinterleave:4:gpr:0"
+                          "adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0"
+                          "adsp_s_sh_interleave:4:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0" "adsp_s_sh_aa_validate_cb:3:gpr:0"
+                          "adsp_s_sh_aa_dup_cb_gate:6:gpr:0" "adsp_s_sh_duplex_cfg_ok:5:gpr:0"
+                          "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_aa_dup_ctx_init:11:gpr:0") ",")))
+    (list "--target" target "--allow-fp-simd" "--allow-extern-leaf" allow)))
+
+;; Pool deterministic semantic oracles; race mutants retain their retry loop.
+(def- check-mutants ((root str) (dir str) (target str) (cc str) (src str) (pre str) (xs (list (list str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  ;; Keep lost-update stress runs serial, with all eight retries available to each plain-add mutant.
+  (if (not (equal pre "")) (check-race-mutants root dir target cc src pre xs)
+    (let ((folder (lambda ((m (list str))) -> str (sh/path-join dir (cat "mutant-" (car m))))))
+      ;; Prepare private sources before verified builds, preserving the shared ABI allowlist and strict object check.
+      (map-l (lambda ((m (list str))) -> i64
+               (sh/mkdir-p (folder m))
+               (write-file (sh/path-join (folder m) "mutant.als")
+                 (or (plant-once src (cadr m) (nth 2 m))
+                     (error (cat "[FAIL] nonunique mutation site: " (car m))))) 0) xs)
+      (pool-check
+        (lambda ((m (list str))) -> SubJob
+          (job (car m) (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
+                               (duplex-options target)
+                               (list "--file" (sh/path-join (folder m) "mutant.als")
+                                     "--out-obj" (sh/path-join (folder m) "mutant.o")
+                                     "--emit-header" (sh/path-join (folder m) "adsp_aaudio_duplex_leaf_s.h")
+                                     "--emit-mir" (sh/path-join (folder m) "mutant.mir"))) nil))
+        (lambda ((m (list str)) (r Out)) -> i64
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex object build (" target "): " (at r 1) (at r 2))))) xs)
+      (pool-check
+        (lambda ((m (list str))) -> SubJob
+          (job (car m) (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv")
+                               (duplex-options target)
+                               (list "--air-file" (sh/path-join (folder m) "mutant.mir")
+                                     "--obj-file" (sh/path-join (folder m) "mutant.o"))) nil))
+        (lambda ((m (list str)) (r Out)) -> i64
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex object audit (" target "): " (at r 1) (at r 2))))) xs)
+      (pool-check
+        (lambda ((m (list str))) -> SubJob
+          (job (car m) (list cc (sh/path-join dir "driver.o") (sh/path-join dir "shim.o")
+                               (sh/path-join dir "race.o") (sh/path-join (folder m) "mutant.o")
+                               "-pthread" "-o" (sh/path-join (folder m) "duplex_compare")) nil))
+        (lambda ((m (list str)) (r Out)) -> i64
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex parity (" (car m) ") link: " (at r 1) (at r 2))))) xs)
+      (let ((done (pool-by-label "duplex semantic mutants"
+                    (map-l (lambda ((m (list str))) -> Job
+                             (cons (car m) (list (sh/path-join (folder m) "duplex_compare")))) xs) nil)))
+        (all-p (lambda ((m (list str))) -> bool
+                 (let ((r (result-of done (car m))))
+                   (if (and (fx= (at r 0) 1) (s/starts-with (at r 1) (cat pre "MISMATCH ")))
+                     (progn (print (cat "[KILLED] " (car m) " " (s/trim (sub (at r 1) (len pre) (len (at r 1)))))) t)
+                     (bad (cat "[FAIL] duplex parity (" (car m) ") exit " (str (at r 0)) ": " (at r 1) (at r 2)))))) xs)))))
+
 ;; Audit both Linux targets and execute differential and mutation cases on the host.
-(def- run-in ((root str) (dir str) (host str) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-in ((root str) (dir str) (host str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((leaf (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als"))
          (shim (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
          (driver (sh/path-join root "tests/audio_rt/bridges/aaudio_duplex_leaf_driver.aln"))
@@ -306,8 +364,10 @@
     nil))
 
 ;; The compiled reference executes on a supported Linux host with a C linker.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((target (host-target nil)) (cc (find-tool "cc")))
     (cond ((or (equal target "") (null cc))
            (print "[SKIP] aaudio_duplex_leaf_s_test: needs x86-64/AArch64 Linux and cc") 0)
-          (t (sh/with-temp-dir "aaudio-duplex" (lambda ((dir str)) -> i64 (run-in (repo-root) dir target cc)))))))
+          (t (sh/with-temp-dir "aaudio-duplex" (lambda ((dir str)) -> i64
+                 (let ((rc (run-in (repo-root) dir target cc)))
+                   (if (fx= rc 0) 0 (error "[FAIL] aaudio_duplex_leaf_s_test: nonzero suite result")))))))))

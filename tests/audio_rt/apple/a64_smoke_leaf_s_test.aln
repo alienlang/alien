@@ -7,6 +7,7 @@
 (import apple.macho_audit :as ma)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 (import sh :as sh)
+(import audio_rt_pool_helpers :only (SubJob Out job pool-check))
 (import str :as s)
 (import bridges.leaf_suite_helpers :only (host-target minos alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant-once all-p map-l fold-l bad))
 
@@ -152,13 +153,46 @@
     (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (str (len rows)) " " what "s caught")) 0) 1))
 
 ;; Require a semantic failure from every planted fault; a build failure or a crash does not count.
-(def- kill-faults ((root str) (dir str) (cc str) (target str) (source str)) -> i64 (!exec !io !fs)
-  (let ((src (sh/path-join dir "fault.aln")) (obj (sh/path-join dir "fault.o")))
-    (all-caught? cc dir "planted fault" (faults)
-      (lambda ((row (vec str))) -> (? str)
-        (if-some (changed (plant-once source (at row 1) (at row 2)))
-          (progn (write-file src changed) (if (compile-leaf root dir target src obj nil) obj nil)) nil))
-      (lambda ((out str)) -> bool (s/starts-with out "FAIL ")))))
+(def- kill-faults ((root str) (dir str) (cc str) (target str) (source str)) -> i64 (!exec !io !fs !fs-ro !actors !try)
+  (let ((rows (faults))
+        (folder (lambda ((row (vec str))) -> str (sh/path-join dir (cat "fault-" (at row 0)))))
+        (obj (lambda ((row (vec str))) -> str (sh/path-join dir (cat "fault-" (at row 0) "/fault.o"))))
+        (bin (lambda ((row (vec str))) -> str (sh/path-join dir (cat "fault-" (at row 0) "/driver")))))
+    ;; Private headers and MIR prevent concurrent mutants from overwriting another row's build.
+    (map-l (lambda ((row (vec str))) -> i64
+             (sh/mkdir-p (folder row))
+             (write-file (sh/path-join (folder row) "fault.aln")
+               (or (plant-once source (at row 1) (at row 2))
+                   (error (cat "[FAIL] planted fault must have one site and compile: " (at row 0))))) 0) rows)
+    (pool-check
+      (lambda ((row (vec str))) -> SubJob
+        (job (at row 0) (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir") target
+                                    (sh/path-join (folder row) "fault.aln") (obj row)
+                                    (append (list "--emit-mir" (cat (obj row) ".mir") "--emit-header"
+                                                  (sh/path-join (folder row) "a64_smoke_s.h") "--emit-struct-defs")
+                                            (minos target))) nil))
+      (lambda ((row (vec str)) (r Out)) -> i64
+        (if (= (at r 0) 0) 0
+          (error (cat "[FAIL] planted fault must have one site and compile: " (at row 0) "\n" (at r 1) (at r 2))))) rows)
+    (pool-check
+      (lambda ((row (vec str))) -> SubJob
+        (job (at row 0) (verify-obj-cmd root (list "--allow-fp-simd") target (cat (obj row) ".mir") (obj row) (minos target)) nil))
+      (lambda ((row (vec str)) (r Out)) -> i64
+        (if (= (at r 0) 0) 0
+          (error (cat "[FAIL] planted fault must have one site and compile: " (at row 0) "\n" (at r 1) (at r 2))))) rows)
+    (pool-check
+      (lambda ((row (vec str))) -> SubJob
+        (job (at row 0) (list cc (sh/path-join dir "driver.o") (sh/path-join dir "probe.o") (obj row)
+                            "-rdynamic" "-ldl" "-lm" "-o" (bin row)) nil))
+      (lambda ((row (vec str)) (r Out)) -> i64
+        (if (= (at r 0) 0) 0 (error (cat "[FAIL] planted fault not caught: " (at row 0) " link failed\n" (at r 1) (at r 2))))) rows)
+    (pool-check
+      (lambda ((row (vec str))) -> SubJob (job (at row 0) (list (bin row)) nil))
+      (lambda ((row (vec str)) (r Out)) -> i64
+        (if (and (= (at r 0) 1) (s/starts-with (at r 1) "FAIL ")) 0
+          (error (cat "[FAIL] planted fault not caught: " (at row 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))) rows)
+    (print (cat "[OK] a64_smoke_leaf_s_test: " (str (len rows)) " planted faults caught"))
+    0))
 
 ;; Plant one clearing instruction per callee-saved register and require the probe's own failure.
 (def- kill-clobbers ((dir str) (cc str) (obj str) (code (vec str)) (rows (list (vec str)))) -> i64 (!exec !io !fs)
@@ -178,7 +212,7 @@
            (bad "[FAIL] --hidden changed the leaf code"))))
 
 ;; Run the driver against the production leaves, then against every fault and every register clobber.
-(def- check-host ((root str) (dir str) (cc str) (target str) (src str)) -> i64 (!exec !io !fs !fs-ro)
+(def- check-host ((root str) (dir str) (cc str) (target str) (src str)) -> i64 (!exec !io !fs !fs-ro !actors !try)
   (let ((obj (sh/path-join dir "host.o")) (x64 (s/starts-with target "x86-64")))
     (if (not (and (check-header cc (sh/path-join dir "a64_smoke_s.h"))
                   (compile-host-leaf root dir target src obj)
@@ -194,7 +228,7 @@
           (progn (print-err (cat "[FAIL] leaf differential rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) 1))))))
 
 ;; Audit every target, then run the differential and the planted faults where the host allows.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (repo-root))
          (src (sh/path-join root "tests/audio_rt/compiler/a64_smoke_s.aln"))
          (target (host-target t))

@@ -14,7 +14,7 @@
           "report_t_OFF_suffix 34"))
 
   ;; Export fread_unlocked from the probe executable so the preload's PLT can bind to it.
-  (def- check-wrappers ((root str) (cc str) (tdir str) (target str) (leaf str) (driver str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-wrappers ((root str) (cc str) (tdir str) (target str) (leaf str) (driver str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
            (arena (sh/path-join tdir "adsp_interpose_s.o"))
            (rs (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln") arena target
@@ -33,7 +33,7 @@
         0)))
 
   ;; Compile and audit both targets, then run parity and the mutants inside temp directory tdir.
-  (def run-in-tmp ((root str) (cc str) (target str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (def run-in-tmp ((root str) (cc str) (target str) (tdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln"))
            (obj (sh/path-join tdir "adsp_rt_interpose_leaf_s.o"))
            (a64-o (sh/path-join tdir "adsp_rt_interpose_leaf_s_a64.o"))

@@ -10,6 +10,7 @@
 ;;; independently for 0-ULP checks (`fused`: eval == x64 C11 == qemu-aarch64 NEON; `unfused`: eval == node wasm32).
 (import result :as res)
 (import sh :as sh)
+(import audio_rt_pool_helpers :only (SubJob Out job pool-check))
 (import str :as s)
 (import audio_rt.ir :as ir)
 (import audio_rt.f32_exact :as fe)
@@ -21,6 +22,7 @@
 (import audio_rt.emit_a64 :as ea)
 (import audio_rt.obj_elf :as oe)
 (import audio_rt_test_helpers :only (hex32))
+(import bridges.leaf_suite_helpers :only (map-l))
 (import audio_rt_host_helpers :only (find-qemu find-root-at check-clang-layouts))
 
 ;; Xorshift32 PRNG step (deterministic seed).
@@ -340,18 +342,25 @@
       (progn (print-err (cat "[FAIL] " label ": rc=" (str (at r 0)) " " (at r 2))) 1))))
 
 ;; Compile the emitted C11 kernels and exercise the shared driver on the x86-64 host.
-(def- check-c11 ((root str) (tdir str) (fpath str) (cc str) (n i64) (gen FuzzGen)) -> i64 (!io !fs !exec)
+(def- check-c11 ((root str) (tdir str) (fpath str) (cc str) (n i64) (gen FuzzGen)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((drv (sh/path-join tdir "driver-x64.o"))
         (asm (sh/path-join tdir "x64.s"))
         (exe (sh/path-join tdir "bx")))
     (write-file asm (boundary-source nil n))
     (if (not (fx= (compile-driver root "x86-64-linux" fpath drv) 0)) 1
-      (let ((r (sh/exec-cmd
-                 (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" asm drv)
-                         (append (fuzzgen-c11 gen) (list "-o" exe))) "")))
+      (progn
+        ;; Compile each independent kernel with the original floating-point flags before the shared link.
+        (pool-check
+          (lambda ((cf str)) -> SubJob
+            (job cf (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" "-c" cf "-o" (cat cf ".o")) nil))
+          (lambda ((cf str) (r Out)) -> i64
+            (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] fuzz x64 C11 compile: " (at r 2))))) (fuzzgen-c11 gen))
+        (let ((r (sh/exec-cmd
+                   (append (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off" asm drv)
+                           (append (map-l (lambda ((cf str)) -> str (cat cf ".o")) (fuzzgen-c11 gen)) (list "-o" exe))) "")))
         (if (fx= (at r 0) 0)
           (run-native "fuzz-x64-c11" (list exe) (fuzzgen-wf gen))
-          (progn (print-err (cat "[FAIL] fuzz x64 C11 compile: " (at r 2))) 1))))))
+          (progn (print-err (cat "[FAIL] fuzz x64 C11 compile: " (at r 2))) 1)))))))
 
 ;; Link the direct AArch64 objects with Alien's freestanding linker and run the same driver under QEMU.
 (def- check-a64 ((root str) (tdir str) (fpath str) (cc str) (qemu str) (n i64) (gen FuzzGen)) -> i64 (!io !fs !fs-ro !exec)
@@ -385,9 +394,8 @@
       (progn (print-err (cat "[FAIL] fuzz event ABI: " (at r 2))) nil))))
 
 ;; Main entry point: runs IR generation + decoded audits unconditionally; probes each execution backend independently.
-(def main () -> i64 (!io !fs !fs-ro !exec)
+(def- run-in ((tdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((n 24)
-         (tdir (sh/mktemp-dir "adsp_fuzz_ir"))
          (gen (gen-all-loop 0 n 314159265 tdir nil nil nil nil))
          (root (find-root-at (sh/cwd) "tests/audio_rt/run_audio_rt_tests.aln"))
          (fpath (sh/path-join tdir "stimulus.bin"))
@@ -423,7 +431,6 @@
                      (if (not (fx= (at rw 0) 0))
                        (progn (print-err (cat "[FAIL] fuzz wasm32:\n" (at rw 2))) 1)
                        (cmp-lines "fuzz-wasm32" (s/split-lines (s/trim (at rw 1))) (fuzzgen-wu gen) 0)))))
-         (_ (sh/exec-cmd (list "rm" "-rf" tdir) ""))
          (rc (if (and (fx= r-c11 0) (fx= r-a64 0) (fx= r-wasm 0)) 0 1))
          (summary (cat "[OK] fuzz_ir_test: 24 randomized kernels (SFor/IMask/IClamp + adversarial + split 13+19) audited & 0-ULP on:"
                        " eval"
@@ -432,3 +439,7 @@
                        (if ran-wasm " wasm32-node(unfused)" ""))))
     (if (fx= rc 0) (print summary) nil)
     rc))
+
+;; Keep generated fixtures and pooled objects under one owner on success and raised errors.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "adsp_fuzz_ir" (lambda ((tdir str)) -> i64 (run-in tdir))))

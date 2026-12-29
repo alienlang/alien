@@ -2,6 +2,7 @@
 ;;; C-ABI parity, semantic mutants, and ELF/Mach-O symbol audits for the AUv3 wrapper leaf.
 
 (import sh :as sh)
+(import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
 (import str :as s)
 (import apple.core_leaf_suite :only (audit-elf))
 (import apple.macho_audit :as ma)
@@ -236,16 +237,42 @@
           (vec "missing event reserved field" " (reserved u8)" "" "missing C macro adspauevent_OFF_reserved"))))
 
 ;; Rebuild one source mutant per iteration in the private test directory.
-(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> i64 (!io !fs !exec)
-  (kill-count
-    (lambda ((mutant (vec str))) -> bool
-      (let ((path (sh/path-join dir "mutant.aln")))
-        (write-file path (plant source (at mutant 1) (at mutant 2)))
-        (let ((result (exercise root dir cc target path driver)))
-          (need! (and (= (at result 0) 42) (s/starts-with (at result 1) (vec-get-or mutant 3 "MISMATCH ")))
-                 (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at result 1) (at result 2)))
-          (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at result 1)) ")"))
-          t))) (mutations)))
+(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((rows (mutations))
+        (folder (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0)))))
+        (obj (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0) "/host.o"))))
+        (bin (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0) "/oracle")))))
+    ;; Separate headers, MIR and executables keep every mutant independent of its neighbors.
+    (each (lambda ((m (vec str))) -> bool
+            (progn (sh/mkdir-p (folder m))
+                   (write-file (sh/path-join (folder m) "mutant.aln") (plant source (at m 1) (at m 2))) t)) rows)
+    (pool-check
+      (lambda ((m (vec str))) -> SubJob
+        (job (at m 0) (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
+                                             (sh/path-join root "build/alien-ir-verify") "--hidden")
+                                  target (sh/path-join (folder m) "mutant.aln") (obj m)
+                                  (append (list "--emit-header" (sh/path-join (folder m) "adsp_auv3_objc_leaf_s.h")
+                                                "--emit-mir" (sh/path-join (folder m) "host.mir")) (minos target))) nil))
+      (lambda ((m (vec str)) (r Out)) -> i64
+        (need! (= (at r 0) 0) (cat "Mutant compile failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
+    (pool-check
+      (lambda ((m (vec str))) -> SubJob
+        (job (at m 0) (verify-obj-cmd root (list "--allow-fp-simd") target (sh/path-join (folder m) "host.mir") (obj m)
+                                    (minos target)) nil))
+      (lambda ((m (vec str)) (r Out)) -> i64
+        (need! (= (at r 0) 0) (cat "Mutant object audit failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
+    (pool-check
+      (lambda ((m (vec str))) -> SubJob (job (at m 0) (list cc driver (obj m) "-o" (bin m)) nil))
+      (lambda ((m (vec str)) (r Out)) -> i64
+        (need! (= (at r 0) 0) (cat "Mutant link failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
+    (let ((done (pool-by-label "AUv3 mutant runs"
+                  (map-l (lambda ((m (vec str))) -> Job (cons (at m 0) (list (bin m)))) rows) nil)))
+      (kill-count
+        (lambda ((m (vec str))) -> bool
+          (let ((result (result-of done (at m 0))))
+            (need! (and (= (at result 0) 42) (s/starts-with (at result 1) (vec-get-or m 3 "MISMATCH ")))
+                   (cat "Mutant failed to produce a semantic mismatch " (at m 0) "\n" (at result 1) (at result 2)))
+            (print (cat "[KILLED] " (at m 0) " (" (s/trim (at result 1)) ")")) t)) rows))))
 
 ;; Check the wrapper itself whenever an Apple SDK is present, header and assertions included.
 (def- check-wrapper ((root str) (dir str)) -> i64 (!io !exec)
@@ -260,7 +287,7 @@
         0))))
 
 ;; Audit both Linux ELFs and the Apple Mach-O objects, then run the native differential.
-(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((source (sh/path-join root "ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln"))
          (driver (sh/path-join dir "oracle.o"))
          (portable (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))
@@ -295,7 +322,7 @@
         0))))
 
 ;; The audio runner supplies the checkout when running from a temporary directory.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) "."))) (target (host-target t)) (cc (sh/which "cc")))
     (cond ((equal target "") (print "[SKIP] auv3_objc_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
           ((null cc) (print "[SKIP] auv3_objc_leaf_s_test: cc not found") 0)
