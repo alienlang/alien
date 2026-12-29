@@ -2317,10 +2317,6 @@
                 (t ""))))
     (if (equal err "") 0 (report-diags "Makefile test-multicore" (list err)))))
 
-;; How many lines of a workflow are exactly want, ignoring indentation.
-(def- yml-line-count ((lines (list str)) (want str) (n i64)) -> i64
-  (if (null lines) n (yml-line-count (cdr lines) want (if (equal (s/trim (car lines)) want) (fx+ n 1) n))))
-
 ;; Report a workflow line that is not there exactly once. A comment about a step is not the step.
 (def- check-yml-line ((rel str) (lines (list str)) (want str) (what str) (fails i64)) -> i64 !io
   (if (fx= (yml-line-count lines want 0) 1) fails

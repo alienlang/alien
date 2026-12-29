@@ -1039,12 +1039,6 @@
       i
       (sde-scan-ws-tok-end s (fx+ i 1) n)))
 
-  ;; Walks backward from end skipping spaces and tabs.
-  (def- sde-rskip-hws ((s str) (end i64)) -> i64
-    (if (and (fx> end 0) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9)))
-      (sde-rskip-hws s (fx- end 1))
-      end))
-
   ;; True when tok is a native tool target (`build/alien` or `build/alien-<name>`, excluding compiler and `.o`/`.a`/`.aln`).
   (def- sde-native-tool-tok-p ((tok str)) -> bool
     (let ((tl (len tok)))
