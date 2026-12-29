@@ -1,0 +1,68 @@
+;;; Hostile helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.hostile
+  (export g-hostile-counts g-hostile-scalars)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (body-of gone hdr head one one-cell one-row push-cell push-text push-words req req-code req-wire resp resp-code times u16 u32 u64 u8 with-crc))
+
+
+  ;; Group 4a: header, checksum, 60- and 61-bit integers, booleans, reals, text and column ids.
+  (def g-hostile-scalars () -> bool
+    (let* ((w (req-wire (sy/make-syncreq (hdr) (list (sy/ReqRoots))))) (body (body-of w))
+           ;; Body with other bytes from i on, and with an 8-byte field of the header replaced.
+           (patched (lambda ((i i64) (s str)) -> str (with-crc (cat (sub body 0 i) s (sub body (fx+ i (len s)) (len body))))))
+           (big (cat (u32 1) (u32 536870912))))
+      (and (f/want "wrong checksum" 2 (req-code (cat (sub w 0 20) (u8 255) (sub w 21 (len w)))))
+           (f/want "trailing byte" 4 (req-code (with-crc (cat body (u8 0)))))
+           (f/want "magic" 1 (req-code (patched 0 "XXXX")))
+           (f/want "version 2" 1 (req-code (with-crc (cat (head 2 1 0) (u16 0)))))
+           (f/want "a request is no response" 1 (resp-code w))
+           (f/want "request with a status" 1 (req-code (with-crc (cat (head 1 1 1) (u16 0)))))
+           (f/want "failed response with items" 6 (resp-code (with-crc (cat (head 1 2 1) (u16 1)))))
+           (f/want "unknown item" 5 (req-code (req (cat (u16 1) (u8 99)))))
+           ;; The top bits of a u60 are set, which a parser that masks them would miss.
+           (f/want "group over 60 bits" 1 (req-code (patched 8 big)))
+           (f/want "replica over 60 bits" 6 (req-code (req (cat (one 6) (u16 1) (u8 2) (u64 1) (u64 1) big (u8 0)))))
+           (f/want "digest over 60 bits" 6 (resp-code (resp (cat (u16 1) (u8 1) (u16 1) (u32 1) (u64 1) big (u64 0)))))
+           (f/want "group 0" 1 (req-code (patched 8 (u64 0)))) (f/want "pass 0" 1 (req-code (patched 48 (u64 0))))
+           (f/want "number 0" 1 (req-code (patched 56 (u64 0))))
+           (f/want "liveness 2" 6 (req-code (push-cell 2 1 (u8 0))))
+           (f/want "bool 2" 6 (req-code (push-cell 0 1 (cat (u8 1) (u8 2)))))
+           (f/want "integer over 61 bits" 6 (req-code (push-words 2 1 268435456)))
+           (f/want "integer under 61 bits" 6 (req-code (push-words 2 1 3758096384)))
+           (f/want "-0.0" 6 (req-code (push-words 3 0 2147483648))) (f/want "NaN" 6 (req-code (push-words 3 1 2146959360)))
+           (f/want "+Inf" 6 (req-code (push-words 3 0 2146435072))) (f/want "-Inf" 6 (req-code (push-words 3 0 4293918720)))
+           (f/want "invalid UTF-8" 6 (req-code (push-text 4 1 (u8 255))))
+           (f/want "bytes over 2.5 MiB" 7 (req-code (push-text 5 2621441 "")))
+           (f/want "bytes of 4 GiB" 7 (req-code (push-text 5 4294967295 "")))
+           (f/want "column 0" 8 (req-code (push-cell 0 0 (u8 0))))
+           (f/want "column twice" 8 (req-code (req (cat (one-cell 0 2) (gone 1) (gone 1)))))
+           (f/want "columns out of order" 8 (req-code (req (cat (one-cell 0 2) (gone 2) (gone 1))))))))
+
+  ;; Group 4b: prefixes, mixed keys, summaries, item and column counts, and the budgets of a whole message.
+  (def g-hostile-counts () -> bool
+    (let* ((root (cat (u8 0) (u64 0))) (dead (cat (u8 2) (u64 1) (u64 1) (u64 1) (u8 0)))
+           (rows (cat (u8 6) (u32 1) (u16 5001) (times 5001 dead)))
+           (rq (lambda ((name str) (want i64) (body str)) -> bool (f/want name want (req-code (req body)))))
+           (rs (lambda ((name str) (want i64) (body str)) -> bool (f/want name want (resp-code (resp body))))))
+      (and (rq "prefix of depth 17" 6 (cat (one 2) (u8 17) (u64 0)))
+           (rq "prefix with bits below its depth" 6 (cat (one 2) (u8 0) (u64 1)))
+           (rq "mixed key over 31 bits" 6 (cat (one 4) root (u8 1) (u32 2147483648) (u32 0)))
+           (rq "mixed key over 30 bits" 6 (cat (one 4) root (u8 1) (u32 0) (u32 1073741824)))
+           (rs "257 roots" 7 (cat (u16 1) (u8 1) (u16 257))) (rs "65 keys" 7 (cat (one 3) root (u8 0) (u16 65)))
+           (rs "65 rows-for entries" 7 (cat (one 5) (u8 0) (u16 65))) (rs "4,097 items" 7 (u16 4097))
+           (rq "row of 257 values" 7 (cat (one-row 2) (u8 1) (u16 257)))
+           (rs "retry of kind 0" 6 (cat (u16 1) (u8 7) (u8 0) (u32 1) root))
+           (rs "retry of kind 6" 6 (cat (u16 1) (u8 7) (u8 6) (u32 1) root))
+           (rs "10,001 rows pushed" 7 (cat (one 6) (u32 10001))) (rq "empty push" 7 (cat (one 6) (u16 0)))
+           (rq "no keys" 7 (cat (one 5) (u16 0)))
+           (rs "digest without rows" 6 (cat (u16 1) (u8 1) (u16 1) (u32 1) (u64 0) (u64 99) (u64 0)))
+           (rs "17 children" 7 (cat (one 2) root (u8 17))) (rs "too many keys, with one" 6 (cat (one 3) root (u8 1) (u16 1)))
+           (rq "row of 257 columns" 7 (one-cell 0 257))
+           (rq "65 times 64 keys" 7 (cat (u16 65) (times 65 (cat (u8 5) (u32 1) (u16 64) (f/copies 0 512)))))
+           (rq "2 times 5,001 rows" 7 (cat (u16 2) rows rows))
+           (f/want "row over 2.5 MiB" 7 (req-code (push-text 5 2621440 (f/copies 65 2621440))))
+           (f/want "frame over 3.5 MiB" 7 (req-code (f/copies 0 3670017))))))
+
+)

@@ -1,0 +1,61 @@
+;;; Entry source helpers for tagged_ptr_test.aln.
+
+(module tagged_ptr_cases.entry_source
+  (export driver-src-entry)
+
+
+
+  ;; Native driver entry source for each architecture.
+  (def driver-src-entry ((x86 bool)) -> str
+    (cat
+      ";; Run every check in order; returns the number of failures.\n"
+      (if x86
+        (cat
+          "(def- run-checks () -> i64 (!io !ffi !dyn)\n"
+          "  (if (not (and (install 11 \"ag_tbi_on_fault\")\n"
+          "                 (install 7 \"ag_tbi_on_fault\")\n"
+          "                 (install 5 \"ag_tbi_on_step\")))\n"
+          "      (error \"handler install\")\n"
+          "      (let ((buf (ffi-alloc-buf 256)))\n"
+          "        (let ((tp (+ buf (tag))))\n"
+          "          (let ((f (fx+ (check-arith buf tp)\n"
+          "                       (fx+ (check-p64 buf tp)\n"
+          "                            (fx+ (check-pu buf tp)\n"
+          "                                 (fx+ (check-adrs buf tp)\n"
+          "                                      (fx+ (check-adrs3 buf tp)\n"
+          "                                           (fx+ (check-sealed buf tp)\n"
+          "                                                (fx+ (check-table buf tp)\n"
+          "                                                     (fx+ (check-seal buf tp)\n"
+          "                                                          (fx+ (check-wipe buf tp)\n"
+          "                                                               (fx+ (check-codec buf tp)"
+          "          (fx+ (check-tscodec buf tp)\n"
+          "               (check-wipe-fork buf tp))))))))))))))\n"
+          "            (ffi-free-buf buf 256)\n"
+          "            f)))))\n")
+        (cat
+          "(def- run-checks () -> i64 (!io !ffi !dyn)\n"
+          "  (let ((buf (ffi-alloc-buf 256)))\n"
+          "    (let ((tp (+ buf (tag))))\n"
+          "      (let ((f (fx+ (check-arith buf tp)\n"
+          "                   (fx+ (check-p64 buf tp)\n"
+          "                        (fx+ (check-pu buf tp)\n"
+          "                             (fx+ (check-adrs buf tp)\n"
+          "                                  (fx+ (check-adrs3 buf tp)\n"
+          "                                       (fx+ (check-sealed buf tp)\n"
+          "                                            (fx+ (check-table buf tp)\n"
+          "                                                 (fx+ (check-seal buf tp)\n"
+          "                                                      (fx+ (check-wipe buf tp)\n"
+          "                                                           (fx+ (check-codec buf tp)"
+          "          (fx+ (check-tscodec buf tp)\n"
+          "               (check-wipe-fork buf tp))))))))))))))\n"
+          "        (ffi-free-buf buf 256)\n"
+          "        f))))\n"))
+      "\n"
+      ";; Entry point; 12 checks in total.\n"
+      "(def xa-cli-main () -> i64 (!io !ffi !dyn)\n"
+      "  (let ((fails (run-checks)))\n"
+      "    (if (fx= fails 0)\n"
+      "      (progn (print \"[PASS] tagged_ptr: 12 checks\") 0)\n"
+      "      (progn (print-err (cat \"[FAIL] tagged_ptr: \" (str fails) \" of 12 failures\")) 1))))\n"))
+
+)

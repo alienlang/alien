@@ -1,0 +1,43 @@
+;;; Responses helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.responses
+  (export g-responses)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (body-of child cuts-refused fp32 resp-code resp-wire to-resp u8 ver with-crc))
+
+
+  ;; Responses without items keep their status.
+  (def- statuses-kept ((h sy/SyncMsgHdr) (sts (list sy/SyncRespStatus))) -> bool
+    (or (null sts)
+        (let* ((w (resp-wire (sy/make-syncresp h (car sts) nil))) (back (to-resp w)) (c (sy/sync-resp-status-code (car sts))))
+          (and (f/chk (cat "status " (str c) ": same bytes again") (equal w (resp-wire back)))
+               (f/want "status" c (sy/sync-resp-status-code (sy/syncresp-status back)))
+               (f/chk "status without items" (null (sy/syncresp-items back)))
+               (statuses-kept h (cdr sts))))))
+
+  ;; Group 2: a response with every item, and every other status.
+  (def g-responses () -> bool
+    (let* ((h (sy/make-syncmsghdr 1 77 (fp32 66) 5 12)) (p1 (child 9)) (s0 (ft/fpsummary-empty))
+           (s1 (ft/make-fpsummary 3 (rg/make-rowdigest 111 222)))
+           (row (f/gran-dead -42 (ver 50000 1 3))) (mismatch (sy/RespSchemaMismatch (fp32 99)))
+           (cut (body-of (resp-wire (sy/make-syncresp h mismatch nil))))
+           (wire (resp-wire (sy/make-syncresp h (sy/RespOk)
+                   (list (sy/AnsRoots (list (cons 1 s1) (cons 2 s0))) (sy/AnsChildren 1 p1 (list s1 s0))
+                         (sy/AnsKeys 1 p1 nil (list (ft/make-leafentry (rg/mix-pk -42) -42 (rg/make-rowdigest 333 444))))
+                         (sy/AnsKeys 2 p1 t nil)
+                         (sy/AnsRows 1 p1 (list row) t) (sy/AnsRowsFor 1 (list (sy/SyncGotAbsent -1) (sy/SyncGotRow row)) nil)
+                         (sy/AnsPushOk 1 4) (sy/AnsRetry 4 1 p1)))))
+           (back (to-resp wire)))
+      (and (statuses-kept h (list (sy/RespBusy) (sy/RespUnavailable) (sy/RespNotMember) mismatch (sy/RespReadOnly)
+                                  (sy/RespProtocolError)
+                                  (sy/RespClockSkew) (sy/RespStorageFull) (sy/RespCapacityExceeded)))
+           (f/want "schema mismatch cut short" 3 (resp-code (with-crc (sub cut 0 80))))
+           (f/want "schema mismatch with a trailing byte" 4 (resp-code (with-crc (cat cut (u8 0)))))
+           (f/chk "response: same bytes again" (equal wire (resp-wire back)))
+           (f/want "response: items" 8 (len (sy/syncresp-items back)))
+           (cuts-refused "response" resp-code (body-of wire) 0))))
+
+)

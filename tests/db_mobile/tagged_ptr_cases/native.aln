@@ -1,0 +1,50 @@
+;;; Native helpers for tagged_ptr_test.aln.
+
+(module tagged_ptr_cases.native
+  (export check-wasm run-native)
+  (import sh :as sh)
+  (import str :as s)
+  (import tagged_ptr_cases.source :only (driver-src))
+  (import tagged_ptr_cases.compile :only (codec-obj leaf ok tbi-obj))
+
+
+  ;; Build the leaves, the shipped codec, the reference codec and the driver; link and run.
+  ;; The x86-64 TBI fault handlers compile only for x86-64-linux; aarch64 runs direct.
+  (def run-native ((root str) (wd str) (ld str) (crt str) (loader str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib"))
+           (exe (sh/path-join wd "tagged_ptr"))
+           (drv (sh/path-join wd "drv.o")) (core (sh/path-join wd "core_leaf.o"))
+           (store (sh/path-join wd "store_leaf.o")) (shell (sh/path-join wd "shell_leaf.o"))
+           (tbi (sh/path-join wd "tbi.o")) (ref (sh/path-join wd "ref.o"))
+           (codecs (sh/path-join wd "codecs.o"))
+           (drv-file (sh/path-join wd "driver.aln"))
+           (x86 (equal tgt "x86-64-linux")))
+      (write-file drv-file (driver-src x86))
+      (and (leaf root tgt "lib/db_mobile/adm_core_leaf_s.aln" core)
+           (leaf root tgt "lib/db_mobile/adm_store_leaf_s.aln" store)
+           (leaf root tgt "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" shell)
+           (if x86 (tbi-obj root tgt tbi) t)
+           (codec-obj root tgt codecs)
+           (ok "reference" (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                                 "--lib-dir" lib "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln") "--out-obj" ref))
+           (ok "driver" (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" lib "--file" drv-file "--out-obj" drv))
+           (ok "link" (append (list ld "-z" "noexecstack" "--dynamic-linker" loader "-L" crt "-E" "-o" exe
+                                    (sh/path-join crt "crt1.o") (sh/path-join crt "crti.o") drv core store shell)
+                              (if x86 (list tbi) nil)
+                              (list codecs ref
+                                    "-lm" "-lpthread" "-lc" (sh/path-join crt "crtn.o"))))
+           (let ((r (sh/exec-cmd (list exe) "")))
+             (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS] tagged_ptr: "))
+               (progn (print (s/trim (at r 1))) t)
+               (progn (print-err (cat "[FAIL] tagged_ptr driver rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))))
+
+  ;; The wasm32 object checks for the core and store leaves. The shell leaf uses
+  ;; MMIO forms unsupported on wasm32, so only those two leaves verify there.
+  (def check-wasm ((root str) (wd str)) -> bool (!io !exec)
+    (let* ((core (sh/path-join wd "wasm_core.o"))
+           (store (sh/path-join wd "wasm_store.o"))
+           (ok (and (leaf root "wasm32-none" "lib/db_mobile/adm_core_leaf_s.aln" core)
+                    (leaf root "wasm32-none" "lib/db_mobile/adm_store_leaf_s.aln" store))))
+      (if ok (progn (print "[OK] tagged_ptr wasm32 leaves verify") t) nil)))
+
+)

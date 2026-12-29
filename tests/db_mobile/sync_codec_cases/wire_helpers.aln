@@ -1,0 +1,68 @@
+;;; Wire helpers helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.wire_helpers
+  (export body-of child code cuts-refused fp32 gone hdr head one one-cell one-row push-cell push-text push-words req req-code req-wire resp resp-code resp-wire times to-req to-resp u16 u32 u64 u8 ver with-crc)
+  (import result :as res)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as sc)
+  (import sync_fixtures :as f)
+
+  ;; Error code of a codec call, 0 when it succeeds, and those of decoding a request and a response.
+  (def (code a) ((r (res/Result a sc/AdmcErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (sc/admc-err-code e))))
+  (def req-code ((frame str)) -> i64 (code (sc/admc-decode-req frame)))
+  (def resp-code ((frame str)) -> i64 (code (sc/admc-decode-resp frame)))
+
+  ;; Little-endian fields of a frame.
+  (def u8 ((v i64)) -> str (bytes-byte v))
+  (def u16 ((v i64)) -> str (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) v)))
+  (def u32 ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+  (def u64 ((v i64)) -> str (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) v)))
+
+  ;; Body with a valid checksum, and a frame without its checksum.
+  (def with-crc ((body str)) -> str (cat body (u32 (bytes-crc32c body 0 (len body)))))
+  (def body-of ((wire str)) -> str (sub wire 0 (fx- (len wire) 4)))
+
+  ;; A 32-byte fingerprint of one byte, the 64-byte header (group, pass and number 1), and whole frames with a valid checksum.
+  (def fp32 ((b i64)) -> str (f/copies b 32))
+  (def head ((ver i64) (kind i64) (status i64)) -> str
+    (cat "ADMC" (u8 ver) (u8 kind) (u16 status) (u64 1) (fp32 65) (u64 1) (u64 1)))
+  (def req ((body str)) -> str (with-crc (cat (head 1 1 0) body)))
+  (def resp ((body str)) -> str (with-crc (cat (head 1 2 0) body)))
+
+  ;; Start of a frame with one item: its kind and table 1; of a push of one row at key 1 and version (1,1); of a cell row.
+  (def one ((kind i64)) -> str (cat (u16 1) (u8 kind) (u32 1)))
+  (def one-row ((gran i64)) -> str (cat (one 6) (u16 1) (u8 gran) (u64 1) (u64 1) (u64 1)))
+  (def one-cell ((live i64) (cols i64)) -> str (cat (one-row 1) (u8 live) (u16 cols)))
+  ;; Erased column at version (1,1), and a push of one cell row whose only column has this value.
+  (def gone ((cid i64)) -> str (cat (u32 cid) (u64 1) (u64 1) (u8 0)))
+  (def push-cell ((live i64) (cid i64) (value str)) -> str (req (cat (one-cell live 1) (u32 cid) (u64 1) (u64 1) (u8 1) value)))
+  ;; The same for a live row and column 1: a scalar from its low and high words, and text or bytes of a claimed length.
+  (def push-words ((tag i64) (lo i64) (hi i64)) -> str (push-cell 0 1 (cat (u8 tag) (u32 lo) (u32 hi))))
+  (def push-text ((tag i64) (n i64) (s str)) -> str (push-cell 0 1 (cat (u8 tag) (u32 n) s)))
+
+  ;; Every proper prefix of a body, with a valid checksum once it holds a header, is refused.
+  (def cuts-refused ((name str) (decode (fn (str) i64)) (body str) (i i64)) -> bool
+    (or (fx>= i (len body))
+        (let ((part (sub body 0 i)))
+          (and (f/chk (cat name " cut at " (str i)) (not (fx= (decode (if (fx>= i 64) (with-crc part) part)) 0)))
+               (cuts-refused name decode body (fx+ i 1))))))
+
+  ;; Version at (ms, counter), child prefix of the root, and headers.
+  (def ver ((ms i64) (counter i64) (rid i64)) -> rg/RegVer
+    (rg/make-regver (f/must "clock" (rg/hlc-pack (rg/make-hlc ms counter))) rid))
+  (def child ((nib i64)) -> ft/Prefix (f/must "child prefix" (ft/prefix-child (ft/prefix-root) nib)))
+  (def hdr () -> sy/SyncMsgHdr (sy/make-syncmsghdr 1 1 (fp32 65) 1 1))
+
+  ;; Encoded message, which must encode.
+  (def req-wire ((r sy/SyncReq)) -> str (f/must "request encodes" (sc/admc-encode-req r)))
+  (def resp-wire ((r sy/SyncResp)) -> str (f/must "response encodes" (sc/admc-encode-resp r)))
+  (def to-req ((w str)) -> sy/SyncReq (f/must "request decodes" (sc/admc-decode-req w)))
+  (def to-resp ((w str)) -> sy/SyncResp (f/must "response decodes" (sc/admc-decode-resp w)))
+
+  ;; n copies of a short string.
+  (def times ((n i64) (s str)) -> str (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new (fx* n (len s))) s)
+                                                                            (len s) (fx* (fx- n 1) (len s)))))
+
+)

@@ -1,0 +1,75 @@
+;;; Encoding helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.encoding
+  (export g-encode-budgets g-encode-fields)
+  (import db.types :as dbt)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as sc)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (code hdr u8))
+
+
+  ;; Group 5a: the encoder checks every field of a request and response, also raw integers of 2^60 and more, which must give
+  ;; an error code and not overflow.
+  (def g-encode-fields () -> bool
+    (let* ((huge 1152921504606846976) (root (ft/prefix-root)) (vok (rg/make-regver 1 1))
+           (late (rg/make-regver (fxshl (rg/HLC-CEILING-MS) 16) 1))
+           (gone (lambda ((v rg/RegVer)) -> rg/CellReg (rg/make-cellreg v (rg/CellValErased))))
+           (ask (lambda ((name str) (want i64) (x sy/SyncReqItem)) -> bool
+                  (f/want name want (code (sc/admc-encode-req (sy/make-syncreq (hdr) (list x)))))))
+           (ans (lambda ((name str) (want i64) (x sy/SyncRespItem)) -> bool
+                  (f/want name want (code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) (list x)))))))
+           (cell (lambda ((name str) (want i64) (v rg/RegVer) (cols (map i64 rg/CellReg))) -> bool
+                   (ask name want (sy/ReqPush 1 (list (f/cell-row 1 v (rg/LiveAlive) cols))))))
+           (dead (lambda ((name str) (v rg/RegVer)) -> bool (ask name 6 (sy/ReqPush 1 (list (f/gran-dead 1 v))))))
+           (live (lambda ((name str) (x dbt/DbVal)) -> bool (ask name 6 (sy/ReqPush 1 (list (f/gran-row 1 vok (vec x))))))))
+      (and (ask "table over 32 bits, keys" 6 (sy/ReqKeys 4294967296 root))
+           (ask "table over 32 bits, children" 6 (sy/ReqChildren 4294967296 root))
+           (ask "prefix of depth 17" 6 (sy/ReqChildren 1 (ft/make-prefix 17 (rg/make-mixedkey 0 0))))
+           (cell "column over 32 bits" 8 vok (put (map) 4294967297 (gone vok)))
+           (cell "column of 2^60" 8 vok (put (map) huge (gone vok)))
+           (cell "column under -2^60" 8 vok (put (map) -1152921504606846977 (gone vok)))
+           (ask "key of 2^60" 6 (sy/ReqRowsFor 1 (list huge)))
+           (ask "key under -2^60" 6 (sy/ReqRowsFor 1 (list -1152921504606846977)))
+           (dead "replica of 2^60" (rg/make-regver 1 huge)) (dead "clock of 2^60" (rg/make-regver huge 1))
+           (ans "digest of 2^60" 6 (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 1 (rg/make-rowdigest huge 0))))))
+           (ask "mixed key of 2^60" 6 (sy/ReqRows 1 root t (rg/make-mixedkey huge 0)))
+           (ask "prefix key of 2^60" 6 (sy/ReqKeys 1 (ft/make-prefix 0 (rg/make-mixedkey huge 0))))
+           (dead "clock at its end" late) (dead "replica -1" (rg/make-regver 1 -1)) (cell "liveness clock at its end" 6 late (map))
+           (cell "column of replica -1" 6 vok (put (map) 1 (gone (rg/make-regver 1 -1))))
+           (cell "257 columns" 7 vok (erased 1 257 (gone vok) (map)))
+           (live "NaN" (dbt/DbReal (f64/ 0.0 0.0))) (live "+Inf" (dbt/DbReal (f64/ 1.0 0.0)))
+           (live "invalid UTF-8" (dbt/DbText (u8 255)))
+           (ans "digest without rows" 6 (sy/AnsRoots (list (cons 1 (ft/make-fpsummary 0 (rg/make-rowdigest 1 0))))))
+           (ask "mixed key over 31 bits" 6 (sy/ReqRows 1 root t (rg/make-mixedkey 2147483648 0)))
+           (ans "leaf key over 31 bits" 6
+                (sy/AnsKeys 1 root nil (list (ft/make-leafentry (rg/make-mixedkey 2147483648 0) 1 (rg/rowdigest-zero))))))))
+
+  ;; Columns i..n, all with register r.
+  (def- erased ((i i64) (n i64) (r rg/CellReg) (acc (map i64 rg/CellReg))) -> (map i64 rg/CellReg)
+    (if (fx> i n) acc (erased (fx+ i 1) n r (put acc i r))))
+
+  ;; Group 5b: the budgets of a whole message. The large row shares one 2.5 MiB value 32 times, so it has to be refused
+  ;; before any of its 80 MiB are written.
+  (def g-encode-budgets () -> bool
+    (let* ((root (ft/prefix-root)) (vok (rg/make-regver 1 1))
+           (many (f/tabulate 1 5001 (lambda ((_i i64)) -> sy/SyncRow (f/gran-dead 1 vok))))
+           (large (f/gran-row 1 vok (vec-make 32 (dbt/DbBytes (f/copies 66 2621440)))))
+           (bad (f/gran-dead 1 (rg/make-regver 1 1152921504606846976)))
+           (keys (sy/ReqRowsFor 1 (f/tabulate 1 64 (lambda ((_i i64)) -> i64 1))))
+           (ask (lambda ((name str) (xs (list sy/SyncReqItem))) -> bool
+                  (f/want name 7 (code (sc/admc-encode-req (sy/make-syncreq (hdr) xs))))))
+           (ans (lambda ((name str) (want i64) (xs (list sy/SyncRespItem))) -> bool
+                  (f/want name want (code (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) xs)))))))
+      (and (ask "10,002 rows pushed" (list (sy/ReqPush 1 many) (sy/ReqPush 1 many)))
+           (ask "4,160 keys" (f/tabulate 1 65 (lambda ((_i i64)) -> sy/SyncReqItem keys)))
+           (ask "80 MiB row pushed" (list (sy/ReqPush 1 (list large))))
+           (ans "80 MiB row" 7 (list (sy/AnsRows 1 root (list large) nil)))
+           (ans "10,002 rows" 7 (list (sy/AnsRows 1 root many nil) (sy/AnsRows 1 root many nil)))
+           (ans "row with a bad version" 6 (list (sy/AnsRows 1 root (list bad) nil)))
+           (ans "80 MiB rows-for entry" 7 (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow large)) nil)))
+           (ans "rows-for entry with a bad version" 6 (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow bad)) nil))))))
+
+)

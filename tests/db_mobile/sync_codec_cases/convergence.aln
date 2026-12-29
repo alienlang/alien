@@ -1,0 +1,59 @@
+;;; Convergence helpers for sync_codec_test.aln.
+
+(module sync_codec_cases.convergence
+  (export g-over-wire)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync_tree :as ft)
+  (import db_mobile.sync :as sy)
+  (import sync_fixtures :as f)
+  (import sync_codec_cases.wire_helpers :only (req-wire resp-wire to-req to-resp))
+
+
+  ;; Run a pass from a to b, every message encoded and decoded: both replicas when it is done.
+  (def- over-wire ((a sy/SyncReplica) (b sy/SyncReplica) (st sy/PassStep) (pt i64) (steps i64)) -> (pair sy/SyncReplica
+                                                                                                         sy/SyncReplica)
+    (match st
+      ((sy/PassSendReq pass rq a1 _)
+       (let* ((rr (sy/sync-respond b (to-req (req-wire rq)) pt 10000)) (rsp (sy/respondresult-resp rr)))
+         (if (or (null rsp) (fx<= steps 0))
+           (error "FAIL: the pass does not finish")
+           (over-wire a1 (sy/respondresult-replica rr) (sy/sync-pass-on-resp a1 pass "p" (to-resp (resp-wire rsp)) pt) (fx+ pt 10)
+                      (fx- steps 1)))))
+      ((sy/PassDone _ a1 _) (cons a1 b))
+      (_ (error "FAIL: the pass stops"))))
+
+  ;; Write rows i..n to table 1 and rows -i..-n to table 2.
+  (def- seeded ((r sy/SyncReplica) (i i64) (n i64) (nm str) (pt i64)) -> sy/SyncReplica
+    (if (fx> i n) r
+      (let ((r1 (f/must "cell write" (sy/sync-local-upsert-cell r 1
+                                                                (dbt/make-dbrow i
+                                                                                (vec (dbt/DbInt i) (dbt/DbText nm)
+                                                                                     (dbt/DbReal (f64 i)))) pt))))
+        (seeded (f/must "row write" (sy/sync-local-upsert-row r1 2
+                                                              (dbt/make-dbrow (fx- 0 i)
+                                                                              (vec (dbt/DbInt (fx- 0 i)) (dbt/DbText nm)))
+                                                                              (fx+ pt 1)))
+                (fx+ i 1) n nm (fx+ pt 2)))))
+
+  ;; Group 3: 105 keys on two sides converge over the wire, and the size estimate covers a row of 9 integer columns.
+  (def g-over-wire () -> bool
+    (let* ((tbls (list (f/table 1 (val/SyncCell) (list 'str 'f64) 64) (f/table 2 (val/SyncRow) (list 'str) 64)))
+           (a (seeded (f/replica 101 888 tbls nil) 1 70 "alpha" 5000)) (b (seeded (f/replica 202 888 tbls nil) 35 105 "beta" 6000))
+           (e (over-wire a b (f/must "pass starts" (sy/sync-pass-start a "p" 1 80)) 7000 80))
+           (same (lambda ((tid i64)) -> bool
+                   (let ((sa (f/must "root" (sy/sync-replica-root-summary (car e) tid)))
+                         (sb (f/must "root" (sy/sync-replica-root-summary (cdr e) tid))))
+                     (and (f/want "rows of a" 105 (ft/fpsummary-count sa)) (f/want "rows of b" 105 (ft/fpsummary-count sb))
+                          (f/chk "equal digests" (rg/digest-eq (ft/fpsummary-xor sa) (ft/fpsummary-xor sb)))))))
+           (w0 (f/replica 301 999 (list (f/not-null-table 3 (val/SyncCell) (list 'i64 'i64 'i64 'i64 'i64 'i64 'i64 'i64) 0)) nil))
+           (w1 (f/must "wide write" (sy/sync-local-upsert-cell w0 3 (dbt/make-dbrow 1 (vec-make 9 (dbt/DbInt 1))) 5000)))
+           (row (sy/SyncRowCell (get (sy/synctable-cell-rows (get (sy/syncreplica-tables w1) 3)) 1)))
+           (wire (req-wire (sy/make-syncreq (sy/make-syncmsghdr 1 999 (sy/syncreplica-schema-fp w1) 1 1)
+                                            (list (sy/ReqPush 3 (list row)))))))
+      ;; The row is what is left of the wire without header 64, item count 2, push header 7 and checksum 4.
+      (and (f/chk "the estimate covers the row on the wire" (fx>= (sy/sync-row-est-bytes row) (fx- (len wire) 77))) (same 1)
+           (same 2))))
+
+)

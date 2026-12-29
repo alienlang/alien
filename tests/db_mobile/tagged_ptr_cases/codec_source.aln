@@ -1,0 +1,47 @@
+;;; Codec source helpers for tagged_ptr_test.aln.
+
+(module tagged_ptr_cases.codec_source
+  (export driver-src-codecs)
+
+
+
+  ;; Wipe and codec check source, in its original order.
+  (def driver-src-codecs () -> str
+    (cat
+      ";; wipe_aligned on both paths: start 8-aligned takes u64 stores.\n"
+      "(def- check-wipe ((buf int) (tp int)) -> i64 !ffi\n"
+      "  (progn (fill buf 64 165 0)\n"
+      "         (let ((r1 (leaf-wipe-al tp 64 tp))\n"
+      "               (m1 (bad-count buf 64 0 0 0)))\n"
+      "           (fill buf 64 165 0)\n"
+      "           (let ((r2 (leaf-wipe-al tp 64 (ffi-ptr-add tp 1)))\n"
+      "                 (m2 (bad-count buf 64 0 0 0)))\n"
+      "             (if (and (fx= r1 64) (fx= r2 64) (fx= m1 0) (fx= m2 0)) 0 1)))))\n"
+      "\n"
+      ";; Host codec: tagged ffi paths agree with the alias and the known crc.\n"
+      "(def- check-codec ((buf int) (tp int)) -> i64 !ffi\n"
+      "  (progn (ffi-write-bytes buf 256 \"../bad\")\n"
+      "         (ffi-write-u8 buf 6 0)\n"
+      "         (let ((bad (if (adm-raw-ok tp) 1 0)))\n"
+      "           (ffi-write-bytes buf 256 \"db-tagged-01\")\n"
+      "           (ffi-write-u8 buf 12 0)\n"
+      "           (if (and (fx= bad 0) (adm-raw-ok tp)\n"
+      "                    (= (adm-crc tp 12) 3781700814)\n"
+      "                    (= (adm-crc tp 12) (adm-crc buf 12)))\n"
+      "                0 1))))\n"
+      "\n"
+      ";; Shipped adm_codec_s: tagged slice crc and raw-name match the alias.\n"
+      "(def- check-tscodec ((buf int) (tp int)) -> i64 !ffi\n"
+      "  (progn (ffi-write-bytes buf 256 \"../bad\")\n"
+      "         (ffi-write-u8 buf 6 0)\n"
+      "         (let ((bad (tsc-raw tp)))\n"
+      "           (ffi-write-bytes buf 256 \"db-tagged-01\")\n"
+      "           (ffi-write-u8 buf 12 0)\n"
+      "           (if (and (fx= bad 0) (fx= (tsc-raw tp) 1)\n"
+      "                    (= (tsc-crc tp 12) 3781700814)\n"
+      "                    (= (tsc-crc tp 12) (tsc-crc buf 12)))\n"
+      "                0 1))))\n"
+      "\n"
+    ))
+
+)

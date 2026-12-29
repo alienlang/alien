@@ -1,0 +1,37 @@
+;;; Compile helpers for tagged_ptr_test.aln.
+
+(module tagged_ptr_cases.compile
+  (export codec-obj leaf ok tbi-obj)
+  (import sh :as sh)
+
+
+  ;; Run argv; print a failure under label and return whether it succeeded.
+  (def ok ((label str) (argv (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] tagged_ptr " label ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; Compile one alien-s leaf for tgt at -O2 with the verifier.
+  (def leaf ((root str) (tgt str) (file str) (obj str)) -> bool (!io !exec)
+    (ok (cat "leaf " file " " tgt)
+        (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--out-obj" obj "--file"
+              (sh/path-join root file))))
+
+  ;; Compile the x86-64 TBI emulation (static-mut, syscall, inline trap mode) for tgt.
+  ;; No --hidden: the handlers must stay visible so the driver can find them through dlsym.
+  (def tbi-obj ((root str) (tgt str) (obj str)) -> bool (!io !exec)
+    (ok (cat "tbi " tgt)
+        (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "-O2" "--allow-static-mut" "--allow-syscall"
+              "--trap-mode" "inline" "--verify-ir" "--out-obj" obj "--file"
+              (sh/path-join root "tests/game/android_tbi_s.aln"))))
+
+  ;; Compile the shipped adm_codec_s.als for tgt; prefixed tp_ so it links beside
+  ;; the host codec without duplicate adm_crc32c and adm_raw_name_valid symbols.
+  (def codec-obj ((root str) (tgt str) (obj str)) -> bool (!io !exec)
+    (ok (cat "codec " tgt)
+        (list (sh/path-join root "build/alien") "--hidden" "--target" tgt
+              "-O2" "--allow-static-mut" "--allow-crc32" "--verify-ir"
+              "--sym-prefix" "tp_" "--file"
+              (sh/path-join root "ext/db_mobile/core/adm_codec_s.als")
+              "--out-obj" obj)))
+
+)
