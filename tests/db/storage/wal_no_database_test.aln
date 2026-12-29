@@ -46,16 +46,19 @@
                   (alone root "wal.1.adbw" 36 "left") (refused root "wal.1.adbw" 37) (alone root "ckpt.1.adbc" 56 "left") (refused root "ckpt.1.adbc" 57) (alone root "wal.1.adbw" 0 "left")
                   (alone root "wal.1.adbw.tmp" 36 "left") (refused root "wal.1.adbw.tmp" 37) (alone root "ckpt.1.adbc.tmp" 56 "left") (refused root "ckpt.1.adbc.tmp" 57)
                   (refused root "wal.2.adbw" 0) (refused root "ckpt.10.adbc" 1) (refused root "WAL.2.ADBW" 1) (refused root "Ckpt.3.adbC" 1) (refused root "ckpt.2.adbc.tmp" 1) (refused root "wal.19.adbw.TMP" 1)
-                  (alone root "wal.01.adbw" 99 "free") (alone root "ckpt.0.adbc" 99 "free") (alone root "wal.2x.adbw" 99 "free") (alone root "wal..adbw" 99 "free") (alone root "wal.2.adbc" 99 "free") (alone root "my-wal.2.adbw" 99 "free") (alone root "wal.daily.adbw" 99 "free")
+                  (alone root "wal.01.adbw" 99 "free") (refused root "ckpt.0.adbc" 56) (refused root "wal.0.adbw" 0) (refused root "WAL.0.adbw.tmp" 1) (alone root "wal.00.adbw" 99 "free") (alone root "wal.2x.adbw" 99 "free") (alone root "wal..adbw" 99 "free") (alone root "wal.2.adbc" 99 "free") (alone root "my-wal.2.adbw" 99 "free") (alone root "wal.daily.adbw" 99 "free")
                   (alone root "wal." 99 "free") (alone root ".tmp" 99 "free") (alone root "wal.tmp" 99 "free") (alone root (cat "wal" (bytes-byte 14) "2" (bytes-byte 14) "adbw") 99 "free") (alone root "MANIFEST" 0 (there))
                   (asked root "log and checkpoint" (cat (file "wal.1.adbw" 99) " && " (file "ckpt.1.adbc" 99)) (lost (cat (q "wal.1.adbw") (q "ckpt.1.adbc"))))
                   (asked root "a file that can't be read" (cat (file "wal.1.adbw" 99) " && chmod 000 wal.1.adbw") (lost (q "wal.1.adbw")))
-                  (many root) (odd root "MANIFEST") (odd root "wal.1.adbw") (odd root "ckpt.1.adbc") (odd root "wal.2.adbw") (blind root "newfstatat" 1 5) (blind root "getdents64" 1 1)
+                  (many root) (mixed root) (odd root "MANIFEST") (odd root "wal.1.adbw") (odd root "ckpt.1.adbc") (odd root "wal.2.adbw") (blind root "newfstatat" 1 5) (blind root "getdents64" 1 1)
                   (asked root "a folder that is gone" "cd / && rmdir \"$1\"" "io: can't look at the files in DIR: errno=2"))))
 ;; Many later files: at most three are named, and the number of the others.
 (def- many ((root str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/many")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && cd \"$1\" && i=2; while [ $i -lt 502 ]; do : > wal.$i.adbw; i=$((i+1)); done; \"$0\" ask \"$1\"" (list d))) (o (nth 1 r)))
     (say "500 later files" (if (and (s/contains o ".adbw\" and 497 more\n") (fx= (count-in o ".adbw\"" 0 0) 3)) "" (cat "says " o)))))
+;; Files of epoch 1 and others together: three names in all, epoch 1 first.
+(def- mixed ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (asked root "seven files" (cat (file "wal.1.adbw" 99) " && " (file "ckpt.1.adbc" 99) " && " (file "wal.1.adbw.tmp" 99) " && " (file "ckpt.1.adbc.tmp" 99) " && touch wal.2.adbw wal.3.adbw wal.4.adbw") (lost (cat (q "wal.1.adbw") (q "ckpt.1.adbc") (q "wal.1.adbw.tmp") " and 4 more"))))
 (def- count-in ((x str) (p str) (i i64) (n i64)) -> i64 (let ((k (string-find x p i))) (if (fx< k 0) n (count-in x p (fx+ k 1) (fx+ n 1)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)

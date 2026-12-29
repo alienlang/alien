@@ -151,7 +151,7 @@
   ;; Never truncate or replace the lock inode.
   (def- lock-dir ((dir str)) -> i64 !fs
     (let ((fd (fd-open (cat dir "/LOCK") 70 420)))
-      (if (fx< fd 0) fd (let ((rc (fd-flock fd 6))) (if (fx= rc 0) fd (let ((_ (fd-close fd))) rc))))))
+      (if (fx< fd 0) fd (let* ((_o (wal/wal-owner-rw fd)) (rc (fd-flock fd 6))) (if (fx= rc 0) fd (let ((_ (fd-close fd))) rc))))))
 
   ;; Convert throwing pread to a recovery failure so callers release both fds.
   (def- read-at ((fd i64) (off i64) (n i64)) -> (? str) (!fs-ro !try)
@@ -237,7 +237,7 @@
   ;; creation never leaves a header-less log that would make every later create and open fail.
   (def- create-staged ((dir str) (lock i64) (slots i64) (mode WalFastMode)) -> (? WalFastLog) (!fs !fs-ro)
     (let* ((path (cat dir "/fast.adbw")) (tmp (cat dir "/fast.adbw.tmp"))
-           (_u (sys-unlink tmp)) (fd (fd-open tmp 78 420)))
+           (fd (wal/wal-open-new tmp -1)))
       (cond
         ((fx< fd 0) (let ((_ (fd-close lock))) nil))
         ((not (and (fx= (fd-pwrite fd (header 0 0) 0) 24) (fx= (fd-fdatasync fd) 0) (fx= (wal/wal-try-open tmp) 0) (sys-rename tmp path)))
