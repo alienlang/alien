@@ -51,7 +51,7 @@
   (:col label str :permit (create update) :expose t :validate ((length 1 8))))
 
 ;; Caller-keyed table (no :auto) for the <n>-pk-auto-p contrast.
-(sc/defschema Tag
+(sc/defschema Topic
   (:table-id 41)
   (:pk code i64 :expose t)
   (:col name str :permit (create) :expose t))
@@ -98,7 +98,7 @@
          (migs (list (mig/make-migrationdef 1 "markers" (crypto/sha256-hex "w8:markers:1")
                        (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (marker-schema))))
                      (mig/make-migrationdef 2 "tags" (crypto/sha256-hex "w8:tags:1")
-                       (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (tag-schema))))))
+                       (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx (topic-schema))))))
          (up (mig/migrate-up! (car ready) migs 1700000000))
          (_m (must "migrate" (res/result-map-err (cdr up) (lambda ((e core/RepoErr)) -> str (core/repo-err-msg e))))))
     (must "repo start" (res/result-map-err
@@ -297,7 +297,7 @@
          (none (marker-changeset-update-only old p nil))
          (bad-exp (marker-changeset-update-only old (permit-update (list (cons "expires-at" "x"))) (list "expires-at"))))
     (chk "pk-auto-p of an :auto t table" (marker-pk-auto-p))
-    (chk "pk-auto-p of a caller-keyed table" (not (tag-pk-auto-p)))
+    (chk "pk-auto-p of a caller-keyed table" (not (topic-pk-auto-p)))
     (chk "update-only skips unlisted validators and columns"
       (and (chg/cs-valid-p only-exp) (fx= (marker-expires-at (chg/cs-data only-exp)) 200)
            (equal (marker-label (chg/cs-data only-exp)) "") (fx= (chg/cs-expected-ver only-exp) 4)))

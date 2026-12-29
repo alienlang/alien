@@ -75,7 +75,7 @@
   (:col created-at i64 :permit (create) :expose t))
 
 ;; Step-up markers keyed by uid (Unix-seconds expiry), read by the fixture step-up callback.
-(sc/defschema Marker
+(sc/defschema Stepmark
   (:table-id 43)
   (:pk uid i64 :expose t)
   (:col expires-at i64 :permit (create) :expose t))
@@ -194,7 +194,7 @@
 
 ;; Routes: home, login and the console under /admin (POST reaches update for JSON clients). The GET .../delete route
 ;; deliberately misbinds destroy to a safe method, which the console must refuse with 405.
-(routes/defroutes app-routes ((d AppDeps))
+(routes/defroutes admin-routes ((d AppDeps))
   (:effects !io !actors)
   (:get "/" home)
   (:post "/login" login)
@@ -224,21 +224,21 @@
               (mig/make-migrationdef v n (crypto/sha256-hex (cat "w8-admin:" n))
                 (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx s))))))
     (list (funcall mk 1 "docs" (doc-schema)) (funcall mk 2 "plans" (plan-schema)) (funcall mk 3 "invites" (invite-schema))
-          (funcall mk 4 "markers" (marker-schema)) (AppAdmin-audit-migration 5) (funcall mk 6 "tags" (tag-schema)))))
+          (funcall mk 4 "markers" (stepmark-schema)) (AppAdmin-audit-migration 5) (funcall mk 6 "tags" (tag-schema)))))
 
 ;; Table metas (unique code on plans enforced, tag slug enforced unique outside defschema) and the audit table meta.
 (def- fixture-tables () -> (list mdl/TableMeta)
   (list (mdl/make-tablemeta (doc-schema) (doc-unique-cols) nil) (mdl/make-tablemeta (plan-schema) (plan-unique-cols) nil)
-        (mdl/make-tablemeta (invite-schema) nil nil) (mdl/make-tablemeta (marker-schema) nil nil) (AppAdmin-audit-meta)
+        (mdl/make-tablemeta (invite-schema) nil nil) (mdl/make-tablemeta (stepmark-schema) nil nil) (AppAdmin-audit-meta)
         (mdl/make-tablemeta (tag-schema) (list "slug") nil)))
 
 ;; Built routes.
 (def- fixture-routes () -> routes/MvcRoutes
-  (must "routes" (res/result-map-err (app-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
+  (must "routes" (res/result-map-err (admin-routes) (lambda ((e wt/WebErr)) -> str (wt/web-err-msg e)))))
 
 ;; The app action: the generated dispatcher over AppDeps.
 (def- fixture-action ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
-  (app-routes-dispatch (make-appdeps svc (marker-table-id)) id ctx))
+  (admin-routes-dispatch (make-appdeps svc (stepmark-table-id)) id ctx))
 
 ;; Write ops in one batch, returning the allocated ids.
 (def- wr ((repo mdl/MvcRepo) (ops (list mdl/RepoWriteOp))) -> (list i64) (!io !actors)
@@ -332,7 +332,7 @@
 
 ;; Live (or, with exp in the past, expired) step-up marker of uid.
 (def- set-marker ((repo mdl/MvcRepo) (uid i64) (exp i64)) -> bool (!io !actors)
-  (progn (wr repo (list (mdl/OpPutRow (marker-table-id) (marker->dbrow (make-marker uid exp 1)) 0))) t))
+  (progn (wr repo (list (mdl/OpPutRow (stepmark-table-id) (stepmark->dbrow (make-stepmark uid exp 1)) 0))) t))
 
 ;; Seed users: operators 10 (tenant 1), 11 (tenant 2), 12 (global), 13 (no tenant), 14 (tenant 3); member 20; markers.
 (def- seed-users ((repo mdl/MvcRepo)) -> bool (!io !actors)
@@ -476,8 +476,8 @@
 
 ;; Step-up pins of actor a's marker (incarnation 1) with OpAssertNotExpired on it.
 (def- marker-su ((a ac/AdminActor)) -> ac/AdminStepUp
-  (ac/StepUpPins (list (ac/make-adminpin (marker-table-id) (ac/adminactor-uid a) 1 -1 (dbt/DbNull)))
-    (list (ac/AdmAssert (marker-table-id) (ac/adminactor-uid a) 1))))
+  (ac/StepUpPins (list (ac/make-adminpin (stepmark-table-id) (ac/adminactor-uid a) 1 -1 (dbt/DbNull)))
+    (list (ac/AdmAssert (stepmark-table-id) (ac/adminactor-uid a) 1))))
 
 ;; Pure plan of an update of row pk (title or code fields) by actor a, through check, typed edit and finish.
 (def- plan-for ((repo mdl/MvcRepo) (name str) (a ac/AdminActor) (s ac/TenantScope) (pk i64) (fields (list (pair str str))))
@@ -537,7 +537,7 @@
       (chk "revoked operator (epoch bumped) 403" (fx= s6 403))
       (chk "audit untouched by refused batches" (fx= (audit-count repo) a0)))
     (let* ((d4 (put-doc repo 1 "replaced" (sentinel))) (p8 (plan-for repo "doc" op10 (ac/TenantOnly 1) d4 (list (cons "title" "replaced-2"))))
-           (_swap (wr repo (list (mdl/OpPutRow (marker-table-id) (marker->dbrow (make-marker 10 4000000000 2)) 0))))
+           (_swap (wr repo (list (mdl/OpPutRow (stepmark-table-id) (stepmark->dbrow (make-stepmark 10 4000000000 2)) 0))))
            (s8 (run-status repo p8)) (_back (set-marker repo 10 4000000000)))
       (chk "a replaced step-up marker fails pre (403, not 412)" (and (fx= s8 403) (equal (doc-title (doc-of repo d4)) "replaced"))))
     (let* ((d3 (put-doc repo 1 "no-step-up" (sentinel)))
@@ -555,7 +555,7 @@
          (exp-dup (put-form h op path (im 41 pa 1) (list (cons "u-code" "GB")) nil))
          (exp-ok (put-form h op path (im 41 pa 1) (list (cons "u-price" "15")) nil))
          (_live (set-marker repo 12 4000000000))
-         (_gone (wr repo (list (mdl/OpDelRow (marker-table-id) 12))))
+         (_gone (wr repo (list (mdl/OpDelRow (stepmark-table-id) 12))))
          (none (put-form h op path (im 41 pa 1) (list (cons "u-price" "15")) nil)) (a1 (audit-count repo))
          (_back (set-marker repo 12 4000000000))
          (ok (put-form h op path (im 41 pa 1) (list (cons "u-price" "15")) (jh))))
@@ -589,7 +589,7 @@
 
 ;; A refused step-up is 403 before the pk parse and any Writer read of the target (never 404 or 503).
 (def- test-stepup-first ((h app/MvcAppHandle) (repo mdl/MvcRepo)) -> bool (!io !actors !try !fs-ro !fs)
-  (let* ((op (login-as h 10)) (_gone (wr repo (list (mdl/OpDelRow (marker-table-id) 10))))
+  (let* ((op (login-as h 10)) (_gone (wr repo (list (mdl/OpDelRow (stepmark-table-id) 10))))
          (p0 (put-form h op "/admin/doc/0" "" (list (cons "u-title" "x")) nil))
          (pj (put-form h op "/admin/doc/0" "" nil (jh)))
          (dm (post h op "/admin/doc/999999" (list (cons "u-_method" "DELETE")) nil))

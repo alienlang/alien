@@ -191,10 +191,10 @@
 
 ;; Routes: home, login, scoped :live mounts, and parameterized /projects/:id :live mount.
 (rt/defroutes probe-routes ((deps AppDeps)) (:effects !io !actors !try !fs-ro !fs)
-  (:get "/" home :as home)
-  (:post "/login" login :as login)
-  (:scope "/w" (:live "/board" BoardLive :as board) (:live "/ctx" CtxLive :as ctxlive))
-  (:scope "/projects/:id" (:live "/view" ProjLive :as proj)))
+  (:get "/" home :as "home")
+  (:post "/login" login :as "login")
+  (:scope "/w" (:live "/board" BoardLive :as "board") (:live "/ctx" CtxLive :as ctxlive))
+  (:scope "/projects/:id" (:live "/view" ProjLive :as "proj")))
 
 ;; The channel MAC key.
 (def- key32 () -> str (crypto/sha256 "w8-live-acr-test-key"))

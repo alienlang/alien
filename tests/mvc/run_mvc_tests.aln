@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; From the checkout: make test-mvc, or build/alien-run --lib-dir lib tests/mvc/run_mvc_tests.aln.
 ;;; First every program is built, then every test runs, both in a pool of --jobs processes. Tests that only differ in the
-;;; entry function, the GC nursery size or the environment share one binary. Most ACR suites are also built together
-;;; (acr-group): they are modules of one program, so that the MVC, web, database and crypto libraries that all of them use
-;;; are compiled once instead of once per suite. Each test is still a process of its own with its own directory.
+;;; entry function, the GC nursery size or the environment share one binary. The ACR suites and one example are also built
+;;; together (acr-group): the suites are modules of one program, so that the MVC, web, database and crypto libraries that
+;;; all of them use are compiled once instead of once per suite. Each test is still a process of its own with its own
+;;; directory, and a group that does not compile fails every test in it.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -332,12 +333,6 @@
 (def- acr-test ((env runner) (dir str) (key str) (entry str) (c acr-case)) -> mvc-test
   (mk-test env dir key (vec (at c 2) 'ret42 "42") (at c 3) (list "--call" entry) (at c 4)))
 
-;; An ACR MVC suite built alone from its own file, as a program without a module around it.
-(def- acr-solo ((env runner) (dir str) (opt str) (c acr-case)) -> mvc-plan
-  (let ((key (cat (at c 0) opt)))
-    (cons (list (mk-build-timeout env dir key (list "--acr" "--strict-types" opt "--file" (cat "tests/mvc/" (at c 0) ".aln")) (at c 4)))
-          (list (acr-test env dir key (at c 1) c)))))
-
 ;; Entry functions of module name among cases, separated by spaces.
 (def- entries-of ((name str) (cases (list acr-case))) -> str
   (cond ((null cases) "")
@@ -347,30 +342,35 @@
 ;; Name of the function in a group that calls the entry function of a case.
 (def- group-entry ((c acr-case)) -> str (cat (at c 0) "-" (at c 1)))
 
-;; Stage the suites of cases as modules in root, and return the program that imports them and calls their entry functions.
-;; A copy is the unchanged text of the suite on the same lines, inside a module form.
-(def- group-source ((root str) (cases (list acr-case)) (all (list acr-case)) (seen (list str)) (imports str) (defs str)) -> str (!fs !fs-ro !try)
+;; Stage the suites of cases as modules in root, and return the program that imports them, contains the text host and calls
+;; their entry functions. A copy is the unchanged text of the suite on the same lines, inside a module form.
+(def- group-source ((root str) (host str) (cases (list acr-case)) (all (list acr-case)) (seen (list str)) (imports str) (defs str))
+    -> str (!fs !fs-ro !try)
   (if (null cases)
-    (cat imports defs)
+    (cat imports host defs)
     (let* ((c (car cases)) (name (at c 0)) (old (not (null (member name seen))))
            (_ (if old ""
                 (stage-source (sh/path-join root (cat name ".aln"))
                   (cat "(module " name " (export " (entries-of name all) ") "
                        (read-file (cat "tests/mvc/" name ".aln")) "\n)\n")))))
-      (group-source root (cdr cases) all (cons name seen)
+      (group-source root host (cdr cases) all (cons name seen)
         (if old imports (cat imports "(import " name " :as " name ")\n"))
         (cat defs "(def " (group-entry c) " () -> i64 (!io !actors !fs !fs-ro !exec !try) (" name "/" (at c 1) "))\n")))))
 
-;; ACR MVC suites built as the modules of one program. Names that the MVC macros generate are global, so two suites that
-;; define the same schema, controller or route table cannot be in one group; the compiler rejects that. Every group keeps
-;; the original 180-second build limit. The larger SaaS suite is built alone.
-(def- acr-group ((env runner) (dir str) (key str) (opt str) (cases (list acr-case))) -> mvc-plan (!fs !fs-ro !try)
+;; ACR MVC suites built as the modules of one program. The file host is the main program around them, exactly as it is when it
+;; is built alone, without a module around it; host-tests are its own tests, which run the same binary. Names that the MVC
+;; macros generate are global, so suites that define the same schema, controller, route table or route helper cannot be in
+;; one group, and the seven tables of defauth-tables are in kit/auth_tables.aln; the compiler rejects a name used twice.
+;; A program with an xa-cli-main ignores --call, so the SaaS and board examples can be neither a host nor a suite. A group has
+;; ten minutes to build, less than its suites had one by one.
+(def- acr-group ((env runner) (dir str) (key str) (opt str) (host str) (host-tests (list mvc-test)) (cases (list acr-case)))
+    -> mvc-plan (!fs !fs-ro !try)
   (let* ((root (sh/path-join dir (cat "src-" key)))
          (_ (if (sys-mkdir root) t (error (cat "Could not create temp dir: " root))))
-         (path (stage-source (sh/path-join root "group.aln") (group-source root cases cases nil "" ""))))
-    (cons (list (mk-build-timeout env dir key (list "--lib-dir" "tests/mvc" "--acr" "--strict-types" opt "--file" path)
-                    180))
-          (map-list (lambda ((c acr-case)) -> mvc-test (acr-test env dir key (group-entry c) c)) cases))))
+         (path (stage-source (sh/path-join root "group.aln") (group-source root (read-file host) cases cases nil "" ""))))
+    (cons (list (mk-build-timeout env dir key (list "--lib-dir" "tests/mvc" "--acr" "--strict-types" opt "--file" path) 600))
+          (append host-tests
+            (map-list (lambda ((c acr-case)) -> mvc-test (acr-test env dir key (group-entry c) c)) cases)))))
 
 ;; Build parallel negative compile-error jobs (each staged in its own file path for zero race).
 (def- mk-neg-jobs ((env runner) (dir str) (cases (list negative)) (idx i64) (acc (list mvc-job))) -> (list mvc-job) (!fs !try)
@@ -467,14 +467,15 @@
 (def- cli-parts () -> (list str)
   (list "core" "openapi-json" "openapi-ts" "openapi-aln" "openapi-collisions" "openapi-board" "openapi" "preview"))
 
-;; Build the jobs for the parts of tests/mvc/mvc_cli_test.aln.
-(def- mk-cli-jobs ((env runner)) -> (list mvc-test)
-  (map-list (lambda ((part str)) -> mvc-test
-              (cons "" (vec (vec (cat "mvc_cli_test " part) 'marker (cat "AlienMVC CLI " part ": all checks passed"))
-                            (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
-                                  "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln" "--part" part (str (len (cli-parts))))
-                            (thread-vars env) (at env 0) 905)))
-    (cli-parts)))
+;; Build the job for one part of tests/mvc/mvc_cli_test.aln.
+(def- mk-cli-job ((env runner) (part str)) -> mvc-job
+  (vec (vec (cat "mvc_cli_test " part) 'marker (cat "AlienMVC CLI " part ": all checks passed"))
+       (list (at env 1) "-k" "2" "900" (sh/path-join (at env 0) "build/alien-run")
+             "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln" "--part" part (str (len (cli-parts))))
+       (thread-vars env) (at env 0) 905))
+
+;; The parts that run in the first pool. They leave the expanded board app in the macro cache, where the other parts find it.
+(def- early-cli-parts () -> (list str) (list "core" "openapi-json"))
 
 ;; Build the job for tests/mvc/<name>.aln, a static check that prints [SKIP] instead of its marker when it cannot use the
 ;; verifier. make test-mvc always builds build/alien-ir-verify, so here such a skip is a failure.
@@ -592,50 +593,32 @@
                     (list (cons "mvc_gradual_test.aln -O1 (gradual, no --strict-types)" (list "--call" "main"))))
               (map-list (lambda ((x (pair str bool))) -> mvc-plan (pure-suite env dir (car x) "-O1" nil)) (pure-names)))))))))
 
-;; The ACR suites at -O2 with the longest tests.
-(def- acr-o2-long-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
-  (let ((loopback (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1"))))
-    (join-plans
-      (list
-        (acr-solo env dir "-O2" (acr-case-timeout dir "mvc_w65_saas_test" "-O2"
-          (append loopback (list (cons "ALIEN_MVC_PROD_SOURCE" (prod-source dir))
-                                 (cons "ALIEN_MVC_PROD_BINARY" (bin-path dir "saasprod")))) 360))
-        (acr-solo env dir "-O2" (acr-main dir "mvc_w8_auth_acr_test" "-O2" nil))
-        (acr-solo env dir "-O2" (acr-main dir "mvc_w7_ext_acr_test" "-O2" nil))
-        (acr-group env dir "acr-o2-admin" "-O2"
-          (acr-mains dir (list "fuzz_w7_mvc_adversarial_test" "mvc_w8_admin_acr_test") "-O2"))
-        ;; Keep foundations and auth apart so each retains headroom for its original combined compiler/runtime budget.
-        (acr-group env dir "acr-o2-foundations" "-O2"
-          (cons (vec "mvc_w8_foundations_test" "main-mbox" "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)"
-                     (list (cons "ALIEN_ACR_MAX_MBOX" "64")) 180)
-                (acr-mains dir (list "mvc_w8_foundations_test") "-O2")))
-        (acr-solo env dir "-O2" (acr-main dir "mvc_w8_live_acr_test" "-O2" nil))))))
-
-;; The other groups of ACR suites at -O2.
+;; The ACR suites at -O2, as modules of two programs: the SaaS suite, which runs its own binary again with --call main, and the
+;; example examples/mvc/alienmvc_live.aln. Two groups bound the memory of one compiler and can build side by side.
 (def- acr-o2-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
   (join-plans
     (list
-      (acr-group env dir "acr-o2-data" "-O2"
-        (cons (vec "mvc_stream_test" "main-mbox" "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)"
-                   (list (cons "ALIEN_ACR_MAX_MBOX" "256")) 180)
-              (acr-mains dir (list "mvc_p2a_test" "sync_http_test" "mvc_write_gate_acr_test" "mvc_stream_test" "mvc_w6_telemetry_acr_test"
-                                   "mvc_fullstack_test" "mvc_universal_test" "fuzz_mvc_adversarial_test" "mvc_p6_perf_test"
-                                   "mvc_cache_repo_acr_test") "-O2")))
-      (acr-solo env dir "-O2" (acr-main dir "mvc_w8_integrated_test" "-O2" nil))
-      (acr-solo env dir "-O2"
-        (acr-main dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1"))))
-      (acr-group env dir "acr-o2-net" "-O2"
-        (acr-mains dir (list "mvc_w6_transport_acr_test" "mvc_w6_storage_mail_acr_test" "fuzz_wave6_adversarial_test"
-                             "mvc_w75_range_head_test") "-O2")))))
-
-;; ACR programs that are built alone: an example, an application without a module around it, and the coop runtime.
-(def- acr-rest-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
-  (join-plans
-    (list
-      (suite env dir "example-live" (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln")
-        (list (cons "examples/mvc/alienmvc_live.aln -O2" (list "--call" "main"))))
-      (acr-solo env dir "-O2" (acr-main dir "mvc_w7_openapi_acr_test" "-O2" nil))
-      (acr-coop env dir))))
+      (acr-group env dir "acr-o2-app" "-O2" "tests/mvc/mvc_w65_saas_test.aln"
+        (list (acr-test env dir "acr-o2-app" "main"
+                (acr-case-timeout dir "mvc_w65_saas_test" "-O2"
+                  (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1") (cons "ALIEN_MVC_PROD_SOURCE" (prod-source dir))
+                        (cons "ALIEN_MVC_PROD_BINARY" (bin-path dir "saasprod"))) 360)))
+        (cons
+          (vec "mvc_stream_test" "main-mbox" "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)"
+               (list (cons "ALIEN_ACR_MAX_MBOX" "256")) 180)
+          (acr-mains dir (list "mvc_w7_ext_acr_test" "mvc_w7_openapi_acr_test" "fuzz_w7_mvc_adversarial_test" "mvc_p2a_test" "sync_http_test"
+                               "mvc_write_gate_acr_test" "mvc_stream_test" "mvc_w6_telemetry_acr_test" "mvc_fullstack_test"
+                               "mvc_universal_test" "fuzz_mvc_adversarial_test" "mvc_p6_perf_test" "mvc_cache_repo_acr_test"
+                               "mvc_w6_transport_acr_test" "mvc_w6_storage_mail_acr_test" "fuzz_wave6_adversarial_test"
+                               "mvc_w75_range_head_test") "-O2")))
+      (acr-group env dir "acr-o2-live" "-O2" "examples/mvc/alienmvc_live.aln"
+        (list (mk-test env dir "acr-o2-live" (vec "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42") nil (list "--call" "main") 180))
+        (append
+          (list (acr-main dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+                (vec "mvc_w8_foundations_test" "main-mbox" "mvc_w8_foundations_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=64)"
+                     (list (cons "ALIEN_ACR_MAX_MBOX" "64")) 180))
+          (acr-mains dir (list "mvc_w8_auth_acr_test" "mvc_w8_admin_acr_test" "mvc_w8_foundations_test" "mvc_w8_live_acr_test"
+                               "mvc_w8_integrated_test") "-O2"))))))
 
 ;; The telemetry suite on the cooperative ACR runtime at -O1 with one worker and small mailboxes.
 (def- acr-coop ((env runner) (dir str)) -> mvc-plan
@@ -645,19 +628,14 @@
                 (vec "mvc_w6_telemetry_acr_test main-cap64 --acr-coop -O1 (ALIEN_ACR_MAX_MBOX=64 W=1)" 'ret42 "42")
                 (list (cons "ALIEN_ACR_MAX_MBOX" "64") (cons "ALIEN_ACR_WORKERS" "1")) (list "--call" "main-cap64") 180))))
 
-;; ACR suites at -O1. The suites that acr-solo builds are whole programs without a module around them, like an application.
+;; The ACR suites at -O1, as modules of one program around the OpenAPI suite.
 (def- acr-o1-plan ((env runner) (dir str)) -> mvc-plan (!fs !fs-ro !try)
-  (join-plans
-    (list
-      (acr-solo env dir "-O1" (acr-main dir "mvc_w8_live_acr_test" "-O1" nil))
-      (acr-solo env dir "-O1" (acr-main dir "mvc_w7_ext_acr_test" "-O1" nil))
-      (acr-solo env dir "-O1" (acr-main dir "mvc_w8_integrated_test" "-O1" nil))
-      (acr-solo env dir "-O1" (acr-main dir "mvc_w7_openapi_acr_test" "-O1" nil))
-      (acr-group env dir "acr-o1-auth" "-O1" (acr-mains dir (list "mvc_w8_foundations_test" "mvc_w8_auth_acr_test") "-O1"))
-      (acr-group env dir "acr-o1-admin" "-O1" (acr-mains dir (list "mvc_w8_admin_acr_test" "fuzz_w7_mvc_adversarial_test") "-O1"))
-      (acr-group env dir "acr-o1-data" "-O1"
-        (cons (acr-main dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
-              (acr-mains dir (list "mvc_fullstack_test" "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test") "-O1"))))))
+  (acr-group env dir "acr-o1" "-O1" "tests/mvc/mvc_w7_openapi_acr_test.aln"
+    (list (acr-test env dir "acr-o1" "main" (acr-main dir "mvc_w7_openapi_acr_test" "-O1" nil)))
+    (cons (acr-main dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+          (acr-mains dir (list "mvc_w8_live_acr_test" "mvc_w7_ext_acr_test" "mvc_w8_integrated_test" "mvc_w8_foundations_test"
+                               "mvc_w8_auth_acr_test" "mvc_w8_admin_acr_test" "fuzz_w7_mvc_adversarial_test" "mvc_fullstack_test"
+                               "mvc_p6_perf_test" "mvc_cache_repo_acr_test" "mvc_w75_range_head_test") "-O1"))))
 
 ;; The AlienPic programs of every platform.
 (def- ap-plan ((env runner) (dir str)) -> mvc-plan !fs
@@ -692,10 +670,11 @@
     (if (not (fx= (at r 0) 0)) (error (cat "production fixture generation failed: " (at r 1) (at r 2))) nil)
     (mk-build env dir "saasprod" (list "--acr" "--strict-types" "-O2" "--file" (prod-source dir)))))
 
-;; The programs of the integration suites that run one after the other at the end.
-(def- serial-builds ((env runner) (dir str) (a64 bool)) -> (list mvc-job)
+;; The production fixture and the programs of the integration suites that run one after the other at the end.
+(def- serial-builds ((env runner) (dir str) (a64 bool)) -> (list mvc-job) (!io !fs !exec !try)
   (append
     (list (mk-build-timeout env dir "saas" (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_saas.aln") 360)
+          (prod-build env dir)
           (mk-build env dir "board" (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_board.aln"))
           (mk-build env dir "w7-gc-decode" (list "--caps" "none" "--strict-types" "-O2" "--file" "tests/mvc/mvc_w7_gc_decode_test.aln")))
     (if a64
@@ -711,27 +690,38 @@
         (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm obj
                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types" "--file" "lib/privacy/policy.aln" "--out-obj" obj)))))))
 
+;; The checks that start compilers, verifiers or the CLI on their own. The first ones run in the first pool beside the ACR
+;; builds, which need more memory; the others run with the tests. The jobs that may skip are all among those (checked-plan).
+(def- tool-plan ((env runner) (a64 bool)) -> mvc-plan
+  (let ((cli (lambda ((parts (list str))) -> (list mvc-job) (map-list (lambda ((part str)) -> mvc-job (mk-cli-job env part)) parts)))
+        (test (lambda ((job mvc-job)) -> mvc-test (cons "" job))))
+    (cons (append (funcall cli (early-cli-parts)) (list (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED")))
+          (append (map-list test (funcall cli (without (cli-parts) (early-cli-parts))))
+            (append (line-tests env a64)
+              (map-list test (list (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED")
+                                   (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED") (mk-livech-job env))))))))
+
+;; The elements of xs that are not in ys.
+(def- without ((xs (list str)) (ys (list str))) -> (list str)
+  (cond ((null xs) nil) ((not (null (member (car xs) ys))) (without (cdr xs) ys)) (t (cons (car xs) (without (cdr xs) ys)))))
+
 ;; Every program, compile check and test (full vs --fast). Within each of the two compile pools, long jobs start early to
 ;; minimize tail latency. compile-plan limits the number of memory-heavy ACR builds independently of the other jobs.
 (def- build-plan ((env runner) (dir str) (fast bool) (a64 bool)) -> mvc-plan (!io !exec !fs !fs-ro !try)
-  (let ((tools (if fast nil
-                 (append (mk-cli-jobs env) (append (line-tests env a64) (list (cons "" (mk-ct-job env "mvc_w8_live_grant_ct_test" "LIVE_GRANT_CT_PASSED"))
-                      (cons "" (mk-ct-job env "mvc_auth_session_ct_test" "AUTH_SESSION_CT_PASSED"))
-                      (cons "" (mk-ct-job env "mvc_stream_ct_test" "MVC_STREAM_CT_PASSED"))
-                      (cons "" (mk-livech-job env))))))))
-    (join-plans
-      (append
-        (list (cons (list (prod-build env dir)) nil) (acr-o2-long-plan env dir) (cons nil tools) (pure-plan env dir fast) (acr-o2-plan env dir)
-              (cons (compile-checks env dir) nil) (cons (serial-builds env dir a64) nil) (acr-rest-plan env dir) (ap-plan env dir))
-        (if fast nil (list (acr-o1-plan env dir)))))))
+  (join-plans
+    (append
+      (list (if fast (cons nil nil) (tool-plan env a64)) (acr-o2-plan env dir) (cons (serial-builds env dir a64) nil))
+      (append (if fast nil (list (acr-o1-plan env dir)))
+        (list (ap-plan env dir) (pure-plan env dir fast) (cons (compile-checks env dir) nil) (acr-coop env dir))))))
 
 ;; Number of jobs that are builds, added to n.
 (def- count-builds ((jobs (list mvc-job)) (n i64)) -> i64
   (if (null jobs) n (count-builds (cdr jobs) (if (eq (at (at (car jobs) 0) 1) 'build) (fx+ n 1) n))))
 
 ;; ACR builds use much more memory than pure suites or compile checks. Start at most two while the other pool runs.
-;; The first six include the SaaS suite and its fixture. Once those and the other pool finish, lend a third slot to the remaining ACR
-;; builds, instead of leaving the other CPUs idle. One monitored coordinator owns that pool; the total never exceeds jobs.
+;; The first four are the largest ones and the production fixture. If the other pool has finished by the time they have, the
+;; remaining ACR builds get its slots, at most three in all; if not, they keep the slots of this pool to the end. So both
+;; pools together never run more than jobs. One monitored coordinator owns the ACR pool.
 (data CompileEvent (Compiled (results (list mvc-res))) (CompileSlots (jobs i64)))
 
 (def- acr-build-p ((job mvc-job)) -> bool
@@ -752,9 +742,9 @@
 
 ;; Keep every early result, including failures, before borrowing slots for the remaining builds.
 (def- compile-acr ((parent (pid CompileEvent)) (jobs i64) (specs (list mvc-job))) -> bool (!io !fs-ro !exec !actors !try)
-  (let* ((early (sh/run-parallel jobs (first-builds 6 specs)))
-         (slots (recv-match ((CompileSlots n) n)))
-         (late (sh/run-parallel slots (later-builds 6 specs))))
+  (let* ((early (sh/run-parallel jobs (first-builds 4 specs)))
+         (slots (recv-match ((CompileSlots n) n) ((:after 0) jobs)))
+         (late (sh/run-parallel slots (later-builds 4 specs))))
     (send parent (Compiled (append early late))) t))
 
 (def- compile-plan ((jobs i64) (specs (list mvc-job))) -> (list mvc-res) (!io !fs-ro !exec !actors !try)
@@ -787,15 +777,19 @@
         ((equal (at (at (car results) 0) 0) key) (at (car results) 4))
         (t (build-ms (cdr results) key))))
 
-;; Preserve each native check's combined compiler/runtime budget. Charge its shared build conservatively in full.
+;; Number of tests that run the binary of build key.
+(def- users-of ((tests (list mvc-test)) (key str) (n i64)) -> i64
+  (if (null tests) n (users-of (cdr tests) key (if (equal (car (car tests)) key) (fx+ n 1) n))))
+
+;; Preserve each native check's combined compiler/runtime budget. The users of a shared build are charged equal parts of it.
 ;; SaaS also needs the production fixture: the two compile concurrently at four jobs, and sequentially below four.
 ;; Script drivers have no staged build; their existing timeout still covers both launcher compilation and execution.
-(def- runtime-job ((test mvc-test) (results (list mvc-res)) (jobs i64)) -> mvc-job
+(def- runtime-job ((test mvc-test) (users i64) (results (list mvc-res)) (jobs i64)) -> mvc-job
   (let* ((job (cdr test))
          (meta (at job 0)))
     (if (equal (car test) "")
       job
-      (let* ((suite-ms (build-ms results (car test)))
+      (let* ((suite-ms (fx/ (build-ms results (car test)) users))
              (prod-ms (if (s/starts-with (at meta 0) "mvc_w65_saas_test") (build-ms results "saasprod") 0))
              (ms
                (cond
@@ -811,10 +805,10 @@
                (at job 2) (at job 3) (fx+ secs 5)))))))
 
 ;; Runtime jobs of one tier, with the original dependency budget charged before dispatch.
-(def- runtime-jobs ((tests (list mvc-test)) (tier sym) (results (list mvc-res)) (jobs i64)) -> (list mvc-job)
+(def- runtime-jobs ((tests (list mvc-test)) (all (list mvc-test)) (tier sym) (results (list mvc-res)) (jobs i64)) -> (list mvc-job)
   (if (null tests) nil
-    (let ((rest (runtime-jobs (cdr tests) tier results jobs)))
-      (if (eq (test-tier (car tests)) tier) (cons (runtime-job (car tests) results jobs) rest) rest))))
+    (let ((test (car tests)) (rest (runtime-jobs (cdr tests) all tier results jobs)))
+      (if (eq (test-tier test) tier) (cons (runtime-job test (users-of all (car test) 0) results jobs) rest) rest))))
 
 ;; Split the results of the first pool: the builds by key, and those of the compile checks in order.
 (def- split-results ((results (list mvc-res)) (built build-map) (checks (list mvc-res))) -> (pair build-map (list mvc-res)) !io
@@ -885,8 +879,8 @@
              (par0 (report-par-mvc (cdr compiled) 0 0 0))
              (f0 (report-unbuilt (tests-with tests built nil) built nil (at par0 0)))
              (ready (tests-with tests built t))
-             (pool (runtime-jobs ready 'pool build-results jobs)) (waiting (runtime-jobs ready 'waiting build-results jobs))
-             (alone (runtime-jobs ready 'alone build-results jobs))
+             (pool (runtime-jobs ready tests 'pool build-results jobs)) (waiting (runtime-jobs ready tests 'waiting build-results jobs))
+             (alone (runtime-jobs ready tests 'alone build-results jobs))
              (_all (if (fx= (fx+ (len pool) (fx+ (len waiting) (len alone))) (len ready)) t (error "a test is in no tier, so it would not run")))
              (parallel (report-par-mvc (sh/run-parallel jobs pool) f0 (at par0 1) (at par0 2)))
              (waited (report-par-mvc (sh/run-parallel jobs waiting) (at parallel 0) (at parallel 1) (at parallel 2)))

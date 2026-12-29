@@ -1,0 +1,16 @@
+;;; tests/mvc/kit/auth_tables.aln -- the seven auth tables at ids 900..906, declared once for the auth suites.
+;;; defauth-tables gives its schemas fixed global names, so a program can expand it only once. The suites import this module
+;;; and can then be modules of one program (see acr-group in run_mvc_tests.aln).
+(module kit.auth_tables
+  (import mvc.auth_flows :as af)
+  (import mvc.migrate :as mig)
+  (import mvc.model :as mdl)
+  (export auth-migration auth-table-metas)
+
+  (af/defauth-tables AuthTables :base-table-id 900)
+
+  ;; The migration that creates the tables.
+  (def auth-migration ((version i64)) -> mig/MigrationDef (AuthTables-migration version))
+
+  ;; What a repository needs to know about the tables.
+  (def auth-table-metas () -> (list mdl/TableMeta) (AuthTables-table-metas)))
