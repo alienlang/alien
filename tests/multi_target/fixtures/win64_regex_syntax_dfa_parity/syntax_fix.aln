@@ -1,0 +1,302 @@
+;;; Regex syntax compiler parity probe: limits, sets, digits, errors and full Compiled fields.
+;;; Covers every exported symbol of regex_syntax with non-empty distinct payloads.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import regex_syntax :as sx)
+(import result :as r)
+(import str :as s)
+
+;; FNV-1a 32-bit step over one byte.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h (fxand b 255)) 16777619) 4294967295))
+
+;; FNV-1a 32 of a string's bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; Fold one i64 as eight little-endian bytes.
+(def- fnv-i1 ((h i64) (v i64)) -> i64
+  (fnv-step (fnv-step (fnv-step (fnv-step (fnv-step (fnv-step (fnv-step (fnv-step h (fxand v 255)) (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)) (fxand (fxshr v 32) 255)) (fxand (fxshr v 40) 255)) (fxand (fxshr v 48) 255)) (fxand (fxshr v 56) 255)))
+
+;; Fold an i64-vec from index i.
+(def- fnv-vec-from ((v i64-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i (len v)) h (fnv-vec-from v (fx+ i 1) (fnv-i1 h (at v i)))))
+
+;; FNV-1a 32 over every i64 of a vector.
+(def- fnv-vec ((v i64-vec)) -> i64 (fnv-vec-from v 0 2166136261))
+
+;; Hex of raw string bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; Repeat string body n times starting from acc.
+(def- rep ((body str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep body (fx- n 1) (cat acc body))))
+
+;; Setup refuses errors, never substitutes a default.
+(def- must ((x (r/Result sx/Compiled str))) -> sx/Compiled
+  (match x ((r/Ok v) v) ((r/Err e) (error (cat "setup: " e)))))
+
+;; Compile outcome as OK or the exact message.
+(def- show-err ((p str)) -> str
+  (match (sx/compile-pattern p) ((r/Ok c) "OK") ((r/Err e) e)))
+
+;; One boolean as 1 or 0.
+(def- b01 ((b bool)) -> str (if b "1" "0"))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Decimal list of a vec slice as digits joined by commas.
+(def- dec-from ((v i64-vec) (i i64) (acc str)) -> str
+  (if (fx>= i (len v)) acc
+    (dec-from v (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (str (at v i))))))
+
+;; Decimal list of a whole vec.
+(def- decs ((v i64-vec)) -> str (dec-from v 0 ""))
+
+;; Population count helper for one word.
+(def- set-bits ((x i64) (n i64) (acc i64)) -> i64
+  (if (fx>= n 32) acc
+    (set-bits x (fx+ n 1) (fx+ acc (fxand (fxshr x n) 1)))))
+
+;; Member count of a 256-bit set over 8 words.
+(def- set-count-from ((v i64-vec) (w i64) (acc i64)) -> i64
+  (if (fx>= w 8) acc (set-count-from v (fx+ w 1) (fx+ acc (set-bits (at v w) 0 0)))))
+
+;; Count of members in a set.
+(def- set-count ((v i64-vec)) -> i64 (set-count-from v 0 0))
+
+;; Full decimal words of a set.
+(def- set-words ((v i64-vec)) -> str (decs v))
+
+;; One set as count plus words plus hash.
+(def- set-info ((v i64-vec)) -> str
+  (cat (str (set-count v)) ":" (set-words v) ":" (str (fnv-vec v))))
+
+;; Byte set built by adding each listed byte to a fresh set.
+(def- set-of-from ((st !i64-vec) (xs (list i64))) -> i64-vec
+  (if (null xs) (let ((done st)) done)
+    (set-of-from (sx/set-add st (car xs)) (cdr xs))))
+
+;; Byte set for a listed byte list.
+(def- set-of ((xs (list i64))) -> i64-vec
+  (set-of-from (i64-vec-make 8 0) xs))
+
+;; PfSpec fields joined.
+(def- pf-info ((pf sx/PfSpec)) -> str
+  (cat (str (sx/pfspec-kind pf)) ":" (hexs (sx/pfspec-lit pf)) ":" (str (len (sx/pfspec-lit pf))) ":"
+       (str (sx/pfspec-b1 pf)) ":" (str (sx/pfspec-min pf)) ":" (str (sx/pfspec-max pf)) ":"
+       (str (sx/pfspec-b2 pf)) ":" (str (sx/pfspec-d2 pf)) ":" (str (len (sx/pfspec-pre pf))) ":"
+       (hexs (sx/pfspec-pre pf)) ":" (str (fnv-str (sx/pfspec-pre pf)))))
+
+;; Prog fields joined with full code and ctab hash.
+(def- prog-info ((p sx/Prog)) -> str
+  (cat (str (sx/prog-m p)) ":" (str (len (sx/prog-code p))) ":" (decs (sx/prog-code p)) ":"
+       (str (fnv-vec (sx/prog-code p))) ":" (str (len (sx/prog-ctab p))) ":"
+       (str (fnv-str (sx/prog-ctab p))) ":" (str (sx/prog-pf1 p)) ":" (b01 (sx/prog-anch p)) ":"
+       (hexs (sx/prog-lit p)) ":" (hexs (sx/prog-pf p)) ":" (str (fnv-str (sx/prog-pf p)))
+       ":" (str (fnv-str (sx/prog-ctab p))) ":" (str (len (sx/prog-ctab p)))))
+
+;; Fixed caps as length plus values plus hash.
+(def- caps-info ((c sx/Compiled)) -> str
+  (let* ((v (sx/compiled-fixed-caps c)))
+    (cat (str (len v)) ":" (decs v) ":" (str (fnv-vec v)))))
+
+;; Sets as count plus per-set info hashes.
+(def- sets-from ((xs (list i64-vec)) (acc str)) -> str
+  (if (null xs) acc
+    (sets-from (cdr xs) (cat acc (if (equal acc "") "" ";") (set-info (car xs))))))
+
+;; Sets summary.
+(def- sets-info ((c sx/Compiled)) -> str
+  (let* ((xs (sx/compiled-sets c)))
+    (cat (str (len xs)) ":" (sets-from xs ""))))
+
+;; Every Compiled field joined.
+(def- comp-info ((c sx/Compiled)) -> str
+  (cat (str (sx/compiled-ngroups c)) ":" (str (sx/compiled-fixed-len c)) ":"
+       (hexs (sx/compiled-exact-lit c)) ":" (str (len (sx/compiled-exact-lit c))) ":"
+       (caps-info c) ":" (pf-info (sx/compiled-pf c)) ":" (prog-info (sx/compiled-fwd c)) ":"
+       (prog-info (sx/compiled-rev c)) ":" (sets-info c)))
+
+;; Stream id for compiled rows.
+(def- comp-of ((p str)) -> str (comp-info (must (sx/compile-pattern p))))
+
+;; First row block: limits and digit predicates.
+(def- emit-limits () -> i64 !io
+  (progn
+    (emit "syntax.limit.pattern-len" (str (sx/max-pattern-len)))
+    (emit "syntax.limit.states" (str (sx/max-states)))
+    (emit "syntax.limit.repeat" (str (sx/max-repeat)))
+    (emit "syntax.limit.depth" (str (sx/max-depth)))
+    (emit "syntax.limit.groups" (str (sx/max-groups)))
+    (emit "syntax.digit.0" (b01 (sx/digit-p 0)))
+    (emit "syntax.digit.47" (b01 (sx/digit-p 47)))
+    (emit "syntax.digit.48" (b01 (sx/digit-p 48)))
+    (emit "syntax.digit.57" (b01 (sx/digit-p 57)))
+    (emit "syntax.digit.58" (b01 (sx/digit-p 58)))
+    (emit "syntax.digit.65" (b01 (sx/digit-p 65)))
+    (emit "syntax.digit.95" (b01 (sx/digit-p 95)))
+    (emit "syntax.digit.255" (b01 (sx/digit-p 255)))
+    0))
+
+;; Word set and set-add rows.
+(def- emit-sets () -> i64 !io
+  (progn
+    (emit "syntax.wordset.info" (set-info (sx/word-set)))
+    (emit "syntax.set.none" (set-info (set-of nil)))
+    (emit "syntax.set.b200" (set-info (set-of (list 200))))
+    (emit "syntax.set.b0-255" (set-info (set-of (list 0 255))))
+    (emit "syntax.set.b65-66-67" (set-info (set-of (list 65 66 67))))
+    (emit "syntax.set.b48-57" (set-info (set-of (list 48 57))))
+    (emit "syntax.set.b97-200" (set-info (set-of (list 97 200))))
+    0))
+
+;; Digits end and val with non-zero offsets and bases.
+(def- emit-digits () -> i64 !io
+  (progn
+    (emit "syntax.digits-end.a" (str (sx/digits-end "ab123c" 2 6)))
+    (emit "syntax.digits-end.b" (str (sx/digits-end "z9" 0 2)))
+    (emit "syntax.digits-end.c" (str (sx/digits-end "a" 0 1)))
+    (emit "syntax.digits-end.d" (str (sx/digits-end "123" 1 3)))
+    (emit "syntax.digits-end.e" (str (sx/digits-end "ab" 5 4)))
+    (emit "syntax.digits-end.f" (str (sx/digits-end "ab" 2 2)))
+    (emit "syntax.digits-val.a" (str (sx/digits-val "ab123c" 2 5 7)))
+    (emit "syntax.digits-val.b" (str (sx/digits-val "z9" 0 2 3)))
+    (emit "syntax.digits-val.c" (str (sx/digits-val "a" 0 1 5)))
+    (emit "syntax.digits-val.d" (str (sx/digits-val "999999" 0 6 0)))
+    (emit "syntax.digits-val.e" (str (sx/digits-val "ab" 2 2 11)))
+    (emit "syntax.digits-val.f" (str (sx/digits-val "123" 3 1 11)))
+    (emit "syntax.digits-val.g" (str (sx/digits-val "12" 0 2 100000)))
+    0))
+
+;; PfSpec constructor rows with distinct non-zero fields.
+(def- emit-pfspec () -> i64 !io
+  (progn
+    (emit "syntax.pfspec.a" (pf-info (sx/make-pfspec 2 "xy" 200 3 7 201 5 (rep "q" 256 ""))))
+    (emit "syntax.pfspec.b" (pf-info (sx/make-pfspec 1 "zz" 65 0 0 -1 0 "")))
+    (emit "syntax.pfspec.c" (pf-info (sx/make-pfspec 3 "w" 119 4 -1 -1 0 (rep "r" 256 ""))))
+    (emit "syntax.pfspec.d" (pf-info (sx/make-pfspec 0 "" -1 0 0 -1 0 "")))
+    0))
+
+;; Refusal rows: each ERR breaks exactly one rule, each OK is its one-fix control.
+(def- emit-errors () -> i64 !io
+  (progn
+    (emit "syntax.err.len-over" (show-err (cat "[" (rep "a" 8191 "") "]")))
+    (emit "syntax.ok.len-edge" (show-err (cat "[" (rep "a" 8190 "") "]")))
+    (emit "syntax.err.states-over" (show-err (cat (rep "a|" 333 "") "a")))
+    (emit "syntax.ok.states-edge" (show-err (cat (rep "a|" 332 "") "a")))
+    (emit "syntax.err.unbalanced" (show-err "a)"))
+    (emit "syntax.ok.unbalanced" (show-err "a"))
+    (emit "syntax.err.unterm-group" (show-err "(a"))
+    (emit "syntax.ok.group" (show-err "(a)"))
+    (emit "syntax.err.missing-flag" (show-err "(?)"))
+    (emit "syntax.ok.flag" (show-err "(?i)"))
+    (emit "syntax.err.flag-onoff" (show-err "(?i-i)a"))
+    (emit "syntax.ok.flag-one" (show-err "(?i)a"))
+    (emit "syntax.err.unknown-flag" (show-err "(?q)a"))
+    (emit "syntax.ok.flag-i" (show-err "(?i)a"))
+    (emit "syntax.err.unexp-end" (show-err "(?"))
+    (emit "syntax.ok.open" (show-err "(a)"))
+    (emit "syntax.err.lookaround" (show-err "(?=a)a"))
+    (emit "syntax.ok.noncapt" (show-err "(?:a)"))
+    (emit "syntax.err.named" (show-err "(?P<x>a)"))
+    (emit "syntax.ok.named-group" (show-err "(a)"))
+    (emit "syntax.err.depth" (show-err (cat (rep "(?:a" 65 "") (rep ")" 65 ""))))
+    (emit "syntax.ok.depth-edge" (show-err (cat (rep "(?:a" 64 "") (rep ")" 64 ""))))
+    (emit "syntax.err.groups" (show-err (rep "(a)" 33 "")))
+    (emit "syntax.ok.groups-edge" (show-err (rep "(a)" 32 "")))
+    0))
+
+;; Refusal rows continued: repeats, escapes and classes.
+(def- emit-errors2 () -> i64 !io
+  (progn
+    (emit "syntax.err.nothing-star" (show-err "*a"))
+    (emit "syntax.ok.star" (show-err "a"))
+    (emit "syntax.err.nothing-plus" (show-err "+a"))
+    (emit "syntax.ok.plus" (show-err "a+"))
+    (emit "syntax.err.nothing-q" (show-err "?a"))
+    (emit "syntax.ok.q" (show-err "a?"))
+    (emit "syntax.err.bare-brace" (show-err "{,2}a"))
+    (emit "syntax.ok.brace" (show-err "a{2}"))
+    (emit "syntax.err.multi-repeat" (show-err "a**"))
+    (emit "syntax.ok.repeat" (show-err "a*"))
+    (emit "syntax.err.invalid-empty" (show-err "a{,}"))
+    (emit "syntax.ok.invalid" (show-err "a{1,2}"))
+    (emit "syntax.err.invalid-open" (show-err "a{2"))
+    (emit "syntax.ok.closed" (show-err "a{2}"))
+    (emit "syntax.err.count-over" (show-err "a{1001}"))
+    (emit "syntax.ok.count-edge" (show-err "a{997}"))
+    (emit "syntax.err.count-empty-over" (show-err "(?:){1001}"))
+    (emit "syntax.ok.count-empty-edge" (show-err "(?:){1000}"))
+    (emit "syntax.err.count-empty-max-over" (show-err "(?:){,1001}"))
+    (emit "syntax.err.minmax" (show-err "a{3,1}"))
+    (emit "syntax.ok.minmax" (show-err "a{1,3}"))
+    (emit "syntax.err.trailing" (show-err "a\\"))
+    (emit "syntax.ok.trailing" (show-err "a"))
+    (emit "syntax.err.zcap" (show-err "a\\Z"))
+    (emit "syntax.ok.zlow" (show-err "a\\z"))
+    (emit "syntax.err.unterm-class" (show-err "[a-"))
+    (emit "syntax.ok.class" (show-err "[a]"))
+    0))
+
+;; Refusal rows continued: escapes.
+(def- emit-errors3 () -> i64 !io
+  (progn
+    (emit "syntax.err.bad-range" (show-err "[z-a]"))
+    (emit "syntax.ok.range" (show-err "[a-z]"))
+    (emit "syntax.err.bad-range-set" (show-err "[\\d-z]"))
+    (emit "syntax.ok.range2" (show-err "[a-z]"))
+    (emit "syntax.err.octal" (show-err "\\012"))
+    (emit "syntax.ok.hex" (show-err "\\x30"))
+    (emit "syntax.err.backref" (show-err "\\1"))
+    (emit "syntax.ok.one" (show-err "1"))
+    (emit "syntax.err.backref9" (show-err "\\9"))
+    (emit "syntax.ok.nine" (show-err "9"))
+    (emit "syntax.err.xshort" (show-err "\\x1"))
+    (emit "syntax.ok.xfull" (show-err "\\x31"))
+    (emit "syntax.err.badesc" (show-err "\\q"))
+    (emit "syntax.ok.escn" (show-err "\\n"))
+    0))
+
+;; Structural rows for small patterns covering every field family.
+(def- emit-struct () -> i64 !io
+  (progn
+    (emit "syntax.comp.s01" (comp-of "xyz123"))
+    (emit "syntax.comp.s02" (comp-of "ab+"))
+    (emit "syntax.comp.s03" (comp-of "(a)(b)"))
+    (emit "syntax.comp.s04" (comp-of "\\d+"))
+    (emit "syntax.comp.s05" (comp-of "[a-z]+"))
+    (emit "syntax.comp.s06" (comp-of "^ab"))
+    (emit "syntax.comp.s07" (comp-of "a.c"))
+    (emit "syntax.comp.s08" (comp-of "[a-c]+xyz"))
+    0))
+
+;; Structural rows continued.
+(def- emit-struct2 () -> i64 !io
+  (progn
+    (emit "syntax.comp.s09" (comp-of "a{2,4}"))
+    (emit "syntax.comp.s10" (comp-of "(?i)Ab"))
+    (emit "syntax.comp.s11" (comp-of "ab|cd"))
+    (emit "syntax.comp.s12" (comp-of "\\Azz[0-9]"))
+    (emit "syntax.comp.s13" (comp-of "(a)(b+)"))
+    (emit "syntax.comp.s14" (comp-of ".+abc"))
+    0))
+
+;; Main probe.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-limits)
+    (emit-sets)
+    (emit-digits)
+    (emit-pfspec)
+    (emit-errors)
+    (emit-errors2)
+    (emit-errors3)
+    (emit-struct)
+    (emit-struct2)
+    (print "complete")
+    0))

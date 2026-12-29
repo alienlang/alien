@@ -222,6 +222,7 @@
     "win64_uuid_ini_checked_parity_test.aln"
     "win64_gpu_fusion_wasm_host_codec_seal_parity_test.aln"
     "win64_checked_snappy_sqlite_parity_test.aln"    "win64_arrow_meta_jsonschema_parity_test.aln"
+    "win64_regex_syntax_dfa_parity_test.aln"
     "win64_touch_am_core_leaf_parity_test.aln"
     "win64_media_core_leaf_s_parity_test.aln"
     "win64_ci_coverage_prof_xml_parity_test.aln"
