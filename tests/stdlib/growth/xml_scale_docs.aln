@@ -1,0 +1,37 @@
+;;; tests/stdlib/growth/xml_scale_docs.aln -- Worst-case tags for xml_checked_scale_test.aln, and the call whose cost it counts
+;;; A module, because the test compiles the same code twice: natively for the verdicts and to Wasm for the count.
+(module xml_scale_docs
+  (import xml_checked :as xc)
+  (export tag bytes-of validate cost)
+
+  ;; Copy a string's raw bytes into a vector, last byte first.
+  (def- to-u8-loop ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx< i 0) dst (to-u8-loop s (fx- i 1) (u8-vec-set dst i (byte s i)))))
+
+  ;; Repeat a string with logarithmic construction depth.
+  (def- rep ((s str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) s)
+      (t (let ((half (rep s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat half half) (cat half half s))))))
+
+  ;; Eight blocks chosen by the bits of i; the two blocks have equal hashes, so all 256 names do too.
+  (def- blocks ((i i64) (k i64) (acc str)) -> str
+    (if (fx= k 0) acc (blocks (fxshr i 1) (fx- k 1) (cat acc (if (fx= (fxand i 1) 0) "jwzpcym" "jxwretl")))))
+
+  ;; Append attributes k..n, whose names share the prefix pre. Attribute j gets the name of attribute i.
+  (def- attrs ((k i64) (n i64) (i i64) (j i64) (pre str) (sb !strbuf)) -> str
+    (if (fx= k n) (strbuf-to-str sb)
+      (attrs (fx+ k 1) n i j pre
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb " ") pre) (blocks (if (fx= k j) i k) 8 "")) "=''"))))
+
+  ;; One tag with n names of size bytes. Name j repeats name i when they differ.
+  (def tag ((n i64) (size i64) (i i64) (j i64)) -> str
+    (cat "<a" (attrs 0 n i j (rep "p" (fx- size 56)) (strbuf-new (fx* n (fx+ size 4)))) "/>"))
+
+  ;; The document s as a vector, and the result of xml_checked for one.
+  (def bytes-of ((s str)) -> u8-vec
+    (let ((n (len s))) (to-u8-loop s (fx- n 1) (u8-vec-make n 0))))
+  (def validate ((buf u8-vec)) -> i64 (xc/xml-validate-doc buf 0 (u8-vec-len buf) 1 256 257 65536))
+
+  ;; Build such a tag, and validate it when run is 1.
+  (def cost ((n i64) (size i64) (i i64) (j i64) (run i64)) -> i64
+    (let ((buf (bytes-of (tag n size i j)))) (if (fx= run 1) (validate buf) 0))))
