@@ -141,12 +141,13 @@
                (not (optional? q 5 0 n))) (invalid -3))
           ((not (disjoint? q '(4 5) '(0 1 2 3))) (invalid -4)) (t (simple n 256))))
 
-  ;; Bound both input bytes per block and the number of partial lists.
+  ;; Bound both input bytes per block and the number of partial lists. The chunk ceiling comes from the
+  ;; quotient and the remainder, so a row count near the top of the fixnum range can't wrap it negative.
   (def- chunks ((q i64) (n i64)) -> i64
     (if (fx<= n 4096)
       1
       (let* ((sm (fx/ (fx+ 107 q) q))
-             (cm (fxshr (fx+ n 4095) 12))
+             (cm (fx+ (fxshr n 12) (if (fx= (fxand n 4095) 0) 0 1)))
              (c (if (and (fx< sm 8) (fx>= n 65536) (fx<= q 16)) 32 sm)))
         (cond
           ((fx< cm c) cm)

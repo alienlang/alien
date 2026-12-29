@@ -896,9 +896,24 @@
 ;; Sizing verbs answer without a driver call, so both sides of each planner cut show in the reply.
 (def- sizing ((verb str) (args (list str))) -> (pair sym any) !fs
   (gpu/gpureply-result (gpu/ann-gpu-dispatch (cuda-mock "" "" "" 0) (gpu/ann-gpu-state t 23) verb args)))
+;; Status, chunks and partial lists of a direct top-k plan, or the status alone when it's refused.
+(def- topk-direct ((q int) (n int) (k int)) -> (list any)
+  (let* ((r (gp/ann-gpu-plan (gp/make-request 5 (map) (vec q n k) 0 0))) (p (cdr r)))
+    (if (null p) (list (car r)) (list (car r) (gp/plan-chunks p) (gp/plan-parts p)))))
 (def- plan-limit-checks () -> i64 !fs
   (+ (check "limit wide top-k split at 65536 rows" (and (equal (sizing "ANN_TOPK_PLAN" '("16" "65536" "8")) (c/ann-ok "16 2048"))
        (equal (sizing "ANN_TOPK_PLAN" '("16" "65535" "8")) (c/ann-ok "7 896"))))
+     ;; The direct planner takes any fixnum row count, unlike the wire's i32 tokens, and the chunk
+     ;; cap doesn't depend on it once the count is huge. Rounding the count up to whole 4096-row
+     ;; blocks wrapped that cap negative one row past 1152921504606842880, so a valid plan at the
+     ;; largest i64 (2^60 - 1) came back as shape overflow instead.
+     (check "limit direct top-k plan at the fixnum top"
+            (and (equal (topk-direct 16 4096 8) '(0 1 128))
+                 (equal (topk-direct 16 1152921504606842880 8) '(0 32 4096))
+                 (equal (topk-direct 16 1152921504606842881 8) '(0 32 4096))
+                 (equal (topk-direct 16 1152921504606846975 8) '(0 32 4096))
+                 (equal (topk-direct 1 1152921504606846975 8) '(0 108 864))
+                 (equal (topk-direct 65535 1152921504606846975 8) '(0 1 524280))))
      (check "limit grouped IVF scan at 32 queries" (and (equal (sizing "ANN_IVF_PLAN" '("32" "8" "2" "8")) (c/ann-ok "1 1 512"))
        (equal (sizing "ANN_IVF_PLAN" '("31" "8" "2" "8")) (c/ann-ok "0 2 992"))))))
 
