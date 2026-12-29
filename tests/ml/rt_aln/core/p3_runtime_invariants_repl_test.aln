@@ -210,6 +210,7 @@
     (list "lowbit empty accepted" (code (lg/lowbit-gemm-check 0 2 3 2 0 0)) "ok")
     (list "lowbit negative refused" (code (lg/lowbit-gemm-check -1 2 3 2 0 0)) "ERR_INVALID_ARG")
     (list "lowbit byte overflow" (code (lg/lowbit-gemm-check 1152921504606846975 2 3 2 0 0)) "ERR_INVALID_ARG")
+    (list "lowbit output byte overflow at half scale" (code (lg/lowbit-gemm-check 268435456 134217728 1 2 0 0)) "ERR_INVALID_ARG")
     (list "lowbit insufficient scales" (code (lg/lowbit-gemm-check 1 1 129 1 1 1)) "ERR_INVALID_ARG")
     (list "f32 ABI width" (rt/dtype-size 0) 4)
     (list "bf16 ABI width" (rt/dtype-size 8) 2)

@@ -418,6 +418,12 @@
   (let* ((a (alloc env 0 (list 0 3 4) 1)) (b (alloc env 0 (list 1 4 5) 2))
          (out (ok-h env "MATMUL" (list (s a) (s b)))))
     (check "MATMUL zero batch stretched against one" (equal (shape-of env out) (list 0 3 5))))
+  ;; An empty tensor whose extent product is exactly the element limit stays
+  ;; valid: the limit itself is accepted, only larger products are refused.
+  (let* ((a (alloc env 0 (list 0 1152921504606846975 1) 1)) (b (alloc env 0 (list 0 1 1) 2))
+         (out (ok-h env "MATMUL" (list (s a) (s b)))))
+    (check "MATMUL empty tensor at the exact element limit keeps its shape"
+           (equal (shape-of env out) (list 0 1152921504606846975 1))))
   (let* ((a (alloc env 0 (list 2 3 0) 1)) (b (alloc env 0 (list 0 5) 2))
          (out (ok-h env "MATMUL" (list (s a) (s b)))))
     (check "MATMUL with K=0 gives zeros"
@@ -856,6 +862,21 @@
                 (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "2x" (s c)) "ERR_INVALID_ARG")))
     (check "nonzero beta without c"
            (err-is env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1" "0") "ERR_INVALID_ARG"))
+    (check "alpha 1e keeps its scalar message"
+           (equal (rt/rterr-msg (cdr (call env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1e"))))
+                  "invalid scalar for alpha: 1e"))
+    (check "alpha dot keeps its scalar message"
+           (equal (rt/rterr-msg (cdr (call env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "."))))
+                  "invalid scalar for alpha: ."))
+    (check "beta 1e keeps its scalar message"
+           (equal (rt/rterr-msg (cdr (call env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "1e" (s c)))))
+                  "invalid scalar for beta: 1e"))
+    (check "beta dot keeps its scalar message"
+           (equal (rt/rterr-msg (cdr (call env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1" "." (s c)))))
+                  "invalid scalar for beta: ."))
+    (check "alpha 1e5x keeps its scalar message"
+           (equal (rt/rterr-msg (cdr (call env "GEMM" (list (s a) (s b) "3" "5" "4" "0" "0" "1e5x"))))
+                  "invalid scalar for alpha: 1e5x"))
     (check "negative dimension" (err-is env "GEMM" (list (s a) (s b) "-3" "5" "4" "0" "0") "SHAPE_MISMATCH"))
     (check "dimension product overflow"
            (err-is env "GEMM" (list (s a) (s b) huge "5" huge "0" "0") "SHAPE_MISMATCH"))
