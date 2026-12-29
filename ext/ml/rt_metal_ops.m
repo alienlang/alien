@@ -1,11 +1,8 @@
-/* -------------------------------------------------------------------------
- * Apple Silicon Metal GPU backend implementation for Alien-ML (see rt_metal_ops.h).
- * RtMetalCtx is single-threaded and pooled buffers returned by rt_metal_alloc
- * are uninitialized. Compiles with -fobjc-arc or MRC on macOS arm64;
- * unavailable C11 stubs elsewhere. Handle/slot/pool/rounding and 15-op
- * validation/planning run in freestanding Typed Alien-S
- * (ext/ml/rt_aln/core/metal_as_helpers.als).
- * ------------------------------------------------------------------------- */
+/* Apple Silicon Metal GPU backend for Alien-ML (see rt_metal_ops.h).
+ * RtMetalCtx is single-threaded; pooled buffers from rt_metal_alloc are uninitialized.
+ * Compiles with -fobjc-arc or MRC on macOS arm64; unavailable C11 stubs elsewhere.
+ * Handle/slot/pool/rounding and 15-op validation/planning run in Typed Alien-S
+ * (ext/ml/rt_aln/core/metal_as_helpers.als). */
 
 #define RT_METAL_NO_INLINE_STUBS 1
 #include "rt_metal_ops.h"
@@ -17,8 +14,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#if defined(__has_feature) && __has_feature(objc_arc)
+#ifdef __has_feature
+#if __has_feature(objc_arc)
 #define RT_MTL_IS_ARC 1
+#endif
+#endif
+#ifdef RT_MTL_IS_ARC
 #define RT_MTL_RETAIN_PTR(obj) ((__bridge_retained void *)(obj))
 #define RT_MTL_BORROW_DEV(ptr) ((__bridge id<MTLDevice>)(ptr))
 #define RT_MTL_BORROW_QUEUE(ptr) ((__bridge id<MTLCommandQueue>)(ptr))
@@ -28,7 +29,6 @@
 #define RT_MTL_RELEASE_PTR(ptr) do { if ((ptr) != NULL) { id _t = (__bridge_transfer id)(ptr); (void)_t; (ptr) = NULL; } } while (0)
 #define RT_MTL_MRC_REL(obj) ((void)0)
 #else
-#define RT_MTL_IS_ARC 0
 #define RT_MTL_RETAIN_PTR(obj) ((void *)[(obj) retain])
 #define RT_MTL_BORROW_DEV(ptr) ((id<MTLDevice>)(ptr))
 #define RT_MTL_BORROW_QUEUE(ptr) ((id<MTLCommandQueue>)(ptr))
