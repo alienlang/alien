@@ -1,0 +1,693 @@
+;;; Strict Permissions-Policy conformance, slice sentinels, character classes,
+;;; trie replacements, security evaluation, emission atomicity and reuse probes.
+(import permissions_policy_checked :as p)
+
+;; Exact numeric assertion.
+(def- eqn ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Boolean assertion.
+(def- yes ((name str) (ok bool)) -> i64 (if ok 0 (error (cat "FAIL " name))))
+;; Copy string bytes at a given offset.
+(def- fill ((s str) (i i64) (b !u8-vec) (off i64)) -> !u8-vec
+  (if (fx= i (len s)) b (fill s (fx+ i 1) (u8-vec-set b (fx+ off i) (byte s i)) off)))
+;; Exact byte vector.
+(def- exact ((s str)) -> u8-vec (fill s 0 (u8-vec-make (len s) 0) 0))
+;; Valid continuation byte immediately behind the bounded input.
+(def- framed ((s str) (off i64) (g i64)) -> u8-vec
+  (fill s 0 (u8-vec-make (fx+ (fx+ off (len s)) 1) g) off))
+;; Compare canonical output to independent expected spelling.
+(def- same ((b &u8-vec) (off i64) (s str) (i i64)) -> i64
+  (if (fx= i (len s)) 0
+    (progn (eqn "canonical byte" (u8-vec-ref b (fx+ off i)) (byte s i)) (same b off s (fx+ i 1)))))
+;; Canary check on a full destination.
+(def- canary ((b &u8-vec) (i i64) (e i64)) -> i64
+  (if (fx= i e) 0 (progn (eqn "untouched destination" (u8-vec-ref b i) 170) (canary b (fx+ i 1) e))))
+;; All counts are zero on errors.
+(def- zeros ((m &i64-vec) (i i64)) -> i64
+  (if (fx= i 8) 0 (progn (eqn "cleared counts" (i64-vec-ref m i) 0) (zeros m (fx+ i 1)))))
+;; Check a refusal through metadata, size and emission, at an absolute error offset.
+(def- bad-at ((s str) (off i64) (g i64) (f i64) (ml i64) (md i64) (rc i64) (at i64)) -> i64
+  (let* ((b (framed s off g)) (e (fx+ off (len s)))
+         ((m !i64-vec) (p/pp-validate-into b off e f ml md (p/pp-meta-new (len s)))))
+    (progn (eqn (cat "status " s) (p/pp-meta-rc m) rc)
+      (eqn (cat "offset " s) (i64-vec-ref m 1) (if (fx< at 0) -1 (fx+ off at)))
+      (zeros m 2)
+      (eqn "borrowed refused size" (p/pp-emit-canonical-from-meta-check b off e f 10 10 0 m) rc)
+      (canary (p/pp-emit-canonical-from-meta-into b off e f 10 (u8-vec-make 10 170) 0 m) 0 10)
+      (eqn "validating refused query" (p/pp-allows-origin b off e f ml md (exact "a") 0 1
+        (exact "https://x") 0 9 (exact "https://x") 0 9 (p/pp-meta-new (len s))) rc)
+      (eqn "borrowed refused query" (p/pp-query-origin b off e f (exact "a") 0 1
+        (exact "https://x") 0 9 (exact "https://x") 0 9 m) rc)
+      (eqn "size error" (p/pp-canonical-size b off e f ml md (p/pp-meta-new (len s))) rc)
+      (eqn "emit error" (p/pp-emit-canonical-check b off e f ml md 10 10 0 (p/pp-meta-new (len s))) rc)
+      (canary (p/pp-emit-canonical-into b off e f ml md 10 (u8-vec-make 10 170) 0 (p/pp-meta-new (len s))) 0 10))))
+;; Refusal at zero and nonzero start, before bytes that could finish a truncated value.
+(def- bad ((s str) (f i64) (rc i64) (at i64)) -> i64
+  (progn (bad-at s 0 34 f 999 99 rc at) (bad-at s 3 41 f 999 99 rc at)
+    (bad-at s 0 97 f 999 99 rc at) (bad-at s 2 48 f 999 99 rc at)))
+;; Walk directive slots with the explicit pos contract.
+(def- walk ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (n i64) (out !i64-vec)) -> i64
+  (let (((o !i64-vec) (p/pp-next-directive-into b s e pos f out)))
+    (if (fx= (i64-vec-ref o 9) 0) (walk b s e (i64-vec-ref o 8) f (fx+ n 1) o)
+      (progn (eqn "iterator exhaustion" (i64-vec-ref o 9) 1) (eqn "exhausted pos" (i64-vec-ref o 8) (fx+ e 1)) n))))
+;; Accepted dictionary, exact meta and canonical form plus canaries and idempotence.
+(def- good-at ((s str) (off i64) (f i64) (dc i64) (du i64) (oc i64) (canon str)) -> i64
+  (let* ((b (framed s off 97)) (e (fx+ off (len s))) (n (len canon))
+         ((m !i64-vec) (p/pp-validate-into b off e f (len s) dc (p/pp-meta-new (len s))))
+         ((d !u8-vec) (p/pp-emit-canonical-into b off e f (len s) dc n (u8-vec-make (fx+ n 2) 170) 1 (p/pp-meta-new (len s)))))
+    (progn (eqn (cat "accepted " s) (p/pp-meta-rc m) 0) (eqn "success offset" (i64-vec-ref m 1) -1)
+      (eqn "directives" (p/pp-meta-directive-count m) dc) (eqn "duplicates" (p/pp-meta-dup-count m) du)
+      (eqn "origins" (p/pp-meta-origin-count m) oc) (eqn "unique" (p/pp-meta-unique-count m) (fx- dc du))
+      (eqn "size" (p/pp-meta-canon-len m) n)
+      (eqn "scalar size" (p/pp-canonical-size b off e f (len s) dc (p/pp-meta-new (len s))) n)
+      (eqn "emit exact check" (p/pp-emit-canonical-check b off e f (len s) dc n n 0 (p/pp-meta-new (len s))) n)
+      (eqn "borrowed exact size" (p/pp-emit-canonical-from-meta-check b off e f n (fx+ n 2) 1 m) n)
+      (let (((bd !u8-vec) (p/pp-emit-canonical-from-meta-into b off e f n (u8-vec-make (fx+ n 2) 170) 1 m)))
+        (progn (same bd 1 canon 0) (eqn "borrowed prefix" (u8-vec-ref bd 0) 170)
+          (eqn "borrowed suffix" (u8-vec-ref bd (fx+ n 1)) 170)))
+      (eqn "borrowed exact destination" (p/pp-emit-canonical-from-meta-check b off e f n n 0 m) n)
+      (same (p/pp-emit-canonical-from-meta-into b off e f n (u8-vec-make n 170) 0 m) 0 canon 0)
+      (same d 1 canon 0) (eqn "left canary" (u8-vec-ref d 0) 170) (eqn "right canary" (u8-vec-ref d (fx+ n 1)) 170)
+      (same (p/pp-emit-canonical-into b off e f (len s) dc n (u8-vec-make n 170) 0 (p/pp-meta-new (len s))) 0 canon 0)
+      (eqn "idempotent" (p/pp-canonical-size (exact canon) 0 n f n dc (p/pp-meta-new n)) n)
+      (eqn "walk count" (walk b off e off f 0 (p/pp-directive-new)) dc)
+      (if (fx= n 0) 0
+        (progn (eqn "borrowed room error" (p/pp-emit-canonical-from-meta-check b off e f n (fx- n 1) 0 m) -12)
+          (canary (p/pp-emit-canonical-from-meta-into b off e f n (u8-vec-make n 170) 1 m) 0 n)
+          (eqn "room error" (p/pp-emit-canonical-check b off e f (len s) dc n (fx- n 1) 0 (p/pp-meta-new (len s))) -12)
+          (canary (p/pp-emit-canonical-into b off e f (len s) dc n (u8-vec-make n 170) 1 (p/pp-meta-new (len s))) 0 n)))
+      (canary (p/pp-emit-canonical-into b off e f (len s) dc (fx+ n 1) (u8-vec-make (fx+ n 1) 170) 0 (p/pp-meta-new (len s))) 0 (fx+ n 1)))))
+;; Every accepted fixture has two start positions.
+(def- good ((s str) (f i64) (dc i64) (du i64) (oc i64) (canon str)) -> i64
+  (progn (good-at s 0 f dc du oc canon) (good-at s 3 f dc du oc canon)))
+;; Security query with independent caller/own origin spans.
+(def- allows ((header str) (flags i64) (feature str) (caller str) (own str) (want i64)) -> i64
+  (let* ((b (framed header 3 97)) (e (fx+ 3 (len header)))
+         (ft (framed feature 2 97)) (cl (framed caller 1 48)) (ow (framed own 4 48))
+         ((m !i64-vec) (p/pp-validate-into b 3 e flags (len header) 99 (p/pp-meta-new (len header)))))
+    (progn
+      (eqn (cat "allows " header " for " caller)
+        (p/pp-allows-origin b 3 e flags (len header) 99 ft 2 (fx+ 2 (len feature))
+          cl 1 (fx+ 1 (len caller)) ow 4 (fx+ 4 (len own)) (p/pp-meta-new (len header))) want)
+      (eqn "borrowed query" (p/pp-query-origin b 3 e flags ft 2 (fx+ 2 (len feature))
+        cl 1 (fx+ 1 (len caller)) ow 4 (fx+ 4 (len own)) m) want))))
+;; Accepted grammar and dictionary last-wins ordering.
+(def- accepted () -> i64
+  (progn (good "geolocation=()" 0 1 0 0 "geolocation=()")
+    (good "camera=*,microphone=self" 0 2 0 0 "camera=*, microphone=self")
+    (good " \tgeolocation=(  self   \"https://Example.com:443\"  )\t, camera=() \t" 0 2 0 1
+      "geolocation=(self \"https://Example.com:443\"), camera=()")
+    (good "a=(* self \"http://localhost:0\"),b=( )" 0 2 0 1 "a=(* self \"http://localhost:0\"), b=()")
+    (good "a=(),ab=*,a=(*),b=self,ab=()" 2 5 2 0 "a=(*), b=self, ab=()")
+    (good "a=*,a=self,a=()" 2 3 2 0 "a=()") (good "" 1 0 0 0 "") (good " \t " 1 0 0 0 "")
+    (good "a=(\"https://*.example.com:8443\" \"https://*.a1\")" 4 1 0 2 "a=(\"https://*.example.com:8443\" \"https://*.a1\")")
+    (good "payment=(\"http://192.0.2.1:65535\" \"https://[::1]\" \"https://[2001:DB8::aF09]:443\")" 0 1 0 3
+      "payment=(\"http://192.0.2.1:65535\" \"https://[::1]\" \"https://[2001:DB8::aF09]:443\")")
+    (good "interest-cohort=(),browsing-topics=self,fullscreen=*" 0 3 0 0
+      "interest-cohort=(), browsing-topics=self, fullscreen=*") 0))
+;; Every syntax error at zero and nonzero start, including boundary closers.
+(def- refused () -> i64
+  (progn (bad "" 0 -4 0) (bad " \t" 0 -4 2) (bad ",a=*" 1 -4 0)
+    (bad "a=*," 1 -4 4) (bad "a=*, ,b=*" 0 -4 5)
+    (bad "Camera=*" 0 -5 0) (bad "1a=*" 0 -5 0) (bad "_a=*" 0 -5 0)
+    (bad "a.b=*" 0 -6 1) (bad "a_b=*" 0 -6 1) (bad "a =*" 0 -6 1) (bad "a" 0 -6 1)
+    (bad "a=" 0 -7 2) (bad "a=none" 0 -7 2) (bad "a=\"https://x\"" 0 -7 13)
+    (bad "a=(self" 0 -8 7) (bad "a=(self\t)" 0 -8 7) (bad "a=(self*)" 0 -8 7)
+    (bad "a=(*self)" 0 -8 4) (bad "a=(\t)" 0 -7 3) (bad "a=(none)" 0 -7 3)
+    (bad "a=(\"https://x" 0 -9 13) (bad "a=(\"https://x/\")" 0 -9 13)
+    (bad "a=(\"https://x?y\")" 0 -9 13) (bad "a=(\"https://x#y\")" 0 -9 13)
+    (bad "a=(\"http://a@x\")" 0 -9 12) (bad "a=(\"ftp://x\")" 0 -9 4)
+    (bad "a=(\"HTTPS://x\")" 0 -9 4) (bad "a=(\"https://*.x\")" 0 -9 4)
+    (bad "a=(\"https://*.192.0.2.1\")" 4 -9 23)
+    (bad "a=(\"https://x:65536\")" 0 -9 18) (bad "a=(\"https://x:01\")" 0 -9 15)
+    (bad "a=(\"https://x:\")" 0 -9 14) (bad "a=(\"https://-x\")" 0 -9 12)
+    (bad "a=(\"https://x.\")" 0 -9 14)
+    (bad "a=(\"https://1.2.3.\")" 0 -9 18)
+    (bad "a=(\"https://[::1]x)" 0 -9 17) (bad "a=(\"https://01.2.3.4\")" 0 -9 20)
+    (bad "a=(\"https://[:::]\")" 0 -9 15) (bad "a=(\"https://[::1%z]\")" 0 -9 16)
+    (bad "a=*;x" 0 -10 3) (bad "a=selfx" 0 -10 6) (bad "a=()b=*" 0 -10 4)
+    (bad "a=*,a=self" 0 -11 4) (bad "a=(),ab=*,a=*" 0 -11 10)
+    (bad-at "a=*" 0 97 8 99 99 -1 -1) (bad-at "a=*" 3 97 -1 99 99 -1 -1)
+    (bad-at "a=*" 0 97 0 0 99 -2 0) (bad-at "a=*" 3 97 0 0 99 -2 0)
+    (bad-at "a=*" 3 97 0 2 99 -2 2)
+    (bad-at "a=*" 0 97 0 99 0 -3 0) (bad-at "a=*" 3 97 0 99 0 -3 0) 0))
+;; Permission security semantics, malformed suffixes and query validation.
+(def- security () -> i64
+  (progn (allows "a=()" 0 "a" "https://x" "https://x" 0)
+    (allows "a=*" 0 "a" "https://y" "https://x" 1)
+    (allows "a=self" 0 "a" "https://X:443" "https://x" 1)
+    (allows "a=self" 0 "a" "http://x" "https://x" 0)
+    (allows "a=self" 0 "a" "https://x:8443" "https://x" 0)
+    (allows "a=(self \"https://y\")" 0 "a" "https://y:443" "https://x" 1)
+    (allows "a=(\"http://x:0\")" 0 "a" "http://x:0" "https://x" 1)
+    (allows "a=(\"http://x:0\")" 0 "a" "http://x" "https://x" 0)
+    (allows "a=(\"https://*.example.com:8443\")" 4 "a" "https://a.b.example.com:8443" "https://x" 1)
+    (allows "a=(\"https://*.example.com\")" 4 "a" "https://example.com" "https://x" 0)
+    (allows "a=(\"https://*.example.com\")" 4 "a" "https://badexample.com" "https://x" 0)
+    (allows "a=(*)" 0 "a" "https://y" "https://x" 1)
+    (allows "a=*" 0 "ab" "https://y" "https://x" 0)
+    (allows "a=*,a=()" 2 "a" "https://x" "https://x" 0)
+    (allows "a=(),a=*" 2 "a" "https://x" "https://x" 1)
+    (allows "a=*,b=garbage" 0 "a" "https://x" "https://x" -7)
+    (allows "a=*,a=()" 0 "a" "https://x" "https://x" -11)
+    (allows "a=*" 0 "A" "https://x" "https://x" -1)
+    (allows "a=*" 0 "1" "https://x" "https://x" -1)
+    (allows "a=*" 0 "a" "https://x" "https://x:" -1)
+    (allows "a=*" 0 "a" "https://x/" "https://x" -1)
+    (allows "a=*" 0 "a" "https://x" "invalid" -1) 0))
+;; Regression queries discriminate length, scheme, self, wildcard and span rules.
+(def- security-boundaries () -> i64
+  (progn
+    (allows "a=(self)" 0 "a" "https://evil" "https://x" 0)
+    (allows "a=(\"https://x.co\")" 0 "a" "https://x.com" "https://x" 0)
+    (allows "a=(\"https://x:8080\")" 0 "a" "http://x:8080" "https://x" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://*.x.com" "https://x" -1)
+    (allows "ab=*" 0 "a" "https://x" "https://x" 0)
+    (allows "a=(\"https://*.ExAmPlE.com\")" 4 "a" "https://sub.example.com" "https://x" 1)
+    (allows "a=*" 0 "" "https://x" "https://x" -1)
+    (allows "a=*" 0 "a!" "https://x" "https://x" -1)
+    (allows "a=self" 0 "a" "https://x" "https://x/" -1)
+    (allows "a=*" 0 "a" "https://x" "https://x\"" -1)
+    (allows "a=*" 0 "a" "null" "https://x" -1)
+    (allows "a=(\"http://a:443\")" 0 "a" "http://a" "https://x" 0)
+    (allows "a=(\"http://a:80\")" 0 "a" "http://a" "https://x" 1)
+    (allows "a=(\"https://*.com\")" 4 "a" "https://x.com" "https://x" 1)
+    (allows "a=(\"https://*.co.uk\")" 4 "a" "https://x.co.uk" "https://x" 1)
+    (allows "a=*;report-to=x" 0 "a" "https://x" "https://x" -10) 0))
+;; All three invalid span shapes in each query argument, through both APIs.
+(def- query-bad-span ((which i64) (s i64) (e i64)) -> i64
+  (let* ((b (exact "a=*")) (ft (exact "a")) (cl (exact "https://x"))
+         (fs (if (fx= which 0) s 0)) (fe (if (fx= which 0) e 1))
+         (cs (if (fx= which 1) s 0)) (ce (if (fx= which 1) e 9))
+         (os (if (fx= which 2) s 0)) (oe (if (fx= which 2) e 9))
+         ((m !i64-vec) (p/pp-validate-into b 0 3 0 3 1 (p/pp-meta-new 3))))
+    (progn
+      (eqn "bad query span" (p/pp-allows-origin b 0 3 0 3 1 ft fs fe cl cs ce cl os oe (p/pp-meta-new 3)) -1)
+      (eqn "bad borrowed span" (p/pp-query-origin b 0 3 0 ft fs fe cl cs ce cl os oe m) -1))))
+;; Admission limits and all nine independent bad spans must refuse before reads.
+(def- query-arguments () -> i64
+  (let ((b (exact "a=*")) (ft (exact "a")) (cl (exact "https://x")))
+    (progn
+      (query-bad-span 0 -1 1) (query-bad-span 0 0 2) (query-bad-span 0 1 0)
+      (query-bad-span 1 -1 9) (query-bad-span 1 0 10) (query-bad-span 1 2 1)
+      (query-bad-span 2 -1 9) (query-bad-span 2 0 10) (query-bad-span 2 2 1)
+      (eqn "query negative directive budget"
+        (p/pp-allows-origin b 0 3 0 3 -1 ft 0 1 cl 0 9 cl 0 9 (p/pp-meta-new 3)) -1)
+      (eqn "query zero directive budget"
+        (p/pp-allows-origin b 0 3 0 3 0 ft 0 1 cl 0 9 cl 0 9 (p/pp-meta-new 3)) -3)
+      (eqn "directive admission before max-len"
+        (p/pp-allows-origin b 0 3 0 0 -1 ft 0 1 cl 0 9 cl 0 9 (p/pp-meta-new 3)) -1) 0)))
+;; Small fixture construction only; never used by timing or GC loops.
+(def- letters ((n i64) (s str)) -> str
+  (if (fx= n 0) s (letters (fx- n 1) (cat s "a"))))
+;; Direct validation and query refusal independently cover strict origin boundaries.
+(def- origin-boundary ((host str) (want i64)) -> i64
+  (let* ((h (cat "a=(\"https://" host "\")")) (b (exact h))
+         ((m !i64-vec) (p/pp-validate-into b 0 (len h) 4 (len h) 1 (p/pp-meta-new (len h)))))
+    (progn (eqn "origin validation boundary" (p/pp-meta-rc m) want)
+      (allows "a=*" 0 "a" (cat "https://" host) "https://x" (if (fx= want 0) 1 -1)))))
+;; DNS total/label limits and invalid compressed/embedded IPv6 forms.
+(def- origin-boundaries () -> i64
+  (let* ((a (letters 63 "")) (z (letters 61 "")) (host (cat a "." a "." a "." z)))
+    (progn
+      (origin-boundary "[1:2:3:4:5:6:7:8::]" -9)
+      (origin-boundary "[::ffff:256.0.0.1]" -9)
+      (origin-boundary "[::1.2.3.4]" 0)
+      (origin-boundary "[::1.2.3]" -9)
+      (origin-boundary "[1:2:1.2.3.4]" -9)
+      (origin-boundary "[::a.2.3.4]" -9)
+      (origin-boundary "[::01.2.3.4]" -9)
+      (origin-boundary "[:1::]" -9)
+      (origin-boundary "*.[::1]" -9)
+      (eqn "host fixture length" (len host) 253)
+      (origin-boundary host 0) (origin-boundary (cat host "a") -9)
+      (origin-boundary a 0) (origin-boundary (cat a "a") -9) 0)))
+;; Reused metadata must discard old trie links, including dirty nonzero storage.
+(def- reused-query () -> i64
+  (let* ((b (exact "a=(self),camera=()")) (old (exact "ab=*,camera=*"))
+         (ft (framed "a" 2 98)) (cl (framed "https://x" 1 47))
+         ((m0 !i64-vec) (p/pp-validate-into old 0 (u8-vec-len old) 0 99 9 (i64-vec-make 608 77)))
+         ((m !i64-vec) (p/pp-validate-into b 0 (u8-vec-len b) 0 99 9 m0)))
+    (progn
+      (eqn "dirty scalar query" (p/pp-allows-origin b 0 (u8-vec-len b) 0 99 9
+        ft 2 3 cl 1 10 cl 1 10 (i64-vec-make 608 77)) 1)
+      (eqn "reused borrowed query" (p/pp-query-origin b 0 (u8-vec-len b) 0 ft 2 3 cl 1 10 cl 1 10 m) 1)
+      (eqn "reused node count" (p/pp-meta-node-count m) 8)
+      (eqn "reused raw slot 7" (i64-vec-ref m 7) 8)
+      (eqn "replaced trie absent" (p/pp-query-origin b 0 (u8-vec-len b) 0 (exact "ab") 0 2 cl 1 10 cl 1 10 m) 0) 0)))
+;; Check every reserved origin slot rather than merely the kind.
+(def- origin-reserved ((o &i64-vec) (i i64)) -> i64
+  (if (fx= i 8) 0 (progn (eqn "origin reserved zero" (i64-vec-ref o i) 0) (origin-reserved o (fx+ i 1)))))
+;; Iterator position, adjacent comma and bare item counts have exact contracts.
+(def- iterator-boundaries () -> i64
+  (let* ((b (exact "a=*"))
+         ((star !i64-vec) (p/pp-next-directive-into b 0 3 0 0 (p/pp-directive-new)))
+         ((self !i64-vec) (p/pp-next-directive-into (exact "a=self") 0 6 0 0 (p/pp-directive-new)))
+         ((empty !i64-vec) (p/pp-next-directive-into (exact "a=()") 0 4 0 0 (p/pp-directive-new))))
+    (progn
+      (eqn "empty header iterator" (i64-vec-ref (p/pp-next-directive-into (exact "") 0 0 0 0 (p/pp-directive-new)) 9) -4)
+      (eqn "adjacent comma" (i64-vec-ref (p/pp-next-directive-into (exact "a=*,,b=*") 0 8 0 0 (p/pp-directive-new)) 9) -4)
+      (eqn "directive pos end+2" (i64-vec-ref (p/pp-next-directive-into b 0 3 5 0 (p/pp-directive-new)) 9) -1)
+      (eqn "directive pos before start" (i64-vec-ref (p/pp-next-directive-into b 1 3 0 0 (p/pp-directive-new)) 9) -1)
+      (eqn "origin pos end+2" (i64-vec-ref (p/pp-next-origin-into b 2 3 5 0 (p/pp-origin-new)) 9) -1)
+      (eqn "origin pos before start" (i64-vec-ref (p/pp-next-origin-into b 2 3 1 0 (p/pp-origin-new)) 9) -1)
+      (eqn "bare star count" (i64-vec-ref star 7) 1)
+      (eqn "bare self count" (i64-vec-ref self 7) 1)
+      (eqn "empty list count" (i64-vec-ref empty 7) 0) 0)))
+;; Borrowed emission shares exact output and atomic refusal contracts.
+(def- reused-emission () -> i64
+  (let* ((s " a=( self  \"https://x\" ), b=*, a=() ") (b (framed s 3 97)) (e (fx+ 3 (len s)))
+         ((m !i64-vec) (p/pp-validate-into b 3 e 2 (len s) 3 (p/pp-meta-new (len s))))
+         (sz (p/pp-meta-canon-len m))
+         ((d !u8-vec) (p/pp-emit-canonical-from-meta-into b 3 e 2 sz (u8-vec-make (fx+ sz 2) 170) 1 m))
+         ((bad !i64-vec) (p/pp-validate-into (exact "a=") 0 2 0 2 1 (p/pp-meta-new 2))))
+    (progn
+      (eqn "borrowed size" (p/pp-emit-canonical-from-meta-check b 3 e 2 sz (fx+ sz 2) 1 m) 9)
+      (same d 1 "b=*, a=()" 0) (eqn "borrowed left canary" (u8-vec-ref d 0) 170)
+      (eqn "borrowed right canary" (u8-vec-ref d (fx+ sz 1)) 170)
+      (eqn "borrowed wrong size" (p/pp-emit-canonical-from-meta-check b 3 e 2 (fx+ sz 1) 99 0 m) -1)
+      (eqn "borrowed room" (p/pp-emit-canonical-from-meta-check b 3 e 2 sz sz 1 m) -12)
+      (eqn "borrowed negative window" (p/pp-emit-canonical-from-meta-check b -1 e 2 sz sz 0 m) -1)
+      (eqn "borrowed negative wp" (p/pp-emit-canonical-from-meta-check b 3 e 2 sz sz -1 m) -1)
+      (eqn "borrowed failed meta" (p/pp-emit-canonical-from-meta-check b 3 e 2 sz sz 0 bad) -7)
+      (canary (p/pp-emit-canonical-from-meta-into b 3 e 2 (fx+ sz 1) (u8-vec-make 99 170) 0 m) 0 99)
+      (canary (p/pp-emit-canonical-from-meta-into b 3 e 2 sz (u8-vec-make sz 170) 1 m) 0 sz)
+      (canary (p/pp-emit-canonical-from-meta-into b 3 e 2 sz (u8-vec-make sz 170) 0 bad) 0 sz) 0)))
+;; Foreign metadata reader dispatch.
+(def- reader ((m &i64-vec) (k i64)) -> i64
+  (case k (0 (p/pp-meta-rc m)) (1 (p/pp-meta-err-off m)) (2 (p/pp-meta-directive-count m))
+    (3 (p/pp-meta-dup-count m)) (4 (p/pp-meta-origin-count m)) (5 (p/pp-meta-canon-len m))
+    (6 (p/pp-meta-unique-count m)) (else (p/pp-meta-node-count m))))
+;; Every foreign accessor is exercised, retaining a nonconstant sum.
+(def- readers ((m &i64-vec) (k i64) (sum i64)) -> i64
+  (if (fx= k 8) sum (readers m (fx+ k 1) (fx+ sum (reader m k)))))
+;; Every short metadata vector and corrupt 64-bit sentinel.
+(def- foreign ((n i64)) -> i64
+  (if (fx= n 8) (progn
+      (eqn "INT64_MAX" (readers (i64-vec-make 8 9223372036854775807) 0 0) -8)
+      (eqn "INT64_MIN" (readers (i64-vec-make 8 -9223372036854775808) 0 0) -8)
+      (eqn "+2^60" (readers (i64-vec-make 8 1152921504606846976) 0 0) -8)
+      (eqn "below -2^60" (readers (i64-vec-make 8 -1152921504606846977) 0 0) -8)
+      (eqn "foreign rc positive" (p/pp-meta-rc (i64-vec-make 8 1)) -1)
+      (eqn "foreign rc -13" (p/pp-meta-rc (i64-vec-make 8 -13)) -1)
+      (eqn "foreign rc -12" (p/pp-meta-rc (i64-vec-make 8 -12)) -12))
+    (let (((m !i64-vec) (p/pp-validate-into (exact "a=*") 0 3 0 3 1 (i64-vec-make n 77))))
+      (progn (eqn "short readers" (readers m 0 0) -8) (if (fx> n 0) (eqn "short untouched" (i64-vec-ref m 0) 77) 0)
+        (foreign (fx+ n 1))))))
+;; Independent character alphabets, no parser masks.
+(def- letter? ((c i64)) -> bool (and (fx>= c 97) (fx<= c 122)))
+;; Feature continuation alphabet.
+(def- cont? ((c i64)) -> bool (or (letter? c) (and (fx>= c 48) (fx<= c 57)) (fx= c 45)))
+;; Byte substitution checked at both slice starts.
+(def- hole ((s str) (at i64) (c i64) (off i64) (f i64) (valid bool)) -> i64
+  (let* (((b !u8-vec) (fill s 0 (u8-vec-make (fx+ (fx+ off (len s)) 1) 97) off))
+         ((v !u8-vec) (u8-vec-set b (fx+ off at) c))
+         ((m !i64-vec) (p/pp-validate-into v off (fx+ off (len s)) f (len s) 99 (p/pp-meta-new (len s)))))
+    (yes (cat "byte sweep " s " c=" (str c)) (equal (fx= (p/pp-meta-rc m) 0) valid))))
+;; 256-byte sweeps in feature, equals, OWS, list separation, host and port.
+(def- sweep-at ((c i64) (off i64)) -> i64
+  (progn (hole "xa=*" 0 c off 0 (or (letter? c) (fx= c 32) (fx= c 9)))
+    (hole "ax=*" 1 c off 0 (cont? c)) (hole "a?*" 1 c off 0 (fx= c 61))
+    (hole "a=*?" 3 c off 0 (or (fx= c 32) (fx= c 9)))
+    (hole "a=(self?self)" 7 c off 0 (fx= c 32))
+    (hole "a=(\"https://x?x\")" 13 c off 0
+      (or (letter? c) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 46)))
+    (hole "a=(\"http://x:?\")" 13 c off 0 (and (fx>= c 48) (fx<= c 57)))
+    (hole "a=(\"https://[::?]\")" 15 c off 0
+      (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
+    (hole "a=(\"http://1.?.3.4\")" 13 c off 0 (and (fx>= c 48) (fx<= c 57)))
+    (hole "a=(?)" 3 c off 0 (or (fx= c 32) (fx= c 42)))
+    (hole "a=(?elf)" 3 c off 0 (fx= c 115))))
+;; Full byte domain at both starts.
+(def- sweep ((c i64)) -> i64
+  (if (fx= c 256) 0 (progn (sweep-at c 0) (sweep-at c 3) (sweep (fx+ c 1)))))
+;; Boundary and foreign fixnum arguments before scans.
+(def- arguments () -> i64
+  (let ((b (exact "a=*")))
+    (progn
+      (eqn "negative start" (p/pp-canonical-size b -1 3 0 3 1 (p/pp-meta-new 3)) -1)
+      (eqn "oversized end" (p/pp-canonical-size b 0 4 0 3 1 (p/pp-meta-new 3)) -1)
+      (eqn "reverse bounds" (p/pp-canonical-size b 2 1 0 3 1 (p/pp-meta-new 3)) -1)
+      (eqn "foreign end" (p/pp-canonical-size b 0 1152921504606846975 0 3 1 (p/pp-meta-new 3)) -1)
+      (eqn "negative limit" (p/pp-canonical-size b 0 3 0 -1 1 (p/pp-meta-new 3)) -1)
+      (eqn "negative count" (p/pp-canonical-size b 0 3 0 3 -1 (p/pp-meta-new 3)) -1)
+      (eqn "short workspace" (p/pp-canonical-size b 0 3 0 3 1 (i64-vec-make 31 0)) -1)
+      (eqn "negative wp" (p/pp-emit-canonical-check b 0 3 0 3 1 3 3 -1 (p/pp-meta-new 3)) -1)
+      (eqn "bad dlen" (p/pp-emit-canonical-check b 0 3 0 3 1 3 -1 0 (p/pp-meta-new 3)) -1)
+      (eqn "bad size" (p/pp-emit-canonical-check b 0 3 0 3 1 -1 3 0 (p/pp-meta-new 3)) -1)
+      (eqn "bad wp" (p/pp-emit-canonical-check b 0 3 0 3 1 3 3 4 (p/pp-meta-new 3)) -1)
+      (eqn "max-len before room" (p/pp-emit-canonical-check b 0 3 0 0 1 3 0 0 (p/pp-meta-new 3)) -2)
+      (eqn "room before scan" (p/pp-emit-canonical-check b 0 2 0 3 1 3 0 0 (p/pp-meta-new 3)) -12)
+      (canary (p/pp-emit-canonical-into b 0 3 0 3 1 3 (u8-vec-make 3 170) -1 (p/pp-meta-new 3)) 0 3)
+      (eqn "iterator bad pos" (i64-vec-ref (p/pp-next-directive-into b 0 3 -1 0 (p/pp-directive-new)) 9) -1)
+      (eqn "iterator bad end" (i64-vec-ref (p/pp-next-origin-into b 0 4 0 0 (p/pp-origin-new)) 9) -1)
+      (eqn "iterator bad flags" (i64-vec-ref (p/pp-next-directive-into b 0 3 4 8 (p/pp-directive-new)) 9) -1)
+      (eqn "iterator short" (i64-vec-ref (p/pp-next-directive-into b 0 3 0 0 (i64-vec-make 9 77)) 0) 77)
+      (eqn "origin short" (i64-vec-ref (p/pp-next-origin-into b 0 3 0 0 (i64-vec-make 9 77)) 0) 77)
+      (eqn "flags" (fx+ (fx+ (p/FLAG-NONE) (p/FLAG-ALLOW-EMPTY)) (fx+ (p/FLAG-LAST-WINS) (p/FLAG-ALLOW-WILDCARD))) 7)
+      (eqn "meta length" (p/pp-meta-len) 8) 0)))
+;; Exact iterator spans and empty lists.
+(def- iterators () -> i64
+  (let* ((s "a=(self \"https://x\" *),b=()") (b (framed s 2 41)) (e (fx+ 2 (len s)))
+         ((d !i64-vec) (p/pp-next-directive-into b 2 e 2 0 (p/pp-directive-new)))
+         ((o !i64-vec) (p/pp-next-origin-into b (i64-vec-ref d 4) (i64-vec-ref d 5) (i64-vec-ref d 4) 0 (p/pp-origin-new)))
+         (_a (progn (eqn "key offset" (i64-vec-ref d 0) 2) (eqn "key length" (i64-vec-ref d 1) 1)
+               (eqn "list kind" (i64-vec-ref d 6) 3) (eqn "item count" (i64-vec-ref d 7) 3)
+               (eqn "self kind" (i64-vec-ref o 2) 2) (eqn "self offset" (i64-vec-ref o 0) 5) (eqn "self len" (i64-vec-ref o 1) 4)
+               (origin-reserved o 3) (eqn "self next" (i64-vec-ref o 8) 10) (eqn "self status" (i64-vec-ref o 9) 0)))
+         ((o2 !i64-vec) (p/pp-next-origin-into b (i64-vec-ref d 4) (i64-vec-ref d 5) (i64-vec-ref o 8) 0 o))
+         (_b (progn (eqn "origin kind" (i64-vec-ref o2 2) 3) (eqn "origin offset" (i64-vec-ref o2 0) 11) (eqn "origin len" (i64-vec-ref o2 1) 9)
+               (origin-reserved o2 3) (eqn "quoted next" (i64-vec-ref o2 8) 22) (eqn "quoted status" (i64-vec-ref o2 9) 0)))
+         ((o3 !i64-vec) (p/pp-next-origin-into b (i64-vec-ref d 4) (i64-vec-ref d 5) (i64-vec-ref o2 8) 0 o2))
+         (_c (progn (eqn "star kind" (i64-vec-ref o3 2) 1) (eqn "star offset" (i64-vec-ref o3 0) 22)
+               (eqn "star length" (i64-vec-ref o3 1) 1) (origin-reserved o3 3)
+               (eqn "star next" (i64-vec-ref o3 8) 24) (eqn "star status" (i64-vec-ref o3 9) 0)))
+         ((o4 !i64-vec) (p/pp-next-origin-into b (i64-vec-ref d 4) (i64-vec-ref d 5) (i64-vec-ref o3 8) 0 o3)))
+    (progn (eqn "origin exhausted" (i64-vec-ref o4 9) 1)
+      (eqn "exhausted origin offset" (i64-vec-ref o4 0) -1) (eqn "exhausted origin length" (i64-vec-ref o4 1) 0)
+      (eqn "exhausted origin kind" (i64-vec-ref o4 2) -1) (eqn "exhausted slot3" (i64-vec-ref o4 3) 0)
+      (eqn "exhausted slot4" (i64-vec-ref o4 4) -1) (eqn "exhausted slot5" (i64-vec-ref o4 5) -1)
+      (eqn "exhausted slot6" (i64-vec-ref o4 6) 0) (eqn "exhausted slot7" (i64-vec-ref o4 7) 0)
+      (eqn "exhausted next" (i64-vec-ref o4 8) 24)
+      (eqn "trailing comma iter" (i64-vec-ref (p/pp-next-directive-into (framed "a=*," 0 97) 0 4 0 0 (p/pp-directive-new)) 9) -4)
+      (eqn "origin missing separator" (i64-vec-ref (p/pp-next-origin-into (exact "self*") 0 5 0 0 (p/pp-origin-new)) 9) -8)
+      (eqn "origin truncated quote" (i64-vec-ref (p/pp-next-origin-into (framed "\"https://x" 0 34) 0 10 0 0 (p/pp-origin-new)) 9) -9) 0)))
+;; Fill unique feature directives in linear time, not quadratic string concatenation.
+(def- stress-fill ((b !u8-vec) (i i64) (n i64) (wp i64)) -> !u8-vec
+  (if (fx= i n) b
+    (let ((s (cat "f" (str i) "=(),"))) (stress-fill (fill s 0 b wp) (fx+ i 1) n (fx+ wp (len s))))))
+;; 5000 directives execute on compact Wasm with a 200 KiB host stack.
+(def stress () -> i64
+  (let* ((b (stress-fill (u8-vec-make 43890 32) 0 5000 0)) (e 43889)
+         ((m !i64-vec) (p/pp-validate-into b 0 e 0 e 5000 (p/pp-meta-new e)))
+         (sz (p/pp-meta-canon-len m))
+         ((d !u8-vec) (p/pp-emit-canonical-into b 0 e 0 e 5000 sz (u8-vec-make sz 170) 0 (p/pp-meta-new e))))
+    (progn (eqn "stress status" (p/pp-meta-rc m) 0) (eqn "stress count" (p/pp-meta-directive-count m) 5000)
+      (eqn "stress walk" (walk b 0 e 0 0 0 (p/pp-directive-new)) 5000)
+      (eqn "stress size" sz 48888) (same d 0 "f0=(), f1=()" 0) 0)))
+;; O(1) repeated refusals of one MiB of SP with max-len=0.
+(def- early-loop ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx= n 0) (p/pp-meta-rc m)
+    (early-loop b (fx- n 1) (p/pp-validate-into b 0 1048576 0 0 99 m))))
+;; Entry for the package runner's timed early-admission gate.
+(def early-refusals () -> str
+  (progn (eqn "early refusal" (early-loop (u8-vec-make 1048576 32) 10000 (p/pp-meta-new 0)) -2) "PP_EARLY_REFUSALS_OK"))
+;; Twenty queries borrow the same validated trie, without any revalidation.
+(def- gc-queries ((n i64) (sum i64) (b &u8-vec) (ft &u8-vec) (cl &u8-vec) (m &i64-vec)) -> i64
+  (if (fx= n 0) sum
+    (gc-queries (fx- n 1) (fx+ sum (p/pp-query-origin b 0 30 0 ft 0 1 cl 0 9 cl 0 9 m)) b ft cl m)))
+;; Reuse validator, both iterators, evaluator and emitter. All storage is allocated
+;; before the loop; query results, size checks and emitted bytes affect the checksum.
+(def- gc-loop ((k i64) (n i64) (acc i64) (b &u8-vec) (ft &u8-vec) (cl &u8-vec)
+               (hi &i64-vec) (lo &i64-vec) (big &i64-vec) (neg &i64-vec) (short &i64-vec)
+               (m !i64-vec) (d !i64-vec) (o !i64-vec) (dst !u8-vec)) -> i64
+  (if (fx= n 0) acc
+    (let* (((m1 !i64-vec) (p/pp-validate-into b 0 30 0 30 2 m))
+           ((d1 !i64-vec) (p/pp-next-directive-into b 0 30 0 0 d))
+           ((o1 !i64-vec) (p/pp-next-origin-into b 3 19 3 0 o))
+           (q (gc-queries 20 0 b ft cl m1))
+           (sz (p/pp-emit-canonical-from-meta-check b 0 30 0 31 33 1 m1))
+           ((dst1 !u8-vec) (p/pp-emit-canonical-from-meta-into b 0 30 0 31 dst 1 m1))
+           (v (if (fx= k 0)
+                (fx+ (fx+ q sz) (fx+ (u8-vec-ref dst1 1)
+                  (fx+ (p/pp-meta-directive-count m1) (fx+ (i64-vec-ref d1 7) (i64-vec-ref o1 2)))))
+                (fx+ (fx+ (readers hi 0 0) (readers lo 0 0))
+                     (fx+ (readers big 0 0) (fx+ (readers neg 0 0) (readers short 0 0)))))))
+      (gc-loop k (fx- n 1) (fx+ acc v) b ft cl hi lo big neg short m1 d1 o1 dst1))))
+;; Seed 100000, core +154/round, foreign -40/round. Equal-length entry point
+;; names and the nonzero seed avoid CLI/output allocation noise across counts.
+(def gc-probe ((k i64) (n i64)) -> i64
+  (gc-loop k n 100000 (exact "a=(self \"https://x\"),camera=()") (exact "a") (exact "https://x")
+    (i64-vec-make 8 9223372036854775807) (i64-vec-make 8 -9223372036854775808)
+    (i64-vec-make 8 1152921504606846976) (i64-vec-make 8 -1152921504606846977) (i64-vec-make 7 0)
+    (p/pp-meta-new 30) (p/pp-directive-new) (p/pp-origin-new) (u8-vec-make 33 170)))
+;; Equal-length zero-round entry point avoids CLI argument-parser allocation noise.
+(def gc-probe-0000 () -> i64 (gc-probe 0 0))
+;; Nonconstant checked-core checksum, 2000 real rounds.
+(def gc-probe-2000 () -> i64 (gc-probe 0 2000))
+;; Equal-length zero-round foreign-metadata entry point.
+(def gc-probe-foreign-0000 () -> i64 (gc-probe 1 0))
+;; Foreign-slot checksum, 2000 rounds over every accessor and sentinel.
+(def gc-probe-foreign-2000 () -> i64 (gc-probe 1 2000))
+;; Repeated accepted-input scans; only the setup allocates.
+(def- scale-loop ((b &u8-vec) (n i64) (rounds i64) (acc i64) (m !i64-vec)) -> i64
+  (if (fx= rounds 0) acc
+    (let (((w !i64-vec) (p/pp-validate-into b 0 n 0 n 1 m)))
+      (progn (eqn "scale accepted" (p/pp-meta-rc w) 0)
+        (scale-loop b n (fx- rounds 1) (fx+ acc (p/pp-meta-canon-len w)) w)))))
+;; Two accepted lengths are timed by the package runner, best of five.
+(def scale ((n i64) (rounds i64)) -> i64
+  (let (((b !u8-vec) (u8-vec-set (fill "a=(" 0 (u8-vec-make n 32) 0) (fx- n 1) 41)))
+    (scale-loop b n rounds 0 (p/pp-meta-new n))))
+;; Wrappers consume their scratch. Compare one call each against identical setup,
+;; without aliasing or pretending a consumed workspace can be reused.
+(def gc-probe-wrappers ((n i64)) -> i64
+  (let* ((b (exact "a=(self \"https://x\"),camera=()")) (ft (exact "a")) (cl (exact "https://x"))
+         ((m0 !i64-vec) (p/pp-meta-new 30)) ((m1 !i64-vec) (p/pp-meta-new 30))
+         ((m2 !i64-vec) (p/pp-meta-new 30)) ((m3 !i64-vec) (p/pp-meta-new 30))
+         ((dst !u8-vec) (u8-vec-make 33 170)))
+    (if (fx= n 0) 100000
+      (let* ((q (p/pp-allows-origin b 0 30 0 30 2 ft 0 1 cl 0 9 cl 0 9 m0))
+             (sz (p/pp-canonical-size b 0 30 0 30 2 m1))
+             (ck (p/pp-emit-canonical-check b 0 30 0 30 2 31 33 1 m2))
+             ((d !u8-vec) (p/pp-emit-canonical-into b 0 30 0 30 2 31 dst 1 m3)))
+        (fx+ 100000 (fx+ (fx+ q sz) (fx+ ck (u8-vec-ref d 1))))))))
+;; Equal-length zero-call wrapper entry point retains all setup allocations.
+(def gc-probe-wrappers-0000 () -> i64 (gc-probe-wrappers 0))
+;; Live checksum exercises all four validating wrappers once each.
+(def gc-probe-wrappers-0001 () -> i64 (gc-probe-wrappers 1))
+;; Build different names or origins in linear time; buffer capacity bounds each append.
+(def- shape-fill ((b !u8-vec) (i i64) (n i64) (wp i64) (items bool)) -> !u8-vec
+  (if (fx= i n) b
+    (let ((s (if items (cat "\"https://a" (str i) ".example\" ") (cat "f" (str i) "=(),"))))
+      (shape-fill (fill s 0 b wp) (fx+ i 1) n (fx+ wp (len s)) items))))
+;; Each round validates, walks all directives/items and emits exact canonical bytes.
+(def- shape-loop ((b &u8-vec) (e i64) (n i64) (rounds i64) (items bool) (acc i64)
+                   (m !i64-vec) (d !i64-vec) (o !i64-vec) (dst !u8-vec)) -> i64
+  (if (fx= rounds 0) acc
+    (let* (((w !i64-vec) (p/pp-validate-into b 0 e 0 e n m))
+           (_rc (eqn "shape accepted" (p/pp-meta-rc w) 0))
+           ((di !i64-vec) (p/pp-next-directive-into b 0 e 0 0 d))
+           (_count (eqn "shape count" (if items (i64-vec-ref di 7) (p/pp-meta-directive-count w)) n))
+           ((d2 !i64-vec) (if items di (shape-directives b e (i64-vec-ref di 8) n 1 di)))
+           ((o2 !i64-vec) (if items (shape-items b 3 (fx- e 1) 3 n 0 o) o))
+           (sz (p/pp-meta-canon-len w))
+           ((out !u8-vec) (p/pp-emit-canonical-from-meta-into b 0 e 0 sz dst 0 w)))
+      (progn (eqn "shape first byte" (u8-vec-ref out 0) (if items 97 102))
+        (shape-loop b e n (fx- rounds 1) items (fx+ acc n) w d2 o2 out)))))
+;; Directive iteration returns its workspace, so repeated rounds preserve uniqueness.
+(def- shape-directives ((b &u8-vec) (e i64) (pos i64) (n i64) (count i64) (d !i64-vec)) -> !i64-vec
+  (let (((out !i64-vec) (p/pp-next-directive-into b 0 e pos 0 d)))
+    (if (fx= (i64-vec-ref out 9) 0) (shape-directives b e (i64-vec-ref out 8) n (fx+ count 1) out)
+      (progn (eqn "shape directive exhaustion" (i64-vec-ref out 9) 1)
+        (eqn "shape directive count" count n) out))))
+;; Item walk checks every distinct serialized origin, not just a count from validation.
+(def- shape-items ((b &u8-vec) (s i64) (e i64) (pos i64) (n i64) (count i64) (o !i64-vec)) -> !i64-vec
+  (let (((out !i64-vec) (p/pp-next-origin-into b s e pos 0 o)))
+    (if (fx= (i64-vec-ref out 9) 0) (shape-items b s e (i64-vec-ref out 8) n (fx+ count 1) out)
+      (progn (eqn "shape item exhaustion" (i64-vec-ref out 9) 1) (eqn "shape item count" count n) out))))
+;; Exact generated window length; only fixture setup allocates strings.
+(def- shape-length ((items bool) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx= i n) acc
+    (shape-length items (fx+ i 1) n (fx+ acc (fx+ (len (str i)) (if items 20 5))))))
+;; Compare N and 4N different features or origins; all setup is outside repeated work.
+(def scale-shape ((items bool) (n i64) (rounds i64)) -> i64
+  (let* ((wp (shape-length items 0 n (if items 3 0))) (e (if items (fx+ wp 1) (fx- wp 1)))
+         ((b !u8-vec) (shape-fill (if items (fill "a=(" 0 (u8-vec-make e 32) 0)
+                                    (u8-vec-make wp 32)) 0 n (if items 3 0) items))
+         ((src !u8-vec) (if items (u8-vec-set b wp 41) b)))
+    (shape-loop src e n rounds items 0 (p/pp-meta-new e) (p/pp-directive-new) (p/pp-origin-new)
+      (u8-vec-make (fx* 2 e) 170))))
+;; One independent-oracle record checks status, evaluation and canonical bytes.
+(def- oracle-one ((h str) (f i64) (feature str) (caller str) (own str) (valid i64) (want i64) (canon str)) -> i64
+  (let* ((b (framed h 3 97)) (e (fx+ 3 (len h)))
+         ((w !i64-vec) (p/pp-validate-into b 3 e f (len h) 999 (p/pp-meta-new (len h))))
+         (rc (p/pp-meta-rc w))
+         (v (p/pp-allows-origin b 3 e f (len h) 999 (exact feature) 0 (len feature)
+              (exact caller) 0 (len caller) (exact own) 0 (len own) (p/pp-meta-new (len h)))))
+    (progn (yes (cat "oracle status " h) (equal (fx= rc 0) (fx= valid 1)))
+      (if (fx= valid 1)
+        (progn (eqn (cat "oracle permission " h) v want)
+          (eqn "oracle canonical size" (p/pp-meta-canon-len w) (len canon))
+          (same (p/pp-emit-canonical-into b 3 e f (len h) 999 (len canon)
+                  (u8-vec-make (len canon) 170) 0 (p/pp-meta-new (len h))) 0 canon 0))
+        (yes "oracle fail closed" (fx< v 0))) 1)))
+;; Tail-fold independent differential records without growing the host stack.
+(def- oracle-fold ((rows (list (list str))) (n i64)) -> i64
+  (if (null rows) n
+    (let ((r (car rows)))
+      (oracle-fold (cdr rows)
+        (fx+ n (oracle-one (nth 0 r) (fx- (byte (nth 1 r) 0) 48) (nth 2 r) (nth 3 r) (nth 4 r)
+                  (fx- (byte (nth 5 r) 0) 48) (fx- (byte (nth 6 r) 0) 48) (nth 7 r)))))))
+;; A runnable independent fixture batch, kept in the normal execution runner.
+(def- oracle-fixtures () -> i64
+  (eqn "oracle fixture count" (oracle-fold
+    '(("a=*" "0" "a" "https://x" "https://y" "1" "1" "a=*")
+      ("a=()" "0" "a" "https://x" "https://x" "1" "0" "a=()")
+      ("a=*;x" "0" "a" "https://x" "https://x" "0" "0" "")) 0) 3))
+;; Origin comparisons change one component at a time, through both query APIs.
+(def- rule-origins () -> i64
+  (progn
+    (allows "a=(\"https://x.com:8443\")" 0 "a" "https://x.com" "https://z" 0)
+    (allows "a=(\"https://x.com:8443\")" 0 "a" "https://x.com:443" "https://z" 0)
+    (allows "a=(\"https://x.com:8443\")" 0 "a" "https://x.com:8443" "https://z" 1)
+    (allows "a=(\"https://*.x.com:8443\")" 4 "a" "https://a.x.com" "https://z" 0)
+    (allows "a=(\"https://*.x.com:8443\")" 4 "a" "https://a.x.com:443" "https://z" 0)
+    (allows "a=(\"https://*.x.com:8443\")" 4 "a" "https://a.x.com:8443" "https://z" 1)
+    (allows "a=(\"https://x.com\")" 0 "a" "http://x.com:443" "https://z" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "http://a.x.com:443" "https://z" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "http://a.x.com" "https://z" 0)
+    (allows "a=(\"https://x.com\")" 0 "a" "https://y.com" "https://z" 0)
+    (allows "a=(\"https://x.com\")" 0 "a" "https://ax.com" "https://z" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://a.y.com" "https://z" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://a.ax.com" "https://z" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://a.x.com:443" "https://z" 1)
+    (allows "a=(\"https://x.com\")" 0 "a" "https://X.COM:443" "https://z" 1)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://A.X.COM" "https://z" 1)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://x.com" "https://z" 0)
+    (allows "a=(\"https://*.x.com\")" 4 "a" "https://ax.com" "https://z" 0)
+    (allows "a=(\"https://x.com\")" 0 "a" "https://a.x.com" "https://z" 0)
+    (allows "a=(\"http://x:0\")" 0 "a" "http://x:80" "https://z" 0)
+    (allows "a=(\"http://*.x:0\")" 4 "a" "http://a.x:80" "https://z" 0)
+    (allows "a=(\"http://*.x:0\")" 4 "a" "http://a.x:0" "https://z" 1)
+    (allows "a=(\"https://[ABCD::1]\")" 0 "a" "https://[abcd::1]:443" "https://z" 1)
+    (allows "a=(\"https://[::1]\")" 0 "a" "https://[0:0:0:0:0:0:0:1]" "https://z" 0)
+    (allows "a=*" 0 "a" "https://x\"junk" "https://z" -1)
+    (allows "a=(\"https://x\")" 0 "a" "https://x\"junk" "https://z" -1)
+    (allows "a=(\"https://*.x\")" 4 "a" "https://a.x\"junk" "https://z" -1)
+    (allows "a=*" 0 "a" "https://z" "https://x\"junk" -1) 0))
+;; A DNS/port syntax rule is isolated in exact and wildcard serialized origins.
+(def- dns-rule ((host str) (at i64)) -> i64
+  (progn
+    (bad (cat "a=(\"https://" host "\")") 0 -9 (fx+ 12 at))
+    (bad (cat "a=(\"https://*." host "\")") 4 -9 (fx+ 14 at))
+    (allows "a=*" 0 "a" (cat "https://" host) "https://z" -1)
+    (allows "a=(\"https://*.z\")" 4 "a" (cat "https://" host) "https://z" -1)))
+;; Header grammar, strict hosts and ports, and standards departures have explicit fixtures.
+(def- rule-syntax () -> i64
+  (progn
+    (good "a0-z=*,az9=(self * \"https://x\")" 0 2 0 1 "a0-z=*, az9=(self * \"https://x\")")
+    (good "a=(\"https://x:0\" \"https://x:65535\")" 0 1 0 2 "a=(\"https://x:0\" \"https://x:65535\")")
+    (good "a=(\"https://*.x:0\" \"https://*.x:65535\")" 4 1 0 2 "a=(\"https://*.x:0\" \"https://*.x:65535\")")
+    (dns-rule "a..b" 2) (dns-rule "-a" 0) (dns-rule "a-" 2)
+    (dns-rule "a-.b" 2) (dns-rule "a.-b" 2) (dns-rule "a." 2)
+    (dns-rule "1.2.3.256" 9) (dns-rule "01.2.3.4" 8)
+    (dns-rule "1.2.3" 5) (dns-rule "a.123" 5)
+    (dns-rule "x:65536" 6) (dns-rule "x:80a" 4) (dns-rule "x:00" 3)
+    (dns-rule "x:01" 3) (dns-rule "x:" 2)
+    (dns-rule "x/y" 1) (dns-rule "x?y" 1) (dns-rule "x#y" 1)
+    (dns-rule "u@x" 1) (dns-rule "x\\y" 1) (dns-rule "x_y" 1)
+    (bad "a=(\"https://[::1:]\")" 0 -9 17)
+    (bad "a=(\"https://[::12345]\")" 0 -9 19)
+    (bad "a=(\"https://[v1.a]\")" 0 -9 13)
+    (bad "a=(\"https://[1:2:3:4:5:6:7]\")" 0 -9 26)
+    (bad "a=(\"https://[1::2::3]\")" 0 -9 18)
+    (bad "a=(\"https://*.1.2.3.4\")" 4 -9 21)
+    (bad "a=(\"https://*.[::1]\")" 4 -9 19)
+    (bad "a=(\"HTTP://*.x\")" 4 -9 4)
+    (bad "a=(\"ftp://*.x\")" 4 -9 4)
+    (bad "a=(\"https://*.\")" 4 -9 14)
+    (bad "a=(\"https://x\";x)" 0 -8 14)
+    (bad "a=(self),b=*;report-to=x" 0 -10 12) 0))
+;; One malformed header window or flag is checked by all three borrowed APIs.
+(def- meta-window ((s i64) (e i64) (f i64)) -> i64
+  (let* ((b (exact "a=*")) (cl (exact "https://x"))
+         ((m !i64-vec) (p/pp-validate-into b 0 3 0 3 1 (p/pp-meta-new 3))))
+    (progn
+      (eqn "borrowed header arguments" (p/pp-query-origin b s e f (exact "a") 0 1 cl 0 9 cl 0 9 m) -1)
+      (eqn "borrowed emitter arguments" (p/pp-emit-canonical-from-meta-check b s e f 3 3 0 m) -1)
+      (canary (p/pp-emit-canonical-from-meta-into b s e f 3 (u8-vec-make 3 170) 0 m) 0 3))))
+;; Bad announced length, destination length and offset independently refuse before writes.
+(def- meta-room ((sz i64) (dl i64) (wp i64) (rc i64)) -> i64
+  (let* ((b (exact "a=*"))
+         ((m !i64-vec) (p/pp-validate-into b 0 3 0 3 1 (p/pp-meta-new 3))))
+    (progn
+      (eqn "borrowed room arguments" (p/pp-emit-canonical-from-meta-check b 0 3 0 sz dl wp m) rc)
+      (if (and (fx>= dl 0) (fx<= dl 99)) (canary (p/pp-emit-canonical-from-meta-into b 0 3 0 sz (u8-vec-make dl 170) wp m) 0 dl) 0))))
+;; Every short metadata length is checked by every borrowed entry point.
+(def- meta-short ((n i64)) -> i64
+  (if (fx= n 14) 0
+    (let ((b (exact "a=*")) (cl (exact "https://x")) (m (i64-vec-make n 0)))
+      (progn
+        (eqn "short query metadata" (p/pp-query-origin b 0 3 0 (exact "a") 0 1 cl 0 9 cl 0 9 m) -1)
+        (eqn "short emitter metadata" (p/pp-emit-canonical-from-meta-check b 0 3 0 3 3 0 m) -1)
+        (eqn "short zero-size metadata" (p/pp-emit-canonical-from-meta-check b 0 3 0 0 0 0 m) -1)
+        (canary (p/pp-emit-canonical-from-meta-into b 0 3 0 0 (u8-vec-make 3 170) 0 m) 0 3)
+        (canary (p/pp-emit-canonical-from-meta-into b 0 3 0 3 (u8-vec-make 3 170) 0 m) 0 3)
+        (meta-short (fx+ n 1))))))
+;; Each framing rule is isolated with an exact origin and with a wildcard origin.
+(def- rule-framing ((wild bool)) -> i64
+  (let* ((f (if wild 4 0)) (o (if wild "\"https://*.x\"" "\"https://x\""))
+         (v (cat "(" o ")")) (h (cat "a=" v)) (n (len h)))
+    (progn
+      (good (cat " \t" h "\t, b=self \t") f 2 0 1 (cat h ", b=self"))
+      (good (cat "a=(  " o "   self  )") f 1 0 1 (cat "a=(" o " self)"))
+      (bad (cat "A=" v) f -5 0) (bad (cat "1a=" v) f -5 0)
+      (bad (cat "a =" v) f -6 1) (bad (cat "a_b=" v) f -6 1)
+      (bad (cat "a= " v) f -7 2) (bad (cat "a=(\t" o ")") f -7 3)
+      (bad (cat "a=(" o "\tself)") f -8 (fx+ 3 (len o)))
+      (bad (cat "a=(" o "self)") f -8 (fx+ 3 (len o)))
+      (bad (cat "a=(" o) f -8 (fx- n 1))
+      (bad (cat h ";report-to=x") f -10 n)
+      (bad (cat h " b=*") f -10 (fx+ n 1))
+      (bad (cat h ",a=*") f -11 (fx+ n 1))
+      (good (cat h ",a=()") (fx+ f 2) 2 1 1 "a=()") 0)))
+;; Argument partitions include negative, reversed, oversized and foreign integer bounds.
+(def- meta-arguments () -> i64
+  (progn
+    (meta-window -1 3 0) (meta-window 0 4 0) (meta-window 2 1 0)
+    (meta-window 0 3 -1) (meta-window 0 3 8) (meta-window 0 1152921504606846975 0)
+    (meta-room -1 3 0 -1) (meta-room 3 -1 0 -1) (meta-room 3 3 -1 -1)
+    (meta-room 3 3 4 -1) (meta-room 3 3 1 -12) (meta-room 3 2 0 -12)
+    (meta-room 2 3 0 -1) (meta-room 4 4 0 -1)
+    (meta-room 1152921504606846975 3 0 -12)
+    (meta-room 3 3 1152921504606846975 -1) (meta-short 0) 0))
+;; Compare all ten public slots to independent literal expectations.
+(def- slots ((o &i64-vec) (want (list i64)) (i i64)) -> i64
+  (if (null want) (eqn "ten slots" i 10)
+    (progn (eqn (cat "iterator slot " (str i)) (i64-vec-ref o i) (car want))
+      (slots o (cdr want) (fx+ i 1)))))
+;; Full iterator failures retain their exact absolute error offset at nonzero start.
+(def- iter-failure ((s str) (origin bool) (at i64) (rc i64) (g i64)) -> i64
+  (let* ((b (framed s 3 g)) (e (fx+ 3 (len s)))
+         ((o !i64-vec) (if origin (p/pp-next-origin-into b 3 e 3 0 (p/pp-origin-new))
+                          (p/pp-next-directive-into b 3 e 3 0 (p/pp-directive-new)))))
+    (slots o (list -1 0 -1 0 -1 -1 0 0 (fx+ 3 at) rc) 0)))
+;; Every successful, failed and exhausted slot is compared with valid bytes behind end.
+(def- iterator-all-slots () -> i64
+  (let* ((b (framed "a=(self \"https://x\" *),b=()" 2 97))
+         ((d !i64-vec) (p/pp-next-directive-into b 2 29 2 0 (p/pp-directive-new)))
+         (_d (slots d '(2 1 4 20 5 23 3 3 25 0) 0))
+         ((d2 !i64-vec) (p/pp-next-directive-into b 2 29 25 0 d))
+         (_d2 (slots d2 '(25 1 27 2 28 28 3 0 30 0) 0))
+         ((d3 !i64-vec) (p/pp-next-directive-into b 2 29 30 0 d2))
+         ((o !i64-vec) (p/pp-next-origin-into b 5 23 5 0 (p/pp-origin-new)))
+         (_o (slots o '(5 4 2 0 0 0 0 0 10 0) 0))
+         ((o2 !i64-vec) (p/pp-next-origin-into b 5 23 10 0 o))
+         (_o2 (slots o2 '(11 9 3 0 0 0 0 0 22 0) 0))
+         ((o3 !i64-vec) (p/pp-next-origin-into b 5 23 22 0 o2))
+         (_o3 (slots o3 '(22 1 1 0 0 0 0 0 24 0) 0))
+         ((o4 !i64-vec) (p/pp-next-origin-into b 5 23 24 0 o3)))
+    (progn
+      (slots d3 '(-1 0 -1 0 -1 -1 0 0 30 1) 0)
+      (slots o4 '(-1 0 -1 0 -1 -1 0 0 24 1) 0)
+      (slots (p/pp-next-directive-into (framed "a=*" 3 97) 3 6 3 0 (p/pp-directive-new)) '(3 1 5 1 -1 -1 1 1 7 0) 0)
+      (slots (p/pp-next-origin-into (framed "self" 3 115) 3 7 3 0 (p/pp-origin-new)) '(3 4 2 0 0 0 0 0 8 0) 0)
+      (slots (p/pp-next-origin-into (framed "\"https://x\"" 3 32) 3 14 3 0 (p/pp-origin-new)) '(4 9 3 0 0 0 0 0 15 0) 0)
+      (slots (p/pp-next-origin-into (framed "\"https://*.x\"" 3 32) 3 16 3 4 (p/pp-origin-new)) '(4 11 3 0 0 0 0 0 17 0) 0)
+      (slots (p/pp-next-directive-into (framed "a=self" 3 115) 3 9 3 0 (p/pp-directive-new)) '(3 1 5 4 -1 -1 2 1 10 0) 0)
+      (slots (p/pp-next-directive-into (framed "a=(\"https://*.x\")" 3 44) 3 20 3 4 (p/pp-directive-new))
+        '(3 1 5 15 6 19 3 1 21 0) 0)
+      (iter-failure "A=*" nil 0 -5 97) (iter-failure "a" nil 1 -6 61)
+      (iter-failure "a=" nil 2 -7 42) (iter-failure "a=(self" nil 7 -8 41)
+      (iter-failure "a=(\"https://x" nil 13 -9 34) (iter-failure "a=*x" nil 3 -10 44)
+      (iter-failure "a=*," nil 4 -4 97)
+      (iter-failure "self*" t 4 -8 32) (iter-failure "\"https://x" t 10 -9 34)
+      (iter-failure "none" t 0 -7 115) 0)))
+;; Exact protocol fixtures for all optimization modes and targets.
+(def main () -> str
+  (progn (accepted) (refused) (security) (security-boundaries) (query-arguments) (origin-boundaries)
+    (reused-query) (reused-emission) (iterator-boundaries) (oracle-fixtures)
+    (rule-origins) (rule-syntax) (rule-framing nil) (rule-framing t) (meta-arguments) (iterator-all-slots)
+    (foreign 0) (sweep 0) (arguments) (iterators) (stress)
+    "PERMISSIONS_POLICY_CHECKED_OK ALL_TESTS_PASSED"))
