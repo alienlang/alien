@@ -193,7 +193,8 @@
   (def- find-pdata-begin ((recs (list cd/CoffPdataRec)) (bg i64)) -> (? cd/CoffPdataRec)
     (cond ((null recs) nil) ((fx= (cd/coffpdatarec-begin (car recs)) bg) (car recs)) (t (find-pdata-begin (cdr recs) bg))))
 
-  ;; Build exact `(name -> (start . end))` function spans from sorted external `.text` symbols + `.pdata` ends, verifying zero non-NOP/INT3 gaps across the entire `.text` section!
+  ;; Derive function ends from sorted `.text` symbols and padding, independently of `.pdata`.
+  ;; Retain the declared-span and gap checks before comparing unwind records to these ends.
   (def- build-fn-spans ((text str) (sorted (list (pair i64 str))) (precs (list cd/CoffPdataRec))
                         (prev-end i64) (smap (map str (pair i64 i64))) (errs (list str)))
       -> (pair (map str (pair i64 i64)) (list str))
@@ -204,12 +205,13 @@
              (st (car cur)) (nm (cdr cur))
              (tlen (len text)) (lim (if (null (cdr sorted)) tlen (car (car (cdr sorted)))))
              (pr (find-pdata-begin precs st))
-             (en (if (null pr) (trim-pad-end text st (if (fx< lim tlen) lim tlen)) (cd/coffpdatarec-end pr)))
+             (en (trim-pad-end text st (if (fx< lim tlen) lim tlen)))
+             (decl-end (if (null pr) en (cd/coffpdatarec-end pr)))
              (e (cond
                   ((fx< st prev-end) (cat "x64_audit_coff: overlapping .text symbol at " nm))
                   ((not (ac/check-nop-gap text prev-end st)) (cat "x64_audit_coff: unaudited gap before " nm))
-                  ((or (fx<= en st) (fx> en lim)) (cat "x64_audit_coff: invalid function span for " nm))
-                  ((not (ac/check-nop-gap text en lim)) (cat "x64_audit_coff: non-NOP/INT3 gap after " nm))
+                  ((or (fx<= decl-end st) (fx> decl-end lim)) (cat "x64_audit_coff: invalid function span for " nm))
+                  ((not (ac/check-nop-gap text decl-end lim)) (cat "x64_audit_coff: non-NOP/INT3 gap after " nm))
                   (t ""))))
         (build-fn-spans text (cdr sorted) precs lim (map-put smap nm (cons st en)) (ac/add-err errs e)))))
 
@@ -282,6 +284,14 @@
   ;; Build `vaddr -> CoffDecRel` map for `.pdata` relocations.
   (def- build-pdata-rel-map ((rels (list cd/CoffDecRel)) (acc (map i64 cd/CoffDecRel))) -> (map i64 cd/CoffDecRel)
     (if (null rels) acc (build-pdata-rel-map (cdr rels) (map-put acc (cd/coffdecrel-vaddr (car rels)) (car rels)))))
+
+  ;; Require nonempty, in-bounds, ascending, nonoverlapping runtime-function ranges in file order.
+  (def- audit-pdata-spans ((recs (list cd/CoffPdataRec)) (prev-end i64) (text-bytes i64) (errs (list str))) -> (list str)
+    (if (null recs) errs
+      (let* ((r (car recs)) (bg (cd/coffpdatarec-begin r)) (en (cd/coffpdatarec-end r))
+             (e (cond ((fx< bg prev-end) "x64_audit_coff: .pdata records overlap or are out of order")
+                      ((or (fx<= en bg) (fx> en text-bytes)) "x64_audit_coff: invalid .pdata range") (t ""))))
+        (audit-pdata-spans (cdr recs) en text-bytes (ac/add-err errs e)))))
 
   ;; Check each `.pdata` relocation is `IMAGE_REL_AMD64_ADDR32NB (3)`.
   (def- audit-pdata-rels ((rels (list cd/CoffDecRel)) (errs (list str))) -> (list str)
@@ -883,6 +893,7 @@
               (precs (cd/coffdecobj-pdata-recs obj))
               (e-pcnt (if (fx= (len precs) 9) nil
                         (list (cat "x64_audit_coff: expected 9 .pdata records, got " (str (len precs))))))
+              (e-pspan (audit-pdata-spans precs 0 (len (cd/coffdecobj-text obj)) nil))
               (prels (cd/coffdecobj-pdata-rels obj))
               (e-prel (audit-pdata-rels prels (if (fx= (len prels) (fx* (len precs) 3)) nil
                                                 (list "x64_audit_coff: .pdata relocation count mismatch"))))
@@ -902,4 +913,4 @@
                                          (cd/coffdecobj-xdata obj) precs prmap nil))
               (e-rol (audit-role-binding p (or (map-get fmap (cat pfx "_process")) nil)
                                          (or (map-get fmap (cat pfx "_process_interleaved")) nil))))
-         (append e-sec e-orel e-sym e-rob e-ros e-bits e-pcnt e-prel e-cov e-dec e-rel e-rip e-get e-bod e-rol))))))
+         (append e-sec e-orel e-sym e-rob e-ros e-bits e-pcnt e-pspan e-prel e-cov e-dec e-rel e-rip e-get e-bod e-rol))))))
