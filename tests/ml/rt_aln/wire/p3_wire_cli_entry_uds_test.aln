@@ -1,5 +1,5 @@
 ;;; tests/ml/rt_aln/wire/p3_wire_cli_entry_uds_test.aln -- Pure Alien UDS daemon end to end.
-;;; Runner: alien-run
+;;; Compiled suite, because the test calls statvfs itself to demand the exact session base, and waitid for exits.
 ;;; Builds ext/ml/rt_aln/wire/cli_entry.aln through builder.runtime_build_pure
 ;;; so the real ELF audit must pass, spawns the daemon, reads the exact READY
 ;;; line, connects over a real UNIX socket, runs PING, ALLOC, non-zero MATMUL,
@@ -7,11 +7,22 @@
 ;;; clean socket and directory removal. Covers signal exit, random handles,
 ;;; teardown arity, listen cleanup, TMPDIR spaces, exact C error codes,
 ;;; unported verbs, CPU flags, private build, split/joined framing, SIGPIPE
-;;; robustness, refused backends and 2-tensor ckpt.
+;;; robustness, refused backends and 2-tensor ckpt. The pure session-base table pins the 64 MiB
+;;; threshold from both sides, and live starts cover the explicit override, an unused bad TMPDIR,
+;;; relative and empty values, and the exact base that statvfs predicts on this host. Every daemon
+;;; readiness and exit wait has a deadline that kills the child, so a wrong start fails instead of
+;;; hanging the suite.
 
 (import builder.runtime_build_pure :as rb)
+(import submods_daemon_cli :as d)
 (import str :as s)
 (import sh :as sh)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-statvfs "statvfs" ((path c-str) (buf c-ptr)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-waitid "waitid" ((idtype i32) (id i64) (info c-ptr) (options i32)) -> i32)
 
 ;; Decimal parser (also used for PID output).
 (def- parse-handle-loop ((x str) (i i64) (n i64) (acc i64)) -> i64
@@ -21,17 +32,25 @@
   (parse-handle-loop s 0 (len s) 0))
 
 ;; Test process id via parent shell (no FFI); stable across calls (parent PID).
-(def- test-pid () -> i64 (!exec !try)
+(def- test-pid () -> i64 (!exec !ffi !try)
   (let ((r (sh/exec-cmd (list "sh" "-c" "echo $PPID") "")))
     (if (and (fx= (at r 0) 0) (stringp (at r 1))) (parse-handle-int (s/trim (at r 1))) 1)))
 
-;; PID-based temp dir under /tmp; caller must rm -rf it (L2 ZERO leftovers).
-(def- pid-dir ((suffix str)) -> str (!exec !try)
-  (sh/mktemp-dir (cat "p3-wire-" (str (test-pid)) "-" suffix)))
+;; A new directory under /tmp whatever TMPDIR says, so socket paths stay short and absolute.
+(def- tmp-dir ((name str)) -> str (!exec !ffi !try)
+  (let ((r (sh/exec-cmd (list "mktemp" "-d" (cat "/tmp/" name ".XXXXXX")) "")))
+    (check (cat "temp dir " name) (fx= (at r 0) 0))
+    (s/trim (at r 1))))
+
+;; PID-based temp dir; the caller must rm -rf it (L2 ZERO leftovers).
+(def- pid-dir ((suffix str)) -> str (!exec !ffi !try)
+  (tmp-dir (cat "p3-wire-" (str (test-pid)) "-" suffix)))
 
 ;; PID-based temp file path; caller must unlink it (L2 ZERO leftovers).
-(def- pid-file ((suffix str)) -> str (!exec !try)
-  (or (sh/mktemp-file nil (cat "p3-wire-" (str (test-pid)) "-" suffix)) "/tmp/p3-wire-fallback"))
+(def- pid-file ((suffix str)) -> str (!exec !ffi !try)
+  (let ((r (sh/exec-cmd (list "mktemp" (cat "/tmp/p3-wire-" (str (test-pid)) "-" suffix ".XXXXXX")) "")))
+    (check (cat "temp file " suffix) (fx= (at r 0) 0))
+    (s/trim (at r 1))))
 
 ;; Raise with the failed check name.
 (def- check ((label str) (ok bool)) -> bool
@@ -41,10 +60,88 @@
 (def- expect-line ((label str) (got str) (want str)) -> bool
   (check label (equal (s/rstrip-nl got) want)))
 
-;; Build the daemon through the real Pure builder into a private temp dir.
+;; A daemon child is (handle . pid) everywhere below. The pid matters because proc-kill-pgrp
+;; refuses a handle once proc-wait has claimed it, so a deadline around proc-wait itself could
+;; never kill a hung daemon. Polling the pid first leaves the handle killable when time runs out.
+
+;; Reads the pid that the spawn wrapper recorded, or 0 when it never appeared.
+(def- read-pid-file ((path str) (tries i64)) -> i64 (!fs-ro !exec !ffi !try)
+  (let ((v (s/trim (sh/read-file-or path ""))))
+    (cond
+      ((fx> (len v) 0) (parse-handle-int v))
+      ((fx<= tries 0) 0)
+      (t (progn (sh/exec-cmd (list "sleep" "0.02") "") (read-pid-file path (fx- tries 1)))))))
+
+;; Spawns argv in its own process group through a shell that records its pid and then execs, so
+;; the pid, the group and the parent-death signal all belong to the daemon itself.
+(def- spawn-child ((argv (list str))) (!exec !ffi !fs-ro !try)
+  (let* ((pf (pid-file "daemon-pid"))
+         (sp (xa-try (lambda () (proc-spawn-pgrp
+                   (append (list "/bin/sh" "-c" "printf %s \"$$\" >\"$1\"; shift; exec \"$@\"" "sh" pf) argv))))))
+    (if (not (eq (at sp 0) 'ok))
+      (progn (sh/rm-rf pf) (error (cat "proc-spawn failed: " (str (at sp 1)))))
+      (let ((pid (read-pid-file pf 250)))
+        (sh/rm-rf pf)
+        (if (fx> pid 0)
+          (cons (at sp 1) pid)
+          (progn (xa-try (lambda () (proc-kill-pgrp (at sp 1))))
+            (xa-try (lambda () (proc-wait (at sp 1))))
+            (error "daemon pid was never recorded")))))))
+
+;; True once wait would answer at once, asked through waitid without reaping (WEXITED, WNOHANG, WNOWAIT). A child whose
+;; first thread has ended while others run isn't ready yet. If waitid fails, the child was already waited for and its
+;; pid is gone, or a sandbox refuses the call, and then /proc has to tell.
+(def- pid-exited? ((pid i64)) -> bool (!ffi !fs-ro !try)
+  (let ((b (c-malloc 128)))
+    (if (= b 0)
+      nil
+      (progn
+        (ffi-write-i64 b 0 0)
+        (let* ((rc (c-waitid 1 pid b 16777221)) (found (not (= (ffi-read-i32 b 0) 0))))
+          (c-free b)
+          (if (fx= rc 0) found (or (not (fx= (c-kill pid 0) 0)) (proc-zombie? pid))))))))
+
+;; Whether /proc shows pid as a zombie with one thread left (fields 3 and 20), so that wait won't block. An
+;; unreadable entry says no, which ends in the deadline instead of a hang.
+(def- proc-zombie? ((pid i64)) -> bool (!fs-ro !try)
+  (let* ((st (sh/read-file-or (cat "/proc/" (str pid) "/stat") "")) (i (s/last-index-of st ")"))
+         (fields (if (fx< i 0) nil (s/split-char (sub st (fx+ i 1) (len st)) " "))))
+    (and (fx> (len fields) 18) (equal (nth 1 fields) "Z") (fx<= (parse-handle-int (nth 18 fields)) 1))))
+
+;; Polls for exit, then reaps. A child still running at the deadline is killed and reaped, and the
+;; result is an error rather than its killed status, so the caller's check fails loudly.
+(def- wait-daemon-loop ((ph any) (tries i64)) (!exec !ffi !fs-ro !try)
+  (cond
+    ((pid-exited? (cdr ph)) (xa-try (lambda () (proc-wait (car ph)))))
+    ((fx<= tries 0)
+      (progn (xa-try (lambda () (proc-kill-pgrp (car ph))))
+        (xa-try (lambda () (proc-wait (car ph))))
+        (vec 'err "daemon exit timed out")))
+    (t (progn (sh/exec-cmd (list "sleep" "0.02") "") (wait-daemon-loop ph (fx- tries 1))))))
+
+;; Every exit wait in this suite gets the same twenty-second deadline.
+(def- wait-daemon ((ph any)) (!exec !ffi !fs-ro !try)
+  (wait-daemon-loop ph 1000))
+
+;; Reads one daemon stdout line in a helper actor, because proc-read-line blocks. On the
+;; twenty-second deadline the group is killed, which closes the pipe and lets the actor answer,
+;; and the result is an error that the caller turns into a loud failure.
+(def- read-line-daemon ((ph any)) (!exec !ffi !actors !try)
+  (let* ((me (self)) (h (car ph)))
+    (spawn (lambda () (send me (list 'ready-line h (xa-try (lambda () (proc-read-line h)))))) nil)
+    (recv-match
+      ((list 'ready-line r v) :when (fx= r h) v)
+      ((:after 20000)
+        (progn (xa-try (lambda () (proc-kill-pgrp h)))
+          (recv-match
+            ((list 'ready-line r v) :when (fx= r h) (vec 'err "daemon READY timed out"))
+            ((:after 5000) (vec 'err "daemon READY timed out"))))))))
+
+;; Build the daemon through the real Pure builder into a private temp dir under TMPDIR, since /tmp may be noexec. The
+;; builder refuses symlinks, so the path is resolved first.
 ;; Never writes ext/ml/build/alien-ml-rt, so the C daemon stays untouched (M8).
-(def- build-daemon () (!fs !fs-ro !exec !try)
-  (let ((tmp (pid-dir "build")))
+(def- build-daemon () (!fs !fs-ro !exec !ffi !try)
+  (let ((tmp (sh/realpath (or (sh/mktemp-dir (cat "p3-wire-" (str (test-pid)) "-build")) ""))))
     (check "build tmpdir" (stringp tmp))
     (let* ((out (sh/path-join (or tmp "") "alien-ml-rt")) (r (rb/build-daemon out nil)))
       (if (not (eq (car r) 'err))
@@ -67,27 +164,25 @@
 (def- alloc-many ((fd i64) (i i64) (n i64) (acc (list str))) -> (list str) (!net !try)
   (if (fx>= i n) (reverse acc) (alloc-many fd (fx+ i 1) n (cons (ok-tok (cat "alloc " (str i)) (rpc fd (cat "V1 " (str i) " ALLOC f32 1")) 2) acc))))
 
-;; Spawn the daemon on the CPU backend and read its READY handshake line.
-(def- spawn-daemon ((exe str)) (!exec !try)
-  (spawn-argv (list exe "--backend" "cpu")))
+;; Spawn the daemon on the CPU backend and read its READY handshake line. Its sessions go to /tmp here, because these
+;; rows look at other things than the base and must not depend on TMPDIR or on the room in /dev/shm.
+(def- spawn-daemon ((exe str)) (!exec !ffi !try !actors !fs-ro)
+  (spawn-env exe (list "ALIEN_ML_TMPDIR=/tmp") (list "--backend" "cpu")))
 
-;; Spawn the daemon with an explicit argv and return (proc . parts).
-(def- spawn-argv ((argv (list str))) (!exec !try)
-  (let ((sp (xa-try (lambda () (proc-spawn-pgrp argv)))))
-    (if (not (eq (at sp 0) 'ok))
-      (error (cat "proc-spawn failed: " (str (at sp 1))))
-      (let* ((ph (at sp 1))
-             (rl (xa-try (lambda () (proc-read-line ph)))))
-        (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
-          (error "failed to read READY line")
-          (let ((parts (s/split-ws (s/trim (at rl 1)))))
-            (check "READY parts" (fx= (len parts) 4))
-            (check "READY tag" (equal (nth 0 parts) "READY"))
-            (check "READY backend" (equal (nth 3 parts) "cpu"))
-            (cons ph parts)))))))
+;; Spawn the daemon with an explicit argv and return (child . parts).
+(def- spawn-argv ((argv (list str))) (!exec !ffi !fs-ro !actors !try)
+  (let* ((ph (spawn-child argv))
+         (rl (read-line-daemon ph)))
+    (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
+      (progn (reap-fail ph) (error (cat "failed to read READY line: " (str (at rl 1)))))
+      (let ((parts (s/split-ws (s/trim (at rl 1)))))
+        (check "READY parts" (fx= (len parts) 4))
+        (check "READY tag" (equal (nth 0 parts) "READY"))
+        (check "READY backend" (equal (nth 3 parts) "cpu"))
+        (cons ph parts)))))
 
 ;; Spawn via /usr/bin/env so tests can set daemon env vars.
-(def- spawn-env ((exe str) (envs (list str)) (args (list str))) (!exec !try)
+(def- spawn-env ((exe str) (envs (list str)) (args (list str))) (!exec !ffi !try !actors !fs-ro)
   (spawn-argv (append (list "/usr/bin/env") (append envs (cons exe args)))))
 
 ;; Send one framed V1 line and read one reply line.
@@ -154,7 +249,7 @@
       t)))
 
 ;; Drive the full V1 session and return the socket and folder paths.
-(def- run-session ((fd i64) (sock str) (folder str)) -> bool (!net !try !fs !fs-ro !exec)
+(def- run-session ((fd i64) (sock str) (folder str)) -> bool (!net !try !fs !fs-ro !exec !ffi)
   (progn
     (expect-line "ping" (rpc fd "V1 1 PING") "OK 1 PONG")
     (check "20 consecutive ANN_PQ_CREATE starts succeed"
@@ -209,7 +304,7 @@
       t)))
 
 ;; Save the matmul result via checkpoint and check its bytes.
-(def- matmul-numeric-check ((fd i64) (prod str) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+(def- matmul-numeric-check ((fd i64) (prod str) (base i64)) -> bool (!net !try !fs !fs-ro !exec !ffi)
   (let ((path (pid-file "mm")))
     (check "mm path" (stringp path))
     (check "mm save" (s/starts-with (s/rstrip-nl (rpc fd (cat "V1 " (str base) " CKPT_SAVE " (or path "") " 7 1 m0 " prod))) "OK "))
@@ -218,7 +313,7 @@
     t))
 
 ;; Live round trips for checkpoint, safetensors and GGUF families.
-(def- roundtrips ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+(def- roundtrips ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec !ffi)
   (progn
     (ckpt-roundtrip fd base)
     (st-roundtrip fd (fx+ base 12))
@@ -226,7 +321,7 @@
     t))
 
 ;; Checkpoint save, verify, manifest and load round trip with two tensors (M9).
-(def- ckpt-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+(def- ckpt-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec !ffi)
   (let ((path (pid-file "ckpt")))
     (check "ckpt path" (stringp path))
     (let* ((fill1 (rpc fd (cat "V1 " (str (fx+ base 2)) " ARANGE f32 1 5")))
@@ -262,7 +357,7 @@
       t)))
 
 ;; Safetensors save, open, list, info and load round trip.
-(def- st-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+(def- st-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec !ffi)
   (let ((path (pid-file "st")))
     (check "st path" (stringp path))
     (let* ((alloc (rpc fd (cat "V1 " (str base) " ALLOC f32 4")))
@@ -286,7 +381,7 @@
       t)))
 
 ;; GGUF save, open, list, info, load and close round trip.
-(def- gguf-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec)
+(def- gguf-roundtrip ((fd i64) (base i64)) -> bool (!net !try !fs !fs-ro !exec !ffi)
   (let ((path (pid-file "gguf")))
     (check "gguf path" (stringp path))
     (let* ((alloc (rpc fd (cat "V1 " (str base) " ALLOC f32 4")))
@@ -368,26 +463,25 @@
     (check "sock mode 0600" (fx= (fxand (nth 2 st) 511) 384))
     t))
 
-;; Reap the daemon on any failure so the runner never hangs.
-(def- reap-fail ((ph any)) -> bool (!exec !try)
+;; Kills and reaps the daemon on any failure, so cleanup itself can't hang either. A child that
+;; the test already waited for reads as exited, and its stale handle simply errors here.
+(def- reap-fail ((ph any)) -> bool (!exec !ffi !fs-ro !try)
   (progn
-    (xa-try (lambda () (proc-kill-pgrp ph)))
-    (xa-try (lambda () (proc-wait ph)))
+    (xa-try (lambda () (proc-kill-pgrp (car ph))))
+    (wait-daemon ph)
     t))
 
 ;; Spawn with argv, expect immediate refusal (no READY, non-zero exit, M9).
-(def- expect-refused ((exe str) (argv (list str))) -> bool (!exec !try)
-  (let ((sp (xa-try (lambda () (proc-spawn-pgrp (append (list exe) argv))))))
-    (check "refused spawn" (eq (at sp 0) 'ok))
-    (let* ((ph (at sp 1))
-           (w (xa-try (lambda () (proc-wait ph)))))
-      (check "refused wait" (eq (at w 0) 'ok))
-      (check "refused nonzero" (fx> (at w 1) 0))
-      t)))
+(def- expect-refused ((exe str) (argv (list str))) -> bool (!exec !ffi !fs-ro !try)
+  (let* ((ph (spawn-child (append (list exe) argv)))
+         (w (wait-daemon ph)))
+    (check "refused wait" (eq (at w 0) 'ok))
+    (check "refused nonzero" (fx> (at w 1) 0))
+    t))
 
 ;; Spawn, PING and SHUTDOWN, expecting exit zero (env/flag cases, M7).
-(def- expect-serve ((exe str) (envs (list str)) (args (list str))) -> bool (!exec !try !net !fs !fs-ro)
-  (let* ((spq (spawn-env exe envs args))
+(def- expect-serve ((exe str) (envs (list str)) (args (list str))) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
+  (let* ((spq (spawn-env exe (cons "ALIEN_ML_TMPDIR=/tmp" envs) args))
          (ph (car spq))
          (parts (cdr spq)))
     (unwind-protect
@@ -396,7 +490,7 @@
           (expect-line "serve ping" (rpc fd "V1 1 PING") "OK 1 PONG")
           (expect-line "serve bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
           (unix-close fd))
-        (let ((w (xa-try (lambda () (proc-wait ph)))))
+        (let ((w (wait-daemon ph)))
           (check "serve wait" (eq (at w 0) 'ok))
           (check "serve exit" (fx= (at w 1) 0))
           (check "serve cleaned sock" (null (sys-lstat sock)))
@@ -405,11 +499,11 @@
       (reap-fail ph))))
 
 ;; Signal the daemon via a shell wrapper and expect exit zero + cleanup (H1).
-(def- expect-signal ((exe str) (sig str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- expect-signal ((exe str) (sig str)) -> bool (!io !fs !fs-ro !exec !ffi !try)
   (let ((tmp (pid-dir "sig")))
     (check "sig tmpdir" (stringp tmp))
     (let* ((log (cat (or tmp "") "/sig.log"))
-           (cmd (cat "\"$1\" --backend cpu >\"$2\" 2>&1 & pid=$!\n"
+           (cmd (cat "ALIEN_ML_TMPDIR=/tmp \"$1\" --backend cpu >\"$2\" 2>&1 & pid=$!\n"
                      "n=0; while test $n -lt 100; do if grep -q '^READY ' \"$2\" 2>/dev/null; then break; fi; n=$((n+1)); sleep 0.05; done\n"
                      "sock=$(awk '{print $2}' \"$2\"); folder=$(awk '{print $3}' \"$2\"); kill -" sig " \"$pid\"; wait \"$pid\"; rc=$?; "
                      "test $rc -eq 0 || exit 11; test ! -e \"$sock\" || exit 12; test ! -e \"$folder\" || exit 13; exit 0"))
@@ -418,31 +512,66 @@
       (sh/rm-rf (or tmp ""))
       t)))
 
-;; Dead alien-ml-rt.* dirs are swept via flock; live busy dirs stay (H1/H2/M6/L1/L2).
-(def- stale-sweep-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
-  (let ((fake (sh/mktemp-dir (cat "alien-ml-rt." (str (test-pid))))))
-    (check "sweep fake" (stringp fake))
-    (let ((sock (cat (or fake "") "/rt.sock")) (lock (cat (or fake "") "/.lock")))
-      (write-file sock "junk")
-      (write-file lock "")
-      (check "sweep fake sock" (not (null (sys-lstat sock))))
-      (check "sweep fake lock" (not (null (sys-lstat lock))))
-      (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
-        (unwind-protect
-          (let ((live-sock (nth 1 parts)))
-            (check "sweep removed" (null (sys-lstat (or fake ""))))
-            (let ((fd (connect-sock live-sock)))
-              (expect-line "sweep ping" (rpc fd "V1 1 PING") "OK 1 PONG")
-              (expect-line "sweep bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
-              (unix-close fd))
-            (let ((w (xa-try (lambda () (proc-wait ph)))))
-              (check "sweep exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
-              t))
-          (reap-fail ph))))
-    (sh/rm-rf (or fake ""))))
+;; Dead alien-ml-rt.* dirs are swept via flock; live busy dirs stay (H1/H2/M6/L1/L2). Each row looks at a directory
+;; that only this daemon can sweep: below its own ALIEN_ML_TMPDIR or TMPDIR, or on a private /dev/shm or /tmp. The
+;; private /tmp holds its own copy of the program, and its session goes to a directory further down.
+(def- stale-sweep-check ((exe str)) -> bool (!io !fs !fs-ro !exec !ffi !try !net !actors)
+  (let* ((tmp (pid-dir "sweep")) (at-tmp (cat "ALIEN_ML_TMPDIR=" tmp)) (var (cat tmp "/var"))
+         (top (cat (sh/dirname exe) "/top")))
+    (unwind-protect
+      (progn
+        (check "sweep dirs" (fx= (at (sh/exec-cmd (list "mkdir" "-p" var (cat top "/base")) "") 0) 0))
+        (check "sweep copy" (fx= (at (sh/exec-cmd (list "cp" exe (cat top "/daemon")) "") 0) 0))
+        (stale-sweep-dir (list at-tmp) exe (cat tmp "/alien-ml-rt.dead"))
+        (stale-sweep-dir (list at-tmp (cat "TMPDIR=" var)) exe (cat var "/alien-ml-rt.dead"))
+        (if (private-shm? "sweep of /dev/shm and /tmp" (bind-shm) exe)
+          (progn
+            (stale-sweep-dir (cons at-tmp (in-private-shm (bind-shm) var)) exe (cat var "/alien-ml-rt.dead"))
+            (stale-sweep-dir (append (list "-u" "TMPDIR" "ALIEN_ML_TMPDIR=/tmp/base")
+                                     (in-private-shm "mount --bind \"$1\" /tmp" top))
+                             "/tmp/daemon" (cat top "/alien-ml-rt.dead")))
+          t))
+      (progn (sh/rm-rf top) (sh/rm-rf tmp)))))
+
+;; Starts a daemon beside the dead session directory fake, which has to be gone once the daemon is ready. Its socket is
+;; reached through /proc, since it may lie on a private mount.
+(def- stale-sweep-dir ((envs (list str)) (exe str) (fake str)) -> bool (!fs !fs-ro !exec !ffi !try !net !actors)
+  (check "sweep fake" (fx= (at (sh/exec-cmd (list "mkdir" "-m" "700" fake) "") 0) 0))
+  (write-file (cat fake "/rt.sock") "junk")
+  (write-file (cat fake "/.lock") "")
+  (let* ((spq (spawn-env exe envs (list "--backend" "cpu"))) (ph (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (progn
+        (check "sweep removed" (null (sys-lstat fake)))
+        (let ((fd (connect-sock (cat "/proc/" (str (cdr ph)) "/root" (nth 1 parts)))))
+          (expect-line "sweep ping" (rpc fd "V1 1 PING") "OK 1 PONG")
+          (expect-line "sweep bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+          (unix-close fd))
+        (let ((w (wait-daemon ph)))
+          (check "sweep exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          t))
+      (reap-fail ph))))
+
+;; Mount scripts for a /dev/shm that only the started program sees: the directory $1, or a fresh tmpfs of a size.
+(def- bind-shm () -> str "mount --bind \"$1\" /dev/shm")
+(def- tmpfs-shm ((size str)) -> str (cat "mount -t tmpfs -o size=" size " tmpfs /dev/shm"))
+
+;; The start of a command line that mounts a private /dev/shm and then runs the program after it.
+(def- in-private-shm ((mount str) (dir str)) -> (list str)
+  (list "unshare" "-rm" "sh" "-c" (cat mount " && shift && exec \"$@\"") "sh" dir))
+
+;; Whether this host lets us mount it with exe still in reach (it isn't when TMPDIR lies in /dev/shm). If not, the rows
+;; that need it are skipped, with the reason the host gave.
+(def- private-shm? ((what str) (mount str) (exe str)) -> bool (!io !exec !ffi !try)
+  (let ((r (xa-try (lambda () (sh/exec-cmd (append (in-private-shm mount (sh/dirname exe)) (list "test" "-x" exe)) "")))))
+    (if (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0))
+      t
+      (progn (print (cat "[SKIP] " what ": no private /dev/shm here: "
+                         (s/trim (str (if (eq (at r 0) 'ok) (at (at r 1) 2) (at r 1))))))
+             nil))))
 
 ;; Busy live daemon is never swept by parallel starts (H1/H2).
-(def- busy-sweep-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
+(def- busy-sweep-check ((exe str)) -> bool (!fs !fs-ro !exec !ffi !try !net !actors)
   (let* ((spqA (spawn-daemon exe)) (phA (car spqA)) (partsA (cdr spqA)))
     (unwind-protect
       (let ((fdA (connect-sock (nth 1 partsA))))
@@ -452,19 +581,19 @@
             (expect-line "parallel ping" (rpc fdB "V1 1 PING") "OK 1 PONG")
             (expect-line "parallel bye" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
             (unix-close fdB))
-          (let ((wB (xa-try (lambda () (proc-wait phB)))))
+          (let ((wB (wait-daemon phB)))
             (check "parallel exit" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))))
         (check "busy folder kept" (not (null (sys-lstat (nth 2 partsA)))))
         (expect-line "busy still alive" (rpc fdA "V1 2 PING") "OK 2 PONG")
         (expect-line "busy bye" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
         (unix-close fdA)
-        (let ((wA (xa-try (lambda () (proc-wait phA)))))
+        (let ((wA (wait-daemon phA)))
           (check "busy exit" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
           t))
       (reap-fail phA))))
 
 ;; First ALLOC handle of one fresh daemon.
-(def- first-handle ((exe str)) -> str (!exec !try !net !fs !fs-ro)
+(def- first-handle ((exe str)) -> str (!exec !ffi !try !net !fs !fs-ro !actors)
   (let* ((spq (spawn-daemon exe))
          (ph (car spq))
         (parts (cdr spq)))
@@ -473,13 +602,13 @@
              (h (ok-tok "first alloc" (rpc fd "V1 1 ALLOC f32 4") 2)))
         (expect-line "first bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
         (unix-close fd)
-        (let ((w (xa-try (lambda () (proc-wait ph)))))
+        (let ((w (wait-daemon ph)))
           (check "first exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
           h))
       (reap-fail ph))))
 
 ;; Two daemons never share handles.
-(def- isolation-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- isolation-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let ((h1 (first-handle exe)) (h2 (first-handle exe)))
     (check "isolation differ" (not (equal h1 h2)))
     (check "isolation nonzero" (and (not (equal h1 "1")) (not (equal h2 "1"))))
@@ -526,10 +655,11 @@
 ;; overlay, then run two live daemons end to end past the first block boundary over real UDS.
 ;; Exercises seed-handles!, daemon startup into guard-serve, block rollover, and cross-daemon
 ;; ERR_STALE_HANDLE in both directions without millions of RPCs.
-(def- wrap-rollover-check () -> bool (!exec !try !net !fs !fs-ro)
+(def- wrap-rollover-check () -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (sh/with-temp-dir (cat "p3-wire-" (str (test-pid)) "-wrap")
-    (lambda ((dir str))
-      (let* ((cpu-dir (sh/path-join dir "cpu"))
+    (lambda ((dir0 str))
+      (let* ((dir (or (sh/realpath dir0) dir0)) ; the compiler refuses symlinks in its paths
+             (cpu-dir (sh/path-join dir "cpu"))
              (wire-dir (sh/path-join dir "wire"))
              (rt-out (sh/path-join cpu-dir "rt_iface.aln"))
              (cli-out (sh/path-join wire-dir "cli_entry.aln"))
@@ -596,7 +726,7 @@
                       (expect-line "wrap bye A" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
                       (expect-line "wrap bye B" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
                       (unix-close fdA) (unix-close fdB)
-                      (let ((wA (xa-try (lambda () (proc-wait phA)))) (wB (xa-try (lambda () (proc-wait phB)))))
+                      (let ((wA (wait-daemon phA)) (wB (wait-daemon phB)))
                         (check "wrap exit A" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
                         (check "wrap exit B" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))
                         t))
@@ -607,7 +737,7 @@
 ;; distinct seeded handles (> 1000000, never small sequential 1). Post-rollover continuity from
 ;; cli_entry's seed-handles! (+176 mark) through guard-serve is pinned by wrap-rollover-check;
 ;; allocator internals are covered separately by tests/ml/rt_aln/cpu/test_cpu_rt_iface.aln.
-(def- cross-handle-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- cross-handle-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let* ((spqA (spawn-daemon exe)) (phA (car spqA)) (partsA (cdr spqA)))
     (unwind-protect
       (let* ((spqB (spawn-daemon exe)) (phB (car spqB)) (partsB (cdr spqB)))
@@ -649,7 +779,7 @@
             (expect-line "cross bye A" (rpc fdA "V1 99 SHUTDOWN") "OK 99 BYE")
             (expect-line "cross bye B" (rpc fdB "V1 99 SHUTDOWN") "OK 99 BYE")
             (unix-close fdA) (unix-close fdB)
-            (let ((wA (xa-try (lambda () (proc-wait phA)))) (wB (xa-try (lambda () (proc-wait phB)))))
+            (let ((wA (wait-daemon phA)) (wB (wait-daemon phB)))
               (check "cross exit A" (and (eq (at wA 0) 'ok) (fx= (at wA 1) 0)))
               (check "cross exit B" (and (eq (at wB 0) 'ok) (fx= (at wB 1) 0)))
               t))
@@ -657,35 +787,34 @@
       (reap-fail phA))))
 
 ;; Spawn without reading READY (for concurrent starts).
-(def- spawn-only ((exe str)) -> any (!exec !try)
-  (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list exe "--backend" "cpu"))))))
-    (if (not (eq (at sp 0) 'ok)) (error "parallel spawn failed") (at sp 1))))
+(def- spawn-only ((exe str)) -> any (!exec !ffi !fs-ro !try)
+  (spawn-child (list "/usr/bin/env" "ALIEN_ML_TMPDIR=/tmp" exe "--backend" "cpu")))
 
 ;; Read READY concurrently-spawned daemon; failure means bind/listen failed or swept.
-(def- read-ready-parts ((ph any)) -> (list str) (!exec !try)
-  (let ((rl (xa-try (lambda () (proc-read-line ph)))))
+(def- read-ready-parts ((ph any)) -> (list str) (!exec !ffi !fs-ro !actors !try)
+  (let ((rl (read-line-daemon ph)))
     (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)))
-      (error "parallel READY failed (bind/listen failed or swept)")
+      (progn (reap-fail ph)
+        (error (cat "parallel READY failed (bind/listen failed or swept): " (str (at rl 1)))))
       (let ((parts (s/split-ws (s/trim (at rl 1)))))
         (check "parallel READY parts" (fx= (len parts) 4))
         (check "parallel READY tag" (equal (nth 0 parts) "READY"))
         (check "parallel READY backend" (equal (nth 3 parts) "cpu"))
         parts))))
-
 ;; One parallel daemon serve cycle.
-(def- parallel-serve ((ph any) (sock str) (folder str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- parallel-serve ((ph any) (sock str) (folder str)) -> bool (!exec !ffi !try !net !fs !fs-ro)
   (let ((fd (connect-sock sock)))
     (expect-line "parallel ping" (rpc fd "V1 1 PING") "OK 1 PONG")
     (expect-line "parallel bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
     (unix-close fd)
-    (let ((w (xa-try (lambda () (proc-wait ph)))))
+    (let ((w (wait-daemon ph)))
       (check "parallel exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
       (check "parallel cleaned sock" (null (sys-lstat sock)))
       (check "parallel cleaned dir" (null (sys-lstat folder)))
       t)))
 
 ;; Sleep via shell (no FFI); for staggered spawns.
-(def- test-sleep ((secs str)) -> bool (!exec !try)
+(def- test-sleep ((secs str)) -> bool (!exec !ffi !try)
   (let ((r (sh/exec-cmd (list "timeout" "10" "sleep" secs) "")))
     (check "test sleep" (fx= (at r 0) 0))
     t))
@@ -694,7 +823,7 @@
 ;; interfering with each other's startup sweep. Note: reversing lock-before-rename
 ;; requires a pause before flock (for example a scheduler pause or injected delay)
 ;; to trigger reliably.
-(def- parallel-one ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- parallel-one ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let ((p0 (spawn-only exe)))
     (test-sleep "0.2")
     (let ((p1 (spawn-only exe)))
@@ -711,52 +840,53 @@
               t)
             (progn (reap-fail p0) (reap-fail p1) (reap-fail p2) (reap-fail p3))))))))
 
-(def- parallel-loop ((exe str) (round i64)) -> bool (!exec !try !net !fs !fs-ro)
+(def- parallel-loop ((exe str) (round i64)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (if (fx>= round 3) t (progn (parallel-one exe) (parallel-loop exe (fx+ round 1)))))
 
 ;; Staggered concurrent startup: 3 rounds of 4 staggered starts must all serve.
 ;; Reversing lock-before-rename shows reliably only with a pause before flock.
-(def- lock-rename-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- lock-rename-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (parallel-loop exe 0))
 
-(def- no-lock-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
-  (let ((fake (sh/mktemp-dir (cat "alien-ml-rt." (str (test-pid)))))) (check "no-lock fake" (stringp fake)) (let ((sock (cat (or fake "") "/rt.sock"))) (write-file sock "junk") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "no-lock kept" (not (null (sys-lstat (or fake ""))))) (let ((fd (connect-sock live))) (expect-line "no-lock ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "no-lock bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (xa-try (lambda () (proc-wait ph))))) (check "no-lock exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or fake ""))))
+(def- no-lock-check ((exe str)) -> bool (!fs !fs-ro !exec !ffi !try !net !actors)
+  (let ((fake (tmp-dir (cat "alien-ml-rt." (str (test-pid)))))) (check "no-lock fake" (stringp fake)) (let ((sock (cat (or fake "") "/rt.sock"))) (write-file sock "junk") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "no-lock kept" (not (null (sys-lstat (or fake ""))))) (let ((fd (connect-sock live))) (expect-line "no-lock ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "no-lock bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (wait-daemon ph))) (check "no-lock exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or fake ""))))
 ;; alien-ml-rt-results (no dot) with a .lock file must stay; removing the dot check would delete it.
-(def- prefix-dot-check ((exe str)) -> bool (!fs !fs-ro !exec !try !net)
-  (let ((res (sh/mktemp-dir (cat "alien-ml-rt-results-" (str (test-pid)))))) (check "prefix res" (stringp res)) (let ((sock (cat (or res "") "/rt.sock")) (lock (cat (or res "") "/.lock"))) (write-file sock "junk") (write-file lock "") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "prefix kept" (not (null (sys-lstat (or res ""))))) (let ((fd (connect-sock live))) (expect-line "prefix ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "prefix bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (xa-try (lambda () (proc-wait ph))))) (check "prefix exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or res ""))))
+(def- prefix-dot-check ((exe str)) -> bool (!fs !fs-ro !exec !ffi !try !net !actors)
+  (let ((res (tmp-dir (cat "alien-ml-rt-results-" (str (test-pid)))))) (check "prefix res" (stringp res)) (let ((sock (cat (or res "") "/rt.sock")) (lock (cat (or res "") "/.lock"))) (write-file sock "junk") (write-file lock "") (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq))) (unwind-protect (let ((live (nth 1 parts))) (check "prefix kept" (not (null (sys-lstat (or res ""))))) (let ((fd (connect-sock live))) (expect-line "prefix ping" (rpc fd "V1 1 PING") "OK 1 PONG") (expect-line "prefix bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE") (unix-close fd)) (let ((w (wait-daemon ph))) (check "prefix exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0))) t)) (reap-fail ph)))) (sh/rm-rf (or res ""))))
 
-;; Socket path over sun_path exits 1 and removes the session dir.
-(def- long-path-check ((exe str)) -> bool (!exec !try !fs !fs-ro)
+;; Socket path over sun_path exits 1 and removes the session dir. ALIEN_ML_TMPDIR pins the
+;; base, because a roomy /dev/shm would otherwise win over TMPDIR and the daemon would serve.
+(def- long-path-check ((exe str)) -> bool (!exec !ffi !try !fs !fs-ro)
   (let ((tmp (pid-dir "long")))
     (check "long tmpdir" (stringp tmp))
     (unwind-protect
       (let ((long (cat (or tmp "") "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
         (check "long mkdir" (sh/mkdir-p long))
-        (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list "/usr/bin/env" (cat "TMPDIR=" long) exe "--backend" "cpu"))))))
-          (check "long spawn" (eq (at sp 0) 'ok))
-          (let* ((ph (at sp 1))
-                 (w (xa-try (lambda () (proc-wait ph)))))
-            (check "long wait" (eq (at w 0) 'ok))
-            (check "long exit1" (fx= (at w 1) 1))
-            (let ((left (sys-readdir (or long ""))))
-              (check "long no leak" (or (null left) (fx= (length (or left nil)) 0)))
-              t))))
+        (let* ((ph (spawn-child (list "/usr/bin/env" (cat "ALIEN_ML_TMPDIR=" long) exe "--backend" "cpu")))
+               (w (wait-daemon ph)))
+          (check "long wait" (eq (at w 0) 'ok))
+          (check "long exit1" (fx= (at w 1) 1))
+          (let ((left (sys-readdir (or long ""))))
+            (check "long no leak" (or (null left) (fx= (length (or left nil)) 0)))
+            t)))
       (sh/rm-rf (or tmp "")))))
 
-;; TMPDIR length gate: exact 70-char TMPDIR serves, overlong fails (PID-based).
-(def- tmpdir-long-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+;; Base length gate: an exact 70-char base serves under itself, and an overlong one fails.
+;; Both starts pin ALIEN_ML_TMPDIR, so they mean the same thing however roomy /dev/shm is.
+(def- tmpdir-long-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let* ((pfx (cat "/tmp/p3-wire-" (str (test-pid)) "-")) (t70 (cat pfx (s/repeat "a" (fx- 70 (len pfx))))))
     (check "t70 len" (fx= (len t70) 70))
     (let ((long70 t70))
       (check "long70 mkdir" (sh/mkdir-p long70))
       (check "long70 len" (fx= (len long70) 70))
-      (let* ((spq (spawn-env exe (list (cat "TMPDIR=" long70)) (list "--backend" "cpu"))) (ph (car spq)) (parts (cdr spq)))
+      (let* ((spq (spawn-env exe (list (cat "ALIEN_ML_TMPDIR=" long70)) (list "--backend" "cpu"))) (ph (car spq)) (parts (cdr spq)))
         (unwind-protect
           (let ((fd (connect-sock (nth 1 parts))))
+            (check "t70 folder" (s/starts-with (nth 2 parts) (cat long70 "/alien-ml-rt.")))
             (expect-line "t70 ping" (rpc fd "V1 1 PING") "OK 1 PONG")
             (expect-line "t70 bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
             (unix-close fd)
-            (let ((w (xa-try (lambda () (proc-wait ph)))))
+            (let ((w (wait-daemon ph)))
               (check "t70 exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
               t))
           (reap-fail ph))))
@@ -765,25 +895,22 @@
       (check "t90 len" (fx= (len t90) 90))
       (let ((long90 (cat (or t90 "") "/" (s/repeat "c" 70))))
         (check "long90 mkdir" (sh/mkdir-p long90))
-      (check "long90 len" (fx>= (len long90) 90))
-        (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list "/usr/bin/env" (cat "TMPDIR=" long90) exe "--backend" "cpu"))))))
-          (check "long90 spawn" (eq (at sp 0) 'ok))
-          (let* ((ph2 (at sp 1)) (w2 (xa-try (lambda () (proc-wait ph2)))))
-            (check "long90 wait" (eq (at w2 0) 'ok))
-            (check "long90 exit1" (fx= (at w2 1) 1))
-            t)))
+        (check "long90 len" (fx>= (len long90) 90))
+        (let* ((ph2 (spawn-child (list "/usr/bin/env" (cat "ALIEN_ML_TMPDIR=" long90) exe "--backend" "cpu")))
+               (w2 (wait-daemon ph2)))
+          (check "long90 wait" (eq (at w2 0) 'ok))
+          (check "long90 exit1" (fx= (at w2 1) 1))
+          t))
       (sh/rm-rf (or t90 "")))))
-(def- tmpdir-space-check ((exe str)) -> bool (!exec !try)
-  (let ((sp (xa-try (lambda () (proc-spawn-pgrp (list "/usr/bin/env" "TMPDIR=/tmp/has space" exe "--backend" "cpu"))))))
-    (check "space spawn" (eq (at sp 0) 'ok))
-    (let* ((ph (at sp 1))
-           (w (xa-try (lambda () (proc-wait ph)))))
-      (check "space wait" (eq (at w 0) 'ok))
-      (check "space exit1" (fx= (at w 1) 1))
-      t)))
+
+;; Whitespace in the chosen base exits 1, because READY couldn't announce that socket.
+;; Pinning the base keeps a roomy /dev/shm from making the bad value unused instead.
+(def- tmpdir-space-check ((exe str)) -> bool (!exec !ffi !fs-ro !try)
+  (expect-exit1 "space" (list "ALIEN_ML_TMPDIR=/tmp/has space") exe
+    "session base contains whitespace"))
 
 ;; Verify TBE_FWD returns a valid handle via the CPU dispatcher.
-(def- tbe-fwd-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- tbe-fwd-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let* ((spq (spawn-daemon exe))
          (ph (car spq))
          (parts (cdr spq)))
@@ -803,13 +930,13 @@
           (expect-line "tbe free bo" (rpc fd (cat "V1 11 FREE " bo)) "OK 11"))
         (expect-line "tbe bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
         (unix-close fd)
-        (let ((w (xa-try (lambda () (proc-wait ph)))))
+        (let ((w (wait-daemon ph)))
           (check "tbe exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
           t))
       (reap-fail ph))))
 
 ;; Checkpoint with 300 tensors exercises the lifted CKPT_SAVE cap.
-(def- ckpt300-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- ckpt300-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
     (unwind-protect
       (let* ((fd (connect-sock (nth 1 parts)))
@@ -832,7 +959,7 @@
         (sys-unlink (or path ""))
         (expect-line "300 bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
         (unix-close fd)
-        (let ((w (xa-try (lambda () (proc-wait ph)))))
+        (let ((w (wait-daemon ph)))
           (check "300 exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
           t))
       (reap-fail ph))))
@@ -845,7 +972,7 @@
   (take-n-acc hs n nil))
 
 ;; CKPT_SAVE exact token cap: 4096 tokens PASS, 4097 tokens FAIL.
-(def- ckpt-cap-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro)
+(def- ckpt-cap-check ((exe str)) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
   (let* ((spq (spawn-daemon exe)) (ph (car spq)) (parts (cdr spq)))
     (unwind-protect
       (let* ((fd (connect-sock (nth 1 parts))) (cap-path (pid-file "cap")))
@@ -858,13 +985,211 @@
         (sys-unlink (or cap-path ""))
         (expect-line "cap bye" (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
         (unix-close fd)
-        (let ((w (xa-try (lambda () (proc-wait ph)))))
+        (let ((w (wait-daemon ph)))
           (check "cap exit" (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
           t))
       (reap-fail ph))))
 
+;; One pure selector row: label, /dev/shm free bytes, ALIEN_ML_TMPDIR, TMPDIR, expected base.
+(def- session-base-row ((row (list any))) -> bool
+  (check (car row)
+    (equal (d/choose-session-base (nth 1 row) (nth 2 row) (nth 3 row)) (nth 4 row))))
+
+;; Runs every selector row, stopping at the first one that disagrees.
+(def- session-base-rows ((rows (list (list any)))) -> bool
+  (if (null rows) t (progn (session-base-row (car rows)) (session-base-rows (cdr rows)))))
+
+;; The selector's whole contract, with no filesystem involved. The 67108863 and 67108864 rows
+;; pin the threshold from both sides, which a live start can't do on an arbitrary host.
+(def- session-base-pure-check () -> bool
+  (session-base-rows
+    (list
+      (list "base below threshold" 67108863 nil nil "/tmp")
+      (list "base at threshold" 67108864 nil nil "/dev/shm")
+      (list "base above threshold" 67108865 nil nil "/dev/shm")
+      (list "base no shm" 0 nil nil "/tmp")
+      (list "base negative shm" -1 nil "/tmp-base" "/tmp-base")
+      (list "base alien wins small" 67108863 "/alien-base" "/tmp-base" "/alien-base")
+      (list "base alien wins roomy" 67108864 "/alien-base" "/tmp-base" "/alien-base")
+      (list "base alien wins huge" 1099511627776 "/alien-base" nil "/alien-base")
+      (list "base alien root" 67108864 "/" "/tmp-base" "/")
+      (list "base alien relative roomy" 67108864 "relative" "/tmp-base" "/dev/shm")
+      (list "base alien relative small" 67108863 "relative" "/tmp-base" "/tmp-base")
+      (list "base alien relative only" 0 "relative" nil "/tmp")
+      (list "base alien empty roomy" 67108864 "" "/tmp-base" "/dev/shm")
+      (list "base alien empty small" 67108863 "" "/tmp-base" "/tmp-base")
+      (list "base shm beats tmpdir" 67108864 nil "/tmp-base" "/dev/shm")
+      (list "base tmpdir absolute" 67108863 nil "/tmp-base" "/tmp-base")
+      (list "base tmpdir root" 0 nil "/" "/")
+      (list "base tmpdir relative" 67108863 nil "tmp" "/tmp")
+      (list "base tmpdir empty" 67108863 nil "" "/tmp")
+      (list "base tmpdir missing roomy" 67108864 nil "/no-such-dir-xyz" "/dev/shm")
+      (list "base tmpdir space roomy" 67108864 nil "/tmp/has space" "/dev/shm")
+      (list "base tmpdir missing alien" 0 "/alien-base" "/no-such-dir-xyz" "/alien-base")
+      (list "base both relative" 0 "a" "b" "/tmp")
+      (list "base both empty" 67108864 "" "" "/dev/shm"))))
+
+;; Bytes available on /dev/shm from this process's own statvfs, or 0 when the call fails.
+;; f_frsize sits at offset 8 and f_bavail at 32, and the product stays exact in int.
+(def- dev-shm-avail () -> int !ffi
+  (let ((b (c-malloc 256)))
+    (if (= b 0)
+      0
+      (let ((rc (c-statvfs "/dev/shm" b)))
+        (if (not (fx= rc 0))
+          (progn (c-free b) 0)
+          (let ((fr (ffi-read-u64 b 8)) (av (ffi-read-u64 b 32)))
+            (progn (c-free b)
+              (if (or (<= fr 0) (<= av 0)) 0 (* av fr)))))))))
+
+;; False when the rule names /dev/shm but nobody can create a directory there, so that C and the port both stop.
+(def- shm-usable? () -> bool (!ffi !exec !fs-ro !try)
+  (or (< (dev-shm-avail) 67108864)
+      (let ((r (sh/exec-cmd (list "mktemp" "-d" "/dev/shm/p3-wire.XXXXXX") "")))
+        (if (fx= (at r 0) 0) (progn (sh/rm-rf (s/trim (at r 1))) t) nil))))
+
+;; The one base C's rule predicts right now, with no usable environment override in play.
+(def- statvfs-base () -> str !ffi
+  (if (>= (dev-shm-avail) 67108864) "/dev/shm" "/tmp"))
+
+;; Starts the daemon under envs and demands a session in want itself, not merely somewhere
+;; absolute. It also pins the socket as rt.sock inside that folder, then shuts the daemon down.
+(def- serve-in-base ((label str) (exe str) (envs (list str)) (want str))
+    -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
+  (let* ((spq (spawn-env exe envs (list "--backend" "cpu")))
+         (ph (car spq)) (parts (cdr spq)))
+    (unwind-protect
+      (let ((sock (nth 1 parts)) (folder (nth 2 parts)))
+        (check (cat label " folder base") (s/starts-with folder (cat want "/alien-ml-rt.")))
+        (check (cat label " sock path") (equal sock (cat folder "/rt.sock")))
+        (let ((fd (connect-sock sock)))
+          (expect-line (cat label " ping") (rpc fd "V1 1 PING") "OK 1 PONG")
+          (expect-line (cat label " bye") (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+          (unix-close fd))
+        (let ((w (wait-daemon ph)))
+          (check (cat label " exit") (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          (check (cat label " cleaned") (null (sys-lstat folder)))
+          t))
+      (reap-fail ph))))
+
+;; The explicit override wins even when TMPDIR is unusable, which is the part the old
+;; validate-everything code got wrong. TMPDIR alone then follows C exactly on this host,
+;; so a small /dev/shm proves the TMPDIR branch and a roomy one proves that shm beats it.
+(def- session-base-abs-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro !actors !ffi)
+  (let ((tmp (pid-dir "sess-abs")))
+    (check "sess-abs tmpdir" (stringp tmp))
+    (unwind-protect
+      (progn
+        (serve-in-base "sess-alien-missing-tmpdir" exe
+          (list (cat "ALIEN_ML_TMPDIR=" (or tmp ""))
+                (cat "TMPDIR=/tmp/p3-wire-missing-" (str (test-pid)) "-no-such-dir"))
+          (or tmp ""))
+        (serve-in-base "sess-alien-space-tmpdir" exe
+          (list (cat "ALIEN_ML_TMPDIR=" (or tmp "")) "TMPDIR=/tmp/has space")
+          (or tmp ""))
+        (if (shm-usable?)
+          (serve-in-base "sess-tmpdir-exact" exe
+            (list "-u" "ALIEN_ML_TMPDIR" (cat "TMPDIR=" (or tmp "")))
+            (if (>= (dev-shm-avail) 67108864) "/dev/shm" (or tmp "")))
+          t)
+        t)
+      (sh/rm-rf (or tmp "")))))
+
+;; Relative values count as unset, so the daemon lands in exactly the base statvfs predicts.
+(def- session-base-relative-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro !actors !ffi)
+  (serve-in-base "sess-rel-tmpdir" exe (list "-u" "ALIEN_ML_TMPDIR" "TMPDIR=tmp") (statvfs-base))
+  (serve-in-base "sess-rel-both" exe
+    (list "ALIEN_ML_TMPDIR=tmp" "TMPDIR=tmp") (statvfs-base)))
+
+;; With both variables unset, and again with both empty, the daemon must pick the one directory
+;; that this test's own statvfs reading implies. Accepting either base would hide a wrong rule.
+(def- session-base-empty-check ((exe str)) -> bool (!exec !try !net !fs !fs-ro !actors !ffi)
+  (serve-in-base "sess-unset-exact" exe
+    (list "-u" "ALIEN_ML_TMPDIR" "-u" "TMPDIR") (statvfs-base))
+  (serve-in-base "sess-empty-exact" exe
+    (list "ALIEN_ML_TMPDIR=" "TMPDIR=") (statvfs-base)))
+
+;; A missing TMPDIR stops a start only where it is chosen: on a private 32 MiB /dev/shm it is, on a 128 MiB one
+;; /dev/shm wins without a look at it. With one page of 64 MiB in use the available bytes, not the total, must decide.
+(def- session-base-shm-check ((exe str)) -> bool (!io !exec !try !net !fs !fs-ro !actors !ffi)
+  (let* ((tmp (pid-dir "sess-shm")) (missing (cat "TMPDIR=" tmp "/no-such-dir")) (unset (list "-u" "ALIEN_ML_TMPDIR")))
+    (unwind-protect
+      (if (not (private-shm? "/dev/shm of a chosen size" (tmpfs-shm "32m") exe))
+        t
+        (progn
+          (expect-exit1 "sess-small-missing-tmpdir"
+                        (append unset (cons missing (in-private-shm (tmpfs-shm "32m") "-"))) exe "session base does not exist")
+          (serve-in-private-shm "sess-shm-missing-tmpdir" exe (append unset (cons missing (in-private-shm (tmpfs-shm "128m") "-"))))
+          (serve-in-base "sess-shm-page-used" exe
+            (append unset (cons (cat "TMPDIR=" tmp)
+                                (in-private-shm (cat (tmpfs-shm "64m") " && printf x >/dev/shm/used") "-")))
+            tmp)))
+      (sh/rm-rf tmp))))
+
+;; Like serve-in-base for a session on the daemon's private /dev/shm, which we reach through its /proc entry.
+(def- serve-in-private-shm ((label str) (exe str) (envs (list str))) -> bool (!exec !ffi !try !net !fs !fs-ro !actors)
+  (let* ((spq (spawn-env exe envs (list "--backend" "cpu"))) (ph (car spq)) (parts (cdr spq)) (folder (nth 2 parts)))
+    (unwind-protect
+      (progn
+        (check (cat label " folder base") (s/starts-with folder "/dev/shm/alien-ml-rt."))
+        (let ((fd (connect-sock (cat "/proc/" (str (cdr ph)) "/root" (nth 1 parts)))))
+          (expect-line (cat label " ping") (rpc fd "V1 1 PING") "OK 1 PONG")
+          (expect-line (cat label " bye") (rpc fd "V1 99 SHUTDOWN") "OK 99 BYE")
+          (unix-close fd))
+        (let ((w (wait-daemon ph)))
+          (check (cat label " exit") (and (eq (at w 0) 'ok) (fx= (at w 1) 0)))
+          t))
+      (reap-fail ph))))
+
+;; A relative TMPDIR or ALIEN_ML_TMPDIR is no base to sweep either: a dead session below the working directory stays.
+;; The second start picks its base from TMPDIR or /dev/shm. If that is a /dev/shm which takes no directory, the daemon
+;; stops, but only after its sweep.
+(def- relative-sweep-check ((exe str)) -> bool (!io !exec !ffi !try !net !fs !fs-ro !actors)
+  (let* ((tmp (pid-dir "sess-canary")) (canary (cat tmp "/rel dir/alien-ml-rt.canary"))
+         (in-tmp (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" tmp))
+         (second (list "ALIEN_ML_TMPDIR=rel dir" (cat "TMPDIR=" tmp))))
+    (unwind-protect
+      (progn
+        (check "canary made" (fx= (at (sh/exec-cmd (list "sh" "-c" "mkdir -p \"$1\" && chmod 700 \"$1\" && : >\"$1/.lock\" && : >\"$1/rt.sock\"" "sh" canary) "") 0) 0))
+        (expect-serve exe (append (list (cat "ALIEN_ML_TMPDIR=" tmp) "TMPDIR=rel dir") in-tmp) (list "--backend" "cpu"))
+        (check "relative TMPDIR is not swept" (not (null (sys-lstat (cat canary "/.lock")))))
+        (cond
+          ((private-shm? "relative ALIEN_ML_TMPDIR on a small /dev/shm" (tmpfs-shm "32m") exe)
+            (serve-in-base "sess-relative-alien" exe
+              (append second (append (in-private-shm (tmpfs-shm "32m") "-") in-tmp)) tmp))
+          ((shm-usable?) (expect-serve exe (append second in-tmp) (list "--backend" "cpu")))
+          (t (expect-exit1 "sess-relative-alien" (append second in-tmp) exe "session dir failed")))
+        (check "relative ALIEN_ML_TMPDIR is not swept" (not (null (sys-lstat (cat canary "/.lock"))))))
+      (sh/rm-rf tmp))))
+
+;; Runs a start that must exit 1 with needle on stderr. sh/exec-timeout bounds it, because a
+;; daemon that wrongly serves here would otherwise block the captured pipes forever.
+(def- expect-exit1 ((label str) (envs (list str)) (exe str) (needle str))
+    -> bool (!exec !ffi !fs-ro !try)
+  (let ((r (sh/exec-timeout 20 nil
+             (append (list "/usr/bin/env") (append envs (list exe "--backend" "cpu"))) "")))
+    (check (cat label " exit1") (fx= (at r 0) 1))
+    (check (cat label " stderr") (s/contains (at r 2) needle))
+    t))
+
+;; A missing chosen base exits 1 without falling back to a usable TMPDIR, and a base that
+;; exists but can't hold a directory reports session dir failed, as C's mkdtemp path does.
+;; Both pin ALIEN_ML_TMPDIR, since a roomy /dev/shm would make a TMPDIR version pass by serving.
+(def- session-base-missing-check ((exe str)) -> bool (!exec !ffi !try !fs !fs-ro)
+  (let ((tmp (pid-dir "sess-missing")))
+    (check "sess-missing tmpdir" (stringp tmp))
+    (unwind-protect
+      (let ((missing (cat "/tmp/p3-wire-missing-" (str (test-pid)) "-no-such-dir")))
+        (sh/rm-rf missing)
+        (expect-exit1 "sess-missing" (list (cat "ALIEN_ML_TMPDIR=" missing) (cat "TMPDIR=" (or tmp ""))) exe "session base does not exist")
+        (expect-exit1 "sess-unusable"
+          (list "ALIEN_ML_TMPDIR=/dev/null" (cat "TMPDIR=" (or tmp ""))) exe "session dir failed")
+        t)
+      (sh/rm-rf (or tmp "")))))
+
 ;; Entry point: build, spawn, dial, serve, reap and verify cleanup.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try !ffi)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try !ffi !actors)
+  (session-base-pure-check)
   (let* ((exe (build-daemon)) (spq (spawn-daemon exe)) (ph (car spq))
          (parts (cdr spq)) (sock (nth 1 parts)) (folder (nth 2 parts)))
     (unwind-protect
@@ -886,7 +1211,7 @@
                 (expect-line "after overcap" (rpc fd4 "V1 93 PING") "OK 93 PONG")
                 (expect-line "shutdown" (rpc fd4 "V1 99 SHUTDOWN") "OK 99 BYE")
                 (unix-close fd4)))))
-        (let ((w (xa-try (lambda () (proc-wait ph)))))
+        (let ((w (wait-daemon ph)))
           (check "proc-wait" (eq (at w 0) 'ok))
           (check "exit zero" (fx= (at w 1) 0))
           (check "socket cleaned" (null (sys-lstat sock)))
@@ -909,6 +1234,15 @@
           (long-path-check exe)
           (tmpdir-long-check exe)
           (tmpdir-space-check exe)
+          (session-base-abs-check exe)
+          (relative-sweep-check exe)
+          (if (shm-usable?)
+            (progn
+              (session-base-relative-check exe)
+              (session-base-empty-check exe))
+            (print "[SKIP] session bases of this host: /dev/shm has room but takes no directory"))
+          (session-base-missing-check exe)
+          (session-base-shm-check exe)
           (ckpt300-check exe)
           (ckpt-cap-check exe)
           (sh/rm-rf (sh/dirname exe))
