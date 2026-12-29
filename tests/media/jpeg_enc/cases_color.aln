@@ -5,9 +5,10 @@
   (import jpeg_enc.cases_color_mods.color_edges :as edges)
   (import jpeg_enc.cases_color_mods.output_caps :as caps)
   (import jpeg_enc.cases_color_mods.raw_inputs :as raw)
+  (import jpeg_enc.cases_color_mods.general_modes :as general)
   (export test-r4-simd-widths test-r4-sol-regressions test-r4-edge-guards test-y420-bottom-luma-padding
       test-r5-tight-max-output-one test-r5-multirow-headroom-stop test-r5-tight-max-output
-      test-raw-str-one test-raw-str-parity)
+      test-raw-str-one test-raw-str-parity test-general-color-modes)
 
   ;; Verifies R4 SIMD bit-exactness of jpeg_fdct and jpeg_color across odd/unaligned widths (1..1920) and heights 4 & 5.
   (def test-r4-simd-widths ((ws (list i64))) -> i64 (simd/test-r4-simd-widths ws))
@@ -20,6 +21,9 @@
 
   ;; Regression test: Y420 heights with 9 <= (h mod 16) <= 15 must replicate row h-1 into bottom luma rows 10..15.
   (def test-y420-bottom-luma-padding () -> i64 (edges/test-y420-bottom-luma-padding))
+
+  ;; Checks YCbCr, RGB, CMYK and YCCK strips at every sampling ratio against a per-pixel reference.
+  (def test-general-color-modes () -> i64 (general/test-general-color-modes))
 
   ;; Verifies R5 flt=15 mid-row headroom stop resumes remaining MCUs cleanly down to exact max-output-bytes.
   (def test-r5-tight-max-output-one ((sub sym) (ch i64)) -> i64 (caps/test-r5-tight-max-output-one sub ch))

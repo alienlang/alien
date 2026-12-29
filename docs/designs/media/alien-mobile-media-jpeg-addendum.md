@@ -85,7 +85,7 @@
   - Exact `i32-vec` word cap per component incl. the `+4` sentinel words of `alloc-comp-buf` (`16 * padded_blks_i + 4 <= 134,217,724` baseline, `32 * padded_blks_i + 4 <= 134,217,724` progressive), charging `(64 * padded_blks_i + 16)` baseline / `(128 * padded_blks_i + 16)` progressive bytes.
   - **Compatibility:** keep `lib/image_mods/jpeg.aln` admission (`init_used = (if prog then w * h * ncomp else 0)`, output raster bounded separately by `image-check-dims`: baseline planes `<= max-bytes` and raster `<= max-bytes`; progressive planes + raster `<= max-bytes`). The `+16` B/plane closes the 1x1 `max-bytes = 64` undercount (`80 > 64`), with a tight-budget regression test.
 - **Peak-live disclosure:** P12 proves allocated plane/coefficient/raster payload and vector-word safety, NOT peak live memory or copying-GC high-water. Per phase:
-  - Baseline scan: `planes <= max-bytes` + compressed input. Baseline render (`assemble-jpeg-image`, `lib/image_mods/jpeg_color.aln`): strip strings live while the output `u8-vec` is allocated with planes still live: `planes + 2 * output <= 3 * max-bytes` + input + `O(w)` scratch.
+  - Baseline scan: `planes <= max-bytes` + compressed input. Baseline render (`assemble-jpeg-image`, `lib/image_mods/jpeg_color.aln`): every color mode writes into the output `u8-vec` with planes still live: `planes + output <= 2 * max-bytes` + input + `O(w)` scratch rows.
   - Progressive scan: `coefs + output <= max-bytes` + flat DC vectors (scale with block count) + input. Progressive render (`assemble-prog-image`, `lib/image_mods/jpeg_scan.aln`, DC vectors dead): `coefs + 2 * output + idct_strip_planes` (`O(strip_rows * w * ncomp)` halos) + input.
   - Wasm32's two-generation copying GC plus large-object space commits more pages than live payload, so 512-page (32 MiB) callers follow the Section 5.5 decode profile (`max-bytes <= 3 MiB`, caller-enforced `max-input <= 1 MiB`).
 
@@ -116,7 +116,7 @@
 ### 5.2 Differential Decode Oracle & CMYK/YCCK Polarity Contract
 
 - **RGB/Gray:** 0-diff SHA-256 Alien `jpeg-decode` vs `libjpeg-turbo 3.1.0` (`JDCT_ISLOW`, `do_fancy_upsampling = TRUE`, `do_block_smoothing = FALSE`, on BOTH `JSIMD_FORCENONE=1` and timed SIMD) over all 49 AlienPic JPEGs (independent input SHA-256 manifest, read from repo sources, not `gen_fixtures.aln`), all golden fixtures in `tests/stdlib/media/jpeg_test.aln`, and `photo1080_q75.jpg`, `photo12mp_prog_q85.jpg`.
-- **CMYK/YCCK:** `lib/image_mods/jpeg.aln` and `lib/image_mods/jpeg_color.aln` (`row-4comp-sb`) invert (`255 - byte`) Adobe CMYK (`APP14` `"Adobe"` transform `0`) and YCCK (transform `2`) and decode non-APP14 4-component CMYK raw, matching `libjpeg-turbo` (`cinfo.saw_Adobe_marker`). The oracle inverts `JCS_CMYK` output only when `cinfo.saw_Adobe_marker` is set, checks EXIF orientation separately from pixels, and includes a non-APP14 raw-CMYK regression fixture.
+- **CMYK/YCCK:** `lib/image_mods/jpeg.aln` and `lib/image_mods/jpeg_color.aln` (`color-row!`) invert (`255 - byte`) Adobe CMYK (`APP14` `"Adobe"` transform `0`) and YCCK (transform `2`) and decode non-APP14 4-component CMYK raw, matching `libjpeg-turbo` (`cinfo.saw_Adobe_marker`). The oracle inverts `JCS_CMYK` output only when `cinfo.saw_Adobe_marker` is set, checks EXIF orientation separately from pixels, and includes a non-APP14 raw-CMYK regression fixture.
 
 ### 5.3 Finite Deterministic Encode Holdout Manifest (`183` Logical Cases / `186` Case-Mode Executions)
 

@@ -34,6 +34,7 @@
   (b/test-r4-simd-widths (list 1 2 3 4 5 7 8 15 16 17 31 32 33 47 48 49 63 64 65 1920))
   (b/test-r4-sol-regressions)
   (b/test-r4-edge-guards)
+  (b/test-general-color-modes)
   (b/test-y420-bottom-luma-padding)
   (b/test-r5-tight-max-output)
   (b/test-raw-str-parity)

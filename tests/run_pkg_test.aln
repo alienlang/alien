@@ -7915,7 +7915,8 @@
       (ra run-modes "image_scale JPEG fixtures (incl. 256x256 prog 4:2:0), DRI/H3 gates" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"jpeg\")") "JPEG_SCALE_OK" (o2))
       (ra run-opt-fallback-dual-names "jpeg_color" "lib/image_mods/jpeg_color.aln"
-        ("jpeg_color/render-ycc-420-r4-loop" "jpeg_color/render-ycc-h-r5-loop" "jpeg_color/row-gray-u8"))
+        ("jpeg_color/render-ycc-420-r4-loop" "jpeg_color/render-ycc-h-r5-loop" "jpeg_color/row-gray-u8"
+              "jpeg_color/box-row!" "jpeg_color/v2-row!" "jpeg_color/h2-row!" "jpeg_color/pack-px!"))
       (ra run-opt-fallback-dual-names "jpeg_color_r5" "lib/image_mods/jpeg_color_r5.aln"
         ("jpeg_color_r5/jdec-420-r5-rows" "jpeg_color_r5/jdec-420-scaled-r5-rows"
               "jpeg_color_r5/prog-dc-row!" "jpeg_color_r5/prog-render-420-scaled-loop!"))

@@ -1707,7 +1707,7 @@
                                      (comp-bw i64-vec) (comp-bh i64-vec) (comp-v i64-vec) (max-v i64)
                                      (geom i64-vec)) -> (tuple u8-vec (vec u8-vec) i64)
     (let* ((drow (fx* w nf)) (tot (fx* h drow)) (mode (jcol/pick-color-mode nf cs geom))
-           (tabs (jcol/make-ycc-tabs)) (zz (make-zz-slots)) (mcu-h (fxshl max-v 3)))
+           (tabs (jcol/empty-ycc-tabs)) (zz (make-zz-slots)) (mcu-h (fxshl max-v 3)))
       (if (fx<= tot (ops/max-u8-vec-bytes))
         (vec (render-prog-strip w nf coefs qts comp-bw comp-bh comp-v max-v geom tabs zz mode 0 h drow) (vec) 0)
         (let ((crows (imax mcu-h (fx* (imax 1 (fx/ (fx/ 33554432 drow) mcu-h)) mcu-h))))
