@@ -813,6 +813,69 @@
              (_ nil))
            (collision-cases? (cdr bs) name canon v)))))
 
+;; Varies the alignment of a token, control byte, and empty input against the eight-byte OWS scan.
+(def- media-suffix? ((n i64)) -> bool
+  (or (fx> n 84)
+      (let ((pad (sub (rep " \t\t \t   " 11) 0 n)))
+        (and (mt-is? (cat "Text/Plain; x=tail09" pad) "text" "plain" (list (cons "x" "tail09")))
+             (mt-is? (cat " a/b" pad) "a" "b" nil)
+             (err-is (m/media-type-parse (cat "a/b\r" pad)) "mime: expected ';' before a parameter")
+             (all-pass? (lambda ((b i64)) -> bool
+                          (err-is (m/media-type-parse (cat "a/b" (bytes-byte b) pad)) "mime: expected ';' before a parameter"))
+                        (list 0 1 8 10 31 127 128 137 160 255))
+             (err-is (m/media-type-parse pad) "mime: invalid media type")
+             (media-suffix? (fx+ n 1))))))
+
+;; Checks bytes that can alias OWS in a word, and unpadded prefixes at the dispatch boundary.
+(def- media-suffix-edges () -> i64
+  (first-bad
+    (list
+      (err-is (m/media-type-parse (cat "text/plain;x=abc)" (rep " " 72))) "mime: expected ';' before a parameter")
+      (mt-is? (cat "application/x-abc!" (rep " " 72)) "application" "x-abc!" nil)
+      (mt-is? (cat "image/svg+" (rep " " 65)) "image" "svg+" nil)
+      (err-is (m/media-type-parse (cat "application/json" (bytes-byte 11) (rep " " 72))) "mime: expected ';' before a parameter")
+      (let ((v (rep "v" 58))) (mt-is? (cat "a/b;x=" v " ") "a" "b" (list (cons "x" v))))
+      (let ((v (rep "v" 122))) (mt-is? (cat "a/b;x=" v " ") "a" "b" (list (cons "x" v))))
+      (err-is (m/media-type-parse (cat "a/" (rep "b" 61) "   r      ")) "mime: expected ';' before a parameter"))
+    0))
+
+;; Parses one form part while retaining any exact disposition error.
+(def- disposition-part ((cd str)) -> (res/Result (list m/Part) str)
+  (m/multipart-parse "multipart/form-data; boundary=b"
+    (cat "--b\r\nContent-Disposition: " cd "\r\nContent-Type: image/png\r\n\r\nbody\r\n--b--")))
+
+;; Verifies decoded name and filename, unchanged header text, and the other part fields.
+(def- disposition-part-is? ((cd str) (name (? str)) (filename (? str))) -> bool
+  (match (disposition-part cd)
+    ((res/Ok ps)
+     (and (fx= (length ps) 1) (optv (m/multipart-part-name (car ps)) name)
+          (optv (m/multipart-part-filename (car ps)) filename)
+          (optv (m/multipart-part-header (car ps) "content-disposition") cd)
+          (optv (m/multipart-part-content-type (car ps)) "image/png")
+          (equal (m/multipart-part-body (car ps)) "body")))
+    (_ nil)))
+
+;; Covers both sides of the formatted limit while the wire value stays on the parsed-parameter path.
+(def- latin1-continuation ((prefix str) (n i64)) -> str
+  (cat "form-data; filename*0*=ISO-8859-1''" prefix "; filename*1=\"" (rep (bytes-byte 233) n) "\""))
+
+;; An unrelated extended parameter must not change how a part's name and filename are selected.
+(def- disposition-part-edges () -> i64
+  (first-bad
+    (list
+      (disposition-part-is? "form-data; name=u; filename*=UTF-8''a" "u" "a")
+      (disposition-part-is? "form-data; name=u; filename=old; x*=UTF-8''a" "u" "old")
+      (disposition-part-is? "form-data; name*=UTF-8''u; filename=f" nil "f")
+      (disposition-part-is? "form-data; name=u; x*=UTF-8''a" "u" nil)
+      ;; Each Latin-1 byte becomes two UTF-8 bytes, then six percent-encoded bytes.
+      (disposition-part-is? (latin1-continuation "" 2726) nil (rep (bs (list 195 169)) 2726))
+      (err-is (disposition-part (latin1-continuation "" 2800)) "mime: formatted disposition exceeds 16384 bytes")
+      (err-is (disposition-part (latin1-continuation "aaa" 2726)) "mime: formatted disposition exceeds 16384 bytes")
+      ;; A decode error wins over the formatted limit even when the large value was decoded first.
+      (err-is (disposition-part (cat (latin1-continuation "aaa" 2726) "; title*=UTF-8''%ZZ"))
+              "mime: malformed percent-encoding in title"))
+    0))
+
 ;; Hostile framing, percent decoding, quality values and both QP decode states.
 (def- hostile () -> i64
   (let ((bs (list "X" "Xy" "Xy:" "Xy: a" "Xy: ab" "Xy: abc" "Xy: abc-" "Xy: abc--"
@@ -861,14 +924,33 @@
         (res/err-p (m/content-disposition-format (vec (tag-of (res/result-unwrap-or (m/content-disposition-parse "inline") (as 0)))
                                                         "inline" (list (cons "filename*" "a\r\nInjected: 1")))))
         (res/err-p (m/multipart-encode (list (vec (tag-of (res/result-unwrap-or (m/multipart-part-new "a" nil nil "") (as 0)))
-                                                (list (cons "--xy" "abc\r\nInjected: 1")) nil nil nil "")) "Z")))
+                                                (list (cons "--xy" "abc\r\nInjected: 1")) nil nil nil "")) "Z"))
+        (media-suffix? 0)
+        (err-is (m/media-type-parse "a \t") "mime: expected '/' in media type")
+        (err-is (m/media-type-parse (cat "a/b        \r" (rep " " 64))) "mime: expected ';' before a parameter")
+        (err-is (m/media-type-parse (cat "a/b        \r" (rep " " 65))) "mime: expected ';' before a parameter")
+        (err-is (m/media-type-parse (cat "text/plain" (bytes-byte 137) (rep " " 65))) "mime: expected ';' before a parameter")
+        (mt-is? (cat "a/b;x=\"      z\"" (rep "\t" 65)) "a" "b" (list (cons "x" "      z")))
+        (let ((v (rep "v" 80))) (mt-is? (cat "a/b; x=" v " ") "a" "b" (list (cons "x" v))))
+        (mt-is? (cat "text/plain" (rep " \t" 8187)) "text" "plain" nil)
+        (err-is (m/media-type-parse (cat "text/plain" (rep " \t" 8187) " ")) "mime: header value exceeds 16384 bytes")
+        (disposition-part-is? "form-data; name=upload; filename=old; filename*=UTF-8''%C3%A9.txt" "upload" "é.txt")
+        (disposition-part-is? "form-data; filename*2*=.txt; name=upload; filename*0*=UTF-8''caf%C3; filename*1*=%A9" "upload" "café.txt")
+        (disposition-part-is? "form-data; name=upload; filename=old; filename*=UTF-8''" "upload" "")
+        (err-is (disposition-part "form-data; filename*=UTF-8''%ZZ; filename*04=bad") "mime: invalid parameter name filename*04")
+        (err-is (disposition-part "form-data; filename*=UTF-8''%ZZ") "mime: malformed percent-encoding in filename")
+        (err-is (disposition-part "form-data; filename*=UTF-8''%FF") "mime: invalid UTF-8 in encoded text")
+        (err-is (disposition-part "form-data; filename*0*=UTF-8''a; filename*=UTF-8''b") "mime: duplicate parameter filename*")
+        (err-is (disposition-part (cat "form-data; filename*=ISO-8859-1''" (rep "%E9" 2800)))
+                "mime: formatted disposition exceeds 16384 bytes"))
       0)))
 
 
 ;; Returns the success marker only after every section passes.
 (def main () -> str
   (let ((r (list (cons "media-types" (media-types)) (cons "accept" (accept)) (cons "dispositions" (dispositions))
-                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)) (cons "word-paths" (word-paths)) (cons "hostile" (hostile)))))
+                 (cons "multipart" (multipart)) (cons "qp" (qp)) (cons "encoded-words" (encoded-words)) (cons "forged" (forged)) (cons "review" (review)) (cons "opus-review" (opus-review)) (cons "word-paths" (word-paths)) (cons "hostile" (hostile))
+                 (cons "media-suffix-edges" (media-suffix-edges)) (cons "disposition-part-edges" (disposition-part-edges)))))
     (report r)))
 
 ;; Names the first failing section and check index.
