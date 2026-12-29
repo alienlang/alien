@@ -1,0 +1,79 @@
+;;; Shared strict row checker for the gpu fusion wasm host codec seal parity suite.
+;;; The four driver tails and the suite negative control call these same defs,
+;;; so turning this checker off fails the suite at its exact named label.
+(module row_check
+  (export Row make-row row-label row-got row-want contains? labels-of dup-scan missing-scan unknown-scan order-check show finish)
+
+  ;; One checked row: its label and the printed got value against the pinned want.
+  (struct Row (label str) (got str) (want str))
+
+  ;; True iff x occurs in xs.
+  (def contains? ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (contains? (cdr xs) x))))
+
+  ;; Labels of rows in printed order, accumulated in reverse for tail recursion.
+  (def labels-of ((rows (list Row)) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (labels-of (cdr rows) (cons (row-label (car rows)) acc))))
+
+  ;; Count duplicate labels in xs, reporting each duplicate to stderr.
+  (def dup-scan ((xs (list str)) (seen (list str)) (wrong i64)) -> i64 (!io)
+    (cond
+      ((null xs) wrong)
+      ((contains? seen (car xs))
+       (progn (print-err (cat "duplicate label " (car xs))) (dup-scan (cdr xs) seen (fx+ wrong 1))))
+      (t (dup-scan (cdr xs) (cons (car xs) seen) wrong))))
+
+  ;; Labels in wants that never occur in gots, in wants order.
+  (def missing-scan ((wants (list str)) (gots (list str))) -> (list str)
+    (cond
+      ((null wants) nil)
+      ((contains? gots (car wants)) (missing-scan (cdr wants) gots))
+      (t
+       (cons (cat "missing label " (car wants)) (missing-scan (cdr wants) gots)))))
+
+  ;; Labels in gots that never occur in wants, in gots order.
+  (def unknown-scan ((gots (list str)) (wants (list str))) -> (list str)
+    (cond
+      ((null gots) nil)
+      ((contains? wants (car gots)) (unknown-scan (cdr gots) wants))
+      (t
+       (cons (cat "unknown label " (car gots)) (unknown-scan (cdr gots) wants)))))
+
+  ;; 1 iff gots and wants differ in order at the first mismatched position.
+  (def order-check ((gots (list str)) (wants (list str)) (i i64)) -> i64 (!io)
+    (cond
+      ((or (null gots) (null wants)) 0)
+      ((equal (car gots) (car wants))
+       (order-check (cdr gots) (cdr wants) (fx+ i 1)))
+      (t
+       (progn (print-err (cat "label order mismatch at " (str i) ": got " (car gots) ", expected " (car wants))) 1))))
+
+  ;; Print every row as "label = got" and count rows whose got differs from want.
+  (def show ((rows (list Row)) (wrong i64)) -> i64 (!io)
+    (if (null rows) wrong
+      (let* ((r (car rows)) (ok (equal (row-got r) (row-want r))))
+        (print (cat (row-label r) " = " (row-got r)))
+        (if ok nil (print-err (cat "wrong " (row-label r) ": got " (row-got r) ", expected " (row-want r))))
+        (show (cdr rows) (if ok wrong (fx+ wrong 1))))))
+
+  ;; Print each label message to stderr in order.
+  (def- print-labels ((xs (list str))) -> nil (!io)
+    (if (null xs) nil (progn (print-err (car xs)) (print-labels (cdr xs)))))
+
+  ;; Print rows, then fail on any wrong value, duplicate, missing, unknown or reordered label.
+  ;; Missing and unknown labels print their names to stderr via print-labels.
+  (def finish ((wants (list str)) (rows (list Row))) -> i64 (!io !exec)
+    (let* ((gots (labels-of rows nil)) (wrong (show rows 0))
+           (wrong (+ wrong (dup-scan gots nil 0)))
+           (missing (missing-scan wants gots))
+           (unknown (unknown-scan gots wants))
+           (wrong (+ wrong (len missing)))
+           (wrong (+ wrong (len unknown)))
+           (wrong (+ wrong (order-check gots wants 0))))
+      (print-labels missing)
+      (print-labels unknown)
+      (print (cat "rows " (str (len rows))))
+      (if (fx= wrong 0) (progn (print "complete") 0) 1))))
