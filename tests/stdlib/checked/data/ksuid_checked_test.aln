@@ -1,0 +1,657 @@
+;;; KSUID strict wire, exact words, caller bounds, atomic codec and ordering suite.
+;;; --strict-types --caps none; also --check-contracts at -O1/-O2. Fixtures
+;;; include the official Segment vector, min, max, max+1 and b-prefix overflow.
+;;; All bits and adjacent Base62 digits are checked independently of round
+;;; trips. No external reference dependency for the acceptance path.
+(import ksuid_checked :as kc)
+
+;; Fail loudly while keeping the successful path allocation-free.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": " (str got) " != " (str want)))))
+;; Exact word comparison does not box or narrow signed i64-vec lanes.
+(defmacro word! (name got want)
+  `(if (u64= ,got ,want) 0 (error (cat "FAIL word " ,name))))
+;; Boolean assertion for byte, metadata and ordering invariants.
+(def- ok! ((name str) (yes bool)) -> i64
+  (if yes 0 (error (cat "FAIL " name))))
+;; Convert fixture text to bytes outside allocation probes.
+(def- text-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (< i 0) out (text-loop s (- i 1) (u8-vec-set out i (byte s i)))))
+;; Fresh fixture bytes.
+(def- text ((s str)) -> !u8-vec
+  (text-loop s (- (len s) 1) (u8-vec-make (len s) 0)))
+;; Equal slices, independent of the production comparator.
+(def- same? ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> bool
+  (if (<= n 0) t
+    (and (= (u8-vec-ref a ap) (u8-vec-ref b bp)) (same? a (+ ap 1) b (+ bp 1) (- n 1)))))
+;; Every byte in a canary range is preserved.
+(def- canary? ((v &u8-vec) (i i64) (end i64)) -> bool
+  (if (>= i end) t (and (= (u8-vec-ref v i) 170) (canary? v (+ i 1) end))))
+;; Independent ASCII slice ordering.
+(def- ascii-cmp ((a &u8-vec) (ap i64) (b &u8-vec) (bp i64) (n i64)) -> i64
+  (if (<= n 0) 0
+    (let ((x (u8-vec-ref a ap)) (y (u8-vec-ref b bp)))
+      (cond ((< x y) -1) ((> x y) 1) (t (ascii-cmp a (+ ap 1) b (+ bp 1) (- n 1)))))))
+;; Check all eight value slots are reset after a refusal.
+(def- reset-loop ((m &i64-vec) (i i64)) -> i64
+  (if (>= i 8) 0 (progn (word! "reset" (i64-vec-ref m i) -1) (reset-loop m (+ i 1)))))
+;; Check a refusal, meta reuse, absolute offset, and both destinations.
+(def- refusal ((wire str) (rc i64) (off i64)) -> i64
+  (let* ((buf (text (cat "@@@" wire "!"))) (end (+ 3 (len wire)))
+         ((m0 !i64-vec) (kc/ksuid-validate-into (text "000000000000000000000000000") 0 27 (i64-vec-make 11 77)))
+         ((m !i64-vec) (kc/ksuid-validate-into buf 3 end m0)))
+    (progn (eq! "failure rc" (kc/ksuid-meta-rc m) rc)
+           (eq! "scalar parity" (kc/ksuid-validate buf 3 end) rc)
+           (eq! "failure offset" (i64-vec-ref m 9) off)
+           (ok! "failure predicate" (not (kc/ksuid-valid? buf 3 end)))
+           (reset-loop m 0) (eq! "extra meta canary" (i64-vec-ref m 10) 77)
+           (let* (((out !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 27 170) 3 buf 3 end))
+                  ((norm !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 34 170) 3 (u8-vec-make 20 0) 0)))
+             (progn (ok! "decode atomic refusal" (canary? out 0 27))
+                    (ok! "encode untouched shape" (canary? norm 0 3)) 0)) 0)))
+
+;; NIL, MAX and the official Segment vector with exact words.
+(def- fixtures-nil () -> i64
+  (let* ((nil-wire (text "000000000000000000000000000"))
+         ((m0 !i64-vec) (kc/ksuid-validate-into nil-wire 0 27 (kc/ksuid-meta-new))))
+    (progn (eq! "NIL rc" (kc/ksuid-meta-rc m0) 0)
+      (eq! "NIL ts" (i64-vec-ref m0 0) 0)
+      (eq! "NIL unix" (i64-vec-ref m0 1) 1400000000)
+      (eq! "NIL p0" (i64-vec-ref m0 2) 0) (eq! "NIL p1" (i64-vec-ref m0 3) 0)
+      (eq! "NIL p2" (i64-vec-ref m0 4) 0) (eq! "NIL p3" (i64-vec-ref m0 5) 0)
+      (eq! "NIL is-nil" (i64-vec-ref m0 6) 1) (eq! "NIL not max" (i64-vec-ref m0 7) 0)
+      (eq! "NIL end" (i64-vec-ref m0 9) 27) 0)))
+;; MAX vector pins all words and flags.
+(def- fixtures-max () -> i64
+  (let* ((max-wire (text "aWgEPTl1tmebfsQzFP4bxwgy80V"))
+         ((m1 !i64-vec) (kc/ksuid-validate-into max-wire 0 27 (kc/ksuid-meta-new))))
+    (progn (eq! "MAX rc" (kc/ksuid-meta-rc m1) 0)
+      (eq! "MAX ts" (i64-vec-ref m1 0) 4294967295)
+      (eq! "MAX unix" (i64-vec-ref m1 1) 5694967295)
+      (eq! "MAX p0" (i64-vec-ref m1 2) 4294967295)
+      (eq! "MAX p1" (i64-vec-ref m1 3) 4294967295)
+      (eq! "MAX p2" (i64-vec-ref m1 4) 4294967295)
+      (eq! "MAX p3" (i64-vec-ref m1 5) 4294967295)
+      (eq! "MAX not nil" (i64-vec-ref m1 6) 0)
+      (eq! "MAX is-max" (i64-vec-ref m1 7) 1) 0)))
+;; Official Segment vector with exact timestamp, unix and payload.
+(def- fixtures-spec () -> i64
+  (let* ((spec-wire (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv"))
+         ((m2 !i64-vec) (kc/ksuid-validate-into spec-wire 0 27 (kc/ksuid-meta-new)))
+         ((b !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 20 0) 0 spec-wire 0 27)))
+    (progn (eq! "spec rc" (kc/ksuid-meta-rc m2) 0)
+      (eq! "spec ts" (i64-vec-ref m2 0) 107608047)
+      (eq! "spec unix" (i64-vec-ref m2 1) 1507608047)
+      (eq! "spec p0" (i64-vec-ref m2 2) 3047279924)
+      (eq! "spec p1" (i64-vec-ref m2 3) 3053034769)
+      (eq! "spec p2" (i64-vec-ref m2 4) 1425762387)
+      (eq! "spec p3" (i64-vec-ref m2 5) 878483253)
+      (eq! "spec not nil" (i64-vec-ref m2 6) 0)
+      (eq! "spec not max" (i64-vec-ref m2 7) 0)
+      (ok! "spec bytes"
+        (same? b 0
+          (u8-vec-from-list
+            (list 6 105 247 239 181 161 205 52 181 249 157 17 84 251 104 83 52 92 151 53))
+          0 20))
+      (let (((w !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 27 0) 0 b 0)))
+        (ok! "spec encode roundtrip" (same? w 0 spec-wire 0 27))) 0)))
+;; NIL, MAX, official vector and wire constants.
+(def- fixtures () -> i64
+  (progn (fixtures-nil) (fixtures-max) (fixtures-spec)
+    (eq! "epoch" (kc/ksuid-epoch) 1400000000)
+    (eq! "wire size" (kc/ksuid-wire-size) 27) 0))
+
+;; Independent Base62 predicate for the exhaustive oracle.
+(def- base62? ((b i64)) -> bool
+  (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122))))
+;; Independent alphabet byte for value v.
+(def- alpha-byte ((v i64)) -> i64
+  (cond ((<= v 9) (+ v 48)) ((<= v 35) (+ v 55)) (t (+ v 61))))
+
+;; True iff off is -1 or within start..end: every fault offset must be.
+(def- off-in? ((off i64) (start i64) (end i64)) -> bool
+  (or (= off -1) (and (>= off start) (<= off end))))
+
+;; Check meta fault offset invariant for one slice.
+(def- meta-off-check ((s str) (start i64) (end i64)) -> i64
+  (let (((m !i64-vec) (kc/ksuid-validate-into (text s) start end (kc/ksuid-meta-new))))
+    (ok! "meta off in range" (off-in? (i64-vec-ref m 9) start end))))
+
+;; Every error code with earliest failure and exact offsets.
+(def- errors () -> i64
+  (progn
+    (refusal "00000000000000000000000000" -2 29)
+    (refusal "0000000000000000000000000000" -2 30)
+    (refusal "aWgEPTl1tmebfsQzFP4bxwgy80W" -4 29)
+    (refusal "b00000000000000000000000000" -4 3)
+    (refusal "zzzzzzzzzzzzzzzzzzzzzzzzzzz" -4 3)
+    (refusal "00000000000000000000000000!" -3 29)
+    (refusal "!00000000000000000000000000" -3 3)
+    (refusal "00000000000000000000000000 " -3 29)
+    (ok! "ok text" (equal (kc/ksuid-err-msg 0) "ok"))
+    (ok! "end text" (equal (kc/ksuid-err-msg 1) "end of KSUID list"))
+    (ok! "bounds text" (equal (kc/ksuid-err-msg -1) "bad bounds, budget, position, or short meta/state"))
+    (ok! "length text" (equal (kc/ksuid-err-msg -2) "wrong KSUID length or list over max-len"))
+    (ok! "char text" (equal (kc/ksuid-err-msg -3) "invalid Base62 character or list over max-items"))
+    (ok! "overflow text" (equal (kc/ksuid-err-msg -4) "KSUID 160-bit overflow or empty list element"))
+    (ok! "list item text" (equal (kc/ksuid-err-msg -5) "invalid KSUID list item"))
+    (ok! "unknown text" (equal (kc/ksuid-err-msg 5) "unknown ksuid_checked error")) 0))
+
+;; Exhaust all byte values at every position with an independent oracle.
+(def- byte-sweep ((pos i64) (b i64) (out !u8-vec)) -> i64
+  (cond ((>= pos 27) 0) ((>= b 256) (byte-sweep (+ pos 1) 0 (u8-vec-set out pos 48)))
+    (t (let* (((wire !u8-vec) (u8-vec-set out pos b))
+              (rc (kc/ksuid-validate wire 0 27))
+              (want (cond ((not (base62? b)) -3)
+                          ((and (= pos 0) (> b 97)) -4) (t 0))))
+         (progn (eq! "exhaust byte" rc want)
+                (byte-sweep pos (+ b 1) wire))))))
+;; Run the sweep from a clean min wire.
+(def- sweep-all () -> i64
+  (byte-sweep 0 0 (text "000000000000000000000000000")))
+
+;; Adjacent canonical digits exhaust ordering boundaries at every position.
+(def- order-sweep ((pos i64) (v i64)) -> i64
+  (let ((limit (if (= pos 0) 36 61)))
+    (cond ((>= pos 27) 0) ((>= v limit) (order-sweep (+ pos 1) 0))
+      (t (let* (((a !u8-vec) (u8-vec-set (text "000000000000000000000000000") pos (alpha-byte v)))
+                ((b !u8-vec) (u8-vec-set (text "000000000000000000000000000") pos (alpha-byte (+ v 1)))))
+           (progn (eq! "order forward" (kc/ksuid-compare a 0 27 b 0 27) (ascii-cmp a 0 b 0 27))
+             (eq! "order reverse" (kc/ksuid-compare b 0 27 a 0 27) 1)
+             (eq! "order equal" (kc/ksuid-compare a 0 27 a 0 27) 0)
+             (ok! "equal self" (kc/ksuid-equal? a 0 27 a 0 27))
+             (ok! "not equal next" (not (kc/ksuid-equal? a 0 27 b 0 27)))
+             (ok! "not equal next back" (not (kc/ksuid-equal? b 0 27 a 0 27)))
+             (order-sweep pos (+ v 1))))))))
+
+;; Compare and equal across valid and invalid pairs.
+(def- compare-cases () -> i64
+  (let ((nilw (text "000000000000000000000000000"))
+        (specw (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv"))
+        (maxw (text "aWgEPTl1tmebfsQzFP4bxwgy80V"))
+        (badw (text "b00000000000000000000000000"))
+        (shortw (text "00000000000000000000000000")))
+    (progn (eq! "nil<spec" (kc/ksuid-compare nilw 0 27 specw 0 27) -1)
+      (eq! "spec>nil" (kc/ksuid-compare specw 0 27 nilw 0 27) 1)
+      (eq! "spec<max" (kc/ksuid-compare specw 0 27 maxw 0 27) -1)
+      (eq! "max>spec" (kc/ksuid-compare maxw 0 27 specw 0 27) 1)
+      (eq! "nil<max" (kc/ksuid-compare nilw 0 27 maxw 0 27) -1)
+      (eq! "nil=nil" (kc/ksuid-compare nilw 0 27 nilw 0 27) 0)
+      (eq! "bad left" (kc/ksuid-compare badw 0 27 nilw 0 27) -2)
+      (eq! "bad right" (kc/ksuid-compare nilw 0 27 badw 0 27) -2)
+      (eq! "short left" (kc/ksuid-compare shortw 0 26 nilw 0 27) -2)
+      (eq! "short right" (kc/ksuid-compare nilw 0 27 shortw 0 26) -2)
+      (ok! "equal nil" (kc/ksuid-equal? nilw 0 27 nilw 0 27))
+      (ok! "not equal nil spec" (not (kc/ksuid-equal? nilw 0 27 specw 0 27)))
+      (ok! "not equal spec nil" (not (kc/ksuid-equal? specw 0 27 nilw 0 27)))
+      (ok! "equal invalid false" (not (kc/ksuid-equal? badw 0 27 nilw 0 27)))
+      (ok! "equal short false" (not (kc/ksuid-equal? shortw 0 26 nilw 0 27))) 0)))
+
+;; Arbitrary byte corpus with nonzero sp/wp and idempotent round trips.
+(def- roundtrip ((src &u8-vec) (sp i64)) -> i64
+  (let* (((wire !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 32 170) 3 src sp))
+         ((b !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 27 170) 4 wire 3 30))
+         ((m !i64-vec) (kc/ksuid-validate-into wire 3 30 (kc/ksuid-meta-new))))
+    (progn (eq! "roundtrip rc" (kc/ksuid-meta-rc m) 0)
+      (ok! "roundtrip bytes" (same? src sp b 4 20))
+      (ok! "wire prefix" (canary? wire 0 3)) (ok! "wire suffix" (canary? wire 30 32))
+      (ok! "binary prefix" (canary? b 0 4)) (ok! "binary suffix" (canary? b 24 27))
+      (let (((wire2 !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 27 0) 0 b 4)))
+        (ok! "encode idempotence" (same? wire 3 wire2 0 27))) 0)))
+;; Deterministic byte values without matching the codec algorithm.
+(def- corpus-bytes ((out !u8-vec) (seed i64) (i i64)) -> !u8-vec
+  (if (>= i 20) out (corpus-bytes (u8-vec-set out (+ i 2) (fxand (+ (* seed 97) (* i 173)) 255)) seed (+ i 1))))
+;; Check a range spanning every possible byte.
+(def- corpus ((seed i64)) -> i64
+  (if (>= seed 128) 0
+    (progn (roundtrip (corpus-bytes (u8-vec-make 24 170) seed 0) 2) (corpus (+ seed 1)))))
+;; Every one-hot bit round trips with independent timestamp checks.
+(def- bit-sweep ((bit i64)) -> i64
+  (if (>= bit 160) 0
+    (let* ((j (fx/ bit 8)) (bv (fxshl 1 (- 7 (fxmod bit 8))))
+           ((src !u8-vec) (u8-vec-set (u8-vec-make 20 0) j bv))
+           ((wire !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 27 0) 0 src 0))
+           ((back !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 20 0) 0 wire 0 27))
+           ((m !i64-vec) (kc/ksuid-validate-into wire 0 27 (kc/ksuid-meta-new))))
+      (progn (ok! "one-hot roundtrip" (same? src 0 back 0 20))
+        (eq! "one-hot rc" (kc/ksuid-meta-rc m) 0)
+        (eq! "one-hot ts"
+          (i64-vec-ref m 0) (if (< bit 32) (fxshl 1 (- 31 bit)) 0))
+        (roundtrip src 0) (bit-sweep (+ bit 1))))))
+
+;; Each 32-bit limb alone disproves NIL or MAX.
+(def- single-word-flags ((word i64)) -> i64
+  (if (>= word 5) 0
+    (let* ((offset (+ (* word 4) 2))
+           ((non-nil !u8-vec) (u8-vec-set (u8-vec-make 24 0) offset 1))
+           ((non-max !u8-vec) (u8-vec-set (u8-vec-make 24 255) offset 254))
+           ((nil-wire !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 27 0) 0 non-nil 2))
+           ((max-wire !u8-vec) (kc/ksuid-encode-bytes-into (u8-vec-make 27 0) 0 non-max 2))
+           ((nil-meta !i64-vec) (kc/ksuid-validate-into nil-wire 0 27 (kc/ksuid-meta-new)))
+           ((max-meta !i64-vec) (kc/ksuid-validate-into max-wire 0 27 (kc/ksuid-meta-new))))
+      (progn (eq! "single NIL rc" (kc/ksuid-meta-rc nil-meta) 0)
+        (eq! "single MAX rc" (kc/ksuid-meta-rc max-meta) 0)
+        (eq! "single not NIL" (i64-vec-ref nil-meta 6) 0)
+        (eq! "single not MAX" (i64-vec-ref max-meta 7) 0)
+        (single-word-flags (+ word 1))))))
+
+;; Caller bounds at fixnum extremes, exact-fit room and unchanged outputs.
+(def- bad-bounds ((start i64) (end i64) (wp i64)) -> i64
+  (let* ((wire (text "000000000000000000000000000"))
+         ((m !i64-vec) (kc/ksuid-validate-into wire start end (kc/ksuid-meta-new)))
+         ((out !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 32 170) wp wire start end)))
+    (progn (eq! "bad bound rc" (kc/ksuid-meta-rc m) -1) (eq! "bad bound offset" (i64-vec-ref m 9) -1)
+      (reset-loop m 0) (ok! "bad decode destination" (canary? out 0 32)) 0)))
+;; Every short metadata length remains untouched and is refused.
+(def- short-meta ((n i64)) -> i64
+  (if (>= n 10) 0
+    (let* (((m !i64-vec) (kc/ksuid-validate-into (text "000000000000000000000000000") 0 27 (i64-vec-make n 77))))
+      (progn (eq! "short rc" (kc/ksuid-meta-rc m) -1)
+        (if (> n 0) (eq! "short untouched" (i64-vec-ref m (- n 1)) 77) 0)
+        (short-meta (+ n 1))))))
+;; Refuse both sides of the status range, even with otherwise full metadata.
+(def- invalid-meta-rc () -> i64
+  (let (((positive !i64-vec) (i64-vec-set (kc/ksuid-meta-new) 8 1))
+        ((negative !i64-vec) (i64-vec-set (kc/ksuid-meta-new) 8 -5)))
+    (progn (eq! "positive meta rc refused" (kc/ksuid-meta-rc positive) -1)
+      (eq! "negative meta rc refused" (kc/ksuid-meta-rc negative) -1) 0)))
+;; Forged plausible out-of-status slots for every status.
+(def- forged-meta () -> i64
+  (let* ((good (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv"))
+         ((m !i64-vec) (kc/ksuid-validate-into good 0 27 (kc/ksuid-meta-new))))
+    (progn (eq! "forged rc still ok" (kc/ksuid-meta-rc m) 0)
+      (eq! "slot oob neg" (kc/ksuid-meta-slot m -1) -1)
+      (eq! "slot oob 10" (kc/ksuid-meta-slot m 10) -1)
+      (eq! "slot short" (kc/ksuid-meta-slot (i64-vec-make 3 0) 0) -1)
+      (ok! "u64 lt true" (kc/ksuid-meta-u64-lt? m 6 2))
+      (ok! "u64 lt false huge" (not (kc/ksuid-meta-u64-lt? m 6 18446744073709551616)))
+      (ok! "u64 lt zero eq" (not (kc/ksuid-meta-u64-lt? m 6 0)))
+      (ok! "u64 lt one" (kc/ksuid-meta-u64-lt? m 6 1))
+      (ok! "u64 lt max" (kc/ksuid-meta-u64-lt? m 6 18446744073709551615))
+      (ok! "u64 lt false neg" (not (kc/ksuid-meta-u64-lt? m 6 -9223372036854775809)))
+      (let* (((f1 !i64-vec) (i64-vec-set m 0 9223372036854775807)))
+        (progn (eq! "forged max slot" (kc/ksuid-meta-slot f1 0) -1)
+          (ok! "forged s61 false" (not (kc/ksuid-meta-s61? f1 0)))
+          (let* (((f2 !i64-vec) (i64-vec-set f1 1 -9223372036854775808)))
+            (progn (eq! "forged min slot" (kc/ksuid-meta-slot f2 1) -1)
+              (ok! "forged s61 min false" (not (kc/ksuid-meta-s61? f2 1)))
+              (let* (((f3 !i64-vec) (i64-vec-set f2 2 1152921504606846976)))
+                (progn (eq! "forged pow60 slot" (kc/ksuid-meta-slot f3 2) -1) 0)))))) 0)))
+;; Inclusive u64 endpoints: equal is not less, one past is less, on both ends.
+(def- u64-endpoints () -> i64
+  (let* ((good (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv"))
+         ((m !i64-vec) (kc/ksuid-validate-into good 0 27 (kc/ksuid-meta-new)))
+         ((z !i64-vec) (i64-vec-set (kc/ksuid-validate-into good 0 27 (kc/ksuid-meta-new)) 6 0))
+         ((mx !i64-vec) (i64-vec-set (kc/ksuid-validate-into good 0 27 (kc/ksuid-meta-new)) 6 -1)))
+    (progn (ok! "u64 zero eq" (not (kc/ksuid-meta-u64-lt? z 6 0)))
+      (ok! "u64 zero lt one" (kc/ksuid-meta-u64-lt? z 6 1))
+      (ok! "u64 zero lt max" (kc/ksuid-meta-u64-lt? z 6 18446744073709551615))
+      (ok! "u64 max eq" (not (kc/ksuid-meta-u64-lt? mx 6 18446744073709551615)))
+      (ok! "u64 max not lt lower" (not (kc/ksuid-meta-u64-lt? mx 6 0)))
+      (ok! "u64 max not lt mid" (not (kc/ksuid-meta-u64-lt? mx 6 9223372036854775808)))
+      (ok! "u64 zero lt mid" (kc/ksuid-meta-u64-lt? z 6 9223372036854775808))
+      (ok! "u64 zero lt min" (kc/ksuid-meta-u64-lt? z 6 -9223372036854775808))
+      (ok! "u64 oob" (not (kc/ksuid-meta-u64-lt? m 10 1)))
+      (ok! "u64 oob neg" (not (kc/ksuid-meta-u64-lt? m -1 1))) 0)))
+;; All public entry points reject bad caller spans without partial writes.
+(def- bounds-and-fit () -> i64
+  (let ((wire (text "000000000000000000000000000")) (bin (u8-vec-make 20 0)))
+    (progn (bad-bounds -1 27 3) (bad-bounds 20 19 3) (bad-bounds 0 28 3)
+      (bad-bounds -1152921504606846976 27 -1152921504606846976)
+      (bad-bounds 1152921504606846975 1152921504606846975 1152921504606846975)
+      (short-meta 0) (invalid-meta-rc) (forged-meta) (u64-endpoints)
+      (ok! "decode exact-fit" (same? (kc/ksuid-decode-bytes-into (u8-vec-make 20 170) 0 wire 0 27) 0 bin 0 20))
+      (ok! "encode exact-fit" (same? (kc/ksuid-encode-bytes-into (u8-vec-make 27 170) 0 bin 0) 0 wire 0 27))
+      (ok! "decode small" (canary? (kc/ksuid-decode-bytes-into (u8-vec-make 22 170) 3 wire 0 27) 0 22))
+      (ok! "decode negative wp" (canary? (kc/ksuid-decode-bytes-into (u8-vec-make 22 170) -1 wire 0 27) 0 22))
+      (ok! "decode max wp" (canary? (kc/ksuid-decode-bytes-into (u8-vec-make 22 170) 1152921504606846975 wire 0 27) 0 22))
+      (ok! "encode small" (canary? (kc/ksuid-encode-bytes-into (u8-vec-make 29 170) 3 bin 0) 0 29))
+      (ok! "encode negative sp" (canary? (kc/ksuid-encode-bytes-into (u8-vec-make 29 170) 1 bin -1) 0 29))
+      (ok! "encode short src" (canary? (kc/ksuid-encode-bytes-into (u8-vec-make 29 170) 1 bin 1) 0 29))
+      (eq! "compare bad start" (kc/ksuid-compare bin -1 19 bin 0 20) -2)
+      (eq! "compare short" (kc/ksuid-compare wire 0 26 wire 0 27) -2) 0)))
+
+;; Window isolation: no byte behind end may affect the result.
+(def- window-check ((s str) (start i64) (end i64) (rc i64) (off i64)) -> i64
+  (let* ((v (text s))
+         ((m !i64-vec) (kc/ksuid-validate-into v start end (kc/ksuid-meta-new))))
+    (progn (eq! "window rc" (kc/ksuid-validate v start end) rc)
+      (eq! "window meta rc" (kc/ksuid-meta-rc m) rc)
+      (eq! "window off" (i64-vec-ref m 9) off) 0)))
+;; Slices with valid and invalid bytes immediately behind end.
+(def- slice-windows () -> i64
+  (progn (window-check "0ujtsYcgvSTl8PAuAdqWYSMnLOv!" 0 27 0 27)
+    (window-check "0ujtsYcgvSTl8PAuAdqWYSMnLOv!" 0 26 -2 26)
+    (window-check "xx0ujtsYcgvSTl8PAuAdqWYSMnLOv" 2 29 0 29)
+    (window-check "xx0ujtsYcgvSTl8PAuAdqWYSMnLO!" 2 29 -3 28)
+    (window-check "000000000000000000000000000!" 0 27 0 27)
+    (window-check "00000000000000000000000000!" 0 26 -2 26) 0))
+
+;; List iterator: single item, OWS, commas, and exact cursors.
+(def- list-cases () -> i64
+  (let* ((one (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv"))
+         ((st !i64-vec) (kc/ksuid-list-next-into one 0 27 0 0 27 10 (kc/ksuid-list-new))))
+    (progn (eq! "list one rc" (kc/ksuid-list-rc st) 0)
+      (eq! "list one off" (kc/ksuid-list-slot st 0) 0)
+      (eq! "list one len" (kc/ksuid-list-slot st 1) 27)
+      (eq! "list one next" (kc/ksuid-list-slot st 2) 27)
+      (eq! "list one idx" (kc/ksuid-list-slot st 3) 0)
+      (eq! "list one rc slot" (kc/ksuid-list-slot st 4) 0)
+      (let* ((two (text " 0ujtsYcgvSTl8PAuAdqWYSMnLOv , 000000000000000000000000000 "))
+             ((s0 !i64-vec) (kc/ksuid-list-next-into two 0 59 0 0 59 10 (kc/ksuid-list-new))))
+        (progn (eq! "list ows first rc" (kc/ksuid-list-rc s0) 0)
+          (eq! "list ows first off" (kc/ksuid-list-slot s0 0) 1)
+          (eq! "list ows first len" (kc/ksuid-list-slot s0 1) 27)
+          (eq! "list ows first next" (kc/ksuid-list-slot s0 2) 29)
+          (eq! "list ows first idx" (kc/ksuid-list-slot s0 3) 0)
+          (eq! "list ows first rc slot" (kc/ksuid-list-slot s0 4) 0)
+          (let (((s1 !i64-vec) (kc/ksuid-list-next-into two 0 59 (kc/ksuid-list-slot s0 2) 1 59 10 s0)))
+            (progn (eq! "list ows second rc" (kc/ksuid-list-rc s1) 0)
+              (eq! "list ows second off" (kc/ksuid-list-slot s1 0) 31)
+              (eq! "list ows second len" (kc/ksuid-list-slot s1 1) 27)
+              (eq! "list ows second next" (kc/ksuid-list-slot s1 2) 59)
+              (eq! "list ows second idx" (kc/ksuid-list-slot s1 3) 1)
+              (eq! "list ows second rc slot" (kc/ksuid-list-slot s1 4) 0)
+              (let (((s2 !i64-vec) (kc/ksuid-list-next-into two 0 59 (kc/ksuid-list-slot s1 2) 2 59 10 s1)))
+                (progn (eq! "list end rc" (kc/ksuid-list-rc s2) 1)
+                  (eq! "list end off" (kc/ksuid-list-slot s2 0) -1)
+                  (eq! "list end len" (kc/ksuid-list-slot s2 1) -1)
+                  (eq! "list end next" (kc/ksuid-list-slot s2 2) 59)
+                  (eq! "list end idx" (kc/ksuid-list-slot s2 3) -1)
+                  (eq! "list end rc slot" (kc/ksuid-list-slot s2 4) 1)) 0)) 0)) 0))))
+;; List refusals: empty, max-len, max-items, bad item and short state.
+(def- list-errors () -> i64
+  (let* ((empty (text "")) (comma (text ",")) (ws (text "  "))
+         (over (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,000000000000000000000000000")))
+    (progn
+      (let (((s !i64-vec) (kc/ksuid-list-next-into empty 0 0 0 0 0 10 (kc/ksuid-list-new))))
+        (eq! "empty end" (kc/ksuid-list-rc s) 1))
+      (let (((s !i64-vec) (kc/ksuid-list-next-into ws 0 2 0 0 2 10 (kc/ksuid-list-new))))
+        (eq! "blank end" (kc/ksuid-list-rc s) 1))
+      (let (((s !i64-vec) (kc/ksuid-list-next-into comma 0 1 0 0 1 10 (kc/ksuid-list-new))))
+        (eq! "lone comma empty" (kc/ksuid-list-rc s) -4))
+      (let (((s !i64-vec) (kc/ksuid-list-next-into over 0 55 0 0 10 10 (kc/ksuid-list-new))))
+        (eq! "max-len" (kc/ksuid-list-rc s) -2))
+      (let (((s !i64-vec) (kc/ksuid-list-next-into over 0 55 0 0 55 1 (kc/ksuid-list-new))))
+        (progn (eq! "first ok under cap" (kc/ksuid-list-rc s) 0)
+          (let (((s2 !i64-vec) (kc/ksuid-list-next-into over 0 55 (kc/ksuid-list-slot s 2) 1 55 1 s)))
+            (eq! "max-items" (kc/ksuid-list-rc s2) -3))))
+      (let* ((bad (text "b00000000000000000000000000"))
+             ((s !i64-vec) (kc/ksuid-list-next-into bad 0 27 0 0 27 10 (kc/ksuid-list-new))))
+        (eq! "bad item" (kc/ksuid-list-rc s) -5))
+      (let (((s !i64-vec) (kc/ksuid-list-next-into over 0 55 99 0 55 10 (i64-vec-make 2 0))))
+        (eq! "short state untouched" (kc/ksuid-list-rc s) -1))
+      (let (((s !i64-vec) (kc/ksuid-list-next-into over -1 55 0 0 55 10 (kc/ksuid-list-new))))
+        (eq! "bad bounds list" (kc/ksuid-list-rc s) -1))
+      (let (((f !i64-vec) (i64-vec-set (kc/ksuid-list-new) 4 9)))
+        (eq! "forged list rc" (kc/ksuid-list-rc f) -1))
+      (let (((f !i64-vec) (i64-vec-set (kc/ksuid-list-new) 0 1152921504606846976)))
+        (eq! "forged list slot" (kc/ksuid-list-slot f 0) -1)) 0)))
+;; Extreme 64-bit slots and short vectors for every accessor.
+(def- extreme-slots () -> i64
+  (let ((m (i64-vec-from-list
+             (list 9223372036854775807 -9223372036854775808 1152921504606846976
+                   -1152921504606846977 -1152921504606846976 1152921504606846975 0 0 0 0))))
+    (progn (eq! "extreme slot 0" (kc/ksuid-meta-slot m 0) -1)
+      (eq! "extreme slot 1" (kc/ksuid-meta-slot m 1) -1)
+      (eq! "extreme slot 2" (kc/ksuid-meta-slot m 2) -1)
+      (eq! "extreme slot 3" (kc/ksuid-meta-slot m 3) -1)
+      (eq! "extreme slot 4 ok" (kc/ksuid-meta-slot m 4) -1152921504606846976)
+      (eq! "extreme slot 5 ok" (kc/ksuid-meta-slot m 5) 1152921504606846975)
+      (ok! "extreme s61 false" (not (kc/ksuid-meta-s61? m 0)))
+      (ok! "extreme s61 true" (kc/ksuid-meta-s61? m 4))
+      (ok! "extreme u64 lt" (kc/ksuid-meta-u64-lt? m 5 1152921504606846976))
+      (ok! "extreme u64 not lt" (not (kc/ksuid-meta-u64-lt? m 4 0)))
+      (ok! "extreme u64 eq false" (not (kc/ksuid-meta-u64-lt? m 0 9223372036854775807)))
+      (eq! "list extreme" (kc/ksuid-list-slot m 0) -1)
+      (ok! "list s61 false" (not (kc/ksuid-list-s61? m 0))) 0)))
+
+;; Truncated item fault offset is end, never item start plus 27 past end.
+(def- trunc-cases () -> i64
+  (progn
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "00000000000000000000000000") 0 26 0 0 26 10 (kc/ksuid-list-new))))
+      (progn (eq! "trunc rc" (kc/ksuid-list-rc s) -5)
+        (eq! "trunc off is end" (kc/ksuid-list-slot s 2) 26)
+        (ok! "trunc off in range" (off-in? (kc/ksuid-list-slot s 2) 0 26))))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "xx00000000000000000000000000yy") 2 28 2 0 26 10 (kc/ksuid-list-new))))
+      (progn (eq! "trunc slice rc" (kc/ksuid-list-rc s) -5)
+        (eq! "trunc slice off end" (kc/ksuid-list-slot s 2) 28)
+        (ok! "trunc slice in range" (off-in? (kc/ksuid-list-slot s 2) 2 28))))
+    (meta-off-check "xxx00000000000000000000000yyy" 3 29)
+    (meta-off-check "00000000000000000000000000" 0 26) 0))
+
+;; Check one list call for exact rc, next-pos and in-range fault offset.
+(def- sep-check ((buf &u8-vec) (start i64) (end i64) (pos i64) (idx i64) (want-rc i64) (want-next i64)) -> i64
+  (let (((s !i64-vec) (kc/ksuid-list-next-into buf start end pos idx (fx- end start) 10 (kc/ksuid-list-new))))
+    (progn (eq! "sep rc" (kc/ksuid-list-rc s) want-rc)
+      (eq! "sep next" (kc/ksuid-list-slot s 2) want-next)
+      (ok! "sep off in range" (off-in? (kc/ksuid-list-slot s 2) start end)))))
+;; Separator, whitespace and junk bytes: LF, VT, CR are never OWS, TAB, SP are.
+(def- list-separators () -> i64
+  (progn
+    (sep-check (u8-vec-set (text "0000000000000000000000000000") 0 10) 0 28 0 0 -5 0)
+    (sep-check (u8-vec-set (text "0000000000000000000000000000") 0 11) 0 28 0 0 -5 0)
+    (sep-check (u8-vec-set (text "0000000000000000000000000000") 0 13) 0 28 0 0 -5 0)
+    (sep-check (u8-vec-set (text "0000000000000000000000000000") 0 9) 0 28 0 0 0 28)
+    (sep-check (text (cat " " "000000000000000000000000000")) 0 28 0 0 0 28)
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (u8-vec-set (u8-vec-make 28 48) 27 10) 0 28 0 0 28 10 (kc/ksuid-list-new))))
+      (progn (eq! "lf tail rc" (kc/ksuid-list-rc s) -5)
+        (eq! "lf tail off" (kc/ksuid-list-slot s 2) 27)))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (u8-vec-set (u8-vec-make 28 48) 27 59) 0 28 0 0 28 10 (kc/ksuid-list-new))))
+      (eq! "semicolon tail" (kc/ksuid-list-rc s) -5)) 0))
+;; Non-zero start, end slices with junk before start and after end ignored.
+(def- list-slices () -> i64
+  (progn
+    (let (((s0 !i64-vec) (kc/ksuid-list-next-into (text "xx 000000000000000000000000000 , 0ujtsYcgvSTl8PAuAdqWYSMnLOv yy") 2 60 2 0 58 10 (kc/ksuid-list-new))))
+      (progn (eq! "slice first rc" (kc/ksuid-list-rc s0) 0)
+        (eq! "slice first off" (kc/ksuid-list-slot s0 0) 3)
+        (let (((s1 !i64-vec) (kc/ksuid-list-next-into (text "xx 000000000000000000000000000 , 0ujtsYcgvSTl8PAuAdqWYSMnLOv yy") 2 60 (kc/ksuid-list-slot s0 2) 1 58 10 s0)))
+          (progn (eq! "slice second rc" (kc/ksuid-list-rc s1) 0)
+            (eq! "slice second off" (kc/ksuid-list-slot s1 0) 33)))))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "xx00000000000000000000000000yy") 2 28 2 0 26 10 (kc/ksuid-list-new))))
+      (progn (eq! "slice trunc rc" (kc/ksuid-list-rc s) -5)
+        (eq! "slice trunc off" (kc/ksuid-list-slot s 2) 28)))
+    (meta-off-check "xx0ujtsYcgvSTl8PAuAdqWYSMnLOvyy" 2 29)
+    (meta-off-check "xx!0000000000000000000000000yy" 2 29) 0))
+;; Comma resume boundary: pos at comma resumes, interior pos is bad args.
+(def- dup-walk () -> i64
+  (let* ((b (text "000000000000000000000000000,000000000000000000000000000"))
+         ((s0 !i64-vec) (kc/ksuid-list-next-into b 0 55 0 0 55 10 (kc/ksuid-list-new))))
+    (progn (eq! "dup first rc" (kc/ksuid-list-rc s0) 0)
+      (eq! "dup first off" (kc/ksuid-list-slot s0 0) 0)
+      (eq! "dup first len" (kc/ksuid-list-slot s0 1) 27)
+      (eq! "dup comma next" (kc/ksuid-list-slot s0 2) 27)
+      (eq! "dup first idx" (kc/ksuid-list-slot s0 3) 0)
+      (eq! "dup first rc slot" (kc/ksuid-list-slot s0 4) 0)
+      (let (((s1 !i64-vec) (kc/ksuid-list-next-into b 0 55 27 1 55 10 s0)))
+        (progn (eq! "dup resume at comma rc" (kc/ksuid-list-rc s1) 0)
+          (eq! "dup resume off" (kc/ksuid-list-slot s1 0) 28)
+          (eq! "dup resume len" (kc/ksuid-list-slot s1 1) 27)
+          (eq! "dup resume next" (kc/ksuid-list-slot s1 2) 55)
+          (eq! "dup resume idx" (kc/ksuid-list-slot s1 3) 1)
+          (eq! "dup resume rc slot" (kc/ksuid-list-slot s1 4) 0)
+          (let (((bad !i64-vec) (kc/ksuid-list-next-into b 0 55 28 1 55 10 (kc/ksuid-list-new))))
+            (progn (eq! "dup interior pos bad" (kc/ksuid-list-rc bad) -1)
+              (eq! "dup interior off" (kc/ksuid-list-slot bad 0) -1)
+              (eq! "dup interior len" (kc/ksuid-list-slot bad 1) -1)
+              (eq! "dup interior next" (kc/ksuid-list-slot bad 2) -1)
+              (eq! "dup interior idx" (kc/ksuid-list-slot bad 3) -1)
+              (eq! "dup interior rc slot" (kc/ksuid-list-slot bad 4) -1)) 0))))))
+;; Exact five-slot state check: off, len, next, idx and rc each pinned, so any
+;; slot-write mutation on member, end or error paths fails here.
+(def- list-state-check ((s &i64-vec) (off i64) (ln i64) (nxt i64) (idx i64) (rc i64)) -> i64
+  (progn (eq! "state off" (kc/ksuid-list-slot s 0) off)
+    (eq! "state len" (kc/ksuid-list-slot s 1) ln)
+    (eq! "state next" (kc/ksuid-list-slot s 2) nxt)
+    (eq! "state idx" (kc/ksuid-list-slot s 3) idx)
+    (eq! "state rc" (kc/ksuid-list-rc s) rc)
+    (eq! "state rc slot" (kc/ksuid-list-slot s 4) rc) 0))
+;; Trailing comma after a valid member is an empty-element (-4) refusal at end:
+;; "<valid>," "<valid>, " and "<valid>,<valid>," each yield their members then
+;; (-1, -1, end, -1, -4), pinning code and exact offset.
+(def- trailing-comma-cases () -> i64
+  (progn
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 28 0 0 28 10 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 28 27 1 28 10 (kc/ksuid-list-new)) -1 -1 28 -1 -4)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv, ") 0 29 0 0 29 10 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv, ") 0 29 27 1 29 10 (kc/ksuid-list-new)) -1 -1 29 -1 -4)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 56 0 0 56 10 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 56 27 1 56 10 (kc/ksuid-list-new)) 28 27 55 1 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 56 55 2 56 10 (kc/ksuid-list-new)) -1 -1 56 -1 -4) 0))
+;; Precedence: max-items (-3) beats empty element (-4) on trailing commas too,
+;; while blank-only with max-items 0 still ends at 1. Every case pins slots 0..4.
+(def- precedence-cases () -> i64
+  (progn
+    (list-state-check (kc/ksuid-list-next-into (text ",") 0 1 0 0 1 0 (kc/ksuid-list-new)) -1 -1 0 -1 -3)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,,") 0 29 0 0 29 1 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,,") 0 29 27 1 29 1 (kc/ksuid-list-new)) -1 -1 28 -1 -3)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 28 0 0 28 1 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 28 27 1 28 1 (kc/ksuid-list-new)) -1 -1 28 -1 -3)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,") 0 28 27 1 28 2 (kc/ksuid-list-new)) -1 -1 28 -1 -4)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv, ") 0 29 0 0 29 1 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv, ") 0 29 27 1 29 1 (kc/ksuid-list-new)) -1 -1 29 -1 -3)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv, ") 0 29 27 1 29 2 (kc/ksuid-list-new)) -1 -1 29 -1 -4)
+    (list-state-check (kc/ksuid-list-next-into (text "") 0 0 0 0 0 0 (kc/ksuid-list-new)) -1 -1 0 -1 1)
+    (list-state-check (kc/ksuid-list-next-into (text "   ") 0 3 0 0 3 0 (kc/ksuid-list-new)) -1 -1 3 -1 1) 0))
+;; Every end and error path pins slots 0, 1 and 3 exactly: members carry
+;; off, len and idx while end and refusals carry -1 in all three slots.
+(def- list-slot-pins () -> i64
+  (progn
+    (list-state-check (kc/ksuid-list-next-into (text "") 0 0 0 0 0 10 (kc/ksuid-list-new)) -1 -1 0 -1 1)
+    (list-state-check (kc/ksuid-list-next-into (text "  ") 0 2 0 0 2 10 (kc/ksuid-list-new)) -1 -1 2 -1 1)
+    (list-state-check (kc/ksuid-list-next-into (text ",") 0 1 0 0 1 10 (kc/ksuid-list-new)) -1 -1 0 -1 -4)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,000000000000000000000000000") 0 55 0 0 10 10 (kc/ksuid-list-new)) -1 -1 0 -1 -2)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,000000000000000000000000000") -1 55 0 0 55 10 (kc/ksuid-list-new)) -1 -1 -1 -1 -1)
+    (list-state-check (kc/ksuid-list-next-into (text "b00000000000000000000000000") 0 27 0 0 27 10 (kc/ksuid-list-new)) -1 -1 0 -1 -5)
+    (list-state-check (kc/ksuid-list-next-into (text "00000000000000000000000000") 0 26 0 0 26 10 (kc/ksuid-list-new)) -1 -1 26 -1 -5)
+    (list-state-check (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,000000000000000000000000000") 0 55 27 1 55 1 (kc/ksuid-list-new)) -1 -1 28 -1 -3)
+    (list-state-check (kc/ksuid-list-next-into (text "000000000000000000000000000,000000000000000000000000000") 0 55 0 0 55 10 (kc/ksuid-list-new)) 0 27 27 0 0)
+    (list-state-check (kc/ksuid-list-next-into (text "000000000000000000000000000,000000000000000000000000000") 0 55 27 1 55 10 (kc/ksuid-list-new)) 28 27 55 1 0)
+    (list-state-check (kc/ksuid-list-next-into (u8-vec-set (u8-vec-make 28 48) 27 59) 0 28 0 0 28 10 (kc/ksuid-list-new)) -1 -1 27 -1 -5) 0))
+;; Scalar refusal pins meta slots 0, 1 and 3 at -1 with the exact fault offset.
+(def- meta-err-slots () -> i64
+  (let (((m !i64-vec) (kc/ksuid-validate-into (text "b00000000000000000000000000") 0 27 (i64-vec-make 11 77))))
+    (progn (eq! "meta err rc" (kc/ksuid-meta-rc m) -4)
+      (eq! "meta err slot0" (i64-vec-ref m 0) -1)
+      (eq! "meta err slot1" (i64-vec-ref m 1) -1)
+      (eq! "meta err slot3" (i64-vec-ref m 3) -1)
+      (eq! "meta err slot9" (i64-vec-ref m 9) 0) 0)))
+;; Every meta slot and every list slot checked exactly, canaries intact.
+(def- all-slots () -> i64
+  (let (((m !i64-vec) (kc/ksuid-validate-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv") 0 27 (i64-vec-make 11 77))))
+    (progn (eq! "m0 ts" (i64-vec-ref m 0) 107608047)
+      (eq! "m1 unix" (i64-vec-ref m 1) 1507608047)
+      (eq! "m2 p0" (i64-vec-ref m 2) 3047279924)
+      (eq! "m3 p1" (i64-vec-ref m 3) 3053034769)
+      (eq! "m4 p2" (i64-vec-ref m 4) 1425762387)
+      (eq! "m5 p3" (i64-vec-ref m 5) 878483253)
+      (eq! "m6 isnil" (i64-vec-ref m 6) 0)
+      (eq! "m7 ismax" (i64-vec-ref m 7) 0)
+      (eq! "m8 rc" (i64-vec-ref m 8) 0)
+      (eq! "m9 end" (i64-vec-ref m 9) 27)
+      (eq! "m10 canary" (i64-vec-ref m 10) 77)
+      (eq! "m slot2" (kc/ksuid-meta-slot m 2) 3047279924)
+      (eq! "m slot3" (kc/ksuid-meta-slot m 3) 3053034769)
+      (eq! "m slot4" (kc/ksuid-meta-slot m 4) 1425762387)
+      (let (((st !i64-vec) (kc/ksuid-list-next-into (text "000000000000000000000000000") 0 27 0 0 27 10 (i64-vec-make 6 77))))
+        (progn (eq! "st0 off" (kc/ksuid-list-slot st 0) 0)
+          (eq! "st1 len" (kc/ksuid-list-slot st 1) 27)
+          (eq! "st2 next" (kc/ksuid-list-slot st 2) 27)
+          (eq! "st3 idx" (kc/ksuid-list-slot st 3) 0)
+          (eq! "st4 rc" (kc/ksuid-list-slot st 4) 0)
+          (eq! "st5 canary" (i64-vec-ref st 5) 77))) 0)))
+;; Forged wide slots: every accessor must refuse without boxing or allocating.
+(def- forged-loop ((n i64) (fm !i64-vec) (fl !i64-vec)) -> i64
+  (if (<= n 0) 0
+    (progn (eq! "forged meta rc" (kc/ksuid-meta-rc fm) -1)
+      (eq! "forged list rc" (kc/ksuid-list-rc fl) -1)
+      (eq! "forged meta slot" (kc/ksuid-meta-slot fm 0) -1)
+      (eq! "forged list slot" (kc/ksuid-list-slot fl 0) -1)
+      (ok! "forged s61" (not (kc/ksuid-meta-s61? fm 0)))
+      (ok! "forged ls61" (not (kc/ksuid-list-s61? fl 0)))
+      (forged-loop (- n 1) fm fl))))
+;; Identical forged setup at n=0 and n=5000 makes ALLOC_BYTES delta exact.
+(def gc-forged ((n i64)) -> i64
+  (let* (((fm !i64-vec) (i64-vec-set (i64-vec-set (kc/ksuid-meta-new) 0 9223372036854775807) 8 9223372036854775807))
+         ((fl !i64-vec) (i64-vec-set (i64-vec-set (kc/ksuid-list-new) 0 -9223372036854775808) 4 -9223372036854775808)))
+    (forged-loop n fm fl)))
+;; Warm forged baseline.
+(def gc-forged-0 () -> i64 (gc-forged 0))
+;; Five thousand forged calls, including every forged accessor.
+(def gc-forged-5000 () -> i64 (gc-forged 5000))
+;; Extra thresholds: fresh rc, slot 9, bad budgets, exact max-len off.
+(def- bounds-extra () -> i64
+  (progn (eq! "fresh meta rc" (kc/ksuid-meta-rc (kc/ksuid-meta-new)) -1)
+    (eq! "fresh list rc" (kc/ksuid-list-rc (kc/ksuid-list-new)) -1)
+    (let (((m !i64-vec) (kc/ksuid-validate-into (text "000000000000000000000000000") 0 27 (kc/ksuid-meta-new))))
+      (progn (eq! "slot 9 via slot" (kc/ksuid-meta-slot m 9) 27)
+        (eq! "slot 8 via rc" (kc/ksuid-meta-rc m) 0)))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "000000000000000000000000000") 0 27 0 -1 27 10 (kc/ksuid-list-new))))
+      (eq! "bad idx -1" (kc/ksuid-list-rc s) -1))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "000000000000000000000000000") 0 27 0 0 -1 10 (kc/ksuid-list-new))))
+      (eq! "bad maxlen -1" (kc/ksuid-list-rc s) -1))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "000000000000000000000000000") 0 27 0 0 27 -1 (kc/ksuid-list-new))))
+      (eq! "bad maxitems -1" (kc/ksuid-list-rc s) -1))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv,000000000000000000000000000") 0 55 0 0 10 10 (kc/ksuid-list-new))))
+      (progn (eq! "maxlen off rc" (kc/ksuid-list-rc s) -2)
+        (eq! "maxlen off start" (kc/ksuid-list-slot s 2) 0)))
+    (let (((s !i64-vec) (kc/ksuid-list-next-into (text "") 0 0 0 0 0 10 (kc/ksuid-list-new))))
+      (progn (eq! "empty rc" (kc/ksuid-list-rc s) 1)
+        (eq! "empty next end" (kc/ksuid-list-slot s 2) 0)))
+    (let (((b !u8-vec) (kc/ksuid-decode-bytes-into (u8-vec-make 20 170) 0 (text "aWgEPTl1tmebfsQzFP4bxwgy80V") 0 27)))
+      (progn (eq! "max byte0" (u8-vec-ref b 0) 255)
+        (eq! "max byte19" (u8-vec-ref b 19) 255))) 0))
+;; Probe all reusable APIs plus bad input and meta recovery.
+(def- probe-loop ((n i64) (good &u8-vec) (bad &u8-vec) (raw &u8-vec)
+                  (meta !i64-vec) (bytes !u8-vec) (wire !u8-vec)) -> i64
+  (if (<= n 0) 0
+    (let* (((m0 !i64-vec) (kc/ksuid-validate-into good 0 27 meta))
+           ((b0 !u8-vec) (kc/ksuid-decode-bytes-into bytes 2 good 0 27))
+           ((w0 !u8-vec) (kc/ksuid-encode-bytes-into wire 2 raw 2))
+           ((m1 !i64-vec) (kc/ksuid-validate-into w0 2 29 m0))
+           ((m2 !i64-vec) (kc/ksuid-validate-into bad 0 27 m1)))
+      (progn (eq! "probe invalid" (kc/ksuid-meta-rc m2) -4)
+        (eq! "probe compare" (kc/ksuid-compare good 0 27 w0 2 29) 0)
+        (eq! "probe scalar" (kc/ksuid-validate good 0 27) 0)
+        (ok! "probe predicate" (kc/ksuid-valid? good 0 27))
+        (probe-loop (- n 1) good bad raw m2 b0 w0)))))
+;; Identical setup at n=0 and n=20000 makes ALLOC_BYTES delta exact evidence.
+(def gc-probe ((n i64)) -> i64
+  (let* ((good (text "0ujtsYcgvSTl8PAuAdqWYSMnLOv")) (bad (text "b00000000000000000000000000"))
+         (raw (kc/ksuid-decode-bytes-into (u8-vec-make 24 255) 2 good 0 27))
+         ((meta !i64-vec) (kc/ksuid-meta-new))
+         ((bytes !u8-vec) (u8-vec-make 24 170)) ((wire !u8-vec) (u8-vec-make 33 170)))
+    (probe-loop n good bad raw meta bytes wire)))
+;; Warm setup-only allocation baseline.
+(def gc-probe-0 () -> i64 (gc-probe 0))
+;; Twenty thousand iterations, including every reusable public API.
+(def gc-probe-20000 () -> i64 (gc-probe 20000))
+;; Compact no-tail-call Wasm exercises 5000 rounds on a tiny host stack.
+(def stress () -> i64 (gc-probe 5000))
+;; Five thousand item list at constant stack for compact Wasm.
+(def- list-fill ((out !u8-vec) (i i64) (end i64)) -> !u8-vec
+  (if (>= i end) out
+    (let* ((k (fxmod i 28)) (v (if (= k 27) 44 48))
+           ((n !u8-vec) (u8-vec-set out i v)))
+      (list-fill n (+ i 1) end))))
+;; Iterate a 5000-KSUID comma list without growing the host stack.
+(def- list-stress-loop ((buf &u8-vec) (start i64) (end i64) (pos i64)
+                        (max-len i64) (max-items i64) (st !i64-vec) (n i64)) -> i64
+  (if (>= n 5000) 0
+    (let (((ns !i64-vec) (kc/ksuid-list-next-into buf start end pos n max-len max-items st)))
+      (if (= (kc/ksuid-list-rc ns) 0)
+        (list-stress-loop buf start end (kc/ksuid-list-slot ns 2) max-len max-items ns (+ n 1))
+        1))))
+;; Build once outside measurement, then iterate 5000 members.
+(def list-stress-5000 () -> i64
+  (let* ((n (+ (* 5000 27) 4999)) (buf (list-fill (u8-vec-make n 0) 0 n))
+         ((st !i64-vec) (kc/ksuid-list-new)))
+    (list-stress-loop buf 0 n 0 n 6000 st 0)))
+;; Exact success marker shared by native and cross-target runners.
+(def main () -> str
+  (progn (fixtures) (errors) (sweep-all) (order-sweep 0 0) (compare-cases)
+         (corpus 0) (bit-sweep 0) (single-word-flags 0) (bounds-and-fit)
+         (slice-windows) (list-cases) (list-errors) (trunc-cases) (list-separators) (list-slices) (dup-walk) (trailing-comma-cases) (precedence-cases) (list-slot-pins) (meta-err-slots) (all-slots) (bounds-extra) (extreme-slots)
+         (eq! "reuse" (gc-probe 100) 0) (eq! "stress" (stress) 0) (eq! "forged reuse" (gc-forged 100) 0)
+         (eq! "list stress" (list-stress-5000) 0))
+  "KSUID_CHECKED_OK ALL_TESTS_PASSED")

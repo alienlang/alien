@@ -1,0 +1,364 @@
+;;; Pure zero-GC Segment KSUID 160-bit Base62 validator and binary codec.
+;;; (--caps none --strict-types --fail-on-opt-fallback, zero imports, direct
+;;; self-tail-recursion only, Wasm32 --wasm-no-tail-call safe).
+;;;
+;;; Wire specification (Segment KSUID):
+;;; - Fixed 27 ASCII Base62 bytes using exact ASCII-sorted alphabet 0-9 (0..9),
+;;;   A-Z (10..35), a-z (36..61). No lowercase folding, no hyphens, no padding.
+;;; - Fixed 20-byte (160-bit) big-endian unsigned integer [0 .. 2^160 - 1].
+;;; - Min KSUID "000000000000000000000000000" (0x00 * 20).
+;;; - Max KSUID "aWgEPTl1tmebfsQzFP4bxwgy80V" (0xff * 20 = 2^160 - 1).
+;;; - Any 27-char Base62 string greater than max (from
+;;;   "aWgEPTl1tmebfsQzFP4bxwgy80W" up to "zzzzzzzzzzzzzzzzzzzzzzzzzzz")
+;;;   overflows 160 bits and is refused with -4 at the first differing byte
+;;;   against max (lexicographic order equals numeric order because the
+;;;   alphabet is strictly increasing in ASCII, so the first differing digit
+;;;   decides both orders).
+;;; - Layout of the 20 raw bytes (big-endian):
+;;;   bytes 0..3: ksuid timestamp u32 seconds since KSUID epoch 1400000000.
+;;;   unix seconds = 1400000000 + ts, fits signed 61-bit fixnum.
+;;;   bytes 4..19: 128-bit random payload, four big-endian u32 words p0..p3
+;;;   (p0 = bytes 4..7 most significant, p3 = bytes 16..19 least significant).
+;;;
+;;; Error codes (0 ok, -1..-4 first failure wins left to right):
+;;; -1 bad caller bounds, short meta/state (under 10/5 slots), negative wp/sp,
+;;;   bad max-len/max-items, bad pos or bad idx (offset -1).
+;;; -2 wrong length: single span length != 27 (offset end when short, start+27
+;;;   when long); compare with an invalid side; list max-len exceeded
+;;;   (fault offset = start).
+;;; -3 invalid Base62 byte (offset = exact absolute byte offset of first bad).
+;;; -4 160-bit overflow: 27 valid Base62 bytes greater than max (offset =
+;;;   exact first differing byte against max).
+;;; Compare returns -1/0/1 on two valid inputs, -2 when either side is invalid
+;;; (bad bounds, length, char or overflow). Equal is true iff both sides are
+;;; valid and equal (false on any invalid input). Every fault offset other than
+;;; -1 lies within [start..end] for scalars (meta slot 9) and within
+;;; [start..end] for list items (state slot 2); a truncated list item reports
+;;; end, never an offset past end.
+;;;
+;;; Meta buffer (one caller-owned !i64-vec of at least 10 slots, reusable):
+;;; [0]=ts-u32 (0..4294967295, -1 on error), [1]=unix-ts (1400000000+ts),
+;;; [2]=p0, [3]=p1, [4]=p2, [5]=p3 (each 0..4294967295, -1 on error),
+;;; [6]=is-nil (1 iff all 20 bytes zero, else 0), [7]=is-max (1 iff all bytes
+;;; 0xff), [8]=rc (0/-1/-2/-3/-4), [9]=offset (end on success, -1 on -1,
+;;; exact absolute offset otherwise). Every call rewrites slots 0..9; slots
+;;; >= 10 are untouched. A buffer under 10 slots is left untouched and
+;;; ksuid-meta-rc reports -1 for it.
+;;;
+;;; List iterator (comma-separated KSUIDs with strict OWS):
+;;; - OWS is SP (32) and HTAB (9) only; LF/VT/CR never blank.
+;;; - List = [OWS] KSUID *( OWS "," OWS KSUID ) [OWS]; empty or blank-only
+;;;   input ends iteration with status 1; leading, trailing or doubled comma
+;;;   is an empty element error (-4).
+;;; - max-len bounds total list bytes (end-start); max-items bounds item count.
+;;;   Precedence first failure wins: bad args (-1), max-len (-2), end (1),
+;;;   max-items (-3), empty element (-4), invalid item (-5).
+;;; - State is one caller-owned !i64-vec of at least 5 slots, reusable:
+;;;   [0]=item-off (absolute KSUID start, -1 on end/error), [1]=item-len (27
+;;;   on member, -1 else), [2]=next-pos (comma offset or end; fault offset on
+;;;   error), [3]=index (0-based item number, -1 on end/error), [4]=rc (0
+;;;   member, 1 end, -1 bad args, -2 max-len, -3 max-items, -4 empty element,
+;;;   -5 invalid KSUID item). Every call rewrites slots 0..4; slots >= 5 are
+;;;   untouched. A buffer under 5 slots is left untouched.
+;;; - Start iteration with pos = start and idx = 0, then pass next-pos and
+;;;   idx + 1 back. A pos equal to a comma offset resumes after that comma.
+;;;   Idx bounds max-items in O(1) per step and O(1) space; position still
+;;;   comes from pos alone, so a mismatched idx only affects the max-items
+;;;   gate, never the item bytes.
+;;;
+;;; Scalar arguments to all APIs are typed 61-bit fixnums. A non-fixnum scalar
+;;; is a typed call-boundary error, not a negative codec status. In-range bad
+;;; arguments return -1 (or write -1 to a full out). All bounded arithmetic
+;;; uses unboxed fx operators; every foreign slot read is guarded inline with
+;;; unboxed u64< / u64<= / u64+ before boxing, so extreme signed 64-bit slot
+;;; contents cannot masquerade as metadata. Emitters validate fully before
+;;; writing and leave dst completely untouched on any refusal. Source and
+;;; destination buffers must be distinct.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module ksuid_checked
+  (export ksuid-epoch ksuid-wire-size ksuid-meta-new ksuid-meta-s61?
+          ksuid-meta-u64-lt? ksuid-meta-slot ksuid-meta-rc
+          ksuid-validate-into ksuid-validate ksuid-valid?
+          ksuid-decode-bytes-into ksuid-encode-bytes-into
+          ksuid-compare ksuid-equal? ksuid-err-msg
+          ksuid-list-new ksuid-list-s61?
+          ksuid-list-slot ksuid-list-rc ksuid-list-next-into)
+
+  ;; KSUID epoch seconds (2014-05-13T16:53:20Z).
+  (def ksuid-epoch () -> i64 1400000000)
+  ;; A canonical KSUID always occupies exactly 27 bytes, without NUL.
+  (def ksuid-wire-size () -> i64 27)
+
+  ;; True iff [start..end) is a valid slice inside a buffer of length n.
+  (def- check-bounds ((n i64) (start i64) (end i64)) -> bool
+    (and (fx>= n 0) (fx>= start 0) (fx<= start end) (fx<= end n)))
+  ;; True iff size bytes fit at wp in a buffer of length n.
+  (def- check-span ((n i64) (wp i64) (size i64)) -> bool
+    (and (fx>= n 0) (fx>= wp 0) (fx<= wp n) (fx>= size 0) (fx<= size (fx- n wp))))
+  ;; Safe single-byte load returning 0 when out of bounds.
+  (def- get-byte ((buf &u8-vec) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  ;; Safe single-byte store leaving out unchanged when out of bounds.
+  (def- put-byte ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (fx>= i 0) (fx< i (u8-vec-len out)) (fx>= v 0) (fx<= v 255))
+      (u8-vec-set out i v) out))
+  ;; Safe metadata slot write leaving m unchanged when out of bounds.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (fx>= i 0) (fx< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Map ASCII byte to Base62 digit 0..61 (-1 when invalid).
+  (def- char-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 90)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 122)) (fx- b 61)) (t -1)))
+  ;; Map Base62 digit 0..61 to ASCII byte (48 fallback for out-of-range).
+  (def- val-char ((v i64)) -> i64
+    (cond ((and (fx>= v 0) (fx<= v 9)) (fx+ v 48))
+          ((and (fx>= v 10) (fx<= v 35)) (fx+ v 55))
+          ((and (fx>= v 36) (fx<= v 61)) (fx+ v 61)) (t 48)))
+  ;; Byte i of max KSUID "aWgEPTl1tmebfsQzFP4bxwgy80V".
+  (def- max-byte ((i i64)) -> i64
+    (byte "aWgEPTl1tmebfsQzFP4bxwgy80V" i))
+  ;; Strict OWS is SP or HTAB only.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; Allocate a fresh 10-slot metadata vector initialized to -1.
+  (def ksuid-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Raw range predicate never boxes extreme signed 64-bit slot contents.
+  (def ksuid-meta-s61? ((m &i64-vec) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len m))
+         (u64< (u64+ (i64-vec-ref m i) 1152921504606846976) 2305843009213693952)))
+  ;; Reject integers wider than 64 bits before invoking raw comparison.
+  (def ksuid-meta-u64-lt? ((m &i64-vec) (i i64) (lim int)) -> bool
+    (and (fx>= i 0)
+      (fx< i (i64-vec-len m))
+      (>= lim -9223372036854775808)
+      (<= lim 18446744073709551615)
+      (u64< (i64-vec-ref m i) lim)))
+  ;; Guarded slot read: -1 for short buffers, out-of-range indices, or slots
+  ;; outside signed 61-bit fixnum range.
+  (def ksuid-meta-slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 10) (fx>= i 0) (fx< i 10) (ksuid-meta-s61? m i))
+      (i64-vec-ref m i) -1))
+  ;; Status accessor is total for empty or forged records. The unboxed s61?
+  ;; guard runs before any boxed slot read so wide 64-bit slots never box.
+  (def ksuid-meta-rc ((m &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len m) 10) -1)
+      ((not (ksuid-meta-s61? m 8)) -1)
+      (t
+       (let ((rc (i64-vec-ref m 8)))
+         (if (and (fx<= rc 0) (fx>= rc -4)) rc -1)))))
+
+  ;; Allocate a fresh 5-slot list state vector initialized to -1.
+  (def ksuid-list-new () -> !i64-vec (i64-vec-make 5 -1))
+  ;; Raw range predicate for list state slots.
+  (def ksuid-list-s61? ((m &i64-vec) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len m))
+         (u64< (u64+ (i64-vec-ref m i) 1152921504606846976) 2305843009213693952)))
+  ;; Guarded list slot read. The unboxed s61? guard runs before any boxed
+  ;; slot read so wide 64-bit slots never box.
+  (def ksuid-list-slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 5) (fx>= i 0) (fx< i 5) (ksuid-list-s61? m i))
+      (i64-vec-ref m i) -1))
+  ;; List status accessor is total for empty or forged records. The unboxed
+  ;; s61? guard runs before any boxed slot read so wide slots never box.
+  (def ksuid-list-rc ((m &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len m) 5) -1)
+      ((not (ksuid-list-s61? m 4)) -1)
+      (t
+       (let ((rc (i64-vec-ref m 4)))
+         (if (and (fx<= rc 1) (fx>= rc -5)) rc -1)))))
+
+  ;; Overwrite slots 0..9, leaving slots >= 10 untouched.
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 10) meta
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64
+        (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3) 4 s4)
+        5 s5) 6 s6) 7 s7) 8 s8) 9 s9)))
+  ;; Record a refusal, resetting all value slots to -1.
+  (def- fail-meta ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write meta -1 -1 -1 -1 -1 -1 -1 -1 rc off))
+  ;; Fill all ten slots from five u32 limbs a..e (a is timestamp).
+  (def- finish-meta ((meta !i64-vec) (a i64) (b i64) (c i64) (d i64) (e i64)
+                     (end i64)) -> !i64-vec
+    (let ((unix (fx+ 1400000000 a))
+          (isnil (if (and (fx= a 0) (fx= b 0) (fx= c 0) (fx= d 0) (fx= e 0)) 1 0))
+          (ismax (if (and (fx= a 4294967295) (fx= b 4294967295) (fx= c 4294967295)
+                        (fx= d 4294967295) (fx= e 4294967295)) 1 0)))
+      (meta-write meta a unix b c d e isnil ismax 0 end)))
+
+  ;; Scan buf[i..end) for the first invalid Base62 byte, else -1.
+  (def- scan-bad ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (and (fx>= i 0) (fx<= i end)))
+    (decreases (fx- end i))
+    (cond ((fx>= i end) -1)
+          ((fx< (char-val (get-byte buf i)) 0) i)
+          (t (scan-bad buf (fx+ i 1) end))))
+  ;; Return first overflow offset against max, or -1 when input <= max.
+  (def- overflow-at ((buf &u8-vec) (start i64) (k i64)) -> i64
+    (requires (and (fx>= k 0) (fx<= k 27)))
+    (decreases (fx- 27 k))
+    (if (fx>= k 27) -1
+      (let ((x (get-byte buf (fx+ start k))) (y (max-byte k)))
+        (cond ((fx> x y) (fx+ start k))
+              ((fx< x y) -1) (t (overflow-at buf start (fx+ k 1)))))))
+  ;; Fold 27 digits into five u32 limbs for metadata, then finish.
+  (def- fold-meta ((buf &u8-vec) (i i64) (end i64) (a i64) (b i64) (c i64)
+                   (d i64) (e i64) (meta !i64-vec)) -> !i64-vec
+    (requires (and (fx>= i 0) (fx<= i end)))
+    (decreases (fx- end i))
+    (if (fx>= i end) (finish-meta meta a b c d e end)
+      (let* ((v (char-val (get-byte buf i)))
+             (a0 (fx+ (fx* e 62) v)) (ne (fxmod a0 4294967296)) (c0 (fx/ a0 4294967296))
+             (a1 (fx+ (fx* d 62) c0)) (nd (fxmod a1 4294967296)) (c1 (fx/ a1 4294967296))
+             (a2 (fx+ (fx* c 62) c1)) (nc (fxmod a2 4294967296)) (c2 (fx/ a2 4294967296))
+             (a3 (fx+ (fx* b 62) c2)) (nb (fxmod a3 4294967296)) (c3 (fx/ a3 4294967296))
+             (a4 (fx+ (fx* a 62) c3)) (na (fxmod a4 4294967296)))
+        (fold-meta buf (fx+ i 1) end na nb nc nd ne meta))))
+
+  ;; Validate and decode all ten metadata slots into reusable caller storage.
+  (def ksuid-validate-into ((buf &u8-vec) (start i64) (end i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 10) meta)
+          ((not (check-bounds (u8-vec-len buf) start end)) (fail-meta meta -1 -1))
+          ((fx< (fx- end start) 27) (fail-meta meta -2 end))
+          ((fx> (fx- end start) 27) (fail-meta meta -2 (fx+ start 27)))
+          (t (let ((bad (scan-bad buf start end)))
+               (cond ((fx>= bad 0) (fail-meta meta -3 bad))
+                     (t (let ((ov (overflow-at buf start 0)))
+                          (cond ((fx>= ov 0) (fail-meta meta -4 ov))
+                                (t (fold-meta buf start end 0 0 0 0 0 meta))))))))))
+  ;; Allocation-free status wrapper, including on every bad caller bound.
+  ;; Shares the scan-bad classification so there is one scanner, not two.
+  (def ksuid-validate ((buf &u8-vec) (start i64) (end i64)) -> i64
+    (cond ((not (check-bounds (u8-vec-len buf) start end)) -1)
+          ((fx< (fx- end start) 27) -2)
+          ((fx> (fx- end start) 27) -2)
+          (t (let ((bad (scan-bad buf start end)))
+               (cond ((fx>= bad 0) -3)
+                     ((fx>= (overflow-at buf start 0) 0) -4) (t 0))))))
+  ;; Exactly zero status denotes validity.
+  (def ksuid-valid? ((buf &u8-vec) (start i64) (end i64)) -> bool
+    (fx= (ksuid-validate buf start end) 0))
+
+  ;; Read four big-endian bytes into an unsigned 32-bit fixnum.
+  (def- read32 ((buf &u8-vec) (sp i64)) -> i64
+    (fx+ (fx+ (fx* (get-byte buf sp) 16777216) (fx* (get-byte buf (fx+ sp 1)) 65536))
+         (fx+ (fx* (get-byte buf (fx+ sp 2)) 256) (get-byte buf (fx+ sp 3)))))
+  ;; Store an unsigned 32-bit word big-endian at p.
+  (def- put32 ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-byte (put-byte (put-byte (put-byte out p (fx/ v 16777216))
+              (fx+ p 1) (fxmod (fx/ v 65536) 256))
+              (fx+ p 2) (fxmod (fx/ v 256) 256)) (fx+ p 3) (fxmod v 256)))
+  ;; Fold digits and emit 20 bytes at wp; caller guarantees validity and room.
+  (def- decode-loop ((buf &u8-vec) (i i64) (end i64) (a i64) (b i64) (c i64)
+                     (d i64) (e i64) (out !u8-vec) (wp i64)) -> !u8-vec
+    (requires (and (fx>= i 0) (fx<= i end)))
+    (decreases (fx- end i))
+    (if (fx>= i end)
+      (put32 (put32 (put32 (put32 (put32 out wp a) (fx+ wp 4) b) (fx+ wp 8) c)
+              (fx+ wp 12) d) (fx+ wp 16) e)
+      (let* ((v (char-val (get-byte buf i)))
+             (a0 (fx+ (fx* e 62) v)) (ne (fxmod a0 4294967296)) (c0 (fx/ a0 4294967296))
+             (a1 (fx+ (fx* d 62) c0)) (nd (fxmod a1 4294967296)) (c1 (fx/ a1 4294967296))
+             (a2 (fx+ (fx* c 62) c1)) (nc (fxmod a2 4294967296)) (c2 (fx/ a2 4294967296))
+             (a3 (fx+ (fx* b 62) c2)) (nb (fxmod a3 4294967296)) (c3 (fx/ a3 4294967296))
+             (a4 (fx+ (fx* a 62) c3)) (na (fxmod a4 4294967296)))
+        (decode-loop buf (fx+ i 1) end na nb nc nd ne out wp))))
+  ;; Write exactly 20 big-endian bytes, or preserve the entire destination.
+  (def ksuid-decode-bytes-into ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (end i64)) -> !u8-vec
+    (if (and (check-span (u8-vec-len out) wp 20) (fx= (ksuid-validate buf start end) 0))
+      (decode-loop buf start end 0 0 0 0 0 out wp) out))
+  ;; Divide five u32 limbs by 62, writing one digit at wp+k from the end.
+  (def- encode-loop ((out !u8-vec) (wp i64) (a i64) (b i64) (c i64) (d i64) (e i64)
+                     (k i64)) -> !u8-vec
+    (requires (and (fx>= k -1) (fx<= k 26)))
+    (decreases (fx+ k 1))
+    (if (fx< k 0) out
+      (let* ((t0 (fx+ a 0)) (q0 (fx/ t0 62)) (r1 (fxmod t0 62))
+             (t1 (fx+ (fx+ (fx* r1 4294967296) b) 0)) (q1 (fx/ t1 62)) (r2 (fxmod t1 62))
+             (t2 (fx+ (fx* r2 4294967296) c)) (q2 (fx/ t2 62)) (r3 (fxmod t2 62))
+             (t3 (fx+ (fx* r3 4294967296) d)) (q3 (fx/ t3 62)) (r4 (fxmod t3 62))
+             (t4 (fx+ (fx* r4 4294967296) e)) (q4 (fx/ t4 62)) (rem (fxmod t4 62)))
+        (encode-loop (put-byte out (fx+ wp k) (val-char rem)) wp q0 q1 q2 q3 q4 (fx- k 1)))))
+  ;; Encode 20 big-endian bytes atomically into 27 ASCII bytes.
+  (def ksuid-encode-bytes-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64)) -> !u8-vec
+    (if (and (check-span (u8-vec-len src) sp 20) (check-span (u8-vec-len out) wp 27))
+      (encode-loop out wp (read32 src sp) (read32 src (fx+ sp 4))
+                   (read32 src (fx+ sp 8)) (read32 src (fx+ sp 12))
+                   (read32 src (fx+ sp 16)) 26) out))
+
+  ;; Unsigned byte ordering over 27 bytes, bounded fixnums only.
+  (def- compare-loop ((a &u8-vec) (sp i64) (b &u8-vec) (bp i64) (i i64)) -> i64
+    (requires (and (fx>= i 0) (fx<= i 27)))
+    (decreases (fx- 27 i))
+    (if (fx>= i 27) 0
+      (let ((x (get-byte a (fx+ sp i))) (y (get-byte b (fx+ bp i))))
+        (cond ((fx< x y) -1) ((fx> x y) 1) (t (compare-loop a sp b bp (fx+ i 1)))))))
+  ;; Compare two KSUID texts: -1/0/1, or -2 when either side is invalid.
+  (def ksuid-compare ((a &u8-vec) (astart i64) (aend i64) (b &u8-vec) (bstart i64) (bend i64)) -> i64
+    (if (and (fx= (ksuid-validate a astart aend) 0) (fx= (ksuid-validate b bstart bend) 0))
+      (compare-loop a astart b bstart 0) -2))
+  ;; True iff both sides are valid and equal.
+  (def ksuid-equal? ((a &u8-vec) (astart i64) (aend i64) (b &u8-vec) (bstart i64) (bend i64)) -> bool
+    (fx= (ksuid-compare a astart aend b bstart bend) 0))
+
+  ;; First offset at or after p that is not OWS, or end.
+  (def- skip-ows ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (requires (and (fx>= p 0) (fx<= p end)))
+    (decreases (fx- end p))
+    (cond ((fx>= p end) end)
+          ((ows? (get-byte buf p)) (skip-ows buf (fx+ p 1) end)) (t p)))
+  ;; Write a 5-slot list state, leaving slots >= 5 untouched.
+  (def- list-write ((st !i64-vec) (off i64) (ln i64) (nxt i64) (idx i64) (rc i64)) -> !i64-vec
+    (if (fx< (i64-vec-len st) 5) st
+      (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 st 0 off) 1 ln) 2 nxt) 3 idx) 4 rc)))
+  ;; Read one comma-separated KSUID into slots 0..4 of st. Pass idx 0 first,
+  ;; then the previous returned idx plus 1 with the previous next-pos. Idx
+  ;; bounds max-items in O(1); position still comes from pos alone.
+  (def ksuid-list-next-into ((buf &u8-vec) (start i64) (end i64) (pos i64) (idx i64)
+                             (max-len i64) (max-items i64) (st !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len st) 5) st)
+      ((or (not (check-bounds (u8-vec-len buf) start end)) (fx< pos start)
+           (fx> pos end) (fx< idx 0) (fx< max-len 0) (fx< max-items 0))
+       (list-write st -1 -1 -1 -1 -1))
+      ((fx> (fx- end start) max-len) (list-write st -1 -1 start -1 -2))
+      ((fx= pos end) (list-write st -1 -1 end -1 1))
+      (t
+       (let ((p0
+               (cond
+                 ((and (fx> pos start) (fx< pos end)
+                       (fx= (get-byte buf pos) 44))
+                  (skip-ows buf (fx+ pos 1) end))
+                 ((fx= pos start) (skip-ows buf pos end))
+                 (t -1))))
+         (cond ((fx< p0 0) (list-write st -1 -1 -1 -1 -1))
+               ((fx>= p0 end)
+                (cond ((fx= pos start) (list-write st -1 -1 end -1 1))
+                      ((fx>= idx max-items) (list-write st -1 -1 p0 -1 -3))
+                      (t (list-write st -1 -1 p0 -1 -4))))
+               (t (cond ((fx>= idx max-items) (list-write st -1 -1 p0 -1 -3))
+                        ((fx= (get-byte buf p0) 44)
+                         (list-write st -1 -1 p0 -1 -4))
+                        ((fx> (fx+ p0 27) end)
+                         (list-write st -1 -1 end -1 -5))
+                        ((fx= (ksuid-validate buf p0 (fx+ p0 27)) 0)
+                         (let ((q (skip-ows buf (fx+ p0 27) end)))
+                           (cond ((fx>= q end) (list-write st p0 27 end idx 0))
+                                 ((fx= (get-byte buf q) 44)
+                                  (list-write st p0 27 q idx 0))
+                                 (t (list-write st -1 -1 q -1 -5)))))
+                        (t (list-write st -1 -1 p0 -1 -5)))))))))
+
+  ;; Stable diagnostic text for all public statuses. Messages cover both
+  ;; scalar (-3 char, -4 overflow) and list (-3 max-items, -4 empty, 1 end)
+  ;; meanings so every return code maps to its exact text.
+  (def ksuid-err-msg ((rc i64)) -> str
+    (case rc (0 "ok") (1 "end of KSUID list") (-1 "bad bounds, budget, position, or short meta/state")
+      (-2 "wrong KSUID length or list over max-len") (-3 "invalid Base62 character or list over max-items")
+      (-4 "KSUID 160-bit overflow or empty list element") (-5 "invalid KSUID list item") (else "unknown ksuid_checked error"))))
