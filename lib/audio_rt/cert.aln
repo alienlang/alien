@@ -132,24 +132,28 @@
   (def- scan-ident-cont ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (ident-byte-p (byte s i))) (scan-ident-cont s (fx+ i 1) n) i))
 
-  ;; Left-to-right Lean 4.36.0 token scan collecting every ASCII-started identifier token (skipping char literals and numeric literals so `'a'def`, `!sorry`, and `1def` always emit `def` and `sorry` as standalone tokens).
-  (def- scan-ident-tokens ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  ;; Left-to-right Lean 4.36.0 token scan collecting every ASCII-started identifier token, or only those in words when it is not nil (skipping char literals and numeric literals so `'a'def`, `!sorry`, and `1def` always emit `def` and `sorry` as standalone tokens).
+  (def- scan-ident-tokens ((s str) (i i64) (n i64) (words (? (map str bool))) (acc (list str))) -> (list str)
     (if (fx>= i n)
       acc
       (let ((c (byte s i)))
         (cond
           ((ident-start-p c)
-           (let ((e (scan-ident-cont s (fx+ i 1) n)))
-             (scan-ident-tokens s e n (cons (sub s i e) acc))))
-          ((digit-p c) (scan-ident-tokens s (scan-lean-numeral s i n) n acc))
+           (let* ((e (scan-ident-cont s (fx+ i 1) n)) (w (sub s i e)))
+             (scan-ident-tokens s e n words (if (or (null words) (map-has words w)) (cons w acc) acc))))
+          ((digit-p c) (scan-ident-tokens s (scan-lean-numeral s i n) n words acc))
           ((fx= c 39)
            (let ((ce (match-char-lit s i n)))
-             (scan-ident-tokens s (if (fx> ce 0) ce (fx+ i 1)) n acc)))
-          (t (scan-ident-tokens s (fx+ i 1) n acc))))))
+             (scan-ident-tokens s (if (fx> ce 0) ce (fx+ i 1)) n words acc)))
+          (t (scan-ident-tokens s (fx+ i 1) n words acc))))))
 
   ;; All ASCII-started identifier tokens in Lean code text.
   (def- code-tokens ((text str)) -> (list str)
-    (scan-ident-tokens text 0 (len text) nil))
+    (scan-ident-tokens text 0 (len text) nil nil))
+
+  ;; The set of ws added to acc. A word rule filters its scan by such a set, so it never searches every token once per word.
+  (def- word-set ((ws (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ws) acc (word-set (cdr ws) (map-put acc (car ws) t))))
 
   ;; True for a space, tab or carriage-return byte.
   (def- blank-byte-p ((b i64)) -> bool
@@ -412,7 +416,7 @@
   (def cert-source-violations ((text str)) -> (list str)
     (let* ((scan (scan-source (split-lines text) 0 nil))
            (lines (car scan)) (code (join-code lines))
-           (code-toks (code-tokens code)) (ne (nonblank lines nil))
+           (ban (forbidden-tokens nil)) (ne (nonblank lines nil))
            (inner-toks (code-tokens (join-code (inner ne))))
            (ns (cat "namespace " (cert-namespace)))
            (en (cat "end " (cert-namespace)))
@@ -425,7 +429,7 @@
       (append v-depth
               (append v-ns
                       (append (layout-violations (inner ne) nil nil)
-                              (append (token-violations code-toks (forbidden-tokens nil) nil)
+                              (append (token-violations (scan-ident-tokens code 0 (len code) (word-set ban (map)) nil) ban nil)
                                       (char-violations code (forbidden-chars) nil)))))))
 
   ;; The required theorems that names lacks, in order.
@@ -654,7 +658,7 @@
                          (list "extracted VOICE_ALLOC region differs from fresh alien-lean output")))
                 (body-scan (scan-source (split-lines body) 0 nil))
                 (blines (car body-scan)) (bcode (join-code blines))
-                (bcode-toks (code-tokens bcode)) (bne (nonblank blines nil))
+                (ban (forbidden-tokens t)) (bne (nonblank blines nil))
                 (binner-toks (code-tokens (join-code (inner bne))))
                 (v-bdepth (if (fx= (cdr body-scan) 0) nil
                             (list "unterminated block comment in proof body")))
@@ -663,7 +667,7 @@
                                 (null (member "namespace" binner-toks)))
                          nil (list "proof body must be one 'namespace AdspHelpers' ... 'end AdspHelpers' block")))
                 (v-blayout (layout-violations (inner bne) t nil))
-                (v-btoks (token-violations bcode-toks (forbidden-tokens t) nil))
+                (v-btoks (token-violations (scan-ident-tokens bcode 0 (len bcode) (word-set ban (map)) nil) ban nil))
                 (v-bchars (char-violations bcode (forbidden-chars) nil))
                 (tail-scan (scan-source (split-lines tail) 0 nil))
                 (tlines (nonblank (car tail-scan) nil))

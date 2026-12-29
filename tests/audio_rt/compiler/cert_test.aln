@@ -78,6 +78,11 @@
            "theorem s : True := by\n  let _x := \"/-\"\n  trivial\nvariable (h : False)\n-- -/\n"
            "theorem r : True := by\n  let _x : String := \"x\"\n  trivial\n"))
          (violations-n (inside m "theorem p : True := by\n  trivial theorem q : True := trivial\n") 1)
+         ;; Repeated words give one message each, in policy order and not in source order.
+         (equal (cert/cert-source-violations
+                  (inside m "theorem p : True := by\n  trivial open macro sorry'x' open sorry axiom imports import\n"))
+                (list "forbidden word 'import'" "forbidden word 'axiom'" "forbidden word 'sorry'"
+                      "forbidden word 'macro'" "forbidden word 'open'"))
          (rejects-inside m (list "theorem p : True := by\n  exact trivial def min (a b : Nat) : Nat := a\n"
            "theorem p : True := trivial theorem q : True := trivial\n"
            "theorem p : True := by\n  trivial\n  structure S where\n"
