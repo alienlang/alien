@@ -570,9 +570,71 @@
     (let* ((x (next-x (fx+ 7 (fx* i 7919)))) (_w (put-files dir "" "")) (first (fx= 0 (fxmod i 3))) ((s0 !i64-vec) (pg/pager-open dir (if (fx= 0 (fxmod i 2)) 8 64) 0)) ((s1 !i64-vec) (shuffled (if first (pg/pager-put s0 (MAXK) 1) s0) 0 (fx+ 1 (fxmod (fxshr x 5) 1500)) x 100000 0))
            ((s2 !i64-vec) (pg/pager-put (thinned (if (fx= 1 (fxmod i 3)) (pg/pager-put s1 (MAXK) 2) s1) 0 x (fx+ 1 (fxmod i 5))) 100500 1)) ((s3 !i64-vec) (pg/pager-put s2 100501 1)) (left (i64-vec-ref s3 (pg/pager-ix-rows))) (e (each-again s3 (list 100500) (fx- left 1))))
       (if (fx= e 0) (real-trees dir (fx+ i 1) n) (cat "tree " (str i) ": " (str e))))))
+;; Trees that are bent in one place, with right checksums: each right sibling of a leaf leads to any page, each separator gets
+;; another value, also one that is there already, and each child is any other page. And old content: a leaf is empty, or as
+;; another leaf, each with its right sibling or with none. A change is (page, byte, value); for old content (page, -1, the
+;; other page twice, plus 1 for no sibling), with the page itself for an empty one.
+(def- bend-upto ((pid i64) (off i64) (i i64) (n i64) (acc (list (list i64)))) -> (list (list i64)) (if (fx>= i n) acc (bend-upto pid off (fx+ i 1) n (cons (list pid off i) acc))))
+(def- bend-values ((pid i64) (off i64) (vs (list i64)) (acc (list (list i64)))) -> (list (list i64)) (if (null vs) acc (bend-values pid off (cdr vs) (cons (list pid off (car vs)) acc))))
+(def- bends ((f str) (pid i64) (np i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= pid np) acc
+    (let ((p (page f pid)))
+      (bends f (fx+ pid 1) np
+        (if (fx= (bytes-u32-at p 4) 2) (bend-upto pid 48 0 (fx+ np 1) (bend-upto pid -1 4 (fx* 2 (first-inner f 2 np)) acc)) (bend-entries p pid np 0 (bytes-i64-at p 24) (bend-upto pid 40 0 (fx+ np 1) acc)))))))
+(def- first-inner ((f str) (pid i64) (np i64)) -> i64 (if (or (fx>= pid np) (fx= (bytes-u32-at (page f pid) 4) 1)) pid (first-inner f (fx+ pid 1) np)))
+;; File x with change b.
+(def- changed ((dir str) (x str) (b (list i64))) -> bool (!fs !fs-ro)
+  (let ((pid (nth 0 b)) (o (nth 1 b)) (v (nth 2 b)))
+    (if (fx>= o 0) (fx= 4096 (forge dir pid o (bytes-u64 v)))
+      (let* ((j (fxshr v 1)) (q (page x j)) (right (if (fx= 1 (fxand v 1)) 0 (bytes-i64-at (page x pid) 48))) (n (if (fx= j pid) 0 (bytes-i64-at q 24))))
+        (fx= 4096 (file-poke (db dir) (fx* pid 4096) (wb/page-seal (bytes-concat (list (sub q 0 8) (bytes-u64 pid) (sub q 16 24) (bytes-u64 n) (bytes-u64 (wb/layout-word n (bytes-u32-at q 36))) (bytes-u64 0) (bytes-u64 right) (sub q 56 4096))))))))))
+(def- bend-entries ((p str) (pid i64) (np i64) (i i64) (n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx>= i n) acc
+    (bend-entries p pid np (fx+ i 1) n (bend-upto pid (fx+ 72 (fx* 16 i)) 0 (fx+ np 1) (bend-values pid (fx+ 64 (fx* 16 i)) (list (fx- -1 (MAXK)) -5 0 1 2 10 20 30 (fx- (MAXK) 1) (MAXK)) acc)))))
+;; The keys ks of s are deleted, each with a row count of 0. Each time that is refused, or the rows are as many as a scan finds.
+(def- bent-count ((s !i64-vec) (ks (list i64))) -> i64 (!fs !fs-ro !try)
+  (if (null ks) (let ((_c (pg/pager-crash-close s))) 0)
+    (let* (((s1 !i64-vec) (pg/pager-del (i64-vec-set s (pg/pager-ix-rows) 0) (car ks))) (e (i64-vec-ref s1 (pg/pager-ix-err))) (hit (i64-vec-ref s1 (pg/pager-ix-found))) (n (i64-vec-ref s1 (pg/pager-ix-rows))))
+      (if (not (fx= e 0)) (let ((_c (pg/pager-crash-close s1))) 0)
+        (let* (((s2 !i64-vec) (pg/pager-scan-range s1 (fx- -1 (MAXK)) (MAXK) (MAXK))) (m (i64-vec-ref s2 (pg/pager-ix-scan-n))) (e2 (i64-vec-ref s2 (pg/pager-ix-err))))
+          (if (or (fx= hit 0) (and (fx= e2 0) (fx= n m))) (if (fx= e2 0) (bent-count s2 (cdr ks)) (let ((_c (pg/pager-crash-close s2))) 0)) (let ((_c (pg/pager-crash-close s2))) (fx+ 1000 (fx+ (fx* 10 n) m)))))))))
+(def- found-of ((s !i64-vec) (ks (list i64)) (k i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (null ks) (i64-vec-set s (pg/pager-ix-scan-n) k) (let* (((s1 !i64-vec) (pg/pager-get s (car ks))) (h (i64-vec-ref s1 (pg/pager-ix-found)))) (found-of s1 (cdr ks) (fx+ k h)))))
+;; An open repairs such a tree only if its row count, a scan and a look for each key agree: 0, else what they say.
+(def- bent-repair ((dir str) (ks (list i64))) -> i64 (!fs !fs-ro !try)
+  (let* (((s !i64-vec) (pg/pager-open dir 16 0)) (e (i64-vec-ref s (pg/pager-ix-err))) (rows (i64-vec-ref s (pg/pager-ix-rows))))
+    (if (not (fx= e 0)) (let ((_c (pg/pager-crash-close s))) (if (or (fx= e (pg/PG-ERR-CRC)) (fx= e (pg/PG-ERR-CORRUPT))) 0 (fx+ 5000 e)))
+      (let* (((s1 !i64-vec) (pg/pager-scan-range s (fx- -1 (MAXK)) (MAXK) (MAXK))) (m (i64-vec-ref s1 (pg/pager-ix-scan-n))) (e1 (i64-vec-ref s1 (pg/pager-ix-err))) ((s2 !i64-vec) (found-of s1 ks 0)) (k (i64-vec-ref s2 (pg/pager-ix-scan-n))) (_c (pg/pager-crash-close s2)))
+        (if (and (fx= e1 0) (fx= m rows) (fx= k rows)) 0 (fx+ 6000 (fx+ (fx* 100 rows) (fx+ (fx* 10 m) k))))))))
+;; All changes bs of the tree in file f: (changes, first bad one or ""). bad: the same tree with a row count of rows and one bad meta page.
+(def- bent ((dir str) (f str) (g str) (ks (list i64)) (bs (list (list i64))) (done i64)) -> (pair i64 str) (!fs !fs-ro !try)
+  (if (null bs) (cons done "")
+    (let* ((b (car bs)) (set (lambda ((x str)) -> bool (and (put-files dir x "") (changed dir x b)))) (_a (set f)) (x (bent-count (pg/pager-open dir 16 0) ks)) (_b (set g)) (y (bent-repair dir ks)))
+      (if (and (fx= x 0) (fx= y 0)) (bent dir f g ks (cdr bs) (fx+ done 1)) (cons done (cat "change " (str b) ": count " (str x) ", repair " (str y)))))))
+(def- bent-trees ((dir str) (n i64) (np i64) (k i64) (by i64) (done i64)) -> (pair i64 str) (!fs !fs-ro !try)
+  (let ((c3 (power3 n)))
+    (if (fx>= k (fx* 4 (fx* c3 np))) (cons done "")
+      (let* ((mx (fxmod k 4)) (code (fxmod (fx/ k 4) c3)) (part (fx/ (fx/ k 4) c3)) (b (build (leaf-items 0 n mx) nil (fx+ n 2) part 1 nil)) (pages (fx+ (fx+ n 2) (len (built-pages b)))) (ks (keys-of 0 n code mx))
+             (m (lambda ((slot i64) (rows i64)) -> str (wb/meta-page-gen slot (fx+ 10 slot) 1 (built-root b) pages (built-height b) rows 0))) (body (bytes-concat (append (leaves 0 n code mx nil) (reverse (built-pages b)))))
+             (f (cat (m 0 0) (m 1 0) body)) (g (cat (zeros 4095) "x" (m 1 (len ks)) body)) (e (if (null ks) (cons 0 "") (bent dir f g ks (bends f 2 pages nil) 0))))
+        (if (equal (cdr e) "") (bent-trees dir n np (fx+ k by) by (fx+ done (car e))) (cons done (cat (str n) " leaves, sizes " (str code) ", parts " (str part) ", largest key " (str mx) ", " (cdr e))))))))
+;; Four leaves with two keys each, two below each of the inner pages 6 and 7. The changes bs keep a scan from finding all rows
+;; in order, or at all, but not a look for the key 31. A delete of it that has to count again is refused, and nothing is
+;; written, except for 4. 1. the first leaf has no sibling; 2. the first and the third one have each other's rows; 3. the sibling of the
+;; second one is the inner page above the third; 4. it is the last leaf: a scan misses the
+;; third one, and the count is that of the scan; 5. the last one leads to the first.
+(def- contradictions ((dir str)) -> (list i64) (!fs !fs-ro !try)
+  (let* ((b (build (leaf-items 0 4 0) nil 6 4 1 nil)) (m (lambda ((slot i64)) -> str (wb/meta-page-gen slot (fx+ 10 slot) 1 (built-root b) 9 (built-height b) 0 0))) (f (bytes-concat (append (list (m 0) (m 1)) (append (leaves 0 4 80 0 nil) (reverse (built-pages b)))))))
+    (list (refusal dir f nil) (refusal dir f (list (list 2 48 0))) (refusal dir f (list (list 2 -1 8) (list 4 -1 4))) (refusal dir f (list (list 3 48 7))) (refusal dir f (list (list 3 48 5))) (refusal dir f (list (list 5 48 2))))))
+;; The error of that delete, or 100 plus the rows after it, or -1 when a refusal changed the file.
+(def- refusal ((dir str) (f str) (bs (list (list i64)))) -> i64 (!fs !fs-ro !try)
+  (let* ((_p (put-files dir f "")) (_c (each-change dir f bs)) (_o (pg/pager-crash-close (pg/pager-open dir 16 0))) (a (content (db dir))) ((s !i64-vec) (pg/pager-del (pg/pager-open dir 16 0) 31)) (e (i64-vec-ref s (pg/pager-ix-err))) (n (i64-vec-ref s (pg/pager-ix-rows))) (_x (pg/pager-crash-close s)))
+    (cond ((fx= e 0) (fx+ 100 n)) ((equal (sub a 8192 (len a)) (sub (content (db dir)) 8192 (len a))) e) (t -1))))
+(def- each-change ((dir str) (f str) (bs (list (list i64)))) -> bool (!fs !fs-ro !try)
+  (or (null bs) (and (changed dir f (car bs)) (each-change dir f (cdr bs)))))
 (def- counts ((dir str)) -> bool (!io !fs !fs-ro !try)
-  (let* ((_c (pg/pager-close (pg/pager-open dir 16 0))) (a (small-trees dir 1 1 0 1 0)) (b (small-trees dir 2 9 0 1 0)) (c (small-trees dir 3 81 0 1 0)) (d (small-trees dir 5 729 0 1999 0)) (e (small-trees dir 7 6561 0 199999 0)) (r (real-trees dir 0 60)))
-    (and (chk (cat "count again is what a scan finds, small trees: " (str (list a b c d e))) (and (equal (cdr a) "") (equal (cdr b) "") (equal (cdr c) "") (equal (cdr d) "") (equal (cdr e) ""))) (chk (cat "the same, 60 real trees " r) (equal r "")))))
+  (let* ((_c (pg/pager-close (pg/pager-open dir 16 0))) (a (small-trees dir 1 1 0 1 0)) (b (small-trees dir 2 9 0 1 0)) (c (small-trees dir 3 81 0 1 0)) (d (small-trees dir 5 729 0 1999 0)) (e (small-trees dir 7 6561 0 199999 0)) (r (real-trees dir 0 60)) (u (bent-trees dir 2 3 0 1 0)) (v (bent-trees dir 3 9 0 53 0)) (w (bent-trees dir 4 27 0 997 0)) (z (contradictions dir)))
+    (and (chk (cat "count again is what a scan finds, small trees: " (str (list a b c d e))) (and (equal (cdr a) "") (equal (cdr b) "") (equal (cdr c) "") (equal (cdr d) "") (equal (cdr e) ""))) (chk (cat "the same, 60 real trees " r) (equal r "")) (chk (cat "bent trees: count again is what a scan finds, or refused; a repair refuses, or all agree: " (str (list u v w))) (and (equal (cdr u) "") (equal (cdr v) "") (equal (cdr w) ""))) (chk (cat "contradictions between the leaves: refused, or counted as a scan does: " (str z)) (equal z (list 107 6 6 6 105 6))))))
 
 ;; Two leaves, the first one level deeper than the second: page 5 stands between it and the root.
 (def- mixed-levels ((dir str)) -> bool (!io !fs !fs-ro !try)
