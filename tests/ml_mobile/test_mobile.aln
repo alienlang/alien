@@ -49,6 +49,22 @@
 ;; Lookup helper.
 (def- input-of ((k str)) -> str (tc/input-from k (suite-inputs)))
 
+;; True when r timed out under exec-timeout (124 SIGTERM, 137 SIGKILL).
+(def- timeout-rc-p ((r (vec any))) -> bool (or (fx= (at r 0) 124) (fx= (at r 0) 137)))
+
+;; Bounded driver run: every built driver execution goes through here so a hang fails with a timeout note.
+(def- run-driver ((secs i64) (what str) (argv (list str)) (stdin str)) -> (vec any) (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout secs nil argv stdin)))
+    (if (timeout-rc-p r) (print-err (cat "[FAIL] mobile " (cat what (cat (if (fx= (at r 0) 137) ": timeout or killed rc=" ": timeout rc=") (str (at r 0)))))) nil)
+    r))
+
+;; Repeat of a driver that already timed out is skipped and reported as a timeout failure.
+(def- run-after ((secs i64) (prior (vec any)) (what str) (argv (list str)) (stdin str)) -> (vec any) (!io !fs-ro !exec)
+  (if (timeout-rc-p prior)
+    (progn (print-err (cat "[FAIL] mobile " (cat what (cat ": timeout, skipped repeat after rc=" (str (at prior 0))))))
+           (vec (at prior 0) "" (cat "timeout: skipped " what)))
+    (run-driver secs what argv stdin)))
+
 ;; True iff host OS is macOS (Darwin).
 (def- host-darwin-p () -> bool (!exec)
   (let ((u (sh/exec-cmd (list "uname" "-s") "")))
@@ -466,12 +482,12 @@
                                              (list "-lm" "-o" out-bin))) "")
                c1)))
     (if (fx= (at c2 0) 0)
-      (let* ((signed (sh/exec-timeout 300 nil (list out-bin "--negative-rc") ""))
-             (corners (sh/exec-timeout 30 nil (list out-bin "--corners") "")))
+      (let* ((signed (run-driver 300 "jni faults negative-rc" (list out-bin "--negative-rc") ""))
+             (corners (run-driver 30 "jni faults corners" (list out-bin "--corners") "")))
         (if (and (jni-corners-ok-p corners) (fx= (at signed 0) 0) (equal (s/trim (at signed 1))
                       "JNI_NEGATIVE_OK cases=208 codes=-1,-3,-5,INT_MIN messages=owned,null,empty,long success=clear")
                (equal (s/trim (at signed 2)) ""))
-        (sh/exec-timeout 300 nil (list out-bin "--faults") "")
+        (run-driver 300 "jni faults" (list out-bin "--faults") "")
         (vec 1 "" (cat (jni-result-text "negative-rc" signed) (jni-result-text "corners" corners)))))
       (vec 1 "" (at c2 2)))))
 
@@ -515,9 +531,9 @@
       (t (let* ((va (vgs/valgrind-argv vg (sh/dirname b-cl)
                       (list "--leak-check=full" "--show-leak-kinds=all"
                             "--errors-for-leak-kinds=all" "--error-exitcode=99")))
-                (r1 (sh/exec-timeout 300 nil (append va (list b-cl uni-path wp vp ip)) ""))
-                (r2 (sh/exec-timeout 300 nil (append va (list b-flt "--faults")) ""))
-                (r3 (sh/exec-timeout 300 nil (append va (list b-flt "--corners")) ""))
+                (r1 (run-driver 300 "jni valgrind models" (append va (list b-cl uni-path wp vp ip)) ""))
+                (r2 (run-after 300 r1 "jni valgrind faults" (append va (list b-flt "--faults")) ""))
+                (r3 (run-after 300 r2 "jni valgrind corners" (append va (list b-flt "--corners")) ""))
                 (ok1 (and (fx= (at r1 0) 0) (not (s/contains (at r1 1) "[FAIL]")) (not (s/contains (at r1 2) "[FAIL]"))
                           (s/contains (at r1 1) "[PASS] ampk_jni:") (s/contains (at r1 1) "[PASS] ampk_jni vision:")
                           (s/contains (at r1 1) "[PASS] ampk_jni speech:")))
@@ -534,7 +550,7 @@
       (let* ((bin (cat dir "/jni_asan"))
              (flags (append (list "-O1" "-fno-sanitize-recover=all") (san/sanitizer-flags 'asan-ubsan)))
              (c (link-jni-bin cc flags rt-obj liba bin))
-             (r (if (fx= (at c 0) 0) (sh/exec-timeout 60 nil (cons bin args) "") c))
+             (r (if (fx= (at c 0) 0) (run-driver 60 "jni sanitizer model" (cons bin args) "") c))
              (rf (run-jni-faults cc flags rt-obj liba (cat dir "/jni_asan_faults"))))
         (if (and (jni-run-ok-p r) (jni-faults-ok-p rf))
           (progn (print "[PASS] mobile jni ASan+UBSan") (cons 0 0))
@@ -563,7 +579,7 @@
                        (ub (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
                        (rf (run-jni-faults cl ub rt-obj liba b-flt))
                        (rf-gc (if (null gc) rf (run-jni-faults gc (list "-O2") rt-obj liba (cat dir "/jni_faults_gcc"))))
-                       (rf-bad (if (jni-faults-ok-p rf) (sh/exec-cmd (list b-flt "--faults" "extra") "") (vec 0 "" ""))))
+                       (rf-bad (if (jni-faults-ok-p rf) (run-driver 60 "jni faults bad arity" (list b-flt "--faults" "extra") "") (vec 0 "" ""))))
                   (if (not (and (jni-faults-ok-p rf) (jni-faults-ok-p rf-gc) (fx= (at rf-bad 0) 2)))
                     (progn
                       (print-err (cat "[FAIL] mobile jni faults: want " (want-faults) "\n"
@@ -583,19 +599,19 @@
                            (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
                                      ((not (car vif)) (vec 1 "" (cat "vision fixture: " ip)))
                                      ;; Bound worker prefill waits even when the native model call never returns.
-                                     ((fx= (at c1 0) 0) (sh/exec-timeout 60 nil (list b-cl uni-path wp vp ip) ""))
+                                     ((fx= (at c1 0) 0) (run-driver 60 "jni model clang" (list b-cl uni-path wp vp ip) ""))
                                      (t (vec 1 "" (at c1 2)))))
-                           (r-u (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl) "") (vec 1 "" "build failed")))
+                           (r-u (if (fx= (at c1 0) 0) (run-after 60 r1 "jni model usage" (list b-cl) "") (vec 1 "" "build failed")))
                            (r-ev (if (and (fx= (at c1 0) 0) (car spf))
-                                   (sh/exec-timeout 60 nil (list b-cl uni-path wp vp "") "")
+                                   (run-after 60 r1 "jni model empty vision" (list b-cl uni-path wp vp "") "")
                                    (vec 0 "" "skipped")))
                            (c2 (link-jni-bin cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                              rt-obj liba b-ub))
-                           (r2 (if (fx= (at c2 0) 0) (sh/exec-timeout 60 nil (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
+                           (r2 (if (fx= (at c2 0) 0) (run-after 60 r1 "jni model ubsan" (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
                            (c3 (if (null gc) (vec 0 "" "")
                                  (link-jni-bin gc (list "-Os") rt-obj liba b-gc)))
                            (r3 (cond ((null gc) (vec 0 "" ""))
-                                     ((fx= (at c3 0) 0) (sh/exec-timeout 60 nil (list b-gc model-path wp vp ip) ""))
+                                     ((fx= (at c3 0) 0) (run-after 60 r1 "jni model gcc" (list b-gc model-path wp vp ip) ""))
                                      (t (vec 1 "" (at c3 2)))))
                            (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
                       (if (and (jni-run-ok-p r1) (fx= (at r-u 0) 2) (fx= (at r-ev 0) 1)
@@ -678,7 +694,9 @@
 ;; and passes Valgrind Memcheck across engine-free adapter-only, warm success, and OOB prefill failure.
 ;; Returns (cons ok skip-count) so absent optional tools are reported via [SKIP] instead of silently passing.
 (def- check-timing-err-cleanup ((dir str) (drv-ao str) (drv str) (model-path str) (is-mac bool)) -> (pair bool i64) (!io !fs-ro !exec)
-  (let* ((r-oob (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") ""))
+  ;; The out-of-bounds prefill waits for the engine to refuse the prompt; bound it so a stuck refusal is
+  ;; reported as a timeout instead of stalling the worker.
+  (let* ((r-oob (run-driver 60 "timing adapter out-of-bounds" (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4") ""))
          (ok-oob (fx= (at r-oob 0) 1))
          (vg (if is-mac nil (sh/sys-which "valgrind")))
          (sk-vg (cond
@@ -689,22 +707,21 @@
                   t
                   (let* ((vga (vgs/valgrind-argv vg dir (list "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
                                                               "--error-exitcode=99")))
-                         (rv-ao (sh/exec-cmd (append vga (list drv-ao)) ""))
-                         (rv-ok (sh/exec-cmd (append vga (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4")) ""))
-                         (rv-er (sh/exec-cmd (append vga (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4")) "")))
+                         (rv-ao (run-driver 300 "timing adapter valgrind adapter-only" (append vga (list drv-ao)) ""))
+                         (rv-ok (run-driver 300 "timing adapter valgrind warm" (append vga (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4")) ""))
+                         (rv-er (run-after 300 r-oob "timing adapter valgrind out-of-bounds" (append vga (list drv "--model" model-path "--mode" "cold" "--prompt" "999999" "--gen" "4")) "")))
                     (and (fx= (at rv-ao 0) 0) (fx= (at rv-ok 0) 0) (fx= (at rv-er 0) 1)))))
          (mkf (sh/sys-which "mkfifo"))
-         (tmo (sh/sys-which "timeout"))
          (fp (cat dir "/bad_model.fifo"))
-         (sk-fifo (if (or (null mkf) (null tmo))
-                    (progn (print "[SKIP] mobile timing adapter fifo: mkfifo/timeout not found") 1)
+         (sk-fifo (if (null mkf)
+                    (progn (print "[SKIP] mobile timing adapter fifo: mkfifo not found") 1)
                     0))
-         (ok-fifo (if (or (null mkf) (null tmo))
+         (ok-fifo (if (null mkf)
                     t
                     (let* ((_rm (sh/rm-rf fp))
                            (rmkf (sh/exec-cmd (list mkf fp) ""))
                            (rf (if (fx= (at rmkf 0) 0)
-                                 (sh/exec-cmd (list tmo "3" drv "--model" fp "--mode" "cold" "--gen" "4") "")
+                                 (run-after 5 r-oob "timing adapter fifo" (list drv "--model" fp "--mode" "cold" "--gen" "4") "")
                                  (vec 99 "" "mkfifo failed")))
                            (_rm2 (sh/rm-rf fp)))
                       (and (fx= (at rmkf 0) 0) (fx= (at rf 0) 1))))))
@@ -772,8 +789,8 @@
 
 ;; Assert the timing adapter's C literals against this host's headers, so a platform that moves a
 ;; layout fails here rather than reporting a paging count read from the wrong word.
-(def- check-bench-uapi-pins ((cl str) (bin str) (is-mac bool)) -> bool (!io !exec)
-  (let* ((pins (sh/exec-cmd (list bin (if is-mac "--pins-darwin" "--pins-linux")) ""))
+(def- check-bench-uapi-pins ((cl str) (bin str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+  (let* ((pins (run-driver 60 "timing fixture pins" (list bin (if is-mac "--pins-darwin" "--pins-linux")) ""))
          (src (cat "#define _POSIX_C_SOURCE 200809L\n#define _DARWIN_C_SOURCE 1\n#define _DEFAULT_SOURCE 1\n"
                    "#include <errno.h>\n#include <fcntl.h>\n#include <pthread.h>\n#include <stddef.h>\n"
                    "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <sys/resource.h>\n#include <sys/stat.h>\n"
@@ -819,7 +836,7 @@
 ;; with the types the link relies on, and naming each entry point as main runs it end to end. Nothing
 ;; calls alien_lib_init first, because the first export initializes the library itself.
 (def- check-timing-lib-bridge ((dir str) (cl str) (liba str) (model-path str) (plat-link (list str)) (is-mac bool))
-  -> bool (!io !exec)
+  -> bool (!io !fs-ro !exec)
   (let* ((ao-o (cat dir "/ao_lib.o"))
          (ao-h (cat dir "/ao_lib.h"))
          (drv-o (cat dir "/drv_lib.o"))
@@ -846,39 +863,39 @@
                c1)))
     (if (not (fx= (at c2 0) 0))
       (progn (print-err (cat "[FAIL] mobile timing adapter library link: " (at c2 2))) nil)
-      (let ((r1 (sh/exec-cmd (list ao-bin) ""))
-            (r2 (sh/exec-cmd (list drv-bin "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4") ""))
-            (r3 (sh/exec-cmd (list drv-bin) "")))
+      (let* ((r1 (run-driver 60 "timing library adapter-only" (list ao-bin) ""))
+             (r2 (run-after 60 r1 "timing library warm" (list drv-bin "--model" model-path "--mode" "warm" "--prompt" "1,2,3" "--gen" "4") ""))
+             (r3 (run-after 60 r2 "timing library usage" (list drv-bin) "")))
         (and (fx= (at r1 0) 0) (s/contains (at r1 1) "\"engine_linked\":false")
              (fx= (at r2 0) 0) (check-bench-json (at r2 1) "warm" "free" 4 1 1 nil nil -1)
              (fx= (at r3 0) 2))))))
 
 ;; Verify CLI argument validation, engine-linked --adapter-only, --weights map, and full uint64 --ceiling boundaries.
-(def- check-timing-cli-edges ((drv str) (model-path str) (is-mac bool)) -> bool (!exec)
-  (let* ((r-ao-e (sh/exec-cmd (list drv "--adapter-only") ""))
-         (r-u64 (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--weights" "map"
+(def- check-timing-cli-edges ((drv str) (model-path str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+  (let* ((r-ao-e (run-driver 60 "timing cli adapter-only" (list drv "--adapter-only") ""))
+         (r-u64 (run-after 60 r-ao-e "timing cli weights map" (list drv "--model" model-path "--mode" "cold" "--weights" "map"
                                    "--threads" "1" "--ceiling" "18446744073709551615"
                                    "--prompt" "1" "--gen" "4" "--eos" "0") ""))
-         (r-u64-ov (sh/exec-cmd (list drv "--model" model-path "--ceiling" "18446744073709551616") ""))
-         (r-c0 (sh/exec-cmd (list drv "--model" model-path "--ceiling" "0") ""))
-         (r-t0 (sh/exec-cmd (list drv "--model" model-path "--threads" "0") ""))
-         (r-t65 (sh/exec-cmd (list drv "--model" model-path "--threads" "65") ""))
-         (r-nom (sh/exec-cmd (list drv "--mode" "warm") ""))
-         (r-empm (sh/exec-cmd (list drv "--model" "") ""))
-         (r-dng (sh/exec-cmd (list drv "--model") ""))
-         (r-unk (sh/exec-cmd (list drv "--model" model-path "--bogus") ""))
-         (rbad (sh/exec-cmd (list drv "--model" model-path "--mode" "bogus") ""))
-         (rbad-b (sh/exec-cmd (list drv "--model" model-path "--backend" "bogus") ""))
-         (rbad-p (sh/exec-cmd (list drv "--model" model-path "--metal-policy" "bogus") ""))
-         (rbad-t (sh/exec-cmd (list drv "--model" model-path "--force-tier" "bogus") ""))
-         (rbad-g (sh/exec-cmd (list drv "--model" model-path "--gen" "2") ""))
-         (rbad-pr (sh/exec-cmd (list drv "--model" model-path "--prompt" "1,2,") ""))
-         (rbad-fx (sh/exec-cmd (list drv "--model" model-path "--gen" "4" "--fixed" "1,2") ""))
-         (r-cpu (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--backend" "cpu"
+         (r-u64-ov (run-after 60 r-u64 "timing cli ceiling overflow" (list drv "--model" model-path "--ceiling" "18446744073709551616") ""))
+         (r-c0 (run-after 60 r-u64-ov "timing cli ceiling zero" (list drv "--model" model-path "--ceiling" "0") ""))
+         (r-t0 (run-after 60 r-c0 "timing cli threads zero" (list drv "--model" model-path "--threads" "0") ""))
+         (r-t65 (run-after 60 r-t0 "timing cli threads large" (list drv "--model" model-path "--threads" "65") ""))
+         (r-nom (run-after 60 r-t65 "timing cli missing model" (list drv "--mode" "warm") ""))
+         (r-empm (run-after 60 r-nom "timing cli empty model" (list drv "--model" "") ""))
+         (r-dng (run-after 60 r-empm "timing cli missing value" (list drv "--model") ""))
+         (r-unk (run-after 60 r-dng "timing cli unknown flag" (list drv "--model" model-path "--bogus") ""))
+         (rbad (run-after 60 r-unk "timing cli bad mode" (list drv "--model" model-path "--mode" "bogus") ""))
+         (rbad-b (run-after 60 rbad "timing cli bad backend" (list drv "--model" model-path "--backend" "bogus") ""))
+         (rbad-p (run-after 60 rbad-b "timing cli bad policy" (list drv "--model" model-path "--metal-policy" "bogus") ""))
+         (rbad-t (run-after 60 rbad-p "timing cli bad tier" (list drv "--model" model-path "--force-tier" "bogus") ""))
+         (rbad-g (run-after 60 rbad-t "timing cli bad gen" (list drv "--model" model-path "--gen" "2") ""))
+         (rbad-pr (run-after 60 rbad-g "timing cli bad prompt" (list drv "--model" model-path "--prompt" "1,2,") ""))
+         (rbad-fx (run-after 60 rbad-pr "timing cli bad fixed" (list drv "--model" model-path "--gen" "4" "--fixed" "1,2") ""))
+         (r-cpu (run-after 60 rbad-fx "timing cli cpu" (list drv "--model" model-path "--mode" "warm" "--backend" "cpu"
                                    "--metal-policy" "strict" "--force-tier" "scalar"
                                    "--prompt" "1,2,3,4" "--gen" "6") ""))
          (r-mreq (if is-mac (vec 1 "" "")
-                   (sh/exec-cmd (list drv "--model" model-path "--backend" "metal-required"
+                   (run-after 60 r-cpu "timing cli metal-required" (list drv "--model" model-path "--backend" "metal-required"
                                       "--prompt" "1,2,3,4" "--gen" "6") ""))))
     (and (fx= (at r-ao-e 0) 0) (s/contains (at r-ao-e 1) "\"engine_linked\":true")
          (fx= (at r-u64 0) 0) (s/contains (at r-u64 1) "\"weights\":\"map\"")
@@ -895,8 +912,8 @@
 
 ;; The monotonic clock includes time spent asleep. Touching the mapping with THP disabled
 ;; incurs a minor fault per base page. VmHWM retains the peak and bounds file-backed RSS.
-(def- check-bench-live-uapi ((bin str)) -> bool (!io !exec)
-  (let* ((r (sh/exec-cmd (list bin "--uapi") ""))
+(def- check-bench-live-uapi ((bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((r (run-driver 60 "timing adapter live probe" (list bin "--uapi") ""))
          (result (sj/decode (s/trim (at r 1))))
          (v (cdr result)))
     (cond
@@ -919,7 +936,7 @@
 
 ;; The native fixture emits pins from the production modules. Run the header probe
 ;; before any driver build, then exercise the sampler and live OS checks on Linux.
-(def- check-bench-os ((dir str) (cl str) (is-mac bool)) -> bool (!io !exec)
+(def- check-bench-os ((dir str) (cl str) (is-mac bool)) -> bool (!io !fs-ro !exec)
   (let* ((obj (cat dir "/bench_sampler_test.o"))
          (bin (cat dir "/bench_sampler_test"))
          (b (build-bench-obj (input-of "bench-sampler") "ffi,io" (bench-plat-dir is-mac)
@@ -932,7 +949,7 @@
       ((not (fx= (at l 0) 0)) (print-err (cat "[FAIL] mobile timing adapter OS fixture: " (at l 2))) nil)
       ((not (check-bench-uapi-pins cl bin is-mac)) nil)
       (is-mac t)
-      (t (let ((r (sh/exec-cmd (list bin) "")))
+      (t (let ((r (run-driver 60 "timing adapter sampler" (list bin) "")))
            (if (fx= (at r 0) 0)
              (progn
                (print (cat "[PASS] mobile timing adapter sampler " (s/trim (at r 1))))
@@ -940,15 +957,17 @@
              (progn (print-err (cat "[FAIL] mobile timing adapter sampler: " (at r 1) (at r 2))) nil)))))))
 
 ;; A standalone driver's foreign pthread cannot attach an Alien thread context.
-(def- check-refused-sampler ((dir str) (cl str) (liba str) (model-path str)) -> bool (!io !exec)
+(def- check-refused-sampler ((dir str) (cl str) (liba str) (model-path str)) -> bool (!io !fs-ro !exec)
   (let* ((obj (cat dir "/drv_standalone.o"))
          (bin (cat dir "/drv_standalone"))
          (b (build-bench-obj (input-of "bench-aln") "ffi,io,fs-ro" (bench-plat-dir nil) nil obj))
          (l (if (fx= (at b 0) 0)
               (sh/exec-cmd (list cl obj liba "-pthread" "-lm" "-o" bin) "")
               b))
+         ;; The standalone warm run prefills through the refused sampler; bound it so a stuck sampler thread
+         ;; is reported as a timeout instead of stalling the worker.
          (r (if (fx= (at l 0) 0)
-              (sh/exec-cmd (list bin "--model" model-path "--mode" "warm"
+              (run-driver 60 "timing refused sampler" (list bin "--model" model-path "--mode" "warm"
                                  "--prompt" "1,2,3" "--gen" "4") "")
               l))
          (json (sj/decode (s/trim (at r 1))))
@@ -1116,28 +1135,30 @@
                 (c3 (if (or (null gc) is-mac) (vec 0 "" "")
                       (sh/exec-cmd (cons gc (append (list "-O2") (append drv-main
                                          (list drv-obj liba "-pthread" "-lm" "-o" drv-gc)))) "")))
-                (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
+                (ra (if (fx= (at c-ao 0) 0) (run-driver 60 "timing adapter-only" (list drv-ao) "") (vec 1 "" (at c-ao 2))))
                 ;; 10-token prompt (> P=8) verifies multi-chunk prefill_chunks == 2 + sampled_10ms!
+                ;; The warm prefill waits on the engine; bound it so a stuck prefill is reported as a timeout
+                ;; instead of stalling the worker.
                 (rw (if (fx= (at c1 0) 0)
-                      (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10" "--gen" "6" "--disable-pinning") "")
+                      (run-driver 60 "timing adapter warm" (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10" "--gen" "6" "--disable-pinning") "")
                       (vec 1 "" (at c1 2))))
                 (rg (cond ((or (null gc) is-mac) (vec 0 "" ""))
                           ((fx= (at c3 0) 0)
-                           (sh/exec-cmd (list drv-gc "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4" "--gen" "6") ""))
+                           (run-after 60 rw "timing adapter warm gcc" (list drv-gc "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4" "--gen" "6") ""))
                           (t (vec 1 "" (at c3 2)))))
                 (pr-w (if (fx= (at rw 0) 0) (sj/decode (s/trim (at rw 1))) (cons 'err nil)))
                 (sp-w (if (eq (car pr-w) 'ok) (sj/jget-vec (cdr pr-w) "sampled" nil) nil))
                 (g0 (if (and (not (null sp-w)) (fx> (len sp-w) 0)) (at sp-w 0) 1))
                 (alt0 (if (fx= g0 1) 2 1))
                 (rc (if (fx= (at rw 0) 0)
-                      (sh/exec-cmd (list drv "--model" model-path "--mode" "cold" "--prompt" "1,2,3,4,5,6,7,8,9,10"
+                      (run-driver 60 "timing adapter cold" (list drv "--model" model-path "--mode" "cold" "--prompt" "1,2,3,4,5,6,7,8,9,10"
                                          "--gen" "6" "--eos" (str g0)) "")
-                      (vec 1 "" "warm fail")))
+                      (vec 1 "" (if (timeout-rc-p rw) "timeout: warm run timed out, skipped cold" "warm fail"))))
                 (fx-csv (cat (str alt0) ",5,6,7,8,9"))
                 (rf (if (fx= (at rc 0) 0)
-                      (sh/exec-cmd (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10"
+                      (run-driver 60 "timing adapter fixed" (list drv "--model" model-path "--mode" "warm" "--prompt" "1,2,3,4,5,6,7,8,9,10"
                                          "--gen" "6" "--fixed" fx-csv) "")
-                      (vec 1 "" "cold fail")))
+                      (vec 1 "" (if (or (timeout-rc-p rc) (timeout-rc-p rw)) "timeout: earlier run timed out, skipped fixed" "cold fail"))))
                 (nm-bin (sh/sys-which "nm"))
                 (sk-nm (if (null nm-bin)
                          (progn (print "[SKIP] mobile timing adapter nm: nm not found") 1)
@@ -1201,10 +1222,10 @@
                       (sh/exec-cmd (list cl "-arch" "arm64" host-obj hs liba ap-o
                                          "-framework" "Foundation" "-framework" "Metal" "-o" hb) "")
                       (vec 1 "" (at cl-s 2))))
-                (rh (if (fx= (at ch 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2") "") (vec 1 "" (at ch 2))))
+                (rh (if (fx= (at ch 0) 0) (run-driver 60 "apple host" (list hb model-path "--threads" "2") "") (vec 1 "" (at ch 2))))
                 ;; Section 7.4 negative baseline-drop fixtures: 40 MiB free & 40 MiB discard must exit 3 (INCONCLUSIVE)!
-                (rf (if (fx= (at rh 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2" "--drop-free-mb" "40") "") (vec 0 "" "")))
-                (rd (if (fx= (at rh 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2" "--drop-discard-mb" "40") "") (vec 0 "" ""))))
+                (rf (if (fx= (at rh 0) 0) (run-driver 60 "apple host drop free" (list hb model-path "--threads" "2" "--drop-free-mb" "40") "") (vec 0 "" "")))
+                (rd (if (fx= (at rh 0) 0) (run-after 60 rf "apple host drop discard" (list hb model-path "--threads" "2" "--drop-discard-mb" "40") "") (vec 0 "" ""))))
            (if (and (fx= (at ca 0) 0) (fx= (at cs 0) 0) (fx= (at rh 0) 0)
                     (fx= (at rf 0) 3) (s/contains (at rf 1) "[INCONCLUSIVE]")
                     (fx= (at rd 0) 3) (s/contains (at rd 1) "[INCONCLUSIVE]"))
