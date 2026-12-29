@@ -1,12 +1,13 @@
 ;;; tests/audio_rt/dsp/voice2_test.aln -- Wave 5 Slice 1 pure unit & 3-backend audit suite for:
 (import ml.math_pure :as mp)
+(import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt_test_helpers :only (first-fail rep-f))
 (import compiler.backend_helpers :only (check-backends))
 (import dsp.sample_helpers :only (sample-energy sample-list sample-vector vec-samples lists-near finite-p))
-(import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases region at0 near-abs))
+(import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases region poke poke-ints at0 near-abs))
 ;; The undelayed far-end waveform is also the source of the mic echo.
 (def- far-sample ((k i64)) -> f64
   (let ((t0 (f64/ (f64 k) 16000.0)))
@@ -160,9 +161,41 @@
          ;; The audio ports read out the previous 10 ms block.
          (lists-near (channel a 0) (rep-f 160 0.0 nil) 0.000001)
          (ramp-ok b x 8.0 8.03) (ramp-ok c x 8.03 8.03) (ramp-ok d x 8.03 8.06))))
+;; Round only the fixture's host storage, leaving all reference equations in f64.
+(def- rounds ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (cons (fe/f32-round (car xs)) (rounds (cdr xs)))))
+;; The evaluator requires a canonical f32 host image, including NaNs.
+(def- poke32 ((st sc/SchedState) (name str) (i i64) (xs (list f64))) -> sc/SchedState
+  (poke st name i (rounds xs)))
+;; A 10 ms speech frame contributes its bounded probability to the confidence denominator.
+;; Confidence advances by 10 ms, and the peak ring rotates only after its 400 ms holding interval.
+(def- agc-confidence ((rate i64) (fused bool) (prob f64) (clock i64) (cursor i64) (size i64)) -> bool
+  (let* ((p (kw5/agc2-standalone rate fused)) (n (fx/ rate 100))
+         (sp (cond ((not (f64= prob prob)) 0.0) ((f64< prob 0.0) 0.0) ((f64> prob 1.0) 1.0) (t prob)))
+         (speech (not (f64< sp (fe/f32-round 0.9)))) (rotate (and speech (fx> (fx+ clock 10) 400)))
+         (st0 (poke32 (start p rate) "agc_f" 1 (list 0.0 0.0)))
+         (st1 (poke-ints (poke-ints st0 "agc_i" 0 (list 100)) "agc_i" 1 (list cursor size clock 1)))
+         (o (sc/sched-process p st1 (list (rep-f n 0.1 nil) (rep-f n prob nil)) n))
+         (st (sc/schedout-state o)) (ints (region st "agc_i")))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK))
+         (near-abs (f64-vec-ref (region st "agc_f") 2) (if speech sp 0.0) 0.0000001)
+         (near-abs (f64-vec-ref ints 0) (if speech 90.0 100.0) 0.0000001)
+         (near-abs (f64-vec-ref ints 1) (f64 (if rotate (if (fx= cursor 3) 0 (fx+ cursor 1)) cursor)) 0.0000001)
+         (near-abs (f64-vec-ref ints 2) (f64 (if (and rotate (fx< size 4)) (fx+ size 1) size)) 0.0000001)
+         (near-abs (f64-vec-ref ints 3) (f64 (if rotate 0 (if speech (fx+ clock 10) clock))) 0.0000001)
+         (near-abs (f64-vec-ref ints 4) (if speech 0.0 1.0) 0.0000001))))
+;; Test the exact threshold, both sides of the peak deadline, full-ring wrap, and invalid speech probabilities.
+(def- confidence-profile ((rate i64) (fused bool)) -> bool
+  (and (agc-confidence rate fused 0.9 390 2 3) (agc-confidence rate fused 1.0 400 3 4)
+       (agc-confidence rate fused 2.0 400 2 3) (agc-confidence rate fused 0.899 400 2 3)
+       (agc-confidence rate fused -1.0 400 2 3) (agc-confidence rate fused (f64/ 0.0 0.0) 400 2 3)))
+;; Confidence timing and probability normalization are physical references independent of backend agreement.
+(def- t-agc-confidence () -> bool
+  (and (confidence-profile 16000 t) (confidence-profile 16000 nil)
+       (confidence-profile 32000 t) (confidence-profile 48000 nil)))
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)
+  (first-fail (list (t-agc-confidence) (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)
                     (t-agc2-overflow-recovery) (t-agc-slew)
                     (and (t-agc-downsample t) (t-agc-downsample nil))
                     (and (t-agc-ramp t) (t-agc-ramp nil))) 1))

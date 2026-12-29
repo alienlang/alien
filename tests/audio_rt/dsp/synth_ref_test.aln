@@ -10,12 +10,71 @@
 ;;; 5. The tape stage as two convolutions with 31 taps, around the waveshaper at the double rate, and its 15 frames of delay.
 ;;; 6. The shimmer delay between frames, with full feedback on a loud input. No feedback sample exceeds 0.92.
 ;;; 7. MPE voice stamps count up to 2^50 without a reset, and a release only ends the voice that it was stamped for.
+;;; 8. IR shorthand macros avoid variable capture and expand typed comparisons.
+;;; 9. Wavetable pitch, morph, ADSR and master level at parameter bounds and with NaN inputs.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
-(import audio_rt_test_helpers :only (first-fail))
+(import audio_rt_test_helpers :only (first-fail rep-f))
+(import audio_rt.sched :as sc)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.nodes_synth_p3 :as syn)
+(import audio_rt_ref_helpers :only (start poke run-block region first-sample near-abs))
 (import dsp.synth_ref_wave :only (t-fm t-wave))
 (import dsp.synth_ref_core :only (t-grains t-ladder))
 (import dsp.synth_ref_fx :only (t-shimmer t-shorthand-hygiene t-stamps t-tape))
 
+;; Round only the fixture's host storage, leaving all reference equations in f64.
+(def- rounds ((xs (list f64))) -> (list f64)
+  (if (null xs) nil (cons (fe/f32-round (car xs)) (rounds (cdr xs)))))
+;; The evaluator requires a canonical f32 host image, including NaNs.
+(def- poke32 ((st sc/SchedState) (name str) (i i64) (xs (list f64))) -> sc/SchedState
+  (poke st name i (rounds xs)))
+;; A bounded physical parameter, evaluated without consulting the program's parameter specs or tables.
+(def- bounded ((x f64) (lo f64) (hi f64) (fallback f64)) -> f64
+  (cond ((not (f64= x x)) fallback) ((f64< x lo) lo) ((f64> x hi) hi) (t x)))
+;; A constant 0.5 atlas makes interpolation exact and reduces stereo sums to 0.5 * envelope * master.
+;; The eight pan positions sum to four on each side; pitch and ADSR state are checked separately.
+(def- wave-boundary ((p sc/Program) (id i64) (raw f64) (stage i64) (e0 f64)) -> bool
+  (let* ((dt (if (fx= id 0) (bounded raw 0.0001 0.45 0.009166667) 0.03125))
+         (morph (if (fx= id 16) (bounded raw 0.0 7.0 0.0) 2.25))
+         (a (if (fx= id 17) (bounded raw 0.00001 1.0 0.005) 0.0625))
+         (d (if (fx= id 18) (bounded raw 0.00001 1.0 0.0005) 0.0078125))
+         (u
+           (cond
+             ((fx= id 19) (bounded raw 0.0 1.0 0.7))
+             ((fx= id 18) 0.0)
+             (t 0.375)))
+         (r (if (fx= id 20) (bounded raw 0.00001 1.0 0.0005) 0.015625))
+         (g (if (fx= id 21) (bounded raw 0.0 2.0 0.8) 0.7))
+         (e (case stage (1 a) (2 (if (f64> u (f64- e0 d)) u (f64- e0 d)))
+                       (3 u) (else (if (f64< (f64- e0 r) 0.0) 0.0 (f64- e0 r)))))
+         (sn (case stage (1 (if (not (f64< a 1.0)) 2 1))
+                        (2 (if (not (f64< u (f64- e0 d))) 3 2)) (3 3) (else (if (not (f64< 0.0 (f64- e0 r))) 0 4))))
+         (st0 (cdr (sc/sched-table-set p (start p 48000) 0 (rep-f 2048 0.5 nil))))
+         (st1 (poke32 (poke32 st0 "g_params" 0 (rep-f 8 0.03125 nil)) "g_params" 8 (rep-f 8 (if (fx= stage 4) 0.0 1.0) nil)))
+         (st2 (poke32 (poke32 (poke32 st1 "g_params" 16 (list 2.25 0.0625 0.0078125 u 0.015625 0.7))
+                         "wt_env" 0 (rep-f 8 e0 nil)) "wt_stg" 0 (rep-f 8 (f64 stage) nil)))
+         (o (run-block p (poke32 st2 "g_params" id (list raw)) nil 1))
+         (st (sc/schedout-state o)))
+    (and (near-abs (first-sample o 0) (f64* (f64* 0.5 e) g) 0.0000002)
+         (near-abs (first-sample o 1) (f64* (f64* 0.5 e) g) 0.0000002)
+         (near-abs (f64-vec-ref (region st "wt_ph") 0) dt 0.00000005)
+         (near-abs (f64-vec-ref (region st "wt_env") 0) e 0.0000001)
+         (near-abs (f64-vec-ref (region st "wt_stg") 0) (f64 sn) 0.0000001)
+         (near-abs (f64-vec-ref (region st "wt_mst") 0) morph 0.0000001))))
+;; Isolate every pitch, morph, envelope and master boundary in one frame, including release with the gate off.
+(def- wave-boundaries ((p sc/Program) (ids (list i64))) -> bool
+  (or (null ids)
+      (let* ((id (car ids)) (stage (case id (18 2) (19 3) (20 4) (else 1)))
+             (e0 (if (fx= stage 1) 0.0 1.0)))
+        (and (wave-boundary p id -100.0 stage e0) (wave-boundary p id 100.0 stage e0)
+             (wave-boundary p id (f64/ 0.0 0.0) stage e0)
+             ;; Exercise decay and release below the floor as well as exactly at it.
+             (if (or (fx= stage 2) (fx= stage 4)) (wave-boundary p id 100.0 stage 0.8) t)
+             (wave-boundaries p (cdr ids))))))
+;; The fixture has no production table reads and covers both fused and unfused arithmetic.
+(def- t-wave-boundaries () -> bool
+  (let ((ids (list 0 16 17 18 19 20 21)))
+    (and (wave-boundaries (syn/wt-synth-program t) ids) (wave-boundaries (syn/wt-synth-program nil) ids))))
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-wave) (t-fm) (t-grains) (t-ladder) (t-tape) (t-shimmer) (t-stamps) (t-shorthand-hygiene)) 1))
+(def main () -> i64 (first-fail (list (t-wave) (t-fm) (t-grains) (t-ladder) (t-tape) (t-shimmer) (t-stamps) (t-shorthand-hygiene) (t-wave-boundaries)) 1))
