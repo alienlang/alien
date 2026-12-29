@@ -8,7 +8,9 @@
   (import kernels_pack :as kp)
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
-  (export run-matrix run-sanitized run-ubsan-trap run-khv1-negatives run-aarch64 run-archive-vectors run-wasm write-nan-records run-nan-records run-hostile-native fresh-run-dir run-valgrind-kernels make-inputs)
+  (export HarnessInputs run-native run-native-negatives run-hostile-native run-sanitized run-ubsan-trap run-ubsan-mutant run-archive-vectors
+          run-aarch64 run-aarch64-ubsan run-wasm run-valgrind-kernels make-inputs
+          make-path-p native-skip archive-skip a64-skip wasm-skip relaxed-skip)
 
   ;; Sources for the native, freestanding and Wasm harness builds.
   (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str) (math-simd str) (numerics str))
@@ -83,24 +85,30 @@
               2))))))))
                  1)))))
 
-  ;; The native compile matrix of one compiler, or a SKIP line when it is absent (or, for gcc, when it is really
-  ;; clang, as on Apple platforms).
-  (def run-matrix ((inputs HarnessInputs) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  ;; Why there is no native build of compiler name, or "": it is absent or, for gcc, really clang, as on Apple platforms.
+  (def native-skip ((name str)) -> str (!fs-ro !exec)
     (let ((cc (sh/sys-which name)))
       (cond
-        ((null cc) (tc/skip (cat "bit-exact kernels " (cat name (cat ": " (cat name " not found"))))))
+        ((null cc) (cat name " not found"))
         ((and (equal name "gcc") (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang"))
-         (tc/skip "bit-exact kernels gcc: gcc is clang here (Apple), already covered by the clang matrix"))
-        (t (run-opts inputs cc name opts dir vec-path)))))
+         "gcc is clang here (Apple), already covered by the clang builds")
+        (t ""))))
 
-  ;; One native build per optimization level, run for every tier this host's CPU supports.
-  (def- run-opts ((inputs HarnessInputs) (cc str) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (if (null opts)
-      0
-      (let* ((tag (cat name (car opts)))
-             (bin (cat dir (cat "/harness-" tag)))
-             (c (build-harness inputs cc (list (car opts)) dir bin)))
-        (fx+ (run-native-tiers tag c bin vec-path (tc/native-tiers)) (run-opts inputs cc name (cdr opts) dir vec-path)))))
+  ;; One native build of compiler name at optimization level opt, run for every tier this host's CPU supports, or a SKIP
+  ;; line with the reason of native-skip.
+  (def run-native ((inputs HarnessInputs) (name str) (opt str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((why (native-skip name)) (tag (cat name opt)) (bin (cat dir "/harness-" name opt)))
+      (if (equal why "")
+        (run-native-tiers tag (build-harness inputs (or (sh/sys-which name) name) (list opt) dir bin) bin vec-path (tc/native-tiers))
+        (tc/skip (cat "bit-exact kernels " tag ": " why)))))
+
+  ;; The malformed files and the signaling NaN records on the -O2 harness that run-native built in dir.
+  (def run-native-negatives ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (not (equal (native-skip name) ""))
+      (tc/skip "harness negative cases: no C compiler (clang, gcc) found")
+      (let ((prefix (list (cat dir "/harness-" name "-O2"))))
+        (fx+ (run-khv1-negatives prefix nil "native harness" (kp/emit-bad-khv1 dir))
+             (run-nan-records prefix nil "native harness" dir)))))
 
   ;; Run one native harness for each tier.
   (def- run-native-tiers ((tag str) (c (vec any)) (bin str) (vec-path (pair str str)) (tiers (list str))) -> i64 (!io
@@ -122,10 +130,17 @@
                                                            "-fno-sanitize-recover=all") dir bin)
                             bin vec-path (tc/native-tiers))))))
 
-  ;; That mutant under trapping UBSan has to trap. Routing the quantizer around the typed C call
-  ;; would let it pass every record, because nothing else looks at the implementation type. Clang traps
-  ;; with ud1 on x86-64 (SIGILL, exit 132) and with brk on AArch64 (SIGTRAP, exit 133).
-  (def- run-ubsan-mutant ((inputs HarnessInputs) (cl str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  ;; A quantizer with the wrong return type has to trap under trapping UBSan. Routing the quantizer around the typed C
+  ;; call would let it pass every record, because nothing else looks at the implementation type.
+  (def run-ubsan-mutant ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cl (sh/sys-which "clang")))
+      (if (null cl)
+        (tc/skip "bit-exact kernels trapping UBSan wrong-return canary: clang not found")
+        (check-ubsan-mutant inputs cl dir vec-path))))
+
+  ;; Build and run the mutant of run-ubsan-mutant. Clang traps with ud1 on x86-64 (SIGILL, exit 132) and with brk on
+  ;; AArch64 (SIGTRAP, exit 133).
+  (def- check-ubsan-mutant ((inputs HarnessInputs) (cl str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
     (let* ((bin (cat dir "/harness-ubsan-mutant"))
            (c (build-harness inputs cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                              "-DAMPK_TEST_WRONG_QUANT_RETURN") dir bin)))
@@ -148,7 +163,7 @@
                                  (build-harness inputs cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                                 dir bin)
                                  bin vec-path (tc/native-tiers))
-               (fx+ (run-nan-records (list bin) nil "trapping UBSan harness" dir) (run-ubsan-mutant inputs cl dir vec-path)))))))
+               (run-nan-records (list bin) nil "trapping UBSan harness" dir))))))
 
   ;; Run the KHV1 binary harness (argv prefix + path + tail) on each malformed KHV1 file; must exit 2
   ;; with exact expected stderr. Returns failure count.
@@ -167,7 +182,7 @@
         (fx+ (if ok 0 1) (run-khv1-negatives-loop prefix tail tag (cdr cases))))))
 
   ;; Run all malformed KHV1 canaries under one target prefix and emit one summary PASS line on 0 failures.
-  (def run-khv1-negatives ((prefix (list str)) (tail (list str)) (tag str)
+  (def- run-khv1-negatives ((prefix (list str)) (tail (list str)) (tag str)
                             (cases (list (pair str (pair str str))))) -> i64 (!io !exec)
     (let ((f (run-khv1-negatives-loop prefix tail tag cases)))
       (if (fx= f 0)
@@ -178,14 +193,19 @@
   ;; Records whose operand or result is a signaling NaN, 0x7F802000, and for the results the same records with the quiet NaN
   ;; that a conversion through f64 would make of it. A build must accept every record of the first file and refuse every
   ;; record of the second.
-  (def write-nan-records ((dir str)) -> i64 (!io !fs)
+  (def- write-nan-records ((dir str)) -> i64 (!io !fs)
     (fx+ (kp/pack-kernel-lines (list "H2F 7c01 7f802000" "MAX 7f802000 3f800000 7f802000" "MIN 7f802000 3f800000 7f802000"
                                      "F2H 7f802000 7e00") (cat dir "/nan-right.bin"))
          (kp/pack-kernel-lines (list "H2F 7c01 7fc02000" "MAX 7f802000 3f800000 7fc02000" "MIN 7f802000 3f800000 7fc02000")
                                (cat dir "/nan-wrong.bin"))))
 
-  ;; Run both files of write-nan-records through one harness (argv prefix, then the file, then tail); 0 on success.
-  (def run-nan-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !exec)
+  ;; Write both files of write-nan-records into dir and run them through one harness (argv prefix, then the file, then
+  ;; tail); 0 on success.
+  (def- run-nan-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !fs !exec)
+    (if (fx= (write-nan-records dir) 0) (check-nan-records prefix tail tag dir) 1))
+
+  ;; run-nan-records once the files exist.
+  (def- check-nan-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !exec)
     (let* ((right (append prefix (cons (cat dir "/nan-right.bin") tail)))
            (wrong (append prefix (cons (cat dir "/nan-wrong.bin") tail)))
            (r (if (tc/wasm-harness-argv-p right) (tc/wasm-exec right) (sh/exec-cmd right "")))
@@ -248,45 +268,49 @@
       (fx+ (run-built (cat (car tiers) (cat " tier aarch64 " label)) c pre vec-path (cons (car tiers) post))
            (run-a64-tiers label c pre vec-path (cdr tiers) post))))
 
-  ;; The scalar, NEON and DotProd tiers on AArch64 under qemu-aarch64 (-cpu max) at each optimization level, once
-  ;; more at -O2 with a hostile caller environment, and at -O2 on the named CPU models (scalar and NEON on
-  ;; cortex-a53, DotProd on cortex-a76), where an instruction outside a tier's features traps; or SKIP lines.
-  (def run-aarch64 ((inputs HarnessInputs) (opts (list str)) (dir str) (vec-path (pair str str))
-                     (bad-cases (list (pair str (pair str str))))) -> i64 (!io !fs !fs-ro !exec)
+  ;; The tools of the AArch64 runs as #(clang ld.lld qemu-aarch64 reason), where reason is "" when none is missing.
+  (def- a64-tools () -> (tuple str str str str) (!fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
-      (cond
-        ((null cl) (tc/skip "bit-exact kernels AArch64: clang not found"))
-        ((null lld) (tc/skip "bit-exact kernels AArch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
-        ((null qemu) (tc/skip "bit-exact kernels AArch64: qemu-aarch64 not found"))
-        (t (let ((bin (cat dir "/harness-a64-O2")))
-             (fx+ (fx+ (run-a64-opts inputs cl lld qemu opts dir vec-path)
-                       (fx+ (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") (list qemu "-cpu" "max"
-                           bin) vec-path
-                                           (a64-tiers) (list "--hostile"))
-                            (fx+ (run-khv1-negatives (list qemu "-cpu" "max" bin) nil "aarch64 qemu harness" bad-cases)
-                                 (run-nan-records (list qemu "-cpu" "max" bin) nil "aarch64 qemu harness" dir))))
-                  (fx+ (fx+ (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu"
-                      "cortex-a53" bin)
-                                           vec-path (list "scalar" "neon") nil)
-                            (let ((ub (cat dir "/harness-a64-ubsan")))
-                              (run-a64-tiers "clang trapping UBSan" (build-a64-with inputs cl lld (list "-O1"
-                                  "-fsanitize=undefined"
-                                    "-fsanitize-trap=undefined") ub)
-                                             (list qemu "-cpu" "max" ub) vec-path (a64-tiers) nil)))
-                       (run-a64-tiers "clang-O2 on cortex-a76 (DotProd, no I8MM)" (vec 0 "" "") (list qemu "-cpu"
-                           "cortex-a76" bin)
-                                      vec-path (list "dotprod") nil))))))))
+      (vec (or cl "") (or lld "") (or qemu "")
+           (cond ((null cl) "clang not found")
+                 ((null lld) "ld.lld not found (set LLD or put ld.lld on PATH)")
+                 ((null qemu) "qemu-aarch64 not found")
+                 (t "")))))
 
-  ;; One AArch64 build and qemu run per optimization level.
-  (def- run-a64-opts ((inputs HarnessInputs) (cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs
-      !fs-ro !exec)
-    (if (null opts)
-      0
-      (let ((bin (cat dir (cat "/harness-a64" (car opts)))))
-        (fx+ (run-a64-tiers (cat "clang" (car opts)) (build-a64 inputs cl lld (car opts) bin) (list qemu "-cpu" "max" bin)
-            vec-path
+  ;; The missing tool of the AArch64 runs, or "".
+  (def a64-skip () -> str (!fs-ro !exec) (at (a64-tools) 3))
+
+  ;; Every AArch64 tier under qemu-aarch64 (-cpu max) at one optimization level, or a SKIP line. -O2 adds
+  ;; run-aarch64-extras.
+  (def run-aarch64 ((inputs HarnessInputs) (opt str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ts (a64-tools)) (qemu (at ts 2)) (bin (cat dir "/harness-a64" opt)))
+      (if (not (equal (at ts 3) ""))
+        (tc/skip (cat "bit-exact kernels AArch64 clang" opt ": " (at ts 3)))
+        (fx+ (run-a64-tiers (cat "clang" opt) (build-a64 inputs (at ts 0) (at ts 1) opt bin) (list qemu "-cpu" "max" bin) vec-path
                             (a64-tiers) nil)
-             (run-a64-opts inputs cl lld qemu (cdr opts) dir vec-path)))))
+             (if (equal opt "-O2") (run-aarch64-extras qemu bin dir vec-path) 0)))))
+
+  ;; The -O2 AArch64 harness once more with a hostile caller environment, on the malformed and NaN records, and on the
+  ;; named CPU models (scalar and NEON on cortex-a53, DotProd on cortex-a76), where an instruction outside a tier's
+  ;; features traps.
+  (def- run-aarch64-extras ((qemu str) (bin str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !exec)
+    (let ((pre (list qemu "-cpu" "max" bin)))
+      (+ (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") pre vec-path (a64-tiers) (list "--hostile"))
+         (run-khv1-negatives pre nil "aarch64 qemu harness" (kp/emit-bad-khv1 dir))
+         (run-nan-records pre nil "aarch64 qemu harness" dir)
+         (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu" "cortex-a53" bin) vec-path
+                        (list "scalar" "neon") nil)
+         (run-a64-tiers "clang-O2 on cortex-a76 (DotProd, no I8MM)" (vec 0 "" "") (list qemu "-cpu" "cortex-a76" bin) vec-path
+                        (list "dotprod") nil))))
+
+  ;; Every AArch64 tier under qemu-aarch64 with trapping UBSan, or a SKIP line.
+  (def run-aarch64-ubsan ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((ts (a64-tools)) (bin (cat dir "/harness-a64-ubsan")))
+      (if (not (equal (at ts 3) ""))
+        (tc/skip (cat "bit-exact kernels AArch64 trapping UBSan: " (at ts 3)))
+        (run-a64-tiers "clang trapping UBSan"
+                       (build-a64-with inputs (at ts 0) (at ts 1) (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") bin)
+                       (list (at ts 2) "-cpu" "max" bin) vec-path (a64-tiers) nil))))
 
   ;; Resolve the C compiler make would invoke from $CC (default "cc"), accepting both bare names on PATH and
   ;; explicit paths containing "/".
@@ -296,25 +320,47 @@
            (cmd (if (pairp ws) (car ws) "cc")))
       (if (s/contains cmd "/") (if (sh/exec-p cmd) cmd nil) (sh/which cmd))))
 
+  ;; Why libampk.a cannot be built and linked here, or "".
+  (def archive-skip () -> str (!fs-ro !exec)
+    (if (or (null (sh/which "make")) (null (resolve-cc)) (null (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+      "make or a C compiler not found" ""))
+
+  ;; Whether make and the shell of its recipes take path as one plain word. Make splits its targets at blanks, so a path with
+  ;; one makes it build in two other places, one of them relative to the checkout.
+  (def make-path-p ((path str)) -> bool
+    (and (s/starts-with path "/") (plain-from path 1)))
+
+  ;; Whether every byte of path from i on is a letter, a digit or one of + - . / @ _
+  (def- plain-from ((path str) (i i64)) -> bool
+    (or (fx= i (len path))
+        (let ((b (byte path i)))
+          (and (or (and (fx>= b 45) (fx<= b 57)) (and (fx>= b 64) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 43) (fx= b 95))
+               (plain-from path (fx+ i 1))))))
+
+  ;; Build the shipped libampk.a in lib-dir. Make must not get a path that it would misread, and must not rebuild the
+  ;; toolchain in build/, which the other workers are running.
+  (def- make-archive ((lib-dir str)) -> (vec any) (!fs-ro !exec)
+    (if (not (make-path-p lib-dir)) (vec 2 "" (cat "make cannot build in " lib-dir))
+      (sh/exec-cmd (list (or (sh/which "make") "make") "-s" "-o" "build/alien" "-o" "build/alien-run" "-o" "build/alien-ir-verify"
+                         (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")))
+
   ;; Replay vector file through shipped libampk.a (built with CC) across every native tier; returns failure count.
   (def run-archive-vectors ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-    (let ((mk (sh/which "make")) (cc (resolve-cc)) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
-      (cond
-        ((or (null mk) (null cc) (null cl)) (tc/skip
-            "bit-exact kernels through libampk.a: make or a C compiler not found"))
-        (t (let* ((lib-dir (cat dir "/archive"))
-                  (al-o (cat dir "/rt-kh-host.o"))
-                  (ca (ensure-kh-aln-obj inputs (tc/host-alien-target) al-o))
-                  (b (if (fx= (at ca 0) 0) (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")
-                      ca))
-                  (bin (cat dir "/harness-archive"))
-                  (tail (append (list al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir) (cat lib-dir "/libampk.a")) (append (tc/host-link-libs) (list "-lm" "-o"
-                      bin))))
-                  (c (if (fx= (at b 0) 0)
-                       (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2")
-                                    (append (tc/host-isa nil) (append (bridge-inputs inputs (tc/host-alien-target) dir) tail))))) "")
-                       b)))
-             (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers)))))))
+    (let ((why (archive-skip)))
+      (if (not (equal why "")) (tc/skip (cat "bit-exact kernels through libampk.a: " why))
+        (let* ((lib-dir (cat dir "/archive"))
+               (al-o (cat dir "/rt-kh-host.o"))
+               (ca (ensure-kh-aln-obj inputs (tc/host-alien-target) al-o))
+               (b (if (fx= (at ca 0) 0) (make-archive lib-dir) ca))
+               (bin (cat dir "/harness-archive"))
+               (tail (append (list al-o (tc/fenv-obj (HarnessInputs-fenv inputs) (tc/host-alien-target) dir) (cat lib-dir "/libampk.a"))
+                             (tc/host-link-libs) (list "-lm" "-o" bin)))
+               (c (if (fx= (at b 0) 0)
+                    (sh/exec-cmd (cons (or (sh/sys-which "clang") (sh/sys-which "gcc"))
+                                       (append (tc/base-flags) (list "-O2") (tc/host-isa nil)
+                                               (bridge-inputs inputs (tc/host-alien-target) dir) tail)) "")
+                    b)))
+          (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers))))))
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
   (def- wasm-srcs ((dir str)) -> (list str) !fs
@@ -405,55 +451,55 @@
                     1))))
         (fx+ f (run-wasm-kh-replays inputs (cdr engines) wasm aw vec-file)))))
 
-  ;; Scalar, SIMD128 and Relaxed-SIMD tiers compiled to wasm32 over every vector record, under node and bun.
-  (def run-wasm ((inputs HarnessInputs) (opts (list str)) (dir str) (vec-path (pair str str))
-                  (bad-cases (list (pair str (pair str str))))) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+  ;; The missing tool of the wasm32 builds, or "". dir takes a probe file.
+  (def wasm-skip ((dir str)) -> str (!io !fs !fs-ro !exec)
+    (cond ((null (tc/find-wasm-clang dir)) "no clang that targets wasm32 (set WASM_CC)")
+          ((null (tc/find-wasm-ld)) "wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")
+          (t "")))
+
+  ;; Why engine eng cannot run the relaxed tier, or "". dir takes a probe file.
+  (def relaxed-skip ((inputs HarnessInputs) (eng str) (dir str)) -> str (!io !fs !exec)
+    (if (engine-supports-relaxed inputs eng (cat dir "/any.wasm")) ""
+      "engine lacks WebAssembly relaxed SIMD (probe + artifact cleanly rejected)"))
+
+  ;; One tier (scalar, wasm_simd128 or wasm_relaxed) compiled to wasm32 at one optimization level, over every vector
+  ;; record under node and bun. The SIMD128 -O2 build adds run-wasm-extras and names the engines that are missing.
+  (def run-wasm ((inputs HarnessInputs) (tier str) (opt str) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (label (cat "bit-exact kernels wasm32 " tier " clang" opt)))
       (cond
-        ((null cl) (tc/skip "bit-exact kernels wasm32: no clang that targets wasm32 (set WASM_CC)"))
-        ((null ld) (tc/skip "bit-exact kernels wasm32: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
-        (t (let* ((aw (cat dir "/rt-kh-wasm.wasm"))
+        ((or (null cl) (null ld)) (tc/skip (cat label ": " (wasm-skip dir))))
+        (t (let* ((nd (sh/which "node")) (bn (sh/which "bun"))
+                  (engs (append (if (null nd) nil (list nd)) (if (null bn) nil (list bn))))
+                  (main (and (equal tier "wasm_simd128") (equal opt "-O2")))
+                  (relaxed (equal tier "wasm_relaxed"))
+                  (aw (cat dir "/rt-kh-wasm.wasm"))
+                  (wasm (cat dir "/harness-" tier opt ".wasm"))
                   (ca (sh/exec-cmd (list "build/alien" "--target" "wasm32-web" "--lib" "--wasm-import-memory"
                                          "--wasm-min-pages" "128" "--lib-dir" "lib" "-O2" "--strict-types"
                                          "--verify-ir" "--caps" "ffi" "--file" (HarnessInputs-wasm-aln inputs)
                                          "--out-obj" aw) ""))
-                  (engs (append (if (null nd) nil (list nd)) (if (null bn) nil (list bn))))
-                  (f-sk (fx+ (if (null nd) (tc/skip "bit-exact kernels wasm32 under node: node not found") 0)
-                             (if (null bn) (tc/skip "bit-exact kernels wasm32 under bun: bun not found") 0))))
-             (if (not (fx= (at ca 0) 0))
-               (progn (print-err (cat "[FAIL] bit-exact kernels wasm32 alien compile: " (at ca 2))) 1)
-               (let* ((f-op (run-wasm-opts inputs cl ld engs aw opts dir vec-path))
-                      (w-s2 (cat dir "/harness-simd128-O2.wasm"))
-                      (f-rp (if (fx= (tc/fails-of f-op) 0) (run-wasm-kh-replays inputs engs w-s2 aw (car vec-path)) 0))
-                      (neg-eng (if (pairp engs) (car engs) nil))
-                      (f-ng (if (null neg-eng)
-                              0
-                              (let ((pre (list neg-eng (HarnessInputs-wasm-driver inputs) "--dual" w-s2 aw)) (post (list "wasm_simd128")))
-                                (fx+ (run-khv1-negatives pre post "wasm32 simd128 harness" bad-cases)
-                                     (run-nan-records pre post "wasm32 simd128 harness" dir))))))
-                 (fx+ (fx+ f-sk f-op) (fx+ f-rp f-ng)))))))))
+                  (c (if (fx= (at ca 0) 0)
+                       (build-wasm-var inputs cl ld opt tier (if (equal tier "scalar") nil (list "-msimd128")) relaxed dir wasm)
+                       ca))
+                  (missing (cond
+                             (main (fx+ (if (null nd) (tc/skip "bit-exact kernels wasm32 under node: node not found") 0)
+                                        (if (null bn) (tc/skip "bit-exact kernels wasm32 under bun: bun not found") 0)))
+                             ((null engs) (tc/skip (cat label ": neither node nor bun found")))
+                             (t 0)))
+                  (r (if (fx= (at c 0) 0)
+                       (run-engines inputs tier (cat "clang" opt) c engs aw wasm vec-path
+                                    (if (equal tier "scalar") nil (list tier)) relaxed)
+                       (progn (print-err (cat "[FAIL] wasm32 " tier " build clang" opt ": " (at c 2))) 1))))
+             (+ missing r (if (and main (fx= (tc/fails-of r) 0)) (run-wasm-extras inputs engs wasm aw dir (car vec-path)) 0)))))))
 
-  ;; One wasm32 build per level across scalar, wasm_simd128 and wasm_relaxed, run under available engines.
-  (def- run-wasm-opts ((inputs HarnessInputs) (cl str) (ld str) (engines (list str)) (aw str) (opts (list str)) (dir str) (vec-path (pair str
-      str))) -> i64 (!io !fs !fs-ro !exec)
-    (if (null opts)
-      0
-      (let* ((opt (car opts))
-             (ws (cat dir (cat "/harness-scalar" (cat opt ".wasm"))))
-             (wv (cat dir (cat "/harness-simd128" (cat opt ".wasm"))))
-             (wr (cat dir (cat "/harness-relaxed" (cat opt ".wasm"))))
-             (cs (build-wasm-var inputs cl ld opt "sc" nil nil dir ws))
-             (cv (build-wasm-var inputs cl ld opt "sm" (list "-msimd128") nil dir wv))
-             (cr (build-wasm-var inputs cl ld opt "rx" (list "-msimd128") t dir wr))
-             (fs (if (fx= (at cs 0) 0) (run-engines inputs "scalar" (cat "clang" opt) cs engines aw ws vec-path nil nil)
-                   (progn (print-err (cat "[FAIL] wasm32 scalar build clang" (cat opt (cat ": " (at cs 2))))) 1)))
-             (fv (if (fx= (at cv 0) 0) (run-engines inputs "wasm_simd128" (cat "clang" opt) cv engines aw wv vec-path (list
-                 "wasm_simd128") nil)
-                   (progn (print-err (cat "[FAIL] wasm32 simd128 build clang" (cat opt (cat ": " (at cv 2))))) 1)))
-             (fr (if (fx= (at cr 0) 0) (run-engines inputs "wasm_relaxed" (cat "clang" opt) cr engines aw wr vec-path (list
-                 "wasm_relaxed") t)
-                   (progn (print-err (cat "[FAIL] wasm32 relaxed build clang" (cat opt (cat ": " (at cr 2))))) 1))))
-        (fx+ (fx+ fs (fx+ fv fr)) (run-wasm-opts inputs cl ld engines aw (cdr opts) dir vec-path)))))
+  ;; The 15 replays under each engine, and the malformed and NaN records under the first one.
+  (def- run-wasm-extras ((inputs HarnessInputs) (engs (list str)) (wasm str) (aw str) (dir str) (vec-file str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (if (null engs) 0
+      (let ((pre (list (car engs) (HarnessInputs-wasm-driver inputs) "--dual" wasm aw)) (post (list "wasm_simd128")))
+        (+ (run-wasm-kh-replays inputs engs wasm aw vec-file)
+           (run-khv1-negatives pre post "wasm32 simd128 harness" (kp/emit-bad-khv1 dir))
+           (run-nan-records pre post "wasm32 simd128 harness" dir)))))
 
   ;; Run one wasm32 harness under each engine (for relaxed modules, skips engines that reject relaxed SIMD cleanly).
   (def- run-engines ((inputs HarnessInputs) (tier str) (label str) (c (vec any)) (engines (list str)) (aw str) (wasm str)
@@ -463,11 +509,11 @@
       (let* ((eng (car engines))
              (ename (sh/basename eng))
              (full-lbl (cat tier (cat " tier wasm32 " (cat label (cat " under " ename)))))
-             (r0 (if (and relaxed (not (engine-supports-relaxed inputs eng wasm)))
+             (why (if relaxed (relaxed-skip inputs eng (sh/dirname wasm)) ""))
+             (r0 (if (not (equal why ""))
                    (let ((chk (sh/exec-cmd (list eng (HarnessInputs-wasm-driver inputs) "--validate" wasm) "")))
                      (if (fx= (at chk 0) 3)
-                       (tc/skip (cat full-lbl
-                           ": engine lacks WebAssembly relaxed SIMD (probe + artifact cleanly rejected)"))
+                       (tc/skip (cat full-lbl ": " why))
                        (progn (print-err (cat "[FAIL] " (cat full-lbl ": expected WebAssembly.validate rejection"))) 1)))
                    (run-built full-lbl c (list eng (HarnessInputs-wasm-driver inputs) "--dual" wasm aw) vec-path tail))))
         (fx+ r0 (run-engines inputs tier label c (cdr engines) aw wasm vec-path tail relaxed)))))
@@ -475,19 +521,17 @@
   ;; The native -O2 harness of the first available compiler, rerun with a hostile caller environment for every
   ;; native tier; on an AArch64 host whose CPU lacks DotProd, the native DotProd runs are an explicit skip.
   (def run-hostile-native ((dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
-    (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
-          (tiers (tc/native-tiers)))
-      (fx+ (cond
-             ((not (has-tier tiers "neon")) 0)
-             ((fx= (tc/host-dotprod) -1) (tc/skip
-                 "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
-             ((fx= (tc/host-dotprod) 0) (tc/skip
-                 "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
-             (t 0))
-           (if (null cc)
-             (tc/skip "bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found")
-             (run-hostile-tiers (sh/basename cc) (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2"))) vec-path
-                 tiers)))))
+    (let ((name (if (null (sh/sys-which "clang")) "gcc" "clang")) (tiers (tc/native-tiers)))
+      (if (not (equal (native-skip name) ""))
+        (tc/skip "bit-exact kernels, hostile caller environment: no C compiler (clang, gcc) found")
+        (fx+ (cond
+               ((not (has-tier tiers "neon")) 0)
+               ((fx= (tc/host-dotprod) -1) (tc/skip
+                   "bit-exact kernels, dotprod tier natively: the DotProd probe is unavailable"))
+               ((fx= (tc/host-dotprod) 0) (tc/skip
+                   "bit-exact kernels, dotprod tier natively: this CPU lacks DotProd (qemu-aarch64 covers it)"))
+               (t 0))
+             (run-hostile-tiers name (cat dir "/harness-" name "-O2") vec-path tiers)))))
 
   ;; True when tier t is in the list.
   (def- has-tier ((ts (list str)) (t0 str)) -> bool
@@ -503,7 +547,7 @@
 
   ;; A fresh private mktemp child of base for this invocation only, so the Alien .o compiled once per target
   ;; below is shared only within this run and never reused from an earlier run in a persistent scratch directory.
-  (def fresh-run-dir ((base str)) -> str (!fs !exec)
+  (def- fresh-run-dir ((base str)) -> str (!fs !exec)
     (let ((rd (sh/resolve-scratch-dir base "run")))
       (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 

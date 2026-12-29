@@ -20,7 +20,8 @@
   (import sh :as sh)
   (import str :as s)
   (import mlm_test_common :as tc)
-  (export leg-jobs leg-dir run-legs fold-legs fold-leg add-counts leg-extra leg-count leg-of finish-leg slice-of)
+  (export leg-jobs leg-dir run-legs fold-legs fold-leg add-counts leg-extra leg-count leg-of finish-leg slice-of
+          self-test-parts part-skip part-passes one-of-problem part-problem part-argv)
 
   ;; Decode an unsigned decimal field only if it fits the fixnum operations used by the pool.
   (def- parse-count ((raw str)) -> (? i64)
@@ -234,4 +235,58 @@
   (def- echo ((lines (list str)) (err bool)) -> bool !io
     (if (null lines)
       t
-      (progn (if err (print-err (car lines)) (print (car lines))) (echo (cdr lines) err)))))
+      (progn (if err (print-err (car lines)) (print (car lines))) (echo (cdr lines) err))))
+
+  ;; ---- Self-test ----
+
+  ;; The parts of test_leg_pool.aln, each with the checks that it may report, of which it reports one. Every part is one
+  ;; worker of a suite pool, so the job budget of the caller bounds how many run at once. A slowed start has two good ends:
+  ;; on a slow host the leg can start before the interrupt arrives, and then its sleep must be gone.
+  (def self-test-parts () -> (list (pair str (list str)))
+    (list (cons "slow-start" (list "slowed session start killed by SIGINT before setsid"
+                                   "slowed session start: leg entered, recorded sleep is gone"))
+          (cons "orphan" (list "background child after normal exit is reaped"))
+          (cons "no-setsid" (list "no-setsid parent check (minimal PATH fallback)"))
+          (cons "cancel" (list "outside cancellation ends the leg tree"))
+          (cons "timeout" (list "timed-out and killed legs fail closed with no leftover sleep"))
+          (cons "markers" (list "malformed markers and crashed children fail closed"))))
+
+  ;; Why this host cannot run a part, or "".
+  (def part-skip ((part str)) -> str (!fs-ro !exec)
+    (cond
+      ((null (sh/find-timeout)) (cat "ml_mobile leg pool self-test: " part " (timeout or gtimeout not found)"))
+      ((and (equal part "slow-start") (not (sh/exec-p "/usr/bin/setsid")))
+       "ml_mobile leg pool self-test: slowed session start (no system setsid)")
+      (t "")))
+
+  ;; The verdict lines with which a part may pass.
+  (def part-passes ((part str)) -> (list str)
+    (pass-lines (checks-of (self-test-parts) part)))
+
+  ;; The checks of a part.
+  (def- checks-of ((parts (list (pair str (list str)))) (part str)) -> (list str)
+    (cond ((null parts) (error (cat "no leg pool self-test part " part)))
+          ((equal (car (car parts)) part) (cdr (car parts)))
+          (t (checks-of (cdr parts) part))))
+
+  ;; The passing verdict line of each check.
+  (def- pass-lines ((checks (list str))) -> (list str)
+    (if (null checks) nil (cons (cat "[PASS] ml_mobile leg pool self-test: " (car checks)) (pass-lines (cdr checks)))))
+
+  ;; "" when lines is one line and equals one of wants, else what is wrong.
+  (def one-of-problem ((wants (list str)) (lines (list str))) -> str
+    (cond
+      ((null lines) (cat "reported no result for: " (string-join wants " or ")))
+      ((not (member (car lines) wants)) (cat "reported an unexpected result: " (car lines)))
+      ((pairp (cdr lines)) (cat "reported an unexpected result: " (cadr lines)))
+      (t "")))
+
+  ;; What is wrong with the verdict lines of a part, or "". This process looks for the tools of the part itself, so the
+  ;; part must skip exactly when one is missing here.
+  (def part-problem ((part str) (lines (list str))) -> str (!fs-ro !exec)
+    (let ((why (part-skip part)))
+      (one-of-problem (if (equal why "") (part-passes part) (list (cat "[SKIP] " why))) lines)))
+
+  ;; The command of the suite pool worker id that runs a part of script, with at most jobs legs at a time.
+  (def part-argv ((script str) (root str) (id str) (part str) (jobs i64)) -> (list str)
+    (list "/usr/bin/env" (cat "MLM_LEG_JOBS=" (str jobs)) "build/alien-run" "--lib-dir" "lib" script "--part" script root id part)))
