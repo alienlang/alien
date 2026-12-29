@@ -1,0 +1,76 @@
+(module native.aaudio_host_leaf_sdk
+  (import sh :as sh)
+  (import str :as s)
+  (export field ops-fields info-fields sdk-header adapter-command)
+
+  ;; The fake SDK's own types. The driver exports plain pointers and 32-bit integers.
+  (def- sdk-types () -> str
+    "typedef struct AAudioStreamBuilder AAudioStreamBuilder;
+typedef struct AAudioStream AAudioStream;
+typedef int32_t aaudio_result_t, aaudio_data_callback_result_t, aaudio_stream_state_t, aaudio_sharing_mode_t;
+typedef aaudio_data_callback_result_t (*AAudioStream_dataCallback)(AAudioStream *, void *, void *, int32_t);
+typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result_t);
+")
+
+  ;; Public NDK values that the adapter uses or asserts.
+  (def- sdk-constants () -> (list (pair str i64))
+    (list (cons "CALLBACK_RESULT_CONTINUE" 0) (cons "CALLBACK_RESULT_STOP" 1)
+          (cons "OK" 0) (cons "ERROR_UNAVAILABLE" -889) (cons "ERROR_DISCONNECTED" -899) (cons "ERROR_INVALID_STATE" -895)
+          (cons "ERROR_INVALID_HANDLE" -892) (cons "ERROR_TIMEOUT" -885)
+          (cons "STREAM_STATE_STOPPED" 10) (cons "STREAM_STATE_CLOSING" 11)
+          (cons "STREAM_STATE_CLOSED" 12) (cons "STREAM_STATE_DISCONNECTED" 13)
+          (cons "FORMAT_PCM_FLOAT" 2) (cons "DIRECTION_OUTPUT" 0) (cons "PERFORMANCE_MODE_LOW_LATENCY" 12)
+          (cons "SHARING_MODE_EXCLUSIVE" 0) (cons "SHARING_MODE_SHARED" 1)))
+
+  ;; Pointer parameters of the emitted prototypes, their exact NDK types and how often each occurs. With them,
+  ;; cc -Werror rejects a wrong pointer in the adapter and checks the engine callbacks against adsp_aaudio.h.
+  (def- sdk-pointers () -> (list (tuple str str i64))
+    (list #("Builder(void *out)" "Builder(AAudioStreamBuilder **out)" 1)
+          #("openStream(void *b, void *out)" "openStream(AAudioStreamBuilder *b, AAudioStream **out)" 1)
+          #("void *b," "AAudioStreamBuilder *b," 9)
+          #("delete(void *b)" "delete(AAudioStreamBuilder *b)" 1)
+          #("setDataCallback(AAudioStreamBuilder *b, void *cb," "setDataCallback(AAudioStreamBuilder *b, AAudioStream_dataCallback cb," 1)
+          #("setErrorCallback(AAudioStreamBuilder *b, void *cb," "setErrorCallback(AAudioStreamBuilder *b, AAudioStream_errorCallback cb," 1)
+          #("void *stream" "AAudioStream *stream" 15)
+          #("int32_t state, void *out," "int32_t state, aaudio_stream_state_t *out," 1)
+          #("void *ctx" "struct adsp_aa_ctx *ctx" 2)))
+
+  ;; Give every emitted pointer parameter its NDK type, failing if the driver's exports changed.
+  (def- type-pointers ((text str) (rows (list (tuple str str i64)))) -> str
+    (if (null rows) text
+      (let* ((row (car rows)) (parts (s/split-str text (at row 0))))
+        (if (not (fx= (len parts) (fx+ (at row 2) 1))) (error (cat "unexpected count of " (at row 0))))
+        (type-pointers (string-join parts (at row 1)) (cdr rows)))))
+
+  (type field (tuple str i64 str))
+
+  ;; Offsets and C types of the ops that the driver calls, in the order it expects.
+  (def ops-fields () -> (list field)
+    (let ((op "int32_t (*)(void *, void *)"))
+      (list #("user" 0 "void *")
+            #("open_stream" 8 "int (*)(void *, struct adsp_aa_ctx *, uint32_t, uint32_t, uint32_t, struct adsp_aa_stream_info *, void **)")
+            (vec "start_stream" 16 op) (vec "get_state" 24 op) (vec "request_stop" 32 op)
+            #("wait_for_state_change" 40 "int32_t (*)(void *, void *, int32_t, int32_t *, int64_t)")
+            (vec "close_stream" 48 op) (vec "get_xrun_count" 56 op))))
+
+  ;; Offsets of the negotiated fields that the driver prints, in print order.
+  (def info-fields () -> (list field)
+    (list #("format" 0 "int32_t") #("sample_rate" 4 "int32_t") #("channel_count" 8 "int32_t")
+          #("performance_mode" 12 "int32_t") #("sharing_mode" 16 "int32_t") #("frames_per_burst" 20 "int32_t")
+          #("buffer_capacity" 24 "int32_t") #("buffer_size" 28 "int32_t") #("xrun_probe_result" 32 "int32_t")))
+
+  ;; Declare each constant as an enumerator, as the NDK does.
+  (def- enumerators ((rows (list (pair str i64)))) -> str
+    (if (null rows) ""
+      (cat "enum { AAUDIO_" (car (car rows)) " = " (str (cdr (car rows))) " };\n" (enumerators (cdr rows)))))
+
+  ;; Build the fake SDK header from the emitted prototypes.
+  (def sdk-header ((emitted str)) -> str
+    (cat (sdk-types) (enumerators (sdk-constants)) (type-pointers emitted (sdk-pointers))))
+
+  ;; Compile the actual Android branch of an adapter source against the fake SDK header. -g records the struct
+  ;; layouts in the same object that gets linked.
+  (def adapter-command ((cc str) (inc str) (tmp str) (src str)) -> (list str)
+    (list cc "-std=c11" "-g" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__" "-I" tmp "-I" inc
+          "-c" src "-o" (sh/path-join tmp "host.o")))
+)

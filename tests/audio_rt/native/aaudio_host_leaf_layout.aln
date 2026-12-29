@@ -1,0 +1,126 @@
+(module native.aaudio_host_leaf_layout
+  (import sh :as sh)
+  (import str :as s)
+  (import native.aaudio_host_leaf_tools :only (checked))
+  (import native.aaudio_host_leaf_sdk :only (field ops-fields info-fields))
+  (export check-layout)
+
+  ;; One DWARF entry in readelf's output: depth, reference text such as "<0x2a", tag, and attribute texts.
+  (type die (tuple i64 str str (list (pair str str))))
+
+  ;; Drop the form that readelf prints before a value, such as "(strp) (offset: 0x2f): " or "(data1) ".
+  (def- attr-text ((line str)) -> str
+    (let* ((value (string-join (cdr (s/split-str line ": ")) ": ")) (named (s/split-str value "): ")))
+      (s/trim (cond ((not (null (cdr named))) (string-join (cdr named) "): "))
+                    ((s/starts-with value "(") (string-join (cdr (s/split-str value ") ")) ") "))
+                    (t value)))))
+
+  ;; Parse a header row such as " <1><2a>: Abbrev Number: 3 (DW_TAG_member)". The entry that ends a list has tag "0".
+  (def- die-head ((words (list str))) -> die
+    (let ((ids (s/split-str (car words) "><")))
+      (vec (or (s/parse-uint (sub (car ids) 1 (len (car ids)))) (error (cat "bad DWARF entry " (car words))))
+           (cat "<0x" (car (s/split-char (nth 1 ids) ">"))) (nth (fx- (len words) 1) words) nil)))
+
+  ;; Parse readelf's .debug_info rows into entries in file order, so children follow their parent.
+  (def- parse-dies ((lines (list str)) (acc (list die))) -> (list die)
+    (if (null lines) (reverse acc)
+      (let ((words (s/split-ws (car lines))))
+        (parse-dies (cdr lines)
+          (cond ((s/contains (car lines) "Abbrev Number: ") (cons (die-head words) acc))
+                ((or (null acc) (not (s/contains (car lines) " DW_AT_"))) acc)
+                (t (let ((d (car acc)))
+                     (cons (vec (at d 0) (at d 1) (at d 2)
+                                (cons (cons (car (s/split-char (nth 1 words) ":")) (attr-text (car lines))) (at d 3)))
+                           (cdr acc)))))))))
+
+  ;; Read one attribute's text, or "" when the entry doesn't have it.
+  (def- attr ((rows (list (pair str str))) (name str)) -> str
+    (cond ((null rows) "") ((equal (car (car rows)) name) (cdr (car rows))) (t (attr (cdr rows) name))))
+
+  ;; Take the direct children of the entry at `depth` that precedes `dies`.
+  (def- children ((dies (list die)) (depth i64)) -> (list die)
+    (cond ((or (null dies) (fx<= (at (car dies) 0) depth)) nil)
+          ((and (fx= (at (car dies) 0) (fx+ depth 1)) (not (equal (at (car dies) 2) "0")))
+           (cons (car dies) (children (cdr dies) depth)))
+          (t (children (cdr dies) depth))))
+
+  ;; Drop the entries before the one that a DW_AT_type text such as "<0x60>, int" refers to.
+  (def- die-tail ((dies (list die)) (ref str)) -> (list die)
+    (cond ((null dies) (error (cat "dangling DWARF type " ref)))
+          ((equal (at (car dies) 1) (car (s/split-char ref ">"))) dies)
+          (t (die-tail (cdr dies) ref))))
+
+  ;; Render a type in the C syntax of the field tables. A qualifier, array or union keeps its DWARF tag, so it never matches.
+  (def- type-text ((dies (list die)) (ref str)) -> str
+    (if (equal ref "") "void"
+      (let* ((found (die-tail dies ref)) (d (car found)) (tag (at d 2))
+             (name (attr (at d 3) "DW_AT_name")) (target (attr (at d 3) "DW_AT_type")))
+        (cond ((or (equal tag "(DW_TAG_base_type)") (equal tag "(DW_TAG_typedef)")) name)
+              ((equal tag "(DW_TAG_structure_type)") (cat "struct " name))
+              ((equal tag "(DW_TAG_subroutine_type)")
+               (cat (type-text dies target) " ()(" (string-join (param-texts dies (children (cdr found) (at d 0))) ", ") ")"))
+              ((equal tag "(DW_TAG_pointer_type)")
+               (let* ((text (type-text dies target)) (parts (s/split-str text " ()(")))
+                 (cond ((not (null (cdr parts))) (string-join parts " (*)("))
+                       ((s/ends-with text "*") (cat text "*"))
+                       (t (cat text " *")))))
+              (t (cat tag " " name " " (type-text dies target)))))))
+
+  ;; Render the parameter types of one function type.
+  (def- param-texts ((dies (list die)) (params (list die))) -> (list str)
+    (if (null params) nil
+      (cons (type-text dies (attr (at (car params) 3) "DW_AT_type")) (param-texts dies (cdr params)))))
+
+  ;; Mark bit-fields and explicit alignment, which no field table expects.
+  (def- extras ((d die)) -> str
+    (let ((bits (attr (at d 3) "DW_AT_bit_size")) (aligned (attr (at d 3) "DW_AT_alignment")))
+      (cat (if (equal bits "") "" (cat " : " bits)) (if (equal aligned "") "" (cat " aligned " aligned)))))
+
+  ;; Expected rows of one record: every field's offset, type and name, then the record's size.
+  (def- pinned-rows ((rows (list field)) (size str) (shift i64)) -> (list str)
+    (if (null rows) (list (cat "sizeof " size))
+      (cons (cat (str (fx+ (at (car rows) 1) shift)) " | " (at (car rows) 2) " " (at (car rows) 0))
+            (pinned-rows (cdr rows) size shift))))
+
+  ;; Compiled rows of one record's members, then the record's size.
+  (def- member-rows ((dies (list die)) (members (list die)) (record die)) -> (list str)
+    (if (null members) (list (cat "sizeof " (attr (at record 3) "DW_AT_byte_size") (extras record)))
+      (let* ((d (car members)) (rows (at d 3)))
+        (cons (cat (attr rows "DW_AT_data_member_location") " | " (type-text dies (attr rows "DW_AT_type")) " "
+                   (attr rows "DW_AT_name") (extras d))
+              (member-rows dies (cdr members) record)))))
+
+  ;; Find one complete file-scope struct in the object and list its rows, or nil when it is absent.
+  (def- record-rows ((dies (list die)) (rest (list die)) (name str)) -> (list str)
+    (if (null rest) nil
+      (let ((d (car rest)))
+        (if (and (fx= (at d 0) 1) (equal (at d 2) "(DW_TAG_structure_type)")
+                 (equal (attr (at d 3) "DW_AT_name") name) (equal (attr (at d 3) "DW_AT_declaration") ""))
+          (member-rows dies (children (cdr rest) 1) d)
+          (record-rows dies (cdr rest) name)))))
+
+  ;; List every row that differs, including missing and extra ones.
+  (def- row-drift ((want (list str)) (got (list str))) -> (list str)
+    (if (and (null want) (null got)) nil
+      (let ((w (if (null want) "nothing" (car want))) (g (if (null got) "nothing" (car got)))
+            (rest (row-drift (if (null want) nil (cdr want)) (if (null got) nil (cdr got)))))
+        (if (equal w g) rest (cons (cat "expected " w ", got " g) rest)))))
+
+  ;; Compare both records that the driver reads or writes by offset. `shift` plants wrong offsets.
+  (def- layout-drift ((dies (list die)) (shift i64)) -> (list str)
+    (append (row-drift (pinned-rows (ops-fields) "64" shift) (record-rows dies dies "adsp_aa_platform_ops"))
+            (row-drift (pinned-rows (info-fields) "36" shift) (record-rows dies dies "adsp_aa_stream_info"))))
+
+  ;; Compare the driver's records with the debug info of the adapter object that the scenarios link, then require
+  ;; every shifted offset to be reported. The C locale keeps readelf's labels in English for the parser.
+  (def check-layout ((readelf str) (tmp str)) -> i64 (!io !exec)
+    (let* ((dump (checked (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" readelf "-W" "--debug-dump=info"
+                                (sh/path-join tmp "host.o"))))
+           (dies (parse-dies (s/split-lines dump) nil))
+           (drift (layout-drift dies 0))
+           (count (fx+ (len (ops-fields)) (len (info-fields)))))
+      (if (not (null drift)) (error (cat "adsp_aaudio.h layout drift:\n" (string-join drift "\n"))))
+      (if (not (fx= (len (layout-drift dies 1)) count)) (error "shifted struct offsets were not all rejected"))
+      (print (cat "[OK] adsp_aaudio.h layout: " (str count) " fields and 2 sizes checked, all shifted offsets rejected"))
+      0))
+)
