@@ -28,10 +28,15 @@
            (fx= (h/err-code (sr/search-put idx 1 (cdr (h/fixture-row 1 bad-utf8 nil nil)) t)) 2)
            (h/with-ok ((hits (h/hits idx "   " 10))) (null hits)))))
 
-  ;; Unranked queries accept the largest k and distinguish UTF-8 errors from bad limits.
+  ;; Ranked and unranked queries accept the largest k. Unranked ones also accept k = 1, refuse k = 0
+  ;; and distinguish UTF-8 errors from bad limits.
   (def- match-validation-p ((sd sr/SearchDef) (bad-utf8 str)) -> bool
     (h/with-ok ((idx (sr/search-bulk-load sd (list (h/fixture-row 1 "alpha" nil nil)))))
       (and (h/text-match-p idx "alpha " 10000 (list 1))
+           (h/text-match-p idx "alpha " 1 (list 1))
+           (fx= (h/err-code (sr/search-matches idx "alpha " 0 nil)) 1)
+           (h/with-ok ((hits (h/hits idx "alpha " 10000)))
+             (and (fx= (len hits) 1) (hit-positions-p hits (list (cons 0 1)))))
            (fx= (h/err-code (sr/search-matches idx "alpha " 10001 nil)) 1)
            (fx= (h/err-code (sr/search-matches idx (cat "alpha " bad-utf8) 10000 nil)) 2))))
 
