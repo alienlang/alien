@@ -1140,22 +1140,41 @@
               (let* ((b (fb s1 f)) ((s1c !i64-vec) (gp/gap-close s1 b)) (n (rd s1c (fx+ b (px n)))) (eb (ebase s1c b))
                      (pos (gp/lb-find-ix s1c eb n key)) (rows (fx- (rd s1c (hx rows)) 1)))
                 (cond ((not (and (fx< pos n) (fx= (rd s1c (fx+ eb (fxshl pos 1))) key))) (op-end (wr s1c (hx r1) 0)))
-                  ((fx< rows 0) (pager-del (recount (op-end s1c)) key))
+                  ((fx< rows 0) (let ((leaf (rd s1c (fmx f 0)))) (pager-del (recount (op-end s1c) leaf) key)))
                   (t (op-end (wr (wr (log-change (gp/entry-remove s1c b pos) f (wx del) 4 key 0) (hx r1) 1) (hx rows) rows)))))))))))
   ;; Count the rows again and log the number: a row was found although there should be none, so the count was too low (see
-  ;; repair). Below 0, no open would take the next meta page.
-  (def- recount ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (count-from st (PG-FIXMIN) 0)) (n (rd s1 (hx r0))))
+  ;; repair). Below 0, no open would take the next meta page. It counts what a scan finds, on the same way from leaf to leaf.
+  ;; A tree is refused with PG-ERR-CORRUPT when that way doesn't end at the last leaf of the tree, or misses page leaf, where
+  ;; the row was found.
+  (def- recount ((st !i64-vec) (leaf i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((root (rd st (hx root))) ((s0 !i64-vec) (edge-leaf st root t 31)) (last (if (errp s0) -1 (rd s0 (fmx (rd s0 (hx r2)) 0))))
+           (hops (wb/scan-hops (rd s0 (hx dbfd)) (rd s0 (hx npages)) (rd s0 (hx cap)))) ((s1 !i64-vec) (count-leaves (edge-leaf s0 root nil 31) 0 0 hops last leaf)) (n (rd s1 (hx r0))))
       (if (or (errp s1) (fx< n 1)) (set-err s1 (PG-ERR-CORRUPT)) (op-end (wr (wal-rec (op-begin s1) (wx rowset) 5 0 n 0) (hx rows) n)))))
-  ;; k plus the rows of the leaf that covers key and of all after it, into r0. The last leaf is the one without a right
-  ;; sibling, as in a scan: its upper bound can't tell, since the largest key can be a separator too. From any other leaf
-  ;; that bound (see descend-get, mode 1) leads to the next one. The count of a page is right also while a leaf in memory
-  ;; has a gap, and no page is kept: the pool may have fewer frames than the tree has levels.
-  (def- count-from ((st !i64-vec) (key i64) (k i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((root (rd st (hx root))) ((s1 !i64-vec) (descend-get st root key 1 (PG-FIXMIN) (PG-FIXMAX))) (f (rd s1 (hx r2))) (hi (rd s1 (hx bhi))))
+  ;; The first leaf below page pid, or with right the last one: its frame goes to r2, its gap is closed; -1 with an error. left
+  ;; is the number of levels that it may go down, 1 when pid has to be the leaf. No page is kept: the pool may have fewer
+  ;; frames than the tree has levels. No key is looked for. But the separators on the way have to
+  ;; ascend, above the smallest key, or a scan would start elsewhere.
+  (def- edge-leaf ((st !i64-vec) (pid i64) (right bool) (left i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (fetch st (if (fx> left 0) pid 0) -1)) (f (rd s1 (hx r2))))
       (if (fx< f 0) s1
-        (let* ((b (fb s1 f)) (n (fx+ k (rd s1 (fx+ b (px n))))))
-          (cond ((fx= (rd s1 (fx+ b (px right))) 0) (wr s1 (hx r0) n)) ((fx<= hi key) (set-err s1 (PG-ERR-CORRUPT))) (t (count-from s1 hi n)))))))
+        (let* ((b (fb s1 f)) (n (rd s1 (fx+ b (px n)))) (eb (ebase s1 b)) (ty (ptype s1 b)) (c (if (and right (fx> n 0)) (rd s1 (fx- (fx+ eb (fxshl n 1)) 1)) (rd s1 (fx+ b (px left))))))
+          (cond ((fx= ty 2) (wr (gp/gap-close s1 b) (hx r2) f))
+            ((not (and (fx= ty 1) (keys-ok-p s1 eb 0 n (fx+ (PG-FIXMIN) 1) (PG-FIXMAX)))) (wr (set-err s1 (PG-ERR-CORRUPT)) (hx r2) -1))
+            (t (edge-leaf s1 c right (fx- left 1))))))))
+  ;; k plus the rows of the leaf in frame r2 and of all behind it, into r0. top is the largest key so far, when k isn't 0: a
+  ;; leaf that starts below it is out of order. The leaf without a next one has to be page last, and page want one of them: it is 0 then.
+  (def- count-leaves ((st !i64-vec) (k i64) (top i64) (hops i64) (last i64) (want i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (errp st) st
+      (let* ((f (rd st (hx r2))) (b (fb st f)) (n (rd st (fx+ b (px n)))) (eb (ebase st b)) (pid (rd st (fmx f 0))) (ok (or (fx= n 0) (fx= k 0) (fx> (rd st eb) top)))
+             (z (if (fx> n 0) (rd st (fx+ eb (fxshl (fx- n 1) 1))) top)) (m (fx+ k n)) (w (if (fx= pid want) 0 want)) ((s1 !i64-vec) (if ok (next-leaf st f hops) (set-err st (PG-ERR-CORRUPT)))))
+        (cond ((errp s1) s1) ((fx>= (rd s1 (hx r2)) 0) (count-leaves s1 m z (fx- hops 1) last w))
+          ((and (fx= pid last) (fx= w 0)) (wr s1 (hx r0) m)) (t (set-err s1 (PG-ERR-CORRUPT)))))))
+  ;; The one step from the leaf in frame f to its right sibling, for a scan and for a count: its frame goes to r2. r2 is -1
+  ;; behind the last leaf, and with an error: a link that leads nowhere, to the leaf itself or to no leaf, or when hops, the
+  ;; number of steps that are left, says that the links go round.
+  (def- next-leaf ((st !i64-vec) (f i64) (hops i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((rp (rd st (fx+ (fb st f) (px right)))) (to (if (or (fx<= hops 0) (fx= rp (rd st (fmx f 0)))) 0 rp)))
+      (if (fx= rp 0) (wr st (hx r2) -1) (edge-leaf st to nil 1))))
   ;; == 9. Range scan cursor ==
   ;; Inner scan loop over entry words e .. end-1 of one leaf: writes cnt/sum/done(1|0) into scann/r0/r1.
   (def- scan-run ((st !i64-vec) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec
@@ -1170,14 +1189,9 @@
     (let* ((b (fb st f)) (eb (ebase st b)) (end (fx+ eb (fx* (rd st (fx+ b (px n))) 2)))
            ((s1 !i64-vec) (scan-run st (fx+ eb (fx* i 2)) end hi limit cnt sum)))
       (if (fx= (rd s1 (hx r1)) 1) s1
-        (let ((rp (rd s1 (fx+ (fb s1 f) (px right)))) (c1 (rd s1 (hx scann))) (sm1 (rd s1 (hx r0))))
-          (if (fx= rp 0) s1
-            (let ((hops (if (fx< hops0 0) (wb/scan-hops (rd s1 (hx dbfd)) (rd s1 (hx npages)) (rd s1 (hx cap))) hops0)))
-              (if (or (fx<= hops 0) (fx= rp (rd s1 (fmx f 0))) (fx< rp 2) (fx>= rp (rd s1 (hx npages)))) (set-err s1 (PG-ERR-CORRUPT))
-                (let* (((s2 !i64-vec) (fetch s1 rp -1)) (g (rd s2 (hx r2))))
-                  (if (fx< g 0) s2
-                    (let ((gb (fb s2 g)))
-                      (if (not (fx= (ptype s2 gb) 2)) (set-err s2 (PG-ERR-CORRUPT)) (scan-leaf (gp/gap-close s2 gb) g 0 hi limit c1 sm1 (fx- hops 1)))))))))))))
+        (let ((c1 (rd s1 (hx scann))) (sm1 (rd s1 (hx r0))) (hops (if (and (fx< hops0 0) (not (fx= (rd s1 (fx+ (fb s1 f) (px right))) 0))) (wb/scan-hops (rd s1 (hx dbfd)) (rd s1 (hx npages)) (rd s1 (hx cap))) hops0)))
+          (let* (((s2 !i64-vec) (next-leaf s1 f hops)) (g (rd s2 (hx r2))))
+            (if (fx< g 0) s2 (scan-leaf s2 g 0 hi limit c1 sm1 (fx- hops 1))))))))
   ;; Range scan over lo <= key <= hi returning at most limit rows: count in scan-n, sum in r0, pairs in scan buffer.
   (def pager-scan-range ((st0 !i64-vec) (lo i64) (hi i64) (limit i64)) -> !i64-vec (!fs !fs-ro !try)
     (if (errp st0) st0
@@ -1381,13 +1395,14 @@
       ((and (fx>= (rd st (fmx f 0)) 0) (fx< (rd st (fx+ (fb st f) (px lsn))) 0))
        (let ((pid (rd st (fmx f 0)))) (drop-blank (wr (gp/dir-delete st pid) (fmx f 0) -1) (fx+ f 1))))
       (t (drop-blank st (fx+ f 1)))))
-  ;; True when keys i .. n-1 of the entries at eb ascend from lo on and stay below hi (hi PG-FIXMAX: no bound).
+  ;; True when keys i .. n-1 of the entries at eb ascend from lo on, up to hi at most. Both bounds belong to the range, so the
+  ;; largest key is a bound like any other, not a sign for none.
   (def- keys-ok-p ((st &i64-vec) (eb i64) (i i64) (n i64) (lo i64) (hi i64)) -> bool
     (if (fx>= i n) t
       (let ((k (rd st (fx+ eb (fxshl i 1)))))
-        (and (fx>= k lo) (or (fx< k hi) (fx= hi (PG-FIXMAX))) (or (fx= (fx+ i 1) n) (fx< k (PG-FIXMAX))) (keys-ok-p st eb (fx+ i 1) n (if (fx< k (PG-FIXMAX)) (fx+ k 1) k) hi)))))
-  ;; Read the whole tree below page pid (level lv, keys lo .. hi) and compare it with itself: every page can be read, its
-  ;; keys ascend within the bounds that its parent gives, all leaves are on one level, and the right siblings lead from
+        (and (fx>= k lo) (if (fx= (fx+ i 1) n) (fx<= k hi) (and (fx< k hi) (keys-ok-p st eb (fx+ i 1) n (fx+ k 1) hi)))))))
+  ;; Read the whole tree below page pid (level lv, keys lo .. hi, both included) and compare it with itself: every page can
+  ;; be read, its keys ascend within the bounds that its parent gives, a separator is above the lower bound of its page, all leaves are on one level, and the right siblings lead from
   ;; leaf to leaf in the order of the tree. Else an error. It counts in the registers of the put hint,
   ;; which walk-new sets: blo the rows, bhi the right sibling of the last leaf seen (-1 before the first), bf the level of
   ;; the leaves, bpid the highest LSN. The call for lv below -9 never happens: it keeps a second copy of this function out
@@ -1396,7 +1411,7 @@
     (if (fx< lv -9) (walk st pid 0 lo hi) (let* (((s0 !i64-vec) (if (fx> lv 31) (set-err st (PG-ERR-CORRUPT)) st)) ((s1 !i64-vec) (if (errp s0) (wr s0 (hx r2) -1) (fetch s0 pid 0))) (f (rd s1 (hx r2))))
       (if (fx< f 0) s1
         (let* ((b (fb s1 f)) (n (rd s1 (fx+ b (px n)))) (eb (ebase s1 b)) (ty (ptype s1 b)) (lsn (rd s1 (fx+ b (px lsn)))) (mx (rd s1 (hx bpid)))
-               ((s3 !i64-vec) (wr s1 (hx bpid) (if (fx> lsn mx) lsn mx))) (ok (keys-ok-p s3 eb 0 n lo hi)) (want (rd s3 (hx bhi))) (lvs (rd s3 (hx bf))) (right (rd s3 (fx+ b (px right)))) (rows (fx+ (rd s3 (hx blo)) n)))
+               ((s3 !i64-vec) (wr s1 (hx bpid) (if (fx> lsn mx) lsn mx))) (ok (and (or (not (fx= ty 1)) (fx= n 0) (fx> (rd s3 eb) lo)) (keys-ok-p s3 eb 0 n lo hi))) (want (rd s3 (hx bhi))) (lvs (rd s3 (hx bf))) (right (rd s3 (fx+ b (px right)))) (rows (fx+ (rd s3 (hx blo)) n)))
           (cond ((or (not ok) (fx< ty 1) (fx> ty 2)) (set-err (unpin s3 f) (PG-ERR-CORRUPT)))
             ((fx= ty 1) (unpin (walk-kids s3 b eb -1 n lv lo hi) f))
             ((and (or (fx= want pid) (fx= want -1)) (or (fx= lvs lv) (fx= lvs 0))) (wr* (unpin s3 f) (hx blo) rows (hx bhi) right (hx bf) lv))
@@ -1407,7 +1422,7 @@
   ;; walk for the children i .. n-1 of the inner page at b (entries at eb); -1 is its left child.
   (def- walk-kids ((st !i64-vec) (b i64) (eb i64) (i i64) (n i64) (lv i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (fx>= i n) (errp st)) st
-      (let* ((e (fx+ eb (fxshl i 1))) (c (if (fx< i 0) (rd st (fx+ b (px left))) (rd st (fx+ e 1)))) (l (if (fx< i 0) lo (rd st e))) (h (if (fx< (fx+ i 1) n) (rd st (fx+ e 2)) hi)))
+      (let* ((e (fx+ eb (fxshl i 1))) (c (if (fx< i 0) (rd st (fx+ b (px left))) (rd st (fx+ e 1)))) (l (if (fx< i 0) lo (rd st e))) (h (if (fx< (fx+ i 1) n) (fx- (rd st (fx+ e 2)) 1) hi)))
         (walk-kids (walk st c (fx+ lv 1) l h) b eb (fx+ i 1) n lv lo hi))))
   ;; True when a frame from f on holds a change that isn't in pager.db.
   (def- dirty-p ((st &i64-vec) (f i64)) -> bool
