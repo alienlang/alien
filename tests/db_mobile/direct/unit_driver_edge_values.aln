@@ -43,7 +43,7 @@
       (and (want "a salt needs one nonzero byte, anywhere"
              (equal (list (lone-salt-st 0) (lone-salt-st 1) (lone-salt-st 23) (lone-salt-st 24)) (list 0 0 0 -16)))
            (want "448 mappings fit" (and (mapped-fill (vx/mapped-new) 448) (null (mapped-fill (vx/mapped-new) 449))))
-           (mapped-order-ok)
+           (want "vector lookup and staged names follow map key order" (mapped-order-ok))
            (want "an odd revoke result keeps the row" (null (vx/revoke-verdict 0 1 nil)))
            (want "a binding needs a token, an owner, and a name"
              (and (bind-p 1 1 "a") (not (bind-p 0 1 "a")) (not (bind-p 1 0 "a")) (not (bind-p 1 1 ""))
