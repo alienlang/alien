@@ -13,7 +13,7 @@
     dw-valid-lease-name-p dw-parse-manifest-ver dw-parse-lease-ver DwReaderLease make-dwreaderlease
     dwreaderlease-ver dwreaderlease-fd dwreaderlease-path dw-create-table! dw-open-table dw-open-table-version
     dw-open-manifest dw-open-head-manifest dw-commit-append! dw-commit-append-codec! dw-commit-cdc-delta!
-    dw-commit-cdc-compact! dw-upgrade-lock-mode! dw-acquire-reader-lease dw-release-reader-lease dw-verify-table!
+    dw-commit-cdc-compact! dw-manifest-holds-p dw-upgrade-lock-mode! dw-acquire-reader-lease dw-release-reader-lease dw-verify-table!
     dw-vacuum-offline! dw-vacuum-online! dw-cleanup-orphan-tmps! dw-break-lock! dw-break-create-lock!)
 
   (import result :as res)
@@ -752,6 +752,24 @@
     (commit-with-lock warehouse-dir tdir mode expected-parent compacted-stripes (pvec-empty) req-codec
                       (if is-baseline (f/COMMIT-BASELINE) (f/COMMIT-DELTA))
                       source-id incarnation last-tx-id t))
+
+  ;; Do the files names [i..n) hold stripes sts byte for byte, as a commit with req-codec would write them?
+  (def- stripe-files-match-p ((tdir str) (sc s/DwSchema) (names (pvec str)) (sts (pvec c/DwStripe)) (req-codec i64) (i i64) (n i64))
+                             -> bool (!fs !fs-ro !try)
+    (or (fx>= i n)
+        (and (match (f/dw-stripe-encode-codec sc (pvec-ref sts i) req-codec)
+               ((res/Err _) nil)
+               ((res/Ok want)
+                (match (safe-read-file (pjoin (pjoin tdir "stripes") (pvec-ref names i))) ((res/Ok got) (equal got want)) ((res/Err _) nil))))
+             (stripe-files-match-p tdir sc names sts req-codec (fx+ i 1) n))))
+
+  ;; Would a compact commit of sts leave the table of manifest m as it is? Takes no lock and writes nothing, so it also works on
+  ;; a full or read-only disk; look at the head again before relying on t. nil can be wrong: the same rows in other stripes, as a
+  ;; flush leaves them, or a file that can't be read, count as different.
+  (def dw-manifest-holds-p ((tdir str) (m f/DwManifest) (sts (pvec c/DwStripe)) (req-codec i64)) -> bool (!fs !fs-ro !try)
+    (let ((n (pvec-len sts)))
+      (and (fx= (pvec-len (f/dwmanifest-deletes m)) 0) (fx= (pvec-len (f/dwmanifest-stripes m)) n)
+           (stripe-files-match-p tdir (f/dwmanifest-schema m) (f/dwmanifest-stripes m) sts req-codec 0 n))))
 
   ;; Ensure directory `dir` exists and is a true directory, failing closed if a non-directory occupies `dir`.
   (def- ensure-dir-ok ((dir str)) -> (res/Result bool s/DwErr) (!fs !fs-ro !try)

@@ -1,6 +1,7 @@
 ;;; tests/dw/dw_htap_restart_test.aln -- A durable HTAP table after its database was restored or only started again.
 ;;; A restored database counts its transactions on from an earlier number, so it can reach the number in the manifest with other rows.
 ;;; Every check reads the files with dw-open-table, as another process does. The actor answers from memory and is right anyway.
+;;; A start writes only when the files don't hold the rows of the snapshot.
 ;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_htap_restart_test.aln --run main
 
 (import result :as res)
@@ -12,7 +13,11 @@
 (import dw.format :as f)
 (import dw.storage :as ds)
 (import dw.aql :as aql)
+(import db.dw_bridge :as br)
 (import dw.db_cdc_actor :as cdc)
+(import privacy.policy :as pol)
+(import mvc.dw_proj :as pj)
+(import mvc.warehouse :as mw)
 (import dw_test_helpers :as th)
 
 (def- chk ((name str) (ok bool)) -> bool !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
@@ -45,12 +50,27 @@
 (def- on-disk ((w str)) -> str (!io !fs !fs-ro !try)
   (let ((tbl (th/ok-or-err (ds/dw-open-table (cat w "/wh/t") (f/LOCK-MODE-M2)))))
     (th/rows-str (aql/dwaqlresult-rows (th/ok-or-err (aql/dw-aql-query (sc/dw-default-config) (put (map) "t" tbl) "(query :from t :select ((count *) (sum v)))"))) "")))
-(def- version ((w str)) -> i64 (!fs !fs-ro !try) (f/dwmanifest-version (th/ok-or-err (ds/dw-open-head-manifest (cat w "/wh/t") (f/LOCK-MODE-M2)))))
+(def- head ((w str)) -> f/DwManifest (!fs !fs-ro !try) (th/ok-or-err (ds/dw-open-head-manifest (cat w "/wh/t") (f/LOCK-MODE-M2))))
+(def- version ((w str)) -> i64 (!fs !fs-ro !try) (f/dwmanifest-version (head w)))
+;; Is the head version v, a whole table and not a delta, with the transaction number tx?
+(def- baseline-p ((w str) (v i64) (tx i64)) -> bool (!fs !fs-ro !try)
+  (let ((m (head w))) (and (fx= (f/dwmanifest-version m) v) (fx= (f/dwmanifest-last-tx-id m) tx) (fx= (f/dwmanifest-commit-kind m) (f/COMMIT-BASELINE)))))
 
-;; Start the actor for d, stop it, and return "" or why the start was refused.
-(def- start ((w str) (d disk/DiskDb) (inc i64)) -> str (!io !fs !fs-ro !try !actors)
-  (let ((r (cdc/dw-htap-durable-start (cat w "/wh") "t" (disk/diskdb-snap d) 1 7 inc 1)))
-    (match r ((res/Ok a) (progn (cdc/dw-htap-durable-stop a) "")) (_ (why r)))))
+;; Start the actor for x, call f with it and stop it. Return "" or what went wrong. The actor must know the version on disk, or its next flush fails.
+(def- with-actor ((w str) (x st/DbSnap) (inc i64) (f (fn ((pid cdc/DwHtapCmd)) str (!io !fs !fs-ro !try !actors)))) -> str (!io !fs !fs-ro !try !actors)
+  (let ((r (cdc/dw-htap-durable-start (cat w "/wh") "t" x 1 7 inc 1)))
+    (match r
+      ((res/Ok a)
+       (let* ((v (match (cdc/dw-htap-durable-stats a) ((res/Ok s) (cdc/dwhtapstats-manifest-ver s)) ((res/Err _) -1))) (ok (fx= v (version w))) (said (funcall f a)))
+         (cdc/dw-htap-durable-stop a) (if ok said "the actor has another version than the files")))
+      (_ (why r)))))
+(def- start-snap ((w str) (x st/DbSnap) (inc i64)) -> str (!io !fs !fs-ro !try !actors) (with-actor w x inc (lambda ((_a (pid cdc/DwHtapCmd))) -> str "")))
+(def- start ((w str) (d disk/DiskDb) (inc i64)) -> str (!io !fs !fs-ro !try !actors) (start-snap w (disk/diskdb-snap d) inc))
+
+;; Send the commit after number tx that sets v of row i. The actor writes it to disk at once.
+(def- push ((a (pid cdc/DwHtapCmd)) (tx i64) (i i64) (v i64)) -> str (!io !fs-ro !actors)
+  (match (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table tx (fx+ tx 1) 1 (list (st/TxnPut 1 i (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt v)))))))
+    ((res/Ok _) "") ((res/Err e) e)))
 
 ;; The old history: ten rows with v = 1 in the table on disk, a backup after row 3 and a copy of the directory after row 6.
 (def- old-history ((w str)) -> disk/DiskDb (!io !fs !fs-ro !try !actors !exec)
@@ -61,31 +81,112 @@
 
 ;; n is an earlier state of the same database. It writes other rows up to the same number, and the table must follow at the next start.
 (def- same-number ((w str) (what str) (o disk/DiskDb) (n disk/DiskDb)) -> bool (!io !fs !fs-ro !try !actors)
-  (let* ((old (on-disk w)) (behind (start w n 1)) (kept (on-disk w)) (n2 (puts n 7 10 100)) (same (fx= (tx-of o) (tx-of n2))) (r (start w n2 1)) (now (on-disk w)) (v (version w))
-         (r2 (start w n2 1)) (again (on-disk w)))
+  (let* ((old (on-disk w)) (v0 (version w)) (behind (start w n 1)) (kept (on-disk w)) (n2 (puts n 7 10 100)) (tx (tx-of n2)) (same (fx= (tx-of o) tx)) (r (start w n2 1)) (now (on-disk w))
+         (whole (baseline-p w (fx+ v0 1) tx)) (r2 (start w n2 1)) (again (on-disk w)) (v2 (version w)) (sound (res/ok-p (ds/dw-verify-table! (cat w "/wh/t"))))
+         (other (start w n2 2)) (after (on-disk w)) (flushed (with-actor w (disk/diskdb-snap n2) 1 (lambda ((a (pid cdc/DwHtapCmd))) -> str (push a tx 7 101)))) (changed (on-disk w)))
     (all-ok (list
       (chk (cat what ": the numbers are equal") same)
       (chk (cat what ": a database behind the table is refused and changes nothing") (and (fx>= (string-find behind "is behind" 0) 0) (equal kept old)))
       (chk (cat what ": the files have the rows of the new history") (and (equal r "") (equal now "[10,406]")))
-      (chk (cat what ": the same after one more start") (and (equal r2 "") (equal again now)))
-      (chk (cat what ": the table verifies") (res/ok-p (ds/dw-verify-table! (cat w "/wh/t"))))
-      (chk (cat what ": another incarnation is refused and changes nothing") (and (not (equal (start w n2 2) "")) (equal (on-disk w) now)))
-      (chk (cat what ": one more commit") (and (equal (start w (puts n2 11 11 100) 1) "") (equal (on-disk w) "[11,506]") (fx> (version w) v)))))))
+      (chk (cat what ": one version more, a whole table with the number of the database") whole)
+      (chk (cat what ": one more start writes nothing") (and (equal r2 "") (equal again now) (fx= v2 (fx+ v0 1))))
+      (chk (cat what ": the table verifies") sound)
+      (chk (cat what ": another incarnation is refused and changes nothing") (and (fx>= (string-find other "lineage" 0) 0) (equal after now)))
+      (chk (cat what ": the restarted actor writes a change") (and (equal flushed "") (equal changed "[10,407]")))
+      (chk (cat what ": one more commit") (and (equal (start w (puts n2 11 11 100) 1) "") (equal (on-disk w) "[11,506]") (fx> (version w) v2)))))))
 (def- all-ok ((oks (list bool))) -> bool (or (null oks) (and (car oks) (all-ok (cdr oks)))))
 
 (def- restored ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec)
   (let ((o (old-history w))) (same-number w "restore with db.pitr" o (db-ok (p/pitr-restore-to-dir (cat w "/bk") (cat w "/ar") (p/PitrTargetLsn 7) (cat w "/n") (disk/DurableTier2Sync))))))
 (def- copied ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec) (let ((o (old-history w))) (same-number w "file copy" o (open-db (cat w "/copy")))))
 
-;; An ordinary start keeps the rows. A start that can't write is refused, and the files stay readable; the next one repairs them.
-;; Only writers need the lock file, so a directory in its place makes the write fail, also for root.
+;; Only writers need the lock file, so a directory in its place makes every write fail, also for root. A start that has nothing to
+;; write works then. One that has is refused, the files stay readable, and the next one repairs them.
 (def- ordinary ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec)
-  (let* ((d (old-history w)) (old (on-disk w)) (r (start w d 1)) (kept (on-disk w)) (n (puts (open-db (cat w "/copy")) 7 10 100)) (lock (cat w "/wh/t/.commit.flock")) (_m (sys-rename lock (cat w "/lock"))) (_d (sys-mkdir lock)) (bad (start w n 1)) (after (on-disk w))
-         (_u (sys-rename lock (cat w "/dir"))) (_v (sys-rename (cat w "/lock") lock)) (r2 (start w n 1)))
+  (let* ((d (old-history w)) (old (on-disk w)) (v (version w)) (r (start w d 1)) (n (puts (open-db (cat w "/copy")) 7 10 100)) (lock (cat w "/wh/t/.commit.flock"))
+         (_m (sys-rename lock (cat w "/lock"))) (_d (sys-mkdir lock)) (full (start w d 1)) (kept (on-disk w)) (v2 (version w)) (bad (start w n 1)) (after (on-disk w))
+         (_u (sys-rename lock (cat w "/dir"))) (_v (sys-rename (cat w "/lock") lock)) (r2 (start w n 1)) (now (on-disk w))
+         ;; A flush writes the changed row behind the others, so the files have the right rows in other stripes.
+         (tx (tx-of n)) (r3 (with-actor w (disk/diskdb-snap n) 1 (lambda ((a (pid cdc/DwHtapCmd))) -> str (push a tx 2 50)))) (v3 (version w)) (flushed (puts n 2 2 50)) (wrong (puts n 2 2 51))
+         (_x (sys-rename lock (cat w "/lock"))) (_y (sys-rename (cat w "/dir") lock)) (r4 (start w flushed 1)) (bad2 (start w wrong 1)) (v4 (version w))
+         (x (disk/diskdb-snap flushed)) (up (fx+ tx 2)) (ahead (start-snap w (st/make-dbsnap (st/dbsnap-db-uuid x) up up (st/dbsnap-tables x) (st/dbsnap-name-to-id x)) 1)))
     (all-ok (list
-      (chk "ordinary start: the same rows" (and (equal r "") (equal old "[10,10]") (equal kept old)))
+      (chk "ordinary start: the same rows, and nothing is written" (and (equal r "") (equal old "[10,10]") (equal kept old) (fx= v v2)))
+      (chk "an unchanged table starts where nothing can be written" (equal full ""))
       (chk "a start that can't write is refused and leaves the old table" (and (not (equal bad "")) (equal after old)))
-      (chk "the next start repairs it" (and (equal r2 "") (equal (on-disk w) "[10,406]")))))))
+      (chk "the next start repairs it" (and (equal r2 "") (equal now "[10,406]")))
+      (chk "after a flush the table starts too where nothing can be written, with one row changed it doesn't"
+           (and (equal r3 "") (equal r4 "") (not (equal bad2 "")) (fx= v3 v4) (equal (on-disk w) "[10,455]")))
+      (chk "a database that is ahead of a table that can't be written is refused, also with the same rows" (not (equal ahead "")))))))
+
+(def- ok-snap ((r (res/Result st/DbSnap dbt/DbErr))) -> st/DbSnap (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- fill ((x st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx> i n) x (fill (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 1))))) (fx+ i 1) n)))
+;; A database in memory after commit 11, with rows 1 to n and v = 1. typ is the type of v.
+(def- mem ((n i64) (typ sym)) -> st/DbSnap
+  (let ((x (fill (ok-snap (st/db-create-table (st/db-empty-snap "0123456789abcdef")
+                   (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" typ nil "")) nil 'full))) 1 n)))
+    (st/make-dbsnap (st/dbsnap-db-uuid x) 11 11 (st/dbsnap-tables x) (st/dbsnap-name-to-id x))))
+
+;; A column segment is one block of any size, and the files take chunks of 2,048 rows, 32 in a stripe. With and without one the files are the same.
+(def- segment-case ((w str) (n i64)) -> bool (!io !fs !fs-ro !try !actors !exec)
+  (let* ((x (mem n 'i64)) (seg (ok-snap (st/db-ensure-col-segment x 1 1))) (_w (sys-mkdir (cat w "/wh"))) (r (start-snap w seg 1)) (a (on-disk w)) (v (version w)) (r2 (start-snap w x 1)) (r3 (start-snap w seg 1)) (v2 (version w))
+         (_r (sys-rename (cat w "/wh") (cat w "/wh-" (str n)))))
+    (chk (cat (str n) " rows with a column segment: a new table, and starts that write nothing")
+         (and (equal r "") (equal r2 "") (equal r3 "") (equal a (cat "[" (str n) "," (str n) "]")) (fx= v v2)))))
+(def- segments ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec) (all-ok (list (segment-case w 2048) (segment-case w 2049) (segment-case w 65537))))
+
+;; Two stripes. The difference is in the last row only, and then one of the two stripes is gone.
+(def- last-stripe ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_w (sys-mkdir (cat w "/wh"))) (x (mem 65537 'i64)) (y (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow 65537 (vec (dbt/DbInt 65537) (dbt/DbInt 3)))))) (z (ok-snap (st/db-snap-del x 1 65537)))
+         (r (start-snap w x 1)) (r2 (start-snap w y 1)) (a (on-disk w)) (r3 (start-snap w z 1)))
+    (chk "a difference in the last stripe, or in the number of stripes, is written"
+         (and (equal r "") (equal r2 "") (equal a "[65537,65539]") (equal r3 "") (equal (on-disk w) "[65536,65536]")))))
+
+(def- schemas ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_w (sys-mkdir (cat w "/wh"))) (r (start-snap w (mem 3 'i64) 1)) (bad (start-snap w (mem 3 'f64) 1)))
+    (chk "another schema is refused and changes nothing" (and (equal r "") (fx>= (string-find bad "schema differs" 0) 0) (equal (on-disk w) "[3,3]") (fx= (version w) 1)))))
+
+;; A second start of the same snapshot writes nothing, so the first actor can still flush.
+(def- two-actors ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_w (sys-mkdir (cat w "/wh"))) (x (mem 10 'i64)) (tx (st/dbsnap-tx-id x))
+         (r (with-actor w x 1 (lambda ((a (pid cdc/DwHtapCmd))) -> str (let ((second (start-snap w x 1))) (if (equal second "") (push a tx 1 5) second))))))
+    (chk "after a second start of the same snapshot the first actor still writes" (and (equal r "") (equal (on-disk w) "[10,14]")))))
+
+;; Another process runs the shell text SCRIPT in w. Wait until it has made the file "held". $l FILE COMMAND runs a command under a lock.
+(def- hold ((w str) (script str)) -> bool !exec
+  (sh-ok (list "sh" "-c" "cd \"$1\" || exit 1; rm -f held; l=flock; command -v flock >/dev/null || l='lockf -k'; export l; sh -c \"$2\" </dev/null >/dev/null 2>&1 & cd \"$1\"; i=0; while [ ! -e held ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; [ -e held ]" "sh" w script)))
+
+;; The start looks at the table and then waits for a lock, while another process with the same rows has it. The start must look again and find
+;; nothing left to write. For a new table it loses twice: the folder appears, and then the first commit. A slow machine only misses the moment.
+(def- lost-race ((w str)) -> bool (!io !fs !fs-ro !try !actors !exec)
+  (let* ((_d (old-history w)) (n (puts (open-db (cat w "/copy")) 7 10 100)) (v (version w)) (_c (sh-ok (list "cp" "-r" (cat w "/wh") (cat w "/old")))) (r (start w n 1))
+         (_n (sys-rename (cat w "/wh") (cat w "/new"))) (_o (sys-rename (cat w "/old") (cat w "/wh"))) (old (on-disk w))
+         (_h (hold w "$l wh/t/.commit.flock sh -c 'touch held; sleep 1; mv new/t/stripes/* wh/t/stripes/; mv new/t/snapshots/* wh/t/snapshots/'")) (r2 (start w n 1)) (rows (on-disk w)) (v2 (version w))
+         (_x (sh-ok (list "rm" "-rf" "--" (cat w "/wh/t") (cat w "/new")))) (r3 (start w n 1)) (_y (sh-ok (list "sh" "-c" "cd \"$1\" && mkdir new && mv wh/t new/t && mv new/t/snapshots/v_1.alndwc . && rm new/t/CURRENT" "sh" w)))
+         (_h2 (hold w "$l new/t/.commit.flock sh -c '$l wh/.create.flock sh -c \"touch held; sleep 1; mv new/t wh/t\"; sleep 1; mv v_1.alndwc wh/t/snapshots/'")) (r4 (start w n 1)))
+    (all-ok (list
+      (chk "a start that loses a race for a commit looks again and writes nothing" (and (equal r "") (equal old "[10,10]") (equal r2 "") (equal rows "[10,406]") (fx= v2 (fx+ v 1))))
+      (chk "a start that loses the race for a new table twice does too" (and (equal r3 "") (equal r4 "") (equal (on-disk w) "[10,406]") (fx= (version w) 1)))))))
+
+;; Delete vectors hide rows of the files, so the same stripes are not enough.
+(def- hidden-row ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_w (sys-mkdir (cat w "/wh"))) (x (mem 10 'i64)) (tx (st/dbsnap-tx-id x)) (r (start-snap w x 1)) (gone (f/make-dwdelentry (cat (bytes-byte 1) (bytes-byte 0) (bytes-u64 3)) tx 1))
+         (c (why (ds/dw-commit-cdc-delta! (cat w "/wh") (cat w "/wh/t") (f/LOCK-MODE-M2) 1 (pvec-empty) (pvec-push (pvec-empty) (pvec-push (pvec-empty) gone)) (f/CODEC-LZ4) nil 7 1 tx)))
+         (hid (pvec-len (f/dwmanifest-deletes (head w)))) (r2 (start-snap w x 1)))
+    (chk "a table with a deleted row gets it back" (and (equal r "") (equal c "") (fx= hid 1) (equal r2 "") (equal (on-disk w) "[10,10]") (baseline-p w 3 tx)))))
+
+;; AlienMVC gives every snapshot the number 0, so its starts always find an equal number. v is public and the owner column is id.
+(def- mvc-start ((w str) (x st/DbSnap)) -> str (!io !fs !fs-ro !try !actors)
+  (let* ((rule (lambda ((n str)) -> pol/FieldPrivacyRule (pol/privacy-rule-new n (pol/VIS-PUBLIC) (fx+ (pol/PURP-CORE) (pol/PURP-ANALYTICS)) 0 nil)))
+         (p (match (pol/privacy-policy-new "t" 1 "id" (list (rule "id") (rule "v"))) ((res/Ok p) p) ((res/Err e) (error e))))
+         (spec (match (pj/mvc-dw-derive-schema (st/tabledata-schema (match (st/db-table-by-id x 1) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e))))) p) ((res/Ok s) s) ((res/Err e) (error e)))))
+    (match (mw/mvc-dw-durable-start (cat w "/wh") x p spec (lambda ((_u i64)) -> i64 (pol/PURP-ANALYTICS)) (lambda ((_u i64)) -> bool nil) 7 1 0)
+      ((res/Ok a) (progn (mw/mvc-dw-durable-stop a) "")) ((res/Err e) e))))
+(def- mvc ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (mem 2049 'i64)) (y (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow 5 (vec (dbt/DbInt 5) (dbt/DbInt 9)))))) (r (mvc-start w x)) (old (on-disk w)) (r2 (mvc-start w y)) (now (on-disk w)) (r3 (mvc-start w y)))
+    (chk "AlienMVC: a start writes changed rows under the same number, and the next one nothing"
+         (and (equal r "") (equal old "[2049,2049]") (equal r2 "") (equal now "[2049,2057]") (equal r3 "") (baseline-p w 2 0)))))
 
 ;; The text before the first line feed.
 (def- first-line ((t1 str)) -> str (let ((i (string-find t1 "\n" 0))) (if (fx< i 0) t1 (sub t1 0 i))))
@@ -98,5 +199,6 @@
         (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
-  (let* ((a (in-dir "restored" restored)) (b (in-dir "copied" copied)) (c (in-dir "ordinary" ordinary)))
-    (if (and a b c) (progn (print "DW_HTAP_RESTART_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_RESTART FAILED") 1))))
+  (let* ((a (in-dir "restored" restored)) (b (in-dir "copied" copied)) (c (in-dir "ordinary" ordinary)) (d (in-dir "segments" segments))
+         (e (in-dir "schemas" schemas)) (f (in-dir "two actors" two-actors)) (g (in-dir "lost race" lost-race)) (h (in-dir "hidden row" hidden-row)) (i (in-dir "last stripe" last-stripe)) (j (in-dir "AlienMVC" mvc)))
+    (if (and a b c d e f g h i j) (progn (print "DW_HTAP_RESTART_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_RESTART FAILED") 1))))
