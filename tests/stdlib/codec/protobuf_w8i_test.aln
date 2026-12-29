@@ -495,7 +495,218 @@
          (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 2 1152921504606846975)) 0)
          (fx= (i64-vec-len (pf/pb-pack-u32-vec "abc" 3 0)) 0))))
 
-;; Runs the wire, grammar and packed-vector boundary verification suites.
+;; Independent text escape of byte b.
+(def- ref-esc ((b i64)) -> str
+  (cond
+    ((fx= b 9) "\\t") ((fx= b 10) "\\n") ((fx= b 13) "\\r") ((fx= b 34) "\\\"") ((fx= b 39) "\\'") ((fx= b 92) "\\\\")
+    ((or (fx< b 32) (fx>= b 127)) (cat "\\" (str (fx/ b 64)) (str (fxmod (fx/ b 8) 8)) (str (fxmod b 8))))
+    (t (bytes-byte b))))
+
+;; Independent text escape of s[i..end).
+(def- ref-esc-str ((s str) (i i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= i end) (strbuf-to-str sb) (ref-esc-str s (fx+ i 1) end (strbuf-push-str! sb (ref-esc (byte s i))))))
+
+;; Byte whose class follows density d: 0 mostly plain, 1 half escaped, 2 mostly octal, 3 short escapes and quotes.
+(def- dense-byte ((d i64) (r i64)) -> i64
+  (let ((lo (fxand (fxshr r 4) 255)))
+    (case d
+      (0 (if (fx= (fxand (fxshr r 14) 15) 0) lo (fx+ 97 (fxmod lo 26))))
+      (1 lo)
+      (2 (fxor 128 lo))
+      (else (vec-ref (vec 9 10 13 34 39 92 97 127) (fxand lo 7))))))
+
+;; Appends n bytes of density d.
+(def- dense-bytes ((d i64) (n i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (dense-bytes d (fx- n 1) (lcg seed) (strbuf-push-byte! sb (dense-byte d seed)))))
+
+;; The line `  k: "..."` for s[off..end) after 2 bytes already in the builder, under max-bytes cap.
+(def- quoted-line ((cap i64) (s str) (off i64) (end i64)) -> str
+  (strbuf-to-str (pw/tx-quoted-slice cap (strbuf-push-str! (strbuf-new 8) "ab") "  " "k" s off end)))
+
+;; Compares every escape entry point with the independent escape on slices of 0 to 95 bytes of each density, and the
+;; line writer at the exact max-bytes and one below.
+(def- check-cesc-dense ((i i64) (seed i64)) -> bool
+  (if (fx>= i 1600) t
+    (let* ((n (fxmod i 96)) (off (fxmod (fx/ i 7) 5)) (d (fxand (fxshr seed 9) 3))
+           (s (cat (dense-bytes 1 off seed (strbuf-new 8)) (dense-bytes (if (fx= (fxand i 8) 0) d (fxand i 3)) (fxshr n 1) (lcg seed) (strbuf-new 96))
+                   (dense-bytes d (fx- n (fxshr n 1)) (lcg (fx+ seed 7)) (strbuf-new 96)) "\n"))
+           (end (fx+ off n))
+           (want (ref-esc-str s off end (strbuf-new 400)))
+           (line (cat "ab  k: \"" want "\"\n")))
+      (and (fx= (pw/esc-len s off end 3) (fx+ 3 (len want)))
+           (equal (strbuf-to-str (pw/cesc-loop s off end (strbuf-new 8))) want)
+           (equal (pw/quoted (sub s off end)) (cat "\"" want "\""))
+           (equal (quoted-line (len line) s off end) line)
+           (equal (quoted-line (fx+ (len line) 300) s off end) line)
+           (equal (quoted-line (fx- (len line) 1) s off end) (bytes-byte 1))
+           (check-cesc-dense (fx+ i 1) (lcg (fx+ seed i)))))))
+
+;; Schema of text, raising on a broken fixture.
+(def- schema-of ((text str)) -> pb/PbSchema
+  (match (pb/pb-schema-parse (cat "syntax = \"proto3\"; " text)) ((res/Ok s) s) ((res/Err e) (error e))))
+
+;; Message with map field m of type M filled in the order of ks (value = 1).
+(def- map-of ((sc pb/PbSchema) (ks (list pb/PbVal)) (m pb/PbMsg)) -> pb/PbMsg
+  (if (null ks) m
+    (match (pb/pb-map-put sc m "m" (car ks) (pb/PbInt 1)) ((res/Ok m2) (map-of sc (cdr ks) m2)) ((res/Err e) (error e)))))
+
+;; New empty message of type M.
+(def- new-m ((sc pb/PbSchema)) -> pb/PbMsg
+  (match (pb/pb-msg-new sc "M") ((res/Ok m) m) ((res/Err e) (error e))))
+
+;; True when two results hold the same text, or the same error.
+(def- same? ((a (res/Result str str)) (b (res/Result str str))) -> bool (equal a b))
+
+;; Keys inserted in the order ks and in reverse give the same canonical bytes and text, also when printed or encoded
+;; under schema other; want is the text under sc.
+(def- check-order ((sc pb/PbSchema) (other pb/PbSchema) (ks (list pb/PbVal)) (want str)) -> bool
+  (let ((a (map-of sc ks (new-m sc))) (b (map-of sc (reverse ks) (new-m sc))))
+    (and (equal (pb/pb-to-text sc a) (res/Ok want))
+         (same? (pb/pb-to-text sc a) (pb/pb-to-text sc b))
+         (same? (pb/pb-to-text other a) (pb/pb-to-text other b))
+         (same? (pb/pb-encode-deterministic sc a) (pb/pb-encode-deterministic sc b))
+         (same? (pb/pb-encode-deterministic other a) (pb/pb-encode-deterministic other b)))))
+
+;; Text of map entries with key texts ks and value 1.
+(def- entries-text ((ks (list str)) (acc (list str))) -> str
+  (if (null ks) (bytes-concat (reverse acc)) (entries-text (cdr ks) (cons (cat "m {\n  key: " (car ks) "\n  value: 1\n}\n") acc))))
+
+;; n ascending string keys, or with odd set the last one out of order.
+(def- asc-keys ((i i64) (n i64) (odd bool) (acc (list pb/PbVal))) -> (list pb/PbVal)
+  (if (fx>= i n) (reverse (if odd (cons (pb/PbStr "k00") acc) acc))
+    (asc-keys (fx+ i 1) n odd (cons (pb/PbStr (cat "k" (str (fx+ 100000 i)))) acc))))
+
+;; 64-bit integer key with the given halves.
+(def- long-key ((hi i64) (lo i64)) -> pb/PbVal (pb/PbLong (pb/pb-u64 hi lo)))
+
+;; Map entries come out in key order for keys inserted in that order (no sort then) and in any other order: prefixes,
+;; bytes above 127, signed and unsigned limits, 64-bit halves, bools, a late key and maps past 16 entries.
+(def- check-map-order () -> bool
+  (let* ((ss (schema-of "message M { map<string, int32> m = 1; }")) (si (schema-of "message M { map<int32, int32> m = 1; }"))
+         (su (schema-of "message M { map<uint32, int32> m = 1; }")) (sl (schema-of "message M { map<int64, int32> m = 1; }"))
+         (sq (schema-of "message M { map<uint64, int32> m = 1; }")) (sb (schema-of "message M { map<bool, int32> m = 1; }"))
+         (n 3000) (up (map-of ss (asc-keys 0 n nil nil) (new-m ss))) (down (map-of ss (reverse (asc-keys 0 n nil nil)) (new-m ss)))
+         (late (map-of ss (asc-keys 0 n t nil) (new-m ss))) (late2 (map-of ss (cons (pb/PbStr "k00") (asc-keys 0 n nil nil)) (new-m ss))))
+    (and (check-order ss ss (list (pb/PbStr "") (pb/PbStr "a") (pb/PbStr "ab") (pb/PbStr "b") (pb/PbStr (cat (bytes-byte 195) (bytes-byte 169))))
+                      (entries-text (list "\"\"" "\"a\"" "\"ab\"" "\"b\"" "\"\\303\\251\"") nil))
+         (check-order ss ss nil "") (check-order ss ss (list (pb/PbStr "x")) (entries-text (list "\"x\"") nil))
+         (check-order ss ss (list (pb/PbStr "c") (pb/PbStr "a") (pb/PbStr "b")) (entries-text (list "\"a\"" "\"b\"" "\"c\"") nil))
+         (check-order ss ss (list (pb/PbStr "ab") (pb/PbStr "a")) (entries-text (list "\"a\"" "\"ab\"") nil))
+         (check-order si su (list (pb/PbInt 1) (pb/PbInt 2) (pb/PbInt 2147483647) (pb/PbInt -1)) (entries-text (list "-1" "1" "2" "2147483647") nil))
+         (check-order su si (list (pb/PbInt 1) (pb/PbInt 2147483647) (pb/PbInt 2147483648) (pb/PbInt 4294967295))
+                      (entries-text (list "1" "2147483647" "2147483648" "4294967295") nil))
+         (check-order sl sq (list (long-key 0 5) (long-key 1 4) (long-key 4294967295 6)) (entries-text (list "-4294967290" "5" "4294967300") nil))
+         (check-order sq sl (list (long-key 1 0) (long-key 0 5) (long-key 2147483648 0)) (entries-text (list "5" "4294967296" "9223372036854775808") nil))
+         (check-order sq sl (list (long-key 1 0) (long-key 0 5)) (entries-text (list "5" "4294967296") nil))
+         (check-order si su (list (pb/PbInt -3) (pb/PbInt -1) (pb/PbInt 7)) (entries-text (list "-3" "-1" "7") nil))
+         (check-order sb sb (list (pb/PbBool nil) (pb/PbBool t)) (entries-text (list "false" "true") nil))
+         (same? (pb/pb-encode-deterministic ss up) (pb/pb-encode-deterministic ss down)) (same? (pb/pb-to-text ss up) (pb/pb-to-text ss down))
+         (same? (pb/pb-encode-deterministic ss late) (pb/pb-encode-deterministic ss late2)) (same? (pb/pb-to-text ss late) (pb/pb-to-text ss late2)))))
+
+;; m with entry k -> v of map field m added.
+(def- with-entry ((sc pb/PbSchema) (m pb/PbMsg) (k pb/PbVal) (v pb/PbVal)) -> pb/PbMsg
+  (match (pb/pb-map-put sc m "m" k v) ((res/Ok m2) m2) ((res/Err e) (error e))))
+
+;; Message of type S with fields v and s.
+(def- sub-of ((sc pb/PbSchema) (v i64) (s str)) -> pb/PbVal
+  (match (pb/pb-msg-new sc "S")
+    ((res/Err e) (error e))
+    ((res/Ok s0) (match (pb/pb-set sc s0 "v" (pb/PbInt v))
+                   ((res/Err e) (error e))
+                   ((res/Ok s1) (match (pb/pb-set sc s1 "s" (pb/PbStr s)) ((res/Ok s2) (pb/PbMsgV s2)) ((res/Err e) (error e))))))))
+
+;; Canonical encoding of m under sc and max-bytes cap.
+(def- encode-under ((sc pb/PbSchema) (m pb/PbMsg) (cap i64)) -> (res/Result str str)
+  (pb/pb-encode-deterministic-opts sc m (pb/pbopts-with-max-bytes (pb/pb-default-opts) cap)))
+
+;; The error of a map is the first one in key order, and a size tree lists its messages in key order, although the size
+;; pass walks the entries as they were inserted.
+(def- check-size-order () -> bool
+  (let* ((sa (schema-of "message M { map<uint32, sint32> m = 1; }")) (sb (schema-of "message M { map<int32, int32> m = 1; }"))
+         (neg (pb/PbInt -1))
+         (m1 (with-entry sa (with-entry sa (with-entry sa (new-m sa) (pb/PbInt 3000000000) neg) (pb/PbInt 2) neg) (pb/PbInt 1) neg))
+         (ta (schema-of "message M { map<string, S> m = 1; } message S { sint32 v = 1; string s = 2; }"))
+         (tb (schema-of "message M { map<string, S> m = 1; } message S { int32 v = 1; string s = 2; }"))
+         (m2 (with-entry ta (with-entry ta (with-entry ta (new-m ta) (pb/PbStr "c") (sub-of ta -1 "long string")) (pb/PbStr "a") (sub-of ta 5 ""))
+                         (pb/PbStr "b") (sub-of ta -7 "x"))))
+    (and (equal (encode-under sb m1 25) (res/Err "protobuf: encoded size exceeds max-bytes"))
+         (equal (encode-under sb m1 60) (res/Err "protobuf: invalid value for M.m (int32)"))
+         (match (pb/pb-encode-deterministic tb m2)
+           ((res/Err _) nil)
+           ((res/Ok w) (match (pb/pb-decode-msg tb "M" w)
+                         ((res/Err _) nil)
+                         ((res/Ok m3) (and (equal (pb/pb-to-text tb m3) (pb/pb-to-text tb m2))
+                                           (equal (pb/pb-encode-deterministic tb m3) (res/Ok w))))))))))
+
+;; Appends records i..n of field num (wire type 0, value i), with a two-byte tag for fields above 15.
+(def- var-run ((num i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (var-run num (fx+ i 1) n (pw/put-v32 (pw/put-v32 sb (fxshl num 3)) i))))
+
+;; Text lines "nm: i" for i..n.
+(def- var-text ((nm str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (var-text nm (fx+ i 1) n (strbuf-push-str! sb (cat nm ": " (str i) "\n")))))
+
+;; Record of field num holding s (under 128 bytes).
+(def- str-rec ((num i64) (s str)) -> str
+  (cat (strbuf-to-str (pw/put-v32 (strbuf-new 5) (fxor (fxshl num 3) 2))) (bytes-byte (len s)) s))
+
+;; Text of w decoded as M under max-fields lim, or the decode error.
+(def- text-under ((sc pb/PbSchema) (w str) (lim i64)) -> (res/Result str str)
+  (match (pb/pb-decode-msg-opts sc "M" w (pb/pbopts-with-max-fields (pb/pb-default-opts) lim)) ((res/Ok m) (pb/pb-to-text sc m)) ((res/Err e) (res/Err e))))
+
+;; Runs of unpacked records give the same message as single records: interrupted runs, two-byte tags that share a first
+;; byte, three-byte tags, merging, the exact max-fields limit and a malformed element or tag late in a run.
+(def- check-runs () -> bool
+  (let* ((sc (schema-of (cat "message M { repeated int32 v = 1; repeated string s = 2; repeated string z = 20; repeated int32 u = 21; "
+                             "repeated string y = 36; repeated string h = 3000; repeated string i = 3016; }")))
+         (w1 (cat (var-run 1 0 40 (strbuf-new 128)) (str-rec 2 "a") (str-rec 2 "") (var-run 1 40 60 (strbuf-new 64)) (str-rec 2 "b")
+                  (str-rec 20 "p") (str-rec 20 "q") (str-rec 36 "r") (str-rec 36 "s") (str-rec 3000 "t") (str-rec 3000 "") (str-rec 3016 "x")
+                  (var-run 21 0 3 (strbuf-new 16)) (str-rec 21 (cat (bytes-byte 1) (bytes-byte 2))) (var-run 21 9 10 (strbuf-new 4))))
+         (t1 (cat (var-text "v" 0 60 (strbuf-new 256)) "s: \"a\"\ns: \"\"\ns: \"b\"\nz: \"p\"\nz: \"q\"\n"
+                  "u: 0\nu: 1\nu: 2\nu: 1\nu: 2\nu: 9\ny: \"r\"\ny: \"s\"\nh: \"t\"\nh: \"\"\ni: \"x\"\n"))
+         (big (var-run 1 0 400 (strbuf-new 1200))))
+    (and (equal (text-under sc w1 1000) (res/Ok t1))
+         (equal (text-under sc big 400) (res/Ok (var-text "v" 0 400 (strbuf-new 4000))))
+         (equal (text-under sc big 399) (res/Err "protobuf: max fields exceeded"))
+         (equal (text-under sc (cat big (bytes-byte 8)) 1000) (res/Err "protobuf: truncated input"))
+         (equal (text-under sc (cat big (bytes-byte 8)) 400) (res/Err "protobuf: max fields exceeded"))
+         (equal (text-under sc (cat (str-rec 20 "p") (bytes-byte 162)) 1000) (res/Err "protobuf: truncated input"))
+         (equal (text-under sc (cat (str-rec 2 "ok") (str-rec 2 (bytes-byte 255))) 1000) (res/Err "protobuf: invalid UTF-8 in string field"))
+         (match (pb/pb-decode-msg sc "M" w1)
+           ((res/Err _) nil)
+           ((res/Ok m) (match (pb/pb-merge-from-bytes sc m (cat (var-run 1 60 70 (strbuf-new 32)) (str-rec 2 "c") (str-rec 2 "d")))
+                         ((res/Err _) nil)
+                         ((res/Ok m2) (and (equal (pb/pb-msg-size m2) (len (match (pb/pb-encode-msg sc m2) ((res/Ok w) w) ((res/Err _) ""))))
+                                           (string-eq-at (match (pb/pb-to-text sc m2) ((res/Ok x) x) ((res/Err e) e)) 0 (var-text "v" 0 70 (strbuf-new 256)))))))))))
+
+;; A 303-byte record of field 3, which keeps the messages below past the tape decoder's 256-byte minimum.
+(def- pad-rec () -> str (cat (bytes-byte 26) (bytes-byte 172) (bytes-byte 2) (rep-b 120 300 (strbuf-new 300))))
+
+;; Result code of the tape decoder for a message that starts with byte tb, under max-fields lim.
+(def- tape-code ((sc pb/PbSchema) (tb i64) (lim i64)) -> i64
+  (bind ((_t (? pf/PbTape)) (rc i64)) (pf/pb-tape-decode (pg/pbschema-fast sc) "M" (cat (bytes-byte tb) (pad-rec)) 100 lim) rc))
+
+;; Size of the message w plus the padding record under max-fields lim, or its error.
+(def- size-under ((sc pb/PbSchema) (w str) (lim i64)) -> str
+  (match (pb/pb-decode-msg-opts sc "M" (cat w (pad-rec)) (pb/pbopts-with-max-fields (pb/pb-default-opts) lim))
+    ((res/Ok m) (str (pb/pb-msg-size m))) ((res/Err e) e)))
+
+;; Messages of 256 bytes or more whose first tag the tape decoder cannot take keep the result or error of the general
+;; one, and the tape decoder itself keeps its codes for them.
+(def- check-first-tag () -> bool
+  (let ((sc (schema-of "message M { repeated double d = 1; map<string, int32> m = 2; bytes b = 3; }")))
+    (and (fx= (tape-code sc 9 9) -99) (fx= (tape-code sc 9 0) -7) (fx= (tape-code sc 12 9) -10) (fx= (tape-code sc 14 9) -9)
+         (fx= (tape-code sc 12 0) -10) (fx= (tape-code sc 1 0) -99) (fx= (tape-code sc 160 0) -99)
+         (equal (size-under sc (cat (bytes-byte 9) "12345678") 9) "313")
+         (equal (size-under sc (cat (bytes-byte 18) (bytes-byte 3) (bytes-byte 10) (bytes-byte 1) "a") 9) "310")
+         (equal (size-under sc (cat (bytes-byte 160) (bytes-byte 1) (bytes-byte 5)) 9) "306")
+         (equal (size-under sc (bytes-byte 12) 9) "protobuf: unexpected end-group tag")
+         (equal (size-under sc (bytes-byte 14) 9) "protobuf: invalid wire type")
+         (equal (size-under sc (bytes-byte 11) 9) "protobuf: group wire types are not supported")
+         (equal (size-under sc (bytes-byte 1) 9) "protobuf: invalid tag (over 5 bytes, or field number 0 or above 536870911)")
+         (equal (size-under sc (bytes-byte 9) 0) "protobuf: max fields exceeded"))))
+
+;; Runs the wire, grammar, packed-vector, text escape, map order and unpacked run suites.
 (def main () -> str
   (let* ((c1 (check-parity-sha256))
          (c2 (check-cesc-swar-lanes 0 0))
@@ -505,7 +716,12 @@
          (c6 (check-block-comments-linear))
          (c7 (check-tx-line-i64-caps))
          (c8 (check-o1-stack))
-         (c9 (check-packed-u32-boundary)))
+         (c9 (check-packed-u32-boundary))
+         (c10 (check-cesc-dense 0 12345))
+         (c11 (check-map-order))
+         (c12 (check-size-order))
+         (c13 (check-runs))
+         (c14 (check-first-tag)))
     (cond
       ((not c1) "FAIL: parity-sha256")
       ((not c2) "FAIL: cesc-swar-lanes")
@@ -516,4 +732,9 @@
       ((not c7) "FAIL: tx-line-i64-caps")
       ((not c8) "FAIL: o1-stack")
       ((not c9) "FAIL: packed-u32-boundary")
+      ((not c10) "FAIL: cesc-dense")
+      ((not c11) "FAIL: map-order")
+      ((not c12) "FAIL: size-order")
+      ((not c13) "FAIL: unpacked-runs")
+      ((not c14) "FAIL: first-tag")
       (t "ALL_TESTS_PASSED"))))

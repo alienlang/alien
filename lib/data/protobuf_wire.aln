@@ -329,29 +329,69 @@
            i)))
       (t i)))
 
-  ;; Appends C-style escaped s[lo..hi) for already-clamped bounds, so dense binary payloads do not re-clamp per byte.
-  (def- cesc-in ((s str) (lo i64) (hi i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= lo hi) sb
-      (let* ((j (cesc-plain-end s lo hi))
-             ((s1 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb s lo j) sb)))
-        (if (fx>= j hi) s1
-          (let ((b (byte s j)))
-            (cesc-in s (fx+ j 1) hi
-                       (case b
-                         (10 (strbuf-push-u16! s1 28252))
-                         (13 (strbuf-push-u16! s1 29276))
-                         (9 (strbuf-push-u16! s1 29788))
-                         (34 (strbuf-push-u16! s1 8796))
-                         (39 (strbuf-push-u16! s1 10076))
-                         (92 (strbuf-push-u16! s1 23644))
-                         (else (strbuf-push-u32! s1
-                                 (fxor 92 (fxor (fxshl (fx+ 48 (fxshr b 6)) 8)
-                                                (fxor (fxshl (fx+ 48 (fxand (fxshr b 3) 7)) 16)
-                                                      (fxshl (fx+ 48 (fxand b 7)) 24)))))))))))))
+  ;; 256 escapes as 4-byte little-endian words (the byte itself, `\` and a letter, or `\` and 3 octal digits), then
+  ;; the 256 widths of those escapes in bits.
+  (defmacro cesc-lut ()
+    (let ((go (lambda (self b esc wid)
+                (if (fx< b 0) (bytes-concat (append esc wid))
+                  (let ((e (case b
+                             (9 29788) (10 28252) (13 29276) (34 8796) (39 10076) (92 23644)
+                             (else (if (and (fx>= b 32) (fx< b 127)) b
+                                     (fx+ 808464476 (fx+ (fxshl (fxshr b 6) 8)
+                                       (fx+ (fxshl (fxand (fxshr b 3) 7) 16) (fxshl (fxand b 7) 24)))))))))
+                    (self self (fx- b 1) (cons (bytes-u32 e) esc)
+                      (cons (bytes-byte (cond ((fx> e 65535) 32) ((fx> e 255) 16) (t 8))) wid)))))))
+      (go go 255 nil nil)))
+
+  ;; Escape word and escape width in bits of byte b.
+  (defmacro cesc-word (b) `(bytes-u32-at (cesc-lut) (fxshl ,b 2)))
+  (defmacro cesc-bits (b) `(byte (cesc-lut) (fx+ 1024 ,b)))
+
+  ;; Appends the n low bits (whole bytes, under 64) of acc.
+  (def- cesc-flush ((acc i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= n 0) sb (cesc-flush (fxshr acc 8) (fx- n 8) (strbuf-push-byte! sb (fxand acc 255)))))
+
+  ;; Appends the n bits (whole bytes, under 64) of acc that are not pushed yet and then C-style escaped s[i..end) for
+  ;; already-clamped bounds. A word with 3 or more escapes takes a step of 4 bytes with no branch on the byte class,
+  ;; which packs the escapes of two bytes at a time; other words push plain runs as slices and escapes one by one.
+  (def- cesc-in ((s str) (i i64) (end i64) (acc i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i end) (cesc-flush acc n sb))
+      ((fx> 8 (fx- end i))
+       (if (fx>= n 32)
+         (cesc-in s i end (fxshr acc 32) (fx- n 32) (strbuf-push-u32! sb (fxand acc 4294967295)))
+         (let ((b (byte s i))) (cesc-in s (fx+ i 1) end (fxor acc (fxshl (cesc-word b) n)) (fx+ n (cesc-bits b)) sb))))
+      (t
+       (let ((m (cesc-bad-u64 (bytes-u64-at s i))))
+         (if (fx< (i64-popcnt m) 3)
+           (let* ((j (if (u64= m 0) (cesc-plain-end s (fx+ i 8) end) (fx+ i (fxshr (i64-ctz m) 3))))
+                  ((s0 !strbuf) (if (fx= n 0) sb (cesc-flush acc n sb)))
+                  ((s1 !strbuf) (if (fx> j i) (strbuf-push-slice! s0 s i j) s0)))
+             (if (fx>= j end) s1
+               (let ((e (cesc-word (byte s j))))
+                 (cesc-in s (fx+ j 1) end 0 0 (if (fx> e 65535) (strbuf-push-u32! s1 e) (strbuf-push-u16! s1 e))))))
+           (let* ((w (bytes-u32-at s i))
+                  (b0 (fxand w 255)) (b1 (fxand (fxshr w 8) 255)) (b2 (fxand (fxshr w 16) 255)) (b3 (fxshr w 24))
+                  (k0 (cesc-bits b0)) (k2 (cesc-bits b2))
+                  (v0 (u64-or (cesc-word b0) (u64-shl (cesc-word b1) k0)))
+                  (v2 (u64-or (cesc-word b2) (u64-shl (cesc-word b3) k2)))
+                  (w0 (u64-or acc (u64-shl v0 n)))
+                  (n0 (fx+ n (fx+ k0 (cesc-bits b1))))
+                  (f0 (fx>= n0 64))
+                  (r0 (u64-shr (u64-shr v0 8) (fx- 56 n)))
+                  ((s1 !strbuf) (if f0 (strbuf-push-u64! sb w0) sb))
+                  (a1 (if f0 r0 w0))
+                  (n1 (if f0 (fx- n0 64) n0))
+                  (w1 (u64-or a1 (u64-shl v2 n1)))
+                  (n2 (fx+ n1 (fx+ k2 (cesc-bits b3)))))
+             (if (fx< n2 64)
+               (let ((a2 (u64-and w1 72057594037927935))) (cesc-in s (fx+ i 4) end (if (fixnump a2) a2 0) n2 s1))
+               (let ((a2 (u64-shr (u64-shr v2 8) (fx- 56 n1))))
+                 (cesc-in s (fx+ i 4) end (if (fixnump a2) a2 0) (fx- n2 64) (strbuf-push-u64! s1 w1))))))))))
   ;; Appends C-style escaped s[i..n) with clamped bounds via 8B SWAR plain runs and bulk strbuf-push-slice!.
   (def- cesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (let* ((slen (len s)) (lo (if (fx< i 0) 0 i)) (hi (if (fx> n slen) slen n)))
-      (cesc-in s lo hi sb)))
+      (cesc-in s lo hi 0 0 sb)))
 
   ;; Double-quoted C-escaped text of bytes via 8B SWAR cesc-loop.
   (def- quoted ((s str)) -> str
@@ -369,16 +409,17 @@
     (if (fx<= n 0) acc
       (strbuf-to-str (strbuf-push-str! (hex-pad-sb v (fxshl (fx- n 1) 2) (strbuf-new (fx+ n (len acc)))) acc))))
 
-  ;; Length of the C-style escape of s[lo, hi) for already-clamped bounds via 8B SWAR plain-run skips.
-  (def- esc-len-in ((s str) (lo i64) (hi i64) (acc i64)) -> i64
-    (if (fx>= lo hi) acc
-      (let* ((j (cesc-plain-end s lo hi)) (a1 (fx+ acc (fx- j lo))))
-        (if (fx>= j hi) a1
-          (esc-len-in s (fx+ j 1) hi (fx+ a1 (case (byte s j) ((9 10 13 34 39 92) 2) (else 4))))))))
-  ;; Length of the C-style escape of s[i, n) with clamped bounds.
+  ;; acc plus the bytes that escaping adds to s[lo, hi) for already-clamped bounds, stopping early once above lim.
+  (def- esc-extra ((s str) (lo i64) (hi i64) (acc i64) (lim i64)) -> i64
+    (cond
+      ((or (fx>= lo hi) (fx> acc lim)) acc)
+      (t (let ((n (fxshr (cesc-bits (byte s lo)) 3)) (nxt (fx+ lo 1)))
+           (esc-extra s (if (fx= n 1) (cesc-plain-end s nxt hi) nxt) hi (fx+ acc (fx- n 1)) lim)))))
+
+  ;; Length of the C-style escape of s[i, n) with clamped bounds, added to acc.
   (def- esc-len ((s str) (i i64) (n i64) (acc i64)) -> i64
     (let* ((slen (len s)) (lo (if (fx< i 0) 0 i)) (hi (if (fx> n slen) slen n)))
-      (esc-len-in s lo hi acc)))
+      (if (fx>= lo hi) acc (esc-extra s lo hi (fx+ acc (fx- hi lo)) 1152921504606846975))))
 
   ;; Appends the varint length of x and then its bytes via fast word-packed varint.
   (def- put-len-str ((sb !strbuf) (x str)) -> !strbuf
@@ -441,20 +482,20 @@
         ((or (fx< k 0) (fx> n cap) (fx> k (fx- cap n))) (tx-fail-code sb 1))
         (t sb))))
 
-  ;; Appends `ind`, `label`, and separator `sep` onto sb (shared by text-format writers).
-  (def- tx-key ((sb !strbuf) (ind str) (label str) (sep str)) -> !strbuf
-    (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb ind) label) sep))
+  ;; Appends `ind`, `label` and the 2-byte separator `sep` onto sb (shared by text-format writers).
+  (def- tx-key ((sb !strbuf) (ind str) (label str) (sep i64)) -> !strbuf
+    (strbuf-push-u16! (strbuf-push-str! (if (fx= (len ind) 0) sb (strbuf-push-str! sb ind)) label) sep))
 
   ;; Appends one `ind label: text` line, returning a 1-byte sentinel on cap overflow.
   (def- tx-line ((cap i64) (sb !strbuf) (ind str) (label str) (text str)) -> !strbuf
     (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (len text) 3)))))
       (if (fx= (strbuf-len r) 1) r
-        (strbuf-push-byte! (strbuf-push-str! (tx-key r ind label ": ") text) 10))))
+        (strbuf-push-byte! (strbuf-push-str! (tx-key r ind label 8250) text) 10))))
 
   ;; Appends `ind label {` and a newline, returning a 1-byte sentinel on cap overflow.
   (def- tx-open ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
     (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) 3))))
-      (if (fx= (strbuf-len r) 1) r (tx-key r ind label " {\n"))))
+      (if (fx= (strbuf-len r) 1) r (strbuf-push-byte! (tx-key r ind label 31520) 10))))
 
   ;; Appends `ind }` and a newline, returning a 1-byte sentinel on cap overflow.
   (def- tx-close ((cap i64) (sb !strbuf) (ind str)) -> !strbuf
@@ -466,7 +507,7 @@
   (def- tx-empty-block ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
     (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (fxshl (len ind) 1) (len label)) 5))))
       (if (fx= (strbuf-len r) 1) r
-        (strbuf-push-str! (strbuf-push-str! (tx-key r ind label " {\n") ind) "}\n"))))
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! (tx-key r ind label 31520) 10) ind) "}\n"))))
 
   ;; Appends k copies of prebuilt block blk into sb (O(1) stack).
   (def- tx-empty-repeat-loop ((sb !strbuf) (blk str) (k i64)) -> !strbuf
@@ -503,11 +544,11 @@
            ;; length scan; near the cap the exact scan still decides, which keeps the error boundary unchanged.
            ((r !strbuf) (if (and (not (fx= n0 1)) (fx<= n0 cap) (fx<= (fx+ over (fxshl (fx- hi lo) 2)) (fx- cap n0)))
                           sb
-                          (tx-room cap sb (fx+ over (if (fx= j hi) (fx- hi lo) (esc-len-in x j hi (fx- j lo))))))))
+                          (tx-room cap sb (esc-extra x j hi (fx+ over (fx- hi lo)) (fx- cap n0))))))
       (if (fx= (strbuf-len r) 1) r
-        (let* (((h !strbuf) (strbuf-push-byte! (tx-key r ind label ": ") 34))
+        (let* (((h !strbuf) (strbuf-push-byte! (tx-key r ind label 8250) 34))
                ((prefix !strbuf) (if (fx> j lo) (strbuf-push-slice! h x lo j) h))
-               ((q !strbuf) (if (fx= j hi) prefix (cesc-in x j hi prefix))))
+               ((q !strbuf) (if (fx= j hi) prefix (cesc-in x j hi 0 0 prefix))))
           (strbuf-push-u16! q 2594)))))
 
   ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking escaped size against cap first.

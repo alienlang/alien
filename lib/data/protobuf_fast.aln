@@ -807,6 +807,12 @@
                                (pb-tape-loop (put tv ti w0) stk f16 s np ep (fx+ bsz dsz) (fx+ ti 1) b1 hpn1 sp-dm)
                                (pb-tape-loop (put (put tv ti w0) (fx+ ti 1) w1) stk f16 s np ep (fx+ bsz dsz) (fx+ ti 2) b1 hpn1 sp-dm))
                              (values tv np)))))))))))))))
+  ;; True when pb-tape-loop would stop with code -99 at the first tag of s, before the tape is allocated.
+  (def- slow-start? ((f16 i32-vec) (fbase i64) (s str) (budget i64)) -> bool
+    (and (fx> (len s) 0) (fx> budget 0)
+         (let ((tb (byte s 0)))
+           (or (fx< tb 8) (fx>= tb 128)
+               (and (fx= (i32-vec-ref f16 (fx+ fbase tb)) 0) (not (fx= (fxand tb 7) 4)) (fx< (fxand tb 7) 6))))))
   ;; Entry point for schema-guided Protobuf preorder tape decode; O(1) entry using cached schema-time f128 (1..512 messages).
   (def pb-tape-decode ((plan PbFastPlan) (tn str) (s str) (maxd-cap i64) (budget i64)) -> (values (? PbTape) i64)
     (let* ((mid (map-get (pbplanfast-by-name plan) tn))
@@ -814,7 +820,7 @@
            (f16 (pbplanfast-f16 plan))
            (nm (len fms)))
       (if (or (null mid) (null f16) (fx< mid 0) (fx>= mid nm) (fx= nm 0) (fx> nm 512)
-              (fx< maxd-cap 0) (fx> maxd-cap 100) (fx< budget 0) (fx> (len s) 67108864))
+              (fx< maxd-cap 0) (fx> maxd-cap 100) (fx< budget 0) (fx> (len s) 67108864) (slow-start? f16 (fxshl mid 7) s budget))
         (values nil -99)
         (let* ((n (len s)) (est (fx/ n 48))
                (cap (cond ((fx< est 64) 64) ((fx> est 120000) 120000) (t est)))
