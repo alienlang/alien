@@ -366,7 +366,14 @@
     (vec "copy half a pair" 7 "((= tag 6) 16)" "((= tag 6) n)")
     (vec "copy a view node" 7 "(t -1))" "(t n))")
     (vec "write past the end of the nursery" 7 "(> end (-" "(> (- end 8) (-")
-    (vec "refuse an empty string at the end of a slab" 8 "(if (u> p (- (len s) 8))" "(if (u> p (- (len s) 16))")))
+    (vec "refuse an empty string at the end of a slab" 8 "(if (u> p (- (len s) 8))" "(if (u> p (- (len s) 16))")
+    (vec "accept a bytecode buffer below its minimum (bc_max_bytes)" 1 "((= i 12) 80)" "((= i 12) 0)")
+    (vec "accept a tree size that is no multiple of 8" 1 "(= (bit-and (ptr-load-u32 cfg 6) 7) 0)" "(= (bit-and (ptr-load-u32 cfg 6) 7) (bit-and (ptr-load-u32 cfg 6) 7))")
+    (vec "use the wrong index hash" 3 "10617743044" "10617743045")
+    (vec "record the wrong forwarding word" 5 "(set! used (+ (shr off 3) 1))" "(set! used (shr off 3))")
+    (vec "record the wrong arena in a copied header" 5 "(shl (load-u8 d (* w 3)) 8)" "(shl (load-u8 d 0) 8)")
+    (vec "return a copy without its tag" 5 "(+ (- (+ to (shl used 3)) 8) tag)" "(- (+ to (shl used 3)) 8)")
+    (vec "stop the copy one word early" 5 "(while (< i end)" "(while (< i (- end 8))")))
 
 ;; Faults that only show at an address with its top bit set, which Wasm32 does not have.
 (def- tagged-faults () -> (list (tuple str i64 str str))
@@ -379,7 +386,8 @@
   (list
     (vec "narrow the Wasm32 source arena used load to u16" 13
       "(set! used (if (= w 8) (load-u64 s used) (load-u32 s used)))"
-      "(set! used (if (= w 8) (load-u64 s used) (load-u16 s used)))")))
+      "(set! used (if (= w 8) (load-u64 s used) (load-u16 s used)))")
+    (vec "narrow the Wasm32 word load to u16" 5 "(load-u32 s off)" "(load-u16 s off)")))
 
 ;; The leaf sources with their cases, their driver and what a failure is called.
 (def- core-suite () -> (vec str)
@@ -586,17 +594,24 @@
       (+ regs
          (if (null clang) (progn (print "[SKIP] Runtime leaf prototypes: clang not found") 1)
            (check-protos wd clang (list (cons "x86-64-linux" "x86_64-linux-gnu") (cons "aarch64-linux" "aarch64-linux-gnu")
-                                        (cons "aarch64-apple-ios" "arm64-apple-ios17.0") (cons "wasm32-none" "wasm32"))))))))
+                                        (cons "x86-64-linux-android" "x86_64-linux-android28") (cons "aarch64-linux-android" "aarch64-linux-android28")
+                                        (cons "aarch64-apple-ios" "arm64-apple-ios17.0") (cons "aarch64-apple-ios-sim" "arm64-apple-ios17.0-simulator")
+                                        (cons "aarch64-apple-darwin" "arm64-apple-macos14.0") (cons "wasm32-none" "wasm32"))))))))
+
+;; The standalone leaf must verify without --allow-extern-c on Wasm32 too (the audit otherwise skips the verifier there).
+(def- check-wasm-verify ((dir str)) -> i64 (!fs !fs-ro !exec !io)
+  (progn (build-leaf "wasm32-none" "-O2" "ext/touch/core/am_runtime_leaf_s.als" (cat dir "/wasm_verify.o") nil) 0))
 
 ;; Trace both runtime builds, then run the leaves on every target this host can execute.
 (def- run-suite ((cc str) (dir str)) -> i64 (!fs !fs-ro !exec !io)
   (let* ((isolated (= (at (sh/exec-cmd (append (isolation) (list "/bin/true")) "") 0) 0))
          (host-target (native/dbm-host-alien-target)) (probe (probe-objs dir)) (layouts (check-layouts dir))
+         (wasm (check-wasm-verify dir))
          (vm (check-build cc dir nil isolated probe)) (aot (check-build cc dir t isolated probe))
          (host (+ (check-host dir cc host-target (core-suite) (leaf-faults)) (check-host dir cc host-target (slab-suite) (append (slab-faults) (tagged-faults)))))
          (cross (+ (check-cross dir (core-suite) (null-faults)) (check-cross dir (slab-suite) (wasm-slab-faults))))
          (abi (check-abi dir)))
-    (print (if (> (+ layouts vm aot host cross abi) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
+    (print (if (> (+ layouts vm aot host cross abi wasm) 0) "[PASSED-WITH-SKIPS] test_runtime_leaf_s" "[PASS] test_runtime_leaf_s"))
     0))
 
 ;; Execute in a fresh directory, including when the consolidated runner is sharded.
