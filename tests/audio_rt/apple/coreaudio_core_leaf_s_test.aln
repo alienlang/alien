@@ -6,18 +6,20 @@
 (import apple.core_leaf_suite)
 (import apple.core_leaf_suite :as cs)
 (import apple.macho_audit :as ma)
+(import audio_rt_host_helpers :only (ca-core-leaf-flags))
 (import bridges.leaf_suite_helpers :only (minos all-p map-l bad))
 (import bridges.core_header_pins :only (record-pins kernel-pins))
 (import bridges.core_driver_boundary :only (stray-writes))
 
-;; The leaf exports exactly these 20 leaves. Helpers stay local.
+;; The leaf exports exactly these 7 leaves. Helpers stay local.
 (def- expected-syms () -> (list str)
-  (list "adsp_s_cac_extra_n" "adsp_s_cac_ctx_complete" "adsp_s_cac_cb_unready" "adsp_s_cac_cb_reject"
-        "adsp_s_cac_cb_admitted" "adsp_s_cac_audio_in" "adsp_s_cac_capture" "adsp_s_cac_chunk"
-        "adsp_s_cac_finish" "adsp_s_cac_mgr_preflight" "adsp_s_cac_mgr_pause"
-        "adsp_s_cac_mgr_teardown_begin" "adsp_s_cac_mgr_teardown_step" "adsp_s_cac_mgr_slab"
-        "adsp_s_cac_mgr_setup" "adsp_s_cac_mgr_unit_ok" "adsp_s_cac_mgr_unit_cleanup"
-        "adsp_s_cac_mgr_unit_failed" "adsp_s_cac_mgr_publish" "adsp_s_cac_mgr_destroy_step"))
+  (list "adsp_s_cac_ctx_bytes" "adsp_s_cac_ctx_bufs" "adsp_s_cac_gate" "adsp_s_cac_begin" "adsp_s_cac_chunk"
+        "adsp_s_cac_finish" "adsp_s_cac_mgr_next"))
+
+;; The shared shim leaves it calls, which are its only undefined symbols.
+(def- shim-imports () -> (list str)
+  (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_ca_bufs_check" "adsp_s_sh_ca_cb_gate" "adsp_s_sh_ca_ts_step"
+        "adsp_s_sh_core_val_prep" "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_slab_reusable"))
 
 ;; The public functions the adapter driver calls, each through a register guard.
 (def- adapter-calls () -> (list str)
@@ -73,59 +75,87 @@
 
 ;; Each mutant is a unique replacement in live production source.
 (def- leaf-mutations () -> (list (list str))
-  (list (list "closed valid block stays audible" "(if (>= act 3) (call-leaf" "(if (= act 3) (call-leaf")
+  (list (list "closed valid block stays audible" "(or (= err -50) (= act 4))" "(= err -50)")
+        (list "bad list keeps its valid channels" "(or (= err -50) (= act 4))" "(= act 4)")
         (list "closed valid block isn't flagged silent" "(if (= act 4) (call-leaf ca-silence flags 1))" "")
-        (list "bad buffers keep their valid channels" "mask 0 frames))))" "mask 0 0))))")
-        (list "invalid callback leaves no gap" "(or (!= val_err 0) (and (= frames 0)" "(or (= val_err 1) (and (= frames 0)")
-        (list "empty callback invents a gap" "(!= (bit-or gap jump) 0)" "(= 0 0)")
-        (list "timestamp jump counts as a chunk error" "(offsetof adsp_shim_stats ts_discontinuities)"
-              "(offsetof adsp_shim_stats chunk_errors)")
+        (list "held context reports success" "(if (= err 0) -10863 err)" "err")
+        (list "unready callback isn't counted" "(progn (call-leaf ca-stat-add ctx (offsetof shim_stats callbacks_rejected_unready) 1) (return -10863))"
+              "(return -10863)")
+        (list "full-size callback is oversized" "(> frames (field-get adsp_ca_ctx h_max ctx))" "(>= frames (field-get adsp_ca_ctx h_max ctx))")
+        (list "oversized block counts as bad buffers" "(if (!= oversized 0) (offsetof shim_stats callbacks_oversized)"
+              "(if (= oversized 2) (offsetof shim_stats callbacks_oversized)")
+        (list "invalid callback leaves no gap" "callbacks_bad_buffers)) 1)\n          (call-leaf ca-mark-gap ctx)" "callbacks_bad_buffers)) 1)")
+        (list "invalid timestamp counts" "(!= (bit-and (field-get adsp_ca_timestamp flags rec 0) 1) 0)" "(!= (field-get adsp_ca_timestamp flags rec 0) 0)")
+        (list "timestamp jump counts as a chunk error" "(offsetof shim_stats ts_discontinuities)" "(offsetof shim_stats chunk_errors)")
+        (list "failed callback renders" "(if (!= status 0) (return -1))" "")
+        (list "empty callback invents a gap" "(if (!= gap 0) (call-leaf ca-mark-gap ctx))" "(call-leaf ca-mark-gap ctx)")
+        (list "empty callback drops its gap" "(if (!= gap 0) (call-leaf ca-mark-gap ctx))" "")
         (list "capture gap isn't marked" "(if (= cap 0) (call-leaf ca-mark-gap ctx))" "")
         (list "partial capture counts as usable" "(= mask all)" "(!= mask 0)")
-        (list "chunk ignores the kernel limit" "(if (> rem limit) limit rem)" "(if (> rem limit) rem rem)")
+        (list "gap doesn't reach the validity bus" "(if (!= gap 0) 4 0)" "0")
+        (list "unusable capture reaches the kernel" "(return (if (!= cap 0) mask 0))" "(return mask)")
+        (list "validity bus counts as audio" "(bit-and (- ci 1) 4294967295)" "ci")
+        (list "chunk ignores the kernel limit" "(if (> rem limit) limit rem)" "rem")
+        (list "chunk tables stay at the first frame" "(bit-or done (shl mask 32))" "(shl mask 32)")
         (list "silence flag never clears" "4294967279" "4294967295")
         (list "masked silencing writes nothing" "(while (< i frames) (ptr-put-u32! p i 0)" "(while (< i start) (ptr-put-u32! p i 0)")
-        (list "failed chunk erases rendered frames" "done frames)\n      (call-leaf ca-mark-gap ctx)"
-              "0 frames)\n      (call-leaf ca-mark-gap ctx)")
+        (list "failed chunk erases rendered frames" "ctx)) 1) done frames)" "ctx)) 1) 0 frames)")
         (list "failed chunk leaves no gap" "done frames)\n      (call-leaf ca-mark-gap ctx)" "done frames)")
-        (list "teardown drops the retired context" "mgr (field-get adsp_ca_manager active_ctx mgr))" "mgr 0)")
-        (list "teardown codes shift" "(- 0 (+ 10 step))" "(- 0 (+ 11 step))")
-        (list "uncertain unit counts as disposed" "(if (= rc -100) (return 0))" "(if (= rc -100) (return 1))")
-        (list "failed manager frees its slab" "(!= (field-get adsp_ca_manager failed mgr) 0) (return 0)"
-              "(= (field-get adsp_ca_manager failed mgr) 9) (return 0)")
-        (list "stray word after the action flags" "(if (ptr-null? flags) (return 0))"
-              "(if (ptr-null? flags) (return 0)) (ptr-put-u32! flags 1 2779096485)" ": guard after action flags at ")
-        (list "stray count after the stats" "(let ((_p i64 (atomic-xadd-u64! st (shr off 3) d :relaxed))) (return 0))"
-              "(let ((_p i64 (atomic-xadd-u64! st (shr off 3) d :relaxed)) (_q i64 (atomic-xadd-u64! st 12 1 :relaxed))) (return 0))"
-              ": guard after stats at ")
+        (list "rendered frames aren't counted" "(call-leaf ca-stat-add ctx (offsetof shim_stats frames_rendered) done)" "")
+        (list "context has no room for the extra outputs" "(* (- co spk) (* h_max 4))" "0")
+        (list "scratch spans overlap" "(+ zero (* span 2))" "(+ zero span)")
+        (list "teardown drops the retired context" "(field-put! adsp_ca_manager retired_ctx mgr old)" "")
+        (list "teardown codes shift" "(- -7 step)" "(- -8 step)")
+        (list "failed teardown isn't latched" "(return (call-leaf ca-latch mgr (- -7 step)))" "(return (- -7 step))")
+        (list "restart isn't counted" "(field-put! adsp_ca_run had_active run 1)" "")
+        (list "fitting slab is replaced" "(if (!= fits 0) 10 8)" "8")
+        (list "failed setup keeps the producer paused" "(- 5 step)) (return 18)" "(- 5 step)) (return (- 5 step))")
+        (list "unit may change the rate" "(!= (field-get adsp_ca_run eff_rate run) (field-get adsp_ca_run rate run))" "(= 0 1)")
+        (list "unit may grow the slice" "(> (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr))" "(= 0 1)")
+        (list "uncertain unit gets stopped" "(!= rc -100)" "(!= rc 1)")
+        (list "failed stop is followed by disposal" "(and (= step 13) (!= rc -100)) 14" "(and (<= step 14) (!= rc -100)) (+ step 1)")
+        (list "missing stop operation gets called" "(= (field-get adsp_ca_manager stop_unit mgr) 0)" "(= 0 1)")
+        (list "destruction keeps the slab" "(t 8)))))" "(t 0)))))")
+        (list "failed manager restarts" "(if (!= (field-get adsp_ca_manager failed mgr) 0) (return -1))" "")
+        (list "stray word after the action flags" "(if (ptr-null? flags) (return))"
+              "(if (ptr-null? flags) (return)) (ptr-put-u32! flags 1 2779096485)" ": guard after action flags at ")
+        (list "stray count after the stats" "(atomic-xadd-u64! st (shr off 3) d :relaxed)"
+              "(atomic-xadd-u64! st (shr off 3) d :relaxed) (atomic-xadd-u64! st 12 1 :relaxed)" ": guard after stats at ")
         (list "stray word after the last channel" "(let ((i i64 start))" "(let ((i i64 start)) (if (= c 31) (ptr-put-u32! p 16 1))"
               ": guard after audio at ")))
 
-;; Shell mutants break the calls and sequencing that remain in C.
+;; An oversized list may be invalid. This mutant only reads it, so nothing but the unmapped list notices.
+(def- reading-mutations () -> (list (list str))
+  (list (list "oversized callback reads its list" "(or (= err -50) (= act 4))" "(!= act 1)")))
+
+;; Shell mutants break the calls and results that remain in C.
 (def- c-mutations () -> (list (list str))
-  (list (list "unready callback proceeds" "if (!adsp_gate_is_ready(&ctx->gate))"
-              "if (0 && !adsp_gate_is_ready(&ctx->gate))")
-        (list "full-size callback is oversized" "(frames > ctx->h_max)" "(frames >= ctx->h_max)")
-        (list "valid channels aren't found" "mute ? ca_check(mute, ctx->speaker_chans, frames, 2) : 0" "0")
-        (list "closed bad list stays audible" "(act >= 3 ||" "(act > 3 ||")
-        (list "admitted bad list stays audible" "err == ADSP_CA_ERR_PARAM" "err == ADSP_CA_OK")
-        (list "closed oversized callback reads its list" "(act >= 3 ||" "(act >= 2 ||" "invalid-lists")
-        (list "admitted oversized callback reads its list" "err == ADSP_CA_ERR_PARAM" "err" "invalid-lists")
-        (list "admission hook changes stage" "ADSP_CA_HOOK_AFTER_ADMIT" "ADSP_CA_HOOK_BEFORE_EXIT")
-        (list "kernel loses its inputs" "ctx->input_chans ? in_ptrs : NULL" "ctx->input_chans ? NULL : in_ptrs")
-        (list "capture flags don't reach validity" "(int64_t)(uint32_t)capture" "0")
-        (list "capture mask doesn't reach the kernel" "(uint32_t)(capture >> 32)" "0u")
-        (list "gap doesn't reach capture" "took_gap | jump)" "0)")
+  (list (list "unready callback proceeds" "if (ctx && adsp_gate_is_ready(&ctx->gate)) gate" "if (ctx) gate")
+        (list "gate answer doesn't reach the leaf" "io_data, frames, gate);" "io_data, frames, 0);")
+        (list "rejected callback renders" "if (gate != ADSP_GATE_ADMITTED) {" "if (gate == CA_UNREADY) {")
+        (list "hooks change stage" "? ADSP_CA_HOOK_AFTER_ADMIT : ADSP_CA_HOOK_AFTER_REJECT" "? ADSP_CA_HOOK_AFTER_REJECT : ADSP_CA_HOOK_AFTER_ADMIT")
+        (list "unready callback runs a hook" "if (gate != CA_UNREADY) ca_hook" "if (ctx) ca_hook")
+        (list "exit hook is lost" "ca_hook(ctx, ADSP_CA_HOOK_BEFORE_EXIT);" "")
+        (list "admitted callback keeps the gate" "adsp_gate_exit(&ctx->gate);" "")
+        (list "kernel loses its inputs" "ctx->input_chans ? in : NULL" "ctx->input_chans ? NULL : in")
+        (list "capture mask doesn't reach the kernel" "(uint32_t)inputs, done" "0u, done")
+        (list "gap doesn't reach capture" "status, took_gap);" "status, 0);")
         (list "failed chunk counts as rendered" "!= ADSP_OK) break;" "!= ADSP_OK) {}")
-        (list "slab is never allocated" "if (!adsp_s_sh_slab_reusable" "if (0 && !adsp_s_sh_slab_reusable")
-        (list "failed unit isn't disposed" "if (clean == 3)" "if (clean == 2)")
-        (list "unit operations never run" "unit && op ? op(" "!unit && op ? op(")
-        (list "gate never opens" "adsp_gate_open(&nctx->gate)" "0")
-        (list "producer stays paused" "  adsp_producer_resume(&mgr->prod_gate);\n" "")))
+        (list "callback length isn't recorded" "adsp_shim_stats_record_frames(ctx->stats, frames);" "")
+        (list "zero rate starts" " || !r->rate" "")
+        (list "busy producer isn't awaited" "return !adsp_producer_pause_and_wait(" "return 0 && !adsp_producer_pause_and_wait(")
+        (list "held gate isn't awaited" "return !adsp_gate_close_and_wait(" "return 0 && !adsp_gate_close_and_wait(")
+        (list "stop disposes the unit" "return mgr->ops.stop_unit(" "return mgr->ops.dispose_unit(")
+        (list "kernel isn't measured" "r->slab_bytes = r->vt->slab_bytes();" "r->slab_bytes = 128u;")
+        (list "init failure is ignored" "return r->vt->init(mgr->slab, r->rate) != ADSP_OK ||" "return (r->vt->init(mgr->slab, r->rate), 0) ||")
+        (list "new context isn't published" "if (r->ctx) adsp_gate_publish_ready" "if (0) adsp_gate_publish_ready")
+        (list "effective rate is lost" "&r->eff_rate, &r->eff_slice" "&(uint32_t){0}, &r->eff_slice")
+        (list "gate never opens" "(void)adsp_gate_open(&r->ctx->gate); return 0;" "return 0;")
+        (list "producer stays paused" "adsp_producer_resume(&mgr->prod_gate); return 0;" "return 0;")))
 
 ;; A stray byte on each side of every object the driver hands to the C shell.
 (def- stray-mutations () -> (list (list str))
-  (append (stray-writes "struct adsp_ca_ctx *ctx = (struct adsp_ca_ctx *)calloc("
+  (append (stray-writes "adsp_s_cac_ctx_bufs((uint8_t *)ctx, sizeof(*ctx));"
             (list (vec "kernel table" "vt" 144) (vec "slab" "slab" 128)))
     (append (stray-writes "adsp_shim_stats_record_frames(ctx->stats, frames);"
               (list (vec "stats" "ctx->stats" 96) (vec "action flags" "action_flags" 4) (vec "timestamp" "ts" 16)
@@ -136,7 +166,7 @@
             (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
               (list (vec "unit operations" "ops" 32) (vec "manager" "mgr" 208))))))
 
-;; Only the two invalid-list mutants are expected to fault in this isolated run, and only after the ready
+;; Only the reading mutant is expected to fault in this isolated run, and only after the ready
 ;; line. Without it a crash during setup would look like the read of the unmapped list.
 (def- run-invalid-lists ((c cs/Core) (fault bool)) -> bool (!exec !io)
   (let* ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" invalid-lists" "sh" (core-path c "adapter-bin")) ""))
@@ -154,31 +184,30 @@
 (def- verify-objects ((c cs/Core)) -> bool (!exec !io !fs-ro)
   (let ((hdr (list "--emit-header" (core-path c "adsp_coreaudio_core_leaf_s.h"))))
     (and (all-p (lambda ((tgt str)) -> bool
-                  (compile-checked (core-root c) tgt (core-src c "_leaf_s.aln") (core-obj c tgt) nil (append (minos tgt) hdr)))
+                  (compile-checked (core-root c) tgt (core-src c (core-leaf-file c)) (core-obj c tgt) (core-leaf-flags c)
+                                   (append (minos tgt) hdr)))
                 (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
-         (audit-elf "CoreAudio core" "x86-64-linux" 62 (core-obj c "x86-64-linux") (expected-syms))
-         (audit-elf "CoreAudio core" "aarch64-linux" 183 (core-obj c "aarch64-linux") (expected-syms))
-         (let ((why (ma/macho-leaf-audit (core-obj c "aarch64-apple-darwin")
-                                         (map-l (lambda ((sym str)) -> str (cat "_" sym)) (expected-syms)))))
+         (audit-elf-imports "CoreAudio core" "x86-64-linux" 62 (core-obj c "x86-64-linux") (expected-syms) (shim-imports))
+         (audit-elf-imports "CoreAudio core" "aarch64-linux" 183 (core-obj c "aarch64-linux") (expected-syms) (shim-imports))
+         (let* ((names (lambda ((syms (list str))) -> (list str) (map-l (lambda ((sym str)) -> str (cat "_" sym)) syms)))
+                (why (ma/macho-imports-audit (core-obj c "aarch64-apple-darwin") (names (expected-syms)) (names (shim-imports)))))
            (or (equal why "") (bad (cat "[FAIL] CoreAudio core Apple Mach-O audit: " why))))
          (progn (print "[OK] CoreAudio core objects: 3 targets, strict verification, hidden exports") t))))
 
-;; Run the adapter over a mutated shell. The rows marked "invalid-lists" must fault on the unmapped list instead.
-(def- shell-dies? ((c cs/Core) (obj str) (leaf str) (row (list str))) -> bool (!exec !io)
-  (if (and (= (len row) 4) (equal (nth 3 row) "invalid-lists"))
-    (and (link-harness c "adapter" obj leaf) (run-invalid-lists c t))
-    (run-harness c "adapter" obj leaf row)))
-
-;; Build the host dependencies, then run parity, the adapter and both mutant sets.
+;; Build the host dependencies, then run parity, the adapter and the mutants.
 (def- host-tests ((c cs/Core)) -> bool (!exec !io !fs !fs-ro)
   (let ((leaf (core-obj c (core-target c))) (shell (core-obj c "core")))
     (and (build-core c) (audit-dso c leaf) (run-harness c "parity" shell leaf nil)
          (run-harness c "adapter" shell leaf nil) (run-invalid-lists c nil) (guards-trap? c leaf)
          (kill-leaf c (leaf-mutations))
+         (kill-leaf-by c (reading-mutations)
+                       (lambda ((obj str) (row (list str))) -> bool
+                         (and (link-harness c "adapter" shell obj) (run-invalid-lists c t))))
          (kill-shell c "shell" (append (c-mutations) (stray-mutations))
-                     (lambda ((obj str) (row (list str))) -> bool (shell-dies? c obj leaf row))))))
+                     (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" obj leaf row))))))
 
 ;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (run-suite "CoreAudio" "apple" "coreaudio" (expected-syms) (adapter-calls) (header-pins)
-             "[OK] coreaudio core leaf parity: 7168 cases" "[FAIL] coreaudio core leaf" verify-objects host-tests))
+             "[OK] coreaudio core leaf parity: 15552 cases" "[FAIL] coreaudio core leaf" "_leaf_s.als" (ca-core-leaf-flags)
+             verify-objects host-tests))

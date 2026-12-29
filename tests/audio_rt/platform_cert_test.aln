@@ -25,7 +25,7 @@
 (import apple.macho_audit :as ma)
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
-(import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags find-qemu find-tool repo-root))
+(import audio_rt_host_helpers :only (ca-core-leaf-flags ca-duplex-leaf ca-duplex-flags find-qemu find-tool repo-root))
 (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
 (import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
@@ -172,6 +172,7 @@
          (flags (cond ((equal name "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
                       ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
+                      ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
                       ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln")) (list "--allow-fp-simd"))
                       (t nil)))
          (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
@@ -186,6 +187,7 @@
          (flags (cond ((equal name "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
                       ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
+                      ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
                       ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln")) (list "--allow-fp-simd"))
                       (t nil))))
     (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
@@ -227,7 +229,7 @@
 
 ;; Leaf module of the AAudio adapter's core, then those of the CoreAudio adapter's core and host.
 (def- aaudio-core-leaf () -> str "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln")
-(def- coreaudio-core-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln")
+(def- coreaudio-core-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als")
 (def- coreaudio-host-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln")
 
 ;; Compile the Typed Alien-S leaf modules for the Android API-29 and Apple platform checks.

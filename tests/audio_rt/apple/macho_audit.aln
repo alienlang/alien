@@ -2,7 +2,7 @@
 ;;; relocation audits on hosts without Apple tools (not a suite itself).
 
 (module apple.macho_audit
-  (export macho-undefined macho-exports macho-leaf-audit macho-linked-leaf-audit)
+  (export macho-undefined macho-exports macho-leaf-audit macho-linked-leaf-audit macho-imports-audit)
 
   (import str :as s)
 
@@ -112,4 +112,26 @@
       (cond (und (cat "undefined symbol " und))
             ((not (equal (s/sort-strings ext) (s/sort-strings want))) (cat "exports are " (str (s/sort-strings ext))))
             ((not (= (len hidden) (len ext))) "export without private-external visibility")
-            (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows imports 0))))))
+            (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows imports 0)))))
+
+  ;; `names` without `drop` and the signature companions that cross-module leaf calls bring along.
+  (def- own-names ((names (list str)) (drop (list str))) -> (list str)
+    (cond ((null names) nil)
+          ((or (s/starts-with (car names) "_xa_leafsig_adsp_s_") (not (null (member (car names) drop))))
+           (own-names (cdr names) drop))
+          (t (cons (car names) (own-names (cdr names) drop)))))
+
+  ;; The same audit for a leaf object that also calls exactly the leaves `externs` of another object.
+  (def macho-imports-audit ((path str) (want (list str)) (externs (list str))) -> str !fs-ro
+    (let* ((b (read-object path))
+           (rows (symbols b))
+           (und (names-with rows 14 0 nil))
+           (all (names-with rows 1 1 nil))
+           (ext (if (null externs) all (own-names all externs)))
+           (hidden (names-with rows 255 31 nil))
+           (seg (find-cmd b (LC-SEGMENT-64) 32 (u32-at b 16))))
+      (cond ((not (equal (s/sort-strings (if (null externs) und (own-names und nil))) (s/sort-strings externs)))
+             (cat "undefined symbols are " (str und)))
+            ((not (equal (s/sort-strings ext) (s/sort-strings want))) (cat "exports are " (str (s/sort-strings ext))))
+            ((not (= (len hidden) (- (len all) (len und)))) "export without private-external visibility")
+            (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows und 0))))))
