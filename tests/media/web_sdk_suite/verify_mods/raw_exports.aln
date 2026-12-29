@@ -2,7 +2,7 @@
 
 (module web_sdk_suite.verify_mods.raw_exports
   (import sjson :as j)
-  (import web_sdk_suite.checks :only (chk chk-int chk-gt chk-bool chk-strs))
+  (import web_sdk_suite.checks :only (chk chk-int chk-ints chk-bool chk-strs))
   (export expected-decode-exports expected-full-exports verify-surface verify-enc-fx)
 
   ;; Sorted 22-export allowlist for decode-only Wasm32 bundle.
@@ -36,13 +36,16 @@
     (chk-int m "gcRc" 0 (cat lbl ".gcRc"))
     (chk (not (fx= (j/jget-int m "gcNullRc" 0) 0)) (cat lbl ".gcNullRc must be non-zero")))
 
-  ;; Verify encode fixture smoke observations from fullSdk.encode.
+  ;; Pin the deterministic 8x4 encode lengths so trailing bytes and truncation cannot pass.
+  ;; Check PNG magic, RIFF/WEBP plus the codec chunk, and both JPEG boundary markers.
   (def verify-enc-fx ((m (map str any))) -> bool
-    (chk-gt m "pngLen" 20 "encFx.pngLen")
-    (chk-int m "pngM0" 137 "encFx.pngM0")
-    (chk-int m "pngM1" 80 "encFx.pngM1")
-    (chk-gt m "wllLen" 20 "encFx.wllLen")
-    (chk-gt m "vp8Len" 20 "encFx.vp8Len")
-    (chk-gt m "jpgLen" 20 "encFx.jpgLen")
+    (chk-int m "pngLen" 87 "encFx.pngLen")
+    (chk-ints (j/jget-vec m "pngMagic" (vec)) (list 137 80 78 71 13 10 26 10) 0 "encFx.pngMagic")
+    (chk-int m "wllLen" 90 "encFx.wllLen")
+    (chk-ints (j/jget-vec m "wllMagic" (vec)) (list 82 73 70 70 87 69 66 80 86 80 56 76) 0 "encFx.wllMagic")
+    (chk-int m "vp8Len" 82 "encFx.vp8Len")
+    (chk-ints (j/jget-vec m "vp8Magic" (vec)) (list 82 73 70 70 87 69 66 80 86 80 56 32) 0 "encFx.vp8Magic")
+    (chk-int m "jpgLen" 329 "encFx.jpgLen")
     (chk-int m "jpgM0" 255 "encFx.jpgM0")
-    (chk-int m "jpgM1" 216 "encFx.jpgM1")))
+    (chk-int m "jpgM1" 216 "encFx.jpgM1")
+    (chk-ints (j/jget-vec m "jpgTail" (vec)) (list 255 217) 0 "encFx.jpgTail")))
