@@ -22,6 +22,11 @@
       (write-file drv-file (driver-src nil))
       (if (and (leaf root "aarch64-linux" "lib/db_mobile/adm_core_leaf_s.aln" core)
                (leaf root "aarch64-linux" "lib/db_mobile/adm_store_leaf_s.aln" store)
+               ;; Guard -Os as well: adm_s_ed_flow previously failed AArch64 IR-verify at both -O2 and -Os.
+               (ok "leaf lib/db_mobile/adm_store_leaf_s.aln aarch64-linux -Os"
+                   (list alien "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
+                         "--out-obj" (sh/path-join wd "a64_store_os.o") "--file"
+                         (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")))
                (leaf root "aarch64-linux" "ext/db_mobile/android/adm_jni_shell_leaf_s.aln" shell)
                (codec-obj root "aarch64-linux" codecs)
                (ok "a64-driver"

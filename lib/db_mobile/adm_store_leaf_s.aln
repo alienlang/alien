@@ -1292,11 +1292,13 @@
           (if (and (= op 7) (> rc 0)) (set! fl (bit-or fl 128)))
           (set! row (+ row 1)))))
     (while (<= row 53)
-      (let* ((b i64 (* row 5)) (need i64 (table-ref ed_flow_rows (+ b 2))))
+      ;; Read arg beside need so AArch64 -O2/-Os hoists &ed_flow_rows+1 instead of indexing off a loop-reduced
+      ;; pointer whose dynamic offset loses its .rodata bound in the IR verifier.
+      (let* ((b i64 (* row 5)) (arg i64 (table-ref ed_flow_rows (+ b 1))) (need i64 (table-ref ed_flow_rows (+ b 2))))
         (set! op (table-ref ed_flow_rows b))
         (if (= op 0) (return 0))
         (if (= (bit-and fl need) need)
-          (return (bit-or (bit-or op (shl (table-ref ed_flow_rows (+ b 1)) 8)) (bit-or (shl row 16) (shl fl 24))))))
+          (return (bit-or (bit-or op (shl arg 8)) (bit-or (shl row 16) (shl fl 24))))))
       (set! row (+ row 1)))
     (return -1)))
 
