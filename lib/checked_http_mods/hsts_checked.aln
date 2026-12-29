@@ -1,0 +1,416 @@
+;;; RFC 6797 Section 6.1 Strict-Transport-Security field VALUE, not the field name.
+;;; Pure, zero imports, bounded fixnum arithmetic, self-tail loops only. Known
+;;; directive duplicates use a single-pass scalar 3-bit mask. Extensions are off
+;;; by default and capped at MAX-EXT-DIRECTIVES = 16. Their exact ASCII-insensitive
+;;; duplicate check scans at most 16 earlier names in src, never an unbounded set.
+;;; O(n) time with this fixed cap, O(1) space and stack, including compact Wasm
+;;; without tail-call instructions. No preliminary whole-input byte scan.
+;;;
+;;; Strict flags = 0 is NOT browser/RFC 6797 policy processing: an unknown
+;;; directive returns -6, whereas Section 6.1 says ignore it and apply the policy;
+;;; a trailing ';' returns -4. Empty directives (';;') return -4 under EVERY flag.
+;;; max-age above the deliberate 999999999999 cap returns -10. Blanks (SP/HTAB)
+;;; around '=' and ';', including leading/trailing blanks, ARE accepted; this
+;;; whitespace handling is not an extra strict refusal. Names are HTTP tokens;
+;;; extension values are tokens or RFC quoted strings (including quoted pairs).
+;;; max-age accepts only digits, bare or quoted; includeSubDomains/preload never
+;;; accept a value. Extension count/duplicates are deliberately bounded as above.
+;;; Browser-like callers should use at least flags = 3 (unknown directives and
+;;; trailing ';' allowed). Refusal does NOT mean "no HSTS policy": fail closed,
+;;; keeping the existing pinned policy. max-age=0 means forget/delete the HSTS
+;;; host. Per RFC 6797 Section 8.1, only the FIRST Strict-Transport-Security header
+;;; line counts; do not combine lines or try a later line after a refusal.
+;;; Preload eligibility is only the HEADER condition: age >= 31536000 plus both
+;;; includeSubDomains and preload, not HTTPS, DNS or site checks required by the
+;;; actual preload service. Extensions are omitted on emit.
+;;;
+;;; Flags: 0 none, 1 extensions, 2 final semicolon, 4 forbid zero age,
+;;; 8 require header preload eligibility. Unknown bits fail closed.
+;;; Errors: -1 arguments/bounds/flags/short workspace; -2 max-len; -3 directive
+;;; budget; -4 empty directive; -5 bad name/separator; -6 unknown directive;
+;;; -7 duplicate; -8 missing max-age; -9 malformed max-age or extension value;
+;;; -10 age overflow; -11 valued includeSubDomains/preload; -12 policy;
+;;; -13 extension cap; -14 destination room. Absolute offsets, -1 on bad args.
+;;; At a directive start: count budget, empty/name, recognition, duplicate/cap,
+;;; value grammar, separator. Within numbers earliest invalid/overflow wins.
+;;; Missing-age/policy checks occur only after the entire grammar succeeds.
+;;; Bounds/flags/budgets are checked in O(1) BEFORE end-start or any source read.
+;;; Source offsets are capped at 72057594037927935 for overflow-free error packing.
+;;;
+;;; Validator meta[0..11]: rc (0 success), err-off (end on success), max-age,
+;;; include-subdomains (0/1), preload (0/1), eligible (0/1), directive-count,
+;;; ext-count, quoted-max-age (0/1), canon-len, flags-seen (1 age/2 include/4
+;;; preload), err-kind (positive error number, 0 success). Failure resets 2..10
+;;; to -1; short meta is untouched, tail slots >=12 are untouched.
+;;; Iterator uses a DIFFERENT 8-slot reusable workspace: rc (1 item, 0 end),
+;;; next-cursor, name-start, name-end, value-start/end (-1 absent), kind (1 age,
+;;; 2 include, 4 preload, 0 extension), quoted (0/1). It checks local grammar,
+;;; not global duplicates/required age/policy; validate the whole header first
+;;; for these. Cursor starts at start and is resumed at slot 1; do not change
+;;; src/bounds/flags between calls. On rc < 0, slot 1 is the error offset, NOT a
+;;; resume cursor. Callers MUST stop on rc <= 0, not only rc == 0. Final/empty
+;;; directives match the validator. Slot readers deliberately use raw unsigned
+;;; u64<= / u64+ range guards (the u64< family exception to fixnum-only arithmetic)
+;;; before converting potentially corrupt i64 slots, avoiding boxed allocation.
+;;;
+;;; All -into/-check/-size/iterator/accessors allocate 0 B at -O1/-O2/-Os.
+;;; hsts-meta-new and hsts-validate/hsts-valid? allocate one 12-slot vector.
+;;; Emitters check wp and minimum room before scanning, then exact room before
+;;; writing; every error leaves dst untouched. Return dst, use -check for status.
+(module hsts_checked
+  (export FLAG-NONE FLAG-ALLOW-EXTENSIONS FLAG-ALLOW-TRAILING-SEMI
+          FLAG-FORBID-ZERO-MAX-AGE FLAG-REQUIRE-PRELOAD MAX-EXT-DIRECTIVES
+          hsts-flags-valid? hsts-meta-new hsts-meta-rc hsts-meta-err-off
+          hsts-meta-max-age hsts-meta-has-include-subdomains hsts-meta-has-preload
+          hsts-meta-preload-eligible hsts-meta-directive-count hsts-meta-ext-count
+          hsts-meta-quoted-max-age hsts-meta-canon-len hsts-meta-flags-seen hsts-meta-err-kind
+          hsts-validate-into hsts-validate hsts-valid? hsts-check
+          hsts-next-directive-into hsts-canonical-size hsts-emit-canonical-check
+          hsts-emit-canonical-into hsts-fields-size hsts-emit-from-fields-check
+          hsts-emit-from-fields-into hsts-err-msg)
+
+  ;; Policy constants are functions so they require no mutable/global storage.
+  (def FLAG-NONE () -> i64 0)
+  ;; Enable at most sixteen distinct extension names.
+  (def FLAG-ALLOW-EXTENSIONS () -> i64 1)
+  ;; Permit one final semicolon, never an interior empty directive.
+  (def FLAG-ALLOW-TRAILING-SEMI () -> i64 2)
+  ;; Reject max-age zero after successful grammar validation.
+  (def FLAG-FORBID-ZERO-MAX-AGE () -> i64 4)
+  ;; Require the header prerequisites for preload enrollment.
+  (def FLAG-REQUIRE-PRELOAD () -> i64 8)
+  ;; Hard bound on extension duplicate-check work.
+  (def MAX-EXT-DIRECTIVES () -> i64 16)
+
+  ;; Fail closed on negative or unknown flag bits.
+  (def hsts-flags-valid? ((flags i64)) -> bool
+    (and (fx>= flags 0) (fx<= flags 15)))
+
+  ;; All offset/error-packing arithmetic is bounded before any subtraction/read.
+  (def- args? ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> bool
+    (and (fx>= start 0) (fx>= end start) (fx<= end (u8-vec-len src))
+         (fx<= end 72057594037927935) (hsts-flags-valid? flags) (fx>= ml 0) (fx>= md 0)))
+
+  ;; Unboxed range check INSIDE the accessor, before a possibly boxing return.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (cond
+      ((or (fx< (i64-vec-len m) 12) (fx< i 0) (fx>= i 12)) -1)
+      ((u64<= (u64+ (i64-vec-ref m i) 1152921504606846976) 2305843009213693951)
+       (let ((v (u64->i64 (u64+ (i64-vec-ref m i) 0)))) (if (fixnump v) v -1)))
+      (t -1)))
+
+  ;; Allocate exactly one reusable validator workspace.
+  (def hsts-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+  ;; Independent raw range guard also protects the status accessor at every opt mode.
+  (def hsts-meta-rc ((m &i64-vec)) -> i64
+    (cond
+      ((fx< (i64-vec-len m) 12) -1)
+      ((u64<= (u64+ (i64-vec-ref m 0) 1152921504606846976) 2305843009213693951)
+       (let ((v (u64->i64 (u64+ (i64-vec-ref m 0) 0)))) (if (fixnump v) v -1)))
+      (t -1)))
+  ;; Absolute error offset, end on success.
+  (def hsts-meta-err-off ((m &i64-vec)) -> i64 (get-i64 m 1))
+  ;; Bounded delta seconds, -1 on failure or corrupt metadata.
+  (def hsts-meta-max-age ((m &i64-vec)) -> i64 (get-i64 m 2))
+  ;; Whether includeSubDomains appeared.
+  (def hsts-meta-has-include-subdomains ((m &i64-vec)) -> i64 (get-i64 m 3))
+  ;; Whether preload appeared.
+  (def hsts-meta-has-preload ((m &i64-vec)) -> i64 (get-i64 m 4))
+  ;; Header-only preload eligibility.
+  (def hsts-meta-preload-eligible ((m &i64-vec)) -> i64 (get-i64 m 5))
+  ;; Total number of directives.
+  (def hsts-meta-directive-count ((m &i64-vec)) -> i64 (get-i64 m 6))
+  ;; Number of accepted extensions (at most sixteen).
+  (def hsts-meta-ext-count ((m &i64-vec)) -> i64 (get-i64 m 7))
+  ;; Whether max-age used quoted digits.
+  (def hsts-meta-quoted-max-age ((m &i64-vec)) -> i64 (get-i64 m 8))
+  ;; Exact canonical field-value length.
+  (def hsts-meta-canon-len ((m &i64-vec)) -> i64 (get-i64 m 9))
+  ;; Known directive presence mask.
+  (def hsts-meta-flags-seen ((m &i64-vec)) -> i64 (get-i64 m 10))
+  ;; Positive error kind, zero on success.
+  (def hsts-meta-err-kind ((m &i64-vec)) -> i64 (get-i64 m 11))
+
+  ;; Reset only the defined workspace slots, never a short vec or its tail.
+  (def- reset-loop ((m !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 12) m (reset-loop (i64-vec-set m i -1) (fx+ i 1))))
+  ;; Encode a negative error with an absolute bounded offset (no allocation).
+  (def- fail ((kind i64) (off i64)) -> i64 (fx- 0 (fx+ (fx* off 16) kind)))
+  ;; Recover the negative public status from a packed error.
+  (def- status ((r i64)) -> i64 (if (fx>= r 0) 0 (fx- 0 (fxand (fx- 0 r) 15))))
+  ;; Divide by a power of two using only bounded fixnum masks/adds. At most sixty
+  ;; steps; the final mask is handled before doubling could wrap the fixnum range.
+  (def- pow2-quot ((n i64) (mask i64) (weight i64) (acc i64)) -> i64
+    (cond ((fx> mask n) acc)
+          (t (let ((out (fx+ acc (if (fx> (fxand n mask) 0) weight 0))))
+               (if (fx> mask 576460752303423487) out
+                 (pow2-quot n (fx* mask 2) (fx* weight 2) out))))))
+  ;; Decimal quotient for the bounded twelve-digit age, without generic arithmetic.
+  ;; Each step removes one leading decimal unit, at most 108 fixed-bound steps.
+  (def- ten-quot ((n i64) (acc i64)) -> i64
+    (cond ((fx< n 10) acc)
+          ((fx>= n 100000000000) (ten-quot (fx- n 100000000000) (fx+ acc 10000000000)))
+          ((fx>= n 10000000000) (ten-quot (fx- n 10000000000) (fx+ acc 1000000000)))
+          ((fx>= n 1000000000) (ten-quot (fx- n 1000000000) (fx+ acc 100000000)))
+          ((fx>= n 100000000) (ten-quot (fx- n 100000000) (fx+ acc 10000000)))
+          ((fx>= n 10000000) (ten-quot (fx- n 10000000) (fx+ acc 1000000)))
+          ((fx>= n 1000000) (ten-quot (fx- n 1000000) (fx+ acc 100000)))
+          ((fx>= n 100000) (ten-quot (fx- n 100000) (fx+ acc 10000)))
+          ((fx>= n 10000) (ten-quot (fx- n 10000) (fx+ acc 1000)))
+          ((fx>= n 1000) (ten-quot (fx- n 1000) (fx+ acc 100)))
+          ((fx>= n 100) (ten-quot (fx- n 100) (fx+ acc 10)))
+          (t (ten-quot (fx- n 10) (fx+ acc 1)))))
+  ;; Recover an absolute offset from a packed error, using only bounded fixnums.
+  (def- error-offset ((r i64)) -> i64 (pow2-quot (fx- 0 r) 16 1 0))
+
+  ;; ASCII OWS is exactly SP or HTAB.
+  (def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; Fold only ASCII uppercase, never punctuation or non-ASCII.
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; RFC HTTP token bytes.
+  (def- token? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122)) (fx= b 33) (fx= b 35) (fx= b 36)
+        (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45)
+        (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; Advance through OWS, constant stack.
+  (def- skip-ws ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (ws? (u8-vec-ref src p))) (skip-ws src (fx+ p 1) end) p))
+  ;; Advance through token bytes, constant stack.
+  (def- token-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (token? (u8-vec-ref src p))) (token-end src (fx+ p 1) end) p))
+  ;; Compare a known lowercase literal without creating a substring.
+  (def- literal? ((src &u8-vec) (p i64) (s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx= (lower (u8-vec-ref src (fx+ p i))) (byte s i))
+           (literal? src p s (fx+ i 1) n)) (t nil)))
+  ;; Classify known names; length guards precede each literal byte read.
+  (def- kind ((src &u8-vec) (p i64) (e i64)) -> i64
+    (let ((n (fx- e p)))
+      (cond ((and (fx= n 7) (literal? src p "max-age" 0 7)) 1)
+            ((and (fx= n 17) (literal? src p "includesubdomains" 0 17)) 2)
+            ((and (fx= n 7) (literal? src p "preload" 0 7)) 4) (t 0))))
+  ;; Exact case-insensitive comparison of equal-length earlier extension names.
+  (def- same-name? ((src &u8-vec) (a i64) (b i64) (n i64) (i i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((fx= (lower (u8-vec-ref src (fx+ a i))) (lower (u8-vec-ref src (fx+ b i))))
+           (same-name? src a b n (fx+ i 1))) (t nil)))
+  ;; Skip an already validated directive body, honoring quoted semicolons/pairs.
+  (def- prior-end ((src &u8-vec) (p i64) (end i64) (quoted bool) (escaped bool)) -> i64
+    (cond
+      ((fx>= p end) end)
+      ((and (not quoted) (fx= (u8-vec-ref src p) 59)) (fx+ p 1))
+      (t
+       (let ((b (u8-vec-ref src p)))
+         (prior-end src
+           (fx+ p 1)
+           end
+           (cond
+             (escaped quoted)
+             ((fx= b 34) (not quoted))
+             (t quoted))
+           (and quoted (not escaped) (fx= b 92)))))))
+  ;; At most nineteen prior directives, at most sixteen prior unknown names.
+  (def- duplicate-ext? ((src &u8-vec) (p i64) (stop i64) (ns i64) (ne i64)) -> bool
+    (let* ((s (skip-ws src p stop)) (e (token-end src s stop)))
+      (cond ((fx>= s stop) nil)
+            ((and (fx= (kind src s e) 0) (fx= (fx- e s) (fx- ne ns))
+                  (same-name? src s ns (fx- ne ns) 0)) t)
+            (t (duplicate-ext? src (prior-end src e stop nil nil) stop ns ne)))))
+
+  ;; RFC quoted-string extension scanner, including obs-text and quoted pairs.
+  (def- quoted-end ((src &u8-vec) (p i64) (end i64) (escaped bool)) -> i64
+    (cond ((fx>= p end) (fail 9 end))
+          (t (let ((b (u8-vec-ref src p)))
+               (cond ((and (not escaped) (fx= b 34)) (fx+ p 1))
+                     ((or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
+                      (quoted-end src (fx+ p 1) end (and (not escaped) (fx= b 92))))
+                     (t (fail 9 p)))))))
+  ;; Locate the end of a value or return an encoded grammar error.
+  (def- value-end ((src &u8-vec) (p i64) (end i64)) -> i64
+    (cond ((fx>= p end) (fail 9 p))
+          ((fx= (u8-vec-ref src p) 34) (quoted-end src (fx+ p 1) end nil))
+          (t (let ((e (token-end src p end))) (if (fx= e p) (fail 9 p) e)))))
+  ;; Bounded decimal conversion: check digit/overflow BEFORE multiplying by ten.
+  (def- digits ((src &u8-vec) (p i64) (end i64) (age i64)) -> i64
+    (cond ((fx>= p end) age)
+          (t (let ((b (u8-vec-ref src p)))
+               (cond ((or (fx< b 48) (fx> b 57)) (fail 9 p))
+                     ((fx> age 99999999999) (fail 10 p))
+                     (t (digits src (fx+ p 1) end (fx+ (fx* age 10) (fx- b 48)))))))))
+  ;; Number scan ends at quote/OWS/semicolon, retaining earliest number errors.
+  (def- number-end ((src &u8-vec) (p i64) (end i64) (q bool)) -> i64
+    (if (or (fx>= p end) (if q (fx= (u8-vec-ref src p) 34)
+                            (or (ws? (u8-vec-ref src p)) (fx= (u8-vec-ref src p) 59)))) p
+      (number-end src (fx+ p 1) end q)))
+  ;; Pack success as age*1024 + ext*16 + quoted*8 + mask, all below 2^50.
+  (def- finish ((age i64) (mask i64) (ext i64) (q i64) (flags i64) (end i64)) -> i64
+    (cond ((fx= (fxand mask 1) 0) (fail 8 end))
+          ((and (fx> (fxand flags 4) 0) (fx= age 0)) (fail 12 end))
+          ((and (fx> (fxand flags 8) 0) (or (fx< age 31536000) (not (fx= mask 7)))) (fail 12 end))
+          (t (fx+ (fx* age 1024) (fx+ (fx* ext 16) (fx+ q mask))))))
+
+  ;; Single directive loop: known duplicate checks are O(1), no prior-name scan.
+  (def- scan ((src &u8-vec) (start i64) (p i64) (end i64) (flags i64) (md i64)
+              (count i64) (age i64) (mask i64) (ext i64) (q i64)) -> i64
+    (let ((ns (skip-ws src p end)))
+      (cond ((fx>= ns end) (finish age mask ext q flags end))
+            ((fx>= count md) (fail 3 ns))
+            (t (let* ((ne (token-end src ns end)) (k (kind src ns ne)) (vp (skip-ws src ne end)))
+                 (cond ((fx= ne ns) (fail (if (fx= (u8-vec-ref src ns) 59) 4 5) ns))
+                       ((and (fx= k 0) (fx= (fxand flags 1) 0)) (fail 6 ns))
+                       ((fx> (fxand mask k) 0) (fail 7 ns))
+                       ((and (fx= k 0) (duplicate-ext? src start ns ns ne)) (fail 7 ns))
+                       ((and (fx= k 0) (fx>= ext 16)) (fail 13 ns))
+                       (t (let* ((has (and (fx< vp end) (fx= (u8-vec-ref src vp) 61)))
+                                 (vs (if has (skip-ws src (fx+ vp 1) end) vp))
+                                 (quoted (and has (fx< vs end) (fx= (u8-vec-ref src vs) 34))))
+                            (cond ((and (or (fx= k 2) (fx= k 4)) has) (fail 11 vp))
+                                  ((and (fx= k 1) (not has)) (fail 9 vp))
+                                  (t (let* ((ds (if quoted (fx+ vs 1) vs))
+                                            (de (if (fx= k 1) (number-end src ds end quoted) ds))
+                                            (a (if (fx= k 1) (if (fx= ds de) (fail 9 ds) (digits src ds de 0)) age))
+                                            (ve (cond ((fx= k 1) (if quoted
+                                                     (if (and (fx< de end) (fx= (u8-vec-ref src de) 34)) (fx+ de 1) (fail 9 de)) de))
+                                                      (has (value-end src vs end)) (t vp)))
+                                            (next (if (fx>= ve 0) (skip-ws src ve end) end)))
+                                       (cond ((fx< a 0) a) ((fx< ve 0) ve)
+                                             ((and (fx< next end) (not (fx= (u8-vec-ref src next) 59))) (fail 5 next))
+                                             ((fx= next end) (finish a (fxor mask k) (fx+ ext (if (fx= k 0) 1 0))
+                                                                 (if (and (fx= k 1) quoted) 8 q) flags end))
+                                             (t (let ((after (skip-ws src (fx+ next 1) end)))
+                                                  (cond ((fx= after end)
+                                                         (if (fx> (fxand flags 2) 0)
+                                                           (finish a (fxor mask k) (fx+ ext (if (fx= k 0) 1 0))
+                                                             (if (and (fx= k 1) quoted) 8 q) flags end) (fail 4 next)))
+                                                        (t (scan src start after end flags md (fx+ count 1) a
+                                                             (fxor mask k) (fx+ ext (if (fx= k 0) 1 0))
+                                                             (if (and (fx= k 1) quoted) 8 q))))))))))))))))))
+
+  ;; Shared scalar core means emitters need no hidden allocation/workspace.
+  (def- checked ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> i64
+    (cond ((not (args? src start end flags ml md)) -1)
+          ((fx> (fx- end start) ml) (fail 2 start))
+          (t (scan src start start end flags md 0 0 0 0 0))))
+  ;; Allocation-free public validation status.
+  (def hsts-check ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> i64
+    (status (checked src start end flags ml md)))
+  ;; Count decimal digits with fixed thresholds, no division or scanning.
+  (def- decimal-len ((n i64) (d i64)) -> i64
+    (cond ((fx>= n 100000000000) (fx+ d 11)) ((fx>= n 10000000000) (fx+ d 10))
+          ((fx>= n 1000000000) (fx+ d 9)) ((fx>= n 100000000) (fx+ d 8))
+          ((fx>= n 10000000) (fx+ d 7)) ((fx>= n 1000000) (fx+ d 6))
+          ((fx>= n 100000) (fx+ d 5)) ((fx>= n 10000) (fx+ d 4))
+          ((fx>= n 1000) (fx+ d 3)) ((fx>= n 100) (fx+ d 2))
+          ((fx>= n 10) (fx+ d 1)) (t d)))
+  ;; Exact canonical length from checked fields, or -1 for an invalid age.
+  (def hsts-fields-size ((age i64) (inc bool) (pre bool)) -> i64
+    (if (or (fx< age 0) (fx> age 999999999999)) -1
+      (fx+ (fx+ 8 (decimal-len age 1)) (fx+ (if inc 19 0) (if pre 9 0)))))
+  ;; Exact canonical length after full strict validation, or its public error.
+  (def hsts-canonical-size ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> i64
+    (let ((r (checked src start end flags ml md)))
+      (if (fx< r 0) (status r) (hsts-fields-size (pow2-quot r 1024 1 0) (fx> (fxand r 2) 0) (fx> (fxand r 4) 0)))))
+  ;; Reset/populate all twelve slots with a single-pass checked result.
+  (def hsts-validate-into ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)
+                          (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 12) meta
+      (let* ((r (checked src start end flags ml md)) ((m !i64-vec) (reset-loop meta 0)))
+        (if (fx< r 0)
+          (i64-vec-set (i64-vec-set (i64-vec-set m 0 (status r)) 1 (if (fx= r -1) -1 (error-offset r))) 11 (fx- 0 (status r)))
+          (let* ((age (pow2-quot r 1024 1 0)) (mask (fxand r 7)) (ext (pow2-quot (fxand r 496) 16 1 0))
+                 (inc (if (fx> (fxand mask 2) 0) 1 0)) (pre (if (fx> (fxand mask 4) 0) 1 0))
+                 (count (fx+ ext (fx+ 1 (fx+ inc pre)))))
+            (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+              (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 0) 1 end)
+                2 age) 3 inc) 4 pre) 5 (if (and (fx>= age 31536000) (fx= mask 7)) 1 0))
+                6 count) 7 ext) 8 (if (fx> (fxand r 8) 0) 1 0))
+                9 (hsts-fields-size age (fx= inc 1) (fx= pre 1))) 10 mask) 11 0))))))
+  ;; Convenience status wrapper allocates exactly one metadata vector.
+  (def hsts-validate ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> i64
+    (hsts-meta-rc (hsts-validate-into src start end flags ml md (hsts-meta-new))))
+  ;; Convenience predicate allocates exactly one metadata vector.
+  (def hsts-valid? ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)) -> bool
+    (fx= (hsts-validate src start end flags ml md) 0))
+
+  ;; Record iterator status and clear all defined span slots; tail untouched.
+  (def- iter-result ((m !i64-vec) (rc i64) (next i64) (ns i64) (ne i64) (vs i64) (ve i64) (k i64) (q i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set m 0 rc) 1 next) 2 ns) 3 ne) 4 vs) 5 ve) 6 k) 7 q))
+  ;; Streaming local directive parser: cursor/span checks precede every source read.
+  (def hsts-next-directive-into ((src &u8-vec) (start i64) (end i64) (cursor i64) (flags i64)
+                                (ml i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len meta) 8) meta)
+          ((or (not (args? src start end flags ml 0)) (fx< cursor start) (fx> cursor end))
+           (iter-result meta -1 -1 -1 -1 -1 -1 -1 -1))
+          ((fx> (fx- end start) ml) (iter-result meta -2 start -1 -1 -1 -1 -1 -1))
+          (t (let* ((ns (skip-ws src cursor end)) (ne (token-end src ns end)) (k (kind src ns ne))
+                    (vp (skip-ws src ne end)) (has (and (fx< vp end) (fx= (u8-vec-ref src vp) 61)))
+                    (vs (if has (skip-ws src (fx+ vp 1) end) vp))
+                    (q (and has (fx< vs end) (fx= (u8-vec-ref src vs) 34)))
+                    (ds (if q (fx+ vs 1) vs)) (de (if (fx= k 1) (number-end src ds end q) ds))
+                    (a (if (and (fx= k 1) has) (if (fx= ds de) (fail 9 ds) (digits src ds de 0)) 0))
+                    (ve (cond ((and (fx= k 1) has) (if q
+                               (if (and (fx< de end) (fx= (u8-vec-ref src de) 34)) (fx+ de 1) (fail 9 de)) de))
+                              (has (value-end src vs end)) (t vp)))
+                    (next (if (fx>= ve 0) (skip-ws src ve end) end))
+                    (r (cond ((fx= ns end) 0)
+                             ((fx= ns ne) (fail (if (fx= (u8-vec-ref src ns) 59) 4 5) ns))
+                             ((and (fx= k 0) (fx= (fxand flags 1) 0)) (fail 6 ns))
+                             ((and (or (fx= k 2) (fx= k 4)) has) (fail 11 vp))
+                             ((and (fx= k 1) (not has)) (fail 9 vp))
+                             ((fx< a 0) a) ((fx< ve 0) ve)
+                             ((and (fx< next end) (not (fx= (u8-vec-ref src next) 59))) (fail 5 next))
+                             ((and (fx< next end) (fx= (skip-ws src (fx+ next 1) end) end)
+                                   (fx= (fxand flags 2) 0)) (fail 4 next)) (t 1))))
+               (cond ((fx< r 0) (iter-result meta (status r) (error-offset r) -1 -1 -1 -1 -1 -1))
+                     ((fx= r 0) (iter-result meta 0 end -1 -1 -1 -1 -1 -1))
+                     (t (iter-result meta 1 (if (fx< next end) (fx+ next 1) end) ns ne
+                          (if has vs -1) (if has ve -1) k (if q 1 0))))))))
+
+  ;; Validate destination cursor before subtraction or source work.
+  (def- room-args? ((n i64) (wp i64)) -> bool (and (fx>= n 0) (fx>= wp 0) (fx<= wp n)))
+  ;; Exact fields room/status check, no scanning or writes.
+  (def hsts-emit-from-fields-check ((age i64) (inc bool) (pre bool) (dlen i64) (wp i64)) -> i64
+    (cond ((not (room-args? dlen wp)) -1)
+          (t (let ((n (hsts-fields-size age inc pre)))
+               (cond ((fx< n 0) n) ((fx> n (fx- dlen wp)) -14) (t n))))))
+  ;; Minimum nine bytes of room are checked BEFORE full strict validation.
+  (def hsts-emit-canonical-check ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)
+                                 (dlen i64) (wp i64)) -> i64
+    (cond ((not (room-args? dlen wp)) -1) ((fx< (fx- dlen wp) 9) -14)
+          (t (let ((n (hsts-canonical-size src start end flags ml md)))
+               (cond ((fx< n 0) n) ((fx> n (fx- dlen wp)) -14) (t n))))))
+  ;; Copy a constant ASCII literal into an already checked destination span.
+  (def- emit-literal ((dst !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+    (if (fx>= i (len s)) dst (emit-literal (u8-vec-set dst (fx+ wp i) (byte s i)) wp s (fx+ i 1))))
+  ;; Emit decimal digits right-to-left, at most twelve self-tail iterations.
+  (def- emit-digits ((dst !u8-vec) (p i64) (age i64)) -> !u8-vec
+    (let* ((q (ten-quot age 0))
+           ((d !u8-vec) (u8-vec-set dst p (fx+ 48 (fx- age (fx* q 10))))))
+      (if (fx< age 10) d (emit-digits d (fx- p 1) q))))
+  ;; Build the canonical value directly from trusted scalar fields, zero GC.
+  (def hsts-emit-from-fields-into ((age i64) (inc bool) (pre bool) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx< (hsts-emit-from-fields-check age inc pre (u8-vec-len dst) wp) 0) dst
+      (let* ((dp (fx+ wp (fx+ 8 (decimal-len age 1))))
+             ((d0 !u8-vec) (emit-literal dst wp "max-age=" 0))
+             ((d1 !u8-vec) (emit-digits d0 (fx- dp 1) age))
+             ((d2 !u8-vec) (if inc (emit-literal d1 dp "; includeSubDomains" 0) d1)))
+        (if pre (emit-literal d2 (fx+ dp (if inc 19 0)) "; preload" 0) d2))))
+  ;; Validate fully and check exact room before the first destination write.
+  (def hsts-emit-canonical-into ((src &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (md i64)
+                                (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond ((not (room-args? (u8-vec-len dst) wp)) dst)
+          ((fx< (fx- (u8-vec-len dst) wp) 9) dst)
+          (t (let ((r (checked src start end flags ml md)))
+               (if (fx< r 0) dst
+                 (hsts-emit-from-fields-into (pow2-quot r 1024 1 0) (fx> (fxand r 2) 0) (fx> (fxand r 4) 0) dst wp))))))
+  ;; Stable static error messages, including a fail-closed unknown-code message.
+  (def hsts-err-msg ((rc i64)) -> str
+    (cond ((fx= rc 0) "ok") ((fx= rc -1) "bad arguments, bounds, flags, or workspace")
+          ((fx= rc -2) "max-len exceeded") ((fx= rc -3) "max-directives exceeded")
+          ((fx= rc -4) "empty directive") ((fx= rc -5) "invalid name or separator")
+          ((fx= rc -6) "unknown directive") ((fx= rc -7) "duplicate directive")
+          ((fx= rc -8) "missing max-age") ((fx= rc -9) "invalid directive value")
+          ((fx= rc -10) "max-age overflow") ((fx= rc -11) "flag directive has a value")
+          ((fx= rc -12) "HSTS policy not satisfied") ((fx= rc -13) "extension cap exceeded")
+          ((fx= rc -14) "insufficient destination room") (t "unknown hsts_checked error"))))
