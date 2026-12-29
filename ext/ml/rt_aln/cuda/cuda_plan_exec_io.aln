@@ -1,0 +1,217 @@
+;;; Pointer binding and stream-ordered staging policy for compiled CUDA plans.
+;;; The range sweep sorts once, then marks every overlapping output in linear time.
+
+(module cuda_plan_exec_io
+  (import cuda_plan_exec_common :as c)
+  (import str :as text)
+  (export candidates signature resolve-handles register-slots output-slots check-outputs
+          copy-pairs copy-destinations ordered-copy-pairs staging-nbytes patch-bindings retarget-bindings stats patch-stats bump reuse-check aliases-p written-alias-p masked-addrs)
+  (struct Span (lo int) (hi int) (index int))
+  (impl (text/Ord Span)
+    (def cmp ((a Span) (b Span)) -> i64
+      (cond ((< (span-lo a) (span-lo b)) -1) ((> (span-lo a) (span-lo b)) 1)
+            ((< (span-hi a) (span-hi b)) -1) ((> (span-hi a) (span-hi b)) 1) (t 0))))
+  (def- spans ((xs list) (i int) (out list)) -> (list Span)
+    (if (null xs) out
+      (let ((a (car xs)))
+        (spans (cdr xs) (if (< i 0) i (+ i 1))
+               (if (or (= (c/peslot-nbytes a) 0) (c/peslot-synth a)) out
+                 (cons (make-span (c/peslot-addr a) (+ (c/peslot-addr a) (c/peslot-nbytes a)) i) out))))))
+  (def- sweep ((xs (list Span)) (hi int) (bad map)) -> map
+    (if (null xs) bad
+      (let* ((a (car xs)) (next (car (cdr xs)))
+             (overlap (or (> hi (span-lo a)) (and next (< (span-lo next) (span-hi a)))))
+             (b (if (and overlap (>= (span-index a) 0)) (put bad (span-index a) t) bad)))
+        (sweep (cdr xs) (if (> (span-hi a) hi) (span-hi a) hi) b))))
+  (def- candidate-loop ((xs list) (i int) (bad map) (out map)) -> map
+    (if (null xs) out
+      (let ((a (car xs)))
+        (candidate-loop (cdr xs) (+ i 1) bad
+          (put out i (and (> (c/peslot-nbytes a) 0) (= (mod (c/peslot-addr a) 256) 0)
+                          (not (get bad i)) (not (c/peslot-readonly a))))))))
+  (def candidates ((inputs list) (outputs list)) -> map
+    (candidate-loop outputs 0 (sweep (text/sort-ord (spans inputs -1 (spans outputs 0 nil))) 0 (map)) (map)))
+  ;; A sorted span sweep also detects resident read/write aliases without pair scans.
+  (def aliases-p ((inputs list) (writes list)) -> bool
+    (alias-sweep (text/sort-ord (spans inputs -1 (spans writes 0 nil))) 0 0))
+  (def- alias-sweep ((xs (list Span)) (input-hi int) (write-hi int)) -> bool
+    (if (null xs) nil
+      (let* ((a (car xs)) (input (< (span-index a) 0))
+             (other (if input write-hi input-hi)))
+        (or (< (span-lo a) other)
+            (alias-sweep (cdr xs)
+              (if (and input (> (span-hi a) input-hi)) (span-hi a) input-hi)
+              (if (and (not input) (> (span-hi a) write-hi)) (span-hi a) write-hi))))))
+  ;; Only a buffer a completed write actually reached can have overwritten a
+  ;; source, so the overlap test takes the addresses that were written.
+  (def written-alias-p ((inputs list) (writes list) (done list)) -> bool
+    (aliases-p inputs (written-slots writes (addr-set done (map)) nil)))
+  (def- addr-set ((xs list) (m map)) -> map
+    (if (null xs) m (addr-set (cdr xs) (put m (car xs) t))))
+  (def- written-slots ((xs list) (done map) (out list)) -> list
+    (if (null xs) out
+      (written-slots (cdr xs) done (if (get done (c/peslot-addr (car xs))) (cons (car xs) out) out))))
+  ;; Addresses a mask selected, such as the outputs a graph wrote directly.
+  (def masked-addrs ((xs list) (mask map)) -> list (masked-loop xs mask 0 nil))
+  (def- masked-loop ((xs list) (mask map) (i int) (out list)) -> list
+    (if (null xs) out (masked-loop (cdr xs) mask (+ i 1) (if (get mask i) (cons (c/peslot-addr (car xs)) out) out))))
+  (def signature ((xs list)) -> list
+    (if (null xs) nil
+      (let ((a (car xs))) (cons (list (c/peslot-dtype a) (c/peslot-numel a) (c/peslot-nbytes a)) (signature (cdr xs))))))
+  (def resolve-handles ((s c/PeSession) (hs list)) -> any
+    (resolve-loop (c/sg s 'slots) hs nil))
+  (def- resolve-loop ((slots map) (hs list) (out list)) -> any
+    (if (null hs) (c/ok (reverse out))
+      (let ((h (car hs)))
+        (if (not (c/handle-p h)) (c/fail "ERR_STALE_HANDLE" "invalid PLAN_RUN handle")
+          (let ((a (get slots h)))
+            (cond ((null a) (c/fail "ERR_STALE_HANDLE" "invalid PLAN_RUN handle"))
+                  ((c/peslot-state a) (c/fail "ERR_STALE_HANDLE" "optimizer state is not a plan input"))
+                  ((c/slot-check a) (c/slot-check a)) (t (resolve-loop slots (cdr hs) (cons a out)))))))))
+  (def register-slots ((s c/PeSession) (xs list)) -> any
+    (if (null xs) (c/ok s)
+      (let* ((a (car xs)) (bad (c/slot-check a)) (old (get (c/sg s 'slots) (c/peslot-handle a))))
+        (cond (bad bad) ((and old (not (equal old a))) (c/fail "ERR_INTERNAL" "driver reused a live handle"))
+              (t (register-slots (c/sp s 'slots (put (c/sg s 'slots) (c/peslot-handle a) a)) (cdr xs)))))))
+  (def output-slots ((p c/PePlan) (regs map)) -> list
+    (output-loop (c/peplan-outputs p) regs nil))
+  (def- output-loop ((xs list) (regs map) (out list)) -> list
+    (if (null xs) (reverse out) (output-loop (cdr xs) regs (cons (get regs (car xs)) out))))
+  ;; Check duplicate handles in O(n), before prepare, copies or graph execution.
+  (def reuse-check ((got list)) -> any (reuse-loop got (map)))
+  (def- reuse-loop ((got list) (seen map)) -> any
+    (if (null got) nil
+      (let ((a (car got)))
+        (cond ((get seen (c/peslot-handle a)) (c/fail "ERR_INVALID_ARG" "duplicate output reuse handle"))
+              ((c/slot-check a) (c/slot-check a))
+              ((or (c/peslot-state a) (c/peslot-readonly a)) (c/fail "ERR_INVALID_ARG" "output is not writable"))
+              (t (reuse-loop (cdr got) (put seen (c/peslot-handle a) t)))))))
+  (def check-outputs ((want list) (got list)) -> any
+    (or (reuse-check got)
+        (if (not (= (length want) (length got))) (c/fail "ERR_INVALID_ARG" "output count mismatch")
+          (check-output-loop want got))))
+  (def- check-output-loop ((want list) (got list)) -> any
+    (cond ((null want) nil)
+          (t (let ((a (car want)) (b (car got)))
+               (cond ((c/slot-check b) (c/slot-check b))
+                     ((or (c/peslot-state b) (c/peslot-readonly b)) (c/fail "ERR_INVALID_ARG" "output is not writable"))
+                     ;; UNIQUE-derived outputs shrink at runtime; capacity only bounds them.
+                     ((or (not (= (c/peslot-dtype a) (c/peslot-dtype b)))
+                          (and (not (c/peslot-dyn a)) (not (= (c/peslot-numel a) (c/peslot-numel b)))))
+                      (c/fail "ERR_INVALID_ARG" "output signature mismatch"))
+                     (t (check-output-loop (cdr want) (cdr got))))))))
+  ;; A copy row is (destination source nbytes stream). Empty buffers need no driver call.
+  (def copy-pairs ((dst list) (src list) (skip map) (i int) (stream int)) -> list
+    (if (null dst) nil
+      (let ((a (car dst)) (b (car src)))
+        (if (or (get skip i) (= (c/peslot-nbytes a) 0) (= (c/peslot-addr a) (c/peslot-addr b)))
+          (copy-pairs (cdr dst) (cdr src) skip (+ i 1) stream)
+          (cons (list (c/peslot-addr a) (c/peslot-addr b) (c/peslot-nbytes a) stream)
+                (copy-pairs (cdr dst) (cdr src) skip (+ i 1) stream))))))
+  (def copy-destinations ((rows list)) -> map (destinations rows (map)))
+  (def- destinations ((rows list) (out map)) -> map
+    (if (null rows) out (destinations (cdr rows) (put out (car (car rows)) t))))
+  ;; Traverse dependencies once. A gray ancestor is actually in the cycle;
+  ;; save its source in a distinct staging slice before releasing that dependency.
+  ;; This costs O(N log N + E), including disjoint swaps and waiting rows.
+  (def ordered-copy-pairs ((rows list) (tmpaddr int)) -> list
+    (let* ((ix (indexed-rows rows 0 nil)) (rs (ix-map ix (map))) (g (build-deps ix))
+           (deps (map-fold (lambda ((m map) (j any) (xs any)) -> map
+                   (invert-edges xs j m)) (map) g)))
+      (order-walk (row-ids ix) nil deps rs (map) (map) tmpaddr 0 nil)))
+  (def- indexed-rows ((rows list) (i int) (out list)) -> list
+    (if (null rows) (reverse out) (indexed-rows (cdr rows) (+ i 1) (cons (cons i (car rows)) out))))
+  ;; Preserve wire order for otherwise independent roots.
+  (def- row-ids ((ix list)) -> list
+    (if (null ix) nil (cons (car (car ix)) (row-ids (cdr ix)))))
+  (def- ix-map ((ix list) (m map)) -> map
+    (if (null ix) m (ix-map (cdr ix) (put m (car (car ix)) (cdr (car ix))))))
+  ;; Reverse adjacency gives each row the source readers it must wait for.
+  (def- invert-edges ((xs list) (j int) (m map)) -> map
+    (if (null xs) m (invert-edges (cdr xs) j (put m (car xs) (cons j (get m (car xs)))))))
+  ;; The explicit DFS stack avoids recursion proportional to the dependency depth.
+  (def- order-walk ((roots list) (stack list) (deps map) (rows map) (state map) (staged map)
+                    (tmpaddr int) (offset int) (out list)) -> list
+    (cond
+      ((null stack)
+       (cond ((null roots) (reverse out))
+             ((get state (car roots)) (order-walk (cdr roots) stack deps rows state staged tmpaddr offset out))
+             (t (let ((i (car roots)))
+                  (order-walk (cdr roots) (list (cons i (get deps i))) deps rows (put state i 'gray) staged tmpaddr offset out)))))
+      (t (let* ((frame (car stack)) (i (car frame)) (xs (cdr frame)))
+           (if (null xs)
+             (order-walk roots (cdr stack) deps rows (put state i 'done) staged tmpaddr offset (cons (get rows i) out))
+             (let* ((j (car xs)) (rest (cons (cons i (cdr xs)) (cdr stack))))
+               (cond
+                 ((or (get staged j) (eq (get state j) 'done))
+                  (order-walk roots rest deps rows state staged tmpaddr offset out))
+                 ((eq (get state j) 'gray)
+                  (if (= tmpaddr 0) nil
+                    (let* ((row (get rows j)) (addr (+ tmpaddr offset))
+                           (save (list addr (nth 1 row) (nth 2 row) (nth 3 row)))
+                           (next (list (nth 0 row) addr (nth 2 row) (nth 3 row))))
+                      (order-walk roots rest deps (put rows j next) state (put staged j t)
+                                  tmpaddr (+ offset (nth 2 row)) (cons save out)))))
+                 (t (order-walk roots (cons (cons j (get deps j)) rest) deps rows (put state j 'gray) staged tmpaddr offset out)))))))))
+  ;; Dependency construction visits each overlapping source/destination pair.
+  (def- build-deps ((ix list)) -> map
+    (sweep-deps (text/sort-ord (row-spans ix 1 nil)) (text/sort-ord (row-spans ix 0 nil)) nil (map)))
+  (def- row-spans ((ix list) (which i64) (out (list Span))) -> (list Span)
+    (if (null ix) out
+      (let ((row (cdr (car ix))))
+        (row-spans (cdr ix) which
+          (cons (make-span (nth which row) (+ (nth which row) (nth 2 row)) (car (car ix))) out)))))
+  ;; Retain only active source spans while destinations advance monotonically.
+  (def- sweep-deps ((srcs (list Span)) (dsts (list Span)) (passed (list Span)) (rev map)) -> map
+    (if (null dsts) rev
+      (let* ((d (car dsts)) (lo (span-lo d)) (hi (span-hi d))
+             (adv (advance srcs lo passed))
+             (p (scan-passed (nth 1 adv) lo (span-index d) rev))
+             (c (scan-contained (car adv) lo hi (span-index d) (nth 1 p))))
+        (sweep-deps (car c) (cdr dsts) (car p) (nth 1 c)))))
+  (def- advance ((srcs (list Span)) (lo int) (passed (list Span))) -> any
+    (if (or (null srcs) (not (< (span-lo (car srcs)) lo))) (list srcs passed)
+      (advance (cdr srcs) lo (cons (car srcs) passed))))
+  (def- scan-passed ((xs (list Span)) (lo int) (didx int) (rev map)) -> any
+    (if (null xs) (list xs rev)
+      (let ((s (car xs)))
+        (if (<= (span-hi s) lo) (scan-passed (cdr xs) lo didx rev)
+          (let ((r (scan-passed (cdr xs) lo didx
+                     (put rev (span-index s) (cons didx (get rev (span-index s)))))))
+            (list (cons s (car r)) (nth 1 r)))))))
+  (def- scan-contained ((xs (list Span)) (lo int) (hi int) (didx int) (rev map)) -> any
+    (if (or (null xs) (not (< (span-lo (car xs)) hi))) (list xs rev)
+      (let ((s (car xs)))
+        (if (<= (span-hi s) lo) (scan-contained (cdr xs) lo hi didx rev)
+          (let ((r (scan-contained (cdr xs) lo hi didx
+                     (put rev (span-index s) (cons didx (get rev (span-index s)))))))
+            (list (cons s (car r)) (nth 1 r)))))))
+  ;; Distinct slices preserve saved sources even when one SCC needs several saves.
+  ;; The sum bounds all slices without rebuilding or rescanning cyclic remainders.
+  (def staging-nbytes ((rows list)) -> int (bytes-loop rows 0))
+  (def- bytes-loop ((rows list) (n int)) -> int
+    (if (null rows) n (bytes-loop (cdr rows) (+ n (nth 2 (car rows))))))
+  ;; Bindings are indexed independently of handles. Only exact, aligned ranges are
+  ;; candidates; the driver sees each full-width pointer, never a narrowed fixnum.
+  (def patch-bindings ((inputs list) (outputs list) (outmask map)) -> map
+    (patch-loop outputs 0 outmask (patch-loop inputs 0 nil (map) 'input) 'output))
+  (def- patch-loop ((xs list) (i int) (mask any) (out map) (kind sym)) -> map
+    (if (null xs) out
+      (let* ((a (car xs)) (yes (if mask (get mask i) (and (> (c/peslot-nbytes a) 0) (= (mod (c/peslot-addr a) 256) 0)))))
+        (patch-loop (cdr xs) (+ i 1) mask (if yes (put out (cons kind i) (c/peslot-addr a)) out) kind))))
+  (def retarget-bindings ((canon-in list) (inputs list) (canon-out list) (outputs list) (im map) (om map)) -> map
+    (retarget-loop canon-out outputs om 0 (retarget-loop canon-in inputs im 0 (map))))
+  (def- retarget-loop ((canon list) (actual list) (mask map) (i int) (m map)) -> map
+    (if (null canon) m
+      (retarget-loop (cdr canon) (cdr actual) mask (+ i 1)
+        (put m (c/peslot-addr (car canon))
+          (c/peslot-addr (if (get mask i) (car actual) (car canon)))))))
+  (def bump ((g map) (k sym) (n int)) -> map (put g k (+ (or (get g k) 0) n)))
+  (def stats ((p c/PePlan) (g map)) -> list
+    (list (c/peplan-count p) (c/peplan-graph p) (not (null (get g 'exec))) (and g (get g 'disabled))
+          (or (get g 'captures) 0) (or (get g 'replays) 0) (or (get g 'in-copies) 0)
+          (or (get g 'in-skipped) 0) (or (get g 'copy-batches) 0)))
+  (def patch-stats ((p c/PePlan) (g map)) -> list
+    (list (c/peplan-patch p) (and g (get g 'patched)) (or (get g 'patch-inputs) 0)
+          (or (get g 'patch-outputs) 0) (or (get g 'hits) 0) (or (get g 'fallbacks) 0)
+          (or (get g 'saved) 0) (or (get g 'node-sets) 0) (or (get g 'released) 0))))
