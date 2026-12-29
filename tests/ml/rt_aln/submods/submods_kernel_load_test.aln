@@ -158,7 +158,7 @@
   (def kld-ptx-load ((d Mock) (name str) (bytes str) (dyn i64)) -> (pair k/PtxModule Mock)
     (let* ((x (note d "ptx")) (h (fx+ (mock-next d) 1)))
       (if (eq (mock-fault d) 'ptx) (cons (k/make-ptxmodule 0 0 -1 "failed\nnext") x)
-        (cons (k/make-ptxmodule h (+ h 10) (if (eq (mock-fault d) 'ptx-arity) 513 3) "")
+        (cons (k/make-ptxmodule h (+ h 10) (cond ((eq (mock-fault d) 'ptx-arity) 513) ((eq (mock-fault d) 'ptx-max-arity) 512) (t 3)) "")
           (mock-with-next (mock-with-live x (put (mock-live x) h 'ptx)) h)))))
   ;; PTX memory preparation is observable and can fail.
   (def kld-ptx-prepare-smem ((d Mock) (entry int) (dyn i64)) -> (pair bool Mock)
@@ -646,12 +646,74 @@
       (check "tampered sidecar recompiles" (and (equal (code o) "ok") (fx= (calls (driver o) "run") 1)))
       (check "smem max mutation" (equal (parse-code (list "aln" "k" "1" "1" "1" "4294967295" "0" "1")) "ok"))
       (check "alias 64 mutation" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "1" "64:1" "1")) "ERR_PARSE"))))))
+;; The parsed request of a call that must succeed, naming the call when it doesn't.
+(def- parsed ((label str) (a (list str))) -> k/KernelRequest
+  (let ((p (k/parse-kernel-load a)))
+    (if (eq (car p) 'ok) (cdr p) (error (cat "FAIL kernel-load: " label " got " (k/kernelloaderror-code (cdr p)))))))
+;; N copies of one alias pair, which the wire grammar admits.
+(def- alias-tokens ((n i64)) -> (list str) (if (fx= n 0) nil (cons "0:1" (alias-tokens (fx- n 1)))))
+;; A request carrying n alias pairs.
+(def- alias-args ((n i64)) -> (list str)
+  (append (list "aln" "k" "1" "1" "1" "0" (str n)) (alias-tokens n) (list "1")))
+;; The parameter count a load retained, or a marker when no kernel landed in the table.
+(def- loaded-params ((o (k/KernelLoadOutcome Mock))) -> i64
+  (let ((v (k/kernel-table-find (table o) 1))) (if (null v) -1 (k/loadedkernel-nparams v))))
+;; Codes of loading each PTX text.
+(def- map-list-codes ((texts (list str))) -> (list str)
+  (if (null texts) nil
+    (cons (code (k/kernel-load (blob (mock) 7 (car texts)) (cfg) (cuda) (k/kernel-table-empty) (args "ptx" "k" "7")))
+          (map-list-codes (cdr texts)))))
+;; Limits the suite used to stop short of, each run at its last accepted value and one step
+;; past it; the parameter refusals just past 64 and 512 are already in the arity and PTX
+;; sections. The compile deadline rides a PTX load, because the configuration gate is the
+;; same one and no compiler argv has to carry a 300 second timeout to prove it.
+(def- limit-tests () -> i64
+  (let* ((src (source "limits"))
+         (exact (k/kernel-load (blob (mock) 7 src) (k/kernelloadconfig-with-max-aln-bytes (cfg) (len src))
+                               (cpu) (k/kernel-table-empty) (args "aln" "k" "7")))
+         (over (k/kernel-load (blob (mock) 7 src) (k/kernelloadconfig-with-max-aln-bytes (cfg) (fx- (len src) 1))
+                              (cpu) (k/kernel-table-empty) (args "aln" "k" "7")))
+         (big (cat src (s/repeat " " (fx- 16777216 (len src)))))
+         (most (lambda ((cap i64) (text str)) -> (k/KernelLoadOutcome Mock)
+                 (k/kernel-load (blob (mock) 7 text) (k/kernelloadconfig-with-max-aln-bytes (cfg) cap) (cpu) (k/kernel-table-empty)
+                                (args "aln" "k" "7"))))
+         (slow (k/kernel-load (blob (mock) 7 "ptx") (k/kernelloadconfig-with-compile-seconds (cfg) 300)
+                              (cuda) (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (ptx (k/kernel-load (blob (mock-with-fault (mock) 'ptx-max-arity) 7 "ptx") (cfg) (cuda)
+                             (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (arity (load (mock-with-arity (mock) 64) (k/kernel-table-empty) (source "arity-limit"))))
+    (total (list
+      (check "32 aliases accepted" (fx= (len (k/kernelrequest-aliases (parsed "32 aliases" (alias-args 32)))) 32))
+      (check "33 aliases refused" (equal (parse-code (alias-args 33)) "ERR_PARSE"))
+      (check "300 second deadline loads" (and (equal (code slow) "ok") (fx= (loaded-params slow) 3)))
+      (check "301 second deadline refused"
+             (equal (code (k/kernel-load (blob (mock) 7 "ptx") (k/kernelloadconfig-with-compile-seconds (cfg) 301)
+                                         (cuda) (k/kernel-table-empty) (args "ptx" "k" "7"))) "ERR_INTERNAL"))
+      (check "source exactly at its byte limit loads"
+             (and (equal (code exact) "ok") (fx= (loaded-params exact) 1) (fx= (calls (driver exact) "run") 1)))
+      (check "source one byte past its limit refused"
+             (and (equal (code over) "ERR_COMPILE")
+                  (equal (k/kernelloadoutcome-message over) "Alien kernel source is too large")
+                  (fx= (calls (driver over) "run") 0)))
+      (check "a source of 16 MiB loads at the greatest limit" (equal (code (most 16777216 big)) "ok"))
+      (check "a PTX text of 16 MiB loads and one byte more does not"
+             (equal (map-list-codes (list (s/repeat "p" 16777216) (s/repeat "p" 16777217))) (list "ok" "ERR_COMPILE")))
+      (check "a limit above 16 MiB is refused" (equal (code (most 16777217 src)) "ERR_INTERNAL"))
+      (check "bx at u32 max" (fx= (k/kernelrequest-bx (parsed "bx u32 max" (list "aln" "k" "4294967295" "1" "1" "0" "0" "1"))) 4294967295))
+      (check "bx past u32 max" (equal (parse-code (list "aln" "k" "4294967296" "1" "1" "0" "0" "1")) "ERR_INVALID_ARG"))
+      (check "by at u32 max" (fx= (k/kernelrequest-by (parsed "by u32 max" (list "aln" "k" "1" "4294967295" "1" "0" "0" "1"))) 4294967295))
+      (check "by past u32 max" (equal (parse-code (list "aln" "k" "1" "4294967296" "1" "0" "0" "1")) "ERR_INVALID_ARG"))
+      (check "bz at u32 max" (fx= (k/kernelrequest-bz (parsed "bz u32 max" (list "aln" "k" "1" "1" "4294967295" "0" "0" "1"))) 4294967295))
+      (check "bz past u32 max" (equal (parse-code (list "aln" "k" "1" "1" "4294967296" "0" "0" "1")) "ERR_INVALID_ARG"))
+      (check "64 parameters load" (and (equal (code arity) "ok") (fx= (loaded-params arity) 64) (clean (driver arity))))
+      (check "512 PTX parameters load"
+             (and (equal (code ptx) "ok") (fx= (loaded-params ptx) 512) (fx= (calls (driver ptx) "unload") 0)))))))
 ;; Full suite entry, shared by all requested modes.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((n (total (list (parser-tests) (gate-tests) (source-tests) (key-tests) (complexity-tests) (chunk-tests) (grid-tests) (mixed-tests) (metadata-tests) (identity-tests)
     (stale-temp "so") (stale-temp "sha") (stale-temp "so.o")
     (total (faults (list 'fingerprint 'upgrade 'lock 'insecure 'token 'write 'side 'compile 'timeout 'sha 'rename-so 'rename-sha 'open 'block 'nparams)))
-    (fault-test-arity) (lifecycle-tests) (mock-tests) (ptx-tests) (captured-tests) (map-tests) (parity-tests) (hardening-tests) (depth-tests) (real-tests)))))
+    (fault-test-arity) (lifecycle-tests) (mock-tests) (ptx-tests) (captured-tests) (map-tests) (parity-tests) (hardening-tests) (depth-tests) (limit-tests) (real-tests)))))
     (print (cat "[OK] submods_kernel_load checks=" (str n))) 0))
 ;; Out-of-range nparams must close the loaded native library exactly once.
 (def- fault-test-arity () -> i64
