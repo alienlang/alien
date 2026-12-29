@@ -1,0 +1,1004 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_ops_optim_dw.aln -- Optimizer, inference
+;;; and ALDW C-FFI calls.
+;;;
+;;; AdamClippy, Shampoo, rowwise Adagrad, paged attention, quantized GEMM
+;;; and the session ALDW stream registry. The shared types, poison gate
+;;; and driver trait live in cuda_ffi_ops_bridge.
+
+(module cuda_ffi_ops_optim_dw
+  (import cuda_ffi_ops_bridge)
+  (export ffi-adam-clippy-step ffi-adam-clippy-v3-step ffi-shampoo-create
+          ffi-shampoo-step ffi-shampoo-destroy ffi-shampoo-reg-stats
+          ffi-rowwise-adagrad-step ffi-paged-attn-step ffi-qgemm-step
+          ffi-dw-open ffi-dw-next-batch ffi-dw-close)
+  ;;; ---- Optimizers ----
+
+  ;; True for a finite binary32 pattern.
+  (def- ops-f32-finite? ((u int)) -> bool
+    (and (>= u 0) (<= u 4294967295) (< (mod (/ u 8388608) 256) 255)))
+  ;; True for a finite pattern that isn't negative. Negative zero counts.
+  (def- ops-f32-nonneg? ((u int)) -> bool
+    (and (ops-f32-finite? u) (or (< u 2147483648) (= u 2147483648))))
+  ;; True for a finite positive pattern.
+  (def- ops-f32-positive? ((u int)) -> bool
+    (and (ops-f32-finite? u) (> u 0) (< u 2147483648)))
+  ;; A beta in [0, 1), or [0, 1] when one is set.
+  (def- ops-beta-ok? ((u int) (one bool)) -> bool
+    (and (ops-f32-nonneg? u)
+         (or (< u 1065353216) (= u 2147483648) (and one (= u 1065353216)))))
+  ;; The hyperparameters every optimizer shares.
+  (def- ops-hyper-ok? ((bs (list int)) (beta2-one bool)) -> bool
+    (and (= (ops-n-of bs) 5) (ops-f32-nonneg? (ops-at-n 0 bs)) (ops-beta-ok? (ops-at-n 1 bs) nil)
+         (ops-beta-ok? (ops-at-n 2 bs) beta2-one) (ops-f32-positive? (ops-at-n 3 bs))
+         (ops-f32-nonneg? (ops-at-n 4 bs))))
+
+  ;; Session gate of the optimizers: poison, backend, then capture.
+  (def- optim-session ((s OpsSession) (op str)) -> OpsResult
+    (cond ((opssession-poisoned s) (ops-poisoned-result))
+          ((opssession-metal s)
+           (ops-err -9 (cat "ERR_UNSUPPORTED_BACKEND " op
+                            ": Metal backend is not supported")))
+          ((and (opssession-cuda s) (not (opssession-loaded s)))
+           (ops-err -9 (cat "ERR_UNSUPPORTED_BACKEND " op
+                            ": CUDA driver not loaded")))
+          ((and (opssession-cuda s) (opssession-capturing s))
+           (ops-err -9 (cat "ERR_CAPTURE " op " is not CUDA Graph capturable")))
+          (t (ops-ok))))
+
+  ;; Resolves optimizer tensors in role order, skipping absent optionals.
+  (def- (optim-slots a !e :where (OpsDriver a !e))
+      ((d a) (s OpsSession) (hs (list int)) (roles (list str))
+       (mut (list int)) (req (list int)))
+      -> (pair OpsResult (list OpsSlot)) !e
+    (optim-slots-go d s hs roles mut req nil))
+  ;; The role walk, accumulating slots in order.
+  (def- (optim-slots-go a !e :where (OpsDriver a !e)) ((d a) (s OpsSession) (hs (list int)) (roles (list str))
+                                                       (mut (list int)) (req (list int)) (acc (list OpsSlot))) -> (pair OpsResult (list OpsSlot)) !e
+    (cond
+      ((null hs) (cons (ops-ok) (reverse acc)))
+      ((and (= (car hs) 0) (= (car req) 0))
+       (optim-slots-go d s (cdr hs) (cdr roles) (cdr mut) (cdr req)
+                       (cons (ops-slot-absent) acc)))
+      (t
+       (let ((x (if (or (<= (car hs) 0) (not (ops-u64? (car hs))))
+                  (ops-slot-absent) (ops-lookup d (car hs) nil))))
+         (cond
+           ((not (opsslot-present x))
+            (cons (ops-err -7 (cat "ERR_STALE_HANDLE stale or unknown "
+                                   (car roles) " handle")) nil))
+           (t
+            (let ((bad (slot-flags-check x s (car roles) (= (car mut) 1))))
+              (if (not (fx= (opsresult-status bad) 0)) (cons bad nil)
+                (optim-slots-go d s (cdr hs) (cdr roles) (cdr mut)
+                                (cdr req) (cons x acc))))))))))
+
+  ;; Flag and backing rules of one optimizer tensor, in C's order.
+  (def- slot-flags-check ((x OpsSlot) (s OpsSession) (role str) (mut bool))
+      -> OpsResult
+    (cond
+      ((ops-flag? x 1)
+       (ops-inval (cat "ERR_INVALID_ARG " role ": mmap-backed TBE handle is "
+                   "only supported by TBE ops and DOWNLOAD")))
+      ((ops-flag? x 4)
+       (ops-inval (cat "ERR_INVALID_ARG " role
+                   ": KV pool tensor is not valid for optimizer ops")))
+      ((ops-flag? x 8)
+       (ops-err -9 (cat "ERR_UNSUPPORTED_BACKEND " role
+                        ": Metal tensor is not supported")))
+      ((not (equal (ops-flag? x 16) (opssession-cuda s)))
+       (ops-err -9 (cat "ERR_UNSUPPORTED_BACKEND " role
+                        ": tensor backend does not match session backend")))
+      ((and mut (ops-flag? x 2))
+       (ops-inval (cat "ERR_INVALID_ARG " role ": tensor is read-only")))
+      ((= (ops-dtype-size (opsslot-dtype x)) 0)
+       (ops-err -8 (cat "ERR_BAD_DTYPE " role ": unknown tensor dtype")))
+      ((or (not (= (opsslot-nbytes x)
+                   (* (opsslot-numel x) (ops-dtype-size (opsslot-dtype x)))))
+           (< (opsslot-numel x) 0)
+           (< (opsslot-alloc x) (opsslot-nbytes x))
+           (not (ops-u64? (opsslot-nbytes x))))
+       (ops-inval (cat "ERR_INVALID_ARG shampoo " role " has malformed tensor backing")))
+      ((or (not (ops-range-ok? (opsslot-addr x) (opsslot-nbytes x)))
+           (and (> (opsslot-nbytes x) 0)
+                (not (= (mod (opsslot-addr x) (ops-dtype-size (opsslot-dtype x))) 0))))
+       (ops-inval (cat "ERR_INVALID_ARG shampoo " role
+                   (if (opssession-cuda s) " misaligned or null CUDA buffer"
+                     " misaligned or null host buffer"))))
+      (t (ops-ok))))
+
+  ;; True when two present slots are one handle or share a byte. The handle
+  ;; test matters alone, because two empty tensors share no bytes.
+  (def- slots-alias? ((a OpsSlot) (b OpsSlot)) -> bool
+    (and (opsslot-present a) (opsslot-present b)
+         (or (= (opsslot-handle a) (opsslot-handle b))
+             (ops-ranges-overlap? (opsslot-addr a) (opsslot-nbytes a)
+                                  (opsslot-addr b) (opsslot-nbytes b)))))
+  ;; True when any pair in a slot list aliases.
+  (def- any-alias? ((ss (list OpsSlot))) -> bool
+    (cond ((null ss) nil) ((alias-with? (car ss) (cdr ss)) t)
+          (t (any-alias? (cdr ss)))))
+  ;; True when one slot aliases any of the rest.
+  (def- alias-with? ((x OpsSlot) (ss (list OpsSlot))) -> bool
+    (and (not (null ss)) (or (slots-alias? x (car ss)) (alias-with? x (cdr ss)))))
+
+  ;; Maps an optimizer engine status, carried in values, to RT_FFI_*.
+  (def- shampoo-map ((r (pair OpsResult OpsState)) (op str))
+      -> (pair OpsResult OpsState)
+    (let* ((x (car r)) (rc (if (null (opsresult-values x)) 0
+                            (car (opsresult-values x)))))
+      (cond ((not (fx= (opsresult-status x) 0)) r)
+            ((= rc 0) (ops-keep (ops-done (opsresult-out x) nil nil) (cdr r)))
+            (t (ops-keep (ops-with-values (ops-err (cond ((= rc -1) -1) ((= rc -2) -6)
+                                    ((= rc -3) -9) ((= rc -4) -11) (t -5))
+                              (cat (cond ((= rc -1) "ERR_INVALID_ARG")
+                                         ((= rc -2) "ERR_OOM")
+                                         ((= rc -3) "ERR_UNSUPPORTED_BACKEND")
+                                         ((= rc -4) "ERR_CUDA")
+                                         ((= rc -5) "ERR_NO_CONVERGENCE")
+                                         (t "ERR_INTERNAL"))
+                                   " " op ": status " (str rc))) (opsresult-values x)) (cdr r))))))
+
+  ;; The dtype subcode of an Adam slot set, or zero.
+  (def- adam-dtype-code ((ss (list OpsSlot))) -> int
+    (cond ((not (= (opsslot-dtype (ops-at-n 0 ss)) 0)) 1)
+          ((not (or (= (opsslot-dtype (ops-at-n 1 ss)) 0)
+                    (= (opsslot-dtype (ops-at-n 1 ss)) 8))) 2)
+          ((or (not (= (opsslot-dtype (ops-at-n 2 ss)) 0))
+               (not (= (opsslot-dtype (ops-at-n 3 ss)) 0))) 3)
+          ((and (opsslot-present (ops-at-n 4 ss)) (not (= (opsslot-dtype (ops-at-n 4 ss)) 8))) 4)
+          ((and (opsslot-present (ops-at-n 5 ss)) (not (= (opsslot-dtype (ops-at-n 5 ss)) 0))) 5)
+          (t 0)))
+  ;; Slot rules of an Adam step.
+  (def- adam-slots-check ((ss (list OpsSlot)) (op str)) -> OpsResult
+    (let ((code (adam-dtype-code ss)) (n (opsslot-numel (ops-at-n 0 ss))))
+      (cond ((> code 0)
+             (ops-err -8 (cat "ERR_BAD_DTYPE " op ": invalid tensor dtype ("
+                              (str code) ")")))
+            ((or (< n 0) (> n 4294967295))
+             (ops-inval (cat "ERR_INVALID_ARG " op ": element count out of uint32 range")))
+            ((not (numels-match? ss n))
+             (ops-inval (cat "ERR_INVALID_ARG " op ": tensor numel mismatch")))
+            ((any-alias? ss)
+             (ops-inval (cat "ERR_INVALID_ARG " op ": buffers must not alias")))
+            (t (ops-ok)))))
+  ;; True when every present slot holds n elements.
+  (def- numels-match? ((ss (list OpsSlot)) (n int)) -> bool
+    (or (null ss)
+        (and (or (not (opsslot-present (car ss))) (= (opsslot-numel (car ss)) n))
+             (numels-match? (cdr ss) n))))
+
+  ;; True for Adam options C accepts.
+  (def- adam-opts-ok? ((o AdamOpts) (v3 bool)) -> bool
+    (and (= (ops-n-of (adamopts-bits o)) 8) (> (adamopts-step o) 0)
+         (ops-u64? (adamopts-step o)) (ops-hyper-ok? (ops-take-n (adamopts-bits o) 5) t)
+         (ops-f32-nonneg? (ops-at-n 5 (adamopts-bits o)))
+         (ops-f32-nonneg? (ops-at-n 6 (adamopts-bits o)))
+         (ops-f32-nonneg? (ops-at-n 7 (adamopts-bits o)))
+         (or (not v3) (and (>= (adamopts-flags o) 0) (<= (adamopts-flags o) 1)
+                           (= (adamopts-reserved o) 0)))))
+
+  ;; One AdamClippy step. Entry comes before the null-options check, and the
+  ;; tensors resolve before the hyperparameters.
+  (def- (adam-go a !e :where (OpsDriver a !e)) ((d a) (z OpsState) (h int) (hs (list int)) (present bool)
+                                                (o AdamOpts) (v3 bool) (op str)) -> (pair OpsResult OpsState) !e
+    (if (opsstate-poisoned z)
+      (ops-keep (ops-poisoned-result) z)
+      (let* ((e (ops-entered d z h nil))
+             (r (car e))
+             (s (car (cdr e)))
+             (z1 (cdr (cdr e)))
+             (gate (optim-session s op)))
+        (cond
+          ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+          ((not (fx= (opsresult-status gate) 0)) (ops-keep gate z1))
+          ((not present) (ops-keep (ops-inval (cat "ERR_INVALID_ARG " op ": NULL opts")) z1))
+          (t
+           (let* ((x (optim-slots d s hs (list "weights" "grad" "m" "v" "shadow" "v_max")
+                                  (list 1 0 1 1 1 1) (list 1 1 1 1 0 0)))
+                  (slots-ok (if (fx= (opsresult-status (car x)) 0)
+                                (adam-slots-check (cdr x) op) (car x))))
+             (cond
+               ((not (fx= (opsresult-status (car x)) 0)) (ops-keep (car x) z1))
+               ((not (fx= (opsresult-status slots-ok) 0))
+                (ops-keep slots-ok z1))
+               ((not (adam-opts-ok? o v3))
+                (ops-keep (ops-inval (cat "ERR_INVALID_ARG " op
+                                  ": invalid hyperparameters or flags "
+                                  "(check step>=1, lr/wd/grad_scale/gamma>=0, "
+                                  "0<=beta1<1, 0<=beta2<=1, eps>0, finite, "
+                                  "reserved==0)")) z1))
+               (t (optim-exec d z1 s op
+                              (append hs
+                                      (append (list (opsslot-numel (ops-at-n 0 (cdr x)))
+                                                    (opsslot-dtype (ops-at-n 1 (cdr x))))
+                                              (append (adamopts-bits o)
+                                                      (list (adamopts-step o)
+                                                            (if v3 (adamopts-flags o) 0))))))))))))))
+
+  ;; An optimizer engine call with its trailing drain.
+  (def- (optim-exec a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (op str) (args (list int)))
+      -> (pair OpsResult OpsState) !e
+    (let ((bad (if (opssession-cuda s)
+                 (ops-cuda-check d z (ops-join-async d)
+                   (cat op " async plan join failed")) nil)))
+      (if (not (null bad)) bad (optim-launch d z s op args))))
+
+  ;; The engine runs only after its pending producers have completed. A
+  ;; create drain failure retains the native handle for tracked cleanup.
+  (def- (optim-launch a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (op str) (args (list int)))
+      -> (pair OpsResult OpsState) !e
+    (let ((r (ops-call d z op args "")))
+      (cond
+        ;; Already poisoned: no further driver calls are allowed.
+        ((opsstate-poisoned (cdr r)) (shampoo-map r op))
+        ((not (opssession-cuda s)) (shampoo-map r op))
+        ;; A failed launch may have enqueued partial work, so drain the
+        ;; active stream before any buffer can be freed or reused.
+        ;; A pre-launch create failure (OOM before any kernel) never
+        ;; queued work, so it preserves its error and never drains.
+        ;; The error is taken from raw CUDA, outer status and values
+        ;; before the drain decision, because C returns before any
+        ;; launch when rt_shampoo_state_init fails.
+        ((not (fx= (opsresult-status (car (shampoo-map r op))) 0))
+         (if (equal op "shampoo_create") (shampoo-map r op)
+           (optim-drain-failed d z s op r)))
+        (t
+         (let ((bad (ops-cuda-check d (cdr r) (ops-sync d (opssession-stream s))
+                                (cat op " stream did not complete"))))
+           (if (null bad) (shampoo-map r op)
+             (ops-keep (make-opsresult (opsresult-status (car bad))
+                     (opsresult-msg (car bad)) (opsresult-out (car r)) nil nil)
+                   (cdr bad))))))))
+  ;; Drains the stream after a failed launch. Any drain failure poisons the
+  ;; session and wins with ERR_SESSION_POISONED, since buffered work cannot
+  ;; be proven idle. A clean drain preserves the first launch error.
+  (def- (optim-drain-failed a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (op str)
+       (r (pair OpsResult OpsState))) -> (pair OpsResult OpsState) !e
+    (let* ((mapped (shampoo-map r op))
+           (join-rc (ops-join-async d))
+           (sync-rc (if (fx= join-rc 0) (ops-sync d (opssession-stream s)) join-rc)))
+      (if (or (not (fx= join-rc 0)) (not (fx= sync-rc 0)))
+        (if (or (ops-fatal-cuda? join-rc) (ops-fatal-cuda? sync-rc))
+          (ops-poison! d (cdr mapped)
+            (cat "ERR_SESSION_POISONED " op " drain failed (fatal CUDA status "
+                 (str (if (not (fx= join-rc 0)) join-rc sync-rc)) ")"))
+          (ops-poison! d (cdr mapped) (cat "ERR_SESSION_POISONED " op " drain failed")))
+        mapped)))
+
+  ;; alien_ml_ffi_adam_clippy_step. Handles arrive in C order: weights,
+  ;; shadow, grad, m, v and v_max.
+  (def (ffi-adam-clippy-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (hs (list int)) (present bool) (o AdamOpts))
+      -> (pair OpsResult OpsState) !e
+    (adam-go d z h (adam-order hs) present o nil "adam_clippy_step"))
+  ;; alien_ml_ffi_adam_clippy_v3_step, with flags and a reserved word.
+  (def (ffi-adam-clippy-v3-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (hs (list int)) (present bool) (o AdamOpts))
+      -> (pair OpsResult OpsState) !e
+    (adam-go d z h (adam-order hs) present o t "adam_clippy_v3_step"))
+  ;; C handle order into role order, padding missing handles with zero.
+  (def- adam-order ((hs (list int))) -> (list int)
+    (let ((x (append (ops-take-n hs 6) (ops-zeros-n (- 6 (ops-n-of (ops-take-n hs 6)))))))
+      (list (ops-at-n 0 x) (ops-at-n 2 x) (ops-at-n 3 x) (ops-at-n 4 x) (ops-at-n 1 x) (ops-at-n 5 x))))
+
+  ;; The effective Shampoo block, or zero when the shape is invalid.
+  (def- shampoo-block ((rows int) (cols int) (block int) (rank int)
+                       (world int)) -> int
+    (let ((b (if (= block 0) 128 block)))
+      (if (and (> rows 0) (<= rows 4294967295) (> cols 0) (<= cols 4294967295)
+               (>= block 0) (<= b 1024) (> world 0) (<= world 4294967295)
+               (>= rank 0) (< rank world) (<= (* rows cols) 17179869184))
+        b 0)))
+
+  ;; alien_ml_ffi_shampoo_create. The output pointer refuses before entry.
+  (def (ffi-shampoo-create a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (rows int) (cols int) (block int)
+       (rank int) (world int) (out bool)) -> (pair OpsResult OpsState) !e
+    (cond
+      ((not out)
+       (ops-keep (ops-inval "ERR_INVALID_ARG shampoo_create: NULL out_shampoo_h") z))
+      ((opsstate-poisoned z) (ops-keep (ops-poisoned-result) z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           ((not (fx= (opsresult-status (optim-session s "shampoo_create")) 0))
+            (ops-keep (optim-session s "shampoo_create") z1))
+           ((= (shampoo-block rows cols block rank world) 0)
+            (ops-keep (ops-inval (cat "ERR_INVALID_ARG shampoo_create: invalid "
+                              "rows/cols/block/rank/world")) z1))
+           ((>= (len (opsstate-shampoo z1)) 4096)
+            (ops-keep (ops-err -6 "ERR_OOM shampoo state table full (4096 live states)") z1))
+           (t (shampoo-create-go d z1 s rows cols
+                                 (shampoo-block rows cols block rank world)
+                                 rank world)))))))
+
+  ;; Cantor pairing binds local ids to the session id. Refuse exhaustion
+  ;; rather than truncate a handle or permit cross-session collisions.
+  (def- ops-owned-id ((sid int) (serial int)) -> int
+    (+ 1 serial (/ (* (+ sid serial) (+ sid serial 1)) 2)))
+  ;; Binary32 signed zeros compare equally in C's saved beta check.
+  (def- ops-beta-bits ((u int)) -> int (if (= u 2147483648) 0 u))
+
+  ;; Creates and publishes one Shampoo state.
+  (def- (shampoo-create-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (rows int) (cols int) (block int)
+       (rank int) (world int)) -> (pair OpsResult OpsState) !e
+    (let ((id (ops-owned-id (opssession-id s) (opsstate-next-shampoo z))))
+      (if (not (ops-u64? id)) (ops-keep (ops-err -4 "ERR_TOO_LARGE shampoo state IDs exhausted") z)
+        (shampoo-create-exec d z s id rows cols block rank world))))
+  ;; Failed create drains keep unpublished native states tracked; the
+  ;; library teardown owns cleanup of poisoned registries.
+  (def- (shampoo-create-exec a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (id int) (rows int) (cols int)
+       (block int) (rank int) (world int)) -> (pair OpsResult OpsState) !e
+    (let ((r (optim-exec d z s "shampoo_create" (list rows cols block rank world))))
+      (cond
+        ((and (not (fx= (opsresult-status (car r)) 0))
+              (<= (opsresult-out (car r)) 0)) r)
+        ((<= (opsresult-out (car r)) 0)
+         (ops-keep (ops-inval "ERR_INTERNAL shampoo_create: failed to publish state slot")
+               (cdr r)))
+        (t
+         (let ((serial (opsstate-next-shampoo (cdr r))))
+           (ops-keep (if (fx= (opsresult-status (car r)) 0) (ops-done id nil nil)
+                   (make-opsresult (opsresult-status (car r)) (opsresult-msg (car r)) 0 nil nil))
+                 (make-opsstate
+                   (opsstate-poisoned (cdr r))
+                   (cons (make-shampooentry id (opsresult-out (car r)) rows cols
+                                            block rank world (opssession-cuda s)
+                                            (opsstate-poisoned (cdr r)) nil 0 0 0
+                                            (opssession-id s))
+                         (opsstate-shampoo (cdr r)))
+                   (+ serial 1) (opsstate-dw (cdr r)) (opsstate-next-dw (cdr r)))))))))
+
+  ;; A live Shampoo entry by handle, or nil. Handle zero never matches.
+  (def- shampoo-find ((xs (list ShampooEntry)) (id int)) -> (? ShampooEntry)
+    (cond ((or (null xs) (<= id 0)) nil)
+          ((= (shampooentry-id (car xs)) id) (car xs))
+          (t (shampoo-find (cdr xs) id))))
+  ;; The state with one Shampoo entry replaced.
+  (def- shampoo-put ((z OpsState) (x ShampooEntry)) -> OpsState
+    (make-opsstate (opsstate-poisoned z) (shampoo-put-go (opsstate-shampoo z) x)
+                   (opsstate-next-shampoo z) (opsstate-dw z) (opsstate-next-dw z)))
+  ;; The registry walk of a replacement.
+  (def- shampoo-put-go ((xs (list ShampooEntry)) (x ShampooEntry))
+      -> (list ShampooEntry)
+    (cond ((null xs) nil)
+          ((= (shampooentry-id (car xs)) (shampooentry-id x)) (cons x (cdr xs)))
+          (t (cons (car xs) (shampoo-put-go (cdr xs) x)))))
+  ;; The registry without one handle.
+  (def- shampoo-drop ((xs (list ShampooEntry)) (id int)) -> (list ShampooEntry)
+    (cond ((null xs) nil)
+          ((= (shampooentry-id (car xs)) id) (cdr xs))
+          (t (cons (car xs) (shampoo-drop (cdr xs) id)))))
+
+  ;; alien_ml_ffi_shampoo_step. Null options refuse before entry here, unlike
+  ;; Adam, and a state that failed once stays failed until it's destroyed.
+  (def (ffi-shampoo-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (wh int) (gh int) (present bool)
+       (o ShampooOpts)) -> (pair OpsResult OpsState) !e
+    (cond
+      ((not present) (ops-keep (ops-inval "ERR_INVALID_ARG shampoo_step: NULL opts") z))
+      ((opsstate-poisoned z) (ops-keep (ops-poisoned-result) z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           ((not (fx= (opsresult-status (optim-session s "shampoo_step")) 0))
+            (ops-keep (optim-session s "shampoo_step") z1))
+           (t
+            (let ((x (shampoo-find (opsstate-shampoo z1) id)))
+              (cond
+                ((or (null x) (not (= (shampooentry-owner x) (opssession-id s))))
+                 (ops-keep (ops-err -7 (cat "ERR_STALE_HANDLE stale or foreign "
+                                        "shampoo state handle")) z1))
+                ((not (equal (shampooentry-cuda x) (opssession-cuda s)))
+                 (ops-keep (ops-err -9 (cat "ERR_UNSUPPORTED_BACKEND shampoo "
+                                        "state backend mismatch")) z1))
+                ((shampooentry-failed x)
+                 (ops-keep (ops-inval (cat "ERR_INVALID_ARG shampoo_step: state "
+                                   "previously failed; destroy and recreate")) z1))
+                (t (shampoo-step-go d z1 s x wh gh o))))))))))
+
+  ;; The entered half of a Shampoo step. Driver values carry native status
+  ;; and an explicit state-failed flag set only after partial block updates.
+  ;; Early backend refusals must not change betas, step, or failed state.
+  (def- (shampoo-step-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (x ShampooEntry) (wh int) (gh int)
+       (o ShampooOpts)) -> (pair OpsResult OpsState) !e
+    (let ((y (optim-slots d s (list wh gh) (list "weights" "grad")
+                          (list 1 0) (list 1 1))))
+      (cond
+        ((not (fx= (opsresult-status (car y)) 0)) (ops-keep (car y) z))
+        ((or (not (= (opsslot-dtype (ops-at-n 0 (cdr y))) 0))
+             (not (= (opsslot-dtype (ops-at-n 1 (cdr y))) 0)))
+         (ops-keep (ops-err -8 "ERR_BAD_DTYPE shampoo_step: weights and grad must be f32") z))
+        ((or (not (= (opsslot-numel (ops-at-n 0 (cdr y)))
+                     (* (shampooentry-rows x) (shampooentry-cols x))))
+             (not (= (opsslot-numel (ops-at-n 1 (cdr y)))
+                     (* (shampooentry-rows x) (shampooentry-cols x)))))
+         (ops-keep (ops-inval "ERR_INVALID_ARG shampoo_step: tensor shape mismatch") z))
+        ((any-alias? (cdr y))
+         (ops-keep (ops-inval "ERR_INVALID_ARG shampoo_step: weights and grad must not alias") z))
+        ((or (< (shampooopts-graft o) 0) (> (shampooopts-graft o) 1))
+         (ops-keep (ops-inval "ERR_INVALID_ARG shampoo_step: unknown graft mode") z))
+        ((not (and (ops-hyper-ok? (shampooopts-bits o) nil)
+                   (>= (shampooopts-root-iterations o) 0)
+                   (<= (shampooopts-root-iterations o) 64)
+                   (or (not (shampooentry-stepped x))
+                       (and (= (ops-beta-bits (ops-at-n 1 (shampooopts-bits o))) (shampooentry-beta1 x))
+                            (= (ops-beta-bits (ops-at-n 2 (shampooopts-bits o))) (shampooentry-beta2 x))
+                            (= (shampooopts-graft o) (shampooentry-graft x))))))
+         (ops-keep (ops-inval (cat "ERR_INVALID_ARG shampoo_step: invalid "
+                           "hyperparameters or changed beta/graft")) z))
+        (t
+         (let ((r (optim-exec d z s "shampoo_step"
+                              (append (list (shampooentry-engine x) wh gh)
+                                      (append (shampooopts-bits o)
+                                              (list (shampooopts-graft o)
+                                                    (shampooopts-root-iterations o)))))))
+           ;; Reply values travel with the result on every failure, including
+          ;; a raw CUDA error mapped to -11 by the bridge, so the failed
+          ;; flag in values[1] can still mark partial block updates.
+          (ops-keep (ops-with-values (car r) (opsresult-values (car r)))
+                 (if (and (not (fx= (opsresult-status (car r)) 0))
+                          (not (and (> (len (opsresult-values (car r))) 1)
+                                    (= (ops-at-n 1 (opsresult-values (car r))) 1))))
+                   (cdr r)
+                   (shampoo-put
+                   (cdr r)
+                   (make-shampooentry
+                     (shampooentry-id x) (shampooentry-engine x)
+                     (shampooentry-rows x) (shampooentry-cols x)
+                     (shampooentry-block x) (shampooentry-rank x)
+                     (shampooentry-world x) (shampooentry-cuda x)
+                     (not (fx= (opsresult-status (car r)) 0)) t
+                     (ops-beta-bits (ops-at-n 1 (shampooopts-bits o)))
+                     (ops-beta-bits (ops-at-n 2 (shampooopts-bits o)))
+                     (shampooopts-graft o) (shampooentry-owner x))))))))))
+
+  ;; alien_ml_ffi_shampoo_destroy. The registry drops the state only after
+  ;; the engine releases it, so a failed destroy can be retried.
+  (def (ffi-shampoo-destroy a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int)) -> (pair OpsResult OpsState) !e
+    (if (opsstate-poisoned z) (ops-keep (ops-poisoned-result) z)
+      (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+             (z1 (cdr (cdr e))))
+        (cond
+          ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+          ((not (fx= (opsresult-status (optim-session s "shampoo_destroy")) 0))
+           (ops-keep (optim-session s "shampoo_destroy") z1))
+          (t
+           (let ((x (shampoo-find (opsstate-shampoo z1) id)))
+             (if (or (null x) (not (= (shampooentry-owner x) (opssession-id s))))
+               (ops-keep (ops-err -7 (cat "ERR_STALE_HANDLE stale or foreign "
+                                      "shampoo state handle")) z1)
+               (let ((y (ops-call d z1 "shampoo_destroy" (list (shampooentry-engine x)) "")))
+                 (if (not (fx= (opsresult-status (car y)) 0)) y
+                   (ops-keep (ops-ok)
+                         (make-opsstate (opsstate-poisoned (cdr y))
+                                        (shampoo-drop (opsstate-shampoo (cdr y)) id)
+                                        (opsstate-next-shampoo (cdr y))
+                                        (opsstate-dw (cdr y))
+                                        (opsstate-next-dw (cdr y)))))))))))))
+
+  ;; alien_ml_test_shampoo_reg_stats: live states, whether the state table
+  ;; exists, live CUDA contexts and whether that table exists.
+  (def ffi-shampoo-reg-stats ((z OpsState) (cu-len int)) -> OpsResult
+    (ops-done 0 nil (list (len (opsstate-shampoo z))
+                      (if (null (opsstate-shampoo z)) 0 1) cu-len
+                      (if (> cu-len 0) 1 0))))
+
+  ;; Slot subcode of a rowwise Adagrad step, in C's order, or zero.
+  (def- rowwise-code ((ss (list OpsSlot)) (rows int) (cols int) (n int)) -> int
+    (cond ((not (optim-dtype? (opsslot-dtype (ops-at-n 0 ss)))) 1)
+          ((not (= (opsslot-dtype (ops-at-n 1 ss)) 0)) 2)
+          ((not (or (= (opsslot-dtype (ops-at-n 2 ss)) 3)
+                    (= (opsslot-dtype (ops-at-n 2 ss)) 2))) 3)
+          ((and (= (opsslot-dtype (ops-at-n 2 ss)) 2) (> rows 2147483647)) 5)
+          ((not (optim-dtype? (opsslot-dtype (ops-at-n 3 ss)))) 4)
+          ((and (> n 0) (= rows 0)) 6)
+          ((or (< rows 0) (< cols 0) (< n 0) (> rows 4294967295)
+               (> cols 4294967295) (> n 4294967295)
+               (> (* rows cols) 9223372036854775807)
+               (> (* n cols) 9223372036854775807)
+               (not (= (opsslot-numel (ops-at-n 0 ss)) (* rows cols)))
+               (not (= (opsslot-numel (ops-at-n 1 ss)) rows))
+               (not (= (opsslot-numel (ops-at-n 2 ss)) n))
+               (not (= (opsslot-numel (ops-at-n 3 ss)) (* n cols)))) 7)
+          ((any-alias? ss) 8)
+          (t 0)))
+  ;; A dtype an optimizer kernel takes: f32, bf16 or f16.
+  (def- optim-dtype? ((dt i64)) -> bool (or (fx= dt 0) (fx= dt 8) (fx= dt 7)))
+
+  ;; alien_ml_ffi_rowwise_adagrad_step. A count of zero is a real call with
+  ;; empty index and gradient tensors, not a shape error.
+  (def (ffi-rowwise-adagrad-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (hs (list int)) (rows int) (cols int)
+       (n int) (bits (list int))) -> (pair OpsResult OpsState) !e
+    (if (opsstate-poisoned z) (ops-keep (ops-poisoned-result) z)
+      (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+             (z1 (cdr (cdr e))))
+        (cond
+          ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+          ((not (fx= (opsresult-status (optim-session s "rowwise_adagrad_step")) 0))
+           (ops-keep (optim-session s "rowwise_adagrad_step") z1))
+          (t
+           (let* ((x (append (ops-take-n hs 4) (ops-zeros-n (- 4 (ops-n-of (ops-take-n hs 4))))))
+                  (y (optim-slots d s x (list "weights" "acc" "indices" "grad")
+                                  (list 1 1 0 0) (list 1 1 1 1))))
+             (cond
+               ((not (fx= (opsresult-status (car y)) 0)) (ops-keep (car y) z1))
+               (t
+                (let ((code (rowwise-code (cdr y) rows cols n)))
+                  (cond
+                    ((and (> code 0) (<= code 4))
+                     (ops-keep (ops-err -8 (cat "ERR_BAD_DTYPE rowwise_adagrad_step: "
+                                            "bad dtype (" (str code) ")")) z1))
+                    ((> code 0)
+                     (ops-keep (ops-inval (cat "ERR_INVALID_ARG rowwise_adagrad_step: "
+                                       "invalid shape or aliasing (" (str code) ")"))
+                           z1))
+                    ((not (and (> cols 0) (<= n 2147483647) (= (ops-n-of bits) 3) (ops-f32-nonneg? (ops-at-n 0 bits))
+                               (ops-f32-positive? (ops-at-n 1 bits))
+                               (ops-f32-nonneg? (ops-at-n 2 bits))))
+                     (ops-keep (ops-inval (cat "ERR_INVALID_ARG rowwise_adagrad_step: "
+                                       "invalid dimensions or hyperparameters")) z1))
+                    (t (optim-exec d z1 s "rowwise_adagrad_step"
+                                   (append x (append (list rows cols n) bits))))))))))))))
+
+  ;;; ---- Paged attention and quantized GEMM ----
+
+  ;; alien_ml_ffi_paged_attn_step. New tokens land in the pools first and a
+  ;; failure there stops the step. The scale arrives as binary32 bits, which
+  ;; is the narrowing C does before dispatch.
+  (def (ffi-paged-attn-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (hs OpsInts) (nn int) (batch int)
+       (nh int) (nkv int) (mb int) (causal int) (scale int) (out bool))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((or (not (opsints-present hs)) (not out) (< nn 0)
+           (not (= (ops-n-of (opsints-xs hs)) 9)))
+       (ops-keep (ops-inval "ERR_INVALID_ARG NULL hs/out_h or negative num_new_tokens") z))
+      ((opsstate-poisoned z) (ops-keep (ops-poisoned-result) z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           ((opssession-poisoned s) (ops-keep (ops-poisoned-result) z1))
+           ((not (ops-handles-ok? (ops-take-n (opsints-xs hs) 6)))
+            (ops-keep (ops-err -7 "ERR_STALE_HANDLE stale tensor handle") z1))
+           (t (paged-go d z1 hs nn batch nh nkv mb causal scale)))))))
+
+  ;; The pool apply, when there are new tokens, and then attention.
+  (def- (paged-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (hs OpsInts) (nn int) (batch int) (nh int)
+       (nkv int) (mb int) (causal int) (scale int))
+      -> (pair OpsResult OpsState) !e
+    (let ((r (if (> nn 0)
+               (ops-call d z "kv_pool_apply" (append (opsints-xs hs) (list nn)) "")
+               (ops-keep (ops-ok) z))))
+      (cond
+        ((not (fx= (opsresult-status (car r)) 0)) r)
+        (t
+         (let ((y (ops-call d (cdr r) "paged_attn"
+                        (append (opsints-xs hs)
+                                (list nn batch nh nkv mb (if (= causal 0) 0 1) scale))
+                        "")))
+           (if (and (fx= (opsresult-status (car y)) 0) (<= (opsresult-out (car y)) 0))
+             (ops-keep (ops-err -5 "ERR_INTERNAL malformed handle list") (cdr y))
+             y))))))
+
+  ;; True when a mode string holds a control byte.
+  (def- mode-control? ((s str) (i i64)) -> bool
+    (and (< i (len s)) (or (<= (byte s i) 32) (= (byte s i) 127)
+                           (mode-control? s (+ i 1)))))
+
+  ;; alien_ml_ffi_qgemm_step. The mode refuses before entry, with a control
+  ;; byte reported separately from a bad length.
+  (def (ffi-qgemm-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (present bool) (mode str) (x int) (qw int)
+       (sc int) (m int) (n int) (k int) (out bool))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((or (not present) (not out)) (ops-keep (ops-inval "ERR_INVALID_ARG NULL mode/out_h") z))
+      ((or (= (len mode) 0) (> (len mode) 32))
+       (ops-keep (ops-inval "ERR_INVALID_ARG QGEMM mode must be 1..32 bytes") z))
+      ((mode-control? mode 0)
+       (ops-keep (ops-inval "ERR_INVALID_ARG QGEMM mode has a control byte") z))
+      ((opsstate-poisoned z) (ops-keep (ops-poisoned-result) z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           ((opssession-poisoned s) (ops-keep (ops-poisoned-result) z1))
+           ((not (ops-handles-ok? (list x qw sc)))
+            (ops-keep (ops-err -7 "ERR_STALE_HANDLE stale tensor handle") z1))
+           (t
+            (let ((y (ops-call d z1 "qgemm" (list x qw sc m n k) mode)))
+              (if (and (fx= (opsresult-status (car y)) 0) (<= (opsresult-out (car y)) 0))
+                (ops-keep (ops-err -5 "ERR_INTERNAL malformed handle list") (cdr y))
+                y))))))))
+
+  ;;; ---- ALDW streams ----
+
+  ;; One ALDW message as a result. Messages 9 to 14 carry the native status
+  ;; of the call before them.
+  (def- dw-fail ((id int) (rc int)) -> OpsResult
+    (cond
+      ((= id 15) (ops-err -7 "ERR_STALE_HANDLE ALDW stream"))
+      (t
+       (let* ((x
+                (cond
+                  ((and (>= id 9) (<= id 14)) rc)
+                  ((or (= id 1) (= id 7)) -1)
+                  ((= id 2) -8)
+                  ((= id 3) -4)
+                  ((= id 6) -5)
+                  ((or (= id 8) (= id 16) (= id 17) (= id 20)) -6)
+                  (t -7)))
+              (st (dw-status x)))
+         (ops-err st (cat (dw-tag x) " ALDW " (dw-step id)
+                          (if (and (fx= st -5) (not (= x -3)))
+                            (cat " (status " (str x) ")") "")))))))
+  ;; RT_FFI_* of a native DW status. Again and end of file stay positive.
+  (def- dw-status ((rc int)) -> i64
+    (cond ((= rc 0) 0) ((= rc 1) 2) ((= rc 2) 3) ((= rc -1) -1)
+          ((= rc -4) -4) ((= rc -5) -6) ((= rc -6) -11) ((= rc -7) -9)
+          ((= rc -8) -2) (t -5)))
+  ;; Wire code of a native DW status.
+  (def- dw-tag ((rc int)) -> str
+    (cond ((= rc -1) "ERR_INVALID_ARG") ((= rc -3) "ERR_FORMAT")
+          ((= rc -4) "ERR_TOO_LARGE") ((= rc -5) "ERR_OOM")
+          ((= rc -6) "ERR_CUDA") ((= rc -7) "ERR_UNSUPPORTED")
+          ((= rc -8) "ERR_BUSY") (t "ERR_IO")))
+  ;; The step a DW message names.
+  (def- dw-step ((id int)) -> str
+    (cond ((= id 1) "missing open argument")
+          ((= id 2) "session already has an open stream")
+          ((= id 3) "stream IDs exhausted")
+          ((= id 4) "stream backend does not match the session")
+          ((= id 5) "Vulkan sessions are not supported")
+          ((= id 6) "allocating stream entry")
+          ((= id 7) "expected six targets and batch output")
+          ((= id 8) "copying a device batch")
+          ((= id 9) "invalid stream configuration")
+          ((= id 10) "opening or starting stream")
+          ((= id 11) "polling a batch")
+          ((= id 12) "releasing a batch")
+          ((= id 13) "releasing the last batch")
+          ((= id 14) "closing stream")
+          ((= id 16) "cannot bind the session context")
+          ((= id 17) "wrong current CUDA context")
+          ((= id 18) "requires the uncaptured session compute stream")
+          ((= id 19) "requires CUDA stream capture query and asynchronous device copies")
+          ((= id 20) "could not query CUDA capture state")
+          (t "cannot run during CUDA stream capture")))
+
+  ;; Config fields in RtFfiDwConfig order: batch, dense, tables, sequences,
+  ;; sequence length, labels, backend, repeat, offset dtype, sparse cap,
+  ;; history cap, frame bytes and hash seed. Invalid wins over a limit.
+  (def- dw-config-code ((c (list int)) (rows int) (norm int)) -> int
+    (if (not (= (ops-n-of c) 13)) -1
+      (let* ((batch (ops-at-n 0 c)) (dense (ops-at-n 1 c)) (tables (ops-at-n 2 c))
+             (seqs (ops-at-n 3 c)) (sl (ops-at-n 4 c)) (labels (ops-at-n 5 c))
+             (sparse (ops-at-n 9 c)) (uhm (ops-at-n 10 c)) (frame (ops-at-n 11 c))
+             (w (ops-dtype-size (ops-at-n 8 c))))
+        (cond
+          ((not (and (> batch 0) (u32s? (ops-take-n c 6))
+                     (>= (ops-at-n 6 c) 0) (<= (ops-at-n 6 c) 2)
+                     (>= (ops-at-n 7 c) 0) (<= (ops-at-n 7 c) 1)
+                     (or (= (ops-at-n 8 c) 2) (= (ops-at-n 8 c) 4))
+                     (= rows tables) (= norm (* 2 dense))
+                     (or (> tables 0) (= sparse 0)) (or (> seqs 0) (= uhm 0))
+                     (>= frame 120) (ops-u64? (ops-at-n 12 c)))) -1)
+          ((and (<= frame 68719476736) (<= (* batch dense 4) 68719476736)
+                (<= (* (+ (* batch tables) 1) w) 68719476736)
+                (<= (* sparse 8) 68719476736)
+                (or (= w 8) (<= sparse 2147483647))
+                (<= (* (+ (* batch seqs) 1) 8) 68719476736)
+                (<= (* batch seqs sl 8) 68719476736)
+                (<= (* uhm 8) 68719476736)
+                (<= (* batch labels 4) 68719476736)) 0)
+          (t -4)))))
+  ;; True when every value fits uint32.
+  (def- u32s? ((xs (list int))) -> bool
+    (or (null xs) (and (>= (car xs) 0) (<= (car xs) 4294967295) (u32s? (cdr xs)))))
+
+  ;; The CUDA gate of a stream call. Only the session's own uncaptured
+  ;; compute stream may receive copies.
+  (def- (dw-cuda-gate a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession)) -> (? (pair OpsResult OpsState)) !e
+    (cond
+      ((opssession-bind-failed s) (ops-keep (dw-fail 16 0) z))
+      ((not (opssession-ctx-current s)) (ops-keep (dw-fail 17 0) z))
+      ((or (opssession-capturing s) (opssession-capture-stuck s)
+           (opssession-user-streams s) (opssession-dlpack-stream s))
+       (ops-keep (dw-fail 18 0) z))
+      (t
+       (let ((c (ops-capture-state d)))
+         (cond ((fx< c 0) (ops-keep (dw-fail 20 0) z))
+               ((fx> c 0) (ops-keep (dw-fail 21 0) z))
+               (t nil))))))
+
+  ;; alien_ml_ffi_dw_open. Entry comes first, then the arguments, poison,
+  ;; the one-stream rule, the config and the backend. path and cfg pairs
+  ;; carry their own present flag, since an empty path is also a refusal.
+  (def (ffi-dw-open a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (path-present bool) (path str)
+       (cfg-present bool) (cfg (list int)) (rows OpsInts) (nrows int)
+       (norm OpsInts) (nnorm int) (out bool)) -> (pair OpsResult OpsState) !e
+    (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+             (z1 (cdr (cdr e))))
+        (cond
+          ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+          ((or (not out) (not path-present) (equal path "") (not cfg-present)
+               (and (> nrows 0) (not (opsints-present rows)))
+               (and (> nnorm 0) (not (opsints-present norm)))
+               (< nrows 0) (< nnorm 0))
+           (ops-keep (dw-fail 1 0) z1))
+          ((opsstate-poisoned z1) (ops-keep (ops-poisoned-result) z1))
+          ((not (null (opsstate-dw z1))) (ops-keep (dw-fail 2 0) z1))
+          ((>= (opsstate-next-dw z1) 1152921504606846975) (ops-keep (dw-fail 3 0) z1))
+          ((not (ops-u64? (ops-owned-id (opssession-id s) (+ (opsstate-next-dw z1) 1))))
+           (ops-keep (dw-fail 3 0) z1))
+          (t (dw-open-go d z1 s path cfg rows nrows norm nnorm)))))
+
+  ;; Config, backend, CUDA gate and the native open.
+  (def- (dw-open-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (path str) (cfg (list int))
+       (rows OpsInts) (nrows int) (norm OpsInts) (nnorm int))
+      -> (pair OpsResult OpsState) !e
+    (let ((code (dw-config-code cfg nrows nnorm)))
+      (cond
+        ((not (= code 0)) (ops-keep (dw-fail 9 code) z))
+        ((or (not (rows-ok? (opsints-xs rows)))
+             (not (= (ops-n-of (opsints-xs rows)) nrows))
+             (not (= (ops-n-of (opsints-xs norm)) nnorm))
+             (not (norm-ok? (opsints-xs norm))))
+         (ops-keep (dw-fail 9 -1) z))
+        ((or (opssession-metal s)
+             (and (not (= (ops-at-n 6 cfg) 0))
+                  (not (= (ops-at-n 6 cfg) (if (opssession-cuda s) 2 1)))))
+         (ops-keep (dw-fail 4 0) z))
+        ((opssession-vulkan s) (ops-keep (dw-fail 5 0) z))
+        (t
+         (let ((bad (if (opssession-cuda s) (dw-cuda-gate d z s) nil)))
+           (if (not (null bad)) bad (dw-open-exec d z s path cfg rows norm)))))))
+
+  ;; Table sizes in [1, INT64_MAX].
+  (def- rows-ok? ((xs (list int))) -> bool
+    (or (null xs) (and (> (car xs) 0) (<= (car xs) 9223372036854775807)
+                       (rows-ok? (cdr xs)))))
+  ;; Normalization patterns a binary32 can hold.
+  (def- norm-ok? ((xs (list int))) -> bool
+    (or (null xs)
+        (and (ops-u64? (car xs))
+             (<= (mod (car xs) 9223372036854775808) 5183643170566569984)
+             (norm-ok? (cdr xs)))))
+
+  ;; Target dtypes and capacities a config implies, in six-target order.
+  (def- dw-targets-shape ((c (list int))) -> (pair (list int) (list int))
+    (let* ((batch (ops-at-n 0 c)) (w (ops-dtype-size (ops-at-n 8 c))))
+      (cons (list 8 (ops-at-n 8 c) 4 4 0 0)
+            (list (* batch (ops-at-n 1 c) 2) (* (+ (* batch (ops-at-n 2 c)) 1) w)
+                  (* (ops-at-n 9 c) 8) (* batch (ops-at-n 3 c) (ops-at-n 4 c) 8)
+                  (* batch (ops-at-n 5 c) 4) (* batch (ops-at-n 5 c) 4)))))
+
+  ;; Opens the native stream and publishes it under a fresh id. The engine
+  ;; leaves its native status in values when the open fails.
+  (def- (dw-open-exec a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (path str) (cfg (list int))
+       (rows OpsInts) (norm OpsInts)) -> (pair OpsResult OpsState) !e
+    (let ((r (ops-call d z "dw_open"
+                   (append cfg (append (list (ops-n-of (opsints-xs rows))
+                                             (ops-n-of (opsints-xs norm))
+                                             (if (opssession-cuda s) 1 0))
+                                       (append (opsints-xs rows) (opsints-xs norm))))
+                   path)))
+      (cond
+        ((opsstate-poisoned (cdr r)) r)
+        ((not (fx= (opsresult-status (car r)) 0))
+         (if (null (opsresult-values (car r)))
+           (ops-keep (car r) (cdr r))
+           (let ((code (native-code (car r))))
+             (ops-keep (cond ((= code 0) (car r))
+                             ((or (= code 1) (= code 2))
+                              (ops-err -5 (cat "ERR_IO ALDW opening or starting stream (status " (str code) ")")))
+                             (t (dw-fail 10 code))) (cdr r)))))
+        ((and (not (null (opsresult-values (car r)))) (not (= (native-code (car r)) 0)))
+         (let ((code (native-code (car r))))
+           (ops-keep (cond ((or (= code 1) (= code 2))
+                            (ops-err -5 (cat "ERR_IO ALDW opening or starting stream (status " (str code) ")")))
+                           (t (dw-fail 10 code))) (cdr r))))
+        ((or (<= (opsresult-out (car r)) 0) (not (ops-u64? (opsresult-out (car r)))))
+         (ops-keep (ops-inval "ERR_INTERNAL dw_open: failed to publish stream handle")
+               (cdr r)))
+        (t
+         (let* ((serial (+ (opsstate-next-dw (cdr r)) 1))
+                (id (ops-owned-id (opssession-id s) serial))
+                (shape (dw-targets-shape cfg)))
+           (ops-keep (ops-done id nil nil)
+                 (make-opsstate (opsstate-poisoned (cdr r))
+                                (opsstate-shampoo (cdr r))
+                                (opsstate-next-shampoo (cdr r))
+                                (make-dwentry id (opsresult-out (car r))
+                                              (opssession-cuda s) cfg
+                                              (car shape) (cdr shape) (opssession-id s))
+                                serial)))))))
+
+  ;; The native status an engine left in values, or its FFI status.
+  (def- native-code ((r OpsResult)) -> int
+    (if (null (opsresult-values r)) (opsresult-status r) (car (opsresult-values r))))
+
+  ;; Six batch targets, checked before a batch gets consumed. Zero is legal
+  ;; only for a column with no configured capacity.
+  (def- (dw-target-go a !e :where (OpsDriver a !e))
+      ((d a) (x DwEntry) (all (list int)) (i int) (seen (list OpsSlot)))
+      -> (? OpsResult) !e
+    (if (>= i 6) nil
+      (let ((cap (ops-at-n i (dwentry-caps x))) (h (ops-at-n i all)))
+        (cond
+          ((and (= h 0) (= cap 0)) (dw-target-go d x all (+ i 1) seen))
+          (t
+           (let ((s (if (or (<= h 0) (not (ops-u64? h))) (ops-slot-absent)
+                      (ops-lookup d h t))))
+             (cond
+               ((not (opsslot-present s))
+                (ops-err -7 (cat "ERR_STALE_HANDLE ALDW target " (str i))))
+               ((not (= (opsslot-dtype s) (ops-at-n i (dwentry-dtypes x))))
+                (ops-err -8 (cat "ERR_BAD_DTYPE ALDW target " (str i))))
+               ((or (not (equal (ops-flag? s 16) (dwentry-cuda x))) (ops-flag? s 1)
+                    (ops-flag? s 8) (ops-flag? s 4) (ops-flag? s 32) (ops-flag? s 2))
+                (ops-err -9 (cat "ERR_UNSUPPORTED ALDW target " (str i) " storage")))
+               ((< (opsslot-nbytes s) cap)
+                (ops-err -4 (cat "ERR_TOO_LARGE ALDW target " (str i) " capacity")))
+               ((or (ops-seen-before? all i) (alias-with? s seen))
+                (ops-inval (cat "ERR_INVALID_ARG duplicate ALDW target " (str i))))
+               (t (dw-target-go d x all (+ i 1) (cons s seen))))))))))
+
+  ;; alien_ml_ffi_dw_next_batch. Validation doesn't consume a batch, again
+  ;; and end of file touch nothing, and a failed release poisons the session.
+  (def (ffi-dw-next-batch a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (targets OpsInts) (n int) (out bool))
+      -> (pair OpsResult OpsState) !e
+    (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+             (z1 (cdr (cdr e))) (x (opsstate-dw z1)))
+        (cond
+          ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+          ((or (null x) (not (= (dwentry-id x) id))
+               (not (= (dwentry-owner x) (opssession-id s)))) (ops-keep (dw-fail 15 0) z1))
+          ((or (not (opsints-present targets)) (not (= n 6)) (not out)
+               (not (= (ops-n-of (opsints-xs targets)) 6)))
+           (ops-keep (dw-fail 7 0) z1))
+          ((opsstate-poisoned z1) (ops-keep (ops-poisoned-result) z1))
+          (t
+           (let ((bad (if (dwentry-cuda x) (dw-cuda-gate d z1 s) nil)))
+             (cond
+               ((not (null bad)) bad)
+               (t
+                (let ((bad2 (dw-target-go d x (opsints-xs targets) 0 nil)))
+                  (if (not (null bad2)) (ops-keep bad2 z1)
+                    (dw-next-exec d z1 s x (opsints-xs targets)))))))))))
+
+  ;; Polls one batch. The engine answers with its poll status, its release
+  ;; status, the sequence and the sparse count, in that order.
+  (def- (dw-next-exec a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (x DwEntry) (hs (list int)))
+      -> (pair OpsResult OpsState) !e
+    (let* ((r (ops-exec d "dw_next_batch"
+                        (append (list (dwentry-engine x)
+                                      (if (dwentry-cuda x) (opssession-stream s) 0))
+                                hs) ""))
+           (y (ops-reply->result d z "dw_next_batch" r)))
+      (cond
+        ;; When the batch call failed, the release status still wins: if
+        ;; release also failed, report the release failure and poison.
+        ((or (opsstate-poisoned (cdr y)) (not (fx= (opsresult-status (car y)) 0)))
+         (let* ((vs (append (opsreply-values r) (list 0 0 0 0)))
+                (rel (ops-at-n 1 vs)))
+           (if (and (not (= rel 0)) (not (opsstate-poisoned (cdr y))))
+             (progn (ops-poison d)
+                    (ops-keep (dw-fail 12 rel) (ops-latched (cdr y))))
+             y)))
+        (t
+         (let* ((vs (append (opsreply-values r) (list 0 0 0 0)))
+                (code (ops-at-n 0 vs)) (rel (ops-at-n 1 vs)))
+           (cond
+             ((not (= rel 0))
+              (ops-poison d)
+              (ops-keep (dw-fail 12 rel) (ops-latched (cdr y))))
+             ((= code 0) (ops-keep (ops-done 0 nil (list (ops-at-n 2 vs) (ops-at-n 3 vs))) (cdr y)))
+             ((or (= code 1) (= code 2))
+              (ops-keep (make-opsresult (dw-status code) "" 0 nil nil) (cdr y)))
+             (t (ops-keep (dw-fail 11 code) (cdr y)))))))))
+
+  ;; alien_ml_ffi_dw_close. Cleanup stays legal after shutdown or poisoning.
+  ;; Driver values are [destroy-status, release-status]; a release failure
+  ;; means destruction never ran and the entry must remain tracked. A BUSY
+  ;; or INVALID destroy (or any destroy failure other than OK and
+  ;; CUDA_ERROR) also keeps the entry, and close never poisons on its last
+  ;; release, matching ffi_dw_cleanup_locked in rt_ffi_dw.h. Only the
+  ;; destroy status decides whether the entry is dropped: destroy 0 or
+  ;; CUDA_ERROR (-6) drops even with an outer error, which is still
+  ;; returned as the result.
+  (def (ffi-dw-close a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int)) -> (pair OpsResult OpsState) !e
+    (let* ((e (ops-entered d z h t)) (r (car e)) (s (car (cdr e)))
+           (z1 (cdr (cdr e))) (x (opsstate-dw z1)))
+      (cond
+        ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+        ((or (null x) (not (= (dwentry-id x) id))
+             (not (= (dwentry-owner x) (opssession-id s)))) (ops-keep (dw-fail 15 0) z1))
+        ((and (dwentry-cuda x) (opssession-bind-failed s)) (ops-keep (dw-fail 16 0) z1))
+        ((and (dwentry-cuda x) (not (opssession-ctx-current s)))
+         (ops-keep (dw-fail 17 0) z1))
+        ((and (dwentry-cuda x)
+              (or (opssession-capturing s) (opssession-capture-stuck s)))
+         (ops-keep (dw-fail 18 0) z1))
+        (t
+         (let* ((y (ops-exec d "dw_close" (list (dwentry-engine x)) ""))
+                (vals (opsreply-values y))
+                (has-vals (not (null vals)))
+                (destroy (if has-vals (car vals) 0))
+                (release (if (and has-vals (>= (len vals) 2))
+                           (ops-at-n 1 vals) 0))
+                (cuda-code (opsreply-cuda y))
+                (outer-status (opsreply-status y)))
+           (cond
+             ;; No values means destroy never ran. Retain the entry and
+             ;; never poison, matching C where a missing proof keeps the
+             ;; stream alive. Only a reply with no error at all (raw and
+             ;; outer both zero) synthesizes the missing-status error,
+             ;; because close returns 0 only when the entry is gone. Any
+             ;; existing error keeps its own status and text: a raw CUDA
+             ;; failure maps to ERR_CUDA, and a real bridge outer status
+             ;; (including outer -5) is preserved exactly, never replaced
+             ;; by the synthesized message.
+             ((null vals)
+              (let ((rc (cond ((not (= cuda-code 0)) -11)
+                              ((not (= outer-status 0)) outer-status)
+                              (t -5))))
+                (if (and (= rc -5) (= cuda-code 0) (= outer-status 0))
+                  (ops-keep (ops-err -5 "ERR_INTERNAL dw_close: missing destroy/release status") z1)
+                  (ops-keep (ops-err rc (if (not (= cuda-code 0))
+                                          (cat "ERR_CUDA dw_close: CUDA status " (str cuda-code))
+                                          (if (equal (opsreply-code y) "") (opsreply-msg y)
+                                            (cat (opsreply-code y) " " (opsreply-msg y)))))
+                            z1))))
+             ;; With values, a release failure retains regardless of raw
+             ;; or outer status. Only the destroy status decides whether
+             ;; the entry is dropped, matching ffi_dw_cleanup_locked in
+             ;; rt_ffi_dw.h: destroy 0 or CUDA_ERROR (-6) drops even when
+             ;; the outer status is an error, and the error is still the
+             ;; result (never success). Any other destroy failure keeps
+             ;; the entry. Fatal raw status is therefore ERR_CUDA, never
+             ;; a session poison, and a healthy session stays healthy on
+             ;; (0 -6) and (-6 0).
+             ((not (= release 0))
+              (ops-keep (dw-fail 13 release) z1))
+             ((and (= destroy 0) (not (= cuda-code 0)))
+              (ops-keep (ops-err -11 (cat "ERR_CUDA dw_close: CUDA status " (str cuda-code)))
+                        (make-opsstate (opsstate-poisoned z1) (opsstate-shampoo z1)
+                                       (opsstate-next-shampoo z1) nil
+                                       (opsstate-next-dw z1))))
+             ((and (= destroy 0) (not (= outer-status 0)))
+              (ops-keep (ops-err outer-status (if (equal (opsreply-code y) "") (opsreply-msg y)
+                                              (cat (opsreply-code y) " " (opsreply-msg y))))
+                        (make-opsstate (opsstate-poisoned z1) (opsstate-shampoo z1)
+                                       (opsstate-next-shampoo z1) nil
+                                       (opsstate-next-dw z1))))
+             ((or (= destroy 0) (= destroy -6))
+              (ops-keep (if (= destroy 0) (ops-ok) (dw-fail 14 destroy))
+                    (make-opsstate (opsstate-poisoned z1) (opsstate-shampoo z1)
+                                   (opsstate-next-shampoo z1) nil
+                                   (opsstate-next-dw z1))))
+             (t (ops-keep (dw-fail 14 destroy) z1)))))))))
