@@ -36,6 +36,10 @@
         "rnn_vad_test.aln" "dsp/rnn_vad_ref_test.aln" "dsp/rnnoise_ref_test.aln" "dsp/voice_ref_test.aln" "dsp/spatial_ref_test.aln" "dsp/synth_ref_test.aln" "dsp/stereo_ref_test.aln"
         "dsp/opus_frame_test.aln" "dsp/range_coder_test.aln" "compiler/regpool_test.aln" "compiler/gemv_ref_test.aln" "compiler/x64_coff_ref_test.aln"))
 
+;; The RNNoise scheduler and backend suites are one coverage unit even when filtered by either filename.
+(def- rnnoise-pair () -> (list str)
+  (list "dsp/rnnoise_test.aln" "dsp/rnnoise_backend_test.aln"))
+
 ;; Effectful suites (toolchain audits, differential oracles, web worklet gate, bench parity, and Linux RT harness).
 (def- effect-suites () -> (list str)
   (list "compiler/c_header_layout_test.aln" "compiler/c11_oracle_test.aln" "linux_rt_test.aln" "linux_periodic_leaf_s_test.aln" "wasm_oracle_test.aln" "web_worklet_test.aln"
@@ -44,8 +48,8 @@
         "android/aaudio_core_leaf_s_test.aln" "platform_cert_test.aln" "apple/a64_smoke_leaf_s_test.aln" "dsp/spectral_oracle_test.aln" "dsp/vad_parity_test.aln"
         "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "duplex_shim_test.aln" "apple/coreaudio_duplex_leaf_s_test.aln" "compiler/fuzz_ir_test.aln"
         "studio/spatial_studio_test.aln" "compiler/x64_oracle_test.aln" "dsp/rnn_vad_parity_test.aln" "studio/studio_test.aln" "studio/cross_pillar_test.aln"
-        "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "plugin_destroy_test.aln" "clap/clap_leaf_s_test.aln" "clap/clap_adapter_host_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_parity_test.aln"
-        "native_plan_ref_test.aln" "event_mirror_ref_test.aln" "studio/os_media_gate_leaf_s_test.aln"
+        "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "plugin_destroy_test.aln" "clap/clap_leaf_s_test.aln" "clap/clap_adapter_host_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_backend_test.aln"
+        "dsp/rnnoise_parity_test.aln" "native_plan_ref_test.aln" "event_mirror_ref_test.aln" "studio/os_media_gate_leaf_s_test.aln"
         "android/aaudio_duplex_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"
         "linux/rt_interpose_leaf_s_test.aln"
         "apple/auv3_objc_leaf_s_test.aln" "apple/auv3_objc_test.aln" "native/native_core_leaf_s_test.aln" "windows/wasapi_leaf_s_test.aln"))
@@ -61,7 +65,7 @@
 ;; leads because it also has the largest native-tool and proof workload. Each name is still run exactly once
 ;; by the same suite wrapper, with the same checks and time limit.
 (def- front-suites () -> (list str)
-  (list "linux_rt_test.aln" "bench_wasm_runner_test.aln" "dsp/rnnoise_test.aln" "studio/spatial_studio_test.aln"
+  (list "linux_rt_test.aln" "bench_wasm_runner_test.aln" "dsp/rnnoise_backend_test.aln" "studio/spatial_studio_test.aln"
         "dsp/rnn_vad_parity_test.aln" "dsp/voice2_parity_test.aln" "opus_test.aln" "compiler/x64_oracle_test.aln"
         "dsp/opus_parity_test.aln" "dsp/spectral_oracle_test.aln" "dsp/ns_parity_test.aln" "studio/synth_p3_test.aln"
         "dsp/vad_parity_test.aln" "compiler/manifest_test.aln" "studio/cross_pillar_test.aln" "android/aaudio_core_leaf_s_test.aln"
@@ -220,7 +224,7 @@
     (progn (print (cat "  " (car skips) " (tests/audio_rt/" name ")")) (print-skips name (cdr skips)))))
 
 ;; Report suite results in order; returns #(passed failed skipped-checks).
-(def- report ((results (list art-result)) (pass i64) (fail i64) (skips i64)) -> (vec i64) !io
+(def- report ((results (list art-result)) (pass i64) (fail i64) (skips i64) (quiet bool)) -> (vec i64) !io
   (if (null results)
     (vec pass fail skips)
     (let* ((r (car results))
@@ -229,34 +233,77 @@
            (skip-lines (tk/skip-scan text)))
       (if (equal why "")
         (progn
-          (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") "tests/audio_rt/" (at r 0) " (" (str (at r 4)) " ms)"))
-          (print-skips (at r 0) skip-lines)
-          (report (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
+          (if quiet 0
+            (progn
+              (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") "tests/audio_rt/" (at r 0) " (" (str (at r 4)) " ms)"))
+              (print-skips (at r 0) skip-lines)))
+          (report (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines)) quiet))
         (progn
-          (print (cat "[FAIL] tests/audio_rt/" (at r 0) " (" why ", " (str (at r 4)) " ms)"))
-          (print (s/rstrip-nl text))
-          (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines))))))))
+          (if quiet nil
+            (progn
+              (print (cat "[FAIL] tests/audio_rt/" (at r 0) " (" why ", " (str (at r 4)) " ms)"))
+              (print (s/rstrip-nl text))))
+          (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines)) quiet))))))
 
-;; Keep the manifest entries whose name contains filt, excluding heavy suites when `fast-only` is true,
-;; unless the filter explicitly names them (an explicit --filter always wins over the --fast heavy skip,
-;; so `--fast --filter voice2_parity` still runs that heavy suite instead of reporting no match).
-(def- select ((names (list str)) (filt str) (fast-only bool) (acc (list str))) -> (list str)
+;; Match the basename, as for all other suite filters.
+(def- filter-match ((name str) (filt str)) -> bool
+  (or (equal filt "") (s/contains (sh/basename name) filt)))
+
+;; Filtering for either RNNoise unit requires both; the separate upstream parity suite keeps its own filter.
+(def- rnnoise-wanted ((filt str)) -> bool
+  (let ((pair (rnnoise-pair)))
+    (or (filter-match (car pair) filt) (filter-match (cadr pair) filt))))
+
+;; Count occurrences, so two copies of one unit cannot stand in for the pair.
+(def- name-count ((names (list str)) (name str)) -> i64
+  (if (null names) 0 (fx+ (if (equal (car names) name) 1 0) (name-count (cdr names) name))))
+
+;; Check both the dispatch plan and completed results against the requested coverage.
+(def- rnnoise-complete ((names (list str)) (wanted bool)) -> bool
+  (let ((n (if wanted 1 0)) (pair (rnnoise-pair)))
+    (and (fx= (name-count names (car pair)) n) (fx= (name-count names (cadr pair)) n))))
+
+;; Keep matching names and both members of a requested pair. In `--fast`, heavy suites still need an explicit filter.
+(def- select ((names (list str)) (filt str) (fast-only bool) (want-pair bool) (acc (list str))) -> (list str)
   (cond ((null names) (reverse acc))
         ((and fast-only (not (null (member (car names) (heavy-suites))))
-              (or (equal filt "") (not (s/contains (sh/basename (car names)) filt))))
-         (select (cdr names) filt fast-only acc))
-        ((or (equal filt "") (s/contains (sh/basename (car names)) filt))
-         (select (cdr names) filt fast-only (cons (car names) acc)))
-        (t (select (cdr names) filt fast-only acc))))
+              (or (equal filt "") (not (filter-match (car names) filt))))
+         (select (cdr names) filt fast-only want-pair acc))
+        ((or (filter-match (car names) filt) (and want-pair (member (car names) (rnnoise-pair))))
+         (select (cdr names) filt fast-only want-pair (cons (car names) acc)))
+        (t (select (cdr names) filt fast-only want-pair acc))))
+
+;; Check unfiltered and exact-name plans, and reject lost or duplicate results.
+(def- rnnoise-pair-selftest () -> bool
+  (let* ((pair (rnnoise-pair)) (sem (car pair)) (back (cadr pair)))
+    (and (rnnoise-complete (select (suites) "" t t nil) t)
+         (rnnoise-complete (select (suites) "" nil t nil) t)
+         (rnnoise-complete (select (suites) (sh/basename sem) t (rnnoise-wanted (sh/basename sem)) nil) t)
+         (rnnoise-complete (select (suites) (sh/basename back) nil (rnnoise-wanted (sh/basename back)) nil) t)
+         (not (rnnoise-wanted "rnnoise_parity_test.aln"))
+         (equal (select (suites) "rnnoise_parity_test.aln" t nil nil) (list "dsp/rnnoise_parity_test.aln"))
+         (null (member "dsp/rnnoise_parity_test.aln" (select (suites) "" t t nil)))
+         (rnnoise-complete pair t)
+         (not (rnnoise-complete (list sem) t)) (not (rnnoise-complete (list back) t))
+         (not (rnnoise-complete (list sem sem) t)) (not (rnnoise-complete (cons sem pair) t))
+         (rnnoise-complete nil nil) (not (rnnoise-complete pair nil)))))
+
+;; Names of the results the pool actually returned, including failed jobs.
+(def- result-names ((results (list art-result))) -> (list str)
+  (if (null results) nil (cons (at (car results) 0) (result-names (cdr results)))))
 
 ;; Run the selected suites in parallel; returns #(passed failed skipped-checks).
-(def- run-suites ((root str) (jobs i64) (filt str) (fast-only bool)) -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
+;; The self-test can replace just the pool execution; the plan, result guard and tally are the same.
+(def- run-suites ((root str) (jobs i64) (filt str) (fast-only bool)
+                  (test-pool (? (fn ((list art-job)) (list art-result) !pure))))
+    -> (vec i64) (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "alien-audio-rt"
     (lambda ((tmp-dir str)) -> (vec i64)
       (let* ((tmp (if (s/starts-with tmp-dir "/") tmp-dir (sh/path-join (sh/cwd) tmp-dir)))
              (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
              (home (or (sh/getenv "HOME") ""))
-             (names (select (suites) filt fast-only nil))
+             (want-pair (rnnoise-wanted filt))
+             (names (select (suites) filt fast-only want-pair nil))
              (tbin (sh/find-timeout))
              (pool-limit (compiler-pool-limit (if (fx< (len names) jobs) (len names) jobs)))
              ;; The compiler validates its content-addressed cache, including source and flags. Only share it
@@ -265,10 +312,25 @@
              (job-list (if (or (null names) (null tbin)) nil
                          (build-jobs root tmp path-env home jobs 0 names tbin pool-limit mod-cache nil))))
         (cond
+          ((not (rnnoise-complete names want-pair))
+           (progn (print-err "[FAIL] audio_rt: expected both RNNoise units exactly once in the plan") (vec 0 1 0)))
           ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
           ((null tbin) (progn (print-err "[FAIL] audio_rt: timeout not found (refusing to run without a time limit)") (vec 0 1 0)))
           ((null job-list) (progn (print-err "[FAIL] audio_rt: cannot create a job directory") (vec 0 1 0)))
-          (t (report (sh/run-parallel jobs job-list) 0 0 0)))))))
+          (t (let* ((quiet (not (null test-pool)))
+                    (results (if (null test-pool) (sh/run-parallel jobs job-list) (funcall test-pool job-list)))
+                    (complete (rnnoise-complete (result-names results) want-pair)))
+               (if (and (not complete) (not quiet))
+                 (print-err "[FAIL] audio_rt: expected both RNNoise results exactly once") nil)
+               (report results 0 (if complete 0 1) 0 quiet))))))))
+
+;; A valid two-job plan gets only one otherwise green result. The success count proves the pool
+;; was reached; the failure count must come from the completeness guard in run-suites itself.
+(def- rnnoise-result-selftest ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((tally (run-suites root 2 "rnnoise_backend_test.aln" t
+                 (lambda ((specs (list art-job))) -> (list art-result)
+                   (if (fx= (len specs) 2) (list (vec (at (car specs) 0) 0 "0\n" "" 0)) nil)))))
+    (and (fx= (at tally 0) 1) (fx= (at tally 1) 1) (fx= (at tally 2) 0))))
 
 ;; The *_mods names that are real directories directly inside dir, into acc. A regular file or symlink with that
 ;; name never qualifies, and nested folders are not seen here (tt/suites still rejects files nested that deep).
@@ -300,12 +362,15 @@
     (cond
       ((not (check-output-selftest))
        (progn (print-err "[FAIL] audio_rt: a pure suite printing [FAIL] at exit 0 must fail") 1))
+      ((not (rnnoise-pair-selftest)) (progn (print-err "[FAIL] audio_rt: RNNoise pair selection self-test failed") 1))
       ((fx> (tt/report "audio_rt: tests/audio_rt" (cdr listing)) 0) 1)
       ((not (null orphans)) (progn (print-err (cat "[FAIL] audio_rt: suite not in the manifest: " (car orphans))) 1))
       ((not (null gone)) (progn (print-err (cat "[FAIL] audio_rt: manifest file is missing: " (car gone))) 1))
+      ((and (not lean-only) (not (rnnoise-result-selftest root)))
+       (progn (print-err "[FAIL] audio_rt: RNNoise result completeness self-test failed") 1))
       (t
        (let* ((start (sys-time-ns))
-              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt fast-only)))
+              (tally (if lean-only (vec 0 0 0) (run-suites root jobs filt fast-only nil)))
               (lg (run-gate root require-lean (and fast-only (not lean-only)) lean-only))
               (skips (fx+ (at tally 2) (if (fx= lg 0) 1 0)))
               (fails (fx+ (at tally 1) (if (fx< lg 0) 1 0))))
