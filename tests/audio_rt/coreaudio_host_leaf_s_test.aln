@@ -187,10 +187,26 @@
          (fake (lambda ((osx str)) -> (list str) (list "-D__APPLE__=1" (cat "-DSTUB_OSX=" osx) "-I" (in-tmp c "sdk")))))
     (if (not (equal declarations "")) (error (cat "CoreAudio host declarations: " declarations)))
     (if (not (fx= (write-apple-stub (suite-tmp c)) 0)) (error "cannot write the fake Apple SDK"))
-    ;; Shared stub callers need no platform selection; only the SDK contracts require STUB_OSX.
+    ;; Shared stub callers need no platform selection; only the SDK contracts require STUB_OSX. The -Wundef flag and the
+    ;; negative checks below pin the defined() platform guards: reverting a guard to a bare #if either warns here or
+    ;; declares its subtype with no platform selected, and either failure fails this suite.
     (write-file (in-tmp c "sdk-no-platform.c") "#include <AudioToolbox/AudioToolbox.h>\n")
-    (checked (list (suite-cc c) "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-D__APPLE__=1"
+    (checked (list (suite-cc c) "-std=gnu11" "-Wall" "-Wextra" "-Wundef" "-Werror" "-fsyntax-only" "-D__APPLE__=1"
+                   "-U" "TARGET_OS_OSX" "-U" "TARGET_OS_IPHONE"
                    "-I" (in-tmp c "sdk") (in-tmp c "sdk-no-platform.c")))
+    ;; Neither output subtype may be visible without a platform selection. A reverted guard declares one of them, so
+    ;; the reference below compiles and the suite fails on the surviving fault.
+    (each (lambda ((name str)) -> bool
+             (progn
+               (write-file (in-tmp c "sdk-no-subtype.c")
+                 (cat "#include <AudioToolbox/AudioToolbox.h>\nint subtype_is_hidden(void) { return " name "; }\n"))
+               (let ((r (sh/exec-cmd (list (suite-cc c) "-std=gnu11" "-Wall" "-Wextra" "-Wundef" "-Werror" "-fsyntax-only"
+                                           "-D__APPLE__=1" "-U" "TARGET_OS_OSX" "-U" "TARGET_OS_IPHONE"
+                                           "-I" (in-tmp c "sdk") (in-tmp c "sdk-no-subtype.c")) "")))
+                 (killed "undeclared subtype" (vec (cat name " without a platform") "" "")
+                   (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) name)) "undeclared identifier" "")))))
+           (list "kAudioUnitSubType_HALOutput" "kAudioUnitSubType_RemoteIO"))
+    (print "[OK] CoreAudio host stub subtypes: hidden without a platform selection")
     (sh/mkdir-p dir)
     ;; In a directory of its own, since an include looks beside the including file first.
     (sh/mkdir-p (in-tmp c "src"))
@@ -274,4 +290,6 @@
                (check-objects c text)
                (check-contract c text)
                (check-behavior c text))))
-         (progn (print "[SKIP] coreaudio_host_leaf_s_test: cc not found") 0))))))
+         (if (equal (s/trim (checked (list "uname" "-s"))) "Darwin")
+           (progn (print-err "[FAIL] coreaudio_host_leaf_s_test: Darwin requires cc") 1)
+           (progn (print "[SKIP] coreaudio_host_leaf_s_test: cc not found") 0)))))))

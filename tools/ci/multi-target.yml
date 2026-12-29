@@ -2507,6 +2507,13 @@ jobs:
             exit 1
           fi
 
+      - name: CoreAudio host leaf contract against macOS and iOS SDKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/build:$PATH"
+          build/alien-run --lib-dir lib --lib-dir tests/audio_rt tests/audio_rt/coreaudio_host_leaf_s_test.aln
+
       # Three independent builds share the 3 vCPU runner. Each lane has its own log, TMPDIR and output directory
       # (ext/ml/build, build/swift-smoke, build/m13*). A log comes out when its lane ends, all lanes run to their end, and any
       # nonzero lane fails the step. A cancel stops the lanes and their child processes, and the partial logs come out.
