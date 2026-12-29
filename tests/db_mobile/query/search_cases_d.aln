@@ -10,7 +10,7 @@
   (import search_common :as h)
   (import search_cases_a :as a)
   (import search_cases_c :as c)
-  (export g-merge-price-bounds g-merge-price-exact g-merge-picks g-merge-sweep g-measure-merges g-torn-entries g-rank-cap)
+  (export g-merge-price-bounds g-merge-price-exact g-merge-picks g-merge-sweep g-measure-merges g-torn-entries g-rank-cap splice view-over)
 
   ;; Random mapped merges fit their combined price, which stays below twice the encoded payload.
   (def g-merge-price-bounds ((round i64) (s i64)) -> bool
@@ -253,7 +253,7 @@
                  (r (size-over sd sg torn other)))
             (and (fx>= r 0) (fx<= r 67108773) (torn-ok-p sd sg other (c/lcg s) (fx- left 1)))))))
   ;; s with the bytes from position i on replaced by x.
-  (def- splice ((s str) (i i64) (x str)) -> str (cat (sub s 0 i) x (sub s (fx+ i (len x)) (len s))))
+  (def splice ((s str) (i i64) (x str)) -> str (cat (sub s 0 i) x (sub s (fx+ i (len x)) (len s))))
 
   ;; Terms base + two letters for i..n-1: 16 per first letter, in order.
   (def- letter-terms ((base str) (i i64) (n i64) (acc str)) -> str
@@ -371,7 +371,7 @@
         (and (dictionary-end-ok-p sd e 16) (dictionary-end-ok-p sd e 32) (long-mask-ok-p sd e) (long-term-ok-p sd e)))))
 
   ;; The view v over other bytes of the same length, with the end of its term blocks at `blk-end`.
-  (def- view-over ((v sa/SearchSegView) (raw ext-bytes) (blk-end i64)) -> sa/SearchSegView
+  (def view-over ((v sa/SearchSegView) (raw ext-bytes) (blk-end i64)) -> sa/SearchSegView
     (sa/make-searchsegview raw 0 (sa/searchsegview-tid v) (sa/searchsegview-def-version v) (sa/searchsegview-seg-id v)
                            (sa/searchsegview-nfields v) (sa/searchsegview-rank-has-col v) (sa/searchsegview-rank-desc v) (sa/searchsegview-doc-count v)
                            (sa/searchsegview-term-count v) (sa/searchsegview-block-count v) (sa/searchsegview-pref12-count v)

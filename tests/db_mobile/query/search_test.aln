@@ -15,11 +15,16 @@
 ;;;    bounds of mapped segments vs the bytes a merge really stores (search_merge_large_test.aln has the 64 MiB case
 ;;;    and the overlong-term rewrite).
 ;;; 6. Compact prefix writes: deleted hits, max-over-expansions, delta replacement, and empty queries.
+;;; 7. Candidate joins over a stored, a materialized and a compact segment plus the delta, vs the compact kernels and the
+;;;    oracle; the order in which token scores are added; stored posting lists that are damaged at their end or in the middle,
+;;;    and a damaged dictionary entry; queries that must not join because a walk over the terms of their docs is cheaper; and
+;;;    long docs, whose terms must not be read.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 (import search_cases_a :as a)
 (import search_cases_b :as b)
 (import search_cases_c :as c)
 (import search_cases_d :as d)
+(import search_cases_e :as e)
 (import search_common :as h)
 (import db_mobile.search :as sr)
 (import db_mobile.search_util :as su)
@@ -149,4 +154,10 @@
     ((not (and (term-boundary-p "abcde000000a" "abcde000000b")
                (term-boundary-p "abcde0000000a" "abcde0000000b"))) 27)
     ((not (fx= (su/str-cmp "abcdefgha0123456789ABCDEF" "abcdefghb0123456789ABCDEF") -1)) 28)
+    ((not (e/g-mixed-storage-joins)) 32)
+    ((not (e/g-score-order)) 33)
+    ((not (e/g-damaged-lists)) 34)
+    ((not (e/g-damaged-entry)) 35)
+    ((not (e/g-plans)) 36)
+    ((not (e/g-long-docs)) 37)
     (t 0)))

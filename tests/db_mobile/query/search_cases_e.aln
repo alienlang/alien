@@ -1,0 +1,240 @@
+;;; Search test search cases e: candidate joins and when to use them, score order, and damaged posting lists and terms.
+
+(module search_cases_e
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.search_util :as su)
+  (import db_mobile.search :as sr)
+  (import db_mobile.search_attach :as sa)
+  (import search_common :as h)
+  (import search_cases_c :as c)
+  (import search_cases_d :as d)
+  (export g-mixed-storage-joins g-score-order g-damaged-lists g-damaged-entry g-plans g-long-docs)
+
+  ;; One doc for group 31. Neighbors share the prefix "abc" but not the term, every seventh doc has two such terms with other
+  ;; TFs, and only docs 1, 150, 151, 200 and 230 have "rare": in the stored segment 1 to 150 that is a two-byte ordinal delta.
+  (def- join-doc ((i i64)) -> (vec dbt/DbVal)
+    (let* ((w (cat "abc" (sub "abcdefghijklmnopqrst" (fxmod i 20) (fx+ (fxmod i 20) 1))))
+           (two (if (fx= (fxmod i 7) 0) " abcz abcz abcz \u03b1\u03b2\u03b3" " \u03b1\u03b2"))
+           (rare (cond ((fx= i 150) (h/repeat-text " rare" 200))
+                       ((or (fx= i 1) (fx= i 151) (fx= i 200) (fx= i 230)) " rare rare") (t ""))))
+      (h/mk-doc i (if (fx= (fxmod i 11) 0) (dbt/DbNull) (dbt/DbText (cat w two)))
+                (dbt/DbText (cat (if (fx= (fxmod i 3) 0) "common abcz" "common") rare)) (dbt/DbInt (fxmod i 4)))))
+
+  ;; Put docs [i..n] (tail-rec).
+  (def- join-docs ((st h/StepRes) (i i64) (n i64)) -> h/StepRes
+    (if (fx> i n) st (join-docs (h/put-step st i (join-doc i)) (fx+ i 1) n)))
+
+  ;; Rows of the oracle map as a bulk load takes them (tail-rec).
+  (def- om-rows ((pks (list i64)) (om (map i64 (vec dbt/DbVal))) (acc (list (pair i64 (vec dbt/DbVal)))))
+      -> (list (pair i64 (vec dbt/DbVal)))
+    (if (null pks) (reverse acc) (om-rows (cdr pks) om (cons (cons (car pks) (get om (car pks))) acc))))
+
+  ;; True iff typing q from its i-th byte on finds the same hits and matches in both indexes, with and without a cache (tail-rec).
+  (def- same-typing-p ((a sr/SearchIndex) (b sr/SearchIndex) (q str) (i i64) (k i64) (cc (? sr/SearchCache))) -> bool
+    (if (fx> i (len q))
+      t
+      (let ((s (sub q 0 i)) (o (sr/make-searchopts k nil 1)))
+        (match (sr/search-query a s o cc)
+          ;; A cut inside a code point is bad UTF-8 for both.
+          ((res/Err _) (and (not (res/ok-p (sr/search-query b s o nil))) (same-typing-p a b q (fx+ i 1) k nil)))
+          ((res/Ok ra)
+           (h/with-ok ((rb (sr/search-query b s o nil)) (ma (sr/search-matches a s k nil)) (mb (sr/search-matches b s k nil)))
+             (and (equal (sr/searchqueryresult-hits ra) (sr/searchqueryresult-hits rb)) (equal ma mb)
+                  (same-typing-p a b q (fx+ i 1) k (sr/searchqueryresult-next-cache ra)))))))))
+
+  ;; Group 31: candidate joins over all four kinds of storage at once: a stored, a materialized and a compact segment with
+  ;; deletes, and the delta. One- and two-token queries must agree with the kernels of a fresh compact index, others with the
+  ;; oracle.
+  (def g-mixed-storage-joins () -> bool
+    (let ((sd (h/mk-sdef t t)))
+      (h/with-ok ((first (sr/search-bulk-load sd (list (cons 230 (join-doc 230)) (cons 231 (join-doc 231))))))
+        (let* ((s1 (join-docs (h/make-stepres t first (put (put (map) 230 (join-doc 230)) 231 (join-doc 231))) 1 150))
+               (f1 (h/make-stepres (h/stepres-ok s1) (sr/search-flush-delta (h/stepres-idx s1)) (h/stepres-om s1)))
+               ;; Doc 40 moves out of the stored segment, which is searched first and must skip the dead copy.
+               (s2 (h/put-step (join-docs f1 151 210) 40 (join-doc 200)))
+               (segs (sr/search-index-segs (sr/search-flush-delta (h/stepres-idx s2)))) (stored (c/remap-seg sd (car (cdr segs)))))
+          (if (or (null stored) (not (h/stepres-ok s2)))
+            nil
+            (h/with-ok ((i0 (sr/search-index-from-segs sd t 1 4 (list stored (car segs) (car (cdr (cdr segs)))))))
+              (let* ((s3 (join-docs (h/make-stepres t i0 (h/stepres-om s2)) 211 229))
+                     (s4 (h/del-step (h/del-step (h/del-step (h/put-step s3 60 (join-doc 200)) 8) 160) 231))
+                     (ix (h/stepres-idx s4)) (om (h/stepres-om s4)))
+                (h/with-ok ((flat (sr/search-bulk-load sd (om-rows (map-keys om) om nil))))
+                  (and (h/stepres-ok s4) (fx= (sr/search-index-seg-count ix) 3) (fx= (sr/search-index-delta-docs ix) 20)
+                       (same-typing-p ix flat "rare abcz" 1 12 nil) (same-typing-p ix flat "common abcd" 1 300 nil)
+                       (same-typing-p ix flat "abcz \u03b1\u03b2" 1 40 nil) (same-typing-p ix flat "abcz rare" 5 9 nil)
+                       ;; Up to 200 hits of one short prefix come from the lists in static rank order.
+                       (same-typing-p ix flat "co" 1 200 nil)
+                       (h/oracle-queries-p ix om sd (list "rare common abc" "common abc rare ") 9 nil)
+                       (h/oracle-queries-p ix om sd (list "rare abcz \u03b1\u03b2" "rare abc a" "abc common") 9 t))))))))))
+
+  ;; Group 32: token scores are added in query order, which decides the last bit of this sum. The doc is in the delta, in a
+  ;; materialized, a stored and a compact segment.
+  (def g-score-order () -> bool
+    (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 1 1.0)) (sr/make-staticrankspec nil 0 nil)))
+           (row (h/mk-doc 1 (dbt/DbText "a b b b b c c") (dbt/DbNull) (dbt/DbNull))) (om (put (map) 1 row))
+           (ok (lambda ((ix sr/SearchIndex)) -> bool (h/query-matches-oracle-p ix om sd "a b c " 1 nil))))
+      (h/with-ok ((e (sr/search-index-new sd)) (flat (sr/search-bulk-load sd (list (cons 1 row)))) (delta (sr/search-put e 1 row t)))
+        (let* ((mat (sr/search-flush-delta delta)) (stored (c/remap-seg sd (car (sr/search-index-segs mat)))))
+          (if (null stored)
+            nil
+            (h/with-ok ((i0 (sr/search-index-from-segs sd t 1 2 (list stored))))
+              (and (not (null (sr/searchseg-compact (car (sr/search-index-segs flat))))) (h/all-cases-p (list flat delta mat i0) ok))))))))
+
+  ;; PKs of hits in order.
+  (def- hit-pks ((hs (list sr/SearchHit))) -> (list i64) (if (null hs) nil (cons (sr/searchhit-pk (car hs)) (hit-pks (cdr hs)))))
+
+  ;; An index over the stored segment sg with byte b at offset `at`, opened without a checksum of its sections.
+  (def- damaged-index ((sd sr/SearchDef) (att sa/SearchSegAttached) (at i64) (b i64)) -> (res/Result sr/SearchIndex sr/SearchErr)
+    (let* ((v (sa/searchsegattached-view att)) (raw (sa/searchsegview-raw v))
+           (w (d/view-over v (ext-bytes-from-str (d/splice (ext-bytes-to-str raw 0 (ext-bytes-len raw)) at (bytes-byte b)))
+                           (sa/searchsegview-block-index-off v))))
+      (sr/search-index-from-segs sd t 1 2
+        (list (sr/make-mapped-searchseg (sa/make-searchsegattached w (sa/searchsegattached-del att)))))))
+
+  ;; True iff the stored segment sg, with byte b at `back` bytes in front of the end of the list of "abcx", finds docs 3 and 4 for
+  ;; "common abc": they also have "abcy", and a damaged list adds no doc. Unranked matches look at each doc, so that the postings
+  ;; in front of the damage count and `pks` match, and an exact term is found if its list is read as far as the doc.
+  (def- damaged-list-ok-p ((sd sr/SearchDef) (sg sr/SearchSeg) (back i64) (b i64) (pks (list i64))) -> bool
+    (let* ((att (sr/searchseg-mapped sg)) (v (if (null att) nil (sa/searchsegattached-view att)))
+           (ti (if (null v) nil (sa/search-seg-view-find-term v "abcx"))))
+      (if (or (null att) (null v) (null ti))
+        nil
+        (h/with-ok ((ix (damaged-index sd att (fx- (fx+ (sa/searchsegview-postings-off v)
+                                                        (fx+ (sa/terminfo-post-off ti) (sa/terminfo-post-len ti))) back) b))
+                    (q (h/query ix "common abc" 9)) (x (h/query ix "abcx " 9)) (m (sr/search-matches ix "common abc" 9 nil)))
+          (and (fx= (sa/terminfo-post-len ti) 10)
+               (equal (su/sort-i64 (hit-pks (sr/searchqueryresult-hits q))) (list 3 4)) (null (sr/searchqueryresult-hits x))
+               (equal m pks))))))
+
+  ;; Group 33: a posting list of a stored segment that is damaged at its end or in the middle. At the end, the last TF never ends,
+  ;; or the last field mask leaves a byte over. In the middle, the posting of doc 2 has no field, an unknown field, a TF that is
+  ;; not canonical, or an ordinal past the last doc.
+  (def g-damaged-lists () -> bool
+    (let ((sd (h/mk-sdef nil nil)))
+      (h/with-ok ((e (sr/search-index-new sd)))
+        (let* ((st (h/put-rows (h/make-stepres t e (map))
+                               (list (h/fixture-row 1 "common abcx" nil nil) (h/fixture-row 2 "common abcx" nil nil)
+                                     (h/fixture-row 3 "common abcx abcy" "abcx" nil) (h/fixture-row 4 "common abcy" nil nil)
+                                     (h/fixture-row 5 "common other" nil nil))))
+               (sg (c/remap-seg sd (car (sr/search-index-segs (sr/search-flush-delta (h/stepres-idx st)))))))
+          (and (h/stepres-ok st) (not (null sg))
+               (damaged-list-ok-p sd sg 1 128 (list 1 2 3 4)) (damaged-list-ok-p sd sg 3 1 (list 1 2 3 4))
+               (h/all-cases-p (list (cons 6 0) (cons 6 4) (cons 5 128) (cons 7 9))
+                 (lambda ((c (pair i64 i64))) -> bool (damaged-list-ok-p sd sg (car c) (cdr c) (list 1 3 4)))))))))
+
+  ;; One letter of the alphabet.
+  (def- letter ((i i64)) -> str (sub "abcdefghijklmnopqrstuvwxyz" i (fx+ i 1)))
+
+  ;; Term i of 676: "abc" and two letters.
+  (def- abc-term ((i i64)) -> str (cat "abc" (letter (fxmod (fx/ i 16) 26)) (letter (fxmod i 16))))
+
+  ;; Offset of the `left`-th entry from `at` on that shares 4 bytes and adds a "p" (tail-rec).
+  (def- p-entry ((raw ext-bytes) (at i64) (left i64)) -> i64
+    (let ((hit (and (fx= (ext-bytes-u8-at raw at) 4) (fx= (ext-bytes-u8-at raw (fx+ at 1)) 1) (fx= (ext-bytes-u8-at raw (fx+ at 2)) 112))))
+      (if (and hit (fx= left 1)) at (p-entry raw (fx+ at 1) (if hit (fx- left 1) left)))))
+
+  ;; Put docs [i..48), each with its own term; docs 3, 31 and 40 also have "rare" (tail-rec).
+  (def- entry-docs ((st h/StepRes) (i i64)) -> h/StepRes
+    (if (fx>= i 48)
+      st
+      (entry-docs (h/put-step st i (vec (dbt/DbInt i) (dbt/DbText (cat (if (or (fx= i 3) (fx= i 31) (fx= i 40)) "rare " "") (abc-term i)))))
+                  (fx+ i 1))))
+
+  ;; Group 34: a dictionary entry of a stored segment that does not have the prefix of the entries around it. The terms abcaa to
+  ;; abccp fill three blocks. The last entry of the second one, "abcbp" of doc 31, shares 2 bytes instead of 4 with the entry in
+  ;; front of it and reads "abp". Doc 31 has "rare" and no term with prefix "abc" then, but its entry is in the range of "abc".
+  (def g-damaged-entry () -> bool
+    (let ((sd (h/one-field 1 1 1.0)))
+      (h/with-ok ((e (sr/search-index-new sd)))
+        (let* ((st (entry-docs (h/make-stepres t e (map)) 0)) (sg (c/remap-seg sd (car (sr/search-index-segs (sr/search-flush-delta (h/stepres-idx st))))))
+               (att (if (null sg) nil (sr/searchseg-mapped sg))))
+          (if (or (null att) (not (h/stepres-ok st)))
+            nil
+            (let* ((v (sa/searchsegattached-view att)) (at (p-entry (sa/searchsegview-raw v) (sa/searchsegview-term-blocks-off v) 2)))
+              (h/with-ok ((ix (damaged-index sd att at 2)) (q (h/query ix "rare abc" 9)) (m (sr/search-matches ix "rare abc" 9 nil))
+                          (r (h/query ix "rare " 9)))
+                (and (equal m (list 3 40)) (equal (su/sort-i64 (hit-pks (sr/searchqueryresult-hits q))) (list 3 40))
+                     (fx= (len (sr/searchqueryresult-hits r)) 3)))))))))
+
+  ;; `acc` with `n` more terms (tail-rec).
+  (def- filler ((n i64) (acc str)) -> str
+    (if (fx= n 0) acc (filler (fx- n 1) (cat acc " u" (letter (fx/ n 26)) (letter (fxmod n 26))))))
+
+  ;; Put docs [i..n) with the texts of `text` (tail-rec).
+  (def- text-docs ((ix sr/SearchIndex) (text (fn (i64) str)) (i i64) (n i64)) -> sr/SearchIndex
+    (if (fx>= i n)
+      ix
+      (match (sr/search-put ix i (vec (dbt/DbInt i) (dbt/DbText (funcall text i))) t)
+        ((res/Ok x) (text-docs x text (fx+ i 1) n))
+        ((res/Err _) ix))))
+
+  ;; `ts` with every term that starts with "abc" replaced by `x` (tail-rec).
+  (def- swap-abc ((ts (list str)) (x str) (acc (list str))) -> (list str)
+    (if (null ts) (reverse acc) (swap-abc (cdr ts) x (cons (if (su/str-has-prefix-p (car ts) "abc") x (car ts)) acc))))
+
+  ;; The term lists `dts` from doc i on with `swap-abc` applied (tail-rec).
+  (def- swap-docs ((dts (vec (list str))) (x str) (i i64) (out (!vec (list str)))) -> (vec (list str))
+    (if (fx>= i (vec-len dts)) out (swap-docs dts x (fx+ i 1) (vec-set out i (swap-abc (vec-ref dts i) x nil)))))
+
+  ;; Delete docs [i..n) except every `keep`-th one (tail-rec).
+  (def- drop-docs ((ix sr/SearchIndex) (keep i64) (i i64) (n i64)) -> sr/SearchIndex
+    (if (fx>= i n) ix (drop-docs (if (fx= (fxmod i keep) 0) ix (sr/search-delete ix i)) keep (fx+ i 1) n)))
+
+  ;; True iff query q takes the expected way over a segment of docs [0..n), of which every `keep`-th one is live: a join of
+  ;; posting lists if `join`, else a walk over the terms of each candidate. A second segment has the same posting lists, but `x`
+  ;; in place of the "abc" terms in the term lists of its docs, so a join finds the same there and a walk does not. The PKs of
+  ;; unranked matches are compared if `flat`, else hits and scores.
+  (def- plan-p ((text (fn (i64) str)) (n i64) (keep i64) (x str) (q str) (ap bool) (flat bool) (join bool)) -> bool
+    (let ((sd (h/one-field 1 1 1.0)) (o (sr/make-searchopts 99 ap 1)))
+      (h/with-ok ((e (sr/search-index-new sd)))
+        (let* ((ix (drop-docs (sr/search-flush-delta (text-docs e text 0 n)) keep 0 n)) (sg (car (sr/search-index-segs ix)))
+               (sw (sr/make-searchseg (sr/searchseg-seg-id sg) (sr/searchseg-docs sg)
+                                      (swap-docs (sr/searchseg-doc-terms sg) x 0 (vec-make n nil)) (sr/searchseg-pk-to-ord sg)
+                                      (sr/searchseg-terms sg) (sr/searchseg-postings sg) (sr/searchseg-pref12-postings sg)
+                                      (sr/searchseg-pref12-top200 sg) (sr/searchseg-deleted sg) (sr/searchseg-term-del-adj sg)))
+               ;; A merge of nothing keeps the segment as it is; opening one checks its term lists.
+               (iy (sr/search-merge-segs ix nil (list sw) nil)))
+          (h/with-ok ((qa (sr/search-query ix q o nil))
+                      (qb (sr/search-query iy q o nil)) (ma (sr/search-matches ix q 99 ap)) (mb (sr/search-matches iy q 99 ap)))
+            (and (null (sr/searchseg-compact sg)) (null (sr/searchseg-mapped sg)) (not (null ma)) (fx= (sr/search-index-seg-count ix) 1)
+                 (eq join (if flat (equal ma mb) (equal (sr/searchqueryresult-hits qa) (sr/searchqueryresult-hits qb))))))))))
+
+  ;; Group 35: a prefix is not joined where that reads far more than the terms of its candidates: one or five docs, or 40 live docs
+  ;; among 400. It is joined for many candidates of few terms, and for 80 candidates of 43 terms among 480 docs.
+  (def g-plans () -> bool
+    (and (plan-p (lambda ((i i64)) -> str (cat (if (fx= i 77) "rare " "") (abc-term i))) 300 1 "zz" "rare abc" nil t nil)
+         (plan-p (lambda ((i i64)) -> str (if (fx= (fxmod i 40) 7) "rare abcaa" (abc-term (fxmod i 100)))) 200 1 "abc" "rar abc r" t nil nil)
+         (plan-p (lambda ((i i64)) -> str (cat (if (fx= (fxmod i 10) 0) "sel " "other ") (abc-term i))) 400 10 "abc" "sel abc" nil nil nil)
+         (plan-p (lambda ((i i64)) -> str (cat "common " (abc-term (fxmod i 2)))) 200 1 "abc" "common abc" nil nil t)
+         (plan-p (lambda ((i i64)) -> str (if (fx= (fxmod i 6) 0) (cat "sel abcaa" (filler 40 "")) "abcaa"))
+                 480 1 "zz" "sel abc" nil nil t)))
+
+  ;; Docs [i..n) for a bulk load (tail-rec).
+  (def- text-rows ((text (fn (i64) str)) (i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
+      -> (list (pair i64 (vec dbt/DbVal)))
+    (if (fx>= i n)
+      (reverse acc)
+      (text-rows text (fx+ i 1) n (cons (cons i (vec (dbt/DbInt i) (dbt/DbText (funcall text i)))) acc))))
+
+  ;; Group 36: long docs, whose terms are not read for the last prefix. Every third doc has "sel" and 40 other terms, and half of
+  ;; those and most other docs have one of 7, or one of 260, terms with the prefix. A compact and a materialized segment and the
+  ;; delta, with deletes and a doc that moved to the delta, find the same as one compact segment.
+  (def g-long-docs () -> bool
+    (let ((sd (h/one-field 1 1 1.0)))
+      (h/all-cases-p (list 7 260)
+        (lambda ((w i64)) -> bool
+          (let ((text (lambda ((i i64)) -> str
+                        (cond ((fx= (fxmod i 6) 0) (cat "sel" (filler 40 (cat " " (abc-term (fxmod i w))))))
+                              ((fx= (fxmod i 3) 0) (cat "sel" (filler 40 ""))) ((fx= (fxmod i 7) 0) "other")
+                              (t (abc-term (fxmod i w)))))))
+            (h/with-ok ((i0 (sr/search-bulk-load sd (text-rows text 0 199 nil)))
+                        (flat0 (sr/search-bulk-load sd (text-rows text 0 600 nil))))
+              (let* ((i1 (text-docs (sr/search-flush-delta (text-docs i0 text 199 400)) text 400 600))
+                     (drop (lambda ((x sr/SearchIndex)) -> sr/SearchIndex
+                             (drop-docs (drop-docs (drop-docs x 5 0 9) 5 200 209) 5 400 409)))
+                     (ix (funcall drop (text-docs i1 text 12 13))) (flat (funcall drop flat0)))
+                (and (fx= (sr/search-index-seg-count ix) 2) (fx= (sr/search-index-delta-docs ix) 194)
+                     (same-typing-p ix flat "sel abc" 5 99 nil) (same-typing-p ix flat "sel abcaa" 7 300 nil)))))))))
+)
