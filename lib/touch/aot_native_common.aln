@@ -145,51 +145,38 @@
   ;; ---------------------------------------------------------------------------
   ;; Reserved keyword & collision tables (Swift, Kotlin, Java, frameworks)
   ;; ---------------------------------------------------------------------------
-  ;; Return list of Swift hard and contextual keywords plus runtime/framework collisions.
-  (def- swift-reserved-words () -> (list str)
-    (list "associatedtype" "class" "deinit" "enum" "extension" "fileprivate" "func"
-          "import" "init" "inout" "internal" "let" "open" "operator" "private"
-          "precedencegroup" "protocol" "public" "rethrows" "static" "struct"
-          "subscript" "typealias" "var" "break" "case" "catch" "continue"
-          "default" "defer" "do" "else" "fallthrough" "for" "guard" "if" "in"
-          "repeat" "return" "throw" "switch" "where" "while" "as" "false" "is"
-          "nil" "self" "Self" "super" "throws" "true" "try" "Any" "Type"
-          "Protocol" "actor" "async" "await" "some" "any" "borrowing" "consuming"
-          "nonisolated" "isolated" "sending" "Swift" "SwiftUI" "Foundation"
-          "State" "View" "Text" "Button" "Image" "Color" "List" "Pair" "String"
-          "Error" "Result" "Unit" "Int" "Int64" "UInt8" "UInt32" "UInt64" "Bool"
-          "Double" "Array" "Set" "Dictionary" "Optional" "Sendable" "Equatable"
-          "Hashable" "Identifiable" "Observable" "MainActor" "Spacer" "VStack"
-          "HStack" "ZStack" "ScrollView" "TextField" "Toggle"
-          "AlienVal" "AlienVNode" "AlienBytes" "AlienUtf8String" "AlienList"
-          "AlienPair" "AlienVec" "AlienStruct" "RevisionSnapshot" "AmStatus"))
-  ;; Return list of Kotlin hard/soft keywords, Java reserved keywords, and collisions.
-  (def- kotlin-reserved-words () -> (list str)
-    (list "as" "break" "class" "continue" "do" "else" "false" "for" "fun" "if"
-          "in" "interface" "is" "null" "object" "package" "return" "super"
-          "this" "throw" "true" "try" "typealias" "typeof" "val" "var" "when"
-          "while" "by" "catch" "constructor" "delegate" "dynamic" "field" "file"
-          "finally" "get" "import" "init" "param" "property" "receiver" "set"
-          "setparam" "value" "where" "abstract" "actual" "annotation" "companion"
-          "const" "crossinline" "data" "enum" "expect" "external" "final"
-          "infix" "inline" "inner" "internal" "lateinit" "noinline" "open"
-          "operator" "out" "override" "private" "protected" "public" "reified"
-          "sealed" "suspend" "tailrec" "vararg" "it"
-          "assert" "boolean" "byte" "case" "char" "default" "double" "extends"
-          "float" "goto" "implements" "instanceof" "int" "long" "native" "new"
-          "short" "static" "strictfp" "switch" "synchronized" "throws"
-          "transient" "void" "volatile" "yield" "record" "permits" "non"
-          "equals" "hashCode" "toString" "copy" "component1" "component2"
-          "Kotlin" "Android" "State" "View" "Text" "Button" "Image" "Color"
-          "List" "Pair" "String" "Error" "Result" "Any" "Unit" "Long" "Int"
-          "Boolean" "ByteArray" "Array" "MutableList" "Map" "Set" "Spacer"
-          "Box" "Column" "Row" "LazyColumn" "Switch" "OutlinedTextField"
-          "AlienVal" "AlienVNode" "AlienBytes" "AlienUtf8String" "AlienList"
-          "AlienPair" "AlienVec" "AlienStruct" "RevisionSnapshot" "AmStatus"))
+  ;; True iff s is a hard or contextual keyword, or a runtime or framework name, of Swift (for-swift) or of Kotlin and
+  ;; Java (otherwise). The answer uses special forms only, because a program that imports this module can define its own
+  ;; `byte`, `len` or `equal`. The groups are the words of both languages, of Swift only, and of Kotlin and Java only.
+  (def- reserved-word? ((s str) (for-swift bool)) -> bool
+    (case s
+      (("do" "if" "in" "as" "is" "var" "for" "try" "Any" "Int" "Set" "enum" "init" "open" "case" "else" "true" "View"
+        "Text" "List" "Pair" "Unit" "class" "break" "catch" "throw" "where" "while" "false" "super" "State" "Image"
+        "Color" "Error" "Array" "import" "public" "static" "return" "switch" "throws" "Button" "String" "Result"
+        "Spacer" "private" "default" "internal" "operator" "continue" "AlienVal" "AlienVec" "AmStatus" "typealias"
+        "AlienList" "AlienPair" "AlienVNode" "AlienBytes" "AlienStruct" "AlienUtf8String" "RevisionSnapshot")
+       t)
+      (("let" "nil" "any" "func" "self" "Self" "Type" "some" "Bool" "inout" "defer" "guard" "actor" "async" "await"
+        "Swift" "Int64" "UInt8" "deinit" "struct" "repeat" "UInt32" "UInt64" "Double" "VStack" "HStack" "ZStack"
+        "Toggle" "sending" "SwiftUI" "protocol" "rethrows" "Protocol" "isolated" "Optional" "Sendable" "Hashable"
+        "extension" "subscript" "borrowing" "consuming" "Equatable" "MainActor" "TextField" "Foundation" "Dictionary"
+        "Observable" "ScrollView" "fileprivate" "fallthrough" "nonisolated" "Identifiable" "associatedtype"
+        "precedencegroup")
+       for-swift)
+      (("by" "it" "fun" "val" "get" "set" "out" "int" "new" "non" "Map" "Box" "Row" "null" "this" "when" "file" "data"
+        "byte" "char" "goto" "long" "void" "copy" "Long" "field" "param" "value" "const" "final" "infix" "inner"
+        "float" "short" "yield" "object" "typeof" "actual" "expect" "inline" "sealed" "vararg" "assert" "double"
+        "native" "record" "equals" "Kotlin" "Column" "Switch" "package" "dynamic" "finally" "reified" "suspend"
+        "tailrec" "boolean" "extends" "permits" "Android" "Boolean" "delegate" "property" "receiver" "setparam"
+        "abstract" "external" "lateinit" "noinline" "override" "strictfp" "volatile" "hashCode" "toString" "interface"
+        "companion" "protected" "transient" "ByteArray" "annotation" "implements" "instanceof" "component1"
+        "component2" "LazyColumn" "constructor" "crossinline" "MutableList" "synchronized" "OutlinedTextField")
+       (if for-swift nil t))
+      (else nil)))
   ;; True iff s is a reserved Swift keyword or runtime/framework collision.
-  (def swift-reserved? ((s str)) -> bool (str-in-list? s (swift-reserved-words)))
+  (def swift-reserved? ((s str)) -> bool (reserved-word? s t))
   ;; True iff s is a reserved Kotlin/Java keyword or runtime/framework collision.
-  (def kotlin-reserved? ((s str)) -> bool (str-in-list? s (kotlin-reserved-words)))
+  (def kotlin-reserved? ((s str)) -> bool (reserved-word? s nil))
   ;; ---------------------------------------------------------------------------
   ;; App-name and package-name validation (fail closed -> AM_ERR_INVALID = -1)
   ;; ---------------------------------------------------------------------------
@@ -296,8 +283,8 @@
   ;; Expected field count for AmstVal constructor cid (0..7), or -1 if invalid.
   (def- amst-ctor-arity ((cid i64)) -> i64
     (cond ((fx= cid 0) 0) ((and (fx>= cid 1) (fx<= cid 5)) 1) ((fx= cid 6) 2) ((fx= cid 7) 3) (t -1)))
-  ;; Dense O(1) lookup tables for MIR admission validation.
-  (struct ValIdx (fn-arities (vec i64)) (ctor-arities (vec (vec i64))))
+  ;; Dense O(1) lookup tables for MIR admission validation, plus the profile and the function being checked.
+  (struct ValIdx (fn-arities (vec i64)) (ctor-arities (vec (vec i64))) (prof i64) (cur-fn i64))
   ;; Fill dense vector of function arities in strict O(F) via linear-owned in-place updates.
   (def- fill-fn-arities ((fns (list fe/MirFn)) (i i64) (acc (!vec i64))) -> (!vec i64)
     (if (null fns) acc (fill-fn-arities (cdr fns) (fx+ i 1) (put acc i (len (fe/mirfn-params (car fns)))))))
@@ -379,63 +366,67 @@
              (if (or (fx< cid 0) (fx>= cid (len row))) -1 (at row cid))))))))
   ;; True iff binop name is in the closed admitted MEBinOp table.
   (def- valid-binop? ((op str)) -> bool
-    (or (equal op "+") (equal op "-") (equal op "*") (equal op "/") (equal op "%")
-        (equal op "shl") (equal op "shr-a") (equal op "shr-l")
-        (equal op "bit-and") (equal op "bit-or") (equal op "bit-xor")
-        (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")))
+    (case op
+      (("+" "-" "*" "/" "%" "=" "<" ">" "<=" ">=" "shl" "shr-a" "shr-l" "bit-and" "bit-or" "bit-xor") t)
+      (else nil)))
   ;; True iff (op, argc) is in the closed admitted MEStrOp table.
   (def- valid-strop? ((op str) (argc i64)) -> bool
-    (cond ((or (equal op "byte-len") (equal op "codepoints") (equal op "from-int")) (fx= argc 1))
-      ((or (equal op "eq") (equal op "cat") (equal op "starts-with")) (fx= argc 2)) ((or (equal op "slice") (equal op "slice-floor")) (fx= argc 3)) (t nil)))
+    (case argc
+      ((1) (or (equal op "from-int") (equal op "byte-len") (equal op "codepoints")))
+      ((2) (or (equal op "cat") (equal op "eq") (equal op "starts-with")))
+      ((3) (or (equal op "slice") (equal op "slice-floor")))
+      (else nil)))
   ;; True iff (op, argc) is in the closed admitted MEPrim table.
   (def- valid-prim? ((op str) (argc i64)) -> bool
-    (cond ((equal op "vec") (and (fx>= argc 0) (fx<= argc 65535)))
-      ((or (equal op "car") (equal op "cdr") (equal op "vec-len") (equal op "mob-abs")
-           (equal op "freeze") (equal op "nilp") (equal op "pairp") (equal op "vecp")
-           (equal op "strp") (equal op "intp") (equal op "structp"))
-       (fx= argc 1))
-      ((or (equal op "cons") (equal op "vec-get") (equal op "vec-push")
-           (equal op "mob-min") (equal op "mob-max") (equal op "make-effect"))
-       (fx= argc 2))
-      ((or (equal op "vec-set") (equal op "vec-slice") (equal op "mob-clamp")) (fx= argc 3)) (t nil)))
+    (or (and (equal op "vec") (fx>= argc 0) (fx<= argc 65535))
+        (case argc
+          ((1) (or (equal op "car") (equal op "cdr") (equal op "vec-len") (equal op "mob-abs")
+                   (equal op "freeze") (equal op "nilp") (equal op "pairp") (equal op "vecp")
+                   (equal op "strp") (equal op "intp") (equal op "structp")))
+          ((2) (or (equal op "cons") (equal op "vec-get") (equal op "vec-push")
+                   (equal op "mob-min") (equal op "mob-max") (equal op "make-effect")))
+          ((3) (or (equal op "vec-set") (equal op "vec-slice") (equal op "mob-clamp")))
+          (else nil))))
   ;; True iff integer v is within signed 59-bit I_MOB bounds.
   (def- in-imob? ((v i64)) -> bool (and (fx>= v (p/AM-I-MOB-MIN)) (fx<= v (p/AM-I-MOB-MAX))))
-  ;; Validate a list of MirExprs with non-tail context.
-  (def- val-expr-list ((es (list fe/MirExpr)) (vi ValIdx) (cur-fn i64)
-                       (locals (map str i64)) (prof i64) (depth i64)) -> ValRes
-    (if (null es) (ValOk)
-      (match (val-expr (car es) vi cur-fn locals prof nil depth) ((ValErr c m) (ValErr c m))
-        ((ValOk) (val-expr-list (cdr es) vi cur-fn locals prof depth)))))
+  ;; Validate a list of MirExprs with non-tail context (in-range ints, most of every style vector, stay in the loop).
+  (def- val-expr-list ((es (list fe/MirExpr)) (vi ValIdx) (locals (map str i64)) (depth i64)) -> ValRes
+    (cond
+      ((null es) (ValOk))
+      ((match (car es) ((fe/MEInt v) (and (in-imob? v) (fx<= depth (AM-VALIDATOR-MAX-DEPTH)))) (_ nil))
+       (val-expr-list (cdr es) vi locals depth))
+      (t
+       (match (val-expr (car es) vi locals nil depth) ((ValErr c m) (ValErr c m))
+         ((ValOk) (val-expr-list (cdr es) vi locals depth))))))
   ;; Validate sequential MELet bindings and body.
   (def- val-let-binds ((bs (list fe/MirBind)) (body fe/MirExpr) (vi ValIdx)
-                       (cur-fn i64) (locals (map str i64)) (prof i64) (in-tail bool) (depth i64)) -> ValRes
-    (if (null bs) (val-expr body vi cur-fn locals prof in-tail (fx+ depth 1))
+                       (locals (map str i64)) (in-tail bool) (depth i64)) -> ValRes
+    (if (null bs) (val-expr body vi locals in-tail (fx+ depth 1))
       (let ((b (car bs)))
-        (match (val-expr (fe/mirbind-val b) vi cur-fn locals prof nil (fx+ depth 1)) ((ValErr c m) (ValErr c m))
+        (match (val-expr (fe/mirbind-val b) vi locals nil (fx+ depth 1)) ((ValErr c m) (ValErr c m))
           ((ValOk)
            (let ((bn (fe/mirbind-name b)))
-             (val-let-binds (cdr bs) body vi cur-fn (if (equal bn "_") locals (put locals bn 1))
-                            prof in-tail depth)))))))
+             (val-let-binds (cdr bs) body vi (if (equal bn "_") locals (put locals bn 1)) in-tail depth)))))))
   ;; Validate MECase integer keys are in I_MOB.
   (def- val-case-keys ((ks (list i64))) -> ValRes
     (cond ((null ks) (ValOk)) ((not (in-imob? (car ks))) (ValErr (p/AM-ERR-VERIFY) "MECase key outside I_MOB range"))
       (t (val-case-keys (cdr ks)))))
   ;; Validate MECase arms.
-  (def- val-case-arms ((arms (list fe/MirCaseArm)) (vi ValIdx) (cur-fn i64)
-                       (locals (map str i64)) (prof i64) (in-tail bool) (depth i64)) -> ValRes
+  (def- val-case-arms ((arms (list fe/MirCaseArm)) (vi ValIdx)
+                       (locals (map str i64)) (in-tail bool) (depth i64)) -> ValRes
     (if (null arms) (ValOk)
       (let ((a (car arms)))
         (match (val-case-keys (fe/mircasearm-keys a)) ((ValErr c m) (ValErr c m))
           ((ValOk)
-           (match (val-expr (fe/mircasearm-body a) vi cur-fn locals prof in-tail (fx+ depth 1))
-             ((ValErr c m) (ValErr c m)) ((ValOk) (val-case-arms (cdr arms) vi cur-fn locals prof in-tail depth))))))))
+           (match (val-expr (fe/mircasearm-body a) vi locals in-tail (fx+ depth 1))
+             ((ValErr c m) (ValErr c m)) ((ValOk) (val-case-arms (cdr arms) vi locals in-tail depth))))))))
   ;; Insert pattern bind-vars (excluding wildcard "_") into O(1) local scope map.
   (def- push-vars ((vs (list str)) (locals (map str i64))) -> (map str i64)
     (cond ((null vs) locals)
       ((equal (car vs) "_") (push-vars (cdr vs) locals)) (t (push-vars (cdr vs) (put locals (car vs) 1)))))
   ;; Validate MEMatch arms against user types, Event (32000), and AmstVal (32512).
-  (def- val-match-arms ((arms (list fe/MirMatchArm)) (vi ValIdx) (cur-fn i64)
-                        (locals (map str i64)) (prof i64) (in-tail bool) (depth i64)) -> ValRes
+  (def- val-match-arms ((arms (list fe/MirMatchArm)) (vi ValIdx)
+                        (locals (map str i64)) (in-tail bool) (depth i64)) -> ValRes
     (if (null arms) (ValOk)
       (let* ((a (car arms)) (tidx (fe/mirmatcharm-type-idx a))
              (cid (fe/mirmatcharm-ctor-id a)) (bvs (fe/mirmatcharm-bind-vars a))
@@ -444,15 +435,14 @@
                 (let ((exp (ctor-expected-arity vi tidx cid t)))
                   (and (fx>= exp 0) (fx= (len bvs) exp))))))
         (if (not ok-arm) (ValErr (p/AM-ERR-VERIFY) (cat "invalid MEMatch arm tag/arity: " (fe/mirmatcharm-ctor-name a)))
-          (match (val-expr (fe/mirmatcharm-body a) vi cur-fn (push-vars bvs locals) prof in-tail (fx+ depth 1))
-            ((ValErr c m) (ValErr c m)) ((ValOk) (val-match-arms (cdr arms) vi cur-fn locals prof in-tail depth)))))))
+          (match (val-expr (fe/mirmatcharm-body a) vi (push-vars bvs locals) in-tail (fx+ depth 1))
+            ((ValErr c m) (ValErr c m)) ((ValOk) (val-match-arms (cdr arms) vi locals in-tail depth)))))))
   ;; Validate MEProgn sequence where only the final expression inherits in-tail.
-  (def- val-progn ((es (list fe/MirExpr)) (vi ValIdx) (cur-fn i64)
-                   (locals (map str i64)) (prof i64) (in-tail bool) (depth i64)) -> ValRes
-    (cond ((null es) (ValOk)) ((null (cdr es)) (val-expr (car es) vi cur-fn locals prof in-tail (fx+ depth 1)))
+  (def- val-progn ((es (list fe/MirExpr)) (vi ValIdx) (locals (map str i64)) (in-tail bool) (depth i64)) -> ValRes
+    (cond ((null es) (ValOk)) ((null (cdr es)) (val-expr (car es) vi locals in-tail (fx+ depth 1)))
       (t
-       (match (val-expr (car es) vi cur-fn locals prof nil (fx+ depth 1)) ((ValErr c m) (ValErr c m))
-         ((ValOk) (val-progn (cdr es) vi cur-fn locals prof in-tail depth))))))
+       (match (val-expr (car es) vi locals nil (fx+ depth 1)) ((ValErr c m) (ValErr c m))
+         ((ValOk) (val-progn (cdr es) vi locals in-tail depth))))))
   ;; O(1) validation of MEStructPred (tidx, cid) domain.
   (def- valid-struct-pred? ((vi ValIdx) (tidx i64) (cid i64)) -> bool
     (cond ((fx= tidx (AM-EVENT-TYPE-ID)) (or (fx= cid -1) (valid-event-ctor? cid)))
@@ -462,8 +452,7 @@
          (if (or (fx< tidx 0) (fx>= tidx (len cas))) nil
            (or (fx= cid -1) (and (fx>= cid 0) (fx< cid (len (at cas tidx))))))))))
   ;; Validate one MirExpr node recursively within AM-VALIDATOR-MAX-DEPTH in O(1) per node.
-  (def- val-expr ((e fe/MirExpr) (vi ValIdx) (cur-fn i64) (locals (map str i64))
-                  (prof i64) (in-tail bool) (depth i64)) -> ValRes
+  (def- val-expr ((e fe/MirExpr) (vi ValIdx) (locals (map str i64)) (in-tail bool) (depth i64)) -> ValRes
     (if (fx> depth (AM-VALIDATOR-MAX-DEPTH))
       (ValErr (p/AM-ERR-VERIFY) "MIR expression nesting exceeds validator depth 1024")
       (match e
@@ -474,51 +463,51 @@
          (cond ((fx> (len s) (AM-STR-MAX-BYTES)) (ValErr (p/AM-ERR-VERIFY) "MEStr literal exceeds 65535 bytes"))
            ((not (utf8-valid? s)) (ValErr (p/AM-ERR-VERIFY) "MEStr literal contains invalid UTF-8")) (t (ValOk))))
         ((fe/MEVar nm) (if (has locals nm) (ValOk) (ValErr (p/AM-ERR-VERIFY) (cat "unbound MEVar: " nm))))
-        ((fe/MELet bs body) (val-let-binds bs body vi cur-fn locals prof in-tail depth))
+        ((fe/MELet bs body) (val-let-binds bs body vi locals in-tail depth))
         ((fe/MEIf c t-e f-e)
-         (match (val-expr c vi cur-fn locals prof nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
+         (match (val-expr c vi locals nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
            ((ValOk)
-            (match (val-expr t-e vi cur-fn locals prof in-tail (fx+ depth 1)) ((ValErr code m) (ValErr code m))
-              ((ValOk) (val-expr f-e vi cur-fn locals prof in-tail (fx+ depth 1)))))))
+            (match (val-expr t-e vi locals in-tail (fx+ depth 1)) ((ValErr code m) (ValErr code m))
+              ((ValOk) (val-expr f-e vi locals in-tail (fx+ depth 1)))))))
         ((fe/MECase sc arms dflt)
-         (match (val-expr sc vi cur-fn locals prof nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
+         (match (val-expr sc vi locals nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
            ((ValOk)
-            (match (val-case-arms arms vi cur-fn locals prof in-tail depth) ((ValErr code m) (ValErr code m))
-              ((ValOk) (val-expr dflt vi cur-fn locals prof in-tail (fx+ depth 1)))))))
+            (match (val-case-arms arms vi locals in-tail depth) ((ValErr code m) (ValErr code m))
+              ((ValOk) (val-expr dflt vi locals in-tail (fx+ depth 1)))))))
         ((fe/MEMatch sc arms)
-         (match (val-expr sc vi cur-fn locals prof nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
-           ((ValOk) (val-match-arms arms vi cur-fn locals prof in-tail depth))))
-        ((fe/MEAnd es) (val-expr-list es vi cur-fn locals prof (fx+ depth 1)))
-        ((fe/MEOr es) (val-expr-list es vi cur-fn locals prof (fx+ depth 1)))
-        ((fe/MENot a) (val-expr a vi cur-fn locals prof nil (fx+ depth 1)))
-        ((fe/MEProgn es) (val-progn es vi cur-fn locals prof in-tail depth))
+         (match (val-expr sc vi locals nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
+           ((ValOk) (val-match-arms arms vi locals in-tail depth))))
+        ((fe/MEAnd es) (val-expr-list es vi locals (fx+ depth 1)))
+        ((fe/MEOr es) (val-expr-list es vi locals (fx+ depth 1)))
+        ((fe/MENot a) (val-expr a vi locals nil (fx+ depth 1)))
+        ((fe/MEProgn es) (val-progn es vi locals in-tail depth))
         ((fe/MEBinOp op a b)
          (if (not (valid-binop? op)) (ValErr (p/AM-ERR-VERIFY) (cat "unknown MEBinOp: " op))
-           (match (val-expr a vi cur-fn locals prof nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
-             ((ValOk) (val-expr b vi cur-fn locals prof nil (fx+ depth 1))))))
+           (match (val-expr a vi locals nil (fx+ depth 1)) ((ValErr code m) (ValErr code m))
+             ((ValOk) (val-expr b vi locals nil (fx+ depth 1))))))
         ((fe/MEStrOp op args)
          (if (not (valid-strop? op (len args))) (ValErr (p/AM-ERR-VERIFY) (cat "invalid MEStrOp/arity: " op))
-           (val-expr-list args vi cur-fn locals prof (fx+ depth 1))))
+           (val-expr-list args vi locals (fx+ depth 1))))
         ((fe/MEPrim op args)
          (if (not (valid-prim? op (len args))) (ValErr (p/AM-ERR-VERIFY) (cat "invalid MEPrim/arity: " op))
-           (val-expr-list args vi cur-fn locals prof (fx+ depth 1))))
+           (val-expr-list args vi locals (fx+ depth 1))))
         ((fe/MEMkStruct tidx cid args)
          (let ((exp (ctor-expected-arity vi tidx cid nil)))
            (if (or (fx< exp 0) (not (fx= (len args) exp)))
              (ValErr (p/AM-ERR-VERIFY) "invalid MEMkStruct type/ctor/arity")
-             (val-expr-list args vi cur-fn locals prof (fx+ depth 1)))))
+             (val-expr-list args vi locals (fx+ depth 1)))))
         ((fe/MEStructGet obj fidx _)
          (if (or (fx= fidx 255) (and (fx>= fidx 0) (fx<= fidx 254)))
-           (val-expr obj vi cur-fn locals prof nil (fx+ depth 1))
+           (val-expr obj vi locals nil (fx+ depth 1))
            (ValErr (p/AM-ERR-VERIFY) "invalid MEStructGet field index")))
         ((fe/MEStructPred obj tidx cid)
          (if (not (valid-struct-pred? vi tidx cid))
            (ValErr (p/AM-ERR-VERIFY) "invalid MEStructPred type/ctor")
-           (val-expr obj vi cur-fn locals prof nil (fx+ depth 1))))
+           (val-expr obj vi locals nil (fx+ depth 1))))
         ((fe/MEMkVNode k key props binds children style extra)
-         (if (not (profile-view-admitted? prof k))
+         (if (not (profile-view-admitted? (validx-prof vi) k))
            (ValErr (p/AM-ERR-VERIFY) (cat "VNode kind not admitted by profile: " (str k)))
-           (val-expr-list (list key props binds children style extra) vi cur-fn locals prof (fx+ depth 1))))
+           (val-expr-list (list key props binds children style extra) vi locals (fx+ depth 1))))
         ((fe/MECall _ fidx args is-tail is-self-tail)
           (let ((fa (validx-fn-arities vi)))
             (cond
@@ -528,9 +517,9 @@
                (ValErr (p/AM-ERR-VERIFY) "MECall argument count mismatch"))
               ((and (not in-tail) (or is-tail is-self-tail))
                (ValErr (p/AM-ERR-VERIFY) "tail flag set outside syntactic tail context"))
-              ((not (equal is-self-tail (and is-tail (fx= fidx cur-fn))))
+              ((not (equal is-self-tail (and is-tail (fx= fidx (validx-cur-fn vi)))))
                (ValErr (p/AM-ERR-VERIFY) "inconsistent is-tail/is-self-tail flags"))
-              (t (val-expr-list args vi cur-fn locals prof (fx+ depth 1))))))
+              (t (val-expr-list args vi locals (fx+ depth 1))))))
         ((fe/METrap code)
          (if (and (fx>= code -32768) (fx<= code -1)) (ValOk)
            (ValErr (p/AM-ERR-VERIFY) "METrap code outside signed 16-bit negative range"))))))
@@ -540,9 +529,11 @@
   ;; Return max of two i64 values.
   (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
   ;; Estimate peak live slots over an ordered argument list (each evaluated arg stays live).
+  ;; An int peaks at live + 1, which the final live count already covers.
   (def- peak-args ((es (list fe/MirExpr)) (live i64) (peak i64)) -> i64
     (if (null es) (max2 live peak)
-      (let ((p1 (expr-peak-slots (car es) live))) (peak-args (cdr es) (fx+ live 1) (max2 peak p1)))))
+      (peak-args (cdr es) (fx+ live 1)
+        (match (car es) ((fe/MEInt _) peak) (_ (max2 peak (expr-peak-slots (car es) live)))))))
   ;; Estimate peak live slots for >63-arg vec literal lowered incrementally (O(1) temps).
   (def- peak-seq-incr ((es (list fe/MirExpr)) (live i64) (peak i64)) -> i64
     (if (null es) (max2 (fx+ live 1) peak)
@@ -578,7 +569,8 @@
       ((fe/MEMatch sc arms) (max2 (expr-peak-slots sc live) (peak-match-arms arms (fx+ live 1) (fx+ live 1))))
       ((fe/MEAnd es) (peak-seq es live live)) ((fe/MEOr es) (peak-seq es live live))
       ((fe/MENot a) (expr-peak-slots a live)) ((fe/MEProgn es) (peak-seq es live live))
-      ((fe/MEBinOp _ a b) (peak-args (list a b) live live)) ((fe/MEStrOp _ args) (peak-args args live live))
+      ((fe/MEBinOp _ a b) (max2 (fx+ live 2) (max2 (expr-peak-slots a live) (expr-peak-slots b (fx+ live 1)))))
+      ((fe/MEStrOp _ args) (peak-args args live live))
       ((fe/MEPrim op args)
        (if (and (equal op "vec") (fx> (len args) 63)) (peak-seq-incr args live live) (peak-args args live live)))
       ((fe/MEMkStruct _ _ args) (if (fx> (len args) 63) (peak-seq-incr args live live) (peak-args args live live)))
@@ -596,7 +588,7 @@
           ((has acc nm) (res/Err (cat "duplicate parameter name: " nm)))
           (t (build-param-map (cdr ps) (put acc nm 1)))))))
   ;; Validate all MirFns: contiguous fn-idx, arity <= 16, unique params, peak_slots <= 256, valid body in O(N).
-  (def- validate-fns ((fns (list fe/MirFn)) (pos i64) (vi ValIdx) (prof i64)) -> ValRes
+  (def- validate-fns ((fns (list fe/MirFn)) (pos i64) (vi ValIdx)) -> ValRes
     (if (null fns) (ValOk)
       (let* ((f (car fns)) (ps (fe/mirfn-params f)) (arity (len ps)))
         (cond
@@ -608,11 +600,11 @@
            (match (build-param-map ps (map))
              ((res/Err e) (ValErr (p/AM-ERR-VERIFY) (cat e " in " (fe/mirfn-name f))))
              ((res/Ok pm)
-              (match (val-expr (fe/mirfn-body f) vi pos pm prof t 0) ((ValErr c m) (ValErr c m))
+              (match (val-expr (fe/mirfn-body f) (validx-with-cur-fn vi pos) pm t 0) ((ValErr c m) (ValErr c m))
                 ((ValOk)
                  (if (fx> (fn-peak-slots f) (AM-NATIVE-PEAK-SLOTS))
                    (ValErr (p/AM-ERR-VERIFY) (cat "function peak slots exceeds 256: " (fe/mirfn-name f)))
-                   (validate-fns (cdr fns) (fx+ pos 1) vi prof)))))))))))
+                   (validate-fns (cdr fns) (fx+ pos 1) vi)))))))))))
   ;; O(1) validation of a required entry function index and arity.
   (def- val-req-entry ((fa (vec i64)) (idx i64) (arity i64) (lbl str)) -> ValRes
     (cond ((or (fx< idx 0) (fx>= idx (len fa))) (ValErr (p/AM-ERR-VERIFY) (cat "invalid required entry: " lbl)))
@@ -643,7 +635,7 @@
                   (let* ((h8 (sub (sha256 desc) 0 8))
                          (fa (fill-fn-arities fns 0 (vec-make (len fns) 0)))
                          (ca (fill-ctor-arities types 0 (vec-make tcount (vec))))
-                         (vi (make-validx fa ca)))
+                         (vi (make-validx fa ca prof 0)))
                     (cond
                       ((not (equal desc (fe/mirmod-schema-desc mir)))
                        (ValErr (p/AM-ERR-VERIFY) "schema-desc mismatch with regenerated AMSD v1"))
@@ -661,7 +653,7 @@
                                   ((ValOk)
                                    (match (val-opt-entry fa (fe/mirmod-entry-render-row mir) 3 "render-row")
                                      ((ValErr c m) (ValErr c m))
-                                     ((ValOk) (validate-fns fns 0 vi prof))))))))))))))))))))))))
+                                     ((ValOk) (validate-fns fns 0 vi))))))))))))))))))))))))
   ;; ---------------------------------------------------------------------------
   ;; Direct & mutual struct cycle detection: strict O(T + E) iterative Tarjan SCC
   ;; ---------------------------------------------------------------------------
@@ -755,28 +747,28 @@
   ;; Convert ASCII byte to lowercase when A..Z.
   (def- lo-byte ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
   ;; Convert hyphen/underscore-delimited MIR name into PascalCase or camelCase.
-  (def- ident-loop ((s str) (i i64) (n i64) (cap-next bool) (first bool)
-                    (acc (list str))) -> str
-    (if (fx>= i n) (let ((out (bytes-concat (reverse acc)))) (if (fx= (len out) 0) (if cap-next "V" "v") out))
+  (def- ident-loop ((s str) (i i64) (n i64) (cap-next bool) (first bool) (sb !strbuf)) -> str
+    (if (fx>= i n) (if first (if cap-next "V" "v") (strbuf-to-str sb))
       (let ((b (byte s i)))
         (cond
           ((or (fx= b 45) (fx= b 95) (fx= b 47) (fx= b 46))
-           (ident-loop s (fx+ i 1) n (or cap-next (not first)) first acc))
+           (ident-loop s (fx+ i 1) n (or cap-next (not first)) first sb))
           ((ascii-alpha? b)
            (let ((ch (cond (cap-next (up-byte b)) (first (lo-byte b)) (t b))))
-             (ident-loop s (fx+ i 1) n nil nil (cons (bytes-byte ch) acc))))
+             (ident-loop s (fx+ i 1) n nil nil (strbuf-push-byte! sb ch))))
           ((and (fx>= b 48) (fx<= b 57))
-           (if first (ident-loop s (fx+ i 1) n nil nil (cons (bytes-byte b) (cons (if cap-next "N" "n") acc)))
-             (ident-loop s (fx+ i 1) n nil nil (cons (bytes-byte b) acc))))
-          ((fx= b 63) (ident-loop s (fx+ i 1) n t nil (cons "Q" acc)))
-          ((fx= b 33) (ident-loop s (fx+ i 1) n t nil (cons "Bang" acc)))
-          (t (ident-loop s (fx+ i 1) n t nil (cons (cat (if cap-next "X" "x") (str b)) acc)))))))
+           (ident-loop s (fx+ i 1) n nil nil
+             (strbuf-push-byte! (if first (strbuf-push-byte! sb (if cap-next 78 110)) sb) b)))
+          ((fx= b 63) (ident-loop s (fx+ i 1) n t nil (strbuf-push-byte! sb 81)))
+          ((fx= b 33) (ident-loop s (fx+ i 1) n t nil (strbuf-push-str! sb "Bang")))
+          (t (ident-loop s (fx+ i 1) n t nil
+               (strbuf-push-i64! (strbuf-push-byte! sb (if cap-next 88 120)) b)))))))
   ;; Convert a MIR name to a deterministic PascalCase identifier.
-  (def to-pascal-ident ((s str)) -> str (ident-loop s 0 (len s) t t nil))
+  (def to-pascal-ident ((s str)) -> str (ident-loop s 0 (len s) t t (strbuf-new (fx+ (len s) 1))))
   ;; Convert a MIR name to a deterministic camelCase identifier.
-  (def to-camel-ident ((s str)) -> str (ident-loop s 0 (len s) nil t nil))
-  ;; O(1) amortized identifier-allocation pool: used set plus per-base next-suffix cursor.
-  (struct NamePool (used (map str bool)) (next (map str i64)))
+  (def to-camel-ident ((s str)) -> str (ident-loop s 0 (len s) nil t (strbuf-new (fx+ (len s) 1))))
+  ;; O(1) amortized identifier-allocation pool: language, used set, and per-base next-suffix cursor.
+  (struct NamePool (for-swift bool) (used (map str bool)) (next (map str i64)))
   ;; Build an O(1) lookup set from a list of strings into acc.
   (def str-set-of ((xs (list str)) (acc (map str bool))) -> (map str bool)
     (if (null xs) acc (str-set-of (cdr xs) (put acc (car xs) t))))
@@ -785,20 +777,20 @@
     (if (null xs) acc (int-set-of (cdr xs) (put acc (car xs) t))))
   ;; Build an O(1) reserved-identifier pool for Swift or Kotlin plus extra scope names.
   (def reserved-name-pool ((extra (list str)) (for-swift bool)) -> NamePool
-    (make-namepool (str-set-of extra (str-set-of (if for-swift (swift-reserved-words) (kotlin-reserved-words)) (map)))
-                   (map)))
+    (make-namepool for-swift (str-set-of extra (map)) (map)))
   ;; Add extra reserved names to a NamePool without resetting suffix cursors.
   (def namepool-add ((extra (list str)) (pool NamePool)) -> NamePool
-    (make-namepool (str-set-of extra (namepool-used pool)) (namepool-next pool)))
+    (make-namepool (namepool-for-swift pool) (str-set-of extra (namepool-used pool)) (namepool-next pool)))
   ;; Advance from per-base cursor to first collision-free candidate `<base>`, `<base>_2`, ...
-  (def- alloc-unique-m-loop ((base str) (n i64) (used (map str bool)) (next (map str i64))) -> (pair str NamePool)
+  (def- alloc-unique-m-loop ((base str) (n i64) (for-swift bool) (used (map str bool)) (next (map str i64)))
+        -> (pair str NamePool)
     (let ((cand (if (fx= n 1) base (cat base "_" (str n)))))
-      (if (has used cand) (alloc-unique-m-loop base (fx+ n 1) used next)
-        (cons cand (make-namepool (put used cand t) (put next base (fx+ n 1)))))))
+      (if (or (has used cand) (reserved-word? cand for-swift)) (alloc-unique-m-loop base (fx+ n 1) for-swift used next)
+        (cons cand (make-namepool for-swift (put used cand t) (put next base (fx+ n 1)))))))
   ;; Allocate a deterministic, collision-free identifier in worst-case O(1) amortized time (<= 3T total probes).
   (def alloc-unique-name-m ((base str) (pool NamePool)) -> (pair str NamePool)
-    (let* ((used (namepool-used pool)) (next (namepool-next pool)) (start (get-or next base 1)))
-      (alloc-unique-m-loop base start used next)))
+    (let ((next (namepool-next pool)))
+      (alloc-unique-m-loop base (get-or next base 1) (namepool-for-swift pool) (namepool-used pool) next)))
   ;; ---------------------------------------------------------------------------
   ;; String & byte-array literal escaping helpers
   ;; ---------------------------------------------------------------------------
