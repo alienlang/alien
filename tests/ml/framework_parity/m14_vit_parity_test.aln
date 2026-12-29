@@ -16,10 +16,8 @@
 
 (import str :as s)
 (import sh :as sh)
-(import valgrind_support :as vgs)
 (import sjson :as j)
 (import ml.runtime :as rt)
-(import ml.runtime_build :as rb)
 (import ml.cuda_graph :as cg)
 (import ml.cuda_xform_ops :as xf)
 (import ml.cabi_harness :as ch)
@@ -508,159 +506,32 @@
                                                                       "0" "4" "0.000001" "0")))
       (print "[PASS] VIT_ADAMW bitwise, VIT_GEMM, malformed requests (alignment, overlap, grid bounds) rejected"))))
 
-;; Maps `uname -s`/`uname -m` to the freestanding Typed Alien-S object target, or nil when unsupported.
-(def- vit-mock-target () -> (? str) (!io !exec)
-  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-none")
-          ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64-none")
-          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-none")
-          (t nil))))
+;; Runs the split-K guard driver with C compiler cc in tmp, natively and under Valgrind Memcheck. vit_guard.aln builds it from
+;; the unmodified runtime and pins its last line and number of checks.
+(def- run-bf16-splitk-guard! ((cc (list str)) (alien str) (runner str) (tmp str)) -> bool (!io !exec)
+  (let ((r (sh/exec-timeout 1200 (list (cons "ALIEN_BIN" alien))
+             (append (list runner "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                           "tests/ml/whitebox_drivers/vit_guard.aln" tmp) cc) "")))
+    (check (cat "rt_vit_bf16_bad_splitk C-ABI guard test failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+           (and (fx= (at r 0) 0) (or (s/starts-with (at r 1) "[PASS] rt_vit_bf16_bad_splitk: all 22 ")
+                                     (s/starts-with (at r 1) "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: "))))
+    (print (s/trim-right (at r 1)))
+    t))
 
-;; Runs the compiled M14 split-K guard binary under Valgrind Memcheck ([SKIP] only when valgrind is absent).
-(def- run-bf16-splitk-guard-valgrind! ((bin str)) -> bool (!io !fs-ro !exec !try)
-  (let ((vg (ch/resolve-exe-path "valgrind")))
-    (if (null vg)
-      (progn (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard Valgrind: valgrind not found") t)
-      (let* ((vr (sh/exec-timeout 300 nil
-                   (vgs/valgrind-argv vg (sh/dirname bin)
-                     (list "--error-exitcode=99" "--leak-check=full"
-                           "--errors-for-leak-kinds=definite,indirect,possible" bin)) ""))
-             (vrc (at vr 0))
-             (vout (at vr 1))
-             (verr (at vr 2)))
-        (check (cat "rt_vit_bf16_bad_splitk C-ABI guard Valgrind failed (rc=" (str vrc) "): " verr)
-               (and (fx= vrc 0) (s/contains vout "[PASS] rt_vit_bf16_bad_splitk: all 22 ")))
-        (print "[PASS] rt_vit_bf16_bad_splitk C-ABI guard Valgrind: 0 errors, 0 leaks")
-        t))))
-
-;; C translation unit that hands the static runtime entry points and the mock leaves to the guard driver by
-;; index, with the clock hook, the shared RtCublasLt and every size and offset the driver needs. It holds no
-;; test logic: the callbacks, setup, cases and verdicts all live in the driver and the mock leaves.
-(def- vitg-table-src () -> str
-  (string-join
-    (list "#define ALIEN_ML_RT_LIBRARY 1"
-          "#pragma GCC diagnostic push"
-          "#pragma GCC diagnostic ignored \"-Wunused-function\""
-          "#include \"alien_ml_rt.c\""
-          "#pragma GCC diagnostic pop"
-          "#include \"vitm_mock.h\""
-          "_Static_assert(DT_F32 == 0 && DT_BF16 == 8 && RT_LT_ALGO_SPLITK_NUM == 2 && RT_LT_ALGO_REDUCTION_SCHEME == 3, \"abi\");"
-          "_Static_assert(sizeof(size_t) == 8 && sizeof(float) == 4 && offsetof(RtLtAlgo, data) == 0 && RT_MAX_SLOTS > 6, \"abi\");"
-          "static uint64_t vitg_words[2];"
-          "static struct RtCublasLt vitg_lt;"
-          "_Static_assert(_Generic(&rt_vit_bf16_bad_splitk, bool (*)(const struct RtCublasLt *lt, const RtLtAlgo *algo, RtDtype out_dt): 1, default: 0), \"rt_vit_bf16_bad_splitk signature\");"
-          "_Static_assert(_Generic(&rt_vit_gemm, bool (*)(RtState *st, char **toks, int ntoks, char *errcode, char *errbuf, size_t errsz): 1, default: 0), \"rt_vit_gemm signature\");"
-          "_Static_assert(_Generic(&rt_slot_handle, uint64_t (*)(const RtState *st, const RtSlot *s): 1, default: 0), \"rt_slot_handle signature\");"
-          "_Static_assert(_Generic(&rt_vit_gemm_time, float (*)(RtState *st, VtGemmEntry *e, const RtLtAlgo *algo, size_t algo_ws, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d, CUdeviceptr ws, CUevent ev0, CUevent ev1, int reps, float bail_ms, int64_t deadline, bool *timed_out): 1, default: 0), \"rt_vit_gemm_time signature\");"
-          "_Static_assert(_Generic(&rt_vit_retime_finalists, void (*)(RtState *st, VtGemmEntry *e, const RtLtAlgo *keep, const size_t *keep_ws, const float *keep_ms, int nkeep, CUdeviceptr a, CUdeviceptr b, CUdeviceptr d, CUdeviceptr ws, CUevent ev0, CUevent ev1, int64_t deadline, float *best): 1, default: 0), \"rt_vit_retime_finalists signature\");"
-          "_Static_assert(_Generic(&vitm_cfg, int64_t (*)(uint8_t *, int64_t, int64_t, uint32_t *, int64_t, uint64_t *): 1, default: 0), \"vitm_cfg signature\");"
-          "_Static_assert(_Generic(&vitm_clk, int64_t (*)(uint8_t *, int64_t): 1, default: 0), \"vitm_clk signature\");"
-          "_Static_assert(_Generic(&vitm_mm, int64_t (*)(uint8_t *, int64_t, const uint64_t *): 1, default: 0), \"vitm_mm signature\");"
-          "_Static_assert(_Generic(&vitm_rec, int64_t (*)(uint8_t *, int64_t): 1, default: 0), \"vitm_rec signature\");"
-          "_Static_assert(_Generic(&vitm_sync, int64_t (*)(uint8_t *, int64_t): 1, default: 0), \"vitm_sync signature\");"
-          "_Static_assert(_Generic(&vitm_elapsed, int64_t (*)(uint8_t *, int64_t, uint32_t *): 1, default: 0), \"vitm_elapsed signature\");"
-          "_Static_assert(_Generic(&((struct RtCublasLt *)0)->matmul, int (**)(struct cublasLtContext *, struct RtLtOpOpaque *, const void *, const void *, struct RtLtLayoutOpaque *, const void *, struct RtLtLayoutOpaque *, const void *, const void *, struct RtLtLayoutOpaque *, void *, struct RtLtLayoutOpaque *, const RtLtAlgo *, void *, unsigned long, struct CUstream_st *): 1, default: 0), \"matmul callback\");"
-          "_Static_assert(_Generic(&((struct RtCublasLt *)0)->algo_cfg_get, int (**)(const RtLtAlgo *, int, void *, unsigned long, unsigned long *): 1, default: 0), \"algo_cfg_get callback\");"
-          "_Static_assert(_Generic(&((CudaApi *)0)->cuEventRecord, int (**)(struct CUevent_st *, struct CUstream_st *): 1, default: 0), \"cuEventRecord callback\");"
-          "_Static_assert(_Generic(&((CudaApi *)0)->cuEventSynchronize, int (**)(struct CUevent_st *): 1, default: 0), \"cuEventSynchronize callback\");"
-          "_Static_assert(_Generic(&((CudaApi *)0)->cuEventElapsedTime, int (**)(float *, struct CUevent_st *, struct CUevent_st *): 1, default: 0), \"cuEventElapsedTime callback\");"
-          "_Static_assert(_Generic(&rt_vit_clock_fn, int64_t (**)(void): 1, default: 0), \"clock callback\");"
-          "_Static_assert(sizeof(((RtState *)0)->cublaslt) == 8 && sizeof(((CudaApi *)0)->is_capturing) == 1 && sizeof(((CudaApi *)0)->loaded) == 1 && sizeof(((CudaApi *)0)->cuEventRecord) == 8 && sizeof(((CudaApi *)0)->cuEventSynchronize) == 8 && sizeof(((CudaApi *)0)->cuEventElapsedTime) == 8 && sizeof(((struct RtCublasLt *)0)->algo_cfg_get) == 8 && sizeof(((struct RtCublasLt *)0)->matmul) == 8 && sizeof(((RtSlot *)0)->in_use) == 1 && sizeof(((RtSlot *)0)->gen) == 8 && sizeof(((RtSlot *)0)->is_cuda) == 1 && sizeof(((RtSlot *)0)->dtype) == 4 && sizeof(((RtSlot *)0)->numel) == 8 && sizeof(((RtSlot *)0)->nbytes) == 8 && sizeof(((RtSlot *)0)->dev_ptr) == 8 && sizeof(((VtGemmEntry *)0)->algo_ws) == 8, \"field widths the driver reads\");"
-          "_Static_assert(sizeof(((VtGemmEntry *)0)->algo) == sizeof(RtLtAlgo) && sizeof(rt_vit_clock_fn) == 8, \"algo and clock widths\");"
-          "_Static_assert(_Generic(&(((RtState *)0)->cublaslt), struct RtCublasLt * *: 1, default: 0), \"RtState.cublaslt type\");"
-          "_Static_assert(_Generic(&(((CudaApi *)0)->is_capturing), _Bool *: 1, default: 0), \"CudaApi.is_capturing type\");"
-          "_Static_assert(_Generic(&(((CudaApi *)0)->loaded), _Bool *: 1, default: 0), \"CudaApi.loaded type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->in_use), _Bool *: 1, default: 0), \"RtSlot.in_use type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->gen), uint64_t *: 1, default: 0), \"RtSlot.gen type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->is_cuda), _Bool *: 1, default: 0), \"RtSlot.is_cuda type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->dtype), RtDtype *: 1, default: 0), \"RtSlot.dtype type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->numel), int64_t *: 1, default: 0), \"RtSlot.numel type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->nbytes), size_t *: 1, default: 0), \"RtSlot.nbytes type\");"
-          "_Static_assert(_Generic(&(((RtSlot *)0)->dev_ptr), unsigned long long *: 1, default: 0), \"RtSlot.dev_ptr type\");"
-          "_Static_assert(_Generic(&(((VtGemmEntry *)0)->algo), RtLtAlgo *: 1, default: 0), \"VtGemmEntry.algo type\");"
-          "_Static_assert(_Generic(&(((VtGemmEntry *)0)->algo_ws), size_t *: 1, default: 0), \"VtGemmEntry.algo_ws type\");"
-          "typedef void (*vitg_fn)(void);"
-          "vitg_fn vitg_test_fn(int i);"
-          "vitg_fn vitg_test_fn(int i) {"
-          "    static const vitg_fn fns[] = {"
-          "        (vitg_fn)rt_vit_bf16_bad_splitk, (vitg_fn)rt_vit_gemm, (vitg_fn)rt_slot_handle,"
-          "        (vitg_fn)rt_vit_gemm_time, (vitg_fn)rt_vit_retime_finalists, (vitg_fn)vitm_cfg, (vitg_fn)vitm_clk,"
-          "        (vitg_fn)vitm_mm, (vitg_fn)vitm_rec, (vitg_fn)vitm_sync, (vitg_fn)vitm_elapsed};"
-          "    return fns[i];"
-          "}"
-          "void *const *vitg_test_vals(void);"
-          "void *const *vitg_test_vals(void) {"
-          "    static void *const vals[] = {(void *)&rt_vit_clock_fn, vitg_words, &vitg_lt};"
-          "    return vals;"
-          "}"
-          "const long long *vitg_test_consts(void);"
-          "const long long *vitg_test_consts(void) {"
-          "    static const long long ks[] = {"
-          "        (long long)sizeof(RtState), (long long)offsetof(RtState, cublaslt), (long long)(offsetof(RtState,"
-          "        cu) + offsetof(CudaApi, is_capturing)), (long long)(offsetof(RtState, cu) + offsetof(CudaApi, loaded)),"
-          "        (long long)(offsetof(RtState, cu) + offsetof(CudaApi, cuEventRecord)), (long long)(offsetof(RtState,"
-          "        cu) + offsetof(CudaApi, cuEventSynchronize)), (long long)(offsetof(RtState, cu) + offsetof(CudaApi,"
-          "        cuEventElapsedTime)), (long long)offsetof(RtState, slots), (long long)sizeof(struct RtCublasLt),"
-          "        (long long)offsetof(struct RtCublasLt, algo_cfg_get), (long long)offsetof(struct RtCublasLt, matmul),"
-          "        (long long)sizeof(RtSlot), (long long)offsetof(RtSlot, in_use), (long long)offsetof(RtSlot, gen),"
-          "        (long long)offsetof(RtSlot, is_cuda), (long long)offsetof(RtSlot, dtype), (long long)offsetof(RtSlot,"
-          "        numel), (long long)offsetof(RtSlot, nbytes), (long long)offsetof(RtSlot, dev_ptr),"
-          "        (long long)sizeof(VtGemmEntry), (long long)offsetof(VtGemmEntry, algo),"
-          "        (long long)offsetof(VtGemmEntry, algo_ws), (long long)sizeof(RtLtAlgo), DT_F32};"
-          "    return ks;"
-          "}"
-          "")
-    "\n"))
-
-;; Builds the Typed Alien-S mock object + header, the generated table, and the Pure-Alien C-ABI test, then runs it.
-(def- run-bf16-splitk-guard! ((cc-cmd (list str)) (alien str) (tgt str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((mock-o (sh/path-join tmp "vitm_mock.o"))
-         (mock-h (sh/path-join tmp "vitm_mock.h"))
-         (shim-c (sh/path-join tmp "vitg_table.c"))
-         (_tab (write-file shim-c (vitg-table-src)))
-         (bin (sh/path-join tmp "vitg_test"))
-         (w2f (rb/w2-leaf-flags "." tmp))
-         (ok (and (ch/run-step! "compile tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln"
-                                (list alien "--target" tgt "-O2" "--trap-mode" "inline" "--verify-ir" "--hidden"
-                                      "--file" "tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln" "--out-obj" mock-o
-                                      "--emit-header" mock-h))
-                  (ch/compile-and-link-cabi!
-                    cc-cmd alien "lib" shim-c (sh/path-join tmp "vitg_bridge.o")
-                    "tests/ml/ffi/shared_callers/m14_vit_bf16_splitk_guard_cabi_test.aln" (sh/path-join tmp "vitg_cabi.o") bin
-                    nil (list "-O2") nil nil
-                    (append (rb/cpu-leaf-defs) (list "-Iext/ml" (cat "-I" tmp)))
-                    (cons mock-o (rb/cpu-leaf-objs "."))
-                    (list "-pthread" "-ldl" "-lm")))))
-    (check "rt_vit_bf16_bad_splitk C-ABI guard build failed" ok)
-    (let* ((r (sh/exec-cmd (list bin) nil))
-           (rrc (at r 0))
-           (rout (at r 1)))
-      (check (cat "rt_vit_bf16_bad_splitk C-ABI guard test failed (rc=" (str rrc) "): " (at r 2))
-             (and (fx= rrc 0) (s/contains rout "[PASS] rt_vit_bf16_bad_splitk: all 22 ")))
-      (print (s/trim-right rout))
-      (run-bf16-splitk-guard-valgrind! bin))))
-
-;; Runs the GPU-free ViT split-K guard C-ABI test ([SKIP] only without alien, a C11 compiler, or a mock target).
-(def- check-bf16-splitk-guard-c! () -> any (!io !fs !fs-ro !exec !try)
-  (let ((cabi "tests/ml/ffi/shared_callers/m14_vit_bf16_splitk_guard_cabi_test.aln")
-        (alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
-        (tgt (vit-mock-target)))
-    (cond
-      ((null alien) (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: alien not found"))
-      ((null tgt) (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: no Typed Alien-S object target for host"))
-      ((not (and (sh/file-p cabi) (sh/file-p "tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln")))
-       (error (cat "M14 VIT FAIL: missing " cabi " or tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln")))
-      (t
-       (match (ch/resolve-cc-cmd "VIT_GUARD")
-         ((ch/CcErr msg) (error (cat "M14 VIT FAIL: " msg)))
-         ((ch/CcMissing reason)
-          (if (or (stringp (sh/getenv "VIT_GUARD_CC")) (stringp (sh/getenv "CC")))
-            (error (cat "M14 VIT FAIL: explicit compiler missing: " reason))
-            (print (cat "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: " reason))))
-         ((ch/CcOk cc-cmd)
-          (sh/with-temp-dir "m14_vit_bf16_splitk_guard_"
-            (lambda (tmp) (run-bf16-splitk-guard! cc-cmd alien tgt tmp)))))))))
+;; Runs the GPU-free ViT split-K guard C-ABI test ([SKIP] only without alien, a C11 compiler, or ELF objects).
+(def- check-bf16-splitk-guard! () -> any (!io !fs !fs-ro !exec !try)
+  (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien")) (runner (ch/find-tool "ALIEN_RUN" "build/alien-run" "alien-run")))
+    (if (or (null alien) (null runner))
+      (print "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: alien or alien-run not found")
+      (match (ch/resolve-cc-cmd "VIT_GUARD")
+        ((ch/CcErr msg) (error (cat "M14 VIT FAIL: " msg)))
+        ((ch/CcMissing reason)
+         (if (or (stringp (sh/getenv "VIT_GUARD_CC")) (stringp (sh/getenv "CC")))
+           (error (cat "M14 VIT FAIL: explicit compiler missing: " reason))
+           (print (cat "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: " reason))))
+        ((ch/CcOk cc-cmd)
+         (sh/with-temp-dir "m14_vit_bf16_splitk_guard_"
+           (lambda (tmp) (run-bf16-splitk-guard! cc-cmd (str alien) (str runner) tmp))))))))
 
 ;; Checks that stderr contains `[VIT_SPLITK_PROOF] M=16 N=16 K=<k> splitK=<sk>=2.. red=2`.
 (def- verify-splitk-proof-line ((err str) (k-dim i64)) -> str
@@ -840,7 +711,7 @@
         0)
       (progn
         (check-max-diff-nan!)
-        (check-bf16-splitk-guard-c!)
+        (check-bf16-splitk-guard!)
         (let ((dev (equal (argv-opt args "--skip-scorecard" "0") "1")))
           (check-hygiene (append (list "bench/ml/a100/bench_a100_vit_models.py" "bench/ml/a100/bench_a100_vit_models.aln"
                                        "tests/ml/framework_parity/m14_vit_parity_test.aln" "ext/ml/rt_cuda_vit_fused.h")

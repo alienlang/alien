@@ -1,0 +1,36 @@
+;;; Builds and runs the ViT split-K guard driver of framework_parity/m14_vit_parity_test.aln against the unmodified runtime.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers vit_guard.aln <directory>
+;;;        <C compiler and its first arguments>...
+
+(import sh :as sh)
+(import ml.runtime_build :as rb)
+(import whitebox_build :as wb)
+
+;; What the driver uses of the runtime.
+(def- names () -> wb/Names
+  (wb/make-Names (list "RtState" "RtSlot" "struct RtCublasLt" "VtGemmEntry" "RtLtAlgo")
+                 (list "DT_F32" "DT_BF16" "RT_LT_ALGO_SPLITK_NUM" "RT_LT_ALGO_REDUCTION_SCHEME")
+                 (list "rt_vit_bf16_bad_splitk" "rt_vit_gemm" "rt_slot_handle" "rt_vit_gemm_time" "rt_vit_retime_finalists")
+                 (list "rt_vit_clock_fn")))
+
+;; The driver's last line. It pins the number of checks.
+(def- want () -> str
+  (cat "[PASS] rt_vit_bf16_bad_splitk: all 22 fail-closed, cublaslt-preserve, incumbent, deadline & "
+       "FP32-epilogue cases verified, checks=1337"))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (nth 1 (sys-argv))) (cc (cddr (sys-argv)))
+         (src "tests/ml/ffi/shared_callers/m14_vit_bf16_splitk_guard_cabi_test.aln") (missing (wb/missing-tool)))
+    (if (stringp missing)
+      (print (cat "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard test: " missing))
+      (let* ((leaves (append (rb/cpu-leaf-defs) (rb/cpu-leaf-objs ".")))
+             (_c (wb/compile-all! (wb/compile-jobs "ext/ml/alien_ml_rt.c" dir "vitg" cc (list "-O0") leaves)))
+             (mock (wb/object! dir "vitm_mock" "tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln"
+                     (list "--alien-s" "--verify-ir")))
+             (exe (wb/link-driver! dir "vitg" cc cc (cons mock leaves) (names) src nil)))
+        (print (wb/run! nil (list exe) (want)))
+        (print (if (wb/memcheck! dir (list exe) (want))
+                 "[PASS] rt_vit_bf16_bad_splitk C-ABI guard Valgrind: 0 errors, 0 leaks"
+                 "[SKIP] rt_vit_bf16_bad_splitk C-ABI guard Valgrind: valgrind not found"))))
+    0))

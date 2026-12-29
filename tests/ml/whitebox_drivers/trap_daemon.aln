@@ -1,0 +1,15 @@
+;;; Builds an ML daemon that traps invalid operations, overflow and division by zero (fp_trap_main.als).
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers trap_daemon.aln <directory> <output>
+;;;        <C compiler, its flags, the runtime's source and its leaf objects>...
+
+(import whitebox_build :as wb)
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((av (cdr (sys-argv)))
+         (entry (wb/leaf! (nth 0 av) "fp_trap_main" "tests/ml/whitebox_drivers/fp_trap_main.als"
+                  "feclearexcept:1,fetestexcept:1,feenableexcept:1,daemon_main:2")))
+    (wb/must! "build the trapping daemon"
+      (append (cddr av) (append entry (list "-Dmain=daemon_main" "-Wl,--defsym=main=trap_main" "-o" (nth 1 av)
+                                            "-pthread" "-ldl" "-lm"))))
+    0))

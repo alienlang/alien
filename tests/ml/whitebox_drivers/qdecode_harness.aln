@@ -1,0 +1,119 @@
+;;; Builds and runs the two native drivers of m14_qdecode_hardening_test.aln against the runtime source: the white-box driver
+;;; ffi/m14_qdecode_hardening_cabi_test.aln, and ffi/shared_callers/m14_qdecode_ffi_leak_cabi_test.aln, which uses the public C ABI.
+;;; Both run from an ordinary build, alone and under Memcheck, and from a build with ASan, LeakSanitizer and UBSan.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers qdecode_harness.aln <directory>
+;;;        <C compiler> <C compiler with sanitizers, or "">
+
+(import sh :as sh)
+(import ml.runtime_build :as rb)
+(import whitebox_build :as wb)
+
+;; What the white-box driver uses of the runtime: see ffi/qdecode_runtime.aln.
+(def- names () -> wb/Names
+  (wb/make-names
+    (list "RtState" "RtCompiledPlan" "RtPlanOp" "RtQdFastCtx" "RtQdLlamaSpec" "RtQdPackTask" "RtOsChan" "RtOsRec"
+          "RtCudaSamplingCtx" "RtDcnProdCtx" "RtDistGraph" "RtCgPatch" "RtEtbeDeltaSlot" "RtStWriterRec" "struct stat")
+    (list "DT_F16" "DT_F32" "DT_F64" "DT_I32" "DT_I64" "DT_U8" "FE_DIVBYZERO" "FE_INVALID" "FE_OVERFLOW" "MAP_PRIVATE"
+          "O_CLOEXEC" "O_CREAT" "O_DIRECTORY" "O_RDONLY" "O_RDWR" "O_TRUNC" "POP_CAST" "POP_CONCAT2" "POP_COPY_STRIDED"
+          "POP_EW_BINARY" "POP_EW_TERNARY" "POP_EW_UNARY" "POP_FILL" "POP_GATHER" "POP_GEMM" "POP_PAGED_ATTN_APPEND"
+          "POP_QGEMM" "POP_REDUCE_AXIS" "PROT_READ" "REF_HANDLE" "REF_INPUT" "REF_REG" "RT_HANDLE_GEN_MASK" "RT_OS_T_HOST"
+          "RT_QD_HAVE_AVX2" "RT_QD_HAVE_VNNI512" "RT_QD_NR" "RT_QD_Q8_0" "RT_QD_TIER_AVX2" "RT_QD_TIER_SCALAR"
+          "RT_QD_TIER_VNNI512" "S_IFLNK" "S_IFMT" "S_IFREG")
+    (list "rt_alloc_slot" "rt_alloc_slot_ex" "rt_cg_alloc_log_note" "rt_cgp_grow_sites" "rt_cgp_new_node" "rt_cgraph_add_ref"
+          "rt_cgraph_pin" "rt_cgraph_reserve_owned" "rt_dcn_grave_reserve" "rt_dg_push_marks" "rt_etbe_write_slot"
+          "rt_flx_png_encode" "rt_free_slot_idx" "rt_handle_slot" "rt_host_pool_drain" "rt_llama3_conf_value"
+          "rt_lookup_handle" "rt_omni_parse_wav" "rt_op_llama_spec_run" "rt_op_llama_verify_f32" "rt_os_open"
+          "rt_pool_destroy" "rt_pool_init" "rt_pool_run" "rt_qd_alloc_panels" "rt_qd_exact_f32_probe" "rt_qd_match_llama_plan"
+          "rt_qd_op_gather" "rt_qd_op_pack" "rt_qd_op_pack_file" "rt_qd_op_quantize" "rt_qd_pack_mapped_fd"
+          "rt_qd_pack_worker" "rt_qd_panel_block_bytes" "rt_qd_qgemm" "rt_qd_quant_row" "rt_qd_quantize_row_ref"
+          "rt_qd_scratch_free" "rt_qd_tier" "rt_sha256_file" "rt_sigbus_init" "rt_smp_grave_reserve" "rt_vd_gif_encode"
+          "rt_verify_cached_so")
+    (list "rt_qd_llama_fast_worker")))
+
+;; One build: its directory and compiler, the flags of its code, and the sanitizer flags among them, which a link needs too.
+(struct Build (dir str) (cc str) (flags (list str)) (san (list str)))
+
+;; The ordinary build. Memcheck knows no AVX-512, so it has the baseline ISA.
+(def- plain-build ((dir str) (cc str)) -> Build (make-build (sh/path-join dir "plain") cc (list "-O1" "-g") nil))
+;; The sanitized build, with every ISA of this host.
+(def- san-build ((dir str) (cc str)) -> Build
+  (let ((san (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
+    (make-build (sh/path-join dir "san") cc (append (list "-O1" "-g" "-march=native") san) san)))
+;; The compiler with the flags for a link.
+(def- link-cc ((b Build)) -> (list str) (append (list (build-cc b) "-O1" "-g") (build-san b)))
+
+;; The builds of a run, the ordinary one first.
+(def- builds ((dir str) (plain str) (san str)) -> (list Build)
+  (cons (plain-build dir plain) (if (equal san "") nil (list (san-build dir san)))))
+
+;; The leaf objects and their flags: for the runtime library alone, and for all of the runtime.
+(def- lib-leaves ((dir str)) -> (list str) !exec
+  (wb/must! "compile freestanding rt_lib leaves"
+    (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" dir))
+  (list (sh/path-join dir "rt_dlpack_leaves.o") (sh/path-join dir "rt_dw_stream_leaves.o")))
+(def- runtime-leaves ((dir str)) -> (list str) (!fs !fs-ro !exec)
+  (let ((r (rb/emit-ptx-overlays-into "." dir "w2+w4")))
+    (if (eq (car r) 'ok) (cdr (cdr (rb/with-cpu-leaves (append (list "cc" "ext/ml/alien_ml_rt.c") (cdr r)))))
+      (error (cat "build W2+W4 leaves: " (str (cdr r)))))))
+
+;; Compiler commands of build b: the runtime library, and the runtime with its static functions kept. The sanitized white-box
+;; build also checks float casts.
+(def- commands ((b Build) (leaves (list str))) -> (list any) !exec
+  (let* ((cc (list (build-cc b))) (dir (build-dir b)) (casts (if (null (build-san b)) nil (list "-fsanitize=float-cast-overflow")))
+         (lib (append (wb/pick nil leaves) (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" (sh/path-join dir "lib.o")))))
+    (cons (append cc (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml") (append (build-flags b) lib)))
+          (wb/compile-jobs "ext/ml/alien_ml_rt.c" dir "whitebox" cc (append (wb/kept-static cc) (append (build-flags b) casts))
+                           leaves))))
+(def- all-commands ((bs (list Build)) (leaves (list str))) -> (list any) !exec
+  (if (null bs) nil (append (commands (car bs) leaves) (all-commands (cdr bs) leaves))))
+
+;; Links the driver of the public C ABI, whose objects and flags are the first ones, with the library of build b.
+(def- link-leak! ((b Build) (driver (list str)) (leaves (list str))) -> str !exec
+  (let* ((exe (sh/path-join (build-dir b) "qd_ffi_leak"))
+         (rest (list "-Wl,--defsym=worker_rpc=alien_ml_ffi_rpc" "-o" exe "-pthread" "-ldl" "-lm")))
+    (wb/must! "link qd_ffi_leak"
+      (append (link-cc b) (append driver (cons (sh/path-join (build-dir b) "lib.o") (append (wb/pick t leaves) rest)))))
+    exe))
+
+;; Runs both ordinary programs under Memcheck.
+(def- memcheck-both! ((dir str) (hard str) (leak str)) -> str (!io !fs-ro !exec)
+  (if (and (wb/memcheck! dir (list leak) "M14_QD_FFI_LEAK_OK")
+           (wb/memcheck! dir (list hard) "M14_QD_HARDEN_C_OK"))
+    (cat "[PASS] valgrind Memcheck m14_qdecode_ffi_leak_cabi_test: 0 errors, 0 leaks\n"
+         "[PASS] valgrind Memcheck m14_qdecode_hardening_cabi_test: 0 errors, 0 leaks")
+    "[SKIP] Memcheck of the qdecode drivers: valgrind not found"))
+
+;; Links and runs both drivers of build b. The ordinary ones run again under Memcheck.
+(def- run-build! ((b Build) (leak-driver (list str)) (leaves (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir (build-dir b)) (leak (link-leak! b leak-driver leaves))
+         (hard (wb/link-driver! dir "whitebox" (list (build-cc b)) (link-cc b) leaves (names)
+                 "tests/ml/ffi/m14_qdecode_hardening_cabi_test.aln" nil))
+         (env (list (cons "ASAN_OPTIONS" "detect_leaks=1") (cons "UBSAN_OPTIONS" "print_stacktrace=1"))))
+    (wb/run! env (list hard) "M14_QD_HARDEN_C_OK")
+    (wb/run! env (list leak) "M14_QD_FFI_LEAK_OK")
+    (print (if (null (build-san b)) (memcheck-both! dir hard leak)
+             (cat "[PASS] native drivers (" (sh/basename (build-cc b)) ", ASan + UBSan + FP traps): zero / infinite fp16 scales, "
+                  "NaN rows, rne saturation, INT64_MAX extents, session-owned QGEMM scratch (LeakSanitizer)")))
+    t))
+(def- run-builds! ((bs (list Build)) (leak-driver (list str)) (leaves (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null bs) t (progn (run-build! (car bs) leak-driver leaves) (run-builds! (cdr bs) leak-driver leaves))))
+
+;; Makes the directory of each build.
+(def- make-dirs! ((bs (list Build))) -> bool (!fs !fs-ro !exec)
+  (if (null bs) t (progn (sh/mkdir-p (build-dir (car bs))) (make-dirs! (cdr bs)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((dir (nth 1 (sys-argv))) (plain (nth 2 (sys-argv))) (san (nth 3 (sys-argv))) (missing (wb/missing-tool)))
+    (if (stringp missing)
+      (print (cat "[SKIP] m14 qdecode native drivers: " missing))
+      (let ((bs (builds dir plain san)) (leaves (runtime-leaves dir)) (lib (lib-leaves dir)))
+        (make-dirs! bs)
+        (wb/compile-all! (all-commands bs leaves))
+        (run-builds! bs
+          (cons (wb/object! dir "leak_driver" "tests/ml/ffi/shared_callers/m14_qdecode_ffi_leak_cabi_test.aln"
+                  (list "--lib-dir" "lib"))
+                (append (wb/leaf! dir "rpc_thread" "tests/ml/whitebox_drivers/rpc_thread.als"
+                          "pthread_create:4,pthread_join:2,worker_rpc:6") lib))
+          leaves)))
+    0))

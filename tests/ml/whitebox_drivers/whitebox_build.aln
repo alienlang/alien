@@ -1,0 +1,130 @@
+;;; Links pure Alien drivers with the unmodified source of the ML runtime and publishes the static functions that
+;;; they call. Struct layouts, constants and function types come from the DWARF 4 and the macros of that same build, through the
+;;; generators of cuda_leaves/w50_pure_drivers, so no C is written for a driver.
+;;; Needs --lib-dir tests/ml/ffi and --lib-dir tests/ml/w31_pure_drivers.
+
+(module whitebox_build
+  (import sh :as sh)
+  (import str :as s)
+  (import dwarf_reader :as d)
+  (import c_macros :as m)
+  (import valgrind_support :as vgs)
+  (import cuda_leaves.w50_pure_drivers.driver_build :as db)
+  (import cuda_leaves.w50_pure_drivers.c_bindings :as b)
+  (export Names make-names must! missing-tool pick kept-static compile-jobs compile-all! link-driver! object! leaf! run! memcheck!)
+
+  ;; What a driver uses of the runtime: structs with their members, constants, static functions that it calls, and other
+  ;; static symbols whose address it takes.
+  (struct Names (structs (list str)) (constants (list str)) (functions (list str)) (symbols (list str)))
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Why this host cannot publish a static function, for a [SKIP] line, or nil. That takes objcopy or llvm-objcopy, and no
+  ;; Mach-O object. An OBJCOPY that is set but cannot run is an error.
+  (def missing-tool () -> (? str) (!fs-ro !exec !try)
+    (let ((why (db/missing-tool)))
+      (if (equal why "objcopy not found") "objcopy or llvm-objcopy not found" why)))
+
+  ;; The object files of a compiler command, or its -D and -I flags.
+  (def pick ((objects bool) (argv (list str))) -> (list str)
+    (cond ((null argv) nil)
+          ((if objects (s/ends-with (car argv) ".o")
+             (or (s/starts-with (car argv) "-D") (s/starts-with (car argv) "-I")))
+           (cons (car argv) (pick objects (cdr argv))))
+          (t (pick objects (cdr argv)))))
+
+  ;; Flags that keep every static function callable in an optimized build; -O0 needs none of them. Clang drops or fixes an
+  ;; argument only when it sees every call, which ends when the function's address is taken, and -finstrument-functions takes
+  ;; each one. The hooks that it calls are linked to a leaf that returns. GCC has an option for each of these changes.
+  (def kept-static ((cc (list str))) -> (list str) !exec
+    (if (s/contains (must! "compiler version" (append cc (list "--version"))) "clang")
+      (list "-fno-inline" "-finstrument-functions")
+      (cdr (db/whole-functions cc))))
+
+  ;; Command that compiles runtime source src to obj with compiler cc, or lists its macros in obj when macros is true.
+  (def- runtime-argv ((src str) (cc (list str)) (flags (list str)) (leaves (list str)) (macros bool) (obj str)) -> (list str)
+    (db/runtime-argv src cc
+      (append (list "-gdwarf-4" "-fno-eliminate-unused-debug-types") flags)
+      (pick nil leaves) (if macros (list "-E" "-dM") (list "-c")) obj))
+
+  ;; The commands that link-driver! needs for runtime source src: its object dir/tag.o and its macros dir/tag.macros. They can
+  ;; run at once.
+  (def compile-jobs ((src str) (dir str) (tag str) (cc (list str)) (flags (list str)) (leaves (list str))) -> (list any)
+    (list (runtime-argv src cc flags leaves nil (sh/path-join dir (cat tag ".o")))
+          (runtime-argv src cc flags leaves t (sh/path-join dir (cat tag ".macros")))))
+
+  ;; Runs the compiler commands, whose last word is the output, at the same time. A sanitized build of the runtime can take
+  ;; minutes.
+  (def compile-all! ((cmds (list any))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (each-ok (sh/run-parallel (len cmds) (jobs cmds))))
+  (def- jobs ((cmds (list any))) -> (list any)
+    (if (null cmds) nil (cons (vec (car (reverse (car cmds))) (car cmds) nil nil 1800) (jobs (cdr cmds)))))
+  ;; Fails on the first job that did not end with status 0.
+  (def- each-ok ((rs (list any))) -> bool
+    (cond ((null rs) t) ((fx= (at (car rs) 1) 0) (each-ok (cdr rs)))
+          (t (error (cat "build " (str (at (car rs) 0)) ": " (str (at (car rs) 2)) (str (at (car rs) 3)))))))
+
+  ;; Compiles Alien source src to dir/name.o with extra flags.
+  (def object! ((dir str) (name str) (src str) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (must! (cat "compile " src)
+        (append (list (db/alien-bin) "--target" (db/target!) "-O2") (append flags (list "--file" src "--out-obj" obj))))
+      obj))
+
+  ;; Compiles the Typed Alien-S file src, which calls the C functions imports, each as name:arguments. Returns the object and
+  ;; the linker flags that define the signature symbols of these calls, because no C function has one.
+  (def leaf! ((dir str) (name str) (src str) (imports str)) -> (list str) !exec
+    (let ((obj (object! dir name src (list "--allow-fp-simd" "--verify-ir" "--allow-extern-leaf" imports))))
+      (cons obj (signatures (s/split-ws (must! "nm" (list "nm" "-u" obj)))))))
+  (def- signatures ((words (list str))) -> (list str)
+    (cond ((null words) nil)
+          ((s/starts-with (car words) "xa_leafsig_") (cons (cat "-Wl,--defsym=" (car words) "=0") (signatures (cdr words))))
+          (t (signatures (cdr words)))))
+
+  ;; Writes the module of the runtime dir/tag.o that binds names. The DWARF reader needs final offsets, so the object is linked
+  ;; first, with what the driver defines still missing. That program never runs.
+  (def- bind! ((dir str) (tag str) (cc (list str)) (leaves (list str)) (names Names)) -> bool (!fs !fs-ro !exec !try)
+    (let* ((at-dir (lambda ((ext str)) -> str (sh/path-join dir (cat tag ext)))) (image (at-dir ".image")))
+      (must! "link for debug information"
+        (append cc (cons (at-dir ".o") (append (pick t leaves)
+                                               (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image)))))
+      (write-file (sh/path-join dir "w50_c.aln")
+        (b/runtime-source (d/dwarf-new (d/load-image image)) (m/read-macros (s/split-lines (read-file (at-dir ".macros"))) (map))
+                          (db/target!) (Names-structs names) (Names-constants names) (Names-functions names)))
+      t))
+
+  ;; Links driver src with the runtime of compile-jobs, its leaf objects and the Typed Alien-S files als. link-cc is the
+  ;; compiler with the flags that the link needs. Returns the program.
+  (def link-driver! ((dir str) (tag str) (cc (list str)) (link-cc (list str)) (leaves (list str)) (names Names) (src str)
+                     (als (list str))) -> str (!fs !fs-ro !exec !try)
+    (let* ((exposed (db/expose! (sh/path-join dir (cat tag ".o")) (append (Names-functions names) (Names-symbols names))))
+           (hooks (list "-Wl,--defsym=__cyg_profile_func_enter=trace_nothing" "-Wl,--defsym=__cyg_profile_func_exit=trace_nothing"))
+           (_b (bind! dir tag cc leaves names)))
+      (car (db/build-driver! dir link-cc src (cons "tests/ml/whitebox_drivers/trace_nothing.als" als)
+             (append (pick t leaves) hooks) (list (list tag exposed))))))
+
+  ;; Fails unless r ended with status 0 and want is its last line. Returns that line.
+  (def- expect! ((what str) (r (vec any)) (want str)) -> str
+    (let ((out (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (equal (car (reverse (s/split-lines out))) want)) want
+        (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))))))
+
+  ;; Runs argv with extra environment env. Its last line must be want.
+  (def run! ((env (list (pair str str))) (argv (list str)) (want str)) -> str !exec
+    (expect! (car argv) (sh/exec-timeout 900 env argv "") want))
+
+  ;; Runs argv under Memcheck: no error, no block that is definitely, indirectly or possibly lost, and want as its last line.
+  ;; A block that is still reachable at the end is no leak: the runtime library of UBSan keeps some. False without Valgrind.
+  (def memcheck! ((dir str) (argv (list str)) (want str)) -> bool (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (stringp (expect! (cat "Valgrind " (car argv))
+                   (sh/exec-timeout 900 nil
+                     (vgs/valgrind-argv (str vg) dir
+                       (append (list "--quiet" "--error-exitcode=99" "--leak-check=full"
+                                     "--show-leak-kinds=definite,indirect,possible"
+                                     "--errors-for-leak-kinds=definite,indirect,possible") argv)) "")
+                   want))))))

@@ -1,0 +1,349 @@
+;;; The runtime as m14_qdecode_hardening_cabi_test.aln uses it: one isolated session, calls of static functions with their result
+;;; and error buffers, and constructors for private records. Functions, struct layouts and constants come from the module w50_c,
+;;; which whitebox_drivers/qdecode_harness.aln writes from the debug information of the runtime under test.
+
+(module qdecode_runtime
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import w50_c :as rt)
+  (export check-abi! init tags-kept? finish traps avx2 vnni quant ref-row rne panels panel-bytes nr active reset code message
+          last-error output slot
+          drop-slot slot-ptr numel dtype pool pack quantize gemm gather verify-cpu spec probe png gif conf sha-file cached
+          os-open dir-fd file-kind open-rw map-ro smp dcn marks sites node graph pin add-ref owned log-note header wav delta
+          pack-file mapped bus-init worker new-spec fast ops-new op operand set-type dim stride param matches)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-aligned "aligned_alloc" ((align u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-enable "feenableexcept" ((mask i32)) -> i32)
+  (extern-c c-disable "fedisableexcept" ((mask i32)) -> i32)
+  (extern-c qd-rne "qd_as_rne" ((bits i64)) -> i64)
+  (extern-c emit-header "st_as_writer_emit_header"
+    ((rec c-ptr) (rn i64) (data c-ptr) (dn i64) (h c-ptr) (cap i64)) -> i64)
+
+  (extern-c c-open "open" ((p c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-lstat "lstat" ((p c-str) (sb c-ptr)) -> i32)
+  (extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+
+  ;; A zeroed block of n bytes that the driver or the runtime frees.
+  (def- zeroed ((n i64)) -> int !ffi (let ((p (c-calloc 1 n))) (if (= p 0) (error "calloc") p)))
+  ;; Runs f on a zeroed block of n bytes and frees it.
+  (def- with-zeroed ((n i64) (f (fn (int) any !ffi))) -> any !ffi (let* ((p (zeroed n)) (r (f p))) (c-free p) r))
+
+  ;; One isolated state per process: the session, and the result handle, error code and message of the last call. These are
+  ;; heap addresses, which may have a tag in their top byte, so they are read without a sign.
+  (def- st () -> int !ffi (k/address 0))
+  (def- out () -> int !ffi (k/address 1))
+  (def- code-ptr () -> int !ffi (k/address 2))
+  (def- msg-ptr () -> int !ffi (k/address 3))
+  (def- state () -> (list int) !ffi (list (st) (out) (code-ptr) (msg-ptr)))
+  ;; Keeps the four addresses ps as that state.
+  (def- keep! ((ps (list int))) -> any !ffi
+    (k/tally! 0 (nth 0 ps))
+    (k/tally! 1 (nth 1 ps))
+    (k/tally! 2 (nth 2 ps))
+    (k/tally! 3 (nth 3 ps)))
+  ;; Address p with the ARM64 heap tag 0xb4 in its top byte.
+  (def- tagged ((p int)) -> int (+ (mod p 72057594037927936) (u64-shl 180 56)))
+  ;; Whether the state comes back unchanged when a heap with tagged addresses made it. Nothing here follows a tagged address, so
+  ;; this holds on every host.
+  (def tags-kept? () -> bool !ffi
+    (let* ((was (state)) (want (map-tagged was)) (_k (keep! want)) (got (state)))
+      (keep! was)
+      (and (equal got want) (equal (state) was))))
+  (def- map-tagged ((ps (list int))) -> (list int) (if (null ps) nil (cons (tagged (car ps)) (map-tagged (cdr ps)))))
+
+  (def- msg-size () -> i64 256)
+  (def- slot-of ((h int)) -> int !ffi (rt/rt_lookup_handle (st) h))
+  (def slot-ptr ((h int)) -> int !ffi (let ((s (slot-of h))) (if (= s 0) 0 (c/get s "RtSlot.host_ptr"))))
+  (def numel ((h int)) -> int !ffi (c/get (slot-of h) "RtSlot.numel"))
+  (def dtype ((h int)) -> i64 !ffi (c/get (slot-of h) "RtSlot.dtype"))
+
+  ;; The numbers that the driver spells out: tiers, data types and tags of plan operands.
+  (def check-abi! () -> bool
+    (equal (list (c/enum "RT_QD_TIER_SCALAR") (c/enum "RT_QD_TIER_AVX2") (c/enum "RT_QD_TIER_VNNI512") (c/enum "RT_QD_Q8_0")
+                 (c/enum "REF_REG") (c/enum "REF_INPUT") (c/enum "REF_HANDLE") (c/enum "DT_F32") (c/enum "DT_F64") (c/enum "DT_I32")
+                 (c/enum "DT_I64") (c/enum "DT_F16") (c/enum "DT_U8"))
+           (list 0 1 2 1 1 2 3 0 1 2 4 7 9)))
+
+  ;; Opens the session with a seed for its handles.
+  (def init ((seed i64)) -> i64 !ffi
+    (keep! (list (c/fill! (zeroed (c/size "RtState")) "RtState" "dir_fd" -1 "lock_fd" -1
+                          "handle_seed" (u64-and seed (c/enum "RT_HANDLE_GEN_MASK")))
+                 (zeroed 8) (zeroed 64) (zeroed (msg-size))))
+    (reset)
+    1)
+  ;; Closes it as the daemon does.
+  (def finish () -> any !ffi
+    (rt/rt_qd_scratch_free (st))
+    (rt/rt_host_pool_drain (st))
+    (rt/rt_pool_destroy (c/at (st) "RtState.pool"))
+    (c-free (st))
+    (c-free (out))
+    (c-free (code-ptr))
+    (c-free (msg-ptr)))
+
+  ;; Turns traps for invalid operations, overflow and division by zero on or off. Negative on failure.
+  (def traps ((on i64)) -> i64 !ffi
+    (let ((mask (fx+ (c/enum "FE_INVALID") (fx+ (c/enum "FE_OVERFLOW") (c/enum "FE_DIVBYZERO")))))
+      (if (fx= on 0) (c-disable mask) (c-enable mask))))
+
+  (def- truth ((b bool)) -> i64 (if b 1 0))
+  (def avx2 () -> i64 (c/enum "RT_QD_HAVE_AVX2"))
+  (def vnni () -> i64 (c/enum "RT_QD_HAVE_VNNI512"))
+  (def nr () -> i64 (c/enum "RT_QD_NR"))
+  (def quant ((x int) (n i64) (bias i64) (q int) (d int) (c int) (tier i64)) -> i64 !ffi
+    (truth (rt/rt_qd_quant_row x n bias q d c tier)))
+  (def ref-row ((fmt i64) (x int) (n i64) (raw int)) -> i64 !ffi (truth (rt/rt_qd_quantize_row_ref fmt x n raw)))
+  (def rne ((bits i64)) -> i64 !ffi (k/signed32 (qd-rne bits)))
+  (def panels ((n int)) -> i64 !ffi (rt/rt_qd_alloc_panels n))
+  (def panel-bytes ((fmt i64)) -> i64 !ffi (rt/rt_qd_panel_block_bytes fmt))
+  (def active () -> int !ffi (c/get (st) "RtState.active_handles"))
+  (def output () -> int !ffi (ffi-read-u64 (out) 0))
+  ;; Forgets the last result, so that a negative case cannot pass on an earlier error. The text buffers get no terminator:
+  ;; they are full of 0xa5 and 0xda in turn, so a text is only there when the runtime wrote all of it.
+  (def reset () -> any !ffi
+    (let ((byte (if (= (k/tally 4) 165) 218 165)))
+      (k/tally! 4 byte)
+      (k/fill-byte! (code-ptr) byte 64)
+      (k/fill-byte! (msg-ptr) byte (msg-size))
+      (ffi-write-u64 (out) 0 0)))
+
+  ;; The text in the n bytes at p, or nil when no terminator ends it there.
+  (def- ended ((p int) (n i64)) -> (? str) !ffi
+    (let* ((s (ffi-read-str p n)) (z (bytes-find-byte s 0 0))) (if (fx< z 0) nil (sub s 0 z))))
+  ;; That text of the last call, named what. Without its terminator it is an error, not an empty text.
+  (def- text-at ((what str) (p int) (n i64)) -> str !ffi
+    (let ((s (ended p n))) (if (null s) (error (cat "qdecode driver: no terminator in the error " what)) s)))
+  ;; Error code and message of the last call, which must have written both.
+  (def code () -> str !ffi (text-at "code" (code-ptr) 64))
+  (def message () -> str !ffi (text-at "message" (msg-ptr) (msg-size)))
+  ;; Both for the report of a failed check, which may come after a call that wrote neither.
+  (def last-error () -> str !ffi
+    (let ((c (ended (code-ptr) 64)) (m (ended (msg-ptr) (msg-size))))
+      (cat (if (null c) "(no code)" c) " " (if (null m) "(no message)" m))))
+
+  ;; Allocates n elements of type dt, plain or through the allocator that need not clear them. The handle, or 0.
+  (def slot ((dt i64) (n i64) (plain i64)) -> int !ffi
+    (with-zeroed 8
+      (lambda ((h int)) -> any
+        (let ((rc (if (fx= plain 0) (rt/rt_alloc_slot_ex (st) dt n nil h (msg-ptr) (msg-size))
+                      (rt/rt_alloc_slot (st) dt n h (msg-ptr) (msg-size)))))
+          (if (fx< rc 0) 0 (ffi-read-u64 h 0))))))
+  (def drop-slot ((h int)) -> any !ffi (rt/rt_free_slot_idx (st) (rt/rt_handle_slot h)))
+  ;; Makes slot h a KV pool of this geometry.
+  (def pool ((h int) (blocks i64) (heads i64) (bs i64) (hd i64)) -> any !ffi
+    (c/fill! (slot-of h) "RtSlot" "is_kv_pool" 1 "kv_meta.num_blocks" blocks "kv_meta.n_kv_heads" heads "kv_meta.block_size" bs
+             "kv_meta.head_dim" hd))
+
+  ;; Calls C function f of the session with args and then the result, code and message buffers. Its bool as 0 or 1.
+  (defmacro ask (f &rest args) `(truth (,f (st) ,@args (out) (code-ptr) (msg-ptr) (msg-size))))
+  (def pack ((w i64) (f str) (raw int) (n int) (k int) (heads i64)) -> i64 !ffi
+    (k/scope (ask rt/rt_qd_op_pack (fx= w 1) (k/cstr f) (slot-of raw) n k heads)))
+  (def quantize ((f str) (src int) (n int) (k int)) -> i64 !ffi (k/scope (ask rt/rt_qd_op_quantize (k/cstr f) (slot-of src) n k)))
+  (def gemm ((f str) (src int) (w int) (s int) (m i64) (n int) (k int)) -> i64 !ffi
+    (k/scope (ask rt/rt_qd_qgemm (k/cstr f) (slot-of src) (slot-of w) (slot-of s) m n k)))
+  (def gather ((f str) (w int) (s int) (i int) (n int) (k int)) -> i64 !ffi
+    (k/scope (ask rt/rt_qd_op_gather (k/cstr f) (slot-of w) (slot-of s) (slot-of i) n k)))
+  (def verify-cpu ((d int) (m int) (kv int) (n i64) (logits i64)) -> i64 !ffi
+    (ask rt/rt_op_llama_verify_f32 (slot-of d) (slot-of m) (slot-of kv) n (fx= logits 1)))
+  (def spec ((d int) (m int) (draft i64) (n i64)) -> i64 !ffi (ask rt/rt_op_llama_spec_run (slot-of d) (slot-of m) draft n))
+
+  ;; Sum of n logits as the token probe adds them. Its four result cells are blocks of their own.
+  (def probe ((x int) (n i64)) -> f64 !ffi
+    (k/scope
+      (let ((sum (k/f32s (list 0.0))))
+        (rt/rt_qd_exact_f32_probe x n (k/f32s (list 0.0)) (k/i64s (list -1)) sum (k/zbuf 1))
+        (ffi-read-f32 sum 0))))
+
+  ;; ---- Host helpers ----
+
+  (def png ((rgb int) (w i64) (h i64) (n int)) -> int !ffi (rt/rt_flx_png_encode rgb w h n))
+  (def gif ((rgb int) (f i64) (w i64) (h i64) (delay i64) (n int)) -> int !ffi (rt/rt_vd_gif_encode rgb f w h delay n))
+  (def conf ((p int) (key str) (v int) (n i64)) -> i64 !ffi (k/scope (truth (rt/rt_llama3_conf_value p (k/cstr key) v n))))
+  (def sha-file ((p str) (hex int)) -> i64 !ffi (k/scope (truth (rt/rt_sha256_file (k/cstr p) hex))))
+  (def cached ((p str) (q str)) -> i64 !ffi (k/scope (truth (rt/rt_verify_cached_so (k/cstr p) (k/cstr q)))))
+  ;; Writes name and its terminator to the character array at p.
+  (def- name! ((p int) (name str)) -> any !ffi
+    (ffi-write-bytes p (len name) name)
+    (ffi-write-u8 p (len name) 0))
+  ;; Opens the shared segment that rank 0 of two records names, as this rank.
+  (def os-open ((name str) (world i64) (size i64) (rank i64)) -> i64 !ffi
+    (k/scope
+      (let ((recs (k/zbuf (fx* 2 (c/size "RtOsRec")))))
+        (name! (c/at recs "RtOsRec.shm_name") name)
+        (truth (rt/rt_os_open (c/new "RtOsChan" "W" world "shm_bytes" size) (c/enum "RT_OS_T_HOST") recs rank)))))
+
+  ;; Frees grown arrays ps and writes word 0 of info, a capacity, and then whether each array exists.
+  (def- grown! ((info int) (cap int) (ps (list int))) -> any !ffi
+    (ffi-write-u64 info 0 cap)
+    (exists! info 8 ps))
+  (def- exists! ((info int) (off i64) (ps (list int))) -> any !ffi
+    (if (null ps) nil
+      (progn (ffi-write-u64 info off (if (= (car ps) 0) 0 1)) (c-free (car ps)) (exists! info (fx+ off 8) (cdr ps)))))
+  (def smp ((n i64) (cap i64) (add i64) (info int)) -> i64 !ffi
+    (k/scope
+      (let* ((s (c/new "RtCudaSamplingCtx" "n_grave" n "cap_grave" cap)) (ok (truth (rt/rt_smp_grave_reserve s add))))
+        (grown! info (c/get s "RtCudaSamplingCtx.cap_grave") (list (c/get s "RtCudaSamplingCtx.grave")))
+        ok)))
+  ;; A null info asks for the call without a context.
+  (def dcn ((n i64) (cap i64) (add i64) (info int)) -> i64 !ffi
+    (k/scope
+      (let* ((s (c/new "RtDcnProdCtx" "n_grave" n "cap_grave" cap)) (ok (truth (rt/rt_dcn_grave_reserve (if (= info 0) 0 s) add))))
+        (if (= info 0) nil (grown! info (c/get s "RtDcnProdCtx.cap_grave") (list (c/get s "RtDcnProdCtx.grave"))))
+        ok)))
+  (def marks ((n i64) (cap i64) (info int)) -> i64 !ffi
+    (k/scope
+      (let* ((g (c/new "RtDistGraph" "n_marks" n "cap_marks" cap)) (ok (truth (rt/rt_dg_push_marks 0 g 0 0))))
+        (grown! info (c/get g "RtDistGraph.cap_marks") (list (c/get g "RtDistGraph.marks") (c/get g "RtDistGraph.coll_pg")))
+        (ffi-write-u64 info 24 (c/get g "RtDistGraph.n_marks"))
+        ok)))
+  (def sites ((n i64) (cap i64)) -> i64 !ffi
+    (k/scope (truth (rt/rt_cgp_grow_sites (c/new "RtCgPatch" "n_sites" n "cap_sites" cap)))))
+  (def node ((n i64) (cap i64)) -> int !ffi (k/scope (rt/rt_cgp_new_node (c/new "RtCgPatch" "n_nodes" n "cap_nodes" cap) 0 0)))
+
+  ;; ---- Graph capture in a state of its own ----
+
+  (def graph () -> int !ffi (c-calloc 1 (c/size "RtState")))
+  ;; Address of graph id of state s.
+  (def- graph-at ((s int) (id i64)) -> int !ffi (c/at s "RtState.cgraphs" id))
+  (def pin ((s int) (id i64) (n i64) (cap i64) (addr int) (nbytes i64)) -> i64 !ffi
+    (c/fill! (graph-at s id) "RtCudaGraph" "n_pinned_pool" n "cap_pinned_pool" cap)
+    (truth (rt/rt_cgraph_pin s id addr nbytes)))
+  (def add-ref ((s int) (id i64) (n i64) (cap i64) (addr int)) -> i64 !ffi
+    (c/fill! (graph-at s id) "RtCudaGraph" "n_owned" n "cap_owned" cap)
+    (truth (rt/rt_cgraph_add_ref s id addr)))
+  (def owned ((s int) (id i64)) -> i64 !ffi
+    (c/fill! s "RtState" "cu.is_capturing" 1 "cu.capturing_gid" id)
+    (truth (rt/rt_cgraph_reserve_owned s)))
+  (def log-note ((s int) (n i64) (cap i64) (addr int) (nbytes i64)) -> i64 !ffi
+    (c/fill! s "RtState" "cg_alloc_log.active" 1 "cg_alloc_log.n" n "cg_alloc_log.cap" cap)
+    (rt/rt_cg_alloc_log_note s addr nbytes)
+    (c/get s "RtState.cg_alloc_log.overflow"))
+
+  ;; ---- Files ----
+
+  (def dir-fd ((p str)) -> i64 !ffi
+    (c-open p (fxxor (c/enum "O_RDONLY") (fxxor (c/enum "O_DIRECTORY") (c/enum "O_CLOEXEC"))) 0))
+  (def open-rw ((p str)) -> i64 !ffi (c-open p (fxxor (c/enum "O_RDWR") (fxxor (c/enum "O_CREAT") (c/enum "O_TRUNC"))) 384))
+  ;; 1 for a symbolic link, which is not followed, 2 for a regular file, 0 for anything else, and -1 for nothing.
+  (def file-kind ((p str)) -> i64 !ffi
+    (k/scope
+      (let ((sb (k/buf (c/size "struct stat"))))
+        (if (fx= (c-lstat p sb) 0)
+          (let ((kind (fxand (c/get sb "struct stat.st_mode") (c/enum "S_IFMT"))))
+            (cond ((fx= kind (c/enum "S_IFLNK")) 1) ((fx= kind (c/enum "S_IFREG")) 2) (t 0)))
+          -1))))
+  ;; Maps n bytes of fd for reading, or returns 0.
+  (def map-ro ((fd i64) (n i64)) -> int !ffi
+    (let ((p (c-mmap 0 n (c/enum "PROT_READ") (c/enum "MAP_PRIVATE") fd 0))) (if (= p 18446744073709551615) 0 p)))
+
+  ;; Header of one tensor whose record says rn bytes and whose data, three words and a name of 4 bytes, says sn.
+  (def header ((name str) (name-len i64) (dt i64) (n i64) (nbytes i64) (rn i64) (sn i64) (h int) (cap i64)) -> int !ffi
+    (k/scope
+      (let ((r (c/new "RtStWriterRec" "name_len" name-len "rank" 1 "shape[0]" n)) (p (k/buf 28)))
+        (ffi-write-i64 p 0 dt)
+        (ffi-write-i64 p 8 n)
+        (ffi-write-i64 p 16 nbytes)
+        (ffi-write-bytes (+ p 24) 4 name)
+        (emit-header r rn p sn h cap))))
+  (def wav ((p int) (n i64) (data int) (ns int) (fmt int) (hz int)) -> i64 !ffi (truth (rt/rt_omni_parse_wav p n data ns fmt hz)))
+  ;; Writes a delta snapshot of d-wide f32 rows to leaf in directory fd.
+  (def delta ((fd i64) (leaf str) (d i64) (p int) (n i64)) -> i64 !ffi
+    (k/scope
+      (let ((s (c/new "RtEtbeDeltaSlot" "pref.dirfd" fd "hdr[4]" (u64-shl d 32) "pinned_buf" p "pinned_cap" n)))
+        (name! (c/at s "RtEtbeDeltaSlot.pref.leaf") leaf)
+        (truth (rt/rt_etbe_write_slot s (msg-ptr) 128)))))
+  (def pack-file ((f str) (path str) (n i64) (k i64) (sc int)) -> i64 !ffi
+    (k/scope (ask rt/rt_qd_op_pack_file (k/cstr f) (k/cstr path) 0 n k 0 (slot-of sc))))
+  ;; Packs the mapping mm of fd, whose ownership passes to the runtime.
+  (def mapped ((fd i64) (mm int) (size i64) (fmt i64) (n i64) (nb i64) (np i64) (sc int)) -> i64 !ffi
+    (ask rt/rt_qd_pack_mapped_fd fd mm size 0 fmt 0 size n nb 0 np np (* (* np nb) (rt/rt_qd_panel_block_bytes fmt)) n
+         (slot-of sc)))
+  (def bus-init () -> i64 !ffi (truth (rt/rt_sigbus_init)))
+  ;; Runs one packing worker on mm. Whether it saw a SIGBUS.
+  (def worker ((mm int) (fmt i64) (n i64) (nb i64) (np i64) (w int) (s int)) -> i64 !ffi
+    (k/scope
+      (let ((task (c/new "RtQdPackTask" "f" fmt "raw" mm "n" n "nb" nb "np" np "w" w "s" s "use_sigbus" 1)))
+        (rt/rt_qd_pack_worker task 0 1)
+        (c/get task "RtQdPackTask.sigbus"))))
+
+  ;; ---- Fast worker ----
+
+  (def new-spec () -> int !ffi (c-calloc 1 (c/size "RtQdLlamaSpec")))
+  ;; Pointers of the seven projections in layer l from the descriptor words at dd: a weight and its scale each.
+  (def- projections! ((l int) (dd int) (i i64) (words (list i64))) -> any !ffi
+    (if (null words) nil
+      (progn
+        (c/put-at! l "RtQdLlamaLayer.qw" i (slot-ptr (ffi-read-u64 dd (fx* 8 (car words)))))
+        (c/put-at! l "RtQdLlamaLayer.sc" i (slot-ptr (ffi-read-u64 dd (fx+ 8 (fx* 8 (car words))))))
+        (projections! l dd (fx+ i 1) (cdr words)))))
+  ;; Fills spec s from the single-layer descriptor dd, with the KV pools of handles kv.
+  (def- spec! ((s int) (dd int) (kv int)) -> any !ffi
+    (let* ((num (lambda ((i i64)) -> any (ffi-read-i64 dd (fx* 8 i))))
+           (ptr (lambda ((i i64)) -> any (slot-ptr (ffi-read-u64 dd (fx* 8 i)))))
+           (kv-ptr (lambda ((i i64)) -> any (slot-ptr (ffi-read-u64 kv (fx* 8 i))))) (l (c/at s "RtQdLlamaSpec.layers" 0)))
+      (c/fill! s "RtQdLlamaSpec" "n_layers" (num 0) "d" (num 1) "ff" (num 2) "nh" (num 3) "nk" (num 4) "hd" (num 5)
+               "kw" (* (num 4) (num 5)) "v" (num 6) "n_pos" (num 7) "width" (num 8) "bs" (num 9) "invd" (f64/ 1.0 (f64 (num 1)))
+               "emb_fp" (ptr 13) "final_norm_w" (ptr 14) "lm_mode" (num 12) "lm_fp" (ptr 15) "cos_tab" (ptr 17) "sin_tab" (ptr 18)
+               "min_num_blocks" (c/get (slot-of (ffi-read-u64 kv 0)) "RtSlot.kv_meta.num_blocks"))
+      (ffi-write-i32 s (c/off "RtQdLlamaSpec.eps") (num 10))
+      (c/fill! l "RtQdLlamaLayer" "norm1_w" (ptr 19) "norm2_w" (ptr 28) "fq" (c/enum "RT_QD_Q8_0") "fo" (c/enum "RT_QD_Q8_0")
+               "fg" (c/enum "RT_QD_Q8_0") "fd" (c/enum "RT_QD_Q8_0") "k_pool" (kv-ptr 0) "v_pool" (kv-ptr 1))
+      (ffi-write-i32 l (c/off "RtQdLlamaLayer.attn_scale") (num 11))
+      (projections! l dd 0 (list 20 22 24 26 29 31 33))))
+
+  ;; Runs the fast worker with this many threads and steps. Writes its status and token count to info. Every scratch array is a
+  ;; block of its own size, and the context has the 64-byte alignment of its type.
+  (def fast ((s int) (dd int) (kv int) (meta int) (tokens int) (threads i64) (steps i64) (info int)) -> any !ffi
+    (spec! s dd kv)
+    (k/scope
+      (let* ((of (lambda ((field i64) (n i64)) -> any (k/zbuf (fx* field n)))) (n (c/size "RtQdFastCtx"))
+             (blocks (c/get s "RtQdLlamaSpec.min_num_blocks")) (worker (c-dlsym 0 "w50_rt_qd_llama_fast_worker"))
+             (x (k/fill-byte! (c-aligned 64 n) 0 n)))
+        (k/chk! "fast worker" (not (= worker 0)))
+        (c/fill! x "RtQdFastCtx" "sp" s "tier" (rt/rt_qd_tier) "meta" meta "out_toks" tokens "meta_bytes" 24
+                 "dm.nb_d" 1 "dm.nb_ff" 1
+                 "dm.pq" 1 "dm.pk" 1 "dm.qkv_tot" 3 "dm.ff_pairs" 1
+                 "dm.kv_stride" (* (c/get s "RtQdLlamaSpec.bs") (c/get s "RtQdLlamaSpec.hd")) "sctx.v" (c/get s "RtQdLlamaSpec.v")
+                 "sctx.n_pos" (c/get s "RtQdLlamaSpec.n_pos") "sctx.width" (c/get s "RtQdLlamaSpec.width")
+                 "sctx.meta_width" (c/get s "RtQdLlamaSpec.width") "sctx.bs" (c/get s "RtQdLlamaSpec.bs") "sctx.min_blocks" blocks
+                 "sctx.n_steps" steps)
+        (c/fill! x "RtQdFastCtx" "b.x" (of 4 32) "b.h" (of 4 32) "b.r" (of 4 32) "b.q" (of 4 32) "b.att" (of 4 32) "b.k" (of 4 32)
+                 "b.v" (of 4 32) "b.mlp" (of 4 32) "b.logits" (of 4 18) "b.kv_undo" (of 4 64)
+                 "b.row_d.q" (of 1 32) "b.row_d.d" (of 4 4) "b.row_d.corr" (of 4 4)
+                 "b.row_ff.q" (of 1 32) "b.row_ff.d" (of 4 4) "b.row_ff.corr" (of 4 4))
+        (rt/rt_pool_init (c/at (st) "RtState.pool"))
+        (rt/rt_pool_run (c/at (st) "RtState.pool") threads worker x)
+        (ffi-write-i64 info 0 (c/get x "RtQdFastCtx.out_status"))
+        (ffi-write-i64 info 8 (c/get x "RtQdFastCtx.out_count"))
+        (c-free x))))
+
+  ;; ---- Plans ----
+
+  (def ops-new ((n i64)) -> int !ffi (c-calloc n (c/size "RtPlanOp")))
+  ;; Address of operation i.
+  (def- op-at ((p int) (i i64)) -> int !ffi (+ p (fx* i (c/size "RtPlanOp"))))
+  ;; Sets the kind, by its position here, and the name of operation i.
+  (def op ((p int) (i i64) (kind i64) (name str)) -> any !ffi
+    (c/put! (op-at p i) "RtPlanOp.kind"
+      (nth kind (list (c/enum "POP_COPY_STRIDED") (c/enum "POP_FILL") (c/enum "POP_EW_BINARY") (c/enum "POP_GATHER")
+                      (c/enum "POP_REDUCE_AXIS") (c/enum "POP_EW_UNARY") (c/enum "POP_QGEMM") (c/enum "POP_CONCAT2")
+                      (c/enum "POP_CAST") (c/enum "POP_PAGED_ATTN_APPEND") (c/enum "POP_GEMM") (c/enum "POP_EW_TERNARY"))))
+    (name! (c/at (op-at p i) "RtPlanOp.sub_op") name))
+  (def operand ((p int) (i i64) (j i64) (kind i64) (id i64) (h int)) -> any !ffi
+    (c/fill! (c/at (op-at p i) "RtPlanOp.refs" j) "RtPlanRef" "kind" kind "idx" id "handle" h))
+  (def set-type ((p int) (i i64) (dt i64) (v i64)) -> any !ffi
+    (c/fill! (op-at p i) "RtPlanOp" "dtype" dt "scalar.val.i32" v))
+  (def dim ((p int) (i i64) (j i64) (v i64)) -> any !ffi (c/put-at! (op-at p i) "RtPlanOp.dims" j v))
+  (def stride ((p int) (i i64) (j i64) (n i64) (from i64) (to i64)) -> any !ffi
+    (c/put-at! (op-at p i) "RtPlanOp.shape" j n)
+    (c/put-at! (op-at p i) "RtPlanOp.in_st" j from)
+    (c/put-at! (op-at p i) "RtPlanOp.out_st" j to))
+  (def param ((p int) (i i64) (value f64)) -> any !ffi (c/put-at! (op-at p i) "RtPlanOp.fparams" 0 value))
+  ;; Whether the runtime takes the n operations for a Llama step. On success it fills spec sp.
+  (def matches ((p int) (n i64) (inputs i64) (regs int) (bs i64) (meta i64) (kv int) (sp int)) -> i64 !ffi
+    (k/scope
+      (truth (rt/rt_qd_match_llama_plan (st)
+               (c/new "RtCompiledPlan" "n_inputs" inputs "n_outputs" 2 "n_ops" n "ops" p "out_regs" regs) bs meta kv 2 sp)))))

@@ -24,7 +24,7 @@
 (import ml.runtime_build :as rb)
 (import ml_cpu_test_helpers :only (assert-true fabs))
 (import ml_cpu_num_pure_helpers :only (gen-loop))
-(import ml_cpu_pure_helpers :only (hr range-list trap-wrapper-with-include))
+(import ml_cpu_pure_helpers :only (hr range-list))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
@@ -850,19 +850,15 @@
     (assert-true (cat tag " sdpa " (str dt) " all -Inf scores give +0 bits") (equal (fhex (car yi)) (fhex 0.0)))
     (free-all! sess (list hq hn hi hv))))
 
-;; Wraps the runtime so that its daemon traps FP exceptions.
-(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
-
 ;; Builds a Clang daemon with leaf flags lf that traps FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO. -O1 is enough for Clang to turn a
 ;; select on m == -Inf into a compare that raises FE_INVALID on NaN.
-(def- clang-trap-daemon! ((clang str) (isa (list str)) (lf (list str)) (dir str) (tag str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join dir "rt_fptrap.c"))
-         (out (sh/path-join dir (cat "rt-fptrap-" tag)))
-         (_w (write-file src (trap-wrapper-src)))
-         (rc (sh/exec-cmd (append (append (list clang "-std=c11" "-O1") isa)
-                                  (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                                "-I" (sh/abs-path "ext/ml") src)
-                                          (append lf (list "-o" out "-pthread" "-ldl" "-lm")))) "")))
+(def- clang-trap-daemon! ((clang str) (isa (list str)) (lf (list str)) (dir str) (tag str)) -> str (!io !exec)
+  (let* ((out (sh/path-join dir (cat "rt-fptrap-" tag)))
+         (rc (sh/exec-cmd
+               (append (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                             "tests/ml/whitebox_drivers/trap_daemon.aln" dir out clang "-std=c11" "-O1")
+                       (append isa (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                                 "ext/ml/alien_ml_rt.c") lf))) "")))
     (assert-true (cat "Clang trapping daemon (" tag ") builds: " (at rc 2)) (fx= (at rc 0) 0))
     out))
 

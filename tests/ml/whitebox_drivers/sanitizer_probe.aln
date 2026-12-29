@@ -1,0 +1,3 @@
+;;; A program that does nothing, for finding a C compiler that can link the sanitizers and whose programs then run.
+
+(def main () -> i64 0)
