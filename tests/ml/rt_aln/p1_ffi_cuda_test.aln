@@ -634,6 +634,79 @@
          (_c (x-dlclose h)))
     (check-host c host)))
 
+;; ---- Gap audit -------------------------------------------------------------------------------------------------------
+
+;; Mocks that answer outside the narrow values of the table cases: a pointer attribute whose low word
+;; is -1, peer access and a capture status that are nonzero without being 1, and an older UUID entry
+;; that must lose to the current one.
+(def- mock-ptr-attr ((p int) (attr i64) (dptr int)) -> i64 !ffi
+  (log! (cat "cuPointerGetAttribute(p," (str attr) "," (str dptr) ")"))
+  (ffi-write-i64 p 0 -1)
+  0)
+(def- mock-peer-two ((p int) (dev i64) (peer i64)) -> i64 !ffi
+  (log! (cat "cuDeviceCanAccessPeer(p," (str dev) "," (str peer) ")"))
+  (ffi-write-i32 p 0 2)
+  0)
+(def- mock-capturing-two ((stream int) (p int)) -> i64 !ffi
+  (log! (cat "cuStreamIsCapturing(" (str stream) ",p)"))
+  (ffi-write-i32 p 0 2)
+  0)
+(def- mock-uuid-old ((p int) (dev i64)) -> i64 !ffi
+  (log! (cat "cuDeviceGetUuid(p," (str dev) ")"))
+  (ffi-write-bytes p 16 "0123456789abcdeX")
+  0)
+
+;; Driver whose answers sit on the boundaries above, with both UUID names present.
+(def- gap-api () -> any !ffi
+  (cdr (cu/cu-load-with
+         (lambda (name)
+           (cond ((equal name "cuPointerGetAttribute")
+                  (ffi-callback mock-ptr-attr ((p c-ptr) (a i32) (d u64)) -> i32))
+                 ((equal name "cuDeviceCanAccessPeer")
+                  (ffi-callback mock-peer-two ((p c-ptr) (d i32) (q i32)) -> i32))
+                 ((equal name "cuStreamIsCapturing")
+                  (ffi-callback mock-capturing-two ((s c-ptr) (p c-ptr)) -> i32))
+                 ((equal name "cuDeviceGetUuid")
+                  (ffi-callback mock-uuid-old ((p c-ptr) (d i32)) -> i32))
+                 (t (mock-fp name))))
+         0 nil t)))
+
+;; Boundaries the table cases leave untested: signed and nonzero driver answers, which name the loader
+;; prefers, the memory-pool attribute where the switch range ends, the ends of cu-err-rc and the C int range.
+(def- check-gaps ((c (vec i64)) (api any)) -> (vec i64) (!io !ffi)
+  (let* ((gap (gap-api))
+         (_0 (st-set! 0 0))
+         (c (chk c (and (equal (cu/cu-pointer-attr gap 9 8195) (cons 'ok -1))
+                        (equal (cu/cu-pointer-attr gap 11 8195) (cons 'ok 18446744073709551615)))
+                 "DEVICE_ORDINAL is signed and other pointer attributes keep all 64 bits"))
+         (c (chk c (and (equal (cu/cu-device-can-access-peer gap 2 3) (cons 'ok t))
+                        (equal (cu/cu-stream-is-capturing gap 9) (cons 'ok t)))
+                 "nonzero peer access and an invalidated capture both count as yes"))
+         (_1 (st-set! 0 0))
+         (c (chk c (and (equal (cu/cu-device-uuid gap 3) (cons 'ok "0123456789abcdef"))
+                        (equal (log-text) "cuDeviceGetUuid_v2(p,3)"))
+                 "the current symbol beats its older name when both are present"))
+         (_2 (st-set! 0 0))
+         (c (chk c (and (err? (cu/cu-mempool-set-attr api 8196 3 2147483648) "ERR_INVALID_ARG" "out of range")
+                        (equal (log-text) ""))
+                 "the last reuse switch still takes a C int, not a word"))
+         (c (chk c (and (equal (cu/cu-mempool-set-attr api 8196 3 2147483647) (cons 'ok nil))
+                        (equal (log-text) "cuMemPoolSetAttribute(8196,3,2147483647)"))
+                 "the largest C int reaches the last reuse switch"))
+         (_3 (st-set! 0 0))
+         (c (chk c (err? (encode-at (cu/cu-null-api) 4097) "ERR_NO_CUDA" "not loaded")
+                 "an unloaded driver beats a misaligned tensor map"))
+         (_4 (st-set! 0 0))
+         (c (chk c (and (equal (cu/cu-device-get api -2147483648) (cons 'ok 3))
+                        (equal (log-text) "cuDeviceGet(p,-2147483648)"))
+                 "the smallest C int reaches the driver"))
+         (c (chk c (and (fx= (cu/cu-err-rc (e/rt-err "ERR_CUDA" "cuX failed: 1234567890")) 123456789)
+                        (fx= (cu/cu-err-rc (e/rt-err "ERR_OOM" "cuX failed: 0")) 2)
+                        (fx= (cu/cu-err-rc (e/rt-err "ERR_CUDA" "cuX failed: soon")) 999))
+                 "cu-err-rc stops at nine digits and falls back without a number"))
+         (bare (cdr (mock-load (list "cuDeviceGetCount")))))
+    (chk c (not (cu/cu-available? bare)) "a driver that cannot count devices is not available")))
+
 ;; Runs all checks, prints the counts and returns 0 only if none failed.
 (def main () -> i64 (!io !fs !exec !ffi !try !dyn)
   (if (not (st-map!)) (error "cannot map the mock state") nil)
@@ -652,6 +725,7 @@
          (c (check-special c api))
          (c (check-leak c api))
          (c (check-fallback c))
+         (c (check-gaps c api))
          (c (sh/with-temp-dir "p1_ffi_cuda" (lambda (dir) (check-loader c dir)))))
     (print (cat (if (fx= (at c 1) 0) "[PASS]" "[FAIL]") " p1_ffi_cuda: " (str (len (cu/cu-symbol-names))) " symbols, "
                 (str (at c 0)) " checks passed, " (str (at c 1)) " failed"))

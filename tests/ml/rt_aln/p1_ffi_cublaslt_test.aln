@@ -86,7 +86,7 @@
 ;; Check exact u64/u32 preference widths, including the high bits.
 (def- mock-pref-set ((pref int) (attr i64) (data int) (size int)) -> i64 !ffi
   (if (and (= pref 801)
-           (cond ((= attr 1) (and (= size 8) (member (ffi-read-u64 data 0) '(0 512 18446744073709551615))))
+           (cond ((= attr 1) (and (= size 8) (member (ffi-read-u64 data 0) '(0 256 512 18446744073709551615))))
                  ((= attr 3) (and (= size 4) (= (ffi-read-i32 data 0) -1)))
                  (t nil))) 0 7))
 
@@ -126,25 +126,32 @@
     (t 7)))
 
 ;; Bind CPU callback addresses with the same signature as the vendor exports.
-(def- mock-api ((create i64)) -> lt/CublasLtApi !ffi
+(def- mock-api-with ((create i64) (desc-set i64) (heuristic i64) (matmul i64)) -> lt/CublasLtApi !ffi
   (lt/make-cublasltapi 0 0 create
     (ffi-callback mock-destroy ((h c-ptr)) -> i32)
-    (ffi-callback mock-matmul ((h c-ptr) (desc c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr)
-                             (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (ws c-ptr)
-                             (size u64) (stream c-ptr)) -> i32)
+    matmul
     (ffi-callback mock-desc-create ((out c-ptr) (compute i32) (scale i32)) -> i32)
     (ffi-callback mock-desc-destroy ((desc c-ptr)) -> i32)
-    (ffi-callback mock-desc-set ((desc c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
+    desc-set
     (ffi-callback mock-layout-create ((out c-ptr) (dtype i32) (rows u64) (cols u64) (ld i64)) -> i32)
     (ffi-callback mock-layout-destroy ((layout c-ptr)) -> i32)
     (ffi-callback mock-layout-set ((layout c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
     (ffi-callback mock-pref-create ((out c-ptr)) -> i32)
     (ffi-callback mock-pref-destroy ((pref c-ptr)) -> i32)
     (ffi-callback mock-pref-set ((pref c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
-    (ffi-callback mock-heuristic ((h c-ptr) (desc c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (pref c-ptr)
-                                 (cap i32) (out c-ptr) (count c-ptr)) -> i32)
+    heuristic
     0 0 0 0 0 0 0 0 0 0 0
     0 0 0 0 0 0 0 0 0 0 0))
+
+;; The table-case api.
+(def- mock-api ((create i64)) -> lt/CublasLtApi !ffi
+  (mock-api-with create
+    (ffi-callback mock-desc-set ((desc c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)
+    (ffi-callback mock-heuristic ((h c-ptr) (desc c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (pref c-ptr)
+                                 (cap i32) (out c-ptr) (count c-ptr)) -> i32)
+    (ffi-callback mock-matmul ((h c-ptr) (desc c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr)
+                             (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (ws c-ptr)
+                             (size u64) (stream c-ptr)) -> i32)))
 
 ;; Exercise deterministic loader failures and the host's normal soname probing without needing a GPU.
 (def- check-loader () -> i64 (!ffi !io)
@@ -337,10 +344,82 @@
          (check "failed launch cleans up in reverse order and preserves its error"
            (and (status? launched "cublasLtMatmul" 13) (equal launch-order '(701 70398 70510 30511 30512 801))))))))
 
+;; Descriptor attributes for the transposition the table cases never run: A plain, B transposed.
+(def- gap-desc-set ((desc int) (attr i64) (data int) (size int)) -> i64 !ffi
+  (if (and (= desc 701) (= size 4)
+           (or (and (= attr 3) (= (ffi-read-i32 data 0) 0))
+               (and (= attr 4) (= (ffi-read-i32 data 0) 1)))) 0 7))
+
+;; The two layout sets of the gap GEMMs, encoded the way mock-layout-create encodes them: plain A
+;; beside transposed B, then leading dimensions that exactly equal their rows.
+(def- gap-layouts? ((la int) (lb int) (lc int) (ld int)) -> bool
+  (member (list la lb lc ld) '((30708 50709 30511 30512) (70307 70507 30503 30503))))
+
+;; A heuristic that needs exactly 256 workspace bytes, and one whose count is negative.
+(def- gap-heuristic ((h int) (desc int) (la int) (lb int) (lc int) (ld int) (pref int) (cap i64) (out int) (count int))
+  -> i64 !ffi
+  (cond
+    ((= h 508) (ffi-write-i32 count 0 -1) 0)
+    ((and (= desc 701) (= pref 801) (= cap 1) (gap-layouts? la lb lc ld))
+     (ffi-write-i64 out 0 32001)
+     (ffi-write-i64 out 64 256)
+     (ffi-write-i32 out 72 0)
+     (ffi-write-i32 count 0 1)
+     0)
+    (t 7)))
+
+;; Accepts only the gap layouts, with the workspace the heuristic asked for.
+(def- gap-matmul ((h int) (desc int) (alpha int) (a int) (la int) (b int) (lb int) (beta int)
+                  (c int) (lc int) (d int) (ld int) (algo int) (ws int) (size int) (stream int)) -> i64 !ffi
+  (if (and (= h 501) (= desc 701) (= a 101) (= b 201) (= c 301) (= d 401) (= stream 601)
+           (gap-layouts? la lb lc ld) (= ws 4096) (= size 256)
+           (f64= (ffi-read-f32 alpha 0) 1.25) (f64= (ffi-read-f32 beta 0) -0.5)) 0 7))
+
+;; An api whose descriptor, heuristic, and matmul entries are the gap mocks.
+(def- gap-api ((desc-set i64)) -> lt/CublasLtApi !ffi
+  (mock-api-with (ffi-callback mock-create ((out c-ptr)) -> i32) desc-set
+    (ffi-callback gap-heuristic ((h c-ptr) (desc c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (pref c-ptr)
+                                 (cap i32) (out c-ptr) (count c-ptr)) -> i32)
+    (ffi-callback gap-matmul ((h c-ptr) (desc c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr)
+                              (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (ws c-ptr)
+                              (size u64) (stream c-ptr)) -> i32)))
+
+;; Boundaries the table cases leave untested: the other transposition with a workspace budget the
+;; heuristic exactly meets, leading dimensions with no padding, a negative heuristic count, and
+;; the argument ranges beside the ones already refused.
+(def- check-gaps ((api lt/CublasLtApi)) -> i64 (!ffi !io)
+  (let* ((nt (gap-api (ffi-callback gap-desc-set ((desc c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)))
+         (exact (gap-api (ffi-callback mock-desc-set ((desc c-ptr) (attr i32) (data c-ptr) (size u64)) -> i32)))
+         (buf (dl/c-alloc 192))
+         (n (+ (check "plain A, transposed B, and an exactly met workspace budget"
+                 (equal (lt/cublaslt-gemm-f32! nt 501 3 5 7 0 1 1.25 101 8 201 9 -0.5 301 11 401 12 4096 256 601) '(ok)))
+               (check "leading dimensions may equal their rows"
+                 (equal (lt/cublaslt-gemm-f32! exact 501 3 5 7 1 0 1.25 101 7 201 7 -0.5 301 3 401 3 4096 512 601) '(ok)))
+               (check "a negative heuristic count is malformed"
+                 (code? (lt/cublaslt-algo-get-heuristic exact 508 701 901 902 903 904 801 2 buf 192) "ERR_CUDA"))
+               (check "attribute ranges bind on both sides"
+                 (and (code? (lt/cublaslt-matmul-desc-set-i8! api 701 25 128) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-matmul-desc-set-i8! api 701 25 -129) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-matmul-desc-set-ptr! api 701 17 -1) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-pref-set-u32! api 801 3 -1) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-pref-set-u32! api 801 3 4294967296) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-layout-create api 0 -1 5 5) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-destroy api 0) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-algo-get-heuristic api 501 701 901 902 903 904 801 0 buf 192) "ERR_INVALID_ARG")))
+               (check "a workspace budget without a workspace is refused"
+                 (code? (lt/cublaslt-matmul api 501 701 buf 101 901 201 902 buf 301 903 401 904 0 0 256 601) "ERR_INVALID_ARG"))
+               (check "the convenience GEMM refuses what it cannot mean"
+                 (and (code? (lt/cublaslt-gemm-f32! api 501 3 5 7 1 0 1.25 101 9 201 10 -0.5 0 11 401 12 4096 512 601) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-gemm-f32! api 501 3 5 7 2 0 1.25 101 9 201 10 -0.5 301 11 401 12 4096 512 601) "ERR_INVALID_ARG")
+                      (code? (typed-gemm api 1 0 0 0) "ERR_INVALID_ARG")
+                      (code? (lt/cublaslt-gemm-f32! api 501 0 5 7 1 0 1.25 101 9 201 10 -0.5 301 11 401 12 4096 512 601) "ERR_INVALID_ARG"))))))
+    (dl/c-free buf)
+    n))
+
 ;; Run the test without loading a CUDA context or using any GPU device memory.
 (def xa-cli-main () (!ffi !io)
   (let* ((api (mock-api (ffi-callback mock-create ((out c-ptr)) -> i32)))
          (passed (+ (check-loader) (check-constants) (check-loaded-api)
-                    (check-objects api) (check-raw api) (check-gemms api) (check-cleanup api))))
+                    (check-objects api) (check-raw api) (check-gemms api) (check-cleanup api) (check-gaps api))))
     (print (cat "P1_FFI_CUBLASLT_PASS " (str passed)))
     0))

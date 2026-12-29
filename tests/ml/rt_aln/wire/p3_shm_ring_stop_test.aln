@@ -47,6 +47,13 @@
 (extern-c c-getrlimit "getrlimit" ((res i32) (rl c-ptr)) -> i32)
 (extern-c c-setrlimit "setrlimit" ((res i32) (rl c-ptr)) -> i32)
 (extern-c c-socketpair "socketpair" ((domain i32) (kind i32) (proto i32) (fds c-ptr)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-stat "stat" ((path c-str) (st c-ptr)) -> i32)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32) (arg i64)) -> i32)
+(extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+(extern-c c-symlink "symlink" ((old c-str) (new c-str)) -> i32)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
 
 ;; Records one check. State packs the total under a million and the failures above it, in the same packed form.
 (def- chk ((st0 i64) (ok bool) (label str)) -> i64 !io
@@ -1304,6 +1311,298 @@
         (tr/fd-close lfd)
         (chk st3 (tr/unix-unlink path) "and the socket unlinks")))))
 
+;; Gap audit: header geometry, ring boundaries, and transport safety
+
+;; One scratch header word as four little-endian bytes, so an unaligned header can exist at all.
+(def- hdr-word! ((base i64) (off i64) (val i64)) -> nil !ffi
+  (ffi-write-bytes (fx+ base off) 4
+    (cat (bytes-byte (fxand val 255)) (bytes-byte (fxand (fxshr val 8) 255))
+         (bytes-byte (fxand (fxshr val 16) 255)) (bytes-byte (fxand (fxshr val 24) 255))))
+  nil)
+
+;; Applies (offset . value) overrides to a scratch header.
+(def- hdr-apply! ((base i64) (pairs (list (pair i64 i64)))) -> nil !ffi
+  (if (null pairs)
+    nil
+    (progn (hdr-word! base (car (car pairs)) (cdr (car pairs))) (hdr-apply! base (cdr pairs)))))
+
+;; A fresh valid header at base: adjacent 64 KiB buffers, quiescent sequences, nothing reserved.
+(def- hdr-fresh! ((base i64)) -> nil !ffi
+  (hdr-apply! base (list (cons 0 1313620312) (cons 4 827148371) (cons 8 2) (cons 12 10)
+                         (cons 16 64) (cons 20 65536) (cons 24 65600) (cons 28 65536)
+                         (cons 32 0) (cons 36 0) (cons 40 0) (cons 44 0) (cons 48 0)
+                         (cons 52 0) (cons 56 0) (cons 60 0))))
+
+;; Status of a fresh header with overrides, judged against a mapping of nbytes.
+(def- hdr-case ((base i64) (pairs (list (pair i64 i64))) (nbytes i64)) -> i64 !ffi
+  (hdr-fresh! base)
+  (hdr-apply! base pairs)
+  (ring/shm-ring-validate-header base nbytes))
+
+;; Header validation beyond the oracle tamper rows: the high magic word and an old version, unknown flag
+;; bits and reserved words a version 2 peer may still add, which refusal wins, and the exact geometry
+;; bounds. A valid header at an unaligned address proves the alignment check itself, because shifted
+;; magic would refuse for a reason that has nothing to do with alignment.
+(def- test-header-gaps ((st0 i64)) -> i64 (!io !ffi)
+  (let* ((base (c-calloc 1 131200))
+         (ok (ring/shm-ok)) (bad (ring/shm-protocol))
+         (st1 (chk st0 (and (fx= (hdr-case base nil 131136) ok)
+                            (fx= (hdr-case base (list (cons 4 305419896)) 131136) bad)
+                            (fx= (hdr-case base (list (cons 8 1)) 131136) bad)
+                            (fx= (hdr-case base (list (cons 12 2147483690) (cons 56 4294967295) (cons 60 123)) 131136) ok)
+                            (fx= (hdr-case base (list (cons 12 5) (cons 20 1)) 131136) (ring/shm-stopped))
+                            (fx= (hdr-case base (list (cons 0 1) (cons 12 5)) 131136) bad))
+                   "the header judges magic first, then endings, and keeps unknown bits legal"))
+         (st2 (chk st1 (and (fx= (hdr-case base (list (cons 20 4096) (cons 24 4160) (cons 28 4096)) 8256) ok)
+                            (fx= (hdr-case base (list (cons 20 4032) (cons 24 4160) (cons 28 4096)) 8256) bad)
+                            (fx= (hdr-case base (list (cons 20 4096) (cons 24 4160) (cons 28 4032)) 8256) bad)
+                            (fx= (hdr-case base (list (cons 16 68) (cons 20 4096) (cons 24 4224) (cons 28 4096)) 8320) bad)
+                            (fx= (hdr-case base (list (cons 16 0) (cons 20 4096) (cons 24 4096) (cons 28 4096)) 8192) bad)
+                            (fx= (hdr-case base (list (cons 24 65536)) 131136) bad)
+                            (fx= (hdr-case base (list (cons 16 65600) (cons 24 64)) 131136) ok)
+                            (fx= (hdr-case base nil 131135) bad))
+                   "buffers may sit either way round, but never under 4 KiB, unaligned, overlapping, or outside"))
+         (st3 (chk st2 (and (fx= (hdr-case base (list (cons 32 2147483647) (cons 44 2147483647)) 131136) ok)
+                            (fx= (hdr-case base (list (cons 32 2147483648) (cons 44 2147483648)) 131136) bad))
+                   "agreeing sequences still may not carry the closed bit"))
+         (_fresh (hdr-fresh! (fx+ base 2)))
+         (st4 (chk st3 (fx= (ring/shm-ring-validate-header (fx+ base 2) 131136) bad)
+                   "a valid header at an unaligned address is refused for its address alone")))
+    (c-free base)
+    st4))
+
+;; Both ends of a ring whose file carries one trailing page past the response buffer. Attach
+;; accepts the longer file, since the geometry still sits inside it, and that page is where a
+;; sentinel can stand one byte past a clipped reply without leaving the mapping.
+(def- open-ends-padded ((dir str) (dir-fd i64) (name str)) -> any !ffi
+  (let ((made (ring/shm-ring-create dir-fd name 65536)))
+    (if (not (e/rt-ok? made))
+      nil
+      (let* ((srv (e/rt-val made))
+             (fd (c-open (cat dir "/" name) 2 0))
+             (stretched (and (fx>= fd 0) (fx= (c-ftruncate fd (fx+ (ring/shm-ring-size srv) 4096)) 0))))
+        (if (fx>= fd 0) (c-close fd))
+        (let ((opened (if stretched (ring/shm-ring-open (cat dir "/" name)) nil)))
+          (if (and (pairp opened) (e/rt-ok? opened))
+            (make-endpair srv (e/rt-val opened))
+            (progn (cleanup srv dir-fd name) nil)))))))
+
+;; Ring boundaries the race tests never reach: each verb on the wrong end, the hour timeout bound on
+;; both sides, forged snapshots, a text reply clipped to the buffer, the 31-bit sequence wrap
+;; through a whole exchange, and a response closed bit with no flags behind it. Every timeout past
+;; the bound is staged so a broken bound answers at once, with work or a reply already pending or a
+;; frame that cannot push, instead of leaving the suite waiting for the hour it means to refuse.
+(def- test-ring-gaps ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let ((ends (open-ends-padded dir dir-fd "gap.shm")))
+    (if (not (endpair-p ends))
+      (chk st0 nil "the gap ring opens")
+      (let* ((srv (endpair-srv ends)) (cli (endpair-cli ends)) (invalid (ring/shm-invalid))
+             (st1 (chk st0 (and (fx= (ring/ShmFrame-status (push-text srv "X")) invalid)
+                                (fx= (ring/ShmFrame-status (ring/shm-ring-wait-request! cli 10 -1)) invalid)
+                                (fx= (ring/shm-ring-publish-text! cli "X") invalid)
+                                (fx= (ring/ShmFrame-status (ring/shm-ring-wait-response! cli 10)) invalid)
+                                (fx= (ring/shm-ring-publish! srv 0) invalid)
+                                (fx= (word cli 32) 0))
+                       "verbs on the wrong end, and calls with nothing outstanding, touch nothing"))
+             (st2 (chk st1 (and (fx= (ring/ShmFrame-status
+                                       (ring/shm-ring-exchange! cli (ring/shm-ring-resp-ptr cli) 65537 3600001)) invalid)
+                                (fx= (word cli 32) 0))
+                       "an overlong exchange timeout is refused before the push"))
+             (sent (push-text cli "PING"))
+             (st3 (chk st2 (and (ok? (ring/ShmFrame-status sent))
+                                (fx= (ring/ShmFrame-status (ring/shm-ring-wait-request! srv 3600001 -1)) invalid))
+                       "an hour and a millisecond is no timeout, even with work pending"))
+             (got (ring/shm-ring-wait-request! srv 3600000 -1))
+             (st4 (chk st3 (and (ok? (ring/ShmFrame-status got)) (equal (req-text srv got) "PING")
+                                (fx= (ring/shm-ring-snapshot-request srv (ring/make-shmframe (ring/shm-too-large) (ring/ShmFrame-seq got) 4)) 0)
+                                (fx= (ring/shm-ring-snapshot-request srv (ring/make-shmframe (ring/shm-ok) (ring/ShmFrame-seq got) 65537)) 0)
+                                (fx= (ring/shm-ring-snapshot-request cli got) 0))
+                       "exactly an hour still waits, and only a frame this end was handed may snapshot"))
+             ;; A pattern with a NUL in every sixteen bytes, so the whole clipped reply has to
+             ;; match byte for byte rather than merely ending in the right place.
+             (clipped (s/repeat (cat "0123456789abcde" (bytes-byte 0)) 4096))
+             (_sentinel (ffi-write-u8 (ring/shm-ring-resp-ptr cli) 65536 33))
+             (published (ring/shm-ring-publish-text! srv (cat clipped "XYZ")))
+             (overlong (ring/shm-ring-wait-response! cli 3600001))
+             (back (ring/shm-ring-wait-response! cli 3600000))
+             (st5 (chk st4 (fx= (ring/ShmFrame-status overlong) invalid)
+                       "an hour and a millisecond is no timeout, even with a reply pending"))
+             (st5b (chk st5 (and (ok? published) (ok? (ring/ShmFrame-status back))
+                                 (fx= (ring/ShmFrame-nbytes back) 65536)
+                                 (equal (resp-text cli back) clipped)
+                                 (fx= (ffi-read-u8 (ring/shm-ring-resp-ptr cli) 65536) 33)
+                                 (fx= (ring/shm-ring-snapshot-request srv got) 0))
+                        "a longer text reply arrives clipped whole, and nothing lands past it"))
+             (_w1 (set-word! cli 32 2147483647))
+             (_w2 (set-word! cli 44 2147483647))
+             (wrapped (push-text cli "WRAP"))
+             (got-wrap (ring/shm-ring-wait-request! srv 5000 -1))
+             (pub-wrap (ring/shm-ring-publish-text! srv "BACK"))
+             (back-wrap (ring/shm-ring-wait-response! cli 5000))
+             (st6 (chk st5b (and (ok? (ring/ShmFrame-status wrapped)) (fx= (ring/ShmFrame-seq wrapped) 0)
+                                (ok? (ring/ShmFrame-status got-wrap)) (fx= (ring/ShmFrame-seq got-wrap) 0)
+                                (equal (req-text srv got-wrap) "WRAP") (ok? pub-wrap)
+                                (ok? (ring/ShmFrame-status back-wrap)) (fx= (ring/ShmFrame-seq back-wrap) 0)
+                                (equal (resp-text cli back-wrap) "BACK"))
+                       "the sequence wraps through zero and the reply still echoes it"))
+             (sent2 (push-text cli "PING"))
+             (_closed (set-word! cli 44 2147483648))
+             (back2 (ring/shm-ring-wait-response! cli 100)))
+        (chk (chk st6 (and (ok? (ring/ShmFrame-status sent2))
+                           (fx= (ring/ShmFrame-status back2) (ring/shm-closed))
+                           (ring/shm-ring-poisoned? cli))
+                  "a response closed bit with no terminal flags still closes the client")
+             (close-ends ends dir-fd "gap.shm") "the gap ring closes")))))
+
+;; Attach and lock-release refusals: a path that cannot name a file, a file too small to be a ring
+;; whatever its header claims, and a same-sized ring standing in for the one whose lock a parent
+;; means to give up. The last one matters most, because remapping the wrong file would drop the
+;; real worker's lock while the parent went on stopping a stranger.
+(def- test-open-gaps ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((small (tr/shm-create-safe dir-fd "small.shm" 4096))
+         (_close (tr/shm-close! small))
+         (opened (ring/shm-ring-open (cat dir "/small.shm")))
+         (st1 (chk st0 (and (not (fx= (tr/WireShm-ptr small) 0))
+                            (not (e/rt-ok? opened)) (equal (e/rt-err-code opened) "ERR_PROTOCOL")
+                            (equal (e/rt-err-msg opened) "shared ring file is not a plausible ring")
+                            (not (e/rt-ok? (ring/shm-ring-open "")))
+                            (not (e/rt-ok? (ring/shm-ring-open (cat dir (bytes-byte 0) "x")))))
+                   "attach refuses empty, NUL-bearing, and implausibly small ring paths"))
+         (_unlink (tr/blob-unlink-safe dir-fd "small.shm"))
+         (a (ring/shm-ring-create dir-fd "gap-a.shm" 65536))
+         (b (ring/shm-ring-create dir-fd "gap-b.shm" 65536)))
+    (if (not (and (e/rt-ok? a) (e/rt-ok? b)))
+      (chk st1 nil "the lock rings open")
+      (let* ((srv-a (e/rt-val a)) (srv-b (e/rt-val b))
+             (base-a (ring/shm-ring-base srv-a)) (fd-a (ring/shm-ring-fd srv-a))
+             (st2 (chk st1 (and (fx= (ring/shm-ring-parent-release-lock! srv-a (cat dir "/gap-b.shm")) (ring/shm-io))
+                                (fx= (ring/shm-ring-base srv-a) base-a)
+                                (fx= (ring/shm-ring-fd srv-a) fd-a) (fx>= fd-a 0))
+                       "a parent may not release its lock through a same-sized stranger")))
+        (chk st2 (and (cleanup srv-a dir-fd "gap-a.shm") (cleanup srv-b dir-fd "gap-b.shm"))
+             "the lock rings close")))))
+
+;; Permission bits of a path. st_mode sits at 24 on x86-64 and at 16 on aarch64.
+(def- mode-of ((path str)) -> i64 !ffi
+  (let* ((ub (ffi-alloc-buf 1024))
+         (rc (c-uname ub))
+         (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) ""))
+         (st (ffi-alloc-buf 256))
+         (got (c-stat path st))
+         (mode (ffi-read-u32 st (if (equal machine "aarch64") 16 24))))
+    (ffi-free-buf ub 1024)
+    (ffi-free-buf st 256)
+    (if (fx= got 0) (fxand mode 511) -1)))
+
+;; True when a descriptor carries FD_CLOEXEC, so a daemon's children inherit none of it.
+(def- cloexec? ((fd i64)) -> bool !ffi
+  (fx= (fxand (c-fcntl fd 1 0) 1) 1))
+
+;; Reader growth and compaction. A regular file carries the long line, because a pipe would block
+;; the writer at its own capacity; the pipe then stages a partial line behind a whole one, which
+;; is the only way the scan mark can end up past the bytes it already searched.
+(def- test-reader-gaps ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi)
+  (let* ((text (cat (s/repeat "x" 70000) "\nnext\n"))
+         (buf (cstr text))
+         (wrote (tr/blob-write-safe dir-fd "long.blob" buf (len text)))
+         (fd (c-open (cat dir "/long.blob") 0 0))
+         (reader (if (fx>= fd 0) (tr/fd-reader-new fd) 0))
+         (one (tr/fd-read-line! reader 100000))
+         (two (tr/fd-read-line! reader 100000))
+         (st1 (chk st0 (and wrote (fx>= fd 0) (line-is? one (tr/wire-line-ok) (s/repeat "x" 70000))
+                            (line-is? two (tr/wire-line-ok) "next"))
+                   "a line past the first buffer grows the reader and keeps the next line")))
+    (tr/fd-reader-free! reader)
+    (tr/fd-close fd)
+    (c-free buf)
+    (let* ((pair (make-pipe)) (rd (car pair)) (wr (cdr pair))
+           (reader2 (tr/fd-reader-new rd))
+           (_stage (tr/fd-write-str wr (cat "a\n" (s/repeat "x" 60000))))
+           (first (tr/fd-read-line! reader2 100000))
+           (_rest (tr/fd-write-str wr "b\n"))
+           (_shut (tr/fd-close wr))
+           (second (tr/fd-read-line! reader2 100000))
+           (st2 (chk st1 (and (line-is? first (tr/wire-line-ok) "a")
+                              (line-is? second (tr/wire-line-ok) (cat (s/repeat "x" 60000) "b")))
+                     "compaction moves the scan mark with the bytes it already searched")))
+      (tr/fd-reader-free! reader2)
+      (tr/fd-close rd)
+      (chk st2 (tr/blob-unlink-safe dir-fd "long.blob") "the long blob unlinks"))))
+
+;; Transport safety the ordinary paths never prove: descriptor flags and file modes, a socket path
+;; one byte past sun_path, refused blob writes that must leave the old file standing, empty reads at
+;; a zero cap, and planted symlinks and fifos where a blob or a directory should be. The line cap
+;; gets a second staged line, so a broken cap consumes one and fails at once instead of leaving
+;; the next read waiting on a socket nobody will write to again.
+(def- test-transport-gaps ((st0 i64) (dir str) (dir-fd i64)) -> i64 (!io !ffi !try)
+  (let* ((path (cat dir "/gap.sock"))
+         (lfd (tr/unix-listen path))
+         (cli (if (fx>= lfd 0) (tr/unix-connect path) -1))
+         (srv (if (fx>= cli 0) (tr/unix-accept lfd) -1))
+         (reader (tr/fd-reader-new srv))
+         (_empty (tr/fd-write-str cli "\n"))
+         (empty-line (tr/fd-read-line! reader 1))
+         (_cap (tr/fd-write-str cli "cap\ncap\n"))
+         (over (tr/fd-read-line! reader 268435457))
+         (capped (tr/fd-read-line! reader 268435456))
+         (st1 (chk st0 (and (fx>= srv 0) (cloexec? lfd) (cloexec? cli) (cloexec? srv)
+                            (fx= (mode-of path) 384)
+                            (fx= (tr/fd-write-str cli "") 0) (fx= (tr/fd-write-str -1 "") -1)
+                            (line-is? empty-line (tr/wire-line-ok) "")
+                            (fx= (tr/WireLine-status over) (tr/wire-line-io))
+                            (line-is? capped (tr/wire-line-ok) "cap"))
+                   "sockets stay private and close-on-exec, and line caps bind at both ends")))
+    (tr/fd-reader-free! reader)
+    (tr/fd-close cli)
+    (tr/fd-close srv)
+    (tr/fd-close lfd)
+    (let* ((buf (cstr "keep"))
+           (long-name (s/repeat "p" (fx- 108 (fx+ (len dir) 1))))
+           (long-path (cat dir "/" long-name))
+           (wrote-long (tr/blob-write-safe dir-fd long-name buf 4))
+           (wrote-nul (tr/blob-write-safe dir-fd "nul.sock" buf 4))
+           (nul-r (xa-try (lambda () (tr/unix-unlink (cat dir "/nul.sock" (bytes-byte 0) "x")))))
+           (st2 (chk st1 (and (tr/unix-unlink path) (fx= (len long-path) 108) wrote-long wrote-nul
+                              (not (tr/unix-unlink long-path)) (exists? long-path)
+                              (eq (at nul-r 0) (quote ok)) (not (at nul-r 1)) (exists? (cat dir "/nul.sock")))
+                     "a path past sun_path, or one hiding a NUL, unlinks nothing"))
+           (kept (tr/blob-write-safe dir-fd "keep.blob" buf 4))
+           (st3 (chk st2 (and kept (not (tr/blob-write-safe dir-fd "keep.blob" 0 4))
+                              (not (tr/blob-write-safe dir-fd "keep.blob" buf -1))
+                              (fx= (mode-of (cat dir "/keep.blob")) 384))
+                     "refused blob writes and modes"))
+           (again (tr/blob-read-safe dir-fd "keep.blob" 4))
+           (st4 (chk st3 (and (fx= (tr/WireBlob-nbytes again) 4)
+                              (equal (ffi-read-str (tr/WireBlob-ptr again) 4) "keep"))
+                     "a refused write leaves the blob it meant to replace standing"))
+           (_free (tr/blob-free! again))
+           (_zero (tr/blob-write-safe dir-fd "zero.blob" 0 0))
+           (zero (tr/blob-read-safe dir-fd "zero.blob" 0))
+           (st5 (chk st4 (and (fx= (tr/WireBlob-nbytes zero) 0) (not (fx= (tr/WireBlob-ptr zero) 0))
+                              (fx= (ffi-read-u8 (tr/WireBlob-ptr zero) 0) 0))
+                     "an empty blob reads at a zero cap, terminator included"))
+           (_free-zero (tr/blob-free! zero))
+           (_link (c-symlink "keep.blob" (cat dir "/link.blob")))
+           (_fifo (c-mkfifo (cat dir "/fifo.blob") 384))
+           (_dir-link (c-symlink dir (cat dir "-link")))
+           (st6 (chk st5 (and (fx= (tr/WireBlob-nbytes (tr/blob-read-safe dir-fd "link.blob" 64)) -1)
+                              (fx= (tr/WireBlob-nbytes (tr/blob-mmap-safe dir-fd "link.blob" 64)) -1)
+                              (fx= (tr/WireBlob-nbytes (tr/blob-read-safe dir-fd "fifo.blob" 64)) -1)
+                              (fx= (tr/dir-open-safe (cat dir "-link")) -1))
+                     "planted symlinks and fifos never stand in for a blob or a directory"))
+           ;; Every unlink runs before they are judged together, because a short-circuiting and
+           ;; would leave the directory link standing whenever an earlier name refused to go.
+           (gone-long (tr/blob-unlink-safe dir-fd long-name))
+           (gone-nul (tr/blob-unlink-safe dir-fd "nul.sock"))
+           (gone-keep (tr/blob-unlink-safe dir-fd "keep.blob"))
+           (gone-zero (tr/blob-unlink-safe dir-fd "zero.blob"))
+           (gone-link (tr/blob-unlink-safe dir-fd "link.blob"))
+           (gone-fifo (tr/blob-unlink-safe dir-fd "fifo.blob"))
+           (gone-dir-link (tr/unix-unlink (cat dir "-link"))))
+      (c-free buf)
+      (chk st6 (and gone-long gone-nul gone-keep gone-zero gone-link gone-fifo gone-dir-link)
+           "the gap transport files unlink"))))
+
 ;; Unlinks every name this suite can create. It runs only when the directory was not already empty, so a
 ;; leak still fails its check while the temporary directory itself never survives a failure.
 (def- sweep-names ((dir-fd i64) (names (list str))) -> nil !ffi
@@ -1318,7 +1617,8 @@
                      "hostile.shm" "stale-a.shm" "stale-b.shm" "legacy-c.shm" "runtime.shm" "big-a.shm"
                      "big-b.shm" "big-c.shm" "big-cas.shm" "signal.shm" "signal-park.shm"
                      "parent-lock.shm" "final-reply.shm" "dead.shm" "bounds.shm" "big.blob" "huge.shm" "failed.shm"
-                     "a.blob" "empty.blob" "plain.shm" "t.sock")))
+                     "a.blob" "empty.blob" "plain.shm" "t.sock" "gap.shm" "small.shm" "gap-a.shm" "gap-b.shm"
+                     "long.blob" "gap.sock" "nul.sock" "keep.blob" "zero.blob" "link.blob" "fifo.blob")))
 
 ;; Mutant-proven surgical gaps: a blob name longer than 255 bytes stays refused, and a
 ;; directory path with an embedded NUL is refused before it can truncate at the C boundary.
@@ -1358,11 +1658,19 @@
              (st16 (test-transport-files st15 dir dir-fd))
              (st17 (test-transport-sockets st16 dir dir-fd))
              (st18 (test-surgical st17 dir dir-fd))
+             (st19 (test-header-gaps st18))
+             (st20 (test-ring-gaps st19 dir dir-fd))
+             (st21 (test-open-gaps st20 dir dir-fd))
+             (st22 (test-reader-gaps st21 dir dir-fd))
+             (st23 (test-transport-gaps st22 dir dir-fd))
              (empty (fx= (c-rmdir dir) 0)))
+        ;; The directory link lives beside the directory rather than in it, so the name sweep
+        ;; cannot reach it. Taking it here as well means an early failure leaves nothing behind.
+        (tr/unix-unlink (cat dir "-link"))
         (if (not empty)
           (progn (sweep-dir dir-fd) (c-rmdir dir)))
         (tr/fd-close dir-fd)
-        (chk st18 empty "the directory leaves empty, because every ring cleaned up")))))
+        (chk st23 empty "the directory leaves empty, because every ring cleaned up")))))
 
 ;; Makes a private directory and returns 0 only when every check passed.
 (def main () -> i64 (!io !ffi !net !try)
