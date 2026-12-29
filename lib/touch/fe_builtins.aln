@@ -260,13 +260,13 @@
   ;; Extract the decimal index k from a reserved `__plf_<k>_{w,ac,r}` temp name, or -1 otherwise.
   (def plf-name-idx ((nm str)) -> i64
     (let ((n (len nm)))
-      (if (not (sx/str-starts-with? nm "__plf_"))
+      (if (or (fx<= n 8) (not (string-eq-at nm 0 "__plf_")))
         -1
         (let ((end (cond
-                     ((and (fx> n 8) (or (equal (sub nm (fx- n 2) n) "_w") (equal (sub nm (fx- n 2) n) "_r"))) (fx- n 2))
-                     ((and (fx> n 9) (equal (sub nm (fx- n 3) n) "_ac")) (fx- n 3))
+                     ((or (string-eq-at nm (fx- n 2) "_w") (string-eq-at nm (fx- n 2) "_r")) (fx- n 2))
+                     ((and (fx> n 9) (string-eq-at nm (fx- n 3) "_ac")) (fx- n 3))
                      (t -1))))
-          (if (fx<= end 6) -1 (plf-parse-digits nm 6 end 0))))))
+          (if (fx< end 0) -1 (plf-parse-digits nm 6 end 0))))))
 
   ;; Return the maximum `__plf_<k>` index across a list of identifier names.
   (def plf-max-idx-strs ((xs (list str)) (acc i64)) -> i64
@@ -301,7 +301,9 @@
   ;; Out-of-line OpSpec builder keeping binop/strop/prim dispatch tables compact on Wasm32 (exact diagnostic strings).
   (def- mk-os ((op str) (n i64) (lbl str)) -> (res/Option OpSpec)
     (if (fx< n 0) (mk-os op 0 lbl)
-      (res/Some (make-opspec op n (cat lbl (if (fx= n 1) " expects 1 arg" (cat " expects " (str n) " args")))))))
+      (res/Some (make-opspec op n (cat lbl (cond
+        ((fx= n 1) " expects 1 arg") ((fx= n 2) " expects 2 args") ((fx= n 3) " expects 3 args")
+        (t (cat " expects " (str n) " args"))))))))
 
   ;; Map fixed-2 binary operator spelling to its MIR op and arity diagnostic (first-byte dispatch).
   (def binop-fixed2-spec ((hd str)) -> (res/Option OpSpec)
