@@ -1,12 +1,12 @@
-;;; Groups 3, 4 and 9: the edition classifier, the destruction gate, the quarantine registry and the handle cache.
+;;; Groups 3, 4, 9 and 10: the classifier, the destruction gate, quarantine and the handle cache.
 
 (module step_cases.store_classify
   (import result :as res)
   (import db_mobile.segment :as sg)
   (import db_mobile.store :as st)
-  (import step_cases.store_kit :only (steps chk all= err= perr= fails rep-b set-b ed1 mk-slot created stable
-      destroying fill-quar))
-  (export g-classify-gate g-quar-hcache g-mutation-gaps)
+  (import step_cases.store_kit :only (steps chk all= err= perr= fails rep-b set-b ok-str ed1 mk-slot
+      mk-gen created stable destroying fill-quar native-fs open-any open-ro seed pend))
+  (export g-classify-gate g-quar-hcache g-mutation-gaps g-lifecycle-mutation-gaps)
 
   ;; Classify the edition from each row (code destroying created stable slot0 slot1 log1-stat listing).
   (defmacro classify-cases (rows)
@@ -193,4 +193,37 @@
                         ((res/Ok (cons _ kept)) (st/hcache-explicit-flush hc "a" t))
                         (:let gone (st/hcache-delete-file hc "a"))
                         ((res/Ok (cons _ again)) (st/hcache-explicit-flush gone "a" nil)))
-                  (and early (not kept) again (perr= (st/hcache-explicit-flush gone "a" t) 7))))))))
+                  (and early (not kept) again (perr= (st/hcache-explicit-flush gone "a" t) 7)))))))
+
+  ;; Group 10: lifecycle faults the other groups miss, each with its valid control beside it.
+  (def g-lifecycle-mutation-gaps () -> bool
+    (let* ((ed (ed1)) (a (st/ReadAbsent))
+           (mk (st/ReadOk (created "db1" ed 2 2)))
+           (mt (st/ReadOk (stable "db1" ed 2 2)))
+           ;; The same mode and class as the creation record, but twice its heap budget.
+           (mt-hb (st/ReadOk (ok-str (st/admt-encode (st/make-creationrec 2 2 2097152 ed "db1")))))
+           (q64 (fill-quar (st/quar-empty) 0 64)) (q-again (st/quar-mark q64 "ka"))
+           (none (open-files (st/hcache-empty (sg/DUR-MODE-NONE)) (list "a")))
+           (full (open-files (st/hcache-empty (sg/DUR-MODE-FULL)) (list "a")))
+           (garbage (seed (native-fs 2 "boot-1") "notes" ed "genesis.adms" (mk-gen))))
+      (and (chk "an intent marker stays active when the current boot id is not a valid one"
+                (and (st/intent-failed-active-p ".intent-failed-boot-1" t "boot-1")
+                     (st/intent-failed-active-p ".intent-failed-boot-1" t "bad/boot")
+                     (not (st/intent-failed-active-p ".intent-failed-boot-1" t "boot-2"))))
+           (chk "records that disagree only on the heap budget are corrupt (5), not stable"
+                (classify-cases ((3 a mk mt a a (st/StatAbsent) (st/ListOk nil))
+                                 (5 a mk mt-hb a a (st/StatAbsent) (st/ListOk nil)))))
+           (chk "marking a known key again at capacity does not latch the quarantine registry"
+                (and (fx= (st/quar-count q-again) 64) (not (st/quar-latched-p q-again))
+                     (st/quar-has-p q-again "ka") (not (st/quar-has-p q-again "unseen"))
+                     (st/quar-latched-p (st/quar-mark q-again "overflow-key"))))
+           (chk "an explicit flush in none mode runs no flush, so a failing device cannot poison it"
+                (steps (((res/Ok (cons hc flushed))
+                          (st/hcache-explicit-flush (st/hcache-mark-dirty none "a") "a" t)))
+                  (and (not flushed) (not (st/hcache-poisoned-p hc))
+                       (perr= (st/hcache-explicit-flush (st/hcache-mark-dirty full "a") "a" t) 7))))
+           (chk "a read-only open reports garbage as missing without removing any of it"
+                (steps ((kept (fails (open-ro garbage "notes") 3))
+                        (gone (fails (open-any garbage "notes") 3)))
+                  (and (equal (pend kept "notes" ed "genesis.adms") (mk-gen))
+                       (equal (pend gone "notes" ed "genesis.adms") ""))))))))

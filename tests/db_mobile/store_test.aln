@@ -5,7 +5,8 @@
 ;;; The groups live in step_cases/store_*.aln.
 
 (import step_cases.store_records :only (g-errors-validators g-records g-record-boundaries))
-(import step_cases.store_classify :only (g-classify-gate g-quar-hcache g-mutation-gaps))
+(import step_cases.store_classify :only (g-classify-gate g-quar-hcache g-mutation-gaps
+    g-lifecycle-mutation-gaps))
 (import step_cases.store_lifecycle :only (g-sim-core))
 (import step_cases.store_quarantine :only (g-sim-quar-dest))
 (import step_cases.store_crash_matrix :only (g-crash-matrix))
@@ -17,4 +18,5 @@
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
-                    g-crash-matrix g-record-boundaries g-mutation-gaps) 1))
+                    g-crash-matrix g-record-boundaries g-mutation-gaps
+                    g-lifecycle-mutation-gaps) 1))
