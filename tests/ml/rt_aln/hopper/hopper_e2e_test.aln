@@ -1215,6 +1215,10 @@
               (car (h/b2-w4a16-gemv (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
                                     d2 p (* p 2) (* p 3) (* p 4) 1 big 128 77)))
     (check-eq "splits stay at the cap" (h/b1-kvq-decode-pick-splits 2 2 100000) (h/b1-kvq-decode-pick-splits 2 2 half))
+    (check-eq "moe workspace at max experts and one more" '(6144 0)
+              (list (h/b2-moe-workspace-bytes 1 256 1) (h/b2-moe-workspace-bytes 1 257 1)))
+    (check-eq "moe workspace at max top-k, one more, and top-k above experts" '(192 0 0)
+              (list (h/b2-moe-workspace-bytes 1 8 8) (h/b2-moe-workspace-bytes 1 16 9) (h/b2-moe-workspace-bytes 1 4 5)))
     (check-eq "row count beyond int" 1
               (car (h/b1-fp8-quant-rowwise (lambda ((op sym) (a (list any))) -> any (hopper-op rig dev op a))
                                            d p (* p 2) (* p 3) big 512 77)))

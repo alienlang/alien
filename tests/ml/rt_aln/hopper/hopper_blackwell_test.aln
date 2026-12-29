@@ -1163,6 +1163,11 @@
     (check-eq "plans by mode" '(3 3 4)
               (map-list (lambda (m) (get (hb/hopper-blackwell-fa4-plan-launch (put r 'mode m)) 'variant)) '(0 1 2)))
     (check-eq "no plan for heads that KV heads do not divide" nil (hb/hopper-blackwell-fa4-plan-launch (put r 'hkv 3)))
+    (check-eq "scale at the low and high edge still plans" '(3 3)
+              (map-list (lambda (v) (let ((plan (hb/hopper-blackwell-fa4-plan-launch (put r 'scale-bits v)))) (if plan (get plan 'variant) nil)))
+                        '(34086122 2133946903)))
+    (check-eq "no plan for a scale past either edge" '(nil nil)
+              (map-list (lambda (v) (hb/hopper-blackwell-fa4-plan-launch (put r 'scale-bits v))) '(34086121 2133946904)))
     (check-eq "no plan for another mode" '(nil nil nil nil)
               (map-list (lambda (m) (hb/hopper-blackwell-fa4-plan-launch (put r 'mode m))) '(-1 -2 3 -1152921504606846976)))))
 
