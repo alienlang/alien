@@ -26,7 +26,7 @@
 (import arm64_min_mods.objects :only (check-full-mir-lowering check-mirmod-metadata check-one
                                       check-r2-ios-sim-and-ui-v1 check-rejects-bad-prefix
                                       check-rejects-bad-profile check-surface-profile))
-(import arm64_min_mods.stub_cases :only (check-size-ceiling check-stub-closure check-unreachable-fns
+(import arm64_min_mods.stub_cases :only (check-link-limits check-size-ceiling check-stub-closure check-unreachable-fns
                                          check-w19a-stubs check-w20c-arm64-guards check-w21e-vec-reg-stubs
                                          check-w22e-struct-vec3-reg-stubs check-w392-cstr-guard))
 (import arm64_min_mods.regressions :only (check-compact-pool-and-empty-cstr check-large-case-cold-tail-labels
@@ -58,6 +58,7 @@
       (check-stub-closure)
       (check-size-ceiling)
       (check-unreachable-fns)
+      (check-link-limits)
       (check-w23a-vec45-struct4-leaf)
       (check-w23c-audit-guards)
       (check-w24a-vec6-shifts-spaces1)
