@@ -12,7 +12,7 @@
 (def- no-answer ((_q http/HttpReq)) -> any "text")
 
 ;; Entry point.
-(def main () -> i64 (!io !fs-ro !actors !dyn)
+(def main () -> i64 (!io !fs-ro !actors !dyn !try)
   (let* ((ck (tls/acr-tls-self-signed-cert)) (s (need "acr_https" (http/acr-https-serve-opts 0 no-answer (car ck) (cdr ck) (map)))))
     (each-refused "acr_https without an answer"
       (make-peer (http/acr-http-port s) nil (need "pin" (tls/acr-tls-cert-pubkey (car ck)))) (list (cons 500 (ask "/" ""))))
