@@ -11,9 +11,18 @@
 ;;;    too early for the pages is refused without a change to it.
 ;;; 4. Commits after the damaged page: a log that starts past the older page stays PG-ERR-WAL. After an open, which
 ;;;    writes a checkpoint too, both pages know the same root, and every row is there.
+;;; 5. A bulk load into the emptied root page changes the height of the tree, but not its root: an open with the older
+;;;    page takes the height from the tree. A wrong one breaks batch updates, vacuum and an open with a write buffer.
+;;; 6. What the check must not trust: a damaged or malformed page on the way down, a damaged block, a block of another
+;;;    file, records out of order. And what it must not refuse: records from before the checkpoint, the last LSN.
+;;; 7. The rescue that docs/db.md describes finds every row in each refused file with an empty log, also behind a
+;;;    db.pager_schema table with its heap.dat.
 
 (import db.pager :as pg)
 (import db.pager_wb :as wb)
+(import db.pager_vacuum :as pv)
+(import db.pager_schema :as ps)
+(import db.types :as dbt)
 (import pager_helpers :only (say chk scratch file-size file-peek file-poke file-truncate))
 
 ;; Put keys i..n-1 with the value 7 i + d, committing every 500.
@@ -30,13 +39,14 @@
                      (fx= (i64-vec-ref s1 (pg/pager-ix-val)) (fx+ (fx* 7 i) d)))))
       (count s1 (fx+ i 1) n d (if hit (fx+ k 1) k)))))
 
-;; What an open of dir gives: (error, value register, rows found of 0..n-1, row count).
+;; What an open of dir gives: (error, value register, rows found of 0..n-1, row count, found register, height).
 (def- opened ((dir str) (n i64) (d i64)) -> (list i64) (!fs !fs-ro !try)
   (let* (((s !i64-vec) (pg/pager-open dir 64 1)) (e (i64-vec-ref s (pg/pager-ix-err)))
          (v (i64-vec-ref s (pg/pager-ix-val))) (rows (i64-vec-ref s (pg/pager-ix-rows)))
+         (f (i64-vec-ref s (pg/pager-ix-found))) (h (i64-vec-ref s (pg/pager-ix-height)))
          ((s1 !i64-vec) (count s 0 n d 0)) (k (i64-vec-ref s1 (pg/pager-ix-scan-n)))
          (_c (pg/pager-crash-close s1)))
-    (list e v k rows)))
+    (list e v k rows f h)))
 
 (def- db ((dir str)) -> str (cat dir "/pager.db"))
 (def- wal ((dir str)) -> str (cat dir "/pager.wal"))
@@ -46,6 +56,19 @@
 (def- newer ((dir str)) -> i64 (!fs !fs-ro)
   (if (fx> (bytes-i64-at (file-peek (db dir) (fx+ 4096 72) 8) 0) (bytes-i64-at (file-peek (db dir) 72 8) 0)) 1 0))
 
+;; Page pid of a pager.db image, the page that its last entry leads to, and the last leaf below it.
+(def- page ((file str) (pid i64)) -> str (sub file (fx* pid 4096) (fx+ (fx* pid 4096) 4096)))
+(def- last-child ((p str)) -> i64 (bytes-i64-at p (fx+ 56 (fx* 16 (fx+ (bytes-u32-at p 36) (bytes-i64-at p 24))))))
+(def- last-leaf ((file str) (pid i64)) -> i64
+  (let ((p (page file pid))) (if (fx= (bytes-u32-at p 4) 2) pid (last-leaf file (last-child p)))))
+
+;; Levels of the tree below page pid of a pager.db image, counted along the first children.
+(def- levels ((file str) (pid i64)) -> i64
+  (let ((p (page file pid))) (if (fx= (bytes-u32-at p 4) 2) 1 (fx+ 1 (levels file (bytes-i64-at p 40))))))
+
+;; Word at byte off of the newer meta page of dir: 16 LSN, 24 root, 40 height.
+(def- meta ((dir str) (off i64)) -> i64 (!fs !fs-ro) (bytes-i64-at (page (content (db dir)) (newer dir)) off))
+
 ;; Damage six bytes of meta page slot.
 (def- hurt ((dir str) (slot i64)) -> i64 (!fs !fs-ro) (file-poke (db dir) (fx+ (fx* slot 4096) 100) "damage"))
 
@@ -54,43 +77,87 @@
   (let (((s !i64-vec) (pg/pager-checkpoint (puts (pg/pager-open dir 64 1) 0 n1 d1))))
     (pg/pager-close (puts s (if (fx= d1 d2) n1 0) n2 d2))))
 
-;; The newer page of dir is damaged and its root is not the one of the older page: refused twice, naming the page, with
-;; both files untouched; once the page is restored, all n rows are there.
+;; Rows i..n-1 of leaf page p put into s.
+(def- leaf-rows ((s !i64-vec) (p str) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) s
+    (let ((o (fx+ 64 (fx* 16 (fx+ i (bytes-u32-at p 36))))))
+      (leaf-rows (pg/pager-put s (bytes-i64-at p o) (bytes-i64-at p (fx+ o 8))) p (fx+ i 1) n))))
+
+;; The rescue of docs/db.md: every row in a leaf with a good checksum, from page pid of a pager.db image on, put into s.
+(def- rescue ((s !i64-vec) (file str) (pid i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= (fx* pid 4096) (len file)) (pg/pager-commit s)
+    (let* ((p (page file pid)) (leaf (and (wb/page-valid-p p pid) (fx= (bytes-u32-at p 4) 2))))
+      (rescue (if leaf (leaf-rows s p 0 (bytes-i64-at p 24)) s) file (fx+ pid 1)))))
+
+;; An open of dir is refused twice with error e and value register v, without a found flag, a row or a change to a file.
+(def- shut ((name str) (dir str) (e i64) (v i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((b0 (content (db dir))) (w0 (content (wal dir))) (a (opened dir 300 0)) (b (opened dir 300 0)))
+    (chk (cat name ": refused, files unchanged: " (str a))
+         (and (equal a (list e v 0 (nth 3 a) 0 (nth 5 a))) (equal a b)
+              (equal b0 (content (db dir))) (equal w0 (content (wal dir)))))))
+
+;; The newer page of dir is damaged and its root is not the one of the older page: refused, naming the page. The rescue
+;; finds all n rows, and once the page is restored, they are there again.
 (def- refused ((name str) (dir str) (n i64)) -> bool (!io !fs !fs-ro !try)
-  (let* ((slot (newer dir)) (sound (file-peek (db dir) (fx* slot 4096) 4096)) (h (hurt dir slot))
-         (b0 (content (db dir))) (w0 (content (wal dir))) (a (opened dir n 0)) (b (opened dir n 0))
-         (same (and (equal b0 (content (db dir))) (equal w0 (content (wal dir)))))
+  (let* ((slot (newer dir)) (sound (file-peek (db dir) (fx* slot 4096) 4096)) (h (hurt dir slot)) (new (cat dir "-rescued"))
+         (a (shut name dir (pg/PG-ERR-CRC) (fx+ slot 1)))
+         (e (pg/pager-close (rescue (pg/pager-open new 64 1) (content (db dir)) 2))) (b (opened new n 0))
          (r (file-poke (db dir) (fx* slot 4096) sound)) (c (opened dir n 0)))
-    (and (chk (cat name ": refused, no row reported, page named: " (str a))
-              (and (fx= h 6) (equal a (list (pg/PG-ERR-CRC) (fx+ slot 1) 0 (nth 3 a)))))
-         (chk (cat name ": refused again, files unchanged") (and (equal a b) same))
+    (and a (chk (cat name ": all rows rescued: " (str b)) (and (fx= h 6) (fx= e 0) (fx= (nth 2 b) n) (fx= (nth 3 b) n)))
          (chk (cat name ": opens once the page is restored: " (str c))
               (and (fx= r 4096) (fx= (nth 0 c) 0) (fx= (nth 2 c) n))))))
 
-;; dir opens without an error, finds every row i < n with the value 7 i + d and counts them, now and once more.
-(def- opens ((name str) (dir str) (n i64) (d i64)) -> bool (!io !fs !fs-ro !try)
-  (let* ((a (opened dir n d)) (b (opened dir n d))
+;; dir opens without an error, finds every row i < n with the value 7 i + d and counts them, now and once more, and knows
+;; the height of its tree.
+(def- reads ((name str) (dir str) (n i64) (d i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((a (opened dir n d)) (b (opened dir n d)) (h (levels (content (db dir)) (meta dir 24)))
          (ok (lambda ((r (list i64))) -> bool
-               (and (fx= (nth 0 r) 0) (fx= (nth 2 r) n) (fx= (nth 3 r) n)))))
-    (chk (cat name ": opens with every row: " (str a)) (and (ok a) (ok b)))))
+               (and (fx= (nth 0 r) 0) (fx= (nth 2 r) n) (fx= (nth 3 r) n) (fx= (nth 5 r) h)))))
+    (chk (cat name ": opens with every row, height " (str h) ": " (str a)) (and (ok a) (ok b) (fx= (meta dir 40) h)))))
+
+;; The same, and a batch update and a vacuum work, which both rely on the height.
+(def- opens ((name str) (dir str) (n i64) (d i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((ok (reads name dir n d)) (k (i64-vec-from-list (keys (fx/ n 7) nil 7))) (v (i64-vec-from-list (keys (fx/ n 7) nil 49)))
+         ((s !i64-vec) (pg/pager-commit (pg/pager-update-batch (pg/pager-open dir 64 1) k v)))
+         (e (i64-vec-ref s (pg/pager-ix-err))) ((s1 !i64-vec) (pv/pager-vacuum s)) (f (i64-vec-ref s1 (pg/pager-ix-found)))
+         (z (pg/pager-close s1)) (b (opened dir n 0)))
+    (and ok (chk (cat name ": batch update and vacuum: " (str (list e f z)))
+                 (and (fx= e 0) (fx= f 1) (fx= z 0) (fx= (nth 3 b) n) (or (not (fx= d 0)) (fx= (nth 2 b) n)))))))
 
 ;; The multiples of m below n * m in front of acc.
 (def- keys ((n i64) (acc (list i64)) (m i64)) -> (list i64)
   (if (fx<= n 0) acc (keys (fx- n 1) (cons (fx* m (fx- n 1)) acc) m)))
 
-;; 1. The newer page is damaged, the log is empty.
+;; Bulk load rows 0..n-1 into an empty tree.
+(def- bulk ((s !i64-vec) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (pg/pager-bulk-load s (i64-vec-from-list (keys n nil 1)) (i64-vec-from-list (keys n nil 7))))
+
+;; Delete keys i..n-1.
+(def- dels ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) (pg/pager-commit s) (dels (pg/pager-del s i) (fx+ i 1) n)))
+
+;; 1. The newer page is damaged, the log is empty. In "rebuilt" page 2 is an empty leaf of a tree that was deleted.
 (def- newer-damaged ((work str)) -> bool (!io !fs !fs-ro !try)
   (let* ((dir (lambda ((s str)) -> str (cat work "/" s)))
-         (bulk (i64-vec-from-list (keys 5000 nil 1))) (vals (i64-vec-from-list (keys 5000 nil 7)))
-         ((e !i64-vec) (pg/pager-bulk-load (pg/pager-open (dir "bulk") 64 1) bulk vals))
+         ((e !i64-vec) (pg/pager-checkpoint (puts (pg/pager-open (dir "rebuilt") 64 1) 0 200 0)))
          (made (list (two-checkpoints (dir "leaf") 200 0 900 0) (two-checkpoints (dir "inner") 60000 0 70000 0)
-                     (two-checkpoints (dir "same") 3000 1 3000 2) (pg/pager-close e)))
-         (_s (hurt (dir "same") (newer (dir "same"))))
-         (_b (hurt (dir "bulk") (newer (dir "bulk")))))
+                     (two-checkpoints (dir "same") 3000 1 3000 2) (pg/pager-close (bulk (dels (puts e 200 900 0) 0 900) 5000))))
+         (_s (hurt (dir "same") (newer (dir "same")))))
     (and (chk (cat "setup " (str made)) (equal made (list 0 0 0 0)))
          (refused "root leaf split" (dir "leaf") 900) (refused "inner root split" (dir "inner") 70000)
-         (opens "bulk load into the empty root page" (dir "bulk") 5000 0)
+         (refused "root split, all deleted, bulk load" (dir "rebuilt") 5000)
          (opens "same root, all values changed" (dir "same") 3000 2))))
+
+;; The older page and the last leaf are damaged. The newer page is right, so the file opens as before, and the walk that
+;; ends at the damaged leaf doesn't change the height. The rows of that leaf give an error. The log still holds a record from
+;; before the checkpoint, as after a power failure just before the log is cut.
+(def- leaf-damaged ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (two-checkpoints dir 900 0 900 1)) (_h (hurt dir (fx- 1 (newer dir)))) (end (last-leaf (content (db dir)) (meta dir 24)))
+         (w (file-poke (db dir) (fx+ (fx* end 4096) 4000) "damage")) (ck (meta dir 16))
+         (l (file-poke (wal dir) 0 (block 827806785 (fxand (meta dir 80) 4294967295) (plus-one ck ck)))) (a (opened dir 100 1))
+         ((s !i64-vec) (pg/pager-get (pg/pager-open dir 64 1) 899)) (e (i64-vec-ref s (pg/pager-ix-err))) (_c (pg/pager-crash-close s)))
+    (chk (cat "older page and last leaf damaged: opens, height 2, error at the leaf: " (str (list a e)))
+         (and (fx= c 0) (fx= w 6) (fx= l 56) (fx= (nth 0 a) 0) (fx= (nth 2 a) 100) (fx= (nth 5 a) 2) (fx= (meta dir 40) 2) (fx= e (pg/PG-ERR-CRC))))))
 
 ;; 2. The older page is damaged, both are, or only the first one was written.
 (def- other-pages ((work str)) -> bool (!io !fs !fs-ro !try)
@@ -105,7 +172,7 @@
          (_l (hurt (dir "log") (fx- 1 (newer (dir "log"))))) (b (opened (dir "both") 900 0)))
     (and (chk (cat "setup " (str made)) (equal made (list 0 0 0 0)))
          (opens "older page damaged" (dir "older") 900 0)
-         (chk (cat "both pages damaged: refused " (str b)) (equal b (list (pg/PG-ERR-CRC) 3 0 (nth 3 b))))
+         (chk (cat "both pages damaged: refused " (str b)) (equal b (list (pg/PG-ERR-CRC) 3 0 (nth 3 b) 0 (nth 5 b))))
          (opens "one checkpoint only, no row" (dir "first") 0 0)
          (opens "older page damaged, the root split in the log and pages written early" (dir "log") 5000 0))))
 
@@ -130,18 +197,32 @@
     (let ((l (bytes-i64-at file (fx+ (fx* p 4096) 16))))
       (last-page file (fx+ p 1) (if (fx> l (car best)) (cons l p) best)))))
 
+;; The files of dir as they were (image before), except for page p, which is already the one of image after, and the log.
+;; The older meta page is damaged. 1 when all of that was written.
+(def- one-page ((dir str) (before str) (after str) (p i64) (log str)) -> i64 (!fs !fs-ro)
+  (let* ((cut (fx+ (file-truncate (db dir) 0) (file-truncate (wal dir) 0))) (w (file-poke (db dir) 0 before))
+         (one (file-poke (db dir) (fx* p 4096) (page after p))) (l (file-poke (wal dir) 0 log)) (h (hurt dir (fx- 1 (newer dir)))))
+    (if (and (fx= cut 0) (fx= w (len before)) (fx= one 4096) (fx= l (len log)) (fx= h 6)) 1 0)))
+
 ;; A power failure while the pages are written: only the page of the very last commit arrived, neither the new root nor
 ;; any other page. The log leads exactly to that page.
 (def- one-page-written ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((c (pg/pager-crash-close (puts (pg/pager-checkpoint (puts (pg/pager-open dir 512 1) 0 200 0)) 200 5000 0)))
          (before (content (db dir))) (log (content (wal dir))) (o (opened dir 5000 0)) (after (content (db dir)))
-         (p (cdr (last-page after 2 (cons -1 0)))) (at0 (fx* p 4096)) (cut (file-truncate (db dir) 0))
-         (w (file-poke (db dir) 0 before)) (one (file-poke (db dir) at0 (sub after at0 (fx+ at0 4096))))
-         (l (file-poke (wal dir) 0 log)) (h (hurt dir (fx- 1 (newer dir)))))
+         (p (cdr (last-page after 2 (cons -1 0)))) (w (one-page dir before after p log)))
     (and (chk (cat "one page written: setup, page " (str p))
-              (and (fx= c 0) (fx= (nth 0 o) 0) (fx> p 3) (fx< (len before) (len after)) (fx= cut 0)
-                   (fx= w (len before)) (fx= one 4096) (fx= l (len log)) (fx= h 6)))
+              (and (fx= c 0) (fx= (nth 0 o) 0) (fx> p 3) (fx< (len before) (len after)) (fx= w 1)))
          (opens "one page written, older meta page damaged" dir 5000 0))))
+
+;; The same, but the log is lost, so that a single page shows that there was more: page 2, once the only leaf (n1 = 200), or
+;; the last page of the file (n1 = 900). In both cases it is the last leaf, which has been split. Refused.
+(def- one-page-newer ((dir str) (n1 i64) (n2 i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-crash-close (puts (pg/pager-checkpoint (puts (pg/pager-open dir 512 1) 0 n1 0)) n1 n2 0)))
+         (before (content (db dir))) (last (last-leaf before (meta dir 24))) (_o (opened dir n2 0)) (after (content (db dir)))
+         (p (if (fx= n1 200) 2 (fx- (fxshr (len before) 12) 1))) (w (one-page dir before after p "")) (name (cat "only page " (str p) " is newer")))
+    (and (chk (cat name ": setup")
+              (and (fx= c 0) (fx= last p) (fx> (bytes-i64-at (page after p) 48) 0) (fx= (bytes-i64-at (page before p) 48) 0) (fx= w 1)))
+         (shut name dir (pg/PG-ERR-CRC) (fx- 2 (newer dir))))))
 
 ;; The newer page is damaged and the log ends in a torn block after key n, long before the pages: before the first split
 ;; of the root the open is refused, and the log is not cut at that block, which a replay would do. After the last split
@@ -175,6 +256,118 @@
          (chk "log after an open: setup" (and (fx= c1 0) (fx= c2 0)))
          (opens "log after an open" next 1000 0))))
 
+;; 5. The older page is from a bulk load of n1 rows. They are deleted and n2 loaded into the same root page, then the newer
+;; page is damaged.
+(def- height-changed ((dir str) (n1 i64) (h1 i64) (n2 i64) (h2 i64)) -> bool (!io !fs !fs-ro !try)
+  (let* (((s !i64-vec) (pg/pager-checkpoint (bulk (pg/pager-open dir 512 1) n1)))
+         (c (pg/pager-close (bulk (dels s 0 n1) n2))) (file (content (db dir))) (slot (newer dir)) (_h (hurt dir slot))
+         (old (page file (fx- 1 slot))) (name (cat "height " (str h1) " to " (str h2))))
+    (and (chk (cat name ": setup")
+              (and (fx= c 0) (fx= (bytes-i64-at old 40) h1) (fx= (bytes-i64-at (page file slot) 40) h2)
+                   (fx= (bytes-i64-at old 24) (bytes-i64-at (page file slot) 24))))
+         (opens name dir n2 0))))
+
+;; s with the bytes b at offset o, and the same for page pid of dir, with a new checksum.
+(def- patch ((s str) (o i64) (b str)) -> str (cat (sub s 0 o) b (sub s (fx+ o (len b)) (len s))))
+(def- forge ((dir str) (pid i64) (o i64) (b str)) -> i64 (!fs !fs-ro)
+  (file-poke (db dir) (fx* pid 4096) (wb/page-seal (patch (page (content (db dir)) pid) o b))))
+
+;; 6. A tree with root 4 whose older page could be used, but a page on the way to the last leaf can't be trusted (kind).
+(def- bad-page ((work str) (kind i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat work "/page" (str kind))) (c (two-checkpoints dir 900 1 900 2)) (slot (newer dir)) (_h (hurt dir slot))
+         (file (content (db dir))) (end (last-leaf file 4)) (name (nth kind (list "last leaf damaged" "root page damaged" "key count of the last leaf wrong"
+           "page type 3" "root page leads to itself" "root page leads past the end of the file" "root page leads to page -5")))
+         (to (lambda ((p i64)) -> i64 (forge dir 4 (fx+ 56 (fx* 16 (fx+ (bytes-u32-at (page file 4) 36) (bytes-i64-at (page file 4) 24)))) (bytes-u64 p))))
+         (w (cond ((fx= kind 0) (file-poke (db dir) (fx+ (fx* end 4096) 4000) "damage")) ((fx= kind 1) (file-poke (db dir) 20384 "damage"))
+                  ((fx= kind 2) (forge dir end 24 (bytes-u64 (fx+ (bytes-i64-at (page file end) 24) 1)))) ((fx= kind 3) (forge dir 4 4 (bytes-u32 3)))
+                  ((fx= kind 4) (to 4)) ((fx= kind 5) (to (fxshr (len file) 12))) (t (to -5)))))
+    (and (chk (cat name ": setup") (and (fx= c 0) (fx> end 4) (fx= (bytes-i64-at (page file slot) 24) 4) (fx= w (if (fx< kind 2) 6 4096))))
+         (shut name dir (pg/PG-ERR-CRC) (fx+ slot 1)))))
+
+;; An inner page without a key has only its first child. No page of the pager is like that, but every reader takes it.
+(def- no-key ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (two-checkpoints dir 900 1 900 2)) (_h (hurt dir (newer dir))) (end (last-leaf (content (db dir)) 4))
+         (w (forge dir 4 24 (bytes-concat (list (bytes-u64 0) (bytes-u64 (wb/layout-word 0 0)) (bytes-u64 end))))) (a (opened dir 900 2)))
+    (chk (cat "root page without a key: opens, height 2: " (str a))
+         (and (fx= c 0) (fx= w 4096) (fx= (nth 0 a) 0) (fx> (nth 2 a) 0) (fx= (nth 2 a) (nth 3 a)) (fx= (nth 5 a) 2)))))
+
+;; A WAL block of generation gen with the records in words, and the smallest record: LSN lsn, a row count of plus one.
+(def- block ((magic i64) (gen i64) (words (list i64))) -> str
+  (let* ((p (bytes-concat (map-u64 words))) (h (cat (bytes-u32 magic) (bytes-u32 gen) (bytes-u64 (nth 1 words)) (bytes-u64 (fxshr (len p) 3)))))
+    (cat h (bytes-u32 (crc32c-str (crc32c-str 0 h 0 24) p 0 (len p))) (bytes-u32 0) p)))
+(def- map-u64 ((l (list i64))) -> (list str) (if (null l) nil (cons (bytes-u64 (car l)) (map-u64 (cdr l)))))
+(def- plus-one ((lsn i64) (to i64)) -> (list i64) (if (fx> lsn to) nil (cons 775 (cons lsn (cons 0 (plus-one (fx+ lsn 1) to))))))
+
+;; 6. The root was split in the last block of the log. With the newer page damaged the file opens by that log, also with
+;; records from before the checkpoint in front of it (e.g. a meta record that a replay skips). It is refused when the block
+;; is damaged, isn't one, or is from another file. A log of records that replay would refuse never makes the old root good
+;; enough, and one that starts one record too late is an error of the log.
+(def- bad-log ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* (((s !i64-vec) (puts (pg/pager-checkpoint (puts (pg/pager-open dir 64 1) 0 200 0)) 200 490 0)) (log (content (wal dir)))
+         (c (pg/pager-close s)) (slot (newer dir)) (sound (page (content (db dir)) slot)) (_h (hurt dir slot)) (file (content (db dir))) (m (page file (fx- 1 slot)))
+         (ck (bytes-i64-at m 16)) (gen (bytes-u32-at m 80)) (hi (car (last-page file 2 (cons -1 0)))) (n (len log)) (crc (pg/PG-ERR-CRC))
+         (reseal (lambda ((b str)) -> str (patch b 24 (bytes-u32 (crc32c-str (crc32c-str 0 b 0 24) b 32 (fx- n 32))))))
+         (with (lambda ((name str) (l str) (e i64)) -> bool
+                 (let* ((_c (file-truncate (wal dir) 0)) (_w (file-poke (wal dir) 0 l))) (shut name dir e (if (fx= e crc) (fx+ slot 1) 0)))))
+         (bad-meta (list 1540 ck 0 1 0 1)) (rec (lambda ((w (list i64))) -> str (block (bytes-u32-at log 0) gen w))))
+    (and (chk (cat "log cases: setup " (str (list ck hi n)))
+              (and (fx= c 0) (fx> ck 1) (fx> hi (fx+ ck 9)) (fx= n (fx+ 32 (fx* 8 (bytes-i64-at log 16)))) (equal log (reseal log))))
+         (with "last block damaged" (patch log (fx- n 8) "damage") crc)
+         (with "last block has another magic number" (reseal (patch log 0 (bytes-u32 1))) crc)
+         (with "last block from another file" (reseal (patch log 4 (bytes-u32 (fxxor gen 1)))) crc)
+         (with "records out of order" (rec (append (plus-one (fx+ ck 1) (fx+ ck 1)) (plus-one hi hi))) crc)
+         (with "bad meta record" (rec (append (list 1540 (fx+ ck 1) 0 1 0 1) (plus-one (fx+ ck 2) hi))) crc)
+         (with "record for page 1" (rec (append (list 1281 (fx+ ck 1) 1 5 5) (plus-one (fx+ ck 2) hi))) crc)
+         (with "record longer than the block" (rec (append (list 262151 (fx+ ck 1) 0) (plus-one (fx+ ck 2) hi))) crc)
+         (with "log ends one record before the pages" (rec (plus-one (fx+ ck 1) (fx- hi 1))) crc)
+         (with "log starts one record too late" (rec (plus-one (fx+ ck 2) (fx+ ck 3))) (pg/PG-ERR-WAL))
+         (let* ((_c (file-truncate (wal dir) 0)) (w (file-poke (wal dir) 0 (cat (rec bad-meta) log))))
+           (and (fx= w (fx+ n 80)) (reads "bad meta record from before the checkpoint, then the log" dir 490 0)))
+         (let ((_w (file-poke (db dir) 0 (patch file (fx* slot 4096) sound))))
+           (with "log from another file, both meta pages good" (reseal (patch log 4 (bytes-u32 (fxxor gen 1)))) (pg/PG-ERR-WAL))))))
+
+;; A log that holds one record from before the checkpoint, which names root 2, while root 4 is right all the time.
+(def- old-record ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (two-checkpoints dir 900 1 900 2)) (slot (newer dir)) (_h (hurt dir slot)) (m (page (content (db dir)) (fx- 1 slot)))
+         (w (file-poke (wal dir) 0 (block 827806785 (bytes-u32-at m 80) (list 1540 (bytes-i64-at m 16) 0 2 3 1)))))
+    (and (chk "old record: setup" (and (fx= c 0) (fx= w 80) (fx= (bytes-i64-at m 24) 4))) (opens "old record names an old root" dir 900 2))))
+
+;; The log ends with the last possible LSN, 2^60 - 1, on the only page that was written: the first split of the root needs
+;; five records, and one more changes the new leaf.
+(def- last-lsn ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (puts (pg/pager-open dir 64 1) 0 252 0))) (top 1152921504606846975) (l (bytes-u64 (fx- top 6)))
+         (f (fx+ (forge dir 0 16 l) (fx+ (forge dir 1 16 l) (forge dir 2 16 l))))
+         (e (pg/pager-crash-close (pg/pager-commit (pg/pager-put (pg/pager-put (pg/pager-open dir 64 1) 252 5) 252 1764))))
+         (before (content (db dir))) (log (content (wal dir))) (_o (opened dir 253 0)) (after (content (db dir)))
+         (at0 (last-page after 2 (cons -1 0))) (w (one-page dir before after (cdr at0) log)))
+    (and (chk (cat "last LSN: setup " (str at0)) (and (fx= c 0) (fx= f 12288) (fx= e 0) (fx= (car at0) top) (fx= (cdr at0) 3) (fx= w 1)))
+         (reads "log ends with the last LSN" dir 253 0))))
+
+;; 7. A db.pager_schema table with rows i..n-1: a name of 40 to 47 bytes, which is in heap.dat, and an index on it.
+(def- name-of ((i i64)) -> str (cat "a name that is long enough for heap.dat " (str i)))
+(def- table ((dir str)) -> !i64-vec (!fs !fs-ro !try) (ps/pschema-open dir (list (ps/make-pcol "name" 'str)) 64 1))
+(def- fill ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) (ps/pschema-commit s) (fill (ps/pschema-put s (dbt/make-dbrow i (vec (dbt/DbText (name-of i))))) (fx+ i 1) n)))
+
+;; Rows i..n-1 of the table that are found by their key and by their name, added to k.
+(def- filled ((s !i64-vec) (i i64) (n i64) (k i64)) -> i64 (!fs !fs-ro !try)
+  (if (fx>= i n) (let ((_c (ps/pschema-crash-close s))) k)
+    (let* (((s1 !i64-vec) (ps/pschema-get s i)) (f (i64-vec-ref s1 (ps/pschema-ix-found)))
+           (r (if (fx= f 1) (ps/pschema-row (i64-vec-ref s1 (ps/pschema-ix-fd)) (i64-vec-ref s1 (ps/pschema-ix-loc)) i) nil))
+           (same (and (not (null r)) (equal r (dbt/make-dbrow i (vec (dbt/DbText (name-of i)))))))
+           ((s2 !i64-vec) (ps/pschema-idx-lookup s1 0 (dbt/DbText (name-of i)) 10 -1))
+           (one (and (fx= (i64-vec-ref s2 (ps/pschema-ix-count)) 1) (fx= (i64-vec-ref s2 (pg/pager-ix-scan-key 0)) i))))
+      (filled s2 (fx+ i 1) n (if (and same one) (fx+ k 1) k)))))
+
+;; The table is refused when its root was split since the older page. The rows of its pager.db in a new one, beside copies
+;; of heap.dat and schema.aps, are the whole table again.
+(def- table-rescue ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((new (cat dir "-rescued")) ((s !i64-vec) (ps/pschema-checkpoint (fill (ps/pschema-idx-create (table dir) 0) 0 50)))
+         (c (ps/pschema-close (fill s 50 700))) (slot (newer dir)) (_h (hurt dir slot)) (a (shut "table" dir (pg/PG-ERR-CRC) (fx+ slot 1)))
+         (e (pg/pager-close (rescue (pg/pager-open new 64 1) (content (db dir)) 2)))
+         (cp (nth 0 (sys-exec (list "cp" "--" (cat dir "/heap.dat") (cat dir "/schema.aps") new) ""))) (k (filled (table new) 0 700 0)))
+    (and a (chk (cat "table: all rows rescued: " (str k)) (and (fx= c 0) (fx= e 0) (fx= cp 0) (fx= k 700))))))
+
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((work (scratch "/tmp/alien-pager-meta.XXXXXXXX"))
          (ok (and (not (equal work "")) (newer-damaged work) (other-pages work)
@@ -182,7 +375,14 @@
                   (torn "torn meta page, small pool" (cat work "/t2") (pg/pager-open (cat work "/t2") 16 1))
                   (torn "torn meta page, log not synced" (cat work "/t3") (pg/pager-open (cat work "/t3") 16 0))
                   (torn "torn meta page, write buffer" (cat work "/t4") (pg/pager-open-wb (cat work "/t4") 64 1 400))
-                  (one-page-written (cat work "/one")) (short-log (cat work "/short") 200)
-                  (short-log (cat work "/short2") 1000) (commits-after work)))
+                  (one-page-written (cat work "/one")) (one-page-newer (cat work "/two") 200 400)
+                  (one-page-newer (cat work "/three") 900 1200) (short-log (cat work "/short") 200)
+                  (short-log (cat work "/short2") 1000) (commits-after work)
+                  (height-changed (cat work "/h12") 0 1 5000 2) (height-changed (cat work "/h23") 900 2 57361 3)
+                  (height-changed (cat work "/h32") 60000 3 5000 2) (height-changed (cat work "/h21") 900 2 50 1)
+                  (bad-page work 0) (bad-page work 1) (bad-page work 2) (bad-page work 3) (bad-page work 4)
+                  (bad-page work 5) (bad-page work 6) (no-key (cat work "/nokey")) (leaf-damaged (cat work "/leafbad"))
+                  (bad-log (cat work "/badlog")) (old-record (cat work "/record"))
+                  (last-lsn (cat work "/limit")) (table-rescue (cat work "/table"))))
          (_r (if (equal work "") nil (sys-exec (list "rm" "-rf" "--" work) ""))))
     (if ok (let ((_ (say "[PASS] pager_meta_test"))) 0) (error "pager_meta_test failed"))))

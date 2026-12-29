@@ -58,7 +58,7 @@
   (root "db.pager_wb/layout-ok-p"
     (call "lib/db/pager.aln" page-load-live
       (if (not (wb/layout-ok-p n w4)) (set-err st (PG-ERR-CORRUPT)) _))
-    (call "lib/db/pager.aln" root-spans
+    (call "lib/db/pager.aln" root-height
       ((not (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0))
     (call "lib/db/pager_mmap.aln" hdr-ok-p
       (and (fx= (fxand w0 4294967295) (PG-MAGIC)) (or (fx= (fxshr w0 32) 1) (fx= (fxshr w0 32) 2)) (wb/layout-ok-p n w4)))
