@@ -192,7 +192,7 @@
                          (and (clock-is lc 1000 6) (fx= (rg/regver-hlc wv) want) (fx= (rg/regver-replica wv) 42)))))
          (err= (rg/hlc-write-version h-loc 1000 h-last t 42) 3))))
 
-;; Group 2: Cell-granularity join (direct delete/ERASED state checks, -0.0 commutativity, bottom filter, §9.9, golden).
+;; Group 2: Cell join, signed zero, bottom filtering, section 9.9 validation, and golden digests.
 (def- g-cell-join-val () -> bool
   (let* ((tbl (mk-tbl4 (val/SyncCell) 'cell)) (tbl-row (mk-tbl4 (val/SyncRow) 'row))
          (v1 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 100 0))) 1))
@@ -497,7 +497,48 @@
          (rg/livereg-eq-p up up) (rg/livereg-eq-p down down) (not (rg/livereg-eq-p up down))
          (not (rg/livereg-eq-p down up)) (not (rg/livereg-eq-p up (rg/make-livereg (rg/make-regver 100 2) (rg/LiveAlive)))))))
 
+;; A write keeps the caller's replica id through the highest legal id.
+(def- g-write-replica-limit () -> bool
+  (let ((h (rg/hlc-zero)) (limit (dbt/DB-U60-MAX)))
+    (all-of (list (fx- limit 1) limit)
+      (lambda (replica)
+        (ok-with (rg/hlc-write-version h 0 h nil replica)
+          (lambda (w) (equal (rg/writeverresult-version w) (rg/make-regver 1 replica))))))))
+
+;; At equal versions the canonical true byte wins, while a newer false still wins by version.
+(def- g-bool-cell-tie () -> bool
+  (let* ((v (rg/make-regver 100 1))
+         (off (cell-of v (dbt/DbBool nil))) (on (cell-of v (dbt/DbBool t)))
+         (newer (cell-of (rg/make-regver 101 1) (dbt/DbBool nil))))
+    (and (equal (rg/cell-reg-join on newer) newer)
+         (equal (rg/cell-reg-join on off) on)
+         (equal (rg/cell-reg-join off on) on))))
+
+;; Equal-version raw byte cells compare unsigned across the high-bit boundary.
+(def- g-byte-cell-tie () -> bool
+  (let* ((v (rg/make-regver 100 1))
+         (a (cell-of v (dbt/DbBytes (bytes-byte 126))))
+         (b (cell-of v (dbt/DbBytes (bytes-byte 127))))
+         (c (cell-of v (dbt/DbBytes (bytes-byte 128)))))
+    (and (equal (rg/cell-reg-join a b) b)
+         (equal (rg/cell-reg-join b c) c)
+         (equal (rg/cell-reg-join c b) c))))
+
+;; Raw counters must fit 16 bits before packing, so bit 16 cannot alias the milliseconds.
+(def- g-pack-counter-limit () -> bool
+  (and (fx= (ok-i64 (rg/hlc-pack (rg/make-hlc 1 65535))) 131071)
+       (err= (rg/hlc-pack (rg/make-hlc 1 65536)) 2)))
+
+;; An index at the column count cannot identify the primary key of a readable cell row.
+(def- g-cell-read-pk-limit () -> bool
+  (let* ((tbl (mk-tbl4 (val/SyncCell) 'cell)) (v (rg/make-regver 100 1))
+         (r (alive-cells 10 v (col-map (list (cons 2 (text-cell v "ok")))))))
+    (and (not (null (rg/cell-row-read tbl 0 r)))
+         (null (rg/cell-row-read tbl 4 r)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix
-                    g-live-join-and-digest g-sparse-wide-rows g-bounds-and-errors) 1))
+                    g-live-join-and-digest g-sparse-wide-rows g-bounds-and-errors
+                    g-write-replica-limit g-bool-cell-tie g-byte-cell-tie g-pack-counter-limit
+                    g-cell-read-pk-limit) 1))

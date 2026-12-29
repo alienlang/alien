@@ -1091,7 +1091,38 @@
              (check-move 203 17000 nil) (check-move 21 600 t) (check-replay-peak) (check-migrate-room)
              (check-format-switch 6950428 424) (check-format-switch 6946428 500))))))
 
+;; Direct ledger staging accepts the largest frame and rejects one byte more.
+(def- g-ledger-frame-limit () -> bool
+  (let ((sl (ad/storage-ledger-empty 0)) (limit (ad/ADMIT-MAX-FRAME-BYTES)))
+    (and (res/ok-p (ad/ledger-stage-frame sl limit 0))
+         (err= (ad/ledger-stage-frame sl (fx+ limit 1) 0) 5))))
+
+;; On an empty search delta, the addition may use the entire byte allowance.
+(def- g-search-add-limit () -> bool
+  (let ((limit 4195328))
+    (and (ok= (ad/admit-search-delta 0 0 1 limit 1 1024) 1)
+         (err= (ad/admit-search-delta 0 0 1 (fx+ limit 1) 1 1024) 4))))
+
+;; A full search delta that overflows on addition still asks for maintenance.
+(def- g-search-byte-overflow () -> bool
+  (let* ((limit (dbt/DB-U60-MAX)) (batch (fx- limit 4194304)))
+    (and (ok= (ad/admit-search-delta 0 (fx- limit 1) 1 1 1 batch) 1)
+         (err= (ad/admit-search-delta 0 limit 1 1 1 batch) 2))))
+
+;; Checkpoint continuation requires at least one listed segment.
+(def- g-ledger-segment-min () -> bool
+  (and (ok= (ad/admit-continue-ckpt (active 0 0 1 0 1 1 1 0 0 0) 1) 0)
+       (err= (ad/admit-continue-ckpt (active 0 0 1 0 1 1 0 0 0 0) 1) 5)))
+
+;; Even with more unflushed transactions than staged ones, unflushed bytes must cover staged bytes.
+(def- g-normal-tail-bytes () -> bool
+  (and (ok= (ad/admit-normal-frame (stage 1 100 2 101) 10)
+            (ad/make-normaldecision nil (stage 2 110 3 111)))
+       (err= (ad/admit-normal-frame (stage 1 100 2 99) 10) 5)))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc
-                    g-frame-error-order g-stage-ledger-fields g-ledger-overflow g-sync-heap-monotonic) 1))
+                    g-frame-error-order g-stage-ledger-fields g-ledger-overflow
+                    g-sync-heap-monotonic g-ledger-frame-limit g-search-add-limit
+                    g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes) 1))
