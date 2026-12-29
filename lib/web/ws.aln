@@ -179,16 +179,20 @@
   (def- copy-str-u8 ((s str) (off i64) (n i64) (i i64) (dst !u8-vec)) -> !u8-vec
     (if (fx>= i n) dst (copy-str-u8 s off n (fx+ i 1) (u8-vec-set dst i (byte s (fx+ off i))))))
 
-  ;; XOR-mask s[i..end) into sb with little-endian key word k (byte i at key phase 0): 32-bit words, then a tail of
-  ;; 0..3 bytes that shifts the next key byte down each step.
+  ;; XOR-mask s[i..end) into sb with little-endian key word k (byte i at key phase 0): 8-byte u64
+  ;; words, then one 32-bit word, then a 0..3 byte tail that shifts the next key byte down each step.
+  ;; Note: k64 stays local (not a param) so -O2 keeps it unboxed with zero bigint boxing.
   (def- xor-mask-loop ((s str) (end i64) (k i64) (i i64) (sb !strbuf)) -> str
     (cond
+      ((fx<= (fx+ i 8) end)
+       (let ((k64 (u64-or k (u64-shl k 32))))
+         (xor-mask-loop s end k (fx+ i 8)
+           (strbuf-push-u64! sb (u64-xor (bytes-u64-at s i) k64)))))
       ((fx<= (fx+ i 4) end)
-       (let ((w (fxxor (bytes-u32-at s i) k)))
-         (xor-mask-loop s end k (fx+ i 4)
-           (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand w 255)) (fxand (fxshr w 8) 255))
-                                                 (fxand (fxshr w 16) 255)) (fxshr w 24)))))
-      ((fx< i end) (xor-mask-loop s end (fxshr k 8) (fx+ i 1) (strbuf-push-byte! sb (fxxor (byte s i) (fxand k 255)))))
+       (xor-mask-loop s end k (fx+ i 4)
+         (strbuf-push-u32! sb (fxxor (bytes-u32-at s i) k))))
+      ((fx< i end) (xor-mask-loop s end (fxshr k 8) (fx+ i 1)
+                      (strbuf-push-byte! sb (fxxor (byte s i) (fxand k 255)))))
       (t (strbuf-to-str sb))))
 
   ;; Apply RFC 6455 4-byte XOR mask at ksrc[koff..koff+4) to s[off..off+n) in one O(n) pass.
