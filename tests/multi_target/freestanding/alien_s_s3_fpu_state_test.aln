@@ -34,6 +34,95 @@
        (error (cat "[FAIL] " label ": expected '" needle "' in output, got:\n" out)))
       (t (s8d-check t label)))))
 
+;; Worker width for sh/run-parallel: ALIEN_MT_JOBS clamped to 1..4, else min(4, nproc).
+(def- s8d-jobs () -> i64 (!fs-ro !exec)
+  (let ((j (sh/getenv-or "ALIEN_MT_JOBS" "")))
+    (if (equal j "")
+      (let ((n (sh/nproc))) (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n)))
+      (let ((p (s/parse-int-strict j)))
+        (cond ((null p) 2) ((fx< p 1) 1) ((fx> p 4) 4) (t p))))))
+
+;; Spec for one parallel job: label, argv, inherited env/cwd (no per-job timeout, as in serial sys-exec).
+(def- s8d-spec ((label str) (argv (list str))) -> any
+  (vec label argv nil nil nil))
+
+;; Specs for (label argv) pairs, in submission order.
+(def- s8d-specs-ok ((jobs (list any)) (acc (list any))) -> (list any)
+  (if (null jobs) (reverse acc)
+    (s8d-specs-ok (cdr jobs) (cons (s8d-spec (nth 0 (car jobs)) (nth 1 (car jobs))) acc))))
+
+;; Specs for (label needle argv) triples, in submission order (needle ignored for argv).
+(def- s8d-specs-mixed ((jobs (list any)) (acc (list any))) -> (list any)
+  (if (null jobs) (reverse acc)
+    (s8d-specs-mixed (cdr jobs) (cons (s8d-spec (nth 0 (car jobs)) (nth 2 (car jobs))) acc))))
+
+;; Check one ok result fail-closed; returns combined stdout+stderr.
+(def- s8d-check-ok-res ((label str) (r any)) -> str !io
+  (let* ((id (at r 0)) (rc (at r 1)) (out (cat (at r 2) (at r 3))))
+    (cond ((not (equal id label)) (error (cat "[FAIL] " label ": result identity mismatch")))
+          ((s/contains out "run-parallel: worker crashed:")
+           (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out)))
+          ((not (fx= rc 0)) (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out)))
+          (t (progn (s8d-check t label) out)))))
+
+;; Check one fail (non-zero rc plus diagnostic needle) result fail-closed.
+(def- s8d-check-fail-res ((label str) (needle str) (r any)) -> bool !io
+  (let* ((id (at r 0)) (rc (at r 1)) (out (cat (at r 2) (at r 3))))
+    (cond ((not (equal id label)) (error (cat "[FAIL] " label ": result identity mismatch")))
+          ((s/contains out "run-parallel: worker crashed:")
+           (error (cat "[FAIL] " label ": worker crashed: " out)))
+          ((fx= rc 0) (error (cat "[FAIL] " label ": expected non-zero rc, got 0\n" out)))
+          ((not (s/contains out needle))
+           (error (cat "[FAIL] " label ": expected '" needle "' in output, got:\n" out)))
+          (t (s8d-check t label)))))
+
+;; Check parallel ok results in submission order, collecting their outputs.
+(def- s8d-ok-res-loop ((jobs (list any)) (rs (list any)) (acc (list str))) -> (list str) !io
+  (if (null jobs) (reverse acc)
+    (s8d-ok-res-loop (cdr jobs) (cdr rs)
+      (cons (s8d-check-ok-res (nth 0 (car jobs)) (car rs)) acc))))
+
+;; Check parallel mixed results in submission order; needle nil means expect success.
+(def- s8d-mixed-res-loop ((jobs (list any)) (rs (list any))) -> bool !io
+  (if (null jobs) t
+    (progn
+      (let ((needle (nth 1 (car jobs))))
+        (if (null needle)
+          (s8d-check-ok-res (nth 0 (car jobs)) (car rs))
+          (s8d-check-fail-res (nth 0 (car jobs)) needle (car rs))))
+      (s8d-mixed-res-loop (cdr jobs) (cdr rs)))))
+
+;; Run (label argv) pairs in parallel; prints [PASS] in order and returns outputs.
+(def- s8d-ok-batch ((jobs (list any))) -> (list str) (!io !fs-ro !exec !actors !try)
+  (if (null jobs) nil
+    (s8d-ok-res-loop jobs (sh/run-parallel (s8d-jobs) (s8d-specs-ok jobs nil)) nil)))
+
+;; Run (label needle argv) triples in parallel; needle nil expects rc 0, else fail-closed.
+(def- s8d-mixed-batch ((jobs (list any))) -> bool (!io !fs-ro !exec !actors !try)
+  (if (null jobs) t
+    (s8d-mixed-res-loop jobs (sh/run-parallel (s8d-jobs) (s8d-specs-mixed jobs nil)))))
+
+;; Raw parallel run for mixed jobs without printing; results in submission order.
+(def- s8d-collect-mixed ((jobs (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
+  (if (null jobs) nil (sh/run-parallel (s8d-jobs) (s8d-specs-mixed jobs nil))))
+
+;; Build (label needle argv) jobs for (name txt flags needle) forgeries.
+(def- s8d-forge-jobs ((irv str) (td str) (entries (list any)) (acc (list any))) -> (list any)
+  (if (null entries) (reverse acc)
+    (let ((e (car entries)))
+      (s8d-forge-jobs irv td (cdr entries)
+        (cons (list (nth 0 e) (nth 3 e) (cons irv (append (nth 2 e) (list "--air-file" (cat td "/" (nth 0 e) ".mir"))))) acc)))))
+
+;; Write every forgery file first so parallel verifiers never see partial writes.
+(def- s8d-forge-write ((td str) (entries (list any))) -> bool !fs
+  (if (null entries) t
+    (progn (bytes-write-file (nth 1 (car entries)) (cat td "/" (nth 0 (car entries)) ".mir") 420)
+           (s8d-forge-write td (cdr entries)))))
+
+;; Write (name txt flags needle) forgeries then verify them in parallel (all must fail).
+(def- s8d-forge-batch ((irv str) (td str) (entries (list any))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (progn (s8d-forge-write td entries) (s8d-mixed-batch (s8d-forge-jobs irv td entries nil))))
+
 ;; Only run the native x86-64 ABI caller on a compatible host with its optional C compiler.
 (def- s8d-native-gcc () -> (? str) (!io !fs-ro !exec)
   (let ((cc (sh/which "gcc")) (arch (sys-exec (list "uname" "-m") "")))
@@ -213,51 +302,54 @@
       "}"
       "")))
 
-(def- s8d-test-x64-cached-opts ((alien str) (td str) (src str) (opts (list str))) -> bool (!io !exec)
-  (if (null opts) t
-    (let* ((opt (car opts))
-           (tag (sub opt 1 (len opt)))
-           (obj (cat td "/x64_cached_" tag ".o"))
-           (mir (cat td "/x64_cached_" tag ".mir")))
-      (s8d-ok (cat "x64 cached FPU profile compile + --verify-ir (" opt ")")
-        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" opt "--verify-ir"
-                                      "--emit-mir" mir "--out-obj" obj) src))
-      (s8d-test-x64-cached-opts alien td src (cdr opts)))))
+;; (label argv) jobs for x64 cached compiles over opts, in original order.
+(def- s8d-x64-jobs ((alien str) (td str) (src str) (opts (list str)) (acc (list any))) -> (list any)
+  (if (null opts) (reverse acc)
+    (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
+           (obj (cat td "/x64_cached_" tag ".o")) (mir (cat td "/x64_cached_" tag ".mir"))
+           (job (list (cat "x64 cached FPU profile compile + --verify-ir (" opt ")")
+                      (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" opt "--verify-ir"
+                                                                            "--emit-mir" mir "--out-obj" obj) src))))
+      (s8d-x64-jobs alien td src (cdr opts) (cons job acc)))))
+
+(def- s8d-test-x64-cached-opts ((alien str) (td str) (src str) (opts (list str))) -> bool (!io !fs-ro !exec !actors !try)
+  (progn (s8d-ok-batch (s8d-x64-jobs alien td src opts nil)) t))
 
 (def- s8d-evil-x64-fn ((body str)) -> str
   (cat "(\"xfn:evil_w\" 0 0 t\n(\n(0 \"xfn:evil_w\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n"
        body "\n(163 0 0)\n(1 4 5)\n(19 5)\n(21)\n) nil)\n"))
 
-(def- s8d-test-d1-forgeries ((alien str) (irv str) (td str) (mtxt str)) -> bool (!io !fs !exec)
+(def- s8d-test-d1-forgeries ((alien str) (irv str) (td str) (mtxt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((fl (list "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa"))
         (flfp (list "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-fp-simd")))
-    (s8d-forge irv td "d1_forge_2writers"
+    (s8d-forge-batch irv td
+      (list (list "d1_forge_2writers"
       (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat (s8d-evil-x64-fn "(4 1 7)\n(15 0 \"xsd_xa_fpu_mask\")\n(3 0 0 1)") "(\"xfn:fx_save\""))
       fl "fpu-profile single-writer violation (D1): store counts mask=2 size=1 mxcsr=1")
-    (s8d-forge irv td "d1_forge_2writers_lbl"
+    (list "d1_forge_2writers_lbl"
       (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat (s8d-evil-x64-fn "(4 1 7)\n(15 0 \"xsd_xa_fpu_mask\")\n(7 77)\n(0 77)\n(3 0 0 1)") "(\"xfn:fx_save\""))
       fl "fpu-profile single-writer violation (D1): store counts mask=2 size=1 mxcsr=1")
-    (s8d-forge irv td "d1_forge_476_lbl_prof"
+    (list "d1_forge_476_lbl_prof"
       (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat (s8d-evil-x64-fn "(15 0 \"xsd_xa_fpu_mask\")\n(0 \".Lsmug\")\n(476 0 0)") "(\"xfn:fx_save\""))
       flfp "forbidden non-word/arithmetic/escape use of fpu-profile pointer in op 476")
-    (s8d-forge irv td "d1_forge_cpuid_hot"
+    (list "d1_forge_cpuid_hot"
       (s8d-rep1 mtxt "(435 0)" "(103)\n(435 0)")
       fl "cached fpu-state-transfer leaf forbids cpuid/xgetbv/scratch-fxsave64 on hot path")
-    (s8d-forge irv td "d1_forge_no_cpuid_probe"
+    (list "d1_forge_no_cpuid_probe"
       (s/replace-all mtxt "(103)" "(4 0 7)")
       fl "xgetbv missing dominating CPUID(1).ECX OSXSAVE check")
-    (s8d-forge irv td "d1_forge_no_xgetbv_probe"
+    (list "d1_forge_no_xgetbv_probe"
       (s/replace-all mtxt "(104)" "(4 0 7)")
       fl "forged store to xsd_xa_fpu_mask")
-    (s8d-forge irv td "d1_forge_noprobe_guard"
+    (list "d1_forge_noprobe_guard"
       (s8d-rep1 mtxt "(28 0 0)\n(5 \"e\" \"rt_prim_oob\")\n(28 7 7)" "(28 7 7)")
       fl "fxsave64 missing dominating non-null/align(16)/size(512)/probe-ran guards")
-    (s8d-forge irv td "d1_forge_short_buf"
+    (list "d1_forge_short_buf"
       (s8d-rep1 mtxt "(10 6 512)" "(10 6 500)")
       fl "fxsave64 missing dominating non-null/align(16)/size(512)/probe-ran guards")
-    (s8d-forge irv td "d1_forge_wrong_prof_word"
+    (list "d1_forge_wrong_prof_word"
       (s8d-rep1 mtxt "(15 1 \"xsd_xa_fpu_size\")\n(2 1 1 0)" "(15 1 \"xsd_xa_fpu_mask\")\n(2 1 1 0)")
-      fl "xsave64 missing dominating per-base")
+      fl "xsave64 missing dominating per-base")))
     ;; Legacy FXSAVE & XSAVE leaves omitting profile references inside a module that declares a profile
     (let ((leg-src (cat td "/leg_fx_xs.aln"))
           (leg-mir (cat td "/leg_fx_xs.mir")))
@@ -270,15 +362,16 @@
       (let* ((lm (read-file leg-mir))
              (fx-ent (s8d-sub-between lm "(\"xfn:leg_fx\"" "(\"xfn:leg_xs\""))
              (xs-ent (s8d-sub-between lm "(\"xfn:leg_xs\"" "\n))")))
-        (s8d-forge irv td "d1_forge_legacy_fx_in_prof_mod"
+        (s8d-forge-batch irv td
+      (list (list "d1_forge_legacy_fx_in_prof_mod"
           (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat fx-ent "\n(\"xfn:fx_save\""))
           fl "fxsave64 missing dominating non-null/align(16)/size(512)/probe-ran guards")
-        (s8d-forge irv td "d1_forge_legacy_xs_in_prof_mod"
+        (list "d1_forge_legacy_xs_in_prof_mod"
           (s8d-rep1 mtxt "(\"xfn:fx_save\"" (cat xs-ent "\n(\"xfn:fx_save\""))
-          fl "cached fpu-state-transfer leaf forbids cpuid/xgetbv/scratch-fxsave64 on hot path")))
+          fl "cached fpu-state-transfer leaf forbids cpuid/xgetbv/scratch-fxsave64 on hot path")))))
     t))
 
-(def- s8d-test-x64-cached ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+(def- s8d-test-x64-cached ((alien str) (irv str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((src (cat td "/x64_cached.aln"))
         (mir-o2 (cat td "/x64_cached_O2.mir"))
         (obj-o2 (cat td "/x64_cached_O2.o")))
@@ -315,8 +408,6 @@
       (s8d-ok "D1: valid cached FPU MIR passes alien-ir-verify"
         (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-priv-isa" "--air-file" mir-o2))
       (s8d-test-d1-forgeries alien irv td mtxt))
-    (s8d-fail "x64-fpu-probe! rejected on flat --out-bin" "writable .bss"
-      (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--out-bin" (cat td "/x64_probe_fail.bin")) src))
     (let ((noprobe (cat td "/x64_s36_noprobe.aln"))
           (bin-ok (cat td "/x64_s36_noprobe.bin"))
           (obj-ok (cat td "/x64_s36_noprobe.o")))
@@ -324,10 +415,13 @@
         (cat "(def fx_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-fxsave64! b) (return 0))\n"
              "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))\n")
         noprobe 420)
-      (s8d-ok "x64 S3-6 fallback without probe still works on --out-bin"
-        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-bin" bin-ok) noprobe))
-      (s8d-ok "x64 S3-6 without probe compiles cleanly to --out-obj"
-        (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-obj" obj-ok) noprobe))
+      (s8d-mixed-batch
+        (list (list "x64-fpu-probe! rejected on flat --out-bin" "writable .bss"
+                    (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--out-bin" (cat td "/x64_probe_fail.bin")) src))
+              (list "x64 S3-6 fallback without probe still works on --out-bin" nil
+                    (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-bin" bin-ok) noprobe))
+              (list "x64 S3-6 without probe compiles cleanly to --out-obj" nil
+                    (s8d-compile-argv alien (list "--target" "x86-64-none" "--allow-priv-isa" "--verify-ir" "--out-obj" obj-ok) noprobe))))
       (let ((tool (sh/which "objdump")))
         (if (null tool) (print "[SKIP] x64 legacy symbol table: objdump not found")
           (let ((syms (s8d-ok "x64 legacy object symbol table" (list (str tool) "-t" obj-ok))))
@@ -431,66 +525,71 @@
            (s8d-check (s/contains out "A64_QEMU_D8_D15_AND_2DOM_OK")
                       "a64 QEMU reported A64_QEMU_D8_D15_AND_2DOM_OK")))))))
 
-(def- s8d-test-a64-fpsimd-opts ((alien str) (td str) (src str) (opts (list str))) -> bool (!io !exec)
-  (if (null opts) t
+;; (label argv) jobs for a64 fpsimd compiles over opts, in original order.
+(def- s8d-a64-jobs ((alien str) (td str) (src str) (opts (list str)) (acc (list any))) -> (list any)
+  (if (null opts) (reverse acc)
     (let* ((opt (car opts)) (tag (sub opt 1 (len opt)))
-           (obj (cat td "/a64_fpsimd_" tag ".o")) (mir (cat td "/a64_fpsimd_" tag ".mir")))
-      (s8d-ok (cat "a64 fpsimd save/restore + after-i64 + local-buf compile + --verify-ir (" opt ")")
-        (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" opt "--verify-ir"
-                                      "--emit-mir" mir "--out-obj" obj) src))
-      (s8d-test-a64-fpsimd-opts alien td src (cdr opts)))))
+           (obj (cat td "/a64_fpsimd_" tag ".o")) (mir (cat td "/a64_fpsimd_" tag ".mir"))
+           (job (list (cat "a64 fpsimd save/restore + after-i64 + local-buf compile + --verify-ir (" opt ")")
+                      (s8d-compile-argv alien (list "--target" "aarch64-none" "--allow-priv-isa" opt "--verify-ir"
+                                                                            "--emit-mir" mir "--out-obj" obj) src))))
+      (s8d-a64-jobs alien td src (cdr opts) (cons job acc)))))
 
-(def- s8d-test-a64-d2-forgeries ((irv str) (td str) (mtxt str) (cmtxt str)) -> bool (!io !fs !exec)
+(def- s8d-test-a64-fpsimd-opts ((alien str) (td str) (src str) (opts (list str))) -> bool (!io !fs-ro !exec !actors !try)
+  (progn (s8d-ok-batch (s8d-a64-jobs alien td src opts nil)) t))
+
+(def- s8d-test-a64-d2-forgeries ((irv str) (td str) (mtxt str) (cmtxt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((fl (list "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa"))
         (flfp (list "--target" "aarch64-none" "--strict-unpriv" "--allow-priv-isa" "--allow-fp-simd")))
-    (s8d-forge irv td "d2_a64_forge_fpcr"
+    (s8d-forge-batch irv td
+      (list (list "d2_a64_forge_fpcr"
       (s/replace-all mtxt "(msr-sysreg 17 23072)" "(msr-sysreg 0 23072)")
       fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_call"
+    (list "d2_a64_forge_call"
       (s8d-rep1 mtxt "(stp-q-off 0 1 " "(bl \"a64_restore\")\n(stp-q-off 0 1 ")
       fl "forbidden call/indirect branch in call-free AArch64 (attrs fpu-state-transfer) leaf")
-    (s8d-forge irv td "d2_a64_forge_align"
+    (list "d2_a64_forge_align"
       (s8d-rep1 mtxt "(tst-bm 0 0 3)" "(cmp-i 0 0)")
       fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
-    (s8d-forge irv td "d2_a64_forge_short_buf"
+    (list "d2_a64_forge_short_buf"
       (s8d-rep1 mtxt "(cmp-i 1 528)" "(cmp-i 1 512)")
       fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
-    (s8d-forge irv td "d2_a64_forge_stale_lo_movz"
+    (list "d2_a64_forge_stale_lo_movz"
       (s8d-rep1 mtxt "(lbl \"a64_save\")" "(lbl \"a64_save\")\n(movz 0 4096 0)")
       fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
-    (s8d-forge irv td "d2_a64_forge_stale_lo_ldur"
+    (list "d2_a64_forge_stale_lo_ldur"
       (s8d-rep1 mtxt "(lbl \"a64_save\")" "(lbl \"a64_save\")\n(ldur-x 0 0 0)")
       fl "a64-fpsimd stp/ldp q-pair missing dominating non-null/align(16)/size(528) guards")
-    (s8d-forge irv td "d2_a64_forge_stale_cmps"
+    (list "d2_a64_forge_stale_cmps"
       (s8d-rep1 mtxt "(tst-r 1 17)" "(movz 1 0 0)\n(tst-r 1 17)\n(movz 1 65535 3)")
       fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_stale_arm"
+    (list "d2_a64_forge_stale_arm"
       (s8d-rep1 mtxt "(tst-r 1 17)\n(bcond \"ne\" " "(movz 1 0 0)\n(and-r 2 1 17)\n(movz 1 65535 3)\n(cbnz 2 ")
       fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_ldpoff_clob"
+    (list "d2_a64_forge_ldpoff_clob"
       (s8d-rep1 mtxt "(mov-rr 17 1)\n(msr-sysreg 17 23072)" "(mov-rr 17 1)\n(ldp-off 17 16 0 0)\n(msr-sysreg 17 23072)")
       fl "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_fpcr_off528"
+    (list "d2_a64_forge_fpcr_off528"
       (s8d-rep1 mtxt "(str-x 17 16 520)" "(str-x 17 16 528)")
       fl "a64 FPCR store requires 64-bit str-x/stur-x at offset 520 of guarded buffer")
-    (s8d-forge irv td "d2_a64_forge_fpsr_strw"
+    (list "d2_a64_forge_fpsr_strw"
       (s8d-rep1 mtxt "(str-x 17 16 512)" "(str-w 17 16 512)")
       fl "a64 FPSR store requires 64-bit str-x/stur-x at offset 512 of guarded buffer")
-    (s8d-forge irv td "d2_a64_forge_missing_q"
+    (list "d2_a64_forge_missing_q"
       (s8d-rep1 mtxt "(stp-q-off 8 9 0 8)\n" "")
       fl "incomplete a64-fpsimd-save! transfer")
-    (s8d-forge irv td "d2_a64_forge_wrong_q_off"
+    (list "d2_a64_forge_wrong_q_off"
       (s8d-rep1 mtxt "(ldp-q-off 8 9 0 8)" "(ldp-q-off 8 9 0 6)")
       fl "a64-fpsimd q-pair must transfer (q2k, q2k+1) at exact offset 2k*16")
-    (s8d-forge irv td "d2_a64_forge_dup_q"
+    (list "d2_a64_forge_dup_q"
       (s8d-rep1 mtxt "(stp-q-off 8 9 0 8)" "(stp-q-off 8 9 0 8)\n(stp-q-off 8 9 0 8)")
       fl "duplicate a64-fpsimd q-pair transfer")
-    (s8d-forge irv td "d2_a64_forge_wrap_no_d8_save"
+    (list "d2_a64_forge_wrap_no_d8_save"
       (s/replace-all (s/replace-all cmtxt "(stp-d-off " "(nop)\n;; (stp-d-off ") "(ldp-d-off " "(nop)\n;; (ldp-d-off ")
-      flfp "ret with unrestored callee-saved register(s) mask=32640")
+      flfp "ret with unrestored callee-saved register(s) mask=32640")))
     t))
 
-(def- s8d-test-a64-fpsimd ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+(def- s8d-test-a64-fpsimd ((alien str) (irv str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((src (cat td "/a64_fpsimd.aln"))
         (csrc (cat td "/a64_fpsimd_caller.aln"))
         (mir-o2 (cat td "/a64_fpsimd_O2.mir"))
@@ -630,61 +729,67 @@
       "}"
       "")))
 
-(def- s8d-fpenv-compile-opts ((alien str) (td str) (src str) (tgt str) (opts (list str))) -> bool (!io !exec)
-  (if (null opts) t
-    (let* ((opt (car opts))
-           (tag (cat (s/replace-all tgt "-" "_") "_" (sub opt 1 (len opt))))
-           (obj (cat td "/fpenv_" tag ".o"))
-           (mir (cat td "/fpenv_" tag ".mir"))
-           (base (if (s/contains tgt "-linux") (list "--target" tgt "--alien-s") (list "--target" tgt))))
-      (s8d-ok (cat "fp-env-enter!/leave! compile + --verify-ir (" tgt " " opt ")")
-        (s8d-compile-argv alien (append base (list "--allow-fp-simd" opt "--verify-ir"
-                                                   "--emit-mir" mir "--out-obj" obj)) src))
-      (s8d-fpenv-compile-opts alien td src tgt (cdr opts)))))
+;; (label argv) jobs for one fp-env target over opts, in original order.
+(def- s8d-fpenv-jobs-opts ((alien str) (td str) (src str) (tgt str) (opts (list str)) (acc (list any))) -> (list any)
+  (if (null opts) (reverse acc)
+    (let* ((opt (car opts)) (tag (cat (s/replace-all tgt "-" "_") "_" (sub opt 1 (len opt))))
+           (obj (cat td "/fpenv_" tag ".o")) (mir (cat td "/fpenv_" tag ".mir"))
+           (base (if (s/contains tgt "-linux") (list "--target" tgt "--alien-s") (list "--target" tgt)))
+           (job (list (cat "fp-env-enter!/leave! compile + --verify-ir (" tgt " " opt ")")
+                      (s8d-compile-argv alien (append base (list "--allow-fp-simd" opt "--verify-ir"
+                                                                           "--emit-mir" mir "--out-obj" obj)) src))))
+      (s8d-fpenv-jobs-opts alien td src tgt (cdr opts) (cons job acc)))))
 
-(def- s8d-fpenv-compile-tgts ((alien str) (td str) (src str) (tgts (list str))) -> bool (!io !exec)
-  (if (null tgts) t
-    (progn
-      (s8d-fpenv-compile-opts alien td src (car tgts) (list "-O1" "-O2" "-Os"))
-      (s8d-fpenv-compile-tgts alien td src (cdr tgts)))))
+;; All fp-env compile jobs over tgts x opts, in original serial order.
+(def- s8d-fpenv-jobs ((alien str) (td str) (src str) (tgts (list str)) (acc (list any))) -> (list any)
+  (if (null tgts) acc
+    (s8d-fpenv-jobs alien td src (cdr tgts)
+      (append acc (s8d-fpenv-jobs-opts alien td src (car tgts) (list "-O1" "-O2" "-Os") nil)))))
 
-(def- s8d-test-fpenv-forgeries ((irv str) (td str) (xm str) (am str)) -> bool (!io !fs !exec)
+(def- s8d-fpenv-compile-opts ((alien str) (td str) (src str) (tgt str) (opts (list str))) -> bool (!io !fs-ro !exec !actors !try)
+  (progn (s8d-ok-batch (s8d-fpenv-jobs-opts alien td src tgt opts nil)) t))
+
+(def- s8d-fpenv-compile-tgts ((alien str) (td str) (src str) (tgts (list str))) -> bool (!io !fs-ro !exec !actors !try)
+  (progn (s8d-ok-batch (s8d-fpenv-jobs alien td src tgts nil)) t))
+
+(def- s8d-test-fpenv-forgeries ((irv str) (td str) (xm str) (am str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((xf (list "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd"))
         (af (list "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd")))
-    (s8d-forge irv td "d2_x64_forge_mask" (s/replace-all xm "-65472" "-65536") xf "ldmxcsr missing dominating validated MXCSR")
-    (s8d-forge irv td "d2_x64_forge_unval" (s8d-rep1 xm "(477 4 0)" "(142 4 0 65536)\n(477 4 0)") xf "ldmxcsr missing dominating validated MXCSR")
-    (s8d-forge irv td "d2_x64_forge_slot_142"
+    (s8d-forge-batch irv td
+      (list (list "d2_x64_forge_mask" (s/replace-all xm "-65472" "-65536") xf "ldmxcsr missing dominating validated MXCSR")
+    (list "d2_x64_forge_unval" (s8d-rep1 xm "(477 4 0)" "(142 4 0 65536)\n(477 4 0)") xf "ldmxcsr missing dominating validated MXCSR")
+    (list "d2_x64_forge_slot_142"
       (s8d-rep1 xm "(12 4 16)\n(136 4 0 6)" "(4 0 8064)\n(3 5 -16 0)\n(142 5 -16 73600)\n(2 0 5 -16)\n(12 4 16)\n(136 4 0 0)")
       xf "ldmxcsr missing dominating validated MXCSR")
-    (s8d-forge irv td "d2_x64_forge_476_retaddr" (s8d-rep1 xm "(476 1 0)" "(476 5 8)\n(476 1 0)") xf "stmxcsr requires offset 0 of a guarded")
-    (s8d-forge irv td "d2_x64_forge_476_redzone" (s8d-rep1 xm "(476 1 0)" "(476 4 -8)\n(476 1 0)") xf "stmxcsr requires offset 0 of a guarded")
-    (s8d-forge irv td "d2_x64_forge_476_off24" (s8d-rep1 xm "(476 1 0)" "(476 1 24)") xf "stmxcsr requires offset 0 of a guarded")
-    (s8d-forge irv td "d2_x64_forge_476_bad_shape" (s8d-rep1 xm "(476 1 0)" "(476 \"a\" 0)\n(476 1 0)") xf "invalid MXCSR memory operand in op 476")
-    (s8d-forge irv td "d2_x64_forge_enter_nolen" (s8d-rep1 xm "(10 6 24)\n(5 \"l\" \"rt_prim_oob\")\n" "") xf "stmxcsr requires offset 0 of a guarded")
-    (s8d-forge irv td "d2_x64_forge_leave_noguard"
+    (list "d2_x64_forge_476_retaddr" (s8d-rep1 xm "(476 1 0)" "(476 5 8)\n(476 1 0)") xf "stmxcsr requires offset 0 of a guarded")
+    (list "d2_x64_forge_476_redzone" (s8d-rep1 xm "(476 1 0)" "(476 4 -8)\n(476 1 0)") xf "stmxcsr requires offset 0 of a guarded")
+    (list "d2_x64_forge_476_off24" (s8d-rep1 xm "(476 1 0)" "(476 1 24)") xf "stmxcsr requires offset 0 of a guarded")
+    (list "d2_x64_forge_476_bad_shape" (s8d-rep1 xm "(476 1 0)" "(476 \"a\" 0)\n(476 1 0)") xf "invalid MXCSR memory operand in op 476")
+    (list "d2_x64_forge_enter_nolen" (s8d-rep1 xm "(10 6 24)\n(5 \"l\" \"rt_prim_oob\")\n" "") xf "stmxcsr requires offset 0 of a guarded")
+    (list "d2_x64_forge_leave_noguard"
       (s8d-rep1 xm "(\"xfn:fpe_leave_only\" 0 0 t\n(\n(0 \"xfn:fpe_leave_only\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n(28 7 7)\n(5 \"e\" \"rt_prim_oob\")\n(13 7 7)\n(5 \"ne\" \"rt_prim_oob\")\n(10 6 24)\n(5 \"l\" \"rt_prim_oob\")\n"
                    "(\"xfn:fpe_leave_only\" 0 0 t\n(\n(0 \"xfn:fpe_leave_only\")\n(18 5)\n(1 5 4)\n(20 0)\n(12 4 8)\n")
       xf "ldmxcsr missing dominating validated MXCSR")
-    (s8d-forge irv td "d2_x64_forge_isr_mode" (s8d-rep1 xm "(\"xfn:fpe_enter_only\" 0 0 t\n" "(\"xfn:fpe_enter_only\" 0 0 isr\n") xf "stmxcsr/ldmxcsr forbidden inside (attrs isr)")
-    (s8d-forge irv td "d2_x64_forge_reserved_455" (s8d-rep1 xm "(476 1 0)" "(455 1 0)\n(476 1 0)") xf "0..454, 464..471")
-    (s8d-forge irv td "d2_x64_forge_reserved_475" (s8d-rep1 xm "(476 1 0)" "(475 1 0)\n(476 1 0)") xf "0..454, 464..471")
-    (s8d-forge irv td "d2_a64_forge_fpe_fpcr" (s/replace-all am "(msr-sysreg 17 23072)" "(msr-sysreg 0 23072)") af "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_fpe_fpsr_off24" (s8d-rep1 am "(str-x 17 16 8)" "(str-x 17 16 24)") af "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
-    (s8d-forge irv td "d2_a64_forge_fpe_enter_noguard"
+    (list "d2_x64_forge_isr_mode" (s8d-rep1 xm "(\"xfn:fpe_enter_only\" 0 0 t\n" "(\"xfn:fpe_enter_only\" 0 0 isr\n") xf "stmxcsr/ldmxcsr forbidden inside (attrs isr)")
+    (list "d2_x64_forge_reserved_455" (s8d-rep1 xm "(476 1 0)" "(455 1 0)\n(476 1 0)") xf "0..454, 464..471")
+    (list "d2_x64_forge_reserved_475" (s8d-rep1 xm "(476 1 0)" "(475 1 0)\n(476 1 0)") xf "0..454, 464..471")
+    (list "d2_a64_forge_fpe_fpcr" (s/replace-all am "(msr-sysreg 17 23072)" "(msr-sysreg 0 23072)") af "MSR FPCR missing dominating guarded-buffer reserved-bit")
+    (list "d2_a64_forge_fpe_fpsr_off24" (s8d-rep1 am "(str-x 17 16 8)" "(str-x 17 16 24)") af "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
+    (list "d2_a64_forge_fpe_enter_noguard"
       (s8d-rep1 am "(\"fpe_enter_only\" 0 0 t\n(\n(lbl \"fpe_enter_only\")\n(cbz 0 \"rt_prim_oob\")\n(tst-bm 0 0 2)\n(bcond \"ne\" \"rt_prim_oob\")\n(cmp-i 1 24)\n(bcond \"lt\" \"rt_prim_oob\")\n"
                    "(\"fpe_enter_only\" 0 0 t\n(\n(lbl \"fpe_enter_only\")\n")
       af "a64 FPSR store requires 64-bit str-x/stur-x at offset 8 of guarded buffer")
-    (s8d-forge irv td "d2_a64_forge_fpe_leave_noguard"
+    (list "d2_a64_forge_fpe_leave_noguard"
       (s8d-rep1 am "(\"fpe_leave_only\" 0 0 t\n(\n(lbl \"fpe_leave_only\")\n(cbz 0 \"rt_prim_oob\")\n(tst-bm 0 0 2)\n(ccmp-i 1 24 8 \"eq\")\n(bcond \"lt\" \"rt_prim_oob\")\n"
                    "(\"fpe_leave_only\" 0 0 t\n(\n(lbl \"fpe_leave_only\")\n")
       af "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_fpe_sturw_slot"
+    (list "d2_a64_forge_fpe_sturw_slot"
       (s8d-rep1 am "(msr-sysreg 17 23072)\n(lbl " "(stur-x 17 29 -8)\n(movz 2 1 1)\n(stur-w 2 29 -8)\n(ldur-x 17 29 -8)\n(msr-sysreg 17 23072)\n(lbl ")
       af "MSR FPCR missing dominating guarded-buffer reserved-bit")
-    (s8d-forge irv td "d2_a64_forge_fpe_isr_mode" (s8d-rep1 am "(\"fpe_enter_only\" 0 0 t\n" "(\"fpe_enter_only\" 0 0 isr\n") af "AArch64 FPCR/FPSR access forbidden inside (attrs isr)")
+    (list "d2_a64_forge_fpe_isr_mode" (s8d-rep1 am "(\"fpe_enter_only\" 0 0 t\n" "(\"fpe_enter_only\" 0 0 isr\n") af "AArch64 FPCR/FPSR access forbidden inside (attrs isr)")))
     t))
 
-(def- s8d-test-fp-env ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
+(def- s8d-test-fp-env ((alien str) (irv str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((src (cat td "/fpenv.aln"))
         (x64-o2-obj (cat td "/fpenv_x86_64_none_O2.o"))
         (x64-o2-mir (cat td "/fpenv_x86_64_none_O2.mir"))
@@ -717,26 +822,26 @@
             (s8d-check (s/contains run "X64_FP_ENV_OK") "x64 fp-env live silicon reported X64_FP_ENV_OK")
             (s8d-check (or (s/contains run "X64_DAZ_ROUNDTRIP_OK") (s/contains run "X64_DAZ_REJECTED_OK"))
                        "x64 fp-env accepts DAZ only when enabled in the hardware mask")))))
-    (s8d-ok "D2: valid hosted a64 fp-env MIR passes standalone alien-ir-verify"
-      (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file"
-            (cat td "/fpenv_aarch64_linux_O2.mir")))
-    (s8d-ok "D2: valid x64 fp-env MIR passes alien-ir-verify"
-      (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" x64-o2-mir))
-    (s8d-fail "D2: rejects x64 fp-env MIR without --allow-fp-simd" "requires (attrs fpu-state-transfer)"
-      (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" x64-o2-mir))
-    (s8d-ok "D2: valid a64 fp-env MIR passes alien-ir-verify"
-      (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" a64-o2-mir))
-    (s8d-fail "D2: rejects a64 fp-env MIR without --allow-fp-simd" "without --allow-fp-simd"
-      (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" a64-o2-mir))
-    ;; D3 fail-closed under --ct-check (Level B)
-    (s8d-fail "D3: x64 fp-env fails closed under --ct-check" "unmodeled MIR opcode 476 (fail closed)"
-      (list irv "--ct-level" "b" "--ct-check" "xfn:fpe_after_i64:0" "--air-file" x64-o2-mir))
     (let* ((a-ct (cat td "/a64_ct_fpe.mir"))
            (am-raw (read-file a64-o2-mir))
            (am-ct (s/replace-all (s/replace-all am-raw "\"fpe_" "\"xfn:fpe_") "\"helper_add\"" "\"xfn:helper_add\"")))
       (bytes-write-file am-ct a-ct 420)
-      (s8d-fail "D3: a64 fp-env fails closed under --ct-check" "unmodeled AArch64 MIR opcode mrs-sysreg (fail closed)"
-        (list irv "--ct-level" "b" "--ct-check" "xfn:fpe_after_i64:0" "--air-file" a-ct)))
+      (s8d-mixed-batch
+        (list (list "D2: valid hosted a64 fp-env MIR passes standalone alien-ir-verify" nil
+                    (list irv "--target" "aarch64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file"
+                          (cat td "/fpenv_aarch64_linux_O2.mir")))
+              (list "D2: valid x64 fp-env MIR passes alien-ir-verify" nil
+                    (list irv "--target" "x86-64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" x64-o2-mir))
+              (list "D2: rejects x64 fp-env MIR without --allow-fp-simd" "requires (attrs fpu-state-transfer)"
+                    (list irv "--target" "x86-64-none" "--strict-unpriv" "--air-file" x64-o2-mir))
+              (list "D2: valid a64 fp-env MIR passes alien-ir-verify" nil
+                    (list irv "--target" "aarch64-none" "--strict-unpriv" "--allow-fp-simd" "--air-file" a64-o2-mir))
+              (list "D2: rejects a64 fp-env MIR without --allow-fp-simd" "without --allow-fp-simd"
+                    (list irv "--target" "aarch64-none" "--strict-unpriv" "--air-file" a64-o2-mir))
+              (list "D3: x64 fp-env fails closed under --ct-check" "unmodeled MIR opcode 476 (fail closed)"
+                    (list irv "--ct-level" "b" "--ct-check" "xfn:fpe_after_i64:0" "--air-file" x64-o2-mir))
+              (list "D3: a64 fp-env fails closed under --ct-check" "unmodeled AArch64 MIR opcode mrs-sysreg (fail closed)"
+                    (list irv "--ct-level" "b" "--ct-check" "xfn:fpe_after_i64:0" "--air-file" a-ct)))))
     (s8d-test-fpenv-forgeries irv td (read-file x64-o2-mir) (read-file a64-o2-mir))
     t))
 
@@ -894,17 +999,91 @@
                (list (str cc) "-O1" "-no-pie" cp obj "-o" bn)))
            (s8d-check (s/contains (s8d-ok (cat tag " live run") (if a64 (list (str qm) "-L" sr bn) (list bn))) want) (cat tag " reported " want)))))))
 
-;; Compile, verify and run one valid-program source at every optimization level.
-(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (want str) (opts (list str))) -> bool (!io !fs !exec)
-  (if (null opts) t
-    (let* ((t1 (cat tag "_" (s/replace-all tgt "-" "_") (car opts))) (sp (cat td "/" t1 ".aln")) (obj (cat td "/" t1 ".o")))
-      (bytes-write-file src sp 420)
-      (s8d-ok (cat "valid programs " t1 " compile + --verify-ir")
-        (s8d-compile-argv alien (append (list "--target" tgt "--allow-fp-simd" "--allow-static-mut" (car opts) "--verify-ir" "--out-obj" obj) flags) sp))
-      (s8d-live td t1 (s/contains tgt "aarch64") drv obj want)
-      (s8d-valid-opts alien td tag tgt src flags drv want (cdr opts)))))
+;; Per-opt (t1 opt sp obj cp bn) tuples for valid programs, in opts order.
+(def- s8d-valid-tuples ((td str) (tag str) (tgt str) (opts (list str)) (acc (list any))) -> (list any)
+  (if (null opts) (reverse acc)
+    (let* ((t1 (cat tag "_" (s/replace-all tgt "-" "_") (car opts)))
+           (sp (cat td "/" t1 ".aln")) (obj (cat td "/" t1 ".o"))
+           (cp (cat td "/" t1 ".c")) (bn (cat td "/" t1 ".exe")))
+      (s8d-valid-tuples td tag tgt (cdr opts) (cons (list t1 (car opts) sp obj cp bn) acc)))))
 
-(def- s8d-valid-fpenv ((alien str) (td str) (tgt str) (flags (list str))) -> bool (!io !fs !exec)
+;; Write src to every sp.
+(def- s8d-valid-write-srcs ((tups (list any)) (src str)) -> bool !fs
+  (if (null tups) t
+    (progn (bytes-write-file src (nth 2 (car tups)) 420) (s8d-valid-write-srcs (cdr tups) src))))
+
+;; Write drv to every cp.
+(def- s8d-valid-write-drvs ((tups (list any)) (drv str)) -> bool !fs
+  (if (null tups) t
+    (progn (bytes-write-file drv (nth 4 (car tups)) 420) (s8d-valid-write-drvs (cdr tups) drv))))
+
+;; Compile jobs for valid tuples.
+(def- s8d-valid-compile-jobs ((alien str) (tgt str) (flags (list str)) (tups (list any)) (acc (list any))) -> (list any)
+  (if (null tups) (reverse acc)
+    (let* ((tup (car tups)) (t1 (nth 0 tup)) (opt (nth 1 tup)) (sp (nth 2 tup)) (obj (nth 3 tup))
+           (job (list (cat "valid programs " t1 " compile + --verify-ir")
+                      (s8d-compile-argv alien (append (list "--target" tgt "--allow-fp-simd" "--allow-static-mut" opt "--verify-ir" "--out-obj" obj) flags) sp))))
+      (s8d-valid-compile-jobs alien tgt flags (cdr tups) (cons job acc)))))
+
+;; Link jobs for valid tuples.
+(def- s8d-valid-link-jobs ((tups (list any)) (a64 bool) (cc str) (sr str) (acc (list any))) -> (list any)
+  (if (null tups) (reverse acc)
+    (let* ((tup (car tups)) (t1 (nth 0 tup)) (obj (nth 3 tup)) (cp (nth 4 tup)) (bn (nth 5 tup))
+           (argv (if a64
+                     (list (str cc) "--target=aarch64-linux-gnu" (cat "--sysroot=" sr) "-fuse-ld=lld" "-O1" "-nostartfiles" "-nodefaultlibs"
+                           (cat sr "/usr/lib64/crt1.o") (cat sr "/usr/lib64/crti.o") cp obj (cat sr "/usr/lib64/libc.so.6")
+                           (cat sr "/usr/lib64/libc_nonshared.a") (cat sr "/usr/lib/ld-linux-aarch64.so.1") (cat sr "/usr/lib64/crtn.o") "-o" bn)
+                     (list (str cc) "-O1" "-no-pie" cp obj "-o" bn)))
+           (job (list (cat t1 " link") argv)))
+      (s8d-valid-link-jobs (cdr tups) a64 cc sr (cons job acc)))))
+
+;; Run jobs for valid tuples.
+(def- s8d-valid-run-jobs ((tups (list any)) (a64 bool) (qm str) (sr str) (acc (list any))) -> (list any)
+  (if (null tups) (reverse acc)
+    (let* ((tup (car tups)) (t1 (nth 0 tup)) (bn (nth 5 tup))
+           (argv (if a64 (list (str qm) "-L" sr bn) (list bn)))
+           (job (list (cat t1 " live run") argv)))
+      (s8d-valid-run-jobs (cdr tups) a64 qm sr (cons job acc)))))
+
+;; Raw parallel run without printing; results in submission order.
+(def- s8d-collect ((jobs (list any))) -> (list any) (!io !fs-ro !exec !actors !try)
+  (if (null jobs) nil (sh/run-parallel (s8d-jobs) (s8d-specs-ok jobs nil))))
+
+;; Interleaved valid checks in original per-opt order (compile, link, run, reported).
+(def- s8d-valid-check-loop ((tups (list any)) (crs (list any)) (lrs (list any)) (rrs (list any)) (want str)) -> bool !io
+  (if (null tups) t
+    (let* ((tup (car tups)) (t1 (nth 0 tup)))
+      (progn (s8d-check-ok-res (cat "valid programs " t1 " compile + --verify-ir") (car crs))
+             (s8d-check-ok-res (cat t1 " link") (car lrs))
+             (s8d-check (s/contains (s8d-check-ok-res (cat t1 " live run") (car rrs)) want) (cat t1 " reported " want))
+             (s8d-valid-check-loop (cdr tups) (cdr crs) (cdr lrs) (cdr rrs) want)))))
+
+;; SKIP variant: per tup check compile then live (prints SKIP, spawns nothing).
+(def- s8d-valid-skip-loop ((td str) (tups (list any)) (crs (list any)) (a64 bool) (drv str) (want str)) -> bool (!io !fs !exec)
+  (if (null tups) t
+    (progn (s8d-check-ok-res (cat "valid programs " (nth 0 (car tups)) " compile + --verify-ir") (car crs))
+           (s8d-live td (nth 0 (car tups)) a64 drv (nth 3 (car tups)) want)
+           (s8d-valid-skip-loop td (cdr tups) (cdr crs) a64 drv want))))
+
+;; Compile, verify and run one valid-program source at every optimization level.
+(def- s8d-valid-opts ((alien str) (td str) (tag str) (tgt str) (src str) (flags (list str)) (drv str) (want str) (opts (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tups (s8d-valid-tuples td tag tgt opts nil))
+         (a64 (s/contains tgt "aarch64"))
+         (sr0 (sh/getenv "ALIEN_A64_SYSROOT")) (sr (if (stringp sr0) sr0 ""))
+         (cc (if a64 (sh/which "clang")
+                 (let ((w (sh/which "gcc")) (arch (sys-exec (list "uname" "-m") "")))
+                   (if (and (not (null w)) (fx= (at arch 0) 0) (equal (at arch 1) "x86_64\n")) w nil))))
+         (qm (if a64 (sh/which "qemu-aarch64") "native")))
+    (progn (s8d-valid-write-srcs tups src)
+           (let ((crs (s8d-collect (s8d-valid-compile-jobs alien tgt flags tups nil))))
+             (if (or (null cc) (null qm) (and a64 (not (sh/file-p (cat sr "/usr/lib64/libc.so.6")))))
+               (s8d-valid-skip-loop td tups crs a64 drv want)
+               (progn (s8d-valid-write-drvs tups drv)
+                      (let* ((lrs (s8d-collect (s8d-valid-link-jobs tups a64 cc sr nil)))
+                             (rrs (s8d-collect (s8d-valid-run-jobs tups a64 qm sr nil))))
+                        (s8d-valid-check-loop tups crs lrs rrs want))))))))
+
+(def- s8d-valid-fpenv ((alien str) (td str) (tgt str) (flags (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
   (s8d-valid-opts alien td "fpenv" tgt (s8d-ok-fpenv-src) flags (s8d-ok-fpenv-drv) "FPENV_VALID_OK 30" (list "-O1" "-O2" "-Os")))
 
 ;; The `n`-byte transfer image that the C driver's `image` builds, for embedding as a read-only blob.
@@ -917,7 +1096,7 @@
           acc)))))
 
 ;; `forms` is `(save restore mask-text size alignment)`.
-(def- s8d-valid-xfer ((alien str) (td str) (tag str) (tgt str) (forms (list str)) (probe bool) (local bool)) -> bool (!io !fs !exec)
+(def- s8d-valid-xfer ((alien str) (td str) (tag str) (tgt str) (forms (list str)) (probe bool) (local bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((n (at forms 3)) (bp (cat td "/" tag "_img.bin")))
     (if local (bytes-write-file (s8d-image (s/contains tgt "x86") (if (equal n "512") 512 528) 0 nil) bp 420) nil)
     (s8d-valid-opts alien td tag tgt (s8d-ok-xfer-src (at forms 0) (at forms 1) (at forms 2) n (at forms 4) probe local)
@@ -925,7 +1104,7 @@
       (s8d-ok-xfer-drv n probe local) (if local "XFER_VALID_OK 15" "XFER_VALID_OK 12") (list "-O1" "-O2" "-Os"))))
 
 ;; Every valid program must compile, verify and compute the right result on both architectures.
-(def- s8d-test-valid ((alien str) (td str)) -> bool (!io !fs !exec)
+(def- s8d-test-valid ((alien str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((xl (cat td "/xs_local.aln"))
         (nf (list "a64-fpsimd-save!" "a64-fpsimd-restore!" "" "528" "16"))
         (fx (list "x64-fxsave64!" "x64-fxrstor64!" "" "512" "16"))
@@ -994,15 +1173,24 @@
 (def- s8d-edit-fn ((txt str) (fn str) (eds list)) -> str
   (let* ((i0 (s/index-of txt (cat "(\"xfn:" fn "\" "))) (i (if (fx< i0 0) (s/index-of txt (cat "(\"" fn "\" ")) i0)))
     (if (fx< i 0) (error (cat "[FAIL] no function " fn)) (cat (sub txt 0 i) (s8d-edit (sub txt i (len txt)) eds)))))
-(def- s8d-run-cases ((irv str) (td str) (tag str) (txt str) (flags (list str)) (cases list)) -> bool (!io !fs !exec)
-  (if (null cases) t
-    (let* ((c (car cases)) (name (cat tag " " (nth 0 c))) (m (s8d-edit-fn txt (nth 1 c) (cdr (cdr (cdr c))))))
-      (if (eq (nth 2 c) 'pass)
-        (let ((p (cat td "/case.mir")))
-          (bytes-write-file m p 420)
-          (s8d-ok (cat name " still verifies") (cons irv (append flags (list "--air-file" p)))))
-        (s8d-forge irv td (s/replace-all name " " "_") m flags (s8d-needle (nth 2 c))))
-      (s8d-run-cases irv td tag txt flags (cdr cases)))))
+;; One mixed job for an edited-MIR case, writing its MIR to a unique path first.
+(def- s8d-case-job ((irv str) (td str) (tag str) (txt str) (flags (list str)) (c list)) -> (list any) !fs
+  (let* ((name (cat tag " " (nth 0 c)))
+         (m (s8d-edit-fn txt (nth 1 c) (cdr (cdr (cdr c)))))
+         (base (s/replace-all name " " "_")) (p (cat td "/" base ".mir")))
+    (progn (bytes-write-file m p 420)
+           (if (eq (nth 2 c) 'pass)
+             (list (cat name " still verifies") nil (cons irv (append flags (list "--air-file" p))))
+             (list base (s8d-needle (nth 2 c)) (cons irv (append flags (list "--air-file" p))))))))
+
+;; Every case as a mixed job, with all MIR files written before any verify runs.
+(def- s8d-case-jobs ((irv str) (td str) (tag str) (txt str) (flags (list str)) (cases list) (acc (list any))) -> (list any) !fs
+  (if (null cases) (reverse acc)
+    (s8d-case-jobs irv td tag txt flags (cdr cases)
+      (cons (s8d-case-job irv td tag txt flags (car cases)) acc))))
+
+(def- s8d-run-cases ((irv str) (td str) (tag str) (txt str) (flags (list str)) (cases list)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (s8d-mixed-batch (s8d-case-jobs irv td tag txt flags cases nil)))
 
 (def- s8d-cases-env-a64 () -> any
   '(("sp_addext" "lv" fpcr "(mov-rr 17 1)(msr-sysreg 17 23072)" "(stp-pre 29 30 31 -2)(mov-rr 29 31)(sub-i 31 31 32)(stur-x 1 29 -16)(movz 3 65535 3)(movz 4 16 0)(add-ext 31 31 4)(str-x 3 31 0)(ldur-x 1 29 -16)(mov-rr 31 29)(ldp-post 29 30 31 2)(mov-rr 17 1)(msr-sysreg 17 23072)")
@@ -1317,12 +1505,62 @@
     ("no_mask_guard" "xr" xrs "(13 7 3)(5 \"ne\" \"rt_prim_oob\")" "")))
 
 ;; Compile `src` for `tgt`, then run `cases` over its verified machine code.
-(def- s8d-case-group ((alien str) (irv str) (td str) (tag str) (tgt str) (opt str) (src str) (flags (list str)) (cflags (list str)) (cases list)) -> bool (!io !fs !exec)
+(def- s8d-case-group ((alien str) (irv str) (td str) (tag str) (tgt str) (opt str) (src str) (flags (list str)) (cflags (list str)) (cases list)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let ((sp (cat td "/" tag ".aln")) (mp (cat td "/" tag ".mir")))
     (bytes-write-file src sp 420)
     (s8d-ok (cat tag " module verifies")
       (s8d-compile-argv alien (append (append flags cflags) (list "--target" tgt opt "--verify-ir" "--emit-mir" mp "--out-obj" (cat td "/" tag ".o"))) sp))
     (s8d-run-cases irv td tag (read-file mp) (append (list "--target" tgt "--strict-unpriv") flags) cases)))
+
+;; Groups are (tag tgt opt src flags cflags cases); write every src before any compile.
+(def- s8d-edit-write-srcs ((td str) (groups (list any))) -> bool !fs
+  (if (null groups) t
+    (progn (bytes-write-file (nth 3 (car groups)) (cat td "/" (nth 0 (car groups)) ".aln") 420)
+           (s8d-edit-write-srcs td (cdr groups)))))
+
+;; (label argv) compile jobs for edit groups, in group order.
+(def- s8d-edit-compile-jobs ((alien str) (td str) (groups (list any)) (acc (list any))) -> (list any)
+  (if (null groups) (reverse acc)
+    (let* ((g (car groups)) (tag (nth 0 g)) (tgt (nth 1 g)) (opt (nth 2 g)) (flags (nth 4 g)) (cflags (nth 5 g))
+           (sp (cat td "/" tag ".aln")) (mp (cat td "/" tag ".mir"))
+           (job (list (cat tag " module verifies")
+                      (s8d-compile-argv alien (append (append flags cflags) (list "--target" tgt opt "--verify-ir" "--emit-mir" mp "--out-obj" (cat td "/" tag ".o"))) sp))))
+      (s8d-edit-compile-jobs alien td (cdr groups) (cons job acc)))))
+
+;; Silent pre-check: abort with the first failing compile diagnostic before building cases.
+(def- s8d-edit-compiles-ok ((groups (list any)) (cres (list any))) -> bool
+  (if (null groups) t
+    (let* ((r (car cres)) (label (cat (nth 0 (car groups)) " module verifies")) (rc (at r 1))
+           (out (cat (at r 2) (at r 3))))
+      (if (fx= rc 0) (s8d-edit-compiles-ok (cdr groups) (cdr cres))
+        (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out))))))
+
+;; (g jobs) pairs with forged MIRs written for every group's cases.
+(def- s8d-edit-built ((irv str) (td str) (groups (list any)) (acc (list any))) -> (list any) (!fs !fs-ro)
+  (if (null groups) (reverse acc)
+    (let* ((g (car groups)) (tag (nth 0 g)) (tgt (nth 1 g)) (flags (nth 4 g)) (cases (nth 6 g))
+           (mp (cat td "/" tag ".mir")) (vflags (append (list "--target" tgt "--strict-unpriv") flags))
+           (jobs (s8d-case-jobs irv td tag (read-file mp) vflags cases nil)))
+      (s8d-edit-built irv td (cdr groups) (cons (list g jobs) acc)))))
+
+;; Flatten (g jobs) pairs to all case jobs in group/case order.
+(def- s8d-edit-join-jobs ((built (list any)) (acc (list any))) -> (list any)
+  (if (null built) acc (s8d-edit-join-jobs (cdr built) (append acc (cadr (car built))))))
+
+;; Check one group's cases against its results, returning remaining results.
+(def- s8d-edit-check-cases ((jobs (list any)) (res (list any))) -> (list any) !io
+  (if (null jobs) res
+    (progn (let ((needle (nth 1 (car jobs))))
+             (if (null needle)
+               (s8d-check-ok-res (nth 0 (car jobs)) (car res))
+               (s8d-check-fail-res (nth 0 (car jobs)) needle (car res))))
+           (s8d-edit-check-cases (cdr jobs) (cdr res)))))
+
+;; Check built groups interleaved (compile, then its cases) in original order.
+(def- s8d-edit-check-built ((built (list any)) (cres (list any)) (res (list any))) -> bool !io
+  (if (null built) t
+    (progn (s8d-check-ok-res (cat (nth 0 (car (car built))) " module verifies") (car cres))
+           (s8d-edit-check-built (cdr built) (cdr cres) (s8d-edit-check-cases (cadr (car built)) res)))))
 
 (def- s8d-empty-mask-src () -> str
   (s8d-lines (list "(def xs_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b 0) (return 0))"
@@ -1336,77 +1574,92 @@
        "    (fp-env-leave! s) (set! i (+ i 1)))\n"
        "  (return (f64+ f (i64->f64 (+ a (+ b (+ c (+ d (+ e g))))))))))\n"))
 
-(def- s8d-test-edits ((alien str) (irv str) (td str)) -> bool (!io !fs !exec)
-  (let ((fp (list "--allow-fp-simd")) (pv (list "--allow-fp-simd" "--allow-priv-isa")) (ps (list "--allow-fp-simd" "--allow-priv-isa" "--allow-static-mut")) (sm (list "--allow-fp-simd" "--allow-static-mut"))
-        (env (s8d-lines
-               (list "(def gf ((x f64)) -> f64 (return (f64+ x x)))" "(def g3 ((a i64) (b i64)) -> i64 (return (+ a b)))"
-                 "(def en ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))" "(def lv ((s (slice u8))) -> i64 (fp-env-leave! s) (return 0))"
-                 "(def rt ((s (slice u8 mut)) (x i64) (y i64)) -> i64 (fp-env-enter! s) (let* ((r i64 (call-leaf g3 x y))) (fp-env-leave! s) (return r)))"
-                 "(def lp ((s (slice u8 mut)) (n i64) (x f64)) -> f64 (let ((i i64 0) (acc f64 0.0)) (while (< i n) (fp-env-enter! s) (set! acc (f64+ acc (call-leaf gf x))) (fp-env-leave! s) (set! i (+ i 1))) (return acc)))"
-                 "")))
-        (dyn (s8d-lines
-               (list "(def en ((b (slice u8 mut)) (i i64)) -> i64 (slice-sub s b (* i 24) 24) (fp-env-enter! s) (fp-env-leave! s) (return 0))"
-                 "(def en2 ((b (slice u8 mut)) (o i64) (n i64)) -> i64 (slice-sub s b o n) (fp-env-enter! s) (return 0))" "(static-buf pool 6000 :align 16)"
-                 "(def en3 ((i i64)) -> i64 (slice-sub s pool (* i 24) 24) (fp-env-enter! s) (return 0))" "")))
-        (neon (s8d-lines
-                (list "(def a64_save ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))"
-                  "(def a64_restore ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))"
-                  "(def two ((c i64) (a (slice u8 mut)) (b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (if (= c 0) (a64-fpsimd-save! a) (a64-fpsimd-save! b)) (return 0))" "")))
-        (prof (s8d-lines
-                (list "(def do_probe () -> i64 (x64-fpu-probe!) (return 0))"
-                  "(def fx_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-fxsave64! b) (return 0))" "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))"
-                  "(def xs_s ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))"
-                  "(def xs_r ((b (slice u8)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xrstor64! b m) (return 0))"
-                  "(static-buf simg 2752 :align 64)" "(def xs_st ((m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! simg m) (return 0))"
-                  "(def xs_lb ((m u64)) -> i64 (attrs fpu-state-transfer) (local-buf b 2752) (x64-xsave64! b m) (x64-xrstor64! b m) (return 0))" ""))))
-    (s8d-case-group alien irv td "env_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-env-x64))
-    (s8d-case-group alien irv td "env_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-env-a64))
-    (s8d-case-group alien irv td "neon" "aarch64-none" "-O2" neon pv nil (s8d-cases-neon))
-    (s8d-case-group alien irv td "exit_a64" "aarch64-none" "-O2"
-      (cat neon "(def plain ((a i64)) -> i64 (return (+ a 1)))\n(def en ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))\n") pv nil (s8d-cases-exit-a64))
-    (s8d-case-group alien irv td "xgetbv_env" "x86-64-none" "-O2" env pv nil (s8d-cases-xgetbv-env))
-    (s8d-case-group alien irv td "prof" "x86-64-none" "-O2" prof ps nil (s8d-cases-prof))
-    (s8d-case-group alien irv td "dyn_x64" "x86-64-none" "-O1" dyn sm nil (s8d-cases-dyn-x64))
-    (s8d-case-group alien irv td "dyn_a64" "aarch64-none" "-O1" dyn sm nil (s8d-cases-dyn-a64))
-    (s8d-case-group alien irv td "malformed_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-malformed-x64))
-    (s8d-case-group alien irv td "malformed_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-malformed-a64))
-    (s8d-case-group alien irv td "spill_a64" "aarch64-none" "-O2" (s8d-acc-src) fp nil (s8d-cases-spill-a64))
-    (s8d-case-group alien irv td "empty_mask" "x86-64-none" "-O2" (s8d-empty-mask-src) pv nil (s8d-cases-empty-mask))
-    (s8d-case-group alien irv td "empty_mask_cached" "x86-64-none" "-O2"
-      (cat "(def prb () -> i64 (x64-fpu-probe!) (return 0))\n" (s8d-empty-mask-src)) pv nil (s8d-cases-empty-mask-cached))
-    (s8d-case-group alien irv td "flow_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-flow-x64))
-    (s8d-case-group alien irv td "flow_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-flow-a64))
-    (s8d-case-group alien irv td "xgetbv" "x86-64-none" "-O2"
-      (s8d-lines (list "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))"
-                   "(def xs_s ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))" ""))
-      pv nil (s8d-cases-xgetbv))
-    ;; -O2 checks the value a program just stored instead of loading it back.
-    (s8d-case-group alien irv td "forward" "x86-64-none" "-O2"
-      (s8d-lines (list "(def sc ((s (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (put-u32! s 24 8064) (x64-fxrstor64! s) (return 0))"
-                   "(def sv ((s (slice u8 mut)) (v i64)) -> i64 (attrs fpu-state-transfer) (put-u32! s 24 v) (x64-fxrstor64! s) (return 0))" ""))
-      pv nil (s8d-cases-forward))
-    (let ((bp (cat td "/edit_img.bin")))
-      (bytes-write-file (s8d-image t 2752 0 nil) bp 420)
-      (s8d-case-group alien irv td "blob" "x86-64-none" "-O2"
-        (s8d-lines
-          (list "(def prb () -> i64 (x64-fpu-probe!) (return 0))" "(def fx () -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! (extern-blob img)) (return 0))"
-            "(def xr () -> i64 (attrs fpu-state-transfer) (x64-xrstor64! (extern-blob img) 3) (return 0))" "(def lv () -> i64 (fp-env-leave! (extern-blob img)) (return 0))" ""))
-        pv (list "--embed-blob" (cat "img=" bp)) (s8d-cases-blob))
-      (s8d-case-group alien irv td "blob_cpuid" "x86-64-none" "-O2"
-        "(def xr () -> i64 (attrs fpu-state-transfer) (x64-xrstor64! (extern-blob img) 3) (return 0))\n"
-        pv (list "--embed-blob" (cat "img=" bp)) (s8d-cases-blob-cpuid)))))
+(def- s8d-test-edits ((alien str) (irv str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((fp (list "--allow-fp-simd"))
+         (pv (list "--allow-fp-simd" "--allow-priv-isa"))
+         (ps (list "--allow-fp-simd" "--allow-priv-isa" "--allow-static-mut"))
+         (sm (list "--allow-fp-simd" "--allow-static-mut"))
+         (env (s8d-lines
+                (list "(def gf ((x f64)) -> f64 (return (f64+ x x)))" "(def g3 ((a i64) (b i64)) -> i64 (return (+ a b)))"
+                  "(def en ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))" "(def lv ((s (slice u8))) -> i64 (fp-env-leave! s) (return 0))"
+                  "(def rt ((s (slice u8 mut)) (x i64) (y i64)) -> i64 (fp-env-enter! s) (let* ((r i64 (call-leaf g3 x y))) (fp-env-leave! s) (return r)))"
+                  "(def lp ((s (slice u8 mut)) (n i64) (x f64)) -> f64 (let ((i i64 0) (acc f64 0.0)) (while (< i n) (fp-env-enter! s) (set! acc (f64+ acc (call-leaf gf x))) (fp-env-leave! s) (set! i (+ i 1))) (return acc)))"
+                  "")))
+         (dyn (s8d-lines
+                (list "(def en ((b (slice u8 mut)) (i i64)) -> i64 (slice-sub s b (* i 24) 24) (fp-env-enter! s) (fp-env-leave! s) (return 0))"
+                  "(def en2 ((b (slice u8 mut)) (o i64) (n i64)) -> i64 (slice-sub s b o n) (fp-env-enter! s) (return 0))" "(static-buf pool 6000 :align 16)"
+                  "(def en3 ((i i64)) -> i64 (slice-sub s pool (* i 24) 24) (fp-env-enter! s) (return 0))" "")))
+         (neon (s8d-lines
+                 (list "(def a64_save ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))"
+                   "(def a64_restore ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))"
+                   "(def two ((c i64) (a (slice u8 mut)) (b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (if (= c 0) (a64-fpsimd-save! a) (a64-fpsimd-save! b)) (return 0))" "")))
+         (prof (s8d-lines
+                 (list "(def do_probe () -> i64 (x64-fpu-probe!) (return 0))"
+                   "(def fx_s ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (x64-fxsave64! b) (return 0))" "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))"
+                   "(def xs_s ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))"
+                   "(def xs_r ((b (slice u8)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xrstor64! b m) (return 0))"
+                   "(static-buf simg 2752 :align 64)" "(def xs_st ((m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! simg m) (return 0))"
+                   "(def xs_lb ((m u64)) -> i64 (attrs fpu-state-transfer) (local-buf b 2752) (x64-xsave64! b m) (x64-xrstor64! b m) (return 0))" "")))
+         (bp (cat td "/edit_img.bin")))
+    (bytes-write-file (s8d-image t 2752 0 nil) bp 420)
+    (let ((groups (list
+                    (list "env_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-env-x64))
+                    (list "env_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-env-a64))
+                    (list "neon" "aarch64-none" "-O2" neon pv nil (s8d-cases-neon))
+                    (list "exit_a64" "aarch64-none" "-O2"
+                          (cat neon "(def plain ((a i64)) -> i64 (return (+ a 1)))\n(def en ((s (slice u8 mut))) -> i64 (fp-env-enter! s) (return 0))\n") pv nil (s8d-cases-exit-a64))
+                    (list "xgetbv_env" "x86-64-none" "-O2" env pv nil (s8d-cases-xgetbv-env))
+                    (list "prof" "x86-64-none" "-O2" prof ps nil (s8d-cases-prof))
+                    (list "dyn_x64" "x86-64-none" "-O1" dyn sm nil (s8d-cases-dyn-x64))
+                    (list "dyn_a64" "aarch64-none" "-O1" dyn sm nil (s8d-cases-dyn-a64))
+                    (list "malformed_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-malformed-x64))
+                    (list "malformed_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-malformed-a64))
+                    (list "spill_a64" "aarch64-none" "-O2" (s8d-acc-src) fp nil (s8d-cases-spill-a64))
+                    (list "empty_mask" "x86-64-none" "-O2" (s8d-empty-mask-src) pv nil (s8d-cases-empty-mask))
+                    (list "empty_mask_cached" "x86-64-none" "-O2"
+                          (cat "(def prb () -> i64 (x64-fpu-probe!) (return 0))\n" (s8d-empty-mask-src)) pv nil (s8d-cases-empty-mask-cached))
+                    (list "flow_x64" "x86-64-none" "-O2" env fp nil (s8d-cases-flow-x64))
+                    (list "flow_a64" "aarch64-none" "-O2" env fp nil (s8d-cases-flow-a64))
+                    (list "xgetbv" "x86-64-none" "-O2"
+                          (s8d-lines (list "(def fx_r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! b) (return 0))"
+                                       "(def xs_s ((b (slice u8 mut)) (m u64)) -> i64 (attrs fpu-state-transfer) (x64-xsave64! b m) (return 0))" ""))
+                          pv nil (s8d-cases-xgetbv))
+                    (list "forward" "x86-64-none" "-O2"
+                          (s8d-lines (list "(def sc ((s (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (put-u32! s 24 8064) (x64-fxrstor64! s) (return 0))"
+                                       "(def sv ((s (slice u8 mut)) (v i64)) -> i64 (attrs fpu-state-transfer) (put-u32! s 24 v) (x64-fxrstor64! s) (return 0))" ""))
+                          pv nil (s8d-cases-forward))
+                    (list "blob" "x86-64-none" "-O2"
+                          (s8d-lines
+                            (list "(def prb () -> i64 (x64-fpu-probe!) (return 0))" "(def fx () -> i64 (attrs fpu-state-transfer) (x64-fxrstor64! (extern-blob img)) (return 0))"
+                              "(def xr () -> i64 (attrs fpu-state-transfer) (x64-xrstor64! (extern-blob img) 3) (return 0))" "(def lv () -> i64 (fp-env-leave! (extern-blob img)) (return 0))" ""))
+                          pv (list "--embed-blob" (cat "img=" bp)) (s8d-cases-blob))
+                    (list "blob_cpuid" "x86-64-none" "-O2"
+                          "(def xr () -> i64 (attrs fpu-state-transfer) (x64-xrstor64! (extern-blob img) 3) (return 0))\n"
+                          pv (list "--embed-blob" (cat "img=" bp)) (s8d-cases-blob-cpuid)))))
+      (progn
+        (s8d-edit-write-srcs td groups)
+        (let* ((crs (s8d-collect (s8d-edit-compile-jobs alien td groups nil)))
+               (_ (s8d-edit-compiles-ok groups crs))
+               (built (s8d-edit-built irv td groups nil)))
+          (->> nil
+            (s8d-edit-join-jobs built)
+            s8d-collect-mixed
+            (s8d-edit-check-built built crs)))))))
 
 ;; The compiler's own audit of finished machine code for a transfer leaf, on branches that it never emits itself.
-(def- s8d-audit-branches ((comp str) (isa str) (brs list) (ok bool)) -> bool (!io !exec)
-  (if (null brs) t
+(def- s8d-audit-jobs ((comp str) (isa str) (brs list) (ok bool) (acc (list any))) -> (list any)
+  (if (null brs) (reverse acc)
     (let* ((b (s/replace-all (car brs) ")(" ") (")) (x64 (equal isa "x86-64")) (label (cat "compiler audit " isa " " b))
            (body (if x64 (cat "(0 \"f\") " b " (0 4) (4 0 0) (21)") (cat "(lbl \"f\") " b " (lbl 4) (movz 0 0 0) (ret)")))
-           (argv (list comp "--call" "xa-fs-audit-mir-ex" "--args" (cat "(((" body ")) ((\"f\" \"f\" () \"i64\" fpu-xfer nil)) \"" isa "\" () t nil nil nil)"))))
-      (if ok (s8d-ok (cat label " passes") argv)
-        (s8d-fail (cat label " is rejected") (if x64 "tail jump to xfn:g forbidden in call-free" "external branch forbidden in call-free") argv))
-      (s8d-audit-branches comp isa (cdr brs) ok))))
+           (argv (list comp "--call" "xa-fs-audit-mir-ex" "--args" (cat "(((" body ")) ((\"f\" \"f\" () \"i64\" fpu-xfer nil)) \"" isa "\" () t nil nil nil)")))
+           (job (if ok (list (cat label " passes") nil argv)
+                    (list (cat label " is rejected") (if x64 "tail jump to xfn:g forbidden in call-free" "external branch forbidden in call-free") argv))))
+      (s8d-audit-jobs comp isa (cdr brs) ok (cons job acc)))))
+
+(def- s8d-audit-branches ((comp str) (isa str) (brs list) (ok bool)) -> bool (!io !fs-ro !exec !actors !try)
+  (s8d-mixed-batch (s8d-audit-jobs comp isa brs ok nil)))
 (def- s8d-texts ((brs list)) -> list (if (null brs) nil (cons (cdr (car brs)) (s8d-texts (cdr brs)))))
-(def- s8d-test-compiler-audit ((comp str)) -> bool (!io !exec)
+(def- s8d-test-compiler-audit ((comp str)) -> bool (!io !fs-ro !exec !actors !try)
   (s8d-audit-branches comp "aarch64" (cons "(b \"plain\")" (append (s8d-texts (s8d-a64-branches "plain")) (s8d-texts (s8d-a64-far-branches)))) nil)
   (s8d-audit-branches comp "aarch64" (append (list "(b 4)" "(cbnz-far 2 4)" "(tbz-far 2 3 4)" "(b \"rt_prim_oob\")") (s8d-texts (s8d-a64-branches "rt_prim_oob"))) t)
   (s8d-audit-branches comp "x86-64" (list "(5 \"e\" \"xfn:g\")" "(6 \"e\" \"xfn:g\")" "(7 \"xfn:g\")" "(8 \"xfn:g\")") nil)
@@ -1478,58 +1731,72 @@
         (list lean "--alien-s" "--file" lp "--out" out))
       (s8d-test-lean-rejects lean td (cdr cases)))))
 
-(def- s8d-test-negatives ((alien str) (lean str) (td str)) -> bool (!io !fs !exec)
-  (s8d-neg-compile alien td "probe_no_priv"
-    "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"
-    (list "--target" "x86-64-none") "allow-priv-isa")
-  (s8d-neg-compile alien td "probe_in_fpu_xfer_no_verify"
-    "(def pfx () -> i64 (attrs fpu-state-transfer) (x64-fpu-probe!) (return 0))\n"
-    (list "--target" "x86-64-none" "--allow-priv-isa" "-O2") "forbidden inside (attrs isr/hw-isr/fpu-state-transfer)")
-  (s8d-neg-compile alien td "probe_dup"
-    "(def f () -> i64 (x64-fpu-probe!) (return 0))\n(def g () -> i64 (x64-fpu-probe!) (return 0))\n"
-    (list "--target" "x86-64-none" "--allow-priv-isa") "at most one")
-  (s8d-neg-compile alien td "probe_a64"
-    "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"
-    (list "--target" "aarch64-none" "--allow-priv-isa") "x86-64")
-  (s8d-neg-compile alien td "a64_fpsimd_no_attr"
-    "(def f ((b (slice u8 mut))) -> i64 (a64-fpsimd-save! b) (return 0))\n"
-    (list "--target" "aarch64-none" "--allow-priv-isa") "fpu-state-transfer")
-  (s8d-neg-compile alien td "a64_fpsimd_no_priv"
-    "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
-    (list "--target" "aarch64-none") "allow-priv-isa")
-  (s8d-neg-compile alien td "a64_fpsimd_wrap_no_fp"
-    (cat "(def r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))\n"
-         "(def w ((b (slice u8))) -> i64 (return (call-leaf r b)))\n")
-    (list "--target" "aarch64-none" "--allow-priv-isa") "requires --allow-fp-simd to preserve AAPCS64 d8..d15")
-  (s8d-neg-compile alien td "a64_fpsimd_on_x64"
-    "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
-    (list "--target" "x86-64-none" "--allow-priv-isa") "AArch64")
-  (s8d-neg-compile alien td "a64_fpsimd_on_wasm"
-    "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
-    (list "--target" "wasm32-none") "AArch64")
-  (s8d-neg-compile alien td "fpenv_no_fp_x64"
-    "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
-    (list "--target" "x86-64-none") "allow-fp-simd")
-  (s8d-neg-compile alien td "fpenv_no_fp_a64"
-    "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
-    (list "--target" "aarch64-none") "allow-fp-simd")
-  (s8d-neg-compile alien td "fpenv_on_wasm"
-    "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
-    (list "--target" "wasm32-none" "--allow-fp-simd") "wasm32")
-  (s8d-neg-compile alien td "fpenv_in_isr"
-    "(def f ((b (slice u8 mut))) -> i64 (attrs isr) (fp-env-enter! b) (return 0))\n"
-    (list "--target" "x86-64-none" "--allow-fp-simd") "isr")
-  (if (sh/exec-p lean)
-    (s8d-test-lean-rejects lean td
-      (list
-        (cons "lean_probe" "(def f () -> i64 (x64-fpu-probe!) (return 0))\n")
-        (cons "lean_a64_save" "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n")
-        (cons "lean_fpenv_enter" "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (return 0))\n")
-        (cons "lean_fpenv_leave" "(def f ((b (slice u8))) -> i64 (fp-env-leave! b) (return 0))\n")))
-    (print "[SKIP] alien-lean --alien-s checks: build/alien-lean not found"))
-  t)
+;; Write neg source and return its (label needle argv) job.
+(def- s8d-neg-job ((alien str) (td str) (name str) (src-txt str) (flags (list str)) (needle str)) -> (list any) !fs
+  (let ((sp (cat td "/neg_" name ".aln")) (op (cat td "/neg_" name ".o")))
+    (progn (bytes-write-file src-txt sp 420)
+           (list (cat "reject " name) needle (s8d-compile-argv alien (append flags (list "--out-obj" op)) sp)))))
 
-(def- main () -> i64 (!io !fs !exec)
+;; Write lean source and return its (label needle argv) job.
+(def- s8d-lean-job ((lean str) (td str) (c list)) -> (list any) !fs
+  (let* ((lp (cat td "/" (car c) ".aln")) (out (cat td "/" (car c) ".lean")))
+    (progn (bytes-write-file (cdr c) lp 420)
+           (list (cat "alien-lean --alien-s cleanly rejects " (car c)) "unsupported"
+                 (list lean "--alien-s" "--file" lp "--out" out)))))
+
+(def- s8d-test-negatives ((alien str) (lean str) (td str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((jobs (list
+                (s8d-neg-job alien td "probe_no_priv"
+                  "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"
+                  (list "--target" "x86-64-none") "allow-priv-isa")
+                (s8d-neg-job alien td "probe_in_fpu_xfer_no_verify"
+                  "(def pfx () -> i64 (attrs fpu-state-transfer) (x64-fpu-probe!) (return 0))\n"
+                  (list "--target" "x86-64-none" "--allow-priv-isa" "-O2") "forbidden inside (attrs isr/hw-isr/fpu-state-transfer)")
+                (s8d-neg-job alien td "probe_dup"
+                  "(def f () -> i64 (x64-fpu-probe!) (return 0))\n(def g () -> i64 (x64-fpu-probe!) (return 0))\n"
+                  (list "--target" "x86-64-none" "--allow-priv-isa") "at most one")
+                (s8d-neg-job alien td "probe_a64"
+                  "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"
+                  (list "--target" "aarch64-none" "--allow-priv-isa") "x86-64")
+                (s8d-neg-job alien td "a64_fpsimd_no_attr"
+                  "(def f ((b (slice u8 mut))) -> i64 (a64-fpsimd-save! b) (return 0))\n"
+                  (list "--target" "aarch64-none" "--allow-priv-isa") "fpu-state-transfer")
+                (s8d-neg-job alien td "a64_fpsimd_no_priv"
+                  "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+                  (list "--target" "aarch64-none") "allow-priv-isa")
+                (s8d-neg-job alien td "a64_fpsimd_wrap_no_fp"
+                  (cat "(def r ((b (slice u8))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-restore! b) (return 0))\n"
+                       "(def w ((b (slice u8))) -> i64 (return (call-leaf r b)))\n")
+                  (list "--target" "aarch64-none" "--allow-priv-isa") "requires --allow-fp-simd to preserve AAPCS64 d8..d15")
+                (s8d-neg-job alien td "a64_fpsimd_on_x64"
+                  "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+                  (list "--target" "x86-64-none" "--allow-priv-isa") "AArch64")
+                (s8d-neg-job alien td "a64_fpsimd_on_wasm"
+                  "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"
+                  (list "--target" "wasm32-none") "AArch64")
+                (s8d-neg-job alien td "fpenv_no_fp_x64"
+                  "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
+                  (list "--target" "x86-64-none") "allow-fp-simd")
+                (s8d-neg-job alien td "fpenv_no_fp_a64"
+                  "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
+                  (list "--target" "aarch64-none") "allow-fp-simd")
+                (s8d-neg-job alien td "fpenv_on_wasm"
+                  "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (fp-env-leave! b) (return 0))\n"
+                  (list "--target" "wasm32-none" "--allow-fp-simd") "wasm32")
+                (s8d-neg-job alien td "fpenv_in_isr"
+                  "(def f ((b (slice u8 mut))) -> i64 (attrs isr) (fp-env-enter! b) (return 0))\n"
+                  (list "--target" "x86-64-none" "--allow-fp-simd") "isr"))))
+    (progn
+      (if (sh/exec-p lean)
+        (s8d-mixed-batch (append jobs
+                        (list (s8d-lean-job lean td (cons "lean_probe" "(def f () -> i64 (x64-fpu-probe!) (return 0))\n"))
+                              (s8d-lean-job lean td (cons "lean_a64_save" "(def f ((b (slice u8 mut))) -> i64 (attrs fpu-state-transfer) (a64-fpsimd-save! b) (return 0))\n"))
+                              (s8d-lean-job lean td (cons "lean_fpenv_enter" "(def f ((b (slice u8 mut))) -> i64 (fp-env-enter! b) (return 0))\n"))
+                              (s8d-lean-job lean td (cons "lean_fpenv_leave" "(def f ((b (slice u8))) -> i64 (fp-env-leave! b) (return 0))\n")))))
+        (progn (s8d-mixed-batch jobs) (print "[SKIP] alien-lean --alien-s checks: build/alien-lean not found")))
+      t)))
+
+(def- main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((alien (s8d-bin "ALIEN_BIN" "build/alien"))
         (irv (s8d-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify"))
         (lean (s8d-bin "ALIEN_LEAN" "build/alien-lean"))
