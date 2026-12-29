@@ -100,11 +100,14 @@
       (same "pop pack" (e/fsm-pack-pop) 2147483648)
       (same "digit classes" (e/fsm-byte-class-bits 53) 14)
       (same "quote classes" (e/fsm-byte-class-bits 34) 0)
+      (same "cr classes" (e/fsm-byte-class-bits 13) 1)
       (chk "utf8 ascii" (e/fsm-utf8-valid "plain"))
       (chk "utf8 two byte" (e/fsm-utf8-valid (cat (byte-str 195) (byte-str 169))))
       (chk "utf8 four byte"
            (e/fsm-utf8-valid (cat (byte-str 240) (byte-str 159) (byte-str 152) (byte-str 128))))
       (chk "utf8 overlong refused" (not (e/fsm-utf8-valid (cat (byte-str 192) (byte-str 175)))))
+      (chk "utf8 224 overlong refused"
+           (not (e/fsm-utf8-valid (cat (byte-str 224) (byte-str 128) (byte-str 128)))))
       (chk "utf8 surrogate refused"
            (not (e/fsm-utf8-valid (cat (byte-str 237) (byte-str 160) (byte-str 128)))))
       (chk "utf8 truncated refused" (not (e/fsm-utf8-valid (byte-str 195))))
@@ -649,7 +652,7 @@
                (same "vocab arena size 1 0" (e/fsm-vocab-size-bytes 1 0) 384)
                (same "vocab arena size 3 5" (e/fsm-vocab-size-bytes 3 5) 512)
                (same "vocab arena size 100 7" (e/fsm-vocab-size-bytes 100 7) 1536)
-               )))
+               (same "vocab arena out of bounds" (e/fsm-vocab-size-bytes 262145 0) -1))))
 
 ;; Runs every section.
 (def xa-cli-main () -> i64 !io

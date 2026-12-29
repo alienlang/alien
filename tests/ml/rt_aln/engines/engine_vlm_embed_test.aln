@@ -769,7 +769,8 @@
                           (none (v/vlmcfg-with-max-rs g 1327103)) (none (v/vlmcfg-with-mpages g 1))))
                  (same "align256"
                        (list (c/align256 0) (c/align256 1) (c/align256 256) (c/align256 257)
-                             (c/align256 1152921504606846975)) (list 0 256 256 512 -1))))))
+                             (c/align256 1152921504606846720) (c/align256 1152921504606846975))
+                       (list 0 256 256 512 1152921504606846720 -1))))))
 
 (def- t-resize () -> i64
   (let ((r (lambda ((h i64) (w i64)) -> any (v/vlm-smart-resize h w 3136 12845056))))

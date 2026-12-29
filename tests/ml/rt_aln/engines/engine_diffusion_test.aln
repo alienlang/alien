@@ -860,6 +860,12 @@
                              (slot r 2))
                        (list 262144 3072 -1))
                  (same "text time" (d/reply-text (d/diffusion-stat-f64 (eng y) 103)) "0.5")
+                 (same "stat bounds"
+                       (list (d/reply-rc (d/diffusion-stat-f64 (eng y) 100))
+                             (d/reply-rc (d/diffusion-stat-f64 (eng y) 107))
+                             (d/reply-rc (d/diffusion-stat-f64 (eng y) 99))
+                             (d/reply-rc (d/diffusion-stat-f64 (eng y) 108)))
+                       (list 0 0 -1 -1))
                  (same "clip end token" (p/modelconfig-clip-eos (d/engine-mc (eng x))) 49407)
                  (same "conditioning file" (list (rc-of both) (rc-of (d/diffusion-run-e2e (cdr both) 1))) (list 0 0))
                  ;; A bad file is refused before the device or the engine changes: only the reads happened.
