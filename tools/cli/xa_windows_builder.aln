@@ -30,7 +30,7 @@
 ;; watch: xa-air-opt-outer-avx2-hoist-mod a86c7eab1dd40fa4
 ;; watch: xa-ovh-mod-loop 9c7692358de81dd9
 ;; watch: xa-air-opt-lv-tile-rep-fns 7c284da335bf9ab2
-;; watch: xa-air-opt-r4-unbox-fix-param-fns 986766aa180a2926
+;; watch: xa-air-opt-r4-unbox-fix-param-fns ed7cef24ae6e2a4d
 
 ;; Functions per part. A module below 16 parts takes the ordinary path. The package build changes this value for tests.
 (def- xawb-part-size () -> i64 2048)

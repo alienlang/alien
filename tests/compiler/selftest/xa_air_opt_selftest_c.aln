@@ -466,6 +466,84 @@
              (and (fx= (xa-air-opt-loop-st-count (car gv) 0 1 "l.lt" 0) 3)
                   (fx= (xa-air-opt-loop-st-count (car sel) 0 1 "l.select" 0) 3)))))))
 
+;; Direct AIR operand, shared by instruction and terminator fixtures.
+(def- xa-air-r4dp-st-sym (nm) (list 'imm-sym nm))
+
+;; Small two-parameter AIR function with one entry block; the caller can supply deliberately malformed sites.
+(def- xa-air-r4dp-st-fn (nm bn at iv tm)
+  (let* ((ps '(("x" "i64") ("dead" "i64")))
+         (blks (vec (xa-air-mk-blk 0 bn ps iv tm nil))))
+    (xa-air-opt-rebuild-fn (xa-air-mk-fn nm ps '("i64") nil nil blks (map) nil (put (map) bn 0) at) blks)))
+
+;; Tailcall with a variable in slot 0 and, unless short, an immediate in slot 1.
+(def- xa-air-r4dp-st-tail (nm short)
+  (xa-air-mk-term "tailcall"
+    (cons (xa-air-r4dp-st-sym nm) (if short (list (xa-air-vop "x")) (list (xa-air-vop "x") (xa-air-iop 7)))) nil nil))
+
+;; Check matching arities, mismatches, variable-only external sites, and non-callee symbol uses.
+(def- xa-air-r4dp-st-sites ()
+  (let* ((calls (vec
+                  (xa-air-mk-inst nil 'call (list (xa-air-r4dp-st-sym "ok") (xa-air-vop "x") (xa-air-vop "x")) nil nil nil)
+                  (xa-air-mk-inst nil 'call (list (xa-air-r4dp-st-sym "short") (xa-air-vop "x")) nil nil nil)
+                  (xa-air-mk-inst nil 'call (list (xa-air-vop "indirect") (xa-air-r4dp-st-sym "address")) nil nil nil)
+                  (xa-air-mk-inst nil 'h.closure (list (xa-air-r4dp-st-sym "closure")) nil nil nil)
+                  (xa-air-mk-inst nil 'call (list (xa-air-r4dp-st-sym "untracked") (xa-air-r4dp-st-sym "argument")) nil nil nil)))
+         (edge (list 'sw-arm 0 (list 'blk-ref "b1" (list (xa-air-r4dp-st-sym "nested")))))
+         (root (xa-air-r4dp-st-fn "root" "b0" '("entry") calls (xa-air-r4dp-st-tail "ok" nil)))
+         (export (xa-air-r4dp-st-fn "export" "b0" '("ffi-export") (vec) (xa-air-r4dp-st-tail "short-tail" t)))
+         (self (xa-air-r4dp-st-fn "ok" "b0" nil (vec) (xa-air-r4dp-st-tail "ok" t)))
+         (branch (xa-air-r4dp-st-fn "branch" "b0" nil (vec) (xa-air-mk-term "switch" (list edge) nil nil)))
+         (ptw (map "ok" t "short" t "short-tail" t "address" t "closure" t "argument" t "nested" t "unused" t))
+         (idx (xa-air-r4dp-index (list root self export branch) ptw (map)))
+         (ok (get idx "ok")))
+    (xa-airopt-stc-checks nil
+      ((fx= (xa-list-len ok) 3) "three direct sites to one callee")
+      ((not (xa-air-r4dp-callers-arity-ok ok 2 -1 nil)) "dead-param check includes self")
+      ((xa-air-r4dp-callers-arity-ok ok 2 -1 "ok") "unbox check skips same-name caller")
+      ((xa-air-r4dp-callers-arity-ok ok 2 0 "ok") "both external sites have a variable at slot 0")
+      ((not (xa-air-r4dp-callers-arity-ok ok 2 1 "ok")) "external tailcall has immediate at slot 1")
+      ((not (xa-air-r4dp-callers-arity-ok (get idx "short") 2 -1 nil)) "direct call arity mismatch")
+      ((not (xa-air-r4dp-callers-arity-ok (get idx "short-tail") 2 -1 nil)) "exported caller tailcall arity mismatch")
+      ((eq (get idx "address") t) "address passed to an indirect call")
+      ((eq (get idx "closure") t) "closure symbol escapes")
+      ((eq (get idx "argument") t) "non-callee direct-call symbol escapes")
+      ((eq (get idx "nested") t) "nested switch edge symbol escapes")
+      ((xa-air-r4dp-callers-arity-ok (get idx "unused") 2 1 nil) "unused twin passes vacuously")
+      ((null (get idx "untracked")) "non-twin callee not indexed"))))
+
+;; Build a chain of distinct PTW twins. Both the wrapper and the previous twin call each non-first twin.
+(def- xa-air-r4dp-st-chain ((n i64) next acc)
+  (if (fx<= n 0) acc
+    (let* ((base (cat "r4dp" (str n))) (twin (cat base "__pwf"))
+           (tm (if (null next) (xa-air-mk-term "ret" (list (xa-air-vop "x")) nil nil)
+                 (xa-air-r4dp-st-tail next nil)))
+           (fn (xa-air-r4dp-st-fn twin "b0" '("mod-local" "loop-opt") (vec) tm))
+           (wrapper (xa-air-r4dp-st-fn base "ptw_sb" nil (vec) (xa-air-r4dp-st-tail twin nil))))
+      (xa-air-r4dp-st-chain (fx- n 1) twin (cons wrapper (cons fn acc))))))
+
+;; Exercise both the selector and the rewriter on the small chain, including each wrapper's new arity.
+(def- xa-air-r4dp-st-rewritten (fns (n i64))
+  (if (null fns) (fx= n 0)
+    (let* ((wrap (car fns)) (twin (cadr fns))
+           (wterm (xa-air-blk-term (vec-ref (xa-air-fn-blocks wrap) 0)))
+           (tterm (xa-air-blk-term (vec-ref (xa-air-fn-blocks twin) 0))))
+      (and (fx= (xa-list-len (xa-air-fn-params wrap)) 2)
+           (fx= (xa-list-len (xa-air-fn-params twin)) 1)
+           (fx= (xa-list-len (xa-air-term-args wterm)) 2)
+           (fx= (xa-list-len (xa-air-term-args tterm)) (if (fx= n 1) 1 2))
+           (xa-air-r4dp-st-rewritten (cddr fns) (fx- n 1))))))
+
+;; Run edge cases and check that the selection phase finds every candidate in a sparse call graph.
+(def xa-air-r4dp-index-selftest ((n i64))
+  (let* ((fns (xa-air-r4dp-st-chain n nil nil)) (ptw (xa-air-r3-ptw-twins-map fns))
+         (idx (xa-air-r4dp-index fns ptw (map))) (dp (xa-air-r4dp-collect fns ptw idx (map))))
+    (xa-airopt-stc-checks (xa-air-r4dp-st-sites)
+      ((fx= (map-len ptw) n) "all candidates are PTW twins")
+      ((fx= (map-len idx) n) "one bucket per twin")
+      ((fx= (map-len dp) n) "drop a parameter in every twin in the chain")
+      ((xa-air-r4dp-st-rewritten (xa-air-opt-r4-ptw-dead-ret-fns (xa-air-r4dp-st-chain 3 nil nil)) 3)
+       "rewrite wrappers and all links of the chain"))))
+
 ;; Runs the loop-pass self-test: versioned, reduced and unrolled fixtures change as expected, the negative ones stay,
 ;; and the transformed module passes the privileged AIR verifier. Returns nil on success or the failing check names.
 (def xa-air-opt-loop-selftest ()
