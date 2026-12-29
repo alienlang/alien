@@ -1,0 +1,1390 @@
+;;; tests/ml/rt_aln/cuda/ptx_mla_nvfp4_barriers_test.aln -- Pure-Alien static PTX CFG,
+;;; uniform barrier reachability, and shared-memory RAW/WAR hazard regression test for:
+;;;   - mla8_attn16, mla8_attn8 (ext/ml/kernels/emit_llm_mods/emit_mla_fp8_attn.aln)
+;;;   - mla_tc_attn (ext/ml/kernels/emit_llm_mods/emit_mla_fp8_tc.aln)
+;;;   - g4_attn_prefill_d256_fp8, g4_attn_prefill_d512_fp8
+;;;     (ext/ml/kernels/emit_llm_mods/emit_nvfp4_attn_pf.aln)
+;;;
+;;; Verifies:
+;;;   1. Every emitted PTX passes ptx_emit_cabi verify-cabi-ptx (0 spills, 0 .local).
+;;;   2. Every bar.sync 0 is unpredicated and uniformly reached by all CTA threads (no divergent
+;;;      branch, divergent loop guard, or divergent early ret bypassing any barrier).
+;;;   3. Every shared-memory RAW and WAR reuse across all CFG paths (including loop back-edges
+;;;      and tc_smem sub-region aliasing ss/sm@93440) is separated by bar.sync 0.
+;;;      Simultaneous multi-thread writes to the same slot are outside this barrier checker's
+;;;      scope; the checker verifies barrier uniformity and load/store separation only.
+;;;   4. Negative fault-injection tests prove deleting an added barrier, moving a barrier before
+;;;      the last store or load, introducing a divergent loop guard, introducing a divergent early
+;;;      ret, predicating a barrier, overwriting a single-writer guard register with another
+;;;      register (byte-identical guard text), addressing the exempted load and store with the
+;;;      guard register instead of the row, redefining the row inside the guarded block, or
+;;;      sourcing the thread index from %laneid.x once or twice all fail the checker. The
+;;;      single-writer exemption requires the guard and address registers to keep their exact
+;;;      verified definitions, the exempted addresses to follow back to the row register, and
+;;;      the thread index to be defined once as the real %tid.x.
+
+(import ptx_emit_cabi :as cg)
+(import emit_mla_fp8_attn :as attn)
+(import emit_mla_fp8_tc :as tc)
+(import emit_nvfp4_attn_pf :as pf)
+(import str :as s)
+
+;; ===========================================================================
+;; Small pure string, list, and association-list helpers
+;; ===========================================================================
+
+;; Returns true if pat occurs inside txt.
+(def- has-sub ((txt str) (pat str)) -> bool
+  (fx>= (string-find txt pat 0) 0))
+
+;; Replaces the first occurrence of old-s with new-s, returning (ok . str) or (err . msg).
+(def- replace-once ((txt str) (old-s str) (new-s str)) -> (pair sym str)
+  (let ((pos (string-find txt old-s 0)))
+    (if (fx< pos 0)
+      (cons 'err (cat "pattern not found: " old-s))
+      (cons 'ok (cat (sub txt 0 pos) new-s (sub txt (fx+ pos (len old-s)) (len txt)))))))
+
+;; Replaces the n-th (0-indexed) occurrence of old-s with new-s.
+(def- replace-nth-go ((txt str) (old-s str) (new-s str) (n i64) (pos i64)) -> (pair sym str)
+  (let ((idx (string-find txt old-s pos)))
+    (cond
+      ((fx< idx 0) (cons 'err (cat "occurrence not found: " old-s)))
+      ((fx= n 0)
+       (cons 'ok (cat (sub txt 0 idx) new-s (sub txt (fx+ idx (len old-s)) (len txt)))))
+      (t (replace-nth-go txt old-s new-s (fx- n 1) (fx+ idx (len old-s)))))))
+
+(def- replace-nth ((txt str) (old-s str) (new-s str) (n i64)) -> (pair sym str)
+  (replace-nth-go txt old-s new-s n 0))
+
+;; Counts non-overlapping occurrences of pat in txt.
+(def- count-sub-go ((txt str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find txt pat pos)))
+    (if (fx< idx 0) acc (count-sub-go txt pat (fx+ idx (len pat)) (fx+ acc 1)))))
+
+(def- count-sub ((txt str) (pat str)) -> i64
+  (count-sub-go txt pat 0 0))
+
+;; Returns true if string starts with '%' (a PTX register token).
+(def- reg-p ((tok str)) -> bool
+  (and (fx> (len tok) 1) (fx= (byte tok 0) 37)))
+
+;; True if string consists solely of ASCII decimal digits.
+(def- digits-p-go ((txt str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte txt i)))
+      (and (fx>= b 48) (fx<= b 57) (digits-p-go txt (fx+ i 1) n)))))
+
+(def- digits-p ((txt str)) -> bool
+  (and (fx> (len txt) 0) (digits-p-go txt 0 (len txt))))
+
+;; Strips surrounding/trailing punctuation characters (',', ';', ':', '[', ']', '{', '}').
+(def- clean-tok-hi ((a str) (hi i64) (lo i64)) -> i64
+  (if (fx<= hi lo)
+    lo
+    (let ((b (byte a (fx- hi 1))))
+      (if (or (fx= b 44) (fx= b 59) (fx= b 58) (fx= b 93) (fx= b 125))
+        (clean-tok-hi a (fx- hi 1) lo)
+        hi))))
+
+(def- clean-tok ((tok str)) -> str
+  (let* ((a (s/trim tok))
+         (n (len a)))
+    (if (fx= n 0)
+      ""
+      (let* ((b0 (byte a 0))
+             (lo (if (or (fx= b0 91) (fx= b0 123)) 1 0))
+             (hi (clean-tok-hi a n lo)))
+        (if (fx<= hi lo) "" (sub a lo hi))))))
+
+;; Splits a PTX instruction line into cleaned non-empty whitespace/comma tokens.
+(def- split-ws-go ((txt str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (reverse (if (fx< start n) (cons (clean-tok (sub txt start n)) acc) acc)))
+    (t
+     (let ((b (byte txt i)))
+       (if (or (fx= b 32) (fx= b 9) (fx= b 44))
+         (let ((acc2 (if (fx< start i) (cons (clean-tok (sub txt start i)) acc) acc)))
+           (split-ws-go txt (fx+ i 1) n (fx+ i 1) acc2))
+         (split-ws-go txt (fx+ i 1) n start acc))))))
+
+(def- filter-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (len (car xs)) 0) (filter-nonempty (cdr xs) acc))
+    (t (filter-nonempty (cdr xs) (cons (car xs) acc)))))
+
+(def- tok-line ((txt str)) -> (list str)
+  (filter-nonempty (split-ws-go txt 0 (len txt) 0 nil) nil))
+
+;; Returns true if ln ends with ':'.
+(def- label-line-p ((ln str)) -> bool
+  (and (fx> (len ln) 1) (fx= (byte ln (fx- (len ln) 1)) 58)))
+
+;; Extracts all register names appearing in a token list.
+(def- regs-in-toks ((toks (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null toks) (reverse acc))
+    ((reg-p (car toks)) (regs-in-toks (cdr toks) (cons (car toks) acc)))
+    (t (regs-in-toks (cdr toks) acc))))
+
+;; Returns the bracketed operand token (e.g. "[%tru1]" -> "%tru1"), or "".
+(def- bracket-op ((ln str)) -> str
+  (let ((lo (string-find ln "[" 0)))
+    (if (fx< lo 0)
+      ""
+      (let ((hi (string-find ln "]" (fx+ lo 1))))
+        (if (fx< hi 0) "" (s/trim (sub ln (fx+ lo 1) hi)))))))
+
+;; Extracts destination register(s) between '{' and '}' for ldmatrix/ld.v2/ld.v4, else first reg.
+(def- dest-regs ((ln str) (toks (list str))) -> (list str)
+  (let ((lo (string-find ln "{" 0)))
+    (cond
+      ((fx>= lo 0)
+       (let ((hi (string-find ln "}" (fx+ lo 1))))
+         (if (fx> hi lo)
+           (regs-in-toks (tok-line (sub ln (fx+ lo 1) hi)) nil)
+           nil)))
+      ((and (not (null toks)) (not (null (cdr toks))) (reg-p (car (cdr toks))))
+       (list (car (cdr toks))))
+      (t nil))))
+
+;; Association-list lookup/update helpers.
+(def- al-get-str ((al (list (pair str str))) (k str) (dflt str)) -> str
+  (cond
+    ((null al) dflt)
+    ((equal (car (car al)) k) (cdr (car al)))
+    (t (al-get-str (cdr al) k dflt))))
+
+(def- al-set-str-go ((al (list (pair str str))) (k str) (v str) (acc (list (pair str str))))
+    -> (list (pair str str))
+  (cond
+    ((null al) (reverse (cons (cons k v) acc)))
+    ((equal (car (car al)) k) (append (reverse (cons (cons k v) acc)) (cdr al)))
+    (t (al-set-str-go (cdr al) k v (cons (car al) acc)))))
+
+(def- al-set-str ((al (list (pair str str))) (k str) (v str)) -> (list (pair str str))
+  (al-set-str-go al k v nil))
+
+(def- al-get-i64 ((al (list (pair str i64))) (k str) (dflt i64)) -> i64
+  (cond
+    ((null al) dflt)
+    ((equal (car (car al)) k) (cdr (car al)))
+    (t (al-get-i64 (cdr al) k dflt))))
+
+(def- al-set-i64-go ((al (list (pair str i64))) (k str) (v i64) (acc (list (pair str i64))))
+    -> (list (pair str i64))
+  (cond
+    ((null al) (reverse (cons (cons k v) acc)))
+    ((equal (car (car al)) k) (append (reverse (cons (cons k v) acc)) (cdr al)))
+    (t (al-set-i64-go (cdr al) k v (cons (car al) acc)))))
+
+(def- al-set-i64 ((al (list (pair str i64))) (k str) (v i64)) -> (list (pair str i64))
+  (al-set-i64-go al k v nil))
+
+;; Returns true if reg is a persistent (cross-block) register (%v* or %ra_*).
+(def- persist-reg-p ((r str)) -> bool
+  (or (s/starts-with r "%v") (s/starts-with r "%ra_")))
+
+;; List membership, index, unique append, and last-element helpers.
+(def- list-has-str ((xs (list str)) (k str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) k) t)
+    (t (list-has-str (cdr xs) k))))
+
+(def- list-idx-str ((xs (list str)) (k str) (i i64)) -> i64
+  (cond
+    ((null xs) -1)
+    ((equal (car xs) k) i)
+    (t (list-idx-str (cdr xs) k (fx+ i 1)))))
+
+(def- list-add-uniq ((xs (list str)) (k str)) -> (list str)
+  (if (or (fx= (len k) 0) (list-has-str xs k)) xs (append xs (list k))))
+
+(def- last-str ((xs (list str))) -> str
+  (cond
+    ((null xs) "")
+    ((null (cdr xs)) (car xs))
+    (t (last-str (cdr xs)))))
+
+;; Parses optional leading predicate "@%p" or "@!%p", returning (pred-reg . rest-line).
+(def- split-pred ((ln str)) -> (pair str str)
+  (let ((tln (s/trim ln)))
+    (if (s/starts-with tln "@")
+      (let ((sp (string-find tln " " 0)))
+        (if (fx< sp 0)
+          (cons "" tln)
+          (let* ((ptok (sub tln 1 sp))
+                 (preg (if (s/starts-with ptok "!") (sub ptok 1 (len ptok)) ptok)))
+            (cons preg (s/trim (sub tln (fx+ sp 1) (len tln)))))))
+      (cons "" tln))))
+
+;; Parses a ".shared ..." or ".extern .shared ..." declaration into (sym . is-extern).
+(def- parse-smem-decl ((ln str)) -> (pair str bool)
+  (if (not (has-sub ln ".shared"))
+    (cons "" nil)
+    (let* ((is-ext (s/starts-with ln ".extern"))
+           (toks (tok-line ln))
+           (last (last-str toks))
+           (lb (string-find last "[" 0)))
+      (if (fx> lb 0)
+        (cons (sub last 0 lb) is-ext)
+        (cons "" nil)))))
+
+;; ===========================================================================
+;; Basic-block CFG construction from PTX entry text
+;; ===========================================================================
+
+;; Collects trimmed body lines inside { ... }, plus declared shared and extern symbols.
+(def- collect-body-go ((lines (list str)) (in-body bool) (smems (list str)) (exts (list str))
+                       (body (list str)))
+    -> (list any)
+  (if (null lines)
+    (list (reverse body) (reverse smems) (reverse exts))
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((or (fx= (len ln) 0) (s/starts-with ln "//"))
+         (collect-body-go (cdr lines) in-body smems exts body))
+        ((or (s/starts-with ln ".shared") (s/starts-with ln ".extern .shared"))
+         (let ((d (parse-smem-decl ln)))
+           (if (fx> (len (car d)) 0)
+             (collect-body-go (cdr lines) in-body
+               (cons (car d) smems)
+               (if (cdr d) (cons (car d) exts) exts)
+               body)
+             (collect-body-go (cdr lines) in-body smems exts body))))
+        ((not in-body)
+         (if (s/starts-with ln "{")
+           (collect-body-go (cdr lines) t smems exts body)
+           (collect-body-go (cdr lines) nil smems exts body)))
+        ((s/starts-with ln "}")
+         (list (reverse body) (reverse smems) (reverse exts)))
+        ((or (s/starts-with ln ".reg") (s/starts-with ln ".maxntid")
+             (s/starts-with ln ".minnctapersm") (s/starts-with ln ".local"))
+         (collect-body-go (cdr lines) t smems exts body))
+        (t
+         (collect-body-go (cdr lines) t smems exts (cons ln body)))))))
+
+;; Splits body instructions into basic blocks: each block is (label . inst-list).
+(def- split-blocks-go ((insts (list str)) (cur-lbl str) (cur (list str))
+                       (acc (list (pair str (list str)))))
+    -> (list (pair str (list str)))
+  (cond
+    ((null insts)
+     (reverse (if (or (not (null cur)) (fx> (len cur-lbl) 0))
+                (cons (cons cur-lbl (reverse cur)) acc)
+                acc)))
+    (t
+     (let ((ln (car insts)))
+       (if (label-line-p ln)
+         (let* ((nlbl (sub ln 0 (fx- (len ln) 1)))
+                (acc2 (if (or (not (null cur)) (fx> (len cur-lbl) 0))
+                        (cons (cons cur-lbl (reverse cur)) acc)
+                        acc)))
+           (split-blocks-go (cdr insts) nlbl nil acc2))
+         (let* ((pr (split-pred ln))
+                (rest (cdr pr))
+                (is-term (or (s/starts-with rest "bra ")
+                             (equal rest "ret;")
+                             (equal rest "exit;"))))
+           (if is-term
+             (split-blocks-go (cdr insts) "" nil (cons (cons cur-lbl (reverse (cons ln cur))) acc))
+             (split-blocks-go (cdr insts) cur-lbl (cons ln cur) acc))))))))
+
+;; Builds label -> block-id association list.
+(def- build-label-map ((blks (list (pair str (list str)))) (i i64) (acc (list (pair str i64))))
+    -> (list (pair str i64))
+  (cond
+    ((null blks) acc)
+    ((fx> (len (car (car blks))) 0)
+     (build-label-map (cdr blks) (fx+ i 1) (cons (cons (car (car blks)) i) acc)))
+    (t (build-label-map (cdr blks) (fx+ i 1) acc))))
+
+;; Returns (succs-list br-pred) for block id with EXIT = nblks.
+(def- block-term-info ((insts (list str)) (id i64) (nblks i64) (lmap (list (pair str i64)))) -> (pair (list i64) str)
+  (let ((fall (if (fx< (fx+ id 1) nblks) (fx+ id 1) nblks)))
+    (if (null insts)
+      (cons (list fall) "")
+      (let* ((last-ln (last-str insts))
+             (pr (split-pred last-ln))
+             (pred (car pr))
+             (rest (cdr pr)))
+        (cond
+          ((or (equal rest "ret;") (equal rest "exit;"))
+           (if (fx> (len pred) 0)
+             (cons (list nblks fall) pred)
+             (cons (list nblks) "")))
+          ((s/starts-with rest "bra ")
+           (let* ((toks (tok-line rest))
+                  (tgt-name (if (and (not (null toks)) (not (null (cdr toks)))) (car (cdr toks)) ""))
+                  (tgt (al-get-i64 lmap tgt-name -1)))
+             (cond
+               ((fx< tgt 0) (cons nil (cat "BAD_LABEL:" tgt-name)))
+               ((fx> (len pred) 0)
+                (cons (if (fx= tgt fall) (list tgt) (list tgt fall)) pred))
+               (t (cons (list tgt) "")))))
+          (t (cons (list fall) "")))))))
+
+;; Builds (blk-insts succs preds br-preds) or (err . msg).
+(def- fill-cfg ((blks (list (pair str (list str)))) (n i64) (lmap (list (pair str i64)))
+                (blk-insts any) (succs any) (preds any) (br-preds any) (i i64))
+    -> (pair sym any)
+  (if (fx>= i n)
+    (cons 'ok (list blk-insts succs preds br-preds))
+    (let* ((insts (cdr (car blks)))
+           (bi1 (vec-set blk-insts i insts))
+           (info (block-term-info insts i n lmap))
+           (ss (car info))
+           (bp (cdr info)))
+      (if (s/starts-with bp "BAD_LABEL:")
+        (cons 'err bp)
+        (let* ((sc1 (vec-set succs i ss))
+               (bp1 (vec-set br-preds i bp))
+               (pr1 (add-preds preds n i ss)))
+          (fill-cfg (cdr blks) n lmap bi1 sc1 pr1 bp1 (fx+ i 1)))))))
+
+(def- add-preds ((preds any) (n i64) (from i64) (ss (list i64))) -> any
+  (cond
+    ((null ss) preds)
+    ((fx>= (car ss) n) (add-preds preds n from (cdr ss)))
+    (t (add-preds (vec-set preds (car ss) (cons from (at preds (car ss)))) n from (cdr ss)))))
+
+;; ===========================================================================
+;; Graph reachability and exact post-dominators (EXIT = nblks)
+;; ===========================================================================
+
+(def- mat-get ((m any) (stride i64) (r i64) (c i64)) -> i64
+  (at m (fx+ (fx* r stride) c)))
+
+(def- init-pdom-exit ((m any) (sz i64) (exit-id i64) (c i64)) -> any
+  (if (fx>= c sz)
+    m
+    (init-pdom-exit
+      (vec-set m (fx+ (fx* exit-id sz) c) (if (fx= c exit-id) 1 0))
+      sz exit-id (fx+ c 1))))
+
+(def- init-pdom ((n i64)) -> any
+  (let ((sz (fx+ n 1)))
+    (init-pdom-exit (vec-make (fx* sz sz) 1) sz n 0)))
+
+(def- all-succ-pdom ((m any) (sz i64) (ss (list i64)) (col i64)) -> i64
+  (cond
+    ((null ss) 1)
+    ((fx= (mat-get m sz (car ss) col) 0) 0)
+    (t (all-succ-pdom m sz (cdr ss) col))))
+
+(def- solve-pdom-cols ((m any) (sz i64) (b i64) (ss (list i64)) (col i64) (chg i64)) -> (pair any i64)
+  (if (fx>= col sz)
+    (cons m chg)
+    (let* ((nv
+             (cond
+               ((fx= col b) 1)
+               ((null ss) 0)
+               (t (all-succ-pdom m sz ss col))))
+           (ov (mat-get m sz b col)))
+      (if (fx= nv ov)
+        (solve-pdom-cols m sz b ss (fx+ col 1) chg)
+        (solve-pdom-cols (vec-set m (fx+ (fx* b sz) col) nv) sz b ss (fx+ col 1) 1)))))
+
+(def- solve-pdom-pass ((m any) (succs any) (sz i64) (n i64) (b i64) (chg i64))
+    -> (pair any i64)
+  (if (fx>= b n)
+    (cons m chg)
+    (let ((r (solve-pdom-cols m sz b (at succs b) 0 chg)))
+      (solve-pdom-pass (car r) succs sz n (fx+ b 1) (cdr r)))))
+
+(def- solve-pdom ((m any) (succs any) (n i64)) -> any
+  (let ((r (solve-pdom-pass m succs (fx+ n 1) n 0 0)))
+    (if (fx= (cdr r) 0) (car r) (solve-pdom (car r) succs n))))
+
+;; ===========================================================================
+;; Uniformity analysis (fixed point over CFG; per-instruction temp precision)
+;; ===========================================================================
+
+(def- div-source-p ((rest str)) -> bool
+  (or (has-sub rest "%tid.")
+      (has-sub rest "%laneid")
+      (has-sub rest "%warpid")
+      (has-sub rest "%nwarpid")
+      (s/starts-with rest "shfl.")
+      (s/starts-with rest "atom.")
+      (s/starts-with rest "vote.")))
+
+(def- any-reg-div-p ((dm (list (pair str i64))) (toks (list str))) -> bool
+  (cond
+    ((null toks) nil)
+    ((fx= (al-get-i64 dm (car toks) 0) 1) t)
+    (t (any-reg-div-p dm (cdr toks)))))
+
+(def- no-dest-op-p ((rest str)) -> bool
+  (or (s/starts-with rest "st.")
+      (s/starts-with rest "bra ")
+      (s/starts-with rest "bar.")
+      (s/starts-with rest "barrier.")
+      (equal rest "ret;")
+      (equal rest "exit;")))
+
+;; Removes only the first occurrence of k from all, keeping a later source use of the same
+;; register (fail-closed in-place update: dest taint must not hide source taint).
+(def- remove-first-occ ((all (list str)) (k str)) -> (list str)
+  (cond
+    ((null all) nil)
+    ((equal (car all) k) (cdr all))
+    (t (cons (car all) (remove-first-occ (cdr all) k)))))
+
+(def- remove-first-occs ((all (list str)) (dests (list str))) -> (list str)
+  (if (null dests) all (remove-first-occs (remove-first-occ all (car dests)) (cdr dests))))
+
+(def- set-regs-div ((dm (list (pair str i64))) (regs (list str)) (v i64))
+    -> (list (pair str i64))
+  (if (null regs) dm (set-regs-div (al-set-i64 dm (car regs) v) (cdr regs) v)))
+
+(def- step-unif-inst ((dm (list (pair str i64))) (ln str)) -> (list (pair str i64))
+  (let* ((pr (split-pred ln))
+         (pred (car pr))
+         (rest (cdr pr))
+         (toks (tok-line rest)))
+    (cond
+      ((or (null toks) (no-dest-op-p rest) (s/starts-with rest "ld.param.")) dm)
+      (t
+       (let* ((dsts (dest-regs rest toks))
+              (all-regs (regs-in-toks toks nil))
+              (pred-div (and (fx> (len pred) 0) (fx= (al-get-i64 dm pred 0) 1)))
+              (rhs-div (cond
+                         ((div-source-p rest) t)
+                         (pred-div t)
+                         ((or (s/starts-with rest "ld.global") (s/starts-with rest "ld.shared"))
+                          (let ((ar (bracket-op rest)))
+                            (and (fx> (len ar) 0) (fx= (al-get-i64 dm ar 0) 1))))
+                         (t (any-reg-div-p dm (remove-first-occs all-regs dsts))))))
+         (set-regs-div dm dsts (if rhs-div 1 0)))))))
+
+(def- step-unif-list ((dm (list (pair str i64))) (insts (list str)) (ctl-div bool))
+    -> (list (pair str i64))
+  (if (null insts)
+    dm
+    (let* ((ln (car insts))
+           (dm1 (step-unif-inst dm ln))
+           (pr (split-pred ln))
+           (rest (cdr pr))
+           (dsts (if (and ctl-div (not (no-dest-op-p rest)))
+                   (dest-regs rest (tok-line rest))
+                   nil)))
+      (step-unif-list (set-regs-div dm1 dsts 1) (cdr insts) ctl-div))))
+
+(def- join-persist-div ((cur (list (pair str i64))) (pm (list (pair str i64))) (chg i64))
+    -> (pair (list (pair str i64)) i64)
+  (cond
+    ((null cur) (cons pm chg))
+    ((and (fx= (cdr (car cur)) 1)
+          (fx= (al-get-i64 pm (car (car cur)) 0) 0))
+     (join-persist-div (cdr cur) (al-set-i64 pm (car (car cur)) 1) 1))
+    (t (join-persist-div (cdr cur) pm chg))))
+
+;; Computes exact Ferrante-Ottenstein-Warren transitive divergent control-dependence flags:
+;; div-ctx[Y] = 1 iff Y is transitively control-dependent on some divergent branch D.
+;; Direct CDG edge X -> Y holds when Y does not post-dominate X, yet post-dominates some succ of X.
+(def- any-succ-pdom-y? ((pdom any) (sz i64) (ss (list i64)) (y i64)) -> bool
+  (cond
+    ((null ss) nil)
+    ((fx= (mat-get pdom sz (car ss) y) 1) t)
+    (t (any-succ-pdom-y? pdom sz (cdr ss) y))))
+
+(def- cdg-edge? ((pdom any) (succs any) (sz i64) (x i64) (y i64)) -> bool
+  (and (fx= (mat-get pdom sz x y) 0)
+       (any-succ-pdom-y? pdom sz (at succs x) y)))
+
+(def- mark-cdg-children ((pdom any) (succs any) (sz i64) (n i64) (x i64)
+                         (ctx any) (y i64) (chg i64)) -> (pair any i64)
+  (cond
+    ((fx>= y n) (cons ctx chg))
+    ((and (fx= (at ctx y) 0) (cdg-edge? pdom succs sz x y))
+     (mark-cdg-children pdom succs sz n x (vec-set ctx y 1) (fx+ y 1) 1))
+    (t (mark-cdg-children pdom succs sz n x ctx (fx+ y 1) chg))))
+
+(def- cdg-ctx-pass ((pdom any) (succs any) (sz i64) (n i64) (br-div any)
+                    (ctx any) (x i64) (chg i64)) -> (pair any i64)
+  (cond
+    ((fx>= x n) (cons ctx chg))
+    ((or (fx= (at br-div x) 1) (fx= (at ctx x) 1))
+     (let ((r (mark-cdg-children pdom succs sz n x ctx 0 chg)))
+       (cdg-ctx-pass pdom succs sz n br-div (car r) (fx+ x 1) (cdr r))))
+    (t (cdg-ctx-pass pdom succs sz n br-div ctx (fx+ x 1) chg))))
+
+(def- solve-div-ctx ((pdom any) (succs any) (n i64) (br-div any) (ctx any)) -> any
+  (let ((r (cdg-ctx-pass pdom succs (fx+ n 1) n br-div ctx 0 0)))
+    (if (fx= (cdr r) 0) (car r) (solve-div-ctx pdom succs n br-div (car r)))))
+
+(def- run-unif-pass ((blk-insts any) (div-ctx any) (n i64)
+                     (pm (list (pair str i64))) (br-div any) (br-preds any) (chg i64) (b i64))
+    -> (list any)
+  (if (fx>= b n)
+    (list pm br-div chg)
+    (let* ((dm-end (step-unif-list pm (at blk-insts b) (fx= (at div-ctx b) 1)))
+           (bp (at br-preds b))
+           (bdiv (if (and (fx> (len bp) 0) (fx= (al-get-i64 dm-end bp 0) 1)) 1 0))
+           (br-div1 (if (fx= bdiv (at br-div b)) br-div (vec-set br-div b bdiv)))
+           (chg1 (if (fx= bdiv (at br-div b)) chg 1))
+           (jr (join-persist-div dm-end pm chg1)))
+      (run-unif-pass blk-insts div-ctx n (car jr) br-div1 br-preds (cdr jr) (fx+ b 1)))))
+
+(def- solve-unif ((blk-insts any) (pdom any) (succs any) (n i64) (br-div any) (br-preds any)
+                  (pm (list (pair str i64))) (iter i64))
+    -> (pair any any)
+  (let ((div-ctx (solve-div-ctx pdom succs n br-div (vec-make n 0))))
+    (if (fx>= iter 20)
+      (cons br-div div-ctx)
+      (let* ((res (run-unif-pass blk-insts div-ctx n pm br-div br-preds 0 0))
+             (pm1 (car res))
+             (bd1 (car (cdr res)))
+             (chg (car (cdr (cdr res)))))
+        (if (fx= chg 0)
+          (cons bd1 (solve-div-ctx pdom succs n bd1 (vec-make n 0)))
+          (solve-unif blk-insts pdom succs n bd1 br-preds pm1 (fx+ iter 1)))))))
+
+;; ===========================================================================
+;; Shared-memory region tracking and RAW/WAR dataflow across all CFG paths
+;; ===========================================================================
+
+(def- step-expr-inst ((em (list (pair str str))) (ln str)) -> (list (pair str str))
+  (let* ((pr (split-pred ln))
+         (rest (cdr pr))
+         (toks (tok-line rest)))
+    (cond
+      ((or (null toks) (null (cdr toks))) em)
+      ((and (s/starts-with rest "shl.b32") (fx>= (len toks) 4))
+       (al-set-str em (car (cdr toks))
+         (cat (car (cdr (cdr toks))) "<<" (car (cdr (cdr (cdr toks)))))))
+      ((and (s/starts-with rest "add.u32") (fx>= (len toks) 4))
+       (let* ((s1 (car (cdr (cdr toks))))
+              (s2 (car (cdr (cdr (cdr toks))))))
+         (al-set-str em (car (cdr toks))
+           (cat (al-get-str em s1 s1) "+" (al-get-str em s2 s2)))))
+      ((and (or (s/starts-with rest "mov.u32") (s/starts-with rest "cvt.u32.u64"))
+            (fx>= (len toks) 3))
+       (let ((s1 (car (cdr (cdr toks)))))
+         (al-set-str em (car (cdr toks)) (al-get-str em s1 s1))))
+      (t em))))
+
+(def- clear-smem-regs ((rm (list (pair str str))) (regs (list str))) -> (list (pair str str))
+  (if (null regs) rm (clear-smem-regs (al-set-str rm (car regs) "") (cdr regs))))
+
+(def- step-smem-inst ((rm (list (pair str str))) (smems (list str)) (exts (list str)) (ln str))
+    -> (list (pair str str))
+  (let* ((pr (split-pred ln))
+         (rest (cdr pr))
+         (toks (tok-line rest)))
+    (cond
+      ((or (fx< (len toks) 3) (no-dest-op-p rest)) rm)
+      ((s/starts-with rest "mov.u64")
+       (let ((d (car (cdr toks)))
+             (src (car (cdr (cdr toks)))))
+         (cond
+           ((list-has-str exts src) (al-set-str rm d (cat src "@0")))
+           ((list-has-str smems src) (al-set-str rm d src))
+           (t (al-set-str rm d (al-get-str rm src ""))))))
+      ((or (s/starts-with rest "cvt.u32.u64") (s/starts-with rest "mov.u32"))
+       (al-set-str rm (car (cdr toks)) (al-get-str rm (car (cdr (cdr toks))) "")))
+      ((and (s/starts-with rest "add.u32") (fx>= (len toks) 4))
+       (let* ((d (car (cdr toks)))
+              (s1 (car (cdr (cdr toks))))
+              (s2 (car (cdr (cdr (cdr toks)))))
+              (r1 (al-get-str rm s1 ""))
+              (r2 (al-get-str rm s2 "")))
+         (cond
+           ((and (fx> (len r1) 0) (s/ends-with r1 "@0") (digits-p s2))
+            (al-set-str rm d (cat (sub r1 0 (fx- (len r1) 2)) "@" s2)))
+           ((fx> (len r1) 0) (al-set-str rm d r1))
+           ((fx> (len r2) 0) (al-set-str rm d r2))
+           (t (al-set-str rm d "")))))
+      (t (clear-smem-regs rm (dest-regs rest toks))))))
+
+(def- join-persist-smem ((cur (list (pair str str))) (pm (list (pair str str))) (chg i64))
+    -> (pair (list (pair str str)) i64)
+  (cond
+    ((null cur) (cons pm chg))
+    ((and (persist-reg-p (car (car cur)))
+          (fx> (len (cdr (car cur))) 0)
+          (fx= (len (al-get-str pm (car (car cur)) "")) 0))
+     (join-persist-smem (cdr cur) (al-set-str pm (car (car cur)) (cdr (car cur))) 1))
+    (t (join-persist-smem (cdr cur) pm chg))))
+
+(def- smem-step-blk ((rm (list (pair str str))) (regs (list str)) (smems (list str))
+                     (exts (list str)) (insts (list str)))
+    -> (pair (list (pair str str)) (list str))
+  (if (null insts)
+    (cons rm regs)
+    (let* ((ln (car insts))
+           (rm1 (step-smem-inst rm smems exts ln))
+           (rest (cdr (split-pred ln)))
+           (regs1 (if (or (s/starts-with rest "ld.shared")
+                          (s/starts-with rest "st.shared")
+                          (and (s/starts-with rest "ldmatrix.") (has-sub rest ".shared")))
+                    (list-add-uniq regs (al-get-str rm1 (bracket-op rest) ""))
+                    regs)))
+      (smem-step-blk rm1 regs1 smems exts (cdr insts)))))
+
+(def- smem-pass ((blk-insts any) (n i64) (smems (list str)) (exts (list str))
+                 (pm (list (pair str str))) (regs (list str)) (chg i64) (b i64))
+    -> (list any)
+  (if (fx>= b n)
+    (list pm regs chg)
+    (let* ((res (smem-step-blk pm regs smems exts (at blk-insts b)))
+           (jr (join-persist-smem (car res) pm chg)))
+      (smem-pass blk-insts n smems exts (car jr) (cdr res) (cdr jr) (fx+ b 1)))))
+
+(def- solve-smem-regs ((blk-insts any) (n i64) (smems (list str)) (exts (list str))
+                        (pm (list (pair str str))) (regs (list str)) (iter i64))
+    -> (pair (list (pair str str)) (list str))
+  (if (fx>= iter 12)
+    (cons pm regs)
+    (let* ((r (smem-pass blk-insts n smems exts pm regs 0 0))
+           (pm1 (car r))
+           (regs1 (car (cdr r)))
+           (chg (car (cdr (cdr r)))))
+      (if (fx= chg 0) (cons pm1 regs1) (solve-smem-regs blk-insts n smems exts pm1 regs1 (fx+ iter 1))))))
+
+;; Exact single-writer guards (M4-R3 watertight register pinning + M4-R4 address
+;; and thread-index pinning): matching the guard comparison text alone is NOT
+;; sufficient. The exemption additionally requires that the guard register's last
+;; definition before the comparison is exactly the verified single-lane/thread
+;; index definition (and+mov, or the masked and for the temp), that the
+;; address/row register's last definition is exactly the verified shr+mov, that
+;; the source index register is never redefined inside the guard block, that the
+;; guarded load and store addresses follow back to the verified row register
+;; with no other definition of it in the fall-through block, and that the thread
+;; index feeding that register is defined once in the whole kernel as the real
+;; %tid.x. Overwriting the guard register (e.g. sj := sh), addressing the
+;; exempted pair with sj, redefining the row inside the guarded block, or feeding
+;; the row index from %laneid.x once or twice therefore loses the exemption and
+;; the resulting multi-writer hazard is rejected.
+(def- defines-reg? ((ln str) (reg str)) -> bool
+  (let* ((rest (cdr (split-pred ln)))
+         (toks (tok-line rest)))
+    (list-has-str (dest-regs rest toks) reg)))
+
+;; Returns the n-th element of xs (0-based).
+(def- nth-str ((xs (list str)) (i i64)) -> str
+  (if (fx= i 0) (car xs) (nth-str (cdr xs) (fx- i 1))))
+
+;; Scans reversed block instructions for the last definition of reg before the guard
+;; comparison. In the reversed list index 0 is the terminating bra, index 1 is the setp,
+;; and index 2 is the instruction just before the setp. Returns the reversed index of
+;; the last definition (>= 2) or -1 when reg is never defined in the block.
+(def- last-def-idx-go ((rn (list str)) (reg str) (i i64)) -> i64
+  (cond
+    ((null rn) -1)
+    ((fx< i 2) (last-def-idx-go (cdr rn) reg (fx+ i 1)))
+    ((defines-reg? (car rn) reg) i)
+    (t (last-def-idx-go (cdr rn) reg (fx+ i 1)))))
+
+;; True if reg is defined by any instruction before the guard comparison.
+(def- redefined-in? ((rn (list str)) (reg str) (i i64)) -> bool
+  (cond
+    ((null rn) nil)
+    ((fx< i 2) (redefined-in? (cdr rn) reg (fx+ i 1)))
+    ((defines-reg? (car rn) reg) t)
+    (t (redefined-in? (cdr rn) reg (fx+ i 1)))))
+
+;; True iff the last definition of guard-reg before the setp is exactly mov-ln with the
+;; verified definition def-ln immediately before it (zero intervening clobbers: any
+;; later redefinition would itself become the last definition and fail this check).
+(def- pinned-def-pair? ((rn (list str)) (guard-reg str) (mov-ln str) (def-ln str)) -> bool
+  (let ((i (last-def-idx-go rn guard-reg 0)))
+    (and (fx>= i 2)
+         (equal (nth-str rn i) mov-ln)
+         (equal (nth-str rn (fx+ i 1)) def-ln))))
+
+;; True iff the guarded fall-through block starts with the verified shr+mov that derives
+;; the masked pair-split address register %vru43 from the lane register %vru19.
+(def- masked-row-ok? ((fall (list str)) (shr-ln str)) -> bool
+  (and (not (null fall))
+       (not (null (cdr fall)))
+       (equal (car fall) shr-ln)
+       (equal (car (cdr fall)) "mov.u32 %vru43, %tru0;")))
+
+;; True if any instruction in xs defines reg (no offset; for fall/global scans).
+(def- any-defines-in? ((xs (list str)) (reg str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((defines-reg? (car xs) reg) t)
+    (t (any-defines-in? (cdr xs) reg))))
+
+;; Counts definitions of reg in one block instruction list.
+(def- count-defs-in-blk-go ((xs (list str)) (reg str) (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((defines-reg? (car xs) reg) (count-defs-in-blk-go (cdr xs) reg (fx+ acc 1)))
+    (t (count-defs-in-blk-go (cdr xs) reg acc))))
+
+;; Counts definitions of reg across all blocks.
+(def- count-defs-global-go ((blk-insts any) (n i64) (reg str) (b i64) (acc i64)) -> i64
+  (if (fx>= b n)
+    acc
+    (count-defs-global-go blk-insts n reg (fx+ b 1)
+      (fx+ acc (count-defs-in-blk-go (at blk-insts b) reg 0)))))
+
+;; True iff cur is an unpredicated plain move into tid-reg directly from
+;; %tid.x, or from a temporary that prev defined via an unpredicated plain move
+;; from %tid.x (no masking, shift, or arithmetic on %tid.x).
+(def- plain-tid-def-pair? ((prev str) (cur str) (tid-reg str)) -> bool
+  (let* ((pfx (cat "mov.u32 " tid-reg ", "))
+         (plen (len pfx))
+         (clen (len cur)))
+    (if (and (s/starts-with cur pfx)
+             (fx> clen (fx+ plen 1))
+             (equal (sub cur (fx- clen 1) clen) ";"))
+      (let ((src (sub cur plen (fx- clen 1))))
+        (or (equal src "%tid.x")
+            (and (not (has-sub src " "))
+                 (not (has-sub src ","))
+                 (equal prev (cat "mov.u32 " src ", %tid.x;")))))
+      nil)))
+
+;; Counts plain moves from %tid.x into tid-reg within one block.
+(def- count-plain-tid-defs-blk ((xs (list str)) (prev str) (tid-reg str) (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((plain-tid-def-pair? prev (car xs) tid-reg)
+     (count-plain-tid-defs-blk (cdr xs) (car xs) tid-reg (fx+ acc 1)))
+    (t (count-plain-tid-defs-blk (cdr xs) (car xs) tid-reg acc))))
+
+;; Counts plain moves from %tid.x into tid-reg across all blocks.
+(def- count-plain-tid-defs-global ((blk-insts any) (n i64) (tid-reg str) (b i64) (acc i64)) -> i64
+  (if (fx>= b n)
+    acc
+    (count-plain-tid-defs-global blk-insts n tid-reg (fx+ b 1)
+      (fx+ acc (count-plain-tid-defs-blk (at blk-insts b) "" tid-reg 0)))))
+
+;; True iff the thread-index register tid-reg is defined exactly once in the
+;; whole kernel, and that single defining line is an unpredicated plain move
+;; from %tid.x (either directly or via an immediately preceding plain move into
+;; a temp), with no masking or arithmetic such as (%tid.x & 31).
+(def- single-tid-def-ok? ((blk-insts any) (n i64) (tid-reg str)) -> bool
+  (and (fx= (count-defs-global-go blk-insts n tid-reg 0 0) 1)
+       (fx= (count-plain-tid-defs-global blk-insts n tid-reg 0 0) 1)))
+
+;; Walks the fall block with the expression map, requiring every shared
+;; load/store address expression to mention the row register. Fails closed
+;; when the guarded load or store follows any other register (e.g. sj).
+(def- fall-expr-ok-go ((xs (list str)) (row str) (em (list (pair str str)))) -> bool
+  (cond
+    ((null xs) t)
+    (t
+     (let* ((ln (car xs))
+            (rest (cdr (split-pred ln)))
+            (em1 (step-expr-inst em ln)))
+       (cond
+         ((or (s/starts-with rest "ld.shared")
+              (and (s/starts-with rest "ldmatrix.") (has-sub rest ".shared"))
+              (s/starts-with rest "st.shared"))
+          (let* ((ar (bracket-op rest))
+                 (expr (al-get-str em1 ar ar)))
+            (and (has-sub expr row)
+                 (fall-expr-ok-go (cdr xs) row em1))))
+         (t (fall-expr-ok-go (cdr xs) row em1)))))))
+
+;; True iff the fall block never defines the row register and every shared
+;; address in it follows back to the verified row register. The masked
+;; pair-split row %vru43 is the one exception: its single definition is the
+;; verified shr+mov at the block head (see masked-row-ok?).
+(def- fall-addr-uses-row? ((fall (list str)) (row str) (allow-def bool)) -> bool
+  (let ((defs (count-defs-in-blk-go fall row 0)))
+    (and (if allow-def (fx= defs 1) (fx= defs 0))
+         (fall-expr-ok-go fall row nil))))
+
+(def- is-eq-zero-branch? ((insts (list str)) (fall (list str)) (blk-insts any) (n i64)) -> bool
+  (let ((rn (reverse insts)))
+    (if (or (null rn) (null (cdr rn)))
+      nil
+      (let* ((last-ln (car rn))
+             (guard-ln (car (cdr rn)))
+             (pr (split-pred last-ln)))
+        (and (s/starts-with last-ln "@!")
+             (s/starts-with (cdr pr) "bra ")
+             (cond
+               ;; mla8 sj (%vru45) / sh (%vru44) from tid (%vru18): attn16 shr4/and15, attn8 shr5/and31.
+               ((equal guard-ln "setp.eq.u32 %tp0, %vru45, 0;")
+                (and (not (redefined-in? rn "%vru18" 0))
+                     (single-tid-def-ok? blk-insts n "%vru18")
+                     (fall-addr-uses-row? fall "%vru44" nil)
+                     (or (and (pinned-def-pair? rn "%vru45" "mov.u32 %vru45, %tru0;"
+                                                   "and.b32 %tru0, %vru18, 15;")
+                              (pinned-def-pair? rn "%vru44" "mov.u32 %vru44, %tru0;"
+                                                   "shr.b32 %tru0, %vru18, 4;"))
+                         (and (pinned-def-pair? rn "%vru45" "mov.u32 %vru45, %tru0;"
+                                                   "and.b32 %tru0, %vru18, 31;")
+                              (pinned-def-pair? rn "%vru44" "mov.u32 %vru44, %tru0;"
+                                                   "shr.b32 %tru0, %vru18, 5;")))))
+               ;; mla_tc row (%vru70) / sh (%vru69) from %vru22: shr4/and15.
+               ((equal guard-ln "setp.eq.u32 %tp0, %vru70, 0;")
+                (and (not (redefined-in? rn "%vru22" 0))
+                     (single-tid-def-ok? blk-insts n "%vru22")
+                     (fall-addr-uses-row? fall "%vru69" nil)
+                     (pinned-def-pair? rn "%vru70" "mov.u32 %vru70, %tru0;"
+                       "and.b32 %tru0, %vru22, 15;")
+                     (pinned-def-pair? rn "%vru69" "mov.u32 %vru69, %tru0;"
+                       "shr.b32 %tru0, %vru22, 4;")))
+               ;; nvfp4 row (%vru29) / sh (%vru28) from %vru6: shr3/and7.
+               ((equal guard-ln "setp.eq.u32 %tp0, %vru29, 0;")
+                (and (not (redefined-in? rn "%vru6" 0))
+                     (single-tid-def-ok? blk-insts n "%vru6")
+                     (fall-addr-uses-row? fall "%vru28" nil)
+                     (pinned-def-pair? rn "%vru29" "mov.u32 %vru29, %tru0;"
+                       "and.b32 %tru0, %vru6, 7;")
+                     (pinned-def-pair? rn "%vru28" "mov.u32 %vru28, %tru0;"
+                       "shr.b32 %tru0, %vru6, 3;")))
+               ;; masked mla8 pair-split: guard temp %tru0 is defined by the and itself,
+               ;; immediately before the setp, and the fall-through block pins %vru43.
+               ((equal guard-ln "setp.eq.u32 %tp0, %tru0, 0;")
+                (and (not (redefined-in? rn "%vru19" 0))
+                     (single-tid-def-ok? blk-insts n "%vru18")
+                     (fx= (count-defs-global-go blk-insts n "%vru19" 0 0) 1)
+                     (fx= (count-defs-in-blk-go fall "%vru43" 0) 1)
+                     (or (and (fx= (last-def-idx-go rn "%tru0" 0) 2)
+                              (equal (nth-str rn 2) "and.b32 %tru0, %vru19, 1;")
+                              (masked-row-ok? fall "shr.b32 %tru0, %vru19, 1;"))
+                         (and (fx= (last-def-idx-go rn "%tru0" 0) 2)
+                              (equal (nth-str rn 2) "and.b32 %tru0, %vru19, 3;")
+                              (masked-row-ok? fall "shr.b32 %tru0, %vru19, 2;")))))
+               (t nil)))))))
+
+(def- detect-slg-go ((blk-insts any) (succs any) (preds any) (n i64) (flags any) (b i64)) -> any
+  (if (fx>= b n)
+    flags
+    (let* ((ss (at succs b))
+           (fall (fx+ b 1))
+           (f1 (if (and (fx= (len ss) 2)
+                        (fx< fall n)
+                        (fx= (len (at preds fall)) 1)
+                        (is-eq-zero-branch? (at blk-insts b) (at blk-insts fall) blk-insts n))
+                 (vec-set flags fall 1)
+                 flags)))
+      (detect-slg-go blk-insts succs preds n f1 (fx+ b 1)))))
+
+(def- copy-row-to ((mat any) (r i64) (b i64) (dst any) (j i64)) -> any
+  (if (fx>= j r)
+    dst
+    (copy-row-to mat r b (vec-set dst j (mat-get mat r b j)) (fx+ j 1))))
+
+(def- propagate-row ((src any) (mat any) (r i64) (b i64) (j i64) (chg i64)) -> (pair any i64)
+  (if (fx>= j r)
+    (cons mat chg)
+    (let* ((sv (at src j))
+           (ov (mat-get mat r b j)))
+      (if (and (fx= sv 1) (fx= ov 0))
+        (propagate-row src (vec-set mat (fx+ (fx* b r) j) 1) r b (fx+ j 1) 1)
+        (propagate-row src mat r b (fx+ j 1) chg)))))
+
+(def- propagate-succs ((src any) (in-mat any) (n i64) (r i64) (ss (list i64)) (chg i64))
+    -> (pair any i64)
+  (cond
+    ((null ss) (cons in-mat chg))
+    ((fx>= (car ss) n) (propagate-succs src in-mat n r (cdr ss) chg))
+    (t
+     (let ((pr (propagate-row src in-mat r (car ss) 0 chg)))
+       (propagate-succs src (car pr) n r (cdr ss) (cdr pr))))))
+
+;; Walks one block, returning (ok cur-l cur-s) or (err . msg).
+(def- rw-walk-blk ((rm (list (pair str str))) (em (list (pair str str)))
+                   (local-keys (list (pair str str))) (smems (list str)) (exts (list str))
+                   (regions (list str)) (r i64) (slg bool) (cur-l any) (cur-s any) (ent-l any)
+                   (insts (list str)) (b i64))
+    -> (pair sym any)
+  (if (null insts)
+    (cons 'ok (cons cur-l cur-s))
+    (let* ((ln (car insts))
+           (rest (cdr (split-pred ln)))
+           (rm1 (step-smem-inst rm smems exts ln))
+           (em1 (step-expr-inst em ln)))
+      (cond
+        ((or (s/starts-with rest "bar.sync") (s/starts-with rest "barrier.sync"))
+         (let ((z (vec-make r 0)))
+           (rw-walk-blk rm1 em1 nil smems exts regions r slg z z z (cdr insts) b)))
+        ((or (s/starts-with rest "ld.shared")
+             (and (s/starts-with rest "ldmatrix.") (has-sub rest ".shared")))
+         (let* ((ar (bracket-op rest))
+                (rn (al-get-str rm1 ar ""))
+                (rid (list-idx-str regions rn 0)))
+           (cond
+             ((fx< rid 0)
+              (cons 'err (cat "unresolved shared load address in block " (str b) ": " ln)))
+             ((fx= (at cur-s rid) 1)
+              (cons 'err (cat "RAW hazard on " rn " in block " (str b) ": " ln)))
+             (t
+              (let* ((cl1 (vec-set cur-l rid 1))
+                     (expr (al-get-str em1 ar ar))
+                     (prev (al-get-str local-keys rn ""))
+                     (lk1 (cond
+                            ((not slg) local-keys)
+                            ((fx= (at ent-l rid) 1) (al-set-str local-keys rn "MULTI"))
+                            ((fx= (len prev) 0) (al-set-str local-keys rn expr))
+                            ((equal prev expr) local-keys)
+                            (t (al-set-str local-keys rn "MULTI")))))
+                (rw-walk-blk rm1 em1 lk1 smems exts regions r slg cl1 cur-s ent-l
+                             (cdr insts) b))))))
+        ((s/starts-with rest "st.shared")
+         (let* ((ar (bracket-op rest))
+                (rn (al-get-str rm1 ar ""))
+                (rid (list-idx-str regions rn 0)))
+           (cond
+             ((fx< rid 0)
+              (cons 'err (cat "unresolved shared store address in block " (str b) ": " ln)))
+             ((fx= (at cur-l rid) 1)
+              (let* ((expr (al-get-str em1 ar ar))
+                     (lk (al-get-str local-keys rn ""))
+                     (ok-rmw (and slg (fx= (at ent-l rid) 0) (fx> (len lk) 0)
+                                  (not (equal lk "MULTI")) (equal lk expr))))
+                (if ok-rmw
+                  (rw-walk-blk rm1 em1 local-keys smems exts regions r slg
+                               cur-l (vec-set cur-s rid 1) ent-l (cdr insts) b)
+                  (cons 'err (cat "WAR hazard on " rn " in block " (str b) ": " ln)))))
+             (t
+              (rw-walk-blk rm1 em1 local-keys smems exts regions r slg
+                           cur-l (vec-set cur-s rid 1) ent-l (cdr insts) b)))))
+        (t
+         (rw-walk-blk rm1 em1 local-keys smems exts regions r slg cur-l cur-s ent-l
+                      (cdr insts) b))))))
+
+(def- rw-pass ((blk-insts any) (succs any) (n i64) (r i64) (smems (list str)) (exts (list str))
+               (persist-rm (list (pair str str))) (regions (list str)) (slg-flags any)
+               (in-l any) (in-s any) (b i64) (chg i64))
+    -> (pair sym any)
+  (if (fx>= b n)
+    (cons 'ok (list in-l in-s chg))
+    (let* ((ent-l (copy-row-to in-l r b (vec-make r 0) 0))
+           (ent-s (copy-row-to in-s r b (vec-make r 0) 0))
+           (slg (fx= (at slg-flags b) 1))
+           (res (rw-walk-blk persist-rm nil nil smems exts regions r slg ent-l ent-s ent-l
+                             (at blk-insts b) b)))
+      (if (eq (car res) 'err)
+        res
+        (let* ((cur-l (car (cdr res)))
+               (cur-s (cdr (cdr res)))
+               (p1 (propagate-succs cur-l in-l n r (at succs b) chg))
+               (p2 (propagate-succs cur-s in-s n r (at succs b) (cdr p1))))
+          (rw-pass blk-insts succs n r smems exts persist-rm regions slg-flags
+                   (car p1) (car p2) (fx+ b 1) (cdr p2)))))))
+
+(def- rw-fixpoint ((blk-insts any) (succs any) (n i64) (r i64) (smems (list str)) (exts (list str))
+                   (persist-rm (list (pair str str))) (regions (list str)) (slg-flags any)
+                   (in-l any) (in-s any) (iter i64))
+    -> (pair sym str)
+  (if (fx>= iter 25)
+    (cons 'err "RAW/WAR dataflow did not converge")
+    (let ((res (rw-pass blk-insts succs n r smems exts persist-rm regions slg-flags
+                        in-l in-s 0 0)))
+      (if (eq (car res) 'err)
+        (cons 'err (str (cdr res)))
+        (let* ((st (cdr res))
+               (il1 (car st))
+               (is1 (car (cdr st)))
+               (chg (car (cdr (cdr st)))))
+          (if (fx= chg 0)
+            (cons 'ok "clean")
+            (rw-fixpoint blk-insts succs n r smems exts persist-rm regions slg-flags
+                         il1 is1 (fx+ iter 1))))))))
+
+(def- check-raw-war ((blk-insts any) (succs any) (n i64) (smems (list str)) (exts (list str))
+                     (persist-rm (list (pair str str))) (regions (list str)) (slg-flags any))
+    -> (pair sym str)
+  (let ((r (len regions)))
+    (cond
+      ((and (fx= r 0) (not (null smems)))
+       (cons 'err "declared .shared symbols but resolved 0 shared-memory regions"))
+      ((fx= r 0) (cons 'ok "no-smem"))
+      (t (rw-fixpoint blk-insts succs n r smems exts persist-rm regions slg-flags
+                      (vec-make (fx* n r) 0) (vec-make (fx* n r) 0) 0)))))
+
+;; ===========================================================================
+;; Top-level per-kernel static CFG/barrier/uniformity/RAW/WAR verifier
+;; ===========================================================================
+
+(def- scan-bar-insts ((insts (list str)) (b i64) (acc (list i64))) -> (pair i64 (list i64))
+  (if (null insts)
+    (cons 0 acc)
+    (let* ((pr (split-pred (car insts)))
+           (pred (car pr))
+           (rest (cdr pr)))
+      (if (or (s/starts-with rest "bar.sync") (s/starts-with rest "barrier.sync"))
+        (if (or (fx> (len pred) 0) (not (equal rest "bar.sync 0;")))
+          (cons -1 nil)
+          (scan-bar-insts (cdr insts) b (cons b acc)))
+        (scan-bar-insts (cdr insts) b acc)))))
+
+(def- scan-barriers ((blk-insts any) (n i64) (b i64) (acc (list i64)))
+    -> (pair i64 (list i64))
+  (if (fx>= b n)
+    (cons (len acc) (reverse acc))
+    (let ((r (scan-bar-insts (at blk-insts b) b acc)))
+      (if (fx< (car r) 0) r (scan-barriers blk-insts n (fx+ b 1) (cdr r))))))
+
+(def- first-div-bar ((div-ctx any) (bar-blks (list i64))) -> i64
+  (cond
+    ((null bar-blks) -1)
+    ((fx= (at div-ctx (car bar-blks)) 1) (car bar-blks))
+    (t (first-div-bar div-ctx (cdr bar-blks)))))
+
+(def- check-barriers-uniform ((blk-insts any) (div-ctx any) (n i64) (expected-bars i64))
+    -> (pair sym str)
+  (let* ((cnt-res (scan-barriers blk-insts n 0 nil))
+         (cnt (car cnt-res))
+         (bar-blks (cdr cnt-res)))
+    (cond
+      ((fx< cnt 0) (cons 'err "predicated or non-zero bar.sync instruction detected"))
+      ((and (fx>= expected-bars 0) (not (fx= cnt expected-bars)))
+       (cons 'err (cat "expected " (str expected-bars) " bar.sync 0, got " (str cnt))))
+      (t
+       (let ((bad (first-div-bar div-ctx bar-blks)))
+         (if (fx>= bad 0)
+           (cons 'err (cat "divergent branch/loop/ret control-depends bar.sync 0 at block " (str bad)))
+           (cons 'ok "uniform")))))))
+
+(def- check-plain-single-kernel ((ptx str)) -> (pair sym str)
+  (cond
+    ((or (has-sub ptx "/*") (has-sub ptx "*/") (has-sub ptx "//"))
+     (cons 'err "refusing PTX input containing comments (fail-closed)"))
+    ((fx> (count-sub ptx ".entry") 1)
+     (cons 'err "refusing PTX input with multiple .entry kernels (fail-closed decoy)"))
+    (t (cons 'ok ""))))
+
+;; Full verification of one PTX entry module string. Pass expected-bars = -1 to skip count check.
+(def- verify-kernel-ptx ((ptx str) (expected-bars i64)) -> (pair sym str)
+  (let ((pre (check-plain-single-kernel ptx)))
+    (if (eq (car pre) 'err)
+      pre
+      (let* ((parsed (collect-body-go (s/split-lines ptx) nil nil nil nil))
+         (body (car parsed))
+         (smems (car (cdr parsed)))
+         (exts (car (cdr (cdr parsed))))
+         (blks (split-blocks-go body "" nil nil))
+         (n (len blks)))
+    (if (fx= n 0)
+      (cons 'err "empty kernel body")
+      (let* ((lmap (build-label-map blks 0 nil))
+             (cfg-r (fill-cfg blks n lmap (vec-make n nil) (vec-make (fx+ n 1) nil)
+                              (vec-make n nil) (vec-make n "") 0)))
+        (if (eq (car cfg-r) 'err)
+          (cons 'err (str (cdr cfg-r)))
+          (let* ((cfg (cdr cfg-r))
+                 (blk-insts (car cfg))
+                 (succs (car (cdr cfg)))
+                 (preds (car (cdr (cdr cfg))))
+                 (br-preds (car (cdr (cdr (cdr cfg)))))
+                 (pdom (solve-pdom (init-pdom n) succs n))
+                 (ur (solve-unif blk-insts pdom succs n (vec-make n 0) br-preds nil 0))
+                 (div-ctx (cdr ur))
+                 (uni-r (check-barriers-uniform blk-insts div-ctx n expected-bars)))
+            (if (eq (car uni-r) 'err)
+              uni-r
+              (let* ((sr (solve-smem-regs blk-insts n smems exts nil nil 0))
+                     (slg (detect-slg-go blk-insts succs preds n (vec-make n 0) 0)))
+                (check-raw-war blk-insts succs n smems exts (car sr) (cdr sr) slg)))))))))))
+
+;; ===========================================================================
+;; Test assertions and negative fault-injection suite
+;; ===========================================================================
+
+;; Emits one kernel through ptx_emit_cabi and verifies via verify-cabi-ptx.
+(def- emit-verified-kernel ((name str) (k any)) -> str
+  (let ((r (cg/emit-cabi-module 'sm_80 (list k))))
+    (if (not (eq (car r) 'ok))
+      (error (cat name ": emit error: " (str (cdr r))))
+      (let ((vr (cg/verify-cabi-ptx (cdr r))))
+        (cond
+          ((or (not (eq (car vr) 'ok)) (not (fx= (cdr vr) 1)))
+           (error (cat name ": verify-cabi-ptx error: " (str vr))))
+          ((has-sub (cdr r) ".local")
+           (error (cat name ": unexpected .local storage")))
+          (t (cdr r)))))))
+
+(def- assert-ok! ((tag str) (res (pair sym str))) -> i64 !io
+  (if (eq (car res) 'ok)
+    (progn
+      (print (cat "  ok: " tag))
+      0)
+    (error (cat "ASSERT_OK_ERR " tag ": " (cdr res)))))
+
+(def- assert-err! ((tag str) (res (pair sym str)) (needle str)) -> i64 !io
+  (cond
+    ((not (eq (car res) 'err))
+     (error (cat "ASSERT_ERR_MISSED " tag ": expected err containing " needle)))
+    ((not (has-sub (cdr res) needle))
+     (error (cat "ASSERT_ERR_WRONG " tag ": got " (cdr res))))
+    (t
+     (print (cat "  rejected as expected: " tag " (" (cdr res) ")"))
+     0)))
+
+(def- must-replace ((tag str) (r (pair sym str))) -> str
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "FAULT_INJECT_SETUP_ERR " tag ": " (cdr r)))))
+
+;; Verifies positive case plus deleting the added softmax bar.sync 0 for one kernel.
+(def- check-kernel-and-delete-fault! ((name str) (k any) (expected-bars i64)
+                                      (added-bar-idx i64) (war-region str))
+    -> str !io
+  (let* ((ptx (emit-verified-kernel name k))
+         (_pos (assert-ok! (cat name " (uniform barriers + RAW/WAR clean)")
+                           (verify-kernel-ptx ptx expected-bars)))
+         (no-bar (must-replace (cat name " delete added barrier")
+                               (replace-nth ptx "bar.sync 0;\n" "" added-bar-idx)))
+         (_neg (assert-err! (cat name " fault: delete added bar.sync 0")
+                            (verify-kernel-ptx no-bar -1)
+                            (cat "WAR hazard on " war-region))))
+    ptx))
+
+;; M1/M2/M3 malformed-input fault injections (fail-closed comment, decoy, and taint cases).
+(def- check-malformed-input-faults! ((p-mla16 str) (p-tc str)) -> i64 !io
+  (assert-err! "M1 fault: barrier inside slash-star comment"
+               (verify-kernel-ptx (cat p-mla16 "\n/* bar.sync 0; */\n") -1)
+               "containing comments")
+  (assert-err! "M1 fault: barrier inside line comment"
+               (verify-kernel-ptx (cat p-mla16 "\n// bar.sync 0;\n") -1)
+               "containing comments")
+  (assert-err! "M1 fault: decoy kernel inside comment"
+               (verify-kernel-ptx (cat p-tc "\n/* .entry decoy() { ret; } */\n") -1)
+               "containing comments")
+  (assert-err! "M1 fault: second .entry decoy kernel"
+               (verify-kernel-ptx (cat p-tc "\n.visible .entry decoy()\n{\nret;\n}\n") -1)
+               "multiple .entry")
+  (assert-err! "M2 fault: in-place add of tainted register"
+               (verify-kernel-ptx
+                 (cat ".visible .entry k_m2()\n{\n"
+                      ".reg .u32 %r<1>;\n"
+                      ".reg .pred %p<1>;\n"
+                      "mov.u32 %r0, %tid.x;\n"
+                      "add.u32 %r0, %r0, 1;\n"
+                      "setp.eq.u32 %p0, %r0, 1;\n"
+                      "@!%p0 bra L_OK;\n"
+                      "ret;\n"
+                      "L_OK:\n"
+                      "mov.u32 %r1, 0;\n"
+                      "bar.sync 0;\n"
+                      "ret;\n"
+                      "}\n")
+                 -1)
+               "divergent branch")
+  (assert-err! "M3 fault: non-persist register taint across label"
+               (verify-kernel-ptx
+                 (cat ".visible .entry k_m3()\n{\n"
+                      ".reg .u32 %t0<1>;\n"
+                      ".reg .pred %p<1>;\n"
+                      "mov.u32 %t0, %tid.x;\n"
+                      "bra L_JOIN;\n"
+                      "L_JOIN:\n"
+                      "setp.eq.u32 %p0, %t0, 0;\n"
+                      "@!%p0 bra L_OK;\n"
+                      "ret;\n"
+                      "L_OK:\n"
+                      "bar.sync 0;\n"
+                      "ret;\n"
+                      "}\n")
+                 -1)
+               "divergent branch"))
+
+;; M4 single-writer guard fault injections (exact guard allowlist).
+(def- check-slg-guard-faults! ((p-mla16 str) (p-tc str) (p-d256 str)) -> i64 !io
+  (assert-err! "M4 fault: mla_tc guard changed from row to neighbor (sh)"
+               (verify-kernel-ptx
+                 (must-replace "tc sh guard"
+                   (replace-once p-tc "setp.eq.u32 %tp0, %vru70, 0;"
+                                 "setp.eq.u32 %tp0, %vru69, 0;")) -1)
+               "WAR hazard")
+  (assert-err! "M4 fault: nvfp4 guard changed from row to neighbor (split)"
+               (verify-kernel-ptx
+                 (must-replace "d256 split guard"
+                   (replace-once p-d256 "setp.eq.u32 %tp0, %vru29, 0;"
+                                 "setp.eq.u32 %tp0, %vru28, 0;")) -1)
+               "WAR hazard")
+  (assert-err! "M4 fault: mla8 guard changed to masked (sj & 7)"
+               (verify-kernel-ptx
+                 (must-replace "mla16 masked guard"
+                   (replace-once p-mla16 "setp.eq.u32 %tp0, %vru45, 0;"
+                                 "and.b32 %tru0, %vru18, 7;\nsetp.eq.u32 %tp0, %tru0, 0;")) -1)
+               "WAR hazard")
+  ;; M4-R3 exact OpenAI trigger: the guard register (sj) is overwritten with the row
+  ;; register (sh) immediately before the unchanged guard comparison, so the guarded
+  ;; block really tests sh. The byte-identical guard text must no longer be trusted.
+  (assert-err! "M4-R3 fault: mla8 guard register sj overwritten with sh before setp"
+               (verify-kernel-ptx
+                 (must-replace "mla16 sj:=sh overwrite"
+                   (replace-once p-mla16 "setp.eq.u32 %tp0, %vru45, 0;"
+                                 "mov.u32 %vru45, %vru44;\nsetp.eq.u32 %tp0, %vru45, 0;")) -1)
+               "WAR hazard")
+  (assert-err! "M4-R3 fault: mla_tc guard register overwritten with row before setp"
+               (verify-kernel-ptx
+                 (must-replace "tc row overwrite"
+                   (replace-once p-tc "setp.eq.u32 %tp0, %vru70, 0;"
+                                 "mov.u32 %vru70, %vru69;\nsetp.eq.u32 %tp0, %vru70, 0;")) -1)
+               "WAR hazard")
+  (assert-err! "M4-R3 fault: nvfp4 guard register overwritten with row before setp"
+               (verify-kernel-ptx
+                 (must-replace "d256 row overwrite"
+                   (replace-once p-d256 "setp.eq.u32 %tp0, %vru29, 0;"
+                                 "mov.u32 %vru29, %vru28;\nsetp.eq.u32 %tp0, %vru29, 0;")) -1)
+               "WAR hazard")
+  ;; M4-R4 exact OpenAI trigger round 3: the exempted ls load and store use the
+  ;; guard register (sj %vru45) instead of the row register (sh %vru44). The
+  ;; clamped bytes must no longer be trusted: every sj==0 lane would write ls[0].
+  (assert-err! "M4-R4 fault: mla8 ls load/store addressed with sj instead of sh"
+               (verify-kernel-ptx
+                 (must-replace "mla16 ls sh to sj"
+                   (replace-once p-mla16
+                     (cat "setp.eq.u32 %tp0, %vru45, 0;\n@!%tp0 bra L_17;\n"
+                          "shl.b32 %tru0, %vru44, 2;\nadd.u32 %tru1, %vru8, %tru0;\n"
+                          "st.shared.f32 [%tru1], %vf20;\n"
+                          "shl.b32 %tru0, %vru44, 2;\nadd.u32 %tru1, %vru9, %tru0;\n"
+                          "shl.b32 %tru2, %vru44, 2;\nadd.u32 %tru3, %vru9, %tru2;")
+                     (cat "setp.eq.u32 %tp0, %vru45, 0;\n@!%tp0 bra L_17;\n"
+                          "shl.b32 %tru0, %vru44, 2;\nadd.u32 %tru1, %vru8, %tru0;\n"
+                          "st.shared.f32 [%tru1], %vf20;\n"
+                          "shl.b32 %tru0, %vru45, 2;\nadd.u32 %tru1, %vru9, %tru0;\n"
+                          "shl.b32 %tru2, %vru45, 2;\nadd.u32 %tru3, %vru9, %tru2;"))) -1)
+               "WAR hazard")
+  ;; M4-R4 relative 1: the row register (sh %vru44) is redefined with the guard
+  ;; register inside the guarded block, so the guarded lanes all write row 0.
+  (assert-err! "M4-R4 fault: mla8 sh redefined with sj inside guarded block"
+               (verify-kernel-ptx
+                 (must-replace "mla16 sh:=sj in fall"
+                   (replace-once p-mla16 "@!%tp0 bra L_17;\nshl.b32 %tru0, %vru44, 2;"
+                                 "@!%tp0 bra L_17;\nmov.u32 %vru44, %vru45;\nshl.b32 %tru0, %vru44, 2;")) -1)
+               "WAR hazard")
+  ;; M4-R4 relative 2: the thread index feeding the row is sourced from %laneid.x
+  ;; instead of %tid.x in the block before the guard.
+  (assert-err! "M4-R4 fault: mla8 thread index sourced from laneid"
+               (verify-kernel-ptx
+                 (must-replace "mla16 tid to lane"
+                   (replace-once p-mla16
+                     "mov.u32 %tru0, %tid.x;\nmov.u32 %vru18, %tru0;"
+                     "mov.u32 %tru0, %laneid.x;\nmov.u32 %vru18, %tru0;")) -1)
+               "WAR hazard")
+  ;; M4-R4 relative 3: the same lane sourcing on the loop back edge (a second
+  ;; definition of the thread index register).
+  (assert-err! "M4-R4 fault: mla8 thread index redefined from laneid on back edge"
+               (verify-kernel-ptx
+                 (must-replace "mla16 back-edge tid redef"
+                   (replace-once p-mla16
+                     "mov.u32 %vru38, %tru0;\nbra L_14;"
+                     "mov.u32 %vru38, %tru0;\nmov.u32 %vru18, %laneid.x;\nbra L_14;")) -1)
+               "WAR hazard")
+  ;; M1-R5 OpenAI trigger: thread index computed as (%tid.x & 31) instead of a
+  ;; plain move from %tid.x (8 warps share rows and race in the exempted block).
+  (assert-err! "M1-R5 fault: mla8 thread index masked with (& 31)"
+               (verify-kernel-ptx
+                 (must-replace "mla16 tid masked &31"
+                   (replace-once p-mla16
+                     "mov.u32 %tru0, %tid.x;\nmov.u32 %vru18, %tru0;"
+                     "mov.u32 %tru0, %tid.x;\nand.b32 %tru1, %tru0, 31;\nmov.u32 %vru18, %tru1;")) -1)
+               "WAR hazard"))
+;; Note: the masked pair-split fall-through block holds a single ps store with no
+;; preceding load, so overwriting its guard temp is not by itself a RAW/WAR hazard
+;; under this barrier checker (multi-writer counts are out of scope); no negative
+;; test is asserted for that site.
+
+;; Entry point invoked by alien-run and compiled -O1/-O2/-Os/-link-exe binaries.
+(def xa-cli-main () -> i64 !io
+  (print "ptx_mla_nvfp4_barriers_test: verifying 5 kernels + negative fault injections")
+  ;; 1. Positive verification + fault: delete the added softmax bar.sync 0 in all 5 kernels.
+  ;;    (0-based bar.sync 0 indices: mla8=3, mla_tc=3, g4_fp8=3.)
+  (let ((p-mla16 (check-kernel-and-delete-fault!
+                   "mla8_attn16" (attn/k-mla8-attn "mla8_attn16" 16) 6 3 "ps"))
+        (p-mla8  (check-kernel-and-delete-fault!
+                   "mla8_attn8" (attn/k-mla8-attn "mla8_attn8" 8) 6 3 "ps"))
+        (p-tc    (check-kernel-and-delete-fault!
+                   "mla_tc_attn" (tc/k-mla-tc-attn) 7 4 "tc_smem@102656"))
+        (p-d256  (check-kernel-and-delete-fault!
+                   "g4_attn_prefill_d256_fp8" (pf/k-g4-attn-prefill-fp8 "g4_attn_prefill_d256_fp8" 256 32)
+                   7 3 "sm_m"))
+        (p-d512  (check-kernel-and-delete-fault!
+                   "g4_attn_prefill_d512_fp8" (pf/k-g4-attn-prefill-fp8 "g4_attn_prefill_d512_fp8" 512 16)
+                   7 3 "sm_m")))
+    ;; 2. Fault: delete prologue and loop-end barriers (empty-split RAW / back-edge WAR hazard).
+    (assert-err! "mla_tc_attn fault: delete prologue bar.sync 0 (empty-split ls RAW)"
+                 (verify-kernel-ptx
+                   (must-replace "tc del prol" (replace-nth p-tc "bar.sync 0;\n" "" 0)) -1)
+                 "RAW hazard on tc_smem@102720")
+    (assert-err! "mla_tc_attn fault: delete post-stage-k bar.sync 0 (aliased ss/sm + ks)"
+                 (verify-kernel-ptx
+                   (must-replace "tc del stagek" (replace-nth p-tc "bar.sync 0;\n" "" 2)) -1)
+                 "WAR hazard on tc_smem@93440")
+    (assert-err! "g4_d256_fp8 fault: delete loop-end bar.sync 0"
+                 (verify-kernel-ptx
+                   (must-replace "d256 del end" (replace-nth p-d256 "bar.sync 0;\n" "" 6)) -1)
+                 "WAR hazard")
+    ;; 3. Fault: move barrier BEFORE the last store (RAW hazard without divergence).
+    (let* ((tc-moved-al
+             (must-replace "tc move bar before st al"
+               (replace-once p-tc
+                 (cat "shl.b32 %tru0, %vru69, 2;\nadd.u32 %tru1, %vru16, %tru0;\n"
+                      "st.shared.f32 [%tru1], %vf11;\nL_26:\nbar.sync 0;\n")
+                 (cat "L_26:\nbar.sync 0;\nshl.b32 %tru0, %vru69, 2;\n"
+                      "add.u32 %tru1, %vru16, %tru0;\nst.shared.f32 [%tru1], %vf11;\n"))))
+           (d256-moved-a
+             (must-replace "d256 move bar before st sm_a"
+               (replace-once
+                 (must-replace "d256 rm st sm_a"
+                   (replace-once p-d256
+                     (cat "mov.u64 %trdu0, sm_a;\ncvt.u32.u64 %tru0, %trdu0;\n"
+                          "shl.b32 %tru1, %vru28, 2;\nadd.u32 %tru2, %tru0, %tru1;\n"
+                          "st.shared.f32 [%tru2], %vf5;\n")
+                     ""))
+                 "L_13:\nbar.sync 0;\n"
+                 (cat "L_13:\nbar.sync 0;\nmov.u64 %trdu0, sm_a;\n"
+                      "cvt.u32.u64 %tru0, %trdu0;\nshl.b32 %tru1, %vru28, 2;\n"
+                      "add.u32 %tru2, %tru0, %tru1;\nst.shared.f32 [%tru2], %vf5;\n"))))
+           (mla16-moved-bar
+             (must-replace "mla16 move bar before ld ms"
+               (replace-nth
+                 (must-replace "mla16 rm bar3" (replace-nth p-mla16 "bar.sync 0;\n" "" 3))
+                 "bar.sync 0;\n"
+                 "bar.sync 0;\nbar.sync 0;\n"
+                 2))))
+      (assert-err! "mla_tc_attn fault: move bar.sync 0 before last store (al)"
+                   (verify-kernel-ptx tc-moved-al -1) "RAW hazard on tc_smem@102784")
+      (assert-err! "g4_d256_fp8 fault: move bar.sync 0 before last store (sm_a)"
+                   (verify-kernel-ptx d256-moved-a -1) "RAW hazard on sm_a")
+      (assert-err! "mla8_attn16 fault: move bar.sync 0 before ld ms (leaves ps/ms WAR)"
+                   (verify-kernel-ptx mla16-moved-bar -1) "WAR hazard on ps"))
+    ;; 4. Fault: divergent loop guard wrapping a bar.sync 0.
+    (let ((d512-div-loop
+            (must-replace "d512 div loop guard"
+              (replace-nth p-d512 "bar.sync 0;\n"
+                (cat "L_DIV_LOOP:\nsetp.lt.u32 %tp0, %vru6, 32;\n@!%tp0 bra L_DIV_END;\n"
+                     "bar.sync 0;\nbra L_DIV_LOOP;\nL_DIV_END:\n")
+                3))))
+      (assert-err! "g4_d512_fp8 fault: divergent loop guard before bar.sync 0"
+                   (verify-kernel-ptx d512-div-loop -1) "divergent branch"))
+    ;; 5. Fault: divergent early ret before a bar.sync 0.
+    (let ((d256-div-ret
+            (must-replace "d256 div ret"
+              (replace-once p-d256
+                "setp.ge.u32 %tp0, %vru17, %vru0;"
+                "setp.ge.u32 %tp0, %vru6, %vru0;")))
+          (mla8-div-ret
+            (must-replace "mla8 div ret"
+              (replace-nth p-mla8 "bar.sync 0;\n"
+                (cat "setp.eq.u32 %tp0, %vru18, 0;\n@!%tp0 bra L_NO_RET;\nret;\nL_NO_RET:\n"
+                     "bar.sync 0;\n")
+                0))))
+      (assert-err! "g4_d256_fp8 fault: divergent early ret before bar.sync 0"
+                   (verify-kernel-ptx d256-div-ret -1) "divergent branch")
+      (assert-err! "mla8_attn8 fault: divergent early ret before bar.sync 0"
+                   (verify-kernel-ptx mla8-div-ret -1) "divergent branch"))
+    ;; 6. Fault: predicated bar.sync 0.
+    (let ((tc-pred-bar
+            (must-replace "tc pred bar"
+              (replace-nth p-tc "bar.sync 0;\n" "@%tp0 bar.sync 0;\n" 4))))
+      (assert-err! "mla_tc_attn fault: predicated bar.sync 0"
+                   (verify-kernel-ptx tc-pred-bar -1) "predicated"))
+    ;; 7-8. M1-M4 fail-closed hardening fault injections (comment, decoy, taint, exact guard).
+    (check-malformed-input-faults! p-mla16 p-tc)
+    (check-slg-guard-faults! p-mla16 p-tc p-d256)
+    ;; Sanity check counts didn't shift.
+    (if (not (fx= (count-sub p-mla16 "bar.sync 0;") 6))
+      (error "unexpected bar.sync 0 count in mla8_attn16")
+      nil))
+  (print "PTX_MLA_NVFP4_BARRIERS_ALL_PASSED")
+  0)
