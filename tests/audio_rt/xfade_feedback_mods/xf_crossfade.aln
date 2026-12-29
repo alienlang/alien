@@ -1,0 +1,107 @@
+;;; tests/audio_rt/xfade_feedback_mods/xf_crossfade.aln -- warm-up, high-Q and Phase 2 ordering checks for xfade_feedback_test.aln.
+(module xfade_feedback_mods.xf_crossfade
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import compiler.backend_helpers :only (emits-c11 audits-wasm))
+  (import compiler.check_helpers :only (bool-cases))
+  (import dsp.sample_helpers :only (near impulse))
+  (import audio_rt_ref_helpers :only (checked-state start-ok channel first-sample mono push-groups section-events))
+  (import xfade_feedback_mods.xf_fixtures :only (all-finite-nonempty at-is bank-regs bank-spec bq2-xf-graph filt-step gain-event graph kern nd nonconst-sig prog pt push reg run-splits-1ch zero-region))
+  (export t-crossfade-core t-highq-and-phase2-order)
+
+  ;; 1. Warm-up against cold start, the exact ramp, coalescing groups, retirement-boundary
+  ;; splits, and full bank_set cancellation.
+  (def t-crossfade-core () -> bool
+    (let* ((p-warm (must-lower (bq2-xf-graph 8 16)))
+           (p-cold (must-lower (bq2-xf-graph 8 0)))
+           ;; A non-constant signal into a lowpass: the warmed instance starts near steady state.
+           (lp-ev (section-events 0 0 20 (list 0.25 0.0 0.0 -0.75 0.0)))
+           (sig32 (nonconst-sig 32))
+           (yw (channel (mono p-warm (push p-warm (start-ok p-warm 48000) lp-ev) sig32 32) 0))
+           (yc (channel (mono p-cold (push p-cold (start-ok p-cold 48000) lp-ev) sig32 32) 0))
+           (p-ref (must-lower (bq2-xf-graph 0 0)))
+           (s-ref (checked-state (sc/sched-bank-set p-ref (start-ok p-ref 48000) 0
+                           (list 0.25 0.0 0.0 -0.75 0.0 1.0 0.0 0.0 0.0 0.0))))
+           (yref (channel (mono p-ref s-ref sig32 32) 0))
+           ;; Fade 1 runs f2..f9; groups at f4, f5 and f6 coalesce into the pending bank for
+           ;; fade 2 (f10..f17), and the group stamped at retirement frame 10 queues fade 3.
+           (st-u4 (push-groups p-warm (start-ok p-warm 48000)
+                    (list (gain-event 0 2 0.5)
+                          (gain-event 1 4 0.5)
+                          (gain-event 0 5 0.25)
+                          (gain-event 1 6 0.8))))
+           (st-u5 (push-groups p-warm st-u4 (list (gain-event 0 10 0.4))))
+           (in24 (rep-f 24 1.0 nil))
+           (ou (mono p-warm st-u5 in24 24))
+           (yu (channel ou 0))
+           (sp (run-splits-1ch p-warm st-u5 in24 0 (list 10 8 6) nil))
+           ;; Cancel during an active fade with a pending bank, then inspect every runtime word.
+           (st-mid (sc/schedout-state (mono p-warm st-u4 (rep-f 7 1.0 nil) 7)))
+           (br-mid (map-get (sc/schedstate-banks st-mid) 0))
+           (st-set (checked-state (sc/sched-bank-set p-warm st-mid 0 (list 0.6 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0))))
+           (br-set (map-get (sc/schedstate-banks st-set) 0))
+           (o-set (mono p-warm st-set (rep-f 4 1.0 nil) 4)))
+      (and (f64< (fe/f-abs (f64- (nth 27 yw) (nth 27 yref))) 0.005)
+           (f64< 0.05 (fe/f-abs (f64- (nth 27 yc) (nth 27 yref))))
+           (bool-cases at-is
+             (yu 1 1.0 1.0e-6) (yu 2 0.9375 1.0e-6) (yu 9 0.5 1.0e-6)
+             (yu 10 (f64+ (f64* 0.875 0.5) (f64* 0.125 0.2)) 1.0e-5) (yu 17 0.2 1.0e-6)
+             (yu 18 (f64+ (f64* 0.875 0.2) (f64* 0.125 0.32)) 1.0e-5))
+           ;; Splitting on retirement boundaries 10 and 18 must match the unsplit run exactly.
+           (equal yu (cdr sp))
+           (equal (sc/schedstate-banks (sc/schedout-state ou)) (sc/schedstate-banks (car sp)))
+           ;; These stay in sequence, because each existence check guards the fields after it.
+           (not (null br-mid)) (sc/bankrt-fading br-mid) (sc/bankrt-has-pending br-mid)
+           (not (null br-set)) (fx= (sc/bankrt-active br-set) 0) (not (sc/bankrt-fading br-set))
+           (fx= (sc/bankrt-prog br-set) 0) (not (sc/bankrt-has-pending br-set))
+           (zero-region (ev/slab-get (sc/schedstate-slab st-set) "xf_eq"))
+           (zero-region (ev/slab-get (sc/schedstate-slab st-set) "hist_eq"))
+           (near (first-sample o-set 0) 0.6 1.0e-6)
+           (emits-c11 p-warm) (audits-wasm p-warm nil) (audits-wasm p-warm t))))
+
+  ;; 2. A genuine 20 Hz high-Q biquad, W1 alternating banks, and coincident Phase 2 ordering,
+  ;; where crossfade retirement and a control tick land on the same frame.
+  (def t-highq-and-phase2-order () -> bool
+    (let* (;; 20 Hz, Q=10 at 48 kHz; the coefficients pass the 0.0001 stability margin.
+           (p20 (must-lower (graph "adsp_hq20" 128 1 1 6 16 8 131072 nil
+                              (list (gr/make-gbank 0 "hq20" 1 t 100.0 0.000001 (list 1.0 0.0 0.0 0.0 0.0) 16 64))
+                              (list (nd 0 "eq" (gr/NBiquad 1 1 0) (list (gr/GIn 0)))) (list (pt 0 0)))))
+           (s20 (push p20 (start-ok p20 48000) (section-events 0 0 8 (list 0.000001713 0.000003426 0.000001713 -1.9997313 0.9997382))))
+           (o20 (mono p20 s20 (rep-f 64 1.0 nil) 64))
+           (y20 (channel o20 0))
+           (w1 (kw1/w1-biquad8 nil))
+           (sw1 (push-groups w1 (start-ok w1 48000)
+                  (list (section-events 0 0 8 (list 0.5 0.0 0.0 -0.2 0.1)) (section-events 0 0 40 (list 0.25 0.0 0.0 -0.1 0.05)))))
+           (ow1 (sc/sched-process w1 sw1 (list (impulse 128 1.0) (impulse 128 1.0)) 128))
+           ;; Fade length 4 and SKControl 4 both finish at the end of frame 3.
+           (regs (append (bank-regs)
+                   (list (reg "st_f" (ir/EF32) 1 (ir/KState) "flt")
+                         (reg "xf_f" (ir/EF32) 1 (ir/KState) "flt")
+                         (reg "ctl_cnt" (ir/EI32) 1 (ir/KState) "ctl"))))
+           (st-c (ir/make-step "ctl" (ir/SKControl 4) 0 0
+                   (list (ir/SStore (ir/TI32) "ctl_cnt" (ir/IConst 0)
+                           (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XLoad (ir/TI32) "ctl_cnt" (ir/IConst 0))
+                                     (ir/XInt (ir/TI32) 1))))))
+           (p-co (prog (kern "adsp_coinc" 32 1 1 5 16 8 65536 regs (list (filt-step "flt" "st_f") st-c))
+                       nil (list (bank-spec (list "st_f" "xf_f") 0)) nil
+                       (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 0 0)) nil))
+           (o-co (mono p-co (push-groups p-co (start-ok p-co 48000) (list (gain-event 0 0 0.25)))
+                                   (rep-f 4 1.0 nil) 4))
+           (cnt-v (ev/slab-get (sc/schedstate-slab (sc/schedout-state o-co)) "ctl_cnt"))
+           (br-co (map-get (sc/schedstate-banks (sc/schedout-state o-co)) 0)))
+      (and (fx= (sc/schedout-status o20) 0) (all-finite-nonempty y20)
+           ;; The lowpass really took effect, holding the DC step down before it can settle.
+           (at-is y20 7 1.0 1.0e-5) (f64< (nth 24 y20) 0.05)
+           (fx= (sc/schedout-status ow1) 0) (all-finite-nonempty (channel ow1 0))
+           ;; Both events happened, and the existence checks still guard the reads after them.
+           (null (sc/program-violations p-co))
+           (not (null br-co)) (not (sc/bankrt-fading br-co))
+           (not (null cnt-v)) (= (match (at cnt-v 0) ((ev/VI i) i) (_ 0)) 1)
+           (emits-c11 p-co) (audits-wasm p-co nil))))
+)

@@ -1,0 +1,208 @@
+;;; tests/audio_rt/xfade_feedback_mods/xf_blend.aln -- crossfade blend bounds and mutation-wall checks for xfade_feedback_test.aln.
+(module xfade_feedback_mods.xf_blend
+  (import audio_rt.ir :as ir)
+  (import audio_rt.xfade :as xf)
+  (import compiler.check_helpers :only (bool-cases check-cases))
+  (import dsp.sample_helpers :only (near))
+  (import xfade_feedback_mods.xf_fixtures :only (bank-regs every-form fadd kern ld0 reg same-fp-bits same-names))
+  (export t-mutation-walls t-xf-blend-bounds t-xf-blend-ends t-subst-forms t-access-alone t-xf-blend-ieee t-sparse-access
+          t-r166-empty-bank t-r166-skip-align t-r166-kstage t-r166-delay-subst t-r166-delay-ignored t-r166-distinct t-r166-sub-order t-r166-empty-delay)
+
+  ;; Group 7: direct crossfade tables (blend, substitution, state filter, bank scan) (mutation gates).
+  ;; The prog 0 frame is a blend not a hold, substitution keeps bank and state apart, and scans are dense.
+  (def t-mutation-walls () -> bool
+    (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1
+                   (list (ir/SLet "y" (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ir/XLoad (ir/TF32) "ba" (ir/IConst 0))))
+                         (ir/SStore (ir/TF32) "sa" (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+                         (ir/SOut 0 (ir/XVar "y")))))
+           (sub (xf/step-subst-regions st "ba" "bt" "sa" "sb"))
+           (k (kern "kx" 16 1 1 4 8 8 32768
+                  (list (reg "sa" (ir/EF32) 1 (ir/KState) "f") (reg "sb" (ir/EF32) 1 (ir/KState) "f")
+                        (reg "pp" (ir/EF32) 1 (ir/KParam) "") (reg "ba" (ir/EF32) 5 (ir/KBank) ""))
+                  (list st)))
+           (st2 (ir/make-step "g" (ir/SKFrame) 1 1
+                    (list (ir/SLet "y" (ir/TF32) (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XLoad (ir/TF32) "sa" (ir/IConst 0))
+                               (ir/XLoad (ir/TF32) "pp" (ir/IConst 0))))
+                          (ir/SStore (ir/TF32) "sb" (ir/IConst 0) (ir/XVar "y"))
+                          (ir/SStore (ir/TF32) "pp" (ir/IConst 0) (ir/XVar "y"))
+                          (ir/SOut 0 (ir/XVar "y")))))
+           (k3 (kern "k3" 16 1 1 4 8 8 32768
+                  (list (reg "ba" (ir/EF32) 5 (ir/KBank) ""))
+                  (list st st st))))
+      (and (f64= (xf/xf-blend-f32 0 4 0.0 4.0) 1.0)
+           (near (xf/xf-blend-f32 0 4 1.0 3.0) 1.5 1.0e-6)
+           (f64= (xf/xf-blend-f32 -1 4 1.0 3.0) 1.0)
+           (f64= (xf/xf-blend-f32 0 1 1.0 3.0) 3.0)
+           (f64= (xf/xf-blend-f32 0 0 1.0 3.0) 3.0)
+           (xf/step-uses-region sub "bt") (not (xf/step-uses-region sub "ba"))
+           (xf/step-uses-region sub "sb") (not (xf/step-uses-region sub "sa"))
+           (not (xf/step-uses-delay st))
+           (equal (xf/bank-step-indices k "sa") (list 0))
+           (null (xf/bank-step-indices k "sb"))
+           (equal (xf/bank-step-indices k3 "sa") (list 0 1 2))
+           (equal (xf/bank-step-indices k3 "ba") (list 0 1 2))
+           (null (member "pp" (xf/step-state-regions k st2)))
+           (not (null (member "sa" (xf/step-state-regions k st2))))
+           (not (null (member "sb" (xf/step-state-regions k st2)))))))
+
+  ;; Blend bounds: no division by zero, no 61-bit wrap at FX_MAX, no negative extrapolation.
+  (def t-xf-blend-bounds () -> bool
+    (and (check-cases f64= xf/xf-blend-f32
+           (-2 0 1.0 2.0 2.0) (-5 -10 1.0 2.0 2.0) (0 -1152921504606846976 1.0 2.0 2.0)
+           (1152921504606846975 64 1.0 2.0 2.0) (-5 64 1.0 2.0 1.0))
+         (near (xf/xf-blend-f32 1 4 1.0 3.0) 2.0 1.0e-6)
+         (f64= (xf/xf-blend-f32 3 4 1.0 3.0) 3.0)))
+
+  ;; At the last frame the blend is exactly the target rounded to f32, whatever the source holds: a weight of 1 would turn an infinite
+  ;; or NaN source into NaN. Before the first frame it is the source. In between, weights and samples are rounded to f32 at each step.
+  (def t-xf-blend-ends () -> bool
+    (let ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)) (tenth (f64/ 13421773.0 134217728.0)))
+      (check-cases f64= xf/xf-blend-f32
+        (3 4 inf 3.0 3.0) (3 4 nan 3.0 3.0) (4 4 nan 3.0 3.0) (0 1 inf 3.0 3.0) (1023 1024 nan 3.0 3.0) (3 4 3.0 0.1 tenth) (0 0 3.0 0.1 tenth)
+        (2 4 1.0 3.0 2.5) (1022 1024 0.0 1024.0 1023.0) (-1 4 1.0 inf 1.0) (-1 4 1.0 nan 1.0) (-1 4 0.1 3.0 tenth)
+        (0 3 0.1 0.7 0.30000001192092896) (1 3 0.1 0.7 0.5) (0 7 0.1 0.7 0.18571428954601288) (0 6 -0.9 0.9 -0.5999999046325684))))
+
+  ;; Substitution renames the bank and the state in every operand and nowhere else, both at once, and keeps the rest of the step.
+  (def t-subst-forms () -> bool
+    (let ((is (lambda ((b str) (s str) (tb str) (ts str)) -> bool (equal (xf/step-subst-regions (every-form b s) b tb s ts) (every-form tb ts)))))
+      (and (bool-cases is ("ba" "sa" "bt" "sb") ("ba" "sa" "sa" "ba") ("ba" "sa" "ba" "sa"))
+           (equal (xf/step-subst-regions (every-form "ba" "sa") "bx" "bt" "sx" "sb") (every-form "ba" "sa"))
+           (not (equal (every-form "ba" "sa") (every-form "bt" "sa"))) (not (equal (every-form "ba" "sa") (every-form "ba" "sb"))))))
+
+  ;; A delay write alone and a delay read alone each count as delay use and as an access to the line's state, wherever they stand. The
+  ;; loads inside a stored value count as accesses of the storing step, next to the region it stores to.
+  (def t-access-alone () -> bool
+    (let* ((one (ir/XInt (ir/TI32) 1)) (zero (ir/XF32 0)) (rd (ir/XDelayRead "dl" one)) (test (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) zero))
+           (wr (lambda ((v ir/Expr)) -> ir/Stmt (ir/SDelayWrite "dl" v)))
+           (put1 (lambda ((rn str) (v ir/Expr)) -> ir/Stmt (ir/SStore (ir/TF32) rn (ir/IConst 0) v)))
+           (is (lambda ((body (list ir/Stmt)) (delay bool) (states (list str)) (bank bool)) -> bool
+                 (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 body))
+                        (k (kern "kd" 16 1 1 4 8 8 32768 (append (list (reg "dl" (ir/EF32) 8 (ir/KState) "f") (reg "sa" (ir/EF32) 1 (ir/KState) "f")
+                                                                       (reg "sb" (ir/EF32) 1 (ir/KState) "f") (reg "pp" (ir/EF32) 1 (ir/KParam) "")) (bank-regs)) (list st))))
+                   (and (equal (xf/step-uses-delay st) delay) (same-names (xf/step-state-regions k st) states) (equal (xf/step-uses-region st "ba") bank)
+                        (equal (xf/bank-step-indices k "ba") (if bank (list 0) nil)) (equal (xf/any-other-step-uses-region (list st) "ba" -1 0) bank))))))
+      (bool-cases is
+        ((list (wr zero)) t (list "dl") nil) ((list (ir/SOut 0 rd)) t (list "dl") nil) ((list (wr rd)) t (list "dl") nil) (nil nil nil nil)
+        ((list (ir/SOut 0 zero) (ir/SFor "i" 2 (list (wr zero)))) t (list "dl") nil) ((list (ir/SIf test nil (list (wr zero)))) t (list "dl") nil)
+        ((list (ir/SLoopExit "i" 2 (ir/XFCmp (ir/FLt) (ir/TF32) zero rd) nil)) t (list "dl") nil) ((list (put1 "pp" (ir/XGuard (ir/TF32) rd zero))) t (list "dl") nil)
+        ((list (wr (ld0 "sa"))) t (list "dl" "sa") nil) ((list (wr (ld0 "ba"))) t (list "dl") t)
+        ((list (ir/SOut 0 (ir/XDelayRead "dl" (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (fadd (ld0 "sa") (ld0 "ba")))))) t (list "dl" "sa") t)
+        ((list (put1 "sa" (ld0 "ba"))) nil (list "sa") t) ((list (put1 "sa" (ld0 "sb"))) nil (list "sa" "sb") nil) ((list (put1 "sa" (ld0 "sa"))) nil (list "sa") nil)
+        ((list (put1 "pp" (ld0 "sb"))) nil (list "sb") nil) ((list (put1 "pp" (ir/XFma (ir/TF32) zero (ld0 "sa") (fadd (ld0 "sb") (ld0 "ba"))))) nil (list "sa" "sb") t)
+        ((list (put1 "ba" (ld0 "pp"))) nil nil t) ((list (ir/SFor "i" 2 (list (put1 "pp" (ir/XGuard (ir/TF32) (ld0 "ba") (ld0 "sa")))))) nil (list "sa") t))))
+
+  ;; IEEE 754 round-to-nearest, ties-to-even where u=2^-149 is one binary32 subnormal unit.
+  ;; The midpoint rounds each 1.5u product to 2u, and each -0.5u product to negative zero.
+  ;; At large frame counts, 2^24+1 rounds to 2^24 before the division.
+  (def t-xf-blend-ieee () -> bool
+    (let* ((u 1.401298464324817e-45) (neg-u (f64- 0.0 u)) (three-u (f64* 3.0 u)))
+      (check-cases same-fp-bits xf/xf-blend-f32
+        (-1 4 -0.0 1.0 -0.0)
+        (3 4 1.0 -0.0 -0.0)
+        (-1 4 neg-u 1.0 neg-u)
+        (3 4 1.0 u u)
+        (0 2 three-u three-u (f64* 4.0 u))
+        (0 2 neg-u neg-u -0.0)
+        (0 16777217 0.0 16777216.0 1.0)
+        (16777216 33554436 0.0 1.0 (f64/ 8388607.0 16777216.0)))))
+
+  ;; A bank at steps 1 and 3 must retain its physical positions among independent delay steps.
+  ;; The ownership scan excludes the specified step and distinguishes reads and writes of different lines.
+  (def t-sparse-access () -> bool
+    (let* ((bank (ir/make-step "bank" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "ba")))))
+           (read (ir/make-step "reader" (ir/SKFrame) 1 1
+                   (list (ir/SOut 0 (ir/XDelayRead "a" (ir/XInt (ir/TI32) 1))))))
+           (write (ir/make-step "writer" (ir/SKFrame) 1 1 (list (ir/SDelayWrite "b" (ir/XIn 0)))))
+           (steps (list read bank write bank))
+           (k (kern "sparse" 16 1 1 4 8 8 32768 (bank-regs) steps)))
+      (and (equal (xf/bank-step-indices k "ba") (list 1 3))
+           (xf/any-other-step-uses-region steps "ba" 1 0)
+           (xf/any-other-step-uses-region steps "ba" 3 0)
+           (xf/any-other-step-uses-region steps "a" 2 0)
+           (xf/any-other-step-uses-region steps "b" 0 0)
+           (not (xf/any-other-step-uses-region steps "a" 0 0))
+           (not (xf/any-other-step-uses-region steps "b" 2 0))
+           (not (xf/any-other-step-uses-region steps "unused" -1 0))
+           (not (xf/any-other-step-uses-region (list read) "a" 5 5)))))
+
+  ;; R18-166: empty kernels have no bank steps.
+  (def t-r166-empty-bank () -> bool
+    (let ((k (kern "empty" 16 1 1 4 8 8 32768 (bank-regs) nil)))
+      (and (null (xf/bank-step-indices k "ba"))
+           (null (xf/bank-step-indices k "unused")))))
+
+  ;; R18-166: ownership skip aligns with physical step indices.
+  (def t-r166-skip-align () -> bool
+    (let* ((bank (ir/make-step "bank" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "ba")))))
+           (read (ir/make-step "reader" (ir/SKFrame) 1 1
+                   (list (ir/SOut 0 (ir/XDelayRead "a" (ir/XInt (ir/TI32) 1))))))
+           (write (ir/make-step "writer" (ir/SKFrame) 1 1 (list (ir/SDelayWrite "b" (ir/XIn 0)))))
+           (steps (list read bank write)))
+      (and (not (xf/any-other-step-uses-region steps "ba" 1 0))
+           (xf/any-other-step-uses-region steps "ba" 0 0)
+           (xf/any-other-step-uses-region steps "ba" 2 0))))
+
+  ;; R18-166: staging regions are not filter state.
+  (def t-r166-kstage () -> bool
+    (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "bs")))))
+           (k (kern "ks" 16 1 1 4 8 8 32768 (bank-regs) (list st))))
+      (and (xf/step-uses-region st "bs")
+           (null (xf/step-state-regions k st)))))
+
+  ;; R18-166: substitution keeps delay line names, renames their indices and values.
+  (def t-r166-delay-subst () -> bool
+    (let* ((mk (lambda ((ln str) (ld str)) -> ir/Step
+                 (ir/make-step "f" (ir/SKFrame) 1 1
+                   (list (ir/SOut 0 (ir/XDelayRead ln (ld0 ld)))
+                         (ir/SDelayWrite ln (ld0 ld))))))
+           (st (funcall mk "ba" "sa"))
+           (want (funcall mk "ba" "sb"))
+           (sub (xf/step-subst-regions st "ba" "bt" "sa" "sb")))
+      (equal sub want)))
+
+  ;; R18-166: region use ignores delay line names on both arms, while the value a write stores and
+  ;; the index a read computes still count. The two steps use different line and region names, so
+  ;; dropping either guard shows up on its own row.
+  (def t-r166-delay-ignored () -> bool
+    (let ((wr (ir/make-step "f" (ir/SKFrame) 1 1 (list (ir/SDelayWrite "bw" (ld0 "pp")))))
+          (rd (ir/make-step "f" (ir/SKFrame) 1 1
+                (list (ir/SOut 0 (ir/XDelayRead "br"
+                                   (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ld0 "qq"))))))))
+      (and (not (xf/step-uses-region wr "bw")) (xf/step-uses-region wr "pp") (xf/step-uses-delay wr)
+           (not (xf/step-uses-region rd "br")) (xf/step-uses-region rd "qq") (xf/step-uses-delay rd))))
+
+  ;; R18-166: the state scan keeps distinct regions, one row per access form. Each step touches its
+  ;; region twice and nothing else, so a scan that forgot to deduplicate that form would return the
+  ;; name twice rather than once, and the two writes to one delay line say as much as the loads do.
+  (def t-r166-distinct () -> bool
+    (let* ((zero (ir/XF32 0)) (one (ir/XInt (ir/TI32) 1))
+           (put (lambda ((rn str)) -> ir/Stmt (ir/SStore (ir/TF32) rn (ir/IConst 0) zero)))
+           (is (lambda ((body (list ir/Stmt)) (want (list str))) -> bool
+                 (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 body))
+                        (k (kern "kd" 16 1 1 4 8 8 32768
+                             (list (reg "sa" (ir/EF32) 1 (ir/KState) "f")
+                                   (reg "dl" (ir/EF32) 8 (ir/KState) "f")) (list st))))
+                   (equal (xf/step-state-regions k st) want)))))
+      (bool-cases is
+        ((list (ir/SOut 0 (fadd (ld0 "sa") (ld0 "sa")))) (list "sa"))
+        ((list (funcall put "sa") (funcall put "sa")) (list "sa"))
+        ((list (ir/SDelayWrite "dl" zero) (ir/SDelayWrite "dl" zero)) (list "dl"))
+        ((list (ir/SOut 0 (fadd (ir/XDelayRead "dl" one) (ir/XDelayRead "dl" one)))) (list "dl"))
+        ;; Deduplication doesn't drop a second region that the same step also touches.
+        ((list (ir/SDelayWrite "dl" (ld0 "sa")) (ir/SDelayWrite "dl" zero)) (list "sa" "dl")))))
+
+  ;; R18-166: bank mapping wins when both sources coincide.
+  (def t-r166-sub-order () -> bool
+    (let* ((st (ir/make-step "f" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "x")))))
+           (sub (xf/step-subst-regions st "x" "y" "x" "z")))
+      (and (xf/step-uses-region sub "y")
+           (not (xf/step-uses-region sub "z"))
+           (not (xf/step-uses-region sub "x")))))
+
+  ;; R18-166: empty steps use nothing.
+  (def t-r166-empty-delay () -> bool
+    (let ((st (ir/make-step "f" (ir/SKFrame) 1 1 nil)))
+      (and (not (xf/step-uses-delay st))
+           (not (xf/step-uses-region st "ba"))
+           (null (xf/step-state-regions (kern "ke" 16 1 1 4 8 8 32768 (bank-regs) (list st)) st)))))
+)

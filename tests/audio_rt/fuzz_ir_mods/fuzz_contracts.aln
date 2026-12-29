@@ -1,0 +1,175 @@
+;;; tests/audio_rt/fuzz_ir_mods/fuzz_contracts.aln -- layout, IR, step, bounds, C11 and wasm channel contracts for fuzz_ir_test.aln.
+(module fuzz_ir_mods.fuzz_contracts
+  (import result :as res)
+  (import str :as s)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.bounds :as bd)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.wasm_layout :as wl)
+  (import audio_rt.check :as ck)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.emit_c11 :as c11)
+  (import fuzz_ir_mods.fuzz_program :only (kf32))
+  (export check-layout-contract check-ir-contract check-step-contract check-bounds-contract check-c11-contract check-wasm-channels)
+
+  ;; Pin independently specified values so shared evaluator/backend drift cannot agree with itself.
+  (def- fuzz-equal ((label str) (got any) (want any)) -> bool
+    (if (equal got want) t (error (cat label " expected " (str want) ", got " (str got)))))
+
+  ;; A fixed, small layout pins the canonical description and an independently computed SHA-256 prefix.
+  (def check-layout-contract () -> bool
+    (let* ((rs (list (ir/make-region "p" (ir/EF32) 4 16 (ir/KParam) "")
+                     (ir/make-region "s" (ir/EF32) 8 16 (ir/KState) "fz")
+                     (ir/make-region "c" (ir/EF32) 4 16 (ir/KConst) "")))
+           (l (lay/layout-of rs)))
+      (fuzz-equal "layout description"
+        (lay/layout-description (lay/layout-placed l) (lay/layout-slab-bytes l) (lay/layout-slab-align l)
+                                (lay/layout-const-bytes l) (lay/layout-const-align l))
+        (cat "adsp-layout-v1\nheader:1347634241:0:4:8:16:128:256:260:384\nslab:512:128\nconst:16:16\n"
+             "p:param:f32:4:16:@s384\ns:state:f32:8:16:fz@s400\nc:const:f32:4:16:@c0\n"))
+      (fuzz-equal "layout hash" (lay/layout-hash l) 262015169418958643)
+      (fuzz-equal "valid layout" (lay/layout-violations rs l) nil)
+      (fuzz-equal "oversized region alignment"
+        (lay/region-violations (ir/make-region "wide" (ir/EF32) 1 8192 (ir/KState) "fz"))
+        '("region 'wide': the alignment must be a power of two of at most 4096 bytes"))
+      (fuzz-equal "valid region"
+        (lay/region-violations (ir/make-region "ok" (ir/EF32) 4 16 (ir/KParam) ""))
+        nil)
+      (fuzz-equal "zero count region"
+        (lay/region-violations (ir/make-region "z" (ir/EF32) 0 16 (ir/KParam) ""))
+        '("region 'z': the element count must be positive and fit its area"))
+      (fuzz-equal "stateless owner"
+        (lay/region-violations (ir/make-region "s" (ir/EF32) 8 16 (ir/KState) ""))
+        '("region 's': state and scratch regions name their node, and no other kind does"))))
+
+  ;; Pin vector storage widths and index traversal, including repeated variables nested under modular nodes.
+  (def check-ir-contract () -> bool
+    (fuzz-equal "i16 element bytes" (ir/elem-bytes (ir/EI16)) 2)
+    (fuzz-equal "i16 vector lanes" (ir/ty-lanes (ir/TI16x8)) 8)
+    (fuzz-equal "index variables"
+      (ir/iexpr-vars (ir/IAdd (ir/IVar "first")
+                      (ir/IMask 3 (ir/IClamp 0 7 (ir/IAdd (ir/IVar "second") (ir/IVar "first"))))))
+      '("first" "second"))
+    (fuzz-equal "wasm guard bytes" (wl/WASM-GUARD-BYTES) 16)
+    (fuzz-equal "wasm page bytes" (wl/WASM-PAGE-BYTES) 65536)
+    ;; Scalar lanes, spellings, storage elements, ownership, step kinds, and mask shapes.
+    (fuzz-equal "scalar of f32x4" (ir/ty-scalar (ir/TF32x4)) (ir/TF32))
+    (fuzz-equal "scalar of i16x8" (ir/ty-scalar (ir/TI16x8)) (ir/TI32))
+    (fuzz-equal "scalar of f32" (ir/ty-scalar (ir/TF32)) (ir/TF32))
+    (fuzz-equal "name of f32x4" (ir/ty-name (ir/TF32x4)) "f32x4")
+    (fuzz-equal "name of i16x8" (ir/ty-name (ir/TI16x8)) "i16x8")
+    (fuzz-equal "name of mask8" (ir/ty-name (ir/TMask8)) "mask8")
+    (fuzz-equal "elem of i16x8" (ir/elem-of-ty (ir/TI16x8)) (ir/EI16))
+    (fuzz-equal "elem of f32" (ir/elem-of-ty (ir/TF32)) (ir/EF32))
+    (fuzz-equal "mask has no elem" (null (ir/elem-of-ty (ir/TMask))) t)
+    (fuzz-equal "node owns state" (ir/rkind-node-owned-p (ir/KState)) t)
+    (fuzz-equal "node owns scratch" (ir/rkind-node-owned-p (ir/KScratch)) t)
+    (fuzz-equal "node owns no param" (ir/rkind-node-owned-p (ir/KParam)) nil)
+    (fuzz-equal "node owns no const" (ir/rkind-node-owned-p (ir/KConst)) nil)
+    (fuzz-equal "stepkind frame" (ir/stepkind-name (ir/SKFrame)) "frame")
+    (fuzz-equal "stepkind block" (ir/stepkind-name (ir/SKBlock 8)) "block 8")
+    (fuzz-equal "stepkind control" (ir/stepkind-name (ir/SKControl 4)) "control 4")
+    (fuzz-equal "stepkind event" (ir/stepkind-name (ir/SKEvent)) "event")
+    (fuzz-equal "mask of i32x4" (ck/mask-of (ir/TI32x4)) (ir/TMask4))
+    (fuzz-equal "mask of f32" (ck/mask-of (ir/TF32)) (ir/TMask))
+    (fuzz-equal "mask of f64x2" (ck/mask-of (ir/TF64x2)) (ir/TMask2))
+    (fuzz-equal "mask of i16x8" (ck/mask-of (ir/TI16x8)) (ir/TMask8))
+    (fuzz-equal "int i16x8" (ir/ty-int-p (ir/TI16x8)) t)
+    (fuzz-equal "int f32" (ir/ty-int-p (ir/TF32)) nil)
+    (fuzz-equal "int i32x4" (ir/ty-int-p (ir/TI32x4)) t))
+
+  ;; Check invalid step diagnostics directly at a declared input count; valid-only fuzz generation
+  ;; cannot detect permissive validators.
+  (def- check-step-case-nin ((nin i64) (fused bool) (body (list ir/Stmt)) (want (list str))) -> bool
+    (let* ((st (ir/make-step "fz" (ir/SKFrame) nin 1 body))
+           (k (ir/make-kernel "contract" 64 nin 1 '(48000) 6 8 4 fused 65536 nil (list st))))
+      (fuzz-equal "step contract" (ck/step-check k st) want)))
+
+  ;; The usual one-input step case.
+  (def- check-step-case ((fused bool) (body (list ir/Stmt)) (want (list str))) -> bool
+    (check-step-case-nin 1 fused body want))
+
+  ;; Pair each rejection with a nearby valid boundary so an always-reject checker also fails.
+  (def check-step-contract () -> bool
+    (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 2147483647)) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 2147483648)) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): integer constant 2147483648 does not fit i32"))
+    (let ((body (list (ir/SOut 0 (ir/XFma (ir/TF32) (kf32 1.0) (kf32 2.0) (kf32 3.0))))))
+      (check-step-case t body nil)
+      (check-step-case nil body '("fz (frame step): fma is allowed only in the fused profile")))
+    (check-step-case t (list (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t nil '("fz (frame step): output port 0 is not written on every path"))
+    ;; Integer bound pairs on both sides of each limit.
+    (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) -2147483648)) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) -2147483649)) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): integer constant -2147483649 does not fit i32"))
+    (check-step-case t (list (ir/SLet "n" (ir/TI64) (ir/XInt (ir/TI64) 9223372036854775807)) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "n" (ir/TI64) (ir/XInt (ir/TI64) 9223372036854775808)) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): integer constant 9223372036854775808 does not fit i64"))
+    (check-step-case t (list (ir/SLet "n" (ir/TI64) (ir/XInt (ir/TI64) -9223372036854775808)) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "n" (ir/TI64) (ir/XInt (ir/TI64) -9223372036854775809)) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): integer constant -9223372036854775809 does not fit i64"))
+    ;; Fused fma stays off f64 even in the fused profile.
+    (check-step-case t (list (ir/SOut 0 (ir/XFma (ir/TF64) (ir/XF64 1.0) (ir/XF64 2.0) (ir/XF64 3.0))))
+      '("fz (frame step): fma exists only on f32 and f32x4"))
+    ;; Loop trip limits: 0 and 2^31 rejected, 1 and 2^31 - 1 accepted.
+    (check-step-case t (list (ir/SLet "a" (ir/TF32) (kf32 0.0)) (ir/SFor "k" 1 nil) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "a" (ir/TF32) (kf32 0.0)) (ir/SFor "k" 0 nil) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): loop 'k' has trip limit 0, outside 1 .. 2^31 - 1"))
+    (check-step-case t (list (ir/SLet "a" (ir/TF32) (kf32 0.0)) (ir/SFor "k" 2147483647 nil) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "a" (ir/TF32) (kf32 0.0)) (ir/SFor "k" 2147483648 nil) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): loop 'k' has trip limit 2147483648, outside 1 .. 2^31 - 1"))
+    ;; A repeated declaration is rejected while two names are fine.
+    (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 1)) (ir/SLet "m" (ir/TI32) (ir/XInt (ir/TI32) 2)) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 1)) (ir/SLet "n" (ir/TI32) (ir/XInt (ir/TI32) 2)) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): 'n' is declared twice"))
+    ;; Port edges: input 0 accepted and 1 rejected (one input), output 1 rejected (one output).
+    (check-step-case t (list (ir/SOut 0 (ir/XGuard (ir/TF32) (ir/XIn 0) (kf32 0.0)))) nil)
+    (check-step-case t (list (ir/SOut 0 (ir/XGuard (ir/TF32) (ir/XIn 1) (kf32 0.0))))
+      '("fz (frame step): a frame input outside a frame step or its declared ports"))
+    (check-step-case t (list (ir/SOut 0 (kf32 0.0)) (ir/SOut 1 (kf32 0.0)))
+      '("fz (frame step): output port 1 is not declared"))
+    ;; A step without inputs remains valid on its own, and even input 0 is outside its ports.
+    (check-step-case-nin 0 t (list (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case-nin 0 t (list (ir/SOut 0 (ir/XGuard (ir/TF32) (ir/XIn 0) (kf32 0.0))))
+      '("fz (frame step): a frame input outside a frame step or its declared ports"))
+    ;; A float-to-integer bit cast needs a canon value; a guard needs a float type.
+    (check-step-case t (list (ir/SLet "b" (ir/TI32) (ir/XCvt (ir/BitsFI) (ir/TF32) (ir/TI32) (ir/XFUn (ir/FCanon) (ir/TF32) (kf32 1.0)))) (ir/SOut 0 (kf32 0.0))) nil)
+    (check-step-case t (list (ir/SLet "b" (ir/TI32) (ir/XCvt (ir/BitsFI) (ir/TF32) (ir/TI32) (kf32 1.0))) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): a float-to-integer bit cast must take a canon value"))
+    (check-step-case t (list (ir/SOut 0 (ir/XGuard (ir/TF32) (kf32 1.0) (kf32 0.0)))) nil)
+    (check-step-case t (list (ir/SLet "g" (ir/TI32) (ir/XGuard (ir/TI32) (ir/XInt (ir/TI32) 5) (ir/XInt (ir/TI32) 0))) (ir/SOut 0 (kf32 0.0)))
+      '("fz (frame step): a guard on a non-float type")))
+
+  ;; Pin index arithmetic limits so a permissive range checker also fails.
+  (def check-bounds-contract () -> bool
+    (fuzz-equal "int32 min" (bd/INT32-MIN) -2147483648)
+    (fuzz-equal "int32 max" (bd/INT32-MAX) 2147483647)
+    (fuzz-equal "byte limit" (bd/BYTE-LIMIT) 134217728)
+    (fuzz-equal "offset range"
+      (bd/iexpr-range (list (bd/make-varinfo "k" 4 nil)) (ir/IAdd (ir/IVar "k") (ir/IConst 1)))
+      (res/Ok (bd/make-range 1 4)))
+    (fuzz-equal "overflowing node"
+      (bd/iexpr-range nil (ir/IAdd (ir/IConst 2147483647) (ir/IConst 1)))
+      (res/Err "a node ranges over [2147483648, 2147483648], outside the 32-bit range")))
+
+  ;; Verify emitted public ABI text, which the numerical drivers need not call or include.
+  (def check-c11-contract ((p sc/Program) (source str)) -> bool
+    (let* ((name (ir/kernel-name (sc/program-kernel p)))
+           (header (match (c11/emit-c11-header p) ((res/Ok h) h) ((res/Err m) (error m)))))
+      (if (s/contains source "#define ADSP_ABI_VERSION 1u\n") t (error "C11 ABI version changed"))
+      (if (s/contains source (cat "uint32_t " name "_max_frames(void) { return ADSP_MAX_FRAMES; }\n"))
+        t (error "C11 max_frames getter changed"))
+      (if (s/contains header (cat "\nint32_t  " name "_init(void *slab, uint32_t sample_rate);\n"))
+        t (error "C11 init declaration changed"))))
+
+  ;; Valid channel addresses must exist, while either side of the declared channel range is rejected.
+  (def check-wasm-channels ((p sc/Program)) -> bool
+    (let ((l (wl/wasm-layout-of p)))
+      (fuzz-equal "negative wasm input" (wl/wasm-io-in-addr p l -1) -1)
+      (fuzz-equal "past wasm input" (wl/wasm-io-in-addr p l 2) -1)
+      (fuzz-equal "negative wasm output" (wl/wasm-io-out-addr p l -1) -1)
+      (fuzz-equal "past wasm output" (wl/wasm-io-out-addr p l 2) -1)
+      (if (and (fx> (wl/wasm-io-in-addr p l 0) 0) (fx> (wl/wasm-io-out-addr p l 1) 0))
+        t (error "valid wasm channel has no address"))))
+)
