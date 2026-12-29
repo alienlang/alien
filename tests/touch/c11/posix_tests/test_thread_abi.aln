@@ -3,10 +3,11 @@
 (extern-c t-calloc "calloc" ((n u64) (w u64)) -> c-ptr)
 (extern-c t-free "free" ((p c-ptr)) -> void)
 
-;; The delayed callback must finish before its caller can observe the result record.
+;; The delayed callback must finish before its caller can observe the result record, with each stage
+;; pinned to its own slot so swapping the last two results is observable.
 (def main () -> i64 (!io !ffi)
   (let ((out (t-calloc 3 4)))
     (if (and (= (t-probe 0 0 0 out) 0)
-             (= (ffi-read-i32 out 0) -20) (= (ffi-read-i32 out 4) -20) (= (ffi-read-i32 out 8) -20))
+             (= (ffi-read-i32 out 0) -20) (= (ffi-read-i32 out 4) -21) (= (ffi-read-i32 out 8) -22))
       (progn (t-free out) (print "PASS_THREAD_JOIN") 0)
       (progn (t-free out) (print-err "FAIL delayed worker must join before copying results") 1))))

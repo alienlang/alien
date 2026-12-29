@@ -13,6 +13,16 @@
 (extern-c c-option "getsockopt" ((fd i32) (level i32) (opt i32) (out c-ptr) (n c-ptr)) -> i32)
 (extern-c c-malloc "calloc" ((n u64) (w u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-interrupt "siginterrupt" ((sig i32) (flag i32)) -> i32)
+(extern-c c-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-sleep "sleep" ((secs u32)) -> u32)
+(extern-c c-wait "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-leave "_exit" ((status i32)) -> void)
+
+;; A handler that only returns, so the alarm below interrupts the accept wait.
+(def- on-alarm ((sig i64)) -> i64 !ffi 0)
 
 ;; Fail at the named contract, so a fault cannot pass on a later incidental error.
 (def- require ((ok bool) (label str)) -> i64 !io
@@ -60,6 +70,26 @@
       (require (= (p-read peer (+ b 16) 1) 1) "socket read")
       (require (= (ffi-read-u8 b 16) 173) "socket payload")
       (c-close fd) (c-close peer))
+    ;; An alarm during the accept wait must be retried, not reported: the child
+    ;; connects after the alarm fired, so success past 1.5 seconds proves the
+    ;; wait survived EINTR. Without the retry the wait ends at the alarm.
+    (let ((stop (ffi-callback on-alarm ((sig i32)) -> void)))
+      (c-signal 14 stop)
+      (require (= (c-interrupt 14 1) 0) "alarm interrupts syscalls")
+      (c-alarm 1)
+      (let ((pid (c-fork)))
+        (cond ((= pid 0)
+               (c-sleep 2)
+               (let ((cfd (p-dial port 0))) (if (>= cfd 0) (c-close cfd) 0))
+               (c-leave 0))
+              ((< pid 0) (error "FAIL fork for EINTR accept"))
+              (t (let* ((status (c-malloc 1 4)) (t0 (p-now)) (peer2 (p-accept lfd 8000)) (t1 (p-now)))
+                   (c-alarm 0)
+                   (if (>= peer2 0) (c-close peer2) 0)
+                   (c-wait pid status 0)
+                   (c-free status)
+                   (require (and (>= peer2 0) (>= (- t1 t0) 1500000000) (< (- t1 t0) 8000000000))
+                            "accept retries after EINTR"))))))
     (c-close lfd)
     (let ((before (len (sys-readdir "/proc/self/fd"))))
       (failed-connects 32)

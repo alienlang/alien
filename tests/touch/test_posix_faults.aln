@@ -55,10 +55,28 @@
       (+ (same-pin (car row) (cdr row) (read-value info expanded (car row)))
          (check-constants info expanded (cdr rows))))))
 
+;; The file helpers read mode and size from a 144-byte scratch record. Pin the
+;; record size and both offsets against the real sys/stat.h on x86-64; other
+;; Linux layouts keep their own offsets and only get the size bound here.
+(def- stat-pins ((info dw/Info)) -> i64 (!io !exec)
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+        (id (dw/named info "structure_type" "stat")))
+    (cond ((null id) (progn (print-err "FAIL Linux ABI stat: no struct stat") 1))
+          (t (let ((size (dw/byte-size info id 8))
+                    (mode (dw/member-at info id "st_mode" 8))
+                    (sz (dw/member-at info id "st_size" 8)))
+               (+ (cond ((null size) (progn (print-err "FAIL Linux ABI stat: no size") 1))
+                         ((> size 144) (progn (print-err (cat "FAIL Linux ABI stat size " (str size) " over 144")) 1))
+                         (t 0))
+                  (if (equal arch "x86_64")
+                    (+ (same-pin "stat.st_mode" 24 (if mode (car mode) nil))
+                       (same-pin "stat.st_size" 48 (if sz (car sz) nil)))
+                    (progn (print "[SKIP] Linux ABI stat offsets: only x86-64 is pinned") 0))))))))
+
 (def- header-pins ((cc str) (dir str)) -> i64 (!io !exec !fs-ro)
   (let* ((flags (list "-D_GNU_SOURCE" "-include" "sys/socket.h" "-include" "netinet/in.h" "-include" "netinet/tcp.h"
                       "-include" "poll.h" "-include" "time.h" "-include" "errno.h" "-include" "signal.h"
-                      "-include" "fcntl.h" "-include" "stddef.h" "-include" "pthread.h"))
+                      "-include" "fcntl.h" "-include" "stddef.h" "-include" "sys/stat.h" "-include" "pthread.h"))
          (info (dw/read-info (h/compile-info cc t flags (cat dir "/posix-header-pins") nil)))
          (rows (constant-rows))
          (expanded (h/expanded-macros cc flags (probe/each (lambda ((r (pair str i64))) -> str (car r)) rows)))
@@ -67,7 +85,8 @@
                  (check-record info "sockaddr_in" 16 (list (cons "sin_family" 0) (cons "sin_port" 2) (cons "sin_addr" 4)))
                  (check-record info "linger" 8 (list (cons "l_linger" 4)))
                  (check-record info "timespec" 16 (list (cons "tv_nsec" 8)))
-                 (check-record info "pollfd" 8 (list (cons "events" 4) (cons "revents" 6))))))
+                 (check-record info "pollfd" 8 (list (cons "events" 4) (cons "revents" 6)))
+                 (stat-pins info))))
     (if (= bad 0) (print "PASS Linux socket constants and layouts against system headers") nil)
     bad))
 
