@@ -99,18 +99,42 @@
         (vec "(if (and (!= n 0) (= s 0))" "(if (= n -1)")
         (vec "(if (and (!= n 0) (= s 0))" "(if (= s 0)")
         (vec "pw-reserve f (+ head n) op)" "pw-reserve f (bit-and (+ head n) 65535) op)")
-        ;; Full-width packet lengths, overlapping operands, and schema/snapshot limits.
-        (vec "(u> len max)" "(> (sar (shl len 32) 32) max)")
-        (vec "(u> len max)" "(or (u> len max) (!= (bit-and (ptr-addr b) 3) 0))")
+        ;; Full-width packet lengths, overlapping operands, and schema/snapshot limits. The length ceilings now
+        ;; live in each parser (packet keeps amev's and the snapshot's); the mutants below sit on inputs whose
+        ;; verdicts they flip. amev and the snapshot mask a broken ceiling downstream, and AMMR has none (its
+        ;; maximum is vacuous), so the patch ceiling carries two mutants and the effect ceiling one, caught by
+        ;; the valid batch over it.
+        (vec "(u> len 4194304)" "(> (sar (shl len 32) 32) 4194304)")
+        (vec "(u> len 4194304)" "(or (u> len 4194304) (!= (bit-and (ptr-addr buf) 3) 0))")
+        (vec "(if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)\n          (u< len 16) (u> len 262144) (!= (ptr-load-u32 buf 0) 0x46454d41)\n          (!= (ptr-load-u32 buf 1) 1)) (return -1))" "(if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)\n          (u< len 16) (!= (ptr-load-u32 buf 0) 0x46454d41)\n          (!= (ptr-load-u32 buf 1) 1)) (return -1))")
+        ;; Each header check duplicated from the shared one: magic, version and length floor per parser. A removed
+        ;; check accepts the fault the new header-faults cases feed it; a narrowed version mask accepts a version
+        ;; right only in its low byte (and, for AMEF, other flags). AMMR has no ceiling (its maximum is vacuous);
+        ;; the effect ceiling carries one mutant, caught by the valid batch over it, and the patch ceiling two.
+        (vec "(if (or (ptr-null? buf) (u< len 20) (u> len 4194304) (!= (ptr-load-u32 buf 0) 0x50424d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))" "(if (or (ptr-null? buf) (u< len 20) (u> len 4194304)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))")
+        (vec "(!= (ptr-load-u32 buf 0) 0x50424d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)" "(!= (ptr-load-u32 buf 0) 0x50424d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 255) 1)")
+        (vec "(if (or (ptr-null? buf) (u< len 20) (u> len 4194304) (!= (ptr-load-u32 buf 0) 0x50424d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))" "(if (or (ptr-null? buf) (u> len 4194304) (!= (ptr-load-u32 buf 0) 0x50424d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))")
+        (vec "(if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)\n          (u< len 16) (u> len 262144) (!= (ptr-load-u32 buf 0) 0x46454d41)\n          (!= (ptr-load-u32 buf 1) 1)) (return -1))" "(if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)\n          (u< len 16) (u> len 262144)\n          (!= (ptr-load-u32 buf 1) 1)) (return -1))")
+        (vec "(!= (ptr-load-u32 buf 1) 1)" "(!= (bit-and (ptr-load-u32 buf 1) 255) 1)")
+        (vec "(if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)\n          (u< len 16) (u> len 262144) (!= (ptr-load-u32 buf 0) 0x46454d41)\n          (!= (ptr-load-u32 buf 1) 1)) (return -1))" "(if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)\n          (u> len 262144) (!= (ptr-load-u32 buf 0) 0x46454d41)\n          (!= (ptr-load-u32 buf 1) 1)) (return -1))")
+        (vec "(if (or (ptr-null? buf) (u< len 24) (!= (ptr-load-u32 buf 0) 0x524d4d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))" "(if (or (ptr-null? buf) (u< len 24)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))")
+        (vec "(!= (ptr-load-u32 buf 0) 0x524d4d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)" "(!= (ptr-load-u32 buf 0) 0x524d4d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 255) 1)")
+        (vec "(if (or (ptr-null? buf) (u< len 24) (!= (ptr-load-u32 buf 0) 0x524d4d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))" "(if (or (ptr-null? buf)\n          (!= (ptr-load-u32 buf 0) 0x524d4d41)\n          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))")
+        ;; Gaps main has too, closed where small: the high halves that a 64-bit
+        ;; record write and a measure reply write move, and the patch ceiling.
+        (vec "(arg0 i64 (bit-or (ptr-load-u32 r 4) (shl (ptr-load-u32 r 5) 32)))" "(arg0 i64 (ptr-load-u32 r 4))")
+        (vec "(ptr-put-u64! buf 0 (bit-or 0x1524d4d41 (shl (bit-and round 65535) 48)))" "(ptr-put-u64! buf 0 (bit-or 0x1524d4d42 (shl (bit-and round 65535) 48)))")
+        (vec "(if (or (ptr-null? buf) (u< cap 24)) (return -1))" "(if (or (ptr-null? buf) (u< cap 23)) (return -1))")
+        (vec "(u> len 4194304)" "(u> len 4194305)")
         (vec "(= (shr c 11) 27)" "(= (shr c 11) 26)")
         (vec "(> c 1114111)" "(> c 1114112)")
         (vec "(ptr-put-u32! buf 1 id)" "(ptr-put-u32! buf 1 (ptr-load-u32 r 1))")
-        (vec "    (let ((i i64 0))\n      (while (< i n)\n        (call-leaf wr8 (+ (+ (ptr-addr buf) 44) i) (call-leaf rd8 (+ s i)))\n        (set! i (+ i 1))))" "    (call-leaf copy (+ (ptr-addr buf) 44) s n)")
+        (vec "    (let-mv ((d (ptr u8 mut)) (from (ptr u8 mut))) (call-leaf p8 (+ (ptr-addr buf) 44) s 0 0)\n      (let ((i i64 0))\n        (while (< i n)\n          (ptr-put-u8! d i (ptr-load-u8 from i))\n          (set! i (+ i 1)))))" "    (call-leaf copy (+ (ptr-addr buf) 44) s n)")
         (vec "(ptr-put-u32! desc_len 0 n)" "(ptr-put-u32! desc_len 0 (ptr-load-u32 buf 4))")
         (vec "  (let* ((n i64 (ptr-load-u32 buf 3)) (rc i64 (call-leaf amef-records (+ (ptr-addr buf) 16) (+ (ptr-addr buf) len) n)))\n    (ptr-put-u32! code_epoch 0 (ptr-load-u32 buf 2))\n    (ptr-put-u32! count 0 n)\n    (return (call-leaf int rc))))"
              "  (let ((n i64 (ptr-load-u32 buf 3)))\n    (ptr-put-u32! code_epoch 0 (ptr-load-u32 buf 2))\n    (let ((rc i64 (call-leaf amef-records (+ (ptr-addr buf) 16) (+ (ptr-addr buf) len) n)))\n      (ptr-put-u32! count 0 n)\n      (return (call-leaf int rc)))))")
-        (vec "(ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))\n    (let ((n i64 (ptr-load-u32 buf 5)))"
-             "(let ((n i64 (ptr-load-u32 buf 5)))\n      (ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))")
+        (vec "  (ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))\n  (let ((n i64 (ptr-load-u32 buf 5)))"
+             "  (let ((n i64 (ptr-load-u32 buf 5)))\n    (ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))")
         (vec "(> n (+ start 64)) (+ start 64)" "(> n (+ start 65)) (+ start 65)")
         (vec "(> x 100000)" "(> x 100001)")
         (vec "(> x (- (- n p) 4))" "(> x (- (- n p) 3))")
