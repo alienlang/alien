@@ -1479,9 +1479,11 @@
          (sb (xa-cmod-sandbox-p cmod0))
          (no-inl (xa-air-m4b-no-inline-p cmod0 prof))
          (inline-p (and (xa-cmod-o2-p cmod0) (null no-inl) (null sb)))
+         ;; PTW preselects packed-vector writers and visits each reachable callee once. A module-size
+         ;; cutoff here would bypass that analysis and lose proofs when unrelated definitions are added.
          (wp-p (and (null sb) (fx>= n-f0 64)
                     (or (xa-air-wproof-module-proposals-p cmod0)
-                        (and (xa-cmod-o2-p cmod0) (null prof) (fx<= n-f0 2048) (xa-air-pwf-utbl-pvec-p (xa-cmod-utbl cmod0))))))
+                        (and (xa-cmod-o2-p cmod0) (null prof) (xa-air-pwf-utbl-pvec-p (xa-cmod-utbl cmod0))))))
          (par-fused-p (and (null sb) (fx>= n-f0 64) (null wp-p) (not (xa-pgo-active-p (xa-cmod-pgo cmod0))))))
     (cond
       (par-fused-p

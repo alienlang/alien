@@ -260,6 +260,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   can call without losing its proof that it owns a vector. That search stopped at 256 helpers per program, so new
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
+  On x86-64, the compiler also runs this analysis for packed-vector loops in modules above 2,048 functions with no
+  write-proof proposals. A reverse-call worklist replaces repeated full-module scans for single-value call summaries.
 - The database design points to the known problems of change streams and rejoins.
 - **A TCP Raft node that runs out of memory says so:** its ticker is an actor, and one that gets no memory ends before its first line. The
   node of `db.acr_raft_tcp` then stayed alive without elections or heartbeats, and printed nothing. It now ends with a message. A

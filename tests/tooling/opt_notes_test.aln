@@ -2274,7 +2274,7 @@
     (print "[PASS] 19. sandboxed macro definitions reach --fail-on-opt-fallback on ELF & object routes, clean ones still build")
     t))
 
-;; Helpers `ro<i>`..`ro<n-1>`, each a loop that calls the next one. Every helper calls itself, so none is inlined.
+;; Generate the first `n` helpers of a chain. Self recursion keeps each helper out of the AIR-H inline plan.
 (def- on-gen-ro-chain ((i i64) (n i64) (defs (list str))) -> str
   (if (fx>= i n)
     (bytes-concat (reverse defs))
@@ -2284,8 +2284,8 @@
                    "  (if (fx<= k 0) x (" nm " (fx+ 1 (ro" (str (fx+ i 1)) " x k)) (fx- k 1))))\n")
               defs)))))
 
-;; Program whose hot loop calls the first of `n` chained read-only helpers between two writes. The last helper of the
-;; chain is read-only too, or allocates a string when `alloc-p`.
+;; A hot loop calls a chain of `n + 1` helpers between two writes, with no W-proof proposals. The helpers are
+;; read-only except when `alloc-p` makes the final helper allocate a string.
 (def- on-ro-chain-src ((n i64) (alloc-p bool)) -> str
   (let ((last (cat "ro" (str n))))
     (cat (on-gen-ro-chain 0 n nil)
@@ -2303,11 +2303,13 @@
 ;; helper allocates, still reports `proof_killed`.
 (def- on-ro-chain-gate ((p str) (p-neg str) (n i64) (target str)) -> bool (!io !exec)
   (let* ((gate (list "./build/alien" "-O2" "--target" target "--check-only" "--opt-notes" "--json" "--fail-on-opt-fallback"
-                     "--opt-notes-pass" "pwf" "--file"))
+                     "--opt-notes-pass" "pwf" "--opt-notes-fn" "hot-chain" "--file"))
          (ok (on-exec (append gate (list p))))
          (neg (on-exec (append gate (list p-neg)))))
-    (on-assert (and (fx= (nth 0 ok) 0) (on-contains (nth 1 ok) "\"bailout_count\":0"))
-      (cat target ": " (str n) " read-only helpers must keep the proof: rc=" (str (nth 0 ok)) " out=" (nth 1 ok)))
+    (on-assert (and (fx= (nth 0 ok) 0) (on-contains (nth 1 ok) "\"targets\":[\"hot-chain\"]")
+                    (on-contains (nth 1 ok) (cat "\"checked_functions\":" (str (fx+ n 3)) ","))
+                    (on-contains (nth 1 ok) "\"bailout_count\":0"))
+      (cat target ": " (str (fx+ n 1)) " read-only helpers must keep the proof: rc=" (str (nth 0 ok)) " out=" (nth 1 ok)))
     (on-assert (and (fx= (nth 0 neg) 2) (on-contains (nth 1 neg) "\"reason_code\":\"proof_killed\""))
       (cat target ": an allocating helper must kill the proof: rc=" (str (nth 0 neg)) " out=" (nth 1 neg)))))
 
@@ -2319,10 +2321,11 @@
     (on-assert (and (fx= (nth 0 b) 0) (fx= (nth 0 r) 0) (equal (nth 1 r) want))
       (cat "ro chain value with " (str flags) ": rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 b) (nth 2 r)))))
 
-;; 20. A hot loop keeps its ownership proof across any number of read-only helpers. The search for them once stopped at
-;; 256 per module, so ten new helpers in `css_selector` cost `html5/fp-loop` its in-place writes.
+;; 20. Cross the old 256-callee search budget on x86-64 and AArch64, then the separate 2,048-function x86-64
+;; route cutoff. Both sizes must still reject a transitive call to an allocating helper.
 (def- test-ro-callee-closure ((td str)) -> bool (!io !fs !exec)
-  (let* ((n 320) (p (cat td "/ro_chain.aln")) (p-neg (cat td "/ro_chain_alloc.aln")) (want (cat (str (fx+ 8 n)) "\n")))
+  (let* ((n 320) (p (cat td "/ro_chain.aln")) (p-neg (cat td "/ro_chain_alloc.aln")) (want (cat (str (fx+ 8 n)) "\n"))
+         (large 2100) (lp (cat td "/ro_chain_large.aln")) (lp-neg (cat td "/ro_chain_large_alloc.aln")))
     (write-file p (on-ro-chain-src n nil))
     (write-file p-neg (on-ro-chain-src n t))
     (on-ro-chain-gate p p-neg n "x86-64-linux")
@@ -2330,7 +2333,11 @@
     (on-ro-chain-value p want (list "-O1"))
     (on-ro-chain-value p want (list "-O2"))
     (on-ro-chain-value p want (list "-O2" "--gc-size" "65536"))
-    (print "[PASS] 20. 320 chained read-only helpers -> 0 pwf fallbacks on x86-64 & AArch64, an allocating one -> exit 2")
+    (write-file lp (on-ro-chain-src large nil))
+    (write-file lp-neg (on-ro-chain-src large t))
+    (on-ro-chain-gate lp lp-neg large "x86-64-linux")
+    (on-ro-chain-value lp (cat (str (fx+ 8 large)) "\n") (list "-O2"))
+    (print "[PASS] 20. 321 read-only helpers on x86-64 & AArch64, 2,101 on x86-64: 0 PWF fallbacks; allocating controls exit 2")
     t))
 
 ;; Run all 20 H3 --opt-notes test suites in an isolated temp workspace.
