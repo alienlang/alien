@@ -804,11 +804,58 @@
                       (fx= (po/dict-int dk "K" mnf) 7)
                       (fx= (po/dict-int dk "Missing" mnf) mnf)))))))
 
+;; A classic-xref fixture with arbitrary /Info and object bodies, so header-only stream resolution is observable.
+(def- info-doc ((info str) (bs (list str))) -> str
+  (let* ((os (info-objs (append (list "<< /Type /Catalog /Pages 2 0 R >>" "<< /Type /Pages /Kids [] >>") bs) 1 nil))
+         (body (bytes-concat os)) (p (fx+ 9 (len body))))
+    (cat "%PDF-1.7\n" body "xref\n0 " (str (fx+ 1 (length os))) "\n0000000000 65535 f\r\n"
+         (bytes-concat (raw-offs os 9 nil)) "trailer << /Root 1 0 R " info " >>\nstartxref\n" (str p) "\n%%EOF\n")))
+
+;; Number fixture objects without changing their intentionally malformed bodies.
+(def- info-objs ((bs (list str)) (i i64) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc)
+    (info-objs (cdr bs) (fx+ i 1) (cons (cat (str i) " 0 obj\n" (car bs) "\nendobj\n") acc))))
+
+;; Compare complete metadata records, not just their count or re-encoding.
+(def- metadata-is? ((s str) (want (list (pair str str)))) -> bool
+  (match (rd/open s) ((r/Ok d) (equal (rd/metadata d) want)) (_ nil)))
+
+;; Pin field order, omission, first-key-wins, indirect values, and header-only /Info resolution.
+(def- metadata-checks () -> (list (? str))
+  (let* ((fields "/ModDate (m) /CreationDate (d) /Producer (p) /Creator (c) /Keywords (k) /Subject (s) /Author (a) /Title (t)")
+         (want (list (cons "Title" "t") (cons "Author" "a") (cons "Subject" "s") (cons "Keywords" "k")
+                     (cons "Creator" "c") (cons "Producer" "p") (cons "CreationDate" "d") (cons "ModDate" "m")))
+         (indirect "<< /Title 4 0 R /Author 5 0 R /Subject null /Keywords 7 /Creator /Name /Producer () /Title (last) >>"))
+    (list (chk "metadata resolves indirect Info once and preserves standard field order"
+               (metadata-is? (info-doc "/Info 3 0 R" (list (cat "<< " fields " >>"))) want))
+          (chk "metadata accepts direct Info and ignores unknown fields"
+               (metadata-is? (info-doc (cat "/Info << /Unknown (ignored) " fields " >>") nil) want))
+          (chk "metadata resolves Info reference chains and shared field objects"
+               (metadata-is? (info-doc "/Info 3 0 R" (list "4 0 R" "<< /Author 5 0 R /Title 5 0 R >>" "(shared)"))
+                             (list (cons "Title" "shared") (cons "Author" "shared"))))
+          (chk "metadata omits non-strings, keeps empty strings and first duplicate key"
+               (metadata-is? (info-doc "/Info 3 0 R" (list indirect "(first)" "6 0 R" "<FEFF0041>"))
+                             (list (cons "Title" "first") (cons "Author" "A") (cons "Producer" ""))))
+          (chk "metadata does not copy or validate Info stream payloads"
+               (metadata-is? (info-doc "/Info 3 0 R" (list (cat "<< " fields " /Length 999999 >>\nstream\nunterminated"))) want))
+          (chk "metadata missing, null, non-dictionary and failed Info all yield no fields"
+               (and (metadata-is? (info-doc "" nil) nil)
+                    (metadata-is? (info-doc "/Info null" nil) nil)
+                    (metadata-is? (info-doc "/Info 3 0 R" (list "(not a dict)")) nil)
+                    (metadata-is? (info-doc "/Info 3 0 R" (list "<< /Title (unfinished")) nil)
+                    (metadata-is? (info-doc "/Info 3 0 R" (list "3 0 R")) nil)))
+          (chk "metadata retains text decoding hex fallback"
+               (metadata-is? (info-doc "/Info 3 0 R" (list "<< /Title <7F> /Author <FEFF00420043> >>"))
+                             (list (cons "Title" "<7F>") (cons "Author" "BC"))))
+          (chk "metadata keeps the 16 MiB text-field refusal"
+               (metadata-is? (info-doc "/Info 3 0 R" (list (cat "<< /Title (" (rep "x" 16777217) ") /Author (ok) >>")))
+                             (list (cons "Author" "ok")))))))
+
 ;; Entry point: every check must pass.
 (def main () -> str
   (let* ((all (append (lexer-checks) (filter-checks) (enc-checks) (writer-checks) (misc-checks) (roundtrip-checks) (text-checks) (review1-checks)
                       (review1-text) (text-regress-checks) (swar-boundary-checks) (writer-serialization-checks)
-                      (reader-filter-hardening-checks)))
+                      (reader-filter-hardening-checks) (metadata-checks)))
          (bad (failures all nil)))
     (if (null bad) (cat "ALL_TESTS_PASSED checks=" (str (length all))) (cat "FAIL: " (string-join bad ", ")))))
 
