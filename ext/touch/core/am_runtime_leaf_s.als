@@ -10,7 +10,8 @@
   (let ((ones usize 0xffffffffffffffff))
     (return (if (= (shr ones 32) 0) (load-u32 s off) (load-u64 s off)))))
 
-;; Write the size_t or pointer at off.
+;; Write the size_t or pointer at off. No leaf here calls it, because the call costs more code than a store in place. The
+;; cases of slab_leaf_cases.als build their arenas with it, and --gc-sections drops it from the Wasm modules.
 (def- word-put ((s (slice u8 mut)) (off i64) (v i64)) -> i64
   (let ((ones usize 0xffffffffffffffff))
     (if (= (shr ones 32) 0) (put-u32! s off v) (put-u64! s off v))
@@ -26,10 +27,10 @@
     (set! p (- (- v tag) base))
     (if (u> p (- (len s) 8)) (return -1))
     ;; An empty string is only a header, which may end the slab, so a struct proves its payload before its count is read.
-    ;; The header names its arena, so there is nothing to search. A test of w folds away. Every load is in place,
-    ;; because calls slow a Wasm32 turn that rebuilds its State by 7% to 8%.
+    ;; The header names its arena, so there is nothing to search. A test of w folds away. Every load and store is in
+    ;; place, because calls slow a Wasm32 turn that rebuilds its State by 7% to 8%.
     (let* ((h i64 (load-u64 s p)) (n i64 (shr h 32)) (id i64 (bit-and (shr h 8) 255)) (table i64 (shr (+ id 1) 1))
-           (a i64 (+ (+ 96 (* w 4)) (* id (* w 4)))) (off i64 0) (used i64 0))
+           (a i64 (+ (+ 96 (* w 4)) (* id (* w 4)))) (off i64 0) (used i64 0) (to i64 0))
       (if (or (!= (bit-and h 255) tag) (= (bit-and (shr from id) 1) 0) (> id 5)) (return -1))
       (set! h (bit-and (shr h 16) 0xf1))
       (if (= id 5)
@@ -44,8 +45,8 @@
       (set! used (if (= a old) (+ 195080 (* w 70)) (+ a (* w 2))))
       (set! used (if (= w 8) (load-u64 s used) (load-u32 s used)))
       (if (or (u>= off used) (> (+ (+ off 8) n) used)
-              (!= n (cond ((= tag 2) n) ((= tag 3) (bit-and n -8)) ((= tag 4) (if (u< n 8) -1 (+ 8 (shl (load-u32 s (+ p 12)) 3))))
-                          ((= tag 6) 16) (t -1))))
+              (!= n (cond ((= tag 2) n) ((= tag 6) 16) ((= tag 3) (bit-and n -8))
+                          ((= tag 4) (if (u< n 8) -1 (+ 8 (shl (load-u32 s (+ p 12)) 3)))) (t -1))))
         (return -1))
       ;; Committed old objects stay in place in a minor step.
       (if (= a old) (return v))
@@ -58,28 +59,52 @@
           (set! nur old)
           (set! h (bit-or (bit-and h 1) 0xe0))))
       (set! used (load-u32 s a))
+      ;; d is the AmArena of the destination, checked once. It has 16 bytes on Wasm32, with more of the AmApp behind it.
+      (slice-sub d s nur 32)
+      (set! to (if (= w 8) (load-u64 d 0) (load-u32 d 0)))
       (if (= used 0)
         (let ((end i64 (bit-and (+ n 15) -8)) (i i64 8))
-          (set! off (if (= w 8) (load-u64 s (+ nur (* w 2))) (load-u32 s (+ nur (* w 2)))))
-          (if (> end (- (if (= w 8) (load-u64 s (+ nur w)) (load-u32 s (+ nur w))) off)) (return -7))
-          (if (= w 8) (put-u64! s (+ nur (* w 2)) (+ off end)) (set! i (+ i (call-leaf word-put s (+ nur (* w 2)) (+ off end)))))
+          (set! h (bit-or (bit-or tag (shl (load-u8 d (* w 3)) 8)) (bit-or (shl (+ h 16) 16) (shl n 32))))
+          (set! off (if (= w 8) (load-u64 d 16) (load-u32 d 8)))
+          (if (> end (- (if (= w 8) (load-u64 d 8) (load-u32 d 4)) off)) (return -7))
+          ;; The sum is at most cap, so 32 bits hold it on Wasm32. A forwarding word counts from 1 in units of 8 bytes, and
+          ;; only a slab of 32 GiB could overflow it.
+          (if (= w 8) (put-u64! d 16 (+ off end)) (put-u32! d 8 (bit-and (+ off end) 0xffffffff)))
           (set! used (+ (shr off 3) 1))
-          (put-u32! s a used)
-          (set! off (+ off (- (if (= w 8) (load-u64 s nur) (load-u32 s nur)) base)))
-          (set! id (load-u8 s (+ nur (* w 3))))
-          (put-u64! s off (bit-or (bit-or tag (shl id 8)) (bit-or (shl (+ h 16) 16) (shl n 32))))
+          (if (= w 8) (put-u32! s a (bit-and used 0xffffffff)) (put-u32! s a used))
+          (set! off (+ off (- to base)))
+          (put-u64! s off h)
           ;; Every allocator clears the bytes that pad a string.
           (while (< i end)
             (put-u64! s (+ off i) (load-u64 s (+ p i)))
             (set! i (+ i 8)))))
-      (return (+ (- (+ (if (= w 8) (load-u64 s nur) (load-u32 s nur)) (shl used 3)) 8) tag)))))
+      (return (+ (- (+ to (shl used 3)) 8) tag)))))
 
-;; Evacuate what the objects in the destination at a refer to, from the byte at to its moving end.
-(def- gc-scan ((s (slice u8 mut)) (base i64) (at i64) (a i64) (nur i64) (old i64) (from i64)) -> i64
-  (let ((ones usize 0xffffffffffffffff) (end i64 (+ a 8)) (to i64 (- (call-leaf word s a) base)))
-    (if (!= (shr ones 32) 0) (set! end (+ a 16)))
-    (set! at (+ at to))
-    (while (< at (+ to (call-leaf word s end)))
+;; Copy everything that root reaches, breadth first, to the empty nursery at nur and above the end of the old space at
+;; old. The nursery drains before the old space, whose objects only refer to the old space. The caller has cleared the
+;; forwarding words. Return 0 and write the new root, or return a status that leaves partial copies behind.
+(def am_rt_s_gc ((s (slice u8 mut)) (base i64) (root i64) (nur i64) (old i64) (from i64) (out (ptr i64 mut))) -> i64
+  (let* ((ones usize 0xffffffffffffffff) (a i64 nur) (used i64 (if (= (shr ones 32) 0) 8 16))
+         (mark i64 (call-leaf word s (+ old used))) (to i64 0) (at i64 0))
+    (if (u<= (- (bit-and root 7) 2) 4)
+      (progn
+        (set! root (call-leaf gc-evac s base root nur old from))
+        (if (or (= root -1) (= root -7)) (return root))))
+    (set! to (- (call-leaf word s nur) base))
+    (set! at to)
+    ;; Evacuate what the copies in the destination at a refer to, from the offset at to its moving end.
+    (while (= 0 0)
+      (if (>= at (+ to (call-leaf word s (+ a used))))
+        (progn
+          (if (= a old)
+            (progn
+              (ptr-put-i64! out 0 root)
+              (return 0)))
+          (set! a old)
+          (set! to (- (call-leaf word s a) base))
+          (set! at (+ to mark))
+          (set! from (+ from 64))
+          (continue)))
       (let* ((h i64 (load-u64 s at)) (i i64 (+ at (if (= (bit-and h 7) 4) 16 8))))
         (set! at (+ at (bit-and (+ (shr h 32) 15) -8)))
         (if (!= (bit-and h 7) 2)
@@ -93,28 +118,15 @@
             (set! i (+ i 8))))))
     (return 0)))
 
-;; Copy everything that root reaches, breadth first, to the empty nursery at nur and above the end of the old space at
-;; old. The nursery drains before the old space, whose objects only refer to the old space. The caller has cleared the
-;; forwarding words. Return 0 and write the new root, or return a status that leaves partial copies behind.
-(def am_rt_s_gc ((s (slice u8 mut)) (base i64) (root i64) (nur i64) (old i64) (from i64) (out (ptr i64 mut))) -> i64
-  (let* ((ones usize 0xffffffffffffffff) (rc i64 0) (at i64 (call-leaf word s (+ old (if (= (shr ones 32) 0) 8 16)))))
-    (if (u<= (- (bit-and root 7) 2) 4)
-      (progn
-        (set! root (call-leaf gc-evac s base root nur old from))
-        (if (or (= root -1) (= root -7)) (return root))))
-    (set! rc (call-leaf gc-scan s base 0 nur nur old from))
-    (if (= rc 0) (set! rc (call-leaf gc-scan s base at old nur old (+ from 64))))
-    (if (= rc 0) (ptr-put-i64! out 0 root))
-    (return rc)))
-
 ;; Check that every size of an AmSlabConfig lies between its least useful value and its limit. A release build skips the
-;; reload buffer. The entry limit is free, because it must stay below the slot count.
+;; reload buffer. The entry limit is free, because it must stay below the slot count. The first constant has the least
+;; values of the first eight sizes, a byte for each.
 (def am_rt_s_slab_valid ((cfg (ptr u32)) (limit (ptr u32)) (dev i64)) -> i64
   (if (ptr-null? cfg) (return 0))
   (let ((i i64 0))
     (while (< i 17)
       (let ((v i64 (ptr-load-u32 cfg i))
-            (low i64 (cond ((= i 4) 20) ((= i 5) 16) ((= i 6) 208) ((= i 7) 44) ((= i 12) 80) (t 1))))
+            (low i64 (cond ((< i 8) (bit-and (shr 0x2cd0101401010101 (shl i 3)) 255)) ((= i 12) 80) (t 1))))
         (if (and (or (!= i 11) (!= dev 0)) (or (< v low) (and (!= i 9) (> v (ptr-load-u32 limit i)))))
           (return 0)))
       (set! i (+ i 1)))
@@ -127,39 +139,30 @@
 ;; 0 to 5 arenas, 6 to 19 pointers from patch_buf to mcache_pool, 20 vm_regs, and per code slot 21 and 25 bc, 22 and 26
 ;; consts, 23 and 27 strs, 24 and 28 str_arena. A row is a byte: 5 bits of config field and 3 of unit, where 1 rounds
 ;; down to a multiple of 8, 2 also halves that, 3 counts AmVals, 4 cache entries, and 5 is the register file.
+;; The constant of n has the bytes per unit. An arena is 4 words, a pointer 1, and the second code slot is 64 bytes and 14
+;; words behind the first.
 (def am_rt_s_slab_plan ((s (slice u8 mut)) (base i64) (cfg (ptr u32)) (size i64) (skip i64)) -> i64
-  (let ((ones usize 0xffffffffffffffff)
-        (w i64 4)
-        (i i64 0)
-        (off i64 (bit-and (+ size 63) -64)))
+  (let ((ones usize 0xffffffffffffffff) (w i64 4) (i i64 0) (off i64 (bit-and (+ size 63) -64)))
     (if (!= (shr ones 32) 0) (set! w 8))
     (while (< i 29)
       (let* ((row i64 (bit-and (shr (cond ((< i 8) 0x0504030202010100) ((< i 16) 0x2f2f422120070606) ((< i 24) 0x6e6d0ca00a880b10)
-                                          (t 0x0f6e6d0c0f)) (shl (bit-and i 7) 3)) 255))
+                                          (t 0x0f6e6d0c0f)) (shl i 3)) 255))
              (unit i64 (shr row 5))
-             (n i64 (ptr-load-u32 cfg (bit-and row 31)))
-             (at i64 (cond ((< i 6) (+ 96 (* (* w 4) (+ i 1)))) ((< i 20) (+ 96 (* w (+ i 22)))) ((= i 20) (+ 20600 (* w 42)))
-                           (t (+ (+ 192656 (* w 42))
-                                 (+ (* (shr (- i 21) 2) (+ 64 (* w 14)))
-                                    (if (= (bit-and i 3) 1) (+ 16 (* w 4)) (+ 64 (* w (+ 7 (bit-and (- i 21) 3)))))))))))
+             (n i64 (ptr-load-u32 cfg (bit-and row 31))))
         (if (u<= (- unit 1) 1) (set! n (shl (shr n 3) (- 4 unit))))
-        (if (= unit 3) (set! n (shl n 3)))
-        (if (= unit 4) (set! n (* n 40)))
         (if (= unit 5) (set! n 131584))
+        (set! n (* n (bit-and (shr 0x12808010101 (shl unit 3)) 255)))
         (if (= (bit-and (shr skip i) 1) 0)
           (progn
             (if (not (slice-null? s))
-              (progn
-                (set! row (call-leaf word-put s at (+ base off)))
+              (let ((at i64 (+ (* w (if (< i 6) (* i 4) (+ i 18)))
+                             (cond ((< i 20) (+ 96 (* w 4))) ((= i 20) (+ 20600 (* w 4)))
+                                   (t (+ (+ (+ 192672 (* w 7)) (if (< i 25) 0 (+ 64 (* w 10)))) (if (= (bit-and i 3) 1) 0 (+ 48 (* w 3)))))))))
+                (if (= w 8) (put-u64! s at (+ base off)) (put-u32! s at (+ base off)))
                 (if (or (< i 6) (= i 24) (= i 28))
                   (progn
-                    (set! row (call-leaf word-put s (+ at w) n))
-                    (put-u8! s
-                      (+ at (* w 3))
-                      (cond
-                        ((< i 5) i)
-                        ((= i 5) 6)
-                        (t 5)))))))
+                    (if (= w 8) (put-u64! s (+ at 8) n) (put-u32! s (+ at 4) n))
+                    (put-u8! s (+ at (* w 3)) (cond ((< i 5) i) ((= i 5) 6) (t 5)))))))
             (set! off (bit-and (+ (+ off n) 63) -64)))))
       (set! i (+ i 1)))
     (return off)))
