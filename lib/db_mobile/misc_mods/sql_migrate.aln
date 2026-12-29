@@ -78,10 +78,10 @@
       (let* ((st (car steps))
              (v (migrationstep-version st)))
         (cond
-          ((or (fx<= v 0) (fx<= (len (migrationstep-name st)) 0) (null (migrationstep-ops st)))
-           (MigBadPlan))
-          ((fx<= v prev) (MigNonMonotonic))
-          (t (validate-plan-loop (cdr steps) v))))))
+          ((or (fx= (len (migrationstep-name st)) 0) (null (migrationstep-ops st))) (MigBadPlan))
+          ((fx> v prev) (validate-plan-loop (cdr steps) v))
+          ((fx<= v 0) (MigBadPlan))
+          (t (MigNonMonotonic))))))
 
   ;; Validate a declarative schema migration plan (returns Ok t or Err MigErr).
   (def migrate-validate-plan ((steps (list MigrationStep))) -> (res/Result bool MigErr)
@@ -103,13 +103,14 @@
 
   ;; Compare the limits that survive a schema encode/decode round trip.
   (def- same-column-limits-p ((a val/ColLimit) (b val/ColLimit)) -> bool
-    (and (eq (val/collimit-has-max-bytes a) (val/collimit-has-max-bytes b))
-         (eq (val/collimit-has-int-range a) (val/collimit-has-int-range b))
-         (or (not (val/collimit-has-max-bytes a))
-             (fx= (val/collimit-max-bytes a) (val/collimit-max-bytes b)))
-         (or (not (val/collimit-has-int-range a))
-             (and (fx= (val/collimit-min-int a) (val/collimit-min-int b))
-                  (fx= (val/collimit-max-int a) (val/collimit-max-int b))))))
+    (let ((has-bytes (val/collimit-has-max-bytes a)))
+      (and (eq has-bytes (val/collimit-has-max-bytes b))
+           (or (not has-bytes) (fx= (val/collimit-max-bytes a) (val/collimit-max-bytes b)))
+           (let ((has-range (val/collimit-has-int-range a)))
+             (and (eq has-range (val/collimit-has-int-range b))
+                  (or (not has-range)
+                      (and (fx= (val/collimit-min-int a) (val/collimit-min-int b))
+                           (fx= (val/collimit-max-int a) (val/collimit-max-int b)))))))))
 
   ;; Find a stable column ID in the validated table and compare its persisted definition.
   (def- applied-column-p ((cols (list dbt/ColDef)) (ids (vec i64)) (limits (vec val/ColLimit))
@@ -205,21 +206,21 @@
   ;; Check the pending intervals and any partially applied step before staging migrations.
   (def- start-resumable-plan ((eng en/Engine) (steps (list MigrationStep)) (prev i64) (free-bytes i64))
       -> (res/Result MigPlanOutcome MigErr)
-    (if (null steps)
-      (apply-plan-loop eng nil free-bytes 0 nil t)
-      (let* ((snap (en/engine-pub-snap eng)) (cur-ver (en/dbsnap-schema-version snap))
-             (step (car steps)) (step-ver (migrationstep-version step)))
-        (if (fx<= step-ver cur-ver)
-          ;; Published steps are deliberately not inspected for interval continuity.
-          (start-resumable-plan eng (cdr steps) step-ver free-bytes)
-          (let ((start-ver (step-start-version step)))
-            (if (or (fx< start-ver prev) (fx< cur-ver start-ver) (fx> step-ver (dbt/DB-U60-MAX))
-                    (not (pending-steps-contiguous-p (cdr steps) step-ver)))
-              (res/Err (MigBadPlan))
-              (let ((ops (skip-applied-ops snap (migrationstep-ops step) (fx- cur-ver start-ver))))
-                (if (null ops)
-                  (res/Err (MigBadPlan))
-                  (apply-step-ops eng ops step-ver (cdr steps) free-bytes 0 nil t)))))))))
+    (let* ((snap (en/engine-pub-snap eng)) (cur-ver (en/dbsnap-schema-version snap)))
+      (if (null steps)
+        (res/Ok (MigPlanComplete (make-migplanresult eng 0 cur-ver nil)))
+        (let* ((step (car steps)) (step-ver (migrationstep-version step)))
+          (if (fx<= step-ver cur-ver)
+            ;; Published steps are deliberately not inspected for interval continuity.
+            (start-resumable-plan eng (cdr steps) step-ver free-bytes)
+            (let ((start-ver (step-start-version step)))
+              (if (or (fx< start-ver prev) (fx< cur-ver start-ver) (fx> step-ver (dbt/DB-U60-MAX))
+                      (not (pending-steps-contiguous-p (cdr steps) step-ver)))
+                (res/Err (MigBadPlan))
+                (let ((ops (skip-applied-ops snap (migrationstep-ops step) (fx- cur-ver start-ver))))
+                  (if (null ops)
+                    (res/Err (MigBadPlan))
+                    (apply-step-ops eng ops step-ver (cdr steps) free-bytes 0 nil t))))))))))
 
   ;; Apply pending operations without I/O. Save returned WAL frames before adopting the engine.
   ;; On MigPlanCheckpointNeeded, publish a checkpoint and retry with the same plan.
@@ -474,18 +475,20 @@
 
   ;; True iff byte c is valid SQL identifier/number character (`A-Z`, `a-z`, `0-9`, `_`, `.`, `-`).
   (def- ident-ch-p ((c i64)) -> bool
-    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
-        (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 46) (fx= c 45)))
+    (let ((u (fxand c 223)))
+      (or (and (fx>= u 65) (fx<= u 90))
+          (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 46) (fx= c 45))))
 
-  ;; Scan quoted string literal `'...'` starting after opening quote at `i`, supporting SQL `''` escapes (tail-rec).
-  (def- scan-qstr ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair (? str) i64)
-    (cond
-      ((fx>= i n) (cons nil i))
-      ((fx= (byte s i) 39)
-       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 39))
-         (scan-qstr s (fx+ i 2) n (strbuf-push-byte! sb 39))
-         (cons (strbuf-to-str sb) (fx+ i 1))))
-      (t (scan-qstr s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+  ;; Decode a quoted token after its first doubled quote.
+  (def- scan-qstr ((s str) (i i64) (n i64) (sb !strbuf)) -> (values (? str) i64)
+    (if (fx>= i n)
+      (values nil n)
+      (let ((c (byte s i)) (next (fx+ i 1)))
+        (cond
+          ((not (fx= c 39)) (scan-qstr s next n (strbuf-push-byte! sb c)))
+          ((and (fx< next n) (fx= (byte s next) 39))
+           (scan-qstr s (fx+ next 1) n (strbuf-push-byte! sb c)))
+          (t (values (strbuf-to-str sb) next))))))
 
   ;; Scan identifier/number run from `i` while `ident-ch-p` holds (tail-rec).
   (def- scan-ident ((s str) (i i64) (n i64)) -> i64
@@ -499,16 +502,22 @@
         (cond
           ((_cu/ws? c) (tok-sql s next n acc))
           ((fx= c 39)
-           (let* ((pr (scan-qstr s next n (strbuf-push-byte! (strbuf-new 16) 39))) (qs (car pr)))
-             (if (null qs) (res/Err (SqlParseErr)) (tok-sql s (cdr pr) n (cons qs acc)))))
-          ((or (fx= c 44) (fx= c 40) (fx= c 41) (fx= c 42) (fx= c 59))
-           (tok-sql s next n (cons (sub s i next) acc)))
-          ((or (fx= c 61) (fx= c 60) (fx= c 62) (fx= c 33))
-           (let* ((c2 (if (fx< next n) (byte s next) 0))
-                  (end (if (or (fx= c2 61) (fx= c2 62)) (fx+ next 1) next)))
-             (tok-sql s end n (cons (sub s i end) acc))))
+           (let* ((end (if (and (fx< next n) (fx= (byte s next) 39)) next (bytes-find-byte s next 39)))
+                  (after (fx+ end 1)))
+             (cond
+               ((fx< end 0) (res/Err (SqlParseErr)))
+               ((and (fx< after n) (fx= (byte s after) 39))
+                (bind (qs pos) (scan-qstr s (fx+ after 1) n (strbuf-push-slice! (strbuf-new 16) s i after))
+                  (if (null qs) (res/Err (SqlParseErr)) (tok-sql s pos n (cons qs acc)))))
+               (t (tok-sql s after n (cons (sub s i end) acc))))))
           ((ident-ch-p c)
            (let ((end (scan-ident s next n)))
+             (tok-sql s end n (cons (sub s i end) acc))))
+          ((or (fx= c 44) (fx= c 59) (and (fx>= c 40) (fx<= c 42)))
+           (tok-sql s next n (cons (sub s i next) acc)))
+          ((or (and (fx>= c 60) (fx<= c 62)) (fx= c 33))
+           (let* ((c2 (if (fx< next n) (byte s next) 0))
+                  (end (if (or (fx= c2 61) (fx= c2 62)) (fx+ next 1) next)))
              (tok-sql s end n (cons (sub s i end) acc))))
           (t (res/Err (SqlParseErr)))))))
 
@@ -662,9 +671,17 @@
            (merge-rows (cdr a) b ocol desc (cons (car a) acc))
            (merge-rows a (cdr b) ocol desc (cons (car b) acc)))))))
 
-  ;; Bottom-up O(n log n) merge sort for row tuples on `ocol`.
-  (def- rows-to-runs ((rs (list (vec dbt/DbVal))) (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
-    (if (null rs) (reverse acc) (rows-to-runs (cdr rs) (cons (list (car rs)) acc))))
+  ;; Build the first sorted runs two rows at a time, keeping ties in input order.
+  (def- rows-to-runs ((rs (list (vec dbt/DbVal))) (ocol i64) (desc bool)
+                      (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+    (cond
+      ((null rs) (reverse acc))
+      ((null (cdr rs)) (reverse (cons rs acc)))
+      (t
+       (let* ((a (car rs)) (b (car (cdr rs)))
+              (c (dbt/dbval-compare (vec-ref a ocol) (vec-ref b ocol)))
+              (take-a (if desc (fx>= c 0) (fx<= c 0))))
+         (rows-to-runs (cdr (cdr rs)) ocol desc (cons (if take-a (list a b) (list b a)) acc))))))
 
   ;; Pairwise merge of sorted row runs (tail-rec).
   (def- merge-row-pairs ((runs (list (list (vec dbt/DbVal)))) (ocol i64) (desc bool)
@@ -884,16 +901,14 @@
   (def- proj-labels ((ps (list (pair str (pair i64 i64)))) (acc (list str))) -> (list str)
     (if (null ps) (reverse acc) (proj-labels (cdr ps) (cons (car (car ps)) acc))))
 
-  ;; True iff any parsed SELECT projection item is the wildcard `*` (agg-code -1).
-  (def- projs-has-star-p ((ps (list (pair str (pair i64 i64))))) -> bool
-    (cond
-      ((null ps) nil)
-      ((fx< (car (cdr (car ps))) 0) t)
-      (t (projs-has-star-p (cdr ps)))))
-
-  ;; Extract plain column indices from parsed projections (tail-rec).
+  ;; Collect plain column indices in SELECT order, rejecting a mixed wildcard.
   (def- proj-plain-cidxs ((ps (list (pair str (pair i64 i64)))) (acc (list i64))) -> (list i64)
-    (if (null ps) (reverse acc) (proj-plain-cidxs (cdr ps) (cons (cdr (cdr (car ps))) acc))))
+    (if (null ps)
+      (reverse acc)
+      (let ((kind-col (cdr (car ps))))
+        (if (fx< (car kind-col) 0)
+          nil
+          (proj-plain-cidxs (cdr ps) (cons (cdr kind-col) acc))))))
 
   ;; Match only the ORDER BY expression prefix, even when the remaining clauses are long.
   (def- parse-order-key ((ts (list str))) -> (values str (list str))
@@ -930,7 +945,7 @@
                  (let* ((desc (and (not (null after-key)) (sql-keyword-p (car after-key) "DESC")))
                         (tail (if (or desc (and (not (null after-key)) (sql-keyword-p (car after-key) "ASC")))
                                 (cdr after-key) after-key)))
-                   (finish-order-limit tail out-cols (sort-row-runs (rows-to-runs rows nil) ocol desc) 0))))))))
+                   (finish-order-limit tail out-cols (sort-row-runs (rows-to-runs rows ocol desc nil) ocol desc) 0))))))))
       (let* ((limited (and (not (null rest)) (sql-keyword-p (car rest) "LIMIT")))
              (args (if limited (cdr rest) rest)))
         (if (and limited (null args))
@@ -1027,14 +1042,14 @@
                            (with-ok gpr (parse-group-cols (cdr (cdr rest2)) cols nil 0)
                              (finish-grouped rows1 projs (car gpr) aggs (cdr gpr) nil)))
                           ((not (null aggs)) (finish-grouped rows1 projs nil aggs rest2 t))
-                          ((and (fx= (len projs) 1) (fx= (car (cdr (car projs))) -1))
+                          ((and (not (null projs)) (null (cdr projs)) (fx= (car (cdr (car projs))) -1))
                            (finish-order-limit rest2 cols rows1 2))
-                          ((projs-has-star-p projs) (res/Err (SqlBadExpr)))
                           (t
-                           (let* ((cidxs (proj-plain-cidxs projs nil))
-                                  (out-rows (proj-rows rows1 cidxs (len cidxs) nil))
-                                  (out-cols (proj-labels projs nil)))
-                             (finish-order-limit rest2 out-cols out-rows 1)))))))))))))))
+                           (let ((cidxs (proj-plain-cidxs projs nil)))
+                             (if (null cidxs)
+                               (res/Err (SqlBadExpr))
+                               (finish-order-limit rest2 (proj-labels projs nil)
+                                                   (proj-rows rows1 cidxs (len cidxs) nil) 1))))))))))))))))
 
   ;; Parse and execute a declarative SQL SELECT query (with optional INNER JOIN, WHERE, multi-col GROUP BY,
   ;; COUNT/SUM/MIN/MAX aggregates, ORDER BY, LIMIT) directly over an immutable AlienDB Mobile snapshot `snap`.
