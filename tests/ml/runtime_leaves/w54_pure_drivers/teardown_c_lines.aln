@@ -1,0 +1,62 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_c_lines.aln -- The C that the teardown probes in
+;;; m18_w8d_*_helpers.aln need while they are still C: names for the streams, the counters of the scripted driver, and
+;;; its functions, which teardown_script.aln defines. The driver reads the counters by name.
+
+(module w54_pure_drivers.teardown_c_lines
+  (export c-lines shared-tail-lines shared-tail-links)
+
+  (def c-lines () -> (list str)
+    (list
+      "#undef calloc"
+      "#undef free"
+      "void *calloc(size_t n, size_t size);"
+      "void free(void *p);"
+      "#include <assert.h>"
+      "enum { SESSION = 1, TARGET, OTHER, SHARED, LANE, UP, DOWN, LAST, USER1, USER2, USER3, STREAMS };"
+      "#define STREAM(i) ((CUstream)(uintptr_t)(i))"
+      "static int64_t rpc_ms;"
+      "static void (*rpc_tick)(void);"
+      "static void (*probe_on_calloc)(void *, size_t, size_t);"
+      "static void (*probe_on_free)(void *);"
+      "static int ready[STREAMS], delay[STREAMS], launches[STREAMS], polls[STREAMS];"
+      "static int releases, early, destroyed_early, abort_mask, stream_destroys, h3_ev_ready;"
+      "static int g_r6_sync_cnt, g_r6_destroy_cnt, g_r6_abort_cnt;"
+      "static RtDmaCapCtl *h3_cap_ctl;"
+      "RtState *rpc_session(RtCudaStreamsState *ss, char *reply, int groups, int cap);"
+      "char *wire(RtState *st, const char *cmd);"
+      "int expect_wire(RtState *st, const char *cmd, const char *route);"
+      "int launch_rpc(RtState *st, int sid, int pg, int ms, const char *verb, const char *route);"
+      "int enqueue(CUstream s);"
+      "CUresult rpc_query(CUstream s), rpc_drop(CUstream s), rpc_count_sync(CUstream s);"
+      "CUresult h3_ev_query(CUevent e);"
+      "CUresult rpc_kernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,"
+      "                    unsigned bz, unsigned shared, CUstream s, void **params, void **extra);"
+      "ncclResult_t rpc_abort(ncclComm_t c), rpc_close(ncclComm_t c), stub_nccl_destroy_cnt(ncclComm_t c);"
+      "ncclResult_t rpc_barrier(const void *src, void *dst, size_t n, ncclDataType_t t, ncclComm_t c,"
+      "                         CUstream s);"
+      "CUresult stub_r6_alloc_ok(CUdeviceptr *p, size_t n);"
+      "CUresult stub_r6_htod_ok(CUdeviceptr d, const void *s, size_t n, CUstream st);"))
+
+  ;; The shared-tail probes name a C function or variable NAME of the unit c_NAME. These lines follow the C probes,
+  ;; which define some of them.
+  (def shared-tail-lines () -> (list str)
+    (append
+      (list "#define TAIL(name) extern __typeof__(name) c_##name __attribute__((alias(#name)));"
+            "#define TAIL_TLS(name) extern _Thread_local __typeof__(name) c_##name __attribute__((alias(#name)));")
+      (append (aliases "TAIL_TLS" '("g_wire_st" "g_rt_reg_owner" "g_rt_teardown_deadline_ms"))
+              (aliases "TAIL"
+                '("rpc_ms" "releases" "stream_destroys" "abort_mask" "g_r6_abort_cnt" "g_r6_destroy_cnt" "g_nccl"
+                  "g_nccl_p2p" "g_nccl_comm_stream_active" "g_dist_groups" "g_fallback" "g_detached" "g_dma_cap"
+                  "g_fx" "g_kvx" "rt_make_handle" "rt_fallback_bits" "rt_session_scratch_free" "rt_dma_ar_async"
+                  "rt_ep8t_alltoallv" "rt_kvx_cleanup" "rt_kvx_p2p" "rt_kvx_try_dispatch" "rt_kvx_wait_stream"
+                  "rt_mig_cleanup" "rt_mig_nccl_xfer" "rt_streams_lane_allreduce_range" "caller_stream" "cap_coll"
+                  "cap_finish" "cap_reduce" "co_begin" "co_end" "co_inst" "co_e_free" "co_g_free" "h4_d2d"
+                  "mr_fail_launch")))))
+  (def- aliases ((kind str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat kind "(" (car names) ")") (aliases kind (cdr names)))))
+
+  ;; Link flags that do the same for the functions that teardown_script.aln and probe_clock.als define.
+  (def shared-tail-links () -> (list str)
+    (links '("wire" "expect_wire" "rpc_session" "rpc_abort" "stub_nccl_destroy_cnt" "probe_free")))
+  (def- links ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-Wl,--defsym=c_" (car names) "=" (car names)) (links (cdr names))))))

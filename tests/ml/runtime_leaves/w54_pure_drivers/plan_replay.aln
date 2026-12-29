@@ -1,0 +1,405 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/plan_replay.aln -- Replays of a captured plan through the runtime's own
+;;; functions: audits of kernel launches, handles that must be live, writes that alias an input, and teardown with a
+;;; counting driver.
+
+(module w54_pure_drivers.plan_replay
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.plan_slots)
+  (export test-kernel-launch! test-mixed-alias! test-alias-batches! test-detach-overflow! test-teardown!)
+
+  ;; Driver calls of a teardown.
+  (def- cells () -> list '((frees 1) (execs 1) (events 1) (joins 1)))
+
+  ;;; Kernel launches.
+
+  (def- arg ((kl int) (i i64)) -> int !ffi (addr kl RtPlanKernelLaunch.args i))
+  (def- tensor-arg? ((a int)) -> bool !ffi (not (fx= (rd a RtPlanKernelArg.arg_kind) 3)))
+
+  ;; Random arguments: tensors (kinds 1 and 2) by handle or register, and 64-bit scalars (kind 3) around 2^32.
+  (def- launch! ((kl int) (hs int)) -> i64 !ffi
+    (fill! kl 0 (const RtPlanKernelLaunch.size))
+    (wr! kl RtPlanKernelLaunch.checked (bool->bit (fx= (pick 4) 0)) RtPlanKernelLaunch.nargs (pick 49))
+    (let ((n (rd kl RtPlanKernelLaunch.nargs)))
+      (each (i 0 n)
+        (let ((a (arg kl i)))
+          (wr! a RtPlanKernelArg.arg_kind (fx+ (pick 3) 1) RtPlanKernelArg.writes_ext (bool->bit (fx= (pick 30) 0)))
+          (ref! (addr a RtPlanKernelArg.ref) (if (fx= (pick 3) 0) (enum REF_REG) (enum REF_HANDLE)) 0
+                (ffi-read-u64 hs (fx* 8 i)))
+          (if (not (tensor-arg? a))
+            (wr! a RtPlanKernelArg.scalar.val.u64 (if (coin) (rnd) (if (coin) 4294967296 4294967295))))))
+      n))
+
+  ;; Models: whether an argument from i on writes an external tensor, whether every handle up to the first dead one is
+  ;; live (which stamps them), and the scalars that need 64 bits.
+  (def- writes-external? ((kl int) (i i64) (n i64)) -> bool !ffi
+    (and (fx< i n) (or (fx= (rd (arg kl i) RtPlanKernelArg.writes_ext) 1) (writes-external? kl (fx+ i 1) n))))
+  (def- live? ((rs int) (kl int) (i i64) (n i64)) -> bool !ffi
+    (or (fx= i n)
+        (let ((a (arg kl i)))
+          (and (or (not (tensor-arg? a)) (not (fx= (rd a RtPlanKernelArg.ref.kind) (enum REF_HANDLE)))
+                   (not (= (call "rt_lookup_handle" rs (rd a RtPlanKernelArg.ref.handle)) 0)))
+               (live? rs kl (fx+ i 1) n)))))
+  (def- wide-scalars ((kl int) (i i64) (n i64)) -> (list int) !ffi
+    (if (fx= i n) nil
+      (let* ((a (arg kl i)) (v (rd a RtPlanKernelArg.scalar.val.u64)) (rest (wide-scalars kl (fx+ i 1) n)))
+        (if (and (not (tensor-arg? a)) (>= v 4294967296)) (cons v rest) rest))))
+
+  ;; Audit mode 0 asks whether a graph can hold the launch, 1 whether it writes external memory, 3 for its wide scalars.
+  (def test-kernel-launch! ((st int) (rs int)) -> bool !ffi
+    (let* ((size (const RtPlanKernelLaunch.size)) (kl (record RtPlanKernelLaunch))
+           (op (record RtPlanOp RtPlanOp.kind (enum POP_KERNEL_LAUNCH) RtPlanOp.klaunch kl))
+           (pl (record RtCompiledPlan RtCompiledPlan.ops op RtCompiledPlan.n_ops 1)))
+      (each (_it 0 6000)
+        (with-bufs ((hs 384) (got 384))
+          (slots! st hs 48)
+          (slots-copy! rs st)
+          (let* ((n (launch! kl hs)) (writes (writes-external? kl 0 n)) (scalars (wide-scalars kl 0 n))
+                 (audit (lambda ((len i64) (out int) (on i64) (mode i64) (epoch i64)) -> int
+                          (call "w10a_b_klaunch_audit" kl len out on mode epoch))))
+            (chk (= (audit size 0 0 0 0) (bool->bit (and (fx= (rd kl RtPlanKernelLaunch.checked) 0) (not writes))))
+                 "klaunch cgraph_safe parity")
+            (chk (= (audit size 0 0 1 0) (bool->bit writes)) "klaunch mutates_ext parity")
+            (chk (eq (call "rt_plan_ref_handles_live" st pl) (live? rs kl 0 n)) "klaunch ref_handles_live parity")
+            (slots-same! st rs "klaunch epoch stamps")
+            (chk (= (audit size got 384 3 0) (length scalars)) "klaunch scalar count")
+            (chk (words= got scalars) "klaunch scalars parity")
+            (chk (= (audit (fx- size 1) 0 0 0 0) -1) "klaunch short launch")
+            (chk (= (audit size got 383 3 0) -1) "klaunch short output")
+            (chk (= (audit size (slot st 0) (slots-len) 2 1) -1) "klaunch retired mode")
+            (chk (= (audit size 0 0 4 0) -1) "klaunch bad mode")
+            (wr! kl RtPlanKernelLaunch.nargs (if (coin) 49 -1))
+            (chk (= (audit size got 384 1 0) -1) "klaunch hostile nargs")
+            (chk (not (call "rt_plan_ref_handles_live" st pl)) "replay rejects hostile nargs")
+            (slots-same! st rs "invalid count before stamping"))))
+      (check-stamps! st pl kl)
+      (release pl op kl)))
+
+  ;; Tensors in the last three slots, the middle one stale or an optimizer state: the check stamps up to the failure and
+  ;; stops there. Epoch 0 stamps 1.
+  (def- check-stamps! ((st int) (pl int) (kl int)) -> bool !ffi
+    (let ((last (fx- (const RtState.slots.len) 1)))
+      (wr! kl RtPlanKernelLaunch.nargs 3)
+      (each (opt 0 2)
+        (wr! st RtState.comp_epoch (if (fx= opt 1) 0 97))
+        (each (j 0 3)
+          (let ((s (slot st (fx- last j))) (a (arg kl j)))
+            (fill! s 0 (const RtSlot.size))
+            (wr! s RtSlot.gen (if (and (fx= j 1) (fx= opt 0)) 4 3) RtSlot.in_use 1 RtSlot.is_cuda 1
+                 RtSlot.is_optim_state (if (fx= j 1) opt 0))
+            (fill! a 0 (const RtPlanKernelArg.size))
+            (wr! a RtPlanKernelArg.arg_kind (if (fx= j 0) 2 1))
+            (ref! (addr a RtPlanKernelArg.ref) (enum REF_HANDLE) 0 (call "rt_make_handle" (fx- last j) 3))))
+        (chk (not (call "rt_plan_ref_handles_live" st pl)) "reject stale or optimizer tensor")
+        (chk (= (rd (slot st last) RtSlot.last_use_epoch) (if (fx= opt 1) 1 97)) "stamp before failure")
+        (chk (= (rd (slot st (fx- last 1)) RtSlot.last_use_epoch) opt) "stamp optimizer but not stale")
+        (chk (= (rd (slot st (fx- last 2)) RtSlot.last_use_epoch) 0) "stop on first failure"))
+      (fill! (slot st (fx- last 2)) 0 (fx* 3 (const RtSlot.size)))))
+
+  ;;; Writes that alias an input.
+
+  ;; Operation kinds and how many tensors each entry of the operation has.
+  (def- multi-kinds () -> (list (pair i64 i64))
+    (list (cons (enum POP_ADAMW_MULTI) 4) (cons (enum POP_ADAMW_AMP_MULTI) 5) (cons (enum POP_EMB_BAG_BWD_MULTI) 5)
+          (cons (enum POP_EMB_BAG_MULTI) 5) (cons (enum POP_RWAD_MULTI) 3) (cons (enum POP_MUON_GNS_MULTI) 4)
+          (cons (enum POP_GRAD_NORM_MULTI) 1)))
+  (def- adamw? ((kind i64)) -> bool
+    (or (fx= kind (enum POP_ADAMW_MULTI)) (fx= kind (enum POP_ADAMW_AMP_MULTI)) (fx= kind (enum POP_MUON_GNS_MULTI))))
+
+  ;; Whether tensor p of an operation is written; p is -1 for its state.
+  (def- written? ((kind i64) (am int) (p i64)) -> bool !ffi
+    (let* ((adamw (adamw? kind)) (rwad (fx= kind (enum POP_RWAD_MULTI)))
+           (j (fxmod p (cond (rwad 3) ((and adamw (fx= (rd am RtPlanAdamwMulti.is_amp) 0)) 4) (t 5)))))
+      (cond ((fx< p 0) (or adamw (fx= kind (enum POP_GRAD_NORM_MULTI))))
+            (adamw (or (not (fx= j 1)) (not (fx= (fxand (rd am RtPlanAdamwMulti.flags) (macro "RT_OPTIM_F_ZERO_GRAD"))
+                                                 0))))
+            (rwad (not (fx= j 1)))
+            (t (fx= j 4)))))
+
+  ;; Scalar model of the alias check from tensor p of operation i on. It looks up every written handle, which stamps it,
+  ;; and stops after a batch of 64 writes that has a hit. nw counts the writes.
+  (def- alias? ((rs int) (pl int) (target int) (i i64) (p i64) (nw i64) (hit bool)) -> bool !ffi
+    (if (fx= i (rd pl RtCompiledPlan.n_ops)) hit
+      (let* ((op (+ (rd pl RtCompiledPlan.ops) (fx* i (const RtPlanOp.size)))) (kind (rd op RtPlanOp.kind))
+             (am (rd op RtPlanOp.adamw_multi)))
+        (if (fx>= p (if (fx= kind (enum POP_GRAD_NORM_MULTI)) 0 (rd am RtPlanAdamwMulti.nrefs)))
+          (alias? rs pl target (fx+ i 1) -1 nw hit)
+          (let* ((r (if (fx< p 0) (addr am RtPlanAdamwMulti.state_ref)
+                        (+ (rd am RtPlanAdamwMulti.refs) (fx* p (const RtPlanRef.size)))))
+                 (s (cond ((not (and (written? kind am p) (fx= (rd r RtPlanRef.kind) (enum REF_HANDLE)))) 0)
+                          ((fx< p 0) (call "rt_lookup_any" rs (rd r RtPlanRef.handle)))
+                          (t (call "rt_lookup_handle" rs (rd r RtPlanRef.handle)))))
+                 (nw (if (= s 0) nw (fx+ nw 1))) (hit (or hit (= s target))))
+            (or (and hit (not (= s 0)) (fx= (fxmod nw 64) 0)) (alias? rs pl target i (fx+ p 1) nw hit)))))))
+
+  (def test-mixed-alias! ((st int) (rs int)) -> bool (!ffi !dyn)
+    (let* ((ops (zalloc (fx* 7 (const RtPlanOp.size)))) (ams (zalloc (fx* 7 (const RtPlanAdamwMulti.size))))
+           (ref-size (const RtPlanRef.size))
+           (pl (record RtCompiledPlan RtCompiledPlan.ops ops RtCompiledPlan.cg_mutates_ext 1)))
+      (with-bufs ((refs (fx* 1050 ref-size)) (hs 1208) (in 8))
+        (each (_it 0 3000)
+          (slots! st hs 151)
+          (slots-copy! rs st)
+          (wr! pl RtCompiledPlan.n_ops (fx+ 1 (pick 7)))
+          (each (i 0 (rd pl RtCompiledPlan.n_ops))
+            (let* ((op (+ ops (fx* i (const RtPlanOp.size)))) (am (+ ams (fx* i (const RtPlanAdamwMulti.size))))
+                   (which (pick 7)) (k (pick 31))
+                   (kind (nth which (multi-kinds))) (n (fx* k (cdr kind))) (rs (+ refs (fx* i (fx* 150 ref-size))))
+                   (handle (lambda ((j i64)) -> int (ffi-read-u64 hs (fx* 8 j)))))
+              (wr! op RtPlanOp.kind (car kind) RtPlanOp.adamw_multi am)
+              (fill! am 0 (const RtPlanAdamwMulti.size))
+              (wr! am RtPlanAdamwMulti.k k RtPlanAdamwMulti.nrefs n RtPlanAdamwMulti.refs rs
+                   RtPlanAdamwMulti.is_amp (bool->bit (fx= which 1))
+                      RtPlanAdamwMulti.flags (pick 128))
+              (ref! (addr am RtPlanAdamwMulti.state_ref) (if (fx= (pick 4) 0) (enum REF_REG) (enum REF_HANDLE)) 0
+                    (handle n))
+              (each (j 0 n)
+                (let ((kind (if (fx= (pick 5) 0) (enum REF_INPUT) (enum REF_HANDLE))))
+                     (ref! (+ rs (fx* j ref-size)) kind 0 (handle (pick 151)))))))
+          (let ((target (fx+ 1 (pick 63))))
+            (ffi-write-u64 in 0 (slot st target))
+            (chk (eq (call "rt_plan_input_aliases_update" st pl in 1) (alias? rs pl (slot rs target) 0 -1 0 nil))
+                 "mixed write parity")
+            (slots-same! st rs "mixed epoch stamps"))))
+      (release ops ams pl)))
+
+  ;;; Batches. The check stamps through the end of the first batch of 64 writes that overlaps an input, not through the
+  ;;; end of the operation. 129 live slots hold 8 bytes each, 16 apart; 65 external inputs lie far away, except for the
+  ;;; first.
+
+  (struct Batch (st int) (pl int) (ops int) (ams int) (refs int) (ext int) (in int))
+
+  (def- batch-op ((b Batch) (i i64)) -> int (+ (batch-ops b) (fx* i (const RtPlanOp.size))))
+  (def- batch-am ((b Batch) (i i64)) -> int (+ (batch-ams b) (fx* i (const RtPlanAdamwMulti.size))))
+  (def- batch-ref ((b Batch) (i i64)) -> int (+ (batch-refs b) (fx* i (const RtPlanRef.size))))
+  (def- slot-ref! ((p int) (i i64)) -> bool !ffi (ref! p (enum REF_HANDLE) 0 (call "rt_make_handle" i 1)))
+
+  ;; Operation i writes slot i + 1 as its state. In mode 1 the first 57 operations only read; mode 2 has a row-wise
+  ;; AdaGrad of 32 entries after 63 writes, and modes 3 to 5 have an AdamW after 63, 64 or 65 operations that only read.
+  (def- lay-out! ((b Batch) (mode i64) (prefix i64)) -> bool !ffi
+    (each (i 0 129)
+      (let ((s (slot (batch-st b) (fx+ i 1))) (op (batch-op b i)) (am (batch-am b i)))
+        (fill! s 0 (const RtSlot.size))
+        (wr! s RtSlot.in_use 1 RtSlot.is_cuda 1 RtSlot.gen 1 RtSlot.dev_ptr (dev (fx* 16 (fx+ i 1))) RtSlot.nbytes 8)
+        (wr! op RtPlanOp.kind (if (fx< i prefix) (enum POP_GRAD_FINITE_INIT) (enum POP_GRAD_NORM_MULTI))
+             RtPlanOp.adamw_multi am)
+        (slot-ref! (addr op RtPlanOp.refs 0) (fx+ i 1))
+        (slot-ref! (addr am RtPlanAdamwMulti.state_ref) (fx+ i 1))
+        (wr! am RtPlanAdamwMulti.k 1 RtPlanAdamwMulti.nrefs 1 RtPlanAdamwMulti.refs (batch-refs b))
+        (if (and (fx>= i 63) (fx< i 127))
+          (let ((j (fx- i 63))) (slot-ref! (batch-ref b (fx+ (fx* 3 (fx/ j 2)) (fx* 2 (fxmod j 2)))) (fx+ i 1))))))
+    (if (fx= mode 2)
+      (progn
+        (wr! (batch-op b 63) RtPlanOp.kind (enum POP_RWAD_MULTI))
+        (wr! (batch-am b 63) RtPlanAdamwMulti.nrefs 96 RtPlanAdamwMulti.k 32)
+        (wr! (batch-op b 64) RtPlanOp.adamw_multi (batch-am b 127))
+        (wr! (batch-op b 65) RtPlanOp.adamw_multi (batch-am b 128))))
+    (if (fx>= mode 3)
+      (progn
+        (wr! (batch-op b prefix) RtPlanOp.kind (enum POP_ADAMW_MULTI))
+        (wr! (batch-am b prefix) RtPlanAdamwMulti.nrefs 4)
+        (each (j 0 4) (slot-ref! (batch-ref b j) (nth j (list (fx+ prefix 2) 129 (fx+ prefix 3) (fx+ prefix 4)))))
+        (each (i (fx+ prefix 1) 126) (wr! (batch-op b i) RtPlanOp.adamw_multi (batch-am b (fx+ i 3))))))
+    t)
+
+  (def- aliases? ((b Batch) (in int) (n i64)) -> bool !ffi
+    (call "rt_plan_input_aliases_update" (batch-st b) (batch-pl b) in n))
+  (def- stamp ((b Batch) (i i64)) -> int !ffi (rd (slot (batch-st b) i) RtSlot.last_use_epoch))
+
+  ;; Moves the first input over write `hit` of `writes`, or in between for 0, and checks the answer and which slots were
+  ;; stamped.
+  (def- check-hit! ((b Batch) (prefix i64) (writes i64) (hit i64)) -> bool !ffi
+    (let ((epoch (if (fx= (fxmod hit 2) 1) 0 17)) (end (if (fx= hit 0) writes (fx* 64 (fx/ (fx+ hit 63) 64)))))
+      (wr! (batch-st b) RtState.comp_epoch epoch)
+      (each (i 1 (fx+ writes 1)) (wr! (slot (batch-st b) i) RtSlot.last_use_epoch 0))
+      (wr! (batch-ext b) RtSlot.dev_ptr (dev (if (fx= hit 0) 24 (fx+ (fx* 16 hit) 7))))
+      (chk (eq (aliases? b (batch-in b) (nth (fxmod hit 3) '(16 1 65))) (not (fx= hit 0))) "alias decision")
+      (each (i 1 (fx+ writes 1))
+        (chk (= (stamp b i) (cond ((or (fx<= i prefix) (fx> i end)) 0) ((fx= epoch 0) 1) (t 17)))
+             "cross-op batch epoch"))))
+
+  (def test-alias-batches! ((st int)) -> bool !ffi
+    (let* ((ops (zalloc (fx* 130 (const RtPlanOp.size)))) (ams (zalloc (fx* 130 (const RtPlanAdamwMulti.size))))
+           (pl (record RtCompiledPlan RtCompiledPlan.ops ops RtCompiledPlan.cg_mutates_ext 1))
+           (size (const RtSlot.size))
+           (b (make-batch st pl ops ams (zalloc (fx* 96 (const RtPlanRef.size))) (zalloc (fx* 65 size)) (alloc 520))))
+      (each (j 0 65)
+        (let ((e (+ (batch-ext b) (fx* j size))))
+          (ffi-write-u64 (batch-in b) (fx* 8 j) e)
+          (wr! e RtSlot.is_cuda 1 RtSlot.nbytes 4 RtSlot.dev_ptr (dev (fx+ 100000 (fx* 16 j))))))
+      (each (mode 0 6)
+        (let ((prefix (cond ((fx>= mode 3) (fx+ 60 mode)) ((fx= mode 1) 57) (t 0))))
+          (lay-out! b mode prefix)
+          (each (c (if (fx>= mode 2) 6 0) 7)
+            (let ((writes (nth c '(1 63 64 65 127 128 129))))
+              (wr! pl RtCompiledPlan.n_ops (cond ((fx>= mode 3) 126) ((fx= mode 2) 66) (t writes)))
+              (each (hit 0 (fx+ writes 1)) (check-hit! b prefix writes hit))))))
+      (check-refusals! b)
+      (check-optimizer! b)
+      (release ops ams pl (batch-refs b) (batch-ext b) (batch-in b))))
+
+  ;; A plan that can't be read counts as one that aliases, and a short tuple is found before anything is stamped.
+  (def- check-refusals! ((b Batch)) -> bool !ffi
+    (let ((op (batch-op b 0)) (am (batch-am b 0)) (in (batch-in b)))
+      (chk (aliases? b in (fx+ (const RtCompiledPlan.cg_in_bufs.len) 1)) "alias input cap")
+      (wr! (batch-pl b) RtCompiledPlan.n_ops 1)
+      (wr! op RtPlanOp.kind (enum POP_GRAD_NORM_MULTI))
+      (wr! (batch-ext b) RtSlot.dev_ptr (dev 24))
+      (wr! am RtPlanAdamwMulti.k 65536)
+      (chk (aliases? b in 1) "state-only k cap")
+      (wr! am RtPlanAdamwMulti.k 1 RtPlanAdamwMulti.refs 0)
+      (chk (aliases? b in 1) "missing gradient refs")
+      (wr! op RtPlanOp.kind (enum POP_ADAMW_MULTI))
+      (wr! am RtPlanAdamwMulti.nrefs 4)
+      (chk (aliases? b in 1) "missing tensor refs")
+      (wr! am RtPlanAdamwMulti.refs (batch-refs b) RtPlanAdamwMulti.nrefs 3)
+      (wr! (slot (batch-st b) 1) RtSlot.last_use_epoch 0)
+      (chk (aliases? b in 1) "short tuple")
+      (chk (= (stamp b 1) 0) "short tuple before stamp")
+      (wr! am RtPlanAdamwMulti.nrefs -1)
+      (chk (aliases? b in 1) "negative ref count")
+      (wr! am RtPlanAdamwMulti.nrefs 2147483647 RtPlanAdamwMulti.k 2147483647)
+      (chk (aliases? b in 1) "hostile tensor k")
+      (wr! am RtPlanAdamwMulti.k -1)
+      (chk (aliases? b in 1) "negative tensor k")))
+
+  ;; An optimizer state in the last slot with the largest generation: a stale handle doesn't stamp, a live one as a
+  ;; tensor stamps but is no write, and the same one as the state of the operation is a write.
+  (def- check-optimizer! ((b Batch)) -> bool !ffi
+    (let* ((st (batch-st b)) (index (fx- (const RtState.slots.len) 1)) (last (slot st index)) (am (batch-am b 0)))
+      (fill! last 0 (const RtSlot.size))
+      (wr! last RtSlot.in_use 1 RtSlot.is_cuda 1 RtSlot.is_optim_state 1 RtSlot.gen (ref "RT_HANDLE_GEN_MASK"))
+      (wr! st RtState.comp_epoch 0)
+      (wr! am RtPlanAdamwMulti.k 1 RtPlanAdamwMulti.nrefs 4)
+      (with-bufs ((in 8))
+        (ffi-write-u64 in 0 last)
+        (let ((h (call "rt_slot_handle" st last)) (first (batch-ref b 0)))
+          (ref! first (enum REF_HANDLE) 0 (u64-or h 9223372036854775808))
+          (chk (not (aliases? b in 1)) "stale generation")
+          (chk (= (stamp b index) 0) "stale generation isn't stamped")
+          (wr! first RtPlanRef.handle h)
+          (chk (not (aliases? b in 1)) "optimizer tensor")
+          (chk (= (stamp b index) 1) "optimizer tensor is stamped")
+          (ref! (addr am RtPlanAdamwMulti.state_ref) (enum REF_HANDLE) 0 h)
+          (wr! st RtState.comp_epoch 97)
+          (chk (aliases? b in 1) "optimizer state")
+          (chk (= (stamp b index) 97) "optimizer state is stamped")))
+      (fill! last 0 (const RtSlot.size))))
+
+  ;;; Detach and teardown.
+
+  ;; Two outputs share a register while the scratch table is full: one buffer goes to the plan, and both handles are
+  ;; freed.
+  (def test-detach-overflow! ((st int)) -> bool !ffi
+    (let ((pl (record RtCompiledPlan RtCompiledPlan.cg_n_scratch (const RtCompiledPlan.cg_scratch_bufs.len)))
+          (ps (record RtPlanScratch))
+          (regs (zalloc 8)) (h1 (call "rt_make_handle" 1 1)) (h2 (call "rt_make_handle" 2 1)))
+      (with-bufs ((work 128))
+        (let ((detach (lambda ((mode i64)) -> int
+                        (call "w10a_b_cg_detach_io" regs 8 ps (const RtPlanScratch.size) work 128 (pair64 2 2) mode))))
+          (wr! ps (RtPlanScratch.run_reg_h 0) h1 (RtPlanScratch.run_reg_h 1) h2)
+          (each (i 1 3)
+            (fill! (slot st i) 0 (const RtSlot.size))
+            (wr! (slot st i) RtSlot.in_use 1 RtSlot.gen 1 RtSlot.is_cuda 1 RtSlot.dev_ptr (dev (fx+ 31 i))
+                 RtSlot.alloc_bytes 4))
+          (chk (= (detach 0) 1) "overflow pack")
+          (chk (= (call "w6e_pl_cg_apply_detach" (slot st 0) (slots-len) pl (plan-len) work 128) 1) "overflow applied")
+          (chk (= (detach 1) 5) "overflow unpack")))
+      (chk (and (= (rd (addr pl RtCompiledPlan.cg_out_bufs 0) RtPlanCgBuf.dev_ptr) (dev 32))
+                (= (rd (addr pl RtCompiledPlan.cg_out_bufs 1) RtPlanCgBuf.dev_ptr) 0)
+                (fx= (rd pl RtCompiledPlan.cg_out_src 1) 0))
+           "single duplicate owner")
+      (chk (and (= (rd (slot st 1) RtSlot.dev_ptr) 0) (= (rd (slot st 2) RtSlot.dev_ptr) (dev 33)))
+           "overflow slot retains allocation")
+      (chk (and (= (rd ps RtPlanScratch.run_reg_h 0) 0) (= (rd ps RtPlanScratch.run_reg_h 1) 0)
+                (= (rd ps RtPlanScratch.run_free_regs 0) h1) (= (rd ps RtPlanScratch.run_free_regs 1) h2))
+           "overflow frees both")
+      (release pl ps regs)))
+
+  ;; Driver calls: buffers are freed once and in order, after the graph and its event, and a join fails.
+  (on-call on-free ((p int))
+    (chk (= p (dev (fx+ 1000 (count frees)))) "free unique owned buffers in order")
+    (bump! frees)
+    0)
+  (on-call on-exec-destroy ((e int))
+    (chk (and (= e 11) (= (g frees) 0)) "exec before buffers")
+    (bump! execs)
+    0)
+  (on-call on-event-destroy ((e int))
+    (chk (and (= e 12) (= (g frees) 0)) "event before buffers")
+    (bump! events)
+    0)
+  (on-call on-event-wait ((e int))
+    (chk (= e 12) "join event")
+    (bump! joins)
+    1)
+
+  ;; Tears plans down in 5 sessions: a clean one, a poisoned one, two in a capture, and one whose join fails. In each,
+  ;; one of the three buffer counts is negative or too large, or none (bad 0).
+  (def test-teardown! () -> bool !ffi
+    (let ((st (record RtState RtState.is_cuda 1 RtState.cu.loaded 1)) (pl (record RtCompiledPlan)))
+      (on! st RtState.cu.cuMemFree_v2 on-free RtState.cu.cuGraphExecDestroy on-exec-destroy
+           RtState.cu.cuEventDestroy_v2 on-event-destroy
+              RtState.cu.cuEventSynchronize on-event-wait)
+      (each (mode 0 5) (each (bad 0 7) (captured! st pl mode bad) (check-teardown! st pl mode bad)))
+      (release pl st)))
+
+  ;; A captured plan that owns buffers 1000 to 1259 and borrows one.
+  (def- captured! ((st int) (pl int) (mode i64) (bad i64)) -> bool !ffi
+    (let ((entries (lambda ((low i64) (max i64) (n i64)) -> i64
+                           (cond ((fx= bad low) -1) ((fx= bad (fx+ low 1)) (fx+ max 1)) (t n))))
+          (in-flight (if (fx= mode 0) 0 1)))
+      (g! frees 0 execs 0 events 0 joins 0)
+      (wr! st RtState.plan_async_lost 0 RtState.poisoned (bool->bit (fx= mode 1))
+           RtState.cu.is_capturing (bool->bit (fx= mode 2))
+              RtState.cu.capture_stuck (bool->bit (fx= mode 3)))
+      (wr! pl RtCompiledPlan.cg_captured 1)
+      (call "rt_plan_cg_set_exec" st pl 11)
+      (wr! pl RtCompiledPlan.cg_async_ev 12 RtCompiledPlan.cg_async_ev_recorded in-flight
+           RtCompiledPlan.cg_async_pending in-flight
+              RtCompiledPlan.cg_async_stream 13 RtCompiledPlan.cg_async_epoch 42
+              RtCompiledPlan.cg_n_in (entries 1 (const RtCompiledPlan.cg_in_bufs.len) 1)
+              RtCompiledPlan.cg_n_out (entries 3 (const RtCompiledPlan.cg_out_bufs.len) 2)
+              RtCompiledPlan.cg_n_scratch (entries 5 (const RtCompiledPlan.cg_scratch_bufs.len) 257))
+      (wr! (addr pl RtCompiledPlan.cg_in_bufs 0) RtPlanCgBuf.dev_ptr (dev 1000))
+      (wr! (addr pl RtCompiledPlan.cg_out_bufs 0) RtPlanCgBuf.dev_ptr (dev 1001) RtPlanCgBuf.alloc_bytes 64)
+      (wr! (addr pl RtCompiledPlan.cg_out_bufs 1) RtPlanCgBuf.dev_ptr (dev 99))
+      (each (i 0 257) (wr! (addr pl RtCompiledPlan.cg_scratch_bufs i) RtPlanCgBuf.dev_ptr (dev (fx+ 1002 i))))
+      (wr! pl RtCompiledPlan.cg_arena_dev (dev 1259) RtCompiledPlan.cg_arena_bytes 64
+           RtCompiledPlan.cg_arena_raw_bytes 128
+              RtCompiledPlan.cg_arena_slots 2 RtCompiledPlan.cg_arena_off (zalloc 16) RtCompiledPlan.cg_arena_nbytes
+              (zalloc 16)
+              RtCompiledPlan.cg_arena_dtype (zalloc 8))
+      (chk (call "rt_plan_cg_reserve_quarantine" pl 262) "reserve quarantine")))
+
+  (def- check-teardown! ((st int) (pl int) (mode i64) (bad i64)) -> bool !ffi
+    (let ((clean (and (fx= bad 0) (fx= mode 0))) (start (call "rt_cublas_stuck_handle_count")))
+      (chk (eq (call "rt_plan_cg_destroy" st pl) clean) "teardown fails closed")
+      (chk (fx= (rd st RtState.poisoned) (bool->bit (or (fx> bad 0) (fx= mode 1) (fx= mode 4))))
+           "collection or join failure poisons")
+      (chk (and (fx= (rd st RtState.plan_async_lost) (if (fx= mode 0) 0 1)) (= (g joins) (if (fx= mode 4) 1 0)))
+           "lost async replay")
+      (chk (and (= (rd pl RtCompiledPlan.cg_exec) 0) (fx= (rd pl RtCompiledPlan.cg_captured) 0)
+                (= (rd st RtState.live_plan_cgraph_count) 0)
+                (= (rd pl RtCompiledPlan.cg_qchunk) 0))
+           "exec reset")
+      (chk (and (= (rd pl RtCompiledPlan.cg_async_ev) 0) (fx= (rd pl RtCompiledPlan.cg_async_ev_recorded) 0)
+                (fx= (rd pl RtCompiledPlan.cg_async_pending) 0) (= (rd pl RtCompiledPlan.cg_async_stream) 0)
+                (= (rd pl RtCompiledPlan.cg_async_epoch) 0))
+           "async reset")
+      (chk (and (fx= (rd pl RtCompiledPlan.cg_n_in) 0) (fx= (rd pl RtCompiledPlan.cg_n_out) 0)
+                (fx= (rd pl RtCompiledPlan.cg_n_scratch) 0)
+                (= (rd (addr pl RtCompiledPlan.cg_scratch_bufs 256) RtPlanCgBuf.dev_ptr) 0))
+           "buffer reset")
+      (chk (and (= (rd pl RtCompiledPlan.cg_arena_dev) 0) (= (rd pl RtCompiledPlan.cg_arena_bytes) 0)
+                (= (rd pl RtCompiledPlan.cg_arena_raw_bytes) 0)
+                (fx= (rd pl RtCompiledPlan.cg_arena_slots) 0) (= (rd pl RtCompiledPlan.cg_arena_off) 0)
+                (= (rd pl RtCompiledPlan.cg_arena_nbytes) 0)
+                (= (rd pl RtCompiledPlan.cg_arena_dtype) 0))
+           "arena reset")
+      (if (and (fx> mode 0) (fx= bad 0))
+        (progn (chk (= (call "rt_cublas_stuck_handle_count") (+ start 262)) "quarantine both chunks")
+               (chk (= (call "rt_cublas_stuck_handle_at" (+ start 261)) (dev 1259)) "arena quarantined")))
+      (wr! st RtState.cu.is_capturing 0 RtState.cu.capture_stuck 0 RtState.poisoned 0)
+      (chk (call "rt_plan_cg_destroy" st pl) "empty destroy after reset")
+      (chk (and (= (g frees) (if clean 260 0)) (= (g execs) (bool->bit clean)) (= (g events) (bool->bit clean)))
+           "no quarantined or repeated frees"))))

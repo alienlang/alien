@@ -1,0 +1,265 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_channels.aln -- Teardown of the three shared-memory channels of a
+;;; group: the DMA channel with its worker and checkpoint half, the capture channel, and the host reduction channel.
+;;; Buffers, streams and mappings go only when the channel is idle, and a channel that doesn't get idle in time stays
+;;; mapped.
+
+(module w54_pure_drivers.teardown_channels
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (export test-channels!)
+
+  (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+  (extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-sleep "probe_sleep" ((ts c-ptr) (rest c-ptr)) -> i32)
+
+  ;; Driver calls: events synchronized; device and host buffers, registrations, streams, events and modules released;
+  ;; those of them too early; whether the stop flags were ever missing while the driver was asked; whether unregistering
+  ;; fails; and the control block of the DMA channel.
+  (def- cells () -> list
+    '((ev-syncs 1) (mem-frees 1) (host-frees 1) (unregs 1) (stream-dels 1) (event-dels 1) (module-dels 1) (too-early 1)
+      (no-stop 1) (unreg-fails 1)
+      (dma-ctl 1)))
+  (def- in? ((k sym) (ks (list sym))) -> bool (not (null (member k ks))))
+  (def- bit ((b bool)) -> i64 (if b 1 0))
+  (def- driver-error () -> i64 999)
+
+  ;;; Driver. Streams UP to USER3 belong to channels; one whose time is -999 fails to answer.
+
+  (def- quiet-from? ((i i64)) -> bool !ffi (or (fx= i 12)
+                                               (and (or (fx= (var ready i) 0) (done? i)) (quiet-from? (fx+ i 1)))))
+  (def- event-done? () -> bool !ffi (and (fx>= (var h3_ev_ready) 0) (>= (clock) (fx+ 1000 (var h3_ev_ready)))))
+  (def- channels-idle? () -> bool !ffi (and (or (fx= (var h3_ev_ready) 0) (event-done?)) (quiet-from? (stream up))))
+  (on-call on-channel-query ((s int))
+    (let ((i (small s)))
+      (chk (fx< i 12) "unknown stream")
+      (if (fx>= i (stream up)) (note-stops!) t)
+      (cond ((fx= (var ready i) -999) (driver-error)) ((done? i) (success)) (t (not-ready)))))
+  (def on-event-query ((_e int)) -> i64 (!io !ffi !try)
+    (driver-call (note-stops!) (cond ((fx= (var h3_ev_ready) -999) (driver-error)) ((event-done?) (success))
+                                     (t (not-ready)))))
+  (export-c "h3_ev_query" on-event-query ((e c-ptr)) -> i32)
+
+  ;; Every flag that a peer or a kernel may wait for must be released before the driver is asked.
+  (def- released () -> int 9223372036854775807)
+  (def- note-stops! () -> bool !ffi
+    (let ((dma (g dma-ctl)) (cap (ld-u64 (ref "&h3_cap_ctl") 0)))
+      (if (or (= dma 0)
+              (and (= (rd dma RtDmaCtl.cp_dkv_rdy 0) (released))
+                   (= (ld-u64 (addr dma RtDmaCtl.cp_dkv_dn 0) 0) (released))
+                   (= (ld-u64 (addr dma RtDmaCtl.cp_dkv_dn 1) 0) (released)) (= (rd dma RtDmaCtl.ag_up 0) (released))
+                   (= (rd dma RtDmaCtl.ag_dn 0) (released)) (= (rd dma RtDmaCtl.rs_go_up 0) (released))
+                   (= (rd dma RtDmaCtl.rs_go_dn 0) (released))))
+        t
+        (g! no-stop 1))
+      (if (or (= cap 0) (fx= (rd cap RtDmaCapCtl.abort_flag) (macro "RT_DMA_CAP_STOP"))) t (g! no-stop 1))))
+
+  (def- in-time! () -> i64 !ffi (if (channels-idle?) 0 (bump! too-early)))
+  (on-call on-event-sync ((_e int)) (bump! ev-syncs) (with-bufs ((ts 16)) (words! ts '(0 180000000)) (c-sleep ts 0)) 0)
+  (on-call on-failed-sync ((_s int)) (inc! g_r6_sync_cnt) (driver-error))
+  (on-call on-mem-free ((_p int)) (in-time!) (bump! mem-frees) 0)
+  (on-call on-host-free ((_p int)) (in-time!) (bump! host-frees) 0)
+  (on-call on-unregister ((_p int)) (in-time!) (bump! unregs) (if (= (g unreg-fails) 1) (driver-error) 0))
+  (on-call on-stream-delete ((s int)) (if (= s (stream target)) 0 (progn (in-time!) (bump! stream-dels))) 0)
+  (on-call on-event-delete ((_e int)) (in-time!) (bump! event-dels) 0)
+  (on-call on-module-unload ((_m int)) (in-time!) (bump! module-dels) 0)
+
+  (def- osg () -> int !ffi (ref "&g_osg"))
+  (def- dma-size () -> i64 (const RtDmaCtl.size))
+  (def- cap-size () -> i64 (const RtDmaCapCtl.size))
+  (def- map! ((n i64)) -> int !ffi
+    (let ((p (c-mmap 0 n (macro "PROT_READ | PROT_WRITE") (macro "MAP_PRIVATE | MAP_ANONYMOUS") -1 0)))
+      (chk (< p 18446744073709551615) "mmap")
+      p))
+  (def- unmap! ((p int) (n i64)) -> bool !ffi (chk (fx= (c-munmap p n) 0) "munmap"))
+  (def- mapped-zero? ((p int) (n i64)) -> bool !ffi (fx= (ld-u8 p (fx- n 1)) 0))
+  (def- reset-channels! () -> bool !ffi
+    (g! ev-syncs 0 mem-frees 0 host-frees 0 unregs 0 stream-dels 0 event-dels 0 module-dels 0 too-early 0 no-stop 0
+        unreg-fails 0 dma-ctl 0)
+    (st-u64 (ref "&h3_cap_ctl") 0 0)
+    (var! h3_ev_ready 0))
+
+  ;;; Channels, all ready.
+
+  ;; The worker of dma-ok and dma-worker-stuck has a job that no peer will ever start.
+  (def- open-dma! ((k sym) (st int) (map int) (cp-map int)) -> bool !ffi
+    (let ((c (ref "g_dma")))
+      (wr! c RtDmaChan.state (enum RT_DMA_READY) RtDmaChan.st st RtDmaChan.W 2 RtDmaChan.rank 0 RtDmaChan.node -1
+           RtDmaChan.map map
+             RtDmaChan.bytes (dma-size) RtDmaChan.reg 1 RtDmaChan.cp_state (enum RT_DMA_READY) RtDmaChan.cp_map cp-map
+             RtDmaChan.cp_bytes 4096
+             RtDmaChan.cp_reg 1 RtDmaChan.s_cp_up (stream up) RtDmaChan.s_ag_up (stream down) RtDmaChan.scratch
+             (dev 4369) RtDmaChan.stage 8738)
+      (g! dma-ctl map)
+      (case k
+        ((dma-stuck dma-worker-stuck) (var! (ready (stream down)) 180))
+        (dma-cp-stuck (var! (ready (stream up)) 180))
+        (dma-ok (var! (ready (stream up)) 15 (ready (stream down)) 40))
+        (t (var! (ready (stream down)) -999)))
+      (if (in? k '(dma-ok dma-worker-stuck))
+        (let ((job (addr c RtDmaChan.rs_q 0)))
+          (chk (call "rt_dma_ensure_rs_thread" c) "worker thread")
+          (chk (fx= (c-lock (addr c RtDmaChan.rsq.mu)) 0) "queue lock")
+          (fill! job 0 (const RtDmaRsJob.size))
+          (wr! job RtDmaRsJob.g0 1 RtDmaRsJob.n_chunks 1 RtDmaRsJob.sh_bytes 64 RtDmaRsJob.chunk_bytes 64
+               RtDmaRsJob.ar_mode 0 RtDmaRsJob.bf16 0
+                   RtDmaRsJob.timeout_ms 60000)
+          (call "rt_dma_q_commit" (addr c RtDmaChan.rsq))
+          t)
+        t)))
+  (def- open-capture! ((k sym) (st int) (map int)) -> bool !ffi
+    (wr! (ref "g_dma_cap") RtDmaCap.state (enum RT_DMA_READY) RtDmaCap.st st RtDmaCap.dma_gen 9 RtDmaCap.map map
+         RtDmaCap.bytes (cap-size) RtDmaCap.reg 1
+         RtDmaCap.s_up (stream up) RtDmaCap.s_dn (stream down) RtDmaCap.has_ev_done 1 RtDmaCap.ev_done 49
+         RtDmaCap.ev_fork 50
+         RtDmaCap.dev_stage (dev 13107) RtDmaCap.dev_seq (dev 17476) RtDmaCap.mod 21845)
+    (st-u64 (ref "&h3_cap_ctl") 0 map)
+    (case k
+      (cap-stuck (var! h3_ev_ready 10 (ready (stream up)) 180))
+      (cap-ev-stuck (var! h3_ev_ready 180))
+      (cap-ok (var! h3_ev_ready 15 (ready (stream up)) 30 (ready (stream down)) 45))
+      (cap-err (var! (ready (stream down)) -999))
+      (t t)))
+  (def- open-hostred! ((k sym) (st int) (map int)) -> bool !ffi
+    (wr! (ref "g_hr") RtHrChan.state (enum RT_HR_READY) RtHrChan.st st RtHrChan.map map RtHrChan.bytes (dma-size)
+         RtHrChan.reg 1 RtHrChan.dn (stream down)
+         RtHrChan.ev_in 65 RtHrChan.ev_out 66 RtHrChan.scratch (dev 26214) RtHrChan.stage 30583)
+    (case k
+      (hr-stuck (var! (ready (stream down)) 180))
+      (hr-ok (var! (ready (stream target)) 20 (ready (stream down)) 45))
+      (hr-err (var! (ready (stream down)) -999))
+      (hr-shared-deadline (var! (ready (stream target)) 30 (ready (stream down)) 70))
+      (hr-unreg-fail (var! (ready (stream down)) 10))
+      (t t)))
+
+  (def- open! ((k sym) (reply int) (ss int)) -> int !ffi
+    (let ((st (record RtState RtState.streams_state ss RtState.shm_resp_capture 1 RtState.shm_base reply
+                      RtState.shm_resp_cap 1023
+                              RtState.is_cuda 1 RtState.cu.loaded 1 RtState.cu.stream (stream session))))
+      (st-u64 (ref "&g_wire_st") 0 st)
+      (st-u64 (ref "&g_rt_reg_owner") 0 st)
+      (on! st RtState.cu.cuStreamSynchronize on-slow-sync RtState.cu.cuEventSynchronize on-event-sync
+           RtState.cu.cuMemFree_v2 on-mem-free
+              RtState.cu.cuStreamDestroy_v2 on-stream-delete RtState.cu.cuEventDestroy_v2 on-event-delete
+              RtState.cu.cuModuleUnload on-module-unload)
+      (on! (osg) RtOsState.cuMemFreeHost on-host-free RtOsState.cuMemHostUnregister on-unregister)
+      (wr! (nccl) RtNcclApi.loaded 1)
+      (on! (nccl) RtNcclApi.ncclCommDestroy on-destroy)
+      (wr! (p2p) RtNcclP2pApi.tried 1 RtNcclP2pApi.cu_tried 1)
+      (on! (p2p) RtNcclP2pApi.ncclCommAbort on-abort RtNcclP2pApi.cuStreamQuery on-channel-query
+           RtNcclP2pApi.cuEventQuery on-event-query)
+      (if (eq k 'hr-no-query) (on! (p2p) RtNcclP2pApi.cuStreamQuery nil) t)
+      (if (eq k 'cap-no-event-query) (on! (p2p) RtNcclP2pApi.cuEventQuery nil) t)
+      (group! 0 st 1 60)
+      (var! g_nccl_comm_stream_active 1)
+      (fill! (ref "g_dma") 0 (const RtDmaChan.size))
+      (fill! (ref "g_dma_cap") 0 (const RtDmaCap.size))
+      (fill! (ref "g_hr") 0 (const RtHrChan.size))
+      st))
+
+  ;;; Cases of DIST_DESTROY.
+
+  (def- dma-cases () -> (list sym) '(dma-stuck dma-cp-stuck dma-ok dma-err dma-worker-stuck))
+  (def- capture-cases () -> (list sym) '(cap-stuck cap-ev-stuck cap-ok cap-err cap-no-event-query))
+  (def- hostred-cases () -> (list sym) '(hr-stuck hr-ok hr-err hr-shared-deadline hr-no-query hr-unreg-fail))
+
+  ;; ms, then the numbers of device and host buffers, registrations, streams, events and modules that a clean teardown
+  ;; frees.
+  (def- clean-counts ((k sym)) -> (list i64)
+    (case k (dma-ok '(40 1 1 2 2 0 0)) (cap-ok '(45 2 0 1 2 2 1)) (hr-ok '(45 1 1 1 1 2 0)) (t nil)))
+  (def- counts () -> (list i64) !ffi
+    (list (elapsed) (count mem-frees) (count host-frees) (count unregs) (count stream-dels) (count event-dels)
+          (count module-dels)))
+
+  (def- check-destroy! ((k sym)) -> bool (!ffi !dyn)
+    (reset-script!)
+    (reset-channels!)
+    (clock! 0)
+    (g! unreg-fails (bit (eq k 'hr-unreg-fail)))
+    (let* ((reply (zalloc 1024)) (ss (record RtCudaStreamsState)) (st (open! k reply ss)) (dma (in? k (dma-cases)))
+           (capture (in? k (capture-cases)))
+           (size (if capture (cap-size) (dma-size))) (map (map! size)) (cp-map (if dma (map! 4096) 0))
+           (closes (ref "g_dist_close_gen"))
+           (generation (ld-u64 closes 0)) (clean (in? k '(dma-ok cap-ok hr-ok hr-unreg-fail)))
+           (label (lambda ((what str)) -> str (cat "channel " (str k) ": " what ", counts " (str (counts)) ", reply "
+                                                   (text-at reply)))))
+      (cond (dma (open-dma! k st map cp-map)) (capture (open-capture! k st map)) (t (open-hostred! k st map)))
+      (clock! 1000)
+      (request! st "V1 73 DIST_DESTROY 0")
+      (chk (says? (text-at reply) (if clean "OK 73" "ERR_SESSION_POISONED")) (label "reply"))
+      (chk (= (ld-i64 (ref "&g_rt_teardown_deadline_ms") 0) 0) (label "deadline left"))
+      (chk (and (fx= (var g_r6_sync_cnt) 0) (= (g ev-syncs) 0)) (label "blocking synchronization"))
+      (chk (= (g too-early) 0) (label "early release"))
+      (chk (= (g no-stop) 0) (label "waits were not released"))
+      (chk (fx<= (elapsed) 60) (label "over budget"))
+      (chk (and (fx= (rd (group 0) RtDistGroup.active) 0) (= (ld-u64 closes 0) (+ generation 1)))
+           (label "group not closed"))
+      (chk (fx= (rd st RtState.poisoned) (bit (not clean))) (label "poison"))
+      (chk (and (fx= (var g_r6_destroy_cnt) (bit clean)) (fx= (var g_r6_abort_cnt) (bit (not clean))))
+           (label "communicator"))
+      (chk (= (rd (ref "g_dma_cap") RtDmaCap.dma_gen) 0) (label "capture generation"))
+      (chk (or (null (clean-counts k)) (equal (counts) (clean-counts k))) (label "releases"))
+      (if (eq k 'hr-unreg-fail) (chk (and (fx= (elapsed) 10) (= (g unregs) 1) (fx= (ld-u8 map 0) 0))
+                                     (label "failed unregistration")) t)
+      (if clean t (check-quarantine! k map size cp-map label))
+      (if (and clean (not (eq k 'hr-unreg-fail))) t (unmap! map size))
+      (if (and dma (not clean)) (unmap! cp-map 4096) t)
+      (clock! 0)
+      (end-session! st)
+      (release ss reply)))
+
+  ;; A channel that is stuck or fails keeps everything, mapped, with its waits released.
+  (def- check-quarantine! ((k sym) (map int) (size i64) (cp-map int) (label (fn (str) str))) -> bool (!ffi !dyn)
+    (let ((failed (in? k '(dma-err cap-err cap-no-event-query hr-err hr-no-query))))
+      (chk (equal (counts) (list (if failed 0 60) 0 0 0 0 0 0)) (funcall label "quarantine"))
+      (chk (and (mapped-zero? map size) (or (= cp-map 0) (mapped-zero? cp-map 4096))) (funcall label "mapping"))
+      (cond ((in? k (dma-cases))
+             (chk (and (= (rd map RtDmaCtl.ag_up 0) (released)) (= (rd map RtDmaCtl.rs_go_dn 0) (released)))
+                  (funcall label "DMA waits")))
+            ((in? k (capture-cases)) (chk (fx= (rd map RtDmaCapCtl.abort_flag) (macro "RT_DMA_CAP_STOP"))
+                                          (funcall label "capture stop flag")))
+            (t t))))
+
+  ;; Outside a teardown a failed synchronization poisons the session and quarantines each channel: 0 DMA, 1 capture, 2
+  ;; host reduction.
+  (def- check-failed-sync! ((ch i64)) -> bool !ffi
+    (reset-channels!)
+    (var! g_r6_sync_cnt 0)
+    (let* ((st (record RtState RtState.is_cuda 1 RtState.cu.loaded 1)) (size (if (fx= ch 1) (cap-size) (dma-size)))
+           (map (map! size))
+           (dma (ref "g_dma")) (cap (ref "g_dma_cap")) (hr (ref "g_hr")))
+      (on! st RtState.cu.cuStreamSynchronize on-failed-sync RtState.cu.cuMemFree_v2 on-mem-free
+           RtState.cu.cuStreamDestroy_v2 on-stream-delete
+              RtState.cu.cuModuleUnload on-module-unload)
+      (on! (osg) RtOsState.cuMemFreeHost on-host-free RtOsState.cuMemHostUnregister on-unregister)
+      (case ch
+        (0 (fill! dma 0 (const RtDmaChan.size))
+           (wr! dma RtDmaChan.state (enum RT_DMA_READY) RtDmaChan.st st RtDmaChan.s_ag_up (stream down)
+                RtDmaChan.map map RtDmaChan.bytes size
+                    RtDmaChan.reg 1 RtDmaChan.scratch (dev 1) RtDmaChan.stage 2)
+           (chk (not (call "rt_dma_free" st dma)) "failed synchronization of the DMA channel"))
+        (1 (fill! cap 0 (const RtDmaCap.size))
+           (wr! cap RtDmaCap.state (enum RT_DMA_READY) RtDmaCap.st st RtDmaCap.dma_gen 5 RtDmaCap.s_up (stream down)
+                RtDmaCap.map map RtDmaCap.bytes size
+                    RtDmaCap.reg 1 RtDmaCap.dev_stage (dev 3) RtDmaCap.dev_seq (dev 4) RtDmaCap.mod 5)
+           (chk (not (call "rt_dma_cap_free" st 0)) "failed synchronization of the capture channel")
+           (chk (= (rd cap RtDmaCap.dma_gen) 0) "capture generation"))
+        (t (fill! hr 0 (const RtHrChan.size))
+           (wr! hr RtHrChan.state (enum RT_HR_READY) RtHrChan.st st RtHrChan.dn (stream down) RtHrChan.map map
+                RtHrChan.bytes size RtHrChan.reg 1
+                   RtHrChan.scratch (dev 6) RtHrChan.stage 7)
+           (chk (not (call "rt_hr_free" st hr)) "failed synchronization of the host reduction channel")))
+      (chk (and (fx= (rd st RtState.poisoned) 1) (fx= (var g_r6_sync_cnt) 1)) "one failed synchronization poisons")
+      (chk (and (= (g mem-frees) 0) (= (g host-frees) 0) (= (g unregs) 0) (= (g stream-dels) 0) (= (g module-dels) 0)
+                (mapped-zero? map size))
+           "a failed synchronization quarantines")
+      (unmap! map size)
+      (release st)))
+
+  (def test-channels! () -> bool (!ffi !dyn)
+    (let ((cases (append (dma-cases) (append (capture-cases) (hostred-cases)))))
+      (each (i 0 (length cases)) (check-destroy! (nth i cases)))
+      (each (ch 0 3) (check-failed-sync! ch))
+      (on! (p2p) RtNcclP2pApi.cuStreamQuery nil RtNcclP2pApi.cuEventQuery nil)
+      (on! (osg) RtOsState.cuMemFreeHost nil RtOsState.cuMemHostUnregister nil)
+      (close-tests!))))

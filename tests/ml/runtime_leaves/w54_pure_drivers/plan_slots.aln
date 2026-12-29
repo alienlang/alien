@@ -1,0 +1,50 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/plan_slots.aln -- Session slots, plan references and lengths that the parts
+;;; of the plan leaf driver share.
+
+(module w54_pure_drivers.plan_slots
+  (import w54_pure_drivers.native)
+  (export rnd pick coin slots! slots-copy! slots-same! slot slots-len plan-len bad-len bool->bit ref!)
+
+  ;; Next xorshift64* word, that word modulo n, and whether it is odd.
+  (extern-c c-rnd "w54_rnd" () -> u64)
+  (extern-c c-pick "w54_pick" ((n i64)) -> i64)
+  (def rnd () -> int !ffi (c-rnd))
+  (def pick ((n i64)) -> i64 !ffi (c-pick n))
+  (def coin () -> bool !ffi (fx= (c-pick 2) 1))
+
+  (def slot ((st int) (i i64)) -> int !ffi (addr st RtState.slots i))
+  (def slots-len () -> i64 (fx* (const RtState.slots.len) (const RtSlot.size)))
+  (def plan-len () -> i64 (const RtCompiledPlan.size))
+
+  ;; Lengths that no leaf may accept: -1, INT64_MIN and 0.
+  (def bad-len ((i i64)) -> int (nth i '(-1 -9223372036854775808 0)))
+  (def bool->bit ((b bool)) -> i64 (if b 1 0))
+
+  ;; Stores a plan reference.
+  (def ref! ((p int) (kind i64) (idx i64) (handle int)) -> bool !ffi
+    (wr! p RtPlanRef.kind kind RtPlanRef.idx idx RtPlanRef.handle handle))
+
+  ;; Fills slots 1 to 63 with live and dead tensors in address ranges of their own, and hs with nh handles, some null or
+  ;; stale. Returns the epoch that a lookup stamps.
+  (def slots! ((st int) (hs int) (nh i64)) -> int !ffi
+    (each (i 1 64)
+      (let ((s (slot st i)))
+        (fill! s 0 (const RtSlot.size))
+        (wr! s RtSlot.in_use (bool->bit (not (fx= (pick 8) 0))) RtSlot.gen (fx+ (pick 3) 1) RtSlot.is_cuda (pick 2)
+               RtSlot.is_optim_state (bool->bit (fx= (pick 6) 0)) RtSlot.is_external (bool->bit (fx= (pick 3) 0))
+               RtSlot.dev_ptr (if (fx= (pick 8) 0) 0 (dev (fx+ 65536 (fx* 512 i)))) RtSlot.nbytes
+               (if (fx= (pick 8) 0) 0 256)
+               RtSlot.numel (pick 100) RtSlot.dtype (pick 4))))
+    (each (i 0 nh)
+      (let ((s (pick 64)))
+        (ffi-write-u64 hs (fx* 8 i)
+          (if (fx= (pick 7) 0) 0 (call "rt_make_handle" s (if (fx= (pick 6) 0) 9 (rd (slot st s) RtSlot.gen)))))))
+    (wr! st RtState.comp_epoch (if (fx= (pick 4) 0) 0 (u64-shr (rnd) 2)))
+    (let ((epoch (rd st RtState.comp_epoch))) (if (= epoch 0) 1 epoch)))
+
+  ;; Copies the first 64 slots and the epoch to a second session, and compares the slots of two sessions.
+  (def slots-copy! ((to int) (from int)) -> bool !ffi
+    (copy! (slot to 0) (slot from 0) (fx* 64 (const RtSlot.size)))
+    (wr! to RtState.comp_epoch (rd from RtState.comp_epoch)))
+  (def slots-same! ((a int) (b int) (label str)) -> bool !ffi
+    (chk (same? (slot a 0) (slot b 0) (fx* 64 (const RtSlot.size))) label)))

@@ -1,0 +1,207 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/native.aln -- What the pure Alien drivers of the C runtime share: access to
+;;; its structs, objects and functions by name, memory, state that outlives a call from C, and checks.
+;;;
+;;; driver_build.aln generates driver_layout for each driver from the names that the driver uses and the DWARF of the
+;;; runtime object, so no offset, width or signature is written down here, and a name that disappears fails to compile.
+;;; Pointers, handles, sizes and other 64-bit words are read unsigned; only C's own signed fields and error codes are
+;;; signed.
+
+(module w54_pure_drivers.native
+  (import driver_layout :as lay)
+  (export ld-u8 ld-u16 ld-u32 ld-i32 ld-u64 ld-i64 ld-f32 ld-f64 st-u8 st-u16 st-u32 st-i32 st-u64 st-i64 st-f32 st-f64
+          rd load wr! wr-fields! store! addr const enum macro ref call call-field callback on! hook-fields! record entry
+          var-at var var! inc!
+          g count g! bump! bump-at! cell cell-at small alloc zalloc release with-bufs each each! chk die!
+          copy! fill! same? words= words! u32s! text-at hex pointer-text text! s32 unsigned pair64 heap-tag dev on-call
+          driver-call run-callback)
+
+  (extern-c c-entry "w54_entry" ((i i64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-strlen "strlen" ((p c-ptr)) -> i64)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-write "write" ((fd i32) (text c-str) (n u64)) -> i64)
+  (extern-c c-exit "exit" ((rc i32)) -> void)
+
+  ;;; Names of the C runtime.
+
+  ;; Values of the layout row `name`, and the position of an entry of the table in the C unit.
+  (def- row (name rows)
+    (cond ((null rows) (error (cat "no field " (str name)))) ((eq (car (car rows)) name) (cdr (car rows)))
+          (t (row name (cdr rows)))))
+  (def- position (name xs i)
+    (cond ((null xs) (error (cat "no entry " name))) ((equal (car xs) name) i) (t (position name (cdr xs) (+ i 1)))))
+  (def entry ((i i64)) -> int !ffi (c-entry i))
+
+  ;; Loads and stores of the scalar of an access type.
+  (def ld-u8 ((p int) (off i64)) -> i64 !ffi (ffi-read-u8 p off))
+  (def ld-u16 ((p int) (off i64)) -> i64 !ffi (ffi-read-u16 p off))
+  (def ld-u32 ((p int) (off i64)) -> i64 !ffi (ffi-read-u32 p off))
+  (def ld-i32 ((p int) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
+  (def ld-u64 ((p int) (off i64)) -> int !ffi (ffi-read-u64 p off))
+  (def ld-i64 ((p int) (off i64)) -> int !ffi (ffi-read-i64 p off))
+  (def ld-f32 ((p int) (off i64)) -> f64 !ffi (ffi-read-f32 p off))
+  (def ld-f64 ((p int) (off i64)) -> f64 !ffi (ffi-read-f64 p off))
+  (def st-u8 ((p int) (off i64) (v i64)) -> bool !ffi (ffi-write-u8 p off v) t)
+  (def st-u16 ((p int) (off i64) (v i64)) -> bool !ffi (ffi-write-u16 p off v) t)
+  (def st-u32 ((p int) (off i64) (v i64)) -> bool !ffi (ffi-write-i32 p off v) t)
+  (def st-i32 ((p int) (off i64) (v i64)) -> bool !ffi (ffi-write-i32 p off v) t)
+  (def st-u64 ((p int) (off i64) (v int)) -> bool !ffi (ffi-write-u64 p off v) t)
+  (def st-i64 ((p int) (off i64) (v int)) -> bool !ffi (ffi-write-i64 p off v) t)
+  (def st-f32 ((p int) (off i64) (v f64)) -> bool !ffi (ffi-write-f32 p off v) t)
+  (def st-f64 ((p int) (off i64) (v f64)) -> bool !ffi (ffi-write-f64 p off v) t)
+  (defmacro load (kind p off)
+    (case kind
+      (u8 `(ld-u8 ,p ,off)) (u16 `(ld-u16 ,p ,off)) (u32 `(ld-u32 ,p ,off)) (i32 `(ld-i32 ,p ,off))
+      (u64 `(ld-u64 ,p ,off))
+      (i64 `(ld-i64 ,p ,off)) (f32 `(ld-f32 ,p ,off)) (f64 `(ld-f64 ,p ,off))
+      (t (error (cat "not a scalar field: " (str kind))))))
+  (defmacro store! (kind p off v)
+    (case kind
+      (u8 `(st-u8 ,p ,off ,v)) (u16 `(st-u16 ,p ,off ,v)) (u32 `(st-u32 ,p ,off ,v)) (i32 `(st-i32 ,p ,off ,v))
+      (u64 `(st-u64 ,p ,off ,v))
+      (i64 `(st-i64 ,p ,off ,v)) (f32 `(st-f32 ,p ,off ,v)) (f64 `(st-f64 ,p ,off ,v))
+      (t (error (cat "not a scalar field: " (str kind))))))
+
+  ;; Code for the offset of element i of an array field, or of the field itself without i.
+  (def- offset (name i)
+    (let ((off (car (row name (lay/rows)))))
+      (if i `(fx+ ,off (fx* ,(car (row (sym (cat (str name) ".item")) (lay/rows))) ,(car i))) off)))
+  (def- kind-of (name i) (nth 1 (row (if i (sym (cat (str name) ".item")) name) (lay/rows))))
+
+  ;; (rd p Struct.field [i]) reads a scalar field, or element i of an array field; (wr! p field value ...) stores
+  ;; fields, where (field i) names an element; (addr p field [i]) is an address and (const Struct.size) a size, length
+  ;; or element size.
+  (defmacro rd (p name &rest i) `(load ,(kind-of name i) ,p ,(offset name i)))
+  (defmacro addr (p name &rest i) `(+ ,p ,(offset name i)))
+  (defmacro const (name) (car (row name (lay/rows))))
+  (defmacro wr! (p &rest fields) `(let ((p# ,p)) (wr-fields! p# ,@fields) t))
+  (defmacro wr-fields! (p &rest fields)
+    (if (null fields)
+      t
+      (let* ((f (car fields)) (name (if (pairp f) (car f) f)) (i (if (pairp f) (cdr f) nil)))
+        `(progn (store! ,(kind-of name i) ,p ,(offset name i) ,(nth 1 fields)) (wr-fields! ,p ,@(cddr fields))))))
+
+  ;; Zeroed block of a struct with the given fields stored.
+  (defmacro record (type &rest fields)
+    `(let ((r# (zalloc (const ,(sym (cat (str type) ".size")))))) (wr! r# ,@fields) r#))
+
+  ;; (enum NAME) is an enumerator, (macro "NAME") the unsigned value of a preprocessor constant, (ref "expression") the
+  ;; address of an object or function, and (call "function" argument ...) calls one with the types of its definition.
+  (defmacro enum (name) (car (row name (lay/rows))))
+  (defmacro macro (name) `(small (entry ,(position name (lay/entries) 0))))
+  (defmacro ref (name) `(entry ,(position name (lay/entries) 0)))
+  (defmacro call (name &rest args)
+    (let ((r (row (sym name) (lay/rows))))
+      `(call-c-fn (c-fn ,(nth 1 r) -> ,(car r)) (entry ,(position name (lay/entries) 0)) ,@args)))
+
+  ;; (call-field p Struct.field argument ...) calls the function that a field points to.
+  (defmacro call-field (p name &rest args)
+    (let ((r (row name (lay/rows)))) `(call-c-fn (c-fn ,(nth 3 r) -> ,(nth 2 r)) (rd ,p ,name) ,@args)))
+
+  ;; (callback Struct.field f) is a C function of the type of that field that runs f, and (on! p Struct.field f ...)
+  ;; stores such functions. A nil f clears the field.
+  (defmacro callback (name f)
+    (let ((r (row name (lay/rows))))
+      `(ffi-callback ,f ,(named (nth 3 r) '(a b c d e f g h i j k l m n o p)) -> ,(nth 2 r))))
+  (def- named (types names) (if (null types) nil (cons (list (car names) (car types)) (named (cdr types) (cdr names)))))
+  (defmacro on! (p &rest fields) `(let ((p# ,p)) (hook-fields! p# ,@fields) t))
+  (defmacro hook-fields! (p &rest fields)
+    (if (null fields)
+      t
+      (let ((f (nth 1 fields)))
+        `(progn (wr! ,p ,(car fields) ,(if (null f) 0 `(callback ,(car fields) ,f)))
+                (hook-fields! ,p ,@(cddr fields))))))
+
+  ;; (var name [i]) reads the C int called name, or element i of an int array, (var! name value ...) stores ints, where
+  ;; (name i) is an element, and (inc! name [i]) adds one.
+  (defmacro var-at (name &rest i) `(+ (entry ,(position (cat "&" (str name)) (lay/entries) 0))
+                                      (fx* 4 ,(if i (car i) 0))))
+  (defmacro var (name &rest i) `(ld-i32 (var-at ,name ,@i) 0))
+  (defmacro var! (place v &rest more)
+    `(progn (st-i32 (var-at ,@(if (pairp place) place (list place))) 0 ,v) ,@(if more `((var! ,@more)) '(t))))
+  (defmacro inc! (name &rest i) `(let ((v# (fx+ (var ,name ,@i) 1))) (st-i32 (var-at ,name ,@i) 0 v#) v#))
+
+  ;;; State. Alien has no mutable globals, so counters that a callback changes live in zeroed words of the C unit.
+
+  (def small ((v int)) -> i64 (if (fixnump v) v (error (cat "not a counter: " (str v)))))
+  (defmacro cell (name &rest i) `(cell-at ,(car (row name (lay/cells))) ,(if i (car i) 0)))
+  (def cell-at ((off i64) (i i64)) -> int !ffi (+ (c-entry 0) (fx+ off (fx* 8 i))))
+
+  ;; (g name [i]) reads a word, (count name [i]) one that is a small number, (g! name value ...) stores words, where
+  ;; (name i) is one of an array, and (bump! name [i]) adds one and returns the new value.
+  (defmacro g (name &rest i) `(ld-u64 (cell ,name ,@i) 0))
+  (defmacro count (name &rest i) `(small (g ,name ,@i)))
+  (defmacro g! (place v &rest more)
+    `(progn (st-u64 (cell ,@(if (pairp place) place (list place))) 0 ,v) ,@(if more `((g! ,@more)) '(t))))
+  (defmacro bump! (name &rest i) `(bump-at! (cell ,name ,@i)))
+  (def bump-at! ((p int)) -> i64 !ffi (let ((v (fx+ (small (ffi-read-u64 p 0)) 1))) (ffi-write-u64 p 0 v) v))
+
+  ;;; Memory. Every block is an exact malloc, so Valgrind sees one byte too far and every byte that nobody wrote.
+
+  (def- owned ((p int)) -> int !ffi (if (= p 0) (progn (die! "out of memory") 0) p))
+  (def alloc ((n int)) -> int !ffi (owned (c-malloc n)))
+  (def zalloc ((n int)) -> int !ffi (owned (c-calloc 1 n)))
+  (def release (&rest ps) -> bool !ffi (release-all ps))
+  (def- release-all ((ps (list int))) -> bool !ffi (or (null ps) (progn (c-free (car ps)) (release-all (cdr ps)))))
+
+  ;; (with-bufs ((name bytes) ...) body ...): uninitialized blocks that are freed after the body.
+  (defmacro with-bufs (bufs &rest body)
+    (if (null bufs)
+      `(progn ,@body)
+      `(let* ((,(car (car bufs)) (alloc ,(nth 1 (car bufs)))) (r# (with-bufs ,(cdr bufs) ,@body)))
+             (release ,(car (car bufs))) r#)))
+
+  (def copy! ((to int) (from int) (n i64)) -> bool !ffi (if (fx> n 0) (ffi-memcpy to from n)) t)
+  (def fill! ((p int) (v i64) (n i64)) -> bool !ffi (if (fx> n 0) (ffi-memset p v n)) t)
+  (def same? ((a int) (b int) (n i64)) -> bool !ffi (fx= (c-memcmp a b n) 0))
+
+  ;; Whether p starts with the unsigned 64-bit words vs, and stores of 64- and 32-bit words from p on, which may be
+  ;; signed.
+  (def words= ((p int) (vs (list int))) -> bool !ffi
+    (or (null vs) (and (= (ffi-read-u64 p 0) (car vs)) (words= (+ p 8) (cdr vs)))))
+  (def words! ((p int) (vs (list int))) -> bool !ffi
+    (or (null vs) (progn (word! p (car vs)) (words! (+ p 8) (cdr vs)))))
+  (def- word! ((p int) (v int)) -> bool !ffi (if (< v 0) (ffi-write-i64 p 0 v) (ffi-write-u64 p 0 v)) t)
+  (def u32s! ((p int) (vs (list i64))) -> bool !ffi
+    (or (null vs) (progn (ffi-write-i32 p 0 (car vs)) (u32s! (+ p 4) (cdr vs)))))
+
+  ;; C string at p.
+  (def text-at ((p int)) -> str !ffi (ffi-read-str p (c-strlen p)))
+
+  ;; Lowercase hexadecimal of an unsigned word, a pointer as glibc's %p prints it, and a store of s into the n bytes at
+  ;; p, padded with NULs.
+  (def hex ((v int)) -> str (hex-tail v ""))
+  (def- hex-tail ((v int) (acc str)) -> str
+    (let* ((d (small (u64-and v 15))) (acc (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)) (rest (u64-shr v 4)))
+      (if (= rest 0) acc (hex-tail rest acc))))
+  (def pointer-text ((p int)) -> str (if (= p 0) "(nil)" (cat "0x" (hex p))))
+  (def text! ((p int) (n i64) (s str)) -> bool !ffi (fill! p 0 n) (ffi-write-bytes p (len s) s) t)
+
+  ;;; Loops and checks.
+
+  ;; (each (i lo n) body ...) runs the body for i from lo to n - 1.
+  (defmacro each (range &rest body) `(each! ,(nth 1 range) ,(nth 2 range) (lambda ((,(car range) i64)) -> any ,@body)))
+  (def (each! !e) ((i i64) (n i64) (f (fn (i64) any !e))) -> bool !e
+    (if (fx>= i n) t (progn (funcall f i) (each! (fx+ i 1) n f))))
+
+  ;; Low 32 bits of a word as a C int, a signed number as a 64-bit word, the word (hi << 32) | lo, and the device
+  ;; address off plus the word tag, which is 0 or heap-tag, the top byte 0xb4 of an Arm heap tag.
+  (def s32 ((v int)) -> i64 (let ((u (small (u64-and v 4294967295)))) (if (fx< u 2147483648) u (fx- u 4294967296))))
+  (def unsigned ((v int)) -> int (if (< v 0) (+ v 18446744073709551616) v))
+  (def pair64 ((hi i64) (lo i64)) -> i64 (fx+ (fxshl hi 32) lo))
+  (def heap-tag () -> int 12970366926827028480)
+  (def dev ((off i64)) -> int !ffi (+ (g tag) off))
+
+  ;; Ends the process unless ok: an error raised below a call from C would only make that call return 0.
+  (defmacro chk (ok label) `(if ,ok t (die! ,label)))
+  (def die! ((msg str)) -> bool !ffi (let ((line (cat "FAIL: " msg "\n"))) (c-write 2 line (len line))) (c-exit 1) nil)
+
+  ;; (driver-call body ...) is the body of a function for on!, which returns an error code, and ends the process if it
+  ;; raises. (on-call name (parameter ...) body ...) defines such a function, which can't be exported.
+  (defmacro driver-call (&rest body) `(run-callback (lambda () -> i64 ,@body)))
+  (defmacro on-call (name params &rest body) `(def ,name ,params -> i64 (!io !ffi !try) (driver-call ,@body)))
+  (def run-callback ((body (fn () i64 (!io !ffi !try)))) -> i64 (!io !ffi !try)
+    (let ((r (xa-try body))) (if (eq (at r 0) 'ok) (at r 1)
+                                 (progn (die! (cat "in a driver function: " (str (at r 1)))) 1)))))

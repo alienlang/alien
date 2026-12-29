@@ -1,0 +1,284 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/dwarf_layout.aln -- Field offsets and types of C structs, read from the
+;;; DWARF 4 of the ELF64 or Mach-O 64 object that a test links, so that its driver repeats no layout of a runtime
+;;; header. It needs no external tool, reads types at file level only, and raises on anything that it does not know.
+;;; self-test! compares it with offsets that the C compiler prints for a small file with every kind of member.
+
+(module w54_pure_drivers.dwarf_layout
+  (import sh :as sh)
+  (export layout self-test!)
+
+  ;; A debug object: the file, the file offsets of its info, abbreviation and string sections and of the relocations of
+  ;; the info section, the number of those, and the abbreviations by code as (tag has-children ((attribute form) ...)).
+  ;; Mach-O stores string offsets in place, so it has no relocations here.
+  (struct Obj (b str) (info i64) (abbrev i64) (strs i64) (rela i64) (nrela i64) (codes (map i64 list)))
+
+  ;; A debug entry. Offsets count from .debug_info: its own and that of the entry after it. attrs holds (attribute
+  ;; value).
+  (struct Die (tag i64) (kids bool) (next i64) (attrs list))
+
+  ;; Value of an attribute, or nil.
+  (def- attr ((d Die) (at i64)) (attr-in (die-attrs d) at))
+  (def- attr-in ((xs list) (at i64))
+    (cond ((null xs) nil) ((fx= (car (car xs)) at) (nth 1 (car xs))) (t (attr-in (cdr xs) at))))
+
+  ;; The unsigned LEB128 number at p (shift 0), the signed one, and the offset after it.
+  (def- uleb ((b str) (p i64) (shift i64)) -> i64
+    (let ((c (byte b p)))
+      (fx+ (fxshl (fxand c 127) shift) (if (fx< c 128) 0 (uleb b (fx+ p 1) (fx+ shift 7))))))
+  (def- sleb ((b str) (p i64)) -> i64
+    (let ((v (uleb b p 0)) (end (leb-end b p)))
+      (if (fx< (byte b (fx- end 1)) 64) v (fx- v (fxshl 1 (fx* 7 (fx- end p)))))))
+  (def- leb-end ((b str) (p i64)) -> i64 (if (fx< (byte b p) 128) (fx+ p 1) (leb-end b (fx+ p 1))))
+
+  ;; NUL-terminated string at p.
+  (def- cstr ((b str) (p i64)) -> str (sub b p (bytes-find-byte b p 0)))
+
+  ;; (offset size) of a named section; h is a section header, names the section name table and left the headers to try.
+  (def- section ((b str) (name str) (h i64) (names i64) (left i64)) -> (list i64)
+    (cond ((fx= left 0) (error (cat "dwarf_layout: no section " name)))
+          ((equal (cstr b (fx+ names (bytes-u32-at b h))) name)
+           (list (bytes-u64-at b (fx+ h 24)) (bytes-u64-at b (fx+ h 32))))
+          (t (section b name (fx+ h 64) names (fx- left 1)))))
+
+  ;; (offset size) of a section of the first segment of a Mach-O object, whose load command starts at p, or of a later
+  ;; one.
+  (def- macho-section ((b str) (name str) (p i64) (left i64)) -> (list i64)
+    (cond ((fx= left 0) (error (cat "dwarf_layout: no section " name)))
+          ((fx= (bytes-u32-at b p) 25) (macho-in b name (fx+ p 72) (bytes-u32-at b (fx+ p 64))))
+          (t (macho-section b name (fx+ p (bytes-u32-at b (fx+ p 4))) (fx- left 1)))))
+  (def- macho-in ((b str) (name str) (h i64) (left i64)) -> (list i64)
+    (cond ((fx= left 0) (error (cat "dwarf_layout: no section " name)))
+          ((equal (cstr b h) name) (list (bytes-u32-at b (fx+ h 48)) (bytes-u64-at b (fx+ h 40))))
+          (t (macho-in b name (fx+ h 80) (fx- left 1)))))
+
+  ;; Opens a relocatable object that holds one DWARF 4 unit.
+  (def- open-obj ((b str)) -> Obj
+    (cond ((and (fx> (len b) 64) (equal (sub b 1 4) "ELF") (fx= (bytes-u16-at b 4) 258) (fx= (bytes-u16-at b 16) 1))
+           (let* ((shoff (bytes-u64-at b 40)) (names (bytes-u64-at b
+                                                                   (fx+ shoff (fx+ 24 (fx* 64 (bytes-u16-at b 62)))))))
+             (open-unit b (lambda ((name str)) -> (list i64) (section b (cat "." name) shoff names (bytes-u16-at b 60)))
+                        (section b ".rela.debug_info" shoff names (bytes-u16-at b 60)))))
+          ((and (fx> (len b) 64) (fx= (bytes-u32-at b 0) 4277009103) (fx= (bytes-u32-at b 12) 1))
+           (open-unit b (lambda ((name str)) -> (list i64) (macho-section b (cat "__" name) 32 (bytes-u32-at b 16)))
+                      '(0 0)))
+          (t (error "dwarf_layout: not an ELF64 or Mach-O 64 little-endian relocatable object"))))
+  (def- open-unit ((b str) (find (fn (str) (list i64))) (rela (list i64))) -> Obj
+    (let* ((info (funcall find "debug_info")) (abbrev (car (funcall find "debug_abbrev"))))
+      (if (and (fx= (bytes-u16-at b (fx+ (car info) 4)) 4) (fx= (fx+ (bytes-u32-at b (car info)) 4) (nth 1 info)))
+        (make-obj b (car info) abbrev (car (funcall find "debug_str")) (car rela) (/ (nth 1 rela) 24)
+                  (read-codes b abbrev (map)))
+        (error "dwarf_layout: expected one DWARF 4 unit"))))
+
+  ;; The (attribute form) pairs at p, last first, after the offset that follows them.
+  (def- pairs ((b str) (p i64) (acc list)) -> list
+    (let* ((q (leb-end b p)) (next (leb-end b q)))
+      (if (fx= (byte b p) 0) (cons next acc) (pairs b next (cons (list (uleb b p 0) (uleb b q 0)) acc)))))
+
+  ;; The abbreviation table at p.
+  (def- read-codes ((b str) (p i64) (m (map i64 list))) -> (map i64 list)
+    (if (fx= (byte b p) 0)
+      m
+      (let* ((q (leb-end b p)) (r (leb-end b q)) (as (pairs b (fx+ r 1) nil)))
+        (read-codes b (car as) (put m (uleb b p 0) (list (uleb b q 0) (fx= (byte b r) 1) (reverse (cdr as))))))))
+
+  ;; Addend of the relocation at .debug_info offset off, by binary search: assemblers write them in order.
+  (def- addend ((o Obj) (off i64) (lo i64) (hi i64)) -> i64
+    (let* ((mid (fxshr (fx+ lo hi) 1)) (r (fx+ (obj-rela o) (fx* mid 24))))
+      (cond ((fx>= lo hi) (error "dwarf_layout: string without a relocation"))
+            ((fx= (bytes-u64-at (obj-b o) r) off) (bytes-u64-at (obj-b o) (fx+ r 16)))
+            ((fx< (bytes-u64-at (obj-b o) r) off) (addend o off (fx+ mid 1) hi))
+            (t (addend o off lo mid)))))
+
+  ;; Bytes that a form takes at p.
+  (def- form-size ((b str) (p i64) (form i64)) -> i64
+    (cond ((member form '(11 12 17)) 1)
+          ((member form '(5 18)) 2)
+          ((member form '(6 14 16 19 23)) 4)
+          ((member form '(1 7 20 32)) 8)
+          ((member form '(13 15 21)) (fx- (leb-end b p) p))
+          ((member form '(9 24)) (fx+ (fx- (leb-end b p) p) (uleb b p 0)))
+          ((fx= form 10) (fx+ 1 (byte b p)))
+          ((fx= form 3) (fx+ 2 (bytes-u16-at b p)))
+          ((fx= form 4) (fx+ 4 (bytes-u32-at b p)))
+          ((fx= form 8) (fx+ 1 (len (cstr b p))))
+          ((fx= form 25) 0)
+          (t (error (cat "dwarf_layout: unknown form " (str form))))))
+
+  ;; Value of a form at p: a string, a number, or nil for a form that no type attribute read here uses.
+  (def- form-value ((o Obj) (p i64) (form i64))
+    (let ((b (obj-b o)))
+      (cond ((fx= form 8) (cstr b p))
+            ((fx= form 14)
+             (cstr b (fx+ (obj-strs o) (if (fx= (obj-nrela o) 0) (bytes-u32-at b p)
+                                           (addend o (fx- p (obj-info o)) 0 (obj-nrela o))))))
+            ((member form '(11 17)) (byte b p))
+            ((member form '(5 18)) (bytes-u16-at b p))
+            ((member form '(6 19)) (bytes-u32-at b p))
+            ((member form '(15 21)) (uleb b p 0))
+            ((fx= form 13) (sleb b p))
+            ((fx= form 25) 1)
+            (t nil))))
+
+  ;; Decodes the attributes at p that describe types: sibling 1, name 3, byte size 11, bit size 13, enumerator value 28,
+  ;; upper bound 47, count 55, member offset 56, declaration 60, encoding 62 and type 73.
+  (def- decode ((o Obj) (p i64) (as list) (tag i64) (kids bool) (acc list)) -> Die
+    (if (null as)
+      (make-die tag kids (fx- p (obj-info o)) acc)
+      (let ((at (car (car as))) (form (nth 1 (car as))))
+        (decode o (fx+ p (form-size (obj-b o) p form)) (cdr as) tag kids
+                (if (member at '(1 3 11 13 28 47 55 56 60 62 73)) (cons (list at (form-value o p form)) acc) acc)))))
+
+  ;; The entry at off; tag 0 ends a list of children.
+  (def- die ((o Obj) (off i64)) -> Die
+    (let* ((p (fx+ (obj-info o) off)) (code (uleb (obj-b o) p 0)))
+      (if (fx= code 0)
+        (make-die 0 nil (fx+ off 1) nil)
+        (let ((a (map-get (obj-codes o) code)))
+          (decode o (leb-end (obj-b o) p) (nth 2 a) (car a) (nth 1 a) nil)))))
+
+  ;; Offset of the entry after d and its children.
+  (def- after ((o Obj) (d Die)) -> i64
+    (cond ((not (die-kids d)) (die-next d))
+          ((attr d 1) (attr d 1))
+          (t (after-list o (die-next d)))))
+  (def- after-list ((o Obj) (off i64)) -> i64
+    (let ((d (die o off))) (if (fx= (die-tag d) 0) (die-next d) (after-list o (after o d)))))
+
+  ;; Entries of the list of children at off.
+  (def- children ((o Obj) (off i64) (acc (list Die))) -> (list Die)
+    (let ((d (die o off))) (if (fx= (die-tag d) 0) (reverse acc) (children o (after o d) (cons d acc)))))
+
+  ;; The type entry behind typedefs, const, volatile and _Atomic. A qualified void has no entry behind it.
+  (def- resolve ((o Obj) (off i64)) -> Die
+    (let ((d (die o off))) (if (and (member (die-tag d) '(22 38 53 71)) (attr d 73)) (resolve o (attr d 73)) d)))
+
+  ;; Access type of a resolved entry: u8..u64, i8..i64, f32 or f64; agg for a struct, union or array.
+  (def- kind ((d Die)) -> str
+    (let ((bits (str (fx* 8 (or (attr d 11) 8)))))
+      (cond ((member (die-tag d) '(1 19 23)) "agg")
+            ((fx= (die-tag d) 36) (cat (cond ((member (attr d 62) '(5 6)) "i") ((fx= (attr d 62) 4) "f") (t "u")) bits))
+            ((member (die-tag d) '(4 15)) (cat "u" bits))
+            (t (error (cat "dwarf_layout: unknown type tag " (str (die-tag d))))))))
+
+  ;; Bytes of a resolved type; an array's are those of its elements times its dimensions.
+  (def- size-of ((o Obj) (d Die)) -> i64
+    (if (fx= (die-tag d) 1)
+      (dimensions (children o (die-next d) nil) (size-of o (resolve o (attr d 73))))
+      (or (attr d 11) 8)))
+  (def- dimensions ((ds (list Die)) (n i64)) -> i64 (if (null ds) n (dimensions (cdr ds) (fx* n (dimension (car ds))))))
+
+  ;; FFI type of a resolved C type, and "result (parameter ...)" of the function type or function d. A struct passed by
+  ;; value has no FFI type: a call with agg doesn't compile.
+  (def- ffi-type ((d Die)) -> str
+    (let ((k (kind d)))
+      (cond ((fx= (die-tag d) 15) "c-ptr")
+            ((and (equal k "u8") (fx= (or (attr d 62) 0) 2)) "bool")
+            ((member k '("u8" "u16")) "u32")
+            ((member k '("i8" "i16")) "i32")
+            ((equal k "i64") "int")
+            (t k))))
+  (def- signature ((o Obj) (d Die)) -> str
+    (cat (if (attr d 73) (ffi-type (resolve o (attr d 73))) "void") " ("
+         (string-join (parameters o (if (die-kids d) (children o (die-next d) nil) nil)) " ") ")"))
+  (def- parameters ((o Obj) (ds (list Die))) -> (list str)
+    (cond ((null ds) nil)
+          ((fx= (die-tag (car ds)) 5) (cons (ffi-type (resolve o (attr (car ds) 73))) (parameters o (cdr ds))))
+          (t (parameters o (cdr ds)))))
+
+  ;; Signature of the function that a resolved member type points to, or "".
+  (def- callback ((o Obj) (d Die)) -> str
+    (let ((f (if (and (fx= (die-tag d) 15) (attr d 73)) (resolve o (attr d 73)) d)))
+      (if (fx= (die-tag f) 21) (cat " " (signature o f)) "")))
+
+  ;; Adds "(path offset kind)" of every member of ms, nested structs included, with the signature of a function pointer,
+  ;; and "(path.len n)" and "(path.item size kind)" of every array. The item of an array of arrays is a whole row. A
+  ;; bit-field has no address, so it raises.
+  (def- fields ((o Obj) (path str) (base i64) (ms (list Die)) (acc (list str))) -> (list str)
+    (if (or (null ms) (not (fx= (die-tag (car ms)) 13)))
+      (if (null ms) acc (fields o path base (cdr ms) acc))
+      (let* ((m (car ms)) (name (if (attr m 3) (cat path "." (attr m 3)) path)) (off (fx+ base (or (attr m 56) 0)))
+             (ty (if (attr m 13) (error (cat "dwarf_layout: bit-field " name)) (resolve o (attr m 73))))
+             (own (if (attr m 3) (cons (cat "(" name " " (str off) " " (kind ty) (callback o ty) ")") acc) acc)))
+        (fields o path base (cdr ms)
+                (cond ((member (die-tag ty) '(19 23)) (fields o name off (children o (die-next ty) nil) own))
+                      ((fx= (die-tag ty) 1) (array-rows o name ty (children o (die-next ty) nil) own))
+                      (t own))))))
+
+  (def- array-rows ((o Obj) (name str) (ty Die) (ds (list Die)) (acc (list str))) -> (list str)
+    (let ((item (resolve o (attr ty 73))))
+      (cons (cat "(" name ".item " (str (dimensions (cdr ds) (size-of o item))) " " (if (cdr ds) "agg" (kind item)) ")")
+            (cons (cat "(" name ".len " (str (dimension (car ds))) ")") acc))))
+
+  ;; Element count of an array's first dimension; 0 for a flexible array.
+  (def- dimension ((d Die)) -> i64 (cond ((attr d 55) (attr d 55)) ((attr d 47) (fx+ (attr d 47) 1)) (t 0)))
+
+  ;; Walks the file-level entries from off and adds the fields and "(name.size n)" of every struct or typedef in names,
+  ;; "(name result (parameter ...))" of every function and "(name value)" of every enumerator.
+  (def- roots ((o Obj) (off i64) (names (list str)) (acc (list str))) -> (list str)
+    (let* ((d (die o off)) (name (if (attr d 3) (string-downcase (attr d 3)) nil)))
+      (cond ((null names) acc)
+            ((fx= (die-tag d) 0) (error (cat "dwarf_layout: no C name " (car names))))
+            ((and (member (die-tag d) '(19 22)) name (not (attr d 60)) (member name names))
+             (let ((ty (resolve o off)))
+               (if (and (fx= (die-tag ty) 19) (attr ty 11))
+                 (roots o (after o d) (drop name names nil)
+                        (fields o name 0 (children o (die-next ty) nil)
+                                (cons (cat "(" name ".size " (str (attr ty 11)) ")") acc)))
+                 (roots o (after o d) names acc))))
+            ((and (fx= (die-tag d) 46) name (member name names))
+             (roots o (after o d) (drop name names nil) (cons (cat "(" name " " (signature o d) ")") acc)))
+            ((fx= (die-tag d) 4)
+             (let ((rows (enumerators (children o (die-next d) nil) names nil)))
+               (roots o (after o d) (drop-rows rows names) (append rows acc))))
+            (t (roots o (after o d) names acc)))))
+  (def- enumerators ((ds (list Die)) (names (list str)) (acc (list str))) -> (list str)
+    (cond ((null ds) acc)
+          ((member (string-downcase (attr (car ds) 3)) names)
+           (enumerators (cdr ds) names (cons (cat "(" (attr (car ds) 3) " " (str (attr (car ds) 28)) ")") acc)))
+          (t (enumerators (cdr ds) names acc))))
+  (def- drop-rows ((rows (list str)) (names (list str))) -> (list str)
+    (if (null rows) names
+      (let ((name (sub (car rows) 1 (string-find (car rows) " " 0))))
+        (drop-rows (cdr rows) (drop (string-downcase name) names nil)))))
+
+  ;; xs without x.
+  (def- drop ((x str) (xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) acc) ((equal (car xs) x) (drop x (cdr xs) acc)) (t (drop x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Layout table of the named structs, functions and enumerators of object file b, as s-expression text. The names are
+  ;; in lower case, as the reader leaves symbols, and every one must be found.
+  (def layout ((b str) (names (list str))) -> (list str)
+    (let ((o (open-obj b))) (roots o (die-next (die o 11)) names nil)))
+
+  ;; What the layout of one type raises.
+  (def- raised ((b str) (name str)) -> str !try
+    (str (at (xa-try (lambda () -> any (layout b (list name)))) 1)))
+
+  ;; Raises unless b lays name out as rows, in order.
+  (def- expect! ((b str) (name str) (rows (list str))) -> bool
+    (or (equal (reverse (layout b (list name))) rows) (error (cat "dwarf_layout: self-test failed for " name))))
+
+  ;; Compiles system headers with cc in dir and checks types of well-known layout, and that a type that is missing or
+  ;; has a bit-field raises. The bit-field of iphdr comes first, so its message shows that members are read in order.
+  (def self-test! ((cc str) (dir str) (target str)) -> bool (!fs-ro !exec !try)
+    (let* ((obj (sh/path-join dir "layout_probe.o"))
+           (r (sh/exec-cmd (list cc "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-include" "time.h" "-include"
+                                 "netinet/in.h" "-include"
+                                 "netinet/ip.h" "-x" "c" "-c" "/dev/null" "-o" obj) ""))
+           (b (if (fx= (at r 0) 0) (read-file obj) (error (cat "dwarf_layout: self-test build failed: " (at r 2)))))
+           (in6 "(sockaddr_in6.sin6_addr") (u (cat in6 ".__in6_u")))
+      (expect! b "timespec" '("(timespec.size 16)" "(timespec.tv_sec 0 i64)" "(timespec.tv_nsec 8 i64)"))
+      (if (fx< (string-find (raised b "no_such_type") "no C name no_such_type" 0) 0)
+          (error "dwarf_layout: self-test found no_such_type"))
+      (if (fx>= (string-find target "linux" 0) 0)
+        (progn
+          (expect! b "sockaddr_in6"
+            (list "(sockaddr_in6.size 28)" "(sockaddr_in6.sin6_family 0 u16)" "(sockaddr_in6.sin6_port 2 u16)"
+                  "(sockaddr_in6.sin6_flowinfo 4 u32)" (cat in6 " 8 agg)") (cat u " 8 agg)")
+                  (cat u ".__u6_addr8 8 agg)") (cat u ".__u6_addr8.len 16)") (cat u ".__u6_addr8.item 1 u8)")
+                  (cat u ".__u6_addr16 8 agg)") (cat u ".__u6_addr16.len 8)") (cat u ".__u6_addr16.item 2 u16)")
+                  (cat u ".__u6_addr32 8 agg)") (cat u ".__u6_addr32.len 4)") (cat u ".__u6_addr32.item 4 u32)")
+                  "(sockaddr_in6.sin6_scope_id 24 u32)"))
+          (or (fx>= (string-find (raised b "iphdr") "bit-field iphdr.ihl" 0) 0)
+              (error "dwarf_layout: self-test read a bit-field")))
+        t))))

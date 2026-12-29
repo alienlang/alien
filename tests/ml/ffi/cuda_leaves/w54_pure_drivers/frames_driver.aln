@@ -1,0 +1,34 @@
+;;; tests/ml/ffi/cuda_leaves/w54_pure_drivers/frames_driver.aln -- Host program of m18_ann_rl_verb_frames_fs_test.aln,
+;;; which builds it with the C runtime:
+;;;
+;;;   RUNS FLAGS          traces every case and prints its digest, then runs the other checks. FLAGS is 1 if the C
+;;;                       compiler preserves FP exception flags, whose digest is then printed too
+;;;   RUNS FLAGS CASE     prints the trace of one case
+
+(import w54_pure_drivers.native)
+(import w54_pure_drivers.frames_cases :only (cases case-text))
+(import w54_pure_drivers.frames_session)
+(import w54_pure_drivers.frames_trace :only (trace-case!))
+(import w54_pure_drivers.frames_checks :as checks)
+(import str :as s)
+
+;; Traces the cases from number c on, or only one of them.
+(def- trace-cases! ((cs (list (pair str str))) (c i64) (n i64) (flags bool) (only i64)) -> bool (!io !ffi)
+  (or (null cs)
+      (progn
+        (if (or (fx< only 0) (fx= only c))
+          (progn (trace-case! c (case-text (car cs)) n (fx> n 1))
+                 (print (cat (s/pad-left (hex (g hash)) 16 "0")
+                             (if flags (cat " " (s/pad-left (hex (g flag-hash)) 16 "0")) ""))))
+          t)
+        (trace-cases! (cdr cs) (fx+ c 1) n flags only))))
+
+;; Program entry.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (only (if (cddr args) (s/parse-uint (nth 2 args)) -1)))
+    (g! st (record RtState) tok (zalloc 2560) toks (zalloc 512) echo (if (fx< only 0) 0 1))
+    (each (i 0 64) (st-u64 (g toks) (fx* 8 i) (token i)))
+    (trace-cases! (cases) 0 (s/parse-uint (nth 0 args)) (equal (nth 1 args) "1") only)
+    (if (fx< only 0) (checks/run-checks!) t)
+    (release (g st) (g tok) (g toks))
+    0))

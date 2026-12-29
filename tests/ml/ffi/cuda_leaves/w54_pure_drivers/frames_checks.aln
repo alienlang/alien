@@ -1,0 +1,304 @@
+;;; tests/ml/ffi/cuda_leaves/w54_pure_drivers/frames_checks.aln -- Direct checks of the frame leaves and dispatchers:
+;;; verb contracts, cut and random frames next to unreadable pages, null driver handles, short reply buffers and kernel
+;;; coverage.
+
+(module w54_pure_drivers.frames_checks
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.frames_cases :only (cases case-text))
+  (import w54_pure_drivers.frames_session)
+  (import w54_pure_drivers.frames_trace :only (trace-case!))
+  (import str :as s)
+  (export run-checks!)
+
+  (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+  (extern-c c-page "getpagesize" () -> i32)
+  (extern-c c-operands "w54_operands" ((p c-ptr) (n i64)) -> i64)
+
+  (def- each-case ((cs (list (pair str str))) (check (fn (str) bool (!io !ffi)))) -> bool (!io !ffi)
+    (or (null cs) (progn (funcall check (case-text (car cs))) (each-case (cdr cs) check))))
+  (def- letters () -> str "AHQL")
+  (def- family-index ((verb str)) -> i64 (string-find (letters) (byte-str (family verb)) 0))
+  (def- byte-str ((c i64)) -> str (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZ" (fx- c 65) (fx- c 64)))
+  (def- verb-of ((text str)) -> str (car (s/split-ws text)))
+
+  ;;; Frames next to unreadable pages.
+
+  ;; Two pages, the second unreadable. at-guard copies n bytes so that they end there.
+  (def- guarded () -> int !ffi
+    (let* ((page (c-page)) (p (c-mmap 0 (fx* 2 page) (macro "PROT_READ | PROT_WRITE")
+                                      (macro "MAP_PRIVATE | MAP_ANONYMOUS") -1 0)))
+      (chk (and (< p 18446744073709551615) (fx= (c-mprotect (+ p page) page (macro "PROT_NONE")) 0)) "guard page")
+      p))
+  (def- at-guard! ((map int) (from int) (n i64)) -> int !ffi
+    (chk (fx<= n (c-page)) "part larger than a page")
+    (let ((p (+ map (fx- (c-page) n)))) (copy! p from n) p))
+  (def- unmap! ((map int)) -> bool !ffi (fx= (c-munmap map (fx* 2 (c-page))) 0))
+
+  ;; Verb leaf of family f.
+  (def- verb-leaf ((f i64) (v int) (n int) (out int) (on int)) -> int !ffi
+    (case f
+      (0 (call "w4b_ann_verb" v n out on)) (1 (call "w4b_hstup_verb" v n out on))
+      (2 (call "w4d_rq_verb" v n out on)) (t (call "w4d_rl_verb" v n out on))))
+
+  ;; Argument kind i of a contract, how many kinds come before the first 0, and how many of them are tensors.
+  (def- kind-at ((r int) (i i64)) -> i64 !ffi
+    (small (u64-and (u64-shr (if (fx< i 16) (rd r RtVfVerb.lo) (rd r RtVfVerb.hi)) (fx* 4 (fxmod i 16))) 15)))
+  (def- kinds ((r int) (i i64)) -> i64 !ffi (if (or (fx= i 32) (fx= (kind-at r i) 0)) i (kinds r (fx+ i 1))))
+  (def- tensors ((r int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0 (fx+ (if (fx<= (kind-at r i) (enum RT_VF_OFF)) 1 0) (tensors r (fx+ i 1) n))))
+
+  ;; Checks the contract at out of verb v, whose tensors and arguments must fill its counts, and refusals of bad
+  ;; buffers. Data types of HSTUP and the seed of ANN operation 16 are parsed apart.
+  (def- check-contract! ((f i64) (op i64) (v int) (n i64) (out int)) -> bool !ffi
+    (let* ((size (const RtVfVerb.size)) (nk (kinds out 0))
+           (apart (cond ((fx= f 1) (rd out RtVfVerb.aux)) ((and (fx= f 0) (fx= op 16)) 1) (t 0))))
+      (chk (fx= (tensors out 0 nk) (rd out RtVfVerb.nslots)) "tensor kinds fill nslots")
+      (chk (fx= (fx+ nk apart) (rd out RtVfVerb.nargs)) "argument kinds fill nargs")
+      (chk (= (verb-leaf f v n (+ out 1) (fx- size 1)) -1) "short contract")
+      (chk (= (verb-leaf f v -1 out size) -1) "negative verb length")
+      (chk (= (verb-leaf f 0 n out size) -1) "null verb")
+      (chk (= (verb-leaf f v n 0 size) -1) "null contract")))
+
+  ;; Verb of a case cut to n bytes in family f. Only the full name in its own family has a contract, and nothing is
+  ;; written for others. Returns the bit of the operation.
+  (def- check-verb! ((text int) (own bool) (prepares bool) (n i64) (full i64) (f i64) (m0 int) (m1 int)) -> i64 !ffi
+    (let* ((size (const RtVfVerb.size)) (v (at-guard! m0 text n)) (out (+ m1 (fx- (c-page) size)))
+           (_f (fill! out 170 size)) (op (verb-leaf f v n out size)))
+      (if (< op 0)
+        (progn (chk (and (= op -1) (fx= (untouched out size 170) size)) "unknown verb writes nothing")
+               (chk (or (fx< n full) (not own) prepares) "known verb")
+               0)
+        (progn (chk (and (fx= n full) own (< op 32)) "exact verb names only")
+               (check-contract! f (small op) v n out)
+               (fxshl 1 (small op))))))
+  ;; How many bytes from p on are v, up to n.
+  (def- untouched ((p int) (n i64) (v i64)) -> i64 !ffi
+    (if (or (fx= n 0) (not (fx= (ld-u8 p 0) v))) 0 (fx+ 1 (untouched (+ p 1) (fx- n 1) v))))
+
+  ;; Operations seen in family f over all cases and lengths.
+  (def- operations! ((cs (list (pair str str))) (f i64) (m0 int) (m1 int) (seen i64)) -> i64 !ffi
+    (if (null cs) seen
+      (let* ((verb (verb-of (case-text (car cs)))) (full (len verb))
+             (prepares (or (equal (case-text (car cs)) "RQ_PREPARE") (equal (case-text (car cs)) "RL_WARMUP"))))
+        (with-bufs ((text (fx+ full 1)))
+          (text! text (fx+ full 1) verb)
+          (let ((bits (cuts! text (fx= (family-index verb) f) prepares full full f m0 m1)))
+            (operations! (cdr cs) f m0 m1 (fxor seen bits)))))))
+  (def- cuts! ((text int) (own bool) (prepares bool) (n i64) (full i64) (f i64) (m0 int) (m1 int)) -> i64 !ffi
+    (if (fx< n 0) 0 (fxor (check-verb! text own prepares n full f m0 m1)
+                          (cuts! text own prepares (fx- n 1) full f m0 m1))))
+  (def- check-verbs! ((m0 int) (m1 int)) -> bool !ffi
+    (each (f 0 4) (chk (fx= (operations! (cases) f m0 m1 0) (nth f '(131071 32767 511 16383)))
+                       "every operation has a verb")))
+
+  ;; Sizes of the request and output of family f; ANN operation 13 queues up to 8 steps. RQ and RL have their tensors
+  ;; apart.
+  (def- request-size ((f i64)) -> i64
+    (nth f (list (const W4bAnnReq.size) (const W4bHstupReq.size) (const W4dRqReq.size) (const W4dRlReq.size))))
+  (def- slots-size ((f i64)) -> i64 (if (fx= f 2) (fx* (const RtRqFrame.slots.len) (const RtRqFrame.slots.item))
+                                        (fx* (const RtRlFrame.slots.len) (const RtRlFrame.slots.item))))
+  (def- output-size ((f i64) (op i64)) -> i64 !ffi
+    (case f
+      (0 (fx- (if (fx= op 13) (macro "RT_ANN_FRAME(8)") (macro "RT_ANN_FRAME(2)")) (const RtAnnFrame.plan)))
+      (1 (fx- (const RtHstupFrame.size) (const RtHstupFrame.plan)))
+      (2 (fx- (const RtRqFrame.size) (const RtRqFrame.plan)))
+      (t (fx- (const RtRlFrame.size) (const RtRlFrame.plan)))))
+
+  ;; Runs the leaf of family f with its parts at guard pages. Fault 1 to 3 cuts the request, tensors or output by one
+  ;; byte, and 4 to 6 passes a null pointer with the full length.
+  (def- run-frame ((f i64) (maps (list int)) (req int) (slots int) (fault i64)) -> int !ffi
+    (let* ((rn (fx- (request-size f) (if (fx= fault 1) 1 0))) (sn (fx- (slots-size f) (if (fx= fault 2) 1 0)))
+           (on (fx- (output-size f (ld-u32 req 0)) (if (fx= fault 3) 1 0)))
+           (part (lambda ((k i64) (p int)) -> int (if (fx= fault k) 0 p)))
+           (r (part 4 (at-guard! (nth 0 maps) req rn))) (s (part 5 (at-guard! (nth 1 maps) slots sn)))
+           (room (+ (nth 2 maps) (fx- (c-page) on)))
+           (_z (fill! room 0 on)) (o (part 6 room)))
+      (case f
+        (0 (call "w4b_ann_run" r rn o on)) (1 (call "w4b_hstup_run" r rn o on))
+        (2 (call "w4d_rq_run" r rn s sn o on)) (t (call "w4d_rl_run" r rn s sn o on)))))
+
+  ;; Stores the operation number of a request, which is a 4- or an 8-byte word.
+  (def- op! ((f i64) (req int) (op i64)) -> bool !ffi (if (fx< f 2) (st-u32 req 0 op) (st-u64 req 0 op)))
+
+  ;; Parses the current tokens into the zeroed frame u, as the dispatchers do. Returns where its tensors are.
+  (def- parse-frame! ((f i64) (u int) (v int) (op i64)) -> int !ffi
+    (let* ((st (g st)) (args (+ (g toks) 24)) (nargs (rd v RtVfVerb.nargs)) (aux (rd v RtVfVerb.aux))
+           (arg (lambda ((i i64)) -> int (ld-u64 args (fx* 8 i))))
+           (rc (case f
+                 (0 (call "rt_vf_args" st args v (ref "rt_ann_slot") (addr u RtAnnFrame.req.slots)
+                          (const W4bAnnSlot.size) (addr u RtAnnFrame.req.p)
+                                       (addr u RtAnnFrame.req.f0)))
+                 (1 (call "rt_vf_args" st args v (ref "rt_hstup_slot") (addr u RtHstupFrame.req.slots)
+                          (const W4bHstupSlot.size)
+                                       (addr u RtHstupFrame.req.p) (addr u RtHstupFrame.req.f0)))
+                 (2 (call "rt_vf_args" st args v (ref "rt_rq_slot") (addr u RtRqFrame.slots) (const W4dRqSlot.size)
+                          (addr u RtRqFrame.req.p)
+                                       (addr u RtRqFrame.req.f0)))
+                 (t (call "rt_vf_args" st args v (ref "rt_rl_slot") (addr u RtRlFrame.slots) (const W4dRlSlot.size)
+                          (addr u RtRlFrame.req.p)
+                                       (addr u RtRlFrame.req.f))))))
+      (op! f u op)
+      (chk (fx= rc 0) "case parses")
+      (case f
+        (1 (chk (or (fx= aux 0) (call "rt_hstup_parse_dt" (arg (fx- nargs aux)) (addr u RtHstupFrame.req.dt0)))
+                "first data type")
+           (chk (or (not (fx= aux 2)) (call "rt_hstup_parse_dt" (arg (fx- nargs 1)) (addr u RtHstupFrame.req.dt1)))
+                "second data type")
+           u)
+        (2 (wr! u RtRqFrame.req.nslots (rd v RtVfVerb.nslots)) (addr u RtRqFrame.slots))
+        (3 (wr! u RtRlFrame.req.nslots (rd v RtVfVerb.nslots)) (addr u RtRlFrame.slots))
+        (t u))))
+
+  ;; An accepted request fails closed with each fault and with operations that don't exist. Returns 1 if the case has a
+  ;; frame that its leaf accepts.
+  (def- check-frame! ((maps (list int)) (text str)) -> i64 !ffi
+    (fresh!)
+    (build! text)
+    (let* ((verb (text-at (token 2))) (f (family-index verb)) (u (zalloc (macro "RT_ANN_FRAME(8)")))
+           (v (zalloc (const RtVfVerb.size)))
+           (op (verb-leaf f (token 2) (len verb) v (const RtVfVerb.size)))
+           (parsed (and (>= op 0) (fx> (rd v RtVfVerb.nargs) 0)))
+           (slots (if parsed (parse-frame! f u v (small op)) u))
+           (passed (and parsed (= (run-frame f maps u slots 0) 0))))
+      (if passed
+        (progn
+          (each (fault 1 7) (if (or (not (fx= (fxmod fault 3) 2)) (fx> f 1))
+                                (chk (< (run-frame f maps u slots fault) 0) "cut or null part") t))
+          (each (bad 17 20) (op! f u bad) (chk (< (run-frame f maps u slots 0) 0) "operation that doesn't exist")))
+        t)
+      (release u v)
+      (if passed 1 0)))
+  (def- passing ((maps (list int)) (cs (list (pair str str)))) -> i64 !ffi
+    (if (null cs) 0 (fx+ (check-frame! maps (case-text (car cs))) (passing maps (cdr cs)))))
+
+  ;; Random operands, mostly small so that some requests pass, never leave the parts. The tensors are the second half.
+  (def- check-frames! () -> bool !ffi
+    (let ((maps (list (guarded) (guarded) (guarded))) (raw (alloc 2048)))
+      (check-verbs! (nth 0 maps) (nth 1 maps))
+      (chk (fx> (passing maps (cases)) 70) "most cases have a frame that passes")
+      (each (i 0 40000)
+        (c-operands raw 2048)
+        (op! (fxand i 3) raw (rnd32 18))
+        (run-frame (fxand i 3) maps raw (+ raw 1024) 0))
+      (release raw)
+      (chk (and (unmap! (nth 0 maps)) (unmap! (nth 1 maps)) (unmap! (nth 2 maps))) "munmap")))
+
+  ;;; Dispatchers.
+
+  ;; A driver that reports success with a null handle: the load fails with code 0 and keeps no state, and the next one
+  ;; works. A row is the verb, the mode, the driver calls and the error.
+  (def- check-null! ((row list)) -> bool (!io !ffi)
+    (fresh!)
+    (build! (nth 0 row))
+    (g! calls 0 fail 0 null (nth 1 row))
+    (let ((pay (alloc 64)) (code (zalloc 64)) (text (zalloc 256)) (st (g st)))
+      (let ((r (dispatch! pay 64 code text 256)))
+        (g! null 0)
+        (chk (and (fx= r -1) (equal (text-at code) "ERR_CUDA") (equal (text-at text) (nth 3 row))
+                  (= (g calls) (nth 2 row))
+                  (= (rd st RtState.cu.ann_mod) 0) (= (rd st RtState.cu.hstup_mod) 0) (= (rd st RtState.cu.rq_state) 0)
+                  (= (rd st RtState.cu.rl_ctx) 0))
+             (cat (nth 0 row) " with a null handle: got " (str r) " " (text-at code) "|" (text-at text) " after "
+                  (str (g calls)) " calls"))
+        (chk (fx= (dispatch! pay 64 code text 256) 1) "load after a null handle"))
+      (release pay code text))
+    (drop-state! 0))
+  (def- null-rows () -> list
+    '(("ANN_PREPARE" 1 1 "cuModuleLoadDataEx(ann) failed: 0")
+      ("HSTUP_PREPARE" 1 1 "cuModuleLoadDataEx(RT_HSTUP_PTX) failed (0)")
+      ("HSTUP_PREPARE" 2 2 "cuModuleGetFunction(hstup_layernorm_f32) failed (0)")
+      ("RQ_PREPARE" 1 2 "RT_RQ_PTX module load failed: 0")
+      ("RL_WARMUP" 1 1 "RL cuModuleLoadData failed: 0")))
+
+  ;; Outcome of a request: its result, error code, reply and error text, "" for a buffer that was not written.
+  (struct Outcome (rc i64) (code str) (reply str) (text str))
+
+  ;; Changes request variant v of 0 to 9: one token too many (2), a bad last (3) or first (4) argument, an empty tensor
+  ;; (5), an old mock device (6), or a capture (9). Variant 1 has a cold module whose load fails; 7 and 8 fail driver
+  ;; call 2 and 4.
+  (def- vary! ((v i64)) -> bool !ffi
+    (let ((last (fx- (count nt) 1)))
+      (case v
+        (2 (add-token! "7"))
+        (3 (if (fx> last 2) (token! last "1.5x") t))
+        (4 (if (fx> last 2) (token! 3 "999") t))
+        (5 (wr! (slot-at 1) RtSlot.numel 0))
+        (6 (text! (addr (g st) RtState.sm_arch) 6 "sm_75") (wr! (g st) RtState.cu.is_mock 1))
+        (9 (capture-into-first!))
+        (t t)))
+    (g! calls 0 quiet 1 fail (case v (1 1) (7 2) (8 4) (t 0))))
+
+  ;; Sends variant v of a request with a reply buffer of rn bytes and an error buffer of tn, both inside 512 bytes of
+  ;; 0xA5.
+  (def- send! ((text str) (v i64) (reply int) (rn i64) (error-text int) (tn i64)) -> Outcome (!io !ffi)
+    (fill! reply 165 512)
+    (fill! error-text 165 512)
+    (fresh!)
+    (if (and (not (fx= v 1)) (fx< v 7)) (warm-up! (family text)))
+    (build! text)
+    (vary! v)
+    (let* ((code (zalloc 64)) (rc (dispatch! reply rn code error-text tn))
+           (written (lambda ((p int) (n i64)) -> str (if (or (fx= n 0) (fx= (ld-u8 p 0) 165)) "" (text-at p))))
+           (r (make-outcome rc (text-at code) (written reply rn) (written error-text tn))))
+      (g! fail 0)
+      (forget-captures!)
+      (drop-state! 0)
+      (g! quiet 0)
+      (release code)
+      r))
+
+  ;; Sends the request again with one of the two buffers cut to 0, 1, 2, 3, 7, 8 or 9 bytes, to one byte short of the
+  ;; text and to its exact length: the same result, the full text cut like snprintf, and no byte outside. ANN, HSTUP and
+  ;; RQ have always written the empty reply before anything else, whatever the size.
+  (def- check-sizes! ((text str) (v i64) (full Outcome) (reply int) (error-text int)) -> bool (!io !ffi)
+    (each (which 0 2)
+      (let* ((whole (if (fx= which 0) (outcome-reply full) (outcome-text full)))
+             (buf (if (fx= which 0) reply error-text)))
+        (each (k 0 9)
+          (let* ((n (if (fx< k 7) (nth k '(0 1 2 3 7 8 9)) (fx+ (len whole) (fx- k 7))))
+                 (r (send! text v reply (if (fx= which 0) n 512) error-text (if (fx= which 1) n 512)))
+                 (used (if (and (fx= n 0) (fx= which 0)) 1 n))
+                 (cut (if (fx< (len whole) n) whole (sub whole 0 (if (fx= n 0) 0 (fx- n 1))))))
+            (chk (and (fx= (outcome-rc r) (outcome-rc full)) (equal (outcome-code r) (outcome-code full))
+                      (fx= (ld-u8 reply 511) 165)
+                      (fx= (untouched (+ buf used) (fx- 512 used) 165) (fx- 512 used))
+                      (or (equal whole "") (fx= n 0) (equal (text-at buf) cut)))
+                 (cat text " variant " (str v) (if (fx= which 0) " reply" " error") " size " (str n) ": got "
+                      (str (outcome-rc r)) " " (outcome-code r))))))))
+
+  ;; Bit v for a refused variant, and bits 10 and 11 for accepted requests without and with a reply.
+  (def- check-variants! ((text str) (v i64) (seen i64)) -> i64 (!io !ffi)
+    (if (fx= v 10) seen
+      (with-bufs ((reply 512) (error-text 512))
+        (let ((full (send! text v reply 512 error-text 512)))
+          (check-sizes! text v full reply error-text)
+          (let ((kind (cond ((fx< (outcome-rc full) 0) v) ((equal (outcome-reply full) "") 10) (t 11))))
+            (check-variants! text (fx+ v 1) (fxor seen (fxshl 1 kind))))))))
+  (def- variants! ((texts (list str)) (seen i64)) -> i64 (!io !ffi)
+    (if (null texts) seen (variants! (cdr texts) (check-variants! (car texts) 0 seen))))
+  (def- texts ((cs (list (pair str str)))) -> (list str)
+    (if (null cs) '("ANN_NOPE" "HSTUP_NOPE" "RQ_NOPE" "RL_NOPE") (cons (case-text (car cs)) (texts (cdr cs)))))
+
+  ;; Device addresses with the top byte 0xb4 of an Arm heap tag give the trace of plain ones: no leaf takes them for
+  ;; negative.
+  (def- check-tagged! () -> bool (!io !ffi)
+    (each-case (cases)
+      (lambda ((text str)) -> bool
+        (trace-case! 0 text 2 nil)
+        (let ((plain (g hash)))
+          (g! tag (heap-tag))
+          (trace-case! 0 text 2 nil)
+          (g! tag 0)
+          (chk (= (g hash) plain) (cat text ": another trace with tagged addresses"))))))
+
+  ;; Runs every check on the state that the traces left.
+  (def run-checks! () -> bool (!io !ffi)
+    (check-frames!)
+    (each (i 0 5) (check-null! (nth i (null-rows))))
+    (chk (fx= (fxand (variants! (texts (cases)) 0) 4094) 4094)
+         "every kind of refusal, and accepted requests with and without a reply")
+    (check-tagged!)
+    (chk (kernels-run? (fx+ (fx+ (macro "RT_ANN_NFN") (macro "RT_HSTUP_FN_COUNT"))
+                            (fx+ (enum RT_RQ_FN_COUNT) (macro "RL_FN_COUNT")))) "every kernel ran")))

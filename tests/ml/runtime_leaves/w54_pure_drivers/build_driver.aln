@@ -1,0 +1,27 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/build_driver.aln -- Command line of driver_build.aln, for suites that can't
+;;; import it because their library directories don't include this one:
+;;;
+;;;   build_driver.aln DIR NAME TAG CC LIB_DIR "MAIN.aln FILE.aln ..." "LEAF.als ..." [COMPILER_FLAG | OBJECT] ...
+;;;
+;;; Prints the path of the program.
+
+(import str :as s)
+(import w54_pure_drivers.driver_build :as db)
+(import w54_pure_drivers.dwarf_layout :as dwarf)
+
+;; The arguments that are flags, or the ones that aren't.
+(def- select ((xs (list str)) (flags bool)) -> (list str)
+  (cond ((null xs) nil) ((eq (s/starts-with (car xs) "-") flags) (cons (car xs) (select (cdr xs) flags)))
+        (t (select (cdr xs) flags))))
+
+;; Program entry.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (target (db/host-target)))
+    (cond ((fx< (length args) 7) (error "build_driver: expected 7 arguments"))
+          ((null target) (error "build_driver: no Alien target for this host")))
+    (let ((dir (nth 0 args)) (cc (nth 3 args)) (rest (cddr (cddr (cddr (cdr args))))))
+      (dwarf/self-test! cc dir (str target))
+      (print (db/build! (db/make-driver (nth 1 args) dir (str target) (nth 4 args) (s/split-ws (nth 5 args))
+                                        (s/split-ws (nth 6 args)) nil)
+                        cc (nth 2 args) (select rest t) (select rest nil)))
+      0)))
