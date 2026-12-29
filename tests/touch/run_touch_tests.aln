@@ -653,7 +653,7 @@
     "tests/touch/aot/parity/edge_apps.aln" "tests/touch/aot/parity/engines.aln" "tests/touch/aot/parity/gates.aln"
     "tests/touch/aot/parity/kt_chunking.aln" "tests/touch/aot/parity/models.aln" "tests/touch/aot/parity/probes.aln"
     "tests/touch/aot/parity/row_reuse.aln" "tests/touch/aot/parity/ui_store.aln" "tests/touch/aot/parity/wave2.aln"
-    "tests/touch/aot/parity/wave2_r12.aln" "tests/touch/aot/parity/wire.aln"))
+    "tests/touch/aot/parity/wave2_r12.aln" "tests/touch/aot/parity/wire.aln" "tests/touch/aot/parity/ev_fields.aln"))
 
 ;; The topic modules that hold the mobile CLI and Wave 1A checks.
 (def- cli-wave1a-files () -> (list str)
@@ -2569,10 +2569,13 @@
          (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
                    (list "build/alien-run" "--no-cache" "tests/touch/aot/test_aot_arm64_minimal.aln" (cat root "/aot_arm64")))
                  (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
+         (fev (run "Emitted event-record field parity"
+                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch"
+                       "--lib-dir" "tests/touch/aot" "tests/touch/aot/parity/ev_fields.aln")))
          (f26 (diff-reload-suite r15))
          (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
                 (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ f4 fshake f5 f7c fruntime fcodec f9 f10 f11 f14 f24 f26 f28)))
+    (+ f4 fshake f5 f7c fruntime fcodec f9 f10 f11 f14 f24 fev f26 f28)))
 
 ;; Shard 8 (private scratch): layout_v2, reload, reconcile and VM leaves with their mutants, and the tagged heap.
 (def- run-shard-8 () -> i64 (!io !exec)

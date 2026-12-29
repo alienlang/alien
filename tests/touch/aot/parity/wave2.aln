@@ -531,8 +531,8 @@
       "  }\n"
       "}\n"
       "public struct RecM1EffectReceipt: Swift.Sendable, Swift.Hashable { public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64; public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8 }\n"
-      "public protocol RecM1NativeViewSlot { associatedtype Body: View; @MainActor func makeNativeView(kind: Swift.String, config: Swift.String, wireId: Swift.UInt32, emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> Body }\n"
-      "public struct RecM1DefaultNativeSlot: RecM1NativeViewSlot { public init() {}; public func makeNativeView(kind: Swift.String, config: Swift.String, wireId: Swift.UInt32, emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> some View { Color.clear } }\n"
+      "public protocol RecM1NativeViewSlot { associatedtype Body: View; @MainActor func makeNativeView(kind: Swift.String, config: Swift.String, wireId: Swift.UInt32, emitEvent: @escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void) -> Body }\n"
+      "public struct RecM1DefaultNativeSlot: RecM1NativeViewSlot { public init() {}; public func makeNativeView(kind: Swift.String, config: Swift.String, wireId: Swift.UInt32, emitEvent: @escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void) -> some View { Color.clear } }\n"
       "public struct RecM1RowViewId: Swift.Hashable, Swift.Sendable { public let mountEpoch: Swift.UInt64; public let listId: Swift.UInt32; public let rowIndex: Swift.UInt32 }\n"))
 
   ;; Build RecH1UIMain driver exercising emitted RecM1RootView geometry recovery.

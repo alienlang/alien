@@ -91,7 +91,7 @@ public protocol "
   associatedtype Body: View
   @ViewBuilder func makeNativeView(kind: Swift.String, config: Swift.String,
                                    wireId: Swift.UInt32,
-                                   emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> Body
+                                   emitEvent: @escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void) -> Body
 }
 
 public struct "
@@ -100,7 +100,7 @@ public struct "
   public init() {}
   public func makeNativeView(kind: Swift.String, config: Swift.String,
                              wireId: Swift.UInt32,
-                             emitEvent: @escaping @MainActor (Swift.Int32, Swift.String) -> Void) -> some View {
+                             emitEvent: @escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void) -> some View {
     Color.clear.accessibilityIdentifier(\"native:\" + kind)
   }
 }
