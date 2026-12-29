@@ -143,10 +143,16 @@
     (cstr-bytes-len i64)
     (cstr-arena-bytes i64)
     (kvec-map (map str i64)) ; raw AmVal bytes -> 8B-aligned ro-off
-    (need-lo i64) (need-hi i64))
+    (need-lo i64) (need-hi i64)
+    (f-ret i64-vec))
 
   (def- wpool-new ((schema-desc str)) -> WPool
-    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 (map) 0 0))
+    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 (map) 0 0 (i64-vec-make 0 0)))
+
+  (def- wpool-with-fret ((wp WPool) (fr i64-vec)) -> WPool
+    (make-wpool (wpool-ro-chunks-rev wp) (wpool-ro-off wp) (wpool-cstr-map wp) (wpool-cstr-n wp)
+                (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp) (wpool-cstr-bytes-len wp)
+                (wpool-cstr-arena-bytes wp) (wpool-kvec-map wp) (wpool-need-lo wp) (wpool-need-hi wp) fr))
 
   (def- wpool-intern-cstr ((wp WPool) (s str)) -> (pair WPool (pair i64 i64))
     (let ((hit (get (wpool-cstr-map wp) s)))
@@ -165,7 +171,7 @@
                             (cons n (wpool-cstr-lens-rev wp))
                             (fx+ rel n)
                             ab
-                            (wpool-kvec-map wp) (wpool-need-lo wp) (wpool-need-hi wp))
+                            (wpool-kvec-map wp) (wpool-need-lo wp) (wpool-need-hi wp) (wpool-f-ret wp))
                 info)))))
 
   (def- zero-bytes ((n i64) (acc str)) -> str
@@ -185,7 +191,7 @@
                             (wpool-cstr-map wp) (wpool-cstr-n wp)
                             (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp)
                             (wpool-cstr-bytes-len wp) (wpool-cstr-arena-bytes wp)
-                            (put (wpool-kvec-map wp) bs off) (wpool-need-lo wp) (wpool-need-hi wp))
+                            (put (wpool-kvec-map wp) bs off) (wpool-need-lo wp) (wpool-need-hi wp) (wpool-f-ret wp))
                 off)))))
 
   ;; Build the compact 2-byte-per-entry u16 offset table off[0..N] for contiguous cstr bytes.
@@ -210,63 +216,115 @@
   ;;     bit 1 allocates l-t0 (1 local); bit 2 allocates l-t0..l-t2 (3 locals),
   ;;   base-i64 + t-cnt .. peak-loc-1 = lexical i64 temporaries, reusable at scope exit.
   ;; expr-local-mask-work must mirror the scheduler's scratch-slot and temp-local usage.
+  ;; Compact 5-field emitter state with 7-byte in-register instruction packer:
+  ;;   acc:  up to 7 pending bytes in bits 0..55 + byte count (0..7) in bits 56..58
+  ;;   cfg:  nparams | (sp? << 16) | (tail? << 17)
+  ;;   curs: next-loc(0..11) | peak-loc(12..23) | max-slot(24..35) | bdepth(36..47)
   (struct WFnSt
     (code-rev (list str))
-    (nparams i64)
-    (has-sp bool)
-    (next-loc i64)
-    (peak-loc i64)
-    (max-slot i64)
-    (bdepth i64)
-    (has-tail bool)
+    (acc i64)
+    (cfg i64)
+    (curs i64)
     (pool WPool))
 
   (data WLowRes
     (WLowOk (st WFnSt))
     (WLowErr (code i64) (msg str)))
 
-  (def- sp-slots ((st WFnSt)) -> i64 (if (wfnst-has-sp st) 1 0))
+  (def- pack-curs ((nl i64) (pk i64) (ms i64) (bd i64)) -> i64
+    (fxor nl (fxor (fxshl pk 12) (fxor (fxshl ms 24) (fxshl bd 36)))))
+
+  (def- wfnst-new ((np i64) (has-sp bool) (nl i64) (pk i64) (ms i64)
+                   (bd i64) (has-tail bool) (wp WPool)) -> WFnSt
+    (make-wfnst nil 0
+                (fxor np (fxor (if has-sp 65536 0) (if has-tail 131072 0)))
+                (pack-curs nl pk ms bd)
+                wp))
+
+  (def- wfnst-nparams ((st WFnSt)) -> i64 (fxand (wfnst-cfg st) 65535))
+  (def- wfnst-has-sp ((st WFnSt)) -> bool (not (fx= (fxand (wfnst-cfg st) 65536) 0)))
+  (def- wfnst-has-tail ((st WFnSt)) -> bool (not (fx= (fxand (wfnst-cfg st) 131072) 0)))
+  (def- wfnst-next-loc ((st WFnSt)) -> i64 (fxand (wfnst-curs st) 4095))
+  (def- wfnst-peak-loc ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 12) 4095))
+  (def- wfnst-max-slot ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 24) 4095))
+  (def- wfnst-bdepth ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 36) 4095))
+
+  (def- sp-slots ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-cfg st) 16) 1))
   (def- l-sp ((st WFnSt)) -> i64 (wfnst-nparams st))
   (def- l-t0 ((st WFnSt)) -> i64 (fx+ (sp-slots st) (wfnst-nparams st)))
   (def- l-t1 ((st WFnSt)) -> i64 (fx+ (fx+ 1 (sp-slots st)) (wfnst-nparams st)))
   (def- l-t2 ((st WFnSt)) -> i64 (fx+ (fx+ 2 (sp-slots st)) (wfnst-nparams st)))
 
+  (def- push-acc-bytes! ((sb !strbuf) (w i64) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (push-acc-bytes! (strbuf-push-byte! sb (fxand w 255)) (fxshr w 8) (fx- n 1))))
+
+  (def- flush-acc ((st WFnSt)) -> WFnSt
+    (let ((a (wfnst-acc st)))
+      (if (fx= a 0)
+        st
+        (let* ((n (fxshr a 56))
+               (bs (strbuf-to-str (push-acc-bytes! (strbuf-new n) a n))))
+          (make-wfnst (cons bs (wfnst-code-rev st)) 0 (wfnst-cfg st) (wfnst-curs st) (wfnst-pool st))))))
+
   (def- emit ((st WFnSt) (bs str)) -> WFnSt
-    (make-wfnst (cons bs (wfnst-code-rev st)) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st)
-                (wfnst-peak-loc st) (wfnst-max-slot st) (wfnst-bdepth st)
-                (wfnst-has-tail st) (wfnst-pool st)))
+    (let ((s1 (flush-acc st)))
+      (make-wfnst (cons bs (wfnst-code-rev s1)) 0 (wfnst-cfg s1) (wfnst-curs s1) (wfnst-pool s1))))
 
   (def- emit-b1 ((st WFnSt) (op i64)) -> WFnSt
-    (emit st (bytes-byte op)))
+    (let* ((a (wfnst-acc st))
+           (n (fxshr a 56)))
+      (if (fx< n 7)
+        (let ((na (fx+ a (fx+ (fxshl (fxand op 255) (fx* n 8)) 72057594037927936))))
+          (make-wfnst (wfnst-code-rev st) na (wfnst-cfg st) (wfnst-curs st) (wfnst-pool st)))
+        (emit-b1 (flush-acc st) op))))
+
+  (def- emit-b2 ((st WFnSt) (b0 i64) (b1 i64)) -> WFnSt
+    (let* ((a (wfnst-acc st))
+           (n (fxshr a 56)))
+      (if (fx<= n 5)
+        (let* ((w (fxor (fxand b0 255) (fxshl (fxand b1 255) 8)))
+               (na (fx+ a (fx+ (fxshl w (fx* n 8)) 144115188075855872))))
+          (make-wfnst (wfnst-code-rev st) na (wfnst-cfg st) (wfnst-curs st) (wfnst-pool st)))
+        (emit-b2 (flush-acc st) b0 b1))))
+
+  (def- emit-b4 ((st WFnSt) (w32 i64)) -> WFnSt
+    (let* ((a (wfnst-acc st))
+           (n (fxshr a 56)))
+      (if (fx<= n 3)
+        (let ((na (fx+ a (fx+ (fxshl (fxand w32 4294967295) (fx* n 8)) 288230376151711744))))
+          (make-wfnst (wfnst-code-rev st) na (wfnst-cfg st) (wfnst-curs st) (wfnst-pool st)))
+        (emit-b4 (flush-acc st) w32))))
 
   (def- emit-op-u ((st0 WFnSt) (op i64) (u i64)) -> WFnSt
     (let ((st (if (fx= op (we/OP-CALL)) (note-call st0 u) st0)))
       (if (fx< u 128)
-        (emit st (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) op) u)))
+        (emit-b2 st op u)
         (emit st (strbuf-to-str (we/sb-op-u32! (strbuf-new 6) op u))))))
 
   (def- emit-op-s ((st WFnSt) (op i64) (v i64)) -> WFnSt
     (if (and (fx>= v -64) (fx< v 64))
-      (emit st (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) op) (fxand v 127))))
+      (emit-b2 st op (fxand v 127))
       (emit st (strbuf-to-str (we/sb-op-s32! (strbuf-new 6) op v)))))
 
   (def- emit-i64 ((st WFnSt) (v i64)) -> WFnSt
     (if (and (fx>= v -64) (fx< v 64))
-      (emit st (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (we/OP-I64-CONST)) (fxand v 127))))
+      (emit-b2 st (we/OP-I64-CONST) (fxand v 127))
       (emit st (strbuf-to-str (we/sb-s64! (strbuf-push-byte! (strbuf-new 11) (we/OP-I64-CONST)) v)))))
 
   (def- emit-fixnum ((st WFnSt) (v i64)) -> WFnSt
     (if (and (fx>= v -8) (fx< v 8))
-      (emit st (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (we/OP-I64-CONST)) (fxand (fxshl v 3) 127))))
+      (emit-b2 st (we/OP-I64-CONST) (fxand (fxshl v 3) 127))
       (emit st (strbuf-to-str (we/sb-fixnum! (strbuf-push-byte! (strbuf-new 11) (we/OP-I64-CONST)) v)))))
 
   (def- emit-mem ((st WFnSt) (op i64) (align i64) (off i64)) -> WFnSt
-    (emit st (strbuf-to-str (we/sb-u32! (we/sb-u32! (strbuf-push-byte! (strbuf-new 8) op) align) off))))
+    (if (and (fx< align 128) (fx< off 128))
+      (emit-b1 (emit-b2 st op align) off)
+      (emit st (strbuf-to-str (we/sb-u32! (we/sb-u32! (strbuf-push-byte! (strbuf-new 8) op) align) off)))))
 
   (def- with-pool ((st WFnSt) (wp WPool)) -> WFnSt
-    (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st)
-                (wfnst-peak-loc st) (wfnst-max-slot st) (wfnst-bdepth st)
-                (wfnst-has-tail st) wp))
+    (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st) (wfnst-curs st) wp))
 
   ;; Needed module-local helpers as two masks (ids 25..83 and 84 up, inside 61-bit fixnums).
   (def- need? ((m (pair i64 i64)) (id i64)) -> bool
@@ -286,7 +344,7 @@
                                     (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp) (wpool-cstr-bytes-len wp)
                                     (wpool-cstr-arena-bytes wp) (wpool-kvec-map wp)
                                     (if lo? (fxor (wpool-need-lo wp) b) (wpool-need-lo wp))
-                                    (if lo? (wpool-need-hi wp) (fxor (wpool-need-hi wp) b))))))))
+                                    (if lo? (wpool-need-hi wp) (fxor (wpool-need-hi wp) b)) (wpool-f-ret wp)))))))
   ;; Add the local helpers one helper calls. Builders only call ids local-specs passes them,
   ;; so this table mirrors those arguments; test_aot_wasm32 checks it against emitted calls.
   (def- expand-id ((id i64) (m (pair i64 i64))) -> (pair i64 i64)
@@ -325,27 +383,31 @@
       (if (and (fx= (car m) (car m1)) (fx= (cdr m) (cdr m1))) m1 (expand-need m1))))
 
   (def- push-depth ((st WFnSt) (d i64)) -> WFnSt
-    (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st)
-                (wfnst-peak-loc st) (wfnst-max-slot st) (fx+ (wfnst-bdepth st) d)
-                (wfnst-has-tail st) (wfnst-pool st)))
+    (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
+                (fx+ (wfnst-curs st) (fxshl d 36)) (wfnst-pool st)))
 
   (def- alloc-loc ((st WFnSt)) -> (pair WFnSt i64)
-    (let ((id (wfnst-next-loc st)))
-      (cons (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (fx+ id 1)
-                        (if (>= id (wfnst-peak-loc st)) (fx+ id 1) (wfnst-peak-loc st)) (wfnst-max-slot st) (wfnst-bdepth st)
-                        (wfnst-has-tail st) (wfnst-pool st))
-            id)))
+    (let* ((c (wfnst-curs st))
+           (id (fxand c 4095))
+           (pk (fxand (fxshr c 12) 4095))
+           (npk (if (>= id pk) (fx+ id 1) pk))
+           (nc (fxor (fx+ id 1) (fxor (fxshl npk 12) (fxand c -16777216)))))
+      (cons (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st) nc (wfnst-pool st)) id)))
 
   ;; Make local IDs scratchable again after leaving their lexical scope.
   (def- rewind-locs ((st WFnSt) (next i64)) -> WFnSt
-    (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) next (wfnst-peak-loc st)
-                (wfnst-max-slot st) (wfnst-bdepth st) (wfnst-has-tail st) (wfnst-pool st)))
+    (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
+                (fxor next (fxand (wfnst-curs st) -4096)) (wfnst-pool st)))
 
   ;; Track whether the function must load the shared scratch base on entry.
   (def- note-slots ((st WFnSt) (n i64)) -> WFnSt
-    (if (fx<= n (wfnst-max-slot st)) st
-      (make-wfnst (wfnst-code-rev st) (wfnst-nparams st) (wfnst-has-sp st) (wfnst-next-loc st) (wfnst-peak-loc st)
-                  n (wfnst-bdepth st) (wfnst-has-tail st) (wfnst-pool st))))
+    (let ((ms (wfnst-max-slot st)))
+      (if (<= n ms)
+        st
+        (let ((c (wfnst-curs st)))
+          (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
+                      (fxor (fxand c 16777215) (fxor (fxshl n 24) (fxshl (fxshr c 36) 36)))
+                      (wfnst-pool st))))))
 
   ;; Emit addr = l_sp + slot*8 (i32).
   (def- emit-slot-addr ((st WFnSt) (slot i64)) -> WFnSt
@@ -372,28 +434,31 @@
 
   (def- emit-err-check ((st WFnSt)) -> WFnSt
     ;; Compact 4B check in a single chunk: leaves i64 result on stack; branches to $exit if *cur_err != 0.
-    (let* (((sb !strbuf) (we/sb-op-u32! (we/sb-op-u32! (strbuf-new 8) (we/OP-CALL) (FN-LOCAL-ERR))
-                                       (we/OP-BR-IF) (wfnst-bdepth st))))
-      (emit (note-call st (FN-LOCAL-ERR)) (strbuf-to-str sb))))
+    (let ((bd (wfnst-bdepth st))
+          (ef (FN-LOCAL-ERR))
+          (s1 (note-call st (FN-LOCAL-ERR))))
+      (if (and (fx< ef 128) (fx< bd 128))
+        (emit-b4 s1 (fxor (we/OP-CALL) (fxor (fxshl ef 8) (fxor (fxshl (we/OP-BR-IF) 16) (fxshl bd 24)))))
+        (let (((sb !strbuf) (we/sb-op-u32! (we/sb-op-u32! (strbuf-new 8) (we/OP-CALL) ef) (we/OP-BR-IF) bd)))
+          (emit s1 (strbuf-to-str sb))))))
 
   ;; In tail position, $exit's closing end is the immediate successor, so branching to $exit is a no-op.
   (def- emit-err-maybe ((st WFnSt) (in-tail bool)) -> WFnSt
     (if in-tail st (emit-err-check st)))
 
-  ;; Convert i32 (0/1) on stack to AmVal bool (AM_FALSE=9 / AM_TRUE=17) in one chunk.
   (def- emit-bool-box ((st WFnSt)) -> WFnSt
-    (let* (((s1 !strbuf) (strbuf-push-byte! (strbuf-new 8) (we/OP-I64-EXTEND-I32-U)))
-           ((s2 !strbuf) (we/sb-s64! (strbuf-push-byte! s1 (we/OP-I64-CONST)) 3))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (we/OP-I64-SHL)))
-           ((s4 !strbuf) (we/sb-s64! (strbuf-push-byte! s3 (we/OP-I64-CONST)) 9)))
-      (emit st (strbuf-to-str (strbuf-push-byte! s4 (we/OP-I64-ADD))))))
+    (emit-b1 (emit-b2 (emit-b1 (emit-b2 (emit-b1 st (we/OP-I64-EXTEND-I32-U)) (we/OP-I64-CONST) 3) (we/OP-I64-SHL))
+                      (we/OP-I64-CONST) 9)
+             (we/OP-I64-ADD)))
 
   ;; NIL (1) and FALSE (9) differ only in bit 3. Set that bit and test once in one chunk.
   (def- emit-is-truthy ((st WFnSt)) -> WFnSt
-    (let* (((s1 !strbuf) (we/sb-s64! (strbuf-push-byte! (strbuf-new 8) (we/OP-I64-CONST)) 8))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (we/OP-I64-OR)))
-           ((s3 !strbuf) (we/sb-s64! (strbuf-push-byte! s2 (we/OP-I64-CONST)) 9)))
-      (emit st (strbuf-to-str (strbuf-push-byte! s3 (we/OP-I64-NE))))))
+    (emit-b1 (emit-b2 (emit-b1 (emit-b2 st (we/OP-I64-CONST) 8) (we/OP-I64-OR)) (we/OP-I64-CONST) 9) (we/OP-I64-NE)))
+
+  (def- emit-cond-flag ((st WFnSt) (is-b bool)) -> WFnSt
+    (if is-b
+      (emit-b1 (emit-b2 st (we/OP-I64-CONST) 17) (we/OP-I64-EQ))
+      (emit-is-truthy st)))
 
   ;; Trap AM_ERR_INVALID unless the i64 on the stack has a zero tag, branching to $exit.
   (def- sb-chk-fx! ((s0 !strbuf) (depth i64)) -> !strbuf
@@ -415,10 +480,28 @@
                                      (wfnst-bdepth st))))
       (emit (note-call st (FN-LOCAL-TRAP)) (strbuf-to-str sb))))
 
+  (def- lookup-var-raw ((env (list (pair str i64))) (name str)) -> i64
+    (cond
+      ((null env) -1)
+      ((equal (car (car env)) name) (cdr (car env)))
+      (t (lookup-var-raw (cdr env) name))))
+
   (def- lookup-var ((env (list (pair str i64))) (name str)) -> (res/Option i64)
-    (cond ((null env) (res/None))
-      ((equal (car (car env)) name) (res/Some (cdr (car env))))
-      (t (lookup-var (cdr env) name))))
+    (let ((v (lookup-var-raw env name)))
+      (if (< v 0) (res/None) (res/Some (fxand v 16777215)))))
+
+  (def- upgrade-one-var ((nm str) (env (list (pair str i64)))) -> (list (pair str i64))
+    (let ((raw (lookup-var-raw env nm)))
+      (if (or (< raw 0) (= (fxshr raw 24) 3))
+        env
+        (cons (cons nm (fxor (fxshl 3 24) (fxand raw 16777215))) env))))
+
+  (def- upgrade-fx-list ((nms (list str)) (env (list (pair str i64)))) -> (list (pair str i64))
+    (if (null nms) env (upgrade-fx-list (cdr nms) (upgrade-one-var (car nms) env))))
+
+  ;; Upgrade variables proven fixnum when e completes without trapping.
+  (def- env-after-expr ((e fe/MirExpr) (env (list (pair str i64)))) -> (list (pair str i64))
+    (upgrade-fx-list (wo/note-fx-vars e nil) env))
 
   ;; Explicit work-stack task for strictly O(1)-stack Wasm32 MIR lowering.
   (data WTask
@@ -439,7 +522,8 @@
     (WtDrain (n i64))
     (WtStore (n i64))
     (WtLet (bs (list fe/MirBind)) (body fe/MirExpr) (env (list (pair str i64))) (in-tail bool))
-    (WtLetBind (nm str) (rest (list fe/MirBind)) (body fe/MirExpr) (env (list (pair str i64))) (in-tail bool))
+    (WtLetBind (nm str) (val-tag i64) (rest (list fe/MirBind)) (body fe/MirExpr)
+               (env (list (pair str i64))) (in-tail bool))
     (WtIfC (t-e fe/MirExpr) (e-e fe/MirExpr) (env (list (pair str i64))) (in-tail bool))
     (WtIfElse (e-e fe/MirExpr) (env (list (pair str i64))) (in-tail bool))
     (WtEndDepth)
@@ -477,14 +561,17 @@
          (drain-stack-slots s2 (fx- r 1))))))
 
   ;; Schedule up to three argument expressions directly; longer lists keep the O(1)-stack WtArgs task.
+  ;; Each argument sees the tags that its evaluated predecessors prove.
   (def- args-into ((es (list fe/MirExpr)) (env (list (pair str i64))) (rest (list WTask))) -> (list WTask)
-    (cond ((null es) rest)
-          ((null (cdr es)) (cons (WtExpr (car es) env nil) rest))
-          ((null (cdr (cdr es))) (cons (WtExpr (car es) env nil) (cons (WtExpr (car (cdr es)) env nil) rest)))
-          ((null (cdr (cdr (cdr es))))
-           (cons (WtExpr (car es) env nil) (cons (WtExpr (car (cdr es)) env nil)
-                                                 (cons (WtExpr (car (cdr (cdr es))) env nil) rest))))
-          (t (cons (WtArgs es env) rest))))
+    (if (null es) rest
+      (let ((a (car es)) (more (cdr es)))
+        (cond ((null more) (cons (WtExpr a env nil) rest))
+              ((null (cdr more)) (cons (WtExpr a env nil) (cons (WtExpr (car more) (env-after-expr a env) nil) rest)))
+              ((null (cdr (cdr more)))
+               (let* ((b (car more)) (env1 (env-after-expr a env)))
+                 (cons (WtExpr a env nil)
+                       (cons (WtExpr b env1 nil) (cons (WtExpr (car (cdr more)) (env-after-expr b env1) nil) rest)))))
+              (t (cons (WtArgs es env) rest))))))
 
   ;; Schedule evaluating all arguments into the contiguous scratch array before post-task k.
   (def- sched-into-slots ((es (list fe/MirExpr)) (env (list (pair str i64))) (st WFnSt)
@@ -526,12 +613,6 @@
   (def- bool-val-expr? ((e fe/MirExpr)) -> bool
     (bool-val-expr-d? e 6))
 
-  ;; Test truthiness of an AmVal i64 on the stack; canonical booleans only need == AM_TRUE(17) (3B vs 7B).
-  (def- emit-cond-flag ((st WFnSt) (is-b bool)) -> WFnSt
-    (if is-b
-      (let (((s1 !strbuf) (we/sb-s64! (strbuf-push-byte! (strbuf-new 4) (we/OP-I64-CONST)) 17)))
-        (emit st (strbuf-to-str (strbuf-push-byte! s1 (we/OP-I64-EQ)))))
-      (emit-is-truthy st)))
 
   ;; Emit n closing OP-END bytes, decrementing block depth by n (O(1) stack).
   (def- emit-n-ends ((st WFnSt) (n i64)) -> WFnSt
@@ -584,9 +665,10 @@
           (t -1)))
 
   ;; Checked signed division by 2^k rounds toward zero, not toward -infinity.
-  (def- emit-div-pow2 ((s WFnSt) (k i64)) -> WFnSt
+  (def- emit-div-pow2 ((s WFnSt) (k i64) (proven-fx bool)) -> WFnSt
     (let* ((tmp (l-t0 s))
-           (s1 (emit-chk-fixnum (emit-op-u s (we/OP-LOCAL-TEE) tmp) tmp))
+           (s0 (emit-op-u s (we/OP-LOCAL-TEE) tmp))
+           (s1 (if proven-fx s0 (emit-chk-fixnum s0 tmp)))
            (s2 (emit-b1 (emit-i64 (emit-op-u s1 (we/OP-LOCAL-GET) tmp) 63) (we/OP-I64-SHR-S)))
            (s3 (emit-b1 (emit-i64 s2 (fx* 8 (fx- (fxshl 1 k) 1))) (we/OP-I64-AND)))
            (s4 (emit-b1 (emit-i64 (emit-b1 s3 (we/OP-I64-ADD)) k) (we/OP-I64-SHR-S))))
@@ -602,10 +684,21 @@
   (def- sched-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (env (list (pair str i64)))
                      (st WFnSt) (in-tail bool) (rest (list WTask)))
       -> (res/Result (pair WFnSt (list WTask)) (pair i64 str))
-    (let* ((kind (arith-kind op)) (shift (match rhs ((fe/MEInt v) (opt/pow2-shift v)) (_ -1))))
+    (let* ((kind (arith-kind op))
+           (shift (if (or (= kind 3) (= kind 4)) (match rhs ((fe/MEInt v) (opt/pow2-shift v)) (_ -1)) -1)))
       (cond
-        ((and (or (= kind 3) (= kind 4)) (> shift 0))
-         (res/Ok (cons st (cons (WtExpr lhs env nil) (cons (WtTailOp 2 kind shift "" nil) rest)))))
+        ((> shift 0)
+         (let* ((lt (wo/expr-tag-fast lhs env (wpool-f-ret (wfnst-pool st))))
+                (enc-sh (if (= lt 3) (fx+ shift 64) shift)))
+           (res/Ok (cons st (cons (WtExpr lhs env nil) (cons (WtTailOp 2 kind enc-sh "" nil) rest))))))
+        ((and (>= kind 14) (<= kind 16))
+         (let ((f-ret (wpool-f-ret (wfnst-pool st))))
+           (if (and (= (wo/expr-tag-fast lhs env f-ret) 3) (= (wo/expr-tag-fast rhs env f-ret) 3))
+             (let ((wop (cond ((= kind 14) (we/OP-I64-AND))
+                              ((= kind 15) (we/OP-I64-OR))
+                              (t (we/OP-I64-XOR)))))
+               (res/Ok (cons st (args-into (list lhs rhs) env (cons (WtTailOp 17 wop 0 "" nil) rest)))))
+             (sched-checked-call (list lhs rhs) env st (fx+ (FN-LOCAL-ADD) kind) in-tail rest))))
         ((or (= kind 0) (= kind 1))
          (match rhs
            ((fe/MEInt v)
@@ -636,9 +729,12 @@
                  (res/Ok (cons st (cons (WtExpr rhs env nil) (cons (WtTailOp 1 (FN-LOCAL-EQ-I32) v "" in-tail) rest))))
                  (sched-checked-call (list lhs rhs) env st (FN-LOCAL-EQ-IMM) in-tail rest)))
               (_
-               (if (or (wo/immediate-expr? lhs) (wo/immediate-expr? rhs))
-                 (sched-checked-call (list lhs rhs) env st (FN-LOCAL-EQ-IMM) in-tail rest)
-                 (res/Ok (cons st (args-into (list lhs rhs) env (cons (WtTailOp 1 (FN-LOCAL-EQ) 0 "" in-tail) rest))))))))))
+               (let ((f-ret (wpool-f-ret (wfnst-pool st))))
+                 (if (or (wo/immediate-expr? lhs) (wo/immediate-expr? rhs)
+                         (> (wo/expr-tag-fast lhs env f-ret) 0) (> (wo/expr-tag-fast rhs env f-ret) 0))
+                   (sched-checked-call (list lhs rhs) env st (FN-LOCAL-EQ-IMM) in-tail rest)
+                   (res/Ok (cons st (args-into (list lhs rhs) env
+                                               (cons (WtTailOp 1 (FN-LOCAL-EQ) 0 "" in-tail) rest)))))))))))
         (t (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_wasm32: unsupported binop " op)))))))
 
   ;; Schedule string op lowering on the explicit work stack, fusing cstr RHS forms.
@@ -778,13 +874,13 @@
        (sched-checked-call args env st (fx+ (FN-LOCAL-MK-VEC5) (fx- (len args) 5)) in-tail rest))
       (t (sched-into-slots args env st (WtTailOp 10 (len args) 0 op in-tail) rest))))
 
-  (def- lower-prim-slotted ((op str) (n i64) (s1 WFnSt) (in-tail bool)) -> WLowRes
+  (def- lower-prim-slotted ((op str) (n i64) (s1 WFnSt) (in-tail bool)) -> (res/Result WFnSt (pair i64 str))
     (let ((base 0))
       (cond
         ((equal op "vec")
          (let* ((s3 (if (= n 0) (emit-op-s s1 (we/OP-I32-CONST) 0) (emit-slot-addr s1 base)))
                 (s4 (emit-op-s s3 (we/OP-I32-CONST) n)))
-           (WLowOk (emit-err-maybe (emit-op-u s4 (we/OP-CALL) (FN-LOCAL-MK-VEC)) in-tail))))
+           (res/Ok (emit-err-maybe (emit-op-u s4 (we/OP-CALL) (FN-LOCAL-MK-VEC)) in-tail))))
         ((equal op "vec-slice")
          (let* ((t1 (l-t1 s1)) (t2 (l-t2 s1))
                 (s2 (emit-op-u (emit-mem (emit-slot-addr s1 (fx+ base 1)) (we/OP-I64-LOAD) 3 0) (we/OP-LOCAL-SET) t1))
@@ -795,8 +891,8 @@
                 (s7 (emit-b1 (emit-i64 (emit-op-u s6 (we/OP-LOCAL-GET) t1) 3) (we/OP-I64-SHR-S)))
                 (s8 (emit-b1 (emit-i64 (emit-op-u s7 (we/OP-LOCAL-GET) t2) 3) (we/OP-I64-SHR-S)))
                 (s9 (emit-op-u s8 (we/OP-GLOBAL-GET) 4)))
-           (WLowOk (emit-err-maybe (emit-op-u s9 (we/OP-CALL) (FN-VEC-SLICE)) in-tail))))
-        (t (WLowErr (p/AM-ERR-VERIFY) (cat "aot_wasm32: unsupported prim " op))))))
+           (res/Ok (emit-err-maybe (emit-op-u s9 (we/OP-CALL) (FN-VEC-SLICE)) in-tail))))
+        (t (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_wasm32: unsupported prim " op)))))))
 
   (def- pop-params-rev ((st WFnSt) (i i64)) -> WFnSt
     (if (< i 0) st (pop-params-rev (emit-op-u st (we/OP-LOCAL-SET) i) (fx- i 1))))
@@ -808,25 +904,29 @@
       (emit-b1 s2 (we/OP-END))))
 
   ;; Execute a post-evaluation tail emission WtTailOp after sub-expressions finish.
-  (def- run-tail-op ((tag i64) (a i64) (b i64) (op str) (in-tail bool) (st WFnSt)) -> WLowRes
+  (def- run-tail-op ((tag i64) (a i64) (b i64) (op str) (in-tail bool) (st WFnSt)) -> (res/Result WFnSt (pair i64 str))
     (case tag
-      ((0) (WLowOk (emit-err-maybe (emit-op-u st (we/OP-CALL) a) in-tail)))
-      ((1) (WLowOk (emit-err-maybe (emit-op-u (emit-op-s st (we/OP-I32-CONST) b) (we/OP-CALL) a) in-tail)))
+      ((0) (res/Ok (emit-err-maybe (emit-op-u st (we/OP-CALL) a) in-tail)))
+      ((1) (res/Ok (emit-err-maybe (emit-op-u (emit-op-s st (we/OP-I32-CONST) b) (we/OP-CALL) a) in-tail)))
       ((2)
-       (if (= a 3)
-         (WLowOk (emit-div-pow2 st b))
-         (let ((s1 (emit-chk-fixnum (emit-op-u st (we/OP-LOCAL-TEE) (l-t0 st)) (l-t0 st))))
-           (WLowOk (emit-b1 (emit-i64 s1 (fxshl 8 b)) (we/OP-I64-REM-S))))))
+       (let ((proven-fx (>= b 64))
+             (sh (fxand b 63)))
+         (if (= a 3)
+           (res/Ok (emit-div-pow2 st sh proven-fx))
+           (let ((s1 (if proven-fx
+                       st
+                       (emit-chk-fixnum (emit-op-u st (we/OP-LOCAL-TEE) (l-t0 st)) (l-t0 st)))))
+             (res/Ok (emit-b1 (emit-i64 s1 (fxshl 8 sh)) (we/OP-I64-REM-S)))))))
       ((3)
        (let ((s3 (emit-bool-box (emit-op-u st (we/OP-CALL) (FN-LOCAL-STR-EQ)))))
-         (WLowOk (emit-err-maybe s3 in-tail))))
+         (res/Ok (emit-err-maybe s3 in-tail))))
       ((4)
        (let ((s3 (emit-b1 (emit-i64 (emit-op-u st (we/OP-CALL) (FN-LOCAL-STR-BYTE-LEN)) 3) (we/OP-I64-SHL))))
-         (WLowOk (emit-err-maybe s3 in-tail))))
+         (res/Ok (emit-err-maybe s3 in-tail))))
       ((5)
        (let* ((s2 (emit-op-u st (we/OP-GLOBAL-GET) 4))
               (s3 (emit-b1 (emit-i64 (emit-op-u s2 (we/OP-CALL) (FN-STR-CODEPOINTS)) 3) (we/OP-I64-SHL))))
-         (WLowOk (emit-err-maybe s3 in-tail))))
+         (res/Ok (emit-err-maybe s3 in-tail))))
       ((6)
        (let* ((t1 (l-t1 st)) (t2 (l-t2 st))
               (s2 (emit-op-u (emit-mem (emit-slot-addr st 1) (we/OP-I64-LOAD) 3 0) (we/OP-LOCAL-SET) t1))
@@ -837,43 +937,46 @@
               (s7 (emit-b1 (emit-i64 (emit-op-u s6 (we/OP-LOCAL-GET) t1) 3) (we/OP-I64-SHR-S)))
               (s8 (emit-b1 (emit-i64 (emit-op-u s7 (we/OP-LOCAL-GET) t2) 3) (we/OP-I64-SHR-S)))
               (s9 (emit-op-u s8 (we/OP-GLOBAL-GET) 4)))
-         (WLowOk (emit-err-maybe (emit-op-u s9 (we/OP-CALL) (FN-STR-SLICE)) in-tail))))
-      ((7) (WLowOk (emit-bool-box (emit-tag-pred-i32 st op))))
-      ((8) (WLowOk (emit-err-maybe (emit-b1 (emit-i64 (emit-op-u st (we/OP-CALL) (FN-LOCAL-VEC-LEN)) 3) (we/OP-I64-SHL)) in-tail)))
+         (res/Ok (emit-err-maybe (emit-op-u s9 (we/OP-CALL) (FN-STR-SLICE)) in-tail))))
+      ((7) (res/Ok (emit-bool-box (emit-tag-pred-i32 st op))))
+      ((8) (res/Ok (emit-err-maybe (emit-b1 (emit-i64 (emit-op-u st (we/OP-CALL) (FN-LOCAL-VEC-LEN)) 3) (we/OP-I64-SHL)) in-tail)))
       ((9)
        (let* ((ir (wpool-intern-cstr (wfnst-pool st) op))
               (s2 (with-pool st (car ir)))
               (s3 (emit-op-s s2 (we/OP-I32-CONST) (car (cdr ir)))))
-         (WLowOk (emit-err-maybe (emit-op-u s3 (we/OP-CALL) (FN-LOCAL-MK-PAIR-CSTR)) in-tail))))
+         (res/Ok (emit-err-maybe (emit-op-u s3 (we/OP-CALL) (FN-LOCAL-MK-PAIR-CSTR)) in-tail))))
       ((10) (lower-prim-slotted op a st in-tail))
       ((11)
        (let* ((s2 (pop-params-rev st (fx- a 1)))
               (s3 (emit-tail-fuel s2)))
-         (WLowOk (emit-op-u s3 (we/OP-BR) (fx- (wfnst-bdepth s3) 1)))))
+         (res/Ok (emit-op-u s3 (we/OP-BR) (fx- (wfnst-bdepth s3) 1)))))
       ((12)
        (let* ((s3 (emit-op-s st (we/OP-I32-CONST) a))
               (s4 (if (= b 0) (emit-op-s s3 (we/OP-I32-CONST) 0) (emit-slot-addr s3 0)))
               (s5 (emit-op-s s4 (we/OP-I32-CONST) b)))
-         (WLowOk (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-STRUCT)) in-tail))))
+         (res/Ok (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-LOCAL-MK-STRUCT)) in-tail))))
       ((13)
        (let* ((s3 (emit-b1 (emit-op-u st (we/OP-CALL) (FN-LOCAL-STRUCT-TAG-OF)) (we/OP-I64-EXTEND-I32-U)))
               (s4 (emit-b1 (emit-i64 s3 3) (we/OP-I64-SHL))))
-         (WLowOk (emit-err-maybe s4 in-tail))))
+         (res/Ok (emit-err-maybe s4 in-tail))))
       ((14)
        (let* ((shift (if (< b 0) 16 0))
               (tagv (opt/runtime-struct-tag a (if (< b 0) 0 b)))
               (s2 (emit-op-s st (we/OP-I32-CONST) (fxshr tagv shift)))
               (s3 (emit-op-s s2 (we/OP-I32-CONST) shift)))
-         (WLowOk (emit-err-maybe (emit-op-u s3 (we/OP-CALL) (FN-LOCAL-STRUCT-PRED)) in-tail))))
+         (res/Ok (emit-err-maybe (emit-op-u s3 (we/OP-CALL) (FN-LOCAL-STRUCT-PRED)) in-tail))))
       ((15)
        (let* ((s2 (emit-op-u st (we/OP-GLOBAL-GET) 3))
               (s3 (emit-slot-addr s2 0))
               (s4 (emit-op-s s3 (we/OP-I32-CONST) a))
               (s5 (emit-op-u s4 (we/OP-GLOBAL-GET) 4)))
-         (WLowOk (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-MK-VNODE)) in-tail))))
-      (else
+         (res/Ok (emit-err-maybe (emit-op-u s5 (we/OP-CALL) (FN-MK-VNODE)) in-tail))))
+      ((16)
        (let ((s3 (emit-bool-box (emit-op-u (emit-op-s st (we/OP-I32-CONST) a) (we/OP-CALL) (FN-LOCAL-STR-EQ-CSTR)))))
-         (WLowOk (emit-err-maybe s3 in-tail))))))
+         (res/Ok (emit-err-maybe s3 in-tail))))
+      (else
+       (let ((s1 (if (> b 0) (emit-i64 st b) st)))
+         (res/Ok (emit-b1 s1 a))))))
 
   ;; Dispatch one MirExpr onto the WTask stack. Only forms that allocate locals themselves
   ;; (let, case, match, and, or) schedule a rewind, since sub-expressions rewind their own.
@@ -895,7 +998,8 @@
            ((res/None) (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_wasm32: unbound var " nm))))
            ((res/Some loc) (res/Ok (cons (emit-op-u st (we/OP-LOCAL-GET) loc) rest)))))
         ((fe/MELet bs body) (res/Ok (cons st (cons (WtLet bs body env in-tail) rest))))
-        ((fe/MEIf c t-e e-e) (res/Ok (cons st (cons (WtCond c env) (cons (WtIfC t-e e-e env in-tail) rest)))))
+        ((fe/MEIf c t-e e-e)
+         (res/Ok (cons st (cons (WtCond c env) (cons (WtIfC t-e e-e (env-after-expr c env) in-tail) rest)))))
         ((fe/MECase sc arms def-e) (res/Ok (cons st (cons (WtExpr sc env nil) (cons (WtCaseSc arms def-e env in-tail) rest)))))
         ((fe/MEMatch sc arms) (res/Ok (cons st (cons (WtExpr sc env nil) (cons (WtMatchSc arms env in-tail) rest)))))
         ((fe/MEAnd es) (res/Ok (cons st (cons (WtAnd es env in-tail) rest))))
@@ -939,6 +1043,14 @@
            (sched-checked-call args env st (fx+ (USER-FN-BASE) fn-idx) in-tail rest)))
         ((fe/METrap code) (res/Ok (cons (emit-trap st code) rest))))))
 
+  (def- fx-cmp-wop ((op str) (neg? bool)) -> i64
+    (cond
+      ((equal op "<") (if neg? (we/OP-I64-GE-S) (we/OP-I64-LT-S)))
+      ((equal op "<=") (if neg? (we/OP-I64-GT-S) (we/OP-I64-LE-S)))
+      ((equal op ">") (if neg? (we/OP-I64-LE-S) (we/OP-I64-GT-S)))
+      ((equal op ">=") (if neg? (we/OP-I64-LT-S) (we/OP-I64-GE-S)))
+      (t -1)))
+
   ;; Lower a MirExpr directly into an unboxed i32 boolean (0/1) in condition position.
   (def- step-wcond ((e fe/MirExpr) (env (list (pair str i64))) (st WFnSt)
                      (rest (list WTask))) -> (res/Result (pair WFnSt (list WTask)) (pair i64 str))
@@ -949,17 +1061,39 @@
       ((fe/MENot a)
        (match a
          ((fe/MENot b) (res/Ok (cons st (cons (WtCond b env) rest))))
+         ((fe/MEBinOp op l r)
+          (let ((wop (fx-cmp-wop op t))
+                (f-ret (wpool-f-ret (wfnst-pool st))))
+            (cond
+              ((and (> wop 0)
+                    (= (wo/expr-tag-fast l env f-ret) 3)
+                    (= (wo/expr-tag-fast r env f-ret) 3))
+               (res/Ok (cons st (args-into (list l r) env (cons (WtTailOp 17 wop 0 "" nil) rest)))))
+              ((equal op "=")
+               (res/Ok (cons st (cons (WtExpr a env nil)
+                                      (cons (WtTailOp 17 (we/OP-I64-EQ) 9 "k9" nil) rest)))))
+              (t (res/Ok (cons st (cons (WtCond a env) (cons (WtCondNot) rest))))))))
          (_ (res/Ok (cons st (cons (WtCond a env) (cons (WtCondNot) rest)))))))
+      ((fe/MEBinOp op l r)
+       (let ((wop (fx-cmp-wop op nil))
+             (f-ret (wpool-f-ret (wfnst-pool st))))
+         (if (and (> wop 0)
+                  (= (wo/expr-tag-fast l env f-ret) 3)
+                  (= (wo/expr-tag-fast r env f-ret) 3))
+           (res/Ok (cons st (args-into (list l r) env (cons (WtTailOp 17 wop 0 "" nil) rest))))
+           (res/Ok (cons st (cons (WtExpr e env nil) (cons (WtCondTest e) rest)))))))
       ((fe/MEAnd es)
        (cond
          ((null es) (res/Ok (cons (emit-op-s st (we/OP-I32-CONST) 1) rest)))
          ((null (cdr es)) (res/Ok (cons st (cons (WtCond (car es) env) rest))))
-         (t (res/Ok (cons st (cons (WtCond (car es) env) (cons (WtCondAnd (cdr es) env) rest)))))))
+         (t (res/Ok (cons st (cons (WtCond (car es) env)
+                                   (cons (WtCondAnd (cdr es) (env-after-expr (car es) env)) rest)))))))
       ((fe/MEOr es)
        (cond
          ((null es) (res/Ok (cons (emit-op-s st (we/OP-I32-CONST) 0) rest)))
          ((null (cdr es)) (res/Ok (cons st (cons (WtCond (car es) env) rest))))
-         (t (res/Ok (cons st (cons (WtCond (car es) env) (cons (WtCondOr (cdr es) env) rest)))))))
+         (t (res/Ok (cons st (cons (WtCond (car es) env)
+                                   (cons (WtCondOr (cdr es) (env-after-expr (car es) env)) rest)))))))
       ((fe/MEPrim op args)
        (if (and (= (len args) 1)
                 (or (equal op "nilp") (equal op "pairp") (equal op "vecp")
@@ -1014,18 +1148,30 @@
                        (cons (WtExpr (car es) env nil) (cons (WtSlotPairs (cdr es) env) rest))))))
       ((WtArgs es env)
        (if (null es) (res/Ok (cons st rest))
-         (res/Ok (cons st (cons (WtExpr (car es) env nil) (cons (WtArgs (cdr es) env) rest))))))
+         (let ((h (car es)) (more (cdr es)))
+           (res/Ok (cons st (cons (WtExpr h env nil)
+                                  (if (null more) rest (cons (WtArgs more (env-after-expr h env)) rest))))))))
       ((WtDrain n) (res/Ok (cons (drain-stack-slots st n) rest)))
       ((WtStore n) (res/Ok (cons (store-slots st (fx- n 1)) rest)))
       ((WtLet bs body env in-tail)
        (if (null bs)
          (res/Ok (cons st (cons (WtExpr body env in-tail) rest)))
-         (let ((b (car bs)))
-           (res/Ok (cons st (cons (WtExpr (fe/mirbind-val b) env nil)
-                                  (cons (WtLetBind (fe/mirbind-name b) (cdr bs) body env in-tail) rest)))))))
-      ((WtLetBind nm more body env in-tail)
-       (let* ((al (alloc-loc st)) (s2 (emit-op-u (car al) (we/OP-LOCAL-SET) (cdr al))))
-         (res/Ok (cons s2 (cons (WtLet more body (cons (cons nm (cdr al)) env) in-tail) rest)))))
+         (let* ((b (car bs))
+                (nm (fe/mirbind-name b))
+                (val (fe/mirbind-val b))
+                (f-ret (wpool-f-ret (wfnst-pool st)))
+                (env1 (env-after-expr val env))
+                (tg (wo/expr-tag-fast val env1 f-ret)))
+           (if (equal nm "_")
+             (res/Ok (cons st (cons (WtExpr val env nil)
+                                    (cons (WtDrop) (cons (WtLet (cdr bs) body env1 in-tail) rest)))))
+             (res/Ok (cons st (cons (WtExpr val env nil)
+                                    (cons (WtLetBind nm tg (cdr bs) body env1 in-tail) rest))))))))
+      ((WtLetBind nm tg more body env in-tail)
+       (let* ((al (alloc-loc st))
+              (loc (cdr al))
+              (s2 (emit-op-u (car al) (we/OP-LOCAL-SET) loc)))
+         (res/Ok (cons s2 (cons (WtLet more body (cons (cons nm (fxor (fxshl tg 24) loc)) env) in-tail) rest)))))
       ((WtIfC t-e e-e env in-tail)
        (let ((s2 (push-depth (emit-op-u st (we/OP-IF) (we/VAL-I64)) 1)))
          (res/Ok (cons s2 (cons (WtExpr t-e env in-tail) (cons (WtIfElse e-e env in-tail) rest))))))
@@ -1078,8 +1224,10 @@
        (cond
          ((null es) (res/Ok (cons (emit-i64 st 17) rest)))
          ((null (cdr es)) (res/Ok (cons st (cons (WtExpr (car es) env in-tail) rest))))
-         (t (res/Ok (cons st (cons (WtExpr (car es) env nil)
-                                   (cons (WtAndAfter (bool-val-expr? (car es)) (cdr es) env in-tail) rest)))))))
+         (t (let ((h (car es)))
+              (res/Ok (cons st (cons (WtExpr h env nil)
+                                     (cons (WtAndAfter (bool-val-expr? h) (cdr es)
+                                                       (env-after-expr h env) in-tail) rest))))))))
       ((WtAndAfter is-b more env in-tail)
        (let* ((al (alloc-loc st)) (vl (cdr al))
               (s2 (emit-op-u (car al) (we/OP-LOCAL-TEE) vl))
@@ -1092,8 +1240,10 @@
        (cond
          ((null es) (res/Ok (cons (emit-i64 st 1) rest)))
          ((null (cdr es)) (res/Ok (cons st (cons (WtExpr (car es) env in-tail) rest))))
-         (t (res/Ok (cons st (cons (WtExpr (car es) env nil)
-                                   (cons (WtOrAfter (bool-val-expr? (car es)) (cdr es) env in-tail) rest)))))))
+         (t (let ((h (car es)))
+              (res/Ok (cons st (cons (WtExpr h env nil)
+                                     (cons (WtOrAfter (bool-val-expr? h) (cdr es)
+                                                      (env-after-expr h env) in-tail) rest))))))))
       ((WtOrAfter is-b more env in-tail)
        (let* ((al (alloc-loc st)) (vl (cdr al))
               (s2 (emit-op-u (car al) (we/OP-LOCAL-TEE) vl))
@@ -1104,12 +1254,14 @@
        (cond
          ((null es) (res/Ok (cons (emit-i64 st 1) rest)))
          ((null (cdr es)) (res/Ok (cons st (cons (WtExpr (car es) env in-tail) rest))))
-         (t (res/Ok (cons st (cons (WtExpr (car es) env nil) (cons (WtDrop) (cons (WtProgn (cdr es) env in-tail) rest))))))))
+         (t (let ((h (car es)))
+              (res/Ok (cons st (cons (WtExpr h env nil)
+                                     (cons (WtDrop) (cons (WtProgn (cdr es) (env-after-expr h env) in-tail) rest)))))))))
       ((WtDrop) (res/Ok (cons (emit-b1 st (we/OP-DROP)) rest)))
       ((WtTailOp tag a b op in-tail)
        (match (run-tail-op tag a b op in-tail st)
-         ((WLowErr c m) (res/Err (cons c m)))
-         ((WLowOk s1) (res/Ok (cons s1 rest)))))))
+         ((res/Err ep) (res/Err ep))
+         ((res/Ok s1) (res/Ok (cons s1 rest)))))))
 
   ;; Strictly self-tail-recursive Wasm32 lowering trampoline (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- w-run-loop ((st WFnSt) (stk (list WTask))) -> WLowRes
@@ -1123,16 +1275,27 @@
   ;; Function Compilation, Exported Wrappers & Wasm 1.0 Module Assembly
   ;; ---------------------------------------------------------------------------
 
-  (def- param-env ((ps (list fe/MirParam)) (i i64) (acc (list (pair str i64))))
+  (def- param-env ((ps (list fe/MirParam)) (i i64) (p-tags i64-vec) (p-off i64) (acc (list (pair str i64))))
       -> (list (pair str i64))
-    (if (null ps) (reverse acc)
-      (param-env (cdr ps) (fx+ i 1) (cons (cons (fe/mirparam-name (car ps)) i) acc))))
+    (if (null ps)
+      (reverse acc)
+      (let* ((k (fx+ p-off i))
+             (tg (if (and (fx>= k 0) (fx< k (i64-vec-len p-tags))) (i64-vec-ref p-tags k) 0)))
+        (param-env (cdr ps) (fx+ i 1) p-tags p-off
+                   (cons (cons (fe/mirparam-name (car ps)) (fxor (fxshl tg 24) i)) acc)))))
 
   (def- concat-rev-sb ((xs (list str)) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb) (concat-rev-sb (cdr xs) (strbuf-push-str! sb (car xs)))))
 
+  (def- sum-str-bytes ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (sum-str-bytes (cdr xs) (fx+ acc (len (car xs))))))
+
   (def- concat-list ((xs (list str))) -> str
-    (concat-rev-sb xs (strbuf-new 256)))
+    (concat-rev-sb xs (strbuf-new (sum-str-bytes xs 0))))
+
+  (def- wfnst-code-bytes ((st WFnSt)) -> str
+    (let ((s1 (flush-acc st)))
+      (concat-list (reverse (wfnst-code-rev s1)))))
 
   ;; Check fuel/depth once in a shared helper and load scratch only if used.
   ;; Leaf functions reuse `if (result i64)` as the $exit target (-3B vs block+return).
@@ -1166,26 +1329,71 @@
     (let ((full (cat locals-enc body-bytes)))
       (cat (we/u32-leb (len full)) full)))
 
-  ;; Scan MIR expression for scratch-slot (bit 0) and temp-local needs (bit 1 = t0, bit 2 = t1..t2).
-  (def- expr-local-mask-work ((work (list fe/MirExpr)) (mask i64)) -> i64
-    (if (or (null work) (= mask 7))
+  (def- atom-mir? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MEInt _) t) ((fe/MEVar _) t) ((fe/MEStr _) t)
+      ((fe/MENil) t) ((fe/MEBool _) t) ((fe/METrap _) t)
+      (_ nil)))
+
+  ;; Single-pass O(1)-stack scan computing scratch/temp local mask (bits 0..2),
+  ;; real non-self-tail MECall presence (bit 3), and tail-position self-tail MECall presence (bit 4).
+  ;; Each work item is (in-tail? . MirExpr).
+  (def- push-shape-1 ((it bool) (e fe/MirExpr) (w (list (pair bool fe/MirExpr)))) -> (list (pair bool fe/MirExpr))
+    (if (atom-mir? e) w (cons (cons it e) w)))
+
+  (def- push-shape-es ((es (list fe/MirExpr)) (w (list (pair bool fe/MirExpr)))) -> (list (pair bool fe/MirExpr))
+    (if (null es) w (push-shape-es (cdr es) (push-shape-1 nil (car es) w))))
+
+  (def- push-shape-bs ((bs (list fe/MirBind)) (w (list (pair bool fe/MirExpr)))) -> (list (pair bool fe/MirExpr))
+    (if (null bs) w (push-shape-bs (cdr bs) (push-shape-1 nil (fe/mirbind-val (car bs)) w))))
+
+  (def- push-shape-cas ((as (list fe/MirCaseArm)) (it bool) (w (list (pair bool fe/MirExpr))))
+      -> (list (pair bool fe/MirExpr))
+    (if (null as) w (push-shape-cas (cdr as) it (cons (cons it (fe/mircasearm-body (car as))) w))))
+
+  (def- push-shape-mas ((as (list fe/MirMatchArm)) (it bool) (w (list (pair bool fe/MirExpr))))
+      -> (list (pair bool fe/MirExpr))
+    (if (null as) w (push-shape-mas (cdr as) it (cons (cons it (fe/mirmatcharm-body (car as))) w))))
+
+  (def- push-shape-progn ((es (list fe/MirExpr)) (it bool) (w (list (pair bool fe/MirExpr))))
+      -> (list (pair bool fe/MirExpr))
+    (cond
+      ((null es) w)
+      ((null (cdr es)) (cons (cons it (car es)) w))
+      (t (push-shape-progn (cdr es) it (cons (cons nil (car es)) w)))))
+
+  (def- fn-shape-work ((work (list (pair bool fe/MirExpr))) (mask i64)) -> i64
+    (if (or (null work) (= mask 31))
       mask
-      (let ((rest (cdr work)))
-        (match (car work)
-          ((fe/MELet bs body) (expr-local-mask-work (push-callees-bs bs (cons body rest)) mask))
-          ((fe/MEIf c t-e e-e) (expr-local-mask-work (cons c (cons t-e (cons e-e rest))) mask))
-          ((fe/MECase sc arms def-e) (expr-local-mask-work (cons sc (cons def-e (push-callees-cas arms rest))) mask))
-          ((fe/MEMatch sc arms) (expr-local-mask-work (cons sc (push-callees-mas arms rest)) mask))
-          ((or (fe/MEAnd es) (fe/MEOr es) (fe/MEProgn es)) (expr-local-mask-work (push-callees-es es rest) mask))
-          ((fe/MENot a) (expr-local-mask-work (cons a rest) mask))
+      (let* ((item (car work))
+             (it (car item))
+             (rest (cdr work)))
+        (match (cdr item)
+          ((fe/MEInt _) (fn-shape-work rest mask))
+          ((fe/MEVar _) (fn-shape-work rest mask))
+          ((fe/MEStr _) (fn-shape-work rest mask))
+          ((fe/MENil) (fn-shape-work rest mask))
+          ((fe/MEBool _) (fn-shape-work rest mask))
+          ((fe/MELet bs body)
+           (fn-shape-work (push-shape-bs bs (cons (cons it body) rest)) mask))
+          ((fe/MEIf c t-e e-e)
+           (fn-shape-work (cons (cons nil c) (cons (cons it t-e) (cons (cons it e-e) rest))) mask))
+          ((fe/MECase sc arms def-e)
+           (fn-shape-work (cons (cons nil sc) (cons (cons it def-e) (push-shape-cas arms it rest))) mask))
+          ((fe/MEMatch sc arms)
+           (fn-shape-work (cons (cons nil sc) (push-shape-mas arms it rest)) mask))
+          ((fe/MEAnd es) (fn-shape-work (push-shape-es es rest) mask))
+          ((fe/MEOr es) (fn-shape-work (push-shape-es es rest) mask))
+          ((fe/MENot a) (fn-shape-work (cons (cons nil a) rest) mask))
+          ((fe/MEProgn es) (fn-shape-work (push-shape-progn es it rest) mask))
           ((fe/MEBinOp op l r)
            (let* ((k (arith-kind op))
-                  (sh (match r ((fe/MEInt v) (opt/pow2-shift v)) (_ -1)))
-                  (m1 (if (and (or (= k 3) (= k 4)) (> sh 0)) (fxor mask 2) mask)))
-             (expr-local-mask-work (cons l (cons r rest)) m1)))
+                  (sh (if (or (= k 3) (= k 4)) (match r ((fe/MEInt v) (opt/pow2-shift v)) (_ -1)) -1))
+                  (m1 (if (> sh 0) (fxor mask 2) mask)))
+             (fn-shape-work (cons (cons nil l) (cons (cons nil r) rest)) m1)))
           ((fe/MEStrOp op args)
            (let ((m1 (if (equal op "slice") (fxor mask 5) mask)))
-             (expr-local-mask-work (push-callees-es args rest) m1)))
+             (fn-shape-work (push-shape-es args rest) m1)))
           ((fe/MEPrim op args)
            (let* ((n (len args))
                   (m1 (cond
@@ -1199,18 +1407,21 @@
                              (equal op "mob-min") (equal op "mob-max") (equal op "mob-abs")
                              (equal op "mob-clamp")) mask)
                         (t (fxor mask 1)))))
-             (expr-local-mask-work (push-callees-es args rest) m1)))
+             (fn-shape-work (push-shape-es args rest) m1)))
           ((fe/MEMkStruct _ _ args)
            (let ((m1 (if (and (> (len args) 6) (not (opt/all-const-amvals? args))) (fxor mask 1) mask)))
-             (expr-local-mask-work (push-callees-es args rest) m1)))
-          ((or (fe/MEStructGet obj _ _) (fe/MEStructPred obj _ _)) (expr-local-mask-work (cons obj rest) mask))
+             (fn-shape-work (push-shape-es args rest) m1)))
+          ((fe/MEStructGet obj _ _) (fn-shape-work (cons (cons nil obj) rest) mask))
+          ((fe/MEStructPred obj _ _) (fn-shape-work (cons (cons nil obj) rest) mask))
           ((fe/MEMkVNode k key pr b ch st ex)
            (let* ((exs (opt/trim-vnode-args k key pr b ch st ex))
                   (n (len exs))
                   (m1 (if (and (>= n 2) (<= n 7) (fits-i32? k)) mask (fxor mask 1))))
-             (expr-local-mask-work (push-callees-es exs rest) m1)))
-          ((fe/MECall _ _ args _ _) (expr-local-mask-work (push-callees-es args rest) mask))
-          (_ (expr-local-mask-work rest mask))))))
+             (fn-shape-work (push-shape-es exs rest) m1)))
+          ((fe/MECall _ _ args _ ist)
+           (let ((m1 (if (and it ist) (fxor mask 16) (fxor mask 8))))
+             (fn-shape-work (push-shape-es args rest) m1)))
+          (_ (fn-shape-work rest mask))))))
 
   ;; Encode only non-empty Wasm local declaration groups.
   (def- encode-locals ((n-i32 i64) (n-i64 i64)) -> str
@@ -1221,101 +1432,52 @@
       (t (cat (we/u32-leb 2) (we/u32-leb n-i32) (bytes-byte (we/VAL-I32))
               (we/u32-leb n-i64) (bytes-byte (we/VAL-I64))))))
 
-  (def- compile-one-fn ((f fe/MirFn) (wp WPool)) -> (res/Result (pair str WPool) (pair i64 str))
-    (let* ((ps (fe/mirfn-params f)) (np (len ps)) (env (param-env ps 0 nil))
-           (body-opt (wo/fold-expr (fe/mirfn-body f)))
-           (has-tail (opt/expr-has-self-tail? body-opt)) (has-call (opt/expr-has-call? body-opt))
-           (lmask (expr-local-mask-work (list body-opt) 0))
+  (def- compile-one-fn ((f fe/MirFn) (body-opt fe/MirExpr) (mtags wo/ModTags) (wp WPool))
+      -> (res/Result (pair str WPool) (pair i64 str))
+    (let* ((ps (fe/mirfn-params f)) (np (len ps))
+           (fi (fe/mirfn-fn-idx f))
+           (po (wo/modtags-p-off mtags))
+           (poff (if (and (fx>= fi 0) (fx< fi (i64-vec-len po))) (i64-vec-ref po fi) 0))
+           (env (param-env ps 0 (wo/modtags-p-tags mtags) poff nil))
+           (lmask (fn-shape-work (list (cons t body-opt)) 0))
+           (has-tail (not (= (fxand lmask 16) 0))) (has-call (not (= (fxand lmask 8) 0)))
            (has-sp (not (= (fxand lmask 1) 0))) (sp-cnt (if has-sp 1 0))
            (t-cnt (cond ((not (= (fxand lmask 4) 0)) 3) ((not (= (fxand lmask 2) 0)) 1) (t 0)))
            (init-bd (if has-tail 1 0)) (base-i64 (fx+ np sp-cnt))
-           (st0 (make-wfnst nil np has-sp (fx+ base-i64 t-cnt) (fx+ base-i64 t-cnt) 0 init-bd has-tail wp)))
+           (st0 (wfnst-new np has-sp (fx+ base-i64 t-cnt) (fx+ base-i64 t-cnt) 0 init-bd has-tail wp)))
       (match (w-run-loop st0 (list (WtExpr body-opt env t)))
         ((WLowErr c m) (res/Err (cons c m)))
         ((WLowOk st1)
          (let* ((n-i64 (fx- (wfnst-peak-loc st1) base-i64))
                 (locs (encode-locals sp-cnt n-i64))
                 (pro (build-fn-prologue np (wfnst-max-slot st1) has-call has-tail))
-                (mid (concat-list (reverse (wfnst-code-rev st1))))
+                (mid (wfnst-code-bytes st1))
                 (epi (build-fn-epilogue has-call has-tail))
                 (st2 (note-call (note-call st1 (if has-call (FN-LOCAL-ENTER) (FN-LOCAL-ENTER-LEAF)))
                                 (if has-call (FN-LOCAL-LEAVE) 0))))
            (res/Ok (cons (wrap-code-body locs (cat pro (cat mid epi))) (wfnst-pool st2))))))))
 
-  ;; Prepend elements of es onto work in reverse order (O(1) stack helper).
-  (def- push-callees-es ((es (list fe/MirExpr)) (work (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null es) work (push-callees-es (cdr es) (cons (car es) work))))
-
-  ;; Prepend MirBind initializer expressions onto work.
-  (def- push-callees-bs ((bs (list fe/MirBind)) (work (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null bs) work (push-callees-bs (cdr bs) (cons (fe/mirbind-val (car bs)) work))))
-
-  ;; Prepend MirCaseArm bodies onto work.
-  (def- push-callees-cas ((arms (list fe/MirCaseArm)) (work (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null arms) work (push-callees-cas (cdr arms) (cons (fe/mircasearm-body (car arms)) work))))
-
-  ;; Prepend MirMatchArm bodies onto work.
-  (def- push-callees-mas ((arms (list fe/MirMatchArm)) (work (list fe/MirExpr))) -> (list fe/MirExpr)
-    (if (null arms) work (push-callees-mas (cdr arms) (cons (fe/mirmatcharm-body (car arms)) work))))
-
-  ;; Strictly self-tail-recursive callee collector (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- expr-callees-work ((work (list fe/MirExpr)) (acc (list i64))) -> (list i64)
-    (if (null work)
-      acc
-      (let ((rest (cdr work)))
-        (match (car work)
-          ((fe/MELet bs body) (expr-callees-work (push-callees-bs bs (cons body rest)) acc))
-          ((fe/MEIf c t-e e-e) (expr-callees-work (cons c (cons t-e (cons e-e rest))) acc))
-          ((fe/MECase sc arms def-e) (expr-callees-work (cons sc (cons def-e (push-callees-cas arms rest))) acc))
-          ((fe/MEMatch sc arms) (expr-callees-work (cons sc (push-callees-mas arms rest)) acc))
-          ((or (fe/MEAnd es) (fe/MEOr es) (fe/MEProgn es)) (expr-callees-work (push-callees-es es rest) acc))
-          ((fe/MENot a) (expr-callees-work (cons a rest) acc))
-          ((fe/MEBinOp _ l r) (expr-callees-work (cons l (cons r rest)) acc))
-          ((or (fe/MEStrOp _ args) (fe/MEPrim _ args) (fe/MEMkStruct _ _ args))
-           (expr-callees-work (push-callees-es args rest) acc))
-          ((or (fe/MEStructGet obj _ _) (fe/MEStructPred obj _ _)) (expr-callees-work (cons obj rest) acc))
-          ((fe/MEMkVNode k key pr b ch st ex)
-           (expr-callees-work (push-callees-es (opt/trim-vnode-args k key pr b ch st ex) rest) acc))
-          ((fe/MECall _ fn-idx args _ _) (expr-callees-work (push-callees-es args rest) (cons fn-idx acc)))
-          (_ (expr-callees-work rest acc))))))
-
-  ;; Populate a dense flat vector of MirFn entries in O(N) for direct O(1) index lookup.
-  (def- fill-mir-fns ((fns (list fe/MirFn)) (i i64) (v (!vec fe/MirFn))) -> (vec fe/MirFn)
-    (if (null fns) v (fill-mir-fns (cdr fns) (fx+ i 1) (put v i (car fns)))))
-
-  ;; Mark all MirFn indices reachable from entry roots over a flat !u8-vec visited table.
-  (def- live-mir-dfs ((todo (list i64)) (fvec (vec fe/MirFn)) (seen !u8-vec)) -> u8-vec
-    (if (null todo)
-      seen
-      (let ((id (car todo)))
-        (if (or (fx< id 0) (fx>= id (len fvec)) (not (fx= (u8-vec-ref seen id) 0)))
-          (live-mir-dfs (cdr todo) fvec seen)
-          (live-mir-dfs (expr-callees-work (list (fe/mirfn-body (at fvec id))) (cdr todo))
-                        fvec (u8-vec-set seen id 1))))))
-
-  ;; Compute the dense 0..N-1 reachability table for MirMod functions from all entry roots.
-  (def- reachable-mir-fns ((m fe/MirMod)) -> u8-vec
-    (let ((fns (fe/mirmod-fns m)))
-      (if (null fns)
-        (u8-vec-make 0 0)
-        (let* ((n (len fns))
-               (fvec (fill-mir-fns (cdr fns) 1 (vec-make n (car fns))))
-               (rrow (fe/mirmod-entry-render-row m))
-               (roots (list (fe/mirmod-entry-init m) (fe/mirmod-entry-update m) (fe/mirmod-entry-view m)))
-               (roots1 (if (= rrow 65535) roots (cons rrow roots))))
-          (live-mir-dfs roots1 fvec (u8-vec-make n 0))))))
+  ;; Fold live MirFn bodies once upfront for interprocedural analysis and lowering.
+  (def- fold-live-bodies ((fns (list fe/MirFn)) (idx i64) (live u8-vec) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+    (cond
+      ((null fns) (reverse acc))
+      ((or (fx< idx 0) (fx>= idx (u8-vec-len live)) (fx= (u8-vec-ref live idx) 0))
+       (fold-live-bodies (cdr fns) (fx+ idx 1) live (cons (fe/MENil) acc)))
+      (t (fold-live-bodies (cdr fns) (fx+ idx 1) live (cons (wo/fold-expr (fe/mirfn-body (car fns))) acc)))))
 
   ;; Lower each live MirFn to Wasm bytecode while leaving unreachable indices empty for the linker.
-  (def- compile-all-fns ((fns (list fe/MirFn)) (idx i64) (live u8-vec)
-                         (wp WPool) (acc (list str))) -> (res/Result (pair (list str) WPool) (pair i64 str))
+  (def- compile-all-fns ((fns (list fe/MirFn)) (fbodies (list fe/MirExpr)) (idx i64) (live u8-vec)
+                         (mtags wo/ModTags) (wp WPool) (acc (list str))) -> (res/Result (pair (list str) WPool) (pair i64 str))
     (cond
       ((null fns) (res/Ok (cons (reverse acc) wp)))
       ((or (fx< idx 0) (fx>= idx (u8-vec-len live)) (fx= (u8-vec-ref live idx) 0))
-       (compile-all-fns (cdr fns) (fx+ idx 1) live wp (cons "" acc)))
+       (compile-all-fns (cdr fns) (cdr fbodies) (fx+ idx 1) live mtags wp (cons "" acc)))
       (t
-       (match (compile-one-fn (car fns) wp)
+       (match (compile-one-fn (car fns) (car fbodies) mtags wp)
          ((res/Err e) (res/Err e))
-         ((res/Ok pr) (compile-all-fns (cdr fns) (fx+ idx 1) live (cdr pr) (cons (car pr) acc)))))))
+         ((res/Ok pr)
+          (compile-all-fns (cdr fns) (cdr fbodies) (fx+ idx 1) live mtags (cdr pr)
+                           (cons (wl/peephole-one (car pr) (FN-LOCAL-ERR)) acc)))))))
 
   ;; Exported vtable wrappers:
   ;;   kind 0: init(ctx:i32, out:i32) -> i32
@@ -1335,7 +1497,7 @@
              (l-res (fx+ out-p 5))     ; i64
              (locs (cat (we/u32-leb 2) (we/u32-leb 4) (bytes-byte (we/VAL-I32))
                         (we/u32-leb 1) (bytes-byte (we/VAL-I64))))
-             (s0 (make-wfnst nil 0 nil 0 0 0 0 nil (wpool-new "")))
+             (s0 (wfnst-new 0 nil 0 0 0 0 nil (wpool-new "")))
              ;; Reserve 8B slot on aot_sp for *err, zero *err
              (s1 (emit-op-u (emit-b1 (emit-op-s (emit-op-u (emit-op-u s0 (we/OP-GLOBAL-GET) 1)
                                                            (we/OP-LOCAL-TEE) l-err)
@@ -1380,7 +1542,7 @@
              (s10 (emit-mem (emit-op-u (emit-op-u s9 (we/OP-LOCAL-GET) out-p) (we/OP-LOCAL-GET) l-res)
                             (we/OP-I64-STORE) 3 0))
              (s11 (emit-b1 (emit-op-u (emit-b1 s10 (we/OP-END)) (we/OP-LOCAL-GET) l-rc) (we/OP-END))))
-        (wrap-code-body locs (concat-list (reverse (wfnst-code-rev s11)))))))
+        (wrap-code-body locs (wfnst-code-bytes s11)))))
 
   ;; Registration is the lifetime boundary for a code slot. Clear all cached
   ;; AmVals before init, even when a new app reuses the same arena address.
@@ -1406,14 +1568,14 @@
   ;; Exported meta(which: i32) -> i64:
   ;;   0=schema_off(0), 1=schema_len, 2=schema_hash(u64), 3=cap_mask, 4=has_rrow(0/1).
   (def- build-meta-fn ((schema-len i64) (hash-bytes str) (cap-mask i64) (has-rrow i64)) -> str
-    (let* ((s0 (make-wfnst nil 0 nil 0 0 0 0 nil (wpool-new "")))
+    (let* ((s0 (wfnst-new 0 nil 0 0 0 0 nil (wpool-new "")))
            (s2 (emit-b1 (emit-i64 (meta-if s0 1) schema-len) (we/OP-ELSE)))
            (s4 (emit-b1 (emit (meta-if s2 2) (cat (bytes-byte (we/OP-I64-CONST)) (we/u64-bytes-leb hash-bytes))) (we/OP-ELSE)))
            (s6 (emit-b1 (emit-i64 (meta-if s4 3) cap-mask) (we/OP-ELSE)))
            (s8 (emit-b1 (emit-i64 (meta-if s6 4) has-rrow) (we/OP-ELSE)))
            (s9 (emit-b1 (emit-b1 (emit-b1 (emit-b1 (emit-b1 (emit-i64 s8 0) (we/OP-END))
                                           (we/OP-END)) (we/OP-END)) (we/OP-END)) (we/OP-END))))
-      (wrap-code-body (we/u32-leb 0) (concat-list (reverse (wfnst-code-rev s9))))))
+      (wrap-code-body (we/u32-leb 0) (wfnst-code-bytes s9))))
 
   ;; Append value types directly to an already length-prefixed vector.
   (def- sb-types! ((xs (list i64)) (sb !strbuf)) -> !strbuf
@@ -1480,14 +1642,27 @@
         (cons "am_rt_freeze"            ctx-val-err)
         (cons "am_rt_i59_op"            (enc-sig (list I I J J I) (list J))))))
 
-  (def- intern-user-types ((fns (list fe/MirFn)) (tp TPool) (acc (list str)))
+  (def- fast-u32-leb ((v i64)) -> str
+    (if (fx< v 128) (bytes-byte v) (we/u32-leb v)))
+
+  (def- intern-user-types-cached ((fns (list fe/MirFn)) (tp TPool) (ucache !i64-vec) (acc (list str)))
       -> (pair TPool (list str))
     (if (null fns)
       (cons tp (reverse acc))
       (let* ((np (len (fe/mirfn-params (car fns))))
-             (sig (enc-sig (repeat-val np (we/VAL-I64) nil) (list (we/VAL-I64))))
-             (ir (intern-type tp sig)))
-        (intern-user-types (cdr fns) (car ir) (cons (we/u32-leb (cdr ir)) acc)))))
+             (cached (if (fx< np 12) (i64-vec-ref ucache np) -1)))
+        (if (fx>= cached 0)
+          (intern-user-types-cached (cdr fns) tp ucache (cons (fast-u32-leb cached) acc))
+          (let* ((sig (enc-sig (repeat-val np (we/VAL-I64) nil) (list (we/VAL-I64))))
+                 (ir (intern-type tp sig))
+                 (lb (fast-u32-leb (cdr ir))))
+            (if (fx< np 12)
+              (intern-user-types-cached (cdr fns) (car ir) (i64-vec-set ucache np (cdr ir)) (cons lb acc))
+              (intern-user-types-cached (cdr fns) (car ir) ucache (cons lb acc))))))))
+
+  (def- intern-user-types ((fns (list fe/MirFn)) (tp TPool) (acc (list str)))
+      -> (pair TPool (list str))
+    (intern-user-types-cached fns tp (i64-vec-make 12 -1) acc))
 
   ;; Fused helper: op(a, const_str(cidx)); returns fallback on error so caller sees sticky *cur_err.
   (def- build-str-bin-cstr ((fn-op i64) (ret-i32 bool)) -> str
@@ -1588,7 +1763,7 @@
                       (cons sget-g (if (need? m (FN-LOCAL-STR-CAT-CSTR)) (build-str-bin-cstr (FN-LOCAL-STR-CAT) nil) ""))
                       (cons (enc-sig (list J I) (list I)) (if (need? m (FN-LOCAL-STR-EQ-CSTR)) (build-str-bin-cstr (FN-LOCAL-STR-EQ) t) "")))))))))))))
 
-  ;; Intern defined helper/wrapper signatures in section order.
+  ;; Intern defined wrapper signatures in section order.
   (def- intern-local-types ((specs (list (pair str str))) (tp TPool) (acc (list str))) -> (pair TPool (list str))
     (if (null specs) (cons tp (reverse acc))
       (let ((ir (intern-type tp (car (car specs)))))
@@ -1709,9 +1884,8 @@
            (wspec (wrapper-specs m wp cache-off)) (r0 (build-rt-imports (rt-import-specs) (make-tpool (map) nil 0) nil))
            (r1 (intern-local-types lspec (car r0) nil)) (r2 (intern-user-types fns (car r1) nil))
            (r3 (intern-local-types wspec (car r2) nil)) (wb (fx+ (USER-FN-BASE) (len fns)))
-           (opt-bodies (wl/peephole-bodies bodies (FN-LOCAL-ERR)))
            (linked (wl/link-fns (cdr r0) (append (cdr r1) (append (cdr r2) (cdr r3)))
-                                (append (spec-bodies lspec nil) (append opt-bodies (spec-bodies wspec nil)))
+                                (append (spec-bodies lspec nil) (append bodies (spec-bodies wspec nil)))
                                 (list wb (fx+ wb 1) (fx+ wb 2) (fx+ wb 3) (fx+ wb 4))))
            (all-types (reverse (tpool-trev (car r3))))
            (tused (mark-fn-types (wl/wasmlink-types linked)
@@ -1741,9 +1915,12 @@
   (def aot-wasm32-emit ((m fe/MirMod)) -> WasmAotResult
     (if (>= (len (fe/mirmod-types m)) 65535)
       (WasmAotErr (p/AM-ERR-OOM) "aot_wasm32: struct type count exceeds 65534 tag budget")
-      (let ((wp0 (wpool-new (fe/mirmod-schema-desc m)))
-            (live (reachable-mir-fns m)))
-        (match (compile-all-fns (fe/mirmod-fns m) 0 live wp0 nil)
+      (let* ((fns (fe/mirmod-fns m))
+             (live (wo/reachable-mir-fns m))
+             (fbodies (fold-live-bodies fns 0 live nil))
+             (mtags (wo/infer-mod-tags m fbodies live))
+             (wp0 (wpool-with-fret (wpool-new (fe/mirmod-schema-desc m)) (wo/modtags-f-ret mtags))))
+        (match (compile-all-fns fns fbodies 0 live mtags wp0 nil)
           ((res/Err ep) (WasmAotErr (car ep) (cdr ep)))
           ((res/Ok pr)
            (let ((wp-end (cdr pr)))
