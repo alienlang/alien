@@ -3,6 +3,24 @@
 ;;; Trusted host broker MUST authenticate peer-app-id from IPC transport, supply authentic
 ;;; KcAuthPolicy and monotonic clocks, and commit one-shot export-grant-id consumption
 ;;; before acting on exported entries (also recorded in KeychainState against replay).
+;;; The one-shot record keeps one entry per authority instance seen in this boot,
+;;; each holding the consumed ids as closed ranges: ids handed out in order
+;;; collapse into a single range. Another instance starts empty, and a used
+;;; grant stays refused even after another instance consumes in between. The
+;;; record is emptied only when keychain-on-boot advances the boot epoch; the
+;;; error paths keep it. At most 64 authorities and 1,024 ranges per authority
+;;; are kept in a boot; beyond that a one-shot export is refused with
+;;; KC-ERR-OVERFLOW, so a live grant is never silently refused.
+;;; Policies carry the vault boot epoch from the creation of the authority
+;;; instance. The host calls keychain-on-boot first and waits for its success,
+;;; then creates its authority instance and reads keychainstate-boot-epoch
+;;; once for every policy of the instance. Everything of an older boot is
+;;; refused at once for every operation that takes a policy. A host that
+;;; passes the state's present boot epoch at each call instead keeps working
+;;; but gets no protection from it. The boot epoch does not bind a foreground
+;;; app without a grant; that is the session ticket's work, checked by
+;;; session-ticket-valid? over the vault, session and authority epochs and
+;;; the authority digest.
 ;;; Active long-lived keys (VMK, session-MAC, per-app DEKs) live only in wipeable
 ;;; crypto_safe/GcmSiv256SlotKey slots; AppSessions allocate zero SecretSlots.
 ;;; Honest --caps none bounds: hw-root is software-injected, transient GC str intermediates
@@ -39,6 +57,7 @@
     secretentry-app-id secretentry-install-gen secretentry-key-name
     secretentry-key-version secretentry-nonce-seq secretentry-nonce
     secretentry-ciphertext
+    ConsumedAuth consumedauth-p consumedauth-auth consumedauth-ranges
     AppSession appsession-p
     appsession-app-id appsession-install-gen appsession-session-gen
     appsession-session-epoch appsession-auth-session-epoch appsession-live?
@@ -52,7 +71,7 @@
     keychainstate-nonce-counter keychainstate-failed-attempts
     keychainstate-lockout-until-ms keychainstate-last-clock-ms
     keychainstate-apps keychainstate-entries
-    keychainstate-consumed-export-ids keychainstate-consumed-export-floor
+    keychainstate-consumed-export-auths
     KcStateResult kcstateresult-p kcstateresult-state kcstateresult-code
     KcSessionResult kcsessionresult-p kcsessionresult-session kcsessionresult-code
     KcGetResult kcgetresult-p kcgetresult-value kcgetresult-key-version kcgetresult-code
@@ -62,8 +81,11 @@
     kcauthpolicy-revocation-pending kcauthpolicy-foreground-app
     kcauthpolicy-has-export-grant kcauthpolicy-grant-app-id
     kcauthpolicy-export-grant-id kcauthpolicy-export-grant-once
-    kcauthpolicy-auth-instance-id
+    kcauthpolicy-auth-instance-salt kcauthpolicy-auth-instance-digest
+    kcauthpolicy-focus-epoch kcauthpolicy-grant-focus-epoch
+    kcauthpolicy-grant-session-epoch kcauthpolicy-authority-boot-epoch
     kc-make-auth kc-make-peer-auth
+    KC-MAX-CONSUMED-RANGES KC-MAX-CONSUMED-AUTHS
     KcExportResult kcexportresult-p kcexportresult-state kcexportresult-policy
     kcexportresult-entries kcexportresult-consumed-once kcexportresult-consumed-grant-id
     kcexportresult-code
@@ -129,6 +151,9 @@
   (def KC-MAX-TOMBSTONES-PER-APP () -> i64 256)
   (def- KC-MAX-REVOKED-GENS () -> i64 256)
   (def KC-MAX-GEN-JUMP () -> i64 64)
+  ;; One-shot record bounds per boot: authorities remembered and closed ranges each.
+  (def KC-MAX-CONSUMED-AUTHS () -> i64 64)
+  (def KC-MAX-CONSUMED-RANGES () -> i64 1024)
   (def KC-MAX-VAULT-ID-BYTES () -> i64 128)
   (def KC-DEFAULT-VAULT-ID () -> str "default-vault")
   (def KC-MAX-SECRET-BYTES () -> i64 4096)
@@ -178,35 +203,53 @@
     (sess-mac-slot (? cs/GcmSiv256SlotKey)) (boot-epoch i64) (session-epoch i64)
     (nonce-counter i64) (failed-attempts i64) (lockout-until-ms i64) (last-clock-ms i64)
     (global-min-gen i64) (apps (list AppRecord)) (revoked-gens (list RevokedGen))
-    (consumed-export-ids (list i64)) (consumed-export-floor i64))
+    (consumed-export-auths (list ConsumedAuth)))
   ;; Result structs for state transitions, sessions, secret reads, key listings, and exports.
   (struct KcStateResult (state KeychainState) (code i64))
   (struct KcSessionResult (session (? AppSession)) (code i64))
   (struct KcGetResult (value str) (key-version i64) (code i64))
   (struct KcListResult (keys (list str)) (code i64))
-  ;; Host-agnostic authority policy binding export grants strictly to grant-app-id and export-grant-id.
+  ;; Host-agnostic authority policy binding export grants strictly to grant-app-id, export-grant-id,
+  ;; live grant epochs (focus and session must match current authority epochs), and the vault boot
+  ;; epoch from the creation of the authority instance (must match the present boot epoch).
   (struct KcAuthPolicy
     (locked bool) (session-epoch i64) (quarantined bool) (revocation-pending bool)
     (foreground-app str) (has-export-grant bool) (grant-app-id str)
-    (export-grant-id i64) (export-grant-once bool) (auth-instance-id str))
+    (export-grant-id i64) (export-grant-once bool)
+    (auth-instance-salt str) (auth-instance-digest str)
+    (focus-epoch i64) (grant-focus-epoch i64) (grant-session-epoch i64)
+    (authority-boot-epoch i64))
   ;; Export result carrying updated state, cleared one-shot policy, sorted entries, and grant consumption.
   (struct KcExportResult
     (state KeychainState) (policy KcAuthPolicy) (entries (list SecretEntry))
     (consumed-once bool) (consumed-grant-id i64) (code i64))
 
-  ;; Build a basic KcAuthPolicy with explicit non-empty auth-instance-id.
+  ;; Build a basic KcAuthPolicy with explicit authority salt/digest, current focus
+  ;; epoch, and the vault boot epoch from the creation of the authority instance.
+  ;; Both salt and digest must be non-empty; grant epochs are zero when no grant
+  ;; is carried. Call keychain-on-boot first and wait for its success, then create
+  ;; the authority and read the boot epoch once for every policy of the instance.
   (def kc-make-auth ((locked bool) (session-epoch i64) (quarantined bool)
-                     (auth-instance-id str)) -> KcAuthPolicy
-    (make-kcauthpolicy locked session-epoch quarantined nil "" nil "" 0 nil auth-instance-id))
-  ;; Build a full peer-scoped KcAuthPolicy with explicit grant-app-id, export-grant-id, and auth-instance-id.
+                     (auth-instance-salt str) (auth-instance-digest str)
+                     (focus-epoch i64) (authority-boot-epoch i64)) -> KcAuthPolicy
+    (make-kcauthpolicy locked session-epoch quarantined nil "" nil "" 0 nil
+                       auth-instance-salt auth-instance-digest focus-epoch 0 0
+                       authority-boot-epoch))
+  ;; Build a full peer-scoped KcAuthPolicy with explicit grant-app-id, export-grant-id,
+  ;; authority salt/digest, current focus epoch, recorded grant focus/session epochs,
+  ;; and the vault boot epoch from the creation of the authority instance (same
+  ;; on-boot-first order as kc-make-auth).
   (def kc-make-peer-auth ((locked bool) (session-epoch i64) (quarantined bool)
                           (revocation-pending bool) (foreground-app str)
                           (has-export-grant bool) (grant-app-id str)
                           (export-grant-id i64) (export-grant-once bool)
-                          (auth-instance-id str)) -> KcAuthPolicy
+                          (auth-instance-salt str) (auth-instance-digest str)
+                          (focus-epoch i64) (grant-focus-epoch i64)
+                          (grant-session-epoch i64) (authority-boot-epoch i64)) -> KcAuthPolicy
     (make-kcauthpolicy locked session-epoch quarantined revocation-pending foreground-app
                        has-export-grant grant-app-id export-grant-id export-grant-once
-                       auth-instance-id))
+                       auth-instance-salt auth-instance-digest focus-epoch
+                       grant-focus-epoch grant-session-epoch authority-boot-epoch))
   ;; Return the honest security capability and assumption report for this module.
   (def keychain-cap-report () -> KeychainGuarantees
     (make-keychainguarantees
@@ -271,22 +314,57 @@
           (upsert-by-loop (cdr xs) item pred replaced (cons cur acc))))))
   (def- (upsert-by a) ((xs (list a)) (item a) (pred (fn (a) bool !pure))) -> (list a)
     (upsert-by-loop xs item pred nil nil))
-  (def- mem-i64? ((x i64) (xs (list i64))) -> bool
-    (not (null (find-by xs (lambda ((v i64)) -> bool (fx= x v))))))
-  (def- insert-i64-sorted-dedup ((xs (list i64)) (x i64)) -> (list i64)
+  ;; Closed id range and one consumed one-shot entry per authority digest.
+  ;; Internal precondition: range lists are sorted and disjoint with positive ids
+  ;; (the grant gate only records ids above zero, so fixnum wraparound cannot occur).
+  (struct IdRange (lo i64) (hi i64))
+  (struct ConsumedAuth (auth str) (ranges (list IdRange)))
+  ;; True when gid falls inside any closed range.
+  (def- ranges-contain? ((rs (list IdRange)) (gid i64)) -> bool
+    (cond ((null rs) nil)
+          ((and (fx<= (idrange-lo (car rs)) gid) (fx<= gid (idrange-hi (car rs)))) t)
+          (t (ranges-contain? (cdr rs) gid))))
+  ;; Prepend reversed acc in front of rs.
+  (def- rev-onto ((acc (list IdRange)) (rs (list IdRange))) -> (list IdRange)
+    (if (null acc) rs (rev-onto (cdr acc) (cons (car acc) rs))))
+  ;; One tail-recursive pass inserting gid, merging touching neighbours (ids
+  ;; handed out in order collapse into one range; a replay changes nothing).
+  (def- ranges-insert-loop ((rs (list IdRange)) (gid i64) (acc (list IdRange))) -> (list IdRange)
     (cond
-      ((null xs) (list x))
-      ((fx= x (car xs)) xs)
-      ((fx< x (car xs)) (cons x xs))
-      (t (cons (car xs) (insert-i64-sorted-dedup (cdr xs) x)))))
-  (def- export-once-consumed? ((st KeychainState) (gid i64)) -> bool
-    (or (fx<= gid (keychainstate-consumed-export-floor st))
-        (mem-i64? gid (keychainstate-consumed-export-ids st))))
-  (def- record-export-once ((ids (list i64)) (fl i64) (gid i64)) -> (tuple (list i64) i64)
-    (if (or (fx<= gid fl) (mem-i64? gid ids))
-      (vec ids fl)
-      (let ((ins (insert-i64-sorted-dedup ids gid)))
-        (if (fx<= (len ins) 64) (vec ins fl) (vec (cdr ins) (max-i64 (car ins) fl))))))
+      ((null rs) (rev-onto acc (list (make-idrange gid gid))))
+      ((fx= gid (fx+ (idrange-hi (car rs)) 1))
+       (if (and (not (null (cdr rs))) (fx= (idrange-lo (cadr rs)) (fx+ gid 1)))
+         (rev-onto acc (cons (make-idrange (idrange-lo (car rs)) (idrange-hi (cadr rs))) (cddr rs)))
+         (rev-onto acc (cons (make-idrange (idrange-lo (car rs)) gid) (cdr rs)))))
+      ((fx= (fx+ gid 1) (idrange-lo (car rs)))
+       (rev-onto acc (cons (make-idrange gid (idrange-hi (car rs))) (cdr rs))))
+      ((fx< gid (idrange-lo (car rs)))
+       (rev-onto acc (cons (make-idrange gid gid) rs)))
+      (t (ranges-insert-loop (cdr rs) gid (cons (car rs) acc)))))
+  ;; Insert gid into sorted ranges; membership is tested once before the walk.
+  (def- ranges-insert ((rs (list IdRange)) (gid i64)) -> (list IdRange)
+    (if (ranges-contain? rs gid) rs (ranges-insert-loop rs gid nil)))
+  ;; True when gid was already used under this authority digest in this boot.
+  (def- export-once-consumed? ((st KeychainState) (auth-digest str) (gid i64)) -> bool
+    (let ((hit (find-by (keychainstate-consumed-export-auths st)
+                        (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest)))))
+      (if (null hit) nil (ranges-contain? (consumedauth-ranges hit) gid))))
+  ;; Record gid under auth-digest, keeping one entry per authority seen this boot.
+  (def- record-export-once ((auths (list ConsumedAuth)) (auth-digest str) (gid i64)) -> (list ConsumedAuth)
+    (let ((hit (find-by auths (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest)))))
+      (if (null hit)
+        (cons (make-consumedauth auth-digest (list (make-idrange gid gid))) auths)
+        (upsert-by auths (make-consumedauth auth-digest (ranges-insert (consumedauth-ranges hit) gid))
+                   (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest))))))
+  ;; True when recording another one-shot id would exceed the per-boot bounds:
+  ;; more authorities than kept, or more ranges for this authority than kept.
+  (def- export-record-full? ((auths (list ConsumedAuth)) (auth-digest str)) -> bool
+    (or (fx> (len auths) (KC-MAX-CONSUMED-AUTHS))
+        (let ((hit (find-by auths (lambda ((e ConsumedAuth)) -> bool (equal (consumedauth-auth e) auth-digest)))))
+          (if (null hit) nil (fx> (len (consumedauth-ranges hit)) (KC-MAX-CONSUMED-RANGES))))))
+  ;; Compare authority entries by digest for the canonical audit order.
+  (def- consumedauth-cmp ((a ConsumedAuth) (b ConsumedAuth)) -> i64
+    (str-cmp (consumedauth-auth a) (consumedauth-auth b)))
 
   ;; Canonical comparators and generic stack-bounded O(N log N) bottom-up merge sort.
   (def- str-cmp-at ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
@@ -396,15 +474,17 @@
          (u32-le (len key-name)) key-name (u64-le key-version)))
   (def- build-aead-nonce ((prefix str) (counter i64)) -> str (cat prefix (u64-le counter)))
   (def- auth-instance-digest ((a KcAuthPolicy)) -> str
-    (let ((id (kcauthpolicy-auth-instance-id a)))
-      (c/sha256 (cat "AM-KC-V2:AUTH-INST|" (u32-le (len id)) id))))
+    (c/sha256 (cat "AM-KC-V3:AUTH-INST|" (u32-le (len (kcauthpolicy-auth-instance-salt a)))
+                   (kcauthpolicy-auth-instance-salt a)
+                   (u32-le (len (kcauthpolicy-auth-instance-digest a)))
+                   (kcauthpolicy-auth-instance-digest a))))
   (def- build-session-aad ((vault-id str) (app-id str) (install-gen i64) (session-gen i64)
                            (kc-ep i64) (auth-ep i64) (auth-inst str)) -> str
     (cat "AM-KC-V3:SESSION|" (u32-le (len vault-id)) vault-id (u32-le (len app-id)) app-id
          (u64-le install-gen) (u64-le session-gen) (u64-le kc-ep) (u64-le auth-ep)
          (u32-le (len auth-inst)) auth-inst))
   (def- empty-locked-state () -> KeychainState
-    (make-keychainstate "" "" 0 "" "" t nil nil nil 1 1 1 0 0 0 0 nil nil nil 0))
+    (make-keychainstate "" "" 0 "" "" t nil nil nil 1 1 1 0 0 0 0 nil nil nil))
   (def- with-locked-slots ((st KeychainState) (bep i64) (sep i64) (nf i64) (lu i64)
                            (clk i64) (apps (list AppRecord))) -> KeychainState
     (upd-kc st :locked t :wiped nil :vmk-slot nil :sess-mac-slot nil
@@ -446,34 +526,54 @@
   (def appsession-live? ((st KeychainState) (sess AppSession)) -> bool
     (and (not (keychainstate-locked st)) (not (keychainstate-wiped st))
          (keychainstate-sess-mac-slot-live? st) (session-ticket-valid? st sess)))
-  (def- verify-authority-basic ((a KcAuthPolicy)) -> i64
+  ;; Every operation that takes a policy runs this first: barrier, quarantine and
+  ;; lock keep their order, then epoch and identity floors refuse with BAD-PARAMS,
+  ;; then any boot epoch but the state's present one is refused at once.
+  (def- verify-authority-basic ((st KeychainState) (a KcAuthPolicy)) -> i64
     (cond
       ((kcauthpolicy-revocation-pending a) (KC-ERR-AUTH-BARRIER))
       ((kcauthpolicy-quarantined a) (KC-ERR-QUARANTINED))
       ((kcauthpolicy-locked a) (KC-ERR-LOCKED))
-      ((or (fx< (kcauthpolicy-session-epoch a) 1) (fx= (len (kcauthpolicy-auth-instance-id a)) 0))
+      ((or (fx< (kcauthpolicy-session-epoch a) 1) (fx< (kcauthpolicy-focus-epoch a) 1)
+           (fx< (kcauthpolicy-authority-boot-epoch a) 1)
+           (fx= (len (kcauthpolicy-auth-instance-salt a)) 0)
+           (fx= (len (kcauthpolicy-auth-instance-digest a)) 0))
        (KC-ERR-BAD-PARAMS))
+      ((not (fx= (kcauthpolicy-authority-boot-epoch a) (keychainstate-boot-epoch st)))
+       (KC-ERR-ACCESS-DENIED))
       (t (KC-OK))))
-  (def- export-grant-for-app? ((a KcAuthPolicy) (app-id str)) -> bool
+  ;; True only when the policy carries a live export grant for app-id: the grant id is
+  ;; positive, the app matches, the recorded grant epochs match the current ones, and
+  ;; a one-shot grant is unused. The boot epoch is not checked here: every caller
+  ;; runs verify-authority-basic on the same state first (verify-authorized-session,
+  ;; keychain-open-session, and keychain-export-app via its auth-rc check), which
+  ;; refuses any other boot epoch at once.
+  ;; Single decision point for every grant-using path (open-session, get, list, export,
+  ;; and the put/delete/open-entry paths that share verify-authorized-session).
+  (def- export-grant-for-app? ((st KeychainState) (a KcAuthPolicy) (app-id str)) -> bool
     (and (kcauthpolicy-has-export-grant a)
          (fx> (kcauthpolicy-export-grant-id a) 0)
-         (equal (kcauthpolicy-grant-app-id a) app-id)))
-  (def- verify-peer-allowed ((a KcAuthPolicy) (peer-app-id str)) -> i64
+         (equal (kcauthpolicy-grant-app-id a) app-id)
+         (fx= (kcauthpolicy-focus-epoch a) (kcauthpolicy-grant-focus-epoch a))
+         (fx= (kcauthpolicy-session-epoch a) (kcauthpolicy-grant-session-epoch a))
+         (or (not (kcauthpolicy-export-grant-once a))
+             (not (export-once-consumed? st (auth-instance-digest a) (kcauthpolicy-export-grant-id a))))))
+  (def- verify-peer-allowed ((st KeychainState) (a KcAuthPolicy) (peer-app-id str)) -> i64
     (cond
       ((not (valid-app-id? peer-app-id)) (KC-ERR-BAD-PARAMS))
       ((or (equal peer-app-id (kcauthpolicy-foreground-app a))
-           (export-grant-for-app? a peer-app-id)) (KC-OK))
+           (export-grant-for-app? st a peer-app-id)) (KC-OK))
       (t (KC-ERR-ACCESS-DENIED))))
   (def- verify-authorized-session ((st KeychainState) (a KcAuthPolicy) (peer-app-id str)
                                    (sess AppSession) (target-app-id str)) -> i64
     (if (keychainstate-wiped st)
       (KC-ERR-WIPED)
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) arc)
           ((not (keychainstate-vmk-live? st)) (KC-ERR-LOCKED))
           (t
-           (let ((prc (verify-peer-allowed a peer-app-id)))
+           (let ((prc (verify-peer-allowed st a peer-app-id)))
              (cond
                ((not (fx= prc (KC-OK))) prc)
                ((not (equal peer-app-id target-app-id)) (KC-ERR-ACCESS-DENIED))
@@ -572,7 +672,7 @@
           (make-kcstateresult (empty-locked-state) (KC-ERR-BAD-PARAMS))
           (make-kcstateresult
             (make-keychainstate vault-id salt kdf-rounds (cdr pair) npfx t nil nil nil
-                                1 1 start-nonce 0 0 now-ms 0 nil nil nil 0)
+                                1 1 start-nonce 0 0 now-ms 0 nil nil nil)
             (KC-OK))))))
   ;; Initialize a new vault using KC-DEFAULT-VAULT-ID and explicit start-nonce.
   (def keychain-init-with-nonce-start ((hw-root str) (pin str) (salt str) (kdf-rounds i64)
@@ -606,7 +706,7 @@
                         (hw-root str) (pin str) (now-ms i64)) -> KcStateResult
     (if (keychainstate-wiped st)
       (make-kcstateresult st (KC-ERR-WIPED))
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
           ((or (not (valid-clock? now-ms)) (not (valid-hw-root? hw-root)) (not (valid-pin? pin))
@@ -650,6 +750,10 @@
                              (if (or bad-clk reg-clk) prev-clk now-ms) cleared-apps)
           rc))))
 
+  ;; Empty the one-shot export record: no grant from before a boot can be live after it.
+  (def- clear-export-record ((st KeychainState)) -> KeychainState
+    (upd-kc st :consumed-export-auths nil))
+
   ;; Rebase monotonic clock on device reboot, advancing boot-epoch and carrying remaining lockout.
   (def keychain-on-boot ((st KeychainState) (new-boot-clock-ms i64)) -> KcStateResult
     (if (keychainstate-wiped st)
@@ -676,7 +780,8 @@
            (let* ((rem (if (fx> prev-until prev-clk) (fx- prev-until prev-clk) 0))
                   (next-until (if (fx> rem 0) (fx+ new-boot-clock-ms rem) 0)))
              (make-kcstateresult
-               (with-locked-slots st next-boot next-ep fa next-until new-boot-clock-ms cleared-apps)
+               (clear-export-record
+                 (with-locked-slots st next-boot next-ep fa next-until new-boot-clock-ms cleared-apps))
                (KC-OK))))))))
 
   ;; Re-encrypt one app's entries from old-dk to new-dk while advancing nonce-counter monotonically.
@@ -762,7 +867,7 @@
                             (new-rounds i64) (now-ms i64)) -> KcStateResult
     (if (keychainstate-wiped st)
       (make-kcstateresult st (KC-ERR-WIPED))
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
           ((or (not (valid-clock? now-ms)) (not (valid-hw-root? hw-root)) (not (valid-pin? old-pin))
@@ -794,7 +899,7 @@
       (make-kcstateresult
         (make-keychainstate "" "" 0 "" "" t t nil nil (keychainstate-boot-epoch st) next-ep
                             (keychainstate-nonce-counter st) 0 0
-                            (if (or bad-clk reg-clk) prev-clk now-ms) 0 nil nil nil 0)
+                            (if (or bad-clk reg-clk) prev-clk now-ms) 0 nil nil nil)
         rc)))
 
   ;; Return the vault-wide minimum next install-gen required for registering any new app.
@@ -813,7 +918,7 @@
                               (app-id str) (install-gen i64)) -> KcStateResult
     (if (keychainstate-wiped st)
       (make-kcstateresult st (KC-ERR-WIPED))
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
           ((not (keychainstate-vmk-live? st)) (make-kcstateresult st (KC-ERR-LOCKED)))
@@ -843,7 +948,7 @@
   (def keychain-unregister-app ((st KeychainState) (a KcAuthPolicy) (app-id str)) -> KcStateResult
     (if (keychainstate-wiped st)
       (make-kcstateresult st (KC-ERR-WIPED))
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
           ((not (valid-app-id? app-id)) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
@@ -865,7 +970,7 @@
                                 (app-id str) (new-gen i64)) -> KcStateResult
     (if (keychainstate-wiped st)
       (make-kcstateresult st (KC-ERR-WIPED))
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) (make-kcstateresult st arc))
           ((not (valid-app-id? app-id)) (make-kcstateresult st (KC-ERR-BAD-PARAMS)))
@@ -904,12 +1009,12 @@
                               (peer-app-id str)) -> KcSessionResult
     (if (keychainstate-wiped st)
       (make-kcsessionresult nil (KC-ERR-WIPED))
-      (let ((arc (verify-authority-basic a)))
+      (let ((arc (verify-authority-basic st a)))
         (cond
           ((not (fx= arc (KC-OK))) (make-kcsessionresult nil arc))
           ((not (keychainstate-vmk-live? st)) (make-kcsessionresult nil (KC-ERR-LOCKED)))
           (t
-           (let ((prc (verify-peer-allowed a peer-app-id)))
+           (let ((prc (verify-peer-allowed st a peer-app-id)))
              (if (not (fx= prc (KC-OK)))
                (make-kcsessionresult nil prc)
                (let ((rec (find-app (keychainstate-apps st) peer-app-id)))
@@ -1109,33 +1214,38 @@
             (make-kclistresult (collect-keys-loop (apprecord-entries rec) nil) (KC-OK)))))))
 
   ;; Export encrypted SecretEntry blobs for target-app-id with atomic one-shot grant consumption.
+  ;; The one-shot record keeps one closed-range entry per authority instance seen in
+  ;; this boot, so another instance consuming in between never revives a used grant.
   (def keychain-export-app ((st KeychainState) (a KcAuthPolicy) (peer-app-id str)
                             (sess AppSession) (target-app-id str)) -> KcExportResult
     (let ((auth-rc (verify-authorized-session st a peer-app-id sess target-app-id))
           (gid (kcauthpolicy-export-grant-id a))
-          (once? (kcauthpolicy-export-grant-once a)))
+          (once? (kcauthpolicy-export-grant-once a))
+          (adig (auth-instance-digest a)))
       (cond
         ((not (fx= auth-rc (KC-OK))) (make-kcexportresult st a nil nil 0 auth-rc))
-        ((not (export-grant-for-app? a target-app-id))
-         (make-kcexportresult st a nil nil 0 (KC-ERR-ACCESS-DENIED)))
-        ((and once? (export-once-consumed? st gid))
+        ((not (export-grant-for-app? st a target-app-id))
          (make-kcexportresult st a nil nil 0 (KC-ERR-ACCESS-DENIED)))
         (t
          (let ((rec (find-app (keychainstate-apps st) target-app-id)))
            (if (null rec)
              (make-kcexportresult st a nil nil 0 (KC-ERR-NOT-FOUND))
-             (let* ((st1 (if once?
-                           (let ((rp (record-export-once (keychainstate-consumed-export-ids st)
-                                                         (keychainstate-consumed-export-floor st) gid)))
-                             (upd-kc st :consumed-export-ids (at rp 0) :consumed-export-floor (at rp 1)))
-                           st))
+             (let ((new-auths (if once?
+                                (record-export-once (keychainstate-consumed-export-auths st) adig gid)
+                                (keychainstate-consumed-export-auths st))))
+               (if (and once? (export-record-full? new-auths adig))
+                 (make-kcexportresult st a nil nil 0 (KC-ERR-OVERFLOW))
+                 (let* ((st1 (if once?
+                               (upd-kc st :consumed-export-auths new-auths)
+                               st))
                     (pol1 (if once?
                             (upd-ap a :has-export-grant nil :grant-app-id ""
-                                      :export-grant-id 0 :export-grant-once nil)
+                                      :export-grant-id 0 :export-grant-once nil
+                                      :grant-focus-epoch 0 :grant-session-epoch 0)
                             a)))
                (make-kcexportresult st1 pol1
                  (msort (apprecord-entries rec) (lambda ((x SecretEntry) (y SecretEntry)) -> i64 (entry-cmp x y)))
-                 once? (if once? gid 0) (KC-OK)))))))))
+                 once? (if once? gid 0) (KC-OK)))))))))))
 
   ;; Read-only vault counters and generation query.
   (def keychain-app-count ((st KeychainState)) -> i64 (len (keychainstate-apps st)))
@@ -1148,6 +1258,15 @@
     (let ((rec (find-app (keychainstate-apps st) app-id)))
       (if (null rec) 0 (apprecord-install-gen rec))))
 
+  ;; Render one authority entry of the one-shot record for the audit commitment.
+  (def- ranges-str! ((sb !strbuf) (rs (list IdRange))) -> !strbuf
+    (if (null rs) sb
+      (ranges-str! (strbuf-push-str! sb (cat (str (idrange-lo (car rs))) "-"
+                                            (str (idrange-hi (car rs))) ";"))
+                   (cdr rs))))
+  (def- consumedauth-str ((e ConsumedAuth)) -> str
+    (cat "O|" (c/sha256-hex (consumedauth-auth e)) "|"
+         (strbuf-to-str (ranges-str! (strbuf-new 32) (consumedauth-ranges e))) "\n"))
   ;; Generic audit-buffer appender and length-prefix / bool formatters.
   (def- lp ((s str)) -> str (cat (str (len s)) ":" s))
   (def- b01 ((b bool)) -> str (if b "1" "0"))
@@ -1175,7 +1294,7 @@
 
   ;; Compute deterministic 64-char SHA-256 hex audit commitment over vault metadata and ciphertext digests.
   (def keychain-audit-hash ((st KeychainState)) -> str
-    (let* ((hdr (cat "AM-KC-AUDIT-V3|"
+    (let* ((hdr (cat "AM-KC-AUDIT-V4|"
                      (c/sha256-hex (keychainstate-vault-id st)) "|" (c/sha256-hex (keychainstate-salt st)) "|"
                      (str (keychainstate-kdf-rounds st)) "|" (c/sha256-hex (keychainstate-pin-verifier st)) "|"
                      (c/sha256-hex (keychainstate-nonce-prefix st)) "|" (b01 (keychainstate-locked st)) "|"
@@ -1183,7 +1302,7 @@
                      (str (keychainstate-session-epoch st)) "|" (str (keychainstate-nonce-counter st)) "|"
                      (str (keychainstate-failed-attempts st)) "|" (str (keychainstate-lockout-until-ms st)) "|"
                      (str (keychainstate-last-clock-ms st)) "|" (str (keychainstate-global-min-gen st)) "|"
-                     (str (keychainstate-consumed-export-floor st)) "\n"))
+                     "\n"))
            (sapps (msort (keychainstate-apps st) (lambda ((x AppRecord) (y AppRecord)) -> i64 (app-cmp x y))))
            (srgs (msort (keychainstate-revoked-gens st) (lambda ((x RevokedGen) (y RevokedGen)) -> i64 (revoked-cmp x y))))
            ((sb !strbuf) (strbuf-push-str! (strbuf-new 512) hdr))
@@ -1196,6 +1315,7 @@
            ((sb !strbuf) (audit-push! sb srgs
                            (lambda ((r RevokedGen)) -> str
                              (cat "R|" (lp (revokedgen-app-id r)) "|" (str (revokedgen-max-gen r)) "\n"))))
-           ((sb !strbuf) (audit-push! sb (keychainstate-consumed-export-ids st)
-                           (lambda ((id i64)) -> str (cat "O|" (str id) "\n")))))
+           ((sb !strbuf) (audit-push! sb (msort (keychainstate-consumed-export-auths st)
+                                                     (lambda ((x ConsumedAuth) (y ConsumedAuth)) -> i64 (consumedauth-cmp x y)))
+                           (lambda ((e ConsumedAuth)) -> str (consumedauth-str e)))))
       (c/sha256-hex (strbuf-to-str sb)))))
