@@ -1,0 +1,37 @@
+;;; Native README build driver: preserves truncated decode, profile probe and shutdown checks.
+;;; Output records use exact-size uninitialized malloc, then the same public initializers as C.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-atoi "atoi" ((s c-str)) -> i32)
+(extern-c image-init "amm_image_init" ((p c-ptr)) -> void)
+(extern-c probe-init "amm_probe_init" ((p c-ptr)) -> void)
+(extern-c decode "amm_decode" ((in c-ptr) (n u64) (limits c-ptr) (out c-ptr)) -> i32)
+(extern-c probe "amm_probe" ((in c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c shutdown "amm_shutdown" () -> i32)
+
+;; Same checks and short-circuit order as the old driver, with the original exit codes.
+(def- run-app ((in c-ptr) (image c-ptr) (record c-ptr) (full bool)) -> i64 !ffi
+  (ffi-write-u8 in 0 137)
+  (ffi-write-u8 in 1 80)
+  (ffi-write-u8 in 2 78)
+  (ffi-write-u8 in 3 71)
+  (image-init image)
+  (probe-init record)
+  (let ((d (decode in 4 0 image)) (p (probe in 4 record)))
+    (cond ((not (or (= d 4) (= d 2))) 1)
+          ((or (equal (= p 7) full) (= p 0)) 2)
+          ((= (shutdown) 0) 0)
+          (t 3))))
+
+;; Own each C allocation directly; no host pointer passes through a signed tally slot.
+(def main () -> i64 (!io !ffi)
+  (let* ((in (c-malloc 4)) (image (c-malloc 48)) (record (c-malloc 24))
+         (args (cdr (sys-argv))))
+    (if (or (= in 0) (= image 0) (= record 0))
+      (progn (c-free in) (c-free image) (c-free record) 4)
+      (let ((rc (run-app in image record (and (not (null args)) (= (c-atoi (car args)) 1)))))
+        (c-free in)
+        (c-free image)
+        (c-free record)
+        rc))))

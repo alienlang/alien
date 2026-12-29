@@ -1,0 +1,99 @@
+;;; Minimal external C/C++ SDK header consumers, never executable test drivers.
+;;; Each emitted translation unit is <=30 normally formatted lines and <=100 columns.
+;;; Alien owns generation, compiler invocation and failure reporting; C only pins header types/layouts.
+
+(module runner.sdk_mods.header_smoke
+  (export header-probes)
+
+  ;; Shared headers and the language's compile-time assertion spelling.
+  (def- prelude () -> str
+    (cat "#include <dlfcn.h>\n#include <pthread.h>\n#include <stddef.h>\n"
+         "#include <sys/mman.h>\n#include <sys/utsname.h>\n#include \"amm_core.h\"\n"
+         "#ifdef __cplusplus\n#define A static_assert\n#else\n#define A _Static_assert\n#endif\n"))
+
+  ;; One layout assertion per original field; no field is inferred from another record.
+  (def- offsets ((record str) (fields (list (pair str i64)))) -> str
+    (if (null fields) ""
+      (cat "A(offsetof(" record ", " (car (car fields)) ") == " (str (cdr (car fields)))
+           ", \"" record "." (car (car fields)) "\");\n" (offsets record (cdr fields)))))
+
+  ;; A single record consumer keeps every assertion in a short, independently compiled unit.
+  (def- layout ((record str) (size i64) (fields (list (pair str i64)))) -> str
+    (cat (prelude) "A(sizeof(" record ") == " (str size) ", \"" record " size\");\n"
+         (offsets record fields)))
+
+  ;; Public prototype pins, retained as external C/C++ assignments to detect qualifier/ABI changes.
+  (def- prototypes () -> (list str)
+    (list
+      "uint32_t (*p_abi)(void) = amm_abi_version;\n"
+      "void (*p_ii)(AmmImage *) = amm_image_init;\n"
+      "void (*p_pi)(AmmProbe *) = amm_probe_init;\n"
+      "void (*p_mi)(AmmMeta *) = amm_meta_init;\n"
+      "void (*p_mf)(AmmMeta *) = amm_meta_free;\n"
+      "AmmLimits (*p_lim)(void) = amm_limits_default;\n"
+      "AmmError (*p_dec)(const uint8_t *, size_t, const AmmLimits *, AmmImage *) = amm_decode;\n"
+      "AmmError (*p_exif)(const uint8_t *, size_t, uint8_t *) = amm_exif_orientation;\n"
+      "uint8_t (*p_tiff)(const uint8_t *, size_t) = amm_exif_tiff_orientation;\n"
+      (cat "AmmError (*p_enc)(const uint8_t *, size_t, uint32_t, uint32_t, AmmPixelFormat,\n"
+           "    AmmContainerFormat, uint8_t, const AmmLimits *, uint8_t **, size_t *) = amm_encode;\n")
+      (cat "AmmError (*p_nv)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t,\n"
+           "    uint32_t, uint32_t, uint32_t, uint32_t, uint8_t *, size_t) = amm_camera_nv21_grade;\n")
+      "AmmError (*p_pr)(const uint8_t *, size_t, AmmProbe *) = amm_probe;\n"
+      (cat "AmmError (*p_reg)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t, uint32_t,\n"
+           "    const AmmLimits *, AmmImage *) = amm_decode_region;\n")
+      "AmmError (*p_meta)(const uint8_t *, size_t, AmmMeta *) = amm_extract_meta;\n"
+      (cat "AmmError (*p_th)(const uint8_t *, size_t, uint32_t, uint32_t, const AmmLimits *,\n"
+           "    AmmImage *) = amm_decode_thumbnail;\n")
+      (cat "AmmError (*p_th_ex)(const uint8_t *, size_t, uint32_t, uint32_t, uint32_t,\n"
+           "    const AmmLimits *, AmmImage *) = amm_decode_thumbnail_ex;\n")
+      "const char *(*p_err)(void) = amm_last_error;\n"
+      "AmmError (*p_shut)(void) = amm_shutdown;\n"
+      "void (*p_if)(AmmImage *) = amm_image_free;\n"
+      "void (*p_bf)(uint8_t *) = amm_buffer_free;\n"
+      "#ifdef AMM_TESTING\nvoid (*p_hooks)(const AmmTestHooks *) = amm_test_set_hooks;\n#endif\n"
+      "#ifdef AMM_TESTING\nvoid (*p_reset)(void) = amm_test_reset_after_shutdown;\n#endif\n"))
+
+  ;; Separate minimal prototype consumers, rather than a large packed translation unit.
+  (def- declarations ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat "#include \"amm_core.h\"\n" (car xs)) (declarations (cdr xs)))))
+
+  ;; Exact original platform pins, including both OS branches and the Linux utsname fields.
+  (def- platform () -> str
+    (cat (prelude)
+         "A(sizeof(pthread_mutex_t) <= 128 && sizeof(pthread_cond_t) <= 112\n"
+         "    && sizeof(pthread_t) == 8, \"pthread sizes\");\n"
+         "A(RTLD_LAZY == 1, \"RTLD_LAZY\");\n"
+         "A(sizeof(AmmError) == 4 && sizeof(AmmPixelFormat) == 4\n"
+         "    && sizeof(AmmContainerFormat) == 4, \"enum sizes\");\n"
+         "#ifdef __APPLE__\n"
+         "A((PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANON) == 4098, \"mmap\");\n"
+         "A(PTHREAD_CANCEL_DISABLE == 0, \"PTHREAD_CANCEL_DISABLE\");\n"
+         "#else\n"
+         "A((PROT_READ | PROT_WRITE) == 3 && (MAP_PRIVATE | MAP_ANON) == 34, \"mmap\");\n"
+         "A(PTHREAD_CANCEL_DISABLE == 1, \"PTHREAD_CANCEL_DISABLE\");\n"
+         "A(offsetof(struct utsname, sysname) == 0\n"
+         "    && offsetof(struct utsname, machine) == 260, \"utsname\");\n#endif\n"))
+
+  ;; All old header assertions and assignments, partitioned without relaxing any expected value.
+  (def header-probes () -> (list str)
+    (append
+      (list
+        (platform)
+        (layout "AmmLimits" 48 (list (cons "struct_size" 0) (cons "max_width" 4) (cons "max_height" 8)
+          (cons "max_pixels" 16) (cons "max_bytes" 24) (cons "max_frames" 32) (cons "max_input_bytes" 36)
+          (cons "max_output_bytes" 40) (cons "auto_orient" 44)))
+        (layout "AmmImage" 48 (list (cons "struct_size" 0) (cons "data" 8) (cons "len" 16)
+          (cons "width" 24) (cons "height" 28) (cons "channels" 32) (cons "pixel_format" 36)
+          (cons "orientation" 40) (cons "orientation_applied" 41) (cons "thumbnail_source" 42)))
+        (layout "AmmProbe" 24 (list (cons "format" 4) (cons "width" 8) (cons "height" 12)
+          (cons "channels" 16) (cons "bit_depth" 17) (cons "interlaced" 18) (cons "progressive" 19)
+          (cons "orientation" 20)))
+        (layout "AmmMeta" 56 (list (cons "icc_data" 8) (cons "icc_len" 16) (cons "exif_data" 24)
+          (cons "exif_len" 32) (cons "xmp_data" 40) (cons "xmp_len" 48)))
+        (cat "#include \"amm_core.h\"\n#ifdef AMM_TESTING\n"
+          (layout "AmmTestHooks" 40 (list (cons "fail_pthread_create" 0) (cons "fail_lib_init" 4)
+            (cons "delay_start_ms" 8) (cons "delay_cmd_ms" 12) (cons "force_trap_once" 16)
+            (cons "fail_teardown" 20) (cons "on_starting_hook" 24) (cons "on_cmd_enter_hook" 32)))
+          "#endif\n"))
+      (declarations (prototypes))))
+)

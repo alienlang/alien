@@ -5,6 +5,7 @@
 (module memcheck.support
   (export ld-preload-supp! planted-faults sdk-c-san-ok)
   (import sh :as sh)
+  (import str :as s)
 
   ;; Writes the suppression file for one glibc loader false positive into dir and returns the Valgrind option for it. ld.so
   ;; copies each preloaded library name into an uninitialised stack buffer in handle_preload_list and compares it with
@@ -37,10 +38,22 @@
     (+ (planted pre env bin tag "--neg-uninit-check" (list "uninitialised value" "amm_native_execute"))
        (planted pre env bin tag "--neg-leak-check" (list "40 bytes in 1 blocks are definitely lost"))))
 
-  ;; True when cc builds and runs a trivial C program with the given sanitizer flags (no masking of real build errors).
-  (def sdk-c-san-ok ((cc str) (wdir str) (tag str) (flags (list str))) -> bool (!fs !exec)
-    (let* ((src (sh/path-join wdir (cat "san_probe_" tag ".c")))
+  ;; True when cc links and runs the trivial verified Alien-S entrypoint with the requested sanitizer runtime.
+  ;; A failed Alien build is a setup error, not evidence that the host sanitizer is unavailable.
+  ;; Alien-S reserves main, so the native linker aliases the verified entrypoint without any C.
+  (def sdk-c-san-ok ((cc str) (wdir str) (tag str) (flags (list str))) -> bool (!fs-ro !exec)
+    (let* ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+           (target (cond ((equal host "Linux x86_64") "x86-64-linux")
+                         ((equal host "Linux aarch64") "aarch64-linux")
+                         ((equal host "Darwin arm64") "aarch64-apple-darwin")
+                         ((equal host "Darwin x86_64") "x86-64-apple-darwin")
+                         (t (error "sanitizer probe: unsupported host"))))
+           (obj (sh/path-join wdir (cat "san_probe_" tag ".o")))
            (bin (sh/path-join wdir (cat "san_probe_" tag)))
-           (_ (write-file src "int main(void) { return 0; }\n"))
-           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-      (and (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0)))))
+           (build (sh/exec-cmd (list "build/alien" "--target" target "--verify-ir" "--file"
+                                     "tests/media/memcheck/san_probe.als" "--out-obj" obj) "")))
+      (if (not (= (at build 0) 0)) (error (cat "sanitizer probe Alien build failed: " (at build 2))) 0)
+      (let ((r (sh/exec-cmd (append (list cc) (append flags (list obj (if (fx>= (string-find target "apple" 0) 0)
+                                          "-Wl,-alias,_san_probe_entry,_main"
+                                          "-Wl,--defsym=main=san_probe_entry") "-o" bin))) "")))
+        (and (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0))))))

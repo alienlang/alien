@@ -2,6 +2,7 @@
 
 (module runner.sdk_mods.c_sdk_link
   (import sh :as sh)
+  (import str :as s)
   (import runner.support :only (timeout-path show))
   (import runner.sdk_mods.c_sdk_header :only (sdk-c-check-header))
   (export sdk-c-link)
@@ -10,18 +11,20 @@
   (def- sdk-linux-host-p () -> bool !exec
     (fx>= (string-find (at (sh/exec-cmd (list "uname" "-s") "") 1) "Linux" 0) 0))
 
-  ;; Compiles and runs a tiny stdin C11 runtime probe against core-obj + lib/leaf objects to verify the public
-  ;; by-value C ABI of amm_limits_default() on every ISA (both SysV x86-64 rdi sret and AAPCS64 x8 sret).
+  ;; Honest external C SDK consumer: only call the by-value ABI and print its fields (no C assertions).
+  ;; Alien compares all nine original values. C is required to test the C compiler's sret convention
+  ;; on both SysV x86-64 (rdi) and AAPCS64 (x8); the consumer is 10 lines, with no lifecycle harness.
   (def- sdk-c-check-limits-default ((cc str) (wdir str) (core-obj str) (lib-obj str) (leaf str) (prof str) (tag str)
                                       (flags (list str)) (env (list any))) -> i64 (!io !fs-ro !exec)
     (let* ((bin (sh/path-join wdir (cat "sdk_c_lim_" tag)))
-           (src (cat "#include \"amm_core.h\"\n"
+           (src (cat "#include \"amm_core.h\"\n#include <stdio.h>\n"
                      "int main(void) {\n"
                      "  AmmLimits l = amm_limits_default();\n"
-                     "  return (l.struct_size == 48U && l.max_width == 16384U && l.max_height == 16384U"
-                     " && l.max_pixels == 16777216ULL && l.max_bytes == 67108864ULL && l.max_frames == 64U"
-                     " && l.max_input_bytes == 67108864U && l.max_output_bytes == 67108864U"
-                     " && l.auto_orient == 1U) ? 0 : 1;\n"
+                     "  return printf(\"%u %u %u %llu %llu %u %u %u %u\\n\",\n"
+                     "      l.struct_size, l.max_width, l.max_height,\n"
+                     "      (unsigned long long)l.max_pixels, (unsigned long long)l.max_bytes,\n"
+                     "      l.max_frames, l.max_input_bytes, l.max_output_bytes,\n"
+                     "      (unsigned int)l.auto_orient) < 0;\n"
                      "}\n"))
            (c (sh/exec-cmd (append (list (timeout-path) "120" cc "-std=c11" "-O2" "-DNDEBUG" "-Wall" "-Wextra" "-Werror"
                                          "-Wpedantic" "-D_DEFAULT_SOURCE" "-D_DARWIN_C_SOURCE" (cat "-DAMM_PROFILE=" prof)
@@ -32,7 +35,8 @@
       (if (not (= (at c 0) 0))
         (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default probe link failed")) (show (at c 1) (at c 2)) 1)
         (let ((r (sh/exec-in-dir "." env (list (timeout-path) "60" bin) "")))
-          (if (= (at r 0) 0)
+          (if (and (= (at r 0) 0)
+                   (equal (s/trim (at r 1)) "48 16384 16384 16777216 67108864 64 67108864 67108864 1"))
             0
             (progn (print (cat "[FAIL] sdk_c " tag " amm_limits_default runtime probe failed (rc=" (str (at r 0)) ")"))
                    (show (at r 1) (at r 2)) 1))))))
