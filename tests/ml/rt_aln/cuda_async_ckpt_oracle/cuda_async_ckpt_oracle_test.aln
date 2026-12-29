@@ -4,11 +4,14 @@
 ;;; the shipped compiled C leaves ckpt_as_plan_slice and ckpt_as_hash_update from
 ;;; rt_cuda_async_ckpt.h (compiled at -O2 with a disposable harness not committed).
 ;;; Rows labeled [A] are Alien-only contracts: sticky-p, span-p, u64-p, name-ok-p,
-;;; temp-name, ms-text, max-tensors, plan-window, and lib/str.aln split-ws. The C
+;;; temp-name, ms-text, max-tensors, plan-window, lib/str.aln split-ws, and the
+;;; boundary rows for header length, capture gating, queued buffers, slice bytes,
+;;; and wire defaults and capacities. The C
 ;;; splitter w7rt_split_ws splits only on 9 and 32 while lib/str.aln also splits
 ;;; on 10, 11, 12, and 13, so every whitespace row below is an [A] row.
 (import cuda_async_ckpt_format :as f)
 (import cuda_async_ckpt_core :as c)
+(import cuda_async_ckpt_load :as l)
 (import cuda_async_ckpt :as k)
 (import str :as s)
 (def- ck ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "oracle: " label))))
@@ -117,10 +120,13 @@
 (struct Stub (n int))
 (impl (c/CkptCuda Stub)
   (def ckpt-cuda-call! ((d Stub) (op sym) (a int) (b int) (x int) (n int)) -> (pair Stub c/CudaReply)
-    (cons (make-Stub (+ (Stub-n d) 1)) (c/make-CudaReply 0 0))))
+    (cons (make-Stub (+ (Stub-n d) 1)) (c/make-CudaReply (if (eq op 'capture-state) 909 0) 0))))
 (impl (c/CkptHost Stub)
   (def ckpt-host-call! ((d Stub) (op sym) (a int) (b int) (x int) (t1 str) (t2 str)) -> (pair Stub c/HostReply)
-    (cons (make-Stub (+ (Stub-n d) 1)) (c/make-HostReply 0 4611686018427387904 0 ""))))
+    (cons (make-Stub (+ (Stub-n d) 1))
+      (cond ((eq op 'path-resolve) (c/make-HostReply 0 10 0 "ckpt"))
+            ((eq op 'stat-at) (c/make-HostReply 2 0 0 ""))
+            (t (c/make-HostReply 0 4611686018427387904 0 ""))))))
 (def- host-out () -> (c/Outcome Stub)
   (let ((x (cdr (c/session-open (c/session-ids) (c/make-Config nil nil nil) 0))))
     (if (null x) (error "session refused") (c/outcome-new x (make-Stub 0)))))
@@ -139,5 +145,48 @@
      (ck "[C] wire stat arity" (equal (wire-code "CKPT_ASYNC_STAT 1") "ERR_PARSE"))
      (ck "[C] wire shard bad" (equal (wire-code "CKPT_LOAD_VERIFY x") "ERR_INVALID_ARG"))
      (ck "[C] wire slice bad" (equal (wire-code "CKPT_LOAD_SLICE 32 w 1") "ERR_PARSE"))))
-(def main () -> i64 !try (+ (header-checks) (desc-checks) (slice-checks) (digest-checks) (util-checks) (wire-checks)))
+(def- reply-of ((o (c/Outcome Stub)) (line str)) -> (k/WireReply Stub)
+  (let ((ts (s/split-ws line))) (k/dispatch! (k/ckpt-verbs (map)) o 1 (car ts) (cdr ts))))
+(def- cuda-out () -> (c/Outcome Stub)
+  (let ((x (cdr (c/session-open (c/session-ids) (c/make-Config t t nil) 123))))
+    (if (null x) (error "session refused") (c/outcome-new x (make-Stub 0)))))
+(def- queued-job ((id int) (data int)) -> c/Job
+  (c/make-Job id (c/make-PathRef 10 "ckpt" nil nil) "" "" data 64 nil t 64 0 nil 'data 7 "tmp" 0 0 0))
+(def- slice-past-bytes () -> (c/Outcome Stub)
+  (let* ((o (c/tensor-put (host-out) (c/make-Tensor 32769 0 100 40 nil nil 4096 0)))
+         (sh (c/make-Shard 7 "" (f/make-Header 2 1 400 0 0 1 0) ""
+               (put (map) "t" (f/make-Desc "t" 0 100 0 100 0 400)) 192 t (pvec-empty)))
+         (o (c/update o (c/Session-with-readers (c/Outcome-session o) (put (map) 0 sh)))))
+    (l/slice! o (c/own-ref (c/Outcome-session o) 'shard 0) "t"
+      (c/own-ref (c/Outcome-session o) 'tensor 32769) 0 0 11)))
+(def- boundary-checks () -> i64
+  (let* ((head (f/header-bytes (f/make-Header 2 0 0 0 0 1 0)))
+         (host (host-out))
+         (captured (c/update host (c/capture-set (c/Outcome-session host) t t)))
+         (probe (c/idle! (cuda-out) "CKPT_LOAD_OPEN"))
+         (jobs (list (queued-job 1 4096) (queued-job 2 8192)))
+         (slice (slice-past-bytes))
+         (begun (reply-of (host-out) "CKPT_ASYNC_BEGIN ckpt 1 0 1"))
+         (sg (c/Session-staging (c/Outcome-session (k/WireReply-outcome begun)))))
+    (+ (ck "[A] header longer than 64 bytes rejected"
+         (and (= (f/header-status head 64) 0) (= (f/header-status (cat head "x") 64) 1)))
+       (ck "[A] host session ignores capture flags"
+         (= (k/WireReply-status (reply-of captured "CKPT_ASYNC_STAT")) 1))
+       (ck "[A] capture status 909 is an ordinary CUDA error"
+         (and (equal (c/Outcome-code probe) "ERR_CUDA") (= (c/Outcome-rc probe) 909)
+              (equal (c/Outcome-message probe) "failed to query CUDA capture state")))
+       (ck "[A] queued second job keeps its buffer busy"
+         (and (c/buf-busy-p (c/make-Buf 8192 64 nil) jobs)
+              (not (c/buf-busy-p (c/make-Buf 12288 64 nil) jobs))))
+       (ck "[A] slice past destination bytes rejected"
+         (and (equal (c/Outcome-code slice) "ERR_INVALID_ARG")
+              (s/contains (c/Outcome-message slice) "slice bounds overflow")))
+       (ck "[A] begin fsync defaults on" (and (= (k/WireReply-status begun) 1) sg (c/Staging-fsync sg)))
+       (ck "[A] add-many accepts 60 and rejects 61"
+         (and (equal (wire-code (cat "CKPT_ASYNC_ADD_MANY 1 60" (s/repeat " t 1 0 0" 60))) "ERR_INVALID_ARG")
+              (equal (wire-code (cat "CKPT_ASYNC_ADD_MANY 1 61" (s/repeat " t 1 0 0" 61))) "ERR_PARSE")))
+       (ck "[A] u64 argument accepts 24 digits and rejects 25"
+         (and (= (wire-status (cat "CKPT_ASYNC_INIT " (s/repeat "0" 24))) 1)
+              (equal (wire-code (cat "CKPT_ASYNC_INIT " (s/repeat "0" 25))) "ERR_PARSE"))))))
+(def main () -> i64 !try (+ (header-checks) (desc-checks) (slice-checks) (digest-checks) (util-checks) (wire-checks) (boundary-checks)))
 (def xa-cli-main () -> any (!io !try) (print (cat "CUDA_ASYNC_CKPT_ORACLE_PASS checks=" (str (main)))))
