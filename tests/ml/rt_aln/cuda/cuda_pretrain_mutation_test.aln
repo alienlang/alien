@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Runner: alien-run
-;;; Rebuild and run isolated, single-fault native runtime variants. From the repository root:
+;;; Compile one native campaign and run isolated, single-fault runtime variants. From the repository root:
 ;;; ./build/alien-run tests/ml/rt_aln/cuda/cuda_pretrain_mutation_test.aln
 ;;; A compile failure, a crash, or a different assertion does not count as a kill.
 (import sh :as sh)
@@ -177,41 +177,163 @@
     (if (or (fx< i 0) (fx>= (string-find src old end) 0) (equal old new))
       (error (cat name ": expected one nonidentity source replacement"))
       (cat (sub src 0 i) new (sub src end (len src))))))
-(def- stage ((dir str) (xs (list str)) (m (list any))) -> bool (!fs-ro !fs !try)
-  (if (null xs) t
-    (let* ((f (car xs)) (src (read-file (sh/path-join (runtime-root) f)))
-           (code (if (and m (equal f (nth 1 m))) (replace-once src (nth 2 m) (nth 3 m) (car m)) src)))
-      (if (sh/write-atomic (sh/path-join dir f) code nil) (stage dir (cdr xs) m)
-        (error (cat "Cannot stage mutation source: " f))))))
-
-;; Each variant has its own source directory and binary. Results are #(id exit-code stdout stderr ms).
-(def- variant-dir ((dir str) (m (list any))) -> str (sh/path-join dir (if m (car m) "baseline")))
-(def- stage-all ((dir str) (ms (list any))) -> bool (!io !exec !fs-ro !fs !try)
+;; Fail closed on malformed generated input before invoking the compiler.
+(def- assert! ((pass bool) (message str)) -> bool (if pass t (error message)))
+;; Selectors span every runtime file, so reject duplicate names before staging or building.
+(def- unique-names! ((ms (list any)) (seen any)) -> bool
   (if (null ms) t
-    (let ((d (variant-dir dir (car ms))))
-      (sh/mkdir-p d)
-      (stage d (files) (car ms))
-      (stage-all dir (cdr ms)))))
-(def- build-specs ((dir str) (ms (list any)) (acc (list any))) -> (list any)
-  (if (null ms) (reverse acc)
-    (let ((d (variant-dir dir (car ms))))
-      (build-specs dir (cdr ms)
-        (cons (vec (car ms)
-                (list "./build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
-                  "--lib-dir" "ext/ml/kernels/emit_train_mods" "--lib-dir" d
-                  "--file" "tests/ml/rt_aln/cuda/cuda_pretrain_test.aln" "--out-elf" (sh/path-join d "test"))
-                nil nil 180) acc)))))
-;; Faulty programs run in their own PID namespace, so a planted fault cannot signal other processes.
+    (let ((name (caar ms)))
+      (assert! (not (map-has seen name)) (cat "Duplicate fault name: " name))
+      (unique-names! (cdr ms) (put seen name t)))))
+;; Small typed-signature slices preserve each original body and declaration.
+(def- take ((n i64) (xs (list any))) -> (list any)
+  (if (or (= n 0) (null xs)) nil (cons (car xs) (take (fx- n 1) (cdr xs)))))
+;; Tail-walk to the first body form without copying the remaining source.
+(def- drop ((n i64) (xs (list any))) -> (list any)
+  (if (or (= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+;; Effect lists contain only capability symbols.
+(def- all-effects? ((xs (list any))) -> bool
+  (or (null xs) (and (effects? (car xs)) (all-effects? (cdr xs)))))
+;; Locate the first body form after the typed signature and optional effect annotation.
+(def- effects? ((x any)) -> bool
+  (if (symbolp x) (string-eq-at (str x) 0 "!")
+    (and (pairp x) (all-effects? x))))
+;; Typed functions have a return type followed by optional effects and body forms.
+(def- body-at ((f (list any))) -> i64
+  (assert! (and (equal (nth 3 f) '->) (>= (len f) 6)) "Expected a typed function")
+  (if (effects? (nth 5 f)) 6 5))
+;; Generic signatures and ordinary names use the same function key.
+(def- key ((f (list any))) -> any
+  (let ((name (nth 1 f))) (if (pairp name) (car name) name)))
+;; Only function bodies can be guarded; declarations remain unchanged.
+(def- function? ((f any)) -> bool
+  (and (pairp f) (or (equal (car f) 'def) (equal (car f) 'def-))
+    (or (null (nth 2 f)) (pairp (nth 2 f))) (equal (nth 3 f) '->)))
+
+;; A replacement must change exactly one function body and leave its signature intact.
+(def- changed ((before (list any)) (after (list any)) (found any)) -> any
+  (cond ((and (null before) (null after)) (progn (assert! found "Mutation changed no function") found))
+    ((or (null before) (null after)) (error "Mutation changed the module shape"))
+    ((equal (car before) (car after)) (changed (cdr before) (cdr after) found))
+    (t (let ((a (car before)) (b (car after)))
+         (assert! (and (not found) (function? a) (function? b)) "Mutation must change one body, not its signature")
+         (let ((i (body-at a)))
+           (assert! (equal (take i a) (take i b)) "Mutation must change one body, not its signature")
+           (changed (cdr before) (cdr after) (cons (key a) (drop i b))))))))
+;; Parse each exact source edit once and collect alternatives by function name.
+(def- alternatives ((src str) (forms (list any)) (file str) (ms (list any)) (tbl any)) -> any
+  (if (null ms) tbl
+    (let ((m (car ms)))
+      (if (equal file (nth 1 m))
+        (let* ((edited (parse-lisp (replace-once src (nth 2 m) (nth 3 m) (car m))))
+               (delta (changed (cddr (car forms)) (cddr (car edited)) nil))
+               (k (car delta)) (branch (cons (car m) (cdr delta))))
+          (assert! (and (= (len edited) 1) (equal (take 2 (car forms)) (take 2 (car edited))))
+            "Mutation changed the module header")
+          (alternatives src forms file (cdr ms) (put tbl k (cons branch (get tbl k)))))
+        (alternatives src forms file (cdr ms) tbl)))))
+;; Each guard selects one complete original mutant body, including return-val and statement order.
+(def- choices ((branches (list any)) (base (list any))) -> any
+  (if (null branches) (cons 'progn base)
+    (list 'if (list 'mutation-active? (caar branches)) (cons 'progn (cdar branches))
+      (choices (cdr branches) base))))
+;; Unmodified functions pass through; changed functions share one typed declaration.
+(def- guarded ((forms (list any)) (tbl any)) -> (list any)
+  (if (null forms) nil
+    (let* ((f (car forms)) (bs (if (function? f) (get tbl (key f)) nil))
+           (g (if bs (let ((i (body-at f))) (append (take i f) (list (choices bs (drop i f))))) f)))
+      (cons g (guarded (cdr forms) tbl)))))
+
+;; Project guarded bodies back to plain source before adding the test-only IO effect.
+(def- selected-body ((x any) (name str)) -> (list any)
+  (if (equal (car x) 'progn) (cdr x)
+    (selected-body (if (equal (nth 1 (nth 1 x)) name) (nth 2 x) (nth 3 x)) name)))
+;; Remove guards for one selector to recover exact, plain function bodies.
+(def- selected ((forms (list any)) (tbl any) (name str)) -> (list any)
+  (if (null forms) nil
+    (let* ((f (car forms)) (bs (if (function? f) (get tbl (key f)) nil))
+           (plain (if bs (let ((i (body-at f))) (append (take i f) (selected-body (nth i f) name))) f)))
+      (cons plain (selected (cdr forms) tbl name)))))
+;; Prove every selected module equals its single-fault source, and the control equals unmodified source.
+(def- verify-selection ((src str) (forms (list any)) (packed (list any)) (tbl any) (file str) (ms (list any))) -> bool
+  (assert! (equal (cddr (car forms)) (selected packed tbl "")) "Packed baseline differs from source")
+  (if (null ms) t
+    (let ((m (car ms)))
+      (if (equal file (nth 1 m))
+        (assert! (equal (cddr (car (parse-lisp (replace-once src (nth 2 m) (nth 3 m) (car m)))))
+                       (selected packed tbl (car m))) (cat "Packed mutant differs from source: " (car m))) nil)
+      (verify-selection src forms packed tbl file (cdr ms)))))
+;; Reading immutable argv for dispatch adds IO to test-only copies; assertions and signatures stay typed.
+(def- with-io ((f any)) -> any
+  (if (function? f)
+    (let* ((i (body-at f)) (es (if (= i 6) (nth 5 f) nil))
+           (old (if (symbolp es) (list es) es))
+           (caps (if (member '!io old) old (cons '!io old))))
+      (append (take 5 f) (list caps) (drop i f))) f))
+;; Propagate argv dispatch through the temporary runtime and test copies.
+(def- io-forms ((forms (list any))) -> (list any)
+  (if (null forms) nil (cons (with-io (car forms)) (io-forms (cdr forms)))))
+;; Join once after serializing the forms, avoiding repeated whole-program concatenation.
+(def- source-lines ((forms (list any))) -> (list str)
+  (if (null forms) nil (cons (format-sexp (car forms)) (source-lines (cdr forms)))))
+;; Keep all generated runtime sources inside the campaign cleanup boundary.
+(def- stage ((dir str) (xs (list str)) (ms (list any))) -> bool (!fs-ro !fs !try)
+  (if (null xs) t
+    (let* ((f (car xs)) (src (read-file (sh/path-join (runtime-root) f))) (forms (parse-lisp src))
+           (tbl (alternatives src forms f ms (map))) (packed (guarded (cddr (car forms)) tbl))
+           (_verified (verify-selection src forms packed tbl f ms))
+           (helper '(def- mutation-active? ((name str)) -> bool !io (equal (car (cdr (sys-argv))) name)))
+           (staged (append (take 2 (car forms)) (io-forms packed) (list helper)))
+           (code (format-sexp staged)))
+      (assert! (sh/write-atomic (sh/path-join dir f) code nil) (cat "Cannot stage mutation source: " f))
+      (assert! (equal (parse-lisp (read-file (sh/path-join dir f))) (list staged))
+        (cat "Mutation source changed during serialization: " f))
+      (stage dir (cdr xs) ms))))
+;; The independent test body is copied verbatim through the reader, adding only the dispatch IO effect.
+(def- stage-test ((dir str)) -> str (!fs-ro !fs !try)
+  (let* ((src (parse-lisp (read-file "tests/ml/rt_aln/cuda/cuda_pretrain_test.aln")))
+         (staged (io-forms src))
+         (out (sh/path-join dir "suite.aln")))
+    (assert! (sh/write-atomic out (string-join (source-lines staged) "\n") nil)
+      "Cannot stage independent test")
+    (assert! (equal (parse-lisp (read-file out)) staged) "Independent test changed during serialization")
+    out))
+;; Evaluate the unchanged, zero-argument emitter once. Read its quoted result to preserve every byte.
+(def- stage-ptx ((dir str)) -> bool (!fs-ro !fs !exec !try)
+  (let* ((bin (sh/path-join dir "emitter"))
+         (built (sh/exec-timeout 60 nil
+                  (list "./build/alien" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                    "--lib-dir" "ext/ml/kernels/emit_train_mods"
+                    "--file" "ext/ml/kernels/emit_train_mods/emit_pretrain.aln" "--out-elf" bin) "")))
+    (assert! (and (= (at built 0) 0) (equal (at built 2) "")) (cat "PTX emitter build failed: " (at built 2)))
+    (let ((r (sh/exec-timeout 60 nil (list bin "--call" "emit_pretrain/emit-pretrain-ptx") "")))
+      (assert! (and (= (at r 0) 0) (equal (at r 2) "")) (cat "PTX emitter failed: " (at r 2)))
+      (let* ((values (parse-lisp (at r 1)))
+             (_valid (assert! (and (= (len values) 1) (stringp (car values)) (> (len (car values)) 0))
+                       "Expected the exact quoted PTX image"))
+             (cached (list 'module 'emit_pretrain '(export emit-pretrain-ptx)
+                       (list 'def 'emit-pretrain-ptx nil '-> 'str (car values))))
+             (code (format-sexp cached)))
+        (assert! (equal (parse-lisp code) (list cached)) "PTX image changed during serialization")
+        (assert! (sh/write-atomic (sh/path-join dir "emit_pretrain.aln") code nil) "Cannot stage PTX image")))))
+;; Compile the entire campaign once; every mutant still runs the whole suite in its own process.
+(def- build-spec ((dir str) (test str)) -> any
+  (vec nil (list "./build/alien" "-O0" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+              "--lib-dir" "ext/ml/kernels/emit_train_mods" "--lib-dir" dir
+              "--lib-dir" "tests/ml/rt_aln/cuda" "--file" test "--out-elf" (sh/path-join dir "test"))
+    nil nil 180))
+;; PID isolation prevents faults signaling other processes; no proc remount is needed in nested containers.
 (def- isolation () -> (list str)
-  '("unshare" "--user" "--map-current-user" "--pid" "--fork" "--mount-proc" "--kill-child" "--"))
+  '("unshare" "--user" "--map-current-user" "--pid" "--fork" "--kill-child" "--"))
+;; Each selector gets a fresh process and the original timeout and result tuple.
 (def- run-specs ((dir str) (ms (list any)) (acc (list any))) -> (list any)
   (if (null ms) (reverse acc)
     (run-specs dir (cdr ms)
-      (cons (vec (car ms) (append (isolation) (list (sh/path-join (variant-dir dir (car ms)) "test"))) nil nil 60) acc))))
+      (cons (vec (car ms) (append (isolation) (list (sh/path-join dir "test") (if (car ms) (caar ms) ""))) nil nil 60) acc))))
 ;; A variant that does not compile is a broken mutation, not a kill.
 (def- require-built ((rs (list any))) -> bool
   (cond ((null rs) t) ((= (at (car rs) 1) 0) (require-built (cdr rs)))
-    (t (error (cat "ELF build failed for " (if (at (car rs) 0) (car (at (car rs) 0)) "baseline") ": " (at (car rs) 3))))))
+    (t (error (cat "ELF build failed for packed mutation campaign: " (at (car rs) 3))))))
 
 ;; Reports every survivor. A kill needs exit 1 and the named assertion as the first one, so a crash,
 ;; a timeout or a different failure does not count.
@@ -225,16 +347,18 @@
                  (sub err found (if (< last 0) (len err) last)))
                (if hit "" (cat " (required: " (nth 4 m) ")"))))
       (count-kills (cdr rs) (if hit (fx+ count 1) count)))))
+;; The control and all 150 selectors use the same binary and unchanged named-assertion kill checks.
 (def- run-campaign ((dir str)) -> i64 (!io !exec !fs-ro !fs !actors !try)
-  (let* ((ms (mutations)) (all (cons nil ms)) (_staged (stage-all dir all))
-         (_built (require-built (sh/run-parallel 8 (build-specs dir all nil))))
-         (ran (sh/run-parallel 8 (run-specs dir all nil))) (base (car ran)))
+  (let* ((ms (mutations)) (_unique (unique-names! ms (map))) (all (cons nil ms)) (_staged (stage dir (files) ms))
+         (test (stage-test dir)) (_ptx (stage-ptx dir)) (_built (require-built (sh/run-parallel 1 (list (build-spec dir test)))))
+         (ran (sh/run-parallel 2 (run-specs dir all nil))) (base (car ran)))
     (if (and (= (at base 1) 0) (string-eq-at (at base 2) 0 "[PASS] CUDA pretrain: ") (equal (at base 3) ""))
       (let ((n (count-kills (cdr ran) 0)))
         (if (and (= n (len ms)) (>= n 145))
           (progn (print (cat "[PASS] " (str n) "/" (str (len ms)) " compiled runtime mutants killed by their named assertion")) 0)
           (error (cat "Only " (str n) "/" (str (len ms)) " mutants were killed by their named assertion"))))
       (error (cat "Unmodified native baseline failed: " (at base 2) (at base 3))))))
+;; Probe PID isolation before entering the temp directory, which cleans up on success and failure.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro !fs !actors !try)
   (if (= (at (sh/exec-timeout 10 nil (append (isolation) '("true")) "") 0) 0)
     (sh/with-temp-dir "cuda-pretrain-mutants" run-campaign)
