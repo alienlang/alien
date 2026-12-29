@@ -10,7 +10,7 @@
   (import mlm_test_common :as tc)
   (export build-runtime-objects build-runtime-variant build-guard-acr run-guard-acr
           build-a64-e2e check-runtime-constants check-tail-mirror check-state-hot-negatives
-          check-alien-rt-negatives run-evidence-check run-rt-ffi-checks count-failed-runs extract-sig
+          check-alien-rt-negatives run-evidence-check run-rt-ffi-checks run-math-text count-failed-runs extract-sig
           run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence cgroup-scope memfd-missing-p
           run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe run-open-apple)
 
@@ -365,6 +365,18 @@
         (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r
             2))))))))
                (cons nil "")))))
+
+  ;; Link the standalone math/text test just like the -O2 runtime variant, including the separately built I8MM tier.
+  ;; An unsupported object target is the only skip; compile, link and test failures all fail the worker.
+  (def run-math-text ((src str) (cc str) (tgt str) (open-dir str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (if (equal tgt "")
+      (tc/skip "math/text adversarial: unsupported host target for Alien native object link")
+      (let ((obj (compile-alien-obj "math/text adversarial" "ffi,io" src (cat dir "/math_text.o") tgt)))
+        (if (equal obj "") 1
+          (let* ((bin (build-alien-rt-harness-in cc "-O2" nil nil nil obj open-dir dir "math_text"))
+                 (r (if (car bin) (run-expect-marker "math/text adversarial" "[PASS] math/text adversarial:" (list (cdr bin)))
+                      bin)))
+            (if (car r) (progn (print (cdr r)) 0) 1))))))
 
   ;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
   (def run-expect-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
