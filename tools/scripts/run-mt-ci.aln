@@ -219,6 +219,7 @@
     "win64_gpu_fusion_wasm_host_codec_seal_parity_test.aln"
     "win64_checked_snappy_sqlite_parity_test.aln"    "win64_arrow_meta_jsonschema_parity_test.aln"
     "win64_touch_am_core_leaf_parity_test.aln"
+    "win64_media_core_leaf_s_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.

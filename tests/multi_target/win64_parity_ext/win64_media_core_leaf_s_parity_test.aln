@@ -1,0 +1,342 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Pure media_core_leaf_s parity: Win64 vs Linux bit-for-bit on 44 exports.
+;;; Fixtures: a_core (115 rows), b_alloc (65), c_valid (168), d_gate (239). Total 587.
+;;; All expected values are Python-derived. Fixtures print integers and hex.
+;;; Never ok. Outer checks verify exact row count and exact ordered label set.
+
+;; Comparison audit: automated one-fault-per-comparison run over
+;; lib/media_mods/media_core_leaf_s.aln (345 comparison faults, 340 killed at
+;; Linux -O1, key samples re-verified at -O2; 5 survived, listed under
+;; Not covered). Each fault flips one comparison (= to !=, != to =, < to >=,
+;; > to <=, <= to <, >= to >, u< to u>, u> to u<) in a temporary lib copy;
+;; the 4 Linux -O1 fixtures are run and the first failing label is recorded.
+;; Signedness flips (u< to <, u> to >) and length-to-1 flips were audited
+;; the same way; survivors are listed under Not covered. The rows decide:
+;; amm_s_spans_overlap: null, zero len, same start, both directions and
+;;   adjacency, plus high-bit C1/C2/C3 rows (span.*).
+;; amm_s_zero_struct: lengths 3..4097 and null, with head and tail visible.
+;; amm_s_copy_cstr: empty, short, exact, truncated, long/short, dst 0/1/neg.
+;; amm_s_lim_span: null, 48, 47, 0, 49 size words.
+;; amm_s_limits_default: short, exact 48, and large 64 with tail visible.
+;; amm_s_load_pack_limits: short wire, defaults, bad llen and size below and
+;;   above, mw/mh/mp/mb zero and max, mf/mi/mo zero, auto-orient 0/1/2, and cap edges.
+;; amm_s_check_in_span: null, zero len, 256 MiB cap, over-cap and at-cap.
+;; amm_s_image_out_valid: short, exact, bad size 47/49, bad data.
+;; amm_s_probe_out_valid: short, exact, bad size 23/25.
+;; amm_s_meta_out_valid: short, exact, bad size below and above, icc/exif/xmp/all bad.
+;; amm_s_check_thumb_dims: zero, 65535 max, 65536 over, plus tagged w/h.
+;; amm_s_host_alloc_ok: empty/filled slots, slot/nbytes edges, meta never
+;;   empty, tagged slot/nbytes.
+;; amm_s_host_alloc_size: empty alloc vs meta, bad span.
+;; amm_s_host_alloc_record: address 0, filled slot, meta slot 2, bad slot.
+;; amm_s_owned_slots: kind 8 vs others.
+;; amm_s_out_contract_ok: short own/meta, buf 0, len mismatch above and below, long wire.
+;; amm_s_check_meta_contract: all ok, zero ok, short ctx/lens, exp 0 with
+;;   pointer, exp without buffer or wrong length, per-slot mismatches.
+;; amm_s_unpack_image_meta: orient present/absent/2/neg, short wire/out.
+;; amm_s_unpack_probe: ok, short wire/out.
+;; amm_s_unpack_meta: ok, bad contract, short out.
+;; amm_s_validate_image_op: in/lim overlap both directions, bad limits/flags,
+;;   null/len0 spans, exceeds default and caller cap, adjacency and by-1.
+;; amm_s_validate_encode_args: five overlap arms both directions including
+;;   limits before out_buf/out_len, null out, profile, limits, dst/pix formats,
+;;   quality edges, umulh overflow, format-3 max_px at and over, per-format bpp,
+;;   exceeds limits per field, exact w/h/px/bytes and bytes over with px at cap.
+;; amm_s_validate_camera_nv21: arg caps 4096, preset/seed edges including
+;;   preset 2^63, per-stride and per-len checks, out_cap small/exact/high,
+;;   dst ceiling exact, overlap.
+;; amm_s_classify_raw_rc: ok nonzero, raw 0/neg/pos and -9/-10 edges.
+;; amm_s_step: events 0..14 with phase/trapped/slot/pending arms, done with slot and high bits after stop.
+;; amm_s_step_fx: ok, short, null, e3 dispatch, nonzero state.
+;; amm_s_validate_simple_op: overlap both directions, invalid, exceeds/at-cap.
+;; amm_s_prepare: gate rows 1..12 plus ok decode/region/thumb/orient/camera/
+;;   probe/meta/encode, img lim-overlap via admit, enc/cam/simple arms.
+;; amm_s_result: kinds 1/2/4/6/8 with ok/bad/neg/raw edges, including bad
+;;   contract for kinds 4/6.
+;; amm_s_outcome: codes 0/1/2/5/6 and pre-filled slot.
+;; amm_s_trap_text: message, empty, null, one byte.
+;; amm_s_handback: why 0/1/5 with null/empty request.
+;; amm_s_publish: kinds 1/2/3/6/7/8/9 with ok/fail/bad contract and orient.
+;; amm_s_format_teardown_err: ok, negative, short 79, exact 80, zero length untouched.
+;; amm_s_shutdown_outcome: clean, why, detach/shutdown failure.
+;; amm_s_tiff_exif_orient: null/short/endian/second byte/code/ntp/value/count/ifd/eff edges.
+;; amm_s_jni_format_error: small, exact 16, code clamp, null, sanitize, long, zero length untouched.
+;; amm_s_jni_error: rows 1/18/bad.
+;; amm_s_jni_admit: short, kinds 7/9/10/3/other with per-arg edges and one-side negatives.
+;; amm_s_jni_shape: tags 3/6/8/10/other.
+;; amm_s_jni_command: short args/cmd, tags 3/6/7/8/10/other, mask 200 and 300.
+;; amm_s_jni_check_in_len: 0, neg, 1, max, over.
+;; amm_s_jni_check_out_span: ok, max, over, null with len 0/1/neg.
+;; amm_s_jni_pack: probe/image ok, bad rec/fields, probe/image height at and over 0x7fffffff, image pf over, thumb, long.
+;; Not covered (true survivors, each verified by planted faults; Round 4 rows
+;;   below kill the nine closed points and are not listed here):
+;; - Operator survivors (5): zero_struct loop <= vs < (byte loop covers
+;;   remainder); reject >= vs > (first term decides reachable cases);
+;;   reject_need <= vs < (err len 128 keeps p below last); camera_status
+;;   >= vs > (dst_bytes never 0 via prepare); tiff val >= vs > (value 1
+;;   returns 1 either way; high edge is decided by tiff.le-val8).
+;; - Signedness survivors where operands stay bounded or masked: effective
+;;   cap (cap is a 32-bit field, never high-bit); load-pack mp/mb vs 2^60-1
+;;   (rows use 0..2^60 only); check_in_span second term (high in_len already
+;;   returns via the first term); host_alloc nbytes vs 256 MiB (high nbytes
+;;   already returns via the earlier (< nbytes meta) check); encode wire limits
+;;   w/h/px/bytes vs wire (w/h small, wire fields 32/64-bit small; per-format
+;;   max_px is pinned for format 3 only, while format 1/2 limits and the signed
+;;   max_px survivor at w = 2^31, h = 2^32, format 1, pix_len 2^63 at L:277
+;;   are not covered); camera src/dst vs 4096 (rows stay in 0..4097; preset is
+;;   pinned by the preset 2^63 row, not by a zero check); camera strides vs
+;;   64 MiB (rows stay small); need_nv21 vs 256 MiB and dst_bytes vs 64 MiB
+;;   (dst ceiling true arm unreachable as dst dims are capped at 4096; row
+;;   pins the ceiling itself); out_span null check (n high-bit already
+;;   returns via the over-limit check); jni pack w/h/fmt vs INT32_MAX
+;;   (fields are unsigned 32-bit, zero-extended to i64, so signed and
+;;   unsigned coincide; 0x7fffffff/0x80000000 is pinned for probe and image
+;;   height only, while image width/pixel-format (L:835) and probe
+;;   format/width (L:847) > vs >= are not covered, and the signed flip
+;;   survives). Each was verified to survive its signed flip; preset, out_cap,
+;;   camera seed, thumb and encode dst/quality are pinned. This Not covered
+;;   list names known gaps and may not be exhaustive.
+;; - Threshold pins limited by return value alone: tiff cnt 256 vs 257 both
+;;   return 1 (le-cnt256/le-cnt257 carry no orientation tag), so changing
+;;   256 by 1 still returns 1; tiff ifd+6+cnt*12 vs eff edge is not pinned to
+;;   1 byte. Gate 48 vs admit 48: in-overlap via prepare is masked because
+;;   the admit fallback returns the same -1 with the same text, so gate
+;;   48->1 survives prepare; direct validate_image_op rows kill the admit
+;;   48s. Error and destination buffers are pre-filled with 0x5a bytes
+;;   before each call, so a missing or late NUL, an early cut, or a
+;;   zero-length write changes the observed bytes; the pre-filled bytes are
+;;   inside the buffer, not just behind it.
+
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+(def- a_core-labels () -> (list str) (list
+  "span.null-a" "span.null-b" "span.len0-a" "span.len0-b" "span.same-start" "span.fwd-over"
+  "span.fwd-adj" "span.fwd-gap" "span.back-over" "span.back-adj" "span.back-gap" "span.fwd-over-unequal"
+  "span.back-over-unequal" "zero.n3" "zero.n4" "zero.n7" "zero.n8" "zero.n9"
+  "zero.n11" "zero.n12" "zero.n16" "zero.n4096" "zero.n4097" "zero.null"
+  "cstr.empty" "cstr.short" "cstr.exact" "cstr.trunc" "cstr.dst0" "cstr.dst1"
+  "cstr.dstneg" "cstr.srcnull" "cstr.long-short" "cstr.short-long" "lim.null" "lim.ok"
+  "lim.bad47" "lim.bad0" "lim.bad49" "ld.small47" "ld.exact48" "ld.big64"
+  "pack.short-wire" "pack.default" "pack.bad-llen47" "pack.bad-llen49" "pack.bad-size47" "pack.mw0"
+  "pack.mh0" "pack.mp0" "pack.mpmax" "pack.mpmax1" "pack.mb0" "pack.mbmax1"
+  "pack.mbmax" "pack.mf0" "pack.mi0" "pack.mo0" "pack.ao1" "pack.ao2"
+  "pack.ao0" "pack.cap-under" "pack.cap-exact" "pack.cap-over" "inspan.ok" "inspan.null"
+  "inspan.len0" "inspan.maxok" "inspan.max1" "inspan.overcap" "inspan.atcap" "inspan.overcap1"
+  "inspan.max-overcap" "inspan.one" "iv.small47" "iv.exact-ok" "iv.bad-size47" "iv.bad-size49"
+  "iv.bad-data" "iv.bad-data-large" "pv.small23" "pv.exact-ok" "pv.bad-size23" "pv.bad-size25"
+  "mv.small55" "mv.exact-ok" "mv.bad-size55" "mv.bad-icc" "mv.bad-exif" "mv.bad-xmp"
+  "mv.bad-all" "thumb.ok-unequal" "thumb.w0" "thumb.h0" "thumb.wmax" "thumb.wmax1"
+  "thumb.hmax" "thumb.hmax1" "thumb.bothmax" "thumb.bothmax1" "thumb.one" "span.tagged"
+  "span.tagged-c1" "span.tagged-c2" "span.tagged-c3" "inspan.tagged" "thumb.tagged" "thumb.tagged-h"
+  "slots.kind8" "slots.kind7" "slots.kind9" "slots.kind0" "slots.kind1"
+  "pack.bad-size49" "mv.bad-size57"))
+
+(def- b_alloc-labels () -> (list str) (list
+  "allocok.alloc-empty" "allocok.alloc-filled" "allocok.alloc-slot1" "allocok.alloc-slotneg" "allocok.alloc-nbytesneg" "allocok.alloc-nbytes-max"
+  "allocok.alloc-nbytes-max1" "allocok.meta-slot0" "allocok.meta-slot2" "allocok.meta-slot3" "allocok.meta-slotneg" "allocok.meta-nbytes0"
+  "allocok.meta-nbytes1" "allocok.meta-nbytes-neg" "allocok.len24" "allocok.null" "allocok.meta-filled" "allocsize.alloc-0"
+  "allocsize.alloc-10" "allocsize.meta-0" "allocsize.meta-10" "allocsize.bad" "allocrec.ok-alloc" "allocrec.addr0"
+  "allocrec.filled" "allocrec.meta-ok" "allocrec.meta-slot2" "allocrec.meta-badslot" "allocrec.meta-nbytes0" "outcontract.ok"
+  "outcontract.own-short" "outcontract.meta-short" "outcontract.buf0" "outcontract.len-mismatch" "outcontract.ok-unequal" "metacontract.ok-all"
+  "metacontract.ok-zero" "metacontract.mctx-short" "metacontract.lens-short" "metacontract.exp0-nonnull" "metacontract.exp-pos-nobuf" "metacontract.exp-pos-wronglen"
+  "metacontract.second-slot" "metacontract.third-slot" "metacontract.unequal" "unpackimg.ok-orient" "unpackimg.noorient" "unpackimg.short-wire"
+  "unpackimg.short-out" "unpackimg.unequal" "unpackimg.orient2" "unpackimg.orient-neg" "outcontract.ok-longwire" "metacontract.exp-high"
+  "allocok.slot-tagged" "allocok.nbytes-tagged" "unpackprobe.ok" "unpackprobe.short-wire" "unpackprobe.short-out" "unpackprobe.unequal"
+  "unpackmeta.ok" "unpackmeta.bad-contract" "unpackmeta.short-out" "unpackmeta.unequal"
+  "outcontract.len-below"))
+
+(def- c_valid-labels () -> (list str) (list
+  "img.ok" "img.overlap-in-out" "img.overlap-lim-out" "img.bad-limits" "img.bad-flags-w0" "img.bad-flags-h0"
+  "img.flags-no4-ok" "img.bad-span-null" "img.bad-span-len0" "img.exceeds-cap" "img.unequal" "img.flags-other-ok"
+  "img.flags-5-bad" "img.adj-in-out" "img.overlap-in-by1" "img.adj-lim-out" "img.overlap-lim-by1" "enc.ok"
+  "enc.overlap-ob-ol" "enc.overlap-pix-ob" "enc.overlap-lim-ob" "enc.overlap-pix-ol" "enc.overlap-lim-ol" "enc.null-ob"
+  "enc.null-ol" "enc.profile0" "enc.bad-limits" "enc.dst0" "enc.dst5" "enc.pixfmt-bad"
+  "enc.rgba-jpeg" "enc.rgba-webp" "enc.pix-null" "enc.w0" "enc.h0" "enc.quality101"
+  "enc.quality100" "enc.umulh" "enc.len-mismatch" "enc.maxpx" "enc.maxpx2" "enc.exceeds-limits-w"
+  "enc.exceeds-limits-h" "enc.exceeds-limits-px" "enc.exceeds-limits-bytes" "enc.unequal" "enc.pixfmt2-ok" "enc.pixfmt3-ok"
+  "enc.dst4-ok" "enc.pixfmt4-bad" "enc.exact-w" "enc.exact-px" "enc.exact-bytes" "enc.too-short"
+  "cam.ok" "cam.nv21-null" "cam.out-null" "cam.srcw0" "cam.srcw-max" "cam.srcw-over"
+  "cam.srch0" "cam.srch-over" "cam.dstw0" "cam.dstw-over" "cam.dsth0" "cam.dsth-over"
+  "cam.preset5" "cam.preset6" "cam.seed-max" "cam.seed-over" "cam.y-small" "cam.uv-small"
+  "cam.y-big" "cam.uv-big" "cam.need-over" "cam.need-huge" "cam.len-mismatch" "cam.outcap-small"
+  "cam.outcap-exact" "cam.dst-big" "cam.overlap" "cam.unequal" "cam.need-max" "cam.y-maxstride"
+  "cam.uv-maxstride" "cam.srcw4096-ok" "cam.srch4096-ok" "cam.odd" "enc.adj-ob-ol" "enc.overlap-ob-by1"
+  "simple.adj-out" "simple.overlap-by1" "cam.adj-out" "cam.overlap-by1" "class.ok-zero" "class.ok-1"
+  "class.ok-5" "class.raw-neg1" "class.raw-neg9" "class.raw-neg10" "class.raw-pos" "class.raw0"
+  "step.e1-trapped" "step.e1-phase3" "step.e1-phase0" "step.e1-phase1" "step.e1-slot" "step.e1-dispatch"
+  "step.e2-nodone" "step.e2-done" "step.e4-nopend" "step.e4-pend-noslot" "step.e4-pend-slot" "step.e5"
+  "step.e6" "step.e7" "step.e8" "step.e9" "step.e3-phase0" "step.e3-phase0-trap"
+  "step.e3-phase1" "step.e3-phase2" "step.e3-phase2-slot" "step.e3-phase3" "step.e3-phase4" "step.e11-nostart"
+  "step.e11-nosucc" "step.e11-ok" "step.e10" "step.e14" "step.e12-noslot" "step.e12-slot"
+  "step.e13-other" "step.e0-other" "fx.ok" "fx.short" "fx.null" "fx.e3"
+  "step.e1-phase4" "step.e2-slot-nodone" "fx.nonzero" "simple.ok" "simple.overlap" "simple.invalid"
+  "simple.exceeds" "simple.unequal" "enc.quality-tagged" "enc.dst-tagged" "cam.seed-tagged" "simple.atcap"
+  "img.in-before-out" "img.lim-before-out" "enc.pix-before-ob" "enc.ol-before-ob" "enc.pix-before-ol" "cam.out-before-nv"
+  "simple.out-before-in" "img.exceeds-mi50" "enc.pixfmt3-over" "enc.pixfmt3-atmax" "enc.exact-h" "enc.bytes-over"
+  "enc.overlap-lim-before-ob" "enc.overlap-lim-before-ol" "step.e2-done-slot" "step.e14-high"
+  "cam.preset-high" "cam.outcap-high"))
+
+(def- d_gate-labels () -> (list str) (list
+  "prep.g1-null" "prep.g1-badsize" "prep.g1-baddata" "prep.g2-region-prof" "prep.g3-thumb-prof" "prep.g4-thumbdims"
+  "prep.g4-thumbdims-h" "prep.g12-preview" "prep.g5-overlap" "prep.g6-orient-null" "prep.g7-camera-prof" "prep.g8-probe-bad"
+  "prep.g8-probe-null" "prep.g9-probe-prof" "prep.g10-meta-bad" "prep.g10-meta-null" "prep.g11-meta-prof" "prep.ok-decode"
+  "prep.ok-region" "prep.ok-thumb" "prep.ok-thumb-prev-neg" "prep.ok-orient" "prep.ok-camera" "prep.ok-probe"
+  "prep.ok-meta" "prep.ok-encode" "prep.img-overlap" "prep.img-badlimits" "prep.img-badflags" "prep.img-badspan"
+  "prep.img-exceeds" "prep.enc-overlap" "prep.enc-null" "prep.enc-prof0" "prep.enc-badlimits" "prep.enc-dstbad"
+  "prep.enc-pixbad" "prep.enc-rgba" "prep.enc-argbad" "prep.enc-lenbad" "prep.enc-exceeds" "prep.cam-argbad"
+  "prep.cam-stride" "prep.cam-lenbad" "prep.cam-cap" "prep.cam-overlap" "prep.simple-ok1" "prep.simple-overlap"
+  "prep.simple-invalid" "prep.simple-exceeds" "prep.simple-exceeds2" "prep.simple-ok6" "prep.simple-overlap6" "res.k1-ok"
+  "res.k1-neg" "res.k1-pos-out" "res.k1-raw1" "res.k2-ok" "res.k2-bad" "res.k2-neg"
+  "res.k4-ok" "res.k4-badcontract" "res.k6-ok" "res.k6-badcontract" "res.k8-ok" "res.k8-bad"
+  "res.k8-neg" "out.ok" "out.1" "out.2" "out.5" "out.6-bad"
+  "trap.msg" "trap.empty" "trap.null" "trap.one" "hb.why0" "hb.why1"
+  "hb.why5" "hb.reqnull" "hb.reqempty" "pub.k4" "pub.k1-ok" "pub.k1-fail"
+  "pub.k2-fail" "pub.k3-fail" "pub.k6-ok" "pub.k6-fail" "pub.k8-ok" "pub.k8-bad"
+  "pub.k2-ok" "pub.k2-badcontract" "pub.k3-ok" "pub.k3-badcontract" "pub.k7-ok" "tear.ok"
+  "tear.neg" "tear.small" "tear.exact80" "shut.why0" "shut.why2" "shut.fail"
+  "tiff.null" "tiff.short7" "tiff.short8" "tiff.le-ok" "tiff.le-first" "tiff.be-ok"
+  "tiff.le-val1" "tiff.le-val8" "tiff.le-val0" "tiff.le-val9" "tiff.le-typ2" "tiff.le-ecnt0"
+  "tiff.le-ecnt2" "tiff.le-notag" "tiff.le-ifd7" "tiff.le-ifd8" "tiff.be-ifd8" "tiff.le-code43"
+  "tiff.be-code41" "tiff.le-cnt256" "tiff.le-cnt257" "tiff.le-ifd-max" "tiff.le-ifd-over" "tiff.big-eff"
+  "tiff.big-over-eff" "tiff.order-bad" "jni_fmt.small" "jni_fmt.exact16-empty" "jni_fmt.exact16-msg" "jni_fmt.code9"
+  "jni_fmt.code10" "jni_fmt.codneg" "jni_fmt.null" "jni_fmt.sanitize" "jni_fmt.long" "jni_err.1"
+  "jni_err.18" "jni_err.19-bad" "jni_admit.short" "jni_admit.k7-ok" "jni_admit.k7-neg-a" "jni_admit.k7-neg-b"
+  "jni_admit.k7-c0" "jni_admit.k7-d0" "jni_admit.k7-cneg" "jni_admit.k9-ok" "jni_admit.k9-a0" "jni_admit.k10-b0"
+  "jni_admit.k9-a-max" "jni_admit.k9-a-over" "jni_admit.k9-b-over" "jni_admit.k3-ok" "jni_admit.k3-d0" "jni_admit.k3-d5"
+  "jni_admit.k3-c0" "jni_admit.k3-c4" "jni_admit.k3-a0" "jni_admit.k3-b0" "jni_admit.k3-e-neg" "jni_admit.k3-e100"
+  "jni_admit.k3-e101" "jni_admit.k-other" "jni_shape.6" "jni_shape.3" "jni_shape.8" "jni_shape.10"
+  "jni_shape.0" "jni_shape.7" "jni_cmd.short-args" "jni_cmd.short-cmd" "jni_cmd.k3" "jni_cmd.k6"
+  "jni_cmd.k8" "jni_cmd.k7" "jni_cmd.k10" "jni_cmd.k-other" "jni_inlen.0" "jni_inlen.neg"
+  "jni_inlen.1" "jni_inlen.max" "jni_inlen.over" "jni_outspan.ok" "jni_outspan.max" "jni_outspan.over"
+  "jni_outspan.null-len" "jni_outspan.null-zero" "jni_outspan.null-neg" "jni_pack.probe-ok" "jni_pack.probe-badrec" "jni_pack.probe-badfields"
+  "jni_pack.probe-fmt-over" "jni_pack.probe-w-over" "jni_pack.probe-h-max" "jni_pack.img-ok" "jni_pack.img-thumb-ok" "jni_pack.img-badrec"
+  "jni_pack.img-badfields" "jni_pack.img-thumb-short" "jni_pack.img-w-over" "jni_pack.img-unequal" "res.k1-raw0" "res.k1-raw8"
+  "res.k1-raw9" "res.k4-neg" "res.k6-neg" "pub.k7-orient5" "pub.k9-ok" "shut.detach1"
+  "shut.shut5" "prep.ok-thumb-prev0" "jni_fmt.bounds" "jni_fmt.cut" "jni_admit.k9-bothmax" "jni_admit.k3-c3"
+  "jni_admit.k3-d1" "jni_admit.k3-d4" "jni_admit.k3-e0" "jni_admit.k9-neg" "jni_outspan.null-one" "jni_pack.probe-h-over"
+  "jni_pack.probe-longrec" "jni_pack.img-longrec" "jni_cmd.emask" "out.filled" "out.filled-ok" "jni_fmt.filled"
+  "jni_fmt.zero" "tiff.ix-second" "tiff.mx-second" "jni_pack.img-h-max" "jni_pack.img-h-over"
+  "jni_pack.img-pf-over" "jni_cmd.emask200" "jni_admit.k9-a-neg" "jni_admit.k9-b-neg"
+  "tear.len0" "jni_fmt.len0" "jni_err.len0" "jni_err.short12"))
+
+;; Expected labels of a program, in order, without the values.
+(def- labels-of ((name str)) -> (list str)
+  (cond ((equal name "a_core") (a_core-labels)) ((equal name "b_alloc") (b_alloc-labels)) ((equal name "c_valid") (c_valid-labels)) ((equal name "d_gate") (d_gate-labels)) (t nil)))
+
+;; True when lines i on carry labels i on, each as label = value.
+(def- labels-ok ((lines (list str)) (labels (list str))) -> bool !io
+  (cond
+    ((null labels) t)
+    ((null lines)
+     (progn (print (cat "    want label " (car labels) ", got none")) nil))
+    (t
+     (let ((line (car lines)))
+       (if (s/starts-with line (cat (car labels) " = ")) (labels-ok (cdr lines) (cdr labels))
+         (progn (print (cat "    want label " (car labels) ", got " line)) nil))))))
+
+;; True when out has exactly the labels of name in order before complete.
+(def- known-answers? ((out str) (name str)) -> bool !io
+  (let ((n (fx- (lines out 0 0) 1)))
+    (if (and (fx= n (len (labels-of name))) (s/ends-with out "\ncomplete\n"))
+      (labels-ok (s/split-str out "\n") (labels-of name))
+      (progn (print (cat "    want " (str (len (labels-of name))) " lines and then complete, got " (str n) " lines or another end")) nil))))
+
+
+;; Run under the shared supervisor with distinct stdout/stderr files per build.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 45 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Count LF-terminated lines, including the required final complete marker.
+(def- lines ((text str) (start i64) (n i64)) -> i64
+  (let ((next (string-find text "\n" start)))
+    (if (fx< next 0) n (lines text (fx+ next 1) (fx+ n 1)))))
+
+;; Check success, exact labels, empty stderr and transcript tampering for every build.
+(def- accept ((st (list i64)) (b h/Build) (r h/Run)) -> (list i64) !io
+  (let* ((name (h/label b)) (out (at r 1)) (title (h/title b))
+         (answers (h/check-run st (cat name " gives known answers") r))
+         (complete (tally3-check answers (cat name " gives all labels with empty stderr")
+                    (and (equal (at r 2) "") (known-answers? out title)))))
+    (tally3-check complete (cat name " refuses all transcript tampering") (h/tampering-refused? out))))
+
+;; Store only complete successful Linux -O1 outputs for later byte comparisons.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (a (accept st b r))
+           (refs (if (fx= (nth 1 a) (nth 1 st)) (put out (h/title b) (at r 1)) out)))
+      (references a (cdr bs) (cdr rs) refs))))
+
+;; Independently check all other runs, then compare the actual stdout bytes.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (a (accept st b r))
+           (a (tally3-check a (cat (h/label b) " gives byte-identical output")
+                (h/same? (get-or refs (h/title b) "") (at r 1)))))
+      (compare a (cdr bs) (cdr rs) refs))))
+
+;; Build leaf and fixture objects, then link, one build at a time.
+(def- leaf-cmd ((win bool) (opt str) (out str)) -> (list str)
+  (list "build/alien" "--alien-s" "--caps" "none" "--verify-ir" "--target" (if win "win64" "x86-64-linux") opt "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" out))
+(def- fix-cmd ((win bool) (opt str) (name str) (out str)) -> (list str)
+  (if win
+    (list "build/alien" "--lib-dir" "lib"
+      "--lib-dir" "tests/multi_target/fixtures/win64_media_core_leaf_s_parity" opt
+      "--target" "win64" "--file" (cat "tests/multi_target/fixtures/win64_media_core_leaf_s_parity/" name ".aln")
+      "--out-obj" out)
+    (list "build/alien" "--lib-dir" "lib"
+      "--lib-dir" "tests/multi_target/fixtures/win64_media_core_leaf_s_parity" opt
+      "--file" (cat "tests/multi_target/fixtures/win64_media_core_leaf_s_parity/" name ".aln")
+      "--out-obj" out)))
+(def- link-cmd ((win bool) (tools h/Tools) (fix-obj str) (exe str) (leaf-obj str)) -> (list str)
+  (if win
+    (let ((linker (h/tools-linker tools)) (libs (h/tools-libs tools)))
+      (if (null libs)
+        (append linker (list fix-obj exe leaf-obj))
+        (append linker (list leaf-obj (cat "/out:" exe) fix-obj) libs)))
+    (list "cc" "-no-pie" "-pthread" fix-obj leaf-obj "-o" exe)))
+(def- build-one-b ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b)) (dir (h/env-dir env))
+         (leaf-base (cat dir "/" name opt (if win "-win" "-linux") "-leaf")) (fix-base (cat dir "/" name opt (if win "-win" "-linux") "-fix"))
+         (exe (h/file-of env b ".exe")) (leaf-obj (cat leaf-base ".obj")) (fix-obj (cat fix-base ".obj"))
+         (r1 (h/run-file env nil 120 (cat leaf-base ".cc") (leaf-cmd win opt leaf-obj)))
+         (st1 (h/check-run st (cat (h/label b) " leaf compiles") r1))
+         (r2 (h/run-file env nil 120 (cat fix-base ".cc") (fix-cmd win opt name fix-obj)))
+         (st2 (h/check-run st1 (cat (h/label b) " fixture compiles") r2)))
+    (if (and win (not (equal (h/tools-no-linker tools) "")))
+      st2
+      (let* ((r3 (h/run-file env nil 120 (cat dir "/" name opt (if win "-win" "-linux") "-ld") (link-cmd win tools fix-obj exe leaf-obj)))
+             (st3 (h/check-run st2 (cat (h/label b) " links") r3)))
+        (if win (tally3-check st3 (cat (h/label b) " is an AMD64 program") (h/amd64-exe? (sh/read-file-or exe ""))) st3)))))
+(def- build-all ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null bs) st (build-all (build-one-b st env tools (car bs)) env tools (cdr bs))))
+
+;; Compiler slots come from the harness. Link checks enforce its system-DLL allowlist.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "a_core" "b_alloc" "c_valid" "d_gate"))
+         (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (win (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 win))
+         (st (build-all (list 0 0 0) env tools all)))
+    (if (fx> (nth 1 st) 0) st
+      (let* ((ref (references st l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map)))
+             (st (compare (car ref) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr ref))))
+        (if (not (equal (h/tools-no-linker tools) "")) st
+          (let ((linked st))
+            (if (or (not (equal (h/tools-no-runner tools) "")) (fx> (nth 1 linked) 0)) linked
+              ;; Serialize Wine startup inside this suite's own prefix, not compilation.
+              (compare linked win
+                (h/run-files env 1 (jobs env win (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr ref)))))))))
+
+;; Require harness-owned Wine cleanup; --no-skip is enforced by suite-main.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_media_core_leaf_s_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] media core leaf parity: unset WINEPREFIX for private Wine cleanup") 1)))
