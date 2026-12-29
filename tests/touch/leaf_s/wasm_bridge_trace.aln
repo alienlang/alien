@@ -44,7 +44,10 @@
 
   ;; Cover init priority, tier memory, dead and out-of-range buffers on every build.
   (def- init-cases () -> (list str)
-    (list (call "init" (vec 4294967295 0 0) t) (call "init" (vec 0 0 4294967295) t)
+    (list (call "step" (vec 0) t) (call "provide_measures" (vec "0n" 0) t) (call "commit" (vec "0n") t)
+          (call "abort" (vec "0n" 1) t) (call "emit_recovery_reset" (vec) t) (call "read_effects" (vec) t)
+          (call "ack_effects" (vec) t)
+          (call "init" (vec 4294967295 0 0) t) (call "init" (vec 0 0 4294967295) t)
           (call "step" (vec 4294967295) t) (call "buf_cap" (vec 4294967295) t)
           (call "init" (vec 2 0 2) nil) "{\"op\":\"state\"}"
           (call "init" (vec 4294967295 0 4294967295) t)
@@ -198,10 +201,20 @@
                   (cons (window y (+ 1 (fxmod x 2048)) (fxmod x 10))
                     (cons (call "varlist_init" (vec count 64) nil) acc))))))))))
 
+  ;; Calls that need a live instance, with no instance: every one answers -1 and keeps the output record.
+  ;; The turn calls go through the admission check, the stream commits and the sticky header and tape stop
+  ;; check the instance themselves. A removed check changes one of these answers.
+  (def- dead-cases ((dev bool)) -> (list str)
+    (append (list (call "step" (vec 0) t) (call "provide_measures" (vec "0n" 0) t) (call "commit" (vec "0n") t)
+                  (call "abort" (vec "0n" 1) t) (call "emit_recovery_reset" (vec) t) (call "read_effects" (vec) t)
+                  (call "ack_effects" (vec) t) (call "ambs_commit_direct" (vec 0 0) t) (call "ambs_commit" (vec 0 0) t)
+                  (call "ambs_abort" (vec) t) (call "prim_sticky_header" (vec 0 "0n") t) (call "varlist_init" (vec 10 64) t))
+            (if dev (list (call "tape_stop" (vec) t) (call "tape_count" (vec) nil)) nil)))
+
   ;; Compose the VM trace, including production runtime calls and rejected preflights.
   (def- vm-cases ((counter str) (effects str) (dev bool)) -> (list str)
     (let ((first (event 1 0 0)) (stream (stream-packet)))
-      (append (init-cases)
+      (append (append (init-cases) (append (list (call "destroy" (vec) nil)) (append (dead-cases dev) (list (call "init" (vec 0 2 0) nil)))))
         (append (turn-cases counter effects)
           (append (if dev (dev-cases effects) nil)
             (append
@@ -332,7 +345,13 @@
                          "{\"op\":\"call\",\"fn\":\"register_aot\",\"capture\":true,\"meta\":[\"0\",\"3\",\"0\",\"0\",\"0\"],\"metaAction\":\"view-trap\"}"
                          (stage 1 (event 1 0 0))
                          "{\"op\":\"call\",\"fn\":\"step\",\"args\":[64],\"capture\":true}"
-                         (call "turn_state" (vec) nil))
+                         (call "turn_state" (vec) nil)
+                         ;; After destroy every turn call answers -1; the state and buffer reads answer 0.
+                         (call "destroy" (vec) nil)
+                         (call "step" (vec 0) t) (call "provide_measures" (vec "0n" 0) t) (call "commit" (vec "0n") t)
+                         (call "abort" (vec "0n" 1) t) (call "emit_recovery_reset" (vec) t) (call "read_effects" (vec) t)
+                         (call "ack_effects" (vec) t) (call "register_aot" (vec) t) (call "turn_state" (vec) nil)
+                         (call "buf_ptr" (vec 0) nil) (call "buf_cap" (vec 0) nil) (call "committed_view_epoch" (vec) nil))
                    (list (call "init" (vec 0 0 0) nil)
                          "{\"op\":\"grow\",\"pages\":32768}"
                          (call "varlist_init" (vec 8 16) nil)
@@ -363,7 +382,13 @@
                          (equal (j/jget-str (at obs 9) "trap" "") "RuntimeError")
                          (equal (j/jget-vec (at obs 9) "meta" (vec)) (vec 0 1 3 4 -21))
                          (= (j/jget-int (j/jget-map (at obs 9) "out" (map)) "status" -1) 0)
-                         (= (j/jget-int (at obs 10) "rc" -1) 2))
+                         (= (j/jget-int (at obs 10) "rc" -1) 2)
+                         (= (j/jget-int (at obs 12) "rc" 0) -1) (= (j/jget-int (at obs 13) "rc" 0) -1)
+                         (= (j/jget-int (at obs 14) "rc" 0) -1) (= (j/jget-int (at obs 15) "rc" 0) -1)
+                         (= (j/jget-int (at obs 16) "rc" 0) -1) (= (j/jget-int (at obs 17) "rc" 0) -1)
+                         (= (j/jget-int (at obs 18) "rc" 0) -1) (= (j/jget-int (at obs 19) "rc" 0) -1)
+                         (= (j/jget-int (at obs 20) "rc" -1) 0) (= (j/jget-int (at obs 21) "rc" -1) 0)
+                         (= (j/jget-int (at obs 22) "rc" -1) 0) (= (j/jget-int (at obs 23) "rc" -1) 0))
                     (and (= (j/jget-int (at obs 2) "bytes" 0) 2147483648)
                          (= (j/jget-int (at obs 3) "rc" -1) 0)
                          (= (j/jget-int (at obs 4) "bytes" 0) 4294967296)
@@ -468,9 +493,9 @@
   ;; recorded again when the feed tier went to 121 pages. From the C bridge builds only
   ;; memory size and capacity rows differ.
   (def- expected ((mode str)) -> str
-    (cond ((equal mode "release") "d7500bb99f2b27b4faaf7beeace3125486b695cddf84dc077138e0aee06504a4")
-          ((equal mode "dev") "b8f522951b4161219cd5777c9634da57261b6220bc7d5198105260f729733ec0")
-          (t "b5d37f49e2bba59f16f8ffc10e0c901dc553d6a5dbffeea43d607e99fc1630e6")))
+    (cond ((equal mode "release") "6d15c3ad6514050922f546c4b3f1d50a41c830be4f50c924fe33faf771244a9c")
+          ((equal mode "dev") "1d77431b5765bb04a53b5de57e877c6976bf682f77226cbd384ee800d440357b")
+          (t "0e96992c25a1d5c7dd5161f12179b01332b5d59ddf0890d10f2a1aec88b66577")))
 
   ;; Return 42 only for observed semantic divergence, so build or transport failure never kills a mutation.
   (def run ((node str) (dir str) (bc (list str)) (mode str) (ref str)) -> i64 (!exec !fs-ro !io)
