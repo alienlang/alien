@@ -9,8 +9,20 @@
 ;;; 4. Runs the Android and iOS native host parity and mutation suites (native_host/{native_host,apple_host}_test.aln)
 ;;;    and the iOS thread bridge suite (test_ios_native_bridge.aln).
 ;;; 5. Runs the benchmark suites (bench_g4_test.aln and test_games_bench_runner.aln), which end with live benchmarks.
+;;; Every suite runs as its own isolated OS process under bounded sh/run-parallel pools (4 jobs, 4-vCPU safe),
+;;; each with its own staged directory and the same argv, flags, and fail-closed exit/output checks the serial
+;;; runner used. The site build and the pure suites run first; the script suites, which read the site outputs,
+;;; run only after that phase, exactly as the serial runner ordered them. A run-scoped ALIEN_MOD_CACHE shares only validated content-addressed module frontends across the
+;;; pool, and ALIEN_POOL_MAX_WORKERS defaults to 1 so four concurrent compilers stay within four CPUs and 8 GiB.
+;;; The bench_g4 live run reports its own compile times against its wall clock, so its job alone keeps a cold
+;;; module cache, exactly as the serial runner ran it.
 
 (import sh :as sh)
+
+;; One parallel job id names its kind and suite; specs and results mirror sh/run-parallel's 5-element shape.
+(type game-id (tuple str str))
+(type game-job (tuple game-id (list str) (list (pair str str)) str (? i64)))
+(type game-result (tuple game-id i64 str str i64))
 
 ;; Text between the first and last byte above a space, looking from i and before n.
 (def- trim-from ((s str) (i i64) (n i64)) -> str
@@ -27,51 +39,108 @@
 (def- game-opt () -> str !exec
   (if (equal (sh/getenv "ALIEN_GAME_OPT") "-O1") "-O1" "-O2"))
 
-;; Stage the suite and any local imports, then check both exit status and main's result. The tests/game lib dir lets a
-;; staged suite in tmp resolve dotted topic modules, such as core_mods.*, that its staged folder does not hold.
-(def- run-pure-suite ((alien-bin str) (tmp str) (name str) (file str) (extra-src str))
-    -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((run-dir (cat tmp "/" name))
-         (_ (sh/mkdir-p run-dir))
-         (staged (cat run-dir "/" name ".aln"))
-         (_ (write-file staged (read-file file)))
-         (_ (write-file (cat run-dir "/game_test_helpers.aln") (read-file "tests/game/game_test_helpers.aln")))
-         (_ (if (fx> (len extra-src) 0)
-              (write-file (cat run-dir "/" (sh/basename extra-src)) (read-file extra-src))
-              0))
-         (cmd (if (equal name "test_v10_compiler_soundness")
-                (list alien-bin (game-opt) "--verify-ir" "--caps" "none" "--strict-types"
-                      "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main")
-                (list alien-bin (game-opt) "--caps" "none" "--strict-types"
-                      "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main")))
-         (rr (sh/exec-cmd cmd ""))
-         (out (trim (at rr 1)))
-         (n (len out))
-         (ok-zero (or (equal out "0")
-                      (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0")))))
-    (if (and (fx= (at rr 0) 0) ok-zero)
-      (progn (print (cat "[PASS] " name)) t)
-      (progn (print (cat "[FAIL] " name " exit=" (str (at rr 0)) " out=" out " err=" (at rr 2))) nil))))
+;; One pure suite row: name, suite file, first extra source (or ""), second extra source (or ""),
+;; and "1" only for the suite that also passes --verify-ir.
+(def- pure-table () -> (list (list str))
+  (list
+    (list "test_game_core" "tests/game/test_game_core.aln" "" "" "")
+    (list "replay_test" "tests/game/replay_test.aln" "" "" "")
+    (list "hud_test" "tests/game/hud_test.aln" "" "" "")
+    (list "test_schema_hash_drift" "tests/game/test_schema_hash_drift.aln"
+          "examples/games/saucer_breaker/saucer_breaker.aln" "" "")
+    (list "test_saucer_breaker" "tests/game/test_saucer_breaker.aln"
+          "examples/games/saucer_breaker/saucer_breaker.aln" "" "")
+    (list "test_agmp" "tests/game/test_agmp.aln" "" "" "")
+    (list "test_nebula_drop" "tests/game/test_nebula_drop.aln"
+          "examples/games/nebula_drop/nebula_drop.aln" "" "")
+    (list "test_swarm_gliese" "tests/game/test_swarm_gliese.aln"
+          "examples/games/swarm_gliese/swarm_gliese.aln" "" "")
+    (list "test_kepler_dash" "tests/game/test_kepler_dash.aln"
+          "examples/games/kepler_dash/kepler_dash.aln" "" "")
+    (list "test_native_host" "tests/game/test_native_host.aln"
+          "examples/games/saucer_breaker/saucer_breaker.aln" "" "")
+    (list "test_agmp_remote" "tests/game/test_agmp_remote.aln" "" "" "")
+    (list "test_titan_defense" "tests/game/test_titan_defense.aln"
+          "examples/games/titan_defense/titan_defense.aln" "" "")
+    (list "test_agmp_fuzz" "tests/game/test_agmp_fuzz.aln" "" "" "")
+    (list "test_flagship_2d_3d_rollback" "tests/game/test_flagship_2d_3d_rollback.aln"
+          "examples/games/plasma_rift/plasma_rift.aln" "examples/games/hyperion_3d/hyperion_3d.aln" "")
+    (list "test_aether_drift_3d" "tests/game/test_aether_drift_3d.aln"
+          "examples/games/aether_drift_3d/aether_drift_3d.aln" "" "")
+    (list "test_void_sentinel_3d" "tests/game/test_void_sentinel_3d.aln"
+          "examples/games/void_sentinel_3d/void_sentinel_3d.aln" "" "")
+    (list "test_v10_compiler_soundness" "tests/game/test_v10_compiler_soundness.aln" "" "" "1")))
 
-;; Like run-pure-suite, but stages two extra sources next to the suite.
-(def- run-pure-suite2 ((alien-bin str) (tmp str) (name str) (file str) (ex1 str) (ex2 str))
-    -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((run-dir (cat tmp "/" name))
+;; Alien-run script suites in the original serial order.
+(def- script-table () -> (list str)
+  (list "tests/game/test_games_web_static.aln"
+        "tests/game/test_web_kernels.aln"
+        "tests/game/test_games_agmp_auditor.aln"
+        "tests/game/test_games_wasm_e2e.aln"
+        "tests/game/test_games_v10_wasm_simd.aln"
+        "tests/game/game_lean_mutants_test.aln"
+        "tests/game/test_games_bench_runner.aln"
+        "tests/game/bench_g4_test.aln"
+        "tests/game/bench_w4_test.aln"
+        "tests/game/native_host/native_host_test.aln"
+        "tests/game/native_host/apple_host_test.aln"
+        "tests/game/test_ios_native_bridge.aln"))
+
+;; Stage one pure suite and its helpers next to it, exactly as the serial runner did. The tests/game lib dir
+;; lets a staged suite resolve dotted topic modules, such as core_mods.*, that its staged folder does not hold.
+(def- stage-one ((tmp str) (row (list str))) -> i64 (!io !fs !fs-ro)
+  (let* ((name (nth 0 row))
+         (file (nth 1 row))
+         (ex1 (nth 2 row))
+         (ex2 (nth 3 row))
+         (run-dir (cat tmp "/" name))
          (_ (sh/mkdir-p run-dir))
-         (staged (cat run-dir "/" name ".aln"))
-         (_ (write-file staged (read-file file)))
+         (_ (write-file (cat run-dir "/" name ".aln") (read-file file)))
          (_ (write-file (cat run-dir "/game_test_helpers.aln") (read-file "tests/game/game_test_helpers.aln")))
-         (_ (write-file (cat run-dir "/" (sh/basename ex1)) (read-file ex1)))
-         (_ (write-file (cat run-dir "/" (sh/basename ex2)) (read-file ex2)))
-         (rr (sh/exec-cmd (list alien-bin (game-opt) "--caps" "none" "--strict-types"
-                                "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main") ""))
-         (out (trim (at rr 1)))
-         (n (len out))
-         (ok-zero (or (equal out "0")
-                      (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0")))))
-    (if (and (fx= (at rr 0) 0) ok-zero)
-      (progn (print (cat "[PASS] " name)) t)
-      (progn (print (cat "[FAIL] " name " exit=" (str (at rr 0)) " out=" out " err=" (at rr 2))) nil))))
+         (_ (if (fx> (len ex1) 0)
+              (write-file (cat run-dir "/" (sh/basename ex1)) (read-file ex1))
+              0))
+         (_ (if (fx> (len ex2) 0)
+              (write-file (cat run-dir "/" (sh/basename ex2)) (read-file ex2))
+              0)))
+    0))
+
+;; Stage every pure suite up front. Staging is plain file copies, so it stays serial and fast.
+(def- stage-all ((tmp str) (rows (list (list str)))) -> i64 (!io !fs !fs-ro)
+  (if (null rows)
+    0
+    (progn (stage-one tmp (car rows)) (stage-all tmp (cdr rows)))))
+
+;; The compile-and-run argv for one staged pure suite, with the same flags the serial runner used.
+(def- pure-argv ((alien-bin str) (staged str) (v10 bool)) -> (list str) !exec
+  (if v10
+    (list alien-bin (game-opt) "--verify-ir" "--caps" "none" "--strict-types"
+          "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main")
+    (list alien-bin (game-opt) "--caps" "none" "--strict-types"
+          "--lib-dir" "lib" "--lib-dir" "tests/game" "--file" staged "--run" "main")))
+
+;; Parallel specs for the staged pure suites, in table order.
+(def- pure-specs ((alien-bin str) (tmp str) (root str) (env (list (pair str str))) (rows (list (list str)))) -> (list game-job) !exec
+  (if (null rows)
+    nil
+    (let* ((row (car rows))
+           (name (nth 0 row))
+           (staged (cat tmp "/" name "/" name ".aln"))
+           (argv (pure-argv alien-bin staged (equal (nth 4 row) "1"))))
+      (cons (vec (vec "pure" name) argv env root nil)
+            (pure-specs alien-bin tmp root env (cdr rows))))))
+
+;; Parallel specs for the alien-run script suites, in table order. The bench_g4 live run reports its own
+;; compile times against its wall clock, so it alone keeps a cold module cache, exactly as the serial runner ran it.
+(def- script-specs ((alien-run str) (root str) (env (list (pair str str))) (cold (list (pair str str))) (names (list str)))
+    -> (list game-job)
+  (if (null names)
+    nil
+    (cons (vec (vec "script" (car names))
+               (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/games" "--lib-dir" "tests/game"
+                     "--lib-dir" "tests/game/native_host" "--lib-dir" "tests/touch/leaf_s" (car names))
+               (if (equal (car names) "tests/game/bench_g4_test.aln") cold env) root nil)
+          (script-specs alien-run root env cold (cdr names)))))
 
 (def- stream-has-skip-line? ((s str)) -> bool
   (or (and (fx>= (len s) 6) (equal (sub s 0 6) "[SKIP]"))
@@ -80,92 +149,101 @@
 (def- has-skip-marker? ((out str) (err str)) -> bool
   (or (stream-has-skip-line? out) (stream-has-skip-line? err)))
 
-(def- run-node-suite ((node-bin (? str)) (script str) (optional-p bool)) -> (pair bool bool) (!io !exec !try)
-  (if (or (null node-bin) (fx= (len node-bin) 0))
-    (if optional-p
-      (progn (print (cat "[SKIP] " script ": node not found in PATH")) (cons t t))
-      (progn (print (cat "[FAIL] node not found in PATH for " script)) (cons nil nil)))
-    (let ((rr (sh/exec-cmd (list node-bin script) "")))
-      (if (fx= (at rr 0) 0)
-        (let ((out (trim (at rr 1)))
-              (err (trim (at rr 2))))
-          (if (fx> (len out) 0) (print out) 0)
-          (if (fx> (len err) 0) (print err) 0)
-          (cons t (has-skip-marker? out err)))
-        (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil))))))
+;; Check one finished pure job exactly as the serial runner did: exit zero and main's result zero.
+(def- check-pure ((name str) (rc i64) (out-raw str) (err str)) -> bool (!io)
+  (let* ((out (trim out-raw))
+         (n (len out))
+         (ok-zero (or (equal out "0")
+                      (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0")))))
+    (if (and (fx= rc 0) ok-zero)
+      (progn (print (cat "[PASS] " name)) t)
+      (progn (print (cat "[FAIL] " name " exit=" (str rc) " out=" out " err=" err)) nil))))
 
-;; Run one executable pure-Alien test script via build/alien-run, propagating [SKIP] lines. The benchmark suites import
-;; modules of bench/games, and the native host suite imports its own folder and the shared leaf object audit. The
-;; tests/game lib dir is the root that dotted topic modules, such as e2e_mods.*, resolve from.
-(def- run-aln-script ((alien-run str) (script str)) -> (pair bool bool) (!io !exec !try)
-  (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/games" "--lib-dir" "tests/game"
-                                "--lib-dir" "tests/game/native_host" "--lib-dir" "tests/touch/leaf_s" script) "")))
-    (if (fx= (at rr 0) 0)
-      (let ((out (trim (at rr 1)))
-            (err (trim (at rr 2))))
+;; Check one finished script job exactly as the serial runner did: exit zero keeps its output and skip marks.
+(def- check-script ((name str) (rc i64) (out-raw str) (err-raw str)) -> (pair bool bool) (!io)
+  (let ((out (trim out-raw))
+        (err (trim err-raw)))
+    (if (fx= rc 0)
+      (progn
         (if (fx> (len out) 0) (print out) 0)
         (if (fx> (len err) 0) (print err) 0)
         (cons t (has-skip-marker? out err)))
-      (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil)))))
+      (progn (print (cat "[FAIL] " name ":\n" out-raw err-raw)) (cons nil nil)))))
 
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((alien-bin (sh/abs-path "build/alien"))
-         (alien-run (sh/abs-path "build/alien-run"))
-         (tmp (sh/mktemp-dir "alien-test-game"))
-         (_ (print (cat "[INFO] Pure game suites: " (game-opt))))
-         (ok1 (run-pure-suite alien-bin tmp "test_game_core" "tests/game/test_game_core.aln" ""))
-         (ok-replay (run-pure-suite alien-bin tmp "replay_test" "tests/game/replay_test.aln" ""))
-         (hud (run-pure-suite alien-bin tmp "hud_test" "tests/game/hud_test.aln" ""))
-         (saucer "examples/games/saucer_breaker/saucer_breaker.aln")
-         (ok2 (run-pure-suite alien-bin tmp "test_schema_hash_drift" "tests/game/test_schema_hash_drift.aln" saucer))
-         (ok3 (run-pure-suite alien-bin tmp "test_saucer_breaker" "tests/game/test_saucer_breaker.aln" saucer))
-         (ok3b (run-pure-suite alien-bin tmp "test_agmp" "tests/game/test_agmp.aln" ""))
-         (ok3c (run-pure-suite alien-bin tmp "test_nebula_drop" "tests/game/test_nebula_drop.aln"
-                               "examples/games/nebula_drop/nebula_drop.aln"))
-         (ok3d (run-pure-suite alien-bin tmp "test_swarm_gliese" "tests/game/test_swarm_gliese.aln"
-                               "examples/games/swarm_gliese/swarm_gliese.aln"))
-         (ok3e (run-pure-suite alien-bin tmp "test_kepler_dash" "tests/game/test_kepler_dash.aln"
-                               "examples/games/kepler_dash/kepler_dash.aln"))
-         (ok3f (run-pure-suite alien-bin tmp "test_native_host" "tests/game/test_native_host.aln" saucer))
-         (ok3g (run-pure-suite alien-bin tmp "test_agmp_remote" "tests/game/test_agmp_remote.aln" ""))
-         (ok3h (run-pure-suite alien-bin tmp "test_titan_defense" "tests/game/test_titan_defense.aln"
-                               "examples/games/titan_defense/titan_defense.aln"))
-         (ok3i (run-pure-suite alien-bin tmp "test_agmp_fuzz" "tests/game/test_agmp_fuzz.aln" ""))
-         (ok3j (run-pure-suite2 alien-bin tmp "test_flagship_2d_3d_rollback"
-                                "tests/game/test_flagship_2d_3d_rollback.aln"
-                                "examples/games/plasma_rift/plasma_rift.aln"
-                                "examples/games/hyperion_3d/hyperion_3d.aln"))
-         (ok3k (run-pure-suite alien-bin tmp "test_aether_drift_3d" "tests/game/test_aether_drift_3d.aln"
-                               "examples/games/aether_drift_3d/aether_drift_3d.aln"))
-         (ok3l (run-pure-suite alien-bin tmp "test_void_sentinel_3d" "tests/game/test_void_sentinel_3d.aln"
-                               "examples/games/void_sentinel_3d/void_sentinel_3d.aln"))
-         (ok3m (run-pure-suite alien-bin tmp "test_v10_compiler_soundness"
-                               "tests/game/test_v10_compiler_soundness.aln" ""))
-         (rsite (sh/exec-cmd (list alien-run "tools/scripts/build-games-site.aln") ""))
-         (ok4 (fx= (at rsite 0) 0)))
-    (sh/rm-rf tmp)
-    (if (not ok4)
-      (print (cat "[FAIL] build-games-site:\n" (at rsite 1) (at rsite 2)))
-      (print (trim (at rsite 1))))
-    (let* ((node-bin (sh/which "node"))
-           (r5 (run-aln-script alien-run "tests/game/test_games_web_static.aln"))
-           (r5b (run-aln-script alien-run "tests/game/test_web_kernels.aln"))
-           (r6 (run-aln-script alien-run "tests/game/test_games_agmp_auditor.aln"))
-           (r7 (run-aln-script alien-run "tests/game/test_games_wasm_e2e.aln"))
-           (r15 (run-aln-script alien-run "tests/game/test_games_v10_wasm_simd.aln"))
-           (r16 (run-aln-script alien-run "tests/game/game_lean_mutants_test.aln"))
-           (r17 (run-aln-script alien-run "tests/game/test_games_bench_runner.aln"))
-           (r18 (run-aln-script alien-run "tests/game/bench_g4_test.aln"))
-           (r19 (run-aln-script alien-run "tests/game/bench_w4_test.aln"))
-           (r20 (run-aln-script alien-run "tests/game/native_host/native_host_test.aln"))
-           (r21 (run-aln-script alien-run "tests/game/native_host/apple_host_test.aln"))
-           (r22 (run-aln-script alien-run "tests/game/test_ios_native_bridge.aln"))
-           (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
-                             (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
-                             (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
-           (any-skip (or (cdr r5) (cdr r5b) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17) (cdr r18) (cdr r19) (cdr r20) (cdr r21) (cdr r22))))
-      (if (and hud ok1 ok-replay ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
-               (car r5) (car r5b) (car r6) (car r7) (car r15) (car r16) (car r17) (car r18) (car r19) (car r20) (car r21) (car r22))
-        (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
-                        "[PASS] test-game: all AlienGames suites green")) 0)
-        1))))
+;; Report parallel results in submission order. Returns (all-ok . any-skip), mirroring the serial tallies.
+(def- report-loop ((rs (list game-result)) (ok bool) (skip bool)) -> (pair bool bool) (!io)
+  (if (null rs)
+    (cons ok skip)
+    (let* ((r (car rs))
+           (id (at r 0))
+           (kind (at id 0))
+           (name (at id 1))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (ms (at r 4)))
+      (cond
+        ((equal kind "pure")
+         (progn
+           (print (cat "[INFO] pure " name " " (str ms) " ms"))
+           (let ((cur (check-pure name rc out err)))
+             (report-loop (cdr rs) (and ok cur) skip))))
+        ((equal kind "site")
+         (progn
+           (print (cat "[INFO] site build-games-site " (str ms) " ms"))
+           (if (fx= rc 0)
+             (progn
+               (print (trim out))
+               (report-loop (cdr rs) ok skip))
+             (progn
+               (print (cat "[FAIL] build-games-site:\n" out err))
+               (report-loop (cdr rs) nil skip)))))
+        (t
+         (let ((pr (check-script name rc out err)))
+           (progn
+             (print (cat "[INFO] script " name " " (str ms) " ms"))
+             (report-loop (cdr rs) (and ok (car pr)) (or skip (cdr pr))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "alien-test-game"
+    (lambda ((tmp str)) -> i64
+      (let* ((alien-bin (sh/abs-path "build/alien"))
+             (alien-run (sh/abs-path "build/alien-run"))
+             (root (or (sh/cwd) "."))
+             (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+             (home (or (sh/getenv "HOME") ""))
+             (_ (print (cat "[INFO] Pure game suites: " (game-opt))))
+             (_ (stage-all tmp (pure-table)))
+             ;; The compiler validates its content-addressed cache, including source and flags. Share the run's own
+             ;; 0700 temp dir within this run only; each suite still owns its staged directory and invokes every check.
+             (mod-cache (or (sh/getenv "ALIEN_MOD_CACHE") tmp))
+             (env (list (cons "PATH" path-env)
+                        (cons "HOME" home)
+                        (cons "TMPDIR" tmp)
+                        (cons "ALIEN_MOD_CACHE" mod-cache)
+                        (cons "ALIEN_POOL_MAX_WORKERS" (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") "1"))))
+             (cold (list (cons "PATH" path-env)
+                         (cons "HOME" home)
+                         (cons "TMPDIR" tmp)
+                         (cons "ALIEN_POOL_MAX_WORKERS" (or (sh/getenv "ALIEN_POOL_MAX_WORKERS") "1"))))
+             ;; Phase 1 builds the site and runs the pure suites; phase 2 runs the script suites, which read
+             ;; the site outputs, only after phase 1 is fully green, exactly as the serial runner ordered them.
+             (phase1 (append (pure-specs alien-bin tmp root env (pure-table))
+                             (list (vec (vec "site" "build-games-site")
+                                        (list alien-run "tools/scripts/build-games-site.aln") env root nil))))
+             (phase2 (script-specs alien-run root env cold (script-table)))
+             (results (append (sh/run-parallel 4 phase1) (sh/run-parallel 4 phase2)))
+             (spec-count (fx+ (len phase1) (len phase2)))
+             (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
+                               (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
+                               (not (has-skip-marker? "[PASS] mentions [SKIP] inline" "")))))
+        (if (not (fx= spec-count (len results)))
+          (progn (print (cat "[FAIL] test-game: parallel result count mismatch (got "
+                             (str (len results)) "/" (str spec-count) ")")) 1)
+          (let* ((tally (report-loop results t nil))
+                (ok (car tally))
+                (any-skip (cdr tally)))
+            (if (and ok-skip-chk ok)
+              (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
+                                "[PASS] test-game: all AlienGames suites green")) 0)
+              1)))))))
