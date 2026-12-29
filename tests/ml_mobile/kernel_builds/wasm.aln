@@ -82,6 +82,10 @@
     (and (not (null r)) (fx= (at r 2) 1) (fx= (at r 4) 0) (not (wasm-tier-ok-p r t t))))
 
   ;; Test the real compiler and a one-function module with unreachable, padded relaxed_madd, drop and end.
+  ;; One named canary assertion; prints the specific failure name instead of one generic message.
+  (def- wcanary ((name str) (ok bool)) -> bool !io
+    (if ok t (progn (print-err (cat "[FAIL] wasm opcode canary: " name "\n")) nil)))
+
   (def- wasm-opcode-canary ((cl str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((src (cat dir "/wasm-relaxed-canary.c"))
            (obj (cat dir "/wasm-relaxed-canary.o"))
@@ -92,12 +96,17 @@
                obj) ""))
            (r (if (fx= (at c 0) 0) (tc/wasm-opcode-counts (read-file obj)) nil))
            (rp (tc/wasm-opcode-counts (s/hex-to-bytes "0061736d01000000010401600000030201000a0a01080000fd8582001a0b"))))
-      (if (and (forbidden-madd-p r) (forbidden-madd-p rp)
-               (not (wasm-tier-ok-p (vec 0 1 0 1 0) nil nil))
-               (not (wasm-tier-ok-p (vec 0 2 1 1 1) t nil))
-               (not (wasm-tier-ok-p (vec 0 3 2 1 1) t t)))
-        (progn (print "[PASS] wasm opcode audit canary: f32x4.relaxed_madd and padded LEB128 fd 85 82 00 caught") 0)
-        (progn (print-err "[FAIL] wasm opcode audit canary did not flag relaxed_madd or padded LEB128") 1))))
+      (if (and (wcanary "relaxed_madd-compiled" (forbidden-madd-p r))
+               (wcanary "relaxed_madd-padded-leb" (forbidden-madd-p rp))
+               (wcanary "scalar-with-simd-bad" (not (wasm-tier-ok-p (vec 0 1 0 1 0) nil nil)))
+               (wcanary "simd-with-relaxed-bad" (not (wasm-tier-ok-p (vec 0 2 1 1 1) t nil)))
+               (wcanary "relaxed-dot-leak-bad" (not (wasm-tier-ok-p (vec 0 3 2 1 1) t t)))
+               (wcanary "simd-no-extmul-bad" (not (wasm-tier-ok-p (vec 0 5 0 0 0) t nil)))
+               (wcanary "relaxed-extmul-missing-bad" (not (wasm-tier-ok-p (vec 0 5 1 0 1) t t)))
+               (wcanary "relaxed-dot-missing-bad" (not (wasm-tier-ok-p (vec 0 5 0 3 0) t t)))
+               (wcanary "relaxed-eq-dot-bad" (not (wasm-tier-ok-p (vec 0 5 1 3 0) t t))))
+        (progn (print "[PASS] wasm opcode audit canary: named opcode and tier mutants rejected") 0)
+        1)))
 
   ;; Substitute the Typed Alien-S dispatch object in the kernel leaf list.
   (def- replace-cpu ((objs (list str)) (obj str)) -> (list str)
