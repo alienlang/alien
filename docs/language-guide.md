@@ -2988,6 +2988,7 @@ export "C" "alien_compute" compute(a: i64, b: f64) -> f64;
 </details>
 
 - Calling an `extern-c` binding or any `ffi-*` foreign-memory builtin (other than pure `ffi-null-ptr` / `ffi-ptr-null?`) requires the `!ffi` capability (bit 9 = `512`).
+- Multiple distinct Alien names may declare different C signatures for the same C symbol (one UND symbol, each call site keeps its own width); reusing one Alien name twice is allowed only when the C symbol and the signature are identical, and is rejected as `duplicate extern-c binding` when the symbol or the signature differs. Wasm32 requires equal signatures for duplicate C symbols.
 - An `extern-c` binding cannot take the name of a function the unit defines, before or after it: a `def`, a struct, ADT or newtype helper, or a public standard library function such as `get-or` (`FFI error: extern-c binding get-or collides with a defined function`, raised by `--out-obj` builds and by `alien-eval`).
 - Exporting a pure `def` via `export-c` does not taint the target function with `!ffi`; Lean 4 (`--verify`) and native (`--verify-native`) contract proofs still apply to the pure Alien function.
 - Moving Alien heap values never cross the C boundary; v1 supports a closed scalar/pointer/string subset (`i64`, `u64`, `i32`, `u32`, `f64`, `f32`, `bool`, `c-ptr`, param-only `c-str`, and return-only `void`). See the **[Multi-Target & C-ABI Embedding Guide](multi-target.md)** for full marshaling rules, lifecycle exports, and Linux/macOS/iOS workflows.

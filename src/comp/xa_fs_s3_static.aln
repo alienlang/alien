@@ -2,7 +2,6 @@
 ;;; `static-i64`, `static-u32`), static accessors and atomics, Local-Exec TLS, and `wasm32-none` linear-memory
 ;;; intrinsics: declaration parsing/validation, capability gates, per-leaf hoisting, expression/statement expansion,
 ;;; section planning, `(sdata-table ...)` MIR metadata, and TLS encode-time expansion. Stage-0 compliant, xa-fs-s3-.
-
 ;;; ============================================================================
 ;;; 1. Declaration records
 ;;; ============================================================================
@@ -14,10 +13,8 @@
 ;;;   16 data signature info   17 writable export-p
 ;;;   18 address relocations, initially (offset kind source-name), then (offset emitted-symbol)
 ;;; Every static uses the MIR label `xsd_<name>`, verified against the trailing `(sdata-table ...)`.
-
 ;; True when `ks` is one of the keyword option spellings in `allowed` (space-delimited set string).
 (def- xa-fs-s3-kw-ok-p (ks allowed) (and (fx> (len ks) 0) (xa-set-has ks allowed)))
-
 ;; Parse trailing `:keyword [value]` options into a map keyed by the keyword spelling (`:align`/`:section` take values).
 (def- xa-fs-s3-parse-opts (xs allowed m)
   (if (null xs)
@@ -31,7 +28,6 @@
           (error (cat "Alien-S: missing value for static option " ks))
           (xa-fs-s3-parse-opts (cdr (cdr xs)) allowed (put m ks (car (cdr xs)))))
         (xa-fs-s3-parse-opts (cdr xs) allowed (put m ks t))))))
-
 ;; True when every byte of `s[i..n)` is `[A-Za-z0-9_.-]`.
 (def- xa-fs-s3-sym-chars-p (s i n)
   (if (fx>= i n)
@@ -41,23 +37,19 @@
               (fx= c 95) (fx= c 46) (fx= c 45))
         (xa-fs-s3-sym-chars-p s (fx+ i 1) n)
         nil))))
-
 ;; True when string `s` starts with any prefix in list `ps`.
 (def xa-fs-s3-any-pfx-p (s ps)
   (cond
     ((null ps) nil)
     ((let ((p (car ps))) (and (fx>= (len s) (len p)) (equal (sub s 0 (len p)) p))) t)
     (t (xa-fs-s3-any-pfx-p s (cdr ps)))))
-
 ;; True when x86-64 `lea-rip` label `lbl` names freestanding `.rodata`/static/ptr-table/extern-object storage, which must stay a canonical
 ;; `(15 r lbl)` (never folded into a rip-relative load or store) so audits, TLS encoders, and verifiers see one form.
 (def xa-fs-s3-nofold-lbl-p (lbl) (and (stringp lbl) (xa-fs-s3-any-pfx-p lbl '("xsd_" "xbx_dr_fs_" "xpt_" "xeo_"))))
-
 ;; True when `s` starts with any compiler/runtime-reserved symbol namespace.
 (def- xa-fs-s3-reserved-name-p (s)
   (xa-fs-s3-any-pfx-p s '("_" "rt_" "xa_" "xa-" "xbx_" "xba_" "xglb_" "xstr_" "xfn_" "xfn:" "xsd_" "xclo" "xjtbl_"
                           "xsym_" "xq_" "xpc_" "xbig_" "m4b_" "acr_" "alien_" ".")))
-
 ;; Validate a static declaration name (`[A-Za-z][A-Za-z0-9_.-]*`, <= 128 bytes, not reserved) and return it.
 (def- xa-fs-s3-check-name (x)
   (let* ((s (xa-air-rt-s-name x)) (n (len s)) (c0 (char-code-at s 0)))
@@ -67,7 +59,6 @@
        (error (cat "Alien-S: invalid static name (expected [A-Za-z][A-Za-z0-9_.-]*, <= 128 bytes): " s)))
       ((xa-fs-s3-reserved-name-p s) (error (cat "Alien-S: static name uses a reserved compiler prefix: " s)))
       (t s))))
-
 ;; Resolve `:align` (power of two in `1..4096`, at least `min-al`) or `dflt`.
 (def- xa-fs-s3-align (om dflt min-al nm)
   (if (not (has om ":align"))
@@ -79,7 +70,6 @@
          (error (cat "Alien-S: static " nm " :align must be a power of two in 1..4096")))
         ((< a min-al) (error (cat "Alien-S: static " nm " :align " (str a) " is below its natural alignment " (str min-al))))
         (t a)))))
-
 ;; Validate an explicit `:section` name against the strict allowlist: `.[A-Za-z0-9_.-]`, 2..64 bytes, starting with
 ;; one of `pfxs` (`.bss.`/`.alien.` for zero-fill `static-buf`, `.data.`/`.alien.` for `static-data`) followed by at
 ;; least one byte, and never a RELRO (`.data.rel.ro*`, `.bss.rel.ro*`) section. Returns the name.
@@ -93,26 +83,19 @@
      (error (cat "Alien-S: static " nm " :section must be " (xa-fs-s3-pfx-msg pfxs "")
                  " (RELRO, init/fini arrays, code, TLS, and reserved sections are rejected): " sec)))
     (t sec)))
-
 ;; Format a section-prefix allowlist as `".a.<name>|.b.<name>"` for diagnostics.
 (def- xa-fs-s3-pfx-msg (ps acc) (if (null ps) acc (xa-fs-s3-pfx-msg (cdr ps) (cat acc (if (equal acc "") "" "|") (car ps) "<name>"))))
-
 ;; Resolve visibility: `:export` is always non-preemptible hidden external linkage (`'export`), else `'local`.
 (def- xa-fs-s3-vis (om) (if (has om ":export") 'export 'local))
-
 ;; Encode non-negative integer `v` as `w` little-endian bytes.
 (def- xa-fs-s3-le (v w acc)
   (if (fx<= w 0) (bytes-concat (reverse acc)) (xa-fs-s3-le (/ v 256) (fx- w 1) (cons (bytes-byte (mod v 256)) acc))))
-
 ;; Public little-endian encoder of non-negative `v` into `w` bytes.
 (def xa-fs-s3-le-bytes (v w) (xa-fs-s3-le v w nil))
-
 ;; Public `2^k`.
 (def xa-fs-s3-pow2-pub (k) (xa-fs-s3-pow2 k 1))
-
 ;; Return `acc * 2^k` for non-negative `k`.
 (def- xa-fs-s3-pow2 (k acc) (if (fx<= k 0) acc (xa-fs-s3-pow2 (fx- k 1) (* acc 2))))
-
 ;; Convert IEEE-754 binary64 bits (as an unsigned integer) to round-to-nearest-even binary32 bits (with subnormals).
 (def- xa-fs-s3-f32-bits (u)
   (let* ((s (/ u 9223372036854775808)) (r (- u (* s 9223372036854775808)))
@@ -131,7 +114,6 @@
          (if (< e 897)
            (+ sb q1)
            (+ sb (* (- e 896) 8388608) (- q1 8388608))))))))
-
 ;; Serialize one `static-data` initializer element of type `ety` (width `w`) into little-endian bytes.
 (def- xa-fs-s3-enc-elem (el ety w nm)
   (cond
@@ -152,7 +134,6 @@
        (if (or (< u 0) (> u vmax))
          (error (cat "Alien-S: static-data " nm " element out of range for " (symbol-to-string ety)))
          (xa-fs-s3-le u w nil))))))
-
 ;; Recognize a symbolic address, preserving the namespace until all declarations have been collected.
 (def- xa-fs-s3-init-reloc (el ety off ro)
   (if (and (pairp el) (xa-air-rt-in-list-p (car el) '(leaf-addr static-addr)))
@@ -160,7 +141,6 @@
       (list off (car el) (xa-air-rt-s-name (nth 1 el)))
       (error "Alien-S: static address initializer requires :ro and a u64 or c-ptr slot"))
     nil))
-
 ;; Match C's null-pointer initializer and use zero placeholders for symbolic addresses.
 (def- xa-fs-s3-init-bytes (el ety w nm rel)
   (cond
@@ -177,7 +157,6 @@
          (error (cat "Alien-S: static-data " nm " signed field initializer out of range")))))
     ((eq ety 'c-ptr) (error "Alien-S: c-ptr static initializer requires a symbol address or zero"))
     (t (xa-fs-s3-enc-elem el ety w nm))))
-
 ;; Serialize array elements or C-layout fields, returning (count bytes relocations).
 (def- xa-fs-s3-enc-inits (xs fields ety w nm ro size i pos acc rels)
   (cond
@@ -195,12 +174,10 @@
        (xa-fs-s3-enc-inits (cdr xs) (cdr fields) ety w nm ro size (fx+ i 1) (fx+ off width)
          (cons b (if (= off pos) acc (cons (xa-obj-elf-zeros-str (- off pos)) acc)))
          (if rel (cons rel rels) rels))))))
-
 ;; Build a static record vector (slots 0..15, optional slot 16 `dsig-info` = `(list canon-ty count typed-p)`, and slot 17
 ;; `mut-p`: an exported object lets other modules write it).
 (def- xa-fs-s3-mk (kind nm sec size al elem init vis atomic-p tls-p ecnt xsec-p idx dsig-info mut-p)
   (vec kind nm (cat "xsd_" nm) sec size al elem init t vis atomic-p tls-p ecnt nm xsec-p idx dsig-info mut-p nil))
-
 ;; Compute deterministic hidden link-agreement companion symbol `xa_dsig_<sym>_<sha256_16>` over size, align, canonical type,
 ;; count, and access. A writable export defines the `mut` and `ro` companions, any other export only `ro`.
 (def xa-fs-s3-dsig-sym (sym total-size al canon-ty cnt mut-p)
@@ -2726,14 +2703,27 @@
        (error "freestanding: --allow-extern-c cannot be combined with --verify-ir"))
       (t t))))
 
-;; Check strict C linker symbol identifier `[A-Za-z_][A-Za-z0-9_]*` (1..128) and reject reserved prefixes/names.
+;; Check relaxed C linker symbol identifier `[A-Za-z_.$][A-Za-z0-9_.$]*` (1..128) and reject reserved prefixes/names.
+;; This matches Mach-O/ELF/COFF assembler symbol rules so Objective-C class symbols (`OBJC_CLASS_$_NSObject`,
+;; `OBJC_METACLASS_$_NSView`, `_OBJC_CLASS_$_...`) validate, while empty names, whitespace, control chars,
+;; shell/assembler metacharacters, NUL and leading digits still fail closed.
 (def- xa-fs-ec-ident-ok-loop (s i n)
   (if (fx>= i n)
     t
     (let ((c (char-code-at s i)))
       (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
-              (fx= c 95) (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
+              (fx= c 95) (fx= c 36) (fx= c 46)
+              (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
         (xa-fs-ec-ident-ok-loop s (fx+ i 1) n)
+        nil))))
+;; Strict C linker identifier `[A-Za-z_][A-Za-z0-9_]*` for `(attrs (link-name ...))` (no `$` or `.`).
+(def- xa-fs-ec-ident-strict-loop (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (char-code-at s i)))
+      (if (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 95) (and (fx> i 0) (fx>= c 48) (fx<= c 57)))
+        (xa-fs-ec-ident-strict-loop s (fx+ i 1) n)
         nil))))
 
 ;; Reserved C/Alien symbol prefixes matching Wave S3-1a (`s3-1-r10`) fail-closed policy.
@@ -2749,10 +2739,10 @@
 (def- xa-fs-ec-public-ns-p (s)
   (or (and (fx> (len s) 9) (string-eq-at s 0 "alien_ml_")) (and (fx> (len s) 6) (string-eq-at s 0 "rt_dw_"))))
 
-;; Validate a C link symbol for `extern-data` or `(attrs (link-name ...))`.
+;; Validate a C link symbol for `(attrs (link-name ...))` with the strict identifier rule.
 (def xa-fs-ec-check-csym (s kind)
   (cond
-    ((or (not (stringp s)) (fx< (len s) 1) (fx> (len s) 128) (not (xa-fs-ec-ident-ok-loop s 0 (len s))))
+    ((or (not (stringp s)) (fx< (len s) 1) (fx> (len s) 128) (not (xa-fs-ec-ident-strict-loop s 0 (len s))))
      (error (cat "Alien-S: invalid " (cat kind (cat " C symbol (expected [A-Za-z_][A-Za-z0-9_]*, <=128): " (str s))))))
     ((or (equal s "_start") (equal s "main")
          (and (or (xa-fs-ec-reserved-pfx-p s) (and (equal kind "link-name") (xa-air-rt-s-reserved-sym-p s)))
@@ -2766,6 +2756,22 @@
   (if (and (xa-air-rt-s-reserved-sym-p s) (not (string-eq-at s 0 "xa_leafsig_")))
     (error (cat "Alien-S: reserved leaf name " s " (the emitted symbol, after --sym-prefix)"))
     s))
+
+;; Validate an `extern-data` C symbol with the relaxed rule, refusing leading `.` (section names, `.L...`, `.`)
+;; and leading `$` (`$`, `$x`, `$d`, `$foo`; `$` is only allowed mid-symbol like `OBJC_CLASS_$_*`) on every
+;; target while allowing every valid C identifier including `L...` (`LINUX_VERSION`, `Lock`, `LibraryGlobal`),
+;; `foo.bar`, `OBJC_CLASS_$_NSObject` and `_OBJC_...`.
+(def xa-fs-ec-check-data-csym (s)
+  (cond
+    ((or (not (stringp s)) (fx< (len s) 1) (fx> (len s) 128) (not (xa-fs-ec-ident-ok-loop s 0 (len s))))
+     (error (cat "Alien-S: invalid extern-data C symbol (expected [A-Za-z_.$][A-Za-z0-9_.$]*, <=128): " (str s))))
+    ((fx= (char-code-at s 0) 46)
+     (error (cat "Alien-S: invalid extern-data C symbol (leading `.` section or local name is forbidden): " (str s))))
+    ((fx= (char-code-at s 0) 36)
+     (error (cat "Alien-S: invalid extern-data C symbol (leading `$` is forbidden): " (str s))))
+    ((or (equal s "_start") (equal s "main") (xa-fs-ec-reserved-pfx-p s))
+     (error (cat "Alien-S: reserved extern-data C symbol: " s)))
+    (t s)))
 
 ;; Resolve emitted symbol name for a leaf during `xa-fs-scan-src-meta`, validating `(attrs (link-name ...))`.
 (def xa-fs-ec-leaf-emit-nm (raw-nm sym-pfx link-nm is-priv isr-p allow-ec)
@@ -2829,7 +2835,7 @@
                (_ar (if (or (fx= n 2) (and (fx= n 3) (stringp (nth 2 f)))) t
                       (error "Alien-S: expected (extern-data local-name [\"link_sym\"])")))
                (lnm (xa-air-rt-s-name (nth 1 f)))
-               (csym (xa-fs-ec-check-csym (if (fx= n 3) (nth 2 f) lnm) "extern-data"))
+               (csym (xa-fs-ec-check-data-csym (if (fx= n 3) (nth 2 f) lnm)))
                (_dl (if (has ed-m lnm) (error (cat "Alien-S: duplicate extern-data local name " lnm)) t))
                (_ds (if (has sym-m csym) (error (cat "Alien-S: duplicate extern-data link symbol " csym)) t)))
           (xa-fs-ec-collect-data (cdr forms) (put ed-m lnm csym) (put sym-m csym lnm) (cons (cons lnm csym) acc)))

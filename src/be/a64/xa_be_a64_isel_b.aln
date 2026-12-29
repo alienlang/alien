@@ -1,19 +1,15 @@
 ;;; src/be/a64/xa_be_a64_isel_b.aln -- AArch64 Instruction Selection & Lowering, Part B: calls, FP, SIMD & per-instruction dispatch (section 5)
 ;;; Shard of the AArch64 AIR-L backend kit (src/be/a64/xa_be_a64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-a64- namespace.
-
 ;;; ============================================================================
 ;;; 5. Instruction Selection & Lowering (continued): Calls, FP, SIMD & Dispatch
 ;;; ============================================================================
-
 ;; Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
 (def xa-be-a64-emit-sp-addr (rd off st)
   (if (fx= off 0) (xa-be-a64-e4 'add-i rd 31 0 st) (xa-be-a64-emit-add-off rd 31 off 17 st)))
-
 ;; Normalize an FFI type token (symbol/string/c-fn AST) to a lowercase string or the c-fn AST itself.
 (def- xa-be-a64-ffi-norm-ty (ty)
   (cond ((symbolp ty) (string-downcase (str ty))) ((stringp ty) (string-downcase ty)) (t ty)))
-
 ;; Extract the FFI type from a `(name . ty)` (extern/export) or `(name ty)` (callback descriptor) parameter entry.
 (def xa-be-a64-ffi-param-ty (p)
   (cond
@@ -22,21 +18,28 @@
     ((xa-ffi-c-fn-ty-p (cdr p)) (cdr p))
     ((pairp (cdr p)) (xa-be-a64-ffi-norm-ty (car (cdr p))))
     (t (xa-be-a64-ffi-norm-ty (cdr p)))))
-
 ;; Convert FFI parameter entries of either shape to canonical `(name . ty)` pairs for `xa-ffi-classify-args`.
 (def- xa-be-a64-ffi-canon-params-loop (ps idx acc)
   (if (null ps)
     (reverse acc)
     (let* ((p (car ps)) (nm (if (pairp p) (str (car p)) (cat "a" (str idx)))))
       (xa-be-a64-ffi-canon-params-loop (cdr ps) (fx+ idx 1) (cons (cons nm (xa-be-a64-ffi-param-ty p)) acc)))))
-
-;; Look up an `extern-c` declaration matching `c-name` inside `exts`, returning its param list or nil.
-(def- xa-be-a64-find-extern-params (c-name exts)
-  (cond
-    ((null exts) nil)
-    ((equal (xa-ffi-ext-c-sym (car exts)) c-name) (xa-ffi-ext-params (car exts)))
-    (t (xa-be-a64-find-extern-params c-name (cdr exts)))))
-
+;; Per-call-site extern lookup: prefer the Alien declaration name from the `ffi-ext` attr (exact signature for
+;; same-arity aliases); fall back to the unique (c-name, arity) entry, keeping identical duplicates.
+(def- xa-be-a64-find-extern-by-alien (anm exts)
+  (cond ((null exts) nil)
+    ((equal (xa-ffi-ext-alien-name (car exts)) anm) (cons t (xa-ffi-ext-params (car exts))))
+    (t (xa-be-a64-find-extern-by-alien anm (cdr exts)))))
+(def- xa-be-a64-find-extern-params (c-name argc exts)
+  (cond ((null exts) nil)
+    ((and (equal (xa-ffi-ext-c-sym (car exts)) c-name) (fx= (xa-list-len (xa-ffi-ext-params (car exts))) argc))
+      (xa-be-a64-find-extern-params-uniq c-name argc (cdr exts) (xa-ffi-ext-params (car exts)) (xa-ffi-ext-ret (car exts))))
+    (t (xa-be-a64-find-extern-params c-name argc (cdr exts)))))
+(def- xa-be-a64-find-extern-params-uniq (c-name argc rest found found-ret)
+  (cond ((null rest) (cons t found))
+    ((and (equal (xa-ffi-ext-c-sym (car rest)) c-name) (fx= (xa-list-len (xa-ffi-ext-params (car rest))) argc)
+      (not (xa-ffi-sigs-equal-p (xa-ffi-ext-params (car rest)) (xa-ffi-ext-ret (car rest)) found found-ret))) nil)
+    (t (xa-be-a64-find-extern-params-uniq c-name argc (cdr rest) found found-ret))))
 ;; Build a list of FFI type descriptors for `cargs` from `extern-c` metadata or AIR operand types.
 (def- xa-be-a64-ext-arg-tys-loop (cargs ext-ps valtbl acc)
   (if (null cargs)
@@ -47,7 +50,6 @@
                  (let ((oty (xa-air-v-op-type op valtbl))) (if (null oty) "i64" oty))))
            (next-ps (if (pairp ext-ps) (cdr ext-ps) nil)))
       (xa-be-a64-ext-arg-tys-loop (cdr cargs) next-ps valtbl (cons ty acc)))))
-
 ;; Classify AArch64 FFI arguments via `xa-ffi-classify-args`, failing closed on unexpected shapes.
 (def xa-be-a64-classify-args (params tgt-desc nfixed)
   (if (null params)
@@ -57,7 +59,6 @@
       (if (and (pairp res) (fx= (xa-list-len res) (xa-list-len params)))
         res
         (error "xa-be-a64-classify-args: xa-ffi-classify-args returned invalid classification")))))
-
 ;; Compute the maximum byte offset + slot size across all stack-classified AArch64 C-ABI arguments.
 (def- xa-be-a64-stack-arg-bytes-loop (cls-list apple-p mx)
   (if (null cls-list)
@@ -67,7 +68,6 @@
         (let ((end (fx+ (nth 2 e) (if apple-p (nth 3 e) 8))))
           (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p (if (fx> end mx) end mx)))
         (xa-be-a64-stack-arg-bytes-loop (cdr cls-list) apple-p mx)))))
-
 ;; Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` in O(arity) using scratch x16/x17/d30.
 (def- xa-be-a64-emit-ext-stack-args-loop (cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map st)
   (cond
@@ -91,7 +91,6 @@
                             (->> st (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
                               (xa-be-a64-emit-store-off wk 16 31 off 17)))))))
            (xa-be-a64-emit-ext-stack-args-loop (cdr cls-list) (cdr cargs) (cdr arg-tys) apple-p nfixed loc-map vmap fr data-map st1)))))))
-
 ;; Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads in O(arity).
 (def- xa-be-a64-ext-reg-pairs-loop (cls-list cargs vmap loc-map reg-pairs imm-regs)
   (cond
@@ -128,7 +127,7 @@
 
 ;; Lower `call.ext` (kind=nil, 0..64), `call.ext.raw` (kind='raw/t, 0..64), or `call.ext.ind` (kind='ind, 0..16)
 ;; with Linux/Apple stack args and one combined 16B-aligned frame. Never touches x18; `call.ext.raw` skips x28/x27/x26.
-(def xa-be-a64-emit-call-ext (kind dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc st)
+(def xa-be-a64-emit-call-ext (kind dsts args loc-map vmap fr valtbl data-map cmod-c tgt-desc ins st)
   (let* ((ind-p (eq kind 'ind))
          (raw-p (and (not ind-p) (not (null kind))))
          (c-name (if ind-p "call.ext.ind" (xa-air-v-callee-name args)))
@@ -143,8 +142,9 @@
          (ffi (if (null cmod-c) nil (xa-cmod-ffi cmod-c)))
          (exts (if (pairp ffi) (car ffi) nil))
          (ind-dec (if ind-p (xa-ffi-call-ind-decode-sig (str (xa-air-v-op-arg1 (nth 0 args)))) nil))
-         (ext-ps0 (cond (ind-p (if (null ind-dec) nil (car ind-dec))) (raw-p nil) (t (xa-be-a64-find-extern-params c-name exts))))
-         (ext-ps (if (and (not (null ext-ps0)) (fx= (xa-list-len ext-ps0) argc)) ext-ps0 nil))
+         (ext-box (cond (ind-p (if (null ind-dec) nil (cons t (car ind-dec)))) (raw-p nil) (t (let ((av (xa-air-v-get-attr (xa-air-inst-attrs ins) "ffi-ext")))
+           (if (pairp av) (or (xa-be-a64-find-extern-by-alien (str (cdr av)) exts) (error (cat "a64 call.ext " (cat c-name (cat " unknown extern-c binding " (str (cdr av))))))) (xa-be-a64-find-extern-params c-name argc exts))))))
+         (ext-ps (if (and (pairp ext-box) (fx= (xa-list-len (cdr ext-box)) argc)) (cdr ext-box) nil))
          (arg-tys (xa-be-a64-ext-arg-tys-loop cargs ext-ps valtbl nil))
          (cls-list (xa-be-a64-classify-args arg-tys tgt-desc nfixed))
          (raw-spill (xa-be-a64-stack-arg-bytes-loop cls-list apple-p 0))
