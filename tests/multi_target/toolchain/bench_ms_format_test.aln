@@ -1,0 +1,129 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Execute the real BENCH_MS formatter on x86-64 and AArch64, including live --bench N.
+;;; Deterministic copies replace only the final time quotient/remainder calculation,
+;;; not a single formatter byte. Exact, unique instruction matches fail closed.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Convert explicit instruction bytes without relying on a host assembler or C shim.
+(def- octets ((xs (list i64))) -> str
+  (if (null xs) "" (bytes-concat (list (bytes-byte (car xs)) (octets (cdr xs))))))
+
+;; Encode a little-endian immediate used only by the deterministic clock fixture.
+(def- le32 ((n i64)) -> str
+  (octets (list (fxand n 255) (fxand (fxshr n 8) 255)
+                (fxand (fxshr n 16) 255) (fxand (fxshr n 24) 255))))
+
+;; Require a single exact match so codegen drift cannot silently stop testing the runtime.
+(def- replace-once ((b str) (needle str) (replacement str)) -> str (!try)
+  (let ((p (string-find b needle 0)))
+    (if (or (fx< p 0) (fx>= (string-find b needle (fx+ p 1)) 0)
+            (not (fx= (len needle) (len replacement))))
+      (error "BENCH_MS fixture: missing/ambiguous instruction sequence or changed size")
+      (bytes-concat (list (sub b 0 p) replacement (sub b (fx+ p (len needle)) (len b)))))))
+
+;; Replace only div-by-1000 yielding RAX=whole, RDX=frac, retaining both stack stores.
+(def- force-x64 ((b str) (whole i64) (frac i64)) -> str (!try)
+  (let* ((division (octets '(185 232 3 0 0 186 0 0 0 0 72 247 241)))
+         (stores (octets '(72 137 69 184 72 137 85 176)))
+         (forced (bytes-concat (list (bytes-byte 184) (le32 whole) (bytes-byte 186)
+                                     (le32 frac) (octets '(144 144 144))))))
+    (replace-once b (bytes-concat (list division stores)) (bytes-concat (list forced stores)))))
+
+;; Replace only udiv x23,x0,x2; msub x24,x23,x2,x0 with two movz immediates.
+(def- force-a64 ((b str) (whole i64) (frac i64)) -> str (!try)
+  (replace-once b (octets '(23 8 194 154 248 130 2 155))
+    (bytes-concat (list (le32 (fx+ 3531603991 (fxshl whole 5)))
+                        (le32 (fx+ 3531603992 (fxshl frac 5)))))))
+
+;; Scan ASCII digits; empty spans are rejected by the caller.
+(def- digits ((text str) (i i64) (end i64)) -> bool
+  (if (fx>= i end) t
+    (and (fx>= (byte text i) 48) (fx<= (byte text i) 57) (digits text (fx+ i 1) end))))
+
+;; Equivalent to ^\d+\.\d{3}$, without trimming or allowing extra stderr lines.
+(def- valid-ms ((text str)) -> bool
+  (let ((dot (string-find text "." 0)))
+    (and (fx> dot 0) (fx= (len text) (fx+ dot 4))
+         (digits text 0 dot) (digits text (fx+ dot 1) (len text)))))
+
+;; Validate both channels and the exit code, not two possibly-empty outputs.
+(def- run-bench ((argv (list str)) (expected (? str)) (name str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (err (at r 2))
+         (ms (if (and (s/starts-with err "BENCH_MS=") (s/ends-with err "\n"))
+               (sub err 9 (fx- (len err) 1)) ""))
+         (ok (and (fx= (at r 0) 0) (equal (at r 1) "42\n") (valid-ms ms)
+                  (or (null expected) (equal ms expected)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") name " got=" (format-sexp err)))
+    ok))
+
+;; Exercise .000, .005, .030, .091, .100 and .999 plus both decimal-width boundaries.
+(def- exact-cases ((b str) (a64 bool) (prefix (list str)) (out str)
+                   (cases (list (pair i64 str))) (fails i64)) -> i64 (!io !fs !exec !try)
+  (if (null cases) fails
+    (let* ((c (car cases))
+           (forced (if a64 (force-a64 b 1 (car c)) (force-x64 b 1 (car c))))
+           (_ (write-file out forced))
+           (_ (if (sh/chmod "755" out) t (error "cannot chmod BENCH_MS fixture")))
+           (ok (run-bench (append prefix (list out "--call" "bench-probe" "--bench" "7"))
+                 (cdr c) (cat (if a64 "aarch64" "x86-64") " exact " (cdr c)))))
+      (exact-cases b a64 prefix out (cdr cases) (fx+ fails (if ok 0 1))))))
+
+;; Prove the AArch64 assertion catches a real missing-padding fault, not just valid outputs.
+(def- a64-width-control ((b str) (prefix (list str)) (out str)) -> bool (!io !fs !exec !try)
+  (let* ((before (octets '(64 0 128 210 225 3 24 170 98 0 128 210)))
+         (after (octets '(64 0 128 210 225 3 24 170 34 0 128 210)))
+         (bad (replace-once (force-a64 b 1 5) before after))
+         (_ (write-file out bad))
+         (_ (if (sh/chmod "755" out) t (error "cannot chmod BENCH_MS negative control")))
+         (r (sh/exec-cmd (append prefix (list out "--call" "bench-probe" "--bench" "7")) ""))
+         (ok (and (fx= (at r 0) 0) (equal (at r 1) "42\n") (equal (at r 2) "BENCH_MS=1.5\n")
+                  (not (valid-ms "1.5")))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "aarch64 missing-padding mutant rejected: " (at r 2)))
+    ok))
+
+;; Compile and run the same fixture at -O1 and -O2; QEMU is correctness-only, never timing evidence.
+(def- target-cases ((dir str) (compiler str) (target str) (prefix (list str)) (o2 bool)) -> i64 (!io !fs !exec !try)
+  (let* ((src (sh/path-join dir "probe.aln"))
+         (out (sh/path-join dir "probe"))
+         (_ (write-file src "(def bench-probe () (+ 19 23))\n"))
+         (r (tk/compile-aln compiler target o2 src out))
+         (_ (if (fx= (at r 0) 0) t (error (cat "BENCH_MS compile failed: " (at r 2)))))
+         (b (read-file out))
+         (live (run-bench (append prefix (list out "--call" "bench-probe" "--bench" "7"))
+                 nil (cat target (if o2 " -O2" " -O1") " live --bench 7")))
+         (cases (list (cons 0 "1.000") (cons 5 "1.005") (cons 9 "1.009") (cons 10 "1.010")
+                      (cons 30 "1.030") (cons 91 "1.091") (cons 99 "1.099")
+                      (cons 100 "1.100") (cons 999 "1.999")))
+         (control (or (not (equal target "aarch64"))
+                      (a64-width-control b prefix (sh/path-join dir "mutant")))))
+    (exact-cases b (equal target "aarch64") prefix (sh/path-join dir "forced") cases
+      (fx+ (if live 0 1) (if control 0 1)))))
+
+;; Test the assertion itself against the original erroneous spellings and extra characters.
+(def- suite ((dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((env (sh/getenv "COMPILER"))
+         (compiler (if (and (stringp env) (fx> (len env) 0)) env "build/alien-compiler"))
+         (qenv (sh/getenv "QEMU_AARCH64"))
+         (qemu (if (and (stringp qenv) (fx> (len qenv) 0)) qenv (sh/sys-which "qemu-aarch64")))
+         (_ (if (and (valid-ms "1.030") (valid-ms "0.000") (valid-ms "12345.999")
+                     (not (valid-ms "1.30")) (not (valid-ms "1.91")) (not (valid-ms "1.0"))
+                     (not (valid-ms "1.0030")) (not (valid-ms ".030")) (not (valid-ms "1.030\n")))
+              t (error "BENCH_MS format assertion self-test failed")))
+         (x1 (target-cases dir compiler "x86-64" nil nil))
+         (x2 (target-cases dir compiler "x86-64" nil t))
+         (a1 (if qemu (target-cases dir compiler "aarch64" (list qemu) nil) 0))
+         (a2 (if qemu (target-cases dir compiler "aarch64" (list qemu) t) 0)))
+    (if (null qemu)
+      (if (equal (sh/getenv "ALIEN_NO_SKIP") "1") (error "qemu-aarch64 required")
+        (print "[SKIP] BENCH_MS aarch64: qemu-aarch64 not found")) nil)
+    (let ((fails (fx+ (fx+ x1 x2) (fx+ a1 a2))))
+      (print (cat "BENCH_MS regression: " (str fails) " failures"))
+      (if (fx= fails 0) 0 1))))
+
+;; The multi-target runner discovers this executable suite automatically.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "bench-ms-" suite))
