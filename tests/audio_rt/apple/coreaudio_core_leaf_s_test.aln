@@ -11,15 +11,15 @@
 (import bridges.core_header_pins :only (record-pins kernel-pins))
 (import bridges.core_driver_boundary :only (stray-writes))
 
-;; The leaf exports exactly these 7 leaves. Helpers stay local.
+;; The leaf exports exactly these 8 leaves. Helpers stay local.
 (def- expected-syms () -> (list str)
-  (list "adsp_s_cac_ctx_bytes" "adsp_s_cac_ctx_bufs" "adsp_s_cac_gate" "adsp_s_cac_begin" "adsp_s_cac_chunk"
+  (list "adsp_s_cac_ctx_bytes" "adsp_s_cac_ctx_bufs" "adsp_s_cac_ctx_post" "adsp_s_cac_gate" "adsp_s_cac_begin" "adsp_s_cac_chunk"
         "adsp_s_cac_finish" "adsp_s_cac_mgr_next"))
 
 ;; The shared shim leaves it calls, which are its only undefined symbols.
 (def- shim-imports () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_ca_bufs_check" "adsp_s_sh_ca_cb_gate" "adsp_s_sh_ca_ts_step"
-        "adsp_s_sh_core_val_prep" "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_slab_reusable"))
+        "adsp_s_sh_core_val_prep" "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_slab_reusable" "adsp_s_sh_ca_ctx_init"))
 
 ;; The public functions the adapter driver calls, each through a register guard.
 (def- adapter-calls () -> (list str)
@@ -124,11 +124,36 @@
               "(let-mv ((p (ptr u32 mut)) (_x i64)) (call-leaf ca-as-u32 (+ (field-get adsp_ca_ctx stats ctx) 96)) (atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed) (ptr-put-u32! p 0 1))"
               ": guard after stats at ")
         (list "stray word after the last channel" "(let ((i i64 start))" "(let ((i i64 start)) (if (= c 31) (ptr-put-u32! p 16 1))"
-              ": guard after audio at ")))
+              ": guard after audio at ")
+        (list "invalid dimensions still allocate" "(if (= (call-leaf adsp_s_sh_core_cfg_ok ci co spk has rate) 0) (return 0))" "")
+        (list "scratch spans miss their rounding" "(* 2 (call-leaf ca-round (* h_max 4)))" "(* 2 (* h_max 4))")
+        (list "validity scratch stays null" "(field-put! adsp_ca_ctx validity_buf ctx 0 (+ zero span))" "")
+        (list "missing context reports bad buffers" "(if (ptr-null? ctx) (return -10863))" "(if (ptr-null? ctx) (return -50))")
+        (list "empty-only callback misses zero frames" "(if (= frames 0) (progn" "(if (= frames 1) (progn")
+        (list "last chunk still renders" "(if (<= frames done) (return 0))" "(if (< frames done) (return 0))")
+        (list "full render is silenced" "(if (< done frames)" "(if (<= done frames)")
+        (list "start gives up the slab" "((= goal 0) 7) ((= goal 1) 0) (t 8)" "((= goal 0) 8) ((= goal 1) 0) (t 8)")
+        (list "started stream never publishes" "(field-put! adsp_ca_manager active_ctx mgr (field-get adsp_ca_run ctx run))" "")
+        (list "post drops the slab" "val_sr slab_addr max_fr stats_addr)" "val_sr 0 max_fr stats_addr)")
+        (list "post shifts the slab" "val_sr slab_addr max_fr stats_addr)" "val_sr (+ slab_addr 8) max_fr stats_addr)")
+        (list "post drops the telemetry pointer" "val_sr slab_addr max_fr stats_addr)" "val_sr slab_addr max_fr 0)")
+        (list "post grows the frame limit" "val_sr slab_addr max_fr stats_addr)" "val_sr slab_addr (+ max_fr 1) stats_addr)")
+        (list "post swaps slab and telemetry" "val_sr slab_addr max_fr stats_addr)" "val_sr stats_addr max_fr slab_addr)")))
 
 ;; An oversized list may be invalid. This mutant only reads it, so nothing but the unmapped list notices.
 (def- reading-mutations () -> (list (list str))
   (list (list "oversized callback reads its list" "(or (= err -50) (= act 4))" "(!= act 1)")))
+
+;; The new post-init leaf forwards one call and points at the scratch spans. Each mutant changes
+;; one forwarded word by a little, so the fresh context holds wrong values but still allocates,
+;; and the adapter must fail it cleanly.
+(def- post-mutations () -> (list (list str))
+  (list (list "post shrinks the admission ceiling" "ctx vt h_spk ci_co" "ctx vt (- h_spk 1) ci_co")
+        (list "post grows the channel packing" "h_spk ci_co val_sr" "h_spk (+ ci_co 1) val_sr")
+        (list "post flips the validity flag" "ci_co val_sr slab_addr" "ci_co (- val_sr 1) slab_addr")
+        (list "post shifts the telemetry" "max_fr stats_addr)" "max_fr (+ stats_addr 8))")
+        (list "post shrinks the frame limit" "slab_addr max_fr stats_addr" "slab_addr (- max_fr 1) stats_addr")
+        (list "post drops the frame limit" "max_fr stats_addr)" "0 stats_addr)")))
 
 ;; Shell mutants break the calls and results that remain in C.
 (def- c-mutations () -> (list (list str))
@@ -157,7 +182,7 @@
 
 ;; A stray byte on each side of every object the driver hands to the C shell.
 (def- stray-mutations () -> (list (list str))
-  (append (stray-writes "adsp_s_cac_ctx_bufs((uint8_t *)ctx, sizeof(*ctx));"
+  (append (stray-writes "adsp_s_cac_ctx_post((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),"
             (list (vec "kernel table" "vt" 144) (vec "slab" "slab" 128)))
     (append (stray-writes "adsp_shim_stats_record_frames(ctx->stats, frames);"
               (list (vec "stats" "ctx->stats" 96) (vec "action flags" "action_flags" 4) (vec "timestamp" "ts" 16)
@@ -205,6 +230,8 @@
          (kill-leaf-by c (reading-mutations)
                        (lambda ((obj str) (row (list str))) -> bool
                          (and (link-harness c "adapter" shell obj) (run-invalid-lists c t))))
+         (kill-leaf-by c (post-mutations)
+                       (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" shell obj row)))
          (kill-shell c "shell" (append (c-mutations) (stray-mutations))
                      (lambda ((obj str) (row (list str))) -> bool (run-harness c "adapter" obj leaf row))))))
 

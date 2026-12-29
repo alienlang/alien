@@ -54,6 +54,7 @@
 (extern-leaf adsp_s_sh_core_val_prep ((ctx (slice u8 mut)) (st (slice u8 mut)) (val (ptr u32 mut)) (frames i64) (flags i64) (last_off i64)) -> i64)
 (extern-leaf adsp_s_sh_ca_chunk_ptrs ((ctx (slice u8)) (in_bufs (slice u8)) (io_bufs (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (off_mask i64)) -> i64)
 (extern-leaf adsp_s_sh_slab_reusable ((slab_addr i64) (cur_b i64) (cur_a i64) (need_b i64) (need_a i64)) -> i64)
+(extern-leaf adsp_s_sh_ca_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (h_spk i64) (ci_co i64) (val_sr i64) (slab_addr i64) (max_fr i64) (stats_addr i64)) -> i64)
 
 ;; Turn addresses from a struct back into typed pointers, two in one call.
 (def- ca-as-u32 ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
@@ -109,6 +110,12 @@
     (field-put! adsp_ca_ctx zero_in_buf ctx 0 zero)
     (field-put! adsp_ca_ctx validity_buf ctx 0 (+ zero span))
     (field-put! adsp_ca_ctx extra_out_buf ctx 0 (+ zero (* span 2)))))
+
+;; Initialize a fresh allocation and point it at its scratch spans. C validates the kernel,
+;; measures the allocation with the bytes leaf, allocates it and owns the failure checks.
+(def adsp_s_cac_ctx_post ((ctx (slice u8 mut)) (vt (slice u8)) (h_spk i64) (ci_co i64) (val_sr i64) (slab_addr i64) (max_fr i64) (stats_addr i64)) -> void
+  (call-leaf adsp_s_sh_ca_ctx_init ctx vt h_spk ci_co val_sr slab_addr max_fr stats_addr)
+  (call-leaf adsp_s_cac_ctx_bufs ctx))
 
 ;; Validate a callback and answer the gate, which is admitted=0, held=1, closed=2 or, before the
 ;; context is published, unready=3. st is the context's telemetry, which is empty when it has none.

@@ -10,6 +10,7 @@
 (memory-api alloc release)
 (extern-c ctx-bytes "guard_adsp_s_cac_ctx_bytes" ((ci u32) (co u32) (spk u32) (has u32) (rate u32) (h u32)) -> i64)
 (extern-c ctx-bufs "guard_adsp_s_cac_ctx_bufs" ((ctx c-ptr) (n i64)) -> void)
+(extern-c ctx-post "guard_adsp_s_cac_ctx_post" ((ctx c-ptr) (n i64) (vt c-ptr) (vn i64) (h_spk i64) (ci_co i64) (val_sr i64) (slab i64) (max i64) (stats i64)) -> void)
 (extern-c cb-gate "guard_adsp_s_cac_gate"
   ((ctx c-ptr) (st c-ptr) (sn i64) (flags c-ptr) (io c-ptr) (frames u32) (gate i32)) -> i32)
 (extern-c cb-begin "guard_adsp_s_cac_begin"
@@ -376,12 +377,44 @@
 (def- missing? ((p int)) -> bool !ffi
   (and (= (cb-gate 0 0 0 (flags-p p) (list-p p) 4 3) -10863) (= (mgr-next 0 (run-p p) 0 0) -1)))
 
+;; Fill the kernel table with distinct 64-bit addresses with bits in all eight bytes and the top
+;; byte set, so a 32-bit truncation or a 4-byte word copy fails the full 64-bit check below.
+(def- vt-fill ((vt int) (i i64)) -> i64 !ffi
+  (if (= i 18) 0 (progn (ffi-write-i64 vt (* i 8) (+ -5471554468693318025 (* i 72340172838076673))) (vt-fill vt (+ i 1)))))
+
+;; True when the context holds its kernel table word for word at offset 40.
+(def- vt-ok? ((ctx int) (vt int) (i i64)) -> bool !ffi
+  (or (= i 18) (and (= (ffi-read-i64 ctx (+ 40 (* i 8))) (ffi-read-i64 vt (* i 8))) (vt-ok? ctx vt (+ i 1)))))
+
+;; One fresh context through the post-init leaf, which forwards the shim init and points at the
+;; scratch spans. The context starts full of 0x5A rubbish so any unwritten field fails, every address
+;; carries bits in all eight bytes with the top byte set, and every scalar is distinct. Every field
+;; the init fills must land, from the gate words and channel packing to the slab, frame limit,
+;; telemetry pointer and ordered spans. This also reaches the leaf through its guard, which the
+;; manager cases never call.
+(def- post-smoke? ((p int)) -> bool !ffi
+  (let ((ctx (alloc 1 280)) (vt (alloc 1 144)) (stats (alloc 1 96)))
+    (if (or (= ctx 0) (= vt 0) (= stats 0))
+      (progn (release ctx) (release vt) (release stats) (= 1 0))
+      (progn (ffi-memset ctx 90 280) (vt-fill vt 0)
+        (ctx-post ctx 280 vt 144 8589934720 25769803779 206158430208001 -5428319912270561519 96 -5452339110283203909)
+        (let ((zero (ffi-read-i64 ctx 200)) (bus (ffi-read-i64 ctx 208)) (extra (ffi-read-i64 ctx 216)))
+          (let ((ok (and (= (ffi-read-u32 ctx 0) 2) (= (ffi-read-u32 ctx 4) 0) (= (ffi-read-u32 ctx 8) 0)
+                         (= (ffi-read-u32 ctx 12) 128) (= (ffi-read-u32 ctx 16) 2) (= (ffi-read-u32 ctx 20) 3)
+                         (= (ffi-read-u32 ctx 24) 6) (= (ffi-read-u32 ctx 28) 1) (= (ffi-read-u32 ctx 32) 48000)
+                         (vt-ok? ctx vt 0) (= (ffi-read-i64 ctx 184) -5428319912270561519) (= (ffi-read-u32 ctx 192) 96)
+                         (= (ffi-read-u32 ctx 224) 4) (= (ffi-read-i64 ctx 256) -5452339110283203909)
+                         (= zero (+ ctx 288)) (= bus (+ zero 512)) (= extra (+ zero 1024))
+                         (= (ffi-read-u32 ctx 196) (poison)) (= (ffi-read-u32 ctx 248) (poison))
+                         (= (ffi-read-i64 ctx 264) 6510615555426900570) (= (ffi-read-i64 ctx 272) 6510615555426900570))))
+            (release ctx) (release vt) (release stats) ok))))))
+
 ;; A planted production fault must hit the same assertions as a normal failure.
 (def main () -> i64 (!ffi !io)
   (with-scratch (p (alloc 1 (block-size))) release (progn (print "[FAIL] coreaudio core leaf allocation") 1)
     (arm-guards p (spans))
     (if (and (passed? p "guard words notice every change" (guards-watch? p (spans)))
              (gates p 0) (begins p 0) (chunks p 0) (finishes p 0) (contexts p 0) (runs p 0)
-             (passed? p "missing objects" (missing? p)))
+             (passed? p "post init" (post-smoke? p)) (passed? p "missing objects" (missing? p)))
       (progn (print "[OK] coreaudio core leaf parity: 15552 cases") 0)
       1)))
