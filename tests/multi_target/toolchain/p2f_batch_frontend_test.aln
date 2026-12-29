@@ -59,12 +59,18 @@
          (_m (put-file (cat d "/m") man))
          (seq (shx (cat "cd '" d "' && for f in *.aln; do \"$OLDPWD/build/alien\" -O2 --file \"$f\" --out-elf \"seq/${f%.aln}\" || exit 1; done")))
          (one (cat "build/alien --batch '" d "/m' -O2 --lib-dir lib --jobs "))
-         (same (cat " >/dev/null && diff -r '" d "/seq' '" d "/b'")))
-    (fx+ (report (and (fx= (nth 0 seq) 0) (sh-ok (cat one "1" same)) (sh-ok (cat one "4" same)) (sh-ok (cat one "8" same)))
-           "batch -O2 outputs are byte-identical to sequential builds at --jobs 1, 4 and 8" (nth 2 seq))
-      (fx+ (report (sh-ok (cat "build/alien --batch '" d "/m' >/dev/null && build/alien --file '" d "/p1.aln' --out-elf '" d "/q' >/dev/null && cmp '" d "/q' '" d "/b/p1' && [ \"$('" d "/q')\" = \"$('" d "/b/p1')\" ]"))
-             "default optimization level matches a single build" "")
+         (same (cat " && diff -r '" d "/seq' '" d "/b'"))
+         (b1 (shx (cat one "1" same))) (b4 (shx (cat one "4" same))) (b8 (shx (cat one "8" same)))
+         (default (shx (cat "build/alien --batch '" d "/m' && build/alien --file '" d "/p1.aln' --out-elf '" d "/q' && cmp '" d "/q' '" d "/b/p1' && [ \"$('" d "/q')\" = \"$('" d "/b/p1')\" ]"))))
+    (fx+ (report (and (fx= (nth 0 seq) 0) (fx= (nth 0 b1) 0) (fx= (nth 0 b4) 0) (fx= (nth 0 b8) 0))
+           "batch -O2 outputs are byte-identical to sequential builds at --jobs 1, 4 and 8"
+           (cat "sequential: " (show-run seq) " jobs=1: " (show-run b1) " jobs=4: " (show-run b4) " jobs=8: " (show-run b8)))
+      (fx+ (report (fx= (nth 0 default) 0) "default optimization level matches a single build" (show-run default))
         (report (and (no-stage d) (sh-ok (cat "[ -x '" d "/b/p0' ]"))) "outputs are executable and staging is removed" "")))))
+
+;; Includes both streams and the exit status so a failed command never loses its diagnostic.
+(def- show-run ((r (list any))) -> str
+  (cat "rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r)))
 
 ;; One preflight rejection: exit 1, `want` reported (on stdout for `--json`), and no output written.
 (def- rej ((d str) (name str) (man str) (flags str) (want str)) -> i64 (!io !fs !exec)
@@ -146,22 +152,27 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
 
 ;; Shell text that makes the FIFOs and opens them. Closing descriptor 4 everywhere releases every held child.
 (def- fifos () -> str
-  "rm -f \"$D/log\" \"$D/ready\" \"$D/go\"; mkfifo \"$D/ready\" \"$D/go\"; exec 3<>\"$D/ready\" 4<>\"$D/go\"; ")
+  "rm -f \"$D/log\" \"$D/ready\" \"$D/go\" \"$D/pid\"; mkfifo \"$D/ready\" \"$D/go\" \"$D/pid\"; exec 3<>\"$D/ready\" 4<>\"$D/go\" 6<>\"$D/pid\"; ")
 
-;; Shell text that starts `cmd` with its children held, leaves the driver's pid in `$p`, and waits until they hold `$J` threads.
+;; A waiter owns the driver (`$q`) and sends a zero ready record if it exits before the handshake completes.
+;; The waiter closes the go FIFO and preserves the driver's status (`$p`); `bad` also fails the kill check's output pipe.
 (def- held ((cmd str)) -> str
-  (cat cmd " >/dev/null 3>&- 4>&- & p=$!; n=0; while [ $n -lt $J ]; do read -r k <&3; n=$((n+k)); done; "))
+  (cat "{ " cmd " >/dev/null 3>&- 4>&- 6>&- & q=$!; echo \"$q\" >&6; exec 6>&-; wait $q; r=$?; echo 0 >&3; exit $r; } 4>&- & p=$!; "
+       "read -r q <&6; exec 6>&-; n=0; while [ $n -lt $J ]; do read -r k <&3; "
+       "[ \"$k\" -gt 0 ] 2>/dev/null || { wait $p; r=$?; echo bad; echo \"driver exited before ready (exit $r)\" >&2; exit 1; }; n=$((n+k)); done; "))
 
 ;; Runs shell text with `$D` and `$J` set, failing instead of hanging if a handshake never completes.
-(def- run-held ((d str) (j str) (text str)) !exec
-  (sys-exec (list "/usr/bin/env" (cat "D=" d) (cat "J=" j) "timeout" "60" "/bin/sh" "-c" text) ""))
+(def- run-held ((d str) (j str) (text str)) (!exec !io)
+  (let ((r (sys-exec (list "/usr/bin/env" (cat "D=" d) (cat "J=" j) "timeout" "60" "/bin/sh" "-c" text) "")))
+    (if (fx= (nth 0 r) 0) nil (print-err (cat "batch handshake: " (show-run r))))
+    r))
 
 ;; awk program: exit 0 when the running sum of logged thread counts peaks at exactly `j` and ends at 0.
 (def- budget-awk () -> str
   "{ n += $1; if (n > m) m = n } END { exit !(NR > 0 && n == 0 && m == j) }")
 
 ;; Runs the batch at `--jobs j`, releasing the children once they hold all `j` threads, and checks the logged peak.
-(def- budget-ok ((d str) (run str) (j str)) -> bool !exec
+(def- budget-ok ((d str) (run str) (j str)) -> bool (!exec !io)
   (fx= 0 (nth 0 (run-held d j
     (cat (fifos) (held (cat run j)) "rm -f \"$D/go\"; exec 4>&-; wait $p && awk -v j=$J '" (budget-awk) "' \"$D/log\"")))))
 
@@ -169,7 +180,7 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
 ;; unless `kil` writes a line to descriptor 4, which releases one.
 ;; Descriptor 5 is a pipe that the supervisor and all children inherit, so `grep` returns only when every one of them has
 ;; exited and all cleanup is over.
-(def- kill-ok ((d str) (cmd str) (j str) (kil str) (want str)) -> bool !exec
+(def- kill-ok ((d str) (cmd str) (j str) (kil str) (want str)) -> bool (!exec !io)
   (and (fx= 0 (nth 0 (run-held d j
          (cat (fifos) "{ " (held (cat cmd " 5>&1 2>/dev/null")) kil " wait $p; [ $? -eq " want " ] || echo bad; } | { ! grep .; }"))))
        (sh-ok (cat "[ \"$(ls -A '" d "/out')\" = p0 ] && [ \"$(cat '" d "/out/p0')\" = keep ]"))))
@@ -244,11 +255,11 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
          (_k (shx (cat "echo keep >'" d "/out/p0'")))
          (_m3 (put-file (cat d "/m3") (mk-progs d (cat d "/out") 0 3 nil)))
          (run3 (cat "env D='" d "' '" d "/bin/alien' --batch '" d "/m3' --no-macro-cache --jobs "))
-         (k9 (kill-ok d (cat run "4") "4" "kill -KILL $p;" "137")) (k15 (kill-ok d (cat run "4") "4" "kill -TERM $p;" "143"))
+         (k9 (kill-ok d (cat run "4") "4" "kill -KILL $q;" "137")) (k15 (kill-ok d (cat run "4") "4" "kill -TERM $q;" "143"))
          (ks (kill-ok d (cat run "4") "4" "kill -KILL $(cat $D/pgid); echo >&4;" "1"))
          (kl (kill-ok d (cat "ALIEN_POOL_MAX_WORKERS=1 " run3 "8") "3" "kill -KILL $(cat $D/pgid);" "1"))
          (_s (shx (cat "touch '" d "/stubborn'")))
-         (kb (kill-ok d (cat run "4") "4" "kill -KILL $p;" "137"))
+         (kb (kill-ok d (cat run "4") "4" "kill -KILL $q;" "137"))
          (_n (shx (cat "rm -f '" d "/stubborn' '" d "/ready' '" d "/go'")))
          (bf (shx (cat "timeout 120 env 'BASH_FUNC_kill%%=() { return 1; }' 'BASH_FUNC_read%%=() { return 1; }' " run "4")))
          (bf-ok (and (fx= (nth 0 bf) 0) (has-sub (nth 1 bf) "Batch: 12/12 built") (no-stage d)))
