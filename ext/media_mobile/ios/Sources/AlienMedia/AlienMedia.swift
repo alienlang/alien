@@ -100,11 +100,6 @@ public enum AlienMedia {
         }
     }
 
-    private static func withLimits(_ limits: AmmLimits?, _ body: (UnsafePointer<AmmLimits>) -> AmmError) -> AmmError {
-        var lim = limits ?? defaultLimits()
-        return body(&lim)
-    }
-
     private static func runImageOp(
         _ data: Data, forceEmpty: Bool = false, limits: AmmLimits?, kind: String,
         _ call: (UnsafePointer<UInt8>, Int, UnsafePointer<AmmLimits>, UnsafeMutablePointer<AmmImage>) -> AmmError
@@ -112,9 +107,8 @@ public enum AlienMedia {
         var img = AmmImage()
         amm_image_init(&img)
         defer { amm_image_free(&img) }
-        try withBytes(data, forceEmpty: forceEmpty) { ptr, len in
-            withLimits(limits) { call(ptr, len, $0, &img) }
-        }
+        var lim = limits ?? defaultLimits()
+        try withBytes(data, forceEmpty: forceEmpty) { call($0, $1, &lim, &img) }
         guard let ptr = img.data, let pfmt = AlienPixelFormat(rawValue: img.pixel_format) else {
             throw AlienMediaError.corruptInput("invalid decoded \(kind) metadata")
         }
@@ -144,14 +138,13 @@ public enum AlienMedia {
     ) throws -> Data {
         var outPtr: UnsafeMutablePointer<UInt8>? = nil
         var outLen = 0
-        defer { if let p = outPtr { amm_buffer_free(p) } }
+        defer { amm_buffer_free(outPtr) }
         let w = UInt32(exactly: width) ?? 0, h = UInt32(exactly: height) ?? 0
         let bad = pixels.isEmpty || w == 0 || h == 0
+        var lim = limits ?? defaultLimits()
         try withBytes(pixels, forceEmpty: bad) { ptr, len in
-            withLimits(limits) {
-                amm_encode(ptr, len, bad ? 0 : w, bad ? 0 : h,
-                           pixelFormat.rawValue, format.rawValue, quality, $0, &outPtr, &outLen)
-            }
+            amm_encode(ptr, len, bad ? 0 : w, bad ? 0 : h,
+                       pixelFormat.rawValue, format.rawValue, quality, &lim, &outPtr, &outLen)
         }
         guard let p = outPtr else { throw AlienMediaError.encodeFailed("null output buffer") }
         return Data(bytes: p, count: outLen)
