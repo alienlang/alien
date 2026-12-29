@@ -1,0 +1,297 @@
+;;; The C side of the CoreAudio host adapter: every SDK constant, prototype and layout that adsp_coreaudio_host_leaf_s.als
+;;; spells out, and those of adsp_coreaudio.h. An object carries no C types, so the suite compares these tables with the
+;;; Alien-S source, and has a C compiler compare them with both of our headers and with <AudioToolbox/AudioToolbox.h>.
+
+(module apple.coreaudio_host_leaf_sdk
+  (import apple.coreaudio_host_sdk_constants :as values)
+  (import bridges.leaf_suite_helpers :only (map-l))
+  (export contract-source source-drift c-callees policy-names sdk-constants sdk-value)
+
+  ;; A C function: name, result type and comma-separated parameter types.
+  (type cfun (tuple str str str))
+  ;; A struct field: its C name, its name in the leaf's layout, its offset and its C type. A type that ends in "(*)" is a
+  ;; function pointer, with its parameters last.
+  (type field (tuple str str i64 str str))
+  ;; A struct: its C type, its name in the leaf, its size and its fields.
+  (type layout (tuple str str i64 (list field)))
+
+  ;; Export the single SDK table; its strict-only module also serves the native trace driver.
+  (def sdk-constants () -> (list (pair str i64)) (values/sdk-constants))
+  ;; Look up the same table for source checks and expected traces.
+  (def sdk-value ((name str)) -> i64 (values/sdk-value name))
+
+  ;; The C functions that the adapter calls and the SDK or the core defines, in the order of its extern-c forms.
+  (def- sdk-functions () -> (list cfun)
+    (let ((on-unit (lambda ((name str)) -> cfun (vec name "OSStatus" "AudioUnit"))))
+      (list (vec "AudioComponentFindNext" "AudioComponent" "AudioComponent, const AudioComponentDescription *")
+            (vec "AudioComponentInstanceNew" "OSStatus" "AudioComponent, AudioUnit *")
+            (on-unit "AudioComponentInstanceDispose") (on-unit "AudioUnitInitialize") (on-unit "AudioUnitUninitialize")
+            (on-unit "AudioOutputUnitStart") (on-unit "AudioOutputUnitStop")
+            (vec "AudioUnitSetProperty" "OSStatus" "AudioUnit, UInt32, UInt32, UInt32, const void *, UInt32")
+            (vec "AudioUnitGetProperty" "OSStatus" "AudioUnit, UInt32, UInt32, UInt32, void *, UInt32 *")
+            (vec "adsp_ca_render_callback" "int32_t" "struct adsp_ca_ctx *, uint32_t *, const struct adsp_ca_timestamp *, uint32_t, const struct adsp_ca_buffer_list *, struct adsp_ca_buffer_list *"))))
+
+  ;; The rest of its extern-c forms: the device module and the C library.
+  (def- other-functions () -> (list cfun)
+    (list (vec "adsp_s_cah_device_subtype" "int64_t" "") (vec "calloc" "void *" "size_t, size_t") (vec "free" "void" "void *")))
+
+  ;; The hidden policy leaves, as the policy driver calls them.
+  (def- policy-functions () -> (list cfun)
+    (list (vec "adsp_s_cah_pcm_format" "int64_t" "uint8_t *, int64_t, int64_t, int64_t")
+          (vec "adsp_s_cah_format_ok" "int64_t" "int64_t, int64_t, int64_t, int64_t")
+          (vec "adsp_s_cah_readback" "int64_t" "double, double, int64_t, int64_t, int64_t, int64_t, uint32_t *, uint32_t *")
+          (vec "adsp_s_cah_create_ok" "int64_t" "void *, void *, void *") (vec "adsp_s_cah_init_ok" "int64_t" "void *, void *")
+          (vec "adsp_s_cah_live" "int64_t" "int64_t") (vec "adsp_s_cah_stop_action" "int64_t" "void *, const int64_t *")
+          (vec "adsp_s_cah_cleanup_error" "int64_t" "int64_t, int64_t")))
+
+  ;; The SDK's callback type. The adapter passes on-render as a plain word, so nothing else compares the two.
+  (def- callback () -> cfun
+    (vec "AURenderCallback" "int32_t" "void *, uint32_t *, const AudioTimeStamp *, uint32_t, uint32_t, AudioBufferList *"))
+
+  ;; The SDK's structs. Some of the types behind these names are enums there, so only their sizes are compared.
+  (def- sdk-records () -> (list layout)
+    (let ((word (lambda ((c str) (leaf str) (off i64)) -> field (vec c leaf off "UInt32" ""))))
+      (list (vec "AudioStreamBasicDescription" "adspcastreamformat" 40
+                 (list (vec "mSampleRate" "msamplerate" 0 "Float64" "") (word "mFormatID" "mformatid" 8) (word "mFormatFlags" "mformatflags" 12)
+                       (word "mBytesPerPacket" "mbytesperpacket" 16) (word "mFramesPerPacket" "mframesperpacket" 20)
+                       (word "mBytesPerFrame" "mbytesperframe" 24) (word "mChannelsPerFrame" "mchannelsperframe" 28)
+                       (word "mBitsPerChannel" "mbitsperchannel" 32) (word "mReserved" "mreserved" 36)))
+            (vec "AudioComponentDescription" "adspcacomponent" 20
+                 (list (word "componentType" "type" 0) (word "componentSubType" "subtype" 4) (word "componentManufacturer" "manufacturer" 8)
+                       (word "componentFlags" "flags" 12) (word "componentFlagsMask" "flags_mask" 16)))
+            (vec "AURenderCallbackStruct" "adspcarendercallback" 16
+                 (list (vec "inputProc" "proc" 0 "UInt64" "") (vec "inputProcRefCon" "ref" 8 "UInt64" "")))
+            (vec "AudioTimeStamp" "adspcasdktime" 64
+                 (list (vec "mSampleTime" "sample_time" 0 "Float64" "") (vec "mHostTime" "host_time" 8 "UInt64" "")
+                       (vec "mRateScalar" "rate_scalar" 16 "Float64" "") (vec "mWordClockTime" "word_clock" 24 "UInt64" "")
+                       (vec "mSMPTETime" "smpte" 32 "char[24]" "") (word "mFlags" "flags" 56) (word "mReserved" "reserved" 60))))))
+
+  ;; The structs of adsp_coreaudio.h.
+  (def- own-records () -> (list layout)
+    (let ((op (lambda ((name str) (off i64)) -> field (vec name name off "int32_t (*)" "void *, void *"))))
+      (list (vec "struct adsp_ca_timestamp" "adsp_ca_timestamp" 16
+                 (list (vec "sample_time" "sample_time" 0 "double" "") (vec "flags" "flags" 8 "uint32_t" "")))
+            (vec "struct adsp_ca_buffer_list" "adsp_ca_buffer_list" 16
+                 (list (vec "num_buffers" "num_buffers" 0 "uint32_t" "") (vec "buffers" "buffers" 8 "struct adsp_ca_buffer *" "")))
+            (vec "struct adsp_ca_platform_ops" "adsp_ca_platform_ops" 32
+                 (list (vec "user" "user" 0 "void *" "")
+                       (vec "create_and_start" "create_and_start" 8 "int32_t (*)"
+                            "void *, struct adsp_ca_ctx *, uint32_t, uint32_t, uint32_t *, uint32_t *, void **")
+                       (op "stop_unit" 16) (op "dispose_unit" 24))))))
+
+  ;; Source-only prefixes: the SDK buffer array starts after 8 bytes, and the core speaker word is at 16.
+  (def- prefix-records () -> (list layout)
+    (list (vec "AudioBufferList prefix" "adspcasdkbuffers" 8
+               (list (vec "mNumberBuffers" "count" 0 "uint32_t" "") (vec "padding" "pad" 4 "uint32_t" "")))
+          (vec "struct adsp_ca_ctx prefix" "adspcactxhead" 20
+               (list (vec "gate" "gate" 0 "char[12]" "") (vec "h_max" "h_max" 12 "uint32_t" "")
+                     (vec "speaker_chans" "speaker_chans" 16 "uint32_t" "")))))
+
+  ;; One compile-time check. The name of what differs is part of the diagnostic.
+  (def- check ((what str) (condition str)) -> str
+    (cat "_Static_assert(" condition ", \"CoreAudio host contract: " what "\");\n"))
+
+  ;; The field of a null record, for unevaluated uses.
+  (def- member-of ((r layout) (f field)) -> str (cat "((" (at r 0) " *)0)->" (at f 0)))
+
+  ;; A field has the same offset in C and in the leaf's layout. Its type matches exactly in our own structs.
+  (def- field-check ((r layout) (exact bool) (f field)) -> str
+    (let ((off (str (at f 2))) (ty (cat "__typeof__(" (at f 3) (if (equal (at f 4) "") "" (cat "(" (at f 4) ")")) ")")))
+      (check (cat (at r 0) "." (at f 0))
+        (cat "offsetof(" (at r 0) ", " (at f 0) ") == " off " && " (at r 1) "_OFF_" (at f 1) " == " off " && "
+             (if exact (cat "_Generic(&" (member-of r f) ", " ty " *: 1, default: 0)")
+               (cat "sizeof(" (member-of r f) ") == sizeof(" ty ")"))))))
+
+  ;; Both sides agree on a record's size and on each of its fields.
+  (def- record-check ((exact bool) (r layout)) -> str
+    (cat (check (cat "sizeof " (at r 0)) (cat "sizeof(" (at r 0) ") == " (str (at r 2)) " && " (at r 1) "_SIZEOF == " (str (at r 2))))
+         (string-join (map-l (lambda ((f field)) -> str (field-check r exact f)) (at r 3)) "")))
+
+  ;; Spell the type of a pointer to a C function.
+  (def- fn-pointer ((f cfun)) -> str (cat (at f 1) " (*)(" (at f 2) ")"))
+
+  ;; Exact standard types, independent of the SDK aliases used in its own prototypes.
+  (def- sdk-type-checks () -> str
+    (cat (string-join
+           (map-l (lambda ((ty (pair str str))) -> str
+                    (check (car ty) (cat "_Generic((" (car ty) ")0, " (cdr ty) ": 1, default: 0)")))
+                  '(("OSStatus" . "int32_t") ("UInt32" . "uint32_t") ("AudioUnitRenderActionFlags" . "uint32_t")
+                    ("UInt64" . "uint64_t") ("Float64" . "double"))) "")
+         (string-join
+           (map-l (lambda ((ty str)) -> str
+                    (check ty (cat "_Generic((" ty ")0, __typeof__(* (" ty ")0) *: 1, default: 0) && sizeof(" ty ") == sizeof(void *)")))
+                  (list "AudioComponent" "AudioUnit")) "")
+         "typedef int32_t (*AdspFixedRender)(void *, uint32_t *, const AudioTimeStamp *, uint32_t, uint32_t, AudioBufferList *);\n"
+         (check "AURenderCallback fixed width" "_Generic((AURenderCallback)0, AdspFixedRender: 1, default: 0)")
+         (check "AURenderCallbackStruct.inputProc" "_Generic(((AURenderCallbackStruct *)0)->inputProc, AdspFixedRender: 1, default: 0)")
+         (check "AURenderCallbackStruct.inputProcRefCon" "_Generic(((AURenderCallbackStruct *)0)->inputProcRefCon, void *: 1, default: 0)")
+         (string-join
+           (map-l (lambda ((f (tuple str str str))) -> str
+                    (check (cat (at f 0) "." (at f 1))
+                      (cat "_Generic(((" (at f 0) " *)0)->" (at f 1) ", " (at f 2) ": 1, default: 0)")))
+                  (list (vec "AudioStreamBasicDescription" "mSampleRate" "double")
+                        (vec "AudioTimeStamp" "mSampleTime" "double") (vec "AudioTimeStamp" "mRateScalar" "double")
+                        (vec "AudioBufferList" "mNumberBuffers" "uint32_t")
+                        (vec "AudioBuffer" "mNumberChannels" "uint32_t") (vec "AudioBuffer" "mDataByteSize" "uint32_t")
+                        (vec "AudioBuffer" "mData" "void *"))) "")))
+
+  ;; A C file that checks our public header, the generated leaf header and the SDK against the tables above. Including both
+  ;; of our headers also makes the compiler compare the prototypes of the two exports. The SDK's buffers go to the core as
+  ;; they are, so AudioBuffer has to be struct adsp_ca_buffer.
+  (def contract-source () -> str
+    (cat "#include <AudioToolbox/AudioToolbox.h>\n#include <TargetConditionals.h>\n#include \"adsp_coreaudio.h\"\n"
+         "#include \"adsp_coreaudio_host_leaf_s.h\"\n"
+         (sdk-type-checks)
+         (string-join
+           (map-l (lambda ((c (pair str i64))) -> str
+                    (if (member (car c) '("kAudioUnitSubType_HALOutput" "kAudioUnitSubType_RemoteIO")) ""
+                      (check (car c) (cat "(uint32_t)" (car c) " == " (str (cdr c)) "u")))) (sdk-constants)) "")
+         "#if !TARGET_OS_IPHONE\n"
+         (check "kAudioUnitSubType_HALOutput" (cat "(uint32_t)kAudioUnitSubType_HALOutput == " (str (sdk-value "kAudioUnitSubType_HALOutput")) "u"))
+         "#endif\n#if TARGET_OS_IPHONE\n"
+         (check "kAudioUnitSubType_RemoteIO" (cat "(uint32_t)kAudioUnitSubType_RemoteIO == " (str (sdk-value "kAudioUnitSubType_RemoteIO")) "u"))
+         "#endif\n"
+         (check "sample time flag" "ADSP_CA_TS_SAMPLE_TIME_VALID == kAudioTimeStampSampleTimeValid")
+         (check "AURenderCallback" (cat "_Generic((AURenderCallback)0, " (fn-pointer (callback)) ": 1, default: 0)"))
+         (string-join
+           (map-l (lambda ((f cfun)) -> str (check (at f 0) (cat "_Generic(&" (at f 0) ", " (fn-pointer f) ": 1, default: 0)")))
+                  (append (sdk-functions) (policy-functions))) "")
+         (string-join (map-l (lambda ((r layout)) -> str (record-check nil r)) (sdk-records)) "")
+         (string-join (map-l (lambda ((r layout)) -> str (record-check t r)) (own-records)) "")
+         (check "AudioBufferList" "offsetof(AudioBufferList, mNumberBuffers) == 0 && adspcasdkbuffers_OFF_count == 0 && adspcasdkbuffers_SIZEOF == 8 && offsetof(AudioBufferList, mBuffers) == 8")
+         (check "AudioBuffer" (cat "sizeof(AudioBuffer) == sizeof(struct adsp_ca_buffer) && offsetof(AudioBuffer, mNumberChannels) == offsetof(struct adsp_ca_buffer, num_channels)"
+                                   " && offsetof(AudioBuffer, mDataByteSize) == offsetof(struct adsp_ca_buffer, data_byte_size)"
+                                   " && offsetof(AudioBuffer, mData) == offsetof(struct adsp_ca_buffer, data)"))
+         (check "stream context" "offsetof(struct adsp_ca_ctx, speaker_chans) == 16 && adspcactxhead_OFF_speaker_chans == 16 && adspcactxhead_SIZEOF == 20 && _Generic(((struct adsp_ca_ctx *)0)->speaker_chans, uint32_t: 1, default: 0)")))
+
+  ;; Names of a list of functions.
+  (def- names ((fs (list cfun))) -> (list str) (map-l (lambda ((f cfun)) -> str (at f 0)) fs))
+  ;; What the leaf object leaves undefined, and what it defines hidden.
+  (def c-callees () -> (list str) (names (append (sdk-functions) (other-functions))))
+  (def policy-names () -> (list str) (names (policy-functions)))
+
+  ;; The Alien-S type that has to stand for a C type.
+  (def- alien-type ((c str)) -> any
+    (case c
+      ("void" 'void) ("OSStatus" 'i32) ("int32_t" 'i32) ("UInt32" 'u32) ("uint32_t" 'u32) ("int64_t" 'i64) ("size_t" 'u64) ("UInt64" 'u64)
+      ("Float64" 'f64) ("double" 'f64) ("char[24]" '(array u8 24)) ("char[12]" '(array u8 12)) ("const void *" '(ptr void)) ("void **" '(ptr u64 mut))
+      ("UInt32 *" '(ptr u32 mut)) ("uint32_t *" '(ptr u32 mut)) ("AudioUnitRenderActionFlags *" '(ptr u32 mut)) ("AudioUnit *" '(ptr c-ptr mut))
+      ("const AudioComponentDescription *" '(ptr AdspCaComponent)) ("const AudioTimeStamp *" '(ptr AdspCaSdkTime))
+      ("AudioBufferList *" '(ptr AdspCaSdkBuffers mut)) ("const struct adsp_ca_timestamp *" '(ptr adsp_ca_timestamp))
+      ("struct adsp_ca_buffer_list *" '(ptr adsp_ca_buffer_list mut)) (t 'c-ptr)))
+
+  ;; Alien-S types of comma-separated C types.
+  (def- param-types ((params str)) -> any
+    (if (equal params "") nil
+      (let ((end (string-find params ", " 0)))
+        (if (fx< end 0) (list (alien-type params))
+          (cons (alien-type (sub params 0 end)) (param-types (sub params (fx+ end 2) (len params))))))))
+
+  ;; Drop the parameter names of a c-fn type.
+  (def- shape ((ty any)) -> any
+    (if (and (pairp ty) (eq (car ty) 'c-fn)) (list 'c-fn (shapes (nth 1 ty)) '-> (nth 3 ty)) ty))
+
+  ;; Types of a list of (name type) pairs.
+  (def- shapes ((params any)) -> any (if (null params) nil (cons (shape (nth 1 (car params))) (shapes (cdr params)))))
+
+  ;; The (name parameters result) rows of a module's extern-c forms, and of its on-render.
+  (def- function-rows ((forms any)) -> any
+    (cond ((null forms) nil)
+          ((not (pairp (car forms))) (function-rows (cdr forms)))
+          ((eq (car (car forms)) 'extern-c)
+           (let ((f (car forms))) (cons (list (nth 5 f) (shapes (nth 2 f)) (nth 4 f)) (function-rows (cdr forms)))))
+          ((and (eq (car (car forms)) 'def-) (eq (nth 1 (car forms)) 'on-render))
+           (let ((f (car forms))) (cons (list "AURenderCallback" (shapes (nth 2 f)) (nth 4 f)) (function-rows (cdr forms)))))
+          (t (function-rows (cdr forms)))))
+
+  ;; The (name type) rows of one struct-layout. The reader puts names in lower case.
+  (def- layout-rows ((forms any) (name str)) -> any
+    (cond ((null forms) nil)
+          ((and (pairp (car forms)) (eq (car (car forms)) 'struct-layout) (equal (str (nth 1 (car forms))) name))
+           (field-rows (cdr (cdr (car forms)))))
+          (t (layout-rows (cdr forms) name))))
+
+  ;; Name and type of each field.
+  (def- field-rows ((fields any)) -> any
+    (if (null fields) nil (cons (list (str (car (car fields))) (shape (nth 1 (car fields)))) (field-rows (cdr fields)))))
+
+  ;; The rows that a list of C functions asks for.
+  (def- want-functions ((fs (list cfun))) -> any
+    (if (null fs) nil (cons (list (at (car fs) 0) (param-types (at (car fs) 2)) (alien-type (at (car fs) 1))) (want-functions (cdr fs)))))
+
+  ;; The rows that a list of C fields asks for.
+  (def- want-fields ((fs (list field))) -> any
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (cons (list (at f 1) (if (equal (at f 4) "") (alien-type (at f 3)) (list 'c-fn (param-types (at f 4)) '-> 'i32))) (want-fields (cdr fs))))))
+
+  ;; Literal-bearing forms, in source order. Compare their values, not just the runtime trace.
+  (def- constant-rows ((forms any)) -> any
+    (if (not (pairp forms)) nil
+      (let* ((op (car forms))
+             (row (cond ((and (eq op 'field-put!) (member (nth 1 forms) '(adspcastreamformat adspcacomponent))
+                              (member (nth 2 forms) '(mformatid mformatflags type subtype manufacturer)))
+                         (list op (nth 1 forms) (nth 2 forms) (car (reverse forms))))
+                        ((and (member op '(set-property get-property)) (eq (nth 1 forms) 'unit))
+                         (list op (nth 2 forms) (nth 3 forms) (nth 4 forms)))
+                        ((and (eq op 'call-leaf) (eq (nth 1 forms) 'read-format)) (list op 'read-format (nth 3 forms)))
+                        ((and (member op '(= !=)) (pairp (nth 1 forms))
+                              (member (car (nth 1 forms)) '(set-property get-property initialize-unit uninitialize-unit start-unit stop-unit dispose-unit)))
+                         (list op (car (nth 1 forms)) (nth 2 forms)))
+                        ((and (eq op '=) (pairp (nth 1 forms)) (eq (car (nth 1 forms)) 'bit-and)) forms)
+                        (t nil))))
+        (append (if row (list row) nil) (append (constant-rows (car forms)) (constant-rows (cdr forms)))))))
+
+  ;; Every SDK literal actually used by the host. Packing combines three flags; validation needs two.
+  (def- want-constants () -> any
+    (let ((v sdk-value))
+      (list (list 'field-put! 'adspcastreamformat 'mformatid (v "kAudioFormatLinearPCM"))
+            (list 'field-put! 'adspcastreamformat 'mformatflags
+                  (fxor (v "kAudioFormatFlagIsFloat") (fxor (v "kAudioFormatFlagIsPacked") (v "kAudioFormatFlagIsNonInterleaved"))))
+            (list '= (list 'bit-and 'flags (fxor (v "kAudioFormatFlagIsFloat") (v "kAudioFormatFlagIsNonInterleaved")))
+                  (fxor (v "kAudioFormatFlagIsFloat") (v "kAudioFormatFlagIsNonInterleaved")))
+            (list '!= 'set-property (v "noErr"))
+            (list 'set-property (v "kAudioUnitProperty_StreamFormat") (v "kAudioUnitScope_Input") 0)
+            (list '!= 'set-property (v "noErr"))
+            (list 'set-property (v "kAudioUnitProperty_StreamFormat") (v "kAudioUnitScope_Output") 0)
+            (list '!= 'set-property (v "noErr"))
+            (list 'set-property (v "kAudioUnitProperty_MaximumFramesPerSlice") (v "kAudioUnitScope_Global") 0)
+            (list '!= 'set-property (v "noErr"))
+            (list 'set-property (v "kAudioUnitProperty_SetRenderCallback") (v "kAudioUnitScope_Input") 0)
+            (list '= 'initialize-unit (v "noErr"))
+            (list 'get-property (v "kAudioUnitProperty_StreamFormat") 'scope 0)
+            (list 'call-leaf 'read-format (v "kAudioUnitScope_Input"))
+            (list '!= 'get-property (v "noErr"))
+            (list 'get-property (v "kAudioUnitProperty_MaximumFramesPerSlice") (v "kAudioUnitScope_Global") 0)
+            (list 'call-leaf 'read-format (v "kAudioUnitScope_Output"))
+            (list '!= 'start-unit (v "noErr"))
+            (list '!= 'stop-unit (v "noErr"))
+            (list '= 'uninitialize-unit (v "noErr"))
+            (list '= 'dispose-unit (v "noErr"))
+            (list 'field-put! 'adspcacomponent 'type (v "kAudioUnitType_Output"))
+            (list 'field-put! 'adspcacomponent 'subtype (list 'if '(!= live 0) '(device-subtype) (v "kAudioUnitSubType_GenericOutput")))
+            (list 'field-put! 'adspcacomponent 'manufacturer (v "kAudioUnitManufacturer_Apple")))))
+
+  ;; Device modules must return their own SDK subtype, even if a trace oracle drifts with them.
+  (def- device-row ((platform str) (source str) (name str)) -> any
+    (list platform (list (list 'def 'adsp_s_cah_device_subtype nil '-> 'i64 (list 'return (sdk-value name)))) (parse-lisp source)))
+
+  ;; First difference across all three shipped leaf sources and the independent SDK tables, or "".
+  (def source-drift ((source str) (macos str) (ios str)) -> str
+    (let ((forms (parse-lisp source)))
+      (first-drift
+        (append (list (list "SDK literals" (want-constants) (constant-rows forms))
+                      (device-row "macos" macos "kAudioUnitSubType_HALOutput") (device-row "ios" ios "kAudioUnitSubType_RemoteIO")
+                      (list "functions" (want-functions (append (sdk-functions) (append (other-functions) (list (callback))))) (function-rows forms)))
+                (record-rows (append (sdk-records) (append (own-records) (prefix-records))) forms)))))
+
+  ;; Wanted and declared fields of each record.
+  (def- record-rows ((rs (list layout)) (forms any)) -> any
+    (if (null rs) nil (cons (list (at (car rs) 1) (want-fields (at (car rs) 3)) (layout-rows forms (at (car rs) 1))) (record-rows (cdr rs) forms))))
+
+  ;; Name the first pair of tables that differ, with both of them.
+  (def- first-drift ((rows any)) -> str
+    (cond ((null rows) "")
+          ((equal (nth 1 (car rows)) (nth 2 (car rows))) (first-drift (cdr rows)))
+          (t (cat (nth 0 (car rows)) ": expected " (str (nth 1 (car rows))) "\ngot " (str (nth 2 (car rows)))))))
+)

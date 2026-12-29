@@ -65,7 +65,6 @@
           (leaf "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
           (alien-job root tmp target "ext/audio_rt/linux/adsp_rt_interpose_s.als" "adsp_rt_interpose_s.o" (interposer-flags))
           (leaf "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln" "adsp_oboe_host_leaf_s" nil)
-          (leaf "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln" "adsp_coreaudio_host_leaf_s" (list fp))
           (leaf "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln" "adsp_aaudio_host_leaf_s" nil)
           (alien-job root tmp target atomics "audio_bridge_atomic.o" atomic-flags)
           (alien-job root tmp target atomics "audio_bridge_atomic_tsan.o" (append atomic-flags (list "--tsan-atomics")))))))

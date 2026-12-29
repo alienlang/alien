@@ -1,0 +1,223 @@
+;;; A fake AudioToolbox for the CoreAudio host adapter. Each process runs one scenario: it calls the adapter through
+;;; its public C ABI and prints every SDK call with its arguments, then every result.
+
+(module apple.coreaudio_host_sdk_driver
+  (export run-scenario)
+  (import bridges.leaf_abi :as abi)
+  (import driver_common :only (memory-api))
+  (import apple.coreaudio_host_sdk_constants :only (sdk-value))
+
+  (memory-api c-calloc c-free)
+  (extern-c c-abort "abort" () -> void)
+  (abi/leaf c-ops-init "adsp_ca_apple_ops_init" ((ops c-ptr) (host c-ptr) (manual i32)) -> i32)
+  (abi/leaf c-ops-destroy "adsp_ca_apple_ops_destroy" ((host c-ptr)) -> void)
+
+  ;; The scenario's name and its zeroed memory: the operations at 0, the host state at 32, the outputs of create at 40
+  ;; (unit), 48 (rate) and 52 (slice), the stream context at 64, the installed callback at 96, a timestamp at 128, a
+  ;; buffer list at 192, action flags at 240, the client format at 256, the slice at 296 and heap memory at 320.
+  (struct Fixture (scenario str) (arena int))
+
+  ;; The SDK callbacks share the fixture.
+  (def- fixture () -> Fixture !ffi (ffi-state-get))
+  (def- at-off ((off i64)) -> int !ffi (ffi-ptr-add (fixture-arena (fixture)) off))
+  (def- scenario-p ((name str)) -> bool !ffi (equal (fixture-scenario (fixture)) name))
+
+  ;; Opaque handles are addresses in the arena that nothing reads.
+  (def- unit () -> int !ffi (at-off 112))
+  (def- component () -> int !ffi (at-off 120))
+
+  ;; Stop at the first unexpected pointer.
+  (def- require ((ok bool)) -> i64 !ffi (if ok 0 (progn (c-abort) 1)))
+
+  ;; Print one token of the trace.
+  (def- trace ((text str)) -> i64 !io (progn (write-stdout (cat text " ")) 0))
+
+  ;; Fail a call in the scenario that is named after it, or both a query and the cleanup after it. SDK errors may have
+  ;; either sign.
+  (def- status ((name str)) -> i64 !ffi
+    (cond ((and (scenario-p "failed-cleanup") (or (equal name "get-14-0") (equal name "dispose-error"))) -50)
+          ((scenario-p name) (if (equal name "dispose-error") -50 7))
+          (t 0)))
+
+  ;; Consecutive u32 fields from offset off up to end.
+  (def- words ((p int) (off i64) (end i64)) -> str !ffi
+    (if (fx= off end) "" (cat "/" (str (ffi-read-u32 p off)) (words p (fx+ off 4) end))))
+
+  ;; Look a component up by its description.
+  (def- find-next ((after int) (desc int)) -> int (!io !ffi)
+    (require (= after 0))
+    (trace (cat "find" (words desc 0 20)))
+    (if (scenario-p "no-component") (ffi-null-ptr) (component)))
+
+  ;; A failed creation may return a unit, and a successful one none.
+  (def- new-instance ((comp int) (out int)) -> i64 (!io !ffi)
+    (require (and (= comp (component)) (= (ffi-read-ptr out 0) 0)))
+    (trace "new")
+    (ffi-write-ptr out 0 (if (scenario-p "no-unit") (ffi-null-ptr) (unit)))
+    (status "new-error"))
+
+  ;; Calls that take only the unit.
+  (defmacro define-unit-call (fn c-name label)
+    `(progn
+       (def- ,fn ((u int)) -> i64 (!io !ffi)
+         (require (= u (unit)))
+         (trace ,label)
+         (status ,(cat label "-error")))
+       (export-c ,c-name ,fn ((u c-ptr)) -> i32 :on-error -10000)))
+
+  (define-unit-call dispose-instance "AudioComponentInstanceDispose" "dispose")
+  (define-unit-call initialize "AudioUnitInitialize" "init")
+  (define-unit-call uninitialize "AudioUnitUninitialize" "uninit")
+  (define-unit-call start "AudioOutputUnitStart" "start")
+  (define-unit-call stop "AudioOutputUnitStop" "stop")
+
+  ;; Name a property by id and scope.
+  (def- property ((verb str) (id i64) (scope i64) (element i64) (size i64)) -> str
+    (cat verb "=" (str id) "/" (str scope) "/" (str element) "/" (str size)))
+
+  ;; Record a property and keep its value. The callback has to come with the stream context.
+  (def- set-property ((u int) (id i64) (scope i64) (element i64) (data int) (size i64)) -> i64 (!io !ffi)
+    (require (= u (unit)))
+    (trace (cat (property "set" id scope element size) ":"
+                (cond ((fx= id (sdk-value "kAudioUnitProperty_StreamFormat")) (cat (str (ffi-read-f64 data 0)) (words data 8 40)))
+                      ((fx= id (sdk-value "kAudioUnitProperty_MaximumFramesPerSlice")) (str (ffi-read-u32 data 0)))
+                      (t (if (and (not (= (ffi-read-ptr data 0) 0)) (= (ffi-read-ptr data 8) (at-off 64))) "callback" "?")))))
+    (ffi-memcpy (at-off (cond ((fx= id (sdk-value "kAudioUnitProperty_StreamFormat")) 256)
+                             ((fx= id (sdk-value "kAudioUnitProperty_MaximumFramesPerSlice")) 296) (t 96))) data size)
+    (status (cat "set-" (str id) "-" (str scope))))
+
+  ;; What a unit grants: its own format and slice, except in the scenarios that change one of them. Scope 2 is the
+  ;; device's side. The destination has to be zeroed.
+  (def- get-property ((u int) (id i64) (scope i64) (element i64) (data int) (size int)) -> i64 (!io !ffi)
+    (let ((n (ffi-read-u32 size 0)))
+      (require (and (= u (unit)) (equal (words data 0 n) (if (fx= id (sdk-value "kAudioUnitProperty_StreamFormat")) "/0/0/0/0/0/0/0/0/0/0" "/0"))))
+      (trace (property "get" id scope element n))
+      (ffi-memcpy data (at-off (if (fx= id (sdk-value "kAudioUnitProperty_StreamFormat")) 256 296)) n)
+      (let ((slice (fx= id (sdk-value "kAudioUnitProperty_MaximumFramesPerSlice")))
+            (input (fx= scope (sdk-value "kAudioUnitScope_Input"))) (output (fx= scope (sdk-value "kAudioUnitScope_Output"))))
+        (cond ((and slice (scenario-p "larger-slice")) (ffi-write-i32 data 0 257))
+              ((and slice (scenario-p "smaller-slice")) (ffi-write-i32 data 0 128))
+              (slice nil)
+              ((and output (or (scenario-p "device-rate") (scenario-p "get-8-2"))) (ffi-write-f64 data 0 44100.0))
+              ((and input (scenario-p "client-rate")) (ffi-write-f64 data 0 44100.0))
+              ((and input (scenario-p "client-flags"))
+               (ffi-write-i32 data 12 (fxor (sdk-value "kAudioFormatFlagIsFloat") (sdk-value "kAudioFormatFlagIsPacked"))))
+              ((and input (scenario-p "client-channels")) (ffi-write-i32 data 28 1))
+              ((and input (scenario-p "client-width")) (ffi-write-i32 data 32 16))))
+      (status (cat "get-" (str id) "-" (str scope)))))
+
+  ;; The core's callback. It sees its own layouts, and what it writes to the flags has to reach the SDK.
+  (def- core-render ((ctx int) (flags int) (ts int) (frames i64) (in-opt int) (buffers int)) -> i64 (!io !ffi)
+    (require (and (= ctx (at-off 64)) (= in-opt 0)))
+    (let ((descriptors (ffi-read-ptr buffers 8)))
+      (trace (cat "render=" (str (ffi-read-u32 flags 0)) "/" (str (ffi-read-f64 ts 0)) (words ts 8 12) "/" (str frames)
+                  (words buffers 0 4) "/" (cond ((= descriptors 0) "none") ((= descriptors (at-off 200)) "list") (t "?")))))
+    (ffi-write-i32 flags 0 16)
+    -10863)
+
+  ;; Heap calls of an adapter that is built with these names instead of calloc and free.
+  (def- fake-calloc ((n int) (size int)) -> int (!io !ffi)
+    (trace (cat "calloc=" (str n) "/" (str size)))
+    (if (scenario-p "no-memory") (ffi-null-ptr) (at-off 320)))
+  (def- fake-free ((p int)) -> i64 (!io !ffi) (trace (if (= p (at-off 320)) "free" "?")))
+
+  (export-c "AudioComponentFindNext" find-next ((after c-ptr) (desc c-ptr)) -> c-ptr)
+  (export-c "AudioComponentInstanceNew" new-instance ((comp c-ptr) (out c-ptr)) -> i32 :on-error -10000)
+  (export-c "AudioUnitSetProperty" set-property ((u c-ptr) (id u32) (scope u32) (element u32) (data c-ptr) (size u32)) -> i32 :on-error -10000)
+  (export-c "AudioUnitGetProperty" get-property ((u c-ptr) (id u32) (scope u32) (element u32) (data c-ptr) (size c-ptr)) -> i32 :on-error -10000)
+  (export-c "adsp_ca_render_callback" core-render ((ctx c-ptr) (flags c-ptr) (ts c-ptr) (frames u32) (in-opt c-ptr) (buffers c-ptr)) -> i32
+    :on-error -10000)
+  (export-c "adsp_test_calloc" fake-calloc ((n u64) (size u64)) -> c-ptr)
+  (export-c "adsp_test_free" fake-free ((p c-ptr)) -> void)
+
+  ;; Call the installed callback with the SDK's signature, and show its result and the flags that it leaves.
+  (def- render ((flags int) (ts int) (buffers int)) -> i64 (!io !ffi)
+    (ffi-write-i32 (at-off 240) 0 5)
+    (let ((rc (abi/call (c-fn (c-ptr c-ptr c-ptr u32 u32 c-ptr) -> i32) (ffi-read-ptr (at-off 96) 0) (ffi-read-ptr (at-off 96) 8)
+                flags ts 3 64 buffers)))
+      (trace (cat "-> " (str rc) (words (at-off 240) 0 4)))))
+
+  ;; Render once with everything the SDK can pass and once with nothing.
+  (def- render-both () -> i64 (!io !ffi)
+    (ffi-write-f64 (at-off 128) 0 1234.5)
+    (ffi-write-i32 (at-off 128) 56 (fxor (sdk-value "kAudioTimeStampSampleTimeValid") 2))
+    (ffi-write-i32 (at-off 192) 0 2)
+    (render (at-off 240) (at-off 128) (at-off 192))
+    (render (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr)))
+
+  ;; Call create with the outputs set to 9, and show what it returns and leaves in them.
+  (def- create ((user int) (ctx int) (rate int) (slice int) (out int)) -> i64 (!io !ffi)
+    (ffi-write-ptr (at-off 40) 0 (component))
+    (ffi-write-i32 (at-off 48) 0 9)
+    (ffi-write-i32 (at-off 52) 0 9)
+    (let* ((rc (abi/call (c-fn (c-ptr c-ptr u32 u32 c-ptr c-ptr c-ptr) -> i32) (ffi-read-ptr (at-off 8) 0) user ctx 48000 256 rate slice out))
+           (handle (ffi-read-ptr (at-off 40) 0)))
+      (trace (cat "=> " (str rc) " " (cond ((= handle 0) "none") ((= handle (unit)) "unit") ((= handle (component)) "kept") (t "?"))
+                  (words (at-off 48) 0 8)))
+      rc))
+
+  ;; Call stop (at 16) or dispose (at 24), and show the result.
+  (def- unit-op ((off i64) (user int) (handle int)) -> i64 (!io !ffi)
+    (trace (cat "=> " (str (abi/call (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr (at-off off) 0) user handle)))))
+
+  ;; Fill the operations table and the host state with a value that setup has to replace, and call it.
+  (def- setup ((ops int) (host int) (manual i64)) -> i64 (!io !ffi)
+    (ffi-memset (at-off 0) 165 40)
+    (let ((rc (c-ops-init ops host manual)))
+      (if (fx= rc 0) (require (= (ffi-read-ptr (at-off 0) 0) (ffi-read-ptr (at-off 32) 0)))
+        (require (equal (words (at-off 0) 0 40) (words-of 10))))
+      rc))
+
+  ;; The untouched value of n words.
+  (def- words-of ((n i64)) -> str (if (fx= n 0) "" (cat "/2779096485" (words-of (fx- n 1)))))
+
+  ;; Setup without a table or a place for the host state, then the output mode that every kind of flag selects.
+  (def- run-setup () -> i64 (!io !ffi)
+    (trace (cat "=> " (str (setup (ffi-null-ptr) (at-off 32) 0)) " " (str (setup (at-off 0) (ffi-null-ptr) 0))))
+    (run-modes (list 0 1 -1 2147483647 -2147483648)))
+
+  ;; The first word of the host state is 1 for live output.
+  (def- run-modes ((modes (list i64))) -> i64 (!io !ffi)
+    (if (null modes) 0
+      (let* ((rc (setup (at-off 0) (at-off 32) (car modes))) (host (ffi-read-ptr (at-off 32) 0)))
+        (trace (cat "=> " (str rc) " " (str (ffi-read-i64 host 0))))
+        (c-ops-destroy host)
+        (run-modes (cdr modes)))))
+
+  ;; Creation without one of its required pointers, and without the optional ones.
+  (def- run-arguments ((user int) (ctx int)) -> i64 (!io !ffi)
+    (create (ffi-null-ptr) ctx (at-off 48) (at-off 52) (at-off 40))
+    (create user (ffi-null-ptr) (at-off 48) (at-off 52) (at-off 40))
+    (create user ctx (at-off 48) (at-off 52) (ffi-null-ptr))
+    (create user ctx (ffi-null-ptr) (ffi-null-ptr) (at-off 40))
+    (unit-op 16 user (ffi-null-ptr))
+    (unit-op 16 (ffi-null-ptr) (unit))
+    (unit-op 24 user (ffi-null-ptr)))
+
+  ;; One stream from creation to disposal.
+  (def- run-stream ((user int) (ctx int)) -> i64 (!io !ffi)
+    (if (fx= (create user ctx (at-off 48) (at-off 52) (at-off 40)) 0)
+      (progn (render-both) (unit-op 16 user (unit)) (unit-op 24 user (unit)))
+      0))
+
+  ;; Run one scenario over a stereo stream context.
+  (def- run ((manual i64)) -> i64 (!io !ffi)
+    (ffi-write-i32 (at-off 64) 16 2)
+    (cond ((scenario-p "setup") (run-setup))
+          ((not (fx= (setup (at-off 0) (at-off 32) manual) 0)) (trace "no setup"))
+          (t (let ((user (ffi-read-ptr (at-off 32) 0)))
+               (if (scenario-p "arguments") (run-arguments user (at-off 64)) (run-stream user (at-off 64)))
+               (c-ops-destroy user)))))
+
+  ;; Run scenario `name` for live or manual output in its own arena.
+  (def run-scenario ((name str) (mode str)) -> i64 (!io !ffi)
+    (let ((arena (c-calloc 1 352)))
+      (if (= arena 0) 1
+        (progn
+          (ffi-state-set (make-fixture name arena))
+          (run (if (equal mode "live") 0 1))
+          (print "")
+          (ffi-state-set nil)
+          (c-free arena)
+          0))))
+)

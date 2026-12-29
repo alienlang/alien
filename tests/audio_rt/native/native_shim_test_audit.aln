@@ -269,8 +269,8 @@
           (check (equal miss "") (cat "missing GLOBAL HIDDEN symbol in " obj ": " miss))))
       1))
 
-  ;; Audit both host objects and verify hidden visibility for the duplex dimension packer.
-  (def audit-host-policy-vis ((aa-host str) (ca-host str) (aa-duplex str)) -> i64 (!io !fs-ro !exec)
+  ;; Audit the AAudio host object and verify hidden visibility for the duplex dimension packer.
+  (def audit-host-policy-vis ((aa-host str) (aa-duplex str)) -> i64 (!io !fs-ro !exec)
     (if-some (re (find-readelf))
       (let ((rule "undefined or non-HIDDEN external symbol"))
         (if (fx= 0 (total (list
@@ -278,11 +278,8 @@
                      (audit-hidden re aa-host rule first-invalid-external
                        (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
                              "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
-                     (audit-hidden re ca-host rule first-invalid-external
-                       (list "adsp_s_cah_pcm_format" "adsp_s_cah_format_ok" "adsp_s_cah_readback" "adsp_s_cah_create_ok"
-                             "adsp_s_cah_init_ok" "adsp_s_cah_live" "adsp_s_cah_stop_action" "adsp_s_cah_cleanup_error"))
                      (audit-hidden re aa-duplex "" (lambda ((_lines (list str))) -> str "") (list "adsp_s_aa_duplex_dims")))))
-          (pass "host policy leaves: 14 defined GLOBAL HIDDEN, 0 undefined or non-HIDDEN external symbols; duplex packer GLOBAL HIDDEN")
+          (pass "host policy leaves: 6 defined GLOBAL HIDDEN, 0 undefined or non-HIDDEN external symbols; duplex packer GLOBAL HIDDEN")
           1))
       (skip "(host policy hidden vis): readelf not found")))
 

@@ -2,7 +2,7 @@
 ;;; relocation audits on hosts without Apple tools (not a suite itself).
 
 (module apple.macho_audit
-  (export macho-undefined macho-exports macho-leaf-audit macho-linked-leaf-audit macho-imports-audit)
+  (export macho-undefined macho-exports macho-globals macho-leaf-audit macho-linked-leaf-audit macho-imports-audit)
 
   (import str :as s)
 
@@ -63,6 +63,18 @@
   ;; External names the object at `path` defines (N_SECT with N_EXT).
   (def macho-exports ((path str)) -> (list str) !fs-ro
     (names-with (symbols (read-object path)) 15 15 nil))
+
+  ;; Every external name of the object at `path` without its underscore, as "UND name", "HIDDEN name" (N_PEXT) or
+  ;; "DEFAULT name".
+  (def macho-globals ((path str)) -> (list str) !fs-ro (global-rows (symbols (read-object path))))
+
+  ;; Tag the rows that have N_EXT.
+  (def- global-rows ((rows (list (vec any)))) -> (list str)
+    (cond ((null rows) nil)
+          ((= (fxand (at (car rows) 1) 1) 0) (global-rows (cdr rows)))
+          (t (let ((name (at (car rows) 0)) (kind (at (car rows) 1)))
+               (cons (cat (cond ((= (fxand kind 14) 0) "UND ") ((= (fxand kind 16) 0) "DEFAULT ") (t "HIDDEN ")) (sub name 1 (len name)))
+                     (global-rows (cdr rows)))))))
 
   ;; First problem in one section's relocations, or "". A leaf may only branch (BRANCH26) or address
   ;; a constant (PAGE21, PAGEOFF12), always through a symbol the same object defines or a branch to an import.

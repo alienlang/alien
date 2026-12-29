@@ -474,19 +474,22 @@ timings are development measurements of a test tool.
   admission, silencing and bus assembly. C keeps allocation, gate entry and exit, both FIFOs, and the capture
   and kernel calls.
 
-  Compile [`adsp_coreaudio_host_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln)
-  for the matching Apple target. This command builds the macOS arm64 leaf.
+  The Apple SDK adapter has no C file. It is
+  [`adsp_coreaudio_host_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.als), which calls the AudioToolbox
+  C functions and so needs `--allow-extern-c`, and one small module that names the platform's output component:
+  `adsp_coreaudio_macos_leaf_s.als`, or `adsp_coreaudio_ios_leaf_s.als` for iOS and its Simulator. This builds the
+  macOS arm64 objects:
 
   ```sh
-  build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
-    --target aarch64-apple-darwin --minos 14.0 \
-    --file ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln \
-    --emit-header adsp_coreaudio_host_leaf_s.h --out-obj adsp_coreaudio_host_leaf_s.o
+  for leaf in adsp_coreaudio_host_leaf_s adsp_coreaudio_macos_leaf_s; do
+    build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir \
+      --target aarch64-apple-darwin --minos 14.0 --file ext/audio_rt/apple/$leaf.als --out-obj $leaf.o
+  done
   ```
 
-  For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with
-  `--minos 17.0`. Put the generated header on the include path and link the leaf object with
-  `adsp_coreaudio_host.c`.
+  For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with `--minos 17.0`. Link both
+  objects with the CoreAudio core and AudioToolbox. The adapter exports `adsp_ca_apple_ops_init` and
+  `adsp_ca_apple_ops_destroy` with default visibility, as `adsp_coreaudio.h` declares them.
   The host validates readback before starting the unit. The restart manager checks the returned
   status, sample rate and maximum slice after `create_and_start` and before opening the gate.
 

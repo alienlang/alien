@@ -1,308 +1,277 @@
 #!/usr/bin/env -S alien-run --lib-dir lib
-;;; Native parity with the former CoreAudio host policy and semantic mutation checks.
+;;; Check the Apple CoreAudio host adapter, which is one Typed Alien-S object without a C file and a small object for each
+;;; platform. They run against a fake SDK, the policy leaves against their old C predicates, and the declarations against
+;;; adsp_coreaudio.h and <AudioToolbox/AudioToolbox.h>.
 
 (import sh :as sh)
 (import str :as s)
 (import bridges.leaf_abi_build :as probe)
-(import audio_rt_pool_helpers :only (SubJob SubRes Out out-of job pool-run pool-check))
-(import bridges.leaf_suite_helpers :only (map-l))
+(import bridges.leaf_suite_helpers :only (map-l plant! cmd-must alien-s-cmd minos host-target each))
+(import apple.apple_sdk_stub :only (write-apple-stub))
+(import apple.macho_audit :only (macho-globals))
+(import apple.coreaudio_host_leaf_sdk :only (contract-source source-drift c-callees policy-names sdk-value))
+(import apple.coreaudio_host_leaf_faults :only (fault scenario scenarios policy-faults behavior-faults device-faults contract-faults symbol-faults))
 
-;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
-(def- plant ((source str) (before str) (after str)) -> str
-  (let ((pos (string-find source before 0)))
-    (if (or (< pos 0) (>= (string-find source before (+ pos (len before))) 0))
-      (error (cat "mutant anchor must occur once " before))
-      (s/replace-all source before after))))
+;; What every step needs: the checkout, a private directory, the C compiler and the host target.
+(struct Suite (root str) (tmp str) (cc str) (host str))
 
-;; Every mutant must compile, pass strict IR verification, and disagree at the C ABI.
-(def- mutations () -> (list (vec str))
-  (list (vec "requested packing" "mFormatFlags dst 0 41" "mFormatFlags dst 0 33")
-        (vec "effective channels" "(= channels speakers)" "(>= channels speakers)")
-        (vec "effective width" "(= bits 32)" "(>= bits 32)")
-        (vec "non-interleaved flag" "(= (bit-and flags 33) 33)" "(= (bit-and flags 1) 1)")
-        (vec "device read success" "(and (= device_status 0)" "(and (>= 0 device_status)")
-        (vec "rate rounding" "(f64+ rate 0.5)" "(f64+ rate 0.0)")
-        (vec "slice ceiling" "(> frames max_frames)" "(>= frames max_frames)")
-        (vec "mismatch readback outputs" "(if (not (ptr-null? out_rate))"
-             "(if (or (!= rounded sample_rate) (> frames max_frames)) (return -12))\n      (if (not (ptr-null? out_rate))")
-        (vec "manual mode" "(= manual 0)" "(<= manual 0)")
-        (vec "missing host stop" "(if (ptr-null? live) (return 2))" "(if (ptr-null? live) (return 1))")
-        (vec "stop reads unit"
-             (cat "((unit c-ptr) (live (ptr i64))) -> i64\n"
-                  "  (if (= unit 0) (return 0))\n"
-                  "  (if (ptr-null? live) (return 2))\n"
-                  "  (return (if (= (ptr-load-i64 live 0) 0) 1 2)))")
-             (cat "((unit (ptr i64)) (live (ptr i64))) -> i64\n"
-                  "  (if (ptr-null? unit) (return 0))\n"
-                  "  (if (ptr-null? live) (return 2))\n"
-                  "  (return (if (= (ptr-load-i64 unit 0) 0) 1 2)))"))
-        (vec "dispose failure" "error -100" "error -11")))
+;; A file in the suite's directory, and a shipped module: "host", "macos" or "ios".
+(def- in-tmp ((c Suite) (name str)) -> str (sh/path-join (suite-tmp c) name))
+(def- module-path ((c Suite) (name str)) -> str (sh/path-join (suite-root c) (cat "ext/audio_rt/apple/adsp_coreaudio_" name "_leaf_s.als")))
 
-;; Require the command `argv` to have succeeded. The error says what `what` was, the tool, its exit code and its output.
-(def- check-run ((what str) (argv (list str)) (r Out)) -> i64
-  (if (= (at r 0) 0) 0
-    (error (cat what " failed: " (car argv) " exit " (str (at r 0)) "\n" (at r 1) (at r 2)))))
+;; Check the declarations and SDK literals of all three modules, not just the host's runtime trace.
+(def- drift ((c Suite) (text str)) -> str !fs-ro
+  (source-drift text (read-file (module-path c "macos")) (read-file (module-path c "ios"))))
 
-;; Run one build, verification or link command and stop if it fails.
-(def- run! ((what str) (argv (list str))) -> i64 (!io !exec)
-  (check-run what argv (sh/exec-cmd argv "")))
+;; Run a tool that has to succeed.
+(def- checked ((cmd (list str))) -> str !exec (cmd-must (cat (string-join cmd " ") "\n") cmd))
 
-;; Deployment-target flags for `target`.
-(def- target-extra ((target str)) -> (list str)
-  (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
-        ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0"))
-        (t nil)))
+;; Command that compiles a module, with the strict verifier when `flags` has it. That one also checks the finished object.
+(def- leaf-cmd ((c Suite) (flags (list str)) (target str) (src str) (obj str) (tail (list str))) -> (list str)
+  (alien-s-cmd (suite-root c)
+    (append (list "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2")
+            (append flags (if (s/ends-with target "-android") (list "--android-api" "29") (minos target))))
+    target src obj tail))
 
-;; Argv that builds `source` to `obj` on `target`, with its MIR and header. The real leaf and every mutant use it.
-(def- build-argv ((root str) (source str) (target str) (obj str)) -> (list str)
-  (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
-                "--ir-verify-bin" (sh/path-join root "build/alien-ir-verify") "--target" target
-                "--hidden" "--emit-struct-defs" "--emit-header" (sh/path-join (sh/dirname obj) "adsp_coreaudio_host_leaf_s.h")
-                "--emit-mir" (cat obj ".mir") "--file" source "--out-obj" obj)
-          (target-extra target)))
+;; Compile and verify a module.
+(def- compile-leaf ((c Suite) (target str) (src str) (obj str) (tail (list str))) -> str !exec
+  (progn (checked (leaf-cmd c (list "--verify-ir") target src obj tail)) obj))
 
-;; Argv that audits the MIR of `obj` against the object on `target`.
-(def- verify-argv ((root str) (target str) (obj str)) -> (list str)
-  (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
-                "--target" target "--air-file" (cat obj ".mir") "--obj-file" obj)
-          (target-extra target)))
+;; Compile the Alien driver and its register probes once. Replays only relink them.
+(def- compile-driver ((c Suite)) -> (list str) (!io !exec)
+  (let ((obj (in-tmp c "driver.o")) (root (suite-root c)))
+    (checked (append (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" (suite-host c)
+                           "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                           "--file" (sh/path-join root "tests/audio_rt/bridges/coreaudio_host_leaf_driver.aln") "--out-obj" obj)
+                     (minos (suite-host c))))
+    (cons obj (probe/build-probe root (suite-tmp c) (suite-cc c) "coreaudio_host"
+                (append (list "adsp_ca_apple_ops_init" "adsp_ca_apple_ops_destroy") (policy-names))))))
 
-;; Argv that links leaf `obj` to the native ABI caller `driver`.
-(def- link-argv ((cc str) (obj str) (bin str) (driver (list str))) -> (list str)
-  (append (list cc obj "-o" bin) driver))
+;; Link an adapter and a device module with the driver and return the program.
+(def- link ((c Suite) (adapter str) (device str) (driver (list str)) (bin str)) -> str !exec
+  (progn (checked (append (list (suite-cc c) adapter device "-o" bin) driver)) bin))
 
-;; Run stage `stage` of every item in one pool. A failure names the item and the stage.
-(def- (run-stage a) ((stage str) (name-of (fn (a) str)) (argv-of (fn (a) (list str))) (xs (list a)))
-    -> i64 (!io !fs-ro !exec !actors !try)
-  (pool-check (lambda ((x a)) -> SubJob (job (name-of x) (argv-of x) nil))
-              (lambda ((x a) (r Out)) -> i64 (check-run (cat (name-of x) ": " stage) (argv-of x) r))
-              xs))
+;; What the driver has to print for the policy corpus.
+(def- corpus () -> scenario #("policy" "" "14312 parity cases\n"))
 
-;; Compile the exact production source and audit its MIR against the object.
-(def- compile-leaf ((root str) (dir str) (source str) (target str)) -> str (!io !exec)
-  (let ((obj (sh/path-join dir "leaf.o")))
-    (run! "leaf: build" (build-argv root source target obj))
-    (run! "leaf: verify" (verify-argv root target obj))
-    obj))
+;; First run whose exit status or output is wrong, as its name and what it printed, or "". A trap or a failed fixture
+;; assertion is a wrong status.
+(def- first-wrong ((bin str) (rows (list scenario))) -> str !exec
+  (if (null rows) ""
+    (let* ((row (car rows)) (corpus-p (equal (at row 1) ""))
+           (r (sh/exec-cmd (if corpus-p (list bin) (list bin (at row 0) (at row 1))) "")))
+      (if (and (fx= (at r 0) 0) (equal (at r 1) (at row 2))) (first-wrong bin (cdr rows))
+        (cat (at row 0) " " (at row 1) ": exit " (str (at r 0)) "\nexpected " (at row 2) "got " (at r 1) (at r 2))))))
 
-;; Name, C type and SDK offset of each AudioStreamBasicDescription field, as the driver reads them.
-(def- format-fields () -> (list (tuple str str i64))
-  (list (vec "msamplerate" "double" 0) (vec "mformatid" "uint32_t" 8) (vec "mformatflags" "uint32_t" 12)
-        (vec "mbytesperpacket" "uint32_t" 16) (vec "mframesperpacket" "uint32_t" 20)
-        (vec "mbytesperframe" "uint32_t" 24) (vec "mchannelsperframe" "uint32_t" 28)
-        (vec "mbitsperchannel" "uint32_t" 32) (vec "mreserved" "uint32_t" 36)))
+;; Global symbols of an ELF object as "visibility name", with UND for the visibility of an undefined one.
+(def- elf-globals ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((w (s/split-ws (car lines))) (rest (elf-globals (cdr lines))))
+      (if (and (fx= (len w) 8) (or (equal (nth 4 w) "GLOBAL") (equal (nth 4 w) "WEAK")))
+        (cons (cat (if (equal (nth 6 w) "UND") "UND" (nth 5 w)) " " (nth 7 w)) rest) rest))))
 
-;; Exact C prototypes behind the driver's extern-c declarations.
-(def- prototypes ((read-unit bool)) -> (list str)
-  (list "int64_t adsp_s_cah_pcm_format(uint8_t *dst_base, int64_t dst_len, int64_t rate, int64_t channels);"
-        "int64_t adsp_s_cah_format_ok(int64_t channels, int64_t bits, int64_t flags, int64_t speakers);"
-        (cat "int64_t adsp_s_cah_readback(double client_rate, double device_rate, int64_t device_status, "
-             "int64_t sample_rate, int64_t frames, int64_t max_frames, uint32_t *out_rate, uint32_t *out_frames);")
-        "int64_t adsp_s_cah_create_ok(void *host, void *context, void *out_unit);"
-        "int64_t adsp_s_cah_init_ok(void *ops, void *out_host);"
-        "int64_t adsp_s_cah_live(int64_t manual);"
-        (if read-unit
-          "int64_t adsp_s_cah_stop_action(const int64_t *unit, const int64_t *live);"
-          "int64_t adsp_s_cah_stop_action(void *unit, const int64_t *live);")
-        "int64_t adsp_s_cah_cleanup_error(int64_t dispose_status, int64_t error);"))
+;; Global symbols of an object, sorted. ELF needs readelf, and the audit module reads Mach-O itself.
+(def- globals ((readelf str) (target str) (obj str)) -> (list str) (!exec !fs-ro)
+  (s/sort-strings (if (s/contains target "-apple-") (macho-globals obj) (elf-globals (s/split-lines (checked (list readelf "-sW" obj)))))))
 
-;; Each field needs its declaration, the offset macro the SDK adapter asserts on, and its own assertion.
-(def- field-lines ((fields (list (tuple str str i64)))) -> (list str)
-  (if (null fields)
-    nil
-    (let* ((field (car fields)) (name (at field 0)) (offset (str (at field 2))))
-      (append (list (cat "  " (at field 1) " " name ";")
-                    (cat "#define adspcastreamformat_OFF_" name " " offset)
-                    (cat "ALIEN_S_STATIC_ASSERT(offsetof(adspcastreamformat, " name ") == " offset
-                         ", adspcastreamformat_off_" name ");"))
-              (field-lines (cdr fields))))))
+;; The two exports, the hidden policy leaves and the C functions they are linked with, and nothing else.
+(def- adapter-globals () -> (list str)
+  (let ((tag (lambda ((kind str) (names (list str))) -> (list str) (map-l (lambda ((n str)) -> str (cat kind " " n)) names))))
+    (s/sort-strings (append (tag "DEFAULT" (list "adsp_ca_apple_ops_init" "adsp_ca_apple_ops_destroy"))
+                            (append (tag "HIDDEN" (policy-names)) (tag "UND" (c-callees)))))))
 
-;; Every line the generated header must contain, so a dropped assertion can't pass unnoticed.
-(def- header-lines ((read-unit bool)) -> (list str)
-  (append (list "#define adspcastreamformat_SIZEOF 40"
-                "ALIEN_S_STATIC_ASSERT(sizeof(adspcastreamformat) == 40, adspcastreamformat_sizeof);")
-          (append (field-lines (format-fields)) (prototypes read-unit))))
+;; Plant one fault into a copy of the source.
+(def- plant-file ((c Suite) (text str) (m fault) (name str)) -> str !fs
+  (let ((path (in-tmp c name)))
+    (write-file path (plant! (cat "fault site drifted: " (at m 0)) text (at m 1) (at m 2)))
+    path))
 
-;; Argv that compiles a generated header by itself, so the C compiler evaluates its layout assertions.
-(def- header-argv ((cc str) (header str)) -> (list str)
-  (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-x" "c" header))
+;; Require `why`, the reason that a check gave for rejecting a fault, and report it.
+(def- killed ((class str) (m fault) (why str)) -> bool !io
+  (progn (if (equal why "") (error (cat "surviving CoreAudio host " class " fault: " (at m 0))))
+         (print (cat "[OK] killed " (at m 0) " (" (car (s/split-char why ":")) ")")) t))
 
-;; Whole lines must match, so a wider type or an extra parameter can't hide in a substring.
-(def- first-missing ((wanted (list str)) (lines (list str))) -> (? str)
-  (cond ((null wanted) nil)
-        ((member (car wanted) lines) (first-missing (cdr wanted) lines))
-        (t (car wanted))))
+;; Report how many faults of a class are dead.
+(def- all-killed ((class str) (faults (list fault))) -> i64 !io
+  (progn (print (cat "[OK] CoreAudio host " class ": " (str (len faults)) " faults killed")) 0))
 
-;; Pin the emitted struct, offsets and prototypes of leaf `what`, then have cc check them.
-(def- check-header ((what str) (cc str) (dir str) (read-unit bool)) -> i64 (!io !fs-ro !exec)
-  (let* ((header (sh/path-join dir "adsp_coreaudio_host_leaf_s.h"))
-         (lines (s/split-str (read-file header) "\n"))
-         (missing (first-missing (header-lines read-unit) lines)))
-    (if missing (error (cat what ": header lacks " missing))
-      (run! (cat what ": header") (header-argv cc header)))))
+;; Verify every platform's objects and compare their exact global symbols. The faults run on one ELF and one Mach-O target.
+(def- check-objects ((c Suite) (text str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((readelf (sh/which "readelf")) (name (lambda ((module str) (target str)) -> str (in-tmp c (cat module "-" target ".o"))))
+         (targets (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
+         (audited (lambda ((target str)) -> bool (or readelf (s/contains target "-apple-")))))
+    (each (lambda ((target str)) -> bool
+            (progn
+              (compile-leaf c target (module-path c "host") (name "host" target) (list "--emit-header" (in-tmp c "adsp_coreaudio_host_leaf_s.h")))
+              (compile-leaf c target (module-path c "macos") (name "macos" target) nil)
+              (compile-leaf c target (module-path c "ios") (name "ios" target) nil)
+              (if (audited target)
+                (let ((got (lambda ((module str)) -> (list str) (globals (or readelf "") target (name module target)))))
+                  (if (not (equal (got "host") (adapter-globals))) (error (cat target " adapter has the wrong global symbols: " (str (got "host")))))
+                  (if (not (and (equal (got "macos") (list "HIDDEN adsp_s_cah_device_subtype")) (equal (got "ios") (got "macos"))))
+                    (error (cat target " device module has the wrong global symbols"))))
+                (print (cat "[SKIP] CoreAudio host symbols for " target ": readelf not found")))
+              t)) targets)
+    (print "[OK] CoreAudio host strict verification: x86-64 and AArch64 Linux, AArch64 Android, macOS, iOS and iOS Simulator")
+    (print (cat "[OK] CoreAudio host symbols: 2 exports, " (str (len (policy-names))) " hidden leaves and " (str (len (c-callees))) " C imports"))
+    (each (lambda ((target str)) -> bool
+            (if (not (audited target)) t
+              (each (lambda ((m fault)) -> bool
+                      (killed "symbol" m
+                        (if (equal (globals (or readelf "") target (compile-leaf c target (plant-file c text m "fault.als") (in-tmp c "fault.o") nil))
+                                   (adapter-globals)) "" (cat target " symbol table")))) (symbol-faults))))
+          (list "x86-64-linux" "aarch64-apple-darwin"))
+    (all-killed "symbol" (symbol-faults))))
 
-;; A row of a fault table with its index, which names the files of that fault.
-(type Row (pair i64 (vec str)))
+;; Compile the contract file against the public header, the leaf header in dir and an SDK.
+(def- contract-cmd ((c Suite) (cc (list str)) (dir str) (sdk (list str))) -> (list str)
+  (append cc (append (list "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir)
+                     (append sdk (list "-I" (sh/path-join (suite-root c) "ext/audio_rt/apple") (in-tmp c "src/contract.c"))))))
 
-;; Pair every row with its index, in order.
-(def- indexed-rows ((rows (list (vec str))) (i i64) (acc (list Row))) -> (list Row)
-  (if (null rows) (reverse acc) (indexed-rows (cdr rows) (fx+ i 1) (cons (cons i (car rows)) acc))))
+;; Mutated SDK aliases must fail the same contract.c, even when SDK prototypes use the aliases too.
+(def- check-sdk-type-faults ((c Suite) (cc (list str)) (fake (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((path (in-tmp c "sdk/AudioToolbox/AudioToolbox.h")) (text (read-file path))
+         (faults (list #("SDK OSStatus width" "typedef int32_t OSStatus;" "typedef int64_t OSStatus;")
+                       #("SDK action flags width" "typedef UInt32 AudioUnitRenderActionFlags;" "typedef uint64_t AudioUnitRenderActionFlags;")
+                       #("SDK sample rate type" "Float64 mSampleRate;" "UInt64 mSampleRate;")
+                       #("SDK sample time type" "Float64 mSampleTime;" "UInt64 mSampleTime;")
+                       #("SDK rate scalar type" "Float64 mRateScalar;" "UInt64 mRateScalar;")
+                       #("SDK buffer count type" "UInt32 mNumberBuffers;" "int32_t mNumberBuffers;")
+                       #("SDK channel count type" "UInt32 mNumberChannels, mDataByteSize;" "int32_t mNumberChannels; UInt32 mDataByteSize;")
+                       #("SDK buffer size type" "UInt32 mNumberChannels, mDataByteSize;" "UInt32 mNumberChannels; int32_t mDataByteSize;")
+                       #("SDK buffer data type" "void *mData;" "uint8_t *mData;"))))
+    (each (lambda ((m fault)) -> bool
+            (progn
+              (write-file path (plant! (at m 0) text (at m 1) (at m 2)))
+              (let ((r (sh/exec-cmd (contract-cmd c cc (suite-tmp c) fake) "")))
+                (write-file path text)
+                (killed "SDK typedef" m (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "static assertion failed"))
+                                         "contract.c static assertion" ""))))) faults)
+    (checked (contract-cmd c cc (suite-tmp c) fake))
+    (all-killed "SDK typedef" faults)))
 
-;; Header file of layout fault `m`.
-(def- layout-file ((dir str) (m Row)) -> str (sh/path-join dir (cat "layout-" (str (car m)) ".h")))
+;; Removing either platform guard must expose an unavailable symbol in the opposite fake SDK.
+(def- check-platform-guard-faults ((c Suite) (cc (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((path (in-tmp c "src/contract.c")) (text (read-file path))
+         (rows (list #("HALOutput" "!TARGET_OS_IPHONE" "kAudioUnitSubType_HALOutput" "0")
+                     #("RemoteIO" "TARGET_OS_IPHONE" "kAudioUnitSubType_RemoteIO" "1"))))
+    (each (lambda ((row (tuple str str str str))) -> bool
+            (let* ((name (at row 2))
+                   (assertion (cat "_Static_assert((uint32_t)" name " == " (str (sdk-value name))
+                                   "u, \"CoreAudio host contract: " name "\");\n"))
+                   (m (vec (cat "SDK " (at row 0) " guard removed")
+                           (cat "#if " (at row 1) "\n" assertion "#endif\n") assertion)))
+              (write-file path (plant! (at m 0) text (at m 1) (at m 2)))
+              (let ((r (sh/exec-cmd (contract-cmd c cc (suite-tmp c)
+                                        (list "-D__APPLE__=1" (cat "-DSTUB_OSX=" (at row 3)) "-I" (in-tmp c "sdk"))) "")))
+                (write-file path text)
+                (killed "platform guard" m
+                  (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) name)) "unavailable SDK subtype" ""))))) rows)
+    (print "[OK] CoreAudio host platform guards: 2 removed guards rejected")
+    0))
 
-;; Widen or move a field in the real header. cc must reject each one on a layout assertion, in one pool.
-(def- kill-layouts ((dir str) (cc str) (rows (list (vec str)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((indexed (indexed-rows rows 0 nil)))
-    (each-layout-file dir indexed)
-    (count-layout-kills indexed
-      (pool-run (map-l (lambda ((m Row)) -> SubJob (job (str (car m)) (header-argv cc (layout-file dir m)) nil)) indexed))
-      0)))
+;; A coordinated source and expected-trace edit must still lose to the independent SDK table.
+(def- check-literal-fault ((c Suite) (text str)) -> i64 (!io !fs-ro)
+  (let* ((m #("SDK literal plus trace" "1635086197" "1635086198"))
+         (changed (plant! (at m 0) text (at m 1) (at m 2)))
+         (rows (scenarios (str (sdk-value "kAudioUnitSubType_HALOutput")) nil))
+         (trace (plant! "expected trace" (at (nth 3 rows) 2) (at m 1) (at m 2))))
+    (if (not (s/contains trace (at m 2))) (error "trace fault was not planted"))
+    (killed "coordinated literal" m (drift c changed))
+    0))
 
-;; Write one layout fault file per row.
-(def- each-layout-file ((dir str) (indexed (list Row))) -> i64 !fs
-  (if (null indexed)
-    0
-    (let* ((m (car indexed)) (row (cdr m)))
-      (write-file (layout-file dir m)
-                  (plant (read-file (sh/path-join dir "adsp_coreaudio_host_leaf_s.h")) (at row 1) (at row 2)))
-      (each-layout-file dir (cdr indexed)))))
+;; Check the source's declarations and both headers against the C types, as macOS and as iOS. The real SDK is the last
+;; word on the numbers and layouts, so the same file runs against it where Xcode is installed.
+(def- check-contract ((c Suite) (text str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((declarations (drift c text)) (dir (in-tmp c "planted")) (cc (list (suite-cc c) "-std=gnu11"))
+         (fake (lambda ((osx str)) -> (list str) (list "-D__APPLE__=1" (cat "-DSTUB_OSX=" osx) "-I" (in-tmp c "sdk")))))
+    (if (not (equal declarations "")) (error (cat "CoreAudio host declarations: " declarations)))
+    (if (not (fx= (write-apple-stub (suite-tmp c)) 0)) (error "cannot write the fake Apple SDK"))
+    ;; Shared stub callers need no platform selection; only the SDK contracts require STUB_OSX.
+    (write-file (in-tmp c "sdk-no-platform.c") "#include <AudioToolbox/AudioToolbox.h>\n")
+    (checked (list (suite-cc c) "-std=gnu11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-D__APPLE__=1"
+                   "-I" (in-tmp c "sdk") (in-tmp c "sdk-no-platform.c")))
+    (sh/mkdir-p dir)
+    ;; In a directory of its own, since an include looks beside the including file first.
+    (sh/mkdir-p (in-tmp c "src"))
+    (write-file (in-tmp c "src/contract.c") (contract-source))
+    (checked (contract-cmd c cc (suite-tmp c) (fake "1")))
+    ;; A compiler for macOS can't pretend to compile for iOS.
+    (if (not (s/contains (suite-host c) "-apple-")) (checked (contract-cmd c cc (suite-tmp c) (fake "0"))) "")
+    (check-sdk-type-faults c cc (fake "1"))
+    (if (not (s/contains (suite-host c) "-apple-")) (check-platform-guard-faults c cc) 0)
+    (check-literal-fault c text)
+    (print "[OK] CoreAudio host contract: constants, fixed-width types, prototypes and layouts")
+    (each (lambda ((m fault)) -> bool
+            (let ((path (plant-file c text m "fault.als")))
+              (killed "contract" m
+                (cond ((not (equal (drift c (read-file path)) "")) "declaration")
+                      (t
+                        ;; Without --verify-ir, since the C compiler judges this one.
+                        (checked (leaf-cmd c nil "x86-64-linux" path (in-tmp c "fault.o")
+                                   (list "--emit-header" (sh/path-join dir "adsp_coreaudio_host_leaf_s.h"))))
+                        (if (fx= (at (sh/exec-cmd (contract-cmd c cc dir (fake "1")) "") 0) 0) "" "C header")))))) (contract-faults))
+    (all-killed "contract" (contract-faults))
+    (if-some (xcrun (sh/which "xcrun"))
+      (each (lambda ((sdk (pair str str))) -> bool
+              (progn (checked (contract-cmd c (list xcrun "--sdk" (car sdk) "clang" "-std=c11" "-target" (cdr sdk)) (suite-tmp c) nil))
+                     (print (cat "[OK] CoreAudio host contract: Apple SDK " (car sdk))) t))
+            '(("macosx" . "arm64-apple-macos14.0") ("iphoneos" . "arm64-apple-ios17.0")))
+      (if (equal (s/trim (checked (list "uname" "-s"))) "Darwin")
+        (error "CoreAudio host Apple SDK required on Darwin: xcrun not found")
+        (progn (print "[SKIP] CoreAudio host contract with the Apple SDK: xcrun not found") t)))
+    0))
 
-;; Require every pooled header check to have failed on its own assertion, printing each kill.
-(def- count-layout-kills ((indexed (list Row)) (rs (list SubRes)) (count i64)) -> i64 (!io !try)
-  (if (null indexed)
-    count
-    (let* ((row (cdr (car indexed))) (r (out-of (car rs))))
-      (if (and (not (= (at r 0) 0)) (s/contains (at r 2) (at row 3)))
-        (progn (print (cat "[KILLED] " (at row 0) " (" (at row 3) ")"))
-               (count-layout-kills (cdr indexed) (cdr rs) (fx+ count 1)))
-        (error (cat "Header layout fault survived " (at row 0) "\n" (at r 1) (at r 2)))))))
+;; Compile, link and run each fault of the adapter against `rows`, which have to notice it.
+(def- kill-behavior ((c Suite) (class str) (text str) (device str) (driver (list str)) (rows (list scenario)) (faults (list fault)))
+    -> i64 (!io !fs !fs-ro !exec)
+  (progn
+    (each (lambda ((m fault)) -> bool
+            (killed class m
+              (first-wrong (link c (compile-leaf c (suite-host c) (plant-file c text m "fault.als") (in-tmp c "fault.o") nil) device driver (in-tmp c "fault"))
+                           rows))) faults)
+    (all-killed class faults)))
 
-;; Each fault names the assertion that has to catch it.
-(def- layout-faults () -> (list (vec str))
-  (list (vec "header format ID width" "  uint32_t mformatid;" "  uint64_t mformatid;" "adspcastreamformat_off_mformatflags")
-        (vec "header field order" "  uint32_t mbitsperchannel;\n  uint32_t mreserved;"
-             "  uint32_t mreserved;\n  uint32_t mbitsperchannel;" "adspcastreamformat_off_mbitsperchannel")
-        (vec "header struct size" "  uint32_t mreserved;" "  uint32_t mreserved[3];" "adspcastreamformat_sizeof")))
-
-;; Compile the Alien driver once. Every replay links it to a freshly verified leaf object.
-(def- compile-driver ((root str) (dir str) (target str)) -> str (!io !exec)
-  (let ((obj (sh/path-join dir "oracle.o")))
-    (run! "driver: build"
-          (append (list (sh/path-join root "build/alien") "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                        "--lib-dir" (sh/path-join root "lib")
-                        "--lib-dir" (sh/path-join root "tests/audio_rt")
-                        "-O2" "--target" target "--file"
-                        (sh/path-join root "tests/audio_rt/bridges/coreaudio_host_leaf_driver.aln") "--out-obj" obj)
-                  (target-extra target)))
-    obj))
-
-;; Link the native ABI caller to the exact production object and run it.
-(def- exercise ((root str) (dir str) (cc str) (target str) (source str) (driver (list str))) -> (vec any) (!io !fs-ro !exec)
-  (let* ((obj (compile-leaf root dir source target))
-         (bin (sh/path-join dir "oracle")))
-    (check-header "leaf" cc dir nil)
-    (run! "leaf: link" (link-argv cc obj bin driver))
-    (sh/exec-cmd (list bin) "")))
-
-;; File `name` in the private directory of mutant `m`.
-(def- mut-file ((dir str) (m Row) (name str)) -> str (sh/path-join (sh/path-join dir (cat "mutant-" (str (car m)))) name))
-
-;; Name of mutant `m` in every diagnostic.
-(def- mut-name ((m Row)) -> str (cat "mutant " (at (cdr m) 0)))
-
-;; Rebuild every mutant in pooled build, verify, link and run stages, in order, with the commands of the real leaf.
-(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver (list str))
-                    (mutants (list (vec str)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((indexed (indexed-rows mutants 0 nil))
-         (obj-of (lambda ((m Row)) -> str (mut-file dir m "leaf.o"))))
-    (each-mut-file dir indexed source)
-    (run-stage "build" mut-name
-      (lambda ((m Row)) -> (list str) (build-argv root (mut-file dir m "mutant.aln") target (obj-of m))) indexed)
-    (run-stage "verify" mut-name (lambda ((m Row)) -> (list str) (verify-argv root target (obj-of m))) indexed)
-    (each-mut-header cc dir indexed)
-    (run-stage "link" mut-name
-      (lambda ((m Row)) -> (list str) (link-argv cc (obj-of m) (mut-file dir m "oracle") driver)) indexed)
-    (count-mut-kills indexed
-      (pool-run (map-l (lambda ((m Row)) -> SubJob (job (mut-name m) (list (mut-file dir m "oracle")) nil)) indexed))
-      0)))
-
-;; Write the planted source of one mutant per private directory.
-(def- each-mut-file ((dir str) (indexed (list Row)) (source str)) -> i64 (!fs !fs-ro)
-  (if (null indexed)
-    0
-    (let* ((m (car indexed)) (file (mut-file dir m "mutant.aln")))
-      (sh/mkdir-p (sh/dirname file))
-      (write-file file (plant source (at (cdr m) 1) (at (cdr m) 2)))
-      (each-mut-file dir (cdr indexed) source))))
-
-;; Pin every mutant's header, in order, as `exercise` does before linking.
-(def- each-mut-header ((cc str) (dir str) (indexed (list Row))) -> i64 (!io !fs-ro !exec)
-  (if (null indexed)
-    0
-    (let ((m (car indexed)))
-      (check-header (mut-name m) cc (sh/dirname (mut-file dir m "leaf.o")) (equal (at (cdr m) 0) "stop reads unit"))
-      (each-mut-header cc dir (cdr indexed)))))
-
-;; Require every pooled run to have produced its semantic mismatch, printing each kill.
-(def- count-mut-kills ((indexed (list Row)) (rs (list SubRes)) (count i64)) -> i64 (!io !try)
-  (if (null indexed)
-    count
-    (let* ((mutant (cdr (car indexed))) (r (out-of (car rs))))
-      (if (and (= (at r 0) 42) (s/starts-with (at r 1) "MISMATCH "))
-        (progn
-          (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at r 1)) ")"))
-          (count-mut-kills (cdr indexed) (cdr rs) (fx+ count 1)))
-        (error (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at r 1) (at r 2)))))))
-
-;; One target and its private object in `dir`.
-(def- target-obj ((dir str) (target str)) -> str (sh/path-join (sh/path-join dir target) "leaf.o"))
-
-;; Create one private directory per target.
-(def- each-target-dir ((dir str) (targets (list str))) -> i64 (!fs !fs-ro)
-  (if (null targets)
-    0
-    (progn (sh/mkdir-p (sh/path-join dir (car targets)))
-           (each-target-dir dir (cdr targets)))))
-
-;; Audit both ELF architectures and each Apple platform, then run the native differential.
-(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((source (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"))
-         (targets (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
-         (target-name (lambda ((tgt str)) -> str (cat "target " tgt)))
-         (driver (cons (compile-driver root dir target)
-                       (probe/build-probe root dir cc "coreaudio_host_leaf"
-                         (list "adsp_s_cah_pcm_format" "adsp_s_cah_format_ok" "adsp_s_cah_readback"
-                               "adsp_s_cah_create_ok" "adsp_s_cah_init_ok" "adsp_s_cah_live"
-                               "adsp_s_cah_stop_action" "adsp_s_cah_cleanup_error")))))
-    (each-target-dir dir targets)
-    (run-stage "build" target-name (lambda ((tgt str)) -> (list str) (build-argv root source tgt (target-obj dir tgt))) targets)
-    (run-stage "verify" target-name (lambda ((tgt str)) -> (list str) (verify-argv root tgt (target-obj dir tgt))) targets)
-    (print "[OK] strict IR and object verification for both Linux and all three Apple targets")
-    (let* ((result (exercise root dir cc target source driver))
-           (output (s/trim (at result 1))))
-      (if (or (not (= (at result 0) 0)) (not (equal output "14285 parity cases")))
-        (error (cat "Clean CoreAudio host differential failed\n" output "\n" (at result 2))))
-      (print (cat "[OK] " output))
-      (probe/check-trap (sh/path-join dir "oracle") "coreaudio_host_leaf")
-      (print (cat "[OK] " (str (kill-layouts dir cc (layout-faults))) " header layout fault kills"))
-      (let ((kills (kill-mutants root dir cc target (read-file source) driver (mutations))))
-        (print (cat "[OK] " (str kills) " semantic mutation kills"))
-        0))))
+;; Run the corpus and every scenario over the shipped objects of both platforms, then over a copy of the adapter whose
+;; heap calls go to the driver, and require one of them to notice each fault.
+(def- check-behavior ((c Suite) (text str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((driver (compile-driver c)) (object (lambda ((module str)) -> str (in-tmp c (cat module "-" (suite-host c) ".o"))))
+         (subtype (lambda ((module str)) -> str
+                    (str (sdk-value (if (equal module "macos") "kAudioUnitSubType_HALOutput" "kAudioUnitSubType_RemoteIO")))))
+         (heap-text (plant! "calloc drifted" (plant! "free drifted" text "\"free\"" "\"adsp_test_free\"") "\"calloc\"" "\"adsp_test_calloc\""))
+         (heap-src (in-tmp c "heap.als")) (traced (scenarios (subtype "macos") t))
+         (run (lambda ((what str) (adapter str) (module str) (rows (list scenario))) -> bool
+                (let* ((bin (link c adapter (object module) driver (in-tmp c "check-host"))) (wrong (first-wrong bin rows)))
+                  (if (not (equal wrong "")) (error (cat "CoreAudio host " what " " wrong)))
+                  (print (cat "[OK] CoreAudio host " what ": " (str (len rows)) " runs on the fake SDK")) t))))
+    (run "for iOS" (object "host") "ios" (scenarios (subtype "ios") nil))
+    (run "with a traced heap" (compile-leaf c (suite-host c) (progn (write-file heap-src heap-text) heap-src) (in-tmp c "heap.o") nil) "macos" traced)
+    (run "for macOS and its policy corpus" (object "host") "macos" (cons (corpus) (scenarios (subtype "macos") nil)))
+    (probe/check-trap (in-tmp c "check-host") "coreaudio_host")
+    (kill-behavior c "policy" heap-text (object "macos") driver (list (corpus)) (policy-faults))
+    (kill-behavior c "behavior" heap-text (object "macos") driver traced (behavior-faults))
+    (each (lambda ((row (pair str fault))) -> bool
+            (let* ((module (car row)) (path (plant-file c (read-file (module-path c module)) (cdr row) "device.als")))
+              (killed "device" (cdr row)
+                (first-wrong (link c (object "host") (compile-leaf c (suite-host c) path (in-tmp c "device.o") nil) driver (in-tmp c "fault"))
+                             (scenarios (subtype module) nil))))) (device-faults))
+    0))
 
 ;; The audio runner supplies the checkout when running from a temporary directory.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
-         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-         (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (target (cond ((and (equal os "Linux") (equal machine "x86_64")) "x86-64-linux")
-                       ((and (equal os "Linux") (equal machine "aarch64")) "aarch64-linux")
-                       ((and (equal os "Darwin") (equal machine "arm64")) "aarch64-apple-darwin")
-                       (t "")))
-         (cc (sh/which "cc")))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
+        (host (host-target t)))
     (cond
-      ((equal target "")
-       (print "[SKIP] coreaudio_host_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
-      ((null cc)
-       (print "[SKIP] coreaudio_host_leaf_s_test: cc not found") 0)
-      (t (sh/with-temp-dir "adsp-coreaudio-host" (lambda (dir) (check-leaf root dir cc target)))))))
+      ((and (equal (s/trim (checked (list "uname" "-s"))) "Darwin") (null (sh/which "xcrun")))
+       (progn (print-err "[FAIL] coreaudio_host_leaf_s_test: Darwin requires xcrun") 1))
+      ((equal host "")
+       (progn (print "[SKIP] coreaudio_host_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0))
+      (t
+       (if-some (cc (sh/which "cc"))
+         (sh/with-temp-dir "adsp-coreaudio-host"
+           (lambda ((tmp str)) -> i64
+             (let* ((c (make-suite root tmp cc host)) (text (read-file (module-path c "host"))))
+               (check-objects c text)
+               (check-contract c text)
+               (check-behavior c text))))
+         (progn (print "[SKIP] coreaudio_host_leaf_s_test: cc not found") 0))))))

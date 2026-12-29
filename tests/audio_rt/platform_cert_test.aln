@@ -174,7 +174,8 @@
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
                       ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
-                      ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.als")) (list "--allow-fp-simd"))
+                      ((equal name "adsp_coreaudio_host_leaf_s.als") (list "--allow-extern-c" "--allow-fp-simd"))
+                      ((equal name "adsp_native_core_leaf_s.als") (list "--allow-fp-simd"))
                       (t nil)))
          (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                                  flags options (list "--file" (sh/path-join root src) "--out-obj" out "--emit-header" header)) "")))
@@ -190,7 +191,8 @@
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
                       ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
-                      ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.als")) (list "--allow-fp-simd"))
+                      ((equal name "adsp_coreaudio_host_leaf_s.als") (list "--allow-extern-c" "--allow-fp-simd"))
+                      ((equal name "adsp_native_core_leaf_s.als") (list "--allow-fp-simd"))
                       (t nil))))
     (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
             flags options (list "--file" (sh/path-join root src) "--out-obj" out "--emit-header" header))))
@@ -229,18 +231,24 @@
 (def- smoke-leaf () -> str "tests/audio_rt/compiler/a64_smoke_s.aln")
 (def- smoke-state () -> str "tests/audio_rt/bridges/a64_smoke_state.als")
 
-;; Leaf module of the AAudio adapter's core, then those of the CoreAudio adapter's core and host.
+;; Leaf module of the AAudio adapter's core, then those of the CoreAudio adapter's core, host and platform.
 (def- aaudio-core-leaf () -> str "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als")
 (def- coreaudio-core-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als")
-(def- coreaudio-host-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln")
+(def- coreaudio-host-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.als")
+(def- coreaudio-device-leaf ((mac bool)) -> str
+  (if mac "ext/audio_rt/apple/adsp_coreaudio_macos_leaf_s.als" "ext/audio_rt/apple/adsp_coreaudio_ios_leaf_s.als"))
+
+;; The CoreAudio host adapter's two objects for tag, on macOS or on iOS.
+(def- coreaudio-host-objs ((dir str) (tag str) (mac bool)) -> (list str)
+  (list (sh/path-join dir (cat "adsp_coreaudio_host_leaf_s_" tag ".o"))
+        (sh/path-join dir (cat (if mac "adsp_coreaudio_macos_leaf_s_" "adsp_coreaudio_ios_leaf_s_") tag ".o"))))
 
 ;; Compile the Typed Alien-S leaf modules for the Android API-29 and Apple platform checks.
 (def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec !actors !try)
   (let ((apple (lambda ((tgt str) (minos str) (tag str)) -> i64
-                 (fx+ (emit-leaves root dir tgt (list "--minos" minos) tag
-                                   (append (gate-leaves) (list (smoke-leaf) (smoke-state) (coreaudio-core-leaf))))
-                      (compile-leaf root tgt (list "--minos" minos) (coreaudio-host-leaf)
-                                    (sh/path-join dir (cat "adsp_coreaudio_host_leaf_" tag ".o")))))))
+                 (emit-leaves root dir tgt (list "--minos" minos) tag
+                              (append (gate-leaves) (list (smoke-leaf) (smoke-state) (coreaudio-core-leaf) (coreaudio-host-leaf)
+                                                          (coreaudio-device-leaf (equal tag "macos"))))))))
     (total (list (emit-leaves root dir "aarch64-linux-android" (list "--android-api" "29") "android"
                               (append (gate-leaves)
                                       (list (smoke-leaf) (smoke-state) "ext/audio_rt/native/adsp_interpose_s.aln" (aaudio-core-leaf)
@@ -872,10 +880,10 @@
                 ((not (equal par "")) (progn (print-err (cat "[FAIL] host a64_android_smoke: " par)) 1))
                 (t (progn (print "[OK] platform_cert_test (host a64_android_smoke: 28-block 0-ULP parity vs audio_rt.sched + AAudio core callback)") 0)))))))))))
 
-;; Emulated variants: label, flags that select the CoreAudio adapter's platform, and driver kind.
+;; Emulated variants: label, flags of the Apple C shims, and driver kind (5 for macOS, 2 for iOS).
 (def- qemu-variants () -> (list (vec any))
-  (list (vec "a64_mac_smoke (macOS paths)" (list "-D__APPLE__=1" "-DSTUB_OSX=1") 5)
-        (vec "a64_mac_smoke (iOS paths)" (list "-D__APPLE__=1" "-DSTUB_OSX=0") 2)
+  (list (vec "a64_mac_smoke (macOS paths)" (list "-D__APPLE__=1") 5)
+        (vec "a64_mac_smoke (iOS paths)" (list "-D__APPLE__=1") 2)
         (vec "a64_android_smoke (native checks)" nil 4)))
 
 ;; Compiler flags for the adapters in every emulated AArch64 build. Linux lets the compiler allocate
@@ -896,9 +904,9 @@
 (def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (boundary str) (driver str) (v (vec any)) (bin str)) -> (vec any) !exec
   (let ((platform (if (null (at v 1))
                     (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o"))
-                    (list (sh/path-join tmp "stub_sdk.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                          (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
-                          (sh/path-join tmp "adsp_coreaudio_host_leaf_s_qemu.o") (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o")))))
+                    (append (list (sh/path-join tmp "stub_sdk.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
+                                  (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o"))
+                            (coreaudio-host-objs tmp "qemu" (fx= (at v 2) 5))))))
     (sh/exec-cmd (append (cons cc (qemu-cflags)) (list "-static" (entry-flag nil) (cat "-I" (sh/path-join tmp "sdk")))
                          (audio-includes root dir) (gate-inputs root dir "android") (smoke-inputs dir "android" boundary driver)
                          (suffixed dir (kernel-names) "_android.o") (at v 1) platform (list "-lm" "-o" bin)) "")))
@@ -1105,7 +1113,7 @@
       ((not (fx= (compile-qemu-drivers root tmp (qemu-variants)) 0)) 1)
       ((not (fx= (write-res "emulated smoke boundary" (boundary-path tmp "qemu")
                             (abi/emit-elf (abi/stub-context) (abi/no-fault))) 0)) 1)
-      ((not (fx= (emit-leaves root tmp "aarch64-linux" nil "qemu" (list (coreaudio-host-leaf) (coreaudio-core-leaf))) 0)) 1)
+      ((not (fx= (emit-leaves root tmp "aarch64-linux" nil "qemu" (list (coreaudio-host-leaf) (coreaudio-device-leaf t) (coreaudio-device-leaf nil) (coreaudio-core-leaf))) 0)) 1)
       (t (let ((rc (run-qemu-variants root dir tmp cc qemu (qemu-variants) 0)))
            (if (not (fx= rc 0)) rc
              (let ((apple (vec "macOS GenericOutput silent" "(mac-render unit buf right)"
@@ -1278,9 +1286,8 @@
     (sh/exec-cmd (append (list xc "--sdk" sdk "clang" "-arch" "arm64" "-std=c11" "-O2") options (audio-includes root dir)
                          (gate-inputs root dir tag)
                          (list (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
-                               (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_host.c")
-                               (sh/path-join dir (cat "adsp_coreaudio_host_leaf_" tag ".o"))
                                (sh/path-join dir (cat "adsp_coreaudio_core_leaf_s_" tag ".o")))
+                         (coreaudio-host-objs dir tag (equal tag "macos"))
                          (suffixed dir (kernel-names) (cat "_" tag ".o")) smoke duplex
                          (list "-framework" "AudioToolbox" "-lm" "-o" out)) "")))
 
