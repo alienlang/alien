@@ -14,6 +14,9 @@
 (import dw.aql :as aql)
 (import dw.db_cdc_actor :as cdc)
 (import dw.db_bridge :as dwb)
+(import dw.plan :as pl)
+(import dw.exec_agg :as ea)
+(import dw.ref_eval :as rv)
 (import privacy.policy :as pol)
 (import mvc.dw_proj :as pj)
 (import mvc.warehouse :as mw)
@@ -67,6 +70,11 @@
 (def- gone ((i i64) (n i64)) -> (list (pair i64 i64)) (if (fx> i n) nil (cons (cons (key i) 0) (gone (fx+ i 1) n))))
 
 ;; Tables of n rows: first, last and middle row changed, removed, a row between two others, one behind and one before all.
+;; The same at the limit of a stripe, with fewer places because each run encodes the whole table.
+(def- stripe-edges ((n i64)) -> bool !io
+  (let* ((x (base n)) (v (ok-view (br/htap-open-grid x 1))))
+    (chk (cat (str n) " rows: changes at both ends give the files of a start")
+         (all-ok (list (run v x (list (list (cons (key 1) 0))) t) (run v x (list (list (cons (key n) 9) (cons (key (fx+ n 1)) 9))) t) (run v x (list (list (cons -5000 9) (cons (key n) 0))) t))))))
 (def- edges ((n i64)) -> bool !io
   (let* ((x (base n)) (v (ok-view (br/htap-open-grid x 1))) (m (fx+ (fx/ n 2) 1)))
     (chk (cat (str n) " rows: a change at each place gives the files of a start")
@@ -99,6 +107,104 @@
 (def- random ((s i64) (n i64) (k i64)) -> bool !io
   (let* ((x (base n)) (v (ok-view (br/htap-open-grid x 1))) (txs (batches (rnd s) k (fx+ (fx* n 2) 40))))
     (chk (cat (str n) " rows, " (str k) " random transactions") (and (run v x txs t) (run v x txs nil)))))
+
+;; == Other keys ==  A table with the key column k of any type, where the row key i is hidden. All but text, bytes, f64 and bool are integers: 'int has
+;; its rows in descending order of k, 'chunk and 'stripe in ascending order within the first chunk or stripe and behind it, but not across.
+(def- key-val ((ty sym) (i i64)) -> dbt/DbVal
+  (let ((m (fxmod (fx* i 7919) 100003)))
+    (cond ((eq ty 'text) (dbt/DbText (cat "key " (str m)))) ((eq ty 'bytes) (dbt/DbBytes (bytes-u64 m))) ((eq ty 'f64) (dbt/DbReal (f64* (f64 (fx- m 50000)) 0.25))) ((eq ty 'bool) (dbt/DbBool (fx= i 1))) ((eq ty 'chunk) (dbt/DbInt (if (fx<= i 2048) (fx+ i 100000) i))) ((eq ty 'stripe) (dbt/DbInt (if (fx<= i 65536) (fx+ i 100000) i))) (t (dbt/DbInt (fx- 100000 i))))))
+(def- key-row ((ty sym) (i i64) (v i64)) -> dbt/DbRow (dbt/make-dbrow i (vec (dbt/DbInt v) (key-val ty i))))
+(def- key-fill ((ty sym) (x st/DbSnap) (i i64) (n i64)) -> st/DbSnap (if (fx> i n) x (key-fill ty (ok-snap (st/db-snap-put x 1 (key-row ty i 1))) (fx+ i 1) n)))
+(def- key-base ((ty sym) (n i64)) -> st/DbSnap
+  (with-tx (key-fill ty (ok-snap (st/db-create-table (st/db-empty-snap "0123456789abcdef")
+                                   (dbt/make-tableschema 1 "t" 1 "k" (list (dbt/make-coldef "v" 'i64 nil "") (dbt/make-coldef "k" (if (null (member ty '(text bytes f64 bool))) 'i64 ty) nil "")) nil 'full))) 1 n) 11))
+(def- key-db ((ty sym) (x st/DbSnap) (cs (list (pair i64 i64)))) -> st/DbSnap
+  (if (null cs) x (key-db ty (if (fx= (cdr (car cs)) 0) (match (st/db-snap-del x 1 (car (car cs))) ((res/Ok y) y) ((res/Err _) x)) (ok-snap (st/db-snap-put x 1 (key-row ty (car (car cs)) (cdr (car cs)))))) (cdr cs))))
+;; The transaction for the warehouse. A delete has the bytes of the key column, since the row key is not in the table.
+(def- key-events ((s sc/DwSchema) (ty sym) (tx i64) (cs (list (pair i64 i64))) (seq i64)) -> (list dwb/DwCdcEvent)
+  (if (null cs) nil
+    (let* ((i (car (car cs))) (v (cdr (car cs))) (k (match (key-val ty i) ((dbt/DbText x) (sc/DwValStr x)) ((dbt/DbBytes x) (sc/DwValBytes x)) ((dbt/DbReal x) (sc/DwValF64 x)) ((dbt/DbBool x) (sc/DwValBool x)) ((dbt/DbInt x) (sc/DwValI64 x)) (_ (sc/DwValNull))))
+           (r (pvec-push (pvec-push (pvec-empty) (sc/DwValI64 v)) k)))
+      (cons (dwb/make-dwcdcevent tx seq (if (fx= v 0) (dwb/CdcDel (match (f/dw-pk-encode-canonical s r) ((res/Ok b) b) ((res/Err e) (error (sc/dw-err-msg e))))) (dwb/CdcPut r))) (key-events s ty tx (cdr cs) (fx+ seq 1))))))
+;; The rows of a table by key, and whether the encoder takes its stripes.
+(def- by-key ((t1 c/DwTable)) -> (list (pvec sc/DwVal)) (ea/dw-exec-sort-rows (rv/dw-table->rows t1) (pvec-push (pvec-empty) (pl/make-dwsortkey 1 nil nil))))
+(def- key-same-p ((v br/HtapView) (x st/DbSnap)) -> bool
+  (let ((t1 (br/htapview-dw-table v)) (a (files v))) (and (equal (by-key t1) (by-key (br/htapview-dw-table (ok-view (br/htap-open-grid x 1))))) (all-in-grid a) (null (br/htapview-pending-cdc-rows v)))))
+(def- all-in-grid ((a (list str))) -> bool (or (null a) (and (not (string-prefix-p "refused" (car a))) (all-in-grid (cdr a)))))
+(def- key-run ((ty sym) (v br/HtapView) (x st/DbSnap) (txs (list (list (pair i64 i64)))) (each bool)) -> bool
+  (if (null txs) (key-same-p (ok-view (br/htap-compact-grid v)) x)
+    (let* ((tx (st/dbsnap-tx-id x)) (v1 (ok-view (br/htap-apply-cdc-tx v (dwb/make-dwcdctx tx (fx+ tx 1) (key-events (c/dwtable-schema (br/htapview-dw-table v)) ty (fx+ tx 1) (car txs) 1))))) (y (with-tx (key-db ty x (car txs)) (fx+ tx 1)))
+           (seen (match (br/htap-materialize-dw v1) ((res/Ok t1) (equal (by-key t1) (by-key (br/htapview-dw-table (ok-view (br/htap-open-grid y 1)))))) ((res/Err _) nil))))
+      (and seen (if each (let ((v2 (ok-view (br/htap-compact-grid v1)))) (and (key-same-p v2 y) (key-run ty v2 y (cdr txs) each))) (key-run ty v1 y (cdr txs) each))))))
+(def- shift-keys ((cs (list (pair i64 i64)))) -> (list (pair i64 i64)) (if (null cs) nil (cons (cons (fx+ (car (car cs)) 1011) (cdr (car cs))) (shift-keys (cdr cs)))))
+(def- shift-all ((txs (list (list (pair i64 i64))))) -> (list (list (pair i64 i64))) (if (null txs) nil (cons (shift-keys (car txs)) (shift-all (cdr txs)))))
+(def- other-key ((ty sym) (n i64) (k i64)) -> bool !io
+  (let* ((x (key-base ty n)) (v (ok-view (br/htap-open-grid x 1))) (txs (shift-all (batches (rnd (fx+ n k)) k (fx+ n 30)))) (one (lambda ((i i64) (c i64)) -> bool (key-run ty v x (list (list (cons i c))) t))))
+    (chk (cat (str n) " rows with a key of type " (str ty) ": insert, update, delete and " (str k) " random transactions give the rows of the database")
+         (and (one (fx+ n 1) 5) (one 1 5) (one n 5) (one 1 0) (one n 0) (one (fx+ (fx/ n 2) 1) 0) (key-run ty v x txs t) (key-run ty v x txs nil)))))
+(def- bools () -> bool !io
+  (let* ((x (key-base 'bool 1)) (v (ok-view (br/htap-open-grid x 1)))) (chk "a key of type bool" (key-run 'bool v x (list (list (cons 2 5)) (list (cons 1 6)) (list (cons 1 0)) (list (cons 2 0)) (list (cons 1 7))) t))))
+;; Keys that no database table has, in a view alone: two columns, dates, times. The rows of a map by key are the truth. Key i of a combined key
+;; shares its first column with its neighbours.
+(def- val-of ((ty sc/DwType) (i i64)) -> sc/DwVal
+  (match ty (sc/DwI64 (sc/DwValI64 i)) (sc/DwTsUs (sc/DwValI64 (fx- 7 i))) (sc/DwI32 (sc/DwValI32 i)) (sc/DwDate32 (sc/DwValI32 (fx- 0 i))) (sc/DwF64 (sc/DwValF64 (f64 i))) (_ (sc/DwValStr (str i)))))
+(def- wide-row ((a sc/DwType) (b sc/DwType) (two bool) (i i64) (v i64)) -> (pvec sc/DwVal)
+  (sc/dw-pvec-from-list (list (sc/DwValI64 v) (val-of a (if two (fx/ i 4) i)) (val-of b (if two (fxand i 3) 0)))))
+(def- wide-events ((s sc/DwSchema) (a sc/DwType) (b sc/DwType) (two bool) (tx i64) (cs (list (pair i64 i64))) (seq i64)) -> (list dwb/DwCdcEvent)
+  (if (null cs) nil
+    (let ((r (wide-row a b two (car (car cs)) (cdr (car cs)))))
+      (cons (dwb/make-dwcdcevent tx seq (if (fx= (cdr (car cs)) 0) (dwb/CdcDel (match (f/dw-pk-encode-canonical s r) ((res/Ok k) k) ((res/Err e) (error (sc/dw-err-msg e))))) (dwb/CdcPut r))) (wide-events s a b two tx (cdr cs) (fx+ seq 1))))))
+(def- model ((m (map i64 i64)) (cs (list (pair i64 i64)))) -> (map i64 i64) (if (null cs) m (model (if (fx= (cdr (car cs)) 0) (del m (car (car cs))) (put m (car (car cs)) (cdr (car cs)))) (cdr cs))))
+(def- model-rows ((a sc/DwType) (b sc/DwType) (two bool) (ks (list i64)) (m (map i64 i64)) (acc (list (pvec sc/DwVal)))) -> (list (pvec sc/DwVal))
+  (if (null ks) (reverse acc) (model-rows a b two (cdr ks) m (cons (wide-row a b two (car ks) (map-get-or m (car ks) 0)) acc))))
+(def- table-of ((s sc/DwSchema) (rows (list (pvec sc/DwVal)))) -> c/DwTable (c/dw-build-table-from-rows (sc/dw-sbbf-make-table) s (sc/dw-pvec-from-list rows) 4))
+(def- wide-sorted ((t1 c/DwTable)) -> (list (pvec sc/DwVal))
+  (ea/dw-exec-sort-rows (rv/dw-table->rows t1) (sc/dw-pvec-from-list (list (pl/make-dwsortkey 1 nil nil) (pl/make-dwsortkey 2 nil nil)))))
+(def- wide-run ((a sc/DwType) (b sc/DwType) (two bool) (s sc/DwSchema) (v br/HtapView) (m (map i64 i64)) (txs (list (list (pair i64 i64)))) (each bool)) -> bool
+  (let* ((want (wide-sorted (table-of s (model-rows a b two (map-keys m) m nil)))) (now (match (br/htap-materialize-dw v) ((res/Ok t1) (equal (wide-sorted t1) want)) ((res/Err _) nil))) (w (ok-view (br/htap-compact-grid v))))
+    (and now (equal (wide-sorted (br/htapview-dw-table w)) want) (all-in-grid (files w))
+         (or (null txs)
+             (let ((tx (br/htapview-last-tx-id v)))
+               (wide-run a b two s (ok-view (br/htap-apply-cdc-tx (if each w v) (dwb/make-dwcdctx tx (fx+ tx 1) (wide-events s a b two (fx+ tx 1) (car txs) 1)))) (model m (car txs)) (cdr txs) each))))))
+(def- first-model ((i i64) (n i64) (m (map i64 i64))) -> (map i64 i64) (if (fx> i n) m (first-model (fx+ i 1) n (put m i 1))))
+(def- wide ((name str) (a sc/DwType) (b sc/DwType) (two bool) (n i64)) -> bool !io
+  (let* ((make (lambda ((null-ok bool)) -> (res/Result sc/DwSchema sc/DwErr)
+                 (sc/dw-make-schema "t" (sc/dw-pvec-from-list (list (sc/make-dwcoldef "v" (sc/DwI64) nil) (sc/make-dwcoldef "a" a nil) (sc/make-dwcoldef "b" b null-ok))) (sc/dw-pvec-from-list (if two (list 1 2) (list 1))))))
+         (s (match (make (not two)) ((res/Ok x) x) ((res/Err e) (error (sc/dw-err-msg e)))))
+         (m (first-model 1 n (map))) (v (br/make-htapview 1 1 1 11 (table-of s (model-rows a b two (map-keys m) m nil)) nil (pvec-empty) 11)) (txs (shift-all (batches (rnd (fx+ n 5)) 8 (fx+ n 30))))
+         (none (br/htap-apply-cdc-tx v (dwb/make-dwcdctx 11 12 (list (dwb/make-dwcdcevent 12 1 (dwb/CdcPut (sc/dw-pvec-from-list (list (sc/DwValI64 1) (val-of a 1) (sc/DwValNull))))))))))
+    (chk (cat (str n) " rows, key " name (if two ": the rows are right, and a NULL in the key is refused" ": the rows are right"))
+         (and (wide-run a b two s v m txs t) (wide-run a b two s v m txs nil) (or (not two) (and (not (res/ok-p (make t))) (match none ((res/Err _) t) (_ nil))))))))
+(def- wide-keys () -> bool !io
+  (let ((i (sc/DwI64)) (x (sc/DwStrView)))
+    (all-ok (list (wide "integer and text" i x t 90) (wide "integer and text" i x t 2100) (wide "integer and integer" i i t 2100) (wide "text and integer" x i t 90) (wide "float and integer" (sc/DwF64) i t 90)
+                  (wide "date" (sc/DwDate32) i nil 2100) (wide "time" (sc/DwTsUs) i nil 2100) (wide "32-bit integer" (sc/DwI32) i nil 90)))))
+
+;; A delete entry that is not newer than the base snapshot is part of it already.
+(def- old-delete () -> bool !io
+  (let* ((x (key-base 'text 60)) (v (ok-view (br/htap-open-grid x 1))) (t1 (br/htapview-dw-table v)) (one (lambda ((i i64)) -> str (match (f/dw-pk-encode-canonical (c/dwtable-schema t1) (pvec-push (pvec-push (pvec-empty) (sc/DwValI64 1)) (match (key-val 'text i) ((dbt/DbText k) (sc/DwValStr k)) (_ (sc/DwValNull))))) ((res/Ok b) b) ((res/Err e) (error (sc/dw-err-msg e))))))
+         (w (br/make-htapview 1 1 1 11 t1 nil (sc/dw-pvec-from-list (list (f/make-dwdelentry (one 5) 10 1) (f/make-dwdelentry (one 6) 11 0) (f/make-dwdelentry (one 7) 12 1))) 12)))
+    (chk "text keys: only a delete after the base snapshot counts" (key-same-p (ok-view (br/htap-compact-grid w)) (with-tx (key-db 'text x (list (cons 7 0))) 12)))))
+
+;; Ascending integers in each stripe, but not across: an update and a delete behind the first stripe.
+(def- stripe-order () -> bool !io
+  (let ((x (key-base 'stripe 65600))) (chk "65600 rows whose keys ascend only within each stripe" (key-run 'stripe (ok-view (br/htap-open-grid x 1)) x (list (list (cons 65590 5) (cons 7 6) (cons 65591 0))) t))))
+
+(def- other-keys () -> bool !io
+  (all-ok (list (wide-keys) (bools) (other-key 'int 60 20) (other-key 'int 2060 6) (other-key 'int 5000 4) (other-key 'chunk 4100 4) (stripe-order) (old-delete) (other-key 'text 60 20) (other-key 'text 2049 6) (other-key 'text 5000 4) (other-key 'bytes 60 20) (other-key 'bytes 2100 4) (other-key 'f64 60 20) (other-key 'f64 4100 4))))
+
+;; The durable actor of a table with text keys: its answers before the flush, and its files. A flush can't know the order of the new rows, so the
+;; next start finds other files. It goes on when nothing can be written, and writes them once when it can.
+(def- puts-of ((i i64) (n i64)) -> (list st/TxnOp) (if (fx> i n) nil (cons (st/TxnPut 1 i (key-row 'text i 9)) (puts-of (fx+ i 1) n))))
+(def- nines-of ((i i64) (n i64)) -> (list (pair i64 i64)) (if (fx> i n) nil (cons (cons i 9) (nines-of (fx+ i 1) n))))
+(def- text-actor ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (key-base 'text 3000)) (y (with-tx (key-db 'text x (cons (cons 7 9) (nines-of 3001 3009))) 12)) (go (lambda ((z st/DbSnap)) -> str (match (cdc/dw-htap-durable-start w "t" z 1 7 1 0) ((res/Ok b) (progn (cdc/dw-htap-durable-stop b) "")) ((res/Err e) (sc/dw-err-msg e)))))
+         (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (p (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 11 12 1 (cons (st/TxnPut 1 7 (key-row 'text 7 9)) (puts-of 3001 3009)))))
+         (ones (cdc/dw-htap-durable-query-count a 0 1 1)) (nines (cdc/dw-htap-durable-query-count a 0 9 9)) (fl (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a)) (got (rows-of w)) (_b (block w)) (r (go y)) (bad (go (with-tx (key-db 'text y (list (cons 8 2))) 12))) (_u (unblock w))
+         (v (version w)) (r2 (go y)) (v2 (version w)) (r3 (go y)) (got2 (rows-of w)))
+    (chk "the actor of a table with text keys" (and (res/ok-p p) (match ones ((res/Ok 2999) t) (_ nil)) (match nines ((res/Ok 10) t) (_ nil)) (res/ok-p fl) (equal got "[3009,3089]") (equal r "") (not (equal bad "")) (fx= v 2) (equal r2 "") (fx= v2 3) (equal r3 "") (fx= (version w) 3) (equal got2 got)))))
+(def- rows-of ((w str)) -> str (!io !fs !fs-ro !try)
+  (th/rows-str (aql/dwaqlresult-rows (th/ok-or-err (aql/dw-aql-query (sc/dw-default-config) (put (map) "t" (th/ok-or-err (ds/dw-open-table (cat w "/t") (f/LOCK-MODE-M2)))) "(query :from t :select ((count *) (sum v)))"))) ""))
 
 (def- on-disk ((w str)) -> str (!io !fs !fs-ro !try)
   (th/rows-str (aql/dwaqlresult-rows (th/ok-or-err (aql/dw-aql-query (sc/dw-default-config) (put (map) "t" (th/ok-or-err (ds/dw-open-table (cat w "/t") (f/LOCK-MODE-M2)))) "(query :from t :select ((count *) (sum v) (sum id)))"))) ""))
@@ -138,8 +244,8 @@
          (fl2 (cdc/dw-htap-durable-flush a)) (cnt2 (cdc/dw-htap-durable-query-count a 1 900001 900009)) (agg2 (cdc/dw-htap-durable-query-agg a 1 0)) (_s (cdc/dw-htap-durable-stop a)))
     (all-ok (list
       (chk "a gap refuses only that push" (and (refuses-p gap (list "gap")) (match first ((res/Ok 0) t) (_ nil)) (res/ok-p good)))
-      (chk "after a refused push every push, flush and query names it" (and (refuses-p bad (list "lock")) (refuses-p next names) (refuses-p other names) (refuses-p fl names) (refuses-p cnt names) (refuses-p agg names) (refuses-p still names)))
-      (chk "stats and transactions that are already applied still work" (and (res/ok-p st1) (match old ((res/Ok 11) t) (_ nil))))
+      (chk "after a refused push every push, flush, query and the stats name it" (and (refuses-p bad (list "lock")) (refuses-p st1 names) (refuses-p next names) (refuses-p other names) (refuses-p fl names) (refuses-p cnt names) (refuses-p agg names) (refuses-p still names)))
+      (chk "a transaction that is already applied still gets its ok" (match old ((res/Ok 11) t) (_ nil)))
       (chk "the same transaction can be sent again and then all is well" (and (refuses-p again (list "lock")) (res/ok-p good2) (res/ok-p fl2) (match cnt2 ((res/Ok 2) t) (_ nil)) (res/ok-p agg2) (equal (on-disk w) (on-disk-of w (next-db (next-db x (list (cons 900001 3))) (list (cons 900002 4)))))))))))
 ;; What the files have when a start writes x in the new directory w/fresh.
 (def- on-disk-of ((w str) (x st/DbSnap)) -> str (!io !fs !fs-ro !try !actors)
@@ -150,6 +256,68 @@
   (let* ((x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (bad (br/db-cdc-events->dw-tx-for-table 11 12 1 (list (st/TxnPut 1 5 (dbt/make-dbrow 5 (vec (dbt/DbInt 5))))))) (r (cdc/dw-htap-durable-push-tx a bad))
          (fl (cdc/dw-htap-durable-flush a)) (r2 (cdc/dw-htap-durable-push-tx a (tx-of 11 (list (cons 900001 3))))) (_s (cdc/dw-htap-durable-stop a)) (b (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (r3 (cdc/dw-htap-durable-push-tx b (tx-of 11 (list (cons 900001 3))))) (_s2 (cdc/dw-htap-durable-stop b)))
     (chk "an invalid transaction is named until the table is started again" (and (refuses-p r (list "column count")) (refuses-p fl (list "transaction 12 was refused")) (refuses-p r2 (list "transaction 12 was refused")) (res/ok-p r3)))))
+
+;; A number that is applied already can come with nonsense. It is no missing change, and it must not take the place of one.
+(def- old-nonsense ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 1))) (one (tx-of 11 (list (cons 900001 3)))) (zero (dwb/make-dwcdctx 0 0 nil)) (r0 (cdc/dw-htap-durable-push-tx a zero)) (f0 (cdc/dw-htap-durable-flush a)) (_b (block w)) (bad (cdc/dw-htap-durable-push-tx a one)) (r1 (cdc/dw-htap-durable-push-tx a zero))
+         (fl (cdc/dw-htap-durable-flush a)) (_u (unblock w)) (good (cdc/dw-htap-durable-push-tx a one)) (f2 (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a)))
+    (chk "an invalid old transaction hides no refused one" (and (not (res/ok-p r0)) (res/ok-p f0) (not (res/ok-p bad)) (not (res/ok-p r1)) (refuses-p fl (list "transaction 12 was refused")) (res/ok-p good) (res/ok-p f2)))))
+
+;; A refused transaction with a NaN is the same one when it comes again, bit for bit, and one with other bits is not.
+(def- nan-tx ((bits str)) -> dwb/DwCdcTx
+  (dwb/make-dwcdctx 11 12 (list (dwb/make-dwcdcevent 12 1 (dwb/CdcPut (sc/dw-pvec-from-list (list (sc/DwValI64 9) (sc/DwValI64 900001) (sc/DwValNull) (sc/DwValF64 (bytes-f64-at bits 0)) (sc/DwValBool t) (sc/DwValNull) (sc/DwValNull))))))))
+(def- nan-retry ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((a (th/ok-or-err (cdc/dw-htap-durable-start w "t" (base 100) 1 7 1 1))) (one (cat (bytes-u32 1) (bytes-u32 2146959360))) (two (cat (bytes-u32 2) (bytes-u32 2146959360))) (zero (cat (bytes-u32 0) (bytes-u32 0))) (minus (cat (bytes-u32 0) (bytes-u32 2147483648)))
+         (_b (block w)) (r (cdc/dw-htap-durable-push-tx a (nan-tx one))) (_u (unblock w)) (other (cdc/dw-htap-durable-push-tx a (nan-tx two))) (good (cdc/dw-htap-durable-push-tx a (nan-tx one))) (fl (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a))
+         (b (th/ok-or-err (cdc/dw-htap-durable-start (cat w "/z") "t" (base 100) 1 7 1 1))) (_b2 (block (cat w "/z"))) (z (cdc/dw-htap-durable-push-tx b (nan-tx zero))) (_u2 (unblock (cat w "/z"))) (z2 (cdc/dw-htap-durable-push-tx b (nan-tx minus))) (z3 (cdc/dw-htap-durable-push-tx b (nan-tx zero))) (_s2 (cdc/dw-htap-durable-stop b)))
+    (chk "a refused transaction with a NaN can be sent again" (and (refuses-p r (list "lock")) (refuses-p other (list "was refused")) (res/ok-p good) (res/ok-p fl) (refuses-p z (list "lock")) (refuses-p z2 (list "was refused")) (res/ok-p z3)))))
+
+;; A delete names the row key. Where the key column has something else, the actor refuses it with the names of the table and the row, and a new start brings the
+;; files up to date.
+(def- lost-delete ((w str) (ty sym) (n i64) (i i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/" (str ty) (str i))) (_m (sys-mkdir d)) (x (key-base ty n)) (y (with-tx (key-db ty x (list (cons i 0))) 12)) (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 0)))
+         (r (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 11 12 1 (list (st/TxnDel 1 i))))) (fl (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a)) (old (rows-of d)) (_n (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start d "t" y 1 7 1 0)))) (new (rows-of d)))
+    (chk (cat "a delete in a table with a key of type " (str ty) " is refused by name")
+         (and (refuses-p r (list (cat "row key " (str i)) "table t")) (refuses-p fl (list "transaction 12 was refused" (cat "row key " (str i)))) (equal old (cat "[" (str n) "," (str n) "]")) (equal new (cat "[" (str (fx- n 1)) "," (str (fx- n 1)) "]"))))))
+;; The row keys 4 and 3 read as the length of a text would name a key of four or three bytes.
+(def- lost-deletes ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (all-ok (list (lost-delete w 'int 100 5) (lost-delete w 'text 100 5) (lost-delete w 'text 100 4) (lost-delete w 'bytes 100 4) (lost-delete w 'f64 100 5) (lost-delete w 'bool 2 1) (lost-delete w 'chunk 4100 3000))))
+
+;; All rows have their row key in the key column. A row that hasn't would replace another one, leave its old one, or make deletes unsafe, so it is refused by name.
+(def- odd-put ((w str) (name str) (k i64) (c1 i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/" name)) (_m (sys-mkdir d)) (x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 0))) (r1 (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 11 12 1 (list (st/TxnDel 1 (key 5))))))
+         (odd (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 12 13 1 (list (st/TxnPut 1 k (dbt/make-dbrow k (dbt/dbrow-vals (row c1 3)))))))) (fl (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a)))
+    (chk (cat name ": refused by name") (and (res/ok-p r1) (refuses-p odd (list "table t" (cat "row key " (str k) " ") (cat "key value " (str c1)))) (refuses-p fl (list "transaction 13 was refused")) (fx= (version d) 1)))))
+;; An empty table takes any keys. From then on its deletes are refused, and so they are after a start with such rows.
+(def- odd-table ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 0)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (put (lambda ((tx i64) (k i64) (c1 i64)) -> dwb/DwCdcTx (br/db-cdc-events->dw-tx-for-table tx (fx+ tx 1) 1 (list (st/TxnPut 1 k (dbt/make-dbrow k (dbt/dbrow-vals (row c1 3))))))))
+         (r1 (cdc/dw-htap-durable-push-tx a (put 11 1 501))) (r2 (cdc/dw-htap-durable-push-tx a (put 12 2 502))) (r3 (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table 13 14 1 (list (st/TxnDel 1 1))))) (_s (cdc/dw-htap-durable-stop a)))
+    (chk "an empty table takes rows with other keys, and then no deletes" (and (res/ok-p r1) (res/ok-p r2) (refuses-p r3 (list "table t" "row key 1,"))))))
+(def- odd-insert ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (all-ok (list (odd-put w "a new row with the key value of another" 900001 (key 9)) (odd-put w "a changed key value" (key 9) 900002) (odd-put w "a new row with a key value of its own" 900001 900002) (odd-table w))))
+
+;; Two rows with the same value in the key column, or one without a value, have no place in the files. The start names them and leaves nothing behind.
+(def- unfit-keys ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((go (lambda ((ty sym) (v dbt/DbVal)) -> str
+               (match (cdc/dw-htap-durable-start w "t" (with-tx (ok-snap (st/db-snap-put (key-base ty 10) 1 (dbt/make-dbrow 11 (vec (dbt/DbInt 1) v)))) 11) 1 7 1 0)
+                 ((res/Err e) (sc/dw-err-msg e)) ((res/Ok a) (progn (cdc/dw-htap-durable-stop a) "started")))))
+         (a (go 'int (key-val 'int 3))) (b (go 'text (key-val 'text 4))) (n (go 'int (dbt/DbNull))) (m (go 'text (dbt/DbNull))))
+    (chk "a doubled or a missing key value is refused with the names of the rows"
+         (and (all-in a (list "duplicate PK" "table t" "row keys 3 and 11")) (all-in b (list "duplicate PK" "table t" "row keys 4 and 11")) (all-in n (list "NULL" "table t" "row key 11")) (all-in m (list "NULL" "row key 11")) (null (sys-stat (cat w "/t")))))))
+
+;; A column segment has the row keys beside its values. They must not get into the key column of the files.
+(def- segment-keys ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (key-base 'int 3000)) (plain (cat w "/plain")) (_p (sys-mkdir plain)) (_a (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start w "t" (ok-snap (st/db-ensure-col-segment x 1 0)) 1 7 1 0)))) (_b (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start plain "t" x 1 7 1 0))))
+         (all (lambda ((d str)) -> (list (pvec sc/DwVal)) (rv/dw-table->rows (th/ok-or-err (ds/dw-open-table (cat d "/t") (f/LOCK-MODE-M2)))))))
+    (chk "a snapshot with a column segment writes the key column, not the row keys" (and (equal (all w) (all plain)) (equal (all w) (rv/dw-table->rows (br/htapview-dw-table (ok-view (br/htap-open-grid x 1))))) (fx= (row-id (car (all w))) 99999)))))
+(def- row-id ((r (pvec sc/DwVal))) -> i64 (match (pvec-ref r 1) ((sc/DwValI64 k) k) (_ 0)))
+
+;; Two actors write the same number. With other rows the second one gets a conflict; with the same rows its work is done already.
+(def- two-writers ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 100)) (go (lambda ((d str)) -> (pid cdc/DwHtapCmd) (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 0)))) (one (tx-of 11 (list (cons 900001 3)))) (two (tx-of 11 (list (cons 900001 4))))
+         (e (cat w "/e")) (_e (sys-mkdir e)) (a (go w)) (b (go w)) (_p (cdc/dw-htap-durable-push-tx a one)) (_q (cdc/dw-htap-durable-push-tx b two)) (fb (cdc/dw-htap-durable-flush b)) (fa (cdc/dw-htap-durable-flush a)) (_sa (cdc/dw-htap-durable-stop a)) (_sb (cdc/dw-htap-durable-stop b))
+         (c (go e)) (d (go e)) (_r (cdc/dw-htap-durable-push-tx c one)) (_t (cdc/dw-htap-durable-push-tx d one)) (fd (cdc/dw-htap-durable-flush d)) (fc (cdc/dw-htap-durable-flush c)) (_sc (cdc/dw-htap-durable-stop c)) (_sd (cdc/dw-htap-durable-stop d)))
+    (chk "two actors with the same number: other rows are a conflict, the same rows are not" (and (res/ok-p fb) (refuses-p fa (list "conflict")) (equal (on-disk w) (on-disk-of w (next-db x (list (cons 900001 4))))) (res/ok-p fd) (match fc ((res/Ok 2) t) (_ nil))))))
 
 ;; A flush that fails with its changes in memory: nothing is lost, and the next one writes them.
 (def- failed-flush ((w str)) -> bool (!io !fs !fs-ro !try !actors)
@@ -191,9 +359,9 @@
         (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
-  (let* ((a (all-ok (list (edges 1) (edges 2047) (edges 2048) (edges 2049) (edges 4096) (edges 65536) (edges 65537)))) (b (repeats)) (d (all-ok (list (emptied) (shifted))))
+  (let* ((a (all-ok (list (edges 1) (edges 2047) (edges 2048) (edges 2049) (edges 4096) (stripe-edges 65536) (stripe-edges 65537)))) (b (repeats)) (d (all-ok (list (emptied) (shifted) (other-keys))))
          (e (all-ok (list (random 1 60 40) (random 2 2060 20) (random 3 6200 12) (random 4 65600 3))))
          (g (in-dir "durable" (lambda ((w str)) -> bool
-              (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1) (durable w 65537 0 0))))))
-         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
+              (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1))))))
+         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "old nonsense" old-nonsense) (in-dir "text actor" text-actor) (in-dir "deletes" lost-deletes) (in-dir "odd insert" odd-insert) (in-dir "unfit keys" unfit-keys) (in-dir "segment keys" segment-keys) (in-dir "two writers" two-writers) (in-dir "NaN" (lambda ((w str)) -> bool (progn (sys-mkdir (cat w "/z")) (nan-retry w)))) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
     (if (and a b d e g h) (progn (print "DW_HTAP_FLUSH_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_FLUSH FAILED") 1))))

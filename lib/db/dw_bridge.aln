@@ -8,7 +8,7 @@
     db-colseg->dw-stripe db-colseg->dw-stripe-opts db-snap->dw-table-fast db-cdc-events->dw-tx
     db-cdc-events->dw-tx-for-table HtapView make-htapview htapview-p htapview-table-id htapview-source-id
     htapview-incarnation htapview-base-snap-tx htapview-dw-table htapview-pending-cdc-rows htapview-pending-dels
-    htapview-last-tx-id htap-open htap-open-grid stripes-ascend-p htap-compact-grid htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
+    htapview-last-tx-id htap-open htap-open-grid stripes-ascend-p htap-compact-grid htap-row-keys-p htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
     htap-query-count-where HtapReply HtapAck HtapAggRes HtapCountRes HtapSnapRes HtapErr HtapCmd HtapPushCdc
     HtapQueryAgg HtapQueryCount HtapGetSnap HtapStop htap-actor-start htap-actor-push-cdc htap-actor-query-agg
     htap-actor-query-count htap-actor-get-snap htap-actor-stop)
@@ -256,25 +256,22 @@
   (def- dbrow->dwvals-loop ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc (pvec dws/DwVal))) -> (pvec dws/DwVal)
     (if (fx>= i n) acc (dbrow->dwvals-loop vs (fx+ i 1) n (pvec-push acc (dbval->dwval (at vs i))))))
 
-  ;; Encode a single i64 primary key into normative ALNDVD1 pk_canonical_bytes (u16_le(1) || i64_le(pk)).
-  (def- encode-i64-pk-canonical ((pk i64)) -> str (cat (bytes-byte 1) (bytes-byte 0) (bytes-u64 pk)))
-
   ;; Translate a chronological list of AlienDB TxnOps into DwCdcEvents with monotonic seq >= 1.
   (def- ops->cdc-events-loop ((tx-id i64) (filter-tid i64) (ops (list dbst/TxnOp))
                               (seq i64) (acc (list dwb/DwCdcEvent))) -> (list dwb/DwCdcEvent)
     (if (null ops)
       (reverse acc)
       (match (car ops)
-        ((dbst/TxnPut tid _ row)
+        ((dbst/TxnPut tid pk row)
          (if (and (fx>= filter-tid 0) (not (fx= tid filter-tid)))
            (ops->cdc-events-loop tx-id filter-tid (cdr ops) seq acc)
            (let* ((vs (dbt/dbrow-vals row)) (dw-r (dbrow->dwvals-loop vs 0 (len vs) (pvec-empty)))
-                  (ev (dwb/make-dwcdcevent tx-id seq (dwb/CdcPut dw-r))))
+                  (ev (dwb/make-dwcdcevent tx-id seq (dwb/CdcPutRow pk dw-r))))
              (ops->cdc-events-loop tx-id filter-tid (cdr ops) (fx+ seq 1) (cons ev acc)))))
         ((dbst/TxnDel tid pk)
          (if (and (fx>= filter-tid 0) (not (fx= tid filter-tid)))
            (ops->cdc-events-loop tx-id filter-tid (cdr ops) seq acc)
-           (let ((ev (dwb/make-dwcdcevent tx-id seq (dwb/CdcDel (encode-i64-pk-canonical pk)))))
+           (let ((ev (dwb/make-dwcdcevent tx-id seq (dwb/CdcDelRow pk))))
              (ops->cdc-events-loop tx-id filter-tid (cdr ops) (fx+ seq 1) (cons ev acc)))))
         ((dbst/TxnSchemaReg _)
          (ops->cdc-events-loop tx-id filter-tid (cdr ops) seq acc)))))
@@ -333,6 +330,16 @@
     (or (fx>= i n)
         (let* ((chs (dwc/dwstripe-chunks (pvec-ref sts i))) (k (pvec-len chs)))
           (and (fx> k 0) (chunks-ascend-p chs c 0 k first prev) (stripes-ascend-p sts c (fx+ i 1) n nil (last-pk (pvec-ref chs (fx- k 1)) c))))))
+
+  ;; Does column c of every row hold the row key?
+  (def- row-keys-p ((rows (list dbt/DbRow)) (c i64)) -> bool
+    (or (null rows)
+        (and (match (at (dbt/dbrow-vals (car rows)) c) ((dbt/DbInt x) (= x (dbt/dbrow-pk (car rows)))) (_ nil)) (row-keys-p (cdr rows) c))))
+  ;; Does the key column of table-id hold the row key in every row of snap? Then a delete by row key finds its row in the warehouse.
+  (def htap-row-keys-p ((snap dbst/DbSnap) (table-id i64)) -> bool
+    (match (dbst/db-table-by-id snap table-id)
+      ((res/Err _) nil)
+      ((res/Ok td) (let ((c (dbst/db-schema-pk-col-idx (dbst/tabledata-schema td)))) (and (fx>= c 0) (row-keys-p (dbst/db-snap-all-rows snap table-id) c))))))
 
   ;; Append all elements of pvec src into pvec dst.
   (def- pvec-append-loop ((dst (pvec a)) (src (pvec a)) (i i64) (n i64)) -> (pvec a)
@@ -449,8 +456,12 @@
   (def htap-materialize-dw ((view HtapView)) -> (res/Result dwc/DwTable dws/DwErr)
     (let* ((base-tbl (htapview-dw-table view)) (p-rows (htapview-pending-cdc-rows view))
            (p-dels (htapview-pending-dels view)))
-      (if (and (null p-rows) (fx= (pvec-len p-dels) 0))
-        (res/Ok base-tbl)
+      (cond
+        ((and (null p-rows) (fx= (pvec-len p-dels) 0)) (res/Ok base-tbl))
+        ;; The filter below knows only a key of one integer column and would keep the old rows of all others.
+        ((not (int-key-p (dwc/dwtable-schema base-tbl)))
+         (try-ok ((v (htap-compact-grid view))) (res/Ok (htapview-dw-table v))))
+        (t
         (let ((sc (dwc/dwtable-schema base-tbl)))
           (try-ok ((live-deltas (if (null p-rows) (res/Ok nil) (dwb/dw-cdc-merge-on-read sc p-rows p-dels))))
             (let* ((ks (collect-suppressed-i64-pks p-dels (htapview-base-snap-tx view) 0 (pvec-len p-dels) nil))
@@ -467,7 +478,7 @@
                                                                  (dws/dw-pvec-from-list live-deltas) 0))
                         (dstripes (dwc/dwtable-stripes delta-tbl))
                         (all-stripes (pvec-append-loop kept-stripes dstripes 0 (pvec-len dstripes))))
-                   (res/Ok (dwc/dw-table-from-stripes sc all-stripes))))))))))
+                   (res/Ok (dwc/dw-table-from-stripes sc all-stripes)))))))))))
 
   ;; Compact all pending CDC deltas into the view's base DwTable, advancing base-snap-tx to last-tx-id.
   (def htap-compact ((view HtapView)) -> (res/Result HtapView dws/DwErr)
@@ -566,22 +577,80 @@
                         (make-grid (pvec-push (grid-sts g) st) (pvec-empty) nil 0 (grid-changes g))
                         (grid-chunks sbbf-t sc c chs 0 k g))))))
 
-  ;; Compact view like htap-compact, but into the stripes that htap-open-grid builds for a snapshot with the same rows. The encoder of the files
-  ;; takes no other chunks. The rows of the base table must be in ascending order of their keys, as they are after htap-open-grid
-  ;; and after this. A deleted row, or a new one in the middle, moves all rows behind it, so the chunks from there on are built again.
+  (def- int-keys-p ((rows (list (pvec dws/DwVal))) (c i64)) -> bool
+    (or (null rows) (and (match (pvec-ref (car rows) c) ((dws/DwValI64 x) (fixnump x)) (_ nil)) (int-keys-p (cdr rows) c))))
+
+  ;; Is the key of sc one integer column? Then its value stands for the whole key.
+  (def- int-key-p ((sc dws/DwSchema)) -> bool
+    (and (fx= (pvec-len (dws/dwschema-pk-cols sc)) 1) (match (col-type sc (pk-col-idx sc)) (dws/DwI64 t) (_ nil))))
+
+  ;; Changes by canonical key bytes: the new row, or nil for a deleted key.
+  (type KeyChanges (map str (? (pvec dws/DwVal))))
+  ;; Add nil for the keys of the delete entries [i..n) that are newer than the base snapshot.
+  (def- key-dels ((dels (pvec dwf/DwDelEntry)) (base-tx i64) (i i64) (n i64) (m KeyChanges)) -> KeyChanges
+    (if (fx>= i n) m
+      (let* ((d (pvec-ref dels i)) (dtx (dwf/dwdelentry-tx-id d)) (newer (or (fx> dtx base-tx) (and (fx= dtx base-tx) (fx> (dwf/dwdelentry-seq d) 0)))))
+        (key-dels dels base-tx (fx+ i 1) n (if newer (put m (dwf/dwdelentry-pk-bytes d) nil) m)))))
+  (def- key-rows ((sc dws/DwSchema) (rows (list (pvec dws/DwVal))) (m KeyChanges)) -> (res/Result KeyChanges dws/DwErr)
+    (if (null rows) (res/Ok m)
+      (try-ok ((k (dwf/dw-pk-encode-canonical sc (car rows)))) (key-rows sc (cdr rows) (put m k (car rows))))))
+
+  ;; Rows after the changes m, last one first: a changed row keeps its place. used collects the keys of m that were met.
+  (def- key-merge ((sc dws/DwSchema) (rows (list (pvec dws/DwVal))) (m KeyChanges) (used (map str bool)) (out (list (pvec dws/DwVal))))
+                  -> (res/Result (pair (map str bool) (list (pvec dws/DwVal))) dws/DwErr)
+    (if (null rows) (res/Ok (cons used out))
+      (try-ok ((k (dwf/dw-pk-encode-canonical sc (car rows))))
+        (if (not (has m k))
+          (key-merge sc (cdr rows) m used (cons (car rows) out))
+          (let ((r (get m k))) (key-merge sc (cdr rows) m (put used k t) (if (null r) out (cons r out))))))))
+  ;; The rows, in their order, whose keys are not in used.
+  (def- key-rest ((sc dws/DwSchema) (rows (list (pvec dws/DwVal))) (used (map str bool)) (acc (list (pvec dws/DwVal))))
+                 -> (res/Result (list (pvec dws/DwVal)) dws/DwErr)
+    (if (null rows) (res/Ok (reverse acc))
+      (try-ok ((k (dwf/dw-pk-encode-canonical sc (car rows)))) (key-rest sc (cdr rows) used (if (has used k) acc (cons (car rows) acc))))))
+
+  ;; Merge chunks [i..n) into g by key bytes. A full chunk without changes is kept.
+  (def- key-chunks ((sbbf-t i64-vec) (sc dws/DwSchema) (c i64) (chs (pvec dwc/DwChunk)) (i i64) (n i64) (m KeyChanges) (used (map str bool)) (g Grid))
+                   -> (res/Result (pair (map str bool) Grid) dws/DwErr)
+    (if (fx>= i n) (res/Ok (cons used g))
+      (let* ((ch (pvec-ref chs i)) (k (dwc/dwchunk-rows ch)))
+        (try-ok ((p (key-merge sc (chunk-rows sc ch (fx- k 1) nil) m used nil)))
+          (key-chunks sbbf-t sc c chs (fx+ i 1) n m (car p)
+                      (if (and (fx= k 2048) (fx= (grid-n g) 0) (fx= (len (car p)) (len used)))
+                        (grid-chunk sbbf-t sc g ch)
+                        (grid-merge sbbf-t sc c nil (reverse (cdr p)) nil (grid-rows g) (grid-n g) g)))))))
+  (def- key-stripes ((sbbf-t i64-vec) (sc dws/DwSchema) (c i64) (sts (pvec dwc/DwStripe)) (i i64) (n i64) (m KeyChanges) (used (map str bool)) (g Grid))
+                    -> (res/Result (pair (map str bool) Grid) dws/DwErr)
+    (if (fx>= i n) (res/Ok (cons used g))
+      (let ((chs (dwc/dwstripe-chunks (pvec-ref sts i))))
+        (try-ok ((p (key-chunks sbbf-t sc c chs 0 (pvec-len chs) m used g))) (key-stripes sbbf-t sc c sts (fx+ i 1) n m (car p) (cdr p))))))
+
+  ;; Close the open rows and the last stripe of g.
+  (def- grid-table ((sbbf-t i64-vec) (sc dws/DwSchema) (g Grid)) -> dwc/DwTable
+    (dwc/dw-table-from-stripes sc (grid-sts (grid-stripe sbbf-t sc (grid-close-rows sbbf-t sc g) t))))
+
+  ;; Compact view like htap-compact, but into stripes that the encoder of the files takes: full chunks before the last one.
+  ;; With integer keys in ascending order these are the stripes that htap-open-grid builds for a snapshot with the same rows. A deleted row, or a
+  ;; new one in the middle, moves all rows behind it, so the chunks from there on are built again.
+  ;; With other keys every row is looked up by its key. A changed row keeps its place and new ones go to the end, since the order of a snapshot
+  ;; is not known here. A start then finds the same rows in another order and writes them once.
   (def htap-compact-grid ((view HtapView)) -> (res/Result HtapView dws/DwErr)
     (let* ((p-rows (htapview-pending-cdc-rows view)) (dels (htapview-pending-dels view)) (base (htapview-dw-table view))
            (sc (dwc/dwtable-schema base)) (c (pk-col-idx sc)) (sts (dwc/dwtable-stripes base)) (ltx (htapview-last-tx-id view)))
       (if (and (null p-rows) (fx= (pvec-len dels) 0))
         (res/Ok view)
         (try-ok ((live (dwb/dw-cdc-merge-on-read sc p-rows dels)))
-          (let* ((gone (collect-suppressed-i64-pks dels (htapview-base-snap-tx view) 0 (pvec-len dels) nil)) (m (put-rows live c (put-gone gone (map))))
-                 (chs (changes-of (map-keys m) m nil)) (sbbf-t (dws/dw-sbbf-make-table))
-                 (g (grid-stripes sbbf-t sc c sts 0 (pvec-len sts) (make-grid (pvec-empty) (pvec-empty) nil 0 chs)))
-                 (g2 (grid-merge sbbf-t sc c t nil (grid-changes g) (grid-rows g) (grid-n g) g))
-                 (g3 (grid-stripe sbbf-t sc (grid-close-rows sbbf-t sc g2) t)))
-            (res/Ok (make-htapview (htapview-table-id view) (htapview-source-id view) (htapview-incarnation view) ltx
-                                   (dwc/dw-table-from-stripes sc (grid-sts g3)) nil (pvec-empty) ltx)))))))
+          (let ((sbbf-t (dws/dw-sbbf-make-table)) (ns (pvec-len sts)) (btx (htapview-base-snap-tx view)) (nd (pvec-len dels))
+                (done (lambda ((tbl dwc/DwTable)) -> (res/Result HtapView dws/DwErr)
+                        (res/Ok (make-htapview (htapview-table-id view) (htapview-source-id view) (htapview-incarnation view) ltx tbl nil (pvec-empty) ltx)))))
+            (if (and (int-key-p sc) (int-keys-p live c) (stripes-ascend-p sts c 0 ns t 0))
+              (let* ((m (put-rows live c (put-gone (collect-suppressed-i64-pks dels btx 0 nd nil) (map))))
+                     (g (grid-stripes sbbf-t sc c sts 0 ns (make-grid (pvec-empty) (pvec-empty) nil 0 (changes-of (map-keys m) m nil)))))
+                (done (grid-table sbbf-t sc (grid-merge sbbf-t sc c t nil (grid-changes g) (grid-rows g) (grid-n g) g))))
+              (try-ok ((m (key-rows sc live (key-dels dels btx 0 nd (map))))
+                       (p (key-stripes sbbf-t sc c sts 0 ns m (map) (make-grid (pvec-empty) (pvec-empty) nil 0 nil)))
+                       (rest (key-rest sc live (car p) nil)))
+                (let ((g (cdr p))) (done (grid-table sbbf-t sc (grid-merge sbbf-t sc c nil rest nil (grid-rows g) (grid-n g) g)))))))))))
 
   ;; == 4. Vectorized Analytical Queries on HtapView (AlienDW Execution Engine) ==
 
