@@ -51,19 +51,18 @@ private func withNativeGame(_ call: (UnsafeMutableRawPointer?) -> Int32) -> Int3
 private func startNativeGame(seed: Int32, vw: Int32, vh: Int32) -> Int32 {
   nativeGameLock.lock()
   defer { nativeGameLock.unlock() }
-  var rc: Int32 = -1
   for _ in 0..<2 {
     if nativeGameQueue == nil {
       nativeGameQueue = ag_bridge_open(
         Int32(MemoryLayout<pthread_mutex_t>.stride), Int32(MemoryLayout<pthread_cond_t>.stride))
     }
     guard let ctx = nativeGameQueue else { return -1 }
-    rc = ag_bridge_init(ctx, seed, vw, vh)
+    let rc = ag_bridge_init(ctx, seed, vw, vh)
     if rc != -3 { return rc }
     _ = ag_bridge_close(ctx)
     nativeGameQueue = nil
   }
-  return rc
+  return -3
 }
 
 // Typed Alien-S leaves (ext/game/native/ag_apple_host_s.als, which has the build commands). A byte length follows each buffer.
@@ -76,30 +75,17 @@ private func startNativeGame(seed: Int32, vw: Int32, vh: Int32) -> Int32 {
 private let kAgdlMetalSource = """
 #include <metal_stdlib>
 using namespace metal;
-struct AgLightUniform {
-  float lx; float ly;
-  float lr; float lg; float lb;
-  float enabled;
-};
-struct VOut {
-  float4 pos [[position]];
-  float2 ndc;
-  float4 col;
-};
+struct AgLightUniform { float lx, ly, lr, lg, lb, enabled; };
+struct VOut { float4 pos [[position]]; float2 ndc; float4 col; };
 vertex VOut agdl_vs(uint vid [[vertex_id]], const device float *buf [[buffer(0)]]) {
   uint o = vid * 7;
-  VOut out;
-  out.pos = float4(buf[o], buf[o+1], buf[o+2], 1.0);
-  out.ndc = float2(buf[o], buf[o+1]);
-  out.col = float4(buf[o+3], buf[o+4], buf[o+5], buf[o+6]);
-  return out;
+  return VOut{ float4(buf[o], buf[o+1], buf[o+2], 1.0), float2(buf[o], buf[o+1]), float4(buf[o+3], buf[o+4], buf[o+5], buf[o+6]) };
 }
 fragment float4 agdl_fs(VOut in [[stage_in]], constant AgLightUniform &u [[buffer(1)]]) {
   float3 c = in.col.rgb;
   if (u.enabled > 0.5) {
     float2 d = in.ndc - float2(u.lx, u.ly);
-    float att = 1.0 / (1.0 + 3.2 * dot(d, d));
-    c = min(float3(1.0), c + float3(u.lr, u.lg, u.lb) * (0.42 * att));
+    c = min(float3(1.0), c + float3(u.lr, u.lg, u.lb) * (0.42 / (1.0 + 3.2 * dot(d, d))));
   }
   return float4(c, in.col.a);
 }
@@ -120,8 +106,8 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
   private var audioEngine: AVAudioEngine?
   private let synthState = NativeSynthState()
   private var activeGame: Int = 2 // 0=Hyperion 3D, 1=Aether Drift 3D, 2=Void Sentinel 3D
-  private let gameNames = ["HYPERION 3D", "AETHER DRIFT", "VOID SENTINEL"]
-  private let gameSeeds: [Int32] = [20263002, 20268001, 20269001] // %3 == 0, 1, 2
+  private let games: [(seg: String, name: String, seed: Int32)] = [
+    ("HYP", "HYPERION 3D", 20263002), ("AETHER", "AETHER DRIFT", 20268001), ("SENTINEL", "VOID SENTINEL", 20269001)] // seed%3 == 0, 1, 2
   private var dlBuf = [UInt8](repeating: 0, count: 131072)
   private var aginBuf = [UInt8](repeating: 0, count: 64)
   private var agovBuf = [UInt8](repeating: 0, count: 528)
@@ -142,13 +128,17 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    view.backgroundColor = UIColor(red: 0.02, green: 0.04, blue: 0.09, alpha: 1)
-
-    guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
-      fatalError("Metal device unavailable")
+    func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> UIColor { UIColor(red: r, green: g, blue: b, alpha: a) }
+    func mono(_ size: CGFloat, _ weight: UIFont.Weight = .bold) -> UIFont { UIFont.monospacedSystemFont(ofSize: size, weight: weight) }
+    func style(_ v: UIView, _ bg: UIColor, _ radius: CGFloat = 0, _ border: UIColor? = nil) {
+      v.translatesAutoresizingMaskIntoConstraints = false
+      v.backgroundColor = bg
+      if let b = border { v.layer.cornerRadius = radius; v.layer.borderWidth = 1; v.layer.borderColor = b.cgColor }
+      view.addSubview(v)
     }
-    device = dev
-    queue = q
+    view.backgroundColor = rgb(0.02, 0.04, 0.09)
+    guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else { fatalError("Metal device unavailable") }
+    device = dev; queue = q
 
     mtkView = MTKView(frame: view.bounds, device: device)
     mtkView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -160,86 +150,60 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     view.addSubview(mtkView)
 
     let lib = try! device.makeLibrary(source: kAgdlMetalSource, options: nil)
-    let vs = lib.makeFunction(name: "agdl_vs")!
-    let fs = lib.makeFunction(name: "agdl_fs")!
-
-    func buildPipe(additive: Bool, opaqueDepth: Bool) -> MTLRenderPipelineState {
+    let vs = lib.makeFunction(name: "agdl_vs")!, fs = lib.makeFunction(name: "agdl_fs")!
+    func pipe(additive: Bool, opaqueDepth: Bool) -> MTLRenderPipelineState {
       let d = MTLRenderPipelineDescriptor()
-      d.vertexFunction = vs
-      d.fragmentFunction = fs
-      d.colorAttachments[0].pixelFormat = mtkView.colorPixelFormat
+      d.vertexFunction = vs; d.fragmentFunction = fs
       d.depthAttachmentPixelFormat = mtkView.depthStencilPixelFormat
-      d.colorAttachments[0].isBlendingEnabled = !opaqueDepth
+      let ca: MTLRenderPipelineColorAttachmentDescriptor = d.colorAttachments[0]
+      ca.pixelFormat = mtkView.colorPixelFormat
+      ca.isBlendingEnabled = !opaqueDepth
       if !opaqueDepth {
-        d.colorAttachments[0].rgbBlendOperation = .add
-        d.colorAttachments[0].alphaBlendOperation = .add
-        d.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        d.colorAttachments[0].destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
-        d.colorAttachments[0].sourceAlphaBlendFactor = .one
-        d.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        ca.rgbBlendOperation = .add; ca.alphaBlendOperation = .add
+        ca.sourceRGBBlendFactor = .sourceAlpha; ca.destinationRGBBlendFactor = additive ? .one : .oneMinusSourceAlpha
+        ca.sourceAlphaBlendFactor = .one; ca.destinationAlphaBlendFactor = .oneMinusSourceAlpha
       }
       return try! device.makeRenderPipelineState(descriptor: d)
     }
-    depthPipe = buildPipe(additive: false, opaqueDepth: true)
-    alphaPipe = buildPipe(additive: false, opaqueDepth: false)
-    addPipe = buildPipe(additive: true, opaqueDepth: false)
-
-    let dsOn = MTLDepthStencilDescriptor()
-    dsOn.depthCompareFunction = .lessEqual
-    dsOn.isDepthWriteEnabled = true
-    depthStateOn = device.makeDepthStencilState(descriptor: dsOn)!
-
-    let dsOff = MTLDepthStencilDescriptor()
-    dsOff.depthCompareFunction = .always
-    dsOff.isDepthWriteEnabled = false
-    depthStateOff = device.makeDepthStencilState(descriptor: dsOff)!
+    func depth(_ cmp: MTLCompareFunction, _ write: Bool) -> MTLDepthStencilState {
+      let d = MTLDepthStencilDescriptor(); d.depthCompareFunction = cmp; d.isDepthWriteEnabled = write
+      return device.makeDepthStencilState(descriptor: d)!
+    }
+    depthPipe = pipe(additive: false, opaqueDepth: true)
+    alphaPipe = pipe(additive: false, opaqueDepth: false)
+    addPipe = pipe(additive: true, opaqueDepth: false)
+    depthStateOn = depth(.lessEqual, true)
+    depthStateOff = depth(.always, false)
 
     hudLabel = UILabel()
-    hudLabel.translatesAutoresizingMaskIntoConstraints = false
-    hudLabel.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
-    hudLabel.textColor = UIColor(red: 0.35, green: 0.96, blue: 1.0, alpha: 1.0)
-    hudLabel.backgroundColor = UIColor(red: 0.03, green: 0.07, blue: 0.14, alpha: 0.82)
-    hudLabel.layer.cornerRadius = 10
-    hudLabel.layer.masksToBounds = true
-    hudLabel.layer.borderWidth = 1
-    hudLabel.layer.borderColor = UIColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 0.55).cgColor
-    hudLabel.textAlignment = .center
-    hudLabel.text = "  NATIVE ARM64 | APPLE METAL | HYPERION 3D v2  "
-    view.addSubview(hudLabel)
-    NSLayoutConstraint.activate([
-      hudLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-      hudLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -14),
-      hudLabel.heightAnchor.constraint(equalToConstant: 30)
-    ])
+    hudLabel.font = mono(11); hudLabel.textColor = rgb(0.35, 0.96, 1.0)
+    hudLabel.layer.masksToBounds = true; hudLabel.textAlignment = .center
+    style(hudLabel, rgb(0.03, 0.07, 0.14, 0.82), 10, rgb(0.22, 0.74, 0.97, 0.55))
 
     mutBtn = UIButton(type: .system)
-    mutBtn.translatesAutoresizingMaskIntoConstraints = false
-    mutBtn.titleLabel?.font = UIFont.monospacedSystemFont(ofSize: 11, weight: .bold)
-    mutBtn.setTitle("  LIVE AGOV: GEN 0  ", for: .normal)
-    mutBtn.setTitleColor(UIColor(red: 1.0, green: 0.45, blue: 0.90, alpha: 1.0), for: .normal)
-    mutBtn.backgroundColor = UIColor(red: 0.14, green: 0.04, blue: 0.18, alpha: 0.86)
-    mutBtn.layer.cornerRadius = 12
-    mutBtn.layer.borderWidth = 1
-    mutBtn.layer.borderColor = UIColor(red: 0.96, green: 0.36, blue: 0.85, alpha: 0.72).cgColor
+    mutBtn.titleLabel?.font = mono(11)
+    mutBtn.setTitleColor(rgb(1.0, 0.45, 0.90), for: .normal)
     mutBtn.addTarget(self, action: #selector(toggleMutator), for: .touchUpInside)
-    view.addSubview(mutBtn)
+    style(mutBtn, rgb(0.14, 0.04, 0.18, 0.86), 12, rgb(0.96, 0.36, 0.85, 0.72))
 
-    gameSeg = UISegmentedControl(items: ["HYP", "AETHER", "SENTINEL"])
+    gameSeg = UISegmentedControl(items: games.map { $0.seg })
     gameSeg.selectedSegmentIndex = activeGame
-    gameSeg.translatesAutoresizingMaskIntoConstraints = false
-    gameSeg.backgroundColor = UIColor(red: 0.04, green: 0.08, blue: 0.16, alpha: 0.88)
-    gameSeg.selectedSegmentTintColor = UIColor(red: 0.08, green: 0.72, blue: 0.56, alpha: 0.92)
-    gameSeg.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.75, green: 0.88, blue: 1.0, alpha: 1), .font: UIFont.monospacedSystemFont(ofSize: 10, weight: .bold)], for: .normal)
-    gameSeg.setTitleTextAttributes([.foregroundColor: UIColor(red: 0.02, green: 0.06, blue: 0.12, alpha: 1), .font: UIFont.monospacedSystemFont(ofSize: 10, weight: .heavy)], for: .selected)
+    gameSeg.selectedSegmentTintColor = rgb(0.08, 0.72, 0.56, 0.92)
+    gameSeg.setTitleTextAttributes([.foregroundColor: rgb(0.75, 0.88, 1), .font: mono(10)], for: .normal)
+    gameSeg.setTitleTextAttributes([.foregroundColor: rgb(0.02, 0.06, 0.12), .font: mono(10, .heavy)], for: .selected)
     gameSeg.addTarget(self, action: #selector(onSwitchGame), for: .valueChanged)
-    view.addSubview(gameSeg)
+    style(gameSeg, rgb(0.04, 0.08, 0.16, 0.88))
 
+    let safe = view.safeAreaLayoutGuide
     NSLayoutConstraint.activate([
-      gameSeg.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 10),
-      gameSeg.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+      hudLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+      hudLabel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -14),
+      hudLabel.heightAnchor.constraint(equalToConstant: 30),
+      gameSeg.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 10),
+      gameSeg.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
       gameSeg.heightAnchor.constraint(equalToConstant: 28),
-      mutBtn.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -10),
-      mutBtn.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+      mutBtn.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -10),
+      mutBtn.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
       mutBtn.heightAnchor.constraint(equalToConstant: 28)
     ])
 
@@ -263,57 +227,53 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     audioEngine = eng
   }
 
+  private func setMutator(_ gen: UInt32) {
+    mutGen = gen
+    mutBtn.setTitle("  AGOV GEN \(gen)  ", for: .normal)
+  }
+
   private func bootSelectedGame() {
     tick = 0
-    let seed = gameSeeds[activeGame]
-    let r1 = startNativeGame(seed: seed, vw: vw, vh: vh)
-    hudLabel.text = "  ARM64 METAL | \(gameNames[activeGame]) | init=\(r1)  "
+    let game = games[activeGame]
+    let r1 = startNativeGame(seed: game.seed, vw: vw, vh: vh)
+    hudLabel.text = "  ARM64 METAL | \(game.name) | init=\(r1)  "
     for _ in 0..<45 { stepSim() }
-    mutGen = 1
-    mutBtn.setTitle("  AGOV GEN 1  ", for: .normal)
+    setMutator(1)
     for _ in 0..<30 { stepSim() }
   }
 
   @objc private func onSwitchGame() {
-    activeGame = max(0, min(2, gameSeg.selectedSegmentIndex))
+    activeGame = max(0, min(games.count - 1, gameSeg.selectedSegmentIndex))
     bootSelectedGame()
   }
 
-  @objc private func toggleMutator() {
-    mutGen = (mutGen == 0) ? 1 : 0
-    mutBtn.setTitle(mutGen > 0 ? "  AGOV GEN \(mutGen)  " : "  AGOV GEN 0  ", for: .normal)
-  }
+  @objc private func toggleMutator() { setMutator(mutGen == 0 ? 1 : 0) }
 
   private func stepSim() {
     tick &+= 1
     _ = ag_apple_input(&aginBuf, 64, Int64(tick), ptrDown ? 1 : 0, Int64(vw), Int64(vh), ptrX, ptrY)
-    if mutGen > 0 {
-      _ = ag_apple_override(&agovBuf, 528, Int64(mutGen))
-      _ = aginBuf.withUnsafeBufferPointer { ip in
-        agovBuf.withUnsafeBufferPointer { op in
-          withNativeGame { ag_bridge_step_ovr($0, ip.baseAddress!, 64, op.baseAddress!, 528, 16667) }
+    let ovrLen: Int32 = mutGen > 0 ? 528 : 0
+    if ovrLen > 0 { _ = ag_apple_override(&agovBuf, 528, Int64(mutGen)) }
+    _ = aginBuf.withUnsafeBufferPointer { ip in
+      agovBuf.withUnsafeBufferPointer { op in
+        withNativeGame {
+          ovrLen > 0
+            ? ag_bridge_step_ovr($0, ip.baseAddress!, 64, op.baseAddress!, ovrLen, 16667)
+            : ag_bridge_step($0, ip.baseAddress!, 64, 16667)
         }
-      }
-    } else {
-      _ = aginBuf.withUnsafeBufferPointer { p in
-        withNativeGame { ag_bridge_step($0, p.baseAddress!, 64, 16667) }
       }
     }
   }
 
   override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-    if let t = touches.first {
-      let pt = t.location(in: view)
-      ptrX = Float(pt.x / max(1, view.bounds.width)) * Float(vw)
-      ptrY = Float(pt.y / max(1, view.bounds.height)) * Float(vh)
-      ptrDown = true
-    }
+    guard let t = touches.first else { return }
+    let pt = t.location(in: view)
+    ptrX = Float(pt.x / max(1, view.bounds.width)) * Float(vw)
+    ptrY = Float(pt.y / max(1, view.bounds.height)) * Float(vh)
+    ptrDown = true
   }
 
-  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-    touchesBegan(touches, with: event)
-  }
-
+  override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { touchesBegan(touches, with: event) }
   override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { ptrDown = false }
   override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) { ptrDown = false }
 
@@ -332,17 +292,16 @@ final class AlienMetalViewController: UIViewController, MTKViewDelegate {
     func word(_ off: Int) -> UInt32 { frame.load(fromByteOffset: off, as: UInt32.self) }
     func level(_ off: Int) -> Double { Double(frame.load(fromByteOffset: off, as: Float.self)) }
     synthState.trigger(sfx: word(56))
-    hudLabel.text = "  METAL Z32 | \(gameNames[activeGame]) | GEN \(mutGen) | T\(tick) | \(word(52))T  "
+    hudLabel.text = "  METAL Z32 | \(games[activeGame].name) | GEN \(mutGen) | T\(tick) | \(word(52))T  "
 
     guard let pass = view.currentRenderPassDescriptor,
           let drawable = view.currentDrawable,
           let cmd = queue.makeCommandBuffer() else { return }
-    pass.colorAttachments[0].clearColor = MTLClearColor(red: level(24), green: level(28), blue: level(32), alpha: 1.0)
-    pass.colorAttachments[0].loadAction = .clear
-    pass.colorAttachments[0].storeAction = .store
-    pass.depthAttachment.clearDepth = 1.0
-    pass.depthAttachment.loadAction = .clear
-    pass.depthAttachment.storeAction = .dontCare
+    let ca: MTLRenderPassColorAttachmentDescriptor = pass.colorAttachments[0]
+    ca.clearColor = MTLClearColor(red: level(24), green: level(28), blue: level(32), alpha: 1.0)
+    ca.loadAction = .clear; ca.storeAction = .store
+    let da: MTLRenderPassDepthAttachmentDescriptor = pass.depthAttachment
+    da.clearDepth = 1.0; da.loadAction = .clear; da.storeAction = .dontCare
     guard let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
 
     // Pass 0: backdrop sky gradient; 1: opaque 3D triangles with hardware depth32Float Z-buffer + dynamic
