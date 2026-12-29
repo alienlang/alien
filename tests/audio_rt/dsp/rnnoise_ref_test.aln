@@ -1,10 +1,13 @@
 ;;; tests/audio_rt/dsp/rnnoise_ref_test.aln -- The shipped RNNoise tables, network and band gains against scalar f64 references
 (import ml.math_pure :as mp)
 (import audio_rt.eval :as ev)
+(import audio_rt.ir :as ir)
+(import audio_rt.fft_common :as fc)
+(import audio_rt.nodes_rnnoise_feat :as rnf)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnnoise :as nrn)
 (import audio_rt.nodes_rnnoise_weights :as rnw)
-(import audio_rt_ref_helpers :only (lcg lcg-unit f64v region start out-chan mono))
+(import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v region start out-chan mono run-block near-abs))
 (import audio_rt_test_helpers :only (first-fail fabs))
 (import dsp.sample_helpers :only (ref-tanh ref-logistic))
 ;; ---- 1. Tables ----
@@ -79,6 +82,69 @@
   (cond ((fx>= k 481) t) ((null (cdr es)) (and (f64= (f64-vec-ref gf k) 0.0) (bins-ok gf tr es b (fx+ k 1)))) ((fx= k (car (cdr es))) (bins-ok gf tr (cdr es) (fx+ b 1) k))
         (t (let ((f (f64/ (f64 (fx- k (car es))) (f64 (fx- (car (cdr es)) (car es))))))
              (and (f64< (fabs (f64- (f64-vec-ref gf k) (f64+ (f64* (f64- 1.0 f) (f64-vec-ref tr (fx+ 64 b))) (f64* f (f64-vec-ref tr (fx+ 65 b)))))) 1.0e-5) (bins-ok gf tr es b (fx+ k 1)))))))
+;; A direct band-energy caller isolates endpoint weights from the neural network and pitch filter.
+(def- band-program ((fused bool)) -> sc/Program
+  (let* ((f32 (ir/TF32)) (k (ir/IVar "k"))
+         (body (append (rnf/emit-rnnoise-unpack-once)
+                 (append (list (ir/SFor "k" 480
+                   (list (ir/SStore f32 "rn_xre" k (fc/safe-f (ir/XBlockIn 0 k)))
+                         (ir/SStore f32 "rn_xim" k (fc/safe-f (ir/XBlockIn 1 k))))))
+                   (rnf/emit-band-energy fused "rn_xre" "rn_xim" "rn_ex")))))
+    (sc/program-build (ir/make-kernel "rn_band_ref" 480 2 1 (list 48000) 6 16 8 fused 268435456
+      (append (rnw/rnnoise-const-regions) (rnf/rnnoise-state-regions "band"))
+      (list (ir/make-step "band" (ir/SKBlock 480) 2 0 body)
+            (ir/make-step "band" (ir/SKFrame) 0 1 (list (ir/SOut 0 (fc/kf32 0.0))))))
+      0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
+      (list (sc/WireOut 1 0)) nil (rnw/rnnoise-const-inits) nil)))
+;; Independent triangular accumulation, including doubled DC and terminal band energy.
+(def- energy-ref ((es (list i64)) (b i64) (k i64) (re f64-vec) (im f64-vec) (out !f64-vec)) -> f64-vec
+  (cond ((null (cdr es)) out)
+        ((fx= k (car (cdr es))) (energy-ref (cdr es) (fx+ b 1) k re im out))
+        (t (let* ((w (f64/ (f64 (fx- k (car es))) (f64 (fx- (car (cdr es)) (car es)))))
+                  (r (f64-vec-ref re k)) (i (f64-vec-ref im k)) (e (f64+ (f64* r r) (f64* i i)))
+                  (a (f64+ (f64-vec-ref out b) (f64* (f64- 1.0 w) e)))
+                  (z (f64+ (f64-vec-ref out (fx+ b 1)) (f64* w e))))
+             (energy-ref es b (fx+ k 1) re im (f64-vec-set (f64-vec-set out b a) (fx+ b 1) z))))))
+;; Both complex components contribute, and bins 400..479 must not enter any band.
+(def- t-band-energy ((fused bool)) -> bool
+  (let* ((p (band-program fused)) (re (car (noise-list 480 0.7 17 nil))) (im (car (noise-list 480 0.9 31 nil)))
+         (st (sc/schedout-state (run-block p (start p 48000) (list re im) 480)))
+         (want (energy-ref (edges) 0 0 (f64v re) (f64v im) (f64-vec-make 22 0.0))))
+    (band-energy-ok (region st "rn_ex") want 0)))
+;; The reference uses f64 while the emitted accumulation uses f32.
+(def- band-energy-ok ((got f64-vec) (want f64-vec) (i i64)) -> bool
+  (or (fx= i 22)
+      (and (near-abs (f64-vec-ref got i) (f64* (if (or (fx= i 0) (fx= i 21)) 2.0 1.0) (f64-vec-ref want i)) 0.0001)
+           (band-energy-ok got want (fx+ i 1)))))
+;; Read the three most recent low cepstra independently of the combined feature slots.
+(def- ceps-ok ((ft f64-vec) (cm f64-vec) (m i64) (i i64)) -> bool
+  (or (fx= i 6)
+      (let ((a (f64-vec-ref cm (fx+ (fx* 22 m) i)))
+            (b (f64-vec-ref cm (fx+ (fx* 22 (fxmod (fx+ m 7) 8)) i)))
+            (c (f64-vec-ref cm (fx+ (fx* 22 (fxmod (fx+ m 6) 8)) i))))
+        (and (near-abs (f64-vec-ref ft i) (f64+ (f64+ a b) c) 0.0001)
+             (near-abs (f64-vec-ref ft (fx+ 22 i)) (f64- a c) 0.0001)
+             (near-abs (f64-vec-ref ft (fx+ 28 i)) (f64+ (f64- a (f64* 2.0 b)) c) 0.0001)
+             (ceps-ok ft cm m (fx+ i 1))))))
+;; Squared distance between two of the eight retained cepstral vectors.
+(def- cep-dist ((cm f64-vec) (a i64) (b i64) (k i64) (sum f64)) -> f64
+  (if (fx= k 22) sum
+    (let ((d (f64- (f64-vec-ref cm (fx+ (fx* 22 a) k)) (f64-vec-ref cm (fx+ (fx* 22 b) k)))))
+      (cep-dist cm a b (fx+ k 1) (f64+ sum (f64* d d))))))
+;; Exclude self-distance before selecting the closest historical frame.
+(def- cep-min ((cm f64-vec) (a i64) (b i64) (best f64)) -> f64
+  (cond ((fx= b 8) best) ((fx= a b) (cep-min cm a (fx+ b 1) best))
+        (t (let ((d (cep-dist cm a b 0 0.0))) (cep-min cm a (fx+ b 1) (if (f64< d best) d best))))))
+;; The variability is the mean of eight nearest-neighbor distances, offset by 2.1.
+(def- cep-spread ((cm f64-vec) (a i64) (sum f64)) -> f64
+  (if (fx= a 8) (f64- (f64/ sum 8.0) 2.1) (cep-spread cm (fx+ a 1) (f64+ sum (cep-min cm a 0 1.0e15)))))
+;; Check the current state, not the one-block-delayed trace used by the network oracle.
+(def- features-ok ((st sc/SchedState)) -> bool
+  (let ((ii (region st "rn_i")) (ft (region st "rn_feat")) (cm (region st "rn_cmem")))
+    (or (f64= (f64-vec-ref ii 2) 1.0)
+        (and (ceps-ok ft cm (fxmod (fx+ (f64->int (f64-vec-ref ii 1)) 7) 8) 0)
+             (near-abs (f64-vec-ref ft 40) (f64* 0.01 (f64- (f64-vec-ref ii 3) 300.0)) 0.00001)
+             (near-abs (f64-vec-ref ft 41) (cep-spread cm 0 0.0) 0.002)))))
 ;; ---- Runs ----
 (def- voice ((k i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 480) (reverse acc)
@@ -94,11 +160,12 @@
     (let* ((o (voice-block prog st k))
            (tr (out-chan o 1))
            (st1 (sc/schedout-state o)))
-      (if (or (fx= k 0) (f64= (f64-vec-ref tr 87) 1.0))
-        (run prog st1 w (fx+ k 1) n m (region st1 "rn_gf") seen)
-        (if-some (m1 (frame w tr m))
-          (and (bins-ok gf tr (edges) 0 0) (run prog st1 w (fx+ k 1) n m1 (region st1 "rn_gf") (fx+ seen 1)))
-          nil)))))
+      (and (features-ok st1)
+        (if (or (fx= k 0) (f64= (f64-vec-ref tr 87) 1.0))
+          (run prog st1 w (fx+ k 1) n m (region st1 "rn_gf") seen)
+          (if-some (m1 (frame w tr m))
+            (and (bins-ok gf tr (edges) 0 0) (run prog st1 w (fx+ k 1) n m1 (region st1 "rn_gf") (fx+ seen 1)))
+            nil))))))
 ;; State after the first block.
 (def- warm ((prog sc/Program)) -> sc/SchedState (sc/schedout-state (voice-block prog (start prog 48000) 0)))
 (def- t-run ((fused bool) (n i64)) -> bool
@@ -108,4 +175,5 @@
   (let ((st (warm (nrn/rnnoise-trace-program t))))
     (first-fail
       (list (and (fx= (weights-ok (rnw/rnnoise-packed-weights-vals) (region st "rn_w") 0) 87508) (slices-ok (rnw/RNNOISE-TENSOR-SLICES) 0) (fx= (digest (rnw/rnnoise-packed-weights-vals) 2166136261) 632639788))
-            (bands-ok (edges) 0 0 (region st "rn_eb_b") (region st "rn_eb_w")) (t-run t 9) (t-run nil 4)) 1)))
+            (bands-ok (edges) 0 0 (region st "rn_eb_b") (region st "rn_eb_w")) (t-run t 9) (t-run nil 4)
+            (and (t-band-energy t) (t-band-energy nil))) 1)))

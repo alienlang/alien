@@ -156,6 +156,81 @@
 (def- level ((p sc/Program) (st sc/SchedState) (k i64) (acc f64)) -> f64
   (if (fx= k 90) acc (let* ((x (tone (fx* 96 k) 96)) (o (run-block p st (list x x) 96))) (level p (sc/schedout-state o) (fx+ k 1) (if (fx>= k 86) (vector-power (out-chan o 1) 0 acc) acc)))))
 (def- t-tone () -> bool (let ((p (nst/multiband-comp3-program 48000 t))) (near-abs (level p (sets p (start p 48000) 3 0) 0 0.0) 7.68 0.002)))
+;; Sum and first moment measure DC gain and delay without locating a fractional-sinc peak.
+(def- moments ((v f64-vec) (i i64) (sum f64) (moment f64)) -> (pair f64 f64)
+  (if (fx= i (f64-vec-len v)) (cons sum (f64/ moment sum))
+    (let ((x (f64-vec-ref v i))) (moments v (fx+ i 1) (f64+ sum x) (f64+ moment (f64* (f64 i) x))))))
+;; At the zenith the pinna EQ fades out; the shelf's DC group delay is (1 - alpha) * sr / w0.
+(def- zenith ((rate i64)) -> bool
+  (match (hs/synth-hrir 0.0 90.0 1.0 rate 128)
+    ((res/Err _) nil)
+    ((res/Ok h)
+     (let* ((l (moments (car h) 0 0.0 0.0)) (r (moments (cdr h) 0 0.0 0.0))
+            (sr (f64 rate)) (delay (f64+ (f64+ 16.0 (f64* (f64/ 0.0875 343.0) sr))
+                                   (f64* -0.05 (f64/ sr (f64/ 686.0 0.0875))))))
+       (and (near-abs (car l) 0.5 0.000001) (near-abs (car r) 0.5 0.000001)
+            (near-abs (cdr l) delay 0.001) (near-abs (cdr r) delay 0.001)
+            (same (car h) (cdr h) 128 0.000000001))))))
+;; Woodworth delay plus the two shelf group delays gives the signed interaural delay.
+(def- lateral ((rate i64)) -> bool
+  (match (hs/synth-hrir 90.0 0.0 1.0 rate 512)
+    ((res/Err _) nil)
+    ((res/Ok h)
+     (match (hs/synth-hrir -90.0 0.0 2.0 rate 512)
+       ((res/Err _) nil)
+       ((res/Ok mirror)
+        (let* ((l (moments (car h) 0 0.0 0.0)) (r (moments (cdr h) 0 0.0 0.0))
+               (sr (f64 rate))
+               (itd (f64+ (f64* (f64/ 0.0875 343.0) (f64* sr (f64+ 1.0 1.5707963267948966)))
+                          (f64* 1.9 (f64/ sr (f64/ 686.0 0.0875))))))
+          (and (near-abs (car l) 0.5 0.000001) (near-abs (car r) 0.5 0.000001)
+               (near-abs (f64- (cdr r) (cdr l)) itd 0.002)
+               (scaled-mirror (car h) (cdr mirror) 0)
+               (scaled-mirror (cdr h) (car mirror) 0))))))))
+;; Reversing azimuth swaps ears; doubling distance halves every tap, including its sign.
+(def- scaled-mirror ((v f64-vec) (w f64-vec) (i i64)) -> bool
+  (or (fx= i (f64-vec-len v))
+      (and (near-abs (f64-vec-ref v i) (f64* 2.0 (f64-vec-ref w i)) 0.000000001)
+           (scaled-mirror v w (fx+ i 1)))))
+;; A direct complex Fourier sum measures the head shadow and elevation notch separately from delay.
+(def- magnitude ((v f64-vec) (w f64) (i i64) (re f64) (im f64)) -> f64
+  (if (fx= i (f64-vec-len v)) (f64sqrt (f64+ (f64* re re) (f64* im im)))
+    (let ((x (f64-vec-ref v i)) (a (f64* w (f64 i))))
+      (magnitude v w (fx+ i 1) (f64+ re (f64* x (mp/cos a))) (f64- im (f64* x (mp/sin a)))))))
+;; RBJ peaking magnitude in closed form after rotating numerator and denominator by one sample.
+(def- peak-mag ((hz f64) (q f64) (db f64) (w f64) (sr f64)) -> f64
+  (let* ((w0 (f64/ (f64* 6.283185307179586 hz) sr)) (a (mp/pow 10.0 (f64/ db 40.0)))
+         (alpha (f64/ (mp/sin w0) (f64* 2.0 q))) (d (f64- (mp/cos w) (mp/cos w0)))
+         (u (f64* alpha (mp/sin w))) (n (f64* u a)) (z (f64/ u a)))
+    (f64sqrt (f64/ (f64+ (f64* d d) (f64* n n)) (f64+ (f64* d d) (f64* z z))))))
+;; At azimuth 90 and elevation 45, the left incidence is pi/4 and the notch is 7800 Hz.
+(def- elevation-mag ((rate i64)) -> bool
+  (match (hs/synth-hrir 90.0 45.0 1.0 rate 512)
+    ((res/Err _) nil)
+    ((res/Ok h)
+     (let* ((sr (f64 rate)) (w (f64/ (f64* 6.283185307179586 7800.0) sr))
+            (k (f64/ (f64/ 686.0 0.0875) (f64* 2.0 sr)))
+            (c (f64* k (mp/cos (f64* 0.5 w)))) (s (mp/sin (f64* 0.5 w)))
+            (alpha (f64+ 1.05 (f64* 0.95 (f64sqrt 0.5))))
+            (shelf (f64sqrt (f64/ (f64+ (f64* c c) (f64* (f64* alpha s) (f64* alpha s)))
+                                      (f64+ (f64* c c) (f64* s s)))))
+            (want (f64* 0.5 (f64* shelf (f64* (peak-mag 7800.0 4.0 -8.0 w sr) (peak-mag 4740.0 3.0 3.0 w sr))))))
+       (near-abs (magnitude (car h) w 0 0.0 0.0) want 0.005)))))
+;; The endpoints are inclusive, while values immediately outside must return the specific error.
+(def- synth-bounds () -> bool
+  (and (match (hs/synth-hrir 0.0 -45.0 0.25 44100 64) ((res/Ok _) t) (_ nil))
+       (match (hs/synth-hrir 0.0 90.0 0.25 48000 4096) ((res/Ok _) t) (_ nil))
+       (match (hs/synth-hrir 0.0 -45.000001 1.0 48000 128)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: elevation must lie in [-45, +90] deg")) (_ nil))
+       (match (hs/synth-hrir 0.0 90.000001 1.0 48000 128)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: elevation must lie in [-45, +90] deg")) (_ nil))
+       (match (hs/synth-hrir 0.0 0.0 0.249999 48000 128)
+         ((res/Err m) (equal m "audio_rt.hrtf_synth: distance must be >= 0.25 m")) (_ nil))))
+;; Both supported rates must preserve physical delay, inverse-distance level and elevation cues.
+(def- t-synthesis () -> bool
+  (and (synth-bounds) (zenith 44100) (zenith 48000) (lateral 44100) (lateral 48000)
+       (elevation-mag 44100) (elevation-mag 48000)))
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (and (hrtf 1 t) (hrtf 2 nil) (hrtf 4 t)) (t-hops) (t-core) (and (bands 48000 0) (bands 44100 0) (t-tone))) 1))
+  (first-fail (list (and (hrtf 1 t) (hrtf 2 nil) (hrtf 4 t)) (t-hops) (t-core) (and (bands 48000 0) (bands 44100 0) (t-tone))
+                   (t-synthesis)) 1))
