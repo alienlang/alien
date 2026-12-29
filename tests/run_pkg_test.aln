@@ -8238,9 +8238,10 @@
       (r run-marker-check "jsonpath bounded sibling-name hint work" ("build/alien-run" "--lib-dir" "lib" "tests/stdlib/formats/json/jsonpath_hint_work_test.aln" "--" alien) nil "JPATH_HINT_WORK_OK")
       (rat run-pure-wasm32-compact "jsonpath_wasi" "tests/stdlib/formats/jsonpath_wasi_test.aln") (rat run-pure-a64 "jsonpath" "tests/stdlib/formats/jsonpath_test.aln")
       (ra run-modes "jsonpath_dos query, copy and equality bombs within budget" "tests/stdlib/formats/jsonpath_dos_time.aln"
-        ("--strict-types" "--caps" "io") "JPATH_DOS_OK" (o1 o2))
+        ("--strict-types" "--caps" "io,try") "JPATH_DOS_OK" (o1 o2))
       (ra run-modes "jsonpath_diff_dos linear diff work on same-valued members, deep arrays and wide containers"
         "tests/stdlib/formats/jsonpath_diff_dos_time.aln" ("--strict-types" "--caps" "io") "JPATH_DIFF_DOS_OK" (o1 o2))
+      (ra run-growth "jsonpatch: how the work of an insert grows" "tests/stdlib/growth/growth_test.aln" ("jsonpatch") "GROWTH_OK")
       (rat run-peak-live-cases "jsonpath_mem" "tests/stdlib/formats/jsonpath_mem_test.aln" strict
         ("jpath-stringify-ctl" "jpath-stringify-newlines" "jpath-pointer-parse" "jpath-pointer-escape" "jpath-pointer-format" "jpath-path-format"
           "jpath-query-paths" "jpath-query-literal" "jpath-patch-parse" "jpath-patch-apply") "JPATH_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))))

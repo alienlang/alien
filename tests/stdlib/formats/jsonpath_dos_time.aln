@@ -6,9 +6,11 @@
 ;;; work without being charged must finish in under 1 s too: a filter of 10,000 terms over 20,000 small arrays was
 ;;; compiled again at each of them (about 5 s), and 30,000 segments after an empty nodelist were walked for each of
 ;;; 20,000 elements (about 14 s). A 4 MB member name of the first row must not be looked up in each of the 20,000 rows after
-;;; it (about 13 s). Run with `--strict-types --caps io`.
+;;; it (about 13 s). An insert into an array of 33,554,432 items, the most a vector holds, must raise the size error at the
+;;; front, inside and at the end. Run with `--strict-types --caps io,try`.
 
 (import jtools.jsonpath :as jp)
+(import jtools.jsonpath_text :as jptxt)
 (import result :as res)
 
 ;; Array tree with fanout f and depth d (integer leaves).
@@ -117,8 +119,16 @@
       ((fx>= us limit-us) (cons (car acc) (cat (cdr acc) "FAIL: " label " took " (str us) " us (limit " (str limit-us) ")\n")))
       (t (cons (cat (car acc) " " label "=" (str us)) (cdr acc))))))
 
+;; "" when an insert before each index of is in the full vector xs raises the size error, else a failure line.
+(def- full-insert ((xs (vec i64)) (is (list i64))) -> str !try
+  (if (null is) ""
+    (match (res/from-try (xa-try (lambda () -> i64 (len (jptxt/vec-insert-at xs (car is) 1)))))
+      ((res/Err e) (if (fx= (string-find e "Vector size out of range" 0) 0) (full-insert xs (cdr is))
+                     (cat "FAIL: insert before " (str (car is)) " of a full vector raised " e "\n")))
+      ((res/Ok n) (cat "FAIL: insert before " (str (car is)) " of a full vector made " (str n) " items\n")))))
+
 ;; Runs the bomb timings and prints JPATH_DOS_OK with the measured times.
-(def main () -> str !io
+(def main () -> str (!io !try)
   (let* ((doc (tree 4 7))
          (x (jp/jval-array (copies (jp/JInt 0) 20000 nil)))
          (y (jp/jval-array (append (copies (jp/JInt 0) 19999 nil) (list (jp/JInt 1)))))
@@ -128,7 +138,7 @@
          (pfxdoc (jp/jval-array (copies pfx4m 4 nil)))
          (named (jp/jval-array (cons (one-list (rep "a" 4194304)) (copies (one-list "b") 20000 nil))))
          (ones (jp/jval-array (copies (jp/JArr (vec (jp/JInt 1))) 20000 nil)))
-         (r (->> (cons "" "")
+         (r (->> (cons "" (full-insert (vec-make 33554432 0) (list 0 5 33554430 33554432)))
               (check "desc3" 0 "$..*..*..*" doc "max-nodes" 10000)
               (check "desc5" 0 "$..*..*..*..*..*" doc "max-nodes" 10000)
               (check "constfilter" 0 "$..[?1==1]..[?1==1]..[?1==1]" doc "max-nodes" 10000)

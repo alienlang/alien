@@ -1,0 +1,16 @@
+;;; tests/stdlib/formats/growth/jsonpatch_cost.aln -- Cost function of jtools.jsonpatch for tests/stdlib/growth/growth_test.aln
+(module growth.jsonpatch_cost
+  (import jtools.jsonpath :as jp)
+  (import jtools.jsonpatch :as jpt)
+  (import result :as res)
+  (export insert)
+
+  ;; One operation that adds an item to an array of n items as percent pc of it, 0 for the front and 100 for the end. The
+  ;; result is the length of the new array.
+  (def insert ((n i64) (pc i64) (run i64)) -> i64
+    (let ((doc (jp/JObj (map "a" (jp/JArr (vec-make n (jp/JInt 1))))))
+          (ops (list (jp/PAdd (cat "/a/" (str (fx/ (fx* n pc) 100))) (jp/JInt 2)))))
+      (if (fx= run 0) (len ops)
+        (match (jpt/json-patch-apply-ops doc ops (jpt/default-patch-opts))
+          ((res/Ok (jp/JObj m)) (match (get-or m "a" (jp/JNull)) ((jp/JArr xs) (vec-len xs)) (_ 0)))
+          (_ 0))))))
