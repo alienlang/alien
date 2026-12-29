@@ -1,0 +1,29 @@
+;;; tests/audio_rt/x64_audit_mods/pinned_consts.aln -- pinned constant lane checks for x64_audit_test.aln.
+
+(module x64_audit_mods.pinned_consts
+  (export t-pinned-constant-lanes)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import compiler.check_helpers :only (bool-cases))
+  (import x64_audit_mods.x64_common :only (le32 sym-of))
+  (import x64_audit_mods.patch :only (patch-rodata with-elf neg-elf must-accept))
+
+  ;; Flip one constant word only and require its own pinned-constant diagnostic, not another pool or binding error.
+  (def t-pinned-constant-lanes () -> bool
+    (let ((p (kw1/w1-gain-mix t)))
+      (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let ((f32 (sym-of obj "Lx64_abs_f32")) (f64 (sym-of obj "Lx64_abs_f64")))
+          (if (or (null f32) (null f64)) nil
+            (let ((word (lambda ((s od/DecSym) (off i64) (why str)) -> bool
+                          (let* ((at (fx+ (od/decsym-val s) off))
+                                 (old (u32-at (od/decobj-rodata obj) at)))
+                            (neg-elf p (patch-rodata bs obj at (le32 (fxxor old 1))) why)))))
+              (and (must-accept p bs)
+                   (bool-cases (lambda ((off i64)) -> bool
+                                 (funcall word f32 off "pinned 8x32 constant bit mismatch for Lx64_abs_f32"))
+                     (0) (4) (8) (12) (16) (20) (24) (28))
+                   (bool-cases (lambda ((off i64)) -> bool
+                                 (funcall word f64 off "pinned 2x64 constant bit mismatch for Lx64_abs_f64"))
+                     (0) (4) (8) (12)))))))))))

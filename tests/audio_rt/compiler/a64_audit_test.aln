@@ -21,52 +21,7 @@
 (import a64_audit_mods.cfg_flow :only (t-neg-cfg-rules t-neg-flow-rules))
 (import a64_audit_mods.access_table :only (t-neg-access-rules t-neg-table-rules))
 
-;; Every saved pair has its own stack slot. Change only its offset, preserving registers, width and object layout.
-(def- t-frame-slot-rules ((p sc/Program) (eb str)) -> bool
-  (let* ((sp (enc/REG-SP))
-         (fn "adsp_feat_a64_process")
-         (save (lambda ((old i64) (new i64)) -> bool
-                 (neg-elf p (fn-swap eb fn old new) "prologue frame-record (x29, x30) or callee-saved save template mismatch")))
-         (restore (lambda ((old i64) (new i64)) -> bool
-                    (neg-elf p (fn-swap eb fn old new) "invalid or mismatched epilogue"))))
-    (and (null (au/audit-a64-elf p eb))
-         (bool-cases save
-           ((enc/enc-stp-off 29 30 sp 0) (enc/enc-stp-off 29 30 sp 8))
-           ((enc/enc-stp-off 19 20 sp 16) (enc/enc-stp-off 19 20 sp 24))
-           ((enc/enc-stp-off 21 22 sp 32) (enc/enc-stp-off 21 22 sp 40))
-           ((enc/enc-stp-off 23 24 sp 48) (enc/enc-stp-off 23 24 sp 56))
-           ((enc/enc-stp-off 25 26 sp 64) (enc/enc-stp-off 25 26 sp 72))
-           ((enc/enc-stp-off 27 28 sp 80) (enc/enc-stp-off 27 28 sp 88))
-           ((enc/enc-stp-d-off 8 9 sp 96) (enc/enc-stp-d-off 8 9 sp 104))
-           ((enc/enc-stp-d-off 10 11 sp 112) (enc/enc-stp-d-off 10 11 sp 120))
-           ((enc/enc-stp-d-off 12 13 sp 128) (enc/enc-stp-d-off 12 13 sp 136))
-           ((enc/enc-stp-d-off 14 15 sp 144) (enc/enc-stp-d-off 14 15 sp 152))
-           ;; The frame pointer must be the current SP, not a GPR or an interior address.
-           ((enc/enc-add-imm 1 29 sp 0 0) (enc/enc-add-imm 1 29 28 0 0))
-           ((enc/enc-add-imm 1 29 sp 0 0) (enc/enc-add-imm 1 29 sp 8 0)))
-         (bool-cases restore
-           ((enc/enc-ldp-d-off 14 15 sp 144) (enc/enc-ldp-d-off 14 15 sp 152))
-           ((enc/enc-ldp-d-off 12 13 sp 128) (enc/enc-ldp-d-off 12 13 sp 136))
-           ((enc/enc-ldp-d-off 10 11 sp 112) (enc/enc-ldp-d-off 10 11 sp 120))
-           ((enc/enc-ldp-d-off 8 9 sp 96) (enc/enc-ldp-d-off 8 9 sp 104))
-           ((enc/enc-ldp-off 27 28 sp 80) (enc/enc-ldp-off 27 28 sp 88))
-           ((enc/enc-ldp-off 25 26 sp 64) (enc/enc-ldp-off 25 26 sp 72))
-           ((enc/enc-ldp-off 23 24 sp 48) (enc/enc-ldp-off 23 24 sp 56))
-           ((enc/enc-ldp-off 21 22 sp 32) (enc/enc-ldp-off 21 22 sp 40))
-           ((enc/enc-ldp-off 19 20 sp 16) (enc/enc-ldp-off 19 20 sp 24))
-           ((enc/enc-ldp-off 29 30 sp 0) (enc/enc-ldp-off 29 30 sp 8))))))
-
-;; The encoded minimum OS is inclusive. One unit below it must fail on every Apple platform, with no other change.
-(def- t-macho-minos-boundary ((p sc/Program)) -> bool
-  (bool-cases
-    (lambda ((plat i64) (minos i64)) -> bool
-      (let ((bs (must-macho p plat)))
-        (and (fx= (u32-at bs 276) minos)
-             (null (au/audit-a64-macho p plat bs))
-             (neg-macho p plat (patch-u32 bs 276 (fx- minos 1)) "LC_BUILD_VERSION platform/minos/ntools mismatch"))))
-    ((om/PLAT-MACOS) (om/MINOS-MACOS-11))
-    ((om/PLAT-IOS) (om/MINOS-IOS-12))
-    ((om/PLAT-IOSSIM) (om/MINOS-IOS-14))))
+(import a64_audit_mods.frame_minos :only (t-frame-slot-rules t-macho-minos-boundary))
 
 ;; Run all positive audits, closed decoder checks, section 6.5/6.6 negative controls, bomb guards, and A64Bundle checks.
 (def main () -> i64
