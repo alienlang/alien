@@ -21,10 +21,8 @@
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
 (import ml.plan_opt_rt :as popt)
-(import ml_cpu_pure_helpers :only (assert-true href trap-wrapper-with-include))
-
-;; Use the same runtime include for the trap daemon's cache key and source.
-(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
+(import ml.cabi_harness :as ch)
+(import ml_cpu_pure_helpers :only (assert-true href))
 
 ;; Unwraps an (ok . v) result or raises a descriptive failure.
 (def- assert-ok ((label str) (res (pair sym any))) -> any
@@ -126,32 +124,64 @@
         ((s/starts-with (car lines) "flags") (car lines))
         (t (cpu-flags-line (cdr lines)))))
 
-;; Computes the content-addressed build key for a trapping daemon (shared with m10_fused_cpu_perf_test).
-(def- trap-build-key ((ml-dir str) (cc str) (extra (list str))) -> str (!fs-ro !exec)
+;; Computes the content-addressed key of a build of the runtime by compiler cc with extra flags. more says what else it depends on.
+(def- build-key ((ml-dir str) (cc str) (extra (list str)) (more (list str))) -> str (!fs-ro !exec)
   (let* ((ver (at (sh/exec-cmd (list cc "--version") "") 1))
          (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
-         (head (string-join (cons cc (append (trap-cflags extra) (list ver cpu (trap-wrapper-src)))) "\n")))
+         (head (string-join (cons cc (append (trap-cflags extra) (append more (list ver cpu)))) "\n")))
     (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n")))))
+
+;; Directory of the Alien drivers, and what the builds with drivers named in names depend on.
+(def- driver-dir () -> str "tests/ml/w68_pure_drivers")
+(def- driver-digests ((names (list str))) -> (list str) !fs-ro
+  (file-digests (driver-dir) (cons "build_als.aln" names) nil))
+
+;; Runs one build step and returns its output. Any status but 0 is an error.
+(def- build-step! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (assert-true (cat what " failed: " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; Compiles the Typed Alien-S module name to tmpdir and returns its linker inputs. names are the SYMBOL=LEAF pairs of build_als.aln.
+(def- als-inputs! ((name str) (names (list str)) (tmpdir str)) -> (list str) !exec
+  (s/split-lines
+    (s/trim (build-step! (cat "build of " name ".als")
+              (append (list "build/alien-run" "--lib-dir" "lib" (cat (driver-dir) "/build_als.aln") "build/alien"
+                            (cat (driver-dir) "/" name ".als") (sh/path-join tmpdir (cat name ".o")))
+                      names)))))
+
+;; Path of the finished build name under ext/ml/build, or nil when it is missing or was made from another key.
+(def- cached-build ((name str) (key str)) -> (? str) !fs-ro
+  (let* ((out (sh/path-join (sh/abs-path "ext/ml/build") name)) (side (cat out ".sha256")))
+    (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key)) out nil)))
+
+;; Path under ext/ml/build that a new build name is written to before publish-build! moves it into place.
+(def- pending-build! ((name str) (tmpdir str)) -> str (!fs !fs-ro)
+  (let ((bdir (sh/abs-path "ext/ml/build")))
+    (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir))
+    (sh/path-join bdir (cat name ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))))
+(def- publish-build! ((name str) (key str) (tmpdir str)) -> str (!fs !fs-ro)
+  (let ((out (sh/path-join (sh/abs-path "ext/ml/build") name)))
+    (sys-rename (pending-build! name tmpdir) out)
+    (write-file (cat out ".sha256") (cat key "\n"))
+    out))
+
+;; Compiler command for the whole runtime with the options more, up to the output.
+(def- runtime-argv ((cc str) (extra (list str)) (more (list str))) -> (list str)
+  (append (cons cc (trap-cflags extra)) (cons "-Iext/ml" (append more (list "ext/ml/alien_ml_rt.c")))))
 
 ;; Builds or reuses the content-keyed FP-trapping runtime daemon for compiler cc and extra flags.
 (def- trap-daemon! ((cc str) (extra (list str)) (tag str) (tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((ml-dir (sh/abs-path "ext/ml"))
-         (bdir (sh/path-join ml-dir "build"))
-         (key (trap-build-key ml-dir cc extra))
-         (out (sh/path-join bdir (cat "alien-ml-rt-fptrap-" tag)))
-         (side (cat out ".sha256")))
-    (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
-      out
-      (let* ((_mk (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir)))
-             (src (sh/path-join tmpdir (cat "r42_fptrap_" tag ".c")))
-             (_w (write-file src (trap-wrapper-src)))
-             (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-             (w2f (rb/w2-leaf-flags "." tmpdir))
-             (rc (sh/exec-cmd (append (cons cc (trap-cflags extra)) (list "-I" ml-dir src) w2f (list "-o" tmp "-pthread" "-ldl" "-lm")) "")))
-        (assert-true (cat "trapping daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
-        (sys-rename tmp out)
-        (write-file side (cat key "\n"))
-        out))))
+  (let* ((name (cat "alien-ml-rt-r42-fptrap-" tag)) (key (build-key "ext/ml" cc extra (driver-digests (list "fp_trap_main.als"))))
+         (old (cached-build name key)))
+    (if (stringp old) old
+      (let* ((arm (s/starts-with (ch/host-target) "aarch64"))
+             (entry (als-inputs! "fp_trap_main" (list (if arm "main=trap_main_aarch64" "main=trap_main_x86_64")) tmpdir)))
+        (build-step! (cat "trapping daemon build (" tag ")")
+          (append (runtime-argv cc extra (list "-Dmain=r42_daemon_main"))
+                  (append entry (append (rb/w2-leaf-flags "." tmpdir)
+                                        (list "-o" (pending-build! name tmpdir) "-pthread" "-ldl" "-lm")))))
+        (publish-build! name key tmpdir)))))
 
 ;; Executes one batch command and returns its output handle.
 (def- batch1! ((sess rt/RtSession) (label str) (cmd str)) -> i64 (!io !fs !net !try)
@@ -523,25 +553,13 @@
 
 ;; Builds or reuses a content-keyed non-trapping daemon for compiler cc and extra flags (for AVX2 perf gating).
 (def- perf-daemon! ((cc str) (extra (list str)) (tag str) (tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((ml-dir (sh/abs-path "ext/ml"))
-         (bdir (sh/path-join ml-dir "build"))
-         (ver (at (sh/exec-cmd (list cc "--version") "") 1))
-         (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
-         (head (string-join (cons cc (append (trap-cflags extra) (list "perf" ver cpu))) "\n"))
-         (key (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n"))))
-         (out (sh/path-join bdir (cat "alien-ml-rt-perf-" tag)))
-         (side (cat out ".sha256")))
-    (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
-      out
-      (let* ((_mk (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir)))
-             (src (sh/path-join ml-dir "alien_ml_rt.c"))
-             (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-             (w2f (rb/w2-leaf-flags "." tmpdir))
-             (rc (sh/exec-cmd (append (cons cc (trap-cflags extra)) (list "-I" ml-dir src) w2f (list "-o" tmp "-pthread" "-ldl" "-lm")) "")))
-        (assert-true (cat "perf daemon build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
-        (sys-rename tmp out)
-        (write-file side (cat key "\n"))
-        out))))
+  (let* ((name (cat "alien-ml-rt-perf-" tag)) (key (build-key "ext/ml" cc extra (list "perf"))) (old (cached-build name key)))
+    (if (stringp old) old
+      (progn
+        (build-step! (cat "perf daemon build (" tag ")")
+          (append (runtime-argv cc extra nil)
+                  (append (rb/w2-leaf-flags "." tmpdir) (list "-o" (pending-build! name tmpdir) "-pthread" "-ldl" "-lm"))))
+        (publish-build! name key tmpdir)))))
 
 ;; Checks R48: REDUCE_AXIS max on non-div-16 f32 (40/63/100) + inner>1, f64 (40/63/100) + inner=3,
 ;; f16/bf16 (n=40 + inner=7), and EW_BINARY cmp with qNaN scalar broadcasts (0 traps, exact +0 > -0 and NaN).
@@ -1002,152 +1020,59 @@
   (let* ((h-pair (up-f64-u32-pairs! ts (list 0 4293918720 0 hi-word))))
     (concat-double! ts h-pair 2 15)))
 
-;; Returns part 1 of the self-contained main-equivalent interleaved A/B perf harness C source.
-(def- ab-perf-src-1 () -> str
-  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n"
-       "#include <time.h>\n"
-       "static uint64_t g_rng = 88172645463325252ull;\n"
-       "static uint64_t ab_xr(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return g_rng; }\n"
-       "static double ab_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec*1e9 + (double)t.tv_nsec; }\n"
-       "static inline float base_max32(float a, float b) {\n"
-       "    if (isnan(a) || isnan(b)) return (float)NAN;\n"
-       "    if (a == 0.0f && b == 0.0f) return (signbit(a) && signbit(b)) ? -0.0f : 0.0f;\n"
-       "    return a > b ? a : b;\n}\n"
-       "static inline double base_max64(double a, double b) {\n"
-       "    if (isnan(a) || isnan(b)) return (double)NAN;\n"
-       "    if (a == 0.0 && b == 0.0) return (signbit(a) && signbit(b)) ? -0.0 : 0.0;\n"
-       "    return a > b ? a : b;\n}\n"
-       "static inline double base_min64(double a, double b) {\n"
-       "    if (isnan(a) || isnan(b)) return (double)NAN;\n"
-       "    if (a == 0.0 && b == 0.0) return (signbit(a) || signbit(b)) ? -0.0 : 0.0;\n"
-       "    return a < b ? a : b;\n}\n"
-       "static __attribute__((noinline)) void base_red32(float * __restrict__ d, const float * __restrict__ b, int64_t A, int64_t I) {\n"
-       "    memcpy(d, b, (size_t)I * 4);\n"
-       "    for (int64_t a = 1; a < A; ++a) { const float *s = b + a * I; for (int64_t i = 0; i < I; ++i) d[i] = base_max32(d[i], s[i]); }\n}\n"
-       "static __attribute__((noinline)) void base_red64(double * __restrict__ d, const double * __restrict__ b, int64_t A, int64_t I) {\n"
-       "    memcpy(d, b, (size_t)I * 8);\n"
-       "    for (int64_t a = 1; a < A; ++a) { const double *s = b + a * I; for (int64_t i = 0; i < I; ++i) d[i] = base_max64(d[i], s[i]); }\n}\n"
-       "static __attribute__((noinline)) void base_ew64(int is_max, const double *a, const double *b, int64_t sb, double *o, int64_t n) {\n"
-       "    if (is_max) { for (int64_t i = 0; i < n; ++i) o[i] = base_max64(a[i], b[i * sb]); }\n"
-       "    else { for (int64_t i = 0; i < n; ++i) o[i] = base_min64(a[i], b[i * sb]); }\n}\n"
-       "static __attribute__((noinline)) float base_rmx32(const float *x, int64_t n, bool *hn) {\n"
-       "#if defined(__AVX512F__)\n"
-       "    __m512 vm = _mm512_set1_ps(-INFINITY); unsigned nm = 0;\n"
-       "    for (int64_t j = 0; j < n; j += 16) {\n"
-       "        __m512 v = _mm512_mask_loadu_ps(_mm512_set1_ps(-INFINITY), rt_cfo_m16(n - j), x + j);\n"
-       "        __mmask16 vn = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q); nm |= (unsigned)vn;\n"
-       "        vm = _mm512_max_ps(vm, _mm512_mask_mov_ps(v, vn, _mm512_set1_ps(-INFINITY)));\n"
-       "    }\n    *hn = nm != 0; return _mm512_reduce_max_ps(vm);\n"
-       "#else\n"
-       "    float m = -INFINITY; bool nn = false;\n"
-       "    for (int64_t j = 0; j < n; ++j) { if (isnan(x[j])) nn = true; else if (x[j] > m) m = x[j]; }\n"
-       "    *hn = nn; return m;\n"
-       "#endif\n}\n"))
+;; The runtime's static functions that reduce_ab.aln measures. Alien reserves names that start with rt_.
+(def- measured-functions () -> (list str)
+  (list "rt_reduce_max_inner_f32" "rt_reduce_max_inner_f64" "rt_ew_maxmin_f64" "rt_cfo_rowmax_f32"))
 
-;; Returns part 2 of the self-contained main-equivalent interleaved A/B perf harness C source.
-(def- ab-perf-src-2 () -> str
-  (cat "static void fill32(float *x, int64_t n, int k) {\n"
-       "    for (int64_t i = 0; i < n; ++i) {\n"
-       "        uint64_t r = ab_xr(); float v = (float)((double)(r % 2000001)/1000.0 - 1000.0);\n"
-       "        if (k == 2 && (r & 1)) v = -INFINITY;\n"
-       "        if (k == 3 && (r % 3 == 0)) v = (r & 8) ? 0.0f : -0.0f;\n"
-       "        if (k == 5 && (r % 100 == 0)) v = -INFINITY;\n"
-       "        x[i] = v;\n    }\n}\n"
-       "static void fill64(double *x, int64_t n, int k) {\n"
-       "    for (int64_t i = 0; i < n; ++i) {\n"
-       "        uint64_t r = ab_xr(); double v = (double)(r % 2000001)/1000.0 - 1000.0;\n"
-       "        if (k == 2 && (r & 1)) v = -INFINITY;\n"
-       "        if (k == 3 && (r % 3 == 0)) v = (r & 8) ? 0.0 : -0.0;\n"
-       "        if (k == 4 && ((i / 64) & 1)) v = -INFINITY;\n"
-       "        if (k == 5 && (r % 100 == 0)) v = -INFINITY;\n"
-       "        x[i] = v;\n    }\n}\n"
-       "static int g_fail = 0; static int g_skip = 0; static const char *g_tag = \"\"; static volatile float g_sink;\n"
-       "static void chk_ratio(const char *lbl, double mb, double mc, double lim) {\n"
-       "    double rat = mc / (mb > 1.0 ? mb : 1.0);\n"
-       "    printf(\"[AB-PERF] %s %s: base=%.2fus cand=%.2fus ratio=%.2fx (lim=%.2fx)\\n\", g_tag, lbl, mb/1e3, mc/1e3, rat, lim);\n"
-       "    if (!g_skip && rat > lim) { fprintf(stderr, \"FAIL [AB-PERF] %s %s: %.2fx > %.2fx\\n\", g_tag, lbl, rat, lim); g_fail++; }\n}\n"
-       "static void run_red32(const char *lbl, int64_t A, int64_t I, int k, double lim) {\n"
-       "    float *x = (float *)malloc((size_t)(A*I)*4), *d0 = (float *)malloc((size_t)I*4), *d1 = (float *)malloc((size_t)I*4);\n"
-       "    fill32(x, A*I, k); base_red32(d0, x, A, I); rt_reduce_max_inner_f32(d1, x, A, I);\n"
-       "    if (memcmp(d0, d1, (size_t)I*4) != 0) { fprintf(stderr, \"MISMATCH %s\\n\", lbl); g_fail++; }\n"
-       "    double mb = 1e18, mc = 1e18; int reps = (A*I > 2000000) ? 2 : 8;\n"
-       "    for (int r = 0; r < 9; ++r) { for (int j = 0; j < 2; ++j) { int w = (r + j) & 1; double t0 = ab_ns();\n"
-       "        for (int it = 0; it < reps; ++it) { if (w == 0) base_red32(d0, x, A, I); else rt_reduce_max_inner_f32(d1, x, A, I); }\n"
-       "        double dt = (ab_ns() - t0) / reps; if (w == 0) { if (dt < mb) mb = dt; } else { if (dt < mc) mc = dt; } } }\n"
-       "    chk_ratio(lbl, mb, mc, lim); free(x); free(d0); free(d1);\n}\n"
-       "static void run_red64(const char *lbl, int64_t A, int64_t I, int k, double lim) {\n"
-       "    double *x = (double *)malloc((size_t)(A*I)*8), *d0 = (double *)malloc((size_t)I*8), *d1 = (double *)malloc((size_t)I*8);\n"
-       "    fill64(x, A*I, k); base_red64(d0, x, A, I); rt_reduce_max_inner_f64(d1, x, A, I);\n"
-       "    if (memcmp(d0, d1, (size_t)I*8) != 0) { fprintf(stderr, \"MISMATCH %s\\n\", lbl); g_fail++; }\n"
-       "    double mb = 1e18, mc = 1e18; int reps = (A*I > 1000000) ? 2 : 8;\n"
-       "    for (int r = 0; r < 9; ++r) { for (int j = 0; j < 2; ++j) { int w = (r + j) & 1; double t0 = ab_ns();\n"
-       "        for (int it = 0; it < reps; ++it) { if (w == 0) base_red64(d0, x, A, I); else rt_reduce_max_inner_f64(d1, x, A, I); }\n"
-       "        double dt = (ab_ns() - t0) / reps; if (w == 0) { if (dt < mb) mb = dt; } else { if (dt < mc) mc = dt; } } }\n"
-       "    chk_ratio(lbl, mb, mc, lim); free(x); free(d0); free(d1);\n}\n"))
+;; LLVM IR or, for GCC, assembly that gives each function NAME the global name c_NAME as well.
+(def- global-names ((clang bool) (fns (list str))) -> str
+  (if (null fns) ""
+    (cat (if clang (cat "@c_" (car fns) " = alias i8, ptr @" (car fns) "\n")
+             (cat "\t.globl c_" (car fns) "\n\t.set c_" (car fns) ", " (car fns) "\n"))
+         (global-names clang (cdr fns)))))
 
-;; Returns part 3 of the self-contained main-equivalent interleaved A/B perf harness C source.
-(def- ab-perf-src-3 () -> str
-  (cat "static void run_ew64(const char *lbl, int is_max, int64_t n, int sb, int k, double lim) {\n"
-       "    double *a = (double *)malloc((size_t)n*8), *b = (double *)malloc((size_t)n*8);\n"
-       "    double *o0 = (double *)malloc((size_t)n*8), *o1 = (double *)malloc((size_t)n*8);\n"
-       "    fill64(a, n, k); fill64(b, n, k); base_ew64(is_max, a, b, sb, o0, n); rt_ew_maxmin_f64(is_max != 0, a, b, 1, sb, o1, n);\n"
-       "    if (memcmp(o0, o1, (size_t)n*8) != 0) { fprintf(stderr, \"MISMATCH %s\\n\", lbl); g_fail++; }\n"
-       "    double mb = 1e18, mc = 1e18; int reps = n > 10000 ? 16 : 120;\n"
-       "    for (int r = 0; r < 11; ++r) { for (int j = 0; j < 2; ++j) { int w = (r + j) & 1; double t0 = ab_ns();\n"
-       "        for (int it = 0; it < reps; ++it) { if (w == 0) base_ew64(is_max, a, b, sb, o0, n); else rt_ew_maxmin_f64(is_max != 0, a, b, 1, sb, o1, n); }\n"
-       "        double dt = (ab_ns() - t0) / reps; if (w == 0) { if (dt < mb) mb = dt; } else { if (dt < mc) mc = dt; } } }\n"
-       "    chk_ratio(lbl, mb, mc, lim); free(a); free(b); free(o0); free(o1);\n}\n"
-       "static void run_rmx(const char *lbl, int64_t n, double lim) {\n"
-       "    int64_t rows = 4096; float *x = (float *)malloc((size_t)(rows*n)*4); fill32(x, rows*n, 0);\n"
-       "    bool h0 = false, h1 = false;\n"
-       "    for (int64_t i = 0; i < 16; ++i) {\n"
-       "        float r0 = base_rmx32(x + i*n, n, &h0), r1 = rt_cfo_rowmax_f32(x + i*n, n, &h1);\n"
-       "        if (h0 != h1 || rt_f32_bits(r0) != rt_f32_bits(r1)) { fprintf(stderr, \"MISMATCH %s\\n\", lbl); g_fail++; break; }\n    }\n"
-       "    double mb = 1e18, mc = 1e18;\n"
-       "    for (int r = 0; r < 11; ++r) { for (int j = 0; j < 2; ++j) { int w = (r + j) & 1; double t0 = ab_ns(); float acc = 0.0f;\n"
-       "        for (int it = 0; it < 6; ++it) for (int64_t i = 0; i < rows; ++i) {\n"
-       "            acc += (w == 0) ? base_rmx32(x + i*n, n, &h0) : rt_cfo_rowmax_f32(x + i*n, n, &h1); }\n"
-       "        g_sink = acc; double dt = (ab_ns() - t0) / 6.0; if (w == 0) { if (dt < mb) mb = dt; } else { if (dt < mc) mc = dt; } } }\n"
-       "    chk_ratio(lbl, mb, mc, lim); free(x);\n}\n"
-       "int main(int argc, char **argv) {\n"
-       "    if (argc > 1) g_tag = argv[1];\n"
-       "    if (argc > 2 && strcmp(argv[2], \"1\") == 0) g_skip = 1;\n"
-       "    run_red64(\"f64 1x262144x24\", 262144, 24, 0, 1.30); run_red32(\"f32 1x262144x48\", 262144, 48, 0, 1.30);\n"
-       "    run_red64(\"f64 1x262144x17\", 262144, 17, 0, 1.30); run_red64(\"f64 1x262144x5\", 262144, 5, 0, 1.30);\n"
-       "    run_red64(\"f64 1x8192x64 clean\", 8192, 64, 0, 1.30); run_red64(\"f64 1x8192x64 -inf1%\", 8192, 64, 5, 1.30);\n"
-       "    run_red64(\"f64 1x8192x64 -inf50%\", 8192, 64, 2, 1.30); run_red64(\"f64 1x8192x64 zeros\", 8192, 64, 3, 1.30);\n"
-       "    run_ew64(\"ew max vv 4096 clean\", 1, 4096, 1, 0, 1.35); run_ew64(\"ew max vv 4096 -inf1%\", 1, 4096, 1, 5, 1.35);\n"
-       "    run_ew64(\"ew max vv 4096 -inf50%\", 1, 4096, 1, 2, 1.45); run_ew64(\"ew max vv 4096 -infblk\", 1, 4096, 1, 4, 1.45);\n"
-       "    run_ew64(\"ew max vv 4096 zeros\", 1, 4096, 1, 3, 1.45); run_ew64(\"ew min vs 4096 -inf50%\", 0, 4096, 0, 2, 1.35);\n"
-       "    run_ew64(\"ew max vv 65536 -inf1%\", 1, 65536, 1, 5, 1.30); run_ew64(\"ew max vv 65536 zeros\", 1, 65536, 1, 3, 1.30);\n"
-       "    run_rmx(\"rowmax 4096x12\", 12, 1.30); run_rmx(\"rowmax 4096x24\", 24, 1.30);\n"
-       "    run_rmx(\"rowmax 4096x32\", 32, 1.30); run_rmx(\"rowmax 4096x48\", 48, 1.30);\n"
-       "    return g_fail ? 1 : 0;\n}\n"))
+;; Compiles the runtime to tmpdir with its measured functions global. Inlining would leave no copy of them, and no option of
+;; Clang keeps one. So the compiler stops at a text form, which gets the global names at its end, and then goes on from there. For
+;; Clang that is the IR before any optimization, where a name that others can see keeps the function and its calling convention.
+(def- measured-runtime! ((cc str) (extra (list str)) (leaf-flags (list str)) (tmpdir str)) -> str (!fs !fs-ro !exec)
+  (let* ((clang (s/contains (build-step! "compiler version" (list cc "--version")) "clang"))
+         (text (sh/path-join tmpdir (if clang "measured_runtime.ll" "measured_runtime.s"))) (obj (cat text ".o"))
+         (stop (if clang (list "-S" "-emit-llvm" "-Xclang" "-disable-llvm-passes" "-o" text)
+                   (list "-S" "-fkeep-static-functions" "-fkeep-inline-functions" "-o" text)))
+         (_c (build-step! "measured runtime compile" (append (runtime-argv cc extra (cons "-Dmain=ab_daemon_main" stop)) (compile-flags leaf-flags))))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" "cat >> \"$1\"" "_" text) (global-names clang (measured-functions)))))
+    (assert-true (cat "add global names: " (at r 2)) (fx= (at r 0) 0))
+    (build-step! "measured runtime object"
+      (append (cons cc (trap-cflags extra)) (append (if clang (list "-Wno-unused-command-line-argument") nil) (list "-c" text "-o" obj))))
+    (sys-unlink text)
+    obj))
+
+;; The options among the leaf flags, which the compiler needs, and the objects, which the linker needs.
+(def- compile-flags ((flags (list str))) -> (list str)
+  (cond ((null flags) nil) ((s/starts-with (car flags) "-") (cons (car flags) (compile-flags (cdr flags)))) (t (compile-flags (cdr flags)))))
+(def- leaf-objects ((flags (list str))) -> (list str)
+  (cond ((null flags) nil) ((s/starts-with (car flags) "-") (leaf-objects (cdr flags))) (t (cons (car flags) (leaf-objects (cdr flags))))))
+
+;; Builds or reuses the A/B driver reduce_ab.aln, linked with the runtime by compiler cc with extra flags.
+(def- ab-driver! ((cc str) (extra (list str)) (tag str) (tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((name (cat "alien-ml-r58-abperf-" tag)) (drv (sh/path-join tmpdir "reduce_ab.o")) (scalar (sh/path-join tmpdir "reduce_scalar.o"))
+         (key (build-key "ext/ml" cc extra (cons "abperf" (driver-digests (list "reduce_ab.aln" "reduce_ref.als" "reduce_scalar.als")))))
+         (old (cached-build name key)))
+    (if (stringp old) old
+      (let* ((leaf-flags (rb/w2-leaf-flags "." tmpdir)) (rt-obj (measured-runtime! cc extra leaf-flags tmpdir)))
+        (build-step! "reduce_ab.aln compile"
+          (list "build/alien" "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" (cat (driver-dir) "/reduce_ab.aln") "--out-obj" drv))
+        (build-step! "reduce_scalar.als compile"
+          (list "build/alien" "--alien-s" "--target" (ch/host-target) "-O2" "--allow-fp-simd" "--verify-ir"
+                "--file" (cat (driver-dir) "/reduce_scalar.als") "--out-obj" scalar))
+        (build-step! (cat "abperf build (" tag ")")
+          (append (list cc drv scalar rt-obj) (append (als-inputs! "reduce_ref" nil tmpdir)
+            (append (leaf-objects leaf-flags) (list "-o" (pending-build! name tmpdir) "-pthread" "-ldl" "-lm")))))
+        (publish-build! name key tmpdir)))))
 
 ;; Builds and runs the direct main-equivalent interleaved A/B perf harness for compiler cc and ISA flags.
 (def- run-main-ab-perf! ((cc str) (extra (list str)) (tag str) (tmpdir str) (skip-lat bool)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((ml-dir (sh/abs-path "ext/ml"))
-         (bdir (sh/path-join ml-dir "build"))
-         (src-body (cat (ab-perf-src-1) (ab-perf-src-2) (ab-perf-src-3)))
-         (ver (at (sh/exec-cmd (list cc "--version") "") 1))
-         (cpu (if (sh/file-p "/proc/cpuinfo") (cpu-flags-line (s/split-lines (read-file "/proc/cpuinfo"))) ""))
-         (head (string-join (cons cc (append (trap-cflags extra) (list "abperf" ver cpu src-body))) "\n"))
-         (key (s/bytes-to-hex (sha256 (string-join (cons head (file-digests ml-dir (s/sort-strings (c-h-names (sys-readdir ml-dir) nil)) nil)) "\n"))))
-         (out (sh/path-join bdir (cat "alien-ml-r58-abperf-" tag)))
-         (side (cat out ".sha256"))
-         (bin (if (and (sh/file-p out) (sh/exec-p out) (sh/file-p side) (equal (s/trim (read-file side)) key))
-                out
-                (let* ((_mk (assert-true (cat "mkdir " bdir) (sh/mkdir-p bdir)))
-                       (cfile (sh/path-join tmpdir (cat "r58_abperf_" tag ".c")))
-                       (_w (write-file cfile src-body))
-                       (tmp (cat out ".tmp." (sub (s/bytes-to-hex (sha256 tmpdir)) 0 16)))
-                       (w2f (rb/w2-leaf-flags "." tmpdir))
-                       (rc (sh/exec-cmd (append (cons cc (trap-cflags extra)) (list "-I" ml-dir cfile) w2f (list "-o" tmp "-pthread" "-ldl" "-lm")) "")))
-                  (assert-true (cat "abperf build (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
-                  (sys-rename tmp out)
-                  (write-file side (cat key "\n"))
-                  out)))
-         (run-rc (sh/exec-cmd (list bin tag (if skip-lat "1" "0")) "")))
+  (let ((run-rc (sh/exec-cmd (list (ab-driver! cc extra tag tmpdir) tag (if skip-lat "1" "0")) "")))
     (print (s/trim (at run-rc 1)))
     (assert-true (cat "main-equivalent A/B perf gate (" tag ") failed: " (at run-rc 2)) (fx= (at run-rc 0) 0))))
 

@@ -1,0 +1,74 @@
+;;; Compiles one Typed Alien-S module that calls C functions for this host, and prints what to pass to the C compiler that links
+;;; it, one argument a line.
+;;;
+;;;   alien-run --lib-dir lib tests/ml/w68_pure_drivers/build_als.aln ALIEN SRC.als OUT.o [SYMBOL=LEAF]...
+;;;
+;;; The first argument is the object. The others give a leaf a further name, for symbols that Alien reserves (main, alien_*), and
+;;; define the signature symbols xa_leafsig_* of the C functions, which only an Alien-S module would define. Nothing reads those.
+;;; Signature symbols and the LEAF names stay local to what is linked, on Linux by a version script OUT.o.map.
+;;; The modules follow addresses that C code hands out, which --verify-ir rejects by design.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Runs argv and returns its output. Any status but 0 is an error.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Linker option that gives leaf the name symbol. Apple's linker has no --defsym, and its C symbols start with an underscore.
+(def- alias ((darwin bool) (symbol str) (leaf str)) -> str
+  (if darwin (cat "-Wl,-alias,_" leaf ",_" symbol) (cat "-Wl,--defsym=" symbol "=" leaf)))
+
+;; Prints an option for each SYMBOL=LEAF pair.
+(def- print-names! ((darwin bool) (pairs (list str))) -> nil !io
+  (if (null pairs) nil
+    (let ((parts (s/split-str (car pairs) "=")))
+      (print (alias darwin (nth 0 parts) (nth 1 parts)))
+      (print-names! darwin (cdr pairs)))))
+
+;; Names of the leaves in the SYMBOL=LEAF pairs.
+(def- leaves ((pairs (list str))) -> (list str)
+  (if (null pairs) nil (cons (nth 1 (s/split-str (car pairs) "=")) (leaves (cdr pairs)))))
+
+;; The signature symbols in the lines of `nm -u`.
+(def- signatures ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((i (s/index-of (car lines) "xa_leafsig_")))
+      (if (fx< i 0) (signatures (cdr lines)) (cons (s/trim (sub (car lines) i (len (car lines)))) (signatures (cdr lines)))))))
+
+;; Prints an option for each signature symbol. leaf is any leaf of the module.
+(def- print-signatures! ((darwin bool) (leaf str) (names (list str))) -> nil !io
+  (if (null names) nil
+    (progn (print (alias darwin (car names) leaf)) (print-signatures! darwin leaf (cdr names)))))
+
+;; Prints options that keep the symbols names local to what is linked. map is the file for the version script of ELF linkers.
+(def- print-hidden! ((darwin bool) (map str) (names (list str))) -> nil (!io !fs)
+  (cond
+    ((null names) nil)
+    (darwin (print (cat "-Wl,-unexported_symbol,_" (car names))) (print-hidden! darwin map (cdr names)))
+    (t (write-file map (cat "{ local: " (string-join names "; ") "; };\n")) (print (cat "-Wl,--version-script=" map)))))
+
+;; First defined function in the lines of `nm`.
+(def- first-leaf ((darwin bool) (lines (list str))) -> str
+  (let ((words (if (null lines) (error "no leaf in the object") (s/split-ws (car lines)))))
+    (cond
+      ((or (fx< (len words) 3) (not (equal (nth 1 words) "T")) (s/contains (str (nth 2 words)) "xa_leafsig_"))
+       (first-leaf darwin (cdr lines)))
+      (darwin (sub (nth 2 words) 1 (len (nth 2 words))))
+      (t (str (nth 2 words))))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv))) (alien (nth 0 args)) (obj (nth 2 args)) (pairs (cdr (cdr (cdr args))))
+         (target (ch/host-target)) (darwin (s/contains target "darwin")))
+    (run! (list alien "--alien-s" "--target" target "-O2" "--allow-static-mut" "--allow-fp-simd" "--allow-extern-c"
+                "--file" (nth 1 args) "--out-obj" obj))
+    (let ((sigs (signatures (s/split-lines (run! (list "nm" "-u" obj))))))
+      (print obj)
+      (print-names! darwin pairs)
+      (print-signatures! darwin (first-leaf darwin (s/split-lines (run! (list "nm" obj)))) sigs)
+      (print-hidden! darwin (cat obj ".map") (append (leaves pairs) sigs)))
+    0))

@@ -148,46 +148,63 @@
     (ok! (cat tag " ping-alive") (rt/rt-ping sess))
     t))
 
-;; Compiles ext/ml/mock_libcuda.c and ext/ml/mock_libcublas.c (+ mock_libcublas_fs.o) plus a C launcher under tmpdir.
+;; Runs one build step and returns its output. Any status but 0 is an error.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (assert-true (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (at r 1)))
+
+;; The C compiler that links the mocks and compiles ext/ml/mock_lib*.c.
+(def- host-cc () -> str (!fs-ro !exec)
+  (let ((cc (sh/which "cc"))) (if (stringp cc) (str cc) "cc")))
+
+;; The Alien compiler of this checkout, or the one on PATH.
+(def- alien-bin () -> str !fs-ro
+  (if (sh/exec-p "build/alien") "build/alien" "alien"))
+
+;; Path of a file in the directory of the Alien drivers.
+(def- driver-file ((name str)) -> str
+  (cat "tests/ml/w68_pure_drivers/" name))
+
+;; Compiles the Typed Alien-S module name to tmpdir and returns its linker inputs. names are the SYMBOL=LEAF pairs of build_als.aln.
+(def- als-inputs! ((tmpdir str) (name str) (names (list str))) -> (list str) (!fs-ro !exec)
+  (s/split-lines
+    (s/trim (must-run! (cat "build " name ".als")
+                       (append (list "./build/alien-run" "--lib-dir" "lib" (driver-file "build_als.aln") (alien-bin)
+                                     (driver-file (cat name ".als")) (sh/path-join tmpdir (cat name ".o")))
+                               names)))))
+
+;; Links a shared library from inputs, which may include C sources and compiler flags.
+(def- link-so! ((so str) (inputs (list str))) -> str (!fs-ro !exec)
+  (must-run! (cat "link " so) (append (list (host-cc) "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" so) inputs))
+  so)
+
+;; Builds tmpdir/name, which starts the daemon rt-bin with the environment settings env, given as NAME=VALUE.
+(def- build-launcher! ((tmpdir str) (name str) (rt-bin str) (env (list str))) -> str (!fs !fs-ro !exec)
+  (let ((bin (sh/path-join tmpdir name)))
+    (write-file (cat bin ".env") (cat (string-join (cons rt-bin env) "\n") "\n"))
+    (must-run! "link env_launcher" (append (list (host-cc) "-o" bin) (als-inputs! tmpdir "env_launcher" (list "main=launch"))))
+    bin))
+
+;; Environment settings that make the daemon load the mock CUDA library cu-so and the mock cuBLAS library of tmpdir.
+(def- mock-env ((tmpdir str) (cu-so str)) -> (list str)
+  (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cu-so)
+        (cat "ALIEN_ML_CUBLAS_LIB=" (sh/path-join tmpdir "mock_libcublas.so"))))
+
+;; Compiles leaf object name.o of the mock libraries to tmpdir and returns its path.
+(def- build-mock-leaf! ((tmpdir str) (name str)) -> str !exec
+  (must-run! (cat "build " name ".o")
+             (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmpdir "--leaf" name))
+  (sh/path-join tmpdir (cat name ".o")))
+
+;; Builds the mock CUDA and cuBLAS libraries from ext/ml under tmpdir, and a launcher that starts the daemon with them.
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((cc-opt (sh/which "cc"))
-         (cc (if (stringp cc-opt) cc-opt "cc"))
-         (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
-         (cu-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
-         (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
-         (bl-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
-         (r1a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
-         (_c1a (assert-true (cat "build mock_libcuda_fs.o: " (at r1a 2)) (fx= (at r1a 0) 0)))
-         (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                "-o" cu-so "ext/ml/mock_libcuda.c" cu-o "-lm") ""))
-         (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
-         (r2a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                 "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
-         (_c2a (assert-true (cat "build mock_libcublas_fs.o: " (at r2a 2)) (fx= (at r2a 0) 0)))
-         (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") ""))
-         (_c2 (assert-true (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0)))
-         (c-path (sh/path-join tmpdir "m39_mock_launcher.c"))
-         (bin-path (sh/path-join tmpdir "m39_mock_launcher"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (r3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                "-o" bin-path c-path) "")))
-    (assert-true (cat "build mock launcher: " (at r3 2)) (fx= (at r3 0) 0))
-    bin-path))
+  (let ((cu-so (sh/path-join tmpdir "mock_libcuda.so")))
+    (link-so! cu-so (list "ext/ml/mock_libcuda.c" (build-mock-leaf! tmpdir "mock_libcuda_fs") "-lm"))
+    (link-so! (sh/path-join tmpdir "mock_libcublas.so")
+              (list "ext/ml/mock_libcublas.c" (build-mock-leaf! tmpdir "mock_libcublas_fs") "-lm"))
+    (build-launcher! tmpdir "m39_mock_launcher" rt-bin
+                     (append (mock-env tmpdir cu-so) (list "ALIEN_ML_PLAN_CGRAPH=0")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: OPTIM_STATE_NEW / READ / DUMP / RESTORE / SET step
@@ -1699,59 +1716,36 @@
     (assert-eq "g7cu 0 leaks" 0 (live-handles! cu-sess))
     t))
 
-;; Builds a Mock-CUDA + Mock-NCCL fault-injection launcher using rt_device_abi.h (file-triggered ncclGroupEnd, cuStreamQuery & cuStreamSynchronize faults).
+;; Compiler flags that rename each of the functions names of a mock library to mock_base_NAME.
+(def- rename-flags ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "-D" (car names) "=mock_base_" (car names)) (rename-flags (cdr names)))))
+
+;; Compiles the mock library source src to obj with the functions names renamed, and returns obj.
+(def- renamed-mock! ((src str) (names (list str)) (obj str)) -> str (!fs-ro !exec)
+  (must-run! (cat "compile " src)
+             (append (list (host-cc) "-std=c11" "-O2" "-fPIC" "-Iext/ml") (append (rename-flags names) (list "-c" "-o" obj src))))
+  obj)
+
+;; Builds mock CUDA and NCCL libraries whose calls fail while a flag file exists (cuda_faults.als and nccl_faults.als), and a
+;; launcher that starts the daemon with them.
 (def- build-mock-nccl-fault-launcher! ((tmpdir str) (rt-bin str) (cu-log str) (ge-flag str) (q-flag str) (sy-flag str) (d2h-flag str) (lk-flag str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((cc-opt (sh/which "cc"))
-         (cc (if (stringp cc-opt) cc-opt "cc"))
-         (cu-o (sh/path-join tmpdir "mock_cu_f.o")) (cu-shim (sh/path-join tmpdir "mock_cu_shim.c"))
-         (cu-so (sh/path-join tmpdir "mock_libcuda_f.so")) (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
-         (nc-o (sh/path-join tmpdir "mock_nc_f.o")) (nc-fs-o (sh/path-join tmpdir "mock_nc_fs.o"))
-         (nc-shim (sh/path-join tmpdir "mock_nc_shim.c")) (nc-so (sh/path-join tmpdir "mock_libnccl_f.so"))
-         (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
-         (_ws1 (sh/write-atomic cu-shim
-                 (cat "#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include \"rt_device_abi.h\"\n"
-                      "extern CUresult mock_base_cuStreamQuery(CUstream s);\n"
-                      "extern CUresult mock_base_cuStreamSynchronize(CUstream s);\n"
-                      "extern CUresult mock_base_cuMemcpyDtoH_v2(void *d, CUdeviceptr s, size_t n);\n"
-                      "extern CUresult mock_base_cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **kp, void **ex);\n"
-                      "static int g_sync_n = 0, g_lk_n = 0;\n"
-                      "static int hit_n(const char *ev, int *cnt) { const char *f = getenv(ev); FILE *fp = f ? fopen(f, \"r\") : NULL; if (!fp) { *cnt = 0; return 0; } int t = 1; if (fscanf(fp, \"%d\", &t) != 1) t = 1; fclose(fp); return ++(*cnt) >= t; }\n"
-                      "CUresult cuStreamQuery(CUstream s) { CUresult r = mock_base_cuStreamQuery(s); const char *f = getenv(\"M39_FAIL_QUERY\"); return (f && access(f, F_OK) == 0) ? (CUresult)999 : r; }\n"
-                      "CUresult cuStreamSynchronize(CUstream s) { CUresult r = mock_base_cuStreamSynchronize(s); return hit_n(\"M39_FAIL_SYNC\", &g_sync_n) ? (CUresult)999 : r; }\n"
-                      "CUresult cuMemcpyDtoH_v2(void *d, CUdeviceptr s, size_t n) { const char *f = getenv(\"M39_FAIL_D2H\"); return (f && access(f, F_OK) == 0) ? (CUresult)999 : mock_base_cuMemcpyDtoH_v2(d, s, n); }\n"
-                      "CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **kp, void **ex) { return hit_n(\"M39_FAIL_LAUNCH\", &g_lk_n) ? (CUresult)999 : mock_base_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, sm, s, kp, ex); }\n") 384))
-         (_ws2 (sh/write-atomic nc-shim
-                 (cat "#include <stdlib.h>\n#include <unistd.h>\n#include \"rt_device_abi.h\"\n"
-                      "extern ncclResult_t mock_base_ncclGroupEnd(void);\n"
-                      "ncclResult_t ncclGroupEnd(void) { const char *f = getenv(\"M39_FAIL_GROUP_END\"); return (f && access(f, F_OK) == 0) ? (ncclResult_t)3 : mock_base_ncclGroupEnd(); }\n") 384))
-         (rc1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml"
-                                 "-DcuStreamQuery=mock_base_cuStreamQuery" "-DcuStreamSynchronize=mock_base_cuStreamSynchronize"
-                                 "-DcuMemcpyDtoH_v2=mock_base_cuMemcpyDtoH_v2" "-DcuLaunchKernel=mock_base_cuLaunchKernel"
-                                 "-c" "-o" cu-o "ext/ml/mock_libcuda.c") ""))
-         (_c1 (assert-true (cat "compile cu_f.o: " (at rc1 2)) (fx= (at rc1 0) 0)))
-         (rc2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-shared"
-                                 "-o" cu-so cu-o (sh/path-join tmpdir "mock_libcuda_fs.o") cu-shim) ""))
-         (_c2 (assert-true (cat "link cu_f.so: " (at rc2 2)) (fx= (at rc2 0) 0)))
-         (rc3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
-                                   "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln") ""))
-         (_c3fs (assert-true (cat "compile mock_nc_fs.o: " (at rc3fs 2)) (fx= (at rc3fs 0) 0)))
-         (rc3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml" "-DncclGroupEnd=mock_base_ncclGroupEnd" "-c" "-o" nc-o "ext/ml/mock_libnccl.c") ""))
-         (_c3 (assert-true (cat "compile nc_f.o: " (at rc3 2)) (fx= (at rc3 0) 0)))
-         (rc4 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-shared" "-o" nc-so nc-o nc-fs-o nc-shim) ""))
-         (_c4 (assert-true (cat "link nc_f.so: " (at rc4 2)) (fx= (at rc4 0) 0)))
-         (c-path (sh/path-join tmpdir "m39_nccl_launcher.c")) (bin-path (sh/path-join tmpdir "m39_nccl_launcher"))
-         (_wl (sh/write-atomic c-path
-                (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdlib.h>\n#include <unistd.h>\n"
-                     "int main(int argc, char **argv) { (void)argc;\n"
-                     "  setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1); setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
-                     "  setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1); setenv(\"ALIEN_ML_NCCL_LIB\", \"" nc-so "\", 1);\n"
-                     "  setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cu-log "\", 1); setenv(\"M39_FAIL_GROUP_END\", \"" ge-flag "\", 1);\n"
-                     "  setenv(\"M39_FAIL_QUERY\", \"" q-flag "\", 1); setenv(\"M39_FAIL_SYNC\", \"" sy-flag "\", 1);\n"
-                     "  setenv(\"M39_FAIL_D2H\", \"" d2h-flag "\", 1); setenv(\"M39_FAIL_LAUNCH\", \"" lk-flag "\", 1);\n"
-                     "  argv[0] = \"" rt-bin "\"; execv(\"" rt-bin "\", argv); return 127; }\n") 384))
-         (rc5 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build nccl fault launcher: " (at rc5 2)) (fx= (at rc5 0) 0))
-    bin-path))
+  (let* ((cu-o (renamed-mock! "ext/ml/mock_libcuda.c"
+                              '("cuStreamQuery" "cuStreamSynchronize" "cuMemcpyDtoH_v2" "cuLaunchKernel")
+                              (sh/path-join tmpdir "mock_cu_f.o")))
+         (cu-so (link-so! (sh/path-join tmpdir "mock_libcuda_f.so")
+                          (append (list cu-o (sh/path-join tmpdir "mock_libcuda_fs.o")) (als-inputs! tmpdir "cuda_faults" nil))))
+         (nc-fs-o (sh/path-join tmpdir "mock_nc_fs.o"))
+         (_fs (must-run! "compile mock_nc_fs.o"
+                (list (alien-bin) "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                      "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/emit_vision_mods/mock_libnccl_fs.aln")))
+         (nc-o (renamed-mock! "ext/ml/mock_libnccl.c" '("ncclGroupEnd") (sh/path-join tmpdir "mock_nc_f.o")))
+         (nc-so (link-so! (sh/path-join tmpdir "mock_libnccl_f.so")
+                          (append (list nc-o nc-fs-o) (als-inputs! tmpdir "nccl_faults" nil)))))
+    (build-launcher! tmpdir "m39_nccl_launcher" rt-bin
+      (append (mock-env tmpdir cu-so)
+              (list (cat "ALIEN_ML_NCCL_LIB=" nc-so) (cat "ALIEN_ML_MOCK_CUDA_LOG=" cu-log) (cat "M39_FAIL_GROUP_END=" ge-flag)
+                    (cat "M39_FAIL_QUERY=" q-flag) (cat "M39_FAIL_SYNC=" sy-flag) (cat "M39_FAIL_D2H=" d2h-flag)
+                    (cat "M39_FAIL_LAUNCH=" lk-flag))))))
 
 ;; Case 4: CKPT_LOAD_SLICE_MANY poison stop + Case 5: CUDA TBE_BWD_ADAGRAD mutation boundary (before vs after update launch).
 (def- gate7-mock-ckpt-many-poison! ((tmpdir str) (bin str) (cu-log str) (sy-flag str) (lk-flag str)) -> bool (!io !fs !fs-ro !exec !net !try)
