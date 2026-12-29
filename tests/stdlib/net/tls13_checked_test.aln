@@ -130,6 +130,31 @@
          (fx= (t13/tls13-validate-extensions ee-sv 0 6 4) -7) (fx= (t13/tls13-validate-extensions ee-sni-empty 0 4 4) 4)
          (fx= (t13/tls13-validate-extensions hi-dup 0 8 4) -6))))
 
+;; Test 2b: RFC 8446 Section 4.2.10 early_data (type 42): 0-byte body in CH (ctx 1) and EE (ctx 4),
+;; exactly 4-byte uint32 max_early_data_size body in NST (ctx 5).
+(def- test-early-data () -> bool
+  (let* ((ed-empty (u8-from-list nil)) (ed-1 (u8-from-list (list 77)))
+         (ed-3 (u8-from-list (list 1 2 3))) (ed-4 (u8-from-list (list 0 0 0 0)))
+         (ed-5 (u8-from-list (list 1 2 3 4 5)))
+         (ch-ed-ok (u8-from-list (list 1 0 0 102 3 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 19 1 1 0 0 59 0 43 0 3 2 3 4 0 42 0 0 0 41 0 44 0 7 0 1 65 0 0 0 1 0 33 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         (ch-ed-bad (u8-from-list (list 1 0 0 103 3 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 19 1 1 0 0 60 0 43 0 3 2 3 4 0 42 0 1 9 0 41 0 44 0 7 0 1 65 0 0 0 1 0 33 32 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         (ee-ed-ok (u8-from-list (list 8 0 0 6 0 4 0 42 0 0)))
+         (ee-ed-bad (u8-from-list (list 8 0 0 7 0 5 0 42 0 1 77)))
+         (nst-ed-ok (u8-from-list (list 4 0 0 24 0 9 58 128 1 2 3 4 1 9 0 2 65 66 0 8 0 42 0 4 255 255 255 255)))
+         (nst-ed-bad0 (u8-from-list (list 4 0 0 20 0 9 58 128 1 2 3 4 1 9 0 2 65 66 0 4 0 42 0 0)))
+         (nst-ed-bad3 (u8-from-list (list 4 0 0 23 0 9 58 128 1 2 3 4 1 9 0 2 65 66 0 7 0 42 0 3 1 2 3)))
+         (nst-ed-bad5 (u8-from-list (list 4 0 0 25 0 9 58 128 1 2 3 4 1 9 0 2 65 66 0 9 0 42 0 5 1 2 3 4 5))))
+    (and (t13/tls13-validate-ext-body ed-empty 42 0 0 1) (not (t13/tls13-validate-ext-body ed-1 42 0 1 1))
+         (not (t13/tls13-validate-ext-body ed-4 42 0 4 1)) (t13/tls13-validate-ext-body ed-empty 42 0 0 4)
+         (not (t13/tls13-validate-ext-body ed-1 42 0 1 4)) (not (t13/tls13-validate-ext-body ed-4 42 0 4 4))
+         (t13/tls13-validate-ext-body ed-4 42 0 4 5) (not (t13/tls13-validate-ext-body ed-empty 42 0 0 5))
+         (not (t13/tls13-validate-ext-body ed-3 42 0 3 5)) (not (t13/tls13-validate-ext-body ed-5 42 0 5 5))
+         (t13/tls13-valid-handshake? ch-ed-ok 0 106) (not (t13/tls13-valid-handshake? ch-ed-bad 0 107))
+         (t13/tls13-valid-handshake? ee-ed-ok 0 10) (fx= (t13/tls13-validate-handshake ee-ed-bad 0 11) -7)
+         (t13/tls13-valid-handshake? nst-ed-ok 0 28) (fx= (t13/tls13-validate-handshake nst-ed-bad0 0 24) -7)
+         (fx= (t13/tls13-validate-handshake nst-ed-bad3 0 27) -7) (fx= (t13/tls13-validate-handshake nst-ed-bad5 0 29) -7)
+         (fx= (t13/tls13-validate-handshake ch-ed-bad 0 107) -7))))
+
 (def- make-ch ((ver-lo i64) (cm i64) (sv-lo i64)) -> u8-vec
   (let* (((v !u8-vec) (u8-vec-make 65 0))
          ((v !u8-vec) (u8-vec-set v 0 1)) ((v !u8-vec) (u8-vec-set v 3 61))
@@ -222,6 +247,7 @@
   (cond
     ((not (test-records)) (error "tls13_checked_test: records failed"))
     ((not (test-extensions)) (error "tls13_checked_test: extensions failed"))
+    ((not (test-early-data)) (error "tls13_checked_test: early_data failed"))
     ((not (test-handshakes)) (error "tls13_checked_test: handshakes failed"))
     ((not (test-encoders)) (error "tls13_checked_test: encoders failed"))
     (t "TLS13_CHECKED_OK ALL_TESTS_PASSED")))

@@ -563,6 +563,10 @@
          (tls13-validate-supported-versions buf dstart dend ctx))
         ((= ext-type 51)
          (tls13-validate-key-share buf dstart dend ctx))
+        ;; RFC 8446 Section 4.2.10 `early_data` (0x002a): empty body in CH (ctx 1) and EE (ctx 4),
+        ;; exactly 4-byte uint32 max_early_data_size body in NST (ctx 5).
+        ((= ext-type 42)
+         (if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0)))
         (t t))))
 
   ;; Sparse O(exts) cleanup resetting ONLY words in `st[1..1093]` dirtied by extensions in `buf[p..stop)`.

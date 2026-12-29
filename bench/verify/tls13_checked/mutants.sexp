@@ -217,4 +217,12 @@
       "(not (= (fxand word (fxshl 1 b)) 0)))" "(not (= (fxand word (fxshl 1 b)) 1)))")
     ("T102_key_update_bad_value_code" "aval_tls13_bounds_and_key_update_bridge" "bend -5))))" "bend -6))))")
     ("T103_hs_overrun_code_m2" "tls13_validate_handshake_into_compose"
-      "((> bend end) (st-set-rc st -1))" "((> bend end) (st-set-rc st -2))"))))
+      "((> bend end) (st-set-rc st -1))" "((> bend end) (st-set-rc st -2))")
+    ("T104_early_data_nst_3byte" "tls13_validate_ext_body_sound"
+      "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 3) (= (- dend dstart) 0))")
+    ("T105_early_data_nst_5byte" "tls13_validate_ext_body_sound"
+      "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 5) (= (- dend dstart) 0))")
+    ("T106_early_data_ch_ee_1byte" "tls13_validate_ext_body_sound"
+      "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 1))")
+    ("T107_early_data_ch_ee_any_len" "tls13_validate_ext_body_sound"
+      "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) t)"))))
