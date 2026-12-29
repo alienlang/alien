@@ -37,9 +37,18 @@
       (let ((d (fxand (fxshr v shift) 15)))
         (push-hex (strbuf-push-byte! out (fx+ d (if (fx< d 10) 48 87))) v (fx- shift 4)))))
 
-  ;; Find the first byte that needs escaping, or return n.
+  ;; Find the first byte that needs escaping, or return n. Long fields use the runtime byte
+  ;; search after a short manual peel, because a byte-at-a-time scan dominated long-key builds.
+  ;; Each later search stops at the earliest hit so far, so an early hit never pays for the rest.
   (def- first-escaped ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx<= (byte s i) 2)) i (first-escaped s (fx+ i 1) n)))
+    (cond
+      ((or (fx>= i n) (fx<= (byte s i) 2)) i)
+      ((and (fx>= i 16) (fx> (fx- n i) 16))
+       (let* ((a0 (bytes-find-byte-in s i n 0)) (a (if (fx< a0 0) n a0))
+              (b0 (bytes-find-byte-in s i a 1)) (b (if (fx< b0 0) a b0))
+              (c0 (bytes-find-byte-in s i b 2)))
+         (if (fx< c0 0) b c0)))
+      (t (first-escaped s (fx+ i 1) n))))
 
   ;; Escape 0x00 -> 02 01, 0x01 -> 02 02, and 0x02 -> 02 03.
   (def- escape-text ((s str) (i i64) (n i64) (out !strbuf)) -> str
@@ -148,9 +157,91 @@
 
   ;; Insert every row of rows, failing on the first UNIQUE violation.
   (def cidx-build ((cx Cidx) (rows (list dbt/DbRow))) -> (res/Result Cidx dbt/DbErr)
+    (cond
+      ((or (cidx-unique cx) (not (fx= (bt/ord-size (cidx-tree cx)) 0)))
+       (cidx-build-sequential cx rows))
+      (t (let ((n (len rows)))
+           (if (fx< n 64) (cidx-build-sequential cx rows) (cidx-build-bulk cx rows n))))))
+
+  ;; Per-row fallback behind cidx-build (tiny, UNIQUE, or non-empty bases keep exact puts semantics).
+  (def- cidx-build-sequential ((cx Cidx) (rows (list dbt/DbRow))) -> (res/Result Cidx dbt/DbErr)
     (if (null rows)
       (res/Ok cx)
-      (match (cidx-put cx (car rows)) ((res/Err e) (res/Err e)) ((res/Ok cx2) (cidx-build cx2 (cdr rows))))))
+      (match (cidx-put cx (car rows)) ((res/Err e) (res/Err e)) ((res/Ok cx2) (cidx-build-sequential cx2 (cdr rows))))))
+
+  ;; Bytewise compare from i, seven bytes at a time while both keys have them.
+  ;; This matches dbval-compare on DbText, whose work the sort would otherwise repeat byte by byte.
+  (def- bulk-cmp ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+    (cond
+      ((fx>= i na) (if (fx>= i nb) 0 -1))
+      ((fx>= i nb) 1)
+      ((and (fx<= (fx+ i 7) na) (fx<= (fx+ i 7) nb))
+       (let ((wa (bytes-u56-at a i)) (wb (bytes-u56-at b i)))
+         (if (fx= wa wb) (bulk-cmp a b (fx+ i 7) na nb)
+           (let ((sh (fxand (i64-ctz (fxxor wa wb)) -8)))
+             (if (fx< (fxand (fxshr wa sh) 255) (fxand (fxshr wb sh) 255)) -1 1)))))
+      (t
+       (let ((ba (byte a i)) (bb (byte b i)))
+         (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (bulk-cmp a b (fx+ i 1) na nb)))))))
+
+  ;; Merge two key lists sorted against direction up onto acc, so the result is sorted along it.
+  ;; Encoded keys embed the pk, so distinct pks never tie and byte order alone is the full order.
+  (def- bulk-merge ((a (list (pair str i64))) (b (list (pair str i64))) (up bool) (acc (list (pair str i64))))
+      -> (list (pair str i64))
+    (cond
+      ((null a) (if (null b) acc (bulk-merge b a up acc)))
+      ((null b) (bulk-merge (cdr a) b up (cons (car a) acc)))
+      (t
+       (let ((c (bulk-cmp (car (car a)) (car (car b)) 0 (len (car (car a))) (len (car (car b))))))
+         (if (if up (fx> c 0) (fx< c 0))
+           (bulk-merge (cdr a) b up (cons (car a) acc))
+           (bulk-merge a (cdr b) up (cons (car b) acc)))))))
+
+  ;; The list xs without its first n elements.
+  (def- bulk-skip ((xs (list (pair str i64))) (n i64)) -> (list (pair str i64))
+    (if (fx= n 0) xs (bulk-skip (cdr xs) (fx- n 1))))
+
+  ;; First n keys of xs, sorted along direction up by merge sort in O(N log N) comparisons.
+  ;; Comparisons stop at the first differing byte, so long keys cost their shared prefix, not their length.
+  (def- bulk-sort ((xs (list (pair str i64))) (n i64) (up bool)) -> (list (pair str i64))
+    (if (fx<= n 1)
+      (if (fx= n 0) nil (cons (car xs) nil))
+      (let ((h (fxshr n 1)))
+        (bulk-merge (bulk-sort xs h (not up)) (bulk-sort (bulk-skip xs h) (fx- n h) (not up)) up nil))))
+
+  ;; Fold rows into encoded keys plus a pk-last-wins key map.
+  (def- bulk-fold ((rows (list dbt/DbRow)) (cis (list i64)) (ks (list (pair str i64))) (m (!map i64 str)))
+      -> (pair (list (pair str i64)) (map i64 str))
+    (if (null rows) (cons ks m)
+      (let* ((row (car rows)) (pk (dbt/dbrow-pk row))
+             (ck (cat (cidx-encode-prefix (cidx-row-vals row cis)) (cidx-enc-one (dbt/DbInt pk)))))
+        (bulk-fold (cdr rows) cis (cons (cons ck pk) ks) (put m pk ck)))))
+
+  ;; Keep each pk's last key, using the folded map itself as the consumed witness.
+  ;; Keys arrive newest first, and deleting a pk once kept also drops exact repeats.
+  (def- bulk-dedup ((ks (list (pair str i64))) (m (map i64 str)) (acc (list (pair str i64)))) -> (list (pair str i64))
+    (if (null ks) acc
+      (let* ((k (car ks)) (pk (cdr k)) (want (get m pk)))
+        (if (and (not (null want)) (equal want (car k)))
+          (bulk-dedup (cdr ks) (del m pk) (cons k acc))
+          (bulk-dedup (cdr ks) m acc)))))
+
+  ;; Build a balanced tree from the first n ascending keys, returning it with the unconsumed tail.
+  ;; The split matches db.btree's bulk build, and the right subtree is never shorter, so it sets the height.
+  (def- bulk-tree ((ks (list (pair str i64))) (n i64)) -> (pair bt/OrdTree (list (pair str i64)))
+    (if (fx= n 0) (cons (bt/OrdEmpty) ks)
+      (let* ((nl (fxshr (fx- n 1) 1)) (lp (bulk-tree ks nl)) (mid (cdr lp))
+             (rp (bulk-tree (cdr mid) (fx- (fx- n 1) nl))) (r (car rp)))
+        (cons (bt/OrdNode (fx+ 1 (match r (bt/OrdEmpty 0) ((bt/OrdNode h _ _ _ _) h)))
+                n (bt/make-ordkey (dbt/DbText (car (car mid))) (cdr (car mid))) (car lp) r)
+              (cdr rp)))))
+
+  ;; Bulk build for empty-base non-UNIQUE indexes: dedup fold, comparison sort, balanced tree.
+  ;; Duplicate pks keep the last row, exactly as repeated puts would leave the key map.
+  (def- cidx-build-bulk ((cx Cidx) (rows (list dbt/DbRow)) (n i64)) -> (res/Result Cidx dbt/DbErr)
+    (let* ((fr (bulk-fold rows (cidx-cols cx) nil (map))) (m (cdr fr)) (n2 (len m))
+           (ks (if (fx= n2 n) (car fr) (bulk-dedup (car fr) m nil))))
+      (res/Ok (cidx-with-tree (cidx-with-keys cx m) (car (bulk-tree (bulk-sort ks n2 t) n2))))))
 
   ;; Build a fresh index over every committed row of table tid in snap.
   (def cidx-of-snap ((snap st/DbSnap) (name str) (tid i64) (cols (list i64)) (unique bool))
