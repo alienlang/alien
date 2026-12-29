@@ -1,0 +1,106 @@
+;;; Builds an Alien driver together with a C source of the runtime, and runs it plainly and under Valgrind.
+;;;
+;;;   run_driver.aln DIR DRIVER SOURCE CC... --flags FLAG... --link OBJECT-OR-FLAG... --args ARG...
+;;;
+;;; DIR is a scratch directory and DRIVER the path of the .aln file. SOURCE is compiled unchanged with CC and the flags. The
+;;; driver starts with the address of a file of C facts, followed by the ARGs. It prints the same output in both runs, which
+;;; this program then prints once. Two kinds of header lines say what the driver needs from C:
+;;;
+;;;   ;;; C aliases: NAME...    static functions and variables, which the driver calls c_NAME
+;;;   ;;; C facts: QUERY...     TYPE, TYPE.PATH, an enumerator or an integer macro, for cuda_graph_drivers/c_fields.aln
+;;;
+;;; A name that C does not have fails the build.
+
+(import c_macros :as m)
+(import dwarf_reader :as d)
+(import ml.cabi_harness :as ch)
+(import pure_drivers.c_object :as co)
+(import sh :as sh)
+(import str :as s)
+(import valgrind_support :as vgs)
+
+;; Output of a command. Any status but 0 is an error, so a signal is one too.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The words of xs between the marks from and to, or to the end when there is no to.
+(def- before ((xs (list str)) (to str)) -> (list str)
+  (if (or (null xs) (equal (car xs) to)) nil (cons (car xs) (before (cdr xs) to))))
+(def- between ((xs (list str)) (from str) (to str)) -> (list str)
+  (cond ((null xs) (error (cat "run_driver: no " from))) ((equal (car xs) from) (before (cdr xs) to))
+        (t (between (cdr xs) from to))))
+
+;; The words after prefix on those lines that start with it.
+(def- header ((lines (list str)) (prefix str)) -> (list str)
+  (cond ((null lines) nil)
+        ((s/starts-with (car lines) prefix)
+         (append (s/split-ws (sub (car lines) (len prefix) (len (car lines)))) (header (cdr lines) prefix)))
+        (t (header (cdr lines) prefix))))
+
+;; One program that stands for a compiler command of several words.
+(def- one-command! ((dir str) (cc (list str))) -> str (!fs !exec)
+  (if (null (cdr cc)) (car cc)
+    (let ((path (sh/path-join dir "cc.sh")))
+      (write-file path (cat "#!/bin/sh\nexec " (string-join (quoted cc) " ") " \"$@\"\n"))
+      (must-run! "chmod" (list "chmod" "+x" path))
+      path)))
+(def- quoted ((words (list str))) -> (list str)
+  (if (null words) nil (cons (cat "'" (s/replace-all (car words) "'" "'\\''") "'") (quoted (cdr words)))))
+
+;; Line "QUERY VALUE SIZE" of each query: the offset and size of a member, 0 and the size of a type, or a constant.
+(def- facts ((dw d/Dwarf) (macros (map str str)) (queries (list str))) -> (list str)
+  (if (null queries) nil
+    (let* ((q (car queries)) (dot (s/index-of q "."))
+           (hit (if (fx< dot 0) (d/field-of dw q "") (d/field-of dw (sub q 0 dot) (sub q (fx+ dot 1) (len q)))))
+           (v (if (or hit (fx>= dot 0)) nil (m/macro-int macros (lambda ((n str)) -> (? int) (d/const-of dw n)) q))))
+      (cons (cond (hit (cat q " " (str (car hit)) " " (str (cdr hit)))) (v (cat q " " (str v) " 0"))
+                  (t (error (cat "C defines no " q))))
+            (facts dw macros (cdr queries))))))
+
+(def- alias-pairs ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "c_" (car names) "=" (car names)) (alias-pairs (cdr names)))))
+
+;; Compiles an Alien source for the host, with its machine code verified. Returns the object.
+(def- alien-object! ((dir str) (src str) (flags (list str))) -> str (!fs-ro !exec !try)
+  (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))) (alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien")))
+    (must-run! (cat "compile " src)
+      (append (list (or alien "alien") "--target" (ch/host-target) "-O2" "--verify-ir") (append flags (list "--file" src "--out-obj" obj))))
+    obj))
+
+;; Whether one of flags brings a sanitizer with a runtime of its own, which cannot run under Valgrind.
+(def- own-runtime? ((flags (list str))) -> bool
+  (and (pairp flags)
+       (or (s/starts-with (car flags) "-fsanitize=address") (s/starts-with (car flags) "-fsanitize=thread")
+           (s/starts-with (car flags) "-fsanitize=memory") (s/starts-with (car flags) "-fsanitize=leak") (own-runtime? (cdr flags)))))
+
+;; Runs argv under Valgrind: no error, and no block left. Without Valgrind it only says so and returns want.
+(def- memcheck! ((dir str) (argv (list str)) (want str)) -> str (!io !fs-ro !exec)
+  (let ((vg (sh/which "valgrind")))
+    (if (null vg) (progn (print (cat "[SKIP] Memcheck of " (car argv) ": valgrind not found")) want)
+      (must-run! (cat "Memcheck " (car argv))
+        (vgs/valgrind-argv (str vg) dir
+          (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all")
+                  argv))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (dir (nth 0 av)) (driver (nth 1 av)) (src (nth 2 av)) (text (s/split-lines (read-file driver)))
+         (cc (one-command! dir (before (cdr (cdr (cdr av))) "--flags")))
+         (flags (append (between av "--flags" "--link") (co/static-flags cc "-O0")))
+         (exe (sh/path-join dir (s/replace-all (sh/basename driver) ".aln" ""))) (facts-path (cat exe ".facts")) (mac (co/darwin-p))
+         (aln (alien-object! dir driver (list "--lib-dir" "lib" "--lib-dir" "tests/ml" "--lib-dir" "tests/ml/runtime_leaves"
+                                              "--lib-dir" "tests/ml/ffi")))
+         (state (alien-object! dir "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" (list "--allow-static-mut")))
+         (c-obj (co/c-object! dir (cat (sh/basename exe) ".c") cc (append flags (list "-gdwarf-4" "-fno-eliminate-unused-debug-types"))
+                              src (alias-pairs (header text ";;; C aliases:"))))
+         (_l (must-run! (cat "link " exe)
+               (append (list cc aln state c-obj (if mac "-Wl,-export_dynamic" "-Wl,--export-dynamic"))
+                       (append (between av "--link" "--args") (list "-o" exe "-pthread" "-ldl" "-lm")))))
+         ;; The linker of Darwin leaves the debug information in the object.
+         (dw (d/dwarf-new (d/load-image (if mac c-obj exe))))
+         (macros (m/read-macros (s/split-lines (must-run! "list the macros" (cons cc (append flags (list "-E" "-dM" "-x" "c" src))))) (map)))
+         (_f (write-file facts-path (cat (string-join (facts dw macros (header text ";;; C facts:")) "\n") "\n")))
+         (argv (cons exe (cons facts-path (between av "--args" "")))) (out (must-run! exe argv)))
+    (if (or (own-runtime? flags) (equal (memcheck! dir argv out) out)) nil (error (cat exe " prints something else under Valgrind than " out)))
+    (print (s/trim out))
+    0))

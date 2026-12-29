@@ -1,0 +1,29 @@
+;;; Launchers for ML suites that run the daemon in a changed environment, such as on the mock CUDA and cuBLAS libraries.
+
+(module ml_gpu_daemon_launcher
+  (import ml.cabi_harness :as ch)
+  (import sh :as sh)
+  (import str :as s)
+  (export mock-launcher!)
+
+  ;; Whether any of xs has a line break, which the environment file cannot hold.
+  (def- broken? ((xs (list str))) -> bool
+    (and (pairp xs) (or (s/contains (car xs) "\n") (broken? (cdr xs)))))
+
+  ;; Creates program name in dir, which starts the daemon rt-bin on the mock libraries. Each line of env sets a variable, as
+  ;; NAME=VALUE, or removes one, as NAME. All launchers in dir are links to one program, daemon_launcher.aln.
+  (def mock-launcher! ((dir str) (name str) (rt-bin str) (cuda-so str) (cublas-so str) (env (list str)))
+      -> str (!fs !fs-ro !exec !try)
+    (let* ((exe (sh/path-join dir "daemon_launcher")) (path (sh/path-join dir name))
+           (lines (cons rt-bin (append (list "ALIEN_ML_ALLOW_MOCK=1" (cat "ALIEN_ML_CUDA_LIB=" cuda-so)
+                                             (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so)) env)))
+           (step! (lambda ((argv (list str))) -> bool
+                    (let ((r (sh/exec-cmd argv "")))
+                      (if (fx= (at r 0) 0) t (error (cat "launcher " name ": " (at r 1) (at r 2))))))))
+      (if (sh/file-p exe) t
+        (step! (list (if (sh/exec-p "build/alien") "build/alien" "alien") "--target" (ch/host-target) "-O2" "--verify-ir"
+                     "--lib-dir" "lib" "--file" "tests/ml/c_runtime_drivers/daemon_launcher.aln" "--link-exe" exe)))
+      (if (broken? lines) (error (cat "launcher " name ": line break in the environment")) nil)
+      (if (sh/write-atomic (cat path ".env") (cat (string-join lines "\n") "\n") 384) t (error (cat "cannot write " path ".env")))
+      (step! (list "ln" "-s" "daemon_launcher" path))
+      path)))

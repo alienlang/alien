@@ -1,0 +1,49 @@
+;;; Links the functions of logging_cuda.als in front of ext/ml/mock_libcuda.c, compiled unchanged, and checks what they log.
+;;;
+;;;   build_logging_cuda.aln DIR CC OUT
+;;;
+;;; DIR is a scratch directory that has the leaf object mock_libcuda_fs.o, and OUT the shared library.
+
+(import cuda_abi_drivers.build :as b)
+(import pure_drivers.c_object :as co)
+(import sh :as sh)
+(import str :as s)
+
+;; Names for the signature symbols among the undefined ones that nm lists. C functions have none, so any address will do.
+(def- signatures ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((k (string-find (car lines) "xa_leafsig_" 0)) (more (signatures (cdr lines))))
+      (if (fx< k 0) more (cons (cat (s/trim (sub (car lines) k (len (car lines)))) "=mock_log_call") more)))))
+
+;; Compiles a source of this directory for the host. Returns the object.
+(def- object! ((dir str) (src str) (flags (list str))) -> str (!fs-ro !exec)
+  (let ((obj (sh/path-join dir (cat src ".o"))))
+    (b/step! (cat "compile " src)
+      (append (list (if (sh/file-p "build/alien") "build/alien" "alien") "--target" (b/host-target) "-O2")
+              (append flags (list "--file" (cat "tests/ml/c_runtime_drivers/" src) "--out-obj" obj))))
+    obj))
+
+;; Runs logging_cuda_driver.aln on the library so, plainly and under Valgrind.
+(def- check-lines! ((dir str) (cc str) (so str)) -> bool (!io !fs-ro !exec)
+  (let* ((exe (sh/path-join dir "logging_cuda_driver")) (want "PASS logging_cuda_driver")
+         (argv (lambda ((run str)) -> (list str) (list exe so (cat exe "." run ".log")))))
+    (b/step! "link logging_cuda_driver"
+      (list cc (object! dir "logging_cuda_driver.aln" (list "--verify-ir" "--lib-dir" "lib")) "-o" exe "-pthread" "-ldl" "-lm"))
+    (b/run! dir nil (argv "plain") want)
+    (b/memcheck! dir "all" (argv "memcheck") want)
+    t))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((av (sys-argv)) (dir (nth 1 av)) (cc (nth 2 av)) (so (nth 3 av))
+         (front (object! dir "logging_cuda.als" (list "--allow-extern-c")))
+         (base (co/c-object! dir "mock_libcuda" cc
+                 (append (list "-std=c11" "-fPIC" "-Iext/ml" "-DcuMemAlloc_v2=base_cuMemAlloc_v2"
+                               "-DcuMemsetD8Async=base_cuMemsetD8Async" "-DcuLaunchKernel=base_cuLaunchKernel")
+                         (co/static-flags cc "-O2"))
+                 "ext/ml/mock_libcuda.c"
+                 (cons "c_mock_log_call=mock_log_call" (signatures (s/split-lines (b/step! "nm" (list "nm" "-u" front))))))))
+    (b/step! "link the logging mock"
+      (append (list cc "-shared" "-o" so front base (sh/path-join dir "mock_libcuda_fs.o"))
+              (append (if (co/darwin-p) nil (list "-Wl,-z,defs" "-Wl,-z,noexecstack")) (list "-ldl" "-lm"))))
+    (check-lines! dir cc so)
+    0))

@@ -1,0 +1,37 @@
+;;; Starts the ML daemon in an environment of its own, for suites that start a daemon by the path of a program. The file
+;;; <argv[0]>.env has the path of the daemon in its first line. Each line after it sets a variable, as NAME=VALUE, or removes
+;;; one, as NAME alone. The daemon replaces this program, so it keeps the process and the arguments.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+
+(def- apply-env! ((lines (list str))) -> bool !ffi
+  (if (null lines) t
+    (let* ((line (car lines)) (k (s/index-of line "="))
+           (rc (if (fx< k 0) (c-unsetenv line) (c-setenv (sub line 0 k) (sub line (fx+ k 1) (len line)) 1))))
+      (and (fx= rc 0) (apply-env! (cdr lines))))))
+
+;; Stores C copies of words and the final null pointer from element i of argv on.
+(def- fill-argv! ((argv int) (i i64) (words (list str))) -> int !ffi
+  (if (null words) (progn (ffi-write-ptr argv (fx* 8 i) 0) argv)
+    (let* ((n (len (car words))) (p (c-malloc (fx+ n 1))))
+      (if (fx> n 0) (ffi-write-bytes p n (car words)) nil)
+      (ffi-write-u8 p n 0)
+      (ffi-write-ptr argv (fx* 8 i) p)
+      (fill-argv! argv (fx+ i 1) (cdr words)))))
+
+;; Status 127 if the daemon does not start. Alien ignores SIGPIPE and SIGXFSZ, which a program inherits, so both get their
+;; defaults back.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let* ((av (sys-argv)) (conf (s/split-lines (s/trim (read-file (cat (car av) ".env"))))))
+    (if (not (apply-env! (cdr conf))) 127
+      (progn
+        (c-signal 13 0)
+        (c-signal 25 0)
+        (c-execv (car conf) (fill-argv! (c-malloc (fx* 8 (fx+ (len av) 1))) 0 (cons (car conf) (cdr av))))
+        127))))
