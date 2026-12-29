@@ -238,6 +238,7 @@
     "win64_ci_coverage_prof_xml_parity_test.aln"
     "win64_subresource_glyph_atlas_parity_test.aln"
     "win64_aes_ct_hpke_parity_test.aln"
+    "win64_link_header_baggage_parity_test.aln"
     "win64_dns_fast_parity_test.aln"
     "win64_unicode_case_jmespath_parity_test.aln"
     "win64_crypto_ecc_vm_markdown_toks_parity_test.aln"
