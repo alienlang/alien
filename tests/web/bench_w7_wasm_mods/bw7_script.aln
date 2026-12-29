@@ -1,0 +1,107 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_script.aln -- Standalone tests for bench_w7_wasm.mjs.
+
+(module bench_w7_wasm_mods.bw7_script
+  (export check-script)
+
+  (import sh :as sh)
+  (import w7_wasm_data :as data)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx StrList chk pass has-text lines-of src work home node-eval shell shell-ok packed ctx-node ctx-dir))
+  (import bench_w7_wasm_mods.bw7_script_js :only (server-check long-head-check split-head-check))
+
+  ;; True when text has at most 167 lines of at most 120 columns and ends with a newline.
+  (def- short-p ((lines StrList) (n i64)) -> bool !io
+    (cond
+      ((null (cdr lines)) (chk (and (equal (car lines) "") (fx<= n 167)) (cat "bench_w7_wasm.mjs has " (str n) " lines")))
+      ((fx> (len (car lines)) 120) (chk nil (cat "bench_w7_wasm.mjs: line over 120 columns: " (car lines))))
+      (t (short-p (cdr lines) (fx+ n 1)))))
+
+  ;; True when text has none of the words.
+  (def- lacks-all ((text str) (words StrList)) -> bool !io
+    (or (null words)
+        (and (chk (not (has-text text (car words))) (cat "bench_w7_wasm.mjs must leave '" (car words) "' to Alien"))
+             (lacks-all text (cdr words)))))
+
+  ;; Require that every argument list is refused, before any output.
+  (def- refuse-args ((c Ctx) (lists StrList)) -> bool (!io !exec)
+    (or (null lists)
+        (let ((r (shell (ctx-dir c) (cat "timeout 60 \"$1\" \"$2\" " (car lists) " </dev/null")
+                   (list (ctx-node c) (src c "bench/web/bench_w7_wasm.mjs")))))
+          (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[FAIL] want the arguments"))
+                    (cat "bench_w7_wasm.mjs ran with the arguments '" (car lists) "': " (at r 1) (at r 2)))
+               (refuse-args c (cdr lists))))))
+
+  ;; A job line. Each value is JSON text.
+  (def- job-text ((arm str) (port str) (schema str) (warmup str)) -> str
+    (cat "{\"arm\":" arm ",\"port\":" port ",\"schema\":" schema ",\"warmup\":" warmup "}"))
+
+  ;; Require that the client refuses every job without an answer or samples.
+  (def- refuse-jobs ((c Ctx) (jobs StrList)) -> bool (!io !fs-ro !exec)
+    (or (null jobs)
+        (let ((r (shell (work c "client") "rm -f samples.bin; printf '%s\\n' \"$3\" | timeout 60 \"$1\" \"$2\" drive ."
+                   (list (ctx-node c) (src c "bench/web/bench_w7_wasm.mjs") (car jobs)))))
+          (and (chk (and (fx= (at r 0) 1) (string-eq-at (at r 1) 0 "READY v") (not (has-text (at r 1) "DONE"))
+                         (null (sys-lstat (work c "client/samples.bin"))))
+                    (cat "client accepted the job " (car jobs) ": " (at r 1) (at r 2)))
+               (refuse-jobs c (cdr jobs))))))
+
+  ;; Jobs with one wrong value each. No server listens on port 1.
+  (def- bad-jobs () -> StrList
+    (let ((j "\"json\"") (w "\"wasm\"") (one "\"1\""))
+      (list "" "null" "7" "{}" "{\"arm\":\"json\"" (job-text j "1" one "16") (job-text w "1" one "16")
+            (job-text "\"toString\"" "1" one "16") (job-text "\"__proto__\"" "1" one "16")
+            (job-text "[\"json\"]" "1" one "16") (job-text "null" "1" one "16") (job-text j "\"1\"" one "16")
+            (job-text j "0" one "16") (job-text j "65536" one "16") (job-text j "1.5" one "16") (job-text j "1e999" one "16")
+            (job-text j "-1" one "16") (job-text w "1" "1" "16") (job-text w "1" "null" "16")
+            (job-text w "1" "\"1\\r\\nX: y\"" "16") (job-text w "1" "\"\"" "16") (job-text w "1" "[\"1\"]" "16")
+            (job-text j "1" one "0") (job-text j "1" one "33") (job-text j "1" one "\"16\"") (job-text j "1" one "null"))))
+
+  ;; A real job must fail before the connection attempt. In particular a FIFO must not wait for a writer.
+  (def- drive-error ((c Ctx) (want str)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 5 nil (list (ctx-node c) (src c "bench/web/bench_w7_wasm.mjs") "drive" (work c "client"))
+               (cat (job-text "\"json\"" "1" "\"1\"" "1") "\n"))))
+      (chk (and (fx= (at r 0) 1) (has-text (at r 2) want) (not (has-text (at r 1) "DONE")))
+           (cat "drive: expected " want ", got " (str (at r 0)) " " (at r 2)))))
+
+  ;; A link points to a valid file, so following it would reach the connection attempt.
+  (def- irregular-files ((c Ctx) (name str)) -> bool (!io !fs-ro !exec)
+    (let ((dir (work c "client")) (args (list name)))
+      (and (shell-ok dir "mv \"$1\" real; ln -s real \"$1\"" args) (drive-error c "ELOOP")
+           (shell-ok dir "rm \"$1\"; mkfifo \"$1\"" args) (drive-error c "not a regular file:")
+           (shell-ok dir "rm \"$1\"; mv real \"$1\"" args))))
+
+  ;; Validate the input domain before opening either pool, independently of server-side checks.
+  (def- bad-inputs ((c Ctx) (xs (list i64))) -> bool (!io !fs !fs-ro !exec)
+    (if (null xs) t
+      (progn
+        (write-file (work c "client/inputs.bin") (data/inputs-bytes (list (car xs))))
+        (and (drive-error c "[FAIL] triple outside signed 61-bit range") (bad-inputs c (cdr xs))))))
+
+  ;; The JavaScript stays small, has no benchmark logic, and refuses bad arguments, jobs and requests.
+  (def check-script ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((path (src c "bench/web/bench_w7_wasm.mjs"))
+           (text (read-file path))
+           (parsed (sh/exec-timeout 60 nil (list (ctx-node c) "--check" path) ""))
+           (served (node-eval c (server-check) (list path))))
+      (shell-ok (ctx-dir c) "mkdir client; cp \"$1\" client/client.wasm" (list (home c "build/kit/client.wasm")))
+      (write-file (work c "client/inputs.bin") (packed nil (copies-of 32 7) (strbuf-new 256)))
+      (and (short-p (lines-of text 0) 0)
+           (lacks-all text (list "spawn" "child_process" "VmHWM" "/proc" ".sort(" "toFixed" "Math." "median" "percentile"
+                                 "createHash" "sha256" "process.env" "mkdtemp" "| ---" "build/alien"))
+           (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+           (chk (and (fx= (at served 0) 0) (equal (at served 1) "16 answers, exit 0 null\n")) (cat "JSON server: " (at served 1) (at served 2)))
+           (refuse-args c (list "" "serve x" "drive" "drive . x" "toString" "__proto__" "--serve-json" "'' ." ". 3"))
+           (refuse-jobs c (bad-jobs))
+           (let ((r (node-eval c (long-head-check) (list path (work c "client")))))
+             (chk (and (fx= (at r 0) 0) (equal (at r 1) "48 answers, exit 0 null, fast\n"))
+                  (cat "long run of blanks in a header: " (at r 1) (at r 2))))
+           (let ((r (node-eval c (split-head-check) (list path (work c "client")))))
+             (chk (and (fx= (at r 0) 0) (equal (at r 1) "16 cases\n")) (cat "split header: " (at r 1) (at r 2))))
+           (irregular-files c "client.wasm") (irregular-files c "inputs.bin")
+           (bad-inputs c (list 1152921504606846975 -1152921504606846976 384307168202282326 -384307168202282326))
+           (progn (shell-ok (work c "client") "truncate -s 250 inputs.bin" nil)
+                  (refuse-jobs c (list (job-text "\"json\"" "1" "\"1\"" "16"))))
+           (pass "bench_w7_wasm.mjs is small, reads long and split headers and refuses bad arguments, jobs and requests"))))
+
+  ;; n copies of x.
+  (def- copies-of ((n i64) (x int)) -> (list int) (if (fx= n 0) nil (cons x (copies-of (fx- n 1) x))))
+)

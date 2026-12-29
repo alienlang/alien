@@ -1,0 +1,115 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_faults.aln -- Planted fault execution, clock, NODE_BIN and teardown checks.
+
+(module bench_w7_wasm_mods.bw7_faults
+  (export plant wrong-runs run-faults check-clock check-node-bin check-teardown)
+
+  (import sh :as sh)
+  (import web_bench_common :as wb)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx Out Edits chk pass has-text edited src work shell-ok write-script ctx-node ctx-dir ctx-home))
+  (import bench_w7_wasm_mods.bw7_proc :only (run-env fresh clean-p run-in elf expect-report root-p pid-of))
+  (import bench_w7_wasm_mods.bw7_faults_data :only (Fault fault-setup fault-edits fault-want))
+
+  ;; Set up the stand-in checkout again with commands and edits.
+  (def plant ((c Ctx) (setup str) (edits Edits)) -> bool (!fs !fs-ro !exec)
+    (progn
+      (shell-ok (ctx-dir c) (cat "rm -rf fault\ncp -a \"$1\" fault\ncd fault\n" setup) (list (ctx-home c)))
+      (write-file (work c "fault/bench/web/bench_w7_wasm.mjs") (edited (read-file (src c "bench/web/bench_w7_wasm.mjs")) edits))
+      t))
+
+  ;; Any lane can fail first. Check the actual mismatch rather than assuming a particular input won the race.
+  (def- wrong-p ((err str)) -> bool
+    (let* ((line (or (wb/find-from "Error: [FAIL] wrong answer: input=" (wb/tokens err "\n")) ""))
+           (input (wb/field line "input")) (want (wb/field line "expected")) (got (wb/field line "got")))
+      (and (not (equal input "")) (not (equal got "")) (equal want (str (* 3 (int input)))) (not (equal want got)))))
+
+  ;; Repeat the genuine wrong-server fault without recompiling the kit or relying on response order.
+  (def wrong-runs ((c Ctx) (tmp str) (left i64)) -> bool (!io !fs-ro !exec !try !actors)
+    (if (fx= left 0)
+      (pass "kit/wrong: 20 consecutive lane-independent mismatches")
+      (let ((r (run-in c (work c "fault/build/bench_w7_wasm") (work c "fault") tmp nil (list tmp "3"))))
+        (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (wrong-p (at r 2)) (clean-p tmp 40))
+                  (cat "wrong answer: " (at r 1) (at r 2)))
+             (wrong-runs c tmp (fx- left 1))))))
+
+  ;; Require that each fault fails with exit 1 and its error, prints no report and leaves nothing.
+  (def run-faults ((c Ctx) (tmp str) (faults (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (if (null faults)
+      (pass (cat (str n) " planted faults are refused and leave nothing"))
+      (let* ((f (car faults)) (_p (plant c (fault-setup f) (fault-edits f)))
+             (r (sh/exec-in-dir (work c "fault") (run-env c tmp)
+                  (list "timeout" "-k" "2" "15" (work c "fault/build/bench_w7_wasm") tmp "3") "")))
+        (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[FAIL] bench_w7_wasm: ")
+                       (has-text (at r 2) (fault-want f)))
+                  (cat "fault wanted '" (fault-want f) "', got exit " (str (at r 0)) ": " (at r 1) (at r 2)))
+             (chk (clean-p tmp 40) (cat "fault '" (fault-want f) "' left files or processes"))
+             (or (not (has-text (fault-setup f) "detached.pid"))
+                 (let ((pid (int (car (wb/tokens (read-file (work c "fault/detached.pid")) "\n")))))
+                   (chk (null (wb/proc-get pid)) "detached server child still present")))
+             (run-faults c tmp (cdr faults) (fx+ n 1))))))
+
+  ;; A synthetic clock advances once per read. Each arm has two reads per request plus the timed pair.
+  ;; The elapsed interval must include all timed requests, but none of the 256 warmup requests.
+  (def check-clock ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((tmp (fresh c "clock"))
+           (clock "let ticks = 0; const performance = { now: () => ++ticks };\nasync function drive(dir) {")
+           (check (cat "    if (ticks !== 2 * (256 + 3200) + 2 || parts[0][0] !== 6401) fail('wrong timing window');\n"
+                       "    ticks = 0;\n    console.log('DONE');"))
+           (_p (plant c "" (list (cons "async function drive(dir) {" clock) (cons "    console.log('DONE');" check))))
+           (r (run-in c (work c "fault/build/bench_w7_wasm") (work c "fault") tmp nil (list tmp "3")))
+           (lines (wb/tokens (at r 2) "\n")))
+      (and (expect-report "deterministic clock" r 3 tmp)
+           (chk (and (fx= (len lines) 7) (wb/starts-with (nth 1 lines) "[run 1/3] wasm ")
+                     (wb/starts-with (nth 2 lines) "[run 1/3] json ") (wb/starts-with (nth 3 lines) "[run 2/3] json ")
+                     (wb/starts-with (nth 4 lines) "[run 2/3] wasm ") (wb/starts-with (nth 5 lines) "[run 3/3] wasm ")
+                     (wb/starts-with (nth 6 lines) "[run 3/3] json ")) (cat "arm order: " (at r 2)))
+           (pass "both arms alternate and time 3200 requests after 256 warmups"))))
+
+  ;; Programs that NODE_BIN must not name, and a JSON server that only SIGKILL stops, which is no error.
+  (def check-node-bin ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((tmp (fresh c "node bin")) (_p (plant c "" (list (cons "process.on('SIGTERM', shutdown);" "process.on('SIGTERM', () => {});"))))
+           (run-with (lambda ((node str)) -> Out (run-in c (elf c) "/" tmp (list (cons "NODE_BIN" node)) (list tmp "3"))))
+           (none (run-with "/nonexistent/node")) (dir (run-with "/")) (other (run-with "/bin/echo")) (bad (run-with "/bin/false")))
+      (and (chk (and (fx= (at none 0) 1) (has-text (at none 2) "preflight: /nonexistent/node or build/alien")) (at none 2))
+           (chk (and (fx= (at dir 0) 1) (has-text (at dir 2) "preflight: / or build/alien")) (at dir 2))
+           (chk (and (fx= (at other 0) 1) (has-text (at other 2) "something other than its version")) (at other 2))
+           (chk (and (fx= (at bad 0) 1) (has-text (at bad 2) "preflight: exit 1 from /bin/false")) (at bad 2))
+           (chk (clean-p tmp 40) "a bad NODE_BIN left files or processes")
+           (expect-report "server that ignores SIGTERM"
+             (run-in c (work c "fault/build/bench_w7_wasm") "/" tmp nil (list tmp "3")) 3 tmp)
+           (pass "a bad NODE_BIN is refused and a server that ignores SIGTERM is killed"))))
+
+  ;; Run a wrapper only at preflight. Other Node invocations go straight to the real binary.
+  (def- wrapped ((c Ctx) (tmp str) (commands str)) -> Out (!fs !exec)
+    (let ((wrapper (work c "node-wrapper")))
+      (write-script wrapper (cat "set -eu\nif [ \"$1\" = --version ]; then\n" commands "\nfi\nexec \"$REAL_NODE\" \"$@\""))
+      (run-in c (elf c) (ctx-home c) tmp (list (cons "NODE_BIN" wrapper) (cons "REAL_NODE" (ctx-node c))) (list tmp "3"))))
+
+  ;; An unwritable parent blocks only the final rmdir. Restore permissions before checking the diagnostic.
+  (def- check-removal ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (if (root-p) t
+      (let* ((tmp (fresh c "no-remove")) (r (wrapped c tmp "chmod 555 \"${TMPDIR%/*}\"")))
+        (shell-ok tmp "chmod 755 .; rm -rf -- w7.*" nil)
+        (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[run 3/3] json ")
+                  (has-text (at r 2) (cat "cannot remove scratch directory " tmp "/w7.")) (clean-p tmp 0))
+             (cat "removal after a successful run: " (at r 2))))))
+
+  ;; A detached grandchild must not survive success. Changing jobs/ must not prevent cleanup, but replacing the
+  ;; whole directory must prevent deletion, even when the replacement has a jobs/ of its own.
+  (def check-teardown ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((tmp (fresh c "teardown"))
+           (ok (wrapped c tmp (cat "setsid sh -ec 'sleep 300 & echo $! >\"$1\"' sh \"$0.pid\" </dev/null >/dev/null 2>&1\n"
+                                   "read -r pid <\"$0.pid\"; kill -0 \"$pid\"")))
+           (pid (int (pid-of (car (wb/tokens (read-file (work c "node-wrapper.pid")) "\n")))))
+           (failed (lambda ((r Out)) -> bool
+                     (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "preflight: exit 5 from ")
+                               (not (has-text (at r 2) "cannot remove scratch directory"))) (at r 2)))))
+      (and (expect-report "detached child" ok 3 tmp)
+           (chk (null (wb/proc-get pid)) "detached preflight child survived success")
+           (failed (wrapped c tmp "mv \"$TMPDIR/jobs\" \"$TMPDIR/old.jobs\"; exit 5"))
+           (chk (clean-p tmp 0) "renamed jobs directory prevented cleanup")
+           (failed (wrapped c tmp "mv \"$TMPDIR\" \"$TMPDIR.old\"; mkdir -p \"$TMPDIR/jobs\"; exit 5"))
+           (shell-ok tmp "set -- w7.??????; test -d \"$1/jobs\"; test -d \"$1.old/jobs\"; rm -rf -- \"$1\" \"$1.old\"" nil)
+           (chk (clean-p tmp 0) "replaced directory left processes")
+           (check-removal c)
+           (pass "teardown sweeps detached children, checks directory identity and preserves the first error"))))
+)

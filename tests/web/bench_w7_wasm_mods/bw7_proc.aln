@@ -1,0 +1,103 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_proc.aln -- Process, scratch directory and report assertions for live W7 runs.
+
+(module bench_w7_wasm_mods.bw7_proc
+  (export run-env fresh members entries clean-p run-in elf expect-report root-p pid-of)
+
+  (import sh :as sh)
+  (import web_bench_common :as wb)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx Out EnvPairs StrList chk has-text lines-of work home ctx-node))
+
+  ;; Environment of a run: scratch files below tmp and no settings from the caller.
+  (def run-env ((c Ctx) (tmp str)) -> EnvPairs
+    (list (cons "NODE_BIN" (ctx-node c)) (cons "TMPDIR" tmp) (cons "ALIEN_SCRIPT_PATH" nil) (cons "WORK_DIR" nil)
+          (cons "RUNS" nil)))
+
+  ;; New empty directory in the work directory.
+  (def fresh ((c Ctx) (name str)) -> str !fs
+    (let ((dir (work c name))) (sys-mkdir dir) dir))
+
+  ;; True when the environment of a process says that it belongs to the run with the temporary directory tmp.
+  (def- member-p ((pid str) (tmp str)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (read-file (cat "/proc/" pid "/environ"))))))
+      (if (eq (at r 0) 'ok)
+        (let* ((nul (sub (bytes-u32 0) 0 1)) (env (cat nul (at r 1) nul))
+               (hit (string-find env (cat nul "TMPDIR=" tmp) 0)) (end (fx+ hit (fx+ 8 (len tmp)))))
+          (and (fx>= hit 0) (or (fx= (byte env end) 0) (fx= (byte env end) 47))))
+        nil)))
+
+  ;; Number of processes of that run. Every child inherits TMPDIR or gets a directory below it.
+  (def members ((names StrList) (tmp str) (n i64)) -> i64 (!fs-ro !try)
+    (if (null names) n (members (cdr names) tmp (if (member-p (car names) tmp) (fx+ n 1) n))))
+
+  ;; Names in a directory.
+  (def entries ((dir str)) -> StrList !fs-ro
+    (let ((r (sys-readdir-result dir))) (if (fixnump r) (error (cat "cannot list " dir)) r)))
+
+  ;; True once the run with the temporary directory tmp has left no process and no file. A killed run is cleaned up by
+  ;; its watchdog, so this waits.
+  (def clean-p ((tmp str) (tries i64)) -> bool (!fs-ro !try !actors)
+    (cond
+      ((and (null (entries tmp)) (fx= (members (sys-readdir "/proc") tmp 0) 0)) t)
+      ((fx<= tries 0) nil)
+      (t (wb/nap 50) (clean-p tmp (fx- tries 1)))))
+
+  ;; Run the compiled benchmark of the stand-in checkout in a directory. more overrides the environment.
+  (def run-in ((c Ctx) (elf str) (dir str) (tmp str) (more EnvPairs) (args StrList)) -> Out !exec
+    (sh/exec-in-dir dir (append (run-env c tmp) more) (append (list "timeout" "-k" "5" "240" elf) args) ""))
+
+  ;; Compiled benchmark in the stand-in checkout.
+  (def elf ((c Ctx)) -> str (home c "build/bench_w7_wasm"))
+
+  ;; Checksum and sum of the answers in each of the five runs, as the replaced program printed them.
+  (def- known () -> StrList
+    (list "323895e3acb8aa6f934555742f12297501c3a02387f6334f78b8277930fc6a47 | 39242898607590043299 |"
+          "c94ef29be5649bec1ee248d640eb8bc536b8f0c1b3d8b8e68f55c0e86b7a8633 | 37589850012847519389 |"
+          "878c89daccf5e590d3f84db1d49b79076373343dda7f158622cb797b1de551d6 | -31438195926177074799 |"))
+
+  ;; True when a table row has plausible measurements: rate, p50 <= p99 and memory between the limits.
+  (def- plausible-p ((row str) (low f64) (high f64)) -> bool
+    (let* ((cells (wb/tokens row "|")) (cell (lambda ((i i64)) -> str (string-join (wb/tokens (nth i cells) " ") "")))
+           (rate (cell 2)) (p50 (cell 3)) (p99 (cell 4)) (hwm (cell 5)))
+      (and (wb/decimal-p rate) (wb/decimal-p p50) (wb/decimal-p p99) (wb/decimal-p hwm)
+           (f64> (f64 rate) 10.0) (f64> (f64 p50) 5.0) (not (f64< (f64 p99) (f64 p50)))
+           (f64> (f64 hwm) low) (f64< (f64 hwm) high))))
+
+  ;; Check the per-run rows from run number run on: labels, order, plausible numbers and the known checksums.
+  (def- rows-ok ((lines StrList) (run i64) (runs i64) (sums StrList)) -> bool !io
+    (if (fx> run runs)
+      (chk (equal (car lines) "") "rows after the last run")
+      (let ((wasm (car lines)) (json (cadr lines)) (sum (if (null sums) "" (car sums))))
+        (and (chk (and (string-eq-at wasm 0 (cat "| " (str run) " | Wasm ALNR bridge | ")) (has-text wasm sum)
+                       (plausible-p wasm 1000.0 60000.0)) (cat "bad row: " wasm))
+             (chk (and (string-eq-at json 0 (cat "| " (str run) " | Node JSON | ")) (has-text json sum)
+                       (plausible-p json 20000.0 1000000.0)) (cat "bad row: " json))
+             (rows-ok (cddr lines) (fx+ run 1) runs (if (null sums) nil (cdr sums)))))))
+
+  ;; Lines after the first one that is head, or nil.
+  (def- after ((lines StrList) (head str)) -> StrList
+    (cond ((null lines) nil) ((equal (car lines) head) (cdr lines)) (t (after (cdr lines) head))))
+
+  ;; Require exit 0, a complete report of real measurements, and nothing left in tmp.
+  (def expect-report ((label str) (r Out) (runs i64) (tmp str)) -> bool (!io !fs-ro !try !actors)
+    (let* ((lines (lines-of (at r 1) 0))
+           (rows (after lines "| ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |")))
+      (and (chk (fx= (at r 0) 0) (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2)))
+           (chk (and (equal (car lines) "### W7: wasm32-web Browser RPC (ALNR BigInt) vs Node JSON") (not (null rows))
+                     (has-text (at r 1) "\nSpeedup (wasm throughput / JSON throughput): **")
+                     (has-text (at r 1) "\n- -151442991205102439 -> -454328973615307317\n"))
+                (cat label ": incomplete report: " (at r 1)))
+           (rows-ok rows 1 runs (known))
+           (chk (has-text (at r 1) (cat "\n[PASS] W7: " (str (fx* runs 3200)) " verified requests per arm, " (str runs)
+                                        " runs, checksums agree on every run.\n")) (cat label ": no final line"))
+           (chk (clean-p tmp 40) (cat label ": left files or processes in " tmp)))))
+
+  ;; Root can write through mode 0555, including in a user namespace.
+  (def root-p () -> bool !exec (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+
+  ;; Pid of a child from its first line, or an error. kill treats 0 and negative numbers as process groups.
+  (def pid-of ((line (? str))) -> str
+    (let ((text (or line "")))
+      (if (and (wb/decimal-p text) (fx< (bytes-find-byte text 0 46) 0) (fx< (len text) 10) (fx> (int text) 1))
+        text
+        (error (cat "not a pid: " text)))))
+)

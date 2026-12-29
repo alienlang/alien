@@ -1,0 +1,31 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_builds.aln -- Strict compile gates for W7 benchmark modules.
+
+(module bench_w7_wasm_mods.bw7_builds
+  (export compiled check-builds)
+
+  (import sh :as sh)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx StrList chk pass src work home))
+
+  ;; Compile the source at an absolute path.
+  (def compiled ((c Ctx) (path str) (flags StrList)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 200 nil
+               (append (list (src c "build/alien") "--lib-dir" (src c "lib") "--lib-dir" (src c "bench/web") "--file" path)
+                       flags) "")))
+      (chk (fx= (at r 0) 0) (cat path " " (string-join flags " ") ": " (at r 1) (at r 2)))))
+
+  ;; Compile one source of the checkout with strict types, -O2 and IR verification.
+  (def- strict-build ((c Ctx) (path str) (extra StrList)) -> bool (!io !fs-ro !exec)
+    (compiled c (src c path) (append (list "--strict-types" "-O2" "--verify-ir") extra)))
+
+  ;; Compile all modules and this suite. The benchmark goes into the stand-in checkout.
+  (def check-builds ((c Ctx)) -> bool (!io !fs-ro !exec)
+    (let ((object (list "--lib" "--out-obj" (work c "module.o"))))
+      (and (strict-build c "bench/web/w7_wasm_data.aln" (append (list "--caps" "none") object))
+           (strict-build c "bench/web/w7_wasm_report.aln" (append (list "--caps" "none") object))
+           (strict-build c "bench/web/w7_wasm_run.aln" object)
+           (strict-build c "bench/web/web_bench_common.aln" object)
+           (strict-build c "bench/web/run_extended_bench.aln" (list "--out-elf" (work c "extended")))
+           (strict-build c "bench/web/bench_w7_wasm.aln" (list "--out-elf" (home c "build/bench_w7_wasm")))
+           (strict-build c "tests/web/bench_w7_wasm_test.aln" (list "--out-elf" (work c "suite")))
+           (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none"))))
+)

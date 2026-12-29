@@ -1,0 +1,136 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_refusals.aln -- Malformed input refusal checks for W7 pure modules.
+
+(module bench_w7_wasm_mods.bw7_refusals
+  (export check-refusals)
+
+  (import result :as res)
+  (import w7_wasm_data :as data)
+  (import w7_wasm_report :as rep)
+  (import bench_w7_wasm_mods.bw7_core :only (StrList chk pass triples packed copies need))
+
+  ;; Result or error as text.
+  (def- text-of ((r (res/Result str str))) -> str (match r ((res/Ok v) (cat "ok " v)) ((res/Err e) e)))
+
+  ;; Command line in words, or the error.
+  (def- mode-text ((args StrList)) -> str
+    (match (data/parse-args args)
+      ((res/Err e) e)
+      ((res/Ok mode) (match mode ((data/Help) "help") ((data/Bench parent runs) (cat "ok " parent " " (str runs)))))))
+
+  ;; Greeting in words, or the error.
+  (def- greeting-text ((line (? str))) -> str
+    (match (data/parse-greeting line)
+      ((res/Err e) e)
+      ((res/Ok g) (cat "ok " (data/greeting-version g) " " (str (data/greeting-gzip g))))))
+
+  ;; Peak memory in words, or the error.
+  (def- hwm-text ((status str)) -> str (match (data/parse-hwm status) ((res/Err e) e) ((res/Ok n) (cat "ok " (str n)))))
+
+  ;; Samples of run 0 with the given elapsed time, all latencies and first answer, or their error.
+  (def- samples-text ((ms f64) (us f64) (first int) (extra str)) -> str
+    (let* ((inputs (data/inputs-for-run 0))
+           (bytes (packed (cons ms (copies (data/total) us nil)) (cons first (cdr (triples inputs))) (strbuf-new 60000))))
+      (match (data/parse-samples (cat bytes extra) inputs)
+        ((res/Err e) e)
+        ((res/Ok s) (cat "ok " (rep/fixed-text (data/samples-elapsed s) 1) " " (str (len (data/samples-latencies s))))))))
+
+  ;; Out-of-range triples must fail even if the client supplies the wrapped signed 61-bit value.
+  (def- overflow-text ((input i64) (wrapped i64)) -> str
+    (let* ((rest (cdr (data/inputs-for-run 0)))
+           (bytes (packed (cons 9.0 (copies (data/total) 1.0 nil)) (cons wrapped (triples rest)) (strbuf-new 60000))))
+      (match (data/parse-samples bytes (cons input rest)) ((res/Err e) e) ((res/Ok _) "accepted overflow"))))
+
+  ;; Report error for one round whose arms are from two runs.
+  (def- mixed-text () -> str
+    (let ((arm (lambda ((run i64)) -> rep/Arm
+                 (rep/arm-of (need (data/parse-samples
+                                     (packed (cons 9.0 (copies (data/total) 1.0 nil)) (triples (data/inputs-for-run run))
+                                             (strbuf-new 60000))
+                                     (data/inputs-for-run run))) 1)))
+          (sizes (rep/make-sizes 1 1 1 1)))
+      (text-of (rep/report sizes (list (rep/make-round (arm 0) (arm 0)) (rep/make-round (arm 0) (arm 1)))))))
+
+  ;; Require the wanted text for each pair of a got and a wanted text.
+  (def- expect-all ((label str) (cases (list (pair str str)))) -> bool !io
+    (or (null cases)
+        (and (chk (equal (car (car cases)) (cdr (car cases)))
+                  (cat label ": got '" (car (car cases)) "', want '" (cdr (car cases)) "'"))
+             (expect-all label (cdr cases)))))
+
+  ;; Malformed command lines, READY lines, memory reports and samples are errors.
+  (def check-refusals () -> bool !io
+    (let* ((no-start "the Node.js client did not start")
+           (no-version "Node.js printed something other than its version")
+           (no-time "elapsed time is not a number of milliseconds from 1 to the time limit")
+           (range "triple outside signed 61-bit range")
+           (no-latency "latency 3199 is not a time within the run")
+           (no-ready " server printed a malformed READY line")
+           (infinite (f64/ 1.0 0.0)) (nan (f64- infinite infinite)))
+      (and
+        (expect-all "command line"
+          (list (cons (mode-text (list "a b" "3")) "ok a b 3") (cons (mode-text (list "d" "5")) "ok d 5")
+                (cons (mode-text (list "--help")) "help") (cons (mode-text (list "-h")) "help")
+                (cons (mode-text nil) "want 2 arguments, got 0") (cons (mode-text (list "d")) "want 2 arguments, got 1")
+                (cons (mode-text (list "d" "3" "3")) "want 2 arguments, got 3")
+                (cons (mode-text (list "" "3")) "empty <parent-dir>")
+                (cons (mode-text (list "d" "4")) "runs must be 3 or 5, got '4'")
+                (cons (mode-text (list "d" "03")) "runs must be 3 or 5, got '03'")
+                (cons (mode-text (list "d" "3 ")) "runs must be 3 or 5, got '3 '")))
+        (expect-all "version"
+          (list (cons (text-of (data/parse-version "v24.19.0\n")) "ok v24.19.0")
+                (cons (text-of (data/parse-version "v25.0.0-nightly1a")) "ok v25.0.0-nightly1a")
+                (cons (text-of (data/parse-version "")) no-version) (cons (text-of (data/parse-version "\n")) no-version)
+                (cons (text-of (data/parse-version "24.19.0\n")) no-version)
+                (cons (text-of (data/parse-version "v24\nv25\n")) no-version)
+                (cons (text-of (data/parse-version (cat "v" (rep/fixed-text 1.0e20 20) (rep/fixed-text 1.0e20 20))))
+                      no-version)))
+        (expect-all "greeting"
+          (list (cons (greeting-text "READY v24.19.0 9024") "ok v24.19.0 9024") (cons (greeting-text nil) no-start)
+                (cons (greeting-text "") no-start) (cons (greeting-text "READY v24.19.0") no-start)
+                (cons (greeting-text "READY v24.19.0 0") no-start) (cons (greeting-text "READY v24.19.0 -1") no-start)
+                (cons (greeting-text "READY v24.19.0 9 9") no-start) (cons (greeting-text "READY v24.19.0 9e3") no-start)
+                (cons (greeting-text "READY v24.19.0 1234567890123456") no-start)
+                (cons (greeting-text "ready v24.19.0 9") no-start) (cons (greeting-text "READY v 9") no-version)
+                (cons (greeting-text "READY v1\" 9") no-version)))
+        (expect-all "READY"
+          (list (cons (text-of (data/parse-hash "json" (list "80"))) "ok 0")
+                (cons (text-of (data/parse-hash "wasm" (list "80" "1234567890123456789"))) "ok 1234567890123456789")
+                (cons (text-of (data/parse-hash "json" (list "80" "1"))) (cat "json" no-ready))
+                (cons (text-of (data/parse-hash "wasm" (list "80"))) (cat "wasm" no-ready))
+                (cons (text-of (data/parse-hash "wasm" (list "80" "1" "2"))) (cat "wasm" no-ready))
+                (cons (text-of (data/parse-hash "wasm" (list "80" "1\r"))) (cat "wasm" no-ready))
+                (cons (text-of (data/parse-hash "wasm" (list "80" "ab"))) (cat "wasm" no-ready))
+                (cons (text-of (data/parse-hash "other" (list "80"))) (cat "other" no-ready))))
+        (expect-all "VmHWM"
+          (list (cons (hwm-text "Name:\tx\nVmHWM:\t    5740 kB\nVmRSS:\t 1 kB\n") "ok 5740")
+                (cons (hwm-text "VmHWM: 1 kB\n") "ok 1") (cons (hwm-text "") "no VmHWM")
+                (cons (hwm-text "Name:\tx\nState:\tZ (zombie)\nThreads:\t1\n") "no VmHWM")
+                (cons (hwm-text "VmHWM:\t0 kB\n") "no VmHWM") (cons (hwm-text "VmHWM:\t kB\n") "no VmHWM")
+                (cons (hwm-text "VmHWM:\t-5 kB\n") "no VmHWM") (cons (hwm-text "VmHWM:\t5 MB\n") "no VmHWM")
+                (cons (hwm-text "VmHWM:\t5 kB") "no VmHWM") (cons (hwm-text "VmHWM:\t1\nVmRSS:\t2 kB\n") "no VmHWM")
+                (cons (hwm-text "Name:\tVmHWM:\t5 kB\n") "no VmHWM")
+                (cons (hwm-text "VmHWM:\t1234567890123456 kB\n") "no VmHWM")))
+        (expect-all "samples"
+          (list (cons (overflow-text 1152921504606846975 1152921504606846973) range)
+                (cons (overflow-text -1152921504606846976 -1152921504606846976) range)
+                (cons (overflow-text 384307168202282326 -1152921504606846974) range)
+                (cons (overflow-text -384307168202282326 1152921504606846974) range)
+                (cons (samples-text 9.0 1.0 0 "") "ok 9.0 3200") (cons (samples-text 9.0 0.0 0 "") "ok 9.0 3200")
+                (cons (samples-text 600000.0 600000001.0 0 "") "ok 600000.0 3200")
+                (cons (samples-text 9.0 9001.0 0 "") "ok 9.0 3200") (cons (samples-text 9.0 9001.1 0 "") no-latency)
+                (cons (samples-text 9.0 -0.1 0 "") no-latency) (cons (samples-text 9.0 nan 0 "") no-latency)
+                (cons (samples-text 9.0 infinite 0 "") no-latency) (cons (samples-text 0.0 0.0 0 "") no-time)
+                (cons (samples-text 0.5 0.0 0 "") no-time) (cons (samples-text -9.0 0.0 0 "") no-time)
+                (cons (samples-text nan 0.0 0 "") no-time) (cons (samples-text infinite 0.0 0 "") no-time)
+                (cons (samples-text 600000.5 0.0 0 "") no-time)
+                (cons (samples-text 9.0 1.0 1 "") "wrong answer: input=0 expected=0 got=1")
+                (cons (samples-text 9.0 1.0 4611686018427387904 "")
+                      "wrong answer: input=0 expected=0 got=4611686018427387904")
+                (cons (samples-text 9.0 1.0 0 " ") "samples have 51209 bytes, want 51208")
+                (cons (match (data/parse-samples "" (data/inputs-for-run 0)) ((res/Err e) e) ((res/Ok _) "ok"))
+                      "samples have 0 bytes, want 51208")))
+        (expect-all "report"
+          (list (cons (mixed-text) "run 2 checksum mismatch")
+                (cons (text-of (rep/report (rep/make-sizes 1 1 1 1) nil)) "no runs")))
+        (pass "malformed command lines, READY lines, memory reports and samples are refused"))))
+)
