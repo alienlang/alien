@@ -1,0 +1,88 @@
+;;; tests/web/w8_pool_ex_acr_mods/common.aln -- pool test foundations.
+(module w8_pool_ex_acr_mods.common
+  (export chk sleep-ms CntMsg CntMsg-p CntInc CntInc-p CntGet CntGet-p CntGet-reply CntStop CntStop-p CntVal CntVal-p CntIs CntIs-p CntIs-n cnt-loop cnt-read rep-str ok-wire dial opts get-ex tag body-of hdrs-of since-ms closed-port)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_http_pool :as pool)
+
+  ;; Fail loudly with a diagnostic message when ok is nil.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; True iff needle occurs in s.
+  (def- has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+  ;; Sleep ms milliseconds without consuming mailbox messages.
+  (def sleep-ms ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scripted loopback peer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Accept counter messages.
+  (data CntMsg (CntInc) (CntGet (reply (pid CntVal))) (CntStop))
+
+  ;; Counter reply.
+  (data CntVal (CntIs (n i64)))
+
+  ;; Accept counter actor.
+  (def cnt-loop ((n i64)) -> bool !actors
+    (recv-match ((CntInc) (cnt-loop (fx+ n 1))) ((CntGet r) (send r (CntIs n)) (cnt-loop n)) ((CntStop) t)))
+
+  ;; Current accept count.
+  (def cnt-read ((c (pid CntMsg))) -> i64 !actors
+    (let (((me (pid CntVal)) (self)))
+      (send c (CntGet me))
+      (recv-match ((CntIs n) n) ((:after 2000) -1))))
+
+  ;; s repeated n times.
+  (def rep-str ((s str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
+
+  ;; Canned final response.
+  (def ok-wire () -> str
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: 1\r\nset-cookie: a=1\r\nX-A: 2\r\nSet-Cookie: b=2\r\nConnection: keep-alive\r\n\r\nok")
+
+  ;; ---------------------------------------------------------------------------
+  ;; Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pinned plaintext dial of app.test on 127.0.0.1.
+  (def dial () -> pool/HttpPoolDial (pool/http-pool-dial "127.0.0.1" "app.test" "w8-site" (map)))
+
+  ;; Options with a deadline ms from now and caps mh / mb.
+  (def opts ((ms i64) (mh i64) (mb i64) (nr bool)) -> pool/HttpPoolReqOpts !io
+    (pool/make-httppoolreqopts (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)) mh mb nr))
+
+  ;; One -ex GET of path on port.
+  (def get-ex ((p pool/HttpPool) (scheme str) (d pool/HttpPoolDial) (port i64) (path str) (o pool/HttpPoolReqOpts))
+      -> (res/Result pool/HttpPoolRespEx pool/HttpPoolErr) (!io !fs-ro !actors !try)
+    (pool/http-pool-request-pinned-ex p scheme d port "GET" path (map) "" o))
+
+  ;; Short name of a typed result: "ok:<status>" or the error variant.
+  (def tag ((r (res/Result pool/HttpPoolRespEx pool/HttpPoolErr))) -> str
+    (match r
+      ((res/Ok x) (cat "ok:" (str (pool/httppoolrespex-status x))))
+      ((res/Err e)
+       (match e
+         ((pool/PoolErrInvalid w) (cat "invalid:" w)) ((pool/PoolErrTrust) "trust") ((pool/PoolErrConnect) "connect")
+         ((pool/PoolErrTlsOrConnect) "tls-or-connect") ((pool/PoolErrReset0) "reset0") ((pool/PoolErrReset) "reset")
+         ((pool/PoolErrTimeout) "timeout") ((pool/PoolErrHeadTooLarge) "head-too-large") ((pool/PoolErrBodyTooLarge) "body-too-large")
+         ((pool/PoolErrProtocol w) (cat "protocol:" w)) ((pool/PoolErrBusy) "busy") ((pool/PoolErrClosed) "closed")))))
+
+  ;; Body of an Ok result ("" otherwise).
+  (def body-of ((r (res/Result pool/HttpPoolRespEx pool/HttpPoolErr))) -> str
+    (match r ((res/Ok x) (pool/httppoolrespex-body x)) ((res/Err _) "")))
+
+  ;; Raw header list of an Ok result.
+  (def hdrs-of ((r (res/Result pool/HttpPoolRespEx pool/HttpPoolErr))) -> (list (pair str str))
+    (match r ((res/Ok x) (pool/httppoolrespex-header-list x)) ((res/Err _) nil)))
+
+  ;; Milliseconds since t0.
+  (def since-ms ((t0 i64)) -> i64 !io (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+
+  ;; A loopback port with no listener.
+  (def closed-port () -> i64 !io
+    (let ((lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp) 1 (let ((port (cdr lp))) (net/acr-tcp-close (car lp)) port))))
+)

@@ -1,0 +1,174 @@
+;;; tests/web/w8_pool_ex_acr_mods/plain.aln -- plaintext pool behavior.
+(module w8_pool_ex_acr_mods.plain
+  (export test-plain test-errors test-parity test-partial-reset test-legacy-slow-drip test-connect-ex test-framing-smuggle-ex)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_http_client :as hc)
+  (import acr_http_parse :as hp)
+  (import acr_http_pool :as pool)
+  (import w8_pool_ex_acr_mods.common :only (chk CntMsg cnt-read dial opts get-ex tag body-of hdrs-of since-ms closed-port ok-wire rep-str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Suites
+  ;; ---------------------------------------------------------------------------
+
+  ;; Plaintext -ex behavior against the scripted peer.
+  (def test-plain ((p pool/HttpPool) (port i64) (cnt (pid CntMsg))) -> bool (!io !fs-ro !actors !try)
+    (let* ((d (dial))
+           (r1 (get-ex p "http" d port "/ok" (opts 3000 65536 0 nil)))
+           (a1 (cnt-read cnt))
+           (r2 (get-ex p "http" d port "/ok" (opts 3000 65536 0 nil)))
+           (a2 (cnt-read cnt))
+           (r3 (get-ex p "http" d port "/ok" (opts 3000 65536 0 t)))
+           (r4 (get-ex p "http" d port "/ok" (opts 3000 65536 0 t)))
+           (a4 (cnt-read cnt))
+           (t0 (net/acr-monotonic-ns)) (slow (get-ex p "http" d port "/slow" (opts 600 65536 0 t))) (slow-ms (since-ms t0))
+           (t1 (net/acr-monotonic-ns)) (tr (get-ex p "http" d port "/trickle" (opts 800 65536 0 t))) (tr-ms (since-ms t1))
+           (big-h (get-ex p "http" d port "/bighead" (opts 3000 4096 0 t)))
+           (big-h-ok (get-ex p "http" d port "/bighead" (opts 3000 65536 0 t)))
+           (big-b (get-ex p "http" d port "/bigbody" (opts 3000 65536 1000 t)))
+           (big-c (get-ex p "http" d port "/bigchunk" (opts 3000 65536 1000 t)))
+           (chunked (get-ex p "http" d port "/chunked" (opts 3000 65536 0 t)))
+           (int-small (get-ex p "http" d port "/interim" (opts 3000 2000 0 t)))
+           (int-ok (get-ex p "http" d port "/interim" (opts 3000 8192 0 t)))
+           (many (get-ex p "http" d port "/many-interim" (opts 3000 65536 0 t)))
+           (sw (get-ex p "http" d port "/switch" (opts 3000 65536 0 t)))
+           (eofb (get-ex p "http" d port "/eof-body" (opts 3000 65536 0 t))))
+      (chk "ok 200 with body" (and (equal (tag r1) "ok:200") (equal (body-of r1) "ok")))
+      (chk "raw header list in wire order, duplicates kept"
+        (equal (hdrs-of r1) (list (cons "Content-Length" "2") (cons "X-A" "1") (cons "set-cookie" "a=1") (cons "X-A" "2")
+                                  (cons "Set-Cookie" "b=2") (cons "Connection" "keep-alive"))))
+      (chk "head byte count of the final head" (match r1 ((res/Ok x) (fx= (pool/httppoolrespex-head-bytes x) (fx- (len (ok-wire)) 2))) (_ nil)))
+      (chk "keep-alive reuse on the -ex path" (and (equal (tag r2) "ok:200") (fx= a1 1) (fx= a2 1)))
+      (chk "no-reuse dials fresh each time" (and (equal (tag r3) "ok:200") (equal (tag r4) "ok:200") (fx= a4 3)))
+      (chk "slow peer bounded by the absolute deadline" (and (equal (tag slow) "timeout") (fx< slow-ms 1600)))
+      (chk "trickling head bounded by the absolute deadline" (and (equal (tag tr) "timeout") (fx< tr-ms 1800)))
+      (chk "oversize head refused before the body" (equal (tag big-h) "head-too-large"))
+      (chk "the same head under a larger cap" (and (equal (tag big-h-ok) "ok:200") (equal (body-of big-h-ok) "big")))
+      (chk "declared body over the cap" (equal (tag big-b) "body-too-large"))
+      (chk "chunked body over the cap" (equal (tag big-c) "body-too-large"))
+      (chk "chunked body" (and (equal (tag chunked) "ok:200") (equal (body-of chunked) "abcde")))
+      (chk "cumulative interim heads over the cap" (equal (tag int-small) "head-too-large"))
+      (chk "interim heads within the cap" (and (equal (tag int-ok) "ok:200") (equal (body-of int-ok) "ok")))
+      (chk "more than 8 interim heads refused" (equal (tag many) "head-too-large"))
+      (chk "101 refused" (equal (tag sw) "protocol:switching-protocols"))
+      (chk "close-delimited body" (and (equal (tag eofb) "ok:200") (equal (body-of eofb) "until-eof")))))
+
+  ;; Pre-I/O validation, connect failures and the TLS error boundary.
+  (def test-errors ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+    (let* ((cp (closed-port)) (pin (rep-str "p" 32 nil))
+           (tls-d (lambda ((o (map sym str))) -> pool/HttpPoolDial (pool/http-pool-dial "127.0.0.1" "tls.test" "w8-site" o))))
+      (chk "plaintext refused port is PoolErrConnect" (equal (tag (get-ex p "http" (dial) cp "/ok" (opts 2000 65536 0 nil))) "connect"))
+      (chk "TLS refused port is PoolErrTlsOrConnect"
+        (equal (tag (get-ex p "https" (funcall tls-d (map 'pin pin)) cp "/ok" (opts 2000 65536 0 nil))) "tls-or-connect"))
+      (chk "TLS to a plaintext peer is PoolErrTlsOrConnect"
+        (equal (tag (get-ex p "https" (funcall tls-d (map 'pin pin)) port "/ok" (opts 2000 65536 0 nil))) "tls-or-connect"))
+      (chk "TLS without trust is PoolErrTrust" (equal (tag (get-ex p "https" (funcall tls-d (map)) port "/ok" (opts 2000 65536 0 nil))) "trust"))
+      (chk "insecure-skip-verify is PoolErrTrust"
+        (equal (tag (get-ex p "https" (funcall tls-d (map 'pin pin 'insecure-skip-verify "true")) port "/ok" (opts 2000 65536 0 nil))) "trust"))
+      (chk "bad dial ip" (equal (tag (get-ex p "http" (pool/http-pool-dial "localhost" "app.test" "s" (map)) port "/ok" (opts 2000 65536 0 nil)))
+                                "invalid:ERR_POOL_DIAL_IP"))
+      (chk "h2 schemes are not -ex schemes" (equal (tag (get-ex p "h2c" (dial) port "/ok" (opts 2000 65536 0 nil))) "invalid:ERR_POOL_SCHEME"))
+      (chk "head cap outside 64..1 MiB" (equal (tag (get-ex p "http" (dial) port "/ok" (opts 2000 10 0 nil))) "invalid:ERR_POOL_LIMIT"))
+      (chk "CONNECT refused" (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "CONNECT" "/" (map) "" (opts 2000 65536 0 nil)))
+                                    "invalid:ERR_POOL_REQUEST"))
+      (chk "passed deadline" (equal (tag (get-ex p "http" (dial) port "/ok" (opts -1 65536 0 nil))) "timeout"))))
+
+  ;; Once any response bytes arrive, neither a partial head nor a partial body may trigger stale retry.
+  (def test-partial-reset ((p pool/HttpPool) (port i64) (cnt (pid CntMsg)) (path str)) -> bool (!io !fs-ro !actors !try)
+    (let* ((d (dial)) (warm (get-ex p "http" d port "/ok" (opts 3000 65536 0 nil)))
+           (before (cnt-read cnt)) (r (get-ex p "http" d port path (opts 3000 65536 0 nil))))
+      (chk (cat "partial response is not retried: " path)
+        (and (equal (tag warm) "ok:200") (equal (tag r) "reset") (fx= before (cnt-read cnt))))))
+
+  ;; Existing entry points unchanged: http-pool-request-pinned flattens headers, read-http-response-cap still parses.
+  (def test-parity ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+    (let* ((r (pool/http-pool-request-pinned p "http" (dial) port "GET" "/ok" (map) "" 3000))
+           (fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
+           (rc (if (null fd) nil
+                 (progn (net/acr-tcp-write-opt fd "GET /chunked HTTP/1.1\r\nHost: app.test\r\n\r\n" 2000)
+                        (let ((x (car (hc/read-http-response-cap fd "" "GET" 2000 16 16777216)))) (net/acr-tcp-close fd) x)))))
+      (chk "http-pool-request-pinned unchanged"
+        (and (not (null r)) (fx= (pool/httppoolresp-status r) 200) (equal (pool/httppoolresp-body r) "ok")
+             (has (pool/httppoolresp-headers r) "x-a")))
+      (chk "read-http-response-cap unchanged" (and (not (null rc)) (equal (get rc ':body) "abcde")))))
+
+  ;; C2-M2: legacy http-pool-request-opts enforces absolute deadline against slow-drip headers & bodies,
+  ;; and keeps lowercase duplicate-joined headers and slot health intact afterwards.
+  (def test-legacy-slow-drip ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+    (let* ((t0 (net/acr-monotonic-ns))
+           (rh (pool/http-pool-request-opts p "http" "127.0.0.1" port "GET" "/trickle" (map) "" 700 nil))
+           (ms-h (since-ms t0))
+           (t1 (net/acr-monotonic-ns))
+           (rb (pool/http-pool-request-opts p "http" "127.0.0.1" port "GET" "/trickle-body" (map) "" 700 nil))
+           (ms-b (since-ms t1))
+           (ok (pool/http-pool-request-opts p "http" "127.0.0.1" port "GET" "/ok" (map) "" 3000 nil)))
+      (chk "C2-M2 legacy pool aborts slow-drip header at absolute deadline" (and (null rh) (fx< ms-h 1600)))
+      (chk "C2-M2 legacy pool aborts slow-drip body at absolute deadline" (and (null rb) (fx< ms-b 1600)))
+      (chk "C2-M2 legacy pool stays healthy and flattens duplicate headers"
+        (and (not (null ok))
+             (fx= (pool/httppoolresp-status ok) 200)
+             (equal (pool/httppoolresp-body ok) "ok")
+             (equal (get-or (pool/httppoolresp-headers ok) "x-a" "") "1, 2")
+             (equal (get-or (pool/httppoolresp-headers ok) "set-cookie" "") "a=1, b=2")))))
+
+  ;; Issue one raw CONNECT request on a fresh socket and return its HttpReadEx result.
+  (def- connect-ex-once ((port i64) (path str) (dl i64)) -> (? hc/HttpReadEx) !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd) nil
+        (progn
+          (net/acr-tcp-write-opt fd (cat "CONNECT " path " HTTP/1.1\r\nHost: app.test\r\n\r\n") 2000)
+          (let ((res (hc/read-http-response-ex (hp/DlFd fd) "" "CONNECT" dl 65536 16777216)))
+            (net/acr-tcp-close fd)
+            res)))))
+
+  ;; Verify read-http-response-ex treats 2xx CONNECT as bodyless/never-pooled and fails closed on CL/TE.
+  (def test-connect-ex ((port i64)) -> bool (!io !actors)
+    (let* ((dl (fx+ (net/acr-monotonic-ns) 1500000000))
+           (r1 (connect-ex-once port "/connect-open" dl))
+           (r-ka (connect-ex-once port "/connect-ka" dl))
+           (r2 (connect-ex-once port "/connect-cl0" dl))
+           (r-te (connect-ex-once port "/connect-te" dl))
+           (r3 (connect-ex-once port "/connect-407" dl)))
+      (chk "CONNECT 200 without Content-Length returns bodyless and non-keep-alive"
+        (and (not (null r1)) (eq (hc/httpreadex-tag r1) 'ok)
+             (let ((rp (hc/httpreadex-resp r1)))
+               (and (not (null rp)) (fx= (hc/httprespex-status rp) 200)
+                    (equal (hc/httprespex-body rp) "") (not (hc/httprespex-keep-alive rp))))))
+      (chk "CONNECT 200 with Connection: keep-alive is bodyless and never pooled"
+        (and (not (null r-ka)) (eq (hc/httpreadex-tag r-ka) 'ok)
+             (let ((rp (hc/httpreadex-resp r-ka)))
+               (and (not (null rp)) (fx= (hc/httprespex-status rp) 200)
+                    (equal (hc/httprespex-body rp) "") (not (hc/httprespex-keep-alive rp))))))
+      (chk "CONNECT 200 with Content-Length: 0 fails closed as protocol error"
+        (and (not (null r2)) (eq (hc/httpreadex-tag r2) 'protocol)
+             (equal (hc/httpreadex-why r2) "framing header in CONNECT 2xx response")))
+      (chk "CONNECT 200 with Transfer-Encoding: chunked fails closed as protocol error"
+        (and (not (null r-te)) (eq (hc/httpreadex-tag r-te) 'protocol)
+             (equal (hc/httpreadex-why r-te) "framing header in CONNECT 2xx response")))
+      (chk "CONNECT 407 with a body and keep-alive is read normally but never pooled"
+        (and (not (null r3)) (eq (hc/httpreadex-tag r3) 'ok)
+             (let ((rp (hc/httpreadex-resp r3)))
+               (and (not (null rp)) (fx= (hc/httprespex-status rp) 407)
+                    (equal (hc/httprespex-body rp) "nope") (not (hc/httprespex-keep-alive rp))))))))
+
+  ;; Verify pinned-ex rejects caller framing headers (TE/CL/Connection) pre-I/O and rejects 204 with CL/TE.
+  (def test-framing-smuggle-ex ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
+    (let ((o (opts 2000 65536 0 nil)))
+      (chk "pinned-ex rejects caller Transfer-Encoding pre-I/O"
+        (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "POST" "/ok"
+                      (map " \tTransfer-Encoding\t " "chunked") "0\r\n\r\n" o))
+          "invalid:ERR_POOL_REQUEST"))
+      (chk "pinned-ex rejects caller Content-Length pre-I/O"
+        (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "POST" "/ok"
+                      (map "Content-Length" "0") "abc" o))
+          "invalid:ERR_POOL_REQUEST"))
+      (chk "pinned-ex rejects caller Connection pre-I/O"
+        (equal (tag (pool/http-pool-request-pinned-ex p "http" (dial) port "GET" "/ok"
+                      (map "Connection" "close") "" o))
+          "invalid:ERR_POOL_REQUEST"))
+      (chk "pinned-ex rejects 204 with Content-Length as protocol error"
+        (equal (tag (get-ex p "http" (dial) port "/204-cl" o)) "protocol:framing header in 204 response"))
+      (chk "pinned-ex rejects 204 with Transfer-Encoding as protocol error"
+        (equal (tag (get-ex p "http" (dial) port "/204-te" o)) "protocol:framing header in 204 response"))))
+)

@@ -1,0 +1,102 @@
+;;; tests/web/w8_pool_ex_acr_mods/tls_core.aln -- TLS round trip and session reuse.
+(module w8_pool_ex_acr_mods.tls_core
+  (export test-tls psk-accept test-noreuse-psk test-short-and-closed)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_http_pool :as pool)
+  (import w8_pool_ex_acr_mods.common :only (chk CntMsg CntInc CntStop cnt-loop cnt-read sleep-ms ok-wire dial opts get-ex tag body-of since-ms))
+
+  ;; TLS round trip on the -ex path (pin trust) against a self-signed loopback peer.
+  (def test-tls ((p pool/HttpPool)) -> bool (!io !fs-ro !actors !try)
+    (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs))) (pin (if (null pk) "" pk))
+           (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1")))
+           (lp (net/acr-tcp-listen-opt 0)))
+      (if (or (null lp) (null cfg)) (chk "tls peer setup" nil)
+        (let ((lfd (car lp)) (port (cdr lp)))
+          (spawn (lambda () -> bool
+                   (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+                     (if (null fd) nil
+                       (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+                         (if (null conn) nil
+                           (let ((rd (tls/acr-tls-read conn 5000)))
+                             (if (null rd) nil (progn (tls/acr-tls-write (car rd) (ok-wire)) (sleep-ms 500) t)))))))) nil)
+          (let ((r (get-ex p "https" (pool/http-pool-dial "127.0.0.1" "alien" "w8-site" (map 'pin pin)) port "/ok" (opts 5000 65536 0 t))))
+            (net/acr-tcp-close lfd)
+            (chk "TLS -ex round trip" (and (equal (tag r) "ok:200") (equal (body-of r) "ok"))))))))
+
+  ;; Serve one HTTPS request per TLS connection (counting server-side PSK resumptions), then read until the peer closes.
+  (def- psk-conn ((fd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> bool (!io !fs-ro !actors !try)
+    (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+      (if (null conn)
+        (net/acr-tcp-close fd)
+        (progn
+          (if (tls/acr-tls-resumed conn) (send cnt (CntInc)) nil)
+          (let* ((rd (tls/acr-tls-read conn 3000))
+                 (c1 (if (null rd) conn (let ((w (tls/acr-tls-write (car rd) (ok-wire)))) (if (null w) (car rd) w))))
+                 (rd2 (tls/acr-tls-read c1 3000))
+                 (c2 (if (null rd2) c1 (car rd2)))
+                 (_ (xa-try (lambda () -> bool (tls/acr-tls-close c2)))))
+            t)))))
+
+  ;; TLS accept loop of the PSK peer until its listener closes.
+  (def psk-accept ((lfd i64) (cfg tls/TLSServerCfg) (cnt (pid CntMsg))) -> bool (!io !fs-ro !actors !try)
+    (let ((fd (net/acr-tcp-accept-opt lfd 200)))
+      (cond
+        ((not (null fd)) (spawn (lambda () (psk-conn fd cfg cnt)) nil) (psk-accept lfd cfg cnt))
+        ((null (net/acr-tcp-read-opt lfd 0 0)) t)
+        (t (psk-accept lfd cfg cnt)))))
+
+  ;; no-reuse never shares TLS session state: two no-reuse HTTPS calls to a ticket-issuing TLS 1.3 peer cache no PSK
+  ;; ticket and resume no session (pool and server side).
+  (def test-noreuse-psk () -> bool (!io !fs-ro !actors !try)
+    (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs))) (pin (if (null pk) "" pk))
+           (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1" 'ticket-key "w8-pool-ex-ticket-key-secret"
+                                                                   'ticket-lifetime "3600")))
+           (lp (net/acr-tcp-listen-opt 0)) ((cnt (pid CntMsg)) (spawn (lambda () -> bool (cnt-loop 0)) nil))
+           (p (pool/http-pool-new (pool/http-pool-default-opts))))
+      (if (or (null lp) (null cfg)) (chk "psk peer setup" nil)
+        (let* ((lfd (car lp)) (port (cdr lp)) (_s (spawn (lambda () (psk-accept lfd cfg cnt)) nil))
+               (d (pool/http-pool-dial "127.0.0.1" "alien" "w8-site" (map 'pin pin)))
+               (r1 (get-ex p "https" d port "/ok" (opts 5000 65536 0 t))) (_w1 (sleep-ms 100))
+               (r2 (get-ex p "https" d port "/ok" (opts 5000 65536 0 t))) (_w2 (sleep-ms 100))
+               (st (pool/http-pool-stats p)) (srv (cnt-read cnt)))
+          (net/acr-tcp-close lfd)
+          (chk "no-reuse HTTPS calls succeed" (and (equal (tag r1) "ok:200") (equal (tag r2) "ok:200")))
+          (chk "no-reuse caches no PSK ticket" (fx= (pool/httppoolstats-psk-tickets-cached st) 0))
+          (chk "no-reuse never resumes a PSK session" (and (fx= (pool/httppoolstats-psk-resumptions st) 0) (fx= srv 0)))))
+      (send cnt (CntStop))
+      (chk "psk pool close" (pool/http-pool-close p))))
+
+  ;; TLS peer: answer the first request (keep-alive), then read the second and drop the TCP connection without
+  ;; close_notify, so the client's next TLS read fails at once.
+  (def- eof-peer ((lfd i64) (cfg tls/TLSServerCfg)) -> bool (!io !fs-ro !actors !try)
+    (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+      (if (null fd) nil
+        (let ((conn (tls/acr-tls-accept-fd-opts fd cfg 5000)))
+          (if (null conn) (net/acr-tcp-close fd)
+            (let* ((rd (tls/acr-tls-read conn 5000)) (c1 (if (null rd) nil (tls/acr-tls-write (car rd) (ok-wire)))))
+              (if (null c1) nil (tls/acr-tls-read c1 5000))
+              (net/acr-tcp-close fd)))))))
+
+  ;; A TLS read failure inside a short (<= 15 ms) deadline is PoolErrReset0, not a spin until PoolErrTimeout; a closed
+  ;; pool answers PoolErrClosed at once even under a 500 ms deadline; max-response-bytes above 1 GiB is refused.
+  (def test-short-and-closed ((port0 i64)) -> bool (!io !fs-ro !actors !try)
+    (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs))) (pin (if (null pk) "" pk))
+           (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1")))
+           (lp (net/acr-tcp-listen-opt 0)) (p (pool/http-pool-new (pool/http-pool-default-opts))))
+      (if (or (null lp) (null cfg)) (chk "eof peer setup" nil)
+        (let* ((lfd (car lp)) (_s (spawn (lambda () (eof-peer lfd cfg)) nil))
+               (d (pool/http-pool-dial "127.0.0.1" "alien" "w8-site" (map 'pin pin)))
+               (warm (get-ex p "https" d (cdr lp) "/ok" (opts 5000 65536 0 nil)))
+               (t0 (net/acr-monotonic-ns))
+               (r (pool/http-pool-request-pinned-ex p "https" d (cdr lp) "POST" "/x" (map) "" (opts 15 65536 0 nil)))
+               (ms (since-ms t0)))
+          (net/acr-tcp-close lfd)
+          (chk "keep-alive TLS warm-up" (equal (tag warm) "ok:200"))
+          (chk "TLS read failure under a 15 ms deadline is PoolErrReset0" (and (equal (tag r) "reset0") (fx< ms 15)))))
+      (chk "max-response-bytes above 1 GiB refused" (equal (tag (get-ex p "http" (dial) port0 "/ok" (opts 2000 65536 2147483648 t)))
+                                                            "invalid:ERR_POOL_LIMIT"))
+      (chk "closing pool" (pool/http-pool-close p))
+      (let* ((t1 (net/acr-monotonic-ns)) (rc (get-ex p "http" (dial) port0 "/ok" (opts 500 65536 0 nil))) (ms1 (since-ms t1)))
+        (chk "closed pool answers PoolErrClosed at once" (and (equal (tag rc) "closed") (fx< ms1 250))))))
+)

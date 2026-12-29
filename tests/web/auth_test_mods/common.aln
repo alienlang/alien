@@ -1,0 +1,27 @@
+;;; tests/web/auth_test_mods/common.aln -- request fixtures and token helpers.
+(module auth_test_mods.common
+  (export mk-req mk-env dup-pow2 rep-str-auth forge-hs256)
+  (import crypto :as crypto)
+  (import web.types :as wt)
+
+  ;; Construct a synthetic WebReq for pure middleware tests.
+  (def mk-req ((meth str) (path str) (hdrs (list (pair str str))) (body wt/ReqBody)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) meth path "" "app.example.com" hdrs (vec) body "10.0.0.1" "" 0 "req-1"))
+
+  ;; Construct a synthetic ReqEnv at explicit unix/ms timestamps.
+  (def mk-env ((now-ms i64)) -> wt/ReqEnv
+    (wt/make-reqenv (fx/ now-ms 1000) now-ms "nonce-1234567890" nil "" ""))
+
+  ;; Repeat `s` by `2^k` via doubling (`O(N)` total bytes).
+  (def dup-pow2 ((s str) (k i64)) -> str
+    (if (fx<= k 0) s (dup-pow2 (cat s s) (fx- k 1))))
+
+  ;; Repeat piece n times into sb for O(N) form-body scanner regression tests.
+  (def rep-str-auth ((piece str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str-auth piece (fx- n 1) (strbuf-push-str! sb piece))))
+
+  ;; Build an HS256 token over raw header and payload JSON, signing the exact compact input with secret.
+  (def forge-hs256 ((secret str) (hdr-json str) (pl-json str)) -> str
+    (let ((inp (cat (crypto/base64url-nopad-encode hdr-json) "." (crypto/base64url-nopad-encode pl-json))))
+      (cat inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret inp)))))
+)
