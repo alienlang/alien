@@ -156,6 +156,65 @@
          (fx= (t13/tls13-validate-handshake nst-ed-bad3 0 27) -7) (fx= (t13/tls13-validate-handshake nst-ed-bad5 0 29) -7)
          (fx= (t13/tls13-validate-handshake ch-ed-bad 0 107) -7))))
 
+;; Build a ClientHello with SV (43) plus the given extension bytes `xs` (full ext headers + bodies).
+(def- make-ch-ext ((xs (list i64))) -> u8-vec
+  (let* ((elen (length xs)) (blen (fx+ 43 elen)) (total (fx+ 4 blen))
+         ((v !u8-vec) (u8-vec-make total 0))
+         ((v !u8-vec) (u8-vec-set v 0 1)) ((v !u8-vec) (u8-vec-set v 1 (fx/ blen 65536)))
+         ((v !u8-vec) (u8-vec-set v 2 (fxmod (fx/ blen 256) 256))) ((v !u8-vec) (u8-vec-set v 3 (fxmod blen 256)))
+         ((v !u8-vec) (u8-vec-set v 4 3)) ((v !u8-vec) (u8-vec-set v 5 3))
+         ((v !u8-vec) (u8-vec-set v 40 2)) ((v !u8-vec) (u8-vec-set v 41 19))
+         ((v !u8-vec) (u8-vec-set v 42 1)) ((v !u8-vec) (u8-vec-set v 43 1))
+         ((v !u8-vec) (u8-vec-set v 44 0)) ((v !u8-vec) (u8-vec-set v 45 (fx/ elen 256)))
+         ((v !u8-vec) (u8-vec-set v 46 (fxmod elen 256))))
+    (write-bytes v 47 xs)))
+
+;; Test: RFC 8446 Section 4.2.2 cookie (type 44): uint16 length covering `cookie<1..2^16-1>` exactly.
+(def- test-cookie () -> bool
+  (let* ((ck-min (u8-from-list (list 0 1 65))) (ck-long (u8-from-list (list 0 3 65 66 67)))
+         (ck-256 (u8-from-list (append (list 1 0) (rep 65 256 nil))))
+         (ck-empty (u8-from-list nil)) (ck-1b (u8-from-list (list 0))) (ck-zero (u8-from-list (list 0 0)))
+         (ck-short (u8-from-list (list 0 2 65)))
+         (ck-many (u8-from-list (list 0 1 65 66))) (ck-wrong (u8-from-list (list 0 5 65 66)))
+         (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 44 0 3 0 1 65)))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 44 0 3 0 2 65))))
+    (and (t13/tls13-validate-ext-body ck-min 44 0 3 1) (t13/tls13-validate-ext-body ck-long 44 0 5 1)
+         (t13/tls13-validate-ext-body ck-256 44 0 258 1) (not (t13/tls13-validate-ext-body ck-zero 44 0 2 1))
+         (t13/tls13-validate-ext-body ck-min 44 0 3 3) (not (t13/tls13-validate-ext-body ck-min 44 0 3 4))
+         (not (t13/tls13-validate-ext-body ck-empty 44 0 0 1)) (not (t13/tls13-validate-ext-body ck-1b 44 0 1 1))
+         (not (t13/tls13-validate-ext-body ck-short 44 0 3 1)) (not (t13/tls13-validate-ext-body ck-many 44 0 4 1))
+         (not (t13/tls13-validate-ext-body ck-wrong 44 0 4 1))
+         (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
+
+;; Test: RFC 8446 Section 4.2.9 psk_key_exchange_modes (type 45): uint8 length covering `ke_modes<1..255>` exactly.
+(def- test-psk-modes () -> bool
+  (let* ((pm-min (u8-from-list (list 1 1))) (pm-long (u8-from-list (list 3 0 1 2)))
+         (pm-255 (u8-from-list (cons 255 (rep 1 255 nil))))
+         (pm-empty (u8-from-list nil)) (pm-1b (u8-from-list (list 1))) (pm-zero (u8-from-list (list 0)))
+         (pm-short (u8-from-list (list 2 1)))
+         (pm-many (u8-from-list (list 1 1 9))) (pm-wrong (u8-from-list (list 5 1 2)))
+         (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 45 0 2 1 1)))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 45 0 2 2 1))))
+    (and (t13/tls13-validate-ext-body pm-min 45 0 2 1) (t13/tls13-validate-ext-body pm-long 45 0 4 1)
+         (t13/tls13-validate-ext-body pm-255 45 0 256 1) (not (t13/tls13-validate-ext-body pm-zero 45 0 1 1))
+         (not (t13/tls13-validate-ext-body pm-min 45 0 2 4))
+         (not (t13/tls13-validate-ext-body pm-empty 45 0 0 1)) (not (t13/tls13-validate-ext-body pm-1b 45 0 1 1))
+         (not (t13/tls13-validate-ext-body pm-short 45 0 2 1)) (not (t13/tls13-validate-ext-body pm-many 45 0 3 1))
+         (not (t13/tls13-validate-ext-body pm-wrong 45 0 3 1))
+         (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
+
+;; Test: RFC 8446 Section 4.2.6 Post-Handshake Client Authentication post_handshake_auth (type 49): empty body.
+(def- test-post-handshake-auth () -> bool
+  (let* ((pha-empty (u8-from-list nil)) (pha-1 (u8-from-list (list 77))) (pha-4 (u8-from-list (list 1 2 3 4)))
+         (ch-ok (make-ch-ext (list 0 43 0 3 2 3 4 0 49 0 0)))
+         (ch-bad (make-ch-ext (list 0 43 0 3 2 3 4 0 49 0 1 77))))
+    (and (t13/tls13-validate-ext-body pha-empty 49 0 0 1) (not (t13/tls13-validate-ext-body pha-1 49 0 1 1))
+         (not (t13/tls13-validate-ext-body pha-4 49 0 4 1)) (not (t13/tls13-validate-ext-body pha-empty 49 0 0 4))
+         (t13/tls13-valid-handshake? ch-ok 0 (u8-vec-len ch-ok)) (not (t13/tls13-valid-handshake? ch-bad 0 (u8-vec-len ch-bad)))
+         (fx= (t13/tls13-validate-handshake ch-bad 0 (u8-vec-len ch-bad)) -7))))
+
 (def- make-ch ((ver-lo i64) (cm i64) (sv-lo i64)) -> u8-vec
   (let* (((v !u8-vec) (u8-vec-make 65 0))
          ((v !u8-vec) (u8-vec-set v 0 1)) ((v !u8-vec) (u8-vec-set v 3 61))
@@ -456,6 +515,9 @@
     ((not (test-records)) (error "tls13_checked_test: records failed"))
     ((not (test-extensions)) (error "tls13_checked_test: extensions failed"))
     ((not (test-early-data)) (error "tls13_checked_test: early_data failed"))
+    ((not (test-cookie)) (error "tls13_checked_test: cookie failed"))
+    ((not (test-psk-modes)) (error "tls13_checked_test: psk_key_exchange_modes failed"))
+    ((not (test-post-handshake-auth)) (error "tls13_checked_test: post_handshake_auth failed"))
     ((not (test-handshakes)) (error "tls13_checked_test: handshakes failed"))
     ((not (test-encoders)) (error "tls13_checked_test: encoders failed"))
     ((not (equal (wrong-edge) "")) (error (cat "tls13_checked_test: " (wrong-edge))))

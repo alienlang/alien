@@ -578,7 +578,11 @@ def Tls13ValidExtension (buf : List Int) (etype dstart dend ctx : Int) : Prop :=
   Tls13ValidKeyShareChEntries buf (dstart + 2) dend [] else if ctx = 2 then dend - dstart >= 5 /\
   let kxlen := aU8VecRefTyped buf (dstart + 2) * 256 + aU8VecRefTyped buf (dstart + 3); 1 <= kxlen /\ dstart + 4 + kxlen
   = dend else if ctx = 3 then dend - dstart = 2 else False else if etype = 42 then if ctx = 5 then dend - dstart = 4
-  else dend - dstart = 0 else True
+  else dend - dstart = 0 else if etype = 44 then (ctx = 1 \/ ctx = 3) /\ dstart + 2 <= dend /\
+  let llen := aU8VecRefTyped buf dstart * 256 + aU8VecRefTyped buf (dstart + 1); 1 <= llen /\
+  dstart + 2 + llen = dend else if etype = 45 then ctx = 1 /\ dstart + 1 <= dend /\
+  let llen := aU8VecRefTyped buf dstart; 1 <= llen /\ dstart + 1 + llen = dend else if etype = 49 then ctx = 1 /\
+  dend - dstart = 0 else True
 /-- RFC 8446 extension vector: no duplicates, context-aware bodies, CH `pre_shared_key` (0x0029) MUST be last,
     and CH/SH/HRR (`ctx <= 3`) MUST contain `supported_versions` (0x002b). -/
 inductive Tls13ValidExtStream (buf : List Int) (ctx : Int) : Int -> Int -> List Int -> Bool -> Prop where
@@ -1152,7 +1156,27 @@ theorem tls13_validate_ext_body_sound (buf : List Int) (etype dstart dend ctx : 
     by_cases hc5 : ctx = 5
     . subst hc5; simp only [reduceDIte, reduceIte, decide_eq_true_eq] at hok |-; omega
     . simp only [hc5, reduceDIte, reduceIte, decide_eq_true_eq] at hok |-; omega
-  simp only [h0, h13, h16, h41, h43, h51, h42, reduceIte]
+  by_cases h44 : etype = 44
+  . subst h44; simp only [h0, h13, h16, h41, h43, h51, h42, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
+    have hb := alien_u8Ref_bounds buf dstart; have hb1 := alien_u8Ref_bounds buf (dstart + 1)
+    simp (discharger := omega) only [dF, reduceDIte, BN, get_u16be_eq, decide_eq_true_eq, Bool.and_eq_true] at hok
+    split at hok
+    . simp only [Bool.false_eq_true] at hok
+    . simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+      exact And.intro ha.2.2.2.2 (And.intro (by omega) hok)
+  by_cases h45 : etype = 45
+  . subst h45; simp only [h0, h13, h16, h41, h43, h51, h42, h44, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
+    have hb := alien_u8Ref_bounds buf dstart
+    simp (discharger := omega) only [dF, reduceDIte, BN, get_u8_eq, decide_eq_true_eq, Bool.and_eq_true] at hok
+    split at hok
+    . simp only [Bool.false_eq_true] at hok
+    . simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+      exact And.intro ha.2.2.2.2 (And.intro (by omega) hok)
+  by_cases h49 : etype = 49
+  . subst h49; simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, Int.reduceEq, reduceDIte, reduceIte] at hok ha |-
+    simp only [decide_eq_true_eq] at hok
+    exact And.intro ha.2.2.2.2 (by omega)
+  simp only [h0, h13, h16, h41, h43, h51, h42, h44, h45, h49, reduceIte]
 /-- Parsed prefix of extension headers in `buf[p..stop)` whose types form `es`. -/
 inductive ExtChain (buf : List Int) : Int -> Int -> List Int -> Prop where
   | nil (p : Int) : ExtChain buf p p []

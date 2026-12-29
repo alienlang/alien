@@ -226,4 +226,16 @@
       "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 1))")
     ("T107_early_data_ch_ee_any_len" "tls13_validate_ext_body_sound"
       "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) t)")
-    ("T108_seen_clear_keeps_old_bits" "tls13_seen_clear_empty" "(seen-clear-loop st 0 2187)" "st"))))
+    ("T108_seen_clear_keeps_old_bits" "tls13_seen_clear_empty" "(seen-clear-loop st 0 2187)" "st")
+    ("T109_cookie_allow_empty" "tls13_validate_ext_body_sound"
+      "(and (>= llen 1) (= (+ (+ dstart 2) llen) dend))" "(and (>= llen 0) (= (+ (+ dstart 2) llen) dend))")
+    ("T110_cookie_off_by_one" "tls13_validate_ext_body_sound"
+      "(and (>= llen 1) (= (+ (+ dstart 2) llen) dend))" "(and (>= llen 1) (= (+ (+ dstart 3) llen) dend))")
+    ("T111_psk_modes_allow_empty" "tls13_validate_ext_body_sound"
+      "(and (>= llen 1) (= (+ (+ dstart 1) llen) dend))" "(and (>= llen 0) (= (+ (+ dstart 1) llen) dend))")
+    ("T112_psk_modes_off_by_one" "tls13_validate_ext_body_sound"
+      "(and (>= llen 1) (= (+ (+ dstart 1) llen) dend))" "(and (>= llen 1) (= (+ (+ dstart 2) llen) dend))")
+    ("T113_post_handshake_auth_any_len" "tls13_validate_ext_body_sound"
+      "((= ext-type 49)\n         (= dstart dend))" "((= ext-type 49)\n         t)")
+    ("T114_post_handshake_auth_one_byte" "tls13_validate_ext_body_sound"
+      "((= ext-type 49)\n         (= dstart dend))" "((= ext-type 49)\n         (= (- dend dstart) 1))"))))

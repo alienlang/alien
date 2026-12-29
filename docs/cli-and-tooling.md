@@ -398,7 +398,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     and dual 65,580-bit extension + group bitsets, complete RFC 8446 Section 4.2 Table 1 extension context
     allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11
     `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single
-    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 108/108 source mutants killed) and [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) (33 roots, 62 public /
+    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 114/114 source mutants killed) and [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) (33 roots, 62 public /
     96 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
     24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact
     negative error codes proven across all 48 negative error-return sites plus exact frame/stream

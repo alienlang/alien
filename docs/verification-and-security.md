@@ -279,8 +279,8 @@ Counterexamples that are checked at the same time share 12 GB. A case that fails
 others, at last alone with the full amount. A slice that leaves out the fuzzer of its suite (`--mutants-only`) has done
 less than CI asks of a slice, so it prints no receipt.
 
-The other 192 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
-longer accepts the proof of the target theorem. For those 192 an error does not count when Lean ran into any limit in the
+The other 198 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
+longer accepts the proof of the target theorem. For those 198 an error does not count when Lean ran into any limit in the
 same run (`run-strict-suite`). That shows that the proof depends on the shipped code at this place. It
 does not show that the statement is false for the mutant. Neither kind of kill shows that the theorems cover every
 fault. Theorems in `*Extracted.lean` files are generated and have no mutants of their own. Five more suites (Mach-O,
@@ -2279,7 +2279,7 @@ the approved recovery process.
     `tls13_encode_key_update_checked_roundtrip`, `tls13_encode_supported_versions_sh_checked_roundtrip`,
     `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
     (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100%
-    `#print axioms`-audited, plus 108/108 target-pinned real-production source mutant kills
+    `#print axioms`-audited, plus 114/114 target-pinned real-production source mutant kills
     via [`tls13 mutants`](../bench/verify/tls13_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
