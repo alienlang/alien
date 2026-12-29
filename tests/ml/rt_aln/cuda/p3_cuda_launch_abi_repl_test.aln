@@ -109,7 +109,11 @@
       (state-get (look r (cat "kv " (car args))))
       (state-put! (keep r (cat "kv " (nth 0 args)) (nth 1 args)))
       (loaded? (look r (cat "module " (car args))))
-      (load! (keep r (cat "module " (nth 0 args)) (nth 1 args)))
+      ;; One-shot load fault (stage name rc): the next load! returns it and stores nothing.
+      (load! (let ((f (look r "load-fault")))
+               (if (null f)
+                 (keep r (cat "module " (nth 0 args)) (nth 1 args))
+                 (progn (keep r "load-fault" nil) f))))
       (launch! (launched r args))
       (memset! (note r (cons "S" (texts args))) (status r "memset"))
       (copy! (note r (cons "C" (texts args))) (status r "copy"))
@@ -494,6 +498,153 @@
                          (p/launch-gx (o/fp8-post-launch 'fp8 (fp8 70000 352 0 344 -0.0) 284 10478212)) 70000))
            0)))
 
+;; ---- launch and load faults ----
+
+;; Forward tensors of one query row: Q K V O are bf16, LSE is f32, norm is absent (0).
+(def- fwd-tensors ((b i64) (hq i64) (hkv i64) (sq i64) (sk i64) (d i64)) -> (list (list i64))
+  (let ((q (* b hq sq d)) (k (* b hkv sk d)))
+    (list (list 0 8 q) (list 1 8 k) (list 2 8 k) (list 3 8 q) (list 4 0 (* b hq sq)))))
+
+;; Module load and symbol lookup are different faults for Flash: both return an error and store nothing, with zero launches.
+(def- test-flash-load-faults ((ptx pid)) -> i64 !actors
+  (let* ((w (new-rig ptx nil nil)) (ws (session w))
+         (l (new-rig ptx nil nil)) (ls (session l)))
+    (total (list (progn (keep w "load-fault" (list 'fn "flash_fwd_bf16_d128" 500)) 0)
+                 (expect "missing Flash symbol" (run w ws "FLASH_ATTN_PREPARE")
+                         (list "ERR_CUDA cuModuleGetFunction(flash_fwd_bf16_d128) failed: 500"))
+                 (expect "failed Flash module not stored" (null (look w "module flash")) t)
+                 (expect "fn fault launches nothing" (look w "log") nil)
+                 (progn (keep l "load-fault" (list 'load "flash" 218)) 0)
+                 (expect "failed Flash load" (run l ls "FLASH_ATTN_PREPARE")
+                         (list "ERR_CUDA cuModuleLoadDataEx(FlashAttention) failed: 218"))
+                 (expect "failed Flash load not stored" (null (look l "module flash")) t)
+                 (expect "load fault launches nothing" (look l "log") nil))
+      0)))
+
+;; One query row's two-launch decodes: a failed first launch stops the reduce.
+(def- test-flash-fwd-launch-faults ((ptx pid)) -> i64 !actors
+  (let* ((tc (new-rig ptx (fwd-tensors 2 8 1 1 256 128) (list (cons "env ALIEN_ML_FORCE_GQA8_TC" "1"))))
+         (ts (session tc)) (tcreq "FLASH_ATTN_FWD h0 h1 h2 h3 h4 0 2 8 1 1 256 128 0.125 0")
+         (tcp1 "L flash_decode_tc_gqa8_d128_bf16 8 2 1 64 1 1 0 @0 @1 @2 @3 @4 @100 @100 @100 u256 u8 f1040187392")
+         (tcp2 "L flash_decode_tc_gqa8_reduce_d128_bf16 16 1 1 128 1 1 0 @100 @100 @100 @3 @4 u8")
+         (sk (new-rig ptx (fwd-tensors 2 4 2 1 256 128) nil)) (ss (session sk))
+         (skreq "FLASH_ATTN_FWD h0 h1 h2 h3 h4 0 2 4 2 1 256 128 0.125 0")
+         (skp1 "L flash_decode_splitk_bf16_d128_g2 2 4 1 256 1 1 0 @0 @1 @2 @100 @100 @100 u256 u4 u2 f1040187392")
+         (skp2 "L flash_decode_splitk_reduce_bf16_d128_g2 8 1 1 256 1 1 0 @100 @100 @100 @3 @4 u2 u4"))
+    (total (list (expect "Tensor Core two-launch decode" (run tc ts tcreq) (list "ok " tcp1 tcp2))
+                 (expect "split-K two-launch decode" (run sk ss skreq) (list "ok " skp1 skp2))
+                 (progn (keep tc "launch" (cons 0 701)) 0)
+                 (expect "failed Tensor Core p1 stops reduce" (run tc ts tcreq)
+                         (list "ERR_CUDA tc_gqa8 p1 launch: 701" tcp1))
+                 (progn (keep sk "launch" (cons 0 701)) 0)
+                 (expect "failed split-K p1 stops reduce" (run sk ss skreq)
+                         (list "ERR_CUDA splitk p1 launch: 701" skp1)))
+      0)))
+
+;; Errors at the first and last steps of a backward directly pin the poison discipline of steps!.
+(def- test-flash-steps-faults ((ptx pid)) -> i64 !actors
+  (let* ((r (new-rig ptx (flash-tensors 8 2 129 256 128) nil)) (st (session r))
+         (req (cat "FLASH_ATTN_BWD" (flash-args) "2 4 2 129 256 128 0.125 0"))
+         (delta "L s3_flash_delta_bf16 258 1 1 128 1 1 0 @3 @4 @6 u1032 u128")
+         (dq "L s3_flash_dq_bf16_128 24 1 1 128 1 1 0 @0 @1 @2 @4 @5 @6 @7 u129 u256 u4 u2 f1040187392 u0")
+         (dkv "L s3_flash_dkv_bf16_128 16 1 1 128 1 1 0 @0 @1 @2 @4 @5 @6 @8 @9 u129 u256 u4 u2 f1040187392 u0")
+         (g (new-rig ptx (flash-tensors 8 2 300 300 128) nil)) (gs (session g))
+         (prep (prep-line "153600"))
+         (v2 (cat "L flash_train_bwd_bf16_d128_v2 8 3 1 256 1 1 150016" (grads "@7 @8 @9" 2))))
+    (total (list (progn (keep r "launch" (cons 0 901)) 0)
+                 (expect "failed delta launch" (run r st req)
+                         (list "ERR_CUDA FlashAttention delta launch failed: 901" delta))
+                 (expect "nothing written keeps session" (look r "poisoned") nil)
+                 (progn (keep r "launch" (cons 2 702)) 0)
+                 (expect "failed last launch" (run r st req)
+                         (list "ERR_SESSION_POISONED FlashAttention dK/dV launch failed: 702" delta dq dkv))
+                 (expect "last failure poisons" (look r "poisoned") t)
+                 (progn (keep g "launch" (cons 1 703)) 0)
+                 (expect "failed fused launch" (run g gs (train "2" ""))
+                         (list "ERR_SESSION_POISONED FlashAttention fused backward launch failed: 703" prep v2))
+                 (expect "fused failure poisons" (look g "poisoned") t))
+      0)))
+
+;; A failed decode launch stops the reduce launch; a failed reduce launch is still reported.
+(def- test-paged-decode-launch-faults ((ptx pid)) -> i64 !actors
+  (let* ((r (new-rig ptx (paged-tensors) nil)) (st (session r))
+         (req "PAGED_ATTN_DECODE h10 h11 h12 h13 h14 h15 3 24 4 64 16 100 0.125 12")
+         (dec (cat "L alien_paged_attn_decode_f32_d64_g8 9 4 3 128 1 1 0 @10 @11 @12 @13 @14 @15"
+                  " @100 @100+165888 @100+168480 u24 u4 u6 u1 u100 u5 u12 u9 f1043900987"))
+         (red (cat "L alien_paged_attn_reduce_f32 24 3 1 256 1 1 0 @10 @100 @100+165888 @100+168480 @15"
+                  " u24 u64 u9 u12 u100")))
+    (total (list (progn (keep r "launch" (cons 0 701)) 0)
+                 (expect "failed decode launch stops reduce" (run r st req)
+                         (list "ERR_CUDA PAGED_ATTN_DECODE launch failed: 701" dec))
+                 (expect "decode failure keeps session" (look r "poisoned") nil)
+                 (progn (keep r "launch" (cons 1 702)) 0)
+                 (expect "failed reduce launch" (run r st req)
+                         (list "ERR_CUDA PAGED_ATTN reduce launch failed: 702" dec red))
+                 (expect "reduce failure keeps session" (look r "poisoned") nil))
+      0)))
+
+;; Module load and symbol lookup are different faults: both return an error and store nothing.
+(def- test-paged-load-faults ((ptx pid)) -> i64 !actors
+  (let* ((w (new-rig ptx (paged-tensors) nil)) (ws (session w))
+         (l (new-rig ptx (paged-tensors) nil)) (ls (session l))
+         (d (new-rig ptx (paged-tensors) nil)) (ds (session d))
+         (e (new-rig ptx (paged-tensors) nil)) (es (session e))
+         (write "PAGED_KV_WRITE h0 h1 h2 h3 h4 4 64 16")
+         (decode "PAGED_ATTN_DECODE h10 h11 h12 h13 h14 h15 3 24 4 64 16 100 0.125 12"))
+    (total (list (progn (keep w "load-fault" (list 'fn "alien_paged_kv_write" 500)) 0)
+                 (expect "missing paged symbol" (run w ws write)
+                         (list "ERR_CUDA cuModuleGetFunction(paged_attn) failed"))
+                 (expect "failed paged module not stored" (null (look w "module paged")) t)
+                 (progn (keep l "load-fault" (list 'load "paged" 218)) 0)
+                 (expect "failed paged load" (run l ls write)
+                         (list "ERR_CUDA cuModuleLoadDataEx(paged_attn) failed: 218"))
+                 (expect "failed paged load not stored" (null (look l "module paged")) t)
+                 (expect "paged warm-up" (car (run d ds write)) "ok ")
+                 (progn (keep d "load-fault" (list 'fn "alien_paged_attn_decode_f32_d64_g8" 500)) 0)
+                 (expect "missing decode symbol" (run d ds decode)
+                         (list "ERR_CUDA cuModuleGetFunction(paged attn decode) failed"))
+                 (expect "paged kept after decode fault" (null (look d "module paged")) nil)
+                 (expect "decode not stored" (null (look d "module paged-dec-3")) t)
+                 (expect "paged warm-up again" (car (run e es write)) "ok ")
+                 (progn (keep e "load-fault" (list 'load "paged-dec-3" 218)) 0)
+                 (expect "failed decode load" (run e es decode)
+                         (list "ERR_CUDA paged attn JIT failed: 218 ")))
+      0)))
+
+;; An MLA failure at any step is returned and stops the later steps.
+(def- test-mla-steps-faults ((ptx pid)) -> i64 !actors
+  (let* ((r (new-rig ptx (mla-tensors) nil)) (st (session r))
+         (down "MLA_MOE_DN_MMA h50 h51 h52 h53 h54 h55 h56 h57 h58 3 64 128 8 2")
+         (dn "L mla_moe_dn_mma 1 8 1 128 1 1 0 @50 @51 @52 @54 @55 @56 @57 u3 u64 u128 u8 u2")
+         (req (decode "MLA_FP8_ATTN_DECODE" "h14" "h18 h19" "32" "128 4 0.125"))
+         (ins " @10 @11 @12 @13 ") (sm " 256 1 1 102848") (some (cat ins "@14 @15 @16 @17 @18 @19"))
+         (tc (cat "L mla_tc_attn 4 3 2" sm some (decode-tail 32 48 128) " u1"))
+         (comb (combine 4)))
+    (total (list (progn (keep r "launch" (cons 0 701)) 0)
+                 (expect "failed first MLA step stops second" (run r st down)
+                         (list "ERR_CUDA MLA kernel 6 launch failed: 701" dn))
+                 (expect "MLA failure keeps session" (look r "poisoned") nil)
+                 (progn (keep r "launch" (cons 1 702)) 0)
+                 (expect "failed combine step" (run r st req)
+                         (list "ERR_CUDA DeepSeek kernel 2 launch failed: 702" tc comb))
+                 (expect "combine failure keeps session" (look r "poisoned") nil))
+      0)))
+
+;; Both sides of the Tensor Core shared-memory boundary: 102847 is refused, 102848 runs.
+(def- test-mla-smem-boundary ((ptx pid)) -> i64 !actors
+  (let* ((low (new-rig ptx (mla-tensors) nil)) (hi (new-rig ptx (mla-tensors) nil))
+         (req (decode "MLA_FP8_ATTN_DECODE" "h14" "h18 h19" "32" "128 4 0.125"))
+         (ins " @10 @11 @12 @13 ") (sm " 256 1 1 102848") (some (cat ins "@14 @15 @16 @17 @18 @19"))
+         (tc (cat "L mla_tc_attn 4 3 2" sm some (decode-tail 32 48 128) " u1"))
+         (comb (combine 4)))
+    (total (list (expect "102847 refused"
+                         (run low (c/rtstate-with-max-smem (session low) 102847) req)
+                         (list "ERR_UNSUPPORTED MLA tensor-core decode attention needs 102848 B dynamic smem"))
+                 (expect "102848 accepted"
+                         (run hi (c/rtstate-with-max-smem (session hi) 102848) req)
+                         (list "ok " tc comb)))
+      0)))
+
 ;; Runs all groups and prints the marker of the test runner.
 (def xa-cli-main () -> i64 (!io !actors)
   (let* ((ptx (spawn state-loop (list (map))))
@@ -511,7 +662,10 @@
                          (cold "MLA_PREPARE" "ERR_CAPTURE run MLA_PREPARE before CUDA Graph capture")
                          (cold "FLASH_ATTN_PREPARE"
                                "ERR_INVALID_ARG run FLASH_ATTN_PREPARE before CUDA Graph capture")
-                         (test-mla-attention ptx) (test-mla-rest ptx) (test-xform ptx) (test-fp8-post))
+                         (test-mla-attention ptx) (test-mla-rest ptx) (test-xform ptx) (test-fp8-post)
+                         (test-flash-load-faults ptx) (test-flash-fwd-launch-faults ptx)
+                         (test-flash-steps-faults ptx) (test-paged-decode-launch-faults ptx)
+                         (test-paged-load-faults ptx) (test-mla-steps-faults ptx) (test-mla-smem-boundary ptx))
                    0)))
     (print (cat "PASS p3_cuda_launch_abi_repl_test: " (str n) " checks"))
     0))
