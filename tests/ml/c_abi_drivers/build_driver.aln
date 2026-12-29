@@ -1,0 +1,146 @@
+#!/usr/bin/env alien-run
+;;; Links a pure Alien driver with private parts of the C runtime, or a stand-in for a C library, without a C file.
+;;;
+;;;   build_driver.aln OUT DRIVER.aln --cc WORD... --c FLAG... --link WORD...
+;;;   build_driver.aln OUT LIBRARY.als --cc WORD... --link WORD...
+;;;
+;;; The second form makes a shared library that has the functions of an Alien-S file. In the first one, with flags after
+;;; --c, the compiler reads the headers that they name with -include, and an empty source. The header of the driver lists
+;;; what it needs from them, each name at most once:
+;;;
+;;;   ;;; C functions: NAME...    static functions, which the driver calls as c_NAME
+;;;   ;;; C globals: NAME...      static variables, whose addresses (c_fields/global "NAME") finds
+;;;   ;;; C names: NAME...        types, enumerators and integer macros
+;;;   ;;; C fields: TYPE PATH...  members, such as cu.stream or slots[0]
+;;;
+;;; Their values go to OUT.facts, which cuda_graph_drivers/c_fields.aln reads. They come from the debug information of the
+;;; linked program and from the macros of the compiler, and one that is missing is an error. The search path must have lib,
+;;; tests/ml/ffi and tests/ml/w31_pure_drivers.
+
+(import c_macros :as macros)
+(import dwarf_reader :as dwarf)
+(import sh :as sh)
+(import str :as s)
+(import w36_pure_drivers.driver_build :as db)
+
+;; The compiler's name for the host. An unknown host is an error.
+(def- host-target () -> str !exec
+  (let ((host (s/trim (db/must-run! "uname" (list "uname" "-sm")))))
+    (cond
+      ((equal host "Linux x86_64") "x86-64-linux")
+      ((equal host "Linux aarch64") "aarch64-linux")
+      ((equal host "Darwin x86_64") "x86-64-apple-darwin")
+      ((equal host "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for " host))))))
+
+;; Compiles src to obj for the host. ALIEN_BIN names another compiler. Returns obj.
+(def- alien-object! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec)
+  (let* ((given (or (sh/getenv "ALIEN_BIN") ""))
+         (alien (cond ((not (equal given "")) given) ((sh/file-p "build/alien") "build/alien")
+                      (t (or (sh/which "alien") "alien")))))
+    (db/must-run! (cat "compile " src)
+      (append (list alien "--target" (host-target) "-O2") flags (list "--file" src "--out-obj" obj)))
+    obj))
+
+;; The words of av after mark, up to the next mark.
+(def- section ((av (list str)) (mark str)) -> (list str)
+  (cond ((null av) nil) ((equal (car av) mark) (until-mark (cdr av))) (t (section (cdr av) mark))))
+(def- until-mark ((av (list str))) -> (list str)
+  (if (or (null av) (not (null (member (car av) '("--cc" "--c" "--link"))))) nil (cons (car av) (until-mark (cdr av)))))
+
+;; The words of every line of the driver that starts with ";;; C KIND: ".
+(def- wanted ((lines (list str)) (kind str)) -> (list str)
+  (let ((pre (cat ";;; C " kind ": ")))
+    (cond ((null lines) nil)
+          ((s/starts-with (car lines) pre)
+           (append (s/split-ws (sub (car lines) (len pre) (len (car lines)))) (wanted (cdr lines) kind)))
+          (t (wanted (cdr lines) kind)))))
+
+;; TYPE.PATH for each path of each "C fields" line.
+(def- wanted-fields ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((ws (wanted (list (car lines)) "fields")))
+      (append (if (null ws) nil (under (car ws) (cdr ws))) (wanted-fields (cdr lines))))))
+(def- under ((type str) (paths (list str))) -> (list str)
+  (if (null paths) nil (cons (cat type "." (car paths)) (under type (cdr paths)))))
+
+;; Fails on a warning about the headers. The driver may define a function that they only declare as static.
+(def- check-warnings! ((cc (list str)) (flags (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd (append cc flags
+                                (list "-Wall" "-Wextra" "-Wno-unused-function" "-fsyntax-only" "-x" "c" "/dev/null")) "")))
+    (if (and (fx= (at r 0) 0) (null (warnings (s/split-lines (at r 2))))) t
+      (error (cat "the headers do not compile cleanly (rc=" (str (at r 0)) "): " (at r 2))))))
+(def- warnings ((lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((and (s/contains (car lines) "warning:")
+              (not (or (s/contains (car lines) "used but never defined")
+                       (s/contains (car lines) "has internal linkage but is not defined"))))
+         (cons (car lines) (warnings (cdr lines))))
+        (t (warnings (cdr lines)))))
+
+;; Value and size of a wanted name. Only a member has both.
+(def- fact ((x dwarf/Dwarf) (ms (map str str)) (nm str)) -> (? (pair int int))
+  (let ((dot (string-find nm "." 0)))
+    (if (fx> dot 0)
+      (let ((root (sub nm 0 dot)) (path (sub nm (fx+ dot 1) (len nm))))
+        (or (dwarf/field-of x root path) (dwarf/field-of x (cat "struct " root) path)))
+      (let ((v (macros/macro-int ms (lambda ((n str)) -> (? int) (dwarf/const-of x n)) nm))
+            (bytes (or (dwarf/size-of x nm) (dwarf/size-of x (cat "struct " nm)))))
+        (cond ((not (null v)) (cons v 0)) ((not (null bytes)) (cons 0 bytes)) (t nil))))))
+
+;; A line "NAME VALUE SIZE" for each name.
+(def- fact-lines ((x dwarf/Dwarf) (ms (map str str)) (names (list str))) -> str
+  (if (null names) ""
+    (let ((v (fact x ms (car names))))
+      (if (null v) (error (cat "the C headers have no " (car names)))
+        (cat (car names) " " (str (car v)) " " (str (cdr v)) "\n" (fact-lines x ms (cdr names)))))))
+
+;; Linker flags for the undefined signature symbols in the nm lines. Alien-S refers to one for each function that it imports,
+;; and C libraries have none.
+(def- signature-flags ((lines (list str))) -> (list str) !exec
+  (if (null lines) nil
+    (let ((i (string-find (car lines) "xa_leafsig_" 0)) (more (signature-flags (cdr lines))))
+      (if (fx< i 0) more
+        (let ((nm (s/trim (sub (car lines) i (len (car lines))))))
+             (cons (if (db/darwin?) (cat "-Wl,-U,_" nm) (cat "-Wl,--defsym=" nm "=0")) more))))))
+
+;; Links the shared library out from an Alien-S file. The compiler cannot verify one that gives C names with capitals.
+(def- build-library! ((out str) (src str) (cc (list str)) (link (list str))) -> str (!fs-ro !exec)
+  (let ((obj (alien-object! src (cat out ".o")
+               (list "--allow-static-mut"
+                     (if (s/contains (read-file src) "(link-name ") "--allow-extern-c" "--verify-ir")))))
+    (db/must-run! (cat "link " out)
+      (append cc (list "-shared" obj) link (signature-flags (s/split-lines (db/must-run! "nm" (list "nm" "-u" obj))))
+              (list "-o" out)))))
+
+;; Links the driver out, and with C flags writes OUT.facts.
+(def- build-program! ((out str) (driver str) (cc (list str)) (flags (list str)) (link (list str))) -> bool
+      (!fs !fs-ro !exec)
+  (let* ((lines (s/split-lines (read-file driver))) (globals (wanted lines "globals"))
+         (aln (alien-object! driver (cat out ".aln.o")
+                (list "--verify-ir" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" (sh/dirname driver)
+                                                             "--lib-dir" "tests/ml/c_abi_drivers")))
+         (state (alien-object! "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" (cat out ".state.o")
+                  (list "--allow-static-mut" "--verify-ir")))
+         (debug (append flags (list "-w" "-gdwarf-4" "-fno-eliminate-unused-debug-types")))
+         (c-objs (if (null flags) nil
+                   (progn (check-warnings! cc flags)
+                          (list (db/header-object! cc debug nil (append (wanted lines "functions") globals)
+                                  (cat out ".c.o")))))))
+    (db/must-run! (cat "link " out)
+      (append cc (list "-O2" aln state) c-objs link
+              (cond ((null globals) nil) ((db/darwin?) (list "-Wl,-export_dynamic")) (t (list "-Wl,--export-dynamic")))
+              (list "-o" out "-pthread" "-ldl" "-lm")))
+    (if (null flags) t
+      ;; Apple's linker leaves the debug information in the object.
+      (let ((x (dwarf/dwarf-new (dwarf/load-image (if (db/darwin?) (car c-objs) out))))
+            (ms (macros/read-macros (s/split-lines (db/must-run! "list macros"
+                                                     (append cc flags (list "-E" "-dM" "-x" "c" "/dev/null")))) (map))))
+        (write-file (cat out ".facts") (fact-lines x ms (append (wanted lines "names") (wanted-fields lines))))
+        t))))
+
+;; Either form of the command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((av (cdr (sys-argv))) (out (nth 0 av)) (src (nth 1 av)) (cc (section av "--cc")) (link (section av "--link")))
+    (if (s/ends-with src ".als") (build-library! out src cc link) (build-program! out src cc (section av "--c") link))
+    0))

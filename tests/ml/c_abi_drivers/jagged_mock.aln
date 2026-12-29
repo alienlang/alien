@@ -1,0 +1,373 @@
+;;; A stand-in for the CUDA functions behind ext/ml/rt_ffi_jagged.h, and the session that calls them. It records what it
+;;; sees, and tests/ml/ffi/m17_ffi_jagged_cabi_test.aln judges it.
+;;;
+;;; No handle or device address is a host address. All of them lie above a base, which the suite picks. Every bit of one
+;;; must come back, a kernel must come from a loaded module, and copies must stay inside a live block.
+
+(module jagged_mock
+  (import str :as s)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export jrpc-begin! jrpc-setup jrpc-set-ctx jrpc-set-cap jrpc-set-dlp jrpc-set-sm-minor jrpc-set-chg jrpc-set-fail-l
+          jrpc-set-fail-s jrpc-set-fail-a jrpc-set-off-q jrpc-set-off-k jrpc-off-q jrpc-slot jrpc-slot-gen jrpc-slot-ext
+          jrpc-slot-alloc jrpc-call jrpc-shutdown jrpc-cleanup-poisoned jrpc-stat jrpc-clear-err jrpc-log-clear
+          jrpc-log-count jrpc-log-field jrpc-log-f32 jrpc-test-bad-kernel jrpc-test-null-params jrpc-test-slot-wrap
+          jrpc-test-lost-tag jrpc-live-blocks jrpc-trace)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-strstr "strstr" ((text c-ptr) (what c-str)) -> c-ptr)
+  (extern-c dispatch "c_rt_jba_try_dispatch"
+    ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c shutdown "c_rt_jba_shutdown" ((st c-ptr)) -> void)
+  (extern-c dtype-size "c_rt_dtype_size" ((dt i32)) -> u64)
+
+  ;; ---- State: 64-bit cells, then the device blocks, then the launches ----
+
+  ;; Counters, with the numbers that jrpc-stat has for them, and the last call's empty reply and message.
+  (def- err () -> i64 0)
+  (def- loads () -> i64 1)
+  (def- unloads () -> i64 2)
+  (def- allocs () -> i64 3)
+  (def- frees () -> i64 4)
+  (def- drains () -> i64 5)
+  (def- launches () -> i64 6)
+  (def- pending () -> i64 7)
+  (def- pay-empty () -> i64 10)
+  (def- msg-given () -> i64 11)
+  ;; Lowest device address, RtState, current context and last allocation.
+  (def- base () -> i64 12)
+  (def- session () -> i64 13)
+  (def- current () -> i64 14)
+  (def- last-alloc () -> i64 15)
+  ;; What to inject: the number of the launch that fails, a failed sync and allocation, and changed source offsets.
+  (def- fail-launch () -> i64 16)
+  (def- fail-sync () -> i64 17)
+  (def- fail-alloc () -> i64 18)
+  (def- change () -> i64 19)
+  ;; Minor compute capability, launches in the log, loaded modules as bits, blocks made, and a hash of all calls.
+  (def- sm-minor () -> i64 20)
+  (def- logged () -> i64 21)
+  (def- modules () -> i64 22)
+  (def- made () -> i64 23)
+  (def- trace () -> i64 24)
+
+  ;; Address of the state. A tally is a signed word, so it holds the address less 2^63.
+  (def- state () -> int !ffi (+ (k/tally 0) 9223372036854775808))
+  ;; Cell i, unsigned.
+  (def- g ((i i64)) -> int !ffi (ffi-read-u64 (state) (fx* 8 i)))
+  (def- g! ((i i64) (v int)) -> int !ffi (progn (ffi-write-u64 (state) (fx* 8 i) v) v))
+  (def- inc! ((i i64)) -> int !ffi (g! i (+ (g i) 1)))
+  (def- on! ((i i64) (b i64)) -> int !ffi (g! i (if (fx= b 0) 0 1)))
+  (def- on? ((i i64)) -> bool !ffi (not (= (g i) 0)))
+
+  ;; Records error n of a call. The call then returns CUDA_ERROR_INVALID_VALUE.
+  (def- bad! ((n i64)) -> i64 !ffi (progn (g! (err) n) 1))
+  ;; Adds v to the hash of the calls. Handles go in without the base, so that the hash does not depend on it.
+  (def- note! ((v int)) -> int !ffi (g! (trace) (mod (+ (* (g (trace)) 1000003) v) 2305843009213693951)))
+
+  ;; ---- Handles and device memory ----
+
+  ;; Handle number n of kind kind: 1 this context, 2 another one, 3 the stream, 4 a module (0 sm_80, 1 sm_89), 5 a kernel.
+  (def- handle ((kind i64) (n i64)) -> int !ffi (+ (g (base)) (fx* kind 1048576) (fx* 16 n)))
+  (def- current? () -> bool !ffi (= (g (current)) (handle 1 0)))
+  (def- stream? ((st int)) -> bool !ffi (= st (handle 3 0)))
+  ;; Number of the loaded module m, or -1.
+  (def- module-of ((m int)) -> i64 !ffi
+    (let ((n (cond ((= m (handle 4 0)) 0) ((= m (handle 4 1)) 1) (t -1))))
+      (if (or (fx< n 0) (fx= (fxand (k/low32 (g (modules))) (fxshl 1 n)) 0)) -1 n)))
+
+  ;; Block i lies at 4096 i above the base, and block numbers are never used again. Blocks 0 and 1 are the source offsets, 2
+  ;; to 17 tensors without contents, and the others allocations.
+  (def- dev ((i int) (at int)) -> int !ffi (+ (g (base)) (* 4096 i) at))
+  ;; Host address and size of block i. The size of a freed one is 0.
+  (def- row ((i int)) -> int !ffi (+ (state) 256 (* 16 i)))
+  (def- host-of ((i int)) -> int !ffi (ffi-read-u64 (row i) 0))
+  (def- size-of ((i int)) -> int !ffi (ffi-read-u64 (row i) 8))
+  (def- block! ((i int) (host int) (n int)) -> int !ffi
+    (progn (ffi-write-u64 (row i) 0 host) (ffi-write-u64 (row i) 8 n) (dev i 0)))
+  ;; Number of the live block with the n bytes at device address p, or -1.
+  (def- block-of ((p int) (n int)) -> int !ffi
+    (let ((d (- p (g (base)))))
+      (if (or (< d 0) (>= d (* 4096 (g (made)))) (> (+ (mod d 4096) n) (size-of (/ d 4096)))) -1 (/ d 4096))))
+  ;; Host address of the n bytes at device address p, or 0.
+  (def- host-at ((p int) (n int)) -> int !ffi
+    (let* ((i (block-of p n)) (h (if (< i 0) 0 (host-of i)))) (if (= h 0) 0 (+ h (mod (- p (g (base))) 4096)))))
+
+  ;; A new block of n bytes, which nothing has written.
+  (def- new-block! ((n int)) -> int !ffi
+    (let ((i (g (made))) (h (c-malloc n)))
+      (if (or (= h 0) (>= i 64) (> n 4096)) (error "jagged_mock: out of memory or blocks") nil)
+      (inc! (made))
+      (block! i h n)))
+  (def- drop-block! ((i int)) -> int !ffi (progn (c-free (host-of i)) (block! i 0 0)))
+
+  ;; ---- CUDA functions ----
+
+  (def- on-get-context ((out int)) -> i64 !ffi (if (= out 0) (bad! 2) (progn (ffi-write-u64 out 0 (g (current))) 0)))
+  ;; Attributes 75 and 76 are the major and minor compute capability.
+  (def- on-attribute ((out int) (a i64) (_dev i64)) -> i64 !ffi
+    (note! a)
+    (if (or (= out 0) (not (or (fx= a 75) (fx= a 76)))) (bad! 3)
+      (progn (ffi-write-i32 out 0 (if (fx= a 75) 8 (k/low32 (g (sm-minor))))) 0)))
+  (def- on-load ((out int) (ptx int) (n i64) (keys int) (vals int)) -> i64 !ffi
+    (let ((m (cond ((= ptx (c/global "RT_CUDA_JAG_BMM_ATTN_SM80_PTX")) 0)
+                   ((= ptx (c/global "RT_CUDA_JAG_BMM_ATTN_SM89_PTX")) 1) (t -1))))
+      (if (or (= out 0) (not (fx= n 0)) (not (= keys 0)) (not (= vals 0)) (not (current?)) (fx< m 0)) (bad! 4)
+        (progn
+          (note! (fx+ 100 m))
+          (g! (modules) (fxor (k/low32 (g (modules))) (fxshl 1 m)))
+          (inc! (loads))
+          (ffi-write-u64 out 0 (handle 4 m))
+          0))))
+  (def- on-unload ((m int)) -> i64 !ffi
+    (let ((n (module-of m)))
+      (if (or (fx< n 0) (not (current?)) (on? (pending))) (bad! 5)
+        (progn (note! (fx+ 110 n)) (g! (modules) (- (g (modules)) (fxshl 1 n))) (inc! (unloads)) 0))))
+
+  ;; Phase of a kernel by its name: 1 forward, 2 delta, 3 dQ, 4 dK and dV, 5 dense BMM, 0 any other.
+  (def- phase-of ((nm str)) -> i64
+    (cond ((s/contains nm "_attn_fwd_") 1) ((s/contains nm "_bwd_delta_") 2) ((s/contains nm "_bwd_dq_") 3)
+          ((s/contains nm "_bwd_dkv_") 4) ((s/contains nm "_dense_bmm_") 5) (t 0)))
+  ;; A kernel handle has the phase, whether the kernel reads FP8, and the module. The PTX must declare the name.
+  (def- on-function ((out int) (m int) (name int)) -> i64 !ffi
+    (let ((n (module-of m)))
+      (if (or (= out 0) (fx< n 0) (= name 0)) (bad! 6)
+        (let* ((nm (k/cstr-at name 160))
+               (ptx (c/global (if (fx= n 0) "RT_CUDA_JAG_BMM_ATTN_SM80_PTX" "RT_CUDA_JAG_BMM_ATTN_SM89_PTX")))
+               (fp8 (if (or (s/contains nm "_e4m3_") (s/contains nm "_e5m2_")) 1 0))
+               (f (fx+ (fx* 4 (phase-of nm)) (fx+ (fx* 2 n) fp8))))
+          (if (or (fx>= (len nm) 151) (= (c-strstr ptx (cat ".entry " nm "(")) 0)) (progn (bad! 7) 500)
+            (progn (note! (fx+ 200 f)) (ffi-write-u64 out 0 (handle 5 f)) 0))))))
+
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi
+    (cond
+      ((or (= out 0) (= n 0) (on? (pending)) (not (current?))) (bad! 8))
+      ((on? (fail-alloc)) (ffi-write-u64 out 0 0) 2)
+      (t (note! (+ 300 n)) (inc! (allocs)) (ffi-write-u64 out 0 (g! (last-alloc) (new-block! n))) 0)))
+  (def- on-free ((p int)) -> i64 !ffi
+    (let ((i (block-of p 1)))
+      (if (or (< i 18) (not (= p (dev i 0))) (on? (pending)) (not (current?))) (bad! 10)
+        (progn (note! (+ 400 i)) (if (= p (g (last-alloc))) (g! (last-alloc) 0) nil) (drop-block! i) (inc! (frees)) 0))))
+  ;; Copies at once. The injected change of the source comes after that, before anything reads the copy.
+  (def- on-copy ((to int) (from int) (n int) (st int)) -> i64 !ffi
+    (let ((d (host-at to n)) (h (host-at from n)))
+      (if (or (not (stream? st)) (= d 0) (= h 0)) (bad! 11)
+        (progn
+          (note! (+ 500 (* 4096 (block-of to n)) (block-of from n)))
+          (ffi-memcpy d h n)
+          (if (and (on? (change)) (= from (dev 0 0))) (ffi-write-i32 (host-of 0) 4 -100) nil)
+          (inc! (pending))
+          0))))
+  (def- on-download ((to int) (from int) (n int)) -> i64 !ffi
+    (let ((h (host-at from n)))
+      (if (or (on? (pending)) (= to 0) (= h 0)) (bad! 12) (progn (note! (+ 600 (block-of from n))) (ffi-memcpy to h n) 0))))
+  (def- on-sync ((st int)) -> i64 !ffi
+    (if (not (stream? st)) (bad! 13) (progn (note! 700) (g! (pending) 0) (if (on? (fail-sync)) 719 0))))
+
+  ;; The runtime waits here for all its streams before it reads offsets.
+  (def on-drain ((st int) (teardown bool)) -> bool !ffi
+    (if (or teardown (not (= st (g (session)))) (on? (pending))) (progn (bad! 1) nil) (progn (inc! (drains)) t)))
+  (export-c "jrpc_drain" on-drain ((st c-ptr) (teardown bool)) -> bool)
+
+  ;; ---- Launches ----
+
+  ;; Word i of launch n: fields 0 to 27 have the numbers of jrpc-log-field, and 28 to 31 are its scales.
+  (def- log-at ((n int) (i i64)) -> int !ffi (+ (state) 1280 (* 8 (+ (* 32 n) i))))
+  (def- log! ((n int) (i i64) (v int)) -> i64 !ffi (k/w! (log-at n i) 0 v))
+  (def- log-yes! ((n int) (i i64) (yes bool)) -> i64 !ffi (log! n i (if yes 1 0)))
+  (def- log-all! ((n int) (i i64) (vs (list int))) -> bool !ffi
+    (if (null vs) t (progn (log! n i (car vs)) (log-all! n (fx+ i 1) (cdr vs)))))
+
+  ;; Argument i of a launch. args has the address of a cell for each one.
+  (def- cell ((args int) (i i64)) -> int !ffi (ffi-read-ptr args (fx* 8 i)))
+  (def- arg-ptr ((args int) (i i64)) -> int !ffi (ffi-read-ptr (cell args i) 0))
+  (def- arg-i64s! ((n int) (field i64) (args int) (i i64) (count i64)) -> bool !ffi
+    (k/times (j 0 count) (log! n (fx+ field j) (ffi-read-i64 (cell args (fx+ i j)) 0))))
+  (def- arg-mode! ((n int) (args int) (i i64)) -> i64 !ffi (log! n 9 (ffi-read-i32 (cell args i) 0)))
+  (def- arg-f32s! ((n int) (args int) (i i64) (count i64)) -> bool !ffi
+    (k/times (j 0 count) (ffi-write-f64 (log-at n (fx+ 28 j)) 0 (ffi-read-f32 (cell args (fx+ i j)) 0))))
+
+  ;; Records from field on whether argument i is a copy of source block src, and the three offsets there.
+  (def- offsets! ((n int) (field i64) (args int) (i i64) (src i64)) -> i64 !ffi
+    (let* ((p (arg-ptr args i)) (h (if (= p 0) 0 (host-at p 12))))
+      (log-yes! n field (and (not (= p 0)) (not (= p (dev src 0)))))
+      (cond ((= p 0) 0) ((= h 0) (bad! 16))
+            (t (log-all! n (fx+ field 1) (list (k/i32-at h 0) (k/i32-at h 1) (k/i32-at h 2))) 0))))
+
+  ;; Adds the first count arguments to the hash. Each must be null or lie in a live block.
+  (def- pointers! ((args int) (count i64)) -> bool !ffi
+    (k/times (i 0 count)
+      (let ((p (arg-ptr args i)))
+           (if (or (= p 0) (>= (block-of p 1) 0)) (note! (if (= p 0) 0 (- p (g (base))))) (bad! 16)))))
+
+  ;; Records the arguments of a launch of phase ph as entry n.
+  (def- arguments! ((n int) (ph i64) (a int)) -> any !ffi
+    (pointers! a (nth ph '(0 7 3 9 10 4)))
+    (case ph
+      ((1) (arg-mode! n a 14) (arg-i64s! n 10 a 7 5) (arg-f32s! n a 12 2) (offsets! n 16 a 3 0) (offsets! n 20 a 4 1))
+      ((2) (log-yes! n 24 (= (arg-ptr a 0) (c/get (slot 6) "RtSlot.dev_ptr")))
+           (log-yes! n 25 (= (arg-ptr a 2) (c/get (slot 9) "RtSlot.dev_ptr")))
+           (arg-f32s! n a 5 1))
+      ((3 4) (let ((more (fx- ph 3)))
+               (arg-mode! n a (fx+ 17 (fx* 2 more)))
+               (arg-f32s! n a (fx+ 14 more) (fx+ 3 more))
+               (log-yes! n 26 (= (arg-ptr a 4) 0))
+               (log-yes! n 27 (= (arg-ptr a 5) 0))
+               (offsets! n 16 a 6 0)
+               (offsets! n 20 a 7 1)))
+      (else (arg-i64s! n 10 a 4 4) (offsets! n 16 a 2 0))))
+
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (st int) (args int)
+                   (extra int)) -> i64 !ffi
+    (let* ((d (- f (handle 5 0))) (id (if (and (>= d 0) (< d 384) (= (mod d 16) 0)) (k/low32 (/ d 16)) 0)) (ph (fxshr id 2))
+           (n (g (logged))))
+      (cond
+        ((or (not (current?)) (not (stream? st)) (not (= extra 0)) (= args 0) (fx= id 0) (>= n 16)) (bad! 14))
+        ((or (fx< ph 1) (fx> ph 5) (fx< (module-of (handle 4 (fxand (fxshr id 1) 1))) 0)) (bad! 15))
+        (t
+          (note! (fx+ 800 id))
+          (inc! (logged))
+          (k/fill-byte! (log-at n 0) 0 256)
+          (log-all! n 0 (list ph (fxand id 1) gx gy gz bx by bz shared))
+          (arguments! n ph args)
+          (if (= (inc! (launches)) (g (fail-launch))) 1 (progn (inc! (pending)) 0))))))
+
+  ;; ---- The suite's side ----
+
+  ;; Starts over with a zeroed session, handles above at, and the offsets [0, 1, 3] and [0, 2, 2].
+  (def jrpc-begin! ((at int)) -> bool !ffi
+    (k/tally! 0 (- (k/zbuf 5376) 9223372036854775808))
+    (g! (base) at)
+    (g! (session) (c/new "RtState"))
+    (k/times (i 0 18) (block! i (if (fx< i 2) (k/buf 12) 0) (if (fx< i 2) 12 384)))
+    (g! (made) 18)
+    (jrpc-set-off-q 0 1 3)
+    (jrpc-set-off-k 0 2 2)
+    t)
+
+  ;; Turns the session into a CUDA one with the functions above.
+  (def jrpc-setup () -> int !ffi
+    (g! (current) (handle 1 0))
+    (c/fields! (g (session)) "RtState"
+      ("is_cuda" 1) ("cu.loaded" 1) ("cu.ctx" (handle 1 0)) ("cu.stream" (handle 3 0))
+      ("cu.cuCtxGetCurrent" (ffi-callback on-get-context ((out c-ptr)) -> i32))
+      ("cu.cuDeviceGetAttribute" (ffi-callback on-attribute ((out c-ptr) (a i32) (dev i32)) -> i32))
+      ("cu.cuModuleLoadDataEx" (ffi-callback on-load ((out c-ptr) (ptx c-ptr) (n u32) (keys c-ptr) (vals c-ptr)) -> i32))
+      ("cu.cuModuleGetFunction" (ffi-callback on-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32))
+      ("cu.cuModuleUnload" (ffi-callback on-unload ((m c-ptr)) -> i32))
+      ("cu.cuMemAlloc_v2" (ffi-callback on-alloc ((out c-ptr) (n u64)) -> i32))
+      ("cu.cuMemFree_v2" (ffi-callback on-free ((p u64)) -> i32))
+      ("cu.cuMemcpyDtoDAsync_v2" (ffi-callback on-copy ((to u64) (from u64) (n u64) (st c-ptr)) -> i32))
+      ("cu.cuMemcpyDtoH_v2" (ffi-callback on-download ((to c-ptr) (from u64) (n u64)) -> i32))
+      ("cu.cuStreamSynchronize" (ffi-callback on-sync ((st c-ptr)) -> i32))
+      ("cu.cuLaunchKernel"
+       (ffi-callback on-launch
+         ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (st c-ptr) (args c-ptr)
+                                (extra c-ptr)) -> i32))))
+
+  ;; Another current context, a capture, a borrowed DLPack stream, and what else the suite sets.
+  (def jrpc-set-ctx ((other i64)) -> int !ffi (g! (current) (handle (if (fx= other 0) 1 2) 0)))
+  (def jrpc-set-cap ((b i64)) -> i64 !ffi (c/put! (g (session)) "RtState.cu.is_capturing" b))
+  (def jrpc-set-dlp ((b i64)) -> i64 !ffi (c/put! (g (session)) "RtState.dlpack_stream_active" b))
+  (def jrpc-set-sm-minor ((v i64)) -> int !ffi (g! (sm-minor) v))
+  (def jrpc-set-chg ((b i64)) -> int !ffi (on! (change) b))
+  (def jrpc-set-fail-l ((n int)) -> int !ffi (g! (fail-launch) n))
+  (def jrpc-set-fail-s ((b i64)) -> int !ffi (on! (fail-sync) b))
+  (def jrpc-set-fail-a ((b i64)) -> int !ffi (on! (fail-alloc) b))
+
+  ;; The source offsets of queries and of keys.
+  (def- offsets-of! ((i i64) (vs (list i64))) -> bool !ffi
+    (k/times (j 0 3) (ffi-write-i32 (host-of i) (fx* 4 j) (nth j vs))))
+  (def jrpc-set-off-q ((a i64) (b i64) (c i64)) -> bool !ffi (offsets-of! 0 (list a b c)))
+  (def jrpc-set-off-k ((a i64) (b i64) (c i64)) -> bool !ffi (offsets-of! 1 (list a b c)))
+  (def jrpc-off-q ((i i64)) -> i64 !ffi (k/i32-at (host-of 0) i))
+
+  ;; Tensor slot i of the session.
+  (def- slot ((i i64)) -> int !ffi
+    (if (and (fx> i 0) (fx< i (c/const "RT_MAX_SLOTS"))) (c/item (c/addr (g (session)) "RtState.slots") "RtSlot" i)
+        (error "jagged_mock: bad slot")))
+
+  ;; Makes slot i a tensor of n elements of dtype dt: in the source offsets of queries (kind 1) or keys (2), or at byte bo of
+  ;; tensor block di (0). Returns -1, and changes nothing, when it does not fit there.
+  (def jrpc-slot ((i i64) (dt i64) (n int) (kind i64) (di i64) (bo i64)) -> i64 !ffi
+    (if (or (fx<= i 0) (fx>= i (c/const "RT_MAX_SLOTS")) (fx< dt 0) (< n 0) (fx< di 0) (fx>= di 16) (fx< bo 0) (fx>= bo 384)
+            (fx< kind 0) (fx> kind 2) (and (fx> kind 0) (not (fx= bo 0))))
+      -1
+      (let* ((one (dtype-size dt)) (bytes (* n one)))
+        (if (or (= one 0) (> bytes (if (fx= kind 0) (fx- 384 bo) 12))) -1
+          (progn
+            (k/fill-byte! (slot i) 0 (c/size "RtSlot"))
+            (c/fields! (slot i) "RtSlot" ("dtype" dt) ("numel" n) ("nbytes" bytes) ("alloc_bytes" bytes) ("in_use" 1)
+                       ("gen" 1) ("is_cuda" 1)
+              ("dev_ptr" (if (fx= kind 0) (dev (fx+ 2 di) bo) (dev (fx- kind 1) 0))))
+            0)))))
+  (def- slot-add! ((i i64) (field str) (d i64)) -> i64 !ffi (c/put! (slot i) field (+ (c/get (slot i) field) d)))
+  (def jrpc-slot-gen ((i i64) (d i64)) -> i64 !ffi (slot-add! i "RtSlot.gen" d))
+  (def jrpc-slot-alloc ((i i64) (d i64)) -> i64 !ffi (slot-add! i "RtSlot.alloc_bytes" d))
+  (def jrpc-slot-ext ((i i64) (b i64)) -> i64 !ffi (c/put! (slot i) "RtSlot.is_external" b))
+
+  ;; Length of the C string in the n bytes at p that were all 0xa5 before the call. An error unless it ends inside them, and
+  ;; every byte behind its end is as it was when exact is true.
+  (def- text-length ((p int) (n i64) (exact bool)) -> i64 !ffi
+    (let ((z (len (k/cstr-at p n))))
+      (k/chk! "a code or message ends inside its buffer" (and (fx< z n) (fx= (ffi-read-u8 p z) 0)))
+      (k/chk! "a code writes only its own bytes" (or (not exact) (k/filled? p 165 (fx+ z 1) n)))
+      z))
+
+  ;; Sends a request, as the daemon does: words 0 to 2 of a line are not for the handler, and stay undefined. Returns the
+  ;; result and the error code, or -2 for a line that is too long. The buffers for the reply are dirty before the call.
+  (def jrpc-call ((verb str) (args str)) -> (pair i64 str) !ffi
+    (k/scope
+      (let* ((words (s/split-ws args)) (n (fx+ 3 (len words))) (toks (k/buf (fx* 8 n)))
+             (pay (k/dirty 16 90)) (code (k/dirty 64 165)) (msg (k/dirty 256 165)))
+        (if (or (fx>= (len args) 512) (fx> n 64)) (cons -2 "")
+          (progn
+            (k/copy! pay (k/cstr "sentinel") 9)
+            (k/times (i 3 n) (k/w! toks i (k/cstr (nth (fx- i 3) words))))
+            (let ((rc (dispatch (g (session)) verb toks n pay 16 code msg 256)) (reply (k/cstr-at pay 16)))
+              (on! (pay-empty) (if (equal reply "") 1 0))
+              (k/chk! "a reply changes at most its first byte"
+                (and (equal (k/cstr-at (+ pay 1) 15) "entinel") (k/filled? pay 90 9 16)
+                     (or (fx= (ffi-read-u8 pay 0) 0) (equal reply "sentinel"))))
+              (if (fx< rc 0)
+                (progn (on! (msg-given) (text-length msg 256 nil)) (text-length code 64 t) (cons rc (k/cstr-at code 64)))
+                (progn
+                  (k/chk! "only an error writes a code or message"
+                          (and (k/filled? code 165 0 64) (k/filled? msg 165 0 256)))
+                  (g! (msg-given) 0)
+                  (cons rc "")))))))))
+
+  (def jrpc-shutdown () -> void !ffi (shutdown (g (session))))
+  ;; Frees what a poisoned session had to leave behind.
+  (def jrpc-cleanup-poisoned () -> int !ffi
+    (if (on? (last-alloc)) (progn (drop-block! (block-of (g (last-alloc)) 1)) (g! (last-alloc) 0)) 0))
+
+  ;; Number i of the session: the counters above, 8 whether it is poisoned, and 9 whether it has a jagged state.
+  (def jrpc-stat ((i i64)) -> i64 !ffi
+    (cond ((fx= i 8) (k/low32 (c/get (g (session)) "RtState.poisoned")))
+          ((fx= i 9) (if (= (c/get (g (session)) "RtState.jba_state") 0) 0 1))
+          (t (k/low32 (g i)))))
+  (def jrpc-clear-err () -> int !ffi (g! (err) 0))
+
+  ;; The log of launches: entries, one field, and one scale.
+  (def jrpc-log-clear () -> int !ffi (g! (logged) 0))
+  (def jrpc-log-count () -> i64 !ffi (k/low32 (g (logged))))
+  (def- entry-at ((n i64) (i i64)) -> int !ffi (if (< n (g (logged))) (log-at n i) (error "jagged_mock: no such launch")))
+  (def jrpc-log-field ((n i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx (entry-at n i) 0))
+  (def jrpc-log-f32 ((n i64) (i i64)) -> f64 !ffi (ffi-read-f64 (entry-at n (fx+ 28 i)) 0))
+
+  ;; Launches that must be refused: an unknown kernel, no arguments, and a stream whose top byte got lost.
+  (def- launch-one ((f int) (st int) (args int)) -> i64 !ffi (on-launch f 1 1 1 1 1 1 0 st args 0))
+  (def jrpc-test-bad-kernel () -> i64 !ffi (k/scope (launch-one 2457 (handle 3 0) (k/zbuf 8))))
+  (def jrpc-test-null-params () -> i64 !ffi (launch-one (handle 5 4) (handle 3 0) 0))
+  (def jrpc-test-lost-tag () -> i64 !ffi
+    (k/scope (launch-one (handle 5 4) (mod (handle 3 0) 72057594037927936) (k/zbuf 8))))
+  ;; A tensor whose size in bytes wraps to 0.
+  (def jrpc-test-slot-wrap () -> i64 !ffi (jrpc-slot 1 (c/const "DT_BF16") (k/imax) 0 1 2))
+
+  ;; Allocations that nobody freed, and the hash of all calls.
+  (def jrpc-live-blocks () -> i64 !ffi (live-from 18 0))
+  (def- live-from ((i int) (n i64)) -> i64 !ffi
+    (if (>= i (g (made))) n (live-from (+ i 1) (if (= (host-of i) 0) n (fx+ n 1)))))
+  (def jrpc-trace () -> int !ffi (g (trace))))

@@ -1,0 +1,37 @@
+;;; ext/ml/mock_libcuda.c finds a kernel only by the exact name behind an .entry of the module: not in a comment, not by a
+;;; part of the name, but also when comments and line ends surround the name.
+;;;
+;;; C names: CUDA_SUCCESS CUDA_ERROR_NOT_FOUND
+
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c load-module "cuModuleLoadDataEx" ((m c-ptr) (image c-ptr) (n u32) (keys c-ptr) (vals c-ptr)) -> i32)
+(extern-c get-function "cuModuleGetFunction" ((f c-ptr) (m c-ptr) (name c-str)) -> i32)
+(extern-c unload "cuModuleUnload" ((m c-ptr)) -> i32)
+
+;; A module with the kernel k_cp, and with ghost only in a comment.
+(def- image () -> str
+  (cat ".version 7.0\n.target sm_80\n// .entry ghost() { ret; }\n"
+       ".visible .entry/* comment */\n k_cp/* args */(\n  .param .u64 p\n)\n{ ret; }\n"))
+
+;; A cell for a handle, with contents that are no handle.
+(def- cell () -> int !ffi (k/dirty 8 165))
+
+;; Looks name up in module m: the status, and whether the cell got a handle.
+(def- find ((m int) (name str)) -> (list any) !ffi
+  (let* ((out (cell)) (rc (get-function out m name)))
+        (list rc (and (not (k/filled? out 165 0 8)) (not (= (ffi-read-ptr out 0) 0))))))
+
+;; The argument is the file of C facts.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (let ((ok (c/const "CUDA_SUCCESS")) (missing (list (c/const "CUDA_ERROR_NOT_FOUND") nil)) (out (cell)))
+      (x/want! ((load-module out (k/cstr (image)) 0 0 0) ok))
+      (let ((m (ffi-read-ptr out 0)))
+        (x/want! ((find m "k_cp") (list ok t)) ((find m "cp") missing) ((find m "k_c") missing) ((find m "ghost") missing)
+                 ((unload m) ok)))))
+  (print "PASS mock_entry_probe")
+  0)

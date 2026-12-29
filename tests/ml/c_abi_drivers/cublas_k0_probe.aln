@@ -1,0 +1,51 @@
+;;; With k = 0 a product is beta C, whatever alpha is, so ext/ml/mock_libcublas.c must not let a NaN alpha through. A and B
+;;; have one element each, which nothing may read past.
+;;;
+;;; C names: CUBLAS_STATUS_SUCCESS CUBLAS_OP_N CUDA_R_16F CUBLAS_COMPUTE_32F CUBLAS_GEMM_DEFAULT_TENSOR_OP
+
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c create "cublasCreate_v2" ((h c-ptr)) -> i32)
+(extern-c destroy "cublasDestroy_v2" ((h c-ptr)) -> i32)
+(extern-c sgemm "cublasSgemm_v2"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (beta c-ptr)
+   (c c-ptr) (ldc i32)) -> i32)
+(extern-c dgemm "cublasDgemm_v2"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr) (a c-ptr) (lda i32) (b c-ptr) (ldb i32) (beta c-ptr)
+   (c c-ptr) (ldc i32)) -> i32)
+(extern-c gemm-ex "cublasGemmEx"
+  ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (k i32) (alpha c-ptr) (a c-ptr) (at i32) (lda i32) (b c-ptr) (bt i32)
+   (ldb i32) (beta c-ptr)
+   (c c-ptr) (ct i32) (ldc i32) (compute i32) (algo i32)) -> i32)
+
+;; Four values of p by read.
+(def- four ((read (fn (i64) any !ffi))) -> (list any) !ffi (k/listing read 4))
+(def- floats ((p int)) -> (list any) !ffi (four (lambda ((i i64)) -> any (ffi-read-f32 p (fx* 4 i)))))
+(def- doubles ((p int)) -> (list any) !ffi (four (lambda ((i i64)) -> any (ffi-read-f64 p (fx* 8 i)))))
+(def- halves ((p int)) -> (list any) !ffi (four (lambda ((i i64)) -> any (ffi-read-u16 p (fx* 2 i)))))
+;; A block with n half-precision ones.
+(def- half-ones ((n i64)) -> int !ffi
+  (let ((p (k/buf (fx* 2 n)))) (k/times (i 0 n) (ffi-write-u16 p (fx* 2 i) (x/hx "3c00"))) p))
+
+;; The argument is the file of C facts.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (let ((ok (c/const "CUBLAS_STATUS_SUCCESS")) (op (c/const "CUBLAS_OP_N")) (half (c/const "CUDA_R_16F"))
+          (cell (k/dirty 8 165)))
+      (x/want! ((create cell) ok))
+      (let ((h (ffi-read-ptr cell 0)) (one (k/f32s '(1.0))) (one64 (k/f64s '(1.0))) (nan (k/f32s (list (k/nan))))
+            (zero (k/f32s '(0.0)))
+            (cf (k/f32s '(1.0 2.0 3.0 4.0))) (cd (k/f64s '(1.0 2.0 3.0 4.0))) (ch (half-ones 4)))
+        (x/want! ((sgemm h op op 2 2 0 nan one 2 one 1 (k/f32s '(2.0)) cf 2) ok) ((floats cf) '(2.0 4.0 6.0 8.0))
+                 ((sgemm h op op 2 2 0 nan one 2 one 1 zero cf 2) ok) ((floats cf) '(0.0 0.0 0.0 0.0))
+                 ((dgemm h op op 2 2 0 (k/f64s (list (k/nan))) one64 2 one64 1 (k/f64s '(2.0)) cd 2) ok)
+                 ((doubles cd) '(2.0 4.0 6.0 8.0))
+                 ((gemm-ex h op op 2 2 0 nan (half-ones 1) half 2 (half-ones 1) half 1 zero ch half 2
+                           (c/const "CUBLAS_COMPUTE_32F")
+                           (c/const "CUBLAS_GEMM_DEFAULT_TENSOR_OP")) ok)
+                 ((halves ch) '(0 0 0 0)) ((destroy h) ok)))))
+  (print "PASS cublas_k0_probe")
+  0)

@@ -1,0 +1,257 @@
+;;; Launches the shipped SM80 SwishLN kernels on hostile inputs next to a session of libalien_ml_rt.so: the software FP8
+;;; codecs on every pattern of the corpus, the generic BF16 kernel on addresses that are only 2-byte aligned, the kernel for
+;;; 256 columns with -7 rows, and a runtime plan that casts BF16 from a 2-byte aligned address.
+;;;
+;;;   swishln_codec_probe FACTS PTX IN E4 E5 UNALIGNED-IN UNALIGNED-OUT NEGATIVE-OUT CAST-IN CAST-OUT [--mock-verify]
+;;;
+;;; Without --mock-verify it needs a GPU, writes the five outputs and prints LIVE_CODEC_DONE with the length of the corpus,
+;;; or one [SKIP] line on a host without CUDA. With it, the library that ALIEN_ML_CUDA_LIB names is a mock, whose results
+;;; mean nothing. tests/ml/ffi/m16_swish_ln_ffi_test.aln checks the lines and the files. Any failure ends with status 1.
+;;;
+;;; C names: RtDlPtrArg RT_FFI_BF16 RT_DLPACK_RUN_NO_CGRAPH RTLD_NOW RTLD_LOCAL
+;;; C fields: RtDlPtrArg dev_ptr numel dtype flags
+
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c dl-open "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-error "dlerror" () -> c-ptr)
+(extern-c dl-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c env-text "getenv" ((name c-str)) -> c-ptr)
+(extern-c rt-create "alien_ml_ffi_gpu_create" ((backend c-str) (dev i32) (threads i32)) -> c-ptr)
+(extern-c rt-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c rt-last-error "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c rt-exec "alien_ml_ffi_exec_cmd" ((st c-ptr) (cmd c-str) (n u64) (reply c-ptr) (rn u64)) -> i64)
+(extern-c rt-stream "alien_ml_dlpack_get_stream" ((st c-ptr) (out c-ptr)) -> i32)
+(extern-c rt-run "alien_ml_dlpack_plan_run_ptrs"
+  ((st c-ptr) (plan i64) (stream u64) (n-in i32) (in c-ptr) (n-out i32) (out c-ptr) (flags u32)) -> i32)
+
+;; Fails unless ok.
+(def- need! ((what str) (ok bool)) -> bool !ffi (k/chk! (cat "[FAIL] codec probe " what) ok))
+
+;; The C string at p, or "(null)".
+(def- text-at ((p int)) -> str !ffi (if (= p 0) "(null)" (k/cstr-at p 4096)))
+
+;; Whether a session failed because this host has no CUDA. Only the start of the message says so.
+(def- no-cuda? ((msg str)) -> bool (s/starts-with msg "ERR_NO_CUDA UNAVAILABLE:"))
+
+;; ---- The CUDA driver ----
+
+;; Driver functions that the probe needs, and those that older drivers have under another name.
+(def- driver-calls () -> (list str)
+  '("cuInit" "cuDeviceGetCount" "cuDeviceGet" "cuDevicePrimaryCtxRetain" "cuCtxSetCurrent" "cuStreamCreate" "cuMemAlloc_v2"
+    "cuMemFree_v2"
+    "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuStreamSynchronize" "cuModuleLoadDataEx" "cuModuleUnload" "cuModuleGetFunction"
+    "cuLaunchKernel"))
+
+;; Address of the first of names in library lib. One must be there.
+(def- entry ((lib int) (names (list str))) -> int !ffi
+  (let ((p (dl-sym lib (car names))))
+    (cond ((not (= p 0)) p) ((null (cdr names)) (need! (cat "missing CUDA driver symbol " (car names)) nil) 0)
+          (t (entry lib (cdr names))))))
+
+;; (cu! lib "name" (parameter types) argument ...): calls a driver function, which must return CUDA_SUCCESS.
+(defmacro cu! (lib name types &rest args)
+  `(need! ,name (fx= (call-c-fn (c-fn ,types -> i32) (entry ,lib (list ,name)) ,@args) 0)))
+
+;; (cu-out! lib "name" (more parameter types) argument ...): the same for one whose first parameter gets a pointer or handle.
+(defmacro cu-out! (lib name types &rest args)
+  `(handed ,name (lambda ((out# int)) -> bool (cu! ,lib ,name ,(cons 'c-ptr types) out# ,@args))))
+
+;; Address that f stores in the cell it gets, which must not stay 0.
+(def- handed ((name str) (f (fn (int) bool !ffi))) -> int !ffi
+  (k/scope (let ((cell (k/zbuf 8))) (f cell) (need! (cat name " result") (not (= (ffi-read-ptr cell 0) 0)))
+                (ffi-read-ptr cell 0))))
+
+;; Loads the driver library, whose context is not yet current for the probe.
+(def- open-driver! ((mock bool)) -> int !ffi
+  (let* ((path (if mock (let ((p (env-text "ALIEN_ML_CUDA_LIB"))) (if (= p 0) "" (k/cstr-at p 4096))) "libcuda.so.1"))
+         (lib (if (equal path "") 0 (k/scope (dl-open (k/cstr path) (fx+ (c/const "RTLD_NOW") (c/const "RTLD_LOCAL")))))))
+    (need! (cat "dlopen failed after CUDA init: " (if (= lib 0) (text-at (dl-error)) "")) (not (= lib 0)))
+    (k/each (nm (driver-calls)) (entry lib (list nm)))
+    lib))
+
+;; Binds device 0 and returns it with a new stream.
+(def- open-stream! ((lib int)) -> (pair i64 int) !ffi
+  (k/scope
+    (let ((count (k/i32s '(0))) (dev (k/i32s '(-1))))
+      (cu! lib "cuInit" (u32) 0)
+      (cu! lib "cuDeviceGetCount" (c-ptr) count)
+      (need! "device count" (fx> (k/i32-at count 0) 0))
+      (cu! lib "cuDeviceGet" (c-ptr i32) dev 0)
+      (cu! lib "cuCtxSetCurrent" (c-ptr) (cu-out! lib "cuDevicePrimaryCtxRetain" (i32) (k/i32-at dev 0)))
+      (cons (k/i32-at dev 0) (cu-out! lib "cuStreamCreate" (u32) 0)))))
+
+;; New device memory of n bytes, and a copy of the host bytes text to it.
+(def- alloc! ((lib int) (n i64)) -> int !ffi (cu-out! lib "cuMemAlloc_v2" (u64) n))
+(def- upload! ((lib int) (to int) (text str)) -> bool !ffi
+  (k/scope (cu! lib "cuMemcpyHtoD_v2" (u64 c-ptr u64) to (k/bytes-of text) (len text))))
+
+;; The n device bytes at p. The host buffer is dirty before the copy.
+(def- download! ((lib int) (p int) (n i64)) -> str !ffi
+  (k/scope
+    (let ((h (k/dirty n 90)))
+      (cu! lib "cuMemcpyDtoH_v2" (c-ptr u64 u64) h p n)
+      (ffi-read-str h n))))
+
+;; Launches kernel f on gx blocks of 256 threads. args are the addresses of its arguments.
+(def- launch! ((lib int) (what str) (f int) (gx i64) (stream int) (args (list int))) -> bool !ffi
+  (need! (cat what " launch failed")
+    (fx= (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry lib '("cuLaunchKernel"))
+           f gx 1 1 256 1 1 0 stream (k/i64s args) 0)
+         0)))
+
+;; Each argument in a cell of exactly its size.
+(def- word ((v int)) -> int !ffi (k/i64s (list v)))
+(def- int32 ((v i64)) -> int !ffi (k/i32s (list v)))
+(def- float ((v f64)) -> int !ffi (k/f32s (list v)))
+
+;; n times the byte pair of the BF16 value bits.
+(def- halves ((bits i64) (n i64)) -> str (halves-into (strbuf-new (fx* 2 n)) bits n))
+(def- halves-into ((sb !strbuf) (bits i64) (n i64)) -> str
+  (if (fx= n 0) (strbuf-to-str sb)
+      (halves-into (strbuf-push-byte! (strbuf-push-byte! sb (fxand bits 255)) (fxshr bits 8)) bits (fx- n 1))))
+
+;; ---- The kernels ----
+
+;; Device blocks: the corpus and its two outputs, input and output 2 bytes behind a word boundary, the output for -7 rows, and
+;; both sides of the cast.
+(struct Blocks (in int) (e4 int) (e5 int) (xu int) (yu int) (neg int) (cast-in int) (cast-out int))
+
+;; Allocates all, then fills all but e4 and e5: outputs with BF16 9.0, 3.0 and NaN.
+(def- make-blocks! ((lib int) (corpus str) (unaligned str) (cast str)) -> Blocks !ffi
+  (let* ((n (fx/ (len corpus) 4)) (in (alloc! lib (len corpus))) (e4 (alloc! lib n)) (e5 (alloc! lib n))
+         (xu (alloc! lib 2050)) (yu (alloc! lib 2052))
+         (neg (alloc! lib 512)) (ci (alloc! lib 1026)) (co (alloc! lib 1024)))
+    (upload! lib in corpus)
+    (upload! lib xu unaligned)
+    (upload! lib yu (halves (x/hx "4110") 1026))
+    (upload! lib neg (halves (x/hx "4040") 256))
+    (upload! lib ci cast)
+    (upload! lib co (halves (x/hx "7fc0") 512))
+    (make-blocks in e4 e5 xu yu neg ci co)))
+
+;; Whether p is 2 bytes behind a multiple of 4.
+(def- off-by-2? ((p int)) -> bool (= (mod p 4) 2))
+
+;; Arguments of a SwishLN kernel: x, four null tensors, y, five more, then rows, columns if it takes them, and scalars.
+(def- swishln-args ((from int) (to int) (counts (list int))) -> (list int) !ffi
+  (let ((z (word 0)))
+    (append (list (word from) z z z z (word to) z z z z z)
+            (k/listing (lambda ((i i64)) -> any (word (nth i counts))) (len counts))
+            (list (float 1.0e-5) (float 1.0) (int32 0) (int32 0)))))
+
+;; The three kernels of module m: the codecs, SwishLN for any width, and SwishLN for 256 columns.
+(def- kernels-in ((lib int) (m int)) -> (list int) !ffi
+  (k/listing
+    (lambda ((i i64)) -> any
+      (cu-out! lib "cuModuleGetFunction" (c-ptr c-str) m
+        (nth i '("probe_sw_fp8" "alien_swishln_fwd_bf16_generic_sm_80" "alien_swishln_fwd_bf16_d256_sm_80"))))
+    3))
+
+;; Launches the kernels fs.
+(def- launch-all! ((lib int) (fs (list int)) (stream int) (b Blocks) (n i64)) -> bool !ffi
+  (k/scope
+    (let ((from (+ (blocks-xu b) 2)) (to (+ (blocks-yu b) 2)))
+      (launch! lib "codec" (nth 0 fs) (fx/ (fx+ n 255) 256) stream
+               (list (word (blocks-in b)) (word (blocks-e4 b)) (word (blocks-e5 b)) (word n)))
+      (need! "expected 2B alignment" (and (off-by-2? from) (off-by-2? to)))
+      (launch! lib "raw generic" (nth 1 fs) 4 stream (swishln-args from to '(4 256)))
+      (launch! lib "raw neg-M" (nth 2 fs) 1 stream (swishln-args from (blocks-neg b) '(-7))))))
+
+;; Sends cmd to the session and returns the reply, whose length must be what the call returned. The buffer is dirty before.
+(def- command! ((st int) (cmd str)) -> str !ffi
+  (k/scope
+    (let* ((reply (k/dirty 256 165)) (n (rt-exec st cmd (len cmd) reply 256)))
+      (need! (cat "command failed: " cmd) (and (> n 0) (< n 256)))
+      (let ((text (k/cstr-at reply 256)))
+        (need! (cat "reply without its length: " text) (and (= (len text) n) (fx= (ffi-read-u8 reply (len text)) 0)))
+        text))))
+
+;; Number of the plan in the reply "OK 1 <plan>".
+(def- plan-of ((reply str)) -> i64 !ffi
+  (let* ((ws (s/split-ws reply)) (v (if (fx>= (len ws) 3) (s/parse-int-strict (nth 2 ws)) nil)))
+    (need! (cat "cast plan create failed: " reply)
+           (and (fx>= (len ws) 3) (equal (nth 0 ws) "OK") (equal (nth 1 ws) "1") (fixnump v) (fx>= v 0)))
+    v))
+
+;; A tensor of 512 BF16 values at p that the caller owns.
+(def- tensor ((p int)) -> int !ffi
+  (c/fields! (c/new "RtDlPtrArg") "RtDlPtrArg" ("dev_ptr" p) ("numel" 512) ("dtype" (c/const "RT_FFI_BF16")) ("flags" 0)))
+
+;; Casts 512 values from 2 bytes behind the start of their block with a runtime plan. Returns the plan and its stream.
+(def- run-cast! ((st int) (b Blocks)) -> (pair i64 int) !ffi
+  (k/scope
+    (let* ((plan (plan-of (command! st "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;CAST bf16 p:0")))
+           (cell (k/dirty 8 165))
+           (_s (need! "plan stream" (fx= (rt-stream st cell) 0))) (stream (ffi-read-ptr cell 0))
+           (from (+ (blocks-cast-in b) 2)))
+      (need! "unaligned cast address" (off-by-2? from))
+      (let ((rc (rt-run st plan stream 1 (tensor from) 1 (tensor (blocks-cast-out b)) (c/const "RT_DLPACK_RUN_NO_CGRAPH"))))
+        (need! (cat "unaligned 2B BF16 CAST plan run failed: " (if (fx= rc 0) "" (text-at (rt-last-error)))) (fx= rc 0)))
+      (cons plan stream))))
+
+;; Waits for both streams, downloads every output, and then writes the files.
+(def- save-outputs! ((lib int) (streams (list int)) (b Blocks) (n i64) (paths (list str))) -> bool (!io !fs !ffi)
+  (k/each (q streams) (cu! lib "cuStreamSynchronize" (c-ptr) q))
+  (let* ((e4 (download! lib (blocks-e4 b) n)) (e5 (download! lib (blocks-e5 b) n)) (yu (download! lib (blocks-yu b) 2052))
+         (neg (download! lib (blocks-neg b) 512)) (co (download! lib (blocks-cast-out b) 1024)))
+    (write-file (nth 4 paths) e4)
+    (write-file (nth 5 paths) e5)
+    (write-file (nth 7 paths) yu)
+    (write-file (nth 8 paths) neg)
+    (write-file (nth 10 paths) co)
+    (print (cat "LIVE_CODEC_DONE " (str n)))
+    t))
+
+;; Runs everything in session st.
+(def- probe! ((st int) (mock bool) (paths (list str)) (ptx str) (corpus str) (unaligned str) (cast str)) -> bool
+      (!io !fs !ffi)
+  (let* ((lib (open-driver! mock)) (opened (open-stream! lib)) (stream (cdr opened)) (n (fx/ (len corpus) 4))
+         (m (k/scope (cu-out! lib "cuModuleLoadDataEx" (c-ptr u32 c-ptr c-ptr) (k/cstr ptx) 0 0 0))) (fs (kernels-in lib m))
+         (b (make-blocks! lib corpus unaligned cast)))
+    (launch-all! lib fs stream b n)
+    (let ((plan (run-cast! st b)))
+      (if mock
+        (print (cat "[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only "
+                    "(Alien oracle self-checked, no GPU numeric comparison)"))
+        (save-outputs! lib (list stream (cdr plan)) b n paths))
+      (command! st (cat "PLAN_FREE " (str (car plan)))))
+    (k/each (p (list (blocks-cast-out b) (blocks-cast-in b) (blocks-neg b) (blocks-yu b) (blocks-xu b) (blocks-e5 b)
+                     (blocks-e4 b) (blocks-in b)))
+      (cu! lib "cuMemFree_v2" (u64) p))
+    (cu! lib "cuModuleUnload" (c-ptr) m)
+    (need! "cuStreamDestroy"
+           (fx= (call-c-fn (c-fn (c-ptr) -> i32) (entry lib '("cuStreamDestroy_v2" "cuStreamDestroy")) stream) 0))
+    (need! "cuDevicePrimaryCtxRelease"
+      (fx= (call-c-fn (c-fn (i32) -> i32) (entry lib '("cuDevicePrimaryCtxRelease_v2" "cuDevicePrimaryCtxRelease"))
+                      (car opened)) 0))
+    (need! "session destroy" (fx= (rt-destroy st) 0))
+    (need! "dlclose" (fx= (dl-close lib) 0))))
+
+;; Reads the inputs, opens the session, and runs the probe unless this host has no CUDA.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
+  (need! "self-check of the CUDA message"
+    (and (no-cuda? "ERR_NO_CUDA UNAVAILABLE: missing")
+         (not (no-cuda? "ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1"))))
+  (let* ((av (sys-argv)) (n (len av)) (_n (need! "usage: FACTS, nine paths, [--mock-verify]" (fx>= n 11)))
+         (mock (and (fx> n 11) (equal (nth 11 av) "--mock-verify"))) (paths av)
+         (ptx (read-file (nth 2 paths))) (corpus (read-file (nth 3 paths))) (unaligned (read-file (nth 6 paths)))
+         (cast (read-file (nth 9 paths))))
+    (need! "invalid SM80 codec PTX or corpus input"
+      (and (s/contains ptx "probe_sw_fp8") (s/contains ptx "alien_swishln_fwd_bf16_generic_sm_80") (fx> (len corpus) 0)
+           (fx= (fxmod (len corpus) 4) 0)
+           (fx= (len unaligned) 2050) (fx= (len cast) 1026)))
+    (k/scope
+      (c/load-facts! (nth 1 paths))
+      (let* ((st (rt-create "cuda" 0 1)) (why (if (= st 0) (text-at (rt-last-error)) "")))
+        (if (and (= st 0) (not mock) (no-cuda? why))
+          (print "[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable")
+          (progn
+            (need! (cat "CUDA init failed (not unavailable): " why) (not (= st 0)))
+            (probe! st mock paths ptx corpus unaligned cast)))))
+    (need! "left host blocks" (fx= (k/live-blocks) 0))
+    0))

@@ -9,6 +9,7 @@
 (import fs_safe :as fs-safe)
 (import str :as s)
 (import testkit :as tk)
+(import valgrind_support :as vgs)
 (import ml.runtime_build :as rt-build)
 (import ml_ffi_test_helpers :only (count-occ))
 (import ml_ffi_effect_helpers :only (prepend-ld))
@@ -275,184 +276,6 @@
                  (fx>= (string-find mod "alien_swishln_fwd_bf16_d256_sm_80" 0) 0)
                  (fx>= eidx 0)))
     (cat mod "\n" (sub ppt eidx (len ppt)))))
-
-;; C11 probe header + CUDA context setup (reuses production alien_ml_ffi_gpu_create classification).
-(def- swishln-codec-probe-src-1 () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <dlfcn.h>"
-      "#include <stdbool.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include \"rt_device_abi.h\""
-      "#include \"rt_ffi_api.h\""
-      "#include \"rt_dlpack.h\""
-      "static bool is_err_no_cuda(const char *err) {"
-      "  return err != NULL && strncmp(err, \"ERR_NO_CUDA UNAVAILABLE:\", 24) == 0;"
-      "}"
-      "static unsigned char *read_bin_file(const char *path, size_t *out_sz) {"
-      "  FILE *f = fopen(path, \"rb\"); if (!f) return NULL;"
-      "  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }"
-      "  long sz = ftell(f); if (sz <= 0) { fclose(f); return NULL; }"
-      "  rewind(f); unsigned char *buf = (unsigned char *)malloc((size_t)sz + 1); if (!buf) { fclose(f); return NULL; }"
-      "  if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }"
-      "  buf[sz] = 0; fclose(f); if (out_sz) *out_sz = (size_t)sz; return buf;"
-      "}"
-      "static bool write_bin_file(const char *path, const void *buf, size_t sz) {"
-      "  FILE *f = fopen(path, \"wb\"); if (!f) return false;"
-      "  bool ok = (fwrite(buf, 1, sz, f) == sz);"
-      "  if (fclose(f) != 0) ok = false;"
-      "  return ok;"
-      "}"
-      "int main(int argc, char **argv) {"
-      "  if (!is_err_no_cuda(\"ERR_NO_CUDA UNAVAILABLE: missing\") ||"
-      "      is_err_no_cuda(\"ERR_CUDA_INIT_FAIL: /tmp/ERR_NO_CUDA/libcuda.so.1\")) {"
-      "    fprintf(stderr, \"[FAIL] is_err_no_cuda self-check failed\\n\"); return 1;"
-      "  }"
-      "  if (argc < 10) { fprintf(stderr, \"usage: probe <ptx> <in> <e4> <e5> <un_in> <un_out> <negm_out> <cast_in> <cast_out> [--mock-verify]\\n\"); return 1; }"
-      "  bool mock_mode = (argc >= 11 && strcmp(argv[10], \"--mock-verify\") == 0);"
-      "  size_t ptx_sz = 0, in_sz = 0, un_sz = 0, cast_sz = 0;"
-      "  char *ptx = (char *)read_bin_file(argv[1], &ptx_sz);"
-      "  unsigned char *hin = read_bin_file(argv[2], &in_sz);"
-      "  unsigned char *hun = read_bin_file(argv[5], &un_sz);"
-      "  unsigned char *hcast = read_bin_file(argv[8], &cast_sz);"
-      "  if (!ptx || !strstr(ptx, \"probe_sw_fp8\") || !strstr(ptx, \"alien_swishln_fwd_bf16_generic_sm_80\") ||"
-      "      !hin || (in_sz % 4) != 0 || !hun || un_sz != 2050 || !hcast || cast_sz != 1026) {"
-      "    fprintf(stderr, \"[FAIL] invalid SM80 codec PTX or corpus input\\n\"); free(hcast); free(hun); free(hin); free(ptx); return 1;"
-      "  }"
-      "  int64_t N = (int64_t)(in_sz / 4);"
-      "  RtFfiState *st = alien_ml_ffi_gpu_create(\"cuda\", 0, 1);"
-      "  if (!st) {"
-      "    const char *err = alien_ml_ffi_last_error();"
-      "    free(hcast); free(hun); free(hin); free(ptx);"
-      "    if (!mock_mode && is_err_no_cuda(err)) {"
-      "      printf(\"[SKIP] live GPU SwishLN SM80 FP8 codec probe: CUDA unavailable\\n\"); return 0;"
-      "    }"
-      "    fprintf(stderr, \"[FAIL] codec probe CUDA init failed (not unavailable): %s\\n\", err ? err : \"(null)\"); return 1;"
-      "  }"
-      "  const char *cu_path = mock_mode ? getenv(\"ALIEN_ML_CUDA_LIB\") : \"libcuda.so.1\";"
-      "  void *dl = (cu_path && cu_path[0]) ? dlopen(cu_path, RTLD_NOW | RTLD_LOCAL) : NULL;"
-      "  if (!dl) {"
-      "    const char *de = dlerror();"
-      "    fprintf(stderr, \"[FAIL] codec probe dlopen failed after CUDA init: %s\\n\", de ? de : \"(null)\");"
-      "    (void)alien_ml_ffi_destroy(st); free(hcast); free(hun); free(hin); free(ptx); return 1;"
-      "  }"
-      "  typedef CUresult (*FnInit)(unsigned int); typedef CUresult (*FnCnt)(int *);"
-      "  typedef CUresult (*FnDev)(CUdevice *, int); typedef CUresult (*FnRet)(CUcontext *, CUdevice);"
-      "  typedef CUresult (*FnSet)(CUcontext); typedef CUresult (*FnRel)(CUdevice);"
-      "  typedef CUresult (*FnSC)(CUstream *, unsigned int); typedef CUresult (*FnSD)(CUstream);"
-      "  FnInit fn_init = (FnInit)dlsym(dl, \"cuInit\"); FnCnt fn_cnt = (FnCnt)dlsym(dl, \"cuDeviceGetCount\");"
-      "  FnDev fn_dev = (FnDev)dlsym(dl, \"cuDeviceGet\"); FnRet fn_ret = (FnRet)dlsym(dl, \"cuDevicePrimaryCtxRetain\");"
-      "  FnSet fn_set = (FnSet)dlsym(dl, \"cuCtxSetCurrent\"); FnRel fn_rel = (FnRel)dlsym(dl, \"cuDevicePrimaryCtxRelease_v2\");"
-      "  if (!fn_rel) fn_rel = (FnRel)dlsym(dl, \"cuDevicePrimaryCtxRelease\");"
-      "  FnSC fn_sc = (FnSC)dlsym(dl, \"cuStreamCreate\"); FnSD fn_sd = (FnSD)dlsym(dl, \"cuStreamDestroy_v2\");"
-      "  if (!fn_sd) fn_sd = (FnSD)dlsym(dl, \"cuStreamDestroy\");"
-      "  int cnt = 0; CUdevice dev = 0; CUcontext ctx = NULL; CUstream stream = NULL;"
-      "  if (!fn_init || !fn_cnt || !fn_dev || !fn_ret || !fn_set || !fn_rel || !fn_sc || !fn_sd) {"
-      "    fprintf(stderr, \"[FAIL] codec probe missing CUDA driver symbols\\n\"); (void)alien_ml_ffi_destroy(st); free(hcast); free(hun); free(hin); free(ptx); dlclose(dl); return 1;"
-      "  }"
-      "  if (fn_init(0) != 0 || fn_cnt(&cnt) != 0 || cnt <= 0 || fn_dev(&dev, 0) != 0 || fn_ret(&ctx, dev) != 0 || fn_set(ctx) != 0 || fn_sc(&stream, 0) != 0) {"
-      "    fprintf(stderr, \"[FAIL] codec probe ctx/stream init failed\\n\"); (void)alien_ml_ffi_destroy(st); free(hcast); free(hun); free(hin); free(ptx); dlclose(dl); return 1;"
-      "  }")
-    "\n"))
-
-;; C11 probe kernel launches: SM80 FP8 codecs + 2B-aligned generic BF16 canary + M=-7 sentinel + 2B-offset BF16 CAST plan.
-(def- swishln-codec-probe-src-2 () -> str
-  (string-join
-    (list
-      "  typedef CUresult (*FnAlloc)(CUdeviceptr *, size_t); typedef CUresult (*FnFree)(CUdeviceptr);"
-      "  typedef CUresult (*FnH2D)(CUdeviceptr, const void *, size_t); typedef CUresult (*FnD2H)(void *, CUdeviceptr, size_t);"
-      "  typedef CUresult (*FnSync)(CUstream); typedef CUresult (*FnLoad)(CUmodule *, const void *, unsigned int, CUjit_option *, void **);"
-      "  typedef CUresult (*FnUnload)(CUmodule); typedef CUresult (*FnGetFn)(CUfunction *, CUmodule, const char *);"
-      "  typedef CUresult (*FnLaunch)(CUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, CUstream, void **, void **);"
-      "  FnAlloc fn_al = (FnAlloc)dlsym(dl, \"cuMemAlloc_v2\"); FnFree fn_fr = (FnFree)dlsym(dl, \"cuMemFree_v2\");"
-      "  FnH2D fn_h2d = (FnH2D)dlsym(dl, \"cuMemcpyHtoD_v2\"); FnD2H fn_d2h = (FnD2H)dlsym(dl, \"cuMemcpyDtoH_v2\");"
-      "  FnSync fn_sy = (FnSync)dlsym(dl, \"cuStreamSynchronize\"); FnLoad fn_ld = (FnLoad)dlsym(dl, \"cuModuleLoadDataEx\");"
-      "  FnUnload fn_ul = (FnUnload)dlsym(dl, \"cuModuleUnload\"); FnGetFn fn_gf = (FnGetFn)dlsym(dl, \"cuModuleGetFunction\");"
-      "  FnLaunch fn_lk = (FnLaunch)dlsym(dl, \"cuLaunchKernel\");"
-      "  uint8_t *he4 = (uint8_t *)calloc((size_t)N, 1), *he5 = (uint8_t *)calloc((size_t)N, 1);"
-      "  uint16_t hun_out[1026], hnegm[256], hcast_out[512];"
-      "  for (int i = 0; i < 1026; ++i) hun_out[i] = 0x4110u; /* BF16 9.0 sentinel */"
-      "  for (int i = 0; i < 256; ++i) hnegm[i] = 0x4040u; /* BF16 3.0 sentinel */"
-      "  for (int i = 0; i < 512; ++i) hcast_out[i] = 0x7FC0u; /* BF16 NaN pre-seed */"
-      "  CUmodule mod = NULL; CUfunction fn = NULL, fn_gen = NULL, fn_fast = NULL;"
-      "  CUdeviceptr din = 0, de4 = 0, de5 = 0, dxu = 0, dyu = 0, dneg = 0, dcin = 0, dcout = 0; int rc = 1;"
-      "  int64_t cast_pid = -1;"
-      "  if (!he4 || !he5 || !fn_al || !fn_fr || !fn_h2d || !fn_d2h || !fn_sy || !fn_ld || !fn_ul || !fn_gf || !fn_lk) goto done;"
-      "  if (fn_ld(&mod, ptx, 0, NULL, NULL) != 0 || fn_gf(&fn, mod, \"probe_sw_fp8\") != 0 ||"
-      "      fn_gf(&fn_gen, mod, \"alien_swishln_fwd_bf16_generic_sm_80\") != 0 ||"
-      "      fn_gf(&fn_fast, mod, \"alien_swishln_fwd_bf16_d256_sm_80\") != 0) {"
-      "    fprintf(stderr, \"[FAIL] codec probe PTX load/getfn failed\\n\"); goto done;"
-      "  }"
-      "  if (fn_al(&din, in_sz) || fn_al(&de4, (size_t)N) || fn_al(&de5, (size_t)N) ||"
-      "      fn_al(&dxu, 2050) || fn_al(&dyu, 2052) || fn_al(&dneg, 512) || fn_al(&dcin, 1026) || fn_al(&dcout, 1024)) {"
-      "    fprintf(stderr, \"[FAIL] codec probe alloc failed\\n\"); goto done;"
-      "  }"
-      "  if (fn_h2d(din, hin, in_sz) != 0 || fn_h2d(dxu, hun, 2050) != 0 ||"
-      "      fn_h2d(dyu, hun_out, 2052) != 0 || fn_h2d(dneg, hnegm, 512) != 0 ||"
-      "      fn_h2d(dcin, hcast, 1026) != 0 || fn_h2d(dcout, hcast_out, 1024) != 0) {"
-      "    fprintf(stderr, \"[FAIL] codec probe H2D failed\\n\"); goto done;"
-      "  }"
-      "  int64_t n_arg = N; void *params[4] = { &din, &de4, &de5, &n_arg };"
-      "  if (fn_lk(fn, (unsigned int)((N + 255) / 256), 1, 1, 256, 1, 1, 0, stream, params, NULL) != 0) {"
-      "    fprintf(stderr, \"[FAIL] codec probe launch failed\\n\"); goto done;"
-      "  }"
-      "  uint64_t z0 = 0, pxu = (uint64_t)dxu + 2ULL, pyu = (uint64_t)dyu + 2ULL, pneg = (uint64_t)dneg;"
-      "  if ((pxu & 3ULL) != 2ULL || (pyu & 3ULL) != 2ULL) { fprintf(stderr, \"[FAIL] expected 2B alignment\\n\"); goto done; }"
-      "  int64_t m4 = 4, d256 = 256, mneg = -7; float eps = 1e-5f, inv1 = 1.0f; int32_t mode0 = 0, wbf0 = 0;"
-      "  void *gp[17] = { &pxu, &z0, &z0, &z0, &z0, &pyu, &z0, &z0, &z0, &z0, &z0, &m4, &d256, &eps, &inv1, &mode0, &wbf0 };"
-      "  void *fp[16] = { &pxu, &z0, &z0, &z0, &z0, &pneg, &z0, &z0, &z0, &z0, &z0, &mneg, &eps, &inv1, &mode0, &wbf0 };"
-      "  if (fn_lk(fn_gen, 4, 1, 1, 256, 1, 1, 0, stream, gp, NULL) != 0 ||"
-      "      fn_lk(fn_fast, 1, 1, 1, 256, 1, 1, 0, stream, fp, NULL) != 0) {"
-      "    fprintf(stderr, \"[FAIL] raw generic/neg-M launch failed\\n\"); goto done;"
-      "  }"
-      "  const char *pcmd = \"PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;CAST bf16 p:0\";"
-      "  char resp[256] = {0}; uint64_t cstream = 0; long long tmp_pid = -1;"
-      "  if (alien_ml_ffi_exec_cmd(st, pcmd, strlen(pcmd), resp, sizeof(resp)) <= 0 ||"
-      "      sscanf(resp, \"OK 1 %lld\", &tmp_pid) != 1 || tmp_pid < 0 ||"
-      "      alien_ml_dlpack_get_stream(st, &cstream) != 0) {"
-      "    fprintf(stderr, \"[FAIL] cast plan create/stream failed: %s\\n\", resp); goto done;"
-      "  }"
-      "  cast_pid = (int64_t)tmp_pid;"
-      "  RtDlPtrArg cin_a = { (uint64_t)dcin + 2ULL, 512, RT_FFI_BF16, 0u };"
-      "  RtDlPtrArg cout_a = { (uint64_t)dcout, 512, RT_FFI_BF16, 0u };"
-      "  if ((cin_a.dev_ptr & 3ULL) != 2ULL ||"
-      "      alien_ml_dlpack_plan_run_ptrs(st, cast_pid, cstream, 1, &cin_a, 1, &cout_a, RT_DLPACK_RUN_NO_CGRAPH) != 0) {"
-      "    fprintf(stderr, \"[FAIL] unaligned 2B BF16 CAST plan run failed: %s\\n\", alien_ml_ffi_last_error()); goto done;"
-      "  }"
-      "  if (!mock_mode) {"
-      "    if (fn_sy(stream) != 0 || fn_sy((CUstream)(uintptr_t)cstream) != 0 ||"
-      "        fn_d2h(he4, de4, (size_t)N) != 0 || fn_d2h(he5, de5, (size_t)N) != 0 ||"
-      "        fn_d2h(hun_out, dyu, 2052) != 0 || fn_d2h(hnegm, dneg, 512) != 0 || fn_d2h(hcast_out, dcout, 1024) != 0) {"
-      "      fprintf(stderr, \"[FAIL] codec probe sync/D2H failed\\n\"); goto done;"
-      "    }"
-      "    if (!write_bin_file(argv[3], he4, (size_t)N) || !write_bin_file(argv[4], he5, (size_t)N) ||"
-      "        !write_bin_file(argv[6], hun_out, 2052) || !write_bin_file(argv[7], hnegm, 512) ||"
-      "        !write_bin_file(argv[9], hcast_out, 1024)) {"
-      "      fprintf(stderr, \"[FAIL] codec probe write output failed\\n\"); goto done;"
-      "    }"
-      "    printf(\"LIVE_CODEC_DONE %lld\\n\", (long long)N);"
-      "  } else {"
-      "    printf(\"[PASS] mock SwishLN SM80 software FP8 codec + raw unaligned/neg-M + 2B BF16 CAST launch-only (Alien oracle self-checked, no GPU numeric comparison)\\n\");"
-      "  }"
-      "  rc = 0;"
-      "done:"
-      "  if (cast_pid >= 0) { char fcmd[64]; snprintf(fcmd, sizeof(fcmd), \"PLAN_FREE %lld\", (long long)cast_pid); (void)alien_ml_ffi_exec_cmd(st, fcmd, strlen(fcmd), resp, sizeof(resp)); }"
-      "  if (dcout) { fn_fr(dcout); } if (dcin) { fn_fr(dcin); }"
-      "  if (dneg) { fn_fr(dneg); } if (dyu) { fn_fr(dyu); } if (dxu) { fn_fr(dxu); }"
-      "  if (de5) { fn_fr(de5); } if (de4) { fn_fr(de4); } if (din) { fn_fr(din); }"
-      "  if (mod) { fn_ul(mod); }"
-      "  fn_sd(stream); fn_rel(dev); (void)alien_ml_ffi_destroy(st); free(he5); free(he4); free(hcast); free(hun); free(hin); free(ptx); dlclose(dl);"
-      "  return rc;"
-      "}")
-    "\n"))
-
-;; Assembles the complete C11 swishln-codec probe source.
-(def- swishln-codec-probe-source () -> str
-  (cat (swishln-codec-probe-src-1) "\n" (swishln-codec-probe-src-2) "\n"))
 
 ;; Encodes a 32-bit IEEE binary32 bit pattern into exact IEEE RNE satfinite E4M3FN (matching _sw_f32_to_e4m3).
 (def- ref-f32-bits-to-e4m3 ((u i64)) -> i64 (f32-bits-to-f8 u 3 7 8 126 nil))
@@ -732,7 +555,7 @@
                              (un-in str) (un-out str) (nm-out str) (cs-in str) (cs-out str) (ld str)) -> bool (!io !fs-ro !exec !try)
   (let* ((argv (list "/usr/bin/env" (cat "LD_LIBRARY_PATH=" ld)
                      "ALIEN_ML_ALLOW_MOCK=" "ALIEN_ML_CUDA_LIB="
-                     cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out))
+                     cbin (cat cbin ".facts") ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out))
          (r (sh/exec-cmd argv ""))
          (rc (at r 0))
          (out (str (at r 1)))
@@ -760,6 +583,81 @@
             (print "[FAIL] live GPU SM80 codec probe failed fail-closed verification (missing marker/files or byte mismatch)")
             (if (fx> (len out) 0) (print (cat "  [out] " (s/trim out))) nil)
             nil))))))
+
+;; Builds program or library out from src with tests/ml/c_abi_drivers/build_driver.aln. c-args are its --c flags, or nothing.
+(def- build-with-driver! ((label str) (out str) (src str) (cc str) (c-args (list str)) (link (list str))) -> bool
+      (!io !exec)
+  (run-step! label
+             (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "--lib-dir"
+                           "tests/ml/ffi"
+                           "tests/ml/c_abi_drivers/build_driver.aln" out src "--cc" cc)
+                     c-args (list "--link") link)
+             nil nil))
+
+;; Every fourth byte of bs from i on.
+(def- every-fourth ((sb !strbuf) (bs str) (i i64)) -> str
+  (if (fx>= i (len bs)) (strbuf-to-str sb) (every-fourth (strbuf-push-byte! sb (byte bs i)) bs (fx+ i 4))))
+
+;; The five outputs of the codec probe on tests/ml/c_abi_drivers/strict_libcuda.als, whose kernels copy bytes: E4M3 and E5M2 get
+;; bytes 3 and 2 of each input word, the raw output its input between the 9.0 sentinels, and the plan casts as a GPU does.
+(def- stand-in-outputs ((corpus str) (unaligned str)) -> (list str)
+  (let ((nine (strbuf-to-str (push-bf16-word-loop (strbuf-new 2) 16 65 1))) (n (fx/ (len corpus) 4)))
+    (list (every-fourth (strbuf-new n) corpus 3) (every-fourth (strbuf-new n) corpus 2)
+          (cat nine (sub unaligned 2 2050) nine)
+          (build-negm-sentinel) (build-bf16-cast-want))))
+
+;; Whether the files hold the texts.
+(def- files-hold? ((paths (list str)) (texts (list str))) -> bool !fs-ro
+  (or (null paths) (and (sh/file-p (car paths)) (equal (read-file (car paths)) (car texts))
+                        (files-hold? (cdr paths) (cdr texts)))))
+
+;; The trace in the report of the stand-in, whose other counters must be those of a clean run; "" for any other report.
+(def- stand-in-trace ((err str) (tagged str)) -> str
+  (let ((pre (cat "strict libcuda stand-in: tagged=" tagged " launches=4 blocks=9 refused=0 leaked=0 trace="))
+        (ln (s/trim err)))
+    (if (s/starts-with ln pre) (sub ln (len pre) (len ln)) "")))
+
+;; Runs the codec probe as on a GPU, but with the strict stand-in in dir as libcuda.so.1, and prefix, such as Valgrind, in front.
+;; Returns the trace of its CUDA calls, or "" when a call was refused, a handle leaked or an output is wrong.
+(def- run-stand-in-probe! ((label str) (prefix (list str)) (tagged str) (dir str) (lib-dir str) (argv (list str))) -> str
+      (!io !fs !fs-ro !exec)
+  (let* ((outs (list (nth 4 argv) (nth 5 argv) (nth 7 argv) (nth 8 argv) (nth 10 argv)))
+         (_rm (sh/exec-cmd (append (list "rm" "-f") outs) ""))
+         (r (sh/exec-env (list (cons "LD_LIBRARY_PATH" (cat dir ":" lib-dir)) (cons "ALIEN_ML_ALLOW_MOCK" "")
+                               (cons "ALIEN_ML_CUDA_LIB" "")
+                               (cons "STRICT_LIBCUDA_TAG" (if (equal tagged "1") "1" nil)))
+                         (append prefix argv) ""))
+         (trace (stand-in-trace (str (at r 2)) tagged))
+         (ok (and (fx= (at r 0) 0) (not (equal trace "")) (equal (at r 1) "LIVE_CODEC_DONE 65582\n")
+                  (files-hold? outs (stand-in-outputs (read-file (nth 3 argv)) (read-file (nth 6 argv)))))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "run SwishLN SM80 codec probe on the strict libcuda stand-in, " label
+                " (no GPU)"))
+    (if ok trace (progn (relay "  [out] " (str (at r 1))) (relay "  [err] " (str (at r 2))) ""))))
+
+;; Runs the codec probe on the stand-in with ordinary and with tagged addresses, and again under Memcheck where Valgrind exists.
+;; Every run must make the same CUDA calls. paths are the arguments of the probe behind its facts.
+(def- run-stand-in-probes! ((cc str) (cbin str) (lib-dir str) (mock-cu str) (tmp str) (paths (list str))) -> bool
+      (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join tmp "stand_in")) (argv (cons cbin (cons (cat cbin ".facts") paths))) (vg (sh/which "valgrind")))
+    (sh/mkdir-p dir)
+    (if (not (build-with-driver! "build strict libcuda stand-in" (sh/path-join dir "libcuda.so.1")
+               "tests/ml/c_abi_drivers/strict_libcuda.als" cc nil
+                                 (list mock-cu)))
+      nil
+      (let* ((run (lambda ((label str) (prefix (list str)) (tagged str)) -> str
+                          (run-stand-in-probe! label prefix tagged dir lib-dir argv)))
+             (check (if (null vg) nil
+                      (vgs/valgrind-argv vg tmp
+                        (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                              "--show-leak-kinds=all"))))
+             (plain (run "ordinary addresses" nil "0"))
+             (others (append (list (run "addresses with the top byte 0xb4" nil "1"))
+                             (if (null vg) nil (list (run "ordinary addresses, Memcheck" check "0")
+                                                     (run "addresses with the top byte 0xb4, Memcheck" check "1"))))))
+        (if (null vg) (print "[INFO] SwishLN SM80 codec probe: valgrind not found: no Memcheck runs") nil)
+        (and (not (equal plain "")) (all-equal? others plain))))))
+;; Whether each of xs is x.
+(def- all-equal? ((xs (list str)) (x str)) -> bool (or (null xs) (and (equal (car xs) x) (all-equal? (cdr xs) x))))
 
 ;; Alien source for the --link-exe driver testing ml.cuda_swish_ln + BF16 COPY_STRIDED end-to-end (CPU + live CUDA).
 (def- alien-driver-source-p1 () -> (list str)
@@ -1281,7 +1179,6 @@
 (def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (mock-cu str) (ptx-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmp "m16_swish_ln_ffi_driver.aln"))
          (bin (sh/path-join tmp "m16_swish_ln_ffi_driver"))
-         (csrc (sh/path-join tmp "live_swishln_codec_probe.c"))
          (cbin (sh/path-join tmp "live_swishln_codec_probe"))
          (ptx-path (sh/path-join tmp "swishln_sm80_codec.ptx"))
          (in-path (sh/path-join tmp "swishln_sm80_in.bin"))
@@ -1295,7 +1192,6 @@
          (_chk (self-check-codec-oracles!))
          (_chk-v (self-check-codec-verifier! tmp))
          (_w (write-file src (alien-driver-source)))
-         (_wc (write-file csrc (swishln-codec-probe-source)))
          (_wp (write-file ptx-path (build-sm80-codec-ptx tmp alien-bin ptx-dir)))
          (_wi (write-file in-path (strbuf-to-str (push-edge-corpus-in (push-bf16-corpus-in (strbuf-new 262328) 0) (codec-edge-bits)))))
          (_wui (write-file un-in (build-unaligned-bf16-in)))
@@ -1317,19 +1213,18 @@
                      (if (not dok) (relay "  [err] " (str (at dr 2))) nil)
                      dok)))
          (ok3 (and ok2
-                   (run-step! "build SwishLN SM80 software FP8 codec probe"
-                              (append (list cc "-O2")
-                                      (append (c-flags)
-                                              (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
-                                                            "-Iext/ml" csrc "-L" lib-dir "-lalien_ml_rt"
-                                                            (cat "-Wl,-rpath," lib-dir) "-o" cbin)
-                                                      (c-libs))))
-                              nil nil)))
+                   (build-with-driver! "build SwishLN SM80 software FP8 codec probe" cbin
+                     "tests/ml/c_abi_drivers/swishln_codec_probe.aln" cc
+                                       (list "--c" "-O2" "-std=c11" "-D_GNU_SOURCE" "-Iext/ml" "-include" "dlfcn.h"
+                                             "-include" "rt_device_abi.h"
+                                             "-include" "rt_ffi_api.h" "-include" "rt_dlpack.h")
+                                       (list "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir)))))
          (ok4 (and ok3
                    (let* ((mr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
                                                  (cons "ALIEN_ML_ALLOW_MOCK" "1")
                                                  (cons "ALIEN_ML_CUDA_LIB" mock-cu))
-                                           (list cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out "--mock-verify") ""))
+                                           (list cbin (cat cbin ".facts") ptx-path in-path e4-path e5-path un-in un-out
+                                                 nm-out cs-in cs-out "--mock-verify") ""))
                           (mout (str (at mr 1)))
                           (mok (and (fx= (at mr 0) 0) (verify-mock-codec-outcome-p mout))))
                      (print (cat (if mok "[PASS] " "[FAIL] ") "run SwishLN SM80 codec probe (--mock-verify)"))
@@ -1343,7 +1238,8 @@
                     (let* ((br (sh/exec-cmd (list "/usr/bin/env"
                                                   (cat "LD_LIBRARY_PATH=" bad-cu-dir ":" lib-dir)
                                                   "ALIEN_ML_ALLOW_MOCK=" "ALIEN_ML_CUDA_LIB="
-                                                  cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out) ""))
+                                                  cbin (cat cbin ".facts") ptx-path in-path e4-path e5-path un-in un-out
+                                                  nm-out cs-in cs-out) ""))
                            (brc (at br 0))
                            (bout (str (at br 1)))
                            (berr (str (at br 2)))
@@ -1358,7 +1254,9 @@
                           (if (fx> (len berr) 0) (print (cat "  [err] " (s/trim berr))) nil))
                         nil)
                       bok)))
-         (ok5 (and ok4b (run-live-codec-probe! cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out ld))))
+         (ok4c (and ok4b (run-stand-in-probes! cc cbin lib-dir mock-cu tmp
+                           (list ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out))))
+         (ok5 (and ok4c (run-live-codec-probe! cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out ld))))
     ok5))
 
 ;; Runs C + mock CUDA/capture + Alien FFI SwishLN suites in an isolated temp directory.

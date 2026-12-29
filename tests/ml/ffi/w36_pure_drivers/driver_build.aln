@@ -58,7 +58,9 @@
     (let ((asm (cat obj ".s")))
       (must-run! (cat "compile headers for " obj)
         (append cc (append flags (append (keep-flags cc flags) (append (includes headers) (list "-S" "-x" "c" "/dev/null" "-o" asm))))))
-      (write-file asm (cat (read-file asm) (globals names (if (darwin?) "_" ""))))
+      ;; The shell appends, because the text of a whole runtime with its debugging entries is too long for a string.
+      (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "cat >> \"$1\"" "sh" asm) (globals names (if (darwin?) "_" "")))))
+        (if (fx= (at r 0) 0) nil (error (cat "cannot add names to " asm ": " (at r 2)))))
       (must-run! (cat "assemble " obj) (append cc (list "-c" asm "-o" obj)))
       obj))
 

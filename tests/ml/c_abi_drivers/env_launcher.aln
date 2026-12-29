@@ -1,0 +1,26 @@
+;;; Starts another program with more environment variables, for a test whose library starts a program by its path alone.
+;;;
+;;; The file ARGV0.env has the path of the program in its first line, and NAME=VALUE in each other one. The arguments pass
+;;; through unchanged, except that the first one becomes the path. Ends with status 127 when the program does not start.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+(extern-c c-execv "execv" ((path c-ptr) (argv c-ptr)) -> i32)
+
+;; Sets the variable of each line.
+(def- set-all! ((lines (list str))) -> bool !ffi
+  (if (null lines) t
+    (let* ((ln (car lines)) (i (string-find ln "=" 0)))
+      (k/chk! (cat "NAME=VALUE: " ln) (and (fx> i 0) (fx= (c-setenv (sub ln 0 i) (sub ln (fx+ i 1) (len ln)) 1) 0)))
+      (set-all! (cdr lines)))))
+
+;; Reads the file and becomes the program.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (lines (s/split-lines (s/trim (read-file (cat (car av) ".env")))))
+         (words (cons (car lines) (cdr av)))
+         (argv (k/i64s (append (k/listing (lambda ((i i64)) -> any (k/cstr (nth i words))) (len words)) (list 0)))))
+    (set-all! (cdr lines))
+    (c-execv (ffi-read-ptr argv 0) argv)
+    127))
