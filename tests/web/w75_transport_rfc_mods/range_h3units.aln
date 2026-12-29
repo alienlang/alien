@@ -1,0 +1,168 @@
+;;; tests/web/w75_transport_rfc_mods/range_h3units.aln -- Range/If-Range parity, static-bundle cases and H3 finalize units for w75_transport_rfc_test.aln.
+
+(module w75_transport_rfc_mods.range_h3units
+  (export test-range-field-units test-static-range test-h3-finalize-units all-h3-heads all-h3-hints h3-cl)
+  (import result :as res)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.http_cond :as hc)
+  (import web.static_bundle :as sb)
+  (import web.h3_server :as h3s)
+  (import w75_transport_rfc_mods.fixture :only (chk hints head-len))
+
+  ;; A GET request for the static bundle with extra fields.
+  (def- sreq ((method str) (hs (list (pair str str)))) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) method "/static/msg.txt" "" "localhost" hs #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+
+  ;; Value of a response header (case-insensitive), or "".
+  (def- rh ((r wt/WebResp) (k str)) -> str
+    (let ((vs (hc/header-values (wt/webresp-headers r) k))) (if (null vs) "" (car vs))))
+
+  ;; Body bytes of a RespBytes response.
+  (def- rbody ((r wt/WebResp)) -> str
+    (match (wt/webresp-body r) ((wt/RespBytes s) s) (_ "")))
+
+  ;; static-parse-byte-range is a thin view of hc/range-select: identical verdicts on every probe.
+  (def- parity-loop ((hdrs (list str)) (totals (list i64)) (all (list i64))) -> bool
+    (cond
+      ((null hdrs) t)
+      ((null totals) (parity-loop (cdr hdrs) all all))
+      (t (let ((a (sb/static-parse-byte-range (car hdrs) (car totals)))
+               (b (hc/range-select (car hdrs) (car totals))))
+           (and (chk (cat "range parity " (car hdrs) " /" (str (car totals)))
+                  (match a
+                    ((sb/RangeValid s e) (match b ((hc/RangeOk s2 e2) (and (fx= s s2) (fx= e e2))) (_ nil)))
+                    ((sb/RangeUnsatisfiable) (match b ((hc/RangeNotSatisfiable) t) (_ nil)))
+                    ((sb/RangeIgnore) (match b ((hc/RangeNone) t) (_ nil)))))
+                (parity-loop hdrs (cdr totals) all))))))
+
+  ;; True iff a parsed Content-Range is exactly #(a b c).
+  (def- cr-is ((v (? (tuple i64 i64 i64))) (a i64) (b i64) (c i64)) -> bool
+    (and (not (null v)) (fx= (at v 0) a) (fx= (at v 1) b) (fx= (at v 2) c)))
+
+  ;; Shared Range field selection and Content-Range parsing (range unit matched case-insensitively).
+  (def test-range-field-units () -> bool
+    (and (chk "range-field absent" (null (hc/range-field nil)))
+         (chk "range-field single" (equal (hc/range-field (list "bytes=0-1")) "bytes=0-1"))
+         (chk "range-field repeated -> nil" (null (hc/range-field (list "bytes=0-1" "bytes=4-5"))))
+         (chk "content-range lower" (cr-is (hc/content-range-parse "bytes 0-9/10") 0 9 10))
+         (chk "content-range upper unit" (cr-is (hc/content-range-parse "BYTES 2-3/10") 2 3 10))
+         (chk "content-range mixed unit" (cr-is (hc/content-range-parse " ByTeS 4-4/5 ") 4 4 5))
+         (chk "content-range other unit" (null (hc/content-range-parse "items 0-9/10")))
+         (chk "content-range short" (and (null (hc/content-range-parse "")) (null (hc/content-range-parse "bytes"))))
+         (chk "content-range end past total" (null (hc/content-range-parse "bytes 0-10/10")))
+         (chk "unsat lower" (equal (hc/content-range-unsatisfied-parse "bytes */10") 10))
+         (chk "unsat upper" (equal (hc/content-range-unsatisfied-parse "BYTES */0") 0))
+         (chk "unsat mixed" (equal (hc/content-range-unsatisfied-parse "Bytes */7") 7))
+         (chk "unsat malformed" (and (null (hc/content-range-unsatisfied-parse "bytes */"))
+                                     (null (hc/content-range-unsatisfied-parse "bytes */-1"))
+                                     (null (hc/content-range-unsatisfied-parse "bytes 0-1/2"))
+                                     (null (hc/content-range-unsatisfied-parse "byte */5"))
+                                     (null (hc/content-range-unsatisfied-parse ""))))))
+
+  ;; HEAD and bodyless 204/304 on H3 match RFC 9110 6.4.1 / 8.6 and Lean W75-M1 serializeH3.
+  (def test-h3-finalize-units () -> bool
+    (let ((ok (h3s/h3-finalize-resp-for (head-len 10) "" t))
+          (nc (h3s/h3-finalize-resp-for (wt/make-webresp 204 nil nil (wt/RespHeadLen 10) nil) "" t))
+          (nm (h3s/h3-finalize-resp-for (wt/make-webresp 304 nil nil (wt/RespHeadLen 10) nil) "" t))
+          (nb (h3s/h3-finalize-resp-for (wt/make-webresp 304 (list (cons "etag" "\"v\"")) nil (wt/RespBytes "") nil) "" t))
+          (g204-fast (h3s/h3-finalize-resp (wt/resp-text 204 "leak-fast") ""))
+          (g304-fast (h3s/h3-finalize-resp (wt/resp-json 304 "{\"leak\":1}") ""))
+          (g204-slow (h3s/h3-finalize-resp (wt/resp-bytes 204 "application/octet-stream" "leak-slow") "h3=\":443\""))
+          (g304-slow (h3s/h3-finalize-resp-for (wt/resp-bytes 304 "application/octet-stream" "leak-304") "" nil))
+          (g204-html (h3s/h3-finalize-resp (wt/resp-html-safe 204 nil (html/html-render-safe (html/h-el 'p nil (list (html/h-text "no-body"))))) "")))
+      (and (chk "H3 HEAD 200 keeps content-length" (equal (h3-cl ok) "10"))
+           (chk "H3 HEAD 204 has no content-length" (and (fx= (h3/h3response-status nc) 204) (equal (h3-cl nc) "")))
+           (chk "H3 HEAD 304 has no content-length" (and (fx= (h3/h3response-status nm) 304) (equal (h3-cl nm) "")))
+           (chk "H3 HEAD 304 bytes has no content-length" (and (fx= (h3/h3response-status nb) 304) (equal (h3-cl nb) "")))
+           (chk "H3 GET 204 fast path suppresses body" (and (fx= (h3/h3response-status g204-fast) 204) (equal (h3/h3response-body g204-fast) "")))
+           (chk "H3 GET 304 fast path suppresses body" (and (fx= (h3/h3response-status g304-fast) 304) (equal (h3/h3response-body g304-fast) "")))
+           (chk "H3 GET 204 slow path suppresses body" (and (fx= (h3/h3response-status g204-slow) 204) (equal (h3/h3response-body g204-slow) "")))
+           (chk "H3 GET 304 slow path suppresses body" (and (fx= (h3/h3response-status g304-slow) 304) (equal (h3/h3response-body g304-slow) "")))
+           (chk "H3 GET 204 html suppresses body" (and (fx= (h3/h3response-status g204-html) 204) (equal (h3/h3response-body g204-html) ""))))))
+
+  ;; Answers of every status to HEAD over HTTP/3: no body, and the length that GET has unless the status has no body.
+  (def all-h3-heads ((st i64)) -> bool
+    (or (fx= st 620)
+        (let* ((final (and (fx>= st 200) (fx<= st 599))) (bare (or (fx= st 204) (fx= st 304)))
+               (ok (lambda ((b wt/RespBody) (n i64)) -> bool
+                     (let ((r (h3s/h3-finalize-resp-for (wt/make-webresp st
+                                                          (list (cons "content-type" "text/plain; charset=utf-8")
+                                                            (cons "x-a" "b")) nil b nil) "" t)))
+                       (if (not final) (fx= (h3/h3response-status r) 500)
+                         (and (fx= (h3/h3response-status r) st) (equal (h3/h3response-body r) "")
+                              (equal (h3-cl r) (if (or bare (fx< n 0)) "" (str n)))))))))
+          (chk (cat "H3 HEAD with status " (str st))
+            (and (ok (wt/RespBytes "12345") 5) (ok (wt/RespEmpty) 0) (ok (wt/RespHeadLen 12) 12)
+                 (ok (wt/RespHeadLen -1) -1)))
+          (all-h3-heads (fx+ st 1)))))
+
+  ;; Hints beside every status from st to 619 never reach the fields of an HTTP/3 answer. Names arrive in lower case.
+  (def all-h3-hints ((st i64)) -> bool
+    (or (fx= st 620)
+        (let ((bare (lambda ((r wt/WebResp)) -> bool
+                      (no-hint (h3/h3response-headers (h3s/h3-finalize-resp-for r "" nil)))))
+              (plain (wt/make-webresp st (list (cons "content-type" "text/plain; charset=utf-8")) nil (wt/RespBytes "x")
+                       nil)))
+          (chk (cat "H3 hints with status " (str st))
+            (and (bare (wt/resp-with-early-hints plain (hints))) (bare (wt/resp-add-header plain "X-Big" "1"))))
+          (all-h3-hints (fx+ st 1)))))
+
+  ;; True when no field of hs is a link, begins with a colon or has a capital letter.
+  (def- no-hint ((hs (list (pair str str)))) -> bool
+    (or (null hs)
+        (let ((k (car (car hs))))
+          (and (not (equal k "link")) (not (string-eq-at k 0 ":")) (equal k (wt/ascii-lower k)) (no-hint (cdr hs))))))
+
+  ;; Static bundle 206 / 416 / If-Range behavior and shared-parser parity.
+  (def test-static-range () -> bool
+    (let* ((b (match (sb/static-bundle-add-asset (sb/static-bundle-empty) "/assets" "/static/msg.txt" "0123456789" "\"v1\"" nil)
+                ((res/Ok b) b) ((res/Err e) (error e))))
+           (env (wt/make-reqenv 0 0 "n" nil "" ""))
+           (r206 (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=2-5"))) env))
+           (rstrong (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=-3") (cons "if-range" "\"v1\""))) env))
+           (rweak (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1") (cons "if-range" "W/\"v1\""))) env))
+           (rmiss (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1") (cons "if-range" "\"v2\""))) env))
+           (rtwo (lambda ((a str) (b2 str)) -> i64
+                   (wt/webresp-status (sb/static-bundle-handle-req b
+                                        (sreq "GET" (list (cons "range" "bytes=0-1") (cons "if-range" a)
+                                                          (cons "If-Range" b2)))
+                                        env))))
+           (rdate (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1")
+                                                              (cons "if-range" "Sat, 01 Jan 2000 00:00:00 GMT"))) env))
+           (r416 (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=10-"))) env))
+           (rzero (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=-0"))) env))
+           (rbad (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=5-2"))) env))
+           (rmulti (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-1,4-5"))) env))
+           (rdup (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-2") (cons "range" "bytes=5-7"))) env))
+           (rsame (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=0-2") (cons "Range" "bytes=0-2"))) env))
+           (rdup416 (sb/static-bundle-handle-req b (sreq "GET" (list (cons "range" "bytes=10-") (cons "range" "bytes=-0"))) env))
+           (rhead (sb/static-bundle-handle-req b (sreq "HEAD" (list (cons "range" "bytes=0-1"))) env)))
+      (and (chk "static 206" (and (fx= (wt/webresp-status r206) 206) (equal (rbody r206) "2345")
+                                  (equal (rh r206 "content-range") "bytes 2-5/10") (equal (rh r206 "accept-ranges") "bytes")))
+           (chk "static If-Range strong match -> 206" (and (fx= (wt/webresp-status rstrong) 206) (equal (rbody rstrong) "789")))
+           (chk "static weak If-Range -> 200" (and (fx= (wt/webresp-status rweak) 200) (equal (rbody rweak) "0123456789")))
+           (chk "static mismatched If-Range -> 200" (fx= (wt/webresp-status rmiss) 200))
+           (chk "static repeated If-Range -> 200" (and (fx= (rtwo "\"v1\"" "\"v2\"") 200)
+                                                       (fx= (rtwo "\"v2\"" "\"v1\"") 200)
+                                                       (fx= (rtwo "\"v1\"" "\"v1\"") 200)))
+           (chk "static date If-Range -> 200" (fx= (wt/webresp-status rdate) 200))
+           (chk "static 416" (and (fx= (wt/webresp-status r416) 416) (equal (rh r416 "content-range") "bytes */10")))
+           (chk "static suffix 0 -> 416" (fx= (wt/webresp-status rzero) 416))
+           (chk "static malformed -> 200" (fx= (wt/webresp-status rbad) 200))
+           (chk "static multi-range -> 200" (fx= (wt/webresp-status rmulti) 200))
+           (chk "static repeated Range lines -> full 200" (and (fx= (wt/webresp-status rdup) 200) (equal (rbody rdup) "0123456789")
+                                                              (equal (rh rdup "content-range") "")))
+           (chk "static identical repeated Range lines -> 200" (and (fx= (wt/webresp-status rsame) 200)
+                                                                   (equal (rbody rsame) "0123456789")))
+           (chk "static repeated unsatisfiable Range lines -> 200, not 416" (fx= (wt/webresp-status rdup416) 200))
+           (chk "static HEAD ignores Range" (fx= (wt/webresp-status rhead) 200))
+           (parity-loop (list "bytes=0-0" "bytes=2-5" "bytes=5-" "bytes=-3" "bytes=-0" "bytes=0-99" "bytes=9-9"
+                              "bytes=10-" "bytes=5-2" "bytes=-" "bytes=1-2,3-4" "items=0-1" "bytes=+1-2" " BYTES = 1-2 ")
+             (list 0 1 10) (list 0 1 10)))))
+
+  ;; content-length field of an H3 response ("" when omitted).
+  (def h3-cl ((r h3/H3Response)) -> str
+    (h3/h3-header-get (h3/h3response-headers r) "content-length"))
+)

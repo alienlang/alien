@@ -1,0 +1,82 @@
+;;; tests/web/w75_transport_rfc_mods/fixture.aln -- Shared transport fixtures and /st/ reply handler for w75_transport_rfc_test.aln.
+
+(module w75_transport_rfc_mods.fixture
+  (export chk need hints head-len reply)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.html :as html)
+
+  ;; Fail with an exact regression label.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "w75_transport_rfc_test FAIL: " label))))
+
+  ;; Require a live resource before the next protocol step.
+  (def (need v) ((label str) (val (? v))) -> v
+    (if (null val) (error (cat "w75_transport_rfc_test FAIL: " label)) val))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Fixture handler shared by every transport
+  ;; ---------------------------------------------------------------------------
+
+  ;; Two validated preload hints in wire order.
+  (def hints () -> (list wt/EarlyHint)
+    (match (wt/early-hints-validate (list "</app.css>; rel=preload; as=style" "</app.js>; rel=preload; as=script"))
+      ((res/Ok hs) hs)
+      ((res/Err e) (error e))))
+
+  ;; A plain-text HEAD declaration of n bytes (n < 0 omits Content-Length).
+  (def head-len ((n i64)) -> wt/WebResp
+    (wt/make-webresp 200 (list (cons "content-type" "text/plain; charset=utf-8")) nil (wt/RespHeadLen n) nil))
+
+  ;; Three validated hints with interior spaces in their parameters, in wire order.
+  (def- three-hints () -> (list wt/EarlyHint)
+    (match (wt/early-hints-validate (list "</a.css>; rel=preload; as=style" "</b.js>; rel=preload; as=script"
+                                          "</c.woff2>; rel=preload; as=font; crossorigin"))
+      ((res/Ok hs) hs)
+      ((res/Err e) (error e))))
+
+  ;; Seventeen raw hint fields, one more than wt/EARLY-HINTS-MAX.
+  (def- many-hints ((r wt/WebResp) (n i64)) -> wt/WebResp
+    (if (fx<= n 0) r (many-hints (wt/resp-add-header r ":early-hint" "</x.css>; rel=preload") (fx- n 1))))
+
+  ;; Answer to /st/NNN/k, with status NNN: a length without a body (l), an unknown one (n), what HEAD keeps of five bytes
+  ;; (h) or of nothing (e), five bytes with one field (b) or two (B), a page (p), or five bytes with hints (i).
+  (def- by-status ((p str)) -> wt/WebResp
+    (let* ((d (lambda ((i i64)) -> i64 (fx- (byte p i) 48))) (k (sub p 8 9))
+           (st (fx+ (fx* 100 (d 4)) (fx+ (fx* 10 (d 5)) (d 6))))
+           (with (lambda ((more (list (pair str str))) (b wt/RespBody)) -> wt/WebResp
+                   (wt/make-webresp st (cons (cons "content-type" "text/plain; charset=utf-8") more) nil b nil))))
+      (cond
+        ((equal k "l") (with nil (wt/RespHeadLen 12)))
+        ((equal k "n") (with nil (wt/RespHeadLen -1)))
+        ((equal k "h") (with nil (wt/resp-head-body (wt/RespBytes "12345"))))
+        ((equal k "e") (with nil (wt/resp-head-body (wt/RespEmpty))))
+        ((equal k "b") (with nil (wt/RespBytes "12345")))
+        ((equal k "p") (wt/resp-html-safe st nil (html/html-render-safe (html/h-el 'p nil (list (html/h-text "x"))))))
+        ((equal k "B") (with (list (cons "x-a" "b")) (wt/RespBytes "12345")))
+        (t (wt/resp-with-early-hints (with nil (wt/RespBytes "12345")) (hints))))))
+
+  ;; Route by path: HEAD framing fixtures, early-hint fixtures and fail-closed misuse.
+  (def reply ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((p (wt/webreq-path req)))
+      (cond
+        ((equal p "/len") (head-len 1234))
+        ((equal p "/omit") (head-len -1))
+        ((equal p "/len-204") (wt/make-webresp 204 nil nil (wt/RespHeadLen 5) nil))
+        ((equal p "/len-304") (wt/make-webresp 304 nil nil (wt/RespHeadLen 5) nil))
+        ((equal p "/hints-asset") (wt/resp-with-early-hints (wt/make-webresp 200 nil nil (wt/RespAssetId "a") nil)
+                                                            (hints)))
+        ((equal p "/plain") (wt/resp-text 200 "hello"))
+        ((equal p "/empty") (wt/resp-empty 200))
+        ((equal p "/hints") (wt/resp-with-early-hints (wt/resp-text 200 "hinted") (hints)))
+        ((equal p "/hints-head") (wt/resp-with-early-hints (head-len 6) (hints)))
+        ((equal p "/hints-404") (wt/resp-with-early-hints (wt/resp-text 404 "missing") (hints)))
+        ((equal p "/hints-304") (wt/resp-with-early-hints (wt/resp-empty 304) (hints)))
+        ((equal p "/hints-crlf") (wt/resp-add-header (wt/resp-text 200 "x") ":early-hint" "</a.css>\r\nx-injected: 1"))
+        ((equal p "/hints-many") (many-hints (wt/resp-text 200 "x") 17))
+        ((equal p "/hints-sp") (wt/resp-add-header (wt/resp-with-early-hints (wt/resp-text 200 "x") (hints)) ":early-hint"
+                                 "</app.js>; rel=preload "))
+        ((string-eq-at p 0 "/st/") (by-status p))
+        ((equal p "/hints-3") (wt/resp-with-early-hints (wt/resp-text 200 "three") (three-hints)))
+        (t (wt/resp-text 404 "not found")))))
+)

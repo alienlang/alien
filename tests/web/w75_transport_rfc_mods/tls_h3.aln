@@ -1,0 +1,108 @@
+;;; tests/web/w75_transport_rfc_mods/tls_h3.aln -- Live TLS (H2 + HTTPS/1.1) and HTTP/3 suites for w75_transport_rfc_test.aln.
+
+(module w75_transport_rfc_mods.tls_h3
+  (export test-tls test-h3)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_grpc_tls :as gt)
+  (import acr_h2 :as h2)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+  (import web.tls_split :as ts)
+  (import web.h3_server :as h3s)
+  (import w75_transport_rfc_mods.fixture :only (chk need reply))
+  (import w75_transport_rfc_mods.h1_live :only (req1 contains head-only))
+  (import w75_transport_rfc_mods.h2_client :only (test-h2-client all-h2-heads))
+  (import w75_transport_rfc_mods.h2_raw :only (test-h2-raw test-h2-hints test-h2-authority-live))
+  (import w75_transport_rfc_mods.range_h3units :only (h3-cl))
+
+  ;; Send raw request bytes over a fresh HTTPS/1.1 connection and read the full reply.
+  (def- tls-h1 ((port i64) (pin str) (wire str)) -> str (!io !fs-ro)
+    (let* ((c (need "tls h1" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "http/1.1"))))
+           (c1 (need "tls h1 write" (tls/acr-tls-write c wire)))
+           (out (tls-read-all c1 "" (fx+ (net/acr-monotonic-ns) 5000000000))))
+      (tls/acr-tls-close c1)
+      out))
+
+  ;; HTTPS/1.1 has a loop of its own. HEAD for text and for a page gives the length of GET and no body, with each final
+  ;; status of sts, and the next answer on the same connection follows at once. An answer that only declares a length
+  ;; goes to HEAD only.
+  (def- tls-h1-heads ((port i64) (pin str) (sts (list i64))) -> bool (!io !fs-ro)
+    (or (null sts)
+        (let* ((st (car sts)) (p (cat "/st/" (str st) "/"))
+               (two (tls-h1 port pin (cat (req1 "HEAD" (cat p "b") nil) (req1 "GET" "/plain" t))))
+               (cut (fx+ (string-find two "\r\n\r\n" 0) 4)))
+          (chk (cat "HTTPS/1.1 HEAD with status " (str st))
+            (and (head-only (tls-h1 port pin (req1 "HEAD" (cat p "b") t)) st 5)
+                 (head-only (tls-h1 port pin (req1 "HEAD" (cat p "p") t)) st 8)
+                 (head-only (tls-h1 port pin (req1 "HEAD" (cat p "l") t)) st 12)
+                 (string-eq-at (tls-h1 port pin (req1 "GET" (cat p "l") t)) 0 "HTTP/1.1 500 ")
+                 (fx> cut 4) (head-only (sub two 0 cut) st 5) (string-eq-at two cut "HTTP/1.1 200 OK\r\n")
+                 (string-eq-at two (fx- (len two) 9) "\r\n\r\nhello")))
+          (tls-h1-heads port pin (cdr sts)))))
+
+  ;; HTTPS/1.1 gets the same 103 block before its final response.
+  (def- test-tls-h1 ((port i64) (pin str)) -> bool (!io !fs-ro)
+    (let ((wire (tls-h1 port pin (req1 "GET" "/hints" t))) (old (tls-h1 port pin "GET /hints HTTP/1.0\r\n\r\n")))
+      (tls-h1-heads port pin (list 200 201 404 500))
+      (chk "HTTPS/1.1 status that is not final"
+        (string-eq-at (tls-h1 port pin (req1 "GET" "/st/150/b" t)) 0 "HTTP/1.1 500 "))
+      (chk "HTTPS/1.0 never gets 103" (and (string-eq-at old 0 "HTTP/1.1 200 OK\r\n") (not (contains old " 103 "))))
+      (chk "HTTPS/1.1 103 then 200" (and (string-eq-at wire 0 "HTTP/1.1 103 Early Hints\r\nlink: </app.css>")
+                                         (contains wire "\r\n\r\nHTTP/1.1 200 OK\r\n") (contains wire "\r\n\r\nhinted")))))
+
+  ;; Read TLS records until close or deadline.
+  (def- tls-read-all ((c tls/TLSConnection) (acc str) (dl i64)) -> str !io
+    (let ((left (fx/ (fx- dl (net/acr-monotonic-ns)) 1000000)))
+      (if (or (fx<= left 0) (fx> (len acc) 65536)) acc
+        (let ((rd (tls/acr-tls-read c left)))
+          (if (or (null rd) (not (stringp (cdr rd))) (equal (cdr rd) "")) acc (tls-read-all (car rd) (cat acc (cdr rd)) dl))))))
+
+  ;; Start the TLS listener and run the client, raw-frame and HTTPS/1.1 checks.
+  (def test-tls () -> bool (!io !fs-ro !actors !try)
+    (let* ((ck (tls/acr-tls-self-signed-cert))
+           (pin (need "pin" (tls/acr-tls-cert-pubkey (car ck)))))
+      (match (ts/tls-web-server-start 0 1 (car ck) (cdr ck) (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e)))
+        ((res/Err e) (error e))
+        ((res/Ok s)
+         (let* ((port (ts/tls-web-server-port s))
+                (c (need "h2 tls" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "h2"))))
+                (split (need "h2 split" (gt/tls-split c)))
+                (cl (need "h2 client" (h2/acr-h2-connect-transport (car split) "localhost" "https")))
+                (ok (and (test-h2-client cl) (all-h2-heads cl 100) (test-h2-raw port pin) (test-h2-hints port pin)
+                          (test-h2-authority-live port pin) (test-tls-h1 port pin))))
+           (h2/acr-h2-close cl)
+           (ts/tls-web-server-stop s)
+           ok)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Live HTTP/3 (web.h3_server + acr_h3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; One required H3 request.
+  (def- h3-get ((cl h3/H3Client) (method str) (path str)) -> h3/H3Response (!io !actors)
+    (need (cat "h3 " method " " path) (h3s/h3-client-req cl method path nil "" 20000)))
+
+  ;; H3 HEAD: exact declared length, omission, body-derived length, explicit 0, misuse -> 500, hints dropped.
+  (def test-h3 () -> bool (!io !fs-ro !actors !try)
+    (match (h3s/h3-server-start (h3s/h3-default-cfg) (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (reply q e)))
+      ((res/Err e) (error e))
+      ((res/Ok s)
+       (let* ((cl (need "h3 connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+              (hl (h3-get cl "HEAD" "/len")) (ho (h3-get cl "HEAD" "/omit")) (hp (h3-get cl "HEAD" "/plain"))
+              (he (h3-get cl "HEAD" "/empty")) (bad (h3-get cl "GET" "/len")) (gh (h3-get cl "GET" "/hints"))
+              (ok (and (chk "H3 HEAD exact length" (and (fx= (h3/h3response-status hl) 200) (equal (h3-cl hl) "1234")
+                                                        (equal (h3/h3response-body hl) "")))
+                       (chk "H3 HEAD omitted length" (and (fx= (h3/h3response-status ho) 200) (equal (h3-cl ho) "")))
+                       (chk "H3 HEAD body-derived length" (equal (h3-cl hp) "5"))
+                       (chk "H3 HEAD empty body keeps 0" (equal (h3-cl he) "0"))
+                       (chk "H3 RespHeadLen on GET -> 500" (fx= (h3/h3response-status bad) 500))
+                       (chk "H3 drops early hints" (and (fx= (h3/h3response-status gh) 200) (equal (h3/h3response-body gh) "hinted")
+                                                        (equal (h3/h3-header-get (h3/h3response-headers gh) "link") "")
+                                                        (equal "" (h3/h3-header-get (h3/h3response-headers gh)
+                                                                                    ":early-hint")))))))
+         (h3s/h3-client-close cl)
+         (h3s/h3-server-stop s)
+         ok))))
+)
