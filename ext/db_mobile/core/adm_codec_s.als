@@ -214,9 +214,10 @@
 
 ;; Little-endian store of w (0..8) bytes.
 (def- adm_c_wr ((p (ptr u8 mut)) (off i64) (w i64) (v i64)) -> i64
-  (let ((i i64 0))
+  (let ((i i64 0) (remaining i64 v))
     (while (< i w)
-      (put! p (+ off i) (bit-and (shr v (shl i 3)) 255))
+      (put! p (+ off i) (bit-and remaining 255))
+      (set! remaining (shr remaining 8))
       (set! i (+ i 1)))
     (return 0)))
 
@@ -265,12 +266,14 @@
 ;; Value of the canonical decimal p[i..e), or -1 when it is empty, has another byte or a leading zero (other than a
 ;; single "0"), or exceeds 2^60 - 1.
 (def- adm_c_dec ((p (ptr u8)) (i i64) (e i64)) -> i64
-  (if (or (>= i e) (and (= (at p i) 48) (> (- e i) 1))) (return -1))
-  (let ((v i64 0) (q i64 i))
+  (if (>= i e) (return -1))
+  (let ((v i64 (- (at p i) 48)) (q i64 (+ i 1)))
+    (if (or (u> v 9) (and (= v 0) (< q e))) (return -1))
     (while (< q e)
       (let ((d i64 (- (at p q) 48)))
-        (if (or (u> d 9) (> v 115292150460684697) (and (= v 115292150460684697) (> d 5))) (return -1))
-        (set! v (+ (* v 10) d)))
+        ;; A valid update from v < 2^60 fits in u64.
+        (set! v (+ (* v 10) d))
+        (if (or (u> d 9) (!= (shr v 60) 0)) (return -1)))
       (set! q (+ q 1)))
     (return v)))
 
