@@ -59,12 +59,19 @@
                    extra)))
 
 ;; Compile production at -O0 and expose just the private functions used by the differential driver.
-;; -O0 is required because the driver calls static functions directly and interposes pread/fstat with -D:
-;; higher optimization lets Clang change static-function ABIs and lets fortified glibc headers wrap pread.
-(def- compile-adapter ((cc str) (objcopy str) (wd str) (core str) (src str)) -> bool (!io !exec)
-  (let ((raw (sh/path-join wd "adapter-local.o")) (out (sh/path-join wd "adapter.o")))
-    (and (command (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                        "-ffunction-sections" "-fdata-sections" "-Dpread=records_pread" "-Dfstat=records_fstat"
+;; -O0 is required because the driver calls static functions directly: higher optimization lets Clang
+;; change their ABIs. The hook header reads libc's declarations before it renames pread and fstat: a
+;; fortified inline or a 64-bit offset alias declared under the hook name would still call libc.
+(def- compile-adapter ((cc str) (objcopy str) (wd str) (core str) (src str)) -> bool (!io !fs !exec)
+  (let ((raw (sh/path-join wd "adapter-local.o")) (out (sh/path-join wd "adapter.o"))
+        (hook (sh/path-join wd "hook.h")))
+    (write-file hook (cat "#include <sys/stat.h>\n#include <unistd.h>\n"
+                          "extern ssize_t records_pread(int fd, void *buf, size_t n, off_t off);\n"
+                          "extern int records_fstat(int fd, struct stat *st);\n"
+                          "#undef pread\n#define pread records_pread\n"
+                          "#undef fstat\n#define fstat records_fstat\n"))
+    (and (command (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-D_GNU_SOURCE"
+                        "-ffunction-sections" "-fdata-sections" "-include" hook
                         (cat "-I" core) "-c" src "-o" raw))
          (command (list objcopy "--globalize-symbol=read_bounded" "--globalize-symbol=pread_all"
                         "--globalize-symbol=errno_status" "--globalize-symbol=close_result"

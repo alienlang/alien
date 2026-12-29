@@ -59,12 +59,24 @@
               (support/batch wd (list (list (or (objs/find-objcopy) "objcopy") "--redefine-sym" "errno_cell=__errno_location" raw
                                             (sh/path-join wd "wb_hooks.o")))))))))
 
-  ;; Read libc's declaration before redirecting pread so a fortified inline cannot bypass the hook.
+  ;; System calls of the adapter that go to wb_hooks.als, as [result, name, parameters] in C.
+  (def- hook-calls () -> (list (vec str))
+    (list (vec "int" "close" "int fd") (vec "int" "fstat" "int fd, struct stat *st")
+          (vec "int" "fstatat" "int dfd, const char *name, struct stat *st, int flags")
+          (vec "int" "fstatvfs" "int fd, struct statvfs *v") (vec "int" "fdatasync" "int fd") (vec "int" "fsync" "int fd")
+          (vec "ssize_t" "pread" "int fd, void *buf, size_t n, off_t off")))
+
+  ;; C text that renames the calls hs after libc's declarations: a fortified inline or a 64-bit offset alias declared under
+  ;; the hook name would still call libc.
+  (def- redirect ((hs (list (vec str)))) -> str
+    (string-join (support/each (lambda ((h (vec str))) -> str
+                                 (cat "extern " (at h 0) " wb_" (at h 1) "(" (at h 2) ");\n#undef " (at h 1)
+                                      "\n#define " (at h 1) " wb_" (at h 1) "\n")) hs) ""))
+
+  ;; Header that every whitebox build of the adapter includes first: the W13C trap hooks and the renamed calls.
   (def- write-trap-header ((wd str)) -> any !fs
     (write-file (sh/path-join wd "wb_trap.h")
-      (cat (plf/q-trap-hooks) "#include <unistd.h>\n"
-           "extern ssize_t wb_pread(int fd, void *buf, size_t n, off_t off);\n"
-           "#undef pread\n#define pread wb_pread\n")))
+      (cat (plf/q-trap-hooks) "#include <sys/stat.h>\n#include <sys/statvfs.h>\n#include <unistd.h>\n" (redirect (hook-calls)))))
 
   ;; What the slim program needs beside the adapter's unit, unless the full program built it already; nil on success.
   (def build-slim-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
@@ -104,11 +116,9 @@
     (append cc
       (append (list "-D_GNU_SOURCE" "-DADM_NO_NATIVE_ENGINE" "-DADM_TEST_FAULT_INJECT" "-Dstatic=static __attribute__((used))"
                     "-Dfail_stat=(*(int *)wb_hook(2))" "-Dnegative_size=(*(int *)wb_hook(10))")
-        (append (support/each (lambda ((f str)) -> str (cat "-D" f "=wb_" f))
-                              (list "close" "fstat" "fstatat" "fstatvfs" "fdatasync" "fsync"))
-          (append (support/each (lambda ((d str)) -> str (cat "-I" d)) dirs)
-                  (list "-include" (sh/path-join wd "wb_trap.h") "-include" "adm_store_posix.c" "-include" (sh/path-join wd (cat main ".h"))
-                        "-c" src "-o" obj))))))
+        (append (support/each (lambda ((d str)) -> str (cat "-I" d)) dirs)
+                (list "-include" (sh/path-join wd "wb_trap.h") "-include" "adm_store_posix.c" "-include" (sh/path-join wd (cat main ".h"))
+                      "-c" src "-o" obj)))))
 
   ;; Command that makes the exposed names of object obj global, in place, with the tool oc.
   (def expose-argv ((oc str) (obj str)) -> (list str)
@@ -326,13 +336,15 @@
              (native (sh/path-join core-dir "adm_store_posix.c"))
              (portable (sh/path-join wd "adm_store_portable.c"))
              (_w (write-file portable (portable-source (read-file native))))
+             (hook (sh/path-join wd "wb_readdir.h"))
+             (_h (write-file hook (cat "#include <dirent.h>\n" (redirect (list (vec "struct dirent *" "readdir" "DIR *d"))))))
              (oc (or (objs/find-objcopy) "objcopy"))
              (cc23 (sh/sys-which "clang-23"))
              (_s (if cc23 nil (print "[SKIP] posix_leaf_s 24 KiB plain: clang-23 not found")))
              (obj (lambda ((b Delete)) -> str (sh/path-join wd (cat (delete-name b) ".o"))))
              (bs (append (list (make-delete "Linux getdents64" "delete_native" cc native nil nil)
                                (make-delete "portable no-fadvise + readdir EIO" "delete_portable" cc portable
-                                    (list "-Dreaddir=wb_readdir" "-DADM_NO_POSIX_FADVISE") (list "portable")))
+                                    (list "-D_GNU_SOURCE" "-include" hook "-DADM_NO_POSIX_FADVISE") (list "portable")))
                          (if cc23 (list (make-delete "Clang 23 plain" "delete_23" cc23 native nil nil)) nil)))
              (compile (lambda ((b Delete)) -> (list str)
                         (append (list (delete-cc b) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DADM_NO_NATIVE_ENGINE" "-pthread" "-ffunction-sections"
