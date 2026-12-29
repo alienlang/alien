@@ -1,6 +1,7 @@
 (module entry_mods.builds
-  (export need targets compile-leaf check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver run-teardown-driver)
+  (export need targets compile-leaf tracked check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver run-teardown-driver)
   (import sh :as sh)
+  (import str :as s)
 
   ;; Stop the suite with a useful message when a check fails.
   (def need ((ok bool) (msg str)) -> i64
@@ -19,21 +20,35 @@
           (vec "aarch64-apple-ios" (list "--minos" "16.0"))
           (vec "aarch64-apple-darwin" (list "--minos" "13.0"))))
 
+  ;; The leaf source with other names for malloc and free, which its harness and leaf_driver.aln define. That makes its leaks
+  ;; and double frees visible to them.
+  (def tracked ((src str)) -> str
+    (let ((out (s/replace-all (s/replace-all src "\"malloc\")" "\"amm_track_malloc\")") "\"free\")" "\"amm_track_free\")")))
+      (if (fx= (len out) (fx+ (len src) 20)) out (error "core_boundary_test: the leaf no longer declares malloc and free once"))))
+
+  ;; What the source declares about the leaf's C calls and its two callbacks, for the verifier: the engine takes eight
+  ;; arguments, of which x86-64 passes two on the stack, and trap_text takes none. The dump can't vouch for itself.
+  (def- c-calls ((target str) (heap str)) -> (list str)
+    (list "--allow-extern-c" "--extern-c-scalar" "amm_run" "--extern-c-scalar" (cat heap "free") "--extern-c-fp-args"
+          (cat heap "malloc=0:0:1:i," heap "free=0:0:1:n,amm_run=0:0:6:i,"
+               (if (s/starts-with target "x86-64") "@xfn:amm_s_engine=0:3:2,@xfn:amm_s_execute=0:0:0" "@amm_s_engine=0:3:0,@amm_s_execute=0:0:0"))))
+
   ;; Compile one leaf source with --verify-ir, then replay the strict verifier against its MIR and object.
-  (def compile-leaf ((root str) (tmp str) (src str) (target str) (extra (list str)) (name str) (header bool)) -> str !exec
+  (def compile-leaf ((root str) (tmp str) (src str) (target str) (extra (list str)) (name str) (header bool)) -> str (!fs-ro !exec)
     (let* ((obj (cat tmp "/" name ".o")) (mir (cat tmp "/" name ".mir"))
+           (heap (if (s/contains (read-file src) "amm_track_malloc") "amm_track_" ""))
            (hdr (if header (list "--emit-header" (cat tmp "/amm_leaf_s.h")) nil))
            (_1 (must (cat "leaf " name " for " target)
                      (append (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2"
-                                   "--verify-ir" "--caps" "none" "--emit-mir" mir)
+                                   "--allow-extern-c" "--verify-ir" "--caps" "none" "--emit-mir" mir)
                              (append extra (append hdr (list "--file" src "--out-obj" obj))))))
            (_2 (must (cat "IR verification " name " for " target)
                      (append (list (cat root "/build/alien-ir-verify") "--strict-unpriv" "--target" target)
-                             (append extra (list "--air-file" mir "--obj-file" obj))))))
+                             (append extra (append (c-calls target heap) (list "--air-file" mir "--obj-file" obj)))))))
       obj))
 
   ;; Verify the clean leaf for every target; the host object gets rebuilt with the header the C code includes.
-  (def check-targets ((root str) (tmp str) (src str) (xs (list (vec any)))) -> i64 (!io !exec)
+  (def check-targets ((root str) (tmp str) (src str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
     (if (null xs)
       0
       (let* ((t (at (car xs) 0)) (_ (compile-leaf root tmp src t (at (car xs) 1) (cat "leaf-" t) nil)))
@@ -41,18 +56,16 @@
         (check-targets root tmp src (cdr xs)))))
 
   ;; The generated leaf header has lower-case struct tags. With the public ones it agrees with amm_core.h, as in amm_core.c.
-  (def- public-tags () -> (list str) (list "-Dammimage=AmmImage" "-Dammprobe=AmmProbe" "-Dammmeta=AmmMeta"))
+  (def- public-tags () -> (list str) (list "-Dammlimits=AmmLimits" "-Dammimage=AmmImage" "-Dammprobe=AmmProbe" "-Dammmeta=AmmMeta"))
 
-  ;; Build the harness against one leaf object and one C wrapper source. The wrapper alone gets its
-  ;; heap calls renamed, which is what makes its leaks and double frees visible to the harness. The extra arguments go to
-  ;; the harness compiler and linker.
+  ;; Build the harness against one tracked leaf object and one C wrapper source. The extra arguments go to the harness compiler and linker.
   (def- link-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str) (extra (list str))) -> str !exec
     (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
            (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                         (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
                         (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
            (_1 (must (cat "C wrapper " name)
-                     (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
+                     (append flags (list "-c" core-src "-o" core-o))))
            (_2 (must (cat "harness " name) (append flags (append (public-tags) (append extra (list (cat tmp "/harness.c") core-o leaf-o "-lm" "-lpthread" "-o" bin)))))))
       bin))
 

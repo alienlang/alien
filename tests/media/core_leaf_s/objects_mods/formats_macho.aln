@@ -3,7 +3,7 @@
 (module core_leaf_s.objects_mods.formats_macho
   (import sh :as sh)
   (import str :as s)
-  (import core_leaf_s.objects_mods.formats_elf :only (rd-u32 cstr-at public-names same-names-p))
+  (import core_leaf_s.objects_mods.formats_elf :only (rd-u32 cstr-at public-names import-names same-names-p undefined-ok-p))
   (export macho-symtab macho-symbols-ok-p verify-macho-obj)
 
   ;; Walk Mach-O64 load commands returning `#(build_ok symoff nsyms iext next nund stroff)`.
@@ -36,22 +36,32 @@
            (open-macho-names bs strs (fx+ p 16) end
              (cons (if (and (fx= (byte bs (fx+ p 4)) 15) (s/starts-with name "_")) (sub name 1 (len name)) (cat "!" name)) open))))))
 
-  ;; File offsets `#(first end names)` of the external definitions of a Mach-O64 object and its string table, or nil when the
-  ;; build version is wrong, a symbol is undefined or fewer than 25 are defined.
+  ;; C names of the undefined symbols, which start with "_" and have n_type 0x01 (N_UNDF|N_EXT). A `!` marks any other entry.
+  (def- needed-macho-names ((bs str) (strs i64) (p i64) (end i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= p end) acc)
+      ((fx> (fx+ p 16) (len bs)) (cons "!" acc))
+      (t (let ((name (cstr-at bs (fx+ strs (rd-u32 bs p)))))
+           (needed-macho-names bs strs (fx+ p 16) end
+             (cons (if (and (fx= (byte bs (fx+ p 4)) 1) (s/starts-with name "_")) (sub name 1 (len name)) (cat "!" name)) acc))))))
+
+  ;; File offsets `#(first end names last)` of the external definitions of a Mach-O64 object, its string table and the end of the
+  ;; undefined symbols that follow them, or nil when the build version is wrong or fewer than 25 symbols are defined.
   (def macho-symtab ((bs str) (want-plat i64) (want-minos i64)) -> (? (vec i64))
     (let* ((lc (scan-macho-lcs bs 32 (rd-u32 bs 16) want-plat want-minos nil 0 0 0 0 -1 0))
            (symoff (at lc 1)) (iext (at lc 3)) (next (at lc 4)) (first (fx+ symoff (fx* iext 16))))
-      (if (and (at lc 0) (fx>= next 25) (fx= (at lc 5) 0) (fx<= (fx+ iext next) (at lc 2)))
-        (vec first (fx+ first (fx* next 16)) (at lc 6))
+      (if (and (at lc 0) (fx>= next 25) (fx>= (at lc 5) 0) (fx= (fx+ iext (fx+ next (at lc 5))) (at lc 2)))
+        (vec first (fx+ first (fx* next 16)) (at lc 6) (fx+ first (fx* (fx+ next (at lc 5)) 16)))
         nil)))
 
-  ;; True when a Mach-O64 object offers other images exactly the public functions, by their whole names.
+  ;; True when a Mach-O64 object offers other images exactly the public functions and needs exactly the imports, by their whole names.
   (def macho-symbols-ok-p ((bs str) (want-plat i64) (want-minos i64)) -> bool
     (if-some (tab (macho-symtab bs want-plat want-minos))
-      (same-names-p (open-macho-names bs (at tab 2) (at tab 0) (at tab 1) nil) (public-names))
+      (and (same-names-p (open-macho-names bs (at tab 2) (at tab 0) (at tab 1) nil) (public-names))
+           (same-names-p (needed-macho-names bs (at tab 2) (at tab 1) (at tab 3) nil) (import-names)))
       nil))
 
-  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, 0 UND, symbol visibility, and `llvm-nm -u` (0=ok, 1=skip, -1=fail).
+  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, symbols, and the imports again via `llvm-nm -u` (0=ok, 1=skip, -1=fail).
   (def verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
     (let ((bs (read-file obj)))
       (cond
@@ -60,4 +70,4 @@
         ((not (macho-symbols-ok-p bs want-plat want-minos)) -1)
         ((null lnm) 1)
         (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
-             (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))
+             (if (and (fx= (at r 0) 0) (undefined-ok-p (at r 1) "_")) 0 -1)))))))

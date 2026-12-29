@@ -25,6 +25,9 @@
   (def- exports-all-p ((lines (list str)) (names (list str))) -> bool
     (or (null names) (and (has-dynsym-export-p lines (car names)) (exports-all-p lines (cdr names)))))
 
+  ;; The functions of amm_core.h that amm_core.c defines in both profiles.
+  (def- c-names () -> (list str) (list "amm_encode" "amm_exif_tiff_orientation" "amm_last_error" "amm_limits_default" "amm_shutdown"))
+
   ;; Build -shared -fPIC .so (amm_core.c + stubs + leaf .o) for one AMM_PROFILE and verify 0 JUMP_SLOT & 0 exported amm_s_*.
   (def- check-one-so ((cc str) (re str) (root str) (wd str) (stub str) (obj str) (prof str)) -> i64 (!io !exec)
     (let* ((so (sh/path-join wd (cat "libamm_leaf_p" prof ".so")))
@@ -41,7 +44,7 @@
         ((s/contains (at rr 1) "amm_s_")
          (progn (print-err (cat "[FAIL] shared .so p" prof " has relocation for amm_s_*:\n" (at rr 1))) -1))
         ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms p" prof ":\n" (at sr 2))) -1))
-        ((not (exports-all-p (s/split-lines (at sr 1)) (cons "amm_exif_tiff_orientation" (public-names))))
+        ((not (exports-all-p (s/split-lines (at sr 1)) (append (c-names) (public-names))))
          (progn (print-err (cat "[FAIL] shared .so p" prof " misses a public GLOBAL DEFAULT FUNC in dynsym:\n" (at sr 1))) -1))
         ((s/contains (at sr 1) "amm_s_")
          (progn (print-err (cat "[FAIL] shared .so p" prof " exports amm_s_* in dynsym:\n" (at sr 1))) -1))

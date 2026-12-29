@@ -48,8 +48,8 @@
                       (vec "aarch64-apple-ios" (list "--minos" "16.0") 2 1048576)
                       (vec "aarch64-apple-ios-sim" (list "--minos" "16.0") 7 1048576)
                       (vec "aarch64-apple-darwin" (list "--minos" "13.0") 1 851968))))
-    (if (null nm) (print "[SKIP] core_leaf_s_test (ELF 0 UND): nm not found"))
-    (if (null lnm) (print "[SKIP] core_leaf_s_test (Mach-O 0 UND): llvm-nm not found"))
+    (if (null nm) (print "[SKIP] core_leaf_s_test (ELF imports via nm): nm not found"))
+    (if (null lnm) (print "[SKIP] core_leaf_s_test (Mach-O imports via llvm-nm): llvm-nm not found"))
     (sh/with-temp-dir "amm-leaf-s"
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
@@ -58,7 +58,7 @@
           (cond
             ((fx< os 0) 1)
             ((fx= (fx+ o2 os) 0)
-             (progn (print "[PASS] core_leaf_s_test (7 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
+             (progn (print "[PASS] core_leaf_s_test (7 targets, 3 imports, 0 x18/x28, 0 JUMP_SLOT, ASan/UBSan + Valgrind)")
                     (print "MEDIA_CORE_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] core_leaf_s_test (7 targets verified; see [SKIP] lines above)")
                       (print "MEDIA_CORE_LEAF_S_OK") 0))))))))

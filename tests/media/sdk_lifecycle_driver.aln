@@ -9,6 +9,10 @@
 
 (import sdk_lifecycle_mods.search :only (mixes))
 
+;; The leaf's public functions submit commands through amm_run. No schedule calls them.
+(export-c "amm_run" no-run ((_kind i64) (_args c-ptr) (_lim c-ptr) (_out c-ptr) (_size i64) (_olen c-ptr)) -> i32)
+(def no-run ((_kind i64) (_args int) (_lim int) (_out int) (_size i64) (_olen int)) -> i64 (error "sdk_lifecycle_driver: unexpected amm_run"))
+
 ;; Entry point.
 (def main () -> i64 (!io !ffi)
   (progn (print (cat "SDK_LIFECYCLE_OK worlds=" (str (mixes 0 0 0 0)))) 0))

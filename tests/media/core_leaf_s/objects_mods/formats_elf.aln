@@ -3,7 +3,7 @@
 (module core_leaf_s.objects_mods.formats_elf
   (import sh :as sh)
   (import str :as s)
-  (export rd-u32 cstr-at public-names same-names-p elf-symtab elf-symbols-ok-p verify-elf-obj)
+  (export rd-u32 cstr-at public-names import-names same-names-p elf-symtab elf-symbols-ok-p undefined-ok-p verify-elf-obj)
 
   ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
   (def- rd-u16 ((bs str) (off i64)) -> i64
@@ -22,14 +22,29 @@
     (let ((e (if (and (fx>= p 0) (fx< p (len bs))) (bytes-find-byte-in bs p (len bs) 0) -1))) (if (fx< e p) "" (sub bs p e))))
 
   ;; The functions of amm_core.h that the leaf defines. No other leaf may leave the library.
-  (def public-names () -> (list str) (list "amm_abi_version" "amm_image_init" "amm_meta_init" "amm_probe_init"))
+  (def public-names () -> (list str)
+    (list "amm_abi_version" "amm_buffer_free" "amm_camera_nv21_grade" "amm_decode" "amm_decode_region" "amm_decode_thumbnail"
+          "amm_decode_thumbnail_ex" "amm_exif_orientation" "amm_extract_meta" "amm_host_alloc" "amm_image_free" "amm_image_init"
+          "amm_meta_free" "amm_meta_init" "amm_probe" "amm_probe_init"))
+
+  ;; The C functions that the leaf calls. It may need nothing else.
+  (def import-names () -> (list str) (list "amm_run" "free" "malloc"))
 
   ;; True when both lists hold the same whole names, each equally often, in any order.
   (def same-names-p ((xs (list str)) (ys (list str))) -> bool
     (equal (s/sort-strings xs) (s/sort-strings ys)))
 
+  ;; Every name with the prefix in front.
+  (def- prefixed ((prefix str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat prefix (car names)) (prefixed prefix (cdr names)))))
+
+  ;; The words of an `nm -u` listing without its type letters.
+  (def- without-type ((words (list str))) -> (list str)
+    (cond ((null words) nil) ((equal (car words) "U") (without-type (cdr words))) (t (cons (car words) (without-type (cdr words))))))
+
   ;; Scan ELF64 .symtab entries. Returns the number of hidden definitions and the names of all others that another object
-  ;; could bind to, global or weak. A `!` marks an undefined, protected or internal one, which no name allows.
+  ;; could bind to, global or weak. A `?` marks a global undefined one with default visibility. A `!` marks any other undefined,
+  ;; protected or internal one, which no name allows.
   (def- scan-elf-symtab ((bs str) (strs i64) (off i64) (end i64) (hidden i64) (open (list str))) -> (values i64 (list str))
     (if (fx>= off end)
       (values hidden open)
@@ -38,7 +53,7 @@
         (cond
           (local (scan-elf-symtab bs strs next end hidden open))
           ((and (fx= vis 2) (not undef)) (scan-elf-symtab bs strs next end (fx+ hidden 1) open))
-          (t (scan-elf-symtab bs strs next end hidden (cons (if (or undef (fx> vis 0)) (cat "!" name) name) open)))))))
+          (t (scan-elf-symtab bs strs next end hidden (cons (cond ((and undef (fx= (byte bs (fx+ off 4)) 16) (fx= vis 0)) (cat "?" name)) ((or undef (fx> vis 0)) (cat "!" name)) (t name)) open)))))))
 
   ;; File offsets `#(first end names)` of the SHT_SYMTAB (type 2) entries and their string table, searched from section idx on.
   (def- find-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (idx i64)) -> (? (vec i64))
@@ -56,14 +71,19 @@
   ;; The symbol table of a whole ELF64 object, or nil.
   (def elf-symtab ((bs str)) -> (? (vec i64)) (find-elf-symtab bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0))
 
-  ;; True when an ELF64 object offers other objects exactly the public functions, and at least 25 hidden leaves to its own library.
+  ;; True when an ELF64 object offers other objects exactly the public functions, needs exactly the imports, and has at least 25
+  ;; hidden leaves for its own library.
   (def elf-symbols-ok-p ((bs str)) -> bool
     (if-some (tab (elf-symtab bs))
       (bind (hidden open) (scan-elf-symtab bs (at tab 2) (at tab 0) (at tab 1) 0 nil)
-        (and (fx>= hidden 25) (same-names-p open (public-names))))
+        (and (fx>= hidden 25) (same-names-p open (append (prefixed "?" (import-names)) (public-names)))))
       nil))
 
-  ;; Verify ELF64 relocatable object magic, e_machine, symbol visibility, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+  ;; True when `nm -u` lists exactly the imports. Mach-O names start with the prefix "_".
+  (def undefined-ok-p ((listing str) (prefix str)) -> bool
+    (same-names-p (without-type (s/split-ws listing)) (prefixed prefix (import-names))))
+
+  ;; Verify ELF64 relocatable object magic, e_machine, symbols, and the imports again via `nm -u` (0=ok, 1=skip, -1=fail).
   (def verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
     (let ((bs (read-file obj)))
       (cond
@@ -73,4 +93,4 @@
         ((not (elf-symbols-ok-p bs)) -1)
         ((null nm) 1)
         (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
-             (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))
+             (if (and (fx= (at r 0) 0) (undefined-ok-p (at r 1) "")) 0 -1)))))))

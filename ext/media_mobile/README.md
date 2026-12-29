@@ -76,10 +76,10 @@ Run these from the repository root. `tests/media/sdk_build_test.aln` runs the na
 
 - **Requirements:** `amm_core.c` needs a 64-bit little-endian target. Other targets stop at a compile-time `_Static_assert` or `#error`.
 - **Generated headers:** `amm_leaf_s.h` and `amm_native.h` are private to the build. Keep them in a build directory. Your app needs only `ext/media_mobile/core/amm_core.h`.
-- **Exported names:** `amm_abi_version`, `amm_image_init`, `amm_probe_init` and `amm_meta_init` come from the leaf object, where they have
-  default visibility even with `--hidden`. The `amm_alien_*`, `amm_native_*` and `amm_profile_level` functions of the engine object have it too.
-  `-fvisibility=hidden` covers only the functions in `amm_core.c`. If you link the SDK into a shared library that must not export the
-  others, tell the linker:
+- **Exported names:** most functions of `amm_core.h` come from the leaf object, where they have default visibility even with `--hidden`.
+  The `amm_alien_*`, `amm_native_*` and `amm_profile_level` functions of the engine object have it too. `-fvisibility=hidden` covers only
+  the functions in `amm_core.c`: `amm_encode`, `amm_shutdown`, `amm_last_error`, `amm_limits_default`, `amm_exif_tiff_orientation` and
+  `amm_host_alloc_meta`. If you link the SDK into a shared library that must not export the others, tell the linker:
   - **Linux and Android (GNU ld, LLD):** pass a version script that names your own exports and ends in `local: *;`, with
     `-Wl,--version-script=FILE`. `android/build_aar.aln` does this and exports only `Java_dev_alien_media_*`.
   - **macOS and iOS (Apple ld):** there are no version scripts. List your own exports in a file for `-Wl,-exported_symbols_list,FILE`, or the
@@ -93,7 +93,7 @@ Native C11, decode-only, with your code in `app.c`:
 
 ```sh
 mkdir -p build/media_sdk/decode
-build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
+build/alien --alien-s --hidden --target x86-64-linux -O2 --allow-extern-c --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
   --emit-header build/media_sdk/decode/amm_leaf_s.h --out-obj build/media_sdk/decode/amm_core_leaf_s.o
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
   --file lib/media_mods/media_ffi_decode_native.aln --emit-header build/media_sdk/decode/amm_native.h --out-obj build/media_sdk/decode/amm_native.o
@@ -107,7 +107,7 @@ Native C11, full profile, with your code in `app.c`:
 
 ```sh
 mkdir -p build/media_sdk/full
-build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
+build/alien --alien-s --hidden --target x86-64-linux -O2 --allow-extern-c --verify-ir --caps none --file ext/media_mobile/core/amm_core_leaf_s.als \
   --emit-header build/media_sdk/full/amm_leaf_s.h --out-obj build/media_sdk/full/amm_core_leaf_s.o
 build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
   --file lib/media_mods/media_ffi_full_native.aln --emit-header build/media_sdk/full/amm_native.h --out-obj build/media_sdk/full/amm_native.o
@@ -125,3 +125,6 @@ Other targets:
 - **Web / Wasm32 (zero-import):** `./ext/media_mobile/web/build_web.aln <out_dir>` and `./tests/media/web_sdk_suite.aln <out_dir>`.
   - **Build flags (`--wasm-strip --wasm-compact`):** Release modules use a 192 KiB Wasm shadow stack, exercised by the SDK suite with 1080p VP8, JPEG, PNG, and WebP lossless encode and decode cases. Recoverable `xa-try` traps require Wasm EH. `build_web.aln` prints raw and `gzip -9n` sizes for both profiles.
   - **Live Wasm linear-memory OOB contract:** Static invalid spans (`ptr == 0`, `len <= 0`, `ptr + len > 2^32 - 1`, overlapping buffers) return `-1` (`-AMM_ERR_INVALID_ARG`). Spans that pass static range checks but exceed live `memory.size` fail closed via `rt_ffi_ptr_add_raw` -> `export-c` `0` recoverable trap sentinel BEFORE any read or write occurs (because `wasm32-web` forbids `!try` and exposes no user-level `memory.size` builtin), and `AlienMediaWasm` poisons and discards the instance on any `0` sentinel. The one exception is a heap filled by earlier calls: that call runs again, once, in a new instance (see [Media](../../docs/media.md)).
+
+### Unwinding and thread cancellation
+No C++ exception and no forced stack unwind may cross the public `amm_*` functions (Typed Alien-S leaf frames carry no unwind tables). The public functions are not async-cancel-safe, and any custom `malloc` or `free` replacement linked with `amm_core` must not act as a POSIX cancellation point.

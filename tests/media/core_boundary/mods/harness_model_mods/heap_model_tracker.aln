@@ -29,7 +29,7 @@
       "static void put32(uint8_t *p, uint32_t v) { memcpy(p,&v,4); }\n"
       "static void put64(uint8_t *p, uint64_t v) { memcpy(p,&v,8); }\n"
       "static uint64_t get64(const uint8_t *p) { uint64_t v; memcpy(&v,p,8); return v; }\n"
-      "/* The wrapper build renames malloc and free, so leaks and extra frees are visible here. */\n"
+      "/* The leaf calls these instead of malloc and free, so leaks and extra frees are visible here. */\n"
       "struct ent { void *p; size_t n; int live; };\n"
       "static struct ent g_ents[8192]; static int g_nent; static pthread_mutex_t g_tmu = PTHREAD_MUTEX_INITIALIZER;\n"
       "static _Atomic int g_fail_malloc;\n"

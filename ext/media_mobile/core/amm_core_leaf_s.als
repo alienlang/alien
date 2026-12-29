@@ -1,9 +1,10 @@
 ;;; Alien Mobile Media Typed Alien-S zero-GC native leaf module (`ext/media_mobile/core/amm_core_leaf_s.als`).
-;;; Compiled via `build/alien --alien-s --hidden --caps none --verify-ir --out-obj` (-O2 or -Os) for x86-64/AArch64 Linux,
-;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
-;;; Owns overlap, limits/wire packing, span/encode/NV21 validation, struct init, output contracts, allocator records and the
-;;; worker lifecycle. amm_core.c next to it keeps only what needs libc, pthreads or thread-local storage, which a leaf can't call.
-;;; The public functions of amm_core.h that need none of those are the leaves with default visibility. All others stay hidden.
+;;; Compiled via `build/alien --alien-s --hidden --caps none --allow-extern-c --verify-ir --out-obj` (-O2 or -Os) for x86-64/AArch64
+;;; Linux, Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC.
+;;; Owns overlap, limits/wire packing, span/encode/NV21 validation, struct init, output contracts, allocator records, requests, the
+;;; worker lifecycle and most public functions of amm_core.h. Those are the leaves with default visibility. All others stay hidden.
+;;; The object needs three C functions: malloc, free and amm_run. amm_core.c next to it keeps amm_run, whose errors are thread-local,
+;;; the pthread worker, and the public functions whose C types can't be declared here.
 
 ;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and amm_core.c compares both with its own.
 (struct-layout AmmLimits (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64)
@@ -19,25 +20,6 @@
 
 ;; Return the frozen ABI version (AMM_ABI_VERSION_CURRENT).
 (def amm_abi_version () -> u32 (attrs (visibility default)) (return 1))
-
-;; View the record of a C caller as words. The narrowest record alignment, that of AmmProbe, allows only 32-bit ones.
-(def- amm_s_words ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
-
-;; Zero a public record of size bytes, padding included, and store its size in struct_size. A NULL record is left alone.
-(def- amm_s_init_record ((addr i64) (size i64)) -> void
-  (if (!= addr 0)
-    (let-mv ((w (ptr u32 mut)) (zero i64)) (call-leaf amm_s_words addr)
-      (ptr-put-u32! w 0 size)
-      (let ((i i64 1))
-        (while (< i (sar size 2)) (ptr-put-u32! w i zero) (set! i (+ i 1)))))))
-
-;; Public initializers of the three output records.
-(def amm_image_init ((img (ptr AmmImage mut))) -> void (attrs (visibility default))
-  (call-leaf amm_s_init_record (ptr-addr img) (sizeof AmmImage)))
-(def amm_probe_init ((out (ptr AmmProbe mut))) -> void (attrs (visibility default))
-  (call-leaf amm_s_init_record (ptr-addr out) (sizeof AmmProbe)))
-(def amm_meta_init ((out (ptr AmmMeta mut))) -> void (attrs (visibility default))
-  (call-leaf amm_s_init_record (ptr-addr out) (sizeof AmmMeta)))
 
 ;; Return 1 iff unsigned byte spans [a0..a0+alen) and [b0..b0+blen) overlap; 0 on NULL or zero len.
 (def amm_s_spans_overlap ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64
@@ -482,13 +464,14 @@
 8amm: internal extract_meta output length mismatch")
 
 ;; Resolve a one-based diagnostic index on the cold path and terminate even a truncated TLS message. Negative AmmError distinguishes failure from a valid span. No string pointers escape the leaf.
+;; The digit is masked, not subtracted from 48: with --allow-extern-c the AArch64 verifier must see that no table address is in the result.
 (def- amm_s_reject ((err (slice u8 mut)) (rows (slice u8)) (index i64)) -> i64
   (let ((i i64 0) (row i64 1) (n i64 0))
     (while (and (< row index) (< i (len rows)))
       (if (= (at rows i) 10) (set! row (+ row 1)))
       (set! i (+ i 1)))
     (if (or (!= row index) (>= i (len rows))) (return -8))
-    (let ((code i64 (- 48 (at rows i))))
+    (let ((code i64 (- 0 (bit-and (at rows i) 15))))
       (set! i (+ i 1))
       (if (and (not (slice-null? err)) (> (len err) 0))
         (progn
@@ -891,3 +874,193 @@
   (if (= (call-leaf amm_s_jni_pack_image rec fields) 0) (return (call-leaf amm_s_jni_error err 9)))
   (if (= kind 10) (put-u32! fields 24 (field-get AmmImage thumbnail_source rec 0)))
   (return 0))
+
+;;; Host boundary. From here on, leaves take struct pointers from C or call C, which Win64 objects can't do yet. The Win64 parity
+;;; suite cuts the file at this line.
+
+;; A submitted command. amm_run owns the storage until the worker hands it back, and knows only its size. own is the AmmAllocCtx or
+;; AmmMetaAllocCtx of the command. err is not the caller's thread-local text, which may be the input of this command.
+(struct-layout AmmRequest (kind i64) (args (ptr i64)) (extent i64) (raw i64) (rc i64) (limits (array u8 56)) (wire (array u8 32))
+  (own (array u8 48)) (err (array u8 512)))
+;; An AmmAllocCtx as bytes, which makes a caller's address a checked slice.
+(struct-layout AmmAllocBytes (b (array u8 16)))
+
+(extern-c host-malloc ((n u64)) -> c-ptr "malloc")
+(extern-c host-free ((p c-ptr)) -> void "free")
+;; Has the worker run one command and publishes its result. Keeps no pointer past its return.
+(extern-c host-run ((kind i64) (args (ptr i64)) (lim (ptr AmmLimits)) (out c-ptr) (size i64) (olen (ptr usize mut))) -> i32 "amm_run")
+
+;; View the record of a C caller as words. The narrowest record alignment, that of AmmProbe, allows only 32-bit ones.
+(def- amm_s_words ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))
+
+;; Zero a public record of size bytes, padding included, and store its size in struct_size. A NULL record is left alone.
+(def- amm_s_init_record ((addr i64) (size i64)) -> void
+  (if (!= addr 0)
+    (let-mv ((w (ptr u32 mut)) (zero i64)) (call-leaf amm_s_words addr)
+      (ptr-put-u32! w 0 size)
+      (let ((i i64 1))
+        (while (< i (sar size 2)) (ptr-put-u32! w i zero) (set! i (+ i 1)))))))
+
+;; Public initializers of the three output records.
+(def amm_image_init ((img (ptr AmmImage mut))) -> void (attrs (visibility default))
+  (call-leaf amm_s_init_record (ptr-addr img) (sizeof AmmImage)))
+(def amm_probe_init ((out (ptr AmmProbe mut))) -> void (attrs (visibility default))
+  (call-leaf amm_s_init_record (ptr-addr out) (sizeof AmmProbe)))
+(def amm_meta_init ((out (ptr AmmMeta mut))) -> void (attrs (visibility default))
+  (call-leaf amm_s_init_record (ptr-addr out) (sizeof AmmMeta)))
+
+;; Allocate nbytes into one slot of an allocator context. NULL when the slot refuses the request or malloc has no memory.
+(def amm_s_host_alloc ((own (slice u8 mut)) (slot i64) (nbytes i64)) -> c-ptr
+  (let ((want i64 (call-leaf amm_s_host_alloc_size own slot nbytes)))
+    (if (= want 0) (return 0))
+    (let ((p c-ptr (host-malloc want)))
+      (if (and (!= p 0) (= (call-leaf amm_s_host_alloc_record own slot p nbytes) 0))
+        (progn (host-free p) (return 0)))
+      (return p))))
+
+;; View a single-output context as a slice.
+(def- amm_s_host_alloc_one ((ctx (ptr AmmAllocBytes mut)) (nbytes i64)) -> c-ptr
+  (field-slice own AmmAllocBytes b ctx)
+  (return (call-leaf amm_s_host_alloc own 0 nbytes)))
+
+;; Allocator callback of the engine for every command with one output.
+(def amm_host_alloc ((vctx c-ptr) (nbytes i64)) -> c-ptr (attrs (visibility default))
+  (if (= vctx 0) (return 0))
+  (return (call-leaf amm_s_host_alloc_one (ptr-cast vctx (ptr AmmAllocBytes mut)) nbytes)))
+
+;; Free a block by the address that a record holds. NULL is fine.
+(def- amm_s_free ((p c-ptr)) -> void (host-free p))
+
+;; Free whatever a command allocated and will not publish.
+(def- amm_s_discard ((kind i64) (own (slice u8))) -> void
+  (let ((i i64 0) (n i64 (call-leaf amm_s_owned_slots kind)))
+    (while (< i n)
+      (call-leaf amm_s_free (load-u64 own (shl i 3)))
+      (set! i (+ i 1)))))
+
+;; Check a public call and fill the request that the worker will read. Returns 0, or a negative AmmError with its text in err.
+(def amm_s_open ((kind i64) (profile i64) (args (ptr i64)) (lim (slice u8)) (out (slice u8 mut)) (olen (slice u8 mut))
+                 (err (slice u8 mut)) (r (ptr AmmRequest mut))) -> i64
+  (field-slice limits AmmRequest limits r)
+  (let ((extent i64 (call-leaf amm_s_prepare kind profile args lim limits out olen err)))
+    (if (< extent 0) (return extent))
+    (field-put! AmmRequest kind r kind)
+    (field-put! AmmRequest args r args)
+    (field-put! AmmRequest extent r extent)
+    (return 0)))
+
+;; View the C string at an address. It never overlaps the text buffer that it is copied to.
+(def- amm_s_text ((addr i64)) -> (values (ptr u8) i64) (return (values addr 0)))
+
+;; Call the engine with the vector, the extent and the four buffers of a request.
+(def- amm_s_engine ((engine (c-fn ((kind i64) (args u64) (extent i64) (limits c-ptr) (own c-ptr) (wire c-ptr) (err c-ptr) (cap i64)) -> i64))
+                    (r (ptr AmmRequest)) (limits c-ptr) (own c-ptr) (wire c-ptr) (err c-ptr)) -> i64
+  (return (call-fn-ptr engine (field-get AmmRequest kind r) (ptr-addr (field-get AmmRequest args r)) (field-get AmmRequest extent r)
+                       limits own wire err (countof AmmRequest err))))
+
+;; Run a request on the worker: call the engine, check its reply, and free the outputs of a failed command. A NULL engine is the
+;; trap that a test injects. Returns 1 when the runtime trapped, with the message of trap_text in the request.
+(def amm_s_execute ((r (ptr AmmRequest mut))
+                    (engine (c-fn ((kind i64) (args u64) (extent i64) (limits c-ptr) (own c-ptr) (wire c-ptr) (err c-ptr) (cap i64)) -> i64))
+                    (trap_text (c-fn () -> (ptr u8)))) -> i64
+  (field-slice own AmmRequest own r)
+  (field-slice wire AmmRequest wire r)
+  (field-slice err AmmRequest err r)
+  (let ((kind i64 (field-get AmmRequest kind r)) (at i64 (ptr-addr r)) (raw i64 0))
+    (if (not (ptr-null? engine))
+      (set! raw (call-leaf amm_s_engine engine r (+ at (offsetof AmmRequest limits)) (+ at (offsetof AmmRequest own))
+                           (+ at (offsetof AmmRequest wire)) (+ at (offsetof AmmRequest err)))))
+    (field-put! AmmRequest raw r raw)
+    (let ((rc i64 (call-leaf amm_s_result kind raw own wire)))
+      (if (!= rc 0) (call-leaf amm_s_discard kind own))
+      (field-put! AmmRequest rc r (if (< rc 0) 8 rc))
+      (if (>= rc 0) (return 0))
+      (let-mv ((text (ptr u8)) (_n i64)) (call-leaf amm_s_text (ptr-addr (call-fn-ptr trap_text)))
+        (call-leaf amm_s_trap_text err text))
+      (return 1))))
+
+;; Finish a request on the submitting thread, where why is the lifecycle's refusal or 0. Returns an AmmError with its text in err,
+;; or a negative one after freeing outputs that break their contract, which must trap the runtime.
+(def amm_s_close ((why i64) (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut)) (r (ptr AmmRequest mut))) -> i64
+  (field-slice own AmmRequest own r)
+  (field-slice wire AmmRequest wire r)
+  (let* ((kind i64 (field-get AmmRequest kind r))
+         (rc i64 (field-get AmmRequest rc r)))
+    (let-mv ((text (ptr u8)) (_n i64)) (call-leaf amm_s_text (+ (ptr-addr r) (offsetof AmmRequest err)))
+      (set! rc (call-leaf amm_s_handback why rc text err)))
+    (set! rc (call-leaf amm_s_publish kind rc (field-get AmmRequest raw r) own wire out olen err))
+    (if (< rc 0) (call-leaf amm_s_discard kind own))
+    (return rc)))
+
+;; Release the blocks that amm_encode, a decode or amm_extract_meta gave to the caller, and reset their record.
+(def amm_buffer_free ((buf (ptr u8 mut))) -> void (attrs (visibility default))
+  (host-free (ptr-cast buf c-ptr)))
+(def amm_image_free ((img (ptr AmmImage mut))) -> void (attrs (visibility default))
+  (if (ptr-null? img) (return))
+  (call-leaf amm_s_free (field-get AmmImage data img))
+  (call-leaf amm_s_init_record (ptr-addr img) (sizeof AmmImage)))
+(def amm_meta_free ((m (ptr AmmMeta mut))) -> void (attrs (visibility default))
+  (if (ptr-null? m) (return))
+  (call-leaf amm_s_free (field-get AmmMeta icc_data m))
+  (call-leaf amm_s_free (field-get AmmMeta exif_data m))
+  (call-leaf amm_s_free (field-get AmmMeta xmp_data m))
+  (call-leaf amm_s_init_record (ptr-addr m) (sizeof AmmMeta)))
+
+;; Submit one of the three commands that read a file into one record of size bytes. Their vector is {in, n, out}.
+(def- amm_s_read ((kind i64) (in (ptr u8)) (n i64) (out c-ptr) (size i64)) -> i32
+  (alloca-fixed a (array i64 3)
+    (ptr-put-i64! a 0 (ptr-addr in))
+    (ptr-put-i64! a 1 n)
+    (ptr-put-i64! a 2 out)
+    (return (host-run kind a 0 out size 0))))
+(def amm_exif_orientation ((in (ptr u8)) (n usize) (out (ptr u8 mut))) -> i32 (attrs (visibility default))
+  (return (call-leaf amm_s_read 1 in n (ptr-addr out) 1)))
+(def amm_probe ((in (ptr u8)) (n usize) (out (ptr AmmProbe mut))) -> i32 (attrs (visibility default))
+  (return (call-leaf amm_s_read 6 in n (ptr-addr out) (sizeof AmmProbe))))
+(def amm_extract_meta ((in (ptr u8)) (n usize) (out (ptr AmmMeta mut))) -> i32 (attrs (visibility default))
+  (return (call-leaf amm_s_read 8 in n (ptr-addr out) (sizeof AmmMeta))))
+
+;; Submit a command with an AmmImage result: {in, n, lim, out, w, h, option, x, y}. The option is 4 for a region (7), which alone
+;; reads x and y, and the preview choice for a thumbnail (9). A plain decode (2) leaves everything after out zero.
+(def- amm_s_image ((kind i64) (in (ptr u8)) (n i64) (lim (ptr AmmLimits)) (out (ptr AmmImage mut)) (w i64) (h i64) (option i64)
+                   (x i64) (y i64)) -> i32
+  (alloca-fixed a (array i64 9)
+    (ptr-put-i64! a 0 (ptr-addr in))
+    (ptr-put-i64! a 1 n)
+    (ptr-put-i64! a 2 (ptr-addr lim))
+    (ptr-put-i64! a 3 (ptr-addr out))
+    (ptr-put-i64! a 4 w)
+    (ptr-put-i64! a 5 h)
+    (ptr-put-i64! a 6 option)
+    (ptr-put-i64! a 7 x)
+    (ptr-put-i64! a 8 y)
+    (return (host-run kind a lim (ptr-cast out c-ptr) (sizeof AmmImage) 0))))
+(def amm_decode ((in (ptr u8)) (n usize) (lim (ptr AmmLimits)) (out (ptr AmmImage mut))) -> i32 (attrs (visibility default))
+  (return (call-leaf amm_s_image 2 in n lim out 0 0 0 0 0)))
+(def amm_decode_region ((in (ptr u8)) (n usize) (x u32) (y u32) (w u32) (h u32) (lim (ptr AmmLimits)) (out (ptr AmmImage mut))) -> i32
+  (attrs (visibility default))
+  (return (call-leaf amm_s_image 7 in n lim out w h 4 x y)))
+(def amm_decode_thumbnail_ex ((in (ptr u8)) (n usize) (w u32) (h u32) (prefer_preview u32) (lim (ptr AmmLimits))
+                              (out (ptr AmmImage mut))) -> i32 (attrs (visibility default))
+  (return (call-leaf amm_s_image 9 in n lim out w h prefer_preview 0 0)))
+(def amm_decode_thumbnail ((in (ptr u8)) (n usize) (w u32) (h u32) (lim (ptr AmmLimits)) (out (ptr AmmImage mut))) -> i32
+  (attrs (visibility default))
+  (return (call-leaf amm_s_image 9 in n lim out w h 0 0 0)))
+
+;; Submit a camera frame. Its vector is the argument list, and the worker writes straight into rgba.
+(def amm_camera_nv21_grade ((in (ptr u8)) (n usize) (sw u32) (sh u32) (ys u32) (us u32) (dw u32) (dh u32) (preset u32) (seed u32)
+                            (rgba (ptr u8 mut)) (cap usize)) -> i32 (attrs (visibility default))
+  (alloca-fixed a (array i64 12)
+    (ptr-put-i64! a 0 (ptr-addr in))
+    (ptr-put-i64! a 1 n)
+    (ptr-put-i64! a 2 sw)
+    (ptr-put-i64! a 3 sh)
+    (ptr-put-i64! a 4 ys)
+    (ptr-put-i64! a 5 us)
+    (ptr-put-i64! a 6 dw)
+    (ptr-put-i64! a 7 dh)
+    (ptr-put-i64! a 8 preset)
+    (ptr-put-i64! a 9 seed)
+    (ptr-put-i64! a 10 (ptr-addr rgba))
+    (ptr-put-i64! a 11 cap)
+    (return (host-run 4 a 0 0 0 0))))
