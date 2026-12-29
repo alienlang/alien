@@ -1,0 +1,250 @@
+;;; Pure ULID Crockford Base32 validator, inspector and canonical binary codec.
+;;; Zero imports; --caps none --strict-types --fail-on-opt-fallback. Reusable
+;;; affine buffers have zero steady-state allocation at native -O1/-O2;
+;;; native -Os and compact Wasm32 -O1/-Os box the three full 64-bit meta-word
+;;; stores. Indices and limb accumulators stay in the i64 fixnum range; exact
+;;; signed i64-vec word lanes cannot be narrowed to 61-bit fixnums.
+;;;
+;;; Flags: 1=ALLOW_LOWERCASE, 2=ALLOW_AMBIGUOUS_IL_O, 4=ALLOW_HYPHENS.
+;;; Ambiguous I/i/L/l -> 1 and O/o -> 0 independently of the lowercase flag.
+;;; U/u is always invalid. With flag 4 hyphens are ignored anywhere; exactly
+;;; 26 non-hyphen digits are required. Hyphen count is bounded only by input
+;;; length; validation and canonicalization take linear time in that length.
+;;; Canonical means 26 uppercase alphabet bytes with no aliases or separators.
+;;; The first decoded digit must be 0..7.
+;;;
+;;; rc: 0=ok, -1=bad caller bounds/flags/short meta, -2=wrong digit/binary
+;;; length, -3=invalid character, -4=128-bit timestamp overflow at first digit.
+;;; Left-to-right character failures win; an extra valid digit fails -2 at that
+;;; digit, missing digits fail -2 at end. Invalid arguments take priority.
+;;; Meta slots: [0]=timestamp_ms, [1]=hi64, [2]=lo64, [3]=rand_hi16,
+;;; [4]=rand_lo64, [5]=is_nil, [6]=is_max, [7]=canonical, [8]=rc, [9]=absolute
+;;; error offset (end on success, -1 for bad args). Slots 2 and 4 hold the same
+;;; low 64-bit word. Words are exact signed two's-complement bit patterns;
+;;; compare them with u64 operations. Errors
+;;; reset all eight value slots to -1. Meta slots beyond 9 are untouched;
+;;; meta buffers with fewer than 10 slots are left untouched; use ulid-meta-rc,
+;;; which returns -1 for them even when an old status slot contains 0.
+;;; All byte emitters validate fully before writing, return out unchanged on
+;;; any error, and support nonzero source/destination offsets. Parse-bytes
+;;; writes exactly 16 bytes; wire emitters write exactly 26. Parts accepts
+;;; rand_lo64 as a signed 64-bit pattern or unsigned 64-bit integer. Wrappers
+;;; ulid-validate and ulid-valid? are also allocation-free.
+;;; Ordering argument: fixed-length big-endian byte order is unsigned 128-bit
+;;; order. Base32 encodes the same bits with two leading zero bits, and its
+;;; canonical alphabet is strictly increasing in ASCII, so its first differing
+;;; digit has the same sign as the first differing bit/byte. Tests exhaust all
+;;; adjacent digit values at every position and every binary bit boundary.
+;;; No Lean-kernel proof is claimed.
+(module ulid_checked
+  (export FLAG_ALLOW_LOWERCASE FLAG_ALLOW_AMBIGUOUS_IL_O FLAG_ALLOW_HYPHENS
+          ulid-meta-new ulid-meta-rc ulid-validate-into ulid-validate ulid-valid?
+          ulid-parse-bytes-into ulid-inspect-bytes-into ulid-compare-bytes
+          ulid-wire-size ulid-emit-from-bytes-into ulid-emit-canonical-into
+          ulid-emit-from-parts-into ulid-err-msg)
+
+  ;; Permit lowercase canonical alphabet letters (not U).
+  (def FLAG_ALLOW_LOWERCASE () -> i64 1)
+  ;; Permit Crockford I/L/O aliases, including their lowercase forms.
+  (def FLAG_ALLOW_AMBIGUOUS_IL_O () -> i64 2)
+  ;; Ignore hyphens while counting exactly 26 digits.
+  (def FLAG_ALLOW_HYPHENS () -> i64 4)
+
+  ;; Validate caller subranges without adding potentially overflowing indices.
+  (def- bounds? ((n i64) (start i64) (end i64)) -> bool
+    (and (>= start 0) (<= start end) (<= end n)))
+  ;; Check fixed-size room using subtraction only after wp is in range.
+  (def- room? ((n i64) (wp i64) (size i64)) -> bool
+    (and (>= wp 0) (<= wp n) (<= size (- n wp))))
+  ;; Only the three documented flag bits may be set.
+  (def- flags? ((flags i64)) -> bool (and (>= flags 0) (<= flags 7)))
+  ;; Safe byte access for bounded private loops.
+  (def- get-byte ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+  ;; Safe affine byte store; public preflights ensure all writes fit.
+  (def- put-byte ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len out))) (u8-vec-set out i v) out))
+  ;; Canonical alphabet is strictly increasing in ASCII.
+  (def- alphabet ((v i64)) -> i64
+    (if (and (>= v 0) (< v 32)) (byte "0123456789ABCDEFGHJKMNPQRSTVWXYZ" v) 0))
+  ;; Decode bounded bytes with fixnum arithmetic, excluding I, L, O and U.
+  (def- upper-value ((b i64)) -> i64
+    (cond ((and (>= b 48) (<= b 57)) (fx- b 48))
+          ((and (>= b 65) (<= b 72)) (fx- b 55))
+          ((and (>= b 74) (<= b 75)) (fx- b 56))
+          ((and (>= b 77) (<= b 78)) (fx- b 57))
+          ((and (>= b 80) (<= b 84)) (fx- b 58))
+          ((and (>= b 86) (<= b 90)) (fx- b 59)) (t -1)))
+  ;; Decode aliases independently of lowercase permission; U/u never maps.
+  (def- digit-value ((b i64) (flags i64)) -> i64
+    (cond ((and (not (= (fxand flags 2) 0))
+                (or (= b 73) (= b 76) (= b 105) (= b 108))) 1)
+          ((and (not (= (fxand flags 2) 0)) (or (= b 79) (= b 111))) 0)
+          ((and (not (= (fxand flags 1) 0)) (>= b 97) (<= b 122)) (upper-value (fx- b 32)))
+          (t (upper-value b))))
+  ;; Flagged hyphens do not consume a digit or any value bits.
+  (def- hyphen? ((b i64) (flags i64)) -> bool
+    (and (= b 45) (not (= (fxand flags 4) 0))))
+
+  ;; A reusable ten-lane metadata buffer; allocation is setup-only.
+  (def ulid-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Short metadata cannot contain an accepted result.
+  (def ulid-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1
+      (let ((rc (i64-vec-ref meta 8))) (if (and (fixnump rc) (<= rc 0) (>= rc -4)) rc -1))))
+  ;; Reset all data lanes before recording a refusal, preserving extra lanes.
+  (def- fail-meta ((meta !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10) meta
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+          meta 0 -1) 1 -1) 2 -1) 3 -1) 4 -1) 5 -1) 6 -1) 7 -1) 8 rc) 9 off)))
+  ;; Four unsigned 32-bit limbs avoid fixnum overflow; word stores remain exact.
+  (def- finish-meta ((meta !i64-vec) (a i64) (b i64) (c i64) (d i64)
+                     (canonical i64) (end i64)) -> !i64-vec
+    (let* (((m0 !i64-vec) (i64-vec-set meta 0 (fxor (fxshl a 16) (fxshr b 16))))
+           ((m1 !i64-vec) (i64-vec-set m0 1 (u64->i64 (u64-or (u64-shl a 32) b))))
+           ((m2 !i64-vec) (i64-vec-set m1 2 (u64->i64 (u64-or (u64-shl c 32) d))))
+           ((m3 !i64-vec) (i64-vec-set m2 3 (fxand b 65535)))
+           ((m4 !i64-vec) (i64-vec-set m3 4 (u64->i64 (u64-or (u64-shl c 32) d))))
+           ((m5 !i64-vec) (i64-vec-set m4 5 (if (and (= a 0) (= b 0) (= c 0) (= d 0)) 1 0)))
+           ((m6 !i64-vec) (i64-vec-set m5 6 (if (and (= a 4294967295) (= b 4294967295)
+                                                                   (= c 4294967295) (= d 4294967295)) 1 0))))
+      (i64-vec-set (i64-vec-set (i64-vec-set m6 7 canonical) 8 0) 9 end)))
+
+  ;; Single left-to-right scan with bounded limb shifts and complete error reset.
+  (def- meta-loop ((buf &u8-vec) (i i64) (end i64) (flags i64) (n i64)
+                   (a i64) (b i64) (c i64) (d i64) (canonical i64) (meta !i64-vec)) -> !i64-vec
+    (requires (and (>= i 0) (<= i end)))
+    (decreases (- end i))
+    (cond ((>= i end) (if (= n 26) (finish-meta meta a b c d canonical end) (fail-meta meta -2 end)))
+          (t (let* ((ch (get-byte buf i)) (v (digit-value ch flags)))
+               (cond ((hyphen? ch flags) (meta-loop buf (fx+ i 1) end flags n a b c d 0 meta))
+                     ((< v 0) (fail-meta meta -3 i))
+                     ((and (= n 0) (> v 7)) (fail-meta meta -4 i))
+                     ((>= n 26) (fail-meta meta -2 i))
+                     (t (meta-loop buf (fx+ i 1) end flags (fx+ n 1)
+                          (fxand (fxor (fxshl a 5) (fxshr b 27)) 4294967295)
+                          (fxand (fxor (fxshl b 5) (fxshr c 27)) 4294967295)
+                          (fxand (fxor (fxshl c 5) (fxshr d 27)) 4294967295)
+                          (fxand (fxor (fxshl d 5) v) 4294967295)
+                          (if (= ch (alphabet v)) canonical 0) meta)))))))
+  ;; Validate and decode all ten metadata slots into reusable caller storage.
+  (def ulid-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len meta) 10) meta)
+          ((or (not (bounds? (u8-vec-len buf) start end)) (not (flags? flags))) (fail-meta meta -1 -1))
+          (t (meta-loop buf start end flags 0 0 0 0 0 1 meta))))
+  ;; Scalar scan shares byte classification and error precedence, without scratch.
+  (def- rc-loop ((buf &u8-vec) (i i64) (end i64) (flags i64) (n i64)) -> i64
+    (requires (and (>= i 0) (<= i end)))
+    (decreases (- end i))
+    (cond ((>= i end) (if (= n 26) 0 -2))
+          (t (let* ((ch (get-byte buf i)) (v (digit-value ch flags)))
+               (cond ((hyphen? ch flags) (rc-loop buf (fx+ i 1) end flags n))
+                     ((< v 0) -3) ((and (= n 0) (> v 7)) -4) ((>= n 26) -2)
+                     (t (rc-loop buf (fx+ i 1) end flags (fx+ n 1))))))))
+  ;; Allocation-free status wrapper, including on every bad caller bound.
+  (def ulid-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (if (and (bounds? (u8-vec-len buf) start end) (flags? flags)) (rc-loop buf start end flags 0) -1))
+  ;; Exactly zero status denotes validity.
+  (def ulid-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (= (ulid-validate buf start end flags) 0))
+
+  ;; Decode only after validation; at most twelve pending bits fit in a fixnum.
+  (def- parse-loop ((out !u8-vec) (wp i64) (buf &u8-vec) (i i64) (end i64)
+                    (flags i64) (n i64) (bits i64) (pending i64)) -> !u8-vec
+    (requires (and (>= i 0) (<= i end)))
+    (decreases (- end i))
+    (if (>= i end) out
+      (let ((ch (get-byte buf i)))
+        (if (hyphen? ch flags) (parse-loop out wp buf (+ i 1) end flags n bits pending)
+          (let* ((v (digit-value ch flags)) (nb (+ bits (if (= n 0) 3 5)))
+                 (acc (fxor (fxshl pending 5) v)))
+            (if (>= nb 8)
+              (parse-loop (put-byte out wp (fxshr acc (- nb 8))) (+ wp 1) buf (+ i 1) end flags (+ n 1)
+                          (- nb 8) (fxand acc (- (fxshl 1 (- nb 8)) 1)))
+              (parse-loop out wp buf (+ i 1) end flags (+ n 1) nb acc)))))))
+  ;; Write exactly sixteen big-endian bytes, or preserve the entire destination.
+  (def ulid-parse-bytes-into ((out !u8-vec) (wp i64) (buf &u8-vec) (start i64) (end i64) (flags i64)) -> !u8-vec
+    (if (and (room? (u8-vec-len out) wp 16) (= (ulid-validate buf start end flags) 0))
+      (parse-loop out wp buf start end flags 0 0 0) out))
+  ;; Read four big-endian bytes into a safe unsigned 32-bit fixnum.
+  (def- read32 ((buf &u8-vec) (sp i64)) -> i64
+    (fxor (fxor (fxshl (get-byte buf sp) 24) (fxshl (get-byte buf (+ sp 1)) 16))
+          (fxor (fxshl (get-byte buf (+ sp 2)) 8) (get-byte buf (+ sp 3)))))
+  ;; Binary has no noncanonical representation; every exact sixteen-byte span fits.
+  (def ulid-inspect-bytes-into ((buf &u8-vec) (start i64) (end i64) (meta !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len meta) 10) meta)
+          ((not (bounds? (u8-vec-len buf) start end)) (fail-meta meta -1 -1))
+          ((not (= (- end start) 16)) (fail-meta meta -2 end))
+          (t (finish-meta meta (read32 buf start) (read32 buf (+ start 4))
+                         (read32 buf (+ start 8)) (read32 buf (+ start 12)) 1 end))))
+  ;; Unsigned byte ordering uses bounded fixnums, not signed full-word order.
+  (def- compare-loop ((a &u8-vec) (sp i64) (b &u8-vec) (bp i64) (i i64)) -> i64
+    (requires (and (>= i 0) (<= i 16)))
+    (decreases (- 16 i))
+    (if (>= i 16) 0
+      (let ((x (get-byte a (fx+ sp i))) (y (get-byte b (fx+ bp i))))
+        (cond ((fx< x y) -1) ((fx> x y) 1) (t (compare-loop a sp b bp (fx+ i 1)))))))
+  ;; Compare exact sixteen-byte slices: -1/0/1, or -2 for invalid caller slices.
+  (def ulid-compare-bytes ((a &u8-vec) (start i64) (end i64) (b &u8-vec) (bs i64) (be i64)) -> i64
+    (if (and (bounds? (u8-vec-len a) start end) (bounds? (u8-vec-len b) bs be)
+             (= (- end start) 16) (= (- be bs) 16)) (compare-loop a start b bs 0) -2))
+
+  ;; A canonical ULID always occupies exactly twenty-six bytes, without NUL.
+  (def ulid-wire-size () -> i64 26)
+  ;; Extract five bits from binary, except the first three-bit digit.
+  (def- binary-digit ((buf &u8-vec) (sp i64) (i i64)) -> i64
+    (if (= i 0) (fxshr (get-byte buf sp) 5)
+      (let* ((bit (- (* i 5) 2)) (j (fx/ bit 8)) (s (fxmod bit 8))
+             (pair (fxor (fxshl (get-byte buf (+ sp j)) 8)
+                         (if (< j 15) (get-byte buf (+ sp (+ j 1))) 0))))
+        (fxand (fxshr pair (- 11 s)) 31))))
+  ;; Emit binary digits in canonical ASCII order after a full span preflight.
+  (def- binary-emit-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (i i64)) -> !u8-vec
+    (requires (and (>= i 0) (<= i 26)))
+    (decreases (- 26 i))
+    (if (>= i 26) out
+      (binary-emit-loop (put-byte out (+ wp i) (alphabet (binary-digit src sp i))) wp src sp (+ i 1))))
+  ;; Encode sixteen big-endian bytes atomically into twenty-six ASCII bytes.
+  (def ulid-emit-from-bytes-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64)) -> !u8-vec
+    (if (and (room? (u8-vec-len src) sp 16) (room? (u8-vec-len out) wp 26))
+      (binary-emit-loop out wp src sp 0) out))
+  ;; Canonicalize already validated text without temporary bytes or metadata.
+  (def- canonical-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (flags i64)) -> !u8-vec
+    (requires (and (>= i 0) (<= i end)))
+    (decreases (- end i))
+    (if (>= i end) out
+      (let ((b (get-byte src i)))
+        (if (hyphen? b flags) (canonical-loop out wp src (+ i 1) end flags)
+          (canonical-loop (put-byte out wp (alphabet (digit-value b flags))) (+ wp 1) src (+ i 1) end flags)))))
+  ;; Normalize permitted text, preserving out on even a final-byte refusal.
+  (def ulid-emit-canonical-into ((out !u8-vec) (wp i64) (src &u8-vec) (start i64) (end i64) (flags i64)) -> !u8-vec
+    (if (and (room? (u8-vec-len out) wp 26) (= (ulid-validate src start end flags) 0))
+      (canonical-loop out wp src start end flags) out))
+  ;; Keep masked raw-word results narrow without boxing wide intermediate words.
+  (defmacro low-digit (word shift)
+    `(let ((v# (u64->i64 (u64-and (u64-shr ,word ,shift) 31)))) (if (fixnump v#) v# 0)))
+  ;; Macro expansion keeps rand_lo64 in its caller; no wide helper-call boxing.
+  (defmacro parts-digit (ts rh rl i)
+    `(cond ((< ,i 10) (fxand (fxshr ,ts (- 45 (* ,i 5))) 31))
+           ((< ,i 13) (fxand (fxshr ,rh (- 11 (* (- ,i 10) 5))) 31))
+           ((= ,i 13) (fxor (fxshl (fxand ,rh 1) 4) (low-digit ,rl 60)))
+           (t (low-digit ,rl (* (- 25 ,i) 5)))))
+  ;; Tail loop reuses the caller's exact low word without new numeric objects.
+  (def- parts-loop ((out !u8-vec) (wp i64) (ts i64) (rh i64) (rl int) (i i64)) -> !u8-vec
+    (requires (and (>= i 0) (<= i 26)))
+    (decreases (- 26 i))
+    (if (>= i 26) out
+      (parts-loop (put-byte out (+ wp i) (alphabet (parts-digit ts rh rl i))) wp ts rh rl (+ i 1))))
+  ;; Validate timestamp/entropy bounds before any write. The low word is an exact
+  ;; signed pattern or unsigned word, never reduced from an out-of-range integer.
+  (def ulid-emit-from-parts-into ((out !u8-vec) (wp i64) (timestamp_ms i64) (rand_hi16 i64) (rand_lo64 int)) -> !u8-vec
+    (if (and (>= timestamp_ms 0) (<= timestamp_ms 281474976710655)
+             (>= rand_hi16 0) (<= rand_hi16 65535)
+             (>= rand_lo64 -9223372036854775808) (<= rand_lo64 18446744073709551615)
+             (room? (u8-vec-len out) wp 26))
+      (parts-loop out wp timestamp_ms rand_hi16 rand_lo64 0) out))
+  ;; Stable diagnostic text for all public statuses.
+  (def ulid-err-msg ((rc i64)) -> str
+    (case rc (0 "ok") (-1 "bad bounds, flags, or short meta") (-2 "wrong ULID length")
+      (-3 "invalid Crockford character") (-4 "ULID timestamp overflow") (else "unknown ulid_checked error"))))
