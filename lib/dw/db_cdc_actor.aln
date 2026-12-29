@@ -331,17 +331,21 @@
                (_ nil))
              (same-stripes-p sc a b (fx+ i 1) n))))
 
-  ;; Does version ver on disk have the same rows as tbl in any order and any stripes? Sorts the rows of the files by primary key
-  ;; and builds stripes from them as htap-open-grid does. Slower than dw-manifest-holds-p, so only for a table that can't be written.
+  ;; The rows of tbl in ascending order of the primary key, in stripes as htap-open-grid builds them.
+  (def- sorted-stripes ((tbl c/DwTable)) -> (pvec c/DwStripe)
+    (let* ((sc (c/dwtable-schema tbl)) (key (dwp/make-dwsortkey (pvec-ref (s/dwschema-pk-cols sc) 0) nil nil)))
+      (c/dwtable-stripes (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc
+                                                     (s/dw-pvec-from-list (dwea/dw-exec-sort-rows (dwr/dw-table->rows tbl) (pvec-push (pvec-empty) key))) 4))))
+
+  ;; Does version ver on disk have the same rows as tbl in any order and any stripes? A snapshot is in the order of its row keys, which
+  ;; need not be that of the key column, so both are sorted. Slower than dw-manifest-holds-p, so only for a table that can't be written.
   (def- same-rows-p ((tdir str) (ver i64) (tbl c/DwTable)) -> bool (!fs !fs-ro !try)
     (match (st/dw-open-table-version tdir (f/LOCK-MODE-M2) ver)
       ((res/Err _) nil)
       ((res/Ok old)
        (and (fx= (c/dwtable-total-rows old) (c/dwtable-total-rows tbl))
-            (let* ((sc (c/dwtable-schema tbl)) (key (dwp/make-dwsortkey (pvec-ref (s/dwschema-pk-cols sc) 0) nil nil))
-                   (rows (dwea/dw-exec-sort-rows (dwr/dw-table->rows old) (pvec-push (pvec-empty) key)))
-                   (a (c/dwtable-stripes (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (s/dw-pvec-from-list rows) 4))) (b (c/dwtable-stripes tbl)))
-              (and (fx= (pvec-len a) (pvec-len b)) (same-stripes-p sc a b 0 (pvec-len b))))))))
+            (let ((a (sorted-stripes old)) (b (sorted-stripes tbl)))
+              (and (fx= (pvec-len a) (pvec-len b)) (same-stripes-p (c/dwtable-schema tbl) a b 0 (pvec-len b))))))))
 
   ;; Version hv, when it is still the head. What was read without the lock counts only then.
   (def- still-head ((tdir str) (hv i64)) -> (res/Result i64 s/DwErr) (!fs !fs-ro !try)
