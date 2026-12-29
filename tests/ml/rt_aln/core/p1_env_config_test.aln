@@ -557,10 +557,52 @@
             "ERR_ACCESS: path is not reachable under its root (missing, inaccessible, or it leaves the root)"
             "one message for every walk refusal, so it isn't an existence oracle")))
 
+;; Exact edges
+
+;; A long answer by its length alone, so that a failure prints one line.
+(def- brief ((v str)) -> str
+  (if (fx> (len v) 100) (cat (str (len v)) " bytes") v))
+
+;; These checks compare adjacent boundary values for clamps, text validation, lexical path lengths and session-root
+;; capacity. Every accepted value is compared with what the configuration hands back, and every refusal with its whole
+;; text.
+(def- test-edges ((n0 Tally)) -> Tally !io
+  (let* ((threads (lambda ((v str)) (c/RtEnvConfig-threads (one "ALIEN_ML_THREADS" v))))
+         (n (chk-eq n0 (list (threads "0") (threads "1") (threads "16") (threads "17")) '(8 1 16 16)
+                    "one thread is a real thread count, and only zero means the default"))
+         (twoshot (lambda ((v str)) (c/env-int (one "ALIEN_ML_DIST_TWOSHOT_BYTES" v) "ALIEN_ML_DIST_TWOSHOT_BYTES")))
+         (n (chk-eq n (list (twoshot "1048576") (twoshot "1048577") (twoshot "1048578")) '(1048576 1048577 1048577)
+                    "the two-shot threshold saturates one byte past 1 MiB"))
+         (lib (lambda ((v str)) (let ((r (parse (map "ALIEN_ML_CUDA_LIB" v))))
+                                  (if (e/rt-ok? r) (c/env-text (cdr r) "ALIEN_ML_CUDA_LIB") (err-text r)))))
+         (longest (cat "/" (s/repeat "a" 4094)))
+         (n (chk-eq n (list (equal (lib longest) longest) (brief (lib (cat longest "b"))))
+                    '(t "ERR_INVALID_ARG: invalid ALIEN_ML_CUDA_LIB: value is longer than 4095 bytes")
+                    "a value of 4095 bytes is kept whole and one of 4096 is refused"))
+         (n (chk-eq n (list (lib (cat "/opt/a" (bytes-byte 126) "b")) (lib (cat "/opt/a" (bytes-byte 127) "b")))
+                    '("/opt/a~b" "ERR_INVALID_ARG: invalid ALIEN_ML_CUDA_LIB: value holds a control byte")
+                    "a tilde is text and the DEL byte after it is a control byte"))
+         (cfg (e/rt-val (c/env-config-with-session-dir (cfg-of (map)) "/data/sess")))
+         (abs (cat (s/repeat "/tmp" 1023) "/ab"))
+         (n (chk-eq n (list (len abs) (equal (path-text (c/env-check-allowed-path-lexical cfg abs)) abs)
+                            (brief (err-text (c/env-check-allowed-path-lexical cfg (cat abs "c")))))
+                    '(4095 t "ERR_ACCESS: path must be relative to the session dir or under an allowed root, without '..'") "an absolute path has at most 4095 bytes"))
+         (rel (cat "abc" (s/repeat "/tmp" 1023)))
+         (n (chk-eq n (list (len rel) (equal (path-text (c/env-check-allowed-path-lexical cfg rel)) (cat "/data/sess/" rel))
+                            (brief (err-text (c/env-check-allowed-path-lexical cfg (cat rel "d")))))
+                    '(4095 t "ERR_ACCESS: path must be relative to the session dir or under an allowed root, without '..'") "a session-relative path has at most 4095 bytes"))
+         (roots '("/r1" "/r2" "/r3" "/r4" "/r5" "/r6" "/r7" "/r8" "/r9" "/r10" "/r11" "/r12" "/r13" "/r14" "/r15" "/r16"))
+         (full (c/RtEnvConfig-with-allowed-dirs (cfg-of (map)) roots))
+         (known (c/env-config-with-session-dir full "/r16")))
+    (chk-eq n (list (err-text (c/env-config-with-session-dir full "/r17"))
+                    (e/rt-ok? known) (if (e/rt-ok? known) (equal (c/RtEnvConfig-allowed-dirs (cdr known)) roots) nil))
+            '("ERR_INVALID_ARG: no room left for the session dir among 16 allowed roots" t t)
+            "sixteen roots take no new session directory, only one of their own")))
+
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((n (test-hostile (test-limits-and-faults (test-empty-and-clamps (test-closure (test-overrides (test-defaults (cons 0 0))))))))
-         (n (test-lexical (test-roots n)))
+         (n (test-edges (test-lexical (test-roots n))))
          (n (sh/with-temp-dir-in "/tmp" "p1_env_config" (lambda (dir) (test-filesystem n dir)))))
     (print (if (fx= (cdr n) 0)
              (cat "P1_ENV_CONFIG_TEST_PASSED " (str (car n)) " checks, "
