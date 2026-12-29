@@ -1,10 +1,15 @@
 ;;; tests/audio_rt/dsp/vad_test.aln -- Wave 4 Slice 2 pure unit & 3-backend audit suite for WebRTC VAD (W7).
 (import ml.math_pure :as mp)
+(import result :as res)
+(import audio_rt.ir :as ir)
+(import audio_rt.eval :as ev)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.nodes_vad_resamp :as vr)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_vad :as nvad)
 (import audio_rt_test_helpers :only (first-fail rep-f))
 (import compiler.backend_helpers :only (check-backends))
-(import audio_rt_ref_helpers :only (start mono first-sample profile-cases))
+(import audio_rt_ref_helpers :only (start mono first-sample profile-cases region poke-ints))
 (import dsp.sample_helpers :only (hostile-samples sample-list))
 ;; Speech-like burst with 300, 900 and 2100 Hz formants.
 (def- speech-block ((sr i64) (blk i64) (n i64)) -> (list f64)
@@ -45,6 +50,47 @@
     (and (f64= (car r8) 0.0) (f64= (cdr r8) 1.0)
          (f64= (car r16) 0.0) (f64= (cdr r16) 1.0)
          (or (f64= yb 0.0) (f64= yb 1.0)))))
+;; Silent filterbank features keep all six offsets; the final hangover count of one still emits speech.
+(def- t-vad-features-and-hangover ((mode i64)) -> bool
+  (or (fx= mode 4)
+    (let* ((p (nvad/w7-vad-program 8000 mode t)) (s (start p 8000))
+           (o (mono p s (rep-f 80 0.0 nil) 80)) (f (region (sc/schedout-state o) "vad_feat"))
+           (tail (mono p (poke-ints s "vad_meta" 1 (list 1 0 0)) (rep-f 80 0.0 nil) 80))
+           (done (mono p (sc/schedout-state tail) (rep-f 80 0.0 nil) 80))
+           (quiet (mono p (sc/schedout-state done) (rep-f 80 0.0 nil) 80)))
+      (and (f64= (f64-vec-ref f 0) 368.0) (f64= (f64-vec-ref f 1) 368.0)
+           (f64= (f64-vec-ref f 2) 272.0) (f64= (f64-vec-ref f 3) 176.0)
+           (f64= (f64-vec-ref f 4) 176.0) (f64= (f64-vec-ref f 5) 176.0)
+           (f64= (f64-vec-ref (region (sc/schedout-state tail) "vad_meta") 3) 1.0)
+           (f64= (first-sample done 0) 1.0) (f64= (first-sample quiet 0) 0.0)
+           (f64= (f64-vec-ref (region (sc/schedout-state tail) "vad_meta") 1) 0.0)
+           (t-vad-features-and-hangover (fx+ mode 1))))))
+;; Required integer PCM value, with a distinct sentinel for missing or mistyped state.
+(def- pcm-at ((sl ev/Slab) (i i64)) -> int
+  (if-some (v (ev/slab-get sl "pcm"))
+    (match (at v i) ((ev/VI x) x) (_ -99999))
+    -99999))
+;; Wrap float fixture samples in the evaluator's typed value list.
+(def- pcm-inputs ((xs (list f64))) -> (list ev/Val)
+  (if (null xs) nil (cons (ev/VF (fe/f32-round (car xs))) (pcm-inputs (cdr xs)))))
+;; Direct conversion checks both saturation endpoints, half-even rounding, and non-finite zeroing before clamp.
+(def- t-vad-pcm-boundaries () -> bool
+  (let* ((xs (append (list 1.0 -1.0 2.0 -2.0 0.0 0.0000152587890625 0.0000457763671875 -0.0000457763671875)
+                     (hostile-samples)))
+         (st (ir/make-step "pcm" (ir/SKBlock (len xs)) 1 0 (vr/emit-float-blk-to-pcm16 (len xs) "pcm")))
+         (rs (list (ir/make-region "pcm" (ir/EI32) (len xs) 16 (ir/KState) "pcm")))
+         (k (ir/make-kernel "vad_pcm_probe" 1 1 0 (list 8000) 4 4 4 nil 1048576 rs (list st)))
+         (inp (pcm-inputs xs)))
+    (match (ev/eval-step k st (ev/slab-of k) (ev/make-prims (list (ev/VF 0.0)) (list inp) (map)))
+      ((res/Err _) nil)
+      ((res/Ok r)
+       (let ((sl (ev/run-slab r)))
+         (and (= (pcm-at sl 0) 32767) (= (pcm-at sl 1) -32768)
+              (= (pcm-at sl 2) 32767) (= (pcm-at sl 3) -32768)
+              (= (pcm-at sl 4) 0) (= (pcm-at sl 5) 0)
+              (= (pcm-at sl 6) 2) (= (pcm-at sl 7) -2)
+              (= (pcm-at sl 8) 0) (= (pcm-at sl 9) 0)
+              (= (pcm-at sl 10) 0) (= (pcm-at sl 11) 0)))))))
 ;; Main entry point.
 (def main () -> i64
-  (first-fail (list (t-vad-backends) (t-vad-functional)) 1))
+  (first-fail (list (t-vad-backends) (t-vad-functional) (t-vad-features-and-hangover 0) (t-vad-pcm-boundaries)) 1))

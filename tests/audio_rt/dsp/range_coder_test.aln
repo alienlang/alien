@@ -119,5 +119,28 @@
 (def- ones ((n i64) (acc (list Item))) -> (list Item) (if (fx= n 0) acc (ones (fx- n 1) (cons (vec 1 255 256 8) acc))))
 (def- carries ((icdf i64-vec)) -> bool
   (and (fits (ones 9 nil) icdf) (fits (ones 9 (list (vec 0 6 7 7) (vec 0 6 7 7) (vec 4 127 0 7))) icdf) (fits (cons (vec 0 2 3 3) (ones 6 (list (vec 0 2 3 3) (vec 0 2 3 3)))) icdf)))
+;; Invalid slices are clamped but flagged, including a one-byte overrun and negative storage.
+(def- t-slice-bounds () -> bool
+  (let* ((d (rc/ec-dec-init-slice "abc" 1 2)) (over (rc/ec-dec-init-slice "abc" 1 3))
+         (past (rc/ec-dec-init-slice "abc" 4 0)) (neg (rc/ec-dec-init-slice "abc" 0 -1)))
+    (and (not (rc/ecdec-error d)) (fx= (rc/ecdec-storage d) 2)
+         (rc/ecdec-error over) (fx= (rc/ecdec-storage over) 2)
+         (rc/ecdec-error past) (fx= (rc/ecdec-storage past) 0)
+         (rc/ecdec-error neg) (fx= (rc/ecdec-storage neg) 0)
+         (not (rc/ecdec-error (rc/ec-dec-init-slice "abc" 3 0))))))
+;; Shrink endpoints, raw-value bounds and invalid bit widths fail closed without hiding prior errors.
+(def- t-budget-refusals () -> bool
+  (let* ((d (rc/ec-dec-init "abc")) (e (rc/ec-enc-init 4)))
+    (and (not (rc/ecdec-error (rc/ec-dec-shrink d 3)))
+         (not (rc/ecdec-error (rc/ec-dec-shrink d 0)))
+         (rc/ecdec-error (rc/ec-dec-shrink d 4)) (rc/ecdec-error (rc/ec-dec-shrink d -1))
+         (fx= (rc/ecdec-storage (rc/ec-dec-shrink d -1)) 0)
+         (rc/ecenc-error (rc/ec-enc-bits e 8 3))
+         (not (rc/ecenc-error (rc/ec-enc-bits e 7 3)))
+         (rc/ecenc-error (rc/ec-enc-bits e -1 3))
+         (rc/ecenc-error (rc/ec-enc-bits e 0 26))
+         (rc/ecenc-error (rc/ec-enc-init -1))
+         (rc/ecenc-error (rc/ec-enc-init 65537))
+         (rc/ecdec-error (rc/ec-dec-shrink (rc/ec-dec-init-slice "abc" -1 1) 0)))))
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (let ((icdf (table))) (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf)) 1)))
+(def main () -> i64 (let ((icdf (table))) (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf) (t-slice-bounds) (t-budget-refusals)) 1)))

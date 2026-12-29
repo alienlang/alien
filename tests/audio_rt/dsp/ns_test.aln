@@ -6,10 +6,11 @@
 (import audio_rt.eval :as ev)
 (import audio_rt.nodes_ns :as nns)
 (import audio_rt.nodes_ns_bands :as nsb)
+(import audio_rt.nodes_ns_model :as nsm)
 (import audio_rt_test_helpers :only (first-fail rep-f))
 (import compiler.backend_helpers :only (check-backends))
 (import dsp.sample_helpers :only (sample-energy xorshift32 hostile-samples finite-p finite-in-range-p max-abs))
-(import audio_rt_ref_helpers :only (start mono channel profile-cases repeat-block))
+(import audio_rt_ref_helpers :only (start mono channel profile-cases repeat-block poke near-abs))
 ;; Deterministic noisy block of length `n` (`rng` state `s0`).
 (def- noise-blk ((i i64) (n i64) (s i64) (acc (list f64))) -> (pair (list f64) i64)
   (if (fx>= i n)
@@ -146,8 +147,64 @@
     (and (finite-p s0) (f64> s0 1.0e20)
          (not (f64< e2 0.0)) (f64> e3 0.0)
          (not (null wf)) (wfilt-bounded-p wf 0 0.089))))
+;; Map typed fixture values without constructing a hash map.
+(def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+;; Evaluate an emitted leaf with explicit state images, retaining real production IR rather than a test copy.
+(def- leaf ((regs (list ir/Region)) (body (list ir/Stmt)) (cs (list sc/ConstInit))) -> ev/Slab
+  (let* ((st (ir/make-step "probe" (ir/SKBlock 1) 0 0 body))
+         (k (ir/make-kernel "ns_probe" 1 0 0 (list 32000) 4 4 4 nil 1048576 regs (list st)))
+         (sl (apply-const-inits (ev/slab-of k) cs)))
+    (match (ev/eval-step k st sl (ev/make-prims nil nil (map)))
+      ((res/Ok r) (ev/run-slab r)) ((res/Err e) (error e)))))
+;; Read a required float from a leaf's state.
+(def- leaf-float ((sl ev/Slab) (rn str) (i i64)) -> f64
+  (if-some (v (ev/slab-get sl rn)) (match (at v i) ((ev/VF x) x) (_ -1.0)) -1.0))
+;; Each suppression level uses its own inclusive lower gain clamp even on the first silent block.
+(def- t-ns-levels ((lvl i64)) -> bool
+  (or (fx= lvl 4)
+    (let* ((p (nns/w8-ns-program 16000 lvl t))
+           (o (mono p (poke (start p 16000) "ns_noise" 0 (rep-f 132 1.0e6 nil)) (rep-f 160 0.0 nil) 160))
+           (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o)) "ns_wfilt"))
+           (mg (nth lvl (list 0.5 0.25 0.125 0.09))))
+      (and (not (null wf)) (wfilt-bounded-p wf 0 (f64- mg 1.0e-7))
+           (near-abs (leaf-float (sc/schedstate-slab (sc/schedout-state o)) "ns_wfilt" 128) mg 1.0e-7)
+           (t-ns-levels (fx+ lvl 1))))))
+;; Upper-band gain averages bins [96,128), excluding deliberately different neighbors 95 and 128.
+(def- t-ns-upper-boundary () -> bool
+  (let* ((rs (map-list (lambda ((rn str)) -> ir/Region (ir/make-region rn (ir/EF32) 132 16 (ir/KState) "probe"))
+                 (list "ns_sprob" "ns_wfilt" "ns_prev_asig" "ns_sig" "probe")))
+         (sp (append (rep-f 95 0.0 nil) (append (list 1.0) (append (rep-f 32 0.0 nil) (list 1.0 0.0 0.0 0.0)))))
+         (vf (lambda ((xs (list f64))) -> (list ev/Val) (map-list (lambda ((x f64)) -> ev/Val (ev/VF x)) xs)))
+         (cs (list (sc/make-constinit "ns_sprob" (funcall vf sp))
+                   (sc/make-constinit "ns_wfilt" (funcall vf (rep-f 132 0.25 nil)))
+                   (sc/make-constinit "ns_prev_asig" (funcall vf (rep-f 132 1.0 nil)))
+                   (sc/make-constinit "ns_sig" (funcall vf (rep-f 132 1.0 nil)))))
+         (sl (leaf rs (append (list (ir/SLet "min_g" (ir/TF32) (ir/XF32 (fe/f32-bits 0.09))))
+                          (append (nsm/emit-upper-bands-gain nil)
+                                  (list (ir/SStore (ir/TF32) "probe" (ir/IConst 0) (ir/XVar "ub_gain"))))) cs)))
+    (near-abs (leaf-float sl "probe" 0) 0.18460146101105877 1.0e-6)))
+;; The last QMF output must be overwritten, even for silence, not left as a stale release-tail sample.
+(def- t-ns-qmf-endpoint () -> bool
+  (let* ((rs (list (ir/make-region "full" (ir/EF32) 320 16 (ir/KState) "probe")
+                   (ir/make-region "b0" (ir/EF32) 160 16 (ir/KState) "probe")
+                   (ir/make-region "b1" (ir/EF32) 160 16 (ir/KState) "probe")
+                   (ir/make-region "qmf" (ir/EI32) 24 16 (ir/KState) "probe")))
+         (v (map-list (lambda ((x f64)) -> ev/Val (ev/VF x)) (rep-f 160 -123.0 nil)))
+         (sl (leaf rs (nsb/emit-split-analysis-32k "full" "b0" "b1" "qmf" "t")
+                   (list (sc/make-constinit "b0" v) (sc/make-constinit "b1" v)))))
+    (and (f64= (leaf-float sl "b0" 0) 0.0) (f64= (leaf-float sl "b0" 159) 0.0)
+         (f64= (leaf-float sl "b1" 159) 0.0))))
+;; Exponent clamps preserve a tiny finite result at -120, with a relative rather than an absolute tolerance.
+(def- t-ns-pow2-floor () -> bool
+  (let* ((rs (list (ir/make-region "probe" (ir/EF32) 4 16 (ir/KState) "probe")))
+         (sl (leaf rs (append (nsm/emit-pow2-f32 nil "p" (ir/XF32 (fe/f32-bits -121.0)) "y")
+                             (list (ir/SStore (ir/TF32) "probe" (ir/IConst 0) (ir/XVar "y")))) nil))
+         (ratio (f64/ (leaf-float sl "probe" 0) 7.52316384526264e-37)))
+    (and (finite-p ratio) (near-abs ratio 1.0 1.0e-6))))
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-ns-backends) (t-ns-functional) (t-ns-extreme-finite)
                     (t-ns-leading-silence) (t-ns-bands-overflow-guard)
-                    (t-ns-tiny-underflow) (t-ns-dc-nyquist-overflow-recovery)) 1))
+                    (t-ns-tiny-underflow) (t-ns-dc-nyquist-overflow-recovery)
+                    (t-ns-levels 0) (t-ns-upper-boundary) (t-ns-qmf-endpoint) (t-ns-pow2-floor)) 1))

@@ -1,5 +1,6 @@
 ;;; tests/audio_rt/dsp/voice_alloc_test.aln -- pure tests for audio_rt.voice_alloc
 (import audio_rt.voice_alloc :as va)
+(import audio_rt_test_helpers :only (first-fail))
 ;; Fail with a message when ok is false.
 (def- assert-true ((ok bool) (msg str)) -> i64
   (if ok 0 (error (cat "[FAIL] voice_alloc_test: " msg))))
@@ -100,6 +101,34 @@
         (assert-true (unique-active-p notes1) "trace uniqueness after assign")
         (assert-true (unique-active-p notes2) "trace uniqueness after release")
         (run-trace (fx+ step 1) n-voices notes2 ages1 clock1)))))
+;; Bounded searches ignore matching notes and free slots just beyond the polyphony limit.
+(def- t-bounded-searches () -> bool
+  (and (= (va/va-find-note (list 60) 60 7 0) -1)
+       (= (va/va-find-note (list 60) 60 7 1) 7)
+       (= (va/va-find-note (list 61 60) 60 0 1) -1)
+       (= (va/va-find-free (list 60 -1) 0 1) -1)
+       (= (va/va-find-free (list 60 -1) 0 2) 1)
+       (= (va/va-find-free (list 60 -1) 0 2) 1)
+       (= (va/va-pick-voice (list 60 62 64) (list 5 6 0) 64 10 2) 0)
+       (= (va/va-pick-voice (list 60 62 -1) (list 5 6 0) 70 10 2) 0)
+       (= (va/va-pick-voice (list -1 60) (list 0 1) 60 2 2) 1)
+       (= (va/va-pick-voice (list -1 60) (list 0 1) 70 2 2) 0)
+       (= (va/va-pick-voice (list 60) nil 60 2 1) -1)))
+;; Equal maximal ages allow either oldest victim; release frees only its slot and timestamps wrap independently.
+(def- t-ties-and-release () -> bool
+  (let* ((notes (list 60 62 64)) (ages (list 7 7 9))
+         (tied (va/va-pick-voice notes ages 70 10 3))
+         (wrap-tied (va/va-pick-voice notes (list 4294967295 4294967295 0) 1 3 3))
+         (released (va/va-assign-at notes 1 -1)))
+    (and (or (= tied 0) (= tied 1))
+         (or (= wrap-tied 0) (= wrap-tied 1))
+         (equal released (list 60 -1 64))
+         (= (va/va-pick-voice released ages 70 10 3) 1)
+         (equal (va/va-assign-at notes -1 70) notes)
+         (equal (va/va-assign-at notes 3 70) notes)
+         (equal (va/va-set-age ages 1 4294967296) (list 7 0 9))
+         (equal (va/va-set-age ages 2 -1) (list 7 7 4294967295))
+         (equal (va/va-assign-at released 1 70) (list 60 70 64)))))
 ;; Suite entry point: returns 0 when every voice allocator test passes.
 (def main () -> i64
   (let ((init-notes (repeat-int 8 -1 nil))
@@ -108,4 +137,4 @@
       (t-word32)
       (t-pick-paths)
       (run-trace 0 8 init-notes init-ages 4294967200)
-      0)))
+      (first-fail (list (t-bounded-searches) (t-ties-and-release)) 1))))
