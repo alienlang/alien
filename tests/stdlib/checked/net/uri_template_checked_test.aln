@@ -1,0 +1,424 @@
+;;; RFC 6570 checked syntax, absolute offsets, streaming iteration and atomic emission.
+(import uri_template_checked :as u)
+
+;; Fail with a useful scalar diagnostic; successful probe rounds never allocate.
+(def- eq! ((label str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat label ": got " (str got) ", want " (str want)))))
+
+;; Copy raw bytes without restricting NUL or UTF-8 in test fixtures.
+(def- copy ((s str) (i i64) (e i64) (out !u8-vec) (at i64)) -> !u8-vec
+  (if (fx= i e) out (copy s (fx+ i 1) e (u8-vec-set out at (byte s i)) (fx+ at 1))))
+
+;; Set up one isolated source.
+(def- bytes ((s str)) -> !u8-vec (copy s 0 (len s) (u8-vec-make (len s) 0) 0))
+
+;; Check every byte, including all canaries outside the write window.
+(def- dst! ((b &u8-vec) (i i64) (at i64) (want str)) -> i64
+  (if (fx= i (u8-vec-len b)) 0
+    (progn (eq! "destination byte" (u8-vec-ref b i)
+                  (if (and (fx>= i at) (fx< (fx- i at) (len want))) (byte want (fx- i at)) 170))
+      (dst! b (fx+ i 1) at want))))
+
+;; Compare status and destination independently so failure cannot hide a write.
+(def- template-result ((b &u8-vec) (s i64) (e i64) (ml i64) (me i64) (mv i64) (f i64)
+                        (dst !u8-vec) (at i64)) -> (values i64 u8-vec)
+  (let ((rc (u/uri-tpl-emit-template-check b s e ml me mv f (u8-vec-len dst) at)))
+    (values rc (u/uri-tpl-emit-template-into b s e ml me mv f dst at))))
+
+;; Exercise both scalar preflight and the write path on the same arguments.
+(def- expr-result ((b &u8-vec) (s i64) (e i64) (ml i64) (mv i64) (f i64)
+                    (dst !u8-vec) (at i64)) -> (values i64 u8-vec)
+  (let ((rc (u/uri-tpl-emit-expr-check b s e ml mv f (u8-vec-len dst) at)))
+    (values rc (u/uri-tpl-emit-expr-into b s e ml mv f dst at))))
+
+;; Validate with unrelated bytes before and behind the selected slice.
+(def- check! ((doc str) (behind i64) (ml i64) (me i64) (mv i64) (flags i64)
+              (want i64) (off i64) (level i64)) -> i64
+  (let* ((end (fx+ 2 (len doc)))
+         (b (copy doc 0 (len doc) (u8-vec-make (fx+ end 1) behind) 2))
+         (m (u/uri-tpl-validate b 2 end ml me mv flags (i64-vec-make 8 99))))
+    (progn (eq! doc (u/uri-tpl-meta-slot m 0) want)
+      (eq! "absolute offset" (u/uri-tpl-error-offset m) (if (fx< off 0) -1 (fx+ 2 off)))
+      (eq! "metadata level" (u/uri-tpl-meta-slot m 2) level)
+      (eq! "metadata extension" (i64-vec-ref m 7) 99)
+      (eq! "predicate" (if (u/uri-tpl-valid? b 2 end ml me mv flags) 1 0) (if (fx= want 0) 1 0))
+      (if (fx= want 0) 0
+        (bind (rc out) (template-result b 2 end ml me mv flags (u8-vec-make 64 170) 3)
+          (progn (eq! "template error" rc want) (dst! out 0 3 "")
+            (eq! "reset exprs" (u/uri-tpl-meta-slot m 3) 0)
+            (eq! "reset vars" (u/uri-tpl-meta-slot m 4) 0)
+            (eq! "reset prefix" (u/uri-tpl-meta-slot m 5) 0)
+            (eq! "reset literals" (u/uri-tpl-meta-slot m 6) 0)))))))
+
+;; An established first fault must survive an unrelated malformed suffix.
+(def- bad! ((doc str) (rc i64) (off i64)) -> i64
+  (progn (check! doc 125 256 256 256 0 rc off 0)
+    (check! (cat doc "{?later:0000}%gG") 0 (len doc) 256 256 0 rc off 0)))
+
+;; A missing byte is diagnosed at slice end even when the backing byte would complete it.
+(def- cut! ((doc str) (rc i64) (next i64)) -> i64
+  (progn (check! doc next 256 256 256 0 rc (len doc) 0)
+    (check! doc 0 256 256 256 0 rc (len doc) 0)
+    (check! (cat doc "abc}") 0 (len doc) 256 256 0 -2 (len doc) 0)))
+
+;; Exercise operator, name, delimiter and modifier failures separately.
+(def- grammar-failures () -> i64
+  (progn (bad! "{=x}" -6 1) (bad! "{,x}" -6 1) (bad! "{!x}" -6 1) (bad! "{@x}" -6 1) (bad! "{|x}" -6 1)
+    (bad! "{x:0}" -8 3) (bad! "{x:01}" -8 3) (bad! "{x:10000}" -8 7) (bad! "{x:}" -8 3)
+    (bad! "{x:-2}" -8 3) (bad! "{x:*}" -8 3) (bad! "{x:12a}" -9 5) (bad! "{x**}" -9 3)
+    (bad! "{x:*3}" -8 3) (bad! "{x:1*}" -9 4) (bad! "{x*:1}" -9 3)
+    (bad! "{?.a}" -7 2) (bad! "{a,.b}" -7 3) (bad! "{a.}" -7 3) (bad! "{a..b}" -7 3)
+    (bad! "{a-b}" -9 2) (bad! "{-a}" -7 1) (bad! "{a,,b}" -7 3) (bad! "{a,}" -7 3)
+    (bad! "{}" -7 1) (bad! "{+}" -7 2) (bad! "{{a}}" -7 1) (bad! "{a{b}}" -9 2)
+    (bad! "}" -3 0) (bad! "a{x}}" -3 4) (bad! "%G0" -4 1) (bad! "%0G" -4 2)
+    (bad! "{%G0}" -4 2) (bad! "{a.%0G}" -4 5) (bad! "{a%,x}" -4 3)
+    (bad! "%G" -4 1) (bad! "{x:0" -8 3) (bad! "{x:99999" -8 7)
+    (cut! "{" -11 120) (cut! "{+" -11 120) (cut! "{a" -11 125)
+    (cut! "{a." -11 120) (cut! "{a," -11 120) (cut! "{a*" -11 125)
+    (cut! "{a:" -8 49) (cut! "{a:1" -11 125) (cut! "%" -4 97)
+    (cut! "%a" -4 48) (cut! "{%a" -4 97)))
+
+;; Test all literal ASCII bytes against the grammar's explicit exclusions.
+;; Errata 6937 allows apostrophe (39), matching lib/net_mods/uri.aln.
+(def- ascii! ((c i64)) -> i64
+  (if (fx= c 128)
+    0
+    (let* ((doc (u8-vec-make 1 c))
+           (m (u/uri-tpl-validate doc 0 1 1 1 1 0 (i64-vec-make 7 99)))
+           (rc (cond ((fx= c 123) -11) ((fx= c 37) -4)
+                     ((or (fx<= c 32) (fx= c 127)) -3)
+                     ((case c ((34 60 62 92 94 96 124 125) t) (else nil)) -3)
+                     (t 0))))
+      (progn
+        (eq! "literal ASCII" (u/uri-tpl-meta-slot m 0) rc)
+        (eq! "literal offset"
+          (u/uri-tpl-error-offset m)
+          (cond
+            ((fx= rc 0) -1)
+            ((or (fx= c 37) (fx= c 123)) 1)
+            (t 0)))
+        (ascii! (fx+ c 1))))))
+
+;; Build wire fixtures from decimal bytes so the source itself stays ASCII.
+(def- raw ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (raw (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Start a small builder for a byte vector written as a list.
+(def- octets ((xs (list i64))) -> str (raw xs (strbuf-new (len xs))))
+
+;; Reject illegal UTF-8 lead/continuation bytes and honor the backing-slice fence.
+(def- unicode! () -> i64
+  (progn (check! (octets '(194 160 237 159 191 238 128 128 239 183 143 239 183 176 239 191 175)) 0 256 0 0 0 0 -1 1)
+    (check! (octets '(240 144 128 128 243 161 128 128 243 176 128 128 244 143 191 189)) 0 256 0 0 0 0 -1 1)
+    (bad! (octets '(128)) -5 0) (bad! (octets '(192 175)) -5 0) (bad! (octets '(194 159)) -5 0)
+    (bad! (octets '(224 159 191)) -5 1) (bad! (octets '(237 160 128)) -5 1)
+    (bad! (octets '(240 143 191 191)) -5 1) (bad! (octets '(244 144 128 128)) -5 1)
+    (bad! (octets '(245 128 128 128)) -5 0) (bad! (octets '(239 183 144)) -5 0) (bad! (octets '(239 183 175)) -5 0)
+    (bad! (octets '(239 191 176)) -5 0) (bad! (octets '(240 159 191 190)) -5 0) (bad! (octets '(243 160 191 191)) -5 0)
+    (bad! (octets '(243 160 128 128)) -5 0) (bad! (octets '(244 143 191 190)) -5 0)
+    (bad! (octets '(224 160 97)) -5 2) (bad! (octets '(240 144 128 97)) -5 3)
+    (bad! (octets '(225 33)) -5 1) (cut! (octets '(194)) -5 160) (cut! (octets '(225 128)) -5 128)
+    (cut! (octets '(240 144 128)) -5 128) (bad! (octets '(123 194 160 125)) -7 1)))
+
+;; Count and level budgets refuse at the byte that introduces the excess.
+(def- limits! () -> i64
+  (progn (check! "" 125 0 0 0 1 0 -1 1) (check! "a" 0 0 0 0 0 -2 0 0)
+    (check! "a{a}{b}" 0 7 1 2 0 -12 4 0) (check! "{a,b}" 0 5 1 1 0 -13 3 0)
+    (check! "{a}{b}" 0 6 2 1 0 -13 4 0) (check! "{x}" 0 3 1 0 0 -13 1 0)
+    (check! "{+a}" 0 4 1 1 (u/FLAG-MAX-LEVEL-1) -10 1 0)
+    (check! "{#a}" 0 4 1 1 (u/FLAG-MAX-LEVEL-2) 0 -1 2)
+    (check! "{?a}" 0 4 1 1 (u/FLAG-MAX-LEVEL-2) -10 1 0)
+    (check! "{a,b}" 0 5 1 2 1 -10 2 0) (check! "{+a,b}" 0 6 1 2 2 -10 3 0)
+    (check! "{#a,b}" 0 6 1 2 3 0 -1 3) (check! "{a,b}" 0 5 1 2 3 0 -1 3)
+    (check! "{?a*}" 0 5 1 1 (u/FLAG-MAX-LEVEL-3) -10 3 0)
+    (check! "{a:0}" 0 5 1 1 (u/FLAG-MAX-LEVEL-3) -10 2 0)
+    (check! "{?a}" 0 4 1 1 (u/FLAG-MAX-LEVEL-3) 0 -1 3)
+    (check! "{a}" 0 3 1 1 4 -1 -1 0) (check! "a" 0 -1 1 1 0 -1 -1 0)
+    (check! "a" 0 1 -1 1 0 -1 -1 0) (check! "a" 0 1 1 -1 0 -1 -1 0)
+    (check! "a" 0 1 1 1 -1 -1 -1 0) (check! "a" 0 1 1 1 5 -1 -1 0)
+    (check! "a" 0 1 1 1 1152921504606846975 -1 -1 0)
+    (check! "%Gx" 0 2 1 1 0 -4 1 0) (check! "%aF" 0 2 1 1 0 -2 2 0)))
+
+;; Assert both the reported level and admission under every supported cap.
+(def- examples! ((xs (list str)) (level i64)) -> i64
+  (if (null xs) 0
+    (let* ((s (car xs)) (b (bytes s)) (n (len s))
+           (m (u/uri-tpl-validate b 0 n n n n 0 (i64-vec-make 7 0))))
+      (progn (eq! s (u/uri-tpl-meta-slot m 0) 0) (eq! s (u/uri-tpl-meta-slot m 2) level)
+        (eq! s (if (u/uri-tpl-valid? b 0 n n n n 1) 1 0) (if (fx<= level 1) 1 0))
+        (eq! s (if (u/uri-tpl-valid? b 0 n n n n 2) 1 0) (if (fx<= level 2) 1 0))
+        (eq! s (if (u/uri-tpl-valid? b 0 n n n n 3) 1 0) (if (fx<= level 3) 1 0))
+        (examples! (cdr xs) level)))))
+
+;; Template sides of the examples in RFC 6570 Sections 1.2 and 3.2.
+;; Duplicates are listed once; level here means the minimum required grammar.
+(def- rfc-examples () -> i64
+  (progn
+    (examples! '("{var}" "{hello}" "{half}" "O{empty}X" "O{undef}X" "{base}index" "{list}" "{keys}" "{count}") 1)
+    (examples! '("{+var}" "{+hello}" "{+half}" "{+base}index" "O{+empty}X" "O{+undef}X" "{+path}/here"
+                 "here?ref={+path}" "up{+path}{var}/here" "{+list}" "{+keys}"
+                 "X{#var}" "X{#hello}" "{#var}" "{#hello}" "{#half}" "foo{#empty}" "foo{#undef}"
+                 "{#list}" "{#keys}") 2)
+    (examples! '("{x,y}" "{x,hello,y}" "map?{x,y}" "?{x,empty}" "?{x,undef}" "?{undef,y}"
+                 "{+x,hello,y}" "{+path,x}/here" "{#x,hello,y}" "{#path,x}/here" "{.who}" "{.who,who}" "{.half,who}" "X{.var}" "X{.x,y}" "X{.empty}" "X{.undef}"
+                 "X{.list}" "X{.keys}" "X{.empty_keys}" "{/who}" "{/who,who}" "{/half,who}" "{/who,dub}"
+                 "{/var}" "{/var,empty}" "{/var,undef}" "{/var,x}/here" "{/list}" "{/keys}" "{/count}"
+                 "{;who}" "{;half}" "{;empty}" "{;v,empty,who}" "{;v,bar,who}" "{;x,y}" "{;x,y,empty}"
+                 "{;x,y,undef}" "{;list}" "{;keys}" "{;count}" "{?who}" "{?half}" "{?x,y}" "{?x,y,empty}"
+                 "{?x,y,undef}" "{?list}" "{?keys}" "{?count}" "{&who}" "{&half}" "?fixed=yes{&x}"
+                 "{&x,y,empty}" "{&x,y,undef}" "{&list}" "{&keys}") 3)
+    (examples! '("{var:3}" "{var:30}" "{list*}" "{keys*}" "{+path:6}/here" "{+list*}" "{+keys*}"
+                 "{#path:6}/here" "{#list*}" "{#keys*}" "www{.dom*}" "X{.var:3}" "X{.list*}" "X{.keys*}"
+                 "X{.empty_keys*}" "{/var:1,var}" "{/list*}" "{/list*,path:4}" "{/keys*}" "{;hello:5}"
+                 "{;list*}" "{;keys*}" "{?var:3}" "{?list*}" "{?keys*}" "{&var:3}" "{&list*}" "{&keys*}"
+                 "{count*}" "{/count*}" "{;count*}" "{?count*}" "{&count*}") 4)))
+
+;; Compare raw slots and checked accessors to the same expected row.
+(def- row! ((m &i64-vec) (xs (list i64)) (i i64) (kind i64)) -> i64
+  (if (null xs) (eq! "slot extension" (i64-vec-ref m i) 99)
+    (progn (eq! "raw output slot" (i64-vec-ref m i) (car xs))
+      (eq! "checked slot" (case kind (0 (u/uri-tpl-meta-slot m i)) (1 (u/uri-tpl-part-slot m i))
+                            (else (u/uri-tpl-var-slot m i))) (car xs))
+      (row! m (cdr xs) (fx+ i 1) kind))))
+
+;; Walk every segment and varspec of a nonzero-start template, pinning each slot.
+(def- iteration! () -> i64
+  (let* ((b (bytes "!A%af{?x.y:9999,%aa*,_9}z{a}{#b}!"))
+         (m (u/uri-tpl-validate b 1 32 31 3 5 0 (i64-vec-make 8 99)))
+         ((p0 !i64-vec) (i64-vec-make 8 99)) ((v0 !i64-vec) (i64-vec-make 7 99)))
+    (progn (row! m '(0 -1 4 3 5 9999 2) 0 0)
+      (let* (((p1 !i64-vec) (u/uri-tpl-next-part-into b 1 32 0 p0))
+             (_1 (row! p1 '(1 -1 1 5 0 -1 1) 0 1))
+             ((p2 !i64-vec) (u/uri-tpl-next-part-into b (u/uri-tpl-part-slot p1 3) 32 0 p1))
+             (_2 (row! p2 '(2 -1 5 24 63 7 4) 0 1))
+             (e (u/uri-tpl-part-slot p2 3))
+             ((v1 !i64-vec) (u/uri-tpl-next-var-into b (u/uri-tpl-part-slot p2 5) e 0 v0))
+             (_3 (row! v1 '(1 -1 7 10 9999 16) 0 2))
+             ((v2 !i64-vec) (u/uri-tpl-next-var-into b (u/uri-tpl-var-slot v1 5) e 0 v1))
+             (_4 (row! v2 '(1 -1 16 19 -1 21) 0 2))
+             ((v3 !i64-vec) (u/uri-tpl-next-var-into b (u/uri-tpl-var-slot v2 5) e 0 v2))
+             (_5 (row! v3 '(1 -1 21 23 0 24) 0 2)))
+        (progn (row! (u/uri-tpl-next-var-into b (u/uri-tpl-var-slot v3 5) e 0 v3) '(0 -1 -1 -1 -1 -1) 0 2)
+          (row! (u/uri-tpl-next-part-into b e 32 0 p2) '(1 -1 24 25 0 -1 1) 0 1)
+          (row! (u/uri-tpl-next-part-into b 25 32 0 (i64-vec-make 8 99)) '(2 -1 25 28 0 26 1) 0 1)
+          (row! (u/uri-tpl-next-part-into b 28 32 0 (i64-vec-make 8 99)) '(2 -1 28 32 35 30 2) 0 1)
+          (row! (u/uri-tpl-next-part-into b 32 32 0 (i64-vec-make 8 99)) '(0 -1 -1 -1 -1 -1 -1) 0 1))))))
+
+;; The iterators report faults in the current item without requiring a full scan.
+(def- iterator-refusals! () -> i64
+  (let ((b (bytes "a{x:0}{#x}x,")))
+    (progn (row! (u/uri-tpl-next-part-into b 0 12 0 (i64-vec-make 8 99)) '(1 -1 0 1 0 -1 1) 0 1)
+      (row! (u/uri-tpl-next-part-into b 1 12 0 (i64-vec-make 8 99)) '(-8 4 -1 -1 -1 -1 -1) 0 1)
+      (row! (u/uri-tpl-next-part-into b 6 10 1 (i64-vec-make 8 99)) '(-10 7 -1 -1 -1 -1 -1) 0 1)
+      (row! (u/uri-tpl-next-part-into b -1 10 0 (i64-vec-make 8 99)) '(-1 -1 -1 -1 -1 -1 -1) 0 1)
+      (row! (u/uri-tpl-next-var-into b 2 6 0 (i64-vec-make 7 99)) '(-8 4 -1 -1 -1 -1) 0 2)
+      (row! (u/uri-tpl-next-var-into b 8 11 0 (i64-vec-make 7 99)) '(-9 10 -1 -1 -1 -1) 0 2)
+      (row! (u/uri-tpl-next-var-into b 10 12 0 (i64-vec-make 7 99)) '(-11 12 -1 -1 -1 -1) 0 2)
+      (row! (u/uri-tpl-next-var-into b 3 2 0 (i64-vec-make 7 99)) '(-1 -1 -1 -1 -1 -1) 0 2))))
+
+;; Reject bad emitter requests without changing any destination byte.
+(def- refuse-expr! ((doc str) (s i64) (e i64) (ml i64) (mv i64) (f i64) (at i64) (want i64)) -> i64
+  (bind (rc out) (expr-result (bytes doc) s e ml mv f (u8-vec-make 32 170) at)
+    (progn (eq! "expression refusal" rc want) (dst! out 0 0 ""))))
+
+;; Canonicalize percent hex in literal runs only, preserving escaped varnames.
+(def- emitters! () -> i64
+  (let ((b (bytes "!%7b{?a.%eb:9,b*}%7d!")))
+    (progn
+      (bind (rc out) (template-result b 1 1 0 0 0 0 (u8-vec-make 1 170) 1)
+        (progn (eq! "empty template at destination end" rc 0) (dst! out 0 0 "")))
+      (bind (rc out) (template-result b 1 20 19 1 2 0 (u8-vec-make 24 170) 3)
+        (progn (eq! "template length" rc 19) (dst! out 0 3 "%7B{?a.%eb:9,b*}%7D")))
+      (bind (rc out) (expr-result b 4 17 13 2 0 (u8-vec-make 13 170) 0)
+        (progn (eq! "expression length" rc 13) (dst! out 0 0 "{?a.%eb:9,b*}")))
+      (bind (rc out) (template-result b 1 20 19 1 2 0 (u8-vec-make 24 170) 6)
+        (progn (eq! "template no room" rc -14) (dst! out 0 0 "")))
+      (refuse-expr! "{a}" -1 3 3 1 0 0 -1)
+      (refuse-expr! "{a}" 0 4 4 1 0 0 -1)
+      (refuse-expr! "{a}" 0 3 -1 1 0 0 -1)
+      (refuse-expr! "{a}" 0 3 3 -1 0 0 -1)
+      (refuse-expr! "{a}" 0 3 3 1 4 0 -1)
+      (refuse-expr! "{a}" 0 3 3 1 0 -1 -14)
+      (refuse-expr! "{a}" 0 3 3 1 0 30 -14)
+      (refuse-expr! "{a}" 0 3 3 1 0 1152921504606846975 -14)
+      (refuse-expr! "{a}" 0 3 0 1 0 1 -2)
+      (refuse-expr! "{a}" 0 3 2 1 0 1 -2)
+      (refuse-expr! "{a}" 0 3 3 0 0 1 -13)
+      (refuse-expr! "{a}" 0 2 3 1 0 1 -11)
+      (refuse-expr! "{a:0}" 0 5 5 1 0 1 -8)
+      (refuse-expr! "{%G0}" 0 5 5 1 0 1 -4)
+      (refuse-expr! "{=a}" 0 4 4 1 0 1 -6)
+      (refuse-expr! "{?a}" 0 4 4 1 2 1 -10)
+      (refuse-expr! "{?}" 0 3 3 1 0 1 -7)
+      (refuse-expr! "{a}x" 0 4 4 1 0 1 -9)
+      (refuse-expr! "{a}x" 0 4 3 1 0 1 -2)
+      (refuse-expr! "a{a}" 0 4 4 1 0 1 -9)
+      (refuse-expr! "" 0 0 0 0 0 1 -9))))
+
+;; Write full-width i64 words without materializing them as boxed values.
+(def- foreign! ((kind i64) (i i64)) -> i64
+  (if (fx= i 7) 0
+    (let* (((base !i64-vec) (i64-vec-make 7 0))
+           (m (case kind
+                (0 (i64-vec-set base i 9223372036854775807))
+                (1 (i64-vec-set base i -9223372036854775808))
+                (2 (i64-vec-set base i 1152921504606846976))
+                (else (i64-vec-set base i -15)))))
+      (progn (eq! "meta raw range" (u/uri-tpl-meta-slot m i) -1)
+        (eq! "part raw range" (u/uri-tpl-part-slot m i) -1)
+        (eq! "var raw range" (u/uri-tpl-var-slot m i) -1)
+        (foreign! kind (fx+ i 1))))))
+
+;; Compute exact accessor domains independently of the raw unsigned guards.
+(def- domain ((kind i64) (s i64) (x i64)) -> i64
+  (let ((ok (case kind
+              (0 (case s (0 (and (fx>= x -13) (fx<= x 0))) (1 (fx>= x -1))
+                   (2 (and (fx>= x 0) (fx<= x 4))) (5 (and (fx>= x 0) (fx<= x 9999))) (else (fx>= x 0))))
+              (1 (case s (0 (or (and (fx>= x -11) (fx<= x -3)) (and (fx>= x -1) (fx<= x 2))))
+                   (4 (case x ((0 35 38 43 46 47 59 63) t) (else nil)))
+                   (6 (and (fx>= x 1) (fx<= x 4))) (else (fx>= x -1))))
+              (else (case s (0 (or (and (fx>= x -11) (fx<= x -7)) (fx= x -4) (and (fx>= x -1) (fx<= x 1))))
+                      (4 (and (fx>= x -1) (fx<= x 9999))) (else (fx>= x -1)))))))
+    (if ok x -1)))
+
+;; Test slot-specific range boundaries and distinctions, not only huge invalid values.
+(def- slot-domains! ((i i64) (values-to-check (list i64))) -> i64
+  (cond ((null values-to-check) 0)
+        ((fx= i 7) (slot-domains! 0 (cdr values-to-check)))
+        (t (let* ((x (car values-to-check)) (m (i64-vec-make 7 x)))
+             (eq! "meta slot domain" (u/uri-tpl-meta-slot m i) (domain 0 i x))
+             (eq! "part slot domain" (u/uri-tpl-part-slot m i) (domain 1 i x))
+             (eq! "var slot domain" (u/uri-tpl-var-slot m i) (if (fx< i 6) (domain 2 i x) -1))
+             (slot-domains! (fx+ i 1) values-to-check)))))
+
+;; Check undersized outputs, forged indices and extreme typed slice bounds.
+(def- ranges! () -> i64
+  (let* ((b (bytes "{x}")) (m (i64-vec-make 7 0))
+         (v (u/uri-tpl-next-var-into b 1 3 0 (i64-vec-make 5 99)))
+         (p (u/uri-tpl-next-part-into b 0 3 0 (i64-vec-make 6 99)))
+         (s (u/uri-tpl-validate b 0 3 3 1 1 0 (i64-vec-make 6 99)))
+         (lo -1152921504606846976) (hi 1152921504606846975))
+    (progn (eq! "short meta unchanged" (i64-vec-ref s 0) 99)
+      (eq! "short part unchanged" (i64-vec-ref p 0) 99)
+      (eq! "short var unchanged" (i64-vec-ref v 0) 99)
+      (eq! "short meta reader" (u/uri-tpl-meta-slot s 1) -1)
+      (eq! "short part reader" (u/uri-tpl-part-slot p 1) -1)
+      (eq! "short var reader" (u/uri-tpl-var-slot v 1) -1)
+      (eq! "low slot" (u/uri-tpl-meta-slot m lo) -1)
+      (eq! "high slot" (u/uri-tpl-meta-slot m hi) -1)
+      (eq! "foreign meta tail" (u/uri-tpl-meta-slot (i64-vec-make 8 99) 7) -1)
+      (eq! "foreign part tail" (u/uri-tpl-part-slot (i64-vec-make 8 99) 7) -1)
+      (eq! "low cursor" (u/uri-tpl-part-slot (u/uri-tpl-next-part-into b lo 3 0 (i64-vec-make 7 99)) 0) -1)
+      (eq! "high cursor" (u/uri-tpl-var-slot (u/uri-tpl-next-var-into b 0 hi 0 (i64-vec-make 6 99)) 0) -1)
+      (eq! "wide budgets" (if (u/uri-tpl-valid? b 0 3 hi hi hi 0) 1 0) 1)
+      (eq! "high valid offset" (u/uri-tpl-meta-slot (i64-vec-make 7 hi) 1) hi)
+      (eq! "invalid part operator" (u/uri-tpl-part-slot (i64-vec-make 7 33) 4) -1)
+      (eq! "invalid part comma" (u/uri-tpl-part-slot (i64-vec-make 7 44) 4) -1)
+      (eq! "invalid part equals" (u/uri-tpl-part-slot (i64-vec-make 7 61) 4) -1)
+      (eq! "invalid part pipe" (u/uri-tpl-part-slot (i64-vec-make 7 124) 4) -1)
+      (eq! "invalid modifier" (u/uri-tpl-var-slot (i64-vec-make 6 10000) 4) -1)
+      (foreign! 0 0) (foreign! 1 0) (foreign! 2 0) (foreign! 3 0)
+      (slot-domains! 0 '(-15 -14 -13 -12 -11 -10 -9 -8 -7 -6 -5 -4 -3 -2 -1 0 1 2 3 4 5 6 7
+                        32 33 34 35 36 37 38 39 42 43 44 46 47 59 60 61 62 63 64 92 94 96 123 124 125 127
+                        9998 9999 10000 1152921504606846974 1152921504606846975)))))
+
+;; Construct 5,000 consecutive expressions without creating a temporary string.
+(def- repeat-bytes ((pat str) (end i64) (i i64) (j i64) (out !u8-vec)) -> !u8-vec
+  (if (fx= i end) out
+    (let ((k (fx+ j 1)))
+      (repeat-bytes pat end (fx+ i 1) (if (fx= k (len pat)) 0 k) (u8-vec-set out i (byte pat j))))))
+
+;; Stress the top-level tail loop, varspec loop and literal/varchar loops on compact Wasm.
+(def- stack! () -> i64
+  (let* ((n 20000) (b (repeat-bytes "{?x}" n 0 0 (u8-vec-make n 0)))
+         (m (u/uri-tpl-validate b 0 n n 5000 5000 0 (i64-vec-make 7 0)))
+         (v (repeat-bytes ",x" n 0 0 (u8-vec-make (fx+ n 1) 125)))
+         (w (u8-vec-set v 0 123)))
+    (progn (row! (u/uri-tpl-validate b 0 n n n n 0 (i64-vec-make 8 99)) '(0 -1 3 5000 5000 0 0) 0 0)
+      (eq! "5,000 expressions" (u/uri-tpl-meta-slot m 3) 5000)
+      (eq! "long comma list" (if (u/uri-tpl-valid? w 0 (fx+ n 1) (fx+ n 1) 1 n 0) 1 0) 1)
+      (eq! "long literal" (if (u/uri-tpl-valid? (u8-vec-make n 120) 0 n n 0 0 0) 1 0) 1))))
+
+;; Cross parity with lib/net_mods/uri.aln uri-template-parse on ordinary
+;; Level-1 templates. Errata 6937 keeps apostrophe literal valid in both.
+(def- cross-parity! () -> i64
+  (progn (check! "'{var}'" 0 256 256 256 1 0 -1 1)
+    (check! "'{count}'" 0 256 256 256 1 0 -1 1)
+    (check! "O'Reilly" 0 256 0 0 1 0 -1 1)
+    (check! "don't" 0 256 0 0 1 0 -1 1)
+    (check! "a'b{X}c'd" 0 256 256 256 1 0 -1 1)
+    (check! "{+x}'{#y}" 0 256 256 256 0 0 -1 2)
+    (check! "O'Reilly{/x}" 0 256 256 256 0 0 -1 3)
+    (check! "a\"b" 0 256 0 0 0 -3 1 0)
+    (check! "a<b" 0 256 0 0 0 -3 1 0)
+    (check! "a>b" 0 256 0 0 0 -3 1 0)
+    (check! "a\\b" 0 256 0 0 0 -3 1 0)))
+
+;; Run all portable tests; the package runner compares the exact return marker.
+(def main () -> str
+  (progn (grammar-failures) (ascii! 0) (unicode!) (limits!) (rfc-examples)
+    (iteration!) (iterator-refusals!) (emitters!) (ranges!) (cross-parity!) (stack!)
+    "URI_TEMPLATE_CHECKED_OK ALL_TESTS_PASSED"))
+
+;; Reuse scratch and destination across every measured round, including refusal paths.
+(def- reuse ((n i64) (b &u8-vec) (poison &i64-vec) (m !i64-vec) (p !i64-vec) (v !i64-vec) (dst !u8-vec)) -> i64
+  (if (fx= n 0) 0
+    (let* (((mm !i64-vec) (u/uri-tpl-validate b 0 10 10 1 2 0 m))
+           ((pp !i64-vec) (u/uri-tpl-next-part-into b 3 10 0 p))
+           ((vv !i64-vec) (u/uri-tpl-next-var-into b (u/uri-tpl-part-slot pp 5) 10 0 v))
+           (r (u/uri-tpl-emit-template-check b 0 10 10 1 2 0 12 1))
+           (x (u/uri-tpl-emit-expr-check b 3 10 7 2 0 12 1))
+           ((d1 !u8-vec) (u/uri-tpl-emit-template-into b 0 10 10 1 2 0 dst 1))
+           ((d2 !u8-vec) (u/uri-tpl-emit-expr-into b 3 10 7 2 0 d1 1))
+           ((d3 !u8-vec) (u/uri-tpl-emit-template-into b 0 10 9 1 2 0 d2 1))
+           ((d4 !u8-vec) (u/uri-tpl-emit-expr-into b 3 10 7 2 (u/FLAG-MAX-LEVEL-3) d3 1)))
+      (if (and (fx= r 10) (fx= x 7) (fx= (u/uri-tpl-meta-slot mm 2) 4)
+               (fx= (u/uri-tpl-error-offset mm) -1) (fx= (u/uri-tpl-var-slot vv 4) 1)
+               (fx= (u/uri-tpl-meta-slot poison 1) -1) (fx= (u/uri-tpl-part-slot poison 4) -1)
+               (fx= (u/uri-tpl-var-slot poison 4) -1)
+               (not (u/uri-tpl-valid? b 0 10 9 1 2 (u/FLAG-MAX-LEVEL-1)))
+               (not (u/uri-tpl-valid? b 0 10 10 1 2 (u/FLAG-MAX-LEVEL-2)))
+               (fx= (u8-vec-ref d4 1) 123))
+        (reuse (fx- n 1) b poison mm pp vv d4)
+        (error "reuse failed")))))
+
+;; Both entry points use precisely the same setup.
+(def- probe ((n i64)) -> str
+  (let ((rc (reuse n (bytes "%ab{x:1,y}") (i64-vec-make 7 9223372036854775807)
+                   (i64-vec-make 7 0) (i64-vec-make 7 0) (i64-vec-make 6 0) (u8-vec-make 12 0))))
+    (if (fx= rc 0) "URI_TEMPLATE_ALLOC_OK" (error "reuse result"))))
+
+;; Warm control with no iterations.
+(def gc-probe-0 () -> str (probe 0))
+
+;; Hot run hits all scanners, slot readers and both emitters.
+(def gc-probe-10000 () -> str (probe 10000))
+
+;; A wrong prescan of the tail would visit 1 MiB for each rejection.
+(def- early-loop ((b &u8-vec) (n i64) (left i64) (m !i64-vec) (dst !u8-vec)) -> i64
+  (if (fx= left 0) (dst! dst 0 0 "")
+    (let* (((mm !i64-vec) (u/uri-tpl-validate b 0 n n n n 0 m))
+           ((out !u8-vec) (u/uri-tpl-emit-template-into b 0 n n n n 0 dst 0)))
+      (progn (eq! "1 MiB early grammar refusal" (u/uri-tpl-meta-slot mm 0) -3)
+        (eq! "early offset" (u/uri-tpl-error-offset mm) 0)
+        (eq! "1 MiB early room refusal" (u/uri-tpl-emit-template-check b 0 n n n n 0 8 0) -14)
+        (early-loop b n (fx- left 1) mm out)))))
+
+;; Allocate once so the external timing gate measures 1,000 nontrivial requests.
+(def early-refusal () -> i64
+  (let* ((n 1048576) (b (u8-vec-set (u8-vec-make n 120) 0 125)))
+    (early-loop b n 1000 (i64-vec-make 7 0) (u8-vec-make 8 170))))
+
+;; Drive repeated full scans with a result depending on every iteration.
+(def- scale-loop ((b &u8-vec) (n i64) (left i64) (m !i64-vec) (sum i64)) -> i64
+  (if (fx= left 0) sum
+    (let* (((mm !i64-vec) (u/uri-tpl-validate b 0 n n n n 0 m))
+           (lev (u/uri-tpl-meta-slot mm 2)))
+      (scale-loop b n (fx- left 1) mm (fx+ sum lev)))))
+
+;; Native measurement shapes: ASCII, percent, many expressions, many varspecs.
+(def scale-probe ((shape i64) (n i64)) -> i64
+  (let* ((pat (case shape (0 "abcX") (1 "%0ae") (2 "x{v}") (else ",xyz")))
+         (b (repeat-bytes pat n 0 0 (u8-vec-make n 0)))
+         (v (if (fx= shape 3) (u8-vec-set (u8-vec-set b 0 123) (fx- n 1) 125) b)))
+    (scale-loop v n 32 (i64-vec-make 7 0) 0)))
