@@ -12,7 +12,7 @@
 
   ;; Total byte length of v[i..e) plus acc.
   (def- bytes-range ((v (vec str)) (i i64) (e i64) (acc i64)) -> i64
-    (if (fx>= i e) acc (bytes-range v (fx+ i 1) e (fx+ acc (len (vec-ref v i))))))
+    (if (fx>= i e) acc (bytes-range v (fx+ i 1) e (fx+ acc (string-length (vec-ref v i))))))
 
   ;; Copies src[i..n) into dst[dst-off+i..dst-off+n) in place.
   ;; @opt-hot
@@ -1287,18 +1287,17 @@
   ;; GNU diff compatibility (used by diff-lines-gnu-with and merge3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Number of equal trailing lines of a and b whose bytes fit in cap.
-  (def- common-suffix ((a (vec str)) (ids i32-vec) (na i64) (nb i64) (k i64) (used i64) (cap i64)) -> i64
-    (if (and (fx< k na) (fx< k nb) (fx= (i32-vec-ref ids (fx- (fx- na 1) k)) (i32-vec-ref ids (fx+ na (fx- (fx- nb 1) k)))))
-      (let ((u (fx+ used (len (vec-ref a (fx- (fx- na 1) k))))))
-        (if (fx<= u cap) (common-suffix a ids na nb (fx+ k 1) u cap) k))
-      k))
+  ;; Start of the common suffix fitting in cap; j and j + off address the two sides of ids.
+  (def- common-suffix ((a (vec str)) (ids i32-vec) (j i64) (lo i64) (off i64) (cap i64)) -> i64
+    (if (and (fx>= j lo) (fx= (i32-vec-ref ids j) (i32-vec-ref ids (fx+ j off))))
+      (let ((r (fx- cap (string-length (vec-ref a j)))))
+        (if (fx>= r 0) (common-suffix a ids (fx- j 1) lo off r) j))
+      j))
 
-  ;; True unless the last line of v lacks its newline.
-  (def- ends-nl ((v (vec str))) -> bool
-    (or (fx= (len v) 0)
-        (let ((l (vec-ref v (fx- (len v) 1))))
-          (and (fx> (len l) 0) (fx= (byte l (fx- (len l) 1)) 10)))))
+  ;; True if the last line of a nonempty vector ends in a newline.
+  (def- ends-nl ((v (vec str)) (n i64)) -> bool
+    (let* ((l (vec-ref v (fx- n 1))) (w (string-length l)))
+      (and (fx> w 0) (fx= (byte l (fx- w 1)) 10))))
 
   ;; Middle region left by GNU find_identical_ends with h horizon lines (full region on short ids).
   (def gnu-region ((a (vec str)) (b (vec str)) (ids i32-vec) (h i64)) -> DBox
@@ -1307,10 +1306,15 @@
           (hc (_cu/imax 0 h)))
       (if (or (fx> na 16777215) (fx> nb (fx- 16777215 na)) (fx< (i32-vec-len ids) (fx+ na nb)))
         (make-dbox 0 na 0 nb)
-        (let* ((pe (_cu/imax 0 (fx- (slide-fwd ids 0 (_cu/imin na nb) na) hc)))
-               ;; min(total a, total b) - prefix a, with a scanned once as prefix plus remainder.
-               (cap (_cu/imin (bytes-range a pe na 0) (fx- (bytes-range b 0 nb 0) (bytes-range a 0 pe 0))))
-               (s (if (eq (ends-nl a) (ends-nl b)) (common-suffix a ids na nb 0 0 cap) 0))
+        (let* ((n (_cu/imin na nb))
+               (pe (_cu/imax 0 (fx- (slide-fwd ids 0 n na) hc)))
+               ;; Only count bytes when a suffix can survive the horizon and the newline check.
+               (s (if (and (fx> n hc)
+                           (fx= (i32-vec-ref ids (fx- na 1)) (i32-vec-ref ids (fx- (fx+ na nb) 1)))
+                           (eq (ends-nl a na) (ends-nl b nb)))
+                    (let ((cap (_cu/imin (bytes-range a pe na 0) (bytes-range b 0 nb (fx- 0 (bytes-range a 0 pe 0))))))
+                      (fx- (fx- na 1) (common-suffix a ids (fx- na 1) (fx- na n) nb cap)))
+                    0))
                (ss (_cu/imax 0 (fx- s hc))))
           (make-dbox pe (fx- na ss) pe (fx- nb ss))))))
 
