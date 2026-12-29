@@ -1,0 +1,118 @@
+;;; XML scanner limits: nesting depth, character codes, entities and attributes.
+;;; Every limit has its last accepted and first refused neighbour differing only
+;;; in that one value, with distinct names and distinct counts throughout.
+(import devtools.prof_xml :as x)
+(import devtools.prof_text :as pt)
+(import show :as w)
+
+;; Accumulate n copies of s.
+(def- rep ((s str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (rep s (fx- n 1) (cat acc s))))
+
+;; n nested opens plus n matching closes.
+(def- nest ((n i64)) -> str
+  (cat (rep "<a>" n "") (rep "</a>" n "")))
+
+;; Nesting ceiling: 512 open levels pass (self-closing tags below 512 are
+;; accepted and do not grow depth), one more open level refuses on depth alone.
+(def- check-depth () -> nil !io
+  (progn
+    (w/check "x.depth-511" (w/xml-show (x/xml-scan (nest 511))) "ok|511|0")
+    (w/check "x.depth-512" (w/xml-show (x/xml-scan (nest 512))) "ok|512|0")
+    (w/check "x.depth-513" (w/xml-show (x/xml-scan (nest 513)))
+      "err|XML element nesting depth exceeds 512")))
+
+;; Numeric character references: each code point against its neighbour.
+(def- check-entity () -> nil !io
+  (progn
+    (w/check "x.ent-9" (w/xml-show (x/xml-scan "<alpha>&#9;</alpha>")) "ok|1|0")
+    (w/check "x.ent-8" (w/xml-show (x/xml-scan "<alpha>&#8;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-10" (w/xml-show (x/xml-scan "<alpha>&#10;</alpha>")) "ok|1|0")
+    (w/check "x.ent-11" (w/xml-show (x/xml-scan "<alpha>&#11;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-13" (w/xml-show (x/xml-scan "<alpha>&#13;</alpha>")) "ok|1|0")
+    (w/check "x.ent-12" (w/xml-show (x/xml-scan "<alpha>&#12;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-32" (w/xml-show (x/xml-scan "<alpha>&#32;</alpha>")) "ok|1|0")
+    (w/check "x.ent-31" (w/xml-show (x/xml-scan "<alpha>&#31;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-max" (w/xml-show (x/xml-scan "<alpha>&#1114111;</alpha>")) "ok|1|0")
+    (w/check "x.ent-over" (w/xml-show (x/xml-scan "<alpha>&#1114112;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-surr-low-ok" (w/xml-show (x/xml-scan "<alpha>&#55295;</alpha>")) "ok|1|0")
+    (w/check "x.ent-surr-low-fail" (w/xml-show (x/xml-scan "<alpha>&#55296;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-surr-high-fail" (w/xml-show (x/xml-scan "<alpha>&#57343;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-surr-high-ok" (w/xml-show (x/xml-scan "<alpha>&#57344;</alpha>")) "ok|1|0")
+    (w/check "x.ent-65533" (w/xml-show (x/xml-scan "<alpha>&#65533;</alpha>")) "ok|1|0")
+    (w/check "x.ent-65534" (w/xml-show (x/xml-scan "<alpha>&#65534;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-hex-32" (w/xml-show (x/xml-scan "<alpha>&#x20;</alpha>")) "ok|1|0")
+    (w/check "x.ent-hex-31" (w/xml-show (x/xml-scan "<alpha>&#x1F;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-case-fail" (w/xml-show (x/xml-scan "<alpha>&AMP;</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-case-ok" (w/xml-show (x/xml-scan "<alpha>&amp;</alpha>")) "ok|1|0")
+    (w/check "x.ent-nosemi" (w/xml-show (x/xml-scan "<alpha>&quot</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-quot" (w/xml-show (x/xml-scan "<alpha>&quot;</alpha>")) "ok|1|0")
+    (w/check "x.ent-zeros" (w/xml-show (x/xml-scan "<alpha>&#0000065;</alpha>")) "ok|1|0")
+    (w/check "x.ent-zero-nosemi" (w/xml-show (x/xml-scan "<alpha>&#0000065</alpha>"))
+      "err|invalid entity reference at byte 7")
+    (w/check "x.ent-dec-colon" (w/xml-show (x/xml-scan "<a>&#6:;</a>"))
+      "err|invalid entity reference at byte 3")
+    (w/check "x.ent-hex-g" (w/xml-show (x/xml-scan "<a>&#x3g;</a>"))
+      "err|invalid entity reference at byte 3")
+    (w/check "x.ent-dec-slash" (w/xml-show (x/xml-scan "<a>&#5/;</a>"))
+      "err|invalid entity reference at byte 3")))
+
+;; Raw characters and invalid encodings: control bytes, scalars and truncation.
+(def- check-char () -> nil !io
+  (progn
+    (w/check "x.char-tab" (w/xml-show (x/xml-scan "<alpha>\t</alpha>")) "ok|1|0")
+    (w/check "x.char-01" (w/xml-show (x/xml-scan (cat "<alpha>" (bytes-byte 1) "</alpha>")))
+      "err|document holds invalid UTF-8 or a character XML forbids")
+    (w/check "x.char-lf" (w/xml-show (x/xml-scan "<alpha>\n</alpha>")) "ok|1|0")
+    (w/check "x.char-vt" (w/xml-show (x/xml-scan (cat "<alpha>" (bytes-byte 11) "</alpha>")))
+      "err|document holds invalid UTF-8 or a character XML forbids")
+    (w/check "x.char-invalid-utf8" (w/xml-show (x/xml-scan (cat "<alpha>" (bytes-byte 255) "</alpha>")))
+      "err|document holds invalid UTF-8 or a character XML forbids")
+    (w/check "x.char-fffd" (w/xml-show (x/xml-scan (cat "<alpha>" (pt/utf8-enc 65533) "</alpha>"))) "ok|1|0")
+    (w/check "x.char-fffe" (w/xml-show (x/xml-scan (cat "<alpha>" (pt/utf8-enc 65534) "</alpha>")))
+      "err|document holds invalid UTF-8 or a character XML forbids")
+    (w/check "x.char-fdd0" (w/xml-show (x/xml-scan (cat "<alpha>" (pt/utf8-enc 64976) "</alpha>"))) "ok|1|0")
+    (w/check "x.char-e" (w/xml-show (x/xml-scan (cat "<alpha>" (pt/utf8-enc 233) "</alpha>"))) "ok|1|0")))
+
+;; Attributes: names, quoting, entities and script URLs, each against its twin.
+(def- check-attr () -> nil !io
+  (progn
+    (w/check "x.attr-dup" (w/xml-show (x/xml-scan "<alpha data-k=\"1\" data-k=\"2\"/>"))
+      "err|duplicate attribute data-k at byte 18 (in <alpha>)")
+    (w/check "x.attr-distinct" (w/xml-show (x/xml-scan "<alpha data-k=\"1\" data-l=\"2\"/>")) "ok|1|0")
+    (w/check "x.attr-nospace" (w/xml-show (x/xml-scan "<alpha data-k=\"1\"data-l=\"2\"/>"))
+      "err|missing whitespace before an attribute at byte 17 (in <alpha>)")
+    (w/check "x.attr-digit" (w/xml-show (x/xml-scan "<alpha 1data=\"1\"/>"))
+      "err|invalid attribute name at byte 7 (in <alpha>)")
+    (w/check "x.attr-digit-ok" (w/xml-show (x/xml-scan "<alpha data=\"1\"/>")) "ok|1|0")
+    (w/check "x.attr-unquoted" (w/xml-show (x/xml-scan "<alpha data-k=1/>"))
+      "err|attribute data-k needs a quoted value at byte 7 (in <alpha>)")
+    (w/check "x.attr-quoted" (w/xml-show (x/xml-scan "<alpha data-k=\"1\"/>")) "ok|1|0")
+    (w/check "x.attr-unterm" (w/xml-show (x/xml-scan "<alpha data-k=\"1/>"))
+      "err|attribute data-k needs a quoted value at byte 7 (in <alpha>)")
+    (w/check "x.attr-entity-bad" (w/xml-show (x/xml-scan "<alpha data-k=\"&bogus;\"/>"))
+      "err|invalid character or entity in attribute data-k (in <alpha>)")
+    (w/check "x.attr-entity-ok" (w/xml-show (x/xml-scan "<alpha data-k=\"&amp;\"/>")) "ok|1|0")
+    (w/check "x.attr-lt" (w/xml-show (x/xml-scan "<alpha data-k=\"a<b\"/>"))
+      "err|invalid character or entity in attribute data-k (in <alpha>)")
+    (w/check "x.attr-gt" (w/xml-show (x/xml-scan "<alpha data-k=\"a>b\"/>")) "ok|1|0")
+    (w/check "x.attr-vbscript" (w/xml-show (x/xml-scan "<alpha href=\"vbscript:goAlpha()\"/>")) "ok|1|1")
+    (w/check "x.attr-https2" (w/xml-show (x/xml-scan "<alpha href=\"https://example.com/alpha\"/>")) "ok|1|0")
+    (w/check "x.attr-data-svg" (w/xml-show (x/xml-scan "<alpha href=\"data:image/svg+xml,alpha\"/>")) "ok|1|1")
+    (w/check "x.attr-data-png" (w/xml-show (x/xml-scan "<alpha href=\"data:image/png,alpha\"/>")) "ok|1|0")
+    (w/check "x.start-unterm" (w/xml-show (x/xml-scan "<alpha")) "err|unterminated start tag (in <alpha>)")))
+
+;; Run every limit row on either host.
+(def xa-cli-main () -> i64 !io
+  (progn (check-depth) (check-entity) (check-char) (check-attr) (print "complete") 0))

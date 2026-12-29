@@ -1,0 +1,51 @@
+;;; Shared transcript helpers for the ci_coverage and prof_xml parity fixtures.
+(module show
+  (import result :as result)
+  (export check bit esc list-show xml-show err-show)
+
+  ;; Render one byte for one-line transcripts.
+  (def- esc-byte ((e str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (let ((b (byte e i)))
+        (cond
+          ((fx= b 92) (esc-byte e (fx+ i 1) n (cons "\\\\" acc)))
+          ((fx= b 10) (esc-byte e (fx+ i 1) n (cons "\\n" acc)))
+          ((fx= b 13) (esc-byte e (fx+ i 1) n (cons "\\r" acc)))
+          ((fx= b 9) (esc-byte e (fx+ i 1) n (cons "\\t" acc)))
+          ((fx= b 124) (esc-byte e (fx+ i 1) n (cons "\\|" acc)))
+          (t (esc-byte e (fx+ i 1) n (cons (sub e i (fx+ i 1)) acc)))))))
+
+  ;; Escape one transcript field back to a single line.
+  (def esc ((e str)) -> str
+    (esc-byte e 0 (len e) nil))
+
+  ;; Render the actual boolean, including a refusal, as an unambiguous bit.
+  (def bit ((value bool)) -> str
+    (if value "1" "0"))
+
+  ;; Emit the computed value before checking it. Only a passing probe prints complete.
+  (def check ((name str) (got str) (want str)) -> nil !io
+    (progn
+      (print (cat name ": " got))
+      (if (equal got want) nil (error (cat "assertion " name ": wanted " want)))))
+
+  ;; Print every error in order, with the count first. An empty list shows count only.
+  (def- list-esc ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (list-esc (cdr xs) (cons (esc (car xs)) acc))))
+
+  ;; Show a list of errors as count plus every escaped entry.
+  (def list-show ((xs (list str))) -> str
+    (cat (str (len xs)) "|" (string-join (list-esc xs nil) "|")))
+
+  ;; Show one xml-scan result: ok with both counts, or err with the full text.
+  (def xml-show ((r (result/Result (pair i64 i64) str))) -> str
+    (match r
+      ((result/Ok p) (cat "ok|" (str (car p)) "|" (str (cdr p))))
+      ((result/Err e) (cat "err|" (esc e)))))
+
+  ;; Show one err-at result, which is always an error.
+  (def (err-show a) ((r (result/Result a str))) -> str
+    (match r
+      ((result/Ok v) (cat "ok|" (str v)))
+      ((result/Err e) (cat "err|" (esc e))))))

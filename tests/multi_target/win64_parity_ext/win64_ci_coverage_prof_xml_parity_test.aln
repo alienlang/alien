@@ -1,0 +1,157 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare pure hook-policy and XML-scan utilities on Linux and Win64.
+;;; Programs: ci_cases (56 rows), xml_core (50 rows), xml_limits (56 rows).
+;;; Each probe checks independently derived answers, prints the actual values,
+;;; and ends with complete. Run from the repository root.
+;;; Unset WINEPREFIX; --no-skip requires Wine and a Windows linker.
+;;; Rules held by rows (spot-check mutants killed at -O1 and -O2 with a copied
+;;; lib tree, never symlinks): diag-loop strip offset (ci_coverage L44 const
+;;; 4->3, 4->5); gate-errs digit range, single-line and FAIL checks (L53 const
+;;; 0->-1, 0->1, op fx<=->fx<; L54 op fx=->fx<; L55 drop-not and
+;;; contains->starts-with late FAIL); run-self-test deletion count and gate
+;;; length checks (L68 drop-not; L70 const 7->6, 7->8, op fx=->fx<; L72 const
+;;; 0->-1, 0->1; L73 op fx=->fx<; L74 const 1->0, op fx=->fx<; L75 op
+;;; fx=->fx<); xml-code-p tab and bounds (prof_xml L12 const 9->8, 9->10, op
+;;; fx<=->fx<; L13 op fx<=->fx<); xml-chars-ok stepping and nonchar rejection
+;;; (L20 op fx-->fx+; L21 const 3->2, 3->4, op fx+->fx-; L23 const 0->-1, 0->1,
+;;; op fx=->fx<; L24 op fx>=->fx>; L28 const 0->-1, 0->1, drop-not, op
+;;; fx>->fx>=); xc-digits terminator and bounds (L33 op fx>=->fx>; L36 const
+;;; 0->1, op fx<->fx<=, op fx>=->fx> upper bound, drop (fx< d 0) lower bound).
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; The independent programs, largest compile first.
+(def- programs () -> (list str) (list "xml_limits" "xml_core" "ci_cases"))
+
+;; The probes may print; they may not read the host, open files, or start workers.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds (programs) opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+
+;; Run each executable in a bounded job with its own stdout and stderr files.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Expected labels of one program, in order, without the values.
+(def- ci-labels () -> (list str) (list
+  "trig.tests-ok" "trig.tests-bare" "trig.tests-x-fail" "trig.tests-ok2" "trig.tools-ok"
+  "trig.tools-bare" "trig.tools-x" "trig.tools-ok2" "trig.make-ok" "trig.make-local"
+  "trig.make-case" "trig.make-ok2" "trig.flow-ok" "trig.flow-yaml" "trig.self-ok"
+  "trig.self-bak" "trig.none" "trig.empty" "trig.late" "trig.case-fail"
+  "trig.case-ok" "del.single-allowlist" "del.single-check" "del.single-coverage" "del.single-required"
+  "del.single-acr" "del.single-mlparts" "del.single-self" "del.none" "del.multi-2"
+  "del.multi-3" "del.all-6" "del.all-7" "del.dup" "del.empty-dels"
+  "gate.pass-7" "gate.pass-42" "gate.rc-1" "gate.rc-neg" "gate.label-fail"
+  "gate.label-pass" "gate.suffix-1" "gate.prefix-fail" "gate.digit-0" "gate.digit-slash"
+  "gate.digit-9" "gate.digit-colon" "gate.digit-x" "gate.digit-empty" "gate.double"
+  "gate.fail-err" "gate.fail-err-late" "gate.diag-single" "gate.diag-multi" "gate.trim" "gate.self-test"))
+
+(def- core-labels () -> (list str) (list
+  "x.root-single" "x.root-nested" "x.root-text" "x.root-attr-two" "x.root-attr-squote"
+  "x.text-entity-ok" "x.text-entity-fail" "x.text-cdata-seq" "x.text-cdata-ok" "x.script-elem"
+  "x.script-elem-nested" "x.script-attr-js" "x.script-attr-https" "x.script-attr-onload" "x.script-attr-ondot"
+  "x.script-foreign" "x.script-handler" "x.script-prefix" "x.comment-ok" "x.comment-dd"
+  "x.comment-unterm" "x.cdata-ok" "x.cdata-outside" "x.cdata-unterm" "x.pi-ok"
+  "x.pi-custom" "x.pi-upper" "x.pi-space" "x.pi-nospace" "x.pi-unterm"
+  "x.doctype" "x.entity-decl" "x.bang" "x.mismatch" "x.mismatch-ok"
+  "x.malformed-end" "x.malformed-ok" "x.unterm-end" "x.invalid-elem" "x.invalid-ok"
+  "x.text-outside" "x.text-outside-ok" "x.after-root" "x.second-root" "x.after-ok"
+  "x.unclosed" "x.empty" "x.ws-only" "x.ws-root" "x.err-at"))
+
+(def- limits-labels () -> (list str) (list
+  "x.depth-511" "x.depth-512" "x.depth-513" "x.ent-9" "x.ent-8"
+  "x.ent-10" "x.ent-11" "x.ent-13" "x.ent-12" "x.ent-32"
+  "x.ent-31" "x.ent-max" "x.ent-over" "x.ent-surr-low-ok" "x.ent-surr-low-fail"
+  "x.ent-surr-high-fail" "x.ent-surr-high-ok" "x.ent-65533" "x.ent-65534" "x.ent-hex-32"
+  "x.ent-hex-31" "x.ent-case-fail" "x.ent-case-ok" "x.ent-nosemi" "x.ent-quot"
+  "x.ent-zeros" "x.ent-zero-nosemi" "x.ent-dec-colon" "x.ent-hex-g" "x.ent-dec-slash" "x.char-tab"
+  "x.char-01" "x.char-lf" "x.char-vt" "x.char-invalid-utf8" "x.char-fffd"
+  "x.char-fffe" "x.char-fdd0" "x.char-e" "x.attr-dup" "x.attr-distinct"
+  "x.attr-nospace" "x.attr-digit" "x.attr-digit-ok" "x.attr-unquoted" "x.attr-quoted"
+  "x.attr-unterm" "x.attr-entity-bad" "x.attr-entity-ok" "x.attr-lt" "x.attr-gt"
+  "x.attr-vbscript" "x.attr-https2" "x.attr-data-svg" "x.attr-data-png" "x.start-unterm"))
+
+;; Expected labels of a program, in order, without the values.
+(def- labels-of ((name str)) -> (list str)
+  (cond ((equal name "ci_cases") (ci-labels)) ((equal name "xml_core") (core-labels))
+    ((equal name "xml_limits") (limits-labels)) (t nil)))
+
+;; Count LF-terminated lines, including the required final complete marker.
+(def- lines ((text str) (start i64) (n i64)) -> i64
+  (let ((next (string-find text "\n" start)))
+    (if (fx< next 0) n (lines text (fx+ next 1) (fx+ n 1)))))
+
+;; True when lines i on carry labels i on, each as label colon value.
+(def- labels-ok ((lines (list str)) (labels (list str))) -> bool !io
+  (cond
+    ((null labels) t)
+    ((null lines)
+     (progn (print (cat "    want label " (car labels) ", got none")) nil))
+    (t
+     (let ((line (car lines)))
+       (if (s/starts-with line (cat (car labels) ": ")) (labels-ok (cdr lines) (cdr labels))
+         (progn (print (cat "    want label " (car labels) ", got " line)) nil))))))
+
+;; True when out has exactly the labels of name in order before complete.
+(def- known-answers? ((out str) (name str)) -> bool !io
+  (let ((n (fx- (lines out 0 0) 1)))
+    (if (and (fx= n (len (labels-of name))) (s/ends-with out "\ncomplete\n"))
+      (labels-ok (s/split-str out "\n") (labels-of name))
+      (progn (print (cat "    want " (str (len (labels-of name))) " lines and then complete, got " (str n) " lines or another end")) nil))))
+
+;; Require exit 0, empty stderr, ordered labels and a transcript that rejects damage.
+;; For each probe, keep only a valid Linux -O1 baseline; compare all other builds against it.
+(def- collect ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str)) (baseline bool))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (label (h/label b)) (got (at r 1))
+           (ran (h/check-run st (cat label " passes the known answers") r))
+           (quiet (equal (at r 2) ""))
+           (ordered (and (fx= (at r 0) 0) quiet (known-answers? got (h/title b))))
+           (damages (and (fx= (at r 0) 0) quiet (h/tampering-refused? got)))
+           (st1 (tally3-check ran (cat label " has empty stderr") quiet))
+           (st2 (tally3-check st1 (cat label " is complete and ordered") ordered))
+           (st3 (tally3-check st2 (cat label " rejects tampering") damages)))
+      (if (not quiet) (print-err (at r 2)) nil)
+      (if baseline
+        (collect st3 (cdr bs) (cdr rs) (if (and ordered damages) (put refs (h/title b) got) refs) baseline)
+        (collect (tally3-check st3 (cat label " prints the same bytes")
+                   (and damages (h/same? (get-or refs (h/title b) "") got)))
+          (cdr bs) (cdr rs) refs baseline)))))
+
+;; Use the harness PE checks, including the exact system DLL allowlist, before running Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (not (equal (h/tools-no-linker tools) "")) st
+    (let ((linked (h/link-all st env bs tools)))
+      (if (or (not (equal (h/tools-no-runner tools) "")) (fx> (nth 1 linked) 0)) linked
+        (let* ((work (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
+               ;; Let the first process initialize this prefix before starting other Windows probes.
+               (first-run (h/run-files env 1 (list (car work))))
+               (first-check (collect linked (list (car bs)) first-run refs nil)))
+          (if (fx> (nth 1 (car first-check)) 0) (car first-check)
+            (car (collect (car first-check) (cdr bs) (h/run-files env (h/compilers) (cdr work)) refs nil))))))))
+
+;; Compile all four variants with the shared compiler budget. On tool-less hosts the harness counts any skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l1 (builds "-O1" nil)) (l2 (builds "-O2" nil))
+         (wins (append (builds "-O1" t) (builds "-O2" t)))
+         (all (append l1 l2 wins))
+         (compiled (h/check-compiled (list 0 0 0) env all
+                     (h/compile-all env "tests/multi_target/fixtures/win64_ci_coverage_prof_xml_parity" all))))
+    (if (fx> (nth 1 compiled) 0) compiled
+      (let* ((refs (collect compiled l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map) t))
+             (linux (collect (car refs) l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr refs) nil)))
+        (windows (car linux) env tools wins (cdr refs))))))
+
+;; Refuse a caller prefix so the harness always owns teardown when Wine is used.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_ci_coverage_prof_xml_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_ci_coverage_prof_xml_parity: unset WINEPREFIX for private Wine cleanup") 1)))
