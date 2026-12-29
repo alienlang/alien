@@ -333,12 +333,12 @@ be removed without an error.
 - **Pass each returned handle on to the next call,** and let one owner write. With actors, one actor owns the handle and
   the others send it their work, as [`MvcRepo`](mvc.md#3-pure-schemas-models--delta-replicated-mvcrepo) does.
   Give readers a snapshot, not a handle, and no handle to a background job that commits or takes checkpoints.
-- **After `disk-db-exec-batch-uring`,** close the returned handle and open the database again before you do anything else
-  with it: write, checkpoint, take a snapshot or a backup.
-- **After an error that comes without a new handle** on a database on disk: when the error is about I/O, use the handle no
-  more, not even to close it; end the process and open the database in a new one. A refused transaction (a constraint, a
-  range, a table that exists) changes nothing, and the handle stays the newest. Use the checked calls: they return a
-  handle with the error.
+- **After `disk-db-exec-batch-uring`** on a database on disk, close the returned handle and open the database again before
+  you do anything else with it: write, checkpoint, take a snapshot or a backup.
+- **After an error that comes without a new handle** on a database on disk: when the error is about I/O
+  (`uncertain-write`, for example), use the handle no more, not even to close it; end the process and open the database
+  in a new one. A refused transaction (a constraint, a range, a table that exists) changes nothing, and the handle stays
+  the newest. Use the checked calls: they return a handle with the error.
 - **If it has happened:** stop all writers and keep the whole directory. Look at backups, archives and the files of other
   epochs in it before you give anything up.
 
@@ -529,7 +529,13 @@ far, and they name rows that may not be on the disk yet. Without sync mode nothi
   - Full buffers flush via the sorted batch path (also flushed before scans, deletes, update batches, checkpoints, close, or `pager-wb-flush`). `pager-get` and `pager-mmap-get` read buffered keys directly, and crash recovery replays logged puts past the last flush marker.
 - **Streaming sorted runs**: strictly ascending runs past a leaf's last key copy straight into the leaf tail as one bulk record; append splits log only the old leaf's sibling link, and merged runs emit one multi-insert record.
 - **No-WAL bulk ingest (`pg/pager-nowal st 1`, `pschema-nowal`)**:
-  - Disables per-commit WAL writes so changes become durable at the next checkpoint (`pager-checkpoint`, close, switching off, or boundary checkpoint). Pre-checkpoint pages are never overwritten in place, and each checkpoint commits via one WAL block so crashes recover atomically.
+  - Disables per-commit WAL writes. With the pager alone, changes become durable at the next checkpoint
+    (`pager-checkpoint`, close, switching off, or an automatic one in between). Pre-checkpoint pages are never overwritten
+    in place, and each checkpoint commits via one WAL block.
+  - With `db.pager_schema`, only `pschema-checkpoint`, `pschema-close`, `pschema-nowal` itself and, in sync mode,
+    `pschema-commit` sync the rows in `heap.dat` too, called directly or by another call. After an automatic checkpoint in between, a power failure can still
+    cost rows
+    ([known problem](#known-problem-a-power-failure-can-destroy-older-rows-dbpager_schema)).
   - Requires at least 512 pool frames; use for restartable bulk loads, not acknowledged transactions.
 - **One-pass batch load path**: `inl-encode-batch` fuses column type checks into one-pass string encoding, strictly ascending batches fill leaves directly without rescanning or sorting, and each WAL block builds in one payload buffer (`26.82 G` user instructions for a 10M no-WAL load; `30.23 G` with WAL).
 - Covered by [`tests/db/storage/w13_pager_ceilings_test.aln`](../tests/db/storage/w13_pager_ceilings_test.aln), Lean section 34, and 600 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3).
