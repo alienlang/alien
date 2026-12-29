@@ -73,7 +73,7 @@
 
   ;; Find the first high bit in a short tail or a word already known to contain one.
   (def- ascii-stop-byte ((s str) (i i64) (end i64)) -> i64
-    (if (or (fx>= i end) (fx>= (at s i) 128)) i (ascii-stop-byte s (fx+ i 1) end)))
+    (if (or (fx>= i end) (fx>= (char-code-at s i) 128)) i (ascii-stop-byte s (fx+ i 1) end)))
 
   ;; Scan two words per iteration. The last two loads can overlap inside the validated span.
   (def- ascii-stop-words ((s str) (i i64) (end i64)) -> i64
@@ -110,11 +110,11 @@
   ;; Packed tests match the high two bits of each continuation byte after a span check.
   (def- utf8-range-loop ((raw str) (i i64) (end i64)) -> bool
     (if (fx>= i end) t
-      (let ((lead (at raw i)))
+      (let ((lead (char-code-at raw i)))
         (cond
           ((fx< lead 128) (utf8-range-loop raw (ascii-stop raw i end) end))
           ((fx<= lead 223)
-           (and (fx>= lead 194) (fx< (fx+ i 1) end) (utf8-cont-p (at raw (fx+ i 1)))
+           (and (fx>= lead 194) (fx< (fx+ i 1) end) (utf8-cont-p (char-code-at raw (fx+ i 1)))
                 (utf8-range-loop raw (fx+ i 2) end)))
           ((fx<= lead 239)
            (if (fx>= (fx+ i 2) end) nil
@@ -139,7 +139,9 @@
   (def dbm-utf8-range-p ((raw str) (i i64) (end i64)) -> bool
     (cond
       ((or (fx< i 0) (fx< end i) (fx> end (len raw))) nil)
-      (t (utf8-range-loop raw i end))))
+      ((fx< (fx- end i) 8) (utf8-range-loop raw i end))
+      (t (let ((first (ascii-stop raw i end)))
+           (or (fx>= first end) (utf8-range-loop raw first end))))))
 
   ;; Scan short strings in place before falling back to the runtime ASCII scan for longer strings.
   (def dbm-utf8-valid-p ((s str)) -> bool

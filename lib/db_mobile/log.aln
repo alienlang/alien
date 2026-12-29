@@ -66,7 +66,7 @@
   ;; True iff op is one of the five ADML v1 opcodes.
   (def adml-op-valid-p ((op i64)) -> bool (and (fx>= op (ADML-OP-WRITE)) (fx<= op (ADML-OP-CHECKPOINT-MARKER))))
   ;; True iff n is a valid LSN or sequence number: a positive value in the unsigned 60-bit range.
-  (def- adml-lsn-valid-p ((n i64)) -> bool (and (fx> n 0) (sl/dbm-u60-valid-p n)))
+  (def- adml-lsn-valid-p ((n i64)) -> bool (and (fx> n 0) (fx<= n (sl/DBM-U60-MAX))))
 
   ;; Decoded log header: its sequence number, the 8 salt bytes and the LSN of its first frame.
   (struct LogHeader (seq i64) (salt str) (first-lsn i64))
@@ -106,11 +106,11 @@
   (def- frame-seed ((salt str)) -> i64
     (if (fx= (len salt) 8) (crc32c-str 0 salt 0 8) -1))
 
-  ;; Encode a log header; seq and first-lsn must be valid u60 values and salt exactly 8 bytes.
+  ;; Write the little-endian ADML magic and version as one word. Require valid u60 lanes and eight salt bytes.
   (def adml-header-encode ((seq i64) (salt str) (first-lsn i64)) -> (res/Result str str)
     (if (or (not (adml-lsn-valid-p seq)) (not (fx= (len salt) 8)) (not (adml-lsn-valid-p first-lsn))) (res/Err "adml")
       (let* (((sb !strbuf) (strbuf-push-u64! (strbuf-push-str! (strbuf-push-u64!
-                             (strbuf-push-u32! (strbuf-push-str! (strbuf-new 36) "ADML") (ADML-VERSION)) seq) salt) first-lsn))
+                             (strbuf-push-u64! (strbuf-new 36) (fxor 1280132161 (fxshl (ADML-VERSION) 32))) seq) salt) first-lsn))
              (body (strbuf-to-str sb)))
         (res/Ok (strbuf-to-str (strbuf-push-u32! sb (crc32c-str 0 body 0 32)))))))
 
@@ -148,48 +148,53 @@
     (let ((s (fx+ (frame-start fr) 20)) (e (fx- (frame-end fr) 4)))
       (if (or (fx< s 0) (fx< e s) (fx> e (len raw))) "" (sub raw s e))))
 
-  ;; Read and validate the frame header, returning the length, CRC, and any constant reason string.
-  (def- check-head ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 i64 (? str))
+  ;; Read and validate the frame header, returning the length, CRC, and error tag (zero on success).
+  (def- check-head ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 i64 i64)
     (let ((n (bytes-u32-at raw off)) (hcrc (bytes-u32-at raw (fx+ off 16))))
-      (cond
-        ((not (fx= hcrc (crc32c-str seed raw off 16))) (values 0 0 "frame header CRC mismatch"))
-        ((or (not (adml-op-valid-p (bytes-u32-at raw (fx+ off 4))))
-             (fx> (fx+ n (ADML-FRAME-OVERHEAD)) (ADML-MAX-FRAME-BYTES)))
-         (values 0 0 "frame header invalid"))
-        (t (let ((lsn (lane-lsn raw (fx+ off 8))))
-             (cond ((fx< lsn 0) (values 0 0 "frame header invalid"))
-                   ((fx= lsn expected) (values n hcrc nil))
-                   (t (values 0 0 "nonconsecutive LSN"))))))))
+      (if (not (fx= hcrc (crc32c-str seed raw off 16)))
+        (values 0 0 -4)
+        (let ((lsn (lane-lsn raw (fx+ off 8))))
+          (cond
+            ((or (not (adml-op-valid-p (bytes-u32-at raw (fx+ off 4))))
+                 (fx> n (fx- (ADML-MAX-FRAME-BYTES) (ADML-FRAME-OVERHEAD)))
+                 (fx< lsn 0))
+             (values 0 0 -3))
+            ((fx= lsn expected) (values n hcrc 0))
+            (t (values 0 0 -5)))))))
 
-  ;; Validate the whole frame at off, which must carry LSN expected, without allocating. Return the offset after it,
-  ;; -1 for short input, -2 and a reason for invalid input or arguments, or -3 for a clean end.
-  (def- frame-boundary ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 (? str))
+  ;; Return the next offset, -1 for short input, -2 for clean end, or an error tag below -2.
+  (def- frame-boundary ((raw str) (off i64) (seed i64) (expected i64)) -> i64
     (let ((rlen (len raw)))
       (cond
-        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected)))
-         (values -2 "frame header invalid"))
-        ((fx= off rlen) (values -3 nil))
-        ((fx< (fx- rlen off) 20) (values -1 nil))
+        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected))) -3)
+        ((fx= off rlen) -2)
+        ((fx< (fx- rlen off) 20) -1)
         (t (bind (n hcrc bad) (check-head raw off seed expected)
-             (if (not (null bad))
-               (values -2 bad)
+             (if (fx< bad 0)
+               bad
                (let* ((start (fx+ off 20)) (end (fx+ start n)))
                  (cond
-                   ((fx> (fx+ end 4) rlen) (values -1 nil))
-                   ((not (fx= (bytes-u32-at raw end) (crc32c-str hcrc raw start n)))
-                    (values -2 "frame CRC mismatch"))
-                   (t (values (fx+ end 4) nil))))))))))
+                   ((fx> (fx+ end 4) rlen) -1)
+                   ((not (fx= (bytes-u32-at raw end) (crc32c-str hcrc raw start n))) -6)
+                   (t (fx+ end 4))))))))))
+
+  ;; Map an invalid-frame tag to the wire diagnostic, preserving header-first priority.
+  (def- frame-error ((tag i64)) -> str
+    (cond ((fx= tag -4) "frame header CRC mismatch")
+          ((fx= tag -5) "nonconsecutive LSN")
+          ((fx= tag -6) "frame CRC mismatch")
+          (t "frame header invalid")))
 
   ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut.
   ;; Uses the same negative boundary sentinels as frame-boundary.
   (def- skip-at ((raw str) (off i64) (salt str) (seed i64) (expected i64)) -> i64
     (let ((rlen (len raw)))
       (cond
-        ((fx= off rlen) -3)
+        ((fx= off rlen) -2)
         ((fx< (fx- rlen off) 20) -1)
         (t (bind (n _hcrc bad) (check-head raw off (if (fx< seed 0) (crc32c-str 0 salt 0 8) seed) expected)
-             (if (not (null bad))
-               -2
+             (if (fx< bad 0)
+               -3
                (let ((end (fx+ off (fx+ n 24))))
                  (if (fx> end rlen) -1 end))))))))
 
@@ -199,12 +204,12 @@
 
   ;; Decode and fully validate the frame at off, which must carry LSN expected.
   (def adml-next ((raw str) (off i64) (salt str) (expected i64)) -> Next
-    (bind (end reason) (frame-boundary raw off (frame-seed salt) expected)
+    (let ((end (frame-boundary raw off (frame-seed salt) expected)))
       (cond
         ((fx>= end 0) (NextFrame (decoded-frame raw off end expected)))
-        ((fx= end -3) (NextEnd))
+        ((fx= end -2) (NextEnd))
         ((fx= end -1) (NextShort))
-        (t (NextInvalid (or reason "frame header invalid"))))))
+        (t (NextInvalid (frame-error end))))))
 
   ;; Finish a scan batch with explicit streaming tag (-1=done, 0=pause at off, >0=discard tag pre-cut bytes).
   (def- scan-out ((hdr LogHeader) (acc (list Frame)) (last i64) (off i64) (cut? bool) (tag i64))
@@ -219,10 +224,10 @@
       ((fx> expected stop)
        (if (not overlap?)
          (scan-out hdr acc (fx- expected 1) off nil -1)
-         (bind (next _reason) (frame-boundary raw off seed expected)
+         (let ((next (frame-boundary raw off seed expected)))
            (cond
              ((fx>= next 0) (res/Err (LogCorrupt "frame beyond the bound overlaps the next log")))
-             ((or (fx= next -2) eof?) (scan-out hdr acc (fx- expected 1) off nil -1))
+             ((or (fx< next -2) eof?) (scan-out hdr acc (fx- expected 1) off nil -1))
              (t (scan-out hdr acc expected off nil 0))))))
       ((fx<= expected cut)
        (let ((next (skip-at raw off (logheader-salt hdr) seed expected)))
@@ -231,15 +236,15 @@
             (if (fx= expected (sl/DBM-U60-MAX))
               (scan-out hdr acc expected next (and open? (or (not eof?) (fx< next (len raw)))) -1)
               (scan-iter raw hdr seed (fx+ next 0) (fx+ expected 1) cut required stop open? overlap? budget eof? acc)))
-           ((fx= next -2) (stop-at hdr acc expected required off t "frame header invalid"))
-           ((or eof? (fx= next -3) (fx< (fx- (len raw) off) 20))
+           ((fx= next -3) (stop-at hdr acc expected required off t "frame header invalid"))
+           ((or eof? (fx= next -2) (fx< (fx- (len raw) off) 20))
             (scan-end-or-pause hdr acc expected required off (fx= next -1) eof?))
            (t (scan-out hdr acc expected (len raw) nil
                 (fx- (fx+ off (fx+ (bytes-u32-at raw off) 24)) (len raw)))))))
       (t
-       (bind (next reason) (frame-boundary raw off seed expected)
+       (let ((next (frame-boundary raw off seed expected)))
          (cond
-           ((fx= next -2) (stop-at hdr acc expected required off t reason))
+           ((fx< next -2) (stop-at hdr acc expected required off t (frame-error next)))
            ((fx< next 0) (scan-end-or-pause hdr acc expected required off (fx= next -1) eof?))
            ((fx<= budget 0) (res/Err (LogOverBudget)))
            (t (let ((acc1 (cons (decoded-frame raw off next expected) acc)))

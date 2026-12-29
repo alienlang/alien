@@ -308,14 +308,10 @@
                           (hmo bool) (obs (list str)) (rem (list (pair i64 str))) (smap (map str ext-bytes))
                           (lmap (map str str)) (lbytes i64) (verif bool) (cut-tbls (map i64 en/TableSnap))
                           (subs (map i64 pr/Mv)) (r2 R2ExtState)) -> (CoreState r m)
-    (if (fx< (len (r2extstate-chunk-name r2)) 0)
-      (cs-rephase st ph eng ro deg mseq mcid hmo obs rem smap lmap lbytes verif cut-tbls subs r2)
-      (make-corestate (corestate-profile st) (corestate-handle-id st) ph eng (corestate-live st) (corestate-sync-rep st)
-                      (corestate-staged-sync-rep st) (corestate-sync-mgr st) 0 0 (corestate-sel-slot st)
-                      (corestate-sel-manifest st) (corestate-require-writable st) ro deg (corestate-open-free-bytes st)
-                      (corestate-gc-headroom st) mseq mcid hmo obs rem smap lmap lbytes verif cut-tbls 0
-                      (corestate-active-structs st) (map) subs
-                      (corestate-decode-budget st) 0 nil nil r2)))
+    (cs-make-open st (corestate-handle-id st) ph eng (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                  (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st) ro deg
+                  (corestate-open-free-bytes st) (corestate-gc-headroom st) mseq mcid hmo obs rem smap lmap lbytes
+                  verif cut-tbls 0 (corestate-active-structs st) subs r2))
 
   ;; Consolidated OP-INSPECT CoreState transition.
   (def (core-state-with-inspect r m) ((st (CoreState r m)) (ph i64) (mseq i64) (mcid i64) (hmo bool)
