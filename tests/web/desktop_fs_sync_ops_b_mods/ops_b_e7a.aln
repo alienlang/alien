@@ -1,0 +1,190 @@
+;;; tests/web/desktop_fs_sync_ops_b_mods/ops_b_e7a.aln -- E2E 7 part A builders for desktop_fs_sync_ops_b.
+
+(module desktop_fs_sync_ops_b_mods.ops_b_e7a
+  (export op-e7-part-a)
+
+  (import web_bridge :as b)
+  (import desktop_fs_sync_ops :as fsa)
+
+  ;; Helper: find buttons inside root-var whose textContent equals txt.
+  (def- find-btn-eq ((as str) (root-var str) (txt str) (idx i64)) -> (list any)
+    (list
+      (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/r root-var)))))
+      (b/s-let "_bs" (b/jfilter (b/r "_wl") "b" (b/jand (list (b/jeq (b/rp (list "b" "tagName")) "BUTTON") (b/jeq (b/rp (list "b" "textContent")) txt)))))
+      (b/s-let as (b/rp (list "_bs" idx)))))
+
+  ;; Helper: replace the text of the panel's File content field.
+  (def- type-note ((txt any)) -> (list any)
+    (list
+      (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/r "panel")))))
+      (b/s-let "_in" (b/jfind (b/r "_wl") "b" (b/jand (list (b/jeq (b/rp (list "b" "tagName")) "INPUT") (b/jeq (b/jinvoke (b/r "b") "getAttribute" (b/jlist (list "aria-label"))) "File content")))))
+      (b/s-set "_in" "value" txt)
+      (b/s-call0 (list "_in" "dispatch") (list "input" (b/jmap (list (cons "target" (b/r "_in")) (cons "isTrusted" (b/jt))))))))
+
+  ;; Helper: find button inside root-var with dataset.alienConfirm === val.
+  (def- find-btn-confirm ((as str) (root-var str) (val str)) -> (list any)
+    (list
+      (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/r root-var)))))
+      (b/s-let as (b/jfind (b/r "_wl") "b" (b/jand (list (b/jeq (b/rp (list "b" "tagName")) "BUTTON") (b/jeq (b/ropt (list "b" "dataset" "alienConfirm")) val)))))))
+
+  ;; E2E 7 part A (CoW rollback + reload, Space 1/2 slot revokes).
+  (def- op-e7-cow-revoke () -> (list any)
+    (append
+      (list (b/s-let "bootLog" (b/jvec)) (b/s-let "unlockLog" (b/jvec))
+            (b/s-new "be1" (list "wfp" "MemoryPersistBackend") (list (b/jmap (list (cons "desktopMeta" (b/jt)))))))
+      (fsa/boot-live "k" "shim" "b1" 2000)
+      (list (b/s-call0 (list "shim" "restoreFsPersistence") (list 2100 (b/jmap (list (cons "backend" (b/r "be1")) (cons "requireWebLock" (b/jf)))))))
+      (fsa/unlock-live "ul1" "shim" 2200)
+      (list
+        (b/s-call "putR" (list "shim" "mutateFs") (list (b/jfn nil (list (b/s-call "_r" (list "shim" "_afs") (list "shim:files" "afs_put" (b/jmap (list (cons "space_id" 2) (cons "type_bit" 32) (cons "req_cls" 3) (cons "req_sinks" 7) (cons "label" "tt.md") (cons "tags" (b/jlist (list "v2"))) (cons "payload_hex" "68656c6c6f")))))) (b/r "_r"))))
+        (b/s-call "snapR" (list "shim" "mutateFs") (list (b/jfn nil (list (b/s-call "_r" (list "shim" "_afs") (list "shim:files" "afs_snapshot" (b/jmap (list (cons "space_id" 2) (cons "name" "before-del")))))) (b/r "_r"))))
+        (b/s-call "delR" (list "shim" "mutateFs") (list (b/jfn nil (list (b/s-call "_r" (list "shim" "_afs") (list "shim:files" "afs_delete" (b/jmap (list (cons "space_id" 2) (cons "obj_id" (b/rp (list "putR" "obj_id")))))))) (b/r "_r"))))
+        (b/s-call "qDel" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-let "afterDelLabels" (b/jmap-arr (b/rp (list "qDel" "rows")) "r" (b/rp (list "r" "label"))))
+        (b/s-call "rbR" (list "shim" "mutateFs") (list (b/jfn nil (list (b/s-call "_r" (list "shim" "_afs") (list "shim:files" "afs_rollback" (b/jmap (list (cons "space_id" 2) (cons "snap_id" (b/rp (list "snapR" "snap_id")))))))) (b/r "_r"))))
+        (b/s-call "qRb" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-let "afterRbLabels" (b/jmap-arr (b/rp (list "qRb" "rows")) "r" (b/rp (list "r" "label"))))
+        (b/s-call0 (list "shim" "destroy") nil))
+      (fsa/boot-live "k" "shim" "b2" 3000)
+      (list (b/s-call0 (list "shim" "restoreFsPersistence") (list 3100 (b/jmap (list (cons "backend" (b/r "be1")) (cons "requireWebLock" (b/jf)))))))
+      (fsa/unlock-live "ul2" "shim" 3200)
+      (list
+        (b/s-call "qRel" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-let "afterRelLabels" (b/jmap-arr (b/rp (list "qRel" "rows")) "r" (b/rp (list "r" "label"))))
+        (b/s-call "fiB" (list "shim" "_fileItems") nil) (b/s-let "itemsBef" (b/jlen (b/r "fiB")))
+        (b/s-call "ic1" (list "shim" "_afs") (list "shim:inspector" "afs_inspect_caps" (b/jmap (list (cons "cap_offset" 0) (cons "cap_limit" 64) (cons "snap_offset" 0) (cons "snap_limit" 16)))))
+        (b/s-let "sp1Slot" (b/jfind (b/rp (list "ic1" "caps")) "c" (b/jand (list (b/jeq (b/rp (list "c" "owner_dom")) 3) (b/jeq (b/rp (list "c" "space_id")) 1) (b/rp (list "c" "active"))))))
+        (b/s-call "nm1" (list "shim" "_nextHostNowMs") nil)
+        (b/s-call "arm1" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_confirm_begin") (cons "action" "revoke_slot") (cons "space_id" 1) (cons "target_slot" (b/rp (list "sp1Slot" "slot_id"))) (cons "now_ms" (b/r "nm1"))))))
+        (b/s-call "nm2" (list "shim" "_nextHostNowMs") nil)
+        (b/s-call "rev1" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_revoke_slot") (cons "space_id" 1) (cons "target_slot" (b/rp (list "sp1Slot" "slot_id"))) (cons "confirm_token" (b/rp (list "arm1" "confirm_token"))) (cons "now_ms" (b/r "nm2"))))))
+        (b/s-call0 (list "shim" "bumpUiFence") (list "fs_revoke_slot"))
+        (b/s-call "fiA" (list "shim" "_fileItems") nil) (b/s-let "itemsAft" (b/jlen (b/r "fiA")))
+        (b/s-call "sp1QR" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 1) (cons "limit" 1)))))
+        (b/s-call0 (list "shim" "destroy") nil))
+      (fsa/boot-live "k" "shim" "b3" 4000)
+      (list (b/s-call0 (list "shim" "restoreFsPersistence") (list 4100 (b/jmap (list (cons "backend" (b/r "be1")) (cons "requireWebLock" (b/jf)))))))
+      (fsa/unlock-live "ul3" "shim" 4200)
+      (list
+        (b/s-call "ic2" (list "shim" "_afs") (list "shim:inspector" "afs_inspect_caps" (b/jmap (list (cons "cap_offset" 0) (cons "cap_limit" 64) (cons "snap_offset" 0) (cons "snap_limit" 16)))))
+        (b/s-let "sp2Slot" (b/jfind (b/rp (list "ic2" "caps")) "c" (b/jand (list (b/jeq (b/rp (list "c" "owner_dom")) 3) (b/jeq (b/rp (list "c" "space_id")) 2) (b/rp (list "c" "active"))))))
+        (b/s-call "nm3" (list "shim" "_nextHostNowMs") nil)
+        (b/s-call "arm2" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_confirm_begin") (cons "action" "revoke_slot") (cons "space_id" 2) (cons "target_slot" (b/rp (list "sp2Slot" "slot_id"))) (cons "now_ms" (b/r "nm3"))))))
+        (b/s-call "nm4" (list "shim" "_nextHostNowMs") nil)
+        (b/s-call "rev2" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_revoke_slot") (cons "space_id" 2) (cons "target_slot" (b/rp (list "sp2Slot" "slot_id"))) (cons "confirm_token" (b/rp (list "arm2" "confirm_token"))) (cons "now_ms" (b/r "nm4"))))))
+        (b/s-call "sp2RevR" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 1)))))
+        (b/s-call "sp1PutR" (list "shim" "mutateFs") (list (b/jfn nil (list (b/s-call "_r" (list "shim" "_afs") (list "shim:files" "afs_put" (b/jmap (list (cons "space_id" 1) (cons "type_bit" 1) (cons "req_cls" 3) (cons "req_sinks" 7) (cons "label" "p.txt") (cons "tags" (b/jlist (list "p"))) (cons "payload_hex" "6f6b")))))) (b/r "_r"))))
+        (b/s-call0 (list "shim" "destroy") nil))
+      (fsa/boot-live "k" "shim" "b4" 5000)
+      (list (b/s-call0 (list "shim" "restoreFsPersistence") (list 5100 (b/jmap (list (cons "backend" (b/r "be1")) (cons "requireWebLock" (b/jf)))))))
+      (fsa/unlock-live "ul4" "shim" 5200)
+      (list
+        (b/s-call "sp2RestR" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 1)))))
+        (b/s-call0 (list "shim" "destroy") nil))))
+
+  ;; E2E 7 part A (paused-queue fences 5a..5d + reload).
+  (def- op-e7-paused-fences () -> (list any)
+    (append
+      (list
+        (b/s-new "beP" (list "wfp" "MemoryPersistBackend") (list (b/jmap (list (cons "desktopMeta" (b/jt))))))
+        (b/s-let "pArm" (b/jn)) (b/s-let "oBeg" (b/jbind (list "beP" "beginWriteIntent")))
+        (b/s-set "beP" "beginWriteIntent" (b/jafn (list "o")
+          (list (b/s-call "_br" "oBeg" (list (b/r "o")))
+                (b/s-if (b/r "pArm") (list (b/s-let "_g" (b/r "pArm")) (b/s-mut "pArm" (b/jn)) (b/s-await "" (b/r "_g")))))
+          (b/r "_br"))))
+      (fsa/boot-live "k" "shim" "b5" 6000)
+      (list (b/s-call0 (list "shim" "restoreFsPersistence") (list 6100 (b/jmap (list (cons "backend" (b/r "beP")) (cons "requireWebLock" (b/jf)))))))
+      (fsa/unlock-live "ul5" "shim" 6200)
+      (list
+        (b/s-mk "doc" "fake_doc" (b/jmap nil)) (b/s-call "panel" (list "doc" "createElement") (list "section"))
+        (b/s-let "fCnt" 0) (b/s-let "thisOk" (b/jt))
+        (b/s-new "fsSync" (list "dfsb" "AlienFsSyncBridge") (list (b/jmap (list
+          (cons "manifest" (b/jmap (list (cons "fs_sync" (b/jmap (list (cons "file" "alien_fs_sync.wasm") (cons "cid" (b/r "syncCid"))))))))
+          (cons "testHarness" (b/jt))
+          (cons "fetchFn" (b/jfn nil
+            (list (b/s-if (b/jeq (b/r "$this") (b/r "fsSync")) (list (b/s-mut "thisOk" (b/jf))))
+                  (b/s-inc "fCnt" 1)
+                  (b/s-start "_pr" (list "Promise" "resolve") (list (b/jmap (list (cons "ok" (b/jt)) (cons "arrayBuffer" (b/jafn nil nil (b/ab (b/r "SYNC_BYTES")))))))))
+            (b/r "_pr")))))))
+        (b/s-call0 (list "fsSync" "setAuthEpoch") (list (b/rp (list "shim" "authEpoch"))))
+        (b/s-call "ctrl" (list "dfl" "mountFsLabPanel") (list (b/r "panel") (b/r "shim") (b/r "fsSync") (b/jmap nil)))
+        (b/s-let "f0" (b/r "fCnt")) (b/s-let "dBef" (b/rp (list "shim" "input" "droppedUntrusted"))))
+      (find-btn-eq "pBtn" "panel" "+ Put File" 0)
+      (list
+        (b/s-call0 (list "pBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jf))))))
+        (b/s-let "dAft" (b/rp (list "shim" "input" "droppedUntrusted")))
+        (b/s-call "q5a0" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-defer "d5a") (b/s-mut "pArm" (b/rp (list "d5a" "promise")))
+        (b/s-call0 (list "pBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 15)
+        (b/s-set "shim" "authEpoch" (b/jadd (b/rp (list "shim" "authEpoch")) 1))
+        (b/s-resolve "d5a" (b/jn)) (b/s-sleep 30)
+        (b/s-call "st5a" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_status")))))
+        (b/s-call "q5a1" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-let "pan5a" (b/jlen (b/rp (list "panel" "children"))))
+        (b/s-call0 (list "ctrl" "refresh") nil)
+        ;; A save uses the 5,000-character text present at the click, not a draft typed while the write is pending.
+        (b/s-let "note5" (b/rep "n" 5000)))
+      (type-note (b/r "note5")) (find-btn-eq "pBtn" "panel" "+ Put File" 0)
+      (list
+        (b/s-defer "d5n") (b/s-mut "pArm" (b/rp (list "d5n" "promise")))
+        (b/s-call0 (list "pBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 15))
+      (type-note "later draft")
+      (list
+        (b/s-resolve "d5n" (b/jn)) (b/s-sleep 30)
+        (b/s-call "qN" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-let "noteLens" (b/jmap-arr (b/rp (list "qN" "rows")) "o" (b/rp (list "o" "size")))))
+      (find-btn-eq "t2Btn" "panel" "Revoke & Caps" 0)
+      (list (b/s-call0 (list "t2Btn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-let "fTab2" (b/r "fCnt")))
+      (find-btn-eq "armBtn" "panel" "Arm Space Revoke" 1)
+      (list (b/s-call0 (list "armBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))))
+      (find-btn-confirm "cfBtn" "panel" "revoke-space")
+      (list
+        (b/s-let "cfDis0" (b/rp (list "cfBtn" "disabled")))
+        (b/s-call0 (list "cfBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt))))))
+        (b/s-call "q600" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 1)))))
+        (b/s-sleep 660))
+      (find-btn-confirm "cfBtn" "panel" "revoke-space")
+      (list
+        (b/s-let "cfBtnDisAfter" (b/rp (list "cfBtn" "disabled")))
+        (b/s-defer "d5b") (b/s-mut "pArm" (b/rp (list "d5b" "promise")))
+        (b/s-call0 (list "cfBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 15)
+        (b/s-call0 (list "ctrl" "onFence") (list "fs_mutation")) (b/s-resolve "d5b" (b/jn)) (b/s-sleep 30)
+        (b/s-call "st5b" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_status")))))
+        (b/s-call "q5b" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 1)))))
+        (b/s-call "panE" (list "doc" "createElement") (list "section"))
+        (b/s-call0 (list "dfl" "mountFsLabPanel") (list (b/r "panE") (b/r "shim") (b/r "fsSync") (b/jmap (list (cons "confirmDelayMs" 20) (cons "confirmTtlMs" 80))))))
+      (find-btn-eq "eT2" "panE" "Revoke & Caps" 0)
+      (list (b/s-call0 (list "eT2" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))))
+      (find-btn-eq "eArm" "panE" "Arm Space Revoke" 1)
+      (list (b/s-call0 (list "eArm" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 30)
+            (b/s-defer "d5c") (b/s-mut "pArm" (b/rp (list "d5c" "promise"))))
+      (find-btn-confirm "eCf" "panE" "revoke-space")
+      (list
+        (b/s-call0 (list "eCf" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt))))))
+        (b/s-sleep 75) (b/s-resolve "d5c" (b/jn)) (b/s-sleep 30)
+        (b/s-call "st5c" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_status")))))
+        (b/s-call "q5c" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 1)))))
+        (b/s-call "snapPre" (list "shim" "mutateFs") (list (b/jfn nil (list (b/s-call "_r" (list "shim" "_afs") (list "shim:files" "afs_snapshot" (b/jmap (list (cons "space_id" 2) (cons "name" "pre-revoke")))))) (b/r "_r"))))
+        (b/s-call "stPre" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_status"))))))
+      (find-btn-eq "arm5d" "panel" "Arm Space Revoke" 1)
+      (list (b/s-call0 (list "arm5d" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 660))
+      (find-btn-confirm "cf5d" "panel" "revoke-space")
+      (list
+        (b/s-call0 (list "cf5d" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 15)
+        (b/s-call0 (list "shim" "fsBridge" "runSerialized") (list (b/jfn nil nil (b/jundef))))
+        (b/s-call "stAft" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_status")))))
+        (b/s-call "sp2Rev5dR" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 1)))))
+        (b/s-call "rbRev5dR" (list "shim" "_afs") (list "shim:files" "afs_rollback" (b/jmap (list (cons "space_id" 2) (cons "snap_id" (b/rp (list "snapPre" "snap_id")))))))
+        (b/s-call0 (list "shim" "destroy") nil))
+      (fsa/boot-live "k" "shim" "b6" 7000)
+      (list (b/s-call0 (list "shim" "restoreFsPersistence") (list 7100 (b/jmap (list (cons "backend" (b/r "beP")) (cons "requireWebLock" (b/jf)))))))
+      (fsa/unlock-live "ul6" "shim" 7200)
+      (list
+        (b/s-call "icRel" (list "shim" "_afs") (list "shim:inspector" "afs_inspect_caps" (b/jmap (list (cons "cap_offset" 0) (cons "cap_limit" 64) (cons "snap_offset" 0) (cons "snap_limit" 16)))))
+        (b/s-let "sp2RelObj" (b/jfind (b/rp (list "icRel" "spaces")) "s" (b/jeq (b/rp (list "s" "space_id")) 2)))
+        (b/s-call0 (list "shim" "destroy") nil))))
+
+  ;; E2E 7 part A: CoW rollback + reload, Space 1/2 slot revokes, paused-queue fences 5a..5d.
+  (def op-e7-part-a () -> (list any)
+    (append (op-e7-cow-revoke) (op-e7-paused-fences)))
+)

@@ -1,0 +1,32 @@
+;;; tests/web/desktop_fs_sync_ops_b_mods/ops_b_e6.aln -- E2E 6 memory budget builders for desktop_fs_sync_ops_b.
+
+(module desktop_fs_sync_ops_b_mods.ops_b_e6
+  (export op-e6)
+
+  (import web_bridge :as b)
+  (import desktop_fs_sync_ops :as fsa)
+
+  ;; Helper: run br.runMutatingOp(() => k.execAppFs(...).body).
+  (def- mut-app ((as str) (br str) (k str) (port str) (rq any) (op str) (args any) (ms any)) -> any
+    (b/s-call as (list br "runMutatingOp")
+              (list (b/jfn nil
+                      (list (b/s-call "_r" (list k "execAppFs") (list port rq op args (b/jmap (list (cons "nowMs" ms))))))
+                      (b/rp (list "_r" "body"))))))
+
+  ;; E2E 6: 1 MiB seed/persist + 64 KiB reject + 40 KiB put peak linear memory <= 64 MiB.
+  (def op-e6 () -> (list any)
+    (append
+      (list (b/s-let "bootLog" (b/jvec)) (b/s-let "unlockLog" (b/jvec)) (b/s-mk "m6" "mock_opfs" (b/jmap nil)))
+      (fsa/boot-live "k" "shim" "b1" 1000)
+      (list (b/s-new "be" (list "wfp" "OpfsPersistBackend") (list "mem.img" (b/rp (list "m6" "storage")) (b/jmap (list (cons "desktopMeta" (b/jt))))))
+            (fsa/mk-bridge "br" "k" (b/r "be") nil)
+            (b/s-call0 (list "br" "restoreOrSeedPersist") (list 1100 (b/jmap (list (cons "usableBytes" 1048576))))))
+      (fsa/unlock-live "ul1" "shim" 1200)
+      (list
+        (b/s-call "bigR" (list "k" "execAppFs") (list "files" 1 "afs_put" (b/jmap (list (cons "space_id" 2) (cons "type_bit" 32) (cons "req_cls" 3) (cons "req_sinks" 7) (cons "label" "big.md") (cons "tags" (b/jvec)) (cons "payload_hex" (b/rep "61" 65536)))) (b/jmap (list (cons "nowMs" 1205)))))
+        (mut-app "put" "br" "k" "files" 2 "afs_put" (b/jmap (list (cons "space_id" 2) (cons "type_bit" 32) (cons "req_cls" 3) (cons "req_sinks" 7) (cons "label" "big2.md") (cons "tags" (b/jvec)) (cons "payload_hex" (b/rep "61" 40960)))) 1210)
+        (b/s-let "peak" (b/rp (list "k" "e" "memory" "buffer" "byteLength")))
+        (b/s-call0 (list "br" "close") nil)
+        (b/s-outs (list (cons "big" (b/rp (list "bigR" "body" "code"))) (cons "putOk" (b/rp (list "put" "ok"))) (cons "peak" (b/r "peak"))
+                        (cons "bootLog" (b/r "bootLog")) (cons "unlockLog" (b/r "unlockLog")))))))
+)
