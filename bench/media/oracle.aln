@@ -12,10 +12,10 @@
 (import oracle_core :as o)
 
 (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
-(extern-c c-fgets "fgets" ((buf c-ptr) (size i32) (f c-ptr)) -> c-ptr)
-(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-fgets "fgets" ((line c-ptr) (size i32) (stream c-ptr)) -> c-ptr)
+(extern-c c-fclose "fclose" ((stream c-ptr)) -> i32)
 (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-free "free" ((block c-ptr)) -> void)
 (extern-c c-exit "exit" ((code i32)) -> void)
 
 ;; A line with its trailing newlines and carriage returns removed.

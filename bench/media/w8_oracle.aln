@@ -4,6 +4,7 @@
   (export build-oracle-obj build-w8-portable-oracle check-vp8-binary run-w8-oracle arm-sizes-ok frozen-raster-bytes pair-value vec-pairs)
   (import str :as s)
   (import sh :as sh)
+  (import leaf_build :only (build-leaf))
   (import vp8_abi :as vabi)
 
   ;; Runs argv in dir, aborting on nonzero exit, returning trimmed stdout.
@@ -79,7 +80,8 @@
            (bdir (sh/path-join deps "w8-nosimd-b"))
            (libw (sh/path-join bdir "libwebp.a"))
            (libd (sh/path-join bdir "libwebpdemux.a"))
-           (libs (sh/path-join bdir "libsharpyuv.a")))
+           (libs (sh/path-join bdir "libsharpyuv.a"))
+           (alien (let ((a (sh/getenv "ALIEN"))) (if (and (stringp a) (fx> (len a) 0)) a (sh/path-join root "build/alien")))))
       (if (and (sh/file-p libw) (sh/file-p libd))
         nil
         (progn
@@ -95,14 +97,12 @@
           (run-step root (list cmake "--build" bdir "--target" "webp" "webpdemux" "-j" "4"))))
       (sh/rm-rf out-bin)
       (check-vp8-abi root cc src)
-      (build-oracle-obj root (let ((a (sh/getenv "ALIEN")))
-                               (if (and (stringp a) (fx> (len a) 0)) a (sh/path-join root "build/alien")))
-                        "bench/media/vp8_portable_oracle.aln" (cat out-bin ".o"))
+      (build-oracle-obj root alien "bench/media/vp8_portable_oracle.aln" (cat out-bin ".o"))
       (run-step root (append (list cc "-O2" "-std=c11" "-DWEBP_DISABLE_SIMD"
                                    "-Wl,--export-dynamic-symbol=VP8GetCPUInfo"
-                                   (cat out-bin ".o") "bench/media/c/alloc_hooks.c" "-o" out-bin
-                                   libd libw)
-                             (if (sh/file-p libs) (list libs "-lm" "-ldl") (list "-lm" "-ldl"))))
+                                   (cat out-bin ".o") "-o" out-bin libd libw)
+                             (append (build-leaf root alien "alloc_hooks" (cat out-bin ".hooks.o"))
+                                     (if (sh/file-p libs) (list libs "-lm" "-ldl") (list "-lm" "-ldl")))))
       (check-vp8-binary root out-bin)))
 
   ;; Strips matching outer double quotes from Alien --call main printed output.

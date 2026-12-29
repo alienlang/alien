@@ -1,0 +1,262 @@
+;;; bench/media/leaf_build.aln -- Compiles the Typed Alien-S leaves of native/ and says what golden_build.aln has to check of
+;;; them against the C headers.
+;;;
+;;; A leaf calls C functions that --strict-types can't see, so each one is checked twice. The compiler and its independent
+;;; verifier accept only the imports listed here. And the types, constants and struct fields that the source assumes become C
+;;; text, which golden_build.aln compiles together with the pinned headers.
+
+(module leaf_build
+  (import sh :as sh)
+  (import str :as s)
+  (import golden_abi :only (result-fields))
+  (export build-leaf build-all-leaves build-fault-hooks build-into leaf-facts leaf-prototypes run-step)
+
+  ;; A leaf: its imports as --allow-extern-leaf takes them, further compiler flags, and the C names that it assumes something
+  ;; about. A name is a constant that the source defines as a function without parameters, a struct whose layout it declares
+  ;; or, because Alien-S has no upper case, a field that has some.
+  (struct Leaf (imports (list str)) (flags (list str)) (names (list str)))
+
+  ;; The leaf called name.
+  (def- leaf-of ((name str)) -> Leaf
+    (cond
+      ((equal name "alloc_hooks") (make-Leaf (list "malloc:1" "calloc:2") (list "--allow-static-mut") nil))
+      ((equal name "alloc_fault") (make-Leaf (list "malloc:1" "calloc:2" "free:1:void") (list "--allow-static-mut") nil))
+      ((equal name "png_fault")
+       (make-Leaf (list "png_write_image:2:void" "png_warning:2:void" "getenv:1" "strcmp:2") (list "--allow-static-mut") nil))
+      ((equal name "oracle_png")
+       (make-Leaf (append (png-imports)
+                    (list "calloc:2" "memset:3" "media_rec_malloc:1" "media_signals_reset:0:void" "media_null_count:0"
+                          "media_oracle_warn_tag:2" "media_oracle_png_plan:8" "png_create_read_struct_2:7"
+                          "png_destroy_read_struct:3:void" "png_set_read_fn:3:void" "png_set_user_limits:3:void"
+                          "png_set_chunk_malloc_max:2:void" "png_set_chunk_cache_max:2:void" "png_set_crc_action:3:void"
+                          "png_set_packing:1:void" "png_get_PLTE:4"))
+         nil (list "PNG_CRC_ERROR_QUIT" "PNG_INFO_tRNS" "PNG_COLOR_TYPE_PALETTE" "MEDIA_PNG_CHUNK_CACHE")))
+      ((equal name "oracle_jpeg")
+       (make-Leaf (list "calloc:2" "free:1:void" "memset:3" "bsearch:5" "setjmp:1" "longjmp:2:void" "media_rec_malloc:1"
+                        "media_signals_reset:0:void" "media_oracle_jpeg_colorspace:1" "media_oracle_jpeg_limit:3" "jpeg_std_error:1"
+                        "jpeg_CreateDecompress:3:void" "jpeg_mem_src:3:void" "jpeg_read_header:2"
+                        "jpeg_calc_output_dimensions:1:void" "jpeg_start_decompress:1" "jpeg_read_scanlines:3"
+                        "jpeg_finish_decompress:1" "jpeg_destroy_decompress:1:void")
+         nil (list "JPEG_LIB_VERSION" "JPEG_HEADER_OK" "JDCT_ISLOW" "JCS_CMYK" "JMSG_LENGTH_MAX" "jpeg_decompress_struct"
+                   "jpeg_error_mgr" "saw_Adobe_marker")))
+      ((equal name "golden_png")
+       (make-Leaf (append (png-imports)
+                    (list "malloc:1" "calloc:2" "realloc:2" "WebPMemoryWrite:3" "png_create_write_struct:4"
+                          "png_create_read_struct:4" "png_destroy_write_struct:2:void" "png_destroy_read_struct:3:void"
+                          "png_set_write_fn:4:void" "png_set_IHDR:9:void" "png_set_PLTE:4:void" "png_set_tRNS:5:void"
+                          "png_set_filter:3:void" "png_set_compression_buffer_size:2:void" "png_write_info:2:void"
+                          "png_write_image:2:void" "png_write_end:2:void" "png_set_read_fn:3:void" "png_get_channels:2"))
+         nil (list "PNG_INFO_tRNS" "PNG_COLOR_TYPE_GRAY" "PNG_COLOR_TYPE_PALETTE" "PNG_COMPRESSION_TYPE_DEFAULT"
+                   "PNG_FILTER_TYPE_DEFAULT")))
+      (t (error (cat "leaf_build: no leaf called " name)))))
+
+  ;; What both users of libpng's reader import.
+  (def- png-imports () -> (list str)
+    (list "free:1:void" "memcpy:3" "setjmp:1" "longjmp:2:void" "png_create_info_struct:1" "png_set_longjmp_fn:3"
+          "png_longjmp:2:void" "png_error:2:void" "png_get_error_ptr:1" "png_get_io_ptr:1" "png_read_info:2:void"
+          "png_get_color_type:2" "png_get_bit_depth:2" "png_get_valid:3" "png_get_image_width:2" "png_get_image_height:2"
+          "png_get_rowbytes:2" "png_set_palette_to_rgb:1:void" "png_set_expand_gray_1_2_4_to_8:1:void"
+          "png_set_tRNS_to_alpha:1:void" "png_set_interlace_handling:1" "png_read_update_info:2:void" "png_read_image:2:void"
+          "png_read_end:2:void"))
+
+  ;; ------------------------------------------------------------------------------------------------ building
+  ;; Runs argv in root with the given standard input, aborting with the full output on failure.
+  (def run-step ((root str) (argv (list str)) (stdin str)) -> str (!exec !try)
+    (let ((r (sh/exec-in-dir root nil argv stdin)))
+      (if (fx= (at r 0) 0)
+        (at r 1)
+        (error (cat "bench/media: command failed (rc=" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
+
+  ;; Runs a build after deleting its output, and requires the output afterwards, so a build that exits 0 without
+  ;; writing can never leave an earlier object or binary to be linked or run.
+  (def build-into ((root str) (argv (list str)) (out str)) -> str (!fs !fs-ro !exec !try)
+    (sh/rm-rf out)
+    (if (sh/exists-p out)
+      (error (cat "bench/media: could not remove the earlier " out " before rebuilding it"))
+      (let ((r (run-step root argv "")))
+        (if (sh/file-p out)
+          r
+          (error (cat "bench/media: the build exited 0 without writing " out))))))
+
+  ;; The compiler's name for this host. The arms link ELF objects.
+  (def- host-target () -> str (!exec !try)
+    (let ((host (s/trim (run-step "." (list "uname" "-sm") ""))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux")
+            ((equal host "Linux aarch64") "aarch64-linux")
+            (t (error (cat "leaf_build: the leaves are only linked on Linux x86-64 and AArch64, not on " host))))))
+
+  ;; Where the source of a leaf is.
+  (def- source ((name str)) -> str (cat "bench/media/native/" name ".als"))
+
+  ;; Compiles leaf name to the object out, and returns the linker arguments that add it to a program.
+  (def build-leaf ((root str) (alien str) (name str) (out str)) -> (list str) (!fs !fs-ro !exec !try)
+    (compile-leaf root alien (host-target) name out))
+
+  ;; Compiles every leaf for both targets into dir and returns how many objects that makes.
+  (def build-all-leaves ((root str) (alien str) (dir str)) -> i64 (!fs !fs-ro !exec !try)
+    (build-each root alien dir (list "alloc_hooks" "alloc_fault" "png_fault" "oracle_png" "oracle_jpeg" "golden_png") 0))
+  ;; The tail loop of build-all-leaves, which reads each source for the header check as well.
+  (def- build-each ((root str) (alien str) (dir str) (names (list str)) (n i64)) -> i64 (!fs !fs-ro !exec !try)
+    (if (null names)
+      n
+      (progn (compile-leaf root alien "x86-64-linux" (car names) (sh/path-join dir "leaf.x64.o"))
+             (compile-leaf root alien "aarch64-linux" (car names) (sh/path-join dir "leaf.a64.o"))
+             (leaf-facts root (car names))
+             (leaf-prototypes root (car names))
+             (build-each root alien dir (cdr names) (fx+ n 2)))))
+
+  ;; build-leaf for one target.
+  (def- compile-leaf ((root str) (alien str) (target str) (name str) (out str)) -> (list str) (!fs !fs-ro !exec !try)
+    (let ((leaf (leaf-of name)))
+      (build-into root (append (list alien "--target" target "-O2" "--verify-ir" "--file" (source name) "--out-obj" out
+                                     "--allow-extern-leaf" (string-join (Leaf-imports leaf) ","))
+                               (Leaf-flags leaf))
+                  out)
+      (cons out (companions (read-file (sh/path-join root out)) (Leaf-imports leaf) 0 nil))))
+
+  ;; Definitions of the symbols that the compiler makes the linker look up for each import, to compare its types with the
+  ;; definer's. C code has none. The object names each one once, and only listed imports get a definition.
+  (def- companions ((obj str) (imports (list str)) (from i64) (acc (list str))) -> (list str) !try
+    (let ((i (string-find obj "xa_leafsig_" from)))
+      (if (fx< i 0)
+        (reverse acc)
+        (let* ((sym (sub obj i (nul-from obj i))) (name (sub sym 11 (fx- (len sym) 17))))
+          (companions obj imports (fx+ i (len sym))
+            (if (imported-p name imports) (cons (cat "-Wl,--defsym=" sym "=0") acc) acc))))))
+  ;; Where the first NUL of obj from i on is.
+  (def- nul-from ((obj str) (i i64)) -> i64 (if (fx= (byte obj i) 0) i (nul-from obj (fx+ i 1))))
+  ;; True when one of the imports is the function called name.
+  (def- imported-p ((name str) (imports (list str))) -> bool
+    (and (pairp imports) (or (s/starts-with (car imports) (cat name ":")) (imported-p name (cdr imports)))))
+
+  ;; Builds the allocation hooks with fault injection behind them and returns their linker arguments. The hooks are the same
+  ;; object as anywhere else, except that objcopy sends their calls of malloc and calloc to alloc_fault.als.
+  (def build-fault-hooks ((root str) (alien str) (objcopy str) (out str)) -> (list str) (!fs !fs-ro !exec !try)
+    (let ((hooks (build-leaf root alien "alloc_hooks" (cat out ".hooks.o")))
+          (fault (build-leaf root alien "alloc_fault" (cat out ".fault.o"))))
+      (run-step root (list objcopy "--redefine-sym" "malloc=media_fault_malloc" "--redefine-sym" "calloc=media_fault_calloc" (car hooks)) "")
+      (append hooks fault)))
+
+  ;; ------------------------------------------------------------------------------------------------ what C has to confirm
+  ;; The top-level forms of a leaf's source.
+  (def- forms-of ((root str) (name str)) -> (list any) (!fs-ro !try)
+    (parse-lisp (read-file (sh/path-join root (source name)))))
+
+  ;; The C conditions that hold iff leaf name is right about its constants and layouts. Fails when a name of the leaf is not
+  ;; in its source any more, or when its OracleResult is not the one that oracle_core.aln reads.
+  (def leaf-facts ((root str) (name str)) -> (list str) (!fs-ro !try)
+    (facts-go (forms-of root name) (Leaf-names (leaf-of name)) nil nil))
+
+  ;; The tail loop of leaf-facts. found has the names that it came across.
+  (def- facts-go ((forms (list any)) (names (list str)) (found (list str)) (acc (list str))) -> (list str) !try
+    (if (null forms)
+      (let ((lost (first-lost names found)))
+        (if (equal lost "") acc (error (cat "leaf_build: no declaration of " lost " in the leaf"))))
+      (let* ((form (car forms)) (head (car form)) (name (if (eq head 'const-cstr) "" (spelled (str (cadr form)) names))))
+        (cond
+          ((and (eq head 'def-) (member name names) (null (nth 2 form)))
+           (facts-go (cdr forms) names (cons name found) (cons (cat name " == " (str (cadr (nth 5 form)))) acc)))
+          ((and (eq head 'const-cstr) (equal (str (cadr form)) "version"))
+           (facts-go (cdr forms) names found (cons (version-fact (nth 2 form)) acc)))
+          ((and (eq head 'struct-layout) (equal name "oracleresult"))
+           (if (equal (layout (cddr form) 0) (result-fields)) (facts-go (cdr forms) names found acc)
+             (error "leaf_build: the leaf's OracleResult is not the table of golden_abi.aln")))
+          ((and (eq head 'struct-layout) (member name names))
+           (facts-go (cdr forms) names (append (spelled-fields (cddr form) names) (cons name found))
+             (append (layout-facts (cat "struct " name) (cddr form) (layout (cddr form) 0) names) acc)))
+          (t (facts-go (cdr forms) names found acc))))))
+
+  ;; The first of the names that found lacks, or "".
+  (def- first-lost ((names (list str)) (found (list str))) -> str
+    (cond ((null names) "") ((member (car names) found) (first-lost (cdr names) found)) (t (car names))))
+
+  ;; The name that is x but for upper case, or x.
+  (def- spelled ((x str) (names (list str))) -> str
+    (cond ((null names) x) ((equal (string-downcase (car names)) (string-downcase x)) (car names)) (t (spelled x (cdr names)))))
+  ;; The names of a struct's fields, spelled as in C.
+  (def- spelled-fields ((fields (list any)) (names (list str))) -> (list str)
+    (if (null fields) nil (cons (spelled (str (car (car fields))) names) (spelled-fields (cdr fields) names))))
+
+  ;; What makes the version string v that of the headers.
+  (def- version-fact ((v str)) -> str
+    (let ((n (s/split-str v ".")))
+      (cat "PNG_LIBPNG_VER == " (str (fx+ (fx* 10000 (s/parse-uint (nth 0 n))) (fx+ (fx* 100 (s/parse-uint (nth 1 n))) (s/parse-uint (nth 2 n))))))))
+
+  ;; The offset of every field, and the size of the struct as "sizeof". Fields have their natural alignment.
+  (def- layout ((fields (list any)) (at i64)) -> (list (pair str i64)) !try
+    (if (null fields)
+      (list (cons "sizeof" at))
+      (let* ((ty (cadr (car fields))) (elem (if (pairp ty) (nth 1 ty) ty)) (w (width-of elem)) (off (fx* w (fx/ (fx+ at (fx- w 1)) w))))
+        (cons (cons (str (car (car fields))) off)
+              (layout (cdr fields) (fx+ off (fx* w (if (pairp ty) (nth 2 ty) 1))))))))
+  ;; The size of a scalar field.
+  (def- width-of ((ty any)) -> i64 !try
+    (cond ((eq ty 'u8) 1) ((or (eq ty 'u32) (eq ty 'i32)) 4) ((or (eq ty 'u64) (eq ty 'i64)) 8)
+          (t (error (cat "leaf_build: no width for " (str ty))))))
+
+  ;; One condition for each field of the C struct but for the gaps, and one for its size.
+  (def- layout-facts ((struct str) (fields (list any)) (at (list (pair str i64))) (names (list str))) -> (list str) !try
+    (cond
+      ((null fields) (list (cat "sizeof(" struct ") == " (str (cdr (car at))))))
+      ((s/starts-with (car (car at)) "gap_") (layout-facts struct (cdr fields) (cdr at) names))
+      (t (let ((field (spelled (car (car at)) names)))
+           (cons (cat "offsetof(" struct ", " field ") == " (str (cdr (car at))) " && sizeof(((" struct " *)0)->" field ") == "
+                      (str (width-of (cadr (car fields)))))
+                 (layout-facts struct (cdr fields) (cdr at) names))))))
+
+  ;; C prototypes for everything that leaf name imports, but for the functions of Alien. C rejects one that differs from the
+  ;; header's.
+  (def leaf-prototypes ((root str) (name str)) -> str (!fs-ro !try)
+    (prototypes-go (forms-of root name) ""))
+  ;; The tail loop of leaf-prototypes.
+  (def- prototypes-go ((forms (list any)) (acc str)) -> str !try
+    (cond
+      ((null forms) acc)
+      ((and (eq (car (car forms)) 'extern-leaf) (stringp (nth 2 (car forms))))
+       (let* ((form (car forms)) (sym (nth 2 form)))
+         (prototypes-go (cdr forms)
+           (cat acc (return-type sym (nth 5 form)) " (" sym ")(" (string-join (param-types (nth 3 form)) ", ") ");\n"))))
+      (t (prototypes-go (cdr forms) acc))))
+
+  ;; The C types of a parameter list.
+  (def- param-types ((params (list any))) -> (list str) !try
+    (if (null params) nil (cons (param-type (str (car (car params))) (cadr (car params))) (param-types (cdr params)))))
+
+  ;; The C type of a parameter. An i64 is a pointer, and its name says to what; a trailing -b keeps two of a kind apart.
+  (def- param-type ((name0 str) (ty any)) -> str !try
+    (let ((name (if (s/ends-with name0 "-b") (sub name0 0 (fx- (len name0) 2)) name0)))
+      (cond
+        ((equal name "size-long") "unsigned long")
+        ((eq ty 'u64) "size_t")
+        ((eq ty 'u32) "unsigned int")
+        ((eq ty 'i32) "int")
+        (t (or (cdr (or (assoc name '(("block" . "void *") ("bytes" . "const void *") ("text" . "const char *")
+                                      ("name" . "const char *") ("data" . "const uint8_t *") ("jump-buf" . "jmp_buf")
+                                      ("compare-fn" . "int (*)(const void *, const void *)")
+                                      ("png" . "png_structrp") ("png-const" . "png_const_structrp") ("info" . "png_inforp")
+                                      ("info-const" . "png_const_inforp") ("png-ref" . "png_structpp") ("info-ref" . "png_infopp")
+                                      ("png-error-fn" . "png_error_ptr") ("png-warning-fn" . "png_error_ptr")
+                                      ("png-malloc-fn" . "png_malloc_ptr") ("png-free-fn" . "png_free_ptr")
+                                      ("png-rw-fn" . "png_rw_ptr") ("png-flush-fn" . "png_flush_ptr") ("longjmp-fn" . "png_longjmp_ptr")
+                                      ("png-rows" . "png_bytepp") ("rows" . "png_bytepp") ("palette-ref" . "png_colorp *")
+                                      ("palette-const" . "png_const_colorp") ("png-bytes-const" . "png_const_bytep")
+                                      ("color16-const" . "png_const_color_16p") ("int-ref" . "int *")
+                                      ("webp-picture" . "const WebPPicture *") ("jpeg" . "j_decompress_ptr")
+                                      ("jpeg-err" . "struct jpeg_error_mgr *") ("jpeg-rows" . "JSAMPARRAY")))
+                        '(nil . nil)))
+               (error (cat "leaf_build: no C type for parameter " name)))))))
+
+  ;; The C type of what sym returns, declared as ty.
+  (def- return-type ((sym str) (ty any)) -> str
+    (cond
+      ((eq ty 'void) "void")
+      ((eq ty 'i32) "int")
+      ((eq ty 'u32) "unsigned int")
+      ((eq ty 'u64) "size_t")
+      ((member sym (list "png_create_read_struct_2" "png_create_read_struct" "png_create_write_struct")) "png_structp")
+      ((equal sym "png_create_info_struct") "png_infop")
+      ((equal sym "png_set_longjmp_fn") "jmp_buf *")
+      ((member sym (list "png_get_color_type" "png_get_bit_depth" "png_get_channels")) "png_byte")
+      ((equal sym "jpeg_std_error") "struct jpeg_error_mgr *")
+      ((equal sym "getenv") "char *")
+      (t "void *"))))

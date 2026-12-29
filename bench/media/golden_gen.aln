@@ -14,10 +14,11 @@
 ;;;
 ;;; Oracle layout (what Alien's decoders return): PNG palette to RGB or RGBA, gray below 8 bits scaled to 8 bits, tRNS
 ;;; to alpha, 16-bit samples big-endian; VP8L to straight-alpha RGBA8. Nothing here is timed. Patterns and buffers live
-;;; in foreign memory because the pinned libraries read and write them there, and bench/media/c/golden_gen.c keeps only
-;;; libpng's setjmp sequences, the macro and inline wrappers, and libwebp's private header decode.
+;;; in foreign memory because the pinned libraries read and write them there. libpng's setjmp sequences are in
+;;; native/golden_png.als, and libwebp's private header decode is in vp8l_probe.aln.
 
 (import golden_abi :as a)
+(import vp8l_probe :as v)
 
 ;; libc and the public zlib and libwebp functions. The name of a pointer parameter stands for its C type in
 ;; golden_build.aln, which compiles a prototype for each declaration below against the headers.
@@ -39,26 +40,21 @@
 (extern-c c-webp-writer-init "WebPMemoryWriterInit" ((wr c-ptr)) -> void)
 (extern-c c-webp-encode "WebPEncode" ((cfg c-ptr) (pic c-ptr)) -> i32)
 (extern-c c-webp-picture-free "WebPPictureFree" ((pic c-ptr)) -> void)
+(extern-c c-png-version "png_get_libpng_ver" ((png-const c-ptr)) -> c-ptr)
 
-;; bench/media/c/golden_gen.c. Its PNG and VP8L functions return 0, 1 when the library refused, and 2 when an
-;; allocation failed; the libpng functions also return 3 when libpng warned.
-(extern-c g-png-version "media_png_version" () -> c-ptr)
-(extern-c g-deflate-init "media_deflate_init" ((st c-ptr) (level i32)) -> i32)
-(extern-c g-deflate-init2 "media_deflate_init2"
-          ((st c-ptr) (level i32) (method i32) (window-bits i32) (mem-level i32) (strategy i32)) -> i32)
-(extern-c g-webp-config-init "media_webp_config_init" ((cfg-mut c-ptr)) -> i32)
-(extern-c g-webp-picture-init "media_webp_picture_init" ((pic c-ptr)) -> i32)
+;; The functions behind deflateInit, deflateInit2, WebPConfigInit and WebPPictureInit, which are macros and inlines that
+;; pass the version and the size of z_stream or the ABI version of the encoder.
+(extern-c c-deflate-init "deflateInit_" ((st c-ptr) (level i32) (version c-ptr) (size i32)) -> i32)
+(extern-c c-deflate-init2 "deflateInit2_"
+          ((st c-ptr) (level i32) (method i32) (window-bits i32) (mem-level i32) (strategy i32) (version c-ptr) (size i32)) -> i32)
+(extern-c c-webp-config-init "WebPConfigInitInternal" ((cfg-mut c-ptr) (webp-preset i32) (quality f32) (abi i32)) -> i32)
+(extern-c c-webp-picture-init "WebPPictureInitInternal" ((pic c-ptr) (abi i32)) -> i32)
+
+;; native/golden_png.als. Its PNG functions return 0, 1 when libpng refused, 2 when an allocation failed, and 3 when libpng
+;; warned. g-png-write takes its input as the 14 words of an Image, and g-png-read fills the 6 words of a Decoded.
 (extern-c g-webp-memory-write "media_webp_memory_write" () -> c-ptr)
-(extern-c g-png-write "media_png_write"
-          ((w i32) (h i32) (bd i32) (ct i32) (interlace i32) (filter i32) (idat-buf i64) (pal c-ptr) (npal i32)
-           (pal-a c-ptr) (pal-a-n i32) (key c-ptr) (rows c-ptr) (rb i64) (out-png c-ptr) (out-n c-ptr) (warning c-ptr))
-          -> i32)
-(extern-c g-png-read "media_png_read"
-          ((png-data c-ptr) (png-n i64) (out-w64 c-ptr) (out-h64 c-ptr) (out-ch c-ptr) (out-depth c-ptr)
-           (out-pix c-ptr) (out-len c-ptr) (warning c-ptr))
-          -> i32)
-(extern-c g-vp8l-inspect "media_vp8l_inspect"
-          ((vp8l-data c-ptr) (vp8l-n i64) (out-transforms c-ptr) (out-cache c-ptr) (out-maxlen c-ptr)) -> i32)
+(extern-c g-png-write "media_png_write" ((image c-ptr) (out-png c-ptr) (warning c-ptr)) -> i32)
+(extern-c g-png-read "media_png_read" ((png-data c-ptr) (png-n i64) (out c-ptr) (warning c-ptr)) -> i32)
 
 ;; End the process the way the C generator did: a message on stderr and exit code 2.
 (def- die ((m str)) -> i64 (!io !ffi)
@@ -74,6 +70,9 @@
 (def- word ((p int) (off i64)) -> i64 !ffi (int (ffi-read-i64 p off)))
 ;; Stores an i64 word and returns it.
 (def- word! ((p int) (off i64) (v i64)) -> i64 !ffi (ffi-write-i64 p off v) v)
+;; Stores i64 or address words from off on.
+(def- words! ((p int) (off i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-ptr p off (car xs)) (words! p (fx+ off 8) (cdr xs)))))
 
 ;; A byte of foreign memory. Stores keep the low byte, the way a cast to unsigned char did.
 (def- ub ((p int) (i i64)) -> i64 !ffi (ffi-read-u8 p i))
@@ -284,11 +283,14 @@
          (_3 (pack-rows-go rows v w ch bd rb 0 (fx* (fx* w h) ch)))
          (key (trns-key sp v ch))
          (alpha-n (if (and palette (not (fx= (pngspec-trns sp) 0))) (if (fx> npal 8) (fx/ npal 2) npal) 0))
+         (image (mem 112))
+         (_4 (words! image 0 (list w h bd ct (if (fx= (pngspec-il sp) 0) (a/const-of "PNG_INTERLACE_NONE") (a/const-of "PNG_INTERLACE_ADAM7"))
+                                   (filter-mask (pngspec-filter sp)) (pngspec-idat-buf sp) pal npal
+                                   (if (fx= alpha-n 0) 0 alpha) alpha-n key rows rb)))
          (out (mem-zero 16)) (warning (mem-zero 256))
-         (status (g-png-write w h bd ct (if (fx= (pngspec-il sp) 0) (a/const-of "PNG_INTERLACE_NONE") (a/const-of "PNG_INTERLACE_ADAM7"))
-                              (filter-mask (pngspec-filter sp)) (pngspec-idat-buf sp) pal npal
-                              (if (fx= alpha-n 0) 0 alpha) alpha-n key rows rb out (+ out 8) warning))
+         (status (g-png-write image out warning))
          (heard (cstr warning)))
+    (c-free image)
     (c-free rows)
     (c-free v)
     (c-free pal)
@@ -310,7 +312,7 @@
 ;; Decodes with libpng into Alien's layout.
 (def- png-oracle ((d int) (n i64)) -> Pngimage (!io !ffi)
   (let* ((out (mem-zero 48)) (warning (mem-zero 256))
-         (status (g-png-read d n out (+ out 8) (+ out 16) (+ out 24) (+ out 32) (+ out 40) warning))
+         (status (g-png-read d n out warning))
          (heard (cstr warning))
          (image (if (fx= status 0)
                   (make-pngimage (ffi-read-ptr out 32) (word out 40) (word out 0) (word out 8) (word out 16) (word out 24) "")
@@ -322,19 +324,15 @@
     image))
 
 ;; ------------------------------------------------------------------------------------------------ VP8L
-;; What libwebp's header decode says about a VP8L file.
-(struct Vp8lfacts (transforms i64) (cache i64) (maxlen i64))
-
-;; Checks the RIFF wrapper here, then asks the C file for the facts its private headers hold.
-(def- vp8l-inspect ((d int) (n i64)) -> Vp8lfacts (!io !ffi)
+;; What libwebp's header decode says about a VP8L file, whose RIFF wrapper is checked first.
+(def- vp8l-inspect ((d int) (n i64)) -> v/Vp8l (!io !ffi)
   (need (and (fx>= n 21) (equal (ffi-read-str (+ d 12) 4) "VP8L")) "not a simple VP8L file")
   (let ((size (fxor (ub d 16) (fxor (fxshl (ub d 17) 8) (fxor (fxshl (ub d 18) 16) (fxshl (ub d 19) 24))))))
     (need (fx<= (fx+ 20 size) n) "truncated VP8L chunk")
-    (let* ((out (mem-zero 24)) (status (g-vp8l-inspect (+ d 20) size out (+ out 8) (+ out 16)))
-           (facts (make-vp8lfacts (word out 0) (word out 8) (word out 16))))
-      (need (fx= status 0) "VP8LDecodeHeader failed")
-      (c-free out)
-      facts)))
+    (let* ((io (mem-zero (v/io-bytes))) (found (v/probe io (+ d 20) size t)))
+      (need (v/Vp8l-header found) "VP8LDecodeHeader failed")
+      (c-free io)
+      found)))
 
 ;; One VP8L picture to encode. kind is 0 smooth photo-like, 1 few colors, 2 alpha with transparent pixels, 3 repeated
 ;; tiles, and 4 Fibonacci green.
@@ -433,7 +431,9 @@
 (def- webp-encode ((px int) (w i64) (h i64) (sp Webpspec)) -> Blob (!io !ffi)
   (let ((cfg (mem-zero (a/size-of "WebPConfig"))) (pic (mem-zero (a/size-of "WebPPicture")))
         (wr (mem-zero (a/size-of "WebPMemoryWriter"))))
-    (need (and (not (fx= (g-webp-config-init cfg) 0)) (not (fx= (g-webp-picture-init pic) 0))) "libwebp init failed")
+    (need (and (not (fx= (c-webp-config-init cfg (a/const-of "WEBP_PRESET_DEFAULT") 75.0 (a/const-of "WEBP_ENCODER_ABI_VERSION")) 0))
+               (not (fx= (c-webp-picture-init pic (a/const-of "WEBP_ENCODER_ABI_VERSION")) 0)))
+          "libwebp init failed")
     (ffi-write-i32 cfg (a/off32 "WebPConfig" "lossless") 1)
     (ffi-write-i32 cfg (a/off32 "WebPConfig" "exact") 1)
     (ffi-write-i32 cfg (a/off32 "WebPConfig" "method") (webpspec-method sp))
@@ -484,10 +484,10 @@
     (if ok 0 (word! g 48 1))))
 
 ;; Records what one VP8L file used, for the coverage checks at the end of the run.
-(def- run-note-webp ((g int) (facts Vp8lfacts)) -> i64 !ffi
-  (word! g 16 (fxor (word g 16) (vp8lfacts-transforms facts)))
-  (if (fx> (vp8lfacts-maxlen facts) (word g 40)) (word! g 40 (vp8lfacts-maxlen facts)) 0)
-  (if (fx> (vp8lfacts-cache facts) 0) (word! g 24 (fx+ (word g 24) 1)) (word! g 32 (fx+ (word g 32) 1))))
+(def- run-note-webp ((g int) (facts v/Vp8l)) -> i64 !ffi
+  (word! g 16 (fxor (word g 16) (v/Vp8l-transforms facts)))
+  (if (fx> (v/Vp8l-maxlen facts) (word g 40)) (word! g 40 (v/Vp8l-maxlen facts)) 0)
+  (if (fx> (v/Vp8l-cache facts) 0) (word! g 24 (fx+ (word g 24) 1)) (word! g 32 (fx+ (word g 32) 1))))
 
 ;; Ends a golden run after its caller has freed what it owned: the manifest closes first, so a library failure
 ;; doesn't lose the run state or leave the descriptor open.
@@ -531,8 +531,8 @@
           "libwebp lossless round trip failed")
     (write-file-bytes (path-of dir name) (blob-d enc) (blob-n enc) "cannot write WebP file")
     (mani g (cat "webp " name " " (str w) " " (str h) " 4 8 " (sha-hex dec (fx* (fx* w h) 4))
-                 " transforms=" (str (vp8lfacts-transforms facts)) " cache=" (str (vp8lfacts-cache facts))
-                 " maxlen=" (str (vp8lfacts-maxlen facts)) " method=" (str (webpspec-method sp))
+                 " transforms=" (str (v/Vp8l-transforms facts)) " cache=" (str (v/Vp8l-cache facts))
+                 " maxlen=" (str (v/Vp8l-maxlen facts)) " method=" (str (webpspec-method sp))
                  " quality=" (str (webpspec-quality sp))))
     (run-note-webp g facts)
     (run-add-total g (blob-n enc))
@@ -652,16 +652,16 @@
                (out (mem-zero 8)) (dec (webp-decode (buf-d f) (buf-n f) out)) (want (mem 4)))
           (ub! want 0 64) (ub! want 1 0) (ub! want 2 128) (ub! want 3 255)
           (need (and (not (= dec 0)) (fx= (ffi-read-i32 out 0) 1) (fx= (ffi-read-i32 out 4) 1) (mem-eq dec want 4)
-                     (fx= (vp8lfacts-transforms facts) 0) (fx= (vp8lfacts-cache facts) 2048)
-                     (fx= (vp8lfacts-maxlen facts) 15))
+                     (fx= (v/Vp8l-transforms facts) 0) (fx= (v/Vp8l-cache facts) 2048)
+                     (fx= (v/Vp8l-maxlen facts) 15))
                 "the VP8L table-limit vector does not decode as designed")
           (write-file-bytes (path-of dir "vp8l_cache11_len15.webp") (buf-d f) (buf-n f)
                             "cannot write vp8l_cache11_len15.webp")
           (mani g (cat "webp vp8l_cache11_len15.webp 1 1 4 8 " (sha-hex dec 4)
-                       " transforms=" (str (vp8lfacts-transforms facts)) " cache=" (str (vp8lfacts-cache facts))
-                       " maxlen=" (str (vp8lfacts-maxlen facts)) " method=-1 quality=-1"
+                       " transforms=" (str (v/Vp8l-transforms facts)) " cache=" (str (v/Vp8l-cache facts))
+                       " maxlen=" (str (v/Vp8l-maxlen facts)) " method=-1 quality=-1"
                        " cache_at=" (str cache-at) " len15_at=" (str (fx+ lens-at (fx* 4 15)))))
-          (if (fx> (vp8lfacts-maxlen facts) (word g 40)) (word! g 40 (vp8lfacts-maxlen facts)) 0)
+          (if (fx> (v/Vp8l-maxlen facts) (word g 40)) (word! g 40 (v/Vp8l-maxlen facts)) 0)
           (word! g 24 (fx+ (word g 24) 1))
           (run-add-total g (buf-n f))
           (c-webp-free dec)
@@ -924,7 +924,7 @@
 ;; libpng, and only then writes it and records the decode and first-block header facts in the manifest.
 (def- emit-zlib-png ((g int) (dir str) (name str) (w i64) (h i64) (rows int) (strategy i64)) -> Zlibresult (!io !fs !ffi)
   (let* ((path (path-of dir name)) (n (fx* h (fx+ 1 (fx* w 3)))) (st (mem-zero (a/size-of "z_stream"))))
-    (need (fx= (g-deflate-init2 st 9 (a/const-of "Z_DEFLATED") 15 9 strategy) (a/const-of "Z_OK")) "deflateInit2 failed")
+    (need (fx= (c-deflate-init2 st 9 (a/const-of "Z_DEFLATED") 15 9 strategy (c-zlib-version) (a/size-of "z_stream")) (a/const-of "Z_OK")) "deflateInit2 failed")
     (let* ((cap (int (c-deflate-bound st n))) (z (buf-new)) (out (buf-new)))
       (ffi-write-ptr z 0 (mem cap))
       (word! z 16 cap)
@@ -1099,7 +1099,7 @@
     (zlib-trailer z raw (fx* row h))
     (write-rgb8-png dir "acc_empty_stored_blocks.png" w h z)
     (let* ((st (mem-zero (a/size-of "z_stream"))) (cap (fx+ (fx* (fx* row h) 2) 1024)) (out (mem cap)))
-      (need (fx= (g-deflate-init st 6) (a/const-of "Z_OK")) "deflateInit failed")
+      (need (fx= (c-deflate-init st 6 (c-zlib-version) (a/size-of "z_stream")) (a/const-of "Z_OK")) "deflateInit failed")
       (ffi-write-ptr st (a/off64 "z_stream" "next_out") out)
       (ffi-write-i32 st (a/off32 "z_stream" "avail_out") cap)
       (sync-flush-rows st raw row 0 h)
@@ -1210,7 +1210,7 @@
       ;; to the one the C generator wrote.
       (mani g "# Generated by bench/media/c/golden_gen.c; do not edit.")
       (let ((version (c-webp-version)))
-        (mani g (cat "# oracle libpng " (cstr (g-png-version)) " zlib " (cstr (c-zlib-version)) " libwebp "
+        (mani g (cat "# oracle libpng " (cstr (c-png-version 0)) " zlib " (cstr (c-zlib-version)) " libwebp "
                      (str (fxshr version 16)) "." (str (fxand (fxshr version 8) 255)) "." (str (fxand version 255)))))
       (mani g "# kind file width height channels depth sha256(decoded bytes) details")
       (let* ((seed (emit-formats g dir (list (list 0 1) (list 0 2) (list 0 4) (list 0 8) (list 0 16) (list 2 8) (list 2 16)
