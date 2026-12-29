@@ -695,6 +695,18 @@
         ((fixnump m) (m1-drain-until-down (fx+ cnt (int m)) nil))
         (t (m1-drain-until-down cnt nil))))))
 
+;; Whether p still runs. acr-pass rewrites this stub to (call.rt (sym rt_acr_pid_alive) p); (self) keeps it from being
+;; inlined first.
+(def- __acr_rt_pid_alive ((p pid)) -> bool !actors
+  (let ((_s (self))) (if (eq p _s) t (pidp p))))
+
+;; Spin without receiving until p has exited, or fail at deadline dl (ns), so a lost report ends the run.
+(def- m1-spin-until-exit ((p pid) (dl i64)) -> i64 (!io !actors)
+  (cond
+    ((not (__acr_rt_pid_alive p)) 0)
+    ((fx>= (sys-time-ns) dl) (fail "m1 senders did not finish within 20 s"))
+    (t (m1-spin-until-exit p dl))))
+
 ;; Child mode --m1-cap (ALIEN_ACR_MAX_MBOX=131072): proves exact 131072 cap on main with 0 overshoot.
 (def- run-m1-mode () -> i64 (!io !actors !try)
   (let* ((me (self))
@@ -704,8 +716,9 @@
          (_s2 (spawn m1-sender (list me col 33000)))
          (_s3 (spawn m1-sender (list me col 33000)))
          (_s4 (spawn m1-sender (list me col 33000)))
-         ;; Hold main busy briefly so all 4 workers saturate main to cap before main drains!
-         (_wait (h1-spin-until (fx+ (sys-time-ns) 150000000)))
+         ;; Main must not drain while a sender still runs: each message it takes makes room for one more than the cap.
+         ;; The collector exits after the last report, however long the senders need on a busy host.
+         (_wait (m1-spin-until-exit col (fx+ (sys-time-ns) 20000000000)))
          (got (m1-drain-until-down 0 nil)))
     (if (fx= got 131072)
       (progn (print (cat "M1-OK=" (str got))) 0)
