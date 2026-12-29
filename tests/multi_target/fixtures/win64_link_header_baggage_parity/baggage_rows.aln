@@ -1,0 +1,341 @@
+;;; Print the metadata, canonical bytes, iterator steps, lookups and byte classes of the baggage codec.
+(import baggage_checked :as bg)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open member, property or value.
+(def- tails () -> (list str) (list " ;a=1" "0,b=1" "41" "=q," "," ";" "\t" " x"))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Emit into dots with two spare bytes on each side, or show that a refused emit leaves the dots.
+(def- emitted ((b &u8-vec) (e i64) (f i64) (ml i64) (mm i64) (size i64)) -> str
+  (let* ((n (if (fx< size 0) 3 size))
+         ((out !u8-vec) (bg/baggage-emit-canonical-into b 3 e f ml mm n (u8-vec-make (fx+ n 4) 46) 2)))
+    (o/text out 0 (u8-vec-len out))))
+
+;; Show twelve metadata slots, two foreign slots, the other three verdicts, the size and the emitted bytes.
+(def- list-text ((src str) (f i64) (ml i64) (mm i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (e (fx+ 3 (len src)))
+         ((m !i64-vec) (bg/baggage-validate-into b 3 e f ml mm (i64-vec-make 14 77)))
+         (size (bg/baggage-canonical-size b 3 e f ml mm)))
+    (cat (o/ints m) " check=" (str (bg/baggage-check b 3 e f ml mm)) " rc=" (str (bg/baggage-validate b 3 e f ml mm))
+         " ok=" (o/flag (bg/baggage-valid? b 3 e f ml mm)) " size=" (str size) " out=" (emitted b e f ml mm size))))
+
+;; Print one list with explicit limits.
+(def- limited ((name str) (src str) (f i64) (ml i64) (mm i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (list-text src f ml mm tail)) (tails))))
+
+;; Print one list with limits that do not bind.
+(def- list-row ((name str) (src str) (f i64)) -> nil !io (limited name src f (top) (top)))
+
+;; Accepted lists: spelling, whitespace, properties, empty values and relaxations.
+(def- accepted-rows () -> nil !io
+  (list-row "list-one" "k=v" 0)
+  (list-row "list-key-case" "Key=Val" 0)
+  (list-row "list-spaces" " \tk\t = v \t" 0)
+  (list-row "list-two" "ab=c,d=efgh" 0)
+  (list-row "list-longest-first" "ab=cdef , d=e" 0)
+  (list-row "list-equal-longest" "a=b,c=d,e=f" 0)
+  (list-row "list-properties" "k=v;p;q=w ; r = x\t,m=n;s" 0)
+  (list-row "list-property-spaces" "k = v ; p , m=n ; q = r " 0)
+  (list-row "list-empty-value" "k=" 0)
+  (list-row "list-empty-value-spaces" "k= \t,m=n" 0)
+  (list-row "list-empty-value-property" "k=;p=" 0)
+  (list-row "list-empty-property-value" "k=v;p= ;q" 0)
+  (list-row "list-percent-lax" "k=%;p=%4" 0)
+  (list-row "list-percent-strict" "k=a%4F%b0;p=%09" 2)
+  (list-row "list-percent-member-only" "k=%41;p=1,m=n" 0)
+  (list-row "list-percent-property-only" "k=v;p=%41,m=n" 0)
+  (list-row "list-doubled-key" "k=v,k=w" 0)
+  (list-row "list-equals-in-value" "k=a=b" 0)
+  (list-row "list-empty" "" 1)
+  (list-row "list-blank" " \t" 1)
+  (list-row "list-commas" ", k=v ,,\tm=n;p ," 1)
+  (list-row "list-no-commas" "k=v,m=n" 1)
+  (list-row "list-property-allowed" "k=v;p=w" 11)
+  (list-row "list-flags-15" ",k=%41," 15)
+  (list-row "list-flag-1" "k=%;p=" 1))
+
+;; Refusals of the member and property grammar.
+(def- refused-rows () -> nil !io
+  (list-row "no-member" "" 0)
+  (list-row "no-member-blank" "\t " 0)
+  (list-row "no-member-first" ",k=v" 0)
+  (list-row "no-member-middle" "k=v, ,m=n" 0)
+  (list-row "no-member-last" "k=v, " 0)
+  (list-row "no-key" " =v" 0)
+  (list-row "no-key-second" "k=v,;p" 0)
+  (list-row "no-equals" "k" 0)
+  (list-row "no-equals-space" "k v" 0)
+  (list-row "no-equals-comma" "k ,m=n" 0)
+  (list-row "no-equals-semicolon" "k;p" 0)
+  (list-row "bad-value" "k=a\"b" 0)
+  (list-row "bad-value-first" "k= \\" 0)
+  (list-row "after-value" "k=v x" 0)
+  (list-row "after-empty-value" "k= \"" 0)
+  (list-row "no-property" "k=v;" 0)
+  (list-row "no-property-spaces" "k=v; ,m=n" 0)
+  (list-row "no-property-key" "k=v;=w" 0)
+  (list-row "after-property-key" "k=v;p x" 0)
+  (list-row "bad-property-value" "k=v;p=a\"b" 0)
+  (list-row "after-property-value" "k=v;p=w x" 0)
+  (list-row "percent-cut-0" "k=v%" 2)
+  (list-row "percent-cut-1" "k=v%4" 2)
+  (list-row "percent-end" "k=v%41" 2)
+  (list-row "percent-comma" "k=v%4,m=n" 2)
+  (list-row "percent-property-cut" "k=v;p=%4" 2)
+  (list-row "properties-refused" "k=v ;p" 4)
+  (list-row "properties-refused-second" "k=v,m=n;p" 4)
+  (list-row "empty-value-refused" "k=" 8)
+  (list-row "empty-value-refused-spaces" "k= \t" 8)
+  (list-row "empty-value-refused-comma" "k=v,m= ,n=o" 8)
+  (list-row "empty-property-value-refused" "k=v;p= ;q" 8)
+  (list-row "one-byte-values-strict" "k=v;p=w;q" 8))
+
+;; Limits at the count of the list and one below it, and at zero.
+(def- limit-rows () -> nil !io
+  (limited "length-equal" "k=v,m=n" 0 7 9)
+  (limited "length-over" "k=v,m=n" 0 6 9)
+  (limited "length-zero" "" 1 0 0)
+  (limited "length-zero-over" " " 1 0 0)
+  (limited "members-equal" "a=1,b=2;p;q,c=3" 0 99 3)
+  (limited "members-over" "a=1,b=2;p;q, c=3" 0 99 2)
+  (limited "members-one" "a=1" 0 99 1)
+  (limited "members-zero" "a=1" 0 99 0)
+  (limited "members-empty-elements" ",a=1,,b=2," 1 99 2)
+  (o/row "flags-from-minus-2-to-17"
+    (o/sweep (lambda ((f i64)) -> str (str (bg/baggage-validate (o/place "k=v" "") 3 6 f 99 9))) -2 17))
+  (limited "flags-minus-1" "a=1" -1 99 9)
+  (limited "flags-16" "a=1" 16 99 9)
+  (limited "length-minus-1" "a=1" 0 -1 9)
+  (limited "members-minus-1" "a=1" 0 99 -1))
+
+;; Check, size and look up the span from s to e of a list in seven bytes.
+(def- span ((name str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/place "k=v," "")))
+    (o/row name (cat (o/ints (bg/baggage-validate-into b s e 0 (top) (top) (bg/baggage-meta-new))) " "
+                     (str (bg/baggage-canonical-size b s e 0 (top) (top))) " "
+                     (o/ints (bg/baggage-find-last-into b s e 0 (top) (top) (u8-vec-make 1 107) (i64-vec-make 8 77)))))))
+
+;; Move the span across the vector and turn it around.
+(def- span-rows () -> nil !io
+  (span "span-inside" 3 6)
+  (span "span-to-end" 3 7)
+  (span "span-past-end" 3 8)
+  (span "span-start-minus-1" -1 6)
+  (span "span-end-minus-1" 3 -1)
+  (span "span-reversed" 4 3)
+  (span "span-at-end" 7 7))
+
+;; Show the refusal code and offset for each value of one source byte.
+(def- bytes ((name str) (src str) (i i64) (f i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((m (bg/baggage-validate-into (o/place-byte src i c) 3 (fx+ 3 (len src)) f (top) (top) (bg/baggage-meta-new))))
+          (cat (str (bg/baggage-meta-rc m)) "@" (str (bg/baggage-meta-err-off m)))))
+      0 255)))
+
+;; Give the two public byte classes and one position of each syntax element each byte value.
+(def- byte-rows () -> nil !io
+  (o/row "class-key" (o/sweep (lambda ((c i64)) -> str (o/flag (bg/baggage-tchar? c))) -2 258))
+  (o/row "class-value" (o/sweep (lambda ((c i64)) -> str (o/flag (bg/baggage-octet? c))) -2 258))
+  (bytes "bytes-first" "?k=v" 0 0)
+  (bytes "bytes-key" "k?k=v" 1 0)
+  (bytes "bytes-after-key" "k ?v" 2 0)
+  (bytes "bytes-value" "k=v?v" 3 0)
+  (bytes "bytes-value-strict" "k=v?v" 3 2)
+  (bytes "bytes-after-value" "k=v ?m=n" 4 0)
+  (bytes "bytes-percent-high" "k=%?0" 3 2)
+  (bytes "bytes-percent-low" "k=%0?" 4 2)
+  (bytes "bytes-property-key" "k=v;p?p=w" 5 0)
+  (bytes "bytes-after-property-key" "k=v;p ?w" 6 0)
+  (bytes "bytes-property-value" "k=v;p=w?w" 7 0)
+  (bytes "bytes-after-property-value" "k=v;p=w ?m=n" 8 0))
+
+;; Append the property steps from s, ending with the first step that returns no property.
+(def- property-steps ((b &u8-vec) (s i64) (e i64) (f i64) (n i64) (acc str)) -> str
+  (let* ((m (bg/baggage-next-prop-into b s e f (i64-vec-make 9 77))) (now (cat acc " [" (o/ints m) "]")))
+    (if (or (fx= n 0) (not (fx= (i64-vec-ref m 7) 0))) now (property-steps b (i64-vec-ref m 6) e f (fx- n 1) now))))
+
+;; Print the property steps over a complete source.
+(def- properties ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (property-steps (o/place src tail) 3 (fx+ 3 (len src)) f 9 "")) (tails))))
+
+;; Append the property steps over the span that a member step returned.
+(def- member-properties ((b &u8-vec) (m &i64-vec) (f i64) (acc str)) -> str
+  (let ((s (i64-vec-ref m 4))) (if (fx< s 0) acc (property-steps b s (fx+ s (i64-vec-ref m 5)) f 9 acc))))
+
+;; Append the member steps from s, each followed by the property steps over its span.
+(def- member-steps ((b &u8-vec) (s i64) (e i64) (f i64) (n i64) (acc str)) -> str
+  (let* ((m (bg/baggage-next-member-into b s e f (i64-vec-make 9 77))) (now (cat acc " (" (o/ints m) ")")))
+    (if (or (fx= n 0) (not (fx= (i64-vec-ref m 7) 0))) now
+      (member-steps b (i64-vec-ref m 6) e f (fx- n 1) (member-properties b m f now)))))
+
+;; Print the member steps over a list.
+(def- members ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (member-steps (o/place src tail) 3 (fx+ 3 (len src)) f 9 "")) (tails))))
+
+;; Walk members and properties through their ends and refusals.
+(def- step-rows () -> nil !io
+  (members "walk-one" "k=v" 0)
+  (members "walk-three" " ab = cd ; p ;q=r\t, k= ,m=n;s= " 0)
+  (members "walk-empty-elements" ", ,k=v,,m=n , " 1)
+  (members "walk-blank" " \t" 1)
+  (members "walk-blank-strict" " \t" 0)
+  (members "walk-first-comma" " ,k=v" 0)
+  (members "walk-middle-comma" "k=v, ,m=n" 0)
+  (members "walk-last-comma" "k=v,\t " 0)
+  (members "walk-second-refused" "k=v,m" 0)
+  (members "walk-property-refused" "k=v;p" 4)
+  (members "walk-empty-value-refused" "k=v;p=" 8)
+  (members "walk-percent-refused" "k=%4" 2)
+  (members "walk-flags-16" "k=v" 16)
+  (properties "properties-none" " \t" 0)
+  (properties "properties-three" " ; p ; q = r ;s=" 0)
+  (properties "properties-no-semicolon" " p" 0)
+  (properties "properties-comma" ";p,k=v" 0)
+  (properties "properties-no-key" ";p; " 0)
+  (properties "properties-bad-value" ";p=\"" 0)
+  (properties "properties-forbidden" ";p" 4)
+  (properties "properties-empty-value-refused" ";p= " 8)
+  (properties "properties-flag-1" ";p=% ;q" 1)
+  (properties "properties-percent" ";p=%41;q=%4" 2)
+  (properties "properties-flags-minus-1" ";p" -1))
+
+;; Step from a raw position over a list that ends at e.
+(def- step-from ((name str) (s i64) (e i64) (f i64)) -> nil !io
+  (let ((b (o/place "k=v" "")))
+    (o/row name (cat (o/ints (bg/baggage-next-member-into b s e f (i64-vec-make 8 77))) " "
+                     (o/ints (bg/baggage-next-prop-into b s e f (i64-vec-make 8 77)))))))
+
+;; Step at the end, one past it, two past it and outside the vector.
+(def- position-rows () -> nil !io
+  (step-from "step-at-end" 6 6 0)
+  (step-from "step-at-end-lax" 6 6 1)
+  (step-from "step-one-past-end" 7 6 0)
+  (step-from "step-one-past-end-15" 7 6 15)
+  (step-from "step-one-past-end-16" 7 6 16)
+  (step-from "step-one-past-end-minus-1" 7 6 -1)
+  (step-from "step-two-past-end" 8 6 0)
+  (step-from "step-past-vector" 8 7 0)
+  (step-from "step-at-zero" 0 0 1)
+  (step-from "step-one-past-zero" 1 0 0)
+  (step-from "step-zero-past-minus-1" 0 -1 0)
+  (step-from "step-minus-1" -1 6 0))
+
+;; Look up one key and show the eight result slots with a foreign slot.
+(def- find-row ((name str) (src str) (key str) (f i64) (ml i64) (mm i64)) -> nil !io
+  (o/row name
+    (o/agree
+      (lambda ((tail str)) -> str
+        (let ((k (o/place key "")))
+          (o/ints (bg/baggage-find-last-into (o/place src tail) 3 (fx+ 3 (len src)) f ml mm (key-only k (len key)) (i64-vec-make 9 77)))))
+      (tails))))
+
+;; Copy n bytes from offset 3 to a vector of their own.
+(def- key-only ((b &u8-vec) (n i64)) -> !u8-vec (key-copy b 0 n (u8-vec-make n 0)))
+
+;; Copy the bytes from index i.
+(def- key-copy ((b &u8-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+  (if (fx>= i n) out (key-copy b (fx+ i 1) n (u8-vec-set out i (u8-vec-ref b (fx+ i 3))))))
+
+;; Find first, last, similar and absent keys, and refuse bad lists, keys and limits.
+(def- find-rows () -> nil !io
+  (find-row "find-only" "k=v" "k" 0 99 9)
+  (find-row "find-last" "k=1,m=2;p,k=3 ;q=4 ,n=5" "k" 0 99 9)
+  (find-row "find-at-end" "m=2,k = 3;q " "k" 0 99 9)
+  (find-row "find-absent" "k=1,m=2" "n" 0 99 9)
+  (find-row "find-case" "KEY=1,key=2,Key=3" "key" 0 99 9)
+  (find-row "find-prefix" "abc=1,ab=2,abcd=3,abd=4" "abc" 0 99 9)
+  (find-row "find-first-byte" "xbc=1" "abc" 0 99 9)
+  (find-row "find-last-byte" "abx=1" "abc" 0 99 9)
+  (find-row "find-not-property" "k=1;p=2" "p" 0 99 9)
+  (find-row "find-empty-elements" ",k=1,,m=2," "k" 1 99 9)
+  (find-row "find-empty-list" "" "k" 1 99 9)
+  (find-row "find-empty-list-strict" "" "k" 0 99 9)
+  (find-row "find-then-comma" "k=1," "k" 0 99 9)
+  (find-row "find-then-commas" "k=1,,m=2" "k" 0 99 9)
+  (find-row "find-then-refused" "k=1,m" "k" 0 99 9)
+  (find-row "find-members-equal" "k=1,m=2" "k" 0 99 2)
+  (find-row "find-members-over" "k=1, m=2" "k" 0 99 1)
+  (find-row "find-length-equal" "k=1,m=2" "k" 0 7 9)
+  (find-row "find-length-over" "k=1,m=2" "k" 0 6 9)
+  (find-row "find-empty-key" "k=1" "" 0 99 9)
+  (find-row "find-bad-key" "k=1" "k " 0 99 9)
+  (find-row "find-flags-16" "k=1" "k" 16 99 9))
+
+;; Show vectors that are too short, which the calls must leave alone.
+(def- short-rows () -> nil !io
+  (let ((b (o/place "k=v;p" "")))
+    (o/row "short-list" (o/ints (bg/baggage-validate-into b 3 8 0 99 9 (i64-vec-make 11 77))))
+    (o/row "exact-list" (o/ints (bg/baggage-validate-into b 3 8 0 99 9 (i64-vec-make 12 77))))
+    (o/row "short-member" (o/ints (bg/baggage-next-member-into b 3 8 0 (i64-vec-make 7 77))))
+    (o/row "exact-member" (o/ints (bg/baggage-next-member-into b 3 8 0 (i64-vec-make 8 77))))
+    (o/row "short-property" (o/ints (bg/baggage-next-prop-into b 6 8 0 (i64-vec-make 7 77))))
+    (o/row "exact-property" (o/ints (bg/baggage-next-prop-into b 6 8 0 (i64-vec-make 8 77))))
+    (o/row "short-find" (o/ints (bg/baggage-find-last-into b 3 8 0 99 9 (u8-vec-make 1 107) (i64-vec-make 7 77))))
+    (o/row "exact-find" (o/ints (bg/baggage-find-last-into b 3 8 0 99 9 (u8-vec-make 1 107) (i64-vec-make 8 77))))))
+
+;; Read the twelve named slots.
+(def- slots ((m &i64-vec)) -> str
+  (cat (str (bg/baggage-meta-rc m)) "," (str (bg/baggage-meta-err-off m)) "," (str (bg/baggage-meta-member-count m)) ","
+       (str (bg/baggage-meta-prop-count m)) "," (str (bg/baggage-meta-pct-count m)) "," (str (bg/baggage-meta-empty-val-count m)) ","
+       (str (bg/baggage-meta-max-member-bytes m)) "," (str (bg/baggage-meta-canon-len m)) "," (str (bg/baggage-meta-first-key-off m)) ","
+       (str (bg/baggage-meta-first-key-len m)) "," (str (bg/baggage-meta-flags-seen m)) "," (str (bg/baggage-meta-err-kind m))))
+
+;; Give each slot its own value.
+(def- numbered ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len m)) m (numbered (i64-vec-set m i (fx+ 20 i)) (fx+ i 1))))
+
+;; Read named slots and the constants.
+(def- slot-rows () -> nil !io
+  (o/row "slots-12" (slots (numbered (i64-vec-make 12 0) 0)))
+  (o/row "slots-11" (slots (numbered (i64-vec-make 11 0) 0)))
+  (o/row "slots-large" (slots (i64-vec-make 12 (top))))
+  (o/row "slots-small" (slots (i64-vec-make 12 (fx- -1 (top)))))
+  (o/row "meta-new" (o/ints (bg/baggage-meta-new)))
+  (o/row "flags" (cat (str (bg/baggage-flag-none)) "," (str (bg/baggage-flag-allow-empty-elements)) ","
+                      (str (bg/baggage-flag-strict-pct-encode)) "," (str (bg/baggage-flag-forbid-properties)) ","
+                      (str (bg/baggage-flag-forbid-empty-value))))
+  (o/row "defaults" (cat (str (bg/baggage-default-max-len)) "," (str (bg/baggage-default-max-members)) "," (str (bg/baggage-meta-len)))))
+
+;; Show the emitted bytes for a claimed size, a destination of n bytes and a position.
+(def- room ((name str) (src str) (f i64) (ml i64) (size i64) (n i64) (wp i64)) -> nil !io
+  (let* ((b (o/place src "")) ((out !u8-vec) (bg/baggage-emit-canonical-into b 3 (fx+ 3 (len src)) f ml 9 size (u8-vec-make n 46) wp)))
+    (o/row name (o/text out 0 n))))
+
+;; Move the size and the room around the five canonical bytes of one list.
+(def- room-rows () -> nil !io
+  (room "room-exact" "k = v ; p" 0 99 5 5 0)
+  (room "room-exact-at-3" "k = v ; p" 0 99 5 8 3)
+  (room "room-one-short" "k = v ; p" 0 99 5 4 0)
+  (room "room-one-short-at-3" "k = v ; p" 0 99 5 7 3)
+  (room "room-spare" "k = v ; p" 0 99 5 9 1)
+  (room "size-one-less" "k = v ; p" 0 99 4 9 1)
+  (room "size-one-more" "k = v ; p" 0 99 6 9 1)
+  (room "size-minus-1" "k = v ; p" 0 99 -1 9 1)
+  (room "position-minus-1" "k = v ; p" 0 99 5 9 -1)
+  (room "position-past-end" "k = v ; p" 0 99 5 9 10)
+  (room "room-length-equal" "k = v ; p" 0 9 5 9 1)
+  (room "room-length-over" "k = v ; p" 0 8 5 9 1)
+  (room "room-flags-16" "k = v ; p" 16 99 5 9 1)
+  (room "room-refused-list" "k = v ; " 0 99 5 9 1)
+  (room "room-empty-list" "," 1 99 0 3 3))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (refused-rows)
+  (limit-rows)
+  (span-rows)
+  (byte-rows)
+  (step-rows)
+  (position-rows)
+  (find-rows)
+  (short-rows)
+  (slot-rows)
+  (room-rows)
+  (print "complete")
+  0)

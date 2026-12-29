@@ -1,0 +1,303 @@
+;;; Print the metadata, canonical bytes, iterator steps and byte classes of the Link header codec.
+(import link_header_checked :as lh)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open element, parameter or value.
+(def- tails () -> (list str) (list " ;a=1" "0>;b" "'x\">" "=\"q\"," "1" ",<b>" "\t" "\\\""))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Emit into dots with two spare bytes on each side, or show that a refused emit leaves the dots.
+(def- emitted ((b &u8-vec) (e i64) (f i64) (ml i64) (lk i64) (mp i64) (size i64)) -> str
+  (let* ((n (if (fx< size 0) 3 size))
+         ((out !u8-vec) (lh/link-emit-canonical-into b 3 e f ml lk mp n (u8-vec-make (fx+ n 4) 46) 2)))
+    (o/text out 0 (u8-vec-len out))))
+
+;; Show twelve metadata slots, two foreign slots, the size, the predicate and the emitted bytes.
+(def- field-text ((src str) (f i64) (ml i64) (lk i64) (mp i64) (tail str)) -> str
+  (let* ((b (o/place src tail)) (e (fx+ 3 (len src)))
+         ((m !i64-vec) (lh/link-validate-into b 3 e f ml lk mp (i64-vec-make 14 77)))
+         (size (lh/link-canonical-size b 3 e f ml lk mp)))
+    (cat (o/ints m) " rc=" (str (lh/link-validate b 3 e f ml lk mp)) " ok=" (o/flag (lh/link-valid? b 3 e f ml lk mp))
+         " size=" (str size) " out=" (emitted b e f ml lk mp size))))
+
+;; Print one field with explicit limits.
+(def- limited ((name str) (src str) (f i64) (ml i64) (lk i64) (mp i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (field-text src f ml lk mp tail)) (tails))))
+
+;; Print one field with limits that do not bind.
+(def- field ((name str) (src str) (f i64)) -> nil !io (limited name src f (top) (top) (top)))
+
+;; Accepted fields: spelling, whitespace, quotes, extended values and relaxations.
+(def- accepted-rows () -> nil !io
+  (field "field-uri" "<a>" 0)
+  (field "field-uri-empty" "<>" 0)
+  (field "field-uri-percent" "<%4a%F9>" 0)
+  (field "field-token" "<a>;k=v" 0)
+  (field "field-lower-key" "<Ab>;ReL=NeXt" 0)
+  (field "field-spaces" " \t<a> \t; \tk \t= \tv \t; \tm=n \t" 0)
+  (field "field-quoted" "<a>;k=\"b, c;d <e>\"" 0)
+  (field "field-quoted-empty" "<a>;k=\"\"" 0)
+  (field "field-quoted-escape" "<a>;k=\"b\\\"C\\\\\" ;Q=r" 0)
+  (field "field-quoted-spaces" "<a> ; k = \" b\t c \" , <d>" 0)
+  (field "field-ext-utf8" "<a>;title*=UTF-8'en-GB'%e2%82%AC" 0)
+  (field "field-ext-latin1" "<a>;title*=iso-8859-1''x" 0)
+  (field "field-ext-empty" "<a>;t*=utf-8''" 0)
+  (field "field-two-links" "<ab>;x=1,<cde>;y=2;z=3" 0)
+  (field "field-longest-first" "<abcd> , <e>" 0)
+  (field "field-equal-longest" "<ab>,<cd>,<e>" 0)
+  (field "field-rel" "<a>;rel=next;rel=prev,<b>;rel=x" 0)
+  (field "field-singletons" "<a>;type=a;media=b;title=c;title*=utf-8''d;rel=e" 0)
+  (field "field-singletons-strict" "<a>;type=a;media=b;title=c;title*=utf-8''d;rel=e" 8)
+  (field "field-type-only" "<a>;type=a" 0)
+  (field "field-media-only" "<a>;media=a" 0)
+  (field "field-title-only" "<a>;title=a" 0)
+  (field "field-near-singletons" "<a>;rem=1;typo=2;medic=3;titlo=4;re=5;titles=6;relx=7" 0)
+  (field "field-valueless" "<a>;k" 2)
+  (field "field-valueless-more" "<a>;k ;m=1; rel ,<b>;j" 2)
+  (field "field-empty" "" 1)
+  (field "field-blank" " \t " 1)
+  (field "field-commas" ", <a>;k=v, ,<b>,," 1)
+  (field "field-no-commas" "<a>,<b>" 1)
+  (field "field-rel-required" "<a>;rel=x,<b>;k=1;REL=y" 4)
+  (field "field-per-link-singletons" "<a>;rel=x;type=y,<b>;rel=x;type=y" 8)
+  (field "field-other-twice" "<a>;k=1;k=2" 8)
+  (field "field-flags-15" "<a>;rel;type=x,,<b>;rel=y" 15))
+
+;; Refusals of the element and target grammar.
+(def- element-rows () -> nil !io
+  (field "no-element" "" 0)
+  (field "no-element-blank" " \t" 0)
+  (field "no-element-first" ",<a>" 0)
+  (field "no-element-middle" "<a> , ,<b>" 0)
+  (field "no-element-last" "<a>, " 0)
+  (field "no-open" " a>" 0)
+  (field "no-open-second" "<a>,b" 0)
+  (field "bad-uri-byte" "<a b>" 0)
+  (field "bad-percent" "<a%4g>" 0)
+  (field "bad-percent-first" "<a%g4>" 0)
+  (field "percent-cut-0" "<a%" 0)
+  (field "percent-cut-1" "<a%4" 0)
+  (field "percent-cut-2" "<a%41" 0)
+  (field "no-close" "<a" 0)
+  (field "no-close-empty" "<" 0)
+  (field "after-target" "<a> x" 0)
+  (field "after-value" "<a>;k=v x" 0)
+  (field "after-quoted" "<a>;k=\"v\" x" 0)
+  (field "after-key" "<a>;k x" 2))
+
+;; Refusals of the parameter grammar and of the policies.
+(def- parameter-rows () -> nil !io
+  (field "no-key" "<a>;" 0)
+  (field "no-key-spaces" "<a>; \t" 0)
+  (field "no-key-equals" "<a>; =v" 0)
+  (field "no-value" "<a>;k" 0)
+  (field "no-value-flag-1" "<a>;k" 1)
+  (field "no-value-semicolon" "<a>;k ;m=1" 0)
+  (field "no-value-equals" "<a>;k=" 0)
+  (field "no-value-equals-spaces" "<a>;k= \t" 0)
+  (field "no-value-before-semicolon" "<a>;k= ;m=1" 0)
+  (field "no-value-before-comma" "<a>;k=,<b>" 0)
+  (field "quote-open" "<a>;k=\"v" 0)
+  (field "quote-open-empty" "<a>;k=\"" 0)
+  (field "quote-escape-cut" "<a>;k=\"v\\" 0)
+  (field "quote-escape-last" "<a>;k=\"v\\\"" 0)
+  (field "ext-valueless" "<a>;k*" 2)
+  (field "ext-valueless-strict" "<a>;k*" 0)
+  (field "ext-quoted" "<a>;k*=\"utf-8''v\"" 0)
+  (field "ext-charset" "<a>;k*=utf-9''v" 0)
+  (field "ext-charset-short" "<a>;k*=utf-''v" 0)
+  (field "ext-charset-long" "<a>;k*=utf-88''v" 0)
+  (field "ext-charset-latin2" "<a>;k*=iso-8859-2''v" 0)
+  (field "ext-no-language" "<a>;k*=utf-8" 0)
+  (field "ext-no-value" "<a>;k*=utf-8'en" 0)
+  (field "ext-language" "<a>;k*=utf-8'e_n'v" 0)
+  (field "ext-percent-cut" "<a>;k*=utf-8''v%4" 0)
+  (field "ext-percent-end" "<a>;k*=utf-8''v%41" 0)
+  (field "ext-star-only" "<a>;*=v" 0)
+  (field "rel-missing" "<a>;k=v" 4)
+  (field "rel-missing-second" "<a>;rel=x,<b> ,<c>;rel=y" 4)
+  (field "twice-rel" "<a>;rel=x; REL=y" 8)
+  (field "twice-type" "<a>;type=x;k=1; Type=y" 8)
+  (field "twice-media" "<a>;media=x;medIa=y" 8)
+  (field "twice-title" "<a>;title=x;title*=utf-8''y;title=z" 8)
+  (field "twice-title-star" "<a>;title*=utf-8''x;title=y;title*=utf-8''z" 8)
+  (field "twice-allowed" "<a>;type=x;type=y" 0)
+  (field "twice-flag-1" "<a>;type=x;type=y" 1))
+
+;; Limits at the count of the field and one below it, and at zero.
+(def- limit-rows () -> nil !io
+  (limited "length-equal" "<a>;k=v" 0 7 9 9)
+  (limited "length-over" "<a>;k=v" 0 6 9 9)
+  (limited "length-zero" "" 1 0 0 0)
+  (limited "length-zero-over" " " 1 0 0 0)
+  (limited "links-equal" "<a>,<b>,<c>" 0 99 3 0)
+  (limited "links-over" "<a>,<b>, <c>" 0 99 2 0)
+  (limited "links-zero" "<a>" 0 99 0 0)
+  (limited "links-empty-elements" ",<a>,,<b>," 1 99 2 0)
+  (limited "parameters-equal" "<a>;k=1;l=2,<b>;m=3" 0 99 9 3)
+  (limited "parameters-over" "<a>;k=1;l=2,<b> ;m=3" 0 99 9 2)
+  (limited "parameters-zero" "<a>" 0 99 9 0)
+  (limited "parameters-zero-over" "<a>;k=1" 0 99 9 0)
+  (o/row "flags-from-minus-2-to-17"
+    (o/sweep (lambda ((f i64)) -> str (str (lh/link-validate (o/place "<a>;rel=x" "") 3 12 f 99 9 9))) -2 17))
+  (limited "flags-minus-1" "<a>" -1 99 9 9)
+  (limited "flags-16" "<a>" 16 99 9 9)
+  (limited "length-minus-1" "<a>" 0 -1 9 9)
+  (limited "links-minus-1" "<a>" 0 99 -1 9)
+  (limited "parameters-minus-1" "<a>" 0 99 9 -1))
+
+;; Check the span from s to e of a field in seven bytes.
+(def- span ((name str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/place "<a>," "")))
+    (o/row name (o/ints (lh/link-validate-into b s e 0 (top) (top) (top) (lh/link-meta-new))))))
+
+;; Move the span across the vector and turn it around.
+(def- span-rows () -> nil !io
+  (span "span-inside" 3 6)
+  (span "span-to-end" 3 7)
+  (span "span-past-end" 3 8)
+  (span "span-start-minus-1" -1 6)
+  (span "span-end-minus-1" 3 -1)
+  (span "span-reversed" 4 3)
+  (span "span-at-end" 7 7))
+
+;; Show the refusal code and offset for each value of one source byte.
+(def- bytes ((name str) (src str) (i i64) (f i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((m (lh/link-validate-into (o/place-byte src i c) 3 (fx+ 3 (len src)) f (top) (top) (top) (lh/link-meta-new))))
+          (cat (str (lh/link-meta-rc m)) "@" (str (lh/link-meta-get m 1)))))
+      0 255)))
+
+;; Give one position of each syntax element each byte value.
+(def- byte-rows () -> nil !io
+  (bytes "bytes-first" "?<a>" 0 0)
+  (bytes "bytes-uri" "<a?b>" 2 0)
+  (bytes "bytes-percent-high" "<a%?0>" 3 0)
+  (bytes "bytes-percent-low" "<a%0?>" 4 0)
+  (bytes "bytes-after-target" "<a>?k=v" 3 0)
+  (bytes "bytes-key" "<a>;k?k=v" 5 0)
+  (bytes "bytes-key-valueless" "<a>;k?k" 5 2)
+  (bytes "bytes-value" "<a>;k=v?v" 7 0)
+  (bytes "bytes-quoted" "<a>;k=\"v?v\"" 8 0)
+  (bytes "bytes-escaped" "<a>;k=\"v\\?v\"" 9 0)
+  (bytes "bytes-charset" "<a>;k*=utf-?''v" 11 0)
+  (bytes "bytes-charset-first" "<a>;k*=?tf-8''v" 7 0)
+  (bytes "bytes-language" "<a>;k*=utf-8'e?n'v" 14 0)
+  (bytes "bytes-ext" "<a>;k*=utf-8''v?v" 15 0)
+  (bytes "bytes-ext-percent-high" "<a>;k*=utf-8''%?0" 15 0)
+  (bytes "bytes-ext-percent-low" "<a>;k*=utf-8''%0?" 16 0))
+
+;; Append the parameter steps from s, ending with the first step that returns no parameter.
+(def- parameter-steps ((b &u8-vec) (s i64) (e i64) (f i64) (n i64) (acc str)) -> str
+  (let* ((m (lh/link-next-param-into b s e f (i64-vec-make 9 77))) (now (cat acc " [" (o/ints m) "]")))
+    (if (or (fx= n 0) (not (fx= (i64-vec-ref m 7) 0))) now (parameter-steps b (i64-vec-ref m 6) e f (fx- n 1) now))))
+
+;; Print the parameter steps over a complete source.
+(def- parameters ((name str) (src str) (f i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (parameter-steps (o/place src tail) 3 (fx+ 3 (len src)) f 9 "")) (tails))))
+
+;; Append the entry steps from s, each followed by the parameter steps over its span.
+(def- entry-steps ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (n i64) (acc str)) -> str
+  (let* ((m (lh/link-next-entry-into b s e f ml mp (i64-vec-make 8 77))) (now (cat acc " (" (o/ints m) ")")))
+    (if (not (fx= (i64-vec-ref m 6) 0)) now
+      (let ((all (parameter-steps b (i64-vec-ref m 2) (i64-vec-ref m 3) f 9 now)) (next (i64-vec-ref m 5)))
+        (if (or (fx= n 0) (fx>= next e)) all (entry-steps b next e f ml mp (fx- n 1) all))))))
+
+;; Print the entry steps over a field.
+(def- entries ((name str) (src str) (f i64) (ml i64) (mp i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (entry-steps (o/place src tail) 3 (fx+ 3 (len src)) f ml mp 9 "")) (tails))))
+
+;; Walk entries and parameters through their ends, refusals and limits.
+(def- step-rows () -> nil !io
+  (entries "entries-one" "<a>" 0 99 9)
+  (entries "entries-three" " <ab> ;k=v; M = \"x y\" , <c>;t*=utf-8''z,<>" 0 99 9)
+  (entries "entries-valueless" "<a>;k;m*=utf-8''x ; n ,<b>" 2 99 9)
+  (entries "entries-empty-elements" ", ,<a>;k=v,,<b>," 1 99 9)
+  (entries "entries-blank" " \t" 1 99 9)
+  (entries "entries-blank-strict" " \t" 0 99 9)
+  (entries "entries-last-comma" "<a>;k=v, \t" 0 99 9)
+  (entries "entries-second-refused" "<a>,<b" 0 99 9)
+  (entries "entries-no-rel" "<a>;rel=x,<b>;k=v" 4 99 9)
+  (entries "entries-twice" "<a>;rel=x,<b>;rel=x;rel=y" 8 99 9)
+  (entries "entries-parameters-equal" "<a>;k=1;l=2,<b>;m=3" 0 99 2)
+  (entries "entries-parameters-over" "<a>;k=1,<b>;k=1;l=2" 0 99 1)
+  (entries "entries-length-over" "<a>;k=v" 0 6 9)
+  (entries "entries-flags-16" "<a>" 16 99 9)
+  (parameters "parameters-none" " \t" 0)
+  (parameters "parameters-comma" ",k=v" 0)
+  (parameters "parameters-stop-at-comma" " ; k = v ,k=v" 0)
+  (parameters "parameters-no-key" ";k=v; " 0)
+  (parameters "parameters-no-value" ";k" 0)
+  (parameters "parameters-quoted" ";k=\"\";m=\"a\\\"b\" ;n=c" 0)
+  (parameters "parameters-twice" ";rel=x;rel=y" 8)
+  (parameters "parameters-no-rel" ";k=v" 4)
+  (parameters "parameters-quote-open" ";k=\"v" 0)
+  (parameters "parameters-flags-minus-1" ";k=v" -1))
+
+;; Show vectors that are too short, which the calls must leave alone.
+(def- short-rows () -> nil !io
+  (let ((b (o/place "<a>;k=v" "")))
+    (o/row "short-field" (o/ints (lh/link-validate-into b 3 10 0 99 9 9 (i64-vec-make 11 77))))
+    (o/row "exact-field" (o/ints (lh/link-validate-into b 3 10 0 99 9 9 (i64-vec-make 12 77))))
+    (o/row "short-entry" (o/ints (lh/link-next-entry-into b 3 10 0 99 9 (i64-vec-make 6 77))))
+    (o/row "exact-entry" (o/ints (lh/link-next-entry-into b 3 10 0 99 9 (i64-vec-make 7 77))))
+    (o/row "short-parameter" (o/ints (lh/link-next-param-into b 6 10 0 (i64-vec-make 7 77))))
+    (o/row "exact-parameter" (o/ints (lh/link-next-param-into b 6 10 0 (i64-vec-make 8 77))))))
+
+;; Read a status and one slot from n slots filled with v.
+(def- status ((n i64) (v i64) (slot i64)) -> str
+  (let ((m (i64-vec-make n v))) (cat (str (lh/link-meta-rc m)) "," (str (lh/link-meta-get m slot)))))
+
+;; Read statuses, slots and flag values at their bounds.
+(def- status-rows () -> nil !io
+  (o/row "flags" (cat (str (lh/FLAG-NONE)) "," (str (lh/FLAG-ALLOW-EMPTY-ELEMENTS)) "," (str (lh/FLAG-ALLOW-VALUELESS-PARAM)) ","
+                      (str (lh/FLAG-REQUIRE-REL)) "," (str (lh/FLAG-REJECT-DUPLICATE-SINGLETONS))))
+  (o/row "meta-new" (o/ints (lh/link-meta-new)))
+  (o/row "status-values" (o/sweep (lambda ((v i64)) -> str (status 12 v 0)) -16 2))
+  (o/row "status-slots" (o/sweep (lambda ((slot i64)) -> str (status 12 -7 slot)) -2 13))
+  (o/row "status-11-slots" (status 11 -7 0))
+  (o/row "status-large" (cat (status 12 (top) 0) " " (status 12 (fx- -1 (top)) 0))))
+
+;; Show the check and the emitted bytes for a claimed size, a destination of n bytes and a position.
+(def- room ((name str) (src str) (size i64) (n i64) (wp i64)) -> nil !io
+  (let* ((b (o/place src "")) (e (fx+ 3 (len src)))
+         ((out !u8-vec) (lh/link-emit-canonical-into b 3 e 0 99 9 9 size (u8-vec-make n 46) wp)))
+    (o/row name (cat (str (lh/link-emit-canonical-check b 3 e 0 99 9 9 size n wp)) " " (o/text out 0 n)))))
+
+;; Move the size and the room around the eight canonical bytes of one field.
+(def- room-rows () -> nil !io
+  (room "room-exact" "<a> ;K= v" 8 8 0)
+  (room "room-exact-at-3" "<a> ;K= v" 8 11 3)
+  (room "room-one-short" "<a> ;K= v" 8 7 0)
+  (room "room-one-short-at-3" "<a> ;K= v" 8 10 3)
+  (room "room-spare" "<a> ;K= v" 8 12 1)
+  (room "size-one-less" "<a> ;K= v" 7 12 1)
+  (room "size-one-more" "<a> ;K= v" 9 12 1)
+  (room "size-minus-1" "<a> ;K= v" -1 12 1)
+  (room "position-minus-1" "<a> ;K= v" 8 12 -1)
+  (room "position-at-end" "<a> ;K= v" 8 12 12)
+  (room "position-past-end" "<a> ;K= v" 8 12 13)
+  (room "room-refused-field" "<a> ;K= " 8 12 1)
+  (o/row "room-length-minus-1" (str (lh/link-emit-canonical-check (o/place "<a>" "") 3 6 0 99 9 9 3 -1 0)))
+  (o/row "room-empty-field" (str (lh/link-emit-canonical-check (o/place "" "") 3 3 1 99 9 9 0 0 0)))
+  (o/row "size-one-for-empty-field" (str (lh/link-emit-canonical-check (o/place "" "") 3 3 1 99 9 9 1 4 0)))
+  (o/row "room-flags-16" (str (lh/link-emit-canonical-check (o/place "<a>" "") 3 6 16 99 9 9 3 9 0))))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (element-rows)
+  (parameter-rows)
+  (limit-rows)
+  (span-rows)
+  (byte-rows)
+  (step-rows)
+  (short-rows)
+  (status-rows)
+  (room-rows)
+  (print "complete")
+  0)

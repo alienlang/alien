@@ -1,0 +1,182 @@
+list-one=0,6,1,0,0,0,3,3,3,1,0,0,77,77 check=0 rc=0 ok=1 size=3 out=..k=v.. tails=same
+list-key-case=0,10,1,0,0,0,7,7,3,3,0,0,77,77 check=0 rc=0 ok=1 size=7 out=..Key=Val.. tails=same
+list-spaces=0,13,1,0,0,0,6,3,5,1,0,0,77,77 check=0 rc=0 ok=1 size=3 out=..k=v.. tails=same
+list-two=0,14,2,0,0,0,6,11,3,2,0,0,77,77 check=0 rc=0 ok=1 size=11 out=..ab=c,d=efgh.. tails=same
+list-longest-first=0,16,2,0,0,0,7,11,3,2,0,0,77,77 check=0 rc=0 ok=1 size=11 out=..ab=cdef,d=e.. tails=same
+list-equal-longest=0,14,3,0,0,0,3,11,3,1,0,0,77,77 check=0 rc=0 ok=1 size=11 out=..a=b,c=d,e=f.. tails=same
+list-properties=0,27,2,4,0,0,17,19,3,1,4,0,77,77 check=0 rc=0 ok=1 size=19 out=..k=v;p;q=w;r=x,m=n;s.. tails=same
+list-property-spaces=0,27,2,2,0,0,11,13,3,1,4,0,77,77 check=0 rc=0 ok=1 size=13 out=..k=v;p,m=n;q=r.. tails=same
+list-empty-value=0,5,1,0,0,1,2,2,3,1,8,0,77,77 check=0 rc=0 ok=1 size=2 out=..k=.. tails=same
+list-empty-value-spaces=0,11,2,0,0,1,3,6,3,1,8,0,77,77 check=0 rc=0 ok=1 size=6 out=..k=,m=n.. tails=same
+list-empty-value-property=0,8,1,1,0,2,5,5,3,1,12,0,77,77 check=0 rc=0 ok=1 size=5 out=..k=;p=.. tails=same
+list-empty-property-value=0,12,1,2,0,1,9,8,3,1,12,0,77,77 check=0 rc=0 ok=1 size=8 out=..k=v;p=;q.. tails=same
+list-percent-lax=0,11,1,1,2,0,8,8,3,1,6,0,77,77 check=0 rc=0 ok=1 size=8 out=..k=%;p=%4.. tails=same
+list-percent-strict=0,18,1,1,3,0,15,15,3,1,6,0,77,77 check=0 rc=0 ok=1 size=15 out=..k=a%4F%b0;p=%09.. tails=same
+list-percent-member-only=0,16,2,1,1,0,9,13,3,1,6,0,77,77 check=0 rc=0 ok=1 size=13 out=..k=%41;p=1,m=n.. tails=same
+list-percent-property-only=0,16,2,1,1,0,9,13,3,1,6,0,77,77 check=0 rc=0 ok=1 size=13 out=..k=v;p=%41,m=n.. tails=same
+list-doubled-key=0,10,2,0,0,0,3,7,3,1,0,0,77,77 check=0 rc=0 ok=1 size=7 out=..k=v,k=w.. tails=same
+list-equals-in-value=0,8,1,0,0,0,5,5,3,1,0,0,77,77 check=0 rc=0 ok=1 size=5 out=..k=a=b.. tails=same
+list-empty=0,3,0,0,0,0,0,0,-1,0,1,0,77,77 check=0 rc=0 ok=1 size=0 out=.... tails=same
+list-blank=0,5,0,0,0,0,0,0,-1,0,1,0,77,77 check=0 rc=0 ok=1 size=0 out=.... tails=same
+list-commas=0,19,2,1,0,0,5,9,5,1,5,0,77,77 check=0 rc=0 ok=1 size=9 out=..k=v,m=n;p.. tails=same
+list-no-commas=0,10,2,0,0,0,3,7,3,1,0,0,77,77 check=0 rc=0 ok=1 size=7 out=..k=v,m=n.. tails=same
+list-property-allowed=0,10,1,1,0,0,7,7,3,1,4,0,77,77 check=0 rc=0 ok=1 size=7 out=..k=v;p=w.. tails=same
+list-flags-15=0,10,1,0,1,0,5,5,4,1,3,0,77,77 check=0 rc=0 ok=1 size=5 out=..k=%41.. tails=same
+list-flag-1=0,9,1,1,1,1,6,6,3,1,14,0,77,77 check=0 rc=0 ok=1 size=6 out=..k=%;p=.. tails=same
+no-member=-4,3,0,0,0,0,0,0,-1,0,0,4,77,77 check=-4 rc=-4 ok=0 size=-4 out=....... tails=same
+no-member-blank=-4,5,0,0,0,0,0,0,-1,0,0,4,77,77 check=-4 rc=-4 ok=0 size=-4 out=....... tails=same
+no-member-first=-4,3,0,0,0,0,0,0,-1,0,0,4,77,77 check=-4 rc=-4 ok=0 size=-4 out=....... tails=same
+no-member-middle=-4,8,0,0,0,0,0,0,-1,0,0,4,77,77 check=-4 rc=-4 ok=0 size=-4 out=....... tails=same
+no-member-last=-4,8,0,0,0,0,0,0,-1,0,0,4,77,77 check=-4 rc=-4 ok=0 size=-4 out=....... tails=same
+no-key=-5,4,0,0,0,0,0,0,-1,0,0,5,77,77 check=-5 rc=-5 ok=0 size=-5 out=....... tails=same
+no-key-second=-5,7,0,0,0,0,0,0,-1,0,0,5,77,77 check=-5 rc=-5 ok=0 size=-5 out=....... tails=same
+no-equals=-6,4,0,0,0,0,0,0,-1,0,0,6,77,77 check=-6 rc=-6 ok=0 size=-6 out=....... tails=same
+no-equals-space=-6,5,0,0,0,0,0,0,-1,0,0,6,77,77 check=-6 rc=-6 ok=0 size=-6 out=....... tails=same
+no-equals-comma=-6,5,0,0,0,0,0,0,-1,0,0,6,77,77 check=-6 rc=-6 ok=0 size=-6 out=....... tails=same
+no-equals-semicolon=-6,4,0,0,0,0,0,0,-1,0,0,6,77,77 check=-6 rc=-6 ok=0 size=-6 out=....... tails=same
+bad-value=-7,6,0,0,0,0,0,0,-1,0,0,7,77,77 check=-7 rc=-7 ok=0 size=-7 out=....... tails=same
+bad-value-first=-7,6,0,0,0,0,0,0,-1,0,0,7,77,77 check=-7 rc=-7 ok=0 size=-7 out=....... tails=same
+after-value=-7,7,0,0,0,0,0,0,-1,0,0,7,77,77 check=-7 rc=-7 ok=0 size=-7 out=....... tails=same
+after-empty-value=-7,6,0,0,0,0,0,0,-1,0,0,7,77,77 check=-7 rc=-7 ok=0 size=-7 out=....... tails=same
+no-property=-10,7,0,0,0,0,0,0,-1,0,0,10,77,77 check=-10 rc=-10 ok=0 size=-10 out=....... tails=same
+no-property-spaces=-10,8,0,0,0,0,0,0,-1,0,0,10,77,77 check=-10 rc=-10 ok=0 size=-10 out=....... tails=same
+no-property-key=-10,7,0,0,0,0,0,0,-1,0,0,10,77,77 check=-10 rc=-10 ok=0 size=-10 out=....... tails=same
+after-property-key=-10,9,0,0,0,0,0,0,-1,0,0,10,77,77 check=-10 rc=-10 ok=0 size=-10 out=....... tails=same
+bad-property-value=-11,10,0,0,0,0,0,0,-1,0,0,11,77,77 check=-11 rc=-11 ok=0 size=-11 out=....... tails=same
+after-property-value=-11,11,0,0,0,0,0,0,-1,0,0,11,77,77 check=-11 rc=-11 ok=0 size=-11 out=....... tails=same
+percent-cut-0=-8,6,0,0,0,0,0,0,-1,0,0,8,77,77 check=-8 rc=-8 ok=0 size=-8 out=....... tails=same
+percent-cut-1=-8,6,0,0,0,0,0,0,-1,0,0,8,77,77 check=-8 rc=-8 ok=0 size=-8 out=....... tails=same
+percent-end=0,9,1,0,1,0,6,6,3,1,2,0,77,77 check=0 rc=0 ok=1 size=6 out=..k=v%41.. tails=same
+percent-comma=-8,6,0,0,0,0,0,0,-1,0,0,8,77,77 check=-8 rc=-8 ok=0 size=-8 out=....... tails=same
+percent-property-cut=-8,9,0,0,0,0,0,0,-1,0,0,8,77,77 check=-8 rc=-8 ok=0 size=-8 out=....... tails=same
+properties-refused=-9,7,0,0,0,0,0,0,-1,0,0,9,77,77 check=-9 rc=-9 ok=0 size=-9 out=....... tails=same
+properties-refused-second=-9,10,0,0,0,0,0,0,-1,0,0,9,77,77 check=-9 rc=-9 ok=0 size=-9 out=....... tails=same
+empty-value-refused=-12,5,0,0,0,0,0,0,-1,0,0,12,77,77 check=-12 rc=-12 ok=0 size=-12 out=....... tails=same
+empty-value-refused-spaces=-12,7,0,0,0,0,0,0,-1,0,0,12,77,77 check=-12 rc=-12 ok=0 size=-12 out=....... tails=same
+empty-value-refused-comma=-12,10,0,0,0,0,0,0,-1,0,0,12,77,77 check=-12 rc=-12 ok=0 size=-12 out=....... tails=same
+empty-property-value-refused=-12,10,0,0,0,0,0,0,-1,0,0,12,77,77 check=-12 rc=-12 ok=0 size=-12 out=....... tails=same
+one-byte-values-strict=0,12,1,2,0,0,9,9,3,1,4,0,77,77 check=0 rc=0 ok=1 size=9 out=..k=v;p=w;q.. tails=same
+length-equal=0,10,2,0,0,0,3,7,3,1,0,0,77,77 check=0 rc=0 ok=1 size=7 out=..k=v,m=n.. tails=same
+length-over=-2,9,0,0,0,0,0,0,-1,0,0,2,77,77 check=-2 rc=-2 ok=0 size=-2 out=....... tails=same
+length-zero=0,3,0,0,0,0,0,0,-1,0,1,0,77,77 check=0 rc=0 ok=1 size=0 out=.... tails=same
+length-zero-over=-2,3,0,0,0,0,0,0,-1,0,0,2,77,77 check=-2 rc=-2 ok=0 size=-2 out=....... tails=same
+members-equal=0,18,3,2,0,0,7,15,3,1,4,0,77,77 check=0 rc=0 ok=1 size=15 out=..a=1,b=2;p;q,c=3.. tails=same
+members-over=-3,16,0,0,0,0,0,0,-1,0,0,3,77,77 check=-3 rc=-3 ok=0 size=-3 out=....... tails=same
+members-one=0,6,1,0,0,0,3,3,3,1,0,0,77,77 check=0 rc=0 ok=1 size=3 out=..a=1.. tails=same
+members-zero=-3,3,0,0,0,0,0,0,-1,0,0,3,77,77 check=-3 rc=-3 ok=0 size=-3 out=....... tails=same
+members-empty-elements=0,13,2,0,0,0,3,7,4,1,1,0,77,77 check=0 rc=0 ok=1 size=7 out=..a=1,b=2.. tails=same
+flags-from-minus-2-to-17=-2..-1:-1 0..15:0 16..17:-1
+flags-minus-1=-1,-1,0,0,0,0,0,0,-1,0,0,1,77,77 check=-1 rc=-1 ok=0 size=-1 out=....... tails=same
+flags-16=-1,-1,0,0,0,0,0,0,-1,0,0,1,77,77 check=-1 rc=-1 ok=0 size=-1 out=....... tails=same
+length-minus-1=-1,-1,0,0,0,0,0,0,-1,0,0,1,77,77 check=-1 rc=-1 ok=0 size=-1 out=....... tails=same
+members-minus-1=-1,-1,0,0,0,0,0,0,-1,0,0,1,77,77 check=-1 rc=-1 ok=0 size=-1 out=....... tails=same
+span-inside=0,6,1,0,0,0,3,3,3,1,0,0 3 3,1,5,1,-1,0,7,0
+span-to-end=-4,7,0,0,0,0,0,0,-1,0,0,4 -4 -1,0,-1,0,-1,0,7,-4
+span-past-end=-1,-1,0,0,0,0,0,0,-1,0,0,1 -1 -1,0,-1,0,-1,0,-1,-1
+span-start-minus-1=-1,-1,0,0,0,0,0,0,-1,0,0,1 -1 -1,0,-1,0,-1,0,-1,-1
+span-end-minus-1=-1,-1,0,0,0,0,0,0,-1,0,0,1 -1 -1,0,-1,0,-1,0,-1,-1
+span-reversed=-1,-1,0,0,0,0,0,0,-1,0,0,1 -1 -1,0,-1,0,-1,0,-1,-1
+span-at-end=-4,7,0,0,0,0,0,0,-1,0,0,4 -4 -1,0,-1,0,-1,0,7,-4
+class-key=-2..32:0 33..33:1 34..34:0 35..39:1 40..41:0 42..43:1 44..44:0 45..46:1 47..47:0 48..57:1 58..64:0 65..90:1 91..93:0 94..122:1 123..123:0 124..124:1 125..125:0 126..126:1 127..258:0
+class-value=-2..32:0 33..33:1 34..34:0 35..43:1 44..44:0 45..58:1 59..59:0 60..91:1 92..92:0 93..126:1 127..258:0
+bytes-first=0..8:-5@3 9..9:0@7 10..31:-5@3 32..33:0@7 34..34:-5@3 35..39:0@7 40..41:-5@3 42..43:0@7 44..44:-4@3 45..46:0@7 47..47:-5@3 48..57:0@7 58..64:-5@3 65..90:0@7 91..93:-5@3 94..122:0@7 123..123:-5@3 124..124:0@7 125..125:-5@3 126..126:0@7 127..255:-5@3
+bytes-key=0..8:-6@4 9..9:-6@5 10..31:-6@4 32..32:-6@5 33..33:0@8 34..34:-6@4 35..39:0@8 40..41:-6@4 42..43:0@8 44..44:-6@4 45..46:0@8 47..47:-6@4 48..57:0@8 58..60:-6@4 61..61:0@8 62..64:-6@4 65..90:0@8 91..93:-6@4 94..122:0@8 123..123:-6@4 124..124:0@8 125..125:-6@4 126..126:0@8 127..255:-6@4
+bytes-after-key=0..8:-6@5 9..9:-6@6 10..31:-6@5 32..32:-6@6 33..60:-6@5 61..61:0@7 62..255:-6@5
+bytes-value=0..8:-7@6 9..9:-7@7 10..31:-7@6 32..32:-7@7 33..33:0@8 34..34:-7@6 35..43:0@8 44..44:-6@8 45..91:0@8 92..92:-7@6 93..126:0@8 127..255:-7@6
+bytes-value-strict=0..8:-7@6 9..9:-7@7 10..31:-7@6 32..32:-7@7 33..33:0@8 34..34:-7@6 35..36:0@8 37..37:-8@6 38..43:0@8 44..44:-6@8 45..91:0@8 92..92:-7@6 93..126:0@8 127..255:-7@6
+bytes-after-value=0..8:-7@7 9..9:-7@8 10..31:-7@7 32..32:-7@8 33..43:-7@7 44..44:0@11 45..58:-7@7 59..59:0@11 60..255:-7@7
+bytes-percent-high=0..47:-8@5 48..57:0@8 58..64:-8@5 65..70:0@8 71..96:-8@5 97..102:0@8 103..255:-8@5
+bytes-percent-low=0..47:-8@5 48..57:0@8 58..64:-8@5 65..70:0@8 71..96:-8@5 97..102:0@8 103..255:-8@5
+bytes-property-key=0..8:-10@8 9..9:-10@9 10..31:-10@8 32..32:-10@9 33..33:0@12 34..34:-10@8 35..39:0@12 40..41:-10@8 42..46:0@12 47..47:-10@8 48..57:0@12 58..58:-10@8 59..59:0@12 60..60:-10@8 61..61:0@12 62..64:-10@8 65..90:0@12 91..93:-10@8 94..122:0@12 123..123:-10@8 124..124:0@12 125..125:-10@8 126..126:0@12 127..255:-10@8
+bytes-after-property-key=0..8:-10@9 9..9:-10@10 10..31:-10@9 32..32:-10@10 33..43:-10@9 44..44:-6@11 45..58:-10@9 59..59:0@11 60..60:-10@9 61..61:0@11 62..255:-10@9
+bytes-property-value=0..8:-11@10 9..9:-11@11 10..31:-11@10 32..32:-11@11 33..33:0@12 34..34:-11@10 35..43:0@12 44..44:-6@12 45..91:0@12 92..92:-11@10 93..126:0@12 127..255:-11@10
+bytes-after-property-value=0..8:-11@11 9..9:-11@12 10..31:-11@11 32..32:-11@12 33..43:-11@11 44..44:0@15 45..58:-11@11 59..59:0@15 60..255:-11@11
+walk-one= (3,1,5,1,-1,0,7,0,77) (-1,0,-1,0,-1,0,7,1,77) tails=same
+walk-three= (4,2,9,2,12,8,22,0,77) [14,1,-1,0,-1,0,16,0,77] [17,1,19,1,-1,0,20,0,77] [-1,0,-1,0,-1,0,20,1,77] (23,1,25,0,-1,0,27,0,77) (27,1,29,1,30,3,35,0,77) [31,1,33,0,-1,0,33,0,77] [-1,0,-1,0,-1,0,33,1,77] (-1,0,-1,0,-1,0,35,1,77) tails=same
+walk-empty-elements= (6,1,8,1,-1,0,10,0,77) (11,1,13,1,-1,0,16,0,77) (-1,0,-1,0,-1,0,17,1,77) tails=same
+walk-blank= (-1,0,-1,0,-1,0,5,1,77) tails=same
+walk-blank-strict= (-1,0,-1,0,-1,0,5,-4,77) tails=same
+walk-first-comma= (-1,0,-1,0,-1,0,4,-4,77) tails=same
+walk-middle-comma= (-1,0,-1,0,-1,0,8,-4,77) tails=same
+walk-last-comma= (-1,0,-1,0,-1,0,9,-4,77) tails=same
+walk-second-refused= (3,1,5,1,-1,0,7,0,77) (-1,0,-1,0,-1,0,8,-6,77) tails=same
+walk-property-refused= (-1,0,-1,0,-1,0,6,-9,77) tails=same
+walk-empty-value-refused= (-1,0,-1,0,-1,0,9,-12,77) tails=same
+walk-percent-refused= (-1,0,-1,0,-1,0,5,-8,77) tails=same
+walk-flags-16= (-1,0,-1,0,-1,0,-1,-1,77) tails=same
+properties-none= [-1,0,-1,0,-1,0,5,1,77] tails=same
+properties-three= [6,1,-1,0,-1,0,8,0,77] [10,1,14,1,-1,0,16,0,77] [17,1,19,0,-1,0,19,0,77] [-1,0,-1,0,-1,0,19,1,77] tails=same
+properties-no-semicolon= [-1,0,-1,0,-1,0,4,-10,77] tails=same
+properties-comma= [-1,0,-1,0,-1,0,5,-10,77] tails=same
+properties-no-key= [4,1,-1,0,-1,0,5,0,77] [-1,0,-1,0,-1,0,7,-10,77] tails=same
+properties-bad-value= [-1,0,-1,0,-1,0,6,-11,77] tails=same
+properties-forbidden= [-1,0,-1,0,-1,0,3,-9,77] tails=same
+properties-empty-value-refused= [-1,0,-1,0,-1,0,7,-12,77] tails=same
+properties-flag-1= [4,1,6,1,-1,0,8,0,77] [9,1,-1,0,-1,0,10,0,77] [-1,0,-1,0,-1,0,10,1,77] tails=same
+properties-percent= [4,1,6,3,-1,0,9,0,77] [-1,0,-1,0,-1,0,12,-8,77] tails=same
+properties-flags-minus-1= [-1,0,-1,0,-1,0,-1,-1,77] tails=same
+step-at-end=-1,0,-1,0,-1,0,6,-4 -1,0,-1,0,-1,0,6,1
+step-at-end-lax=-1,0,-1,0,-1,0,6,1 -1,0,-1,0,-1,0,6,1
+step-one-past-end=-1,0,-1,0,-1,0,7,1 -1,0,-1,0,-1,0,-1,-1
+step-one-past-end-15=-1,0,-1,0,-1,0,7,1 -1,0,-1,0,-1,0,-1,-1
+step-one-past-end-16=-1,0,-1,0,-1,0,-1,-1 -1,0,-1,0,-1,0,-1,-1
+step-one-past-end-minus-1=-1,0,-1,0,-1,0,-1,-1 -1,0,-1,0,-1,0,-1,-1
+step-two-past-end=-1,0,-1,0,-1,0,-1,-1 -1,0,-1,0,-1,0,-1,-1
+step-past-vector=-1,0,-1,0,-1,0,-1,-1 -1,0,-1,0,-1,0,-1,-1
+step-at-zero=-1,0,-1,0,-1,0,0,1 -1,0,-1,0,-1,0,0,1
+step-one-past-zero=-1,0,-1,0,-1,0,1,1 -1,0,-1,0,-1,0,-1,-1
+step-zero-past-minus-1=-1,0,-1,0,-1,0,-1,-1 -1,0,-1,0,-1,0,-1,-1
+step-minus-1=-1,0,-1,0,-1,0,-1,-1 -1,0,-1,0,-1,0,-1,-1
+find-only=3,1,5,1,-1,0,7,0,77 tails=same
+find-last=13,1,15,1,17,4,23,0,77 tails=same
+find-at-end=7,1,11,1,12,2,16,0,77 tails=same
+find-absent=-1,0,-1,0,-1,0,10,1,77 tails=same
+find-case=9,3,13,1,-1,0,15,0,77 tails=same
+find-prefix=3,3,7,1,-1,0,9,0,77 tails=same
+find-first-byte=-1,0,-1,0,-1,0,8,1,77 tails=same
+find-last-byte=-1,0,-1,0,-1,0,8,1,77 tails=same
+find-not-property=-1,0,-1,0,-1,0,10,1,77 tails=same
+find-empty-elements=4,1,6,1,-1,0,8,0,77 tails=same
+find-empty-list=-1,0,-1,0,-1,0,3,1,77 tails=same
+find-empty-list-strict=-1,0,-1,0,-1,0,3,-4,77 tails=same
+find-then-comma=-1,0,-1,0,-1,0,7,-4,77 tails=same
+find-then-commas=-1,0,-1,0,-1,0,7,-4,77 tails=same
+find-then-refused=-1,0,-1,0,-1,0,8,-6,77 tails=same
+find-members-equal=3,1,5,1,-1,0,7,0,77 tails=same
+find-members-over=-1,0,-1,0,-1,0,8,-3,77 tails=same
+find-length-equal=3,1,5,1,-1,0,7,0,77 tails=same
+find-length-over=-1,0,-1,0,-1,0,9,-2,77 tails=same
+find-empty-key=-1,0,-1,0,-1,0,-1,-1,77 tails=same
+find-bad-key=-1,0,-1,0,-1,0,-1,-1,77 tails=same
+find-flags-16=-1,0,-1,0,-1,0,-1,-1,77 tails=same
+short-list=77,77,77,77,77,77,77,77,77,77,77
+exact-list=0,8,1,1,0,0,5,5,3,1,4,0
+short-member=77,77,77,77,77,77,77
+exact-member=3,1,5,1,6,2,9,0
+short-property=77,77,77,77,77,77,77
+exact-property=7,1,-1,0,-1,0,8,0
+short-find=77,77,77,77,77,77,77
+exact-find=3,1,5,1,6,2,9,0
+slots-12=20,21,22,23,24,25,26,27,28,29,30,31
+slots-11=-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+slots-large=1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975,1152921504606846975
+slots-small=-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976,-1152921504606846976
+meta-new=0,0,0,0,0,0,0,0,0,0,0,0
+flags=0,1,2,4,8
+defaults=8192,64,12
+room-exact=k=v;p
+room-exact-at-3=...k=v;p
+room-one-short=....
+room-one-short-at-3=.......
+room-spare=.k=v;p...
+size-one-less=.........
+size-one-more=.........
+size-minus-1=.........
+position-minus-1=.........
+position-past-end=.........
+room-length-equal=.k=v;p...
+room-length-over=.........
+room-flags-16=.........
+room-refused-list=.........
+room-empty-list=...
+complete
