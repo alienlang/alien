@@ -1,0 +1,83 @@
+;;; tests/audio_rt/plugin_shim/host_helpers_probe.aln -- Host probe and tool-location helpers for audio_rt_host_helpers.aln.
+
+(module plugin_shim.host_helpers_probe
+  (export fmt-f32-line repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_test_helpers :only (hex32))
+
+  ;; Format binary32 words for byte-for-byte comparison against the driver.
+  (def- fmt-words ((xs (list f64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (fmt-words (cdr xs) (cons (hex32 (fe/f32-bits (car xs))) acc))))
+
+  (def fmt-f32-line ((tag str) (xs (list f64))) -> str
+    (s/join-nonempty (cons tag (fmt-words xs nil)) " "))
+
+  ;; Resolve repository root: `$ALIEN_AUDIO_RT_ROOT` when set, else the current directory.
+  (def repo-root () -> str (!fs-ro !exec)
+    (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+      (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
+
+  ;; Walk up from `dir` to the first directory containing `marker`, or "." when none does.
+  (def- find-root-up ((dir (? str)) (marker str)) -> str !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) ".")
+      ((sh/file-p (sh/path-join dir marker)) dir)
+      (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p marker))))))
+
+  ;; Resolve repository root: `$ALIEN_AUDIO_RT_ROOT` when set, else walk up from `dir` to the `marker` file.
+  (def find-root-at ((dir (? str)) (marker str)) -> str (!fs-ro !exec)
+    (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+      (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir marker))))
+
+  ;; Locate either QEMU executable on PATH or in a safe `$HOME/bin`.
+  (def find-qemu () -> (? str) (!fs-ro !exec)
+    (or (sh/find-qemu-aarch64)
+        (if-some (home (sh/getenv "HOME"))
+          (let ((qemu (sh/path-join home "bin/qemu-aarch64"))
+                (static (sh/path-join home "bin/qemu-aarch64-static")))
+            (cond ((sh/safe-exe-p qemu) qemu) ((sh/safe-exe-p static) static) (t nil)))
+          nil)))
+
+  ;; The Studio ABI driver links against static AArch64 libc via the cross compiler.
+  (def find-qemu-with-cross-gcc ((suite str)) -> (? str) (!io !fs-ro !exec)
+    (let* ((qemu (sh/find-qemu-aarch64))
+           (gcc (sh/which "aarch64-linux-gnu-gcc"))
+           (missing (cond ((null qemu) "qemu-aarch64")
+                          ((null gcc) "aarch64-linux-gnu-gcc")
+                          ((not (if-some (probe (sh/mktemp-file nil "adsp-cross-gcc"))
+                                  (let ((r (sh/exec-cmd (list gcc "-static" "-x" "c" "-" "-o" probe) "int main(void){return 0;}\n")))
+                                    (and (fx= (at (sh/exec-cmd (list "rm" "-f" "--" probe) "") 0) 0) (fx= (at r 0) 0)))
+                                  nil)) "static AArch64 libc")
+                          (t nil))))
+      (if (null missing) qemu
+        (progn (print (cat "[SKIP] " suite " (a64-neon): " missing " not found")) nil))))
+
+  ;; Resolve a host tool via `command -v`, or nil when it is absent.
+  (def find-tool ((name str)) -> (? str) !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+      (if (fx= (at r 0) 0)
+        (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+        nil)))
+
+  ;; Return the relocatable-object target for supported test hosts.
+  (def host-alien-target () -> str !exec
+    (let ((host (s/trim (at (sh/exec-cmd '("uname" "-sm") "") 1))))
+      (case host
+        ("Linux x86_64" "x86-64-linux")
+        ("Linux aarch64" "aarch64-linux")
+        ("Darwin arm64" "aarch64-apple-darwin")
+        (t ""))))
+
+  ;; Give the selected preprocessed header bodies external linkage. Each must occur exactly once.
+  (def expose-i64-inlines ((source str) (names (list str))) -> (? str)
+    (if (null names) source
+      (let* ((prefix "\nstatic inline ")
+             (decl (cat prefix "int64_t " (car names) "("))
+             (pos (string-find source decl 0)))
+        (if (or (fx< pos 0) (fx>= (string-find source decl (fx+ pos 1)) 0)) nil
+          (expose-i64-inlines
+            (cat (sub source 0 (fx+ pos 1)) (sub source (fx+ pos (len prefix)) (len source)))
+            (cdr names)))))))

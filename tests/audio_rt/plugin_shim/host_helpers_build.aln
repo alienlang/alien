@@ -1,0 +1,103 @@
+;;; tests/audio_rt/plugin_shim/host_helpers_build.aln -- Driver and leaf compile helpers for audio_rt_host_helpers.aln.
+
+(module plugin_shim.host_helpers_build
+  (export compile-driver-object ca-duplex-leaf ca-duplex-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
+          compile-aa-duplex-leaf aa-core-leaf-flags ca-core-leaf-flags c-callee-args)
+  (import sh :as sh)
+  (import str :as s)
+  (import plugin_shim.host_helpers_probe :only (host-alien-target))
+
+  ;; Compile a strict, verified host test driver, optionally supplied on stdin.
+  (def compile-driver-object ((root str) (src str) (input str) (obj str) (libs (list str))) -> (? str) (!io !exec)
+    (let ((tgt (host-alien-target)))
+      (if (equal tgt "") nil
+        (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib"))
+                                     libs (list "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                                "--target" tgt "--file" src "--out-obj" obj)) input)))
+          (if (fx= (at r 0) 0) obj
+            (progn (print-err (cat "[FAIL] compile " obj ":\n" (at r 1) (at r 2))) nil))))))
+
+  ;; The CoreAudio duplex leaf, and the options every compile of it needs: its imports from the shared shim leaves,
+  ;; each with its word counts, and the FP opt-in for the sample time it passes to one of them.
+  (def ca-duplex-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.als")
+  (def ca-duplex-flags () -> (list str)
+    (list "--allow-fp-simd" "--allow-extern-leaf"
+          (s/join-nonempty
+            (list "adsp_s_sh_duplex_cfg_ok:5:gpr:0" "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_ca_dup_ctx_init:8:gpr:0"
+                  "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_dup_cb_gate:4:gpr:0" "adsp_s_sh_ca_ts_step:5:gpr:1"
+                  "adsp_s_sh_val_fill:3:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0"
+                  "adsp_s_sh_ca_dup_chunk_ptrs:7:gpr:0" "adsp_s_sh_ca_dup_send_acct:4:gpr:0" "adsp_s_sh_interleave:4:gpr:0") ",")))
+
+  ;; Build a pure Alien entry that returns zero without depending on the suite objects.
+  (def compile-sanitizer-main ((root str) (target str) (obj str)) -> (? str) (!io !exec)
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--strict-types" "--verify-ir" "--caps" "none"
+                              "--target" target "--file" "/dev/stdin" "--out-obj" obj)
+                          "(def main () -> i64 0)\n")))
+      (if (fx= (at r 0) 0) obj
+        (progn (print-err (cat "[FAIL] compile sanitizer probe main:\n" (at r 1) (at r 2))) nil))))
+
+  ;; Compile and run a minimal program with the C sanitizer constructor and Alien entry.
+  (def probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str)) (main-obj str)) -> bool !exec
+    (let* ((bin (sh/path-join tmp (cat "san_probe_" tag)))
+           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list "-x" "c" "/dev/null" "-x" "none" main-obj "-o" bin))) "")))
+      (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
+
+  ;; Extra compile flags of adsp_coreaudio_core_leaf_s.als, which takes sample times and calls the shared shim leaves.
+  (def ca-core-leaf-flags () -> (list str)
+    (list "--allow-fp-simd" "--allow-extern-leaf"
+          (s/join-nonempty
+            (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_cb_gate:5:gpr:0"
+                  "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_ca_chunk_ptrs:9:gpr:0"
+                  "adsp_s_sh_slab_reusable:5:gpr:0") ",")))
+
+  ;; Extra compile flags of adsp_aaudio_core_leaf_s.als, which calls the shared shim leaves.
+  (def aa-core-leaf-flags () -> (list str)
+    (list "--allow-extern-leaf"
+          (s/join-nonempty
+            (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_aa_ctx_init:10:gpr:0" "adsp_s_sh_aa_validate_cb:3:gpr:0"
+                  "adsp_s_sh_aa_cb_gate:6:gpr:0" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_aa_chunk_prep:8:gpr:0"
+                  "adsp_s_sh_interleave:4:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0" "adsp_s_sh_aa_stop_step:3:gpr:0"
+                  "adsp_s_sh_aa_wait_rem:4:gpr:0" "adsp_s_sh_slab_reusable:5:gpr:0" "adsp_s_sh_aa_stream_info_ok:4:gpr:0"
+                  "adsp_s_sh_aa_default_info:4:gpr:0") ",")))
+
+  ;; The shared 14-name shim ABI allowlist for the AAudio duplex leaves, imported by compiler and audit steps alike.
+  (def aa-duplex-allow () -> str
+    (s/join-nonempty
+      (list "adsp_s_sh_aa_dup_xrun_step:2:gpr:0"
+            "adsp_s_sh_copy_u32:5:gpr:0" "adsp_s_sh_aa_dup_cap_finish:8:gpr:0"
+            "adsp_s_sh_aa_dup_cap_disconn:5:gpr:0" "adsp_s_sh_deinterleave:4:gpr:0"
+            "adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0"
+            "adsp_s_sh_interleave:4:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0" "adsp_s_sh_aa_validate_cb:3:gpr:0"
+            "adsp_s_sh_aa_dup_cb_gate:6:gpr:0" "adsp_s_sh_duplex_cfg_ok:5:gpr:0"
+            "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_aa_dup_ctx_init:11:gpr:0") ","))
+  ;; Compile the AAudio duplex object and header with the shared shim ABI allowlist.
+  ;; Replay the strict native verifier against the emitted MIR and object.
+  (def compile-aa-duplex-leaf ((root str) (dir str) (target str) (src str) (name str)) -> (? str) (!io !exec)
+    (let* ((allow (aa-duplex-allow))
+           (obj (sh/path-join dir (cat name ".o")))
+           (mir (sh/path-join dir (cat name ".mir")))
+           (hdr (sh/path-join dir "adsp_aaudio_duplex_leaf_s.h"))
+           (opts (list "--target" target "--allow-fp-simd" "--allow-extern-leaf" allow))
+           (build (sh/exec-cmd
+                    (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
+                            opts (list "--file" src "--out-obj" obj "--emit-header" hdr "--emit-mir" mir)) "")))
+      (if (fx= (at build 0) 0)
+        (let ((audit (sh/exec-cmd
+                       (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv")
+                               opts (list "--air-file" mir "--obj-file" obj)) "")))
+          (if (fx= (at audit 0) 0) obj
+            (progn (print-err (cat "[FAIL] duplex object audit (" target "): " (at audit 1) (at audit 2))) nil)))
+        (progn (print-err (cat "[FAIL] duplex object build (" target "): " (at build 1) (at build 2))) nil))))
+
+  ;; Linker arguments that let the Typed Alien-S object `obj` call the C functions `names`. An `extern-leaf` call also
+  ;; refers to a signature symbol, which only Alien-S definers emit, so each one becomes an alias of its C function.
+  (def c-callee-args ((obj str) (names (list str))) -> (list str) !fs-ro
+    (callee-aliases obj (read-file obj) names))
+
+  ;; Alias the signature symbol of each name, which ends in 16 hash digits.
+  (def- callee-aliases ((obj str) (image str) (names (list str))) -> (list str)
+    (if (null names) nil
+      (let* ((prefix (cat "xa_leafsig_" (car names) "_")) (start (string-find image prefix 0)))
+        (if (fx< start 0) (error (cat obj " doesn't call " (car names)))
+          (cons (cat "-Wl,--defsym=" (sub image start (fx+ start (fx+ (len prefix) 16))) "=" (car names))
+                (callee-aliases obj image (cdr names))))))))

@@ -1,0 +1,122 @@
+;;; tests/audio_rt/apple/auv3_objc_faults.aln -- Semantic and header mutation kills for auv3_objc_leaf_s_test.aln.
+
+(module apple.auv3_objc_faults
+  (import sh :as sh)
+  (import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
+  (import str :as s)
+  (import bridges.c_header_layout :as layout)
+  (import apple.auv3_objc_leaf :only (plant portable-flags exercise compile-leaf check-signatures check-portable-dwarf check-param-code check-pins abi-killed))
+  (import bridges.leaf_suite_helpers :only (kill-count need! each alien-s-cmd minos verify-obj-cmd map-l))
+  (export mutations kill-header-types kill-header-constants kill-layouts kill-mutants)
+
+  ;; Every mutant must compile, pass strict IR verification, and disagree at the C ABI.
+  (def mutations () -> (list (vec str))
+    (list (vec "channel clamp" "(if (> n 32) 32 n)" "(if (>= n 32) 31 n)")
+          (vec "empty bus" "(if (= channels 0) 0.0 48000.0)" "(if (= channels 1) 0.0 48000.0)")
+          (vec "parameter ID ceiling" "(u> address 4294967295)" "(u>= address 4294967295)")
+          (vec "frame fallback" "(if (= asked 0)" "(if (= asked 1)")
+          (vec "rate ceiling" "(f64-le rate 384000.0)" "(f64-lt rate 384000.0)")
+          (vec "rate rounding" "(f64+ rate 0.5)" "(f64+ rate 0.0)")
+          (vec "frame cap" "(> n (bit-and h_max 4294967295))" "(>= n (bit-and h_max 4294967295))")
+          (vec "pulled mono buffers" "(field-put! AdspAuBuffer num_channels dst off 1)"
+                "(field-put! AdspAuBuffer num_channels dst off 2)")
+          (vec "silence flag" "(if (!= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))"
+                "(if (= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))")
+          (vec "short input buffer" "(< (field-get AdspAuBuffer data_byte_size src off) bytes)"
+                "(<= (field-get AdspAuBuffer data_byte_size src off) bytes)")
+          (vec "event link" "(field-put! AdspAuEvent next nodes (- off (sizeof AdspAuEvent)) node)"
+                "(field-put! AdspAuEvent next nodes off node)")
+          (vec "MIDI type" "(= type 8)" "(= type 9)")
+          (vec "parameter payload address" "(field-put! AdspAuEvent param_address dst 0 address)"
+                "(field-put! AdspAuEvent param_address dst 0 (bit-and address 4294967295))")
+          (vec "MIDI payload length" "(field-put! AdspAuEvent length dst 0 length)" "(field-put! AdspAuEvent length dst 0 n)")
+          (vec "MIDI payload copy" "(if (> n 0) (slice-memmove!" "(if (> n 1) (slice-memmove!")
+          (vec "MIDI null target guard" "(slice-null? dst) (< (len dst) (sizeof AdspAuEvent)) (u> length 65535)"
+                "(< (len dst) (sizeof AdspAuEvent)) (u> length 65535)" "MISMATCH MIDI null target guard")
+          (vec "MIDI length guard" " (u> length 65535)" "" "MISMATCH MIDI length guard")
+          (vec "MIDI cable guard" "(u> cable 255) " "" "MISMATCH MIDI cable guard")
+          (vec "timestamp ceiling" "9223372036854774784.0" "9223372036854775808.0")
+          (vec "failed render writeback" "(if (!= status 0) (return status))" "(if (= status 999) (return status))")
+          (vec "span guard" "(< (len dst) span) (< (len src) span)))\n      (return 0))"
+                "(<= (len dst) span) (< (len src) span)))\n      (return 0))")))
+
+  ;; Compile each corrupted header in isolation and demand its corresponding type mismatch.
+  (def kill-header-types ((root str) (dir str) (cc str) (generated str) (portable str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((leaf (read-file generated)) (records (read-file portable)) (mutant (sh/path-join dir "abi-mutant.h")))
+      (kill-count
+        (lambda ((row (tuple str str str str bool))) -> bool
+          (let ((signature (at row 4)))
+            (write-file mutant (plant (if signature leaf records) (at row 1) (at row 2)))
+            (abi-killed (at row 0)
+              (xa-try (lambda () (if signature (check-signatures dir cc mutant) (check-portable-dwarf root dir cc mutant))))
+              (at row 3))))
+        (list (vec "MIDI prototype const removed" "const uint8_t *midi_base" "uint8_t *midi_base"
+                   "type of auv3_leaf_signatures.event_midi expected" t)
+              (vec "event-head pointer changed to integer" "void *node" "int64_t node"
+                   "type of auv3_leaf_signatures.event_head expected" t)
+              (vec "event length narrowed with unchanged layout" "uint16_t length;" "uint8_t length;"
+                   "type of adsp_au_render_event.length expected unsigned short, got unsigned char" nil)
+              (vec "event param_value changed to integer" "float param_value;" "int32_t param_value;"
+                   "type of adsp_au_render_event.param_value expected float, got int" nil)))))
+
+  ;; Corrupt both macros in one copy, then check each independently so neither masks the other.
+  (def kill-header-constants ((root str) (dir str) (cc str) (portable str)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((mutant (sh/path-join dir "constant-mutant.h")))
+      (write-file mutant (plant (plant (read-file portable) "(-50)" "(-51)")
+                                "ADSP_AU_MAX_CHANS             32u" "ADSP_AU_MAX_CHANS             31u"))
+      (let ((defines (layout/read-defines cc mutant "" (portable-flags root))))
+        (abi-killed "status constant changed" (xa-try (lambda () (check-param-code defines)))
+                    "ADSP_AU_ERR_PARAM expected -50, got -51")
+        (abi-killed "channel cap constant changed" (xa-try (lambda () (layout/assert-define-int defines "ADSP_AU_MAX_CHANS" 32)))
+                    "ADSP_AU_MAX_CHANS expected 32, got 31")
+        1)))
+
+  ;; Neither a changed offset nor a missing field may agree with the portable ABI.
+  (def kill-layouts ((root str) (dir str) (cc str) (target str) (source str)) -> i64 (!io !fs !exec !try)
+    (kill-count
+      (lambda ((mutant (tuple str str str str))) -> bool
+        (let ((path (sh/path-join dir "layout.aln")))
+          (write-file path (plant source (at mutant 1) (at mutant 2)))
+          (compile-leaf root dir path target "layout")
+          (abi-killed (at mutant 0) (xa-try (lambda () (check-pins dir cc))) (at mutant 3))))
+      (list (vec "AudioBuffer header gap" "(num_channels u32) (data_byte_size u32)"
+                 "(num_channels u32) (padding u32) (data_byte_size u32)" "adspaubuffer_OFF_data_byte_size expected 4, got 8")
+            (vec "missing event reserved field" " (reserved u8)" "" "missing C macro adspauevent_OFF_reserved"))))
+
+  ;; Build each source mutant in its own private folder, then compile, audit, link and run them in bounded pools.
+  (def kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((rows (mutations))
+          (folder (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0)))))
+          (obj (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0) "/host.o"))))
+          (bin (lambda ((m (vec str))) -> str (sh/path-join dir (cat "mutant-" (at m 0) "/oracle")))))
+      ;; Separate headers, MIR and executables keep every mutant independent of its neighbors.
+      (each (lambda ((m (vec str))) -> bool
+              (progn (sh/mkdir-p (folder m))
+                     (write-file (sh/path-join (folder m) "mutant.aln") (plant source (at m 1) (at m 2))) t)) rows)
+      (pool-check
+        (lambda ((m (vec str))) -> SubJob
+          (job (at m 0) (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
+                                               (sh/path-join root "build/alien-ir-verify") "--hidden")
+                                    target (sh/path-join (folder m) "mutant.aln") (obj m)
+                                    (append (list "--emit-header" (sh/path-join (folder m) "adsp_auv3_objc_leaf_s.h")
+                                                  "--emit-mir" (sh/path-join (folder m) "host.mir")) (minos target))) nil))
+        (lambda ((m (vec str)) (r Out)) -> i64
+          (need! (= (at r 0) 0) (cat "Mutant compile failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
+      (pool-check
+        (lambda ((m (vec str))) -> SubJob
+          (job (at m 0) (verify-obj-cmd root (list "--allow-fp-simd") target (sh/path-join (folder m) "host.mir") (obj m)
+                                      (minos target)) nil))
+        (lambda ((m (vec str)) (r Out)) -> i64
+          (need! (= (at r 0) 0) (cat "Mutant object audit failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
+      (pool-check
+        (lambda ((m (vec str))) -> SubJob (job (at m 0) (list cc driver (obj m) "-o" (bin m)) nil))
+        (lambda ((m (vec str)) (r Out)) -> i64
+          (need! (= (at r 0) 0) (cat "Mutant link failed " (at m 0) "\n" (at r 1) (at r 2)))) rows)
+      (let ((done (pool-by-label "AUv3 mutant runs"
+                    (map-l (lambda ((m (vec str))) -> Job (cons (at m 0) (list (bin m)))) rows) nil)))
+        (kill-count
+          (lambda ((m (vec str))) -> bool
+            (let ((result (result-of done (at m 0))))
+              (need! (and (= (at result 0) 42) (s/starts-with (at result 1) (vec-get-or m 3 "MISMATCH ")))
+                     (cat "Mutant failed to produce a semantic mismatch " (at m 0) "\n" (at result 1) (at result 2)))
+              (print (cat "[KILLED] " (at m 0) " (" (s/trim (at result 1)) ")")) t)) rows)))))
