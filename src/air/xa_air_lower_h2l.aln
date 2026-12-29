@@ -2490,9 +2490,13 @@
           (> (xa-air-v-op-arg1 lim) 0) (< (xa-air-v-op-arg1 lim) 72057594037927936))
      (cat "i:" (number-to-string (xa-air-v-op-arg1 lim))))
     (t nil)))
+;; Resolve exactly the single-result definitions in the original CFG, without building a second SSA index.
+(def xa-air-r2-def (v defs)
+  (let ((ins (xa-air-opt-licm-def-inst v (car defs) (cdr defs))))
+    (if (and (not (null ins)) (null (cdr (xa-air-inst-dsts ins)))) ins nil)))
 ;; Extract `(base . k)` for `i64` `v = (l.add base (i k))` or `(l.add (i k) base)` with `0 <= k <= 64`, else `(v . 0)`.
 (def- xa-air-r2-base-off (v def-m)
-  (let ((ins (get def-m v)))
+  (let ((ins (xa-air-r2-def v def-m)))
     (if (and (xa-air-r3mb-i64-def-p ins) (equal (str (xa-air-inst-op ins)) "l.add"))
       (let ((as (xa-air-inst-args ins)))
         (cond
@@ -2508,7 +2512,7 @@
       (cons v 0))))
 ;; True when `i64` `base = (l.shl x (i s))` (`3 <= s <= 10`) with bounded signed `x in [-2^32, 2^32]` (exact mod-8 multiple, no 64b wrap).
 (def xa-air-r2-m8-base-p (base rm def-m) -> bool
-  (let ((bi (get def-m base)))
+  (let ((bi (xa-air-r2-def base def-m)))
     (if (or (not (xa-air-r3mb-i64-def-p bi)) (not (equal (str (xa-air-inst-op bi)) "l.shl"))) nil
       (let ((as (xa-air-inst-args bi)))
         (if (not (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 0 as)) 'var)
@@ -2548,7 +2552,7 @@
             (if (equal tnm fnm) st
               (let* ((is-t (equal tnm bname))
                      (is-f (and (equal fnm bname) (let ((ba (vec-ref pblk 6))) (not (and (pairp ba) (or (pairp (car ba)) (pairp (cdr ba))) (xa-air-has-disp-p ba))))))
-                     (cins (if (or is-t is-f) (get def-m (xa-air-v-op-arg1 (nth 0 tas))) nil))
+                     (cins (if (or is-t is-f) (xa-air-r2-def (xa-air-v-op-arg1 (nth 0 tas)) def-m) nil))
                      (cop (if (null cins) "" (str (xa-air-inst-op cins))))
                      (cas (if (null cins) nil (xa-air-inst-args cins))))
                 (cond
@@ -2595,7 +2599,7 @@
              ((and (not (null lk)) (eq (xa-air-v-op-tag a) 'var))
               (let* ((vx (xa-air-v-op-arg1 a)))
                 (if (has um (cat vx ":" lk)) 1
-                  (let* ((ai (get def-m vx))
+                  (let* ((ai (xa-air-r2-def vx def-m))
                          (ge-false (and (xa-air-r3mb-i64-def-p ai) (equal (str (xa-air-inst-op ai)) "l.add")
                                         (fx= (xa-list-len (xa-air-inst-args ai)) 2)
                                         (let ((x0 (nth 0 (xa-air-inst-args ai))) (x1 (nth 1 (xa-air-inst-args ai))))
@@ -2661,7 +2665,7 @@
                 (and (eq (xa-air-v-op-tag (nth 2 tas)) 'blk-ref) (equal (str (xa-air-v-op-arg1 (nth 2 tas))) bnm)))
           nil
           (let* ((eargs (nth 2 (nth 1 tas)))
-                 (ci (get def-m (xa-air-v-op-arg1 (nth 0 tas))))
+                 (ci (xa-air-r2-def (xa-air-v-op-arg1 (nth 0 tas)) def-m))
                  (cas (if (and (not (null ci)) (equal (str (xa-air-inst-op ci)) "l.ult")) (xa-air-inst-args ci) nil)))
             (if (and (pairp eargs) (null (cdr eargs)) (fx= (xa-list-len cas) 2)
                      (equal (car eargs) (nth 0 cas)) (not (null (xa-air-r2-ult-key (nth 1 cas) len-m))))
@@ -2736,11 +2740,11 @@
         (let* ((blkidx (xa-air-fn-blkidx fn)) (vt (xa-air-fn-valtbl fn))
                (pri (xa-air-opt-blks-pri-v blocks blkidx))
                (len-m (xa-air-bp-objlen-def-blk blocks 0 nb vt (map)))
-               (sc (xa-air-r1-scan-blks blocks 0 nb (map) (map) (map) (map)))
+               (defs (cons vt blocks))
                (pcit (xa-air-opt-l-dp-pc-it-v blocks nb blkidx t))
                (wr (if (and (not (xa-stage0-p)) (xa-dense-alloc-ok-p nb))
-                     (xa-air-r2-dom-walk-v (nth 1 pri) blocks (nth 2 pri) (car pcit) (nth 0 pri) (cdr pcit) len-m (nth 0 sc) vt (xa-air-mk-vec-fill nb nil) (map) nil)
-                     (xa-air-r2-dom-walk-m (nth 1 pri) blocks (nth 2 pri) (car pcit) (nth 0 pri) (cdr pcit) len-m (nth 0 sc) vt (map) (map) nil))))
+                     (xa-air-r2-dom-walk-v (nth 1 pri) blocks (nth 2 pri) (car pcit) (nth 0 pri) (cdr pcit) len-m defs vt (xa-air-mk-vec-fill nb nil) (map) nil)
+                     (xa-air-r2-dom-walk-m (nth 1 pri) blocks (nth 2 pri) (car pcit) (nth 0 pri) (cdr pcit) len-m defs vt (map) (map) nil))))
           (if (not (cdr wr)) fn
             (let ((nblks (xa-air-r2-apply-edits blocks 0 nb (car wr) nil)))
               (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn nblks)))))))))

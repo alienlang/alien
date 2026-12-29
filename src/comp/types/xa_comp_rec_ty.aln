@@ -2695,7 +2695,7 @@
 ;; Factor `(l.add/l.sub (l.mul p (l.shl b 3)) (l.shl c 3))` IN PLACE into `(l.shl (l.add/l.sub (l.mul p b) c) 3)`
 ;; whenever every use of the destination is `(l.sar v 3)`. Unconditionally bit-exact mod 2^64, keeps `b`/`c` live
 ;; ranges local (zero added register pressure across blocks!), and eliminates both inner `l.shl 3`s.
-(def- xa-air-r1-try-fma-shl3 (op as ds ins pfx (blocks vec) ctx vt taken acc)
+(def- xa-air-r1-try-fma-shl3 (op as ds ins (i i64) (b i64) (blocks vec) ctx vt taken acc chg)
   (if (not (and (or (equal op "l.add") (equal op "l.sub")) (fx= (xa-list-len as) 2)
                 (pairp ds) (null (cdr ds)) (null (xa-air-inst-facts ins)))) nil
     (let* ((def-m (vec-ref ctx 0)) (ucnt (vec-ref ctx 7)) (v (xa-air-v-dst-name (car ds)))
@@ -2706,36 +2706,38 @@
            (m (if (not (null c1)) m0 m1))
            (c (if (not (null c1)) c1 c0)))
       (if (or (null c) (not (xa-air-r1-all-sar3-blks blocks 0 (vec-ref ctx 6) v (vec-ref ctx 8)))) nil
-        (let* ((tm (xa-air-opt-loop-fresh-blk pfx "_fm" 0 vt taken)) (t1 (put taken tm t))
+        (let* ((pfx (cat "_r1f_" (number-to-string b) "_" (number-to-string i)))
+               (tm (xa-air-opt-loop-fresh-blk pfx "_fm" 0 vt taken)) (t1 (put taken tm t))
                (ta (xa-air-opt-loop-fresh-blk pfx "_fa" 0 vt t1)) (t2 (put t1 ta t))
                (im (xa-air-mk-i2 tm "i64" "l.mul" (car m) (cdr m)))
                (ia (xa-air-mk-i2 ta "i64" op (xa-air-vop tm) c))
                (is (xa-air-mki2 ds "l.shl" (xa-air-vop ta) (xa-air-iop 3) (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))))
-          (list (cons is (cons ia (cons im acc))) t2))))))
+          (list (cons is (cons ia (cons im (if chg acc (xa-air-opt-gvn-prefix (xa-air-blk-insts (vec-ref blocks b)) 0 i nil))))) t2))))))
 
-;; Rewrite instructions of one block for R1-A (`sar3`, `fma-shl3`, `cmp-shl3`, `loadx/storex` disp fold).
+;; Rewrite R1-A candidates, collecting the prefix only if an instruction actually changes.
 (def- xa-air-r1-rw-insts ((insts vec) (i i64) (n i64) (b i64) (blocks vec) ctx vt taken sub-m acc chg)
   (if (fx>= i n) (list (if chg (xa-air-list-to-vec (reverse acc)) insts) taken sub-m chg)
     (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (ol (len op)))
       (if (or (fx< ol 4) (not (fx= (byte op 0) 108)) (not (fx= (byte op 1) 46)))
-        (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg)
+        (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg)
         (case (byte op 2)
           ((108 115 97 101 110 103)
            (let* ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins))
                   (is-mx (or (and (fx= ol 7) (equal op "l.loadx")) (and (fx= ol 8) (equal op "l.storex"))))
                   (md (if is-mx (xa-air-r1-try-memdisp ins op as b ctx) nil)))
              (cond
-               ((not (null md)) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons md acc) t))
+               ((not (null md)) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons md (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t))
                ((and (fx= ol 5) (or (equal op "l.add") (equal op "l.sub")) (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cddr as)))
-                (let ((fma (xa-air-r1-try-fma-shl3 op as ds ins (cat "_r1f_" (number-to-string b) "_" (number-to-string i)) blocks ctx vt taken acc)))
-                  (if (null fma) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg)
+                (let ((fma (xa-air-r1-try-fma-shl3 op as ds ins i b blocks ctx vt taken acc chg)))
+                  (if (null fma) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg)
                     (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt (nth 1 fma) sub-m (nth 0 fma) t))))
                ((and (fx= ol 5) (equal op "l.sar") (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cddr as))
                      (let ((ty0 (xa-air-v-param-type (car ds)))) (if (stringp ty0) (equal ty0 "i64") (equal (str ty0) "i64")))
                      (eq (xa-air-v-op-tag (cadr as)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr as)) 3))
                 (let ((plan (xa-air-r1-plan3 (car as) b i (xa-air-v-dst-name (car ds)) ctx)))
-                  (if (null plan) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg)
-                    (let* ((em (xa-air-r1-emit-top plan ds ins (cat "_r1s_" (number-to-string b) "_" (number-to-string i)) vt taken acc))
+                  (if (null plan) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg)
+                    (let* ((em (xa-air-r1-emit-top plan ds ins (cat "_r1s_" (number-to-string b) "_" (number-to-string i)) vt taken
+                                 (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                            (sm1 (if (eq (car plan) 'var) (put sub-m (xa-air-v-dst-name (car ds)) (xa-air-vop (nth 1 plan))) sub-m)))
                       (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt (nth 1 em) sm1 (nth 0 em) t)))))
                ((and (fx= ol 5) (equal op "l.shl") (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cddr as))
@@ -2747,8 +2749,8 @@
                                     (eq (xa-air-v-op-tag (cadr das)) 'imm-i) (equal (xa-air-v-op-arg1 (cadr das)) 3))
                              (xa-air-v-op-arg1 (car das)) nil)))
                   (if (and (not (null xv)) (has m8-m xv))
-                    (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken (put sub-m (xa-air-v-dst-name (car ds)) (xa-air-vop xv)) acc t)
-                    (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg))))
+                    (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken (put sub-m (xa-air-v-dst-name (car ds)) (xa-air-vop xv)) (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil)) t)
+                    (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg))))
                ((and (fx= ol 4) (xa-air-s3-cmp-op-p op) (pairp ds) (null (cdr ds)) (pairp as) (pairp (cdr as)) (null (cddr as)))
                 (let* ((a0 (car as)) (a1 (cadr as)) (def-m (vec-ref ctx 0)) (sw-m (vec-ref ctx 1)) (m8-m (vec-ref ctx 2))
                        (s3e-m (vec-ref ctx 3)) (idom (vec-ref ctx 4)) (nb (vec-ref ctx 6)) (ffi-p (vec-ref ctx 13))
@@ -2766,18 +2768,21 @@
                                ((and (not (null s1)) (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a0)) (fx= (fxand (xa-air-v-op-arg1 a0) 7) 0))
                                 (xa-air-mki2 ds op (xa-air-iop (fxshr (xa-air-v-op-arg1 a0) 3)) (xa-air-vop s1) (xa-air-inst-facts ins) (xa-air-inst-src ins) nil))
                                (t nil))))
-                  (if (null nins) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg)
-                    (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons nins acc) t))))
-               (t (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg)))))
-          (else (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons ins acc) chg)))))))
+                  (if (null nins) (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg)
+                    (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (cons nins (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))) t))))
+               (t (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg)))))
+          (else (xa-air-r1-rw-insts insts (fx+ i 1) n b blocks ctx vt taken sub-m (if chg (cons ins acc) nil) chg)))))))
 
-;; Rewrite all blocks `blocks[b..nb)` applying R1 SAR3/SHL3 simplifications and tracking SSA substitutions.
+;; Apply SAR3/SHL3 rewrites, retaining the original block vector until the first edit.
 (def- xa-air-r1-rw-blks ((blocks vec) (b i64) (nb i64) ctx vt taken sub-m acc chg)
-  (if (fx>= b nb) (list (xa-air-list-to-vec (reverse acc)) sub-m chg)
+  (if (fx>= b nb) (list (if chg (xa-air-list-to-vec (reverse acc)) blocks) sub-m chg)
     (let* ((blk (vec-ref blocks b)) (insts (xa-air-blk-insts blk))
            (r (xa-air-r1-rw-insts insts 0 (vec-len insts) b blocks ctx vt taken sub-m nil nil))
-           (nblk (if (nth 3 r) (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) blk)))
-      (xa-air-r1-rw-blks blocks (fx+ b 1) nb ctx vt (nth 1 r) (nth 2 r) (cons nblk acc) (or chg (nth 3 r))))))
+           (edit (nth 3 r))
+           (nacc (cond (edit (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))
+                              (if chg acc (xa-air-opt-gvn-prefix blocks 0 b nil))))
+                       (chg (cons blk acc)) (t nil))))
+      (xa-air-r1-rw-blks blocks (fx+ b 1) nb ctx vt (nth 1 r) (nth 2 r) nacc (or chg edit)))))
 
 ;; Single-pass prescan returning bitmask: 1=`l.sar _ 3`, 2=`l.shl _ 3`, 4=`l.loadx`/`l.storex` (early-exits at 7).
 (def- xa-air-r1-prescan ((blocks vec) (b i64) (nb i64) insts (i i64) (n i64) (fl i64)) -> i64

@@ -50,6 +50,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the limits and says what to do until this is repaired.
 - **ACR `try-spawn`:** The `__acr_rt_try_spawn` hook returns `nil` at the live actor limit so a caller can decline
   work without unwinding. It needs only `!actors`; ordinary `spawn` still raises at the limit.
+- `-O2` AIR-L upper-bound analysis indexes its transfer instructions once and only revisits functions that can
+  contribute facts. Return-fact stamping avoids work on non-call instructions, and dominator cleanup uses the
+  existing SSA definition index instead of rebuilding it. The optimization rules are unchanged.
 - **`make compiler-fast` links again:** `alien-link` wrote every ELF file from one string, so it stopped with `String length
   limit exceeded` when the per-module compiler grew past 64 MiB. It now writes a larger image in blocks of 32 MiB. The
   compiler also expands all of its own macros on the host again. The packed runtime tables had sent its whole macro wave

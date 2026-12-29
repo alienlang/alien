@@ -1822,15 +1822,22 @@
       (list "(ent-sh3r s n8 tg m1 st0)" "(ent-swp s0 y5 xn st0)" "(ent-m0l s n4 tg xn hi3 m1)")
       (list "(str p0)" "(str p1)" "(str p2)") nil)))
 
-;; Direct AIR-L fixture pinning `'str` forwarding across `h.refine` in `step-ins`.
-(def- ipa-ub-hrefine-str-airl () -> str
+;; Pin `'str` forwarding across `h.refine`; a switch edge to entry with an unrelated index kills the upper bound.
+(def- ipa-ub-hrefine-str-airl ((backedge bool)) -> str
   (cat
     "(air-module m\n"
     "  (func leaf ((s val ((kind u8-vec))) (v val (fix))) -> (val)\n"
-    "    (attrs (\"ipa-owner\" \"ent\") loop-opt)\n"
-    "    (block entry ((s val ((kind u8-vec))) (v val (fix))) (ret v)))\n"
+    (if backedge "    (attrs (effects div) (\"ipa-owner\" \"ent\") loop-opt)\n"
+      "    (attrs (\"ipa-owner\" \"ent\") loop-opt)\n")
+    "    (block entry ((s val ((kind u8-vec))) (v val (fix)))"
+    (if backedge
+      (cat "\n      (= (vb i64) (l.val.bits v))\n"
+           "      (= (bad val) (h.const (i 99)) (facts fix))\n"
+           "      (switch vb ((i 8) (entry s bad)) (default done)))\n"
+           "    (block done () (ret v)))\n")
+      " (ret v)))\n")
     "  (func ent ((s val ((kind u8-vec))) (x val (fix)) (w val)) -> (val)\n"
-    "    (attrs (effects read) loop-opt)\n"
+    (if backedge "    (attrs (effects read div) loop-opt)\n" "    (attrs (effects read) loop-opt)\n")
     "    (block entry ((s val ((kind u8-vec))) (x val (fix)) (w val))\n"
     "      (= (wb i64) (l.val.bits w)) (= (wt i64) (l.and wb (i 7)))\n"
     "      (= (is2 b1) (l.eq wt (i 2))) (br is2 bstr bout))\n"
@@ -1848,7 +1855,37 @@
     "    (block bcall () (tailcall (sym leaf) s mv))\n"
     "    (block bout () (ret x))))\n"))
 
-;; Verify all 5 ipa-ub soundness/pin suites (soundness, pins, guard pins, edge pins, extra pins + h.refine 'str).
+;; Known-length and known-range return values must be stamped even when no argument facts are available.
+(def- ipa-known-returns-airl () -> str
+  (cat
+    "(air-module ipa_returns\n"
+    "  (func mk () -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div) (\"ipa-owner\" \"ent\") loop-opt)\n"
+    "    (block entry ()\n"
+    "      (= (n val) (h.const (i 3)) (facts fix))\n"
+    "      (= (z val) (h.const (i 0)) (facts fix))\n"
+    "      (= (a val) (call.rt (sym rt_b_u8_vec_make) n z) (facts (kind u8-vec)))\n"
+    "      (ret a)))\n"
+    "  (func k () -> (val)\n"
+    "    (attrs (\"ipa-owner\" \"ent\") loop-opt)\n"
+    "    (block entry ()\n"
+    "      (= (v val) (h.const (i 7)) (facts fix))\n"
+    "      (ret v)))\n"
+    "  (func ent () -> (val val)\n"
+    "    (attrs (effects read write alloc move hp trap div) loop-opt)\n"
+    "    (block entry ()\n"
+    "      (= (a val) (call (sym mk)) (facts (kind u8-vec)))\n"
+    "      (= (v val) (call (sym k)) (facts fix))\n"
+    "      (ret a v))))\n"))
+;; Run and verify standalone AIR-L, then inspect the exact bound facts in the printed IR.
+(def- check-ipa-airl-transfer ((comp str) (dir str) (name str) (fixture str) (accept (fn (str) bool)) (label str))
+  -> i64 (!io !fs !exec)
+  (let* ((src (join-path dir (cat name ".airl")))
+         (out (join-path dir (cat name "_out.airl")))
+         (_ (write-file src fixture))
+         (r (sh/exec-cmd (list comp "--call" "xa-air-dsb-opt-airl-file" "--arg" src "--arg" out) "")))
+    (ck (and (fx= (at r 0) 0) (funcall accept (read-file out))) label (at r 2))))
+;; Verify the IPA upper-bound soundness suites and the standalone transfer pins.
 (def- check-ipa-ub-all ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
   (let* ((f1 (ipa-ub-suite alien comp dir "ipa_ub_sound.aln" "ius" (ipa-ub-sound-src)
                "-77:-77:-77:308:-77:-77:616:462:693:539:700" "ipa-ub soundness"
@@ -1892,18 +1929,18 @@
                (has-ok (("mid-m2h" "\"1:0:8:300\"") ("leaf-m2h" "\"1:0:8:0\"")
                         ("mid-l30" "\"1:0:8:300\"") ("leaf-l30" "\"1:0:8:0\""))
                        "AIR-L: 2-hop 'm (gm30) and interproc 'l (l30) preserve ipa-ub")))
-         (hr-in (join-path dir "ipa_ub_hrefine_str.airl"))
-         (hr-out (join-path dir "ipa_ub_hrefine_str_out.airl"))
-         (_ (write-file hr-in (ipa-ub-hrefine-str-airl)))
-         (rh (sh/exec-cmd
-               (list comp "--call" "xa-air-dsb-opt-airl-file"
-                     "--arg" hr-in "--arg" hr-out) ""))
-         (hr-ir (if (fx= (at rh 0) 0) (read-file hr-out) ""))
-         (fh (ck (and (fx= (at rh 0) 0)
-                      (air-fn-hdr-has-p hr-ir "leaf" "\"1:0:1:300\""))
-                 "AIR-L: h.refine forwards 'str tag to +6 length load"
-                 (at rh 2))))
-    (sum-fails f1 f2 f3 f4 f5 fh)))
+         (fh (check-ipa-airl-transfer comp dir "ipa_ub_hrefine_str" (ipa-ub-hrefine-str-airl nil)
+               (lambda ((ir str)) (air-fn-hdr-has-p ir "leaf" "\"1:0:1:300\""))
+               "AIR-L: h.refine forwards 'str tag to +6 length load"))
+         (fb (check-ipa-airl-transfer comp dir "ipa_ub_entry_switch" (ipa-ub-hrefine-str-airl t)
+               (lambda ((ir str)) (air-fn-no-ub-p ir "leaf"))
+               "AIR-L: switch backedge to entry kills the caller's upper bound"))
+         (fr (check-ipa-airl-transfer comp dir "ipa_known_returns" (ipa-known-returns-airl)
+               (lambda ((ir str))
+                 (and (s/contains ir "(call (sym mk)) (facts (len-is 3) (kind u8-vec))")
+                      (s/contains ir "(call (sym k)) (facts (range 7 7) fix)")))
+               "AIR-L: direct call results retain exact length and range facts")))
+    (sum-fails f1 f2 f3 f4 f5 fh fb fr)))
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)

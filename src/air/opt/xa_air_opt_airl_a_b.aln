@@ -785,29 +785,60 @@
            (ok (and (not (null pi)) (fx= (map-len (nth 3 pi)) 0) (not (null p0)) (xa-air-dp-vec-kind-p (xa-air-v-param-facts p0))
                     (xa-air-ipa-lr-lpres-fp (nth 0 pi) (nth 1 pi) blks (xa-air-fn-blkidx fn) nm (xa-air-v-param-name p0) (map) 8))))
       (xa-air-ipa-lr-lpres (cdr fns) pris (if ok (put acc nm 0) acc)))))
-;; Stamp converged `(len-is K)` and `(range lo hi)` onto direct `call`/`call.u` dsts returning known-length/range values.
+;; Only these opcodes can transfer a dynamic UB fact or merge an outgoing call site. Other instructions may
+;; still introduce static facts via their destination, so check the completed scan tables before omitting them.
+(def- xa-air-ipa-ub-keep-step-p (ins bnd sub-m) -> bool
+  (let ((op (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
+    (or (equal op "call") (equal op "call.u") (equal op "l.shl") (equal op "l.add") (equal op "l.sub")
+        (equal op "l.load") (equal op "h.refine") (equal op "l.select") (equal op "l.val.bits") (equal op "l.fix.word")
+        (let ((ds (xa-air-inst-dsts ins)))
+          (and (pairp ds) (null (cdr ds))
+               (let* ((d (xa-air-v-dst-name (car ds))) (bd (get bnd d)))
+                 (or (and (pairp bd) (eq (nth 3 bd) 'tag))
+                     (has sub-m (cons 'nn d)) (has sub-m (cons 'cm30 d)))))))))
+;; Build a stable subsequence of the block's upper-bound transfer instructions (original instructions, no copies).
+(def- xa-air-ipa-ub-step-iv ((iv vec) (i i64) (n i64) bnd sub-m acc)
+  (if (fx< i 0) (if (fx= (xa-list-len acc) n) iv (xa-air-list-to-vec acc))
+    (let ((ins (vec-ref iv i)))
+      (xa-air-ipa-ub-step-iv iv (fx- i 1) n bnd sub-m
+        (if (xa-air-ipa-ub-keep-step-p ins bnd sub-m) (cons ins acc) acc)))))
+;; Index each block's transfer stream once for the repeated upper-bound fixpoint rounds.
+(def xa-air-ipa-ub-step-blks ((blks vec) (b i64) (sc vec) acc)
+  (if (fx< b 0) (xa-air-list-to-vec acc)
+    (let* ((iv (xa-air-blk-insts (vec-ref blks b))) (n (vec-len iv)))
+      (xa-air-ipa-ub-step-blks blks (fx- b 1) sc
+        (cons (xa-air-ipa-ub-step-iv iv (fx- n 1) n (vec-ref sc 3) (vec-ref sc 5) nil) acc)))))
+;; Recognize the same entry edges as `xa-air-ipa-ub-b0-ops`, including switch arms and symbolic labels.
+(def xa-air-ipa-ub-b0-edge-p (ops b0n) -> bool
+  (if (null ops) nil
+    (let* ((o (car ops)) (tag (xa-air-v-op-tag o)))
+      (cond ((and (eq tag 'blk-ref) (equal (str (xa-air-v-op-arg1 o)) b0n)) t)
+            ((eq tag 'sw-arm) (xa-air-ipa-ub-b0-edge-p (cons (nth 2 o) (cdr ops)) b0n))
+            (t (xa-air-ipa-ub-b0-edge-p (cdr ops) b0n))))))
+;; Stamp one single-result direct call. Misses keep the original instruction, without allocating a result pair.
+(def- xa-air-ipa-lr-stamp-call (ins rlen rrng)
+  (let ((args (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins)))
+    (if (not (and (pairp ds) (null (cdr ds)) (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))) ins
+      (let* ((tgt (str (xa-air-v-op-arg1 (car args)))) (fs0 (xa-air-inst-facts ins))
+             (lv (get rlen tgt)) (rv (get rrng tgt))
+             (add-l (and (eq (xa-air-v-op-tag lv) 'len) (xa-air-dp-vec-kind-p fs0) (null (xa-air-dp-len-is-fact fs0))))
+             (fs1 (if add-l (cons (list "len-is" (cdr lv)) fs0) fs0))
+             (rr (if (and (pairp rv) (xa-air-v-has-fact-p fs1 "fix"))
+                   (let ((rlo (if (null (car rv)) -1152921504606846976 (car rv)))
+                         (rhi (if (null (cdr rv)) 1152921504606846975 (cdr rv))))
+                     (if (and (<= rlo rhi) (or (> rlo -1152921504606846976) (< rhi 1152921504606846975)))
+                       (xa-air-ipa-lr-add-rng fs1 rlo rhi) nil)) nil)))
+        (if (or add-l (and (pairp rr) (cdr rr)))
+          (xa-air-mk-inst ds (xa-air-inst-op ins) args (if (pairp rr) (car rr) fs1)
+            (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins)))))
+;; Scan once, materializing an instruction vector only after a direct call gains a fact.
 (def xa-air-ipa-lr-stamp-insts (insts (i i64) (n i64) rlen rrng acc chg)
   (if (fx>= i n) (cons (if chg (xa-air-list-to-vec (reverse acc)) insts) chg)
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins))
-           (dsts (xa-air-inst-dsts ins)) (fs0 (xa-air-inst-facts ins))
-           (is-dc (and (pairp dsts) (null (cdr dsts)) (or (equal op "call") (equal op "call.u"))
-                       (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
-           (tgt (if is-dc (str (xa-air-v-op-arg1 (car args))) nil))
-           (lv (if (and is-dc (xa-air-dp-vec-kind-p fs0) (null (xa-air-dp-len-is-fact fs0))) (get rlen tgt) nil))
-           (add-l (eq (xa-air-v-op-tag lv) 'len))
-           (fs1 (if add-l (cons (list "len-is" (cdr lv)) fs0) fs0))
-           (rv (if (and is-dc (xa-air-v-has-fact-p fs1 "fix")) (get rrng tgt) nil))
-           (rr (if (pairp rv)
-                 (let ((rlo (if (null (car rv)) -1152921504606846976 (car rv)))
-                       (rhi (if (null (cdr rv)) 1152921504606846975 (cdr rv))))
-                   (if (and (<= rlo rhi) (or (> rlo -1152921504606846976) (< rhi 1152921504606846975)))
-                     (xa-air-ipa-lr-add-rng fs1 rlo rhi)
-                     (cons fs1 nil)))
-                 (cons fs1 nil)))
-           (ichg (or add-l (cdr rr)))
-           (nins (if ichg (xa-air-mk-inst dsts (xa-air-inst-op ins) args (car rr)
-                            (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins))
-           (nacc (cond (chg (cons nins acc)) (ichg (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
+    (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins))
+           (ni (if (or (eq op 'call) (eq op 'call.u) (equal op "call") (equal op "call.u"))
+                 (xa-air-ipa-lr-stamp-call ins rlen rrng) ins))
+           (ichg (not (eq ni ins)))
+           (nacc (cond (chg (cons ni acc)) (ichg (cons ni (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
       (xa-air-ipa-lr-stamp-insts insts (fx+ i 1) n rlen rrng nacc (or chg ichg)))))
 ;; Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive).
 (def- xa-air-shake-ops-data (ops m)
