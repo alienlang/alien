@@ -194,6 +194,7 @@ tests/ml_mobile/runtime/rt_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_tests.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_boundaries.aln metal_host,fmt,size
+tests/ml_mobile/runtime/rt_metal_host_edges.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_probes.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_scenarios.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_whitebox.aln metal_host,fmt,size
