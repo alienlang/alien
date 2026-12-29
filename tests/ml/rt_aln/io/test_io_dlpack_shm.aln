@@ -305,6 +305,122 @@
     (ffi-free-buf mt 128)
     t))
 
+;; Count DLPack ledger entries from p, so a refusal can prove that it linked nothing.
+(def- ledger-entries ((p int)) -> i64 !ffi
+  (if (= p 0) 0 (fx+ 1 (ledger-entries (ffi-read-ptr p 0)))))
+
+;; Count the entries in the DLPack ledger anchored at +192 in the RtState header.
+(def- dl-ledger-count ((st rt/RtState)) -> i64 !ffi
+  (ledger-entries (ffi-read-ptr (rt/rtstate-raw st) 192)))
+
+;; Adopting a bad address must fail with the exact error and change no ownership: the
+;; producer keeps its descriptor (no deleter call) and the ledger gains no entry.
+(def- dl-addr-refused! ((st rt/RtState) (mt int) (counter int) (msg str) (what str)) -> bool !ffi
+  (let* ((before (dl-ledger-count st)) (calls (ffi-read-i64 counter 0))
+         (r (dl/dlpack-import-native! st mt 8 t)))
+    (check! (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")
+                 (equal (rt/rterr-msg (cdr r)) msg)) what)
+    (check! (= (ffi-read-i64 counter 0) calls) (cat what ": refusal called the producer deleter"))
+    (check! (fx= (dl-ledger-count st) before) (cat what ": refusal leaked a ledger entry"))))
+
+;; A slot holds addresses below 2^60, so import refuses higher ones by name and spans that reach 2^60 with the
+;; general text. Nothing here dereferences an unmapped address.
+(def- dl-addr-cases! ((st rt/RtState)) -> bool !ffi
+  (let* ((mt (ffi-alloc-buf 112)) (shape (ffi-ptr-add mt 80)) (stride (ffi-ptr-add mt 88))
+         (counter (ffi-ptr-add mt 96)) (ledger0 (dl-ledger-count st))
+         (exceeds "tensor address exceeds 60 bits") (span "invalid DLPack data span or alignment"))
+    (ffi-memset mt 0 112)
+    (ffi-write-i32 mt 8 1)
+    (ffi-write-i32 mt 16 1)
+    (ffi-write-u8 mt 20 2)
+    (ffi-write-u8 mt 21 32)
+    (ffi-write-u16 mt 22 1)
+    (ffi-write-ptr mt 24 shape)
+    (ffi-write-ptr mt 32 stride)
+    (ffi-write-ptr mt 48 counter)
+    (ffi-write-ptr mt 56 (ffi-callback count-deleter ((mt c-ptr)) -> void))
+    (ffi-write-i64 shape 0 2)
+    (ffi-write-i64 stride 0 1)
+    ;; 0xb400007a19200678, an ARM64 TBI tagged address, aligned for f32 with n = 2.
+    (ffi-write-ptr mt 0 12970367451234567800)
+    (dl-addr-refused! st mt counter exceeds "tagged ARM64 address refused")
+    ;; 2^60 - 4 with 8 bytes crosses 2^60, where a fixnum end address would wrap negative.
+    (ffi-write-ptr mt 0 1152921504606846972)
+    (dl-addr-refused! st mt counter span "span crossing 2^60 refused")
+    ;; The ceiling itself is exclusive: 2^60 - 8 with 8 bytes ends at 2^60 and also fails.
+    (ffi-write-ptr mt 0 1152921504606846968)
+    (dl-addr-refused! st mt counter span "span ending at 2^60 refused")
+    ;; The first address that a slot can't hold, and a misaligned one above it: the address comes first.
+    (ffi-write-ptr mt 0 1152921504606846976)
+    (dl-addr-refused! st mt counter exceeds "address 2^60 refused")
+    (ffi-write-ptr mt 0 1152921504606846977)
+    (dl-addr-refused! st mt counter exceeds "misaligned address above 2^60 refused")
+    ;; 2^64 - 8 with 8 bytes ends at the top of the address space, not at a usable span.
+    (ffi-write-ptr mt 0 18446744073709551608)
+    (dl-addr-refused! st mt counter exceeds "span ending at 2^64 refused")
+    ;; The offset counts too: a low base plus 2^60 - 4100 crosses, and plus 2^60 - 4096 starts there.
+    (ffi-write-ptr mt 0 4096)
+    (ffi-write-i64 mt 40 1152921504606842876)
+    (dl-addr-refused! st mt counter span "byte offset pushing a span across 2^60 refused")
+    (ffi-write-i64 mt 40 1152921504606842880)
+    (dl-addr-refused! st mt counter exceeds "byte offset pushing an address to 2^60 refused")
+    ;; An offset of 2^64 - 4092 passes 2^64 as well. A 64-bit sum would wrap to the aligned address 4.
+    (ffi-write-i64 mt 40 -4092)
+    (dl-addr-refused! st mt counter exceeds "byte offset pushing an address past 2^64 refused")
+    ;; A NULL base stays invalid even when the byte offset points somewhere aligned.
+    (ffi-write-ptr mt 0 0)
+    (ffi-write-i64 mt 40 4096)
+    (dl-addr-refused! st mt counter span "NULL base with a byte offset refused")
+    ;; Below the ceiling, a misaligned address keeps the alignment diagnostic.
+    (ffi-write-ptr mt 0 4097)
+    (ffi-write-i64 mt 40 0)
+    (dl-addr-refused! st mt counter span "misaligned address below 2^60 refused")
+    ;; The highest aligned f32 pair below the ceiling still imports. Import only records
+    ;; the address, so this pins the boundary without touching unmapped memory.
+    (ffi-write-ptr mt 0 1152921504606846964)
+    (let ((slot (value! (dl/dlpack-import-native! st mt 8 nil) "borrow span just below 2^60")))
+      (check! (and (= (rt/tensorslot-host-ptr slot) 1152921504606846964) (= (rt/tensorslot-nbytes slot) 8)
+                   (fx= (dl-ledger-count st) (fx+ ledger0 1))) "span just below 2^60 accepted exactly")
+      (value! (dl/dlpack-release! st (rt/tensorslot-handle slot)) "release span just below 2^60"))
+    ;; One byte at 2^60 - 2 ends at 2^60 - 1, the last end that fits.
+    (ffi-write-u8 mt 20 1)
+    (ffi-write-u8 mt 21 8)
+    (ffi-write-i64 shape 0 1)
+    (ffi-write-ptr mt 0 1152921504606846974)
+    (let ((slot (value! (dl/dlpack-import-native! st mt 8 nil) "borrow the last byte below 2^60 - 1")))
+      (check! (= (rt/tensorslot-host-ptr slot) 1152921504606846974) "last byte accepted exactly")
+      (value! (dl/dlpack-release! st (rt/tensorslot-handle slot)) "release the last byte"))
+    (ffi-write-ptr mt 0 1152921504606846975)
+    (dl-addr-refused! st mt counter span "one byte ending at 2^60 refused")
+    (ffi-write-u8 mt 20 2)
+    (ffi-write-u8 mt 21 32)
+    (check! (and (fx= (dl-ledger-count st) ledger0) (= (ffi-read-i64 counter 0) 0))
+            "accepted boundary view leaves no ledger entry and calls no deleter")
+    ;; An empty tensor reads neither field, so NULL plus an offset binds address 0.
+    (ffi-write-i64 shape 0 0)
+    (ffi-write-ptr mt 0 0)
+    (ffi-write-i64 mt 40 4096)
+    (let ((slot (value! (dl/dlpack-import-native! st mt 8 nil) "borrow empty NULL descriptor")))
+      (check! (and (= (rt/tensorslot-host-ptr slot) 0) (= (rt/tensorslot-numel slot) 0)
+                   (= (rt/tensorslot-nbytes slot) 0) (= (rt/tensorslot-dtype slot) (rt/DT-F32))
+                   (equal (rt/tensorslot-shape slot) (list 0)) (rt/tensorslot-borrowed slot)
+                   (fx= (dl-ledger-count st) (fx+ ledger0 1))) "empty NULL view binds address 0")
+      (value! (dl/dlpack-release! st (rt/tensorslot-handle slot)) "release empty NULL view"))
+    (check! (and (fx= (dl-ledger-count st) ledger0) (= (ffi-read-i64 counter 0) 0))
+            "empty borrowed view leaves no ledger entry and calls no deleter")
+    ;; A tagged empty tensor also binds 0; adopting it still transfers the deleter on success.
+    (ffi-write-ptr mt 0 12970367451234567800)
+    (ffi-write-i64 mt 40 0)
+    (let ((slot (value! (dl/dlpack-import-native! st mt 8 t) "adopt empty tagged descriptor")))
+      (check! (and (= (rt/tensorslot-host-ptr slot) 0) (= (rt/tensorslot-numel slot) 0)
+                   (= (rt/tensorslot-nbytes slot) 0) (equal (rt/tensorslot-shape slot) (list 0))
+                   (fx= (dl-ledger-count st) (fx+ ledger0 1))) "empty tagged view binds address 0")
+      (value! (dl/dlpack-release! st (rt/tensorslot-handle slot)) "release empty tagged view"))
+    (check! (and (fx= (dl-ledger-count st) ledger0) (= (ffi-read-i64 counter 0) 1))
+            "adopted empty view calls the deleter exactly once and leaks nothing")
+    (ffi-free-buf mt 112)
+    t))
+
 ;; A foreign consumer owns the published descriptor and pins its producer until deletion.
 (def- dl-native-export-case! ((src rt/RtState) (dst rt/RtState) (version i64) (dims (list i64)) (n i64)) -> bool (!ffi !try)
   (let* ((slot (value! (rt/rt-tensor-alloc! src (rt/DT-U8) dims nil) "native export source"))
@@ -515,13 +631,14 @@
                                   (cons (rt/DT-BF16) 4) (cons (rt/DT-F16) 2) (cons (rt/DT-U8) 1)
                                   (cons (rt/DT-BOOL) 6)))
            (dl-version-cases! reg st)
+           (dl-addr-cases! st)
            (dl-native-cases! st)
            (dl-v10-errors! st)
            (dl-native-export-case! st peer 8 nil 1)
            (dl-native-export-case! st peer 10 (list 1152921504606846975 2 0) 0)
            (dl-native-export-case! st peer 10 (list 0 1152921504606846975 2) 0)
            (dl-bounds! reg st)
-           (print "PASS DLPack: 12 zero-copy round trips, both ABIs, zero extent overrides overflow, odd extent-one stride and export limit")
+           (print "PASS DLPack: 12 zero-copy round trips, both ABIs, zero extent overrides overflow, odd extent-one stride, 60-bit address refusals and export limit")
            (shm-cases! reg st peer name)
            (shm-bounds! reg st name)
            (print "PASS SHM: name boundaries ([, {, :), round trip, unlink, truncation, multichunk I/O and aggregate limit")
