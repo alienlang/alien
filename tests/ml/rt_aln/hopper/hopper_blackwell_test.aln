@@ -575,6 +575,227 @@
                 ctx (fa4-ptrs 6) (list 1 8 4 128 128 128) 1.0e-40 0 0))
     (check-eq "gap no launches" 0 (len (logs cell 'launch)))))
 
+;; Every field of the i-th tensor map the driver was asked to encode, in a fixed order.
+(def- tmap-fields ((cell any) (i any)) -> any (!actors !dyn)
+  (let ((m (nth 1 (nth i (logs cell 'tmap)))))
+    (map-list (lambda (k) (get m k))
+              '(dtype rank ptr gdim gstr box estr interleave swizzle l2 oob))))
+
+;; Tensor-map row widths and layout read back whole, pinning FP8 rows at 128 bytes and
+;; the F32 dQ map at 512 beside the BF16 rows the base forward already checks.
+(def- test-tensor-map-fields () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "fp8 launched" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-fp8-fwd
+                ctx (fa4-ptrs 5) (list 3 8 4 128 200 128) 0.125 2.0 0))
+    (check-eq "fp8 maps, 128-byte rows and full boxes"
+              '((0 3 1048576 (128 128 24) (128 16384) (128 128 1) (1 1 1) 0 3 2 0)
+                (0 3 2097152 (128 200 12) (128 25600) (128 128 1) (1 1 1) 0 3 2 0)
+                (0 3 3145728 (128 200 12) (128 25600) (128 128 1) (1 1 1) 0 3 2 0))
+              (map-list (lambda (i) (tmap-fields cell i)) '(0 1 2))))
+  (let ((cell (new-cell)))
+    (set-env cell "ALIEN_ML_FA4_CG2" "1")
+    (check-eq "forced fp8 cluster" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-fp8-fwd
+                (mock-ctx cell) (fa4-ptrs 5) (list 1 8 4 256 128 128) 0.125 2.0 0))
+    (check-eq "cluster launch" 1 (len (logs cell 'launch-ex)))
+    ;; The key box halves to 64 tokens, and only the value map drops to a 64-wide
+    ;; box with the weaker swizzle; short keys keep L2 promotion off.
+    (check-eq "fp8 cluster maps"
+              '((0 3 1048576 (128 256 8) (128 32768) (128 128 1) (1 1 1) 0 3 0 0)
+                (0 3 2097152 (128 128 4) (128 16384) (128 64 1) (1 1 1) 0 3 0 0)
+                (0 3 3145728 (128 128 4) (128 16384) (64 128 1) (1 1 1) 0 2 0 0))
+              (map-list (lambda (i) (tmap-fields cell i)) '(0 1 2))))
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "backward launched" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-bf16-bwd
+                ctx (fa4-ptrs 9) (list 3 8 4 256 320 128) 0.125 1 1))
+    (check-eq "four-dimensional bf16 and dQ maps, 256- and 512-byte rows"
+              '((9 4 1048576 (128 8 256 3) (256 2048 524288) (64 1 128 1) (1 1 1 1) 0 3 2 0)
+                (9 4 2097152 (128 4 320 3) (256 1024 327680) (64 1 128 1) (1 1 1 1) 0 3 2 0)
+                (7 4 7340032 (128 8 256 3) (512 4096 1048576) (32 1 128 1) (1 1 1 1) 0 3 0 0))
+              (map-list (lambda (i) (tmap-fields cell i)) '(0 1 4)))))
+
+;; Stride and cluster limits one reachable row under each cap and exactly on it. The launch
+;; planner owns alignment and only sends L2 0 or 2, so the map planner can't see a bad one.
+(def- test-tensor-map-limits () -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (set-env cell "ALIEN_ML_FA4_CG2" "1")
+    (check-eq "forced cluster floors: queries and clusters, both sides" '(nil t nil t)
+              (list (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 255 1)
+                    (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 256 1)
+                    (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 256 0)
+                    (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 512 1))))
+  (let ((cell (new-cell)))
+    (set-env cell "ALIEN_ML_FA4_CG2" "0")
+    (check-eq "a disabled cluster stays off at any size" '(nil nil)
+              (list (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 512 8)
+                    (hb/hopper-blackwell-fa4-cg2-enabled (mock-ctx cell) 1048576 4096))))
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "three-dimensional stride, one fp8 row under the cap and on it"
+              (list (cons 'ok 1) (cons 'ok 0))
+              (list (hb/hopper-blackwell-fa4-try-fp8-fwd
+                      ctx (fa4-ptrs 5) (list 1 1 1 8589934591 16 128) 0.125 2.0 0)
+                    (hb/hopper-blackwell-fa4-try-fp8-fwd
+                      ctx (fa4-ptrs 5) (list 1 1 1 8589934592 16 128) 0.125 2.0 0)))
+    (check-eq "four-dimensional stride, one bf16 row under the cap and on it"
+              (list (cons 'ok 1) (cons 'ok 0))
+              (list (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 2 2 2147483647 128 128) 0.125 0 1)
+                    (hb/hopper-blackwell-fa4-try-bf16-fwd
+                      ctx (fa4-ptrs 6) (list 1 2 2 2147483648 128 128) 0.125 0 1)))
+    ;; The queries fit in both rows. The wider F32 dQ map is the one that reaches
+    ;; the cap, which pins its 512-byte row through the launch decision too.
+    (check-eq "dQ stride reaches the cap first" (list (cons 'ok 1) (cons 'ok 0))
+              (list (hb/hopper-blackwell-fa4-try-bf16-bwd
+                      ctx (fa4-ptrs 9) (list 1 2 2 1073741823 128 128) 0.125 0 1)
+                    (hb/hopper-blackwell-fa4-try-bf16-bwd
+                      ctx (fa4-ptrs 9) (list 1 2 2 1073741824 128 128) 0.125 0 1))))
+  (let ((ctx (mock-ctx (new-cell))))
+    (check-eq "half-width batch-head cap and four-dimensional stride cap"
+              (list 'ok nil 'ok nil)
+              (list (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 2147483647 1 1 0 64 2))
+                    (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1073741824 2 1 0 64 2)
+                    (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 2 2147483647 1 64 2))
+                    (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 2 2147483648 1 64 2)))
+    (check-eq "half-width box: zero tokens decline, one token encodes" (list nil 'ok)
+              (list (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 1 128 0 0 2)
+                    (car (hb/hopper-blackwell-fa4-cg2-half-tmap ctx 1048576 1 1 128 0 1 2))))))
+
+;; Every field of a launch plan, or nil when the planner turns the request down.
+(def- plan-fields (r)
+  (let ((p (hb/hopper-blackwell-fa4-plan-launch r)))
+    (if p (list (get p 'variant) (get p 'gx) (get p 'gy) (get p 'bx) (get p 'smem) (get p 'l2)) nil)))
+
+;; Plans the base request with the given fields replaced.
+(def- planned (r kv) (plan-fields (merge-maps r kv)))
+
+;; Planner edges checked on both sides with the whole plan read back. Flags carry readiness
+;; low, then two bits each for the CG2, B256, and backward overrides (1 off, 2 forced).
+(def- test-planner-edges () -> any (!dyn)
+  (let ((r (map 'mode 0 'd 128 'b 3 'hq 8 'hkv 4 'sq 128 'sk 200 'flags 8 'scale-bits 1040187392
+                'vscale-bits 1073741824 'num-sms 152 'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0)))
+    (check-eq "work tiles round up" '(1 1 2 2)
+              (map-list (lambda (s) (hb/hopper-blackwell-fa4-checked-nwork 1 1 s 128)) '(127 128 129 256)))
+    ;; Bits above 32 wrap away before either scale is judged, and the value scale
+    ;; loses its sign bit as well, so each pair also pins the threshold itself.
+    (check-eq "scale bits wrap at 32 bits" '(nil (3 24 1 192 165888 2))
+              (list (planned r (map 'scale-bits 4329053417))
+                    (planned r (map 'scale-bits 4329053418))))
+    (check-eq "value scale: infinity either side of the wrap and the sign bit"
+              '((3 24 1 192 149504 2) nil (3 24 1 192 149504 2) nil)
+              (map-list (lambda (v) (planned r (map 'mode 1 'vscale-bits v)))
+                        '(6434062335 6434062336 4286578687 4286578688)))
+    (check-eq "tensor pointers need 16 bytes, the rest need 4"
+              '(nil (3 24 1 192 165888 2) nil (3 24 1 192 165888 2)
+                nil (3 24 1 192 165888 2) nil (3 24 1 192 165888 2))
+              (append (map-list (lambda (v) (planned r (map 'ptr-or16 v))) '(15 16 17 32))
+                      (map-list (lambda (v) (planned r (map 'ptr-or4 v))) '(3 4 5 8))))
+    (check-eq "one key, one fp8 query, and one backward query are enough"
+              '(nil (3 24 1 192 165888 2) nil (3 24 1 192 149504 2) nil (4 1 24 320 232448 2))
+              (list (planned r (map 'sk 0)) (planned r (map 'sk 1))
+                    (planned r (map 'mode 1 'sq 0 'sk 16)) (planned r (map 'mode 1 'sq 1 'sk 16))
+                    (planned r (map 'mode 2 'sq 0 'sk 128)) (planned r (map 'mode 2 'sq 1 'sk 128))))
+    (check-eq "backward key tiles, through the checked-work cap"
+              '((4 1 24 320 232448 2) (4 1 24 320 232448 2) (4 2 24 320 232448 2)
+                (4 2 24 320 232448 2) (4 3 24 320 232448 2) (4 16384 65535 320 232448 2) nil)
+              (append (map-list (lambda (s) (planned r (map 'mode 2 'sq 1 'sk s))) '(1 128 129 256 257))
+                      (map-list (lambda (s) (planned r (map 'mode 2 'b 65535 'hq 1 'hkv 1 'sq 1 'sk s)))
+                                '(2097152 2097153))))
+    ;; Cluster work is counted in 512-query tiles, clusters need real keys behind
+    ;; them, and a single SM still gets one whole two-block cluster.
+    (check-eq "cluster tiles, key and forced-query floors, and the cluster floor"
+              '((1 32 1 384 231424 0) (1 48 1 384 231424 0) (3 32 1 192 165888 2)
+                (1 16 1 384 231424 0) (3 16 1 192 165888 2) (1 16 1 384 231424 0)
+                (1 2 1 384 231424 0) (1 2 1 384 231424 0) (1 4 1 384 231424 0))
+              (append (map-list (lambda (s) (planned r (map 'b 1 'sq s 'sk 128 'flags 2))) '(1024 1025))
+                      (map-list (lambda (s) (planned r (map 'b 1 'sq 512 'sk s 'flags 2))) '(127 128))
+                      (map-list (lambda (s) (planned r (map 'b 1 'sq s 'sk 128 'flags 98))) '(255 256))
+                      (map-list (lambda (n) (planned r (map 'b 1 'sq 512 'sk 128 'flags 2 'num-sms n))) '(1 2 4))))
+    (check-eq "256- and 128-query tiles, the B256 floor, and its automatic gate"
+              '((2 16 1 320 199680 2) (2 24 1 320 199680 2) (3 16 1 192 165888 2)
+                (2 8 1 320 199680 2) (2 8 1 320 199680 2) (3 9 1 192 165888 2)
+                (3 16 1 192 165888 2) (3 24 1 192 165888 2))
+              (append (map-list (lambda (s) (planned r (map 'b 1 'sq s 'sk 128 'flags 144))) '(512 513 255 256))
+                      (map-list (lambda (n) (planned r (map 'b 1 'sq 256 'sk 128 'flags 16 'num-sms n))) '(8 9))
+                      (map-list (lambda (s) (planned r (map 'b 1 'sq s 'sk 128 'flags 80))) '(256 257))))
+    (check-eq "an unreported SM count plans for 152"
+              '((3 152 1 192 165888 2) (3 152 1 192 165888 2) (3 1 1 192 165888 2)
+                (3 151 1 192 165888 2) (3 153 1 192 165888 2))
+              (map-list (lambda (n) (planned r (map 'b 20 'sk 128 'flags 80 'num-sms n))) '(-5 0 1 151 153)))))
+
+;; A fresh session whose device reports the given shared-memory opt-in.
+(def- smem-cell ((n any)) -> any (!actors)
+  (let ((cell (new-cell))) (mf-put cell 'max-smem n) cell))
+
+;; The grid width a 160-tile forward gets from a device reporting n SMs.
+(def- grid-for-sms ((n any)) -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (mf-put cell 'sms n)
+    (check-eq "forward launched" (cons 'ok 1)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                (mock-ctx cell) (fa4-ptrs 6) (list 20 8 4 128 128 128) 0.125 0 0))
+    (nth 2 (last-log cell 'launch))))
+
+;; A ring session holding ten distinct tensors plus a group of the given size.
+(def- ring-cell ((world any) (numel any)) -> any (!actors !dyn)
+  (let ((cell (new-cell)))
+    (map-list (lambda (i) (add-tensor cell (+ i 11) 0 numel (* (+ i 1) 1048576))) (range-to 10))
+    (add-group cell 2 0 world)
+    cell))
+
+;; Device limits crossed by one byte at preparation, where a device loses the base kernels,
+;; the cluster, or only the backward kernel, plus the ring pair and element caps.
+(def- test-device-and-ring-edges () -> any (!actors !dyn)
+  (check-eq "the base kernels need their full shared-memory opt-in" (list nil t)
+            (map-list (lambda (n) (hb/hopper-blackwell-fa4-prepare (mock-ctx (smem-cell n))))
+                      '(199679 199680)))
+  (check-eq "one byte short of the cluster opt-in falls back to a plain launch" '((1 0) (0 1))
+            (map-list (lambda (n)
+                        (let ((cell (smem-cell n)))
+                          (check-eq "forward launched" (cons 'ok 1)
+                                    (hb/hopper-blackwell-fa4-try-bf16-fwd
+                                      (mock-ctx cell) (fa4-ptrs 6) (list 5 8 4 1024 1280 128) 0.125 0 1))
+                          (list (len (logs cell 'launch)) (len (logs cell 'launch-ex)))))
+                      '(231423 231424)))
+  (check-eq "one byte short of the backward opt-in declines only the backward"
+            (list (cons 'ok 0) (cons 'ok 1))
+            (map-list (lambda (n)
+                        (hb/hopper-blackwell-fa4-try-bf16-bwd
+                          (mock-ctx (smem-cell n)) (fa4-ptrs 9) (list 3 8 4 256 320 128) 0.125 1 1))
+                      '(232447 232448)))
+  ;; An absent or implausible SM count becomes 152, while a real one is kept whole
+  ;; right up to the largest count a 32-bit attribute can hold.
+  (check-eq "reported SM counts" '(152 1 160 152)
+            (map-list (lambda (n) (grid-for-sms n)) '(0 1 2147483647 2147483648)))
+  (let ((cell (ring-cell 8 100)))
+    (check-eq "four ring pairs exchange" (cons 'ok "")
+              (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                        (list "2" "1" "7" "0" "5" "4" "11" "12" "13" "14" "15" "16" "17" "18")))
+    (check-err "five ring pairs don't parse" "ERR_PARSE"
+               "NCCL_RING_EXCHANGE_ASYNC: invalid argument count or format"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "2" "1" "7" "0" "5" "5" "11" "12" "13" "14" "15" "16" "17" "18" "19" "20"))))
+  (let ((cell (ring-cell 1 9223372036854775806)))
+    (add-tensor cell 21 0 1 11534336) (add-tensor cell 22 0 1 12582912)
+    (check-eq "ring elements up to the signed cap" (cons 'ok "")
+              (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                        (list "2" "0" "0" "0" "5" "2" "11" "12" "21" "22")))
+    (check-eq "audit counts every element" 9223372036854775807
+              (get (nth 2 (last-log cell 'audit)) 'count)))
+  (let ((cell (ring-cell 1 9223372036854775806)))
+    (add-tensor cell 21 0 2 11534336) (add-tensor cell 22 0 2 12582912)
+    (check-err "one element past the signed cap" "ERR_INVALID_ARG"
+               "NCCL_RING_EXCHANGE_ASYNC invalid peer, dtype, aliasing, or overflow"
+               (run-verb cell "NCCL_RING_EXCHANGE_ASYNC"
+                         (list "2" "0" "0" "0" "5" "2" "11" "12" "21" "22"))))
+  (check-eq "an empty ring is fine, a negative one isn't" (list (cons 'ok "") "ERR_INVALID_ARG")
+            (map-list (lambda (n)
+                        (let ((r (run-verb (ring-cell 1 n) "NCCL_RING_EXCHANGE_ASYNC"
+                                           (list "2" "0" "0" "0" "5" "1" "11" "12"))))
+                          (if (eq (car r) 'ok) r (hc/rterr-code (cdr r)))))
+                      '(0 -1))))
+
 ;; All six cast pairs launch, with vector and scalar-tail geometry.
 (def- test-cast () -> any (!actors !dyn)
   (let* ((cell (new-cell)) (ctx (mock-ctx cell))
@@ -1232,6 +1453,7 @@
   (test-ownership)
   (test-fa4-base) (test-fa4-cg2) (test-fa4-b256) (test-fa4-bwd)
   (test-fa4-gates) (test-fa4-errors) (test-fa4-gap-rows)
+  (test-tensor-map-fields) (test-tensor-map-limits) (test-planner-edges) (test-device-and-ring-edges)
   (test-cast) (test-scale8) (test-scale8-errors)
   (test-p2p) (test-p2p-errors) (test-ring)
   (test-moe-single) (test-moe-forward) (test-moe-sync)
