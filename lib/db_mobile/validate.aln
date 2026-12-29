@@ -171,9 +171,10 @@
     (if (fx>= i n)
       acc
       (let ((b (at s i)))
-        (if (or (and (fx>= b 97) (fx<= b 122))
-                (and (fx>= b 65) (fx<= b 90))
-                (and (fx>= b 48) (fx<= b 57))
+        ;; Unsigned subtraction rejects bytes below the start of each ASCII range.
+        (if (or (u64<= (u64- b 97) 25)
+                (u64<= (u64- b 65) 25)
+                (u64<= (u64- b 48) 9)
                 (fx= b 95)
                 (fx= b 45))
           (name-sum s (fx+ i 1) n (fx+ acc b))
@@ -225,11 +226,6 @@
   (def canonicalize-f64 ((r f64)) -> f64
     (if (f64= r 0.0) 0.0 r))
 
-  ;; True iff TableSchema.sync-mode matches sync-gran ('local, 'cell, or 'row); uses direct symbol eq (no rt_b_str).
-  (def- sync-mode-ok-p ((mode sym) (g SyncGran)) -> bool
-    (let ((k (sync-gran-tag g)))
-      (eq mode (cond ((fx= k 1) 'cell) ((fx= k 2) 'row) (t 'local)))))
-
   ;; True iff n appears in xs.
   (def- i64-in-p ((n i64) (xs (list i64))) -> bool
     (and (not (null xs)) (or (fx= n (car xs)) (i64-in-p n (cdr xs)))))
@@ -246,21 +242,22 @@
   ;; requirement; returns an error or nil, and the maximum encoded byte width of one column value.
   (def- check-col-limit ((kb i64) (lim ColLimit) (synced? bool)) -> (values (? ValErr) i64)
     (let ((hb (collimit-has-max-bytes lim))
-          (mb (collimit-max-bytes lim))
           (hr (collimit-has-int-range lim)))
-      (values
-        (cond
-          ((fx= kb 0) (ValBadColType))
-          ((fx<= kb 3)
-           (if (or hb (and hr (or (not (fx= kb 1))
-                                  (not (dbt/db-i61-valid-p (collimit-min-int lim)))
-                                  (not (dbt/db-i61-valid-p (collimit-max-int lim)))
-                                  (fx> (collimit-min-int lim) (collimit-max-int lim)))))
-             (ValBadColLimit) nil))
-          ((or hr (and hb (or (fx< mb 0) (fx> mb (MAX-ROW-BYTES))))) (ValBadColLimit))
-          ((and synced? (not hb)) (ValSyncLimitRequired))
-          (t nil))
-        (if (fx<= kb 3) (if (fx= kb 3) 2 9) (fx+ 5 mb)))))
+      (cond
+        ((fx= kb 0) (values (ValBadColType) 0))
+        ((fx<= kb 3)
+         (values (if (or hb (and hr (or (not (fx= kb 1))
+                                        (not (dbt/db-i61-valid-p (collimit-min-int lim)))
+                                        (not (dbt/db-i61-valid-p (collimit-max-int lim)))
+                                        (fx> (collimit-min-int lim) (collimit-max-int lim)))))
+                   (ValBadColLimit) nil)
+                 (if (fx= kb 3) 2 9)))
+        (t (let ((mb (collimit-max-bytes lim)))
+             (values (cond
+                       ((or hr (and hb (or (fx< mb 0) (fx> mb (MAX-ROW-BYTES))))) (ValBadColLimit))
+                       ((and synced? (not hb)) (ValSyncLimitRequired))
+                       (t nil))
+                     (fx+ 5 mb)))))))
 
   ;; Validate columns of tbl, checking names, IDs, types, check-ast, limits, and primary key; returns an error or nil,
   ;; the pk column index, and acc plus the worst-case encoded bytes of every column (meaningful for synced tables).
@@ -315,15 +312,17 @@
     (if (null midxs)
       nil
       (let* ((mi (car midxs)) (d (mobileindex-def mi)) (nm (dbt/indexdef-name d))
-             (ck (bind (col _) (find-col cols (dbt/indexdef-col d) 0)
-                   (if (null col) 0 (col-type-byte (dbt/coldef-type col))))))
+             (version (mobileindex-def-version mi)))
         (cond
           ((or (not (ident-valid-p nm)) (sl/dbm-str-mem-p nm seen)) (ValBadIndex))
-          ((or (fx< (mobileindex-def-version mi) 1) (fx> (mobileindex-def-version mi) 4294967295)) (ValBadVersion))
-          ((or (fx= ck 0) (not (idx-in-raw-p d raw-idxs))) (ValBadIndex))
-          ((and (mobileindex-unique mi) synced?) (ValSyncUniqueForbidden))
-          ((and (not (dbt/indexdef-ordered d)) (fx= ck 2)) (ValHashIndexOnReal))
-          (t (check-indexes (cdr midxs) raw-idxs cols synced? (cons nm seen)))))))
+          ((or (fx< version 1) (fx> version 4294967295)) (ValBadVersion))
+          (t (bind (col _) (find-col cols (dbt/indexdef-col d) 0)
+               (cond
+                 ((or (null col) (not (idx-in-raw-p d raw-idxs))) (ValBadIndex))
+                 ((and synced? (mobileindex-unique mi)) (ValSyncUniqueForbidden))
+                 ((and (not (dbt/indexdef-ordered d)) (fx= (col-type-byte (dbt/coldef-type col)) 2))
+                  (ValHashIndexOnReal))
+                 (t (check-indexes (cdr midxs) raw-idxs cols synced? (cons nm seen))))))))))
 
   ;; Validate a table once, returning its primary-key column index, or with size? its worst-case encoded row bytes
   ;; (0 for a local table, whose sum is ignored and may wrap). Synced limits keep the sum far below fixnum range.
@@ -335,16 +334,19 @@
            (nidx (len midxs))
            (ridxs (dbt/tableschema-indexes sc))
            (extra (mobiletable-extra-local-structs tbl))
+           (tid (dbt/tableschema-id sc))
+           (version (dbt/tableschema-version sc))
            (g (mobiletable-sync-gran tbl))
            ;; sync register overhead bytes of one non-pk column value, or -1 for a local table
            (reg (match g ((SyncLocal) -1) ((SyncCell) (SYNC-REG-OVERHEAD)) ((SyncRow) 0)))
            (synced? (fx>= reg 0))
            (e0 (cond
-                 ((or (fx< (dbt/tableschema-id sc) 1) (fx> (dbt/tableschema-id sc) 2147483647)) (ValBadTableId))
+                 ((or (fx< tid 1) (fx> tid 2147483647)) (ValBadTableId))
                  ((not (ident-valid-p (dbt/tableschema-name sc))) (ValBadIdent))
-                 ((or (fx< (dbt/tableschema-version sc) 1) (fx> (dbt/tableschema-version sc) 4294967295))
+                 ((or (fx< version 1) (fx> version 4294967295))
                   (ValBadVersion))
-                 ((not (sync-mode-ok-p (dbt/tableschema-sync-mode sc) g)) (ValSyncModeMismatch))
+                 ((not (eq (dbt/tableschema-sync-mode sc) (cond ((fx< reg 0) 'local) ((fx= reg 0) 'row) (t 'cell))))
+                  (ValSyncModeMismatch))
                  ((fx= ncols 0) (ValNoColumns))
                  ((fx> ncols (MAX-COLS)) (ValTooManyColumns))
                  ((not (fx= (vec-len (mobiletable-col-ids tbl)) ncols)) (ValBadColId))
@@ -434,13 +436,16 @@
         (dbt/DbNull
          (values (if (or is-pk (not (dbt/coldef-nullable cd))) (ValRowNull) nil) (if (fx= (col-type-byte ty) 0) 0 1)))
         ((dbt/DbInt n)
-         (values (cond
-                   ((and is-pk (not (fx= n pk))) (ValRowPkMismatch))
-                   ((and (collimit-has-int-range lim)
-                         (or (fx< n (collimit-min-int lim)) (fx> n (collimit-max-int lim))))
-                    (ValRowLimit))
-                   (t nil))
-                 (if (and (or (eq ty 'i64) (eq ty 'int)) (dbt/db-i61-valid-p n)) 9 0)))
+         ;; The row loop reports a type error first when the encoded width is zero.
+         (if (and (or (eq ty 'i64) (eq ty 'int)) (dbt/db-i61-valid-p n))
+           (values (cond
+                     ((and is-pk (not (fx= n pk))) (ValRowPkMismatch))
+                     ((and (collimit-has-int-range lim)
+                           (or (fx< n (collimit-min-int lim)) (fx> n (collimit-max-int lim))))
+                      (ValRowLimit))
+                     (t nil))
+                   9)
+           (values nil 0)))
         ((dbt/DbReal r)
          (values nil (cond ((not (and (or (eq ty 'f64) (eq ty 'real)) (sl/dbm-f64-finite-p r))) 0)
                            ((sl/dbm-neg-zero-p r) (fx+ (NEG0-MARK) 9))
