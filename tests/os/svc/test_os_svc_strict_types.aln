@@ -1,0 +1,186 @@
+#!/usr/bin/env alien-run
+;;; Run from the checkout root. The guard checks the working tree, not just tracked files.
+;;; Every .aln service module must pass --caps none --strict-types --check-only, except
+;;; svc_mods/pkg_sandbox.aln which waits on explicit any in os.keystore (hwlockstate be-state
+;;; and bootoutcome state). .als files count toward the <= 50 top-level lib/os/ cap and are
+;;; validated by their own freestanding --alien-s build targets, never by hosted --strict-types
+;;; --check-only (0 .als modules exist under lib/os/svc_mods/ today). Extensionless files are
+;;; inspected with the shared non_aln_scope shebang check so a #!/bin/sh script is rejected.
+
+(import macros)
+(import str :as s)
+(import non_aln_scope :as nas)
+
+;; Read a path's file kind without following symlinks.
+(def- file-kind ((path str)) -> i64 !fs-ro
+  (let ((info (sys-lstat path)))
+    (if info (fxand (nth 2 info) 61440) (error (cat "cannot stat " path)))))
+
+;; List a real directory without treating a failed read as an empty directory.
+(def- walk-dir ((path str) (prefix str) (files (list str))) -> (list str) !fs-ro
+  (let ((entries (sys-readdir-result path)))
+    (if (fixnump entries)
+      (error (cat "cannot list " path ": " (str entries)))
+      (walk-entries path prefix entries files))))
+
+;; Visit all entries, rejecting symlinks and special files instead of silently skipping them.
+(def- walk-entries ((dir str) (prefix str) (entries (list str)) (files (list str))) -> (list str) !fs-ro
+  (if (null entries)
+    files
+    (let* ((name (car entries))
+           (path (cat dir "/" name))
+           (rel (cat prefix name))
+           (kind (file-kind path)))
+      (walk-entries dir prefix (cdr entries)
+        (cond
+          ((fx= kind 32768) (cons rel files))
+          ((fx= kind 16384) (walk-dir path (cat rel "/") files))
+          (t (error (cat "expected a regular file or directory: " path))))))))
+
+;; Recognize convertible non-.aln sources with the shared classifier (same list as check_pre_push).
+(def- native-source? ((path str)) -> bool (nas/non-aln-code-ext-p path))
+
+;; Diagnose every forbidden convertible non-.aln file found anywhere under lib/os.
+(def- check-native-files ((paths (list str)) (failures i64)) -> i64 !io
+  (cond
+    ((null paths) failures)
+    ((native-source? (car paths))
+     (print-err (cat "[FAIL] convertible non-.aln source: lib/os/" (car paths)))
+     (check-native-files (cdr paths) (fx+ failures 1)))
+    (t (check-native-files (cdr paths) failures))))
+
+;; True for Alien sources covered by the strict gate (.aln and .als, ASCII case-insensitive
+;; so uppercase .ALN/.ALS cannot slip through the cap or the module list).
+(def- alien-source? ((p str)) -> bool
+  (let ((lo (nas/ascii-lower p)))
+    (or (s/ends-with lo ".aln") (s/ends-with lo ".als"))))
+
+;; True for hosted --strict-types --check-only modules (.aln only, ASCII case-insensitive).
+(def- aln-module? ((p str)) -> bool (s/ends-with (nas/ascii-lower p) ".aln"))
+
+;; True for freestanding Typed Alien-S modules (.als only, ASCII case-insensitive).
+(def- als-module? ((p str)) -> bool (s/ends-with (nas/ascii-lower p) ".als"))
+
+;; Count freestanding .als modules in the service module list.
+(def- count-als ((paths (list str)) (acc i64)) -> i64
+  (if (null paths)
+    acc
+    (count-als (cdr paths) (if (als-module? (car paths)) (fx+ acc 1) acc))))
+
+;; True when a backward scan from i hits "." before "/" (path has an extension).
+(def- has-ext-dot? ((p str) (i i64)) -> bool
+  (cond
+    ((fx< i 0) nil)
+    ((fx= (at p i) 47) nil)
+    ((fx= (at p i) 46) t)
+    (t (has-ext-dot? p (fx- i 1)))))
+
+;; True when the path carries no extension after the last slash.
+(def- extensionless? ((p str)) -> bool (not (has-ext-dot? p (fx- (len p) 1))))
+
+;; Diagnose every extensionless non-alien-run shebang script anywhere under lib/os
+;; with the shared non_aln_scope classifier, so an extensionless #!/bin/sh script is caught.
+(def- check-shebang-files ((paths (list str)) (failures i64)) -> i64 (!io !fs-ro)
+  (cond
+    ((null paths) failures)
+    ((and (extensionless? (car paths))
+          (not (alien-source? (car paths)))
+          (nas/shebang-non-aln-p (read-file (cat "lib/os/" (car paths)))))
+     (print-err (cat "[FAIL] extensionless non-aln shebang script: lib/os/" (car paths)))
+     (check-shebang-files (cdr paths) (fx+ failures 1)))
+    (t (check-shebang-files (cdr paths) failures))))
+
+;; Collect the service sources and count direct Alien files, ignoring other Alien modules.
+(def- aln-layout ((paths (list str)) (modules (list str)) (top i64)) -> (pair (list str) i64)
+  (if (null paths)
+    (cons (reverse modules) top)
+    (let ((p (car paths)))
+      (cond
+        ((not (alien-source? p)) (aln-layout (cdr paths) modules top))
+        ((s/starts-with p "svc_mods/") (aln-layout (cdr paths) (cons p modules) top))
+        ((not (s/contains p "/")) (aln-layout (cdr paths) modules (fx+ top 1)))
+        (t (aln-layout (cdr paths) modules top))))))
+
+;; The one service module that cannot pass yet: its transitive os.keystore import carries
+;; explicit any fields (hwlockstate be-state any and bootoutcome state any), forbidden under
+;; --strict-types. Those fields fail pkg_sandbox transitively and can mask strict-type errors
+;; inside pkg_sandbox itself until os.keystore removes explicit any.
+(def- exempt-module () -> str "svc_mods/pkg_sandbox.aln")
+
+;; Pin the strict compiler flags for every .aln service module.
+(def- check-strict ((path str)) -> i64 (!io !exec)
+  (let ((result (sys-exec (list "./build/alien" "--caps" "none" "--strict-types" "--lib-dir" "lib"
+                               "--check-only" "--file" path) "")))
+    (if (fx= (at result 0) 0)
+      (progn (print (cat "[PASS] strict types: " path)) 0)
+      (progn
+        (print-err (cat "[FAIL] strict types: " path " (exit " (str (at result 0)) ")"))
+        (when (fx> (len (at result 1)) 0) (print-err (at result 1)))
+        (when (fx> (len (at result 2)) 0) (print-err (at result 2)))
+        1))))
+
+;; Check all .aln service modules even after the first compiler error, skipping the exemption
+;; and any freestanding .als modules (validated by their own --alien-s targets, never here).
+(def- check-modules ((paths (list str)) (failures i64)) -> i64 (!io !exec)
+  (cond
+    ((null paths) failures)
+    ((als-module? (car paths))
+     (print (cat "[SKIP] .als freestanding --alien-s target (not hosted --strict-types --check-only): lib/os/" (car paths)))
+     (check-modules (cdr paths) failures))
+    ((equal (car paths) (exempt-module))
+     (print (cat "[SKIP] exemption for os.keystore/hwlockstate explicit any: lib/os/" (car paths)))
+     (check-modules (cdr paths) failures))
+    (t (check-modules (cdr paths) (fx+ failures (check-strict (cat "lib/os/" (car paths))))))))
+
+;; The exemption must stay fresh: fail loudly once pkg_sandbox passes, or when its failure
+;; stderr no longer carries the exact explicit-any diagnostic for os.keystore (not an arbitrary
+;; error and not just the struct name, so ret typing be-state to bare vec still fails here).
+;; The os.keystore struct any fields (hwlockstate/bootoutcome) fail pkg_sandbox transitively
+;; and can mask strict-type errors inside pkg_sandbox itself until os.keystore is typed.
+(def- check-exemption-still-needed ((path str)) -> i64 (!io !exec)
+  (let ((result (sys-exec (list "./build/alien" "--caps" "none" "--strict-types" "--lib-dir" "lib"
+                               "--check-only" "--file" path) "")))
+    (cond
+      ((fx= (at result 0) 0)
+       (print-err (cat "[FAIL] exemption stale: " path " now passes, remove the exemption"))
+       1)
+      ((or (not (s/contains (at result 2) "explicit 'any' is forbidden"))
+           (not (s/contains (at result 2) "os.keystore/")))
+       (print-err (cat "[FAIL] exemption changed: " path " fails without explicit any diagnostic for os.keystore/ in stderr"))
+       (when (fx> (len (at result 1)) 0) (print-err (at result 1)))
+       (when (fx> (len (at result 2)) 0) (print-err (at result 2)))
+       1)
+      (t (print (cat "[PASS] exemption still needed (os.keystore explicit any): " path)) 0))))
+
+;; True when the module list still contains the exemption target.
+(def- has-module ((paths (list str)) (want str)) -> bool
+  (cond ((null paths) nil) ((equal (car paths) want) t) (t (has-module (cdr paths) want))))
+
+;; Fail on missing inputs, forbidden files, excess top-level modules, or compile errors.
+(def xa-cli-main () -> i64 (!fs-ro !io !exec)
+  (unless (and (sys-eaccess-x "./build/alien") (sys-eaccess-x "./build/alien-compiler"))
+    (error "test_os_svc_strict_types: build/alien and build/alien-compiler are required"))
+  (unless (fx= (file-kind "lib/os") 16384) (error "lib/os must be a real directory"))
+  (let* ((files (s/sort-strings (walk-dir "lib/os" "" nil)))
+         (layout (aln-layout files nil 0))
+         (modules (car layout))
+         (top (cdr layout))
+         (als-count (count-als modules 0))
+         (native-failures (check-native-files files 0))
+         (shebang-failures (check-shebang-files files 0))
+         (layout-ok (and (fx> top 0) (fx<= top 50))))
+    (unless (has-module modules (exempt-module))
+      (error "test_os_svc_strict_types: exemption target missing under lib/os/svc_mods"))
+    (if layout-ok
+      (print (cat "[PASS] lib/os top-level .aln/.als files: " (str top) "/50 (.als counted in cap; .als validated by freestanding --alien-s targets, not hosted --strict-types --check-only; " (str als-count) " .als under lib/os/svc_mods/ today)"))
+      (print-err (cat "[FAIL] lib/os top-level .aln/.als files: " (str top) " (expected 1..50)")))
+    (when (fx= native-failures 0) (print "[PASS] lib/os: zero convertible non-.aln sources"))
+    (when (fx= shebang-failures 0) (print "[PASS] lib/os: zero extensionless non-aln shebang scripts"))
+    (when (null modules) (print-err "[FAIL] no service modules found under lib/os/svc_mods"))
+    (let ((module-failures (check-modules modules 0))
+          (exempt-failures (check-exemption-still-needed (cat "lib/os/" (exempt-module)))))
+      (print (cat "OS service strict types: " (str (fx- (fx- (fx- (len modules) als-count) module-failures) 1)) "/"
+                  (str (fx- (fx- (len modules) als-count) 1)) " .aln modules passed (1 exemption for os.keystore explicit any; " (str als-count) " .als skipped via freestanding --alien-s targets)"))
+      (if (and layout-ok (pairp modules) (fx= (fx+ native-failures (fx+ shebang-failures (fx+ module-failures exempt-failures))) 0))
+        0
+        1))))

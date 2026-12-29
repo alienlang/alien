@@ -338,7 +338,7 @@
           (live-pr (if (and (not (null prompt)) (live-prompt? prompt)) prompt nil)))
       (if (and (fx> n 0) (fx<= n (A11Y-MAX-NODES))
                (fx> vp-w 0) (coord? vp-w) (fx> vp-h 0) (coord? vp-h))
-        (let (((entries !vec) (vec-make n (make-TreeEntry (at nodes 0) nil))))
+        (let (((entries (!vec TreeEntry)) (vec-make n (make-TreeEntry (at nodes 0) nil))))
           (build-entries nodes 0 (map) entries -1 vp-w vp-h live-pr))
         nil)))
 

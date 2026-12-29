@@ -67,6 +67,26 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   constant-data address. For AArch64 summaries, long branches use the same control flow as short branches, and an
   indirect jump is not evidence that a leaf keeps its arguments from escaping.
 
+- `os.a11y` and `os.comms_store` pass `--strict-types`: the tree builder types its temporary entry
+  vector, the private key-rotation loops return typed tuples, and `CommsResult.val` is now the closed
+  union `CommsResultVal` (BREAKING: was `any`; exported from `os.comms_store`). Default-mode callers
+  narrow with the member predicates (such as `redactedpreview-p`) or adapt through a `-> any` helper
+  as `tests/os/svc/test_os_comms_store.aln` does. Vector and scalar narrowing on `CommsResultVal` is explicit:
+  `vecp` permits `(len v)` and element narrowing via `contact-p`/`messagethread-p` (empty vecs are distinguished
+  by the producing API), and `fixnump` vs `(eq v t)`/`(null v)` distinguishes `i64` from `bool`/`nil`.
+  `comms-redact-preview` routes an unexpected payload through the existing fail-closed error arm with no second
+  banner construction, hiding all content with zero counts even when unlocked. `test_os_comms_store` now asserts
+  distinct monotonic nonces across 2 non-empty threads after key rotation and visible preview content on unlocked
+  stores. A new `tests/os/svc` gate checks `.aln` modules strictly with the shared `non_aln_scope` classifier
+  (lowercasing paths so uppercase `.ALN`/`.ALS` cannot slip through), rejects convertible non-`.aln` sources plus
+  extensionless non-`alien-run` shebang scripts under `lib/os`, caps top-level `.aln`/`.als` modules at 50, and runs
+  `--strict-types --check-only` on `.aln` modules only. `.als` files count toward the `<= 50` top-level cap and are
+  validated by their own freestanding `--alien-s` build targets rather than hosted `--strict-types --check-only`
+  (0 `.als` modules exist under `lib/os/svc_mods/` today). The gate keeps one exemption for `svc_mods/pkg_sandbox.aln`
+  until the explicit `any` fields in `os.keystore` are typed, requiring both `explicit 'any' is forbidden` and
+  `os.keystore/` in stderr. Those `os.keystore` struct `any` fields (`hwlockstate`/`bootoutcome`) currently cause
+  transitive strict-type failure on `pkg_sandbox` and can mask strict-type errors inside `pkg_sandbox` itself until
+  `os.keystore` removes explicit `any`.
 - **`--verify-ir` is fast again for Typed Alien-S on x86-64.** The proofs behind callbacks, pointer tables and computed buffer
   addresses had made every leaf two to three times slower to verify, even a leaf that uses none of them. Such a leaf now passes
   without these proofs, and any other is verified in full as before. What is accepted and what each error says stay the same.

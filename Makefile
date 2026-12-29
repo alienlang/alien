@@ -5198,6 +5198,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib --lib-dir tests/acr tests/os/run_os_jobs.aln --jobs "$(OS_TEST_JOBS)" \
 	--job env ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln "$$@" \
 	--job build/alien-run --lib-dir lib tests/os/svc/run_os_svc_wasm_test.aln \
+	--job build/alien-run --lib-dir lib tests/os/svc/test_os_svc_strict_types.aln \
 	--job build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_a64_test.aln \
 	--job build/alien-run --lib-dir lib tests/os/desktop/run_os_desktop_svc_test.aln \
 	--job build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln \
