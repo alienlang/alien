@@ -16,6 +16,19 @@
 (import mvc.schema :as schema)
 (import result :as res)
 
+;; Shadow string-length as UTF-8 code-point count and char-code-at as -1 at top level so every
+;; touch.mvc entry point is continuously verified immune to importer builtin shadowing (D330 M-e).
+(def- utf8-codepoints ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (utf8-codepoints s (fx+ i 1) n (if (fx= (fxand (byte s i) 192) 128) acc (fx+ acc 1)))))
+
+(def string-length ((s str)) -> i64
+  (utf8-codepoints s 0 (len s) 0))
+
+(def char-code-at ((_s str) (_i i64)) -> i64
+  -1)
+
 ;; Shared AlienMVC schema usable verbatim on Alien Web AND AlienTouch (--caps none --strict-types).
 (schema/defschema AlienPicComment
   (:table-id 42)
@@ -359,13 +372,105 @@
                      "parse-mvc-sse-frame round-trips Japanese, Cyrillic, French, and emoji UTF-8")))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18)))))))))))))))))))
 
+;; True iff linear match-touch-route and compiled match-touch-route-table agree on route name and params.
+(def- route-parity? ((routes (list mvc/TouchRoute)) (tbl mvc/TouchRouteTable) (path str)) -> bool
+  (let ((a (mvc/match-touch-route routes path))
+        (b (mvc/match-touch-route-table tbl path)))
+    (match a
+      ((res/None) (res/none-p b))
+      ((res/Some ra)
+       (match b
+         ((res/None) nil)
+         ((res/Some rb)
+          (and (equal (mvc/touchroute-name (mvc/routematch-route ra))
+                      (mvc/touchroute-name (mvc/routematch-route rb)))
+               (equal (mvc/routematch-params ra) (mvc/routematch-params rb)))))))))
+
+;; Build n long-prefix routes for D330 M-c 512-route + 2048B-path parity check.
+(def- mk-long-routes ((i i64) (n i64) (pfx str) (acc (list mvc/TouchRoute))) -> (list mvc/TouchRoute)
+  (if (>= i n)
+    (reverse acc)
+    (mk-long-routes (+ i 1) n pfx
+                    (cons (mvc/make-touchroute (cat "lr" (str i)) (cat pfx "/item" (str i) "/:id:i64") i 1 0 "L")
+                          acc))))
+
+;; D330-R2 regressions: M-a bare ":" route parity, M-c multi-route 2048B parity, M-d -2^60 cursor gap,
+;; and M-e LF-less UTF-8 SSE frame under top-level shadowed string-length / char-code-at.
+(def- test-d330-r2-regressions () -> i64 !io
+  (let* ((r-c1 (list (mvc/make-touchroute "colon" "/x/:" 1 1 0 "C")))
+         (t-c1 (mvc/compile-touch-routes r-c1))
+         (r-c2 (list (mvc/make-touchroute "rootc" "/:" 1 1 0 "RC")))
+         (t-c2 (mvc/compile-touch-routes r-c2))
+         (r-c3 (list (mvc/make-touchroute "editc" "/x/:/edit" 1 1 0 "EC")))
+         (t-c3 (mvc/compile-touch-routes r-c3))
+         (r-c4 (list (mvc/make-touchroute "colon0" "/:" 1 1 0 "C0")
+                     (mvc/make-touchroute "exactx" "/x" 2 1 0 "EX")))
+         (t-c4 (mvc/compile-touch-routes r-c4))
+         (r-edge (list (mvc/make-touchroute "empty" "" 0 1 0 "E")
+                       (mvc/make-touchroute "i64str" "/a/:i64" 1 1 0 "S")
+                       (mvc/make-touchroute "anoni64" "/b/::i64" 2 1 0 "I")))
+         (t-edge (mvc/compile-touch-routes r-edge))
+         (f1 (check (and (res/none-p (mvc/match-touch-route r-c1 "/x/a")) (route-parity? r-c1 t-c1 "/x/a"))
+                    "M-a: bare ':' in /x/: rejects /x/a and matches trie"))
+         (f2 (check (and (res/none-p (mvc/match-touch-route r-c2 "/z")) (route-parity? r-c2 t-c2 "/z"))
+                    "M-a: bare ':' in /: rejects /z and matches trie"))
+         (f3 (check (and (res/none-p (mvc/match-touch-route r-c3 "/x/7/edit")) (route-parity? r-c3 t-c3 "/x/7/edit"))
+                    "M-a: bare ':' in /x/:/edit rejects /x/7/edit and matches trie"))
+         (f4 (check (and (match (mvc/match-touch-route r-c4 "/x")
+                           ((res/Some rm) (equal (mvc/touchroute-name (mvc/routematch-route rm)) "exactx"))
+                           ((res/None) nil))
+                         (route-parity? r-c4 t-c4 "/x")
+                         (equal (mvc/build-route-path "/x/:" nil) "/x/:"))
+                    "M-a: [/:, /x] selects /x on both matchers and build-route-path keeps literal ':'"))
+         (f5 (check (and (route-parity? r-edge t-edge "/")
+                         (route-parity? r-edge t-edge "/a/notint")
+                         (route-parity? r-edge t-edge "/b/42")
+                         (route-parity? r-edge t-edge "/b/notint"))
+                    "M-a: empty, :i64 string param, and ::i64 int param parity"))
+         (pfx30 (rep-str (cat "/" (rep-str "a" 62 nil)) 30 nil))
+         (r512 (mk-long-routes 0 512 pfx30 nil))
+         (t512 (mvc/compile-touch-routes r512))
+         (p2048 (cat pfx30 "/" (rep-str "b" 90 nil) "/" (rep-str "z" 66 nil)))
+         (p-hit (cat pfx30 "/item511/42"))
+         (f6 (check (and (= (len p2048) 2048)
+                         (res/none-p (mvc/match-touch-route r512 p2048))
+                         (route-parity? r512 t512 p2048)
+                         (route-parity? r512 t512 p-hit))
+                    "M-c: 512 routes + 2048-byte miss and last-route hit match trie"))
+         (min-fx -1152921504606846976)
+         (cur-min (mvc/sync-cursor-init "c" min-fx 1))
+         (gap-min (mvc/sync-cursor-advance cur-min (mvc/SyncOp "c" 0 1 "u" "t" "{}")))
+         (adj-min (mvc/sync-cursor-advance cur-min (mvc/SyncOp "c" -1152921504606846975 1 "u" "t" "{}")))
+         (dup-min (mvc/sync-cursor-advance cur-min (mvc/SyncOp "c" min-fx 1 "u" "t" "{}")))
+         (f7 (check (and (not (cdr gap-min))
+                         (mvc/touchsynccursor-needs-resync (car gap-min))
+                         (= (mvc/touchsynccursor-last-seq (car gap-min)) min-fx)
+                         (cdr adj-min)
+                         (= (mvc/touchsynccursor-last-seq (car adj-min)) -1152921504606846975)
+                         (not (cdr dup-min))
+                         (not (mvc/touchsynccursor-needs-resync (car dup-min))))
+                    "M-d: cursor initialized at -2^60 marks resync on seq 0 without fixnum wrap"))
+         (e3 (let ((ea (cat (bytes-byte 195) (bytes-byte 169)))) (cat ea ea ea)))
+         (lfless (cat "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"" e3 "\"}"))
+         (ml-sse (cat "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\ndata: \"a\":\"u\",\"t\":\"x\",\"h\":\"" e3 "\"}"))
+         (f8 (check (and (= (string-length e3) 3) (= (len e3) 6)
+                         (match (mvc/parse-mvc-sse-frame lfless)
+                           ((mvc/SyncOp _ _ _ _ _ h) (equal h e3))
+                           (_ nil))
+                         (match (mvc/parse-mvc-sse-frame ml-sse)
+                           ((mvc/SyncOp _ _ _ _ _ h) (equal h e3))
+                           (_ nil)))
+                    "M-e: LF-less and multi-line UTF-8 SSE frames parse under shadowed string-length")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))
+
 ;; Entry point invoked by run_touch_tests.aln --call main.
 (def main () -> i64 !io
   (let ((fails (+ (test-shared-schema-and-changeset)
                  (+ (test-before-actions)
                    (+ (test-routes) (+ (test-view-macro)
                      (+ (test-sse-json-escapes) (+ (test-sse-large-frames)
-                       (+ (test-w21c-mvc-hardening) (test-one-pass-json-scanner))))))))))
+                       (+ (test-w21c-mvc-hardening)
+                         (+ (test-one-pass-json-scanner) (test-d330-r2-regressions)))))))))))
     (if (= fails 0)
       (progn (print "[PASS] test_touch_mvc: unified mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))
