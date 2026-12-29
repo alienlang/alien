@@ -1,0 +1,58 @@
+;;; Pure boundary witnesses for shared value validation used by database callers.
+;;; Each refusal follows a control with exactly one changed byte.
+
+(import db.types :as dbt)
+
+;; Construct byte strings explicitly so source encoding cannot alter a witness.
+(def- b2 ((a i64) (b i64)) -> str (cat (bytes-byte a) (bytes-byte b)))
+
+;; Construct one three-byte code point, including malformed witnesses.
+(def- b3 ((a i64) (b i64) (c i64)) -> str (cat (b2 a b) (bytes-byte c)))
+
+;; Construct one four-byte code point without a text or escape decoder.
+(def- b4 ((a i64) (b i64) (c i64) (d i64)) -> str (cat (b3 a b c) (bytes-byte d)))
+
+;; ASCII ends at DEL; two-byte leads span C2..DF, excluding C1 and truncated E0.
+(def- short-leads () -> bool
+  (and (dbt/utf8-valid-p (bytes-byte 127)) (not (dbt/utf8-valid-p (bytes-byte 128)))
+       (dbt/utf8-valid-p (b2 194 128)) (not (dbt/utf8-valid-p (b2 193 128)))
+       (dbt/utf8-valid-p (b2 223 191)) (not (dbt/utf8-valid-p (b2 224 191)))))
+
+;; E0 starts at U+0800; EF is the last three-byte lead, and F0 needs four bytes.
+(def- three-leads () -> bool
+  (and (dbt/utf8-valid-p (b3 224 160 128)) (not (dbt/utf8-valid-p (b3 224 159 128)))
+       (dbt/utf8-valid-p (b3 239 191 191)) (not (dbt/utf8-valid-p (b3 240 191 191)))))
+
+;; ED 9F BF is U+D7FF; ED A0 BF enters the forbidden surrogate range.
+(def- surrogate-edge () -> bool
+  (and (dbt/utf8-valid-p (b3 237 159 191)) (not (dbt/utf8-valid-p (b3 237 160 191)))))
+
+;; Four-byte values start at U+10000 and stop at U+10FFFF; F5 is never a lead.
+(def- four-leads () -> bool
+  (and (dbt/utf8-valid-p (b4 240 144 128 128)) (not (dbt/utf8-valid-p (b4 240 143 128 128)))
+       (dbt/utf8-valid-p (b4 244 143 191 191)) (not (dbt/utf8-valid-p (b4 244 144 191 191)))
+       (dbt/utf8-valid-p (b4 244 128 128 128)) (not (dbt/utf8-valid-p (b4 245 128 128 128)))))
+
+;; Every continuation position needs both high bits, including the second byte of C2.
+(def- continuation-bits () -> bool
+  (and (dbt/utf8-valid-p (b2 194 191)) (not (dbt/utf8-valid-p (b2 194 255)))
+       (dbt/utf8-valid-p (b3 225 191 128)) (not (dbt/utf8-valid-p (b3 225 255 128)))
+       (dbt/utf8-valid-p (b3 225 128 191)) (not (dbt/utf8-valid-p (b3 225 128 255)))
+       (dbt/utf8-valid-p (b4 241 191 128 128)) (not (dbt/utf8-valid-p (b4 241 255 128 128)))
+       (dbt/utf8-valid-p (b4 241 128 191 128)) (not (dbt/utf8-valid-p (b4 241 128 255 128)))
+       (dbt/utf8-valid-p (b4 241 128 128 191)) (not (dbt/utf8-valid-p (b4 241 128 128 255)))))
+
+;; Odd continuation bytes remain valid; the low bit is data at all six positions.
+(def- continuation-data () -> bool
+  (and (dbt/utf8-valid-p (b2 194 129)) (not (dbt/utf8-valid-p (b2 194 193)))
+       (dbt/utf8-valid-p (b3 225 129 128)) (not (dbt/utf8-valid-p (b3 225 193 128)))
+       (dbt/utf8-valid-p (b3 225 128 129)) (not (dbt/utf8-valid-p (b3 225 128 193)))
+       (dbt/utf8-valid-p (b4 241 129 128 128)) (not (dbt/utf8-valid-p (b4 241 193 128 128)))
+       (dbt/utf8-valid-p (b4 241 128 129 128)) (not (dbt/utf8-valid-p (b4 241 128 193 128)))
+       (dbt/utf8-valid-p (b4 241 128 128 129)) (not (dbt/utf8-valid-p (b4 241 128 128 193)))))
+
+;; Return a stable group number on failure, with zero only after every group ran.
+(def main () -> i64
+  (cond ((not (short-leads)) 1) ((not (three-leads)) 2) ((not (surrogate-edge)) 3)
+        ((not (four-leads)) 4) ((not (continuation-bits)) 5) ((not (continuation-data)) 6)
+        (t 0)))
