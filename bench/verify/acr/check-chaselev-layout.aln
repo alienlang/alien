@@ -35,10 +35,11 @@
 ;;;   ways only and told by a result. `with no lock seen` is a question for the reader there, not a finding;
 ;;; - a lock that a routine takes or frees as an argument says, such as rt_lib_fork_lock: for its caller, nothing happens to the lock.
 ;;;   So where a library handles fork(), on Linux, Android and macOS, the locks of that bracket are missing in the table: that
-;;;   rt_acr_lib_shutdown_poisoned takes the lifecycle lock, that it frees it, and that a call in between holds it. On iOS they show;
+;;;   rt_acr_lib_shutdown_poisoned takes the lifecycle lock, that it frees it, and that a call in between holds it. On iOS the first two show;
 ;;; - a way to build that starts to pick tags in another place or in another order than today. The printer takes the tags of a closed
 ;;;   program from the function that picks them now, and it prints one text for each routine and set of tags. If the lowering of a closed
-;;;   AArch64 program followed -Os by itself, or if a closed program and an object took different arms for the same tags, it would not show;
+;;;   AArch64 program followed -Os by itself, it would not show. Nor would two arms of one
+;;;   routine for `otel` and `acr-cleanup`, of which a closed program and an object take different ones: they order these tags differently;
 ;;; - whether a lock is the right one: `with no lock seen` needs a way without any. A routine named _locked is taken to hold its
 ;;;   lock: a call that it makes of another such routine that uses a context has a row, but the row never asks about the lock;
 ;;; - that a routine does not return, as one that ends the program. The check takes it that each call returns;
