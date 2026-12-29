@@ -315,9 +315,8 @@ export class AlienDBWorkerHost {
     }
   }
   async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, state = {}, verify) {
-    const slots = [ctx.slot0Bytes, ctx.slot1Bytes], valid = slots.filter(C.isAdmnStructurallyValid);
-    C.need(!valid.length || valid.some(C.isSealedManifestSlotBytes) === !!sealSnap || null,
-      'unsupported-profile', 'only a sealed db has a seal key');
+    const slots = [ctx.slot0Bytes, ctx.slot1Bytes];
+    C.need(C.slotsMatchProfile(slots, !!sealSnap) || null, 'unsupported-profile', 'only a sealed db has a seal key');
     if (!sealSnap) return { slots };
     const sb = (state.sealBridge = await this._resolveSealBridge(sealSrc, sealWasmUrl));
     state.sealKr = sb.openKeyring(sealSnap);
@@ -363,7 +362,7 @@ export class AlienDBWorkerHost {
             freeBytes = await this.adapter.sampleFreeSpace(true);
           }
           inc = this._nextIncarnation++;
-          return this._continueOpen(br, ctx, sel, { expectedSchemaVersion: sv, adapterClass: aCls, freeBytes,
+          return this._continueOpen(br, ctx.ed.edDir, sel, { expectedSchemaVersion: sv, adapterClass: aCls, freeBytes,
             gcHeadroom: gc, incarnation: inc, sealState: sealSt, windows, sds, obTail,
             adapterWritable: !retry && pol0 === 1, requireWritable: !retry && Boolean(reqWr || ctx.isUnstable) });
         };
@@ -403,68 +402,61 @@ export class AlienDBWorkerHost {
     });
   }
   _readReq(r, f) {
-    if (r.kind !== 'ok') throw dbErr(r.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `load ${f}`);
-    return r;
+    return C.need(r.kind === 'ok' ? r : null, r.kind === 'absent' ? 'database-corrupt' : 'persist-failed', `load ${f}`);
   }
-  _loadChunked(br, nm, total, sh, bytes) {
-    // LOAD_CHUNK consumes bytes synchronously. Reuse full chunks within this read only.
-    for (let off = 0, ch; off < total;) {
-      const n = Math.min(WEB_CHUNK_BYTES, total - off);
-      ch = sh ? this.adapter._readSh(sh, off, n, ch) : bytes.subarray(off, off + n);
-      if (ch?.length !== n) throw dbErr('persist-failed', `chunk ${nm}`);
-      execOk(br, OP.LOAD_CHUNK, [nm, BigInt(off), BigInt(total), ch, false]);
-      off += n;
+  // LOAD_CHUNK consumes bytes synchronously. Reuse buffers within this read only.
+  _load(br, op, kind, name, bytes, size = bytes?.length, sh) {
+    if (op === OP.LOAD) return void execOk(br, op, [kind, name, bytes, false]);
+    for (let off = 0, buf; off < size; off += buf.length) {
+      const len = Math.min(WEB_CHUNK_BYTES, size - off);
+      buf = sh ? this.adapter._readSh(sh, off, len, buf) : bytes.subarray(off, off + len);
+      if (buf?.length !== len) throw dbErr('persist-failed', `chunk ${name}`);
+      execOk(br, op, [name, BigInt(off), BigInt(size), buf, false]);
     }
   }
   async _loadOpenSeg(br, edDir, seg, sealSt) {
-    const nm = seg[1], exp = seg[2] ?? 0n, a = this.adapter;
+    const [kind, nm, exp] = seg, a = this.adapter;
     const { sh } = this._readReq(await a._openRead(edDir, nm), nm);
     let sb, size;
     try {
       try { size = sh.getSize(); } catch { throw dbErr('persist-failed', `size ${nm}`); }
-      const n = C.wcCtlIn(38, [!!sealSt, exp, size]);
-      if (n === -2n) return this._loadChunked(br, nm, size, sh);
+      const n = C.wcCtlIn(38, [!!sealSt, exp ?? 0n, size]);
+      if (n === -2n) return this._load(br, OP.LOAD_CHUNK, 0n, nm, null, size, sh);
       if (n == null || n < 0n) throw dbErr('database-corrupt', `${nm} size`);
-      sb = a._readSh(sh, 0, Number(n));
-      if (!sb) throw dbErr('persist-failed', `load ${nm}`);
+      sb = C.need(a._readSh(sh, 0, Number(n)), 'persist-failed', `load ${nm}`);
     } finally { a._closeRead(sh); }
-    if (sealSt) {
-      sb = sealSt.sealBridge.openSegment(sealSt.sealKr, Number(seg[0]), nm, sb);
-      if (C.wcCtl(18, [sb.subarray(0, 8), sb.byteLength]) !== true) throw dbErr('database-corrupt', `${nm} inner ADMS`);
-      if (sb.length > WEB_CHUNK_BYTES) return this._loadChunked(br, nm, sb.length, null, sb);
-    }
-    execOk(br, OP.LOAD, [0n, nm, sb, false]);
+    if (sealSt) sb = sealSt.sealBridge.openSegment(sealSt.sealKr, Number(kind), nm, sb);
+    const op = sealSt ? C.innerSegmentLoadOp(sb) : OP.LOAD;
+    this._load(br, C.need(op < 0 ? null : op, 'database-corrupt', `${nm} inner ADMS`), 0n, nm, sb);
   }
-  async _continueOpen(br, ctx, selBody, {
+  async _continueOpen(br, edDir, selBody, {
     expectedSchemaVersion, requireWritable, adapterWritable, adapterClass, freeBytes, gcHeadroom,
-    incarnation, sealState = null, windows, sds = [], obTail = [] }) {
+    incarnation, sealState, windows, sds, obTail }) {
     const [hdr, , actSeq, , segs, logs] = selBody, [, selGen] = hdr;
     const { sealBridge: sb, sealKr: kr } = sealState ?? {};
     execOk(br, OP.OPEN_BEGIN, [expectedSchemaVersion, requireWritable, adapterWritable,
       BigInt(adapterClass), freeBytes, gcHeadroom, incarnation, ...obTail]);
-    const engFiles = []; for await (const [fn] of ctx.ed.edDir.entries()) if (C.isEngineFileName(fn)) engFiles.push(fn);
+    const engFiles = []; for await (const [fn] of edDir.entries()) if (C.isEngineFileName(fn)) engFiles.push(fn);
     // Older leftovers, then frameless suspects. None is in both.
     let [maxSeq, maxCk, obs, , suspects, more] = execOk(br, OP.INSPECT, [engFiles, [], 64n]);
     while (suspects?.length) {
       const samps = []; for (const sn of suspects) {
         const seq = C.need(C.parseLogSeq(sn), 'database-corrupt', `suspect ${sn}`);
-        let raw = C.need((await this.adapter._readFileVal(ctx.ed.edDir, sn)).bytes, 'persist-failed', `read ${sn}`);
+        let raw = C.need((await this.adapter._readFileVal(edDir, sn)).bytes, 'persist-failed', `read ${sn}`);
         if (sb) raw = sb.checkHigherUnlistedLog(kr, seq, raw);
         samps.push([seq, raw]); obs.push(sn);
       }
       [maxSeq, maxCk, , , suspects, more] = execOk(br, OP.INSPECT, [null, samps, 64n]);
     }
     if (sds.length) execOk(br, OP.OPEN_DEFS, sds);
-    for (const seg of segs) await this._loadOpenSeg(br, ctx.ed.edDir, seg, sealState);
-    for (const lg of logs) {
-      const ln = lg[1];
-      let lb = this._readReq(await this.adapter._readFileVal(ctx.ed.edDir, ln), ln).bytes;
+    for (const seg of segs) await this._loadOpenSeg(br, edDir, seg, sealState);
+    for (const [, ln] of logs) {
+      let lb = this._readReq(await this.adapter._readFileVal(edDir, ln), ln).bytes;
       if (sealState) {
         const args = C.need(windows.get(C.parseLogSeq(ln) ?? 0n), 'database-corrupt', `sealed log ${ln}`);
         lb = sb.unsealLog.apply(sb, [kr].concat(args, lb));
       }
-      if (lb.length > WEB_CHUNK_BYTES) this._loadChunked(br, ln, lb.length, null, lb);
-      else execOk(br, OP.LOAD, [1n, ln, lb, false]);
+      this._load(br, lb.length > WEB_CHUNK_BYTES ? OP.LOAD_CHUNK : OP.LOAD, 1n, ln, lb);
     }
     const [finalLsn] = execOk(br, OP.LOAD, [0n, '', new Uint8Array(0), true]);
     const endBody = execOk(br, OP.OPEN_END, [maxSeq + 1n, this._randomBytes(8)]);
@@ -536,10 +528,8 @@ export class AlienDBWorkerHost {
   }
   _dequeue(db) {
     const it = C.takeHead(db, 'pendingQueue', 'pendingHead');
-    if (it.cancelToken != null) {
-      const s = db.pendingCancelTokens.get(it.cancelToken);
-      if (s) { s.delete(it); if (!s.size) db.pendingCancelTokens.delete(it.cancelToken); }
-    }
+    const tokens = db.pendingCancelTokens.get(it.cancelToken);
+    if (tokens?.delete(it) && !tokens.size) db.pendingCancelTokens.delete(it.cancelToken);
     return it;
   }
   async _pumpQueue(db) {
