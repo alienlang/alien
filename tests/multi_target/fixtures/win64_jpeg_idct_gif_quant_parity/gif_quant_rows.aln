@@ -1,0 +1,138 @@
+(import gif_quant :as q)
+(import observe :as o)
+
+;; Pack one pixel, red in the low byte.
+(def- px ((r i64) (g i64) (b i64) (a i64)) -> i64
+  (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))
+
+;; An opaque pixel.
+(def- rgb ((r i64) (g i64) (b i64)) -> i64 (px r g b 255))
+
+;; Store listed pixels from pixel i on.
+(def- put-pixels ((v !u8-vec) (i i64) (ps (list i64))) -> !u8-vec
+  (if (null ps) v (put-pixels (u8-vec-set-u32 v (fx* i 4) (car ps)) (fx+ i 1) (cdr ps))))
+
+;; Raster of the listed pixels and `tail` bytes that make no pixel.
+(def- pixels ((ps (list i64)) (tail i64)) -> u8-vec
+  (put-pixels (u8-vec-make (fx+ (fx* 4 (len ps)) tail) 201) 0 ps))
+
+;; Show the transparent flag, the padded palette and the index of each pixel.
+(def- show ((name str) (raw u8-vec) (w i64) (diffuse bool)) -> nil !io
+  (let ((r (q/quantize raw w diffuse)))
+    (print (cat name "=" (if (q/quant-transparent r) "1" "0") ":" (o/palette (q/quant-palette r)) ":" (o/bytes (q/quant-indices r))))))
+
+;; Map the same raster with and without error diffusion.
+(def- both ((name str) (raw u8-vec) (w i64)) -> nil !io
+  (progn (show (cat "direct-" name) raw w nil) (show (cat "dither-" name) raw w t)))
+
+;; Rasters that hold less than one pixel, and rasters with bytes behind the last pixel.
+(def- short-rows ((k i64)) -> i64 !io
+  (if (fx>= k 4) 0
+    (progn (both (cat "empty-" (str k)) (pixels nil k) 3) (short-rows (fx+ k 1)))))
+
+;; Two pixels and one to three bytes behind them.
+(def- tail-rows ((k i64)) -> i64 !io
+  (if (fx>= k 4) 0
+    (progn (both (cat "tail-" (str k)) (pixels (list (rgb 9 80 200) (rgb 200 9 80)) k) 3) (tail-rows (fx+ k 1)))))
+
+;; Pixel whose channel at the given shift is v, with 40 in the other two.
+(def- one-channel ((shift i64) (v i64)) -> i64
+  (fxor (fxand 4280821800 (fxxor 4294967295 (fxshl 255 shift))) (fxshl v shift)))
+
+;; Compare a level with its neighbor in the lowest bit and in the lowest bit that is kept.
+(def- bucket-rows ((name str) (shift i64) (vs (list i64))) -> i64 !io
+  (if (null vs) 0
+    (let ((v (car vs)))
+      (show (cat "bucket-" name "-" (str v))
+            (pixels (list (one-channel shift v) (one-channel shift (fxxor v 1)) (one-channel shift (fxxor v 16))) 0) 3 nil)
+      (bucket-rows name shift (cdr vs)))))
+
+;; One pixel for each bit of the three channels.
+(def- bit-pixels ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (bit-pixels (fx- i 1) (cons (fxor 4278190080 (fxshl 1 i)) acc))))
+
+;; Two pixels with alpha a ahead of three opaque ones.
+(def- alpha-rows ((as (list i64))) -> i64 !io
+  (if (null as) 0
+    (let ((p (px 70 140 210 (car as))) (z (rgb 200 20 90)))
+      (both (cat "alpha-" (str (car as))) (pixels (list p p z z z) 0) 3)
+      (alpha-rows (cdr as)))))
+
+;; Twelve pixels whose alpha goes through 126 to 129.
+(def- edge-pixels ((i i64)) -> (list i64)
+  (if (fx>= i 12) nil (cons (px 10 200 30 (fx+ 126 (fxand i 3))) (edge-pixels (fx+ i 1)))))
+
+;; Centers of n consecutive buckets.
+(def- grid ((i i64) (n i64)) -> (list i64)
+  (if (fx>= i n) nil
+    (cons (rgb (fx+ 8 (fx* 16 (fxmod i 16))) (fx+ 8 (fx* 16 (fxmod (fx/ i 16) 16))) (fx+ 8 (fx* 16 (fx/ i 256)))) (grid (fx+ i 1) n))))
+
+;; Palettes around the 256 entry limit, without and with a reserved entry.
+(def- grid-rows ((hole bool) (ns (list i64))) -> i64 !io
+  (if (null ns) 0
+    (let ((n (car ns)))
+      (if hole (both (cat "grid-hole-" (str n)) (pixels (cons 0 (grid 0 n)) 0) 17)
+        (both (cat "grid-" (str n)) (pixels (grid 0 n) 0) 17))
+      (grid-rows hole (cdr ns)))))
+
+;; Noise colors below a mask, with another alpha at each multiple of `holes` when that is not 0.
+(def- cloud ((state i64) (i i64) (n i64) (mask i64) (holes i64)) -> (list i64)
+  (if (fx>= i n) nil
+    (let* ((next (o/noise state)) (x (fxshr next 8))
+           (a (if (and (fx> holes 0) (fx= (fxmod i holes) 0)) (fxand (fx* x 7) 255) 255)))
+      (cons (fxor (fxand x mask) (fxshl a 24)) (cloud next (fx+ i 1) n mask holes)))))
+
+;; Colors that change slowly along the raster.
+(def- ramp ((i i64)) -> (list i64)
+  (if (fx>= i 40) nil
+    (cons (rgb (fx* 3 i) (fx- 200 (fx* 2 i)) (fx+ 90 i)) (ramp (fx+ i 1)))))
+
+;; Widths that cannot be dithered, widths of a few pixels, and one more than the largest that is accepted.
+(def- width-rows ((ws (list i64))) -> i64 !io
+  (if (null ws) 0
+    (progn (show (cat "width-" (str (car ws))) (pixels (ramp 0) 0) (car ws) t) (width-rows (cdr ws)))))
+
+;; Noise in four neighbor buckets, so that the error decides many pixels. One pixel in `holes` is transparent when that is not 0.
+(def- soft ((state i64) (i i64) (n i64) (holes i64)) -> (list i64)
+  (if (fx>= i n) nil
+    (let* ((next (o/noise state)) (x (fxshr next 8)))
+      (cons (px (fx+ (fx+ 96 (fxand x 15)) (fx* 16 (fxand (fxshr x 9) 1)))
+                (fx+ (fx+ 96 (fxand (fxshr x 4) 15)) (fx* 16 (fxand (fxshr x 10) 1)))
+                (fx+ 96 (fxand (fxshr x 11) 15))
+                (if (and (fx> holes 0) (fx= (fxmod i holes) 3)) 0 255))
+            (soft next (fx+ i 1) n holes)))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (let ((levels (list 0 15 16 31 127 128 239 240 255)))
+    (short-rows 0)
+    (tail-rows 1)
+    (bucket-rows "r" 0 levels)
+    (bucket-rows "g" 8 levels)
+    (bucket-rows "b" 16 levels)
+    (show "bucket-low-bits"
+      (pixels (list (rgb 0 0 0) (rgb 15 15 15) (rgb 0 15 0) (rgb 0 0 15) (rgb 15 0 0) (rgb 1 2 4) (rgb 8 8 8)) 0) 3 nil)
+    (show "bucket-high-bits" (pixels (bit-pixels 23 nil) 0) 3 nil)
+    (alpha-rows (list 0 1 63 64 126 127 128 129 191 192 254 255))
+    (both "alpha-only-127" (pixels (list (px 1 2 3 127) (px 1 2 3 127)) 0) 3)
+    (both "alpha-only-128" (pixels (list (px 1 2 3 128) (px 1 2 3 128)) 0) 3)
+    (both "alpha-edge" (pixels (edge-pixels 0) 0) 4)
+    (both "count-order"
+      (pixels (list (rgb 16 0 0) (rgb 0 16 0) (rgb 0 16 0) (rgb 0 16 0) (rgb 0 0 16) (rgb 0 0 16)
+                    (rgb 32 0 0) (rgb 32 0 0) (rgb 0 32 0) (rgb 0 32 0) (rgb 0 32 0)) 0) 3)
+    (both "rgb-order" (pixels (list (rgb 200 0 0) (rgb 0 200 0) (rgb 0 0 200) (rgb 200 200 0) (rgb 0 200 200)) 0) 3)
+    (grid-rows nil (list 255 256 257 300))
+    (grid-rows t (list 254 255 256))
+    (both "cloud" (pixels (cloud 51 0 420 16777215 0) 0) 21)
+    (both "cloud-holes" (pixels (cloud 52 0 420 16777215 5) 0) 21)
+    (both "cloud-low-red" (pixels (cloud 53 0 420 16777023 0) 0) 21)
+    (both "cloud-low-blue" (pixels (cloud 54 0 420 2096959 0) 0) 21)
+    (both "cloud-low-green" (pixels (cloud 55 0 420 16719679 0) 0) 21)
+    (width-rows (list -1 0 1 2 5 40 41 33554431))
+    (show "width-1-direct" (pixels (ramp 0) 0) 1 nil)
+    (both "soft-61" (pixels (soft 61 0 48 0) 0) 8)
+    (both "soft-62" (pixels (soft 62 0 48 0) 0) 7)
+    (both "soft-63" (pixels (soft 63 0 60 7) 0) 10)
+    (both "soft-64" (pixels (soft 64 0 33 0) 0) 4)
+    (print "complete")
+    0))

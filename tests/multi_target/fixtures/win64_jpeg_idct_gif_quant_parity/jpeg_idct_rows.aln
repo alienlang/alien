@@ -1,0 +1,242 @@
+(import jpeg_idct :as idct)
+(import observe :as o)
+(import str :as s)
+
+;; Show eight zigzag entries per row.
+(def- zigzag-cells ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (s/join-nonempty (reverse acc) ",")
+    (zigzag-cells (fx+ i 1) n (cons (str (idct/zz-to-nat i)) acc))))
+
+;; One row for each eighth of the table.
+(def- zigzag-rows ((k i64)) -> i64 !io
+  (if (fx>= k 8) 0
+    (progn (print (cat "zigzag-" (str k) "=" (zigzag-cells (fx* k 8) (fx+ (fx* k 8) 8) nil)))
+           (zigzag-rows (fx+ k 1)))))
+
+;; Fill cells i to n with one value.
+(def- fill ((v !i64-vec) (i i64) (n i64) (x i64)) -> !i64-vec
+  (if (fx>= i n) v (fill (i64-vec-set v i x) (fx+ i 1) n x)))
+
+;; Store position and value pairs into the 64 cells from base on.
+(def- put-pairs ((v !i64-vec) (base i64) (ps (list i64))) -> !i64-vec
+  (if (null ps) v
+    (put-pairs (i64-vec-set v (fx+ base (car ps)) (car (cdr ps))) base (cdr (cdr ps)))))
+
+;; Store whole columns of `height` values, column after column.
+(def- put-columns ((v !i64-vec) (i i64) (height i64) (xs (list i64))) -> !i64-vec
+  (if (null xs) v
+    (put-columns (i64-vec-set v (fx+ 16 (fx+ (fx* 8 (fxmod i height)) (fx/ i height))) (car xs)) (fx+ i 1) height (cdr xs))))
+
+;; Store centered noise in the first `cols` columns and `rows` rows; a skipped cell still takes a step.
+(def- put-noise ((v !i64-vec) (base i64) (i i64) (state i64) (span i64) (cols i64) (rows i64)) -> !i64-vec
+  (if (fx>= i 64) v
+    (let* ((next (o/noise state))
+           (x (fx- (fxmod (fxshr next 8) span) (fx/ span 2)))
+           (inside (and (fx< (fxmod i 8) cols) (fx< (fx/ i 8) rows))))
+      (put-noise (if inside (i64-vec-set v (fx+ base i) x) v) base (fx+ i 1) next span cols rows))))
+
+;; Clear the seven AC cells of workspace row r.
+(def- flat-row ((v !i64-vec) (r i64)) -> !i64-vec
+  (let ((b (fx+ 80 (fx* r 8)))) (fill v (fx+ b 1) (fx+ b 8) 0)))
+
+;; A state of 160 cells: zero coefficients at 16, and -5 everywhere else.
+(def- blank () -> !i64-vec (fill (i64-vec-make 160 -5) 16 80 0))
+
+;; State with the given coefficients.
+(def- pairs ((ps (list i64))) -> !i64-vec (put-pairs (blank) 16 ps))
+
+;; State with value a at row k of column k, so that each column shows one basis vector.
+(def- diagonal ((v !i64-vec) (k i64) (n i64) (a i64)) -> !i64-vec
+  (if (fx>= k n) v (diagonal (i64-vec-set v (fx+ 16 (fx* k 9)) a) (fx+ k 1) n a)))
+
+;; State with dense noise coefficients.
+(def- dense ((seed i64) (span i64)) -> !i64-vec (put-noise (blank) 16 0 seed span 8 8))
+
+;; State with noise in the upper left quarter only.
+(def- quarter ((seed i64) (span i64)) -> !i64-vec (put-noise (blank) 16 0 seed span 4 4))
+
+;; State with noise in the workspace instead of the coefficients.
+(def- workspace ((seed i64)) -> !i64-vec (put-noise (blank) 80 0 seed 6000 8 8))
+
+;; Plane of n words that hold the marker 77.
+(def- plane ((n i64)) -> !i32-vec (i32-vec-make n 77))
+
+;; Constant blocks around the rounding steps and both ends of the pixel range.
+(def- dc-rows ((ds (list i64))) -> i64 !io
+  (if (null ds) 0
+    (progn (print (cat "dc-" (str (car ds)) "=" (o/word-runs (idct/idct-dc-only-i32 (plane 16) 0 2 (car ds)))))
+           (dc-rows (cdr ds)))))
+
+;; Show where a constant block goes inside a wider plane.
+(def- dc-layout ((off i64) (stride i64)) -> nil !io
+  (print (cat "dc-layout-" (str off) "-" (str stride) "=" (o/words (idct/idct-dc-only-i32 (plane 64) off stride -300)))))
+
+;; Show the workspace and the cells behind it after a column pass from column c.
+(def- pass1 ((name str) (st !i64-vec) (c i64)) -> nil !io
+  (print (cat "pass1-" name "=" (o/ints (idct/idct-st-pass1 st c) 80 160 nil))))
+
+;; The same for the pass that reads four columns.
+(def- sparse1 ((name str) (st !i64-vec) (c i64)) -> nil !io
+  (print (cat "sparse1-" name "=" (o/ints (idct/idct-st-pass1-4 st c) 80 160 nil))))
+
+;; Column passes over single basis vectors, flat columns, noise and rounding edges.
+(def- pass1-rows () -> nil !io
+  (progn
+    (pass1 "basis" (diagonal (blank) 0 8 1000) 0)
+    (pass1 "basis-negative" (diagonal (blank) 0 8 -1000) 0)
+    (pass1 "unit" (diagonal (blank) 0 8 1) 0)
+    (pass1 "unit-negative" (diagonal (blank) 0 8 -1) 0)
+    (pass1 "flat" (pairs (list 0 -9 1 0 2 1 3 255 4 -1024 5 1023 6 536870911 7 -536870912)) 0)
+    (pass1 "noise-1" (dense 1 2048) 0)
+    (pass1 "noise-2" (dense 2 65536) 0)
+    (pass1 "noise-3" (dense 3 2000000) 0)
+    ;; Each output meets a sum that ends in 0 and one that ends in 2047 before the 11-bit shift.
+    (pass1 "round-1"
+      (put-columns (blank) 0 8
+        (list -49 2 -74 -73 -93 88 85 -46 23 -81 32 24 -4 -58 -62 71 -6 62 -33 72 17 63 -52 62 -67 -86 4 -70 -57 88 7 -35
+              -62 -57 73 -16 -96 51 6 -74 97 -37 -8 -63 33 -26 36 -51 -18 -16 -57 -58 37 -31 -19 37 44 62 71 -91 65 -75 27 -41)) 0)
+    (pass1 "round-2" (put-columns (blank) 0 8 (list -16 -36 -95 88 43 -93 4 -73 43 2 68 50 9 53 -38 34)) 0)
+    (pass1 "from-5" (dense 4 2048) 5)
+    (pass1 "from-7" (dense 4 2048) 7)
+    (pass1 "from-8" (dense 4 2048) 8)
+    (pass1 "from-9" (dense 4 2048) 9)))
+
+;; The same kinds of columns for the four-column pass.
+(def- sparse1-rows () -> nil !io
+  (progn
+    (sparse1 "basis" (diagonal (blank) 0 4 1000) 0)
+    (sparse1 "basis-negative" (diagonal (blank) 0 4 -1000) 0)
+    (sparse1 "unit" (diagonal (blank) 0 4 1) 0)
+    (sparse1 "unit-negative" (diagonal (blank) 0 4 -1) 0)
+    (sparse1 "flat" (pairs (list 0 -9 1 1023 2 536870911 3 -536870912)) 0)
+    (sparse1 "noise-1" (quarter 5 2048) 0)
+    (sparse1 "noise-2" (quarter 6 2000000) 0)
+    (sparse1 "round-1" (put-columns (blank) 0 4 (list 87 -16 -79 88 -97 14 -40 -33 94 -88 72 64 99 26 79 -2)) 0)
+    (sparse1 "round-2" (put-columns (blank) 0 4 (list 29 -45 0 55 69 94 -69 97 -85 -99 33 90 39 22 -49 54)) 0)
+    (sparse1 "round-3" (put-columns (blank) 0 4 (list -52 42 -4 -35)) 0)
+    (sparse1 "from-2" (quarter 7 2048) 2)
+    (sparse1 "from-3" (quarter 7 2048) 3)
+    (sparse1 "from-4" (quarter 7 2048) 4)
+    (sparse1 "from-5" (quarter 7 2048) 5)))
+
+;; Transform one row held in v, with a marker word on both sides.
+(def- row8 ((name str) (v &i64-vec)) -> nil !io
+  (print (cat "row-" name "="
+              (o/words (idct/idct-row-i32 (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3)
+                                          (i64-vec-ref v 4) (i64-vec-ref v 5) (i64-vec-ref v 6) (i64-vec-ref v 7) (plane 4) 1)))))
+
+;; The same for the four-input row.
+(def- row4 ((name str) (v &i64-vec)) -> nil !io
+  (print (cat "row4-" name "="
+              (o/words (idct/idct-row4-i32 (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3) (plane 4) 1)))))
+
+;; Run both row functions on a value without AC terms.
+(def- flat-rows ((wide bool) (xs (list i64))) -> i64 !io
+  (if (null xs) 0
+    (let* ((name (cat "flat-" (str (car xs)))) (v (i64-vec-set (i64-vec-make 8 0) 0 (car xs))))
+      (if wide (row8 name v) (row4 name v))
+      (flat-rows wide (cdr xs)))))
+
+;; Run a row function on one input at a time.
+(def- basis-rows ((wide bool) (k i64) (n i64)) -> i64 !io
+  (if (fx>= k n) 0
+    (let ((name (cat "basis-" (str k))) (v (i64-vec-set (i64-vec-make 8 0) k 2000)))
+      (if wide (row8 name v) (row4 name v))
+      (basis-rows wide (fx+ k 1) n))))
+
+;; Run a row function on noise from consecutive seeds.
+(def- noise-rows ((wide bool) (seed i64) (n i64)) -> i64 !io
+  (if (fx>= seed n) 0
+    (let ((name (cat "noise-" (str seed))) (v (put-noise (i64-vec-make 64 0) 0 0 seed 6000 8 1)))
+      (if wide (row8 name v) (row4 name v))
+      (noise-rows wide (fx+ seed 1) n))))
+
+;; Values at the rounding step of zero, and at the first pixel past each end.
+(def- flats () -> (list i64) (list -4113 -4112 -4081 -4080 -17 -16 15 16 4047 4048 4079 4080))
+
+;; Noise rows with flat rows between them, for both branches of the row pass.
+(def- mixed () -> !i64-vec (flat-row (flat-row (flat-row (workspace 31) 1) 4) 6))
+
+;; Row passes over a whole workspace, and from start rows around the limit.
+(def- pass2 ((name str) (st !i64-vec) (off i64) (stride i64) (r i64)) -> nil !io
+  (print (cat "pass2-" name "=" (o/words (idct/idct-pass2-st-i32 st (plane 40) off stride r)))))
+
+;; The same for the pass that reads four columns.
+(def- sparse2 ((name str) (st !i64-vec) (off i64) (stride i64) (r i64)) -> nil !io
+  (print (cat "sparse2-" name "=" (o/words (idct/idct-pass2-st-4-i32 st (plane 40) off stride r)))))
+
+;; Start a pass at each row in rs; the plane offset of the first row stays the caller's.
+(def- pass2-from ((wide bool) (rs (list i64))) -> i64 !io
+  (if (null rs) 0
+    (let* ((r (car rs)) (name (cat "from-" (str r))) (off (fx+ 2 (fx* 4 r))))
+      (if wide (pass2 name (workspace 33) off 4 r) (sparse2 name (workspace 33) off 4 r))
+      (pass2-from wide (cdr rs)))))
+
+;; The complete transform of a coefficient block.
+(def- full ((name str) (st &i64-vec) (off i64) (stride i64)) -> nil !io
+  (print (cat "full-" name "=" (o/words (idct/idct-full-8x8-i32! st (plane 40) off stride)))))
+
+;; The complete transform for baseline blocks.
+(def- base ((name str) (st &i64-vec)) -> nil !io
+  (print (cat "base-" name "=" (o/words (idct/idct-full-8x8-i32-base! st (plane 40) 1 3)))))
+
+;; One AC coefficient at a time, by zigzag index.
+(def- full-basis ((ks (list i64))) -> i64 !io
+  (if (null ks) 0
+    (progn (full (cat "basis-" (str (car ks))) (pairs (list (idct/zz-to-nat (car ks)) 700)) 1 3)
+           (full-basis (cdr ks)))))
+
+;; Blocks on both sides of the 2^30 input range, and blocks beyond 2^32 where only the difference of two large terms is visible.
+(def- full-rows () -> nil !io
+  (progn
+    (full "zero" (blank) 1 3)
+    (full "dc" (pairs (list 0 -300)) 1 3)
+    (full-basis (list 1 2 3 9 20 35 54 63))
+    (full "noise-1" (dense 41 400) 1 3)
+    (full "noise-2" (dense 42 2048) 1 3)
+    (full "noise-3" (dense 43 65536) 1 3)
+    (full "limit-low" (pairs (list 0 -1073741824 32 -1073741824 8 90)) 1 3)
+    (full "limit-high" (pairs (list 0 1073741823 32 1073741823 8 90)) 1 3)
+    (full "limit-cancel" (pairs (list 0 1073741823 32 1073741819 8 90)) 1 3)
+    (full "past-low" (pairs (list 0 -1073741825 32 -1073741833 8 90)) 1 3)
+    (full "past-high" (pairs (list 0 1073741824 32 1073741816 8 90)) 1 3)
+    (full "past-last" (pairs (list 0 9 63 1073741824)) 1 3)
+    (full "clamp-high-3" (pairs (list 0 4294967297 32 4294967293)) 1 3)
+    (full "clamp-high-4" (pairs (list 0 4294967297 32 4294967292)) 1 3)
+    (full "clamp-low-3" (pairs (list 0 -4294967297 32 -4294967293)) 1 3)
+    (full "clamp-low-4" (pairs (list 0 -4294967297 32 -4294967292)) 1 3)
+    (full "clamp-wide" (pairs (list 0 576460752303423488 32 -576460752303423488 8 7)) 1 3)
+    (full "layout" (dense 44 900) 5 4)
+    (base "noise" (dense 45 2048))
+    (base "dc-low" (pairs (list 0 -1073741824 8 90 1 5)))
+    (base "dc-high" (pairs (list 0 1073741823 8 90 1 5)))
+    (base "dc-past-low" (pairs (list 0 -1073741825 32 -1073741816)))
+    (base "dc-past-high" (pairs (list 0 1073741824 32 1073741816 9 300)))
+    (base "clamp" (pairs (list 0 4294967305 32 4294967288 9 300)))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (zigzag-rows 0)
+    (dc-rows (list -1099511627776 -8192 -1040 -1029 -1028 -1027 -1021 -1020 -13 -12 -5 -4 -3 0 3 4 5 11 12
+                   1011 1012 1019 1020 1027 1028 8192 1099511627776))
+    (dc-layout 0 2)
+    (dc-layout 1 3)
+    (dc-layout 5 7)
+    (pass1-rows)
+    (sparse1-rows)
+    (flat-rows t (flats))
+    (basis-rows t 0 8)
+    (noise-rows t 11 17)
+    (flat-rows nil (flats))
+    (basis-rows nil 0 4)
+    (noise-rows nil 21 27)
+    (pass2 "mixed" (mixed) 1 3 0)
+    (pass2 "noise" (workspace 32) 0 2 0)
+    (pass2-from t (list 5 7 8 9))
+    (sparse2 "mixed" (mixed) 1 3 0)
+    (sparse2 "noise" (workspace 32) 0 2 0)
+    (pass2-from nil (list 5 7 8 9))
+    (full-rows)
+    (print "complete")
+    0))
