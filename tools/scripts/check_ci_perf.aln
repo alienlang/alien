@@ -1,0 +1,105 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_ci_perf.aln -- CI budgets: job counts and time limits of the workflows, and times of finished runs.
+;;; Usage (build/alien-run --lib-dir lib tools/scripts/check_ci_perf.aln ...):
+;;;   [--allow-unbudgeted]
+;;;       Compares the workflow files with bench/perf_guard/budgets.json. Needs only alien-run, no network and no git.
+;;;   --ingest --run RUN.json --jobs JOBS.json [--jobs MORE.json]... [--ledger FILE]
+;;;       Adds one finished run to the ledger, from the GitHub API answers for the run and for all pages of its jobs. Reads
+;;;       the workflow file from git at the commit of the run. A run that is already there is refused.
+;;;   --hosted [--ledger FILE] [--strict-hosted]
+;;;       Prints the median of the newest five usable runs. Only --strict-hosted turns a slow or missing budget into exit 1.
+;;;   --hosted-baseline METRIC [--ledger FILE]
+;;;       Records the present value of METRIC with its five runs, as a budget needs it.
+;;; The ledger is bench/history/ci_hosted.jsonl unless --ledger names another file. Only one command may write to a ledger at a
+;;; time: nothing locks it, and of two writers one would lose its line.
+;;; Exit status: 0 pass, 1 over budget or no baseline yet, 2 unreadable input or usage error.
+(import sh :as sh)
+(import str :as s)
+(import sjson :as js)
+(import perf_guard.ci_perf :as cip)
+(import perf_guard.ci_hosted :as cih)
+(import perf_guard_verdict :as pgv)
+
+;; Prints static rows rs and returns the exit status.
+(def- report ((rs (list (vec any))) (allow bool) (rc i64)) -> i64 !io
+  (if (null rs) rc
+    (let* ((r (car rs)) (v (at r 3)) (bad (or (equal v "FAIL") (and (equal v "NEW") (not allow)))))
+      (progn
+        (print (cat "[" v "] " (at r 0) " = " (str (at r 1))
+                    (if (equal v "NEW") " (no baseline yet)" (cat " (budget " (str (at r 2)) ")"))
+                    (if (equal v "FAIL")
+                      (cat ": raise it with Perf-Budget-Raise: " (at r 0) " " (str (at r 2)) "->" (str (at r 1)) " <reason>") "")))
+        (report (cdr rs) allow (if bad 1 rc))))))
+
+;; Budgets file of the working tree.
+(def- budgets () -> any (!fs-ro !try)
+  (let ((d (js/decode (read-file "bench/perf_guard/budgets.json"))))
+    (if (and (eq (car d) 'ok) (mapp (cdr d))) (cdr d) (error "unreadable bench/perf_guard/budgets.json"))))
+
+;; Measures the working tree and compares it with the budgets.
+(def- run-static ((allow bool)) -> i64 (!io !fs-ro !exec !try)
+  (let ((m (cip/read-metrics "."))) (report (cip/static-rows m (js/jget-map (budgets) "sizes" (make-map)) (cip/static-ids) nil) allow 0)))
+
+;; Prints hosted metrics ids of ledger l against budgets b. A missing value is said, not guessed.
+(def- hosted-rows ((l (vec any)) (vs any) (b any) (ids (list str)) (strict bool) (rc i64)) -> i64 !io
+  (cond ((null ids) rc)
+        ((not (has vs (car ids))) (progn (print (cat "[INFO] " (car ids) ": " (cih/hosted-note l (car ids)))) (hosted-rows l vs b (cdr ids) strict rc)))
+        (t (let* ((r (pgv/make-row b nil (car ids) (list (get vs (car ids))) (make-map))) (v (at r 5)) (bad (or (equal v "WARN") (equal v "NEW"))))
+             (progn (print (cat "[" (if (and strict bad) "FAIL" v) "] " (car ids) " = " (str (at r 2))
+                                (if (equal v "NEW") " (no baseline yet)" (cat " (budget " (str (at r 3)) ", limit " (str (at r 4)) ")"))))
+                    (hosted-rows l vs b (cdr ids) strict (if (and strict bad) 1 rc)))))))
+
+;; Prints errors es.
+(def- print-errs ((es (list str))) -> i64 !io (if (null es) 2 (progn (print (cat "[ERROR] " (car es))) (print-errs (cdr es)))))
+
+;; Compares the ledger with the budgets.
+(def- run-hosted ((ledger str) (strict bool)) -> i64 (!io !fs-ro !try)
+  (let* ((l (cih/load-ledger ledger)) (b (budgets)) (es (cih/baseline-errs l (js/jget-map b "sizes" (make-map)) (cih/hosted-ids) nil))
+         (rc (hosted-rows l (cih/hosted-values l) b (cih/hosted-ids) strict 0)))
+    (if (null es) rc (print-errs es))))
+
+;; Adds line to the ledger file, if the result is still a sound ledger.
+(def- append-line ((ledger str) (line str)) -> i64 (!io !fs-ro !fs !try)
+  (let* ((_l (cih/load-ledger ledger)) (old (if (sh/file-p ledger) (read-file ledger) ""))
+         (new (cat old (if (or (equal old "") (s/ends-with old "\n")) "" "\n") line "\n")) (_c (cih/read-ledger new)))
+    (if (sh/write-atomic ledger new nil) (progn (print line) 0) (error (cat "cannot write " ledger)))))
+
+;; Reads every file in ps.
+(def- read-all ((ps (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null ps) (reverse acc) (read-all (cdr ps) (cons (read-file (car ps)) acc))))
+
+;; Turns the API answers for one run into a ledger line.
+(def- run-ingest ((run str) (jobs (list str)) (ledger str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((rt (read-file run)) (src (cih/run-source rt)) (g (sh/exec-cmd (list "git" "show" (cat (car src) ":" (cdr src))) "")))
+    (if (not (fx= (at g 0) 0)) (error (cat "cannot read " (cdr src) " at " (car src) "; fetch that commit first"))
+      (append-line ledger (cih/ingest rt (read-all jobs nil) (at g 1))))))
+
+;; Options in as over o. "error" is set for an unknown or incomplete one.
+(def- parse ((as (list str)) (o any)) -> any
+  (cond ((null as) o)
+        ((member (car as) (list "--allow-unbudgeted" "--ingest" "--hosted" "--strict-hosted")) (parse (cdr as) (put o (car as) t)))
+        ((or (null (cdr as)) (equal (car (cdr as)) "") (s/starts-with (car (cdr as)) "--")) (put o "error" t))
+        ((equal (car as) "--jobs") (parse (cdr (cdr as)) (put o "--jobs" (append (get o "--jobs") (list (car (cdr as)))))))
+        ((member (car as) (list "--run" "--ledger" "--hosted-baseline")) (parse (cdr (cdr as)) (put o (car as) (car (cdr as)))))
+        (t (put o "error" t))))
+
+;; True when o holds only keys from ks, besides --ledger.
+(def- only-p ((o any) (ks (list str))) -> bool
+  (map-fold (lambda ((acc bool) (k str) (v any)) -> bool (and acc (or (null v) (equal k "--ledger") (if (member k ks) t nil)))) t o))
+
+;; Runs the command that o asks for, or returns -1 when the options do not fit together.
+(def- dispatch ((o any) (explicit bool)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((ledger (get o "--ledger")))
+    (cond ((get o "error") -1)
+          ((get o "--ingest") (if (and (get o "--run") (get o "--jobs") (only-p o (list "--ingest" "--run" "--jobs"))) (run-ingest (get o "--run") (get o "--jobs") ledger) -1))
+          ((get o "--hosted") (if (only-p o (list "--hosted" "--strict-hosted")) (run-hosted ledger (get o "--strict-hosted")) -1))
+          ((get o "--hosted-baseline") (if (only-p o (list "--hosted-baseline")) (append-line ledger (cih/baseline-line (cih/load-ledger ledger) (get o "--hosted-baseline"))) -1))
+          ((and (not explicit) (only-p o (list "--allow-unbudgeted"))) (run-static (get o "--allow-unbudgeted"))) (t -1))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((as (cdr (sys-argv))) (o (parse as (map "--ledger" (cih/ledger-path) "--jobs" nil)))
+         (r (xa-try (lambda () -> i64 (dispatch o (if (member "--ledger" as) t nil))))))
+    (cond ((not (eq (at r 0) 'ok)) (progn (print (cat "[ERROR] check_ci_perf: " (str (at r 1)))) 2))
+          ((fx< (at r 1) 0) (progn (print "check_ci_perf: unknown or conflicting options; the usage is at the top of the script") 2))
+          (t (at r 1)))))

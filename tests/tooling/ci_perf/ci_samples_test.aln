@@ -1,0 +1,166 @@
+;;; tests/tooling/ci_perf/ci_samples_test.aln -- CI samples of Perf-Guard: sums, geometric mean, missing tools and failing samples.
+;;; A stand-in for perf writes fixed counts, so the arithmetic is checked without hardware counters.
+(import sh :as sh)
+(import str :as s)
+(import perf_guard.catalog :as pgc)
+(import perf_guard.ci_samples :as cis)
+(import perf_guard.measure :as pgm)
+(import perf_guard.report :as pgr)
+(import perf_guard_verdict :as pgv)
+(import sjson :as js)
+
+;; Prepends label to fails when ok is false.
+(def- chk ((label str) (ok bool) (fails (list str))) -> (list str) (if ok fails (cons label fails)))
+
+;; Sample named n whose commands are the shell texts cs. Each must print OK.
+(def- row ((n str) (cs (list str))) -> any (vec n (cmds cs nil) nil ""))
+;; Commands of row.
+(def- cmds ((cs (list str)) (acc (list any))) -> (list any)
+  (if (null cs) (reverse acc) (cmds (cdr cs) (cons (vec "OK" (list "/bin/sh" "-c" (car cs))) acc))))
+
+;; Six samples with the catalog's names. The last one runs the shell texts cs.
+(def- rows ((cs (list str))) -> (list any)
+  (list (row "ci.phase0_quick" (list "echo OK")) (row "ci.test_lib_sample" (list "echo OK")) (row "ci.test_media_sample" (list "echo OK" "echo OK" "echo OK" "echo OK"))
+        (row "ci.test_ml_cpu_sample" (list "echo OK")) (row "ci.test_touch_sample" (list "echo OK" "echo OK")) (row "ci.lean_verify_sample" cs)))
+
+;; Runs samples rs in directory d with n repetitions and the stand-in perf.
+(def- go ((d str) (rs (list any)) (cpus (list i64)) (perf bool)) -> any (!io !fs-ro !exec !try)
+  (cis/measure (map "root" d "work" (cat d "/work") "perf" perf "perf-bin" (cat d "/perf") "perf-full" nil "taskset-bin" (sh/which "taskset") "mc-cpus" cpus
+                    "cpus" cpus "reps" 3 "ci-samples" rs)
+               (map "samples" (map "size.x" (list 1)) "errors" nil "skips" nil "notes" nil)))
+
+;; Samples of metric id in state st.
+(def- got ((st any) (id str)) -> any (get (get st "samples") id))
+
+;; True when lists of whole numbers are equal.
+(def- same ((a any) (b (list i64))) -> bool (equal a b))
+
+;; Sums over commands, the mean of each repetition, and what a skip or a failure does.
+(def- test-measure ((d str) (cpus (list i64)) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((_p (sh/write-atomic (cat d "/perf") "#!/bin/sh\nout=$5\nshift 6\n\"$@\"\nr=$?\nprintf '1000 instructions:u\\n 0.700 seconds time elapsed\\n' > \"$out\"\nexit $r\n" 493))
+         (_w (sh/mkdir-p (cat d "/work"))) (mean "ci.geomean.insns") (last "ci.lean_verify_sample")
+         (a (go d (rows (list "echo OK")) cpus t)) (b (go d (rows (list "echo OK; echo ' [SKIP] no tool'")) cpus t)) (c (go d (rows (list "echo OK; exit 3")) cpus t))
+         (e (go d (rows (list "echo nothing")) cpus t)) (late (go d (rows (list "echo x >> work/n; [ $(wc -l < work/n) -lt 3 ] || echo '[SKIP] late'; echo OK")) cpus t))
+         (early (go d (rows (list "echo x >> work/m; [ $(wc -l < work/m) -gt 1 ] || echo '[SKIP] early'; echo OK")) cpus t))
+         (once (go d (rows (list "echo x >> work/k; [ $(wc -l < work/k) -ne 2 ] || exit 1; echo OK")) cpus t))
+         (both (go d (rows (list "echo '[SKIP] no tool'; exit 3")) cpus t))
+         (cold (go d (rows (list "[ \"$NO_CACHE$ALIEN_NO_MACRO_CACHE$ALIEN_NO_MOD_CACHE$ALIEN_NO_DERIVED_CACHE$ALIEN_SCRIPT_NO_CACHE\" = 11111 ] && echo OK")) cpus t))
+         (ts (cat d "/taskset")) (_t (sh/write-atomic ts (cat "#!/bin/sh\n[ \"$1 $2\" = '-c 5,6,7,8' ] || exit 9\ntouch '" d "/pinned'\nshift 2\nexec \"$@\"\n") 493))
+         (pin (cis/measure (map "root" d "work" (cat d "/work") "perf" t "perf-bin" (cat d "/perf") "perf-full" nil "taskset-bin" ts "mc-cpus" (list 5 6 7 8 9) "cpus" (list 5) "reps" 1
+                                "ci-samples" (list (row "ci.test_touch_sample" (list "echo OK")))) (map "samples" (make-map) "errors" nil "skips" nil "notes" nil)))
+         (tool (go d (list (vec "ci.test_ml_cpu_sample" (cmds (list "echo OK") nil) nil "no-such-cc")) cpus t))
+         (part (go d (cdr (rows (list "echo OK"))) cpus t)) (np (go d (rows (list "echo OK")) cpus nil)) (few (go d (rows (list "echo OK")) (list 1 2 3) t)))
+    (->> f
+      (chk (cat "clean run: " (str a)) (and (null (get a "errors")) (null (get a "ci-skips")) (same (got a "ci.phase0_quick.insns") (list 1000 1000 1000))
+                                            (same (got a "ci.test_media_sample.insns") (list 4000 4000 4000)) (same (got a "ci.test_media_sample.secs") (list 3 3 3))))
+      ;; Counts 1000, 1000, 4000, 1000, 2000 and 1000 have the mean 1000 * 8^(1/6).
+      (chk (cat "mean: " (str (got a mean))) (same (got a mean) (list 1414 1414 1414)))
+      (chk (cat "skip: " (str b)) (and (null (get b "errors")) (null (got b mean)) (null (got b (cat last ".insns"))) (pairp (got b "ci.phase0_quick.insns"))
+                                       (s/contains (cdr (car (get b "ci-skips"))) "no tool") (null (get b "skips"))))
+      (chk "skip in a later repetition drops the earlier numbers" (and (null (get late "errors")) (null (got late (cat last ".secs"))) (null (got late mean)) (pairp (get late "ci-skips"))))
+      (chk "skipped once stays skipped" (and (null (got early (cat last ".secs"))) (null (got early mean)) (fx= (len (get early "ci-skips")) 1)))
+      (chk "failed once gives no mean" (and (fx= (len (get once "errors")) 1) (null (got once mean))))
+      (chk "a failure is no skip" (and (fx= (len (get both "errors")) 1) (null (get both "ci-skips"))))
+      (chk (cat "caches are off: " (str (get cold "errors"))) (null (get cold "errors")))
+      (chk (cat "pinned to the first four cores: " (str (get pin "errors"))) (and (null (get pin "errors")) (sh/file-p (cat d "/pinned"))))
+      (chk "missing program" (and (null (get tool "errors")) (s/contains (car (cis/skip-texts (get tool "ci-skips") nil)) "ci.test_ml_cpu_sample: no-such-cc not found")))
+      (chk "strict refuses a skip" (pairp (pgv/strict-check t t nil t t (map "x" 1) nil (cis/skip-texts (get b "ci-skips") nil) nil)))
+      (chk "other samples survive a skip" (same (got b "size.x") (list 1)))
+      (chk "failed command" (and (fx= (len (get c "errors")) 1) (s/contains (car (get c "errors")) "ci.lean_verify_sample: failed rc=3") (null (got c mean)) (null (got c (cat last ".insns"))) (null (get c "ci-skips"))))
+      (chk "missing success line" (and (fx= (len (get e "errors")) 1) (s/contains (car (get e "errors")) "exited 0 without")))
+      (chk "five samples give no mean" (and (null (got part mean)) (null (get part "errors")) (pairp (got part (cat last ".insns")))))
+      (chk "no counters, no mean" (and (null (got np mean)) (null (got np "ci.phase0_quick.insns")) (same (got np "ci.phase0_quick.secs") (list 1 1 1))))
+      (chk "three cores" (and (fx= (len (get few "ci-skips")) 6) (null (get few "skips")) (fx= (len (cis/skip-texts (get few "ci-skips") nil)) 6) (null (got few "ci.phase0_quick.secs")))))))
+
+;; Expected and exempt ids for full, partial and skipped runs.
+(def- test-ids ((f (list str))) -> (list str)
+  (let* ((all (pgc/ci-samples)) (sk (list (cons "ci.lean_verify_sample" "x"))) (ex (cis/expected-ids all sk t)))
+    (->> f
+      (chk "all" (and (fx= (len (cis/expected-ids all nil t)) 13) (fx= (len (cis/expected-ids all nil nil)) 6)))
+      (chk "part of the samples" (not (member "ci.geomean.insns" (cis/expected-ids (cdr all) nil t))))
+      (chk "a skip takes the mean along" (and (fx= (len ex) 10) (not (member "ci.geomean.insns" ex)) (not (member "ci.lean_verify_sample.insns" ex))))
+      (chk "exempt" (and (null (cis/skipped-ids nil)) (fx= (len (cis/skipped-ids sk)) 3) (member "ci.geomean.insns" (cis/skipped-ids sk))))
+      (chk "selection" (and (null (cis/select "quick" "")) (fx= (len (cis/select "full" "")) 6) (fx= (len (cis/select "full" "ci.test_")) 4) (null (cis/select "full" "hello"))
+                            (pgc/nothing-selected-for-p "quick" "quick" nil "ci.test_" "x86-64-linux") (not (pgc/nothing-selected-for-p "full" "full" nil "ci.test_" "x86-64-linux"))))
+      (chk "ids are registered" (all-in-p (cis/expected-ids all nil t) (pgc/all-host-ids))))))
+
+;; True when every element of xs is in ys.
+(def- all-in-p ((xs (list str)) (ys (list str))) -> bool (cond ((null xs) t) ((member (car xs) ys) (all-in-p (cdr xs) ys)) (t nil)))
+
+;; Classes, limits and the Lean version check.
+(def- test-rules ((f (list str))) -> (list str)
+  (let* ((pin "leanprover/lean4:v4.36.0\n") (b (map "profiles" nil)) (p (map "ci.phase0_quick.insns" 1000 "ci.phase0_quick.secs" 2))
+         (v (lambda ((id str) (x i64)) -> str (at (pgv/make-row b p id (list x x x) (map "perf-ok" t "quiet-ok" t)) 5))))
+    (->> f
+      (chk "class" (and (equal (pgv/metric-cat "ci.geomean.insns") "ci_insns") (pgv/host-metric-p "ci.geomean.insns") (equal (pgv/metric-cat "ci.phase0_quick.secs") "wall")
+                        (pgv/host-metric-p "ci.phase0_quick.secs") (fx= (pgv/max-tol "ci_insns") 500)))
+      (chk "five percent" (and (equal (funcall v "ci.phase0_quick.insns" 1050) "PASS") (equal (funcall v "ci.phase0_quick.insns" 1051) "FAIL") (equal (funcall v "ci.phase0_quick.insns" 900) "IMPROVED")))
+      (chk "seconds only warn" (and (equal (funcall v "ci.phase0_quick.secs" 3) "PASS") (equal (funcall v "ci.phase0_quick.secs" 4) "WARN")))
+      (chk "limit per commit" (and (fx= (pgv/gate1-limit b "ci.phase0_quick.insns" "ci_insns" 10000 t) 10250) (fx= (pgv/default-tol "ci_insns") 500) (fx= (pgv/tol-of (map "tolerance_bp" (map "ci_insns" 9999)) "ci_insns") 500)))
+      (chk "no baseline" (equal (funcall v "ci.geomean.insns" 5) "NEW"))
+      (chk "pinned Lean" (and (equal (cis/missing-tool "/x/lean" "Lean (version 4.36.0, x86_64-unknown-linux-gnu, commit abc, Release)\n" pin) "")))
+      (chk "other Lean" (and (s/contains (cis/missing-tool "/x/lean" "Lean (version 4.36.1, x86_64)" pin) "is not 4.36.0") (s/contains (cis/missing-tool "/x/lean" "Lean (version 14.36.0, x)" pin) "is not")
+                             (s/contains (cis/missing-tool "/x/lean" "" pin) "is not")))
+      (chk "no Lean" (s/contains (cis/missing-tool nil "" pin) "not found on PATH")) (chk "no pin" (equal (cis/missing-tool "/x/lean" "version 4.36.0," "") "unreadable lean-toolchain"))
+      (chk "mean" (and (fx= (cis/geomean (list 7 7 7)) 7) (fx= (cis/geomean (list 1000000000000 4000000000000)) 2000000000000) (fx= (cis/geomean (list 1 100)) 10))))))
+
+;; Every file of a sample is pinned, and its digest reaches the rows of the report, so changed inputs are never compared.
+(def- test-pins ((f (list str))) -> (list str) (!fs-ro !try)
+  (let* ((fs (pgc/ci-sample-files (pgc/ci-samples))) (d (js/decode (read-file "bench/perf_guard/budgets.json"))) (wls (get (cdr d) "workloads"))
+         (sha (lambda ((id str) (m any)) -> str (pgr/row-workload-sha id m))) (one "tests/stdlib/codec/elf_checked_test.aln"))
+    (->> f
+      (chk "files are frozen" (and (fx= (len fs) 24) (all-in-p fs (pgc/frozen-workloads))))
+      (chk "digest of one file" (equal (funcall sha "ci.test_lib_sample.insns" wls) (get wls one)))
+      (chk "digest of many files" (let ((a (funcall sha "ci.test_touch_sample.insns" wls)) (m (funcall sha "ci.geomean.insns" wls)) (w2 (put wls "tests/touch/unit/test_ambp_stream.aln" (s/repeat "0" 64))))
+                                    (and (fx= (len a) 64) (fx= (len m) 64) (not (equal a (funcall sha "ci.test_touch_sample.secs" w2))) (not (equal m (funcall sha "ci.geomean.insns" w2)))
+                                         (equal (funcall sha "ci.test_lib_sample.insns" w2) (get wls one)))))
+      (chk "no digest without files" (and (equal (funcall sha "ci.phase0_quick.insns" wls) "") (equal (funcall sha "ci.workflow.linux_jobs" wls) "") (equal (funcall sha "compile.hello_o1_x64.insns" wls) (get wls "examples/hello_pure.aln")))))))
+
+;; Runs a real sample of the catalog, so a wrong command or success line does not wait for the benchmark host.
+(def- test-real ((tmp str) (cpus (list i64)) (f (list str))) -> (list str) (!io !fs-ro !exec !try)
+  (let* ((c (sh/cwd)) (st (cis/measure (map "root" (if (stringp c) c "") "work" tmp "perf" nil "perf-bin" "" "perf-full" nil "taskset-bin" (sh/which "taskset") "mc-cpus" cpus "cpus" cpus
+                                            "reps" 1 "ci-samples" (cis/select "full" "ci.test_touch"))
+                                       (map "samples" (make-map) "errors" nil "skips" nil "notes" nil))))
+    (chk (cat "real touch sample: " (str (get st "errors")) (str (get st "ci-skips"))) (and (null (get st "errors")) (null (get st "ci-skips")) (pairp (got st "ci.test_touch_sample.secs"))) f)))
+
+;; The real guard under --strict-profile with a wrong Lean: the skip must reach the strict check, and only that check.
+(def- test-strict ((tmp str) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (or (sh/exec-p "/usr/bin/lean") (sh/exec-p "/bin/lean") (sh/exec-p "/usr/local/bin/lean")) (progn (print "[SKIP] strict guard run: a system Lean comes before the stand-in") f)
+    (let* ((d (js/decode (read-file "bench/perf_guard/budgets.json"))) (b (put (cdr d) "profiles" (vec (map "host" (pgm/host-id) "metrics" (map "ci.lean_verify_sample.secs" 5))))) (p (cat tmp "/b.json"))
+           (_w (and (sh/mkdir-p (cat tmp "/bin")) (sh/write-atomic p (pgv/emit-budgets b) nil) (sh/write-atomic (cat tmp "/bin/lean") "#!/bin/sh\necho 'Lean (version 4.0.0, x)'\n" 493)))
+           (go1 (lambda ((extra (list str))) -> (vec any)
+                  (sh/exec-cmd (append (list "env" (cat "HOME=" tmp) (cat "PATH=" tmp "/bin:/usr/bin:/bin") "build/alien-run" "--lib-dir" "lib" "tools/scripts/check_perf_guard.aln" "--full" "--only" "ci.lean" "--no-perf" "--no-valgrind" "--budgets" p) extra) "")))
+           (a (go1 (list "--strict-profile"))) (n (go1 nil)))
+      (->> f
+        (chk (cat "strict: " (s/trunc (at a 1) 3000 "")) (and (fx= (at a 0) 2) (s/contains (at a 1) "[ERROR] --strict-profile: skipped ci.lean_verify_sample: lean on PATH is not 4.36.0")))
+        (chk "not strict" (and (s/contains (at n 1) "[SKIP] ci.lean_verify_sample") (not (s/contains (at n 1) "[ERROR]"))))))))
+
+;; The real guard in a directory with nothing but a broken ledger: it must warn about the ledger, not count it as an error.
+(def- test-ledger ((tmp str) (f (list str))) -> (list str) (!fs-ro !fs !exec !try)
+  (let* ((c (sh/cwd)) (root (if (stringp c) c "")) (_w (and (sh/mkdir-p (cat tmp "/bench/history")) (sh/write-atomic (cat tmp "/bench/history/ci_hosted.jsonl") "{}\n" nil)))
+         (_l (sh/exec-cmd (list "ln" "-s" (cat root "/build") (cat tmp "/build")) ""))
+         (r (sh/exec-in-dir tmp nil (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") (cat root "/tools/scripts/check_perf_guard.aln") "--full" "--only" "ci.lean" "--no-perf" "--no-valgrind"
+                                          "--skip-workload-check" "--budgets" (cat root "/bench/perf_guard/budgets.json")) "")))
+    (chk (cat "broken ledger: " (s/trunc (at r 1) 2000 "")) (and (s/contains (at r 1) "[WARN] ci.hosted.*: ledger line 1: unknown schema") (not (s/contains (at r 1) "[ERROR] ci.hosted"))) f)))
+
+;; Joins failure labels.
+(def- join ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join (cdr xs) (cat acc (if (equal acc "") "" "; ") (car xs)))))
+
+;; First four CPUs that this process may use, or nil.
+(def- cpus4 () -> (list i64) (!exec !try)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "for c in $(seq 0 511); do taskset -c $c true 2>/dev/null && echo $c; done | head -n 4") "")))
+    (nums (s/split-ws (at r 1)) nil)))
+;; Numbers of xs, or nil when there are fewer than four.
+(def- nums ((xs (list str)) (acc (list i64))) -> (list i64)
+  (cond
+    ((pairp xs) (nums (cdr xs) (cons (s/parse-uint (car xs)) acc)))
+    ((fx< (len acc) 4) nil)
+    (t (reverse acc))))
+
+;; Runs every check from the repository root.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let* ((c (cpus4)) (f1 (sh/with-temp-dir "alien_ci_ledger" (lambda ((tmp str)) -> (list str) (test-ledger tmp nil)))) (f0 (sh/with-temp-dir "alien_ci_strict" (lambda ((tmp str)) -> (list str) (test-strict tmp (test-pins (test-rules (test-ids f1)))))))
+         (fails (if (null c) (progn (print "[SKIP] CI sample runs: need taskset and 4 CPUs") f0)
+                  (sh/with-temp-dir "alien_ci_samples" (lambda ((tmp str)) -> (list str) (test-real tmp c (test-measure tmp c f0)))))))
+    (if (null fails) "CI_SAMPLES_TESTS_PASSED" (error (cat "ci_samples_test failed: " (join (reverse fails) ""))))))

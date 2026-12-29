@@ -29,7 +29,7 @@
       ((s/ends-with id ".branches") " branches") ((s/ends-with id ".branch_misses") " misses") ((s/ends-with id ".cg_ir") " Ir")
       ((s/ends-with id ".cg_d1m") " D1m") ((s/ends-with id "_us") " us") ((or (s/ends-with id ".ps_per_call") (s/ends-with id "_ps")) " ps/call")
       ((or (s/ends-with id ".loc") (s/ends-with id "_loc")) " lines") ((s/ends-with id "_kb") " KiB") ((s/ends-with id ".dirty_pages") " pages")
-      ((or (s/ends-with id ".gc_count") (s/ends-with id ".x100") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "") (t " B")))
+      ((or (s/ends-with id ".gc_count") (s/ends-with id ".x100") (s/starts-with id "invariant.") (equal id "info.elf_missing_gnu_stack")) "") ((or (s/ends-with id "_shard_cost") (s/ends-with id "_mins")) " min") ((s/ends-with id "secs") " s") ((s/starts-with id "ci.workflow.") " jobs") (t " B")))
   ;; Quotes and escapes a string as a JSON string literal.
   (def jstr ((x str)) -> str (cat "\"" (js/json-escape x) "\""))
   ;; Emits a JSON string array on one line.
@@ -41,8 +41,13 @@
   ;; Invokes app-row-fn on id, falling back to default-app-row-p when app-row-fn is nil.
   (def- is-app-row ((id str) (app-row-fn any)) -> bool (if (null app-row-fn) (default-app-row-p id) (not (null (funcall app-row-fn id)))))
   ;; Explains how a NEW row receives a budget.
-  (def- new-note ((cat-name str) (n i64)) -> str (if (and (or (equal cat-name "wall") (equal cat-name "rss")) (fx< n 3))
-      " (no budget yet; a 3-sample --full --ratchet records it)" " (no budget yet; --ratchet records it)"))
+  (def- new-note ((cat-name str) (n i64)) -> str
+    (cond
+      ((equal cat-name "ci_hosted")
+       " (no baseline yet; check_ci_perf.aln --hosted-baseline records it)")
+      ((and (or (equal cat-name "wall") (equal cat-name "rss")) (fx< n 3))
+       " (no baseline yet; a 3-sample --full --ratchet records it)")
+      (t " (no baseline yet; --ratchet records it)")))
   ;; Formats one report row #(id cat value budget limit verdict delta-bp samples) for human output.
   (def row-line ((r (vec any)) (goals any)) -> str (let* ((id (at r 0)) (g (if (and (mapp goals) (has goals id) (fixnump (get goals id))) (get goals id) -1))
            (gtxt (if (fx> g 0) (cat " (goal " (s/fmt-commas g) ", " (fmt-ratio-2 (at r 2) g) ")") ""))) (cond ((equal (at r 5) "INFO")
@@ -103,7 +108,7 @@
   ;; Counts IMPROVED rows that --ratchet will lock in (wall/rss/cycles/branch_misses rows need >= 3 samples; multi-threaded parallel-compile RSS is advisory WARN-only and never auto-tightens).
   (def count-ratchetable ((rows (list any)) (acc i64)) -> i64 (if (null rows) acc (let* ((r (car rows)) (c (at r 1))
              (noisy (or (equal c "wall") (equal c "cycles") (equal c "branch_misses") (equal c "rss"))))
-        (count-ratchetable (cdr rows) (if (and (equal (at r 5) "IMPROVED") (not (equal c "scale")) (not (pgv/mt-par-rss-p (at r 0))) (or (not noisy) (fx>= (at r 7) 3))) (fx+ acc 1)
+        (count-ratchetable (cdr rows) (if (and (equal (at r 5) "IMPROVED") (not (equal c "scale")) (not (pgv/advisory-p (at r 0))) (not (pgv/mt-par-rss-p (at r 0))) (or (not noisy) (fx>= (at r 7) 3))) (fx+ acc 1)
                              acc)))))
   ;; ===========================================================================
   ;; Provenance collection and JSON v2 report emission
@@ -176,6 +181,11 @@
       (let* ((r (car rs)) (pin (combine-wl-pins wls (pgc/mc-inputs r) nil)) (sc (cat "mc_" (at r 0) "_scale_")))
         (index-mc-rows (cdr rs) wls (if (equal pin "") acc
                                       (put (put (put (put (put acc (at r 1) pin) (at r 2) pin) (at r 3) pin) (cat sc "4") pin) (cat sc "8") pin))))))
+  ;; Indexes the CI samples by the combined pins of their files, and their geometric mean by the pins of all of them. A sample
+  ;; without pinned files has no entry.
+  (def- index-ci-samples ((rs (list any)) (wls any) (acc (map str str))) -> (map str str)
+    (if (null rs) (let ((all (combine-wl-pins wls (pgc/ci-sample-files (pgc/ci-samples)) nil))) (if (equal all "") acc (put acc "geomean" all)))
+      (let* ((r (car rs)) (n (at r 0)) (pin (combine-wl-pins wls (at r 2) nil))) (index-ci-samples (cdr rs) wls (if (equal pin "") acc (put acc (sub n 3 (len n)) pin))))))
   ;; Builds canonical O(catalog) stem->64-hex `workload_sha` index from `catalog.aln` inputs + protected `budgets.workloads` (`wls`), covering compile, devloop, runtime, multicore, leaf_cabi, RSS, and Cachegrind workloads with zero heuristics!
   (def build-workload-sha-index ((wls any)) -> (map str str) (if (not (mapp wls)) (make-map)
       (let* ((a0 (index-cat-srcs (pgc/compile-catalog) 2 wls (make-map))) (a1 (index-cat-srcs (pgc/devloop-runs) 3 wls a0))
@@ -185,8 +195,8 @@
              (p-mrss (combine-wl-pins wls (list "bench/perf_guard/mem_rss.aln") nil))
              (p-trim (combine-wl-pins wls (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_trim_mod.aln") nil))
              (p-jpeg (combine-wl-pins wls (list "bench/perf_guard/lib_rss_host.c" "bench/perf_guard/lib_rss_mod.aln") nil))
-             (p-copy (combine-wl-pins wls (list "bench/perf_guard/copy_kern.aln") nil))
-             (a3 (if (fx> (len p-leaf) 0) (put a2 "leaf_cabi" p-leaf) a2))
+             (p-ci (index-ci-samples (pgc/ci-samples) wls a2)) (p-copy (combine-wl-pins wls (list "bench/perf_guard/copy_kern.aln") nil))
+             (a3 (if (fx> (len p-leaf) 0) (put p-ci "leaf_cabi" p-leaf) p-ci))
              (a4 (if (fx> (len p-mrss) 0) (put (put a3 "rss_arena_stream" p-mrss) "rss_acr_churn" p-mrss) a3))
              (a5 (if (fx> (len p-trim) 0) (put a4 "rss_lib_trim" p-trim) a4))
              (a6 (if (fx> (len p-jpeg) 0) (put a5 "rss_jpeg_12mp" p-jpeg) a5)))
@@ -272,7 +282,7 @@
                              "examples-loc-scope" (if (has (cdr d) "examples_loc_scope") (get (cdr d) "examples_loc_scope") "")
                              "ext-loc-scope" (if (has (cdr d) "ext_loc_scope") (get (cdr d) "ext_loc_scope") ""))))))))))))
   ;; Folds non-INFO report rows into a map id -> #(value samples), rejecting malformed, negative, or duplicate IDs (tracking ALL seen IDs including INFO rows so duplicates after INFO rows are still caught).
-  (def- fold-report-rows ((path str) (rs (list any)) (seen any) (acc any)) -> any (if (null rs) acc (let ((r (car rs))) (cond
+  (def- fold-report-rows ((path str) (rs (list any)) (seen any) (acc any)) -> any (if (null rs) acc (let ((r (car rs))) (cond ((pgv/advisory-row-p r) (fold-report-rows path (cdr rs) seen acc))
           ((or (not (mapp r)) (not (stringp (get r "id"))) (not (fixnump (get r "value"))) (fx< (get r "value") 0))
            (map "error" (cat path ": malformed or negative row in report")))
           ((and (has r "samples") (or (not (fixnump (get r "samples"))) (fx< (get r "samples") 1)))
@@ -280,8 +290,8 @@
           (t (let* ((id (get r "id")) (seen1 (put seen id t))) (if (equal (js/jget-str r "verdict" "") "INFO") (fold-report-rows path (cdr rs) seen1 acc)
                  (fold-report-rows path (cdr rs) seen1 (put acc id (vec (get r "value") (js/jget-int r "samples" 1)))))))))))
   ;; Noise threshold (basis points) for classifying regressions/improvements in compare-reports.
-  (def- compare-thresh-bp ((id str)) -> i64 (cond ((or (s/starts-with id "invariant.") (s/starts-with id "size.")) 0)
-      ((and (s/ends-with id ".insns") (s/starts-with id "compile.")) 50) ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) 30)
+  (def- compare-thresh-bp ((id str)) -> i64 (cond ((or (s/starts-with id "invariant.") (s/starts-with id "size.") (s/starts-with id "ci.workflow.")) 0)
+      ((and (s/ends-with id ".insns") (s/starts-with id "compile.")) 50) ((and (s/starts-with id "ci.") (s/ends-with id ".insns")) 250) ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) 30)
       ((or (s/ends-with id ".cg_ir") (s/ends-with id ".cg_d1m") (s/ends-with id ".branches")) 100) ((s/ends-with id ".cycles") 300)
       ((s/ends-with id ".max_rss_kb") 1000) ((or (s/ends-with id ".branch_misses") (s/starts-with id "mem.")) 500) ((s/ends-with id ".x100") 1250) (t 1000)))
   ;; True when id is an informational metric excluded from regression failures.
@@ -296,7 +306,7 @@
         (fx+ (fx* q bp) (fx/ (fx* r bp) 10000)))))
   ;; True when id is a noisy CPU/wall metric (matching verdict.aln:metric-cat) that only WARNs when both reports have perf instruction counts. Multicore T1 medians gate in the guard even with perf on, so they stay regressions here.
   (def- noisy-perf-id-p ((id str)) -> bool (and (not (pgv/mc-t1-p id)) (or (s/ends-with id ".cycles") (s/ends-with id ".branch_misses")
-        (s/ends-with id ".wall_us") (s/ends-with id ".median_us") (s/ends-with id ".ps_per_call") (s/ends-with id "_ps"))))
+        (s/ends-with id ".wall_us") (s/ends-with id ".median_us") (s/ends-with id ".ps_per_call") (s/ends-with id "_ps") (s/ends-with id ".secs"))))
   ;; Partitions metric ids into #(regressions warnings improvements new-ids missing-ids). Compiler .max_rss_kb requires n >= 3 on both sides to classify as regression/improvement; multi-threaded parallel-compile RSS (pgv/mt-par-rss-p) is advisory WARN-only and never reports IMPROVED; when both reports have perf instruction counts (both-perf), noisy cycles/branch_misses/wall rows route regressions to warnings (matching the guard's WARN-only contract).
   (def- classify-diff ((ks (list str)) (bm any) (hm any) (both-perf bool) (s2-rat-ok bool) (regs (list str)) (warns (list str)) (imps (list str))
                        (news (list str)) (miss (list str))) -> (vec any)
@@ -370,4 +380,4 @@
             (print (cat "== Improvements (" (str (len imps)) ") ==")) (print-msgs "  [IMPROVED] " imps) (print (cat "== New metrics (" (str (len news)) ") =="))
             (print-msgs "  [NEW]      " news) (print (cat "== Missing metrics (" (str (len miss)) ") ==")) (print-msgs "  [WARN]     " miss)
             (print (cat "COMPARE: " (str (len regs)) " regressions, " (str (len warns)) " warnings, "
-                        (str (len imps)) " improvements, " (str (len news)) " new, " (str (len miss)) " missing")) (at cd 0)))))) )
+                        (str (len imps)) " improvements, " (str (len news)) " new, " (str (len miss)) " missing")) (at cd 0)))))))

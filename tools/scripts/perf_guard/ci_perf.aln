@@ -1,0 +1,266 @@
+;;; tools/scripts/perf_guard/ci_perf.aln -- Static CI budgets for Perf-Guard, read from the workflow files.
+;;;
+;;; Counts the jobs of every workflow that runs by itself: for pushes to main, for pull requests into main or on a schedule.
+;;; It also finds the longest time limit of lean-verify.yml and of the other such workflows, multi-target.yml among them.
+;;; Only plain block YAML is read. Anything else that could change a number is an error, not a guess.
+(module perf_guard.ci_perf
+  (export flatten runs-itself-p count-jobs job-rows static-metrics static-rows static-ids read-metrics)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; ===========================================================================
+  ;; YAML subset: every mapping key and list item as (path . value)
+  ;; ===========================================================================
+  ;; Accepted are ASCII block mappings and lists with plain keys, and as values: a plain or quoted scalar on one line, a
+  ;; one-line list of plain words or quoted words, a literal or folded block, and a one-line map that no number may use.
+  ;; Anything else is refused: anchors, aliases, tags, merge keys, quoted keys, escapes, scalars over several lines,
+  ;; several documents and uneven indentation.
+
+  ;; Stops with the reason why and the offending text x.
+  (def- refuse ((why str) (x str)) -> any (error (cat "unreadable workflow, " why ": " (s/trunc x 80 "..."))))
+  ;; Column of the first byte of ln that is not a space.
+  (def- indent-of ((ln str) (i i64)) -> i64
+    (if (and (fx< i (len ln)) (fx= (byte ln i) 32)) (indent-of ln (fx+ i 1)) i))
+  ;; True for a letter or digit.
+  (def- alnum-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+  ;; Index of the first byte of x from i that is no letter, digit or byte of extra.
+  (def- word-end ((x str) (i i64) (extra str)) -> i64
+    (if (and (fx< i (len x)) (or (alnum-p (byte x i)) (fx>= (bytes-find-byte extra 0 (byte x i)) 0))) (word-end x (fx+ i 1) extra) i))
+  ;; True when x is not empty and holds only letters, digits and bytes of extra.
+  (def- word-p ((x str) (extra str)) -> bool (and (fx> (len x) 0) (fx= (word-end x 0 extra) (len x))))
+  ;; Index of the colon that ends the key at the start of x, or -1.
+  (def- key-colon ((x str)) -> i64
+    (let ((e (word-end x 0 "_-")))
+      (if (and (fx> e 0) (fx< e (len x)) (fx= (byte x e) 58) (or (fx= (fx+ e 1) (len x)) (fx= (byte x (fx+ e 1)) 32))) e -1)))
+  ;; Index of the next byte q in x from i, or the length of x.
+  (def- find-or-end ((x str) (q i64) (i i64)) -> i64 (let ((j (bytes-find-byte x i q))) (if (fx< j 0) (len x) j)))
+  ;; Text before a comment that starts after a space.
+  (def- uncomment ((x str)) -> str (let ((i (string-find x " #" 0))) (s/trim-right (if (fx< i 0) x (sub x 0 i)))))
+  ;; True when only spaces or a comment follow byte i of x.
+  (def- rest-empty-p ((x str) (i i64)) -> bool
+    (let ((r (sub x i (len x)))) (or (s/blank-p r) (and (s/starts-with r " ") (s/starts-with (s/trim r) "#")))))
+  ;; Text of the quoted scalar x. A quote or backslash in it, or text after it, is refused.
+  (def- unquote ((x str)) -> str
+    (let* ((e (find-or-end x (byte x 0) 1)) (y (sub x 1 e)))
+      (if (or (fx= e (len x)) (s/contains y "\\") (not (rest-empty-p x (fx+ e 1)))) (refuse "quoted text" x) y)))
+  ;; Words of the one-line list items xs.
+  (def- flow-words ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let* ((x (s/trim (car xs))) (n (len x)) (q (and (fx> n 2) (or (fx= (byte x 0) 39) (fx= (byte x 0) 34)) (fx= (byte x 0) (byte x (fx- n 1)))))
+             (w (if q (sub x 1 (fx- n 1)) x)))
+        (if (word-p w "._/*-") (if (or q (alnum-p (byte w 0))) (flow-words (cdr xs) (cons w acc)) (refuse "list item" x)) (refuse "list item" x)))))
+  ;; Value text x of path p as entries, newest first: a list gives `p[]` entries like a block list. A block has the value
+  ;; "\n" and a map "\r", which no scalar can hold.
+  (def- value ((p str) (x str) (acc (list (pair str str)))) -> (list (pair str str))
+    (let ((b (byte x 0)) (u (uncomment x)))
+      (cond ((or (fx= b 34) (fx= b 39)) (cons (cons p (unquote x)) acc))
+            ((or (fx= b 124) (fx= b 62)) (if (member u (list "|" "|-" "|+" ">" ">-" ">+")) (cons (cons p "\n") acc) (refuse "block header" x)))
+            ((fx= b 91) (if (and (s/ends-with u "]") (fx> (len u) 2)) (add-items (cat p "[]") (flow-words (s/split-char (sub u 1 (fx- (len u) 1)) 44) nil) (cons (cons p "") acc)) (refuse "list" x)))
+            ((fx= b 123) (if (and (s/ends-with u "}") (word-p (sub u 1 (fx- (len u) 1)) " ,:._-")) (cons (cons p "\r") acc) (refuse "map" x)))
+            ((not (or (alnum-p b) (and (fx= b 45) (fx> (len u) 1) (not (s/starts-with u "- "))) (fx= b 36) (fx= b 46) (fx= b 47) (fx= b 126))) (refuse "value" x))
+            ((or (s/contains u ": ") (s/ends-with u ":")) (refuse "colon in plain text" x)) (t (cons (cons p u) acc)))))
+  ;; Adds one entry (p . w) for every w in ws.
+  (def- add-items ((p str) (ws (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ws) acc (add-items p (cdr ws) (cons (cons p (car ws)) acc))))
+  ;; Path of key k below p.
+  (def- under ((p str) (k str)) -> str (if (equal p "") k (cat p "/" k)))
+  ;; Open collections st, each #(column is-list path keys), without those that end at column i. A list also ends when a key
+  ;; follows in its own column.
+  (def- close ((st (list (vec any))) (i i64) (item bool)) -> (list (vec any))
+    (cond ((null st) nil) ((or (fx> (at (car st) 0) i) (and (fx= (at (car st) 0) i) (at (car st) 1) (not item))) (close (cdr st) i item)) (t st)))
+  ;; Opens the collection that a line at column i starts below the waiting key w = #(column path), or finds the open one.
+  (def- place ((st (list (vec any))) (w any) (i i64) (item bool) (x str)) -> (list (vec any))
+    (if (and w (or (fx> i (at w 0)) (and item (fx= i (at w 0))))) (cons (vec i item (at w 1) nil) st)
+      (let ((s1 (close st i item)))
+        (if (and (pairp s1) (fx= (at (car s1) 0) i) (eq (at (car s1) 1) item)) s1 (refuse "indentation" x)))))
+  ;; Reads key line x at column i. Gives #(open waiting block-column entries).
+  (def- key-line ((x str) (i i64) (st (list (vec any))) (w any) (acc (list (pair str str)))) -> (vec any)
+    (let ((c (key-colon x)))
+      (if (fx< c 0) (refuse "line" x)
+        (let* ((s0 (place st w i nil x)) (k (sub x 0 c)) (seen (at (car s0) 3)) (p (under (at (car s0) 2) k)) (_d (if (member k seen) (refuse "repeated key" p) t))
+               (s1 (cons (put (car s0) 3 (cons k seen)) (cdr s0))) (v (s/trim (sub x (fx+ c 1) (len x)))))
+          (if (or (equal v "") (s/starts-with v "#")) (vec s1 (vec i p) -1 (cons (cons p "") acc))
+            (let ((a (value p v acc))) (vec s1 nil (if (equal (cdr (car a)) "\n") i -1) a)))))))
+  ;; Reads line x at column i, which is a key or a list item.
+  (def- one-line ((x str) (i i64) (st (list (vec any))) (w any) (acc (list (pair str str)))) -> (vec any)
+    (if (not (s/starts-with x "- ")) (key-line x i st w acc)
+      (let* ((s1 (place st w i t x)) (p (cat (at (car s1) 2) "[]")) (g (indent-of x 1)) (y (sub x g (len x))))
+        (cond ((s/starts-with y "#") (refuse "list item" x)) ((fx>= (key-colon y) 0) (key-line y (fx+ i g) s1 (vec i p) acc))
+              (t (let ((a (value p y acc))) (vec s1 nil (if (equal (cdr (car a)) "\n") i -1) a)))))))
+  ;; Loop of flatten over lines ls. blk is the column that the text of an open block must exceed, or -1. The first line of
+  ;; a block sets it to its own column less one, because a line further left ends the block.
+  (def- flat-loop ((ls (list str)) (st (list (vec any))) (w any) (blk i64) (is-first bool) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ls) (reverse acc)
+      (let* ((raw (car ls)) (i (indent-of raw 0)))
+        (cond ((fx= i (len raw)) (flat-loop (cdr ls) st w blk is-first acc))
+              ((and (fx>= blk 0) (fx> i blk)) (flat-loop (cdr ls) st w (if is-first (fx- i 1) blk) nil acc))
+              ((fx= (byte raw i) 35) (flat-loop (cdr ls) st w -1 nil acc))
+              ((s/contains raw "\t") (refuse "tab" raw))
+              (t (let ((r (one-line (s/trim-right (sub raw i (len raw))) i st w acc))) (flat-loop (cdr ls) (at r 0) (at r 1) (at r 2) t (at r 3))))))))
+  ;; True when x from byte i holds only printable ASCII, tabs and line feeds. Some YAML readers see line ends in other bytes.
+  (def- ascii-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x)) (let ((b (byte x i))) (and (or (and (fx>= b 32) (fx< b 127)) (fx= b 10) (fx= b 9)) (ascii-p x (fx+ i 1))))))
+  ;; Every key and list item of workflow text, in order. A key has the path `a/b`, an item of it `a/b[]`.
+  (def flatten ((text str)) -> (list (pair str str))
+    (if (not (ascii-p text 0)) (refuse "byte" "only ASCII text is read") (flat-loop (s/split-lines text) (list (vec 0 nil "" nil)) nil -1 nil nil)))
+
+  ;; ===========================================================================
+  ;; Lookups
+  ;; ===========================================================================
+  ;; Values of path p in es, in order.
+  (def- vals-at ((es (list (pair str str))) (p str) (acc (list str))) -> (list str)
+    (cond ((null es) (reverse acc)) ((equal (car (car es)) p) (vals-at (cdr es) p (cons (cdr (car es)) acc))) (t (vals-at (cdr es) p acc))))
+  ;; The one value of path p, or fallback when it is absent. A repeated key, a block or a map is refused.
+  (def- one ((es (list (pair str str))) (p str) (fallback str)) -> str
+    (let ((vs (vals-at es p nil)))
+      (cond ((null vs) fallback) ((pairp (cdr vs)) (refuse "repeated key" p)) ((or (equal (car vs) "\n") (equal (car vs) "\r")) (refuse "value" p)) (t (car vs)))))
+  ;; Throws unless path p is one key without a value of its own.
+  (def- need-empty ((es (list (pair str str))) (p str)) -> bool (if (equal (one es p "?") "") t (refuse "value" p)))
+  ;; Entries below path p.
+  (def- below ((es (list (pair str str))) (p str) (acc (list (pair str str)))) -> (list (pair str str))
+    (cond ((null es) (reverse acc)) ((s/starts-with (car (car es)) p) (below (cdr es) p (cons (car es) acc))) (t (below (cdr es) p acc))))
+  ;; Names of the keys directly below path p, in order. Callers read each with `one`, which refuses a repeat.
+  (def- keys ((es (list (pair str str))) (p str) (acc (list str))) -> (list str)
+    (if (null es) (reverse acc)
+      (let* ((q (car (car es))) (pre (cat p "/")) (k (if (s/starts-with q pre) (sub q (len pre) (len q)) "")))
+        (keys (cdr es) p (if (or (equal k "") (s/contains k "/") (s/contains k "[]")) acc (cons k acc))))))
+  ;; Items of the list at path p, which must have some, all of them scalars.
+  (def- items ((es (list (pair str str))) (p str)) -> (list str)
+    (let ((_e (need-empty es p)) (xs (vals-at es (cat p "[]") nil)))
+      (if (or (null xs) (pairp (below es (cat p "[]/") nil))) (refuse "list" p) xs)))
+
+  ;; ===========================================================================
+  ;; Which workflows count
+  ;; ===========================================================================
+  ;; True when branch list ps lets main through. A pattern is a plain name, or one with a single `*` at its end.
+  (def- main-p ((ps (list str))) -> bool
+    (if (null ps) nil
+      (let* ((x (car ps)) (n (len x)) (star (s/ends-with x "*")) (y (if star (sub x 0 (fx- n 1)) x)) (hit (if star (s/starts-with "main" y) (equal x "main"))))
+        (if (not (word-p y "._/-")) (refuse "branch pattern" x) (or (main-p (cdr ps)) hit)))))
+  ;; Throws unless every key in ks is in ok. The message says that the allowed ones stand in definition name of this file.
+  (def- only-keys ((ks (list str)) (ok (list str)) (what str) (name str)) -> bool
+    (cond ((null ks) t) ((member (car ks) ok) (only-keys (cdr ks) ok what name))
+          (t (error (cat "unreadable workflow, " what ": " (s/trunc (car ks) 80 "...") "; the allowed ones are in " name " of tools/scripts/perf_guard/ci_perf.aln")))))
+  ;; Throws unless every filter in ks is one of ok and a list with items.
+  (def- check-filters ((es (list (pair str str))) (p str) (ks (list str)) (ok (list str))) -> bool
+    (if (null ks) t (let ((_k (only-keys (list (car ks)) ok "trigger filter" "event-p")) (_i (items es (cat p "/" (car ks))))) (check-filters es p (cdr ks) ok))))
+  ;; True when event ev, with its filters in es, starts the workflow for a push to main, a pull request into main or a time.
+  (def- event-p ((es (list (pair str str))) (ev str)) -> bool
+    (let* ((p (cat "on/" ev)) (_e (need-empty es p)) (ks (keys es p nil)))
+      (cond ((equal ev "workflow_dispatch") (not (only-keys ks (list "inputs") "trigger key" "event-p")))
+            ((equal ev "schedule")
+             (let ((_k (only-keys (append ks (keys es "on/schedule[]" nil)) (list "cron") "schedule key" "event-p"))) (if (null (vals-at es "on/schedule[]/cron" nil)) (refuse "trigger" "schedule without cron") t)))
+            ((not (member ev (list "push" "pull_request"))) (refuse "trigger" ev))
+            (t (let ((_k (check-filters es p ks (if (equal ev "push") (list "branches" "tags" "paths" "paths-ignore") (list "branches" "paths" "paths-ignore" "types")))))
+                 (cond ((member "branches" ks) (main-p (items es (cat p "/branches")))) ((member "tags" ks) nil) (t t)))))))
+  ;; True when any event in evs starts the workflow. Every event is read, so an unreadable one never hides.
+  (def- any-event-p ((es (list (pair str str))) (evs (list str)) (hit bool)) -> bool
+    (if (null evs) hit (let ((h (event-p es (car evs)))) (any-event-p es (cdr evs) (or hit h)))))
+  ;; Every key that GitHub documents for the top of a workflow and for a strategy.
+  (def- workflow-keys () -> (list str) (list "name" "run-name" "on" "permissions" "env" "defaults" "concurrency" "jobs"))
+  (def- strategy-keys () -> (list str) (list "matrix" "fail-fast" "max-parallel"))
+  ;; Names of the keys at the top of a workflow.
+  (def- root-keys ((es (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null es) acc (let ((q (car (car es)))) (root-keys (cdr es) (if (or (s/contains q "/") (s/contains q "[]")) acc (cons q acc))))))
+  ;; True when the workflow with entries es runs by itself for a push to main, for a pull request into main or on a schedule.
+  (def runs-itself-p ((es (list (pair str str)))) -> bool
+    (let* ((_r (only-keys (root-keys es nil) (workflow-keys) "key" "workflow-keys")) (_e (need-empty es "on")) (evs (keys es "on" nil))) (if (null evs) (refuse "trigger" "on") (any-event-p es evs nil))))
+
+  ;; ===========================================================================
+  ;; Jobs
+  ;; ===========================================================================
+  ;; Throws unless the values vs of a matrix axis at path p are different plain words.
+  (def- check-axis ((vs (list str)) (p str)) -> bool
+    (cond ((null vs) t) ((or (not (word-p (car vs) "._-")) (member (car vs) (cdr vs))) (refuse "matrix value" (cat p " " (car vs)))) (t (check-axis (cdr vs) p))))
+  ;; Axes ks of the matrix at path p with their values.
+  (def- axis-values ((es (list (pair str str))) (p str) (ks (list str)) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+    (if (null ks) (reverse acc)
+      (let* ((k (car ks)) (q (cat p "/" k)) (_n (if (or (equal k "include") (equal k "exclude")) (refuse "matrix" q) t)) (vs (items es q)) (_c (check-axis vs q)))
+        (axis-values es p (cdr ks) (cons (cons k vs) acc)))))
+  ;; Matrix axes of job path p, or nil without a strategy.
+  (def- axes ((es (list (pair str str))) (p str)) -> (list (pair str (list str)))
+    (let* ((sp (cat p "/strategy")) (m (cat sp "/matrix")))
+      (if (null (vals-at es sp nil)) nil
+        (let ((_s (need-empty es sp)) (_k (only-keys (keys es sp nil) (strategy-keys) "strategy key" "strategy-keys")))
+          (if (null (vals-at es m nil)) nil
+            (let* ((_m (need-empty es m)) (ks (keys es m nil))) (if (null ks) (refuse "matrix" p) (axis-values es m ks nil))))))))
+  ;; Number of jobs that axes xs stand for.
+  (def- copies ((xs (list (pair str (list str)))) (acc i64)) -> i64 (if (null xs) acc (copies (cdr xs) (fx* acc (len (cdr (car xs)))))))
+  ;; Time limit of job path p in minutes. GitHub allows 360 when the key is absent.
+  (def- limit ((es (list (pair str str))) (p str)) -> i64
+    (let ((v (one es (cat p "/timeout-minutes") "360")))
+      (if (and (s/digits-p v) (fx> (len v) 0) (fx< (len v) 6) (not (s/starts-with v "0"))) (s/parse-uint v) (refuse "timeout-minutes" p))))
+  ;; Every key that GitHub documents for a job. Another one, such as a misspelled `strategy`, is refused. `uses` is refused on
+  ;; its own, because the jobs of a reusable workflow are not in the file.
+  (def- job-keys () -> (list str)
+    (list "name" "permissions" "needs" "if" "runs-on" "snapshot" "environment" "concurrency" "outputs" "env" "defaults" "steps" "timeout-minutes" "strategy"
+          "continue-on-error" "container" "services" "uses" "with" "secrets"))
+  ;; Runner labels that the workflows use. Another one is refused, because a renamed or private runner would change what a
+  ;; job costs without changing a count. Add a label here together with the workflow that needs it.
+  (def- runners () -> (list str) (list "ubuntu-24.04" "ubuntu-24.04-arm" "macos-15" "windows-2025" "windows-latest"))
+  ;; Loop of job-rows.
+  (def- row-loop ((es (list (pair str str))) (ks (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null ks) (reverse acc)
+      (let* ((p (cat "jobs/" (car ks))) (mine (below es p nil)) (_e (need-empty mine p)) (n (cat p "/needs")) (os (one mine (cat p "/runs-on") "")) (nv (one mine n "")))
+        (cond ((pairp (vals-at mine (cat p "/uses") nil)) (refuse "reusable workflow" p))
+              ((not (only-keys (keys mine p nil) (job-keys) (cat "key of " p) "job-keys")) nil)
+              ((not (member os (runners))) (refuse "runs-on" (cat p " " os)))
+              (t (row-loop es (cdr ks)
+                   (cons (vec (car ks) (one mine (cat p "/name") (car ks)) os (cond ((not (equal nv "")) (list nv)) ((pairp (vals-at mine n nil)) (items mine n)) (t nil))
+                              (axes mine p) (limit mine p)) acc)))))))
+  ;; Every job of a workflow before matrix expansion, as #(id name runner needs axes limit).
+  (def job-rows ((es (list (pair str str)))) -> (list (vec any))
+    (let* ((_e (need-empty es "jobs")) (ks (keys es "jobs" nil))) (if (null ks) (refuse "jobs" "workflow without jobs") (row-loop es ks nil))))
+  ;; Adds up job rows rs into #(all linux longest-limit).
+  (def- add-jobs ((rs (list (vec any))) (acc (vec i64))) -> (vec i64)
+    (if (null rs) acc
+      (let* ((r (car rs)) (n (copies (at r 4) 1)) (lim (at r 5)))
+        (add-jobs (cdr rs) (vec (fx+ (at acc 0) n) (fx+ (at acc 1) (if (s/starts-with (at r 2) "ubuntu-") n 0)) (if (fx> lim (at acc 2)) lim (at acc 2)))))))
+  ;; Counts the jobs of a workflow as #(all linux longest-limit).
+  (def count-jobs ((es (list (pair str str)))) -> (vec i64) (add-jobs (job-rows es) (vec 0 0 0)))
+
+  ;; ===========================================================================
+  ;; Metrics and verdicts
+  ;; ===========================================================================
+  ;; Loop of static-metrics.
+  (def- wf-loop ((fs (list (pair str str))) (all i64) (linux i64) (longest i64) (lean i64) (main bool)) -> (map str i64) !try
+    (cond ((null fs)
+           (cond ((not main) (error "multi-target.yml is missing or does not run by itself"))
+                 ((fx< lean 0) (error "lean-verify.yml is missing or does not run by itself"))
+                 (t (map "ci.workflow.total_jobs" all "ci.workflow.linux_jobs" linux "ci.workflow.max_shard_cost" longest
+                         "ci.workflow.lean_max_shard_cost" lean))))
+          (t (let* ((n (car (car fs))) (r (xa-try (lambda () -> any (let ((es (flatten (cdr (car fs))))) (if (runs-itself-p es) (count-jobs es) nil))))))
+               (cond ((not (eq (at r 0) 'ok)) (error (cat n ": " (str (at r 1))))) ((null (at r 1)) (wf-loop (cdr fs) all linux longest lean main))
+                 (t (let ((c (at r 1)))
+                   (wf-loop (cdr fs) (fx+ all (at c 0)) (fx+ linux (at c 1)) (if (or (equal n "lean-verify.yml") (fx< (at c 2) longest)) longest (at c 2))
+                            (if (equal n "lean-verify.yml") (at c 2) lean) (or main (equal n "multi-target.yml"))))))))))
+  ;; Every id that static-metrics returns, sorted.
+  (def static-ids () -> (list str)
+    (list "ci.workflow.lean_max_shard_cost" "ci.workflow.linux_jobs" "ci.workflow.max_shard_cost" "ci.workflow.total_jobs"))
+  ;; The ci.workflow.* metrics of the workflow files fs, given as (name . text).
+  (def static-metrics ((fs (list (pair str str)))) -> (map str i64) !try (wf-loop fs 0 0 -1 -1 nil))
+  ;; Rows #(id value budget verdict) for metrics m against the sizes map of budgets.json. These numbers are exact, so
+  ;; there is no tolerance. A metric without a budget is NEW, never PASS.
+  (def static-rows ((m (map str i64)) (sizes any) (ids (list str)) (acc (list (vec any)))) -> (list (vec any))
+    (if (null ids) (reverse acc)
+      (let* ((id (car ids)) (v (get m id)) (b (if (and (mapp sizes) (has sizes id) (fixnump (get sizes id))) (get sizes id) -1)))
+        (static-rows m sizes (cdr ids)
+          (cons (vec id v b (cond ((fx< b 0) "NEW") ((fx> v b) "FAIL") ((fx< v b) "IMPROVED") (t "PASS"))) acc)))))
+  ;; Names in ls that are workflow files.
+  (def- yml-names ((ls (list str)) (acc (list str))) -> (list str)
+    (cond ((null ls) (reverse acc))
+          ((or (s/ends-with (car ls) ".yml") (s/ends-with (car ls) ".yaml")) (yml-names (cdr ls) (cons (car ls) acc)))
+          (t (yml-names (cdr ls) acc))))
+  ;; Reads workflow files ns below root as (name . text). A copy in tools/ci must be identical, and the two main
+  ;; workflows need one.
+  (def- load-all ((root str) (ns (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro !try)
+    (if (null ns) (reverse acc)
+      (let* ((n (car ns)) (text (read-file (cat root "/.github/workflows/" n))) (c (cat "tools/ci/" n)) (p (cat root "/" c)) (has-copy (sh/file-p p)))
+        (cond ((and (not has-copy) (member n (list "multi-target.yml" "lean-verify.yml"))) (error (cat "missing copy " c)))
+              ((and has-copy (not (equal text (read-file p)))) (error (cat c " differs from .github/workflows/" n)))
+              (t (load-all root (cdr ns) (cons (cons n text) acc)))))))
+  ;; Static metrics of the working tree at root. Throws when a workflow is unreadable or a copy differs.
+  (def read-metrics ((root str)) -> (map str i64) (!fs-ro !exec !try)
+    (let ((l (sh/exec-cmd (list "ls" "-1A" (cat root "/.github/workflows")) "")))
+      (if (not (fx= (at l 0) 0)) (error "cannot list .github/workflows")
+        (static-metrics (load-all root (s/sort-strings (yml-names (s/split-lines (at l 1)) nil)) nil))))))

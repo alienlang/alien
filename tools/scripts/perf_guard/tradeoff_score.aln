@@ -3,7 +3,7 @@
 ;;; Implements docs/TRADEOFF-FRAMEWORK.md v1 evaluation over Perf-Guard baseline/head metric maps, budgets.json,
 ;;; Debt-Bank JSON (direct or bench_history debt_bank envelope), and protected-base tradeoff.json.
 (module perf_guard.tradeoff_score
-  (export registered-budget-ids registered-host-budget-ids verify-catalog-parity compute-profile-gains score-tradeoff format-tradeoff-json
+  (export registered-budget-ids registered-host-budget-ids verify-catalog-parity compute-profile-gains score-tradeoff unscored-ids format-tradeoff-json
           verify-cli-budget-raises)
   (import str :as s)
   (import sjson :as js)
@@ -26,6 +26,16 @@
               (idset0 (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t))
                                 (make-map) szm)) (pm (pgv/profile-metrics budgets host))) (if (mapp pm)
            (map-fold (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool) (put acc k t)) idset0 pm) idset0)))))
+  ;; CI metrics of reports `before` and `after` that must not take part in scoring: hosted times, and any `ci.*` row without a budget in `budgets`
+  ;; for `host`, which is new. A row with a protected budget always takes part.
+  (def unscored-ids ((budgets any) (host str) (before any) (after any)) -> (list str)
+    (let* ((reg (registered-host-budget-ids budgets host))
+           (add (lambda ((acc (map str bool)) (k str) (_v any)) -> (map str bool)
+                  (if (and (s/starts-with k "ci.") (or (pgv/advisory-p k) (not (has reg k)))) (put acc k t) acc))))
+      (s/sort-strings (map-keys (map-fold add (map-fold add (make-map) (if (mapp before) before (make-map))) (if (mapp after) after (make-map)))))))
+  ;; Metric map `m` without `ids`.
+  (def- without-ids ((m any) (ids (list str))) -> any
+    (if (or (null ids) (not (mapp m))) m (map-fold (lambda ((acc any) (k str) (v any)) -> any (if (mem-str-p k ids) acc (put acc k v))) (make-map) m)))
   ;; Verifies that every metric ID in `ids` maps under Rules 1..5 (zero Rule 6 unmapped) and tallies counts.
   (def- check-all-ids-loop ((pol any) (ids (list str)) (cnts (map str i64)) (errs (list str))) -> (vec any)
     (if (null ids) (vec cnts (reverse errs)) (let* ((m (car ids)) (cl (pgt/classify-metric pol m)) (rule (at cl 0)) (bkt (at cl 1)) (key (cat rule ":" bkt))
@@ -200,7 +210,7 @@
   (def- gate1-limit-for ((budgets any) (k str) (bv i64)) -> i64 (pgv/gate1-limit budgets k (pgv/metric-cat k) bv t))
   ;; True when `verdict.aln` treats metric `k` as non-blocking WARN/INFO (wall_us, cycles, branch_misses, size.tests.loc, info.*, mt-par-rss).
   (def- non-blocking-cat-p ((k str)) -> bool (let ((c (pgv/metric-cat k))) (or (s/starts-with k "info.") (equal c "info") (equal c "wall") (equal c "cycles")
-          (equal c "branch_misses") (pgv/mt-par-rss-p k))))
+          (equal c "branch_misses") (pgv/advisory-p k) (pgv/mt-par-rss-p k))))
   ;; Unwraps `bench_history.aln --check --json` `debt_bank` envelope when present, returning the normalized Debt-Bank map.
   (def- unwrap-debt-in ((debt-in any)) -> any (cond ((and (mapp debt-in) (has debt-in "debt_bank") (mapp (get debt-in "debt_bank"))) (get debt-in "debt_bank"))
       ((mapp debt-in) debt-in) (t (make-map))))
@@ -325,6 +335,8 @@
                        ((and (fx>= g2-lim 0) (fx> av-i g2-lim)) (cons (cat "Gate 2 ceiling exceeded: " k " = " (str av-i) " > " (str g2-lim)) errs))
                        (t errs))) (g1-lim (if (and (car bv-p) (fx>= bv-i 0)) (gate1-limit-for g1-bud k bv-i) -1))
              (g1-hit (and (not g1-nonblk) (car bv-p) (fx>= g1-lim 0) (fx> av-i g1-lim))) (e2 (cond ((not g1-hit) e1)
+                       ;; An approved raise of a CI budget covers the step from the parent as well. These rows have no price.
+                       ((and (s/starts-with k "ci.") (br-allows-k-p pol br-spec k)) e1)
                        ((gate1-bypassed-p pol k bv-f av-f after g1-exempt sec-xfer waived win-prof bands) e1)
                        (t (cons (cat "Gate 1 parent-delta limit exceeded: " k " = " (str av-i) " > " (str g1-lim)) e1)))))
         (universal-final-gate pol g1-bud base-prof g2-bud g2-prof br-spec (cdr ks) before after bsamples asamples g1-exempt sec-xfer waived win-prof bands e2))))
@@ -515,8 +527,9 @@
                      (f64< (f64* (cdr av) (f64- 100.0 rmarg)) (f64* (cdr bv) 100.0)))
               (cons t (f64* 100.0 (f64- 1.0 (f64/ (cdr av) (cdr bv))))) (cons nil 0.0)))))))
   ;; Full Layer 1-5 Tradeoff evaluator (`score-tradeoff`).
-  (def score-tradeoff ((pol any) (budgets any) (before any) (after any) (debt-in any) (opts any)) -> any
+  (def score-tradeoff ((pol any) (budgets any) (before0 any) (after0 any) (debt-in any) (opts any)) -> any
     (let* ((host (if (has opts "host") (get opts "host") ""))
+           (un (unscored-ids budgets host before0 after0)) (before (without-ids before0 un)) (after (without-ids after0 un))
            (scope (if (has opts "scope") (get opts "scope") "general"))
            (subj (if (has opts "subject") (get opts "subject") "000000000000:000000000000"))
            (has-tf (and (has opts "has-tradeoff-trailer") (get opts "has-tradeoff-trailer")))

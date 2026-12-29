@@ -22,6 +22,9 @@
 (import perf_guard.bloat :as pgb)
 (import perf_guard.measure :as pgm)
 (import perf_guard.multicore :as pgmc)
+(import perf_guard.ci_perf :as cip)
+(import perf_guard.ci_hosted :as cih)
+(import perf_guard.ci_samples :as cis)
 (import perf_guard_verdict :as pgv)
 (import perf_guard.report :as pgr)
 (import perf_guard.selftest :as pgst)
@@ -194,7 +197,7 @@
          "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self")) "heavy" (and (equal mode "full") (get o "heavy"))
          "gzip-bin" (sh/which "gzip") "objdump-bin" (pgm/find-objdump-for ht (sh/which "objdump"))
          "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil "compiles" compiles "reuse-ids" reuse-ids
-         "runs" runs "mc" mc "mc-cpus" (mc-cores (get o "cpus") sampled-cpus) "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
+         "runs" runs "mc" mc "ci-samples" (if is-darwin nil (cis/select sm only)) "mc-cpus" (mc-cores (get o "cpus") sampled-cpus) "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
          "leaf-bin" nil "lib-trim-bin" nil "lib-rss-bin" nil)))
 ;; ===========================================================================
 ;; Task builders (compile, build, runtime, RSS, devloop, cachegrind)
@@ -560,7 +563,18 @@
 ;; Adds each metric id -> int sample present in map bm into samples map sm.
 (def- add-bloat-samples ((ks (list str)) (bm any) (sm any)) -> any (if (null ks) sm (let ((v (get bm (car ks))))
       (add-bloat-samples (cdr ks) bm (if (fixnump v) (pgm/add-sample sm (car ks) v) sm)))))
-;; Absorbs all size, format breakdown, and zero-tolerance invariant metrics.
+;; Absorbs the ci.workflow.* metrics of the working tree. An unreadable workflow is an error.
+(def- absorb-ci-static ((cfg any) (st any)) -> any (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () -> any (cip/read-metrics (get cfg "root"))))))
+    (if (eq (at r 0) 'ok) (put st "samples" (add-bloat-samples (cip/static-ids) (at r 1) (get st "samples")))
+      (pgm/add-err st (cat "ci.workflow.*: " (str (at r 1)))))))
+;; Absorbs the ci.hosted.* medians of the ledger. An unreadable ledger only warns. A budget in b that no recorded runs back
+;; is an error.
+(def- absorb-ci-hosted ((cfg any) (b any) (st any)) -> any (!fs-ro !try)
+  (let ((h (cih/hosted-state (cat (get cfg "root") "/" (cih/ledger-path)) (js/jget-map b "sizes" (make-map)))))
+    (add-errs (put (put (put st "samples" (add-bloat-samples (cih/hosted-ids) (at h 0) (get st "samples"))) "notes" (append (at h 1) (get st "notes")))
+                   "warnings" (if (equal (at h 2) "") nil (list (at h 2)))) (at h 3))))
+;; Absorbs all size, format breakdown, zero-tolerance invariant and CI workflow metrics.
 (def- absorb-sizes-and-invariants ((cfg any) (st any)) -> any (!io !fs-ro !exec !try)
   (let* ((cids (pgc/compile-ids (get cfg "compiles"))) (fc (pgf/check-file-caps (get cfg "root"))) (src-loc (at fc 0))
          (lib-loc (at fc 3)) (fc-errs (at fc 7)) (tools-loc (at fc 8)) (lib-recs (at fc 9)) (rb (pgb/collect-repo-bloat (get cfg "root") tools-loc lib-recs))
@@ -589,7 +603,7 @@
          (smi1 (if (fx>= (at fc 1) 0) (pgm/add-sample (pgm/add-sample smi0 "invariant.src_files_over_cap" (at fc 1)) "info.src.max_file_loc" (at fc 2)) smi0))
          (smi2 (if (fx>= (at fc 4) 0) (pgm/add-sample smi1 "invariant.lib_files_over_cap" (at fc 4)) smi1))
          (smi (if (fx>= (at fc 5) 0) (pgm/add-sample smi2 "invariant.tools_files_over_cap" (at fc 5)) smi2))
-         (st8 (put (put st7 "samples" smi) "notes" (append (get st7 "notes") (at fc 6)))) (st9 (absorb-extra-invariants cfg st8 cids))) st9))
+         (st8 (put (put st7 "samples" smi) "notes" (append (get st7 "notes") (at fc 6)))) (st9 (absorb-extra-invariants cfg st8 cids))) (absorb-ci-static cfg st9)))
 ;; Browser 1 MiB ceiling, codec tree-shaking leaks, disassembly hygiene, and Stage-2 fixed point.
 (def- absorb-extra-invariants ((cfg any) (st any) (cids (list str))) -> any (!io !fs-ro !exec !try)
   (let* ((st1 (if (and (pgc/member-str "browser_web_wasm32" cids) (nonempty-p (out1 cfg "browser_web_wasm32")))
@@ -707,7 +721,7 @@
          (res-rss (run-task-batch cfg (rss-tasks cfg (at fr 0) nil)))
          (st4 (absorb-rss-runs cfg (at fr 1) res-rss (at fr 0))) (st5 (run-and-absorb-cg cfg st4))
          (st5b (pgm/run-and-absorb-solo-rss cfg st5 solo-cs 1 (get cfg "reps")))
-         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg (pgmc/measure cfg st6))))
+         (st6 (run-and-absorb-devloop cfg st5b (get cfg "devloop-runs"))) (st7 (run-and-absorb-stage2 cfg (cis/measure cfg (pgmc/measure cfg st6)))))
     ;; Phase 3: sizes, multi-target format validation, and invariants.
     (vec cfg (absorb-sizes-and-invariants cfg st7))))
 ;; ===========================================================================
@@ -723,12 +737,12 @@
       (pgm/add-err st (cat id ": unstable instruction counts " (str (s/sort-ints xs)))) st)))
 ;; Computes orphan-check exemptions for metrics disabled by mode or missing optional tools.
 (def- orphan-exempt-ids ((cfg any) (b any)) -> (list str) (let ((all (append (map-keys (js/jget-map b "sizes" (make-map)))
-                     (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil)))) (exempt-loop cfg all (pgmc/exempt-ids cfg))))
+                     (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil)))) (exempt-loop cfg all (append (cis/skipped-ids (get cfg "ci-skips")) (pgmc/exempt-ids cfg)))))
 ;; Loop of orphan-exempt-ids.
 (def- exempt-loop ((cfg any) (ids (list any)) (acc (list str))) -> (list str) (if (null ids) acc (let* ((id (str (car ids)))
            (ht (if (stringp (get cfg "host-target")) (get cfg "host-target") "x86-64-linux"))
            (ex (or (and (not (get cfg "stage2")) (or (s/contains id "stage2_self") (equal id "invariant.stage2_fixed_point")))
-                   (pgc/foreign-compiler-size-p id ht)
+                   (pgc/foreign-compiler-size-p id ht) (pgv/advisory-p id)
                    (and (get cfg "is-darwin") (s/starts-with id "mem.rss_"))
                    (and (not (stringp (get cfg "gzip-bin"))) (s/ends-with id ".gz9"))
                    (and (not (stringp (get cfg "objdump-bin"))) (equal id "invariant.disasm_bad")) (and (not (pgm/rss-ok-p cfg)) (s/ends-with id ".max_rss_kb"))
@@ -798,7 +812,7 @@
                         (sh/write-atomic (get o "json-out") (pgr/report-json-v2 prov (get cfg "mode") (get cfg "perf") status errs rows pgc/app-row-p) nil))))
          (shown (if json-ok status "ERROR")) (nerr (if json-ok (len errs) (fx+ (len errs) 1))) (secs (fx/ (fx- (sys-time-ns) t0) 1000000000)))
     (progn (pgr/print-rows rows (js/jget-map b "goals" (make-map)) pgc/app-row-p)
-      (pgr/print-msgs "[SKIP] " (get st "skips")) (pgr/print-msgs "[INFO] " (get st "notes"))
+      (pgr/print-msgs "[SKIP] " (get st "skips")) (cis/print-skips (get st "ci-skips")) (pgr/print-msgs "[WARN] " (get st "warnings")) (pgr/print-msgs "[INFO] " (get st "notes"))
       (pgr/print-msgs "[ERROR] " (reverse errs)) (if (null (get cfg "prof"))
         (print (cat "[INFO] no budget profile for host \"" (get cfg "host") "\": host metrics are NEW")) 0)
       (if json-ok 0 (print (cat "[ERROR] could not write --json-out " (get o "json-out"))))
@@ -829,7 +843,7 @@
 ;; Evaluates measurements, writes --json-out atomically BEFORE mutating budgets via CAS ratchet, and emits final summary (re-writing --json-out as ERROR only if ratcheting fails).
 (def- finalize-guard ((cfg0 any) (b1 any) (o any) (bpath str) (ks (list str)) (kh (list str))
                       (base-m any) (argv (list str)) (t0 i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
-  (let* ((m (measure-all cfg0)) (st0a (at m 1)) (cfg0m (pgmc/with-results (at m 0) st0a))
+  (let* ((m (measure-all cfg0)) (st0a (absorb-ci-hosted (at m 0) b1 (at m 1))) (cfg0m (put (pgmc/with-results (at m 0) st0a) "ci-skips" (get st0a "ci-skips")))
          (b-ex-err (pgv/baseline-examples-scope-err base-m (get st0a "samples")
                      (if (and (has st0a "examples-loc-scope") (stringp (get st0a "examples-loc-scope"))) (get st0a "examples-loc-scope") "")))
          (st0b (if (fx> (len b-ex-err) 0) (pgm/add-err st0a b-ex-err) st0a))
@@ -837,14 +851,14 @@
          (st0 (if (fx> (len b-ext-err) 0) (pgm/add-err st0b b-ext-err) st0b))
          (rows0 (evaluate-rows cfg0m b1 (get st0 "samples") base-m)) (st1 (pgmc/confirm cfg0m (confirm-walls cfg0m st0 rows0) rows0))
          (cfg (pgmc/with-results cfg0m st1))
-         (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m))) (exp (append (pgmc/expected-ids cfg) (pgc/expected-metrics cfg))) (st2 (check-coverage st1 exp))
+         (rows (if (eq st1 st0) rows0 (evaluate-rows cfg b1 (get st1 "samples") base-m))) (exp (append (cis/expected-ids (get cfg "ci-samples") (get cfg "ci-skips") (if (get cfg "perf") t nil)) (append (pgmc/expected-ids cfg) (pgc/expected-metrics cfg)))) (st2 (check-coverage st1 exp))
          (st2b (add-errs st2 (pgv/check-baseline-coverage base-m rows nil)))
          (st3 (if (get o "skip-workload-check") st2b (add-errs st2b (pgv/check-workloads (get cfg "root") b1))))
          (st4 (add-errs st3 (pgv/check-orphans (equal (get cfg "mode") "full") (get o "only") (get cfg "perf") (not (null (get cfg "leaf-bin")))
                                                b1 (get cfg "prof") (get st3 "samples") (orphan-exempt-ids cfg b1))))
          (vg-eff (or (get o "no-valgrind") (null (get cfg "cg-runs")) (get cfg "valgrind-ok")))
          (errs5 (pgv/strict-check (get o "strict-new") (get o "strict-profile") (get o "no-perf")
-                                  (get cfg "perf") vg-eff (get cfg "prof") rows (get st4 "skips") (get st4 "errors")))
+                                  (get cfg "perf") vg-eff (get cfg "prof") rows (append (cis/skip-texts (get st4 "ci-skips") nil) (get st4 "skips")) (get st4 "errors")))
          (st5 (put st4 "errors" errs5)) (nf5 (pgr/count-verdict rows "FAIL" 0))
          (pre-status (cond ((pairp errs5) "ERROR") ((fx> nf5 0) "FAIL") (t "PASS"))) (jo (get o "json-out"))
          (wrote-pre (if (equal jo "") t (let* ((prov0 (pgr/collect-provenance (get cfg "root") (get cfg "compiler") (get cfg "host") argv (len exp) (len rows)))
@@ -946,7 +960,7 @@
            (is-info (or (equal vd "INFO") (equal ct "info") (s/starts-with id "info.")))
            (val (if (and (mapp e) (has e "value")) (get e "value") nil)) (has-s (and (mapp e) (has e "samples")))
            (s0 (if has-s (js/jget-int e "samples" -1) 3)) (ws0 (js/jget-str e "workload_sha" "")))
-      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) ((and is-info (not is-mc)) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr))
+      (cond ((fx= (len id) 0) (vec nil acc smp wsh "report row missing id")) ((pgv/advisory-row-p e) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr)) ((and is-info (not is-mc)) (extract-report-metrics-vec v (fx+ i 1) n acc smp wsh mcr))
             ((or (has acc id) (has mcr id)) (vec nil acc smp wsh (cat "duplicate metric id in report: " id)))
             ((not (fixnump val)) (vec nil acc smp wsh (cat "non-integer value for report row (counts are JSON integer tokens, no fraction or exponent): " id)))
             ((and (fx> (len ws0) 0) (not (sha256-hex-p ws0))) (vec nil acc smp wsh (cat "malformed non-sha256 workload_sha for report row: " id)))
@@ -1058,6 +1072,10 @@
 ((mapp raw-m) (if (fx= (map-len raw-m) 0) (bad (cat "report has 0 measured metrics: " path))
 (vec t host raw-m s2m pcs s2r mode perf-ok exp-c (if (fx> meas-c 0) meas-c (map-len raw-m)) part-f tvers (make-map) htsha (make-map) "" has-pcs wlv-ok ex-scope ext-scope (make-map))))
 (t (bad (cat "invalid rows/metrics in report: " path))))))))))))
+;; Loaded report `r` without the values, sample counts and workload digests of metrics `ids`.
+(def- without-ids ((r (vec any)) (ids (list str))) -> (vec any)
+  (let ((cut (lambda ((m any)) -> any (map-fold (lambda ((acc any) (k str) (v any)) -> any (if (pgc/member-str k ids) acc (put acc k v))) (make-map) m))))
+    (if (null ids) r (put (put (put r 2 (cut (at r 2))) 12 (cut (at r 12))) 14 (cut (at r 14))))))
 ;; Resolves default canonical commit `subject=` from git HEAD via `pgt/format-subject` (handles 1- and 2-parent merges, rejects octopus merges).
 (def- resolve-head-subject () -> (pair bool str) (!fs-ro !exec !try) (let ((r (sh/exec-cmd (list "git" "show" "-s" "--format=%P|%T" "HEAD") "")))
     (if (not (fx= (at r 0) 0)) (cons nil "cannot read git HEAD parents/tree for subject=") (let* ((ln (s/trim (at r 1))) (bp (string-find ln "|" 0)))
@@ -1126,7 +1144,7 @@
 (def- first-missing-cohort-id ((bud any) (host str) (mmap any)) -> str (let* ((szm (js/jget-map bud "sizes" (make-map))) (pm (pgv/profile-metrics bud host))
          (ht (pgc/host-target-for-id host))
          (m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
-                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info") (pgc/foreign-compiler-size-p k ht)) cur (if (has mmap k) "" k))) "" szm)))
+                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info") (pgv/advisory-p k) (pgc/foreign-compiler-size-p k ht)) cur (if (has mmap k) "" k))) "" szm)))
     (if (fx> (len m1) 0) m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
                   (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")) cur (if (has mmap k) "" k))) "" pm))))
 ;; Sums verified byte-range vector entries (`{section, start, end}` or `{section, offset, bytes}`) returning `(cons ok total-bytes)`.
@@ -1208,7 +1226,9 @@
        (progn (print "[ERROR] --score-tradeoff: --sec-xfer is advisory-only in Wave 2 until Wave 3 binary section-layout proof verifier lands (pass --advisory for preview)") 2))
       (t (let* ((subj-r (if (not (equal (get o "subject") "")) (cons t (get o "subject")) (resolve-head-subject))) (subj (if (car subj-r) (cdr subj-r) ""))
               (sx-r (load-sec-xfer-verified (get o "sec-xfer") sxp (js/jget-f64 pol "section_transfer_max_bytes" 256.0) subj))
-              (br (load-tradeoff-report bp)) (hr (load-tradeoff-report hp))
+              (br0 (load-tradeoff-report bp)) (hr0 (load-tradeoff-report hp)) (un (pgts/unscored-ids bud (at hr0 1) (at br0 2) (at hr0 2)))
+              (_u (if (null un) nil (pgr/print-msgs "[INFO] not scored, no protected budget: " un)))
+              (br (without-ids br0 un)) (hr (without-ids hr0 un))
               (na-err (if (and (not adv-mode) (at br 0) (at hr 0)) (non-advisory-cohort-err bud br hr) "")) (sp (split-subject-parts subj))
               (ma-r (pgt/parse-maint-approvals pol (reverse (get o "maint-approvals")) (car sp) (cdr sp) (make-map) (make-map)))
               (wset-raw (csv-to-set (get o "waive"))) (w-err (cond (adv-mode "") ((not (at ma-r 0)) (at ma-r 3))

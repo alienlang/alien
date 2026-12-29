@@ -919,7 +919,7 @@
 ;; Pin 3-way Perf-Guard size tier split (`size`, `size_loc`, `size_non_aln`), Gate 1/2 caps, and `tolerance_bp` policy-change governance.
 (def- test-size-tier-split ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((cats (pgv/category-names))
-         (f1 (chk (and (fx= (len cats) 13)
+         (f1 (chk (and (fx= (len cats) 16)
                        (equal (pgv/metric-cat "size.tests.loc") "info")
                        (equal (pgv/metric-cat "size.ext_ml_c.loc") "size_non_aln")
                        (equal (pgv/metric-cat "size.ext_ml.tu_bytes") "size_non_aln")

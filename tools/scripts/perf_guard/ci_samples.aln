@@ -1,0 +1,138 @@
+;;; tools/scripts/perf_guard/ci_samples.aln -- Small fixed parts of the CI work, measured by Perf-Guard --full.
+;;;
+;;; Every sample runs alone on four pinned cores, like a 4 vCPU runner, with all caches off. A sample whose tool is
+;;; missing, or whose output reports a [SKIP], is skipped with the reason: it is no error, no pass and no number. The
+;;; geometric mean needs all six samples, so a skipped one can not move it. A sample that fails is an error, because a
+;;; failed run does less work and would look fast.
+(module perf_guard.ci_samples
+  (export select expected-ids skipped-ids geomean missing-tool output-problem measure print-skips skip-texts)
+  (import sh :as sh)
+  (import str :as s)
+  (import perf_guard.catalog :as pgc)
+  (import perf_guard.measure :as pgm)
+  (import perf_guard_tradeoff :as pgt)
+
+  ;; Loop of select.
+  (def- keep ((rs (list any)) (only str) (acc (list any))) -> (list any)
+    (cond ((null rs) (reverse acc)) ((pgc/only-p only (at (car rs) 0)) (keep (cdr rs) only (cons (car rs) acc))) (t (keep (cdr rs) only acc))))
+  ;; Samples for a selection mode. --quick never runs them.
+  (def select ((mode str) (only str)) -> (list any) (if (pgc/tier-on-p "full" mode) (keep (pgc/ci-samples) only nil) nil))
+  ;; Metric ids of sample stems ns.
+  (def- ids-of ((ns (list str)) (perf bool) (acc (list str))) -> (list str)
+    (if (null ns) acc (ids-of (cdr ns) perf (cons (cat (car ns) ".secs") (if perf (cons (cat (car ns) ".insns") acc) acc)))))
+  ;; Stems of xs that skips sk do not name.
+  (def- ran ((xs (list str)) (sk (list (pair str str))) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((named-p (car xs) sk) (ran (cdr xs) sk acc)) (t (ran (cdr xs) sk (cons (car xs) acc)))))
+  ;; True when a skip in sk names stem n.
+  (def- named-p ((n str) (sk (list (pair str str)))) -> bool (cond ((null sk) nil) ((equal (car (car sk)) n) t) (t (named-p n (cdr sk)))))
+  ;; Ids that the selected samples xs must produce when sk were skipped. The mean needs hardware counters and every sample.
+  (def expected-ids ((xs (list any)) (sk (list (pair str str))) (perf bool)) -> (list str)
+    (let ((ids (ids-of (ran (pgc/compile-ids xs) sk nil) perf nil)))
+      (if (and perf (null sk) (fx= (len xs) (len (pgc/ci-samples)))) (cons "ci.geomean.insns" ids) ids)))
+  ;; Ids whose budgets stay as they are because sk were skipped, exempt from the unmeasured-budget check.
+  (def skipped-ids ((sk (list (pair str str)))) -> (list str) (if (null sk) nil (cons "ci.geomean.insns" (ids-of (stems sk nil) t nil))))
+  ;; Stems that sk names.
+  (def- stems ((sk (list (pair str str))) (acc (list str))) -> (list str) (if (null sk) acc (stems (cdr sk) (cons (car (car sk)) acc))))
+  ;; Skips sk as the messages that --strict-profile refuses.
+  (def skip-texts ((sk (list (pair str str))) (acc (list str))) -> (list str) (if (null sk) acc (skip-texts (cdr sk) (cons (cat (car (car sk)) ": " (cdr (car sk))) acc))))
+  ;; Prints one [SKIP] line per skipped sample.
+  (def print-skips ((sk (list (pair str str)))) -> i64 !io
+    (if (null sk) 0 (progn (print (cat "[SKIP] " (car (car sk)) ": " (cdr (car sk)) "; its budget is left alone")) (print-skips (cdr sk)))))
+
+  ;; ===========================================================================
+  ;; Tools and output
+  ;; ===========================================================================
+  ;; Reason why the Lean at path bin with version text v is not the pinned one of lean-toolchain text pin, or "".
+  (def missing-tool ((bin any) (v str) (pin str)) -> str
+    (let* ((p (s/trim pin)) (i (s/index-of p ":v")) (want (if (fx< i 0) "" (sub p (fx+ i 2) (len p)))))
+      (cond ((equal want "") "unreadable lean-toolchain") ((not (stringp bin)) (cat "lean " want " not found on PATH"))
+            ((or (s/contains v (cat "version " want ",")) (s/ends-with (s/trim v) (cat "version " want))) "")
+            (t (cat "lean on PATH is not " want ": " (s/trunc (s/trim v) 80 "..."))))))
+  ;; First line of ls that starts with [SKIP], or "".
+  (def- skip-line ((ls (list str))) -> str (cond ((null ls) "") ((s/starts-with (s/trim (car ls)) "[SKIP]") (s/trim (car ls))) (t (skip-line (cdr ls)))))
+  ;; Judges a finished command as #(kind text): "error" for a bad status or a missing success marker, "skip" when it left
+  ;; out part of its work, else "ok".
+  (def output-problem ((rc i64) (out str) (marker str)) -> (vec str)
+    (let ((k (skip-line (s/split-lines out))))
+      (cond ((not (fx= rc 0)) (vec "error" (cat "failed rc=" (str rc) ": " (pgm/tail-text out)))) ((not (equal k "")) (vec "skip" (cat "incomplete: " (s/trunc k 120 "..."))))
+            ((not (s/contains out marker)) (vec "error" (cat "exited 0 without \"" marker "\": " (pgm/tail-text out)))) (t (vec "ok" "")))))
+  ;; Geometric mean of positive counts xs, rounded.
+  (def geomean ((xs (list i64))) -> i64 (int (f64+ 0.5 (pgt/f64-exp (f64/ (log-sum xs 0.0) (f64 (len xs)))))))
+  ;; Sum of the natural logarithms of xs.
+  (def- log-sum ((xs (list i64)) (acc f64)) -> f64 (if (null xs) acc (log-sum (cdr xs) (f64+ acc (pgt/f64-ln (f64 (car xs)))))))
+
+  ;; ===========================================================================
+  ;; Measuring
+  ;; ===========================================================================
+  ;; Joins CPU ids with commas.
+  (def- commas ((xs (list any)) (n i64) (acc str)) -> str
+    (if (or (null xs) (fx= n 0)) acc (commas (cdr xs) (fx- n 1) (cat acc (if (equal acc "") "" ",") (str (car xs))))))
+  ;; Argument list as with @WORK@ and @LEAN@ filled in.
+  (def- fill ((as (list str)) (work str) (lean str) (acc (list str))) -> (list str)
+    (if (null as) (reverse acc) (fill (cdr as) work lean (cons (s/replace-all (s/replace-all (car as) "@WORK@" work) "@LEAN@" lean) acc))))
+  ;; True when any command in cs uses Lean.
+  (def- needs-lean-p ((cs (list any))) -> bool (cond ((null cs) nil) ((member "@LEAN@" (at (car cs) 1)) t) (t (needs-lean-p (cdr cs)))))
+  ;; Instructions and microseconds of measured task id tid, each -1 when absent.
+  (def- counters ((cfg any) (tid str)) -> (vec i64) (!fs-ro !try)
+    (let* ((pf (pgm/perf-file cfg tid)) (nf (pgm/ns-file cfg tid)))
+      (cond ((get cfg "perf") (if (sh/file-p pf) (let ((p (pgm/parse-perf-v3 (read-file pf)))) (vec (at p 0) (at p 4))) (vec -1 -1)))
+            ((sh/file-p nf) (let ((a (pgm/scan-uint (s/trim (read-file nf)) 0 0 0))) (vec -1 (if (fx> (at a 0) 0) (fx/ (at a 0) 1000) -1)))) (t (vec -1 -1)))))
+  ;; Runs commands cs of sample n in order and adds them up as #(kind text insns us).
+  (def- run-cmds ((cfg any) (n str) (cs (list any)) (k i64) (rep i64) (lean str) (ins i64) (us i64)) -> (vec any) (!io !fs-ro !exec !try)
+    (if (null cs) (vec "ok" "" ins us)
+      (let* ((tid (cat "s:" n ":" (str k) ":" (str rep))) (root (get cfg "root")) (work (cat (get cfg "work") "/ci"))
+             (env (append (pgm/cold-env) (list (cons "PATH" (cat root "/build:/usr/bin:/bin")) (cons "TMPDIR" work))))
+             (r (pgm/run-solo-task cfg (vec 1 tid (fill (at (car cs) 1) work lean nil) env root t (get cfg "ci-cpus") "" (pgm/perf-file cfg tid) (pgm/ns-file cfg tid))))
+             (p (output-problem (at r 1) (cat (at r 2) "\n" (at r 3)) (at (car cs) 0))) (c (if (equal (at p 0) "ok") (counters cfg tid) (vec 0 0))))
+        (cond ((not (equal (at p 0) "ok")) (vec (at p 0) (at p 1) 0 0))
+              ((or (fx< (at c 1) 0) (and (get cfg "perf") (fx<= (at c 0) 0))) (vec "error" "no measurement recorded" 0 0))
+              (t (run-cmds cfg n (cdr cs) (fx+ k 1) rep lean (fx+ ins (at c 0)) (fx+ us (at c 1))))))))
+  ;; Records that sample n was skipped for reason why, and drops what earlier repetitions measured.
+  (def- skip ((st any) (n str) (why str)) -> any
+    (put (put st "ci-skips" (cons (cons n why) (get st "ci-skips"))) "samples" (without (get st "samples") (ids-of (list n) t nil))))
+  ;; Samples map sm without ids.
+  (def- without ((sm any) (ids (list str))) -> any
+    (map-fold (lambda ((acc any) (k str) (v any)) -> any (if (member k ids) acc (put acc k v))) (make-map) sm))
+  ;; Runs sample r for repetition rep. A sample that was skipped or failed before is not run again.
+  (def- run-one ((cfg any) (st any) (r any) (rep i64) (lean (pair str str))) -> any (!io !fs-ro !exec !try)
+    (let ((n (at r 0)))
+      (cond ((or (named-p n (get st "ci-skips")) (has (get st "ci-failed") n)) st)
+            ((and (needs-lean-p (at r 1)) (not (equal (cdr lean) ""))) (skip st n (cdr lean)))
+            ((and (not (equal (at r 3) "")) (not (sh/exec-p (cat "/usr/bin/" (at r 3)))) (not (sh/exec-p (cat "/bin/" (at r 3))))) (skip st n (cat (at r 3) " not found in /usr/bin or /bin")))
+            (t (let ((o (run-cmds cfg n (at r 1) 1 rep (car lean) 0 0)))
+                 (cond ((equal (at o 0) "skip") (skip st n (at o 1)))
+                       ((equal (at o 0) "error") (pgm/add-err (put st "ci-failed" (put (get st "ci-failed") n t)) (cat n ": " (at o 1))))
+                       (t (let* ((sec (fx/ (fx+ (at o 3) 500000) 1000000)) (sm (pgm/add-sample (get st "samples") (cat n ".secs") (if (fx> sec 0) sec 1))))
+                            (put st "samples" (if (get cfg "perf") (pgm/add-sample sm (cat n ".insns") (at o 2)) sm))))))))))
+  ;; Runs every sample of rs once.
+  (def- run-all ((cfg any) (st any) (rs (list any)) (rep i64) (lean (pair str str))) -> any (!io !fs-ro !exec !try)
+    (if (null rs) st (run-all cfg (run-one cfg st (car rs) rep lean) (cdr rs) rep lean)))
+  ;; Runs repetitions rep..reps. Samples take turns, so a short disturbance does not hit one of them three times.
+  (def- run-reps ((cfg any) (st any) (rep i64) (lean (pair str str))) -> any (!io !fs-ro !exec !try)
+    (if (fx> rep (get cfg "reps")) st (run-reps cfg (run-all cfg st (get cfg "ci-samples") rep lean) (fx+ rep 1) lean)))
+  ;; k-th instruction count of every stem in ns, or nil when one is missing.
+  (def- column ((sm any) (ns (list str)) (k i64) (acc (list i64))) -> (list i64)
+    (if (null ns) acc
+      (let ((xs (get sm (cat (car ns) ".insns")))) (if (and (pairp xs) (fx< k (len xs))) (column sm (cdr ns) k (cons (nth k xs) acc)) nil))))
+  ;; Adds the geometric mean of repetitions k..n-1.
+  (def- add-means ((sm any) (ns (list str)) (k i64) (n i64)) -> any
+    (if (fx>= k n) sm (let ((c (column sm ns k nil))) (add-means (if (null c) sm (pgm/add-sample sm "ci.geomean.insns" (geomean c))) ns (fx+ k 1) n))))
+  ;; Lean on PATH as (path . problem).
+  (def- find-lean ((root str)) -> (pair str str) (!io !fs-ro !exec !try)
+    (let* ((b (sh/which "lean")) (pin (if (sh/file-p (cat root "/lean-toolchain")) (read-file (cat root "/lean-toolchain")) ""))
+           (r (if (stringp b) (sh/exec-cmd (list b "--version") "") (vec 1 "" ""))) (v (if (fx= (at r 0) 0) (at r 1) "")))
+      (cons (if (stringp b) b "") (missing-tool b v pin))))
+  ;; Measures the selected samples of cfg alone, after all pooled work has finished.
+  (def measure ((cfg any) (st0 any)) -> any (!io !fs-ro !exec !try)
+    (let ((st (put (put st0 "ci-skips" nil) "ci-failed" (make-map))) (cpus (get cfg "mc-cpus")))
+      (cond ((null (get cfg "ci-samples")) st)
+            ((or (not (stringp (get cfg "taskset-bin"))) (fx< (len cpus) 4))
+             (put st "ci-skips" (all-skipped (pgc/compile-ids (get cfg "ci-samples")) nil)))
+            (t (let* ((_d (sh/exec-cmd (list "mkdir" "-p" (cat (get cfg "work") "/ci")) "")) (cfg1 (put cfg "ci-cpus" (commas cpus 4 "")))
+                      (st1 (run-reps cfg1 st 1 (find-lean (get cfg "root")))) (all (fx= (len (get cfg "ci-samples")) (len (pgc/ci-samples)))))
+                 (if (or (not all) (not (get cfg "perf")) (pairp (get st1 "ci-skips")) (fx> (map-len (get st1 "ci-failed")) 0))
+                   (if (and all (get cfg "perf") (pairp (get st1 "ci-skips"))) (put st1 "notes" (cons "ci.geomean.insns: no value, because a sample was skipped" (get st1 "notes"))) st1)
+                   (put st1 "samples" (add-means (get st1 "samples") (pgc/compile-ids (get cfg "ci-samples")) 0 (get cfg "reps")))))))))
+  ;; Skips for every stem in ns on a host that can not pin four cores.
+  (def- all-skipped ((ns (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null ns) acc (all-skipped (cdr ns) (cons (cons (car ns) "needs taskset and at least 4 physical cores") acc)))))

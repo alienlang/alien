@@ -1472,6 +1472,45 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - [`tools/ci/ci_required.aln`](../tools/ci/ci_required.aln) requires `make templates-check` in
     `core-and-mt` and `make compiler-repeat-check` in `cold-bootstrap-x64`, and pins the recipes of both.
 - **`make check-perf-guard-coverage`:** Runs [`tools/scripts/check_perf_guard_coverage.aln`](../tools/scripts/check_perf_guard_coverage.aln) (also enforced from the trusted ref by `check_pre_push.aln` on `--staged` and `<base>..<head>` whenever any file is deleted or moved, or `bench/**`, shared workload sources outside `bench/`, `catalog.aln`, `perf_guard_verdict.aln`, or coverage-gate files change, with Tier-3 review required on manifest/gate edits): fails closed when a `bench/<suite>/` directory has no verified binding in [`coverage_manifest.sexp`](../bench/perf_guard/coverage_manifest.sexp). See the [coverage gate](../bench/perf_guard/README.md#benchmark-coverage-gate-make-check-perf-guard-coverage).
+- **`make check-ci-perf`:** Runs
+  [`tools/scripts/check_ci_perf.aln`](../tools/scripts/check_ci_perf.aln).
+  It reads the workflow files in under a second. It needs `build/alien-run`,
+  but no compiler run and no network:
+  - `ci.workflow.total_jobs` and `ci.workflow.linux_jobs` count the jobs of
+    every workflow that runs by itself: for pushes to main, for pull requests
+    into main or on a schedule. A matrix counts once per entry.
+  - `ci.workflow.lean_max_shard_cost` is the longest `timeout-minutes` in
+    `lean-verify.yml`, and `ci.workflow.max_shard_cost` the longest in the
+    other such workflows. They do not show real run times.
+  - It fails when a number is above its budget or has none. It exits 2 when a
+    copy in `tools/ci` differs, or when a workflow uses a YAML form that it
+    does not read, such as an alias, a merge key or a quoted key,
+    or a trigger filter, job key or runner label that is not in its list.
+  - With `--ingest --run RUN.json --jobs JOBS.json` the script adds one
+    finished run to a ledger, from the GitHub API answers. `--hosted` prints
+    the `ci.hosted.*` medians of the newest five usable runs: critical path,
+    runner minutes, Lean critical path and macOS time.
+  - A run is usable only when it is a first attempt on main and every job of
+    the workflow file succeeded, with `docs-fast` skipped. Fewer than five
+    give no value.
+  - Hosted times only warn, also in strict modes and in `--score-tradeoff`.
+    A ledger line that the guard cannot read gives a warning with its number,
+    and then no hosted metric has a value. `--ingest` refuses such a ledger.
+    `--strict-hosted` makes slow or unbudgeted hosted values exit 1. An empty
+    ledger still exits 0.
+  - `--ingest` and `--hosted-baseline` both write the ledger. Run only one of
+    them at a time. Keep the order of its lines, also in a merge: a baseline
+    line counts only if its five runs stand before it.
+  - A hosted baseline can be out of date: a faster run that is added later does
+    not change an older baseline. Such rows only warn.
+  - `make check-perf-guard` also measures six small parts of the CI work, such
+    as `ci.phase0_quick` and `ci.lean_verify_sample`, and their geometric mean
+    `ci.geomean.insns`. A sample without its tool prints `[SKIP]`, keeps its
+    budget and leaves the mean without a value. `--strict-profile` fails on it.
+  - `.insns` of a sample may grow 5 percent over its budget, and 2.5 percent
+    in one commit. Three runs on the benchmark host differed by at most 0.074
+    percent. The room is there because the samples run the whole test runners,
+    which many commits a day change.
 - **`make check-lean-extraction`:** Runs
   [`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln) (`~5-10 s` full
   parallel across 160 deterministic checks; `< 0.2 s` targeted; **zero `lean` binary required**).

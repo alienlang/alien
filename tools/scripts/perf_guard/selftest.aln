@@ -1453,7 +1453,7 @@
   ;; Verifies 3-way size tier split (`size`, `size_loc`, `size_non_aln`), 11-key `abs-limit-defaults`, Gate 1/2 limits, and `diff-tolerances` policy governance.
   (def- test-size-tiers ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
     (let* ((cats (pgv/category-names))
-           (cat-ok (and (fx= (len cats) 13) (pgc/member-str "size" cats) (pgc/member-str "size_loc" cats) (pgc/member-str "size_non_aln" cats)))
+           (cat-ok (and (fx= (len cats) 16) (pgc/member-str "size" cats) (pgc/member-str "size_loc" cats) (pgc/member-str "size_non_aln" cats)))
            (mc-ok (and (equal (pgv/metric-cat "size.tests.loc") "info")
                        (equal (pgv/metric-cat "size.ext_ml_c.loc") "size_non_aln")
                        (equal (pgv/metric-cat "size.ext_ml.tu_bytes") "size_non_aln")
