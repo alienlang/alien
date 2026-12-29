@@ -826,12 +826,43 @@
                    ((r/Err _) nil))))
            ((r/Err _) nil)))))
 
+;; Pins the zero-candidate pop charge at the exact budget, including an empty search.
+(def- test-empty-candidate-budget () -> bool
+  (let ((empty (list (pkg "a" nil))) (roots (list (cons "a" "*")))
+        (one (list (pkg "a" (list (rel "1.0.0" nil))))))
+    (and (equal (solve-opts empty roots (sv/make-depopts 1 10 10 nil))
+                "ERR: semver: resolver exceeded max-steps (1)")
+         (equal (solve-opts empty roots (sv/make-depopts 2 10 10 nil))
+                "ERR: semver: no version of \"a\" satisfies * (from root)")
+         (equal (solve-opts one (list (cons "a" "^2")) (sv/make-depopts 2 10 10 nil))
+                "ERR: semver: resolver exceeded max-steps (2)")
+         (equal (solve-opts one nil (sv/make-depopts 0 10 10 nil)) ""))))
+
+;; Highest selection must check better nonmatches, retain build twins, and admit only opted-in prereleases.
+(def- max-selection-cases () -> (list str)
+  (let ((vs (list (pv "2.0.0") (pv "1.8.0+first") (pv "1.8.0+second") (pv "1.7.0")
+                  (pv "1.9.0-beta") (pv "3.0.0") (pv "1.9.0"))))
+    (list (test (match (sv/semver-max-satisfying (rq "<1.9") vs)
+                  ((r/Some v) (equal (sv/semver-format v) "1.8.0+first")) ((r/None) nil)) "best keeps first build twin")
+          (test (match (sv/semver-max-satisfying (rq "^1") vs)
+                  ((r/Some v) (equal (sv/semver-format v) "1.9.0")) ((r/None) nil)) "better nonmatch cannot replace best")
+          (test (match (sv/semver-max-satisfying (rq ">=1.9.0-beta <1.9.0") vs)
+                  ((r/Some v) (equal (sv/semver-format v) "1.9.0-beta")) ((r/None) nil)) "best prerelease opt-in")
+          (sat "0.2.3" "~0.2.3" t) (sat "0.2.99" "~0.2.3" t) (sat "0.3.0" "~0.2.3" nil)
+          (sat "1.2.99" "1.2.x" t) (sat "1.3.0" "1.2.x" nil) (sat "1.2.99-rc" "1.2.x" nil)
+          (req-is "^0.0.3-01" "ERR") (req-is "~0.2.3-alpha.01" "ERR")
+          (req-is "1.2.3-alpha.beta.00000000000000000000000000000000001" "ERR")
+          (req-is "^1152921504606846976.0.0" "ERR")
+          (test (equal (cargo-text "0.0.3") ">=0.0.3 <0.0.4-0") "cargo zero caret")
+          (test (equal (cargo-text "~0.2.3") ">=0.2.3 <0.3.0-0") "cargo zero tilde"))))
+
 ;; Exercises every public surface without capabilities.
 (def main () -> str
   (let* ((checks (append (vector-tests) (order-tests) (desugar-tests) (reject-tests) (match-tests) (cargo-tests)
                          (algebra-tests) (resolver-tests) (budget-tests) (verify-tests) (huge-input-tests) (explanation-tests)
-                         (normalization-tests) (budget-ceiling-tests)
-                         (list (test (test-prerelease-length-limit) "bounded prerelease successors")
+                         (normalization-tests) (budget-ceiling-tests) (max-selection-cases)
+                         (list (test (test-empty-candidate-budget) "empty candidate respects pop budget")
+                               (test (test-prerelease-length-limit) "bounded prerelease successors")
                                (test (test-final-candidate-budget) "final candidate respects step budget")
                                (test (test-t12-refined-comps) "Wave-T12 SemVerComp field invariants")
                                (test (test-norm-sets-shrunk) "norm-sets uses shrunk merged length")

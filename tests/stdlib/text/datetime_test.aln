@@ -528,9 +528,65 @@
        "cron raw bytes and next-n")
       (t ""))))
 
+;; Appends n zero bytes to a duration fixture without quadratic string rebuilding.
+(def- duration-zeros ((out !strbuf) (n i64)) -> !strbuf
+  (if (fx= n 0) out (duration-zeros (strbuf-push-byte! out 48) (fx- n 1))))
+
+;; Constructs a zero-padded seconds component of exactly n+4 bytes.
+(def- padded-duration ((n i64)) -> str
+  (strbuf-to-str (strbuf-push-u16! (duration-zeros (strbuf-push-u16! (strbuf-new (fx+ n 4)) 21584) n) 21297)))
+
+;; Every raw byte is checked both as a leading digit and after a valid digit against an independent decimal oracle.
+(def- duration-byte-cases ((b i64)) -> bool
+  (if (fx= b 256) t
+    (let* ((s1 (with-raw-byte "PT0S" 2 b)) (s2 (with-raw-byte "PT10S" 3 b))
+           (d (fx- b 48)) (digit (and (fx>= b 48) (fx<= b 57))))
+      (and (if digit
+             (and (ok= (dt/duration-parse s1) (dt/make-duration 1 0 d 0))
+                  (ok= (dt/duration-parse s2) (dt/make-duration 1 0 (fx+ 10 d) 0)))
+             (and (err? (dt/duration-parse s1)) (err? (dt/duration-parse s2))))
+           (duration-byte-cases (fx+ b 1))))))
+
+;; All public RFC 3339 decoders must reject the same hostile timestamp, including nonzero span starts.
+(def- rejects-stamp? ((s str)) -> bool
+  (let ((buf (cat "xx" s "yy")) (end (fx+ 2 (len s))))
+    (and (err? (dt/datetime-parse s)) (err? (dt/datetime-parse-span buf 2 end))
+         (bind (_e _d pd) (dt/datetime-parse-span-packed buf 2 end) (fx= pd -1))
+         (bind (_e _d pd) (dt/datetime-parse-span-packed-m buf 2 end) (fx= pd -1)))))
+
+;; Rejects leap seconds, nonexistent leap dates, unsupported BCE years, and invalid offset fields across decoders.
+(def- hostile-stamps ((xs (list str))) -> bool
+  (or (null xs) (and (rejects-stamp? (car xs)) (hostile-stamps (cdr xs)))))
+
+;; Text caps bound zero-padding work, while signed/fractional and 63-bit boundary semantics remain exact.
+(def- hostile-codec-cases () -> str
+  (check
+    (and (duration-byte-cases 0)
+         (duration-case (padded-duration 252) "PT1S")
+         (err= (dt/duration-parse (padded-duration 253)) "datetime: missing or oversized duration component")
+         (err= (dt/duration-parse (padded-duration 1048576)) "datetime: missing or oversized duration component")
+         (duration-case "PT23H60M" "P1D")
+         (duration-case "PT23H59M60.1S" "P1DT0.1S")
+         (duration-case "P106751991167299DT23H60M55807S" "P106751991167300DT15H30M7S")
+         (err= (dt/duration-parse "P106751991167300DT23H60M") "datetime: duration overflow")
+         (duration-case "-PT9223372036854775807.999999999S" "-P106751991167300DT15H30M7.999999999S")
+         (reject-all dt/duration-parse
+           (list "P9999999999999999999Y" "P9999999999999999999D" "PT9999999999999999999S"
+                 "P-1D" "PT-1S" "PT+1S" "P1.5D" "PT1.5H" "PT1.5M" "PT1,5S"
+                 "PT9223372036854775808.1S" "PT2562047788015215H1808S" "PT153722867280912930M8S"))
+         (hostile-stamps
+           (list "2016-12-31T23:59:60Z" "2000-02-29T23:59:60+00:00" "1900-02-29T00:00:00Z"
+                 "2100-02-29T00:00:00Z" "2023-02-29T00:00:00Z" "0000-02-30T00:00:00Z"
+                 "-001-01-01T00:00:00Z" "10000-01-01T00:00:00Z" "2000-01-01T00:00:00+24:00"
+                 "2000-01-01T00:00:00-00:60" "2000-01-01T00:00:00+00:60" "2000-01-01T00:00:00-00:00"))
+         (err? (dt/leap-year? -1)) (err? (dt/leap-year? 10000))
+         (err? (dt/date-add-days (dt/make-civildate 0 1 1) -1))
+         (err? (dt/date-add-months (dt/make-civildate 9999 12 31) 1)))
+    "hostile duration and RFC 3339 boundaries"))
+
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
   (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
                   (span-append-cases) (packed-api-cases) (span-wrap-cases) (fraction-width-cases 1 100000000 10000000) (macro-boundary-cases)
-                  (forged-cron-cases) (fastpath-regress-cases))))
+                  (forged-cron-cases) (fastpath-regress-cases) (hostile-codec-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))

@@ -1311,7 +1311,7 @@
   (def- dur-add-norm ((days i64) (secs i64) (dd i64) (ds i64)) -> (values i64 i64)
     (let* ((s1 (fx+ secs ds))
            (carry (if (fx>= s1 86400) 1 0))
-           (ns (if (fx= carry 1) (fx- s1 86400) s1))
+           (ns (fx- s1 (fx* carry 86400)))
            (d1 (fx+ (fx+ days dd) carry)))
       (if (or (fx> d1 106751991167300) (and (fx= d1 106751991167300) (fx> ns 55807)))
         (values -1 0)
@@ -1323,16 +1323,16 @@
 
   ;; Adds a 63-bit seconds component (hi, lo) to normalized (days, secs) and constructs the Duration Result.
   (def- dur-add-secs ((sgn i64) (days i64) (secs i64) (hi i64) (lo i64) (nanos i64)) -> (res/Result (Duration i64) str)
-    (if (and (fx= hi 0) (fx< lo 86400))
-      (bind (d1 s1) (dur-add-norm days secs 0 lo)
-        (if (fx< d1 0) (res/Err "datetime: duration overflow") (dur-make-ok sgn d1 s1 nanos)))
-      (let* ((w (u64-or (u64-shl (u64-or hi 0) 60) (u64-or lo 0)))
-             (dd0 (u64-and (u64-shr (u64-mulhi (u64-shr w 7) 13992196986280430263) 9) 140737488355327))
-             (ds0 (u64-and (u64- w (u64* dd0 86400)) 131071))
-             (dd (if (fixnump dd0) dd0 0))
-             (ds (if (fixnump ds0) ds0 0)))
-        (bind (d1 s1) (dur-add-norm days secs dd ds)
-          (if (fx< d1 0) (res/Err "datetime: duration overflow") (dur-make-ok sgn d1 s1 nanos))))))
+    (bind (d1 s1)
+      (if (and (fx= hi 0) (fx< lo 86400))
+        (dur-add-norm days secs 0 lo)
+        (let* ((w (u64-or (u64-shl (u64-or hi 0) 60) (u64-or lo 0)))
+               (dd0 (u64-and (u64-shr (u64-mulhi (u64-shr w 7) 13992196986280430263) 9) 140737488355327))
+               (ds0 (u64-and (u64- w (u64* dd0 86400)) 131071))
+               (dd (if (fixnump dd0) dd0 0))
+               (ds (if (fixnump ds0) ds0 0)))
+          (dur-add-norm days secs dd ds)))
+      (if (fx< d1 0) (res/Err "datetime: duration overflow") (dur-make-ok sgn d1 s1 nanos))))
 
   ;; Consumes H, M, S at most once in order in normalized (days, secs) fixnums (zero bignums, zero u64 boxing).
   (def- duration-clock ((s str) (i i64) (slen i64) (sgn i64) (rank i64) (days i64) (secs i64)) -> (res/Result (Duration i64) str)
@@ -1377,7 +1377,7 @@
                    (res/Err "datetime: invalid fractional seconds in duration"))))
               (t (res/Err "datetime: invalid duration component order or unit"))))))))
 
-  ;; Parses fixed-length ISO durations, deliberately excluding calendar months, years, and weeks.
+  ;; Parses fixed-length ISO durations, excluding calendar units and capping hostile zero padding at 256 bytes.
   (def duration-parse ((s str)) -> (res/Result (Duration i64) str)
     (let* ((slen (len s))
            (head (if (fx> slen 0) (byte s 0) -1))
@@ -1385,6 +1385,7 @@
            (p (if (or (fx= head 43) (fx= head 45)) 1 0))
            (i (fx+ p 1)))
       (cond
+        ((fx> slen 256) (res/Err "datetime: missing or oversized duration component"))
         ((or (fx>= p slen) (not (fx= (byte s p) 80)))
          (res/Err "datetime: expected ISO duration starting with P"))
         ((and (fx< i slen) (fx= (byte s i) 84))
@@ -1394,14 +1395,12 @@
            (if (and (fx>= hi 0) (fx< end slen) (fx= (byte s end) 68))
              (let ((next (fx+ end 1)))
                (cond
-                 ((fx= next slen)
-                  (if (or (fx> hi 0) (fx> lo 106751991167300))
-                    (res/Err "datetime: duration overflow")
-                    (dur-make-ok sgn lo 0 0)))
-                 ((fx= (byte s next) 84)
-                  (if (or (fx> hi 0) (fx> lo 106751991167300))
-                    (res/Err "datetime: duration overflow")
-                    (duration-clock s (fx+ next 1) slen sgn 0 lo 0)))
+                 ((or (fx= next slen) (fx= (byte s next) 84))
+                  (cond
+                    ((or (fx> hi 0) (fx> lo 106751991167300))
+                     (res/Err "datetime: duration overflow"))
+                    ((fx= next slen) (dur-make-ok sgn lo 0 0))
+                    (t (duration-clock s (fx+ next 1) slen sgn 0 lo 0))))
                  (t (res/Err "datetime: invalid duration suffix"))))
              (res/Err "datetime: missing or oversized duration days")))))))
 
