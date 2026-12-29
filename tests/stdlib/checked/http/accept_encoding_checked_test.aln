@@ -1,0 +1,1819 @@
+;;; RFC 9110 Section 12.5.3 Accept-Encoding tests: the wire validator,
+;;; streaming iterator, server negotiator and canonical emitter under
+;;; `--caps none --strict-types --fail-on-opt-fallback`. The suite pins
+;;; borrowed-span isolation, strict separators, large absolute offsets,
+;;; forged metadata, byte classes and the Wasm32 compact stress shape.
+
+(import accept_encoding_checked :as aenc)
+
+;; Liters for the exported flags (see aenc/FLAG-* in the codec header).
+(def- F-EMPTY () -> i64 1)
+(def- F-EMPTY-ELS () -> i64 2)
+(def- F-NO-STAR () -> i64 4)
+(def- F-DUP () -> i64 8)
+(def- F-KNOWN () -> i64 16)
+
+;; Convert ASCII string into `u8-vec` (tail-recursive).
+(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- u8-str ((s str)) -> u8-vec
+  (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+(def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+(def- u8-of ((xs (list i64))) -> !u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) xs 0))
+
+(def- u8-eq-loop ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-loop a b (fx+ i 1) n))))
+
+(def- u8-eq? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-eq-loop a b 0 (u8-vec-len a))))
+
+(def- u8-all-loop ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (u8-all-loop b (fx+ i 1) n v))))
+
+(def- u8-all? ((b &u8-vec) (v i64)) -> bool
+  (u8-all-loop b 0 (u8-vec-len b) v))
+
+(def- val ((s str) (flags i64)) -> i64
+  (let ((b (u8-str s))) (aenc/aenc-validate b 0 (u8-vec-len b) flags 1000000 10000)))
+
+(def- val-c ((s str) (flags i64) (max-len i64) (max-items i64)) -> i64
+  (let ((b (u8-str s))) (aenc/aenc-validate b 0 (u8-vec-len b) flags max-len max-items)))
+
+(def- val-m ((s str) (flags i64)) -> !i64-vec
+  (let ((b (u8-str s))) (aenc/aenc-validate-into b 0 (u8-vec-len b) flags 1000000 10000 (aenc/aenc-meta-new))))
+
+(def- off ((s str) (flags i64)) -> i64
+  (aenc/aenc-meta-err-off (val-m s flags)))
+
+;; After any error, meta slots 2..13 are exactly -1 (fail closed).
+(def- meta-fail-slots? ((m &i64-vec)) -> bool
+  (and (fx= (aenc/aenc-meta-item-count m) -1)
+       (fx= (aenc/aenc-meta-known-mask m) -1)
+       (fx= (aenc/aenc-meta-unknown-count m) -1)
+       (fx= (aenc/aenc-meta-q-gzip m) -1)
+       (fx= (aenc/aenc-meta-q-deflate m) -1)
+       (fx= (aenc/aenc-meta-q-br m) -1)
+       (fx= (aenc/aenc-meta-q-zstd m) -1)
+       (fx= (aenc/aenc-meta-q-identity m) -1)
+       (fx= (aenc/aenc-meta-q-star m) -1)
+       (fx= (aenc/aenc-meta-max-q m) -1)
+       (fx= (aenc/aenc-meta-flags-seen m) -1)
+       (fx= (aenc/aenc-meta-canon-len m) -1)))
+
+(def- cfail ((s str) (flags i64) (rc i64) (off i64)) -> bool
+  (let ((m (val-m s flags)))
+    (and (fx= (aenc/aenc-meta-rc m) rc)
+         (fx= (aenc/aenc-meta-err-off m) off)
+         (or (fx= rc 0) (meta-fail-slots? m)))))
+
+;; ----------------------------------------------------------------------------
+;; -1/-2/-3 args, caps, short meta, hostile starts
+;; ----------------------------------------------------------------------------
+
+(def- test-args () -> bool
+  (let* ((buf (u8-str "gzip"))
+         ((m13 !i64-vec) (i64-vec-make 13 77))
+         ((m0 !i64-vec) (i64-vec-make 0 0))
+         ((m19 !i64-vec) (i64-vec-make 19 77))
+         ((m1 !i64-vec) (aenc/aenc-validate-into buf 0 4 0 100 10 m13))
+         ((m2 !i64-vec) (aenc/aenc-validate-into buf 0 4 0 100 10 m0))
+         ((m3 !i64-vec) (aenc/aenc-validate-into buf 0 4 0 100 10 m19))
+         (neg2f -1152921504606846976))
+    (and
+      ;; Bad flags / caps / spans are -1 (offset 0).
+      (fx= (aenc/aenc-validate buf 0 4 32 100 10) -1)
+      (fx= (aenc/aenc-validate buf 0 4 -1 100 10) -1)
+      (fx= (aenc/aenc-validate buf 0 4 0 -1 10) -1)
+      (fx= (aenc/aenc-validate buf 0 4 0 100 -1) -1)
+      (fx= (aenc/aenc-validate buf 0 4 0 1152921504606846975 10) 0)
+      (fx= (aenc/aenc-validate buf 0 4 0 100 1152921504606846975) 0)
+      (fx= (aenc/aenc-validate buf 5 8 0 100 10) -1)
+      (fx= (aenc/aenc-validate buf 8 5 0 100 10) -1)
+      (fx= (aenc/aenc-validate buf 0 5 0 100 10) -1)
+      (fx= (aenc/aenc-validate buf -1 4 0 100 10) -1)
+      (fx= (aenc/aenc-validate buf 0 4 0 100 10) 0)
+      ;; Hostile negative starts are O(1) -1, never a wrap or trap.
+      (fx= (aenc/aenc-validate buf -1152921504606846976 4 0 100 10) -1)
+      (fx= (aenc/aenc-validate buf neg2f 4 0 100 10) -1)
+      (fx= (aenc/aenc-meta-rc (aenc/aenc-validate-into buf neg2f 4 0 100 10 (aenc/aenc-meta-new))) -1)
+      (not (aenc/aenc-valid? buf neg2f 4 0 100 10))
+      (aenc/aenc-valid? buf 0 4 0 100 10)
+      ;; Short metas are left untouched; accessors return -1.
+      (fx= (i64-vec-ref m1 0) 77)
+      (fx= (aenc/aenc-meta-rc m1) -1)
+      (fx= (aenc/aenc-meta-rc m2) -1)
+      (fx= (aenc/aenc-meta-max-q m1) -1)
+      ;; Tail slots >= 14 are untouched.
+      (fx= (aenc/aenc-meta-rc m3) 0)
+      (fx= (i64-vec-ref m3 14) 77)
+      (fx= (i64-vec-ref m3 18) 77)
+      ;; Hostile meta words (INT64_MAX / INT64_MIN / 2^60) clamp to -1.
+      (fx= (aenc/aenc-meta-rc (i64-vec-make 14 9223372036854775807)) -1)
+      (fx= (aenc/aenc-meta-rc (i64-vec-make 14 -9223372036854775808)) -1)
+      (fx= (aenc/aenc-meta-err-off (i64-vec-make 14 1152921504606846976)) -1)
+      ;; -2 max-len (offset start+max-len), pre-scan precedence over scans.
+      (fx= (val-c "gzip" 0 3 100) -2)
+      (fx= (val-c "AAA;q=1.001" 0 1 100) -2)
+      (cfail "gzip" 32 -1 0)
+      ;; -3 max-items (offset of the exceeding element start).
+      (fx= (val-c "gzip,br" 0 100 1) -3)
+      (let ((m (let ((b (u8-str "gzip,br")))
+                 (aenc/aenc-validate-into b 0 7 0 100 1 (aenc/aenc-meta-new)))))
+        (and (fx= (aenc/aenc-meta-rc m) -3)
+             (fx= (aenc/aenc-meta-err-off m) 5)
+             (meta-fail-slots? m)))
+      (fx= (val-c "gzip" 0 100 0) -3)
+      (fx= (val-c "" (F-EMPTY) 100 0) 0)
+      ;; Flags echo.
+      (fx= (aenc/aenc-meta-flags-seen (val-m "gzip" 7)) 7)
+      (fx= (aenc/aenc-meta-flags-seen (val-m "gzip" 31)) 31)
+      (not (aenc/aenc-flags-valid? 32))
+      (not (aenc/aenc-flags-valid? -1))
+      (aenc/aenc-flags-valid? 0)
+      (aenc/aenc-flags-valid? 31)
+      ;; Err messages are non-empty strings.
+      (fx> (len (aenc/aenc-err-msg -1)) 0)
+      (fx> (len (aenc/aenc-err-msg -2)) 0)
+      (fx> (len (aenc/aenc-err-msg -3)) 0)
+      (fx> (len (aenc/aenc-err-msg -4)) 0)
+      (fx> (len (aenc/aenc-err-msg -5)) 0)
+      (fx> (len (aenc/aenc-err-msg -6)) 0)
+      (fx> (len (aenc/aenc-err-msg -7)) 0)
+      (fx> (len (aenc/aenc-err-msg -8)) 0)
+      (fx> (len (aenc/aenc-err-msg -9)) 0)
+      (fx> (len (aenc/aenc-err-msg -10)) 0)
+      (fx> (len (aenc/aenc-err-msg -11)) 0)
+      (fx> (len (aenc/aenc-err-msg -12)) 0)
+      (fx> (len (aenc/aenc-err-msg 0)) 0)
+      (fx> (len (aenc/aenc-err-msg 1)) 0))))
+
+;; ----------------------------------------------------------------------------
+;; -4/-5/-6/-7/-8/-9 tokens and flags
+;; ----------------------------------------------------------------------------
+
+(def- test-tokens () -> bool
+  (let ((nul-u (u8-of (list 0)))
+        (ctl-u (u8-of (list 103 122 1 112)))
+        (del-u (u8-of (list 127)))
+        (hi-u (u8-of (list 195 169 103 122 105 112))))
+    (and
+      (fx= (val "gzip" 0) 0)
+      (fx= (val "GZIP,BR,ZSTD,DEFLATE,IDENTITY" 0) 0)
+      (fx= (val "x-gzip" 0) 0)
+      (fx= (val "compress" 0) 0)
+      (fx= (val "*" 0) 0)
+      (fx= (val "foo" 0) 0)
+      (fx= (val "!#$%&'*+-.^`|~ok" 0) 0)
+      (fx= (val "a/b" 0) -12)
+      (cfail "a/b" 0 -12 1)
+      (cfail ";gzip" 0 -4 0)
+      (cfail "=gzip" 0 -4 0)
+      (fx= (aenc/aenc-validate nul-u 0 1 0 100 10) -4)
+      (fx= (aenc/aenc-validate ctl-u 0 4 0 100 10) -12)
+      (fx= (aenc/aenc-validate del-u 0 1 0 100 10) -4)
+      (fx= (aenc/aenc-validate hi-u 0 6 0 100 10) -4)
+      ;; -5 empty / blank headers.
+      (cfail "" 0 -5 0)
+      (cfail " " 0 -5 0)
+      (fx= (val "" (F-EMPTY)) 0)
+      (fx= (val " " (F-EMPTY)) 0)
+      (fx= (val "  \t" (F-EMPTY)) 0)
+      (fx= (val "" 2) -5)
+      ;; -6 empty elements.
+      (cfail "gzip," 0 -6 5)
+      (cfail ",gzip" 0 -6 0)
+      (cfail "gzip,,br" 0 -6 5)
+      (cfail "gzip, " 0 -6 6)
+      (fx= (val "gzip," (F-EMPTY-ELS)) 0)
+      (fx= (val ",gzip" (F-EMPTY-ELS)) 0)
+      (fx= (val "gzip,,br" (F-EMPTY-ELS)) 0)
+      (fx= (val "," (F-EMPTY-ELS)) -5)
+      (fx= (val "," 3) 0)
+      (fx= (val "gzip, \t," (F-EMPTY-ELS)) 0)
+      ;; -9 wildcard forbidden; default allows *.
+      (cfail "*" (F-NO-STAR) -9 0)
+      (cfail "gzip,*" (F-NO-STAR) -9 5)
+      (fx= (val "*;q=0.5" (F-NO-STAR)) -9)
+      ;; -8 KNOWN-ONLY.
+      (cfail "foo" (F-KNOWN) -8 0)
+      (cfail "gzip,foo" (F-KNOWN) -8 5)
+      (fx= (val "compress" (F-KNOWN)) 0)
+      (fx= (val "*" (F-KNOWN)) 0)
+      (fx= (val "x-gzip" (F-KNOWN)) 0)
+      (fx= (val "foo" 0) 0)
+      ;; -7 duplicates (case-insensitive, x-gzip aliases gzip).
+      (cfail "gzip,gzip" (F-DUP) -7 5)
+      (cfail "Gzip,gzip" (F-DUP) -7 5)
+      (cfail "gzip,x-gzip" (F-DUP) -7 5)
+      (cfail "x-gzip,gzip" (F-DUP) -7 7)
+      (cfail "*," 0 -6 2)
+      (cfail "*,*" (F-DUP) -7 2)
+      (fx= (val "gzip,gzip" 0) 0)
+      (fx= (val "foo,foo" (F-DUP)) 0)
+      ;; Duplicate detection across all known codings (not just gzip).
+      (cfail "deflate,deflate" (F-DUP) -7 8)
+      (cfail "DEFLATE,deflate" (F-DUP) -7 8)
+      (cfail "zstd,zstd" (F-DUP) -7 5)
+      (cfail "br,br" (F-DUP) -7 3)
+      (cfail "identity,identity" (F-DUP) -7 9)
+      (cfail "compress,compress" (F-DUP) -7 9)
+      (cfail "gzip,br,zstd,deflate,gzip" (F-DUP) -7 21)
+      (cfail "gzip;q=0.5,gzip" (F-DUP) -7 11)
+      ;; OWS around elements and commas.
+      (fx= (val "  gzip\t,\tbr  " 0) 0)
+      (fx= (val "gzip\t;q=0.5" 0) 0))))
+
+;; ----------------------------------------------------------------------------
+;; -10/-11/-12 weights and qvalues
+;; ----------------------------------------------------------------------------
+
+(def- test-weights () -> bool
+  (and
+    (fx= (val "gzip;q=1" 0) 0)
+    (fx= (val "gzip;q=1.0" 0) 0)
+    (fx= (val "gzip;q=1.00" 0) 0)
+    (fx= (val "gzip;q=1.000" 0) 0)
+    (fx= (val "gzip;q=0" 0) 0)
+    (fx= (val "gzip;q=0." 0) 0)
+    (fx= (val "gzip;q=0.0" 0) 0)
+    (fx= (val "gzip;q=0.00" 0) 0)
+    (fx= (val "gzip;q=0.000" 0) 0)
+    (fx= (val "gzip;Q=0.5" 0) 0)
+    (fx= (val "gzip;q=0.5" 0) 0)
+    (fx= (val "gzip ; q=0.5" 0) 0)
+    (fx= (val "gzip;q=0.999" 0) 0)
+    ;; -10 malformed weight.
+    (cfail "gzip;" 0 -10 5)
+    (cfail "gzip;q" 0 -10 6)
+    (cfail "gzip;qq=0" 0 -10 6)
+    (cfail "gzip;z=0" 0 -10 5)
+    (cfail "gzip;q =0.5" 0 -10 6)
+    (cfail "gzip;q 0.5" 0 -10 6)
+    (cfail "gzip ; x=0" 0 -10 7)
+    ;; -11 malformed qvalue (offset = first qvalue byte).
+    (cfail "gzip;q=1.001" 0 -11 7)
+    (cfail "gzip;q=1.0000" 0 -11 7)
+    (cfail "gzip;q=1.05" 0 -11 7)
+    (cfail "gzip;q=0.1234" 0 -11 7)
+    (cfail "gzip;q=0.0000" 0 -11 7)
+    (cfail "gzip;q=.5" 0 -11 7)
+    (cfail "gzip;q=2" 0 -11 7)
+    (cfail "gzip;q=" 0 -11 7)
+    (cfail "gzip;q=10" 0 -11 7)
+    (cfail "gzip;q=00" 0 -11 7)
+    (cfail "gzip;q=01" 0 -11 7)
+    ;; -12 unexpected byte after coding or qvalue.
+    (cfail "gzip x" 0 -12 5)
+    (cfail "gzip;q=0.5;br" 0 -12 10)
+    (cfail "gzip;q=0.5 x" 0 -12 11)
+    (cfail "gzip;q=0.5 ; br" 0 -12 11)
+    (cfail "gzip br" 0 -12 5)
+    (fx= (val "gzip;q=0.5 " 0) 0)
+    (fx= (val "gzip;q=0.5,br" 0) 0)
+    (fx= (val "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0" 0) 0)))
+
+;; ----------------------------------------------------------------------------
+;; All 1001 qvalues 0..1000 round-trip (zero-padded 0.XYZ spellings + "1").
+;; ----------------------------------------------------------------------------
+
+(def- qbuf () -> !u8-vec
+  (u8-of (list 103 122 105 112 59 113 61 48 46 48 48 48)))
+
+(def- qround-loop ((i i64) (buf !u8-vec) (meta !i64-vec)) -> bool
+  (if (fx>= i 1000)
+    t
+    (let* (((b1 !u8-vec) (u8-vec-set buf 9 (fx+ 48 (mod (fx/ i 100) 10))))
+           ((b2 !u8-vec) (u8-vec-set b1 10 (fx+ 48 (mod (fx/ i 10) 10))))
+           ((b3 !u8-vec) (u8-vec-set b2 11 (fx+ 48 (mod i 10))))
+           ((m !i64-vec) (aenc/aenc-validate-into b3 0 12 0 100 10 meta)))
+      (and (fx= (aenc/aenc-meta-rc m) 0)
+           (fx= (aenc/aenc-meta-q-gzip m) i)
+           (qround-loop (fx+ i 1) b3 m)))))
+
+(def- test-qvalues () -> bool
+  (let* (((b0 !u8-vec) (qbuf))
+         ((m0 !i64-vec) (aenc/aenc-meta-new))
+         ((one u8-vec) (u8-str "gzip;q=1"))
+         ((m1 !i64-vec) (aenc/aenc-validate-into one 0 8 0 100 10 (aenc/aenc-meta-new))))
+    (and
+      (qround-loop 0 b0 m0)
+      (fx= (aenc/aenc-meta-rc m1) 0)
+      (fx= (aenc/aenc-meta-q-gzip m1) 1000)
+      (fx= (aenc/aenc-meta-max-q m1) 1000)
+      ;; Trimmed canonical spellings parse back exactly.
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.5" 0)) 500)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.05" 0)) 50)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.005" 0)) 5)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.1" 0)) 100)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.12" 0)) 120)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.123" 0)) 123)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.000" 0)) 0)
+      (fx= (aenc/aenc-meta-q-br (val-m "br;q=0.999" 0)) 999))))
+
+;; ----------------------------------------------------------------------------
+;; Meta fields
+;; ----------------------------------------------------------------------------
+
+(def- test-meta () -> bool
+  (let ((ex "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0")
+        (m (val-m "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0" 0))
+        (m2 (val-m "x-gzip;q=0.5, GZIP;q=0.8, compress;q=0.1, foo" 0))
+        (m3 (val-m "compress" 0))
+        (m4 (val-m "" (F-EMPTY)))
+        (m5 (val-m "gzip;q=0" 0)))
+    (and
+      (fx= (aenc/aenc-meta-rc m) 0)
+      (fx= (aenc/aenc-meta-item-count m) 6)
+      (fx= (aenc/aenc-meta-known-mask m) 63)
+      (fx= (aenc/aenc-meta-unknown-count m) 0)
+      (fx= (aenc/aenc-meta-q-gzip m) 1000)
+      (fx= (aenc/aenc-meta-q-deflate m) 1000)
+      (fx= (aenc/aenc-meta-q-br m) 900)
+      (fx= (aenc/aenc-meta-q-zstd m) 1000)
+      (fx= (aenc/aenc-meta-q-identity m) 1000)
+      (fx= (aenc/aenc-meta-q-star m) 0)
+      (fx= (aenc/aenc-meta-max-q m) 1000)
+      (fx= (aenc/aenc-meta-canon-len m) 41)
+      (fx= (aenc/aenc-meta-flags-seen m) 0)
+      (fx= (aenc/aenc-meta-rc m2) 0)
+      (fx= (aenc/aenc-meta-item-count m2) 4)
+      (fx= (aenc/aenc-meta-known-mask m2) 1)
+      (fx= (aenc/aenc-meta-unknown-count m2) 2)
+      (fx= (aenc/aenc-meta-q-gzip m2) 800)
+      (fx= (aenc/aenc-meta-max-q m2) 1000)
+      (fx= (aenc/aenc-meta-canon-len m2) 40)
+      (fx= (aenc/aenc-meta-unknown-count m3) 1)
+      (fx= (aenc/aenc-meta-known-mask m3) 0)
+      (fx= (aenc/aenc-meta-item-count m4) 0)
+      (fx= (aenc/aenc-meta-known-mask m4) 0)
+      (fx= (aenc/aenc-meta-max-q m4) -1)
+      (fx= (aenc/aenc-meta-canon-len m4) 0)
+      (fx= (aenc/aenc-meta-q-gzip m5) 0)
+      (fx= (aenc/aenc-meta-max-q m5) 0)
+      ;; x-gzip is the gzip alias everywhere.
+      (fx= (aenc/aenc-meta-q-gzip (val-m "x-gzip" 0)) 1000)
+      (fx= (aenc/aenc-meta-known-mask (val-m "x-gzip" 0)) 1))))
+
+;; ----------------------------------------------------------------------------
+;; Negotiator
+;; ----------------------------------------------------------------------------
+
+(def- test-negotiator () -> bool
+  (let ((ex "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0")
+        (m (val-m "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0" 0))
+        (m3 (val-m "identity;q=0" 0))
+        (m4 (val-m "gzip, *;q=0" 0))
+        (m5 (val-m "compress" 0))
+        (m6 (val-m "deflate;q=0.9, zstd;q=0.9" 0))
+        (m7 (val-m "gzip;q=0.5, br;q=0.5" 0))
+        (m8 (val-m "" (F-EMPTY)))
+        (bad (val-m "gzip;q=1.001" 0)))
+    (and
+      (fx= (aenc/aenc-negotiate-coding m 63) 0)
+      (fx= (aenc/aenc-negotiate-coding m 1) 0)
+      (fx= (aenc/aenc-negotiate-coding m 2) 1)
+      (fx= (aenc/aenc-negotiate-coding m 4) 2)
+      (fx= (aenc/aenc-negotiate-coding m 8) 3)
+      (fx= (aenc/aenc-negotiate-coding m 16) 4)
+      (fx= (aenc/aenc-negotiate-coding m 32) -1)
+      (fx= (aenc/aenc-negotiate-coding m 0) -1)
+      (fx= (aenc/aenc-negotiate-coding m 5) 0)
+      ;; identity;q=0 and *;q=0 are honored.
+      (fx= (aenc/aenc-negotiate-coding m3 16) -1)
+      (fx= (aenc/aenc-negotiate-coding m3 63) -1)
+      (fx= (aenc/aenc-negotiate-coding m4 16) -1)
+      (fx= (aenc/aenc-negotiate-coding m4 1) 0)
+      ;; Compress is never returned. Identity is only the fallback here,
+      ;; because no listed coding is offered at a positive qvalue.
+      (fx= (aenc/aenc-negotiate-coding m5 63) 4)
+      (fx= (aenc/aenc-negotiate-coding m5 47) -1)
+      (fx= (aenc/aenc-negotiate-coding m5 127) -1)
+      ;; Ties: gzip > br, zstd > deflate.
+      (fx= (aenc/aenc-negotiate-coding m7 5) 0)
+      (fx= (aenc/aenc-negotiate-coding m6 10) 3)
+      ;; Empty (allowed) header accepts identity.
+      (fx= (aenc/aenc-negotiate-coding m8 63) 4)
+      (fx= (aenc/aenc-negotiate-coding m8 16) 4)
+      (fx= (aenc/aenc-negotiate-coding m8 1) -1)
+      ;; Invalid meta and out-of-range masks fail closed.
+      (fx= (aenc/aenc-negotiate-coding bad 63) -1)
+      (fx= (aenc/aenc-negotiate-coding m 64) -1)
+      (fx= (aenc/aenc-negotiate-coding m -1) -1)
+      (fx= (aenc/aenc-negotiate-coding (i64-vec-make 13 0) 63) -1)
+      ;; Star wins only when explicitly offered and highest.
+      (fx= (aenc/aenc-negotiate-coding (val-m "*;q=1" 0) 32) 5)
+      (fx= (aenc/aenc-negotiate-coding (val-m "*;q=0.5, gzip;q=0.9" 0) 33) 0)
+      ;; Identity effective-q (explicit q) vs star/fallback interplay.
+      (fx= (aenc/aenc-negotiate-coding (val-m "identity;q=0.5, zstd;q=0.2" 0) 24) 4)
+      (fx= (aenc/aenc-negotiate-coding (val-m "identity;q=0.2, zstd;q=0.5" 0) 24) 3)
+      (fx= (aenc/aenc-negotiate-coding (val-m "zstd;q=0.7, identity;q=0.9" 0) 24) 4)
+      (fx= (aenc/aenc-negotiate-coding (val-m "gzip;q=0.5, br;q=0.5, zstd;q=0.5, deflate;q=0.5, identity;q=0.5" 0) 63) 0)
+      (fx= (aenc/aenc-negotiate-coding (val-m "gzip;q=0.1, *;q=0.9" 0) 63) 2)
+      (fx= (aenc/aenc-negotiate-coding (val-m "br;q=0.7, identity;q=0.7" 0) 63) 2)
+      ;; Rank tie with duplicated header entries (deflate rank 3 beats identity 4).
+      (fx= (aenc/aenc-negotiate-coding (val-m "deflate,deflate" 0) 63) 1)
+      (fx= (aenc/aenc-negotiate-coding (val-m "gzip;q=0.1, *;q=0.9" 0) 33) 5)
+      (fx= (aenc/aenc-negotiate-coding (val-m "zstd,identity" 0) 24) 3)
+      ;; Star folds even when a higher-q codec is in the server mask.
+      (fx= (aenc/aenc-negotiate-coding (val-m "deflate;q=0.7, *;q=0.5" 0) 34) 1)
+      ;; Zstd folds even when a higher-q br is absent alphabetically.
+      (fx= (aenc/aenc-negotiate-coding (val-m "gzip;q=0.7, zstd;q=0.5" 0) 9) 0)
+      (fx= (aenc/aenc-negotiate-coding (val-m "gzip;q=0.7, zstd;q=0.5" 0) 8) 3))))
+
+;; ----------------------------------------------------------------------------
+;; Streaming iterator
+;; ----------------------------------------------------------------------------
+
+(def- iter1 ((buf &u8-vec) (pos i64) (end i64) (flags i64) (out !i64-vec)) -> !i64-vec
+  (aenc/aenc-next-item-into buf 0 end pos flags out))
+
+(def- iter-check ((s str) (pos i64) (flags i64) (c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64) (c5 i64)) -> bool
+  (let* ((b (u8-str s))
+         ((o !i64-vec) (i64-vec-make 6 -99))
+         ((o1 !i64-vec) (iter1 b pos (u8-vec-len b) flags o)))
+    (and (fx= (i64-vec-ref o1 0) c0)
+         (fx= (i64-vec-ref o1 1) c1)
+         (fx= (i64-vec-ref o1 2) c2)
+         (fx= (i64-vec-ref o1 3) c3)
+         (fx= (i64-vec-ref o1 4) c4)
+         (fx= (i64-vec-ref o1 5) c5))))
+
+(def- iter-walk-check ((buf &u8-vec) (end i64) (flags i64) (out !i64-vec) (pos i64) (left i64) (sum i64) (want i64)) -> bool
+  (let* (((o !i64-vec) (iter1 buf pos end flags out))
+         (r5 (i64-vec-ref o 5))
+         (nxt (i64-vec-ref o 4))
+         (cid (i64-vec-ref o 3)))
+    (if (fx= r5 1)
+      (and (fx= left 0) (fx= sum want))
+      (and (fx= r5 0)
+           (fx> left 0)
+           (iter-walk-check buf end flags o nxt (fx- left 1)
+                            (fx+ sum cid) want)))))
+
+;; Streaming iterator: spec example walk, empty/blank, trailing comma,
+;; short out untouched, per-item errors.
+(def- test-iterator () -> bool
+  (let* ((ex "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0")
+         (b (u8-str ex))
+         ((o !i64-vec) (i64-vec-make 6 -99))
+         ((o1 !i64-vec) (iter1 b 0 (u8-vec-len b) 0 o))
+         (a0 (i64-vec-ref o1 0))
+         (a1 (i64-vec-ref o1 1))
+         (a2 (i64-vec-ref o1 2))
+         (a3 (i64-vec-ref o1 3))
+         (a4 (i64-vec-ref o1 4))
+         (a5 (i64-vec-ref o1 5))
+         ((o2 !i64-vec) (iter1 b a4 (u8-vec-len b) 0 o1))
+         (c0 (i64-vec-ref o2 0))
+         (c1 (i64-vec-ref o2 1))
+         (c2 (i64-vec-ref o2 2))
+         (c3 (i64-vec-ref o2 3))
+         (c4 (i64-vec-ref o2 4))
+         (c5 (i64-vec-ref o2 5))
+         ((short !i64-vec) (i64-vec-make 5 77))
+         ((so !i64-vec) (iter1 b 0 (u8-vec-len b) 0 short))
+         (s0 (i64-vec-ref so 0))
+         (s4 (i64-vec-ref so 4))
+         ((empty !i64-vec) (i64-vec-make 6 -99))
+         ((eo !i64-vec) (iter1 (u8-str "") 0 0 0 empty))
+         (e5 (i64-vec-ref eo 5))
+         ((eo2 !i64-vec) (iter1 (u8-str "") 0 0 (F-EMPTY) eo))
+         (e52 (i64-vec-ref eo2 5))
+         ((tc !i64-vec) (i64-vec-make 6 -99))
+         ((tz !i64-vec) (iter1 (u8-str "gzip,") 5 5 0 tc))
+         (z5 (i64-vec-ref tz 5))
+         ((tz2 !i64-vec) (iter1 (u8-str "gzip,") 5 5 (F-EMPTY-ELS) tz))
+         (z52 (i64-vec-ref tz2 5)))
+    (and
+      ;; First two items of the spec example.
+      (fx= a0 0)
+      (fx= a1 4)
+      (fx= a2 1000)
+      (fx= a3 0)
+      (fx= a4 11)
+      (fx= a5 0)
+      (fx= c0 12)
+      (fx= c1 2)
+      (fx= c2 900)
+      (fx= c3 2)
+      (fx= c4 21)
+      (fx= c5 0)
+      ;; Full walk visits all six known codings ending in done.
+      (iter-walk-check b (u8-vec-len b) 0 o2 0 6 0 15)
+      ;; Short out is left untouched.
+      (fx= s0 77)
+      (fx= s4 77)
+      ;; Empty/blank headers match the validator.
+      (fx= e5 -5)
+      (fx= e52 1)
+      ;; Trailing comma matches the validator.
+      (fx= z5 -6)
+      (fx= z52 1)
+      ;; Single-shot checks (q parsing, coding ids, errors).
+      (iter-check "gzip" 0 0 0 4 1000 0 5 0)
+      (iter-check "br;q=0.9" 0 0 0 2 900 2 9 0)
+      (iter-check "compress" 0 0 0 8 1000 6 9 0)
+      (iter-check "foo" 0 0 0 3 1000 7 4 0)
+      (iter-check "foo" 0 (F-KNOWN) -1 0 0 7 0 -8)
+      (iter-check "*" 0 (F-NO-STAR) -1 0 0 7 0 -9)
+      (iter-check "gzip;q=1.001" 0 0 -1 0 0 7 7 -11)
+      (iter-check "gzip;z=0" 0 0 -1 0 0 7 5 -10)
+      (iter-check "gzip x" 0 0 -1 0 0 7 5 -12)
+      (iter-check ";gzip" 0 0 -1 0 0 7 0 -4)
+      (iter-check "gzip,," 4 0 -1 0 0 7 4 -6)
+      (iter-check "gzip,br" 4 0 -1 0 0 7 4 -6)
+      (iter-check "gzip,br" 4 (F-EMPTY-ELS) 5 2 1000 2 8 0)
+      ;; Blank-but-nonempty header at pos 0: -5 without FLAG-ALLOW-EMPTY.
+      (iter-check "   " 0 0 -1 0 0 7 0 -5)
+      (iter-check "   " 0 (F-EMPTY) -1 0 0 7 4 1)
+      (iter-check "\t\t" 0 (F-DUP) -1 0 0 7 0 -5))))
+
+(def- test-emitter () -> bool
+  (let* ((sb (u8-str "gzip"))
+         ((dst !u8-vec) (u8-vec-make 40 170))
+         ((cold1 !u8-vec) (u8-vec-make 40 170))
+         ((d0 !u8-vec) (aenc/aenc-emit-item-into dst 0 sb 0 4 500 0))
+         ((dst10 !u8-vec) (u8-vec-make 10 170))
+         ((e0 !u8-vec) (aenc/aenc-emit-item-into dst10 0 sb 0 4 500 0))
+         (w0 (aenc/aenc-emit-item-check 40 0 sb 0 4 500 0))
+         ((exact !u8-vec) (u8-vec-make 10 170))
+         (w-exact (aenc/aenc-emit-item-check 10 0 sb 0 4 500 0))
+         ((d-exact !u8-vec) (aenc/aenc-emit-item-into exact 0 sb 0 4 500 0))
+         ((tight !u8-vec) (u8-vec-make 9 170))
+         (w-tight (aenc/aenc-emit-item-check 9 0 sb 0 4 500 0))
+         ((d-tight !u8-vec) (aenc/aenc-emit-item-into tight 0 sb 0 4 500 0))
+         ((bad-wp !u8-vec) (u8-vec-make 16 170))
+         (w-neg (aenc/aenc-emit-item-check 16 -1 sb 0 4 500 0))
+         (w-over (aenc/aenc-emit-item-check 16 17 sb 0 4 500 0))
+         ((d-neg !u8-vec) (aenc/aenc-emit-item-into bad-wp -1 sb 0 4 500 0))
+         (unk (u8-str "FOO"))
+         ((dstu !u8-vec) (u8-vec-make 40 170))
+         ((d-unk !u8-vec) (aenc/aenc-emit-item-into dstu 20 unk 0 3 500 7))
+         ((dst550 !u8-vec) (u8-vec-make 40 170))
+         ((d550 !u8-vec) (aenc/aenc-emit-item-into dst550 0 sb 0 4 550 0))
+         ((dst0 !u8-vec) (u8-vec-make 40 170))
+         ((d0q !u8-vec) (aenc/aenc-emit-item-into dst0 0 sb 0 4 0 0)))
+    (and
+      ;; Wire sizes: known codings, unknown, q omitted only at 1000.
+      (fx= (aenc/aenc-item-wire-size 0 1000 4) 4)
+      (fx= (aenc/aenc-item-wire-size 0 500 4) 10)
+      (fx= (aenc/aenc-item-wire-size 0 500 6) 10)
+      (fx= (aenc/aenc-item-wire-size 2 900 2) 8)
+      (fx= (aenc/aenc-item-wire-size 5 0 1) 5)
+      (fx= (aenc/aenc-item-wire-size 7 3 0) -1)
+      (fx= (aenc/aenc-item-wire-size 7 1000 3) 3)
+      (fx= (aenc/aenc-item-wire-size 7 0 3) 7)
+      (fx= (aenc/aenc-item-wire-size 8 0 3) -1)
+      (fx= (aenc/aenc-item-wire-size -1 0 3) -1)
+      (fx= (aenc/aenc-item-wire-size 0 1001 3) -1)
+      (fx= (aenc/aenc-item-wire-size 0 -1 3) -1)
+      (fx= (aenc/aenc-item-wire-size 0 0 -1) -1)
+      ;; check/into agree; bytes are canonical (checked below per coding).
+      (fx= w0 10)
+      (fx= w-exact 10)
+      (fx= w-tight -1)
+      (u8-all? d-tight 170)
+      (fx= w-neg -1)
+      (fx= w-over -1)
+      (u8-all? d-neg 170)
+      ;; Exact-fit buffer accepts the item.
+      (fx= (u8-vec-ref d-exact 0) 103)
+      (fx= (u8-vec-ref d-exact 9) 53)
+      ;; Mismatched coding-id vs source spelling must fail closed (-1).
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "deflate") 0 7 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "zstd") 0 4 500 1) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "identity") 0 8 500 6) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip") 0 4 500 1) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "br") 0 2 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "*") 0 1 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip") 0 4 500 5) -1)
+      ;; Canonical q-string exact fits for q=0, q with 1- and 2-digit fractions.
+      (fx= (aenc/aenc-emit-item-check 8 0 (u8-str "gzip") 0 4 0 0) 8)
+      (fx= (aenc/aenc-emit-item-check 12 0 (u8-str "gzip") 0 4 550 0) 11)
+      (fx= (aenc/aenc-emit-item-check 10 0 (u8-str "gzip") 0 4 500 0) 10)
+      (fx= (aenc/aenc-emit-item-check 9 0 (u8-str "gzip") 0 4 500 0) -1)
+      ;; Every known coding emits (guards token-match branches per coding id).
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "identity") 0 8 0 4) 12)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "identity") 0 8 1 4) 16)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "identity") 0 8 100 4) 14)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "compress") 0 8 500 6) 14)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "deflate") 0 7 500 1) 13)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "zstd") 0 4 500 3) 10)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "br") 0 2 500 2) 8)
+      ;; Canonical spellings (lowercase token, ;q= only when q != 1000).
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "GZIP") 0 4 1000 0) 4)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip") 0 4 1000 0) 4)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "br") 0 2 0 2) 6)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip") 0 2 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip") 0 4 500 1) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip") 0 3 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "FOO") 0 3 1000 7) 3)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "FOO") 0 3 500 7) 9)
+      (fx= (aenc/aenc-emit-item-check 40 20 (u8-str "FOO") 0 3 1000 7) 3)
+      ;; Unknown token is lowercased on emit.
+      (fx= (u8-vec-ref d-unk 20) 102)
+      (fx= (u8-vec-ref d-unk 22) 111)
+      ;; Canonical emit of "gzip;q=0.5" in an exact-fit buffer.
+      (u8-eq? e0 (u8-str "gzip;q=0.5"))
+      ;; Bytes past the emitted item stay untouched (guards q-string width).
+      (fx= (u8-vec-ref d0 10) 170)
+      (fx= (u8-vec-ref d0 11) 170)
+      ;; Emission of every q-string width into room leaves clean tails.
+      (fx= (u8-vec-ref d-unk 29) 170)
+      (fx= (u8-vec-ref d-unk 30) 170)
+      ;; q-string widths 1 (q=0) and 4 (q=550) leave clean tails too.
+      (fx= (u8-vec-ref d550 11) 170)
+      (fx= (u8-vec-ref d550 12) 170)
+      (fx= (u8-vec-ref d0q 8) 170)
+      (fx= (u8-vec-ref d0q 9) 170)))
+
+)
+
+;; ----------------------------------------------------------------------------
+;; start>0 with non-NUL sentinels: absolute offsets, span isolation
+;; ----------------------------------------------------------------------------
+
+(def- test-sentinel () -> bool
+  (let* ((s "gzip;q=1.001")
+         (b (u8-str (cat "YYY" s)))
+         ((m !i64-vec) (aenc/aenc-validate-into b 3 (fx+ 3 (len s)) 0 100 10 (aenc/aenc-meta-new)))
+         ((b2 u8-vec) (u8-str "ZZZgzip,brZZZ"))
+         ((m2 !i64-vec) (aenc/aenc-validate-into b2 3 10 0 100 1 (aenc/aenc-meta-new))))
+    (and
+      (fx= (aenc/aenc-meta-rc m) -11)
+      (fx= (aenc/aenc-meta-err-off m) 10)
+      (fx= (aenc/aenc-meta-rc m2) -3)
+      (fx= (aenc/aenc-meta-err-off m2) 8)
+      (fx= (aenc/aenc-validate (u8-str "YYY;gzip") 3 8 0 100 10) -4)
+      (fx= (aenc/aenc-meta-err-off (aenc/aenc-validate-into (u8-str "YYY;gzip") 3 8 0 100 10 (aenc/aenc-meta-new))) 3)
+      (fx= (aenc/aenc-validate (u8-str "YYY*ZZZ") 3 4 (F-NO-STAR) 100 10) -9)
+      (fx= (aenc/aenc-validate (u8-str "YYYgzip,br") 3 10 0 3 10) -2)
+      (fx= (aenc/aenc-meta-err-off (aenc/aenc-validate-into (u8-str "YYYgzip,br") 3 10 0 3 10 (aenc/aenc-meta-new))) 6))))
+
+
+;; ----------------------------------------------------------------------------
+;; Shared helpers for the boundary, forged-meta and agreement suites
+;; ----------------------------------------------------------------------------
+
+;; Copy a string into a buffer at an offset, leaving the rest as sentinels.
+(def- put-str-loop ((dst !u8-vec) (s str) (i i64) (off i64)) -> !u8-vec
+  (if (fx>= i (len s))
+    dst
+    (put-str-loop (u8-vec-set dst (fx+ off i) (byte s i)) s (fx+ i 1) off)))
+
+;; String copy at an offset, for embedded and large-offset fixtures.
+(def- put-str ((dst !u8-vec) (s str) (off i64)) -> !u8-vec
+  (put-str-loop dst s 0 off))
+
+;; True iff every i64 slot from `i` to `n` still holds `v`.
+(def- i64-tail-loop ((m &i64-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref m i) v)) nil)
+    (t (i64-tail-loop m (fx+ i 1) n v))))
+
+;; True iff every byte from `i` to `n` still holds `v`.
+(def- u8-tail-loop ((b &u8-vec) (i i64) (n i64) (v i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref b i) v)) nil)
+    (t (u8-tail-loop b (fx+ i 1) n v))))
+
+;; One metadata accessor by slot number, so loops can pin all fourteen.
+(def- meta-slot ((m &i64-vec) (i i64)) -> i64
+  (case i
+    (0 (aenc/aenc-meta-rc m)) (1 (aenc/aenc-meta-err-off m))
+    (2 (aenc/aenc-meta-item-count m)) (3 (aenc/aenc-meta-known-mask m))
+    (4 (aenc/aenc-meta-unknown-count m)) (5 (aenc/aenc-meta-q-gzip m))
+    (6 (aenc/aenc-meta-q-deflate m)) (7 (aenc/aenc-meta-q-br m))
+    (8 (aenc/aenc-meta-q-zstd m)) (9 (aenc/aenc-meta-q-identity m))
+    (10 (aenc/aenc-meta-q-star m)) (11 (aenc/aenc-meta-max-q m))
+    (12 (aenc/aenc-meta-flags-seen m)) (13 (aenc/aenc-meta-canon-len m))
+    (else -99)))
+
+;; Mask bit a coding id contributes to the summary, or zero outside it.
+(def- bit-of ((cid i64)) -> i64
+  (case cid (0 1) (1 2) (2 4) (3 8) (4 16) (5 32) (else 0)))
+
+;; Iterator call with an explicit span, unlike `iter1` above.
+(def- iter-span ((buf &u8-vec) (start i64) (end i64) (pos i64) (flags i64)
+                 (out !i64-vec)) -> !i64-vec
+  (aenc/aenc-next-item-into buf start end pos flags out))
+
+;; ----------------------------------------------------------------------------
+;; Borrowed-span isolation: bytes before start and at or after end, whether
+;; valid, invalid or delimiters, must not change any validator or iterator
+;; result beyond shifting absolute offsets by the prefix width.
+;; ----------------------------------------------------------------------------
+
+;; Walk an isolated span and its embedded copy in lockstep.
+(def- walk-span ((a &u8-vec) (b &u8-vec) (n i64) (flags i64) (oa !i64-vec)
+                 (ob !i64-vec) (pa i64) (pb i64) (left i64)) -> bool
+  (if (fx<= left 0)
+    nil
+    (let* (((x !i64-vec) (iter-span a 0 n pa flags oa))
+           ((y !i64-vec) (iter-span b 3 (fx+ n 3) pb flags ob))
+           (rc (i64-vec-ref x 5))
+           (same (and (fx= rc (i64-vec-ref y 5))
+                      (fx= (i64-vec-ref y 4) (fx+ (i64-vec-ref x 4) 3))
+                      (fx= (i64-vec-ref x 1) (i64-vec-ref y 1))
+                      (fx= (i64-vec-ref x 2) (i64-vec-ref y 2))
+                      (fx= (i64-vec-ref x 3) (i64-vec-ref y 3))
+                      (if (fx= rc 0)
+                        (fx= (i64-vec-ref y 0) (fx+ (i64-vec-ref x 0) 3))
+                        (fx= (i64-vec-ref y 0) -1))))
+           (nx (i64-vec-ref x 4)) (ny (i64-vec-ref y 4)))
+      (if (fx= rc 0)
+        (and same (walk-span a b n flags x y nx ny (fx- left 1)))
+        same))))
+
+;; True iff metadata slots from `i` on agree, error offset aside.
+(def- meta-same-loop ((a &i64-vec) (b &i64-vec) (i i64)) -> bool
+  (cond
+    ((fx>= i 14) t)
+    ((not (fx= (meta-slot a i) (meta-slot b i))) nil)
+    (t (meta-same-loop a b (fx+ i 1)))))
+
+;; One header inside three sentinel bytes on each side.
+(def- span-case ((s str) (flags i64) (sent i64)) -> bool
+  (let* ((n (len s))
+         (plain (u8-str s))
+         ((wrapped !u8-vec) (put-str (u8-vec-make (fx+ n 6) sent) s 3))
+         ((m0 !i64-vec) (aenc/aenc-validate-into plain 0 n flags 1000 100
+                                                 (aenc/aenc-meta-new)))
+         ((m1 !i64-vec) (aenc/aenc-validate-into wrapped 3 (fx+ n 3) flags
+                                                 1000 100 (aenc/aenc-meta-new)))
+         (rc (aenc/aenc-meta-rc m0)))
+    (and (fx= rc (aenc/aenc-meta-rc m1))
+         (meta-same-loop m0 m1 2)
+         (fx= (aenc/aenc-meta-err-off m1)
+              (if (fx< rc 0) (fx+ (aenc/aenc-meta-err-off m0) 3) -1))
+         (walk-span plain wrapped n flags (i64-vec-make 6 -99)
+                    (i64-vec-make 6 -99) 0 3 (fx+ n 3)))))
+
+;; Every flag combination that changes span behaviour for one sentinel.
+(def- span-flags ((s str) (sent i64) (flags (list i64))) -> bool
+  (if (null flags)
+    t
+    (and (span-case s (car flags) sent) (span-flags s sent (cdr flags)))))
+
+;; Every sentinel byte around one header, delimiters and controls included.
+(def- span-sents ((s str) (sents (list i64))) -> bool
+  (if (null sents)
+    t
+    (and (span-flags s (car sents) (list 0 3 23 31))
+         (span-sents s (cdr sents)))))
+
+;; Every header in the span corpus.
+(def- span-headers ((headers (list str))) -> bool
+  (if (null headers)
+    t
+    (and (span-sents (car headers)
+                     (list 0 9 32 42 44 46 48 49 59 61 97 255))
+         (span-headers (cdr headers)))))
+
+;; Headers chosen so a one-byte overread would complete a qvalue, grow a
+;; token, invent a separator or a weight, or hide an empty element.
+(def- test-span-isolation () -> bool
+  (and
+    (span-headers
+      (list "" " " "gzip" "gzip;q=" "gzip;q" "gzip;" "gzip;q=0"
+            "gzip;q=0." "gzip;q=0.12" "gzip;q=0.123" "gzip;q=1.000"
+            "gzip;q=00" "gzip," ",br" "gzip,br" "gzip , br" "gzip "
+            " gzip" "*" "," "foo" "gzip x" "gzip;q=0.5;" "br;q=0.9,zstd"))
+    ;; The original failure in plain form: a digit behind `end` does not
+    ;; finish `q=`, and a comma before `start` does not excuse anything.
+    (fx= (aenc/aenc-validate (u8-str "gzip;q=0") 0 7 0 100 10) -11)
+    (fx= (aenc/aenc-validate (u8-str "gzip;q=1") 0 7 0 100 10) -11)
+    (fx= (aenc/aenc-meta-err-off
+           (aenc/aenc-validate-into (u8-str "zzgzip;q=0") 2 9 0 100 10
+                                    (aenc/aenc-meta-new))) 9)
+    (fx= (aenc/aenc-validate (u8-str ",gzip") 1 5 0 100 10) 0)
+    (fx= (aenc/aenc-validate (u8-str "gzip,br") 0 4 0 100 10) 0)))
+
+;; ----------------------------------------------------------------------------
+;; Validator and iterator agreement, strict mode included
+;; ----------------------------------------------------------------------------
+
+;; Walk a header and check the terminal record against the validator meta.
+(def- agree-walk ((b &u8-vec) (flags i64) (m &i64-vec) (out !i64-vec)
+                  (pos i64) (count i64) (mask i64) (unk i64) (mx i64)
+                  (canon i64) (left i64)) -> bool
+  (if (fx<= left 0)
+    nil
+    (let* (((o !i64-vec) (iter-span b 0 (u8-vec-len b) pos flags out))
+           (rc (i64-vec-ref o 5))
+           (cid (i64-vec-ref o 3))
+           (q (i64-vec-ref o 2)) (next (i64-vec-ref o 4))
+           (cod-len (i64-vec-ref o 1)))
+      (cond
+        ((fx= rc 0)
+         (agree-walk b flags m o next (fx+ count 1)
+                     (fxor mask (bit-of cid))
+                     (fx+ unk (if (fx>= cid 6) 1 0))
+                     (if (fx< mx q) q mx)
+                     (fx+ canon (fx+ (aenc/aenc-item-wire-size
+                                       cid q cod-len)
+                                     (if (fx> count 0) 1 0)))
+                     (fx- left 1)))
+        ((fx= rc 1)
+         (and (fx= (aenc/aenc-meta-rc m) 0)
+              (fx= next (fx+ (u8-vec-len b) 1))
+              (fx= count (aenc/aenc-meta-item-count m))
+              (fx= mask (aenc/aenc-meta-known-mask m))
+              (fx= unk (aenc/aenc-meta-unknown-count m))
+              (fx= mx (aenc/aenc-meta-max-q m))
+              (fx= canon (aenc/aenc-meta-canon-len m))))
+        (t (and (fx= rc (aenc/aenc-meta-rc m))
+                (fx= next (aenc/aenc-meta-err-off m))))))))
+
+;; One agreement case; duplicate tracking stays out because the stateless
+;; iterator documents that it cannot see earlier items.
+(def- agree-case ((s str) (flags i64)) -> bool
+  (let* ((b (u8-str s))
+         ((m !i64-vec) (aenc/aenc-validate-into b 0 (len s) flags 1000 100
+                                                (aenc/aenc-meta-new))))
+    (agree-walk b flags m (i64-vec-make 6 -99) 0 0 0 0 -1 0 (fx+ (len s) 3))))
+
+;; Agreement under every relevant flag combination for one header.
+(def- agree-flags ((s str) (flags (list i64))) -> bool
+  (if (null flags)
+    t
+    (and (agree-case s (car flags)) (agree-flags s (cdr flags)))))
+
+;; Agreement across the whole corpus.
+(def- agree-headers ((headers (list str))) -> bool
+  (if (null headers)
+    t
+    (and (agree-flags (car headers) (list 0 1 2 3 4 16 23))
+         (agree-headers (cdr headers)))))
+
+;; Strict walks, empty elements, per-item errors and cursor boundaries.
+(def- test-iterator-agreement () -> bool
+  (let* ((b (u8-str "gzip,br"))
+         ((o !i64-vec) (i64-vec-make 12 77))
+         ((done !i64-vec) (iter-span b 0 7 8 0 o)))
+    (and
+      (agree-headers
+        (list "" " " "\t" "," ",," " , " "gzip" "gzip,br" "gzip , br"
+              "gzip\t,\tbr\t" "gzip;q=0.5,br;q=0.9" "gzip ; q=0.5 , br"
+              "gzip," ",gzip" "gzip,,br" "gzip, ,br" "gzip;q=" "gzip;z=0"
+              "gzip x" ";gzip" "*" "*;q=0" "foo" "foo,bar;q=0.1,baz"
+              "compress,x-compress" "x-gzip;Q=1.000" "identity;q=0"
+              "gzip;q=00" "gzip;q=1.001" "gzip;q=0x" "gzip;;" "a/b"
+              "gzip;q=0.5;br" "deflate, zstd, identity, *;q=0.25"
+              "  gzip  ,  br  ,  zstd  " "gzip;q=0.,br;q=1."))
+      ;; Exhaustion is stable, keeps the tail, and rejects cursors past it.
+      (fx= (i64-vec-ref done 5) 1)
+      (fx= (i64-vec-ref done 4) 8)
+      (i64-tail-loop done 6 12 77)
+      (fx= (i64-vec-ref (iter-span b 0 7 9 0 (i64-vec-make 6 77)) 5) -1)
+      (fx= (i64-vec-ref (iter-span b 2 7 1 0 (i64-vec-make 6 77)) 5) -1)
+      (fx= (i64-vec-ref (iter-span b 2 7 9 0 (i64-vec-make 6 77)) 5) -1)
+      (fx= (i64-vec-ref (iter-span b 0 7 -1 0 (i64-vec-make 6 77)) 5) -1)
+      (fx= (i64-vec-ref (iter-span b 0 8 0 0 (i64-vec-make 6 77)) 5) -1)
+      (fx= (i64-vec-ref (iter-span b 5 2 5 0 (i64-vec-make 6 77)) 5) -1)
+      (fx= (i64-vec-ref (iter-span b 0 7 0 32 (i64-vec-make 6 77)) 5) -1)
+      ;; A pending element at `end` is not exhaustion in either mode.
+      (fx= (i64-vec-ref (iter-span b 0 5 5 0 (i64-vec-make 6 77)) 5) -6)
+      (fx= (i64-vec-ref (iter-span b 0 5 5 2 (i64-vec-make 6 77)) 5) 1)
+      ;; Stateless duplicate handling is documented, so pin it.
+      (iter-walk-check (u8-str "gzip,gzip") 9 8 (i64-vec-make 6 -99) 0 2 0 0)
+      (iter-walk-check (u8-str "gzip , br , zstd") 16 0
+                       (i64-vec-make 6 -99) 0 3 0 5))))
+
+;; Short iterator output of every length stays untouched, and a long one
+;; keeps its tail on success and refusal alike.
+(def- short-out-loop ((n i64)) -> bool
+  (if (fx> n 5)
+    t
+    (let* (((o !i64-vec) (iter-span (u8-str ";bad") 0 4 0 0 (i64-vec-make n 77)))
+           ((p !i64-vec) (iter-span (u8-str "gzip") 0 4 0 0 (i64-vec-make n 77))))
+      (and (i64-tail-loop o 0 n 77) (i64-tail-loop p 0 n 77)
+           (short-out-loop (fx+ n 1))))))
+
+;; Output-vector ownership for the iterator, meta and emitter.
+(def- test-output-ownership () -> bool
+  (let* (((ok !i64-vec) (iter-span (u8-str "gzip,br") 0 7 0 0
+                                   (i64-vec-make 12 77)))
+         ((bad !i64-vec) (iter-span (u8-str ";bad") 0 4 0 0
+                                    (i64-vec-make 12 77)))
+         ((args !i64-vec) (iter-span (u8-str "gzip") 0 4 99 0
+                                     (i64-vec-make 12 77)))
+         ((tail-ok !i64-vec) (aenc/aenc-validate-into
+                               (u8-str "gzip") 0 4 0 100 10 (i64-vec-make 20 77)))
+         ((tail-bad !i64-vec) (aenc/aenc-validate-into
+                                (u8-str "gzip;q=2") 0 8 0 100 10
+                                (i64-vec-make 20 77))))
+    (and (short-out-loop 0)
+         (fx= (i64-vec-ref ok 4) 5) (i64-tail-loop ok 6 12 77)
+         (fx= (i64-vec-ref bad 5) -4) (i64-tail-loop bad 6 12 77)
+         (fx= (i64-vec-ref args 5) -1) (i64-tail-loop args 6 12 77)
+         (i64-tail-loop tail-ok 14 20 77) (i64-tail-loop tail-bad 14 20 77))))
+
+;; ----------------------------------------------------------------------------
+;; Every byte in every position that decides a code
+;; ----------------------------------------------------------------------------
+
+;; True iff a byte appears in a literal class string.
+(def- in-str-loop ((s str) (b i64) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) nil)
+    ((fx= (byte s i) b) t)
+    (t (in-str-loop s b (fx+ i 1)))))
+
+;; Independent `tchar` model, stated as ranges plus the punctuation list.
+(def- tchar-model? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (in-str-loop "!#$%&'*+-.^_`|~" b 0)))
+
+;; Expected code when byte `b` sits in the deciding position of `kind`.
+(def- byte-rc ((kind i64) (b i64)) -> i64
+  (cond
+    ((fx= kind 0)
+     (cond ((tchar-model? b) 0) ((or (fx= b 9) (fx= b 32)) -5)
+           ((fx= b 44) -6) (t -4)))
+    ((fx= kind 1)
+     (cond ((or (tchar-model? b) (fx= b 9) (fx= b 32)) 0)
+           ((fx= b 44) -6) ((fx= b 59) -10) (t -12)))
+    ((fx= kind 2)
+     (cond ((and (fx>= b 48) (fx<= b 57)) -11)
+           ((or (fx= b 46) (fx= b 9) (fx= b 32)) 0)
+           ((fx= b 44) -6) (t -12)))
+    ((fx= kind 3) (if (or (fx= b 113) (fx= b 81)) 0 -10))
+    ((fx= kind 4) (if (fx= b 61) 0 -10))
+    (t (if (or (fx= b 48) (fx= b 49)) 0 -11))))
+
+;; Expected error offset for the same byte positions, `-1` on success.
+(def- byte-off ((kind i64) (b i64)) -> i64
+  (cond
+    ((fx= (byte-rc kind b) 0) -1)
+    ((fx= kind 0) 0)
+    ((fx= kind 1) (if (or (fx= b 44) (fx= b 59)) 2 1))
+    ((fx= kind 2)
+     (cond ((and (fx>= b 48) (fx<= b 57)) 4) ((fx= b 44) 6) (t 5)))
+    ((fx= kind 3) (if (or (fx= b 9) (fx= b 32)) 3 2))
+    ((fx= kind 4) 3)
+    (t 4)))
+
+;; Sweep all 256 bytes through one template position.
+(def- byte-loop ((kind i64) (at i64) (b i64) (buf !u8-vec)
+                 (meta !i64-vec)) -> bool
+  (if (fx> b 255)
+    t
+    (let* (((v !u8-vec) (u8-vec-set buf at b))
+           ((m !i64-vec) (aenc/aenc-validate-into v 0 (u8-vec-len v) 0 100 10
+                                                  meta)))
+      (and (fx= (aenc/aenc-meta-rc m) (byte-rc kind b))
+           (fx= (aenc/aenc-meta-err-off m) (byte-off kind b))
+           (byte-loop kind at (fx+ b 1) v m)))))
+
+;; Byte classes at an element start, after a token, after a qvalue and in
+;; each of the three fixed positions of a weight.
+(def- test-byte-classes () -> bool
+  (and (byte-loop 0 0 0 (u8-vec-make 1 0) (aenc/aenc-meta-new))
+       (byte-loop 1 1 0 (put-str (u8-vec-make 2 0) "a?" 0) (aenc/aenc-meta-new))
+       (byte-loop 2 5 0 (put-str (u8-vec-make 6 0) "a;q=0?" 0) (aenc/aenc-meta-new))
+       (byte-loop 3 2 0 (put-str (u8-vec-make 5 0) "a;?=0" 0) (aenc/aenc-meta-new))
+       (byte-loop 4 3 0 (put-str (u8-vec-make 5 0) "a;q?0" 0) (aenc/aenc-meta-new))
+       (byte-loop 5 4 0 (put-str (u8-vec-make 5 0) "a;q=?" 0) (aenc/aenc-meta-new))))
+
+;; ----------------------------------------------------------------------------
+;; Coding spellings, aliases and flag combinations
+;; ----------------------------------------------------------------------------
+
+;; Coding id the iterator reports for a lone token.
+(def- iter-id ((s str)) -> i64
+  (let (((o !i64-vec) (iter-span (u8-str s) 0 (len s) 0 0
+                                 (i64-vec-make 6 -99))))
+    (if (fx= (i64-vec-ref o 5) 0) (i64-vec-ref o 3) -99)))
+
+;; Every one-letter change to a known spelling must make it unknown.
+(def- spelling-mutants ((s str) (i i64)) -> bool
+  (if (fx>= i (len s))
+    t
+    (let* (((b !u8-vec) (u8-vec-set (put-str (u8-vec-make (len s) 0) s 0) i
+                                    (if (fx= (byte s i) 120) 121 120)))
+           ((o !i64-vec) (iter-span b 0 (len s) 0 0 (i64-vec-make 6 -99))))
+      (and (fx= (i64-vec-ref o 5) 0) (fx= (i64-vec-ref o 3) 7)
+           (spelling-mutants s (fx+ i 1))))))
+
+;; Known ids in both cases, both aliases, and traps such as `**`.
+(def- test-spellings () -> bool
+  (and
+    (fx= (iter-id "gzip") 0) (fx= (iter-id "GZIP") 0)
+    (fx= (iter-id "x-gzip") 0) (fx= (iter-id "X-GzIp") 0)
+    (fx= (iter-id "deflate") 1) (fx= (iter-id "DEFLATE") 1)
+    (fx= (iter-id "br") 2) (fx= (iter-id "BR") 2)
+    (fx= (iter-id "zstd") 3) (fx= (iter-id "ZSTD") 3)
+    (fx= (iter-id "identity") 4) (fx= (iter-id "IDENTITY") 4)
+    (fx= (iter-id "*") 5)
+    (fx= (iter-id "compress") 6) (fx= (iter-id "COMPRESS") 6)
+    (fx= (iter-id "x-compress") 6) (fx= (iter-id "X-CoMpReSs") 6)
+    (fx= (iter-id "**") 7) (fx= (iter-id "foo*") 7) (fx= (iter-id "*foo") 7)
+    (fx= (iter-id "gzi") 7) (fx= (iter-id "gzipx") 7)
+    (fx= (iter-id "x") 7) (fx= (iter-id "identityx") 7)
+    (spelling-mutants "gzip" 0) (spelling-mutants "x-gzip" 0)
+    (spelling-mutants "deflate" 0) (spelling-mutants "br" 0)
+    (spelling-mutants "zstd" 0) (spelling-mutants "identity" 0)
+    (spelling-mutants "*" 0) (spelling-mutants "compress" 0)
+    (spelling-mutants "x-compress" 0)
+    ;; `x-compress` behaves as compress in the validator too.
+    (cfail "compress,x-compress" 8 -7 9)
+    (cfail "x-compress,compress" 8 -7 11)
+    (fx= (val "x-compress" 16) 0)
+    (fx= (aenc/aenc-meta-unknown-count (val-m "x-compress" 0)) 1)
+    (fx= (aenc/aenc-meta-known-mask (val-m "x-compress" 0)) 0)
+    (fx= (aenc/aenc-meta-canon-len (val-m "x-compress;q=0.5" 0)) 14)
+    (fx= (aenc/aenc-meta-canon-len (val-m "x-gzip;q=0.5" 0)) 10)))
+
+;; Flag constants and one distinguishing header per flag, all 32 values.
+(def- flags-loop ((f i64)) -> bool
+  (if (fx> f 31)
+    t
+    (and (fx= (val "" f) (if (fx= (fxand f 1) 1) 0 -5))
+         (fx= (val "," f)
+              (cond ((fx= (fxand f 2) 0) -6)
+                    ((fx= (fxand f 1) 1) 0) (t -5)))
+         (fx= (val "*" f) (if (fx= (fxand f 4) 4) -9 0))
+         (fx= (val "gzip,gzip" f) (if (fx= (fxand f 8) 8) -7 0))
+         (fx= (val "foo" f) (if (fx= (fxand f 16) 16) -8 0))
+         (fx= (val "gzip," f) (if (fx= (fxand f 2) 2) 0 -6))
+         (fx= (aenc/aenc-meta-flags-seen (val-m "gzip" f)) f)
+         (flags-loop (fx+ f 1)))))
+
+;; Exported constants, exact diagnostics and limit precedence.
+(def- test-flags-and-limits () -> bool
+  (let ((b (u8-str "gzip,br")))
+    (and
+      (fx= (aenc/FLAG-ALLOW-EMPTY) 1) (fx= (aenc/FLAG-ALLOW-EMPTY-ELEMENTS) 2)
+      (fx= (aenc/FLAG-FORBID-WILDCARD) 4) (fx= (aenc/FLAG-REJECT-DUPLICATES) 8)
+      (fx= (aenc/FLAG-KNOWN-ONLY) 16)
+      (flags-loop 0)
+      (equal (aenc/aenc-err-msg 0) "ok") (equal (aenc/aenc-err-msg 1) "done")
+      (equal (aenc/aenc-err-msg -1)
+             "aenc: invalid args, bounds, caps, flags, or short meta")
+      (equal (aenc/aenc-err-msg -2) "aenc: exceeds max-len")
+      (equal (aenc/aenc-err-msg -3) "aenc: exceeds max-items")
+      (equal (aenc/aenc-err-msg -4) "aenc: invalid token byte")
+      (equal (aenc/aenc-err-msg -5) "aenc: empty header not allowed")
+      (equal (aenc/aenc-err-msg -6) "aenc: empty list element not allowed")
+      (equal (aenc/aenc-err-msg -7) "aenc: duplicate coding")
+      (equal (aenc/aenc-err-msg -8) "aenc: unknown coding with KNOWN-ONLY")
+      (equal (aenc/aenc-err-msg -9) "aenc: wildcard forbidden")
+      (equal (aenc/aenc-err-msg -10) "aenc: malformed weight")
+      (equal (aenc/aenc-err-msg -11) "aenc: malformed qvalue")
+      (equal (aenc/aenc-err-msg -12)
+             "aenc: unexpected byte after coding or qvalue")
+      (equal (aenc/aenc-err-msg 2) "aenc: unknown error")
+      (equal (aenc/aenc-err-msg -13) "aenc: unknown error")
+      ;; Limits are exact, and the item limit wins at an element start.
+      (fx= (aenc/aenc-validate b 0 7 0 7 2) 0)
+      (fx= (aenc/aenc-validate b 0 7 0 6 2) -2)
+      (fx= (aenc/aenc-validate b 0 7 0 7 1) -3)
+      (fx= (val-c "gzip,;bad" 0 100 1) -3)
+      (fx= (val-c "gzip,,br" 2 100 1) -3)
+      (fx= (val-c "gzip,,br" 0 100 1) -6)
+      (fx= (val-c "" 1 0 0) 0)
+      (fx= (val-c "gzip" 0 0 10) -2)
+      (fx= (aenc/aenc-validate b 0 7 0 1152921504606846975 1152921504606846975) 0)
+      (fx= (aenc/aenc-validate b 7 7 1 100 10) 0)
+      (fx= (aenc/aenc-validate b 7 7 0 100 10) -5)
+      (fx= (aenc/aenc-validate b 8 8 1 100 10) -1)
+      (fx= (aenc/aenc-meta-err-off
+             (aenc/aenc-validate-into b 7 7 0 100 10 (aenc/aenc-meta-new))) 7)
+      ;; First-error precedence across the whole pipeline.
+      (cfail "foo;q=2" 16 -8 0)
+      (cfail "*;q=2" 4 -9 0)
+      (cfail "gzip,gzip;q=2" 8 -7 5)
+      (cfail "gzip;q=2,;bad" 0 -11 7)
+      (cfail ";bad,gzip;q=2" 0 -4 0))))
+
+;; ----------------------------------------------------------------------------
+;; Metadata slots, short vectors and hostile raw words
+;; ----------------------------------------------------------------------------
+
+;; Fill slot `i` with a value no other slot holds.
+(def- distinct-meta-loop ((m !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i 14)
+    m
+    (distinct-meta-loop (i64-vec-set m i (fx+ 1000 (fx* 17 i))) (fx+ i 1))))
+
+;; Each accessor reads its own slot, and hostile words clamp per slot.
+(def- accessor-loop ((m &i64-vec) (i i64)) -> bool
+  (if (fx>= i 14)
+    t
+    (and (fx= (meta-slot m i) (fx+ 1000 (fx* 17 i)))
+         (accessor-loop m (fx+ i 1)))))
+
+;; One hostile raw word in one slot, seen through that slot's accessor.
+(def- hostile-accessor-loop ((i i64)) -> bool
+  (if (fx>= i 14)
+    t
+    (and (fx= (meta-slot (i64-vec-set (i64-vec-make 14 5) i
+                                      9223372036854775807) i) -1)
+         (fx= (meta-slot (i64-vec-set (i64-vec-make 14 5) i
+                                      -9223372036854775808) i) -1)
+         (fx= (meta-slot (i64-vec-set (i64-vec-make 14 5) i
+                                      1152921504606846976) i) -1)
+         (fx= (meta-slot (i64-vec-set (i64-vec-make 14 5) i
+                                      -1152921504606846977) i) -1)
+         (fx= (meta-slot (i64-vec-set (i64-vec-make 14 5) i
+                                      1152921504606846975) i)
+              1152921504606846975)
+         (fx= (meta-slot (i64-vec-set (i64-vec-make 14 5) i
+                                      -1152921504606846976) i)
+              -1152921504606846976)
+         (hostile-accessor-loop (fx+ i 1)))))
+
+;; Short meta of every length stays untouched and reads as -1 throughout.
+(def- short-meta-loop ((n i64) (i i64)) -> bool
+  (cond
+    ((fx> n 13) t)
+    ((fx>= i 14) (short-meta-loop (fx+ n 1) 0))
+    (t (let (((m !i64-vec) (aenc/aenc-validate-into
+                             (u8-str "gzip") 0 4 0 100 10 (i64-vec-make n 77))))
+         (and (i64-tail-loop m 0 n 77) (fx= (meta-slot m i) -1)
+              (short-meta-loop n (fx+ i 1)))))))
+
+;; Exact summary fields for masks, duplicates, unknowns and canon length.
+(def- test-meta-fields () -> bool
+  (let ((distinct (distinct-meta-loop (i64-vec-make 20 77) 0)))
+    (and
+      (accessor-loop distinct 0)
+      (hostile-accessor-loop 0)
+      (short-meta-loop 0 0)
+      (fx= (i64-vec-len (aenc/aenc-meta-new)) 14)
+      (i64-tail-loop (aenc/aenc-meta-new) 0 14 -1)
+      ;; One mask bit and one qvalue slot per summary coding.
+      (fx= (aenc/aenc-meta-known-mask (val-m "gzip;q=0.1" 0)) 1)
+      (fx= (aenc/aenc-meta-known-mask (val-m "deflate;q=0.2" 0)) 2)
+      (fx= (aenc/aenc-meta-known-mask (val-m "br;q=0.3" 0)) 4)
+      (fx= (aenc/aenc-meta-known-mask (val-m "zstd;q=0.4" 0)) 8)
+      (fx= (aenc/aenc-meta-known-mask (val-m "identity;q=0.5" 0)) 16)
+      (fx= (aenc/aenc-meta-known-mask (val-m "*;q=0.6" 0)) 32)
+      (fx= (aenc/aenc-meta-q-deflate (val-m "deflate;q=0.2" 0)) 200)
+      (fx= (aenc/aenc-meta-q-zstd (val-m "zstd;q=0.4" 0)) 400)
+      (fx= (aenc/aenc-meta-q-identity (val-m "identity;q=0.5" 0)) 500)
+      (fx= (aenc/aenc-meta-q-star (val-m "*;q=0.6" 0)) 600)
+      ;; Duplicates keep the largest qvalue in either order.
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.8,gzip;q=0.2" 0)) 800)
+      (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.2,gzip;q=0.8" 0)) 800)
+      (fx= (aenc/aenc-meta-q-br (val-m "br;q=0,br" 0)) 1000)
+      (fx= (aenc/aenc-meta-max-q (val-m "gzip;q=0.2,foo;q=0.7" 0)) 700)
+      (fx= (aenc/aenc-meta-unknown-count (val-m "foo,bar,compress,gzip" 0)) 3)
+      (fx= (aenc/aenc-meta-item-count (val-m ",,gzip,,br,," 2)) 2)
+      (fx= (aenc/aenc-meta-canon-len (val-m "  X-GZIP ; q=0.500 ,, BR " 2)) 13)
+      (fx= (aenc/aenc-meta-canon-len (val-m "gzip;q=1.000" 0)) 4)
+      (fx= (aenc/aenc-meta-canon-len (val-m "gzip;q=0." 0)) 8)
+      (fx= (aenc/aenc-meta-err-off (val-m "gzip" 0)) -1))))
+
+;; ----------------------------------------------------------------------------
+;; Negotiator: RFC precedence, ties and forged metadata
+;; ----------------------------------------------------------------------------
+
+;; Negotiate a fresh valid header against a server mask.
+(def- neg ((s str) (mask i64)) -> i64
+  (aenc/aenc-negotiate-coding (val-m s 0) mask))
+
+;; A listed coding below q=1 must still beat implicit identity, while an
+;; explicit or wildcard-covered identity competes by its real qvalue.
+(def- test-negotiator-precedence () -> bool
+  (and
+    (fx= (neg "gzip;q=0.5" 63) 0)
+    (fx= (neg "gzip;q=0.001" 63) 0)
+    (fx= (neg "deflate;q=0.1" 63) 1)
+    (fx= (neg "gzip" 63) 0)
+    (fx= (neg "gzip;q=0" 63) 4)
+    (fx= (neg "gzip;q=0,br;q=0" 63) 4)
+    (fx= (neg "gzip;q=0" 1) -1)
+    (fx= (neg "foo;q=0.9" 63) 4)
+    (fx= (neg "foo;q=0.9" 47) -1)
+    (fx= (neg "compress;q=0.9" 63) 4)
+    (fx= (neg "identity;q=0" 63) -1)
+    (fx= (neg "identity;q=0,gzip;q=0.5" 63) 0)
+    (fx= (neg "*;q=0" 63) -1)
+    (fx= (neg "*;q=0,identity;q=0.5" 63) 4)
+    (fx= (neg "*;q=0,gzip;q=0.5" 63) 0)
+    (fx= (neg "*;q=0.5" 63) 0)
+    (fx= (neg "*;q=0.5" 16) 4)
+    (fx= (neg "*;q=0.5" 32) 5)
+    (fx= (neg "gzip;q=0.2,*;q=0.9" 63) 2)
+    (fx= (neg "gzip;q=0.2,*;q=0.9" 17) 4)
+    (fx= (neg "gzip;q=0.2,*;q=0.9" 33) 5)
+    (fx= (neg "identity;q=0.9,*;q=0.5" 63) 4)
+    (fx= (neg "identity;q=0,*;q=0.9" 63) 0)
+    (fx= (neg "identity;q=1,gzip;q=1" 63) 0)
+    (fx= (neg "identity;q=1,deflate;q=1" 63) 1)
+    (fx= (neg "identity;q=0.6,gzip;q=0.5" 63) 4)
+    ;; Every neighbouring pair in the tie order, at equal qvalues.
+    (fx= (neg "gzip;q=0.5,br;q=0.5" 63) 0)
+    (fx= (neg "br;q=0.5,zstd;q=0.5" 63) 2)
+    (fx= (neg "zstd;q=0.5,deflate;q=0.5" 63) 3)
+    (fx= (neg "deflate;q=0.5,identity;q=0.5" 63) 1)
+    (fx= (neg "identity;q=0.5,*;q=0.5" 48) 4)
+    (fx= (neg "gzip;q=0.5,zstd;q=0.5,deflate;q=0.5" 63) 0)
+    (fx= (neg "br;q=0.5,deflate;q=0.5,identity;q=0.5" 63) 2)
+    ;; Duplicates negotiate at their largest qvalue.
+    (fx= (neg "gzip;q=0.2,gzip;q=0.8,br;q=0.5" 63) 0)
+    (fx= (neg "x-compress;q=0.9" 63) 4)
+    (fx= (aenc/aenc-negotiate-coding (val-m "" 1) 63) 4)
+    (fx= (aenc/aenc-negotiate-coding (val-m ",," 3) 16) 4)))
+
+;; Start from genuinely validated meta and forge exactly one slot.
+(def- forged ((slot i64) (v i64)) -> i64
+  (aenc/aenc-negotiate-coding
+    (i64-vec-set (val-m "gzip;q=0.5, br;q=0.9, *;q=0.1" 0) slot v) 63))
+
+;; The same forgery against validated empty meta.
+(def- forged-empty ((slot i64) (v i64)) -> i64
+  (aenc/aenc-negotiate-coding (i64-vec-set (val-m "" 1) slot v) 63))
+
+;; A hostile raw word in any slot must refuse, clamped view or not.
+(def- hostile-meta-loop ((i i64)) -> bool
+  (if (fx>= i 14)
+    t
+    (and (fx= (aenc/aenc-negotiate-coding
+                (i64-vec-set (val-m "gzip;q=0.5, br;q=0.9, *;q=0.1" 0) i
+                             9223372036854775807) 63) -1)
+         (fx= (aenc/aenc-negotiate-coding
+                (i64-vec-set (val-m "gzip;q=0.5, br;q=0.9, *;q=0.1" 0) i
+                             -9223372036854775808) 63) -1)
+         (fx= (aenc/aenc-negotiate-coding
+                (i64-vec-set (val-m "gzip;q=0.5, br;q=0.9, *;q=0.1" 0) i
+                             1152921504606846976) 63) -1)
+         (fx= (aenc/aenc-negotiate-coding
+                (i64-vec-set (val-m "" 1) i 9223372036854775807) 63) -1)
+         (hostile-meta-loop (fx+ i 1)))))
+
+;; Status must be exactly zero, and plausible-looking lies in any other
+;; slot have to fail the consistency checks rather than negotiate.
+(def- test-forged-meta () -> bool
+  (let* (((long !i64-vec) (aenc/aenc-validate-into
+                            (u8-str "gzip") 0 4 0 100 10
+                            (i64-vec-make 20 9223372036854775807))))
+    (and
+      (fx= (forged 0 1) -1) (fx= (forged 0 7) -1) (fx= (forged 0 2) -1)
+      (fx= (forged 0 -1) -1) (fx= (forged 0 -12) -1) (fx= (forged 0 100) -1)
+      (fx= (forged 1 0) -1) (fx= (forged 1 27) -1) (fx= (forged 1 -2) -1)
+      (fx= (forged 2 0) -1) (fx= (forged 2 2) -1) (fx= (forged 2 -1) -1)
+      (fx= (forged 2 100) -1) (fx= (forged 2 576460752303423489) -1)
+      (fx= (forged 2 1152921504606846975) -1)
+      (fx= (forged 3 0) -1) (fx= (forged 3 64) -1) (fx= (forged 3 -1) -1)
+      (fx= (forged 3 36) -1) (fx= (forged 3 63) -1)
+      (fx= (forged 4 -1) -1) (fx= (forged 4 1) -1) (fx= (forged 4 4) -1)
+      (fx= (forged 5 -1) -1) (fx= (forged 5 -2) -1) (fx= (forged 5 1001) -1)
+      (fx= (forged 5 901) -1)
+      (fx= (forged 6 0) -1) (fx= (forged 6 500) -1) (fx= (forged 6 -2) -1)
+      (fx= (forged 7 -1) -1) (fx= (forged 7 1001) -1)
+      (fx= (forged 8 0) -1) (fx= (forged 9 0) -1)
+      (fx= (forged 10 -1) -1) (fx= (forged 10 1001) -1)
+      (fx= (forged 11 -1) -1) (fx= (forged 11 899) -1)
+      (fx= (forged 11 901) -1) (fx= (forged 11 0) -1)
+      (fx= (forged 11 1001) -1)
+      (fx= (forged 12 32) -1) (fx= (forged 12 -1) -1) (fx= (forged 12 4) -1)
+      (fx= (forged 13 0) -1) (fx= (forged 13 26) -1)
+      (fx= (forged 13 51) -1) (fx= (forged 13 -1) -1)
+      (hostile-meta-loop 0)
+      ;; Empty meta has its own exact shape.
+      (fx= (forged-empty 0 1) -1) (fx= (forged-empty 1 0) -1)
+      (fx= (forged-empty 2 1) -1) (fx= (forged-empty 3 1) -1)
+      (fx= (forged-empty 4 1) -1) (fx= (forged-empty 5 0) -1)
+      (fx= (forged-empty 11 0) -1) (fx= (forged-empty 12 0) -1)
+      (fx= (forged-empty 12 2) -1) (fx= (forged-empty 13 1) -1)
+      ;; Flags that the validator would have enforced cannot be added.
+      (fx= (aenc/aenc-negotiate-coding
+             (i64-vec-set (val-m "gzip,gzip" 0) 12 8) 63) -1)
+      (fx= (aenc/aenc-negotiate-coding
+             (i64-vec-set (val-m "compress,compress" 0) 12 24) 63) -1)
+      (fx= (aenc/aenc-negotiate-coding
+             (i64-vec-set (val-m "*" 0) 12 4) 63) -1)
+      ;; Genuine meta still negotiates, hostile tail slots included.
+      (fx= (aenc/aenc-negotiate-coding long 63) 0)
+      (fx= (neg "gzip;q=0.5, br;q=0.9, *;q=0.1" 63) 2)
+      (fx= (aenc/aenc-negotiate-coding (i64-vec-make 14 0) 63) -1)
+      (fx= (aenc/aenc-negotiate-coding (i64-vec-make 0 0) 63) -1))))
+
+;; ----------------------------------------------------------------------------
+;; Emitter: token and id must agree, exact bytes, size boundaries
+;; ----------------------------------------------------------------------------
+
+;; True iff two borrowed buffers agree over the first `n` bytes.
+(def- u8-same-loop ((a &u8-vec) (b &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-same-loop a b (fx+ i 1) n))))
+
+;; Exact canonical bytes at an offset, with an untouched sentinel tail.
+(def- emit-eq? ((src str) (cid i64) (q i64) (want str)) -> bool
+  (let* ((b (u8-str src))
+         ((dst !u8-vec) (u8-vec-make (fx+ (len want) 9) 170))
+         (sz (aenc/aenc-emit-item-check (u8-vec-len dst) 4 b 0 (len src) q cid))
+         ((d !u8-vec) (aenc/aenc-emit-item-into dst 4 b 0 (len src) q cid)))
+    (and (fx= sz (len want))
+         (fx= (aenc/aenc-item-wire-size cid q (len src)) (len want))
+         (u8-tail-loop d 0 4 170)
+         (u8-same-loop (put-str (u8-vec-make (fx+ (len want) 4) 170) want 4)
+                       d 0 (fx+ (len want) 4))
+         (u8-tail-loop d (fx+ (len want) 4) (fx+ (len want) 9) 170))))
+
+;; A token presented under every coding id: only its real id may pass.
+(def- mismatch-loop ((s str) (truth i64) (cid i64)) -> bool
+  (if (fx> cid 7)
+    t
+    (let* ((b (u8-str s))
+           (sz (aenc/aenc-emit-item-check 64 0 b 0 (len s) 500 cid))
+           ((d !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 64 170) 0 b 0
+                                                  (len s) 500 cid)))
+      (and (if (fx= cid truth)
+             (fx> sz 0)
+             (and (fx= sz -1) (u8-tail-loop d 0 64 170)))
+           (mismatch-loop s truth (fx+ cid 1))))))
+
+;; Canonical bytes for every coding and qvalue width.
+(def- test-emitter-bytes () -> bool
+  (and
+    (mismatch-loop "gzip" 0 0) (mismatch-loop "x-gzip" 0 0)
+    (mismatch-loop "GZIP" 0 0) (mismatch-loop "deflate" 1 0)
+    (mismatch-loop "br" 2 0) (mismatch-loop "zstd" 3 0)
+    (mismatch-loop "identity" 4 0) (mismatch-loop "*" 5 0)
+    (mismatch-loop "compress" 6 0) (mismatch-loop "x-compress" 6 0)
+    (mismatch-loop "X-COMPRESS" 6 0) (mismatch-loop "foo" 7 0)
+    (mismatch-loop "**" 7 0) (mismatch-loop "a" 7 0)
+    (emit-eq? "X-GZIP" 0 1000 "gzip")
+    (emit-eq? "deflate" 1 0 "deflate;q=0")
+    (emit-eq? "BR" 2 900 "br;q=0.9")
+    (emit-eq? "zstd" 3 550 "zstd;q=0.55")
+    (emit-eq? "identity" 4 555 "identity;q=0.555")
+    (emit-eq? "*" 5 0 "*;q=0")
+    (emit-eq? "*" 5 1000 "*")
+    (emit-eq? "X-Compress" 6 500 "compress;q=0.5")
+    (emit-eq? "FoO.BaR_9" 7 5 "foo.bar_9;q=0.005")
+    (emit-eq? "gzip" 0 50 "gzip;q=0.05")
+    (emit-eq? "gzip" 0 100 "gzip;q=0.1")
+    (emit-eq? "gzip" 0 120 "gzip;q=0.12")
+    (emit-eq? "gzip" 0 123 "gzip;q=0.123")
+    (emit-eq? "gzip" 0 999 "gzip;q=0.999")
+    (emit-eq? "gzip" 0 1 "gzip;q=0.001")
+    (emit-eq? "gzip" 0 10 "gzip;q=0.01")
+    (emit-eq? "gzip" 0 110 "gzip;q=0.11")))
+
+;; Expected canonical gzip size by qvalue, stated independently.
+(def- gzip-size-model ((q i64)) -> i64
+  (cond
+    ((fx= q 1000) 4)
+    ((fx= q 0) 8)
+    ((fx= (mod q 100) 0) 10)
+    ((fx= (mod q 10) 0) 11)
+    (t 12)))
+
+;; Emit every qvalue and parse the bytes back to the same value.
+(def- q-emit-loop ((q i64) (src &u8-vec) (dst !u8-vec) (meta !i64-vec)) -> bool
+  (if (fx> q 1000)
+    t
+    (let* ((sz (aenc/aenc-emit-item-check 32 0 src 0 4 q 0))
+           ((d !u8-vec) (aenc/aenc-emit-item-into dst 0 src 0 4 q 0))
+           ((m !i64-vec) (aenc/aenc-validate-into d 0 sz 0 100 10 meta)))
+      (and (fx= sz (gzip-size-model q))
+           (fx= (aenc/aenc-meta-rc m) 0)
+           (fx= (aenc/aenc-meta-q-gzip m) q)
+           (fx= (aenc/aenc-meta-canon-len m) sz)
+           (or (fx= q 1000)
+               (and (fx= (u8-vec-ref d 4) 59) (fx= (u8-vec-ref d 5) 113)
+                    (fx= (u8-vec-ref d 6) 61)))
+           (q-emit-loop (fx+ q 1) src d m)))))
+
+;; Size-helper boundaries and untouched destinations on every refusal.
+(def- test-emitter-refusals () -> bool
+  (let* ((gz (u8-str "gzip"))
+         (mx 1152921504606846975)
+         ((a !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 3 170) 0 gz 0 4 500 0))
+         ((b !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 40 170) 40 gz 0 4 500 0))
+         ((c !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 40 170) 0 gz 0 4 1001 0))
+         ((d !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 40 170) 0 gz 2 4 500 0))
+         ((e !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 40 170) 0
+                                                (u8-str "g zip") 0 5 500 7))
+         ((f !u8-vec) (aenc/aenc-emit-item-into (u8-vec-make 40 170) -1 gz 0 4 500 0)))
+    (and
+      (q-emit-loop 0 gz (u8-vec-make 32 170) (aenc/aenc-meta-new))
+      (u8-tail-loop a 0 3 170) (u8-tail-loop b 0 40 170)
+      (u8-tail-loop c 0 40 170) (u8-tail-loop d 0 40 170)
+      (u8-tail-loop e 0 40 170) (u8-tail-loop f 0 40 170)
+      ;; The size helper refuses to wrap past the fixnum range.
+      (fx= (aenc/aenc-item-wire-size 7 1000 mx) mx)
+      (fx= (aenc/aenc-item-wire-size 7 0 mx) -1)
+      (fx= (aenc/aenc-item-wire-size 7 0 (fx- mx 4)) mx)
+      (fx= (aenc/aenc-item-wire-size 7 0 (fx- mx 3)) -1)
+      (fx= (aenc/aenc-item-wire-size 7 123 (fx- mx 8)) mx)
+      (fx= (aenc/aenc-item-wire-size 7 123 (fx- mx 7)) -1)
+      ;; Known codings only have the token lengths their names allow.
+      (fx= (aenc/aenc-item-wire-size 0 1000 3) -1)
+      (fx= (aenc/aenc-item-wire-size 0 1000 5) -1)
+      (fx= (aenc/aenc-item-wire-size 0 1000 6) 4)
+      (fx= (aenc/aenc-item-wire-size 1 1000 6) -1)
+      (fx= (aenc/aenc-item-wire-size 2 1000 3) -1)
+      (fx= (aenc/aenc-item-wire-size 3 1000 5) -1)
+      (fx= (aenc/aenc-item-wire-size 4 1000 7) -1)
+      (fx= (aenc/aenc-item-wire-size 5 1000 2) -1)
+      (fx= (aenc/aenc-item-wire-size 5 1000 mx) -1)
+      (fx= (aenc/aenc-item-wire-size 6 1000 8) 8)
+      (fx= (aenc/aenc-item-wire-size 6 1000 10) 8)
+      (fx= (aenc/aenc-item-wire-size 6 1000 9) -1)
+      (fx= (aenc/aenc-item-wire-size 7 1000 0) -1)
+      (fx= (aenc/aenc-item-wire-size 7 1000 -1) -1)
+      ;; Check-only boundaries: room, positions and source spans.
+      (fx= (aenc/aenc-emit-item-check 10 0 gz 0 4 500 0) 10)
+      (fx= (aenc/aenc-emit-item-check 10 1 gz 0 4 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check -1 0 gz 0 4 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 gz -1 4 500 0) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 gz 4 0 500 7) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "zzgzipzz") 2 4 500 0) 10)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-str "gzip;") 0 5 500 7) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-of (list 97 128)) 0 2 500 7) -1)
+      (fx= (aenc/aenc-emit-item-check 40 0 (u8-of (list 97 0)) 0 2 500 7) -1))))
+
+;; ----------------------------------------------------------------------------
+;; Qvalue spellings that used to contradict each other in the docs
+;; ----------------------------------------------------------------------------
+
+;; Spaces around `=` are malformed, `00` is a bad qvalue, and a stray byte
+;; after a complete qvalue keeps its own code.
+(def- test-qvalue-spellings () -> bool
+  (and
+    (cfail "gzip;q =0.5" 0 -10 6)
+    (cfail "gzip;q= 0.5" 0 -11 7)
+    (cfail "gzip;q\t=0.5" 0 -10 6)
+    (cfail "gzip;q=\t0.5" 0 -11 7)
+    (fx= (val "gzip \t ; \t q=0.5" 0) 0)
+    (cfail "gzip;q=00" 0 -11 7) (cfail "gzip;q=01" 0 -11 7)
+    (cfail "gzip;q=10" 0 -11 7) (cfail "gzip;q=11" 0 -11 7)
+    (cfail "gzip;q=0x" 0 -12 8) (cfail "gzip;q=1x" 0 -12 8)
+    (cfail "gzip;q=0.5x" 0 -12 10) (cfail "gzip;q=0..5" 0 -12 9)
+    (cfail "gzip;q=+0" 0 -11 7) (cfail "gzip;q=-0" 0 -11 7)
+    (cfail "gzip;q=9" 0 -11 7) (cfail "gzip;q=1.1" 0 -11 7)
+    (cfail "gzip;q=1.01" 0 -11 7) (cfail "gzip;q=1.0001" 0 -11 7)
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=1." 0)) 1000)
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0." 0)) 0)
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;Q=0.25" 0)) 250)
+    (cfail "gzip;Q =0.5" 0 -10 6)
+    (cfail "gzip;qq=0.5" 0 -10 6)
+    (cfail "gzip;q==0.5" 0 -11 7)))
+
+;; ----------------------------------------------------------------------------
+;; Absolute offsets past ten million and trailing whitespace
+;; ----------------------------------------------------------------------------
+
+;; Validate one fixture already written into the large shared buffer.
+(def- large-meta ((b &u8-vec) (start i64) (n i64) (flags i64)) -> !i64-vec
+  (aenc/aenc-validate-into b start (fx+ start n) flags 1000 100
+                           (aenc/aenc-meta-new)))
+
+;; Every code that carries an offset, pinned where packed offsets broke.
+(def- test-large-offsets () -> bool
+  (let* ((s 10000000)
+         ((b0 !u8-vec) (u8-vec-make 10001000 32))
+         ((b1 !u8-vec) (put-str b0 "gzip;q=0.5, br" s))
+         ((b2 !u8-vec) (put-str b1 "gzip;q=2" (fx+ s 100)))
+         ((b3 !u8-vec) (put-str b2 "gzip;z=0" (fx+ s 200)))
+         ((b4 !u8-vec) (put-str b3 "gzip x" (fx+ s 300)))
+         ((b5 !u8-vec) (put-str b4 "gzip," (fx+ s 400)))
+         ((b6 !u8-vec) (put-str b5 "foo" (fx+ s 500)))
+         ((b7 !u8-vec) (put-str b6 "gzip,gzip" (fx+ s 600)))
+         ((b !u8-vec) (put-str b7 "gzip;q=0" (fx+ s 700)))
+         ((ok !i64-vec) (large-meta b s 14 0))
+         ((q2 !i64-vec) (large-meta b (fx+ s 100) 8 0))
+         ((wt !i64-vec) (large-meta b (fx+ s 200) 8 0))
+         ((junk !i64-vec) (large-meta b (fx+ s 300) 6 0))
+         ((trail !i64-vec) (large-meta b (fx+ s 400) 5 0))
+         ((unk !i64-vec) (large-meta b (fx+ s 500) 3 16))
+         ((dup !i64-vec) (large-meta b (fx+ s 600) 9 8))
+         ((missing !i64-vec) (large-meta b (fx+ s 700) 7 0))
+         ((o1 !i64-vec) (iter-span b s (fx+ s 14) s 0 (i64-vec-make 6 -99)))
+         ((o2 !i64-vec) (iter-span b s (fx+ s 14) (i64-vec-ref o1 4) 0 o1))
+         (n2 (i64-vec-ref o2 4))
+         ((o3 !i64-vec) (iter-span b (fx+ s 100) (fx+ s 108) (fx+ s 100) 0 o2)))
+    (and
+      (fx= (aenc/aenc-meta-rc ok) 0) (fx= (aenc/aenc-meta-item-count ok) 2)
+      (fx= (aenc/aenc-meta-rc q2) -11)
+      (fx= (aenc/aenc-meta-err-off q2) (fx+ s 107))
+      (fx= (aenc/aenc-meta-rc wt) -10)
+      (fx= (aenc/aenc-meta-err-off wt) (fx+ s 205))
+      (fx= (aenc/aenc-meta-rc junk) -12)
+      (fx= (aenc/aenc-meta-err-off junk) (fx+ s 305))
+      (fx= (aenc/aenc-meta-rc trail) -6)
+      (fx= (aenc/aenc-meta-err-off trail) (fx+ s 405))
+      (fx= (aenc/aenc-meta-rc unk) -8)
+      (fx= (aenc/aenc-meta-err-off unk) (fx+ s 500))
+      (fx= (aenc/aenc-meta-rc dup) -7)
+      (fx= (aenc/aenc-meta-err-off dup) (fx+ s 605))
+      (fx= (aenc/aenc-meta-rc missing) -11)
+      (fx= (aenc/aenc-meta-err-off missing) (fx+ s 707))
+      (fx= n2 (fx+ s 15))
+      (fx= (i64-vec-ref o3 5) -11)
+      (fx= (i64-vec-ref o3 4) (fx+ s 107)))))
+
+;; Repeated final calls, which used to rescan every trailing space.
+(def- final-calls ((b &u8-vec) (end i64) (pos i64) (n i64)
+                   (out !i64-vec)) -> bool
+  (if (fx<= n 0)
+    t
+    (let (((o !i64-vec) (iter-span b 0 end pos 0 out)))
+      (and (fx= (i64-vec-ref o 5) 1) (fx= (i64-vec-ref o 4) pos)
+           (final-calls b end pos (fx- n 1) o)))))
+
+;; Two hundred thousand trailing spaces in the strict walk, plus the
+;; pending-element shape where those spaces follow a comma instead.
+(def- test-trailing-ows () -> bool
+  (let* (((b !u8-vec) (put-str (u8-vec-make 200004 32) "gzip" 0))
+         ((o1 !i64-vec) (iter-span b 0 200004 0 0 (i64-vec-make 6 -99)))
+         (next (i64-vec-ref o1 4))
+         ((c !u8-vec) (put-str (u8-vec-make 200005 32) "gzip," 0))
+         ((p1 !i64-vec) (iter-span c 0 200005 0 0 (i64-vec-make 6 -99)))
+         ((p2 !i64-vec) (iter-span c 0 200005 (i64-vec-ref p1 4) 0 p1)))
+    (and (fx= (i64-vec-ref o1 5) 0)
+         (fx= next 200005)
+         (final-calls b 200004 next 10000 o1)
+         (fx= (i64-vec-ref p2 5) -6)
+         (fx= (i64-vec-ref p2 4) 200005))))
+
+
+
+;; Hand-built meta with no summary codings, for count boundaries no real
+;; buffer could reach but a forged vector can still claim.
+(def- manual-meta ((items i64) (unknown i64) (mx i64) (flags i64)) -> !i64-vec
+  (i64-vec-set
+    (i64-vec-set
+      (i64-vec-set
+        (i64-vec-set
+          (i64-vec-set
+            (i64-vec-set (i64-vec-make 14 -1) 0 0) 2 items)
+          3 0)
+        4 unknown)
+      11 mx)
+    12 flags))
+
+;; The manual shape with its canonical length filled in.
+(def- manual-canon ((items i64) (unknown i64) (mx i64) (flags i64)
+                    (canon i64)) -> !i64-vec
+  (i64-vec-set (manual-meta items unknown mx flags) 13 canon))
+
+;; Boundaries a condition and literal mutation sweep found unpinned:
+;; bare qvalues before separators, compress duplicate bits, exact done
+;; records, distinct canonical lengths and forged count limits.
+(def- test-mutation-gaps () -> bool
+  (and
+    ;; A bare or two-digit qvalue ends exactly at its separator.
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=1,br" 0)) 1000)
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=1 " 0)) 1000)
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0,br" 0)) 0)
+    (fx= (val "gzip;q=0.12,br" 0) 0)
+    (fx= (val "gzip;q=0.12 , br" 0) 0)
+    (fx= (aenc/aenc-meta-q-gzip (val-m "gzip;q=0.12,br" 0)) 120)
+    (fx= (val "gzip;q=0.1,br;q=0.22,zstd" 0) 0)
+    ;; Compress has its own duplicate bit and shares none with gzip.
+    (fx= (val "gzip,compress" 8) 0)
+    (fx= (val "compress,gzip" 8) 0)
+    (fx= (val "gzip,x-compress,br" 8) 0)
+    ;; Done records are exact in every slot, however they were reached.
+    (iter-check "gzip" 5 0 -1 0 0 7 5 1)
+    (iter-check "gzip," 5 2 -1 0 0 7 6 1)
+    (iter-check "" 0 1 -1 0 0 7 1 1)
+    ;; A long unknown token is genuinely unbounded, unlike compress.
+    (fx= (neg "a-very-long-unknown-coding-name;q=0.9" 63) 4)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "compress;q=0.5" 16) 13 17) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding (val-m "compress;q=0.5" 16) 63) 4)
+    ;; Each summary coding pins its own distinct canonical length.
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "gzip;q=0.5" 0) 13 9) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "deflate;q=0.5" 0) 13 12) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "br;q=0.5" 0) 13 7) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "zstd;q=0.5" 0) 13 9) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "identity;q=0.5" 0) 13 13) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "*;q=0.5" 0) 13 6) 63) -1)
+    ;; Forged limits that only bite through an unknown item or a bare mask.
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "foo;q=0.5" 0) 11 1001) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "foo;q=0.5" 0) 11 1000) 63) 4)
+    (fx= (aenc/aenc-negotiate-coding
+           (i64-vec-set (val-m "foo" 0) 3 64) 63) -1)
+    (fx= (neg "gzip;q=0,*;q=0.9" 1) -1)
+    (fx= (neg "gzip;q=0,*;q=0.9" 63) 2)
+    ;; The item cap is exactly where the canonical minimum still fits.
+    (fx= (aenc/aenc-negotiate-coding
+           (manual-canon 576460752303423488 576460752303423488 500 0
+                         1152921504606846975) 63) 4)
+    (fx= (aenc/aenc-negotiate-coding
+           (manual-canon 576460752303423489 576460752303423489 500 0
+                         1152921504606846975) 63) -1)
+    (fx= (aenc/aenc-negotiate-coding
+           (manual-canon 576460752303423489 576460752303423489 500 0 0) 63)
+         -1)))
+
+;; ----------------------------------------------------------------------------
+;; Timing shapes the package runner measures on the compiled -O2 binary
+;; ----------------------------------------------------------------------------
+
+;; Repeated item shape: plain known codings, distinct unknown tokens with
+;; three-digit qvalues, or heavy optional whitespace around every byte.
+(def- shape-text ((kind i64)) -> str
+  (cond
+    ((fx= kind 0) "gzip;q=0.5,")
+    ((fx= kind 1) "x00000;q=0.123,")
+    (t "  gzip \t; q=0.5 ,")))
+
+;; Five decimal digits in place, so unknown tokens really are distinct.
+(def- shape-digits ((b !u8-vec) (p i64) (n i64) (left i64)) -> !u8-vec
+  (if (fx= left 0)
+    b
+    (shape-digits (u8-vec-set b p (fx+ 48 (mod n 10))) (fx- p 1)
+                  (fx/ n 10) (fx- left 1))))
+
+;; Build `n` items of one shape and replace only the final comma.
+(def- build-shape ((s str) (b !u8-vec) (i i64) (n i64) (kind i64)) -> !u8-vec
+  (if (fx= i n)
+    (u8-vec-set b (fx- (fx* n (len s)) 1) 32)
+    (let* ((p (fx* i (len s)))
+           ((d !u8-vec) (put-str b s p))
+           ((e !u8-vec) (if (fx= kind 1) (shape-digits d (fx+ p 5) i 5) d)))
+      (build-shape s e (fx+ i 1) n kind))))
+
+;; Count a strict iterator walk, refusing any unexpected terminal record.
+(def- walk-count ((b &u8-vec) (end i64) (pos i64) (n i64)
+                  (out !i64-vec)) -> i64
+  (let* (((o !i64-vec) (iter-span b 0 end pos 0 out))
+         (rc (i64-vec-ref o 5))
+         (next (i64-vec-ref o 4)))
+    (cond
+      ((fx= rc 0) (walk-count b end next (fx+ n 1) o))
+      ((fx= rc 1) n)
+      (t -1))))
+
+;; Validate and strictly walk `n` items of one shape, returning the count.
+(def scale-shape ((kind i64) (n i64)) -> i64
+  (if (or (fx< n 1) (fx> n 100000) (fx< kind 0) (fx> kind 2))
+    -1
+    (let* ((s (shape-text kind))
+           (end (fx* n (len s)))
+           ((b !u8-vec) (build-shape s (u8-vec-make end 32) 0 n kind))
+           ((m !i64-vec) (aenc/aenc-validate-into b 0 end 0 end n
+                                                   (aenc/aenc-meta-new))))
+      (if (and (fx= (aenc/aenc-meta-rc m) 0)
+               (fx= (aenc/aenc-meta-item-count m) n))
+        (walk-count b end 0 0 (i64-vec-make 6 -99))
+        -1))))
+
+;; Ten thousand refusals of a one-mebibyte span, half by length and half
+;; by a hostile negative start, so neither may run a whole-input scan.
+(def- refuse-loop ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx= n 0)
+    10000
+    (let* (((x !i64-vec) (aenc/aenc-validate-into b 0 1048576 0 1 100 m))
+           (ok (and (fx= (aenc/aenc-meta-rc x) -2)
+                    (fx= (aenc/aenc-meta-err-off x) 1)))
+           ((y !i64-vec) (aenc/aenc-validate-into
+                           b -1152921504606846976 1048576 0 1048576 100 x)))
+      (if (and ok (fx= (aenc/aenc-meta-rc y) -1))
+        (refuse-loop b (fx- n 1) y)
+        -1))))
+
+;; Timed early-refusal entrypoint with an exact checksum.
+(def early-refusals () -> i64
+  (refuse-loop (u8-vec-make 1048576 120) 10000 (aenc/aenc-meta-new)))
+
+;; The trailing-whitespace regression as one timed call: a strict walk
+;; over 200,000 spaces and a thousand repeated final calls after it.
+(def trailing-walk () -> i64
+  (let* (((b !u8-vec) (put-str (u8-vec-make 200004 32) "gzip" 0))
+         ((o !i64-vec) (iter-span b 0 200004 0 0 (i64-vec-make 6 -99)))
+         (next (i64-vec-ref o 4)))
+    (if (and (fx= (i64-vec-ref o 5) 0) (fx= next 200005)
+             (final-calls b 200004 next 1000 o))
+      200005
+      -1)))
+
+;; ----------------------------------------------------------------------------
+;; Scale: 5000 items (Wasm32 compact) and O(1) 1 MiB early refusal
+;; ----------------------------------------------------------------------------
+
+(def- build-items ((out !u8-vec) (wp i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let* (((o0 !u8-vec) (u8-vec-set out wp 103))
+           ((o1 !u8-vec) (u8-vec-set o0 (fx+ wp 1) 122))
+           ((o2 !u8-vec) (u8-vec-set o1 (fx+ wp 2) 105))
+           ((o3 !u8-vec) (u8-vec-set o2 (fx+ wp 3) 112))
+           ((o4 !u8-vec) (u8-vec-set o3 (fx+ wp 4) 44)))
+      (build-items o4 (fx+ wp 5) (fx+ i 1) n))))
+
+(def- test-stress () -> bool
+  (let* (((big u8-vec) (build-items (u8-vec-make 25000 0) 0 0 5000))
+         ((m !i64-vec) (aenc/aenc-validate-into big 0 24999 0 100000 10000 (aenc/aenc-meta-new)))
+         ((one-mib !u8-vec) (u8-vec-make 1048576 120))
+         (refuse (aenc/aenc-validate one-mib 0 1048576 0 1 10000))
+         (refuse-off (aenc/aenc-meta-err-off (aenc/aenc-validate-into one-mib 0 1048576 0 1 10000 (aenc/aenc-meta-new))))
+         ((o !i64-vec) (i64-vec-make 6 -99)))
+    (and
+      (fx= (aenc/aenc-meta-rc m) 0)
+      (fx= (aenc/aenc-meta-item-count m) 5000)
+      (fx= (aenc/aenc-meta-canon-len m) 24999)
+      (fx= refuse -2)
+      (fx= refuse-off 1)
+      (iter-walk-check big 24999 0 o 0 5000 0 0)
+      (fx= (scale-shape 1 5000) 5000)
+      (fx= (scale-shape 2 1000) 1000))))
+
+;; ----------------------------------------------------------------------------
+;; Zero-alloc steady-state probe (gc-stats): validate-into, negotiate,
+;; emit-check/emit-into, iterator head and hostile-meta accessors.
+;; ----------------------------------------------------------------------------
+
+(def- spin ((i i64) (n i64) (buf &u8-vec) (meta !i64-vec) (dst !u8-vec)
+            (out !i64-vec) (hmeta &i64-vec) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* (((m1 !i64-vec) (aenc/aenc-validate-into buf 0 (u8-vec-len buf) 0 1000000 10000 meta))
+           (rc (aenc/aenc-meta-rc m1))
+           (neg (aenc/aenc-negotiate-coding m1 63))
+           (sz (aenc/aenc-emit-item-check (u8-vec-len dst) 0 buf 0 4 500 0))
+           ((d1 !u8-vec) (aenc/aenc-emit-item-into dst 0 buf 0 4 500 0))
+           ((o1 !i64-vec) (iter1 buf 0 (u8-vec-len buf) 0 out))
+           (orc (i64-vec-ref o1 5))
+           (hrc (aenc/aenc-meta-rc hmeta))
+           (hc1 (aenc/aenc-meta-err-off hmeta))
+           (hc2 (aenc/aenc-meta-item-count hmeta))
+           (hc3 (aenc/aenc-meta-known-mask hmeta))
+           (hc4 (aenc/aenc-meta-unknown-count hmeta))
+           (hc5 (aenc/aenc-meta-q-gzip hmeta))
+           (hc6 (aenc/aenc-meta-q-deflate hmeta))
+           (hc7 (aenc/aenc-meta-q-br hmeta))
+           (hc8 (aenc/aenc-meta-q-zstd hmeta))
+           (hc9 (aenc/aenc-meta-q-identity hmeta))
+           (hc10 (aenc/aenc-meta-q-star hmeta))
+           (hc11 (aenc/aenc-meta-max-q hmeta))
+           (hc12 (aenc/aenc-meta-flags-seen hmeta))
+           (hc13 (aenc/aenc-meta-canon-len hmeta))
+           (hsum (fx+ (fx+ hrc hc1) (fx+ hc2 hc3)))
+           (hsum2 (fx+ (fx+ hc4 hc5) (fx+ hc6 hc7)))
+           (hsum3 (fx+ (fx+ hc8 hc9) (fx+ hc10 hc11)))
+           (hsum4 (fx+ (fx+ hc12 hc13) 0)))
+      (spin (fx+ i 1) n buf m1 d1 o1 hmeta
+            (fx+ acc (fx+ rc (fx+ neg (fx+ sz (fx+ orc (fx+ hsum (fx+ hsum2 (fx+ hsum3 hsum4))))))))))))
+
+(def gc-probe ((n i64)) -> i64
+  (let* ((buf (u8-str "gzip;q=1.0, br;q=0.9, zstd, deflate, identity, *;q=0"))
+         ((meta !i64-vec) (aenc/aenc-meta-new))
+         ((dst !u8-vec) (u8-vec-make 32 170))
+         ((out !i64-vec) (i64-vec-make 6 -99))
+         (hmeta (i64-vec-make 14 9223372036854775807)))
+    (spin 0 n buf meta dst out hmeta 0)))
+
+(def main () -> str
+  (cond
+    ((not (test-args)) (error "accept_encoding_checked_test: args/caps/meta failed"))
+    ((not (test-tokens)) (error "accept_encoding_checked_test: tokens/flags failed"))
+    ((not (test-weights)) (error "accept_encoding_checked_test: weights/qvalues failed"))
+    ((not (test-qvalues)) (error "accept_encoding_checked_test: 1001 qvalues failed"))
+    ((not (test-meta)) (error "accept_encoding_checked_test: meta failed"))
+    ((not (test-negotiator)) (error "accept_encoding_checked_test: negotiator failed"))
+    ((not (test-iterator)) (error "accept_encoding_checked_test: iterator failed"))
+    ((not (test-emitter)) (error "accept_encoding_checked_test: emitter failed"))
+    ((not (test-sentinel)) (error "accept_encoding_checked_test: sentinel/span failed"))
+    ((not (test-span-isolation)) (error "accept_encoding_checked_test: span isolation failed"))
+    ((not (test-iterator-agreement)) (error "accept_encoding_checked_test: iterator agreement failed"))
+    ((not (test-output-ownership)) (error "accept_encoding_checked_test: output ownership failed"))
+    ((not (test-byte-classes)) (error "accept_encoding_checked_test: byte classes failed"))
+    ((not (test-spellings)) (error "accept_encoding_checked_test: spellings failed"))
+    ((not (test-flags-and-limits)) (error "accept_encoding_checked_test: flags and limits failed"))
+    ((not (test-meta-fields)) (error "accept_encoding_checked_test: meta fields failed"))
+    ((not (test-negotiator-precedence)) (error "accept_encoding_checked_test: negotiator precedence failed"))
+    ((not (test-forged-meta)) (error "accept_encoding_checked_test: forged meta failed"))
+    ((not (test-emitter-bytes)) (error "accept_encoding_checked_test: emitter bytes failed"))
+    ((not (test-emitter-refusals)) (error "accept_encoding_checked_test: emitter refusals failed"))
+    ((not (test-qvalue-spellings)) (error "accept_encoding_checked_test: qvalue spellings failed"))
+    ((not (test-large-offsets)) (error "accept_encoding_checked_test: large offsets failed"))
+    ((not (test-trailing-ows)) (error "accept_encoding_checked_test: trailing whitespace failed"))
+    ((not (test-mutation-gaps)) (error "accept_encoding_checked_test: mutation gaps failed"))
+    ((not (test-stress)) (error "accept_encoding_checked_test: stress failed"))
+    ((not (fx= (gc-probe 0) 0)) (error "accept_encoding_checked_test: gc-probe 0 failed"))
+    ((not (fx= (gc-probe 2000) -8000)) (error "accept_encoding_checked_test: zero-alloc spin failed"))
+    (t "AENC_CHECKED_OK ALL_TESTS_PASSED")))
