@@ -505,6 +505,8 @@
 (def- error-tests ((c Ctx)) -> i64 (!ffi !dyn)
   (let* ((hf (alloc-f c 0 (list 1.0 2.0))) (hg (alloc-f c 1 (list 1.0 2.0)))
          (hi (alloc-i c (rt/DT-I32) (list 0 1)))
+         ;; A negative triangular flag is invalid even with legal dimensions.
+         (neg-tri (err! "negative tri" (call c "INTERACT_DOT_FWD" (list hf hf 1 1 2 -1 0 1)) "ERR_INVALID_ARG"))
          (a (err! "arity" (call c "INTERACT_DOT_FWD" (list hf)) "ERR_INVALID_ARG"))
          (b (err! "stale handle" (call c "INTERACT_DOT_FWD" (list 999 hf 1 1 2))
                   "ERR_STALE_HANDLE"))

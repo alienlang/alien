@@ -536,6 +536,8 @@
     (check (call-err ctx "HSTU_FWD" (fwd-args (make-case 9999 k v off rab 2 4 2 2 3 2 0.5 1 1 0 0)) "ERR_NOT_FOUND")
            "unknown handle")
     (check (call-err ctx "HSTU_FWD" (fwd-args (with-flags base -1 2 1 1 0 0)) "ERR_INVALID_ARG") "bias code without tensor")
+    ;; The first mode beyond 0..2 must refuse before attention runs.
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-flags base rab 2 3 1 0 0)) "ERR_INVALID_ARG") "invalid norm mode")
     (check (call-err ctx "HSTU_FWD" (fwd-args (with-flags base rab 2 1 7 0 0)) "ERR_INVALID_ARG") "invalid causal flag")
     (check (call-err ctx "HSTU_FWD" (fwd-args (make-case q off v off -1 2 4 2 2 3 0 0.5 1 1 0 0)) "ERR_DTYPE")
            "mismatched QKV dtype")

@@ -259,6 +259,8 @@
     (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h bf "0" offs "0" "1" "0" "0") "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args")
     (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f ids offs "0" "0" "0" "0") "ERR_INVALID_ARG" "invalid DYN_EMB_BWD_ADAGRAD args")
     (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "0" "1e-300" "0" "0") "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args")
+    ;; Finite f64 decay must also fit the f32 update arithmetic.
+    (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "0" "1" "1e40" "0") "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args")
     (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "1e40" "1" "0" "0") "ERR_INVALID_ARG" "invalid narrowed DYN_EMB_BWD_ADAGRAD args")
     (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f "0" offs "0" "1" "0" "0") "ERR_STALE_HANDLE" "")
     (rejects st "DYN_EMB_UPDATE_ADAGRAD" (list h f ids offs "0" "1" "0" "0") "ERR_RANGE" "DYN_EMB_BWD_ADAGRAD dout size mismatch")

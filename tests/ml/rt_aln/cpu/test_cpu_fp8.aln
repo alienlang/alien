@@ -391,6 +391,8 @@
 
 ;; Run scalar checks before checking the same runtime through actual verb dispatch.
 (def main () -> i64 (!io !ffi !dyn)
+  ;; [C] Decoding uses the low byte, as the C uint8_t parameter does.
+  (check (f64= (fp8/decode-e4m3 312) 1.0) "E4M3 low byte")
   (check-codes 0 nil)
   (check-codes 0 t)
   (check-midpoints 0 126 nil)
