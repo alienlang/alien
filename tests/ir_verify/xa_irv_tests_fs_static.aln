@@ -136,6 +136,35 @@
 ;; The 24 data bytes with `n` in the integer slot and `x` in the last address slot.
 (def- xav-sd-obj-data ((n i64) (x i64)) -> str (cat (bytes-u64 0) (bytes-u64 n) (bytes-u64 x)))
 
+;; Pack a little-endian 16-bit field for whole-object fixtures.
+(def- xav-sd-u16 ((n i64)) -> str (cat (bytes-byte (fxand n 255)) (bytes-byte (fxand (fxshr n 8) 255))))
+;; One complete ELF64 section header, with no address or entry size except the symbol table's 24-byte entries.
+(def- xav-sd-elf-sh ((name i64) (ty i64) (flags i64) (off i64) (size i64) (link i64) (align i64)) -> str
+  (cat (bytes-u32 name) (bytes-u32 ty) (bytes-u64 flags) (bytes-u64 0) (bytes-u64 off) (bytes-u64 size)
+       (bytes-u32 link) (bytes-u32 0) (bytes-u64 align) (bytes-u64 (if (fx= ty 2) 24 0))))
+;; Complete ELF64 object with one sized function and no static storage or function pointers. All offsets derive from bytes.
+(def- xav-sd-elf-whole ((x64 bool) (value i64) (size i64)) -> str
+  (let* ((z (bytes-u64 0)) (names (cat (bytes-byte 0) "g" (bytes-byte 0)))
+         (shnames (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (code (bytes-u32 0)) (syms (cat z z z (bytes-u32 1) (bytes-byte 18) (bytes-byte 0) (xav-sd-u16 1) (bytes-u64 value) (bytes-u64 size)))
+         (so (fx+ 64 (len code))) (no (fx+ so (len syms))) (ho (fx+ no (len names))) (shoff (fx+ ho (len shnames)))
+         (hdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) z
+                   (xav-sd-u16 1) (xav-sd-u16 (if x64 62 183)) (bytes-u32 1) z z (bytes-u64 shoff) (bytes-u32 0)
+                   (xav-sd-u16 64) (xav-sd-u16 0) (xav-sd-u16 0) (xav-sd-u16 64) (xav-sd-u16 5) (xav-sd-u16 4))))
+    (cat hdr code syms names shnames (xav-sd-elf-sh 0 0 0 0 0 0 0) (xav-sd-elf-sh 1 1 6 64 4 0 4)
+         (xav-sd-elf-sh 7 2 0 so (len syms) 3 8) (xav-sd-elf-sh 15 3 0 no (len names) 0 1)
+         (xav-sd-elf-sh 23 3 0 ho (len shnames) 0 1))))
+;; Whole-object dispatch must check every STT_FUNC extent, even when the static address relocation path never runs.
+(def- xav-sd-elf-whole-selftest () -> (pair bool str)
+  (let ((run (lambda ((x64 bool) (v i64) (sz i64)) -> str (xav-sdo-check (xav-sd-elf-whole x64 v sz) (map) (map) nil x64 (xav-sd-ok)))))
+    (xav-sd-obj-loop "ELF whole-object extent cases"
+      (list (list "x64 valid no function pointers" (funcall run t 0 4) "")
+            (list "x64 oversized no function pointers" (funcall run t 0 5) "ELF function extent exceeds code section")
+            (list "a64 valid no function pointers" (funcall run nil 0 4) "")
+            (list "a64 oversized no function pointers" (funcall run nil 0 5) "ELF function extent exceeds code section")
+            (list "start past text" (funcall run t 5 0) "ELF function extent exceeds code section")
+            (list "wrapped size" (funcall run t 1 -1) "ELF function extent exceeds code section")) 0)))
+
 ;; One ELF64 `Rela` entry.
 (def- xav-sd-rela ((off i64) (typ i64) (si i64) (add i64)) -> str
   (cat (bytes-u64 off) (bytes-u32 typ) (bytes-u32 si) (bytes-u64 add)))
@@ -277,6 +306,32 @@
     (xav-sdo-mo-data-rels-loop (cat d rs) (vec "__const" "__DATA_CONST" 0 24 0 3 24 (/ (len rs) 8) 0) syms
       (xav-sdo-data-slots (xav-sd-obj-row ".data.rel.ro") ".data.rel.ro") 1 (put (map) "_c" "xsd_c")
       (xav-sdo-mo-text-entries syms 1 64 4) 0 (map))))
+
+;; NUL-pad a Mach-O section or segment name to its fixed 16-byte field.
+(def- xav-sd-mo-name ((s str)) -> str (cat s (sub (cat (bytes-u64 0) (bytes-u64 0)) 0 (fx- 16 (len s)))))
+;; Complete section_64 fixture with explicit VM bounds, file range and relocation range.
+(def- xav-sd-mo-sh ((sn str) (sg str) (addr i64) (sz i64) (off i64) (al i64) (ro i64) (nr i64) (fl i64)) -> str
+  (cat (xav-sd-mo-name sn) (xav-sd-mo-name sg) (bytes-u64 addr) (bytes-u64 sz) (bytes-u32 off) (bytes-u32 al)
+       (bytes-u32 ro) (bytes-u32 nr) (bytes-u32 fl) (bytes-u32 0) (bytes-u64 0)))
+;; Complete ARM64 MH_OBJECT: text [64,68), one read-only function address slot, and a primary text symbol at `v`.
+(def- xav-sd-mo-whole ((v i64)) -> str
+  (let* ((z (bytes-u64 0)) (names (cat (bytes-byte 0) "_g" (bytes-byte 0) "_d" (bytes-byte 0)))
+         (seg (cat (bytes-u32 25) (bytes-u32 232) z z z z z z (bytes-u32 7) (bytes-u32 7) (bytes-u32 2) (bytes-u32 0)
+                   (xav-sd-mo-sh "__text" "__TEXT" 64 4 288 2 0 0 2147484672)
+                   (xav-sd-mo-sh "__const" "__DATA_CONST" 128 8 292 3 300 1 0)))
+         (st (cat (bytes-u32 2) (bytes-u32 24) (bytes-u32 308) (bytes-u32 2) (bytes-u32 340) (bytes-u32 (len names))))
+         (sym (cat (bytes-u32 1) (bytes-byte 15) (bytes-byte 1) (xav-sd-u16 0) (bytes-u64 v)
+                   (bytes-u32 4) (bytes-byte 14) (bytes-byte 2) (xav-sd-u16 0) (bytes-u64 128))))
+    (cat (bytes-u32 4277009103) (bytes-u32 16777228) (bytes-u32 0) (bytes-u32 1) (bytes-u32 2) (bytes-u32 256) z
+         seg st (bytes-u32 3596551104) z (xav-sd-mo-rel 0 0 0 3 1 0) sym names)))
+;; Whole-object dispatch must forward the real __TEXT,__text VM bounds to the static function-entry check.
+(def- xav-sd-mo-whole-selftest () -> (pair bool str)
+  (let* ((row (vec "xsd_d" ".data.rel.ro" 8 8 (put (map) "ro" t) 0 "d" 1 '((0 "g"))))
+         (run (lambda ((v i64)) -> str (xav-sdo-check (xav-sd-mo-whole v) (put (map) "xsd_d" row) (map) nil nil (xav-sd-ok)))))
+    (xav-sd-obj-loop "Mach-O whole-object text-bound cases"
+      (list (list "nonzero text base" (funcall run 64) "")
+            (list "text symbol below section" (funcall run 63) "function entry")
+            (list "text symbol at section end" (funcall run 68) "function entry")) 0)))
 
 ;; Check one `__text` relocation `r` over an `adrp x0` instruction.
 (def- xav-sd-mo-text ((r str)) -> str
@@ -1390,16 +1445,26 @@
          ;; `pushfq` into the result after body `body`, and after `ins` from flags of an undefined half, or from flags never set.
          (p (lambda ((nm str) (body str) (want str)) -> list (funcall x (cat "pushfq-" nm) (cat body " (425) (19 0) (56 0 0) (21)") want)))
          (pe "pushfq copies a flag that depends on the undefined upper half") (pu "pushfq copies a flag that is not set after the function entry, a call or a syscall") (p0 "(4 0 0) (4 1 0) (4 2 0) (4 6 3) ") (dn "(4 6 3) (10 6 5) ")
-         (pk (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) pe) (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) pu) acc))))
+         (pk (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) (if (equal (car c) "div") pu pe)) (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) pu) acc))))
          (ps (lambda ((acc list) (c (pair str str))) -> list (cons (funcall p (cat "undefined-" (car c)) (cat pre (cdr c)) "") (cons (funcall p (cat "unset-" (car c)) (cat p0 (cdr c)) "") acc))))
          (all (lambda ((acc list) (c (pair str str))) -> list (cons (funcall k (car c) (cdr c) "s" e) (cons (funcall k (car c) (cdr c) "b" e) (cons (funcall j (car c) (cdr c) "l" b) acc)))))
          (set (lambda ((acc list) (c (pair str str))) -> list (cons (funcall k (car c) (cdr c) "s" "") (cons (funcall k (car c) (cdr c) "o" "") (cons (funcall j (car c) (cdr c) "be" "") acc))))))
-    (append (xav-list-fold ps (xav-list-fold pk (xav-list-fold set (xav-list-fold all nil keep) sets) keep) sets)
+    (append
       (list
         ;; `pushfq` copies every flag, so each must be set on every path since the entry, a call or a `syscall`, from defined bits.
+        (funcall x "pushfq-stack-spill" "(12 4 16) (3 4 0 7) (4 6 3) (10 6 5) (425) (19 0) (56 0 0) (135 1 4 0) (11 4 16) (21)" "")
+        (list "pushfq-overwrites-spill-pos" "x64" " i64" "'w' nil" "(3 4 -8 7) (4 6 3) (10 6 5) (425) (19 0) (21)" "")
+        (funcall p "cmp-tzcnt" (cat p0 dn "(189 1 6)") pu) (funcall p "cmp-bzhi" (cat p0 dn "(392 1 6 1)") pu)
+        (funcall p "cmp-rdcr0" (cat p0 dn "(433 0 0)") pu) (funcall p "cmp-wrcr0" (cat p0 dn "(434 0 6)") pu)
+        (funcall p "cmp-div" (cat p0 dn "(65 6)") pu) (funcall p "cmp-idiv" (cat p0 dn "(66 6)") pu)
+        (funcall p "cmp-bsf" (cat p0 dn "(78 1 6)") pu) (funcall p "cmp-bsr" (cat p0 dn "(139 1 6)") pu)
+        (funcall p "cmp-imul" (cat dn "(37 6 6)") pu) (funcall p "cmp-bt" (cat dn "(263 6 1)") pu)
+        (funcall p "cmp-shl2" (cat dn "(34 6 2)") pu) (funcall p "cmp-shr2" (cat dn "(35 6 2)") pu)
+        (funcall p "cmp-sar2" (cat dn "(36 6 2)") pu) (funcall p "cmp-shl-cl" (cat dn "(57 6)") pu)
+        (funcall p "div-then-cmp" (cat p0 "(65 6)" dn) "") (funcall p "bsf-then-cmp" (cat p0 "(78 1 6)" dn) "")
         (funcall p "entry" "" pu) (funcall p "after-cmp" dn "") (funcall p "twice" (cat dn "(425) (19 1)") "") (funcall p "after-call" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g')") pu) (funcall p "after-import" (cat dn "(12 4 8) (4 7 0) (9 'i1')") pu) (funcall p "after-syscall" (cat dn "(4 0 39) (53)") pu)
-        (funcall p "after-call-cmp" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g') (11 4 8)") "") (funcall p "after-syscall-cmp" (cat dn "(4 0 39) (53) (10 6 5)") "") (funcall p "undefined-half" "(11 7 5)" pe) (funcall p "extended-half" "(56 7 7) (11 7 5)" "") (funcall p "shl32-carry" "(34 7 32)" pu) (funcall p "cmp-shl32-carry" (cat dn "(34 7 32)") pe)
-        (funcall p "some-unset" "(4 6 3) (37 6 6)" pu) (funcall p "some-undefined" (cat pre "(37 6 6)") pe) (funcall p "over-label" "(0 5)" pu) (funcall p "set-over-label" (cat dn "(0 5)") "")
+        (funcall p "after-call-cmp" (cat dn "(56 7 7) (12 4 8) (9 'xfn:g') (11 4 8)") "") (funcall p "after-syscall-cmp" (cat dn "(4 0 39) (53) (10 6 5)") "") (funcall p "undefined-half" "(11 7 5)" pe) (funcall p "extended-half" "(56 7 7) (11 7 5)" "") (funcall p "shl32-carry" "(34 7 32)" pu) (funcall p "cmp-shl32-carry" (cat dn "(34 7 32)") pu)
+        (funcall p "some-unset" "(4 6 3) (37 6 6)" pu) (funcall p "some-undefined" (cat pre "(37 6 6)") pu) (funcall p "over-label" "(0 5)" pu) (funcall p "set-over-label" (cat dn "(0 5)") "")
         (funcall p "syscall-on-one-path" (cat dn "(5 'e' 9) (4 0 39) (53) (0 9)") pu) (funcall p "undefined-on-one-path" (cat dn "(5 'e' 9) (11 7 5) (0 9)") pe) (funcall p "set-on-both-paths" (cat dn "(5 'e' 9) (4 0 39) (53) (28 6 6) (0 9)") "")
         ;; Instructions that set some flags: the others may keep their old value.
         (funcall k "shl3" "(34 6 3)" "e" "") (funcall k "shl3" "(34 6 3)" "b" "") (funcall k "shl3" "(34 6 3)" "o" e) (funcall k "shl3" "(34 6 3)" "l" e) (funcall k "imul" "(37 6 6)" "o" "") (funcall k "imul" "(37 6 6)" "e" e) (funcall k "bt" "(263 6 1)" "b" "") (funcall k "bt" "(263 6 1)" "e" e)
@@ -1415,7 +1480,8 @@
         ;; Masks and register pairs without their operands.
         (funcall x "mask-without-operands" "(84) (21)" "malformed instruction or missing operand: (84)") (funcall x "mask-without-source" "(84 0) (21)" "missing operand: (84 0)") (funcall x "mask32-without-source" "(132 0) (21)" "missing operand: (132 0)")
         (funcall x "and-without-source" "(26 7) (21)" "missing operand: (26 7)") (funcall x "empty-instruction" "() (21)" "malformed instruction")
-        (list "a64-bitmask-without-fields" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0) (ret)" "missing operand: (and-bm 0 0 0)") (list "a64-test-without-fields" "a64" " i64" "'w' 'u32'" "(tst-bm 0 0) (ret)" "missing operand: (tst-bm 0 0)")))))
+        (list "a64-bitmask-without-fields" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0) (ret)" "missing operand: (and-bm 0 0 0)") (list "a64-test-without-fields" "a64" " i64" "'w' 'u32'" "(tst-bm 0 0) (ret)" "missing operand: (tst-bm 0 0)"))
+      (xav-list-fold ps (xav-list-fold pk (xav-list-fold set (xav-list-fold all nil keep) sets) keep) sets))))
 
 ;;; ---- Reserved names, relocation sites and whole dumps ----
 
@@ -1563,6 +1629,6 @@
 (def xav-sd-selftest () -> (pair bool str) (!fs !exec)
   (xav-sd-suites
     (list (xav-sd-self-loop (xav-sd-cases) 0) (xav-sd-macho-symbol-selftest) (xav-sd-elf-obj-selftest) (xav-sd-coff-obj-selftest)
-          (xav-sd-mo-obj-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest)
+          (xav-sd-mo-obj-selftest) (xav-sd-elf-whole-selftest) (xav-sd-mo-whole-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest)
           (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest))
     nil))

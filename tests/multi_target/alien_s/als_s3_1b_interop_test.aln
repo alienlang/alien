@@ -792,6 +792,17 @@
   (if (null rows) t
     (let ((r (car rows))) (mut-one irv d x64 (nth 0 r) (nth 1 r) "(rets i64)" (nth 2 r) (nth 3 r)) (mut-suite irv d x64 (cdr rows)))))
 
+;; A seventh 32-bit parameter lives on the stack while rdflags pushes and pops a separate eight-byte word.
+;; The compare defines the flags before rdflags, so the ABI audit must accept this leaf at every native optimization level.
+(def- rdflags-suite ((al str) (d str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let ((src (cat d "/flags32.aln")) (obj (cat d "/flags32.o")) (mir (cat d "/flags32.mir")))
+      (write-file src "(def flags32 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i32)) -> i64\n  (if (< a b) (return (+ (x64-rdflags) g)))\n  (return (+ (x64-rdflags) g)))\n")
+      (t-ok (cat "rdflags with stack i32 " (car opts))
+        (list al "--alien-s" "--target" "x86-64-none" (car opts) "--allow-priv-isa" "--verify-ir" "--file" src "--out-obj" obj "--emit-mir" mir))
+      (t-check "rdflags emits pushfq with stack i32 metadata" (and (s/contains (read-file mir) "(425)") (s/contains (read-file mir) "xxxxxxw")))
+      (rdflags-suite al d (cdr opts)))))
+
 ;;; ============================================================================
 ;;; 6. Entry point
 ;;; ============================================================================
@@ -816,7 +827,7 @@
     (lambda ((d str)) -> i64
       (let* ((al (t-bin "ALIEN" "build/alien")) (irv (t-bin "ALIEN_IR_VERIFY" "build/alien-ir-verify")) (opts '("-O1" "-O2" "-Os"))
              (cc (t-tool '("gcc" "cc" "clang"))) (clang (t-tool '("clang"))) (lld (t-tool '("ld.lld"))) (wld (t-tool '("wasm-ld"))) (node (t-tool '("node"))) (qemu (t-tool '("qemu-aarch64"))) (ar (t-tool '("ar" "llvm-ar"))))
-        (write-sources d)
+        (write-sources d) (rdflags-suite al d opts)
         (let* ((s1 (x64-suite al cc d opts)) (s2 (a64-suite al clang lld qemu d opts)) (s3 (elf-suite al irv lld d '("x86-64-none" "aarch64-none")))
                (s4 (macho-suite al clang lld qemu d opts)) (s5 (ios-link-suite al lld ar d)) (_w (win-suite al d opts)) (s6 (wasm-suite al wld node d opts)))
           (wasm-neg-suite al irv d) (neg-suite al d (src-negs)) (link-suite al d (link-rows)) (v512-suite al irv d opts)
