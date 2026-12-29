@@ -1,0 +1,104 @@
+;;; Shared helpers for synth_ref_test.aln.
+(module dsp.synth_ref_fx
+  (export t-shimmer t-shorthand-hygiene t-stamps t-tape)
+  (import ml.math_pure :as mp)
+  (import dsp.sample_helpers :only (Sig sig keep ref-soft))
+  (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_macros :as nf)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_fx_p3 :as fx)
+  (import audio_rt.midi_ump :as mu)
+  (import audio_rt_ref_helpers :only (poke noise-list f64v start near-abs setp collect gap at0))
+  (import audio_rt_test_helpers :only (rep-f fabs))
+  (import dsp.synth_ref_core :only (clamp hum))
+
+  ;; ---- 5. Tape ----
+
+  ;; Sum of h[j] x[m - j] at the double rate. up reads the input there, which is 0 between frames.
+  (def- fir ((h f64-vec) (up bool) (x f64-vec) (m i64) (j i64) (acc f64)) -> f64
+    (if (fx>= j 31) acc
+      (let ((i (fx- m j))) (fir h up x m (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (if up (if (fx= (fxand i 1) 0) (at0 x (fx/ (if (fx< i 0) -2 i) 2)) 0.0) (at0 x i))))))))
+  ;; Shaped signal at the double rate: drive 3, the given bias, level at rest removed. Before the start it is at rest.
+  (def- shaped ((h f64-vec) (x f64-vec) (bias f64) (m i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= m n) out (shaped h x bias (fx+ m 1) n (f64-vec-set out m (f64- (ref-soft (f64+ bias (f64* 3.0 (f64* 2.0 (fir h t x m 0 0.0))))) (ref-soft bias))))))
+  ;; Down to the single rate, through the DC blocker y' = v' - v + 0.995 y, at level 0.7, and mixed 3 to 1 with the input 15 frames back. Side c.
+  (def- tape-ok ((h f64-vec) (x f64-vec) (w f64-vec) (out f64-vec) (c i64) (i i64) (v f64) (y f64)) -> bool
+    (or (fx>= i 384)
+      (let* ((v1 (fir h nil w (fx* 2 i) 0 0.0)) (y1 (f64+ (f64- v1 v) (f64* 0.995 y))))
+        (and (near-abs (f64-vec-ref out (fx+ (fx* 384 c) i)) (f64+ (f64* 0.75 (f64* 0.7 y1)) (f64* 0.25 (at0 x (fx- i 15)))) 0.00002) (tape-ok h x w out c (fx+ i 1) v1 y1)))))
+  ;; The filter: 0.5 in the middle, 0 at every other tap, and these eight on either side.
+  (def- half-band () -> f64-vec
+    (let ((up (list -0.00019962 0.0 0.0013713 0.0 -0.00443201 0.0 0.01084047 0.0 -0.02288113 0.0 0.04526767 0.0 -0.0940333 0.0 0.31406662))) (f64v (append up (cons 0.5 (reverse up))))))
+  ;; Noise of the given size on both sides. The program holds its input within 4.
+  (def- held-in ((xs (list f64))) -> (list f64) (if (null xs) nil (cons (clamp (car xs) 4.0) (held-in (cdr xs)))))
+  (def- tape ((fused bool) (bias f64) (size f64)) -> bool
+    (let* ((p (fx/tape-sat-program fused)) (h (half-band)) (a (noise-list 384 size 23 nil)) (b (noise-list 384 size (cdr a) nil)) (l (f64v (held-in (car a)))) (r (f64v (held-in (car b))))
+           (st (setp p (start p 48000) (list (cons 0 3.0) (cons 1 bias) (cons 2 0.75) (cons 3 0.7)))) (out (collect p st (list (f64v (car a)) (f64v (car b))) 0 3 (f64-vec-make 768 0.0))))
+      (and (fx= (sc/program-latency p) 15) (tape-ok h l (shaped h l bias 0 768 (f64-vec-make 768 0.0)) out 0 0 0.0 0.0) (tape-ok h r (shaped h r bias 0 768 (f64-vec-make 768 0.0)) out 1 0 0.0 0.0))))
+  (def t-tape () -> bool (and (f64< (gap (f64v (fx/tape-sat-hb31-coeffs)) (half-band) 0 0.0) 0.0000000001) (tape t 0.2 1.2) (tape nil -0.35 1.2) (tape t 0.2 7.0)))
+
+  ;; ---- 6. Shimmer ----
+
+  ;; Signal 0 is the delay line, 1 is the tap and 2 to 5 are the allpass lines. Side 1 adds 8.
+  ;; An octave up: two readers of the tap signal that run towards the present and restart every 1024 frames, half a turn apart. Their Hann
+  ;; weights add up to 1 and change every four frames.
+  (def- octave ((m Sig) (c i64) (i i64)) -> f64
+    (let* ((a (fxmod i 1024)) (b (fxmod (fx+ a 512) 1024)) (w (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.283185307179586 (f64 (fx/ a 4))) 256.0))))))
+      (f64+ (f64* w (sig m (fx+ c 1) (fx- i (fx- 1024 a)))) (f64* (f64- 1.0 w) (sig m (fx+ c 1) (fx- i (fx- 1024 b)))))))
+  ;; Allpass sections with gain 1/2 from signal k up: y = b - x/2 goes on, x + y/2 into the line. Returns the sound and the signals.
+  (def- allpass ((m Sig) (k i64) (i i64) (ds (list i64)) (x f64)) -> (pair f64 Sig)
+    (if (null ds) (cons x m) (let ((y (f64- (sig m k (fx- i (car ds))) (f64* 0.5 x)))) (allpass (keep m k i (f64+ x (f64* 0.5 y))) (fx+ k 1) i (cdr ds) y))))
+  ;; Wet sound of the side with signals from c, whose tap lies d and a fraction frames back between two frames: 35 parts of the diffused octave and
+  ;; 65 of the tap.
+  (def- wet ((m Sig) (c i64) (i i64) (d i64) (fr f64) (ds (list i64))) -> (pair f64 Sig)
+    (let* ((a (sig m c (fx- i d))) (tap (f64+ a (f64* fr (f64- (sig m c (fx- (fx- i d) 1)) a)))) (m1 (keep m (fx+ c 1) i tap)) (r (allpass m1 (fx+ c 2) i ds (octave m1 c i)))) (cons (f64+ (f64* 0.35 (car r)) (f64* 0.65 tap)) (cdr r))))
+  ;; Each line gets its input and g times the limited sound of the other side. The output is 3 parts wet and 7 dry. hot counts feedback close to
+  ;; its bound of 0.92.
+  (def- shimmer-ok ((m Sig) (xl f64-vec) (xr f64-vec) (g f64) (out f64-vec) (n i64) (i i64) (hot i64)) -> i64
+    (if (fx>= i n) hot
+      (let* ((l (wet m 0 i 1501 0.46484375 (list 211 317 439 563))) (r (wet (cdr l) 8 i 1032 0.257080078125 (list 227 331 457 577))) (a (f64-vec-ref xl i)) (b (f64-vec-ref xr i)) (fl (f64* g (ref-soft (car r)))) (fr (f64* g (ref-soft (car l)))))
+        (if (and (near-abs (f64-vec-ref out i) (f64+ (f64* 0.3 (car l)) (f64* 0.7 a)) 0.0005) (near-abs (f64-vec-ref out (fx+ n i)) (f64+ (f64* 0.3 (car r)) (f64* 0.7 b)) 0.0005))
+          (shimmer-ok (keep (keep (cdr r) 0 i (f64+ a fl)) 8 i (f64+ b fr)) xl xr g out n (fx+ i 1) (if (f64> (fabs fr) 0.9) (fx+ hot 1) hot)) -1))))
+  ;; Delays of 1501.46484375 frames on the left and 11/16 of that on the right. The knob for feedback goes in behind the parameter's own limits.
+  (def- shimmer ((knob f64) (g f64) (l f64-vec) (r f64-vec)) -> i64
+    (let* ((p (fx/shimmer-delay-program t)) (n 5120)
+           (st (poke (setp p (start p 48000) (list (cons 0 240.0) (cons 1 0.1251220703125) (cons 3 0.35) (cons 4 0.3) (cons 5 0.6875))) "g_params" 2 (list knob))))
+      (shimmer-ok (map) l r g (collect p st (list l r) 0 40 (f64-vec-make 10240 0.0)) n 0 0)))
+  ;; Slow sines driven into 3.9, so that the taps add up to more than the 3 at which the feedback levels off.
+  (def- driven ((c i64) (i i64) (out !f64-vec)) -> f64-vec (if (fx= i 5120) out (driven c (fx+ i 1) (f64-vec-set out i (clamp (f64* 12.0 (hum i c)) 3.9)))))
+  (def t-shimmer () -> bool
+    (let ((a (noise-list 5120 1.0 77 nil)))
+      (and (fx> (shimmer 5.0 0.92 (driven 0 0 (f64-vec-make 5120 0.0)) (driven 1 0 (f64-vec-make 5120 0.0))) 100) (fx>= (shimmer 0.375 0.375 (f64v (car a)) (f64v (car (noise-list 5120 1.0 (cdr a) nil)))) 0))))
+
+  ;; ---- 7. Voice stamps ----
+
+  ;; Two voices whose slots and clock stand at the given numbers.
+  (def- voices ((gen i64) (clock i64)) -> mu/MpeAlloc
+    (let ((s (mu/make-mpeslot nil 0 0 -1 0.0 gen 0 0.0 0.0 0.0)) (z (rep-f 16 0.0 nil))) (mu/make-mpealloc (list s s) 2 clock 15 0 z z z 0)))
+  ;; A note on these voices gets the stamp want, with resets so far. A release with the stamp before it does nothing, one with its own ends it.
+  (def- stamped ((gen i64) (clock i64) (want i64) (resets i64)) -> bool
+    (let* ((r (mu/mpe-note-on (voices gen clock) 0 1 64 1.0)) (st (car r)) (cmd (nth (fx- (len (cdr r)) 1) (cdr r))))
+      (match cmd
+        ((mu/VoiceTrigger i g _ _ _ _ _)
+         (and (fx= g want) (fx= (mu/mpealloc-rollovers st) resets) (fx= (len (cdr r)) (fx+ 1 resets)) (null (cdr (mu/mpe-apply-release st (mu/VoiceRelease i (fx- g 1))))) (cdr (mu/mpe-apply-release st (mu/VoiceRelease i g)))))
+        (_ nil))))
+  (def t-stamps () -> bool
+    (let ((top 1125899906842624)) (and (stamped 7 3 8 0) (stamped (fx- top 1) 3 top 0) (stamped 7 (fx- top 1) 8 0) (stamped top 3 1 1) (stamped 7 top 1 1))))
+
+  ;; ---- 8. Shorthand macro hygiene and t-comparison placement (pure, --strict-types) ----
+  (nf/ir-builders)
+  (def t-shorthand-hygiene () -> bool
+    (let* ((ty# 1) (c0 0) (c1 1)
+           ;; Caller variable named ty# must not be captured by ty-x or let-t (single and nested).
+           (e1 (nf/ty-x c0 (ir/XInt (ir/TI32) ty#)))
+           (ok1 (match e1 ((ir/XInt (ir/TI32) v) (equal v 1)) (_ nil)))
+           (s1 (nf/stmts (nf/let-t c0 "x" (ir/XInt (ir/TI32) ty#))))
+           (ok2 (match s1 ((cons (ir/SLet "x" (ir/TF32) (ir/XInt (ir/TI32) v)) nil) (equal v 1)) (_ nil)))
+           (e2 (nf/ty-x c0 (sel (t< "a" "b") (nf/ty-x c1 (ir/XInt (ir/TI32) ty#)) "y")))
+           (ok3 (match e2
+                  ((ir/XSelect (ir/TF32) (ir/XFCmp (ir/FLt) (ir/TF32) _ _) (ir/XInt (ir/TI32) v) _) (equal v 1))
+                  (_ nil)))
+           ;; t< at root of ty-x works identically for literal 0/1 and runtime codes.
+           (ok4 (and (equal (nf/ty-x 0 (t< "a" "b")) (nf/ty-x c0 (t< "a" "b")))
+                     (equal (nf/ty-x 1 (t< "a" "b")) (nf/ty-x c1 (t< "a" "b"))))))
+      (and ok1 ok2 ok3 ok4))))

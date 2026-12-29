@@ -1,0 +1,79 @@
+;;; Shared helpers for rt_interpose_leaf_s_test.aln.
+(module linux.rt_interpose_leaf_s_core
+  (export assert-true audit-obj check-run compile-driver compile-leaf find-root leaf-syms run-oracle-obj)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (first-missing alien-s-cmd need! count-p all-p))
+
+  ;; Assert a boolean condition, returning 0 so callers can sequence checks.
+  (def assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] rt_interpose_leaf_s_test: " msg)))
+
+  ;; Locate the checkout root from ALIEN_AUDIO_RT_ROOT, falling back to the working directory.
+  (def find-root () -> str (!fs-ro !exec)
+    (let ((env-root (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+      (if (and (not (null env-root)) (sh/file-p (sh/path-join env-root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln")))
+        env-root (or (sh/cwd) "."))))
+
+  ;; Expected hidden leaves, in source order.
+  (def leaf-syms () -> (list str)
+    (list "adsp_rt_ip_alloc_route" "adsp_rt_ip_calloc_route" "adsp_rt_ip_realloc_route"
+          "adsp_rt_ip_reallocarray_route" "adsp_rt_ip_free_early" "adsp_rt_ip_copy_len"
+          "adsp_rt_ip_chk_route" "adsp_rt_ip_chain_route" "adsp_rt_ip_mremap_fixed"
+          "adsp_rt_ip_clock_nanosleep_result"))
+
+  ;; Hidden dispatch definitions in readelf output, or -1 when one escaped into default visibility.
+  (def- hidden-count ((lines (list str))) -> i64
+    (let ((leaf (lambda ((l str)) -> bool (s/contains l " adsp_rt_ip_"))))
+      (if (all-p (lambda ((l str)) -> bool
+                   (or (not (leaf l)) (and (s/contains l " GLOBAL ") (s/contains l " HIDDEN ")))) lines)
+        (count-p leaf lines) -1)))
+
+  ;; Compile src as Typed Alien-S, writing the generated header when `hdr` isn't "".
+  (def compile-leaf ((root str) (src str) (obj str) (target str) (hdr str)) -> (vec any) !exec
+    (sh/exec-cmd (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") target src obj
+                              (if (equal hdr "") nil (list "--emit-header" hdr))) ""))
+
+  ;; A command result that must have succeeded, with the caller's context for a failure.
+  (def check-run ((r (vec any)) (what str)) -> i64
+    (assert-true (fx= (at r 0) 0) (cat what " failed:\n" (at r 1) (at r 2))))
+
+  ;; Audit one object with nm and readelf when present, since a skip loses only the ELF readback.
+  (def audit-obj ((obj str) (label str)) -> i64 (!io !exec)
+    (let* ((nm (sh/which "nm")) (re (or (sh/which "readelf") (sh/which "llvm-readelf"))))
+      (progn
+        (if (null nm)
+          (print (cat "[SKIP] rt_interpose_leaf_s_test (" label " nm -u): nm not found"))
+          (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+            (assert-true (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))
+                         (cat "undefined symbols in " label ":\n" (at r 1) (at r 2)))))
+        (if (null re)
+          (print (cat "[SKIP] rt_interpose_leaf_s_test (" label " readelf HIDDEN): readelf not found"))
+          (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
+            (assert-true (and (fx= (at r 0) 0) (fx= (hidden-count (s/split-lines (at r 1))) 10)
+                              (equal (first-missing (at r 1) (leaf-syms) " " "\n") ""))
+                         (cat label " doesn't define exactly the 10 hidden dispatch leaves:\n" (at r 1)))))
+        0)))
+
+  ;; Build the Alien program and its lookup adapter as separate link units for RTLD_NEXT.
+  (def compile-driver ((root str) (tdir str) (target str)) -> str (!fs !fs-ro !exec)
+    (let* ((src (read-file (sh/path-join root "tests/audio_rt/bridges/rt_interpose_leaf_driver.aln")))
+           (marker "\n;;; dlsym adapter link unit\n")
+           (split (string-find src marker 0))
+           (_ (assert-true (fx> split 0) "missing driver link-unit boundary"))
+           (driver (sh/path-join tdir "driver.aln"))
+           (lookup (sh/path-join tdir "lookup.aln"))
+           (obj (sh/path-join tdir "driver.o"))
+           (base (list (sh/path-join root "build/alien") "-O2" "--target" target)))
+      (write-file driver (sub src 0 split))
+      (write-file lookup (sub src (fx+ split (len marker)) (len src)))
+      (check-run (sh/exec-cmd (append base (list "--caps" "ffi,io" "--file" driver "--out-obj" obj)) "") "compile Alien driver")
+      (check-run (sh/exec-cmd (append base (list "--lib" "--lib-prefix" "ip_probe" "--caps" "ffi" "--file" lookup
+                                                 "--out-obj" (sh/path-join tdir "lookup.o"))) "") "compile Alien lookup adapter")
+      obj))
+
+  ;; Link and run the same oracle against one real dispatch object. A link failure cannot kill a mutant.
+  (def run-oracle-obj ((cc str) (tdir str) (driver str) (tag str) (obj str)) -> (vec any) !exec
+    (let* ((bin (sh/path-join tdir tag))
+           (r (sh/exec-cmd (list cc "-Wl,-z,defs" driver obj "-ldl" "-pthread" "-o" bin) "")))
+      (check-run r (cat "link oracle " tag))
+      (sh/exec-env (list (cons "ADSP_TEST_PROBE" nil)) (list bin) ""))))

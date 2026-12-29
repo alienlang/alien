@@ -1,0 +1,79 @@
+;;; Shared helpers for synth_ref_test.aln.
+(module dsp.synth_ref_core
+  (export clamp hum t-grains t-ladder)
+  (import ml.math_pure :as mp)
+  (import dsp.sample_helpers :only (sample-vector xorshift32 ref-soft))
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_synth_p3 :as syn)
+  (import audio_rt.nodes_fx_p3 :as fx)
+  (import audio_rt_ref_helpers :only (poke noise-list f64v region start run-block out-chan near-abs setp collect gap at0))
+  (import audio_rt_test_helpers :only (fabs))
+
+  ;; ---- 3. Grains ----
+
+  ;; Input frame i of side c: three sines, slow enough that neighbours in the ring are close, and different on each side.
+  (def hum ((i i64) (c i64)) -> f64 (let ((x (f64 (if (fx= c 0) i (fx+ (fx/ (fx* 5 i) 4) 300))))) (f64+ (f64* 0.5 (mp/sin (f64* 0.0123 x))) (f64+ (f64* 0.3 (mp/sin (f64* 0.0311 x))) (f64* 0.2 (mp/sin (f64* 0.0043 x)))))))
+  ;; Random word of frame i: 32 bits, shifted by 13 up, 17 down and 5 up from the one before, from a fixed start.
+  ;; The words of the frames at which grains start, every 257th.
+  (def- births ((i i64) (n i64) (w i64) (out !i64-vec)) -> i64-vec (if (fx>= i n) out (let ((w1 (xorshift32 w))) (births (fx+ i 1) n w1 (if (fx= (fxmod i 257) 0) (i64-vec-set out (fx/ i 257) w1) out)))))
+  ;; What stands at place q of the ring once frame i is written.
+  (def- ring ((x f64-vec) (i i64) (q i64)) -> f64 (at0 x (fx- i (fxmod (fx+ 32768 (fx- (fxmod i 16384) (fxmod q 16384))) 16384))))
+  ;; Grain born at frame b, at age a: 64 frames back and further by the spray, then forward by the rate, under a Hann window over its 1024 frames.
+  (def- grain ((x f64-vec) (b i64) (a i64) (back f64) (rate f64)) -> f64
+    (let* ((h (f64+ (f64- (f64 (fx+ 16384 (fxmod b 16384))) back) (f64* rate (f64 a)))) (q (f64->int h)) (s0 (ring x (fx+ b a) q)) (s1 (ring x (fx+ b a) (fx+ q 1))))
+      (f64* (f64+ s0 (f64* (f64- h (f64 q)) (f64- s1 s0))) (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.283185307179586 (f64 a)) 1024.0)))))))
+  ;; Sum of the grains that sound at frame i on side c. The low half of a grain's word sets its spray and the high half its pan, from 1/5 to 4/5.
+  (def- cloud ((x f64-vec) (c i64) (i i64) (b i64) (ws i64-vec) (spray f64) (rate f64) (acc f64)) -> f64
+    (if (or (fx< b 0) (fx>= (fx- i b) 1024)) acc
+      (let* ((w (i64-vec-ref ws (fx/ b 257))) (r (f64+ 0.2 (f64* 0.6 (f64/ (f64 (fxshr w 16)) 65536.0)))) (back (f64+ 64.0 (f64* (f64* spray 8192.0) (f64/ (f64 (fxand w 65535)) 65536.0)))))
+        (cloud x c i (fx- b 257) ws spray rate (f64+ acc (f64* (if (fx= c 0) (f64- 1.0 r) r) (grain x b (fx- i b) back rate)))))))
+  ;; Half the cloud and the sound of the same side, by the mix.
+  (def- cloud-ok ((out f64-vec) (x f64-vec) (c i64) (n i64) (i i64) (ws i64-vec) (spray f64) (rate f64) (mix f64)) -> bool
+    (or (fx>= i n) (and (near-abs (f64-vec-ref out (fx+ (fx* c n) i)) (f64+ (f64* (f64* 0.5 mix) (cloud x c i (fx* 257 (fx/ i 257)) ws spray rate 0.0)) (f64* (f64- 1.0 mix) (f64-vec-ref x i))) 0.0002) (cloud-ok out x c n (fx+ i 1) ws spray rate mix))))
+  (def- grains ((n i64) (spray f64) (rate f64) (mix f64)) -> bool
+    (let* ((p (syn/granular-program t)) (l (sample-vector n (lambda ((i i64)) -> f64 (hum i 0)))) (r (sample-vector n (lambda ((i i64)) -> f64 (hum i 1)))) (ws (births 0 n 2463534242 (i64-vec-make (fx+ 1 (fx/ n 257)) 0))) (st (setp p (start p 48000) (list (cons 0 4.0) (cons 1 1024.0) (cons 2 rate) (cons 3 spray) (cons 4 mix))))
+           (out (collect p st (list l r) 0 (fx/ n 128) (f64-vec-make (fx* 2 n) 0.0))))
+      (and (cloud-ok out l 0 n 0 ws spray rate mix) (cloud-ok out r 1 n 0 ws spray rate mix))))
+  ;; Once past the end of the ring without spray, and once with spray, slow, and mixed with the input.
+  (def t-grains () -> bool (and (grains 17920 0.0 1.5 1.0) (grains 12800 0.375 0.75 0.3)))
+
+  ;; ---- 4. Ladder ----
+
+  (def clamp ((x f64) (m f64)) -> f64 (cond ((f64> x m) m) ((f64< x (f64- 0.0 m)) (f64- 0.0 m)) (t x)))
+  ;; The rational tanh of the nodes: z (27 + z^2) / (27 + 9 z^2) on [-3, 3].
+  ;; Input u of the first stage: the root of u + k (G^4 soft(u) + s) = x, by halving. The left side rises with u.
+  (def- root ((k f64) (g4 f64) (s f64) (x f64) (a f64) (b f64) (n i64)) -> f64
+    (let ((u (f64* 0.5 (f64+ a b))))
+      (cond
+        ((fx= n 0) u)
+        ((f64< (f64+ u (f64* k (f64+ (f64* g4 (ref-soft u)) s))) x)
+         (root k g4 s x u b (fx- n 1)))
+        (t (root k g4 s x a u (fx- n 1))))))
+  ;; Next states and output of one frame. s holds the four states, and the output comes fifth.
+  (def- ladder-step ((s f64-vec) (g f64) (k f64) (x f64)) -> f64-vec
+    (let* ((s0 (f64-vec-ref s 0)) (s1 (f64-vec-ref s 1)) (s2 (f64-vec-ref s 2)) (s3 (f64-vec-ref s 3)) (sum (f64* (f64- 1.0 g) (f64+ s3 (f64* g (f64+ s2 (f64* g (f64+ s1 (f64* g s0)))))))) (u (root k (f64* (f64* g g) (f64* g g)) sum x -3.0 3.0 40)))
+      (stages s g 0 (ref-soft u) (f64-vec-make 5 0.0))))
+  (def- stages ((s f64-vec) (g f64) (i i64) (in f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i 4) (f64-vec-set out 4 in)
+      (let* ((v (f64* g (f64- in (f64-vec-ref s i)))) (y (clamp (f64+ v (f64-vec-ref s i)) 4.0))) (stages s g (fx+ i 1) y (f64-vec-set out i (clamp (f64+ y v) 4.0))))))
+  ;; The four states of side c. They lie four apart.
+  (def- four ((z f64-vec) (c i64)) -> (list f64) (list (f64-vec-ref z c) (f64-vec-ref z (fx+ 4 c)) (f64-vec-ref z (fx+ 8 c)) (f64-vec-ref z (fx+ 12 c))))
+  ;; Largest error of side c in one frame with input x, from state z to z1. The drive sets the level before the loop, and the output is 0.6 filter
+  ;; and 0.4 input.
+  (def- side-gap ((z f64-vec) (z1 f64-vec) (o sc/SchedOut) (c i64) (g f64) (k f64) (drive f64) (x f64)) -> f64
+    (let* ((r (ladder-step (f64v (four z c)) g k (clamp (f64* drive x) 4.0))) (y (fabs (f64- (f64-vec-ref (out-chan o c) 0) (f64+ (f64* 0.6 (f64-vec-ref r 4)) (f64* 0.4 x)))))) (gap (f64v (four z1 c)) (f64-vec-set r 4 0.0) 0 y)))
+  ;; Frame by frame, from the shipped state each time, so that errors do not add up. Returns the largest one.
+  (def- ladder-run ((p sc/Program) (st sc/SchedState) (g f64) (k f64) (drive f64) (xl (list f64)) (xr (list f64)) (worst f64)) -> f64
+    (if (null xl) worst
+      (let* ((z (region st "zdf_st")) (o (run-block p st (list (list (car xl)) (list (car xr))) 1)) (z1 (region (sc/schedout-state o) "zdf_st"))
+             (a (side-gap z z1 o 0 g k drive (car xl))) (b (side-gap z z1 o 1 g k drive (car xr))) (d (if (f64< a b) b a)))
+        (if (f64> (gap z1 (f64-vec-make 16 0.0) 0 0.0) 4.0) 100.0 (ladder-run p (sc/schedout-state o) g k drive (cdr xl) (cdr xr) (if (f64< d worst) worst d))))))
+  ;; Cutoff, resonance and drive, with states at both ends and beyond, and input of the given size. The left side starts from the negated states.
+  (def- ladder ((hz f64) (k f64) (drive f64) (size f64) (sts (list f64)) (tol f64)) -> bool
+    (let* ((p (fx/zdf-ladder-program t)) (w (f64/ (f64* 3.141592653589793 hz) 48000.0)) (tn (f64/ (mp/sin w) (mp/cos w))) (st (setp p (start p 48000) (list (cons 0 hz) (cons 1 k) (cons 2 drive) (cons 3 0.6)))) (l (noise-list 60 size 17 nil)))
+      (f64< (ladder-run p (pokes (pokes st 1 sts) 0 (negated sts)) (f64/ tn (f64+ 1.0 tn)) k drive (car l) (car (noise-list 60 size (cdr l) nil)) 0.0) tol)))
+  (def- negated ((xs (list f64))) -> (list f64) (if (null xs) nil (cons (f64* -0.75 (car xs)) (negated (cdr xs)))))
+  (def- pokes ((st sc/SchedState) (i i64) (xs (list f64))) -> sc/SchedState (if (null xs) st (pokes (poke st "zdf_st" i (list (car xs))) (fx+ i 4) (cdr xs))))
+  (def t-ladder () -> bool
+    (and (ladder 1200.0 1.5 1.0 1.0 (list 0.0 0.0 0.0 0.0) 0.00001) (ladder 300.0 1.0 2.5 1.0 (list 4.0 -4.0 3.5 -3.5) 0.00001) (ladder 9000.0 3.85 0.5 3.5 (list 0.5 -0.5 0.25 0.125) 0.00001)
+         (ladder 18000.0 0.0 1.5 3.9 (list 4.0 -4.0 4.0 -4.0) 0.00001) (ladder 18000.0 0.5 0.75 3.9 (list -4.0 4.0 -4.0 4.0) 0.00001))))

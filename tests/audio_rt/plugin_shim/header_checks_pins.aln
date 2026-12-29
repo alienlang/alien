@@ -1,0 +1,142 @@
+;;; Shared helpers for header_checks.aln.
+(module plugin_shim.header_checks_pins
+  (export auv3-pins check-admitted check-kernels check-platform check-source check-table-order clap-pins inline-pins wasapi-pins)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool clang-header-type))
+  (import bridges.c_header_layout :as dwarf)
+  (import bridges.core_header_pins :as pins)
+  (import plugin_shim.layout :as ly)
+  (import plugin_shim.header_checks_build :only (c-flags vtable-symbols))
+
+  ;; The AUv3 lifecycle and gate functions the driver calls in the header object.
+  (def inline-pins () -> (list str)
+    (list "adsp_auv3_adapter_init: int (struct adsp_auv3_adapter *, const struct adsp_kernel_vtable *, const struct adsp_plugin_desc *, uint64_t)"
+          "adsp_auv3_adapter_allocate: int (struct adsp_auv3_adapter *, uint32_t, uint32_t)"
+          "adsp_auv3_adapter_deallocate: void (struct adsp_auv3_adapter *)"
+          "adsp_auv3_adapter_destroy: void (struct adsp_auv3_adapter *)"
+          "adsp_gate_try_enter: enum adsp_gate_decision (struct adsp_gate *, int *)"
+          "adsp_gate_exit: void (struct adsp_gate *)"
+          "ADSP_OK = 0" "ADSP_ERR_ARG = -2" "ADSP_ERR_FULL = -3" "ADSP_ABI_VERSION_V1 = 1u" "ADSP_PARAM_NONE = UINT32_MAX"
+          "ADSP_PITCH_DT_NORM = 1u" "ADSP_AU_ERR_PARAM = (-50)"))
+
+  ;; The CLAP names and version that the driver asks the plugin for, as a host built against the real CLAP does.
+  (def clap-pins () -> (list str)
+    (append (map-pairs (lambda ((row (pair str str))) -> str (cat (car row) " = \"" (cdr row) "\"")) (ly/clap-ids))
+            (list "CLAP_VERSION_MAJOR = 1u" "CLAP_VERSION_MINOR = 2u" "CLAP_VERSION_REV = 0u" "CLAP_CORE_EVENT_SPACE_ID = 0u")))
+
+  ;; Render every pair of `rows`.
+  (def- map-pairs ((f (fn ((pair str str)) str)) (rows (list (pair str str)))) -> (list str)
+    (if (null rows) nil (cons (f (car rows)) (map-pairs f (cdr rows)))))
+
+  ;; The AUv3 render bridge.
+  (def auv3-pins () -> (list str)
+    (list "adsp_auv3_clamp_event_time: uint32_t (int64_t, uint32_t, uint32_t, int64_t)"
+          "adsp_auv3_render_c: int32_t (struct adsp_auv3_adapter *, int64_t, uint32_t, const struct adsp_au_render_event *, const struct adsp_au_buffer_list *, struct adsp_au_buffer_list *)"
+          "adsp_auv3_render_c_locked: int32_t (struct adsp_auv3_adapter *, struct adsp_auv3_active_ctx *, int64_t, uint32_t, const struct adsp_au_render_event *, const struct adsp_au_buffer_list *, struct adsp_au_buffer_list *)"
+          "adsp_auv3_render_ctx_c: int32_t (struct adsp_auv3_adapter *, struct adsp_auv3_active_ctx *, int64_t, uint32_t, const struct adsp_au_render_event *, int, const struct adsp_au_buffer_list *, struct adsp_au_buffer_list *)"
+          "adsp_auv3_set_param_offthread: int (struct adsp_auv3_adapter *, uint32_t, double)"
+          "adsp_auv3_get_param: int (const struct adsp_auv3_adapter *, uint32_t, double *)"
+          "ADSP_AU_OK = 0" "ADSP_AU_EV_PARAM = 1u" "ADSP_AU_EV_MIDI = 8u"))
+
+  ;; The WASAPI shim.
+  (def wasapi-pins () -> (list str)
+    (list "adsp_wasapi_init: int (struct adsp_wasapi_shim *, const struct adsp_kernel_vtable *, struct adsp_wasapi_audio_client *, struct adsp_wasapi_render_client *, struct adsp_wasapi_audio_client *, struct adsp_wasapi_capture_client *, uint32_t, uint32_t, uint64_t)"
+          "adsp_wasapi_start: int (struct adsp_wasapi_shim *, uint32_t)"
+          "adsp_wasapi_pump_once: int32_t (struct adsp_wasapi_shim *)"
+          "adsp_wasapi_stop: int (struct adsp_wasapi_shim *)"
+          "adsp_wasapi_destroy: void (struct adsp_wasapi_shim *)"
+          "ADSP_WASAPI_SHARE_SHARED = 0u" "ADSP_WASAPI_SHARE_EXCLUSIVE = 1u" "ADSP_WASAPI_S_OK = 0"
+          "ADSP_WASAPI_S_EMPTY = 1" "ADSP_WASAPI_E_FAIL = (-2147467259)" "ADSP_WASAPI_FLAG_DATA_DISCONTINUITY = (1u << 0)"
+          "ADSP_WASAPI_FLAG_SILENT = (1u << 1)"))
+
+  ;; Compile one C source with debug info and check its pins there.
+  (def check-source ((clang str) (root str) (tmp str) (target str) (src str) (facts (list str))) -> bool (!io !exec)
+    (let ((flags (c-flags root tmp)) (obj (sh/path-join tmp (cat (sh/basename src) ".debug.o"))))
+      (dwarf/compile-object clang src obj flags)
+      (pins/check-pins clang src obj flags target (list facts))))
+
+  ;; A kernel's emitted functions must have the types of the vtable slots that point to them.
+  (def check-kernels ((clang str) (root str) (tmp str) (target str) (names (list str))) -> bool (!io !exec)
+    (or (null names)
+        (and (check-source clang root tmp target (sh/path-join tmp (cat (car names) ".c"))
+                           (pins/kernel-function-pins (car names) (pins/kernel-slots)))
+             (check-kernels clang root tmp target (cdr names)))))
+
+  ;; One relocated table word: its section, byte offset, relocation type, and the function it holds with any addend.
+  (type table-word (tuple str i64 str str))
+
+  ;; The words that hold a kernel function, in readelf's order, which is by offset within each section.
+  (def- table-words ((lines (list str)) (section str) (acc (list table-word))) -> (list table-word)
+    (if (null lines) (reverse acc)
+      (let ((words (s/split-ws (car lines))))
+        (cond ((s/starts-with (car lines) "Relocation section '")
+               (table-words (cdr lines) (nth 1 (s/split-char (car lines) "'")) acc))
+              ((and (fx>= (len words) 5) (not (null (member (nth 4 words) (vtable-symbols)))))
+               (table-words (cdr lines) section
+                 (cons (vec section (hex-offset (car words)) (nth 2 words)
+                            (string-join (cdr (cdr (cdr (cdr words)))) " "))
+                       acc)))
+              (t (table-words (cdr lines) section acc))))))
+
+  ;; Read readelf's bare hexadecimal offset.
+  (def- hex-offset ((digits str)) -> i64
+    (let ((n (dwarf/macro-value (map "offset" (cat "0x" digits)) "offset")))
+      (if (fixnump n) n (error (cat "relocation offset out of range: " digits)))))
+
+  ;; The first word that isn't where C's array of vtables would have it, or "". Word `i` must hold function `i`, 8 bytes
+  ;; after the one before, in one section, as the same kind of absolute 64-bit address.
+  (def- table-drift ((words (list table-word)) (want (list str)) (first table-word) (i i64)) -> str
+    (cond ((and (null words) (null want)) "")
+          ((null words) (cat "missing " (car want)))
+          ((null want) (cat "unexpected " (at (car words) 3)))
+          ((equal (car words) (vec (at first 0) (fx+ (at first 1) (fx* i 8)) (at first 2) (cat (car want) " + 0")))
+           (table-drift (cdr words) (cdr want) first (fx+ i 1)))
+          (t (cat (str (car words)) " where " (car want) " belongs at word " (str i)))))
+
+  ;; Drift of a whole table.
+  (def- tables-drift ((words (list table-word))) -> str
+    (if (null words) "no kernel functions" (table-drift words (vtable-symbols) (car words) 0)))
+
+  ;; Copy the table with word `i` replaced by what `f` makes of it, to plant one fault.
+  (def- plant ((words (list table-word)) (i i64) (f (fn (table-word) table-word))) -> (list table-word)
+    (cond ((null words) nil)
+          ((fx= i 0) (cons (f (car words)) (cdr words)))
+          (t (cons (car words) (plant (cdr words) (fx- i 1) f)))))
+
+  ;; Read the kernel functions the plugin's tables point to from its relocations: names, section and distances. A word in
+  ;; another section, a shifted one, a swapped one and an addend are then planted, and each has to be noticed.
+  (def check-table-order ((obj str)) -> bool (!io !exec)
+    (if-some (readelf (find-tool "readelf"))
+      (let* ((r (pins/readelf-c readelf (list "-rW" obj))) (words (table-words (s/split-lines (at r 1)) "" nil))
+             (drift (if (fx= (at r 0) 0) (tables-drift words) (at r 2)))
+             (missed (lambda ((i i64) (f (fn (table-word) table-word))) -> bool (equal (tables-drift (plant words i f)) ""))))
+        (cond ((not (equal drift "")) (print-err (cat "[FAIL] CLAP plugin vtables: " drift "\n" (at r 1))) nil)
+              ((or (funcall missed 20 (lambda ((w table-word)) -> table-word (vec ".data" (at w 1) (at w 2) (at w 3))))
+                   (funcall missed 20 (lambda ((w table-word)) -> table-word (vec (at w 0) (fx+ (at w 1) 8) (at w 2) (at w 3))))
+                   (funcall missed 20 (lambda ((w table-word)) -> table-word (vec (at w 0) (at w 1) (at w 2) (at (nth 21 words) 3))))
+                   (funcall missed 20 (lambda ((w table-word)) -> table-word (vec (at w 0) (at w 1) (at w 2) (cat (at w 3) "8")))))
+               (print-err "[FAIL] CLAP plugin vtables: a planted table fault went unnoticed") nil)
+              (t (print (cat "[OK] plugin_shim_test (CLAP plugin vtables: 3 kernels, 18 slots each, in struct order at 8-byte steps of "
+                             (at (car words) 0) ")")) t)))
+      (progn (print "[SKIP] plugin_shim_test (CLAP plugin vtable order): readelf not found") t)))
+
+  ;; The driver compares the gate's decision with 0.
+  (def check-admitted ((headers str)) -> bool (!io !exec)
+    (or (equal (dwarf/enumerator-value (dwarf/read-layouts headers) "ADSP_GATE_ADMITTED") 0)
+        (progn (print-err "[FAIL] plugin_shim_test: ADSP_GATE_ADMITTED isn't 0") nil)))
+
+  ;; Platform facts behind the driver's 8-byte pointers and thread handles, and its literal dlopen mode of 2. On Linux
+  ;; RTLD_NOW is 2 and RTLD_LOCAL is 0. Both are bit flags, so they combine with a bitwise or.
+  (def check-platform ((clang str)) -> bool (!io !exec)
+    (let* ((flags (list "-std=c11" "-D_POSIX_C_SOURCE=200809L" "-include" "pthread.h" "-include" "dlfcn.h"))
+           (macros (dwarf/read-defines clang "/dev/null" "" flags))
+           (mode (pins/flags-or (pins/macro-flags macros "RTLD_NOW") (pins/macro-flags macros "RTLD_LOCAL")))
+           (ast (sh/exec-cmd (cons clang (append flags (list "-x" "c" "-fsyntax-only" "-Xclang" "-ast-dump" "/dev/null"))) ""))
+           (thread (clang-header-type (s/split-lines (at ast 1)) "TypedefDecl " "pthread_t")))
+      (cond ((not (and (= (dwarf/macro-value macros "__SIZEOF_POINTER__") 8) (= (dwarf/macro-value macros "__SIZEOF_LONG__") 8)))
+             (print-err "[FAIL] plugin_shim_test: the host isn't LP64") nil)
+            ((not (equal thread "unsigned long"))
+             (print-err (cat "[FAIL] plugin_shim_test: pthread_t is " thread ", want unsigned long")) nil)
+            ((not (= mode 2)) (print-err (cat "[FAIL] plugin_shim_test: RTLD_NOW | RTLD_LOCAL is " (str mode))) nil)
+            (t (print "[OK] plugin_shim_test (LP64, pthread_t is unsigned long, RTLD_NOW | RTLD_LOCAL is 2)") t)))))
