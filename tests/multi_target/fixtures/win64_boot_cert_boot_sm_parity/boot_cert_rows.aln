@@ -1,0 +1,30 @@
+;;; Print the pinned reference values, the named pins and each line of the emitted Lean certificate.
+;;; These rows pin the emitted Lean text and the literal digests; they do not compute any hash again.
+(import observe :as o)
+(import os.boot_cert :as cert)
+(import str :as s)
+
+;; Print each reference value under its one-based position.
+(def- digest-rows ((xs (list str)) (i i64)) -> any !io
+  (if (null xs) nil
+    (progn (print (cat (o/tag "digest" (list i)) "=" (car xs))) (digest-rows (cdr xs) (fx+ i 1)))))
+
+;; Print the fields of each named pin in order.
+(def- named-rows ((xs (list (list str))) (i i64)) -> any !io
+  (if (null xs) nil
+    (progn (print (cat (o/tag "named" (list i)) "=" (string-join (car xs) "|"))) (named-rows (cdr xs) (fx+ i 1)))))
+
+;; Print each line of the certificate, so a missing or extra line end moves the later rows.
+(def- lean-rows ((xs (list str)) (i i64)) -> any !io
+  (if (null xs) nil
+    (progn (print (cat (o/tag "lean" (list i)) "=" (car xs))) (lean-rows (cdr xs) (fx+ i 1)))))
+
+;; Print the list lengths, the values and the certificate, then an explicit last line.
+(def xa-cli-main () -> i64 !io
+  (let ((text (cert/os-boot-cert-emit-lean)))
+    (print (o/row "sizes" (list (length (cert/os-boot-cert-digests)) (length (cert/os-boot-cert-named)) (len text))))
+    (digest-rows (cert/os-boot-cert-digests) 1)
+    (named-rows (cert/os-boot-cert-named) 1)
+    (lean-rows (s/split-str text "\n") 1)
+    (print "complete")
+    0))

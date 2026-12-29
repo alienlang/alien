@@ -1,0 +1,25 @@
+(module observe
+  (export row each span pick tag)
+
+  ;; Join a row name and its indices so each grid cell has its own label.
+  (def tag ((name str) (ixs (list i64))) -> str
+    (if (null ixs) name (tag (cat name ":" (str (car ixs))) (cdr ixs))))
+
+  ;; Render the values of one row in evaluation order.
+  (def- joined ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) ",") (joined (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; One transcript line for a label and its results.
+  (def row ((name str) (xs (list i64))) -> str (cat name "=" (joined xs nil)))
+
+  ;; Results of f for each integer from lo to hi, both included.
+  (def span ((lo i64) (hi i64) (f (fn (i64) i64))) -> (list i64)
+    (if (fx> lo hi) nil (cons (funcall f lo) (span (fx+ lo 1) hi f))))
+
+  ;; Results of f for each listed integer.
+  (def pick ((xs (list i64)) (f (fn (i64) i64))) -> (list i64)
+    (if (null xs) nil (cons (funcall f (car xs)) (pick (cdr xs) f))))
+
+  ;; Call an emitter once for each integer from lo to hi, both included.
+  (def each ((lo i64) (hi i64) (f (fn (i64) any !io))) -> any !io
+    (if (fx> lo hi) nil (progn (funcall f lo) (each (fx+ lo 1) hi f)))))
