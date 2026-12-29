@@ -640,7 +640,10 @@
     (check-stft e dt 40 20 10 "rectangular" nil)
     (check-stft-gain e dt "hann" 1.5)
     (check-stft-gain e dt "hamming" 1.5896)
-    (check-stft-gain e dt "rect" 4.0)))
+    (check-stft-gain e dt "rect" 4.0)
+    ;; A signal of exactly n_fft samples with center 0 must give exactly one frame.
+    (check (equal (rt/tensorslot-shape (car (run-all e "STFT_1D" (list (h (zeros e dt (list 16))) "16" "8" "rect" "0")))) (list 1 9))
+      "STFT single frame edge")))
 
 ;; Runs one group of checks against a fresh runtime state, whose tensor table is finite.
 (def- group ((reg rt/VerbRegistry) (label str) (f (fn (Env) any (!ffi !dyn)))) -> any (!io !ffi !dyn)
