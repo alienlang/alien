@@ -42,9 +42,8 @@
            (oom (and linux (null san)))
            (ios (sh/path-join root "ext/touch/ios"))
            (protocol (cat bin "-protocol.o"))
-           (objects (append (list obj (mock-lib-obj root wd)) (ensure-core-leaves root wd t)))
-           (sources (prefix-paths root (cons "tests/touch/touch_test_abi.c"
-                       (cons "ext/touch/ios/am_ios_reconciler.c" (mock-host-srcs)))))
+           (objects (append (host-objs root wd t) (list obj (mock-lib-obj root wd)) (ensure-core-leaves root wd t)))
+           (sources (prefix-paths root (cons "tests/touch/touch_test_abi.c" (mock-host-srcs))))
            (driver (cat bin ".aln")) (drv (cat bin ".o")))
       (write-file driver (cat "(import ios_receipt_cases :as rc)\n"
         (if oom "(import ios_oom :as oom)\n(def main () -> i64 (!io !ffi) (if (= (len (sys-argv)) 1) (rc/run) (oom/run)))\n"

@@ -1,54 +1,49 @@
-;;; Gesture wire parity program over the real reconciler sources, with its mutants and execution checks.
+;;; Gesture wire parity program over the real iOS host, with its mutants and execution checks.
 
 (module uikit_fix_b.gesture_wire
   (import sh :as sh)
   (import str :as s)
+  (import ios_leaf_s_common :only (host-variant host-objs))
   (import uikit_fix_b.mock_mutants :only (mutant-run-raw mutant-killed-p))
   (export gesture-wire-check)
 
-  ;; am_ios_reconciler_events.h mutants of am_ios_host_send_gesture and send_pan (label, killing check id, old, new).
+  ;; am_ios_host.als mutants of am_ios_host_send_gesture and send_pan (label, killing check id, old, new).
   (def gesture-wire-mutants () -> (list (vec str))
-    (list (vec "send_gesture a1 / a2 order" "321" "a[0], a[1], a[2], a[3], NULL" "a[0], a[2], a[1], a[3], NULL")
-          (vec "send_gesture a4" "321" "a[0], a[1], a[2], a[3], NULL" "a[0], a[1], a[2], 0, NULL")
-          (vec "send_gesture velocity" "327" "a[0], a[1], a[2], a[3], NULL" "a[0], INT64_C(1) << 32 | (uint32_t)a[1], a[2], a[3], NULL")
-          (vec "send_pan velocity" "321" "INT64_C(1) << 32 | " "")
-          (vec "send_gesture refresh admitted" "320" "1U << AM_EV_REFRESH |" "0U |")
-          (vec "send_gesture double tap admitted" "320" " | 1U << AM_EV_DOUBLE_TAP;" ";")
-          (vec "send_gesture scroll refused" "320" "const uint32_t evs = 1U << AM_EV_TAP |"
-               "const uint32_t evs = 1U << AM_EV_SCROLL | 1U << AM_EV_TAP |")
-          (vec "send_gesture event bound" "324" "ev > AM_EV_KIND_MAX_UI || !((evs >> ev) & 1U)"
-               "!((evs >> (ev & 31)) & 1U)")))
+    (list (vec "send_gesture a1 / a2 order" "321" "(ptr-load-i32 a 1) (ptr-load-i32 a 2)" "(ptr-load-i32 a 2) (ptr-load-i32 a 1)")
+          (vec "send_gesture a4" "321" "(ptr-load-i32 a 3) 0 0)" "0 0 0)")
+          (vec "send_gesture velocity" "327" "(ptr-load-i32 a 1)" "(bit-or 4294967296 (call-leaf as-u32 (ptr-load-i32 a 1)))")
+          (vec "send_pan velocity" "321" "(bit-or 4294967296 (bit-or" "(bit-or 0 (bit-or")
+          (vec "send_gesture refresh admitted" "320" "(shr 235532 ev)" "(shr 231436 ev)")
+          (vec "send_gesture double tap admitted" "320" "(shr 235532 ev)" "(shr 104460 ev)")
+          (vec "send_gesture scroll refused" "320" "(shr 235532 ev)" "(shr 235596 ev)")
+          (vec "send_gesture event bound" "324" "(> ev 18) (= (bit-and (shr 235532 ev) 1) 0)" "(= (bit-and (shr 235532 (bit-and ev 31)) 1) 0)")))
 
-  ;; Rename only the reconciler's AMEV consumer; the linked Alien driver records the actual bytes.
-  (def- gesture-wire-run ((cc str) (exe str) (src str) (flags (list str)) (inc (list str)) (objs (list str)))
-    -> (list any) !exec
-    (let ((cr (sh/exec-cmd (append (list cc "-std=c11" "-Dam_app_step=touch_wire_step")
-                                   flags inc (list src) objs (list "-lpthread" "-lm" "-o" exe)) "")))
+  ;; Compile host source `text` with its AMEV consumer renamed, so the linked Alien driver records the actual bytes.
+  (def- wire-host ((root str) (stem str) (text str)) -> str (!fs !exec)
+    (host-variant root stem (s/replace-all text "\"am_app_step\"" "\"touch_wire_step\"")))
+  (def- gesture-wire-run ((cc str) (exe str) (flags (list str)) (host str) (objs (list str))) -> (list any) !exec
+    (let ((cr (sh/exec-cmd (append (list cc) flags (list host) objs (list "-lpthread" "-lm" "-o" exe)) "")))
       (if (= (at cr 0) 0) (mutant-run-raw (list exe)) (list 0 "" (at cr 2)))))
 
-  ;; Run each gesture-wire-mutants rewrite of events.h `ev` (beside a copy of am_ios_reconciler.c, which includes it
-  ;; from its own directory); returns the number of surviving, unbuildable or misattributed mutants.
-  (def gesture-wire-mutant-loop ((cc str) (wd str) (inc (list str)) (objs (list str)) (rec str) (ev str)
-                                 (xs (list (vec str))) (i i64) (bad i64)) -> i64 (!io !fs !exec)
+  ;; Run each gesture-wire-mutants rewrite of am_ios_host.als `text`; returns the number of surviving, unbuildable or
+  ;; misattributed mutants.
+  (def gesture-wire-mutant-loop ((cc str) (root str) (wd str) (objs (list str)) (text str) (xs (list (vec str))) (i i64) (bad i64))
+    -> i64 (!io !fs !exec)
     (if (null xs) bad
       (let* ((sp (car xs))
              (old (at sp 2))
-             (dir (sh/path-join wd (cat "gesture_wire_mut_" (str i))))
+             (stem (sh/path-join wd (cat "gesture_wire_mut_" (str i))))
              (id (or (s/parse-pos-int (at sp 1)) -1))
-             (a (s/index-of ev old))
-             (once (and (>= a 0) (= a (s/last-index-of ev old))))
-             (_d (sh/mkdir-p dir))
-             (_r (write-file (sh/path-join dir "am_ios_reconciler.c") rec))
-             (_e (write-file (sh/path-join dir "am_ios_reconciler_events.h") (s/replace-all ev old (at sp 3))))
-             (rr (gesture-wire-run cc (sh/path-join dir "wire") (sh/path-join dir "am_ios_reconciler.c")
-                                  (list "-O1" "-w") inc objs))
+             (a (s/index-of text old))
+             (once (and (>= a 0) (= a (s/last-index-of text old))))
+             (rr (gesture-wire-run cc stem nil (wire-host root stem (s/replace-all text old (at sp 3))) objs))
              (ok (and once (mutant-killed-p (at rr 0) (at rr 1) (at rr 2) id))))
         (if ok
           (print (cat "[OK] test_ios_leaf_s gesture wire mutant killed: " (at sp 0) " (UIKIT PARITY FAIL "
                       (str id) ")"))
           (print-err (cat "[FAIL] gesture wire mutant survived, failed to build or missed " (str id) ": " (at sp 0)
                           " (exit " (str (at rr 0)) ", stdout " (at rr 1) ")\n" (at rr 2))))
-        (gesture-wire-mutant-loop cc wd inc objs rec ev (cdr xs) (+ i 1) (if ok bad (+ bad 1))))))
+        (gesture-wire-mutant-loop cc root wd objs text (cdr xs) (+ i 1) (if ok bad (+ bad 1))))))
 
   ;; Gesture wire parity: build the core + mock objects once (`cc -r`), run the program (under ASan/UBSan when `san`),
   ;; then its am_ios_host_send_gesture mutants; 0 ok, -1 fail.
@@ -57,24 +52,22 @@
     (let* ((ios (sh/path-join root "ext/touch/ios"))
            (inc (list (cat "-I" ios) (cat "-I" (sh/path-join root "ext/touch/core"))))
            (core (sh/path-join wd "gesture_wire_core.o"))
-           (rec (sh/path-join ios "am_ios_reconciler.c"))
+           (text (read-file (sh/path-join ios "am_ios_host.als")))
            (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-r" "-nostdlib" "-DAM_TEST_WITH_IOS"
                                          "-ffunction-sections" "-fdata-sections"
                                          (sh/path-join root "tests/touch/touch_test_abi.c"))
                                    inc srcs (list "-o" core)) ""))
            (strip (if (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin")
                     "-Wl,-dead_strip" "-Wl,--gc-sections"))
-           (objs (cons strip (cons core leaves)))
-           (fl (append (list "-O2" "-Wall" "-Wextra" "-Werror")
-                       (if san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") nil)))
-           (rr (if (= (at cr 0) 0) (gesture-wire-run cc (sh/path-join wd "gesture_wire") rec fl inc objs)
+           (objs (append (list strip core) (cdr (host-objs root wd t)) leaves))
+           (fl (if san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") nil))
+           (exe (sh/path-join wd "gesture_wire"))
+           (rr (if (= (at cr 0) 0) (gesture-wire-run cc exe fl (wire-host root exe text) objs)
                  (list 1 "" (at cr 2)))))
       (cond
         ((not (and (= (at rr 0) 0) (equal (at rr 1) "[PASS] gesture wire parity\n")))
          (progn (print-err (cat "[FAIL] gesture wire parity (exit " (str (at rr 0)) "):\n" (at rr 1) (at rr 2))) -1))
-        ((not (= 0 (gesture-wire-mutant-loop cc wd inc objs (read-file rec)
-                                             (read-file (sh/path-join ios "am_ios_reconciler_events.h"))
-                                             (gesture-wire-mutants) 0 0)))
+        ((not (= 0 (gesture-wire-mutant-loop cc root wd objs text (gesture-wire-mutants) 0 0)))
          -1)
         (t (progn (print (cat "[OK] test_ios_leaf_s gesture wire parity: am_ios_host_send_gesture == the removed"
                               " touchFired sends (7 events)" (if san " [ASan+UBSan]" "")))

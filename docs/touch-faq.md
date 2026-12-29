@@ -30,7 +30,7 @@ For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production
 AlienTouch renders **real native platform views** on both mobile operating systems rather than re-implementing widgets on a custom GPU canvas:
 
 - **iOS ([`ext/touch/ios/`](../ext/touch/ios/)):**
-  [`am_ios_reconciler.c`](../ext/touch/ios/am_ios_reconciler.c) validates binary `AMBP v1` patches and
+  [`am_ios_host.als`](../ext/touch/ios/am_ios_host.als) validates binary `AMBP v1` patches and
   drives the UIKit host, written in Typed Alien-S ([`ios/host/`](../ext/touch/ios/host/)), which mounts native `UIKit` controls
   (`UIScrollView`, `UILabel`, `UIButton`, `UITextField`, `UISwitch`, `UIImageView`, and native
   `UISheetPresentationController` sheets) with `CATransaction` batching and Core Animation compositing.

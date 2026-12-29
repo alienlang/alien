@@ -2,8 +2,8 @@
  * ext/touch/core/am_aot_rt.h -- Phase 0 Frozen Uniform AmVal, Arena, VNode,
  * AmPatchEnvelope, AmAotVTable, and Public Runtime C ABI for AlienTouch.
  *
- * Shared verbatim by the C core, generated freestanding AOT C11 modules
- * (aot_c11.aln), iOS host (am_ios_reconciler.c), and Android JNI bridge
+ * Shared by the C core, generated freestanding AOT C11 modules
+ * (aot_c11.aln), Typed Alien-S iOS host, and Android JNI bridge
  * (am_jni_bridge.c). Zero libc stdio/stdlib dependency.
  */
 #ifndef ALIEN_TOUCH_AOT_RT_H

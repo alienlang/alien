@@ -16,6 +16,7 @@
 ;;; - A part that is still a stub logs `UIKit host stub`. The probe of a finished part must not print that.
 
 (import touch.layout_build :as layout-build)
+(import touch.ios_build :as ib)
 (import sh :as sh)
 (import str :as s)
 (import faults.chrome_present_faults :as part-c)
@@ -44,7 +45,7 @@
     "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_vm_leaf_s.als"
     "ext/touch/core/am_runtime_leaf_s.als" "ext/touch/core/am_rt_leaf_s.als" "ext/touch/core/am_ambp_stream.als"))
 (def- engine () -> (list str)
-  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c" "ext/touch/ios/am_ios_reconciler.c"))
+  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
 
 ;; One object of each kind, by its output path. The double replaces the C function that takes an event of a hosted view.
 (def- leaf ((tmp str) (flags (list str)) (file str)) -> str !exec
@@ -61,13 +62,21 @@
 (def- all-c ((cc str) (tmp str) (fs (list str))) -> (list str) !exec
   (if (null fs) nil (cons (c-object cc tmp (car fs)) (all-c cc tmp (cdr fs)))))
 
+;; Preserve the double's native-event interposition in the Typed Alien-S reconciler, with the dev object beside it.
+(def- reconciler-objects ((tmp str)) -> (list str) (!exec !fs !fs-ro)
+  (let* ((target (list "--target" "x86-64-linux")) (objs (ib/build-host "build/alien" "." target tmp ".o" t))
+         (src (cat tmp "/reconciler.als")))
+    (write-file src (s/replace-all (read-file "ext/touch/ios/am_ios_host.als") "am_ios_host_send_native_event" "c_send_native"))
+    (command (ib/host-argv "build/alien" src target (car objs)))
+    objs))
+
 ;; The double's data, whose lock comes from the C library, needs the host's compiler.
 (def- data-leaf ((tmp str) (file str)) -> str !exec
   (let ((o (cat tmp "/" (base file) ".o")))
     (command (list "timeout" "60" "build/alien" "--alien-s" "--target" "x86-64-linux" "-O2" "--allow-static-mut" "--allow-extern-c" "--file" file "--out-obj" o)) o))
 
 ;; Builds what all probes share and returns the object files.
-(def- build-shared ((cc str) (tmp str)) -> (list str) !exec
+(def- build-shared ((cc str) (tmp str)) -> (list str) (!exec !fs !fs-ro)
   (let ((double (cat tmp "/double.o")))
     (alien (list "--caps" "ffi,io" "--lib-dir" "lib" "-O2" "--file" (cat (test-dir) "/host_double.aln") "--out-obj" double))
     (append (list double (data-leaf tmp (cat (test-dir) "/double_data.als"))
@@ -75,7 +84,7 @@
               (leaf tmp (list "--allow-extern-c") "ext/touch/ios/sdk/sdk_symbols.als")
               (leaf tmp (list "--allow-fp-simd" "--verify-ir") "ext/touch/core/am_anim_abi.als")
               (leaf tmp (list "--allow-fp-simd" "--verify-ir") "ext/touch/ios/am_uikit_leaf_s.aln"))
-      (append (all-leaves tmp (leaves)) (all-c cc tmp (engine))))))
+      (append (reconciler-objects tmp) (all-leaves tmp (leaves)) (all-c cc tmp (engine))))))
 
 ;; Quoted names after `marker` in a source, in order.
 (def- names-after ((text str) (marker str)) -> (list str)
@@ -266,7 +275,10 @@
     (vec "base_probe" "host_state.als" "(if (= fresh 0) (return 0))" "(if (<= fresh 0) (return 0))")))
 
 ;; Part A, the view tree.
-(def- tree-faults () -> (list (vec str))
+(def- tree-faults () -> (list (vec str)) (append (tree-faults-1) (tree-faults-2)))
+
+;; Preserve the ordered tree fault rows in two bounded pure chunks.
+(def- tree-faults-1 () -> (list (vec str))
   (list
     (vec "tree_probe" "host_tree.als" "(if (or (= id 0) (not (ptr-null? (call-leaf find-node s id)))) (return -1))\n  (if (!= (call-leaf registry-reserve" "(if (= id 0) (return -1))\n  (if (!= (call-leaf registry-reserve")
     (vec "tree_probe" "host_table.als" " isUserInteractionEnabled " " userInteractionEnabled ")
@@ -345,7 +357,11 @@
     (vec "tree_probe" "host_frame.als" "(ptr-load-f64 g 3))) 0)\n          (call-leaf send-f2 view (field-get Host set_center" "(ptr-load-f64 g 3))) 2)\n          (call-leaf send-f2 view (field-get Host set_center")
     (vec "tree_probe" "host_frame.als" "(!= (field-get Node hosted n) 0)) (call-leaf frame-hosted n))" "(!= (field-get Node hosted n) 0)) (call-leaf tree-has n))")
     (vec "tree_probe" "host_frame.als" "          (field-put! Node framed n 1)\n" "")
-    (vec "tree_probe" "host_frame.als" "      (c_release body)\n" "")
+    (vec "tree_probe" "host_frame.als" "      (c_release body)\n" "")))
+
+;; Finish the same fault rows in source order.
+(def- tree-faults-2 () -> (list (vec str))
+  (list
     (vec "tree_probe" "host_frame.als" "(l_z_place zp i -1 0 (if (= by_z 0) count 0))" "(l_z_place zp i -1 0 0)")
     (vec "tree_probe" "host_frame.als" "(while (< j count)\n            (if" "(while (< j 0)\n            (if")
     (vec "tree_probe" "host_frame.als" "((!= after 0) (call-leaf send-2 parent (field-get Host insert_subview_below_subview s) view after))" "((!= after 0) (call-leaf send-2 parent (field-get Host insert_subview_above_subview s) view after))")

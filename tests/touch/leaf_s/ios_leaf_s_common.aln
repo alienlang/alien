@@ -4,8 +4,9 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
+  (import touch.ios_build :as ib)
   (export find-root-up find-tool expected-leaf-names ios-targets host-target probe-san ensure-core-leaves
-          mock-lib-obj mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets leaf-mutant-loop
+          mock-lib-obj host-objs host-variant mock-host-srcs prefix-paths c-span c-fn-body proto-lines leaf-targets audit-targets audit-a64-disasm leaf-mutant-loop
           run-raw check-elf-hi-bit-reject dead-strip-flag)
 
   ;; Walk upward from `dir` looking for `lib/touch/am_ios_leaf_s.aln`.
@@ -49,7 +50,7 @@
             (vec "aarch64-apple-ios-sim" ios 1 16777228))))
 
   ;; Audit AArch64 disassembly of `obj` for 0 x18/w18/x28/w28 register touches; returns 0 ok, 1 skip, -1 fail.
-  (def- audit-a64-disasm ((obj str) (label str)) -> i64 (!io !exec !fs-ro)
+  (def audit-a64-disasm ((obj str) (label str)) -> i64 (!io !exec !fs-ro)
     (if-some (aod (oa/find-a64-objdump))
       (let* ((ra (sh/exec-cmd (list aod "-d" obj) ""))
              (oa (at ra 1))
@@ -125,7 +126,18 @@
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] mock UIKit library build:\n" (at r 1) (at r 2))) nil)))
       o))
 
-  ;; The am_app_* runtime sources that am_ios_reconciler.c needs; callers add (or include) that file.
+  ;; The iOS host objects of am_ios_host.als for this machine, built into `wd`. Only dev links take am_ios_host_dev.o.
+  (def host-objs ((root str) (wd str) (dev bool)) -> (list str) !exec
+    (ib/build-host (sh/path-join root "build/alien") root (list "--target" (host-target)) wd "_host.o" dev))
+
+  ;; Compile the changed host source `text` as `stem`.o. A source that does not compile leaves no object to link.
+  (def host-variant ((root str) (stem str) (text str)) -> str (!fs !exec)
+    (let ((src (cat stem ".als")) (obj (cat stem ".o")))
+      (write-file src text)
+      (sh/exec-cmd (ib/host-argv (sh/path-join root "build/alien") src (list "--target" (host-target)) obj) "")
+      obj))
+
+  ;; The am_app_* runtime sources that the iOS host needs.
   (def mock-host-srcs () -> (list str)
     (list "ext/touch/core/am_reload.c"
           "ext/touch/core/am_runtime.c"))

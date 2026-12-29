@@ -1,0 +1,59 @@
+;;; Check the simulator's reads against a host made by the real Typed Alien-S constructor on Linux.
+
+(import sim_host :as h)
+
+(extern-c host-new "am_ios_host_create" ((mask u32) (ops c-ptr) (ctx c-ptr)) -> c-ptr)
+(extern-c host-free "am_ios_host_destroy" ((host c-ptr)) -> void)
+
+;; The probe only sends alienHost; its receiver holds the real pointer in its first word.
+(def- select-host ((name int)) -> int !ffi (if (equal (ffi-read-cstr name 16) "alienHost") 1 0))
+(export-c "layout_select_host" select-host ((name c-ptr)) -> c-ptr)
+
+;; Return the host only for the known selector.
+(def- reply-host ((receiver int) (selector int)) -> int !ffi
+  (if (= selector 1) (ffi-read-ptr receiver 0) 0))
+
+;; Supply the SDK's message dispatch pointer without loading an Objective-C runtime.
+(def- msg-send () -> int !ffi (ffi-callback reply-host ((receiver c-ptr) (selector c-ptr)) -> c-ptr))
+(export-c "layout_msg_send" msg-send () -> u64)
+
+;; A non-null opaque cookie, distinct from the owner thread and the receiver.
+(def- cookie () -> int 12345)
+
+;; The destroy path may reset the empty host; its ctx is still the cookie.
+(def- reset ((ctx int)) -> i64 (if (= ctx (cookie)) 0 -1))
+
+;; Refuse the operation if sim_host passes owner or any other value instead of ctx.
+(def- create ((ctx int) (id i64) (kind i64)) -> i64 (if (and (= ctx (cookie)) (= id 1) (= kind 2)) 0 -1))
+
+;; Required but unused callbacks only need to be non-null; destroy can call reset, and the probe calls create.
+(def- fill-required ((ops int) (reset-fn int) (i i64)) -> i64 !ffi
+  (if (= i 12) 0 (progn (ffi-write-ptr ops (* 8 i) reset-fn) (fill-required ops reset-fn (+ i 1)))))
+
+;; Pin both offsets independently of the simulator, then call its resolved create with its resolved ctx.
+(def- check-layout ((host int) (reset-fn int) (create-fn int)) -> i64 (!ffi !io)
+  (let ((receiver (ffi-alloc-buf 8)))
+    (ffi-write-ptr receiver 0 host)
+    (let* ((op (h/op receiver 1))
+           (ops-ok (and (= (ffi-read-ptr host 592) reset-fn) (= op create-fn)))
+           (ctx-ok (= (ffi-read-ptr host 752) (cookie)))
+           (rc (if ops-ok (call-c-fn (c-fn (c-ptr u32 u32) -> i32) op (h/ctx receiver) 1 2) -1)))
+      (ffi-free-buf receiver 8)
+      (cond ((not ops-ok) (print "[FAIL] real host ops are not at byte 592") 1)
+            ((not ctx-ok) (print "[FAIL] real host ctx is not at byte 752") 1)
+            ((not (= rc 0)) (print (cat "[FAIL] sim_host ctx: real host create_view returned " (str rc) ", expected 0")) 1)
+            (t (print "[OK] real host ops at 592, ctx at 752; sim_host create_view returned 0") 0)))))
+
+;; Let the production constructor populate Host, without writing any test values into its private layout.
+(def main () -> i64 (!ffi !io)
+  (let ((ops (ffi-alloc-buf 136)) (reset-fn (ffi-callback reset ((ctx c-ptr)) -> i32))
+        (create-fn (ffi-callback create ((ctx c-ptr) (id u32) (kind u32)) -> i32)))
+    (ffi-memset ops 0 136)
+    (fill-required ops reset-fn 0)
+    (ffi-write-ptr ops 8 create-fn)
+    (let ((host (host-new 0 ops (cookie))))
+      (ffi-free-buf ops 136)
+      (if (= host 0) (progn (print "[FAIL] am_ios_host_create returned null") 1)
+        (let ((rc (check-layout host reset-fn create-fn)))
+          (host-free host)
+          rc)))))

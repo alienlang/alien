@@ -3,9 +3,10 @@
 ;;; Targets: aarch64-apple-ios and aarch64-apple-ios-sim, both with --alien-s --hidden --verify-ir and -O2. The codec and
 ;;; value runtime take -Os (opt-flag in lib/touch/layout_build.aln). Only the FP am_uikit_leaf_s.aln and
 ;;; am_anim_abi.als add --allow-fp-simd, the integer-only leaves stay GPR-only.
+;;; The C-ABI am_ios_host.als and am_ios_host_dev.als instead use -Os --allow-extern-c, without --hidden.
 ;;; AlienTouchIosLeafS bundles the UIKit host of ios/host and the reconciler, UIKit projection and registry, native-service leaves and the opt-in TouchKit.
-;;; One archive serves every configuration. Reload, gesture tapes and the error label are in a member of their own, uikit_host_dev.o. Only
-;;; AMUIKitHost.m compiled for a debug build refers to it, so the linker leaves it out of a release.
+;;; One archive serves every configuration. Its separate am_ios_host_dev.o and uikit_host_dev.o members are extracted only by
+;;; debug API references. Do not use -all_load or -force_load on this shared archive in Release: that pulls in dev-only core imports.
 ;;; Its single staged header is standalone, with no core header dependency.
 ;;; AlienTouchCoreLeafS also defines the C APIs of am_primitives.h (am_prim_*) and am_layout_v2.h (am_varlist_*).
 ;;; AlienTouchCoreLeafS bundles am_core_s_*, am_anim_s_*, am_layout_s_*, am_rec_s_*, am_reload_s_*
@@ -17,6 +18,7 @@
 (import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
+(import touch.ios_build :as ib)
 
 ;; Return trimmed stdout of a command, or empty string on failure.
 (def- cmd-out ((argv (list (? str)))) -> str !exec
@@ -77,7 +79,8 @@
          (objs (cond ((not ios) leaves) ((or (null host) (null kit)) nil) (t (cons kit leaves)))))
     (if (null objs)
       1
-      (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (append (reverse objs) host)) "")))
+      (let ((r2 (sh/exec-cmd (append (list "libtool" "-static" "-o" lib-a) (append (reverse objs) host)
+                                       (if ios (ib/build-host alien-bin "." (list "--target" target "--minos" "17.0") sdir ".o" t) nil)) "")))
         (if (= (at r2 0) 0)
           0
           (progn (print-err (cat "build_leaf_xcframework: libtool failed for " stem " " slice-name ":\n" (at r2 2)))

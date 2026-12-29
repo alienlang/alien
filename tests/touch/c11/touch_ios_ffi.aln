@@ -1,5 +1,5 @@
 ;;; tests/touch/c11/touch_ios_ffi.aln -- Shared Pure-Alien FFI bindings for iOS
-;;; reconciler (am_ios_reconciler.c) and the mock UIKit under it (touch.ios_mock).
+;;; reconciler (am_ios_host.als) and the mock UIKit under it (touch.ios_mock).
 
 (module touch_ios_ffi
   (import touch_ffi_core :as fc)

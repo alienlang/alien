@@ -5,6 +5,7 @@
   (import valgrind_support :as vgs)
   (import str :as s :only (starts-with ends-with contains trim split-char join-nonempty))
   (import san_probe :as sp)
+  (import touch.ios_build :as ib)
   (export core-srcs java-srcs run run-to-line valgrind audit-no-reload audit-object cross-loop find-clang ios-asan ios-asan-to-line
           layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
           jni-core-link jni-core-rel-link ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
@@ -521,10 +522,10 @@
   (def core-rel-link ((dir str)) -> (list str) (!io !exec !fs-ro)
     (append (core-srcs) (cons (vm-leaf-obj dir) (core-leaf-objs dir))))
 
-  ;; Strip the dev-only reload leaf objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
+  ;; Strip the dev-only reload leaf and iOS host objects from a dev link list before a -DALIEN_TOUCH_RELEASE link.
   (def release-srcs ((srcs (list str))) -> (list str)
     (cond ((null srcs) nil)
-          ((s/ends-with (car srcs) "_reload_leaf_s.o") (release-srcs (cdr srcs)))
+          ((or (s/ends-with (car srcs) "_reload_leaf_s.o") (s/ends-with (car srcs) "_host_dev.o")) (release-srcs (cdr srcs)))
           (t (cons (car srcs) (release-srcs (cdr srcs))))))
 
   ;; AOT-only hosts omit am_reload.c, its dev leaves and the bytecode VM object.
@@ -563,9 +564,10 @@
                   "--file" "ext/touch/core/am_native_service.als" "--out-obj" o))
           o))))
 
-  ;; Return iOS reconciler + Typed Alien-S leaves for host C11 links. The Alien test programs bring the mock UIKit.
+  ;; Return the iOS host and Typed Alien-S leaves for dev links, which release-srcs trims. The Alien test programs bring the mock UIKit.
   (def ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
-    (list "ext/touch/ios/am_ios_reconciler.c" (ios-leaf-obj dir) (nsv-leaf-obj dir)))
+    (append (ib/build-host "build/alien" "." (list "--target" (dbm-host-alien-target)) dir ".o" t)
+            (list (ios-leaf-obj dir) (nsv-leaf-obj dir))))
 
   ;; Resolve `path` through `readlink -f`; fall back to the input when readlink
   ;; is unavailable or fails. Ensures parent-dir($JAVA_HOME derivation) lands
@@ -607,7 +609,6 @@
   (def- warning-units () -> (list (list str))
     (list (list "ext/touch/core/am_reload.c")
           (list "ext/touch/core/am_runtime.c")
-          (list "ext/touch/ios/am_ios_reconciler.c")
           (list "tests/touch/touch_test_abi.c" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_IOS"
                 "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")
           (list "ext/touch/android/am_jni_bridge.c" "-DALIEN_TOUCH_ANDROID_SHIM")))

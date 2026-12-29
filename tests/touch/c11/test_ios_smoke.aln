@@ -1,5 +1,5 @@
 ;;; tests/touch/c11/test_ios_smoke.aln -- Full Pure-Alien Linux smoke suite for the AMBP v1
-;;; iOS adapter (ext/touch/ios/am_ios_reconciler.c) over the mock UIKit (touch.ios_mock), which it also calls directly
+;;; iOS adapter (ext/touch/ios/am_ios_host.als) over the mock UIKit (touch.ios_mock), which it also calls directly
 ;;; through each AMUIKitOps callback. Retires ext/touch/ios/test_ios_smoke.c.
 ;;; The checks live in ios_smoke_mods/*.aln; this file keeps the sequencing and the entry point.
 

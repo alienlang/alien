@@ -113,7 +113,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      161 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fuzz/w3_ipc_line_fuzz.c | signals=[extern_fn/call_indirect,bss/data_static(7),syscall/os/threading]
      155 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime/mlm_mini_env.h | signals=[none]
      154 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_layout_v2.c | signals=[none]
-     149 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_reconciler_events.h | signals=[none]
+     149 LOC | Mobile   | ext_touch_ch           | iOS reconciler event shim (historical) | signals=[none]
      149 LOC | Mobile   | tests_mobile_c         | tests/touch/test_arm64_struct_vec_parity.c | signals=[arch_boot_asm_mmio]
      146 LOC | ML & GPU | ext_ml_train           | ext/ml/train/at_arena_manifest.h | signals=[none]
      144 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/runtime/alloc_interpose.c | signals=[extern_fn/call_indirect,bss/data_static(11),syscall/os/threading]
@@ -269,7 +269,7 @@ Description: Missing extern-fn / call-indirect C callbacks, variadic FFI, dlsym 
 --- BLOCKER_CROSS_MODULE_TYPED_S_LINK (18 files, 5,043 LOC) ---
 Description: Cross-module Typed Alien-S imports / multi-file .o linking & *_leaf_s.h bridge elimination
      873 LOC | Mobile   | ext_db_mobile_ch_sh    | ext/db_mobile/android/adm_jni.c | signals=[bss/data_static(5),cross_mod_typed_s_link,host_sdk_objc_jni]
-     866 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/am_ios_reconciler.c | signals=[cross_mod_typed_s_link,host_sdk_objc_jni,arch_boot_asm_mmio]
+     866 LOC | Mobile   | ext_touch_ch           | iOS reconciler C host (historical) | signals=[cross_mod_typed_s_link,host_sdk_objc_jni,arch_boot_asm_mmio]
      627 LOC | Mobile   | ext_touch_ch           | ext/touch/android/am_jni_bridge.c | signals=[extern_fn/call_indirect,bss/data_static(4),cross_mod_typed_s_link,host_sdk_objc_jni,arch_boot_asm_mmio]
      592 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/clap/adsp_clap_adapter.c | signals=[cross_mod_typed_s_link]
      390 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_native_leaf_s.h | signals=[none]

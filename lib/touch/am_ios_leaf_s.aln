@@ -1323,7 +1323,7 @@
     (return -1)))
 
 ;; ---- Host engine: the patches, turns and events of one AmIosHost, run as steps between C calls. ----
-;; Host words `w`, shared with am_ios_reconciler.c by index: 0 live tree, 40 staged tree, 80 view epoch, 81 frame seq, 82
+;; Host words `w`, shared with am_ios_host.als by index: 0 live tree, 40 staged tree, 80 view epoch, 81 frame seq, 82
 ;; measure env gen, 83 scale and 84 its previous value, 85 needs full reset, 86 busy, 87 bulk update, 88 full reset, 89
 ;; deferred destroy, 90 tape recording, 91 optional callbacks (1 bind_event, 2 list_window, 4 scroll_to, 8 present_stack,
 ;; 16 measure_text), 92 admitted event kinds, 93 deep-link head and 94 count, 95 insets known, 96 insets and 97 scale

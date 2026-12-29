@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import devtools.mlm_wasm_build :as mwb)
 (import str :as s)
+(import touch.ios_build :as ib)
 
 ;; Surface complete child diagnostics with elapsed ms and normalize exit code to 0 or 1.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -49,7 +50,7 @@
 (def- touch-core-srcs () -> (list str)
   (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
 
-;; Compile the iOS adapter, core runtime and VM leaves once per scratch directory.
+;; Compile the iOS host, its leaf, the core runtime and VM leaves once per scratch directory.
 (def- ios-adapter ((dir str)) -> (list str) (!io !exec !fs-ro)
   (let ((o (cat dir "/am_ios_leaf_s.o")) (co (cat dir "/am_core_leaf_s.o"))
         (ao (cat dir "/am_core_aot_leaf_s.o")) (ro (cat dir "/am_core_reload_leaf_s.o"))
@@ -112,7 +113,8 @@
       (run "Compile value runtime Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
               "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt)))
-    (list "ext/touch/ios/am_ios_reconciler.c" o co ao ro lo rec delta vo codec rt runtime stream)))
+    (append (ib/build-host "build/alien" "." (list "--target" (host-alien-target)) dir ".o" t)
+            (list o co ao ro lo rec delta vo codec rt runtime stream))))
 
 ;; Compile one list of ext/ml_mobile C units to wasm32-unknown-unknown -msimd128 objects.
 (def- compile-ml-wasm-objs ((clang str) (opt str) (srcs (list str)) (dir str) (acc (list str)))

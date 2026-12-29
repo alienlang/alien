@@ -23,7 +23,7 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
 
      Link both objects and set Other Linker Flags to `-Wl,-e,_am_touch_sdk_main`. For an embedded AOT module,
      build `app_aot.als` instead and emit the module with the symbol prefix `am_touch_aot`.
-   - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
+   - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.h`, and `am_ios_leaf_s.h`
    - `uikit_host.o` and `uikit_host_symbols.o`, the methods of `AMUIKitViewController` in Typed Alien-S. A debug build also links
      `uikit_host_dev.o`, which has hot reload, gesture tapes and the error label:
 
@@ -34,6 +34,11 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
 
      `AMUIKitHost.m` decides: without `ALIEN_TOUCH_RELEASE` and `ALIEN_TOUCH_AOT_ONLY` it is a debug build. If the link then fails on
      `_am_uikit_host_dev`, add the object, or define `ALIEN_TOUCH_RELEASE` for an app to ship.
+   - `am_ios_host.o`, which implements `am_ios_reconciler.h`, and for dev builds that compile `am_reload.c` also
+     `am_ios_host_dev.o`. Compile each with
+     `build/alien --alien-s --allow-extern-c --target aarch64-apple-ios --minos 17.0 -Os --verify-ir
+     --file ext/touch/ios/<name>.als --out-obj /tmp/<name>.o`. Do not add `--hidden`: these are public C-ABI symbols.
+     Keep `--hidden` on the inner leaves below.
    - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, `am_anim_abi.o` (from
      `ext/touch/core/am_anim_abi.als`, with `--allow-fp-simd` added to the flags below), `am_codec_leaf_s.o` (from
      `ext/touch/core/am_codec_leaf_s.als`), `am_rt_leaf_s.o` (the value runtime, from
@@ -65,7 +70,9 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
 
 Alternatively, run `./ext/touch/ios/build_leaf_xcframework.aln` on macOS once to produce `ext/touch/ios/build/AlienTouchIosLeafS.xcframework` and `ext/touch/ios/build/AlienTouchCoreLeafS.xcframework`, then add `ext/touch` as a local Swift package and link its `AlienTouchUIKit` product instead of compiling the adapter and C sources in the app target. The package links `AlienTouchCoreLeafS` and `AlienTouchIosLeafS` transitively.
 `AlienTouchIosLeafS` contains the UIKit host too, and one archive serves every configuration: the package defines `ALIEN_TOUCH_RELEASE` in Release,
-and the linker then leaves reload, gesture tapes and the error label out.
+and the linker then leaves reload, gesture tapes and the error label out. The separate `am_ios_host_dev.o` member is also
+left out. Do not use `-all_load` or `-force_load` on this shared archive in Release: they force dev members and their dev-only
+core imports into the link. Link individual release objects instead when forced loading is required.
 
 - `@import AlienTouchUIKit;` or `import AlienTouchUIKit` shows the reload methods in Debug only, so a call in Release does not compile.
 - `#import "AMUIKitHost.h"` in your own target knows nothing of the package's defines. Set `ALIEN_TOUCH_RELEASE=1` in that target's Release

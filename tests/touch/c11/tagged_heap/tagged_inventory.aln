@@ -54,6 +54,8 @@
         (list "am_jni_bridge.c" "am_touch_jni_abi.aln" "am_touch_jni_bridge.aln" "am_touch_jni_host.aln" "am_touch_jni_sdk.aln"))
       ;; iOS gives its heap addresses no tag. tests/touch/leaf_s/test_ios_leaf_s.aln runs this leaf.
       (cons "lib/touch/" (list "am_ios_leaf_s.aln"))
+      ;; Runs the compiler on the iOS host of ext/touch/ios.
+      (cons "lib/touch/" (list "ios_build.aln"))
       ;; The mock iOS host, which runs on the machine of the developer in place of UIKit.
       (cons "lib/touch/" (list "ios_mock.aln" "host_mods/ios_mock_ffi.aln"))
       ;; Hosted compilers and generators, which run on the machine of the developer: the front end, the bytecode writer, and

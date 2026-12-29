@@ -9,6 +9,7 @@
 (import sh :as sh)
 (import str :as s)
 (import touch_abi :only (abi-table built-fn))
+(import uikit.ios_host_pins :only (pin-structs pin-consts))
 
 ;; Map rows to facts and flatten the contribution of each struct.
 (def- each ((f (fn (any) any)) (xs (list any))) -> (list any)
@@ -46,7 +47,8 @@
 (def- const-fact ((r any)) -> any (fact (nth 1 r) "C" (list (car r) (str (nth 2 r)))))
 (def- fn-fact ((r any)) -> any (fact (nth 1 r) "FN" (list (car r) (c-types (cddr r)))))
 (def- facts ((tb any)) -> (list any)
-  (append (each-of struct-facts (nth 0 tb)) (each const-fact (nth 1 tb)) (each fn-fact (nth 2 tb))))
+  (append (each-of struct-facts (nth 0 tb)) (each const-fact (nth 1 tb)) (each fn-fact (nth 2 tb))
+          (each-of struct-facts (pin-structs)) (each const-fact (pin-consts))))
 
 ;; Build modes (label leaves-out flag ...), with bits 1 for dev-only parts and 2 for the VM.
 ;; The freestanding mode is checked separately: clang cross-compiles for AArch64 with runtime stub shadows, gcc for the host.
@@ -82,9 +84,9 @@
 
 ;; Flags for the full build and for the standalone Phase 0 helper build.
 (def- full () -> (list str)
-  (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX"))
+  (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX"))
 (def- full-a64 () -> (list str)
-  (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX"))
+  (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX"))
 (def- phase0 () -> (list str) (list "-DAM_TEST_ONLY_PHASE0"))
 ;; Reject tool basenames that are not a C compiler driver.
 (def- bad-c-driver-name? ((path str)) -> bool
@@ -277,7 +279,20 @@
     (("-DALIEN_TOUCH_RELEASE") "item_h_q4, 16, i32" "item_h_q4, 16, u32" "AmIosListWindow.item_h_q4")
     (nil "const AmPatchEnvelope *, bool *)" "const AmPatchEnvelope *, i32 *)" "am_ios_host_apply_patch")
     (nil "set_prop_i32, 64, i32 (*)(void *, u32, u16, i32)" "set_prop_i32, 64, i32 (*)(void *, u32, u32, i32)"
-     "AMUIKitOps.set_prop_i32")))
+     "AMUIKitOps.set_prop_i32")
+    (nil "S(AmIosIndexEntry, 8)" "S(AmIosIndexEntry, 9)" "sizeof AmIosIndexEntry" ios-pins)
+    (nil "AmBpOp, h, 40, i32" "AmBpOp, h, 36, i32" "AmBpOp.h" ios-pins)
+    (nil "AmBpOp, w, 36, i32" "AmBpOp, w, 36, u32" "AmBpOp.w" ios-pins)
+    (nil "C(AM_EV_TAP, 2)" "C(AM_EV_TAP, 3)" "AM_EV_TAP" ios-pins)))
+
+;; For a fault in the pin header, inline the edited real header at its include site in the test translation unit.
+(def- drift-source ((source str) (d any)) -> str !fs-ro
+  (if (= (len d) 4) (changed source (nth 1 d) (nth 2 d))
+    (let* ((name "am_ios_leaf_s.h") (at-name (s/index-of source (cat "\"" name "\"")))
+           (at-line (if (null at-name) -1 (s/last-index-of (sub source 0 at-name) "\n"))))
+      (if (< at-line 0) (error (cat "touch_abi_check: no include for " name))
+        (changed source (sub source (+ at-line 1) (+ at-name (len name) 2))
+          (changed (read-file (cat "ext/touch/ios/" name)) (nth 1 d) (nth 2 d)))))))
 
 ;; True when a diagnostic line reports a failed static assertion containing label.
 (def- assert-contains? ((lines (list str)) (label str)) -> bool
@@ -286,11 +301,11 @@
       (or (and (s/contains line ": error: static assertion failed") (s/contains line label))
           (assert-contains? (cdr lines) label)))))
 ;; Return the labels of mutations the compiler missed or rejected for the wrong reason.
-(def- accepted ((cc str) (ds (list any)) (source str)) -> (list any) !exec
+(def- accepted ((cc str) (ds (list any)) (source str)) -> (list any) (!exec !fs-ro)
   (if (null ds)
     nil
     (let* ((d (car ds)) (flags (car d)) (label (nth 3 d))
-           (r (compile cc (if (equal flags (phase0)) flags (append (full) flags)) (changed source (nth 1 d) (nth 2 d))))
+           (r (compile cc (if (equal flags (phase0)) flags (append (full) flags)) (drift-source source d)))
            (rest (accepted cc (cdr ds) source)))
       (if (and (not (fx= (at r 0) 0)) (assert-contains? (s/split-lines (at r 2)) label)) rest (cons label rest)))))
 

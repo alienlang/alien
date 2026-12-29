@@ -16,17 +16,17 @@
         "(call-leaf scroll-turns h v (call-leaf warmup))")
       (vec "runScrollBenchmarkWhenReady" "app_bench.als" ""
         "(call-leaf scroll-turns h v (call-leaf turns-per-run))")
-      (vec "run_dev_reload" "am_ios_reconciler.c" ""
-        "$rc = owned_host_ready($h, $kind == 2 ?")
-      (vec "host_ready_guard" "am_ios_reconciler.c" ""
-        "return $rc != AM_OK ? $rc : owned_host_ready($h, $valid);")
+      (vec "am_ios_host_reload_via" "am_ios_host.als" ""
+        "(set! $rc (call-leaf ready $h (if (or (= $b 0) (and (= $kind 2) (= $auth 0)) (and (= $kind 4) (= $n 0))) 0 1)))")
+      (vec "ready" "am_ios_host.als" ""
+        "(let (($rc i64 (call-leaf owner-status $h))) (if (!= $rc 0) (return $rc)) (if (= $valid 0) (return -1))"
+        "(return (if (= (call-leaf word $h 86) 0) 0 -21))")
       (vec "scroll batch offset" "app_bench.als" ""
         "(call-leaf scroll-turn h v (+ (mod i width) 1) width)")
-      (vec "window output after the owner check" "am_ios_reconciler.c" "int am_ios_host_varlist_window("
-        "int $rc = owner_status($h);\n  if ($rc != AM_OK) return $rc;"
-        "*$out = (AmVarListWindow){0};")
-      (vec "reload outputs after the owner check" "am_ios_reconciler.c" "static int run_dev_reload("
-        "int $rc = owner_status($h);\n  if ($rc != AM_OK) return $rc;"
-        "if ($kind == 2 && $mac) am_memset($mac, 0, 32);"
-        "am_memset($rep, 0, sizeof(AmTapeReplayReport))")))
+      (vec "window output after the owner check" "am_ios_host.als" ""
+        "(def am_ios_host_varlist_window (($h c-ptr)" "(let (($rc i64 (call-leaf owner-status $h))) (if (!= $rc 0) (return $rc))"
+        "(c-memset $out 0 40)")
+      (vec "reload outputs after the owner check" "am_ios_host.als" ""
+        "(def am_ios_host_reload_via" "(($h c-ptr)" "(let (($rc i64 (call-leaf owner-status $h)) ($x i64 (call-leaf addr $auth))) (if (!= $rc 0) (return $rc))"
+        "(cond ((= $kind 2) (c-memset $out 0 32)) ((= $kind 4) (progn (c-memset $out 0 24)")))
 )

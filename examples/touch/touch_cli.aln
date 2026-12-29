@@ -10,6 +10,7 @@
 (import touch.dev_server :as ds)
 (import touch.apk_check :as ac)
 (import touch.web_bundle :as wb)
+(import touch.ios_build :as ib)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -1784,9 +1785,8 @@
          (art-dir (cat ios-dir "/Artifacts"))
          (slug (lower-ascii-loop app-name 0 (len app-name) (strbuf-new 32)))
          (core-files (append (pack-core-sources) (pack-core-headers)))
-         (ios-files (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitHost.m" "ext/touch_kit/ios/AMTouchKitAdapter.h"
+         (ios-files (list "ext/touch/ios/AMUIKitHost.m" "ext/touch_kit/ios/AMTouchKitAdapter.h"
                           "ext/touch/ios/am_ios_leaf_s.h" "ext/touch/ios/am_ios_reconciler.h"
-                          "ext/touch/ios/am_ios_reconciler_events.h"
                           "ext/touch/ios/AMUIKitHost.h")))
     (if (not (and (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/core")
                   (safe-mkdir-under out-root "ios/Sources/AlienTouchCore/ios")
@@ -1825,6 +1825,7 @@
                              "unless the app registers native SwiftUI views. Xcode links a package product directly rather than as an "
                              "archive, so an unused `AlienTouchSwiftUI` bridge and the Swift runtime references it brings stay in the app.\n"
                              "2. Link `Artifacts/" slug "_ios_arm64.o` (zero-VM Direct ARM64 Mach-O), "
+                             "`Artifacts/alien_touch_runtime/am_ios_host_ios_arm64.o` (the functions of `am_ios_reconciler.h`), "
                              "`Artifacts/alien_touch_runtime/am_ios_leaf_s_ios_arm64.o`, "
                              "`Artifacts/alien_touch_runtime/ios_arm64_uikit_host.o`, "
                              "`Artifacts/alien_touch_runtime/ios_arm64_uikit_host_symbols.o`, "
@@ -1871,8 +1872,12 @@
                               (cons (vec "ext/touch/core/am_native_service.als" "am_native_service" nil)
                                     (pack-common-leaves))))))
                  (suffix "_ios_arm64.o")
-                 (ok-leaf (and (not (sh/symlink-p rt-dir)) (leaf-outputs-safe? rt-dir suffix specs)
-                               (pack-leaves alien rt-dir suffix (list "--target" "aarch64-apple-ios" "--minos" "17.0") specs)
+                 (platform (list "--target" "aarch64-apple-ios" "--minos" "17.0"))
+                 (host-o (cat rt-dir "/am_ios_host" suffix))
+                 (ok-leaf (and (not (sh/symlink-p rt-dir)) (not (or (sh/symlink-p host-o) (sh/dir-p host-o)))
+                               (leaf-outputs-safe? rt-dir suffix specs)
+                               (pack-leaves alien rt-dir suffix platform specs)
+                               (run (ib/host-argv alien "ext/touch/ios/am_ios_host.als" platform host-o))
                                (pack-uikit-host alien (cat rt-dir "/ios_arm64_"))
                                (pack-ios-kit alien (cat rt-dir "/touch_kit" suffix))))
                  (final-o (cat art-dir "/" slug "_ios_arm64.o")))

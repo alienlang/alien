@@ -329,7 +329,7 @@ The config states the selection plus the Release and AOT-only state of the
 build that generated it, defining each macro exactly when its own configuration
 has it. An in-tree Debug bytecode config therefore defines neither, while the
 generated package always defines both. Nothing infers the selection from those
-macros, though. `AMUIKitHost.m` and `am_ios_reconciler.c` carry the eligibility
+macros, though. `AMUIKitHost.m` and the reconciler (now `am_ios_host.als`) carry the eligibility
 check instead: a
 trimmed selection without `ALIEN_TOUCH_AOT_ONLY` is a compile error naming the
 problem, rather than a silent override. Section 7 adds the matching check in the
