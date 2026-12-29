@@ -977,6 +977,9 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 #     signal in that gap would lose it.
 #  lane NAME PID: note the background job PID, started under `set -m` so that it leads a process group. Its output goes to
 #     $lanes/NAME.log. A lane without that file writes straight to the terminal.
+#  lanes_jobs, lanes_lead: make the next job lead a process group. dash turns `set -m` off when it has no terminal, as in
+#     CI, and lanes_jobs fails. Then setsid starts the job. It keeps the process id, because the child of a shell without
+#     job control leads no group yet.
 #  lanes_start NAME COMMAND...: start COMMAND as a lane with $lanes/NAME as its TMPDIR.
 #  lanes_wait: print each log as soon as its lane ends, so that a lane that hangs holds back only its own. Sets lanes_rc=1
 #     if any lane exits nonzero.
@@ -991,8 +994,10 @@ lanes_open() { lanes=; lanes_live=; lanes_rc=0; trap 'lanes_stop' EXIT; trap 'la
 lanes_hold() { lanes_sig=; trap 'lanes_sig=1' HUP INT TERM; }; \
 lanes_go() { trap 'lanes_cancel' HUP INT TERM; [ -z "$$lanes_sig" ] || lanes_cancel; }; \
 lane() { lanes_live="$$lanes_live $$1:$$2"; }; \
-lanes_start() { _n=$$1; shift; mkdir -- "$$lanes/$$_n"; lanes_hold; set -m; \
-	TMPDIR="$$lanes/$$_n" "$$@" > "$$lanes/$$_n.log" 2>&1 & lane "$$_n" "$$!"; set +m; lanes_go; }; \
+lanes_jobs() { set -m 2>/dev/null; case $$- in *m*) return 0;; *) return 1;; esac; }; \
+lanes_lead() { if lanes_jobs; then _j=; else _j=$$(command -v setsid || :); fi; }; \
+lanes_start() { _n=$$1; shift; mkdir -- "$$lanes/$$_n"; lanes_hold; lanes_lead; \
+	TMPDIR="$$lanes/$$_n" $$_j "$$@" > "$$lanes/$$_n.log" 2>&1 & lane "$$_n" "$$!"; set +m; lanes_go; }; \
 lanes_print() { \
 	if [ -n "$${GITHUB_ACTIONS:-}" ]; then echo "::group::$$1 ($$2)"; else echo "=== $$1 ($$2) ==="; fi; \
 	if [ -f "$$lanes/$$1.log" ]; then cat -- "$$lanes/$$1.log"; [ -z "$$(tail -c 1 "$$lanes/$$1.log")" ] || echo; fi; \

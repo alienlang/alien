@@ -1436,17 +1436,33 @@
           (or (a64-slot-overlap-base-p mem w fp-slot "x29")
               (a64-slot-overlap-base-p mem w sp-alias "sp")))))))
 
-;; Return true iff AArch64 instruction `ins` writes register `xreg` (or its 32-bit `w` alias).
+;; Return true iff `ins` writes back to its base register `xreg`, in an operand from `k` on: `[xN], ...`, `[xN, ...]!`, `[xN]!` or `xN!`.
+(def- a64-writeback-p ((ins (vec any)) (xreg str) (k i64)) -> bool
+  (let ((op (insn-op ins k)))
+    (cond
+      ((fx= (len op) 0) nil)
+      ((equal op (cat xreg "!")) t)
+      ((or (s/starts-with op (cat "[" xreg "]")) (s/starts-with op (cat "[" xreg ",")))
+       (or (s/ends-with op "!") (fx< (fx+ k 1) (vec-len (at ins 2)))))
+      (t (a64-writeback-p ins xreg (fx+ k 1))))))
+
+;; Return true iff AArch64 instruction `ins` writes register `xreg` (or its 32-bit `w` alias), as a result or by base writeback.
 (def- a64-writes-reg-p ((ins (vec any)) (xreg str)) -> bool
   (let* ((m (at ins 1))
          (wreg (a64-x-to-w xreg))
          (op0 (insn-op ins 0))
          (op1 (insn-op ins 1)))
     (cond
-      ((or (fx= (len xreg) 0) (a64-ctrl-p m) (a64-mem-write-p m) (equal m "nop")
+      ((fx= (len xreg) 0) nil)
+      ((a64-writeback-p ins xreg 0) t)
+      ;; A store writes at most its `stxr` status. Every register operand of an atomic counts as written.
+      ((a64-mem-write-p m)
+       (and (not (equal m "dc")) (or (not (s/starts-with m "st")) (s/contains m "x"))
+            (or (equal op0 xreg) (equal op0 wreg) (and (not (s/starts-with m "st")) (or (equal op1 xreg) (equal op1 wreg))))))
+      ((or (a64-ctrl-p m) (equal m "nop")
            (equal m "cmp") (equal m "cmn") (equal m "tst") (equal m "ccmp") (equal m "ccmn"))
        nil)
-      ((or (equal m "ldp") (equal m "ldnp"))
+      ((or (s/starts-with m "ldp") (equal m "ldnp") (equal m "ldxp") (equal m "ldaxp"))
        (or (equal op0 xreg) (equal op0 wreg) (equal op1 xreg) (equal op1 wreg)))
       (t (or (equal op0 xreg) (equal op0 wreg))))))
 
@@ -1810,20 +1826,18 @@
         ((or (equal m "nop")
              (and (equal m "mov") (equal op0 "sp") (equal op1 "x29"))
              (and (equal m "add") (equal op0 "sp") (equal op1 "sp"))
-             (and (equal m "ldp") (not (equal op0 "x0")) (not (equal op0 "w0"))
-                  (not (equal op1 "x0")) (not (equal op1 "w0")))
-             (and (or (equal m "ldr") (equal m "ldur")) (not (equal op0 "x0")) (not (equal op0 "w0"))))
+             (and (or (equal m "ldp") (equal m "ldr") (equal m "ldur")) (not (a64-writes-reg-p ins "x0"))))
          (a64-epilogue-ret-p insns (fx+ i 1) (fx- steps 1)))
         (t nil)))))
 
-;; Verify AArch64 error return at `i`: optional `_munmap(buf-reg, post-cap-slot)` call, `lsl x0, err-reg, #3`, then allowlisted `ret`.
+;; Verify AArch64 error return at `i`: optional `_munmap(buf-reg, post-cap-slot or its register copy cap-reg)` call, `lsl x0, err-reg, #3`, then allowlisted `ret`.
 (def- a64-block-tagged-err-ret-p ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
                                   (i i64) (err-reg str) (buf-reg str) (cap-slot str) (cap-sp str)
-                                  (need-munmap bool)) -> bool
+                                  (cap-reg str) (need-munmap bool)) -> bool
   (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx= (len err-reg) 0))
     nil
     (let ((i-lsl (if need-munmap
-                   (a64-find-straight-munmap insns pc-map relocs i err-reg buf-reg cap-slot cap-sp 6 nil nil)
+                   (a64-find-straight-munmap insns pc-map relocs i err-reg buf-reg cap-slot cap-sp cap-reg 6 nil nil)
                    i)))
       (if (or (fx< i-lsl 0) (fx>= (fx+ i-lsl 1) (vec-len insns)))
         nil
@@ -1836,8 +1850,9 @@
                  (a64-epilogue-ret-p insns (fx+ i-lsl 1) 10))))))))
 
 ;; Walk straight-line to `_munmap(buf-reg, cap-slot)` wrapper `bl`, proving exact `x0`/`x1` provenance and preserving `err-reg`.
+;; The size may also come from `cap-reg` ("" = none), a register that holds the value of `cap-slot` at `i`.
 (def- a64-find-straight-munmap ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
-                                (i i64) (err-reg str) (buf-reg str) (cap-slot str) (cap-sp str)
+                                (i i64) (err-reg str) (buf-reg str) (cap-slot str) (cap-sp str) (cap-reg str)
                                 (steps i64) (got-x0 bool) (got-x1 bool)) -> i64
   (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0) (fx= (len buf-reg) 0) (fx= (len cap-slot) 0))
     -1
@@ -1850,11 +1865,12 @@
          (if (and got-x0 got-x1 (a64-bl-wraps-reloc-p insns pc-map relocs i "_munmap" t t)) (fx+ i 1) -1))
         ((or (a64-ctrl-p m) (a64-writes-reg-p ins err-reg)) -1)
         ((and (equal m "mov") (equal op0 "x0") (equal op1 buf-reg))
-         (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp (fx- steps 1) t got-x1))
-        ((and (or (equal m "ldur") (equal m "ldr")) (equal op0 "x1") (a64-slot-match-p op1 cap-slot cap-sp))
-         (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp (fx- steps 1) got-x0 t))
-        ((or (a64-writes-reg-p ins "x0") (a64-writes-reg-p ins "x1") (a64-writes-reg-p ins buf-reg)) -1)
-        (t (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp
+         (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp cap-reg (fx- steps 1) t got-x1))
+        ((and (equal op0 "x1") (or (and (or (equal m "ldur") (equal m "ldr")) (a64-slot-match-p op1 cap-slot cap-sp))
+                                   (and (equal m "mov") (fx> (len cap-reg) 0) (equal op1 cap-reg))))
+         (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp cap-reg (fx- steps 1) got-x0 t))
+        ((or (a64-writes-reg-p ins "x0") (a64-writes-reg-p ins "x1") (a64-writes-reg-p ins buf-reg) (a64-writes-reg-p ins cap-reg)) -1)
+        (t (a64-find-straight-munmap insns pc-map relocs (fx+ i 1) err-reg buf-reg cap-slot cap-sp cap-reg
              (fx- steps 1) got-x0 got-x1))))))
 
 ;; Verify straight-line AArch64 clear of `tc + 65520` at exact index `i`:
@@ -1885,13 +1901,14 @@
     t
     (let ((ins (at insns i)))
       (if (or (a64-ctrl-p (at ins 1))
+              (a64-writes-reg-p ins err-reg)
               (equal (insn-op ins 0) err-reg)
               (equal (insn-op ins 0) (a64-x-to-w err-reg)))
         nil
         (a64-straight-to-closedir-loop insns (fx+ i 1) i-cl err-reg)))))
 
 ;; Walk straight-line AArch64 exit merge block at `i`, verifying `buf-reg` reload from `loop-buf-slot`,
-;; `cap` copy from `loop-cap-slot` to `post-cap-slot`, optional `mov err-reg, want-err`, and `b` to `i-cl - 1`.
+;; `cap` copy from `loop-cap-slot` or `loop-cap-reg` (kept up to `_closedir`) to `post-cap-slot`, optional `mov err-reg, want-err`, and `b` to `i-cl - 1`.
 (def- a64-exit-merge-walk ((insns (vec any)) (pc-map (map str i64)) (i i64) (steps i64)
                            (err-reg str) (i-cl i64) (want-err str) (mp (vec str))
                            (saw-err bool) (saw-buf bool) (cap-tmp str) (saw-cap bool)) -> bool
@@ -1913,7 +1930,7 @@
          (let ((it (pc-idx pc-map (op-branch-pc op0))))
            (and saw-buf saw-cap (or (fx= (len want-err) 0) saw-err)
                 (a64-straight-to-closedir-p insns it i-cl err-reg))))
-        ((a64-ctrl-p m) nil)
+        ((or (a64-ctrl-p m) (a64-writes-reg-p ins (at mp 7))) nil)
         ((and (fx> (len want-err) 0) (equal m "mov") (equal op0 err-reg) (equal op1 want-err))
          (a64-exit-merge-walk insns pc-map (fx+ i 1) (fx- steps 1) err-reg i-cl want-err mp
            t saw-buf (if (equal op0 cap-tmp) "" cap-tmp) saw-cap))
@@ -2124,7 +2141,7 @@
                               (equal (insn-op (at insns (fx+ i-ffail 3)) 0) "x0")
                               (equal (insn-op (at insns (fx+ i-ffail 3)) 1) fd-reg)
                               (a64-bl-wraps-reloc-p insns pc-map relocs (fx+ i-ffail 4) "_close" t nil)
-                              (a64-block-tagged-err-ret-p insns pc-map relocs (fx+ i-ffail 5) fdop-err-reg "" "" "" nil)))
+                              (a64-block-tagged-err-ret-p insns pc-map relocs (fx+ i-ffail 5) fdop-err-reg "" "" "" "" nil)))
          (i-mm0 (if (and (fx>= i-succ 0) (fx> i-rd i-succ))
                   (find-a64-mmap-wrap insns pc-map relocs (fx+ i-succ 3) i-rd)
                   -1))
@@ -2226,7 +2243,10 @@
            (op0 (insn-op ins 0))
            (op1 (insn-op ins 1)))
       (cond
-        ((or (a64-ctrl-p m) (equal m "neg") (a64-writes-reg-p ins err-reg)) nil)
+        ((or (a64-ctrl-p m) (equal m "neg") (a64-writes-reg-p ins err-reg)
+             (and (fx> (len buf-reg) 0) (a64-writeback-p ins buf-reg 0))
+             (and (fx> (len cap-tmp) 0) (a64-writeback-p ins cap-tmp 0)))
+         nil)
         ((and (equal m "mov") (fx> (len cap-tmp) 0) (equal op1 cap-tmp))
          (a64-eof-merge-extract insns (fx+ lo 1) hi err-reg l-buf l-buf-sp l-cap l-cap-sp l-cap-reg
            tc-slot dirp-slot loads stores (if (equal op0 buf-reg) "" buf-reg) op0 p-cap))
@@ -2296,9 +2316,65 @@
          (i-sunm (find-a64-munmap-wrap insns pc-map relocs (fx+ i-cl 2) (fx+ fn-hi 1)))
          (ok-sunm (and (fx>= i-sunm 2)
                        (fx= (a64-find-straight-munmap insns pc-map relocs (fx- i-sunm 2) ""
-                              buf-reg p-cap p-cap-sp 3 nil nil)
+                              buf-reg p-cap p-cap-sp "" 3 nil nil)
                             (fx+ i-sunm 1)))))
     (and ok-goom ok-gunm ok-sunm)))
+
+;; Return the index of the last write to `xreg` at or before `i`, or -1 when a control transfer comes first.
+(def- a64-last-write-idx ((insns (vec any)) (i i64) (xreg str)) -> i64
+  (cond
+    ((or (fx< i 0) (a64-ctrl-p (at (at insns i) 1))) -1)
+    ((a64-writes-reg-p (at insns i) xreg) i)
+    (t (a64-last-write-idx insns (fx- i 1) xreg))))
+
+;; Return true iff no instruction of `vis` from `k` on, except the one at `i-ok`, writes `xreg`.
+(def- a64-vis-unwritten-p ((insns (vec any)) (vis u8-vec) (k i64) (xreg str) (i-ok i64)) -> bool
+  (cond
+    ((fx>= k (vec-len insns)) t)
+    ((and (fx= (u8-vec-ref vis k) 1) (not (fx= k i-ok)) (a64-writes-reg-p (at insns k) xreg)) nil)
+    (t (a64-vis-unwritten-p insns vis (fx+ k 1) xreg i-ok))))
+
+;; Return `#(i-mm i-len i-gmm i-glen i-gok i-dbl)`: the first `_mmap` and the last write to its length `x1`, the same two for the grow,
+;; the start of the path on which the grow succeeded, and the first `lsl cap, cap, #1` on it. An absent index is -1.
+(def- a64-cap-size-anchors ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str))
+                            (i-succ i64) (i-rd-err i64) (i-rd i64) (i-eof i64) (cap str)) -> (vec i64)
+  (let* ((i-mm (find-a64-mmap-wrap insns pc-map relocs (fx+ i-succ 3) i-rd-err))
+         (i-gmm (find-a64-mmap-wrap insns pc-map relocs (fx+ i-rd 1) i-eof))
+         (i-ble (if (fx>= i-gmm 0) (find-insn-range insns (fx+ i-gmm 1) (fx+ i-gmm 8) "b.le" "" "") -1))
+         (i-bhi (if (fx>= i-ble 0) (find-insn-range insns (fx+ i-ble 1) (fx+ i-ble 6) "b.hi" "" "") -1))
+         (i-lsl (if (fx>= i-bhi 0) (find-insn-range insns (fx+ i-bhi 1) i-eof "lsl" cap cap) -1)))
+    (vec i-mm (a64-last-write-idx insns (fx- i-mm 1) "x1") i-gmm (a64-last-write-idx insns (fx- i-gmm 1) "x1")
+         (if (fx>= i-bhi 0) (fx+ i-bhi 1) -1)
+         (if (and (fx>= i-lsl 0) (equal (insn-op (at insns i-lsl) 2) "#1")) i-lsl -1))))
+
+;; Verify that the register `cap` always holds the size of the staging buffer. The first `_mmap` maps 65536 bytes, the start value of
+;; `cap` (check-darwin-init-mmap-oom). A grow maps `2 * cap` bytes, and then `cap` doubles once, after the `_munmap` of the old buffer.
+;; Nothing else up to `_closedir` writes `cap`. A capacity in a stack slot (`cap` = "") is refused, because nothing here proves its size.
+(def- check-darwin-cap-size ((insns (vec any)) (pc-map (map str i64)) (relocs (map str str)) (sym-map (map str str)) (ctx (vec any))
+                             (i-succ i64) (i-rd-err i64) (i-rd i64) (i-eof i64) (i-cl i64) (cap str)) -> bool
+  (let* ((an (a64-cap-size-anchors insns pc-map relocs i-succ i-rd-err i-rd i-eof cap))
+         (i-mm (at an 0)) (i-len (at an 1)) (i-gmm (at an 2)) (i-glen (at an 3)) (i-gok (at an 4)) (i-dbl (at an 5))
+         (walk (lambda ((start i64) (b1 i64) (b2 i64)) (a64-cfg-walk insns pc-map relocs sym-map ctx start b1 b2)))
+         (is-p (lambda ((i i64) (m str) (o0 str) (o1 str)) -> bool
+                 (let ((ins (at insns i))) (and (equal (at ins 1) m) (equal (insn-op ins 0) o0) (equal (insn-op ins 1) o1))))))
+    (if (or (not (a64-callee-saved-x-p cap)) (fx< i-len 0) (fx< i-glen 0) (fx< i-dbl 0))
+      nil
+      (let* ((i-gunm (find-a64-munmap-wrap insns pc-map relocs i-gok i-dbl))
+             (r-len (walk (at ctx 0) i-len -1))
+             (r-glen (walk i-rd-err i-glen i-cl))
+             (r-loop (walk i-rd-err i-cl -1))
+             (r-grow (walk i-gok i-dbl i-cl))
+             (r-next (walk (fx+ i-dbl 1) i-gmm i-cl)))
+        (and ;; Both lengths, which no path to the `_mmap` skips.
+             (is-p i-len "mov" "x1" "#65536") (not (vis-has-p (cdr r-len) i-mm))
+             (is-p i-glen "lsl" "x1" cap) (equal (insn-op (at insns i-glen) 2) "#1") (not (vis-has-p (cdr r-glen) i-gmm))
+             ;; The doubling is the only write to `cap` between the first `readdir` and `_closedir`.
+             (fx= (fxand (car (car r-loop)) 1) 0) (vis-has-p (cdr r-loop) i-dbl)
+             (a64-vis-unwritten-p insns (cdr r-loop) 0 cap i-dbl)
+             ;; No path from a successful grow reaches the next `readdir` or `_closedir` without it.
+             (fx= (fxand (car (car r-grow)) (fxor 1 1024)) 0) (not (vis-has-p (cdr r-grow) i-rd-err)) (vis-has-p (cdr r-grow) i-gunm)
+             ;; After it, only another grow leads back to it or to the `_munmap` of the old buffer.
+             (vis-has-p (cdr r-next) i-rd-err) (not (vis-has-p (cdr r-next) i-dbl)) (not (vis-has-p (cdr r-next) i-gunm)))))))
 
 ;; Verify Darwin `readdir` pre-call errno zeroing on EVERY incoming path (entry, EINTR, and normal loop backedge),
 ;; saved `dirp` load into every `_readdir`/`_closedir`, OOM `_closedir`, and `_munmap` provenance; returns `#(err-reg mp)` or nil.
@@ -2364,7 +2440,9 @@
                        -1))
          (l-cap-reg (if (null mminfo) "" (at mminfo 5)))
          (mres (if (and (not (null mminfo)) (fx> (len err-reg) 0)
-                        (fx= i-eof-skip (fx+ i-neg 1)) (fx< i-eof-skip (fx- i-cl 1)))
+                        (fx= i-eof-skip (fx+ i-neg 1)) (fx< i-eof-skip (fx- i-cl 1))
+                        (a64-w2-reg-unwritten-p insns i-eof-skip i-cl l-cap-reg)
+                        (check-darwin-cap-size insns pc-map relocs sym-map ctx i-succ i-rd-err i-rd i-eof i-cl l-cap-reg))
                  (a64-eof-merge-extract insns i-eof-skip (fx- i-cl 1) err-reg
                    (at mminfo 2) (at mminfo 3) (at mminfo 0) (at mminfo 1)
                    l-cap-reg tc-slot dirp-slot 0 0 "" l-cap-reg "")
@@ -2376,7 +2454,7 @@
              (p-cap-sp (a64-fp-sp-alias p-cap frame-sz))
              (mp (vec buf-reg p-cap p-cap-sp (at mminfo 2) (at mminfo 3) (at mminfo 0) (at mminfo 1) l-cap-reg)))
         (if (and (fx>= i-post-err 0)
-                 (a64-block-tagged-err-ret-p insns pc-map relocs i-post-err err-reg buf-reg p-cap p-cap-sp t)
+                 (a64-block-tagged-err-ret-p insns pc-map relocs i-post-err err-reg buf-reg p-cap p-cap-sp l-cap-reg t)
                  (check-darwin-grow-and-succ-unmap insns pc-map relocs i-rd i-eof i-cl fn-hi err-reg mp))
           (vec err-reg mp)
           nil)))))
@@ -2540,7 +2618,73 @@
     ((not (darwin-mutant-rejected-p dis (car (car muts)) (cdr (car muts)))) nil)
     (t (darwin-mutants-rejected-p dis (cdr muts)))))
 
-;; Verify all Sol R5 M1/M2 and Opus R5 L1/L2 regression classes are rejected on the real disassembly text.
+;; Return where the error path at `i` gets the size for `_munmap`: `("reg" . index)` for `mov x1, xN` with a callee-saved `xN`,
+;; `("slot" . index)` for a reload from the frame, or `("" . -1)` when it does neither. The last one is a lost anchor, not a reload.
+(def- darwin-err-size-src ((insns (vec any)) (i i64) (steps i64)) -> (pair str i64)
+  (if (or (fx< i 0) (fx>= i (vec-len insns)) (fx<= steps 0) (a64-ctrl-p (at (at insns i) 1)))
+    (cons "" -1)
+    (let* ((ins (at insns i)) (m (at ins 1)) (op1 (insn-op ins 1)))
+      (cond
+        ((not (a64-writes-reg-p ins "x1")) (darwin-err-size-src insns (fx+ i 1) (fx- steps 1)))
+        ((and (equal m "mov") (a64-callee-saved-x-p op1)) (cons "reg" i))
+        ((and (or (equal m "ldur") (equal m "ldr")) (or (s/starts-with op1 "[x29,") (s/starts-with op1 "[sp"))) (cons "slot" i))
+        (t (cons "" -1))))))
+
+;; Append the operands of `ins` from `k` on to its text `acc`.
+(def- insn-text ((ins (vec any)) (k i64) (acc str)) -> str
+  (if (fx>= k (vec-len (at ins 2))) acc (insn-text ins (fx+ k 1) (cat acc (if (fx= k 0) "\t" ", ") (insn-op ins k)))))
+
+;; Mutants of the size of the staging buffer: `cap` must match both `_mmap` lengths and must reach the `_munmap` of the error path.
+(def- check-darwin-cap-negatives ((dis str) (insns (vec any)) (pc-map (map str i64)) (relocs (map str str)) (i-succ i64) (i-rd-err i64)
+                                  (i-rd i64) (i-cl i64) (i-post-err i64) (err-reg str)) -> bool
+  (let* ((i-eof (pc-idx pc-map (op-branch-pc (insn-op (at insns (fx+ i-rd 1)) 1))))
+         (i-mm (find-a64-mmap-wrap insns pc-map relocs (fx+ i-succ 3) i-rd-err))
+         (i-capm (if (fx>= i-mm 0) (find-insn-range insns (fx+ i-mm 1) i-rd-err "mov" "" "#65536") -1))
+         (cap (if (fx>= i-capm 0) (insn-op (at insns i-capm) 0) ""))
+         (an (a64-cap-size-anchors insns pc-map relocs i-succ i-rd-err i-rd i-eof cap))
+         (i-len (at an 1)) (i-glen (at an 3)) (i-gok (at an 4)) (i-dbl (at an 5))
+         (i-oom (find-insn-range insns i-rd i-cl "mov" err-reg "#-12"))
+         (i-sav (find-insn-range insns (fx- i-cl 3) i-cl "stur" cap ""))
+         (src (darwin-err-size-src insns i-post-err 3))
+         (i-x1 (cdr src))
+         (pc (lambda ((i i64)) -> str (at (at insns i) 0)))
+         (sub-at (lambda ((i i64) (new str)) -> (pair str str) (cons (pc i) new)))
+         ;; Insert `new` before instruction `i`. Both lines have the same address, which stays that of the second.
+         (ins-at (lambda ((i i64) (new str)) -> (pair str str)
+                   (let ((ins (at insns i)))
+                     (cons (pc i) (cat new "\n" (pc i) ":\td503201f \t" (insn-text ins 0 (at ins 1)))))))
+         (ok-p (lambda ((m (pair str str))) -> bool (not (darwin-mutant-rejected-p dis (car m) (cdr m)))))
+         (src-of (lambda ((m (pair str str))) -> str
+                   (let ((d2 (disasm-mutate-pc-loop (s/split-lines dis) (car m) (cdr m) (strbuf-new (fx+ (len dis) 64)))))
+                     (car (darwin-err-size-src (at (parse-disasm d2 t) 0) i-post-err 3))))))
+    (and (fx>= i-len 0) (fx>= i-glen 0) (fx>= i-dbl 0) (fx>= i-oom 0) (fx>= i-sav 0)
+         (darwin-mutants-rejected-p dis
+           (list
+             ;; The first length, then the length of the grow.
+             (sub-at i-len "mov\tx1, #0x8000") (sub-at i-len "mov\tx1, #0x20000") (ins-at (fx+ i-len 1) "ldrb\twzr, [x1], #0x1")
+             (sub-at i-glen (cat "mov\tx1, " cap)) (sub-at i-glen (cat "lsl\tx1, " cap ", #2")) (sub-at i-glen (cat "lsl\tx1, " err-reg ", #1"))
+             ;; The doubling: missing, wrong, twice, or skipped by a branch.
+             (sub-at i-dbl (cat "mov\t" cap ", " cap)) (sub-at i-dbl "nop") (sub-at i-dbl (cat "lsl\t" cap ", " cap ", #2"))
+             (ins-at i-dbl (cat "lsl\t" cap ", " cap ", #1")) (sub-at i-gok (cat "b\t0x" (pc (fx+ i-dbl 1))))
+             ;; Another write to `cap` in the loop, on the exit of a failed grow, or just before `_closedir`.
+             (ins-at i-glen (cat "ldrb\twzr, [" cap "], #0x1")) (ins-at i-oom (cat "mov\t" cap ", #0")) (ins-at (fx- i-cl 1) (cat "mov\t" cap ", #0"))))
+         (cond
+           ((equal (car src) "slot") t)
+           ((not (equal (car src) "reg")) nil)
+           (t
+            (and (darwin-mutants-rejected-p dis
+                   (list
+                     (sub-at i-x1 (cat "mov\tx1, " err-reg)) (sub-at i-x1 "ldur\tx1, [x28]") (ins-at i-x1 (cat "mov\t" cap ", #0"))
+                     (ins-at i-x1 (cat "ldrb\twzr, [" cap "], #0x1")) (ins-at i-x1 (cat "ldrb\twzr, [" cap ", #0x1]!"))
+                     (ins-at i-x1 (cat "stp\tx2, x3, [" cap "], #0x10")) (ins-at i-x1 (cat "str\tx2, [" cap ", #0x8]!"))))
+                 ;; The same loads without writeback are accepted.
+                 (ok-p (ins-at i-x1 (cat "ldrb\twzr, [" cap "]"))) (ok-p (ins-at i-x1 (cat "ldrb\twzr, [" cap ", #0x1]")))
+                 ;; A reload from the slot is accepted too. Without either form the anchor is lost and the text is refused.
+                 (let ((slot (sub-at i-x1 (cat "ldur\tx1, " (insn-op (at insns i-sav) 1)))) (lost (sub-at i-x1 (cat "mov\tx2, " cap))))
+                   (and (ok-p slot) (equal (src-of slot) "slot") (not (ok-p lost)) (equal (src-of lost) "")))))))))
+
+;; Verify that the real disassembly text is accepted, and that all Sol R5 M1/M2 and Opus R5 L1/L2 regression classes in it are
+;; rejected. On a text that is not accepted, every mutant would look rejected.
 (def- check-darwin-disasm-negatives ((dis str)) -> bool
   (let* ((p (parse-disasm dis t))
          (insns (at p 0))
@@ -2587,7 +2731,9 @@
          (pc-oom-ld (if (fx> i-oom-cl 0) (at (at insns (fx- i-oom-cl 1)) 0) ""))
          (pc-err-unm (if (fx>= i-post-err 0) (at (at insns i-post-err) 0) ""))
          (pc-out (if (fx> i-tc 30) (at (at insns (fx- i-tc 25)) 0) "")))
-    (and (fx>= i-rd-back 0) (fx> (len pc-pro) 0) (fx> (len pc-epi) 0) (fx> (len pc-close) 0)
+    (and (check-darwin-disasm-text dis)
+         (check-darwin-cap-negatives dis insns pc-map relocs i-succ i-rd-err i-rd i-cl i-post-err err-reg)
+         (fx>= i-rd-back 0) (fx> (len pc-pro) 0) (fx> (len pc-epi) 0) (fx> (len pc-close) 0)
          (fx> (len pc-b-ok) 0) (fx> (len pc-post-succ) 0) (fx> (len pc-tc-clob) 0)
          (fx> (len pc-rd-loop) 0) (fx> (len pc-rd-dirp) 0) (fx> (len pc-oom-ld) 0)
          (fx> (len pc-err-unm) 0) (fx> (len pc-out) 0) (fx> (len err-reg) 0)
@@ -2680,6 +2826,28 @@
          (not (stack-trap-probe-p bare 2 20))
          (not (stack-trap-probe-p ok-msg 5 20)))))
 
+;; Return true iff every one-line AArch64 text in `xs` writes `xreg` exactly when `want` is true.
+(def- a64-writes-all-p ((xs (list str)) (xreg str) (want bool)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (fx= (if (a64-writes-reg-p (at (at (parse-disasm (cat "    10:\td503201f \t" (car xs) "\n") t) 0) 0) xreg) 1 0) (if want 1 0))) nil)
+    (t (a64-writes-all-p (cdr xs) xreg want))))
+
+;; Self-test for `a64-writes-reg-p`: every base writeback form, the second result of a pair, and atomics.
+(def- a64-writes-reg-selftest-p () -> bool
+  (and (a64-writes-all-p
+         '("ldrb\twzr, [x24], #0x1" "ldrb\twzr, [x24, #0x1]!" "strb\tw1, [x24], #0x1" "strb\tw1, [x24, #0x1]!" "ldrh\tw1, [x24], #0x2"
+           "ldrh\tw1, [x24, #0x2]!" "strh\tw1, [x24], #0x2" "strh\tw1, [x24, #0x2]!" "ldr\tx1, [x24], #0x8" "ldr\tx1, [x24, #-0x8]!"
+           "str\tx1, [x24], #0x8" "str\tx1, [x24, #-0x8]!" "ldrsw\tx1, [x24], #0x4" "ldp\tx1, x2, [x24], #0x10" "ldp\tx1, x2, [x24, #0x10]!"
+           "stp\tx1, x2, [x24], #0x10" "stp\tx1, x2, [x24, #0x10]!" "ldp\tq0, q1, [x24], #0x20" "ld1\t{ v0.16b, v1.16b }, [x24], #0x20"
+           "st1\t{ v0.16b }, [x24], x2" "cpyfp\t[x24]!, [x1]!, x2!" "cpyfp\t[x0]!, [x24]!, x2!" "cpyfp\t[x0]!, [x1]!, x24!"
+           "ldp\tx1, x24, [x2]" "ldpsw\tx1, x24, [x2]" "ldxp\tx1, x24, [x2]" "ldr\tw24, [x2]" "stxr\tw24, x1, [x2]" "swp\tx1, x24, [x2]"
+           "cas\tx24, x1, [x2]" "add\tx24, x1, #0x1") "x24" t)
+       (a64-writes-all-p
+         '("ldrb\twzr, [x24]" "ldrb\twzr, [x24, #0x1]" "ldr\tx1, [x24, x2, lsl #3]" "str\tx24, [x1], #0x8" "stp\tx24, x2, [x1, #0x10]!"
+           "stp\tx1, x2, [x24, #0x10]" "ldr\tx1, [x2, x24]" "ldr\tx1, [x2], #0x18" "stxr\tw1, x24, [x2]" "cmp\tx24, #0x1" "cbz\tx24, 0x10") "x24" nil)
+       (a64-writes-all-p '("ldr\tx1, [x24], #0x8" "str\tx1, [x24, #0x8]!") "x2" nil)))
+
 ;; Built-in self-test verifying GNU + LLVM disassembly normalization, relocation filtering (PAGE21), symbol headers, and exact relocs.
 (def- check-disasm-parser-selftest ((st (pair i64 i64))) -> (pair i64 i64) !io
   (let* ((a64-gnu (cat "000000000000009c <l_xa_21>:\n"
@@ -2731,7 +2899,7 @@
                       (x64-epilogue-safe-insn-p (at (at xg 0) 2) t)
                       (not (x64-epilogue-safe-insn-p (at (at xg 0) 3) t)))))
     (tally-check st "disassembly normalizer self-test (GNU == LLVM parity, PAGE21/reloc skip, sym headers, exact reloc, epilogue allowlist)"
-      (and ok-a64 ok-x64 (a64-stack-trap-stub-selftest-p)))))
+      (and ok-a64 ok-x64 (a64-stack-trap-stub-selftest-p) (a64-writes-reg-selftest-p)))))
 
 ;; Find the last index of "\n\n" in `s` before `pos`, or 0 if absent.
 (def- rfind-blank-line ((s str) (pos i64) (cur i64)) -> i64
