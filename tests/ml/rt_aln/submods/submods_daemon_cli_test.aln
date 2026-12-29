@@ -895,13 +895,57 @@
 (def- bad-envs () -> (list d/DaemonEnv)
   (list (env-device "bogus") (env-device "-1") (env-transport "tcp" nil) (env-transport "shm" nil)
         (d/make-daemonenv "9999999999" "x" "x" "12MB" "relative" "pipe" "")))
+;; Exact edges of the shared-memory path, the pool cap spelling and value, the verb
+;; alphabet, the four-byte shared-memory prefix, and the room a capture note gets.
+(def- boundary-tests ((tl Tally)) -> Tally
+  (let* ((parse (lambda (args) (d/daemon-parse-standalone-cli args (d/daemon-empty-env))))
+         (pool (lambda (x) (cfg-or-bad (d/daemon-parse-cli nil (d/make-daemonenv nil nil nil x nil nil nil)))))
+         (nine (pool "016777216")) (ten (pool "0016777216"))
+         (cap (pool "16777216")) (past (pool "16777217"))
+         (full-note (d/daemon-fmt-err 1 0 "E" (repeat-str "x" 983 nil) t))
+         (cut-note (d/daemon-fmt-err 1 0 "E" (repeat-str "x" 984 nil) t)))
+    (->> tl
+      (check "shm path of 4095 bytes fits"
+        (equal (standalone-error (parse (list "--shm" (cat "/" (repeat-str "a" 4094 nil))))) ""))
+      (check "shm path of 4096 bytes does not fit"
+        (contains (standalone-error (parse (list "--shm" (cat "/" (repeat-str "a" 4095 nil)))))
+                  "invalid --shm path: /"))
+      (check "a space is the first clean path byte"
+        (and (equal (standalone-error (parse (list "--shm" "/tmp/a b"))) "")
+             (contains (standalone-error (parse (list "--shm" (cat "/tmp/a" (bytes-byte 31) "b"))))
+                       "invalid --shm path")))
+      (check "pool cap takes nine digits and no more"
+        (and (= (d/daemoncfg-pool-cap-bytes nine) 17592186044416)
+             (null (d/daemoncfg-pool-env-warning nine))
+             (= (d/daemoncfg-pool-cap-bytes ten) 0)
+             (contains (or (d/daemoncfg-pool-env-warning ten) "") "0016777216")))
+      (check "pool cap stops at 16777216 megabytes"
+        (and (= (d/daemoncfg-pool-cap-bytes cap) 17592186044416)
+             (null (d/daemoncfg-pool-env-warning cap))
+             (= (d/daemoncfg-pool-cap-bytes past) 0)
+             (contains (or (d/daemoncfg-pool-env-warning past) "") "16777217")))
+      (check "verb letters stop at Z"
+        (and (d/daemon-verb-ok "Z") (d/daemon-verb-ok "AZ") (not (d/daemon-verb-ok "A["))
+             (not (d/daemon-verb-ok "["))))
+      (check "verb digits stop at nine"
+        (and (d/daemon-verb-ok "A9") (not (d/daemon-verb-ok "A:"))))
+      (check "the bare shared-memory prefix is already shared memory"
+        (and (d/daemonheader-shm (d/daemon-parse-header "V1 1 SHM_ x"))
+             (not (d/daemonheader-shm (d/daemon-parse-header "V1 1 SHM x")))
+             (d/daemonheader-ok (d/daemon-parse-header "V1 1 SHM_ x"))))
+      (check "29 bytes of room hold the whole capture note"
+        (equal full-note (cat "ERR 1 0 E " (repeat-str "x" 983 nil) " (CUDA Graph capture aborted)\n")))
+      (check "28 bytes of room cut the capture note at 28"
+        (and (equal cut-note (cat "ERR 1 0 E " (repeat-str "x" 984 nil) " (CUDA Graph capture aborted\n"))
+             (fx= (len cut-note) 1023))))))
+
 ;; Runs every section and prints one runner-friendly result with the exact check count.
 (def main () -> i64 !io
   (let* ((tl0 (failure-tests (lifecycle-tests (shm-tests (guard-tests
                (loop-tests (pure-tests (standalone-tests (cli-tests (make-tally 0 nil))))))))))
          (tl1 (edge-tests (bind-tests (ring-length-tests (detach-tests
                 (non-v1-tests (tcp-tests (capture-tests (action-tests (bad-envs) 1 tl0)))))))))
-         (tl (scale-tests tl1)) (failures (tally-failures tl)))
+         (tl (boundary-tests (scale-tests tl1))) (failures (tally-failures tl)))
     (if (null failures)
       (progn (print (cat "SUBMODS_DAEMON_CLI_TEST_PASS checks=" (str (tally-n tl)))) 0)
       (progn (print (cat "SUBMODS_DAEMON_CLI_TEST_FAIL checks=" (str (tally-n tl)) "\n"

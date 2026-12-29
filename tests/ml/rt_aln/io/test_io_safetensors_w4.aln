@@ -200,6 +200,49 @@
       (check! (equal codes (s/repeat (bytes-byte 136) 16)) "underflowed group stores only biased zero codes")
       (check-w4t! (bytes-of e pk) codes 1 32 0 128))))
 
+;; The bytes of these slots, one after the other.
+(def- all-bytes ((e Env) (hs (list str))) -> str !ffi
+  (if (null hs) "" (cat (bytes-of e (car hs)) (all-bytes e (cdr hs)))))
+
+;; Checks a refused load into fresh slots, its exact message, and that it leaves their marker bytes alone.
+(def- refuse-kept! ((e Env) (f str) (name str) (dt i64) (msg str)) -> bool (!ffi !dyn)
+  (let* ((outs (list (slot! e (rt/DT-U32) 256) (slot! e dt 1) (slot! e (rt/DT-U8) 16)))
+         (before (all-bytes e outs)))
+    (check! (equal (call! e "ST_LOAD_QUANT_W4" (cons f (append outs (list "32" name)))) (rt/err-val "ERR_INVALID_ARG" msg))
+            (cat "a load of " name " is refused with its exact message"))
+    (check! (equal (all-bytes e outs) before) (cat "a refused load of " name " leaves every output alone"))))
+
+;; The largest finite weights still quantize, infinity does not, a float16 scale
+;; stops where rounding leaves its largest finite value, and a name that starts with an at sign is a
+;; whole name rather than an empty name with a window.
+(def- boundary-groups! ((e Env) (f str)) -> bool (!ffi !dyn)
+  (let* ((verb "ST_LOAD_QUANT_W4") (pk (slot! e (rt/DT-U32) 256))
+         (sc (slot! e (rt/DT-F32) 1)) (sc16 (slot! e (rt/DT-F16) 1))
+         (cd (slot! e (rt/DT-U8) 16))
+         (peak (cat (s/repeat (bytes-byte 136) 15) (bytes-byte 248))))
+    (refuse-kept! e f "f32-inf" (rt/DT-F32) "non-finite weights found while quantizing")
+    (ack! e verb (list f pk sc cd "32" "f32-max"))
+    (check! (and (equal (bytes-of e sc) (bytes-u32 2115127588)) (equal (bytes-of e cd) peak))
+            "the largest finite F32 weight keeps its exact scale and peak code")
+    (ack! e verb (list f pk sc cd "32" "bf16-max"))
+    (check! (and (equal (bytes-of e sc) (bytes-u32 2115090139)) (equal (bytes-of e cd) peak))
+            "the largest finite BF16 weight keeps its exact scale and peak code")
+    (ack! e verb (list f pk sc cd "32" "f16-max"))
+    (check! (and (equal (bytes-of e sc) (bytes-u32 1175598811)) (equal (bytes-of e cd) peak))
+            "the largest finite F16 weight keeps its exact scale and peak code")
+    (ack! e verb (list f pk sc cd "32" "@0:1:0:32"))
+    (check! (and (equal (bytes-of e sc) (bytes-u32 0))
+                 (equal (bytes-of e cd) (s/repeat (bytes-byte 136) 16)))
+            "a name that starts with an at sign loads whole")
+    (ack! e verb (list f pk sc16 cd "32" "scale-ok"))
+    (check! (and (equal (bytes-of e sc16) (sub (bytes-u32 31743) 0 2))
+                 (equal (bytes-of e cd) peak))
+            "a scale of exactly 65504 still fits float16")
+    (ack! e verb (list f pk sc16 cd "32" "scale-last"))
+    (check! (and (equal (bytes-of e sc16) (sub (bytes-u32 31743) 0 2)) (equal (bytes-of e cd) peak))
+            "a scale just below 65520 rounds to 65504, but the codes come from the scale before rounding")
+    (refuse-kept! e f "scale-over" (rt/DT-F16) "group scale overflows f16; use f32 scales")))
+
 ;; Eleven rows exercise a partial second W4T band and its padded rows across two column tiles.
 (def- extra-groups! ((e Env) (path str)) -> bool (!ffi !dyn !fs !try)
   (let ((tiny (cat (bytes-u32 1) (bytes-u32 2147483649) (s/repeat (bytes-u32 0) 30))))
@@ -207,10 +250,20 @@
     (fixture! path (list (list "band" "F32" (list 11 256) (raw-loop (strbuf-new 11264) "F32" 0 2816))
                          (nonfinite16 "bf16-inf" "BF16" 32640) (nonfinite16 "bf16-nan" "BF16" 32704)
                          (nonfinite16 "f16-inf" "F16" 31744) (nonfinite16 "f16-nan" "F16" 32256)
-                         (list "tiny" "F32" (list 1 32) tiny)))
+                         (list "tiny" "F32" (list 1 32) tiny)
+                         (list "f32-max" "F32" (list 1 32) (cat (s/repeat (bytes-u32 0) 31) (bytes-u32 2139095039)))
+                         (list "f32-inf" "F32" (list 1 32) (cat (s/repeat (bytes-u32 0) 31) (bytes-u32 2139095040)))
+                         (nonfinite16 "bf16-max" "BF16" 32639) (nonfinite16 "f16-max" "F16" 31743)
+                         ;; 32756 is just under half of the scale 65519.996, so its code is 0; half of 65504 would give 1.
+                         (list "scale-last" "F32" (list 1 32)
+                               (cat (s/repeat (bytes-u32 0) 30) (bytes-u32 1191176192) (bytes-u32 1222636031)))
+                         (list "scale-ok" "F32" (list 1 32) (cat (s/repeat (bytes-u32 0) 31) (bytes-u32 1222632448)))
+                         (list "scale-over" "F32" (list 1 32) (cat (s/repeat (bytes-u32 0) 31) (bytes-u32 1222636032)))
+                         (list "@0:1:0:32" "F32" (list 1 32) (s/repeat (bytes-u32 0) 32))))
     (let ((f (open! e "ST_OPEN" path)))
       (quant-case! e f "band" 11 32 nil)
       (group-edges! e f)
+      (boundary-groups! e f)
       (ack! e "ST_CLOSE" (list f)))))
 
 ;; Validate refusals and show that a late failure never commits any destination bytes.
