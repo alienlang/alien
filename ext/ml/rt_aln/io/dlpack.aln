@@ -167,12 +167,12 @@
                    (rt/err-val "ERR_SHAPE" "DLPack tensor is not compact row-major")
                    (data-view tensor dt dims nb)))))))))
 
-  ;; This is a native boundary, not a wire parser: pointers and pointed-to spans must be valid.
+  ;; Native pointers and spans must be valid. DLPack 1.x minor versions are forward-compatible.
   (def- read-managed ((mt int) (version i64)) -> (pair sym any) !ffi
     (cond
       ((or (= mt 0) (not (or (fx= version 8) (fx= version 10))))
        (rt/err-val "ERR_INVALID_ARG" "expected a DLPack descriptor and version 8 or 10"))
-      ((and (fx= version 10) (or (not (fx= (ffi-read-u32 mt 0) 1)) (not (fx= (ffi-read-u32 mt 4) 0))))
+      ((and (fx= version 10) (not (fx= (ffi-read-u32 mt 0) 1)))
        (rt/err-val "ERR_INVALID_ARG" "unsupported DLPack version"))
       ((and (fx= version 10) (let ((flags (ffi-read-u64 mt 24))) (not (or (= flags 0) (= flags 2)))))
        (rt/err-val "ERR_INVALID_ARG" "read-only or unknown DLPack flags"))
