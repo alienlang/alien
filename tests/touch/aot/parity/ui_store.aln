@@ -7,6 +7,7 @@
   (export ui-store-probe-src check-swift-ui-store-regressions check-kotlin-ui-store-regressions)
 
   ;; Build a UI_V1 probe app exercising active-route isolation, Switch TOGGLE+TAP, Scroll/Lazy/Jump, TextField form props, disable/sibling-bind mid-PAN, and NATIVE(18).
+  ;; A NATIVE event traps, and so fails its turn, unless arg1 arrives as the u32 of -3, arg2 as -6 and the text as "ok".
   (def ui-store-probe-src () -> str
     (cat "(caps timer native)\n"
          "(struct State (tap i64) (txt str) (tog i64) (swtap i64) (push i64) (lly i64) (svy i64) (nat i64) (pan i64) (dis i64) (sib i64) (jseq i64))\n"
@@ -32,7 +33,7 @@
          "            (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) a0 (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))))\n"
          "      ((= ek 7) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) 0 (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
          "      ((= ek 16) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (+ (State-pan s) 1) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
-         "      ((= ek 18) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) a0 (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "      ((= ek 18) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (if (and (= (ev-arg1 ev) 4294967293) (= (ev-arg2 ev) -6) (equal (ev-text ev) \"ok\")) a0 (/ 1 0)) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
          "      (t (cons s nil)))))\n"
          "(def view ((s State)) -> VNode\n"
          "  (let ((sw-binds (if (= (State-tog s) 0) (vec (make-bind 5 20) (make-bind 2 2)) (vec (make-bind 5 20) (make-bind 2 2) (make-bind 3 99))))\n"
@@ -405,7 +406,7 @@
          "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 1600, scrollGen: llG, mountGen: llMg)\n"
          "    s.reportScrollView(wireId: svW, handlerId: 11, offsetQ4: 2400, mountGen: svMg)\n"
          "    precondition(s.snapshot.revision == rPush)\n"
-         "    s.dispatchNativeEvent(wireId: natW, handlerId: 80, code: 888, arg1: 1, arg2: 2, payload: \"ok\")\n"
+         "    s.dispatchNativeEvent(wireId: natW, handlerId: 80, code: 888, arg1: 4294967293, arg2: -6, payload: \"ok\")\n"
          "    precondition(s.snapshot.revision == rPush + 1)\n"
          "    let sc = s.snapshot.screens.last!\n"
          "    s.dismissCommittedScreen(screenId: sc.screenId, rootWireId: sc.root.wireId, expectedRev: s.snapshot.revision, expectedCodeEpoch: s.snapshot.codeEpoch, attemptKey: \"p1\")\n"
@@ -600,7 +601,7 @@
       "  check(h.dispatchUI(16, tapM, 16L, arg0 = 32L, arg2 = 32, arg4 = 2L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI, expectedMountEpoch = s0.mountEpoch) == 0)"
       "  check(h.dispatchLazyScroll(llM, 10L, 42L, 1600L, s0.codeEpoch, s0.mountEpoch, mg, llI) == 0)"
       "  check(h.snapshot.value.revision == rPush)"
-      "  check(h.dispatchUI(18, natM, 80L, arg0 = 888L, text = \"ok\", expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = natI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.dispatchUI(18, natM, 80L, arg0 = 888L, arg1 = -3L, arg2 = -6, text = \"ok\", expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = natI, expectedMountEpoch = s0.mountEpoch) == 0)"
       "  check(h.snapshot.value.revision == rPush + 1L)"
       "  val sc = h.snapshot.value.tree.screens.last()"
       "  val scKey = h.nodeIdentKey(\"S${sc.screenId}\", sc.root)"

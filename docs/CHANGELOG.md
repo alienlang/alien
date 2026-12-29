@@ -125,6 +125,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Public header break: `ext/touch/ios/am_ios_reconciler.h` dropped the transitive `#include "../core/am_primitives.h"`.
   Callers naming `AmPrimSection` or `AmPrimPinned` must now `#include "../core/am_primitives.h"` directly.
   `am_ios_host_sticky_header` now takes `const void *` sections and `void *` output; typed function pointers must update.
+- **Native views in generated Swift apps report two more numbers:** `emitEvent`, the callback that
+  `<AppName>NativeViewSlot.makeNativeView` hands to a hand-written view, now takes `(Int32, UInt32, Int32, String)`:
+  the event code, two integers and the payload. Kotlin had them already; from Swift, `update` always got 0 for both.
+  Source break for apps with their own Swift slot: give `emitEvent` the new type, and pass `0, 0` where a view has
+  nothing to add. Direct calls of `dispatchNativeEvent` must name `arg1:` and `arg2:`, which have no defaults.
 - **Touch `am_anim.h` keeps only what sibling hosts need:** the header still declares the six shared records
   (`AmAnimEngine`, `AmAnimHandle`, `AmSpringConfig`, `AmDecayConfig`, `AmHeroRect`, `AmAnimOut`), the 20 entry
   points, `AM_ANIM_MAX_SLOTS`, `AM_ANIM_INVALID_SLOT`, the default rest epsilons and the Q4/Q8 formats.
