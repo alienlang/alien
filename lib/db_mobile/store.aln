@@ -264,7 +264,7 @@
     (let ((name-off (fx+ off 16)))
       (and (fx<= nl (STORE-MAX-ENC-NAME-BYTES)) (fx= (len exp-ed) 16) (fx= (len exp-name) nl)
            (string-eq-at b off exp-ed) (string-eq-at b name-off exp-name)
-           (edition-id-valid-p exp-ed) (enc-name-valid-p exp-name))))
+           (hex-range-p exp-ed 0 16) (enc-name-valid-p exp-name))))
 
   ;; Wrap an encoder result, reporting nil as StoreBadArg.
   (def- (or-bad-arg a) ((v (? a))) -> (res/Result a StoreErr)
@@ -283,7 +283,7 @@
     (and (sg/durability-valid-p m c) (fx>= hb 1) (fx<= hb (dbt/DB-U60-MAX)) (owner-valid-p ed nm)))
 
   ;; Little-endian magic: ADMT for .stable, ADMK for .created.
-  (def- creation-magic ((stable bool)) -> i64 (if stable (bytes-u32-at "ADMT" 0) (bytes-u32-at "ADMK" 0)))
+  (def- creation-magic ((stable bool)) -> i64 (if stable 1414349889 1263354945))
 
   ;; Encode a .stable (ADMT) or .created (ADMK) record, or nil when a field is invalid:
   ;; magic(4) ver(4) mode(1) cls(1) pad(2) heap-budget(8) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
@@ -331,14 +331,15 @@
       (if (not (and (sg/durability-valid-p m c) (owner-valid-p ed nm)))
         nil
         (let* ((nl (len nm))
-               ((s0 !strbuf) (open-rec! (bytes-u32-at "ADMD" 0) (fx+ 34 nl)))
+               ((s0 !strbuf) (open-rec! 1145914433 (fx+ 34 nl)))
                ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u32! s0 (fxor m (fxshl c 8))) nl)))
           (seal-rec! (strbuf-push-str! (strbuf-push-str! s1 ed) nm))))))
 
   ;; Decode and validate .destroying (ADMD) against expected ed-id and enc-name (nil if invalid).
   (def dec-destroy-rec ((b str) (exp-ed str) (exp-name str)) -> (? DestroyRec)
     (let ((nl (if (fx< (len b) 35) 0 (bytes-u16-at b 12))))
-      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 34 nl) (bytes-u32-at "ADMD" 0))) (not (fx= (bytes-u16-at b 10) 0)))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 34 nl) 1145914433))
+              (not (fx= (bytes-u16-at b 10) 0)))
         nil
         (let ((m (byte b 8)) (c (byte b 9)))
           (if (or (not (sg/durability-valid-p m c)) (not (rec-owner-ok-p b 14 nl exp-ed exp-name)))
@@ -361,21 +362,23 @@
               (if bk (not (boot-id-valid-p bid)) (not (fx= (len bid) 0))))
         nil
         (let* ((nl (len nm)) (bl (len bid))
-               ((s0 !strbuf) (open-rec! (bytes-u32-at "ADMF" 0) (fx+ 36 (fx+ nl bl))))
+               ((s0 !strbuf) (open-rec! 1179468865 (fx+ 36 (fx+ nl bl))))
                ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s0 (if bk 1 0)) (fxor nl (fxshl bl 16)))))
           (seal-rec! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 ed) nm) bid))))))
 
   ;; Decode and validate .write-failed (ADMF) against expected ed-id and enc-name (nil if invalid).
   (def dec-failed-rec ((b str) (exp-ed str) (exp-name str)) -> (? WriteFailedRec)
     (let* ((lens (if (fx< (len b) 37) 0 (bytes-u32-at b 12))) (nl (fxand lens 65535)) (bl (fxshr lens 16)))
-      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 36 (fx+ nl bl)) (bytes-u32-at "ADMF" 0)))
-              (not (fx= (fxshr (bytes-u32-at b 8) 8) 0))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 36 (fx+ nl bl)) 1179468865))
               (not (rec-owner-ok-p b 16 nl exp-ed exp-name)))
         nil
-        (let* ((bkb (byte b 8)) (off (fx+ 32 nl)) (bid (sub b off (fx+ off bl))))
-          (if (or (and (fx= bkb 0) (fx= bl 0)) (and (fx= bkb 1) (boot-id-valid-p bid)))
-            (WriteFailedRec (fx= bkb 1) bid exp-ed exp-name)
-            nil)))))
+        (let ((flag (bytes-u32-at b 8)))
+          (cond
+            ((and (fx= flag 0) (fx= bl 0)) (WriteFailedRec nil "" exp-ed exp-name))
+            ((and (fx= flag 1) (fx>= bl 1) (fx<= bl (STORE-MAX-BOOT-BYTES)))
+             (let* ((off (fx+ 32 nl)) (bid (sub b off (fx+ off bl))))
+               (if (boot-id-valid-p bid) (WriteFailedRec t bid exp-ed exp-name) nil)))
+            (t nil))))))
 
   ;; Result form of enc-failed-rec.
   (def admf-encode ((rec WriteFailedRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-failed-rec rec)))
@@ -398,17 +401,12 @@
   ;; any `.intent-failed-*` entry (including bare `".intent-failed-"` with empty suffix) NOT proven to name a
   ;; different known boot from current-boot fails closed (t).
   (def intent-failed-active-p ((fname str) (cur-boot-known bool) (cur-boot-id str)) -> bool
-    (let ((n (len fname)))
-      (if (or (fx< n 15) (not (string-eq-at fname 0 ".intent-failed-")))
-        nil
-        (let ((suffix (sub fname 15 n)))
-          (cond
-            ((not cur-boot-known) t)
-            ((not (boot-id-valid-p cur-boot-id)) t)
-            ((equal suffix "unknown") t)
-            ((not (boot-id-valid-p suffix)) t)
-            ((equal suffix cur-boot-id) t)
-            (t nil))))))
+    (and (string-eq-at fname 0 ".intent-failed-")
+         (or (not cur-boot-known)
+             (let ((n (len fname)))
+               (or (and (fx= n (fx+ 15 (len cur-boot-id))) (string-eq-at fname 15 cur-boot-id))
+                   (not (boot-id-valid-p cur-boot-id))
+                   (not (boot-id-valid-p (sub fname 15 n))))))))
 
   ;; True iff a `.write-failed` ReadVal quarantines an open in the current boot (storage design section 6.4):
   ;; absent -> nil; unreadable or invalid -> t; unknown/Web -> t; known -> t unless proven different from cur-boot.
@@ -416,16 +414,13 @@
                                    (cur-boot-id str)) -> bool
     (match wf
       ((ReadAbsent) nil)
-      ((ReadUnreadable) t)
       ((ReadOk bytes)
-       (match (admf-decode bytes exp-ed exp-name)
-         ((res/Err _) t)
-         ((res/Ok rec)
-          (cond
-            ((not (writefailedrec-boot-known rec)) t)
-            ((or (not cur-boot-known) (not (boot-id-valid-p cur-boot-id))) t)
-            ((equal (writefailedrec-boot-id rec) cur-boot-id) t)
-            (t nil)))))))
+       (or (not cur-boot-known)
+           (let ((rec (dec-failed-rec bytes exp-ed exp-name)))
+             (or (null rec) (not (writefailedrec-boot-known rec))
+                 (equal (writefailedrec-boot-id rec) cur-boot-id)
+                 (not (boot-id-valid-p cur-boot-id))))))
+      ((ReadUnreadable) t)))
 
   ;; Evidence of Use, Edition Classifier, and Destruction Gate (sections 3.2, 5.3)
 
@@ -760,7 +755,10 @@
       (strbuf-to-str (strbuf-push-str! s2 fnm))))
 
   ;; Edition prefix "<enc-name>/<ed-id>/".
-  (def- ed-pref ((nm str) (ed str)) -> str (sim-key nm ed ""))
+  (def- ed-pref ((nm str) (ed str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx+ (fx+ (len nm) (len ed)) 2)))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! s0 nm) 47)))
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! s1 ed) 47))))
 
   ;; Edition key for quarantine registries: "<enc-name>/<ed-id>".
   (def- ed-key ((nm str) (ed str)) -> str (sl/dbm-cat3 nm "/" ed))
@@ -898,10 +896,11 @@
 
   ;; Stat one file's length from pending as StatVal.
   (def sim-stat ((fs SimFs) (nm str) (ed str) (fnm str)) -> StatVal
-    (match (sim-read fs nm ed fnm)
-      ((ReadAbsent) (StatAbsent))
-      ((ReadUnreadable) (StatUnreadable))
-      ((ReadOk b) (StatSize (len b)))))
+    (let ((k (sim-key nm ed fnm)))
+      (if (has (simfs-unreadable fs) k)
+        (StatUnreadable)
+        (let ((b (get (simfs-pending fs) k)))
+          (if (null b) (StatAbsent) (StatSize (len b)))))))
 
   ;; List all filenames currently present in pending under `<nm>/<ed>/`.
   (def- collect-ed-files ((ks (list str)) (pref str) (plen i64) (acc (list str))) -> (list str)
@@ -979,7 +978,7 @@
       (let ((k (car ks)))
         (mark-lost-pref (cdr ks) pref plen pend dur
           (if (and (edition-key-p k pref plen)
-                   (not (and (has pend k) (has dur k) (equal (get pend k) (get dur k)))))
+                   (not (equal (get pend k) (get dur k))))
             (put lost k t)
             lost)))))
 
@@ -1075,11 +1074,27 @@
       ((intent-failed-active-p (car files) bk bid) t)
       (t (any-intent-failed-active-p (cdr files) bk bid))))
 
-  ;; Classify edition `<nm>/<ed>` inside fs.
+  ;; Finish the evidence check only for classes that a post-creation engine file can change.
+  (def- sim-classify-files ((fs SimFs) (nm str) (ed str) (state EdState)) -> EdState
+    (let ((pref (ed-pref nm ed)))
+      (if (any-post-create-file-p
+            (collect-ed-files (map-keys (simfs-pending fs)) pref (len pref) nil))
+        (EdCorrupt)
+        state)))
+
+  ;; Check directory readability first, then list files only when they can affect the class.
   (def sim-classify ((fs SimFs) (nm str) (ed str)) -> EdState
-    (classify-edition ed nm (sim-read fs nm ed ".destroying") (sim-read fs nm ed ".created")
-                      (sim-read fs nm ed ".stable") (sim-read fs nm ed "manifest.0")
-                      (sim-read fs nm ed "manifest.1") (sim-stat fs nm ed "log-1.adml") (sim-list fs nm ed)))
+    (let* ((files (if (has (simfs-unreadable fs) (sim-key nm ed "."))
+                    (ListUnreadable)
+                    (ListOk nil)))
+           (state (classify-edition ed nm (sim-read fs nm ed ".destroying")
+                    (sim-read fs nm ed ".created") (sim-read fs nm ed ".stable")
+                    (sim-read fs nm ed "manifest.0") (sim-read fs nm ed "manifest.1")
+                    (sim-stat fs nm ed "log-1.adml") files)))
+      (match state
+        ((EdUnstable _) (sim-classify-files fs nm ed state))
+        ((EdGarbage) (sim-classify-files fs nm ed state))
+        (_ state))))
 
   ;; Delete every file in files except `keep-fn` from `<nm>/<ed>/`.
   (def- sim-unlink-except ((fs SimFs) (nm str) (ed str) (files (list str)) (keep-fn str)) -> SimFs
