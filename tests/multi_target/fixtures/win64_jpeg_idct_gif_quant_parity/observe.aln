@@ -1,0 +1,65 @@
+(module observe
+  (import str :as s)
+  (export noise ints words word-runs palette bytes)
+
+  ;; Step a 32-bit linear congruential generator; the value is its state without the low byte.
+  (def noise ((state i64)) -> i64 (fxand (fx+ (fx* state 69069) 1) 4294967295))
+
+  ;; Join the decimal values of cells i to n.
+  (def ints ((v &i64-vec) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n) (s/join-nonempty (reverse acc) ",")
+      (ints v (fx+ i 1) n (cons (str (i64-vec-ref v i)) acc))))
+
+  ;; Append the four bytes of a word, lowest first, which is pixel order.
+  (def- push-word ((out !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! (strbuf-push-byte! out (fxand w 255)) (fxand (fxshr w 8) 255))
+        (fxand (fxshr w 16) 255))
+      (fxand (fxshr w 24) 255)))
+
+  ;; Collect the words of a plane as bytes.
+  (def- plane-loop ((v &i32-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (i32-vec-len v)) (s/bytes-to-hex (strbuf-to-str out))
+      (plane-loop v (fx+ i 1) (push-word out (i32-vec-ref v i)))))
+
+  ;; Show the whole plane, so that cells the transform must not touch are compared too.
+  (def words ((v &i32-vec)) -> str (plane-loop v 0 (strbuf-new 256)))
+
+  ;; Name a run of equal cells; a run of one has no count.
+  (def- run-text ((cell str) (n i64)) -> str (if (fx= n 1) cell (cat cell "*" (str n))))
+
+  ;; Fold a list of cells into runs.
+  (def- runs ((cells (list str)) (cell str) (n i64) (acc (list str))) -> str
+    (cond ((null cells) (s/join-nonempty (reverse (cons (run-text cell n) acc)) ","))
+          ((equal (car cells) cell) (runs (cdr cells) cell (fx+ n 1) acc))
+          (t (runs (cdr cells) (car cells) 1 (cons (run-text cell n) acc)))))
+
+  ;; Hex text of the plane's words, last word first in the walk so that the list is in order.
+  (def- word-cells ((v &i32-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (word-cells v (fx- i 1)
+        (cons (s/bytes-to-hex (strbuf-to-str (push-word (strbuf-new 4) (i32-vec-ref v i)))) acc))))
+
+  ;; Show a plane as runs of equal words.
+  (def word-runs ((v &i32-vec)) -> str
+    (let ((cells (word-cells v (fx- (i32-vec-len v) 1) nil))) (runs (cdr cells) (car cells) 1 nil)))
+
+  ;; Hex text of the palette entries in order, red byte first; an entry above 24 bits is shown in decimal.
+  (def- palette-cells ((v i64-vec) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (let ((e (i64-vec-ref v i)))
+        (palette-cells v (fx- i 1)
+          (cons (if (fx= (fxshr e 24) 0) (sub (s/bytes-to-hex (strbuf-to-str (push-word (strbuf-new 4) e))) 0 6) (str e)) acc)))))
+
+  ;; Show a palette as runs of equal entries.
+  (def palette ((v i64-vec)) -> str
+    (let ((cells (palette-cells v (fx- (i64-vec-len v) 1) nil))) (runs (cdr cells) (car cells) 1 nil)))
+
+  ;; Collect the bytes of a buffer.
+  (def- byte-loop ((v u8-vec) (i i64) (out !strbuf)) -> str
+    (if (fx>= i (u8-vec-len v)) (s/bytes-to-hex (strbuf-to-str out))
+      (byte-loop v (fx+ i 1) (strbuf-push-byte! out (u8-vec-ref v i)))))
+
+  ;; Show a byte buffer as hex text.
+  (def bytes ((v u8-vec)) -> str (byte-loop v 0 (strbuf-new 256))))
