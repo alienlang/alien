@@ -66,7 +66,34 @@
       (expect "C trigraph rejected" (r/Err "C trigraph in header")
               (gate/header-exports "RT_FFI_API int alien_ml_x(void); ??=" "alien_ml_"))
       (expect "C trigraph in comment rejected" (r/Err "C trigraph in header")
-              (gate/header-exports "// note ??/\nRT_FFI_API int alien_ml_x(void);\nRT_FFI_API int alien_ml_y(void);" "alien_ml_"))))))
+              (gate/header-exports "// note ??/\nRT_FFI_API int alien_ml_x(void);\nRT_FFI_API int alien_ml_y(void);" "alien_ml_"))
+      (expect "an identifier that only starts with the annotation isn't one" '("alien_ml_real")
+              (unwrap-exports (gate/header-exports
+                "RT_FFI_APIX int alien_ml_fake(void);\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")))
+      (expect "the prefix alone isn't a name, and one more byte is"
+              (list (r/Err "malformed RT_FFI_API declaration at offset 0") '("alien_ml_x"))
+              (list (gate/header-exports "RT_FFI_API int alien_ml_(void);" "alien_ml_")
+                    (unwrap-exports (gate/header-exports "RT_FFI_API int alien_ml_x(void);" "alien_ml_"))))
+      (expect "a semicolon can't hide inside the parameter list"
+              (list (r/Err "malformed RT_FFI_API declaration at offset 0") '("alien_ml_x"))
+              (list (gate/header-exports "RT_FFI_API int alien_ml_x(void; void);" "alien_ml_")
+                    (unwrap-exports (gate/header-exports "RT_FFI_API int alien_ml_x(int (*cb)(void));" "alien_ml_"))))
+      (expect "an endif with nothing to close, beside one that closes a conditional"
+              (list (r/Err "unmatched #endif") '("alien_ml_real"))
+              (list (gate/header-exports "#endif\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")
+                    (unwrap-exports (gate/header-exports
+                      "#if 0\nint hidden(void);\n#endif\nRT_FFI_API int alien_ml_real(void);" "alien_ml_"))))
+      (expect "a conditional left open, beside the same conditional closed"
+              (list (r/Err "unterminated C conditional") '("alien_ml_real"))
+              (list (gate/header-exports "#if 0\nint hidden(void);\n" "alien_ml_")
+                    (unwrap-exports (gate/header-exports
+                      "#if 0\nint hidden(void);\n#endif\nRT_FFI_API int alien_ml_real(void);" "alien_ml_"))))
+      (expect "an else outside a conditional, beside one inside it"
+              (list (r/Err "unexpected preprocessor alternative outside an inner conditional") '("alien_ml_real"))
+              (list (gate/header-exports "#else\nRT_FFI_API int alien_ml_real(void);" "alien_ml_")
+                    (unwrap-exports (gate/header-exports
+                      "#if 0\nint hidden(void);\n#else\nint other(void);\n#endif\nRT_FFI_API int alien_ml_real(void);"
+                      "alien_ml_"))))))))
 
 ;; Put a disabled declaration next to a valid one so the test cannot pass with just a no-exports error.
 (def- conditional-header ((label str) (start str) (body str)) -> i64 !io

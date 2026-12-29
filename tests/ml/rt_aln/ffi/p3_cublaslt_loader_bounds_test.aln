@@ -1,0 +1,160 @@
+;;; tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln -- Exact argument limits of the cuBLASLt and loader boundaries.
+;;; The rt_aln section of tests/ml/run_ml_tests.aln finds and runs it. To run it alone:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/ffi/p3_cublaslt_loader_bounds_test.aln --link-exe BIN --link-lib dl --link-lib pthread \
+;;;     --link-lib m && BIN
+;;; Each check puts a value on a limit and the next value past it through the same public wrapper, which is the part
+;;; the fixture suites in tests/ml/rt_aln/p1_ffi_cublaslt_test.aln and p1_ffi_dl_test.aln leave open. A null API proves
+;;; that an accepted value reached dispatch, because it answers ERR_NO_SYMBOL there and ERR_INVALID_ARG before it.
+;;; Where a wrapper looks for its function first, Alien callbacks stand in for the vendor exports. No GPU is needed.
+
+(import core.error :as rt)
+(import ffi.cublaslt :as lt)
+(import ffi.dl_loader :as dl)
+(import str :as s)
+
+;; One failed check stops the suite with its label, so the broken limit is the one named.
+(def- check ((label str) (ok bool)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " label)) 1) (error (cat "[FAIL] " label))))
+
+;; True when r is an error carrying exactly this code.
+(def- code? ((r (pair sym any)) (code str)) -> bool
+  (and (eq (car r) 'err) (equal (rt/rt-err-code r) code)))
+
+;; True when the wrapper refused the argument before any vendor call.
+(def- invalid? ((r (pair sym any))) -> bool (code? r "ERR_INVALID_ARG"))
+
+;; True when the argument passed validation and only the absent vendor export stopped the call.
+(def- dispatched? ((r (pair sym any))) -> bool (code? r "ERR_NO_SYMBOL"))
+
+;; True when evaluating form raises an error whose text contains want.
+(defmacro raises (want form)
+  `(let ((r# (xa-try (lambda () ,form))))
+     (and (eq (at r# 0) 'err) (s/contains (str (at r# 1)) ,want))))
+
+;; ---- Vendor stand-ins ----
+
+;; Hands back one layout whatever geometry validation let through.
+(def- mock-layout ((out int) (dtype i64) (rows int) (cols int) (ld i64)) -> i64 !ffi
+  (ffi-write-ptr out 0 901) 0)
+
+;; Reports the count the handle asks for, without touching the output buffer. Handles 998 and 999 ask for
+;; zero and -1, since a handle of zero wouldn't get past validation.
+(def- mock-heuristic ((h int) (desc int) (la int) (lb int) (lc int) (ld int) (pref int) (cap i64) (out int) (count int))
+  -> i64 !ffi
+  (ffi-write-i32 count 0 (cond ((= h 998) 0) ((= h 999) -1) (t h))) 0)
+
+;; Accepts every matmul that validation let through.
+(def- mock-matmul ((h int) (desc int) (alpha int) (a int) (la int) (b int) (lb int) (beta int)
+                   (c int) (lc int) (d int) (ld int) (algo int) (ws int) (size int) (stream int)) -> i64 0)
+
+;; The three exports whose wrappers look for their function before they judge their arguments.
+(def- mock-api () -> lt/CublasLtApi !ffi
+  (lt/make-cublasltapi 0 0 0 0
+    (ffi-callback mock-matmul ((h c-ptr) (desc c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr)
+                               (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (ws c-ptr)
+                               (size u64) (stream c-ptr)) -> i32)
+    0 0 0
+    (ffi-callback mock-layout ((out c-ptr) (dtype i32) (rows u64) (cols u64) (ld i64)) -> i32)
+    0 0 0 0 0
+    (ffi-callback mock-heuristic ((h c-ptr) (desc c-ptr) (la c-ptr) (lb c-ptr) (lc c-ptr) (ld c-ptr) (pref c-ptr)
+                                  (cap i32) (out c-ptr) (count c-ptr)) -> i32)
+    0 0 0 0 0 0 0 0 0 0 0
+    0 0 0 0 0 0 0 0 0 0 0))
+
+;; ---- Attribute and preference values, judged before dispatch ----
+
+;; Signed byte, pointer and unsigned attribute values at both ends of what the vendor fields hold.
+(def- check-attributes () -> i64 (!ffi !io)
+  (let ((api (lt/cublaslt-null-api)) (desc 701) (pref 801))
+    (+ (check "i8 attribute takes -128 and refuses -129"
+         (and (dispatched? (lt/cublaslt-matmul-desc-set-i8! api desc 25 -128))
+              (invalid? (lt/cublaslt-matmul-desc-set-i8! api desc 25 -129))))
+       (check "i8 attribute takes 127 and refuses 128"
+         (and (dispatched? (lt/cublaslt-matmul-desc-set-i8! api desc 25 127))
+              (invalid? (lt/cublaslt-matmul-desc-set-i8! api desc 25 128))))
+       (check "pointer attribute takes null to clear a binding and refuses -1"
+         (and (dispatched? (lt/cublaslt-matmul-desc-set-ptr! api desc 17 0))
+              (invalid? (lt/cublaslt-matmul-desc-set-ptr! api desc 17 -1))))
+       (check "pointer attribute takes the largest u64 and refuses one more"
+         (and (dispatched? (lt/cublaslt-matmul-desc-set-ptr! api desc 17 18446744073709551615))
+              (invalid? (lt/cublaslt-matmul-desc-set-ptr! api desc 17 18446744073709551616))))
+       (check "u32 preference takes the largest u32 and refuses one more"
+         (and (dispatched? (lt/cublaslt-pref-set-u32! api pref 3 4294967295))
+              (invalid? (lt/cublaslt-pref-set-u32! api pref 3 4294967296))))
+       (check "u64 preference takes a zero budget and refuses -1"
+         (and (dispatched? (lt/cublaslt-pref-set-u64! api pref 1 0))
+              (invalid? (lt/cublaslt-pref-set-u64! api pref 1 -1)))))))
+
+;; ---- The typed GEMM convenience path ----
+
+;; One f32 GEMM with n of 5 and k of 7, leaving open only what a check varies. A is stored transposed
+;; unless the caller says otherwise, so its stored rows are k, and C has m rows.
+(def- gemm ((m i64) (trans-a i64) (lda i64) (ldc i64) (beta f64) (c int)) -> (pair sym any) !ffi
+  (lt/cublaslt-gemm-f32! (lt/cublaslt-null-api) 501 m 5 7 trans-a 0 1.25 101 lda 201 10 beta c ldc 401 12 4096 512 601))
+
+;; Geometry that is exactly tight enough, and the first value that isn't.
+(def- check-gemm () -> i64 (!ffi !io)
+  (+ (check "lda equal to the stored rows of A works and one less doesn't"
+       (and (dispatched? (gemm 3 1 7 11 -0.5 301)) (invalid? (gemm 3 1 6 11 -0.5 301))))
+     (check "ldc equal to m works and one less doesn't"
+       (and (dispatched? (gemm 3 1 9 3 -0.5 301)) (invalid? (gemm 3 1 9 2 -0.5 301))))
+     (check "m of one works and m of zero doesn't"
+       (and (dispatched? (gemm 1 1 9 11 -0.5 301)) (invalid? (gemm 0 1 9 11 -0.5 301))))
+     (check "a conjugate transpose isn't a real-valued transpose flag"
+       (and (dispatched? (gemm 3 1 9 11 -0.5 301))
+            (invalid? (gemm 3 (lt/CUBLAS_OP_C) 9 11 -0.5 301))))
+     (check "a null C needs a zero beta"
+       (and (dispatched? (gemm 3 1 9 11 0.0 0)) (invalid? (gemm 3 1 9 11 -0.5 0))))))
+
+;; ---- Raw wrappers behind vendor stand-ins ----
+
+;; Heuristic capacity and count, layout rows, and the workspace size the matmul will carry.
+(def- check-raw () -> i64 (!ffi !io)
+  (let* ((api (mock-api)) (buf (dl/c-alloc 192))
+         (_ (if (= buf 0) (error "test scratch OOM") nil))
+         (n (+ (check "heuristic capacity takes the largest i32 and refuses one more"
+                 (and (equal (lt/cublaslt-algo-get-heuristic api 1 701 901 902 903 904 801
+                               2147483647 buf 206158430112) '(ok . 1))
+                      (invalid? (lt/cublaslt-algo-get-heuristic api 1 701 901 902 903 904 801
+                                  2147483648 buf 206158430208))))
+               (check "a heuristic count of zero is an answer and a negative one isn't"
+                 (and (equal (lt/cublaslt-algo-get-heuristic api 998 701 901 902 903 904 801 2 buf 192) '(ok . 0))
+                      (code? (lt/cublaslt-algo-get-heuristic api 999 701 901 902 903 904 801 2 buf 192) "ERR_CUDA")))
+               (check "a layout of zero rows works and a negative row count doesn't"
+                 (and (equal (lt/cublaslt-layout-create api 0 0 5 0) '(ok . 901))
+                      (invalid? (lt/cublaslt-layout-create api 0 -1 5 0))))
+               (check "matmul workspace takes the largest u64 and refuses one more"
+                 (and (equal (lt/cublaslt-matmul api 501 701 101 102 103 104 105 106 107 108 109 110 0 4096
+                               18446744073709551615 0) '(ok))
+                      (invalid? (lt/cublaslt-matmul api 501 701 101 102 103 104 105 106 107 108 109 110 0 4096
+                                  18446744073709551616 0)))))))
+    (dl/c-free buf)
+    n))
+
+;; ---- The dynamic loader ----
+
+;; Loader flags at both ends of a nonnegative C int, and the top of an int32_t cell. A missing library
+;; separates the two answers, because accepted flags reach dlopen and refused ones never do.
+(def- check-loader () -> i64 (!ffi !io !try)
+  (let* ((missing (list "libalien-missing-bounds.so.0"))
+         (p (dl/c-calloc 1 8))
+         (n (+ (check "loader flags of zero reach dlopen and -1 doesn't"
+                 (and (code? (dl/dl-open-first missing 0) "ERR_NOT_FOUND")
+                      (invalid? (dl/dl-open-first missing -1))))
+               (check "loader flags take the largest C int and refuse one more"
+                 (and (code? (dl/dl-open-first missing 2147483647) "ERR_NOT_FOUND")
+                      (invalid? (dl/dl-open-first missing 2147483648))))
+               (check "an int32_t cell holds its largest value and refuses one more"
+                 (and (not (raises "out of range" (dl/c-write-i32! p 0 2147483647)))
+                      (fx= (dl/c-read-i32 p 0) 2147483647)
+                      (raises "out of range" (dl/c-write-i32! p 0 2147483648))
+                      (fx= (dl/c-read-i32 p 0) 2147483647))))))
+    (dl/c-free p)
+    n))
+
+;; Runs every group and prints the marker with their number.
+(def main () -> i64 (!ffi !io !try)
+  (let ((n (+ (+ (check-attributes) (check-gemm)) (+ (check-raw) (check-loader)))))
+    (print (cat "P3_CUBLASLT_LOADER_BOUNDS_OK (" (str n) " checks)"))
+    0))
