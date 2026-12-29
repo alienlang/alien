@@ -4,7 +4,7 @@
 (import webp_vp8.build :only (sum-fails))
 (import webp_vp8.golden_checks)
 (import webp_vp8_suite.decode :only (test-bool-and-geom test-vp8-synthetic test-vp8-get-signed-range255
-                            test-yuv-upsample))
+                            test-yuv-upsample test-vp8-stream-fallback))
 (import webp_vp8_suite.container_budget :only (test-vp8x-alph-anim test-huff-mixed-secondary
                             test-budget-rejections))
 (import webp_vp8_suite.features_anim :only (test-seg-and-features test-anim-h1-and-512 test-prealloc-and-alph-adj))
@@ -16,6 +16,7 @@
 (def- run-suite ((n-mut i64)) -> str (!io !fs-ro)
   (let ((fails (sum-fails
                  (list (test-bool-and-geom) (test-vp8-get-signed-range255) (test-vp8-synthetic) (test-yuv-upsample)
+                       (test-vp8-stream-fallback)
                        (test-vp8x-alph-anim) (test-budget-rejections) (test-huff-mixed-secondary)
                        (test-seg-and-features) (test-anim-h1-and-512)
                        (test-prealloc-and-alph-adj) (test-trackb-hardening) (test-w38-conformance)

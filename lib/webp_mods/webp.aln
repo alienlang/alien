@@ -30,7 +30,6 @@
   (import webp_pixels :as p)
   (import webp_transform :as tr)
   (import webp_vp8_decode :as vd)
-  (import webp_vp8_yuv :as vy)
 
   ;; Container probe metadata (zero pixel allocation).
   (struct WebpProbe (width i64) (height i64) (has-alpha bool) (has-anim bool) (format sym))
@@ -413,15 +412,6 @@
         ((fx> comp 1) "webp: invalid ALPH compression")
         (t ""))))
 
-  ;; Converts decoded YUV420 planes plus an optional w*h alpha plane (empty = opaque) into RGBA (fancy or nearest).
-  (def- yuv-rgba ((yuv vd/Vp8Yuv) (alpha u8-vec) (fancy bool)) -> u8-vec
-    (let ((w (vd/vp8yuv-width yuv)) (h (vd/vp8yuv-height yuv)))
-      (if fancy
-        (vy/vp8-yuv-to-rgba (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                            alpha w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv))
-        (vy/vp8-yuv-to-rgba-nearest (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv)
-                                    alpha w h (vd/vp8yuv-y-stride yuv) (vd/vp8yuv-uv-stride yuv)))))
-
   ;; Clamps a codec dimension cap to the 14-bit VP8 maximum.
   (def- vp8-cap ((m i64)) -> i64
     (if (fx< m 16383) m 16383))
@@ -438,12 +428,7 @@
                                                 (vp8-cap (c/codeclimits-max-height lim)) (c/codeclimits-max-pixels lim)
                                                 (c/codeclimits-max-bytes lim) fancy alpha t0)
       ((res/Ok sr) (res/Ok (car sr)))
-      ((res/Err e)
-       (if (fx> (len e) 0)
-         (webp-err e)
-         (match (decode-vp8-yuv s s0 e0 lim)
-           ((res/Err e2) (webp-err e2))
-           ((res/Ok yuv) (res/Ok (yuv-rgba yuv alpha fancy))))))))
+      ((res/Err e) (webp-err e))))
 
   ;; Decodes one VP8 chunk [s0, e0) with optional ALPH [as0, ae0) into RGBA u8-vec.
   ;; The ALPH plane is decoded first (after the zero-allocation VP8 header check) so no RGBA copy is ever made.

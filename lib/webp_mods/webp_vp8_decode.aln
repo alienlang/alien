@@ -1770,11 +1770,29 @@
                                   (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0)
                                   alpha)))))))
 
-  ;; Exact RFC 6386 138 KiB L2-hot 3-slot streaming VP8 -> RGBA8 decoder taking pre-built Vp8Tables and optional alpha.
+  ;; Decodes a frame that the streaming core declined: no SIMD kernel, a frame too small for it, a token partition that starts with
+  ;; byte 255, or a max-bytes below its buffers. Goes through whole YUV planes; the error names the reason when that fails too.
+  (def- vp8-decode-rgba-planes ((s str) (start i64) (end i64)
+                                (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)
+                                (fancy bool) (alpha u8-vec)) -> (res/Result (pair u8-vec (pair i64 i64)) str)
+    (match (vp8-decode-yuv-limits s start end max-w max-h max-px max-bytes)
+      ((res/Err e) (vp8-err e))
+      ((res/Ok pl)
+       (let* ((w (vp8yuv-width pl)) (h (vp8yuv-height pl)) (y-st (vp8yuv-y-stride pl)) (uv-st (vp8yuv-uv-stride pl))
+              (rg (if fancy
+                    (yuv/vp8-yuv-to-rgba (vp8yuv-y pl) (vp8yuv-u pl) (vp8yuv-v pl) alpha w h y-st uv-st)
+                    (yuv/vp8-yuv-to-rgba-nearest (vp8yuv-y pl) (vp8yuv-u pl) (vp8yuv-v pl) alpha w h y-st uv-st))))
+         (if (fx= (u8-vec-len rg) 0)
+           (vp8-err "webp: VP8 dimensions exceed limits")
+           (res/Ok (cons rg (cons w h))))))))
+
+  ;; Exact RFC 6386 138 KiB L2-hot 3-slot streaming VP8 -> RGBA8 decoder taking pre-built Vp8Tables and optional alpha. Frames that
+  ;; the streaming core declines take the slower plane decoder. No u8-vec holds the RGBA of more than 67,108,864 pixels.
   (def vp8-decode-rgba-stream-alpha-tbl ((s str) (start i64) (end i64)
                                          (max-w i64) (max-h i64) (max-px i64) (max-bytes i64)
                                          (fancy bool) (alpha u8-vec) (t0 Vp8Tables)) -> (res/Result (pair u8-vec (pair i64 i64)) str)
-    (let* ((rg (vp8-decode-rgba-stream-into! s start end max-w max-h max-px max-bytes fancy
+    (let* ((px (if (fx> max-px 67108864) 67108864 max-px))
+           (rg (vp8-decode-rgba-stream-into! s start end max-w max-h px max-bytes fancy
                                              alpha (fx> (u8-vec-len alpha) 0) t0))
            (rlen (u8-vec-len rg)))
       (cond
@@ -1786,7 +1804,7 @@
                       ((fx= c 1) "webp: premature end of VP8 partition 0")
                       ((fx= c 2) "webp: truncated VP8 token partition")
                       (t "webp: invalid alpha plane length")))))
-        (t (vp8-err "")))))
+        (t (vp8-decode-rgba-planes s start end max-w max-h px max-bytes fancy alpha)))))
 
   ;; Exact RFC 6386 138 KiB L2-hot 3-slot streaming VP8 -> RGBA8 decoder with optional in-place w*h alpha splice.
   (def vp8-decode-rgba-stream-alpha ((s str) (start i64) (end i64)

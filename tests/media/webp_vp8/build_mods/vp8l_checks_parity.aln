@@ -52,7 +52,7 @@
                     ((res/Ok im)
                      (let ((ok-full (u8-vec-eq-range (img/image-bytes im) 0 ref 0 (u8-vec-len ref))))
                        (match (vd/vp8-decode-rgba-stream frame 0 (len frame) 16383 16383 8388608 33554432)
-                         ((res/Err _) ok-full)
+                         ((res/Err _) nil)
                          ((res/Ok sp) (and ok-full (u8-vec-eq-range (car sp) 0 ref 0 (u8-vec-len ref)))))))))))
              label)))
 )

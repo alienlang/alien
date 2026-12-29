@@ -1,8 +1,10 @@
 ;;; Public decode tests for the WebP VP8 suite.
 
 (module webp_vp8_suite.decode
-  (export test-bool-and-geom test-vp8-synthetic test-vp8-get-signed-range255 test-yuv-upsample)
+  (export test-bool-and-geom test-vp8-synthetic test-vp8-get-signed-range255 test-yuv-upsample
+          test-vp8-stream-fallback)
   (import webp_vp8_suite.decode_mods.bool_reader :as br)
+  (import webp_vp8_suite.decode_mods.stream :as stm)
   (import webp_vp8_suite.decode_mods.synthetic :as syn)
   (import webp_vp8_suite.decode_mods.yuv :as yuv)
 
@@ -21,4 +23,8 @@
   ;; Checks odd/even YUV upsampling and nearest-chroma parity.
   (def test-yuv-upsample () -> i64 (!io)
     (yuv/test-yuv-upsample))
+
+  ;; Checks the RGBA stream functions on frames that their SIMD core declines.
+  (def test-vp8-stream-fallback () -> i64 (!io)
+    (stm/test-vp8-stream-fallback))
 )

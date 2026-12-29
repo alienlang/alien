@@ -103,7 +103,7 @@
                                 (fxor (fxshl (byte vp8-file (fx- vp8-off 2)) 16) (fxshl (byte vp8-file (fx- vp8-off 1)) 24)))))
            (f-api (fx+ (check (match (vd/vp8-decode-rgba-stream-opts vp8-file vp8-off (fx+ vp8-off vp8-len) 16383 16383 16777216 67108864 t)
                                 ((res/Ok p) (and (fx= (car (cdr p)) 192) (fx= (cdr (cdr p)) 192)))
-                                ((res/Err e) (equal e "")))
+                                ((res/Err _) nil))
                               "vp8-decode-rgba-stream-opts 8-arg API preserved")
                        (check (match (vd/vp8-decode-rgba-stream-alpha vp8-file vp8-off (fx+ vp8-off vp8-len) 16383 16383 16777216 67108864 t (u8-vec-make 5 128))
                                 ((res/Err e) (equal e "webp: invalid alpha plane length"))
